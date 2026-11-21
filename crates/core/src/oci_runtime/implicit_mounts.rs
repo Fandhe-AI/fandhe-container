@@ -6,8 +6,9 @@
 //! 暗黙の供給済みの項目は、config の値で載せ直さず、本ランタイムが既に供給しているマウントで満たす。受けてよいのは、
 //! 供給済みの属性を緩めず、供給側で満たせない制限も求めない指定だけである。本モジュールはその判定を純粋関数
 //! [`check_implicit_options`] と宛先を列挙する型 [`ImplicitTarget`] に固定する。分類は
-//! `sysfs_mount::OciMountKind::of` が [`ImplicitTarget::of_parts`] で行う。受理・読み飛ばしへの結線は後続（#4716・#4717）で、
-//! 今は呼び出し元が無い。`cfg` を付けず 3 OS でビルドし、syscall・ファイルシステムへのアクセスをしない（CLI-1）。
+//! `sysfs_mount::OciMountKind::of` が [`ImplicitTarget::of`] で行う。受理・読み飛ばしへの結線は後続（#4716・#4717）で、
+//! 照合の関数・型は今は lib の呼び出し元が無く、結線まで項目ごとに `expect(dead_code)` で未使用を抑えている（結線した
+//! 項目から外す。`expect` なので外し忘れは警告で分かる。REPAIR-3）。`cfg` を付けず 3 OS でビルドし、syscall・ファイルシステムへのアクセスをしない（CLI-1）。
 //!
 //! # 許可表（供給側の値は `dev_mounts.rs`・`tmpfs.rs`・`sys.rs` の `DevptsCreate`・`exec::mount_proc`）
 //!
@@ -22,18 +23,12 @@
 //!   黙って満たさない起動をせず拒否する。SEC-1）。反対の flag（`suid`・`dev`・`exec`）は、供給側が制限を付けていない
 //!   ときだけ受ける（緩める指定は拒否する）
 //! - `ro` は拒否する（どれも読み書きで供給する）。`rw` は受ける
+//! - `/dev/shm` に `size=` が無い指定（moby の既定）は受ける。供給する大きさは変えない（#4715 で扱いを確定する）
 //! - 値は数値として比べる（`mode=` は 8 進、`size=` は `k`・`m`・`g` の接尾辞か単位なしのバイト数、`gid=` は 10 進）
 //! - 表に無い option・同じ option の重複・形式不正は拒否する。件数と長さは config の解析が上限を検証済み
 //!   （`CONFIG_MAX_MOUNT_OPTIONS`）
 //!
 //! 一次資料（runc・moby・runtime-spec の既定）との対応は `docs/design/oci-mounts-implicit-entries.md`「一次資料の確認」。
-
-// 受理・読み飛ばしへの結線（#4716・#4717）までは、分類（`ImplicitTarget::of_parts`）以外に lib の呼び出し元が無い。
-// 結線したら外す（`expect` なので、使われれば警告で気づける。REPAIR-3）。
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into start in #4716 and #4717")
-)]
 
 use std::fmt;
 
@@ -72,6 +67,10 @@ impl ImplicitTarget {
     }
 
     /// 供給側の制限の属性。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into start in #4716 and #4717")
+    )]
     fn attrs(self) -> ImplicitMountAttrs {
         match self {
             // `exec::mount_proc`（`sys::mount_proc_at`）は MS_NOSUID | MS_NODEV | MS_NOEXEC で載せる。
@@ -88,6 +87,10 @@ impl ImplicitTarget {
 
 /// 照合に使う、その起動での供給の値（起動の計画から呼び出し側が渡す）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 pub(crate) struct ImplicitSupply {
     /// devpts に渡す `gid=`（5 か省略の 2 択。devpts の作成と同じ型。任意の gid を表せない）。
     pub(crate) devpts_gid: DevptsGid,
@@ -98,6 +101,10 @@ pub(crate) struct ImplicitSupply {
 /// 拒否の種類（固定の英文に写す。config の値を含めない。ERR-1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 pub(crate) enum ImplicitMountErrorKind {
     /// 許可表に無い option。
     UnsupportedOption,
@@ -115,11 +122,19 @@ pub(crate) enum ImplicitMountErrorKind {
 
 /// 暗黙の供給済み項目の options の拒否（位置と種類だけを持つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 pub(crate) struct ImplicitMountError {
     index: usize,
     kind: ImplicitMountErrorKind,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 impl ImplicitMountError {
     /// `mounts[]` の位置。
     pub(crate) fn index(&self) -> usize {
@@ -160,6 +175,10 @@ impl fmt::Display for ImplicitMountError {
 }
 
 /// `mounts[index]` の options が `target` の許可表に収まるかを照合する（受けるなら `Ok`）。最初の違反を返す。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 pub(crate) fn check_implicit_options(
     index: usize,
     target: ImplicitTarget,
@@ -202,15 +221,30 @@ pub(crate) fn check_implicit_options(
 }
 
 /// 値の無い、制限以外の flag（`strictatime`・`newinstance`）。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 fn check_flag(target: ImplicitTarget, key: &str) -> Result<(), ImplicitMountErrorKind> {
-    match (target, key) {
-        (ImplicitTarget::Dev(ImplicitDevMount::Dev), "strictatime")
-        | (ImplicitTarget::Dev(ImplicitDevMount::DevPts), "newinstance") => Ok(()),
-        _ => Err(ImplicitMountErrorKind::UnsupportedOption),
+    // 宛先は網羅の `match` にする（宛先が増えたら許可表の更新漏れをコンパイルで止める。REPAIR-2）。
+    let allowed = match target {
+        ImplicitTarget::Proc => false,
+        ImplicitTarget::Dev(ImplicitDevMount::Dev) => key == "strictatime",
+        ImplicitTarget::Dev(ImplicitDevMount::DevPts) => key == "newinstance",
+        ImplicitTarget::Dev(ImplicitDevMount::DevShm) => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ImplicitMountErrorKind::UnsupportedOption)
     }
 }
 
 /// 値つき option（`mode=`・`size=`・`ptmxmode=`・`gid=`）。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 fn check_value(
     target: ImplicitTarget,
     key: &str,
@@ -224,28 +258,34 @@ fn check_value(
             Err(ImplicitMountErrorKind::ValueMismatch)
         }
     };
-    let ImplicitTarget::Dev(m) = target else {
-        return Err(ImplicitMountErrorKind::UnsupportedOption);
-    };
-    match (m, key) {
-        (ImplicitDevMount::Dev, "mode") => expect(parse_octal(value)? == DEV_TMPFS_MODE),
-        (ImplicitDevMount::Dev, "size") => expect(parse_size(value)? == DEV_TMPFS_SIZE_BYTES),
-        (ImplicitDevMount::DevPts, "mode") => expect(parse_octal(value)? == DEVPTS_MODE),
-        (ImplicitDevMount::DevPts, "ptmxmode") => expect(parse_octal(value)? == DEVPTS_PTMXMODE),
-        (ImplicitDevMount::DevPts, "gid") => {
-            expect(Some(parse_decimal(value)?) == supply.devpts_gid.value())
-        }
-        (ImplicitDevMount::DevShm, "mode") => {
-            expect(parse_octal(value)? == TmpfsMode::DEFAULT.bits())
-        }
-        (ImplicitDevMount::DevShm, "size") => {
-            expect(parse_size(value)? == supply.dev_shm_size_bytes)
-        }
-        _ => Err(ImplicitMountErrorKind::UnsupportedOption),
+    let unsupported = Err(ImplicitMountErrorKind::UnsupportedOption);
+    // 宛先は網羅の `match` にする（宛先が増えたら許可表の更新漏れをコンパイルで止める。REPAIR-2）。
+    match target {
+        ImplicitTarget::Proc => unsupported,
+        ImplicitTarget::Dev(ImplicitDevMount::Dev) => match key {
+            "mode" => expect(parse_octal(value)? == DEV_TMPFS_MODE),
+            "size" => expect(parse_size(value)? == DEV_TMPFS_SIZE_BYTES),
+            _ => unsupported,
+        },
+        ImplicitTarget::Dev(ImplicitDevMount::DevPts) => match key {
+            "mode" => expect(parse_octal(value)? == DEVPTS_MODE),
+            "ptmxmode" => expect(parse_octal(value)? == DEVPTS_PTMXMODE),
+            "gid" => expect(Some(parse_decimal(value)?) == supply.devpts_gid.value()),
+            _ => unsupported,
+        },
+        ImplicitTarget::Dev(ImplicitDevMount::DevShm) => match key {
+            "mode" => expect(parse_octal(value)? == TmpfsMode::DEFAULT.bits()),
+            "size" => expect(parse_size(value)? == supply.dev_shm_size_bytes),
+            _ => unsupported,
+        },
     }
 }
 
 /// 8 進のモード（1〜4 桁）。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 fn parse_octal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
     if value.is_empty() || value.len() > 4 || !value.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
         return Err(ImplicitMountErrorKind::MalformedValue);
@@ -254,6 +294,10 @@ fn parse_octal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
 }
 
 /// 10 進の整数（u32）。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 fn parse_decimal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ImplicitMountErrorKind::MalformedValue);
@@ -264,6 +308,10 @@ fn parse_decimal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
 }
 
 /// tmpfs の `size=`（単位なしはバイト、`k`・`m`・`g` は 1024 の冪。`%` 指定は受けない）。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
 fn parse_size(value: &str) -> Result<u64, ImplicitMountErrorKind> {
     let (digits, mul) = match value.as_bytes().last() {
         Some(b'k' | b'K') => (value.get(..value.len() - 1), 1024u64),
@@ -439,6 +487,20 @@ mod tests {
             Err(K::MalformedValue)
         );
         assert_eq!(check(PTS, &["gid=-1"], ROOTFUL), Err(K::MalformedValue));
+        assert_eq!(
+            check(PTS, &["gid=4294967296"], ROOTFUL),
+            Err(K::MalformedValue)
+        );
+        assert_eq!(check(DEV, &["size=65536K"], ROOTFUL), Ok(()));
+        assert_eq!(check(DEV, &["size=64M"], ROOTFUL), Ok(()));
+        assert_eq!(
+            check(DEV, &["exec", "noexec"], ROOTFUL),
+            Err(K::StrongerRestriction)
+        );
+        assert_eq!(
+            check(SHM, &["noexec", "exec"], ROOTFUL),
+            Err(K::LooseningRestriction)
+        );
         assert_eq!(
             check(DEV, &["nosuid", "nosuid"], ROOTFUL),
             Err(K::DuplicateOption)

@@ -23,6 +23,9 @@
 //!   黙って満たさない起動をせず拒否する。SEC-1）。反対の flag（`suid`・`dev`・`exec`）は、供給側が制限を付けていない
 //!   ときだけ受ける（緩める指定は拒否する）
 //! - `ro` は拒否する（どれも読み書きで供給する）。`rw` は受ける
+//! - `/dev/shm` の供給を `--tmpfs /dev/shm` などで変えた起動では、config の `/dev/shm` の tmpfs の項目を拒否する
+//!   （既定の属性で照合できないため。[`DevShmSupply::Customized`]）
+//! - 数値の先頭ゼロ（2 桁以上）は拒否する（カーネルは `size=`・`gid=` を基数 0 で読み、8 進になる）
 //! - `/dev/shm` に `size=` が無い指定（moby の既定）は受ける。供給する大きさは変えない（#4715 で扱いを確定する）
 //! - 値は数値として比べる（`mode=` は 8 進、`size=` は `k`・`m`・`g` の接尾辞か単位なしのバイト数、`gid=` は 10 進）
 //! - 表に無い option・同じ option の重複・形式不正は拒否する。件数と長さは config の解析が上限を検証済み
@@ -94,8 +97,25 @@ impl ImplicitTarget {
 pub(crate) struct ImplicitSupply {
     /// devpts に渡す `gid=`（5 か省略の 2 択。devpts の作成と同じ型。任意の gid を表せない）。
     pub(crate) devpts_gid: DevptsGid,
-    /// `/dev/shm` の大きさ（バイト。`--shm-size` か既定の 64 MiB）。
-    pub(crate) dev_shm_size_bytes: u64,
+    /// `/dev/shm` の供給（既定の tmpfs か、コマンドラインのオプションで変えたものか）。
+    pub(crate) dev_shm: DevShmSupply,
+}
+
+/// その起動の `/dev/shm` の供給（#4714・SEC-1）。
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into start in #4716 and #4717")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DevShmSupply {
+    /// 既定の tmpfs（`nosuid,nodev,noexec`・mode 1777）。大きさは `--shm-size` か既定の 64 MiB（バイト）。
+    Default {
+        /// 大きさ（バイト）。
+        size_bytes: u64,
+    },
+    /// `--tmpfs /dev/shm` などで属性（`exec`・`ro`・mode・大きさ）を変えた供給。既定の属性で照合できないため、
+    /// config の `/dev/shm` の tmpfs の項目は options に関わらず拒否する（黙って満たさない起動をしない）。
+    Customized,
 }
 
 /// 拒否の種類（固定の英文に写す。config の値を含めない。ERR-1）。
@@ -118,6 +138,8 @@ pub(crate) enum ImplicitMountErrorKind {
     MalformedValue,
     /// 同じ option が 2 回以上ある。
     DuplicateOption,
+    /// その宛先の供給がコマンドラインのオプションで変えられている（既定の属性で照合できない）。
+    CustomizedSupply,
 }
 
 /// 暗黙の供給済み項目の options の拒否（位置と種類だけを持つ）。
@@ -169,6 +191,9 @@ impl fmt::Display for ImplicitMountError {
             }
             ImplicitMountErrorKind::MalformedValue => "option value is malformed",
             ImplicitMountErrorKind::DuplicateOption => "option is specified more than once",
+            ImplicitMountErrorKind::CustomizedSupply => {
+                "the implicitly supplied mount is customized by a command-line option"
+            }
         };
         write!(f, "mounts[{}]: {what}", self.index)
     }
@@ -186,6 +211,11 @@ pub(crate) fn check_implicit_options(
     supply: ImplicitSupply,
 ) -> Result<(), ImplicitMountError> {
     let err = |kind| ImplicitMountError { index, kind };
+    if target == ImplicitTarget::Dev(ImplicitDevMount::DevShm)
+        && supply.dev_shm == DevShmSupply::Customized
+    {
+        return Err(err(ImplicitMountErrorKind::CustomizedSupply));
+    }
     let attrs = target.attrs();
     let mut seen: Vec<&str> = Vec::with_capacity(options.len());
     for opt in options {
@@ -275,7 +305,10 @@ fn check_value(
         },
         ImplicitTarget::Dev(ImplicitDevMount::DevShm) => match key {
             "mode" => expect(parse_octal(value)? == TmpfsMode::DEFAULT.bits()),
-            "size" => expect(parse_size(value)? == supply.dev_shm_size_bytes),
+            "size" => match supply.dev_shm {
+                DevShmSupply::Default { size_bytes } => expect(parse_size(value)? == size_bytes),
+                DevShmSupply::Customized => Err(ImplicitMountErrorKind::CustomizedSupply),
+            },
             _ => unsupported,
         },
     }
@@ -293,13 +326,16 @@ fn parse_octal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
     u32::from_str_radix(value, 8).map_err(|_| ImplicitMountErrorKind::MalformedValue)
 }
 
-/// 10 進の整数（u32）。
+/// 10 進の整数（u32）。2 桁以上で先頭が `0` のものは拒否する（カーネルは基数 0 で読み、8 進になるため）。
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "wired into start in #4716 and #4717")
 )]
 fn parse_decimal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
         return Err(ImplicitMountErrorKind::MalformedValue);
     }
     value
@@ -307,7 +343,8 @@ fn parse_decimal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
         .map_err(|_| ImplicitMountErrorKind::MalformedValue)
 }
 
-/// tmpfs の `size=`（単位なしはバイト、`k`・`m`・`g` は 1024 の冪。`%` 指定は受けない）。
+/// tmpfs の `size=`（単位なしはバイト、`k`・`m`・`g` は 1024 の冪。`%` 指定は受けない）。2 桁以上で先頭が `0` の
+/// ものは拒否する（tmpfs の `memparse` は基数 0 で読み、`064m` は 8 進の 52 MiB になる。10 進と読み違えない）。
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "wired into start in #4716 and #4717")
@@ -320,7 +357,10 @@ fn parse_size(value: &str) -> Result<u64, ImplicitMountErrorKind> {
         _ => (Some(value), 1),
     };
     let digits = digits.ok_or(ImplicitMountErrorKind::MalformedValue)?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
         return Err(ImplicitMountErrorKind::MalformedValue);
     }
     digits
@@ -341,7 +381,9 @@ mod tests {
     const SHM: ImplicitTarget = ImplicitTarget::Dev(ImplicitDevMount::DevShm);
     const ROOTFUL: ImplicitSupply = ImplicitSupply {
         devpts_gid: DevptsGid::Tty,
-        dev_shm_size_bytes: 64 * 1024 * 1024,
+        dev_shm: DevShmSupply::Default {
+            size_bytes: 64 * 1024 * 1024,
+        },
     };
 
     fn check(target: ImplicitTarget, opts: &[&str], supply: ImplicitSupply) -> Result<(), K> {
@@ -446,7 +488,9 @@ mod tests {
             Err(K::ValueMismatch)
         );
         let large = ImplicitSupply {
-            dev_shm_size_bytes: 128 * 1024 * 1024,
+            dev_shm: DevShmSupply::Default {
+                size_bytes: 128 * 1024 * 1024,
+            },
             ..ROOTFUL
         };
         assert_eq!(check(SHM, &["size=131072k"], large), Ok(()));
@@ -492,6 +536,14 @@ mod tests {
             Err(K::MalformedValue)
         );
         assert_eq!(check(DEV, &["size=65536K"], ROOTFUL), Ok(()));
+        // 先頭ゼロはカーネルが 8 進で読むため受けない（`064m` は 52 MiB）。
+        assert_eq!(check(SHM, &["size=064m"], ROOTFUL), Err(K::MalformedValue));
+        assert_eq!(
+            check(DEV, &["size=065536k"], ROOTFUL),
+            Err(K::MalformedValue)
+        );
+        assert_eq!(check(PTS, &["gid=05"], ROOTFUL), Err(K::MalformedValue));
+        assert_eq!(check(SHM, &["size=0"], ROOTFUL), Err(K::ValueMismatch));
         assert_eq!(check(DEV, &["size=64M"], ROOTFUL), Ok(()));
         assert_eq!(
             check(DEV, &["exec", "noexec"], ROOTFUL),
@@ -509,6 +561,21 @@ mod tests {
             check(DEV, &["mode=755", "mode=755"], ROOTFUL),
             Err(K::DuplicateOption)
         );
+    }
+
+    /// SEC-1・#4714: `--tmpfs /dev/shm` などで `/dev/shm` の供給の属性を変えた起動では、既定の属性で照合できないため、
+    /// config の `/dev/shm` の tmpfs の項目を options に関わらず拒否する（空の options・既定と同じ値でも）。ほかの宛先は
+    /// 影響を受けない。
+    #[test]
+    fn sec1_4714_customized_dev_shm_is_rejected() {
+        let custom = ImplicitSupply {
+            dev_shm: DevShmSupply::Customized,
+            ..ROOTFUL
+        };
+        assert_eq!(check(SHM, &[], custom), Err(K::CustomizedSupply));
+        let std = ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"];
+        assert_eq!(check(SHM, &std, custom), Err(K::CustomizedSupply));
+        assert_eq!(check(DEV, &["nosuid", "mode=755"], custom), Ok(()));
     }
 
     /// ERR-1・#4714: 拒否の code と message は位置と固定の英文だけで、config の値を含めない。
@@ -535,6 +602,10 @@ mod tests {
             (
                 K::DuplicateOption,
                 "mounts[2]: option is specified more than once",
+            ),
+            (
+                K::CustomizedSupply,
+                "mounts[2]: the implicitly supplied mount is customized by a command-line option",
             ),
         ];
         for (kind, msg) in cases {

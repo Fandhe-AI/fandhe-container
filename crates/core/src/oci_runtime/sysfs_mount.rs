@@ -70,7 +70,8 @@ pub(crate) enum OciMountKind {
 }
 
 /// 暗黙に供給する既定のマウントの候補か（正規化した宛先と type の組。#2347 の A-2・#4713・OCI-4・TASK-29 追補・MS-2）。
-/// `/dev` 系の宛先は供給側の定義（[`ImplicitDevMount::destination`]）をそのまま使い、二重に持たない。`/proc` は
+/// `/dev` 系の宛先と type は供給側の定義（[`ImplicitDevMount::destination`]・[`ImplicitDevMount::fs_type`]）をそのまま使い、
+/// 二重に持たない。`/proc` は
 /// `exec::mount_proc` が載せる。`/dev/mqueue`・`/sys/fs/cgroup` は供給していないため含めない。
 fn implicit_supplied(destination: &str, fs_type: &str) -> bool {
     if destination == "/proc" {
@@ -78,16 +79,7 @@ fn implicit_supplied(destination: &str, fs_type: &str) -> bool {
     }
     ImplicitDevMount::ALL
         .iter()
-        .any(|m| m.destination() == destination && implicit_dev_fs_type(*m) == fs_type)
-}
-
-/// 暗黙の `/dev` 系のマウントの OCI の type（`dev_mounts.rs` の供給の方式と対応する）。同じ crate の中の網羅的な
-/// `match` なので、供給側に項目が増えるとここがコンパイルで止まり、type の決め忘れを防ぐ。
-fn implicit_dev_fs_type(m: ImplicitDevMount) -> &'static str {
-    match m {
-        ImplicitDevMount::Dev | ImplicitDevMount::DevShm => "tmpfs",
-        ImplicitDevMount::DevPts => "devpts",
-    }
+        .any(|m| m.destination() == destination && m.fs_type() == fs_type)
 }
 
 impl OciMountKind {

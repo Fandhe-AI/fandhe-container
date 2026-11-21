@@ -38,7 +38,11 @@
 use std::fmt;
 
 use super::config::OciMount;
-use crate::dev_mounts::{ImplicitDevMount, ImplicitMountAttrs};
+use crate::dev_mounts::{
+    DEV_TMPFS_MODE, DEV_TMPFS_SIZE_BYTES, DEVPTS_MODE, DEVPTS_PTMXMODE, DevptsGid,
+    ImplicitDevMount, ImplicitMountAttrs,
+};
+use crate::tmpfs::TmpfsMode;
 use crate::traits::{ErrorCode, TraitError};
 
 /// 暗黙の供給済みの宛先（列挙にない宛先は表現できない。REPAIR-2）。
@@ -85,21 +89,11 @@ impl ImplicitTarget {
 /// 照合に使う、その起動での供給の値（起動の計画から呼び出し側が渡す）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImplicitSupply {
-    /// devpts に渡す `gid=`（`sys::DevptsGid`。5 か省略）。
-    pub(crate) devpts_gid: Option<u32>,
+    /// devpts に渡す `gid=`（5 か省略の 2 択。devpts の作成と同じ型。任意の gid を表せない）。
+    pub(crate) devpts_gid: DevptsGid,
     /// `/dev/shm` の大きさ（バイト。`--shm-size` か既定の 64 MiB）。
     pub(crate) dev_shm_size_bytes: u64,
 }
-
-/// `/dev` の tmpfs の大きさ（`sys::mount_dev_tmpfs_on` の `size=67108864`）。
-const DEV_SIZE_BYTES: u64 = 64 * 1024 * 1024;
-/// `/dev` の tmpfs のモード。
-const DEV_MODE: u32 = 0o755;
-/// devpts の `mode=`・`ptmxmode=`（`sys::DevptsCreate::MODE`・`PTMXMODE` と同じ値）。
-const DEVPTS_MODE: u32 = 0o620;
-const DEVPTS_PTMXMODE: u32 = 0o666;
-/// `/dev/shm` のモード。
-const DEV_SHM_MODE: u32 = 0o1777;
 
 /// 拒否の種類（固定の英文に写す。config の値を含めない。ERR-1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,14 +228,16 @@ fn check_value(
         return Err(ImplicitMountErrorKind::UnsupportedOption);
     };
     match (m, key) {
-        (ImplicitDevMount::Dev, "mode") => expect(parse_octal(value)? == DEV_MODE),
-        (ImplicitDevMount::Dev, "size") => expect(parse_size(value)? == DEV_SIZE_BYTES),
+        (ImplicitDevMount::Dev, "mode") => expect(parse_octal(value)? == DEV_TMPFS_MODE),
+        (ImplicitDevMount::Dev, "size") => expect(parse_size(value)? == DEV_TMPFS_SIZE_BYTES),
         (ImplicitDevMount::DevPts, "mode") => expect(parse_octal(value)? == DEVPTS_MODE),
         (ImplicitDevMount::DevPts, "ptmxmode") => expect(parse_octal(value)? == DEVPTS_PTMXMODE),
         (ImplicitDevMount::DevPts, "gid") => {
-            expect(Some(parse_decimal(value)?) == supply.devpts_gid)
+            expect(Some(parse_decimal(value)?) == supply.devpts_gid.value())
         }
-        (ImplicitDevMount::DevShm, "mode") => expect(parse_octal(value)? == DEV_SHM_MODE),
+        (ImplicitDevMount::DevShm, "mode") => {
+            expect(parse_octal(value)? == TmpfsMode::DEFAULT.bits())
+        }
         (ImplicitDevMount::DevShm, "size") => {
             expect(parse_size(value)? == supply.dev_shm_size_bytes)
         }
@@ -296,7 +292,7 @@ mod tests {
     const PTS: ImplicitTarget = ImplicitTarget::Dev(ImplicitDevMount::DevPts);
     const SHM: ImplicitTarget = ImplicitTarget::Dev(ImplicitDevMount::DevShm);
     const ROOTFUL: ImplicitSupply = ImplicitSupply {
-        devpts_gid: Some(5),
+        devpts_gid: DevptsGid::Tty,
         dev_shm_size_bytes: 64 * 1024 * 1024,
     };
 
@@ -344,7 +340,7 @@ mod tests {
         ];
         assert_eq!(check(PTS, &pts, ROOTFUL), Ok(()));
         let rootless = ImplicitSupply {
-            devpts_gid: None,
+            devpts_gid: DevptsGid::Omitted,
             ..ROOTFUL
         };
         assert_eq!(check(PTS, &pts[..5], rootless), Ok(()));
@@ -392,7 +388,7 @@ mod tests {
         );
         assert_eq!(check(PTS, &["gid=6"], ROOTFUL), Err(K::ValueMismatch));
         let rootless = ImplicitSupply {
-            devpts_gid: None,
+            devpts_gid: DevptsGid::Omitted,
             ..ROOTFUL
         };
         assert_eq!(check(PTS, &["gid=5"], rootless), Err(K::ValueMismatch));

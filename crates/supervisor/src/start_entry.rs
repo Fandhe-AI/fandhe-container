@@ -4590,6 +4590,44 @@ mod linux {
             assert!(logs.take_tamper().is_none());
         }
 
+        /// SEC-4・REPAIR-4・#4702: sink の記録の失敗に副原因（fork の `EAGAIN`）があれば、`pasta_audit_unavailable`
+        /// の 1 行に `code` と並んで `primary` が出る（sink のエラーから行への配線の回帰）。副原因が無ければ従来の行。
+        #[test]
+        fn sec4_4702_pasta_tamper_audit_failure_logs_primary() {
+            use fandhe_container_core::audit_log::PastaVerifyRejection;
+            use fandhe_container_core::traits::ErrorDetail;
+            struct DetailSink(Option<ErrorDetail>);
+            impl AuditSink for DetailSink {
+                fn record(&self, _: &AuditRecord) -> Result<(), TraitError> {
+                    let e = TraitError::new(ErrorCode::Internal, "fake");
+                    Err(match self.0 {
+                        Some(d) => e.with_detail(d),
+                        None => e,
+                    })
+                }
+            }
+            let id = ContainerId::new("web1").expect("id");
+            for (detail, tail) in [
+                (
+                    Some(ErrorDetail::IsolationForkAgain),
+                    ",\"primary\":\"isolation_fork_again\"",
+                ),
+                (None, ""),
+            ] {
+                let logs = crate::pasta_attach::PastaLogBuffer::new();
+                logs.set_tamper(PastaVerifyRejection::PermissionDenied);
+                let sink: Arc<dyn AuditSink> = Arc::new(DetailSink(detail));
+                record_pasta_tamper(Some(&sink), &id, &logs, None);
+                assert_eq!(
+                    logs.take(),
+                    vec![format!(
+                        "{{\"component\":\"supervisor\",\"event\":\"pasta_audit_unavailable\",\"container\":\"web1\",\"code\":\"INTERNAL\"{tail}}}\n"
+                    )]
+                );
+                assert!(logs.take_tamper().is_none());
+            }
+        }
+
         /// SEC-4・NET-9・REPAIR-5・#3431: 入口の報告後の始末。2c を期限超過させ、遅れて置かれた改ざんの印が
         /// 監査 sink へ 1 件届き、遅延ログ(期限超過の行・遅れた拒否の行)が flush で空になる。
         #[test]

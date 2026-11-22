@@ -763,9 +763,15 @@ impl ControlAuditRelay {
     /// 結合試験専用: helper の `RLIMIT_NPROC` の soft だけを `soft` にし、前の soft を返す（helper の中の実 fork の
     /// `EAGAIN` の再現用。`tests/audit_sink_isolation.rs`。#4702・SEC-4）。helper は本プロセスと同じ uid の子のため
     /// 非特権でも `prlimit(2)` で変えられる。hard は変えないので、前の値を渡して呼び直せば戻せる。
+    ///
+    /// 直前に helper が未回収の自分の子で、まだ終わっていないことを確かめる（回収済みなら pid が再利用され得るため
+    /// 変えずに `NotFound`）。回収するのは本プロセスだけなので、確かめてから `prlimit` までの間に pid は再利用されない。
     #[cfg(feature = "exec-test-support")]
     #[doc(hidden)]
     pub fn set_helper_process_soft_limit_for_test(&self, soft: u64) -> std::io::Result<u64> {
+        if !is_unreaped_own_child(sys::wait_pid_nohang(self.pid)) {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
         let kind = crate::rlimits::RlimitKind::Nproc;
         let io = super::file_sink::sys_io_error;
         let (old, hard) = sys::get_rlimit_of(self.pid, kind).map_err(io)?;

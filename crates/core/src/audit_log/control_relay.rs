@@ -729,7 +729,7 @@ impl ControlAuditRelay {
         Self::spawn_inner(sink, false, Some(soft))
     }
 
-    /// `helper_nproc_soft` は結合試験専用の口（[`ControlAuditRelay::spawn_with_helper_nproc_soft_for_test`]）だけが
+    /// `helper_nproc_soft` は結合試験専用の口（`ControlAuditRelay::spawn_with_helper_nproc_soft_for_test`）だけが
     /// `Some` を渡す。
     fn spawn_inner(
         sink: FileAuditSink,
@@ -912,7 +912,7 @@ impl ControlAuditRelay {
 }
 
 /// helper 側: 自分の `RLIMIT_NPROC` の soft だけを `soft` にする（hard は変えない。#4702・SEC-4）。呼ぶのは
-/// 結合試験専用の起動口 [`ControlAuditRelay::spawn_with_helper_nproc_soft_for_test`] から起こした helper だけ。
+/// 結合試験専用の起動口 `ControlAuditRelay::spawn_with_helper_nproc_soft_for_test` から起こした helper だけ。
 fn set_own_nproc_soft(soft: u64) -> Result<(), sys::SysError> {
     let kind = crate::rlimits::RlimitKind::Nproc;
     let (_, hard) = sys::get_rlimit_self(kind)?;

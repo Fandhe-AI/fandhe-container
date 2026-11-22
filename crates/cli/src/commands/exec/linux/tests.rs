@@ -951,19 +951,58 @@ fn sec4_4702_unnotified_failures_become_fixed_lines() {
     assert!(parse_unnotified_lines(&[0xff, b'\n']).is_empty());
 }
 
-/// SEC-4・REPAIR-4・#4702: 委譲スコープの子が目印に書いた行を、親は上限内なら読み戻し、上限を超えれば読まない。
+/// SEC-4・REPAIR-4・REPAIR-5・#4702: 親が保持する目印の fd から、子が書いた「最後まで走った」印と失敗の行を読み戻す。
+/// 印が無ければ走っていない扱い、上限を超えた行は読み戻さない。パスを FIFO に差し替えられても、保持した fd から
+/// 読むので待たない。
 #[test]
-fn sec4_4702_marker_round_trips_unnotified_lines() {
+fn sec4_4702_held_marker_reports_ran_and_unnotified_lines() {
+    use std::io::Write as _;
     let dir = TmpDir::new("marker");
-    let marker = dir.0.join("done");
+    let path = dir.0.join("done");
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap()
+    };
     let items = [Unnoticed {
         code: ErrorCode::Internal,
         detail: Some(fandhe_container_core::traits::ErrorDetail::IsolationForkAgain),
         after_fragment: false,
     }];
-    std::fs::write(&marker, unnotified_lines(&items)).unwrap();
-    assert_eq!(read_marker_unnotified(&marker), items.to_vec());
-    std::fs::write(&marker, vec![b'\n'; UNNOTIFIED_MARKER_MAX as usize + 1]).unwrap();
-    assert!(read_marker_unnotified(&marker).is_empty());
-    assert!(read_marker_unnotified(&dir.0.join("missing")).is_empty());
+    let mut held = open();
+    assert_eq!(read_held_marker(&mut held), MarkerReport::default());
+    held.write_all(RESULT_DONE).unwrap();
+    held.write_all(&unnotified_lines(&items)).unwrap();
+    // 子が書いた後にパスを FIFO へ差し替えても、保持した fd から読む。
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        read_held_marker(&mut held),
+        MarkerReport {
+            ran: true,
+            unnotified: items.to_vec()
+        }
+    );
+    std::fs::remove_file(&path).unwrap();
+    let mut held = open();
+    held.write_all(RESULT_DONE).unwrap();
+    held.write_all(&vec![b'\n'; UNNOTIFIED_MARKER_MAX as usize])
+        .unwrap();
+    assert_eq!(
+        read_held_marker(&mut held),
+        MarkerReport {
+            ran: true,
+            unnotified: Vec::new()
+        }
+    );
 }

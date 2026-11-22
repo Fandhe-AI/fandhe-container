@@ -32,10 +32,12 @@ fn main() -> ExitCode {
     let mut pending = fandhe_container_plugin::take_pending_child_cleanup_failures();
     // `Drop` の即時書き込みが途中で切れた断片が stderr に残っていれば、結果の JSON が連結しないよう
     // 結果の前に改行で分離する（#1673）。
+    // exec の監査の失敗通知が行の途中で切れた断片も同じく分離する（#4702）。
+    let fragment = fandhe_container_cli::commands::take_stderr_fragment_mark();
     #[cfg(feature = "plugin")]
-    let partial = pending.take_partial_write_mark();
+    let partial = pending.take_partial_write_mark() || fragment;
     #[cfg(not(feature = "plugin"))]
-    let partial = false;
+    let partial = fragment;
     // 断片分離の改行・コマンド結果・延期した後始末の記録は、順序を保ったまま 1 つの別スレッドで書く。
     // stderr が満杯の pipe / socket だと write が永久にブロックし得るため、main ではブロックし得る書き込みを
     // 一切せず有限の期限で待つ（REPAIR-5。スレッドを起動できないときの縮退出力もブロックしない 1 回の書き込みに限る）。期限内に終わらなければスレッドを置き去りにして終了する

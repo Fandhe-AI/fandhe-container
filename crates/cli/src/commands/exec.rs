@@ -304,15 +304,42 @@ mod linux {
         }
     }
 
-    /// 結果の目印ファイルから子が書いた失敗の行を読み戻す（上限 [`UNNOTIFIED_MARKER_MAX`]。超過・読めない場合は空）。
-    fn read_marker_unnotified(marker: &Path) -> Vec<Unnoticed> {
-        use std::io::Read as _;
+    /// 子が結果の目印ファイルの先頭に書く印（「CLI として最後まで走った」。続けて失敗の行が並ぶ）。
+    const RESULT_DONE: &[u8] = b"done\n";
+
+    /// 結果の目印ファイルの中身（[`read_held_marker`] の戻り値）。
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct MarkerReport {
+        /// 子が最後まで走った（先頭が [`RESULT_DONE`]）。
+        ran: bool,
+        /// 子の sink が通知を出せなかった失敗（上限 [`UNNOTIFIED_MARKER_MAX`] を超えたら空）。
+        unnotified: Vec<Unnoticed>,
+    }
+
+    /// 親が排他作成して保持している目印ファイル `file` を先頭から読む（パスで開き直さない。FIFO・symlink に
+    /// 差し替えられても待たない。読み取りは上限 [`UNNOTIFIED_MARKER_MAX`] + 1 バイト。REPAIR-5・#4702）。
+    fn read_held_marker(file: &mut std::fs::File) -> MarkerReport {
+        use std::io::{Read as _, Seek as _};
         let mut buf = Vec::new();
-        let read = std::fs::File::open(marker)
-            .and_then(|f| f.take(UNNOTIFIED_MARKER_MAX + 1).read_to_end(&mut buf));
-        match read {
-            Ok(n) if (n as u64) <= UNNOTIFIED_MARKER_MAX => parse_unnotified_lines(&buf),
-            _ => Vec::new(),
+        let read = file.rewind().and_then(|()| {
+            (&mut *file)
+                .take(UNNOTIFIED_MARKER_MAX + 1)
+                .read_to_end(&mut buf)
+        });
+        let Ok(n) = read else {
+            return MarkerReport::default();
+        };
+        let Some(rest) = buf.strip_prefix(RESULT_DONE) else {
+            return MarkerReport::default();
+        };
+        let unnotified = if (n as u64) <= UNNOTIFIED_MARKER_MAX {
+            parse_unnotified_lines(rest)
+        } else {
+            Vec::new()
+        };
+        MarkerReport {
+            ran: true,
+            unnotified,
         }
     }
 
@@ -578,22 +605,22 @@ mod linux {
         }
     }
 
-    /// 子が最後まで走ったことを示す目印を作る（`create_new` で既存・symlink を辿らない。失敗は親が wrapper 失敗と判断する）。
+    /// 子が最後まで走ったことを、親が排他作成した目印ファイルへ書く（作らない。無ければ書かず、親は wrapper 失敗と判断する）。
     ///
-    /// sink が通知を出せなかった失敗の行 `lines`（[`unnotified_lines`]）があれば中身として書き、親が子の終了後に
-    /// 自分の stderr へ出す（SEC-4・REPAIR-4・#4702）。目印は `XDG_RUNTIME_DIR`（tmpfs）の通常ファイルで、fork も
-    /// スレッドも要らない。目印を作れない（環境変数が無い。委譲スコープの外）なら `false` を返し、呼び出し側が自分で出す。
+    /// 先頭に [`RESULT_DONE`]、続けて sink が通知を出せなかった失敗の行 `lines`（[`unnotified_lines`]）を 1 回で書き、
+    /// 親が子の終了後に自分の stderr へ出す（SEC-4・REPAIR-4・#4702）。目印は `XDG_RUNTIME_DIR`（tmpfs）の通常ファイルで、
+    /// fork もスレッドも要らない。同じ uid の別プロセスがパスを FIFO に差し替えると open で止まり得るが、親の期限
+    /// （`--timeout` + 猶予）で子ごと止まる。目印の環境変数が無い（委譲スコープの外）なら `false` を返し、呼び出し側が
+    /// 自分で出す。
     fn write_result_marker(lines: &[u8]) -> bool {
         use std::io::Write as _;
         let Some(path) = std::env::var_os(RESULT_FILE_ENV) else {
             return false;
         };
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            let _ = f.write_all(lines);
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+            let mut buf = RESULT_DONE.to_vec();
+            buf.extend_from_slice(lines);
+            let _ = f.write_all(&buf);
         }
         true
     }
@@ -719,6 +746,25 @@ mod linux {
             .map_or(0, |d| d.as_nanos());
         let marker =
             Path::new(&xdg).join(format!("fandhe-exec-{}-{nanos}.done", std::process::id()));
+        // 目印は親が排他作成して開いたまま保持し、子の終了後はこの fd から読む（パスで開き直さない。REPAIR-5）。
+        let mut marker_file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&marker)
+            {
+                Ok(f) => f,
+                Err(_) => {
+                    return fail(
+                        ErrorCode::Unavailable,
+                        "failed to prepare the result marker for the user scope command",
+                    );
+                }
+            }
+        };
         let mut cmd = scoped_command(&systemd_run, &exe, std::env::args_os().skip(1), &xdg);
         cmd.env(RESULT_FILE_ENV, &marker);
         let start_nonce = format!("{}-{nanos}", std::process::id());
@@ -735,6 +781,7 @@ mod linux {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(_) => {
+                let _ = std::fs::remove_file(&marker);
                 return fail(
                     ErrorCode::Unavailable,
                     "failed to run the command in a user scope",
@@ -787,15 +834,16 @@ mod linux {
                 Err(e) => waited = Some(Err(e)),
             }
         }
-        let ran = marker.exists();
-        // 子の sink が通知を出せなかった失敗は、子が目印に書いた行を親がここで出す（#4702）。
-        let unnotified = if ran {
-            read_marker_unnotified(&marker)
-        } else {
-            Vec::new()
+        // 子の終了を確かめられたときだけ目印を読む（確かめられなければ読まずに回収へ進む。REPAIR-5）。子の sink が
+        // 通知を出せなかった失敗は、子が目印に書いた行を親がここで出す（#4702）。
+        let report = match waited {
+            Some(Ok(_)) => read_held_marker(&mut marker_file),
+            _ => MarkerReport::default(),
         };
+        drop(marker_file);
         let _ = std::fs::remove_file(&marker);
-        emit_unnotified(&unnotified);
+        emit_unnotified(&report.unnotified);
+        let ran = report.ran;
         match waited {
             None => {
                 let _ = kill_and_reap(&mut child);
@@ -833,7 +881,21 @@ mod linux {
         // 委譲スコープ内の子は、最後まで走ったことを親へ伝える（systemd-run 自身の失敗と見分ける）。sink が通知を
         // 出せなかった失敗の行も目印に載せ、親に出させる。委譲スコープの外なら自分で出す（#4702）。
         let unnotified = take_unnotified(&unnotified);
-        if !write_result_marker(&unnotified_lines(&unnotified)) {
+        if std::env::var_os(RESULT_FILE_ENV).is_some() {
+            // 断片は子の stderr（親が読む pipe）に残る。子の結果の JSON の前に `main` が改行で分離するよう印を立て、
+            // 目印の行には改行を付けない（親が出す時点では断片は既に分離済み。REPAIR-4・#4702）。
+            if unnotified.iter().any(|u| u.after_fragment) {
+                super::super::mark_stderr_fragment();
+            }
+            let cleared: Vec<Unnoticed> = unnotified
+                .iter()
+                .map(|u| Unnoticed {
+                    after_fragment: false,
+                    ..*u
+                })
+                .collect();
+            write_result_marker(&unnotified_lines(&cleared));
+        } else {
             emit_unnotified(&unnotified);
         }
         // 委譲スコープでの再実行の親は、子が自分の分を記録するため記録しない（二重計上を避ける）。

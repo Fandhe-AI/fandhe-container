@@ -398,6 +398,21 @@ fn usage() -> CliExit {
     CliExit::usage()
 }
 
+/// stderr に改行の無い断片が残っている印（exec の監査の失敗通知の短命スレッドが行の途中で書き込みに失敗した。
+/// SEC-4・REPAIR-4・#4702）。`main` が結果の JSON の前に改行で分離するために読む。
+static STDERR_FRAGMENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`STDERR_FRAGMENT`] を立てる。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn mark_stderr_fragment() {
+    STDERR_FRAGMENT.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// stderr に断片が残っている印を取り出して下ろす（`main` が結果の前に改行を書くかの判断に使う。#4702）。
+pub fn take_stderr_fragment_mark() -> bool {
+    STDERR_FRAGMENT.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// argv（プログラム名を除く）を解釈して実行する。
 ///
 /// `create` / `start` / `stop` / `delete` / `list` / `logs` は core を呼ぶ（TASK-79.2.1・TASK-79.2.2・TASK-79.3）。

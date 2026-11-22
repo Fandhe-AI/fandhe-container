@@ -353,11 +353,21 @@ impl<W: Write + Send + 'static> Write for BoundedWriter<W> {
 /// stderr の読み手が止まっても回収・監視を止めないよう、[`crate::stderr_sink`] の専用スレッドへ渡すだけで待たない
 /// （キューが満杯なら捨てる。REPAIR-5）。
 fn log_event(event: &'static str, code: Option<ErrorCode>) {
+    let _ = crate::stderr_sink::stderr().emit(event_line(event, code, None).into_bytes());
+}
+
+/// [`log_event`] の 1 行。副原因 `detail`（固定トークン。#4702）があるときだけ `"primary"` を足す。
+fn event_line(
+    event: &'static str,
+    code: Option<ErrorCode>,
+    detail: Option<fandhe_container_core::traits::ErrorDetail>,
+) -> String {
     let code = code.map(|c| c.as_str()).unwrap_or("");
-    let line =
-        format!("{{\"component\":\"supervisor\",\"event\":\"{event}\",\"code\":\"{code}\"}}\n");
+    let primary = detail.map_or(String::new(), |d| {
+        format!(",\"primary\":\"{}\"", d.as_str())
+    });
     // 満杯・書き込み失敗でも処理は止めない（ログの欠落は許す）。
-    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+    format!("{{\"component\":\"supervisor\",\"event\":\"{event}\",\"code\":\"{code}\"{primary}}}\n")
 }
 
 /// `dev.tty.legacy_tiocsti` の観測値が警告対象なら、固定の 1 行を `sink` へ待たずに入れる（CORE-5・SEC-1・REPAIR-4・
@@ -2415,7 +2425,7 @@ mod linux {
         SubordinateIdSource, load_resource_limits, load_resource_limits_audited,
         recover_interrupted_start_reported,
     };
-    use fandhe_container_core::traits::ContainerLogPath;
+    use fandhe_container_core::traits::{ContainerLogPath, ErrorDetail};
 
     use super::*;
     use crate::container_options::ContainerOptions;
@@ -2460,21 +2470,31 @@ mod linux {
     }
 
     impl ObservedRejectionSink {
-        /// 失敗なら `log` へ固定のイベント名とコードを渡してから、同じ結果を返す（`log` は試験で差し替える）。
+        /// 失敗なら `log` へ固定のイベント名とコード・副原因（fork の `EAGAIN` 等。#4702）を渡してから、同じ結果を
+        /// 返す（`log` は試験で差し替える）。
         fn observe(
             result: Result<(), TraitError>,
-            log: impl FnOnce(&'static str, Option<ErrorCode>),
+            log: impl FnOnce(&'static str, Option<ErrorCode>, Option<ErrorDetail>),
         ) -> Result<(), TraitError> {
             if let Err(e) = &result {
-                log("rejection_audit_record_failed", Some(e.code()));
+                log("rejection_audit_record_failed", Some(e.code()), e.detail());
             }
             result
+        }
+
+        /// 本番の `log`（[`event_line`] を supervisor のログへ待たずに入れる）。
+        fn log_rejection(
+            event: &'static str,
+            code: Option<ErrorCode>,
+            detail: Option<ErrorDetail>,
+        ) {
+            let _ = crate::stderr_sink::stderr().emit(event_line(event, code, detail).into_bytes());
         }
     }
 
     impl AuditSink for ObservedRejectionSink {
         fn record(&self, record: &AuditRecord) -> Result<(), TraitError> {
-            Self::observe(self.inner.record(record), log_event)
+            Self::observe(self.inner.record(record), Self::log_rejection)
         }
 
         fn record_until(
@@ -2482,7 +2502,10 @@ mod linux {
             record: &AuditRecord,
             deadline: std::time::Instant,
         ) -> Result<(), TraitError> {
-            Self::observe(self.inner.record_until(record, deadline), log_event)
+            Self::observe(
+                self.inner.record_until(record, deadline),
+                Self::log_rejection,
+            )
         }
     }
 
@@ -4239,7 +4262,12 @@ mod linux {
         let record =
             AuditRecord::new(ts, pid, rejection.audit_event()).with_container_id(id.clone());
         if let Err(e) = sink.record_until(&record, until) {
-            crate::pasta_attach::log_pasta_audit_unavailable(logs, id.as_str(), e.code());
+            crate::pasta_attach::log_pasta_audit_unavailable_with(
+                logs,
+                id.as_str(),
+                e.code(),
+                e.detail(),
+            );
         }
     }
 
@@ -5502,9 +5530,10 @@ mod linux {
         #[test]
         fn sec4_2481_observe_logs_only_failures_with_fixed_vocabulary() {
             let seen = std::cell::RefCell::new(Vec::new());
-            let log = |event: &'static str, code: Option<ErrorCode>| {
-                seen.borrow_mut().push((event, code));
-            };
+            let log =
+                |event: &'static str, code: Option<ErrorCode>, detail: Option<ErrorDetail>| {
+                    seen.borrow_mut().push((event, code, detail));
+                };
             assert!(ObservedRejectionSink::observe(Ok(()), log).is_ok());
             assert!(seen.borrow().is_empty());
             let e = ObservedRejectionSink::observe(
@@ -5517,8 +5546,38 @@ mod linux {
                 seen.borrow().as_slice(),
                 [(
                     "rejection_audit_record_failed",
-                    Some(ErrorCode::InvalidArgument)
+                    Some(ErrorCode::InvalidArgument),
+                    None
                 )]
+            );
+            // fork の `EAGAIN` の副原因はそのまま渡り、1 行に `primary` として出る（SEC-4・REPAIR-4・#4702）。
+            let forked = TraitError::new(ErrorCode::Internal, "x")
+                .with_detail(ErrorDetail::IsolationForkAgain);
+            let e = ObservedRejectionSink::observe(Err(forked), log).unwrap_err();
+            assert_eq!(e.detail(), Some(ErrorDetail::IsolationForkAgain));
+            assert_eq!(
+                seen.borrow().last(),
+                Some(&(
+                    "rejection_audit_record_failed",
+                    Some(ErrorCode::Internal),
+                    Some(ErrorDetail::IsolationForkAgain)
+                ))
+            );
+            assert_eq!(
+                event_line(
+                    "rejection_audit_record_failed",
+                    Some(ErrorCode::Internal),
+                    Some(ErrorDetail::IsolationForkAgain)
+                ),
+                "{\"component\":\"supervisor\",\"event\":\"rejection_audit_record_failed\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\"}\n"
+            );
+            assert_eq!(
+                event_line(
+                    "rejection_audit_record_failed",
+                    Some(ErrorCode::Internal),
+                    None
+                ),
+                "{\"component\":\"supervisor\",\"event\":\"rejection_audit_record_failed\",\"code\":\"INTERNAL\"}\n"
             );
         }
 

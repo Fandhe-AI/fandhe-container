@@ -97,9 +97,9 @@ use fandhe_container_core::traits::{
     AttachRequest, AttachResponse, CleanupOutcome, CleanupTarget, ContainerId, ContainerRuntime,
     ContainerStatus, CreateNetnsRequest, CreateNetworkRequest, CreateRequest, DeleteNetworkRequest,
     DeleteNetworkResponse, DeleteRequest, DeleteResponse, DetachRequest, DetachResponse, ErrorCode,
-    GetStateRequest, KillRequest, NetnsStatus, NetworkPlugin, NetworkStatus, PortMapping,
-    PublishPortRequest, StartRequest, StateRecord, StateRequest, StateStore, StopRequest,
-    TraitError,
+    ErrorDetail, GetStateRequest, KillRequest, NetnsStatus, NetworkPlugin, NetworkStatus,
+    PortMapping, PublishPortRequest, StartRequest, StateRecord, StateRequest, StateStore,
+    StopRequest, TraitError,
 };
 #[cfg(unix)]
 use fandhe_container_cri::adapter::CRI_IMAGE_ID_ANNOTATION;
@@ -1164,28 +1164,33 @@ struct ObservedCreateAudit {
 }
 
 impl ObservedCreateAudit {
-    /// 失敗なら `log` へコードを渡してから、同じ結果を返す（`log` は試験で差し替える）。
+    /// 失敗なら `log` へコードと副原因（fork の `EAGAIN` 等。#4702）を渡してから、同じ結果を返す（`log` は試験で
+    /// 差し替える）。
     fn observe(
         result: Result<(), TraitError>,
-        log: impl FnOnce(ErrorCode),
+        log: impl FnOnce(ErrorCode, Option<ErrorDetail>),
     ) -> Result<(), TraitError> {
         if let Err(e) = &result {
-            log(e.code());
+            log(e.code(), e.detail());
         }
         result
     }
 }
 
-/// 失敗の通知行（固定語彙とコードのトークンのみ）を作る。
-fn create_audit_failure_line(code: ErrorCode) -> String {
+/// 失敗の通知行（固定語彙とコードのトークンのみ）を作る。副原因があるときだけ `"primary"` を足す（SEC-4・
+/// REPAIR-4・#4702）。
+fn create_audit_failure_line(code: ErrorCode, detail: Option<ErrorDetail>) -> String {
+    let primary = detail.map_or(String::new(), |d| {
+        format!(",\"primary\":\"{}\"", d.as_str())
+    });
     format!(
-        "{{\"component\":\"plugin-cri\",\"event\":\"create_audit_record_failed\",\"outcome\":\"error\",\"code\":\"{}\"}}\n",
+        "{{\"component\":\"plugin-cri\",\"event\":\"create_audit_record_failed\",\"outcome\":\"error\",\"code\":\"{}\"{primary}}}\n",
         code.as_str()
     )
 }
 
-fn log_create_audit_failure(code: ErrorCode) {
-    let _ = crate::telemetry::stderr_sink().submit(create_audit_failure_line(code));
+fn log_create_audit_failure(code: ErrorCode, detail: Option<ErrorDetail>) {
+    let _ = crate::telemetry::stderr_sink().submit(create_audit_failure_line(code, detail));
 }
 
 /// create の destination 拒否 1 件の記録に許す合計時間（ロック取得と配送の合計。REPAIR-5・SEC-4・#2594）。
@@ -3675,7 +3680,7 @@ mod tests {
     #[test]
     fn sec4_2594_observed_create_audit_logs_only_failures() {
         let seen = std::cell::RefCell::new(Vec::new());
-        let log = |c: ErrorCode| seen.borrow_mut().push(c);
+        let log = |c: ErrorCode, d: Option<ErrorDetail>| seen.borrow_mut().push((c, d));
         assert!(ObservedCreateAudit::observe(Ok(()), log).is_ok());
         assert!(seen.borrow().is_empty());
         let e = ObservedCreateAudit::observe(
@@ -3684,8 +3689,20 @@ mod tests {
         )
         .expect_err("passes the failure through");
         assert_eq!(e.code(), ErrorCode::Unavailable);
-        assert_eq!(seen.borrow().as_slice(), [ErrorCode::Unavailable]);
-        let line = create_audit_failure_line(ErrorCode::Unavailable);
+        assert_eq!(seen.borrow().as_slice(), [(ErrorCode::Unavailable, None)]);
+        // fork の `EAGAIN` の副原因は `primary` として 1 行に出る（SEC-4・REPAIR-4・#4702）。
+        let forked =
+            TraitError::new(ErrorCode::Internal, "x").with_detail(ErrorDetail::IsolationForkAgain);
+        let _ = ObservedCreateAudit::observe(Err(forked), log);
+        assert_eq!(
+            seen.borrow().last(),
+            Some(&(ErrorCode::Internal, Some(ErrorDetail::IsolationForkAgain)))
+        );
+        assert_eq!(
+            create_audit_failure_line(ErrorCode::Internal, Some(ErrorDetail::IsolationForkAgain)),
+            "{\"component\":\"plugin-cri\",\"event\":\"create_audit_record_failed\",\"outcome\":\"error\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\"}\n"
+        );
+        let line = create_audit_failure_line(ErrorCode::Unavailable, None);
         assert!(
             line.contains(r#""event":"create_audit_record_failed""#),
             "{line}"

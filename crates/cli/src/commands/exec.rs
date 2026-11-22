@@ -57,6 +57,8 @@
 //!
 //! - コマンドの標準入出力は `/dev/null` に固定（`exec.rs` のモジュール doc「未実装」）。cwd・ユーザーの指定も無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。担当は #2688）。
+//! - sink が失敗通知の 1 行を出せない場合（プロセス数の上限で通知の子もスレッドも作れない等）、`SinkFailed` の種別
+//!   （`isolation_fork_again` を含む）は運用者から見えない。CLI から期限つきで出す経路は #4929（SEC-4・REPAIR-4）。
 //! - rootful の起動（`start` が `PERMISSION_DENIED`）は対象外。healthcheck の配線は #2441。
 //! - 非 Linux は plugin 経由（#1869 の設計・TASK-125）。現状は他のコマンドと同じく fail-closed で失敗する。
 //! - 2 の起動オプション文書の読み取りは期限つきの作業スレッドで包まない（5 の単一スレッドの前提を保つため。healthcheck の exec 専用

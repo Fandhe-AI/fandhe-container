@@ -340,11 +340,22 @@ pub(crate) fn log_pasta_audit_unavailable(
     container: &str,
     code: ErrorCode,
 ) {
-    buffer.push(json_line(
-        "pasta_audit_unavailable",
-        container,
-        &[("code", Val::S(code.as_str()))],
-    ));
+    log_pasta_audit_unavailable_with(buffer, container, code, None);
+}
+
+/// [`log_pasta_audit_unavailable`] に、記録の失敗の副原因（fork の `EAGAIN` 等）を `"primary"` として足す版
+/// （副原因が無ければ同じ行。SEC-4・REPAIR-4・#4702）。
+pub(crate) fn log_pasta_audit_unavailable_with(
+    buffer: &PastaLogBuffer,
+    container: &str,
+    code: ErrorCode,
+    detail: Option<fandhe_container_core::traits::ErrorDetail>,
+) {
+    let mut fields = vec![("code", Val::S(code.as_str()))];
+    if let Some(d) = detail {
+        fields.push(("primary", Val::S(d.as_str())));
+    }
+    buffer.push(json_line("pasta_audit_unavailable", container, &fields));
 }
 
 // ---------------------------------------------------------------------------------------------

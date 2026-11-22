@@ -36,6 +36,9 @@
 //! - `record` は helper の応答を [`RECORD_WAIT_LIMIT`] まで待つ（helper の sink の最悪待ち時間と同じ）。応答が無ければ
 //!   helper を SIGKILL して以後の `record` を `Unavailable` で拒否する（ずれた応答を次の要求へ取り違えない。fail-closed）。
 //!   拒否の判定自体は呼び出し側で既に確定しており、本中継の失敗は判定を覆さない
+//! - 応答は成功・失敗・「主経路の fork が `EAGAIN` で失敗し代替経路も失敗」の 3 値。最後のものは親が `Internal` に
+//!   副原因 `ErrorDetail::IsolationForkAgain` を付けて返す（helper が通知 1 行を出せなくても種別が呼び出し元の
+//!   構造化ログに残る。SEC-4・REPAIR-2・REPAIR-4・#4702）。未知の値は従来の失敗として扱う
 //! - 親が終了すると socketpair が EOF になり helper も終了する。drop でも SIGKILL して回収を試みる
 //! - [`ControlAuditRelay::spawn_ignoring_stop_signals`]（#3300。plugin-cri と supervisor が使う〔#3415〕）の helper は SIGTERM・SIGINT を無視する（グループ・cgroup 宛ての
 //!   停止で先に死なない）。終わるのは本体の終了（EOF）か SIGKILL のとき。本体が死んだ後の残存は最悪 [`RECORD_WAIT_LIMIT`]
@@ -68,10 +71,16 @@ const FIXED_LEN: usize = 1 + 8 + 4 + 4 + 1;
 const ACK_OK: u8 = 1;
 /// helper の応答: 主経路・代替経路とも失敗した。
 const ACK_FAIL: u8 = 0;
+/// helper の応答: 主経路が fork の `EAGAIN`（`isolation_fork_again`）で失敗し、代替経路も失敗した（SEC-4・#4702）。
+/// 親は `Internal` に副原因 `ErrorDetail::IsolationForkAgain` を付けて返す（helper が通知 1 行を出せなかった場合も
+/// 親の構造化ログに種別が残る）。
+const ACK_FAIL_FORK_AGAIN: u8 = 2;
 /// helper が fd 3 以上を閉じられなかったときの終了コード。
 const CLOSE_FDS_FAILED_EXIT: i32 = 3;
 /// helper が停止シグナル（SIGTERM・SIGINT）を無視にできなかったときの終了コード（親の `probe` が失敗として検出する）。
 const IGNORE_SIGNALS_FAILED_EXIT: i32 = 4;
+/// helper が起動時の `RLIMIT_NPROC` の soft を設定できなかったときの終了コード（結合試験専用の口だけが設定を求める）。
+const NPROC_FAILED_EXIT: i32 = 5;
 /// 回収待ちの上限（drop 時）。
 const REAP_WAIT: Duration = Duration::from_secs(1);
 
@@ -641,15 +650,16 @@ fn serve(mut stream: UnixStream, sink: &FileAuditSink) -> i32 {
                 return 1;
             }
         }
-        let ok = if head.first() == Some(&TAG_PROBE) {
-            id_len == 0 && sink.probe_primary().is_ok()
+        let ack = if head.first() == Some(&TAG_PROBE) {
+            if id_len == 0 && sink.probe_primary().is_ok() {
+                ACK_OK
+            } else {
+                ACK_FAIL
+            }
         } else {
-            decode(&frame).is_some_and(|r| sink.record(&r).is_ok())
+            decode(&frame).map_or(ACK_FAIL, |r| ack_for(&sink.record_detailed(&r)))
         };
-        if stream
-            .write_all(&[if ok { ACK_OK } else { ACK_FAIL }])
-            .is_err()
-        {
+        if stream.write_all(&[ack]).is_err() {
             return 1;
         }
     }
@@ -688,7 +698,7 @@ impl ControlAuditRelay {
     /// 本番の呼び出し元は無い（supervisor・plugin-cri とも停止シグナルを無視する [`ControlAuditRelay::spawn_ignoring_stop_signals`]
     /// を使う。#3415）。停止シグナルで死んでよい用途（試験）向け。
     pub fn spawn(sink: FileAuditSink) -> Result<Self, TraitError> {
-        Self::spawn_inner(sink, false)
+        Self::spawn_inner(sink, false, None)
     }
 
     /// [`ControlAuditRelay::spawn`] と同じだが、helper が SIGTERM・SIGINT を `SIG_IGN` にしてから動く（#3300）。
@@ -703,10 +713,29 @@ impl ControlAuditRelay {
     /// 呼び出し元: plugin-cri の `open_audit_relay_in` と supervisor の `open_control_audit_relay`（#3415）。supervisor は
     /// 本体が停止シグナルのハンドラを持たず即座に死ぬため、守れるのは到着時に helper が書いている途中の 1 件に限る。
     pub fn spawn_ignoring_stop_signals(sink: FileAuditSink) -> Result<Self, TraitError> {
-        Self::spawn_inner(sink, true)
+        Self::spawn_inner(sink, true, None)
     }
 
-    fn spawn_inner(sink: FileAuditSink, ignore_stop: bool) -> Result<Self, TraitError> {
+    /// 結合試験専用: [`ControlAuditRelay::spawn`] と同じだが、helper が fork の直後に自分の `RLIMIT_NPROC` の soft だけを
+    /// `soft` にしてから動く（hard は変えない。helper の中の主経路の実 fork の `EAGAIN` の再現用。
+    /// `tests/audit_sink_isolation.rs`。#4702・SEC-4）。上限は起動時に決まり、リレーの通信には試験用の要求を持たない。
+    /// helper が上限を変えられなければ [`NPROC_FAILED_EXIT`] で終わり、以後の記録は helper 不在の失敗になる。
+    #[cfg(feature = "exec-test-support")]
+    #[doc(hidden)]
+    pub fn spawn_with_helper_nproc_soft_for_test(
+        sink: FileAuditSink,
+        soft: u64,
+    ) -> Result<Self, TraitError> {
+        Self::spawn_inner(sink, false, Some(soft))
+    }
+
+    /// `helper_nproc_soft` は結合試験専用の口（`ControlAuditRelay::spawn_with_helper_nproc_soft_for_test`）だけが
+    /// `Some` を渡す。
+    fn spawn_inner(
+        sink: FileAuditSink,
+        ignore_stop: bool,
+        helper_nproc_soft: Option<u64>,
+    ) -> Result<Self, TraitError> {
         let unavailable = || err(ErrorCode::Unavailable, "failed to start the audit relay");
         let (parent, child) = UnixStream::pair().map_err(|_| unavailable())?;
         let parent = dup_high(parent).ok_or_else(unavailable)?;
@@ -715,6 +744,11 @@ impl ControlAuditRelay {
             || {
                 if ignore_stop && sys::ignore_stop_signals().is_err() {
                     return IGNORE_SIGNALS_FAILED_EXIT;
+                }
+                if let Some(soft) = helper_nproc_soft
+                    && set_own_nproc_soft(soft).is_err()
+                {
+                    return NPROC_FAILED_EXIT;
                 }
                 if sys::close_fds_from_except(3, child.as_fd()).is_err() {
                     return CLOSE_FDS_FAILED_EXIT;
@@ -873,15 +907,41 @@ impl ControlAuditRelay {
                 "the audit relay did not answer in time",
             ));
         }
-        if ack == [ACK_OK] {
-            Ok(())
-        } else {
-            Err(err(
-                ErrorCode::Internal,
-                "the audit record was not persisted",
-            ))
-        }
+        ack_result(ack)
     }
+}
+
+/// helper 側: 自分の `RLIMIT_NPROC` の soft だけを `soft` にする（hard は変えない。#4702・SEC-4）。呼ぶのは
+/// 結合試験専用の起動口 `ControlAuditRelay::spawn_with_helper_nproc_soft_for_test` から起こした helper だけ。
+fn set_own_nproc_soft(soft: u64) -> Result<(), sys::SysError> {
+    let kind = crate::rlimits::RlimitKind::Nproc;
+    let (_, hard) = sys::get_rlimit_self(kind)?;
+    sys::set_rlimit_self(kind, soft, hard)
+}
+
+/// helper 側: 記録の結果を応答の 1 バイトへ写す。主経路の fork の `EAGAIN` だけ別の値で返す（SEC-4・#4702）。
+fn ack_for(result: &Result<(), super::AuditWriteFailure>) -> u8 {
+    match result {
+        Ok(()) => ACK_OK,
+        Err(f) if f.primary().kind() == super::AuditWriteErrorKind::IsolationForkAgain => {
+            ACK_FAIL_FORK_AGAIN
+        }
+        Err(_) => ACK_FAIL,
+    }
+}
+
+/// 親側: 応答の 1 バイトを結果へ写す。fork の `EAGAIN` は `Internal` に副原因を付ける（未知の値は従来の失敗）。
+fn ack_result(ack: [u8; 1]) -> Result<(), TraitError> {
+    let primary = match ack {
+        [ACK_OK] => return Ok(()),
+        [ACK_FAIL_FORK_AGAIN] => Some(super::AuditWriteErrorKind::IsolationForkAgain),
+        _ => None,
+    };
+    Err(super::file_sink::with_primary_kind(
+        ErrorCode::Internal,
+        "the audit record was not persisted",
+        primary,
+    ))
 }
 
 impl AuditSink for ControlAuditRelay {
@@ -918,6 +978,41 @@ impl Drop for ControlAuditRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEC-4・REPAIR-2・REPAIR-4・#4702: 主経路の fork の `EAGAIN` は helper の応答の別の値で往復し、親の失敗に
+    /// 副原因 `IsolationForkAgain` と文言の種別が残る。他の失敗・未知の値は副原因なしの従来の失敗、成功は成功のまま。
+    #[test]
+    fn sec4_4702_fork_again_survives_relay_ack() {
+        use super::super::{AuditWriteError, AuditWriteErrorKind as K, AuditWriteFailure};
+        use crate::traits::ErrorDetail;
+        let fail = |primary| {
+            Err(AuditWriteFailure::new(
+                AuditWriteError::new(primary),
+                AuditWriteError::new(K::Write),
+            ))
+        };
+        let got = |ack| {
+            ack_result([ack])
+                .map_err(|e| format!("{:?}:{}:{:?}", e.code(), e.message(), e.detail()))
+        };
+        assert_eq!(ack_for(&Ok(())), ACK_OK);
+        assert_eq!(got(ack_for(&Ok(()))), Ok(()));
+        assert_eq!(ack_for(&fail(K::IsolationForkAgain)), ACK_FAIL_FORK_AGAIN);
+        assert_eq!(
+            got(ack_for(&fail(K::IsolationForkAgain))),
+            Err(format!(
+                "Internal:the audit record was not persisted (primary: isolation_fork_again):{:?}",
+                Some(ErrorDetail::IsolationForkAgain)
+            ))
+        );
+        assert_eq!(ack_for(&fail(K::IsolationUnavailable)), ACK_FAIL);
+        for ack in [ACK_FAIL, 7] {
+            assert_eq!(
+                got(ack),
+                Err("Internal:the audit record was not persisted:None".into())
+            );
+        }
+    }
 
     /// REPAIR-5・SEC-4: 別の記録がロックを保持している間に短い絶対期限で呼んでも、期限 + 許容差以内に
     /// `Timeout` で戻り、helper へは何も送らない(取得後の再計算と、ロック取得自体の期限打ち切り)。

@@ -125,7 +125,7 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | `FileAuditSink` の戻り値 | `TraitError` の副原因 `ErrorDetail::IsolationForkAgain`（`detail()`）。両経路の失敗と、主経路の失敗の後の期限切れの `Timeout` に付く。`message` の末尾の `(primary: isolation_fork_again)` も残す |
 | `ControlAuditRelay` | helper が別の失敗応答（`ACK_FAIL_FORK_AGAIN`）を返し、親が `Internal` に同じ副原因を付ける。成功応答と待ちの期限は変えない |
 | 構造化ログ | supervisor の `rejection_audit_record_failed`・`pasta_audit_unavailable` と plugin-cri の `create_audit_record_failed` に、副原因があるときだけ `"primary":"isolation_fork_again"` を足す |
-| CLI の exec | **未配線（範囲外。#4929）**。`SinkFailed` を捨て、通知を sink に任せる経路のため、プロセス数の上限で通知の子もスレッドも作れないと種別は運用者から見えない。sink は通知を出せなかった失敗を受け手（`FileAuditSink::with_unnotified_hook`。欠け方は `NoticeGap`）へ渡せるが、CLI からの出し方（期限つきの受け渡し・断片の分離）は #4929 で設計する |
+| CLI の exec | **未配線（範囲外。#4929）**。`SinkFailed` を捨て、通知を sink に任せる経路のため、プロセス数の上限で通知の子もスレッドも作れないと種別は運用者から見えない。sink が通知を出せたかを呼び出し元へ返す仕組みと、CLI からの出し方（期限つきの受け渡し・断片の分離）は #4929 で設計する |
 
 残余: CLI の exec の経路では、通知の子もスレッドも作れないときの種別が残らない（#4906 で案 A を試したが、目印ファイルの期限・断片の順序づけの指摘が収束せず、利用者の判断〔2026-11-22〕で #4929 に切り出した）。
 

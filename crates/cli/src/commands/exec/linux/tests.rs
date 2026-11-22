@@ -557,12 +557,10 @@ fn sec4_production_sink_factory_opens_state_root() {
     let base = TmpDir::new("sinkroot");
     let store = open(&base);
     let root = store.host_state_root().expect("root").to_path_buf();
-    assert!(production_sink(&root, &Unnotified::default()).is_ok());
+    assert!(production_sink(&root).is_ok());
     let missing_parent = base.0.join("no-such-parent").join("state");
     assert_eq!(
-        production_sink(&missing_parent, &Unnotified::default())
-            .err()
-            .map(|e| e.code()),
+        production_sink(&missing_parent).err().map(|e| e.code()),
         Some(ErrorCode::NotFound)
     );
 }
@@ -908,126 +906,4 @@ fn sup6_repair5_notify_failure_fails_closed() {
 fn repair5_hold_cap_covers_exec_max_timeout() {
     use fandhe_container_supervisor::control::protocol::MAX_EXEC_HOLD_SECS;
     const { assert!(super::super::super::args::EXEC_MAX_TIMEOUT_SECS <= MAX_EXEC_HOLD_SECS) };
-}
-
-/// SEC-4・REPAIR-4・#4702: sink が通知を出せなかった失敗は受け手が上限まで溜め、1 件 1 行の固定語彙の行になる
-/// （副原因は `primary`、断片の後は先に改行。`message` は載せない）。目印ファイルの行は完全一致だけを読み戻し、
-/// 他の行・未知の値は捨てる。取り出した後は空（二重に出さない）。
-#[test]
-fn sec4_4702_unnotified_failures_become_fixed_lines() {
-    use fandhe_container_core::audit_log::NoticeGap;
-    use fandhe_container_core::traits::ErrorDetail;
-    let unnotified: Unnotified = Arc::default();
-    let hook = collect_into(&unnotified);
-    let forked =
-        TraitError::new(ErrorCode::Internal, "secret").with_detail(ErrorDetail::IsolationForkAgain);
-    hook(&forked, NoticeGap::Missing);
-    hook(
-        &TraitError::new(ErrorCode::Timeout, "secret"),
-        NoticeGap::AfterFragment,
-    );
-    for _ in 0..UNNOTIFIED_CAP {
-        hook(
-            &TraitError::new(ErrorCode::Internal, "secret"),
-            NoticeGap::Missing,
-        );
-    }
-    let got = take_unnotified(&unnotified);
-    assert_eq!(got.len(), UNNOTIFIED_CAP);
-    assert!(take_unnotified(&unnotified).is_empty());
-    let lines = unnotified_lines(&got[..2]);
-    assert_eq!(
-        String::from_utf8(lines.clone()).unwrap(),
-        "{\"event\":\"exec_audit_record_failed\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\"}\n\
-         \n{\"event\":\"exec_audit_record_failed\",\"code\":\"TIMEOUT\"}\n"
-    );
-    assert_eq!(parse_unnotified_lines(&lines), got[..2].to_vec());
-    let mut noisy = b"{\"event\":\"exec_audit_record_failed\",\"code\":\"BOGUS\"}\n\
-        {\"event\":\"exec_audit_record_failed\",\"code\":\"INTERNAL\",\"primary\":\"x\"}\n\
-        \x1b[31mforged\n"
-        .to_vec();
-    noisy.extend_from_slice(&lines);
-    assert_eq!(parse_unnotified_lines(&noisy), got[..2].to_vec());
-    assert!(parse_unnotified_lines(&[0xff, b'\n']).is_empty());
-    // 改行で終わらない最後の要素は捨てる（途中で切れた行を受理しない）。
-    let mut cut = lines.clone();
-    cut.pop();
-    assert_eq!(parse_unnotified_lines(&cut), got[..1].to_vec());
-    assert!(leaves_fragment(None, 10));
-    assert!(leaves_fragment(Some(3), 10));
-    assert!(!leaves_fragment(Some(0), 10));
-    assert!(!leaves_fragment(Some(10), 10));
-}
-
-/// SEC-4・REPAIR-4・REPAIR-5・#4702: 親が保持する目印の fd から、子が書いた「最後まで走った」印と失敗の行を読み戻す。
-/// 印が無ければ走っていない扱い、上限を超えた行は読み戻さない。パスを FIFO に差し替えられても、保持した fd から
-/// 読むので待たない。
-#[test]
-fn sec4_4702_held_marker_reports_ran_and_unnotified_lines() {
-    use std::io::Write as _;
-    let dir = TmpDir::new("marker");
-    let path = dir.0.join("done");
-    let open = || {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap()
-    };
-    let items = [Unnoticed {
-        code: ErrorCode::Internal,
-        detail: Some(fandhe_container_core::traits::ErrorDetail::IsolationForkAgain),
-        after_fragment: false,
-    }];
-    let mut held = open();
-    assert_eq!(read_held_marker(&mut held), MarkerReport::default());
-    held.write_all(RESULT_DONE).unwrap();
-    held.write_all(&unnotified_lines(&items)).unwrap();
-    // 子が書いた後にパスを FIFO へ差し替えても、保持した fd から読む。
-    std::fs::remove_file(&path).unwrap();
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert_eq!(
-        read_held_marker(&mut held),
-        MarkerReport {
-            ran: true,
-            unnotified: items.to_vec()
-        }
-    );
-    std::fs::remove_file(&path).unwrap();
-    let mut held = open();
-    // 子は素性が一致する通常ファイルだけを開く。symlink・FIFO・別のファイルには書かない。
-    let id = marker_identity(&held.metadata().unwrap());
-    assert!(open_parent_marker(&path, &id).is_some());
-    assert!(open_parent_marker(&path, "0:0").is_none());
-    let link = dir.0.join("link");
-    std::os::unix::fs::symlink(&path, &link).unwrap();
-    assert!(open_parent_marker(&link, &id).is_none());
-    let fifo = dir.0.join("fifo");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let fifo_id = marker_identity(&std::fs::symlink_metadata(&fifo).unwrap());
-    assert!(open_parent_marker(&fifo, &fifo_id).is_none());
-    held.write_all(RESULT_DONE).unwrap();
-    held.write_all(&vec![b'\n'; UNNOTIFIED_MARKER_MAX as usize])
-        .unwrap();
-    assert_eq!(
-        read_held_marker(&mut held),
-        MarkerReport {
-            ran: true,
-            unnotified: Vec::new()
-        }
-    );
 }

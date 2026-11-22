@@ -51,17 +51,14 @@
 //!
 //! コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なる。見分けは **stderr の構造化エラー行の有無**
 //! （行があれば基盤側の失敗、無ければコマンドの終了コード。docker exec と同じ考え方）。`AuditDelivery::SinkFailed` のときの
-//! 固定スキーマ 1 行の通知は sink が 1 回だけ出す契約なので、本 module は出し直さない。ただし sink が通知を出せなかった
-//! 失敗（プロセス数の上限で通知の子もスレッドも作れない・期限切れ・書き込みの失敗等）は、sink の受け手
-//! （`with_unnotified_hook`）が溜め、5 の後に委譲スコープの子が結果の目印ファイル（tmpfs の通常ファイル。fork も
-//! スレッドも要らない）へ `exec_audit_record_failed` の行として書く。親は子の終了後に目印から読み戻した行を検証して
-//! 自分の stderr へ期限つきで出す（副原因 `isolation_fork_again` は `"primary"`。二重には出さない。出力先が期限を
-//! 超えて詰まっていれば行は欠ける。SEC-4・REPAIR-4・REPAIR-5・#4702）。
+//! 固定スキーマ 1 行の通知は sink が 1 回だけ出す契約なので、本 module は出し直さない。
 //!
 //! # 未実装・簡易実装（REPAIR-3）
 //!
 //! - コマンドの標準入出力は `/dev/null` に固定（`exec.rs` のモジュール doc「未実装」）。cwd・ユーザーの指定も無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。担当は #2688）。
+//! - sink が失敗通知の 1 行を出せない場合（プロセス数の上限で通知の子もスレッドも作れない等）、`SinkFailed` の種別
+//!   （`isolation_fork_again` を含む）は運用者から見えない。CLI から期限つきで出す経路は #4929（SEC-4・REPAIR-4）。
 //! - rootful の起動（`start` が `UNIMPLEMENTED`）は対象外。healthcheck の配線は #2441。
 //! - 非 Linux は plugin 経由（#1869 の設計・TASK-125）。現状は他のコマンドと同じく fail-closed で失敗する。
 //! - 2 の起動オプション文書の読み取りは期限つきの作業スレッドで包まない（5 の単一スレッドの前提を保つため。healthcheck の exec 専用
@@ -95,18 +92,15 @@ mod linux {
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
     use std::process::Command;
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use fandhe_container_core::audit_log::{
-        AuditSink, AuditedRejection, NoticeGap, UnnotifiedHook,
-    };
+    use fandhe_container_core::audit_log::{AuditSink, AuditedRejection};
     use fandhe_container_core::exec::{ChildExit, ExecCgroupName, ExecExit};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::OCI_EXIT_INTERNAL;
     use fandhe_container_core::traits::{
-        ContainerId, ContainerState, ErrorCode, ErrorDetail, GetStateRequest, StateRecord,
-        StateStore, TraitError,
+        ContainerId, ContainerState, ErrorCode, GetStateRequest, StateRecord, StateStore,
+        TraitError,
     };
     use fandhe_container_supervisor::container_options::store::launch_env_for;
     use fandhe_container_supervisor::control::listener::effective_uid;
@@ -156,220 +150,9 @@ mod linux {
         ) -> Result<ExecExit, AuditedRejection<TraitError>>
         + 'a;
 
-    /// 本番の記録先: `<状態ルート>/@audit.log` を主経路にする `FileAuditSink`（#1594）。通知 1 行を出せなかった失敗は
-    /// `unnotified` へ溜める（5 の後に [`run_exec`] が目印経由で親に出させる。#4702）。
-    fn production_sink(
-        root: &Path,
-        unnotified: &Unnotified,
-    ) -> Result<Box<dyn AuditSink>, TraitError> {
-        default_audit_sink(Some(root.to_path_buf())).map(|s| {
-            Box::new(s.with_unnotified_hook(collect_into(unnotified))) as Box<dyn AuditSink>
-        })
-    }
-
-    /// sink が通知 1 行を出せなかった失敗 1 件（固定語彙の値だけ。`message` は持たない。SEC-4・REPAIR-4・#4702）。
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct Unnoticed {
-        code: ErrorCode,
-        detail: Option<ErrorDetail>,
-        /// sink の短命スレッドが行の途中まで書いていた（出すときは先に改行を 1 つ書く）。
-        after_fragment: bool,
-    }
-
-    /// sink が通知 1 行を出せなかった失敗の置き場（SEC-4・REPAIR-4・#4702）。
-    type Unnotified = Arc<Mutex<Vec<Unnoticed>>>;
-
-    /// [`Unnotified`] に溜める件数の上限（1 回の exec の記録は拒否・終了シグナルの数件。超えた分は捨てる）。
-    const UNNOTIFIED_CAP: usize = 8;
-
-    /// 結果の目印ファイルから読み戻す行の上限（バイト。超えたら読み戻さない。DoS 対策）。
-    const UNNOTIFIED_MARKER_MAX: u64 = 4096;
-
-    /// 溜めた行を出すスレッドを待つ上限（stderr が満杯の pipe で読み手が止まっていても戻る。REPAIR-5）。
-    const UNNOTIFIED_DEADLINE: Duration = Duration::from_millis(500);
-
-    /// 行の固定の先頭（[`unnotified_lines`] と [`parse_unnotified_lines`] が共有する）。
-    const UNNOTIFIED_PREFIX: &str = "{\"event\":\"exec_audit_record_failed\",\"code\":\"";
-
-    /// `unnotified` へ溜める受け手。記録の呼び出しスレッド（単一スレッドの区間）から呼ばれるため、ロックは待たず
-    /// （`try_lock`）、書き込みもスレッドの起動もしない。
-    fn collect_into(unnotified: &Unnotified) -> UnnotifiedHook {
-        let unnotified = Arc::clone(unnotified);
-        Arc::new(move |e: &TraitError, gap: NoticeGap| {
-            if let Ok(mut g) = unnotified.try_lock()
-                && g.len() < UNNOTIFIED_CAP
-            {
-                g.push(Unnoticed {
-                    code: e.code(),
-                    detail: e.detail(),
-                    after_fragment: gap == NoticeGap::AfterFragment,
-                });
-            }
-        })
-    }
-
-    /// 溜めた失敗の行（1 件 1 行・LF 終端）。値は固定トークンだけで、`message` を含めない（ERR-1・ログ注入の回避）。
-    /// 断片の後の行は先に改行を 1 つ書く（断片と連結しない。REPAIR-4）。
-    fn unnotified_lines(items: &[Unnoticed]) -> Vec<u8> {
-        let mut out = String::new();
-        for u in items {
-            if u.after_fragment {
-                out.push('\n');
-            }
-            out.push_str(UNNOTIFIED_PREFIX);
-            out.push_str(u.code.as_str());
-            out.push('"');
-            if let Some(d) = u.detail {
-                out.push_str(&format!(",\"primary\":\"{}\"", d.as_str()));
-            }
-            out.push_str("}\n");
-        }
-        out.into_bytes()
-    }
-
-    /// [`unnotified_lines`] の逆。完全に一致する行だけを値へ戻し、他の行は捨てる（目印ファイルは子が書くが、内容を
-    /// そのまま親の stderr へ流さない。fail-closed）。空行は次の行が断片の後であることを表す。
-    fn parse_unnotified_lines(bytes: &[u8]) -> Vec<Unnoticed> {
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let mut after_fragment = false;
-        // 改行で終わる行だけを扱う（最後の改行の後ろの要素は、途中で切れた行か空なので捨てる）。
-        let complete = text.rsplit_once('\n').map_or("", |(head, _)| head);
-        for line in complete.split('\n') {
-            if line.is_empty() {
-                after_fragment = true;
-                continue;
-            }
-            let parsed = line
-                .strip_prefix(UNNOTIFIED_PREFIX)
-                .and_then(|rest| rest.split_once('"'))
-                .and_then(|(code, rest)| {
-                    let code = ErrorCode::from_name(code)?;
-                    let detail = match rest {
-                        "}" => None,
-                        _ => Some(ErrorDetail::from_name(
-                            rest.strip_prefix(",\"primary\":\"")?.strip_suffix("\"}")?,
-                        )?),
-                    };
-                    Some((code, detail))
-                });
-            if let Some((code, detail)) = parsed
-                && out.len() < UNNOTIFIED_CAP
-            {
-                out.push(Unnoticed {
-                    code,
-                    detail,
-                    after_fragment,
-                });
-            }
-            after_fragment = false;
-        }
-        out
-    }
-
-    /// 溜めた失敗を取り出す（以後は空。二重に出さない）。
-    fn take_unnotified(unnotified: &Unnotified) -> Vec<Unnoticed> {
-        unnotified
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default()
-    }
-
-    /// 失敗の行を stderr へ期限つきで出す（SEC-4・REPAIR-4・REPAIR-5・#4702）。
-    ///
-    /// 別スレッドで書いて [`UNNOTIFIED_DEADLINE`] まで待ち、超えたら待たずに戻る（詰まったスレッドは取り残すが、CLI は
-    /// この後すぐ終わる）。スレッドを起動できなければ、待たずに書ける出力先（AF_UNIX socket）にだけ 1 回書く。
-    /// 委譲スコープの子はこれを使わず、行を結果の目印ファイルへ書いて親に出させる（[`write_result_marker`]。子の
-    /// stderr は親が読む pipe で、スレッドを作れないとき待たずに書けないため）。
-    fn emit_unnotified(items: &[Unnoticed]) {
-        if items.is_empty() {
-            return;
-        }
-        let bytes = unnotified_lines(items);
-        let len = bytes.len();
-        // 書けたバイト数を返す（最初の失敗で止める。`write_all` は書けた量を返さない）。
-        let (tx, rx) = std::sync::mpsc::channel::<usize>();
-        let job = bytes.clone();
-        let spawned = std::thread::Builder::new()
-            .name("exec-audit-notice".into())
-            .spawn(move || {
-                use std::io::Write as _;
-                let mut err = std::io::stderr().lock();
-                let mut written = 0usize;
-                while let Some(rest) = job.get(written..).filter(|r| !r.is_empty()) {
-                    match err.write(rest) {
-                        Ok(0) => break,
-                        Ok(n) => written = written.saturating_add(n),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
-                let _ = err.flush();
-                let _ = tx.send(written);
-            });
-        let written = if spawned.is_ok() {
-            // 期限内に終わらなければ書き続けうるので、断片が残るものとして扱う。
-            rx.recv_timeout(UNNOTIFIED_DEADLINE).ok()
-        } else {
-            #[cfg(feature = "plugin")]
-            let sent = fandhe_container_plugin::write_stderr_nonblocking(&bytes).unwrap_or(0);
-            #[cfg(not(feature = "plugin"))]
-            let sent = 0;
-            Some(sent)
-        };
-        if leaves_fragment(written, len) {
-            super::super::mark_stderr_fragment();
-        }
-    }
-
-    /// stderr へ `len` バイトの行を書いた結果 `written`（期限切れは `None`）が、改行で終わらない断片を残し得るか。
-    /// 残し得るなら `main` が結果の JSON の前に改行で分離する（ERR-1・REPAIR-4・#4702）。
-    fn leaves_fragment(written: Option<usize>, len: usize) -> bool {
-        match written {
-            None => true,
-            Some(n) => n > 0 && n < len,
-        }
-    }
-
-    /// 子が結果の目印ファイルの先頭に書く印（「CLI として最後まで走った」。続けて失敗の行が並ぶ）。
-    const RESULT_DONE: &[u8] = b"done\n";
-
-    /// 結果の目印ファイルの中身（[`read_held_marker`] の戻り値）。
-    #[derive(Debug, Default, PartialEq, Eq)]
-    struct MarkerReport {
-        /// 子が最後まで走った（先頭が [`RESULT_DONE`]）。
-        ran: bool,
-        /// 子の sink が通知を出せなかった失敗（上限 [`UNNOTIFIED_MARKER_MAX`] を超えたら空）。
-        unnotified: Vec<Unnoticed>,
-    }
-
-    /// 親が排他作成して保持している目印ファイル `file` を先頭から読む（パスで開き直さない。FIFO・symlink に
-    /// 差し替えられても待たない。読み取りは上限 [`UNNOTIFIED_MARKER_MAX`] + 1 バイト。REPAIR-5・#4702）。
-    fn read_held_marker(file: &mut std::fs::File) -> MarkerReport {
-        use std::io::{Read as _, Seek as _};
-        let mut buf = Vec::new();
-        let read = file.rewind().and_then(|()| {
-            (&mut *file)
-                .take(UNNOTIFIED_MARKER_MAX + 1)
-                .read_to_end(&mut buf)
-        });
-        let Ok(n) = read else {
-            return MarkerReport::default();
-        };
-        let Some(rest) = buf.strip_prefix(RESULT_DONE) else {
-            return MarkerReport::default();
-        };
-        let unnotified = if (n as u64) <= UNNOTIFIED_MARKER_MAX {
-            parse_unnotified_lines(rest)
-        } else {
-            Vec::new()
-        };
-        MarkerReport {
-            ran: true,
-            unnotified,
-        }
+    /// 本番の記録先: `<状態ルート>/@audit.log` を主経路にする `FileAuditSink`（#1594）。
+    fn production_sink(root: &Path) -> Result<Box<dyn AuditSink>, TraitError> {
+        default_audit_sink(Some(root.to_path_buf())).map(|s| Box::new(s) as Box<dyn AuditSink>)
     }
 
     /// 本番の実行役: supervisor の通しの入口（launch 時 env を重ねる版。healthcheck と同じ env の規則。#2713）。
@@ -487,8 +270,7 @@ mod linux {
             sink.as_ref(),
         ) {
             Ok(exit) => Ok(child_exit_code(exit.child_exit())),
-            // 拒否は記録の成否に関わらず覆らない。記録の失敗の通知は sink が 1 回だけ出す（ここでは出し直さない。
-            // sink が出せなかった分は呼び出し元が 5 の後に出す。#4702）。
+            // 拒否は記録の成否に関わらず覆らない。記録の失敗の通知は sink が 1 回だけ出す（ここでは出し直さない）。
             Err(AuditedRejection { error, .. }) => Err(error),
         }
     }
@@ -527,9 +309,6 @@ mod linux {
     /// systemd-run 自身の失敗（スコープ登録の失敗・user マネージャの stale ソケット等）は、子の CLI が走らないため
     /// 目印が作られず、親が「コマンドの失敗」と取り違えない（終了コード 1〜10 は ERR-2 と重なるため。ERR-2・SUP-6）。
     const RESULT_FILE_ENV: &str = "FANDHE_CONTAINER_EXEC_RESULT_FILE";
-    /// 親が排他作成した目印ファイルの素性（`<st_dev>:<st_ino>`。環境変数）。子は開いた fd がこれと一致する通常ファイル
-    /// のときだけ書く（パスが差し替えられても、親が確保したファイル以外へ書かない。SEC-1・#4702）。
-    const RESULT_FILE_ID_ENV: &str = "FANDHE_CONTAINER_EXEC_RESULT_FILE_ID";
     /// 再実行した子へ渡す絶対期限（`/proc/uptime` の経過時間による、ミリ秒の単調な絶対時刻。`CLOCK_BOOTTIME` で
     /// 同一ホストの別プロセスと比較できる）。子は実行開始時にここから残り時間を算出し、`--timeout` と小さい方を
     /// 全体の期限にする（延長はしない）。残り時間そのものを渡すと、子の起動（D-Bus 接続・scope 登録）に使った時間が
@@ -637,48 +416,9 @@ mod linux {
         }
     }
 
-    /// 子が最後まで走ったことを、親が排他作成した目印ファイルへ書く（作らない。無ければ書かず、親は wrapper 失敗と判断する）。
-    ///
-    /// 先頭に [`RESULT_DONE`]、続けて sink が通知を出せなかった失敗の行 `lines`（[`unnotified_lines`]）を 1 回で書き、
-    /// 親が子の終了後に自分の stderr へ出す（SEC-4・REPAIR-4・#4702）。目印は `XDG_RUNTIME_DIR`（tmpfs）の通常ファイルで、
-    /// fork もスレッドも要らない。同じ uid の別プロセスがパスを FIFO に差し替えると open で止まり得るが、親の期限
-    /// （`--timeout` + 猶予）で子ごと止まる。目印の環境変数が無い（委譲スコープの外）なら `false` を返し、呼び出し側が
-    /// 自分で出す。
-    fn write_result_marker(lines: &[u8]) -> bool {
-        use std::io::Write as _;
-        let Some(path) = std::env::var_os(RESULT_FILE_ENV) else {
-            return false;
-        };
-        let expected = std::env::var(RESULT_FILE_ID_ENV).ok();
-        if let Some(mut f) = expected.and_then(|id| open_parent_marker(Path::new(&path), &id)) {
-            let mut buf = RESULT_DONE.to_vec();
-            buf.extend_from_slice(lines);
-            let _ = f.write_all(&buf);
-        }
-        true
-    }
-
-    /// 目印ファイルの素性の表現（`<st_dev>:<st_ino>`。[`RESULT_FILE_ID_ENV`]）。
-    fn marker_identity(m: &std::fs::Metadata) -> String {
-        use std::os::unix::fs::MetadataExt as _;
-        format!("{}:{}", m.dev(), m.ino())
-    }
-
-    /// 親が確保した目印ファイルを追記用に開く（SEC-1・REPAIR-5・#4702）。symlink を辿らず（`O_NOFOLLOW`）、FIFO でも
-    /// 待たない（`O_NONBLOCK`。書き込み専用の FIFO は読み手が無ければ `ENXIO`）。開いた fd が通常ファイル・リンク数 1・
-    /// 自分の uid 所有で、素性が `expected` と一致するときだけ返す（それ以外は書かない。親は wrapper 失敗と判断する）。
-    fn open_parent_marker(path: &Path, expected: &str) -> Option<std::fs::File> {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-        let flags = fandhe_container_core::open_flags::NofollowOpenFlags::current()?;
-        let f = std::fs::OpenOptions::new()
-            .append(true)
-            .custom_flags(flags.file_nofollow_nonblock())
-            .open(path)
-            .ok()?;
-        let m = f.metadata().ok()?;
-        let euid = effective_uid().ok()?;
-        (m.is_file() && m.nlink() == 1 && m.uid() == euid && marker_identity(&m) == expected)
-            .then_some(f)
+    /// 子が最後まで走ったことを示す目印を作る（`create_new` で既存・symlink を辿らない。失敗は親が wrapper 失敗と判断する）。
+    fn write_result_marker() {
+        write_marker(RESULT_FILE_ENV);
     }
 
     /// 開始行を stderr へ書く（環境変数が無ければ何もしない）。どの出力よりも前に呼ぶ。
@@ -693,6 +433,17 @@ mod linux {
         let mut err = std::io::stderr().lock();
         let _ = writeln!(err, "{START_LINE_PREFIX}{nonce}");
         let _ = err.flush();
+    }
+
+    /// 環境変数 `env` が指すパスへ目印ファイルを作る（無ければ何もしない）。
+    fn write_marker(env: &str) {
+        let Some(path) = std::env::var_os(env) else {
+            return;
+        };
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path);
     }
 
     /// 呼び出しプロセスを user マネージャの委譲スコープへ移すため、自分自身を `systemd-run --user --scope` で再実行する。
@@ -802,35 +553,8 @@ mod linux {
             .map_or(0, |d| d.as_nanos());
         let marker =
             Path::new(&xdg).join(format!("fandhe-exec-{}-{nanos}.done", std::process::id()));
-        // 目印は親が排他作成して開いたまま保持し、子の終了後はこの fd から読む（パスで開き直さない。REPAIR-5）。
-        let mut marker_file = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&marker)
-            {
-                Ok(f) => f,
-                Err(_) => {
-                    return fail(
-                        ErrorCode::Unavailable,
-                        "failed to prepare the result marker for the user scope command",
-                    );
-                }
-            }
-        };
-        let Ok(marker_meta) = marker_file.metadata() else {
-            let _ = std::fs::remove_file(&marker);
-            return fail(
-                ErrorCode::Unavailable,
-                "failed to prepare the result marker for the user scope command",
-            );
-        };
         let mut cmd = scoped_command(&systemd_run, &exe, std::env::args_os().skip(1), &xdg);
         cmd.env(RESULT_FILE_ENV, &marker);
-        cmd.env(RESULT_FILE_ID_ENV, marker_identity(&marker_meta));
         let start_nonce = format!("{}-{nanos}", std::process::id());
         cmd.env(START_NONCE_ENV, &start_nonce);
         // 絶対期限（親の開始時刻 + `--timeout`）を渡す。子は実行開始時に残りを算出するため、systemd-run の起動に
@@ -845,7 +569,6 @@ mod linux {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(_) => {
-                let _ = std::fs::remove_file(&marker);
                 return fail(
                     ErrorCode::Unavailable,
                     "failed to run the command in a user scope",
@@ -898,16 +621,8 @@ mod linux {
                 Err(e) => waited = Some(Err(e)),
             }
         }
-        // 子の終了を確かめられたときだけ目印を読む（確かめられなければ読まずに回収へ進む。REPAIR-5）。子の sink が
-        // 通知を出せなかった失敗は、子が目印に書いた行を親がここで出す（#4702）。
-        let report = match waited {
-            Some(Ok(_)) => read_held_marker(&mut marker_file),
-            _ => MarkerReport::default(),
-        };
-        drop(marker_file);
+        let ran = marker.exists();
         let _ = std::fs::remove_file(&marker);
-        emit_unnotified(&report.unnotified);
-        let ran = report.ran;
         match waited {
             None => {
                 let _ = kill_and_reap(&mut child);
@@ -940,28 +655,9 @@ mod linux {
         let recorder = OpRecorder::new();
         // 委譲スコープ内の子は、最初の出力として開始行を stderr へ書く（wrapper の診断と pipe 内の順序で見分ける）。
         write_start_line();
-        let unnotified: Unnotified = Arc::default();
-        let (exit, delegated) = run_exec_inner(global, args, started, &unnotified);
-        // 委譲スコープ内の子は、最後まで走ったことを親へ伝える（systemd-run 自身の失敗と見分ける）。sink が通知を
-        // 出せなかった失敗の行も目印に載せ、親に出させる。委譲スコープの外なら自分で出す（#4702）。
-        let unnotified = take_unnotified(&unnotified);
-        if std::env::var_os(RESULT_FILE_ENV).is_some() {
-            // 断片は子の stderr（親が読む pipe）に残る。子の結果の JSON の前に `main` が改行で分離するよう印を立て、
-            // 目印の行には改行を付けない（親が出す時点では断片は既に分離済み。REPAIR-4・#4702）。
-            if unnotified.iter().any(|u| u.after_fragment) {
-                super::super::mark_stderr_fragment();
-            }
-            let cleared: Vec<Unnoticed> = unnotified
-                .iter()
-                .map(|u| Unnoticed {
-                    after_fragment: false,
-                    ..*u
-                })
-                .collect();
-            write_result_marker(&unnotified_lines(&cleared));
-        } else {
-            emit_unnotified(&unnotified);
-        }
+        let (exit, delegated) = run_exec_inner(global, args, started);
+        // 委譲スコープ内の子は、最後まで走ったことを親へ伝える（systemd-run 自身の失敗と見分ける）。
+        write_result_marker();
         // 委譲スコープでの再実行の親は、子が自分の分を記録するため記録しない（二重計上を避ける）。
         if !delegated {
             record_op(&recorder, "exec", is_ok(&exit), started);
@@ -989,12 +685,7 @@ mod linux {
 
     /// 戻り値の後ろは「計測を委譲スコープの子が行った」かどうか。`started` は exec の入口の時刻で、`--timeout` は
     /// ここを起点の全体期限として扱う（ストアのロック待ち等の準備も含める。REPAIR-5・CLI-1）。
-    fn run_exec_inner(
-        global: &GlobalArgs,
-        args: &ExecArgs,
-        started: Instant,
-        unnotified: &Unnotified,
-    ) -> (CliExit, bool) {
+    fn run_exec_inner(global: &GlobalArgs, args: &ExecArgs, started: Instant) -> (CliExit, bool) {
         let prepared = ContainerId::new(args.id.as_str())
             .and_then(|id| build_request(args).map(|request| (id, request)));
         let (id, request) = match prepared {
@@ -1035,11 +726,10 @@ mod linux {
             return (budget_exhausted(), false);
         };
         let source = production_exec_pidfd_source(&store);
-        let make_sink = |root: &Path| production_sink(root, unnotified);
         let result = exec_in_container(
             &store,
             source.as_ref(),
-            &make_sink,
+            &production_sink,
             &production_runner,
             &id,
             &request,

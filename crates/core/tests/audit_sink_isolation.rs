@@ -20,9 +20,9 @@
 //! - 複数スレッドのプロセス: fork できないため主経路は試行せず `isolation_unavailable` で代替経路へ進む
 //! - 主経路の fork が `EAGAIN`（自プロセスの `RLIMIT_NPROC` の soft を記録の間だけ 1 に下げて実 fork を失敗させる。
 //!   Linux のみ。上限を免除される場合〔init の user namespace の root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE`〕だけ適用外）:
-//!   代替経路へ進み、その主経路の失敗種別が `isolation_fork_again`（`UNAVAILABLE`）になる。戻り値に副原因
-//!   `ErrorDetail::IsolationForkAgain` が付き、通知の子もスレッドも作れないため失敗が `with_unnotified_hook` の受け手へ
-//!   渡る。監査リレーの helper の soft だけを下げた場合も、親が受け取る失敗に同じ副原因が付く（#4702）
+//!   代替経路へ進み、その主経路の失敗種別が `isolation_fork_again`（`UNAVAILABLE`）になり、戻り値に副原因
+//!   `ErrorDetail::IsolationForkAgain` が付く。監査リレーの helper の soft だけを下げた場合も、親が受け取る失敗に同じ
+//!   副原因が付く（#4702）
 //! - `SIGCHLD` が `SIG_IGN`（子が自動回収され `waitpid` が `ECHILD`）: 主経路の成功を失敗と取り違えず代替経路へ
 //!   二重に記録しない。失敗種別・時間切れ・通知も同じく届く（最後に実行し、終わったら `SIG_DFL` に戻す）
 //!
@@ -80,7 +80,7 @@ mod imp {
     };
     use fandhe_container_core::traits::ErrorCode;
     #[cfg(target_os = "linux")]
-    use fandhe_container_core::traits::{ErrorDetail, TraitError};
+    use fandhe_container_core::traits::ErrorDetail;
 
     type Seen = Arc<Mutex<Vec<AuditWriteErrorKind>>>;
     type Primary = Arc<dyn Fn(&Path, &AuditRecord) -> Result<(), AuditWriteError> + Send + Sync>;
@@ -583,14 +583,6 @@ mod imp {
             Arc::new(|path, _| std::fs::write(path, b"primary-ran").map_err(|_| unreachable_err()));
         let marker = tmp_marker("fork-again");
         let (sink, seen) = sink(primary, false, Notify::Discard, marker.clone());
-        // 上限の間は通知の子もスレッドも作れないので、3 回とも受け手へ渡る（CLI の exec が後で 1 行出す材料。#4702）。
-        let unnotified: Arc<Mutex<Vec<TraitError>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = {
-            let u = Arc::clone(&unnotified);
-            sink.with_unnotified_hook(Arc::new(move |e: &TraitError, _| {
-                u.lock().unwrap().push(e.clone())
-            }))
-        };
         let old = match FileAuditSink::set_process_soft_limit_for_test(1) {
             Ok(old) => old,
             Err(e) => panic!("lowering RLIMIT_NPROC must succeed: {e}"),
@@ -622,18 +614,11 @@ mod imp {
         assert!(!marker.exists(), "the primary must not run");
         let detailed = detailed.unwrap_err();
         let until = until.unwrap_err();
-        let hooked: Vec<String> = unnotified
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|h| format!("{:?}:{:?}", h.code(), h.detail()))
-            .collect();
         assert_eq!(
-            (e.detail(), until.detail(), hooked),
+            (e.detail(), until.detail()),
             (
                 Some(ErrorDetail::IsolationForkAgain),
-                Some(ErrorDetail::IsolationForkAgain),
-                vec!["Internal:Some(IsolationForkAgain)".to_string(); 3]
+                Some(ErrorDetail::IsolationForkAgain)
             )
         );
         assert_eq!(

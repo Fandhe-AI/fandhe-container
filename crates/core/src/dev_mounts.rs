@@ -60,6 +60,56 @@ pub struct ImplicitMountAttrs {
     pub noexec: bool,
 }
 
+/// `/dev` の tmpfs のモード（`sys::DevTmpfsCreate` と `mounts[]` の許可表〔`oci_runtime::implicit_mounts`〕が共有する唯一の定義。
+/// OS に依存しない。#1653・#4714）。
+pub(crate) const DEV_TMPFS_MODE: u32 = 0o755;
+/// `/dev` の tmpfs の大きさ（バイト。64 MiB。runc の `size=65536k` と同じ）。
+pub(crate) const DEV_TMPFS_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+/// devpts の pty スレーブのモード（`mode=`。`sys::DevptsCreate` と許可表が共有する。#1656・#4714）。
+pub(crate) const DEVPTS_MODE: u32 = 0o620;
+/// devpts の `/dev/pts/ptmx` のモード（`ptmxmode=`）。
+pub(crate) const DEVPTS_PTMXMODE: u32 = 0o666;
+
+/// devpts の `gid=` の指定（#1663 事後監査 P3。SEC-1・SEC-5）。
+///
+/// runc と同じ tty グループ（5）を渡すか、`gid` のキー自体を渡さない（カーネル既定。rootless で gid 5 が
+/// 写像されていないとき）かの 2 通りに型で限り、crate 内からも任意の gid を渡せないようにする。devpts の作成
+/// （`sys::DevptsCreate`）と `mounts[]` の許可表（`oci_runtime::implicit_mounts`）が共有する（OS に依存しない。#4714）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "only the Linux devpts and the mounts[] allowlist use it"
+    )
+)]
+pub(crate) enum DevptsGid {
+    /// `gid=5`（tty グループ）。
+    Tty,
+    /// `gid` のキーを渡さない。
+    Omitted,
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "only the Linux devpts and the mounts[] allowlist use it"
+    )
+)]
+impl DevptsGid {
+    /// tty グループの gid（runc の既定と同じ。設計ドラフト `dev-default-mounts.md` 3.3）。
+    pub(crate) const TTY_GID: u32 = 5;
+
+    /// `gid=` に渡す値（`Omitted` は `None`）。
+    pub(crate) const fn value(self) -> Option<u32> {
+        match self {
+            Self::Tty => Some(Self::TTY_GID),
+            Self::Omitted => None,
+        }
+    }
+}
+
 /// 暗黙マウントの件数（Landlock のルール本数の上限計算に使う）。
 pub const IMPLICIT_DEV_MOUNT_COUNT: usize = ImplicitDevMount::ALL.len();
 

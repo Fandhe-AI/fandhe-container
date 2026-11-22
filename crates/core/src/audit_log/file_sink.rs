@@ -1149,7 +1149,7 @@ impl AuditSink for FileAuditSink {
 
 /// 試験用の入口の `SysError` を型つきの [`std::io::Error`] へ写す（errno はそのまま、それ以外は `Unsupported`）。
 #[cfg(all(target_os = "linux", feature = "exec-test-support"))]
-pub(crate) fn sys_io_error(e: sys::SysError) -> std::io::Error {
+fn sys_io_error(e: sys::SysError) -> std::io::Error {
     match e {
         sys::SysError::Os(errno) => std::io::Error::from_raw_os_error(errno),
         _ => std::io::Error::from(std::io::ErrorKind::Unsupported),

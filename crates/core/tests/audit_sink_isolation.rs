@@ -638,7 +638,7 @@ mod imp {
 
     /// SEC-4・REPAIR-2・REPAIR-12・#4702: 監査リレーの helper の中で主経路の fork が `EAGAIN` になり代替経路も失敗すると、
     /// helper は別の失敗応答を返し、親は `Internal` に副原因 `IsolationForkAgain` を付けて受け取る（本物の helper と
-    /// ソケット越し）。helper の `RLIMIT_NPROC` の soft だけを `prlimit(2)` で 1 に下げる（本プロセスの上限は変えない）。
+    /// ソケット越し）。helper の `RLIMIT_NPROC` の soft だけを、試験用の要求で helper 自身に 1 へ下げさせる（本プロセスの上限は変えない）。
     /// 上限を戻した後の記録は成功する。副原因なしの失敗応答は単体試験（`control_relay` の
     /// `sec4_4702_fork_again_survives_relay_ack`）で見る。免除（root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE`）なら適用外を明示する。
     #[cfg(target_os = "linux")]

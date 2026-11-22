@@ -155,6 +155,11 @@ const NETNS_JOIN_EXTRA_LEN: usize = 1;
 /// exec の対象の拒否（`AuditEvent::ExecTarget`。SEC-4・SUP-6・CRI-2・SEC-1・#4819）の記録を示す先頭バイト。コンテナ ID の後に
 /// 理由の添字（`ViolationReason::EXEC_TARGET_REASONS` の位置 1）が付く。start の作業スレッドが出す pid の TARGET の解決の拒否。
 const TAG_EXEC_TARGET: u8 = 0x89;
+/// 結合試験専用: helper 自身の `RLIMIT_NPROC` の soft を変える要求（固定部だけ。秒の欄が新しい soft。応答は
+/// [`ACK_OK`] と前の soft〔u64 LE〕の 9 バイト、失敗は [`ACK_FAIL`] の 1 バイト。#4702・SEC-4）。feature
+/// `exec-test-support` の無いビルドの helper は他の未知の先頭バイトと同じく失敗を返す。
+#[cfg(feature = "exec-test-support")]
+const TAG_SET_NPROC_FOR_TEST: u8 = 0x8f;
 /// exec_target の枠だけが持つ追加部の長さ（理由の添字 1）。
 const EXEC_TARGET_EXTRA_LEN: usize = 1;
 
@@ -625,6 +630,13 @@ fn serve(mut stream: UnixStream, sink: &FileAuditSink) -> i32 {
         {
             return 1;
         }
+        #[cfg(feature = "exec-test-support")]
+        if head.first() == Some(&TAG_SET_NPROC_FOR_TEST) {
+            if stream.write_all(&set_own_nproc_for_test(&head)).is_err() {
+                return 1;
+            }
+            continue;
+        }
         let header_offset = match head.first() {
             Some(&TAG_MOUNT) => Some(0),
             // plugin_peer は追加部の先頭に理由の添字 1 バイトがあり、MountHeader はその後ろ。
@@ -761,25 +773,46 @@ impl ControlAuditRelay {
     }
 
     /// 結合試験専用: helper の `RLIMIT_NPROC` の soft だけを `soft` にし、前の soft を返す（helper の中の実 fork の
-    /// `EAGAIN` の再現用。`tests/audit_sink_isolation.rs`。#4702・SEC-4）。helper は本プロセスと同じ uid の子のため
-    /// 非特権でも `prlimit(2)` で変えられる。hard は変えないので、前の値を渡して呼び直せば戻せる。
+    /// `EAGAIN` の再現用。`tests/audit_sink_isolation.rs`。#4702・SEC-4）。hard は変えないので、前の値を渡して呼び直せば
+    /// 戻せる。
     ///
-    /// helper の回収は `broken` を立てた後の `kill_helper`（と drop）だけが行う。そこで状態のロックを持ったまま、
-    /// `broken` でないこと・helper が未回収の自分の子でまだ終わっていないことを確かめてから `prlimit` する（ロックの間は
-    /// 他のスレッドが `broken` を立てて回収できず、pid は再利用されない。満たさなければ変えずに `NotFound`）。
+    /// 変更は既存のソケットで helper 自身に要求し、helper が自分の上限を変える（親が数値 pid で他プロセスを指さない。
+    /// CORE-1）。応答の待ちは [`RECORD_WAIT_LIMIT`] まで。中継が使えない・応答が無い・helper が変えられなかったときは
+    /// `Other` の失敗（応答が無ければ以後の記録と同じく `broken` にして helper を止める）。
     #[cfg(feature = "exec-test-support")]
     #[doc(hidden)]
     pub fn set_helper_process_soft_limit_for_test(&self, soft: u64) -> std::io::Result<u64> {
-        let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
-        let state = self.state.lock().map_err(|_| not_found())?;
-        if state.broken || !is_unreaped_own_child(sys::wait_pid_nohang(self.pid)) {
-            return Err(not_found());
+        let fail = |m: &'static str| std::io::Error::other(m);
+        let mut state = self.state.lock().map_err(|_| fail("relay lock poisoned"))?;
+        if state.broken {
+            return Err(fail("relay is unavailable"));
         }
-        let kind = crate::rlimits::RlimitKind::Nproc;
-        let io = super::file_sink::sys_io_error;
-        let (old, hard) = sys::get_rlimit_of(self.pid, kind).map_err(io)?;
-        sys::set_rlimit_of(self.pid, kind, soft, hard).map_err(io)?;
-        Ok(old)
+        let mut frame = [0u8; FIXED_LEN];
+        frame[0] = TAG_SET_NPROC_FOR_TEST;
+        frame[1..9].copy_from_slice(&soft.to_le_bytes());
+        let mut reply = [0u8; 9];
+        let answered = state
+            .stream
+            .set_write_timeout(Some(RECORD_WAIT_LIMIT))
+            .is_ok()
+            && state.stream.write_all(&frame).is_ok()
+            && state
+                .stream
+                .set_read_timeout(Some(RECORD_WAIT_LIMIT))
+                .is_ok()
+            && state.stream.read_exact(&mut reply[..1]).is_ok()
+            && (reply[0] != ACK_OK || state.stream.read_exact(&mut reply[1..]).is_ok());
+        if !answered {
+            state.broken = true;
+            drop(state);
+            self.kill_helper();
+            return Err(fail("relay did not answer the limit request"));
+        }
+        if reply[0] != ACK_OK {
+            return Err(fail("relay helper could not change its limit"));
+        }
+        let old: [u8; 8] = reply[1..].try_into().map_err(|_| fail("short reply"))?;
+        Ok(u64::from_le_bytes(old))
     }
 
     /// helper の PID。呼び出し元（supervisor）が cgroup の退避で自プロセスと一緒に移す対象として宣言する
@@ -904,6 +937,30 @@ impl ControlAuditRelay {
             ));
         }
         ack_result(ack)
+    }
+}
+
+/// helper 側（結合試験専用）: 固定部の秒の欄を新しい soft として自分の `RLIMIT_NPROC` を変え、応答を作る（hard は
+/// 変えない。helper 自身に変えさせるので、親が数値 pid で他プロセスを指す窓が無い。#4702・SEC-4・CORE-1）。
+#[cfg(feature = "exec-test-support")]
+fn set_own_nproc_for_test(head: &[u8; FIXED_LEN]) -> Vec<u8> {
+    let kind = crate::rlimits::RlimitKind::Nproc;
+    let soft = head
+        .get(1..9)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_le_bytes);
+    let changed = soft.and_then(|soft| {
+        let (old, hard) = sys::get_rlimit_self(kind).ok()?;
+        sys::set_rlimit_self(kind, soft, hard).ok()?;
+        Some(old)
+    });
+    match changed {
+        Some(old) => {
+            let mut reply = vec![ACK_OK];
+            reply.extend_from_slice(&old.to_le_bytes());
+            reply
+        }
+        None => vec![ACK_FAIL],
     }
 }
 

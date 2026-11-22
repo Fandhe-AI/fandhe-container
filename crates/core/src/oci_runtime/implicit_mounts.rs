@@ -26,7 +26,9 @@
 //! - `/dev/shm` の供給を `--tmpfs /dev/shm` などで変えた起動では、config の `/dev/shm` の tmpfs の項目を拒否する
 //!   （既定の属性で照合できないため。[`DevShmSupply::Customized`]）
 //! - 数値の先頭ゼロ（2 桁以上）は拒否する（カーネルは `size=`・`gid=` を基数 0 で読み、8 進になる）
-//! - `/dev/shm` に `size=` が無い指定（moby の既定）は受ける。供給する大きさは変えない（#4715 で扱いを確定する）
+//! - `/dev/shm` の `size=` が供給する大きさ（`--shm-size` か既定の 64 MiB）と違えば、`--shm-size` の経路を案内する固定文言
+//!   で拒否する（[`ImplicitMountErrorKind::ShmSizeMismatch`]。#4715）
+//! - `/dev/shm` に `size=` が無い指定（moby の既定）は受ける。供給する大きさは変えない（#4715 で確定。大きさは供給側のまま）
 //! - 値は数値として比べる（`mode=` は 8 進、`size=` は `k`・`m`・`g` の接尾辞か単位なしのバイト数、`gid=` は 10 進）
 //! - 表に無い option・同じ option の重複・形式不正は拒否する。件数と長さは config の解析が上限を検証済み
 //!   （`CONFIG_MAX_MOUNT_OPTIONS`）
@@ -140,6 +142,9 @@ pub(crate) enum ImplicitMountErrorKind {
     DuplicateOption,
     /// その宛先の供給がコマンドラインのオプションで変えられている（既定の属性で照合できない）。
     CustomizedSupply,
+    /// `/dev/shm` の `size=` が供給する大きさ（`--shm-size` か既定の 64 MiB）と違う。大きさは `--shm-size` で決める
+    /// （#4715。config の値で載せ直さない）。
+    ShmSizeMismatch,
 }
 
 /// 暗黙の供給済み項目の options の拒否（位置と種類だけを持つ）。
@@ -193,6 +198,9 @@ impl fmt::Display for ImplicitMountError {
             ImplicitMountErrorKind::DuplicateOption => "option is specified more than once",
             ImplicitMountErrorKind::CustomizedSupply => {
                 "the implicitly supplied mount is customized by a command-line option"
+            }
+            ImplicitMountErrorKind::ShmSizeMismatch => {
+                "/dev/shm size is controlled by --shm-size and differs from the config"
             }
         };
         write!(f, "mounts[{}]: {what}", self.index)
@@ -306,7 +314,13 @@ fn check_value(
         ImplicitTarget::Dev(ImplicitDevMount::DevShm) => match key {
             "mode" => expect(parse_octal(value)? == TmpfsMode::DEFAULT.bits()),
             "size" => match supply.dev_shm {
-                DevShmSupply::Default { size_bytes } => expect(parse_size(value)? == size_bytes),
+                DevShmSupply::Default { size_bytes } => {
+                    if parse_size(value)? == size_bytes {
+                        Ok(())
+                    } else {
+                        Err(ImplicitMountErrorKind::ShmSizeMismatch)
+                    }
+                }
                 DevShmSupply::Customized => Err(ImplicitMountErrorKind::CustomizedSupply),
             },
             _ => unsupported,
@@ -485,7 +499,7 @@ mod tests {
         assert_eq!(check(SHM, &["mode=0777"], ROOTFUL), Err(K::ValueMismatch));
         assert_eq!(
             check(SHM, &["size=131072k"], ROOTFUL),
-            Err(K::ValueMismatch)
+            Err(K::ShmSizeMismatch)
         );
         let large = ImplicitSupply {
             dev_shm: DevShmSupply::Default {
@@ -543,7 +557,7 @@ mod tests {
             Err(K::MalformedValue)
         );
         assert_eq!(check(PTS, &["gid=05"], ROOTFUL), Err(K::MalformedValue));
-        assert_eq!(check(SHM, &["size=0"], ROOTFUL), Err(K::ValueMismatch));
+        assert_eq!(check(SHM, &["size=0"], ROOTFUL), Err(K::ShmSizeMismatch));
         assert_eq!(check(DEV, &["size=64M"], ROOTFUL), Ok(()));
         assert_eq!(
             check(DEV, &["exec", "noexec"], ROOTFUL),
@@ -578,6 +592,45 @@ mod tests {
         assert_eq!(check(DEV, &["nosuid", "mode=755"], custom), Ok(()));
     }
 
+    /// OCI-4・SEC-1・#4715: `/dev/shm` の `size=` は供給する大きさ（`--shm-size` 未指定なら既定の 64 MiB）と同じ値だけ
+    /// 受け、違えば `--shm-size` の経路を案内する固定文言で拒否する（config の値で載せ直さない）。`--shm-size` を指定した
+    /// 起動では、その値と一致すれば受け、違えば拒否する。`size=` が無ければ受ける（大きさは供給側のまま）。
+    #[test]
+    fn oci4_4715_dev_shm_size_follows_shm_size() {
+        let default = ImplicitSupply {
+            dev_shm: DevShmSupply::Default {
+                size_bytes: crate::tmpfs::DEFAULT_DEV_SHM_SIZE_BYTES,
+            },
+            ..ROOTFUL
+        };
+        assert_eq!(check(SHM, &["size=65536k"], default), Ok(()));
+        assert_eq!(
+            check(SHM, &["size=131072k"], default),
+            Err(K::ShmSizeMismatch)
+        );
+        assert_eq!(check(SHM, &["nosuid", "mode=1777"], default), Ok(()));
+        let shm_size_256m = ImplicitSupply {
+            dev_shm: DevShmSupply::Default {
+                size_bytes: 256 * 1024 * 1024,
+            },
+            ..ROOTFUL
+        };
+        assert_eq!(check(SHM, &["size=256m"], shm_size_256m), Ok(()));
+        assert_eq!(check(SHM, &["size=262144k"], shm_size_256m), Ok(()));
+        assert_eq!(
+            check(SHM, &["size=65536k"], shm_size_256m),
+            Err(K::ShmSizeMismatch)
+        );
+        let e = check_implicit_options(4, SHM, &["size=131072k".to_owned()], default)
+            .expect_err("size differs")
+            .to_trait_error();
+        assert_eq!(e.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            e.message(),
+            "mounts[4]: /dev/shm size is controlled by --shm-size and differs from the config"
+        );
+    }
+
     /// ERR-1・#4714: 拒否の code と message は位置と固定の英文だけで、config の値を含めない。
     #[test]
     fn err1_4714_messages_are_fixed() {
@@ -606,6 +659,10 @@ mod tests {
             (
                 K::CustomizedSupply,
                 "mounts[2]: the implicitly supplied mount is customized by a command-line option",
+            ),
+            (
+                K::ShmSizeMismatch,
+                "mounts[2]: /dev/shm size is controlled by --shm-size and differs from the config",
             ),
         ];
         for (kind, msg) in cases {

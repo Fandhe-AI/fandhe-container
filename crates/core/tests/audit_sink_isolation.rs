@@ -21,7 +21,7 @@
 //! - 主経路の fork が `EAGAIN`（自プロセスの `RLIMIT_NPROC` の soft を記録の間だけ 1 に下げて実 fork を失敗させる。
 //!   Linux のみ。上限を免除される場合〔init の user namespace の root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE`〕だけ適用外）:
 //!   代替経路へ進み、その主経路の失敗種別が `isolation_fork_again`（`UNAVAILABLE`）になり、戻り値に副原因
-//!   `ErrorDetail::IsolationForkAgain` が付く。監査リレーの helper の soft だけを下げた場合も、親が受け取る失敗に同じ
+//!   `ErrorDetail::IsolationForkAgain` が付く。監査リレーの helper を起動時に soft 1 で動かした場合も、親が受け取る失敗に同じ
 //!   副原因が付く（#4702）
 //! - `SIGCHLD` が `SIG_IGN`（子が自動回収され `waitpid` が `ECHILD`）: 主経路の成功を失敗と取り違えず代替経路へ
 //!   二重に記録しない。失敗種別・時間切れ・通知も同じく届く（最後に実行し、終わったら `SIG_DFL` に戻す）
@@ -638,8 +638,8 @@ mod imp {
 
     /// SEC-4・REPAIR-2・REPAIR-12・#4702: 監査リレーの helper の中で主経路の fork が `EAGAIN` になり代替経路も失敗すると、
     /// helper は別の失敗応答を返し、親は `Internal` に副原因 `IsolationForkAgain` を付けて受け取る（本物の helper と
-    /// ソケット越し）。helper の `RLIMIT_NPROC` の soft だけを、試験用の要求で helper 自身に 1 へ下げさせる（本プロセスの上限は変えない）。
-    /// 上限を戻した後の記録は成功する。副原因なしの失敗応答は単体試験（`control_relay` の
+    /// ソケット越し）。helper は起動時に自分の `RLIMIT_NPROC` の soft だけを 1 にしてから動く（本プロセスの上限は変えない。
+    /// リレーの通信に試験用の要求を持たない）。上限の無い helper では同じ記録が成功する。副原因なしの失敗応答は単体試験（`control_relay` の
     /// `sec4_4702_fork_again_survives_relay_ack`）で見る。免除（root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE`）なら適用外を明示する。
     #[cfg(target_os = "linux")]
     fn control_relay_reports_fork_again_of_the_helper() {
@@ -647,16 +647,11 @@ mod imp {
         let marker = tmp_marker("relay-fork-again");
         let primary: Primary =
             Arc::new(|path, _| std::fs::write(path, b"primary-ran").map_err(|_| unreachable_err()));
-        let (sink, _seen) = sink(primary, false, Notify::Discard, marker.clone());
-        let relay = ControlAuditRelay::spawn(sink).unwrap();
-        let old = match relay.set_helper_process_soft_limit_for_test(1) {
-            Ok(old) => old,
-            Err(e) => panic!("lowering RLIMIT_NPROC of the relay helper must succeed: {e}"),
-        };
+        let (limited_sink, _seen) = sink(primary, false, Notify::Discard, marker.clone());
+        let relay =
+            ControlAuditRelay::spawn_with_helper_nproc_soft_for_test(limited_sink, 1).unwrap();
         let limited = relay.record(&record());
-        if let Err(e) = relay.set_helper_process_soft_limit_for_test(old) {
-            panic!("restoring RLIMIT_NPROC of the relay helper must succeed: {e}");
-        }
+        drop(relay);
         let e = match limited {
             Ok(()) => {
                 const EXEMPT: u64 = (1 << 21) | (1 << 24);
@@ -672,17 +667,24 @@ mod imp {
             Err(e) => e,
         };
         assert!(!marker.exists(), "the primary must not run in the helper");
-        // 上限を戻した後は helper の主経路が成功する（上限が helper に残らない）。
-        let after = relay.record(&record());
+        // 対照: 上限の無い helper では同じ主経路が成功する（失敗は上限による）。
+        let primary: Primary =
+            Arc::new(|path, _| std::fs::write(path, b"primary-ran").map_err(|_| unreachable_err()));
+        let (free_sink, _seen) = sink(primary, false, Notify::Discard, marker.clone());
+        let after = ControlAuditRelay::spawn(free_sink)
+            .unwrap()
+            .record(&record());
         assert_eq!(
             (
                 format!("{:?}:{}:{:?}", e.code(), e.message(), e.detail()),
-                after
+                after,
+                std::fs::read(&marker).ok()
             ),
             (
                 "Internal:the audit record was not persisted (primary: isolation_fork_again):Some(IsolationForkAgain)"
                     .to_string(),
-                Ok(())
+                Ok(()),
+                Some(b"primary-ran".to_vec())
             )
         );
         println!(

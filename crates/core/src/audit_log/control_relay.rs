@@ -79,6 +79,8 @@ const ACK_FAIL_FORK_AGAIN: u8 = 2;
 const CLOSE_FDS_FAILED_EXIT: i32 = 3;
 /// helper が停止シグナル（SIGTERM・SIGINT）を無視にできなかったときの終了コード（親の `probe` が失敗として検出する）。
 const IGNORE_SIGNALS_FAILED_EXIT: i32 = 4;
+/// helper が起動時の `RLIMIT_NPROC` の soft を設定できなかったときの終了コード（結合試験専用の口だけが設定を求める）。
+const NPROC_FAILED_EXIT: i32 = 5;
 /// 回収待ちの上限（drop 時）。
 const REAP_WAIT: Duration = Duration::from_secs(1);
 
@@ -155,11 +157,6 @@ const NETNS_JOIN_EXTRA_LEN: usize = 1;
 /// exec の対象の拒否（`AuditEvent::ExecTarget`。SEC-4・SUP-6・CRI-2・SEC-1・#4819）の記録を示す先頭バイト。コンテナ ID の後に
 /// 理由の添字（`ViolationReason::EXEC_TARGET_REASONS` の位置 1）が付く。start の作業スレッドが出す pid の TARGET の解決の拒否。
 const TAG_EXEC_TARGET: u8 = 0x89;
-/// 結合試験専用: helper 自身の `RLIMIT_NPROC` の soft を変える要求（固定部だけ。秒の欄が新しい soft。応答は
-/// [`ACK_OK`] と前の soft〔u64 LE〕の 9 バイト、失敗は [`ACK_FAIL`] の 1 バイト。#4702・SEC-4）。feature
-/// `exec-test-support` の無いビルドの helper は他の未知の先頭バイトと同じく失敗を返す。
-#[cfg(feature = "exec-test-support")]
-const TAG_SET_NPROC_FOR_TEST: u8 = 0x8f;
 /// exec_target の枠だけが持つ追加部の長さ（理由の添字 1）。
 const EXEC_TARGET_EXTRA_LEN: usize = 1;
 
@@ -630,13 +627,6 @@ fn serve(mut stream: UnixStream, sink: &FileAuditSink) -> i32 {
         {
             return 1;
         }
-        #[cfg(feature = "exec-test-support")]
-        if head.first() == Some(&TAG_SET_NPROC_FOR_TEST) {
-            if stream.write_all(&set_own_nproc_for_test(&head)).is_err() {
-                return 1;
-            }
-            continue;
-        }
         let header_offset = match head.first() {
             Some(&TAG_MOUNT) => Some(0),
             // plugin_peer は追加部の先頭に理由の添字 1 バイトがあり、MountHeader はその後ろ。
@@ -708,7 +698,7 @@ impl ControlAuditRelay {
     /// 本番の呼び出し元は無い（supervisor・plugin-cri とも停止シグナルを無視する [`ControlAuditRelay::spawn_ignoring_stop_signals`]
     /// を使う。#3415）。停止シグナルで死んでよい用途（試験）向け。
     pub fn spawn(sink: FileAuditSink) -> Result<Self, TraitError> {
-        Self::spawn_inner(sink, false)
+        Self::spawn_inner(sink, false, None)
     }
 
     /// [`ControlAuditRelay::spawn`] と同じだが、helper が SIGTERM・SIGINT を `SIG_IGN` にしてから動く（#3300）。
@@ -723,10 +713,29 @@ impl ControlAuditRelay {
     /// 呼び出し元: plugin-cri の `open_audit_relay_in` と supervisor の `open_control_audit_relay`（#3415）。supervisor は
     /// 本体が停止シグナルのハンドラを持たず即座に死ぬため、守れるのは到着時に helper が書いている途中の 1 件に限る。
     pub fn spawn_ignoring_stop_signals(sink: FileAuditSink) -> Result<Self, TraitError> {
-        Self::spawn_inner(sink, true)
+        Self::spawn_inner(sink, true, None)
     }
 
-    fn spawn_inner(sink: FileAuditSink, ignore_stop: bool) -> Result<Self, TraitError> {
+    /// 結合試験専用: [`ControlAuditRelay::spawn`] と同じだが、helper が fork の直後に自分の `RLIMIT_NPROC` の soft だけを
+    /// `soft` にしてから動く（hard は変えない。helper の中の主経路の実 fork の `EAGAIN` の再現用。
+    /// `tests/audit_sink_isolation.rs`。#4702・SEC-4）。上限は起動時に決まり、リレーの通信には試験用の要求を持たない。
+    /// helper が上限を変えられなければ [`NPROC_FAILED_EXIT`] で終わり、以後の記録は helper 不在の失敗になる。
+    #[cfg(feature = "exec-test-support")]
+    #[doc(hidden)]
+    pub fn spawn_with_helper_nproc_soft_for_test(
+        sink: FileAuditSink,
+        soft: u64,
+    ) -> Result<Self, TraitError> {
+        Self::spawn_inner(sink, false, Some(soft))
+    }
+
+    /// `helper_nproc_soft` は結合試験専用の口（[`ControlAuditRelay::spawn_with_helper_nproc_soft_for_test`]）だけが
+    /// `Some` を渡す。
+    fn spawn_inner(
+        sink: FileAuditSink,
+        ignore_stop: bool,
+        helper_nproc_soft: Option<u64>,
+    ) -> Result<Self, TraitError> {
         let unavailable = || err(ErrorCode::Unavailable, "failed to start the audit relay");
         let (parent, child) = UnixStream::pair().map_err(|_| unavailable())?;
         let parent = dup_high(parent).ok_or_else(unavailable)?;
@@ -735,6 +744,11 @@ impl ControlAuditRelay {
             || {
                 if ignore_stop && sys::ignore_stop_signals().is_err() {
                     return IGNORE_SIGNALS_FAILED_EXIT;
+                }
+                if let Some(soft) = helper_nproc_soft
+                    && set_own_nproc_soft(soft).is_err()
+                {
+                    return NPROC_FAILED_EXIT;
                 }
                 if sys::close_fds_from_except(3, child.as_fd()).is_err() {
                     return CLOSE_FDS_FAILED_EXIT;
@@ -770,53 +784,6 @@ impl ControlAuditRelay {
             pid,
             pidfd,
         })
-    }
-
-    /// 結合試験専用: helper の `RLIMIT_NPROC` の soft だけを `soft` にし、前の soft を返す（helper の中の実 fork の
-    /// `EAGAIN` の再現用。`tests/audit_sink_isolation.rs`。#4702・SEC-4）。hard は変えないので、前の値を渡して呼び直せば
-    /// 戻せる。
-    ///
-    /// 変更は既存のソケットで helper 自身に要求し、helper が自分の上限を変える（親が数値 pid で他プロセスを指さない。
-    /// CORE-1）。応答の待ちは要求の開始からの単一の絶対期限で [`RECORD_WAIT_LIMIT`] まで。中継が使えない・応答が無い・
-    /// helper が変えられなかったときは `Other` の失敗（応答が無ければ以後の記録と同じく `broken` にして helper を止める）。
-    #[cfg(feature = "exec-test-support")]
-    #[doc(hidden)]
-    pub fn set_helper_process_soft_limit_for_test(&self, soft: u64) -> std::io::Result<u64> {
-        let fail = |m: &'static str| std::io::Error::other(m);
-        let mut state = self.state.lock().map_err(|_| fail("relay lock poisoned"))?;
-        if state.broken {
-            return Err(fail("relay is unavailable"));
-        }
-        let mut frame = [0u8; FIXED_LEN];
-        frame[0] = TAG_SET_NPROC_FOR_TEST;
-        frame[1..9].copy_from_slice(&soft.to_le_bytes());
-        let mut reply = [0u8; 9];
-        // 要求の開始時に絶対期限を決め、送信・ACK・旧上限値の各段で残り時間だけ待つ（`exchange_until` と同じ。
-        // ACK の直後に helper が止まっても、全体の待ちは RECORD_WAIT_LIMIT を超えない。REPAIR-5）。
-        let answer_by = Instant::now() + RECORD_WAIT_LIMIT;
-        let left = || {
-            answer_by
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1))
-        };
-        let answered = state.stream.set_write_timeout(Some(left())).is_ok()
-            && state.stream.write_all(&frame).is_ok()
-            && state.stream.set_read_timeout(Some(left())).is_ok()
-            && state.stream.read_exact(&mut reply[..1]).is_ok()
-            && (reply[0] != ACK_OK
-                || (state.stream.set_read_timeout(Some(left())).is_ok()
-                    && state.stream.read_exact(&mut reply[1..]).is_ok()));
-        if !answered {
-            state.broken = true;
-            drop(state);
-            self.kill_helper();
-            return Err(fail("relay did not answer the limit request"));
-        }
-        if reply[0] != ACK_OK {
-            return Err(fail("relay helper could not change its limit"));
-        }
-        let old: [u8; 8] = reply[1..].try_into().map_err(|_| fail("short reply"))?;
-        Ok(u64::from_le_bytes(old))
     }
 
     /// helper の PID。呼び出し元（supervisor）が cgroup の退避で自プロセスと一緒に移す対象として宣言する
@@ -944,32 +911,12 @@ impl ControlAuditRelay {
     }
 }
 
-/// helper 側（結合試験専用）: 固定部の秒の欄を新しい soft として自分の `RLIMIT_NPROC` を変え、応答を作る（hard は
-/// 変えない。helper 自身に変えさせるので、親が数値 pid で他プロセスを指す窓が無い。#4702・SEC-4・CORE-1）。
-///
-/// 要求は固定部だけで、本体長（末尾の `id_len`）が 0 でなければ上限を変えずに `ACK_FAIL` を返す（本体は `serve` が
-/// 読み終えているのでストリームはずれない。`TAG_PROBE` の `id_len == 0` と同じ。REPAIR-2）。
-#[cfg(feature = "exec-test-support")]
-fn set_own_nproc_for_test(head: &[u8; FIXED_LEN]) -> Vec<u8> {
+/// helper 側: 自分の `RLIMIT_NPROC` の soft だけを `soft` にする（hard は変えない。#4702・SEC-4）。呼ぶのは
+/// 結合試験専用の起動口 [`ControlAuditRelay::spawn_with_helper_nproc_soft_for_test`] から起こした helper だけ。
+fn set_own_nproc_soft(soft: u64) -> Result<(), sys::SysError> {
     let kind = crate::rlimits::RlimitKind::Nproc;
-    let soft = head
-        .get(1..9)
-        .and_then(|b| <[u8; 8]>::try_from(b).ok())
-        .map(u64::from_le_bytes)
-        .filter(|_| head.last() == Some(&0));
-    let changed = soft.and_then(|soft| {
-        let (old, hard) = sys::get_rlimit_self(kind).ok()?;
-        sys::set_rlimit_self(kind, soft, hard).ok()?;
-        Some(old)
-    });
-    match changed {
-        Some(old) => {
-            let mut reply = vec![ACK_OK];
-            reply.extend_from_slice(&old.to_le_bytes());
-            reply
-        }
-        None => vec![ACK_FAIL],
-    }
+    let (_, hard) = sys::get_rlimit_self(kind)?;
+    sys::set_rlimit_self(kind, soft, hard)
 }
 
 /// helper 側: 記録の結果を応答の 1 バイトへ写す。主経路の fork の `EAGAIN` だけ別の値で返す（SEC-4・#4702）。
@@ -1110,75 +1057,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), ErrorCode::Timeout);
         assert!(peer.read(&mut buf).is_err());
-    }
-
-    /// REPAIR-5・SEC-4・#4702: 試験用の上限変更は要求の開始からの単一の絶対期限で待つ。ACK を 2 秒遅れで返して
-    /// 旧上限値を返さない相手でも、全体は [`RECORD_WAIT_LIMIT`] + 1 秒未満で失敗し（段ごとに満額を待つと 2 秒 +
-    /// 上限になる）、以後は `broken` で使わない。
-    #[cfg(feature = "exec-test-support")]
-    #[test]
-    fn repair5_sec4_4702_limit_request_uses_one_absolute_deadline() {
-        let (parent, mut peer) = UnixStream::pair().unwrap();
-        let relay = ControlAuditRelay {
-            state: Mutex::new(State {
-                stream: parent,
-                broken: false,
-            }),
-            pid: 0x3fff_fff0,
-            pidfd: None,
-        };
-        let t = std::thread::spawn(move || {
-            let mut head = [0u8; FIXED_LEN];
-            peer.read_exact(&mut head).unwrap();
-            std::thread::sleep(Duration::from_secs(2));
-            peer.write_all(&[ACK_OK]).unwrap();
-            // 旧上限値は返さずに黙る（親が諦めて閉じるまで持つ）。
-            let mut rest = [0u8; 1];
-            let _ = peer.read(&mut rest);
-            head
-        });
-        let start = Instant::now();
-        let e = relay.set_helper_process_soft_limit_for_test(7).unwrap_err();
-        let took = start.elapsed();
-        assert_eq!(e.to_string(), "relay did not answer the limit request");
-        assert!(took >= RECORD_WAIT_LIMIT, "{took:?}");
-        assert!(
-            took < RECORD_WAIT_LIMIT + Duration::from_secs(1),
-            "{took:?}"
-        );
-        assert_eq!(
-            relay
-                .set_helper_process_soft_limit_for_test(7)
-                .unwrap_err()
-                .to_string(),
-            "relay is unavailable"
-        );
-        drop(relay);
-        let head = t.join().unwrap();
-        assert_eq!(head[0], TAG_SET_NPROC_FOR_TEST);
-        assert_eq!(head[1..9], 7u64.to_le_bytes());
-        assert_eq!(head[FIXED_LEN - 1], 0);
-    }
-
-    /// REPAIR-2・SEC-4・#4702: 試験用の上限変更の要求に本体（`id_len` が 0 でない）があれば、上限を変えずに
-    /// `ACK_FAIL` だけを返す（固定部だけの契約。`TAG_PROBE` と同じ）。
-    #[cfg(feature = "exec-test-support")]
-    #[test]
-    fn repair2_sec4_4702_limit_request_with_body_is_rejected_unchanged() {
-        let kind = crate::rlimits::RlimitKind::Nproc;
-        let before = sys::get_rlimit_self(kind).unwrap();
-        let mut head = [0u8; FIXED_LEN];
-        head[0] = TAG_SET_NPROC_FOR_TEST;
-        // 誤って適用されても試験プロセスを壊さない値（現在の soft の 1 つ下）。
-        head[1..9].copy_from_slice(&before.0.saturating_sub(1).to_le_bytes());
-        head[FIXED_LEN - 1] = 1;
-        let reply = set_own_nproc_for_test(&head);
-        let after = sys::get_rlimit_self(kind).unwrap();
-        if after != before {
-            let _ = sys::set_rlimit_self(kind, before.0, before.1);
-        }
-        assert_eq!(reply, vec![ACK_FAIL]);
-        assert_eq!(after, before);
     }
 
     /// SUP-1・SEC-4・CORE-1: 確認できない場合は送信 0 回（pidfd・pid どちらの送信手段でも同じ）。

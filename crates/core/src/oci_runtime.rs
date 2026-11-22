@@ -39,6 +39,7 @@ mod delete;
 mod error;
 mod image_refs;
 mod image_rootfs;
+mod implicit_mounts;
 mod kill;
 mod launch;
 mod launch_options;

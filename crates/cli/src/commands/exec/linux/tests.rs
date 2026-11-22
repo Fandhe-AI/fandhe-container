@@ -911,27 +911,59 @@ fn repair5_hold_cap_covers_exec_max_timeout() {
 }
 
 /// SEC-4・REPAIR-4・#4702: sink が通知を出せなかった失敗は受け手が上限まで溜め、1 件 1 行の固定語彙の行になる
-/// （副原因は `primary`。`message` は載せない）。
+/// （副原因は `primary`、断片の後は先に改行。`message` は載せない）。目印ファイルの行は完全一致だけを読み戻し、
+/// 他の行・未知の値は捨てる。取り出した後は空（二重に出さない）。
 #[test]
 fn sec4_4702_unnotified_failures_become_fixed_lines() {
+    use fandhe_container_core::audit_log::NoticeGap;
     use fandhe_container_core::traits::ErrorDetail;
     let unnotified: Unnotified = Arc::default();
     let hook = collect_into(&unnotified);
     let forked =
         TraitError::new(ErrorCode::Internal, "secret").with_detail(ErrorDetail::IsolationForkAgain);
-    hook(&forked);
-    hook(&TraitError::new(ErrorCode::Timeout, "secret"));
-    for _ in 0..UNNOTIFIED_CAP {
-        hook(&TraitError::new(ErrorCode::Internal, "secret"));
-    }
-    let got = unnotified.lock().unwrap().clone();
-    assert_eq!(got.len(), UNNOTIFIED_CAP);
-    assert_eq!(
-        String::from_utf8(unnotified_lines(&got[..2])).unwrap(),
-        "{\"event\":\"exec_audit_record_failed\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\"}\n\
-         {\"event\":\"exec_audit_record_failed\",\"code\":\"TIMEOUT\"}\n"
+    hook(&forked, NoticeGap::Missing);
+    hook(
+        &TraitError::new(ErrorCode::Timeout, "secret"),
+        NoticeGap::AfterFragment,
     );
-    // 出した後は空になる（二重に出さない）。
-    emit_unnotified(&unnotified);
-    assert!(unnotified.lock().unwrap().is_empty());
+    for _ in 0..UNNOTIFIED_CAP {
+        hook(
+            &TraitError::new(ErrorCode::Internal, "secret"),
+            NoticeGap::Missing,
+        );
+    }
+    let got = take_unnotified(&unnotified);
+    assert_eq!(got.len(), UNNOTIFIED_CAP);
+    assert!(take_unnotified(&unnotified).is_empty());
+    let lines = unnotified_lines(&got[..2]);
+    assert_eq!(
+        String::from_utf8(lines.clone()).unwrap(),
+        "{\"event\":\"exec_audit_record_failed\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\"}\n\
+         \n{\"event\":\"exec_audit_record_failed\",\"code\":\"TIMEOUT\"}\n"
+    );
+    assert_eq!(parse_unnotified_lines(&lines), got[..2].to_vec());
+    let mut noisy = b"{\"event\":\"exec_audit_record_failed\",\"code\":\"BOGUS\"}\n\
+        {\"event\":\"exec_audit_record_failed\",\"code\":\"INTERNAL\",\"primary\":\"x\"}\n\
+        \x1b[31mforged\n"
+        .to_vec();
+    noisy.extend_from_slice(&lines);
+    assert_eq!(parse_unnotified_lines(&noisy), got[..2].to_vec());
+    assert!(parse_unnotified_lines(&[0xff, b'\n']).is_empty());
+}
+
+/// SEC-4・REPAIR-4・#4702: 委譲スコープの子が目印に書いた行を、親は上限内なら読み戻し、上限を超えれば読まない。
+#[test]
+fn sec4_4702_marker_round_trips_unnotified_lines() {
+    let dir = TmpDir::new("marker");
+    let marker = dir.0.join("done");
+    let items = [Unnoticed {
+        code: ErrorCode::Internal,
+        detail: Some(fandhe_container_core::traits::ErrorDetail::IsolationForkAgain),
+        after_fragment: false,
+    }];
+    std::fs::write(&marker, unnotified_lines(&items)).unwrap();
+    assert_eq!(read_marker_unnotified(&marker), items.to_vec());
+    std::fs::write(&marker, vec![b'\n'; UNNOTIFIED_MARKER_MAX as usize + 1]).unwrap();
+    assert!(read_marker_unnotified(&marker).is_empty());
+    assert!(read_marker_unnotified(&dir.0.join("missing")).is_empty());
 }

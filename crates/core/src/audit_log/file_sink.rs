@@ -178,18 +178,31 @@ type FailureNotifier = Arc<dyn Fn(&AuditWriteFailure, Option<Instant>) -> Notice
 /// 失敗通知の 1 行を出せたか（[`FailureNotifier`] の戻り値。SEC-4・REPAIR-4・#4702）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Notice {
-    /// 子で出せた、または出力を始めた子・短命スレッドへ引き渡せた（以後の詰まりで行が欠けても出し直さない）。
+    /// 子で出せた、または出力を始めた子・期限内に書き終わらなかった短命スレッドへ引き渡した（以後の詰まりで行が
+    /// 欠けても出し直さない。部分的に書かれた行の二重出力を避ける）。
     Emitted,
-    /// 出せなかった（期限切れで開始しない・符号化の失敗・子もスレッドも作れない・出し直しの上限）。
-    Dropped,
+    /// 出せなかった（[`NoticeGap`] が欠け方を表す）。
+    Dropped(NoticeGap),
+}
+
+/// 失敗通知の 1 行の欠け方（[`UnnotifiedHook`] の第 2 引数。SEC-4・REPAIR-4・#4702）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NoticeGap {
+    /// 1 バイトも出ていない（期限切れで開始しない・符号化の失敗・子もスレッドも作れない・出し直しの上限・
+    /// 短命スレッドの書き込みが最初の 1 バイトから失敗した）。
+    Missing,
+    /// 短命スレッドが行の途中まで書いて失敗した（出力先には改行の無い断片が残る。後から出す側は改行を 1 つ
+    /// 付けてから出す）。
+    AfterFragment,
 }
 
 /// 両経路の失敗・期限切れで、失敗通知の 1 行を出せなかったときに呼ぶ受け手（[`FileAuditSink::with_unnotified_hook`]。
-/// 引数は呼び出し元へ返すのと同じ構造化エラー。SEC-4・REPAIR-4・#4702）。
+/// 引数は呼び出し元へ返すのと同じ構造化エラーと欠け方。SEC-4・REPAIR-4・#4702）。
 ///
 /// 呼ばれるのは記録の呼び出しスレッドの中で、子もスレッドも作れなかった直後のことがある。受け手は待たずに戻り
 /// （溜めて後で出す等）、ここで fork・スレッドの起動・ブロックし得る書き込みをしない。
-pub type UnnotifiedHook = Arc<dyn Fn(&TraitError) + Send + Sync>;
+pub type UnnotifiedHook = Arc<dyn Fn(&TraitError, NoticeGap) + Send + Sync>;
 /// 主経路の 1 回分の書き込み（パスを開いて 1 件追記）。隔離した子の中で実行される。
 type PrimaryStep = Arc<dyn Fn(&Path, &AuditRecord) -> Result<(), AuditWriteError> + Send + Sync>;
 /// 通知の出力先の生成関数（隔離した子の中で呼ぶ）。
@@ -737,11 +750,11 @@ fn isolated_notifier(out: NotifyOut, wait: Duration) -> FailureNotifier {
     Arc::new(move |failure, hard| {
         if hard.is_some_and(|h| Instant::now() >= h) {
             // 期限が尽きていれば開始しない（通知は欠ける。呼び出し側は Timeout を返す。REPAIR-5）。
-            return Notice::Dropped;
+            return Notice::Dropped(NoticeGap::Missing);
         }
         let mut line = Vec::new();
         if failure.write_json_line(&mut line).is_err() {
-            return Notice::Dropped;
+            return Notice::Dropped(NoticeGap::Missing);
         }
         let run = run_isolated_until(wait, hard, |mark_started| {
             let mut sink = out();
@@ -825,26 +838,36 @@ fn thread_line_emitter(
     Arc::new(move |line: Vec<u8>, hard: Option<Instant>| {
         // 期限が尽きていれば開始しない（REPAIR-5）。
         if hard.is_some_and(|h| Instant::now() >= h) {
-            return Notice::Dropped;
+            return Notice::Dropped(NoticeGap::Missing);
         }
         // 満杯なら待たずに捨てる。
         if in_flight.fetch_add(1, Ordering::AcqRel) >= cap {
             in_flight.fetch_sub(1, Ordering::AcqRel);
-            return Notice::Dropped;
+            return Notice::Dropped(NoticeGap::Missing);
         }
-        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        // 書けたバイト数を返す（最初の失敗で止める。`write_all` は書けた量を返さない）。
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<usize>(1);
         let make = Arc::clone(&make);
         let counter = Arc::clone(&in_flight);
         let baseline = current_threads();
+        let line_len = line.len();
         let spawned = std::thread::Builder::new()
             .name("audit-notify".into())
             .spawn(move || {
                 let mut out = make();
-                // 書き込み失敗は握りつぶす（拒否経路を止めない）。
-                let _ = out.write_all(&line);
+                // 書き込み失敗は拒否経路を止めず、書けた量だけを呼び出し側へ返す（REPAIR-4）。
+                let mut written = 0usize;
+                while let Some(rest) = line.get(written..).filter(|r| !r.is_empty()) {
+                    match out.write(rest) {
+                        Ok(0) => break,
+                        Ok(n) => written = written.saturating_add(n),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
                 let _ = out.flush();
                 counter.fetch_sub(1, Ordering::AcqRel);
-                let _ = ack_tx.try_send(());
+                let _ = ack_tx.try_send(written);
             });
         match spawned {
             Ok(handle) => {
@@ -852,18 +875,33 @@ fn thread_line_emitter(
                 let wait = hard.map_or(wait, |h| {
                     wait.min(h.saturating_duration_since(Instant::now()))
                 });
-                if ack_rx.recv_timeout(wait).is_ok() {
-                    let _ = handle.join();
-                    wait_thread_released(baseline, hard);
+                match ack_rx.recv_timeout(wait) {
+                    Ok(written) => {
+                        let _ = handle.join();
+                        wait_thread_released(baseline, hard);
+                        written_notice(written, line_len)
+                    }
+                    // 期限内に終わらなかったスレッドは書き続けうるため、出し直さない（二重出力を避ける）。
+                    Err(_) => Notice::Emitted,
                 }
-                Notice::Emitted
             }
             Err(_) => {
                 in_flight.fetch_sub(1, Ordering::AcqRel);
-                Notice::Dropped
+                Notice::Dropped(NoticeGap::Missing)
             }
         }
     })
+}
+
+/// 短命スレッドが書けたバイト数 `written`（行の長さ `len` のうち）を [`Notice`] へ写す（SEC-4・REPAIR-4・#4702）。
+fn written_notice(written: usize, len: usize) -> Notice {
+    if written >= len {
+        Notice::Emitted
+    } else if written == 0 {
+        Notice::Dropped(NoticeGap::Missing)
+    } else {
+        Notice::Dropped(NoticeGap::AfterFragment)
+    }
 }
 
 /// [`thread_line_emitter`] に符号化を足した通知器（ユニットテスト用。本番は [`isolated_notifier`] が使う）。
@@ -879,7 +917,7 @@ fn notifier_to(
         if failure.write_json_line(&mut line).is_ok() {
             emit(line, hard)
         } else {
-            Notice::Dropped
+            Notice::Dropped(NoticeGap::Missing)
         }
     })
 }
@@ -925,10 +963,10 @@ impl FileAuditSink {
 
     /// 通知を出せなかったなら受け手へ `error` を渡してから、`Err(error)` を返す。
     fn fail_with(&self, error: TraitError, notice: Notice) -> Result<(), TraitError> {
-        if notice == Notice::Dropped
+        if let Notice::Dropped(gap) = notice
             && let Some(hook) = &self.unnotified
         {
-            hook(&error);
+            hook(&error, gap);
         }
         Err(error)
     }
@@ -1183,14 +1221,17 @@ impl AuditSink for FileAuditSink {
         // 通知を出せなかった失敗は受け手（あれば）へも渡す（[`FileAuditSink::with_unnotified_hook`]。#4702）。
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return self.fail_with(timed_out(None), Notice::Dropped);
+            return self.fail_with(timed_out(None), Notice::Dropped(NoticeGap::Missing));
         }
         let primary = match self.write_primary_capped(record, Some(remaining), Some(deadline)) {
             Ok(()) => return Ok(()),
             Err(primary) => primary,
         };
         if Instant::now() >= deadline {
-            return self.fail_with(timed_out(Some(primary.kind())), Notice::Dropped);
+            return self.fail_with(
+                timed_out(Some(primary.kind())),
+                Notice::Dropped(NoticeGap::Missing),
+            );
         }
         let mut fallback = (self.fallback)();
         let failure = match fallback.record_fallback_until(record, &primary, deadline) {
@@ -1616,7 +1657,10 @@ mod tests {
         });
         let hooked: Arc<Mutex<Vec<TraitError>>> = Arc::new(Mutex::new(Vec::new()));
         let h = hooked.clone();
-        let sink = sink.with_unnotified_hook(Arc::new(move |e| h.lock().unwrap().push(e.clone())));
+        let sink = sink.with_unnotified_hook(Arc::new(move |e, gap| {
+            assert_eq!(gap, NoticeGap::Missing);
+            h.lock().unwrap().push(e.clone());
+        }));
         let e = sink
             .record_until(&sample(), Instant::now() + Duration::from_millis(50))
             .unwrap_err();
@@ -1634,11 +1678,61 @@ mod tests {
     fn deadline_notifier(notes: Notes) -> FailureNotifier {
         Arc::new(move |f, hard| {
             if hard.is_some_and(|h| Instant::now() >= h) {
-                return Notice::Dropped;
+                return Notice::Dropped(NoticeGap::Missing);
             }
             f.write_json_line(&mut *notes.lock().unwrap()).unwrap();
             Notice::Emitted
         })
+    }
+
+    /// `ok` バイトまで書いてから失敗する出力先（`ok` が 0 なら最初の書き込みから失敗する）。
+    struct FailAfter {
+        ok: usize,
+    }
+
+    impl Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.ok == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            let n = buf.len().min(self.ok);
+            self.ok -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// SEC-4・REPAIR-4・#4702: 短命スレッドの書き込みが失敗したら通知済みにせず、1 バイトも出ていなければ
+    /// `Missing`、行の途中までなら `AfterFragment` として受け手へ渡す。書き終えたら受け手は呼ばれない。
+    #[test]
+    fn sec4_4702_thread_write_failure_is_not_counted_as_notified() {
+        assert_eq!(written_notice(10, 10), Notice::Emitted);
+        assert_eq!(written_notice(0, 10), Notice::Dropped(NoticeGap::Missing));
+        assert_eq!(
+            written_notice(3, 10),
+            Notice::Dropped(NoticeGap::AfterFragment)
+        );
+        let run = |ok: usize| {
+            let gaps: Arc<Mutex<Vec<NoticeGap>>> = Arc::new(Mutex::new(Vec::new()));
+            let g = gaps.clone();
+            let sink = FileAuditSink::with_parts(
+                missing_path(),
+                Arc::new(|| Box::new(NoAuditFallback)),
+                notifier_to(
+                    move || Box::new(FailAfter { ok }),
+                    1,
+                    Duration::from_secs(5),
+                ),
+            )
+            .with_unnotified_hook(Arc::new(move |_, gap| g.lock().unwrap().push(gap)));
+            assert!(sink.record(&sample()).is_err());
+            gaps.lock().unwrap().clone()
+        };
+        assert_eq!(run(0), vec![NoticeGap::Missing]);
+        assert_eq!(run(5), vec![NoticeGap::AfterFragment]);
+        assert_eq!(run(usize::MAX), Vec::<NoticeGap>::new());
     }
 
     /// SEC-4・REPAIR-4・#4702: 受け手は通知を出せなかった失敗だけを受け取る（出せた失敗・成功では呼ばれない）。
@@ -1648,7 +1742,7 @@ mod tests {
         let hooked: Arc<Mutex<Vec<TraitError>>> = Arc::new(Mutex::new(Vec::new()));
         let hook = |h: &Arc<Mutex<Vec<TraitError>>>| -> UnnotifiedHook {
             let h = h.clone();
-            Arc::new(move |e| h.lock().unwrap().push(e.clone()))
+            Arc::new(move |e, _| h.lock().unwrap().push(e.clone()))
         };
         let dropping = FileAuditSink::with_parts(
             missing_path(),

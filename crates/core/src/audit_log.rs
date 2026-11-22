@@ -126,7 +126,9 @@ pub use coverage::{
     AuditCoveragePolicy, CoverageLayer, DegradeReason, KernelAuditLayerStatus, KernelAuditProbe,
     assess,
 };
-pub use file_sink::{AUDIT_LOG_FILE_NAME, FileAuditSink, RECORD_WAIT_LIMIT, UnnotifiedHook};
+pub use file_sink::{
+    AUDIT_LOG_FILE_NAME, FileAuditSink, NoticeGap, RECORD_WAIT_LIMIT, UnnotifiedHook,
+};
 pub use file_writer::{
     AUDIT_LINE_MAX_BYTES, AUDIT_LOG_MAX_BYTES, AuditFallback, AuditFileWriter, AuditWriteError,
     AuditWriteErrorKind, AuditWriteFailure, AuditWriteOutcome, NoAuditFallback, encode_json_line,

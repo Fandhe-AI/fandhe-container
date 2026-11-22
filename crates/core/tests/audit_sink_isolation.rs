@@ -587,7 +587,7 @@ mod imp {
         let unnotified: Arc<Mutex<Vec<TraitError>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = {
             let u = Arc::clone(&unnotified);
-            sink.with_unnotified_hook(Arc::new(move |e: &TraitError| {
+            sink.with_unnotified_hook(Arc::new(move |e: &TraitError, _| {
                 u.lock().unwrap().push(e.clone())
             }))
         };

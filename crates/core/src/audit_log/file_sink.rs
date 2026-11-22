@@ -771,10 +771,19 @@ fn isolated_notifier(out: NotifyOut, wait: Duration) -> FailureNotifier {
                 let mut separated = Vec::with_capacity(line.len().saturating_add(1));
                 separated.push(b'\n');
                 separated.extend_from_slice(&line);
-                threaded(separated, hard)
+                after_child_fragment(threaded(separated, hard))
             }
         }
     })
+}
+
+/// 通知の子が断片を書いた後の出し直しの結果。出し直しが 1 バイトも出せなければ（スレッドを作れない等）、
+/// 子の断片が残っているので `AfterFragment` として渡す（後から出す側が改行で分離する。REPAIR-4・#4702）。
+fn after_child_fragment(notice: Notice) -> Notice {
+    match notice {
+        Notice::Dropped(NoticeGap::Missing) => Notice::Dropped(NoticeGap::AfterFragment),
+        other => other,
+    }
 }
 
 /// 書き込み時に毎回 stderr をロックする `Write`（ロック取得も通知側で行う）。
@@ -1730,6 +1739,11 @@ mod tests {
             assert!(sink.record(&sample()).is_err());
             gaps.lock().unwrap().clone()
         };
+        assert_eq!(
+            after_child_fragment(Notice::Dropped(NoticeGap::Missing)),
+            Notice::Dropped(NoticeGap::AfterFragment)
+        );
+        assert_eq!(after_child_fragment(Notice::Emitted), Notice::Emitted);
         assert_eq!(run(0), vec![NoticeGap::Missing]);
         assert_eq!(run(5), vec![NoticeGap::AfterFragment]);
         assert_eq!(run(usize::MAX), Vec::<NoticeGap>::new());

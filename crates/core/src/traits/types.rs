@@ -216,12 +216,6 @@ impl ErrorDetail {
             Self::IsolationForkAgain => "isolation_fork_again",
         }
     }
-    /// [`Self::as_str`] の逆写像。完全一致だけを受け、未知の文字列は `None`（untrusted な行の読み戻しで使う。fail-closed）。
-    pub fn from_name(name: &str) -> Option<Self> {
-        [Self::IsolationForkAgain]
-            .into_iter()
-            .find(|d| d.as_str() == name)
-    }
 }
 
 /// [`TraitError`] が保持する `message` の最大バイト数（ERR-2・REPAIR-4・TASK-96.1・MS-6）。

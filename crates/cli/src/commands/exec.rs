@@ -235,7 +235,9 @@ mod linux {
         };
         let mut out = Vec::new();
         let mut after_fragment = false;
-        for line in text.split_terminator('\n') {
+        // 改行で終わる行だけを扱う（最後の改行の後ろの要素は、途中で切れた行か空なので捨てる）。
+        let complete = text.rsplit_once('\n').map_or("", |(head, _)| head);
+        for line in complete.split('\n') {
             if line.is_empty() {
                 after_fragment = true;
                 continue;
@@ -286,21 +288,48 @@ mod linux {
             return;
         }
         let bytes = unnotified_lines(items);
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let len = bytes.len();
+        // 書けたバイト数を返す（最初の失敗で止める。`write_all` は書けた量を返さない）。
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
         let job = bytes.clone();
         let spawned = std::thread::Builder::new()
             .name("exec-audit-notice".into())
             .spawn(move || {
                 use std::io::Write as _;
                 let mut err = std::io::stderr().lock();
-                let _ = err.write_all(&job).and_then(|()| err.flush());
-                let _ = tx.send(());
+                let mut written = 0usize;
+                while let Some(rest) = job.get(written..).filter(|r| !r.is_empty()) {
+                    match err.write(rest) {
+                        Ok(0) => break,
+                        Ok(n) => written = written.saturating_add(n),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = err.flush();
+                let _ = tx.send(written);
             });
-        if spawned.is_ok() {
-            let _ = rx.recv_timeout(UNNOTIFIED_DEADLINE);
+        let written = if spawned.is_ok() {
+            // 期限内に終わらなければ書き続けうるので、断片が残るものとして扱う。
+            rx.recv_timeout(UNNOTIFIED_DEADLINE).ok()
         } else {
             #[cfg(feature = "plugin")]
-            let _ = fandhe_container_plugin::write_stderr_nonblocking(&bytes);
+            let sent = fandhe_container_plugin::write_stderr_nonblocking(&bytes).unwrap_or(0);
+            #[cfg(not(feature = "plugin"))]
+            let sent = 0;
+            Some(sent)
+        };
+        if leaves_fragment(written, len) {
+            super::super::mark_stderr_fragment();
+        }
+    }
+
+    /// stderr へ `len` バイトの行を書いた結果 `written`（期限切れは `None`）が、改行で終わらない断片を残し得るか。
+    /// 残し得るなら `main` が結果の JSON の前に改行で分離する（ERR-1・REPAIR-4・#4702）。
+    fn leaves_fragment(written: Option<usize>, len: usize) -> bool {
+        match written {
+            None => true,
+            Some(n) => n > 0 && n < len,
         }
     }
 
@@ -498,6 +527,9 @@ mod linux {
     /// systemd-run 自身の失敗（スコープ登録の失敗・user マネージャの stale ソケット等）は、子の CLI が走らないため
     /// 目印が作られず、親が「コマンドの失敗」と取り違えない（終了コード 1〜10 は ERR-2 と重なるため。ERR-2・SUP-6）。
     const RESULT_FILE_ENV: &str = "FANDHE_CONTAINER_EXEC_RESULT_FILE";
+    /// 親が排他作成した目印ファイルの素性（`<st_dev>:<st_ino>`。環境変数）。子は開いた fd がこれと一致する通常ファイル
+    /// のときだけ書く（パスが差し替えられても、親が確保したファイル以外へ書かない。SEC-1・#4702）。
+    const RESULT_FILE_ID_ENV: &str = "FANDHE_CONTAINER_EXEC_RESULT_FILE_ID";
     /// 再実行した子へ渡す絶対期限（`/proc/uptime` の経過時間による、ミリ秒の単調な絶対時刻。`CLOCK_BOOTTIME` で
     /// 同一ホストの別プロセスと比較できる）。子は実行開始時にここから残り時間を算出し、`--timeout` と小さい方を
     /// 全体の期限にする（延長はしない）。残り時間そのものを渡すと、子の起動（D-Bus 接続・scope 登録）に使った時間が
@@ -617,12 +649,36 @@ mod linux {
         let Some(path) = std::env::var_os(RESULT_FILE_ENV) else {
             return false;
         };
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+        let expected = std::env::var(RESULT_FILE_ID_ENV).ok();
+        if let Some(mut f) = expected.and_then(|id| open_parent_marker(Path::new(&path), &id)) {
             let mut buf = RESULT_DONE.to_vec();
             buf.extend_from_slice(lines);
             let _ = f.write_all(&buf);
         }
         true
+    }
+
+    /// 目印ファイルの素性の表現（`<st_dev>:<st_ino>`。[`RESULT_FILE_ID_ENV`]）。
+    fn marker_identity(m: &std::fs::Metadata) -> String {
+        use std::os::unix::fs::MetadataExt as _;
+        format!("{}:{}", m.dev(), m.ino())
+    }
+
+    /// 親が確保した目印ファイルを追記用に開く（SEC-1・REPAIR-5・#4702）。symlink を辿らず（`O_NOFOLLOW`）、FIFO でも
+    /// 待たない（`O_NONBLOCK`。書き込み専用の FIFO は読み手が無ければ `ENXIO`）。開いた fd が通常ファイル・リンク数 1・
+    /// 自分の uid 所有で、素性が `expected` と一致するときだけ返す（それ以外は書かない。親は wrapper 失敗と判断する）。
+    fn open_parent_marker(path: &Path, expected: &str) -> Option<std::fs::File> {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let flags = fandhe_container_core::open_flags::NofollowOpenFlags::current()?;
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .custom_flags(flags.file_nofollow_nonblock())
+            .open(path)
+            .ok()?;
+        let m = f.metadata().ok()?;
+        let euid = effective_uid().ok()?;
+        (m.is_file() && m.nlink() == 1 && m.uid() == euid && marker_identity(&m) == expected)
+            .then_some(f)
     }
 
     /// 開始行を stderr へ書く（環境変数が無ければ何もしない）。どの出力よりも前に呼ぶ。
@@ -765,8 +821,16 @@ mod linux {
                 }
             }
         };
+        let Ok(marker_meta) = marker_file.metadata() else {
+            let _ = std::fs::remove_file(&marker);
+            return fail(
+                ErrorCode::Unavailable,
+                "failed to prepare the result marker for the user scope command",
+            );
+        };
         let mut cmd = scoped_command(&systemd_run, &exe, std::env::args_os().skip(1), &xdg);
         cmd.env(RESULT_FILE_ENV, &marker);
+        cmd.env(RESULT_FILE_ID_ENV, marker_identity(&marker_meta));
         let start_nonce = format!("{}-{nanos}", std::process::id());
         cmd.env(START_NONCE_ENV, &start_nonce);
         // 絶対期限（親の開始時刻 + `--timeout`）を渡す。子は実行開始時に残りを算出するため、systemd-run の起動に

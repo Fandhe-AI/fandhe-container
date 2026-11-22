@@ -583,7 +583,7 @@ const FAKE_EXEC_WRAPPER_BODY: &str = r#"d=$(dirname "$0")
 [ "$1 $2 $3 $4 $5 $6" = "--user --scope --quiet -p Delegate=yes --" ] || exit 99
 shift 6
 start() { printf '\036fandhe-exec-start:%s\n' "$FANDHE_CONTAINER_EXEC_START_NONCE" >&2; }
-marker() { : > "$FANDHE_CONTAINER_EXEC_RESULT_FILE"; }
+marker() { printf 'done\n' >> "$FANDHE_CONTAINER_EXEC_RESULT_FILE"; }
 noise() { echo 'Failed to connect to bus: No medium found' >&2; }
 . "$d/scenario""#;
 

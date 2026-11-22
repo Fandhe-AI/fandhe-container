@@ -949,6 +949,14 @@ fn sec4_4702_unnotified_failures_become_fixed_lines() {
     noisy.extend_from_slice(&lines);
     assert_eq!(parse_unnotified_lines(&noisy), got[..2].to_vec());
     assert!(parse_unnotified_lines(&[0xff, b'\n']).is_empty());
+    // 改行で終わらない最後の要素は捨てる（途中で切れた行を受理しない）。
+    let mut cut = lines.clone();
+    cut.pop();
+    assert_eq!(parse_unnotified_lines(&cut), got[..1].to_vec());
+    assert!(leaves_fragment(None, 10));
+    assert!(leaves_fragment(Some(3), 10));
+    assert!(!leaves_fragment(Some(0), 10));
+    assert!(!leaves_fragment(Some(10), 10));
 }
 
 /// SEC-4・REPAIR-4・REPAIR-5・#4702: 親が保持する目印の fd から、子が書いた「最後まで走った」印と失敗の行を読み戻す。
@@ -995,6 +1003,23 @@ fn sec4_4702_held_marker_reports_ran_and_unnotified_lines() {
     );
     std::fs::remove_file(&path).unwrap();
     let mut held = open();
+    // 子は素性が一致する通常ファイルだけを開く。symlink・FIFO・別のファイルには書かない。
+    let id = marker_identity(&held.metadata().unwrap());
+    assert!(open_parent_marker(&path, &id).is_some());
+    assert!(open_parent_marker(&path, "0:0").is_none());
+    let link = dir.0.join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(open_parent_marker(&link, &id).is_none());
+    let fifo = dir.0.join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fifo_id = marker_identity(&std::fs::symlink_metadata(&fifo).unwrap());
+    assert!(open_parent_marker(&fifo, &fifo_id).is_none());
     held.write_all(RESULT_DONE).unwrap();
     held.write_all(&vec![b'\n'; UNNOTIFIED_MARKER_MAX as usize])
         .unwrap();

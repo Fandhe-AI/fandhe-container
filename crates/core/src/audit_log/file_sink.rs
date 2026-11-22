@@ -122,7 +122,7 @@ use std::time::{Duration, Instant};
 use crate::state_store::{FileStateStore, StateRoot};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::sys;
-use crate::traits::TraitError;
+use crate::traits::{ErrorDetail, TraitError};
 
 use super::{
     AuditFallback, AuditFileWriter, AuditRecord, AuditSink, AuditWriteError, AuditWriteErrorKind,
@@ -172,7 +172,24 @@ pub const RECORD_WAIT_LIMIT: Duration = PRIMARY_WRITE_TIMEOUT
 
 type FallbackFactory = Arc<dyn Fn() -> Box<dyn AuditFallback> + Send + Sync>;
 /// 失敗通知器。第 2 引数は絶対期限（`record_until` 経由のとき `Some`。通知の全段階がこれを超えない）。
-type FailureNotifier = Arc<dyn Fn(&AuditWriteFailure, Option<Instant>) + Send + Sync>;
+/// 戻り値は 1 行を出せた（出力を引き渡せた）かどうか（[`Notice`]）。
+type FailureNotifier = Arc<dyn Fn(&AuditWriteFailure, Option<Instant>) -> Notice + Send + Sync>;
+
+/// 失敗通知の 1 行を出せたか（[`FailureNotifier`] の戻り値。SEC-4・REPAIR-4・#4702）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// 子で出せた、または出力を始めた子・短命スレッドへ引き渡せた（以後の詰まりで行が欠けても出し直さない）。
+    Emitted,
+    /// 出せなかった（期限切れで開始しない・符号化の失敗・子もスレッドも作れない・出し直しの上限）。
+    Dropped,
+}
+
+/// 両経路の失敗・期限切れで、失敗通知の 1 行を出せなかったときに呼ぶ受け手（[`FileAuditSink::with_unnotified_hook`]。
+/// 引数は呼び出し元へ返すのと同じ構造化エラー。SEC-4・REPAIR-4・#4702）。
+///
+/// 呼ばれるのは記録の呼び出しスレッドの中で、子もスレッドも作れなかった直後のことがある。受け手は待たずに戻り
+/// （溜めて後で出す等）、ここで fork・スレッドの起動・ブロックし得る書き込みをしない。
+pub type UnnotifiedHook = Arc<dyn Fn(&TraitError) + Send + Sync>;
 /// 主経路の 1 回分の書き込み（パスを開いて 1 件追記）。隔離した子の中で実行される。
 type PrimaryStep = Arc<dyn Fn(&Path, &AuditRecord) -> Result<(), AuditWriteError> + Send + Sync>;
 /// 通知の出力先の生成関数（隔離した子の中で呼ぶ）。
@@ -720,11 +737,11 @@ fn isolated_notifier(out: NotifyOut, wait: Duration) -> FailureNotifier {
     Arc::new(move |failure, hard| {
         if hard.is_some_and(|h| Instant::now() >= h) {
             // 期限が尽きていれば開始しない（通知は欠ける。呼び出し側は Timeout を返す。REPAIR-5）。
-            return;
+            return Notice::Dropped;
         }
         let mut line = Vec::new();
         if failure.write_json_line(&mut line).is_err() {
-            return;
+            return Notice::Dropped;
         }
         let run = run_isolated_until(wait, hard, |mark_started| {
             let mut sink = out();
@@ -735,13 +752,13 @@ fn isolated_notifier(out: NotifyOut, wait: Duration) -> FailureNotifier {
             }
         });
         match notify_retry(run) {
-            NotifyRetry::Skip => {}
+            NotifyRetry::Skip => Notice::Emitted,
             NotifyRetry::Line => threaded(line, hard),
             NotifyRetry::AfterNewline => {
                 let mut separated = Vec::with_capacity(line.len().saturating_add(1));
                 separated.push(b'\n');
                 separated.extend_from_slice(&line);
-                threaded(separated, hard);
+                threaded(separated, hard)
             }
         }
     })
@@ -759,8 +776,8 @@ impl Write for StderrLine {
     }
 }
 
-/// 符号化済みの通知（1 行分のバイト列）を出す関数。
-type LineEmitter = Arc<dyn Fn(Vec<u8>, Option<Instant>) + Send + Sync>;
+/// 符号化済みの通知（1 行分のバイト列）を出す関数。スレッドへ引き渡せたら [`Notice::Emitted`]。
+type LineEmitter = Arc<dyn Fn(Vec<u8>, Option<Instant>) -> Notice + Send + Sync>;
 
 /// 呼び出しプロセスの現在のスレッド数（Linux は `/proc/self/status`、macOS は `proc_pidinfo`。Windows は数えない）。
 fn current_threads() -> Option<u64> {
@@ -808,12 +825,12 @@ fn thread_line_emitter(
     Arc::new(move |line: Vec<u8>, hard: Option<Instant>| {
         // 期限が尽きていれば開始しない（REPAIR-5）。
         if hard.is_some_and(|h| Instant::now() >= h) {
-            return;
+            return Notice::Dropped;
         }
         // 満杯なら待たずに捨てる。
         if in_flight.fetch_add(1, Ordering::AcqRel) >= cap {
             in_flight.fetch_sub(1, Ordering::AcqRel);
-            return;
+            return Notice::Dropped;
         }
         let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
         let make = Arc::clone(&make);
@@ -839,9 +856,11 @@ fn thread_line_emitter(
                     let _ = handle.join();
                     wait_thread_released(baseline, hard);
                 }
+                Notice::Emitted
             }
             Err(_) => {
                 in_flight.fetch_sub(1, Ordering::AcqRel);
+                Notice::Dropped
             }
         }
     })
@@ -858,7 +877,9 @@ fn notifier_to(
     Arc::new(move |failure, hard| {
         let mut line = Vec::new();
         if failure.write_json_line(&mut line).is_ok() {
-            emit(line, hard);
+            emit(line, hard)
+        } else {
+            Notice::Dropped
         }
     })
 }
@@ -870,6 +891,7 @@ pub struct FileAuditSink {
     isolation: Isolation,
     fallback: FallbackFactory,
     notify: FailureNotifier,
+    unnotified: Option<UnnotifiedHook>,
 }
 
 impl FileAuditSink {
@@ -886,7 +908,29 @@ impl FileAuditSink {
             },
             fallback: Arc::new(|| Box::new(KernelAuditFallback::new())),
             notify: isolated_notifier(Arc::new(|| Box::new(StderrLine)), NOTIFY_WAIT),
+            unnotified: None,
         }
+    }
+
+    /// 失敗通知の 1 行を出せなかった失敗を `hook` へも渡す（SEC-4・REPAIR-4・#4702）。
+    ///
+    /// 呼び出し元: CLI の exec（`SinkFailed` を捨て、通知を sink に任せる経路）。プロセス数の上限などで通知の子も
+    /// スレッドも作れないと、両経路の失敗（`isolation_fork_again` を含む）も期限切れも運用者から見えなくなるため、
+    /// 呼び出し元が後で期限つきで 1 行出せるよう失敗を渡す。通知を出せた失敗・記録できた場合は呼ばない（二重に出さない）。
+    #[must_use]
+    pub fn with_unnotified_hook(mut self, hook: UnnotifiedHook) -> Self {
+        self.unnotified = Some(hook);
+        self
+    }
+
+    /// 通知を出せなかったなら受け手へ `error` を渡してから、`Err(error)` を返す。
+    fn fail_with(&self, error: TraitError, notice: Notice) -> Result<(), TraitError> {
+        if notice == Notice::Dropped
+            && let Some(hook) = &self.unnotified
+        {
+            hook(&error);
+        }
+        Err(error)
     }
 
     /// 状態ルートを解決して状態ストアを開き、そのルート直下 `@audit.log` を主経路とする本番 sink を作る
@@ -923,6 +967,7 @@ impl FileAuditSink {
             },
             fallback,
             notify: isolated_notifier(notify_out, notify_wait),
+            unnotified: None,
         }
     }
 
@@ -1014,6 +1059,7 @@ impl FileAuditSink {
             isolation: Isolation::InProcess,
             fallback,
             notify,
+            unnotified: None,
         }
     }
 
@@ -1087,6 +1133,18 @@ impl FileAuditSink {
     /// 主経路・代替経路の失敗種別は `failure.primary().kind()`・`failure.fallback().kind()` で読める（文言を解析しない）。
     /// `AuditSink::record` はこれを集約コードの `TraitError` へ写すだけ。
     pub fn record_detailed(&self, record: &AuditRecord) -> Result<(), AuditWriteFailure> {
+        self.record_detailed_noticed(record)
+            .map_err(|(failure, notice)| {
+                let _ = self.fail_with(both_failed_error(&failure), notice);
+                failure
+            })
+    }
+
+    /// [`Self::record_detailed`] の本体。失敗には通知を出せたか（[`Notice`]）を添える。
+    fn record_detailed_noticed(
+        &self,
+        record: &AuditRecord,
+    ) -> Result<(), (AuditWriteFailure, Notice)> {
         let primary = match self.write_primary(record) {
             Ok(()) => return Ok(()),
             Err(primary) => primary,
@@ -1097,8 +1155,8 @@ impl FileAuditSink {
             Ok(()) => return Ok(()),
             Err(fb) => AuditWriteFailure::new(primary, fb),
         };
-        (self.notify)(&failure, None);
-        Err(failure)
+        let notice = (self.notify)(&failure, None);
+        Err((failure, notice))
     }
 }
 
@@ -1122,16 +1180,17 @@ impl AuditSink for FileAuditSink {
                 primary,
             )
         };
+        // 通知を出せなかった失敗は受け手（あれば）へも渡す（[`FileAuditSink::with_unnotified_hook`]。#4702）。
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(timed_out(None));
+            return self.fail_with(timed_out(None), Notice::Dropped);
         }
         let primary = match self.write_primary_capped(record, Some(remaining), Some(deadline)) {
             Ok(()) => return Ok(()),
             Err(primary) => primary,
         };
         if Instant::now() >= deadline {
-            return Err(timed_out(Some(primary.kind())));
+            return self.fail_with(timed_out(Some(primary.kind())), Notice::Dropped);
         }
         let mut fallback = (self.fallback)();
         let failure = match fallback.record_fallback_until(record, &primary, deadline) {
@@ -1139,17 +1198,17 @@ impl AuditSink for FileAuditSink {
             Err(fb) => AuditWriteFailure::new(primary, fb),
         };
         // 代替経路の待ちで期限が尽きていれば、通知は開始せず Timeout を返す(通知は欠ける)。
-        (self.notify)(&failure, Some(deadline));
+        let notice = (self.notify)(&failure, Some(deadline));
         if Instant::now() >= deadline {
-            return Err(timed_out(Some(failure.primary().kind())));
+            return self.fail_with(timed_out(Some(failure.primary().kind())), notice);
         }
-        Err(both_failed_error(&failure))
+        self.fail_with(both_failed_error(&failure), notice)
     }
 }
 
 /// 試験用の入口の `SysError` を型つきの [`std::io::Error`] へ写す（errno はそのまま、それ以外は `Unsupported`）。
 #[cfg(all(target_os = "linux", feature = "exec-test-support"))]
-fn sys_io_error(e: sys::SysError) -> std::io::Error {
+pub(crate) fn sys_io_error(e: sys::SysError) -> std::io::Error {
     match e {
         sys::SysError::Os(errno) => std::io::Error::from_raw_os_error(errno),
         _ => std::io::Error::from(std::io::ErrorKind::Unsupported),
@@ -1168,9 +1227,10 @@ fn both_failed_error(failure: &AuditWriteFailure) -> TraitError {
     )
 }
 
-/// 主経路の失敗種別が `isolation_fork_again` のときだけ `message` の末尾に `(primary: isolation_fork_again)` を
-/// 足す(SEC-4・REPAIR-4・#4702)。期限切れの `Timeout` も通る。
-fn with_primary_kind(
+/// 主経路の失敗種別が `isolation_fork_again` のときだけ、副原因 [`ErrorDetail::IsolationForkAgain`] を付け、
+/// `message` の末尾に `(primary: isolation_fork_again)` を足す（集約コードは変えない。SEC-4・REPAIR-2・REPAIR-4・
+/// #4702）。期限切れの `Timeout` と、監査リレーの失敗応答（`control_relay`）も通る。
+pub(crate) fn with_primary_kind(
     code: crate::traits::ErrorCode,
     message: &str,
     primary: Option<AuditWriteErrorKind>,
@@ -1178,6 +1238,7 @@ fn with_primary_kind(
     match primary {
         Some(kind @ AuditWriteErrorKind::IsolationForkAgain) => {
             TraitError::new(code, format!("{message} (primary: {})", kind.as_str()))
+                .with_detail(ErrorDetail::IsolationForkAgain)
         }
         _ => TraitError::new(code, message),
     }
@@ -1204,7 +1265,7 @@ mod tests {
             // 直接の親は group/other 書き込み不可でなければ拒否される（umask に依らず 0700 にする）。
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let noop: FailureNotifier = Arc::new(|_, _| {});
+        let noop: FailureNotifier = Arc::new(|_, _| Notice::Emitted);
         let fb: FallbackFactory = Arc::new(|| Box::new(NoAuditFallback));
         let bad = FileAuditSink::with_parts(dir.join("dirlog"), Arc::clone(&fb), Arc::clone(&noop));
         assert_eq!(
@@ -1274,6 +1335,7 @@ mod tests {
             Arc::new(move |f, _| {
                 let mut g = n.lock().unwrap();
                 f.write_json_line(&mut *g).unwrap();
+                Notice::Emitted
             }),
         );
         (sink, calls, notes)
@@ -1325,7 +1387,7 @@ mod tests {
     #[test]
     fn sec4_task163_both_fail_keeps_rejection() {
         let f: FallbackFactory = Arc::new(|| Box::new(NoAuditFallback));
-        let sink = FileAuditSink::with_parts(missing_path(), f, Arc::new(|_, _| {}));
+        let sink = FileAuditSink::with_parts(missing_path(), f, Arc::new(|_, _| Notice::Emitted));
         let r = record_mount_rejection("denied", None, None, &sink);
         assert_eq!(r.error, "denied");
         assert!(matches!(
@@ -1506,6 +1568,113 @@ mod tests {
             format!("Timeout:{m}")
         );
         assert_eq!(got(None), format!("Timeout:{m}"));
+    }
+
+    /// 期限まで待ってから失敗する代替経路（`record_until` の入口からの期限切れの試験用）。
+    struct SlowFallback;
+
+    impl AuditFallback for SlowFallback {
+        fn record_fallback(
+            &mut self,
+            _record: &AuditRecord,
+            _primary: &AuditWriteError,
+        ) -> Result<(), AuditWriteError> {
+            Err(AuditWriteError::new(
+                AuditWriteErrorKind::FallbackUnavailable,
+            ))
+        }
+
+        fn record_fallback_until(
+            &mut self,
+            _record: &AuditRecord,
+            _primary: &AuditWriteError,
+            deadline: Instant,
+        ) -> Result<(), AuditWriteError> {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Err(AuditWriteError::new(
+                AuditWriteErrorKind::KernelAuditTimeout,
+            ))
+        }
+    }
+
+    /// SEC-4・REPAIR-4・REPAIR-12・#4702: `record_until` の入口から、主経路が fork の `EAGAIN` で失敗した後に代替経路の
+    /// 待ちで期限が尽きると、`Timeout` のまま副原因 `IsolationForkAgain` と文言の種別が同じエラーに残る。通知は期限切れで
+    /// 開始しない（`Dropped`）ため、同じエラーが受け手へ 1 回渡る。
+    #[test]
+    fn sec4_4702_record_until_timeout_after_fork_again_keeps_detail() {
+        let notes: Notes = Arc::new(Mutex::new(Vec::new()));
+        let n = notes.clone();
+        let mut sink = FileAuditSink::with_parts(
+            missing_path(),
+            Arc::new(|| Box::new(SlowFallback)),
+            deadline_notifier(n),
+        );
+        sink.primary = Arc::new(|_, _| {
+            Err(AuditWriteError::new(
+                AuditWriteErrorKind::IsolationForkAgain,
+            ))
+        });
+        let hooked: Arc<Mutex<Vec<TraitError>>> = Arc::new(Mutex::new(Vec::new()));
+        let h = hooked.clone();
+        let sink = sink.with_unnotified_hook(Arc::new(move |e| h.lock().unwrap().push(e.clone())));
+        let e = sink
+            .record_until(&sample(), Instant::now() + Duration::from_millis(50))
+            .unwrap_err();
+        let shown = |e: &TraitError| format!("{:?}:{}:{:?}", e.code(), e.message(), e.detail());
+        assert_eq!(
+            shown(&e),
+            "Timeout:the audit record was not delivered within the deadline (primary: isolation_fork_again):Some(IsolationForkAgain)"
+        );
+        assert!(notes.lock().unwrap().is_empty());
+        let hooked: Vec<String> = hooked.lock().unwrap().iter().map(shown).collect();
+        assert_eq!(hooked, vec![shown(&e)]);
+    }
+
+    /// 期限切れなら開始しない通知器（本番の `isolated_notifier` と同じ期限の扱い。出せたら `notes` へ書く）。
+    fn deadline_notifier(notes: Notes) -> FailureNotifier {
+        Arc::new(move |f, hard| {
+            if hard.is_some_and(|h| Instant::now() >= h) {
+                return Notice::Dropped;
+            }
+            f.write_json_line(&mut *notes.lock().unwrap()).unwrap();
+            Notice::Emitted
+        })
+    }
+
+    /// SEC-4・REPAIR-4・#4702: 受け手は通知を出せなかった失敗だけを受け取る（出せた失敗・成功では呼ばれない）。
+    /// 出し直しの上限が 0 の通知器（常に捨てる）なら、両経路の失敗が受け手へ渡り、戻り値と同じ値になる。
+    #[test]
+    fn sec4_4702_unnotified_hook_gets_only_dropped_failures() {
+        let hooked: Arc<Mutex<Vec<TraitError>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook = |h: &Arc<Mutex<Vec<TraitError>>>| -> UnnotifiedHook {
+            let h = h.clone();
+            Arc::new(move |e| h.lock().unwrap().push(e.clone()))
+        };
+        let dropping = FileAuditSink::with_parts(
+            missing_path(),
+            Arc::new(|| Box::new(NoAuditFallback)),
+            notifier_to(|| Box::new(std::io::sink()), 0, Duration::from_millis(50)),
+        )
+        .with_unnotified_hook(hook(&hooked));
+        let e = dropping.record(&sample()).unwrap_err();
+        assert_eq!(*hooked.lock().unwrap(), vec![e]);
+        hooked.lock().unwrap().clear();
+        let (emitting, _calls, notes) = sink_with(missing_path(), false);
+        let emitting = emitting.with_unnotified_hook(hook(&hooked));
+        assert!(emitting.record(&sample()).is_err());
+        assert_eq!(
+            notes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count(),
+            1
+        );
+        let (ok, _calls, _notes) = sink_with(missing_path(), true);
+        let ok = ok.with_unnotified_hook(hook(&hooked));
+        assert!(ok.record(&sample()).is_ok());
+        assert!(hooked.lock().unwrap().is_empty());
     }
 
     /// 期限を見ずに待つ代替経路(既定の `record_fallback_until` は委譲のみ)を、期限切れ後は呼ばない。

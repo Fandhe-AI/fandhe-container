@@ -6352,8 +6352,8 @@ pub(crate) fn get_rlimit_self(kind: crate::rlimits::RlimitKind) -> Result<(u64, 
     prlimit_raw(0, kind, None)
 }
 
-/// 他プロセスの rlimit を読む（テスト専用。本番コードへ他プロセス操作の経路を増やさない）。
-#[cfg(test)]
+/// 他プロセスの rlimit を読む（テスト・結合試験の入口専用。本番コードへ他プロセス操作の経路を増やさない）。
+#[cfg(any(test, feature = "exec-test-support"))]
 pub(crate) fn get_rlimit_of(
     pid: u32,
     kind: crate::rlimits::RlimitKind,
@@ -6362,8 +6362,8 @@ pub(crate) fn get_rlimit_of(
     prlimit_raw(pid, kind, None)
 }
 
-/// 他プロセスの rlimit を設定する（テスト専用）。
-#[cfg(test)]
+/// 他プロセスの rlimit を設定する（テスト・結合試験の入口専用）。
+#[cfg(any(test, feature = "exec-test-support"))]
 pub(crate) fn set_rlimit_of(
     pid: u32,
     kind: crate::rlimits::RlimitKind,

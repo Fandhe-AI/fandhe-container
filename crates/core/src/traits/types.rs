@@ -195,6 +195,27 @@ pub struct TraitError {
     code: ErrorCode,
     message: String,
     message_truncated: bool,
+    detail: Option<ErrorDetail>,
+}
+
+/// [`TraitError`] の集約コードの下の、機械可読な副原因（固定の語彙。REPAIR-2・REPAIR-4・SEC-4・#4702）。
+///
+/// 集約コード（`Internal`・`Timeout` 等）は変えずに、運用で見分けたい原因だけを型で運ぶ。呼び出し側は
+/// `message` の文言を解析せずにこれを読む。ワイヤーへ出すときは [`Self::as_str`] の固定トークンを使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorDetail {
+    /// 監査の主経路を隔離する子の fork が `EAGAIN` で失敗した（多くはプロセス数の上限。`isolation_fork_again`）。
+    IsolationForkAgain,
+}
+
+impl ErrorDetail {
+    /// 構造化ログへ出す固定トークン（監査の失敗種別 `AuditWriteErrorKind` の名前と同じ綴り）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IsolationForkAgain => "isolation_fork_again",
+        }
+    }
 }
 
 /// [`TraitError`] が保持する `message` の最大バイト数（ERR-2・REPAIR-4・TASK-96.1・MS-6）。
@@ -228,7 +249,20 @@ impl TraitError {
             code,
             message,
             message_truncated,
+            detail: None,
         }
+    }
+
+    /// 副原因 `detail` を付けた値を返す（集約コードと `message` は変えない。#4702）。
+    #[must_use]
+    pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
+        self.detail = Some(detail);
+        self
+    }
+
+    /// 副原因（[`Self::with_detail`] で付けたもの）。付いていなければ `None`。
+    pub fn detail(&self) -> Option<ErrorDetail> {
+        self.detail
     }
 
     /// `new` に渡されたメッセージが上限を超え、切り詰められたかを返す。
@@ -284,6 +318,28 @@ mod tests {
         assert_eq!(ErrorCode::ALL.len(), 10);
         let set: std::collections::HashSet<_> = ErrorCode::ALL.into_iter().collect();
         assert_eq!(set.len(), 10);
+    }
+
+    /// REPAIR-2・SEC-4・#4702: `new` は副原因なし、`with_detail` はコード・文言・表示を変えずに副原因だけを足す。
+    #[test]
+    fn sec4_4702_with_detail_keeps_code_and_message() {
+        let base = TraitError::new(ErrorCode::Internal, "x");
+        assert_eq!(base.detail(), None);
+        let e = base.clone().with_detail(ErrorDetail::IsolationForkAgain);
+        assert_eq!(
+            (e.code(), e.message(), e.detail(), e.to_string()),
+            (
+                ErrorCode::Internal,
+                "x",
+                Some(ErrorDetail::IsolationForkAgain),
+                "INTERNAL: x".to_string()
+            )
+        );
+        assert_ne!(e, base);
+        assert_eq!(
+            ErrorDetail::IsolationForkAgain.as_str(),
+            "isolation_fork_again"
+        );
     }
 
     /// REPAIR-1・ERR-1: `from_name` は `as_str` の完全一致の逆写像。

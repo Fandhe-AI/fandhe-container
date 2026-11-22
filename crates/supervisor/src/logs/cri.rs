@@ -856,7 +856,13 @@ impl CriFileSink {
             return Err(timeout_error());
         };
         // 内部ロックを外していた間に writer が替わっていれば（`Failed` への遷移）、同じ inode の扱いをしない。
+        // `Failed` では旧 writer は drop 済み（flock も外れている）なので、別 inode と同じ手順で開き直す（開き直しは
+        // 失敗状態の解除が目的のため、ここで断らない）。
         if !writes_to(&guard, &file) {
+            if matches!(&*guard, Inner::Failed(_)) {
+                drop(guard);
+                return self.switch_to_other(dir, name, file, deadline, gate);
+            }
             return Err(unopenable());
         }
         // 書き出せなかった分が BufWriter に残るため、成功として残りを数え直すと上限を超えうる。
@@ -1810,6 +1816,36 @@ mod tests {
             let e = sink.append(StreamKind::Stdout, b"z").expect_err("full");
             assert_eq!(e.code(), ErrorCode::ResourceExhausted);
             assert_eq!(read(Path::new(path.as_str())).lines().count(), 1);
+        }
+
+        /// CRI-2・#4652: 同じ inode の開き直しで内部ロックを外している間に writer が `Failed` へ移っても、開き直しは断らず
+        /// 失敗状態を解除する（旧 writer は drop 済みのため別 inode と同じ手順で開く）。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn cri2_4652_reopen_same_inode_recovers_when_sink_fails_mid_window() {
+            let t = Tmp::new("reopen-mid-fail");
+            let path = t.log("0.log");
+            let sink = Arc::new(CriFileSink::open_with_limit(&path, 84).expect("open"));
+            sink.append(StreamKind::Stdout, b"x").expect("1");
+            let weak = Arc::downgrade(&sink);
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let f2 = Arc::clone(&fired);
+            *sink.faults.before_commit.lock().expect("lock") = Some(Box::new(move |_| {
+                if f2.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let s = weak.upgrade().expect("sink alive");
+                s.append(StreamKind::Stdout, b"y").expect("2");
+                assert!(s.append(StreamKind::Stdout, b"z").is_err(), "limit 84");
+                assert!(s.flush().is_err(), "failed state in the window");
+            }));
+            reopen_now(&*sink).expect("reopen recovers the failed sink");
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "hook ran");
+            // 失敗状態は解除され、上限の判定（既存 84 バイトで残り 0）に戻る。
+            sink.flush().expect("active again");
+            let e = sink.append(StreamKind::Stdout, b"w").expect_err("full");
+            assert_eq!(e.code(), ErrorCode::ResourceExhausted);
+            assert_eq!(read(Path::new(path.as_str())).lines().count(), 2);
         }
 
         /// SEC-1・CRI-2・#4652: 開き直せない（親が消えた・最終要素が symlink・別の書き手がロック）ときは状態を変えず `Err`。

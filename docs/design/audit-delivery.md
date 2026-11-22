@@ -116,6 +116,19 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 
 **推奨（暫定）**: rootless でも確実に使える層（USER_NOTIF など）は fail-closed、カーネル監査頼みの層は警告して続行し縮退を状態へ明示する。厳格モード（縮退を拒否する）は opt-in で選べるようにする。2026-10-15 にオーナーが採用した（#2018）。
 
+### 7.2 主経路の fork の `EAGAIN` の伝え方（#4702・#4923。SEC-4・REPAIR-2・REPAIR-4）
+
+プロセス数の上限（`RLIMIT_NPROC`）に達すると、`FileAuditSink` は主経路の子も失敗通知の子もスレッドも作れず、両経路の失敗の通知 1 行が出ない。そのため主経路の失敗種別 `isolation_fork_again` を、集約コード（`Internal`・`Timeout`）を変えずに型つきで呼び出し元まで運ぶ。
+
+| 経路 | 運び方 |
+| ---- | ------ |
+| `FileAuditSink` の戻り値 | `TraitError` の副原因 `ErrorDetail::IsolationForkAgain`（`detail()`）。両経路の失敗と、主経路の失敗の後の期限切れの `Timeout` に付く。`message` の末尾の `(primary: isolation_fork_again)` も残す |
+| `ControlAuditRelay` | helper が別の失敗応答（`ACK_FAIL_FORK_AGAIN`）を返し、親が `Internal` に同じ副原因を付ける。成功応答と待ちの期限は変えない |
+| 構造化ログ | supervisor の `rejection_audit_record_failed`・`pasta_audit_unavailable` と plugin-cri の `create_audit_record_failed` に、副原因があるときだけ `"primary":"isolation_fork_again"` を足す |
+| CLI の exec | `SinkFailed` を捨てる経路のため、sink の受け手（`FileAuditSink::with_unnotified_hook`）が「通知を出せなかった失敗」だけを溜め、単一スレッドの区間の後に CLI が `exec_audit_record_failed` の 1 行を期限つき（500 ms）で出す。通知を出せた失敗では呼ばれない（二重に出さない） |
+
+残余: CLI の 1 行は出力先が期限を超えて詰まっていれば欠ける。スレッドも作れなければ、待たずに書ける AF_UNIX socket の stderr にだけ書く。
+
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 
 | 呼び出し元 | 記録ヘルパ | 配線 | 追う issue |

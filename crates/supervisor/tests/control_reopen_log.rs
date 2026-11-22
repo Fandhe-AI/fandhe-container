@@ -158,6 +158,7 @@ impl Rig {
             &self.id,
             Instant::now() + Duration::from_secs(5),
             &NOT_CANCELLED,
+            &|_| {},
         )
     }
 }
@@ -280,7 +281,12 @@ fn sup7_4652_old_supervisor_malformed_is_unavailable() {
             s.write_all(&ResponseFrame { reason }.encode()).unwrap();
         });
         let e = ControlReopenLog::new(state)
-            .reopen(&id, Instant::now() + Duration::from_secs(5), &NOT_CANCELLED)
+            .reopen(
+                &id,
+                Instant::now() + Duration::from_secs(5),
+                &NOT_CANCELLED,
+                &|_| {},
+            )
             .unwrap_err();
         assert_eq!(e.code(), ErrorCode::Unavailable, "{reason:?}");
         assert_eq!(e.message(), "the supervisor control channel is unavailable");
@@ -304,7 +310,12 @@ fn sup7_4652_no_supervisor_is_unavailable() {
         .unwrap();
     let id = ContainerId::new("nosup").unwrap();
     let e = ControlReopenLog::new(state)
-        .reopen(&id, Instant::now() + Duration::from_secs(2), &NOT_CANCELLED)
+        .reopen(
+            &id,
+            Instant::now() + Duration::from_secs(2),
+            &NOT_CANCELLED,
+            &|_| {},
+        )
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::Unavailable);
 }
@@ -398,6 +409,7 @@ fn repair5_4652_stalled_reopen_does_not_block_other_requests() {
             &id,
             Instant::now() + Duration::from_millis(600),
             &NOT_CANCELLED,
+            &|_| {},
         )
     });
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -450,7 +462,12 @@ fn cri2_4652_cancelled_reopen_closes_and_gate_refuses() {
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let c = Arc::clone(&cancel);
     let client = std::thread::spawn(move || {
-        ControlReopenLog::new(state).reopen(&id, Instant::now() + Duration::from_secs(5), &c)
+        ControlReopenLog::new(state).reopen(
+            &id,
+            Instant::now() + Duration::from_secs(5),
+            &c,
+            &|_| {},
+        )
     });
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let started = Instant::now();
@@ -462,6 +479,48 @@ fn cri2_4652_cancelled_reopen_closes_and_gate_refuses() {
         started.elapsed()
     );
     assert_eq!(e.code(), ErrorCode::Unavailable);
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while seen.lock().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*seen.lock().unwrap(), Some((false, false)));
+}
+
+/// CRI-2・REPAIR-5・#4652: 取り消しの旗が立たなくても、`on_connect` で受け取った後始末（`shutdown`）を呼べば、
+/// 解放された sink の確定の関門は要求元の切断を見て拒否する（plugin-cri は RPC の破棄の瞬間にこれを呼ぶ）。
+#[test]
+fn cri2_4652_connection_shutdown_alone_makes_gate_refuse() {
+    use fandhe_container_supervisor::control::ConnectionShutdown;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let stalled = Arc::new(StalledSink {
+        entered: std::sync::Mutex::new(entered_tx),
+        release: std::sync::Mutex::new(release_rx),
+        seen: Arc::clone(&seen),
+    });
+    let rig = Rig::start_with("shutdown", false, true, Some(stalled));
+    let state = rig.state();
+    let id = rig.id.clone();
+    let conn = Arc::new(std::sync::Mutex::new(None::<ConnectionShutdown>));
+    let c2 = Arc::clone(&conn);
+    let client = std::thread::spawn(move || {
+        ControlReopenLog::new(state).reopen(
+            &id,
+            Instant::now() + Duration::from_secs(5),
+            &NOT_CANCELLED,
+            &|s| *c2.lock().unwrap() = Some(s),
+        )
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    conn.lock()
+        .unwrap()
+        .take()
+        .expect("on_connect was called")
+        .shutdown();
+    let e = client.join().unwrap().unwrap_err();
+    assert_ne!(e.code(), ErrorCode::Timeout, "{e:?}");
     release_tx.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while seen.lock().unwrap().is_none() && Instant::now() < deadline {

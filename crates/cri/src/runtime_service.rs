@@ -486,14 +486,83 @@ struct RuntimeBinding {
 /// `ReopenContainerLog` の規定）。文言にパスを含めないこと。
 pub trait ContainerLogReopener: Send + Sync {
     /// `id` のコンテナの CRI ログを開き直す。`cancel` は RPC が取り消された（future が破棄された・期限切れ）ときに立つ。
-    /// 立ったら応答を待たずに戻り、相手（supervisor）が確定しないよう要求を取り下げること（#4652）。
+    /// 立ったら応答を待たずに戻り、相手（supervisor）が確定しないよう要求を取り下げること。相手との接続を開いたら
+    /// [`ReopenCancel::on_cancel`] に接続を閉じる後始末を登録し、取り消しの瞬間に相手へ切断が届くようにする（#4652）。
     fn reopen(
         &self,
         id: &ContainerId,
         deadline: Instant,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &ReopenCancel,
     ) -> Result<(), TraitError>;
 }
+
+/// `ReopenContainerLog` の RPC の取り消し（旗と、取り消したときに呼ぶ後始末。CRI-2・REPAIR-5・#4652）。
+///
+/// 旗だけでは、処理スレッドが次に旗を見るまで（読み取りの待ちの刻み）supervisor との接続が開いたままで、その間に
+/// supervisor が確定しうる。後始末（接続の `shutdown`）を登録しておき、取り消しの瞬間に呼ぶ。
+#[derive(Default)]
+pub struct ReopenCancel {
+    state: std::sync::Mutex<ReopenCancelState>,
+    flag: AtomicBool,
+}
+
+#[derive(Default)]
+struct ReopenCancelState {
+    cancelled: bool,
+    hooks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl ReopenCancel {
+    /// 取り消されたか（処理スレッドが刻みごとに見る旗）。
+    pub fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+
+    /// 取り消したときに呼ぶ後始末を登録する。既に取り消されていれば、その場で呼ぶ。
+    pub fn on_cancel(&self, hook: Box<dyn FnOnce() + Send>) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.cancelled {
+            drop(st);
+            hook();
+        } else {
+            st.hooks.push(hook);
+        }
+    }
+
+    /// 取り消す（旗を立て、登録済みの後始末を呼ぶ。2 回目以降は何もしない）。
+    pub fn cancel(&self) {
+        let hooks = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.cancelled {
+                return;
+            }
+            st.cancelled = true;
+            self.flag.store(true, Ordering::Release);
+            std::mem::take(&mut st.hooks)
+        };
+        for hook in hooks {
+            hook();
+        }
+    }
+}
+
+/// RPC の future が破棄されたら [`ReopenCancel::cancel`] を呼ぶ（完了後に呼ばれても無害）。
+struct ReopenCancelOnDrop(Arc<ReopenCancel>);
+
+impl Drop for ReopenCancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// 開き直しの処理スレッドへ渡す期限を、RPC の絶対期限より手前にする余裕（応答を返す分。REPAIR-5・#4652）。
+const REOPEN_RESPONSE_MARGIN: Duration = Duration::from_millis(200);
 
 /// gRPC の `grpc-timeout`（`<1〜8 桁の数><単位 H|M|S|m|u|n>`）を読む。無い・形式違いは `None`（期限は既定のまま）。
 fn grpc_timeout(meta: &tonic::metadata::MetadataMap) -> Option<Duration> {
@@ -2236,26 +2305,25 @@ impl CriRuntimeService {
         self.observe_container_exit_holding(&req.container_id, Arc::clone(&slot), observe_timeout)
             .await?;
         self.check_log_reopenable(&req.container_id)?;
-        // 照会で期限を使い切ったら、開き直しの処理スレッドを起動せずに `Timeout` を返す。
+        // 照会で期限を使い切ったら（応答の余裕を残せなければ）、開き直しの処理スレッドを起動せずに `Timeout` を返す。
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if remaining <= REOPEN_RESPONSE_MARGIN {
             return Err(CriError::timeout(
                 "the container log reopen did not complete within the deadline",
             ));
         }
+        // 処理スレッド（supervisor との往復）の期限は応答の余裕だけ手前にし、外側は RPC の絶対期限で打ち切る。
+        let worker_deadline = deadline - REOPEN_RESPONSE_MARGIN;
         let reopener = Arc::clone(reopener);
         // 枠は処理スレッドへ移し、スレッドが終わるまで保持する（RPC が期限で戻っても返さない）。
         // RPC の future が破棄されたら（期限切れ・取り消し）、切り離された worker へ旗で知らせる。
         // `run_bounded` は破棄された future の worker を切り離して動かし続けるため、旗で worker に知らせる（完了後に立っても無害）。
-        let cancel = Arc::new(AtomicBool::new(false));
-        let _cancel_on_drop = CancelOnDrop {
-            cancel: Arc::clone(&cancel),
-            armed: true,
-        };
-        // 注入口自身も deadline を守る。外側の待ちは残り時間に数百 ms の余裕を足して、内側の `Timeout` を優先して返す。
-        run_bounded(remaining + Duration::from_millis(500), move || {
+        let cancel = Arc::new(ReopenCancel::default());
+        let _cancel_on_drop = ReopenCancelOnDrop(Arc::clone(&cancel));
+        // 注入口は `worker_deadline` を守り、外側の待ちは RPC の絶対期限（残り時間）で打ち切る。
+        run_bounded(remaining, move || {
             let _slot = slot;
-            reopener.reopen(&id, deadline, &cancel)
+            reopener.reopen(&id, worker_deadline, &cancel)
         })
         .await?
         .map_err(|e| CriError::from(&e))?;

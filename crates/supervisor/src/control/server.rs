@@ -458,10 +458,12 @@ fn handle_reopen_log(
     let spawned = std::thread::Builder::new()
         .name("control-reopen-log".to_owned())
         .spawn(move || {
-            // 確定の直前に要求元の切断を見る（RPC の取り消しで要求元が接続を閉じていたら確定しない。待ちの無い poll 1 回で、
-            // 関門の中で待たない。#4652）。確定点を通った後の取り消しは閉じられない（docs の「ReopenContainerLog との関係」）。
-            let result =
-                hub.reopen_log(deadline, &|f| !requester_gone(&stream) && permit.commit(f));
+            // 確定の直前（スロットのロックを取った後）に要求元の切断を見る（RPC の取り消しで要求元が接続を閉じていたら
+            // 確定しない。待ちの無い poll 1 回で、関門の中で待たない。#4652）。ロックの前に見ると、見てから確定するまでの
+            // 間の切断を取りこぼす。確定点を通った後の取り消しは閉じられない（docs の「ReopenContainerLog との関係」）。
+            let result = hub.reopen_log(deadline, &|f| {
+                permit.commit_unless(&|| requester_gone(&stream), f)
+            });
             // 退役した旧 writer は応答の後に閉じる（close(2) を応答の経路に載せない。#4652）。
             let mut retired = None;
             let reason = match result {

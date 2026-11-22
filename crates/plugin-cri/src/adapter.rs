@@ -675,9 +675,13 @@ impl fandhe_container_cri::runtime_service::ContainerLogReopener for ProductionL
         &self,
         id: &fandhe_container_core::traits::ContainerId,
         deadline: std::time::Instant,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &fandhe_container_cri::runtime_service::ReopenCancel,
     ) -> Result<(), fandhe_container_core::traits::TraitError> {
-        self.0.reopen(id, deadline, cancel)
+        // 接続を開いたら、取り消しの瞬間に接続を閉じる後始末を登録する（supervisor へ切断が即座に届く。#4652）。
+        let on_connect = |conn: fandhe_container_supervisor::control::ConnectionShutdown| {
+            cancel.on_cancel(Box::new(move || conn.shutdown()));
+        };
+        self.0.reopen(id, deadline, cancel.flag(), &on_connect)
     }
 }
 

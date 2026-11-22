@@ -3413,7 +3413,7 @@ impl ContainerLogReopener for FakeReopener {
         &self,
         id: &ContainerId,
         _deadline: Instant,
-        _cancel: &std::sync::atomic::AtomicBool,
+        _cancel: &fandhe_container_cri::runtime_service::ReopenCancel,
     ) -> Result<(), TraitError> {
         self.calls.lock().unwrap().push(id.as_str().to_owned());
         match *self.fail.lock().unwrap() {
@@ -3591,7 +3591,7 @@ impl ContainerLogReopener for BlockingReopener {
         &self,
         _id: &ContainerId,
         deadline: Instant,
-        _cancel: &std::sync::atomic::AtomicBool,
+        _cancel: &fandhe_container_cri::runtime_service::ReopenCancel,
     ) -> Result<(), TraitError> {
         *self.entered.lock().unwrap() += 1;
         let mut released = self.released.lock().unwrap();
@@ -3618,8 +3618,9 @@ impl ContainerLogReopener for CancelAwareReopener {
         &self,
         _id: &ContainerId,
         deadline: Instant,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &fandhe_container_cri::runtime_service::ReopenCancel,
     ) -> Result<(), TraitError> {
+        let cancel = cancel.flag();
         *self.budget_ms.lock().unwrap() = Some(
             deadline
                 .saturating_duration_since(Instant::now())
@@ -3697,7 +3698,56 @@ async fn cri2_4652_dropped_rpc_cancels_reopener_and_grpc_timeout_bounds_deadline
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let budget = fake.budget_ms.lock().unwrap().expect("called");
-    assert!((1500..=2000).contains(&budget), "{budget}");
+    // 処理スレッドの期限は応答の余裕（200 ms）だけ RPC の期限より手前になる。
+    assert!((1300..=1800).contains(&budget), "{budget}");
+}
+
+/// 取り消しの後始末を登録し、旗を見ずに期限まで待つリオープナー（後始末が取り消しの瞬間に呼ばれることの確認用。#4652）。
+#[derive(Default)]
+struct HookReopener {
+    hook_called: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ContainerLogReopener for HookReopener {
+    fn reopen(
+        &self,
+        _id: &ContainerId,
+        deadline: Instant,
+        cancel: &fandhe_container_cri::runtime_service::ReopenCancel,
+    ) -> Result<(), TraitError> {
+        let called = Arc::clone(&self.hook_called);
+        cancel.on_cancel(Box::new(move || {
+            called.store(true, std::sync::atomic::Ordering::Release);
+        }));
+        while Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Err(TraitError::new(ErrorCode::Timeout, "not cancelled"))
+    }
+}
+
+/// CRI-2・REPAIR-5・#4652: RPC の future が破棄されたら、リオープナーが旗を見るのを待たずに、登録した後始末
+/// （本番では supervisor との接続の `shutdown`）がその場で呼ばれる。
+#[tokio::test]
+async fn cri2_4652_dropped_rpc_runs_registered_cancel_hook_immediately() {
+    let h = harness();
+    let fake = Arc::new(HookReopener::default());
+    let service = h.service.with_log_reopener(fake.clone());
+    let id = create_with_log(&service, "c").await;
+    start(&service, &id).await.expect("start");
+    let mut req = Request::new(v1::ReopenContainerLogRequest {
+        container_id: id.clone(),
+    });
+    req.metadata_mut()
+        .insert("grpc-timeout", "3S".parse().unwrap());
+    let rpc = RuntimeService::reopen_container_log(&service, req);
+    let dropped = tokio::time::timeout(std::time::Duration::from_millis(200), rpc).await;
+    assert!(dropped.is_err(), "the rpc must still be waiting");
+    // 破棄の時点で後始末は呼ばれている（リオープナーは期限まで旗を見ない）。
+    assert!(
+        fake.hook_called.load(std::sync::atomic::Ordering::Acquire),
+        "the cancel hook must run when the rpc is dropped"
+    );
 }
 
 /// REPAIR-5・#4652: `ReopenContainerLog` が先に行う状態照会（自然終了の取り込み）も同時実行の枠の内側で走る。実行層の
@@ -3831,4 +3881,33 @@ async fn repair5_4652_reopen_workers_are_bounded() {
     reopen(&service, &id)
         .await
         .expect("reopen after the slots are released");
+}
+
+/// CRI-2・#4652: 取り消しの後で登録した後始末はその場で呼ばれ、取り消しを繰り返しても後始末は 1 回だけ呼ばれる。
+#[test]
+fn cri2_4652_reopen_cancel_runs_each_hook_once() {
+    use fandhe_container_cri::runtime_service::ReopenCancel;
+    use std::sync::atomic::AtomicUsize;
+    let cancel = ReopenCancel::default();
+    let early = Arc::new(AtomicUsize::new(0));
+    let e2 = Arc::clone(&early);
+    cancel.on_cancel(Box::new(move || {
+        e2.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(early.load(Ordering::SeqCst), 0, "not cancelled yet");
+    assert!(!cancel.flag().load(Ordering::Acquire));
+    cancel.cancel();
+    cancel.cancel();
+    assert_eq!(early.load(Ordering::SeqCst), 1);
+    assert!(cancel.flag().load(Ordering::Acquire));
+    let late = Arc::new(AtomicUsize::new(0));
+    let l2 = Arc::clone(&late);
+    cancel.on_cancel(Box::new(move || {
+        l2.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(
+        late.load(Ordering::SeqCst),
+        1,
+        "registered after cancel runs at once"
+    );
 }

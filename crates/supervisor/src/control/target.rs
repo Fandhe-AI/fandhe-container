@@ -325,11 +325,19 @@ impl ReopenPermit {
     /// 確定の関門（[`crate::logs::ReopenGate`]）。枠を取った世代がまだ稼働中（`Active`）なら、スロットのロックを持ったまま
     /// `f`（メモリ上の差し替えだけ。I/O をしない）を呼んで `true`。終了済み・世代交代後は `f` を呼ばず `false`。
     pub(crate) fn commit(&self, f: &mut dyn FnMut()) -> bool {
+        self.commit_unless(&|| false, f)
+    }
+
+    /// [`Self::commit`] に、スロットのロックを取った後で `gone`（要求元の切断。待たない判定）を見る条件を足した版。
+    /// `gone` が真なら `f` を呼ばず `false`（ロックの前に見ると、見てから確定するまでの間の切断を取りこぼす。#4652）。
+    pub(crate) fn commit_unless(&self, gone: &dyn Fn() -> bool, f: &mut dyn FnMut()) -> bool {
         let inner = self.slot.lock();
-        if matches!(
-            &inner.state,
-            SlotState::Active { generation, .. } if *generation == self.generation
-        ) {
+        if !gone()
+            && matches!(
+                &inner.state,
+                SlotState::Active { generation, .. } if *generation == self.generation
+            )
+        {
             f();
             true
         } else {
@@ -2366,6 +2374,32 @@ mod tests {
             slot.begin_reopen().err(),
             Some(ControlReason::ContainerExited)
         );
+    }
+
+    /// CRI-2・REPAIR-5・#4652: 要求元の切断はスロットのロックの下で見る。切れていれば `f` を呼ばず `false`、切れていなければ
+    /// 通常の確定。判定はロックを持った状態で呼ばれる（判定と確定の間に終了遷移が割り込めない）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cri2_4652_commit_unless_checks_gone_under_slot_lock() {
+        let slot = SignalSlot::new();
+        let (fake, _s, _e) = Fake::new(100);
+        let _cp = ControlledProcess::new(Box::new(fake), slot.clone());
+        let permit = slot.begin_reopen().unwrap();
+        let mut committed = 0;
+        let locked_while_checking = |gone: bool| {
+            let slot = slot.clone();
+            move || {
+                assert!(
+                    slot.0.try_lock().is_err(),
+                    "gone is checked under the slot lock"
+                );
+                gone
+            }
+        };
+        assert!(!permit.commit_unless(&locked_while_checking(true), &mut || committed += 1));
+        assert_eq!(committed, 0, "a gone requester never commits");
+        assert!(permit.commit_unless(&locked_while_checking(false), &mut || committed += 1));
+        assert_eq!(committed, 1);
     }
 
     /// CRI-2・REPAIR-5・#4652（P1）: 待ちの上限（500 ms）を超えて遅れた開き直しは、終了遷移の後は確定の関門が拒否し、

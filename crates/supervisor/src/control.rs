@@ -95,7 +95,8 @@ pub(crate) mod os_errno;
 pub mod server;
 
 pub use client::{
-    CancelOutcome, ControlExitWatcher, ControlReopenLog, ControlRestartCanceller, ControlSignaler,
+    CancelOutcome, ConnectionShutdown, ControlExitWatcher, ControlReopenLog,
+    ControlRestartCanceller, ControlSignaler,
 };
 #[cfg(target_os = "linux")]
 pub use client::{ControlAttach, ControlExecHandover};

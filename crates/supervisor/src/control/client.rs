@@ -114,6 +114,26 @@ impl super::ExitNotifier for ControlExitWatcher {
     }
 }
 
+/// 開き直しの要求の接続を外から閉じる手段（[`ControlReopenLog::reopen`] の `on_connect` が渡す。CRI-2・REPAIR-5・#4652）。
+///
+/// 要求元の RPC が取り消されたときに [`Self::shutdown`] を呼ぶと、処理スレッドが取り消しの旗を見るのを待たずに
+/// supervisor へ切断が届く（supervisor は確定の直前に切断を確かめる）。非 Linux では作られない。
+#[derive(Debug)]
+pub struct ConnectionShutdown {
+    #[cfg(unix)]
+    stream: std::os::unix::net::UnixStream,
+}
+
+impl ConnectionShutdown {
+    /// 接続の読み書きを両方向とも閉じる（失敗は無視する。既に閉じていても無害）。
+    pub fn shutdown(&self) {
+        #[cfg(unix)]
+        {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// supervisor の制御チャネルへ、稼働中コンテナの CRI ログファイルの開き直しを依頼する（plugin-cri の
 /// `ReopenContainerLog` 用。CRI-2・SUP-7・REPAIR-5・#4652）。非 Linux は常に `Unimplemented`。
 #[derive(Debug, Clone)]
@@ -139,19 +159,23 @@ impl ControlReopenLog {
     /// `cancel` が立ったら（要求元の RPC が取り消された・期限切れで破棄された）、応答を待たずに接続を閉じて戻る。
     /// supervisor は確定の直前に接続の切断を確かめ、切れていれば確定しない（確定点を通った後の取り消しは閉じられない。
     /// docs/design/cri-log-partial-lines.md「ReopenContainerLog との関係」）。
+    ///
+    /// `on_connect` は接続を開いた直後に 1 回呼ばれ、接続を閉じる手段（[`ConnectionShutdown`]）を受け取る。要求元は
+    /// これを取り消しの後始末に登録し、取り消しの瞬間に閉じる（旗を見るまでの待ちの刻みの間に確定させない。#4652）。
     pub fn reopen(
         &self,
         id: &ContainerId,
         deadline: Instant,
         cancel: &std::sync::atomic::AtomicBool,
+        on_connect: &dyn Fn(ConnectionShutdown),
     ) -> Result<(), TraitError> {
         #[cfg(target_os = "linux")]
         {
-            linux::reopen_log(&self.state_root, id, deadline, cancel)
+            linux::reopen_log(&self.state_root, id, deadline, cancel, on_connect)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (&self.state_root, id, deadline, cancel);
+            let _ = (&self.state_root, id, deadline, cancel, on_connect);
             Err(TraitError::new(
                 fandhe_container_core::traits::ErrorCode::Unimplemented,
                 "the supervisor control channel requires Linux",
@@ -468,13 +492,21 @@ mod linux {
         id: &ContainerId,
         deadline: Instant,
         cancel: &std::sync::atomic::AtomicBool,
+        on_connect: &dyn Fn(super::ConnectionShutdown),
     ) -> Result<(), TraitError> {
         let usable = deadline.saturating_duration_since(Instant::now());
         if usable <= DEADLINE_MARGIN {
             return Err(timeout());
         }
-        let reason = exchange_with_fds(state_root, Request::ReopenLog, id, deadline, Some(cancel))
-            .map(|(reason, _fds, _stream)| reason)?;
+        let reason = exchange_with_fds_notify(
+            state_root,
+            Request::ReopenLog,
+            id,
+            deadline,
+            Some(cancel),
+            Some(on_connect),
+        )
+        .map(|(reason, _fds, _stream)| reason)?;
         reopen_log_result(reason)
     }
 
@@ -610,12 +642,30 @@ mod linux {
         deadline: Instant,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(ControlReason, Vec<OwnedFd>, UnixStream), TraitError> {
+        exchange_with_fds_notify(state_root, request, id, deadline, cancel, None)
+    }
+
+    /// [`exchange_with_fds`] に、接続を開いた直後に閉じる手段を渡す `on_connect` を足した版（開き直しの取り消し用。#4652）。
+    fn exchange_with_fds_notify(
+        state_root: &Path,
+        request: Request,
+        id: &ContainerId,
+        deadline: Instant,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_connect: Option<&dyn Fn(super::ConnectionShutdown)>,
+    ) -> Result<(ControlReason, Vec<OwnedFd>, UnixStream), TraitError> {
         let euid = effective_uid()?;
         let dir = open_state_dir(state_root, id, euid)?;
         let path = path_via_fd(&dir, CONTROL_SOCKET_NAME);
         let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         let mut stream =
             connect_with_retry_window(&path, deadline, CONNECT_RETRY_WINDOW, &cancelled)?;
+        if let Some(notify) = on_connect {
+            // 取り消しの後始末用に接続の複製を渡す（複製できなければ旗の刻みでの取り消しに頼る）。
+            if let Ok(dup) = stream.try_clone() {
+                notify(super::ConnectionShutdown { stream: dup });
+            }
+        }
 
         // listen 側の資格情報を確かめる（別 uid が同名のソケットを置いていても送らない）。
         let cred = crate::sys::peer_credentials(stream.as_fd()).map_err(|e| {
@@ -1346,6 +1396,7 @@ mod linux {
                 &id,
                 Instant::now() + Duration::from_secs(2),
                 &AtomicBool::new(true),
+                &|_| panic!("no connection is made"),
             )
             .unwrap_err();
             assert_eq!(e.code(), ErrorCode::Unavailable);
@@ -1385,14 +1436,27 @@ mod linux {
                     }
                 }
             });
+            // 本番（plugin-cri の取り消し）と同じく、接続の後始末（`shutdown`）を呼んでから旗を立てる。
             let cancel = std::sync::Arc::new(AtomicBool::new(false));
-            let c = cancel.clone();
+            let conn = std::sync::Arc::new(std::sync::Mutex::new(
+                None::<crate::control::ConnectionShutdown>,
+            ));
+            let (c, conn2) = (cancel.clone(), conn.clone());
             let setter = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(100));
+                if let Some(conn) = conn2.lock().unwrap().take() {
+                    conn.shutdown();
+                }
                 c.store(true, Ordering::Release);
             });
-            let e = reopen_log(&root, &id, Instant::now() + Duration::from_secs(5), &cancel)
-                .unwrap_err();
+            let e = reopen_log(
+                &root,
+                &id,
+                Instant::now() + Duration::from_secs(5),
+                &cancel,
+                &|s| *conn.lock().unwrap() = Some(s),
+            )
+            .unwrap_err();
             setter.join().unwrap();
             assert_eq!(e.code(), ErrorCode::Unavailable);
             assert_eq!(

@@ -51,7 +51,11 @@
 //!
 //! コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なる。見分けは **stderr の構造化エラー行の有無**
 //! （行があれば基盤側の失敗、無ければコマンドの終了コード。docker exec と同じ考え方）。`AuditDelivery::SinkFailed` のときの
-//! 固定スキーマ 1 行の通知は sink が 1 回だけ出す契約なので、本 module は出し直さない。
+//! 固定スキーマ 1 行の通知は sink が 1 回だけ出す契約なので、本 module は出し直さない。ただし sink が通知を出せなかった
+//! 失敗（プロセス数の上限で通知の子もスレッドも作れない・期限切れ等）は、sink の受け手（`with_unnotified_hook`）が溜め、
+//! 5 の後（単一スレッドの区間の外）で本 module が `exec_audit_record_failed` の 1 行を期限つきで出す（副原因
+//! `isolation_fork_again` は `"primary"`。二重には出さない。出力先が期限を超えて詰まっていれば行は欠ける。SEC-4・
+//! REPAIR-4・REPAIR-5・#4702）。
 //!
 //! # 未実装・簡易実装（REPAIR-3）
 //!
@@ -90,9 +94,10 @@ mod linux {
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
     use std::process::Command;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use fandhe_container_core::audit_log::{AuditSink, AuditedRejection};
+    use fandhe_container_core::audit_log::{AuditSink, AuditedRejection, UnnotifiedHook};
     use fandhe_container_core::exec::{ChildExit, ExecCgroupName, ExecExit};
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::OCI_EXIT_INTERNAL;
@@ -148,9 +153,84 @@ mod linux {
         ) -> Result<ExecExit, AuditedRejection<TraitError>>
         + 'a;
 
-    /// 本番の記録先: `<状態ルート>/@audit.log` を主経路にする `FileAuditSink`（#1594）。
-    fn production_sink(root: &Path) -> Result<Box<dyn AuditSink>, TraitError> {
-        default_audit_sink(Some(root.to_path_buf())).map(|s| Box::new(s) as Box<dyn AuditSink>)
+    /// 本番の記録先: `<状態ルート>/@audit.log` を主経路にする `FileAuditSink`（#1594）。通知 1 行を出せなかった失敗は
+    /// `unnotified` へ溜める（[`emit_unnotified`] が 5 の後に出す。#4702）。
+    fn production_sink(
+        root: &Path,
+        unnotified: &Unnotified,
+    ) -> Result<Box<dyn AuditSink>, TraitError> {
+        default_audit_sink(Some(root.to_path_buf())).map(|s| {
+            Box::new(s.with_unnotified_hook(collect_into(unnotified))) as Box<dyn AuditSink>
+        })
+    }
+
+    /// sink が通知 1 行を出せなかった失敗の置き場（SEC-4・REPAIR-4・#4702）。
+    type Unnotified = Arc<Mutex<Vec<TraitError>>>;
+
+    /// [`Unnotified`] に溜める件数の上限（1 回の exec の記録は拒否・終了シグナルの数件。超えた分は捨てる）。
+    const UNNOTIFIED_CAP: usize = 8;
+
+    /// 溜めた行を出すスレッドを待つ上限（stderr が満杯の pipe で読み手が止まっていても戻る。REPAIR-5）。
+    const UNNOTIFIED_DEADLINE: Duration = Duration::from_millis(500);
+
+    /// `unnotified` へ溜める受け手。記録の呼び出しスレッド（単一スレッドの区間）から呼ばれるため、ロックは待たず
+    /// （`try_lock`）、書き込みもスレッドの起動もしない。
+    fn collect_into(unnotified: &Unnotified) -> UnnotifiedHook {
+        let unnotified = Arc::clone(unnotified);
+        Arc::new(move |e: &TraitError| {
+            if let Ok(mut g) = unnotified.try_lock()
+                && g.len() < UNNOTIFIED_CAP
+            {
+                g.push(e.clone());
+            }
+        })
+    }
+
+    /// 溜めた失敗の行（1 件 1 行・LF 終端）。値は固定トークンだけで、`message` を含めない（ERR-1・ログ注入の回避）。
+    fn unnotified_lines(errors: &[TraitError]) -> Vec<u8> {
+        let mut out = String::new();
+        for e in errors {
+            out.push_str(&format!(
+                "{{\"event\":\"exec_audit_record_failed\",\"code\":\"{}\"",
+                e.code().as_str()
+            ));
+            if let Some(d) = e.detail() {
+                out.push_str(&format!(",\"primary\":\"{}\"", d.as_str()));
+            }
+            out.push_str("}\n");
+        }
+        out.into_bytes()
+    }
+
+    /// 溜めた失敗を stderr へ期限つきで出す（5 の後に呼ぶ。SEC-4・REPAIR-4・REPAIR-5・#4702）。
+    ///
+    /// 別スレッドで書いて [`UNNOTIFIED_DEADLINE`] まで待ち、超えたら待たずに戻る（詰まったスレッドは取り残すが、CLI は
+    /// この後すぐ終わる）。スレッドを起動できなければ、待たずに書ける出力先（AF_UNIX socket）にだけ 1 回書く。
+    fn emit_unnotified(unnotified: &Unnotified) {
+        let errors = match unnotified.lock() {
+            Ok(mut g) => std::mem::take(&mut *g),
+            Err(_) => return,
+        };
+        if errors.is_empty() {
+            return;
+        }
+        let bytes = unnotified_lines(&errors);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let job = bytes.clone();
+        let spawned = std::thread::Builder::new()
+            .name("exec-audit-notice".into())
+            .spawn(move || {
+                use std::io::Write as _;
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(&job).and_then(|()| err.flush());
+                let _ = tx.send(());
+            });
+        if spawned.is_ok() {
+            let _ = rx.recv_timeout(UNNOTIFIED_DEADLINE);
+        } else {
+            #[cfg(feature = "plugin")]
+            let _ = fandhe_container_plugin::write_stderr_nonblocking(&bytes);
+        }
     }
 
     /// 本番の実行役: supervisor の通しの入口（launch 時 env を重ねる版。healthcheck と同じ env の規則。#2713）。
@@ -268,7 +348,8 @@ mod linux {
             sink.as_ref(),
         ) {
             Ok(exit) => Ok(child_exit_code(exit.child_exit())),
-            // 拒否は記録の成否に関わらず覆らない。記録の失敗の通知は sink が 1 回だけ出す（ここでは出し直さない）。
+            // 拒否は記録の成否に関わらず覆らない。記録の失敗の通知は sink が 1 回だけ出す（ここでは出し直さない。
+            // sink が出せなかった分は呼び出し元が 5 の後に出す。#4702）。
             Err(AuditedRejection { error, .. }) => Err(error),
         }
     }
@@ -724,15 +805,19 @@ mod linux {
             return (budget_exhausted(), false);
         };
         let source = production_exec_pidfd_source(&store);
+        let unnotified: Unnotified = Arc::default();
+        let make_sink = |root: &Path| production_sink(root, &unnotified);
         let result = exec_in_container(
             &store,
             source.as_ref(),
-            &production_sink,
+            &make_sink,
             &production_runner,
             &id,
             &request,
             scoped_timeout(remaining),
         );
+        // 単一スレッドの区間（5）を抜けた後に、sink が出せなかった通知を出す（#4702）。
+        emit_unnotified(&unnotified);
         match result {
             Ok(code) => (CliExit::Executed(code), false),
             Err(e) => (failure(&e), false),

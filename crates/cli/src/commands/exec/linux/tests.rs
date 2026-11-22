@@ -557,10 +557,12 @@ fn sec4_production_sink_factory_opens_state_root() {
     let base = TmpDir::new("sinkroot");
     let store = open(&base);
     let root = store.host_state_root().expect("root").to_path_buf();
-    assert!(production_sink(&root).is_ok());
+    assert!(production_sink(&root, &Unnotified::default()).is_ok());
     let missing_parent = base.0.join("no-such-parent").join("state");
     assert_eq!(
-        production_sink(&missing_parent).err().map(|e| e.code()),
+        production_sink(&missing_parent, &Unnotified::default())
+            .err()
+            .map(|e| e.code()),
         Some(ErrorCode::NotFound)
     );
 }
@@ -906,4 +908,30 @@ fn sup6_repair5_notify_failure_fails_closed() {
 fn repair5_hold_cap_covers_exec_max_timeout() {
     use fandhe_container_supervisor::control::protocol::MAX_EXEC_HOLD_SECS;
     const { assert!(super::super::super::args::EXEC_MAX_TIMEOUT_SECS <= MAX_EXEC_HOLD_SECS) };
+}
+
+/// SEC-4・REPAIR-4・#4702: sink が通知を出せなかった失敗は受け手が上限まで溜め、1 件 1 行の固定語彙の行になる
+/// （副原因は `primary`。`message` は載せない）。
+#[test]
+fn sec4_4702_unnotified_failures_become_fixed_lines() {
+    use fandhe_container_core::traits::ErrorDetail;
+    let unnotified: Unnotified = Arc::default();
+    let hook = collect_into(&unnotified);
+    let forked =
+        TraitError::new(ErrorCode::Internal, "secret").with_detail(ErrorDetail::IsolationForkAgain);
+    hook(&forked);
+    hook(&TraitError::new(ErrorCode::Timeout, "secret"));
+    for _ in 0..UNNOTIFIED_CAP {
+        hook(&TraitError::new(ErrorCode::Internal, "secret"));
+    }
+    let got = unnotified.lock().unwrap().clone();
+    assert_eq!(got.len(), UNNOTIFIED_CAP);
+    assert_eq!(
+        String::from_utf8(unnotified_lines(&got[..2])).unwrap(),
+        "{\"event\":\"exec_audit_record_failed\",\"code\":\"INTERNAL\",\"primary\":\"isolation_fork_again\"}\n\
+         {\"event\":\"exec_audit_record_failed\",\"code\":\"TIMEOUT\"}\n"
+    );
+    // 出した後は空になる（二重に出さない）。
+    emit_unnotified(&unnotified);
+    assert!(unnotified.lock().unwrap().is_empty());
 }

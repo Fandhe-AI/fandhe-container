@@ -125,9 +125,9 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | `FileAuditSink` の戻り値 | `TraitError` の副原因 `ErrorDetail::IsolationForkAgain`（`detail()`）。両経路の失敗と、主経路の失敗の後の期限切れの `Timeout` に付く。`message` の末尾の `(primary: isolation_fork_again)` も残す |
 | `ControlAuditRelay` | helper が別の失敗応答（`ACK_FAIL_FORK_AGAIN`）を返し、親が `Internal` に同じ副原因を付ける。成功応答と待ちの期限は変えない |
 | 構造化ログ | supervisor の `rejection_audit_record_failed`・`pasta_audit_unavailable` と plugin-cri の `create_audit_record_failed` に、副原因があるときだけ `"primary":"isolation_fork_again"` を足す |
-| CLI の exec | `SinkFailed` を捨てる経路のため、sink の受け手（`FileAuditSink::with_unnotified_hook`）が「通知を出せなかった失敗」（1 バイトも出ていない・短命スレッドの書き込みが途中で失敗した）だけを溜める。委譲スコープの子は単一スレッドの区間の後に `exec_audit_record_failed` の行を結果の目印ファイル（tmpfs の通常ファイル。fork もスレッドも要らない）へ書き、親が子の終了後に検証して自分の stderr へ期限つき（500 ms）で出す。断片の後は改行を 1 つ付ける。通知を出せた失敗では呼ばれない（二重に出さない） |
+| CLI の exec | **未配線（範囲外。#4929）**。`SinkFailed` を捨て、通知を sink に任せる経路のため、プロセス数の上限で通知の子もスレッドも作れないと種別は運用者から見えない。sink は通知を出せなかった失敗を受け手（`FileAuditSink::with_unnotified_hook`。欠け方は `NoticeGap`）へ渡せるが、CLI からの出し方（期限つきの受け渡し・断片の分離）は #4929 で設計する |
 
-残余: 親の 1 行は出力先が期限を超えて詰まっていれば欠ける。親もスレッドを作れなければ、待たずに書ける AF_UNIX socket の stderr にだけ書く。目印への書き込みは tmpfs の通常ファイルで期限を付けない。
+残余: CLI の exec の経路では、通知の子もスレッドも作れないときの種別が残らない（#4906 で案 A を試したが、目印ファイルの期限・断片の順序づけの指摘が収束せず、利用者の判断〔2026-11-22〕で #4929 に切り出した）。
 
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 

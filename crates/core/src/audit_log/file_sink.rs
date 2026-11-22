@@ -961,9 +961,10 @@ impl FileAuditSink {
 
     /// 失敗通知の 1 行を出せなかった失敗を `hook` へも渡す（SEC-4・REPAIR-4・#4702）。
     ///
-    /// 呼び出し元: CLI の exec（`SinkFailed` を捨て、通知を sink に任せる経路）。プロセス数の上限などで通知の子も
-    /// スレッドも作れないと、両経路の失敗（`isolation_fork_again` を含む）も期限切れも運用者から見えなくなるため、
-    /// 呼び出し元が後で期限つきで 1 行出せるよう失敗を渡す。通知を出せた失敗・記録できた場合は呼ばない（二重に出さない）。
+    /// 想定する呼び出し元は CLI の exec（`SinkFailed` を捨て、通知を sink に任せる経路）で、結線は #4929（未配線。
+    /// REPAIR-3）。プロセス数の上限などで通知の子もスレッドも作れないと、両経路の失敗（`isolation_fork_again` を含む）も
+    /// 期限切れも運用者から見えなくなるため、呼び出し元が後で期限つきで 1 行出せるよう失敗を渡す。通知を出せた失敗・
+    /// 記録できた場合は呼ばない（二重に出さない）。
     #[must_use]
     pub fn with_unnotified_hook(mut self, hook: UnnotifiedHook) -> Self {
         self.unnotified = Some(hook);

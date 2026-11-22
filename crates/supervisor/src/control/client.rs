@@ -496,18 +496,31 @@ mod linux {
     ) -> Result<(), TraitError> {
         let usable = deadline.saturating_duration_since(Instant::now());
         if usable <= DEADLINE_MARGIN {
-            return Err(timeout());
+            return Err(reopen_timeout());
         }
-        let reason = exchange_with_fds_notify(
+        let reason = match exchange_with_fds_notify(
             state_root,
             Request::ReopenLog,
             id,
             deadline,
             Some(cancel),
             Some(on_connect),
-        )
-        .map(|(reason, _fds, _stream)| reason)?;
+        ) {
+            Ok((reason, _fds, _stream)) => reason,
+            Err(e) if e.code() == ErrorCode::Timeout => return Err(reopen_timeout()),
+            Err(e) => return Err(e),
+        };
         reopen_log_result(reason)
+    }
+
+    /// 開き直しの期限切れの固定文言（signal 配送の文言と分け、ログを見た人が原因を取り違えないようにする。REPAIR-4・#4652）。
+    /// cri の `ReopenContainerLog` が自分の期限切れで返す文言と揃える。
+    const REOPEN_TIMEOUT_MESSAGE: &str =
+        "the container log reopen did not complete within the deadline";
+
+    /// 開き直し専用の `Timeout`（`code` は `Timeout` のまま、message だけ分ける）。
+    fn reopen_timeout() -> TraitError {
+        TraitError::new(ErrorCode::Timeout, REOPEN_TIMEOUT_MESSAGE)
     }
 
     /// 開き直しの応答の理由コードを結果へ写す（純関数。固定文言）。
@@ -523,6 +536,7 @@ mod linux {
             ControlReason::Malformed
             | ControlReason::TooLarge
             | ControlReason::UnsupportedVersion => Err(unavailable()),
+            ControlReason::Timeout => Err(reopen_timeout()),
             other => Err(other.to_error().unwrap_or_else(unavailable)),
         }
     }
@@ -1464,6 +1478,18 @@ mod linux {
                 Some(0),
                 "the request must not be sent"
             );
+        }
+
+        /// CRI-2・REPAIR-4・#4652: 開き直しのサーバの `Timeout` は、signal 配送ではなく開き直し専用の文言になる。
+        #[test]
+        fn cri2_4652_reopen_log_result_maps_timeout_to_reopen_message() {
+            let e = reopen_log_result(ControlReason::Timeout).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Timeout);
+            assert_eq!(
+                e.message(),
+                "the container log reopen did not complete within the deadline"
+            );
+            assert!(reopen_log_result(ControlReason::Ok).is_ok());
         }
 
         /// SUP-3・SUP-9: 応答の対応表。サーバの `Timeout` は取り消し専用の文言になる。

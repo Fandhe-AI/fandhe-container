@@ -436,6 +436,10 @@ fn repair5_4652_stalled_reopen_does_not_block_other_requests() {
     // クライアントは期限で返る（接続を閉じる）。その後に解放された sink は、期限切れを見て、関門も要求元の切断で拒否する。
     let e = client.join().unwrap().unwrap_err();
     assert_eq!(e.code(), ErrorCode::Timeout);
+    assert_eq!(
+        e.message(),
+        "the container log reopen did not complete within the deadline"
+    );
     release_tx.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while seen.lock().unwrap().is_none() && Instant::now() < deadline {

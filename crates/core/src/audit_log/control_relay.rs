@@ -777,8 +777,8 @@ impl ControlAuditRelay {
     /// 戻せる。
     ///
     /// 変更は既存のソケットで helper 自身に要求し、helper が自分の上限を変える（親が数値 pid で他プロセスを指さない。
-    /// CORE-1）。応答の待ちは [`RECORD_WAIT_LIMIT`] まで。中継が使えない・応答が無い・helper が変えられなかったときは
-    /// `Other` の失敗（応答が無ければ以後の記録と同じく `broken` にして helper を止める）。
+    /// CORE-1）。応答の待ちは要求の開始からの単一の絶対期限で [`RECORD_WAIT_LIMIT`] まで。中継が使えない・応答が無い・
+    /// helper が変えられなかったときは `Other` の失敗（応答が無ければ以後の記録と同じく `broken` にして helper を止める）。
     #[cfg(feature = "exec-test-support")]
     #[doc(hidden)]
     pub fn set_helper_process_soft_limit_for_test(&self, soft: u64) -> std::io::Result<u64> {
@@ -791,17 +791,21 @@ impl ControlAuditRelay {
         frame[0] = TAG_SET_NPROC_FOR_TEST;
         frame[1..9].copy_from_slice(&soft.to_le_bytes());
         let mut reply = [0u8; 9];
-        let answered = state
-            .stream
-            .set_write_timeout(Some(RECORD_WAIT_LIMIT))
-            .is_ok()
+        // 要求の開始時に絶対期限を決め、送信・ACK・旧上限値の各段で残り時間だけ待つ（`exchange_until` と同じ。
+        // ACK の直後に helper が止まっても、全体の待ちは RECORD_WAIT_LIMIT を超えない。REPAIR-5）。
+        let answer_by = Instant::now() + RECORD_WAIT_LIMIT;
+        let left = || {
+            answer_by
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        };
+        let answered = state.stream.set_write_timeout(Some(left())).is_ok()
             && state.stream.write_all(&frame).is_ok()
-            && state
-                .stream
-                .set_read_timeout(Some(RECORD_WAIT_LIMIT))
-                .is_ok()
+            && state.stream.set_read_timeout(Some(left())).is_ok()
             && state.stream.read_exact(&mut reply[..1]).is_ok()
-            && (reply[0] != ACK_OK || state.stream.read_exact(&mut reply[1..]).is_ok());
+            && (reply[0] != ACK_OK
+                || (state.stream.set_read_timeout(Some(left())).is_ok()
+                    && state.stream.read_exact(&mut reply[1..]).is_ok()));
         if !answered {
             state.broken = true;
             drop(state);
@@ -942,13 +946,17 @@ impl ControlAuditRelay {
 
 /// helper 側（結合試験専用）: 固定部の秒の欄を新しい soft として自分の `RLIMIT_NPROC` を変え、応答を作る（hard は
 /// 変えない。helper 自身に変えさせるので、親が数値 pid で他プロセスを指す窓が無い。#4702・SEC-4・CORE-1）。
+///
+/// 要求は固定部だけで、本体長（末尾の `id_len`）が 0 でなければ上限を変えずに `ACK_FAIL` を返す（本体は `serve` が
+/// 読み終えているのでストリームはずれない。`TAG_PROBE` の `id_len == 0` と同じ。REPAIR-2）。
 #[cfg(feature = "exec-test-support")]
 fn set_own_nproc_for_test(head: &[u8; FIXED_LEN]) -> Vec<u8> {
     let kind = crate::rlimits::RlimitKind::Nproc;
     let soft = head
         .get(1..9)
         .and_then(|b| <[u8; 8]>::try_from(b).ok())
-        .map(u64::from_le_bytes);
+        .map(u64::from_le_bytes)
+        .filter(|_| head.last() == Some(&0));
     let changed = soft.and_then(|soft| {
         let (old, hard) = sys::get_rlimit_self(kind).ok()?;
         sys::set_rlimit_self(kind, soft, hard).ok()?;
@@ -1102,6 +1110,75 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), ErrorCode::Timeout);
         assert!(peer.read(&mut buf).is_err());
+    }
+
+    /// REPAIR-5・SEC-4・#4702: 試験用の上限変更は要求の開始からの単一の絶対期限で待つ。ACK を 2 秒遅れで返して
+    /// 旧上限値を返さない相手でも、全体は [`RECORD_WAIT_LIMIT`] + 1 秒未満で失敗し（段ごとに満額を待つと 2 秒 +
+    /// 上限になる）、以後は `broken` で使わない。
+    #[cfg(feature = "exec-test-support")]
+    #[test]
+    fn repair5_sec4_4702_limit_request_uses_one_absolute_deadline() {
+        let (parent, mut peer) = UnixStream::pair().unwrap();
+        let relay = ControlAuditRelay {
+            state: Mutex::new(State {
+                stream: parent,
+                broken: false,
+            }),
+            pid: 0x3fff_fff0,
+            pidfd: None,
+        };
+        let t = std::thread::spawn(move || {
+            let mut head = [0u8; FIXED_LEN];
+            peer.read_exact(&mut head).unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            peer.write_all(&[ACK_OK]).unwrap();
+            // 旧上限値は返さずに黙る（親が諦めて閉じるまで持つ）。
+            let mut rest = [0u8; 1];
+            let _ = peer.read(&mut rest);
+            head
+        });
+        let start = Instant::now();
+        let e = relay.set_helper_process_soft_limit_for_test(7).unwrap_err();
+        let took = start.elapsed();
+        assert_eq!(e.to_string(), "relay did not answer the limit request");
+        assert!(took >= RECORD_WAIT_LIMIT, "{took:?}");
+        assert!(
+            took < RECORD_WAIT_LIMIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert_eq!(
+            relay
+                .set_helper_process_soft_limit_for_test(7)
+                .unwrap_err()
+                .to_string(),
+            "relay is unavailable"
+        );
+        drop(relay);
+        let head = t.join().unwrap();
+        assert_eq!(head[0], TAG_SET_NPROC_FOR_TEST);
+        assert_eq!(head[1..9], 7u64.to_le_bytes());
+        assert_eq!(head[FIXED_LEN - 1], 0);
+    }
+
+    /// REPAIR-2・SEC-4・#4702: 試験用の上限変更の要求に本体（`id_len` が 0 でない）があれば、上限を変えずに
+    /// `ACK_FAIL` だけを返す（固定部だけの契約。`TAG_PROBE` と同じ）。
+    #[cfg(feature = "exec-test-support")]
+    #[test]
+    fn repair2_sec4_4702_limit_request_with_body_is_rejected_unchanged() {
+        let kind = crate::rlimits::RlimitKind::Nproc;
+        let before = sys::get_rlimit_self(kind).unwrap();
+        let mut head = [0u8; FIXED_LEN];
+        head[0] = TAG_SET_NPROC_FOR_TEST;
+        // 誤って適用されても試験プロセスを壊さない値（現在の soft の 1 つ下）。
+        head[1..9].copy_from_slice(&before.0.saturating_sub(1).to_le_bytes());
+        head[FIXED_LEN - 1] = 1;
+        let reply = set_own_nproc_for_test(&head);
+        let after = sys::get_rlimit_self(kind).unwrap();
+        if after != before {
+            let _ = sys::set_rlimit_self(kind, before.0, before.1);
+        }
+        assert_eq!(reply, vec![ACK_FAIL]);
+        assert_eq!(after, before);
     }
 
     /// SUP-1・SEC-4・CORE-1: 確認できない場合は送信 0 回（pidfd・pid どちらの送信手段でも同じ）。

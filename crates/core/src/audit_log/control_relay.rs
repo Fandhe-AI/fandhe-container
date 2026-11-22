@@ -764,13 +764,16 @@ impl ControlAuditRelay {
     /// `EAGAIN` の再現用。`tests/audit_sink_isolation.rs`。#4702・SEC-4）。helper は本プロセスと同じ uid の子のため
     /// 非特権でも `prlimit(2)` で変えられる。hard は変えないので、前の値を渡して呼び直せば戻せる。
     ///
-    /// 直前に helper が未回収の自分の子で、まだ終わっていないことを確かめる（回収済みなら pid が再利用され得るため
-    /// 変えずに `NotFound`）。回収するのは本プロセスだけなので、確かめてから `prlimit` までの間に pid は再利用されない。
+    /// helper の回収は `broken` を立てた後の `kill_helper`（と drop）だけが行う。そこで状態のロックを持ったまま、
+    /// `broken` でないこと・helper が未回収の自分の子でまだ終わっていないことを確かめてから `prlimit` する（ロックの間は
+    /// 他のスレッドが `broken` を立てて回収できず、pid は再利用されない。満たさなければ変えずに `NotFound`）。
     #[cfg(feature = "exec-test-support")]
     #[doc(hidden)]
     pub fn set_helper_process_soft_limit_for_test(&self, soft: u64) -> std::io::Result<u64> {
-        if !is_unreaped_own_child(sys::wait_pid_nohang(self.pid)) {
-            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let state = self.state.lock().map_err(|_| not_found())?;
+        if state.broken || !is_unreaped_own_child(sys::wait_pid_nohang(self.pid)) {
+            return Err(not_found());
         }
         let kind = crate::rlimits::RlimitKind::Nproc;
         let io = super::file_sink::sys_io_error;

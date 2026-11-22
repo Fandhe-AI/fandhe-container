@@ -1510,8 +1510,8 @@ mod tests {
         assert_eq!(got(None), format!("Timeout:{m}:None"));
     }
 
-    /// 期限まで待ってから失敗する代替経路（`record_until` の入口からの期限切れの試験用）。
-    struct SlowFallback;
+    /// 期限まで待ってから失敗する代替経路（`record_until` の入口からの期限切れの試験用）。呼ばれた回数を数える。
+    struct SlowFallback(Arc<std::sync::atomic::AtomicUsize>);
 
     impl AuditFallback for SlowFallback {
         fn record_fallback(
@@ -1530,6 +1530,7 @@ mod tests {
             _primary: &AuditWriteError,
             deadline: Instant,
         ) -> Result<(), AuditWriteError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             Err(AuditWriteError::new(
                 AuditWriteErrorKind::KernelAuditTimeout,
@@ -1544,9 +1545,11 @@ mod tests {
     fn sec4_4702_record_until_timeout_after_fork_again_keeps_detail() {
         let notes: Notes = Arc::new(Mutex::new(Vec::new()));
         let n = notes.clone();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
         let mut sink = FileAuditSink::with_parts(
             missing_path(),
-            Arc::new(|| Box::new(SlowFallback)),
+            Arc::new(move || Box::new(SlowFallback(c.clone()))),
             Arc::new(move |f, hard| {
                 if hard.is_some_and(|h| Instant::now() >= h) {
                     return;
@@ -1559,9 +1562,11 @@ mod tests {
                 AuditWriteErrorKind::IsolationForkAgain,
             ))
         });
+        // 期限は主経路の直後に切れない長さにし、代替経路の待ちの中で切れたことを呼び出し回数で確かめる。
         let e = sink
-            .record_until(&sample(), Instant::now() + Duration::from_millis(50))
+            .record_until(&sample(), Instant::now() + Duration::from_secs(1))
             .unwrap_err();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
             format!("{:?}:{}:{:?}", e.code(), e.message(), e.detail()),
             "Timeout:the audit record was not delivered within the deadline (primary: isolation_fork_again):Some(IsolationForkAgain)"

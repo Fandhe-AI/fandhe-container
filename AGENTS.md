@@ -7,7 +7,8 @@
 - Codex の既定 prompt は **PR の base コミットの本書** を読む。そのため本書への変更は、当該 PR のレビューには反映されず、**マージ後の次の PR から実効** になる
 - 本書は日本語で記述する。プログラムの出力文字列（エラーメッセージ・ログ・CLI 出力）や識別子・コマンドは原語（英語）のままでよい
 - `docs/spec`（`fandhe-container-spec` submodule）は private であり、レビュー実行環境からは読めない前提とする。レビューでは spec 本文との一致を判定材料にせず、**ビヘイビア ID（`<PREFIX>-<N>`）・TASK-n・MS-n の併記があるか** という、diff だけで確認できる観点に限定する。ID が欠けた spec 由来の変更は「spec 参照規約」観点（P1）として指摘する
-- 本書が挙げる spec ビヘイビア ID には現時点でステータス「検討中」のものを含む。検討中の ID は「対応する設計判断・実装方針が spec 側で確定していない」ことを意味し、本書の各観点自体は `.claude/rules/` に定めるリポジトリの現行方針として扱う（ID は SSOT への参照であり、確定扱いの根拠ではない）
+- 本書が挙げる spec ビヘイビア ID には現時点でステータス「検討中」のものを含む。検討中の ID は「対応する設計判断・実装方針が spec 側で確定していない」ことを意味し、本書の各観点自体は本書に書いたリポジトリの現行方針として扱う（ID は SSOT への参照であり、確定扱いの根拠ではない）
+- AI レビューが判定に使えるのは、PR の diff・変更ファイル一覧・base の本書・作業ツリーのファイル（`.claude/`・`.agents/` と private の `docs/spec` を除く）だけである。PR のタイトル・本文・コミットメッセージ・AI の指摘スレッドへの返信・issue の中身は届かない。本文中の `.claude/rules/*.md` への参照は人間向けの詳細であり、判定の正本は本書の記述とする。PR 本文や issue でしか確かめられない事項は「人間が確かめる」と書き分けてあり、AI レビューはその記載の有無を指摘しない（オーナー判断 2026-11-24・#PRNUM）
 
 ## 優先度定義
 
@@ -22,10 +23,10 @@
 `make` ターゲットを正とする（括弧内に実行される cargo コマンドを併記する）。本節は REPAIR-10 が求める 4 項目 (a) ビルドコマンドと成功基準・(b) 回帰確認コマンド一覧・(c) 推奨タイムアウト値・(d) 新機能追加時に更新すべきテスト一覧をすべて扱う。(d) は下記「新機能追加時に更新すべきテスト一覧」節で扱う。
 
 - `Cargo.toml`（workspace）と `crates/*/Cargo.toml`（メンバー crate）は現在すべて揃っており、`deny.toml` も存在するため、下記の `fmt`/`lint`/`test`/`deny` は scripts/targets/ 側で skip されず常に実行される（Cargo.toml・deny.toml・メンバー crate の有無の判定はいずれも真）。`skip: ...` という出力が現れた場合は本来実行されるはずのターゲットが実行されていない異常事態であり、**合格の根拠にしない**（false-green 防止）。`check-workspace-manifest`（`cargo verify-project`）は `Cargo.toml` の存在のみで判定し、メンバー crate 未追加の中間状態でも実行される仕組みだった名残で、現状は常に実行される
-- PR 本文にローカルで実行した確認の結果（実行したコマンド・終了コードと要点）が記載されているか（同じ PR で CI 設定を変更する場合はその diff に下記のコマンドが含まれているか）を確認する。ローカルの確認は変更範囲に限った軽量なもの（`make fmt`・変更した crate の `cargo clippy -p <パッケージ名> --all-targets -- -D warnings` と `cargo test -p <パッケージ名>`・変更したスクリプトの自己テスト・波及しうる変更での `cargo check --workspace --all-targets`。試験用 feature（`escape-probe`・`exec-test-support`・`*-test-support` 等）を持つ crate（core・supervisor・cli・plugin・net）や共有の型・`cfg` を変えたときは、`cargo clippy -p <パッケージ名> --lib --bins -- -D warnings`（または全メンバーを回す `make check-standalone-clippy`。warm で数十秒）も通す。`--all-targets` は自 crate の dev-dependency の自己参照で試験用 feature が有効になり、自 crate の `dead_code`・`unused_imports` を見逃すため（#2640・REPAIR-12）。[ci](.claude/rules/ci.md)「ローカルゲート」）で足りる。ワークスペース全体（従来の `make lint`・`make test`・`make ci` の範囲）の確認の証跡は CI の実行記録であり、その成否は ruleset の必須チェック（集約ジョブ `ci-complete` ほか）がマージ時に判定する。AI レビューは CI の完了を待たずに起動し CI の状態を参照できないため、CI の成功の確認は AI レビューの判定条件にしない（CI が実行中・未取得であることを指摘・違反にしない）。AI レビューは PR 本文のローカルの確認の記載だけを確認する（docs のみの変更でも、実行した確認〔Markdown・YAML の lint 等〕の記載を求める）。本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする
+- ローカルで実行した確認の結果（実行したコマンド・終了コードと要点）は PR 本文に書く。PR 本文は AI レビューに届かないため、記載の有無は人間が確かめる。AI レビューが見るのは、同じ PR で CI 設定を変更する場合にその diff に下記のコマンドが含まれているかである。ローカルの確認は変更範囲に限った軽量なもの（`make fmt`・変更した crate の `cargo clippy -p <パッケージ名> --all-targets -- -D warnings` と `cargo test -p <パッケージ名>`・変更したスクリプトの自己テスト・波及しうる変更での `cargo check --workspace --all-targets`。試験用 feature（`escape-probe`・`exec-test-support`・`*-test-support` 等）を持つ crate（core・supervisor・cli・plugin・net）や共有の型・`cfg` を変えたときは、`cargo clippy -p <パッケージ名> --lib --bins -- -D warnings`（または全メンバーを回す `make check-standalone-clippy`。warm で数十秒）も通す。`--all-targets` は自 crate の dev-dependency の自己参照で試験用 feature が有効になり、自 crate の `dead_code`・`unused_imports` を見逃すため（#2640・REPAIR-12）。人間向けの詳細は `.claude/rules/ci.md`「ローカルゲート」）で足りる。ワークスペース全体（従来の `make lint`・`make test`・`make ci` の範囲）の確認の証跡は CI の実行記録であり、その成否は ruleset の必須チェック（集約ジョブ `ci-complete` ほか）がマージ時に判定する。AI レビューは CI の完了を待たずに起動し CI の状態を参照できないため、CI の成功の確認は AI レビューの判定条件にしない（CI が実行中・未取得であることを指摘・違反にしない）。docs のみの変更でも、PR 本文には実行した確認（Markdown・YAML の lint 等）を書く（人間が確かめる）。本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする
 - clippy 警告は 0 件を維持する。理由コメントなしで `#[allow(...)]` により警告を握りつぶす差分は P1。crate・モジュール全体に及ぶ広範な `#[allow(...)]`（`#![allow(...)]` 等）や、`unsafe` 関連 lint（`unsafe_code`・`clippy::undocumented_unsafe_blocks` 等）・外部入力の検証を隠す lint（`clippy::unwrap_used`・`clippy::expect_used`・`clippy::indexing_slicing` 等。下記「外部入力の検証」観点）の外部入力経路での抑止は、理由コメントの有無を問わず P0
 - テストの skip・ignore・アサーション弱体化で CI を通す差分は P0（回帰検出の後退を招くため）
-- `ci.yml` の `platform-ci` に新しい実機前提のステップを足すとき、条件を `matrix.os == 'ubuntu-latest'` にすると x86_64 だけで走り arm64 の leg（`ubuntu-24.04-arm`）に載らない。Linux の両 leg の形（`runner.os == 'Linux' && env.HANG_PROBE != 'true'`）にする。x86_64 だけに残す理由があるものは `.claude/rules/ci.md`「arm64 の Linux の leg」に載せる（P1。#4892）
+- `ci.yml` の `platform-ci` に新しい実機前提のステップを足すとき、条件を `matrix.os == 'ubuntu-latest'` にすると x86_64 だけで走り arm64 の leg（`ubuntu-24.04-arm`）に載らない。Linux の両 leg の形（`runner.os == 'Linux' && env.HANG_PROBE != 'true'`）にする。x86_64 だけに残してよいのは次の一覧だけで、この一覧の正本は本行とする（P1。#4892）。依存監査（cargo-deny・cargo-about の 6 ステップ。結果がアーキテクチャに依らず、ツールのキャッシュ key が `runner.os` で arch を含まないため）・繰り返し入力の整合確認・`scope-hang-probe`（旧い形への注入の観測で x86 のジョブ上限が前提）・「委譲スコープでの試験の繰り返し」（上限 55 分のステップが arm では約 37 分後に始まり arm のジョブ上限 60 分に収まらず、`repeat-os` に arm の選択肢も無い）・ジョブ上限の式（PR の ubuntu の 35 分・dispatch の 90 分）。これ以外を x86_64 だけに残す差分は、同じ差分で本行へ理由つきで足しているか
 - 試験プロセスの中で実行可能ファイルへ `execveat`（`AT_EXECVE_CHECK`）を呼ぶ試験は、`crate::test_support::run_with_private_fs`（`unshare(CLONE_FS)` 済みの専用スレッド）経由にする。共有 `fs_struct` のままでは判定中（`in_exec`）に他試験の `std::thread::spawn` が `EAGAIN`（`failed to spawn thread`）で落ちる。経由せず直接呼ぶ差分は P1（#1685・REPAIR-7）
 
 ### ビルドコマンドと成功基準（REPAIR-10 (a)）
@@ -330,9 +331,9 @@ REPAIR-7 の 5 段階ゲートのうち、(3) タイムアウト保護された�
 - 判定基準: CI（ci.yml の `platform-ci` ジョブ。PR は ubuntu・main は 3 OS の matrix）は実行ステップ 10 分・ジョブ全体 60 分（ubuntu は 35 分。#3505）の timeout-minutes でハングを検出して fail させる。テスト 1 件ごとの推奨タイムアウト値（PoC-8 実測に基づく 5〜10 秒のレンジ）は `platform-ci` ジョブの env `FANDHE_CONTAINER_TEST_TIMEOUT_SECS: "10"` として TASK-87.1（#40）で設定済み。この値を読む消費側コードの実装状況は上記「推奨タイムアウト値」節を参照する（`crates/io/tests/responsiveness.rs`。Linux / macOS のみ。実装済みを装わない。REPAIR-3）
 - TASK-87.2（#41）: ハングプローブ実施済み（REPAIR-5・REPAIR-7）。2026-09-27、main（4469898）に対し `gh workflow run ci.yml --ref main -f hang-probe=true` を実行した（[run 36335480476](https://github.com/Fandhe-AI/fandhe-container/actions/runs/36335480476)）。当時の `integration-test` ジョブ（現 `platform-ci`）の 3 OS すべてで実行ステップが「has timed out after 10 minutes」で fail し、ジョブ全体は約 10〜11 分で終了した（ジョブの timeout-minutes 30 分に達する前に詰まらず fail）。`main` への `workflow_dispatch` は `push`（main）の通常 CI と同一 concurrency グループ（`cancel-in-progress: true`）になり互いを cancel し合うため、再実行は並列自動マージ中を避け、衝突しない時間帯または ref で行う
 - ハングプローブ: `gh workflow run ci.yml --ref <branch> -f hang-probe=true` で起動する。リポ外の使い捨て crate に仕込んだハングするテストを実行し、実行ステップの timeout で 3 OS とも fail することを実証するための手動トリガー（PR・push イベントでは動かない）
-- integration test target の追加・変更は各機能タスクが担当する。追加・変更する差分は、実行ステップの `timeout-minutes` 内で完走することを PR 本文で確認しているか
+- integration test target の追加・変更は各機能タスクが担当する。追加・変更する差分は、実行ステップの `timeout-minutes` 内で完走することを確かめ、その結果を PR 本文に書く（PR 本文は AI レビューに届かないため、人間が確かめる）
 
-(4) の内容: `.github/workflows/ci.yml` の `bench-regression` ジョブ（ubuntu-latest 単独。3 OS matrix にはしない。理由は ci.yml のジョブコメントおよび `.claude/rules/ci.md` を参照）で比較の仕組みを導入済み（TASK-86.3）。現時点では計測対象がプレースホルダのため性能回帰を検出しない。判定基準:
+(4) の内容: `.github/workflows/ci.yml` の `bench-regression` ジョブ（ubuntu-latest 単独。3 OS matrix にはしない。理由は ci.yml のジョブコメントを参照）で比較の仕組みを導入済み（TASK-86.3）。現時点では計測対象がプレースホルダのため性能回帰を検出しない。判定基準:
 
 - ベンチ実行結果（`benches/baseline.json` と同スキーマの JSON）と基準値を `scripts/check-bench-regression.sh` で比較し、metric ごとに `direction`（`higher_is_better` / `lower_is_better`）に応じた向きで悪化率を判定する
 - 15% **超**の悪化を回帰として fail させる（ちょうど 15.0% の悪化は合格）。終了コードは `0`（合格）/ `1`（回帰検出）/ `2`（入力エラー。引数・ファイル・スキーマ不正等）の 3 値
@@ -344,9 +345,9 @@ REPAIR-7 の 5 段階ゲートのうち、(3) タイムアウト保護された�
 
 - `exec-test-support` feature（core・supervisor。試験専用の exec 入口を公開する）は、最適化ビルドで有効だと `compile_error!` でコンパイルが止まる（SEC-1・TASK-163 追補・#1460。リリース成果物へ試験専用の入口を入れないため）。core・supervisor 自身のテスト / ベンチでは dev-dependency の自己参照でこの feature が常に有効になるため、**`cargo test --release`（`-p fandhe-container-core` / `-p fandhe-container-supervisor` / `--workspace`）と、この 2 crate を対象にした `cargo bench`（`--workspace` を含む）はコンパイルエラーになる**。テストは dev プロファイル（`cargo test`・`make test`・`make test-integration`）で実行し、ベンチは `fandhe-container-benches` crate（`cargo bench -p fandhe-container-benches`。`make bench-check` 等。dev-dependency を解決しないため影響しない）に置く。`cargo build --release`・`make plugin-feature-size` は dev-dependency を解決しないため影響しない
 - root 権限・KVM・GPU・特定カーネル版数（Landlock ABI 等）・WSL2 を要するテストは、GitHub ホステッド runner で実行できないため既定のテスト集合から明示的に分離されているか確認する。分離の仕組み・実行コマンドは該当タスクで決め、`docs/verification/real-machine-tests.md` に追記する
-- 分離したテストに理由（必要な権限・環境）とビヘイビア ID が記され、実機での実行結果が PR に記録されているか確認する
+- 分離したテストに理由（必要な権限・環境）とビヘイビア ID が記され、`docs/verification/real-machine-tests.md` に項目があり、下の対応一覧に試験名があるか確認する。実機での実行結果は PR に記録する（PR 本文は AI レビューに届かないため、人間が確かめる）
 - 既定のテスト集合で動くはずのテストを、CI 通過のために実機前提テストへ移す差分は P0
-- 実機での実測・判定が「人間」担当のタスク（`.claude/rules/delegation-impl.md`「着手条件」）を、計測スクリプト準備を超えて Agent が単独で完了扱いにしていないか確認する
+- 実機での実測・判定が人間の担当の事項（実機実測・環境調達・技術選定・ライセンス判断・段階判定等。リポ内の docs・コメントで「人間担当」と書かれたもの。`docs/verification/` の結果欄など）を、計測スクリプト準備を超えて差分が完了扱いにしていないか確認する（結果欄を埋める・判定を確定させる等）
 
 試験ごとの必要環境・実行コマンド・成功の基準・照合する行は [docs/verification/real-machine-tests.md](docs/verification/real-machine-tests.md) に移した（AI PR レビューの読み込みが切り詰められるのを防ぐため。#3980・REPAIR-10）。新しい実機前提テストを足すときは、移し先へ項目を追記し、下の対応一覧にも試験名を足す。対応一覧は移し先の項目の先頭の名前を元の順序で並べたもの。
 
@@ -376,11 +377,11 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 ### 3 OS 一級対応
 
 - CI は Linux・macOS・Windows の 3 OS ネイティブランナーでビルド・テストする（クロスコンパイル前提にしない）
-- OS 固有のパス・大文字小文字非区別ファイルシステム・長パス・改行コードに関わる変更（IO-5・CLI-1）は、PR 本文に 3 OS での実行結果が記載されているか（PR の CI は macOS・Windows をネイティブ実行しないため、macOS・Windows の結果は当該ブランチへの `workflow_dispatch` による `ci.yml` の実行結果か手元の実行結果。同じ PR で CI 設定を変更する場合はその diff で main への push・`workflow_dispatch` の 3 OS matrix のテスト実行が維持されているか）を確認する
+- OS 固有のパス・大文字小文字非区別ファイルシステム・長パス・改行コードに関わる変更（IO-5・CLI-1）は、PR 本文に 3 OS での実行結果を書く（PR の CI は macOS・Windows をネイティブ実行しないため、macOS・Windows の結果は当該ブランチへの `workflow_dispatch` による `ci.yml` の実行結果か手元の実行結果。PR 本文は AI レビューに届かないため、人間が確かめる）。AI レビューは、同じ PR で CI 設定を変更する場合にその diff で main への push・`workflow_dispatch` の 3 OS matrix のテスト実行が維持されているかを確認する
 
 ## レビュー観点
 
-### セキュリティ（P0 中心。`.claude/rules/security.md`・`.claude/rules/dependency-policy.md`・`.claude/rules/licensing.md`）
+### セキュリティ（P0 中心。人間向けの詳細は `.claude/rules/security.md`・`.claude/rules/dependency-policy.md`・`.claude/rules/licensing.md`）
 
 | 観点 | 確認内容 | 優先度 |
 | ---- | ---- | ---- |
@@ -396,17 +397,17 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | 外部入力の検証 | イメージ・CDI spec・TOML / compose・CRI / MCP リクエスト・plugin 入出力・カーネル応答の経路で `unwrap`・`expect`・添字アクセス（`[]`）を使わず、`get()`・`try_into()`・checked 演算で処理しているか | P0 |
 | リソース上限 | 長さ・件数を上限検証してからアロケーションに使っているか（無制限確保による DoS を防ぐ） | P0 |
 | タイムアウト | ACK・plugin RPC・子プロセスなど相手の応答を待つ処理に、有限時間で打ち切るタイムアウトが設けられているか（REPAIR-5） | P0 |
-| `unsafe`/FFI | 新規 `unsafe` ごとに次を確認する。(a) 各 crate の `sys` モジュール（`src/sys.rs`・`src/sys/` 配下）にある syscall・ioctl・FFI ラッパーの `unsafe` は事前承認の範囲（[coding-rust.md](https://github.com/Fandhe-AI/fandhe-container/blob/main/.claude/rules/coding-rust.md)・オーナー決定 2026-09-27）で、PR 本文に当該箇所の一覧（ファイル・行）・security-auditor 観点のレビューの実施記録（確認した不変条件と指摘への対応）・事前承認コメント（[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)）へのリンクがそろい、`unsafe fn` を `sys` の外へ公開していないか。いずれかが欠ければ P0。(b) `sys` モジュールの外の `unsafe` は事前承認の範囲外で、PR 本文に当該箇所への個別のユーザー承認の記録（承認した Issue・コメントへのリンクと承認内容の転記等）があるか。無ければ P0。いずれの場合も全ての `unsafe` ブロックに `// SAFETY:` コメント（理由・維持すべき不変条件）があるか | P0 |
+| `unsafe`/FFI | 新規 `unsafe` ごとに diff で次を確認する。(a) 各 crate の `sys` モジュール（`src/sys.rs`・`src/sys/` 配下）にある syscall・ioctl・FFI ラッパーの `unsafe` は事前承認の範囲（オーナー判断 2026-09-27・[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)）。`unsafe fn` を `sys` の外へ公開していないか（`unsafe` を `sys` の外へ漏らさず、安全な API を上位へ公開しているか）。(b) `sys` モジュールの外の `unsafe` は事前承認の範囲外で、1 件ずつ個別のユーザー承認を要する。承認の記録（承認した issue のコメントへのリンク）が当該 `unsafe` の `// SAFETY:` コメントに書かれているか。無ければ P0。いずれの場合も全ての `unsafe` ブロックに `// SAFETY:` コメント（理由・維持すべき不変条件）があるか。無ければ P0。(a) の PR 本文の記載（unsafe 箇所の一覧・security-auditor 観点のレビューの記録・承認コメントへのリンク）は AI レビューに届かないため、人間と create-pr スキルが確かめる（人間向けの詳細は `.claude/rules/coding-rust.md`「unsafe・FFI・syscall」） | P0 |
 | イメージ完全性 | イメージ digest の検証を省略・弱体化していないか | P0 |
 | API の公開範囲 | CRI / MCP / Docker 互換 API を既定で外部インターフェースへ認証なし公開する変更になっていないか | P0 |
 | インジェクション | CLI 引数・TOML / compose・CDI hooks・MCP / CRI リクエストをシェル・パス・コマンドへ未検証で連結していないか | P0 |
 | 特権操作の後始末 | root 権限を要する操作の失敗時に、マウント・namespace・一時ファイル等の後始末を欠いていないか | P0 |
-| 依存の追加・更新 | `Cargo.toml` の依存が `=x.y.z` の完全固定（exact pin）か。`[workspace.dependencies]` に集約されているか。ユーザー承認（クレート名・バージョン・目的・配置する crate、ライセンス、メンテナンス状況、推移的依存の概要・ネイティブビルドの有無・3 OS ビルド可否、常駐メモリ / バイナリサイズへの影響〔CORE-7〜9〕の提示）を経ているか（PR 本文に承認の記録があるかで確認）。git 依存・crates.io 以外のレジストリ、バージョン無指定（wildcard）の依存を追加していないか（`deny.toml` `[sources]`・`[bans]`） | P0 |
-| 禁止クレート | rust-vmm organization のクレート群・youki（`libcontainer` 等）・Cloud Hypervisor・Firecracker 由来のクレート・コードを依存ツリーやコードへ混入させていないか（MVM-4。`.claude/rules/dependency-policy.md`。機械判定は `scripts/check-microvm-deps.sh`〔導入済み・TASK-73.1〕、`deny.toml` `[bans]` も導入済み・TASK-73.2） | P0 |
-| ライセンス | 中核 crate は Apache-2.0 単独になっているか（OSS-3）。補助 crate の `MIT OR Apache-2.0` 採用はクレートごとにユーザー承認を経ているか（`fandhe-container-plugin` は #13 で承認済み）。GPL / LGPL / AGPL・MPL-2.0 等のコピーレフト系ライセンスの依存を導入していないか | P0 |
-| 非 Cargo 資産のライセンス | ビルド時に埋め込むデータ（seccomp プロファイル・CDI サンプル等）・VM イメージ / カーネル等、`cargo deny` の対象外資産のライセンス・帰属表示要否をユーザーへ確認しているか | P0 |
+| 依存の追加・更新 | `Cargo.toml` の依存が `=x.y.z` の完全固定（exact pin）か。`[workspace.dependencies]` に集約されているか。追加・更新した依存とその版が `docs/design/from-scratch-policy.md`「許容依存リスト」に承認の issue つきで載っているか（同じ差分でリストへ足した行も含む。承認そのもの〔クレート名・バージョン・目的・配置する crate、ライセンス、メンテナンス状況、推移的依存の概要・ネイティブビルドの有無・3 OS ビルド可否、常駐メモリ / バイナリサイズへの影響〔CORE-7〜9〕の提示〕は issue と PR 本文にあり、人間が確かめる）。git 依存・crates.io 以外のレジストリ、バージョン無指定（wildcard）の依存を追加していないか（`deny.toml` `[sources]`・`[bans]`） | P0 |
+| 禁止クレート | rust-vmm organization のクレート群・youki（`libcontainer` 等）・Cloud Hypervisor・Firecracker 由来のクレート・コードを依存ツリーやコードへ混入させていないか（MVM-4。禁止名の正は `scripts/check-microvm-deps.sh --list`。機械判定は `scripts/check-microvm-deps.sh`〔導入済み・TASK-73.1〕、`deny.toml` `[bans]` も導入済み・TASK-73.2） | P0 |
+| ライセンス | 中核 crate は Apache-2.0 単独になっているか（OSS-3）。補助 crate の `MIT OR Apache-2.0` 採用はクレートごとにユーザー承認を要する。承認済みは `fandhe-container-plugin`（`crates/plugin/`。オーナー判断 2026-10-10・#13・TASK-3）だけで、この一覧の正本は本行とする。他の crate の `Cargo.toml` へ `license = "MIT OR Apache-2.0"` を書く差分は、同じ差分で本行へ承認の issue つきで足しているか。GPL / LGPL / AGPL・MPL-2.0 等のコピーレフト系ライセンスの依存を導入していないか | P0 |
+| 非 Cargo 資産のライセンス | ビルド時に埋め込むデータ（seccomp プロファイル・CDI サンプル等）・外部の定数一覧やプロファイル・VM イメージ / カーネル等、`cargo deny` の対象外資産を足す差分で、出典（リポジトリ・ファイル・commit）が定義ファイルの先頭か doc に書かれているか。元に NOTICE がある資産は、関係する帰属行が同じ差分でルートの `NOTICE` に出典つきで足されているか。ライセンス・帰属表示の要否の判断そのものはユーザーが行い、人間が確かめる | P0 |
 
-### アーキテクチャ・設計整合（`.claude/rules/coding-rust.md`・`CLAUDE.md`）
+### アーキテクチャ・設計整合（人間向けの詳細は `.claude/rules/coding-rust.md`・`CLAUDE.md`）
 
 | 観点 | 確認内容 | 優先度 |
 | ---- | ---- | ---- |
@@ -420,7 +421,7 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | エラーハンドリング | ライブラリコードが `Result` を返し panic させていないか | P0 |
 | 構造化エラー | エラーが非ゼロ終了コード・機械可読な `code` / `message` の構造化形式に揃っているか（ERR 系） | P1 |
 
-### I/O 契約（`crates/io` に触れる変更。`.claude/rules/coding-rust.md`・`.claude/rules/security.md`）
+### I/O 契約（`crates/io` に触れる変更。人間向けの詳細は `.claude/rules/coding-rust.md`・`.claude/rules/security.md`）
 
 | 観点 | 確認内容 | 優先度 |
 | ---- | ---- | ---- |
@@ -436,16 +437,16 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | 構造化された戻り値 | 公開 API の戻り値が将来拡張できる構造を持つ型か（真偽値・フラットな文字列で済ませていないか） | P1 |
 | スタブの明示 | 未実装・簡易実装箇所が「実装済みを装って」いないか。ドキュメントコメントに将来仕様と対応するビヘイビア ID が明記されているか（REPAIR-3） | P0 |
 | 可観測性 | read/write/create/start 等の操作の成功 / 失敗カウント・レイテンシ分布が構造化ログ / メトリクスとして出力されているか（REPAIR-4） | P1 |
-| コメント規約 | crate・モジュールの入口に `//!`、公開 API に `///` で役割要約があるか。呼び出し元・呼び出し先の文脈、他 crate との契約（公開トレイト・エラー型・前提条件・スレッド安全性）が書かれているか。逐語説明や spec 本文の長い引用になっていないか（`.claude/rules/code-comment-style.md`） | P2 |
+| コメント規約 | crate・モジュールの入口に `//!`、公開 API に `///` で役割要約があるか。呼び出し元・呼び出し先の文脈、他 crate との契約（公開トレイト・エラー型・前提条件・スレッド安全性）が書かれているか。逐語説明や spec 本文の長い引用になっていないか（人間向けの詳細は `.claude/rules/code-comment-style.md`） | P2 |
 | テストとビヘイビア ID の対応 | 挙動がビヘイビア ID（例: `IO-2`）に対応づけてテストされ、テスト名またはドキュメントコメントに ID が記されているか。ユニットテストと結合テストが併置され、期待値が具体値で書かれているか。受け入れ基準を機械照合するテストがあるか（REPAIR-12）。新機能追加時に揃えるテストのカテゴリは上記「新機能追加時に更新すべきテスト一覧」節を参照 | P1 |
-| スコープ外事項の追跡 | 実装・レビュー中に見つかったスコープ外の事項が、当該 PR に混入せず Issue 追跡へ切り出されているか（`.claude/rules/out-of-scope-tracking.md`。スコープ外混入は `.claude/rules/conventional-commits.md` の禁止事項） | P1 |
+| スコープ外事項の追跡 | 1 つの差分に、互いに関係しない複数の関心事（例: 機能の追加と、それと無関係な箇所の整理）が混ざっていないか（変更に伴う試験・docs の更新は同じ関心事に含む）。差分の中に既知の未対応（残余・TODO・後続へ回す事項）を書くとき、追跡先の issue 番号が併記されているか。issue の中身と PR 本文は AI レビューに届かないため、切り出しの判断そのものは人間が確かめる（人間向けの詳細は `.claude/rules/out-of-scope-tracking.md`） | P1 |
 
 ### 規約（表記・コミット）
 
 | 観点 | 確認内容 | 優先度 |
 | ---- | ---- | ---- |
-| 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか（`.claude/rules/japanese-style.md`） | P2 |
-| Conventional Commits | PR タイトル（および PR 本文に見えるコミットメッセージ）が Conventional Commits 形式か。type/scope が英語、説明文が日本語になっているか（`.claude/rules/conventional-commits.md`） | P2 |
+| 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか（人間向けの詳細は `.claude/rules/japanese-style.md`） | P2 |
+| Conventional Commits | PR タイトル・コミットメッセージは AI レビューに届かない。形式は commit-msg フックと CI の commitlint（`make lint-commits`・`commitlint.config.mjs`）が確かめるため、AI レビューは指摘しない | 指摘しない（機械検査に委ねる） |
 
 ### CI・ワークフロー
 
@@ -458,6 +459,6 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | permissions | ワークフロー・ジョブの `permissions` が最小権限で明示されているか | P0 |
 | secrets の扱い | secrets が `pull_request` イベントのログへ出力されていないか | P0 |
 | `ci.yml` の発火条件 | `ci.yml` は `workflow_dispatch`・`pull_request`・`push`（main）で稼働中（TASK-86.1・REPAIR-7）。`on:` から `pull_request` / `push` を外す変更・`pull_request_target` への変更は P1 で指摘する | P1 |
-| `ci.yml` への変更 | `ci.yml` を変更する差分では、main への push と `workflow_dispatch` の 3 OS matrix（Linux・macOS・Windows）と、pull_request での `cross-target-check`（macOS・Windows・aarch64 Linux の型検査）を維持しているか（pull_request の `platform-ci` が ubuntu-latest のみであること、単独ジョブの `bench-regression`・`cross-target-check` が ubuntu-latest 単独であることは意図的な方針。[ci](.claude/rules/ci.md)「3 OS CI」）、本リポに存在しない `make` ターゲット・`scripts/` を前提にしたジョブが混入していないかを確認する | P1 |
+| `ci.yml` への変更 | `ci.yml` を変更する差分では、main への push と `workflow_dispatch` の 3 OS matrix（Linux・macOS・Windows）と、pull_request での `cross-target-check`（macOS・Windows・aarch64 Linux の型検査）を維持しているか（pull_request の `platform-ci` が ubuntu-latest のみであること、単独ジョブの `bench-regression`・`cross-target-check` が ubuntu-latest 単独であることは意図的な方針。人間向けの詳細は `.claude/rules/ci.md`「3 OS CI」）、本リポに存在しない `make` ターゲット・`scripts/` を前提にしたジョブが混入していないかを確認する | P1 |
 | `release.yml` | `workflow_dispatch` 限定のプレースホルダであり、有効化には公開対象クレート・crates.io 公開方針の確定を要する。現状のプレースホルダ状態自体は指摘しない | 指摘しない（既知の暫定状態） |
-| ゲート未導入段階の追記 | REPAIR-7 の 5 段階ゲートのうち (3) タイムアウト保護された結合試験（TASK-86.2）は導入済み。(4) ベンチ回帰チェックの比較の仕組み（TASK-86.3）は導入済みだが、計測がプレースホルダのため現時点では実装の性能悪化を検出しない。残る段階・実測ベンチへの置き換え時は、本書「ビルド・テスト・回帰確認コマンド」節・`.claude/rules/ci.md` の更新を伴っているか | P2 |
+| ゲート未導入段階の追記 | REPAIR-7 の 5 段階ゲートのうち (3) タイムアウト保護された結合試験（TASK-86.2）は導入済み。(4) ベンチ回帰チェックの比較の仕組み（TASK-86.3）は導入済みだが、計測がプレースホルダのため現時点では実装の性能悪化を検出しない。残る段階・実測ベンチへの置き換え時は、本書「ビルド・テスト・回帰確認コマンド」節の更新を伴っているか（`.claude/rules/ci.md` の同期は人間が確かめる） | P2 |

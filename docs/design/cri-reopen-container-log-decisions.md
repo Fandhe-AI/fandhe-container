@@ -20,7 +20,10 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 ### D2. 失敗時の後始末は、照合の前に退避名へ移す
 
-- 現行: `discard_created` は元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<連番>` へ移し、inode を照合する。自分が作ったものなら消し、違えば元の名前へ戻す。戻せないときは退避名のまま残し、構造化ログ `cri_reopen_discard`（`result` は `left_in_place`・`stash_not_removed`・`stash_not_restored`）を 1 行出す
+- 現行: `discard_created` は元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<連番>` へ移し、inode を照合する。自分が作ったものなら消し、違えば元の名前へ戻す。失敗した操作ごとに構造化ログ `cri_reopen_discard` を 1 行出す。`result` と残る場所は次のとおり
+  - `left_in_place`: 最初の退避に失敗した（`RENAME_NOREPLACE` を持たない FS など）。作ったファイルが元の名前に残る
+  - `stash_not_removed`: 退避した自分のファイルの削除に失敗した。退避名に残る
+  - `stash_not_restored`: 自分のものでない（kubelet が戻したログなど）退避を元の名前へ戻せなかった。そのログが退避名に残る
 - 理由: 名前で照合してから `unlinkat` すると、照合と削除の間に kubelet が戻した回転済みのログを消しうる。Linux の `unlinkat(2)` には inode 条件が無い（下の「閉じられない窓」）。退避なら、戻されたログを消さずに残せる
 - 固定する試験: `cri2_4652_discard_keeps_log_restored_by_kubelet_before_cleanup`
 - 判断: 逆向き（[r4652591003](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591003)、11-22 の最終巡の `cri.rs:495` の P1）
@@ -35,7 +38,7 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 - 2026-11-21 の判断（利用者: 現状維持）: 新しいログを `O_EXCL` で元の名前に作り、確定の前から公開していた。一時名と rename は名前の引き直しと残骸を生み、`O_TMPFILE` と `linkat` は確定点の関門の中で I/O をすることになる。`O_TMPFILE` で確定の前に公開しても、公開の後に関門（期限・世代）で拒否される窓は残り、得るものが小さいとした（逆向き・分かれ道: [r4650242880](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650242880)・[r4650651605](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651605)・[r4652591000](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591000)・[r4652660128](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660128)）。あわせて「次の巡でも同じ論点が P0・P1 で出たら `O_TMPFILE` と `linkat` を検討する」とした
 - 2026-11-22 の判断（利用者）: 同じ論点が P1 で出た（[r4653133995](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4653133995)）ため、上の条件どおり方式を変えた
-- 現行: 新しいログは `O_TMPFILE` で名前の無いまま作り、ロックと旧 writer の flush を済ませてから、確定の直前に `linkat`（`/proc/self/fd/N` を `AT_SYMLINK_FOLLOW` で辿る。`AT_EMPTY_PATH` は `CAP_DAC_READ_SEARCH` が要るため使わない）で公開する（`publish_tmpfile`）。公開の前の失敗では何も作らない。公開の後は、親と名前の照合（`verify_target`）、内部ロックの取得（期限つき）、旧 writer の flush（ロックを外していた間の追記）、確定点の関門（期限・世代）の順に進み、このどれかの失敗が D2 の後始末に入る。`O_TMPFILE` を持たない FS（`EOPNOTSUPP`・`EISDIR`）では `O_EXCL` の経路に戻る
+- 現行: 新しいログは `O_TMPFILE` で名前の無いまま作り、ロックと旧 writer の flush を済ませてから、確定の直前に `linkat`（`/proc/self/fd/N` を `AT_SYMLINK_FOLLOW` で辿る。`AT_EMPTY_PATH` は `CAP_DAC_READ_SEARCH` が要るため使わない）で公開する（`publish_tmpfile`）。公開の前の失敗では何も作らない。公開の後は、親と名前の照合（`verify_target`）、内部ロックの取得（期限つき）、旧 writer の flush（ロックを外していた間の追記）、確定点の関門（期限・世代）の順に進み、このどれかの失敗が D2 の後始末に入る。`O_TMPFILE` に対応しないとき（FS が非対応なら `EOPNOTSUPP`、Linux 3.11 より前のカーネルなら `EISDIR`。`tmpfile_unsupported`）は `O_EXCL` の経路に戻る
 - 固定する試験: `cri2_4652_tmpfile_is_not_visible_until_publish`・`cri2_4652_excl_fallback_reopens`・`cri2_4652_published_file_is_the_verified_inode`
 - 残る点: `O_TMPFILE` も `RENAME_NOREPLACE` も持たない FS（NFS など）では、失敗時に作ったファイルが元の名前に残りうる（`left_in_place`）。これを作る前に拒否するかは未決（下の「未決」）
 
@@ -63,7 +66,7 @@ head では成り立たない、または閉じられない窓を指す指摘。
 
 Linux の API で閉じる手段が無いため、既知の制約として扱う。
 
-- 名前の照合から確定まで（内部ロックの取得と旧 writer の flush を含む）、および確定の後に名前を移される窓: ディレクトリのエントリを固定する手段が無い（[r4650643953](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643953)・`name_still_points_to` の doc）
+- 最後の照合の後と確定の後に名前を移される窓: ディレクトリのエントリを固定する手段が無く、照合をどこに置いても残る（[r4650643953](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643953)・`name_still_points_to` の doc）
 - 確定点の後の取り消し: 確定の後に要求元が切断しても、切り替えは戻さない（[r4650643952](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643952)）
 - `unlinkat(2)` に inode 条件が無い（FreeBSD の `funlinkat` 相当が無く、`renameat2(2)` のフラグにも無い）。照合と削除の間に別の inode へ入れ替わると消しうるため、D2 の退避に置き換えた（[r4650242863](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650242863)・[r4650643948](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643948)）
 - `openat`・`unlinkat` などの syscall 自体には期限を付けられない。FS が止まった間は空の新ファイルが見え続けうる
@@ -74,3 +77,4 @@ Linux の API で閉じる手段が無いため、既知の制約として扱う
 ## 未決
 
 - [#4924](https://github.com/Fandhe-AI/fandhe-container/issues/4924): `O_TMPFILE` も `RENAME_NOREPLACE` も持たない FS で、新しいログを作る前に拒否するか（11-22 の最終巡の `cri.rs:1148` の P1）。利用者の判断待ち。決まるまで D4 の現行（`O_EXCL` に戻り、失敗時に残りうる）のまま
+- 照合から確定までに入る内部ロックの取得と旧 writer の flush（「当たらないと判断した指摘」の注）: 照合を flush の後へ移せば短くできる区間で、Linux の API の制約ではない。11-22 の最終巡の `cri.rs:898` の P1 が指摘した。#4908 では判断が出ていない

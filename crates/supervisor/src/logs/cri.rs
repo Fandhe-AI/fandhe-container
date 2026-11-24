@@ -1284,6 +1284,8 @@ impl LogSink for CriFileSink {
             let dir = open_verified_dir(parent).map_err(|_| unopenable())?;
             // 作る瞬間に他者が先に作る競合は、既存として 1 回だけやり直す。
             for _ in 0..2 {
+                // 親の検査（複数の FS 操作）・前の回の公開の競合の待ちで期限・世代が尽きていれば、`openat` を始めない（REPAIR-5）。
+                check_budget(deadline, gate)?;
                 match crate::sys::open_log_at(dir.as_fd(), name, false) {
                     Ok(file) => return self.switch_existing(&dir, name, file, deadline, gate),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

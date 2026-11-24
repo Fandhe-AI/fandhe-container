@@ -152,7 +152,8 @@ impl ControlReopenLog {
     /// エラー（`code`: 文言）: 稼働中でない（スロットが空・終了済み）は `FailedPrecondition`: `container is not running`
     /// （新しいファイルは作られない）、CRI ログのパスが無い構成は `FailedPrecondition`: `the container has no CRI log path`、
     /// supervisor 不在・古い supervisor（kind 10 を知らず拒否）は `Unavailable`: `the supervisor control channel is
-    /// unavailable`、開き直せない（親の検査・別の書き手など。既存の書き込み先は変わらない）は `FailedPrecondition`:
+    /// unavailable`、先行する開き直しが supervisor の枠を使用中（同時に 1 件。一時的な競合で、後で再試行できる）は
+    /// `Unavailable`: `the supervisor control channel is busy`、開き直せない（親の検査・別の書き手など。既存の書き込み先は変わらない）は `FailedPrecondition`:
     /// `the cri log file cannot be reopened`、ログの FS が `O_TMPFILE` か `RENAME_NOREPLACE` に対応しない（#4924）は `FailedPrecondition`:
     /// `cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem`、それ以外の失敗は `Internal`: `the cri log reopen failed`、期限切れは
     /// `Timeout`、別 uid のソケットは `PermissionDenied`。
@@ -1583,6 +1584,14 @@ mod linux {
                 "the container log reopen did not complete within the deadline"
             );
             assert!(reopen_log_result(ControlReason::Ok).is_ok());
+        }
+
+        /// CRI-2・REPAIR-5・#4652: 先行する開き直しが枠を使用中（`Busy`）なら、一時的な `Unavailable` の固定文言になる。
+        #[test]
+        fn cri2_4652_reopen_log_result_maps_busy_to_unavailable() {
+            let e = reopen_log_result(ControlReason::Busy).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), "the supervisor control channel is busy");
         }
 
         /// SUP-3・SUP-9: 応答の対応表。サーバの `Timeout` は取り消し専用の文言になる。

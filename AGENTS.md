@@ -447,7 +447,7 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | 観点 | 確認内容 | 優先度 |
 | ---- | ---- | ---- |
 | 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか（`.claude/rules/japanese-style.md`） | P2 |
-| Conventional Commits | PR タイトル・コミットメッセージは AI レビューに届かないため、AI レビューは指摘しない。コミットメッセージの形式（type・scope・行長）は commit-msg フックと CI の commitlint（`make lint-commits`・`commitlint.config.mjs`）が確かめる。PR タイトルの形式と、コミットメッセージ・PR タイトルの説明文が日本語であることは機械検査の対象外のため、マージする担当が確かめる | 指摘しない（機械検査とマージする担当に委ねる） |
+| Conventional Commits | PR タイトル・コミットメッセージは AI レビューに届かないため、AI レビューは指摘しない。コミットメッセージの書式（type の種類・scope の括弧・行長）は commit-msg フックと CI の commitlint（`make lint-commits`・`commitlint.config.mjs`）が確かめる。scope が変更した crate の短縮名と合うか（`.claude/rules/conventional-commits.md`）、PR タイトルの形式、コミットメッセージ・PR タイトルの説明文が日本語であることは機械検査の対象外のため、マージする担当が確かめる | 指摘しない（機械検査とマージする担当に委ねる） |
 
 ### CI・ワークフロー
 

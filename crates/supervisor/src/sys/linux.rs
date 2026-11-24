@@ -165,6 +165,10 @@ unsafe extern "C" {
         newpath: *const std::ffi::c_char,
         flags: i32,
     ) -> i32;
+    // SAFETY（宣言そのものの妥当性）: `int mkdirat(int dirfd, const char *pathname, mode_t mode)`（`mode_t` は Linux で u32）。
+    // 整数とポインタ引数のみ。CRI ログの最初の open が、検証済みの祖先 fd の直下に親ディレクトリを 1 階層だけ作るためだけに
+    // 使う（`mkdir_at`。#4652）。`libc` との照合は `libc_abi`（#1840）。
+    fn mkdirat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32) -> i32;
 }
 
 /// `openat(2)` のフラグ（include/uapi/asm-generic/fcntl.h。x86_64・aarch64 で共通。arch で値が違う `O_NOFOLLOW`・`O_DIRECTORY` は
@@ -321,6 +325,16 @@ pub(crate) fn unlink_at(dir: BorrowedFd<'_>, name: &std::ffi::OsStr) -> io::Resu
     // SAFETY: `dir` は呼び出しの間有効な fd、`name` は NUL 終端で呼び出しの間生き、上で 1 要素と検証済み。影響は `dir` 直下の
     // 1 エントリの削除だけで、ポインタは保持されない。
     let rc = unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    check(i64::from(rc)).map(|_| ())
+}
+
+/// `dir` の直下にディレクトリ `name` を `mode`（umask で更に落ちる）で作る（`mkdirat(2)`。既にあれば `AlreadyExists`。
+/// 最終要素の symlink は辿らない）。名前は 1 要素だけ受ける（CRI-2・SEC-1・#4652）。
+pub(crate) fn mkdir_at(dir: BorrowedFd<'_>, name: &std::ffi::OsStr, mode: u32) -> io::Result<()> {
+    let name = single_component(name)?;
+    // SAFETY: `dir` は呼び出しの間有効な fd、`name` は NUL 終端で呼び出しの間生き、上で 1 要素と検証済み。影響は `dir` 直下の
+    // 1 エントリの作成だけで、ポインタは保持されない。
+    let rc = unsafe { mkdirat(dir.as_raw_fd(), name.as_ptr(), mode) };
     check(i64::from(rc)).map(|_| ())
 }
 
@@ -1878,6 +1892,10 @@ mod libc_abi {
         *const libc::c_char,
         libc::c_int,
     ) -> libc::c_int = libc::linkat;
+    const _: unsafe extern "C" fn(libc::c_int, *const libc::c_char, libc::mode_t) -> libc::c_int =
+        mkdirat;
+    const _: unsafe extern "C" fn(libc::c_int, *const libc::c_char, libc::mode_t) -> libc::c_int =
+        libc::mkdirat;
     const _: () = assert!(super::AT_FDCWD == libc::AT_FDCWD);
     const _: () = assert!(super::AT_SYMLINK_FOLLOW == libc::AT_SYMLINK_FOLLOW);
     const _: () = assert!(

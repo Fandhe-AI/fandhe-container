@@ -46,7 +46,7 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 ### D5. symlink を含む祖先を拒否し、最初の open にも同じ検査をかける
 
-- 現行（Linux のみ。Linux 以外の `open_log_file` は従来のパスでの open のままで、開き直しは `Unimplemented` を返す）: `open_verified_dir` は `/` から `O_PATH | O_DIRECTORY | O_NOFOLLOW` で辿る。祖先は `ancestor_ok`（所有者は root か自分。other 書き込み可なら sticky が要る。group 書き込み可は root 所有か sticky のときだけ）、最後のディレクトリは所有者が root か自分で g/o 書き込み不可を要求する。開き直しと最初の open（`CriFileSink::open`）で同じ検査を使う
+- 現行（Linux のみ。Linux 以外の Unix では最初の open（`open_log_file`）は従来のパスでの open のまま、Windows など Unix でない OS では最初の open も `Unimplemented`。開き直しはどちらも `Unimplemented`）: `open_verified_dir` は `/` から `O_PATH | O_DIRECTORY | O_NOFOLLOW` で辿る。祖先は `ancestor_ok`（所有者は root か自分。other 書き込み可なら sticky が要る。group 書き込み可は root 所有か sticky のときだけ）、最後のディレクトリは所有者が root か自分で g/o 書き込み不可を要求する。開き直しと最初の open（`CriFileSink::open`）で同じ検査を使う
 - 理由: 開き直しだけで検査すると、起動時に開けた log_directory が回転のときだけ失敗する。揃えるため、祖先に root 所有の symlink を含む log_directory は最初の open でも拒否する
 - 破壊的変更（Linux のみ）: 本 PR のベース（main）では `ReopenContainerLog` は一律 `Unimplemented` で、最初の open は root 所有の symlink を含む祖先を許していた。#4908 の後は、その配置が起動時に拒否される。#4908 の中でも、`2a0db044` より前は開き直しにだけこの検査があり、その配置では回転だけが失敗していた。移行策は symlink の代わりに bind mount を使うこと。移行の例と祖先の権限の要件は、e4e64514 の [cri-config-acceptance.md の「移行策」](https://github.com/Fandhe-AI/fandhe-container/blob/e4e6451475cc8e94b9fd35cd291f7762fb6b83ae/docs/design/cri-config-acceptance.md?plain=1#L322) にある（本 PR のベースの同じ文書は従来の検査の説明のまま。#4908 のコミットは `fix(supervisor)!`）
 - 固定する試験: `cri2_4652_verified_dir_does_not_follow_root_owned_symlink_ancestor`（root 所有の symlink の祖先）・`sec1_4652_open_rejects_writable_non_sticky_ancestor`（書き込み可で sticky なしの祖先）

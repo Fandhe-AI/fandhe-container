@@ -8,7 +8,7 @@
 - 本書は日本語で記述する。プログラムの出力文字列（エラーメッセージ・ログ・CLI 出力）や識別子・コマンドは原語（英語）のままでよい
 - `docs/spec`（`fandhe-container-spec` submodule）は private であり、レビュー実行環境からは読めない前提とする。レビューでは spec 本文との一致を判定材料にせず、**ビヘイビア ID（`<PREFIX>-<N>`）・TASK-n・MS-n の併記があるか** という、diff だけで確認できる観点に限定する。ID が欠けた spec 由来の変更は「spec 参照規約」観点（P1）として指摘する
 - 本書が挙げる spec ビヘイビア ID には現時点でステータス「検討中」のものを含む。検討中の ID は「対応する設計判断・実装方針が spec 側で確定していない」ことを意味し、本書の各観点自体は `.claude/rules/` に定めるリポジトリの現行方針として扱う（ID は SSOT への参照であり、確定扱いの根拠ではない）
-- AI レビューが読めるのは、PR の diff・変更ファイル一覧・base の本書・作業ツリーのファイル（`.claude/`・`.agents/` と private の `docs/spec` を除く）と、git の読み取り（`git show <base>:<path>`）で得る base 側の `.claude/rules/`・`CLAUDE.md` である。本書に無い規約は base 側の `.claude/rules/`・`CLAUDE.md` を根拠にしてよく、PR 側の版は根拠にしない。本書とそれらが食い違うときは本書を正とする。PR のタイトル・本文・コミットメッセージ・AI の指摘スレッドへの返信・issue の中身・private の `docs/spec` は届かないため、それらでしか確かめられない事項は「マージする担当が確かめる」と書き分けてあり、AI レビューはその記載の有無を指摘しない。ただし「依存の追加・更新」の行と「ライセンス」の行は、[#4936](https://github.com/Fandhe-AI/fandhe-container/issues/4936) で作り直すまでこの総則の例外とし、base（main）の扱いのままとする（オーナー判断 2026-11-24・#4932）
+- AI レビューが読めるのは、PR の diff・変更ファイル一覧・base の本書・作業ツリーのファイル（`.claude/`・`.agents/` と private の `docs/spec` を除く）と、git の読み取り（`git show <base>:<path>`）で得る base 側の `.claude/rules/`・`CLAUDE.md` である。本書に無い規約は base 側の `.claude/rules/`・`CLAUDE.md` を根拠にしてよく、PR 側の版は根拠にしない。本書とそれらが食い違うときは本書を正とする。PR のタイトル・本文・コミットメッセージ・AI の指摘スレッドへの返信・issue の中身・private の `docs/spec` は届かないため、それらでしか確かめられない事項は「マージする担当が確かめる」と書き分けてあり、AI レビューはその記載の有無を指摘しない。ただし「依存の追加・更新」「ライセンス」「非 Cargo 資産のライセンス」の行は、[#4936](https://github.com/Fandhe-AI/fandhe-container/issues/4936) で作り直すまでこの総則の例外とし、base（main）の扱いのままとする（オーナー判断 2026-11-24・#4932）
 - `unsafe` の新規追加のユーザー承認の記録（issue・PR 本文・承認コメント）は、AI レビューの入力では確かめられない。記録が本物か・リンク先の承認者と承認の中身が当該変更と合うか・非公開の `docs/spec` と合うかは、マージ前にマージする担当が確かめる（疑わしければ開発者に確認する）。人に移すのはこの確認に限り、AI レビューは同じ項目のうち diff と base 側のファイルで確かめられる条件（事前承認の範囲〔`sys` の薄いラッパー〕に当たるか、`// SAFETY:` コメントと事前承認の範囲外の `unsafe` の承認リンクがあるか、`unsafe fn` を `sys` の外へ公開していないか）を従来どおり判定する。指摘を控えるのは、承認コメントの中身を取得できないことだけを理由にする場合に限り、差分上で必須の `// SAFETY:` コメントの承認リンクが欠けていれば、各行の重さで指摘する。P0・P1 の対象は変えない（オーナー判断 2026-11-24・#4932）
 
 ## 優先度定義
@@ -406,7 +406,7 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | 依存の追加・更新 | `Cargo.toml` の依存が `=x.y.z` の完全固定（exact pin）か。`[workspace.dependencies]` に集約されているか。ユーザー承認（クレート名・バージョン・目的・配置する crate、ライセンス、メンテナンス状況、推移的依存の概要・ネイティブビルドの有無・3 OS ビルド可否、常駐メモリ / バイナリサイズへの影響〔CORE-7〜9〕の提示）を経ているか（PR 本文に承認の記録があるかで確認）。git 依存・crates.io 以外のレジストリ、バージョン無指定（wildcard）の依存を追加していないか（`deny.toml` `[sources]`・`[bans]`） | P0 |
 | 禁止クレート | rust-vmm organization のクレート群・youki（`libcontainer` 等）・Cloud Hypervisor・Firecracker 由来のクレート・コードを依存ツリーやコードへ混入させていないか（MVM-4。`.claude/rules/dependency-policy.md`。機械判定は `scripts/check-microvm-deps.sh`〔導入済み・TASK-73.1〕、`deny.toml` `[bans]` も導入済み・TASK-73.2） | P0 |
 | ライセンス | 中核 crate は Apache-2.0 単独になっているか（OSS-3）。補助 crate の `MIT OR Apache-2.0` 採用はクレートごとにユーザー承認を経ているか（`fandhe-container-plugin` は #13 で承認済み）。GPL / LGPL / AGPL・MPL-2.0 等のコピーレフト系ライセンスの依存を導入していないか | P0 |
-| 非 Cargo 資産のライセンス | ビルド時に埋め込むデータ（seccomp プロファイル・CDI サンプル等）・VM イメージ / カーネル等、`cargo deny` の対象外資産を足す差分で、出典と帰属の扱い（定義ファイルの出典・ルートの `NOTICE`）が base の `.claude/rules/licensing.md`「非 Cargo 資産」に沿っているか。ライセンス・帰属表示の要否のユーザーへの確認は PR 本文・issue にあり AI レビューに届かないため、マージする担当が確かめる | P0 |
+| 非 Cargo 資産のライセンス | ビルド時に埋め込むデータ（seccomp プロファイル・CDI サンプル等）・VM イメージ / カーネル等、`cargo deny` の対象外資産のライセンス・帰属表示要否をユーザーへ確認しているか | P0 |
 
 ### アーキテクチャ・設計整合（`.claude/rules/coding-rust.md`・`CLAUDE.md`）
 

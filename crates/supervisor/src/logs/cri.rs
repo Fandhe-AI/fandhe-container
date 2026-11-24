@@ -386,7 +386,7 @@ fn log_open_options(create: bool) -> std::fs::OpenOptions {
 /// 親ディレクトリは検査済みの祖先の直下に作る（`open` 専用。`reopen` はこの関数を使わない。CRI-2・#4652）。
 /// 開けなければ `FailedPrecondition`。
 ///
-/// Linux では、親を作った後に開き直しと同じ検査（[`open_verified_dir`]。元のパスを `O_NOFOLLOW` で辿り、祖先の所有者と
+/// Linux では、親を作った後に開き直しと同じ検査（`open_verified_dir`。元のパスを `O_NOFOLLOW` で辿り、祖先の所有者と
 /// 書き込み権を見る）を通し、その fd の直下でファイルを開く（名前を再解決しない）。開き直しで必ず拒否されるパス（祖先に
 /// symlink がある・祖先を他者が書き換えられる）を最初の open でも拒否し、起動はできるのに回転だけが常に失敗する構成を
 /// 作らない（#4652 の破壊的変更。docs/design/cri-config-acceptance.md）。親が無いときは、祖先を同じ検査で fd として開いてから、
@@ -609,19 +609,22 @@ fn file_id(file: &std::fs::File) -> Result<FileId, TraitError> {
 }
 
 /// 期限内にロックを取る（`Mutex` に待ち時間の指定が無いため `try_lock` を短い間隔で繰り返す）。取れなければ `None`。
+/// 取れても期限を過ぎていれば外して `None`（呼び出し前の処理で期限が切れたまま、ロックの下の I/O を始めない。REPAIR-5）。
 #[cfg(target_os = "linux")]
 fn lock_until<T>(m: &Mutex<T>, deadline: Instant) -> Option<std::sync::MutexGuard<'_, T>> {
     loop {
-        match m.try_lock() {
-            Ok(g) => return Some(g),
-            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        let g = match m.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(g) = g {
+            return (Instant::now() < deadline).then_some(g);
         }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -817,8 +820,7 @@ impl CriFileSink {
         use std::os::fd::AsFd as _;
         let (len, id) = lock_and_size(&file)?;
         // 旧 writer の flush が失敗するなら、公開の前に止める（何も作らない）。
-        self.flush_old_bounded(deadline)?;
-        check_budget(deadline, gate)?;
+        self.flush_old_bounded(deadline, gate)?;
         // 確定点と同じ余裕を公開の前にも求める（確定点で必ず拒否される期限なら、公開して外す手順に入らない）。
         if Instant::now() + COMMIT_MARGIN >= deadline {
             return Err(timeout_error());
@@ -838,7 +840,7 @@ impl CriFileSink {
             let Some((file, ..)) = slot.as_ref() else {
                 return Err(unopenable());
             };
-            let mut guard = self.verify_and_lock(dir, name, file, deadline)?;
+            let mut guard = self.verify_and_lock(dir, name, file, deadline, gate)?;
             self.commit_switch(&mut guard, &mut slot, deadline, gate)
         })();
         // 確定していれば `slot` は空。残っていれば公開したまま確定しなかったので外す（内部ロックの外）。
@@ -877,7 +879,7 @@ impl CriFileSink {
         check_budget(deadline, gate)?;
         #[cfg(test)]
         self.run_hook(&self.faults.before_commit);
-        let mut guard = self.verify_and_lock(dir, name, &file, deadline)?;
+        let mut guard = self.verify_and_lock(dir, name, &file, deadline, gate)?;
         // 内部ロックを外していた間に writer が替わっていれば（`Failed` への遷移）、同じ inode の扱いをしない。
         // `Failed` では旧 writer は drop 済み（flock も外れている）なので、別 inode と同じ手順で開き直す（開き直しは
         // 失敗状態の解除が目的のため、ここで断らない）。
@@ -921,7 +923,7 @@ impl CriFileSink {
         let Some((file, ..)) = slot.as_ref() else {
             return Err(unopenable());
         };
-        let mut guard = self.verify_and_lock(dir, name, file, deadline)?;
+        let mut guard = self.verify_and_lock(dir, name, file, deadline, gate)?;
         // 内部ロックを外していた間に writer が `file` へ替わることは無い（開き直しは直列化されている）が、取り直した後にも
         // 確かめ、同じなら切り替えない。
         if writes_to(&guard, id) {
@@ -945,6 +947,7 @@ impl CriFileSink {
         name: &std::ffi::OsStr,
         file: &std::fs::File,
         deadline: Instant,
+        gate: ReopenGate<'_>,
     ) -> Result<std::sync::MutexGuard<'_, Inner>, TraitError> {
         for _ in 0..VERIFY_ATTEMPTS {
             self.verify_target(dir, name, file)?;
@@ -954,6 +957,8 @@ impl CriFileSink {
             let Some(mut guard) = lock_until(&self.inner, deadline) else {
                 return Err(timeout_error());
             };
+            // ロックの待ちの間に期限・世代が尽きていれば、flush（内部ロックの下の I/O）を始めない。
+            check_budget(deadline, gate)?;
             // 内部ロックを外していた間の追記を書き出す（失敗なら切り替えない）。
             self.flush_old(&mut guard)?;
             if verified.elapsed() <= VERIFY_FRESH {
@@ -991,11 +996,13 @@ impl CriFileSink {
     }
 
     /// 内部ロックを期限つきで取り、旧 writer を flush してすぐ外す（公開や照合の前に、flush の失敗で止めるため）。
+    /// ロックを取った後、flush の前に期限と世代を確かめる（尽きていれば内部ロックの下の I/O を始めない。REPAIR-5）。
     #[cfg(target_os = "linux")]
-    fn flush_old_bounded(&self, deadline: Instant) -> Result<(), TraitError> {
+    fn flush_old_bounded(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<(), TraitError> {
         let Some(mut guard) = lock_until(&self.inner, deadline) else {
             return Err(timeout_error());
         };
+        check_budget(deadline, gate)?;
         self.flush_old(&mut guard)
     }
 
@@ -2270,6 +2277,17 @@ mod tests {
             sink.flush().expect("flush");
             assert_eq!(read(Path::new(path.as_str())).lines().count(), 1);
             assert_eq!(read(&rotated).lines().count(), 0);
+        }
+
+        /// REPAIR-5・#4652: 期限を過ぎてからロックが取れても返さない（ロックの下の I/O を期限切れのまま始めない）。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn repair5_4652_lock_until_refuses_after_deadline_even_if_free() {
+            let m = Mutex::new(7u8);
+            assert!(lock_until(&m, Instant::now()).is_none());
+            let got =
+                lock_until(&m, Instant::now() + std::time::Duration::from_secs(5)).map(|g| *g);
+            assert_eq!(got, Some(7));
         }
 
         /// CRI-2・REPAIR-5・#4652: [`VERIFY_ATTEMPTS`] 回とも遅れたら確定せず拒否し（fail-closed）、公開したファイルを外す。

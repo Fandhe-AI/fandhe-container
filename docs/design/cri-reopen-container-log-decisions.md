@@ -54,7 +54,7 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 ### D6. `O_TMPFILE` に対応しない FS では作る前に拒否する
 
-- 現行: `O_TMPFILE` の作成が `tmpfile_unsupported`（`EOPNOTSUPP`・`EISDIR`）で失敗したら、ログのパスに何も作らずに `FailedPrecondition`（`cri log reopen requires O_TMPFILE support on the log filesystem`）を返す。制御チャネルは専用の理由コード `LogReopenUnsupported`（21）で返し、plugin-cri の応答にも同じ文言が届く（一時的な拒否 `LogReopenRefused` の `the cri log file cannot be reopened` と区別する。REPAIR-4）。`O_EXCL` で作ってから外す経路は持たない
+- 現行: `O_TMPFILE` の作成が `tmpfile_unsupported`（`EOPNOTSUPP`・`EISDIR`）で失敗したら、ログのパスに何も作らずに `FailedPrecondition`（`cri log reopen requires O_TMPFILE support on the log filesystem`）を返す。制御チャネルは専用の理由コード `LogReopenUnsupported`（21）で返す（一時的な拒否 `LogReopenRefused` の `the cri log file cannot be reopened` と区別する。REPAIR-4）。`O_EXCL` で作ってから外す経路は持たない。#4945（1/3）の時点で専用の文言を受け取れるのは制御チャネルのクライアントまでで、CRI の `ReopenContainerLog` は一律 `Unimplemented` を返す。plugin-cri の応答へ同じ文言を届けるのは #4908 の 2/3（cri・plugin-cri の結線）
 - 理由: `O_EXCL` の経路は、`RENAME_NOREPLACE` も持たない FS（NFS など）で失敗時に作ったファイルを元の名前に残す（`left_in_place`）。cri-api の「エラーを返したら新しいログファイルを作ってはならない」に最も忠実な選択肢 C（#4924）をとった
 - 代償: その FS では回転が常に失敗し、総量の上限（50 MiB）で記録が止まる
 - 固定する試験: `cri2_4924_tmpfile_unsupported_maps_to_dedicated_reason`（理由コードと応答の文言）、`cri2_4924_reopen_without_tmpfile_creates_nothing`（拒否のコードと文言・元の名前にも退避名にも何も無い・旧 writer が生きている）

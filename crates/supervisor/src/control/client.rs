@@ -684,7 +684,25 @@ mod linux {
             })?;
             notify(super::ConnectionShutdown { stream: dup });
         }
+        let result = exchange_on(&mut stream, request, euid, deadline, cancel, &cancelled);
+        if on_connect.is_some() && result.is_err() {
+            // 呼び出し元が複製（`ConnectionShutdown`）を保持していると、この関数の `stream` の drop だけでは接続が
+            // 閉じず、失敗を返した後も supervisor の `requester_gone` が接続中と見て確定しうる。取り消し・期限切れを含む
+            // 失敗では共有のソケットを明示的に閉じる（CRI-2・REPAIR-5・#4652）。
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        result.map(|(reason, fds)| (reason, fds, stream))
+    }
 
+    /// [`exchange_with_fds_notify`] の接続後の本体（資格情報の確認・Hello・送信・応答の受信）。
+    fn exchange_on(
+        stream: &mut UnixStream,
+        request: Request,
+        euid: u32,
+        deadline: Instant,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(ControlReason, Vec<OwnedFd>), TraitError> {
         // listen 側の資格情報を確かめる（別 uid が同名のソケットを置いていても送らない）。
         let cred = crate::sys::peer_credentials(stream.as_fd()).map_err(|e| {
             crate::control::os_errno::record(&e);
@@ -706,8 +724,8 @@ mod linux {
         // Hello（サーバが接続元の検証を通した合図）。
         let mut head = [0u8; HEADER_LEN];
         match cancel {
-            Some(cancel) => read_exact_until_cancelled(&mut stream, &mut head, deadline, cancel),
-            None => read_exact_until(&mut stream, &mut head, deadline),
+            Some(cancel) => read_exact_until_cancelled(stream, &mut head, deadline, cancel),
+            None => read_exact_until(stream, &mut head, deadline),
         }
         .map_err(|e| io_error(&e))?;
         FrameHeader::decode(&head)
@@ -778,24 +796,23 @@ mod linux {
             Request::ExecHandover { .. } | Request::Attach { .. }
         ) {
             // 接続は呼び出し側へ返す（exec の間保持して作成通知に使う。閉じることが supervisor への回収の合図）。
-            let (reason, fds) = read_response_with_fds(&mut stream, deadline)?;
-            return Ok((reason, fds, stream));
+            return read_response_with_fds(stream, deadline);
         }
         match cancel {
-            Some(cancel) => read_exact_until_cancelled(&mut stream, &mut head, deadline, cancel),
-            None => read_exact_until(&mut stream, &mut head, deadline),
+            Some(cancel) => read_exact_until_cancelled(stream, &mut head, deadline, cancel),
+            None => read_exact_until(stream, &mut head, deadline),
         }
         .map_err(|e| io_error(&e))?;
         FrameHeader::decode(&head)
             .and_then(FrameHeader::expect_response)
             .map_err(|r| r.to_error().unwrap_or_else(unavailable))?;
         let mut payload = [0u8; RESPONSE_PAYLOAD_LEN];
-        read_exact_until(&mut stream, &mut payload, deadline).map_err(|e| io_error(&e))?;
-        Ok((
-            ResponseFrame::decode_payload(&payload).reason,
-            Vec::new(),
-            stream,
-        ))
+        match cancel {
+            Some(cancel) => read_exact_until_cancelled(stream, &mut payload, deadline, cancel),
+            None => read_exact_until(stream, &mut payload, deadline),
+        }
+        .map_err(|e| io_error(&e))?;
+        Ok((ResponseFrame::decode_payload(&payload).reason, Vec::new()))
     }
 
     /// 応答（Response frame 9 バイト）を、添えられた fd とともに受ける。fd は応答の最初のバイトに付いて届くので、
@@ -1481,6 +1498,78 @@ mod linux {
                 server.join().unwrap(),
                 Some(0),
                 "the request must not be sent"
+            );
+        }
+
+        /// CRI-2・REPAIR-5・#4652: 呼び出し元が接続の複製（`ConnectionShutdown`）を閉じずに保持したまま旗だけを
+        /// 立てても、送信後の応答の待ちの取り消しで共有のソケットが閉じ、supervisor は切断を観測する。
+        #[test]
+        fn cri2_4652_cancel_closes_connection_even_if_duplicate_is_held() {
+            use crate::control::protocol::encode_hello;
+            use std::io::Read as _;
+            use std::os::unix::net::UnixListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let id = ContainerId::new("c").unwrap();
+            let root = state_root("reopen-dupheld");
+            let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
+            // 模擬サーバ: Hello を返し、要求を受けた後は応答せずに切断を待つ。待ちはすべて期限つき（REPAIR-5）。
+            // 戻り値は切断（EOF）までに受けたバイト数。期限までに切断が来なければ `None`。
+            let server = std::thread::spawn(move || -> Option<usize> {
+                listener.set_nonblocking(true).unwrap();
+                let accept_deadline = Instant::now() + Duration::from_secs(10);
+                let mut s = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= accept_deadline {
+                                return None;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("accept failed: {e}"),
+                    }
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.write_all(&encode_hello()).unwrap();
+                let mut buf = [0u8; 64];
+                let mut total = 0usize;
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => return Some(total),
+                        Ok(n) => total += n,
+                        Err(_) => return None,
+                    }
+                }
+            });
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let held = std::sync::Mutex::new(None::<crate::control::ConnectionShutdown>);
+            let c = cancel.clone();
+            let setter = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                c.store(true, Ordering::Release);
+            });
+            let e = reopen_log(
+                &root,
+                &id,
+                Instant::now() + Duration::from_secs(5),
+                &cancel,
+                &|s| *held.lock().unwrap() = Some(s),
+            )
+            .unwrap_err();
+            setter.join().unwrap();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            // 複製を閉じないまま、supervisor 側が切断を観測することを確かめる。
+            let received = server.join().unwrap();
+            assert!(
+                held.lock().unwrap().is_some(),
+                "the duplicate is still held"
+            );
+            assert_eq!(
+                received,
+                Some(crate::control::protocol::REOPEN_LOG_REQUEST_LEN),
+                "the request is sent and then the shared socket is closed"
             );
         }
 

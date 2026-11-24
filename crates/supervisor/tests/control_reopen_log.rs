@@ -266,19 +266,31 @@ fn sup7_4652_old_supervisor_malformed_is_unavailable() {
         let id = ContainerId::new(&tag).unwrap();
         let listener = ControlListener::bind(&state, &id).unwrap();
         let l = listener.try_clone_listener().unwrap();
-        l.set_nonblocking(false).unwrap();
-        let handle = std::thread::spawn(move || {
+        l.set_nonblocking(true).unwrap();
+        // 模擬サーバの待ちはすべて期限つき（REPAIR-5）。要求を観測できなければ `None` を返し、試験を失敗させる。
+        let handle = std::thread::spawn(move || -> Option<[u8; REOPEN_LOG_REQUEST_LEN]> {
             let _keep = listener;
-            let (mut s, _) = l.accept().unwrap();
-            s.write_all(&encode_hello()).unwrap();
+            let accept_deadline = Instant::now() + Duration::from_secs(10);
+            let mut s = loop {
+                match l.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= accept_deadline {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(&encode_hello()).ok()?;
             let mut req = [0u8; REOPEN_LOG_REQUEST_LEN];
-            s.read_exact(&mut req).unwrap();
-            // 要求は kind 10・payload 8 で届いている。
-            assert_eq!(
-                req.get(..HEADER_LEN),
-                Some(&[b'F', b'C', b'S', b'C', 1, 10, 0, 8][..])
-            );
-            s.write_all(&ResponseFrame { reason }.encode()).unwrap();
+            s.read_exact(&mut req).ok()?;
+            s.write_all(&ResponseFrame { reason }.encode()).ok()?;
+            Some(req)
         });
         let e = ControlReopenLog::new(state)
             .reopen(
@@ -290,7 +302,15 @@ fn sup7_4652_old_supervisor_malformed_is_unavailable() {
             .unwrap_err();
         assert_eq!(e.code(), ErrorCode::Unavailable, "{reason:?}");
         assert_eq!(e.message(), "the supervisor control channel is unavailable");
-        handle.join().unwrap();
+        let req = handle
+            .join()
+            .unwrap()
+            .expect("the mock supervisor observes the request");
+        // 要求は kind 10・payload 8 で届いている。
+        assert_eq!(
+            req.get(..HEADER_LEN),
+            Some(&[b'F', b'C', b'S', b'C', 1, 10, 0, 8][..])
+        );
     }
 }
 

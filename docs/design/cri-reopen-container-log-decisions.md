@@ -1,6 +1,6 @@
 # ReopenContainerLog の設計判断と残る制約
 
-CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFileSink::reopen`）を実装する PR [#4908](https://github.com/Fandhe-AI/fandhe-container/pull/4908)（#4652）のレビューで、「逆向き」（従うと別の欠陥を作る）・「設計の分かれ道」・「当たらない」と判断した点と、その理由を記録する（CRI-2・SUP-7・REPAIR-3・REPAIR-4・REPAIR-5・SEC-1）。経緯は [#4913](https://github.com/Fandhe-AI/fandhe-container/issues/4913) にある。
+CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFileSink::reopen`）を実装する PR [#4908](https://github.com/Fandhe-AI/fandhe-container/pull/4908)（#4652）のレビューで、「逆向き」（従うと別の欠陥を作る）・「設計の分かれ道」・「当たらない」と判断した点と、その理由を記録する（CRI-2・SUP-7・REPAIR-3・REPAIR-4・REPAIR-5・SEC-1・TASK-59・TASK-164・MS-4・MS-9）。経緯は [#4913](https://github.com/Fandhe-AI/fandhe-container/issues/4913) にある。
 
 - 本書の時点で #4908 は未マージ。関数名・試験名は #4908 の head（e4e64514）のもの
 - 本書は新しい判断を足さない。#4908 の各スレッドの返信と、利用者の判断（2026-11-21・2026-11-22）を写したもの
@@ -20,11 +20,12 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 ### D2. 失敗時の後始末は、照合の前に退避名へ移す
 
-- 現行: `discard_created` は元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<連番>` へ移し、inode を照合する。自分が作ったものなら消し、違えば元の名前へ戻す。失敗した操作ごとに構造化ログ `cri_reopen_discard` を 1 行出す。`result` と残る場所は次のとおり
-  - `left_in_place`: 最初の退避に失敗した（`RENAME_NOREPLACE` を持たない FS など）。作ったファイルが元の名前に残る
-  - `stash_not_removed`: 退避した自分のファイルの削除に失敗した。退避名に残る
-  - `stash_not_restored`: 自分のものでない（kubelet が戻したログなど）退避を元の名前へ戻せなかった。そのログが退避名に残る
-- 理由: 名前で照合してから `unlinkat` すると、照合と削除の間に kubelet が戻した回転済みのログを消しうる。Linux の `unlinkat(2)` には inode 条件が無い（下の「閉じられない窓」）。退避なら、戻されたログを消さずに残せる
+- 現行: `discard_created` は元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<連番>` へ移し、inode を照合する。自分が作ったものなら消し、違えば元の名前へ戻す。失敗した操作ごとに構造化ログ `cri_reopen_discard` を 1 行出す。`result` は失敗した操作だけを示し、残ったファイルが誰のものかは inode を照合できた場合に限って確定する
+  - `left_in_place`: 元の名前の退避（`renameat2`）が `ENOENT` 以外で失敗した（`RENAME_NOREPLACE` を持たない FS など）。元の名前のファイルはそのまま残る。照合の前のため、今回作ったものとは限らない
+  - `stash_not_removed`: 退避名の inode が今回作ったものと一致し、その削除に失敗した。今回作ったファイルが退避名に残る
+  - `stash_not_restored`: 退避名の inode が一致しない、または退避名を開けず照合できないため元の名前へ戻そうとし、その `renameat2` に失敗した。退避したファイルが退避名に残る。照合できなかった場合は今回作ったものの可能性もある
+  - ログを出さない: 退避時に元の名前が無い（`ENOENT`）場合と、一致しなかったものを元の名前へ戻せた場合
+- 理由: 名前で照合してから `unlinkat` すると、照合と削除の間に kubelet が戻した回転済みのログを消しうる。Linux の `unlinkat(2)` には inode 条件が無い（下の「Linux の API で閉じる手段が無いもの」）。退避なら、戻されたログを消さずに残せる
 - 固定する試験: `cri2_4652_discard_keeps_log_restored_by_kubelet_before_cleanup`
 - 判断: 逆向き（[r4652591003](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591003)、11-22 の最終巡の `cri.rs:495` の P1）
 
@@ -56,7 +57,7 @@ head では成り立たない、または閉じられない窓を指す指摘。
 
 | 指摘 | 理由 |
 | ---- | ---- |
-| [r4650651608](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651608)（成功時に元のパスが新しい writer を指すことを保証する） | 返信の理由: 3 経路とも確定の前に `verify_target`（`name_still_points_to`）で親と名前を照合する。照合から確定までの窓は下の「閉じられない窓」。下の注を参照 |
+| [r4650651608](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651608)（成功時に元のパスが新しい writer を指すことを保証する） | 返信の理由: 3 経路とも確定の前に `verify_target`（`name_still_points_to`）で親と名前を照合する。最後の照合の後に残る競合は下の「閉じられない窓と残る制約」、照合の後のロック取得と flush の区間は下の注と「未決」 |
 | [r4650772630](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650772630)（最後のディレクトリの所有者） | 所有者（root か自分）・g/o 書き込み不可・ディレクトリであることを要求する |
 | [r4650819779](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650819779)（起動時に開けたパスを開き直しで拒否する） | 例示の `/var/log`（`root:syslog 0775`）は `ancestor_ok` が通す。symlink の祖先は D5 で最初の open と揃えた |
 
@@ -64,13 +65,18 @@ head では成り立たない、または閉じられない窓を指す指摘。
 
 ## 閉じられない窓と残る制約
 
-Linux の API で閉じる手段が無いため、既知の制約として扱う。
+緩和策の判断状況は「未決」に書く。
+
+### Linux の API で閉じる手段が無いもの
 
 - 最後の照合の後と確定の後に名前を移される窓: ディレクトリのエントリを固定する手段が無く、照合をどこに置いても残る（[r4650643953](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643953)・`name_still_points_to` の doc）
-- 確定点の後の取り消し: 確定の後に要求元が切断しても、切り替えは戻さない（[r4650643952](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643952)）
 - `unlinkat(2)` に inode 条件が無い（FreeBSD の `funlinkat` 相当が無く、`renameat2(2)` のフラグにも無い）。照合と削除の間に別の inode へ入れ替わると消しうるため、D2 の退避に置き換えた（[r4650242863](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650242863)・[r4650643948](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643948)）
 - `openat`・`unlinkat` などの syscall 自体には期限を付けられない。FS が止まった間は空の新ファイルが見え続けうる
-- `RENAME_NOREPLACE` を持たない FS では退避ができず、作った空のファイルが元の名前に残る（`left_in_place`）。cri-api の「エラー後に新しいログを作らない」からの縮退
+
+### 現行の方式で残る制約
+
+- 確定点の後の取り消し: 確定の後に要求元が切断しても、切り替えは戻さない（[r4650643952](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643952)）
+- `RENAME_NOREPLACE` を持たない FS では退避ができず、元の名前のファイルが残る（`left_in_place`）。今回作ったファイルなら cri-api の「エラー後に新しいログを作らない」からの縮退。作る前に拒否するかは未決（#4924）
 - supervisor が退避と戻しの間で落ちると、kubelet が戻したログが退避名のまま残りうる（データは消えないが kubelet から見えない）
 - 退避してから元の名前へ戻すまで（退避名を開いて inode を照合し、別の `renameat2` で戻す間）、元の名前が無い。スケジューリングや FS の待ちで延び、上限は無い。戻せなければ退避名のまま残る（`stash_not_restored`）
 

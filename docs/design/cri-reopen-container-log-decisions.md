@@ -25,7 +25,7 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
   - `stash_not_removed`: 退避名の inode が今回作ったものと一致し、その削除（`unlinkat`）に失敗した
   - `stash_not_restored`: 退避名の inode が一致しない、または照合できない（退避名を開けない・どちらかの fd の `metadata` が失敗した）ため元の名前へ戻そうとし、その `renameat2` に失敗した。照合できなかった場合、退避したものが今回作ったものかは判別できない
   - `stash_not_removed`・`stash_not_restored` が示すのは操作の失敗だけで、失敗の後に退避名を確かめ直さない。別の処理が先に退避名を消した（`ENOENT`）場合も同じ値が出るため、退避名にファイルが残っているかは現地で確かめる
-  - ログを出さない: 退避時に元の名前が無い（`ENOENT`）場合と、一致しない、または照合できなかった（退避名を開けない・`metadata` の失敗）ものを元の名前へ戻せた場合
+  - ログを出さない: 退避時に元の名前が無い（`ENOENT`）場合と、一致しない、または照合できなかった（退避名を開けない・`metadata` の失敗）ものを元の名前へ戻せた場合。照合できず戻したものが今回作ったファイルだったときは、RPC はエラーを返すのに新しいログが元の名前に残り、ログも出ない（下の「現行の方式で残る制約」）
 - 理由: 名前で照合してから `unlinkat` すると、照合と削除の間に kubelet が戻した回転済みのログを消しうる。Linux の `unlinkat(2)` には inode 条件が無い（下の「Linux の API で閉じる手段が無いもの」）。退避なら、戻されたログを消さずに残せる
 - 固定する試験: `cri2_4652_discard_keeps_log_restored_by_kubelet_before_cleanup`
 - 判断: 逆向き（[r4652591003](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591003)、11-22 の最終巡の `cri.rs:495` の P1）
@@ -40,7 +40,7 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 - 2026-11-21 の判断（利用者: 現状維持）: 新しいログを `O_EXCL` で元の名前に作り、確定の前から公開していた。一時名と rename は名前の引き直しと残骸を生み、`O_TMPFILE` と `linkat` は確定点の関門の中で I/O をすることになる。`O_TMPFILE` で確定の前に公開しても、公開の後に関門（期限・世代）で拒否される窓は残り、得るものが小さいとした（逆向き・分かれ道: [r4650242880](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650242880)・[r4650651605](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651605)・[r4652591000](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591000)・[r4652660128](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660128)）。あわせて「次の巡でも同じ論点が P0・P1 で出たら `O_TMPFILE` と `linkat` を検討する」とした
 - 2026-11-22 の判断（利用者）: 同じ論点が P1 で出た（[r4653133995](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4653133995)）ため、上の条件どおり方式を変えた
-- 現行: 新しいログは `O_TMPFILE` で名前の無いまま作り、ロックと旧 writer の flush を済ませてから、確定の直前に `linkat`（`/proc/self/fd/N` を `AT_SYMLINK_FOLLOW` で辿る。`AT_EMPTY_PATH` は `CAP_DAC_READ_SEARCH` が要るため使わない）で公開する（`publish_tmpfile`）。公開の前の失敗では何も作らない。公開の後は、親と名前の照合（`verify_target`）、内部ロックの取得（期限つき）、旧 writer の flush（ロックを外していた間の追記）、確定点の関門（期限・世代）の順に進み、このどれかの失敗が D2 の後始末に入る。`O_TMPFILE` に対応しないとき（FS が非対応なら `EOPNOTSUPP`、Linux 3.11 より前のカーネルなら `EISDIR`。`tmpfile_unsupported`）は `O_EXCL` の経路に戻る
+- 現行: 新しいログは `O_TMPFILE` で名前の無いまま作り、ロックと旧 writer の flush を済ませてから、確定の直前に `linkat`（`/proc/self/fd/N` を `AT_SYMLINK_FOLLOW` で辿る。`AT_EMPTY_PATH` は `CAP_DAC_READ_SEARCH` が要るため使わない）で公開する（`publish_tmpfile`）。公開の前の失敗では、`O_TMPFILE` の無名ファイルは作られているが、ログのパスには新しいエントリを作らず、無名ファイルは fd を閉じると破棄される。公開の後は、親と名前の照合（`verify_target`）、内部ロックの取得（期限つき）、旧 writer の flush（ロックを外していた間の追記）、確定点の関門（期限・世代）の順に進み、このどれかの失敗が D2 の後始末に入る。`O_TMPFILE` に対応しないとき（FS が非対応なら `EOPNOTSUPP`、Linux 3.11 より前のカーネルなら `EISDIR`。`tmpfile_unsupported`）は `O_EXCL` の経路に戻る
 - 固定する試験: `cri2_4652_tmpfile_is_not_visible_until_publish`・`cri2_4652_excl_fallback_reopens`・`cri2_4652_published_file_is_the_verified_inode`
 - 残る点: `O_TMPFILE` も `RENAME_NOREPLACE` も持たない FS（NFS など）では、失敗時に作ったファイルが元の名前に残りうる（`left_in_place`）。これを作る前に拒否するかは未決（下の「未決」）
 
@@ -78,6 +78,7 @@ head では成り立たない、または閉じられない窓を指す指摘。
 
 - 確定点の後の取り消し: 確定の後に要求元が切断しても、切り替えは戻さない（[r4650643952](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643952)）
 - `RENAME_NOREPLACE` を持たない FS では退避ができず、元の名前のファイルが残る（`left_in_place`）。今回作ったファイルなら cri-api の「エラー後に新しいログを作らない」からの縮退。作る前に拒否するかは未決（#4924）
+- 退避名の open か `metadata` が失敗して照合できないと、退避したものを元の名前へ戻す。それが今回作ったファイルなら、`RENAME_NOREPLACE` が使える FS でも、エラーを返した後に新しいログが元の名前に残り、`cri_reopen_discard` も出ない（cri-api の「エラー後に新しいログを作らない」からの縮退）
 - supervisor が退避と戻しの間で落ちると、kubelet が戻したログが退避名のまま残りうる（データは消えないが kubelet から見えない）
 - 退避してから元の名前へ戻すまで（退避名を開いて inode を照合し、別の `renameat2` で戻す間）、元の名前が無い。スケジューリングや FS の待ちで延び、上限は無い。戻せなければ退避名のまま残りうる（`stash_not_restored`。残存は現地で確かめる）
 

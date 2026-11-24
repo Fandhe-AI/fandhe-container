@@ -2852,8 +2852,9 @@ pub(crate) struct DevTmpfsCreate {
 }
 
 impl DevTmpfsCreate {
-    const MODE: u32 = 0o755;
-    const SIZE_BYTES: u64 = 64 * 1024 * 1024;
+    // 値の唯一の定義は `crate::dev_mounts`（`mounts[]` の許可表と共有する。#4714）。
+    const MODE: u32 = crate::dev_mounts::DEV_TMPFS_MODE;
+    const SIZE_BYTES: u64 = crate::dev_mounts::DEV_TMPFS_SIZE_BYTES;
     const ATTR_BITS: u32 = consts::MOUNT_ATTR_NOSUID | consts::MOUNT_ATTR_STRICTATIME;
 
     /// 固定値の作成パラメータを返す。
@@ -3820,36 +3821,14 @@ pub(crate) struct DevptsCreate {
     pub(crate) gid: DevptsGid,
 }
 
-/// devpts の `gid=` の指定（#1663 事後監査 P3。SEC-1・SEC-5）。
-///
-/// runc と同じ tty グループ（5）を渡すか、`gid` のキー自体を渡さない（カーネル既定。rootless で gid 5 が
-/// 写像されていないとき）かの 2 通りに型で限り、crate 内からも任意の gid を渡せないようにする。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DevptsGid {
-    /// `gid=5`（tty グループ）。
-    Tty,
-    /// `gid` のキーを渡さない。
-    Omitted,
-}
-
-impl DevptsGid {
-    /// tty グループの gid（runc の既定と同じ。設計ドラフト `dev-default-mounts.md` 3.3）。
-    pub(crate) const TTY_GID: u32 = 5;
-
-    /// `gid=` に渡す値（`Omitted` は `None`）。
-    pub(crate) const fn value(self) -> Option<u32> {
-        match self {
-            Self::Tty => Some(Self::TTY_GID),
-            Self::Omitted => None,
-        }
-    }
-}
+/// devpts の `gid=` の指定（定義は OS に依存しない `crate::dev_mounts`。`mounts[]` の許可表と共有する。#4714）。
+pub(crate) use crate::dev_mounts::DevptsGid;
 
 impl DevptsCreate {
-    /// pty スレーブのモード（`mode=`）。
-    pub(crate) const MODE: u32 = 0o620;
+    /// pty スレーブのモード（`mode=`。唯一の定義は `crate::dev_mounts`。#4714）。
+    pub(crate) const MODE: u32 = crate::dev_mounts::DEVPTS_MODE;
     /// `/dev/pts/ptmx` のモード（`ptmxmode=`）。0o666 でないと非特権プロセスが pty を確保できない。
-    pub(crate) const PTMXMODE: u32 = 0o666;
+    pub(crate) const PTMXMODE: u32 = crate::dev_mounts::DEVPTS_PTMXMODE;
     /// instance ごとの pty 数の上限（`max=`。10 進で渡す）。`kernel.pty.reserve` が守るのは初期 mount namespace
     /// からマウントした instance だけで、コンテナ同士は `kernel.pty.max - kernel.pty.reserve` の共有枠を取り合い、
     /// 1 つのコンテナが使い切れる。`max=` は instance 単位で効くため、これで枠の独占を防ぐ（SEC-1。#1658 の

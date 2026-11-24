@@ -116,6 +116,37 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 
 **推奨（暫定）**: rootless でも確実に使える層（USER_NOTIF など）は fail-closed、カーネル監査頼みの層は警告して続行し縮退を状態へ明示する。厳格モード（縮退を拒否する）は opt-in で選べるようにする。2026-10-15 にオーナーが採用した（#2018）。
 
+### 7.1 実装した挙動（#2027。SEC-4・TASK-41 追補。監査配送 6/6）
+
+| 層 | 使えないとき | 実装 |
+| -- | ------------ | ---- |
+| 確実な層（seccomp の ERRNO 側 43 件を USER_NOTIF で supervisor が記録） | **起動を拒否**（`FailedPrecondition`、文言は固定の `the seccomp audit record path is unavailable`） | supervisor の入口（`require_seccomp_audit_sink`）が、記録先 `ControlAuditRelay` を作れなければ手順 3 より前に止める。応答者（ハブ）の無い構成も手順 4 で拒否する。listener の取得・受け渡し失敗は #2024・#2025 の fail-closed のまま |
+| カーネル監査頼みの層（`KILL_PROCESS` の `AUDIT_SECCOMP` 3 件、Landlock の `AUDIT_LANDLOCK_*`） | **警告して続行**。縮退を 3 か所に出す | core の launcher が fork の前に `audit_log::assess` で評価する。(1) 構造化ログの 1 行（`core.audit` / `audit_coverage` / `degraded`）、(2) 監査記録（層 `audit_coverage`、縮退した層の理由トークン。1 launch につき最大 1 件）、(3) `state.json` の `launchIsolation.audit_coverage` と supervisor の inspect の `auditCoverage`。(2) を記録先へ書けなかったときは、固定の診断行（`core.audit` / `audit_coverage_record` / `failed`）が fd 2 に加えて supervisor のログ（`@supervisor-logs`）にも残り、その事実は `launchIsolation.audit_coverage.record = "failed"` に保存される（#2468・SEC-4・REPAIR-4。inspect の `auditCoverage.record` に `"failed"` として出る〔#2601〕。`null` は「記録された」保証ではなく、縮退なし・記録成功・旧記録を区別しない） |
+| 厳格モード | 縮退（調べられなかった場合を含む）を**拒否**（`FailedPrecondition`、固定文言） | opt-in。supervisor の argv `--audit-policy strict`（既定 `best-effort`）。手順 4（cgroup の追記より前）と launcher（fork の前）の 2 か所で判定する |
+
+縮退の判定に使う観測は、非特権で読める 3 点に限る。`/proc/sys/kernel/seccomp/actions_logged` に `kill_process` が無い（`seccomp_kill_not_logged`）、`/proc/cmdline` の `audit=0` 系（`kernel_audit_disabled_at_boot`）、`/proc/self/loginuid` が無い（`kernel_audit_not_built`。`CONFIG_AUDIT` なしのカーネル）、Landlock ABI 7 未満（`landlock_audit_abi_too_old`）。読めなかった観測は `unknown`（理由 `probe_failed`）とし、縮退と同じに扱う。procfs の読み取りは 4 KiB までに上限を設ける。出力は固定語彙だけで、`/proc/cmdline` などホスト由来の文字列は転記しない。
+
+**残余（REPAIR-3）**: `kernel_audit_requested` は「観測できる範囲に否定する証拠が無く、記録を要求した」だけを意味し、「記録された」ではない。外部の読み手がいるか（居ないと記録は間引かれうる dmesg の 1 行しか残らない。`AUDIT_SECCOMP` は `audit_enabled` に依存せず、v6.12 の原文で確認済み。#2237）、exclude 規則と backlog 超過（非特権では観測できない）は、`AUDIT_GET` に `CAP_AUDIT_CONTROL` 等が要り最小権限集合（`privilege-separation.md`）を変えるため判定に使っていない。上記 3 点の観測の条件（`actions_logged` の語彙、`loginuid` が `CONFIG_AUDIT` で作られること、`audit=0` の効き方）は、v6.12 の原文で確認済み（`audit-seccomp-reader.md` 2 章。#2237）。CLI の `start` / `run` から `--audit-policy` を渡す配線は未実装（`--restart` と同じく supervisor の契約までで、後続 issue）。起動した後に relay や recorder が失われた場合は、従来どおり `unrecorded` の集計と構造化ログで、停止はしない。
+
+**完了の条件**に含める: ESC-01・03・06・10 の `AuditExpectation::Deferred` を `Required` へ切り替える。ESC-07・08 が試験の側で作っている記録（`record_landlock_denial`、`audit_mount_config_error` の直接呼び出し）を、本番の配送経路が出した記録に置き換える。本番 sink の出力ファイルを親が回収して照合する形を含める。
+
+達成状況（#2028。9.3）: ESC-01・03・10 は `Required` に切り替え、ESC-07・08 の試験側の記録は削除して本番の記録の照合に置き換えた。ESC-06 は **`Deferred` で確定**（2026-11-13・#2237 の D2 A）。ESC-06 の `Required` 化は行わないと決めたため、この条件は ESC-06 について未達のまま確定した（達成ではない）。
+
+### 7.2 主経路の fork の `EAGAIN` の伝え方（#4702・#4923。SEC-4・REPAIR-2・REPAIR-4）
+
+プロセス数の上限（`RLIMIT_NPROC`）に達すると、`FileAuditSink` は主経路の子も失敗通知の子もスレッドも作れず、両経路の失敗の通知 1 行が出ない。そのため主経路の失敗種別 `isolation_fork_again` を、集約コード（`Internal`・`Timeout`）を変えずに型つきで呼び出し元まで運ぶ。
+
+| 経路 | 運び方 |
+| ---- | ------ |
+| `FileAuditSink` の戻り値 | `TraitError` の副原因 `ErrorDetail::IsolationForkAgain`（`detail()`）。両経路の失敗と、主経路の失敗の後の期限切れの `Timeout` に付く。`message` の末尾の `(primary: isolation_fork_again)` も残す |
+| `ControlAuditRelay` | helper が別の失敗応答（`ACK_FAIL_FORK_AGAIN`）を返し、親が `Internal` に同じ副原因を付ける。成功応答と待ちの期限は変えない |
+| 構造化ログ | supervisor の `rejection_audit_record_failed`・`pasta_audit_unavailable` と plugin-cri の `create_audit_record_failed` に、副原因があるときだけ `"primary":"isolation_fork_again"` を足す |
+| CLI の exec | **未配線（範囲外。#4929）**。`SinkFailed` を捨て、通知を sink に任せる経路のため、プロセス数の上限で通知の子もスレッドも作れないと種別は運用者から見えない。sink が通知を出せたかを呼び出し元へ返す仕組みと、CLI からの出し方（期限つきの受け渡し・断片の分離）は #4929 で設計する |
+
+残余: CLI の exec の経路では、通知の子もスレッドも作れないときの種別が残らない（#4906 で案 A を試したが、目印ファイルの期限・断片の順序づけの指摘が収束せず、利用者の判断〔2026-11-22〕で #4929 に切り出した）。
+
+残余（#4930）: リレーの他の呼び出し元（supervisor の seccomp 通知ループ・制御チャネルの観測、plugin-cri の telemetry）は成否だけを扱い、副原因を縮退ログへ渡さない。supervisor のログ出口（`stderr_sink`）は初回の呼び出しで専用スレッドを作るため、プロセス数の上限でスレッドを作れないと `primary` を載せた行も捨てられる。plugin-cri の `create_audit_record_failed` の出口（`telemetry::stderr_sink()`）も同じで、初回の呼び出しで専用スレッドを作れないと書き手のいない出力口が残り、`primary` を載せた行は欠落件数に集約される（[#4930](https://github.com/Fandhe-AI/fandhe-container/issues/4930)）。
+
 ## 8. 配線状況の一覧（マウント検証/API 層など）
 
 | 呼び出し元 | 記録ヘルパ | 配線 | 追う issue |
@@ -123,7 +154,7 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | supervisor の exec（`exec_target`・`entrypoint`・`rootfs_pivot` の mount） | `AuditSink` | 配線済み（`default_audit_sink`。#1594） | - |
 | launch 経路のマウントの拒否 | mount 層 | pivot 前段の失敗の記録は #1815（closed）で対応。読み取り専用化・覆い（固定集合・config 由来）の適用失敗も、理由 `readonly_path_apply_failed`・`masked_path_apply_failed` で同じ経路に載せた（SEC-2・SEC-4。#2013）。マウント操作の失敗は環境起因（古いカーネル・LSM）と rootfs の内容起因を親が区別できず、記録漏れの方が過剰な記録より悪いため記録する（理由トークンは対象の検査の拒否と分ける）。記録に段のフィールドは無く、段は返る `ExecError.stage` に載る（フィールドの追加は #653） | - |
 | launch 経路の Landlock 段の Mount 由来のルールの照合の違反（`landlock_mount_identity_mismatch`・`landlock_mount_not_root`・`landlock_mount_not_read_only`） | mount 層（`path` なし） | 配線済み（#2130・SEC-1・SEC-4・CORE-5）。Landlock 段は `P` の後、seccomp の listener を送る前に走り、失敗すると親は listener の EOF しか見えない。そこで失敗した PID 1 が状態 pipe に `E landlock <CODE> <reason\|->` を書き、launch の親は listener の EOF（送り手が閉じただけの場合）に限って状態 pipe を残りの期限で読み、段 `landlock` と整合する 3 理由だけを引き直して層 `mount` に 1 拒否 1 件を記録する（段・理由の食い違いは `Malformed`）。理由なし・読めない・期限切れは従来どおり記録なしで失敗。1 行目は `P` の直後に `E` が続き得るため、listener 経路では 1 バイトずつ LF まで読む。exec の再適用は識別子を照合しない（`NotRecorded`）ため、`mount_identity_mismatch`・`mount_not_root` は届かない（識別子の永続化と exec での照合は後続 issue）。`STATX_MNT_ID_UNIQUE` は使わない判断（`(st_dev, st_ino)` の照合で足り、`sys` に新しい unsafe が要るため） | - |
-| launcher の `plan()` 時点の拒否（`no_namespaces`・`user_namespace_required`・`host_root_identity_mapping` 等の `PlanRejected`） | mount 層（`path` なし・段 `validate`） | 配線済み（#2130・SEC-1・SEC-4）。fork の前の拒否を、本番 launcher の `spawn` の 1 か所が `record_launch_plan_rejection` で記録する（共有の写像は `PlanRejected` を記録しないまま、launch 専用の写像を使う）。`host_root_identity_mapping` は #2241 の判断待ちだが、拒否は変わらないため記録する側に倒した | - |
+| launcher の `plan()` 時点の拒否（`no_namespaces`・`user_namespace_required`・`host_root_identity_mapping` 等の `PlanRejected`） | mount 層（`path` なし・段 `validate`） | 配線済み（#2130・SEC-1・SEC-4）。fork の前の拒否を、本番 launcher の `spawn` の 1 か所が `record_launch_plan_rejection` で記録する（共有の写像は `PlanRejected` を記録しないまま、launch 専用の写像を使う）。`host_root_identity_mapping` は #2241 の決定（D1 A・恒久拒否。#4709）後も拒否の内容は変わらないため、記録する側に倒した | - |
 | launch 経路のエントリポイント検証の拒否（本番 launcher の子） | `audit_entrypoint_violation`（entrypoint 層・`path` なし） | 配線済み（#2624）。PID 1 が listener の ACK の後、`execveat` の直前に状態 pipe の 2 行目（`R` / `E <step> <CODE> <reason\|->`。`step` は失敗した手順の固定語彙、#2895）を書き、launch の親が読んで 1 拒否 1 件を記録し、起動失敗にして PID 1 を回収する。`R` の後の `execveat` 自体の errno 由来の失敗は、子が 3 行目 `X <CODE>`（errno の分類のみ）を書き、親は `R` の後も EOF まで読んで起動失敗にする（#2716）。違反ではないため記録しない（ENOENT・ENOEXEC 等は設定の誤り、EACCES・EPERM は DAC / noexec / Landlock / LSM を区別できず、Landlock・LSM の拒否はカーネル側の監査が担う。誤記録と二重記録を避ける判断で、オーナーが見直し得る）。窓の限界: `R` から `execveat` の完了までにシグナルで死ぬと成功と判定される。状態 pipe を持たない `spawn_container` 系の子は、製品の呼び出し元が無いため配線しないと決定（#2716） | - |
 | 起動時の pasta バイナリの再検証の拒否（`AuditLayer::PastaVerify`。理由 `pasta_record_changed`・`pasta_permission_denied`） | `PastaVerifyRejection::audit_event` と supervisor の start の入口の `record_pasta_tamper`（`ControlAuditRelay` の `record_until`。期限は `TAMPER_AUDIT_BUDGET` と起動の期限の小さい方） | 配線済み（#3334。Linux のみ・`path` なし・コンテナ ID つき）。作成時（CLI の create）の `PermissionDenied` は D2 と両立しないため対象外。2c の期限超過後の遅れた印の配送は #3462・#3494 | - |
 | `mounts[]` の bind mount | mount 層 | 未配線（検証済みの型への変換が先） | #1911（open）ほか |
@@ -149,22 +180,6 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | 5 | Landlock のカーネル監査対応（ABI 7 のログ制御フラグ）と縮退時の状態表示 | core | #2026 |
 | 6 | 縮退時の挙動（起動拒否／警告）の実装 | core・supervisor | #2027（実装済み。7.1。CLI からの `--audit-policy` の受け渡しは後続） |
 | 7 | `escape_suite.rs` の整備 | core | #2028（9.3。ESC-06 は残余で `Deferred` のまま確定〔#2237・#2486〕。supervisor の relay 経由の mount 拒否は #2481 で結合試験を追加。パース時の destination 拒否は #2480 で本番の create 経路に配線） |
-
-### 7.1 実装した挙動（#2027。SEC-4・TASK-41 追補。監査配送 6/6）
-
-| 層 | 使えないとき | 実装 |
-| -- | ------------ | ---- |
-| 確実な層（seccomp の ERRNO 側 43 件を USER_NOTIF で supervisor が記録） | **起動を拒否**（`FailedPrecondition`、文言は固定の `the seccomp audit record path is unavailable`） | supervisor の入口（`require_seccomp_audit_sink`）が、記録先 `ControlAuditRelay` を作れなければ手順 3 より前に止める。応答者（ハブ）の無い構成も手順 4 で拒否する。listener の取得・受け渡し失敗は #2024・#2025 の fail-closed のまま |
-| カーネル監査頼みの層（`KILL_PROCESS` の `AUDIT_SECCOMP` 3 件、Landlock の `AUDIT_LANDLOCK_*`） | **警告して続行**。縮退を 3 か所に出す | core の launcher が fork の前に `audit_log::assess` で評価する。(1) 構造化ログの 1 行（`core.audit` / `audit_coverage` / `degraded`）、(2) 監査記録（層 `audit_coverage`、縮退した層の理由トークン。1 launch につき最大 1 件）、(3) `state.json` の `launchIsolation.audit_coverage` と supervisor の inspect の `auditCoverage`。(2) を記録先へ書けなかったときは、固定の診断行（`core.audit` / `audit_coverage_record` / `failed`）が fd 2 に加えて supervisor のログ（`@supervisor-logs`）にも残り、その事実は `launchIsolation.audit_coverage.record = "failed"` に保存される（#2468・SEC-4・REPAIR-4。inspect の `auditCoverage.record` に `"failed"` として出る〔#2601〕。`null` は「記録された」保証ではなく、縮退なし・記録成功・旧記録を区別しない） |
-| 厳格モード | 縮退（調べられなかった場合を含む）を**拒否**（`FailedPrecondition`、固定文言） | opt-in。supervisor の argv `--audit-policy strict`（既定 `best-effort`）。手順 4（cgroup の追記より前）と launcher（fork の前）の 2 か所で判定する |
-
-縮退の判定に使う観測は、非特権で読める 3 点に限る。`/proc/sys/kernel/seccomp/actions_logged` に `kill_process` が無い（`seccomp_kill_not_logged`）、`/proc/cmdline` の `audit=0` 系（`kernel_audit_disabled_at_boot`）、`/proc/self/loginuid` が無い（`kernel_audit_not_built`。`CONFIG_AUDIT` なしのカーネル）、Landlock ABI 7 未満（`landlock_audit_abi_too_old`）。読めなかった観測は `unknown`（理由 `probe_failed`）とし、縮退と同じに扱う。procfs の読み取りは 4 KiB までに上限を設ける。出力は固定語彙だけで、`/proc/cmdline` などホスト由来の文字列は転記しない。
-
-**残余（REPAIR-3）**: `kernel_audit_requested` は「観測できる範囲に否定する証拠が無く、記録を要求した」だけを意味し、「記録された」ではない。外部の読み手がいるか（居ないと記録は間引かれうる dmesg の 1 行しか残らない。`AUDIT_SECCOMP` は `audit_enabled` に依存せず、v6.12 の原文で確認済み。#2237）、exclude 規則と backlog 超過（非特権では観測できない）は、`AUDIT_GET` に `CAP_AUDIT_CONTROL` 等が要り最小権限集合（`privilege-separation.md`）を変えるため判定に使っていない。上記 3 点の観測の条件（`actions_logged` の語彙、`loginuid` が `CONFIG_AUDIT` で作られること、`audit=0` の効き方）は、v6.12 の原文で確認済み（`audit-seccomp-reader.md` 2 章。#2237）。CLI の `start` / `run` から `--audit-policy` を渡す配線は未実装（`--restart` と同じく supervisor の契約までで、後続 issue）。起動した後に relay や recorder が失われた場合は、従来どおり `unrecorded` の集計と構造化ログで、停止はしない。
-
-**完了の条件**に含める: ESC-01・03・06・10 の `AuditExpectation::Deferred` を `Required` へ切り替える。ESC-07・08 が試験の側で作っている記録（`record_landlock_denial`、`audit_mount_config_error` の直接呼び出し）を、本番の配送経路が出した記録に置き換える。本番 sink の出力ファイルを親が回収して照合する形を含める。
-
-達成状況（#2028。9.3）: ESC-01・03・10 は `Required` に切り替え、ESC-07・08 の試験側の記録は削除して本番の記録の照合に置き換えた。ESC-06 は **`Deferred` で確定**（2026-11-13・#2237 の D2 A）。ESC-06 の `Required` 化は行わないと決めたため、この条件は ESC-06 について未達のまま確定した（達成ではない）。
 
 ### 9.1 案 4（#2004）の判断と結果
 

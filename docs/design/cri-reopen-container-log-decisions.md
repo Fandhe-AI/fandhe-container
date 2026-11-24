@@ -1,0 +1,88 @@
+# ReopenContainerLog の設計判断と残る制約
+
+CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFileSink::reopen`）を実装する PR [#4908](https://github.com/Fandhe-AI/fandhe-container/pull/4908)（#4652）のレビューで、「逆向き」（従うと別の欠陥を作る）・「設計の分かれ道」・「当たらない」と判断した点と、その理由を記録する（CRI-2・SUP-7・REPAIR-3・REPAIR-4・REPAIR-5・SEC-1・TASK-59・TASK-164・MS-4・MS-9）。経緯は [#4913](https://github.com/Fandhe-AI/fandhe-container/issues/4913) にある。
+
+- 本書の時点で #4908 は未マージ。関数名・試験名は #4908 の head（e4e64514）のもの
+- 本書は新しい判断を足さない。#4908 の各スレッドの返信と、利用者の判断（2026-11-21・2026-11-22）を写したもの
+
+## cri-api の契約
+
+`crates/cri/proto/api.proto` の `ReopenContainerLog` は、running でないコンテナに対し「新しいログを作って成功を返す」か「エラーを返す」かをランタイムに選ばせている。MUST NOT（新しいログファイルを作らない）が掛かるのは、エラーを返した場合だけである。
+
+## 判断
+
+### D1. 終了の観測後の待ちの間に確定する
+
+- 現行: `mark_exited` は終了を観測すると、進行中の開き直しを最大 500 ms（`REOPEN_EXIT_WAIT`）待ってからスロットを `Exited` にする。待ちの間は `begin_reopen` が新しい開き直しを断り、すでに走っている開き直しは確定できる（`ReopenPermit::commit_unless`）
+- 理由: 待ちは進行中の開き直しを完了させるためにある。確定時に断ると待ちの意味が無くなり、作ったファイルの後始末（D2・下の窓）を通る回数が増える。確定して成功を返すことは上の cri-api の契約が許す
+- 固定する試験: `cri2_4652_reopen_permit_serializes_exit_transition`（待ちの間の commit が true）
+- 判断: 逆向き（[r4650242887](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650242887)・[r4650651609](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651609)・[r4651469598](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4651469598)）、当たらない（[r4652660133](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660133)・[r4653133984](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4653133984)）。r4653133984 は利用者の判断（2026-11-22）で直さずに resolve した。11-22 の最終巡にも同じ指摘が出ている
+
+### D2. 失敗時の後始末は、照合の前に退避名へ移す
+
+- 現行: `discard_created` は元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<連番>` へ移し、inode を照合する。自分が作ったものなら消し、違えば元の名前へ戻す。退避・削除・復元のどれかが失敗したときだけ、構造化ログ `cri_reopen_discard` を 1 行出す（退避名を開けない、または開けても `metadata` が失敗して inode を照合できないことはログの対象でなく、そのときは復元を試みる。`same_inode` は照合できなければ「一致しない」と同じ扱い）。`result` は失敗した操作だけを示し、残ったファイルが誰のものかは inode を照合できた場合に限って確定する
+  - `left_in_place`: 元の名前の退避（`renameat2`）が `ENOENT` 以外で失敗した（`RENAME_NOREPLACE` を持たない FS など）。元の名前のファイルはそのまま残る。照合の前のため、今回作ったものとは限らない
+  - `stash_not_removed`: 退避名の inode が今回作ったものと一致し、その削除（`unlinkat`）に失敗した
+  - `stash_not_restored`: 退避名の inode が一致しない、または照合できない（退避名を開けない・どちらかの fd の `metadata` が失敗した）ため元の名前へ戻そうとし、その `renameat2` に失敗した。照合できなかった場合、退避したものが今回作ったものかは判別できない
+  - `stash_not_removed`・`stash_not_restored` が示すのは操作の失敗だけで、失敗の後に退避名を確かめ直さない。別の処理が先に退避名を消した（`ENOENT`）場合も同じ値が出るため、退避名にファイルが残っているかは現地で確かめる
+  - ログを出さない: 退避時に元の名前が無い（`ENOENT`）場合と、一致しない、または照合できなかった（退避名を開けない・`metadata` の失敗）ものを元の名前へ戻せた場合。照合できず戻したものが今回作ったファイルだったときは、RPC はエラーを返すのに新しいログが元の名前に残り、ログも出ない（下の「現行の方式で残る制約」）
+- 理由: 名前で照合してから `unlinkat` すると、照合と削除の間に kubelet が戻した回転済みのログを消しうる。Linux の `unlinkat(2)` には inode 条件が無い（下の「Linux の API で閉じる手段が無いもの」）。退避なら、戻されたログを消さずに残せる
+- 固定する試験: `cri2_4652_discard_keeps_log_restored_by_kubelet_before_cleanup`
+- 判断: 逆向き（[r4652591003](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591003)、11-22 の最終巡の `cri.rs:495` の P1）
+
+### D3. 両方の出力先が失敗しても Tee の flush は `Ok` を返す
+
+- 現行: `TeeLogSink` の主は `fandhe logs` が読む `@container-logs`、副は CRI ログ（`CriFileSink`）。副が失敗状態を自分で持つ sink（`owns_failure_state` が真。`CriFileSink`）のときは、主と副の両方が失敗しても `Ok(())` を返し、副を呼び続ける。副が通常の sink（`owns_failure_state` が偽）なら、両方が失敗したときは従来どおり `Err` を返す
+- 理由: `Err` を返すと `LineSplitter` が捕捉を恒久的に止め、開き直しの後も再開しない。失敗は通知と `failed_codes` で観測する。復旧までの出力は失われうる
+- 判断: 逆向き（[r4650772648](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650772648)）
+
+### D4. 新しいログの公開の時点
+
+- 2026-11-21 の判断（利用者: 現状維持）: 新しいログを `O_EXCL` で元の名前に作り、確定の前から公開していた。一時名と rename は名前の引き直しと残骸を生み、`O_TMPFILE` と `linkat` は確定点の関門の中で I/O をすることになる。`O_TMPFILE` で確定の前に公開しても、公開の後に関門（期限・世代）で拒否される窓は残り、得るものが小さいとした（逆向き・分かれ道: [r4650242880](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650242880)・[r4650651605](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651605)・[r4652591000](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591000)・[r4652660128](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660128)）。あわせて「次の巡でも同じ論点が P0・P1 で出たら `O_TMPFILE` と `linkat` を検討する」とした
+- 2026-11-22 の判断（利用者）: 同じ論点が P1 で出た（[r4653133995](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4653133995)）ため、上の条件どおり方式を変えた
+- 現行: 新しいログは `O_TMPFILE` で名前の無いまま作り、ロックと旧 writer の flush を済ませてから、確定の直前に `linkat`（`/proc/self/fd/N` を `AT_SYMLINK_FOLLOW` で辿る。`AT_EMPTY_PATH` は `CAP_DAC_READ_SEARCH` が要るため使わない）で公開する（`publish_tmpfile`）。公開の前の失敗では、`O_TMPFILE` の無名ファイルは作られているが、ログのパスには新しいエントリを作らず、無名ファイルは fd を閉じると破棄される。公開の後は、親と名前の照合（`verify_target`）、内部ロックの取得（期限つき）、旧 writer の flush（ロックを外していた間の追記）、確定点の関門（期限・世代）の順に進み、このどれかの失敗が D2 の後始末に入る。`O_TMPFILE` に対応しないとき（FS が非対応なら `EOPNOTSUPP`、Linux 3.11 より前のカーネルなら `EISDIR`。`tmpfile_unsupported`）は `O_EXCL` の経路に戻る
+- 固定する試験: `cri2_4652_tmpfile_is_not_visible_until_publish`・`cri2_4652_excl_fallback_reopens`・`cri2_4652_published_file_is_the_verified_inode`
+- 残る点: `O_TMPFILE` も `RENAME_NOREPLACE` も持たない FS（NFS など）では、失敗時に作ったファイルが元の名前に残りうる（`left_in_place`）。これを作る前に拒否するかは未決（下の「未決」）
+
+### D5. symlink を含む祖先を拒否し、最初の open にも同じ検査をかける
+
+- 現行（Linux のみ。Linux 以外の Unix では最初の open（`open_log_file`）は従来のパスでの open のまま、Windows など Unix でない OS では最初の open も `Unimplemented`。開き直しはどちらも `Unimplemented`）: `open_verified_dir` は `/` から `O_PATH | O_DIRECTORY | O_NOFOLLOW` で辿る。祖先は `ancestor_ok`（所有者は root か自分。other 書き込み可なら sticky が要る。group 書き込み可は root 所有か sticky のときだけ）、最後のディレクトリは所有者が root か自分で g/o 書き込み不可を要求する。開き直しと最初の open（`CriFileSink::open`）で同じ検査を使う
+- 理由: 開き直しだけで検査すると、起動時に開けた log_directory が回転のときだけ失敗する。揃えるため、祖先に root 所有の symlink を含む log_directory は最初の open でも拒否する
+- 破壊的変更（Linux のみ）: 本 PR のベース（main）では `ReopenContainerLog` は一律 `Unimplemented` で、最初の open は root 所有の symlink を含む祖先を許していた。#4908 の後は、その配置が起動時に拒否される。#4908 の中でも、`2a0db044` より前は開き直しにだけこの検査があり、その配置では回転だけが失敗していた。移行策は symlink の代わりに bind mount を使うこと。移行の例と祖先の権限の要件は、e4e64514 の [cri-config-acceptance.md の「移行策」](https://github.com/Fandhe-AI/fandhe-container/blob/e4e6451475cc8e94b9fd35cd291f7762fb6b83ae/docs/design/cri-config-acceptance.md?plain=1#L322) にある（本 PR のベースの同じ文書は従来の検査の説明のまま。#4908 のコミットは `fix(supervisor)!`）
+- 固定する試験: `cri2_4652_verified_dir_does_not_follow_root_owned_symlink_ancestor`（root 所有の symlink の祖先）・`sec1_4652_open_rejects_writable_non_sticky_ancestor`（書き込み可で sticky なしの祖先）
+- 判断: 設計の分かれ道（利用者の判断 2026-11-21。[r4652591005](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591005)・[r4652660147](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660147)・[r4652660142](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660142) の前半）
+
+## 当たらないと判断した指摘
+
+head では成り立たない、または閉じられない窓を指す指摘。
+
+| 指摘 | 理由 |
+| ---- | ---- |
+| [r4650651608](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651608)（成功時に元のパスが新しい writer を指すことを保証する） | 返信の理由: 3 経路とも確定の前に `verify_target`（`name_still_points_to`）で親と名前を照合する。最後の照合の後に残る競合は下の「閉じられない窓と残る制約」、照合の後のロック取得と flush の区間は下の注と「未決」 |
+| [r4650772630](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650772630)（最後のディレクトリの所有者） | 所有者（root か自分）・g/o 書き込み不可・ディレクトリであることを要求する |
+| [r4650819779](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650819779)（起動時に開けたパスを開き直しで拒否する） | 例示の `/var/log`（`root:syslog 0775`）は `ancestor_ok` が通す。symlink の祖先は D5 で最初の open と揃えた |
+
+注: e4e64514 の `publish_tmpfile`・`prepare_and_commit_new`・`switch_existing`・`switch_to_other` は、`verify_target` の後に内部ロックの取得と旧 writer の flush を行い（同じ inode の経路では続けて `metadata`）、flush の後に照合し直さず `commit_switch` へ進む。照合から確定までの窓には、この待ちうる処理が入る（`verify_target` の doc は「内部ロックの取得の待ちを含む」と書く）。11-22 の最終巡の `cri.rs:898` の P1 はこの順序を指摘したもので、#4908 では判断が出ていない
+
+## 閉じられない窓と残る制約
+
+緩和策の判断状況は「未決」に書く。
+
+### Linux の API で閉じる手段が無いもの
+
+- 最後の照合の後と確定の後に名前を移される窓: ディレクトリのエントリを固定する手段が無く、照合をどこに置いても残る（[r4650643953](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643953)・`name_still_points_to` の doc）
+- `unlinkat(2)` に inode 条件が無い（FreeBSD の `funlinkat` 相当が無く、`renameat2(2)` のフラグにも無い）。照合と削除の間に別の inode へ入れ替わると消しうるため、D2 の退避に置き換えた（[r4650242863](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650242863)・[r4650643948](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643948)）
+- `openat`・`unlinkat` などの syscall 自体には期限を付けられない。FS が止まった間は空の新ファイルが見え続けうる
+
+### 現行の方式で残る制約
+
+- 確定点の後の取り消し: 確定の後に要求元が切断しても、切り替えは戻さない（[r4650643952](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643952)）
+- `RENAME_NOREPLACE` を持たない FS では退避ができず、元の名前のファイルが残る（`left_in_place`）。今回作ったファイルなら cri-api の「エラー後に新しいログを作らない」からの縮退。作る前に拒否するかは未決（#4924）
+- 退避名の open か `metadata` が失敗して照合できないと、退避したものを元の名前へ戻す。それが今回作ったファイルなら、`RENAME_NOREPLACE` が使える FS でも、エラーを返した後に新しいログが元の名前に残り、`cri_reopen_discard` も出ない（cri-api の「エラー後に新しいログを作らない」からの縮退）
+- supervisor が退避と戻しの間で落ちると、kubelet が戻したログが退避名のまま残りうる（データは消えないが kubelet から見えない）
+- 退避してから元の名前へ戻すまで（退避名を開いて inode を照合し、別の `renameat2` で戻す間）、元の名前が無い。スケジューリングや FS の待ちで延び、上限は無い。戻せなければ退避名のまま残りうる（`stash_not_restored`。残存は現地で確かめる）
+
+## 未決
+
+- [#4924](https://github.com/Fandhe-AI/fandhe-container/issues/4924): `O_TMPFILE` も `RENAME_NOREPLACE` も持たない FS で、新しいログを作る前に拒否するか（11-22 の最終巡の `cri.rs:1148` の P1）。利用者の判断待ち。決まるまで D4 の現行（`O_EXCL` に戻り、失敗時に残りうる）のまま
+- 照合から確定までに入る内部ロックの取得と旧 writer の flush（「当たらないと判断した指摘」の注）: 照合を flush の後へ移せば短くできる区間で、Linux の API の制約ではない。ただし `verify_target` は FS が止まっても捕捉の書き込みを止めないよう、捕捉と共有する内部ロックの外でパスを辿っている。順序だけを変えてロックを持ったまま照合すると、FS の停止が捕捉にも波及する（REPAIR-5）。11-22 の最終巡の `cri.rs:898` の P1 が指摘した。#4908 では判断が出ていない

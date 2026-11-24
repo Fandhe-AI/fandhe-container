@@ -278,6 +278,8 @@ struct Faults {
     no_rename_noreplace: std::sync::atomic::AtomicBool,
     /// 確定の前の照合（[`CriFileSink::verify_and_lock`]）の各回で、照合の直後・内部ロックの取得の前に呼ぶ。
     after_verify: Hook,
+    /// `O_TMPFILE` の経路で、退避名への `linkat` の直後（`RENAME_NOREPLACE` で元の名前へ移す前）に呼ぶ。
+    after_stage: Hook,
 }
 
 enum Inner {
@@ -454,7 +456,9 @@ fn open_verified_dir(parent: &std::path::Path) -> Result<std::fs::File, TraitErr
     use std::os::fd::AsFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    super::rotating::check_dir(parent).map_err(|_| unopenable())?;
+    // パスの検査の失敗は `check_dir` のエラーのまま返す（最初の open が従来から拒否していた配置のエラーコードを変えない。
+    // 開き直しの経路は呼び出し側で `FailedPrecondition` に揃える）。
+    super::rotating::check_dir(parent)?;
     let euid = crate::control::listener::effective_uid().map_err(|_| unopenable())?;
     let mut dir = crate::sys::open_root_dir_path().map_err(|_| unopenable())?;
     for comp in parent.components() {
@@ -863,6 +867,18 @@ impl CriFileSink {
             return Err(unopenable());
         }
         #[cfg(test)]
+        self.run_hook(&self.faults.after_stage);
+        // `linkat` の待ちの間に期限・世代が尽きていれば、元の名前へ移さずに退避名だけを外す（REPAIR-5）。
+        let ready = deadline
+            .checked_sub(COMMIT_MARGIN)
+            .map_or_else(|| Err(timeout_error()), |d| check_budget(d, gate));
+        if let Err(e) = ready {
+            if crate::sys::unlink_at(dir.as_fd(), &stage).is_err() {
+                report_reopen_discard("stash_not_removed");
+            }
+            return Err(e);
+        }
+        #[cfg(test)]
         let published = if self
             .faults
             .no_rename_noreplace
@@ -891,7 +907,8 @@ impl CriFileSink {
             let Some((file, ..)) = slot.as_ref() else {
                 return Err(unopenable());
             };
-            let (mut guard, verified) = self.verify_and_lock(dir, name, file, deadline, gate)?;
+            let (mut guard, verified) =
+                self.verify_and_lock(dir, name, file, true, deadline, gate)?;
             self.commit_switch(&mut guard, &mut slot, verified, deadline, gate)
         });
         // 確定していれば `slot` は空。残っていれば公開したまま確定しなかったので外す（内部ロックの外）。
@@ -932,7 +949,8 @@ impl CriFileSink {
         self.run_hook(&self.faults.before_commit);
         // `Some(None)` は `Failed` への遷移を見つけたことを表し、内部ロックを外してから別 inode の手順へ移る。
         let committed = until_settled(|| {
-            let (mut guard, verified) = self.verify_and_lock(dir, name, &file, deadline, gate)?;
+            let (mut guard, verified) =
+                self.verify_and_lock(dir, name, &file, false, deadline, gate)?;
             // 内部ロックを外していた間に writer が替わっていれば（`Failed` への遷移）、同じ inode の扱いをしない。
             // `Failed` では旧 writer は drop 済み（flock も外れている）なので、別 inode と同じ手順で開き直す（開き直しは
             // 失敗状態の解除が目的のため、ここで断らない）。
@@ -982,7 +1000,8 @@ impl CriFileSink {
             let Some((file, ..)) = slot.as_ref() else {
                 return Err(unopenable());
             };
-            let (mut guard, verified) = self.verify_and_lock(dir, name, file, deadline, gate)?;
+            let (mut guard, verified) =
+                self.verify_and_lock(dir, name, file, true, deadline, gate)?;
             // 内部ロックを外していた間に writer が `file` へ替わることは無い（開き直しは直列化されている）が、取り直した
             // 後にも確かめ、同じなら切り替えない。
             if writes_to(&guard, id) {
@@ -1002,11 +1021,13 @@ impl CriFileSink {
         dir: &std::fs::File,
         name: &std::ffi::OsStr,
         file: &std::fs::File,
+        single_link: bool,
         deadline: Instant,
         gate: ReopenGate<'_>,
     ) -> Result<(std::sync::MutexGuard<'_, Inner>, Instant), TraitError> {
-        self.verify_target(dir, name, file)?;
+        // 鮮度は照合を始める前から測る（照合の中の open・fstat が止まった分も [`VERIFY_FRESH`] に含める。D7）。
         let verified = Instant::now();
+        self.verify_target(dir, name, file, single_link)?;
         #[cfg(test)]
         self.run_hook(&self.faults.after_verify);
         let Some(mut guard) = lock_until(&self.inner, deadline) else {
@@ -1034,15 +1055,24 @@ impl CriFileSink {
         dir: &std::fs::File,
         name: &std::ffi::OsStr,
         file: &std::fs::File,
+        single_link: bool,
     ) -> Result<(), TraitError> {
         let Some(parent) = self.path.parent() else {
             return Err(unopenable());
         };
-        let current = open_verified_dir(parent)?;
+        let current = open_verified_dir(parent).map_err(|_| unopenable())?;
         if !same_inode(&current, dir) {
             return Err(unopenable());
         }
-        name_still_points_to(dir, name, file)
+        name_still_points_to(dir, name, file)?;
+        // 別 inode へ切り替える経路では、確定前の照合でもリンクが 1 本であることを確かめる（ロックの前の検査の後に
+        // リンクを足されても、ログディレクトリの外の inode へ書き込み先を移さない。SEC-1）。
+        if single_link
+            && !matches!(file.metadata(), Ok(m) if std::os::unix::fs::MetadataExt::nlink(&m) == 1)
+        {
+            return Err(unopenable());
+        }
+        Ok(())
     }
 
     /// 内部ロックを期限つきで取り、旧 writer を flush してすぐ外す（公開や照合の前に、flush の失敗で止めるため）。
@@ -1231,7 +1261,7 @@ impl LogSink for CriFileSink {
             let (Some(parent), Some(name)) = (self.path.parent(), self.path.file_name()) else {
                 return Err(invalid("cri log path has no file name"));
             };
-            let dir = open_verified_dir(parent)?;
+            let dir = open_verified_dir(parent).map_err(|_| unopenable())?;
             // 作る瞬間に他者が先に作る競合は、既存として 1 回だけやり直す。
             for _ in 0..2 {
                 match crate::sys::open_log_at(dir.as_fd(), name, false) {
@@ -2506,7 +2536,8 @@ mod tests {
             let Err(e) = CriFileSink::open(&path) else {
                 panic!("an other-writable non-sticky ancestor must be rejected");
             };
-            assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+            // 直上の祖先が group / other 書き込み可なのは従来から拒否していた配置で、`check_dir` のコードのまま。
+            assert_eq!(e.code(), ErrorCode::PermissionDenied);
             assert!(names(&gw).is_empty(), "the parent must not be created");
             std::fs::set_permissions(&gw, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod 755");
@@ -2687,6 +2718,47 @@ mod tests {
             sink.append(StreamKind::Stdout, b"old").expect("old writer");
             sink.flush().expect("flush");
             assert_eq!(read(&rotated).lines().count(), 1);
+        }
+
+        /// REPAIR-5・#4652: 退避名への `linkat` の待ちの間に期限が尽きたら、元の名前へ移さず退避名も外す（何も公開しない）。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn repair5_4652_deadline_expiring_after_stage_publishes_nothing() {
+            let (t, _path, rotated, sink) = rotated_sink("reopen-after-stage");
+            *sink.faults.after_stage.lock().expect("lock") = Some(Box::new(|_| {
+                std::thread::sleep(Duration::from_millis(400));
+            }));
+            let e = sink
+                .reopen(Instant::now() + Duration::from_millis(500), &allow)
+                .expect_err("expired while staging");
+            assert_eq!(e.code(), ErrorCode::Timeout);
+            assert_eq!(names(&t.0), ["0.log.1"]);
+            sink.append(StreamKind::Stdout, b"old").expect("old writer");
+            sink.flush().expect("flush");
+            assert_eq!(read(&rotated).lines().count(), 1);
+        }
+
+        /// SEC-1・#4652: 別 inode の既存ファイルへは、ロックの前の検査の後にハードリンクを足されても確定前の照合で拒否する
+        /// （書き込み先を移さず、足されたリンク先も変えない）。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn sec1_4652_reopen_rejects_link_added_before_commit() {
+            let (t, path, rotated, sink) = rotated_sink("reopen-late-link");
+            std::fs::write(path.as_str(), b"").expect("seed");
+            let target = PathBuf::from(path.as_str());
+            let extra = t.0.join("extra");
+            let x = extra.clone();
+            *sink.faults.before_commit.lock().expect("lock") = Some(Box::new(move |_| {
+                std::fs::hard_link(&target, &x).expect("link");
+            }));
+            let e = sink.reopen(in_secs(5), &allow).expect_err("link added");
+            assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+            assert_eq!(e.message(), "cri log file cannot be opened");
+            sink.append(StreamKind::Stdout, b"still")
+                .expect("old writer");
+            sink.flush().expect("flush");
+            assert_eq!(read(&rotated).lines().count(), 1);
+            assert_eq!(read(&extra), "");
         }
 
         /// 既存ファイルへの切り替えでも、確定点で期限が切れていたら差し替えない（旧 writer のまま書ける）。
@@ -2920,7 +2992,12 @@ mod tests {
             std::fs::create_dir(&open_dir).expect("dir");
             std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o770))
                 .expect("chmod");
-            assert!(CriFileSink::open(&t.log("open/0.log")).is_err());
+            // 従来から拒否していた配置は従来のエラーコードのまま（`check_dir` の `PermissionDenied`。#4652）。
+            let Err(e) = CriFileSink::open(&t.log("open/0.log")) else {
+                panic!("group writable");
+            };
+            assert_eq!(e.code(), ErrorCode::PermissionDenied);
+            assert_eq!(e.message(), "log directory is writable by group or others");
 
             // 2 階層以上欠けていれば作らない。
             assert!(CriFileSink::open(&t.log("missing/deeper/0.log")).is_err());

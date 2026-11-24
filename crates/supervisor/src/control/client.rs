@@ -675,10 +675,13 @@ mod linux {
         let mut stream =
             connect_with_retry_window(&path, deadline, CONNECT_RETRY_WINDOW, &cancelled)?;
         if let Some(notify) = on_connect {
-            // 取り消しの後始末用に接続の複製を渡す（複製できなければ旗の刻みでの取り消しに頼る）。
-            if let Ok(dup) = stream.try_clone() {
-                notify(super::ConnectionShutdown { stream: dup });
-            }
+            // 取り消しの後始末用に接続の複製を渡す。複製できなければ（fd の枯渇など）RPC の破棄で接続を即座に閉じられず、
+            // 旗の刻み（`CANCEL_POLL`）の間に supervisor が確定しうるため、要求を送らずに失敗させる（REPAIR-5・#4652）。
+            let dup = stream.try_clone().map_err(|e| {
+                crate::control::os_errno::record(&e);
+                unavailable()
+            })?;
+            notify(super::ConnectionShutdown { stream: dup });
         }
 
         // listen 側の資格情報を確かめる（別 uid が同名のソケットを置いていても送らない）。

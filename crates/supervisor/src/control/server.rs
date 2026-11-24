@@ -1029,7 +1029,7 @@ mod reopen_failure_tests {
             (e.code(), e.message()),
             (
                 ErrorCode::FailedPrecondition,
-                "cri log reopen requires O_TMPFILE support on the log filesystem"
+                "cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem"
             )
         );
         for (code, want) in [

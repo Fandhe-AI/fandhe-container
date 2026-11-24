@@ -1642,7 +1642,7 @@ mod tests {
                 21,
                 ControlReason::LogReopenUnsupported,
                 ErrorCode::FailedPrecondition,
-                "cri log reopen requires O_TMPFILE support on the log filesystem",
+                "cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem",
             ),
         ] {
             assert_eq!(ControlReason::from_u8(wire), Some(reason));

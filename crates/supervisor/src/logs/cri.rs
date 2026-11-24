@@ -274,6 +274,8 @@ struct Faults {
     before_publish: Hook,
     /// 真なら `O_TMPFILE` の作成を `EOPNOTSUPP` で失敗させる（`O_TMPFILE` に対応しない FS の試験用）。
     no_tmpfile: std::sync::atomic::AtomicBool,
+    /// 真なら公開の `RENAME_NOREPLACE` を `EINVAL` で失敗させる（`RENAME_NOREPLACE` に対応しない FS の試験用）。
+    no_rename_noreplace: std::sync::atomic::AtomicBool,
     /// 確定の前の照合（[`CriFileSink::verify_and_lock`]）の各回で、照合の直後・内部ロックの取得の前に呼ぶ。
     after_verify: Hook,
 }
@@ -512,7 +514,7 @@ fn name_still_points_to(
 /// 指しているときだけ `RENAME_NOREPLACE` で一意の退避名（[`discard_stash_name`]。kubelet の回転済みファイルの glob
 /// `<name>.*` に当たらない `.` 始まり）へ移し、退避名の inode が `file` と同じときだけ消す。前の照合から退避までの間に
 /// 差し替えられて違う・確かめられないときは `RENAME_NOREPLACE` で元の名前へ戻す（その窓に限り、元の名前は一瞬無い）。
-/// 退避できない（`RENAME_NOREPLACE` を持たない FS など）・戻せないときは、消さずに残して構造化 1 行を出す（データを失う方へ
+/// 退避できない（I/O エラーなど。`RENAME_NOREPLACE` を持たない FS は公開の前に拒否される）・戻せないときは、消さずに残して構造化 1 行を出す（データを失う方へ
 /// 倒さない。戻せなかったログは退避名のまま残る）。
 #[cfg(target_os = "linux")]
 fn discard_created(dir: &std::fs::File, name: &std::ffi::OsStr, file: &std::fs::File) {
@@ -580,18 +582,23 @@ fn tmpfile_unsupported(e: &std::io::Error) -> bool {
 #[cfg(target_os = "linux")]
 const EISDIR: i32 = 21;
 
-/// `O_TMPFILE` に対応しない FS での開き直しの拒否（CRI-2・SUP-7・#4924）。作ってから外す経路（`O_EXCL`）は、
-/// `RENAME_NOREPLACE` も持たない FS（NFS など）で失敗時に作ったファイルを元の名前に残し、cri-api の「エラーを返したら
+/// include/uapi/asm-generic/errno-base.h の `EINVAL`（x86_64・aarch64 で共通）。`renameat2(2)` は FS が
+/// `RENAME_NOREPLACE` に対応しないときこれを返す。
+#[cfg(target_os = "linux")]
+const EINVAL: i32 = 22;
+
+/// `O_TMPFILE` または `RENAME_NOREPLACE` に対応しない FS での開き直しの拒否（CRI-2・SUP-7・#4924）。作ってから外す経路
+/// （`O_EXCL`）や `RENAME_NOREPLACE` なしの公開は、失敗時に作ったファイルを元の名前に残し、cri-api の「エラーを返したら
 /// 新しいログファイルを作ってはならない」に反するため持たない。その FS では回転が常に失敗し、総量の上限で記録が止まる。
 #[cfg(target_os = "linux")]
 fn tmpfile_unsupported_error() -> TraitError {
     TraitError::new(ErrorCode::FailedPrecondition, TMPFILE_UNSUPPORTED_MESSAGE)
 }
 
-/// `O_TMPFILE` 非対応での拒否の固定文言（#4924）。制御サーバーはこの文言で理由コード `LogReopenUnsupported` を選び、
+/// `O_TMPFILE`・`RENAME_NOREPLACE` 非対応での拒否の固定文言（#4924）。制御サーバーはこの文言で理由コード `LogReopenUnsupported` を選び、
 /// クライアントの固定表も同じ文言を返す（一時的な拒否 `LogReopenRefused` と区別する。REPAIR-4）。
 pub(crate) const TMPFILE_UNSUPPORTED_MESSAGE: &str =
-    "cri log reopen requires O_TMPFILE support on the log filesystem";
+    "cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem";
 
 /// 今の writer が `id` の inode へ書いているか（`Failed` なら偽）。記録済みの値の比較だけで I/O をしない（内部ロックの下で
 /// 呼ぶため）。
@@ -645,7 +652,8 @@ fn not_permitted_error() -> TraitError {
 #[cfg(target_os = "linux")]
 const COMMIT_MARGIN: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// 照合の後、内部ロックの取得と旧 writer の flush に許す経過。超えたら照合からやり直す（[`CriFileSink::verify_and_lock`]）。
+/// 照合の後、内部ロックの取得・旧 writer の flush・確定点の関門の待ちに許す経過。確定点の関門の中で確かめ、超えていれば
+/// 確定せずに照合からやり直す（[`CriFileSink::commit_switch`]・[`until_settled`]）。
 /// 通常の flush（[`WRITE_BUFFER_BYTES`] 以下の書き出し）はこれより十分短く、超えるのは FS の停止やロックの長い待ちのとき。
 #[cfg(target_os = "linux")]
 const VERIFY_FRESH: std::time::Duration = std::time::Duration::from_millis(20);
@@ -664,7 +672,26 @@ fn check_budget(deadline: Instant, gate: ReopenGate<'_>) -> Result<(), TraitErro
     if !gate(&mut || {}) {
         return Err(not_permitted_error());
     }
+    // `gate` は呼び出し元のロックを待ちうるため、戻った後にも期限を確かめる（期限切れのまま I/O を始めない）。
+    if Instant::now() >= deadline {
+        return Err(timeout_error());
+    }
     Ok(())
+}
+
+/// 照合から確定までを最大 [`VERIFY_ATTEMPTS`] 回試す（D7）。`attempt` は確定したら `Some`、照合が古くて確定しなかったら
+/// `None` を返す（内部ロックは `attempt` の中で外れる）。すべて古ければ確定せず `FailedPrecondition` で拒否し、構造化 1 行を出す。
+#[cfg(target_os = "linux")]
+fn until_settled<T>(
+    mut attempt: impl FnMut() -> Result<Option<T>, TraitError>,
+) -> Result<T, TraitError> {
+    for _ in 0..VERIFY_ATTEMPTS {
+        if let Some(v) = attempt()? {
+            return Ok(v);
+        }
+    }
+    report_reopen_verify_unsettled();
+    Err(unopenable())
 }
 
 /// 開いたファイルの排他ロックを取り、通常ファイルであることを確かめて大きさを返す。書き手は 1 ファイルにつき 1 つ
@@ -802,7 +829,7 @@ impl CriFileSink {
     }
 
     /// 名前の無いファイル（`O_TMPFILE`）への開き直し。待ちうる処理（ロック・旧 writer の flush）を名前の無いまま済ませ、
-    /// 確定の直前に `linkat` で `name` として公開してから、親と名前の照合（[`Self::verify_target`]）と確定
+    /// 確定の直前に `name` として公開（退避名への `linkat` と `RENAME_NOREPLACE`）してから、親と名前の照合（[`Self::verify_target`]）と確定
     /// （[`Self::commit_switch`]）へ進む。公開と照合は捕捉と共有する内部ロックの外で行い、内部ロックを取り直してから
     /// 間の追記を flush して確定する。公開の前の
     /// 失敗（期限・ロック・flush）では何も作らない。公開の後に残る失敗は、確定点の関門（期限・世代）と名前の照合だけで、
@@ -827,22 +854,46 @@ impl CriFileSink {
         }
         #[cfg(test)]
         self.run_hook(&self.faults.before_publish);
-        // 公開（`linkat`）は捕捉と共有する内部ロックの外で行う（FS が止まっても捕捉の書き込みを止めない。REPAIR-5）。
-        match crate::sys::link_fd_at(file.as_fd(), dir.as_fd(), name) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
-            Err(_) => return Err(unopenable()),
+        // 公開は捕捉と共有する内部ロックの外で行う（FS が止まっても捕捉の書き込みを止めない。REPAIR-5）。まず一意の退避名
+        // （kubelet の glob に当たらない）へ `linkat` し、`RENAME_NOREPLACE` で元の名前へ移す。`RENAME_NOREPLACE` が使えない
+        // FS では元の名前に何も現れないまま拒否するので、公開した後の失敗の後始末（[`discard_created`] の退避）は、同じ
+        // ディレクトリで使えると確かめた操作だけで行える（D6）。
+        let stage = discard_stash_name();
+        if crate::sys::link_fd_at(file.as_fd(), dir.as_fd(), &stage).is_err() {
+            return Err(unopenable());
+        }
+        #[cfg(test)]
+        let published = if self
+            .faults
+            .no_rename_noreplace
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Err(std::io::Error::from_raw_os_error(EINVAL))
+        } else {
+            crate::sys::rename_noreplace_at(dir.as_fd(), &stage, name)
+        };
+        #[cfg(not(test))]
+        let published = crate::sys::rename_noreplace_at(dir.as_fd(), &stage, name);
+        if let Err(e) = published {
+            if crate::sys::unlink_at(dir.as_fd(), &stage).is_err() {
+                report_reopen_discard("stash_not_removed");
+            }
+            return match e.raw_os_error() {
+                _ if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+                Some(EINVAL) => Err(tmpfile_unsupported_error()),
+                _ => Err(unopenable()),
+            };
         }
         let mut slot = Some((file, len, id));
-        let result = (|| {
-            #[cfg(test)]
-            self.run_hook(&self.faults.before_commit);
+        #[cfg(test)]
+        self.run_hook(&self.faults.before_commit);
+        let result = until_settled(|| {
             let Some((file, ..)) = slot.as_ref() else {
                 return Err(unopenable());
             };
-            let mut guard = self.verify_and_lock(dir, name, file, deadline, gate)?;
-            self.commit_switch(&mut guard, &mut slot, deadline, gate)
-        })();
+            let (mut guard, verified) = self.verify_and_lock(dir, name, file, deadline, gate)?;
+            self.commit_switch(&mut guard, &mut slot, verified, deadline, gate)
+        });
         // 確定していれば `slot` は空。残っていれば公開したまま確定しなかったので外す（内部ロックの外）。
         if result.is_err()
             && let Some((file, ..)) = slot.as_ref()
@@ -879,21 +930,28 @@ impl CriFileSink {
         check_budget(deadline, gate)?;
         #[cfg(test)]
         self.run_hook(&self.faults.before_commit);
-        let mut guard = self.verify_and_lock(dir, name, &file, deadline, gate)?;
-        // 内部ロックを外していた間に writer が替わっていれば（`Failed` への遷移）、同じ inode の扱いをしない。
-        // `Failed` では旧 writer は drop 済み（flock も外れている）なので、別 inode と同じ手順で開き直す（開き直しは
-        // 失敗状態の解除が目的のため、ここで断らない）。
-        if !writes_to(&guard, id) {
-            if matches!(&*guard, Inner::Failed(_)) {
-                drop(guard);
-                return self.switch_to_other(dir, name, file, deadline, gate);
+        // `Some(None)` は `Failed` への遷移を見つけたことを表し、内部ロックを外してから別 inode の手順へ移る。
+        let committed = until_settled(|| {
+            let (mut guard, verified) = self.verify_and_lock(dir, name, &file, deadline, gate)?;
+            // 内部ロックを外していた間に writer が替わっていれば（`Failed` への遷移）、同じ inode の扱いをしない。
+            // `Failed` では旧 writer は drop 済み（flock も外れている）なので、別 inode と同じ手順で開き直す（開き直しは
+            // 失敗状態の解除が目的のため、ここで断らない）。
+            if !writes_to(&guard, id) {
+                if matches!(&*guard, Inner::Failed(_)) {
+                    return Ok(Some(None));
+                }
+                return Err(unopenable());
             }
-            return Err(unopenable());
+            // flush（失敗は成功にせず、残りも変えない。E）は `verify_and_lock` で済んでいる。同じ inode: writer も残りも
+            // そのまま（`slot` は空）。writer は排他 flock を持つ唯一の書き手で、ファイルの大きさは開いたときの大きさと
+            // 書いた分の和に等しいため、数え直さない（内部ロックの下で `fstat` をしない。REPAIR-5）。
+            Ok(self
+                .commit_switch(&mut guard, &mut None, verified, deadline, gate)?
+                .map(Some))
+        })?;
+        if committed.is_none() {
+            return self.switch_to_other(dir, name, file, deadline, gate);
         }
-        // flush（失敗は成功にせず、残りも変えない。E）は `verify_and_lock` で済んでいる。同じ inode: writer も残りもそのまま（`slot` は空）。writer は排他 flock を持つ唯一の書き手で、ファイルの大きさは
-        // 開いたときの大きさと書いた分の和に等しいため、数え直さない（内部ロックの下で `fstat` をしない。REPAIR-5）。
-        self.commit_switch(&mut guard, &mut None, deadline, gate)?;
-        drop(guard);
         // 照合に使った fd は応答の後に閉じる（呼び出し元が `RetiredWriter` を drop する。close を確定の後の待ちにしない）。
         Ok(RetiredWriter::new(Box::new(file)))
     }
@@ -920,26 +978,24 @@ impl CriFileSink {
         self.run_hook(&self.faults.before_commit);
         // `slot` は `guard` より先に宣言し、確定しなかったときの候補の fd を内部ロックを外した後に閉じる。
         let mut slot = Some((file, len, id));
-        let Some((file, ..)) = slot.as_ref() else {
-            return Err(unopenable());
-        };
-        let mut guard = self.verify_and_lock(dir, name, file, deadline, gate)?;
-        // 内部ロックを外していた間に writer が `file` へ替わることは無い（開き直しは直列化されている）が、取り直した後にも
-        // 確かめ、同じなら切り替えない。
-        if writes_to(&guard, id) {
-            return Err(unopenable());
-        }
-        self.commit_switch(&mut guard, &mut slot, deadline, gate)
+        until_settled(|| {
+            let Some((file, ..)) = slot.as_ref() else {
+                return Err(unopenable());
+            };
+            let (mut guard, verified) = self.verify_and_lock(dir, name, file, deadline, gate)?;
+            // 内部ロックを外していた間に writer が `file` へ替わることは無い（開き直しは直列化されている）が、取り直した
+            // 後にも確かめ、同じなら切り替えない。
+            if writes_to(&guard, id) {
+                return Err(unopenable());
+            }
+            self.commit_switch(&mut guard, &mut slot, verified, deadline, gate)
+        })
     }
 
-    /// 確定の前の照合（[`Self::verify_target`]）・内部ロックの取得・旧 writer の flush を行い、内部ロックを持ったまま返す
-    /// （呼び出し側はそのまま [`Self::commit_switch`] へ進む。CRI-2・REPAIR-5・#4652）。
-    ///
-    /// 照合は内部ロックの外で行う（FS が止まっても捕捉を止めない）ため、照合の後のロックの待ちと flush の間に名前や親を
-    /// 移されうる。その経過が [`VERIFY_FRESH`] を超えたら、ロックを外して照合からやり直す（やり直しの flush は前回の後の
-    /// 追記だけで短い）。[`VERIFY_ATTEMPTS`] 回とも超えたら確定せず `FailedPrecondition` で拒否し、構造化 1 行を出す。
-    /// flush の失敗は `Err`（切り替えない）。照合から確定までの窓は、最後の回の経過（[`VERIFY_FRESH`] 以下）と確定点の
-    /// 関門に縮む。
+    /// 確定の前の照合（[`Self::verify_target`]）・内部ロックの取得・旧 writer の flush を 1 回行い、内部ロックと照合の時刻を
+    /// 返す（呼び出し側はそのまま [`Self::commit_switch`] へ進み、照合が古ければ [`until_settled`] で照合からやり直す。
+    /// CRI-2・REPAIR-5・#4652）。照合は内部ロックの外で行う（FS が止まっても捕捉を止めない）。ロックを取った後、flush の
+    /// 前に期限と世代を確かめる。flush の失敗は `Err`（切り替えない）。
     #[cfg(target_os = "linux")]
     fn verify_and_lock(
         &self,
@@ -948,25 +1004,19 @@ impl CriFileSink {
         file: &std::fs::File,
         deadline: Instant,
         gate: ReopenGate<'_>,
-    ) -> Result<std::sync::MutexGuard<'_, Inner>, TraitError> {
-        for _ in 0..VERIFY_ATTEMPTS {
-            self.verify_target(dir, name, file)?;
-            let verified = Instant::now();
-            #[cfg(test)]
-            self.run_hook(&self.faults.after_verify);
-            let Some(mut guard) = lock_until(&self.inner, deadline) else {
-                return Err(timeout_error());
-            };
-            // ロックの待ちの間に期限・世代が尽きていれば、flush（内部ロックの下の I/O）を始めない。
-            check_budget(deadline, gate)?;
-            // 内部ロックを外していた間の追記を書き出す（失敗なら切り替えない）。
-            self.flush_old(&mut guard)?;
-            if verified.elapsed() <= VERIFY_FRESH {
-                return Ok(guard);
-            }
-        }
-        report_reopen_verify_unsettled();
-        Err(unopenable())
+    ) -> Result<(std::sync::MutexGuard<'_, Inner>, Instant), TraitError> {
+        self.verify_target(dir, name, file)?;
+        let verified = Instant::now();
+        #[cfg(test)]
+        self.run_hook(&self.faults.after_verify);
+        let Some(mut guard) = lock_until(&self.inner, deadline) else {
+            return Err(timeout_error());
+        };
+        // ロックの待ちの間に期限・世代が尽きていれば、flush（内部ロックの下の I/O）を始めない。
+        check_budget(deadline, gate)?;
+        // 内部ロックを外していた間の追記を書き出す（失敗なら切り替えない）。
+        self.flush_old(&mut guard)?;
+        Ok((guard, verified))
     }
 
     /// 確定の前の照合（内部ロックの外で行う。FS が止まっても捕捉の書き込みを止めない。REPAIR-5・#4652）。
@@ -976,8 +1026,8 @@ impl CriFileSink {
     ///   ため確定しない
     /// - 名前: 親の fd の直下の `name` が今も `file` と同じ inode を指すこと（[`name_still_points_to`]）
     ///
-    /// 既知の制約: 照合から確定（内部ロックの取得の待ちと flush を含む。[`Self::verify_and_lock`] が [`VERIFY_FRESH`] 以下に
-    /// 抑える）までの間に名前や親を移されると分かれうる。Linux にはディレクトリのエントリを固定する手段が無く閉じられない。
+    /// 既知の制約: 照合から確定（内部ロックの取得の待ちと flush を含む。[`Self::commit_switch`] が関門の中で [`VERIFY_FRESH`]
+    /// 以下であることを確かめる）までの間に名前や親を移されると分かれうる。Linux にはディレクトリのエントリを固定する手段が無く閉じられない。
     #[cfg(target_os = "linux")]
     fn verify_target(
         &self,
@@ -1030,22 +1080,31 @@ impl CriFileSink {
     /// 確定点。`gate`（呼び出し元のロックの下の世代確認）の中で、期限を再確認して `slot` の新しい writer（ファイル・開いたときの
     /// 大きさ・(dev, ino)）へメモリ上で差し替える（`slot` が空なら何も変えずに確定だけを判定する）。I/O をしない（旧 writer は
     /// flush 済みで、取り外した旧 writer の close は関門の外）。期限切れ・世代の終了なら何も変えず `Err`（`slot` のファイルは
-    /// 呼び出し側が外す）。ロック順は sink の内部ロック（`guard`）→ 呼び出し元のロック（`gate` の中）で、逆向きに取る経路は無い。
+    /// 呼び出し側が外す）。照合（`verified`）からの経過が [`VERIFY_FRESH`] を超えていれば何も変えず `Ok(None)` を返し、
+    /// 呼び出し側は内部ロックを外して照合からやり直す（D7）。ロック順は sink の内部ロック（`guard`）→ 呼び出し元のロック
+    /// （`gate` の中）で、逆向きに取る経路は無い。
     #[cfg(target_os = "linux")]
     fn commit_switch(
         &self,
         guard: &mut Inner,
         slot: &mut Option<(std::fs::File, u64, FileId)>,
+        verified: Instant,
         deadline: Instant,
         gate: ReopenGate<'_>,
-    ) -> Result<RetiredWriter, TraitError> {
+    ) -> Result<Option<RetiredWriter>, TraitError> {
         let mut old = None;
         let mut expired = false;
+        let mut stale = false;
         let permitted = gate(&mut || {
             // 期限の直前の確定は、応答がクライアントの期限に間に合わず kubelet が rename を戻しうるため、余裕を残して
             // 拒否する（確定したのにクライアントは期限切れを受け取る食い違いを避ける。REPAIR-5）。
             if Instant::now() + COMMIT_MARGIN >= deadline {
                 expired = true;
+                return;
+            }
+            // 照合からの経過（ロックの待ち・flush・関門の待ち）が長ければ確定しない（呼び出し側が照合からやり直す。D7）。
+            if verified.elapsed() > VERIFY_FRESH {
+                stale = true;
                 return;
             }
             if let Some((file, len, id)) = slot.take() {
@@ -1058,12 +1117,15 @@ impl CriFileSink {
             }
         });
         // 旧 writer は呼び出し元が応答の後に drop し、そこで旧 fd の flock が外れる（flush 済みで書き込みは起きない）。
-        match (permitted, expired) {
-            (true, false) => {
-                Ok(old.map_or_else(RetiredWriter::default, |o| RetiredWriter::new(Box::new(o))))
+        match (permitted, expired, stale) {
+            (false, ..) => Err(not_permitted_error()),
+            (true, true, _) => Err(timeout_error()),
+            (true, false, true) => Ok(None),
+            (true, false, false) => {
+                Ok(Some(old.map_or_else(RetiredWriter::default, |o| {
+                    RetiredWriter::new(Box::new(o))
+                })))
             }
-            (true, true) => Err(timeout_error()),
-            (false, _) => Err(not_permitted_error()),
         }
     }
 
@@ -1150,8 +1212,8 @@ impl LogSink for CriFileSink {
     /// そのまま新しい writer になり、名前の引き直しはしない。待ちうる処理（開く・作る・ロック・メタデータ・旧 writer の
     /// flush）はすべて確定の前に済ませ、確定は `gate` の下で期限と世代を再確認してメモリ上で差し替えるだけにする
     /// （`commit_switch`）。公開した後に確定できなければ自分で作ったファイルを元の名前から外す（`discard_created`）。
-    /// 既知の制約: `O_TMPFILE` を持ち `RENAME_NOREPLACE` を持たない FS では、公開の後の失敗で作ったファイルが元の名前に
-    /// 残りうる（`cri_reopen_discard` の `left_in_place`）。旧 writer の flush が
+    /// 公開は退避名への `linkat` と `RENAME_NOREPLACE` で行い、`RENAME_NOREPLACE` に対応しない FS でも元の名前に何も出さずに
+    /// 同じ文言で拒否する（公開の後の後始末を、使えると確かめた操作だけで行うため）。旧 writer の flush が
     /// 失敗したら切り替えず `Err`（旧 writer と未書き込みの行を残し、再試行できる）。総量の上限は新しいファイルの大きさから
     /// 数え直す。上限到達で止まった状態（`Failed`）からもここで再開し、失敗の記録は差し替えと同じ `Mutex` の下で解除される。
     ///
@@ -2127,9 +2189,34 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::FailedPrecondition);
             assert_eq!(
                 e.message(),
-                "cri log reopen requires O_TMPFILE support on the log filesystem"
+                "cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem"
             );
             assert_eq!(names(&t.0), ["0.log.1"]);
+            sink.append(StreamKind::Stdout, b"still")
+                .expect("old writer");
+            sink.flush().expect("flush");
+            assert_eq!(read(&rotated).lines().count(), 1);
+        }
+
+        /// CRI-2・SUP-7・#4924（D6）: 公開の `RENAME_NOREPLACE` が使えない FS では、元の名前にも退避名にも何も残さず、
+        /// `O_TMPFILE` 非対応と同じ文言で拒否する（公開した後に外せない道を作らない）。旧 writer は生きている。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn cri2_4924_reopen_without_rename_noreplace_publishes_nothing() {
+            let (t, path, rotated, sink) = rotated_sink("reopen-norename");
+            sink.faults
+                .no_rename_noreplace
+                .store(true, Ordering::SeqCst);
+            let e = sink
+                .reopen(in_secs(5), &allow)
+                .expect_err("no RENAME_NOREPLACE");
+            assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+            assert_eq!(
+                e.message(),
+                "cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem"
+            );
+            assert_eq!(names(&t.0), ["0.log.1"]);
+            assert!(!Path::new(path.as_str()).exists());
             sink.append(StreamKind::Stdout, b"still")
                 .expect("old writer");
             sink.flush().expect("flush");
@@ -2304,6 +2391,28 @@ mod tests {
                 calls.load(std::sync::atomic::Ordering::SeqCst),
                 VERIFY_ATTEMPTS
             );
+            assert_eq!(names(&t.0), ["0.log.1"]);
+            assert!(!Path::new(path.as_str()).exists());
+            sink.append(StreamKind::Stdout, b"still")
+                .expect("old writer");
+            sink.flush().expect("flush");
+            assert_eq!(read(&rotated).lines().count(), 1);
+        }
+
+        /// CRI-2・REPAIR-5・#4652（D7）: 確定の関門の待ちで照合が [`VERIFY_FRESH`] を超えたら確定せず、照合からやり直す。
+        /// 関門が毎回遅れれば [`VERIFY_ATTEMPTS`] 回で拒否し、公開したファイルを外して何も残さない。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn repair5_4652_slow_commit_gate_is_refused() {
+            let (t, path, rotated, sink) = rotated_sink("slow-gate");
+            let slow = |f: &mut dyn FnMut()| {
+                std::thread::sleep(VERIFY_FRESH + Duration::from_millis(30));
+                f();
+                true
+            };
+            let e = sink.reopen(in_secs(5), &slow).expect_err("stale at commit");
+            assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+            assert_eq!(e.message(), "cri log file cannot be opened");
             assert_eq!(names(&t.0), ["0.log.1"]);
             assert!(!Path::new(path.as_str()).exists());
             sink.append(StreamKind::Stdout, b"still")

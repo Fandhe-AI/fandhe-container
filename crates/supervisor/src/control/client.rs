@@ -153,8 +153,8 @@ impl ControlReopenLog {
     /// （新しいファイルは作られない）、CRI ログのパスが無い構成は `FailedPrecondition`: `the container has no CRI log path`、
     /// supervisor 不在・古い supervisor（kind 10 を知らず拒否）は `Unavailable`: `the supervisor control channel is
     /// unavailable`、開き直せない（親の検査・別の書き手など。既存の書き込み先は変わらない）は `FailedPrecondition`:
-    /// `the cri log file cannot be reopened`、ログの FS が `O_TMPFILE` に対応しない（#4924）は `FailedPrecondition`:
-    /// `cri log reopen requires O_TMPFILE support on the log filesystem`、それ以外の失敗は `Internal`: `the cri log reopen failed`、期限切れは
+    /// `the cri log file cannot be reopened`、ログの FS が `O_TMPFILE` か `RENAME_NOREPLACE` に対応しない（#4924）は `FailedPrecondition`:
+    /// `cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem`、それ以外の失敗は `Internal`: `the cri log reopen failed`、期限切れは
     /// `Timeout`、別 uid のソケットは `PermissionDenied`。
     ///
     /// `cancel` が立ったら（要求元の RPC が取り消された・期限切れで破棄された）、応答を待たずに接続を閉じて戻る。

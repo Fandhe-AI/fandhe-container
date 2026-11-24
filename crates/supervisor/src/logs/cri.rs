@@ -274,6 +274,8 @@ struct Faults {
     before_publish: Hook,
     /// 真なら `O_TMPFILE` の作成を `EOPNOTSUPP` で失敗させる（`O_TMPFILE` に対応しない FS の試験用）。
     no_tmpfile: std::sync::atomic::AtomicBool,
+    /// 確定の前の照合（[`CriFileSink::verify_and_lock`]）の各回で、照合の直後・内部ロックの取得の前に呼ぶ。
+    after_verify: Hook,
 }
 
 enum Inner {
@@ -640,6 +642,15 @@ fn not_permitted_error() -> TraitError {
 #[cfg(target_os = "linux")]
 const COMMIT_MARGIN: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// 照合の後、内部ロックの取得と旧 writer の flush に許す経過。超えたら照合からやり直す（[`CriFileSink::verify_and_lock`]）。
+/// 通常の flush（[`WRITE_BUFFER_BYTES`] 以下の書き出し）はこれより十分短く、超えるのは FS の停止やロックの長い待ちのとき。
+#[cfg(target_os = "linux")]
+const VERIFY_FRESH: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// [`VERIFY_FRESH`] を超えたときに照合をやり直す回数の上限。超えたら確定せずに拒否する（fail-closed）。
+#[cfg(target_os = "linux")]
+const VERIFY_ATTEMPTS: u32 = 3;
+
 /// 待ちうる処理に入る前の事前確認（期限と、呼び出し元がまだ稼働中の世代か）。何も確定しない。確定は
 /// [`CriFileSink::commit_switch`] の関門の中で改めて確認する。
 #[cfg(target_os = "linux")]
@@ -692,6 +703,13 @@ fn same_inode(a: &std::fs::File, b: &std::fs::File) -> bool {
 #[cfg(target_os = "linux")]
 fn report_reopen_flush_failure() {
     let line = "{\"component\":\"supervisor.logs\",\"operation\":\"cri_reopen\",\"result\":\"old_flush_failed\"}\n";
+    let _ = crate::stderr_sink::stderr().emit(line.as_bytes().to_vec());
+}
+
+/// 照合から確定までの間が [`VERIFY_ATTEMPTS`] 回とも [`VERIFY_FRESH`] を超え、確定を拒否したときの構造化 1 行（REPAIR-4）。
+#[cfg(target_os = "linux")]
+fn report_reopen_verify_unsettled() {
+    let line = "{\"component\":\"supervisor.logs\",\"operation\":\"cri_reopen\",\"result\":\"verify_unsettled\"}\n";
     let _ = crate::stderr_sink::stderr().emit(line.as_bytes().to_vec());
 }
 
@@ -820,12 +838,7 @@ impl CriFileSink {
             let Some((file, ..)) = slot.as_ref() else {
                 return Err(unopenable());
             };
-            self.verify_target(dir, name, file)?;
-            let Some(mut guard) = lock_until(&self.inner, deadline) else {
-                return Err(timeout_error());
-            };
-            // 内部ロックを外していた間の追記を書き出す（失敗なら切り替えない）。
-            self.flush_old(&mut guard)?;
+            let mut guard = self.verify_and_lock(dir, name, file, deadline)?;
             self.commit_switch(&mut guard, &mut slot, deadline, gate)
         })();
         // 確定していれば `slot` は空。残っていれば公開したまま確定しなかったので外す（内部ロックの外）。
@@ -864,10 +877,7 @@ impl CriFileSink {
         check_budget(deadline, gate)?;
         #[cfg(test)]
         self.run_hook(&self.faults.before_commit);
-        self.verify_target(dir, name, &file)?;
-        let Some(mut guard) = lock_until(&self.inner, deadline) else {
-            return Err(timeout_error());
-        };
+        let mut guard = self.verify_and_lock(dir, name, &file, deadline)?;
         // 内部ロックを外していた間に writer が替わっていれば（`Failed` への遷移）、同じ inode の扱いをしない。
         // `Failed` では旧 writer は drop 済み（flock も外れている）なので、別 inode と同じ手順で開き直す（開き直しは
         // 失敗状態の解除が目的のため、ここで断らない）。
@@ -878,9 +888,7 @@ impl CriFileSink {
             }
             return Err(unopenable());
         }
-        // 失敗は成功にせず、残りも変えない（E）。
-        self.flush_old(&mut guard)?;
-        // 同じ inode: writer も残りもそのまま（`slot` は空）。writer は排他 flock を持つ唯一の書き手で、ファイルの大きさは
+        // flush（失敗は成功にせず、残りも変えない。E）は `verify_and_lock` で済んでいる。同じ inode: writer も残りもそのまま（`slot` は空）。writer は排他 flock を持つ唯一の書き手で、ファイルの大きさは
         // 開いたときの大きさと書いた分の和に等しいため、数え直さない（内部ロックの下で `fstat` をしない。REPAIR-5）。
         self.commit_switch(&mut guard, &mut None, deadline, gate)?;
         drop(guard);
@@ -908,19 +916,52 @@ impl CriFileSink {
         let (len, id) = lock_and_size(&file)?;
         #[cfg(test)]
         self.run_hook(&self.faults.before_commit);
-        self.verify_target(dir, name, &file)?;
         // `slot` は `guard` より先に宣言し、確定しなかったときの候補の fd を内部ロックを外した後に閉じる。
         let mut slot = Some((file, len, id));
-        let Some(mut guard) = lock_until(&self.inner, deadline) else {
-            return Err(timeout_error());
+        let Some((file, ..)) = slot.as_ref() else {
+            return Err(unopenable());
         };
+        let mut guard = self.verify_and_lock(dir, name, file, deadline)?;
         // 内部ロックを外していた間に writer が `file` へ替わることは無い（開き直しは直列化されている）が、取り直した後にも
         // 確かめ、同じなら切り替えない。
         if writes_to(&guard, id) {
             return Err(unopenable());
         }
-        self.flush_old(&mut guard)?;
         self.commit_switch(&mut guard, &mut slot, deadline, gate)
+    }
+
+    /// 確定の前の照合（[`Self::verify_target`]）・内部ロックの取得・旧 writer の flush を行い、内部ロックを持ったまま返す
+    /// （呼び出し側はそのまま [`Self::commit_switch`] へ進む。CRI-2・REPAIR-5・#4652）。
+    ///
+    /// 照合は内部ロックの外で行う（FS が止まっても捕捉を止めない）ため、照合の後のロックの待ちと flush の間に名前や親を
+    /// 移されうる。その経過が [`VERIFY_FRESH`] を超えたら、ロックを外して照合からやり直す（やり直しの flush は前回の後の
+    /// 追記だけで短い）。[`VERIFY_ATTEMPTS`] 回とも超えたら確定せず `FailedPrecondition` で拒否し、構造化 1 行を出す。
+    /// flush の失敗は `Err`（切り替えない）。照合から確定までの窓は、最後の回の経過（[`VERIFY_FRESH`] 以下）と確定点の
+    /// 関門に縮む。
+    #[cfg(target_os = "linux")]
+    fn verify_and_lock(
+        &self,
+        dir: &std::fs::File,
+        name: &std::ffi::OsStr,
+        file: &std::fs::File,
+        deadline: Instant,
+    ) -> Result<std::sync::MutexGuard<'_, Inner>, TraitError> {
+        for _ in 0..VERIFY_ATTEMPTS {
+            self.verify_target(dir, name, file)?;
+            let verified = Instant::now();
+            #[cfg(test)]
+            self.run_hook(&self.faults.after_verify);
+            let Some(mut guard) = lock_until(&self.inner, deadline) else {
+                return Err(timeout_error());
+            };
+            // 内部ロックを外していた間の追記を書き出す（失敗なら切り替えない）。
+            self.flush_old(&mut guard)?;
+            if verified.elapsed() <= VERIFY_FRESH {
+                return Ok(guard);
+            }
+        }
+        report_reopen_verify_unsettled();
+        Err(unopenable())
     }
 
     /// 確定の前の照合（内部ロックの外で行う。FS が止まっても捕捉の書き込みを止めない。REPAIR-5・#4652）。
@@ -930,8 +971,8 @@ impl CriFileSink {
     ///   ため確定しない
     /// - 名前: 親の fd の直下の `name` が今も `file` と同じ inode を指すこと（[`name_still_points_to`]）
     ///
-    /// 既知の制約: 照合から確定（内部ロックの取得の待ちを含む）までの間に名前や親を移されると分かれうる。Linux には
-    /// ディレクトリのエントリを固定する手段が無く閉じられない。
+    /// 既知の制約: 照合から確定（内部ロックの取得の待ちと flush を含む。[`Self::verify_and_lock`] が [`VERIFY_FRESH`] 以下に
+    /// 抑える）までの間に名前や親を移されると分かれうる。Linux にはディレクトリのエントリを固定する手段が無く閉じられない。
     #[cfg(target_os = "linux")]
     fn verify_target(
         &self,
@@ -2166,6 +2207,86 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::FailedPrecondition);
             assert_eq!(e.message(), "cri log file cannot be opened");
             assert_eq!(names(&t.0), ["0.log.1", "moved"]);
+            assert!(!Path::new(path.as_str()).exists());
+            sink.append(StreamKind::Stdout, b"still")
+                .expect("old writer");
+            sink.flush().expect("flush");
+            assert_eq!(read(&rotated).lines().count(), 1);
+        }
+
+        /// 試験用: `after_verify` の呼ばれた回数を数え、`slow(n)` が真の回だけ [`VERIFY_FRESH`] より長く止まり、最初の回だけ
+        /// 対象を `move_to` へ移すフックを付ける。
+        #[cfg(target_os = "linux")]
+        fn slow_after_verify(
+            sink: &CriFileSink,
+            slow: fn(u32) -> bool,
+            move_to: Option<PathBuf>,
+        ) -> std::sync::Arc<std::sync::atomic::AtomicU32> {
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let c = calls.clone();
+            *sink.faults.after_verify.lock().expect("lock") = Some(Box::new(move |p| {
+                let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0
+                    && let Some(to) = move_to.as_ref()
+                {
+                    std::fs::rename(p, to).expect("move");
+                }
+                if slow(n) {
+                    std::thread::sleep(VERIFY_FRESH + Duration::from_millis(30));
+                }
+            }));
+            calls
+        }
+
+        /// CRI-2・REPAIR-5・#4652: 照合の後のロックの待ち・flush が [`VERIFY_FRESH`] を超えた間に名前を移されたら、
+        /// 照合し直して確定しない（照合の前の名前のまま確定しない）。旧 writer は生きている。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn repair5_4652_slow_flush_after_verify_reverifies_moved_name() {
+            let (t, path, rotated, sink) = rotated_sink("reverify-moved");
+            let m = t.0.join("moved");
+            let calls = slow_after_verify(&sink, |n| n == 0, Some(m));
+            let e = sink.reopen(in_secs(5), &allow).expect_err("moved");
+            assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+            assert_eq!(e.message(), "cri log file cannot be opened");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(names(&t.0), ["0.log.1", "moved"]);
+            assert!(!Path::new(path.as_str()).exists());
+            sink.append(StreamKind::Stdout, b"still")
+                .expect("old writer");
+            sink.flush().expect("flush");
+            assert_eq!(read(&rotated).lines().count(), 1);
+        }
+
+        /// CRI-2・REPAIR-5・#4652: 1 回だけ遅れたなら、照合し直した 2 回目で確定し、新しい writer が元のパスへ書く。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn repair5_4652_slow_once_after_verify_commits_on_retry() {
+            let (_t, path, rotated, sink) = rotated_sink("reverify-once");
+            let calls = slow_after_verify(&sink, |n| n == 0, None);
+            sink.reopen(in_secs(5), &allow).expect("reopen");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            sink.append(StreamKind::Stdout, b"new").expect("append");
+            sink.flush().expect("flush");
+            assert_eq!(read(Path::new(path.as_str())).lines().count(), 1);
+            assert_eq!(read(&rotated).lines().count(), 0);
+        }
+
+        /// CRI-2・REPAIR-5・#4652: [`VERIFY_ATTEMPTS`] 回とも遅れたら確定せず拒否し（fail-closed）、公開したファイルを外す。
+        /// 旧 writer は生きている。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn repair5_4652_unsettled_verify_is_refused() {
+            let (t, path, rotated, sink) = rotated_sink("reverify-unsettled");
+            let calls = slow_after_verify(&sink, |_| true, None);
+            let e = sink.reopen(in_secs(5), &allow).expect_err("unsettled");
+            assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+            assert_eq!(e.message(), "cri log file cannot be opened");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                VERIFY_ATTEMPTS
+            );
+            assert_eq!(names(&t.0), ["0.log.1"]);
             assert!(!Path::new(path.as_str()).exists());
             sink.append(StreamKind::Stdout, b"still")
                 .expect("old writer");

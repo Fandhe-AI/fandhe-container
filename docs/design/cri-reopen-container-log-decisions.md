@@ -2,8 +2,8 @@
 
 CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFileSink::reopen`）を実装する PR [#4908](https://github.com/Fandhe-AI/fandhe-container/pull/4908)（#4652）のレビューで、「逆向き」（従うと別の欠陥を作る）・「設計の分かれ道」・「当たらない」と判断した点と、その理由を記録する（CRI-2・SUP-7・REPAIR-3・REPAIR-4・REPAIR-5・SEC-1・TASK-59・TASK-164・MS-4・MS-9）。経緯は [#4913](https://github.com/Fandhe-AI/fandhe-container/issues/4913) にある。
 
-- 本書の時点で #4908 は未マージ。関数名・試験名は #4908 の head（e4e64514）のもの
-- 本書は新しい判断を足さない。#4908 の各スレッドの返信と、利用者の判断（2026-11-21・2026-11-22・2026-11-24）を写したもの
+- 本書の時点で #4908 は未マージ。関数名・試験名は #4908 の head（e4e64514）のもの。ただし D2〜D7 は、#4908 から分けた [#4945](https://github.com/Fandhe-AI/fandhe-container/pull/4945)（1/3）の head に合わせる
+- D1〜D6 は新しい判断を足さない。#4908 の各スレッドの返信と、利用者の判断（2026-11-21・2026-11-22・2026-11-24）を写したもの。D7 は #4945 のレビューで決めた
 
 ## cri-api の契約
 
@@ -60,17 +60,25 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 - 固定する試験: `cri2_4924_tmpfile_unsupported_maps_to_dedicated_reason`（理由コードと応答の文言）、`cri2_4924_reopen_without_tmpfile_creates_nothing`（拒否のコードと文言・元の名前にも退避名にも何も無い・旧 writer が生きている）
 - 判断: 利用者の判断（2026-11-24。[#4924](https://github.com/Fandhe-AI/fandhe-container/issues/4924)、11-22 の最終巡の `cri.rs:1148` の P1）
 
+### D7. 照合の後のロックの待ちと flush が長ければ、照合からやり直す
+
+- 現行: 3 経路（`publish_tmpfile`・`switch_existing`・`switch_to_other`）は `verify_and_lock` で、照合（`verify_target`。内部ロックの外）→ 内部ロックの取得 → 旧 writer の flush の順に進み、照合からの経過が `VERIFY_FRESH`（20 ms）以下なら内部ロックを持ったまま確定点へ進む。超えたらロックを外して照合からやり直す。`VERIFY_ATTEMPTS`（3 回）とも超えたら確定せず `FailedPrecondition` で拒否し、構造化 1 行 `{"operation":"cri_reopen","result":"verify_unsettled"}` を出す。公開した新しいファイルは D2 の手順で外す
+- 理由: 照合をロックの中へ移すと、FS が止まったときに捕捉の書き込みも止まる（REPAIR-5）。照合はロックの外のまま、照合から確定までに入る待ちうる処理の長さに上限を置く。やり直しの flush は前回の flush の後の追記だけで短く、通常のログの量では 2 回目で収まる
+- 残る制約: 照合から確定までの窓は、最後の回の経過（20 ms 以下）と確定点の関門の分だけ残る（Linux の API で閉じる手段が無いもの）。FS が 20 ms を超えて止まり続けると、回転は拒否されて旧 writer に書き続ける（総量の上限で止まりうる）。20 ms・3 回は実測で決めた値ではない
+- 固定する試験: `repair5_4652_slow_flush_after_verify_reverifies_moved_name`（遅れた間に名前を移されたら確定しない）、`repair5_4652_slow_once_after_verify_commits_on_retry`（1 回の遅れはやり直しで確定する）、`repair5_4652_unsettled_verify_is_refused`（3 回とも遅れたら拒否し、何も残さない）
+- 判断: 窓口の判断（2026-11-24。#4945 の codex の P1 に対し、flush の後に照合し直し、上限を超えたら確定を拒む案 a）
+
 ## 当たらないと判断した指摘
 
 head では成り立たない、または閉じられない窓を指す指摘。
 
 | 指摘 | 理由 |
 | ---- | ---- |
-| [r4650651608](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651608)（成功時に元のパスが新しい writer を指すことを保証する） | 返信の理由: 3 経路とも確定の前に `verify_target`（`name_still_points_to`）で親と名前を照合する。最後の照合の後に残る競合は下の「閉じられない窓と残る制約」、照合の後のロック取得と flush の区間は下の注と「未決」 |
+| [r4650651608](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650651608)（成功時に元のパスが新しい writer を指すことを保証する） | 返信の理由: 3 経路とも確定の前に `verify_target`（`name_still_points_to`）で親と名前を照合する。最後の照合の後に残る競合は下の「閉じられない窓と残る制約」、照合の後のロック取得と flush の区間は下の D7 |
 | [r4650772630](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650772630)（最後のディレクトリの所有者） | 所有者（root か自分）・g/o 書き込み不可・ディレクトリであることを要求する |
 | [r4650819779](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650819779)（起動時に開けたパスを開き直しで拒否する） | 例示の `/var/log`（`root:syslog 0775`）は `ancestor_ok` が通す。symlink の祖先は D5 で最初の open と揃えた |
 
-注: e4e64514 の `publish_tmpfile`・`prepare_and_commit_new`・`switch_existing`・`switch_to_other` は、`verify_target` の後に内部ロックの取得と旧 writer の flush を行い（同じ inode の経路では続けて `metadata`）、flush の後に照合し直さず `commit_switch` へ進む。照合から確定までの窓には、この待ちうる処理が入る（`verify_target` の doc は「内部ロックの取得の待ちを含む」と書く）。11-22 の最終巡の `cri.rs:898` の P1 はこの順序を指摘したもので、#4908 では判断が出ていない
+注: 照合の後のロックの取得と旧 writer の flush（11-22 の最終巡の `cri.rs:898` の P1）は、#4908 では判断が出ず、#4945 で D7 として決めた
 
 ## 閉じられない窓と残る制約
 
@@ -93,4 +101,4 @@ head では成り立たない、または閉じられない窓を指す指摘。
 ## 未決
 
 - [#4924](https://github.com/Fandhe-AI/fandhe-container/issues/4924): 決定済み（2026-11-24。D6）
-- 照合から確定までに入る内部ロックの取得と旧 writer の flush（「当たらないと判断した指摘」の注）: 照合を flush の後へ移せば短くできる区間で、Linux の API の制約ではない。ただし `verify_target` は FS が止まっても捕捉の書き込みを止めないよう、捕捉と共有する内部ロックの外でパスを辿っている。順序だけを変えてロックを持ったまま照合すると、FS の停止が捕捉にも波及する（REPAIR-5）。11-22 の最終巡の `cri.rs:898` の P1 が指摘した。#4908 では判断が出ていない
+- 照合から確定までに入る内部ロックの取得と旧 writer の flush: 決定済み（2026-11-24。D7）

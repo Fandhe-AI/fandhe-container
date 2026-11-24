@@ -100,6 +100,7 @@ head では成り立たない、または閉じられない窓を指す指摘。
 - 退避名の open か `metadata` が失敗して照合できないと、退避したものを元の名前へ戻す。それが今回作ったファイルなら、`RENAME_NOREPLACE` が使える FS でも、エラーを返した後に新しいログが元の名前に残る（cri-api の「エラー後に新しいログを作らない」からの縮退）。最初の照合で照合できなかったときも同じく残る。どちらも `cri_reopen_discard`（`restored_unverified`・`left_unverified`）で通知する（a314ff6f への codex の P1。2026-11-25）
 - supervisor が退避と戻しの間で落ちると、kubelet が戻したログが退避名のまま残りうる（データは消えないが kubelet から見えない）
 - 退避するのは元の名前が今回作ったものと一致したときだけで、照合から退避までに別の inode へ入れ替わった場合に限り、退避してから元の名前へ戻すまで（退避名を開いて inode を照合し、別の `renameat2` で戻す間）、元の名前が無い。スケジューリングや FS の待ちで延び、上限は無い。戻せなければ退避名のまま残りうる（`stash_not_restored`。残存は現地で確かめる）
+- 旧 writer の flush は内部ロックの下で行う（D7）。旧ログの FS が止まると、その間は捕捉（Tee の主出力 `@container-logs` を含む）も止まり、開き直しの枠も埋まったまま（呼び出し元が期限で戻った後の次の開き直しは `Busy`）。flush をロックの外（差し替えの後）へ出すと、flush の失敗を切り替えの前に拒否できない（旧 writer と未書き込みの行を残して再試行できる約束。`cri2_4652_old_writer_flush_failure_does_not_switch_and_keeps_bytes`）。失敗した分を失うか、新しいファイルへ切り替えたのにエラーを返すことになり、cri-api の「エラー後に新しいログを作らない」に反する。応答の後に flush を回すと、kubelet が応答を受けて回転済みのファイルを圧縮・削除する前に書き終わる保証も無くなる。通常の append・flush も同じロックの下で同じ writer に書くため、旧 FS が止まれば開き直しが無くても捕捉は止まる（main からある問題。[#4946](https://github.com/Fandhe-AI/fandhe-container/issues/4946) で追う。fb4f3eb9 への codex の P1・窓口の判断 2026-11-25）
 
 ## 未決
 

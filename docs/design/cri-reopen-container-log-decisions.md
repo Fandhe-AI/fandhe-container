@@ -20,12 +20,14 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 ### D2. 失敗時の後始末は、照合してから退避名へ移し、退避名で照合し直す
 
-- 現行: `discard_created` はまず元の名前を開いて inode を照合し、今回作ったものでなければ（別の inode・元の名前が無い）何もしない。一致したときだけ、元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<連番>` へ移し、退避名の inode を照合し直す。自分が作ったものなら消し、違えば元の名前へ戻す。最初の照合のための open・退避・削除・復元のどれかが失敗したときだけ、構造化ログ `cri_reopen_discard` を 1 行出す（退避名を開けない、または開けても `metadata` が失敗して inode を照合できないことはログの対象でなく、そのときは復元を試みる。`same_inode` は照合できなければ「一致しない」と同じ扱い）。`result` は失敗した操作だけを示し、残ったファイルが誰のものかは inode を照合できた場合に限って確定する
+- 現行: `discard_created` はまず元の名前を開いて inode を照合し、今回作ったものでなければ（別の inode・元の名前が無い）何もしない。一致したときだけ、元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<連番>` へ移し、退避名の inode を照合し直す。自分が作ったものなら消し、違えば元の名前へ戻す。最初の照合のための open・退避・削除・復元のどれかが失敗したとき、または inode を照合できないまま残した・戻したときに、構造化ログ `cri_reopen_discard` を 1 行出す（`inode_match` は照合の可否を一致・不一致と区別して返す）。`result` は失敗した操作か照合できなかったことだけを示し、残ったファイルが誰のものかは inode を照合できた場合に限って確定する
   - `left_in_place`: 最初の照合のための元の名前の open が `ENOENT` 以外で失敗した、または一致した後の退避（`renameat2`）が `ENOENT` 以外で失敗した（I/O エラーなど。`RENAME_NOREPLACE` を持たない FS は D6 で公開の前に拒否するため、ここには来ない）。元の名前のファイルはそのまま残る。open の失敗では照合できていないため、今回作ったものとは限らない
+  - `left_unverified`: 最初の照合で元の名前は開けたが、どちらかの fd の `metadata` が失敗して inode を照合できなかった。他者のログかもしれないため退避も削除もせず、元の名前のファイルはそのまま残る（今回作ったものなら新しいログが残る）
   - `stash_not_removed`: 退避名の inode が今回作ったものと一致し、その削除（`unlinkat`）に失敗した
   - `stash_not_restored`: 退避名の inode が一致しない、または照合できない（退避名を開けない・どちらかの fd の `metadata` が失敗した）ため元の名前へ戻そうとし、その `renameat2` に失敗した。照合できなかった場合、退避したものが今回作ったものかは判別できない
+  - `restored_unverified`: 退避名で inode を照合できず（退避名を開けない・`metadata` の失敗）、元の名前へ戻せた。戻したものが今回作ったファイルなら、RPC はエラーを返すのに新しいログが元の名前に残る（下の「現行の方式で残る制約」）
   - `stash_not_removed`・`stash_not_restored` が示すのは操作の失敗だけで、失敗の後に退避名を確かめ直さない。別の処理が先に退避名を消した（`ENOENT`）場合も同じ値が出るため、退避名にファイルが残っているかは現地で確かめる
-  - ログを出さない: 元の名前が今回作ったものでない（別の inode・`ENOENT`）場合、退避時に元の名前が無い（`ENOENT`）場合、退避名で一致しない、または照合できなかった（退避名を開けない・`metadata` の失敗）ものを元の名前へ戻せた場合。照合できず戻したものが今回作ったファイルだったときは、RPC はエラーを返すのに新しいログが元の名前に残り、ログも出ない（下の「現行の方式で残る制約」）
+  - ログを出さない: 元の名前が今回作ったものでない（別の inode・`ENOENT`）場合、退避時に元の名前が無い（`ENOENT`）場合、退避名で一致しない（照合できたうえで別の inode）ものを元の名前へ戻せた場合
 - 理由: 名前で照合してから `unlinkat` すると、照合と削除の間に kubelet が戻した回転済みのログを消しうる。Linux の `unlinkat(2)` には inode 条件が無い（下の「Linux の API で閉じる手段が無いもの」）。退避なら、戻されたログを消さずに残せる
 - 固定する試験: `cri2_4652_discard_keeps_log_restored_by_kubelet_before_cleanup`
 - 判断: 逆向き（[r4652591003](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591003)、11-22 の最終巡の `cri.rs:495` の P1）
@@ -65,7 +67,7 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 - 現行: 3 経路（`publish_tmpfile`・`switch_existing`・`switch_to_other`）は `verify_and_lock` で、照合（`verify_target`。内部ロックの外）→ 内部ロックの取得 → 期限と世代の確認 → 旧 writer の flush の順に進み、内部ロックを持ったまま確定点（`commit_switch`）へ進む。確定点の関門の中で照合からの経過（照合を始める前の時刻から測り、照合の中の open・fstat の待ちも含める）を見て、`VERIFY_FRESH`（20 ms）以下なら確定し、超えていれば（ロックの待ち・flush・関門の待ちを含む）確定せずにロックを外して照合からやり直す（`until_settled`）。`VERIFY_ATTEMPTS`（3 回）とも超えたら確定せず `FailedPrecondition` で拒否し、構造化 1 行 `{"operation":"cri_reopen","result":"verify_unsettled"}` を出す。公開した新しいファイルは D2 の手順で外す
 - 理由: 照合をロックの中へ移すと、FS が止まったときに捕捉の書き込みも止まる（REPAIR-5）。照合はロックの外のまま、照合から確定までに入る待ちうる処理の長さに上限を置く。やり直しの flush は前回の flush の後の追記だけで短く、通常のログの量では 2 回目で収まる
 - 残る制約: 照合から確定までの窓は、最後の回の経過（20 ms 以下。確定点の関門の中で確かめる）だけ残る（Linux の API で閉じる手段が無いもの）。FS が 20 ms を超えて止まり続けると、回転は拒否されて旧 writer に書き続ける（総量の上限で止まりうる）。20 ms・3 回は実測で決めた値ではない
-- 期限: 世代の確認（関門）はスロットのロックを待ちうるため、関門から戻った後にも期限を確かめ、切れていれば flush を始めない
+- 期限: 世代の確認（関門）はスロットのロックを待ちうるため、関門から戻った後にも期限を確かめ、切れていれば flush を始めない。照合を始める前（各回の `verify_and_lock` の先頭）にも期限と世代を確かめ、前の手順（公開・ファイルのロック・前の回）の待ちで尽きていれば照合の I/O を始めない（a314ff6f への codex の P1。2026-11-25）
 - 固定する試験: `repair5_4652_slow_flush_after_verify_reverifies_moved_name`（遅れた間に名前を移されたら確定しない）、`repair5_4652_slow_once_after_verify_commits_on_retry`（1 回の遅れはやり直しで確定する）、`repair5_4652_unsettled_verify_is_refused`（3 回とも遅れたら拒否し、何も残さない）、`repair5_4652_slow_commit_gate_is_refused`（確定点の関門の待ちで古くなった照合では確定せず、毎回遅れれば拒否して何も残さない）
 - 判断: 窓口の判断（2026-11-24。#4945 の codex の P1 に対し、flush の後に照合し直し、上限を超えたら確定を拒む案 a）。確定点の関門での鮮度の確認と関門の後の期限の確認は、cf3b3dcb への codex の P1（2026-11-25）で足した。照合の開始から測ることは、89715981 への codex の P1（2026-11-25）で足した
 
@@ -95,7 +97,7 @@ head では成り立たない、または閉じられない窓を指す指摘。
 
 - 確定点の後の取り消し: 確定の後に要求元が切断しても、切り替えは戻さない（[r4650643952](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643952)）
 - 公開の後の後始末の退避が I/O エラーなどで失敗すると、元の名前のファイルが残る（`left_in_place`）。今回作ったファイルなら cri-api の「エラー後に新しいログを作らない」からの縮退。`O_TMPFILE`・`RENAME_NOREPLACE` を持たない FS は D6 で公開の前に拒否する（`RENAME_NOREPLACE` の対応は実在するファイルを移さないと確かめられないため、公開そのものを退避名からの `RENAME_NOREPLACE` で行って確かめる）
-- 退避名の open か `metadata` が失敗して照合できないと、退避したものを元の名前へ戻す。それが今回作ったファイルなら、`RENAME_NOREPLACE` が使える FS でも、エラーを返した後に新しいログが元の名前に残り、`cri_reopen_discard` も出ない（cri-api の「エラー後に新しいログを作らない」からの縮退）
+- 退避名の open か `metadata` が失敗して照合できないと、退避したものを元の名前へ戻す。それが今回作ったファイルなら、`RENAME_NOREPLACE` が使える FS でも、エラーを返した後に新しいログが元の名前に残る（cri-api の「エラー後に新しいログを作らない」からの縮退）。最初の照合で照合できなかったときも同じく残る。どちらも `cri_reopen_discard`（`restored_unverified`・`left_unverified`）で通知する（a314ff6f への codex の P1。2026-11-25）
 - supervisor が退避と戻しの間で落ちると、kubelet が戻したログが退避名のまま残りうる（データは消えないが kubelet から見えない）
 - 退避するのは元の名前が今回作ったものと一致したときだけで、照合から退避までに別の inode へ入れ替わった場合に限り、退避してから元の名前へ戻すまで（退避名を開いて inode を照合し、別の `renameat2` で戻す間）、元の名前が無い。スケジューリングや FS の待ちで延び、上限は無い。戻せなければ退避名のまま残りうる（`stash_not_restored`。残存は現地で確かめる）
 

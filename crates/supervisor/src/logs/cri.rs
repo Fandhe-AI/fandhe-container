@@ -518,14 +518,23 @@ fn name_still_points_to(
 /// 指しているときだけ `RENAME_NOREPLACE` で一意の退避名（[`discard_stash_name`]。kubelet の回転済みファイルの glob
 /// `<name>.*` に当たらない `.` 始まり）へ移し、退避名の inode が `file` と同じときだけ消す。前の照合から退避までの間に
 /// 差し替えられて違う・確かめられないときは `RENAME_NOREPLACE` で元の名前へ戻す（その窓に限り、元の名前は一瞬無い）。
+/// inode を確かめられない（`open` か `fstat` の失敗）ときは、消さずに残すか元の名前へ戻し、構造化 1 行
+/// （`left_unverified`・`restored_unverified`）を出す（今回作ったファイルが元の名前に残りうることを通知する。REPAIR-4）。
 /// 退避できない（I/O エラーなど。`RENAME_NOREPLACE` を持たない FS は公開の前に拒否される）・戻せないときは、消さずに残して構造化 1 行を出す（データを失う方へ
 /// 倒さない。戻せなかったログは退避名のまま残る）。
 #[cfg(target_os = "linux")]
 fn discard_created(dir: &std::fs::File, name: &std::ffi::OsStr, file: &std::fs::File) {
     use std::os::fd::AsFd as _;
     match crate::sys::open_path_at(dir.as_fd(), name) {
-        Ok(at) if same_inode(&at, file) => {}
-        Ok(_) => return,
+        Ok(at) => match inode_match(&at, file) {
+            Some(true) => {}
+            Some(false) => return,
+            // 開けたが inode を確かめられない: 今回作ったファイルかもしれないが、他者のログかもしれないので消さない。
+            None => {
+                report_reopen_discard("left_unverified");
+                return;
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(_) => {
             report_reopen_discard("left_in_place");
@@ -541,17 +550,20 @@ fn discard_created(dir: &std::fs::File, name: &std::ffi::OsStr, file: &std::fs::
             return;
         }
     }
-    match crate::sys::open_path_at(dir.as_fd(), &stash) {
-        Ok(at) if same_inode(&at, file) => {
-            if crate::sys::unlink_at(dir.as_fd(), &stash).is_err() {
-                report_reopen_discard("stash_not_removed");
-            }
+    let matched = crate::sys::open_path_at(dir.as_fd(), &stash)
+        .ok()
+        .and_then(|at| inode_match(&at, file));
+    if matched == Some(true) {
+        if crate::sys::unlink_at(dir.as_fd(), &stash).is_err() {
+            report_reopen_discard("stash_not_removed");
         }
-        _ => {
-            if crate::sys::rename_noreplace_at(dir.as_fd(), &stash, name).is_err() {
-                report_reopen_discard("stash_not_restored");
-            }
-        }
+        return;
+    }
+    if crate::sys::rename_noreplace_at(dir.as_fd(), &stash, name).is_err() {
+        report_reopen_discard("stash_not_restored");
+    } else if matched.is_none() {
+        // 確かめられないまま戻した: 今回作ったファイルが元の名前に残っているかもしれない（REPAIR-4）。
+        report_reopen_discard("restored_unverified");
     }
 }
 
@@ -723,14 +735,19 @@ fn lock_and_size(file: &std::fs::File) -> Result<(u64, FileId), TraitError> {
     Ok((meta.len(), (meta.dev(), meta.ino())))
 }
 
+/// 2 つの fd が同じ inode か。`fstat` が失敗したら `None`（一致とも不一致とも扱わない。[`discard_created`] が区別する）。
+#[cfg(target_os = "linux")]
+fn inode_match(a: &std::fs::File, b: &std::fs::File) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (a, b) = (a.metadata().ok()?, b.metadata().ok()?);
+    Some(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
 /// 2 つのファイルが同じ inode か（`reopen` が rename されていないパスの再 open と、作ったファイルの同一性を見分ける）。
+/// 確かめられなければ偽（照合を通さない側）。
 #[cfg(target_os = "linux")]
 fn same_inode(a: &std::fs::File, b: &std::fs::File) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    match (a.metadata(), b.metadata()) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
+    inode_match(a, b) == Some(true)
 }
 
 /// `reopen` で旧 writer の flush が失敗したことの構造化 1 行を出す（黙って消さない。REPAIR-4。パスは含めない）。
@@ -1025,6 +1042,9 @@ impl CriFileSink {
         deadline: Instant,
         gate: ReopenGate<'_>,
     ) -> Result<(std::sync::MutexGuard<'_, Inner>, Instant), TraitError> {
+        // 前の手順（公開・ファイルのロック・やり直しの前の確定点）の待ちで期限・世代が尽きていれば、照合の I/O を始めない
+        // （REPAIR-5）。
+        check_budget(deadline, gate)?;
         // 鮮度は照合を始める前から測る（照合の中の open・fstat が止まった分も [`VERIFY_FRESH`] に含める。D7）。
         let verified = Instant::now();
         self.verify_target(dir, name, file, single_link)?;
@@ -2619,21 +2639,16 @@ mod tests {
         fn cri2_4652_cleanup_does_not_remove_someone_elses_file() {
             let (t, path, rotated, sink) = rotated_sink("reopen-foreign");
             let target = PathBuf::from(path.as_str());
-            let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let r = running.clone();
             *sink.faults.before_commit.lock().expect("lock") = Some(Box::new(move |p| {
                 assert_eq!(p, target);
-                r.store(false, Ordering::SeqCst);
                 // 作った名前を退避し（inode 番号の再利用を避けるため消さない）、別の inode の他者のファイルへ差し替える。
                 std::fs::rename(p, p.with_extension("ours")).expect("move ours");
                 std::fs::write(p, b"theirs").expect("theirs");
             }));
+            // 関門は常に通す（拒否するのは確定の直前の名前の照合だけ）。
             let gate = |f: &mut dyn FnMut()| {
-                let ok = running.load(Ordering::SeqCst);
-                if ok {
-                    f();
-                }
-                ok
+                f();
+                true
             };
             let e = sink.reopen(in_secs(5), &gate).expect_err("refused");
             assert_eq!(e.code(), ErrorCode::FailedPrecondition);

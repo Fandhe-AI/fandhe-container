@@ -266,16 +266,14 @@ struct Faults {
     write: std::sync::atomic::AtomicBool,
     /// 真なら同じ inode の開き直しの flush を失敗させる。
     flush: std::sync::atomic::AtomicBool,
-    /// 開けなかった後・新しいファイルを作る直前（`O_TMPFILE` か `O_EXCL`）に呼ぶ（引数は対象のパス）。
+    /// 開けなかった後・新しいファイルを `O_TMPFILE` で作る直前に呼ぶ（引数は対象のパス）。
     before_create: Hook,
-    /// ファイルを作った直後（ロックの前）に呼ぶ。
-    after_create: Hook,
     /// 確定の前の照合（親と名前）の直前に呼ぶ（待ちうる処理の後。内部ロックは持たない）。
     before_commit: Hook,
     /// `O_TMPFILE` の経路で、名前を付ける直前（ロック・旧 writer の flush の後。内部ロックは持たない）に呼ぶ。
     before_publish: Hook,
-    /// 真なら `O_TMPFILE` を使わず `O_EXCL` の経路で作る（`O_TMPFILE` に対応しない FS の経路の試験用）。
-    force_excl: std::sync::atomic::AtomicBool,
+    /// 真なら `O_TMPFILE` の作成を `EOPNOTSUPP` で失敗させる（`O_TMPFILE` に対応しない FS の試験用）。
+    no_tmpfile: std::sync::atomic::AtomicBool,
 }
 
 enum Inner {
@@ -531,8 +529,8 @@ fn report_reopen_discard(result: &'static str) {
     let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
 }
 
-/// `O_TMPFILE` に対応しない（FS が `EOPNOTSUPP`、3.11 より前のカーネルが `EISDIR` を返す）とき真。そのときだけ `O_EXCL` の
-/// 経路へ戻る（ほかの失敗は戻らずに拒否する）。
+/// `O_TMPFILE` に対応しない（FS が `EOPNOTSUPP`、3.11 より前のカーネルが `EISDIR` を返す）とき真。そのときは何も作らずに
+/// `FailedPrecondition` で拒否する（[`tmpfile_unsupported_error`]。#4924）。
 #[cfg(target_os = "linux")]
 fn tmpfile_unsupported(e: &std::io::Error) -> bool {
     matches!(
@@ -544,6 +542,17 @@ fn tmpfile_unsupported(e: &std::io::Error) -> bool {
 /// include/uapi/asm-generic/errno-base.h の `EISDIR`（x86_64・aarch64 で共通）。
 #[cfg(target_os = "linux")]
 const EISDIR: i32 = 21;
+
+/// `O_TMPFILE` に対応しない FS での開き直しの拒否（CRI-2・SUP-7・#4924）。作ってから外す経路（`O_EXCL`）は、
+/// `RENAME_NOREPLACE` も持たない FS（NFS など）で失敗時に作ったファイルを元の名前に残し、cri-api の「エラーを返したら
+/// 新しいログファイルを作ってはならない」に反するため持たない。その FS では回転が常に失敗し、総量の上限で記録が止まる。
+#[cfg(target_os = "linux")]
+fn tmpfile_unsupported_error() -> TraitError {
+    TraitError::new(
+        ErrorCode::FailedPrecondition,
+        "cri log reopen requires O_TMPFILE support on the log filesystem",
+    )
+}
 
 /// 今の writer が `file` と同じ inode へ書いているか（`Failed` なら偽）。
 #[cfg(target_os = "linux")]
@@ -772,57 +781,6 @@ impl CriFileSink {
             discard_created(dir, name, file);
         }
         result.map(Some)
-    }
-
-    /// 新規に作ったファイル（`dir` の直下の `name` を `O_EXCL` で作った fd）への開き直し（`O_TMPFILE` に対応しない FS の経路）。待ちうる処理（ロック・メタデータ・
-    /// 旧 writer の flush）を確定の前にすべて済ませ、確定は [`Self::commit_switch`] の関門だけで行う。どこで失敗しても
-    /// （期限・世代・ロック・flush・名前の照合）、作ったファイルを元の名前から外す（[`discard_created`]。cri-api の
-    /// `ReopenContainerLog` は「エラーを返したら新しいログファイルを作ってはならない」と定める）。
-    #[cfg(target_os = "linux")]
-    fn publish_new(
-        &self,
-        dir: &std::fs::File,
-        name: &std::ffi::OsStr,
-        file: std::fs::File,
-        deadline: Instant,
-        gate: ReopenGate<'_>,
-    ) -> Result<RetiredWriter, TraitError> {
-        let mut slot = Some(file);
-        let result = self.prepare_and_commit_new(dir, name, &mut slot, deadline, gate);
-        // 確定していれば `slot` は空。残っていれば作ったまま公開された状態なので外す。
-        if result.is_err()
-            && let Some(file) = slot.as_ref()
-        {
-            discard_created(dir, name, file);
-        }
-        result
-    }
-
-    #[cfg(target_os = "linux")]
-    fn prepare_and_commit_new(
-        &self,
-        dir: &std::fs::File,
-        name: &std::ffi::OsStr,
-        slot: &mut Option<std::fs::File>,
-        deadline: Instant,
-        gate: ReopenGate<'_>,
-    ) -> Result<RetiredWriter, TraitError> {
-        let Some(file) = slot.as_ref() else {
-            return Err(unopenable());
-        };
-        #[cfg(test)]
-        self.run_hook(&self.faults.after_create);
-        // 作ったファイルを検証・ロックしたのと同じ fd が、そのまま書き手になる（名前を再解決しない）。
-        let len = lock_and_size(file)?;
-        self.flush_old_bounded(deadline)?;
-        #[cfg(test)]
-        self.run_hook(&self.faults.before_commit);
-        self.verify_target(dir, name, file)?;
-        let Some(mut guard) = lock_until(&self.inner, deadline) else {
-            return Err(timeout_error());
-        };
-        self.flush_old(&mut guard)?;
-        self.commit_switch(&mut guard, slot, len, deadline, gate)
     }
 
     /// 既にあるファイルへの開き直し: 同じ inode なら writer を残して flush と数え直しだけ（E）、別 inode ならロックを取って
@@ -1091,12 +1049,12 @@ impl LogSink for CriFileSink {
     /// 変えずに `Err` を返す。親ディレクトリは作らない。まず作らずに開き（既にあれば検証してそのまま使う）、無ければ
     /// `O_TMPFILE` で名前の無いファイルを作り、ロックと旧 writer の flush を名前の無いまま済ませてから、確定の直前に `linkat` で
     /// 公開する（`publish_tmpfile`。公開の前の失敗では何も作らない。他者が先に同じ名前を作っていれば既存として開き直す）。
-    /// `O_TMPFILE` に対応しない FS では `O_CREAT | O_EXCL` で作ってから準備する（`publish_new`）。検証・ロックした fd がそのまま
-    /// 新しい writer になり、名前の引き直しはしない。待ちうる処理（開く・作る・ロック・メタデータ・旧 writer の
+    /// `O_TMPFILE` に対応しない FS（NFS など）では何も作らずに `FailedPrecondition` で拒否する（#4924）。検証・ロックした fd が
+    /// そのまま新しい writer になり、名前の引き直しはしない。待ちうる処理（開く・作る・ロック・メタデータ・旧 writer の
     /// flush）はすべて確定の前に済ませ、確定は `gate` の下で期限と世代を再確認してメモリ上で差し替えるだけにする
     /// （`commit_switch`）。公開した後に確定できなければ自分で作ったファイルを元の名前から外す（`discard_created`）。
-    /// 既知の制約: `O_TMPFILE` も `RENAME_NOREPLACE` も持たない FS（NFS など）では `O_EXCL` の経路に戻り、失敗時に作った
-    /// ファイルが元の名前に残りうる（`cri_reopen_discard` の `left_in_place`）。旧 writer の flush が
+    /// 既知の制約: `O_TMPFILE` を持ち `RENAME_NOREPLACE` を持たない FS では、公開の後の失敗で作ったファイルが元の名前に
+    /// 残りうる（`cri_reopen_discard` の `left_in_place`）。旧 writer の flush が
     /// 失敗したら切り替えず `Err`（旧 writer と未書き込みの行を残し、再試行できる）。総量の上限は新しいファイルの大きさから
     /// 数え直す。上限到達で止まった状態（`Failed`）からもここで再開し、失敗の記録は差し替えと同じ `Mutex` の下で解除される。
     ///
@@ -1126,28 +1084,26 @@ impl LogSink for CriFileSink {
                 #[cfg(test)]
                 self.run_hook(&self.faults.before_create);
                 // 名前の無いファイルで準備し、確定の直前まで公開しない（`publish_tmpfile`）。`O_TMPFILE` に対応しない FS では
-                // 従来の `O_EXCL` の経路（作ってから準備し、失敗したら退避と照合で外す）へ戻る。
+                // 作らずに拒否する（#4924）。
                 #[cfg(test)]
-                let tmpfile = !self
+                let created = if self
                     .faults
-                    .force_excl
-                    .load(std::sync::atomic::Ordering::SeqCst);
+                    .no_tmpfile
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    Err(std::io::Error::from_raw_os_error(crate::sys::EOPNOTSUPP))
+                } else {
+                    crate::sys::open_log_tmpfile_at(dir.as_fd())
+                };
                 #[cfg(not(test))]
-                let tmpfile = true;
-                if tmpfile {
-                    match crate::sys::open_log_tmpfile_at(dir.as_fd()) {
-                        Ok(file) => match self.publish_tmpfile(&dir, name, file, deadline, gate)? {
-                            Some(retired) => return Ok(retired),
-                            // 準備の間に他者が同じ名前を作った（kubelet が回転済みのログを戻した等）: 既存として開き直す。
-                            None => continue,
-                        },
-                        Err(e) if tmpfile_unsupported(&e) => {}
-                        Err(_) => return Err(unopenable()),
-                    }
-                }
-                match crate::sys::open_log_at(dir.as_fd(), name, true) {
-                    Ok(file) => return self.publish_new(&dir, name, file, deadline, gate),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                let created = crate::sys::open_log_tmpfile_at(dir.as_fd());
+                match created {
+                    Ok(file) => match self.publish_tmpfile(&dir, name, file, deadline, gate)? {
+                        Some(retired) => return Ok(retired),
+                        // 準備の間に他者が同じ名前を作った（kubelet が回転済みのログを戻した等）: 既存として開き直す。
+                        None => continue,
+                    },
+                    Err(e) if tmpfile_unsupported(&e) => return Err(tmpfile_unsupported_error()),
                     Err(_) => return Err(unopenable()),
                 }
             }
@@ -2060,43 +2016,18 @@ mod tests {
             assert!(read(Path::new(path.as_str())).ends_with(" stdout F b\n"));
         }
 
-        /// CRI-2・SUP-7・#4652: `O_TMPFILE` に対応しない FS の経路（`O_EXCL` で作ってから準備する）でも、開き直しは成功する。
+        /// CRI-2・SUP-7・#4924: `O_TMPFILE` に対応しない FS では、新しいログを作らずに `FailedPrecondition` で拒否する
+        /// （元の名前にも退避名にもファイルが無い）。旧 writer は生きている。
         #[cfg(target_os = "linux")]
         #[test]
-        fn cri2_4652_excl_fallback_reopens() {
-            let (t, path, rotated, sink) = rotated_sink("reopen-excl");
-            sink.faults.force_excl.store(true, Ordering::SeqCst);
-            reopen_now(&sink).expect("reopen");
-            assert_eq!(names(&t.0), ["0.log", "0.log.1"]);
-            sink.append(StreamKind::Stdout, b"x").expect("new writer");
-            sink.flush().expect("flush");
-            assert!(read(Path::new(path.as_str())).ends_with(" stdout F x\n"));
-            assert_eq!(read(&rotated), "");
-        }
-
-        /// CRI-2・SUP-7・#4652（D）: ファイルを作った後にロックが取れず失敗しても、元のパスにファイルが残らない
-        /// （別の書き手が作ったファイルのロックを持つ場面を注入）。退避名も残らない。旧 writer は生きている。
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn cri2_4652_reopen_lock_failure_leaves_no_file() {
-            let (t, _path, rotated, sink) = rotated_sink("reopen-lockfail");
-            // 名前の無いファイルは他者が開けないため、`O_EXCL` の経路（`O_TMPFILE` に対応しない FS）で確かめる。
-            sink.faults.force_excl.store(true, Ordering::SeqCst);
-            let holder: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
-            let h = holder.clone();
-            *sink.faults.after_create.lock().expect("lock") = Some(Box::new(move |target| {
-                let f = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(target)
-                    .expect("open created");
-                f.lock().expect("lock created");
-                *h.lock().expect("lock") = Some(f);
-            }));
-            let e = sink.reopen(in_secs(5), &allow).expect_err("lock fails");
+        fn cri2_4924_reopen_without_tmpfile_creates_nothing() {
+            let (t, _path, rotated, sink) = rotated_sink("reopen-notmpfile");
+            sink.faults.no_tmpfile.store(true, Ordering::SeqCst);
+            let e = sink.reopen(in_secs(5), &allow).expect_err("no O_TMPFILE");
             assert_eq!(e.code(), ErrorCode::FailedPrecondition);
             assert_eq!(
                 e.message(),
-                "cri log file is already in use by another writer"
+                "cri log reopen requires O_TMPFILE support on the log filesystem"
             );
             assert_eq!(names(&t.0), ["0.log.1"]);
             sink.append(StreamKind::Stdout, b"still")

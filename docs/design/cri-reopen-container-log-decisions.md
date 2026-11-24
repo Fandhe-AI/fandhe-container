@@ -22,8 +22,9 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 - 現行: `discard_created` は元の名前を `renameat2(RENAME_NOREPLACE)` で退避名 `.fandhe-reopen-discard-<pid>-<連番>` へ移し、inode を照合する。自分が作ったものなら消し、違えば元の名前へ戻す。退避・削除・復元のどれかが失敗したときだけ、構造化ログ `cri_reopen_discard` を 1 行出す（退避名を開けないことはログの対象でなく、そのときは復元を試みる）。`result` は失敗した操作だけを示し、残ったファイルが誰のものかは inode を照合できた場合に限って確定する
   - `left_in_place`: 元の名前の退避（`renameat2`）が `ENOENT` 以外で失敗した（`RENAME_NOREPLACE` を持たない FS など）。元の名前のファイルはそのまま残る。照合の前のため、今回作ったものとは限らない
-  - `stash_not_removed`: 退避名の inode が今回作ったものと一致し、その削除に失敗した。今回作ったファイルが退避名に残る
-  - `stash_not_restored`: 退避名の inode が一致しない、または退避名を開けず照合できないため元の名前へ戻そうとし、その `renameat2` に失敗した。退避したファイルが退避名に残る。照合できなかった場合は今回作ったものの可能性もある
+  - `stash_not_removed`: 退避名の inode が今回作ったものと一致し、その削除（`unlinkat`）に失敗した
+  - `stash_not_restored`: 退避名の inode が一致しない、または退避名を開けず照合できないため元の名前へ戻そうとし、その `renameat2` に失敗した。照合できなかった場合、退避したものは今回作ったものの可能性もある
+  - `stash_not_removed`・`stash_not_restored` が示すのは操作の失敗だけで、失敗の後に退避名を確かめ直さない。別の処理が先に退避名を消した（`ENOENT`）場合も同じ値が出るため、退避名にファイルが残っているかは現地で確かめる
   - ログを出さない: 退避時に元の名前が無い（`ENOENT`）場合と、一致しない、または退避名を開けず照合できなかったものを元の名前へ戻せた場合
 - 理由: 名前で照合してから `unlinkat` すると、照合と削除の間に kubelet が戻した回転済みのログを消しうる。Linux の `unlinkat(2)` には inode 条件が無い（下の「Linux の API で閉じる手段が無いもの」）。退避なら、戻されたログを消さずに残せる
 - 固定する試験: `cri2_4652_discard_keeps_log_restored_by_kubelet_before_cleanup`
@@ -45,9 +46,9 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 ### D5. symlink を含む祖先を拒否し、最初の open にも同じ検査をかける
 
-- 現行: `open_verified_dir` は `/` から `O_PATH | O_DIRECTORY | O_NOFOLLOW` で辿る。祖先は `ancestor_ok`（所有者は root か自分。other 書き込み可なら sticky が要る。group 書き込み可は root 所有か sticky のときだけ）、最後のディレクトリは所有者が root か自分で g/o 書き込み不可を要求する。開き直しと最初の open（`CriFileSink::open`）で同じ検査を使う
+- 現行（Linux のみ。Linux 以外の `open_log_file` は従来のパスでの open のままで、開き直しは `Unimplemented` を返す）: `open_verified_dir` は `/` から `O_PATH | O_DIRECTORY | O_NOFOLLOW` で辿る。祖先は `ancestor_ok`（所有者は root か自分。other 書き込み可なら sticky が要る。group 書き込み可は root 所有か sticky のときだけ）、最後のディレクトリは所有者が root か自分で g/o 書き込み不可を要求する。開き直しと最初の open（`CriFileSink::open`）で同じ検査を使う
 - 理由: 開き直しだけで検査すると、起動時に開けた log_directory が回転のときだけ失敗する。揃えるため、祖先に root 所有の symlink を含む log_directory は最初の open でも拒否する
-- 破壊的変更: 以前は記録でき回転だけが失敗した配置が、起動時に拒否される。移行策は symlink の代わりに bind mount を使うこと（docs/design/cri-config-acceptance.md・#4908 のコミットは `fix(supervisor)!`）
+- 破壊的変更（Linux のみ）: 本 PR のベース（main）では `ReopenContainerLog` は一律 `Unimplemented` で、最初の open は root 所有の symlink を含む祖先を許していた。#4908 の後は、その配置が起動時に拒否される。#4908 の中でも、`2a0db044` より前は開き直しにだけこの検査があり、その配置では回転だけが失敗していた。移行策は symlink の代わりに bind mount を使うこと。移行の例と祖先の権限の要件は、e4e64514 の [cri-config-acceptance.md の「移行策」](https://github.com/Fandhe-AI/fandhe-container/blob/e4e6451475cc8e94b9fd35cd291f7762fb6b83ae/docs/design/cri-config-acceptance.md?plain=1#L322) にある（本 PR のベースの同じ文書は従来の検査の説明のまま。#4908 のコミットは `fix(supervisor)!`）
 - 固定する試験: `cri2_4652_verified_dir_does_not_follow_root_owned_symlink_ancestor`（root 所有の symlink の祖先）・`sec1_4652_open_rejects_writable_non_sticky_ancestor`（書き込み可で sticky なしの祖先）
 - 判断: 設計の分かれ道（利用者の判断 2026-11-21。[r4652591005](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652591005)・[r4652660147](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660147)・[r4652660142](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4652660142) の前半）
 
@@ -78,7 +79,7 @@ head では成り立たない、または閉じられない窓を指す指摘。
 - 確定点の後の取り消し: 確定の後に要求元が切断しても、切り替えは戻さない（[r4650643952](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650643952)）
 - `RENAME_NOREPLACE` を持たない FS では退避ができず、元の名前のファイルが残る（`left_in_place`）。今回作ったファイルなら cri-api の「エラー後に新しいログを作らない」からの縮退。作る前に拒否するかは未決（#4924）
 - supervisor が退避と戻しの間で落ちると、kubelet が戻したログが退避名のまま残りうる（データは消えないが kubelet から見えない）
-- 退避してから元の名前へ戻すまで（退避名を開いて inode を照合し、別の `renameat2` で戻す間）、元の名前が無い。スケジューリングや FS の待ちで延び、上限は無い。戻せなければ退避名のまま残る（`stash_not_restored`）
+- 退避してから元の名前へ戻すまで（退避名を開いて inode を照合し、別の `renameat2` で戻す間）、元の名前が無い。スケジューリングや FS の待ちで延び、上限は無い。戻せなければ退避名のまま残りうる（`stash_not_restored`。残存は現地で確かめる）
 
 ## 未決
 

@@ -548,11 +548,13 @@ const EISDIR: i32 = 21;
 /// 新しいログファイルを作ってはならない」に反するため持たない。その FS では回転が常に失敗し、総量の上限で記録が止まる。
 #[cfg(target_os = "linux")]
 fn tmpfile_unsupported_error() -> TraitError {
-    TraitError::new(
-        ErrorCode::FailedPrecondition,
-        "cri log reopen requires O_TMPFILE support on the log filesystem",
-    )
+    TraitError::new(ErrorCode::FailedPrecondition, TMPFILE_UNSUPPORTED_MESSAGE)
 }
+
+/// `O_TMPFILE` 非対応での拒否の固定文言（#4924）。制御サーバーはこの文言で理由コード `LogReopenUnsupported` を選び、
+/// クライアントの固定表も同じ文言を返す（一時的な拒否 `LogReopenRefused` と区別する。REPAIR-4）。
+pub(crate) const TMPFILE_UNSUPPORTED_MESSAGE: &str =
+    "cri log reopen requires O_TMPFILE support on the log filesystem";
 
 /// 今の writer が `file` と同じ inode へ書いているか（`Failed` なら偽）。
 #[cfg(target_os = "linux")]

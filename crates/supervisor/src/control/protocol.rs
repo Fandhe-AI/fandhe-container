@@ -25,7 +25,8 @@
 //! 要求である（CRI-2・SUP-7・REPAIR-4・REPAIR-5・#4652）。supervisor は、スロットが `Active`（稼働中）のときだけ sink の
 //! `reopen` を呼び、`Response(Ok)` を返す。稼働中でなければ（`NoHandle`・`ContainerExited`）何も開かず断る（ファイルを作らない）。
 //! CRI ログのパスが無い構成は `NoCriLog`、開き直しの失敗は `LogReopenRefused`（開けない・別の書き手がいる）または
-//! `LogReopenFailed`（それ以外）で、いずれも既存の書き込み先は変わらない。
+//! `LogReopenFailed`（それ以外）、ログの FS が `O_TMPFILE` に対応しないときは `LogReopenUnsupported`（#4924）で、
+//! いずれも既存の書き込み先は変わらない。
 //!
 //! AttachRequest は plugin-cri の Attach が、稼働中コンテナの init の stdin（tty では pty master の複製）と出力の tap を
 //! 受け取るための要求である（SUP-4・SUP-7・REPAIR-2・SEC-1・CRI-6・#4075。設計は `docs/design/cri-streaming-server.md`
@@ -221,6 +222,8 @@ pub enum ControlReason {
     LogReopenRefused = 19,
     /// CRI ログの開き直しが上の理由以外で失敗した（#4652）。
     LogReopenFailed = 20,
+    /// ログの FS が `O_TMPFILE` に対応せず、開き直しを作る前に拒否した（何も作らない。再試行しても通らない。#4924）。
+    LogReopenUnsupported = 21,
 }
 
 impl ControlReason {
@@ -248,6 +251,7 @@ impl ControlReason {
             18 => Self::NoCriLog,
             19 => Self::LogReopenRefused,
             20 => Self::LogReopenFailed,
+            21 => Self::LogReopenUnsupported,
             _ => return None,
         })
     }
@@ -276,6 +280,7 @@ impl ControlReason {
             Self::NoCriLog => "no_cri_log",
             Self::LogReopenRefused => "log_reopen_refused",
             Self::LogReopenFailed => "log_reopen_failed",
+            Self::LogReopenUnsupported => "log_reopen_unsupported",
         }
     }
 
@@ -349,6 +354,10 @@ impl ControlReason {
                 "the cri log file cannot be reopened",
             ),
             Self::LogReopenFailed => (ErrorCode::Internal, "the cri log reopen failed"),
+            Self::LogReopenUnsupported => (
+                ErrorCode::FailedPrecondition,
+                crate::logs::cri::TMPFILE_UNSUPPORTED_MESSAGE,
+            ),
             Self::SignalFailed | Self::Internal => (
                 ErrorCode::Internal,
                 "the supervisor failed to deliver the signal",
@@ -1629,6 +1638,12 @@ mod tests {
                 ErrorCode::Internal,
                 "the cri log reopen failed",
             ),
+            (
+                21,
+                ControlReason::LogReopenUnsupported,
+                ErrorCode::FailedPrecondition,
+                "cri log reopen requires O_TMPFILE support on the log filesystem",
+            ),
         ] {
             assert_eq!(ControlReason::from_u8(wire), Some(reason));
             assert_eq!(reason as u8, wire);
@@ -1799,6 +1814,6 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::FailedPrecondition);
             assert_eq!(e.message(), msg);
         }
-        assert_eq!(ControlReason::from_u8(21), None);
+        assert_eq!(ControlReason::from_u8(22), None);
     }
 }

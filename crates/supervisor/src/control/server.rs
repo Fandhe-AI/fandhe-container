@@ -474,7 +474,7 @@ fn handle_reopen_log(
                 // 終了後に枠を持ったまま拒否されたときは、ファイルを残さず「稼働中でない」と答える
                 // （確定の関門が拒否した世代は戻らない。確定した場合は上の `Ok`）。
                 Err(_) if !permit.commit(&mut || {}) => ControlReason::ContainerExited,
-                Err(e) => reopen_failure(e.code()),
+                Err(e) => reopen_failure(&e),
             };
             respond(&mut stream, reason);
             observer.record_reopen_log(reason == ControlReason::Ok, started.elapsed());
@@ -502,9 +502,15 @@ fn requester_gone(stream: &UnixStream) -> bool {
 }
 
 /// sink の開き直しの失敗を理由コードへ写す。`Unimplemented` は CRI ログが無い構成（`LogSink::reopen` の既定）。
-fn reopen_failure(code: fandhe_container_core::traits::ErrorCode) -> ControlReason {
+/// `O_TMPFILE` 非対応（#4924）は固定文言で見分け、一時的な拒否と分けて `LogReopenUnsupported` にする（REPAIR-4）。
+fn reopen_failure(e: &fandhe_container_core::traits::TraitError) -> ControlReason {
     use fandhe_container_core::traits::ErrorCode;
-    match code {
+    if e.code() == ErrorCode::FailedPrecondition
+        && e.message() == crate::logs::cri::TMPFILE_UNSUPPORTED_MESSAGE
+    {
+        return ControlReason::LogReopenUnsupported;
+    }
+    match e.code() {
         ErrorCode::Unimplemented => ControlReason::NoCriLog,
         ErrorCode::Timeout => ControlReason::Timeout,
         ErrorCode::FailedPrecondition | ErrorCode::InvalidArgument => {
@@ -996,6 +1002,48 @@ fn accept_loop(
                 // 一時的な失敗（EMFILE 等）で全力ループしない。
                 std::thread::sleep(config.poll_interval);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod reopen_failure_tests {
+    use super::reopen_failure;
+    use crate::control::protocol::ControlReason;
+    use fandhe_container_core::traits::{ErrorCode, TraitError};
+
+    /// CRI-2・REPAIR-4・#4924: `O_TMPFILE` 非対応の拒否だけが `LogReopenUnsupported` になり、ほかの
+    /// `FailedPrecondition` は従来どおり `LogReopenRefused`。クライアントには非対応の固定文言が届く。
+    #[test]
+    fn cri2_4924_tmpfile_unsupported_maps_to_dedicated_reason() {
+        let unsupported = TraitError::new(
+            ErrorCode::FailedPrecondition,
+            crate::logs::cri::TMPFILE_UNSUPPORTED_MESSAGE,
+        );
+        assert_eq!(
+            reopen_failure(&unsupported),
+            ControlReason::LogReopenUnsupported
+        );
+        let e = ControlReason::LogReopenUnsupported.to_error().unwrap();
+        assert_eq!(
+            (e.code(), e.message()),
+            (
+                ErrorCode::FailedPrecondition,
+                "cri log reopen requires O_TMPFILE support on the log filesystem"
+            )
+        );
+        for (code, want) in [
+            (
+                ErrorCode::FailedPrecondition,
+                ControlReason::LogReopenRefused,
+            ),
+            (ErrorCode::InvalidArgument, ControlReason::LogReopenRefused),
+            (ErrorCode::Unimplemented, ControlReason::NoCriLog),
+            (ErrorCode::Timeout, ControlReason::Timeout),
+            (ErrorCode::Internal, ControlReason::LogReopenFailed),
+        ] {
+            let e = TraitError::new(code, "the parent directory is not trusted");
+            assert_eq!(reopen_failure(&e), want, "{code:?}");
         }
     }
 }

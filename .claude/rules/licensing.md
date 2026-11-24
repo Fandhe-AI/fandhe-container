@@ -4,7 +4,7 @@
 
 - 中核 crate は Apache License 2.0 単独（全文はルートの `LICENSE-APACHE`。OSS-3）。各 crate の `Cargo.toml` の `license = "Apache-2.0"` は `[workspace.package]` で共通化し、`license.workspace = true` で継承する
 - 汎用再利用可能な補助 crate は `MIT OR Apache-2.0` を選択肢として残す。採用する場合は crate ごとにユーザー承認を経て、その crate の `Cargo.toml` で `license = "MIT OR Apache-2.0"` を直書きする（workspace 継承を使わない）
-- 採用済みの補助 crate の一覧は AGENTS.md「レビュー観点」の「ライセンス」の行が正本（AI レビューは `.claude/` を読めないため）。採用を足すときはその行へ承認の issue つきで足す
+- 採用済みの補助 crate: `fandhe-container-plugin`（`crates/plugin/`。外部の plugin の作者もリンクする境界ライブラリ。[#13](https://github.com/Fandhe-AI/fandhe-container/issues/13) のオーナー判断 2026-10-10・TASK-3）
 - ライセンス全文はルートの `LICENSE-APACHE`（Apache License 2.0）と `LICENSE-MIT`（MIT License。`Copyright (c) 2026 The fandhe-container Authors`）に置く。第三者（Apache-2.0）の成果物から写した部分の帰属告知はルートの `NOTICE` に置く（#1894・OSS-3・OSS-5）。`LICENSE` という名前のファイルは置かない
 
 ## 依存ライセンス

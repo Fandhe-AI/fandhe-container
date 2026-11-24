@@ -454,7 +454,15 @@ fn handle_reopen_log(
         return Some(respond(&mut stream, ControlReason::Timeout));
     }
     let observer = Arc::clone(observer);
-    // スレッドの生成に失敗したら、クロージャごと stream が落ちるため、応答は返せない（クライアントは期限で Timeout）。
+    // スレッドの生成に失敗するとクロージャごと stream が落ちるため、生成の前に複製を持ち、失敗はその複製で `Internal` と
+    // 答える（期限まで待たせない。#4652）。複製が作れなければ開き直しを始めずに `Internal` と答える。
+    let mut fallback = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => {
+            log_control_event("control_reopen_log_clone_failed", None);
+            return Some(respond(&mut stream, ControlReason::Internal));
+        }
+    };
     let spawned = std::thread::Builder::new()
         .name("control-reopen-log".to_owned())
         .spawn(move || {
@@ -486,7 +494,7 @@ fn handle_reopen_log(
         Ok(_) => None,
         Err(_) => {
             log_control_event("control_reopen_log_spawn_failed", None);
-            Some(ControlReason::Internal)
+            Some(respond(&mut fallback, ControlReason::Internal))
         }
     }
 }

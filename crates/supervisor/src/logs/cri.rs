@@ -341,10 +341,14 @@ fn ensure_parent_dir(
 /// 猶予の理由: fd を `close` しても、他スレッドの `fork` が複製した fd が子の `exec` で閉じられるまで description が
 /// 生き続け、直前に同じプロセスが解放したロックが一瞬「使用中」に見える（supervisor はコンテナのプロセスを起動する）。
 /// 実際に書き手が生きていれば猶予を超えて保持し続けるため、二重の書き手を拒否する fail-closed の挙動は変わらない
-/// （拒否が最大 [`LOCK_GRACE`] 遅れるだけ。REPAIR-5）。
+/// （拒否が最大 [`LOCK_GRACE`] 遅れるだけ。REPAIR-5）。`until` があれば、猶予をそこで打ち切る（開き直しの要求の期限）。
 #[cfg(unix)]
-fn try_lock_with_grace(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
-    let deadline = std::time::Instant::now() + LOCK_GRACE;
+fn try_lock_with_grace(
+    file: &std::fs::File,
+    until: Option<Instant>,
+) -> Result<(), std::fs::TryLockError> {
+    let grace = std::time::Instant::now() + LOCK_GRACE;
+    let deadline = until.map_or(grace, |u| u.min(grace));
     loop {
         match file.try_lock() {
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
@@ -651,7 +655,7 @@ fn lock_until<T>(m: &Mutex<T>, deadline: Instant) -> Option<std::sync::MutexGuar
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn timeout_error() -> TraitError {
     TraitError::new(ErrorCode::Timeout, "cri log reopen deadline exceeded")
 }
@@ -713,11 +717,20 @@ fn until_settled<T>(
 /// 開いたファイルの排他ロックを取り、通常ファイルであることを確かめて大きさを返す。書き手は 1 ファイルにつき 1 つ
 /// （総量の上限を書き手ごとに数えるため。別の supervisor が同じパスを開いていれば上限が書き手の数だけ増える）。
 /// サイズは排他ロックを取ってから読む（先に読むと、解放直後の相手の書き込みを数え損ねる）。同じ `fstat` の (dev, ino) も返す。
+/// `deadline`（開き直しの要求の期限）があれば、ロックの前と再試行の間に確かめ、尽きたら `Timeout` を返す（REPAIR-5）。
 #[cfg(unix)]
-fn lock_and_size(file: &std::fs::File) -> Result<(u64, FileId), TraitError> {
+fn lock_and_size(
+    file: &std::fs::File,
+    deadline: Option<Instant>,
+) -> Result<(u64, FileId), TraitError> {
     use std::os::unix::fs::MetadataExt as _;
-    match try_lock_with_grace(file) {
+    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+    if expired() {
+        return Err(timeout_error());
+    }
+    match try_lock_with_grace(file, deadline) {
         Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) if expired() => return Err(timeout_error()),
         Err(std::fs::TryLockError::WouldBlock) => {
             return Err(TraitError::new(
                 ErrorCode::FailedPrecondition,
@@ -783,7 +796,7 @@ impl CriFileSink {
     ) -> Result<Self, TraitError> {
         let path = std::path::PathBuf::from(path.as_str());
         let file = open_log_file(&path)?;
-        let (len, id) = lock_and_size(&file)?;
+        let (len, id) = lock_and_size(&file, None)?;
         Ok(Self {
             inner: Mutex::new(Inner::Active {
                 writer: std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),
@@ -866,7 +879,7 @@ impl CriFileSink {
         gate: ReopenGate<'_>,
     ) -> Result<Option<RetiredWriter>, TraitError> {
         use std::os::fd::AsFd as _;
-        let (len, id) = lock_and_size(&file)?;
+        let (len, id) = lock_and_size(&file, Some(deadline))?;
         // 旧 writer の flush が失敗するなら、公開の前に止める（何も作らない）。
         self.flush_old_bounded(deadline, gate)?;
         // 確定点と同じ余裕を公開の前にも求める（確定点で必ず拒否される期限なら、公開して外す手順に入らない）。
@@ -1008,7 +1021,7 @@ impl CriFileSink {
         if !matches!(file.metadata(), Ok(m) if std::os::unix::fs::MetadataExt::nlink(&m) == 1) {
             return Err(unopenable());
         }
-        let (len, id) = lock_and_size(&file)?;
+        let (len, id) = lock_and_size(&file, Some(deadline))?;
         #[cfg(test)]
         self.run_hook(&self.faults.before_commit);
         // `slot` は `guard` より先に宣言し、確定しなかったときの候補の fd を内部ロックを外した後に閉じる。
@@ -2119,6 +2132,32 @@ mod tests {
         #[cfg(target_os = "linux")]
         fn in_secs(n: u64) -> Instant {
             Instant::now() + Duration::from_secs(n)
+        }
+
+        /// REPAIR-5・#4652: 別の書き手がロックしている既存ファイルへの開き直しは、ロックの猶予（250 ms）の途中でも要求の
+        /// 期限で打ち切り、`Timeout` を返す（期限切れを「別の書き手」の拒否に変えない）。旧 writer はそのまま使える。
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn repair5_4652_lock_retry_stops_at_reopen_deadline() {
+            let (_t, path, rotated, sink) = rotated_sink("reopen-lock-deadline");
+            let other = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path.as_str())
+                .expect("create");
+            other.lock().expect("lock");
+            let started = Instant::now();
+            let e = sink
+                .reopen(started + Duration::from_millis(60), &allow)
+                .expect_err("timeout");
+            let elapsed = started.elapsed();
+            assert_eq!(e.code(), ErrorCode::Timeout);
+            assert_eq!(e.message(), "cri log reopen deadline exceeded");
+            assert!(elapsed < Duration::from_millis(200), "elapsed {elapsed:?}");
+            sink.append(StreamKind::Stdout, b"old").expect("old writer");
+            sink.flush().expect("flush");
+            assert_eq!(read(&rotated).lines().count(), 1);
+            drop(other);
         }
 
         /// 試験の準備: パスを rename して旧ファイルを `0.log.1` に移した、CRI ログの sink。

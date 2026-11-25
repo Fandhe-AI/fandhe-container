@@ -32,7 +32,7 @@ core の本番 launcher（`ProductionLauncher`、`LaunchMode::SelfBounded`）は
   | `control-channel`（accept ループ） | `PausableServer::pause` / `resume`。listener は bind したまま保持（unlink も rebind もしない） |
   | `supervisor-log-*`・`supervisor-log-flush`（捕捉） | 既存の `CaptureHub::quiesce` |
   | `seccomp-notify`・`seccomp-audit-rec` | 既存の `SeccompNotifyHub::quiesce` |
-  | `supervisor-log-writer`（出力先ごとの書き手。#4946） | `CaptureHub::quiesce_writers` / `resume_writers`。列を書き切って止め、`SETTLE_LIMIT` の中で止まらなければ launch しない（fail-closed）。launch の成否によらず attach の前に再開する。詳細は `cri-log-writer-thread.md` D5 |
+  | `supervisor-logw`（出力先ごとの書き手。#4946） | `CaptureHub::quiesce_writers` / `resume_writers`。列を書き切って止め、`SETTLE_LIMIT` の中で止まらなければ launch しない（fail-closed）。launch の成否によらず attach の前に再開する。詳細は `cri-log-writer-thread.md` D5 |
   | `control-exec-guard`（exec のガード。#2626） | `PausableServer::pause` が accept ループの停止の後に `ExecGuardPool::shutdown_all` で全ガードの接続を `shutdown` して起こし、期限つきで join する。通知済みのガードは旧世代の exec 子 cgroup を回収してから終わる。止まらなければ pause が失敗し launch しない（fail-closed）。止まらなかったガードはプールに残り、次の pause が（accept が既に止まっていても）再び join する。pause の予算（`ControlledRelauncher` の 6 秒）はガードに `min(3 秒, 合計の半分)`（回収の待ち 2 秒 + 余裕）、accept に残りを割り当て、互いに削らない。pause が失敗した relaunch は launch せず、制御チャネルの復旧（`resume`）を試みてから失敗を返す（止めたままだと稼働中のコンテナを stop できないため。失敗は再 launch の失敗として Stopped へ向かう fail-closed のまま。観測は `relaunch_pause_failed`〔reason は accept_timeout / guard_timeout〕）。`resume` で新しいガードを受け直す。詳細は `exec-pidfd-handover.md` 3.5 |
   | `supervisor-stderr` | `StderrSink::quiesce` / `resume`。止めている間の行は上限つき（`QUEUE_CAPACITY`）のバッファへ溜め、再開後に順に書く |
   | `fandhe-terminate`（`LateOrphans`） | 失敗・停止経路だけ。変更なし |

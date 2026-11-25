@@ -21,8 +21,11 @@
 ### D2. 満杯なら、進んでいる間は待つ
 
 - 現行: 満杯のときは書き手の進みを待つ。書き終えた件数が増えるたびに、待ちの期限を測り直す。2 秒（`STALL_TIMEOUT`）の間 1 件も進まなかったときだけ、その断片を捨てる。進まないまま続く追記は、待たずに捨てる。停止を最初に検知したときに `writer_stalled` の行を 1 行出す
+- 満杯で待つ追記は整理券で FIFO に並べる。先に待つ追記が居る間は、入る大きさの断片も後ろに並ぶ。先頭が待つ間は誰も列へ積まないため、列は進むたびに縮み、空になれば先頭は必ず入る。進みで期限を測り直しても、待ちは列の長さで有界になる
 - 理由: すぐ捨てると、遅いだけの FS で行を失う。`LogSink::append` の `Ok` は「受理した」という契約で（`logs.rs` のモジュール doc「書き込みバッファとフラッシュ制御」）、この契約が崩れる。待ち続けると、捕捉が止まる元の問題に戻る
-- 固定する試験: `sup7_4946_waits_while_writer_makes_progress`・`sup7_4946_stuck_destination_does_not_block_capture_or_other_destination`
+- 理由（FIFO）: 整理券が無いと、他のストリームの小さい断片が空きを取り続け、大きい断片は進みのたびに期限を延ばしながら待ち続ける
+- `Ok` の意味: 捨てた断片にも `Ok` を返す。`TeeLogSink` は `Err` の出力先を以後呼ばない（失敗の固定）ため、一時的な破棄を `Err` にすると、止まった FS が戻った後もその出力先が失われる。捨てた行は `dropped_lines`（終了前の `log_writer_finish`）と `writer_stalled` の行で報告する
+- 固定する試験: `sup7_4946_waits_while_writer_makes_progress`・`sup7_4946_stuck_destination_does_not_block_capture_or_other_destination`・`sup7_4946_full_queue_waiters_are_fifo`
 
 ### D3. 行の途中で捨てたら、終端の F を書く
 
@@ -32,7 +35,7 @@
 
 ### D4. 時刻は捕捉側で取る
 
-- 現行: `LinePart` に `at`（捕捉リーダーが読み終えた時刻）を足し、`CriFileSink` はその時刻を CRI ログの時刻にする
+- 現行: `LinePart` に `at`（捕捉リーダーが読み終えた時刻）を足し、`CriFileSink` はその時刻を CRI ログの時刻にする。1 回の read で読んだチャンクの断片は、すべて同じ時刻（読み終えた時刻）にする。列の満杯の待ちで、後ろの行の時刻がずれない
 - 理由: 書き手の遅れを時刻に載せない
 - 固定する試験: `cri2_4946_timestamp_is_taken_at_capture`
 
@@ -44,11 +47,13 @@
   - 書き手が `SETTLE_LIMIT` の中で止まらなければ、`FailedPrecondition`（`log writer threads did not settle before relaunch`）で launch しない。launch の成否によらず、attach の前にガード（`WritersResume`）で書き手を再開する
   - `TeeLogSink` は両方の書き手へ先に停止を求めてから待つ。片方が止まって期限を使い切っても、他方は同じ期限の中で止まる
   - 書き手が止まらず relaunch が失敗した後も、ガードが書き手を再開する。報告の `dropped_lines` は書き手ごとの累積で、relaunch のたびに同じ値が出うる
-  - 停止は 2 種類（`WriterStop`）。一時停止（`Pause`）は restart の再 launch で使い、列を書き切って止め、後で再開する。最終停止（`Close`）は終了前に使い、新しい受理を締め切る。締め切り前に受理した断片は書き切る。締め切り後の追記は `FailedPrecondition` の `Err` で、行の途中なら終端を積んで捨てた行に数える。再開しない
+  - 停止は 2 種類（`WriterStop`）。一時停止（`Pause`）は restart の再 launch で使い、列を書き切って止め、後で再開する。最終停止（`Close`）は終了前に使い、新しい受理を締め切る。締め切り前に受理した断片は書き切る。再開しない
+  - 締め切りと同じロックの中で、行の途中のストリームに終端を積み、その行を捨てた行として 1 行数える。締め切り後の追記は `FailedPrecondition` の `Err` を返す。締め切りで閉じた行の残りは黙って捨て、次の行は捨てた行に数える。書き手が抜けた後に終端を積む場合は、書き手を作り直して書く（`P` だけで終わる行を残さない）
   - 終了時は、`CaptureHub::finish` が捕捉を畳んだ後に最終停止で書き手を止める。期限は「呼ばれた時点 + drain の上限」と「drain の後 500 ms」の遅い方。問題があれば `log_writer_finish` の行（書き切れなかった断片・捨てた行数・失敗のコード）で報告する
-  - 正常経路以外の戻り（`run_supervised_with_health` の attach の失敗・seccomp の attach の失敗）も `finish` を通す。どの経路でも最後の参照が捨てられると、`Drop` が最終停止を求める（待たない）。書き手は受理済みの列を書き切って抜ける
+  - 正常経路以外の戻り（`run_supervised_with_health` の attach の失敗・seccomp の attach の失敗）も `finish` を通す。どの経路でも最後の参照が捨てられると、`Drop` が `close` と同じ最終停止を求める（待たない。一時停止中でも書き手を作る）。書き手は受理済みの列を書き切って抜ける
+  - 書き手のスレッド名は `supervisor-logw`。Linux の comm（15 文字）で捕捉のスレッド（`supervisor-log-stdout` 等の comm は `supervisor-log-`）と区別できる
 - 理由: core の fork 経路は `Threads: 1` を要求する。書き手の停止の報告は stderr へ出るため、stderr の専用スレッドより先に止める。終了前に一時停止で止めると、止めた後の追記が列に残り、書かれず数えられずに消える
-- 固定する試験: `sup3_4946_quiesce_stops_thread_and_resume_restarts`・`sup7_4946_tee_pauses_both_before_waiting`・`sup7_4946_finish_and_quiesce_drive_queued_writers`（止まらなかった書き手の再開を含む）・`sup7_4946_close_rejects_after_cutoff_and_drains_accepted`・`sup7_4946_drop_lets_writer_drain_and_exit`。`LauncherRelauncher::relaunch` の単一スレッドの経路は既定の集合に単体試験が無く（従来から）、実機前提の `supervisor_bin_real` が通す。シナリオ A は稼働中の書き手スレッドと、LF なしの末尾が書き手を経て `@container-logs` のファイルへ 1 行届くことを、シナリオ C は再 launch の前後で各起動の末尾が 1 行ずつ届くことを照合する
+- 固定する試験: `sup3_4946_quiesce_stops_thread_and_resume_restarts`・`sup7_4946_tee_pauses_both_before_waiting`・`sup7_4946_finish_and_quiesce_drive_queued_writers`（止まらなかった書き手の再開を含む）・`sup7_4946_close_rejects_after_cutoff_and_drains_accepted`・`cri2_4946_close_terminates_open_line_once`・`sup7_4946_drop_lets_writer_drain_and_exit`・`sup7_4946_drop_drains_paused_queue`。`LauncherRelauncher::relaunch` の単一スレッドの経路は既定の集合に単体試験が無く（従来から）、実機前提の `supervisor_bin_real` が通す。シナリオ A は稼働中の書き手スレッドと、LF なしの末尾が書き手を経て `@container-logs` のファイルへ 1 行届くことを、シナリオ C は再 launch の前後で各起動の末尾が 1 行ずつ届くことを照合する
 
 ### D6. 記録先の失敗は固定する
 
@@ -58,9 +63,9 @@
 
 ### D7. `flush_bounded` は残す
 
-- 現行: 捕捉の `flush_bounded`（`logs.rs`）は消さない。列を挟んだ出力先の `flush` は、列へ flush の印を積み（直前が印なら積まない。断片が無ければ積まない）、書き手を待たずに失敗状態だけを返すため、すぐ戻る。書き手は印の位置で記録先を flush する。列が空になる前でも、印より前に受理した完結行は記録先から出る。列が空になったときと、停止で抜ける前にも、未 flush の書き込みがあれば flush する
+- 現行: 捕捉の `flush_bounded`（`logs.rs`）は消さない。列を挟んだ出力先の `flush` は、列へ flush の印を積み（直前が印なら積まない。列にも書いている最中にも断片が無ければ積まない）、書き手を待たずに失敗状態だけを返すため、すぐ戻る。書き手は印の位置で記録先を flush する。列が空になる前でも、印より前に受理した完結行は記録先から出る。列が空になったときと、停止で抜ける前にも、未 flush の書き込みがあれば flush する
 - 理由: 列を挟まない sink（試験の sink・将来の sink）では、まだ期限が要る。消すのは、全経路が列を挟むと確かめてからにする。印を使うのは、出力が途切れず列が空にならない間も、受理済みの行を記録先のバッファに留めないため
-- 固定する試験: `sup7_4946_flush_marker_flushes_before_queue_drains`
+- 固定する試験: `sup7_4946_flush_marker_flushes_before_queue_drains`・`sup7_4946_inflight_part_counts_for_flush_and_pending`
 
 ## cri-api の契約の読み
 
@@ -75,5 +80,6 @@ MUST NOT（新しいログファイルを作らない）が掛かるのは、「
 - FS の中で止まった書き手は止められない。restart は書き手の停止待ちで `FailedPrecondition` になる。従来のスレッド数の確認で失敗するのと同じ帰結である。戻らない syscall の扱いは [#4947](https://github.com/Fandhe-AI/fandhe-container/issues/4947) で、本変更の後も要る
 - 遅いが進む出力先（2 秒に 1 件より速く進む FS）では、D2 のとおり待つため、捕捉ともう一方の出力先とコンテナの `write` もその速さに律速される。捨てずに受ける契約を優先した帰結である
 - 常駐メモリは、最大で列の上限（256 KiB）× 出力先の数（最大 2）× コンテナ数だけ増える（SUP-2・CORE-9）。詰まっていない出力先では、列はほぼ空のまま
-- 終了時に列に残った断片は、停止の期限で書かれずに失われうる。数は `log_writer_finish` の `pending_parts` で報告する
+- 終了時に列に残った断片は、停止の期限で書かれずに失われうる。数は `log_writer_finish` の `pending_parts`（書いている最中の 1 件を含む）で報告する
+- 記録先の flush の失敗で、前回の flush の成功から書いた行が失われたかは記録先のバッファ次第で、数えない。失敗のコードは `failed` と `TeeLogSink` の出力先の失敗の行で報告する（[#4953](https://github.com/Fandhe-AI/fandhe-container/issues/4953)）
 - 最終停止の後の追記は拒否する。`finish` は捕捉を畳んだ後に呼ぶため、正常経路では締め切りの後に届く追記は無い。drain の期限切れで取り消された捕捉の、取り消し後の追記だけがこれに当たり、捨てた行に数える

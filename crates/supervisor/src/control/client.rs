@@ -670,10 +670,21 @@ mod linux {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         on_connect: Option<&dyn Fn(super::ConnectionShutdown)>,
     ) -> Result<(ControlReason, Vec<OwnedFd>, UnixStream), TraitError> {
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+        // 取り消し済みなら状態ディレクトリに触れない（FS が応答しないと、開始前に取り消した要求でも待ち続けるため）。
+        // ディレクトリの検査の後にも期限と取り消しを確かめてから接続する（REPAIR-5・#4652）。
+        if cancelled() {
+            return Err(cancelled_connect());
+        }
         let euid = effective_uid()?;
         let dir = open_state_dir(state_root, id, euid)?;
+        if cancelled() {
+            return Err(cancelled_connect());
+        }
+        if Instant::now() >= deadline {
+            return Err(timeout());
+        }
         let path = path_via_fd(&dir, CONTROL_SOCKET_NAME);
-        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         let mut stream =
             connect_with_retry_window(&path, deadline, CONNECT_RETRY_WINDOW, &cancelled)?;
         if let Some(notify) = on_connect {
@@ -1437,6 +1448,19 @@ mod linux {
             .unwrap_err();
             assert_eq!(e.code(), ErrorCode::Unavailable);
             assert!(listener.accept().is_err(), "no connection is made");
+
+            // 取り消し済みなら状態ディレクトリにも触れない。無い状態ルートでも、ディレクトリを開く失敗
+            // （`the supervisor control channel is unavailable`）ではなく取り消しの文言で戻る。
+            let e = reopen_log(
+                Path::new("/nonexistent-fandhe-4652"),
+                &id,
+                Instant::now() + Duration::from_secs(2),
+                &AtomicBool::new(true),
+                &|_| panic!("no connection is made"),
+            )
+            .unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), CONNECT_CANCELLED_MSG);
 
             // Hello の待ちの間に取り消す。模擬サーバの待ちはすべて期限つき（REPAIR-5）。
             let root = state_root("reopen-hellocancel");

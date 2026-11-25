@@ -76,15 +76,21 @@ cargo test -p fandhe-container-core --test landlock_enforcement -- --no-capture
 
 ## GitHub ホステッド runner（ubuntu-latest）での計測（#2483）
 
-`.github/workflows/linux-env-probe.yml` の `escape-suite-probe` ジョブが、auditd の導入・`landlock_audit_exec --ignored`（シナリオ A 相当）・`escape_suite` の opt-in のカーネル監査の段を実行して Step Summary に記録する。ABI 7 は #2022 で計測済み。本計測は #2306 の実機確認（人間担当）の代わりではない。結果は人間が下表へ転記し、`platform-ci` へ組み込むかを判断する（`auid` / `ses` は伏せる）。
+`.github/workflows/linux-env-probe.yml` の `escape-suite-probe` ジョブが、auditd の導入・`landlock_audit_exec --ignored`（シナリオ A 相当）・`escape_suite` の opt-in のカーネル監査の段を実行して Step Summary に記録する。ABI 7 は #2022 で計測済み。本計測は #2306 の実機確認（人間担当）の代わりではない。
 
-| 項目 | 記録 |
-| ---- | ---- |
-| 日付・run | |
-| kernel 版・ABI | |
-| `CONFIG_AUDIT` / `CONFIG_AUDITSYSCALL` | |
-| auditd の導入・起動・`auditctl -s` の `enabled` | |
-| `landlock_audit_exec`（root） | |
-| `escape_suite` opt-in の段（root） | |
-| `escape_suite` opt-in の段（非 root・ACL） | |
-| `LANDLOCK_ACCESS` の件数 | |
+`linux-env-probe.yml` を `workflow_dispatch` で回した 2 回の記録（Step Summary とジョブログから転記し、`auid` / `ses` は載せない。ジョブは `continue-on-error` のため run の結論は 2 回とも success だが、下の段は失敗している）。
+
+| 項目 | run [39882252287](https://github.com/Fandhe-AI/fandhe-container/actions/runs/39882252287) | run [41236591009](https://github.com/Fandhe-AI/fandhe-container/actions/runs/41236591009) |
+| ---- | ---- | ---- |
+| 日付・ブランチ | 2026-10-23・`ci/2483-escape-suite-kernel-audit-probe` | 2026-10-31・`ci/2016-escape-suite-platform-ci` |
+| イメージ | ubuntu-24.04（20261012.334.1） | ubuntu-24.04（20261026.354.1） |
+| kernel 版・ABI | 6.17.0-1022-azure・ABI 7 | 7.0.0-1017-azure・ABI 8 |
+| `CONFIG_AUDIT` / `CONFIG_AUDITSYSCALL` | `y` / `y` | `y` / `y` |
+| auditd の導入・起動・`auditctl -s` の `enabled` | 導入前は無し。`apt-get install` 成功・`active`・`enabled 1`（`lost 0`） | 同左 |
+| `landlock_audit_exec`（root） | 失敗（exit 101。`no LANDLOCK_ACCESS record ... after the exec'd denial`） | 同左 |
+| `escape_suite` opt-in の段（root） | 失敗（exit 101。ESC-01・07・10 が `MissingAudit { layer: "landlock" }`） | 同左 |
+| `escape_suite` opt-in の段（非 root・ACL） | 失敗（exit 101。`setfacl` は成功、同じ 3 件が `MissingAudit`） | 同左 |
+| `escape_suite` 既定の段（参考） | 非 root `14 of 17`・root `13 of 17`（当時は 17 ケース） | 非 root `15 of 18`・root `14 of 18`。どちらも `verdict=fail` なし |
+| `LANDLOCK_ACCESS` の件数 | 0 | 0 |
+
+判定（#2483）: GitHub ホステッドの ubuntu runner では、auditd が `enabled 1` で動いていても Landlock の拒否が audit ログに残らず、カーネル監査の段は通らない（原因は未調査）。そのため opt-in の段は `platform-ci` へ組み込まず、専用の CI 機も用意しない。ESC-01・07・10 の監査の照合は実機で手で回す（手順は [real-machine-tests.md](real-machine-tests.md) の `escape_suite` と本書のシナリオ A。実機の記録は #206・#2306）。`escape-suite-probe` は落ちない作りで退行の検知にならないため、リリース前に手動で回して上の行を確かめる（[ci.md](../../.claude/rules/ci.md)「3 OS CI」の release 前）。

@@ -48,7 +48,7 @@
 //! ファイルへの永続化とローテーション（1MiB × 3 世代等。権限・symlink 検証・ERR-1 形式のエラー込み）は
 //! [`rotating::RotatingFileSink`] が担う（SUP-7）。
 //!
-//! 書き込みバッファとフラッシュ制御（TASK-164.3）: [`LogSink::append`] の `Ok` は「sink が行を受理した」ことを表し、
+//! 書き込みバッファとフラッシュ制御（TASK-164.3）: [`LogSink::append`] の `Ok` は「sink が行を受理した」ことを表し（列つきの sink の例外は下記）、
 //! ディスクへの到達は保証しない。リーダーは (a) read のたびに（次の read がブロックしても受理済みの行が滞留しない）
 //! と (b) EOF・読み取りエラーでの終了前に [`LogSink::flush`] を呼ぶ（取消し後はリーダーからは呼ばない）。
 //! 取消しでは [`LogCapture::cancel`] が実行中の追記の完了後に flush する。まとめ書きは sink 内のバッファが担う。
@@ -59,8 +59,8 @@
 //!
 //! 出力先ごとの書き手（#4946・SUP-7・CRI-2）: 本番は各出力先（`@container-logs` と CRI ログ）を
 //! [`writer::QueuedLogSink`] で包み、捕捉リーダーは列へ渡すだけにする（片方の出力先が止まっても、もう片方と捕捉は止まらない）。
-//! この場合の `append` の `Ok` は「列が受理した」ことを表す。列が満杯なら書き手が進んでいる間は待ち、一定時間進まない
-//! ときだけ捨てる（捨てた行数は終了前の報告に載る。契約は [`writer`] のモジュール doc）。
+//! 列つきの sink での `append`・`append_part` の `Ok` と `Err`、`flush` の対象、破棄の記録の規則は
+//! `AGENTS.md` の「列つきの `LogSink` の `Ok`」の行を正とする（SUP-7・TASK-164.3・MS-9）。列の待ちと破棄の仕組みは [`writer`] のモジュール doc。
 //!
 //! # 読み出し（#1543・CLI-1・SUP-7）
 //! `logs` コマンドの読み出しは [`reader::read_container_log`] が担う。ディレクトリ契約は [`container_log_dir`]
@@ -759,6 +759,9 @@ pub trait LogSink: Send + Sync {
     /// 1 行（LF 抜き・[`MAX_LINE_BYTES`] 以下）を追記する。失敗は構造化エラーで返す（panic しない）。
     /// `Err` を返すと、そのストリームでは以後呼ばれない（残りの行は読み捨てられる）。
     ///
+    /// 列つきの sink（[`writer::QueuedLogSink`] とそれを包む `TeeLogSink`）での `Ok` と `Err` の意味は
+    /// `AGENTS.md` の「列つきの `LogSink` の `Ok`」の行を正とする（SUP-7・TASK-164.3・MS-9）。
+    ///
     /// 有限時間で戻ること。戻らない `append` はリーダースレッドとその枠（[`ReaderBudget`]）を占有し続け、
     /// パイプが詰まってコンテナ側の write を止める。[`LogCapture::drain`] は `append` の完了を期限を超えて待たない。
     ///
@@ -788,7 +791,7 @@ pub trait LogSink: Send + Sync {
     /// `append` が `Ok` を返した行を記録先へ書き出す（TASK-164.3・SUP-7）。既定は何もしない（バッファを持たない sink 用）。
     ///
     /// リーダーが read のたびと終了前に呼ぶ（[`LogCapture::cancel`] も取消し後に 1 回呼ぶ）。有限時間で戻ること。`Err` を返すと `append` と同様、
-    /// そのストリームでは以後 sink を呼ばない。
+    /// そのストリームでは以後 sink を呼ばない。列つきの sink での書き出しの対象は `AGENTS.md` の「列つきの `LogSink` の `Ok`」の行を正とする（MS-9）。
     fn flush(&self) -> Result<(), TraitError> {
         Ok(())
     }

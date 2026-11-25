@@ -348,6 +348,7 @@ REPAIR-7 の 5 段階ゲートのうち、(3) タイムアウト保護された�
 - root 権限・KVM・GPU・特定カーネル版数（Landlock ABI 等）・WSL2 を要するテストは、GitHub ホステッド runner で実行できないため既定のテスト集合から明示的に分離されているか確認する。分離の仕組み・実行コマンドは該当タスクで決め、`docs/verification/real-machine-tests.md` に追記する
 - 分離したテストに理由（必要な権限・環境）とビヘイビア ID が記されているか確認する。実機での実行結果は PR に記録する（PR 本文は AI レビューに届かないため、マージする担当が確かめる）
 - 既定のテスト集合で動くはずのテストを、CI 通過のために実機前提テストへ移す差分は P0
+- `escape_suite` のカーネル監査の opt-in の段と `landlock_audit_exec` は、2026-10 の `ubuntu-latest`（x86_64・ubuntu-24.04 イメージ）の計測で `LANDLOCK_ACCESS` が記録されず通らなかったため CI に入れていない（#2483。arm64 や更新後のイメージは未計測）。ESC-01・07・10 の監査は実機で回す（手順は `docs/verification/real-machine-tests.md` の `escape_suite`。CI が照合するのは全 18 ケースの結果がそれぞれの期待と一致することと、監査未検証 3 件の一覧）
 - 実機での実測・判定が「人間」担当のタスク（`.claude/rules/delegation-impl.md`「着手条件」）を、計測スクリプト準備を超えて Agent が単独で完了扱いにしていないか確認する
 
 試験ごとの必要環境・実行コマンド・成功の基準・照合する行は [docs/verification/real-machine-tests.md](docs/verification/real-machine-tests.md) に移した（AI PR レビューの読み込みが切り詰められるのを防ぐため。#3980・REPAIR-10）。新しい実機前提テストを足すときは、移し先へ項目を追記し、下の対応一覧にも試験名を足す。対応一覧は移し先の項目の先頭の名前を元の順序で並べたもの。

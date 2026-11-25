@@ -35,25 +35,26 @@
 
 ### D4. 時刻は捕捉側で取る
 
-- 現行: `LinePart` に `at`（捕捉リーダーが読み終えた時刻）を足し、`CriFileSink` はその時刻を CRI ログの時刻にする。1 回の read で読んだチャンクの断片は、すべて同じ時刻（読み終えた時刻）にする。列の満杯の待ちで、後ろの行の時刻がずれない
+- 現行: `LinePart` に `at`（捕捉リーダーが読み終えた時刻）を足し、`CriFileSink` はその時刻を CRI ログの時刻にする。1 回の read で読んだチャンクの断片は、すべて同じ時刻（読み終えた時刻）にする。列の満杯の待ちで、後ろの行の時刻がずれない。LF のない末尾を EOF で渡す断片も、末尾のバイトを受け取った最後の read の時刻にする（先行する行の満杯の待ちと、EOF までの待ちを足さない）
 - 理由: 書き手の遅れを時刻に載せない
-- 固定する試験: `cri2_4946_timestamp_is_taken_at_capture`
+- 固定する試験: `cri2_4946_timestamp_is_taken_at_capture`・`cri2_4946_eof_tail_keeps_its_read_time`
 
 ### D5. 書き手は start の後に作り、restart の停止の順で止める
 
 - 現行:
   - 書き手のスレッドは、最初の追記（start の後の捕捉）で作る。start の単一スレッドの区間には書き手が居ない（CORE-1）
   - 再 launch の区間は次の順で止める。捕捉の `quiesce_within` → seccomp の停止 → 書き手の `quiesce_writers`（列を書き切ってスレッドを止める）→ stderr → スレッド数の確認
-  - 書き手が `SETTLE_LIMIT` の中で止まらなければ、`FailedPrecondition`（`log writer threads did not settle before relaunch`）で launch しない。launch の成否によらず、attach の前にガード（`WritersResume`）で書き手を再開する
+  - 書き切りの待ちは、再 launch の期限の残りの半分まで（既定の 10 秒なら 5 秒。`writer_settle_budget`）。固定の `SETTLE_LIMIT`（1 秒）で打ち切ると、進んでいる書き手でも列が残れば launch を拒否するため。残りの半分は、続く stderr の停止と単一スレッドの確認（それぞれ `SETTLE_LIMIT` まで）と launch 自身に残す
+  - `CaptureHub::quiesce_writers` は出力先ごとの結果（`WriterReport`）を返し、launch してよいかは `LauncherRelauncher::relaunch` が決める（REPAIR-2）。止まらなかった出力先があれば、`FailedPrecondition`（`log writer threads did not settle before relaunch: <出力先>`）で launch しない。launch の成否によらず、attach の前にガード（`WritersResume`）で書き手を再開する
   - `TeeLogSink` は両方の書き手へ先に停止を求めてから待つ。片方が止まって期限を使い切っても、他方は同じ期限の中で止まる
   - 書き手が止まらず relaunch が失敗した後も、ガードが書き手を再開する。報告の `dropped_lines` は書き手ごとの累積で、relaunch のたびに同じ値が出うる
   - 停止は 2 種類（`WriterStop`）。一時停止（`Pause`）は restart の再 launch で使い、列を書き切って止め、後で再開する。最終停止（`Close`）は終了前に使い、新しい受理を締め切る。締め切り前に受理した断片は書き切る。再開しない
-  - 締め切りと同じロックの中で、行の途中のストリームに終端を積み、その行を捨てた行として 1 行数える。締め切り後の追記は `FailedPrecondition` の `Err` を返す。締め切りで閉じた行の残りは黙って捨て、次の行は捨てた行に数える。書き手が抜けた後に終端を積む場合は、書き手を作り直して書く（`P` だけで終わる行を残さない）
+  - 締め切りと同じロックの中で、行の途中のストリームに終端を積み、その行を捨てた行として 1 行数える（記録先が失敗済みなら積まない。開いた行は失敗が数え、列も捨てたため）。締め切り後の追記は `FailedPrecondition` の `Err` を返す。締め切りで閉じた行の残りは黙って捨て、次の行は捨てた行に数える。書き手が抜けた後に終端を積む場合は、書き手を作り直して書く（`P` だけで終わる行を残さない）
   - 終了時は、`CaptureHub::finish` が捕捉を畳んだ後に最終停止で書き手を止める。期限は「呼ばれた時点 + drain の上限」と「drain の後 500 ms」の遅い方。問題があれば `log_writer_finish` の行（書き切れなかった断片・捨てた行数・失敗のコード）で報告する
   - 正常経路以外の戻り（`run_supervised_with_health` の attach の失敗・seccomp の attach の失敗）も `finish` を通す。どの経路でも最後の参照が捨てられると、`Drop` が `close` と同じ最終停止を求める（待たない。一時停止中でも書き手を作る）。書き手は受理済みの列を書き切って抜ける
   - 書き手のスレッド名は `supervisor-logw`。Linux の comm（15 文字）で捕捉のスレッド（`supervisor-log-stdout` 等の comm は `supervisor-log-`）と区別できる
 - 理由: core の fork 経路は `Threads: 1` を要求する。書き手の停止の報告は stderr へ出るため、stderr の専用スレッドより先に止める。終了前に一時停止で止めると、止めた後の追記が列に残り、書かれず数えられずに消える
-- 固定する試験: `sup3_4946_quiesce_stops_thread_and_resume_restarts`・`sup7_4946_tee_pauses_both_before_waiting`・`sup7_4946_finish_and_quiesce_drive_queued_writers`（止まらなかった書き手の再開を含む）・`sup7_4946_close_rejects_after_cutoff_and_drains_accepted`・`cri2_4946_close_terminates_open_line_once`・`sup7_4946_drop_lets_writer_drain_and_exit`・`sup7_4946_drop_drains_paused_queue`。`LauncherRelauncher::relaunch` の単一スレッドの経路は既定の集合に単体試験が無く（従来から）、実機前提の `supervisor_bin_real` が通す。シナリオ A は稼働中の書き手スレッドと、LF なしの末尾が書き手を経て `@container-logs` のファイルへ 1 行届くことを、シナリオ C は再 launch の前後で各起動の末尾が 1 行ずつ届くことを照合する
+- 固定する試験: `sup3_4946_quiesce_stops_thread_and_resume_restarts`・`sup7_4946_tee_pauses_both_before_waiting`・`sup7_4946_finish_and_quiesce_drive_queued_writers`（止まらなかった書き手の再開を含む）・`sup7_4946_close_rejects_after_cutoff_and_drains_accepted`・`cri2_4946_close_terminates_open_line_once`・`sup4_4946_close_after_failure_does_not_terminate_open_line`・`sup3_4946_writer_settle_budget_is_half_of_remaining`・`sup7_4946_drop_lets_writer_drain_and_exit`・`sup7_4946_drop_drains_paused_queue`。`LauncherRelauncher::relaunch` の単一スレッドの経路は既定の集合に単体試験が無く（従来から）、実機前提の `supervisor_bin_real` が通す。シナリオ A は稼働中の書き手スレッドと、LF なしの末尾が書き手を経て `@container-logs` のファイルへ 1 行届くことを、シナリオ C は再 launch の前後で各起動の末尾が 1 行ずつ届くことを照合する
 
 ### D6. 記録先の失敗は固定する
 
@@ -79,7 +80,7 @@ MUST NOT（新しいログファイルを作らない）が掛かるのは、「
 
 - FS の中で止まった書き手は止められない。restart は書き手の停止待ちで `FailedPrecondition` になる。従来のスレッド数の確認で失敗するのと同じ帰結である。戻らない syscall の扱いは [#4947](https://github.com/Fandhe-AI/fandhe-container/issues/4947) で、本変更の後も要る
 - 遅いが進む出力先（2 秒に 1 件より速く進む FS）では、D2 のとおり待つため、捕捉ともう一方の出力先とコンテナの `write` もその速さに律速される。捨てずに受ける契約を優先した帰結である
-- 常駐メモリは、最大で列の上限（256 KiB）× 出力先の数（最大 2）× コンテナ数だけ増える（SUP-2・CORE-9）。詰まっていない出力先では、列はほぼ空のまま
+- 常駐メモリは、最大で列の上限（256 KiB）× 出力先の数（最大 2）× コンテナ数だけ増える（SUP-2・CORE-9）。詰まっていない出力先では、列はほぼ空のまま。書き手が列の外に持つ断片（書いている最中の 1 件と行の先頭断片）はこの値に含まない（[#4954](https://github.com/Fandhe-AI/fandhe-container/issues/4954)）
 - 終了時に列に残った断片は、停止の期限で書かれずに失われうる。数は `log_writer_finish` の `pending_parts`（書いている最中の 1 件を含む）で報告する
 - 記録先の flush の失敗で、前回の flush の成功から書いた行が失われたかは記録先のバッファ次第で、数えない。失敗のコードは `failed` と `TeeLogSink` の出力先の失敗の行で報告する（[#4953](https://github.com/Fandhe-AI/fandhe-container/issues/4953)）
 - 最終停止の後の追記は拒否する。`finish` は捕捉を畳んだ後に呼ぶため、正常経路では締め切りの後に届く追記は無い。drain の期限切れで取り消された捕捉の、取り消し後の追記だけがこれに当たり、捨てた行に数える

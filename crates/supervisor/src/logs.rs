@@ -1329,11 +1329,15 @@ struct LineSplitter<'a> {
     index: u64,
     /// 現在の行の先頭断片（`index > 0` の間だけ保持。行の終端・破棄・取消しで解放する）。
     head: Vec<u8>,
+    /// 今のチャンクを読み終えた時刻。チャンクの全断片の [`LinePart::at`] にする（列の満杯の待ちで後ろの行の時刻を
+    /// ずらさない。#4946・CRI-2）。
+    read_at: SystemTime,
     summary: StreamSummary,
 }
 
 impl LineSplitter<'_> {
     fn feed(&mut self, chunk: &[u8]) {
+        self.read_at = SystemTime::now();
         let mut segs = chunk.split(|b| *b == b'\n').peekable();
         while let Some(seg) = segs.next() {
             let mut rest = seg;
@@ -1403,7 +1407,7 @@ impl LineSplitter<'_> {
                 index: self.index,
                 end,
                 head: if self.index == 0 { &[] } else { &self.head },
-                at: SystemTime::now(),
+                at: self.read_at,
             };
             // 取消しの確認と「実行中」の計上を不可分にする（要求後に新しい追記を始めない）。
             let Some(appended) = self
@@ -1521,6 +1525,7 @@ fn pump(
         buf: Vec::new(),
         index: 0,
         head: Vec::new(),
+        read_at: SystemTime::now(),
         summary: StreamSummary::default(),
     };
     let mut chunk = [0u8; READ_CHUNK_BYTES];
@@ -1565,6 +1570,7 @@ fn pump(
         }
     }
     if (!sp.buf.is_empty() || sp.index > 0) && !sp.cancelled {
+        sp.read_at = SystemTime::now();
         sp.emit_part(PartEnd::Eof);
     }
     // EOF・読み取りエラーの単一出口。summary を返す（＝ drain 側が完了を観測する）前に書き出す。

@@ -150,8 +150,8 @@ fn sup7_4946_stuck_destination_does_not_block_capture_or_other_destination() {
         ("container_logs", true, 0)
     );
     assert_eq!((cri.destination, cri.settled), ("cri_log", false));
-    // 1 件は書き手の中、3 件は列（バイト上限）、残り 16 件を捨てた。
-    assert_eq!((cri.pending_parts, cri.dropped_lines), (3, 16));
+    // 1 件は書き手の中、3 件は列（バイト上限）、残り 16 件を捨てた。書いている最中の 1 件も `pending_parts` に数える。
+    assert_eq!((cri.pending_parts, cri.dropped_lines), (4, 16));
     stuck.open();
     let reports = tee.quiesce_writers(WriterStop::Pause, deadline());
     assert!(
@@ -173,8 +173,9 @@ fn sup7_4946_queue_limit_is_bytes_not_items() {
         q.append_part(StreamKind::Stdout, b"", part(0, PartEnd::Lf))
             .unwrap();
     }
+    // 書いている最中の 1 件と列の 1000 件。
     let r = q.quiesce(Instant::now());
-    assert_eq!((r.pending_parts, r.dropped_lines), (1000, 0));
+    assert_eq!((r.pending_parts, r.dropped_lines), (1001, 0));
     stuck.open();
     assert!(q.quiesce(deadline()).settled);
     q.resume();
@@ -190,7 +191,7 @@ fn sup7_4946_queue_limit_is_bytes_not_items() {
             .unwrap();
     }
     let r = q.quiesce(Instant::now());
-    assert_eq!((r.pending_parts, r.dropped_lines), (3, 2));
+    assert_eq!((r.pending_parts, r.dropped_lines), (4, 2));
     stuck.open();
     assert!(q.quiesce(deadline()).settled);
 }
@@ -581,4 +582,122 @@ fn sup7_4946_drop_lets_writer_drain_and_exit() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(sink.events(), vec!["part:a", "part:b", "flush"]);
+}
+
+/// SUP-7・REPAIR-5・#4946: 満杯で待つ追記は FIFO。先に待つ大きい断片を、後から来た他のストリームの小さい断片は
+/// 入る大きさでも追い越さない（大きい断片が待ち続けない）。
+#[test]
+fn sup7_4946_full_queue_waiters_are_fifo() {
+    let stuck = GateSink::new(false);
+    let q = QueuedLogSink::new(stuck.clone(), "cri_log").with_stall(TEST_LIMIT);
+    let big = vec![b'p'; MAX_LINE_BYTES];
+    q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
+        .unwrap();
+    stuck.wait_entered(1);
+    for _ in 0..3 {
+        q.append_part(StreamKind::Stdout, &big, part(0, PartEnd::Lf))
+            .unwrap();
+    }
+    let wait_tickets = |n: u64| {
+        let until = Instant::now() + TEST_LIMIT;
+        while q.shared.lock().next_ticket < n {
+            assert!(Instant::now() < until, "append never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    std::thread::scope(|s| {
+        let a = s.spawn(|| q.append_part(StreamKind::Stdout, &big, part(0, PartEnd::Lf)));
+        wait_tickets(1);
+        let b = s.spawn(|| q.append_part(StreamKind::Stderr, b"s", part(0, PartEnd::Lf)));
+        wait_tickets(2);
+        // 小さい断片は入る大きさだが、先に待つ断片の後ろに並んでいる。
+        assert_eq!(q.shared.lock().queue.len(), 3);
+        stuck.open();
+        assert!(a.join().unwrap().is_ok());
+        assert!(b.join().unwrap().is_ok());
+    });
+    let r = q.close(deadline());
+    assert_eq!((r.settled, r.dropped_lines), (true, 0));
+    let lens: Vec<usize> = stuck.got().iter().map(|g| g.bytes.len()).collect();
+    assert_eq!(
+        lens,
+        vec![
+            1,
+            MAX_LINE_BYTES,
+            MAX_LINE_BYTES,
+            MAX_LINE_BYTES,
+            MAX_LINE_BYTES,
+            1
+        ]
+    );
+}
+
+/// CRI-2・SUP-7・#4946: 最終停止の締め切りで、行の途中のストリームに終端を積んで 1 行と数える。書き手が抜けた後の
+/// 行の残りは黙って捨て（二重に数えない）、次の行は捨てた行に数える（終端は積まない）。`P` だけで終わる行を残さない。
+#[test]
+fn cri2_4946_close_terminates_open_line_once() {
+    let sink = GateSink::new(true);
+    let q = QueuedLogSink::new(sink.clone(), "cri_log");
+    let k = StreamKind::Stdout;
+    q.append_part(k, b"b", part(0, PartEnd::Continued)).unwrap();
+    let r = q.close(deadline());
+    assert_eq!((r.settled, r.dropped_lines), (true, 1));
+    for (bytes, p) in [
+        (&b"c"[..], part(1, PartEnd::Lf)),
+        (b"d", part(0, PartEnd::Lf)),
+    ] {
+        assert_eq!(
+            q.append_part(k, bytes, p).map_err(|e| e.code()),
+            Err(ErrorCode::FailedPrecondition)
+        );
+    }
+    let r = q.close(deadline());
+    assert_eq!((r.settled, r.dropped_lines, r.pending_parts), (true, 2, 0));
+    let shape: Vec<(Vec<u8>, PartEnd)> = sink.got().into_iter().map(|g| (g.bytes, g.end)).collect();
+    assert_eq!(
+        shape,
+        vec![
+            (b"b".to_vec(), PartEnd::Continued),
+            (Vec::new(), PartEnd::Lf)
+        ]
+    );
+}
+
+/// SUP-7・SUP-3・#4946: 一時停止中に積まれた断片も、最後の参照の破棄（最終停止）で書き手を作って書き切る。
+#[test]
+fn sup7_4946_drop_drains_paused_queue() {
+    let sink = StepSink::new();
+    sink.allow(usize::MAX);
+    let q = QueuedLogSink::new(sink.clone(), "container_logs");
+    q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
+        .unwrap();
+    assert!(q.quiesce(deadline()).settled);
+    q.append_part(StreamKind::Stdout, b"b", part(0, PartEnd::Lf))
+        .unwrap();
+    let shared = Arc::clone(&q.shared);
+    drop(q);
+    sink.wait_event("part:b");
+    let until = Instant::now() + TEST_LIMIT;
+    while shared.lock().alive {
+        assert!(Instant::now() < until, "writer never exited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(sink.events(), vec!["part:a", "flush", "part:b", "flush"]);
+}
+
+/// SUP-7・REPAIR-4・#4946: 書いている最中の断片は、列が空でも `flush` の印と `pending_parts` の対象になる。
+#[test]
+fn sup7_4946_inflight_part_counts_for_flush_and_pending() {
+    let sink = StepSink::new();
+    let q = QueuedLogSink::new(sink.clone(), "container_logs");
+    q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
+        .unwrap();
+    sink.wait_calls(1);
+    q.flush().unwrap();
+    assert_eq!(q.shared.lock().queue.len(), 1);
+    let r = q.quiesce(Instant::now() + Duration::from_millis(20));
+    assert_eq!((r.settled, r.pending_parts), (false, 1));
+    sink.allow(usize::MAX);
+    assert!(q.close(deadline()).settled);
+    assert_eq!(sink.events(), vec!["part:a", "flush"]);
 }

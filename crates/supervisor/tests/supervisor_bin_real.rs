@@ -20,7 +20,7 @@
 //! - シナリオ A（正常起動 → 監視 → 記録）: bin が `FCSUP1 OK <pid>` を報告し、状態が Running（pid 一致）で、ホストの
 //!   `/proc/<pid>/status` の `NSpid` 末尾が 1。プローブの終了を `monitor` が回収して状態が Stopped（終了コード 7）に
 //!   なり、bin が終了コード 0 で終わり、`/proc/<pid>` が消え、コンテナの出力（`READY`）がログ sink のファイルに残る。
-//!   出力先の書き手スレッド（`supervisor-log-writer`）が稼働中の supervisor に居て、LF なしの末尾 `TAIL_NO_LF` が書き手を経て
+//!   出力先の書き手スレッド（`supervisor-logw`）が稼働中の supervisor に居て、LF なしの末尾 `TAIL_NO_LF` が書き手を経て
 //!   終了時の最終停止で `@container-logs` のファイルへ 1 行だけ届く（SUP-7・REPAIR-5・#4946）
 //!   あわせて seccomp の通知経路を照合する（SEC-4・REPAIR-5・#2025）: プローブが呼んだ `kcmp` が `EPERM`（ログ sink の
 //!   `KCMP_ERRNO=1`）で返り、`<状態ルート>/@audit.log` に seccomp 層の行がちょうど 1 行（syscall 番号・arch・pid=1・コンテナ ID）
@@ -446,7 +446,8 @@ mod linux {
     }
 
     /// supervisor（`systemd-run --scope` は exec で置き換わるため子の pid がそのまま supervisor）に出力先の書き手スレッドが
-    /// 居ることを期限つきで待つ。comm は 15 文字で切れるため `supervisor-log-` の接頭辞で見る（#4946・SUP-7）。
+    /// 居ることを期限つきで待つ。comm（15 文字）の完全一致で見る（捕捉のスレッド `supervisor-log-stdout` 等は
+    /// comm が `supervisor-log-` になり一致しない。#4946・SUP-7）。
     fn wait_log_writer_thread(supervisor_pid: u32) {
         let deadline = Instant::now() + PROBE_LIFETIME;
         loop {
@@ -454,7 +455,7 @@ mod linux {
                 .map(|tasks| {
                     tasks.flatten().any(|t| {
                         std::fs::read_to_string(t.path().join("comm"))
-                            .is_ok_and(|c| c.starts_with("supervisor-log-"))
+                            .is_ok_and(|c| c.trim_end() == "supervisor-logw")
                     })
                 })
                 .unwrap_or(false);

@@ -11,17 +11,22 @@
 //!   1 件は受ける（[`super::MAX_LINE_BYTES`] 以下のため有界）。
 //! - 満杯のとき、書き手が進んでいる（書き終えた件数が増える）間は待つ。[`STALL_TIMEOUT`] の間 1 件も進まなかったときだけ
 //!   その断片を捨てる（追記の受理の契約〔`LogSink::append` の `Ok`〕を、即時の破棄で崩さない）。進まないまま続く追記は
-//!   待たずに捨てる。停止を最初に検知したとき、構造化ログ 1 行を stderr へ出す（REPAIR-4）。
+//!   待たずに捨てる。停止を最初に検知したとき、構造化ログ 1 行を stderr へ出す（REPAIR-4）。満杯で待つ追記は整理券で
+//!   FIFO に並べ、先に待つ追記が居る間は入る大きさの断片も後ろに並ぶ（大きい断片が他のストリームの小さい断片に
+//!   追い越され続けて待ち続けない。先頭が待つ間に列は縮む一方のため、空になれば必ず入る）。
 //! - 行の途中で捨てたら、その行に内容なしの終端（[`PartEnd::Lf`]。CRI ログでは空の `F`）を上限を無視して積み、
 //!   行の残りの断片は終端まで捨てる。行の頭から捨てた行は何も書かない。捨てた行数は [`WriterReport::dropped_lines`]。
 //! - 書き手は最初の追記でスレッドを作る（start の単一スレッドの区間より後。CORE-1）。止め方は 2 つ（[`WriterStop`]）。
 //!   - 一時停止（[`QueuedLogSink::quiesce`]。restart の再 launch の区間。SUP-3）: 列を書き切ってスレッドを止め、
 //!     [`QueuedLogSink::resume`] で再開する。停止中の追記は列へ積むだけでスレッドを作らず、満杯なら待たずに捨てる。
 //!   - 最終停止（[`QueuedLogSink::close`]。終了前の `CaptureHub::finish`）: 新しい受理を締め切り、締め切り前に受理した
-//!     断片を書き切ってスレッドを止める。再開しない。締め切り後の追記は `FailedPrecondition` の `Err` を返し、捨てた
-//!     行として数える（行の途中なら終端も積む）。期限で書き切れなかった断片は [`WriterReport::pending_parts`]。
-//!   - 最後の参照の破棄（`Drop`）でも最終停止を求める（待たない。早期の return で `finish` を通らない経路の後始末）。
-//! - `flush` は書き手を待たず、列へ flush の印を 1 件積む（直前が印なら積まない）。書き手は印の位置で記録先を flush する
+//!     断片を書き切ってスレッドを止める。再開しない。締め切りと同じロックの中で、行の途中のストリームに終端を積み、
+//!     その行を捨てた行として数える。締め切り後の追記は `FailedPrecondition` の `Err` を返し、捨てた行として数える
+//!     （締め切りで閉じた行の残りは数えない）。書き手が抜けた後でも、積んだ終端は書き手を作り直して書く。期限で
+//!     書き切れなかった断片（書いている最中の 1 件を含む）は [`WriterReport::pending_parts`]。
+//!   - 最後の参照の破棄（`Drop`）でも最終停止を求める（`close` と同じ締め切り。待たない。一時停止中でも書き手を作る。
+//!     早期の return で `finish` を通らない経路の後始末）。
+//! - `flush` は書き手を待たず、列へ flush の印を 1 件積む（直前が印なら積まない。書いている最中の断片も対象）。書き手は印の位置で記録先を flush する
 //!   ため、列が空になる前でも、それまでに受理した行は read ごとの flush（TASK-164.3・SUP-7）と同じ順で記録先から出る。
 //!   書き手は列が空になったときと、止まる前にも flush する。
 //! - 記録先の最初の失敗で失敗状態に固定し、列を捨て、以後の追記と `flush` は同じコードの `Err` を返す（`TeeLogSink` が
@@ -57,6 +62,10 @@ pub const ITEM_OVERHEAD_BYTES: usize = 64;
 
 /// 満杯の列で、書き手が 1 件も進まないまま待つ上限。超えたら断片を捨てる（REPAIR-5）。
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 書き手スレッドの名前。Linux の comm（15 文字）で捕捉のスレッド（`supervisor-log-stdout` 等）と区別できる長さにする
+/// （`supervisor_bin_real` が comm で数える）。
+const WRITER_THREAD_NAME: &str = "supervisor-logw";
 
 /// 書き手の止め方（モジュール doc「契約」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +154,11 @@ struct State {
     closed: bool,
     /// 書き手が記録先へ書いてから、まだ flush していない。
     unflushed: bool,
+    /// 書き手が列から取り出した断片を記録先へ書いている最中（列には無い。`flush` の印と `pending_parts` で数える）。
+    inflight: bool,
+    /// 満杯で待つ追記の整理券（FIFO。後から来た断片に追い越させない）。次に配る番号と、今積んでよい番号。
+    next_ticket: u64,
+    serving: u64,
     /// 書き手のスレッドが生きている（作ってから、抜ける直前まで）。
     alive: bool,
     handle: Option<JoinHandle<()>>,
@@ -231,6 +245,9 @@ impl QueuedLogSink {
                     paused: false,
                     closed: false,
                     unflushed: false,
+                    inflight: false,
+                    next_ticket: 0,
+                    serving: 0,
                     alive: false,
                     handle: None,
                 }),
@@ -285,7 +302,8 @@ impl QueuedLogSink {
                 .queue
                 .iter()
                 .filter(|e| matches!(e, Entry::Part(_)))
-                .count(),
+                .count()
+                .saturating_add(usize::from(st.inflight)),
             failed: st.failed,
         };
         drop(st);
@@ -302,7 +320,10 @@ impl QueuedLogSink {
         match stop {
             WriterStop::Pause => st.paused = true,
             WriterStop::Close => {
-                st.closed = true;
+                if !st.closed {
+                    st.closed = true;
+                    close_open_lines(&mut st);
+                }
                 // 一時停止中に積まれた断片も書き切る。
                 self.ensure_running(&mut st);
             }
@@ -329,7 +350,7 @@ impl QueuedLogSink {
         let shared = Arc::clone(&self.shared);
         let inner = Arc::clone(&self.inner);
         let spawned = std::thread::Builder::new()
-            .name("supervisor-log-writer".to_string())
+            .name(WRITER_THREAD_NAME.to_string())
             .spawn(move || run_writer(&shared, inner.as_ref()));
         match spawned {
             Ok(handle) => {
@@ -358,29 +379,38 @@ impl QueuedLogSink {
         if let Some(code) = st.failed {
             return Err(failed_error(code));
         }
-        let mut s = st.streams.get(i).copied().unwrap_or_default();
-        if starts_line {
-            // 終端の来なかった前の行（読み取りエラー）は従来どおり閉じない。新しい行は頭から扱う。
-            s = StreamState::default();
-        }
         if st.closed {
+            let s = stream_state(&st, i, starts_line);
             return Err(self.reject_closed(&mut st, i, s, end, at, stream));
         }
+        let mut s = stream_state(&st, i, starts_line);
         if s.skipping {
             s.skipping = end == PartEnd::Continued;
             set_stream(&mut st, i, s);
             return Ok(());
         }
         let cost = bytes.len().saturating_add(ITEM_OVERHEAD_BYTES);
+        // 満杯で待つときだけ整理券を取る。先に待つ追記が居る間は、入る大きさでも後ろに並ぶ（FIFO。待つ断片は列が
+        // 空くまでに必ず入る。他のストリームの小さい断片に追い越され続けない）。
+        let mut ticket: Option<u64> = None;
         let mut waited: Option<(u64, Instant)> = None;
         loop {
             if let Some(code) = st.failed {
                 return Err(failed_error(code));
             }
             if st.closed {
+                // 待つ間の締め切りで行が閉じられていれば、その状態から捨てる（締め切りが数え済みの行を二重に数えない）。
+                let s = stream_state(&st, i, starts_line);
                 return Err(self.reject_closed(&mut st, i, s, end, at, stream));
             }
-            if st.queue.is_empty() || st.queued_bytes.saturating_add(cost) <= QUEUE_LIMIT_BYTES {
+            let head = ticket.unwrap_or(st.next_ticket) == st.serving;
+            let fits =
+                st.queue.is_empty() || st.queued_bytes.saturating_add(cost) <= QUEUE_LIMIT_BYTES;
+            if head && fits {
+                if ticket.is_some() {
+                    st.serving = st.serving.wrapping_add(1);
+                    self.shared.progress.notify_all();
+                }
                 s.line_open = end == PartEnd::Continued;
                 set_stream(&mut st, i, s);
                 push(
@@ -401,10 +431,25 @@ impl QueuedLogSink {
                     None => Ok(()),
                 };
             }
+            if ticket.is_none() {
+                ticket = Some(st.next_ticket);
+                st.next_ticket = st.next_ticket.wrapping_add(1);
+            }
+            if !head {
+                // 先頭の追記が入るか捨てられると `progress` で起こされる。
+                st = self
+                    .shared
+                    .progress
+                    .wait_timeout(st, self.stall)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                continue;
+            }
             let now = Instant::now();
             let stalled = st.stalled_at == Some(st.done);
             let until = match waited {
-                // 待つ間に 1 件でも進めば、期限を測り直す（進んでいる間は待つ）。
+                // 待つ間に 1 件でも進めば、期限を測り直す（進んでいる間は待つ。先頭は後ろに追い越されないため、
+                // 列は進むたびに縮み、空になれば入る）。
                 Some((seen, until)) if seen == st.done => until,
                 _ => now.checked_add(self.stall).unwrap_or(now),
             };
@@ -416,8 +461,11 @@ impl QueuedLogSink {
                         report_stall(self.destination);
                     }
                 }
+                st.serving = st.serving.wrapping_add(1);
                 drop_part(&mut st, i, s, stream, end, at);
+                self.ensure_running(&mut st);
                 self.shared.work.notify_one();
+                self.shared.progress.notify_all();
                 return Ok(());
             }
             waited = Some((st.done, until));
@@ -445,6 +493,8 @@ impl QueuedLogSink {
             set_stream(st, i, s);
         } else {
             drop_part(st, i, s, stream, end, at);
+            // 書き手が抜けた後でも、積んだ終端を書く（`P` だけで終わる行を残さない）。
+            self.ensure_running(st);
             self.shared.work.notify_one();
         }
         TraitError::new(
@@ -461,6 +511,30 @@ fn failed_error(code: ErrorCode) -> TraitError {
 fn set_stream(st: &mut State, i: usize, s: StreamState) {
     if let Some(slot) = st.streams.get_mut(i) {
         *slot = s;
+    }
+}
+
+/// 捕捉側のストリームの状態。行の頭なら前の行の状態を捨てる（終端の来なかった前の行〔読み取りエラー〕は従来どおり
+/// 閉じない。新しい行は頭から扱う）。
+fn stream_state(st: &State, i: usize, starts_line: bool) -> StreamState {
+    if starts_line {
+        StreamState::default()
+    } else {
+        st.streams.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// 最終停止の締め切りで、行の途中のストリームに内容なしの終端を積み、その行を捨てた行として数える（行の残りの断片は
+/// 終端まで黙って捨てる）。締め切りと同じロックの中で呼ぶ。
+fn close_open_lines(st: &mut State) {
+    for (i, stream) in [StreamKind::Stdout, StreamKind::Stderr]
+        .into_iter()
+        .enumerate()
+    {
+        let s = st.streams.get(i).copied().unwrap_or_default();
+        if s.line_open {
+            drop_part(st, i, s, stream, PartEnd::Continued, SystemTime::now());
+        }
     }
 }
 
@@ -534,6 +608,7 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
         let inflight = match &entry {
             Entry::Part(item) => {
                 st.unflushed = true;
+                st.inflight = true;
                 item.end != PartEnd::Continued && !item.synthetic
             }
             Entry::Flush => false,
@@ -551,6 +626,7 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             Entry::Flush => Ok(()),
         };
         st = shared.lock();
+        st.inflight = false;
         if result.is_ok() && st.unflushed && st.queue.is_empty() {
             st.unflushed = false;
             drop(st);
@@ -631,12 +707,13 @@ impl LogSink for QueuedLogSink {
     }
 
     /// 書き手を待たず、flush の印を列へ積む（直前が印なら積まない。上限は無視し、印は断片 1 件ごとに高々 1 件）。
+    /// 列に断片が無くても、書き手が書いている最中の断片があれば積む（その断片の後で flush する）。
     fn flush(&self) -> Result<(), TraitError> {
         let mut st = self.shared.lock();
         if let Some(code) = st.failed {
             return Err(failed_error(code));
         }
-        if st.queue.iter().any(|e| matches!(e, Entry::Part(_)))
+        if (st.inflight || st.queue.iter().any(|e| matches!(e, Entry::Part(_))))
             && !matches!(st.queue.back(), Some(Entry::Flush))
         {
             push(&mut st, Entry::Flush);
@@ -663,11 +740,10 @@ impl LogSink for QueuedLogSink {
 }
 
 impl Drop for QueuedLogSink {
-    /// 最後の参照の破棄で最終停止を求める（待たない。書き手は受理済みの列を書き切って抜け、記録先を手放す）。
+    /// 最後の参照の破棄で最終停止を求める（[`Self::close`] と同じ締め切り。待たない。一時停止中でも書き手を作り、
+    /// 書き手は受理済みの列を書き切って抜け、記録先を手放す）。
     fn drop(&mut self) {
-        self.shared.lock().closed = true;
-        self.shared.work.notify_all();
-        self.shared.progress.notify_all();
+        self.request(WriterStop::Close);
     }
 }
 

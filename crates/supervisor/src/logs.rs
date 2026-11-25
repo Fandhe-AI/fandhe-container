@@ -1330,7 +1330,7 @@ struct LineSplitter<'a> {
     /// 現在の行の先頭断片（`index > 0` の間だけ保持。行の終端・破棄・取消しで解放する）。
     head: Vec<u8>,
     /// 今のチャンクを読み終えた時刻。チャンクの全断片の [`LinePart::at`] にする（列の満杯の待ちで後ろの行の時刻を
-    /// ずらさない。#4946・CRI-2）。
+    /// ずらさない。#4946・CRI-2）。EOF の断片も、末尾のバイトを受け取った最後の read のこの値を使う。
     read_at: SystemTime,
     summary: StreamSummary,
 }
@@ -1569,8 +1569,9 @@ fn pump(
             }
         }
     }
+    // EOF の断片の時刻は、末尾のバイトを受け取った read の時刻（`read_at` のまま。先行する行の満杯の待ちや EOF までの
+    // 待ちを足さない。#4946・CRI-2）。
     if (!sp.buf.is_empty() || sp.index > 0) && !sp.cancelled {
-        sp.read_at = SystemTime::now();
         sp.emit_part(PartEnd::Eof);
     }
     // EOF・読み取りエラーの単一出口。summary を返す（＝ drain 側が完了を観測する）前に書き出す。
@@ -2798,6 +2799,69 @@ mod tests {
             &gate,
             None,
         )
+    }
+
+    /// CRI-2・#4946: LF のない末尾断片（EOF で渡す）の時刻は、そのバイトを受け取った read の時刻のまま。先行する行の
+    /// 追記の待ち（満杯の列の模擬）と、EOF までの read の待ちを足さない。
+    #[test]
+    fn cri2_4946_eof_tail_keeps_its_read_time() {
+        /// 断片の `at` を記録し、先行する行の追記で 150 ms 待つ sink。
+        #[derive(Default)]
+        struct AtLog(Mutex<Vec<(Vec<u8>, PartEnd, SystemTime)>>);
+        impl LogSink for AtLog {
+            fn append(&self, _stream: StreamKind, _line: &[u8]) -> Result<(), TraitError> {
+                Ok(())
+            }
+            fn append_part(
+                &self,
+                _stream: StreamKind,
+                bytes: &[u8],
+                part: LinePart<'_>,
+            ) -> Result<(), TraitError> {
+                if part.end == PartEnd::Lf {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((bytes.to_vec(), part.end, part.at));
+                Ok(())
+            }
+        }
+        /// 1 回目で `a\ntail` を返し、2 回目は 150 ms 待ってから EOF を返す。
+        struct SlowEof(bool);
+        impl Read for SlowEof {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    std::thread::sleep(Duration::from_millis(150));
+                    return Ok(0);
+                }
+                let data = b"a\ntail";
+                let dst = buf.get_mut(..data.len()).unwrap_or(&mut []);
+                dst.copy_from_slice(data);
+                Ok(dst.len())
+            }
+        }
+        let sink = AtLog::default();
+        let gate = CancelGate::default();
+        let sum = pump(
+            Box::new(SlowEof(false)),
+            StreamKind::Stdout,
+            &sink,
+            &gate,
+            None,
+        );
+        assert_eq!(sum.lines(), 2);
+        let parts = sink.0.lock().unwrap().clone();
+        let [(a, a_end, a_at), (tail, tail_end, tail_at)] = parts.as_slice() else {
+            panic!("expected two parts, got {}", parts.len());
+        };
+        assert_eq!((a.as_slice(), *a_end), (b"a".as_slice(), PartEnd::Lf));
+        assert_eq!(
+            (tail.as_slice(), *tail_end),
+            (b"tail".as_slice(), PartEnd::Eof)
+        );
+        assert_eq!(tail_at, a_at);
     }
 
     /// 短い read の後と EOF で flush される。

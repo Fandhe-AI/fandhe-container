@@ -272,16 +272,17 @@ impl CaptureHub {
     /// 出力先ごとの書き手を `limit` まで待って止める（列を書き切ってスレッドを 0 にする。#4946・SUP-3・CORE-1）。
     ///
     /// 再起動の launch の直前に [`Self::quiesce_within`] の後で呼ぶ（core の fork 経路が `Threads: 1` を要求するため）。
-    /// 全出力先が止まれば `true`。止まらなかった（書き手が出力先の中で戻らない）ときは `false` で、問題のあった出力先を
-    /// `log_writer_relaunch` の行で報告する。止めた後の追記は列に積むだけで書かず、[`Self::resume_writers`] で書き手を
-    /// 作り直す（launch の成否によらず呼ぶ）。
-    pub fn quiesce_writers(&self, limit: Duration) -> bool {
+    /// 出力先ごとの停止の結果（[`WriterReport`]。止まったか・捨てた行・残った断片・失敗）を返し、問題のあった出力先を
+    /// `log_writer_relaunch` の行で報告する。launch してよいか（例: 全出力先が `settled`）は呼び出し元が決める
+    /// （REPAIR-2）。止めた後の追記は列に積むだけで書かず、[`Self::resume_writers`] で書き手を作り直す（launch の成否に
+    /// よらず呼ぶ）。
+    pub fn quiesce_writers(&self, limit: Duration) -> Vec<WriterReport> {
         let now = Instant::now();
         let reports = self
             .sink
             .quiesce_writers(WriterStop::Pause, now.checked_add(limit).unwrap_or(now));
         report_writers("log_writer_relaunch", &reports);
-        reports.iter().all(|r| r.settled)
+        reports
     }
 
     /// [`Self::quiesce_writers`] で止めた書き手を再開する（列に積まれた行があれば書き手を作る）。
@@ -836,7 +837,7 @@ mod tap_tests {
     }
 
     /// SUP-7・SUP-3・#4946: 書き手を挟んだ出力先でも、finish は捕捉を畳んだ後に列を書き切って書き手を止める。
-    /// 出力先の中で止まった書き手は relaunch 前の quiesce_writers が `false` を返し、門を開けた後は `true`。
+    /// 出力先の中で止まった書き手は relaunch 前の quiesce_writers が `settled: false` を返し、門を開けた後は `true`。
     #[test]
     fn sup7_4946_finish_and_quiesce_drive_queued_writers() {
         use crate::logs::writer::QueuedLogSink;
@@ -861,11 +862,20 @@ mod tap_tests {
         })
         .expect("attach");
         hub.quiesce_within(Duration::from_secs(5));
-        assert!(!hub.quiesce_writers(Duration::from_millis(50)));
+        let settled = |reports: Vec<crate::logs::writer::WriterReport>| -> Vec<(&str, bool)> {
+            reports.iter().map(|r| (r.destination, r.settled)).collect()
+        };
+        assert_eq!(
+            settled(hub.quiesce_writers(Duration::from_millis(50))),
+            vec![("cri_log", false)]
+        );
         // relaunch の失敗の後（`WritersResume` の Drop）と同じく、止まらなかった書き手を再開してから門を開ける。
         hub.resume_writers();
         stuck.open();
-        assert!(hub.quiesce_writers(Duration::from_secs(10)));
+        assert_eq!(
+            settled(hub.quiesce_writers(Duration::from_secs(10))),
+            vec![("cri_log", true)]
+        );
         hub.resume_writers();
         assert_eq!(stuck.lines(), 1);
     }

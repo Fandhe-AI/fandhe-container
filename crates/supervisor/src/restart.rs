@@ -1719,6 +1719,15 @@ impl LaunchedProcess for UnconfirmedLaunch {
     }
 }
 
+/// 再 launch の前に、出力先ごとの書き手が列を書き切るのに使ってよい時間（#4946・SUP-3・REPAIR-5）。
+///
+/// 書き手が進んでいる間は待つため、固定の `SETTLE_LIMIT` ではなく再 launch の期限の残りから割り当てる（既定 10 秒なら
+/// 5 秒）。残りの半分は、続く stderr の停止と単一スレッドの確認（それぞれ `SETTLE_LIMIT` まで）と launch 自身に残す。
+// ponytail: 半分の固定比。書き切りに要る時間を列の量から見積もる必要が出たら、出力先の書き込み速度で割り当てる。
+fn writer_settle_budget(remaining: Duration) -> Duration {
+    remaining / 2
+}
+
 impl Relauncher for LauncherRelauncher {
     /// 内側の launcher の時間上限の守り方を転送する（転送しないと `SelfBounded` が `CallerBounded` へ降格し、
     /// 単一スレッドを要求する本番 launcher が別スレッドから呼ばれて拒否される。#1816・#2043）。
@@ -1748,10 +1757,19 @@ impl Relauncher for LauncherRelauncher {
         let writers = match (self.single_thread, &self.capture) {
             (true, Some(hub)) => {
                 let guard = WritersResume(hub);
-                if !hub.quiesce_writers(remaining_now().min(crate::thread_settle::SETTLE_LIMIT)) {
+                let unsettled: Vec<&str> = hub
+                    .quiesce_writers(writer_settle_budget(remaining_now()))
+                    .iter()
+                    .filter(|r| !r.settled)
+                    .map(|r| r.destination)
+                    .collect();
+                if !unsettled.is_empty() {
                     return Err(TraitError::new(
                         ErrorCode::FailedPrecondition,
-                        "log writer threads did not settle before relaunch",
+                        format!(
+                            "log writer threads did not settle before relaunch: {}",
+                            unsettled.join(",")
+                        ),
                     ));
                 }
                 Some(guard)
@@ -1902,6 +1920,20 @@ impl Relauncher for LauncherRelauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SUP-3・REPAIR-5・#4946: 書き手の書き切りの予算は再 launch の期限の残りの半分（固定の 1 秒で打ち切らない）。
+    #[test]
+    fn sup3_4946_writer_settle_budget_is_half_of_remaining() {
+        assert_eq!(
+            writer_settle_budget(DEFAULT_RELAUNCH_TIMEOUT),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            writer_settle_budget(Duration::from_millis(3001)),
+            Duration::from_micros(1_500_500)
+        );
+        assert_eq!(writer_settle_budget(Duration::ZERO), Duration::ZERO);
+    }
 
     /// `launch_mode` だけを答えるフェイク（転送の照合用。#1816・REPAIR-5）。
     struct SelfBoundedFake;

@@ -322,7 +322,10 @@ impl QueuedLogSink {
             WriterStop::Close => {
                 if !st.closed {
                     st.closed = true;
-                    close_open_lines(&mut st);
+                    // 失敗済みなら開いた行は `fail` が数え、列も捨てた。終端を積むと二重に数え、書き手の居ない列に残る。
+                    if st.failed.is_none() {
+                        close_open_lines(&mut st);
+                    }
                 }
                 // 一時停止中に積まれた断片も書き切る。
                 self.ensure_running(&mut st);

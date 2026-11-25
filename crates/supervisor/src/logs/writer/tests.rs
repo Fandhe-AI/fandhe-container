@@ -426,6 +426,27 @@ fn sup4_4946_synthetic_terminator_is_not_counted_twice_on_failure() {
     assert_eq!(lost_lines(&VecDeque::new(), [true, false], true), 2);
 }
 
+/// SUP-4・REPAIR-4・#4946: 行の途中で記録先が失敗した後の最終停止は、開いた行に終端を積まない（失敗が既に数えて
+/// 列も捨てた。積むと二重に数え、書き手の居ない列に終端が残る）。
+#[test]
+fn sup4_4946_close_after_failure_does_not_terminate_open_line() {
+    let sink = GateSink::failing(ErrorCode::ResourceExhausted, true);
+    let q = QueuedLogSink::new(sink.clone(), "cri_log");
+    q.append_part(StreamKind::Stdout, b"head", part(0, PartEnd::Continued))
+        .unwrap();
+    let r = q.quiesce(deadline());
+    assert_eq!(
+        (r.settled, r.failed, r.dropped_lines, r.pending_parts),
+        (true, Some(ErrorCode::ResourceExhausted), 1, 0)
+    );
+    let r = q.close(deadline());
+    assert_eq!(
+        (r.settled, r.failed, r.dropped_lines, r.pending_parts),
+        (true, Some(ErrorCode::ResourceExhausted), 1, 0)
+    );
+    assert_eq!(sink.got().len(), 1);
+}
+
 /// 呼び出しの順（断片と flush）を記録し、`allowed` 件目以降の断片は増えるまで止める記録先。
 struct StepSink {
     allowed: Mutex<usize>,

@@ -207,12 +207,13 @@ impl LogSink for SlowSink {
     }
 }
 
-/// SUP-7・#4946: 満杯でも書き手が進んでいる間は待ち、1 件も捨てない（待ちの合計が上限を超えても、
-/// 進むたびに期限を測り直す。即時の破棄で append の受理の契約を崩さない）。
+/// SUP-7・#4946: 満杯でも、1 回の追記の期限までに書き手が空ければ待って受け、1 件も捨てない（待ちの合計が
+/// 上限を超えても、追記ごとの待ちは 1 件の書き込みぶんで期限に収まる）。
 #[test]
 fn sup7_4946_waits_while_writer_makes_progress() {
     let slow = Arc::new(SlowSink(Mutex::new(Vec::new())));
-    // 1 件 100 ms に対し上限 1 秒（10 倍の余裕）。列に入らない 12 件ぶん、待ちの合計は約 1.2 秒で上限を超える。
+    // 1 件 100 ms に対し上限 1 秒（10 倍の余裕）。列に入らない 12 件ぶん、待ちの合計は約 1.2 秒で上限を超えるが、
+    // 1 回の追記は 1 件の書き込み（約 100 ms）を待つだけ。
     let stall = Duration::from_secs(1);
     let q = QueuedLogSink::new(slow.clone(), "container_logs").with_stall(stall);
     let big = vec![b'z'; MAX_LINE_BYTES];
@@ -223,7 +224,7 @@ fn sup7_4946_waits_while_writer_makes_progress() {
         q.append_part(StreamKind::Stdout, &line, part(0, PartEnd::Lf))
             .unwrap();
     }
-    // 追記の待ちの合計が上限を超えていること（1 回の期限だけでは捨てていたはずの長さ）。
+    // 追記の待ちの合計が上限を超えていること（全体で 1 つの期限なら捨てていたはずの長さ）。
     assert!(started.elapsed() > stall, "elapsed={:?}", started.elapsed());
     let r = q.quiesce(deadline());
     assert_eq!((r.settled, r.dropped_lines, r.pending_parts), (true, 0, 0));
@@ -806,4 +807,31 @@ fn cri2_4946_stale_open_line_is_terminated_before_next_line() {
             (b"new".to_vec(), 0, PartEnd::Lf),
         ]
     );
+}
+
+/// SUP-7・REPAIR-5・#4946: 満杯の待ちの期限は追記ごとに 1 回だけ決め、書き手が進んでも測り直さない。進むが
+/// 1 回の期限では空かない追記は期限で捨て、待ちは期限で有界になる（`TeeLogSink` の他方と捕捉を長く止めない）。
+#[test]
+fn sup7_4946_wait_deadline_is_fixed_per_append_despite_progress() {
+    let slow = Arc::new(SlowSink(Mutex::new(Vec::new())));
+    // 1 件 100 ms に対し期限 200 ms。4 分の 1 の大きさの断片は 1 件空けば入る（約 100 ms で期限内）。
+    // 最大の断片は 4 件ぶん空くまで入らない（約 400 ms。進みで測り直すなら待って受けていた）。
+    let stall = Duration::from_millis(200);
+    let q = QueuedLogSink::new(slow.clone(), "container_logs").with_stall(stall);
+    let k = StreamKind::Stdout;
+    let quarter = vec![b'q'; MAX_LINE_BYTES / 4];
+    for _ in 0..16 {
+        q.append_part(k, &quarter, part(0, PartEnd::Lf)).unwrap();
+    }
+    let big = vec![b'b'; MAX_LINE_BYTES];
+    let started = Instant::now();
+    q.append_part(k, &big, part(0, PartEnd::Lf)).unwrap();
+    let waited = started.elapsed();
+    // 期限（200 ms）まで待って捨てる（進みで測り直すなら約 400 ms 待って受け、捨てた行は 0 になる）。時間の上限は
+    // 負荷で揺れるため、測り直しとの区別は捨てた行数で見る。
+    assert!(waited >= stall, "waited={waited:?}");
+    let r = q.quiesce(deadline());
+    assert_eq!((r.settled, r.dropped_lines, r.pending_parts), (true, 1, 0));
+    let lens: Vec<usize> = slow.0.lock().unwrap().iter().map(Vec::len).collect();
+    assert_eq!(lens, vec![MAX_LINE_BYTES / 4; 16]);
 }

@@ -9,11 +9,13 @@
 //! # 契約
 //! - 列の上限はバイト数（断片の長さ + [`ITEM_OVERHEAD_BYTES`]）で [`QUEUE_LIMIT_BYTES`]。列が空なら上限を超える断片も
 //!   1 件は受ける（[`super::MAX_LINE_BYTES`] 以下のため有界）。
-//! - 満杯のとき、書き手が進んでいる（書き終えた件数が増える）間は待つ。[`STALL_TIMEOUT`] の間 1 件も進まなかったときだけ
-//!   その断片を捨てる（追記の受理の契約〔`LogSink::append` の `Ok`〕を、即時の破棄で崩さない）。進まないまま続く追記は
-//!   待たずに捨てる。停止を最初に検知したとき、構造化ログ 1 行を stderr へ出す（REPAIR-4）。満杯で待つ追記は整理券で
-//!   FIFO に並べ、先に待つ追記が居る間は入る大きさの断片も後ろに並ぶ（大きい断片が他のストリームの小さい断片に
-//!   追い越され続けて待ち続けない。先頭が待つ間に列は縮む一方のため、空になれば必ず入る）。
+//! - 満杯のとき、書き手が空けるのを待つ。期限は追記ごとに 1 回だけ決め（満杯で整理券を取った時点 + [`STALL_TIMEOUT`]）、
+//!   書き手が進んでも測り直さない。期限までに入らなければその断片を捨てる（1 回の追記の待ちを有界にする。即時には捨てない）。
+//!   捨てた時点から書き手が 1 件も進まないまま続く追記は待たずに捨てる。期限で捨てたのが最初なら、構造化ログ 1 行を stderr へ
+//!   出す（REPAIR-4）。満杯で待つ追記は整理券で FIFO に並べ、先に待つ追記が居る間は入る大きさの断片も後ろに並ぶ（大きい
+//!   断片が他のストリームの小さい断片に追い越され続けない）。先頭でない待ちも同じ期限で打ち切る。
+//! - 列つきの出力先の `append` の `Ok` は「受理した」か「一時的な詰まりで捨てた」のどちらかを表す。捨てた行は
+//!   [`WriterReport::dropped_lines`] と `writer_stalled` の行で出す（区別して返す結果型は #4957）。
 //! - 行の途中で捨てたら、その行に内容なしの終端（[`PartEnd::Dropped`]。CRI ログでは空の `F`、`@container-logs` には
 //!   何も書かない）を上限を無視して積み、行の残りの断片は終端まで捨てる。行の頭から捨てた行は何も書かない。捨てた行数は [`WriterReport::dropped_lines`]。
 //! - 書き手は最初の追記でスレッドを作る（start の単一スレッドの区間より後。CORE-1）。止め方は 2 つ（[`WriterStop`]）。
@@ -39,7 +41,8 @@
 //! # 残る制約（REPAIR-3）
 //! - ファイルシステムの中で止まった書き手は止められない。restart は書き手の停止待ちで失敗する（従来の単一スレッドの
 //!   確認での失敗と同じ帰結）。戻らない syscall の扱いは #4947。
-//! - 遅いが進む出力先では待つため、捕捉ともう一方の出力先も、その速さに律速される（捨てずに受ける契約を優先する）。
+//! - 遅いが進む出力先では、1 回の追記ごとに最大 [`STALL_TIMEOUT`] 待つ。持続的に遅い出力先には、捕捉ともう一方の
+//!   出力先も追記のたびに律速される（断つのは #4958）。
 //! - 常駐メモリは最大で [`QUEUE_LIMIT_BYTES`] × 出力先の数（コンテナごと）だけ増える（SUP-2・CORE-9）。
 //! - 終了前に列に残った断片は、停止の期限で書かれずに失われうる（[`WriterReport::pending_parts`] で報告する）。
 
@@ -398,7 +401,9 @@ impl QueuedLogSink {
         // 満杯で待つときだけ整理券を取る。先に待つ追記が居る間は、入る大きさでも後ろに並ぶ（FIFO。待つ断片は列が
         // 空くまでに必ず入る。他のストリームの小さい断片に追い越され続けない）。
         let mut ticket: Option<u64> = None;
-        let mut waited: Option<(u64, Instant)> = None;
+        // 待ちの期限は整理券を取る時点で 1 回だけ決め、進みでは測り直さない（1 回の追記の待ちを [`STALL_TIMEOUT`] で
+        // 有界にする。片方の出力先の待ちで `TeeLogSink` の他方と捕捉を長く止めない）。
+        let mut until: Option<Instant> = None;
         loop {
             if let Some(code) = st.failed {
                 return Err(failed_error(code));
@@ -435,28 +440,29 @@ impl QueuedLogSink {
                     None => Ok(()),
                 };
             }
+            let now = Instant::now();
             if ticket.is_none() {
                 ticket = Some(st.next_ticket);
                 st.next_ticket = st.next_ticket.wrapping_add(1);
+                until = Some(now.checked_add(self.stall).unwrap_or(now));
             }
+            let until = until.unwrap_or(now);
             if !head {
-                // 先頭の追記が入るか捨てられると `progress` で起こされる。
+                // 先頭の追記が入るか捨てられると `progress` で起こされる。前に並ぶ追記の期限は自分より早いため、
+                // 期限を過ぎて先頭になれば、すぐ下の判定で捨てる（先頭でない待ちも同じ期限で打ち切る）。
+                let wait = match until.checked_duration_since(now) {
+                    Some(left) if !left.is_zero() => left,
+                    _ => self.stall,
+                };
                 st = self
                     .shared
                     .progress
-                    .wait_timeout(st, self.stall)
+                    .wait_timeout(st, wait)
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
                 continue;
             }
-            let now = Instant::now();
             let stalled = st.stalled_at == Some(st.done);
-            let until = match waited {
-                // 待つ間に 1 件でも進めば、期限を測り直す（進んでいる間は待つ。先頭は後ろに追い越されないため、
-                // 列は進むたびに縮み、空になれば入る）。
-                Some((seen, until)) if seen == st.done => until,
-                _ => now.checked_add(self.stall).unwrap_or(now),
-            };
             if st.paused || stalled || now >= until {
                 if !st.paused && !stalled {
                     st.stalled_at = Some(st.done);
@@ -472,7 +478,6 @@ impl QueuedLogSink {
                 self.shared.progress.notify_all();
                 return Ok(());
             }
-            waited = Some((st.done, until));
             st = self
                 .shared
                 .progress

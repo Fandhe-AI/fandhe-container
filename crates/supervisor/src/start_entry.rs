@@ -66,7 +66,8 @@
 //! # 未実装・残余（REPAIR-3）
 //! - **restart の再 launch**（#2043・SUP-3・CORE-1）: start と同じ launcher と `LaunchSpec` を使い、`SelfBounded` の launcher は
 //!   監視ループのスレッド（入口スレッド）で直接呼ぶ（`fandhe-relaunch` スレッドを作らない）。再 launch の直前に、
-//!   制御チャネルの accept スレッド（`PausableServer::pause`）・捕捉と seccomp 通知のスレッド・`stderr_sink` の専用スレッドを
+//!   制御チャネルの accept スレッド（`PausableServer::pause`）・捕捉と seccomp 通知のスレッド・出力先ごとの書き手（#4946）・
+//!   `stderr_sink` の専用スレッドを
 //!   止め、スレッド数が 1 に落ち着くのを有界に待ってから launch し、成否に関わらず再開する。止められなければ launch せず
 //!   `RelaunchFailed`（fail-closed。core の `Threads: 1` の検査は弱めない）。
 //!   healthcheck の定期実行スレッドは monitor の 1 回の呼び出しの間だけ回り、monitor が戻る前に止めて回収する（#2953。
@@ -3229,15 +3230,21 @@ mod linux {
                 config,
                 crate::logs::CONTAINER_LOG_OPEN_LOCK_WAIT,
             )?;
+            // 出力先ごとに専用の書き手を挟む（#4946・SUP-7・CRI-2）。捕捉側は列へ渡すだけで、片方の出力先が
+            // ファイルシステムの中で止まっても、もう片方と捕捉は止まらない。書き手のスレッドは最初の追記（start の後の
+            // 捕捉）で作られ、start の単一スレッドの区間には存在しない。
+            use crate::logs::writer::QueuedLogSink;
+            let sink: Arc<dyn LogSink> =
+                Arc::new(QueuedLogSink::new(Arc::new(sink), "container_logs"));
             let Some(cri_path) = &self.cri_log_path else {
-                return Ok(Some(Arc::new(sink)));
+                return Ok(Some(sink));
             };
             // 権限の確認は CRI ログを開く直前に行う（ambient capability つきで利用者指定のパスを開かない。fail-closed）。
             crate::logs::cri::deny_elevated_capabilities(&read_self_status()?)?;
             let cri_sink = crate::logs::cri::CriFileSink::open(cri_path)?;
             Ok(Some(Arc::new(crate::logs::cri::TeeLogSink::new(
-                Arc::new(sink),
-                Arc::new(cri_sink),
+                sink,
+                Arc::new(QueuedLogSink::new(Arc::new(cri_sink), "cri_log")),
             ))))
         }
 

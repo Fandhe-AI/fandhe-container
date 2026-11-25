@@ -57,6 +57,11 @@
 //! いない可能性があり、その行は [`StreamSummary::lines`] に数えたままで [`StreamSummary::discarded_lines`] には
 //! 計上されない（遡って数え直せないため。`error_code` が設定されることで失敗を知らせる）。
 //!
+//! 出力先ごとの書き手（#4946・SUP-7・CRI-2）: 本番は各出力先（`@container-logs` と CRI ログ）を
+//! [`writer::QueuedLogSink`] で包み、捕捉リーダーは列へ渡すだけにする（片方の出力先が止まっても、もう片方と捕捉は止まらない）。
+//! この場合の `append` の `Ok` は「列が受理した」ことを表す。列が満杯なら書き手が進んでいる間は待ち、一定時間進まない
+//! ときだけ捨てる（捨てた行数は終了前の報告に載る。契約は [`writer`] のモジュール doc）。
+//!
 //! # 読み出し（#1543・CLI-1・SUP-7）
 //! `logs` コマンドの読み出しは [`reader::read_container_log`] が担う。ディレクトリ契約は [`container_log_dir`]
 //! （`<state_root>/@container-logs`）、世代の並びは [`rotating`] の名前空間に従う。`--tail` / `--stream` / `--escape` /
@@ -84,6 +89,7 @@ pub mod cri;
 pub mod reader;
 pub mod rotating;
 pub mod tap;
+pub mod writer;
 
 #[cfg(all(test, unix))]
 mod sweep_tests;
@@ -525,7 +531,7 @@ use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
@@ -739,6 +745,9 @@ pub struct LinePart<'a> {
     pub end: PartEnd,
     /// その行の先頭断片（`index == 0` の断片）のバイト列。`index == 0` では空。
     pub head: &'a [u8],
+    /// 捕捉リーダーがこの断片を読み終えた時刻（#4946・CRI-2）。CRI ログのタイムスタンプに使う。
+    /// 書き手スレッド（[`writer::QueuedLogSink`]）が遅れて書いても、記録の時刻は捕捉の時刻のままにするため。
+    pub at: SystemTime,
 }
 
 /// 捕捉した行の記録先の拡張点。ファイル・ローテーション実装は [`rotating::RotatingFileSink`]（SUP-7・TASK-164.2）。
@@ -779,6 +788,22 @@ pub trait LogSink: Send + Sync {
     fn flush(&self) -> Result<(), TraitError> {
         Ok(())
     }
+
+    /// 書き手へ停止を求めるだけで待たない（[`Self::quiesce_writers`] の前段。複数の出力先を並べて止めるため）。
+    /// 既定は何もしない。
+    fn pause_writers(&self) {}
+
+    /// 専用の書き手スレッド（[`writer::QueuedLogSink`]）を持つ sink の、列を書き切ってスレッドを止める（#4946・SUP-3・SUP-7）。
+    ///
+    /// `deadline` までに書き手が止まらなければ待ちをやめて返す（REPAIR-5）。書き手ごとの結果を返す。
+    /// 既定は書き手を持たない sink 用で、何もせず空を返す。合成する sink（[`cri::TeeLogSink`]）は全出力先へ転送する。
+    fn quiesce_writers(&self, deadline: Instant) -> Vec<writer::WriterReport> {
+        let _ = deadline;
+        Vec::new()
+    }
+
+    /// [`Self::quiesce_writers`] で止めた書き手を再開する（次の追記でスレッドを作り直す）。既定は何もしない。
+    fn resume_writers(&self) {}
 }
 
 /// 行を記録せず捨てる [`LogSink`]（SUP-7・SUP-1・REPAIR-5）。
@@ -1370,6 +1395,7 @@ impl LineSplitter<'_> {
                 index: self.index,
                 end,
                 head: if self.index == 0 { &[] } else { &self.head },
+                at: SystemTime::now(),
             };
             // 取消しの確認と「実行中」の計上を不可分にする（要求後に新しい追記を始めない）。
             let Some(appended) = self

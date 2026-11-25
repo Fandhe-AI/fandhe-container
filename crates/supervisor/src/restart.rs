@@ -1537,6 +1537,15 @@ struct StderrResume {
     done: bool,
 }
 
+/// 再 launch の区間で止めた出力先ごとの書き手（#4946）を、ガードの破棄で再開する（早期 return を含む全経路）。
+struct WritersResume<'a>(&'a CaptureHub);
+
+impl Drop for WritersResume<'_> {
+    fn drop(&mut self) {
+        self.0.resume_writers();
+    }
+}
+
 /// 再開に失敗した新プロセスの回収に最低限与える待ち（期限を使い切っていても回収を試みる。REPAIR-5）。
 const MIN_TERMINATE_WAIT: Duration = Duration::from_secs(1);
 
@@ -1732,8 +1741,23 @@ impl Relauncher for LauncherRelauncher {
         if remaining_now().is_zero() {
             return Err(TraitError::new(ErrorCode::Timeout, "relaunch timed out"));
         }
-        // 単一スレッドで launch する区間。stderr の専用スレッドは最後に止める（上の quiesce の報告が stderr へ出るため）。
-        // ガードは launch の戻りで（成否・早期 return を問わず）stderr を再開する。
+        // 単一スレッドで launch する区間。先に出力先ごとの書き手を止め（列を書き切る。#4946）、stderr の専用スレッドは
+        // 最後に止める（上の quiesce と書き手の停止の報告が stderr へ出るため）。書き手が出力先の中で戻らないときは
+        // 今日のスレッド数の検査と同じく launch しない（止められない書き手は #4947 の範囲）。
+        // ガードは launch の戻りで（成否・早期 return を問わず）書き手と stderr を再開する。
+        let writers = match (self.single_thread, &self.capture) {
+            (true, Some(hub)) => {
+                let guard = WritersResume(hub);
+                if !hub.quiesce_writers(remaining_now().min(crate::thread_settle::SETTLE_LIMIT)) {
+                    return Err(TraitError::new(
+                        ErrorCode::FailedPrecondition,
+                        "log writer threads did not settle before relaunch",
+                    ));
+                }
+                Some(guard)
+            }
+            _ => None,
+        };
         let _resume = if self.single_thread {
             let remaining =
                 deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
@@ -1768,6 +1792,8 @@ impl Relauncher for LauncherRelauncher {
             timeout
         };
         let launched = self.launcher.launch(&self.spec, launch_timeout);
+        // 書き手は attach より前に再開する（新しい捕捉の行を書くため）。
+        drop(writers);
         // launch の戻り（成否を問わず）で stderr を再開する。以降の attach の報告は通常どおり出る。
         // 再開に失敗すると以降の報告が恒久的に記録されなくなる（REPAIR-4）ため、成功した新プロセスは回収して Err にする。
         let resumed = _resume.map(StderrResume::finish);

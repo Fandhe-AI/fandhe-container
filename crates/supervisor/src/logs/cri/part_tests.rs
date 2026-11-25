@@ -284,6 +284,7 @@ fn cri2_4582_append_part_rejects_lf_and_oversize() {
         index: 0,
         end,
         head: &[],
+        at: std::time::SystemTime::now(),
     };
     let e = sink
         .append_part(StreamKind::Stdout, b"SECRETab\ncd", part(PartEnd::Lf))

@@ -128,12 +128,17 @@ fn put_digits(buf: &mut [u8], start: usize, width: usize, mut value: i64) {
     }
 }
 
-/// 現在時刻の [`format_timestamp`]。時計がエポックより前なら 1970-01-01 に丸める（ログを止めない）。
-fn now_timestamp() -> [u8; CRI_TIMESTAMP_LEN] {
-    let since = std::time::SystemTime::now()
+/// `at` の [`format_timestamp`]。時計がエポックより前なら 1970-01-01 に丸める（ログを止めない）。
+fn timestamp_of(at: std::time::SystemTime) -> [u8; CRI_TIMESTAMP_LEN] {
+    let since = at
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or(Duration::ZERO);
     format_timestamp(since)
+}
+
+/// 現在時刻の [`format_timestamp`]。
+fn now_timestamp() -> [u8; CRI_TIMESTAMP_LEN] {
+    timestamp_of(std::time::SystemTime::now())
 }
 
 /// 1 レコード（`<ts> <stream> <tag> <chunk>\n`）を `out` へ追記する。
@@ -454,8 +459,14 @@ impl LogSink for CriFileSink {
             return Err(invalid("log line must not contain a line feed"));
         }
         let mut records = Vec::with_capacity(bytes.len() + CRI_TIMESTAMP_LEN + 8);
-        // 1 断片に 1 時刻（containerd と同じ）。
-        encode_part_records(stream, bytes, part.end, &now_timestamp(), &mut records);
+        // 1 断片に 1 時刻（containerd と同じ）。時刻は捕捉リーダーが読んだ時点（書き手の遅れを載せない。#4946）。
+        encode_part_records(
+            stream,
+            bytes,
+            part.end,
+            &timestamp_of(part.at),
+            &mut records,
+        );
         if records.is_empty() {
             return Ok(());
         }
@@ -587,6 +598,25 @@ impl LogSink for TeeLogSink {
 
     fn flush(&self) -> Result<(), TraitError> {
         self.each(|s| s.flush())
+    }
+
+    /// 失敗状態の出力先も含めて両方へ転送する（書き手スレッドを残さないため。#4946）。
+    fn quiesce_writers(&self, deadline: std::time::Instant) -> Vec<super::writer::WriterReport> {
+        // 両方へ先に停止を求めてから待つ（片方が止まっていても、他方の停止を同じ期限の中で進める）。
+        self.pause_writers();
+        let mut out = self.primary.quiesce_writers(deadline);
+        out.extend(self.secondary.quiesce_writers(deadline));
+        out
+    }
+
+    fn pause_writers(&self) {
+        self.primary.pause_writers();
+        self.secondary.pause_writers();
+    }
+
+    fn resume_writers(&self) {
+        self.primary.resume_writers();
+        self.secondary.resume_writers();
     }
 }
 

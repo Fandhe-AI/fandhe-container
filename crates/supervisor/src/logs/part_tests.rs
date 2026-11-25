@@ -219,7 +219,12 @@ fn sup7_cri2_4580_default_append_part_unit() {
     }
     let s = OnlyAppend::default();
     let k = StreamKind::Stdout;
-    let p = |index, end, head| LinePart { index, end, head };
+    let p = |index, end, head| LinePart {
+        index,
+        end,
+        head,
+        at: std::time::SystemTime::UNIX_EPOCH,
+    };
     s.append_part(k, b"x", p(0, PartEnd::Continued, b""))
         .unwrap();
     s.append_part(k, b"x", p(2, PartEnd::Continued, b"H"))

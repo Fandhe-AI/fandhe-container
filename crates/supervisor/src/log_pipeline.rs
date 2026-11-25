@@ -22,7 +22,7 @@
 //! - 出力は非信頼バイト列として不透明に扱い、supervisor 自身のログへ行内容を出さない。
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fandhe_container_core::oci_runtime::ContainerOutput;
 use fandhe_container_core::traits::TraitError;
@@ -30,6 +30,7 @@ use fandhe_container_core::traits::TraitError;
 use crate::logs::tap::{
     OutputTap, TapReporter, TapStats, TapStreams, TapSubscription, default_reporter,
 };
+use crate::logs::writer::WriterReport;
 use crate::logs::{CaptureSummary, LogCapture, LogSink, OutputStreams, ReaderBudget};
 
 /// `drain` の結果を構造化ログへ報告する（REPAIR-4）。
@@ -56,6 +57,24 @@ fn report_drain(event: &'static str, drained: &Result<CaptureSummary, TraitError
             "{{\"component\":\"supervisor\",\"event\":\"{event}\",\"stream\":\"{stream}\",\"code\":\"{code}\",\"discarded_lines\":{discarded}}}\n"
         );
         // 満杯・書き込み失敗でも処理は止めない（ログの欠落は許す）。
+        let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+    }
+}
+
+/// 出力先ごとの書き手の停止の結果のうち、問題のあったもの（書き切れなかった・捨てた行がある・失敗した）を
+/// 構造化ログへ報告する（#4946・SUP-7・REPAIR-4）。行の内容は出さない。問題が無ければ何も出さない。
+fn report_writers(event: &'static str, reports: &[WriterReport]) {
+    for r in reports {
+        if r.settled && r.dropped_lines == 0 && r.pending_parts == 0 && r.failed.is_none() {
+            continue;
+        }
+        let code = r
+            .failed
+            .map_or_else(|| "null".to_owned(), |c| format!("\"{}\"", c.as_str()));
+        let line = format!(
+            "{{\"component\":\"supervisor\",\"event\":\"{event}\",\"destination\":\"{}\",\"settled\":{},\"code\":{code},\"dropped_lines\":{},\"pending_parts\":{}}}\n",
+            r.destination, r.settled, r.dropped_lines, r.pending_parts
+        );
         let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
     }
 }
@@ -219,18 +238,52 @@ impl CaptureHub {
     /// `timeout` は `LogCapture::drain` の上限（`MAX_DRAIN_TIMEOUT`）に切り詰めて渡す。`StartTimeouts` の terminate は
     /// 最大 600 秒まで許すため、そのまま渡すと drain が `InvalidArgument` で EOF を待たず捕捉を取り消し、
     /// 正常終了でも末尾行が失われる（SUP-7・REPAIR-5）。
+    ///
+    /// 捕捉を畳んだ後（捕捉が無くても）、出力先ごとの書き手（[`crate::logs::writer::QueuedLogSink`]）に列を書き切らせて
+    /// 止める（#4946）。書き手の期限は「呼ばれた時点 + 上の drain の上限」と「drain の後 `PREVIOUS_DRAIN_TIMEOUT`」の
+    /// 遅い方（drain が上限まで使っても、詰まっていない書き手が列を書き切る時間を残す）。期限で書き切れなかった断片・
+    /// 満杯で捨てた行・書き手の失敗は `log_writer_finish` の行で報告する（列に残った行は失われる）。
     pub fn finish(&self, timeout: Duration) -> Option<Result<CaptureSummary, TraitError>> {
+        let started = Instant::now();
+        let budget = timeout.min(crate::logs::MAX_DRAIN_TIMEOUT);
         let live = self
             .live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        live.map(|(capture, tap)| {
+        let drained = live.map(|(capture, tap)| {
             tap.close_all();
-            let drained = capture.drain(timeout.min(crate::logs::MAX_DRAIN_TIMEOUT));
+            let drained = capture.drain(budget);
             report_drain("log_capture_finish_failed", &drained);
             drained
-        })
+        });
+        let now = Instant::now();
+        let deadline = started
+            .checked_add(budget)
+            .unwrap_or(now)
+            .max(now.checked_add(PREVIOUS_DRAIN_TIMEOUT).unwrap_or(now));
+        report_writers("log_writer_finish", &self.sink.quiesce_writers(deadline));
+        drained
+    }
+
+    /// 出力先ごとの書き手を `limit` まで待って止める（列を書き切ってスレッドを 0 にする。#4946・SUP-3・CORE-1）。
+    ///
+    /// 再起動の launch の直前に [`Self::quiesce_within`] の後で呼ぶ（core の fork 経路が `Threads: 1` を要求するため）。
+    /// 全出力先が止まれば `true`。止まらなかった（書き手が出力先の中で戻らない）ときは `false` で、問題のあった出力先を
+    /// `log_writer_relaunch` の行で報告する。止めた後の追記は列に積むだけで書かず、[`Self::resume_writers`] で書き手を
+    /// 作り直す（launch の成否によらず呼ぶ）。
+    pub fn quiesce_writers(&self, limit: Duration) -> bool {
+        let now = Instant::now();
+        let reports = self
+            .sink
+            .quiesce_writers(now.checked_add(limit).unwrap_or(now));
+        report_writers("log_writer_relaunch", &reports);
+        reports.iter().all(|r| r.settled)
+    }
+
+    /// [`Self::quiesce_writers`] で止めた書き手を再開する（列に積まれた行があれば書き手を作る）。
+    pub fn resume_writers(&self) {
+        self.sink.resume_writers();
     }
 }
 
@@ -777,5 +830,40 @@ mod tap_tests {
         wait_until("reader gone", || budget.live() == 0);
         assert_eof(&mut s);
         assert_eq!(sink.lines(), 0);
+    }
+
+    /// SUP-7・SUP-3・#4946: 書き手を挟んだ出力先でも、finish は捕捉を畳んだ後に列を書き切って書き手を止める。
+    /// 出力先の中で止まった書き手は relaunch 前の quiesce_writers が `false` を返し、門を開けた後は `true`。
+    #[test]
+    fn sup7_4946_finish_and_quiesce_drive_queued_writers() {
+        use crate::logs::writer::QueuedLogSink;
+        let inner = CountSink::new(true);
+        let hub = CaptureHub::new(Arc::new(QueuedLogSink::new(
+            inner.clone(),
+            "container_logs",
+        )));
+        hub.attach(ContainerOutput {
+            stdout: Some(Box::new(std::io::Cursor::new(b"a\nb\nc".to_vec()))),
+            stderr: None,
+        })
+        .expect("attach");
+        hub.finish(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(inner.lines(), 3);
+
+        let stuck = CountSink::new(false);
+        let hub = CaptureHub::new(Arc::new(QueuedLogSink::new(stuck.clone(), "cri_log")));
+        hub.attach(ContainerOutput {
+            stdout: Some(Box::new(std::io::Cursor::new(b"x\n".to_vec()))),
+            stderr: None,
+        })
+        .expect("attach");
+        hub.quiesce_within(Duration::from_secs(5));
+        assert!(!hub.quiesce_writers(Duration::from_millis(50)));
+        // relaunch の失敗の後（`WritersResume` の Drop）と同じく、止まらなかった書き手を再開してから門を開ける。
+        hub.resume_writers();
+        stuck.open();
+        assert!(hub.quiesce_writers(Duration::from_secs(10)));
+        hub.resume_writers();
+        assert_eq!(stuck.lines(), 1);
     }
 }

@@ -1,0 +1,392 @@
+//! [`QueuedLogSink`] の試験（#4946・SUP-7・CRI-2・SUP-4・REPAIR-5）。待ちはすべて期限つき。
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use fandhe_container_core::traits::{ErrorCode, TraitError};
+
+use super::*;
+use crate::logs::cri::TeeLogSink;
+use crate::logs::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, StreamKind};
+
+/// 試験の待ちの上限（これを超えたら止まったとみなして失敗させる）。
+const TEST_LIMIT: Duration = Duration::from_secs(10);
+
+/// 記録先に届いた断片。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Got {
+    bytes: Vec<u8>,
+    index: u64,
+    end: PartEnd,
+    head: Vec<u8>,
+    at: SystemTime,
+}
+
+/// 門が開くまで `append_part` を止める記録先（ファイルシステムの中で止まった書き手の代役）。
+struct GateSink {
+    open: Mutex<bool>,
+    cv: Condvar,
+    got: Mutex<Vec<Got>>,
+    fail_with: Option<ErrorCode>,
+}
+
+impl GateSink {
+    fn new(open: bool) -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(open),
+            cv: Condvar::new(),
+            got: Mutex::new(Vec::new()),
+            fail_with: None,
+        })
+    }
+
+    fn failing(code: ErrorCode) -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(true),
+            cv: Condvar::new(),
+            got: Mutex::new(Vec::new()),
+            fail_with: Some(code),
+        })
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    fn got(&self) -> Vec<Got> {
+        self.got.lock().unwrap().clone()
+    }
+
+    /// 1 件目が届く（書き手がその中で止まる）まで待つ。
+    fn wait_entered(&self, n: usize) {
+        let until = Instant::now() + TEST_LIMIT;
+        while self.got.lock().unwrap().len() < n {
+            assert!(Instant::now() < until, "writer never reached the sink");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl LogSink for GateSink {
+    fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+        unreachable!("the writer passes parts")
+    }
+
+    fn append_part(
+        &self,
+        _: StreamKind,
+        bytes: &[u8],
+        part: LinePart<'_>,
+    ) -> Result<(), TraitError> {
+        self.got.lock().unwrap().push(Got {
+            bytes: bytes.to_vec(),
+            index: part.index,
+            end: part.end,
+            head: part.head.to_vec(),
+            at: part.at,
+        });
+        if let Some(code) = self.fail_with {
+            return Err(TraitError::new(code, "test failure"));
+        }
+        let until = Instant::now() + TEST_LIMIT;
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            let left = until.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "gate never opened");
+            open = self.cv.wait_timeout(open, left).unwrap().0;
+        }
+        Ok(())
+    }
+}
+
+fn at(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+fn part(index: u64, end: PartEnd) -> LinePart<'static> {
+    LinePart {
+        index,
+        end,
+        head: &[],
+        at: at(7),
+    }
+}
+
+fn deadline() -> Instant {
+    Instant::now() + TEST_LIMIT
+}
+
+/// SUP-7・SUP-4・#4946: 止まった出力先（CRI ログの代役）があっても、捕捉側の追記は期限内に戻り、
+/// もう一方の出力先（`@container-logs` の代役）には全行が届く。止まった側は捨てた行数を報告する。
+#[test]
+fn sup7_4946_stuck_destination_does_not_block_capture_or_other_destination() {
+    let healthy = GateSink::new(true);
+    let stuck = GateSink::new(false);
+    let primary = Arc::new(QueuedLogSink::new(healthy.clone(), "container_logs"));
+    let secondary = Arc::new(
+        QueuedLogSink::new(stuck.clone(), "cri_log").with_stall(Duration::from_millis(100)),
+    );
+    let tee = TeeLogSink::new(primary.clone(), secondary.clone());
+    let line = vec![b'x'; MAX_LINE_BYTES];
+    let started = Instant::now();
+    for _ in 0..20 {
+        tee.append_part(StreamKind::Stdout, &line, part(0, PartEnd::Lf))
+            .expect("append");
+    }
+    // 停止の検知は 1 回だけ待つ（以後は待たずに捨てる）。
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    // 健全な側は十分な期限で、止まった側だけ短い期限で止める（負荷で健全な側の終了が遅れても揺れない）。
+    let ok = primary.quiesce(deadline());
+    let cri = secondary.quiesce(Instant::now() + Duration::from_millis(50));
+    assert_eq!(healthy.got().len(), 20);
+    assert_eq!(
+        (ok.destination, ok.settled, ok.dropped_lines),
+        ("container_logs", true, 0)
+    );
+    assert_eq!((cri.destination, cri.settled), ("cri_log", false));
+    // 1 件は書き手の中、3 件は列（バイト上限）、残り 16 件を捨てた。
+    assert_eq!((cri.pending_parts, cri.dropped_lines), (3, 16));
+    stuck.open();
+    let reports = tee.quiesce_writers(deadline());
+    assert!(
+        reports.iter().all(|r| r.settled && r.pending_parts == 0),
+        "{reports:?}"
+    );
+    assert_eq!(stuck.got().len(), 4);
+}
+
+/// SUP-7・REPAIR-5・#4946: 上限はバイト数。空行は 256 件を超えても積め（件数で切らない）、最大長の断片は 3 件で満杯になる。
+#[test]
+fn sup7_4946_queue_limit_is_bytes_not_items() {
+    let stuck = GateSink::new(false);
+    let q = QueuedLogSink::new(stuck.clone(), "cri_log").with_stall(Duration::from_millis(50));
+    q.append_part(StreamKind::Stdout, b"first", part(0, PartEnd::Lf))
+        .unwrap();
+    stuck.wait_entered(1);
+    for _ in 0..1000 {
+        q.append_part(StreamKind::Stdout, b"", part(0, PartEnd::Lf))
+            .unwrap();
+    }
+    let r = q.quiesce(Instant::now());
+    assert_eq!((r.pending_parts, r.dropped_lines), (1000, 0));
+    stuck.open();
+    assert!(q.quiesce(deadline()).settled);
+    q.resume();
+
+    let stuck = GateSink::new(false);
+    let q = QueuedLogSink::new(stuck.clone(), "cri_log").with_stall(Duration::from_millis(50));
+    let big = vec![b'y'; MAX_LINE_BYTES];
+    q.append_part(StreamKind::Stdout, &big, part(0, PartEnd::Lf))
+        .unwrap();
+    stuck.wait_entered(1);
+    for _ in 0..5 {
+        q.append_part(StreamKind::Stdout, &big, part(0, PartEnd::Lf))
+            .unwrap();
+    }
+    let r = q.quiesce(Instant::now());
+    assert_eq!((r.pending_parts, r.dropped_lines), (3, 2));
+    stuck.open();
+    assert!(q.quiesce(deadline()).settled);
+}
+
+/// 1 件ごとに少し止まる記録先（進んでいるが遅い）。
+struct SlowSink(Mutex<Vec<Vec<u8>>>);
+
+impl LogSink for SlowSink {
+    fn append(&self, _: StreamKind, line: &[u8]) -> Result<(), TraitError> {
+        std::thread::sleep(Duration::from_millis(100));
+        self.0.lock().unwrap().push(line.to_vec());
+        Ok(())
+    }
+}
+
+/// SUP-7・#4946: 満杯でも書き手が進んでいる間は待ち、1 件も捨てない（待ちの合計が上限を超えても、
+/// 進むたびに期限を測り直す。即時の破棄で append の受理の契約を崩さない）。
+#[test]
+fn sup7_4946_waits_while_writer_makes_progress() {
+    let slow = Arc::new(SlowSink(Mutex::new(Vec::new())));
+    // 1 件 100 ms に対し上限 1 秒（10 倍の余裕）。列に入らない 12 件ぶん、待ちの合計は約 1.2 秒で上限を超える。
+    let stall = Duration::from_secs(1);
+    let q = QueuedLogSink::new(slow.clone(), "container_logs").with_stall(stall);
+    let big = vec![b'z'; MAX_LINE_BYTES];
+    let started = Instant::now();
+    for i in 0..16u8 {
+        let mut line = big.clone();
+        line[0] = i;
+        q.append_part(StreamKind::Stdout, &line, part(0, PartEnd::Lf))
+            .unwrap();
+    }
+    // 追記の待ちの合計が上限を超えていること（1 回の期限だけでは捨てていたはずの長さ）。
+    assert!(started.elapsed() > stall, "elapsed={:?}", started.elapsed());
+    let r = q.quiesce(deadline());
+    assert_eq!((r.settled, r.dropped_lines, r.pending_parts), (true, 0, 0));
+    let firsts: Vec<u8> = slow.0.lock().unwrap().iter().map(|l| l[0]).collect();
+    assert_eq!(firsts, (0..16).collect::<Vec<u8>>());
+}
+
+/// SUP-7・CRI-2・#4946: 行の途中で捨てたら、その行に内容なしの終端（Lf）を書き、残りの断片と終端は捨てる。
+/// 書き手は断片の通し番号と先頭断片を組み直す。行の頭から捨てた行は何も書かない。次の行は頭から書く。
+#[test]
+fn cri2_4946_dropped_mid_line_gets_terminator() {
+    let stuck = GateSink::new(false);
+    let q = QueuedLogSink::new(stuck.clone(), "cri_log").with_stall(Duration::from_millis(50));
+    let big = vec![b'p'; MAX_LINE_BYTES];
+    let k = StreamKind::Stderr;
+    q.append_part(k, b"head", part(0, PartEnd::Continued))
+        .unwrap();
+    stuck.wait_entered(1);
+    for i in 1..=3 {
+        q.append_part(k, &big, part(i, PartEnd::Continued)).unwrap();
+    }
+    // 満杯: 捨てて終端を積む。以降の断片と行の終端は黙って捨てる。
+    q.append_part(k, &big, part(4, PartEnd::Continued)).unwrap();
+    q.append_part(k, b"rest", part(5, PartEnd::Lf)).unwrap();
+    // 停止のまま: 入らない次の行は頭から捨てる（終端は積まない）。
+    q.append_part(k, &big, part(0, PartEnd::Lf)).unwrap();
+    stuck.open();
+    let r = q.quiesce(deadline());
+    assert_eq!((r.settled, r.dropped_lines, r.pending_parts), (true, 2, 0));
+    q.resume();
+    q.append_part(k, b"next", part(0, PartEnd::Lf)).unwrap();
+    assert!(q.quiesce(deadline()).settled);
+    let got = stuck.got();
+    let shape: Vec<(u64, PartEnd, usize, usize)> = got
+        .iter()
+        .map(|g| (g.index, g.end, g.bytes.len(), g.head.len()))
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (0, PartEnd::Continued, 4, 0),
+            (1, PartEnd::Continued, MAX_LINE_BYTES, 4),
+            (2, PartEnd::Continued, MAX_LINE_BYTES, 4),
+            (3, PartEnd::Continued, MAX_LINE_BYTES, 4),
+            (4, PartEnd::Lf, 0, 4),
+            (0, PartEnd::Lf, 4, 0),
+        ]
+    );
+    assert_eq!(got.last().map(|g| g.bytes.as_slice()), Some(&b"next"[..]));
+    // 終端の時刻は捨てた断片の捕捉時刻（D4）。
+    assert_eq!(got.get(4).map(|g| g.at), Some(at(7)));
+}
+
+/// CRI-2・#4946: 捨てた行の終端は CRI ログで空の `F` になり、続きの `P` だけが残る行を作らない。
+#[cfg(unix)]
+#[test]
+fn cri2_4946_terminator_is_empty_f_record_in_cri_log() {
+    let mut out = Vec::new();
+    crate::logs::cri::encode_part_records(
+        StreamKind::Stdout,
+        b"",
+        PartEnd::Lf,
+        &crate::logs::cri::format_timestamp(Duration::ZERO),
+        &mut out,
+    );
+    assert_eq!(out, b"1970-01-01T00:00:00.000000000Z stdout F \n".to_vec());
+}
+
+/// CRI-2・#4946: 記録先へ渡す時刻は捕捉側の `LinePart::at`（書き手の遅れを載せない）。`append` は受けた時刻。
+#[test]
+fn cri2_4946_timestamp_is_taken_at_capture() {
+    let sink = GateSink::new(true);
+    let q = QueuedLogSink::new(sink.clone(), "cri_log");
+    q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
+        .unwrap();
+    let before = SystemTime::now();
+    q.append(StreamKind::Stdout, b"b").unwrap();
+    assert!(q.quiesce(deadline()).settled);
+    let got = sink.got();
+    assert_eq!(got.first().map(|g| g.at), Some(at(7)));
+    assert!(got.get(1).is_some_and(|g| g.at >= before), "{got:?}");
+}
+
+/// SUP-3・CORE-1・#4946: quiesce は列を書き切ってスレッドを止める。停止中の追記は積むだけでスレッドを作らず、
+/// resume で書く。スレッドは最初の追記まで作らない。
+#[test]
+fn sup3_4946_quiesce_stops_thread_and_resume_restarts() {
+    let sink = GateSink::new(true);
+    let q = QueuedLogSink::new(sink.clone(), "container_logs");
+    assert!(!q.shared.lock().alive);
+    q.append_part(StreamKind::Stdout, b"1", part(0, PartEnd::Lf))
+        .unwrap();
+    let r = q.quiesce(deadline());
+    assert_eq!((r.settled, r.pending_parts), (true, 0));
+    assert!(!q.shared.lock().alive);
+    assert!(q.shared.lock().handle.is_none());
+    q.append_part(StreamKind::Stdout, b"2", part(0, PartEnd::Lf))
+        .unwrap();
+    assert!(!q.shared.lock().alive);
+    assert_eq!(q.quiesce(deadline()).pending_parts, 1);
+    q.resume();
+    let r = q.quiesce(deadline());
+    assert_eq!((r.settled, r.pending_parts), (true, 0));
+    let bytes: Vec<Vec<u8>> = sink.got().into_iter().map(|g| g.bytes).collect();
+    assert_eq!(bytes, vec![b"1".to_vec(), b"2".to_vec()]);
+}
+
+/// SUP-3・CRI-2・#4946: 行の途中で停止と再開をまたいでも、書き手は断片の通し番号と先頭断片の組み直しを続ける。
+#[test]
+fn sup3_4946_resume_keeps_line_reassembly() {
+    let sink = GateSink::new(true);
+    let q = QueuedLogSink::new(sink.clone(), "container_logs");
+    q.append_part(StreamKind::Stdout, b"head", part(0, PartEnd::Continued))
+        .unwrap();
+    assert!(q.quiesce(deadline()).settled);
+    q.resume();
+    q.append_part(StreamKind::Stdout, b"tail", part(1, PartEnd::Lf))
+        .unwrap();
+    assert!(q.quiesce(deadline()).settled);
+    let got: Vec<(u64, Vec<u8>)> = sink.got().into_iter().map(|g| (g.index, g.head)).collect();
+    assert_eq!(got, vec![(0, Vec::new()), (1, b"head".to_vec())]);
+}
+
+/// SUP-7・SUP-3・#4946: `TeeLogSink` は両方の書き手へ先に停止を求めてから待つ。主出力が止まって期限を使い切っても、
+/// 健全な副出力は同じ期限の中で止まる。
+#[test]
+fn sup7_4946_tee_pauses_both_before_waiting() {
+    let stuck = GateSink::new(false);
+    let healthy = GateSink::new(true);
+    let tee = TeeLogSink::new(
+        Arc::new(QueuedLogSink::new(stuck.clone(), "container_logs")),
+        Arc::new(QueuedLogSink::new(healthy.clone(), "cri_log")),
+    );
+    tee.append_part(StreamKind::Stdout, b"x", part(0, PartEnd::Lf))
+        .unwrap();
+    stuck.wait_entered(1);
+    healthy.wait_entered(1);
+    let reports = tee.quiesce_writers(Instant::now() + Duration::from_millis(500));
+    let settled: Vec<(&str, bool)> = reports.iter().map(|r| (r.destination, r.settled)).collect();
+    assert_eq!(settled, vec![("container_logs", false), ("cri_log", true)]);
+    stuck.open();
+    assert!(tee.quiesce_writers(deadline()).iter().all(|r| r.settled));
+}
+
+/// SUP-4・REPAIR-4・#4946: 記録先の最初の失敗で失敗状態に固定し、以後の追記と flush は同じコードの `Err`。
+/// 報告には失敗のコードが載る。
+#[test]
+fn sup4_4946_inner_failure_is_sticky_and_reported() {
+    let sink = GateSink::failing(ErrorCode::ResourceExhausted);
+    let q = QueuedLogSink::new(sink.clone(), "cri_log");
+    q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
+        .unwrap();
+    let r = q.quiesce(deadline());
+    assert_eq!(
+        (r.settled, r.failed),
+        (true, Some(ErrorCode::ResourceExhausted))
+    );
+    q.resume();
+    let e = q
+        .append_part(StreamKind::Stdout, b"b", part(0, PartEnd::Lf))
+        .expect_err("failed state");
+    assert_eq!(e.code(), ErrorCode::ResourceExhausted);
+    assert_eq!(
+        q.flush().map_err(|e| e.code()),
+        Err(ErrorCode::ResourceExhausted)
+    );
+    assert_eq!(sink.got().len(), 1);
+}

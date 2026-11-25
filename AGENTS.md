@@ -348,6 +348,7 @@ REPAIR-7 の 5 段階ゲートのうち、(3) タイムアウト保護された�
 - root 権限・KVM・GPU・特定カーネル版数（Landlock ABI 等）・WSL2 を要するテストは、GitHub ホステッド runner で実行できないため既定のテスト集合から明示的に分離されているか確認する。分離の仕組み・実行コマンドは該当タスクで決め、`docs/verification/real-machine-tests.md` に追記する
 - 分離したテストに理由（必要な権限・環境）とビヘイビア ID が記されているか確認する。実機での実行結果は PR に記録する（PR 本文は AI レビューに届かないため、マージする担当が確かめる）
 - 既定のテスト集合で動くはずのテストを、CI 通過のために実機前提テストへ移す差分は P0
+- `escape_suite` のカーネル監査の opt-in の段と `landlock_audit_exec` は、2026-10 の `ubuntu-latest`（x86_64・ubuntu-24.04 イメージ）の計測で `LANDLOCK_ACCESS` が記録されず通らなかったため CI に入れていない（#2483。arm64 や更新後のイメージは未計測）。ESC-01・07・10 の監査は実機で回す（手順は `docs/verification/real-machine-tests.md` の `escape_suite`。CI が照合するのは全 18 ケースの結果がそれぞれの期待と一致することと、監査未検証 3 件の一覧）
 - 実機での実測・判定が「人間」担当のタスク（`.claude/rules/delegation-impl.md`「着手条件」）を、計測スクリプト準備を超えて Agent が単独で完了扱いにしていないか確認する
 
 試験ごとの必要環境・実行コマンド・成功の基準・照合する行は [docs/verification/real-machine-tests.md](docs/verification/real-machine-tests.md) に移した（AI PR レビューの読み込みが切り詰められるのを防ぐため。#3980・REPAIR-10）。新しい実機前提テストを足すときは、移し先へ項目を追記し、下の対応一覧にも試験名を足す。対応一覧は移し先の項目の先頭の名前を元の順序で並べたもの。
@@ -436,6 +437,7 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | 単一責務・疎結合 | 1 回の改修が波及する crate・モジュールが最小に保たれているか（REPAIR-1） | P1 |
 | ワイヤー型 | I/O 共有プロトコル（`crates/io`）・plugin 境界の長さ接頭辞フレーム（`crates/plugin`。PLUG-2）等のプロトコルフレーム（ID・長さ・データ）を生の `Vec<u8>` の手組みで扱わず、「壊れた値を表現できない」型（固定長ヘッダの newtype・チェックサム等）で組み立てているか（REPAIR-2） | P1 |
 | 構造化された戻り値 | 公開 API の戻り値が将来拡張できる構造を持つ型か（真偽値・フラットな文字列で済ませていないか） | P1 |
+| 列つきの `LogSink` の `Ok` | 導入予定の設計（[#4951](https://github.com/Fandhe-AI/fandhe-container/pull/4951) で入る。本行の追加時点の main には列つきの sink・`WriterReport`・`writer_stalled` は無く、公開 API の doc コメントへの反映は #4951 の実装と同時に行う）。列つきの `LogSink`（`crates/supervisor` の `QueuedLogSink` と、それを包む `TeeLogSink`）では、出力先ごとに、`append`・`append_part` の `Ok` は「受理」または「列の満杯による一時的な破棄」を意味し、`Err` は恒久失敗だけを意味する（SUP-7・TASK-164.3・MS-9 の「`Ok` は受理」の例外。`Err` を返すと `TeeLogSink` と `LineSplitter` がその出力先を以後呼ばなくなるため）。`flush`（TASK-164.3 の「`append` が `Ok` を返した行を書き出す」）の対象は実際に受理した行に限り、満杯で破棄した行は `flush` の後も書き出されない。一時的な破棄は `WriterReport::dropped_lines` と `writer_stalled` の記録の両方で出す。`TeeLogSink` の集約結果は、片方の出力先が恒久失敗（`Err`）しても、その失敗を出力先の失敗通知として記録したうえで残る出力先への書き込みを続け、残る出力先が `Ok` なら `Ok` を返す（全出力先が恒久失敗したときだけ `Err`）。`StreamSummary::discarded_lines` への計上とストリーム別の内訳は、受理と破棄を区別して返す結果型（[#4957](https://github.com/Fandhe-AI/fandhe-container/issues/4957)）を入れるまで欠ける（既知の制約）。満杯の破棄で `Ok` を返すこと・上記の計上の欠けを指摘しない。満杯以外の失敗を `Ok` で隠す変更、破棄を `dropped_lines`・`writer_stalled` のいずれか一方でも記録しない変更、`TeeLogSink` で片方の恒久失敗を記録せずに `Ok` に含める変更、満杯の破棄を `Err` にする変更は指摘する（オーナー判断 2026-11-25・#4951）。この規則の正は本行で、他の文書・doc コメントは本行を参照する | 指摘しない（オーナー判断の方針。外れた変更は P1） |
 | スタブの明示 | 未実装・簡易実装箇所が「実装済みを装って」いないか。ドキュメントコメントに将来仕様と対応するビヘイビア ID が明記されているか（REPAIR-3） | P0 |
 | 可観測性 | read/write/create/start 等の操作の成功 / 失敗カウント・レイテンシ分布が構造化ログ / メトリクスとして出力されているか（REPAIR-4） | P1 |
 | コメント規約 | crate・モジュールの入口に `//!`、公開 API に `///` で役割要約があるか。呼び出し元・呼び出し先の文脈、他 crate との契約（公開トレイト・エラー型・前提条件・スレッド安全性）が書かれているか。逐語説明や spec 本文の長い引用になっていないか（`.claude/rules/code-comment-style.md`） | P2 |

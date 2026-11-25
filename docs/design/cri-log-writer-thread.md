@@ -29,9 +29,9 @@
 
 ### D3. 行の途中で捨てたら、終端の F を書く
 
-- 現行: 行の途中で捨てたら、内容なしの終端（`PartEnd::Lf`。時刻は捨てた断片の捕捉時刻）を上限を無視して列へ積む。CRI ログでは空の `F` になる。行の残りの断片と終端は捨てる。行の頭から捨てた行は何も書かない。捨てた行数は `WriterReport::dropped_lines` で数え、終了前の報告に載せる
-- 理由: `P` だけで終わる行を残すと、読み手（kubelet の CRI ログの読み手）は、次の行の `P` / `F` を前の行の続きとして連結する
-- 固定する試験: `cri2_4946_dropped_mid_line_gets_terminator`・`cri2_4946_terminator_is_empty_f_record_in_cri_log`
+- 現行: 行の途中で捨てたら、内容なしの終端（`PartEnd::Dropped`。時刻は捨てた断片の捕捉時刻）を上限を無視して列へ積む。CRI ログでは空の `F` になる。既定の `append_part`（`@container-logs` の `RotatingFileSink`）は何も書かない。行の残りの断片と終端は捨てる。行の頭から捨てた行は何も書かない。捨てた行数は `WriterReport::dropped_lines` で数え、終了前の報告に載せる
+- 理由: `P` だけで終わる行を残すと、読み手（kubelet の CRI ログの読み手）は、次の行の `P` / `F` を前の行の続きとして連結する。終端を `PartEnd::Lf` にすると、既定の `append_part` が切り詰めた先頭を完結行として `@container-logs` に書く（読み取りエラーで捕捉側が捨てた行も、締め切りの終端で復活する）。そこで出力先ごとの扱いを `PartEnd` の変種で分ける
+- 固定する試験: `cri2_4946_dropped_mid_line_gets_terminator`・`cri2_4946_terminator_is_empty_f_record_in_cri_log`・`sup7_4946_dropped_terminator_writes_nothing_to_line_sink`。本番の `open_log_sink` が CRI ログを副の出力先へつなぐことは、実機前提の `supervisor_bin_real` のシナリオ A が `--cri-log-path` のファイルのレコード（`F`・`F`・`P`）で照合する
 
 ### D4. 時刻は捕捉側で取る
 
@@ -60,7 +60,8 @@
 
 - 現行: 記録先の最初の失敗で失敗状態に固定し、列を捨てる。以後の追記と `flush` は、同じコードの `Err` を返す。`TeeLogSink` は従来どおり、出力先の失敗として扱う
 - 失った行は重複なく数える。失敗した呼び出しの行（終端の断片なら 1 行）、列に残った行、書き手側で書きかけのまま終わる行を数える。満杯で捨てて数え済みの行は、列に積んだ合成の終端（印つき）で閉じたものとして扱い、二重に数えない
-- 固定する試験: `sup4_4946_inner_failure_is_sticky_and_reported`・`sup4_4946_synthetic_terminator_is_not_counted_twice_on_failure`
+- 列が空になった後の自動 flush の失敗は、書き終えた行を喪失と数えない（列内の flush の印の失敗と同じ扱い）
+- 固定する試験: `sup4_4946_inner_failure_is_sticky_and_reported`・`sup4_4946_synthetic_terminator_is_not_counted_twice_on_failure`・`sup4_4946_auto_flush_failure_does_not_count_written_line`
 
 ### D7. `flush_bounded` は残す
 

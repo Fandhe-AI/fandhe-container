@@ -268,7 +268,7 @@ fn cri2_4946_dropped_mid_line_gets_terminator() {
             (1, PartEnd::Continued, MAX_LINE_BYTES, 4),
             (2, PartEnd::Continued, MAX_LINE_BYTES, 4),
             (3, PartEnd::Continued, MAX_LINE_BYTES, 4),
-            (4, PartEnd::Lf, 0, 4),
+            (4, PartEnd::Dropped, 0, 4),
             (0, PartEnd::Lf, 4, 0),
         ]
     );
@@ -285,7 +285,7 @@ fn cri2_4946_terminator_is_empty_f_record_in_cri_log() {
     crate::logs::cri::encode_part_records(
         StreamKind::Stdout,
         b"",
-        PartEnd::Lf,
+        PartEnd::Dropped,
         &crate::logs::cri::format_timestamp(Duration::ZERO),
         &mut out,
     );
@@ -579,7 +579,7 @@ fn sup7_4946_close_rejects_after_cutoff_and_drains_accepted() {
         vec![
             (b"a".to_vec(), PartEnd::Lf),
             (b"b".to_vec(), PartEnd::Continued),
-            (Vec::new(), PartEnd::Lf),
+            (Vec::new(), PartEnd::Dropped),
         ]
     );
 }
@@ -679,7 +679,7 @@ fn cri2_4946_close_terminates_open_line_once() {
         shape,
         vec![
             (b"b".to_vec(), PartEnd::Continued),
-            (Vec::new(), PartEnd::Lf)
+            (Vec::new(), PartEnd::Dropped)
         ]
     );
 }
@@ -721,4 +721,60 @@ fn sup7_4946_inflight_part_counts_for_flush_and_pending() {
     sink.allow(usize::MAX);
     assert!(q.close(deadline()).settled);
     assert_eq!(sink.events(), vec!["part:a", "flush"]);
+}
+
+/// 既定の `append_part` だけを持つ記録先（`RotatingFileSink` の代役）。`append` に届いた行を記録する。
+#[derive(Default)]
+struct LineSink(Mutex<Vec<Vec<u8>>>);
+
+impl LogSink for LineSink {
+    fn append(&self, _: StreamKind, line: &[u8]) -> Result<(), TraitError> {
+        self.0.lock().unwrap().push(line.to_vec());
+        Ok(())
+    }
+}
+
+/// SUP-7・#4946: 書き手が積む捨てた行の終端（`PartEnd::Dropped`）は、既定の `append_part` の記録先
+/// （`@container-logs`）に何も書かない。読み取りエラーで終端の来ない行の先頭を、締め切りで完結行として残さない。
+/// 対照として、LF で終わった長い行は従来どおり先頭だけを 1 行として書く。
+#[test]
+fn sup7_4946_dropped_terminator_writes_nothing_to_line_sink() {
+    let sink = Arc::new(LineSink::default());
+    let q = QueuedLogSink::new(sink.clone(), "container_logs");
+    let k = StreamKind::Stdout;
+    q.append_part(k, b"long", part(0, PartEnd::Continued))
+        .unwrap();
+    q.append_part(k, b"rest", part(1, PartEnd::Lf)).unwrap();
+    q.append_part(k, b"broken", part(0, PartEnd::Continued))
+        .unwrap();
+    let r = q.close(deadline());
+    assert_eq!((r.settled, r.dropped_lines, r.pending_parts), (true, 1, 0));
+    assert_eq!(*sink.0.lock().unwrap(), vec![b"long".to_vec()]);
+}
+
+/// 追記は受け、`flush` だけが失敗する記録先。
+struct FlushFailSink;
+
+impl LogSink for FlushFailSink {
+    fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), TraitError> {
+        Err(TraitError::new(ErrorCode::Internal, "flush failed"))
+    }
+}
+
+/// SUP-4・#4946: 列が空になった後の自動 flush の失敗は、書き終えた行を喪失と数えず、失敗のコードを報告する
+/// （列内の flush の印の失敗と同じ扱い。flush の失敗で失う行の数え方は #4953）。
+#[test]
+fn sup4_4946_auto_flush_failure_does_not_count_written_line() {
+    let q = QueuedLogSink::new(Arc::new(FlushFailSink), "container_logs");
+    q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
+        .unwrap();
+    let r = q.close(deadline());
+    assert_eq!(
+        (r.settled, r.failed, r.dropped_lines, r.pending_parts),
+        (true, Some(ErrorCode::Internal), 0, 0)
+    );
 }

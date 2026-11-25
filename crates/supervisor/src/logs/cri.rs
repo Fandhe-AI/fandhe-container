@@ -175,9 +175,10 @@ pub fn encode_records(
 /// 捕捉側の 1 断片（[`LogSink::append_part`] の `bytes`。LF 抜き）を CRI のレコード列へ符号化して `out` へ追記する
 /// （純関数。containerd v2.1.0 の `redirectLogs` と同じ規則。CRI-2・SUP-7・#4582）。
 ///
-/// [`CRI_LOG_CHUNK_BYTES`] ごとに分け、`end` が [`PartEnd::Lf`] のときだけ最後のチャンクを `F`、それ以外
-/// （[`PartEnd::Continued`]・[`PartEnd::Eof`]・将来の変種）は全チャンクを `P` にする。空の `bytes` は `Lf` なら
-/// 内容なしの `F` 1 件（空行）、それ以外は何も書かない（空の `P` は雑音になるため。捕捉側は渡さない入力への防御）。
+/// [`CRI_LOG_CHUNK_BYTES`] ごとに分け、`end` が [`PartEnd::Lf`]・[`PartEnd::Dropped`] のときだけ最後のチャンクを `F`、
+/// それ以外（[`PartEnd::Continued`]・[`PartEnd::Eof`]・将来の変種）は全チャンクを `P` にする。空の `bytes` は
+/// `Lf`・`Dropped` なら内容なしの `F` 1 件（空行・捨てた行の終端）、それ以外は何も書かない（空の `P` は雑音になるため。
+/// 捕捉側は渡さない入力への防御）。
 /// 呼び出し側が LF を含む入力を弾いておくこと（[`CriFileSink`] の `append_part` が拒否する）。
 pub fn encode_part_records(
     stream: StreamKind,
@@ -188,11 +189,11 @@ pub fn encode_part_records(
 ) {
     // `PartEnd` は non_exhaustive: 未知の変種は行の終端と見なさず `P`（続きがあるものとして扱う）にする。
     let last_tag = match end {
-        PartEnd::Lf => b'F',
+        PartEnd::Lf | PartEnd::Dropped => b'F',
         _ => b'P',
     };
     if bytes.is_empty() {
-        if end == PartEnd::Lf {
+        if last_tag == b'F' {
             push_record(stream, b'F', bytes, timestamp, out);
         }
         return;

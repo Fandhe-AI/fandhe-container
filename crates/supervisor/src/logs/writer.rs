@@ -14,8 +14,8 @@
 //!   待たずに捨てる。停止を最初に検知したとき、構造化ログ 1 行を stderr へ出す（REPAIR-4）。満杯で待つ追記は整理券で
 //!   FIFO に並べ、先に待つ追記が居る間は入る大きさの断片も後ろに並ぶ（大きい断片が他のストリームの小さい断片に
 //!   追い越され続けて待ち続けない。先頭が待つ間に列は縮む一方のため、空になれば必ず入る）。
-//! - 行の途中で捨てたら、その行に内容なしの終端（[`PartEnd::Lf`]。CRI ログでは空の `F`）を上限を無視して積み、
-//!   行の残りの断片は終端まで捨てる。行の頭から捨てた行は何も書かない。捨てた行数は [`WriterReport::dropped_lines`]。
+//! - 行の途中で捨てたら、その行に内容なしの終端（[`PartEnd::Dropped`]。CRI ログでは空の `F`、`@container-logs` には
+//!   何も書かない）を上限を無視して積み、行の残りの断片は終端まで捨てる。行の頭から捨てた行は何も書かない。捨てた行数は [`WriterReport::dropped_lines`]。
 //! - 書き手は最初の追記でスレッドを作る（start の単一スレッドの区間より後。CORE-1）。止め方は 2 つ（[`WriterStop`]）。
 //!   - 一時停止（[`QueuedLogSink::quiesce`]。restart の再 launch の区間。SUP-3）: 列を書き切ってスレッドを止め、
 //!     [`QueuedLogSink::resume`] で再開する。停止中の追記は列へ積むだけでスレッドを作らず、満杯なら待たずに捨てる。
@@ -115,8 +115,6 @@ struct Item {
     end: PartEnd,
     /// 捕捉側の `index == 0`（行の頭）。書き手は断片の通し番号をここで 0 に戻す（読み取りエラーで終端の来ない行の後）。
     starts_line: bool,
-    /// 満杯・締め切りで行を捨てたときに積む内容なしの終端（行は捨てたときに数え済み）。
-    synthetic: bool,
     at: SystemTime,
 }
 
@@ -199,7 +197,8 @@ fn lost_lines(queue: &VecDeque<Entry>, mut open: [bool; 2], inflight: bool) -> u
             lost = lost.saturating_add(1);
             *o = false;
         }
-        if item.synthetic {
+        if item.end == PartEnd::Dropped {
+            // 満杯・締め切りで行を捨てたときに積んだ終端（行は捨てたときに数え済み）。
             *o = false;
         } else if item.end == PartEnd::Continued {
             *o = true;
@@ -423,7 +422,6 @@ impl QueuedLogSink {
                         bytes: bytes.to_vec(),
                         end,
                         starts_line,
-                        synthetic: false,
                         at,
                     }),
                 );
@@ -562,9 +560,8 @@ fn drop_part(
             Entry::Part(Item {
                 stream,
                 bytes: Vec::new(),
-                end: PartEnd::Lf,
+                end: PartEnd::Dropped,
                 starts_line: false,
-                synthetic: true,
                 // 捨てた断片の捕捉時刻（D4。書き手の遅れを載せない）。
                 at,
             }),
@@ -612,7 +609,7 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             Entry::Part(item) => {
                 st.unflushed = true;
                 st.inflight = true;
-                item.end != PartEnd::Continued && !item.synthetic
+                !matches!(item.end, PartEnd::Continued | PartEnd::Dropped)
             }
             Entry::Flush => false,
         };
@@ -630,8 +627,12 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
         };
         st = shared.lock();
         st.inflight = false;
+        let mut lost_inflight = inflight;
         if result.is_ok() && st.unflushed && st.queue.is_empty() {
             st.unflushed = false;
+            // 追記は済んでいる。flush の失敗では書き終えた行を喪失と数えない（列内の flush の印と同じ。
+            // flush の失敗で失う行の数え方は #4953）。
+            lost_inflight = false;
             drop(st);
             result = inner.flush();
             st = shared.lock();
@@ -639,7 +640,7 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
         st.done = st.done.wrapping_add(1);
         if let Err(e) = result {
             // 報告は TeeLogSink（次の追記）と終了前の報告（`WriterReport::failed`）が行う。
-            fail(&mut st, e.code(), open_lines(&lines), inflight);
+            fail(&mut st, e.code(), open_lines(&lines), lost_inflight);
         }
         shared.progress.notify_all();
     }

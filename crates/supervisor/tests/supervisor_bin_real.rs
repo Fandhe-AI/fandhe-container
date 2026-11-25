@@ -21,7 +21,8 @@
 //!   `/proc/<pid>/status` の `NSpid` 末尾が 1。プローブの終了を `monitor` が回収して状態が Stopped（終了コード 7）に
 //!   なり、bin が終了コード 0 で終わり、`/proc/<pid>` が消え、コンテナの出力（`READY`）がログ sink のファイルに残る。
 //!   出力先の書き手スレッド（`supervisor-logw`）が稼働中の supervisor に居て、LF なしの末尾 `TAIL_NO_LF` が書き手を経て
-//!   終了時の最終停止で `@container-logs` のファイルへ 1 行だけ届く（SUP-7・REPAIR-5・#4946）
+//!   終了時の最終停止で `@container-logs` のファイルへ 1 行だけ届く（SUP-7・REPAIR-5・#4946）。`--cri-log-path` で
+//!   渡した CRI ログには、同じ出力が別の書き手を経て `F`・`F`・`P`（末尾）の 3 レコードで届く（CRI-2・REPAIR-12・#4946）
 //!   あわせて seccomp の通知経路を照合する（SEC-4・REPAIR-5・#2025）: プローブが呼んだ `kcmp` が `EPERM`（ログ sink の
 //!   `KCMP_ERRNO=1`）で返り、`<状態ルート>/@audit.log` に seccomp 層の行がちょうど 1 行（syscall 番号・arch・pid=1・コンテナ ID）
 //!   届く。成功行の前に `seccomp denial returned EPERM and left exactly 1 record in @audit.log` を出す
@@ -443,6 +444,19 @@ mod linux {
                     .unwrap_or(0)
             })
             .sum()
+    }
+
+    /// CRI ログ（`<RFC3339Nano> <stream> <P|F> <内容>` の行）の時刻を除いた部分を順に返す。時刻が RFC3339Nano の
+    /// 固定長（30 バイト・末尾 `Z`）でない行は失敗させる（CRI-2・#4946）。LF なしの末尾は EOF で `P` になる。
+    fn cri_records(path: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(path).expect("read the CRI log");
+        text.lines()
+            .map(|l| {
+                let (ts, rest) = l.split_once(' ').expect("timestamp field");
+                assert!(ts.len() == 30 && ts.ends_with('Z'), "timestamp {ts:?}");
+                rest.to_string()
+            })
+            .collect()
     }
 
     /// supervisor（`systemd-run --scope` は exec で置き換わるため子の pid がそのまま supervisor）に出力先の書き手スレッドが
@@ -921,7 +935,10 @@ mod linux {
         let env = Env::new("a", true, Probe::Exit7);
         let id = format!("sba{}", std::process::id());
         env.create(&id);
-        let mut sup = spawn_supervisor(&env, &id, None);
+        // 本番の `open_log_sink` が CRI ログを `TeeLogSink` の副へつなぐことを、書き先のファイルで照合する（#4946・CRI-2）。
+        let cri_log = env.dir.join("cri").join("0.log");
+        let cri_arg = cri_log.to_str().expect("utf-8 cri log path");
+        let mut sup = spawn_supervisor_with(&env, &id, None, &["--cri-log-path", cri_arg]);
         let pid = match sup.report() {
             StartReport::Started { pid } => pid,
             other => panic!("expected OK, got {other:?}"),
@@ -963,6 +980,15 @@ mod linux {
             tail_records(&env, &id),
             1,
             "the tail without LF must reach the log file"
+        );
+        assert_eq!(
+            cri_records(&cri_log),
+            vec![
+                "stdout F KCMP_ERRNO=1".to_string(),
+                "stdout F READY".to_string(),
+                format!("stdout P {TAIL_NO_LF}"),
+            ],
+            "the CRI log must hold the same lines through its own writer"
         );
         verify_seccomp_audit(&env, &id, "KCMP_ERRNO=1", KCMP_NR, "kcmp");
         println!("supervisor_bin_real: scenario=A ok pid={pid} nspid={nspid:?}");

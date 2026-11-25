@@ -733,6 +733,10 @@ pub enum PartEnd {
     Lf,
     /// LF なしの EOF で終わった（行の最後の断片）。
     Eof,
+    /// 行の残りを捨てた（内容なし。書き手〔[`writer::QueuedLogSink`]〕が満杯・締め切り・読み取りエラーの後に積む終端。
+    /// #4946）。行は完結していないため、既定の [`LogSink::append_part`] は何も書かない（`@container-logs` に切り詰めた
+    /// 先頭を完結行として残さない）。CRI ログは書きかけの `P` を閉じるため空の `F` を書く。
+    Dropped,
 }
 
 /// 1 行の断片の位置情報（SUP-7・CRI-2。#4580）。捕捉リーダーが [`LogSink::append_part`] へ渡す。
@@ -766,7 +770,7 @@ pub trait LogSink: Send + Sync {
     /// [`PartEnd::Continued`]。読み取りエラーで終わった行は `Continued` しか届かず終端は来ない。
     ///
     /// 既定実装は行の終端まで追記を遅延し、現行の切り詰めと同じバイト列を [`Self::append`] へ渡す
-    /// （`Continued` では何もしない。終端で `index == 0` なら `bytes`、そうでなければ先頭断片 `part.head`）。
+    /// （`Continued`・[`PartEnd::Dropped`] では何もしない。終端で `index == 0` なら `bytes`、そうでなければ先頭断片 `part.head`）。
     /// `Err` の扱いと有限時間で戻ることは [`Self::append`] と同じ。
     fn append_part(
         &self,
@@ -775,7 +779,7 @@ pub trait LogSink: Send + Sync {
         part: LinePart<'_>,
     ) -> Result<(), TraitError> {
         match part.end {
-            PartEnd::Continued => Ok(()),
+            PartEnd::Continued | PartEnd::Dropped => Ok(()),
             _ if part.index == 0 => self.append(stream, bytes),
             _ => self.append(stream, part.head),
         }

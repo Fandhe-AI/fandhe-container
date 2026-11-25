@@ -40,9 +40,10 @@ impl GateSink {
         })
     }
 
-    fn failing(code: ErrorCode) -> Arc<Self> {
+    /// 門が開いた後に `code` で失敗する記録先（`open` が真なら最初から失敗する）。
+    fn failing(code: ErrorCode, open: bool) -> Arc<Self> {
         Arc::new(Self {
-            open: Mutex::new(true),
+            open: Mutex::new(open),
             cv: Condvar::new(),
             got: Mutex::new(Vec::new()),
             fail_with: Some(code),
@@ -86,9 +87,6 @@ impl LogSink for GateSink {
             head: part.head.to_vec(),
             at: part.at,
         });
-        if let Some(code) = self.fail_with {
-            return Err(TraitError::new(code, "test failure"));
-        }
         let until = Instant::now() + TEST_LIMIT;
         let mut open = self.open.lock().unwrap();
         while !*open {
@@ -96,7 +94,10 @@ impl LogSink for GateSink {
             assert!(!left.is_zero(), "gate never opened");
             open = self.cv.wait_timeout(open, left).unwrap().0;
         }
-        Ok(())
+        match self.fail_with {
+            Some(code) => Err(TraitError::new(code, "test failure")),
+            None => Ok(()),
+        }
     }
 }
 
@@ -152,7 +153,7 @@ fn sup7_4946_stuck_destination_does_not_block_capture_or_other_destination() {
     // 1 件は書き手の中、3 件は列（バイト上限）、残り 16 件を捨てた。
     assert_eq!((cri.pending_parts, cri.dropped_lines), (3, 16));
     stuck.open();
-    let reports = tee.quiesce_writers(deadline());
+    let reports = tee.quiesce_writers(WriterStop::Pause, deadline());
     assert!(
         reports.iter().all(|r| r.settled && r.pending_parts == 0),
         "{reports:?}"
@@ -359,25 +360,33 @@ fn sup7_4946_tee_pauses_both_before_waiting() {
         .unwrap();
     stuck.wait_entered(1);
     healthy.wait_entered(1);
-    let reports = tee.quiesce_writers(Instant::now() + Duration::from_millis(500));
+    let reports = tee.quiesce_writers(
+        WriterStop::Pause,
+        Instant::now() + Duration::from_millis(500),
+    );
     let settled: Vec<(&str, bool)> = reports.iter().map(|r| (r.destination, r.settled)).collect();
     assert_eq!(settled, vec![("container_logs", false), ("cri_log", true)]);
     stuck.open();
-    assert!(tee.quiesce_writers(deadline()).iter().all(|r| r.settled));
+    assert!(
+        tee.quiesce_writers(WriterStop::Pause, deadline())
+            .iter()
+            .all(|r| r.settled)
+    );
 }
 
 /// SUP-4・REPAIR-4・#4946: 記録先の最初の失敗で失敗状態に固定し、以後の追記と flush は同じコードの `Err`。
-/// 報告には失敗のコードが載る。
+/// 報告には失敗のコードと、失敗した呼び出しで失った行が載る。
 #[test]
 fn sup4_4946_inner_failure_is_sticky_and_reported() {
-    let sink = GateSink::failing(ErrorCode::ResourceExhausted);
+    let sink = GateSink::failing(ErrorCode::ResourceExhausted, true);
     let q = QueuedLogSink::new(sink.clone(), "cri_log");
     q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
         .unwrap();
     let r = q.quiesce(deadline());
+    // 失敗した呼び出しの行（列にはもう無い）も失った行に数える（REPAIR-4）。
     assert_eq!(
-        (r.settled, r.failed),
-        (true, Some(ErrorCode::ResourceExhausted))
+        (r.settled, r.failed, r.dropped_lines),
+        (true, Some(ErrorCode::ResourceExhausted), 1)
     );
     q.resume();
     let e = q
@@ -389,4 +398,187 @@ fn sup4_4946_inner_failure_is_sticky_and_reported() {
         Err(ErrorCode::ResourceExhausted)
     );
     assert_eq!(sink.got().len(), 1);
+}
+
+/// SUP-4・REPAIR-4・#4946: 満杯で捨てて数え済みの行の合成の終端が列に残ったまま記録先が失敗しても、その行を
+/// 二重に数えない（書きかけの行は合成の終端が閉じる）。
+#[test]
+fn sup4_4946_synthetic_terminator_is_not_counted_twice_on_failure() {
+    let sink = GateSink::failing(ErrorCode::ResourceExhausted, false);
+    let q = QueuedLogSink::new(sink.clone(), "cri_log").with_stall(Duration::from_millis(50));
+    let big = vec![b'q'; MAX_LINE_BYTES];
+    let k = StreamKind::Stdout;
+    q.append_part(k, b"head", part(0, PartEnd::Continued))
+        .unwrap();
+    sink.wait_entered(1);
+    for i in 1..=3 {
+        q.append_part(k, &big, part(i, PartEnd::Continued)).unwrap();
+    }
+    // 満杯: 捨てて数え（1 行）、合成の終端を積む。
+    q.append_part(k, &big, part(4, PartEnd::Continued)).unwrap();
+    sink.open();
+    let r = q.quiesce(deadline());
+    assert_eq!(
+        (r.settled, r.failed, r.dropped_lines, r.pending_parts),
+        (true, Some(ErrorCode::ResourceExhausted), 1, 0)
+    );
+    assert_eq!(lost_lines(&VecDeque::new(), [true, false], true), 2);
+}
+
+/// 呼び出しの順（断片と flush）を記録し、`allowed` 件目以降の断片は増えるまで止める記録先。
+struct StepSink {
+    allowed: Mutex<usize>,
+    cv: Condvar,
+    calls: Mutex<usize>,
+    events: Mutex<Vec<String>>,
+}
+
+impl StepSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            allowed: Mutex::new(0),
+            cv: Condvar::new(),
+            calls: Mutex::new(0),
+            events: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn allow(&self, n: usize) {
+        *self.allowed.lock().unwrap() = n;
+        self.cv.notify_all();
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn wait_calls(&self, n: usize) {
+        let until = Instant::now() + TEST_LIMIT;
+        while *self.calls.lock().unwrap() < n {
+            assert!(Instant::now() < until, "writer never entered call {n}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_event(&self, want: &str) {
+        let until = Instant::now() + TEST_LIMIT;
+        while !self.events().iter().any(|e| e == want) {
+            assert!(
+                Instant::now() < until,
+                "{want} never happened: {:?}",
+                self.events()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl LogSink for StepSink {
+    fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+        unreachable!("the writer passes parts")
+    }
+
+    fn append_part(&self, _: StreamKind, bytes: &[u8], _: LinePart<'_>) -> Result<(), TraitError> {
+        let n = {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            *calls - 1
+        };
+        let until = Instant::now() + TEST_LIMIT;
+        let mut allowed = self.allowed.lock().unwrap();
+        while n >= *allowed {
+            let left = until.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "step never allowed");
+            allowed = self.cv.wait_timeout(allowed, left).unwrap().0;
+        }
+        drop(allowed);
+        let text = String::from_utf8_lossy(bytes);
+        self.events.lock().unwrap().push(format!("part:{text}"));
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), TraitError> {
+        self.events.lock().unwrap().push("flush".to_string());
+        Ok(())
+    }
+}
+
+/// SUP-7・TASK-164.3・#4946: `flush` は列へ印を積み、書き手は印の位置で記録先を flush する。列が空になる前でも
+/// （後ろに未終端の行の断片が続いても）、それまでに受理した完結行は記録先から出る。続けての `flush` は印を増やさない。
+#[test]
+fn sup7_4946_flush_marker_flushes_before_queue_drains() {
+    let sink = StepSink::new();
+    let q = QueuedLogSink::new(sink.clone(), "container_logs");
+    let k = StreamKind::Stdout;
+    q.append_part(k, b"a", part(0, PartEnd::Lf)).unwrap();
+    sink.wait_calls(1);
+    q.append_part(k, b"b", part(0, PartEnd::Lf)).unwrap();
+    q.flush().unwrap();
+    q.flush().unwrap();
+    q.append_part(k, b"c", part(0, PartEnd::Continued)).unwrap();
+    // 書き手は 1 件目の中で止まっている。列は b・印・c（印は 1 件だけ）。
+    assert_eq!(q.shared.lock().queue.len(), 3);
+    sink.allow(2);
+    sink.wait_event("flush");
+    // c の中で止まっている間に、a・b は flush 済み。
+    assert_eq!(sink.events(), vec!["part:a", "part:b", "flush"]);
+    sink.allow(usize::MAX);
+    assert!(q.close(deadline()).settled);
+}
+
+/// SUP-7・REPAIR-4・#4946: 最終停止は新しい受理を締め切る。締め切り前に受理した断片は書き切り、締め切り後の追記は
+/// `FailedPrecondition` の `Err`。行の途中なら終端を積んで捨てた行に数える。再開しない。
+#[test]
+fn sup7_4946_close_rejects_after_cutoff_and_drains_accepted() {
+    let stuck = GateSink::new(false);
+    let q = QueuedLogSink::new(stuck.clone(), "container_logs");
+    let k = StreamKind::Stdout;
+    q.append_part(k, b"a", part(0, PartEnd::Lf)).unwrap();
+    stuck.wait_entered(1);
+    q.append_part(k, b"b", part(0, PartEnd::Continued)).unwrap();
+    q.request(WriterStop::Close);
+    let e = q
+        .append_part(k, b"c", part(1, PartEnd::Lf))
+        .expect_err("closed");
+    assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+    stuck.open();
+    let r = q.close(deadline());
+    assert_eq!((r.settled, r.pending_parts, r.dropped_lines), (true, 0, 1));
+    q.resume();
+    assert_eq!(
+        q.append_part(k, b"d", part(0, PartEnd::Lf))
+            .map_err(|e| e.code()),
+        Err(ErrorCode::FailedPrecondition)
+    );
+    let shape: Vec<(Vec<u8>, PartEnd)> =
+        stuck.got().into_iter().map(|g| (g.bytes, g.end)).collect();
+    assert_eq!(
+        shape,
+        vec![
+            (b"a".to_vec(), PartEnd::Lf),
+            (b"b".to_vec(), PartEnd::Continued),
+            (Vec::new(), PartEnd::Lf),
+        ]
+    );
+}
+
+/// SUP-7・REPAIR-5・#4946: 最後の参照を捨てると（早期の return で `finish` を通らない経路）、書き手は受理済みの列を
+/// 書き切って抜ける（待ち続けて記録先を握ったままにならない）。
+#[test]
+fn sup7_4946_drop_lets_writer_drain_and_exit() {
+    let sink = StepSink::new();
+    let q = QueuedLogSink::new(sink.clone(), "container_logs");
+    q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
+        .unwrap();
+    q.append_part(StreamKind::Stdout, b"b", part(0, PartEnd::Lf))
+        .unwrap();
+    let shared = Arc::clone(&q.shared);
+    drop(q);
+    sink.allow(usize::MAX);
+    let until = Instant::now() + TEST_LIMIT;
+    while shared.lock().alive {
+        assert!(Instant::now() < until, "writer never exited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(sink.events(), vec!["part:a", "part:b", "flush"]);
 }

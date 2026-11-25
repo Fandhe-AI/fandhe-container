@@ -601,17 +601,21 @@ impl LogSink for TeeLogSink {
     }
 
     /// 失敗状態の出力先も含めて両方へ転送する（書き手スレッドを残さないため。#4946）。
-    fn quiesce_writers(&self, deadline: std::time::Instant) -> Vec<super::writer::WriterReport> {
+    fn quiesce_writers(
+        &self,
+        stop: super::writer::WriterStop,
+        deadline: std::time::Instant,
+    ) -> Vec<super::writer::WriterReport> {
         // 両方へ先に停止を求めてから待つ（片方が止まっていても、他方の停止を同じ期限の中で進める）。
-        self.pause_writers();
-        let mut out = self.primary.quiesce_writers(deadline);
-        out.extend(self.secondary.quiesce_writers(deadline));
+        self.pause_writers(stop);
+        let mut out = self.primary.quiesce_writers(stop, deadline);
+        out.extend(self.secondary.quiesce_writers(stop, deadline));
         out
     }
 
-    fn pause_writers(&self) {
-        self.primary.pause_writers();
-        self.secondary.pause_writers();
+    fn pause_writers(&self, stop: super::writer::WriterStop) {
+        self.primary.pause_writers(stop);
+        self.secondary.pause_writers(stop);
     }
 
     fn resume_writers(&self) {

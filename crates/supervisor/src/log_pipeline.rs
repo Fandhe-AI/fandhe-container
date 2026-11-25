@@ -30,7 +30,7 @@ use fandhe_container_core::traits::TraitError;
 use crate::logs::tap::{
     OutputTap, TapReporter, TapStats, TapStreams, TapSubscription, default_reporter,
 };
-use crate::logs::writer::WriterReport;
+use crate::logs::writer::{WriterReport, WriterStop};
 use crate::logs::{CaptureSummary, LogCapture, LogSink, OutputStreams, ReaderBudget};
 
 /// `drain` の結果を構造化ログへ報告する（REPAIR-4）。
@@ -239,10 +239,10 @@ impl CaptureHub {
     /// 最大 600 秒まで許すため、そのまま渡すと drain が `InvalidArgument` で EOF を待たず捕捉を取り消し、
     /// 正常終了でも末尾行が失われる（SUP-7・REPAIR-5）。
     ///
-    /// 捕捉を畳んだ後（捕捉が無くても）、出力先ごとの書き手（[`crate::logs::writer::QueuedLogSink`]）に列を書き切らせて
-    /// 止める（#4946）。書き手の期限は「呼ばれた時点 + 上の drain の上限」と「drain の後 `PREVIOUS_DRAIN_TIMEOUT`」の
+    /// 捕捉を畳んだ後（捕捉が無くても）、出力先ごとの書き手（[`crate::logs::writer::QueuedLogSink`]）を最終停止する
+    /// （#4946。受理を締め切り、締め切り前に受理した断片を書き切って止める。再開しない）。書き手の期限は「呼ばれた時点 + 上の drain の上限」と「drain の後 `PREVIOUS_DRAIN_TIMEOUT`」の
     /// 遅い方（drain が上限まで使っても、詰まっていない書き手が列を書き切る時間を残す）。期限で書き切れなかった断片・
-    /// 満杯で捨てた行・書き手の失敗は `log_writer_finish` の行で報告する（列に残った行は失われる）。
+    /// 満杯・締め切りで捨てた行・書き手の失敗は `log_writer_finish` の行で報告する（列に残った行は失われる）。
     pub fn finish(&self, timeout: Duration) -> Option<Result<CaptureSummary, TraitError>> {
         let started = Instant::now();
         let budget = timeout.min(crate::logs::MAX_DRAIN_TIMEOUT);
@@ -262,7 +262,10 @@ impl CaptureHub {
             .checked_add(budget)
             .unwrap_or(now)
             .max(now.checked_add(PREVIOUS_DRAIN_TIMEOUT).unwrap_or(now));
-        report_writers("log_writer_finish", &self.sink.quiesce_writers(deadline));
+        report_writers(
+            "log_writer_finish",
+            &self.sink.quiesce_writers(WriterStop::Close, deadline),
+        );
         drained
     }
 
@@ -276,7 +279,7 @@ impl CaptureHub {
         let now = Instant::now();
         let reports = self
             .sink
-            .quiesce_writers(now.checked_add(limit).unwrap_or(now));
+            .quiesce_writers(WriterStop::Pause, now.checked_add(limit).unwrap_or(now));
         report_writers("log_writer_relaunch", &reports);
         reports.iter().all(|r| r.settled)
     }

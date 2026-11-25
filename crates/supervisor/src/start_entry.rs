@@ -2111,6 +2111,8 @@ pub fn run_supervised_with_health(
             &id,
             placement.as_ref(),
         );
+        // 書き手が先に作られていれば、早期の return でも有界の期限で書き切って止める（#4946・SUP-7・REPAIR-5）。
+        let _ = hub.finish(timeouts.terminate());
         return finish_disposed(
             &store,
             &id,
@@ -2140,6 +2142,10 @@ pub fn run_supervised_with_health(
                 &id,
                 placement.as_ref(),
             );
+            // 捕捉は始まっている。回収で EOF になった末尾の行を、有界の期限で書き切って止める（#4946・SUP-7・REPAIR-5）。
+            if let Some(logs) = &logs {
+                let _ = logs.finish(timeouts.terminate());
+            }
             return finish_disposed(
                 &store,
                 &id,

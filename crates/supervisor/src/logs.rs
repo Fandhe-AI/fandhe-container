@@ -791,18 +791,26 @@ pub trait LogSink: Send + Sync {
 
     /// 書き手へ停止を求めるだけで待たない（[`Self::quiesce_writers`] の前段。複数の出力先を並べて止めるため）。
     /// 既定は何もしない。
-    fn pause_writers(&self) {}
+    fn pause_writers(&self, stop: writer::WriterStop) {
+        let _ = stop;
+    }
 
     /// 専用の書き手スレッド（[`writer::QueuedLogSink`]）を持つ sink の、列を書き切ってスレッドを止める（#4946・SUP-3・SUP-7）。
     ///
+    /// `stop` が一時停止（restart の再 launch）か最終停止（終了前。受理を締め切り再開しない）かを選ぶ。
     /// `deadline` までに書き手が止まらなければ待ちをやめて返す（REPAIR-5）。書き手ごとの結果を返す。
     /// 既定は書き手を持たない sink 用で、何もせず空を返す。合成する sink（[`cri::TeeLogSink`]）は全出力先へ転送する。
-    fn quiesce_writers(&self, deadline: Instant) -> Vec<writer::WriterReport> {
-        let _ = deadline;
+    fn quiesce_writers(
+        &self,
+        stop: writer::WriterStop,
+        deadline: Instant,
+    ) -> Vec<writer::WriterReport> {
+        let _ = (stop, deadline);
         Vec::new()
     }
 
-    /// [`Self::quiesce_writers`] で止めた書き手を再開する（次の追記でスレッドを作り直す）。既定は何もしない。
+    /// 一時停止（[`Self::quiesce_writers`]）した書き手を再開する（次の追記でスレッドを作り直す）。最終停止した書き手は
+    /// 再開しない。既定は何もしない。
     fn resume_writers(&self) {}
 }
 

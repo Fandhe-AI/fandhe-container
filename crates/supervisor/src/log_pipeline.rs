@@ -285,6 +285,14 @@ impl CaptureHub {
         reports
     }
 
+    /// 出力先ごとの書き手へ一時停止を求めるだけで待たない（#4946・SUP-3・SUP-7）。
+    ///
+    /// 再起動で旧捕捉を [`Self::quiesce_within`] で畳む前に呼ぶ。満杯の列で待つ追記を待たずに捨てさせ、捕捉が drain の
+    /// 期限内に EOF まで進めるようにする（書き手は列を書き切る）。[`Self::resume_writers`] で再開する。
+    pub fn pause_writers(&self) {
+        self.sink.pause_writers(WriterStop::Pause);
+    }
+
     /// [`Self::quiesce_writers`] で止めた書き手を再開する（列に積まれた行があれば書き手を作る）。
     pub fn resume_writers(&self) {
         self.sink.resume_writers();

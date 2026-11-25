@@ -1739,6 +1739,13 @@ impl Relauncher for LauncherRelauncher {
         let deadline = Instant::now().checked_add(timeout);
         let remaining_now =
             || deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
+        // 旧捕捉の drain の前に書き手へ一時停止を求める。満杯で待つ追記は待たずに捨てて数え（捕捉が drain の期限内に
+        // EOF まで読み、他方の出力先にも後続行が届く）、書き手は列を書き切る（#4946・SUP-3・SUP-7）。全体の期限は
+        // 延ばさない。ガードは戻りで（成否・早期 return を問わず）書き手を再開する。
+        let writers = self.capture.as_ref().map(|hub| {
+            hub.pause_writers();
+            WritersResume(hub)
+        });
         if let Some(hub) = &self.capture {
             // 旧プロセスは回収済み。読み取りスレッドを残したまま fork しない（SUP-7）。待ちは再 launch の期限の残りまで。
             hub.quiesce_within(remaining_now());
@@ -1756,7 +1763,6 @@ impl Relauncher for LauncherRelauncher {
         // ガードは launch の戻りで（成否・早期 return を問わず）書き手と stderr を再開する。
         let writers = match (self.single_thread, &self.capture) {
             (true, Some(hub)) => {
-                let guard = WritersResume(hub);
                 let unsettled: Vec<&str> = hub
                     .quiesce_writers(writer_settle_budget(remaining_now()))
                     .iter()
@@ -1772,9 +1778,13 @@ impl Relauncher for LauncherRelauncher {
                         ),
                     ));
                 }
-                Some(guard)
+                writers
             }
-            _ => None,
+            // 単一スレッドを要求しない launcher では書き手を止めたまま launch しない（drain の後すぐ再開する）。
+            _ => {
+                drop(writers);
+                None
+            }
         };
         let _resume = if self.single_thread {
             let remaining =

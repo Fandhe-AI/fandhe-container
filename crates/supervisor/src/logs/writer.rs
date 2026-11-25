@@ -11,9 +11,12 @@
 //!   1 件は受ける（[`super::MAX_LINE_BYTES`] 以下のため有界）。
 //! - 満杯のとき、書き手が空けるのを待つ。期限は追記ごとに 1 回だけ決め（満杯で整理券を取った時点 + [`STALL_TIMEOUT`]）、
 //!   書き手が進んでも測り直さない。期限までに入らなければその断片を捨てる（1 回の追記の待ちを有界にする。即時には捨てない）。
-//!   捨てた時点から書き手が 1 件も進まないまま続く追記は待たずに捨てる。期限で捨てたのが最初なら、構造化ログ 1 行を stderr へ
-//!   出す（REPAIR-4）。満杯で待つ追記は整理券で FIFO に並べ、先に待つ追記が居る間は入る大きさの断片も後ろに並ぶ（大きい
-//!   断片が他のストリームの小さい断片に追い越され続けない）。先頭でない待ちも同じ期限で打ち切る。
+//!   捨てた時点から書き手が 1 件も進まないまま続く追記は待たずに捨てる。理由（期限・一時停止・停止の検知）によらず、
+//!   出力先で最初の破棄なら構造化ログ 1 行を stderr へ出す（REPAIR-4）。満杯で待つ追記は整理券で FIFO に並べ、先に待つ
+//!   追記が居る間は入る大きさの断片も後ろに並ぶ（大きい断片が他のストリームの小さい断片に追い越され続けない）。期限は
+//!   受理の直前にも確かめ、先頭でない待ちも同じ期限で打ち切る（整理券を取り消し、先頭が届いたら飛ばす）。
+//! - LF を含む入力（`append` は切り詰め後の範囲、`append_part` は断片全体）は列へ積まずに `InvalidArgument` で拒否する
+//!   （記録先と同じ拒否。書き手で拒否されて出力先ごと失敗状態にしない）。
 //! - 捨てた断片にも `Ok` を返し、捨てた行は [`WriterReport::dropped_lines`] と `writer_stalled` の行で出す。`Ok`・`Err` の
 //!   意味の正は `AGENTS.md` の「列つきの `LogSink` の `Ok`」の行（SUP-7・TASK-164.3・MS-9）。
 //! - 行の途中で捨てたら、その行に内容なしの終端（[`PartEnd::Dropped`]。CRI ログでは空の `F`、`@container-logs` には
@@ -46,7 +49,7 @@
 //! - 常駐メモリは最大で [`QUEUE_LIMIT_BYTES`] × 出力先の数（コンテナごと）だけ増える（SUP-2・CORE-9）。
 //! - 終了前に列に残った断片は、停止の期限で書かれずに失われうる（[`WriterReport::pending_parts`] で報告する）。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -160,6 +163,8 @@ struct State {
     /// 満杯で待つ追記の整理券（FIFO。後から来た断片に追い越させない）。次に配る番号と、今積んでよい番号。
     next_ticket: u64,
     serving: u64,
+    /// 期限で先頭になる前に取り消した整理券（`serving` が届いたら飛ばす。期限切れの待ちを順番に関係なく打ち切るため）。
+    abandoned: BTreeSet<u64>,
     /// 書き手のスレッドが生きている（作ってから、抜ける直前まで）。
     alive: bool,
     handle: Option<JoinHandle<()>>,
@@ -250,6 +255,7 @@ impl QueuedLogSink {
                     inflight: false,
                     next_ticket: 0,
                     serving: 0,
+                    abandoned: BTreeSet::new(),
                     alive: false,
                     handle: None,
                 }),
@@ -413,12 +419,15 @@ impl QueuedLogSink {
                 let s = stream_state(&st, i, starts_line);
                 return Err(self.reject_closed(&mut st, i, s, end, at, stream));
             }
+            let now = Instant::now();
+            // 期限は受理の直前にも確かめる（起きた時点で期限を過ぎていれば、入る大きさでも捨てる）。
+            let expired = until.is_some_and(|u| now >= u);
             let head = ticket.unwrap_or(st.next_ticket) == st.serving;
             let fits =
                 st.queue.is_empty() || st.queued_bytes.saturating_add(cost) <= QUEUE_LIMIT_BYTES;
-            if head && fits {
+            if head && fits && !expired {
                 if ticket.is_some() {
-                    st.serving = st.serving.wrapping_add(1);
+                    advance_serving(&mut st);
                     self.shared.progress.notify_all();
                 }
                 s.line_open = end == PartEnd::Continued;
@@ -440,48 +449,39 @@ impl QueuedLogSink {
                     None => Ok(()),
                 };
             }
-            let now = Instant::now();
             if ticket.is_none() {
                 ticket = Some(st.next_ticket);
                 st.next_ticket = st.next_ticket.wrapping_add(1);
                 until = Some(now.checked_add(self.stall).unwrap_or(now));
             }
-            let until = until.unwrap_or(now);
-            if !head {
-                // 先頭の追記が入るか捨てられると `progress` で起こされる。前に並ぶ追記の期限は自分より早いため、
-                // 期限を過ぎて先頭になれば、すぐ下の判定で捨てる（先頭でない待ちも同じ期限で打ち切る）。
-                let wait = match until.checked_duration_since(now) {
-                    Some(left) if !left.is_zero() => left,
-                    _ => self.stall,
-                };
-                st = self
-                    .shared
-                    .progress
-                    .wait_timeout(st, wait)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-                continue;
-            }
             let stalled = st.stalled_at == Some(st.done);
-            if st.paused || stalled || now >= until {
+            // 期限切れ・一時停止中・停止の検知済みなら、先頭でなくても待たずに捨てる（整理券は取り消して後ろを詰める）。
+            if expired || st.paused || stalled {
                 if !st.paused && !stalled {
                     st.stalled_at = Some(st.done);
-                    if !st.stall_reported {
-                        st.stall_reported = true;
-                        report_stall(self.destination);
-                    }
                 }
-                st.serving = st.serving.wrapping_add(1);
+                // 破棄は理由（期限・一時停止・停止の検知）によらず `writer_stalled` でも出す（出力先ごとに最初の 1 回）。
+                if !st.stall_reported {
+                    st.stall_reported = true;
+                    report_stall(self.destination);
+                }
+                if head {
+                    advance_serving(&mut st);
+                } else if let Some(t) = ticket {
+                    st.abandoned.insert(t);
+                }
                 drop_part(&mut st, i, s, stream, end, at);
                 self.ensure_running(&mut st);
                 self.shared.work.notify_one();
                 self.shared.progress.notify_all();
                 return Ok(());
             }
+            // 先頭なら書き手の進みで、先頭でなければ前の追記が入るか捨てられると `progress` で起こされる。
+            let left = until.map_or(self.stall, |u| u.saturating_duration_since(now));
             st = self
                 .shared
                 .progress
-                .wait_timeout(st, until.saturating_duration_since(now))
+                .wait_timeout(st, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -515,6 +515,14 @@ impl QueuedLogSink {
 
 fn failed_error(code: ErrorCode) -> TraitError {
     TraitError::new(code, "log destination writer is in failed state")
+}
+
+/// 先頭の整理券を進め、取り消し済みの整理券を飛ばす。
+fn advance_serving(st: &mut State) {
+    st.serving = st.serving.wrapping_add(1);
+    while st.abandoned.remove(&st.serving) {
+        st.serving = st.serving.wrapping_add(1);
+    }
 }
 
 fn set_stream(st: &mut State, i: usize, s: StreamState) {
@@ -710,6 +718,13 @@ impl LogSink for QueuedLogSink {
     fn append(&self, stream: StreamKind, line: &[u8]) -> Result<(), TraitError> {
         // 直接呼び出しでも列の 1 件を有界にする（記録先の `append` と同じ切り詰め）。
         let line = line.get(..MAX_LINE_BYTES).unwrap_or(line);
+        // 記録先が拒否する入力は列へ積まずに拒否する（書き手で拒否されると出力先ごと失敗状態になる）。
+        if line.contains(&b'\n') {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "log line must not contain a line feed",
+            ));
+        }
         self.enqueue(stream, line, PartEnd::Lf, true, SystemTime::now())
     }
 
@@ -723,6 +738,12 @@ impl LogSink for QueuedLogSink {
             return Err(TraitError::new(
                 ErrorCode::InvalidArgument,
                 "log line part exceeds the maximum length",
+            ));
+        }
+        if bytes.contains(&b'\n') {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "log line must not contain a line feed",
             ));
         }
         self.enqueue(stream, bytes, part.end, part.index == 0, part.at)

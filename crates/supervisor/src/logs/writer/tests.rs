@@ -131,7 +131,11 @@ fn sup7_4946_stuck_destination_does_not_block_capture_or_other_destination() {
     let tee = TeeLogSink::new(primary.clone(), secondary.clone());
     let line = vec![b'x'; MAX_LINE_BYTES];
     let started = Instant::now();
-    for _ in 0..20 {
+    // 1 件目が止まった側の書き手に入ってから残りを渡す（列に積む件数を書き手の起動の速さに依らせない）。
+    tee.append_part(StreamKind::Stdout, &line, part(0, PartEnd::Lf))
+        .expect("append");
+    stuck.wait_entered(1);
+    for _ in 1..20 {
         tee.append_part(StreamKind::Stdout, &line, part(0, PartEnd::Lf))
             .expect("append");
     }
@@ -220,7 +224,8 @@ fn sup7_4946_waits_while_writer_makes_progress() {
     let started = Instant::now();
     for i in 0..16u8 {
         let mut line = big.clone();
-        line[0] = i;
+        // 先頭の 1 バイトで順序を見る（LF は記録先と同じく拒否されるため避ける）。
+        line[0] = b'A' + i;
         q.append_part(StreamKind::Stdout, &line, part(0, PartEnd::Lf))
             .unwrap();
     }
@@ -229,7 +234,7 @@ fn sup7_4946_waits_while_writer_makes_progress() {
     let r = q.quiesce(deadline());
     assert_eq!((r.settled, r.dropped_lines, r.pending_parts), (true, 0, 0));
     let firsts: Vec<u8> = slow.0.lock().unwrap().iter().map(|l| l[0]).collect();
-    assert_eq!(firsts, (0..16).collect::<Vec<u8>>());
+    assert_eq!(firsts, (b'A'..b'A' + 16).collect::<Vec<u8>>());
 }
 
 /// SUP-7・CRI-2・#4946: 行の途中で捨てたら、その行に内容なしの終端（Lf）を書き、残りの断片と終端は捨てる。
@@ -834,4 +839,112 @@ fn sup7_4946_wait_deadline_is_fixed_per_append_despite_progress() {
     assert_eq!((r.settled, r.dropped_lines, r.pending_parts), (true, 1, 0));
     let lens: Vec<usize> = slow.0.lock().unwrap().iter().map(Vec::len).collect();
     assert_eq!(lens, vec![MAX_LINE_BYTES / 4; 16]);
+}
+
+/// SUP-7・ERR-1・#4946: LF を含む入力は列へ積まずに `InvalidArgument` で拒否し、出力先を失敗状態にしない（以後の行は
+/// 書かれる）。`append` は切り詰め後の範囲だけを見る（捨てる部分の LF は拒否しない）。
+#[test]
+fn sup7_4946_lf_input_is_rejected_before_queue() {
+    let sink = GateSink::new(true);
+    let q = QueuedLogSink::new(sink.clone(), "cri_log");
+    let err = q.append(StreamKind::Stdout, b"a\nb").unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    let err = q
+        .append_part(StreamKind::Stdout, b"x\ny", part(0, PartEnd::Lf))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    let mut long = vec![b'l'; MAX_LINE_BYTES];
+    long.extend_from_slice(b"\ntail");
+    q.append(StreamKind::Stdout, &long)
+        .expect("lf beyond the limit");
+    q.append_part(StreamKind::Stdout, b"ok", part(0, PartEnd::Lf))
+        .expect("append after rejection");
+    let r = q.close(deadline());
+    assert_eq!((r.settled, r.dropped_lines, r.failed), (true, 0, None));
+    let lens: Vec<usize> = sink.got().iter().map(|g| g.bytes.len()).collect();
+    assert_eq!(lens, vec![MAX_LINE_BYTES, 2]);
+}
+
+/// SUP-7・SUP-3・REPAIR-4・#4946: 一時停止中の満杯の追記は待たずに捨て、その破棄も `writer_stalled` で出す
+/// （期限での破棄と同じく、出力先で最初の破棄なら報告する）。
+#[test]
+fn sup7_4946_paused_full_queue_drop_reports_stall() {
+    let stuck = GateSink::new(false);
+    let q = QueuedLogSink::new(stuck.clone(), "cri_log").with_stall(TEST_LIMIT);
+    let big = vec![b'p'; MAX_LINE_BYTES];
+    q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
+        .unwrap();
+    stuck.wait_entered(1);
+    for _ in 0..3 {
+        q.append_part(StreamKind::Stdout, &big, part(0, PartEnd::Lf))
+            .unwrap();
+    }
+    q.request(WriterStop::Pause);
+    let started = Instant::now();
+    q.append_part(StreamKind::Stdout, &big, part(0, PartEnd::Lf))
+        .expect("dropped while paused");
+    assert!(
+        started.elapsed() < TEST_LIMIT / 2,
+        "{:?}",
+        started.elapsed()
+    );
+    {
+        let st = q.shared.lock();
+        assert_eq!((st.dropped_lines, st.stall_reported), (1, true));
+    }
+    stuck.open();
+    let r = q.close(deadline());
+    assert_eq!((r.settled, r.dropped_lines), (true, 1));
+    assert_eq!(stuck.got().len(), 4);
+}
+
+/// SUP-7・REPAIR-5・#4946: 先頭でない待ちが期限を過ぎたら、先頭が残っていても順番に関係なく捨てて戻る（整理券は取り消し、
+/// 先頭が進んだときに飛ばす）。
+#[test]
+fn sup7_4946_expired_non_head_waiter_is_cancelled_out_of_order() {
+    let stuck = GateSink::new(false);
+    let q = QueuedLogSink::new(stuck.clone(), "cri_log").with_stall(Duration::from_millis(100));
+    let big = vec![b'p'; MAX_LINE_BYTES];
+    q.append_part(StreamKind::Stdout, b"a", part(0, PartEnd::Lf))
+        .unwrap();
+    stuck.wait_entered(1);
+    for _ in 0..3 {
+        q.append_part(StreamKind::Stdout, &big, part(0, PartEnd::Lf))
+            .unwrap();
+    }
+    // 先頭の整理券 0 を、起きないまま居座る追記の代役が持つ。
+    q.shared.lock().next_ticket = 1;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let r = q.append_part(StreamKind::Stdout, &big, part(0, PartEnd::Lf));
+            let _ = tx.send(r.is_ok());
+        });
+        assert_eq!(
+            rx.recv_timeout(TEST_LIMIT),
+            Ok(true),
+            "non-head waiter never gave up"
+        );
+    });
+    {
+        let mut st = q.shared.lock();
+        assert_eq!(
+            (
+                st.serving,
+                st.abandoned.iter().copied().collect::<Vec<_>>(),
+                st.dropped_lines
+            ),
+            (0, vec![1], 1)
+        );
+        // 代役の先頭が捨てられたとき、取り消し済みの整理券を飛ばして待ちの無い状態に戻る。
+        advance_serving(&mut st);
+        assert_eq!((st.serving, st.abandoned.len()), (2, 0));
+        assert_eq!(st.next_ticket, 2);
+    }
+    stuck.open();
+    q.append_part(StreamKind::Stdout, b"b", part(0, PartEnd::Lf))
+        .expect("append after cancellation");
+    let r = q.close(deadline());
+    assert_eq!((r.settled, r.dropped_lines), (true, 1));
+    assert_eq!(stuck.got().len(), 5);
 }

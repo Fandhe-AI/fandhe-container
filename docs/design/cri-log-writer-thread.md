@@ -20,13 +20,14 @@
 
 ### D2. 満杯なら、追記ごとの期限まで待つ
 
-- 現行: 満杯のときは書き手が空けるのを待つ。期限は追記ごとに 1 回だけ決める（満杯で整理券を取った時点 + 2 秒〔`STALL_TIMEOUT`〕）。書き手が進んでも測り直さない。期限までに入らなければ、その断片を捨てる。捨てた時点から書き手が 1 件も進まないまま続く追記は、待たずに捨てる。最初に捨てたときに `writer_stalled` の行を 1 行出す
-- 満杯で待つ追記は整理券で FIFO に並べる。先に待つ追記が居る間は、入る大きさの断片も後ろに並ぶ。先頭でない待ちも同じ期限で打ち切る（前に並ぶ追記の期限は自分より早いため、期限を過ぎて先頭になればすぐ捨てる）
+- 現行: 満杯のときは書き手が空けるのを待つ。期限は追記ごとに 1 回だけ決める（満杯で整理券を取った時点 + 2 秒〔`STALL_TIMEOUT`〕）。書き手が進んでも測り直さない。期限までに入らなければ、その断片を捨てる。捨てた時点から書き手が 1 件も進まないまま続く追記と、一時停止中の満杯の追記は、待たずに捨てる。理由（期限・一時停止・停止の検知）によらず、出力先で最初に捨てたときに `writer_stalled` の行を 1 行出す
+- 満杯で待つ追記は整理券で FIFO に並べる。先に待つ追記が居る間は、入る大きさの断片も後ろに並ぶ。期限は受理の直前にも確かめる（起きた時点で期限を過ぎていれば、入る大きさでも捨てる）。先頭でない待ちも同じ期限で打ち切る。期限を過ぎた整理券は順番に関係なく取り消し、先頭が進んだときに飛ばす
 - 理由: すぐ捨てると、遅いだけの FS で行を失う。待ち続けると、捕捉が止まる元の問題に戻る。進みで期限を測り直すと、断続的に進む出力先で 1 回の追記の待ちが列の長さまで延び、`TeeLogSink` の他方の出力先と捕捉を長く止める（#4951 の 5 巡目のレビュー）。1 回の追記の待ちは約 2 秒で有界になる
 - 理由（FIFO）: 整理券が無いと、他のストリームの小さい断片が空きを取り続け、大きい断片が入れない
 - `Ok` の意味: 規則の正は `AGENTS.md` の「列つきの `LogSink` の `Ok`」の行（オーナー判断 2026-11-25。SUP-7・TASK-164.3・MS-9）。doc コメントはその行を参照する。理由: `TeeLogSink` は `Err` の出力先を以後呼ばない（失敗の固定）ため、一時的な破棄を `Err` にすると、止まった FS が戻った後もその出力先が失われる。捨てた行は `dropped_lines`（終了前の `log_writer_finish`）と `writer_stalled` の行で報告する。受理と破棄を区別して返す結果型は [#4957](https://github.com/Fandhe-AI/fandhe-container/issues/4957)
 - 残る制約: 遅いが進む出力先が持続すると、満杯の列への追記はそのたびに最大 2 秒待ち、捕捉と他方の出力先も律速される。断つ方式は [#4958](https://github.com/Fandhe-AI/fandhe-container/issues/4958)
-- 固定する試験: `sup7_4946_waits_while_writer_makes_progress`（1 回の追記は期限内に入る）・`sup7_4946_wait_deadline_is_fixed_per_append_despite_progress`（進んでも測り直さず期限で捨てる）・`sup7_4946_stuck_destination_does_not_block_capture_or_other_destination`・`sup7_4946_full_queue_waiters_are_fifo`
+- LF を含む入力（`append` は切り詰め後の範囲、`append_part` は断片全体）は、列へ積まずに `InvalidArgument` で拒否する。記録先と同じ拒否で、書き手で拒否されると出力先ごと失敗状態になるため（D6）
+- 固定する試験: `sup7_4946_lf_input_is_rejected_before_queue`・`sup7_4946_paused_full_queue_drop_reports_stall`・`sup7_4946_expired_non_head_waiter_is_cancelled_out_of_order`・`sup7_4946_waits_while_writer_makes_progress`（1 回の追記は期限内に入る）・`sup7_4946_wait_deadline_is_fixed_per_append_despite_progress`（進んでも測り直さず期限で捨てる）・`sup7_4946_stuck_destination_does_not_block_capture_or_other_destination`・`sup7_4946_full_queue_waiters_are_fifo`
 
 ### D3. 行の途中で捨てたら、終端の F を書く
 
@@ -44,7 +45,8 @@
 
 - 現行:
   - 書き手のスレッドは、最初の追記（start の後の捕捉）で作る。start の単一スレッドの区間には書き手が居ない（CORE-1）
-  - 再 launch の区間は次の順で止める。捕捉の `quiesce_within` → seccomp の停止 → 書き手の `quiesce_writers`（列を書き切ってスレッドを止める）→ stderr → スレッド数の確認
+  - 再 launch の区間は次の順で止める。書き手への一時停止の要求（`pause_writers`。待たない）→ 捕捉の `quiesce_within` → seccomp の停止 → 書き手の `quiesce_writers`（列を書き切ってスレッドを止める）→ stderr → スレッド数の確認
+  - 捕捉の drain（最大 500 ms）より先に一時停止を求めるのは、満杯の列で待つ追記（最大 2 秒）を待たずに捨てさせ、捕捉が drain の期限内に EOF まで読むため。待ちが drain の期限を越えると、取り消された捕捉はパイプの残りを読まず、健全な出力先にも後続行が届かない。書き手は列を書き切る。全体の期限は延ばさない。単一スレッドを要求しない launcher では drain の後すぐ再開する
   - 書き切りの待ちは、再 launch の期限の残りの半分まで（既定の 10 秒なら 5 秒。`writer_settle_budget`）。固定の `SETTLE_LIMIT`（1 秒）で打ち切ると、進んでいる書き手でも列が残れば launch を拒否するため。残りの半分は、続く stderr の停止と単一スレッドの確認（それぞれ `SETTLE_LIMIT` まで）と launch 自身に残す
   - `CaptureHub::quiesce_writers` は出力先ごとの結果（`WriterReport`）を返し、launch してよいかは `LauncherRelauncher::relaunch` が決める（REPAIR-2）。止まらなかった出力先があれば、`FailedPrecondition`（`log writer threads did not settle before relaunch: <出力先>`）で launch しない。launch の成否によらず、attach の前にガード（`WritersResume`）で書き手を再開する
   - `TeeLogSink` は両方の書き手へ先に停止を求めてから待つ。片方が止まって期限を使い切っても、他方は同じ期限の中で止まる

@@ -778,3 +778,32 @@ fn sup4_4946_auto_flush_failure_does_not_count_written_line() {
         (true, Some(ErrorCode::Internal), 0, 0)
     );
 }
+
+/// CRI-2・SUP-3・#4946: 終端の来なかった行（読み取りエラー・restart の前の捕捉）の後に次の行の頭が来たら、先に
+/// 前の行を内容なしの終端で閉じて捨てた行と数える。CRI ログで前の起動の `P` に次の起動のレコードが連結されない。
+#[test]
+fn cri2_4946_stale_open_line_is_terminated_before_next_line() {
+    let sink = GateSink::new(true);
+    let q = QueuedLogSink::new(sink.clone(), "cri_log");
+    let k = StreamKind::Stdout;
+    q.append_part(k, b"old", part(0, PartEnd::Continued))
+        .unwrap();
+    assert!(q.quiesce(deadline()).settled);
+    q.resume();
+    q.append_part(k, b"new", part(0, PartEnd::Lf)).unwrap();
+    let r = q.close(deadline());
+    assert_eq!((r.settled, r.dropped_lines, r.pending_parts), (true, 1, 0));
+    let shape: Vec<(Vec<u8>, u64, PartEnd)> = sink
+        .got()
+        .into_iter()
+        .map(|g| (g.bytes, g.index, g.end))
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (b"old".to_vec(), 0, PartEnd::Continued),
+            (Vec::new(), 1, PartEnd::Dropped),
+            (b"new".to_vec(), 0, PartEnd::Lf),
+        ]
+    );
+}

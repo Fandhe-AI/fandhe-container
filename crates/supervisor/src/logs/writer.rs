@@ -381,6 +381,9 @@ impl QueuedLogSink {
         if let Some(code) = st.failed {
             return Err(failed_error(code));
         }
+        if starts_line {
+            close_stale_line(&mut st, i, stream, at);
+        }
         if st.closed {
             let s = stream_state(&st, i, starts_line);
             return Err(self.reject_closed(&mut st, i, s, end, at, stream));
@@ -515,13 +518,23 @@ fn set_stream(st: &mut State, i: usize, s: StreamState) {
     }
 }
 
-/// 捕捉側のストリームの状態。行の頭なら前の行の状態を捨てる（終端の来なかった前の行〔読み取りエラー〕は従来どおり
-/// 閉じない。新しい行は頭から扱う）。
+/// 捕捉側のストリームの状態。行の頭なら前の行の状態を捨てる（終端の来なかった前の行は [`close_stale_line`] が閉じ済み。
+/// 新しい行は頭から扱う）。
 fn stream_state(st: &State, i: usize, starts_line: bool) -> StreamState {
     if starts_line {
         StreamState::default()
     } else {
         st.streams.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// 行の頭の断片を受ける前に、終端の来なかった前の行（読み取りエラー・drain の取り消し・restart の前の捕捉）へ
+/// 内容なしの終端を積み、捨てた行として数える（CRI ログで前の行の `P` に新しい行のレコードを連結させない。CRI-2・#4946）。
+fn close_stale_line(st: &mut State, i: usize, stream: StreamKind, at: SystemTime) {
+    let s = st.streams.get(i).copied().unwrap_or_default();
+    if s.line_open {
+        // 新しい行は頭から受けるため、行の残りは読み捨てない（`Lf` を渡して読み捨ての設定を残さない）。
+        drop_part(st, i, s, stream, PartEnd::Lf, at);
     }
 }
 

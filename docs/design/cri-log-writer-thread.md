@@ -1,0 +1,74 @@
+# 出力先ごとの書き手スレッド（CRI ログ・`@container-logs`）
+
+コンテナ出力の捕捉（`LineSplitter`）は、出力先への書き込みを自分のスレッドで行っていた。CRI ログ（`CriFileSink`）の FS が止まると捕捉が止まり、`TeeLogSink` は出力先を順に呼ぶため主出力 `@container-logs` も止まり、パイプが満杯になるとコンテナ側の `write` も止まる。[#4946](https://github.com/Fandhe-AI/fandhe-container/issues/4946) はこれを、出力先ごとに 1 本の書き手スレッドと上限つきの列へ分けて直す。本書はその判断と残る制約を記録する（SUP-7・CRI-2・SUP-4・SUP-3・SUP-2・CORE-1・CORE-9・REPAIR-3・REPAIR-4・REPAIR-5）。
+
+- 実装: `crates/supervisor/src/logs/writer.rs`（`QueuedLogSink`）。配線は `start_entry` の `open_log_sink`・`CaptureHub::finish` / `quiesce_writers`・`LauncherRelauncher::relaunch`。再 launch の区間のスレッドの一覧は `restart-relaunch-single-thread.md`
+- 範囲外: 開き直しの受け手（[#4945](https://github.com/Fandhe-AI/fandhe-container/issues/4945)）と、書き手へ開き直しを頼む命令。命令の型を先に足す場合は、期限と取り消しを必ず持たせる
+
+## 方式
+
+- `open_log_sink` が `RotatingFileSink` と `CriFileSink` をそれぞれ `QueuedLogSink` で包み、`TeeLogSink` へ渡す。`TeeLogSink` は変えない。捕捉側は列へ渡すだけになり、片方の出力先が止まっても、もう片方と捕捉は進む
+- 記録先（`RotatingFileSink`・`CriFileSink`）を呼ぶのは書き手スレッドだけ。断片の `index`・`head` は書き手が組み直す。捨てた断片を飛ばしても、記録先へは整った列が届く。組み直しの状態は停止と再開をまたいで残す（`sup3_4946_resume_keeps_line_reassembly`）
+
+## 判断
+
+### D1. 列の上限はバイト数
+
+- 現行: 断片の長さ + 1 件 64 バイト（`ITEM_OVERHEAD_BYTES`）の和で、出力先ごとに 256 KiB（`QUEUE_LIMIT_BYTES` = `MAX_LINE_BYTES` × 4）
+- 理由: 件数で切ると、空行が多いときに早く満杯になる。長い行が多いときは、メモリの上限を守れない
+- 固定する試験: `sup7_4946_queue_limit_is_bytes_not_items`（空行 1000 件は全部入る、最大長の断片は 3 件で満杯）
+
+### D2. 満杯なら、進んでいる間は待つ
+
+- 現行: 満杯のときは書き手の進みを待つ。書き終えた件数が増えるたびに、待ちの期限を測り直す。2 秒（`STALL_TIMEOUT`）の間 1 件も進まなかったときだけ、その断片を捨てる。進まないまま続く追記は、待たずに捨てる。停止を最初に検知したときに `writer_stalled` の行を 1 行出す
+- 理由: すぐ捨てると、遅いだけの FS で行を失う。`LogSink::append` の `Ok` は「受理した」という契約で（`logs.rs` のモジュール doc「書き込みバッファとフラッシュ制御」）、この契約が崩れる。待ち続けると、捕捉が止まる元の問題に戻る
+- 固定する試験: `sup7_4946_waits_while_writer_makes_progress`・`sup7_4946_stuck_destination_does_not_block_capture_or_other_destination`
+
+### D3. 行の途中で捨てたら、終端の F を書く
+
+- 現行: 行の途中で捨てたら、内容なしの終端（`PartEnd::Lf`。時刻は捨てた断片の捕捉時刻）を上限を無視して列へ積む。CRI ログでは空の `F` になる。行の残りの断片と終端は捨てる。行の頭から捨てた行は何も書かない。捨てた行数は `WriterReport::dropped_lines` で数え、終了前の報告に載せる
+- 理由: `P` だけで終わる行を残すと、読み手（kubelet の CRI ログの読み手）は、次の行の `P` / `F` を前の行の続きとして連結する
+- 固定する試験: `cri2_4946_dropped_mid_line_gets_terminator`・`cri2_4946_terminator_is_empty_f_record_in_cri_log`
+
+### D4. 時刻は捕捉側で取る
+
+- 現行: `LinePart` に `at`（捕捉リーダーが読み終えた時刻）を足し、`CriFileSink` はその時刻を CRI ログの時刻にする
+- 理由: 書き手の遅れを時刻に載せない
+- 固定する試験: `cri2_4946_timestamp_is_taken_at_capture`
+
+### D5. 書き手は start の後に作り、restart の停止の順で止める
+
+- 現行:
+  - 書き手のスレッドは、最初の追記（start の後の捕捉）で作る。start の単一スレッドの区間には書き手が居ない（CORE-1）
+  - 再 launch の区間は次の順で止める。捕捉の `quiesce_within` → seccomp の停止 → 書き手の `quiesce_writers`（列を書き切ってスレッドを止める）→ stderr → スレッド数の確認
+  - 書き手が `SETTLE_LIMIT` の中で止まらなければ、`FailedPrecondition`（`log writer threads did not settle before relaunch`）で launch しない。launch の成否によらず、attach の前にガード（`WritersResume`）で書き手を再開する
+  - `TeeLogSink` は両方の書き手へ先に停止を求めてから待つ。片方が止まって期限を使い切っても、他方は同じ期限の中で止まる
+  - 書き手が止まらず relaunch が失敗した後も、ガードが書き手を再開する。報告の `dropped_lines` は書き手ごとの累積で、relaunch のたびに同じ値が出うる
+  - 終了時は、`CaptureHub::finish` が捕捉を畳んだ後に書き手を止める。期限は「呼ばれた時点 + drain の上限」と「drain の後 500 ms」の遅い方。問題があれば `log_writer_finish` の行（書き切れなかった断片・捨てた行数・失敗のコード）で報告する
+- 理由: core の fork 経路は `Threads: 1` を要求する。書き手の停止の報告は stderr へ出るため、stderr の専用スレッドより先に止める
+- 固定する試験: `sup3_4946_quiesce_stops_thread_and_resume_restarts`・`sup7_4946_tee_pauses_both_before_waiting`・`sup7_4946_finish_and_quiesce_drive_queued_writers`（止まらなかった書き手の再開を含む）。`LauncherRelauncher::relaunch` の単一スレッドの経路は既定の集合に単体試験が無く（従来から）、実機前提の `supervisor_bin_real` が通す
+
+### D6. 記録先の失敗は固定する
+
+- 現行: 記録先の最初の失敗で失敗状態に固定し、列を捨てる。以後の追記と `flush` は、同じコードの `Err` を返す。`TeeLogSink` は従来どおり、出力先の失敗として扱う
+- 固定する試験: `sup4_4946_inner_failure_is_sticky_and_reported`
+
+### D7. `flush_bounded` は残す
+
+- 現行: 捕捉の `flush_bounded`（`logs.rs`）は消さない。列を挟んだ出力先の `flush` は、書き手を待たずに失敗状態だけを返すため、すぐ戻る
+- 理由: 列を挟まない sink（試験の sink・将来の sink）では、まだ期限が要る。消すのは、全経路が列を挟むと確かめてからにする
+
+## cri-api の契約の読み
+
+`crates/cri/proto/api.proto:101-105` の `ReopenContainerLog` の原文:
+
+> If the container is not running, container runtime can choose to either create a new log file and return nil, or return an error. Once it returns error, new container log file MUST NOT be created.
+
+MUST NOT（新しいログファイルを作らない）が掛かるのは、「running でない」場合にエラーを返したときだけである。running のコンテナに対してエラーを返した後のことは、この文は定めていない。書き手を通して開き直すと、期限切れのエラーを返した後に書き手が開き直しを終える窓ができる。この窓が契約に食い違うのは、running でない場合に限られ、最初に考えたより狭い。それでも開き直しの命令（範囲外）には、期限と取り消しを持たせる。
+
+## 残る制約
+
+- FS の中で止まった書き手は止められない。restart は書き手の停止待ちで `FailedPrecondition` になる。従来のスレッド数の確認で失敗するのと同じ帰結である。戻らない syscall の扱いは [#4947](https://github.com/Fandhe-AI/fandhe-container/issues/4947) で、本変更の後も要る
+- 遅いが進む出力先（2 秒に 1 件より速く進む FS）では、D2 のとおり待つため、捕捉ともう一方の出力先とコンテナの `write` もその速さに律速される。捨てずに受ける契約を優先した帰結である
+- 常駐メモリは、最大で列の上限（256 KiB）× 出力先の数（最大 2）× コンテナ数だけ増える（SUP-2・CORE-9）。詰まっていない出力先では、列はほぼ空のまま
+- 終了時に列に残った断片は、停止の期限で書かれずに失われうる。数は `log_writer_finish` の `pending_parts` で報告する

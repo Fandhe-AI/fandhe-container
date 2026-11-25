@@ -158,6 +158,7 @@ fandhe-container/
 │   │   ├── cri-log-partial-lines.md  # CRI ログの部分行 `P` の方式（64 KiB 超の行を捕捉側の断片で渡し CRI ログへ P / F で書く・期限での書き出しは採らない・containerd v2.1.0 の一次情報との差。実装 #4580・#4582、`fandhe logs` の判断 #4581。#4574・CRI-2・SUP-7・REPAIR-3）
 │   │   ├── cri-config-acceptance.md  # CRI の未受理項目の受け入れ順序と担当、イメージ User の名前解決の方式（fd 起点の passwd / group 読み取り。#2606・CRI-2・CRI-7・SEC-1・SEC-5）
 │   │   ├── cri-reopen-container-log-decisions.md  # ReopenContainerLog（#4908）のレビューで逆向き・設計の分かれ道・当たらないとした点の理由と、閉じられない窓・残る制約・未決の #4924（#4913・CRI-2・SUP-7・REPAIR-3・REPAIR-5・SEC-1）
+│   │   ├── cri-log-writer-thread.md  # 出力先ごとの書き手スレッド（`QueuedLogSink`）の判断記録（列のバイト上限・進んでいる間は待つ・途中で捨てた行の終端 F・時刻は捕捉側・restart の停止の順・cri-api の ReopenContainerLog の読み・残る制約と #4947。#4946・SUP-7・CRI-2・SUP-3・SUP-2・CORE-9）
 │   │   └── plugin-hash-allowlist.md  # plugin の許可済みハッシュ一覧の置き場所・読み込み経路・一覧ファイル自体の検証の設計案（TASK-122 追補・#1868・PLUG-11。オーナー承認待ち）
 │   ├── setup/                     # 利用者向けセットアップ手順
 │   │   ├── linux.md               # Linux の配置手順（CLI・supervisor・launcher を同じディレクトリに置く。rootful はインストールスクリプト、rootless は利用者所有のディレクトリ。`PATH` 上の symlink。#2068・SUP-14・CORE-6）

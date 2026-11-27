@@ -185,6 +185,47 @@ mod rejection {
         }
     }
 
+    /// 公開 API（`verify_plugin_dir`・`VerifiedPluginDir::verify_file`）で、存在しないファイル・探索先・
+    /// 途中の祖先が `NotFound` に分類され、reason `not_found`・`ErrorCode::NotFound` になる（PLUG-11・#4668）。
+    #[test]
+    fn plug11_4668_missing_paths_are_not_found_via_public_api() {
+        let fx = Fixture::new("nf");
+        let dir = fx.subdir("d");
+
+        let verified = verify_plugin_dir(&dir).expect("trusted dir");
+        let err = verified
+            .verify_file(std::ffi::OsStr::new("allowed-sha256sums"))
+            .map(|_| ())
+            .expect_err("must reject");
+        assert_eq!(err.kind(), PluginTrustErrorKind::NotFound, "{err}");
+        assert_eq!(err.target(), TrustTarget::File);
+        assert_eq!(err.path(), dir.join("allowed-sha256sums"));
+        assert_eq!(err.reason(), "not_found");
+        assert_eq!(err.code(), ErrorCode::NotFound);
+        assert_eq!(err.message(), "plugin path does not exist");
+        assert_eq!(TraitError::from(err).code(), ErrorCode::NotFound);
+
+        // 探索先そのものが無い。
+        let missing = dir.join("nope");
+        let err = verify_plugin_dir(&missing)
+            .map(|_| ())
+            .expect_err("must reject");
+        assert_eq!(err.kind(), PluginTrustErrorKind::NotFound, "{err}");
+        assert_eq!(err.target(), TrustTarget::Directory);
+        assert_eq!(err.path(), missing);
+        assert_eq!(err.reason(), "not_found");
+        assert_eq!(TraitError::from(err).code(), ErrorCode::NotFound);
+
+        // 途中の祖先が無い探索先は、無い要素のパスを指す。
+        let err = verify_plugin_dir(&missing.join("plugins"))
+            .map(|_| ())
+            .expect_err("must reject");
+        assert_eq!(err.kind(), PluginTrustErrorKind::NotFound, "{err}");
+        assert_eq!(err.target(), TrustTarget::Directory);
+        assert_eq!(err.path(), missing);
+        assert_eq!(err.reason(), "not_found");
+    }
+
     /// 許可済みハッシュ一覧に無いバイナリが拒否される（TASK-122.6・PLUG-11）。
     #[test]
     fn plug11_task122_6_rejects_unlisted_hash() {

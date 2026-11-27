@@ -30,6 +30,8 @@
 //! - 探索先ディレクトリが存在しない場合はエラーにせず候補なしとする。それ以外の I/O エラーは
 //!   握りつぶさず返す（fail-closed）
 //! - system と user に同名があれば両方返す。優先順位・重複解決は [`registry`] の責務
+//! - 許可済みハッシュ一覧の既定の置き場所（[`default_allowlist_paths`]。#4669・I2）は各探索先の直下の
+//!   [`ALLOWLIST_FILE_NAME`]。固定パスのみで上書きの経路は無い（#2231 の決定 (1)・(3)）。読み込みは I3（#4670）
 //!
 //! # 対応 OS
 //!
@@ -308,6 +310,63 @@ fn resolve_default_dirs(
 /// 既定の管理ディレクトリ一覧（system → user の順）を返す。
 pub fn default_search_dirs() -> Vec<PluginSearchDir> {
     resolve_default_dirs(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
+
+/// 許可済みハッシュ一覧のファイル名（PLUG-11・#2231 の決定 (1)）。探索先ごとに 1 つ置く。
+///
+/// 名前に `fandhe-container-plugin-` の接頭辞が無いので、同じディレクトリの走査で候補にならない。
+pub const ALLOWLIST_FILE_NAME: &str = "allowed-sha256sums";
+
+/// スコープ（system / user）1 つ分の許可済みハッシュ一覧の既定の置き場所（PLUG-11・#4669）。
+///
+/// 一覧の読み込み（I3・#4670）は `verify_plugin_dir(dir())?.verify_file(file_name())` で検証済み fd を
+/// 得る想定で、ディレクトリとファイル名を分けて持つ。パスは [`default_allowlist_paths`] だけが作り、
+/// 呼び出し側の入力で差し替える経路を持たない（#2231 の決定 (3)）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginAllowlistPath {
+    kind: PluginDirKind,
+    dir: PathBuf,
+}
+
+impl PluginAllowlistPath {
+    /// 一覧が属するスコープ。照合はスコープ対応（system の候補は system の一覧。#2231 の決定 (2)）。
+    pub fn kind(&self) -> PluginDirKind {
+        self.kind
+    }
+
+    /// 一覧を置くディレクトリ（同じスコープの探索先と同じ）。
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 一覧のファイル名（[`ALLOWLIST_FILE_NAME`]）。
+    pub fn file_name(&self) -> &'static OsStr {
+        OsStr::new(ALLOWLIST_FILE_NAME)
+    }
+
+    /// 一覧ファイルのパス（`dir()` と `file_name()` の連結。表示・試験用で、読み込みには使わない）。
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(ALLOWLIST_FILE_NAME)
+    }
+}
+
+/// 探索先から一覧の置き場所を作る（探索先と同じ解決をそのまま使う。#2231 の決定 (1)）。
+fn allowlist_paths_for(dirs: Vec<PluginSearchDir>) -> Vec<PluginAllowlistPath> {
+    dirs.into_iter()
+        .map(|d| PluginAllowlistPath {
+            kind: d.kind,
+            dir: d.path,
+        })
+        .collect()
+}
+
+/// 既定の許可済みハッシュ一覧の置き場所（system → user の順）を返す（PLUG-11・#4669）。
+///
+/// [`default_search_dirs`] の各探索先の直下の [`ALLOWLIST_FILE_NAME`]。user の基準は探索先と同じく
+/// `XDG_DATA_HOME` / `HOME` だけで、一覧の場所を変えるフラグ・環境変数・`--root` は無い（#2231 の決定 (3)）。
+/// Windows・その他は探索先が空なので空を返す（#1415）。ファイルの有無は見ない。
+pub fn default_allowlist_paths() -> Vec<PluginAllowlistPath> {
+    allowlist_paths_for(default_search_dirs())
 }
 
 /// 指定ディレクトリを走査して命名規約に合う候補を列挙する。
@@ -913,6 +972,120 @@ mod tests {
         assert_eq!(
             dirs_of(resolve_default_dirs(Some("/xdg".into()), Some("/h".into()))),
             vec![]
+        );
+    }
+
+    fn allowlists_of(v: Vec<PluginSearchDir>) -> Vec<(PluginDirKind, PathBuf)> {
+        allowlist_paths_for(v)
+            .into_iter()
+            .map(|a| {
+                // 読み込み側（I3）が使う dir と file_name の組がパスと食い違わないこと
+                assert_eq!(a.dir().join(a.file_name()), a.path());
+                (a.kind(), a.path())
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plug11_4669_linux_allowlist_paths() {
+        let sys = (
+            PluginDirKind::System,
+            PathBuf::from("/usr/libexec/fandhe-container/plugins/allowed-sha256sums"),
+        );
+        assert_eq!(
+            allowlists_of(resolve_default_dirs(
+                Some("/xdg".into()),
+                Some("/home/u".into())
+            )),
+            vec![
+                sys.clone(),
+                (
+                    PluginDirKind::User,
+                    PathBuf::from("/xdg/fandhe-container/plugins/allowed-sha256sums")
+                )
+            ]
+        );
+        assert_eq!(
+            allowlists_of(resolve_default_dirs(None, Some("/home/u".into()))),
+            vec![
+                sys.clone(),
+                (
+                    PluginDirKind::User,
+                    PathBuf::from(
+                        "/home/u/.local/share/fandhe-container/plugins/allowed-sha256sums"
+                    )
+                )
+            ]
+        );
+        assert_eq!(allowlists_of(resolve_default_dirs(None, None)), vec![sys]);
+    }
+
+    /// 絶対パスの判定が OS で異なる（Windows はドライブ無しの `/xxx` を相対扱いにする）ため unix に限る。
+    #[cfg(unix)]
+    #[test]
+    fn plug11_4669_macos_allowlist_paths() {
+        let sys = (
+            PluginDirKind::System,
+            PathBuf::from("/usr/local/libexec/fandhe-container/plugins/allowed-sha256sums"),
+        );
+        assert_eq!(
+            allowlists_of(resolve_default_dirs_macos(
+                Some("/xdg".into()),
+                Some("/Users/u".into())
+            )),
+            vec![
+                sys.clone(),
+                (
+                    PluginDirKind::User,
+                    PathBuf::from("/xdg/fandhe-container/plugins/allowed-sha256sums")
+                )
+            ]
+        );
+        assert_eq!(
+            allowlists_of(resolve_default_dirs_macos(None, Some("/Users/u".into()))),
+            vec![
+                sys.clone(),
+                (
+                    PluginDirKind::User,
+                    PathBuf::from(
+                        "/Users/u/Library/Application Support/fandhe-container/plugins/allowed-sha256sums"
+                    )
+                )
+            ]
+        );
+        assert_eq!(
+            allowlists_of(resolve_default_dirs_macos(None, None)),
+            vec![sys]
+        );
+    }
+
+    /// Windows・その他は一覧の置き場所も空（#1415。PLUG-11）。main の platform-ci の Windows leg で走る。
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn plug11_4669_allowlist_paths_are_empty_on_windows() {
+        assert_eq!(
+            allowlists_of(resolve_default_dirs(Some("/xdg".into()), Some("/h".into()))),
+            vec![]
+        );
+    }
+
+    /// 本番の入口は探索先と同じ解決だけを使い、一覧用の上書きの経路を持たない（#2231 の決定 (3)）。
+    #[test]
+    fn plug11_4669_default_allowlist_paths_follow_search_dirs() {
+        let want: Vec<(PluginDirKind, PathBuf)> = default_search_dirs()
+            .into_iter()
+            .map(|d| (d.kind, d.path.join(ALLOWLIST_FILE_NAME)))
+            .collect();
+        let got: Vec<(PluginDirKind, PathBuf)> = default_allowlist_paths()
+            .into_iter()
+            .map(|a| (a.kind(), a.path()))
+            .collect();
+        assert_eq!(got, want);
+        // 一覧のファイル名は発見の命名規約に合わず、候補にならない
+        assert_eq!(
+            plugin_name_from_file_name(ALLOWLIST_FILE_NAME, std::env::consts::EXE_SUFFIX),
+            None
         );
     }
 

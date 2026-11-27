@@ -32,7 +32,7 @@
 //!   実体の親を `/` から同一基準で検証して、検証済み親の下の dev/ino が保持 fd と一致することを確かめる
 
 use super::*;
-use crate::sys::plugin_fs::{self, ELOOP, ENOTDIR, EntryKind};
+use crate::sys::plugin_fs::{self, ELOOP, ENOENT, ENOTDIR, EntryKind};
 use crate::sys::{self, SysError};
 use std::ffi::CString;
 use std::fs::Metadata;
@@ -72,17 +72,20 @@ pub(super) fn map_sys(e: SysError, dir_open: bool) -> PluginTrustErrorKind {
                 PluginTrustErrorKind::NotRegularFile
             }
         }
+        SysError::Os(n) if n == ENOENT => PluginTrustErrorKind::NotFound,
         // fork を行わない経路では構築されない（来たら判定不能として拒否する。fail-closed）。
         SysError::Os(_) | SysError::MultiThreaded => PluginTrustErrorKind::Io,
     }
 }
 
 /// probe（`fstatat`）で通常ファイルと確かめた後の非追従 open の errno 写像。`ELOOP`（probe 後の symlink への
-/// 差し替え）を含め、種別の食い違いはすべて `Io` で拒否する（fail-closed。#3096）。
+/// 差し替え）を含め、種別の食い違いはすべて `Io` で拒否する（fail-closed。#3096）。probe 後に消えた `ENOENT` は
+/// Linux の open 後と同じく `NotFound`（#4668）。
 pub(super) fn map_sys_open_after_probe(e: SysError) -> PluginTrustErrorKind {
     match e {
         SysError::Unsupported => PluginTrustErrorKind::Unsupported,
         SysError::InvalidInput => PluginTrustErrorKind::InvalidPath,
+        SysError::Os(n) if n == ENOENT => PluginTrustErrorKind::NotFound,
         // fork を行わない経路では構築されない（来たら判定不能として拒否する。fail-closed）。
         SysError::Os(_) | SysError::MultiThreaded => PluginTrustErrorKind::Io,
     }
@@ -95,6 +98,7 @@ pub(super) fn map_sys_follow(e: SysError) -> PluginTrustErrorKind {
         SysError::InvalidInput => PluginTrustErrorKind::InvalidPath,
         SysError::Os(n) if n == ELOOP => PluginTrustErrorKind::SymlinkLoop,
         SysError::Os(n) if n == ENOTDIR => PluginTrustErrorKind::NotRegularFile,
+        SysError::Os(n) if n == ENOENT => PluginTrustErrorKind::NotFound,
         // fork を行わない経路では構築されない（来たら判定不能として拒否する。fail-closed）。
         SysError::Os(_) | SysError::MultiThreaded => PluginTrustErrorKind::Io,
     }

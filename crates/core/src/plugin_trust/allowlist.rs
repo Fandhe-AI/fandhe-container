@@ -227,6 +227,12 @@ const LOAD_OP_NAME: &str = "plugin_allowlist_load";
 /// 「無い」は全件拒否になるため、読めた件数と分けて数えられるようにする（所要時間は [`LOAD_OP_NAME`] 側）。
 const LOAD_MISSING_OP_NAME: &str = "plugin_allowlist_load_missing";
 
+/// [`load_allowlist`] が記録器へ書く操作名の全部（REPAIR-4・#4671）。
+///
+/// 記録器を他の操作と共有する利用者が、名前の種類の上限 `observability::MAX_TRACKED_OPS` の余裕を
+/// 数えるために公開する（`oci_runtime::LIFECYCLE_OP_NAMES` と同じ形）。名前を足すときはここへも足す。
+pub const ALLOWLIST_LOAD_OP_NAMES: &[&str] = &[LOAD_OP_NAME, LOAD_MISSING_OP_NAME];
+
 /// スコープ 1 つ分の一覧を、その都度検証して読む（キャッシュしない。(8)・CORE-1）。
 ///
 /// `verify_plugin_dir(at.dir())?.verify_file(at.file_name())` の拒否のうち、探索先・祖先・ファイルの
@@ -266,6 +272,18 @@ fn load_unrecorded(at: &PluginAllowlistPath) -> Result<LoadedAllowlist, Allowlis
 mod tests {
     use super::*;
     use crate::plugin_trust::TrustTarget;
+
+    /// REPAIR-4・#4671: 公開の操作名一覧は具体値で固定する（名前を足すと本試験の更新が要る）。
+    #[test]
+    fn repair4_4671_allowlist_load_op_names_are_fixed() {
+        assert_eq!(
+            ALLOWLIST_LOAD_OP_NAMES,
+            ["plugin_allowlist_load", "plugin_allowlist_load_missing"]
+        );
+        for n in ALLOWLIST_LOAD_OP_NAMES {
+            assert!(OpName::new(*n).is_ok(), "{n}");
+        }
+    }
 
     /// PLUG-11・#4670: 読む量は上限 + 1 で止まる（終わらない入力でも返る）。
     #[test]

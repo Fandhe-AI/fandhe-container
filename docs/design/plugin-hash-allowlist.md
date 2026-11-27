@@ -61,6 +61,8 @@ PLUG-11 の既定の検証方式は「許可済み sha256 ハッシュ一覧に�
 
 登録前に `PluginDirKind::Path` を除く（推奨。警告の出力は残す）。スコープ対応の合成ではどの一覧にも当てはまらないため。代案は「ハッシュが一致すれば採る（優先度は最低のままで shadow しない）」。この場合、`PATH` に置ける者が一覧の既知ハッシュのバイナリを置くだけで登録できる点は変わらないが、内容は一致しているため実害は限定的である一方、スコープ別の一覧の意味が曖昧になる。推奨案は現在の `backend_failure` の挙動を変える（`plugin_backend.rs` の試験は PATH の候補がレジストリへ届くことを確かめている）ため、変更は実装 issue で試験とともに行う。
 
+- 実装は `DiscoveryReport::registry_without_path`（`PATH` 由来を除いてレジストリを作る。警告は報告に残る）と `ScopedAllowlists`（`load_default` でスコープごとに `load_allowlist` を呼び、`verify_audited` で候補を自分のスコープの一覧だけで照合する。`PATH` 由来は一覧を持たない）（I4・#4671）。CLI の `backend_failure` は前者へ切り替え済みで、`PATH` の候補は名前が一致しても「未導入」になる。一覧の読み込みの CLI 配線は I5
+
 ### 3.6 読む入口とタイミング
 
 `plugin_trust` に一覧の読み込み API を置き、#1869 で設計する「発見 → 検証 → 起動」の core 側の共通入口がそれを呼ぶ。CLI と CRI plugin の起動経路（TASK-114）は同じ入口を使う。supervisor は plugin を発見しないので対象外。CORE-1 により**呼び出しごとに読み、キャッシュしない**。

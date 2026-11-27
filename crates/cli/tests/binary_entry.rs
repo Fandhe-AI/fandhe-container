@@ -2520,29 +2520,17 @@ fn plug11_path_search_is_off_by_default_off_linux() {
     assert!(out.stdout.is_empty());
 }
 
-/// 非 Linux で PATH 由来の候補が採用されないときの終了コードと最終行（#1867）。macOS は信頼性検証の拒否
-/// （PERMISSION_DENIED = 6）、Windows はホストが検証しない（UNIMPLEMENTED = 8）。拒否の理由は照合しない。
+/// 非 Linux で PATH 由来の候補が登録前に除かれたときの最終行（#4671）。候補なしと同じ「未導入」
+/// （FAILED_PRECONDITION = 5）で、パス・plugin 名を含まない（C1）。
 #[cfg(not(target_os = "linux"))]
-fn path_search_rejection() -> (i32, &'static str) {
-    if cfg!(target_os = "macos") {
-        (
-            6,
-            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"PERMISSION_DENIED\",\"message\":\"platform backend plugin failed trust verification\"}",
-        )
-    } else {
-        (
-            8,
-            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNIMPLEMENTED\",\"message\":\"plugin trust verification is not performed on this host\"}",
-        )
-    }
-}
+const PATH_EXCLUDED_LINE: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"platform backend plugin is not installed\"}";
 
 /// PLUG-11・CLI-1・REPAIR-12: `--plugin-path-search` で opt-in すると候補ごとに警告が stderr へ出る
-/// （macOS / Windows の 2 候補で 2 行）。名前一致だけでは採用されず、macOS は信頼性検証の拒否（6）、
-/// Windows はホストが検証しないため 8 で拒否される。
+/// （macOS / Windows の 2 候補で 2 行）。PATH 由来の候補は登録前に除かれ（#2231 の決定 (7)・#4671）、
+/// 名前が一致しても「未導入」（5）になる。
 #[cfg(not(target_os = "linux"))]
 #[test]
-fn plug11_path_search_flag_warns_and_rejects_off_linux() {
+fn plug11_path_search_flag_warns_and_excludes_off_linux() {
     let tmp = path_candidate_dir("pathflag");
     let state = tmp.0.join("state");
     let out = run_env(
@@ -2554,20 +2542,22 @@ fn plug11_path_search_flag_warns_and_rejects_off_linux() {
         ],
         &[("PATH", tmp.0.as_os_str())],
     );
-    let (want_exit, want_line) = path_search_rejection();
-    assert_eq!(out.status.code(), Some(want_exit));
+    assert_eq!(out.status.code(), Some(5));
     assert_eq!(path_warning_lines(&out), 2);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let last = stderr.lines().last().expect("last line");
-    // 「未導入」（FAILED_PRECONDITION）とは別の識別子で、パス・plugin 名を含まない（C1）。
-    assert_eq!(last, want_line);
+    // 警告 2 行と最終のエラー行だけ（信頼性検証に進まないので検証の拒否の行は出ない）。
+    assert_eq!(stderr.lines().count(), 3);
+    assert_eq!(
+        stderr.lines().last().expect("last line"),
+        PATH_EXCLUDED_LINE
+    );
     assert!(out.stdout.is_empty());
 }
 
 /// PLUG-11・CLI-1・REPAIR-12: 環境変数 `FANDHE_CONTAINER_PLUGIN_PATH_SEARCH=1` でもフラグと同じ結果になる。
 #[cfg(not(target_os = "linux"))]
 #[test]
-fn plug11_path_search_env_warns_and_rejects_off_linux() {
+fn plug11_path_search_env_warns_and_excludes_off_linux() {
     let tmp = path_candidate_dir("pathenv");
     let state = tmp.0.join("state");
     let out = run_env(
@@ -2580,11 +2570,15 @@ fn plug11_path_search_env_warns_and_rejects_off_linux() {
             ),
         ],
     );
-    let (want_exit, want_line) = path_search_rejection();
-    assert_eq!(out.status.code(), Some(want_exit));
+    assert_eq!(out.status.code(), Some(5));
     assert_eq!(path_warning_lines(&out), 2);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(stderr.lines().last().expect("last line"), want_line);
+    // 警告 2 行と最終のエラー行だけ（信頼性検証に進まないので検証の拒否の行は出ない）。
+    assert_eq!(stderr.lines().count(), 3);
+    assert_eq!(
+        stderr.lines().last().expect("last line"),
+        PATH_EXCLUDED_LINE
+    );
     assert!(out.stdout.is_empty());
 }
 

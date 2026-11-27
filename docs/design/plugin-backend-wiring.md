@@ -15,7 +15,7 @@ doc は本配線を「TASK-114」と書いているが、TASK-114 の open issue
 
 ## 2. 現状（main `8fe23c0d` 時点）
 
-- `crates/cli/src/commands/plugin_backend.rs` の `backend_failure` は、発見 → `PluginRegistry::from_candidates` → `verify_candidate` → `PluginVerificationMethod::default().verify`（空の一覧で全件拒否）→ `NotInvokable` の順に進む。PATH 由来の候補もレジストリへ渡している
+- `crates/cli/src/commands/plugin_backend.rs` の `backend_failure` は、発見 → `PluginRegistry::from_candidates` → `verify_candidate` → `PluginVerificationMethod::default().verify`（空の一覧で全件拒否）→ `NotInvokable` の順に進む。PATH 由来の候補もレジストリへ渡している（#4671 で変更: 登録前に除く。`DiscoveryReport::registry_without_path`）
 - `plugin_discovery`・`plugin_trust` は `plugin` feature で区切られていない（`crates/core/src/lib.rs`。区切られているのは `plugin` の再エクスポートだけ）。cli は core を既定 feature（`plugin` 有効）で使う
 - 起動 API（`crates/plugin/src/lifecycle.rs` の `call_once`・`ResidentPlugin`・`PluginSession`）に本番の呼び出し元は無い
 - 起動 API の期限の定数: `ONE_SHOT_TIMEOUT_DEFAULT` / `_MAX` 10 秒・`PLUGIN_EXIT_TIMEOUT` 5 秒・`PLUGIN_REAP_TIMEOUT` 2 秒・`RESIDENT_START_TIMEOUT_DEFAULT` / `_MAX` 10 秒・`UDS_RPC_TIMEOUT_DEFAULT` / `_MAX` 10 秒（`RpcTimeout` は 10 秒を超える値を作れない）

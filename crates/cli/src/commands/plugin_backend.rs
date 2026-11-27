@@ -29,8 +29,8 @@
 //!   試みる。macOS は `FileStateStore` 対応済み（OCI-5）で記録先を作れ、主経路（#2429）が成功すれば監査ファイルに残る
 //!   （代替経路は未実装で、主経路が失敗すれば `SinkFailed`。#2430）。Windows ホストは `FileStateStore::open` が
 //!   設計上の恒久拒否（`FailedPrecondition`。#2428 の案 C・#4332）を返し記録先を持たないため、記録は `SinkFailed` になる。
-//! - 許可済みハッシュ一覧の配置・指定方法が未確定のため一覧は既定の空（全件拒否）のままで、読み込み経路は無い
-//!   （設計案は `docs/design/plugin-hash-allowlist.md`・設計は #1868、承認の追跡は #2231。承認待ち）。
+//! - 許可済みハッシュ一覧の読み込みとスコープ対応の照合は core にある（`ScopedAllowlists`。#4671）が、本経路へは
+//!   未配線で、照合は既定の空の一覧（全件拒否）のまま（配線は I5。設計は `docs/design/plugin-hash-allowlist.md`・#2231）。
 //! - 検証を通過した plugin の起動と RPC は未実装。core 側の型つき `ContainerRuntime` proxy と spawn の配線は
 //!   #1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕、CLI 経由の 3 OS 最終確認は TASK-125。RPC を配線する際は REPAIR-5 のタイムアウトを必須とする。
 //!
@@ -46,11 +46,10 @@
 //!
 //! # 配線時に再評価する事項（#1869 の設計・TASK-122）
 //!
-//! - PATH 由来の候補の扱い（A1）: [`backend_failure`] は `PluginDirKind::Path` の候補も
-//!   `PluginRegistry::from_candidates` へ渡しており、現状は許可一覧が空で全件拒否になることに頼っている。
-//!   許可済みハッシュ一覧を配線すると PATH 由来もハッシュ一致で採用され得るため、登録前に除外するか
-//!   採用するかをその時点で明示的に決める（core の `plugin_discovery` の契約も参照。
-//!   設計案は `docs/design/plugin-hash-allowlist.md` の 3.5・設計は #1868、承認の追跡は #2231）。
+//! - PATH 由来の候補の扱い（A1）: 登録前に除く（#2231 の決定 (7)・#4671）。[`backend_failure`] は
+//!   core の `DiscoveryReport::registry_without_path` でレジストリを作るため、`PluginDirKind::Path` の候補は
+//!   名前が一致しても採用されず「未導入」になる。警告は呼び出し元が先に出力する。許可済みハッシュ一覧の
+//!   読み込みとスコープ対応の照合（`ScopedAllowlists`）の配線は I5（`docs/design/plugin-hash-allowlist.md` 6 章）。
 //! - `PluginTrustError` の写像（C2）: その `Display` と `From<PluginTrustError> for TraitError` は拒否対象の
 //!   パスを含む。出力へ流すときは `?` で `TraitError` へ変換せず、`kind()` だけを本 module の固定文言表へ
 //!   写し、パス・plugin 名を出力へ反射しないこと（配線時のレビュー観点）。
@@ -60,8 +59,8 @@ use std::io::Write;
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink, FileAuditSink};
 use fandhe_container_core::logging::{LogEvent, LogFields, LogLine, LogValue, encode_json_line};
 use fandhe_container_core::plugin_discovery::{
-    DiscoveryOptions, DiscoveryReport, PathSearchPolicy, PluginRegistry,
-    discover_default_with_options, write_path_warnings,
+    DiscoveryOptions, DiscoveryReport, PathSearchPolicy, discover_default_with_options,
+    write_path_warnings,
 };
 use fandhe_container_core::plugin_trust::{
     PluginTrustErrorKind, PluginVerificationMethod, verify_candidate_audited,
@@ -171,7 +170,8 @@ pub(super) fn host_backend() -> Option<BackendPlugin> {
 /// 検証・ハッシュ照合の拒否（macOS の拡張 ACL を含む）→ `PermissionDenied`、全検証通過後（起動未実装）→ `Unimplemented`。
 /// 同名候補の shadowed へは自動フォールバックしない（レジストリの契約どおり）。
 ///
-/// PATH 由来の候補もレジストリへ渡す。許可一覧の配線時に採否を再評価する（モジュール doc 参照。#1869 の設計・TASK-122）。
+/// PATH 由来の候補は登録前に除く（#2231 の決定 (7)・#4671。モジュール doc の A1）。警告は `report` に残るが、
+/// 出力は呼び出し元が本関数より先に行う。
 ///
 /// 信頼性検証の拒否は `sink` へ 1 件記録する（SEC-4・#2013。モジュール doc の「監査」）。記録の成否は戻り値を変えない。
 pub(super) fn backend_failure(
@@ -179,8 +179,7 @@ pub(super) fn backend_failure(
     report: DiscoveryReport,
     sink: &dyn AuditSink,
 ) -> TraitError {
-    let (candidates, _warnings) = report.into_parts();
-    let registry = match PluginRegistry::from_candidates(candidates) {
+    let registry = match report.registry_without_path() {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -188,8 +187,8 @@ pub(super) fn backend_failure(
         return BackendFailure::NotInstalled.into_error();
     };
     // 所有者・モード・ハッシュの順の検証と、どの段の拒否の記録も 1 回の呼び出しで行う。
-    // 既定は空の許可一覧（全件拒否）。一覧の読み込み経路は仕様確定まで作らない
-    // （設計案は docs/design/plugin-hash-allowlist.md・設計は #1868、承認の追跡は #2231）。
+    // 既定は空の許可一覧（全件拒否）。`ScopedAllowlists` で読んで照合する配線は I5
+    // （設計は docs/design/plugin-hash-allowlist.md・#2231）。
     match verify_candidate_audited(candidate, &PluginVerificationMethod::default(), sink) {
         Ok(_) => BackendFailure::NotInvokable.into_error(),
         Err(rejection) => failure_for_trust_kind(rejection.error.kind()).into_error(),
@@ -598,7 +597,7 @@ mod tests {
         );
     }
 
-    /// PLUG-11: PATH opt-in の候補は警告 1 行ずつ出て、名前一致だけでは採用されない（検証で拒否される）。
+    /// PLUG-11・#4671: PATH opt-in の候補は警告 1 行ずつ出て、登録前に除かれる（名前が一致しても未導入。検証もしない）。
     #[test]
     fn plug11_path_candidates_warn_and_are_not_adopted() {
         let tmp = Tmp::new("path");
@@ -615,20 +614,27 @@ mod tests {
             text.lines()
                 .all(|l| l.starts_with("{\"level\":\"warn\",\"event\":\"plugin_path_candidate\","))
         );
-        // A1 の前提固定（配線時に再評価: この前提を変えたら doc も見直す）。PATH 由来の候補もレジストリに登録される。
-        let registered =
-            PluginRegistry::from_candidates(report.candidates().iter().cloned()).expect("registry");
-        let entry = registered.get("macos").expect("macos registered");
-        assert_eq!(entry.origin(), PluginDirKind::Path);
-        // PATH 由来の候補も信頼性検証を通る。Linux・macOS は検証で拒否（PermissionDenied）、
-        // それ以外（Windows）はホストが検証しないため Unimplemented。
-        let e = backend_failure(BackendPlugin::Macos, report, &CollectSink::new());
-        let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
-            ErrorCode::PermissionDenied
-        } else {
-            ErrorCode::Unimplemented
-        };
-        assert_eq!(e.code(), expected);
+        // A1（#2231 の決定 (7)）: 発見の報告には PATH 由来の候補が 2 件あるが、登録前に除かれる。
+        let origins: Vec<_> = report
+            .candidates()
+            .iter()
+            .map(|c| (c.name(), c.origin()))
+            .collect();
+        assert_eq!(
+            origins,
+            [
+                ("macos", PluginDirKind::Path),
+                ("windows", PluginDirKind::Path)
+            ]
+        );
+        assert_eq!(report.registry_without_path().expect("registry").len(), 0);
+        // 名前が一致しても未導入（FailedPrecondition）で、検証をしないので監査も 0 件。どの OS でも同じ。
+        let sink = CollectSink::new();
+        let e = backend_failure(BackendPlugin::Macos, report, &sink);
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(e.message(), MSG_NOT_INSTALLED);
+        assert_no_path_or_name(&e, &tmp);
+        assert_eq!(sink.records().len(), 0);
     }
 
     /// CLI-1: ホスト OS ごとのバックエンド選択。

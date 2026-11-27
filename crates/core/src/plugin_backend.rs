@@ -55,6 +55,37 @@ fn session_error(code: PluginErrorCode, message: &'static str) -> PluginError {
     PluginError::new(code, message)
 }
 
+fn closed_error() -> PluginError {
+    session_error(
+        PluginErrorCode::Unavailable,
+        "plugin backend session is closed",
+    )
+}
+
+/// 往復の失敗を、plugin の意味的な応答（`NotFound` 等）と混ざらない code と固定文言へ畳む
+/// （docs/design/plugin-backend-wiring.md 4.10 の `TimedOut` / `ProtocolViolation` / `LaunchFailed`）。
+///
+/// 下位の経路の code は bind・spawn の失敗（`NotFound`・`AlreadyExists`）やフレーム層の検査
+/// （`Unimplemented`・`InvalidArgument`）を含むため素通ししない。不正なフレームを `DataLoss` として
+/// 区別したい経路は、下位の経路が `DataLoss` を返す（W3 の `PluginSession` の包み）。元の message は
+/// 返さないので、診断が要るなら下位の経路が返す前に構造化ログへ出す（REPAIR-4）。
+fn exchange_failure(error: &PluginError) -> PluginError {
+    match error.code() {
+        PluginErrorCode::Timeout => session_error(
+            PluginErrorCode::Timeout,
+            "plugin backend exchange timed out",
+        ),
+        PluginErrorCode::DataLoss => session_error(
+            PluginErrorCode::DataLoss,
+            "plugin backend response violated the protocol",
+        ),
+        _ => session_error(
+            PluginErrorCode::Unavailable,
+            "plugin backend exchange failed",
+        ),
+    }
+}
+
 impl<X: FrameExchange> RuntimeRpcSession<X> {
     /// 下位の経路を受け取り、最初の要求の id を 1 にしたセッションを作る。
     pub fn new(exchange: X) -> Self {
@@ -71,17 +102,14 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
 
     /// 要求を 1 往復させ、検証した応答の本体を返す。
     ///
-    /// - 閉じたセッション: I/O せず `FailedPrecondition`
+    /// - 閉じたセッション: I/O せず `Unavailable`（「未作成への start」の `FailedPrecondition` と分ける）
     /// - 要求の符号化の失敗（上限超過等。plugin と無関係）: そのエラー。セッションは閉じない
-    /// - 往復の失敗: そのエラー。セッションを閉じる
+    /// - 往復の失敗: セッションを閉じ、[`exchange_failure`] で `Timeout` / `DataLoss` / `Unavailable` へ畳む
     /// - 応答の復号の失敗・id の不一致（巻き戻りを含む）・`Request` の返却: `DataLoss`。セッションを閉じる
     /// - id の合った `Error` の応答: code だけを保ち固定文言の `PluginError`。セッションは閉じない
     pub fn call(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, PluginError> {
         if self.exchange.is_none() {
-            return Err(session_error(
-                PluginErrorCode::FailedPrecondition,
-                "plugin backend session is closed",
-            ));
+            return Err(closed_error());
         }
         let id = self.next_id;
         let Some(next) = id.checked_add(1) else {
@@ -96,16 +124,13 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
         let id = MessageId::new(id);
         let frame = encode_message(&ControlMessage::Request { id, body: request })?;
         let Some(exchange) = self.exchange.as_mut() else {
-            return Err(session_error(
-                PluginErrorCode::FailedPrecondition,
-                "plugin backend session is closed",
-            ));
+            return Err(closed_error());
         };
         let response = match exchange.exchange(&frame) {
             Ok(response) => response,
             Err(e) => {
                 self.close();
-                return Err(e);
+                return Err(exchange_failure(&e));
             }
         };
         match decode_message::<RuntimeResponse>(&response) {

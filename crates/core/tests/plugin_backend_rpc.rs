@@ -60,10 +60,16 @@ impl Probe {
 }
 
 fn session(responses: Vec<Frame>) -> (RuntimeRpcSession<FakeExchange>, Probe) {
+    session_with(responses.into_iter().map(Ok).collect())
+}
+
+fn session_with(
+    responses: Vec<Result<Frame, PluginError>>,
+) -> (RuntimeRpcSession<FakeExchange>, Probe) {
     let sent_ids = Arc::new(Mutex::new(Vec::new()));
     let dropped = Arc::new(AtomicBool::new(false));
     let fake = FakeExchange {
-        responses: responses.into_iter().map(Ok).collect(),
+        responses: responses.into(),
         sent_ids: Arc::clone(&sent_ids),
         dropped: Arc::clone(&dropped),
     };
@@ -92,7 +98,7 @@ fn deleted(id: &str) -> RuntimeResponse {
     })
 }
 
-/// 違反の後: DataLoss・閉じた・drop 済み・次の呼び出しは往復せず FailedPrecondition。
+/// 違反の後: DataLoss・閉じた・drop 済み・次の呼び出しは往復せず Unavailable。
 fn assert_closed_by_violation(
     session: &mut RuntimeRpcSession<FakeExchange>,
     probe: &Probe,
@@ -107,7 +113,7 @@ fn assert_closed_by_violation(
     assert!(session.is_closed());
     assert!(probe.dropped());
     let again = session.call(RuntimeRequest::Ping).unwrap_err();
-    assert_eq!(again.code(), PluginErrorCode::FailedPrecondition);
+    assert_eq!(again.code(), PluginErrorCode::Unavailable);
     assert_eq!(again.message(), "plugin backend session is closed");
     assert_eq!(probe.sent(), sent_before_retry);
 }
@@ -184,19 +190,71 @@ fn plug1_4663_malformed_response_closes_session_with_data_loss() {
     assert_closed_by_violation(&mut s, &probe, err, &[1]);
 }
 
-/// REPAIR-5: 往復の失敗（期限切れ等）はそのコードで返し、セッションを閉じる。
+/// REPAIR-5・ERR-1: 往復の失敗はセッションを閉じ、`Timeout` / `DataLoss` 以外は `Unavailable` へ畳む
+/// （bind・spawn の `NotFound` 等を「コンテナが無い」と読ませない）。下位の message も返さない。
 #[test]
-fn repair5_4663_exchange_failure_closes_session() {
-    let (mut s, probe) = session(vec![]);
+fn repair5_4663_exchange_failure_closes_session_and_folds_code() {
+    let cases = [
+        (
+            PluginErrorCode::Timeout,
+            PluginErrorCode::Timeout,
+            "plugin backend exchange timed out",
+        ),
+        (
+            PluginErrorCode::DataLoss,
+            PluginErrorCode::DataLoss,
+            "plugin backend response violated the protocol",
+        ),
+        (
+            PluginErrorCode::NotFound,
+            PluginErrorCode::Unavailable,
+            "plugin backend exchange failed",
+        ),
+        (
+            PluginErrorCode::AlreadyExists,
+            PluginErrorCode::Unavailable,
+            "plugin backend exchange failed",
+        ),
+        (
+            PluginErrorCode::Unimplemented,
+            PluginErrorCode::Unavailable,
+            "plugin backend exchange failed",
+        ),
+        (
+            PluginErrorCode::InvalidArgument,
+            PluginErrorCode::Unavailable,
+            "plugin backend exchange failed",
+        ),
+        (
+            PluginErrorCode::Internal,
+            PluginErrorCode::Unavailable,
+            "plugin backend exchange failed",
+        ),
+    ];
+    for (injected, want, message) in cases {
+        let (mut s, probe) = session_with(vec![Err(PluginError::new(injected, "/run/x.sock"))]);
+        let err = s.call(RuntimeRequest::Ping).unwrap_err();
+        assert_eq!(err.code(), want, "{}", injected.as_str());
+        assert_eq!(err.message(), message);
+        assert!(s.is_closed());
+        assert!(probe.dropped());
+        let again = s.call(RuntimeRequest::Ping).unwrap_err();
+        assert_eq!(again.code(), PluginErrorCode::Unavailable);
+        assert_eq!(again.message(), "plugin backend session is closed");
+        assert_eq!(probe.sent(), vec![1]);
+    }
+}
+
+/// PLUG-1・SEC-1: id が合っていても未知の code の Error は復号できず DataLoss で閉じる。
+#[test]
+fn plug1_4663_error_with_unknown_code_closes_session() {
+    let known = error_response(1, PluginErrorCode::NotFound, "x");
+    let payload = String::from_utf8(known.payload().to_vec()).unwrap();
+    assert!(payload.contains("\"NOT_FOUND\""), "{payload}");
+    let unknown = Frame::new(payload.replace("\"NOT_FOUND\"", "\"NOPE\"").into_bytes()).unwrap();
+    let (mut s, probe) = session(vec![unknown]);
     let err = s.call(RuntimeRequest::Ping).unwrap_err();
-    assert_eq!(err.code(), PluginErrorCode::Internal);
-    assert!(s.is_closed());
-    assert!(probe.dropped());
-    assert_eq!(
-        s.call(RuntimeRequest::Ping).unwrap_err().code(),
-        PluginErrorCode::FailedPrecondition
-    );
-    assert_eq!(probe.sent(), vec![1]);
+    assert_closed_by_violation(&mut s, &probe, err, &[1]);
 }
 
 /// ERR-1・SEC-1: id の合った Error は code だけを運び、plugin の message を捨て、セッションを保つ。

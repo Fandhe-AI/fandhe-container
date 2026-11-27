@@ -50,7 +50,7 @@ PLUG-11 の既定の検証方式は「許可済み sha256 ハッシュ一覧に�
 
 - 一覧ファイルが無い（ENOENT）: 空の一覧として全件拒否する。ただし理由（`reason`）は区別する（例 `allowlist_missing`）
 - 所有者・モードの不正、読めない、構文エラー、上限超過: エラーで止める。黙って空にしない（改ざんが「登録なし」に見えないようにするため）。それぞれ別の `reason` を付ける
-- 現状の `verify_plugin_dir` / `verify_file` は ENOENT を `Io` に写すので、「無い」を区別する種別（または一覧専用の写像）が要る
+- `verify_plugin_dir` / `verify_file` は ENOENT（宛先の無い symlink を含む）を `PluginTrustErrorKind::NotFound`（reason `not_found`・`ErrorCode::NotFound`）に写す（I1・#4668。以前は `Io`）。一覧の読み込み（I3）はこれを「無い」として扱う
 - CLI: `BackendFailure` に一覧用の種別と固定の英語文言を足す（案 `plugin hash allowlist is missing`・`plugin hash allowlist is untrusted or malformed`）。パス・plugin 名・行番号は出力に出さない（C2 の方針）。#1867 の分類の見直しと並べて決める
 
 ### 3.5 `PATH` 由来の候補

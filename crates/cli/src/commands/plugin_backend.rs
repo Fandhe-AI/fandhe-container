@@ -671,6 +671,8 @@ mod tests {
             (K::NotDirectory, BackendFailure::Untrusted),
             (K::InvalidPath, BackendFailure::Untrusted),
             (K::Io, BackendFailure::Untrusted),
+            // 消えた候補は従来の `Io` と同じく拒否（#4668。一覧用の分類は I5）。
+            (K::NotFound, BackendFailure::Untrusted),
             (K::SymlinkLoop, BackendFailure::Untrusted),
             (K::Unsupported, BackendFailure::TrustNotPerformedOnHost),
             (K::HashMismatch, BackendFailure::Untrusted),

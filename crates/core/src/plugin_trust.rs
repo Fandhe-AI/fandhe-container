@@ -172,6 +172,12 @@ pub enum PluginTrustErrorKind {
     InvalidPath,
     /// open / fstat の失敗、または検証中の実体不一致。
     Io,
+    /// 探索先・その祖先・ファイル（宛先の無い symlink を含む）が存在しない（`ENOENT`。PLUG-11・#4668）。
+    ///
+    /// 許可済みハッシュ一覧の「無い」を「読めない・信頼できない」（`Io` ほか）と区別するために `Io` から分けた
+    /// （`docs/design/plugin-hash-allowlist.md` 3.4・(5)(6)）。検証の途中で実体が消えた競合も `ENOENT` ならこれになる。
+    /// どちらも拒否で、受け入れ側に倒れる経路は無い。
+    NotFound,
     /// symlink のループ、またはホップ上限を超えるチェーン（PLUG-11・TASK-122.2）。
     SymlinkLoop,
     /// 非 Linux・対応外アーキテクチャ（同等検証が未実装）。
@@ -231,6 +237,7 @@ impl fmt::Display for PluginTrustError {
             PluginTrustErrorKind::NotDirectory => "not a directory (or a symlink)",
             PluginTrustErrorKind::InvalidPath => "invalid path",
             PluginTrustErrorKind::Io => "failed to open or stat",
+            PluginTrustErrorKind::NotFound => "does not exist",
             PluginTrustErrorKind::SymlinkLoop => "symlink loop or chain too long",
             PluginTrustErrorKind::Unsupported => {
                 "ownership verification is not supported on this platform"
@@ -260,6 +267,7 @@ impl From<PluginTrustError> for TraitError {
             | PluginTrustErrorKind::TooLarge
             | PluginTrustErrorKind::InvalidPath => ErrorCode::InvalidArgument,
             PluginTrustErrorKind::Io => ErrorCode::Internal,
+            PluginTrustErrorKind::NotFound => ErrorCode::NotFound,
             PluginTrustErrorKind::Unsupported
             | PluginTrustErrorKind::VerificationMethodNotImplemented => ErrorCode::Unimplemented,
         };
@@ -745,6 +753,7 @@ mod imp {
                 }
             }
             SysError::Os(n) if n == sys::ELOOP => PluginTrustErrorKind::NotRegularFile,
+            SysError::Os(n) if n == sys::ENOENT => PluginTrustErrorKind::NotFound,
             _ => PluginTrustErrorKind::Io,
         }
     }
@@ -755,6 +764,7 @@ mod imp {
             SysError::Unsupported => PluginTrustErrorKind::Unsupported,
             SysError::Os(n) if n == sys::ELOOP => PluginTrustErrorKind::SymlinkLoop,
             SysError::Os(n) if n == sys::ENOTDIR => PluginTrustErrorKind::NotRegularFile,
+            SysError::Os(n) if n == sys::ENOENT => PluginTrustErrorKind::NotFound,
             _ => PluginTrustErrorKind::Io,
         }
     }
@@ -949,7 +959,7 @@ mod imp {
             };
             // 削除済みの実体は `... (deleted)` 付きで返るが、正当な実名が同じ接尾辞を持ちうるため
             // 文字列では判定しない。(6) の検証済み親からの open と保持 fd の dev/ino 照合で
-            // 実体の存在を確かめる（削除済みなら ENOENT か inode 不一致で拒否される）。
+            // 実体の存在を確かめる（削除済みなら ENOENT〔`NotFound`〕か inode 不一致〔`Io`〕で拒否される）。
             if !is_single_component(real_name) {
                 return Err(err(PluginTrustErrorKind::Io));
             }
@@ -1123,6 +1133,7 @@ mod tests {
                 ErrorCode::InvalidArgument,
             ),
             (PluginTrustErrorKind::Io, ErrorCode::Internal),
+            (PluginTrustErrorKind::NotFound, ErrorCode::NotFound),
             (PluginTrustErrorKind::Unsupported, ErrorCode::Unimplemented),
             (
                 PluginTrustErrorKind::HashMismatch,

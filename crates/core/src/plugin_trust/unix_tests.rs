@@ -243,12 +243,47 @@ fn plug11_task122_1_invalid_inputs() {
     let err = dir
         .verify_file(OsStr::new("fandhe-container-plugin-missing"))
         .expect_err("reject");
-    assert_eq!(err.kind(), PluginTrustErrorKind::Io);
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
     let te: TraitError = err.into();
-    assert_eq!(te.code(), ErrorCode::Internal);
+    assert_eq!(te.code(), ErrorCode::NotFound);
 
     let err = verify_dir(&tmp.0.join("nope")).expect_err("reject");
-    assert_eq!(err.kind(), PluginTrustErrorKind::Io);
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
+    assert_eq!(err.target(), TrustTarget::Directory);
+}
+
+/// PLUG-11・#4668: 存在しない一覧パス（ファイル・探索先・途中の祖先）は `NotFound` で、reason・code は
+/// 権限不正・読めない・上限超過とは別の具体値になる（「無い」を「読めない・不正」と区別する）。
+#[test]
+fn plug11_4668_missing_allowlist_path_is_not_found() {
+    let tmp = setup("nf", 0o755, 0o755);
+    let dir = verify_dir(&tmp.0).expect("dir ok");
+    let err = dir
+        .verify_file(OsStr::new("allowed-sha256sums"))
+        .expect_err("reject");
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
+    assert_eq!(err.target(), TrustTarget::File);
+    assert_eq!(err.path(), tmp.0.join("allowed-sha256sums"));
+    assert_eq!(err.reason(), "not_found");
+    assert_eq!(err.code(), ErrorCode::NotFound);
+    assert_eq!(err.message(), "plugin path does not exist");
+
+    // 途中の祖先が無い探索先も、無い要素のパスを指して NotFound になる。
+    let missing_mid = tmp.0.join("nope");
+    let err = verify_dir(&missing_mid.join("plugins")).expect_err("reject");
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
+    assert_eq!(err.target(), TrustTarget::Directory);
+    assert_eq!(err.path(), missing_mid);
+
+    // 書き込み可の一覧は従来どおり NotFound ではなく GroupOrOtherWritable で拒否する（回帰しない）。
+    let list = tmp.0.join("allowed-sha256sums");
+    fs::write(&list, b"").unwrap();
+    chmod(&list, 0o666);
+    let err = dir
+        .verify_file(OsStr::new("allowed-sha256sums"))
+        .expect_err("reject");
+    assert_eq!(err.kind(), PluginTrustErrorKind::GroupOrOtherWritable);
+    assert_eq!(err.reason(), "group_or_other_writable");
 }
 
 #[test]
@@ -493,7 +528,8 @@ fn plug11_task122_2_rejects_dangling_dir_and_fifo_targets() {
     symlink("missing-target", tmp.0.join("dangling")).unwrap();
     let dir = verify_dir(&tmp.0).expect("dir ok");
     let err = dir.verify_file(OsStr::new("dangling")).expect_err("reject");
-    assert_eq!(err.kind(), PluginTrustErrorKind::Io);
+    // 宛先の無い symlink は「無い」（#4668）。
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
 
     let sub = tmp.0.join("subdir");
     fs::create_dir(&sub).unwrap();

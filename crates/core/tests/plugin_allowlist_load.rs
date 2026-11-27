@@ -13,6 +13,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::plugin_discovery::{PluginDirKind, default_allowlist_paths};
 use fandhe_container_core::plugin_trust::{
     LoadedAllowlist, MAX_ALLOWLIST_BYTES, load_allowlist, verify_plugin_dir,
@@ -28,11 +29,16 @@ const CHILD_WITHIN: Duration = Duration::from_secs(30);
 const CHILD_MARKER: &str = "FANDHE_CONTAINER_TEST_ALLOWLIST_LOAD_CHILD";
 /// 1 回目の読み込みの後に一覧へ書く内容（指定時のみ。呼び出しごとに読み直すことの確認）。
 const REWRITE: &str = "FANDHE_CONTAINER_TEST_ALLOWLIST_REWRITE";
+/// 指定時は最後に記録器の集計を `RESULT stats ...` の行で出す（REPAIR-4 の確認）。
+const STATS: &str = "FANDHE_CONTAINER_TEST_ALLOWLIST_STATS";
 
 const FILE: &str = "allowed-sha256sums";
 
-fn result(at: &fandhe_container_core::plugin_discovery::PluginAllowlistPath) -> String {
-    match load_allowlist(at) {
+fn result(
+    at: &fandhe_container_core::plugin_discovery::PluginAllowlistPath,
+    recorder: &OpRecorder,
+) -> String {
+    match load_allowlist(at, recorder) {
         Ok(LoadedAllowlist::Present(h)) => format!("present n={}", h.len()),
         Ok(m @ LoadedAllowlist::Missing) => format!("missing reason={}", m.reason().unwrap_or("")),
         Err(e) => format!(
@@ -51,16 +57,38 @@ fn plug11_4670_allowlist_load_child() {
     if std::env::var_os(CHILD_MARKER).is_none() {
         return;
     }
+    let recorder = OpRecorder::new();
     for a in default_allowlist_paths() {
         if a.kind() != PluginDirKind::User {
             continue;
         }
-        println!("RESULT {}", result(&a));
+        println!("RESULT {}", result(&a, &recorder));
         if let Some(next) = std::env::var_os(REWRITE) {
             // 試験の準備としての書き込み。読み込み側は path() を開き直さない。
             fs::write(a.path(), next.as_encoded_bytes()).expect("rewrite");
-            println!("RESULT {}", result(&a));
+            println!("RESULT {}", result(&a, &recorder));
         }
+    }
+    if std::env::var_os(STATS).is_some() {
+        // 操作ごとに 成功/失敗/レイテンシの要約の有無（記録が無ければ none）。
+        let stat = |n: &str| {
+            recorder
+                .snapshot_op(&OpName::new(n).expect("op name"))
+                .map_or("none".to_owned(), |s| {
+                    let lat = if s.latency().is_some() {
+                        "lat"
+                    } else {
+                        "nolat"
+                    };
+                    format!("{}/{}/{lat}", s.success(), s.failure())
+                })
+        };
+        println!(
+            "RESULT stats load={} missing={} ops={}",
+            stat("plugin_allowlist_load"),
+            stat("plugin_allowlist_load_missing"),
+            recorder.snapshot().len()
+        );
     }
 }
 
@@ -127,6 +155,15 @@ impl Fixture {
 
     /// 環境を `XDG_DATA_HOME` だけにした子を起動し、`RESULT ` の行を返す。
     fn run(&self, rewrite: Option<&str>) -> Vec<String> {
+        self.run_child(rewrite, false)
+    }
+
+    /// [`Self::run`] に、最後の記録器の集計行（`stats ...`）を足したもの。
+    fn run_stats(&self) -> Vec<String> {
+        self.run_child(None, true)
+    }
+
+    fn run_child(&self, rewrite: Option<&str>, stats: bool) -> Vec<String> {
         let exe = std::env::current_exe().expect("current_exe");
         let mut cmd = std::process::Command::new(exe);
         cmd.args([
@@ -140,6 +177,9 @@ impl Fixture {
         .env("XDG_DATA_HOME", self.xdg());
         if let Some(r) = rewrite {
             cmd.env(REWRITE, r);
+        }
+        if stats {
+            cmd.env(STATS, "1");
         }
         let out =
             reap::output_within(&mut cmd, CHILD_WITHIN).unwrap_or_else(|e| panic!("child: {e}"));
@@ -297,6 +337,37 @@ fn plug11_4670_reads_on_every_call() {
                 "allowlist_invalid_digest",
                 &f.file()
             )
+        ]
+    );
+}
+
+/// PLUG-11・REPAIR-4・#4670: 呼び出しごとに結果と所要時間を記録する。`Missing` は成功に数え、別の操作名にも
+/// 1 件残す。拒否は失敗に数える（成功 / 失敗 / レイテンシのサンプル数）。
+#[test]
+fn plug11_4670_load_is_recorded() {
+    let f = Fixture::new("recorded");
+    assert_eq!(
+        f.run_stats(),
+        vec![
+            "missing reason=allowlist_missing",
+            "stats load=1/0/lat missing=1/0/lat ops=2"
+        ]
+    );
+    f.write_list(format!("{}\n", digest('a')).as_bytes());
+    assert_eq!(
+        f.run_stats(),
+        vec!["present n=1", "stats load=1/0/lat missing=none ops=1"]
+    );
+    chmod(&f.file(), 0o664);
+    assert_eq!(
+        f.run_stats(),
+        vec![
+            f.error(
+                "Untrusted(GroupOrOtherWritable)",
+                "allowlist_group_or_other_writable",
+                &f.file()
+            ),
+            "stats load=0/1/lat missing=none ops=1".to_owned()
         ]
     );
 }

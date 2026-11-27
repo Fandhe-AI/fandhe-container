@@ -23,8 +23,11 @@
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::observability::{OpName, OpOutcome, OpRecorder};
 use crate::plugin_discovery::PluginAllowlistPath;
+use crate::traits::{ErrorCode, TraitError};
 
 use super::{
     AllowedHashesParseErrorKind, AllowedPluginHashes, MAX_ALLOWLIST_BYTES, PluginTrustError,
@@ -93,32 +96,59 @@ impl AllowlistLoadError {
 
     /// 到達する分類ごとに一意な安定トークン（小文字 snake_case。`allowlist_` 接頭辞で plugin 本体の拒否と区別する）。
     pub fn reason(&self) -> &'static str {
+        self.classify().0
+    }
+
+    /// 共通エラーの分類（ERR-1）。[`TraitError`] へ写すときもこの値を使う。
+    pub fn code(&self) -> ErrorCode {
+        self.classify().1
+    }
+
+    /// reason と [`ErrorCode`] の対応表（1 か所で持ち、2 つがずれないようにする）。
+    ///
+    /// 検証の拒否は [`PluginTrustError`] の写像に揃える（所有者・モード・ACL は `PermissionDenied`、
+    /// 種別・パス・symlink は `InvalidArgument`、open / fstat の失敗は `Internal`、未対応は `Unimplemented`）。
+    /// 中身の問題（上限超過・構文エラー）は [`AllowedHashesParseError`](super::AllowedHashesParseError) と同じ `InvalidArgument`。
+    /// 届かない分類は [`PluginTrustError`] の写しに揃えず `PermissionDenied` にする（`NotFound` にして「無い」と
+    /// 取り違えさせない）。
+    fn classify(&self) -> (&'static str, ErrorCode) {
+        use ErrorCode as C;
         use PluginTrustErrorKind as T;
         match self.kind {
             AllowlistLoadErrorKind::Untrusted(k) => match k {
-                T::UntrustedOwner => "allowlist_untrusted_owner",
-                T::GroupOrOtherWritable => "allowlist_group_or_other_writable",
-                T::ExtendedAcl => "allowlist_extended_acl",
-                T::NotRegularFile => "allowlist_not_regular_file",
-                T::NotDirectory => "allowlist_not_directory",
-                T::InvalidPath => "allowlist_invalid_path",
-                T::Io => "allowlist_unreadable",
-                T::SymlinkLoop => "allowlist_symlink_loop",
-                T::Unsupported => "allowlist_unsupported",
+                T::UntrustedOwner => ("allowlist_untrusted_owner", C::PermissionDenied),
+                T::GroupOrOtherWritable => {
+                    ("allowlist_group_or_other_writable", C::PermissionDenied)
+                }
+                T::ExtendedAcl => ("allowlist_extended_acl", C::PermissionDenied),
+                T::NotRegularFile => ("allowlist_not_regular_file", C::InvalidArgument),
+                T::NotDirectory => ("allowlist_not_directory", C::InvalidArgument),
+                T::InvalidPath => ("allowlist_invalid_path", C::InvalidArgument),
+                T::Io => ("allowlist_unreadable", C::Internal),
+                T::SymlinkLoop => ("allowlist_symlink_loop", C::InvalidArgument),
+                T::Unsupported => ("allowlist_unsupported", C::Unimplemented),
                 // verify_plugin_dir / verify_file はこれらを返さない（NotFound は Missing）。来ても信頼しない。
                 T::NotFound
                 | T::HashMismatch
                 | T::TooLarge
-                | T::VerificationMethodNotImplemented => "allowlist_untrusted",
+                | T::VerificationMethodNotImplemented => {
+                    ("allowlist_untrusted", C::PermissionDenied)
+                }
             },
-            AllowlistLoadErrorKind::ReadFailed => "allowlist_read_failed",
-            AllowlistLoadErrorKind::TooLarge => "allowlist_too_large",
+            AllowlistLoadErrorKind::ReadFailed => ("allowlist_read_failed", C::Internal),
+            AllowlistLoadErrorKind::TooLarge => ("allowlist_too_large", C::InvalidArgument),
             AllowlistLoadErrorKind::Malformed(k) => match k {
-                AllowedHashesParseErrorKind::InvalidDigest => "allowlist_invalid_digest",
-                AllowedHashesParseErrorKind::TooManyEntries => "allowlist_too_many_entries",
-                AllowedHashesParseErrorKind::NotUtf8 => "allowlist_not_utf8",
+                AllowedHashesParseErrorKind::InvalidDigest => {
+                    ("allowlist_invalid_digest", C::InvalidArgument)
+                }
+                AllowedHashesParseErrorKind::TooManyEntries => {
+                    ("allowlist_too_many_entries", C::InvalidArgument)
+                }
+                AllowedHashesParseErrorKind::NotUtf8 => ("allowlist_not_utf8", C::InvalidArgument),
                 // from_verified は TooLarge へ写すため来ない。来ても上限超過として扱う。
-                AllowedHashesParseErrorKind::TooLarge => "allowlist_too_large",
+                AllowedHashesParseErrorKind::TooLarge => {
+                    ("allowlist_too_large", C::InvalidArgument)
+                }
             },
         }
     }
@@ -146,6 +176,13 @@ impl fmt::Display for AllowlistLoadError {
 }
 
 impl std::error::Error for AllowlistLoadError {}
+
+/// message は [`fmt::Display`] と同じ固定文言（パスを含まない）。パスは [`AllowlistLoadError::path`] で取る。
+impl From<AllowlistLoadError> for TraitError {
+    fn from(e: AllowlistLoadError) -> Self {
+        TraitError::new(e.code(), e.to_string())
+    }
+}
 
 /// `r` から `MAX_ALLOWLIST_BYTES + 1` バイトまで読む。上限を超えたら `None`（それ以上は読まない）。
 fn read_bounded<R: Read>(r: R) -> std::io::Result<Option<Vec<u8>>> {
@@ -183,12 +220,41 @@ impl AllowedPluginHashes {
     }
 }
 
+/// [`OpRecorder`] に記録する操作名（REPAIR-4）。呼び出し 1 回ごとに結果（`Missing` を含む `Ok` は成功、
+/// `Err` は失敗）と所要時間を記録する。
+const LOAD_OP_NAME: &str = "plugin_allowlist_load";
+/// `Missing` だった呼び出しを、[`LOAD_OP_NAME`] とは別に成功として 1 件ずつ数える内訳の操作名（REPAIR-4）。
+/// 「無い」は全件拒否になるため、読めた件数と分けて数えられるようにする（所要時間は [`LOAD_OP_NAME`] 側）。
+const LOAD_MISSING_OP_NAME: &str = "plugin_allowlist_load_missing";
+
 /// スコープ 1 つ分の一覧を、その都度検証して読む（キャッシュしない。(8)・CORE-1）。
 ///
 /// `verify_plugin_dir(at.dir())?.verify_file(at.file_name())` の拒否のうち、探索先・祖先・ファイルの
 /// どれかが無い（`NotFound`）ときだけ [`LoadedAllowlist::Missing`] を返す。それ以外の拒否は
 /// [`AllowlistLoadErrorKind::Untrusted`]。`at.path()` は使わない（表示・試験用）。
-pub fn load_allowlist(at: &PluginAllowlistPath) -> Result<LoadedAllowlist, AllowlistLoadError> {
+///
+/// 全終了経路（panic の巻き戻しを含む）で `recorder` へ操作名 `plugin_allowlist_load` の成功 / 失敗と
+/// 所要時間を [`OpRecorder::record_op`] で記録し、`Missing` は内訳として `plugin_allowlist_load_missing` にも
+/// 所要時間 0 で 1 件記録する（REPAIR-4。失敗の内訳は返す reason で見る）。
+pub fn load_allowlist(
+    at: &PluginAllowlistPath,
+    recorder: &OpRecorder,
+) -> Result<LoadedAllowlist, AllowlistLoadError> {
+    // 操作名は固定の定数で検証は失敗しない。記録の失敗（種類数の上限など）は読み込みの結果を変えない。
+    let result = match OpName::new(LOAD_OP_NAME) {
+        Ok(name) => recorder.record_op(&name, || load_unrecorded(at)),
+        Err(_) => load_unrecorded(at),
+    };
+    if matches!(result, Ok(LoadedAllowlist::Missing))
+        && let Ok(name) = OpName::new(LOAD_MISSING_OP_NAME)
+    {
+        let _ = recorder.record(&name, OpOutcome::Success, Duration::ZERO);
+    }
+    result
+}
+
+/// [`load_allowlist`] の計測なしの本体。
+fn load_unrecorded(at: &PluginAllowlistPath) -> Result<LoadedAllowlist, AllowlistLoadError> {
     match verify_plugin_dir(at.dir()).and_then(|d| d.verify_file(at.file_name())) {
         Ok(v) => AllowedPluginHashes::from_verified(v).map(LoadedAllowlist::Present),
         Err(e) if e.kind() == PluginTrustErrorKind::NotFound => Ok(LoadedAllowlist::Missing),
@@ -245,6 +311,113 @@ mod tests {
         }
         assert_eq!(LoadedAllowlist::Missing.reason(), Some("allowlist_missing"));
         assert!(LoadedAllowlist::Missing.into_hashes().is_empty());
+    }
+
+    /// PLUG-11・ERR-1・#4670: 分類ごとの ErrorCode と、TraitError の message がパスを含まない固定文言であること。
+    #[test]
+    fn plug11_4670_error_code_and_trait_error_mapping() {
+        use AllowlistLoadErrorKind as K;
+        use ErrorCode as C;
+        use PluginTrustErrorKind as T;
+        let p = Path::new("/secret/dir/allowed-sha256sums");
+        for (kind, reason, code) in [
+            (
+                K::Untrusted(T::UntrustedOwner),
+                "allowlist_untrusted_owner",
+                C::PermissionDenied,
+            ),
+            (
+                K::Untrusted(T::GroupOrOtherWritable),
+                "allowlist_group_or_other_writable",
+                C::PermissionDenied,
+            ),
+            (
+                K::Untrusted(T::ExtendedAcl),
+                "allowlist_extended_acl",
+                C::PermissionDenied,
+            ),
+            (
+                K::Untrusted(T::NotRegularFile),
+                "allowlist_not_regular_file",
+                C::InvalidArgument,
+            ),
+            (
+                K::Untrusted(T::NotDirectory),
+                "allowlist_not_directory",
+                C::InvalidArgument,
+            ),
+            (
+                K::Untrusted(T::InvalidPath),
+                "allowlist_invalid_path",
+                C::InvalidArgument,
+            ),
+            (K::Untrusted(T::Io), "allowlist_unreadable", C::Internal),
+            (
+                K::Untrusted(T::SymlinkLoop),
+                "allowlist_symlink_loop",
+                C::InvalidArgument,
+            ),
+            (
+                K::Untrusted(T::Unsupported),
+                "allowlist_unsupported",
+                C::Unimplemented,
+            ),
+            // 届かない分類は NotFound に写さない（「無い」と取り違えさせない）。
+            (
+                K::Untrusted(T::NotFound),
+                "allowlist_untrusted",
+                C::PermissionDenied,
+            ),
+            (
+                K::Untrusted(T::HashMismatch),
+                "allowlist_untrusted",
+                C::PermissionDenied,
+            ),
+            (
+                K::Untrusted(T::TooLarge),
+                "allowlist_untrusted",
+                C::PermissionDenied,
+            ),
+            (
+                K::Untrusted(T::VerificationMethodNotImplemented),
+                "allowlist_untrusted",
+                C::PermissionDenied,
+            ),
+            (K::ReadFailed, "allowlist_read_failed", C::Internal),
+            (K::TooLarge, "allowlist_too_large", C::InvalidArgument),
+            (
+                K::Malformed(AllowedHashesParseErrorKind::InvalidDigest),
+                "allowlist_invalid_digest",
+                C::InvalidArgument,
+            ),
+            (
+                K::Malformed(AllowedHashesParseErrorKind::TooManyEntries),
+                "allowlist_too_many_entries",
+                C::InvalidArgument,
+            ),
+            (
+                K::Malformed(AllowedHashesParseErrorKind::NotUtf8),
+                "allowlist_not_utf8",
+                C::InvalidArgument,
+            ),
+            (
+                K::Malformed(AllowedHashesParseErrorKind::TooLarge),
+                "allowlist_too_large",
+                C::InvalidArgument,
+            ),
+        ] {
+            let e = AllowlistLoadError {
+                kind,
+                path: p.to_path_buf(),
+            };
+            assert_eq!((e.reason(), e.code()), (reason, code), "{kind:?}");
+            let te: TraitError = e.into();
+            assert_eq!(te.code(), code, "{kind:?}");
+            assert_eq!(
+                te.message(),
+                format!("plugin hash allowlist is untrusted or malformed ({reason})")
+            );
+        }
     }
 
     /// PLUG-11・#4670: 検証後の fd が読めないときは空にせず ReadFailed で止まる（書き込み専用 fd で再現）。

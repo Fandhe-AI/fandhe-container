@@ -76,9 +76,10 @@
 //! - 不正な行が 1 件でもあれば全体をエラーにする（部分採用しない。fail-closed）
 //! - 上限は全体 [`MAX_ALLOWLIST_BYTES`]・件数 [`MAX_ALLOWLIST_ENTRIES`]
 //!
-//! [`AllowedPluginHashes::parse`] は **バイト列のみ** を受け取り、パスからのロードは提供しない。
-//! 一覧ファイル自体も信頼できる所有者・group/other 書き込み不可であることを呼び出し側が fd 経由で
-//! 検証した内容だけを渡す契約とする（一覧が書き換え可能だと検証が無効になる）。
+//! [`AllowedPluginHashes::parse`] は **バイト列のみ** を受け取る（試験・内部用）。本番の生成経路は
+//! [`load_allowlist`]（スコープ 1 つ分）と [`AllowedPluginHashes::from_verified`] に限り、一覧ファイルも
+//! plugin と同じ検証（所有者・group/other 書き込み不可・全祖先・symlink は実体）を通した fd だけから
+//! 読む（一覧が書き換え可能だと検証が無効になる。#4670・`docs/design/plugin-hash-allowlist.md` 3.3）。
 //!
 //! # 検証方式の切替点（TASK-122.4・PLUG-11）
 //!
@@ -114,9 +115,9 @@
 //!   Linux ではその fd の実体が実行され、macOS 等は spawn 直前に実体のパスの dev / ino を保持 fd と
 //!   照合する（#1866。残余は確認から exec までの窓での同じ UID / root による差し替えで、脅威の外）。
 //!   ただし本番で起動を呼ぶ配線は未実装（設計は #1869、承認と実装 issue の起票は #2232）
-//! - 許可一覧ファイルの置き場所・指定方法（CLI フラグ / 固定パス）と、一覧ファイル自体の
-//!   所有者・モード検証の配線は未実装（呼び出し側の契約。上記）。設計案は
-//!   `docs/design/plugin-hash-allowlist.md`（設計は #1868、承認の追跡は #2231。オーナー承認待ちで未確定）
+//! - 一覧ファイルの既定パス（`plugin_discovery::default_allowlist_paths`。#4669）と検証済み fd からの
+//!   読み込み（[`load_allowlist`]。#4670）は実装済み。登録前の照合への配線（スコープごとの一覧で照合し
+//!   `PATH` 由来の候補を除く）は未実装（#4671）。設計は `docs/design/plugin-hash-allowlist.md`（#2231 で承認）
 //! - 併用方式（ハッシュ AND 署名）は未実装（切替点は TASK-122.4 で実装済み）
 //! - レジストリへの配線は未実施で、本モジュール単体では未検証候補の登録を防がない
 //! - setuid / setgid ビット・拡張属性は判定対象外（PLUG-11 の記述範囲外）。ACL は macOS のみ拡張 ACL を
@@ -141,7 +142,9 @@ use sha2::{Digest as _, Sha256};
 use crate::plugin_discovery::PluginCandidate;
 use crate::traits::{ErrorCode, TraitError};
 
+mod allowlist;
 mod report;
+pub use allowlist::{AllowlistLoadError, AllowlistLoadErrorKind, LoadedAllowlist, load_allowlist};
 pub use report::{record_plugin_trust_rejection, verify_candidate_audited};
 
 /// 検証対象の種別（拒否メッセージと種別チェックの切替に使う）。
@@ -490,8 +493,7 @@ impl From<AllowedHashesParseError> for TraitError {
 ///
 /// 設定形式（設定ファイル方式・`sha256sum` 互換テキスト・埋め込みなし）はモジュール doc を参照。
 /// **空の一覧は全件拒否**（fail-closed）。ハッシュは秘密でないため通常の等値比較を使う。
-/// 呼び出し元（plugin 登録経路。配線は後続）は、信頼検証済みの一覧ファイルの内容だけを
-/// [`Self::parse`] へ渡すこと。
+/// 本番の生成経路は [`Self::from_verified`]（[`load_allowlist`] 経由）に限る。[`Self::parse`] は試験・内部用。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowedPluginHashes {
     digests: BTreeSet<Sha256Digest>,

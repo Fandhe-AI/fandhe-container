@@ -922,3 +922,44 @@ mod launch_target {
         assert_eq!(e.code(), PluginErrorCode::InvalidArgument);
     }
 }
+
+/// PLUG-11・#4670: 一覧は検証済みの fd だけから読む（検証後にパスを差し替えても fd の中身を読む。(4)）。
+/// 上限超過・構文エラーは空にせず止める（(6)）。
+#[test]
+fn plug11_4670_from_verified_reads_fd_not_path() {
+    use super::{AllowedPluginHashes, AllowlistLoadErrorKind, MAX_ALLOWLIST_BYTES};
+    let tmp = setup("fv", 0o755, 0o755);
+    let dir = verify_dir(&tmp.0).expect("dir ok");
+    let list = tmp.0.join("allowed-sha256sums");
+    let name = OsStr::new("allowed-sha256sums");
+    let digest = "ab".repeat(32);
+
+    fs::write(&list, format!("{digest}  p\n")).unwrap();
+    chmod(&list, 0o644);
+    let v = dir.verify_file(name).expect("file ok");
+    // 呼び出し側が先に fd を読んでオフセットが進んでいても、先頭から読む。
+    let mut head = [0u8; 8];
+    v.file().read_exact(&mut head).expect("advance offset");
+    // 検証後にパスの中身を不正な一覧へ差し替える。fd は元の実体を指したまま。
+    let swapped = tmp.0.join("swapped");
+    fs::write(&swapped, b"not-a-digest\n").unwrap();
+    fs::rename(&swapped, &list).unwrap();
+    let h = AllowedPluginHashes::from_verified(v).expect("reads the verified fd");
+    assert_eq!(h.len(), 1);
+
+    // 差し替え後の不正な一覧は構文エラーで止まる。
+    chmod(&list, 0o644);
+    let e = AllowedPluginHashes::from_verified(dir.verify_file(name).unwrap()).unwrap_err();
+    assert_eq!(
+        e.kind(),
+        AllowlistLoadErrorKind::Malformed(super::AllowedHashesParseErrorKind::InvalidDigest)
+    );
+    assert_eq!(e.reason(), "allowlist_invalid_digest");
+
+    // 上限 + 1 バイト（コメント行だけでも）は TooLarge。
+    fs::write(&list, vec![b'#'; MAX_ALLOWLIST_BYTES + 1]).unwrap();
+    let e = AllowedPluginHashes::from_verified(dir.verify_file(name).unwrap()).unwrap_err();
+    assert_eq!(e.kind(), AllowlistLoadErrorKind::TooLarge);
+    assert_eq!(e.reason(), "allowlist_too_large");
+    assert_eq!(e.path(), list);
+}

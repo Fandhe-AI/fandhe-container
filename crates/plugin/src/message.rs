@@ -30,8 +30,8 @@
 //!
 //! # 未実装（REPAIR-3）
 //!
-//! ACK 種別（ワイヤー形の変更を伴うため未定）・要求と応答の ID の対応づけ（#1869 の設計の W2 以降）・gRPC 境界（TASK-108）は
-//! 別 sub で実装する。ランタイム操作の本体型は [`crate::runtime_rpc`]（#4662）。ストリームからの期限付き読み書きは `transport` の `UdsStream::read_frame` /
+//! ACK 種別（ワイヤー形の変更を伴うため未定）・gRPC 境界（TASK-108）は別 sub で実装する。要求と応答の ID の
+//! 対応づけは本 crate ではなく core の `plugin_backend`（#4663）が行う。ランタイム操作の本体型は [`crate::runtime_rpc`]（#4662）。ストリームからの期限付き読み書きは `transport` の `UdsStream::read_frame` /
 //! `write_frame`（#250）を使う。
 
 use std::fmt;

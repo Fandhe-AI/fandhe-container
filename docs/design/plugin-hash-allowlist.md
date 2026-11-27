@@ -36,6 +36,8 @@ PLUG-11 の既定の検証方式は「許可済み sha256 ハッシュ一覧に�
 
 パス（案 A）: Linux の system は `/usr/libexec/fandhe-container/plugins/`、user は `<XDG_DATA_HOME>/fandhe-container/plugins/`。macOS は #1539 の探索先（`/usr/local/libexec/...`、user は `$XDG_DATA_HOME` の下、無ければ `~/Library/Application Support/...`）。
 
+- 既定のパスは `plugin_discovery::default_allowlist_paths` が探索先と同じ解決から返す（I2・#4669）。Windows・その他は空
+
 合成: **スコープ対応**を推奨する。system の候補は system の一覧、user の候補は user の一覧で照合する。和集合（どちらかにあれば可）は単純だが、user の一覧で system の候補を通せてしまい、`PATH` 由来の候補のスコープも決まらない。
 
 ### 3.2 指定方法

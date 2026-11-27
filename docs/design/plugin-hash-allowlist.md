@@ -48,6 +48,8 @@ PLUG-11 の既定の検証方式は「許可済み sha256 ハッシュ一覧に�
 
 `VerifiedPluginFile` を `verify_file` で得て、その fd から読む（パスを開き直さない）。読む量は `MAX_ALLOWLIST_BYTES + 1` で止め、超えたら上限超過で拒否する（plugin 用の大きな上限は使わない）。読んだバイト列だけを `AllowedPluginHashes::parse` に渡す。本番の生成経路は検証済み fd を受ける 1 つの関数（例 `AllowedPluginHashes::from_verified`）に限り、`parse` は試験と内部用にする。最終要素の symlink は plugin と同じく実体で判定する。所有者は root か実効 UID、group / other 書き込み不可、全祖先も同じ基準とし、sticky bit も例外にしない。
 
+- 実装は `plugin_trust::load_allowlist`（スコープ 1 つ分。結果は `LoadedAllowlist`・失敗は `AllowlistLoadError`）と `AllowedPluginHashes::from_verified`（I3・#4670）。reason は `allowlist_missing` と、失敗の分類ごとの `allowlist_*`。失敗は `AllowlistLoadError::code`（`TraitError` へも同じ code で写す。message はパスを含まない固定文言）で、所有者・モード・ACL は `PERMISSION_DENIED`、種別・パス・symlink・上限超過・構文エラーは `INVALID_ARGUMENT`、open / fstat・読み取りの失敗は `INTERNAL`、未対応は `UNIMPLEMENTED`。呼び出しごとに注入された `OpRecorder` へ `plugin_allowlist_load`（`Missing` を含む `Ok` は成功・`Err` は失敗）と所要時間を記録し（panic の巻き戻しを含む）、`Missing` は内訳として `plugin_allowlist_load_missing` にも所要時間 0 で記録する（REPAIR-4）
+
 ### 3.4 無い・読めない・不正なときの挙動
 
 - 一覧ファイルが無い（ENOENT）: 空の一覧として全件拒否する。ただし理由（`reason`）は区別する（例 `allowlist_missing`）
@@ -133,4 +135,4 @@ MVP では方式を選ぶ設定を置かず `Sha256Allowlist` 固定とする。
 
 - macOS の実機での祖先の所有者・モード（`/usr/local/libexec` 等）は未確認。#1865・#1863 の実装後に確かめる
 - rootful の実行で `HOME` が利用者のディレクトリを指すとき、user スコープの一覧を信頼してよいかは未確認
-- ファイルシステム上で O_NONBLOCK の fd から通常ファイルを読む挙動は Linux では問題ないと考えるが、実装 issue で試験する
+- O_NONBLOCK の fd から通常ファイルを読む挙動: `verify_file` の fd から読む結合試験（`crates/core/tests/plugin_allowlist_load.rs`。I3・#4670）で確かめる。Linux は CI の ubuntu、macOS は手元と main の CI

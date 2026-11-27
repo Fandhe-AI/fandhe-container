@@ -57,7 +57,7 @@ mod tests {
             super::PROTOCOL_VERSION,
             fandhe_container_plugin::PROTOCOL_VERSION
         );
-        assert_eq!(super::PROTOCOL_VERSION, 1);
+        assert_eq!(super::PROTOCOL_VERSION, 2);
         assert_eq!(super::MAX_FRAME_LEN, fandhe_container_plugin::MAX_FRAME_LEN);
     }
 }

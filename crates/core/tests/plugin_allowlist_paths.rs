@@ -7,6 +7,15 @@
 
 use fandhe_container_core::plugin_discovery::{PluginAllowlistPath, default_allowlist_paths};
 
+/// 子の期限つき実行（REPAIR-5）。期限切れは子を kill・回収して `Err` にする共有補助。
+#[cfg(unix)]
+#[path = "support/reap.rs"]
+mod reap;
+
+/// 子 1 回の期限。公開 API を呼んで数行出すだけで通常は 1 秒未満。
+#[cfg(unix)]
+const CHILD_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// 子として起動されたことを示す環境変数。
 #[cfg(unix)]
 const CHILD_MARKER: &str = "FANDHE_CONTAINER_TEST_ALLOWLIST_CHILD";
@@ -50,7 +59,7 @@ fn run_child(env: &[(&str, &str)]) -> Vec<String> {
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd.output().expect("spawn child");
+    let out = reap::output_within(&mut cmd, CHILD_WITHIN).unwrap_or_else(|e| panic!("child: {e}"));
     assert!(
         out.status.success(),
         "child failed: {:?} stderr={}",

@@ -18,6 +18,7 @@
 //! macOS の `getpeereid` 経路（TASK-124.2・#293）が実装・検証済みで、
 //! 別 UID 接続拒否の結合試験（TASK-124.4・#295。実機前提の 2 件は人間が実行）と peer 認証が最初の読み書きより前であることの照合テスト（TASK-124.6・#1389）も追加済みで、
 //! 拒否した接続の監査イベント通知（`audit`。TASK-124.5・#1388・SEC-4）も実装済みで、永続的な監査ログへの配線は core 側 proxy（#1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕・TASK-114）で未実装（Windows は WIN-1 により固有実装を持たない旨を `uds_security` に文書化済み。TASK-124.3・#294。TASK-108 ほか。REPAIR-3）。
+//! ランタイム操作の要求・応答 DTO（`runtime_rpc`。#4662・#2232 の W1・PLUG-1・PLUG-2。版 2 の本体。core 側との写像は W2 以降）。
 //! 共通の受信ループ（`frame_loop`。#3774・#3773 の案 a・PLUG-1・REPAIR-1）は plugin-microvm・plugin-windows（#3776）が利用済み（plugin-macos は #3775 で切り替え）。
 //! 本体は G8（TASK-107 が crate 本体、TASK-108 が gRPC〔tonic〕境界、TASK-110・TASK-113・TASK-122〜124）で
 //! 実装する。plugin 発見・登録（TASK-109）の成果物は `fandhe-container-core` 側に置かれ、本 crate ではない。
@@ -38,6 +39,7 @@ pub mod grpc;
 pub mod lifecycle;
 pub mod message;
 pub mod rss;
+pub mod runtime_rpc;
 pub mod signal_forward;
 // fd の生成と spawn の直列化（macOS の std の close-on-exec 非原子化の窓。PLUG-7・SEC-1・#3139）。
 #[cfg(unix)]
@@ -84,6 +86,13 @@ pub use lifecycle::{
 };
 pub use message::{ControlMessage, MessageId, decode_message, encode_message};
 pub use rss::{RssSample, RssSource};
+pub use runtime_rpc::{
+    CreateBody, DeleteBody, IdBody, KillBody, RUNTIME_ANNOTATION_KEY_MAX_BYTES,
+    RUNTIME_ANNOTATIONS_MAX_ENTRIES, RUNTIME_ANNOTATIONS_MAX_TOTAL_BYTES, RUNTIME_BUNDLE_MAX_BYTES,
+    RUNTIME_ID_MAX_BYTES, RUNTIME_SIGNAL_MAX, RUNTIME_STOP_GRACE_MAX_MS, RuntimeAnnotations,
+    RuntimeBundle, RuntimeId, RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal,
+    RuntimeState, StatusBody, StopBody, StopGraceMillis,
+};
 pub use signal_forward::{
     ForwardReport, ForwardSignal, PLUGIN_SIGNAL_TABLE_CAPACITY, forward_to_running_plugins,
     registered_plugin_pids,

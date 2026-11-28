@@ -205,13 +205,24 @@ permissions:
 concurrency:
   # PR ごとに一意な番号を group に含める（head_ref のみだと fork 間で同名ブランチの
   # 別 PR が同一グループになり、互いの CI を cancel し合う）。
-  # push（main）では group が `CI-refs/heads/main` になり、cancel-in-progress により main への
+  # push（main）では group が `ci-CI-refs/heads/main` になり、cancel-in-progress により main への
   # 新しい push は実行中の古い main の CI（macOS・Windows のネイティブ実行を含む 3 OS）を
   # 取り消す。取り消された commit の macOS・Windows の結果は残らず、OS 固有の実行時の誤りは
   # 後続 commit の main の CI（最新 commit を含む 3 OS 実行）で検出する（オーナー承認の挙動。
-  # ci.md「3 OS CI」）。workflow_dispatch を main へ向けて起動した場合も同じ group になる
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # ci.md「3 OS CI」）。
+  # workflow_dispatch（release 前の 3 OS 確認・繰り返し・ハングプローブ）は run ごとの group にして取り消さない。
+  # main へ向けた dispatch が push と同じ group だと、dispatch が実行中の main の push の run を取り消し
+  # （main-red-notify.yml が「検証されないまま終わった」として起票する）、後の push が dispatch の 3 OS 実行を取り消すため。
+  # 三項相当の `&&` / `||` は各分岐が空でない文字列のため取り違えない（PR 番号・ref・run_id は常に値を持つ）。
+  # github.event_name・PR 番号・ref・run_id は GitHub が設定する値で、利用者の入力を含まない
+  group: >-
+    ci-${{ github.workflow }}-${{ github.event_name == 'pull_request'
+    && format('pr-{0}', github.event.pull_request.number)
+    || github.event_name == 'push' && github.ref
+    || format('run-{0}', github.run_id) }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request'
+    || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
   # --------------------------------------------------

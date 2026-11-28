@@ -94,6 +94,10 @@ impl CallFailure {
 pub trait FrameExchange {
     /// `request` を送り、応答のフレームを 1 つ受け取る。
     fn exchange(&mut self, request: &Frame) -> Result<Frame, PluginError>;
+
+    /// 1 回の [`Self::exchange`] が待つ上限（REPAIR-5）。往復は呼び出しごとの期限を受け取れないため、
+    /// proxy はこの値に収まらない約束（stop の長い猶予・短い wait の期限）を往復の前に断る（#4664）。
+    fn round_trip_limit(&self) -> Duration;
 }
 
 /// 1 つの plugin とのランタイム RPC のセッション。id の採番と応答の検証を行う。
@@ -102,6 +106,8 @@ pub trait FrameExchange {
 /// plugin が返した文字列は含まない。[`TraitError`] へは [`trait_error_from_plugin`] で写す。
 pub struct RuntimeRpcSession<X> {
     exchange: Option<X>,
+    /// 作成時の [`FrameExchange::round_trip_limit`]（閉じた後も proxy の事前の判定に使う）。
+    round_trip_limit: Duration,
     next_id: u64,
     recorder: Arc<OpRecorder>,
 }
@@ -167,6 +173,7 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
     /// 下位の経路は drop 済み）。
     pub fn new(exchange: X, recorder: Arc<OpRecorder>) -> Self {
         Self {
+            round_trip_limit: exchange.round_trip_limit(),
             exchange: Some(exchange),
             next_id: 1,
             recorder,
@@ -310,6 +317,9 @@ mod tests {
     impl FrameExchange for Unreachable {
         fn exchange(&mut self, _: &Frame) -> Result<Frame, PluginError> {
             panic!("exchange must not be called");
+        }
+        fn round_trip_limit(&self) -> Duration {
+            Duration::from_secs(10)
         }
     }
 

@@ -272,6 +272,16 @@ impl PluginSession {
         }
     }
 
+    /// 1 回の [`call`](Self::call) が待つ上限を返す（都度起動は spawn から応答までの合計期限、常駐は
+    /// 1 往復の期限。REPAIR-5）。呼び出し側が、この期限に収まらない約束（長い猶予・長い待ち）を送る前に
+    /// 断るために使う（#4664）。
+    pub fn round_trip_timeout(&self) -> Duration {
+        match &self.inner {
+            Inner::OneShot { timeout, .. } => timeout.as_duration(),
+            Inner::Resident { rpc, .. } => rpc.as_duration(),
+        }
+    }
+
     /// 要求を 1 往復させる。観測記録は両モードとも構造化ログ（JSON Lines）として stderr へ 1 行出す
     /// （REPAIR-4。都度起動は従来の [`call_once`](super::call_once) と同じ挙動）。記録を自分で受け取るなら
     /// [`call_observed`](Self::call_observed) を使う。応答は untrusted。

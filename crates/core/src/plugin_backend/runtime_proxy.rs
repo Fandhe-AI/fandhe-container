@@ -6,7 +6,9 @@
 //! 受け取る。往復・採番・応答のエンベロープの検証は親の [`RuntimeRpcSession`] が行い、本モジュールは
 //! core の型と DTO の変換と、応答の本体（種別・id・状態と pid / exit_code の組）の検査だけを持つ。
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use fandhe_container_plugin::{
     CreateBody, DeleteBody, Frame, IdBody, KillBody, PeerAuthObserver, PluginCallOutcome,
@@ -19,7 +21,7 @@ use super::{FrameExchange, RuntimeRpcSession, trait_error_from_plugin};
 use crate::traits::{
     ContainerId, ContainerInstance, ContainerRuntime, ContainerState, ContainerStatus,
     CreateRequest, DeleteRequest, DeleteResponse, ErrorCode, KillRequest, KillTarget, StartRequest,
-    StateRequest, StopRequest, TraitError,
+    StateRequest, StopRequest, TraitError, WaitExitRequest,
 };
 
 /// バックエンド plugin へ各操作を転送する `ContainerRuntime` の実装（`plugin` feature。#4664）。
@@ -32,14 +34,18 @@ use crate::traits::{
 /// - plugin の `Error` の応答は code だけを [`trait_error_from_plugin`] で写す（`Unimplemented` は
 ///   `Unimplemented` のまま）。message は固定文言で、plugin の文字列を含まない
 /// - インスタンス識別子（契約 16）は状態の応答から [`ContainerStatus::with_instance`] で付け、落とさない
+/// - 1 往復は呼び出しごとの期限を受け取れない（[`FrameExchange::round_trip_limit`] で一律）。そこで
+///   往復の期限に収まらない約束は往復の前に断る: stop の猶予が期限の半分を超えれば `FailedPrecondition`、
+///   wait_exit の残り時間が期限より短ければ往復せず `Timeout`（REPAIR-5）
 ///
 /// # 段階 1 の制限（REPAIR-3）
 ///
 /// start は往復せず固定の `FailedPrecondition` を返す（入出力・ログの受け渡しの設計が済むまで。
 /// plugin-backend-wiring.md 4.3）。create は core の `CreateRequest` が instance を持たないため
-/// `instance: null` で送る。stop の猶予はミリ秒へ切り上げて送り、1 往復の期限との関係は扱わない。
+/// `instance: null` で送る。長い猶予の stop（kill と state の短い往復への分割）は W9 で扱う。
 pub struct PluginContainerRuntime<X> {
     session: Mutex<RuntimeRpcSession<X>>,
+    round_trip_limit: Duration,
 }
 
 impl<X> std::fmt::Debug for PluginContainerRuntime<X> {
@@ -100,10 +106,34 @@ fn any_state(_: ContainerState) -> bool {
     true
 }
 
+/// 猶予が 1 往復の期限に収まるか。期限の半分までを猶予に使い、残りを猶予の後の SIGKILL・回収・応答に
+/// 残す（収まらない猶予を送ると、猶予の途中で往復が `Timeout` になりセッションごと閉じるため）。
+///
+/// ponytail: 余裕は固定の比率（半分）。plugin 側の SIGKILL 後の回収時間を実測で詰めるなら比率を見直す。
+fn grace_fits(grace: StopGraceMillis, limit: Duration) -> bool {
+    Duration::from_millis(grace.get()).saturating_mul(2) <= limit
+}
+
+/// wait_exit の取り消し・期限を確かめる刻み（既定実装の `CANCEL_SLICE` と同じ 10 ミリ秒）。
+const WAIT_SLICE: Duration = Duration::from_millis(10);
+
+fn wait_cancelled() -> TraitError {
+    TraitError::new(ErrorCode::Unavailable, "wait cancelled")
+}
+
+fn wait_timed_out() -> TraitError {
+    TraitError::new(ErrorCode::Timeout, "wait exceeded its deadline")
+}
+
+fn session_unusable() -> TraitError {
+    TraitError::new(ErrorCode::Unavailable, "plugin backend session is unusable")
+}
+
 impl<X: FrameExchange> PluginContainerRuntime<X> {
     /// セッションを受け取って proxy を作る（セッションの記録器が往復ごとの計測を持つ。REPAIR-4）。
     pub fn new(session: RuntimeRpcSession<X>) -> Self {
         Self {
+            round_trip_limit: session.round_trip_limit,
             session: Mutex::new(session),
         }
     }
@@ -121,12 +151,44 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
         accept: impl FnOnce(RuntimeResponse) -> Option<T>,
     ) -> Result<T, TraitError> {
         // 往復中の panic で毒されたら、セッションの状態が分からないので使わない（fail-closed）。
-        let mut session = self.session.lock().map_err(|_| {
-            TraitError::new(ErrorCode::Unavailable, "plugin backend session is unusable")
-        })?;
+        let mut session = self.session.lock().map_err(|_| session_unusable())?;
+        Self::call_locked(&mut session, request, accept)
+    }
+
+    fn call_locked<T>(
+        session: &mut RuntimeRpcSession<X>,
+        request: RuntimeRequest,
+        accept: impl FnOnce(RuntimeResponse) -> Option<T>,
+    ) -> Result<T, TraitError> {
         session
             .call_checked(request, accept)
             .map_err(|e| trait_error_from_plugin(&e))
+    }
+
+    /// wait_exit 用のロック取得。取り消し・期限を [`WAIT_SLICE`] ごとに確かめ、残り時間が 1 往復の期限より
+    /// 短くなったら往復を始めずに `Timeout` を返す（往復中は取り消しも期限も見られないため）。
+    ///
+    /// ponytail: `Mutex` に期限つきの lock が無いため try_lock と刻みの sleep で待つ。待ちが混むなら
+    /// Condvar で起こす形にする。
+    fn lock_for_wait(
+        &self,
+        req: &WaitExitRequest<'_>,
+        deadline: Instant,
+    ) -> Result<MutexGuard<'_, RuntimeRpcSession<X>>, TraitError> {
+        loop {
+            if req.is_cancelled() {
+                return Err(wait_cancelled());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining < self.round_trip_limit {
+                return Err(wait_timed_out());
+            }
+            match self.session.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(_)) => return Err(session_unusable()),
+                Err(TryLockError::WouldBlock) => thread::sleep(WAIT_SLICE),
+            }
+        }
     }
 
     fn status(
@@ -181,10 +243,17 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
     }
 
     fn stop(&self, req: &StopRequest) -> Result<ContainerStatus, TraitError> {
+        let grace_ms = grace_millis(req.grace())?;
+        if !grace_fits(grace_ms, self.round_trip_limit) {
+            return Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "stop grace does not fit the plugin backend round-trip limit",
+            ));
+        }
         let body = StopBody {
             id: runtime_id(req.id())?,
             signal: runtime_signal(req.signal().as_u8())?,
-            grace_ms: grace_millis(req.grace())?,
+            grace_ms,
         };
         self.status(RuntimeRequest::Stop(body), req.id(), any_state)
     }
@@ -208,6 +277,48 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
             id: runtime_id(req.id())?,
         };
         self.status(RuntimeRequest::State(body), req.id(), any_state)
+    }
+
+    /// 既定の本体（`state` の照会）を、ロック待ちと往復の前にも期限・取り消しを確かめる形で置き換える。
+    ///
+    /// 1 往復には呼び出しごとの期限を渡せないため、残り時間が [`FrameExchange::round_trip_limit`] より
+    /// 短ければ往復せず `Timeout` を返す（往復の期限より短い `timeout` は 1 度も照会せずに `Timeout`）。
+    /// 取り消しはロック待ち・照会の間の待ちで 10 ミリ秒ごとに確かめ、往復の最中は確かめない
+    /// （遅れは高々 1 往復の期限で、それは残り時間以内）。`Stopped` 以外は返さず、照会の失敗はそのまま返す。
+    fn wait_exit(&self, req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
+        let deadline = Instant::now()
+            .checked_add(req.timeout())
+            .ok_or_else(|| TraitError::new(ErrorCode::Internal, "wait deadline overflow"))?;
+        let body = IdBody {
+            id: runtime_id(req.id())?,
+        };
+        loop {
+            let mut session = self.lock_for_wait(req, deadline)?;
+            let st =
+                Self::call_locked(
+                    &mut session,
+                    RuntimeRequest::State(body.clone()),
+                    |r| match r {
+                        RuntimeResponse::Status(b) => status_from_body(req.id(), b, any_state),
+                        _ => None,
+                    },
+                )?;
+            drop(session);
+            if st.state() == ContainerState::Stopped {
+                return Ok(st);
+            }
+            let sleep_end = Instant::now() + req.poll_interval();
+            loop {
+                if req.is_cancelled() {
+                    return Err(wait_cancelled());
+                }
+                let now = Instant::now();
+                if now >= sleep_end || now >= deadline {
+                    break;
+                }
+                thread::sleep(WAIT_SLICE.min(sleep_end - now));
+            }
+        }
     }
 }
 
@@ -267,12 +378,15 @@ impl FrameExchange for SessionExchange {
             .map(PluginCallOutcome::into_response)
             .map_err(frame_violation_as_data_loss)
     }
+
+    fn round_trip_limit(&self) -> Duration {
+        self.session.round_trip_timeout()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn cid() -> ContainerId {
         ContainerId::new("web").unwrap()
@@ -342,6 +456,16 @@ mod tests {
         assert_eq!(ms(Duration::from_micros(1)), 1);
         assert_eq!(ms(Duration::from_micros(1500)), 2);
         assert_eq!(ms(Duration::from_secs(10)), 10_000);
+    }
+
+    /// REPAIR-5: 猶予は 1 往復の期限の半分まで（10 秒の期限なら 5000ms は可、5001ms は不可）。
+    #[test]
+    fn repair5_4664_grace_fits_half_of_round_trip_limit() {
+        let fits = |ms| grace_fits(StopGraceMillis::new(ms).unwrap(), Duration::from_secs(10));
+        assert!(fits(0));
+        assert!(fits(5_000));
+        assert!(!fits(5_001));
+        assert!(!fits(24 * 60 * 60 * 1_000));
     }
 
     /// PLUG-2・SEC-1: unix ではフレーム層の違反の code を DataLoss へ読み替え、他は素通しする。

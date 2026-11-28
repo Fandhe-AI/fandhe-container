@@ -1094,8 +1094,11 @@ jobs:
       # build.rs が判定スクリプトの一時 workspace を検査して確かめる。Windows の Git Bash では fixture の
       # `ln -s` が複製になるため、空白を含むパスと複製の経路だけを確かめる（詳細は自己テスト冒頭のコメント）。
       # 新ジョブは check-run 名が増えるため既存ジョブのステップとする（check-run 件数は不変）
-      - name: PLUG-4 判定スクリプトの自己テスト（TASK-109.4・REPAIR-12。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu（matrix.os == 'ubuntu-latest'）の実行は bench-regression の並列グループへ移した（PR の
+      # クリティカルパスの platform-ci (ubuntu-latest) を短くするため。#4475 と同じ形）。本ステップは macOS・Windows・
+      # arm64 の Linux の leg（main への push と workflow_dispatch）で実行する。x86_64 の ubuntu の検証範囲は変わらない
+      - name: PLUG-4 判定スクリプトの自己テスト（TASK-109.4・REPAIR-12。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 5
         run: make plug4-core-invariance-selftest
 
@@ -1106,8 +1109,10 @@ jobs:
       # make ターゲット経由で起動する（Makefile は SHELL := /bin/bash で、windows runner の make は Git Bash の
       # bash でレシピを実行する。本ジョブの既定 feature 側のステップも windows で make を使う）。
       # 新ジョブは check-run 名が増えるため既存ジョブのステップとする（check-run 件数は不変）
-      - name: CLI 3 OS 比較スクリプトの自己テスト（TASK-125.1・CLI-1。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由・同じ形）。
+      # x86_64 の ubuntu では本ステップが動かないため、直後の所要時間のステップは「not run」を Step Summary に出す
+      - name: CLI 3 OS 比較スクリプトの自己テスト（TASK-125.1・CLI-1。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         # 本ステップだけ timeout-minutes 10（他の自己テストは 5。#3238）。Windows の Git Bash はプロセス生成が遅く、
         # 実測は 2:25〜5:08（最悪 5:08 で timeout 5 を超過）。10 分なら最悪値でも上限比 51%。ジョブ上限（Windows は 60 分）の範囲内
         # #3378・#3399 の後の main の Windows は 149〜152 秒（上限比 25%。件数 92。#3378 単体は 76 秒・件数 84）。
@@ -1174,8 +1179,9 @@ jobs:
       # スタブの tar.xz・コンパイラ・curl だけを使い、ネットワーク・実ビルド・secrets は使わない。
       # 開発者の macOS（BSD tar / shasum）・Windows（Git Bash では unsupported-os の拒否）でも回すため
       # 3 OS で実行する。新ジョブは check-run 名が増えるため既存ジョブのステップとする（件数は不変）
-      - name: ゲストカーネルのビルドスクリプトの自己テスト（#1874・MAC-1。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由・同じ形）
+      - name: ゲストカーネルのビルドスクリプトの自己テスト（#1874・MAC-1。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 5
         run: make guest-kernel-build-selftest
 
@@ -1183,16 +1189,18 @@ jobs:
       # 疑似 ELF の fixture とスタブ cargo だけを使い、ネットワーク・実ビルド・secrets は使わない。
       # 開発者の macOS（BSD od / find / shasum）・Windows（Git Bash では unsupported-os の拒否）でも回すため
       # 3 OS で実行する。新ジョブは check-run 名が増えるため既存ジョブのステップとする（件数は不変）
-      - name: ゲスト initrd 梱包スクリプトの自己テスト（#1878・MAC-1。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由・同じ形）
+      - name: ゲスト initrd 梱包スクリプトの自己テスト（#1878・MAC-1。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 5
         run: make guest-initrd-build-selftest
 
       # microVM の実カーネル試験用の最小 initrd 生成スクリプト（scripts/build-microvm-test-initrd.sh）の自己テスト（#3770・MVM-1・REPAIR-12）。
       # 一時ディレクトリとスタブの gzip だけを使い、実カーネル・ネットワーク・secrets は使わない。
       # Windows（Git Bash）では unsupported-os の拒否の契約だけを照合する。新ジョブは増やさず既存ジョブのステップとする
-      - name: microVM 最小 initrd 生成スクリプトの自己テスト（#3770・MVM-1。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由・同じ形）
+      - name: microVM 最小 initrd 生成スクリプトの自己テスト（#3770・MVM-1。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 5
         run: make microvm-test-initrd-build-selftest
 
@@ -1278,22 +1286,26 @@ jobs:
         run: make repeat-test-selftest
 
       # scope を作らない期限つき実行補助の自己テスト（#3505・REPAIR-5・REPAIR-12）。実プロセスのみ（setsid を使うため Linux のみ）。
-      - name: 期限つき実行補助の自己テスト（#3505。ubuntu のみ）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由）。
+      # 本ステップは arm64 の Linux の leg（main への push と workflow_dispatch）で実行する
+      - name: 期限つき実行補助の自己テスト（#3505。arm64 の Linux。x86_64 の ubuntu は bench-regression）
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
         timeout-minutes: 5
         run: make run-with-deadline-selftest
 
       # 委譲スコープ実行補助の自己テスト（#3486・REPAIR-5・REPAIR-12）。スタブの systemd-run / systemctl のみ。
       # Linux のステップからしか呼ばれない補助（systemd の user manager 専用・setsid 使用）のため ubuntu のみ。
-      - name: 委譲スコープ実行補助の自己テスト（#3486。ubuntu のみ）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（期限つき実行補助の自己テストと同じ）
+      - name: 委譲スコープ実行補助の自己テスト（#3486。arm64 の Linux。x86_64 の ubuntu は bench-regression）
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
         timeout-minutes: 5
         run: make run-in-user-scope-selftest
 
       # cargo の runner（.cargo/config.toml）に入れた試験バイナリ単位の watchdog の自己テスト（#3504・REPAIR-5・REPAIR-7）。
       # 期限切れ・正常終了・終了コードとシグナルの透過。スタブの子のみ。既存ジョブのステップ（check-run 件数は不変）
-      - name: 試験バイナリ watchdog の自己テスト（#3504。ubuntu のみ）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（期限つき実行補助の自己テストと同じ）
+      - name: 試験バイナリ watchdog の自己テスト（#3504。arm64 の Linux。x86_64 の ubuntu は bench-regression）
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
         timeout-minutes: 5
         run: make test-bin-watchdog-selftest
 
@@ -3338,8 +3350,13 @@ jobs:
   # であり、ベンチ回帰チェックはその対象外と整理する。
   bench-regression:
     runs-on: ubuntu-latest
-    # ハングに対する多層防御（他ジョブの timeout-minutes と同じ位置づけ）
-    timeout-minutes: 15
+    # ハングに対する多層防御（他ジョブの timeout-minutes と同じ位置づけ）。
+    # 20 分の根拠: 成功した PR の run（2026-11-28 時点の直近 8 件）は 653〜786 秒で、15 分（900 秒）に対し最大で 87%。
+    # platform-ci の x86_64 の ubuntu から自己テスト 8 件（直列で計約 96 秒）を下の並列グループへ移したため、
+    # 15 分のままでは余裕が 1 分前後になり、正常な run が上限で取り消されうる。20 分（1200 秒）なら移した後の見込み
+    # （最大 850 秒前後）でも上限比 7 割程度で、ハングしたときに止まるまでの時間は 5 分延びるだけ（自己テスト・
+    # ベンチの判定・閾値・比較対象は変えない。各自己テストは自身の期限と経過秒の照合を持ち、ジョブ上限はその外側の防御）
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -3365,6 +3382,11 @@ jobs:
       # mac-small-files（TASK-70 準備・#1880・MAC-3。スタブの docker のみ。実測は #381・#354）
       # install-launcher（TASK-171 追補・#1721・SUP-14。スタブのみ）・cli-parity の期限・回収（#1688・REPAIR-5。platform-ci の ubuntu 分を移した）・
       # repeat-test（#2538・REPAIR-12）・lib（PR #1756。いずれも #4475 で platform-ci の ubuntu 分を移した）
+      # 次の 8 件も platform-ci の x86_64 の ubuntu 分を移した（PR のクリティカルパスの短縮。macOS・Windows・arm64 の
+      # Linux は platform-ci で実行する）: plug4-core-invariance（TASK-109.4・PLUG-4）・cli-parity（TASK-125.1・CLI-1）・
+      # guest-kernel-build・guest-initrd-build（#1874・#1878・MAC-1）・microvm-test-initrd-build（#3770・MVM-1）・
+      # run-with-deadline（#3505）・run-in-user-scope（#3486）・test-bin-watchdog（#3504。いずれも REPAIR-12）。
+      # いずれもスタブ・fixture・一時ディレクトリだけを使い、platform-ci の前段のビルド成果物を使わない
       - name: 計測スクリプト群の自己テスト（並列 3。REPAIR-12）
         run: >-
           scripts/run-parallel.sh 3
@@ -3377,6 +3399,14 @@ jobs:
           crictl-smoke-selftest
           install-launcher-selftest
           lib-selftest
+          microvm-test-initrd-build-selftest
+          cli-parity-selftest
+          test-bin-watchdog-selftest
+          guest-initrd-build-selftest
+          guest-kernel-build-selftest
+          run-with-deadline-selftest
+          plug4-core-invariance-selftest
+          run-in-user-scope-selftest
           idle-memory-selftest
           idle-memory-supervised-selftest
           supervisor-pss-selftest

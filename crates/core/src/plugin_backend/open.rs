@@ -24,11 +24,9 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fandhe_container_plugin::{
-    PeerAuthObserver, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir,
-};
+use fandhe_container_plugin::{PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir};
 
-use super::{PluginContainerRuntime, RuntimeRpcSession, SessionExchange};
+use super::{AuditPeerAuthObserver, PluginContainerRuntime, RuntimeRpcSession, SessionExchange};
 use crate::audit_log::AuditSink;
 use crate::observability::{OpName, OpOutcome, OpRecorder};
 use crate::plugin_discovery::{
@@ -62,12 +60,10 @@ pub struct BackendOpenOptions<'a> {
     pub discovery: DiscoveryOptions,
     /// `PATH` 警告の出力先（呼び出し側の stderr。書き込みの失敗は本来の結果を変えない）。
     pub warnings: &'a mut dyn Write,
-    /// 信頼性検証の拒否を 1 件ずつ記録する先（SEC-4。本番は `FileAuditSink`）。
-    pub sink: &'a dyn AuditSink,
-    /// peer 認証の拒否の受け手（PLUG-12。都度起動は往復ごとの受付で使う）。セッションへ移り取り出す口は
-    /// 無いため、W5 で sink へ書く observer が入るまでは、呼び出し側が自前の出口を持つ observer を渡す。
-    pub peer_audit: Box<dyn PeerAuthObserver>,
-    /// 入口・一覧の読み込み・往復の成功 / 失敗と所要時間の記録先（REPAIR-4）。
+    /// 信頼性検証の拒否と peer 認証の拒否を 1 件ずつ記録する先（SEC-4・PLUG-12。本番は `FileAuditSink`）。
+    /// peer 認証の拒否は [`AuditPeerAuthObserver`] が往復の後に書くため、開いたランタイムが共有して持つ。
+    pub sink: Arc<dyn AuditSink>,
+    /// 入口・一覧の読み込み・往復・peer 拒否の記録の成功 / 失敗と所要時間の記録先（REPAIR-4）。
     pub recorder: Arc<OpRecorder>,
 }
 
@@ -231,20 +227,21 @@ fn open_unrecorded(
         }
     })?;
     // 拒否は `sink` へ記録済み。記録の成否（`delivery`）は戻り値を変えない。
-    let verified =
-        lists
-            .verify_audited(candidate, options.sink)
-            .map_err(|r| match r.error.kind() {
-                PluginTrustErrorKind::Unsupported => K::TrustNotPerformed,
-                _ => K::Untrusted,
-            })?;
+    let verified = lists
+        .verify_audited(candidate, &*options.sink)
+        .map_err(|r| match r.error.kind() {
+            PluginTrustErrorKind::Unsupported => K::TrustNotPerformed,
+            _ => K::Untrusted,
+        })?;
     let target = verified.into_launch_target().map_err(|_| K::LaunchFailed)?;
     let dir = RuntimeDir::from_env().map_err(|_| K::LaunchFailed)?;
     let spec = PluginLaunchSpec::new(target, Vec::new(), dir.path().to_path_buf())
         .map_err(|_| K::LaunchFailed)?;
-    let mut peer_audit = options.peer_audit;
-    let session = PluginSession::start(&spec, PluginMode::one_shot(), peer_audit.as_mut())
-        .map_err(|_| K::LaunchFailed)?;
+    let mut peer_audit = AuditPeerAuthObserver::new(options.sink, Arc::clone(&options.recorder));
+    let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut peer_audit);
+    // 起動の失敗でもためた拒否を書く（drop でも書かれるが、成否を問わずここで書く）。
+    let _ = peer_audit.flush();
+    let session = session.map_err(|_| K::LaunchFailed)?;
     Ok(PluginContainerRuntime::new(RuntimeRpcSession::new(
         SessionExchange::new(session, peer_audit),
         options.recorder,
@@ -296,8 +293,7 @@ mod tests {
             BackendOpenOptions {
                 discovery: DiscoveryOptions::new(),
                 warnings: &mut warnings,
-                sink: &NoSink,
-                peer_audit: Box::new(fandhe_container_plugin::JsonLinesPeerAuthObserver::new()),
+                sink: Arc::new(NoSink),
                 recorder: Arc::clone(&recorder),
             },
         )

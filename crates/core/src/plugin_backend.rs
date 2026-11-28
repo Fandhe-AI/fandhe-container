@@ -13,6 +13,8 @@
 //!   `Mutex` で 1 往復ずつ直列にし、応答の種別・id・状態と pid / exit_code の組を検査する（#4664）
 //! - [`SessionExchange`]: `PluginSession` を [`FrameExchange`] として包む（#4664）
 //! - [`open_backend_runtime`]: 発見 → 検証 → 起動 → proxy の 1 本の入口（W4・#4684。PLUG-11・SEC-4）
+//! - [`AuditPeerAuthObserver`]: peer 認証の拒否を監査の記録先へ 1 件ずつ書く observer（W5・#4689。
+//!   PLUG-12・SEC-4）
 //!
 //! 呼び出しごとの成功 / 失敗と所要時間は注入された [`OpRecorder`] へ記録する（REPAIR-4。操作名は
 //! [`RUNTIME_RPC_OP_NAMES`]）。
@@ -23,12 +25,14 @@
 //! 参照）。入口は都度起動に固定し、常駐の保持役は段階 2（#370）。cli からの配線は W8。
 
 mod open;
+mod peer_audit;
 mod runtime_proxy;
 
 pub use open::{
     BACKEND_OPEN_OP_NAMES, BackendKind, BackendOpenError, BackendOpenErrorKind, BackendOpenOptions,
     BackendRuntime, open_backend_runtime,
 };
+pub use peer_audit::{AuditPeerAuthObserver, PEER_AUDIT_OP_NAMES, PeerAuditFlush};
 pub use runtime_proxy::{PluginContainerRuntime, SessionExchange};
 
 use fandhe_container_plugin::{

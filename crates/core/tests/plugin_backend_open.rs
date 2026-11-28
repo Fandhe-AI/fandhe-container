@@ -21,7 +21,6 @@ use std::time::Duration;
 
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
 use fandhe_container_core::observability::{OpName, OpRecorder};
-use fandhe_container_core::plugin::JsonLinesPeerAuthObserver;
 use fandhe_container_core::plugin_backend::{
     BACKEND_OPEN_OP_NAMES, BackendKind, BackendOpenOptions, open_backend_runtime,
 };
@@ -60,7 +59,7 @@ fn plug11_4684_open_child() {
         return;
     }
     let root = std::env::var(ROOT_ENV).expect("root");
-    let sink = CountSink(AtomicUsize::new(0));
+    let sink = Arc::new(CountSink(AtomicUsize::new(0)));
     let recorder = Arc::new(OpRecorder::new());
     let mut warnings = Vec::new();
     let result = open_backend_runtime(
@@ -68,8 +67,7 @@ fn plug11_4684_open_child() {
         BackendOpenOptions {
             discovery: DiscoveryOptions::new().with_path_search(PathSearchPolicy::Enabled),
             warnings: &mut warnings,
-            sink: &sink,
-            peer_audit: Box::new(JsonLinesPeerAuthObserver::new()),
+            sink: sink.clone(),
             recorder: Arc::clone(&recorder),
         },
     );

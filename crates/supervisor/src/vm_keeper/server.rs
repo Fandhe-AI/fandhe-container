@@ -3,13 +3,14 @@
 //! `vm_keeper::run_main`（bin）と結合試験が [`run`] を呼ぶ。起動手順は 配置ディレクトリの検証 → ロック取得 → UDS bind →
 //! 受付ループ。UDS は `fandhe-container-plugin` の `UdsListener` で、配置ディレクトリの検証・stale socket の検証つき削除・
 //! accept ごとの peer UID 照合（不一致は切断して監査イベントを observer へ）を担う。1 接続 1 要求で、要求ごとに期限
-//! （[`REQUEST_IO_TIMEOUT`]）を持つ。peer 拒否が続くときは上限つきの指数バックオフを入れる（busy loop の防止。
-//! `grpc::UdsIncoming` と同じ形）。
+//! （[`REQUEST_IO_TIMEOUT`]）を持つ。peer 拒否が続くときは `UdsListener::accept_with_backoff` が上限つきの指数バックオフを
+//! 入れ、連続回数と待ちを監査行に載せる（busy loop の防止。`grpc::UdsIncoming` と同じ状態機械。#4684）。
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::TraitError;
+use fandhe_container_plugin::peer_backoff::{ACCEPT_ERROR_BACKOFF, PeerRejectBackoff};
 use fandhe_container_plugin::{
     Frame, JsonLinesPeerAuthObserver, RpcTimeout, RuntimeDir, UdsListener, UdsStream,
 };
@@ -31,10 +32,6 @@ pub(crate) const SOCKET_NAME: &str = "vm-keeper-default.sock";
 const ACCEPT_SLICE: Duration = Duration::from_secs(30);
 /// accept 1 回の待ちの下限（0 にしない）。
 const ACCEPT_MIN: Duration = Duration::from_millis(1);
-/// peer 拒否が続くときのバックオフ（4 件目から 10ms 起点・上限 500ms）。
-const BACKOFF_START: Duration = Duration::from_millis(10);
-const BACKOFF_MAX: Duration = Duration::from_millis(500);
-const BACKOFF_FREE_REJECTIONS: u32 = 3;
 /// peer 拒否以外の accept の失敗がこの回数続いたら保持役を落とす（fail-closed。ロックはプロセス終了で外れる）。
 const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 32;
 
@@ -113,15 +110,6 @@ fn drain_observer(observer: &mut JsonLinesPeerAuthObserver) {
     }
 }
 
-fn backoff(rejections: u32) -> Duration {
-    let Some(step) = rejections.checked_sub(BACKOFF_FREE_REJECTIONS + 1) else {
-        return Duration::ZERO;
-    };
-    BACKOFF_START
-        .checked_mul(1u32.checked_shl(step.min(16)).unwrap_or(u32::MAX))
-        .map_or(BACKOFF_MAX, |d| d.min(BACKOFF_MAX))
-}
-
 fn reason_of(reject: Reject) -> Reason {
     match reject {
         Reject::AlreadyRegistered => Reason::AlreadyRegistered,
@@ -192,7 +180,8 @@ pub fn run(
     let pid = std::process::id();
     let mut registry = Registry::new(config.idle_grace(), Instant::now());
     let mut observer = JsonLinesPeerAuthObserver::new();
-    let mut rejections: u32 = 0;
+    // peer 拒否の連続回数と待ち。解除は合格した接続の受理だけ（待ち切れでは解除しない。#2438 と同じ）。
+    let mut peer_reject = PeerRejectBackoff::default();
     let mut other_errors: u32 = 0;
     let mut stats = OpStats::default();
     // 受付ループの致命的な失敗。停止順（VM stop → listener drop → lock 解放）を飛ばさないため、
@@ -207,31 +196,27 @@ pub fn run(
         let wait = registry
             .remaining_grace(now)
             .map_or(ACCEPT_SLICE, |r| r.clamp(ACCEPT_MIN, ACCEPT_SLICE));
-        match listener.accept(wait, &mut observer) {
+        match listener.accept_with_backoff(wait, &mut peer_reject, &mut observer) {
             Ok(mut stream) => {
-                rejections = 0;
                 other_errors = 0;
                 if serve_one(&mut stream, &mut registry, &mut stats, pid).is_err() {
                     log("warn", "vm keeper request failed");
                 }
             }
             Err(e) if e.code() == fandhe_container_plugin::PluginErrorCode::Timeout => {
-                // 正常な待ち切れは健全な周回。「連続」失敗の数え直しに含める。
-                rejections = 0;
+                // 正常な待ち切れは健全な周回。accept の失敗の「連続」の数え直しに含める。
                 other_errors = 0;
             }
-            Err(e) if e.code() == fandhe_container_plugin::PluginErrorCode::PermissionDenied => {
-                rejections = rejections.saturating_add(1);
-                drain_observer(&mut observer);
-                std::thread::sleep(backoff(rejections));
-            }
+            // peer 拒否（UID 不一致）。待ちは `accept_with_backoff` の中で済んでいる。peer UID の取得不能
+            // （`Internal`）も中で数えて待ったうえで、下の腕で失敗の連続にも数える（従来どおり）。
+            Err(e) if e.code() == fandhe_container_plugin::PluginErrorCode::PermissionDenied => {}
             Err(e) => {
                 other_errors += 1;
                 if other_errors > MAX_CONSECUTIVE_ACCEPT_ERRORS {
                     fatal = Some(from_plugin(e));
                     break;
                 }
-                std::thread::sleep(BACKOFF_START);
+                std::thread::sleep(ACCEPT_ERROR_BACKOFF);
             }
         }
         drain_observer(&mut observer);
@@ -269,17 +254,6 @@ mod tests {
 
     fn id(s: &str) -> ContainerId {
         ContainerId::new(s).expect("valid id")
-    }
-
-    #[test]
-    fn mac4_backoff_starts_at_fourth_rejection_and_caps() {
-        assert_eq!(backoff(1), Duration::ZERO);
-        assert_eq!(backoff(3), Duration::ZERO);
-        assert_eq!(backoff(4), Duration::from_millis(10));
-        assert_eq!(backoff(5), Duration::from_millis(20));
-        assert_eq!(backoff(9), Duration::from_millis(320));
-        assert_eq!(backoff(10), Duration::from_millis(500));
-        assert_eq!(backoff(u32::MAX), Duration::from_millis(500));
     }
 
     #[test]

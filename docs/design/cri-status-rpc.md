@@ -42,7 +42,7 @@
 | B3 Status から期限つきで呼ぶ | 既存の worker スレッドと `runtime_timeout` に乗せる | kubelet の約 5 秒間隔に既定 10 秒の期限が重なり、呼び出しが積み上がる。「待ちを持たない」設計を崩し、Status ごとのスレッド生成が DoS 面になる |
 
 - PLUG-4: core の差分は無い。トレイトの形を変えないため、plugin の追加で core を変える必要は生じない
-- PLUG-1: 拡張点の変更は、死活に意味が生じる #1869 の proxy 導入時に設計する。「トレイトに足す」か「proxy 固有の口（`Ping`）を別の注入点で cri へ渡す」かを比べる（後者なら core のトレイトは不変）
+- PLUG-1: 拡張点の変更は、死活に意味が生じる #1869 の proxy 導入時に設計する。「トレイトに足す」か「proxy 固有の口（`Ping`）を別の注入点で cri へ渡す」かを比べる（後者なら core のトレイトは不変）。proxy の導入後の再評価（#4684）で、設計の時機は下のトリガー (1') へ繰り延べた
 
 containerd との差:
 
@@ -50,6 +50,16 @@ containerd との差:
 - `NetworkReady`: containerd は CNI の設定が読めた状態で true（疎通は確かめない）。本実装の「provider を注入済み」も同じ粒度の「設定済み」で、疎通を主張しない。#2675 で本番が `with_pod_network` を差して true に変わっても、意味は「設定済み」のまま
 
 再評価のトリガー: (1) #1869 の proxy 導入で実行層がプロセス外になったとき、(2) #2675 で本番が `with_pod_network` を差すとき（NetworkPlugin がプロセス外になる場合を含む）。
+
+### #1869 の proxy 導入後の再評価（#4684）
+
+トリガー (1) の proxy（#4977 の `ContainerRuntime` の proxy・#4983 の `open_backend_runtime`）が入ったので見直した。結論は「足さない」を保つ（CRI-1・PLUG-1・REPAIR-3・REPAIR-5）。
+
+- plugin-cri の実行層は今も同一プロセス内の `CoreLifecycleRuntime` で、proxy は使わない。proxy の設計上の呼び出し元は macOS の CLI だけで（`plugin-backend-wiring.md` の 4.9。#2232 で承認）、その配線（W8）も未実装。今のコードで `open_backend_runtime` を呼ぶのは core の試験だけ
+- proxy の寿命は段階 1 では起動したプロセスのセッションと同じ（同 4.4。#2232 で承認）。Status から確かめる相手になる長寿命のプロセスが無く、確かめるには Status ごとに plugin を起動することになる。B3 と同じく kubelet の約 5 秒間隔に起動の期限が重なる
+- 常駐の受付の空回りは、受付側の上限つきバックオフ（`fandhe_container_plugin::peer_backoff`。#4684）で抑える。死活確認の要否とは別の論点
+
+トリガーを次に改める: (1') plugin-cri の実行層を plugin（プロセス外の `ContainerRuntime`）へ差し替えるとき、(1'') 4.4 の段階 2（#2232 の承認で #1906 の VM ごとの保持役に従う）が CRI の経路にも入り、Status から確かめる長寿命の相手ができたとき。(2) は変えない。
 
 将来足す場合の要件: 期限は kubelet の呼び出し間隔（5 秒）未満、同時実行の確認は 1 件までに上限を設け（結果のキャッシュで Status 自体は待たない形が候補）、期限切れ・失敗は `false` と固定語彙の reason（例: `RuntimeNotResponding`）に写し、message に入力値・パスを含めない
 

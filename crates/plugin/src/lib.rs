@@ -18,6 +18,8 @@
 //! macOS の `getpeereid` 経路（TASK-124.2・#293）が実装・検証済みで、
 //! 別 UID 接続拒否の結合試験（TASK-124.4・#295。実機前提の 2 件は人間が実行）と peer 認証が最初の読み書きより前であることの照合テスト（TASK-124.6・#1389）も追加済みで、
 //! 拒否した接続の監査イベント通知（`audit`。TASK-124.5・#1388・SEC-4）も実装済みで、永続的な監査ログへの配線は core 側 proxy（#1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕・TASK-114）で未実装（Windows は WIN-1 により固有実装を持たない旨を `uds_security` に文書化済み。TASK-124.3・#294。TASK-108 ほか。REPAIR-3）。
+//! 受付ループの peer 拒否の上限つきバックオフ（`peer_backoff`。#2438・#4684・PLUG-12・REPAIR-5）は `grpc::UdsIncoming` と
+//! `UdsListener::accept_with_backoff`（supervisor の VM 保持役）が共有する。
 //! ランタイム操作の要求・応答 DTO（`runtime_rpc`。#4662・#2232 の W1・PLUG-1・PLUG-2。版 2 の本体。core 側との写像は W2 以降）。
 //! 共通の受信ループ（`frame_loop`。#3774・#3773 の案 a・PLUG-1・REPAIR-1）は plugin-microvm・plugin-windows（#3776）が利用済み（plugin-macos は #3775 で切り替え）。
 //! 本体は G8（TASK-107 が crate 本体、TASK-108 が gRPC〔tonic〕境界、TASK-110・TASK-113・TASK-122〜124）で
@@ -38,6 +40,7 @@ pub mod frame_loop;
 pub mod grpc;
 pub mod lifecycle;
 pub mod message;
+pub mod peer_backoff;
 pub mod rss;
 pub mod runtime_rpc;
 pub mod signal_forward;

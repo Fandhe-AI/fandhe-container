@@ -98,8 +98,8 @@ pub trait ContainerRuntime: Send + Sync {
     /// 簡易実装（REPAIR-3）: 既定の本体は `state` を [`WaitExitRequest::poll_interval`] ごとに
     /// 照会するだけの代替で、終了通知は使わない。終了通知を持つ実装（supervisor の終了通知など）は
     /// 上書きしてイベント駆動にしてよい。上書きする実装も、期限と取り消しを有界の刻みで守り、
-    /// `Stopped` 以外を返さない契約を負う。plugin 越しの実装（#1869）は RPC の期限を
-    /// `timeout` に余裕を足した値以上にする。
+    /// `Stopped` 以外を返さない契約を負う。plugin 境界の proxy（#1869・#4664）は往復を止められず
+    /// 期限と取り消しの刻みを守れないため、W9（#4692）まで `Unimplemented` を返す。
     fn wait_exit(&self, req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
         const CANCEL_SLICE: Duration = Duration::from_millis(10);
         let deadline = Instant::now()

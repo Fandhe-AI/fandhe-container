@@ -4,15 +4,13 @@
 //! 偽の plugin（[`FrameExchange`] を実装し、受けた要求の id で応答を組む）で、各操作の要求の DTO と
 //! 返る core の型を具体値で照合する。plugin の message が呼び出し側へ出ないこと、応答の種別・組の違反で
 //! セッションが閉じること、複数スレッドからの呼び出しがデッドロックせず全往復が届くことも見る。
-//! 1 往復の期限に収まらない stop の猶予・wait_exit の期限を往復の前に断ることと、wait_exit がロック待ちの
-//! 間も期限・取り消しを守ることも見る（REPAIR-5）。
+//! stop と wait_exit は往復せず `Unimplemented` を返し、その後もセッションが使えることも見る（REPAIR-3・W9）。
 #![cfg(feature = "plugin")]
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::plugin_backend::{
@@ -26,8 +24,7 @@ use fandhe_container_core::traits::{
 use fandhe_container_plugin::{
     ControlMessage, CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginError, PluginErrorCode,
     RuntimeAnnotations, RuntimeBundle, RuntimeId, RuntimeKillTarget, RuntimeRequest,
-    RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody, StopBody, StopGraceMillis,
-    decode_message, encode_message,
+    RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody, decode_message, encode_message,
 };
 
 type Reply = Result<RuntimeResponse, PluginError>;
@@ -36,7 +33,6 @@ type Reply = Result<RuntimeResponse, PluginError>;
 struct FakePlugin<F> {
     respond: F,
     log: Arc<Mutex<Vec<RuntimeRequest>>>,
-    limit: Duration,
 }
 
 impl<F: FnMut(&RuntimeRequest) -> Reply> FrameExchange for FakePlugin<F> {
@@ -53,10 +49,6 @@ impl<F: FnMut(&RuntimeRequest) -> Reply> FrameExchange for FakePlugin<F> {
         };
         Ok(encode_message(&message).unwrap())
     }
-
-    fn round_trip_limit(&self) -> Duration {
-        self.limit
-    }
 }
 
 struct Harness<F> {
@@ -66,19 +58,11 @@ struct Harness<F> {
 }
 
 fn harness<F: FnMut(&RuntimeRequest) -> Reply>(respond: F) -> Harness<F> {
-    harness_with_limit(Duration::from_secs(10), respond)
-}
-
-fn harness_with_limit<F: FnMut(&RuntimeRequest) -> Reply>(
-    limit: Duration,
-    respond: F,
-) -> Harness<F> {
     let log = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::new(OpRecorder::new());
     let fake = FakePlugin {
         respond,
         log: Arc::clone(&log),
-        limit,
     };
     Harness {
         runtime: PluginContainerRuntime::new(RuntimeRpcSession::new(fake, Arc::clone(&recorder))),
@@ -124,7 +108,7 @@ fn status(
     })
 }
 
-/// PLUG-1・CORE-1: create・kill・stop・state・delete・ping が往復し、start は往復せず FailedPrecondition。
+/// PLUG-1・CORE-1: create・kill・state・delete・ping が往復し、start は往復せず FailedPrecondition。
 /// create の annotations と、状態の応答のインスタンス識別子が往復して一致する。
 #[test]
 fn plug1_4664_operations_round_trip_with_concrete_values() {
@@ -136,12 +120,14 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
             RuntimeRequest::Kill(_) => {
                 status("web", RuntimeState::Running, Some(42), None, Some(7))
             }
-            RuntimeRequest::Stop(_) | RuntimeRequest::State(_) => {
+            RuntimeRequest::State(_) => {
                 status("web", RuntimeState::Stopped, None, Some(143), Some(7))
             }
             RuntimeRequest::Delete(_) => RuntimeResponse::Deleted(IdBody { id: rid("web") }),
             RuntimeRequest::Ping => RuntimeResponse::Pong,
-            RuntimeRequest::Start(_) => panic!("start must not reach the plugin"),
+            RuntimeRequest::Start(_) | RuntimeRequest::Stop(_) => {
+                panic!("start and stop must not reach the plugin")
+            }
         })
     });
     let rt: &dyn ContainerRuntime = &h.runtime;
@@ -172,8 +158,6 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
         ContainerStatus::running(cid("web"), pid).with_instance(instance)
     );
     let stopped = ContainerStatus::stopped(cid("web"), Some(143)).with_instance(instance);
-    let stop = StopRequest::new(cid("web"), Duration::from_micros(1_500)).unwrap();
-    assert_eq!(rt.stop(&stop).unwrap(), stopped);
     assert_eq!(rt.state(&StateRequest::new(cid("web"))).unwrap(), stopped);
     let delete = DeleteRequest::new(cid("web")).with_force(true);
     assert_eq!(rt.delete(&delete).unwrap(), DeleteResponse::new());
@@ -194,11 +178,6 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
             id: rid("web"),
             signal: RuntimeSignal::new(9).unwrap(),
             target: RuntimeKillTarget::AllProcesses,
-        }),
-        RuntimeRequest::Stop(StopBody {
-            id: rid("web"),
-            signal: RuntimeSignal::new(15).unwrap(),
-            grace_ms: StopGraceMillis::new(2).unwrap(),
         }),
         RuntimeRequest::State(IdBody { id: rid("web") }),
         RuntimeRequest::Delete(DeleteBody {
@@ -350,140 +329,35 @@ fn core1_4664_concurrent_calls_are_serialized() {
     assert_eq!(h.sent().len(), THREADS * CALLS);
 }
 
-/// REPAIR-5・PLUG-1: 1 往復の期限（10 秒）の半分を超える猶予の stop は往復せず FailedPrecondition。
-/// 半分ちょうどは送り、断った後もセッションは閉じない。
+/// REPAIR-3・REPAIR-5・PLUG-1: stop と wait_exit は往復 0 件で固定文言の Unimplemented を返し、
+/// セッションは閉じない（その後の state は往復して返る）。往復は始めたら止められず、猶予・期限・取り消しの
+/// 刻みを守れないため（W9・#4692）。
 #[test]
-fn repair5_4664_stop_grace_beyond_round_trip_limit_is_refused_without_round_trip() {
-    let h = harness(|req| {
-        Ok(match req {
-            RuntimeRequest::Ping => RuntimeResponse::Pong,
-            _ => status("web", RuntimeState::Stopped, None, Some(143), None),
-        })
-    });
-    for grace in [
-        Duration::from_millis(5_001),
-        Duration::from_secs(24 * 60 * 60),
-    ] {
-        let stop = StopRequest::new(cid("web"), grace).unwrap();
-        let err = h.runtime.stop(&stop).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::FailedPrecondition, "{grace:?}");
-        assert_eq!(
-            err.message(),
-            "stop grace does not fit the plugin backend round-trip limit"
-        );
-    }
-    let fits = StopRequest::new(cid("web"), Duration::from_secs(5)).unwrap();
+fn repair3_4664_stop_and_wait_exit_are_unimplemented_without_round_trip() {
+    let h = harness(|_| Ok(status("web", RuntimeState::Stopped, None, Some(0), None)));
+    let rt: &dyn ContainerRuntime = &h.runtime;
+    let stop = StopRequest::new(cid("web"), Duration::from_secs(10)).unwrap();
+    let err = rt.stop(&stop).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unimplemented);
     assert_eq!(
-        h.runtime.stop(&fits).unwrap(),
-        ContainerStatus::stopped(cid("web"), Some(143))
+        err.message(),
+        "stop through the plugin backend is not supported yet"
     );
-    h.runtime.ping().unwrap();
+    let wait = WaitExitRequest::new(cid("web"), Duration::from_secs(30)).unwrap();
+    let err = rt.wait_exit(&wait).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unimplemented);
     assert_eq!(
-        h.sent(),
-        vec![
-            RuntimeRequest::Stop(StopBody {
-                id: rid("web"),
-                signal: RuntimeSignal::new(15).unwrap(),
-                grace_ms: StopGraceMillis::new(5_000).unwrap(),
-            }),
-            RuntimeRequest::Ping,
-        ]
+        err.message(),
+        "wait through the plugin backend is not supported yet"
     );
-}
-
-/// REPAIR-5・CRI-1: 1 往復の期限（10 秒）より短い期限の wait_exit は照会せずに Timeout で戻る。
-#[test]
-fn repair5_4664_wait_exit_shorter_than_round_trip_limit_times_out_without_round_trip() {
-    let h = harness(|_| Ok(status("web", RuntimeState::Running, None, None, None)));
-    let req = WaitExitRequest::new(cid("web"), Duration::from_millis(100)).unwrap();
-    let err = h.runtime.wait_exit(&req).unwrap_err();
-    assert_eq!(err.code(), ErrorCode::Timeout);
-    assert_eq!(err.message(), "wait exceeded its deadline");
     assert_eq!(h.sent(), Vec::<RuntimeRequest>::new());
-}
 
-/// CRI-1: 期限に余裕があれば照会を繰り返し、Stopped の状態を返す。
-#[test]
-fn cri1_4664_wait_exit_polls_until_stopped() {
-    let mut polls = 0;
-    let h = harness_with_limit(Duration::from_millis(50), move |_| {
-        polls += 1;
-        Ok(if polls < 2 {
-            status("web", RuntimeState::Running, Some(42), None, None)
-        } else {
-            status("web", RuntimeState::Stopped, None, Some(0), None)
-        })
-    });
-    let req = WaitExitRequest::new(cid("web"), Duration::from_secs(30))
-        .unwrap()
-        .with_poll_interval(Duration::from_millis(1))
-        .unwrap();
     assert_eq!(
-        h.runtime.wait_exit(&req).unwrap(),
+        rt.state(&StateRequest::new(cid("web"))).unwrap(),
         ContainerStatus::stopped(cid("web"), Some(0))
     );
-    let state = RuntimeRequest::State(IdBody { id: rid("web") });
-    assert_eq!(h.sent(), vec![state.clone(), state]);
-}
-
-/// 別のスレッドの ping を、`release` を受けるまで（上限 10 秒）往復の中で止めた状態で `f` を呼ぶ。
-/// 戻り値は `f` の結果と所要時間。
-fn while_session_is_held<T>(
-    f: impl FnOnce(
-        &PluginContainerRuntime<FakePlugin<Box<dyn FnMut(&RuntimeRequest) -> Reply + Send>>>,
-    ) -> T,
-) -> (T, Duration, Vec<RuntimeRequest>) {
-    let (started_tx, started_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let respond: Box<dyn FnMut(&RuntimeRequest) -> Reply + Send> = Box::new(move |req| match req {
-        RuntimeRequest::Ping => {
-            started_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
-            Ok(RuntimeResponse::Pong)
-        }
-        _ => Ok(status("web", RuntimeState::Running, None, None, None)),
-    });
-    let h = harness_with_limit(Duration::from_millis(50), respond);
-    let (out, elapsed) = std::thread::scope(|s| {
-        let holder = s.spawn(|| h.runtime.ping());
-        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let begin = Instant::now();
-        let out = f(&h.runtime);
-        let elapsed = begin.elapsed();
-        release_tx.send(()).unwrap();
-        holder.join().unwrap().unwrap();
-        (out, elapsed)
-    });
-    (out, elapsed, h.sent())
-}
-
-/// REPAIR-5: 別の往復がセッションを持っている間も、wait_exit は期限で戻る（ロック待ちで止まらない）。
-#[test]
-fn repair5_4664_wait_exit_meets_deadline_while_session_is_held() {
-    let (err, elapsed, sent) = while_session_is_held(|rt| {
-        let req = WaitExitRequest::new(cid("web"), Duration::from_millis(300)).unwrap();
-        rt.wait_exit(&req).unwrap_err()
-    });
-    assert_eq!(err.code(), ErrorCode::Timeout);
-    assert_eq!(err.message(), "wait exceeded its deadline");
-    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
-    assert_eq!(sent, vec![RuntimeRequest::Ping]);
-}
-
-/// REPAIR-5: 別の往復がセッションを持っている間も、wait_exit は取り消しで戻る。取り消しは 2 回目の
-/// 判定で真になる（1 回目はロック待ちに入る前）。
-#[test]
-fn repair5_4664_wait_exit_is_cancellable_while_session_is_held() {
-    let (err, elapsed, sent) = while_session_is_held(|rt| {
-        let checks = AtomicUsize::new(0);
-        let cancel = || checks.fetch_add(1, Ordering::SeqCst) >= 1;
-        let req = WaitExitRequest::new(cid("web"), Duration::from_secs(60))
-            .unwrap()
-            .with_cancel(&cancel);
-        rt.wait_exit(&req).unwrap_err()
-    });
-    assert_eq!(err.code(), ErrorCode::Unavailable);
-    assert_eq!(err.message(), "wait cancelled");
-    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
-    assert_eq!(sent, vec![RuntimeRequest::Ping]);
+    assert_eq!(
+        h.sent(),
+        vec![RuntimeRequest::State(IdBody { id: rid("web") })]
+    );
 }

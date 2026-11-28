@@ -33,8 +33,8 @@
 //! - `StartRequest` の CRI 専用の欄（stdin・log_path・pod_shm・pid_target）は運ばない（CRI は Linux 専用で
 //!   plugin 境界を通らない。CRI-5）
 //! - `StatusBody` は core の `ContainerStatus` の `termination`・`exited_at` を運ばない（設計 4.3 どおり。足すなら版 3）
-//! - stop の猶予は 24 時間まで受ける。core の proxy はミリ秒未満を切り上げて送る（#4664）。1 往復の期限
-//!   （設計 4.5・既定 10 秒）との関係は扱っていない（猶予が期限を超える stop は `Timeout` になりうる）
+//! - stop の猶予は 24 時間まで受ける。1 往復の期限（設計 4.5・既定 10 秒）との関係は扱わない。core の
+//!   proxy は stop を送らない（W9・#4692）
 
 use std::collections::BTreeMap;
 use std::fmt;

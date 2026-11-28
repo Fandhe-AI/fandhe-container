@@ -39,10 +39,6 @@ impl FrameExchange for FakeExchange {
             .pop_front()
             .unwrap_or_else(|| Err(PluginError::new(PluginErrorCode::Internal, "no response")))
     }
-
-    fn round_trip_limit(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(10)
-    }
 }
 
 impl Drop for FakeExchange {

@@ -238,10 +238,10 @@ fn open_unrecorded(
     let spec = PluginLaunchSpec::new(target, Vec::new(), dir.path().to_path_buf())
         .map_err(|_| K::LaunchFailed)?;
     let mut peer_audit = AuditPeerAuthObserver::new(options.sink, Arc::clone(&options.recorder));
-    let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut peer_audit);
-    // 起動の失敗でもためた拒否を書く（drop でも書かれるが、成否を問わずここで書く）。
-    let _ = peer_audit.flush();
-    let session = session.map_err(|_| K::LaunchFailed)?;
+    // 都度起動の start は子を起動せず受付もしないため拒否は生まれない（拒否は往復の中だけ。
+    // `SessionExchange::exchange` が往復の前に記録先を確かめる）。
+    let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut peer_audit)
+        .map_err(|_| K::LaunchFailed)?;
     Ok(PluginContainerRuntime::new(RuntimeRpcSession::new(
         SessionExchange::new(session, peer_audit),
         options.recorder,

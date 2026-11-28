@@ -127,8 +127,6 @@ pub use coverage::{
     assess,
 };
 pub use file_sink::{AUDIT_LOG_FILE_NAME, FileAuditSink, RECORD_WAIT_LIMIT};
-#[cfg(feature = "plugin")]
-pub(crate) use file_sink::{current_threads, threads_settled_to};
 pub use file_writer::{
     AUDIT_LINE_MAX_BYTES, AUDIT_LOG_MAX_BYTES, AuditFallback, AuditFileWriter, AuditWriteError,
     AuditWriteErrorKind, AuditWriteFailure, AuditWriteOutcome, NoAuditFallback, encode_json_line,

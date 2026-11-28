@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use fandhe_container_plugin::{
     CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginCallOutcome, PluginError,
-    PluginErrorCode, PluginSession, RuntimeAnnotations, RuntimeBundle, RuntimeId,
+    PluginErrorCode, PluginSession, PluginStderr, RuntimeAnnotations, RuntimeBundle, RuntimeId,
     RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
 };
 
@@ -226,8 +226,12 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
 ///
 /// 往復ごとの記録（モード・成否・エラーコード・所要時間）は `PluginSession::call` が JSON Lines で
 /// stderr へ 1 行出す（REPAIR-4）。peer 認証の拒否は `audit` へためられ、往復が戻った後（失敗のときも）に
-/// 監査の記録先へ書かれる（PLUG-12・SEC-4・#4689）。stderr 読み取りスレッドが残っている間は書かずにため、
-/// 次の往復の後か drop で書く（`AuditPeerAuthObserver::flush`）。
+/// 監査の記録先へ書かれる（PLUG-12・SEC-4・#4689）。往復の stderr 読み取りスレッドの停止を確かめられないか
+/// 記録先が今は書けない間は書かずにため、次の往復の前に渡す。渡せないか記録先が書けなければ plugin を
+/// 起動せず `FailedPrecondition` で返す（本番の記録先に書けない間は新しい拒否を生まない。
+/// `AuditPeerAuthObserver::ready_for_call`。`RuntimeRpcSession` はこれを `Unavailable` に畳んでセッションを
+/// 閉じる）。常駐は読み取りスレッドがセッションの間残るため、本番の `FileAuditSink` では往復を断る
+/// （core が開くのは都度起動だけ）。
 ///
 /// 暫定: stderr の JSON Lines は仮の出口で、`OpRecorder` へ渡す形（設計 4.7）は W6 で入れる。
 /// Linux の常駐の子はセッションを開いたスレッドの終了で SIGKILL される（`PluginSession::start` の
@@ -275,7 +279,20 @@ fn frame_violation_as_data_loss(error: PluginError) -> PluginError {
 
 impl FrameExchange for SessionExchange {
     fn exchange(&mut self, request: &Frame) -> Result<Frame, PluginError> {
-        let result = self.session.call(request, &mut self.audit);
+        self.audit.ready_for_call()?;
+        let mut reader_stopped = false;
+        let result = self
+            .session
+            .call_observed(request, &mut self.audit, &mut |record| {
+                use std::io::Write;
+                // `PluginSession::call` と同じ 1 行。書き込み失敗は往復の結果に影響させない。
+                let _ = writeln!(std::io::stderr(), "{}", record.to_json_line());
+                reader_stopped = record
+                    .stderr
+                    .as_ref()
+                    .is_none_or(PluginStderr::reader_stopped);
+            });
+        self.audit.set_reader_stopped(reader_stopped);
         let _ = self.audit.flush();
         result
             .map(PluginCallOutcome::into_response)

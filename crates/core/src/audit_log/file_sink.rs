@@ -763,7 +763,7 @@ impl Write for StderrLine {
 type LineEmitter = Arc<dyn Fn(Vec<u8>, Option<Instant>) + Send + Sync>;
 
 /// 呼び出しプロセスの現在のスレッド数（Linux は `/proc/self/status`、macOS は `proc_pidinfo`。Windows は数えない）。
-pub(crate) fn current_threads() -> Option<u64> {
+fn current_threads() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         sys::current_thread_count()
@@ -792,15 +792,13 @@ fn wait_thread_released(baseline: Option<u64>, hard: Option<Instant>) {
     }
 }
 
-/// `threads` の数が `baseline` 以下へ戻るのを [`NOTIFY_THREAD_EXIT_WAIT`] まで待ち、戻ったかを返す。
-///
-/// 終了したスレッドがまだ数に残っている間は記録を渡さないと決める側（plugin の stderr 読み取りスレッドの
-/// 後の peer 監査の配送。#4689）が使う。数えられなければ戻ったものとみなさない。
-#[cfg(feature = "plugin")]
-pub(crate) fn threads_settled_to(baseline: u64, threads: fn() -> Option<u64>) -> bool {
+/// スレッド数が 1 へ戻るのを [`NOTIFY_THREAD_EXIT_WAIT`] まで待ち、戻ったかを返す（[`FileAuditSink`] の
+/// `check_ready`。#4689）。数えられなければ戻ったものとみなさない（fail-closed）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn single_threaded_within_wait() -> bool {
     let deadline = Instant::now() + NOTIFY_THREAD_EXIT_WAIT;
     loop {
-        if threads().is_some_and(|n| n <= baseline) {
+        if current_threads() == Some(1) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -1124,6 +1122,20 @@ impl AuditSink for FileAuditSink {
     fn record(&self, record: &AuditRecord) -> Result<(), TraitError> {
         self.record_detailed(record)
             .map_err(|failure| both_failed_error(&failure))
+    }
+
+    /// 主経路は単一スレッドの呼び出し側でしか fork できないため、スレッド数が 1 へ戻るのを既存の
+    /// `NOTIFY_THREAD_EXIT_WAIT` まで待って答える（join の直後の数の減算の遅れを吸収する。#4689）。
+    /// 戻らなければ `FailedPrecondition`。Windows は隔離を持たず常に代替経路のため `Ok`。
+    fn check_ready(&self) -> Result<(), TraitError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !single_threaded_within_wait() {
+            return Err(TraitError::new(
+                crate::traits::ErrorCode::FailedPrecondition,
+                "the audit sink needs a single-threaded caller",
+            ));
+        }
+        Ok(())
     }
 
     /// 全段階(主経路の子の待ちと kill 後の回収待ち・代替経路の ACK 待ち・失敗通知)に同じ絶対期限を通す

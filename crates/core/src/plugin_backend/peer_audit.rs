@@ -4,27 +4,34 @@
 //! 設計は docs/design/plugin-backend-wiring.md 4.7（2026-11-13 に #2232 でオーナー承認）。フック
 //! （[`PeerAuthObserver::on_rejection`]）はブロックする I/O をしない契約のため、拒否は有界のバッファに
 //! 型つきの [`AuditRecord`] として積み（時刻と自 pid の読み取りだけ）、呼び出しが戻った後の
-//! [`AuditPeerAuthObserver::flush`] で sink へ書く。呼び出し元は [`super::SessionExchange`]（往復の後）と
-//! [`super::open_backend_runtime`]（`PluginSession::start` の後）。文字列の `drain_lines` を読み直さない点は
+//! [`AuditPeerAuthObserver::flush`] で sink へ書く。呼び出し元は [`super::SessionExchange`]（往復の前と後。
+//! 都度起動の `PluginSession::start` は受付をしないため拒否を生まない）。文字列の `drain_lines` を読み直さない点は
 //! plugin-cri の `PeerAuditForwarder`（#2484）と同じ。
 //!
 //! - 記録は層 `plugin_peer`・理由は閉じた語彙（`plugin_peer_uid_mismatch` 等）・パスは socket。socket の
 //!   パスは監査の記録にだけ載り、呼び出し側のエラー値・CLI の出力には出ない
 //! - バッファの容量は 1 回の受付が出しうる最大件数（`UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1）。新しい数値は
-//!   持たない。あふれ・記録を組み立てられない拒否は欠落として数え、黙って捨てない。ためたまま（下の
-//!   `held`）の記録は次の受付の分と容量を分け合うため、その間に出た拒否はあふれうる（欠落として数える）
+//!   持たない。あふれ・記録を組み立てられない拒否は欠落として数え、黙って捨てない
 //! - sink の失敗は再送しない（再送すると書けていた場合に 1 拒否 1 件を破る。audit-delivery.md）。成否と
 //!   所要時間は [`PEER_AUDIT_OP_NAMES`] の名前で `OpRecorder` へ残す。両経路の失敗の stderr 通知は本番の
 //!   `FileAuditSink` が 1 回だけ出す（`AuditSink` の契約。呼び出し側は出さない）
 //! - 期限は新しい数値を持たない（`record` の待ちの上限は sink 側の既定のまま）。`flush` は往復の中で
 //!   呼ばれるため、往復の所要時間には最大で容量の件数分の `record` の待ちが足される
-//! - 本番の `FileAuditSink` は記録ごとに fork した子で書くため、呼び出し元が単一スレッドでないと代替経路へ
-//!   回る（`FileAuditSink` の前提。本 observer はスレッドを作らない）。そこで `flush` は、プロセスのスレッド数が
-//!   observer を作った時点の数以下へ戻ったこと（往復の stderr 読み取りスレッドが数から消えたこと）を
-//!   `NOTIFY_THREAD_EXIT_WAIT` まで待って確かめてから sink へ渡す。戻らなければ渡さずにためたまま残し
-//!   （`plugin_peer_audit_held`）、次の `flush` で渡す。drop は最後の機会なので、戻らなくても sink へ渡す
-//!   （sink が多スレッドを検出して代替経路へ回し、両経路の失敗は `plugin_peer_audit` の失敗と sink の
-//!   stderr の通知に残る）。数えられない OS では確かめずに渡す（#4689 のレビュー）
+//! - 本番の記録先に書けない間は、新しい拒否が生まれる操作をしない（#4689 の数え直し）。本番の
+//!   `FileAuditSink` は記録ごとに fork した子で書くため、単一スレッドの呼び出し側でしか主経路へ進めない。
+//!   書けるかは記録先に答えさせる（[`AuditSink::check_ready`]。`FileAuditSink` はスレッド数が 1 へ戻るのを
+//!   既存の待ちの上限まで待つ）。`flush` は、往復の stderr 読み取りスレッドの停止を確かめられ
+//!   （`reader_stopped`）、かつ `check_ready` が `Ok` のときだけ渡し、それ以外はためたまま残す
+//!   （`plugin_peer_audit_held`）。往復の前の [`AuditPeerAuthObserver::ready_for_call`] は、前の往復の記録が
+//!   残っているか `check_ready` が `Err` なら plugin を起動させない（`FailedPrecondition`）。往復ごとに
+//!   バッファは空から始まるため、ためた記録が次の受付と容量を分け合うことはない
+//! - 読み取りスレッドの停止を確かめられなかった往復の後は、その後スレッドが終わっても記録を渡さず、次の往復も
+//!   しない（`set_reader_stopped(false)` は解除しない）。本番の `RuntimeRpcSession` は往復の失敗でセッションを
+//!   閉じる（呼び出し側に見える code は `Unavailable`）ため、ためた記録は drop で欠落になる
+//! - drop で残っていた記録は sink へ渡さず欠落として数える（`plugin_peer_audit_dropped`）。確かめずに渡すと
+//!   多スレッドの呼び出し側で代替経路へ回り、macOS・rootless の Linux では失われるため。最後の往復の後に
+//!   読み取りスレッドが止まらなかった分はこうして数と stderr の観測記録（`plugin_stderr_reader_stopped`）に
+//!   だけ残る（#4689 の「やらないこと」）
 //!
 //! `consecutive_rejections`・`backoff_ms` は記録に載せない。`AuditEvent::PluginPeer` が path と理由だけを
 //! 持つため（CRI の経路 #2484 と同じ）で、都度起動の受付ではどちらも常に `None`。
@@ -36,10 +43,9 @@ use std::time::{Duration, Instant};
 use fandhe_container_plugin::transport::UDS_ACCEPT_PEER_REJECTION_LIMIT;
 use fandhe_container_plugin::{PeerAuthObserver, PeerAuthRejectReason, PeerAuthRejection};
 
-use crate::audit_log::{
-    AuditRecord, AuditSink, AuditTimestamp, PluginPeerRejection, current_pid, current_threads,
-    threads_settled_to,
-};
+use fandhe_container_plugin::{PluginError, PluginErrorCode};
+
+use crate::audit_log::{AuditRecord, AuditSink, AuditTimestamp, PluginPeerRejection, current_pid};
 use crate::observability::{OpName, OpOutcome, OpRecorder};
 
 /// 1 回の受付が出しうる拒否の最大件数（上限 + 打ち切りの 1 件）。flush までにためる上限。
@@ -53,8 +59,8 @@ const HELD_OP_NAME: &str = "plugin_peer_audit_held";
 ///
 /// 先頭の `plugin_peer_audit` が sink への 1 件ごとの成功 / 失敗と所要時間、`plugin_peer_audit_dropped` が
 /// sink へ渡せなかった拒否（バッファのあふれ・記録の組み立ての失敗）1 件ごとの
-/// 失敗（所要時間 0）、`plugin_peer_audit_held` がスレッド数が戻らず渡さずにためた記録の 1 件ごとの失敗
-/// （所要時間 0。flush のたびに数える）。
+/// 失敗（所要時間 0。drop の時点で残っていた記録を含む）、`plugin_peer_audit_held` が記録先に書けない
+/// 間に渡さずにためた記録の 1 件ごとの失敗（所要時間 0。flush のたびに数える）。
 pub const PEER_AUDIT_OP_NAMES: &[&str] = &[RECORD_OP_NAME, DROPPED_OP_NAME, HELD_OP_NAME];
 
 /// peer 認証の拒否を [`AuditSink`] へ 1 件ずつ記録する observer（モジュール doc 参照）。
@@ -63,9 +69,8 @@ pub struct AuditPeerAuthObserver {
     recorder: Arc<OpRecorder>,
     pending: Vec<AuditRecord>,
     dropped: u32,
-    /// 作った時点のスレッド数（数えられなければ `None` で、配送の前に確かめない）。
-    baseline: Option<u64>,
-    threads: fn() -> Option<u64>,
+    /// 直前の往復の stderr 読み取りスレッドの停止を確かめられたか（往復の前は真。#4689）。
+    reader_stopped: bool,
 }
 
 impl std::fmt::Debug for AuditPeerAuthObserver {
@@ -86,31 +91,45 @@ pub struct PeerAuditFlush {
     pub failed: u32,
     /// sink へ渡せなかった件数（バッファのあふれ・記録の組み立ての失敗）。
     pub dropped: u32,
-    /// スレッド数が戻らず、sink へ渡さずにためたままの件数（次の `flush` で渡す）。
+    /// 記録先に書けず、sink へ渡さずにためたままの件数（次の `flush` で渡す）。
     pub held: u32,
 }
 
 impl AuditPeerAuthObserver {
     /// 記録先と記録器を受け取る。バッファは容量ぶんを先に確保し、フックの中で伸ばさない。
-    ///
-    /// 呼び出しプロセスのスレッド数をここで読み、`flush` の配送の基準にする（モジュール doc）。
     pub fn new(sink: Arc<dyn AuditSink>, recorder: Arc<OpRecorder>) -> Self {
-        Self::with_threads(sink, recorder, current_threads)
-    }
-
-    fn with_threads(
-        sink: Arc<dyn AuditSink>,
-        recorder: Arc<OpRecorder>,
-        threads: fn() -> Option<u64>,
-    ) -> Self {
         Self {
             sink,
             recorder,
             pending: Vec::with_capacity(PENDING_CAPACITY),
             dropped: 0,
-            baseline: threads(),
-            threads,
+            reader_stopped: true,
         }
+    }
+
+    /// 直前の往復の stderr 読み取りスレッドの停止を確かめられたかを渡す（[`super::SessionExchange`] が
+    /// 往復の観測記録から読む）。偽の間は `flush` が sink へ渡さない。
+    pub(crate) fn set_reader_stopped(&mut self, stopped: bool) {
+        self.reader_stopped = stopped;
+    }
+
+    /// plugin を起動する往復の前に呼ぶ。ためた記録を渡し、前の往復の記録が残っているか記録先が今は書けない
+    /// （[`AuditSink::check_ready`]）なら `FailedPrecondition` を返す。呼び出し側は往復をしない
+    /// （本番の記録先に書けない間は新しい拒否を生まない。#4689）。
+    pub(crate) fn ready_for_call(&mut self) -> Result<(), PluginError> {
+        let _ = self.flush();
+        if !self.pending.is_empty() {
+            return Err(PluginError::new(
+                PluginErrorCode::FailedPrecondition,
+                "peer audit records of the previous call are not delivered",
+            ));
+        }
+        self.sink.check_ready().map_err(|_| {
+            PluginError::new(
+                PluginErrorCode::FailedPrecondition,
+                "the audit sink cannot record peer rejections now",
+            )
+        })
     }
 
     /// 拒否 1 件を記録としてためる（I/O をしない）。[`PeerAuthObserver::on_rejection`] の本体で、
@@ -133,19 +152,11 @@ impl AuditPeerAuthObserver {
 
     /// ためた記録を sink へ 1 件ずつ書き、成否と所要時間を記録器へ残す。フックの外で呼ぶ。
     ///
-    /// スレッド数が作った時点の数以下へ戻らなければ sink を呼ばず、記録はためたまま残す（`held`）。
+    /// 読み取りスレッドの停止を確かめられていないか、記録先が今は書けない（[`AuditSink::check_ready`]）なら
+    /// sink を呼ばず、記録はためたまま残す（`held`）。
     pub fn flush(&mut self) -> PeerAuditFlush {
-        self.flush_with(true)
-    }
-
-    /// [`Self::flush`] の本体。`gate` が偽なら（drop の最後の機会）スレッド数を確かめずに渡す。
-    fn flush_with(&mut self, gate: bool) -> PeerAuditFlush {
         let mut out = PeerAuditFlush::default();
-        if gate
-            && !self.pending.is_empty()
-            && let Some(baseline) = self.baseline
-            && !threads_settled_to(baseline, self.threads)
-        {
+        if !self.pending.is_empty() && !(self.reader_stopped && self.sink.check_ready().is_ok()) {
             out.held = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
             record_failures(&self.recorder, HELD_OP_NAME, out.held);
         }
@@ -189,13 +200,13 @@ impl PeerAuthObserver for AuditPeerAuthObserver {
 }
 
 impl Drop for AuditPeerAuthObserver {
-    /// 往復の途中の panic などで flush されずに残った記録も書く（黙って捨てない）。スレッド数が戻らず
-    /// ためたままの記録も、最後の機会として sink へ渡す。
+    /// 往復の途中の panic などで flush されずに残った記録も、書ける状態なら書く。書けずに残った記録は
+    /// sink へ渡さず欠落として数える（黙って捨てない。確かめずに渡さない。モジュール doc）。
     fn drop(&mut self) {
         let _ = self.flush();
-        if !self.pending.is_empty() {
-            let _ = self.flush_with(false);
-        }
+        let left = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
+        self.pending.clear();
+        record_failures(&self.recorder, DROPPED_OP_NAME, left);
     }
 }
 
@@ -215,15 +226,18 @@ fn peer_rejection(reason: PeerAuthRejectReason) -> PluginPeerRejection {
 mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering::SeqCst;
 
     use super::*;
     use crate::audit_log::AuditEvent;
     use crate::traits::{ErrorCode, TraitError};
 
-    /// 受け取った記録を残し、`fail` が真なら `Err` を返す記録先。
-    #[derive(Default)]
+    /// 受け取った記録を残し、`fail` が真なら `Err` を返す記録先。`ready` が偽の間は `check_ready` が
+    /// `Err`（単一スレッドでない呼び出し側の本番の記録先に相当）。
     struct Collect {
         fail: bool,
+        ready: AtomicBool,
         records: Mutex<Vec<AuditRecord>>,
     }
 
@@ -238,17 +252,24 @@ mod tests {
                 .push(record.clone());
             Ok(())
         }
+
+        fn check_ready(&self) -> Result<(), TraitError> {
+            if self.ready.load(SeqCst) {
+                Ok(())
+            } else {
+                Err(TraitError::new(ErrorCode::FailedPrecondition, "not ready"))
+            }
+        }
     }
 
     fn observer(fail: bool) -> (AuditPeerAuthObserver, Arc<Collect>, Arc<OpRecorder>) {
         let sink = Arc::new(Collect {
             fail,
-            ..Collect::default()
+            ready: AtomicBool::new(true),
+            records: Mutex::new(Vec::new()),
         });
         let recorder = Arc::new(OpRecorder::new());
-        // libtest は他の試験のスレッドで数が揺れるため、スレッド数は固定値にする。
-        let obs =
-            AuditPeerAuthObserver::with_threads(sink.clone(), Arc::clone(&recorder), || Some(1));
+        let obs = AuditPeerAuthObserver::new(sink.clone(), Arc::clone(&recorder));
         (obs, sink, recorder)
     }
 
@@ -384,53 +405,58 @@ mod tests {
         assert_eq!(reasons(&sink).len(), 1);
     }
 
-    /// 試験 `sec4_4689_records_are_held_while_a_thread_lingers` だけが使うスレッド数。
-    static THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-    fn lingering_threads() -> Option<u64> {
-        Some(THREADS.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    /// SEC-4・REPAIR-5・#4689: スレッド数が作った時点より多いまま（stderr 読み取りスレッドが残っている）なら
-    /// sink を呼ばずにためたまま残し、戻った後の flush で全件渡す。drop まで戻らなくても sink へ渡す。
+    /// SEC-4・REPAIR-5・#4689: 記録先が今は書けない（本番では呼び出し側が単一スレッドでない）間は sink を
+    /// 呼ばずにためたまま残し、`ready_for_call` が plugin の起動を止める。書けるようになった後の flush で
+    /// 全件渡し、次の往復を許す。
     #[test]
-    fn sec4_4689_records_are_held_while_a_thread_lingers() {
-        use std::sync::atomic::Ordering::SeqCst;
+    fn sec4_4689_records_are_held_and_call_refused_while_sink_is_not_ready() {
+        let (mut obs, sink, recorder) = observer(false);
         let p = Path::new("/tmp/p.sock");
-        let sink = Arc::new(Collect::default());
-        let recorder = Arc::new(OpRecorder::new());
-        THREADS.store(1, SeqCst);
-        let mut obs = AuditPeerAuthObserver::with_threads(
-            sink.clone(),
-            Arc::clone(&recorder),
-            lingering_threads,
-        );
         obs.buffer_rejection(PeerAuthRejectReason::PidMismatch, p);
         obs.buffer_rejection(PeerAuthRejectReason::PidMismatch, p);
-        THREADS.store(2, SeqCst);
+        sink.ready.store(false, SeqCst);
         let held = PeerAuditFlush {
             held: 2,
             ..PeerAuditFlush::default()
         };
         assert_eq!(obs.flush(), held);
         assert!(reasons(&sink).is_empty());
-        assert_eq!(counts(&recorder, HELD_OP_NAME), Some((0, 2)));
-        THREADS.store(1, SeqCst);
-        let delivered = PeerAuditFlush {
-            recorded: 2,
-            ..PeerAuditFlush::default()
-        };
-        assert_eq!(obs.flush(), delivered);
+        let err = obs.ready_for_call().expect_err("records are pending");
+        assert_eq!(err.code(), PluginErrorCode::FailedPrecondition);
+        assert!(reasons(&sink).is_empty());
+        assert_eq!(counts(&recorder, HELD_OP_NAME), Some((0, 4)));
+
+        sink.ready.store(true, SeqCst);
+        obs.ready_for_call().expect("delivered and ready");
         assert_eq!(reasons(&sink).len(), 2);
         assert_eq!(counts(&recorder, RECORD_OP_NAME), Some((2, 0)));
+        assert_eq!(obs.flush(), PeerAuditFlush::default());
 
-        // drop は最後の機会なので、戻らなくても sink へ渡す（捨てない）。
+        // ためた記録が無くても、記録先が書けなければ起動させない。
+        sink.ready.store(false, SeqCst);
+        let err = obs.ready_for_call().expect_err("sink is not ready");
+        assert_eq!(err.code(), PluginErrorCode::FailedPrecondition);
+    }
+
+    /// SEC-4・REPAIR-5・#4689: 読み取りスレッドの停止を確かめられていない間は、記録先が書ける状態でも
+    /// 渡さない。drop まで残った記録は sink へ渡さず欠落として数える（確かめずに渡さない）。
+    #[test]
+    fn sec4_4689_records_are_not_delivered_until_reader_stops() {
+        let (mut obs, sink, recorder) = observer(false);
+        let p = Path::new("/tmp/p.sock");
         obs.buffer_rejection(PeerAuthRejectReason::UidMismatch, p);
-        THREADS.store(2, SeqCst);
+        obs.set_reader_stopped(false);
+        assert_eq!(
+            obs.flush(),
+            PeerAuditFlush {
+                held: 1,
+                ..PeerAuditFlush::default()
+            }
+        );
+        assert!(obs.ready_for_call().is_err());
         drop(obs);
-        assert_eq!(reasons(&sink).len(), 3);
-        assert_eq!(counts(&recorder, HELD_OP_NAME), Some((0, 3)));
-        assert_eq!(counts(&recorder, RECORD_OP_NAME), Some((3, 0)));
-        assert_eq!(counts(&recorder, DROPPED_OP_NAME), None);
+        assert!(reasons(&sink).is_empty());
+        assert_eq!(counts(&recorder, RECORD_OP_NAME), None);
+        assert_eq!(counts(&recorder, DROPPED_OP_NAME), Some((0, 1)));
     }
 }

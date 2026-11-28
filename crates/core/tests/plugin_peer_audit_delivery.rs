@@ -15,9 +15,11 @@
 //! 往復の後に拒否が 1 件ずつ記録先へ書かれること（+ 1 は `PermissionDenied` で、エラーの文言に socket の
 //! パスが出ないこと）を照合する。ここの記録先は記憶域の sink にする（配送は上の場面が担う）。
 //!
-//! 残るスレッドの場面（#4689）: observer を作った後に別のスレッドが残っている間の flush は、
-//! `FileAuditSink` の主経路（単一スレッド前提）へ進まず記録をためて返し（`held`）、行は増えない。
-//! スレッドが終わった後の flush で、ためた記録が 1 件も欠けずに書かれることを照合する。
+//! 単一スレッドでない場面（#4689）: 別のスレッドが残っている間に作った observer の flush は、
+//! `FileAuditSink` の主経路（単一スレッド前提）へ進まず記録をためて返し（`held`）、行は増えない。その間の
+//! `SessionExchange::exchange` は plugin を起動せず（複製が起動の印のファイルを書かない）`FailedPrecondition`
+//! を返す。スレッドが終わった後の往復で、ためた記録が 1 件も欠けずに書かれ、plugin が起動し、その往復の拒否 1 件も
+//! 読み取りスレッドの join の直後に本番の記録先へ書かれることを照合する。
 //! 複製は子として `PLUGIN_SOCKET_ENV` つきで起動され、`main` の先頭で plugin・decoy の役に分かれる。
 
 #[cfg(not(all(feature = "plugin", any(target_os = "linux", target_os = "macos"))))]
@@ -35,8 +37,9 @@ fn main() {
         imp::plugin_child(sock.into());
     } else {
         imp::run();
-        imp::run_lingering();
-        imp::run_session();
+        let plugins = imp::plugin_fixture();
+        imp::run_lingering(&plugins.0);
+        imp::run_session(&plugins.0);
     }
 }
 
@@ -70,11 +73,13 @@ mod imp {
     pub const DECOY_ENV: &str = "FANDHE_CONTAINER_TEST_PEER_AUDIT_DECOY";
     /// 複製の plugin が読む、decoy の件数を書いたファイル（socket のディレクトリの中）。
     const DECOYS_FILE: &str = "decoys";
+    /// 複製の plugin が起動したときに書く印のファイル（socket のディレクトリの中）。
+    const STARTED_FILE: &str = "started";
     /// 子・decoy の接続と読み書きの期限。
     const IO_WITHIN: Duration = Duration::from_secs(5);
 
     /// 排他作成する 0700 の一時ディレクトリ（drop で削除）。macOS の `/var` は symlink のため実体パスの下に作る。
-    struct TempDir(PathBuf);
+    pub struct TempDir(pub PathBuf);
 
     impl TempDir {
         fn new() -> Self {
@@ -203,8 +208,13 @@ mod imp {
         println!("plugin_peer_audit_delivery: all scenarios passed");
     }
 
-    /// 別のスレッドが残る間の flush は記録を失わずにため、終わった後の flush で全件を書く（#4689）。
-    pub fn run_lingering() {
+    /// 単一スレッドでない間は記録を失わずにため、plugin を起動しない。スレッドが終わった後の往復で全件を
+    /// 書き、plugin が起動する（#4689）。
+    pub fn run_lingering(plugins: &Path) {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let lingering = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
         let state = TempDir::new();
         let socket = state.0.join("plugin.sock");
         let sink = FileAuditSink::open_in_state_root(Some(state.0.clone()))
@@ -215,34 +225,58 @@ mod imp {
         for _ in 0..n {
             obs.buffer_rejection(PeerAuthRejectReason::PidMismatch, &socket);
         }
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let lingering = std::thread::spawn(move || {
-            let _ = wait.recv();
-        });
         let got = obs.flush();
-        assert_eq!((got.recorded, got.failed), (0, 0), "{got:?}");
-        assert_eq!(got.held, n, "{got:?}");
+        assert_eq!((got.recorded, got.failed, got.held), (0, 0, n), "{got:?}");
         assert_eq!(audit_lines(&state.0).len(), 0);
+
+        // 断られた往復は plugin を起動しないため decoy も走らない。通った往復の 1 件は、読み取りスレッドの
+        // join の直後に本番の記録先へ書かれる。
+        let (spec, sockets) = spec_with_decoys(plugins, 1);
+        let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut obs).expect("start");
+        let mut x = SessionExchange::new(session, obs);
+        let request = Frame::new(b"ping".to_vec()).expect("frame");
+        let refused = x.exchange(&request).map(|f| f.payload().to_vec());
+        assert_eq!(
+            refused.map_err(|e| e.code()),
+            Err(PluginErrorCode::FailedPrecondition)
+        );
+        assert!(
+            !sockets.0.join(STARTED_FILE).exists(),
+            "plugin must not start"
+        );
+        assert_eq!(audit_lines(&state.0).len(), 0);
+
         drop(release);
         lingering.join().expect("join");
-        // join の後の数の減算の遅れ（sec4-2480-thread-count-lag.md）で 1 回目が held になりうるため、
-        // ためたままなら flush をやり直す（1 回の待ちは本番の上限まで。20 回で 1 秒）。
-        let mut got = obs.flush();
+        // join の後の数の減算の遅れ（sec4-2480-thread-count-lag.md）で 1 回目が断られうるため、やり直す
+        // （断られた回は plugin を起動しない。1 回の待ちは本番の上限まで。20 回で 1 秒）。
+        let mut result = x.exchange(&request);
         for _ in 0..20 {
-            if got.held == 0 {
-                break;
+            match &result {
+                Err(e) if e.code() == PluginErrorCode::FailedPrecondition => {}
+                _ => break,
             }
-            got = obs.flush();
+            result = x.exchange(&request);
         }
-        assert_eq!((got.recorded, got.failed, got.held), (n, 0, 0), "{got:?}");
+        assert_eq!(
+            result.map(|f| f.payload().to_vec()).map_err(|e| e.code()),
+            Ok(b"ping".to_vec())
+        );
+        assert!(sockets.0.join(STARTED_FILE).exists(), "plugin started");
         let lines = audit_lines(&state.0);
-        assert_eq!(lines.len(), n as usize, "{lines:?}");
+        assert_eq!(lines.len(), n as usize + 1, "{lines:?}");
         assert!(
             lines
                 .iter()
                 .all(|l| l.contains("\"reason\":\"plugin_peer_pid_mismatch\"")),
             "{lines:?}"
         );
+        let decoy_socket = format!("\"path\":\"{}", sockets.0.display());
+        assert!(
+            lines.last().is_some_and(|l| l.contains(&decoy_socket)),
+            "{lines:?}"
+        );
+        drop(x);
         println!("plugin_peer_audit_delivery: lingering thread scenario passed");
     }
 
@@ -258,6 +292,7 @@ mod imp {
     /// 複製の plugin: decoy を指定の件数だけ順に走らせてから接続し、要求をそのまま返す。
     pub fn plugin_child(sock: PathBuf) {
         let dir = sock.parent().expect("socket dir");
+        std::fs::write(dir.join(STARTED_FILE), b"").expect("write started");
         let n: u32 = std::fs::read_to_string(dir.join(DECOYS_FILE))
             .expect("read decoys")
             .trim()
@@ -301,11 +336,8 @@ mod imp {
         TempDir(path)
     }
 
-    /// decoy を `decoys` 件ぶつけた 1 往復を行い、往復の結果と記録された理由を返す。
-    fn exchange_with_decoys(
-        plugins: &Path,
-        decoys: u32,
-    ) -> (Result<Frame, PluginErrorCode>, Vec<String>, String) {
+    /// 複製の plugin の起動対象と、decoy の件数を書いた socket のディレクトリ。
+    fn spec_with_decoys(plugins: &Path, decoys: u32) -> (PluginLaunchSpec, TempDir) {
         let dirs = [PluginSearchDir::new(
             PluginDirKind::System,
             plugins.to_path_buf(),
@@ -320,10 +352,18 @@ mod imp {
             .expect("hash")
             .into_launch_target()
             .expect("launch target");
-
         let sockets = TempDir::new();
         std::fs::write(sockets.0.join(DECOYS_FILE), decoys.to_string()).expect("write decoys");
         let spec = PluginLaunchSpec::new(target, vec![], sockets.0.clone()).expect("spec");
+        (spec, sockets)
+    }
+
+    /// decoy を `decoys` 件ぶつけた 1 往復を行い、往復の結果と記録された理由を返す。
+    fn exchange_with_decoys(
+        plugins: &Path,
+        decoys: u32,
+    ) -> (Result<Frame, PluginErrorCode>, Vec<String>, String) {
+        let (spec, sockets) = spec_with_decoys(plugins, decoys);
         let sink = Arc::new(Collect::default());
         let recorder = Arc::new(OpRecorder::new());
         let mut obs = AuditPeerAuthObserver::new(sink.clone(), Arc::clone(&recorder));
@@ -331,7 +371,7 @@ mod imp {
         let mut x = SessionExchange::new(session, obs);
         let request = Frame::new(b"ping".to_vec()).expect("frame");
         let result = x.exchange(&request);
-        // drop の前に読む（drop でも書かれるため、往復の直後に書かれたことをここで確かめる）。
+        // drop の前に読み、往復の直後に書かれたことを確かめる。
         let message = result
             .as_ref()
             .err()
@@ -358,23 +398,27 @@ mod imp {
         (result.map_err(|e| e.code()), reasons, message)
     }
 
-    pub fn run_session() {
+    /// 本試験バイナリの複製を置いた信頼できる plugin ディレクトリ（drop で削除）。
+    pub fn plugin_fixture() -> TempDir {
         let plugins = trusted_dir("plugins");
         let exe = std::env::current_exe().expect("current_exe");
         let copy = plugins.0.join("fandhe-container-plugin-macos");
         std::fs::copy(&exe, &copy).expect("copy test binary");
         std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        plugins
+    }
 
+    pub fn run_session(plugins: &Path) {
         let limit = UDS_ACCEPT_PEER_REJECTION_LIMIT;
         // 上限ちょうど: 16 件を拒否した後に本物の接続を受け、往復は成功する。
-        let (result, reasons, _) = exchange_with_decoys(&plugins.0, limit);
+        let (result, reasons, _) = exchange_with_decoys(plugins, limit);
         assert_eq!(result.map(|f| f.payload().to_vec()), Ok(b"ping".to_vec()));
         assert_eq!(
             reasons,
             vec!["plugin_peer_pid_mismatch".to_owned(); limit as usize]
         );
         // 上限 + 1: 17 件目の拒否で受付が `PermissionDenied` になり、17 件すべてが記録される。
-        let (result, reasons, message) = exchange_with_decoys(&plugins.0, limit + 1);
+        let (result, reasons, message) = exchange_with_decoys(plugins, limit + 1);
         assert_eq!(
             result.err(),
             Some(PluginErrorCode::PermissionDenied),

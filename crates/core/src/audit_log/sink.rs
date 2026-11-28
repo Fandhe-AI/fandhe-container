@@ -42,4 +42,13 @@ pub trait AuditSink: Send + Sync {
         }
         self.record(record)
     }
+
+    /// 呼び出し側の今の状態で [`Self::record`] が書けるかを答える（PLUG-12・SEC-4・#4689）。
+    ///
+    /// 新しい拒否を生む操作（plugin の起動）の前と、ためた記録を渡す直前に呼ぶ（core の
+    /// `AuditPeerAuthObserver`）。`Err` なら呼び出し側はその操作をせず、記録はためたまま残す。既定は常に `Ok`。
+    /// 単一スレッドの呼び出し側でしか主経路へ進めない `FileAuditSink` は上書きする。
+    fn check_ready(&self) -> Result<(), TraitError> {
+        Ok(())
+    }
 }

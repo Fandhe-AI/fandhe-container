@@ -617,9 +617,13 @@ jobs:
       # ワークスペース単位の clippy は feature 統一で試験用 feature が有効になり、「無効の単独ビルドでだけ出る
       # dead_code・cfg 漏れ」を見逃す。全メンバーを `cargo metadata` で列挙して個別に見る。型検査段の結果は
       # OS に依らず、macOS・Windows の cfg 分岐は cross-target-check が PR で `--target` 付きで検査するため、
-      # ubuntu だけで実行する（直前の clippy で外部依存の成果物が温まっている）。既存ジョブのステップ（check-run 件数は不変）
-      - name: 試験用 feature 無効の -p 単独 lib/bin の clippy（#2640・REPAIR-12。ubuntu のみ）
-        if: runner.os == 'Linux'
+      # Linux だけで実行する。既存ジョブのステップ（check-run 件数は不変）。
+      # x86_64 の ubuntu（matrix.os == 'ubuntu-latest'）の分は cross-target-check へ移した（PR のクリティカルパスの
+      # platform-ci (ubuntu-latest) を短くするため。同じ x86_64 の ubuntu ランナーで同じ `make check-standalone-clippy` を
+      # --target なしで実行する型検査で、検査の範囲は変わらない）。本ステップは arm64 の Linux の leg（main への push と
+      # workflow_dispatch）で実行する
+      - name: 試験用 feature 無効の -p 単独 lib/bin の clippy（#2640・REPAIR-12。arm64 の Linux。x86_64 は cross-target-check）
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 10
         run: make check-standalone-clippy
       - name: cargo test（既定 feature）
@@ -3572,6 +3576,13 @@ jobs:
           for pkg in fandhe-container-core fandhe-container-supervisor fandhe-container-cli; do
             cargo clippy -p "$pkg" --lib --bins --target aarch64-unknown-linux-musl -- -D warnings
           done
+      # 試験用 feature 無効の -p 単独 lib/bin の clippy（#2640・REPAIR-12）の x86_64 Linux（ホスト）の分。
+      # platform-ci (ubuntu-latest) から移した（PR のクリティカルパスの短縮）。同じ x86_64 の ubuntu ランナーで
+      # 同じ make ターゲットを --target なしで実行する型検査（リンク・テスト実行はしない）で、検査の範囲は変わらない。
+      # arm64 の Linux の分は main への push と workflow_dispatch の platform-ci の arm64 の leg が実行する
+      - name: 試験用 feature 無効の -p 単独 clippy（x86_64-unknown-linux-gnu・ホスト・#2640）
+        timeout-minutes: 10
+        run: make check-standalone-clippy
       - name: cargo check（aarch64-unknown-linux-gnu・クロス型検査）
         run: cargo check --workspace --all-targets --all-features --target aarch64-unknown-linux-gnu
       - name: cargo clippy（aarch64-unknown-linux-gnu）

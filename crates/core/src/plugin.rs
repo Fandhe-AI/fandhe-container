@@ -11,7 +11,7 @@
 //! 再エクスポートと、照合済み fd から起動対象を作る変換 [`HashVerifiedPluginFile::into_launch_target`]
 //! （PLUG-11・#1857）を持つ。変換は `unsafe`・パスの再 open・新しい I/O を持たない。本番で起動 API を
 //! 呼ぶのは `plugin_backend::open_backend_runtime`（W4・#4684。設計は #1869、承認は #2232）。macOS 等は起動直前に dev / ino を照合する（#1866。実装済み）。
-//! plugin の発見・登録（TASK-109）はこのゲート配下に置く予定だが未実装で、現時点では軽量化の効果はほぼない。
+//! plugin の発見・登録（TASK-109）はゲートの外の `plugin_discovery` にあり、ゲート配下は起動と往復の部品だけで、現時点では軽量化の効果はほぼない。
 //! CI への組み込みとサイズ記録は TASK-111.2（#263）で導入済み（`make plugin-feature-size`・docs/design/plugin-feature-size-record.md）。
 //! `make plugin-feature-size` は CLI の実行ファイルの既定 / 除外を比べる（cli の `plugin` feature・supervisor の
 //! `default-features = false` で feature 伝播を設計済み。#3204）。ゲート配下に実装が入る TASK-109・TASK-110 の後に再計測する。

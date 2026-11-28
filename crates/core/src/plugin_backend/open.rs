@@ -64,7 +64,8 @@ pub struct BackendOpenOptions<'a> {
     pub warnings: &'a mut dyn Write,
     /// 信頼性検証の拒否を 1 件ずつ記録する先（SEC-4。本番は `FileAuditSink`）。
     pub sink: &'a dyn AuditSink,
-    /// peer 認証の拒否の受け手（PLUG-12。都度起動は往復ごとの受付で使う。sink への配線は W5）。
+    /// peer 認証の拒否の受け手（PLUG-12。都度起動は往復ごとの受付で使う）。セッションへ移り取り出す口は
+    /// 無いため、W5 で sink へ書く observer が入るまでは、呼び出し側が自前の出口を持つ observer を渡す。
     pub peer_audit: Box<dyn PeerAuthObserver>,
     /// 入口・一覧の読み込み・往復の成功 / 失敗と所要時間の記録先（REPAIR-4）。
     pub recorder: Arc<OpRecorder>,
@@ -83,7 +84,7 @@ pub enum BackendOpenErrorKind {
     AllowlistUnavailable,
     /// 所有者・モード・祖先・ハッシュの検証で拒否した。
     Untrusted,
-    /// ホストが信頼性を判定できない（ACL を判定できない FS など）。
+    /// ホストが信頼性検証を行わない（`PluginTrustErrorKind::Unsupported`。対応外のアーキテクチャ）。
     TrustNotPerformed,
     /// 起動対象・起動仕様・runtime directory・セッションの準備に失敗した。
     LaunchFailed,
@@ -221,8 +222,14 @@ fn open_unrecorded(
         .registry_without_path()
         .map_err(|_| K::DiscoveryFailed)?;
     let candidate = registry.get(kind.plugin_name()).ok_or(K::NotInstalled)?;
-    let lists =
-        ScopedAllowlists::load_default(&options.recorder).map_err(|_| K::AllowlistUnavailable)?;
+    // 一覧の検証も plugin と同じ判定のため、対応外のホストではここで `Unimplemented` になる。
+    let lists = ScopedAllowlists::load_default(&options.recorder).map_err(|e| {
+        if e.code() == ErrorCode::Unimplemented {
+            K::TrustNotPerformed
+        } else {
+            K::AllowlistUnavailable
+        }
+    })?;
     // 拒否は `sink` へ記録済み。記録の成否（`delivery`）は戻り値を変えない。
     let verified =
         lists
@@ -263,6 +270,42 @@ mod tests {
             .map(|k| k.op_name())
             .collect();
         assert_eq!(BACKEND_OPEN_OP_NAMES.get(1..), Some(names.as_slice()));
+        for n in BACKEND_OPEN_OP_NAMES {
+            assert!(OpName::new(*n).is_ok(), "{n}");
+        }
         assert_eq!(BackendKind::Macos.plugin_name(), "macos");
+    }
+
+    /// PLUG-1・#4684: Windows とその他のホストは発見もせず `UnsupportedHost` を返し、内訳が残る（4.9）。
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn plug1_4684_unsupported_host_does_not_discover() {
+        struct NoSink;
+        impl AuditSink for NoSink {
+            fn record(
+                &self,
+                _: &crate::audit_log::AuditRecord,
+            ) -> Result<(), crate::traits::TraitError> {
+                Ok(())
+            }
+        }
+        let recorder = Arc::new(OpRecorder::new());
+        let mut warnings = Vec::new();
+        let err = open_backend_runtime(
+            BackendKind::Macos,
+            BackendOpenOptions {
+                discovery: DiscoveryOptions::new(),
+                warnings: &mut warnings,
+                sink: &NoSink,
+                peer_audit: Box::new(fandhe_container_plugin::JsonLinesPeerAuthObserver::new()),
+                recorder: Arc::clone(&recorder),
+            },
+        )
+        .err()
+        .map(|e| e.kind());
+        assert_eq!(err, Some(BackendOpenErrorKind::UnsupportedHost));
+        assert!(warnings.is_empty());
+        let name = OpName::new("plugin_backend_open_unsupported_host").expect("name");
+        assert_eq!(recorder.snapshot_op(&name).map(|s| s.failure()), Some(1));
     }
 }

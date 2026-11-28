@@ -23,7 +23,7 @@ use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::plugin::JsonLinesPeerAuthObserver;
 use fandhe_container_core::plugin_backend::{
-    BackendKind, BackendOpenOptions, open_backend_runtime,
+    BACKEND_OPEN_OP_NAMES, BackendKind, BackendOpenOptions, open_backend_runtime,
 };
 use fandhe_container_core::plugin_discovery::{DiscoveryOptions, PathSearchPolicy};
 use fandhe_container_core::plugin_trust::verify_plugin_dir;
@@ -94,6 +94,14 @@ fn plug11_4684_open_child() {
         stats.success(),
         stats.failure()
     );
+    // 失敗の内訳（所要時間 0 の失敗 1 件）は 1 種別だけに残る。
+    for n in BACKEND_OPEN_OP_NAMES.iter().skip(1) {
+        if let Some(s) = recorder.snapshot_op(&OpName::new(*n).expect("name"))
+            && s.failure() > 0
+        {
+            println!("RESULT breakdown {n} {}", s.failure());
+        }
+    }
 }
 
 /// 利用者の探索先（`<root>/xdg/fandhe-container/plugins`）・`PATH` 用の `<root>/bin`・runtime directory の
@@ -218,6 +226,7 @@ fn plug11_4684_path_only_candidate_is_never_launched() {
             "audit 0".to_owned(),
             "path-warning true".to_owned(),
             "open success=0 failure=1".to_owned(),
+            "breakdown plugin_backend_open_not_installed 1".to_owned(),
         ]
     );
 }
@@ -238,11 +247,51 @@ fn plug11_4684_untrusted_user_candidate_is_rejected_without_fallback() {
             "audit 1".to_owned(),
             "path-warning true".to_owned(),
             "open success=0 failure=1".to_owned(),
+            "breakdown plugin_backend_open_untrusted 1".to_owned(),
+        ]
+    );
+}
+
+/// PLUG-11・#4684: 不正な一覧は空の一覧として進まず `AllowlistUnavailable` で止まる（fail-closed）。
+#[test]
+fn plug11_4684_invalid_allowlist_stops_open() {
+    let f = Fixture::new("badlist");
+    f.plugin(&f.user_dir(), b"payload-user");
+    f.write_list(&["not-a-sha256"]);
+    assert_eq!(
+        f.run(),
+        vec![
+            "err AllowlistUnavailable FailedPrecondition".to_owned(),
+            "message-leaks false".to_owned(),
+            "audit 0".to_owned(),
+            "path-warning false".to_owned(),
+            "open success=0 failure=1".to_owned(),
+            "breakdown plugin_backend_open_allowlist_unavailable 1".to_owned(),
+        ]
+    );
+}
+
+/// PLUG-11・#4684: 許可済みでも `#!` スクリプトは起動対象にせず `LaunchFailed`（パス起動へ縮退しない）。
+#[test]
+fn plug11_4684_trusted_script_is_not_launched() {
+    let f = Fixture::new("script");
+    let h = f.plugin(&f.user_dir(), b"#!/bin/sh\necho user\n");
+    f.write_list(&[&h]);
+    assert_eq!(
+        f.run(),
+        vec![
+            "err LaunchFailed Unavailable".to_owned(),
+            "message-leaks false".to_owned(),
+            "audit 0".to_owned(),
+            "path-warning false".to_owned(),
+            "open success=0 failure=1".to_owned(),
+            "breakdown plugin_backend_open_launch_failed 1".to_owned(),
         ]
     );
 }
 
 /// PLUG-1・PLUG-11・REPAIR-4・#4684: 許可済みの候補は proxy まで開け、記録器に成功 1 件が残る。
+/// 実 plugin との往復は W8 で見る（ここの payload は実行できない）。
 #[test]
 fn plug1_4684_trusted_user_candidate_opens_runtime() {
     let f = Fixture::new("ok");

@@ -1,4 +1,4 @@
-//! `FileAuditSink` の主経路・失敗通知の子プロセス隔離の結合試験（REPAIR-5・SEC-4・TASK-163 追補・#1594）。Linux 専用。
+//! `FileAuditSink` の主経路・失敗通知の子プロセス隔離の結合試験（REPAIR-5・SEC-4・TASK-163 追補・#1594）。Linux・macOS（#4689）。
 //!
 //! 主経路のファイル I/O（`write_all`・`sync_data`）と失敗通知（stderr への出力）は期限を付けられないため、
 //! `FileAuditSink` は fork した使い捨ての子プロセスで実行し、親は期限まで待って SIGKILL する。本試験は
@@ -62,6 +62,13 @@ mod scratch_root;
     any(target_os = "linux", target_os = "macos"),
     feature = "exec-test-support"
 ))]
+#[path = "support/reap.rs"]
+mod reap;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "exec-test-support"
+))]
 mod imp {
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -73,8 +80,7 @@ mod imp {
         AuditSyscallArch, AuditSyscallNr, AuditTimestamp, AuditWriteError, AuditWriteErrorKind,
         FileAuditSink,
     };
-    // 制御チャネルの中継（`control_relay`）は Linux 専用。
-    #[cfg(target_os = "linux")]
+    // 制御チャネルの中継（`control_relay`）は Linux と macOS（#4689）。
     use fandhe_container_core::audit_log::{
         AuditPath, AuditSignal, ControlAuditRelay, ControlPeerRejection,
     };
@@ -354,12 +360,14 @@ mod imp {
         {
             fork_again_is_reported_as_isolation_fork_again();
             control_relay_reports_fork_again_of_the_helper();
-            control_relay_persists_from_a_multi_threaded_process();
-            control_relay_keeps_exit_signal_records_from_many_threads();
             control_relay_persists_exec_target_from_a_multi_threaded_process();
-            control_relay_exit_signal_times_out_then_is_unavailable();
             control_relay_stop_signal_disposition_of_the_helper();
         }
+        // 中継は macOS でも同じ場面を回す（親が何本のスレッドを持っていても中継の子が書ける。#4689）。
+        control_relay_persists_from_a_multi_threaded_process();
+        control_relay_keeps_exit_signal_records_from_many_threads();
+        control_relay_exit_signal_times_out_then_is_unavailable();
+        control_relay_stop_signals_reach_only_the_plain_helper();
         // macOS の主経路は fork 後に子が SIGKILL で止まっても、子が残らないこと（受け入れ条件 2。#2429）。
         #[cfg(target_os = "macos")]
         stuck_primary_leaves_no_child_process();
@@ -369,6 +377,8 @@ mod imp {
         sigchld_ignored_keeps_results_and_records_once();
         #[cfg(target_os = "macos")]
         sigchld_ignored_skips_the_primary_on_macos();
+        #[cfg(target_os = "macos")]
+        control_relay_is_refused_while_sigchld_is_ignored_on_macos();
         assert!(FileAuditSink::set_child_signal_ignored_for_test(false));
         drop(scratch);
         println!("audit_sink_isolation: ok");
@@ -720,7 +730,6 @@ mod imp {
     /// 呼び出し（制御チャネルのサーバスレッド相当）の記録を主経路へ永続化する。複数スレッドでは主経路が試行されない
     /// （直接の `FileAuditSink` は `isolation_unavailable`）ことと対にして、中継の効果を具体値で確かめる。
     /// スレッドを作った後の `spawn` は `FailedPrecondition` で拒否される。
-    #[cfg(target_os = "linux")]
     fn control_relay_persists_from_a_multi_threaded_process() {
         let marker = tmp_marker("relay");
         let primary: Primary = Arc::new(|path, _| {
@@ -830,7 +839,6 @@ mod imp {
         let _ = std::fs::remove_file(&marker);
     }
 
-    #[cfg(target_os = "linux")]
     fn exit_signal_record(target: i32) -> AuditRecord {
         AuditRecord::new(
             AuditTimestamp::from_unix_duration(Duration::new(1_700_000_000, 5)),
@@ -844,7 +852,6 @@ mod imp {
 
     /// SEC-4・ESC-06・REPAIR-5・#2236: 複数スレッドから並行に `exit_signal` を記録しても、主経路にちょうど全件が欠落・
     /// 重複なく残り、スレッドごとの送信順が保たれる（スレッド間の全体順は非決定的なので照合しない）。
-    #[cfg(target_os = "linux")]
     fn control_relay_keeps_exit_signal_records_from_many_threads() {
         const THREADS: i32 = 4;
         const PER_THREAD: i32 = 8;
@@ -894,7 +901,6 @@ mod imp {
 
     /// REPAIR-5・SEC-4・#2236: 主経路が止まった helper への `exit_signal` は、期限 + 許容差以内に `Timeout` で戻り、
     /// 以後の記録は `Unavailable`（ずれた応答を取り違えない）。スレッドも子も残らない。
-    #[cfg(target_os = "linux")]
     fn control_relay_exit_signal_times_out_then_is_unavailable() {
         // helper を SIGKILL すると主経路を実行している孫は孤児になる。止まったままだと `cargo test` の標準出力の
         // パイプを握り続けるため、親（helper）が消えたら自分で終了する。
@@ -924,6 +930,72 @@ mod imp {
         );
         drop(relay);
         wait_single_threaded();
+    }
+
+    /// SEC-4・REPAIR-5・#3300・#4689: SIGTERM・SIGINT を送ると、`spawn_ignoring_stop_signals` の helper は生き残って
+    /// 次の記録を主経路へ書き、従来の `spawn` の helper は終わって次の記録が失敗する（`/proc` の無い macOS でも見られる
+    /// 形）。`kill` が戻った時点でシグナルは生成済みで、無視でなければ helper が次の枠を読んで応える前に届く。終わった
+    /// helper は確認で回収済みの印が立ち、以後その pid へ kill しない（点検の 2-b）。
+    fn control_relay_stop_signals_reach_only_the_plain_helper() {
+        let healthy = |marker: &Path| {
+            let primary: Primary = Arc::new(|path, _| {
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|_| unreachable_err())?;
+                f.write_all(b"r\n").map_err(|_| unreachable_err())
+            });
+            sink(primary, false, Notify::Discard, marker.to_path_buf()).0
+        };
+        let send = |pid: u32, sig: &str| {
+            let mut cmd = std::process::Command::new("kill");
+            cmd.args([sig, &pid.to_string()]);
+            let st = crate::reap::run_within(&mut cmd, crate::reap::reap_within()).unwrap();
+            assert!(st.success(), "kill {sig} {pid}: {st}");
+        };
+        let rec = AuditRecord::new(
+            AuditTimestamp::from_unix_duration(Duration::new(1_700_000_000, 5)),
+            AuditPid::new(4242).unwrap(),
+            ControlPeerRejection::PeerUidMismatch.audit_event(),
+        );
+        let ign_marker = tmp_marker("sig-ign");
+        let ignoring =
+            ControlAuditRelay::spawn_ignoring_stop_signals(healthy(&ign_marker)).unwrap();
+        // 1 回目の往復で helper が無視の設定を済ませたことを確かめてから送る。
+        ignoring.record(&rec).unwrap();
+        send(ignoring.pid(), "-TERM");
+        send(ignoring.pid(), "-INT");
+        ignoring.record(&rec).unwrap();
+        assert_eq!(std::fs::read_to_string(&ign_marker).unwrap(), "r\nr\n");
+        drop(ignoring);
+        wait_single_threaded();
+        let plain_marker = tmp_marker("sig-plain");
+        let plain = ControlAuditRelay::spawn(healthy(&plain_marker)).unwrap();
+        plain.record(&rec).unwrap();
+        send(plain.pid(), "-TERM");
+        // 応答が無いまま helper が終わるので、往復の期限切れ（`Timeout`）になる。
+        assert_eq!(plain.record(&rec).unwrap_err().code(), ErrorCode::Timeout);
+        assert_eq!(std::fs::read_to_string(&plain_marker).unwrap(), "r\n");
+        drop(plain);
+        wait_single_threaded();
+        let _ = std::fs::remove_file(&ign_marker);
+        let _ = std::fs::remove_file(&plain_marker);
+    }
+
+    /// CORE-1・SEC-4・#4689: macOS は pidfd が無いので、SIGCHLD が無視（自動回収）の間は中継を作らない
+    /// （helper が終わると同時に回収され、pid が再利用されうるため。`FileAuditSink` の主経路と同じ扱い）。
+    #[cfg(target_os = "macos")]
+    fn control_relay_is_refused_while_sigchld_is_ignored_on_macos() {
+        let marker = tmp_marker("relay-sigchld");
+        let e = ControlAuditRelay::spawn(sink_for_late(&marker)).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Unavailable);
+        assert_eq!(
+            threads(),
+            1,
+            "the refused relay must not leave a thread behind"
+        );
+        assert!(!marker.exists());
     }
 
     /// SIGTERM・SIGINT の `SigIgn` のビット（シグナル番号 n はビット n-1）。
@@ -959,7 +1031,6 @@ mod imp {
         wait_single_threaded();
     }
 
-    #[cfg(target_os = "linux")]
     fn sink_for_late(marker: &Path) -> FileAuditSink {
         let primary: Primary = Arc::new(|_, _| Err(unreachable_err()));
         sink(primary, false, Notify::Discard, marker.to_path_buf()).0

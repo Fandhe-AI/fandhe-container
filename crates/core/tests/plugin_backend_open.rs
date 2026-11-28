@@ -21,9 +21,8 @@ use std::time::Duration;
 
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
 use fandhe_container_core::observability::{OpName, OpRecorder};
-use fandhe_container_core::plugin::JsonLinesPeerAuthObserver;
 use fandhe_container_core::plugin_backend::{
-    BACKEND_OPEN_OP_NAMES, BackendKind, BackendOpenOptions, open_backend_runtime,
+    BACKEND_OPEN_OP_NAMES, BackendKind, BackendOpenOptions, PeerAuditTarget, open_backend_runtime,
 };
 use fandhe_container_core::plugin_discovery::{DiscoveryOptions, PathSearchPolicy};
 use fandhe_container_core::plugin_trust::verify_plugin_dir;
@@ -69,7 +68,7 @@ fn plug11_4684_open_child() {
             discovery: DiscoveryOptions::new().with_path_search(PathSearchPolicy::Enabled),
             warnings: &mut warnings,
             sink: &sink,
-            peer_audit: Box::new(JsonLinesPeerAuthObserver::new()),
+            peer_audit: PeerAuditTarget::Unavailable,
             recorder: Arc::clone(&recorder),
         },
     );

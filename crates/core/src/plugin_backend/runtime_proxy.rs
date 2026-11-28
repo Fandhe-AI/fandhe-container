@@ -9,12 +9,12 @@
 use std::sync::Mutex;
 
 use fandhe_container_plugin::{
-    CreateBody, DeleteBody, Frame, IdBody, KillBody, PeerAuthObserver, PluginCallOutcome,
-    PluginError, PluginErrorCode, PluginSession, RuntimeAnnotations, RuntimeBundle, RuntimeId,
+    CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginCallOutcome, PluginError,
+    PluginErrorCode, PluginSession, RuntimeAnnotations, RuntimeBundle, RuntimeId,
     RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
 };
 
-use super::{FrameExchange, RuntimeRpcSession, trait_error_from_plugin};
+use super::{AuditPeerAuthObserver, FrameExchange, RuntimeRpcSession, trait_error_from_plugin};
 use crate::traits::{
     ContainerId, ContainerInstance, ContainerRuntime, ContainerState, ContainerStatus,
     CreateRequest, DeleteRequest, DeleteResponse, ErrorCode, KillRequest, KillTarget, StartRequest,
@@ -225,14 +225,15 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
 /// `PluginSession` を [`FrameExchange`] として包む（#4664）。値の drop で常駐の子を kill・回収する。
 ///
 /// 往復ごとの記録（モード・成否・エラーコード・所要時間）は `PluginSession::call` が JSON Lines で
-/// stderr へ 1 行出す（REPAIR-4）。peer 認証の拒否は `audit` へ渡る（PLUG-12・SEC-4）。
+/// stderr へ 1 行出す（REPAIR-4）。peer 認証の拒否は受付の中では `audit` の箱に積むだけで、往復が戻った後に
+/// `flush` で記録先へ送る（PLUG-12・SEC-4・#4689。待たない・上限つき・戻った後に書く）。
 ///
 /// 暫定: stderr の JSON Lines は仮の出口で、`OpRecorder` へ渡す形（設計 4.7）は W6 で入れる。
 /// Linux の常駐の子はセッションを開いたスレッドの終了で SIGKILL される（`PluginSession::start` の
 /// スレッド寿命の契約。#1514・PLUG-7）。呼び出し側はそのスレッドを往復の間生かしておく。
 pub struct SessionExchange {
     session: PluginSession,
-    audit: Box<dyn PeerAuthObserver>,
+    audit: AuditPeerAuthObserver,
 }
 
 impl std::fmt::Debug for SessionExchange {
@@ -245,7 +246,7 @@ impl std::fmt::Debug for SessionExchange {
 
 impl SessionExchange {
     /// 開始済みのセッションと監査の受け手を包む。
-    pub fn new(session: PluginSession, audit: Box<dyn PeerAuthObserver>) -> Self {
+    pub fn new(session: PluginSession, audit: AuditPeerAuthObserver) -> Self {
         Self { session, audit }
     }
 }
@@ -273,8 +274,10 @@ fn frame_violation_as_data_loss(error: PluginError) -> PluginError {
 
 impl FrameExchange for SessionExchange {
     fn exchange(&mut self, request: &Frame) -> Result<Frame, PluginError> {
-        self.session
-            .call(request, &mut *self.audit)
+        let result = self.session.call(request, &mut self.audit);
+        // 記録の成否は往復の結果を変えない（届かなかった分は flush が数えて固定の 1 行を出す）。
+        let _ = self.audit.flush();
+        result
             .map(PluginCallOutcome::into_response)
             .map_err(frame_violation_as_data_loss)
     }

@@ -345,8 +345,8 @@ impl PluginStderr {
         self.complete
     }
 
-    /// 読み取りスレッドの停止を確認できたか（終端到達、または打ち切り指示への応答）。
-    /// false はスレッドが [`PLUGIN_STDERR_STOP_TIMEOUT`] 内に停止を返さなかったことを表し、
+    /// 読み取りスレッドの停止を確認できたか（終端到達、または打ち切り指示への応答の後、スレッドの終了まで。
+    /// #4689）。false はスレッドが [`PLUGIN_STDERR_STOP_TIMEOUT`] 内に停止を返さなかったことを表し、
     /// 呼び出し側は資源の残留として扱う（REPAIR-4 の観測記録にも出す）。
     pub fn reader_stopped(&self) -> bool {
         self.reader_stopped
@@ -358,7 +358,8 @@ impl PluginStderr {
 /// 読み取りは接続待ちの前から別スレッドで行う。親（呼び出しスレッド）は接続待ち・往復・回収の
 /// 間に読まないため、子がバッファを超えて書いても子は詰まらず、親も読み取りでブロックしない。
 /// 結果の受け取り（[`Self::finish`]）は期限つきで、期限内に終端へ達しなければ読み取りを打ち切って
-/// スレッドを停止させる（スレッドを残さない）。`join` は行わず、停止の確認も期限つきで行う。
+/// スレッドを停止させる（スレッドを残さない）。停止の確認は期限つきで、スレッドの終了
+/// （`is_finished`）を確かめられたときだけ `join` する（#4689）。
 /// 常駐モード（`resident`。TASK-110.2）はセッション全期間で 1 本の収集器を保持する。
 struct StderrCapture {
     state: Arc<Mutex<PluginStderr>>,
@@ -370,6 +371,8 @@ struct StderrCapture {
     /// 停止用 pipe の起床でも [`PLUGIN_STDERR_STOP_TIMEOUT`] 内に止まらなかったときだけ実行する最後の
     /// 手段（ソケットの shutdown。以後、孫の書き込みは `EPIPE` になる。#3003）。
     last_resort: Option<Box<dyn FnOnce() + Send>>,
+    /// 読み取りスレッド。`done` の通知はスレッドの終わり際に届くため、停止の確認は join まで行う（#4689）。
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl StderrCapture {
@@ -402,12 +405,15 @@ impl StderrCapture {
         let (tx, done) = mpsc::channel();
         let shared = Arc::clone(&state);
         let stop = Arc::clone(&stop_requested);
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("plugin-stderr".to_string())
             .spawn(move || {
-                drain_stderr(source, &shared, &stop);
+                let mut source = source;
+                drain_stderr(&mut source, &shared, &stop);
                 // 受け手が先に去っていても構わない。
                 let _ = tx.send(());
+                // `source`（ソケット・停止用 pipe）は通知の後、スレッドの関数の終わりで閉じる。`finish` が
+                // 停止を返すのはそれも済んだ後になる（#4689）。
             })?;
         Ok(Self {
             state,
@@ -415,6 +421,7 @@ impl StderrCapture {
             stop_requested,
             wake: Some(wake),
             last_resort: None,
+            thread: Some(thread),
         })
     }
 
@@ -472,6 +479,14 @@ impl StderrCapture {
     /// 読み取り完了を `limit` まで待ち、その時点までの収集結果を返す。期限内に終端へ達しなければ
     /// 読み取りを打ち切り、スレッドの停止を [`PLUGIN_STDERR_STOP_TIMEOUT`] まで確認して
     /// `is_complete() == false` の途中結果を返す。
+    ///
+    /// 完了の通知の後も、スレッドの関数の復帰（`is_finished`）を [`PLUGIN_STDERR_STOP_TIMEOUT`] まで
+    /// 確かめ、復帰していれば終わり際（thread_local の破棄）を join で待つ（読み取りスレッドは止まる
+    /// 破棄を持たないため、join はすぐ戻る）。復帰を確かめられなければ `reader_stopped() == false` で
+    /// 返す（スレッドは切り離す。単一スレッドを前提にする呼び出し側〔core の監査の記録先〕へ、残って
+    /// いることを伝えるため。#4689）。true は join 済みまでを表し、Linux の `/proc/self/status` の
+    /// `Threads:` の減算は遅れうる（`docs/design/measurements/sec4-2480-thread-count-lag.md`）。
+    /// スレッド数で確かめる呼び出し側はその遅れを待つ。
     fn finish(mut self, limit: Duration) -> PluginStderr {
         // 送信側の消滅（Disconnected）はスレッドが終了したことを意味するため、停止済みとして扱う。
         let timed_out =
@@ -482,6 +497,19 @@ impl StderrCapture {
             stopped = !timed_out(self.done.recv_timeout(PLUGIN_STDERR_STOP_TIMEOUT));
             if !stopped && let Some(last_resort) = self.last_resort.take() {
                 last_resort();
+            }
+        }
+        if stopped && let Some(thread) = self.thread.take() {
+            let deadline = Instant::now() + PLUGIN_STDERR_STOP_TIMEOUT;
+            let mut interval = Duration::from_millis(1);
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(interval);
+                interval = (interval * 2).min(POLL_MAX);
+            }
+            stopped = thread.is_finished();
+            if stopped {
+                // panic で終わったスレッドも終了済み（Disconnected と同じ扱い）。
+                let _ = thread.join();
             }
         }
         let mut result = lock_stderr(&self.state).clone();
@@ -1508,7 +1536,7 @@ fn call_once_inner(
     };
     let result = exchange_and_reap(&mut guard, listener, request, deadline, audit);
     // 子の回収後に収集結果を受け取る。子が終了していれば書き込み端は閉じており即座に完了する。
-    // 戻る時点で読み取りスレッドは停止している（停止を確認できなければ結果に記録する）。
+    // 戻る時点で読み取りスレッドは終了している（終了を確認できなければ結果に記録する。#4689）。
     let stderr = capture.finish(PLUGIN_STDERR_DRAIN_TIMEOUT);
     (result, stderr)
 }
@@ -3014,6 +3042,100 @@ mod tests {
         assert_eq!(
             e.message(),
             "plugin process could not be reaped after a failed exchange"
+        );
+    }
+
+    /// 破棄に [`LINGER_AT_EXIT`] だけかかり、終えたら `ended` を立てる値（試験が残る時間を作るため。
+    /// 判定には使わない）。
+    struct LingerAtExit(Arc<AtomicBool>);
+
+    /// 終わり際に残る長さ。通知から `finish` が戻るまでより十分長くとる（thread_local の破棄は
+    /// `is_finished` の後に起き、`join` が待つ）。
+    const LINGER_AT_EXIT: Duration = Duration::from_millis(500);
+
+    impl Drop for LingerAtExit {
+        fn drop(&mut self) {
+            let (_keep, rx) = mpsc::channel::<()>();
+            let _ = rx.recv_timeout(LINGER_AT_EXIT);
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    thread_local! {
+        static AT_EXIT: std::cell::RefCell<Option<LingerAtExit>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// 最初の `read` で読み取りスレッドの thread_local に [`LingerAtExit`] を置き、終端を返す入力。
+    struct EndsLate(Option<Arc<AtomicBool>>);
+
+    impl Read for EndsLate {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if let Some(ended) = self.0.take() {
+                AT_EXIT.with(|l| *l.borrow_mut() = Some(LingerAtExit(ended)));
+            }
+            Ok(0)
+        }
+    }
+
+    /// PLUG-7・SEC-4・REPAIR-5・#4689: 完了の通知はスレッドの終わり際より先に届く。`finish` が
+    /// `reader_stopped() == true` を返すのは、終わり際（thread_local の破棄）まで済んだ後に限る。
+    #[test]
+    fn plug7_4689_reader_stopped_only_after_the_thread_ends() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let capture =
+            StderrCapture::start(EndsLate(Some(Arc::clone(&ended))), Box::new(|| {})).unwrap();
+        let got = capture.finish(Duration::from_secs(5));
+        assert!(got.is_complete());
+        assert!(got.reader_stopped());
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "reported stopped before the thread ended"
+        );
+    }
+
+    /// 即座に終端を返し、破棄は `release` が届くまで（上限 30 秒）止まる入力。破棄を終えたら `ended` を立てる。
+    struct HeldOnDrop {
+        release: mpsc::Receiver<()>,
+        ended: Arc<AtomicBool>,
+    }
+
+    impl Read for HeldOnDrop {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Drop for HeldOnDrop {
+        fn drop(&mut self) {
+            // 上限は試験が先に失敗したときの後始末（判定には使わない）。
+            let _ = self.release.recv_timeout(Duration::from_secs(30));
+            self.ended.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// PLUG-7・SEC-4・REPAIR-5・#4689: 完了の通知の後、スレッドの関数が
+    /// [`PLUGIN_STDERR_STOP_TIMEOUT`] を過ぎても戻らなければ、`finish` は `reader_stopped() == false` で
+    /// 戻る（終わったと返さない）。スレッドは試験が `release` を送るまで残る。
+    #[test]
+    fn plug7_4689_lingering_reader_is_not_reported_stopped() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let (release_tx, release) = mpsc::channel();
+        let source = HeldOnDrop {
+            release,
+            ended: Arc::clone(&ended),
+        };
+        let capture = StderrCapture::start(source, Box::new(|| {})).unwrap();
+        let got = capture.finish(Duration::from_secs(5));
+        let still_running = !ended.load(Ordering::SeqCst);
+        let _ = release_tx.send(());
+        assert!(got.is_complete());
+        assert!(
+            still_running,
+            "the reader thread ended before finish returned"
+        );
+        assert!(
+            !got.reader_stopped(),
+            "reported stopped while the reader thread was still running"
         );
     }
 

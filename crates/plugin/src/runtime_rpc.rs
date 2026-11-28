@@ -20,7 +20,7 @@
 //! - 値の範囲は newtype（[`RuntimeId`]・[`RuntimeBundle`]・[`RuntimeAnnotations`]・[`RuntimeSignal`]・
 //!   [`StopGraceMillis`]）が復号時に検証し、壊れた値を表現させない。上限は core の型
 //!   （`ContainerId`・`Annotations`・`Signal`・`StopRequest` の猶予）と同じ値を写す（core はこの crate から
-//!   参照できない向きのため値で揃える。ずれたら W2 の写像で `InvalidArgument` になる）
+//!   参照できない向きのため値で揃える。ずれたら core の proxy の変換で `InvalidArgument` になる。#4664）
 //! - [`RuntimeRequest`]・[`RuntimeResponse`] 経由で復号した本体の struct は JSON オブジェクトだけを受ける
 //!   （serde の derive は配列形も受けるため `map_only` を通す。本体の struct を直接復号しない）
 //! - `Option` の欄も省略を許さず、値か `null` を必須にする（`instance` が欄ごと落ちた応答を黙って受けない。契約 16）
@@ -29,11 +29,12 @@
 //! # 範囲外（REPAIR-3）
 //!
 //! - 状態と `pid`・`exit_code` の組み合わせ（created・running だけが pid を持つ等）の検査と、core の型との
-//!   相互変換・エラーコードの写像は W2・W3（#4663 以降）の core 側で行う
+//!   相互変換・エラーコードの写像は core の `plugin_backend` が行う（#4663・#4664）
 //! - `StartRequest` の CRI 専用の欄（stdin・log_path・pod_shm・pid_target）は運ばない（CRI は Linux 専用で
 //!   plugin 境界を通らない。CRI-5）
 //! - `StatusBody` は core の `ContainerStatus` の `termination`・`exited_at` を運ばない（設計 4.3 どおり。足すなら版 3）
-//! - stop の猶予は 24 時間まで受けるが、1 往復の期限（設計 4.5・既定 10 秒）との関係とミリ秒未満の扱いは W2 で決める
+//! - stop の猶予は 24 時間まで受ける。core の proxy はミリ秒未満を切り上げて送る（#4664）。1 往復の期限
+//!   （設計 4.5・既定 10 秒）との関係は扱っていない（猶予が期限を超える stop は `Timeout` になりうる）
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -315,8 +316,8 @@ pub struct CreateBody {
     pub bundle: RuntimeBundle,
     /// label と作成世代。空でも欄は必須。
     pub annotations: RuntimeAnnotations,
-    /// インスタンス識別子（state.json の revision。契約 16）。core が記録した値をそのまま運び、plugin は
-    /// 等値の比較にだけ使う。落とすと shim の exec 登録簿の保護が効かなくなる。
+    /// インスタンス識別子（state.json の revision。契約 16）。plugin は等値の比較にだけ使う。段階 1 の
+    /// core の proxy は `null` を送り、plugin が割り当てた値を status の応答で受けて落とさず返す（#4664）。
     #[serde(deserialize_with = "Option::deserialize")]
     pub instance: Option<u64>,
 }
@@ -401,7 +402,8 @@ pub struct StatusBody {
     /// 終了コード（stopped のとき）。
     #[serde(deserialize_with = "Option::deserialize")]
     pub exit_code: Option<i32>,
-    /// インスタンス識別子（[`CreateBody::instance`] と同じ値を返す。契約 16）。
+    /// インスタンス識別子（契約 16）。[`CreateBody::instance`] に値があればそれを、`null` なら plugin が
+    /// 割り当てた値を返す。
     #[serde(deserialize_with = "Option::deserialize")]
     pub instance: Option<u64>,
 }

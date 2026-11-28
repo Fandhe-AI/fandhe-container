@@ -28,8 +28,10 @@ pub use crate::oci_runtime::PodShmSource;
 ///    決定は proxy 実装（G8・TASK-107/114）の責務であり、本トレイトは契約のみを定める。
 /// 3. `Send + Sync` を要求する。呼び出し側は `Arc<dyn ContainerRuntime>` として複数スレッド
 ///    から共有できることを前提にしてよい。
-/// 4. 本 crate（core）にはこのトレイトの実装を置かない。実装は plugin 側にある
-///    （PLUG-1・#1869 の設計・TASK-114）。「実装済みを装わない」という REPAIR-3 の方針に基づく。
+/// 4. 本 crate（core）にはこのトレイトのバックエンドの実装を置かない。実装は plugin 側にある
+///    （PLUG-1・#1869 の設計・TASK-114）。plugin 境界へ転送する proxy
+///    （`plugin_backend::PluginContainerRuntime`。`plugin` feature・#4664）だけは core に置く。
+///    「実装済みを装わない」という REPAIR-3 の方針に基づく。
 ///    既定メソッド（`wait_exit`）は状態照会だけを使う期限つきの代替で、実装の代わりではない。
 /// 5. plugin の信頼境界（UDS の所有者・権限検証、別 UID からの接続切断等。PLUG-11・PLUG-12）
 ///    はこのトレイトの外側、境界機構（`fandhe-container-plugin`）の責務であり、
@@ -296,8 +298,7 @@ impl CreateRequest {
     /// `state.json` へ記録する label(`--label`。検証済みの [`Annotations`]。SUP-12・CLI-1・#2713)。既定は空。
     ///
     /// core の `create` が [`CreateStateRequest::with_annotations`](super::state_store::CreateStateRequest::with_annotations)
-    /// へそのまま渡す。plugin 境界のワイヤー(`CreateRequest` の符号化)は label を運ばないため、plugin 経由の
-    /// backend では無視される(REPAIR-3。Linux の CLI は core を直接呼ぶので影響しない)。
+    /// へそのまま渡す。plugin 経由の backend へは proxy が create の `annotations` として運ぶ(#4664)。
     #[must_use]
     pub fn with_annotations(mut self, annotations: Annotations) -> Self {
         self.annotations = annotations;

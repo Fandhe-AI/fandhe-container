@@ -56,7 +56,8 @@
 //!   手で削除する。手順は `docs/setup/plugin-socket-recovery.md`。#1859）、bind ロックを取得でき管理下の
 //!   自 UID 所有 stale socket のみ削除して再 bind する（詳細は `uds_security` モジュール doc）
 //! - gRPC（TASK-108）
-//! - 要求 ID と応答 ID の対応づけ・要求→応答の 1 往復ヘルパー（core 側 proxy。#1869 の設計）
+//! - 要求 ID と応答 ID の対応づけ・要求→応答の 1 往復ヘルパー（本 crate では持たない。core の
+//!   `plugin_backend::RuntimeRpcSession` が受け持つ。#4663・#4664）
 //! - ACK 専用のワイヤー種別（`ControlMessage` のワイヤー形変更を伴うため行わない。本 crate での
 //!   「ACK / RPC 応答待ち」は [`UdsStream::read_frame`] を指す）
 //!

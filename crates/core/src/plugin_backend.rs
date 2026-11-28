@@ -2,22 +2,28 @@
 //! （`plugin` feature 配下。PLUG-1・PLUG-12・REPAIR-5・ERR-1・SEC-1・#4663）。
 //!
 //! 設計は docs/design/plugin-backend-wiring.md 4.3「ID の検証」「エラーの写像」（#1869。2026-11-13 に
-//! #2232 でオーナー承認）。本モジュールは次の 2 つだけを持つ。
+//! #2232 でオーナー承認）。本モジュールは次を持つ。
 //!
 //! - [`RuntimeRpcSession`]: [`MessageId`] をセッションごとに 1 から採番し、応答（untrusted）の id と
 //!   エンベロープの種別を検証する。違反したらセッションを閉じて（下位の往復の値を drop して子を
 //!   kill・回収させる）`DataLoss` を返し、以後は再利用しない（fail-closed）
 //! - [`trait_error_from_plugin`]: `PluginErrorCode` → core の [`ErrorCode`] の対応表。plugin が返した
 //!   `message` は使わず固定文言にする
+//! - [`PluginContainerRuntime`]: `ContainerRuntime` の proxy。core の要求型と DTO を相互に変換し、
+//!   `Mutex` で 1 往復ずつ直列にし、応答の種別・id・状態と pid / exit_code の組を検査する（#4664）
+//! - [`SessionExchange`]: `PluginSession` を [`FrameExchange`] として包む（#4664）
 //!
 //! 呼び出しごとの成功 / 失敗と所要時間は注入された [`OpRecorder`] へ記録する（REPAIR-4。操作名は
 //! [`RUNTIME_RPC_OP_NAMES`]）。
 //!
 //! # 未実装（REPAIR-3）
 //!
-//! `ContainerRuntime` の proxy（core の要求型と DTO の相互変換・`Mutex` での直列化・応答の種別と
-//! 状態の組み合わせの検査）と、`PluginSession` を [`FrameExchange`] として包む部分は W3（#4664）。
-//! 発見 → 検証 → 起動の入口は W4。
+//! 発見 → 検証 → 起動の入口は W4（#4684）。proxy の start は段階 1 のため往復せず `FailedPrecondition`
+//! を返す（[`PluginContainerRuntime`] を参照）。
+
+mod runtime_proxy;
+
+pub use runtime_proxy::{PluginContainerRuntime, SessionExchange};
 
 use fandhe_container_plugin::{
     ControlMessage, Frame, MessageId, PluginError, PluginErrorCode, RuntimeRequest,
@@ -80,7 +86,7 @@ impl CallFailure {
     }
 }
 
-/// 要求フレームを 1 往復させる下位の経路（本番は W3 で `PluginSession` を包む）。
+/// 要求フレームを 1 往復させる下位の経路（本番は `PluginSession` を包む [`SessionExchange`]）。
 ///
 /// 応答のフレームは解釈せずに返す（検証は [`RuntimeRpcSession`] の責務）。往復は期限つきであること
 /// （REPAIR-5。`PluginSession` は `RpcTimeout` / `OneShotTimeout` を持つ）。値の破棄で子を kill・回収する
@@ -125,7 +131,7 @@ fn closed_error() -> PluginError {
 ///
 /// 下位の経路の code は bind・spawn の失敗（`NotFound`・`AlreadyExists`）やフレーム層の検査
 /// （`Unimplemented`・`InvalidArgument`）を含むため素通ししない。不正なフレームを `DataLoss` として
-/// 区別したい経路は、下位の経路が `DataLoss` を返す（W3 の `PluginSession` の包み）。元の message は
+/// 区別したい経路は、下位の経路が `DataLoss` を返す（[`SessionExchange`]）。元の message は
 /// 返さないので、診断が要るなら下位の経路が返す前に構造化ログへ出す（REPAIR-4）。
 fn exchange_failure(error: &PluginError) -> PluginError {
     match error.code() {
@@ -144,11 +150,21 @@ fn exchange_failure(error: &PluginError) -> PluginError {
     }
 }
 
+fn protocol_violation() -> (CallFailure, PluginError) {
+    (
+        CallFailure::ProtocolViolation,
+        session_error(
+            PluginErrorCode::DataLoss,
+            "plugin backend response violated the protocol",
+        ),
+    )
+}
+
 impl<X: FrameExchange> RuntimeRpcSession<X> {
     /// 下位の経路と記録器を受け取り、最初の要求の id を 1 にしたセッションを作る。
     ///
     /// 閉じたかどうかを返す公開の口は持たない（閉じた後の呼び出しは往復せず `Unavailable` を返し、
-    /// 下位の経路は drop 済み。W3 の proxy が状態を要るなら拡張できる型で足す）。
+    /// 下位の経路は drop 済み）。
     pub fn new(exchange: X, recorder: Arc<OpRecorder>) -> Self {
         Self {
             exchange: Some(exchange),
@@ -169,11 +185,22 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
     /// （[`RUNTIME_RPC_OP_NAMES`] の残り）にも所要時間 0 で 1 件記録する。記録の失敗（種類数の上限など）は
     /// 呼び出しの結果を変えない。
     pub fn call(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, PluginError> {
+        self.call_checked(request, Some)
+    }
+
+    /// [`Self::call`] に応答の本体の検査 `accept` を足したもの（proxy の種別・組み合わせの照合用）。
+    ///
+    /// `accept` が `None` を返したら、復号の失敗と同じく違反としてセッションを閉じ `DataLoss` を返す。
+    fn call_checked<T>(
+        &mut self,
+        request: RuntimeRequest,
+        accept: impl FnOnce(RuntimeResponse) -> Option<T>,
+    ) -> Result<T, PluginError> {
         let recorder = Arc::clone(&self.recorder);
         // 操作名は固定の定数で検証は失敗しない。
         let result = match OpName::new(CALL_OP_NAME) {
-            Ok(name) => recorder.record_op(&name, || self.call_unrecorded(request)),
-            Err(_) => self.call_unrecorded(request),
+            Ok(name) => recorder.record_op(&name, || self.call_unrecorded(request, accept)),
+            Err(_) => self.call_unrecorded(request, accept),
         };
         result.map_err(|(failure, error)| {
             if let Ok(name) = OpName::new(failure.op_name()) {
@@ -184,10 +211,11 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
     }
 
     /// [`Self::call`] の計測なしの本体。失敗は記録の内訳つきで返す。
-    fn call_unrecorded(
+    fn call_unrecorded<T>(
         &mut self,
         request: RuntimeRequest,
-    ) -> Result<RuntimeResponse, (CallFailure, PluginError)> {
+        accept: impl FnOnce(RuntimeResponse) -> Option<T>,
+    ) -> Result<T, (CallFailure, PluginError)> {
         if self.exchange.is_none() {
             return Err((CallFailure::Closed, closed_error()));
         }
@@ -218,7 +246,13 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
             }
         };
         match decode_message::<RuntimeResponse>(&response) {
-            Ok(ControlMessage::Response { id: got, body }) if got == id => Ok(body),
+            Ok(ControlMessage::Response { id: got, body }) if got == id => {
+                if let Some(value) = accept(body) {
+                    return Ok(value);
+                }
+                self.close();
+                Err(protocol_violation())
+            }
             // plugin の message は untrusted のため捨て、code だけを運ぶ。
             Ok(ControlMessage::Error { id: got, error }) if got == id => Err((
                 CallFailure::PluginError,
@@ -227,13 +261,7 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
             // 復号の失敗・id の不一致・Request・未知の種別。
             _ => {
                 self.close();
-                Err((
-                    CallFailure::ProtocolViolation,
-                    session_error(
-                        PluginErrorCode::DataLoss,
-                        "plugin backend response violated the protocol",
-                    ),
-                ))
+                Err(protocol_violation())
             }
         }
     }

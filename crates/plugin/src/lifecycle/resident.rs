@@ -49,7 +49,7 @@
 //!   [`super::PluginLaunchTarget`] の fd を受け取るだけ）。検証から spawn までの差し替え（TOCTOU）は、Linux は
 //!   fd の実体を実行して防ぐ。macOS は実体のパスで起動し、起動・再起動のたびに spawn 直前の `lstat`（dev / ino）で保持 fd と
 //!   照合する（#1866。残余は確認から exec までの窓での同じ UID / root による差し替えで、PLUG-11 の脅威の外）。
-//!   要求 ID と応答 ID の対応づけ（#1869 の設計）。
+//!   要求 ID と応答 ID の対応づけは本 crate では持たない（core の `plugin_backend::RuntimeRpcSession`。#4663）。
 
 use super::{
     ChildGuard, PLUGIN_EXIT_TIMEOUT, PLUGIN_STDERR_DRAIN_TIMEOUT, PluginLaunchSpec, PluginStderr,

@@ -763,7 +763,7 @@ impl Write for StderrLine {
 type LineEmitter = Arc<dyn Fn(Vec<u8>, Option<Instant>) + Send + Sync>;
 
 /// 呼び出しプロセスの現在のスレッド数（Linux は `/proc/self/status`、macOS は `proc_pidinfo`。Windows は数えない）。
-fn current_threads() -> Option<u64> {
+pub(crate) fn current_threads() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         sys::current_thread_count()
@@ -788,6 +788,24 @@ fn wait_thread_released(baseline: Option<u64>, hard: Option<Instant>) {
         deadline = deadline.min(h);
     }
     while current_threads().is_some_and(|n| n > baseline) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// `threads` の数が `baseline` 以下へ戻るのを [`NOTIFY_THREAD_EXIT_WAIT`] まで待ち、戻ったかを返す。
+///
+/// 終了したスレッドがまだ数に残っている間は記録を渡さないと決める側（plugin の stderr 読み取りスレッドの
+/// 後の peer 監査の配送。#4689）が使う。数えられなければ戻ったものとみなさない。
+#[cfg(feature = "plugin")]
+pub(crate) fn threads_settled_to(baseline: u64, threads: fn() -> Option<u64>) -> bool {
+    let deadline = Instant::now() + NOTIFY_THREAD_EXIT_WAIT;
+    loop {
+        if threads().is_some_and(|n| n <= baseline) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
 }

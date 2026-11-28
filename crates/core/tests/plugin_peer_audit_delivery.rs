@@ -13,8 +13,11 @@
 //! 実セッションの場面: 本試験バイナリの複製を検証済みの起動対象にして `PluginSession`（都度起動）を開き、
 //! `SessionExchange::exchange` の 1 往復の受付に別 pid の接続（decoy）を上限ちょうど・+ 1 件ぶつける。
 //! 往復の後に拒否が 1 件ずつ記録先へ書かれること（+ 1 は `PermissionDenied` で、エラーの文言に socket の
-//! パスが出ないこと）を照合する。ここの記録先は記憶域の sink にする（セッションの stderr 読み取りスレッドの
-//! 終わり際は `FileAuditSink` の主経路の前提 `Threads: 1` を満たさないことがあり、配送は上の場面が担う）。
+//! パスが出ないこと）を照合する。ここの記録先は記憶域の sink にする（配送は上の場面が担う）。
+//!
+//! 残るスレッドの場面（#4689）: observer を作った後に別のスレッドが残っている間の flush は、
+//! `FileAuditSink` の主経路（単一スレッド前提）へ進まず記録をためて返し（`held`）、行は増えない。
+//! スレッドが終わった後の flush で、ためた記録が 1 件も欠けずに書かれることを照合する。
 //! 複製は子として `PLUGIN_SOCKET_ENV` つきで起動され、`main` の先頭で plugin・decoy の役に分かれる。
 
 #[cfg(not(all(feature = "plugin", any(target_os = "linux", target_os = "macos"))))]
@@ -32,6 +35,7 @@ fn main() {
         imp::plugin_child(sock.into());
     } else {
         imp::run();
+        imp::run_lingering();
         imp::run_session();
     }
 }
@@ -135,7 +139,8 @@ mod imp {
             PeerAuditFlush {
                 recorded: n,
                 failed: 0,
-                dropped: 0
+                dropped: 0,
+                held: 0
             },
             "n={n}"
         );
@@ -187,7 +192,8 @@ mod imp {
             PeerAuditFlush {
                 recorded: 0,
                 failed: 1,
-                dropped: 0
+                dropped: 0,
+                held: 0
             }
         );
         let stats = recorder
@@ -195,6 +201,49 @@ mod imp {
             .expect("recorded");
         assert_eq!((stats.success(), stats.failure()), (0, 1));
         println!("plugin_peer_audit_delivery: all scenarios passed");
+    }
+
+    /// 別のスレッドが残る間の flush は記録を失わずにため、終わった後の flush で全件を書く（#4689）。
+    pub fn run_lingering() {
+        let state = TempDir::new();
+        let socket = state.0.join("plugin.sock");
+        let sink = FileAuditSink::open_in_state_root(Some(state.0.clone()))
+            .expect("open the production audit sink");
+        let recorder = Arc::new(OpRecorder::new());
+        let mut obs = AuditPeerAuthObserver::new(Arc::new(sink), Arc::clone(&recorder));
+        let n = UDS_ACCEPT_PEER_REJECTION_LIMIT + 1;
+        for _ in 0..n {
+            obs.buffer_rejection(PeerAuthRejectReason::PidMismatch, &socket);
+        }
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let lingering = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        let got = obs.flush();
+        assert_eq!((got.recorded, got.failed), (0, 0), "{got:?}");
+        assert_eq!(got.held, n, "{got:?}");
+        assert_eq!(audit_lines(&state.0).len(), 0);
+        drop(release);
+        lingering.join().expect("join");
+        // join の後の数の減算の遅れ（sec4-2480-thread-count-lag.md）で 1 回目が held になりうるため、
+        // ためたままなら flush をやり直す（1 回の待ちは本番の上限まで。20 回で 1 秒）。
+        let mut got = obs.flush();
+        for _ in 0..20 {
+            if got.held == 0 {
+                break;
+            }
+            got = obs.flush();
+        }
+        assert_eq!((got.recorded, got.failed, got.held), (n, 0, 0), "{got:?}");
+        let lines = audit_lines(&state.0);
+        assert_eq!(lines.len(), n as usize, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.contains("\"reason\":\"plugin_peer_pid_mismatch\"")),
+            "{lines:?}"
+        );
+        println!("plugin_peer_audit_delivery: lingering thread scenario passed");
     }
 
     /// decoy: 受付へ別 pid として接続し、切断されるまで待つ。

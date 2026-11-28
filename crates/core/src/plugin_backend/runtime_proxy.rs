@@ -226,7 +226,8 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
 ///
 /// 往復ごとの記録（モード・成否・エラーコード・所要時間）は `PluginSession::call` が JSON Lines で
 /// stderr へ 1 行出す（REPAIR-4）。peer 認証の拒否は `audit` へためられ、往復が戻った後（失敗のときも）に
-/// 監査の記録先へ書かれる（PLUG-12・SEC-4・#4689）。
+/// 監査の記録先へ書かれる（PLUG-12・SEC-4・#4689）。stderr 読み取りスレッドが残っている間は書かずにため、
+/// 次の往復の後か drop で書く（`AuditPeerAuthObserver::flush`）。
 ///
 /// 暫定: stderr の JSON Lines は仮の出口で、`OpRecorder` へ渡す形（設計 4.7）は W6 で入れる。
 /// Linux の常駐の子はセッションを開いたスレッドの終了で SIGKILL される（`PluginSession::start` の

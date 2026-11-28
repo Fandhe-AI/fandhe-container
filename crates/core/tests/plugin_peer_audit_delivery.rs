@@ -37,6 +37,11 @@ fn main() {
     }
 }
 
+/// 子の期限つき実行（REPAIR-5）。期限切れは子を kill・回収して `Err` にする共有補助。
+#[cfg(all(feature = "plugin", any(target_os = "linux", target_os = "macos")))]
+#[path = "support/reap.rs"]
+mod reap;
+
 #[cfg(all(feature = "plugin", any(target_os = "linux", target_os = "macos")))]
 mod imp {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -224,11 +229,10 @@ mod imp {
 
     /// 期限切れ: 自分を子として起動し、stderr の固定の 1 行と所要時間を照合する。
     fn run_expiry() {
-        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-            .env(EXPIRY_ENV, "1")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("spawn the expiry child");
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+        cmd.env(EXPIRY_ENV, "1").stdin(std::process::Stdio::null());
+        let out = crate::reap::output_within(&mut cmd, crate::reap::reap_within())
+            .expect("run the expiry child");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{:?}\n{stdout}\n{stderr}", out.status);
@@ -253,10 +257,11 @@ mod imp {
         let state = TempDir::new();
         let relay = relay_in(&state.0);
         let (release, lingering) = lingering_thread();
-        let stopped = std::process::Command::new("kill")
-            .args(["-STOP", &relay.pid().to_string()])
-            .status()
-            .expect("run kill");
+        let stopped = crate::reap::run_within(
+            std::process::Command::new("kill").args(["-STOP", &relay.pid().to_string()]),
+            IO_WITHIN,
+        )
+        .expect("run kill");
         assert!(stopped.success(), "{stopped:?}");
         let (mut obs, recorder) = observer(&relay);
         let socket = state.0.join("plugin.sock");
@@ -306,14 +311,16 @@ mod imp {
             .expect("decoys");
         let exe = std::env::current_exe().expect("current_exe");
         for _ in 0..n {
-            let status = std::process::Command::new(&exe)
-                .env(DECOY_ENV, &sock)
-                .env_remove(fandhe_container_plugin::PLUGIN_SOCKET_ENV)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .expect("spawn decoy");
+            let status = crate::reap::run_within(
+                std::process::Command::new(&exe)
+                    .env(DECOY_ENV, &sock)
+                    .env_remove(fandhe_container_plugin::PLUGIN_SOCKET_ENV)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+                crate::reap::reap_within(),
+            )
+            .expect("run decoy");
             assert!(status.success(), "decoy: {status:?}");
         }
         let Ok(mut s) = UdsStream::connect(&sock, IO_WITHIN, &mut JsonLinesPeerAuthObserver::new())

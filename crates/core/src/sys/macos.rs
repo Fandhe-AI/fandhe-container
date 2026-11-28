@@ -54,8 +54,8 @@ pub(crate) enum SysError {
 pub(crate) use process::set_child_signal_ignored_for_test;
 pub(crate) use process::{
     EAGAIN, ECHILD, EINTR, Signal, child_signal_auto_reaps, close_fds_from_except,
-    current_thread_count, dup_fd_at_least, fork_single_threaded_no_flush, kill_pid, poll_readable,
-    wait_pid_nohang,
+    current_thread_count, dup_fd_at_least, fork_single_threaded_no_flush, ignore_stop_signals,
+    kill_pid, poll_readable, wait_pid_nohang,
 };
 
 /// 直前の失敗の errno（取れなければ `EINVAL` に写し、成功側へは倒さない）。
@@ -1069,14 +1069,16 @@ pub(crate) mod process {
     const SIGKILL: c_int = 9;
     /// `SIGCHLD`（`sys/signal.h`。Linux の 17 とは異なる）。
     const SIGCHLD: c_int = 20;
+    /// `SIGTERM`（`sys/signal.h`）。監査の中継の helper が無視する停止シグナル（#4689）。
+    const SIGTERM: c_int = 15;
+    /// `SIGINT`（`sys/signal.h`）。監査の中継の helper が無視する停止シグナル（#4689）。
+    const SIGINT: c_int = 2;
     /// `SIG_DFL`（`sys/signal.h`）。
     #[cfg_attr(not(feature = "exec-test-support"), allow(dead_code))]
     const SIG_DFL: usize = 0;
-    /// `SIG_IGN`（`sys/signal.h`）。使用側（試験専用の関数と libc 照合）と同じ cfg に合わせる。
-    #[cfg(any(feature = "exec-test-support", test))]
+    /// `SIG_IGN`（`sys/signal.h`）。
     const SIG_IGN: usize = 1;
     /// `SIG_ERR`（`sys/signal.h`。`(void (*)(int))-1`）。
-    #[cfg_attr(not(feature = "exec-test-support"), allow(dead_code))]
     const SIG_ERR: usize = usize::MAX;
     /// `SA_NOCLDWAIT`（`sys/signal.h`）。
     const SA_NOCLDWAIT: c_int = 0x0020;
@@ -1158,7 +1160,6 @@ pub(crate) mod process {
         fn close(fd: c_int) -> c_int;
         fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
         fn __error() -> *mut c_int;
-        #[cfg_attr(not(feature = "exec-test-support"), allow(dead_code))]
         fn signal(sig: c_int, handler: usize) -> usize;
         fn proc_pidinfo(
             pid: c_int,
@@ -1463,6 +1464,24 @@ pub(crate) mod process {
         handler != SIG_DFL || flags & SA_NOCLDWAIT != 0
     }
 
+    /// 自プロセスの SIGTERM・SIGINT を `SIG_IGN` にする（Linux の同名関数と同じ）。監査の中継
+    /// （`audit_log::ControlAuditRelay::spawn_ignoring_stop_signals`）が、単一スレッドから fork した helper の中で呼ぶ
+    /// （プロセスグループ宛ての停止で helper が本体より先に死なない。SEC-4・#3300・#4689）。
+    pub(crate) fn ignore_stop_signals() -> Result<(), SysError> {
+        if !SUPPORTED_ARCH {
+            return Err(SysError::Unsupported);
+        }
+        for sig in [SIGTERM, SIGINT] {
+            // SAFETY: 引数は整数（`SIG_IGN` = 1）のみでポインタを取らない。ハンドラ関数を登録しないため、
+            // シグナルハンドラの再入・非同期安全性の問題は生じない。単一スレッドから fork した子で呼ぶ。
+            let prev = unsafe { signal(sig, SIG_IGN) };
+            if prev == SIG_ERR {
+                return Err(SysError::Os(last_errno()));
+            }
+        }
+        Ok(())
+    }
+
     /// 結合試験専用: 自プロセスの `SIGCHLD` を `ignored` なら `SIG_IGN`、そうでなければ `SIG_DFL` にする
     /// （Linux の同名関数と同じ。子が自動回収されるプロセスでの照合用）。単一スレッドの `main` からだけ呼ぶ。
     #[cfg(feature = "exec-test-support")]
@@ -1482,7 +1501,6 @@ pub(crate) mod process {
     }
 
     /// 本モジュールの定数・構造体・関数の型を `libc` の apple ターゲットと `const` 評価で照合する（#1848・#2429）。
-    /// 対象外: `SIG_ERR`（`libc` に定義が無い）。
     #[cfg(test)]
     mod libc_abi {
         use libc::c_int;
@@ -1497,8 +1515,11 @@ pub(crate) mod process {
             libc_const_eq!(WNOHANG, c_int, c_int);
             libc_const_eq!(SIGKILL, c_int, c_int);
             libc_const_eq!(SIGCHLD, c_int, c_int);
+            libc_const_eq!(SIGTERM, c_int, c_int);
+            libc_const_eq!(SIGINT, c_int, c_int);
             libc_const_eq!(super::SIG_DFL, usize, libc::SIG_DFL, libc::sighandler_t);
             libc_const_eq!(super::SIG_IGN, usize, libc::SIG_IGN, libc::sighandler_t);
+            libc_const_eq!(super::SIG_ERR, usize, libc::SIG_ERR, libc::sighandler_t);
             libc_const_eq!(SA_NOCLDWAIT, c_int, c_int);
             libc_const_eq!(POLLIN, i16, libc::c_short);
             libc_const_eq!(PROC_PIDTASKINFO, c_int, c_int);

@@ -2,7 +2,8 @@
 //!
 //! 偽の [`FrameExchange`]（応答フレームの列を返し、受けた要求を記録し、drop を印で残す）で、
 //! id の採番・応答の検証・違反時のセッションの破棄（下位の経路の drop = 子の kill・回収）と、
-//! `PluginErrorCode` → `ErrorCode` の写像が plugin の message を出力へ流さないことを具体値で照合する。
+//! `PluginErrorCode` → `ErrorCode` の写像が plugin の message を出力へ流さないことと、全終了経路の
+//! 記録（REPAIR-4）を具体値で照合する。閉じたことは drop の印と、次の呼び出しが往復しないことで見る。
 #![cfg(feature = "plugin")]
 
 use std::collections::VecDeque;
@@ -10,8 +11,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::plugin_backend::{
-    FrameExchange, RuntimeRpcSession, trait_error_from_plugin,
+    FrameExchange, RUNTIME_RPC_OP_NAMES, RuntimeRpcSession, trait_error_from_plugin,
 };
 use fandhe_container_core::traits::ErrorCode;
 use fandhe_container_plugin::{
@@ -48,6 +50,7 @@ impl Drop for FakeExchange {
 struct Probe {
     sent_ids: Arc<Mutex<Vec<u64>>>,
     dropped: Arc<AtomicBool>,
+    recorder: Arc<OpRecorder>,
 }
 
 impl Probe {
@@ -57,6 +60,18 @@ impl Probe {
     fn dropped(&self) -> bool {
         self.dropped.load(Ordering::SeqCst)
     }
+    /// 記録された (操作名, 成功, 失敗) を名前の昇順で返す。
+    fn counts(&self) -> Vec<(String, u64, u64)> {
+        self.recorder
+            .snapshot()
+            .iter()
+            .map(|s| (s.name().as_str().to_owned(), s.success(), s.failure()))
+            .collect()
+    }
+}
+
+fn c(name: &str, success: u64, failure: u64) -> (String, u64, u64) {
+    (name.to_owned(), success, failure)
 }
 
 fn session(responses: Vec<Frame>) -> (RuntimeRpcSession<FakeExchange>, Probe) {
@@ -73,7 +88,15 @@ fn session_with(
         sent_ids: Arc::clone(&sent_ids),
         dropped: Arc::clone(&dropped),
     };
-    (RuntimeRpcSession::new(fake), Probe { sent_ids, dropped })
+    let recorder = Arc::new(OpRecorder::new());
+    (
+        RuntimeRpcSession::new(fake, Arc::clone(&recorder)),
+        Probe {
+            sent_ids,
+            dropped,
+            recorder,
+        },
+    )
 }
 
 fn response(id: u64, body: RuntimeResponse) -> Frame {
@@ -110,12 +133,21 @@ fn assert_closed_by_violation(
         err.message(),
         "plugin backend response violated the protocol"
     );
-    assert!(session.is_closed());
     assert!(probe.dropped());
     let again = session.call(RuntimeRequest::Ping).unwrap_err();
     assert_eq!(again.code(), PluginErrorCode::Unavailable);
     assert_eq!(again.message(), "plugin backend session is closed");
     assert_eq!(probe.sent(), sent_before_retry);
+    // 違反の前の成功（巻き戻りの試験の 2 件）・違反・閉じた後の呼び出しを 1 件ずつ数える。
+    let ok = u64::try_from(sent_before_retry.len() - 1).unwrap();
+    assert_eq!(
+        probe.counts(),
+        vec![
+            c("plugin_backend_call", ok, 2),
+            c("plugin_backend_call_closed", 0, 1),
+            c("plugin_backend_call_protocol_violation", 0, 1),
+        ]
+    );
 }
 
 /// PLUG-1: id は 1 から 1 ずつ増え、合った応答の本体がそのまま返る。
@@ -134,8 +166,8 @@ fn plug1_4663_ids_start_at_one_and_increase() {
     );
     assert_eq!(s.call(RuntimeRequest::Ping).unwrap(), RuntimeResponse::Pong);
     assert_eq!(probe.sent(), vec![1, 2, 3]);
-    assert!(!s.is_closed());
     assert!(!probe.dropped());
+    assert_eq!(probe.counts(), vec![c("plugin_backend_call", 3, 0)]);
 }
 
 /// PLUG-1・SEC-1: 応答の id が要求と違えば DataLoss で閉じる。
@@ -236,12 +268,19 @@ fn repair5_4663_exchange_failure_closes_session_and_folds_code() {
         let err = s.call(RuntimeRequest::Ping).unwrap_err();
         assert_eq!(err.code(), want, "{}", injected.as_str());
         assert_eq!(err.message(), message);
-        assert!(s.is_closed());
         assert!(probe.dropped());
         let again = s.call(RuntimeRequest::Ping).unwrap_err();
         assert_eq!(again.code(), PluginErrorCode::Unavailable);
         assert_eq!(again.message(), "plugin backend session is closed");
         assert_eq!(probe.sent(), vec![1]);
+        assert_eq!(
+            probe.counts(),
+            vec![
+                c("plugin_backend_call", 0, 2),
+                c("plugin_backend_call_closed", 0, 1),
+                c("plugin_backend_call_exchange_failed", 0, 1),
+            ]
+        );
     }
 }
 
@@ -268,10 +307,16 @@ fn err1_4663_error_response_keeps_code_drops_message_and_session() {
     let err = s.call(RuntimeRequest::Ping).unwrap_err();
     assert_eq!(err.code(), PluginErrorCode::NotFound);
     assert_eq!(err.message(), "plugin backend returned an error");
-    assert!(!s.is_closed());
     assert_eq!(s.call(RuntimeRequest::Ping).unwrap(), RuntimeResponse::Pong);
     assert_eq!(probe.sent(), vec![1, 2]);
     assert!(!probe.dropped());
+    assert_eq!(
+        probe.counts(),
+        vec![
+            c("plugin_backend_call", 1, 1),
+            c("plugin_backend_call_plugin_error", 0, 1),
+        ]
+    );
 }
 
 /// ERR-1・SEC-1: id の合わない Error も違反として閉じる。
@@ -351,4 +396,21 @@ fn sec1_4663_plugin_message_never_reaches_trait_error() {
             "plugin backend call failed with PERMISSION_DENIED"
         );
     }
+}
+
+/// REPAIR-4: 記録する操作名は公開の一覧と一致する（記録器の種類数の見積もりに使うため）。
+#[test]
+fn repair4_4663_op_names_are_listed() {
+    assert_eq!(
+        RUNTIME_RPC_OP_NAMES,
+        &[
+            "plugin_backend_call",
+            "plugin_backend_call_plugin_error",
+            "plugin_backend_call_exchange_failed",
+            "plugin_backend_call_protocol_violation",
+            "plugin_backend_call_closed",
+            "plugin_backend_call_ids_exhausted",
+            "plugin_backend_call_encode_failed",
+        ]
+    );
 }

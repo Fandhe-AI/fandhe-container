@@ -78,7 +78,7 @@
 //!   `HashVerifiedPluginFile::into_launch_target`（PLUG-3・TASK-111.1・#262・PLUG-11・#1857）。
 //!   発見・登録・起動の本番配線は未実装
 //! - `plugin_backend`: `plugin` feature 配下のバックエンド plugin とのランタイム RPC のセッション（`MessageId` の
-//!   採番・応答の id とエンベロープの検証・違反時の `DataLoss` とセッションの破棄）と、`PluginErrorCode` から
+//!   採番・応答の id とエンベロープの検証・違反時の `DataLoss` とセッションの破棄・呼び出しごとの `OpRecorder` への記録〔REPAIR-4〕）と、`PluginErrorCode` から
 //!   `ErrorCode` への写像（固定文言。PLUG-1・PLUG-12・REPAIR-5・ERR-1・#4663）。`ContainerRuntime` の proxy は W3（#4664）
 //! - `plugin_discovery`: 管理ディレクトリ（system / user）からの plugin 候補探索（TASK-109.1・PLUG-4・PLUG-11）と `PATH` 探索の opt-in・警告ログ（TASK-109.2）、同名重複を解決する候補レジストリ（TASK-109.3。登録は未検証）は実装済み・OS 非依存。
 //!   候補は未検証。opt-in の CLI フラグ配線（TASK-79）・信頼性検証（TASK-122）は未実装

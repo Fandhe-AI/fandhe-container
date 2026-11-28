@@ -10,6 +10,9 @@
 //! - [`trait_error_from_plugin`]: `PluginErrorCode` → core の [`ErrorCode`] の対応表。plugin が返した
 //!   `message` は使わず固定文言にする
 //!
+//! 呼び出しごとの成功 / 失敗と所要時間は注入された [`OpRecorder`] へ記録する（REPAIR-4。操作名は
+//! [`RUNTIME_RPC_OP_NAMES`]）。
+//!
 //! # 未実装（REPAIR-3）
 //!
 //! `ContainerRuntime` の proxy（core の要求型と DTO の相互変換・`Mutex` での直列化・応答の種別と
@@ -21,7 +24,61 @@ use fandhe_container_plugin::{
     RuntimeResponse, decode_message, encode_message,
 };
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::observability::{OpName, OpOutcome, OpRecorder};
 use crate::traits::{ErrorCode, TraitError};
+
+/// [`RuntimeRpcSession::call`] 1 回ごとに成功 / 失敗と所要時間を記録する操作名（REPAIR-4）。
+const CALL_OP_NAME: &str = "plugin_backend_call";
+const PLUGIN_ERROR_OP_NAME: &str = "plugin_backend_call_plugin_error";
+const EXCHANGE_FAILED_OP_NAME: &str = "plugin_backend_call_exchange_failed";
+const PROTOCOL_VIOLATION_OP_NAME: &str = "plugin_backend_call_protocol_violation";
+const CLOSED_OP_NAME: &str = "plugin_backend_call_closed";
+const IDS_EXHAUSTED_OP_NAME: &str = "plugin_backend_call_ids_exhausted";
+const ENCODE_FAILED_OP_NAME: &str = "plugin_backend_call_encode_failed";
+
+/// [`RuntimeRpcSession::call`] が記録器へ書く操作名の全部（REPAIR-4）。
+///
+/// 先頭の `plugin_backend_call` が全終了経路（panic の巻き戻しを含む）の成功 / 失敗と所要時間を持ち、
+/// 残りは失敗の内訳（所要時間 0 の失敗 1 件）。記録器を他の操作と共有する利用者が
+/// `observability::MAX_TRACKED_OPS` の余裕を数えるために公開する（`ALLOWLIST_LOAD_OP_NAMES` と同じ形）。
+pub const RUNTIME_RPC_OP_NAMES: &[&str] = &[
+    CALL_OP_NAME,
+    PLUGIN_ERROR_OP_NAME,
+    EXCHANGE_FAILED_OP_NAME,
+    PROTOCOL_VIOLATION_OP_NAME,
+    CLOSED_OP_NAME,
+    IDS_EXHAUSTED_OP_NAME,
+    ENCODE_FAILED_OP_NAME,
+];
+
+/// [`RuntimeRpcSession::call`] の失敗の内訳（記録の操作名を選ぶためだけの内部の分類）。
+#[derive(Clone, Copy)]
+enum CallFailure {
+    PluginError,
+    ExchangeFailed,
+    ProtocolViolation,
+    Closed,
+    IdsExhausted,
+    /// 今の DTO の上限（id 255 バイト・bundle 4096 バイト等）ではフレームの上限に届かず起きない。
+    /// 上限の大きい DTO が足されたときのために内訳を分けておく。
+    EncodeFailed,
+}
+
+impl CallFailure {
+    fn op_name(self) -> &'static str {
+        match self {
+            Self::PluginError => PLUGIN_ERROR_OP_NAME,
+            Self::ExchangeFailed => EXCHANGE_FAILED_OP_NAME,
+            Self::ProtocolViolation => PROTOCOL_VIOLATION_OP_NAME,
+            Self::Closed => CLOSED_OP_NAME,
+            Self::IdsExhausted => IDS_EXHAUSTED_OP_NAME,
+            Self::EncodeFailed => ENCODE_FAILED_OP_NAME,
+        }
+    }
+}
 
 /// 要求フレームを 1 往復させる下位の経路（本番は W3 で `PluginSession` を包む）。
 ///
@@ -40,6 +97,7 @@ pub trait FrameExchange {
 pub struct RuntimeRpcSession<X> {
     exchange: Option<X>,
     next_id: u64,
+    recorder: Arc<OpRecorder>,
 }
 
 impl<X> std::fmt::Debug for RuntimeRpcSession<X> {
@@ -87,65 +145,94 @@ fn exchange_failure(error: &PluginError) -> PluginError {
 }
 
 impl<X: FrameExchange> RuntimeRpcSession<X> {
-    /// 下位の経路を受け取り、最初の要求の id を 1 にしたセッションを作る。
-    pub fn new(exchange: X) -> Self {
+    /// 下位の経路と記録器を受け取り、最初の要求の id を 1 にしたセッションを作る。
+    ///
+    /// 閉じたかどうかを返す公開の口は持たない（閉じた後の呼び出しは往復せず `Unavailable` を返し、
+    /// 下位の経路は drop 済み。W3 の proxy が状態を要るなら拡張できる型で足す）。
+    pub fn new(exchange: X, recorder: Arc<OpRecorder>) -> Self {
         Self {
             exchange: Some(exchange),
             next_id: 1,
+            recorder,
         }
-    }
-
-    /// セッションが閉じているか（違反・往復の失敗の後は `true` のまま戻らない）。
-    pub fn is_closed(&self) -> bool {
-        self.exchange.is_none()
     }
 
     /// 要求を 1 往復させ、検証した応答の本体を返す。
     ///
     /// - 閉じたセッション: I/O せず `Unavailable`（「未作成への start」の `FailedPrecondition` と分ける）
     /// - 要求の符号化の失敗（上限超過等。plugin と無関係）: そのエラー。セッションは閉じない
-    /// - 往復の失敗: セッションを閉じ、[`exchange_failure`] で `Timeout` / `DataLoss` / `Unavailable` へ畳む
+    /// - 往復の失敗: セッションを閉じ、`Timeout` / `DataLoss` / `Unavailable` へ畳む（固定文言）
     /// - 応答の復号の失敗・id の不一致（巻き戻りを含む）・`Request` の返却: `DataLoss`。セッションを閉じる
     /// - id の合った `Error` の応答: code だけを保ち固定文言の `PluginError`。セッションは閉じない
+    ///
+    /// どの経路でも `plugin_backend_call` へ成功 / 失敗と所要時間を 1 件記録し、失敗はその内訳
+    /// （[`RUNTIME_RPC_OP_NAMES`] の残り）にも所要時間 0 で 1 件記録する。記録の失敗（種類数の上限など）は
+    /// 呼び出しの結果を変えない。
     pub fn call(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, PluginError> {
+        let recorder = Arc::clone(&self.recorder);
+        // 操作名は固定の定数で検証は失敗しない。
+        let result = match OpName::new(CALL_OP_NAME) {
+            Ok(name) => recorder.record_op(&name, || self.call_unrecorded(request)),
+            Err(_) => self.call_unrecorded(request),
+        };
+        result.map_err(|(failure, error)| {
+            if let Ok(name) = OpName::new(failure.op_name()) {
+                let _ = recorder.record(&name, OpOutcome::Failure, Duration::ZERO);
+            }
+            error
+        })
+    }
+
+    /// [`Self::call`] の計測なしの本体。失敗は記録の内訳つきで返す。
+    fn call_unrecorded(
+        &mut self,
+        request: RuntimeRequest,
+    ) -> Result<RuntimeResponse, (CallFailure, PluginError)> {
         if self.exchange.is_none() {
-            return Err(closed_error());
+            return Err((CallFailure::Closed, closed_error()));
         }
         let id = self.next_id;
         let Some(next) = id.checked_add(1) else {
             // 巻き戻して再利用しない（2^64 回の往復で到達。実運用では起きない）。
             self.close();
-            return Err(session_error(
-                PluginErrorCode::ResourceExhausted,
-                "plugin backend message ids exhausted",
+            return Err((
+                CallFailure::IdsExhausted,
+                session_error(
+                    PluginErrorCode::ResourceExhausted,
+                    "plugin backend message ids exhausted",
+                ),
             ));
         };
         self.next_id = next;
         let id = MessageId::new(id);
-        let frame = encode_message(&ControlMessage::Request { id, body: request })?;
+        let frame = encode_message(&ControlMessage::Request { id, body: request })
+            .map_err(|e| (CallFailure::EncodeFailed, e))?;
         let Some(exchange) = self.exchange.as_mut() else {
-            return Err(closed_error());
+            return Err((CallFailure::Closed, closed_error()));
         };
         let response = match exchange.exchange(&frame) {
             Ok(response) => response,
             Err(e) => {
                 self.close();
-                return Err(exchange_failure(&e));
+                return Err((CallFailure::ExchangeFailed, exchange_failure(&e)));
             }
         };
         match decode_message::<RuntimeResponse>(&response) {
             Ok(ControlMessage::Response { id: got, body }) if got == id => Ok(body),
             // plugin の message は untrusted のため捨て、code だけを運ぶ。
-            Ok(ControlMessage::Error { id: got, error }) if got == id => Err(session_error(
-                error.code(),
-                "plugin backend returned an error",
+            Ok(ControlMessage::Error { id: got, error }) if got == id => Err((
+                CallFailure::PluginError,
+                session_error(error.code(), "plugin backend returned an error"),
             )),
             // 復号の失敗・id の不一致・Request・未知の種別。
             _ => {
                 self.close();
-                Err(session_error(
-                    PluginErrorCode::DataLoss,
-                    "plugin backend response violated the protocol",
+                Err((
+                    CallFailure::ProtocolViolation,
+                    session_error(
+                        PluginErrorCode::DataLoss,
+                        "plugin backend response violated the protocol",
+                    ),
                 ))
             }
         }
@@ -198,16 +285,29 @@ mod tests {
         }
     }
 
-    /// PLUG-1・REPAIR-5: id が尽きたら巻き戻さず、往復せずに閉じる。
+    /// PLUG-1・REPAIR-5・REPAIR-4: id が尽きたら巻き戻さず、往復せずに閉じ、内訳つきで記録する。
     #[test]
     fn plug1_4663_exhausted_ids_close_without_exchange() {
-        let mut session = RuntimeRpcSession::new(Unreachable);
+        let recorder = Arc::new(OpRecorder::new());
+        let mut session = RuntimeRpcSession::new(Unreachable, Arc::clone(&recorder));
         session.next_id = u64::MAX;
         let err = session.call(RuntimeRequest::Ping).unwrap_err();
         assert_eq!(err.code(), PluginErrorCode::ResourceExhausted);
         assert_eq!(err.message(), "plugin backend message ids exhausted");
-        assert!(session.is_closed());
+        assert!(session.exchange.is_none());
         assert_eq!(session.next_id, u64::MAX);
+        let counts: Vec<_> = recorder
+            .snapshot()
+            .iter()
+            .map(|s| (s.name().as_str().to_owned(), s.success(), s.failure()))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                ("plugin_backend_call".to_owned(), 0, 1),
+                ("plugin_backend_call_ids_exhausted".to_owned(), 0, 1),
+            ]
+        );
     }
 
     /// ERR-1・SEC-1: core に無い DataLoss は Internal へ写り、plugin の message は使わない。

@@ -12,17 +12,23 @@
 //! - [`PluginContainerRuntime`]: `ContainerRuntime` の proxy。core の要求型と DTO を相互に変換し、
 //!   `Mutex` で 1 往復ずつ直列にし、応答の種別・id・状態と pid / exit_code の組を検査する（#4664）
 //! - [`SessionExchange`]: `PluginSession` を [`FrameExchange`] として包む（#4664）
+//! - [`open_backend_runtime`]: 発見 → 検証 → 起動 → proxy の 1 本の入口（W4・#4684。PLUG-11・SEC-4）
 //!
 //! 呼び出しごとの成功 / 失敗と所要時間は注入された [`OpRecorder`] へ記録する（REPAIR-4。操作名は
 //! [`RUNTIME_RPC_OP_NAMES`]）。
 //!
 //! # 未実装（REPAIR-3）
 //!
-//! 発見 → 検証 → 起動の入口は W4（#4684）。proxy の start は段階 1 のため往復せず `FailedPrecondition`
-//! を返す（[`PluginContainerRuntime`] を参照）。
+//! proxy の start は段階 1 のため往復せず `FailedPrecondition` を返す（[`PluginContainerRuntime`] を
+//! 参照）。入口は都度起動に固定し、常駐の保持役は段階 2（#370）。cli からの配線は W8。
 
+mod open;
 mod runtime_proxy;
 
+pub use open::{
+    BACKEND_OPEN_OP_NAMES, BackendKind, BackendOpenError, BackendOpenErrorKind, BackendOpenOptions,
+    BackendRuntime, open_backend_runtime,
+};
 pub use runtime_proxy::{PluginContainerRuntime, SessionExchange};
 
 use fandhe_container_plugin::{

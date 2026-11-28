@@ -3359,7 +3359,9 @@ jobs:
     # platform-ci の x86_64 の ubuntu から自己テスト 8 件（直列で計約 96 秒）を下の並列グループへ移したため、
     # 15 分のままでは余裕が 1 分前後になり、正常な run が上限で取り消されうる。20 分（1200 秒）なら移した後の見込み
     # （最大 850 秒前後）でも上限比 7 割程度で、ハングしたときに止まるまでの時間は 5 分延びるだけ（自己テスト・
-    # ベンチの判定・閾値・比較対象は変えない。各自己テストは自身の期限と経過秒の照合を持ち、ジョブ上限はその外側の防御）
+    # ベンチの判定・閾値・比較対象は変えない。各自己テストは自身の期限と経過秒の照合を持ち、ジョブ上限はその外側の防御）。
+    # 移した 8 件の x86_64 の ubuntu でのステップ単位の上限（platform-ci の timeout-minutes 5。cli-parity だけ 10）は、
+    # 並列ステップ「計測スクリプト群の自己テスト」の 15 分に置き換える（先例は #4475。根拠はそのステップのコメント）
     timeout-minutes: 20
     permissions:
       contents: read
@@ -3391,7 +3393,13 @@ jobs:
       # guest-kernel-build・guest-initrd-build（#1874・#1878・MAC-1）・microvm-test-initrd-build（#3770・MVM-1）・
       # run-with-deadline（#3505）・run-in-user-scope（#3486）・test-bin-watchdog（#3504。いずれも REPAIR-12）。
       # いずれもスタブ・fixture・一時ディレクトリだけを使い、platform-ci の前段のビルド成果物を使わない
+      # ステップの上限は 15 分。x86_64 の ubuntu では、移した 8 件の platform-ci でのステップ単位の上限
+      # （timeout-minutes 5。cli-parity だけ 10）を、この並列ステップの 15 分に置き換える（先例は #4475 で移した 3 件）。
+      # 根拠: 移す前のこのステップは直近 8 件の成功した PR の run で 484〜532 秒。移した 8 件は直列で計約 96 秒のため、
+      # 並列で全く縮まない最悪でも約 630 秒の見込みで、15 分（900 秒）なら上限比 7 割程度。ハングしたときはジョブ上限
+      # （20 分）より先にこの上限で止まる
       - name: 計測スクリプト群の自己テスト（並列 3。REPAIR-12）
+        timeout-minutes: 15
         run: >-
           scripts/run-parallel.sh 3
           concurrent-memory-selftest

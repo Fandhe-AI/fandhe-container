@@ -87,7 +87,7 @@
 //!   `signal_forward` 経由でグループ宛て（`kill(-pid)`）に転送し、孫まで届く（#1513）。親が SIGKILL・
 //!   abort で落ちた場合は転送されず、Linux の `PR_SET_PDEATHSIG` が止めるのは plugin 本体だけで孫は
 //!   残留し得る。macOS では plugin 本体も孫も残留し得る（kqueue `NOTE_EXIT` は将来課題）。
-//! - 要求 ID と応答 ID の対応づけ（#1869 の設計）。
+//! - 要求 ID と応答 ID の対応づけ（本 crate では持たない。core の `plugin_backend::RuntimeRpcSession`。#4663）。
 
 mod drop_report;
 mod env;

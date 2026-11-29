@@ -92,6 +92,26 @@ fn rid(s: &str) -> RuntimeId {
     RuntimeId::new(s).unwrap()
 }
 
+/// 試験の bundle に渡すホストの絶対パス。`CreateRequest::new` はホストの OS で絶対パスかを判定するため、
+/// Windows ではドライブ文字つきの形にする（`container_runtime.rs` の `sample_bundle()` と同じ扱い。#4984）。
+fn host_bundle(unix_path: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!("C:{}", unix_path.replace('/', "\\")))
+    } else {
+        PathBuf::from(unix_path)
+    }
+}
+
+/// Windows のホストの絶対パスは `/` で始まらず [`RuntimeBundle`]（ゲスト側の位置を文字列で運ぶ）にできないため、
+/// proxy の create は往復せず固定文言の `InvalidArgument` を返す（PLUG-1・SEC-1・#4984）。その値を照合する。
+fn assert_create_unencodable(err: &fandhe_container_core::traits::TraitError) {
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "request cannot be encoded for the plugin backend"
+    );
+}
+
 fn status(
     id: &str,
     state: RuntimeState,
@@ -110,6 +130,7 @@ fn status(
 
 /// PLUG-1・CORE-1: create・kill・state・delete・ping が往復し、start は往復せず FailedPrecondition。
 /// create の annotations と、状態の応答のインスタンス識別子が往復して一致する。
+/// Windows のホストでは create は往復せず `InvalidArgument` になり（[`assert_create_unencodable`]）、残りの操作は同じ値で往復する。
 #[test]
 fn plug1_4664_operations_round_trip_with_concrete_values() {
     let h = harness(|req| {
@@ -134,16 +155,34 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
     let pid = NonZeroU32::new(42);
     let instance = ContainerInstance::from_raw(7);
     let annotations = Annotations::new([("io.example.role".to_owned(), "web".to_owned())]).unwrap();
-    let create = CreateRequest::new(cid("web"), PathBuf::from("/var/lib/b/web"))
+    let create = CreateRequest::new(cid("web"), host_bundle("/var/lib/b/web"))
         .unwrap()
         .with_annotations(annotations);
 
-    let created = rt.create(&create).unwrap();
-    assert_eq!(
-        created,
-        ContainerStatus::created(cid("web"), pid).with_instance(instance)
-    );
-    assert_eq!(created.instance(), Some(instance));
+    let mut expected = Vec::new();
+    if cfg!(windows) {
+        // bundle が `/` で始まらないこと（拒否の原因）を具体値で固定する。
+        assert_eq!(create.bundle(), PathBuf::from(r"C:\var\lib\b\web"));
+        assert_create_unencodable(&rt.create(&create).unwrap_err());
+        assert_eq!(h.sent(), Vec::<RuntimeRequest>::new());
+    } else {
+        let created = rt.create(&create).unwrap();
+        assert_eq!(
+            created,
+            ContainerStatus::created(cid("web"), pid).with_instance(instance)
+        );
+        assert_eq!(created.instance(), Some(instance));
+        expected.push(RuntimeRequest::Create(CreateBody {
+            id: rid("web"),
+            bundle: RuntimeBundle::new("/var/lib/b/web").unwrap(),
+            annotations: RuntimeAnnotations::new([(
+                "io.example.role".to_owned(),
+                "web".to_owned(),
+            )])
+            .unwrap(),
+            instance: None,
+        }));
+    }
 
     let start = rt.start(&StartRequest::new(cid("web"))).unwrap_err();
     assert_eq!(start.code(), ErrorCode::FailedPrecondition);
@@ -163,17 +202,7 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
     assert_eq!(rt.delete(&delete).unwrap(), DeleteResponse::new());
     h.runtime.ping().unwrap();
 
-    let expected = vec![
-        RuntimeRequest::Create(CreateBody {
-            id: rid("web"),
-            bundle: RuntimeBundle::new("/var/lib/b/web").unwrap(),
-            annotations: RuntimeAnnotations::new([(
-                "io.example.role".to_owned(),
-                "web".to_owned(),
-            )])
-            .unwrap(),
-            instance: None,
-        }),
+    expected.extend([
         RuntimeRequest::Kill(KillBody {
             id: rid("web"),
             signal: RuntimeSignal::new(9).unwrap(),
@@ -185,7 +214,7 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
             force: true,
         }),
         RuntimeRequest::Ping,
-    ];
+    ]);
     assert_eq!(h.sent(), expected);
 }
 
@@ -227,6 +256,7 @@ fn err1_4664_plugin_error_message_is_not_reflected() {
 
 /// PLUG-1・SEC-1・REPAIR-4: 種別・id・状態の組・create の結果の状態・delete の種別と id が合わない応答は違反として
 /// セッションを閉じ（Internal = DataLoss の写し）、次の呼び出しは往復せず Unavailable。
+/// Windows のホストでは「create not created」の場面は create が往復しないため、往復 0 件の拒否を照合する。
 #[test]
 fn plug1_4664_mismatched_responses_close_the_session() {
     let cases: Vec<(&str, RuntimeResponse)> = vec![
@@ -260,8 +290,16 @@ fn plug1_4664_mismatched_responses_close_the_session() {
         let mut response = Some(response);
         let h = harness(move |_| Ok(response.take().expect("only one round trip")));
         let err = if name == "create not created" {
-            let req = CreateRequest::new(cid("web"), PathBuf::from("/b")).unwrap();
-            h.runtime.create(&req).unwrap_err()
+            let req = CreateRequest::new(cid("web"), host_bundle("/b")).unwrap();
+            let err = h.runtime.create(&req).unwrap_err();
+            if cfg!(windows) {
+                assert_eq!(req.bundle(), PathBuf::from(r"C:\b"), "{name}");
+                // 往復しないので応答の違反に届かない。往復 0 件で拒否されることを照合する（#4984）。
+                assert_create_unencodable(&err);
+                assert_eq!(h.sent().len(), 0, "{name}");
+                continue;
+            }
+            err
         } else if name.starts_with("delete") {
             h.runtime
                 .delete(&DeleteRequest::new(cid("web")))

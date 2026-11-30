@@ -240,8 +240,9 @@ jobs:
   # `lint-docs / lint-docs-complete`（fail-closed。各 lint ジョブは boolean input の
   # if: を持つ条件付きジョブとして明示リストで skipped を判定する）で単一の result に
   # まとめられているため、本 workflow からは `needs.lint-docs.result` を信頼できる
-  # 単一値として扱える。rust-ci（ubuntu 1 要素の matrix）・platform-ci（pull_request では
-  # ubuntu 1 要素、push（main）・workflow_dispatch では 3 OS の matrix）は
+  # 単一値として扱える。rust-ci（pull_request では ubuntu 1 要素、push（main）・workflow_dispatch では
+  # arm64 の Linux を足した 2 要素の matrix）・platform-ci（pull_request では
+  # ubuntu 1 要素、push（main）・workflow_dispatch では 3 OS と arm64 の Linux の matrix）は
   # matrix の値ごとに別名のチェックが生成される。本 workflow 内の集約ジョブ
   # `ci-complete`（下部）は lint-docs・rust-ci・platform-ci・
   # bench-regression・cross-target-check の結果をまとめて fail-closed 判定する
@@ -3682,11 +3683,12 @@ jobs:
   # --------------------------------------------------
   # lint-docs・rust-ci・platform-ci・bench-regression・cross-target-check の結果を
   # 集約し、いずれかが失敗・キャンセルされれば本ジョブも failure にする fail-closed ゲート。
-  # rust-ci（ubuntu 1 要素）・platform-ci（pull_request は ubuntu 1 要素、push（main）・
-  # workflow_dispatch は 3 OS）は matrix ジョブのため、needs 上では OS ごとの結果ではなく
+  # rust-ci（pull_request は ubuntu 1 要素、push（main）・workflow_dispatch は arm64 の Linux を足した 2 要素）・
+  # platform-ci（pull_request は ubuntu 1 要素、push（main）・workflow_dispatch は 3 OS と arm64 の Linux）は
+  # matrix ジョブのため、needs 上では OS ごとの結果ではなく
   # 1 つの result に集約される（いずれかの OS が失敗・キャンセルされれば全体が failure /
   # cancelled になる。fail-fast: false でも集約結果には影響しない）。したがって本ジョブは
-  # pull_request では ubuntu の結果だけを、push（main）・workflow_dispatch では 3 OS すべての
+  # pull_request では ubuntu の結果だけを、push（main）・workflow_dispatch では 3 OS と arm64 の Linux のすべての
   # 結果を見る（判定ロジックはイベントで分けない）。
   #
   # ruleset（branch protection）の必須チェックには本ジョブに加え、本 workflow が

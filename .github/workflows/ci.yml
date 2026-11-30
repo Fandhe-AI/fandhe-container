@@ -14,9 +14,10 @@ name: CI
 # 適合させるため、本 workflow が pull_request で生成する check-run 14 件（ci-complete・
 # lint-docs / * 5 件・rust-ci (ubuntu-latest) / * 5 件・platform-ci (ubuntu-latest) 1 件・
 # bench-regression 1 件・cross-target-check 1 件）をすべて個別に登録する。
-# push（main）・workflow_dispatch では platform-ci が 3 OS と arm64 の Linux になり 17 件
-# （platform-ci (macos-latest)・platform-ci (windows-latest)・platform-ci (ubuntu-24.04-arm) が加わる。
-# arm64 は #4771 の決定・#4807）。
+# push（main）・workflow_dispatch では platform-ci が 3 OS と arm64 の Linux になり、rust-ci に arm64 の Linux が
+# 加わって 22 件（platform-ci (macos-latest)・platform-ci (windows-latest)・platform-ci (ubuntu-24.04-arm) の 3 件と
+# rust-ci (ubuntu-24.04-arm) / * の 5 件が加わる。arm64 は #4771 の決定・#4807、rust-ci の arm64 は
+# ci.md「arm64 の `--all-features` の分離」）。
 # 2026-10-10 に macOS ランナーの同時実行枠（1 枠程度）待ちで全 PR の CI が詰まったため、
 # オーナー承認のもとで 3 OS のジョブを 2 段階で再構成した。
 # - 1 段階目（#1724）: rust-ci は ubuntu のみ・rust-ci-default-features と integration-test は
@@ -28,7 +29,8 @@ name: CI
 #   workflow_dispatch（release 前の 3 OS 確認を含む）で行う（ci.md「3 OS CI」）
 # 差し替えの ruleset 更新は main セッションが行う（下の ci-complete ジョブのコメント参照）。
 # ruleset に登録するのは PR で生成される 14 件で、push（main）だけで生成される
-# platform-ci (macos-latest|windows-latest|ubuntu-24.04-arm) は登録しない（登録すると PR が永久に待ちになる）。
+# platform-ci (macos-latest|windows-latest|ubuntu-24.04-arm) と rust-ci (ubuntu-24.04-arm) / * は登録しない
+# （登録すると PR が永久に待ちになる）。
 # 件数の範囲に注意: 14 件は本 workflow 分のみで、ruleset の必須チェック全体は
 # 本 workflow 分に本 workflow の外が生成する 4 件を足した 18 件になる。外の 4 件は
 # ai-review.yml の codex / preflight・codex / review・codex / post_feedback 3 件と、
@@ -274,7 +276,7 @@ jobs:
   # fmt/clippy/test/deny 各ジョブの result を明示チェックしてフェイルクローズで判定する
   # （本呼び出しからは `rust-ci (ubuntu-latest) / rust-base-ci-complete` として見える）。
   #
-  # ubuntu-latest のみで実行する（2026-10-10 のジョブ再構成・オーナー承認）: reusable は
+  # pull_request では ubuntu-latest のみで実行する（2026-10-10 のジョブ再構成・オーナー承認）: reusable は
   # 呼び出し 1 回で fmt / clippy / test / deny / complete の 5 ジョブを生み、3 OS matrix では
   # macOS ジョブが 5 本になって macOS ランナーの同時実行枠（1 枠程度）を占有していた。
   # fmt・deny は結果が OS に依らず、macOS・Windows の `--all-features` の clippy / test は
@@ -283,6 +285,14 @@ jobs:
   # 型検査が代わる。ci.md「3 OS CI」）。
   # matrix を ubuntu 1 要素で残すのは、check-run 名を `rust-ci (ubuntu-latest) / ...` のまま
   # 保ち、ruleset（必須チェック）の差し替えを macOS・Windows 分の削除だけに留めるため。
+  #
+  # main への push と workflow_dispatch では arm64 の Linux（ubuntu-24.04-arm）の要素を足す
+  # （ci.md「arm64 の `--all-features` の分離」）。arm64 の `--all-features` の clippy / test を platform-ci (ubuntu-24.04-arm) の
+  # 直列のステップから外し、並列のジョブにして main の CI の最長を縮めるため。PR の matrix は ubuntu-latest の
+  # 1 要素のまま（PR の check-run と必須チェックは変わらない）。arm64 の fmt・deny は x86_64 と重複するが、reusable に
+  # ジョブを個別に止める入力が無く、Linux の runner で macOS の枠を使わないため受容する。
+  # `&&` / `||` の三項相当は両分岐とも空でない文字列リテラルのため取り違えない。github.event_name は GitHub が
+  # 設定する値で、利用者の入力を含まない。fail-fast: false は arm64 の失敗が x86_64 のジョブを取り消さないため
   #
   # deny ジョブ（REPAIR-7 ステージ 5: セキュリティチェック・依存監査。TASK-86.4・#38）は
   # 次の 4 種を `make deny` と同一集合で実行する。
@@ -297,9 +307,14 @@ jobs:
   # 判断してもらう
   rust-ci:
     strategy:
+      fail-fast: false
       matrix:
-        # 1 要素の matrix（check-run 名の `(ubuntu-latest)` を保つため。上記コメント参照）
-        os: [ubuntu-latest]
+        # pull_request は 1 要素の matrix（check-run 名の `(ubuntu-latest)` を保つため）。push（main）・
+        # workflow_dispatch は arm64 の Linux を足す（上記コメント参照）
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-latest"]'
+          || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
     uses: Fandhe-AI/actions/.github/workflows/rust-base-ci.yml@latest
     permissions:
       contents: read
@@ -328,8 +343,12 @@ jobs:
       # cache-key-prefix は他リポジトリとの衝突回避のため本リポ名にする。
       # 以前は windows-latest のみ無効化していた（reusable の prune ステップが Windows で
       # 誤検出する既知の問題。fandhe-browser PR #409）が、ubuntu のみの実行になったため
-      # 条件式は不要になった
-      cache: true
+      # 条件式は不要になった。
+      # arm64 の要素（ubuntu-24.04-arm）は cache を使わない: key は `runner.os`（どちらも Linux）を含み arch を
+      # 含まないため、x86_64 と同じ key になり、arm64 が保存すると PR の x86_64 が使えない blob を復元する
+      # （ci.md「arm64 の `--all-features` の分離」・github-actions.md「キャッシュ方針」）。代償は arm64 の clippy / test が毎回
+      # コールドビルドになることで、main・dispatch に閉じる
+      cache: ${{ matrix.os == 'ubuntu-latest' }}
       cache-key-prefix: fandhe-container
       # cache の保存は main への push だけにし、PR は restore のみにする
       # （Fandhe-AI/actions#165 の入力）。PR スコープの blob が main と同内容で重複保存され、
@@ -348,13 +367,14 @@ jobs:
   #   macOS・Windows の `--all-features` の clippy / test を含む）と、arm64 の Linux（ubuntu-24.04-arm。
   #   #4771 の決定・#4807）。release 前の 3 OS 確認は workflow_dispatch で本 workflow を実行して行う
   # - arm64 の Linux の leg は、ubuntu の leg と同じステップ（既定 feature の lint・test・doc、
-  #   `--all-features` の clippy・test、タイムアウトつきの結合試験、スクリプトの自己テスト、AppArmor の緩和以降の
+  #   タイムアウトつきの結合試験、スクリプトの自己テスト、AppArmor の緩和以降の
   #   実機前提の `--ignored` のステップ。条件は `runner.os == 'Linux'`。#4892）を回し、aarch64 の
   #   実行時の正しさ（syscall 番号・seccomp の arch・構造体の配置）を確かめる。結果がアーキテクチャに依らない依存監査
   #   （cargo-deny・cargo-about）・繰り返し入力の整合確認・委譲スコープのハングプローブ（`scope-hang-probe`）・
   #   委譲スコープでの試験の繰り返しは
   #   `matrix.os == 'ubuntu-latest'` で x86_64 の ubuntu だけに残す。macOS・Windows と同じく main・dispatch だけで出る
-  #   check-run で、必須チェックに登録しない
+  #   check-run で、必須チェックに登録しない。arm64 の `--all-features` の clippy・test は x86_64 と同じく
+  #   rust-ci（arm64 の要素は main・dispatch のみ）が担う（ci.md「arm64 の `--all-features` の分離」）
   # PR で見落とすのは macOS・Windows 固有の実行時の誤り（テストの失敗・BSD / Git Bash のツール差）で、
   # main への push 後の 3 OS 実行で検出する（rustdoc のリンクは cross-target-check が PR で検出する）。
   # main への新しい push は古い main の実行を取り消す（concurrency のコメント参照）。
@@ -639,14 +659,15 @@ jobs:
           du -sh target/debug target/debug/deps 2>/dev/null || true
       # macOS・Windows の `--all-features` の clippy / test（2026-10-10 の再構成で rust-ci〔reusable
       # rust-base-ci.yml の clippy / test ジョブ〕から移したもの）。コマンドは reusable と同一
-      # （`--locked` なし）。Linux は rust-ci (ubuntu-latest) が実行するため重複させない。
+      # （`--locked` なし）。Linux は rust-ci が実行するため重複させない（x86_64 は rust-ci (ubuntu-latest)、
+      # arm64 は main・dispatch の rust-ci (ubuntu-24.04-arm)。ci.md「arm64 の `--all-features` の分離」）。
       # timeout-minutes は reusable の clippy / test ジョブの既定値（各 30 分）に合わせる
       - name: cargo clippy（--all-features。macOS・Windows のみ）
-        if: matrix.os != 'ubuntu-latest'
+        if: runner.os != 'Linux'
         timeout-minutes: 30
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: cargo test（--all-features。macOS・Windows のみ）
-        if: matrix.os != 'ubuntu-latest'
+        if: runner.os != 'Linux'
         timeout-minutes: 30
         run: cargo test --workspace --all-features
       # rustdoc の警告（壊れた intra-doc リンク・private 項目へのリンク等）を -D warnings で fail
@@ -3678,7 +3699,8 @@ jobs:
   # 変更はリポジトリ設定の変更のためオーナー承認を経る。
   # 本 workflow の check-run の内訳は pull_request で 1 + lint-docs 5 + rust-ci (ubuntu-latest) 5 +
   # platform-ci (ubuntu-latest) 1 + bench-regression 1 + cross-target-check 1 = 14、push（main）・
-  # workflow_dispatch では platform-ci が 3 件になり 16（冒頭コメントと一致させる）。
+  # workflow_dispatch では platform-ci が 4 件（3 OS と arm64 の Linux）、rust-ci が arm64 の Linux の 5 件を足して
+  # 22（冒頭コメントと一致させる）。
   # 2 段階目の再構成（pull_request で macOS・Windows のネイティブランナーを使わない。オーナー承認）で、
   # ruleset から platform-ci (macos-latest)・platform-ci (windows-latest)・aarch64-linux-check を外し、
   # cross-target-check を足す（差し替えは main セッションが行う）。

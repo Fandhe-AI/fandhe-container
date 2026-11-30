@@ -343,8 +343,8 @@ jobs:
       # 無効のままだと各ジョブが依存クレートを毎回フルビルドすることになる。
       # cache-key-prefix は他リポジトリとの衝突回避のため本リポ名にする。
       # 以前は windows-latest のみ無効化していた（reusable の prune ステップが Windows で
-      # 誤検出する既知の問題。fandhe-browser PR #409）が、ubuntu のみの実行になったため
-      # 条件式は不要になった。
+      # 誤検出する既知の問題。fandhe-browser PR #409）が、rust-ci が Windows で走らなくなったため
+      # その条件式は不要になった。
       # arm64 の要素（ubuntu-24.04-arm）は cache を使わない: key は `runner.os`（どちらも Linux）を含み arch を
       # 含まないため、x86_64 と同じ key になり、arm64 が保存すると PR の x86_64 が使えない blob を復元する
       # （ci.md「arm64 の `--all-features` の分離」・github-actions.md「キャッシュ方針」）。代償は arm64 の clippy / test が毎回

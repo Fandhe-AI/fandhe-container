@@ -13,7 +13,7 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 
 | ワークフロー | runner | 理由・備考 |
 | ------------ | ------ | ---------- |
-| `ci.yml` | `ubuntu-latest`（`platform-ci` は main への push と `workflow_dispatch` で `macos-latest`・`windows-latest`・`ubuntu-24.04-arm` も） | macOS・Windows のネイティブ実行は OS 要件（[ci](ci.md)「3 OS CI」）。PR では使わない（macOS の同時実行枠待ちで CI が詰まったため）。`ubuntu-24.04-arm` は aarch64 Linux の実行時の確認（実機前提のステップを含む。#4807・#4892）で、public リポでは標準の GitHub ホステッド runner として無料 |
+| `ci.yml` | `ubuntu-latest`（`platform-ci` は main への push と `workflow_dispatch` で `macos-latest`・`windows-latest`・`ubuntu-24.04-arm` も。`rust-ci` は同じイベントで `ubuntu-24.04-arm` も〔[ci](ci.md)「arm64 の `--all-features` の分離」〕） | macOS・Windows のネイティブ実行は OS 要件（[ci](ci.md)「3 OS CI」）。PR では使わない（macOS の同時実行枠待ちで CI が詰まったため）。`ubuntu-24.04-arm` は aarch64 Linux の実行時の確認（実機前提のステップを含む。#4807・#4892）で、public リポでは標準の GitHub ホステッド runner として無料 |
 | `update-external.yml`・`release.yml` | `ubuntu-latest` | |
 | `main-red-notify.yml` | `ubuntu-latest` | 監視する `ci.yml` の push と同じ値（Fandhe-AI/actions の `main-red-issue/README.md`） |
 | `linux-env-probe.yml` | `ubuntu-24.04`・`ubuntu-22.04`・`ubuntu-24.04-arm`（`escape-suite-probe` ジョブは `ubuntu-latest`） | ホステッド runner の KVM・sudo 可否の実測が目的（OS 要件）。`escape-suite-probe` は ESC スイートの実機ケースの実行可否の計測（#2022・SEC-2。必須チェックではない）。`id-mapping-probe` は範囲写像（production_launcher のシナリオ I）の前提〔uidmap・subuid・委譲 cgroup〕の計測（#2244・CORE-6。必須チェックではない。この実測を受けて #2376 で `platform-ci` へ組み込んだ） |
@@ -33,7 +33,7 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 - `codex / preflight`・`codex / review`・`codex / post_feedback`（`ai-review.yml`）と外部 App の `Cursor Bugbot`
 
 - ジョブ ID・`name:`・matrix の値を変えると check-run 名が変わる。**改名・追加・削除は ruleset の更新が必要**（リポジトリ設定のためオーナー作業）。旧名が必須のまま残ると新しい check-run が報告されず全 PR がマージ不能になり、新しいジョブが未登録だと implement-issue-tree の自動マージ前ゲート（PR 上の全 check-run が必須チェックに含まれること）で止まる
-- このため **新しいジョブ・ワークフローを増やさず、既存ジョブのステップとして足す**のが既定（`ci.yml` の各ステップのコメントにも同じ理由がある）
+- このため **新しいジョブ・ワークフローを増やさず、既存ジョブのステップとして足す**のが既定（`ci.yml` の各ステップのコメントにも同じ理由がある）。main への push と `workflow_dispatch` だけで出る matrix の要素（`platform-ci` の `macos-latest`・`windows-latest`・`ubuntu-24.04-arm`、`rust-ci` の `ubuntu-24.04-arm`）は PR の check-run を増やさないため、ruleset に登録しない
 - 例外: `main-red-notify.yml`（`workflow_run`）は check-run が既定ブランチの commit（main の push の head）に付き、PR の HEAD には付かないため、ruleset と自動マージ前ゲートに影響しない。品質ゲートではない通知のため必須チェックに登録しない
 - `ci-complete` は `lint-docs`・`rust-ci`・`platform-ci`・`bench-regression`・`cross-target-check` の `needs` 結果を fail-closed で検証する。ジョブを足したら `needs` にも追加する（漏れると失敗が反映されない）。skipped を許容するジョブは `allow_skipped` に明示する（現状は空）
 
@@ -103,6 +103,7 @@ Actions のキャッシュはリポジトリあたり **10 GB** が上限（Org 
 - **key には中身を決める入力だけを入れる**。SHA・`run_id`・日付など毎回変わる値を入れない（再利用されない blob が溜まる）。ハッシュの入力は必要なファイルに絞る（`**/Cargo.lock` は `.agents/skills/make/samples/**`（`.claude/skills` の symlink 経由も）や `poc/venus-decoder/jig` の `Cargo.lock` の変更でもキーを変える。#1758 でスキルのサンプルが入っただけで clippy・test・deny のキーが変わった。reusable は [#165](https://github.com/Fandhe-AI/actions/pull/165) でルートの `Cargo.lock` だけにした）。`target/` のようにコンパイラの版で中身が変わるものは key に rustc の版（`rustc -vV` の release・commit-hash）を入れる。`rust-toolchain.toml` は stable 追従のため runner イメージの更新で rustc が変わり、key に無いと旧 rustc の blob に exact hit し続けて依存を毎回全再ビルドし、exact hit のため保存もされない（#165 で対応）
 - **`rust-ci` の key は `Cargo.toml` を含まない**（reusable 側の設計で、本リポジトリからは変えない）。ルート `Cargo.toml` の `[profile]`（例: `[profile.dev.package."*"]` の debuginfo）のように、`Cargo.lock` を変えずに依存の成果物を変える変更をマージしたら、main の `fandhe-container-Linux-{clippy,test}-v4-*` を `gh cache delete` で削除する。残すと既存 blob に exact hit したまま依存を毎回再ビルドし、exact hit のため保存し直されない（次に rustc か `Cargo.lock` が変わるまで続く）。マージ前に消すと main の push が旧内容で保存し直すため、必ずマージ後に消す
 - `restore-keys` で前方一致の部分復元を必ず効かせる（key が変わっても cold にしない）。追い出しが起きても、最新の main の blob は毎回アクセスされるため LRU の最後まで残り、ヒットは続く
+- `rust-ci` の arm64 の要素（`ubuntu-24.04-arm`。main・dispatch のみ）は `cache: false` にする。reusable の key は `runner.os` を含み arch を含まないため、x86_64 と同じ key になる（[ci](ci.md)「arm64 の `--all-features` の分離」）。arm64 にキャッシュを付けるなら、`cache-key-prefix` を分けたうえで上の容量の見積もりを行う
 - OS・ジョブをまたいで中身が同じなら key を共有する。中身が OS で変わるものは `runner.os` を入れる。使わなくなった key（2026-10-10 のジョブ再構成で `rust-ci` が ubuntu のみになった後の `fandhe-container-macOS-*`）は 7 日で消えるのを待つか、`gh cache delete` で消す（読むジョブが無いことを `ci.yml` で確かめてから消す）
 - **サイズを抑える**: 1 世代の合計が 10 GB に余裕をもって収まるようにする。`rust-ci` は reusable 側が `CARGO_INCREMENTAL=0` と保存前の workspace メンバー成果物の prune を行う。自前で `target/` を cache するなら同じことを行い、CI 限定の `CARGO_PROFILE_DEV_DEBUG=line-tables-only` なども検討する
 - 新しいキャッシュを足すときは、blob サイズ × 種別 × OS × key が変わる頻度（1 日あたり）× 7 日 で容量を見積もり、他のキャッシュと合わせて 10 GB に収まることを確かめる。復元時間が節約時間より長いジョブにはキャッシュを付けない

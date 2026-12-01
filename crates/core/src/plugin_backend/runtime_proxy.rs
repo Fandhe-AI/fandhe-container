@@ -15,10 +15,11 @@ use fandhe_container_plugin::{
 };
 
 use super::{AuditPeerAuthObserver, FrameExchange, RuntimeRpcSession, trait_error_from_plugin};
+use crate::traits::container_runtime::wait_exit_by_polling;
 use crate::traits::{
     ContainerId, ContainerInstance, ContainerRuntime, ContainerState, ContainerStatus,
-    CreateRequest, DeleteRequest, DeleteResponse, ErrorCode, KillRequest, KillTarget, StartRequest,
-    StateRequest, StopRequest, TraitError, WaitExitRequest,
+    CreateRequest, DeleteRequest, DeleteResponse, ErrorCode, KillRequest, KillTarget, Signal,
+    StartRequest, StateRequest, StopRequest, TraitError, WaitExitRequest,
 };
 
 /// バックエンド plugin へ各操作を転送する `ContainerRuntime` の実装（`plugin` feature。#4664）。
@@ -36,8 +37,8 @@ use crate::traits::{
 ///
 /// start は往復せず固定の `FailedPrecondition` を返す（入出力・ログの受け渡しの設計が済むまで。
 /// plugin-backend-wiring.md 4.3）。create は core の `CreateRequest` が instance を持たないため
-/// `instance: null` で送る。stop と wait_exit は往復せず固定の `Unimplemented` を返す（理由は各メソッド。
-/// W9・#4692）。
+/// `instance: null` で送る。stop は plugin の stop RPC を使わず kill・state の往復に分ける（W9・#4692）。
+/// wait_exit は往復せず固定の `Unimplemented` を返す（理由はメソッドの doc。#4692 の後続）。
 pub struct PluginContainerRuntime<X> {
     session: Mutex<RuntimeRpcSession<X>>,
 }
@@ -151,6 +152,22 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
     }
 }
 
+impl<X: FrameExchange + Send> PluginContainerRuntime<X> {
+    /// kill を 1 往復させる。`FailedPrecondition` なら state を 1 回読み直し、stopped ならそれを返す
+    /// （送る直前に終わった場合。plugin-cri の stop と同じ扱い。CRI-2）。それ以外は kill の結果のまま。
+    fn kill_or_observe_exit(&self, req: &KillRequest) -> Result<ContainerStatus, TraitError> {
+        match self.kill(req) {
+            Err(e) if e.code() == ErrorCode::FailedPrecondition => {
+                match self.state(&StateRequest::new(req.id().clone())) {
+                    Ok(st) if st.state() == ContainerState::Stopped => Ok(st),
+                    _ => Err(e),
+                }
+            }
+            other => other,
+        }
+    }
+}
+
 impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
     fn create(&self, req: &CreateRequest) -> Result<ContainerStatus, TraitError> {
         let bundle = req.bundle().to_str().ok_or_else(unencodable)?;
@@ -185,20 +202,50 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
             id: runtime_id(req.id())?,
             signal: runtime_signal(req.signal().as_u8())?,
             target,
+            stop_intent: req.stop_intent(),
         };
         self.status(RuntimeRequest::Kill(body), req.id(), any_state)
     }
 
-    /// 往復せず固定の `Unimplemented` を返す（W9・#4692 まで。REPAIR-3・REPAIR-5）。
+    /// stop を短い往復に分ける（W9・#4692。PLUG-1・REPAIR-5。docs/design/plugin-backend-wiring.md 4.5）。
     ///
-    /// 1 往復は始めたら止められず、呼び出しごとの期限も渡せない。往復の後片付け（都度起動の子の終了待ち
-    /// 5 秒・回収 2 秒・stderr の読み切り 0.5 秒）も省けないため、猶予つきの stop は既定の往復の期限
-    /// 10 秒に収まる保証が無く、期限を超えるとセッションごと閉じる。kill と state の短い往復へ分ける形は W9。
-    fn stop(&self, _req: &StopRequest) -> Result<ContainerStatus, TraitError> {
-        Err(TraitError::new(
-            ErrorCode::Unimplemented,
-            "stop through the plugin backend is not supported yet",
-        ))
+    /// 1. [`StopRequest::signal`] の kill RPC を 1 回送る。応答が stopped ならそれを返す
+    /// 2. 猶予（[`StopRequest::grace`]）を期限に、state RPC で [`WaitExitRequest`] の既定の間隔
+    ///    （100 ミリ秒）ごとに照会する（`wait_exit` の既定の本体と同じ照会。猶予 0 なら照会しない）
+    /// 3. 猶予内に stopped にならなければ SIGKILL の kill RPC を送り、その応答の状態を返す
+    ///    （SIGKILL の後の終了は待たない。状態は running のまま返りうる）
+    ///
+    /// plugin の stop RPC は使わない。猶予（最大 24 時間）を 1 往復に載せると往復の期限（`RpcTimeout`。
+    /// 上限 10 秒）を超えうるため。各往復の期限は [`SessionExchange`] のセッションが持つ値のまま。
+    ///
+    /// 限界: 猶予は最初の kill の応答を受けてから数える。往復は始めたら止められないため、猶予の切れ目で
+    /// 照会の往復が飛んでいれば、SIGKILL はその往復の期限（10 秒以内）と後片付け（都度起動の子の終了待ち
+    /// 5 秒・回収 2 秒・stderr 0.5 秒）の分まで遅れうる（有界）。先に state を読まないため、停止済み・
+    /// 未起動（created）の扱いは plugin の kill の応答による（created で kill が成功すれば猶予いっぱい
+    /// 照会する）。kill の失敗が `FailedPrecondition`（直前に終わった等）なら state を 1 回読み直し、
+    /// stopped ならそれを返す。plugin が kill・state を `Unimplemented` で返す間（plugin-macos。W7）は
+    /// 最初の kill の `Unimplemented` をそのまま返す。2 回の kill はどちらも停止の意図つき
+    /// （[`KillRequest::with_stop_intent`]・DTO の `stop_intent`）で送り、plugin が外からの kill と区別できる
+    /// ようにする（再起動の方針の対象から外す。SUP-9）。照会の間に state が返したエラーは（`Timeout` も
+    /// 経過時間によらず）猶予切れとみなさず、SIGKILL を送らずそのまま返す（plugin の応答は untrusted）。
+    fn stop(&self, req: &StopRequest) -> Result<ContainerStatus, TraitError> {
+        let id = req.id();
+        let first = self.kill_or_observe_exit(
+            &KillRequest::new(id.clone(), req.signal()).with_stop_intent()?,
+        )?;
+        if first.state() == ContainerState::Stopped {
+            return Ok(first);
+        }
+        // 照会の期限切れ（None）だけを猶予切れとみなす。state が返した Timeout は経過時間によらずそのまま返す。
+        if !req.grace().is_zero()
+            && let Some(st) =
+                wait_exit_by_polling(self, &WaitExitRequest::new(id.clone(), req.grace())?)?
+        {
+            return Ok(st);
+        }
+        self.kill_or_observe_exit(
+            &KillRequest::new(id.clone(), Signal::SIGKILL).with_stop_intent()?,
+        )
     }
 
     fn delete(&self, req: &DeleteRequest) -> Result<DeleteResponse, TraitError> {
@@ -222,10 +269,10 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
         self.status(RuntimeRequest::State(body), req.id(), any_state)
     }
 
-    /// 往復せず固定の `Unimplemented` を返す（W9・#4692 まで。REPAIR-3・REPAIR-5）。
+    /// 往復せず固定の `Unimplemented` を返す（#4692 の後続まで。REPAIR-3・REPAIR-5）。
     ///
     /// 既定の本体（`state` の照会の繰り返し）は使わない。plugin 境界の往復は始めたら止められず、
-    /// 往復の期限（既定 10 秒）と後片付け（子の終了待ち 5 秒・回収 2 秒・stderr 0.5 秒）の間は取り消しも
+    /// 往復の期限（上限 10 秒）と後片付け（子の終了待ち 5 秒・回収 2 秒・stderr 0.5 秒）の間は取り消しも
     /// 期限も確かめられない。そのため [`WaitExitRequest::timeout`] と取り消しの 10 ミリ秒の刻み
     /// （トレイトの契約）をこの経路では守れない。
     fn wait_exit(&self, _req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
@@ -397,9 +444,10 @@ mod tests {
         }
     }
 
-    /// REPAIR-3・REPAIR-5: stop と wait_exit は往復 0 件で Unimplemented。その後の state は往復する（W9）。
+    /// PLUG-1・REPAIR-5: stop は kill の 1 往復で stopped を受けたらそこで返す。wait_exit は往復 0 件で
+    /// Unimplemented（#4692 の後続）。往復の順序の詳細は crates/core/tests/plugin_backend_proxy.rs。
     #[test]
-    fn repair3_4664_stop_and_wait_exit_do_not_round_trip() {
+    fn plug1_4692_stop_round_trips_and_wait_exit_does_not() {
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let recorder = std::sync::Arc::new(crate::observability::OpRecorder::new());
         let rt = PluginContainerRuntime::new(RuntimeRpcSession::new(
@@ -407,16 +455,14 @@ mod tests {
             recorder,
         ));
         let grace = std::time::Duration::from_secs(1);
-        let stop = rt.stop(&StopRequest::new(cid(), grace).unwrap());
-        assert_eq!(stop.unwrap_err().code(), ErrorCode::Unimplemented);
+        let stop = rt.stop(&StopRequest::new(cid(), grace).unwrap()).unwrap();
+        assert_eq!(stop.state(), ContainerState::Stopped);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         let wait = WaitExitRequest::new(cid(), grace).unwrap();
         assert_eq!(
             rt.wait_exit(&wait).unwrap_err().code(),
             ErrorCode::Unimplemented
         );
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let st = rt.state(&StateRequest::new(cid())).unwrap();
-        assert_eq!(st.state(), ContainerState::Stopped);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

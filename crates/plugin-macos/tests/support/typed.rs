@@ -62,6 +62,7 @@ pub fn unimplemented_ops(id: &str) -> [RuntimeRequest; 3] {
             id: rid(id),
             signal: RuntimeSignal::new(9).expect("signal"),
             target: RuntimeKillTarget::Init,
+            stop_intent: false,
         }),
         RuntimeRequest::Delete(DeleteBody {
             id: rid(id),

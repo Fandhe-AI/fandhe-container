@@ -67,6 +67,7 @@ pub trait ContainerRuntime: Send + Sync {
     ///
     /// CLI の `stop` サブコマンド（CLI-1）と CRI `StopContainer` に対応する。
     /// 猶予は呼び出し側が明示し、無期限には待たない（REPAIR-5）。
+    /// 戻り値は `Stopped` とは限らない（plugin 境界の proxy は SIGKILL の後の終了を待たない。#4692）。
     fn stop(&self, req: &StopRequest) -> Result<ContainerStatus, TraitError>;
 
     /// 停止済みコンテナの資源を解放する。`force` 指定時は実行中でも停止してから削除する。
@@ -99,40 +100,51 @@ pub trait ContainerRuntime: Send + Sync {
     /// 照会するだけの代替で、終了通知は使わない。終了通知を持つ実装（supervisor の終了通知など）は
     /// 上書きしてイベント駆動にしてよい。上書きする実装も、期限と取り消しを有界の刻みで守り、
     /// `Stopped` 以外を返さない契約を負う。plugin 境界の proxy（#1869・#4664）は往復を止められず
-    /// 期限と取り消しの刻みを守れないため、W9（#4692）まで `Unimplemented` を返す。
+    /// 期限と取り消しの刻みを守れないため、#4692 の後続まで `Unimplemented` を返す。
     fn wait_exit(&self, req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
-        const CANCEL_SLICE: Duration = Duration::from_millis(10);
-        let deadline = Instant::now()
-            .checked_add(req.timeout())
-            .ok_or_else(|| TraitError::new(ErrorCode::Internal, "wait deadline overflow"))?;
-        let state_req = StateRequest::new(req.id().clone());
-        let cancelled = || Err(TraitError::new(ErrorCode::Unavailable, "wait cancelled"));
+        wait_exit_by_polling(self, req)?
+            .ok_or_else(|| TraitError::new(ErrorCode::Timeout, "wait exceeded its deadline"))
+    }
+}
+
+/// [`ContainerRuntime::wait_exit`] の既定の本体（`state` の照会の繰り返し。REPAIR-3・REPAIR-5）。
+///
+/// 既定の本体と、`wait_exit` を上書きしたうえで同じ照会を使う実装（plugin 境界の proxy の stop。
+/// W9・#4692）が共有する。契約は [`ContainerRuntime::wait_exit`] の doc のとおりだが、照会自身の期限切れは
+/// `Ok(None)` で返す（`state` が返した `Timeout` の `Err` と区別するため。#4692）。既定の `wait_exit` が
+/// `None` を `Timeout` へ写す。
+pub(crate) fn wait_exit_by_polling<R: ContainerRuntime + ?Sized>(
+    rt: &R,
+    req: &WaitExitRequest<'_>,
+) -> Result<Option<ContainerStatus>, TraitError> {
+    const CANCEL_SLICE: Duration = Duration::from_millis(10);
+    let deadline = Instant::now()
+        .checked_add(req.timeout())
+        .ok_or_else(|| TraitError::new(ErrorCode::Internal, "wait deadline overflow"))?;
+    let state_req = StateRequest::new(req.id().clone());
+    let cancelled = || Err(TraitError::new(ErrorCode::Unavailable, "wait cancelled"));
+    loop {
+        if req.is_cancelled() {
+            return cancelled();
+        }
+        let st = rt.state(&state_req)?;
+        if st.state() == ContainerState::Stopped {
+            return Ok(Some(st));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let sleep_end = now + req.poll_interval().min(deadline - now);
         loop {
             if req.is_cancelled() {
                 return cancelled();
             }
-            let st = self.state(&state_req)?;
-            if st.state() == ContainerState::Stopped {
-                return Ok(st);
-            }
             let now = Instant::now();
-            if now >= deadline {
-                return Err(TraitError::new(
-                    ErrorCode::Timeout,
-                    "wait exceeded its deadline",
-                ));
+            if now >= sleep_end {
+                break;
             }
-            let sleep_end = now + req.poll_interval().min(deadline - now);
-            loop {
-                if req.is_cancelled() {
-                    return cancelled();
-                }
-                let now = Instant::now();
-                if now >= sleep_end {
-                    break;
-                }
-                thread::sleep(CANCEL_SLICE.min(sleep_end - now));
-            }
+            thread::sleep(CANCEL_SLICE.min(sleep_end - now));
         }
     }
 }
@@ -522,6 +534,7 @@ pub struct KillRequest {
     id: ContainerId,
     signal: Signal,
     target: KillTarget,
+    stop_intent: bool,
 }
 
 impl KillRequest {
@@ -534,6 +547,7 @@ impl KillRequest {
             id,
             signal,
             target: KillTarget::Init,
+            stop_intent: false,
         }
     }
 
@@ -546,6 +560,7 @@ impl KillRequest {
             id,
             signal,
             target: KillTarget::AllProcesses,
+            stop_intent: false,
         })
     }
 
@@ -575,6 +590,28 @@ impl KillRequest {
     /// 送信先（init のみ / cgroup 全体）を返す。
     pub fn target(&self) -> KillTarget {
         self.target
+    }
+
+    /// 停止の意図つきにする（plugin 境界の proxy の stop が分けて送る kill。SUP-9・#4692）。
+    /// 受け手は意図なしの kill と区別し、再起動の方針の対象から外す（plugin-cri は stop と同じ signaler）。
+    ///
+    /// 意図を受けられるのは init だけ。[`KillTarget::AllProcesses`] は [`ErrorCode::InvalidArgument`] で
+    /// 拒否する（cgroup 全体の kill は signaler を通らず、意図を supervisor へ残せないため。組を作れなく
+    /// して、受け手の kill の副作用より前に止める検査の 1 か所）。
+    pub fn with_stop_intent(mut self) -> Result<Self, TraitError> {
+        if self.target == KillTarget::AllProcesses {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "stop intent supports only the init process",
+            ));
+        }
+        self.stop_intent = true;
+        Ok(self)
+    }
+
+    /// 停止の意図つきかを返す（既定は偽）。
+    pub fn stop_intent(&self) -> bool {
+        self.stop_intent
     }
 }
 
@@ -1193,6 +1230,20 @@ impl DeleteResponse {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// SUP-9・#4692: 停止の意図は init の kill だけが受け、cgroup 全体の kill との組は作れない。
+    #[test]
+    fn sup9_4692_stop_intent_rejects_all_processes() {
+        let id = ContainerId::new("c1").expect("id");
+        let init = KillRequest::new(id.clone(), Signal::SIGTERM)
+            .with_stop_intent()
+            .expect("init");
+        assert!(init.stop_intent());
+        let all = KillRequest::all_processes(id, Signal::SIGKILL).expect("sigkill");
+        let err = all.with_stop_intent().expect_err("all processes");
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(err.message(), "stop intent supports only the init process");
+    }
 
     /// CRI-5・CORE-4: `KillRequest` の送信先。`new` は init、`all_processes` は SIGKILL だけ受ける。
     #[test]

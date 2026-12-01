@@ -532,7 +532,10 @@ impl SupervisedLifecycle {
         }
     }
 
-    /// 意図なしの signaler で `req` のシグナルを 1 回送る（終了は待たない）。
+    /// `req` のシグナルを 1 回送る（終了は待たない）。既定は意図なしの signaler、[`KillRequest::stop_intent`]
+    /// なら stop と同じ意図つきの signaler（plugin 境界の proxy が stop を kill に分けて送る形。SUP-9・#4692）。
+    /// `AllProcesses` の kill は signaler を通らないため、意図つきの組は [`KillRequest::with_stop_intent`] が
+    /// 作らせない。
     pub fn kill(
         &self,
         store: &dyn StateStore,
@@ -540,7 +543,11 @@ impl SupervisedLifecycle {
         req: &KillRequest,
     ) -> Result<ContainerStatus, TraitError> {
         self.reap();
-        let signaler = self.signalers.plain(store);
+        let signaler = if req.stop_intent() {
+            self.signalers.for_stop(store)
+        } else {
+            self.signalers.plain(store)
+        };
         kill(store, recorder, &signaler, req, &KillTimeout::default()).map_err(to_trait_error)
     }
 

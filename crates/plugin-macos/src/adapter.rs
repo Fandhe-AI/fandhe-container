@@ -1488,6 +1488,7 @@ mod tests {
                     id: rid("a"),
                     signal: RuntimeSignal::new(9).expect("signal"),
                     target: RuntimeKillTarget::Init,
+                    stop_intent: false,
                 }),
                 RuntimeRequest::Delete(DeleteBody {
                     id: rid("a"),

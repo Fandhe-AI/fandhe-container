@@ -47,6 +47,7 @@ fn requests() -> Vec<(RuntimeRequest, &'static str)> {
                 id: id(),
                 signal: RuntimeSignal::new(9).expect("signal"),
                 target: RuntimeKillTarget::AllProcesses,
+                stop_intent: false,
             }),
             r#"{"request":{"id":1,"body":{"kill":{"id":"web-1","signal":9,"target":"all_processes"}}}}"#,
         ),

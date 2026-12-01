@@ -219,12 +219,14 @@ pub(super) fn record_op(recorder: &OpRecorder, op_name: &str, ok: bool, started:
 ///
 /// 非 Linux では plugin 解決の失敗（`plugin_backend::BackendFailure`）を先に拾い、「未導入」と「信頼性検証の
 /// 拒否」などを区別できる固定文言の識別子で出す（C1・TASK-79.4 追補）。照合は `plugin_backend` の固定文言表との
-/// 完全一致のみで、一致時に出すのはその `&'static str` 定数だけ。core の `TraitError::message`
+/// 完全一致のみ（コードは表のもの。発見の失敗だけは走査の 3 コードも受ける。#4705）で、一致時に出すのはその
+/// `&'static str` 定数と元のコードだけ。core の `TraitError::message`
 /// （`--root` 不正・発見の I/O エラー等を含む）は出力へ流さず、表に無い失敗は従来の汎用文言に落とす。
 pub(super) fn store_open_failure(e: &TraitError) -> CliExit {
     #[cfg(not(target_os = "linux"))]
     if let Some(kind) = super::plugin_backend::BackendFailure::classify(e) {
-        return CliExit::Error(crate::error::CliError::new(kind.code(), kind.message()));
+        // 元のコードで出す（発見の失敗は走査のコードを保つ。他の種別は表のコードと同じ。#4705）。
+        return CliExit::Error(crate::error::CliError::new(e.code(), kind.message()));
     }
     match e.code() {
         ErrorCode::NotFound => CliExit::state_root_parent_not_found(),
@@ -515,6 +517,35 @@ mod tests {
         assert_eq!(
             stderr_line(&e),
             "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"failed precondition\"}\n"
+        );
+    }
+
+    /// PLUG-11・#4705（Bugbot の指摘）: 発見の失敗は走査のコード（権限 6・上限 5・その他 1）を保ったまま
+    /// 届くため、3 つのコードのどれでも `list`・`logs`（`inspect`・`state` も同じ `store_open_failure`）が
+    /// 発見の失敗の固定文言を出し、コードと終了コードは元のまま。文言が一致しても他のコードは汎用文言のまま。
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn plug11_4705_discovery_failure_keeps_code_and_fixed_message() {
+        use super::super::plugin_backend::BackendFailure;
+        let msg = BackendFailure::DiscoveryFailed.message();
+        for (code, name, exit) in [
+            (ErrorCode::PermissionDenied, "PERMISSION_DENIED", 6),
+            (ErrorCode::FailedPrecondition, "FAILED_PRECONDITION", 5),
+            (ErrorCode::Internal, "INTERNAL", 1),
+        ] {
+            let e = store_open_failure(&TraitError::new(code, msg));
+            assert_eq!(e.exit_code(), exit, "{code:?}");
+            assert_eq!(
+                stderr_line(&e),
+                format!(
+                    "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"{name}\",\"message\":\"platform backend plugin discovery failed\"}}\n"
+                )
+            );
+        }
+        let e = store_open_failure(&TraitError::new(ErrorCode::Unavailable, msg));
+        assert_eq!(
+            stderr_line(&e),
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNAVAILABLE\",\"message\":\"unavailable\"}\n"
         );
     }
 

@@ -48,6 +48,7 @@
 //! plugin 解決の失敗は [`BackendFailure`] の閉じた列挙と固定文言表（SSOT）に集約する。create 系は文言がそのまま
 //! stderr へ届き、`list` / `logs` は `list_logs::store_open_failure` が [`BackendFailure::classify`] で
 //! 表との完全一致を確かめたときだけ同じ定数を出す（「未導入」と「信頼性検証の拒否」を区別できる）。
+//! 発見の失敗だけは走査の 3 コードも受け、コードは元のまま出す（#4705）。
 //! 表に無い失敗（`--root` 不正・発見の I/O エラー等）は従来どおり汎用文言に落とし、core の
 //! `TraitError::message` を出力へ流さない。
 //!
@@ -160,13 +161,27 @@ impl BackendFailure {
         TraitError::new(self.code(), self.message())
     }
 
-    /// コードと文言が表と完全一致するときだけ種別を返す（それ以外は `None`）。
+    /// 種別が受けるコードか。表のコードに加え、[`Self::DiscoveryFailed`] だけは入口が保つ走査のコード
+    /// （[`DISCOVERY_CODES`]。[`error_for_open`]）も受ける（#4705）。
+    fn accepts(self, code: ErrorCode) -> bool {
+        code == self.code() || (self == Self::DiscoveryFailed && DISCOVERY_CODES.contains(&code))
+    }
+
+    /// 文言が表と完全一致し、コードをその種別が受けるときだけ種別を返す（それ以外は `None`）。
+    /// 呼び出し側は種別の文言と元のコード（`e.code()`）で出す。
     pub(super) fn classify(e: &TraitError) -> Option<Self> {
         Self::ALL
             .into_iter()
-            .find(|k| k.code() == e.code() && k.message() == e.message())
+            .find(|k| k.message() == e.message() && k.accepts(e.code()))
     }
 }
+
+/// 発見の走査の失敗が保つコード（読めない探索先・上限超過・その他。core の `BackendOpenError::discovery_failed`）。
+const DISCOVERY_CODES: [ErrorCode; 3] = [
+    ErrorCode::PermissionDenied,
+    ErrorCode::FailedPrecondition,
+    ErrorCode::Internal,
+];
 
 const MSG_NOT_INSTALLED: &str = "platform backend plugin is not installed";
 const MSG_TRUST_NOT_PERFORMED_ON_HOST: &str =
@@ -987,15 +1002,12 @@ mod tests {
             assert_eq!(failure_for_open(Err(kind)), want, "{kind:?}");
         }
         assert_eq!(failure_for_open(Ok(())), F::DetachedLifecycleUnsupported);
-        // 発見の失敗は走査のコードを保ち、文言は固定。他の種別は表のコード。
-        for code in [
-            ErrorCode::PermissionDenied,
-            ErrorCode::FailedPrecondition,
-            ErrorCode::Internal,
-        ] {
+        // 発見の失敗は走査のコードを保ち、文言は固定。逆引きも同じ種別に戻る。他の種別は表のコード。
+        for code in DISCOVERY_CODES {
             let e = error_for_open(Err(BackendOpenError::discovery_failed(code)));
             assert_eq!(e.code(), code);
             assert_eq!(e.message(), "platform backend plugin discovery failed");
+            assert_eq!(BackendFailure::classify(&e), Some(F::DiscoveryFailed));
         }
         for kind in K::ALL.iter().filter(|k| **k != K::DiscoveryFailed) {
             let want = failure_for_open(Err(*kind));
@@ -1081,7 +1093,8 @@ mod tests {
         }
     }
 
-    /// C1: 表の逆引きは完全一致のみ。任意の文言・別コードは `None`（出力へ素通ししない）。
+    /// C1: 表の逆引きは文言の完全一致と種別が受けるコード（発見の失敗だけは走査の 3 コード。#4705）のみ。
+    /// 任意の文言・別コードは `None`（出力へ素通ししない）。
     #[test]
     fn c1_classify_round_trips_and_rejects_others() {
         for k in BackendFailure::ALL {
@@ -1094,6 +1107,11 @@ mod tests {
                 "platform backend plugin is not installed",
             ),
             TraitError::new(ErrorCode::FailedPrecondition, "detail"),
+            // 発見の失敗の文言でも、走査のコード（#4705）以外は逆引きしない。
+            TraitError::new(
+                ErrorCode::Unavailable,
+                "platform backend plugin discovery failed",
+            ),
             // 表から消えた旧文言は逆引きされない（#1867）。
             TraitError::new(
                 ErrorCode::Unimplemented,

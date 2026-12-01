@@ -44,7 +44,7 @@
 //!   未実装のため、非 Linux の全コマンドは候補なしで `FAILED_PRECONDITION`（5）、
 //!   候補ありでも `PERMISSION_DENIED`（6）か `UNIMPLEMENTED`（8）で fail-closed に失敗する。plugin 解決の失敗の
 //!   `message` は `plugin_backend` の固定文言表で、「未導入」と「信頼性検証の拒否」を区別できる。create 系はそのまま、
-//!   `list` / `logs` は `list_logs::store_open_failure` が表との完全一致で拾って出す（setup は plugin 解決を通らず対象外。C1）。
+//!   `list` / `logs` は `list_logs::store_open_failure` が表との完全一致で拾って出す（発見の失敗は走査のコードのまま。setup は plugin 解決を通らず対象外。C1）。
 //! - エラー形式: 全コマンドの失敗は [`CliExit`] 経由で構造化エラー（`code` / `message`・非ゼロ終了コード）に統一済み（TASK-95.2・ERR-1）。
 //!   ライフサイクル操作の失敗のみ ERR-2 の `op` 付き形式（`oci_runtime_error`）を保つ。どちらも core の `LogLine`（ERR-4・TASK-98.2・#3120）で組み、CLI 全般の失敗は `{"level":"error","event":"cli_error","code","message"[,"truncated"]}`。
 

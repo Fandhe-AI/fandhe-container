@@ -76,7 +76,7 @@
 //!   TASK-32.3・CORE-3 は実装済み。TASK-32.4 は fork 後の子の `cgroup.procs` 参加フック `CgroupJoin` まで実装済みで、本番 launcher 側の受け口（`ProductionLauncher` の `cgroup_join_source`。#1816）も実装済み。start 経路の supervisor からの供給の結線は #1717。デバイス cgroup の eBPF 命令列の組み立て〔#1678〕まで実装済みで、ロード・アタッチは未実装）
 //! - `plugin`: `plugin` feature 配下の境界基盤型の再エクスポートと、照合済み fd から起動対象を作る変換
 //!   `HashVerifiedPluginFile::into_launch_target`（PLUG-3・TASK-111.1・#262・PLUG-11・#1857）。
-//!   本番で起動対象を作るのは `plugin_backend::open_backend_runtime` だけ（cli からの配線は W8）
+//!   本番で起動対象を作るのは `plugin_backend::open_backend_runtime` だけ（cli の macOS 経路から呼ぶ。#4705）
 //! - `plugin_backend`: `plugin` feature 配下のバックエンド plugin とのランタイム RPC のセッション（`MessageId` の
 //!   採番・応答の id とエンベロープの検証・違反時の `DataLoss` とセッションの破棄・呼び出しごとの `OpRecorder` への記録〔REPAIR-4〕）と、`PluginErrorCode` から
 //!   `ErrorCode` への写像（固定文言。PLUG-1・PLUG-12・REPAIR-5・ERR-1・#4663）、`ContainerRuntime` の proxy `PluginContainerRuntime` と

@@ -32,11 +32,14 @@
 //! - 許可済みハッシュ一覧: 候補が見つかった後で core の `ScopedAllowlists::load_default` で呼び出しごとに読み、
 //!   候補を自分のスコープの一覧だけで照合する（#4697・I5。設計は `docs/design/plugin-hash-allowlist.md`・#2231）。
 //!   スコープの一覧が無いときの拒否は `AllowlistMissing`、一覧が読めない・信頼できない・不正なら
-//!   `AllowlistUntrustedOrMalformed` に写す（#2231 の決定 (10)）。core の入口 `open_backend_runtime` は呼ばない
-//!   （入口は一覧が無いことを検証の拒否と区別せず、入口の呼び出しと `NotInvokable` の分け直しは W8・#4705）。
+//!   `AllowlistUntrustedOrMalformed` に写す（#2231 の決定 (10)）。
 //!   macOS の既定の user の置き場所は祖先（ホーム）の既定の拡張 ACL で拒否されうる（扱いは #3110）。
-//! - 検証を通過した plugin の起動と RPC は未実装。core 側の型つき `ContainerRuntime` proxy と spawn の配線は
-//!   #1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕、CLI 経由の 3 OS 最終確認は TASK-125。RPC を配線する際は REPAIR-5 のタイムアウトを必須とする。
+//! - macOS（`plugin` feature あり）は、発見・一覧・検証・監査・計測を core の入口 `open_backend_runtime` に任せ、
+//!   入口の失敗の種別を [`BackendFailure`] へ写す（#4705・plugin-backend-wiring.md 4.10）。peer 拒否の監査の中継は
+//!   `PeerAuditTarget::Unavailable` を渡す（往復が無い間は中継の子を作らない）。入口が開けても往復は未配線のため
+//!   `DetachedLifecycleUnsupported` で止まる（往復と中継の配線は W7・#4691 の後）。Windows は従来どおり
+//!   この関数の中で発見・検証し、`TrustNotPerformedOnHost` で止まる。
+//! - CLI 経由の 3 OS 最終確認は TASK-125。RPC を配線する際は REPAIR-5 のタイムアウトを必須とする。
 //!
 //! したがって [`backend_failure`] は現状必ず失敗を返す。
 //!
@@ -45,6 +48,7 @@
 //! plugin 解決の失敗は [`BackendFailure`] の閉じた列挙と固定文言表（SSOT）に集約する。create 系は文言がそのまま
 //! stderr へ届き、`list` / `logs` は `list_logs::store_open_failure` が [`BackendFailure::classify`] で
 //! 表との完全一致を確かめたときだけ同じ定数を出す（「未導入」と「信頼性検証の拒否」を区別できる）。
+//! 発見の失敗だけは走査の 3 コードも受け、コードは元のまま出す（#4705）。
 //! 表に無い失敗（`--root` 不正・発見の I/O エラー等）は従来どおり汎用文言に落とし、core の
 //! `TraitError::message` を出力へ流さない。
 //!
@@ -58,10 +62,17 @@
 //!   写し、パス・plugin 名を出力へ反射しないこと（配線時のレビュー観点）。
 
 use std::io::Write;
+#[cfg(feature = "plugin")]
+use std::sync::Arc;
 
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink, FileAuditSink};
 use fandhe_container_core::logging::{LogEvent, LogFields, LogLine, LogValue, encode_json_line};
 use fandhe_container_core::observability::OpRecorder;
+#[cfg(feature = "plugin")]
+use fandhe_container_core::plugin_backend::{
+    BackendKind, BackendOpenError, BackendOpenErrorKind, BackendOpenOptions, PeerAuditTarget,
+    open_backend_runtime,
+};
 use fandhe_container_core::plugin_discovery::{
     DiscoveryOptions, DiscoveryReport, PathSearchPolicy, ScopedAllowlists,
     discover_default_with_options, write_path_warnings,
@@ -88,25 +99,42 @@ pub(super) enum BackendFailure {
     AllowlistMissing,
     /// 許可済みハッシュ一覧が読めない・信頼できない・不正（#2231 の決定 (6)(10)・I5）。
     AllowlistUntrustedOrMalformed,
+    /// 発見の走査が失敗した（core の入口の `DiscoveryFailed`。#4705）。コードの表の `Internal` は既定で、
+    /// 入口の経路は走査のコード（権限 6・上限 5・その他 1）を保つ（[`error_for_open`]）。
+    DiscoveryFailed,
+    /// 検証を通過した plugin の起動対象・セッションを作れなかった（core の入口の `LaunchFailed`。#4705）。
+    LaunchFailed,
+    /// 検証を通過して開けたが、都度起動（段階 1・設計 4.4 の A）ではコマンドをまたいでコンテナを保てないため
+    /// 往復せずに止める（#4705。常駐の保持役は段階 2・#370）。
+    DetachedLifecycleUnsupported,
+    /// 起動の配線を持たない構成（`plugin` feature 無効の macOS・Windows）で検証を通過した。
+    /// `plugin` feature 有効の macOS は core の入口を通るため返さない（#4705）。
     NotInvokable,
     NoBackend,
 }
 
 impl BackendFailure {
     /// 全 variant（`classify` の走査対象。表の追加漏れをテストで検出する）。
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::NotInstalled,
         Self::TrustNotPerformedOnHost,
         Self::Untrusted,
         Self::AllowlistMissing,
         Self::AllowlistUntrustedOrMalformed,
+        Self::DiscoveryFailed,
+        Self::LaunchFailed,
+        Self::DetachedLifecycleUnsupported,
         Self::NotInvokable,
         Self::NoBackend,
     ];
 
     pub(super) fn code(self) -> ErrorCode {
         match self {
-            Self::NotInstalled | Self::AllowlistMissing => ErrorCode::FailedPrecondition,
+            Self::NotInstalled | Self::AllowlistMissing | Self::DetachedLifecycleUnsupported => {
+                ErrorCode::FailedPrecondition
+            }
+            Self::DiscoveryFailed => ErrorCode::Internal,
+            Self::LaunchFailed => ErrorCode::Unavailable,
             Self::TrustNotPerformedOnHost | Self::NotInvokable | Self::NoBackend => {
                 ErrorCode::Unimplemented
             }
@@ -121,6 +149,9 @@ impl BackendFailure {
             Self::Untrusted => MSG_UNTRUSTED,
             Self::AllowlistMissing => MSG_ALLOWLIST_MISSING,
             Self::AllowlistUntrustedOrMalformed => MSG_ALLOWLIST_UNTRUSTED_OR_MALFORMED,
+            Self::DiscoveryFailed => MSG_DISCOVERY_FAILED,
+            Self::LaunchFailed => MSG_LAUNCH_FAILED,
+            Self::DetachedLifecycleUnsupported => MSG_DETACHED_LIFECYCLE_UNSUPPORTED,
             Self::NotInvokable => MSG_NOT_INVOKABLE,
             Self::NoBackend => MSG_NO_BACKEND,
         }
@@ -130,13 +161,27 @@ impl BackendFailure {
         TraitError::new(self.code(), self.message())
     }
 
-    /// コードと文言が表と完全一致するときだけ種別を返す（それ以外は `None`）。
+    /// 種別が受けるコードか。表のコードに加え、[`Self::DiscoveryFailed`] だけは入口が保つ走査のコード
+    /// （[`DISCOVERY_CODES`]。[`error_for_open`]）も受ける（#4705）。
+    fn accepts(self, code: ErrorCode) -> bool {
+        code == self.code() || (self == Self::DiscoveryFailed && DISCOVERY_CODES.contains(&code))
+    }
+
+    /// 文言が表と完全一致し、コードをその種別が受けるときだけ種別を返す（それ以外は `None`）。
+    /// 呼び出し側は種別の文言と元のコード（`e.code()`）で出す。
     pub(super) fn classify(e: &TraitError) -> Option<Self> {
         Self::ALL
             .into_iter()
-            .find(|k| k.code() == e.code() && k.message() == e.message())
+            .find(|k| k.message() == e.message() && k.accepts(e.code()))
     }
 }
+
+/// 発見の走査の失敗が保つコード（読めない探索先・上限超過・その他。core の `BackendOpenError::discovery_failed`）。
+const DISCOVERY_CODES: [ErrorCode; 3] = [
+    ErrorCode::PermissionDenied,
+    ErrorCode::FailedPrecondition,
+    ErrorCode::Internal,
+];
 
 const MSG_NOT_INSTALLED: &str = "platform backend plugin is not installed";
 const MSG_TRUST_NOT_PERFORMED_ON_HOST: &str =
@@ -145,6 +190,10 @@ const MSG_UNTRUSTED: &str = "platform backend plugin failed trust verification";
 const MSG_ALLOWLIST_MISSING: &str = "plugin hash allowlist is missing";
 const MSG_ALLOWLIST_UNTRUSTED_OR_MALFORMED: &str =
     "plugin hash allowlist is untrusted or malformed";
+const MSG_DISCOVERY_FAILED: &str = "platform backend plugin discovery failed";
+const MSG_LAUNCH_FAILED: &str = "platform backend plugin could not be launched";
+const MSG_DETACHED_LIFECYCLE_UNSUPPORTED: &str =
+    "platform backend plugin cannot keep containers across commands";
 const MSG_NOT_INVOKABLE: &str = "plugin backend invocation is not implemented";
 const MSG_NO_BACKEND: &str = "no platform backend plugin exists for this platform";
 
@@ -364,6 +413,10 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
         PathSearchPolicy::Disabled
     };
     let options = DiscoveryOptions::new().with_path_search(policy);
+    #[cfg(feature = "plugin")]
+    if backend == BackendPlugin::Macos {
+        return open_through_core(global, options);
+    }
     match discover_default_with_options(&options) {
         Ok(report) => {
             let mut err = std::io::stderr();
@@ -373,8 +426,7 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
             let sink = production_audit_sink(global);
             // 一覧の読み込みの記録は、他のコマンドと同じ op ログの出力経路へ渡す（REPAIR-4・#4697）。
             // 呼び出し元には記録器を持たないコマンドもあるため、全経路が通るここで書く。ここへ来るのは
-            // macOS・Windows だけで、両 OS の op ログのファイル出力は現状 `open_op_log` が拒否する（fail-closed）ため
-            // 実際には何も書かれない。出力は `open_op_log` の両 OS 対応と同時に有効になる。
+            // Windows と plugin 無効の macOS だけ（出力先は `open_op_log` が安全に開く。#4996）。
             let recorder = OpRecorder::new();
             let e = backend_failure(
                 backend,
@@ -387,6 +439,73 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
             e
         }
         Err(e) => e,
+    }
+}
+
+/// macOS（`plugin` feature 有効）の本番経路: core の入口 `open_backend_runtime` で発見 → 検証 → 起動対象の作成
+/// → proxy まで進め、結果を [`error_for_open`] でエラーへ写す（#4705・設計 4.1・4.4）。
+///
+/// 開けても往復しない（段階 1 の都度起動ではコマンドをまたいでコンテナを保てない。4.4 の A）。往復が無いので
+/// peer 認証の拒否も起きず、中継は作らず [`PeerAuditTarget::Unavailable`] を渡す（中継を作る関数と配線は、往復を
+/// 足す PR〔W7・#4691 の後〕でまとめて入れる）。`PATH` 警告は入口が stderr へ先に書き、エラー行は呼び出し元が
+/// 最後に書く（#3119）。記録器の内容（入口の成否と内訳・一覧の読み込み）は op ログの出力経路へ渡す（REPAIR-4）。
+///
+/// 既知の挙動（往復を足す PR まで）: 入口は開く前に runtime directory を解決・作成するため、`XDG_RUNTIME_DIR`
+/// が不正・基底が信頼できないときは検証を通っても `LaunchFailed`（9）になり、作った directory は残る。
+#[cfg(feature = "plugin")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitError {
+    let sink = production_audit_sink(global);
+    let recorder = Arc::new(OpRecorder::new());
+    let mut err = std::io::stderr();
+    let opened = open_backend_runtime(
+        BackendKind::Macos,
+        BackendOpenOptions {
+            discovery,
+            warnings: &mut err,
+            sink: sink.as_ref(),
+            peer_audit: PeerAuditTarget::Unavailable,
+            recorder: Arc::clone(&recorder),
+        },
+    );
+    let _ = err.flush();
+    // 開けたランタイムは往復せずに捨てる（都度起動のため子はまだ無い）。
+    let error = error_for_open(opened.map(drop));
+    export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
+    error
+}
+
+/// 入口の結果からエラーへの写像。文言は [`failure_for_open`] の固定文言表から取り、発見の失敗だけはコードを
+/// 走査の原因（権限 6・上限 5・その他 1）のまま保つ（旧経路と同じ終了コード。#4705）。
+#[cfg(feature = "plugin")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn error_for_open(opened: Result<(), BackendOpenError>) -> TraitError {
+    let failure = failure_for_open(opened.map_err(|e| e.kind()));
+    let code = match opened {
+        Err(e) if failure == BackendFailure::DiscoveryFailed => e.code(),
+        _ => failure.code(),
+    };
+    TraitError::new(code, failure.message())
+}
+
+/// core の入口の結果から失敗の分類への写像（#4705）。入口の文言は使わず、種別だけを本 module の固定文言表へ写す
+/// （C2）。種別は `#[non_exhaustive]` ではないが、追加時は試験の全件表が落ちる。
+///
+/// `UnsupportedHost` は macOS では起きない（入口の対象外ホスト）が、写すなら [`BackendFailure::NoBackend`]。
+#[cfg(feature = "plugin")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn failure_for_open(opened: Result<(), BackendOpenErrorKind>) -> BackendFailure {
+    use BackendOpenErrorKind as K;
+    match opened {
+        Ok(()) => BackendFailure::DetachedLifecycleUnsupported,
+        Err(K::UnsupportedHost) => BackendFailure::NoBackend,
+        Err(K::DiscoveryFailed) => BackendFailure::DiscoveryFailed,
+        Err(K::NotInstalled) => BackendFailure::NotInstalled,
+        Err(K::AllowlistUnavailable) => BackendFailure::AllowlistUntrustedOrMalformed,
+        Err(K::AllowlistMissing) => BackendFailure::AllowlistMissing,
+        Err(K::Untrusted) => BackendFailure::Untrusted,
+        Err(K::TrustNotPerformed) => BackendFailure::TrustNotPerformedOnHost,
+        Err(K::LaunchFailed) => BackendFailure::LaunchFailed,
     }
 }
 
@@ -861,6 +980,57 @@ mod tests {
         }
     }
 
+    /// PLUG-11・#4705: core の入口の結果から失敗の分類への写像を全種別で固定する。開けたら往復せず
+    /// `DetachedLifecycleUnsupported`（設計 4.4 の A）。一覧の 2 値は I5（#4697）の分類のまま。
+    #[cfg(feature = "plugin")]
+    #[test]
+    fn plug11_4705_open_result_mapping_is_exact() {
+        use BackendFailure as F;
+        use BackendOpenErrorKind as K;
+        let table = [
+            (K::UnsupportedHost, F::NoBackend),
+            (K::DiscoveryFailed, F::DiscoveryFailed),
+            (K::NotInstalled, F::NotInstalled),
+            (K::AllowlistUnavailable, F::AllowlistUntrustedOrMalformed),
+            (K::AllowlistMissing, F::AllowlistMissing),
+            (K::Untrusted, F::Untrusted),
+            (K::TrustNotPerformed, F::TrustNotPerformedOnHost),
+            (K::LaunchFailed, F::LaunchFailed),
+        ];
+        assert_eq!(table.len(), K::ALL.len());
+        for (kind, want) in table {
+            assert_eq!(failure_for_open(Err(kind)), want, "{kind:?}");
+        }
+        assert_eq!(failure_for_open(Ok(())), F::DetachedLifecycleUnsupported);
+        // 発見の失敗は走査のコードを保ち、文言は固定。逆引きも同じ種別に戻る。他の種別は表のコード。
+        for code in DISCOVERY_CODES {
+            let e = error_for_open(Err(BackendOpenError::discovery_failed(code)));
+            assert_eq!(e.code(), code);
+            assert_eq!(e.message(), "platform backend plugin discovery failed");
+            assert_eq!(BackendFailure::classify(&e), Some(F::DiscoveryFailed));
+        }
+        for kind in K::ALL.iter().filter(|k| **k != K::DiscoveryFailed) {
+            let want = failure_for_open(Err(*kind));
+            let e = error_for_open(Err(BackendOpenError::from(*kind)));
+            assert_eq!(
+                (e.code(), e.message()),
+                (want.code(), want.message()),
+                "{kind:?}"
+            );
+        }
+        let e = error_for_open(Ok(()));
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+        // 終了コード: 開けたら 5、起動できなければ 9、発見の失敗は 1。
+        for (f, exit) in [
+            (F::DetachedLifecycleUnsupported, 5),
+            (F::LaunchFailed, 9),
+            (F::DiscoveryFailed, 1),
+        ] {
+            let e = crate::error::CliError::new(f.code(), f.message());
+            assert_eq!(e.exit_code().get(), exit, "{f:?}");
+        }
+    }
+
     /// C1・REPAIR-12: 失敗種別ごとのコードと文言を具体値で固定する。
     #[test]
     fn c1_backend_failure_table_is_exact() {
@@ -891,6 +1061,21 @@ mod tests {
                 "plugin hash allowlist is untrusted or malformed",
             ),
             (
+                BackendFailure::DiscoveryFailed,
+                ErrorCode::Internal,
+                "platform backend plugin discovery failed",
+            ),
+            (
+                BackendFailure::LaunchFailed,
+                ErrorCode::Unavailable,
+                "platform backend plugin could not be launched",
+            ),
+            (
+                BackendFailure::DetachedLifecycleUnsupported,
+                ErrorCode::FailedPrecondition,
+                "platform backend plugin cannot keep containers across commands",
+            ),
+            (
                 BackendFailure::NotInvokable,
                 ErrorCode::Unimplemented,
                 "plugin backend invocation is not implemented",
@@ -908,7 +1093,8 @@ mod tests {
         }
     }
 
-    /// C1: 表の逆引きは完全一致のみ。任意の文言・別コードは `None`（出力へ素通ししない）。
+    /// C1: 表の逆引きは文言の完全一致と種別が受けるコード（発見の失敗だけは走査の 3 コード。#4705）のみ。
+    /// 任意の文言・別コードは `None`（出力へ素通ししない）。
     #[test]
     fn c1_classify_round_trips_and_rejects_others() {
         for k in BackendFailure::ALL {
@@ -921,6 +1107,11 @@ mod tests {
                 "platform backend plugin is not installed",
             ),
             TraitError::new(ErrorCode::FailedPrecondition, "detail"),
+            // 発見の失敗の文言でも、走査のコード（#4705）以外は逆引きしない。
+            TraitError::new(
+                ErrorCode::Unavailable,
+                "platform backend plugin discovery failed",
+            ),
             // 表から消えた旧文言は逆引きされない（#1867）。
             TraitError::new(
                 ErrorCode::Unimplemented,
@@ -931,7 +1122,7 @@ mod tests {
         }
     }
 
-    /// C1: 5 文言は互いに異なり、汎用文言（`failure_message`）とも一致しない。
+    /// C1: 文言は互いに異なり、汎用文言（`failure_message`）とも一致しない。
     #[test]
     fn c1_backend_messages_are_distinct() {
         let msgs: Vec<&str> = BackendFailure::ALL.iter().map(|k| k.message()).collect();

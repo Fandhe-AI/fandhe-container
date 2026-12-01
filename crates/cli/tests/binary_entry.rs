@@ -4931,6 +4931,8 @@ mod op_log_macos_windows {
     }
 
     const META: &str = "{\"event\":\"op_stats_meta\",\"ops\":1,\"dropped_records\":0}";
+    /// 入口の計測 2 件の組のメタ行（macOS のみ出る）。
+    const META_TWO: &str = "{\"event\":\"op_stats_meta\",\"ops\":2,\"dropped_records\":0}";
 
     /// REPAIR-4・CLI-1: 正しい出力先には create と start の失敗の計測がこの順で 1 組ずつ追記される。
     #[test]
@@ -4941,12 +4943,27 @@ mod op_log_macos_windows {
         run_with_log(&tmp.0, &log, "start");
         let text = std::fs::read_to_string(&log).expect("op log must be written");
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 4, "{text}");
-        for (pair, op) in lines.chunks(2).zip(["create", "start"]) {
-            let stats = pair.first().copied().unwrap_or_default();
-            assert!(stats.starts_with(&group(op)), "{stats:?}");
-            assert!(stats.ends_with('}'), "{stats:?}");
-            assert_eq!(pair.get(1).copied(), Some(META), "{pair:?}");
+        // macOS は core の入口（#4705）が入口の失敗と内訳（未導入）の 2 件を先に 1 組で出す。Windows は入口を
+        // 通らず、コマンドの 1 件だけ。
+        let mut want: Vec<(String, Option<&str>)> = Vec::new();
+        for op in ["create", "start"] {
+            if cfg!(target_os = "macos") {
+                want.push((group("plugin_backend_open"), None));
+                want.push((group("plugin_backend_open_not_installed"), None));
+                want.push((String::new(), Some(META_TWO)));
+            }
+            want.push((group(op), None));
+            want.push((String::new(), Some(META)));
+        }
+        assert_eq!(lines.len(), want.len(), "{text}");
+        for (line, (prefix, exact)) in lines.iter().zip(&want) {
+            match exact {
+                Some(e) => assert_eq!(line, e, "{text}"),
+                None => {
+                    assert!(line.starts_with(prefix.as_str()), "{line:?}");
+                    assert!(line.ends_with('}'), "{line:?}");
+                }
+            }
         }
     }
 
@@ -5039,7 +5056,11 @@ mod op_log_macos_windows {
         }
         run_with_log(&tmp.0, &log, "create");
         let text = std::fs::read_to_string(&log).expect("op log must be written");
-        assert!(text.starts_with(&group("create")), "{text}");
+        // macOS は入口の計測（#4705）が先に並ぶため、行の先頭で照合する。
+        assert!(
+            text.lines().any(|l| l.starts_with(&group("create"))),
+            "{text}"
+        );
         #[cfg(target_os = "macos")]
         set_mode(&dir, 0o700);
     }

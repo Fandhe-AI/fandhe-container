@@ -287,6 +287,12 @@ fn open_unrecorded(
         .map_err(|r| kind_for_rejection(r.error.kind(), lists.for_scope(candidate.origin())))?;
     let target = verified.into_launch_target().map_err(|_| K::LaunchFailed)?;
     let dir = RuntimeDir::from_env().map_err(|_| K::LaunchFailed)?;
+    // 都度起動の socket は往復のたびに `<dir>/oneshot-<pid>-<seq>.sock`（plugin の `call_once_inner`）へ bind
+    // される。`sun_path` を超えると spawn 前の `InvalidArgument` が往復の層で `DataLoss` に畳まれ
+    // `ProtocolViolation` に化けるため、seq を u64 の最大桁にした最長の名前で先に確かめ、起動の失敗に分ける
+    // （#4705。名前の形が変わったらここも直す。超えたままでも失敗で、成功へは倒れない）。
+    dir.socket_path(&format!("oneshot-{}-{}.sock", std::process::id(), u64::MAX))
+        .map_err(|_| K::LaunchFailed)?;
     let spec = PluginLaunchSpec::new(target, Vec::new(), dir.path().to_path_buf())
         .map_err(|_| K::LaunchFailed)?;
     let mut peer_audit =
@@ -312,9 +318,9 @@ fn open_unrecorded(
 /// 期限は新しい数値を持たず、セッションの既定（`OneShotTimeout`）のまま。`recorder` へ [`BACKEND_PROBE_OP_NAME`] の
 /// 成功 / 失敗と所要時間を書き、失敗なら内訳を 1 件足す。
 ///
-/// 既知の取りこぼし: 往復の層は code だけでフレームの違反を見分けるため（`frame_violation_as_data_loss`）、plugin を
-/// 起動する前の socket パスの不正（`InvalidArgument`。macOS の長すぎる runtime directory など）も `ProtocolViolation`
-/// になる。どちらも失敗で、成功へは倒れない。
+/// socket パスが `sun_path` を超える runtime directory は [`open_backend_runtime`] が先に `LaunchFailed` で止める。
+/// 往復の層は code だけでフレームの違反を見分けるため（`frame_violation_as_data_loss`）、それ以外の spawn 前の
+/// `InvalidArgument` が残っていれば `ProtocolViolation` になる（どれも失敗で、成功へは倒れない）。
 pub fn probe_backend_runtime<X: FrameExchange>(
     runtime: &PluginContainerRuntime<X>,
     recorder: &OpRecorder,

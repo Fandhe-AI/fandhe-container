@@ -104,9 +104,12 @@ fn plug11_4684_open_child() {
 }
 
 /// 利用者の探索先（`<root>/xdg/fandhe-container/plugins`）・`PATH` 用の `<root>/bin`・runtime directory の
-/// 基底 `<root>/run` を持つ一時ディレクトリ。
+/// 基底 `run` を持つ一時ディレクトリ。
 struct Fixture {
     root: PathBuf,
+    /// runtime directory の基底（0700）。Linux は `<root>/run`。macOS は `temp_dir()` の下だと都度起動の
+    /// socket パスが `sun_path`（104 バイト）を超え入口が `LaunchFailed` で止まるため、短い `/private/tmp` の下に置く。
+    run: PathBuf,
 }
 
 impl Fixture {
@@ -125,19 +128,25 @@ impl Fixture {
         }
         let root = base.join(format!("fandhe-open-it-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let f = Self { root };
+        #[cfg(target_os = "linux")]
+        let run = root.join("run");
+        #[cfg(target_os = "macos")]
+        let run =
+            PathBuf::from("/private/tmp").join(format!("fandhe-oit-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&run);
+        let f = Self { root, run };
         for d in [
             f.root.clone(),
             f.root.join("xdg"),
             f.root.join("xdg/fandhe-container"),
             f.user_dir(),
             f.bin(),
-            f.root.join("run"),
+            f.run.clone(),
         ] {
             fs::create_dir(&d).expect("mkdir");
             chmod(&d, 0o755);
         }
-        chmod(&f.root.join("run"), 0o700);
+        chmod(&f.run, 0o700);
         f
     }
 
@@ -169,6 +178,11 @@ impl Fixture {
 
     /// 環境を `XDG_DATA_HOME`・`PATH`・`XDG_RUNTIME_DIR` だけにした子を起動し、`RESULT ` の行を返す。
     fn run(&self) -> Vec<String> {
+        self.run_with_runtime_dir(&self.run)
+    }
+
+    /// [`Self::run`] の `XDG_RUNTIME_DIR` を `run` に差し替えたもの。
+    fn run_with_runtime_dir(&self, run: &Path) -> Vec<String> {
         let exe = std::env::current_exe().expect("current_exe");
         let mut cmd = std::process::Command::new(exe);
         cmd.args([
@@ -181,7 +195,7 @@ impl Fixture {
         .env(CHILD_MARKER, "1")
         .env(ROOT_ENV, &self.root)
         .env("XDG_DATA_HOME", self.root.join("xdg"))
-        .env("XDG_RUNTIME_DIR", self.root.join("run"))
+        .env("XDG_RUNTIME_DIR", run)
         .env("PATH", self.bin());
         let out =
             reap::output_within(&mut cmd, CHILD_WITHIN).unwrap_or_else(|e| panic!("child: {e}"));
@@ -203,6 +217,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.run);
     }
 }
 
@@ -303,6 +318,33 @@ fn plug1_4684_trusted_user_candidate_opens_runtime() {
             "audit 0".to_owned(),
             "path-warning false".to_owned(),
             "open success=1 failure=0".to_owned(),
+        ]
+    );
+}
+
+/// PLUG-11・REPAIR-4・#4705: 都度起動の socket パスが `sun_path`（Linux 108・macOS 104 バイト）に収まらない
+/// runtime directory では、往復の前に `LaunchFailed`（`Unavailable`。cli の終了コード 9）で止まる。往復まで
+/// 進むと spawn 前の `InvalidArgument` が `ProtocolViolation`（`Internal`）に化けるため。
+#[test]
+fn plug11_4705_too_long_socket_path_is_launch_failure() {
+    let f = Fixture::new("sunpath");
+    let h = f.plugin(&f.user_dir(), b"payload-user");
+    f.write_list(&[&h]);
+    // 基底だけで 100 バイトにし、`/fandhe-container/oneshot-...sock` を足すと必ず超える長さにする。
+    let base = f.run.clone();
+    let pad = 100usize.saturating_sub(base.as_os_str().len() + 1).max(1);
+    let run = base.join("r".repeat(pad));
+    fs::create_dir(&run).expect("mkdir long run");
+    chmod(&run, 0o700);
+    assert_eq!(
+        f.run_with_runtime_dir(&run),
+        vec![
+            "err LaunchFailed Unavailable".to_owned(),
+            "message-leaks false".to_owned(),
+            "audit 0".to_owned(),
+            "path-warning false".to_owned(),
+            "open success=0 failure=1".to_owned(),
+            "breakdown plugin_backend_open_launch_failed 1".to_owned(),
         ]
     );
 }

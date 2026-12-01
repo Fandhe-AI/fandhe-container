@@ -19,6 +19,10 @@ publish = false
 fandhe-container-plugin = { workspace = true }
 # TASK-115.3（#387）: ContainerRuntime アダプタの委譲先（architecture.md で確定済みの内部辺）。
 fandhe-container-platform-macos = { path = "../platform-macos" }
+# #4691: bundle の config.json の mounts[] を読むため。workspace の既存の版（=x.y.z 固定）を継承し、Cargo.lock に
+# 新しいパッケージは増えない（crates/plugin が既に使っている）。
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 # アダプタのエラー対応表テストで `IoError` を組み立てるためだけに使う（内部 path 依存）。

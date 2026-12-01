@@ -457,6 +457,8 @@ dependencies = [
  "fandhe-container-platform-macos",
  "fandhe-container-plugin",
  "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

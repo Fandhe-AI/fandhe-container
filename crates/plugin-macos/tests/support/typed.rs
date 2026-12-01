@@ -1,0 +1,116 @@
+//! plugin-macos の結合試験が共有する型つき要求の組み立て（#4691・PLUG-1）。
+//!
+//! `frame_loop.rs`・`e2e.rs` が `#[path]` で取り込む。bundle は `dir/<name>/config.json` を書いて作る。
+#![allow(dead_code)]
+
+use std::path::Path;
+
+use fandhe_container_plugin::{
+    ControlMessage, CreateBody, DeleteBody, Frame, IdBody, KillBody, MessageId, PluginErrorCode,
+    RuntimeAnnotations, RuntimeBundle, RuntimeId, RuntimeKillTarget, RuntimeRequest,
+    RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody, StopBody, StopGraceMillis,
+    encode_message,
+};
+
+/// ゲスト側が用意する種類だけを持つ普通の `config.json`。
+pub const PLAIN: &str = r#"{"ociVersion":"1.2.0","process":{"args":["sh"]},
+    "mounts":[{"destination":"/proc","type":"proc","source":"proc"},
+              {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid"]}]}"#;
+
+pub fn rid(id: &str) -> RuntimeId {
+    RuntimeId::new(id).expect("id")
+}
+
+/// `dir/name/config.json` に `config` を書いた bundle。
+pub fn bundle(dir: &Path, name: &str, config: &str) -> RuntimeBundle {
+    let b = dir.join(name);
+    std::fs::create_dir_all(&b).expect("bundle dir");
+    std::fs::write(b.join("config.json"), config).expect("config.json");
+    RuntimeBundle::new(b.to_str().expect("utf8")).expect("bundle")
+}
+
+pub fn create(id: &str, bundle: &RuntimeBundle, instance: Option<u64>) -> RuntimeRequest {
+    RuntimeRequest::Create(CreateBody {
+        id: rid(id),
+        bundle: bundle.clone(),
+        annotations: RuntimeAnnotations::default(),
+        instance,
+    })
+}
+
+pub fn start(id: &str) -> RuntimeRequest {
+    RuntimeRequest::Start(IdBody { id: rid(id) })
+}
+
+pub fn stop(id: &str) -> RuntimeRequest {
+    RuntimeRequest::Stop(StopBody {
+        id: rid(id),
+        signal: RuntimeSignal::new(15).expect("signal"),
+        grace_ms: StopGraceMillis::new(10_000).expect("grace"),
+    })
+}
+
+/// 未実装の 3 操作（kill・delete・state）。
+pub fn unimplemented_ops(id: &str) -> [RuntimeRequest; 3] {
+    [
+        RuntimeRequest::Kill(KillBody {
+            id: rid(id),
+            signal: RuntimeSignal::new(9).expect("signal"),
+            target: RuntimeKillTarget::Init,
+        }),
+        RuntimeRequest::Delete(DeleteBody {
+            id: rid(id),
+            force: false,
+        }),
+        RuntimeRequest::State(IdBody { id: rid(id) }),
+    ]
+}
+
+/// pid・終了コードなしの状態応答。
+pub fn status(id: &str, state: RuntimeState, instance: u64) -> RuntimeResponse {
+    RuntimeResponse::Status(StatusBody {
+        id: rid(id),
+        state,
+        pid: None,
+        exit_code: None,
+        instance: Some(instance),
+    })
+}
+
+pub fn request(id: u64, body: RuntimeRequest) -> Frame {
+    encode_message(&ControlMessage::Request {
+        id: MessageId::new(id),
+        body,
+    })
+    .expect("encode")
+}
+
+/// 成功応答の本体を取り出す（`MessageId` の一致も確かめる）。
+pub fn expect_ok(msg: ControlMessage<RuntimeResponse>, want_id: u64) -> RuntimeResponse {
+    match msg {
+        ControlMessage::Response { id, body } => {
+            assert_eq!(id.get(), want_id);
+            body
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// エラー応答の (code, message) を取り出す（`MessageId` の一致も確かめる）。
+pub fn expect_err(msg: ControlMessage<RuntimeResponse>, want_id: u64) -> (PluginErrorCode, String) {
+    match msg {
+        ControlMessage::Error { id, error } => {
+            assert_eq!(id.get(), want_id);
+            (error.code(), error.message().to_string())
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// kill・delete・state の固定の応答（#4691 の受け入れ条件）。
+pub fn unimplemented() -> (PluginErrorCode, String) {
+    (
+        PluginErrorCode::Unimplemented,
+        "operation is not implemented".to_string(),
+    )
+}

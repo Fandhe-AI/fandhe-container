@@ -238,8 +238,8 @@ pub const BACKEND_PROBE_OP_NAME: &str = "plugin_backend_probe";
 /// `kind` のバックエンドを発見・検証し、都度起動のセッションを持つ proxy を返す（モジュール doc 参照）。
 ///
 /// 一覧は呼び出しごとに読み、キャッシュしない（CORE-1・#2231 の決定 (8)）。同名候補の shadowed へは
-/// 自動フォールバックしない（レジストリの契約どおり）。start の段階 1 の扱い・stop / wait_exit の
-/// `Unimplemented` は [`PluginContainerRuntime`] のまま。
+/// 自動フォールバックしない（レジストリの契約どおり）。start の段階 1 の扱い・stop / wait_exit を短い
+/// 往復に分ける形（#4692）は [`PluginContainerRuntime`] のまま。
 pub fn open_backend_runtime(
     kind: BackendKind,
     options: BackendOpenOptions<'_>,

@@ -38,7 +38,12 @@ use crate::traits::{
 /// start は往復せず固定の `FailedPrecondition` を返す（入出力・ログの受け渡しの設計が済むまで。
 /// plugin-backend-wiring.md 4.3）。create は core の `CreateRequest` が instance を持たないため
 /// `instance: null` で送る。stop は plugin の stop RPC を使わず kill・state の往復に分ける（W9・#4692）。
-/// wait_exit は往復せず固定の `Unimplemented` を返す（理由はメソッドの doc。#4692 の後続）。
+/// wait_exit は上書きせず、トレイトの既定の本体（state RPC の照会の繰り返し）を使う（W9・#4692。
+/// docs/design/plugin-backend-wiring.md 4.5）。期限（[`WaitExitRequest::timeout`]）を 1 往復に載せないので、
+/// どの往復の期限もセッションの値（10 秒以内）のまま。往復は始めたら止められないため、期限と取り消しは往復の
+/// 合間に確かめ、戻りは state 1 往復分（往復の期限と後片付け〔都度起動の子の終了待ち 5 秒・回収 2 秒・stderr
+/// 0.5 秒〕。他スレッドの往復が先に走っていればその分も加わり、並行する呼び出しの数に比例する）まで遅れうる。plugin が state を
+/// `Unimplemented` で返す間（plugin-macos。W7）は最初の照会の `Unimplemented` がそのまま返る。
 pub struct PluginContainerRuntime<X> {
     session: Mutex<RuntimeRpcSession<X>>,
 }
@@ -269,18 +274,7 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
         self.status(RuntimeRequest::State(body), req.id(), any_state)
     }
 
-    /// 往復せず固定の `Unimplemented` を返す（#4692 の後続まで。REPAIR-3・REPAIR-5）。
-    ///
-    /// 既定の本体（`state` の照会の繰り返し）は使わない。plugin 境界の往復は始めたら止められず、
-    /// 往復の期限（上限 10 秒）と後片付け（子の終了待ち 5 秒・回収 2 秒・stderr 0.5 秒）の間は取り消しも
-    /// 期限も確かめられない。そのため [`WaitExitRequest::timeout`] と取り消しの 10 ミリ秒の刻み
-    /// （トレイトの契約）をこの経路では守れない。
-    fn wait_exit(&self, _req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
-        Err(TraitError::new(
-            ErrorCode::Unimplemented,
-            "wait through the plugin backend is not supported yet",
-        ))
-    }
+    // wait_exit は上書きせず、トレイトの既定（state の照会の繰り返し）を使う（W9・#4692。型の doc を参照）。
 }
 
 /// `PluginSession` を [`FrameExchange`] として包む（#4664）。値の drop で常駐の子を kill・回収する。
@@ -444,10 +438,10 @@ mod tests {
         }
     }
 
-    /// PLUG-1・REPAIR-5: stop は kill の 1 往復で stopped を受けたらそこで返す。wait_exit は往復 0 件で
-    /// Unimplemented（#4692 の後続）。往復の順序の詳細は crates/core/tests/plugin_backend_proxy.rs。
+    /// PLUG-1・REPAIR-5: stop は kill の 1 往復で stopped を受けたらそこで返す。wait_exit は state の 1 往復で
+    /// stopped を受けたらそこで返す（#4692）。往復の順序の詳細は crates/core/tests/plugin_backend_proxy.rs。
     #[test]
-    fn plug1_4692_stop_round_trips_and_wait_exit_does_not() {
+    fn plug1_4692_stop_and_wait_exit_return_on_first_stopped() {
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let recorder = std::sync::Arc::new(crate::observability::OpRecorder::new());
         let rt = PluginContainerRuntime::new(RuntimeRpcSession::new(
@@ -460,10 +454,10 @@ mod tests {
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         let wait = WaitExitRequest::new(cid(), grace).unwrap();
         assert_eq!(
-            rt.wait_exit(&wait).unwrap_err().code(),
-            ErrorCode::Unimplemented
+            rt.wait_exit(&wait).unwrap(),
+            ContainerStatus::stopped(cid(), Some(0)).with_instance(ContainerInstance::from_raw(9))
         );
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// CORE-1・PLUG-1: 本番の包みの proxy を `Box<dyn ContainerRuntime>` として渡せる（Send + Sync）。

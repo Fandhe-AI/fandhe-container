@@ -4,8 +4,8 @@
 //! 偽の plugin（[`FrameExchange`] を実装し、受けた要求の id で応答を組む）で、各操作の要求の DTO と
 //! 返る core の型を具体値で照合する。plugin の message が呼び出し側へ出ないこと、応答の種別・組の違反で
 //! セッションが閉じること、複数スレッドからの呼び出しがデッドロックせず全往復が届くことも見る。
-//! stop が kill・state の往復に分かれる順序（PLUG-1・REPAIR-5・#4692）と、wait_exit が往復せず `Unimplemented` を
-//! 返しその後もセッションが使えること（REPAIR-3）も見る。
+//! stop が kill・state の往復に分かれる順序と、wait_exit が state の往復だけで終了を待ち、期限・取り消しを往復の
+//! 合間に確かめること（PLUG-1・REPAIR-5・#4692）も見る。
 #![cfg(feature = "plugin")]
 
 use std::num::NonZeroU32;
@@ -572,14 +572,16 @@ fn repair5_4692_stop_returns_state_timeout_arriving_after_grace() {
     assert_eq!(h.sent(), vec![kill_body("web", 15), state_body("web")]);
 }
 
-/// PLUG-1・REPAIR-3: kill が UNIMPLEMENTED の plugin（plugin-macos。W7）では 1 往復で Unimplemented を返し、
-/// 照会も SIGKILL も送らない。wait_exit は往復 0 件で固定文言の Unimplemented（#4692 の後続）で、
-/// その後もセッションは使える。
+/// PLUG-1・REPAIR-3: kill・state が UNIMPLEMENTED の plugin（plugin-macos。W7）では、stop は kill の 1 往復で、
+/// wait_exit は state の 1 往復で Unimplemented を返し、照会も SIGKILL も重ねない（#4692）。セッションは閉じない。
 #[test]
-fn plug1_4692_stop_passes_through_unimplemented_and_wait_exit_does_not_round_trip() {
+fn plug1_4692_stop_and_wait_exit_pass_through_unimplemented() {
     let h = harness(|req| match req {
-        RuntimeRequest::Kill(_) => Err(PluginError::new(PluginErrorCode::Unimplemented, "no")),
-        _ => Ok(status("web", RuntimeState::Stopped, None, Some(0), None)),
+        RuntimeRequest::Kill(_) | RuntimeRequest::State(_) => {
+            Err(PluginError::new(PluginErrorCode::Unimplemented, "no"))
+        }
+        RuntimeRequest::Ping => Ok(RuntimeResponse::Pong),
+        other => panic!("unexpected request: {other:?}"),
     });
     let rt: &dyn ContainerRuntime = &h.runtime;
     let stop = StopRequest::new(cid("web"), Duration::from_secs(10)).unwrap();
@@ -591,13 +593,138 @@ fn plug1_4692_stop_passes_through_unimplemented_and_wait_exit_does_not_round_tri
     assert_eq!(err.code(), ErrorCode::Unimplemented);
     assert_eq!(
         err.message(),
-        "wait through the plugin backend is not supported yet"
-    );
-    assert_eq!(h.sent(), vec![kill_body("web", 15)]);
-
-    assert_eq!(
-        rt.state(&StateRequest::new(cid("web"))).unwrap(),
-        ContainerStatus::stopped(cid("web"), Some(0))
+        "plugin backend call failed with UNIMPLEMENTED"
     );
     assert_eq!(h.sent(), vec![kill_body("web", 15), state_body("web")]);
+
+    h.runtime.ping().unwrap();
+}
+
+/// PLUG-1・REPAIR-5: wait_exit は期限（24 時間）を 1 往復に載せず、state の照会を繰り返して stopped で返る。
+/// 送るのは state だけで、kill・stop は送らない（#4692）。
+#[test]
+fn repair5_4692_wait_exit_polls_state_until_stopped() {
+    let mut states = 0;
+    let h = harness(move |req| match req {
+        RuntimeRequest::State(_) => {
+            states += 1;
+            Ok(if states < 3 {
+                status("web", RuntimeState::Running, Some(42), None, Some(7))
+            } else {
+                status("web", RuntimeState::Stopped, None, Some(143), Some(7))
+            })
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let rt: &dyn ContainerRuntime = &h.runtime;
+    let wait = WaitExitRequest::new(cid("web"), Duration::from_secs(24 * 60 * 60))
+        .unwrap()
+        .with_poll_interval(Duration::from_millis(1))
+        .unwrap();
+    assert_eq!(
+        rt.wait_exit(&wait).unwrap(),
+        ContainerStatus::stopped(cid("web"), Some(143))
+            .with_instance(ContainerInstance::from_raw(7))
+    );
+    assert_eq!(h.sent(), vec![state_body("web"); 3]);
+}
+
+/// REPAIR-5・PLUG-1: 照会の途中で state が TIMEOUT を返したら、再試行せずそのまま返す（期限切れの
+/// message とは別。#4692）。
+#[test]
+fn repair5_4692_wait_exit_returns_state_timeout_without_retry() {
+    let mut states = 0;
+    let h = harness(move |req| match req {
+        RuntimeRequest::State(_) => {
+            states += 1;
+            if states < 2 {
+                Ok(status("web", RuntimeState::Running, Some(42), None, None))
+            } else {
+                Err(PluginError::new(PluginErrorCode::Timeout, "slow"))
+            }
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let wait = WaitExitRequest::new(cid("web"), Duration::from_secs(24 * 60 * 60))
+        .unwrap()
+        .with_poll_interval(Duration::from_millis(1))
+        .unwrap();
+    let err = h.runtime.wait_exit(&wait).unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (
+            ErrorCode::Timeout,
+            "plugin backend call failed with TIMEOUT"
+        )
+    );
+    assert_eq!(h.sent(), vec![state_body("web"); 2]);
+}
+
+/// REPAIR-5・PLUG-1: 取り消しは往復の合間に確かめる。照会の前に取り消されていれば往復 0 件、2 回目の応答の後に
+/// 取り消されれば state 2 往復で Unavailable を返す（#4692）。
+#[test]
+fn repair5_4692_wait_exit_checks_cancel_between_round_trips() {
+    let states = Arc::new(Mutex::new(0usize));
+    let counted = Arc::clone(&states);
+    let h = harness(move |req| match req {
+        RuntimeRequest::State(_) => {
+            *counted.lock().unwrap() += 1;
+            Ok(status("web", RuntimeState::Running, Some(42), None, None))
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let rt: &dyn ContainerRuntime = &h.runtime;
+    let always = || true;
+    let wait = WaitExitRequest::new(cid("web"), Duration::from_secs(60))
+        .unwrap()
+        .with_cancel(&always);
+    let err = rt.wait_exit(&wait).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unavailable);
+    assert_eq!(err.message(), "wait cancelled");
+    assert_eq!(h.sent(), Vec::<RuntimeRequest>::new());
+
+    let after_two = || *states.lock().unwrap() >= 2;
+    let wait = WaitExitRequest::new(cid("web"), Duration::from_secs(60))
+        .unwrap()
+        .with_poll_interval(Duration::from_millis(1))
+        .unwrap()
+        .with_cancel(&after_two);
+    let err = rt.wait_exit(&wait).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unavailable);
+    assert_eq!(err.message(), "wait cancelled");
+    assert_eq!(h.sent(), vec![state_body("web"); 2]);
+}
+
+/// REPAIR-5・PLUG-1: 往復が期限（10 ミリ秒）より長くかかっても最初の 1 回は照会し、期限を過ぎて届いた stopped は
+/// そのまま返す。running なら次の往復を始めず Timeout を返す（#4692。応答の遅れは偽の plugin が 50 ミリ秒止まって作る）。
+#[test]
+fn repair5_4692_wait_exit_checks_deadline_after_each_round_trip() {
+    for (reply, expected) in [
+        (
+            status("web", RuntimeState::Stopped, None, Some(0), None),
+            Ok(ContainerStatus::stopped(cid("web"), Some(0))),
+        ),
+        (
+            status("web", RuntimeState::Running, Some(42), None, None),
+            Err((ErrorCode::Timeout, "wait exceeded its deadline")),
+        ),
+    ] {
+        let h = harness(move |req| match req {
+            RuntimeRequest::State(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(reply.clone())
+            }
+            other => panic!("unexpected request: {other:?}"),
+        });
+        let wait = WaitExitRequest::new(cid("web"), Duration::from_millis(10)).unwrap();
+        let got = h
+            .runtime
+            .wait_exit(&wait)
+            .map_err(|e| (e.code(), e.message().to_owned()));
+        assert_eq!(
+            got,
+            expected.map_err(|(code, message)| (code, message.to_owned()))
+        );
+        assert_eq!(h.sent(), vec![state_body("web")]);
+    }
 }

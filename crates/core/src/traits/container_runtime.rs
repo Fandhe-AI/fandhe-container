@@ -97,10 +97,13 @@ pub trait ContainerRuntime: Send + Sync {
     /// ときの [`ErrorCode::NotFound`] を含む）は再試行せずそのまま返す。
     ///
     /// 簡易実装（REPAIR-3）: 既定の本体は `state` を [`WaitExitRequest::poll_interval`] ごとに
-    /// 照会するだけの代替で、終了通知は使わない。終了通知を持つ実装（supervisor の終了通知など）は
-    /// 上書きしてイベント駆動にしてよい。上書きする実装も、期限と取り消しを有界の刻みで守り、
-    /// `Stopped` 以外を返さない契約を負う。plugin 境界の proxy（#1869・#4664）は往復を止められず
-    /// 期限と取り消しの刻みを守れないため、#4692 の後続まで `Unimplemented` を返す。
+    /// 照会するだけの代替で、終了通知は使わない。期限と取り消しは `state` の呼び出しの合間に確かめる
+    /// （照会の間の待ちは 10 ミリ秒刻み）ため、戻りは期限・取り消しから `state` 1 回分まで遅れうる。
+    /// 期限が短くても最初の 1 回は照会し、期限を過ぎて届いた `Stopped` もそのまま返す。
+    /// 終了通知を持つ実装（supervisor の終了通知など）は上書きしてイベント駆動にしてよい。
+    /// 上書きする実装も、期限と取り消しを有界の刻みで守り、`Stopped` 以外を返さない契約を負う。
+    /// plugin 境界の proxy（#1869・#4664）は上書きせずこの既定を使い、`state` 1 回が 1 往復になる
+    /// （遅れは往復の期限と後片付けの分まで。有界。W9・#4692）。
     fn wait_exit(&self, req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
         wait_exit_by_polling(self, req)?
             .ok_or_else(|| TraitError::new(ErrorCode::Timeout, "wait exceeded its deadline"))
@@ -109,8 +112,8 @@ pub trait ContainerRuntime: Send + Sync {
 
 /// [`ContainerRuntime::wait_exit`] の既定の本体（`state` の照会の繰り返し。REPAIR-3・REPAIR-5）。
 ///
-/// 既定の本体と、`wait_exit` を上書きしたうえで同じ照会を使う実装（plugin 境界の proxy の stop。
-/// W9・#4692）が共有する。契約は [`ContainerRuntime::wait_exit`] の doc のとおりだが、照会自身の期限切れは
+/// 既定の `wait_exit`（plugin 境界の proxy もこれを使う）と、同じ照会を使う plugin 境界の proxy の stop
+/// （W9・#4692）が共有する。契約は [`ContainerRuntime::wait_exit`] の doc のとおりだが、照会自身の期限切れは
 /// `Ok(None)` で返す（`state` が返した `Timeout` の `Err` と区別するため。#4692）。既定の `wait_exit` が
 /// `None` を `Timeout` へ写す。
 pub(crate) fn wait_exit_by_polling<R: ContainerRuntime + ?Sized>(

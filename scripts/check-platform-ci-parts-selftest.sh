@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# scripts/check-platform-ci-parts.sh の自己テスト（make check-platform-ci-parts-selftest。REPAIR-7・REPAIR-12）。
+#
+# 一時ディレクトリの fixture のワークフローと環境変数の組で判定本体を実行し、終了コードと stderr を照合する。
+# 本物の .github/workflows/ci.yml に対して全部の部分名が合格することも確かめる（ワークフローとスクリプトの
+# 部分名・フラグ名のずれを、ワークフローを変えた PR の CI で検出する）。ネットワーク・root・cargo は使わない。
+# 1 件でも期待と違えば非 0 で終わる。macOS 標準の bash 3.2 でも動く書き方に限る。
+set -euo pipefail
+export LC_ALL=C
+
+if [ "$#" -ne 0 ]; then
+  echo "usage: check-platform-ci-parts-selftest.sh (no arguments)" >&2
+  exit 2
+fi
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 共通の初期化（リポジトリルートへの移動・require_cmd）。以降のパスはすべて絶対パスで扱う
+# shellcheck source=./lib.sh
+source "${here}/lib.sh"
+require_cmd jq
+checker="${here}/check-platform-ci-parts.sh"
+real_workflow="$(cd "${here}/.." && pwd)/.github/workflows/ci.yml"
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+
+# 合格する最小のワークフロー（4 つのフラグをすべて参照し、部分名は既知のものだけ）
+cat >"${work}/ok.yml" <<'EOT'
+jobs:
+  platform-ci:
+    strategy:
+      matrix:
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '[{"os":"ubuntu-latest","part":"all"},{"os":"macos-latest","part":"all"}]'
+          || github.event_name == 'pull_request'
+          && '[{"os":"ubuntu-latest","part":"checks"},{"os":"ubuntu-latest","part": "cargo-test"},
+          {"os":"ubuntu-latest","part":"integration"},{"os":"ubuntu-latest","part":"real-machine"}]'
+          || '[{"os":"ubuntu-latest","part":"checks"},{"os":"ubuntu-latest","part":"cargo-test"},
+          {"os":"ubuntu-latest","part":"integration"},{"os":"ubuntu-latest","part":"real-machine"},
+          {"os":"macos-latest","part":"all"}]') }}
+    steps:
+      - if: env.PART_CHECKS == 'true'
+      - if: env.PART_CARGO_TEST == 'true'
+      - if: env.PART_INTEGRATION == 'true'
+      - if: runner.os == 'Linux' && env.PART_REAL_MACHINE == 'true'
+  other-job:
+    steps:
+      - run: "true"
+EOT
+sed 's/env.PART_INTEGRATION/env.PART_INTEGRATON/' "${work}/ok.yml" >"${work}/typo.yml"
+grep -v 'PART_CARGO_TEST' "${work}/ok.yml" >"${work}/unused.yml"
+sed 's/"part":"integration"/"part":"integ"/' "${work}/ok.yml" >"${work}/badpart.yml"
+grep -v '"part"' "${work}/ok.yml" | grep -v '{"os"' >"${work}/nopart.yml"
+# 全部のイベントの JSON から real-machine を外す（名前がファイルのどこにも無い）
+sed 's/{"os":"ubuntu-latest","part":"real-machine"}[],]//' "${work}/ok.yml" >"${work}/noleg.yml"
+# pull_request の JSON だけから cargo-test を外す（push の JSON には名前が残る。#5000 の Bugbot の指摘）
+sed 's/{"os":"ubuntu-latest","part": "cargo-test"},//' "${work}/ok.yml" >"${work}/noleg-pr.yml"
+# dispatch の JSON の ubuntu を all と checks の混在にする
+sed 's/\[{"os":"ubuntu-latest","part":"all"},/[{"os":"ubuntu-latest","part":"all"},{"os":"ubuntu-latest","part":"checks"},/' \
+  "${work}/ok.yml" >"${work}/mixed.yml"
+# pull_request の JSON を丸ごと消す（残りは all か 4 部分を満たす）
+awk '/github.event_name == .pull_request./ { skip = 3 } skip > 0 { skip--; next } { print }' "${work}/ok.yml" >"${work}/nopr.yml"
+# JSON として読めない文字列リテラル
+sed 's/{"os":"macos-latest","part":"all"}\]'"'"')/{"os":"macos-latest","part":"all"}'"'"')/' "${work}/ok.yml" >"${work}/badjson.yml"
+# コメントにだけ書かれたフラグは参照に数えない
+{ grep -v 'PART_CARGO_TEST' "${work}/ok.yml"; echo '      # env.PART_CARGO_TEST == true'; } >"${work}/commentonly.yml"
+
+failures=0
+# expect <期待する終了コード> <説明> <ワークフロー> <部分名|-（未設定）> <checks> <cargo-test> <integration> <real-machine> [stderr の部分文字列]
+expect() {
+  local want="$1" label="$2" wf="$3" part="$4" got=0 err
+  local needle="${9:-}"
+  local -a envs=("PLATFORM_CI_WORKFLOW=${wf}")
+  [ "${part}" = - ] || envs+=("PLATFORM_CI_PART=${part}")
+  [ "$5" = - ] || envs+=("PART_CHECKS=$5")
+  [ "$6" = - ] || envs+=("PART_CARGO_TEST=$6")
+  [ "$7" = - ] || envs+=("PART_INTEGRATION=$7")
+  [ "$8" = - ] || envs+=("PART_REAL_MACHINE=$8")
+  err="$(env -u PLATFORM_CI_PART -u PART_CHECKS -u PART_CARGO_TEST -u PART_INTEGRATION -u PART_REAL_MACHINE \
+    "${envs[@]}" "${checker}" 2>&1 >/dev/null)" || got=$?
+  if [ "${got}" -ne "${want}" ]; then
+    echo "FAIL: ${label}: exit ${got}, want ${want}: ${err}" >&2
+    failures=$((failures + 1))
+    return
+  fi
+  if [ -n "${needle}" ] && ! printf '%s' "${err}" | grep -qF -- "${needle}"; then
+    echo "FAIL: ${label}: stderr lacks '${needle}': ${err}" >&2
+    failures=$((failures + 1))
+    return
+  fi
+  echo "ok: ${label}"
+}
+
+ok="${work}/ok.yml"
+expect 0 "all runs every part" "${ok}" all true true true true
+expect 0 "checks only" "${ok}" checks true false false false
+expect 0 "cargo-test only" "${ok}" cargo-test false true false false
+expect 0 "integration only" "${ok}" integration false false true false
+expect 0 "real-machine only" "${ok}" real-machine false false false true
+expect 1 "unknown part name" "${ok}" bogus false false false false "unknown platform-ci part: 'bogus'"
+expect 1 "empty part name" "${ok}" "" false false false false "unknown platform-ci part: ''"
+expect 1 "all with one flag false" "${ok}" all true true false true "PART_INTEGRATION=false for part 'all', want true"
+expect 1 "part with its flag false" "${ok}" checks false false false false "PART_CHECKS=false for part 'checks', want true"
+expect 1 "part with another flag true" "${ok}" checks true false false true "PART_REAL_MACHINE=true for part 'checks', want false"
+expect 1 "flag not a boolean" "${ok}" checks yes false false false "PART_CHECKS must be true or false, got 'yes'"
+expect 2 "missing part" "${ok}" - true true true true "PLATFORM_CI_PART is required"
+expect 2 "missing flag" "${ok}" all true true true - "PART_REAL_MACHINE is required"
+expect 1 "workflow references a misspelled flag" "${work}/typo.yml" all true true true true "unknown flag env.PART_INTEGRATON"
+expect 1 "workflow never references a flag" "${work}/unused.yml" all true true true true "no step in the workflow references env.PART_CARGO_TEST"
+expect 1 "workflow matrix has an unknown part" "${work}/badpart.yml" all true true true true "workflow matrix has unknown part 'integ'"
+expect 1 "workflow without matrix parts" "${work}/nopart.yml" all true true true true "no matrix part"
+expect 1 "workflow matrix lacks a part's leg" "${work}/noleg.yml" all true true true true "workflow matrix lacks part 'real-machine'"
+expect 1 "one event's matrix lacks a part" "${work}/noleg-pr.yml" all true true true true \
+  "matrix include literal #2: ubuntu-latest parts are 'checks,integration,real-machine'"
+expect 1 "matrix mixes all and a split part" "${work}/mixed.yml" all true true true true \
+  "matrix include literal #1: ubuntu-latest parts are 'all,checks'"
+expect 1 "matrix lacks one event's literal" "${work}/nopr.yml" all true true true true "has 2 JSON literal(s), want 3"
+expect 1 "matrix literal is not valid JSON" "${work}/badjson.yml" all true true true true "matrix include literal #3 is not valid JSON"
+expect 1 "flag referenced only in a comment" "${work}/commentonly.yml" all true true true true "no step in the workflow references env.PART_CARGO_TEST"
+expect 1 "workflow not found" "${work}/missing.yml" all true true true true "workflow not found"
+
+# Windows の Git Bash のネイティブ jq.exe と同じく CRLF を出す jq を PATH の先頭に置いても、正しい matrix は合格する
+mkdir "${work}/crlf-bin"
+real_jq="$(command -v jq)"
+cat >"${work}/crlf-bin/jq" <<EOT
+#!/usr/bin/env bash
+set -o pipefail
+"${real_jq}" "\$@" | awk '{ printf "%s\\r\\n", \$0 }'
+EOT
+chmod +x "${work}/crlf-bin/jq"
+got=0
+err="$(PATH="${work}/crlf-bin:${PATH}" PLATFORM_CI_WORKFLOW="${ok}" PLATFORM_CI_PART=all PART_CHECKS=true \
+  PART_CARGO_TEST=true PART_INTEGRATION=true PART_REAL_MACHINE=true "${checker}" 2>&1 >/dev/null)" || got=$?
+if [ "${got}" -ne 0 ]; then
+  echo "FAIL: CRLF jq output is normalized: exit ${got}, want 0: ${err}" >&2
+  failures=$((failures + 1))
+else
+  echo "ok: CRLF jq output is normalized"
+fi
+
+# 引数は受け付けない（usage と終了コード 2）
+got=0
+PLATFORM_CI_PART=all PART_CHECKS=true PART_CARGO_TEST=true PART_INTEGRATION=true PART_REAL_MACHINE=true \
+  "${checker}" extra >/dev/null 2>&1 || got=$?
+if [ "${got}" -ne 2 ]; then
+  echo "FAIL: argument rejected: exit ${got}, want 2" >&2
+  failures=$((failures + 1))
+else
+  echo "ok: argument rejected"
+fi
+
+# 本物のワークフローで全部の部分名が合格する
+expect 0 "real ci.yml: all" "${real_workflow}" all true true true true
+expect 0 "real ci.yml: checks" "${real_workflow}" checks true false false false
+expect 0 "real ci.yml: cargo-test" "${real_workflow}" cargo-test false true false false
+expect 0 "real ci.yml: integration" "${real_workflow}" integration false false true false
+expect 0 "real ci.yml: real-machine" "${real_workflow}" real-machine false false false true
+
+if [ "${failures}" -ne 0 ]; then
+  echo "check-platform-ci-parts-selftest: ${failures} failure(s)" >&2
+  exit 1
+fi
+echo "check-platform-ci-parts-selftest: ok"

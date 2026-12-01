@@ -165,6 +165,10 @@ cat <<'EOF'
                                         run-with-deadline.sh の自己テスト（#3505・REPAIR-5・REPAIR-12。期限切れ・孤児・入力検査を実プロセスで確認）
   check-success-lines-selftest        scripts/check-success-lines-selftest.sh
                                         check-success-lines.sh の自己テスト（REPAIR-7・REPAIR-12・PLUG-12。ソース導出の期待行の照合・双方向照合・forbid の矛盾検査・fail-closed を fixture で確認）
+  check-platform-ci-parts              scripts/with-tools.sh jq scripts/check-platform-ci-parts.sh
+                                        ci.yml の platform-ci の部分（matrix の part）とフラグの整合の検証（REPAIR-7。PLATFORM_CI_PART・PART_* 必須。jq が必要）
+  check-platform-ci-parts-selftest    scripts/check-platform-ci-parts-selftest.sh
+                                        check-platform-ci-parts の自己テスト（REPAIR-7・REPAIR-12。fixture と本物の ci.yml のみ）
   deny                                scripts/targets/deny.sh
                                         cargo deny check advisories bans licenses sources（ルート workspace と venus 試験治具の依存監査。cargo-deny 未導入なら自動導入）
   deny-poc-venus-jig                  scripts/targets/deny-poc-venus-jig.sh

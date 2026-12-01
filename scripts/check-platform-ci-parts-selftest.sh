@@ -8,7 +8,16 @@
 set -euo pipefail
 export LC_ALL=C
 
+if [ "$#" -ne 0 ]; then
+  echo "usage: check-platform-ci-parts-selftest.sh (no arguments)" >&2
+  exit 2
+fi
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 共通の初期化（リポジトリルートへの移動・require_cmd）。以降のパスはすべて絶対パスで扱う
+# shellcheck source=./lib.sh
+source "${here}/lib.sh"
+require_cmd jq
 checker="${here}/check-platform-ci-parts.sh"
 real_workflow="$(cd "${here}/.." && pwd)/.github/workflows/ci.yml"
 work="$(mktemp -d)"
@@ -109,6 +118,25 @@ expect 1 "matrix lacks one event's literal" "${work}/nopr.yml" all true true tru
 expect 1 "matrix literal is not valid JSON" "${work}/badjson.yml" all true true true true "matrix include literal #3 is not valid JSON"
 expect 1 "flag referenced only in a comment" "${work}/commentonly.yml" all true true true true "no step in the workflow references env.PART_CARGO_TEST"
 expect 1 "workflow not found" "${work}/missing.yml" all true true true true "workflow not found"
+
+# Windows の Git Bash のネイティブ jq.exe と同じく CRLF を出す jq を PATH の先頭に置いても、正しい matrix は合格する
+mkdir "${work}/crlf-bin"
+real_jq="$(command -v jq)"
+cat >"${work}/crlf-bin/jq" <<EOT
+#!/usr/bin/env bash
+set -o pipefail
+"${real_jq}" "\$@" | awk '{ printf "%s\\r\\n", \$0 }'
+EOT
+chmod +x "${work}/crlf-bin/jq"
+got=0
+err="$(PATH="${work}/crlf-bin:${PATH}" PLATFORM_CI_WORKFLOW="${ok}" PLATFORM_CI_PART=all PART_CHECKS=true \
+  PART_CARGO_TEST=true PART_INTEGRATION=true PART_REAL_MACHINE=true "${checker}" 2>&1 >/dev/null)" || got=$?
+if [ "${got}" -ne 0 ]; then
+  echo "FAIL: CRLF jq output is normalized: exit ${got}, want 0: ${err}" >&2
+  failures=$((failures + 1))
+else
+  echo "ok: CRLF jq output is normalized"
+fi
 
 # 引数は受け付けない（usage と終了コード 2）
 got=0

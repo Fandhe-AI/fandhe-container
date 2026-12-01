@@ -151,11 +151,15 @@ else
   for p in $(for q in ${parts}; do echo "${q}"; done | sort); do
     want_split="${want_split:+${want_split},}${p}"
   done
+  # Windows の Git Bash のネイティブ jq.exe は出力が CRLF になり、コマンド置換が末尾の CR を残して
+  # 部分名の比較（"all\r" != "all"）が壊れる。jq の出力から CR を除去して LF に正規化する
+  # （scripts/check-crash-summary.sh と同じ形）。jq の失敗は pipefail でパイプ全体の失敗として伝わる
+  jq_lf() { jq "$@" | tr -d '\r'; }
   n=0
   while IFS= read -r lit; do
     [ -n "${lit}" ] || continue
     n=$((n + 1))
-    if ! got="$(printf '%s' "${lit}" | jq -er '[.[] | select(.os == "ubuntu-latest") | .part] | sort | join(",")' 2>/dev/null)"; then
+    if ! got="$(printf '%s' "${lit}" | jq_lf -er '[.[] | select(.os == "ubuntu-latest") | .part] | sort | join(",")' 2>/dev/null)"; then
       fail "matrix include literal #${n} is not valid JSON with ubuntu-latest entries"
       continue
     fi

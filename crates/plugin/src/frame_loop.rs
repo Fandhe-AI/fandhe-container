@@ -27,10 +27,10 @@
 //! その接続に閉じる。
 //!
 //! # 未実装範囲（REPAIR-3）
-//! 本体型 `Vec<String>`（先頭要素が操作名）は spec 未規定の暫定契約で、型つき本体への置換は #1869 の設計（承認と実装 issue の起票は #2232）で確定する。
+//! 本体型 `Vec<String>`（先頭要素が操作名）は spec 未規定の暫定契約で、plugin-windows・plugin-microvm が使う。
 //! 型つきの本体（W1 の `RuntimeRequest` / `RuntimeResponse`）は [`TypedRequestHandler`]・[`handle_typed_frame`]・
-//! [`serve_typed_until`] で扱う（#4691。plugin-macos の切り替えは同 issue の後続。plugin-windows・plugin-microvm は
-//! 文字列配列のまま）。
+//! [`serve_typed_until`] で扱い、plugin-macos が使う（#4691）。plugin-windows は起動役の補助への作り替え（#2230 の D2・
+//! #4672）で本経路を外れ、plugin-microvm の置換は未着手（docs/design/plugin-backend-wiring.md 4.9 で範囲外）。
 //! [`UnimplementedHandler`] は未結線時・テスト用の全操作 `UNIMPLEMENTED` ハンドラで、実運用の要求は
 //! 各 plugin の adapter が処理する。
 //!

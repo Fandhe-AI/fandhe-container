@@ -87,7 +87,7 @@
 //! 未実装・簡易実装（REPAIR-3）:
 //! - logs: 利用者向けの期限フラグ（`--until` 等）の要否と構文、`--follow` の期限（24 時間）・`--tail` の件数（1,000,000）の
 //!   上限の値はオーナー確認待ち（#2605）。追従の遅延の短縮（inotify / kqueue）は行わない。非 Linux の読み出しは plugin 経由
-//!   （#1869 の設計・TASK-125。承認と実装 issue の起票は #2232）。
+//!   （docs/design/plugin-backend-wiring.md・TASK-125。W1 の DTO〔#4662〕に logs の操作は無い）。
 //! - 再起動をまたぐ出力の捕捉: 再 launch は #2043 で成り立つ（実機での確認は `supervisor_bin_real` のシナリオ C）。
 //! - list の JSON 出力・bundle 列: JSON を手組みしない（REPAIR-2）ため serde 系の配線か core の公開ライタが前提
 //!   （TASK-95・TASK-98）。

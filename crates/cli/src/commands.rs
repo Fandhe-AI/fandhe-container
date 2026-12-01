@@ -40,9 +40,12 @@
 //! - macOS / Windows は plugin 発見機構経由（TASK-79.4・#641・PLUG-4。`plugin_backend` module）。発見 → 登録 → 信頼性検証までを
 //!   配線済みで、platform-* へは直接依存しない（`make check-cli-backend-deps`）。信頼性検証（PLUG-11）は macOS が実装済み（拒否は
 //!   `PERMISSION_DENIED`（6））、Windows はホストで検証しない（`--plugin-path-search` で候補があると `UNIMPLEMENTED`（8））。
-//!   許可済みハッシュ一覧（設計は #1868、承認と実装 issue の起票は #2231）と plugin の起動と RPC（#1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕・TASK-125）は
-//!   未実装のため、非 Linux の全コマンドは候補なしで `FAILED_PRECONDITION`（5）、
-//!   候補ありでも `PERMISSION_DENIED`（6）か `UNIMPLEMENTED`（8）で fail-closed に失敗する。plugin 解決の失敗の
+//!   許可済みハッシュ一覧の読み込み（I5・#4697。設計は docs/design/plugin-hash-allowlist.md）と、macOS の起動と死活確認
+//!   （core の入口 `open_backend_runtime` へ W8・#4705 で配線。設計は docs/design/plugin-backend-wiring.md）は配線済みだが、
+//!   都度起動ではコマンドをまたいでコンテナを保てず操作の往復をしない（`DetachedLifecycleUnsupported`。設計 4.4 の段階 1）。
+//!   このため非 Linux の全コマンドは fail-closed に失敗する（候補なし・一覧なし・段階 1 は `FAILED_PRECONDITION`（5）、
+//!   信頼性検証の拒否は `PERMISSION_DENIED`（6）、Windows ホストは `UNIMPLEMENTED`（8）。全種別は `plugin_backend` の
+//!   `BackendFailure`）。plugin 解決の失敗の
 //!   `message` は `plugin_backend` の固定文言表で、「未導入」と「信頼性検証の拒否」を区別できる。create 系はそのまま、
 //!   `list` / `logs` は `list_logs::store_open_failure` が表との完全一致で拾って出す（発見の失敗は走査のコードのまま。setup は plugin 解決を通らず対象外。C1）。
 //! - エラー形式: 全コマンドの失敗は [`CliExit`] 経由で構造化エラー（`code` / `message`・非ゼロ終了コード）に統一済み（TASK-95.2・ERR-1）。

@@ -1,7 +1,8 @@
 //! 要求ハンドラ（`frame_loop::RequestHandler` の実装）。TASK-117.1・#710、TASK-117.2・#711。PLUG-1・MVM-1・REPAIR-3。
 //!
-//! 呼び出し元: `main.rs` が `frame_loop::serve_until` へ渡す。core 側 proxy（#1869 の設計）が送る要求の先頭要素
-//! （操作名）で分岐する暫定契約（本体 `Vec<String>`。型つき本体への置換は #1869 の設計・承認と実装 issue の起票は #2232）。
+//! 呼び出し元: `main.rs` が `frame_loop::serve_until` へ渡す。要求の先頭要素（操作名）で分岐する暫定契約
+//! （本体 `Vec<String>`。型つき本体〔W1 の `RuntimeRequest`・#4662〕への置換は未着手。core の入口に乗せるのは
+//! docs/design/plugin-backend-wiring.md 4.9 で範囲外の将来候補）。
 //! microVM 本体の操作は [`MicrovmBackend`] 越しに `fandhe-container-microvm` へ委譲する。backend は OS で分かれる:
 //! Linux は `KvmBackend`（同時 4 台。x86_64 は bzImage で cmdline は 4095 バイトまで、aarch64 は arm64 Image と FDT〔#3696〕で cmdline は 2047 バイトまで〔#3971〕）、macOS の aarch64 は `HvfBackend`（Hypervisor.framework。同時 1 台・
 //! arm64 Image・cmdline は 2047 バイトまで。TASK-192.18・#3800・MVM-5）、それ以外（macOS x86_64・Windows）は常に

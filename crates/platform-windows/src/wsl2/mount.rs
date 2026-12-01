@@ -20,7 +20,8 @@
 //! 別プロセスからの回収（#1412・WIN-1・WIN-2・PLUG-7）: [`LaunchRequest::with_owner`] でコンテナ ID を付けて準備すると、
 //! ゲスト内の記録に ID とマウント先が残る。[`release_container_mounts`] は同じディストリとコンテナ ID だけを手がかりに、
 //! 記録を検証して（改ざんがあれば何も外さず）自分のマウントだけを外す。呼び出し側（plugin の stop・起動役の delete）
-//! への接続は `docs/design/windows-execution-layout.md` の論点 4（#2230）の承認待ちで未実装（REPAIR-3）。
+//! への接続は未実装。`docs/design/windows-execution-layout.md` の論点 4 は #2230 で承認され（起動役の delete が回収）、
+//! 接続は #4679 で追う（REPAIR-3）。
 //!
 //! mountinfo のパス文字列による行選択の点検（#2908・SEC-1・NET-1・IO-5。core の #2853 と同じ観点）:
 //! 実行環境は、ホスト側（Windows 上の Rust。`wsl.exe ... cat /proc/self/mountinfo` の出力を解析する。fd は持てない）、
@@ -2305,8 +2306,8 @@ pub(super) fn recover_with_program(
 /// # 未実装範囲（REPAIR-3）
 ///
 /// 本関数の呼び出し側（`fandhe-container-plugin-windows` の stop、または起動役の delete）への接続は未実装。
-/// 回収の主体の決定は `docs/design/windows-execution-layout.md` の論点 4（#2230・オーナー承認待ち）にあり、
-/// 承認後の別 issue で接続する。ID を付けずに準備したマウントは本関数では引けない。
+/// 回収の主体は `docs/design/windows-execution-layout.md` の論点 4 で起動役の delete に決まり（2026-11-13 に #2230 で承認）、
+/// 接続は #4679 で追う。ID を付けずに準備したマウントは本関数では引けない。
 pub fn release_container_mounts(
     distro: &DistroName,
     owner: &OwnerId,

@@ -74,7 +74,8 @@
 //!   （#2013）。記録先は `FileAuditSink::open_in_state_root` で作り、macOS では主経路（`file_writer` の fd 相対 open と
 //!   拡張 ACL の拒否、`file_sink` の `run_isolated` の macOS 版。#2429）が成功すれば `Recorded` になる（代替経路は
 //!   未実装で、主経路が失敗すれば `SinkFailed`。#2430）。Windows では `FileStateStore` が未実装のため記録先を作れず
-//!   `SinkFailed` になる。レジストリ・spawn への配線は #1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕
+//!   `SinkFailed` になる。発見・検証・spawn は core の入口 `plugin_backend::open_backend_runtime`（W4・#4684）が持ち、
+//!   peer 拒否の記録は `plugin_backend::peer_audit`（W5・#4689）が担う（設計は docs/design/plugin-backend-wiring.md 4.7）
 //! - レイヤーごとのペイロードを [`AuditEvent`] の enum で持ち、「syscall の無い seccomp 違反」のような
 //!   不正な組み合わせを構築できない（REPAIR-2）。値は各 newtype の構築子が検証する
 //! - 秘密情報（資格情報・環境変数・namespace 識別子）は含めない。ホスト側の実パスを載せるかは各フックで判断する

@@ -276,7 +276,7 @@ D11 の実装状況（#3346・NET-1・NET-7・REPAIR-4）: 残った `realized.i
   - (A) **推奨**: 新 crate `fandhe-container-plugin-net`（bin）を作り、plugin-cri の `NetsetupNetwork` などをこの crate の lib へ移して plugin-cri と共有する。crate の追加なので [crate-naming.md](crate-naming.md) の改定とオーナー承認が要る
   - (B) plugin-cri のバイナリに `NetworkPlugin` の RPC を足す（CRI と CLI の結合が増える）
   - (C) supervisor の中で net を直接呼ぶ（2026-10-15 の決定に反する）
-- 関連する承認待ち: RootfulHostRoot（#2241）。plugin の起動の配線は #1869 で設計済み（承認と実装 issue の起票は #2232）で、[plugin-backend-wiring.md](plugin-backend-wiring.md) の設計案に従う。
+- 関連する承認待ち: RootfulHostRoot（#2241）。plugin の起動の配線は #1869 で設計し 2026-11-13 に #2232 で承認され（W1〜W10 実装済み）、[plugin-backend-wiring.md](plugin-backend-wiring.md) の設計案に従う。
 - spec 側への確認事項: 作成・削除を最初の attach / 最後の detach へ遅らせると、NET-4 の「ネットワーク作成・削除」の時間の意味が変わる。
 
 #### D13 の承認事項（判断シート）

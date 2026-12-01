@@ -31,9 +31,10 @@
 //!   （解釈系が fd を開き直す経路を作らない）。構築後に同じ inode が `#!` へ書き換えられた場合、
 //!   Linux では解釈系が閉じた fd を開けず、`Unavailable`（`plugin exited before connecting`）になる。
 //!
-//! # 未実装（REPAIR-3）
+//! # 本番の呼び出し元
 //!
-//! - 検証後の起動と RPC の本番配線（#1869 の設計。承認と実装 issue の起票は #2232）。
+//! - 検証後の起動と RPC は core の入口 `plugin_backend::open_backend_runtime`（W4・#4684。設計は
+//!   docs/design/plugin-backend-wiring.md）が `HashVerifiedPluginFile::into_launch_target` 経由で使う。
 
 use crate::error::{PluginError, PluginErrorCode};
 use std::fs::File;
@@ -97,7 +98,7 @@ impl PluginLaunchTarget {
     /// 書き込み可能だと Linux の exec が `ETXTBSY` で失敗する（fail-closed）。
     ///
     /// 内容の同一性（hash）の確認は呼び出し側の責務。本関数の dev / ino の確認は同一 inode の
-    /// 書き換えを防がない（core の変換は `HashVerifiedPluginFile` だけを受ける。許可一覧の読み込みの追跡は #2231、本番の配線の追跡は #2232。設計は #1868・#1869）。
+    /// 書き換えを防がない（core の変換は `HashVerifiedPluginFile` だけを受ける。許可一覧の読み込みは I1〜I5〔#2231〕、本番の配線は W4〔#4684〕で実装済み。設計は #1868・#1869）。
     ///
     /// 通常ファイルでないもの・`#!` スクリプトは `InvalidArgument`。fd の検査の失敗は `Internal`。
     /// 固定の英語文言で、パスや内容は含めない。

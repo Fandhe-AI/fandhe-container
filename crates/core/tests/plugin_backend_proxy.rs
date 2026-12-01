@@ -5,12 +5,13 @@
 //! 返る core の型を具体値で照合する。plugin の message が呼び出し側へ出ないこと、応答の種別・組の違反で
 //! セッションが閉じること、複数スレッドからの呼び出しがデッドロックせず全往復が届くことも見る。
 //! stop が kill・state の往復に分かれる順序と、wait_exit が state の往復だけで終了を待ち、期限・取り消しを往復の
-//! 合間に確かめること（PLUG-1・REPAIR-5・#4692）も見る。
+//! 合間と、他スレッドが握るセッションのロックの取得待ちの間に確かめること（PLUG-1・REPAIR-5・#4692）も見る。
 #![cfg(feature = "plugin")]
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use fandhe_container_core::observability::OpRecorder;
@@ -727,4 +728,58 @@ fn repair5_4692_wait_exit_checks_deadline_after_each_round_trip() {
         );
         assert_eq!(h.sent(), vec![state_body("web")]);
     }
+}
+
+/// REPAIR-5・PLUG-1: 他スレッドが往復の途中でセッションのロックを握ったままでも、wait_exit は往復を始めず、
+/// 期限（50 ミリ秒）なら Timeout、ロックの取得待ちの間に取り消されたら Unavailable で戻る（#4692）。
+/// 握る側は ping の往復の中で、試験本体が放すまで留まる。戻らなければ（ロックを待ち続けていれば）上限 10 秒で
+/// 放してから失敗にする。
+#[test]
+fn repair5_4692_wait_exit_honors_deadline_and_cancel_while_session_is_locked() {
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let h = harness(move |req| match req {
+        RuntimeRequest::Ping => {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(RuntimeResponse::Pong)
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let rt = &h.runtime;
+    std::thread::scope(|s| {
+        let holder = s.spawn(|| rt.ping());
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("holder must enter the round trip");
+        let (done_tx, done_rx) = mpsc::channel();
+        s.spawn(move || {
+            let as_pair =
+                |e: fandhe_container_core::traits::TraitError| (e.code(), e.message().to_owned());
+            let wait = WaitExitRequest::new(cid("web"), Duration::from_millis(50)).unwrap();
+            let by_deadline = rt.wait_exit(&wait).map_err(as_pair);
+            // 1 回目（照会のループの先頭）は偽、2 回目（ロックの取得待ちの中）から真。
+            let calls = AtomicUsize::new(0);
+            let cancel = || calls.fetch_add(1, Ordering::SeqCst) >= 1;
+            let wait = WaitExitRequest::new(cid("web"), Duration::from_secs(60))
+                .unwrap()
+                .with_cancel(&cancel);
+            let by_cancel = rt.wait_exit(&wait).map_err(as_pair);
+            done_tx.send((by_deadline, by_cancel)).unwrap();
+        });
+        let got = done_rx.recv_timeout(Duration::from_secs(10));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        let (by_deadline, by_cancel) =
+            got.expect("wait_exit must return while another thread holds the session");
+        assert_eq!(
+            by_deadline,
+            Err((ErrorCode::Timeout, "wait exceeded its deadline".to_owned()))
+        );
+        assert_eq!(
+            by_cancel,
+            Err((ErrorCode::Unavailable, "wait cancelled".to_owned()))
+        );
+    });
+    assert_eq!(h.sent(), vec![RuntimeRequest::Ping]);
 }

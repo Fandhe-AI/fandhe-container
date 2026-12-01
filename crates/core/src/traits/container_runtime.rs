@@ -99,38 +99,65 @@ pub trait ContainerRuntime: Send + Sync {
     /// 簡易実装（REPAIR-3）: 既定の本体は `state` を [`WaitExitRequest::poll_interval`] ごとに
     /// 照会するだけの代替で、終了通知は使わない。期限と取り消しは `state` の呼び出しの合間に確かめる
     /// （照会の間の待ちは 10 ミリ秒刻み）ため、戻りは期限・取り消しから `state` 1 回分まで遅れうる。
-    /// 期限が短くても最初の 1 回は照会し、期限を過ぎて届いた `Stopped` もそのまま返す。
+    /// 期限が短くても最初の 1 回は照会し（plugin 境界の proxy はロックを待たずに取れた場合）、
+    /// 期限を過ぎて届いた `Stopped` もそのまま返す。
     /// 終了通知を持つ実装（supervisor の終了通知など）は上書きしてイベント駆動にしてよい。
     /// 上書きする実装も、期限と取り消しを有界の刻みで守り、`Stopped` 以外を返さない契約を負う。
-    /// plugin 境界の proxy（#1869・#4664）は上書きせずこの既定を使い、`state` 1 回が 1 往復になる
-    /// （遅れは往復の期限と後片付けの分まで。有界。W9・#4692）。
+    /// plugin 境界の proxy（#1869・#4664）は同じ照会の繰り返しで上書きし、`state` 1 回が 1 往復になる
+    /// （遅れは往復の期限と後片付けの分まで。有界。セッションのロックの取得待ちも期限と取り消しで打ち切る。
+    /// W9・#4692）。
     fn wait_exit(&self, req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
-        wait_exit_by_polling(self, req)?
-            .ok_or_else(|| TraitError::new(ErrorCode::Timeout, "wait exceeded its deadline"))
+        wait_exit_by_polling(self, req)?.ok_or_else(wait_deadline_exceeded)
     }
 }
 
 /// [`ContainerRuntime::wait_exit`] の既定の本体（`state` の照会の繰り返し。REPAIR-3・REPAIR-5）。
 ///
-/// 既定の `wait_exit`（plugin 境界の proxy もこれを使う）と、同じ照会を使う plugin 境界の proxy の stop
-/// （W9・#4692）が共有する。契約は [`ContainerRuntime::wait_exit`] の doc のとおりだが、照会自身の期限切れは
+/// 既定の `wait_exit` が使う。plugin 境界の proxy の `wait_exit`・stop（W9・#4692）は、照会 1 回を差し替えた
+/// [`wait_exit_polling_with`] で同じ繰り返しを使う。契約は [`ContainerRuntime::wait_exit`] の doc のとおりだが、照会自身の期限切れは
 /// `Ok(None)` で返す（`state` が返した `Timeout` の `Err` と区別するため。#4692）。既定の `wait_exit` が
 /// `None` を `Timeout` へ写す。
 pub(crate) fn wait_exit_by_polling<R: ContainerRuntime + ?Sized>(
     rt: &R,
     req: &WaitExitRequest<'_>,
 ) -> Result<Option<ContainerStatus>, TraitError> {
-    const CANCEL_SLICE: Duration = Duration::from_millis(10);
+    wait_exit_polling_with(req, |state_req, _deadline| rt.state(state_req).map(Some))
+}
+
+/// 照会の間の待ちで取り消しを確かめる刻み（[`ContainerRuntime::wait_exit`] の契約の 10 ミリ秒）。
+pub(crate) const WAIT_CANCEL_SLICE: Duration = Duration::from_millis(10);
+
+/// 待ちの期限切れの固定のエラー（既定の `wait_exit` と plugin 境界の proxy が共有する）。
+pub(crate) fn wait_deadline_exceeded() -> TraitError {
+    TraitError::new(ErrorCode::Timeout, "wait exceeded its deadline")
+}
+
+/// 待ちの取り消しの固定のエラー（既定の `wait_exit` と plugin 境界の proxy が共有する）。
+pub(crate) fn wait_cancelled() -> TraitError {
+    TraitError::new(ErrorCode::Unavailable, "wait cancelled")
+}
+
+/// [`wait_exit_by_polling`] の照会 1 回を差し替えられる形（plugin 境界の proxy が、セッションのロックの
+/// 取得待ちにも期限と取り消しを効かせるために使う。W9・#4692）。
+///
+/// `query` は照会 1 回で、待ちの期限（絶対時刻）を受ける。照会を始める前に期限を過ぎたら照会せず
+/// `Ok(None)` を返す（本関数も `Ok(None)` で返る）。
+pub(crate) fn wait_exit_polling_with(
+    req: &WaitExitRequest<'_>,
+    mut query: impl FnMut(&StateRequest, Instant) -> Result<Option<ContainerStatus>, TraitError>,
+) -> Result<Option<ContainerStatus>, TraitError> {
     let deadline = Instant::now()
         .checked_add(req.timeout())
         .ok_or_else(|| TraitError::new(ErrorCode::Internal, "wait deadline overflow"))?;
     let state_req = StateRequest::new(req.id().clone());
-    let cancelled = || Err(TraitError::new(ErrorCode::Unavailable, "wait cancelled"));
+    let cancelled = || Err(wait_cancelled());
     loop {
         if req.is_cancelled() {
             return cancelled();
         }
-        let st = rt.state(&state_req)?;
+        let Some(st) = query(&state_req, deadline)? else {
+            return Ok(None);
+        };
         if st.state() == ContainerState::Stopped {
             return Ok(Some(st));
         }
@@ -147,7 +174,7 @@ pub(crate) fn wait_exit_by_polling<R: ContainerRuntime + ?Sized>(
             if now >= sleep_end {
                 break;
             }
-            thread::sleep(CANCEL_SLICE.min(sleep_end - now));
+            thread::sleep(WAIT_CANCEL_SLICE.min(sleep_end - now));
         }
     }
 }

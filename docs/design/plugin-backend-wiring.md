@@ -20,7 +20,7 @@ doc は本配線を「TASK-114」と書いているが、TASK-114 の open issue
 - 起動 API（`crates/plugin/src/lifecycle.rs` の `call_once`・`ResidentPlugin`・`PluginSession`）に本番の呼び出し元は無い
 - 起動 API の期限の定数: `ONE_SHOT_TIMEOUT_DEFAULT` / `_MAX` 10 秒・`PLUGIN_EXIT_TIMEOUT` 5 秒・`PLUGIN_REAP_TIMEOUT` 2 秒・`RESIDENT_START_TIMEOUT_DEFAULT` / `_MAX` 10 秒・`UDS_RPC_TIMEOUT_DEFAULT` / `_MAX` 10 秒（`RpcTimeout` は 10 秒を超える値を作れない）
 - plugin-macos の期限: `LAUNCH_TOTAL_TIMEOUT` 7 秒・`LAUNCH_START_TIMEOUT` 3 秒・`LAUNCH_STOP_TIMEOUT` 2 秒・`CREATE_VALIDATION_TIMEOUT` 3 秒・`SHUTDOWN_BUDGET` 4 秒・`FRAME_DEADLINE` = `UDS_RPC_TIMEOUT_DEFAULT`
-- plugin-macos の暫定ワイヤー契約は `Vec<String>`（先頭要素が操作名）。create（id・kernel・initrd・cmdline・console_log・共有の組）・start・stop・ping だけを処理し、kill・delete・state は `UNIMPLEMENTED`。VM の登録は plugin プロセスのメモリ上にあり、終了時に `stop_all` で停止する。platform-macos の `Vm` は `Drop` で停止を要求する
+- plugin-macos の暫定ワイヤー契約は `Vec<String>`（先頭要素が操作名。#4691 で型つきの本体へ置き換えた）。create（id・kernel・initrd・cmdline・console_log・共有の組）・start・stop・ping だけを処理し、kill・delete・state は `UNIMPLEMENTED`。VM の登録は plugin プロセスのメモリ上にあり、終了時に `stop_all` で停止する。platform-macos の `Vm` は `Drop` で停止を要求する
 - `ControlMessage<T>` のエンベロープは未知のフィールドと配列形を拒否する。「項目を足すときは `PROTOCOL_VERSION` を上げる」と doc にあり、設計時は `PROTOCOL_VERSION = 1`（#4662 で 2 に上げた）
 - `ContainerRuntime` は同期・`&self`・`Send + Sync`・dyn 互換。要求型（`CreateRequest { id, bundle }` 等）は serde を derive していない。契約 4 は「core にはこのトレイトの実装を置かない」
 - `ResidentPlugin::call` は `&mut self`。Linux では起動したスレッドが終わると plugin が SIGKILL される（`PR_SET_PDEATHSIG`）
@@ -77,6 +77,19 @@ doc は本配線を「TASK-114」と書いているが、TASK-114 の open issue
 - (c) proxy が bundle から組み立てて DTO の create に載せる（core が macOS の VM 構成を知ることになる）
 
 kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。proxy はそのまま `Unimplemented` として返し、実装済みのふりをしない（REPAIR-3）。
+
+**W7 の決定（2026-12-01・開発者の判断。#4691。(a) は #2232 のオーナー判断 2026-11-13 で承認済み）**
+
+- 依存: plugin-macos は `serde`・`serde_json` を workspace の依存として使う。`Cargo.lock` に新しいパッケージは入らない
+- カーネルと initrd の置き場所: 既存の決まりが無いため固定の `/usr/local/libexec/fandhe-container/guest/Image` と `.../guest/initrd.img`（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）。環境変数での差し替えは設けない
+- cmdline: 固定の定数 `console=hvc0`（`GUEST_CMDLINE`）。コンソールログは置かない
+- `config.json` の `mounts[]` の扱い（`type` の値で分ける。`type` が無いものは知らない種類として扱う）:
+  - `proc`・`sysfs`・`tmpfs`・`devpts`・`mqueue`・`cgroup`（`GUEST_PROVIDED_MOUNT_TYPES`）: ゲスト側が自分で用意する種類として、ホストからは共有せずに通す。普通の OCI bundle の既定の項目のため、断ると普通の bundle が全部失敗する。Linux 側の対応物は core の `oci_runtime/implicit_mounts.rs`（core の内部で destination ごとの分類のため、core に依存しない plugin-macos からは使わない）
+  - `bind`（`type` によらず `options` に `bind`・`rbind` を持つものを含む）: 固定の文言 `bind mounts are not supported on macOS yet`（`UNIMPLEMENTED`）で断る。virtiofs で共有するだけでゲスト内にマウントしないと、create は成功するのにコンテナからは見えず別の場所に読み書きする（成功のふりになる）ため、黙って通さない
+  - それ以外の種類（`type` なしを含む）: 固定の文言 `mount type is not supported`（`UNIMPLEMENTED`。OCI に正当にある種類でも本 plugin が扱えないため）で断る
+  - `config.json` が読めない・4 MiB を超える・JSON として不正・`mounts` の件数が 1,024 件または 1 件の `options` が 64 件を超える場合は `INVALID_ARGUMENT` の固定の文言で断る。いずれも入力値（パス）を返さない
+- bind の受け入れ（後続。#5006）: virtiofs で共有したうえでゲスト側が `/mnt/fandhe/<tag>` にマウントし（既存の決まり。`console=hvc0` とコンソールログでマウントの結果を確かめる）、`/mnt/fandhe/<destination>` からコンテナ内の destination へ写す。コンソールログはそのインスタンスの状態ディレクトリの中に置く。plugin-macos はインスタンスの状態ディレクトリを持たず新しい形が要るため、W7 には入れない
+- bundle は Windows で `/` 始まりの絶対パスを作れない（`RuntimeBundle` の検証）。plugin-macos の型つき本体の試験は unix に限る
 
 ### 4.4 都度起動と常駐の選び方・常駐の寿命
 
@@ -151,7 +164,7 @@ kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。pr
 | 4.3 DTO の置き場所 | A: `fandhe-container-plugin` に置く（`MIT OR Apache-2.0` の確認が必要） | 承認待ち |
 | 4.3 ID 検証・エラー写像 | 不一致は `DataLoss` でセッションを閉じる。plugin の message は流さない | 承認待ち |
 | 4.3 `PROTOCOL_VERSION` | 1 から 2 へ上げる | 承認待ち |
-| 4.3 create の構成 | (a) plugin が bundle と固定の導入先から組み立てる | 承認待ち |
+| 4.3 create の構成 | (a) plugin が bundle と固定の導入先から組み立てる | 決定（#2232。細目は 4.3「W7 の決定」） |
 | 4.4 寿命 | 段階 1 は A（start は `FailedPrecondition`）、段階 2 は B を別 issue で | 承認待ち |
 | 4.5 期限・stop | 既存定数で入れ子。stop は kill / state の往復に分ける | 承認待ち |
 | 4.6 環境変数 | 追加なしから始める（`HOME` / `TMPDIR` は実機で確認） | 承認待ち |

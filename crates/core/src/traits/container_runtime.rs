@@ -67,6 +67,7 @@ pub trait ContainerRuntime: Send + Sync {
     ///
     /// CLI の `stop` サブコマンド（CLI-1）と CRI `StopContainer` に対応する。
     /// 猶予は呼び出し側が明示し、無期限には待たない（REPAIR-5）。
+    /// 戻り値は `Stopped` とは限らない（plugin 境界の proxy は SIGKILL の後の終了を待たない。#4692）。
     fn stop(&self, req: &StopRequest) -> Result<ContainerStatus, TraitError>;
 
     /// 停止済みコンテナの資源を解放する。`force` 指定時は実行中でも停止してから削除する。
@@ -99,40 +100,51 @@ pub trait ContainerRuntime: Send + Sync {
     /// 照会するだけの代替で、終了通知は使わない。終了通知を持つ実装（supervisor の終了通知など）は
     /// 上書きしてイベント駆動にしてよい。上書きする実装も、期限と取り消しを有界の刻みで守り、
     /// `Stopped` 以外を返さない契約を負う。plugin 境界の proxy（#1869・#4664）は往復を止められず
-    /// 期限と取り消しの刻みを守れないため、W9（#4692）まで `Unimplemented` を返す。
+    /// 期限と取り消しの刻みを守れないため、#4692 の後続まで `Unimplemented` を返す。
     fn wait_exit(&self, req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
-        const CANCEL_SLICE: Duration = Duration::from_millis(10);
-        let deadline = Instant::now()
-            .checked_add(req.timeout())
-            .ok_or_else(|| TraitError::new(ErrorCode::Internal, "wait deadline overflow"))?;
-        let state_req = StateRequest::new(req.id().clone());
-        let cancelled = || Err(TraitError::new(ErrorCode::Unavailable, "wait cancelled"));
+        wait_exit_by_polling(self, req)
+    }
+}
+
+/// [`ContainerRuntime::wait_exit`] の既定の本体（`state` の照会の繰り返し。REPAIR-3・REPAIR-5）。
+///
+/// 既定の本体と、`wait_exit` を上書きしたうえで同じ照会を使う実装（plugin 境界の proxy の stop。
+/// W9・#4692）が共有する。契約は [`ContainerRuntime::wait_exit`] の doc のとおり。
+pub(crate) fn wait_exit_by_polling<R: ContainerRuntime + ?Sized>(
+    rt: &R,
+    req: &WaitExitRequest<'_>,
+) -> Result<ContainerStatus, TraitError> {
+    const CANCEL_SLICE: Duration = Duration::from_millis(10);
+    let deadline = Instant::now()
+        .checked_add(req.timeout())
+        .ok_or_else(|| TraitError::new(ErrorCode::Internal, "wait deadline overflow"))?;
+    let state_req = StateRequest::new(req.id().clone());
+    let cancelled = || Err(TraitError::new(ErrorCode::Unavailable, "wait cancelled"));
+    loop {
+        if req.is_cancelled() {
+            return cancelled();
+        }
+        let st = rt.state(&state_req)?;
+        if st.state() == ContainerState::Stopped {
+            return Ok(st);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(TraitError::new(
+                ErrorCode::Timeout,
+                "wait exceeded its deadline",
+            ));
+        }
+        let sleep_end = now + req.poll_interval().min(deadline - now);
         loop {
             if req.is_cancelled() {
                 return cancelled();
             }
-            let st = self.state(&state_req)?;
-            if st.state() == ContainerState::Stopped {
-                return Ok(st);
-            }
             let now = Instant::now();
-            if now >= deadline {
-                return Err(TraitError::new(
-                    ErrorCode::Timeout,
-                    "wait exceeded its deadline",
-                ));
+            if now >= sleep_end {
+                break;
             }
-            let sleep_end = now + req.poll_interval().min(deadline - now);
-            loop {
-                if req.is_cancelled() {
-                    return cancelled();
-                }
-                let now = Instant::now();
-                if now >= sleep_end {
-                    break;
-                }
-                thread::sleep(CANCEL_SLICE.min(sleep_end - now));
-            }
+            thread::sleep(CANCEL_SLICE.min(sleep_end - now));
         }
     }
 }

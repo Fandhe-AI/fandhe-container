@@ -34,7 +34,7 @@
 //!   plugin 境界を通らない。CRI-5）
 //! - `StatusBody` は core の `ContainerStatus` の `termination`・`exited_at` を運ばない（設計 4.3 どおり。足すなら版 3）
 //! - stop の猶予は 24 時間まで受ける。1 往復の期限（設計 4.5・既定 10 秒）との関係は扱わない。core の
-//!   proxy は stop を送らない（W9・#4692）
+//!   proxy は stop を送らず、kill と state の往復に分ける（W9・#4692）
 
 use std::collections::BTreeMap;
 use std::fmt;

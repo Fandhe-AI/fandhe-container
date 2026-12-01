@@ -4,7 +4,8 @@
 //! 偽の plugin（[`FrameExchange`] を実装し、受けた要求の id で応答を組む）で、各操作の要求の DTO と
 //! 返る core の型を具体値で照合する。plugin の message が呼び出し側へ出ないこと、応答の種別・組の違反で
 //! セッションが閉じること、複数スレッドからの呼び出しがデッドロックせず全往復が届くことも見る。
-//! stop と wait_exit は往復せず `Unimplemented` を返し、その後もセッションが使えることも見る（REPAIR-3・W9）。
+//! stop が kill・state の往復に分かれる順序（PLUG-1・REPAIR-5・#4692）と、wait_exit が往復せず `Unimplemented` を
+//! 返しその後もセッションが使えること（REPAIR-3）も見る。
 #![cfg(feature = "plugin")]
 
 use std::num::NonZeroU32;
@@ -367,20 +368,188 @@ fn core1_4664_concurrent_calls_are_serialized() {
     assert_eq!(h.sent().len(), THREADS * CALLS);
 }
 
-/// REPAIR-3・REPAIR-5・PLUG-1: stop と wait_exit は往復 0 件で固定文言の Unimplemented を返し、
-/// セッションは閉じない（その後の state は往復して返る）。往復は始めたら止められず、猶予・期限・取り消しの
-/// 刻みを守れないため（W9・#4692）。
+fn kill_body(id: &str, signal: u8) -> RuntimeRequest {
+    RuntimeRequest::Kill(KillBody {
+        id: rid(id),
+        signal: RuntimeSignal::new(signal).unwrap(),
+        target: RuntimeKillTarget::Init,
+    })
+}
+
+fn state_body(id: &str) -> RuntimeRequest {
+    RuntimeRequest::State(IdBody { id: rid(id) })
+}
+
+/// PLUG-1・REPAIR-5: stop は SIGTERM の kill → state の照会 → stopped で返る。猶予が 24 時間でも plugin の
+/// stop RPC（猶予を 1 往復に載せる）は送らず、どの往復も kill か state（#4692）。
 #[test]
-fn repair3_4664_stop_and_wait_exit_are_unimplemented_without_round_trip() {
+fn repair5_4692_stop_polls_state_until_stopped_within_grace() {
+    let mut states = 0;
+    let h = harness(move |req| match req {
+        RuntimeRequest::Kill(_) => Ok(status("web", RuntimeState::Running, Some(42), None, None)),
+        RuntimeRequest::State(_) => {
+            states += 1;
+            Ok(if states < 2 {
+                status("web", RuntimeState::Running, Some(42), None, None)
+            } else {
+                status("web", RuntimeState::Stopped, None, Some(143), None)
+            })
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let rt: &dyn ContainerRuntime = &h.runtime;
+    let stop = StopRequest::new(cid("web"), Duration::from_secs(24 * 60 * 60)).unwrap();
+    assert_eq!(
+        rt.stop(&stop).unwrap(),
+        ContainerStatus::stopped(cid("web"), Some(143))
+    );
+    assert_eq!(
+        h.sent(),
+        vec![kill_body("web", 15), state_body("web"), state_body("web")]
+    );
+}
+
+/// REPAIR-5・PLUG-1: 猶予の間に stopped にならなければ、照会の後に SIGKILL の kill を 1 回送り、その応答を返す
+/// （SIGKILL の後の終了は待たない。#4692）。
+#[test]
+fn repair5_4692_stop_sends_sigkill_after_grace() {
+    let h = harness(|req| match req {
+        RuntimeRequest::Kill(_) | RuntimeRequest::State(_) => {
+            Ok(status("web", RuntimeState::Running, Some(42), None, None))
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let rt: &dyn ContainerRuntime = &h.runtime;
+    let stop = StopRequest::new(cid("web"), Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        rt.stop(&stop).unwrap(),
+        ContainerStatus::running(cid("web"), NonZeroU32::new(42))
+    );
+    let sent = h.sent();
+    assert!(sent.len() >= 3, "kill, state..., kill: {sent:?}");
+    assert_eq!(sent.first(), Some(&kill_body("web", 15)));
+    assert_eq!(sent.last(), Some(&kill_body("web", 9)));
+    assert!(
+        sent[1..sent.len() - 1]
+            .iter()
+            .all(|r| *r == state_body("web"))
+    );
+}
+
+/// REPAIR-5・CRI-2: 猶予 0 は照会せず、指定のシグナル → SIGKILL の 2 往復。最初の kill が stopped なら 1 往復で返る。
+#[test]
+fn repair5_4692_stop_zero_grace_uses_requested_signal_then_sigkill() {
+    let h = harness(|req| match req {
+        RuntimeRequest::Kill(body) if body.signal == RuntimeSignal::new(9).unwrap() => {
+            Ok(status("web", RuntimeState::Stopped, None, Some(137), None))
+        }
+        RuntimeRequest::Kill(_) => Ok(status("web", RuntimeState::Running, Some(42), None, None)),
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let rt: &dyn ContainerRuntime = &h.runtime;
+    let stop = StopRequest::new(cid("web"), Duration::ZERO)
+        .unwrap()
+        .with_signal(Signal::new(2).unwrap());
+    assert_eq!(
+        rt.stop(&stop).unwrap(),
+        ContainerStatus::stopped(cid("web"), Some(137))
+    );
+    assert_eq!(h.sent(), vec![kill_body("web", 2), kill_body("web", 9)]);
+
     let h = harness(|_| Ok(status("web", RuntimeState::Stopped, None, Some(0), None)));
+    let stop = StopRequest::new(cid("web"), Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        h.runtime.stop(&stop).unwrap(),
+        ContainerStatus::stopped(cid("web"), Some(0))
+    );
+    assert_eq!(h.sent(), vec![kill_body("web", 15)]);
+}
+
+/// CRI-2・REPAIR-5: SIGKILL の kill が FailedPrecondition（直前に終わった等）なら state を 1 回読み直し、stopped なら
+/// それを返す。stopped でなければ kill のエラーを返す（#4692）。
+#[test]
+fn cri2_4692_stop_rereads_state_after_failed_precondition() {
+    for (final_state, expected) in [
+        (
+            status("web", RuntimeState::Stopped, None, Some(137), None),
+            Ok(ContainerStatus::stopped(cid("web"), Some(137))),
+        ),
+        (
+            status("web", RuntimeState::Running, Some(42), None, None),
+            Err(ErrorCode::FailedPrecondition),
+        ),
+    ] {
+        let h = harness(move |req| match req {
+            RuntimeRequest::Kill(body) if body.signal == RuntimeSignal::new(9).unwrap() => Err(
+                PluginError::new(PluginErrorCode::FailedPrecondition, "gone"),
+            ),
+            RuntimeRequest::Kill(_) => {
+                Ok(status("web", RuntimeState::Running, Some(42), None, None))
+            }
+            RuntimeRequest::State(_) => Ok(final_state.clone()),
+            other => panic!("unexpected request: {other:?}"),
+        });
+        let stop = StopRequest::new(cid("web"), Duration::ZERO).unwrap();
+        let got = h.runtime.stop(&stop).map_err(|e| e.code());
+        assert_eq!(got, expected);
+        assert_eq!(
+            h.sent(),
+            vec![kill_body("web", 15), kill_body("web", 9), state_body("web")]
+        );
+    }
+}
+
+/// CRI-2・REPAIR-5: 最初の kill が FailedPrecondition（送る直前に終わった等）で state が stopped なら、照会も
+/// SIGKILL も送らずそれを返す（#4692）。
+#[test]
+fn cri2_4692_stop_first_kill_failed_precondition_observes_exit() {
+    let h = harness(|req| match req {
+        RuntimeRequest::Kill(_) => Err(PluginError::new(
+            PluginErrorCode::FailedPrecondition,
+            "gone",
+        )),
+        RuntimeRequest::State(_) => Ok(status("web", RuntimeState::Stopped, None, Some(0), None)),
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let stop = StopRequest::new(cid("web"), Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        h.runtime.stop(&stop).unwrap(),
+        ContainerStatus::stopped(cid("web"), Some(0))
+    );
+    assert_eq!(h.sent(), vec![kill_body("web", 15), state_body("web")]);
+}
+
+/// REPAIR-5・PLUG-1: 猶予の内に state が Timeout を返したら猶予切れとみなさず、SIGKILL を送らずそのエラーを返す
+/// （plugin の応答は untrusted。#4692）。
+#[test]
+fn repair5_4692_stop_does_not_sigkill_on_state_timeout_within_grace() {
+    let h = harness(|req| match req {
+        RuntimeRequest::Kill(_) => Ok(status("web", RuntimeState::Running, Some(42), None, None)),
+        RuntimeRequest::State(_) => Err(PluginError::new(PluginErrorCode::Timeout, "slow")),
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let stop = StopRequest::new(cid("web"), Duration::from_secs(24 * 60 * 60)).unwrap();
+    assert_eq!(
+        h.runtime.stop(&stop).unwrap_err().code(),
+        ErrorCode::Timeout
+    );
+    assert_eq!(h.sent(), vec![kill_body("web", 15), state_body("web")]);
+}
+
+/// PLUG-1・REPAIR-3: kill が UNIMPLEMENTED の plugin（plugin-macos。W7）では 1 往復で Unimplemented を返し、
+/// 照会も SIGKILL も送らない。wait_exit は往復 0 件で固定文言の Unimplemented（#4692 の後続）で、
+/// その後もセッションは使える。
+#[test]
+fn plug1_4692_stop_passes_through_unimplemented_and_wait_exit_does_not_round_trip() {
+    let h = harness(|req| match req {
+        RuntimeRequest::Kill(_) => Err(PluginError::new(PluginErrorCode::Unimplemented, "no")),
+        _ => Ok(status("web", RuntimeState::Stopped, None, Some(0), None)),
+    });
     let rt: &dyn ContainerRuntime = &h.runtime;
     let stop = StopRequest::new(cid("web"), Duration::from_secs(10)).unwrap();
-    let err = rt.stop(&stop).unwrap_err();
-    assert_eq!(err.code(), ErrorCode::Unimplemented);
-    assert_eq!(
-        err.message(),
-        "stop through the plugin backend is not supported yet"
-    );
+    assert_eq!(rt.stop(&stop).unwrap_err().code(), ErrorCode::Unimplemented);
+    assert_eq!(h.sent(), vec![kill_body("web", 15)]);
+
     let wait = WaitExitRequest::new(cid("web"), Duration::from_secs(30)).unwrap();
     let err = rt.wait_exit(&wait).unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unimplemented);
@@ -388,14 +557,11 @@ fn repair3_4664_stop_and_wait_exit_are_unimplemented_without_round_trip() {
         err.message(),
         "wait through the plugin backend is not supported yet"
     );
-    assert_eq!(h.sent(), Vec::<RuntimeRequest>::new());
+    assert_eq!(h.sent(), vec![kill_body("web", 15)]);
 
     assert_eq!(
         rt.state(&StateRequest::new(cid("web"))).unwrap(),
         ContainerStatus::stopped(cid("web"), Some(0))
     );
-    assert_eq!(
-        h.sent(),
-        vec![RuntimeRequest::State(IdBody { id: rid("web") })]
-    );
+    assert_eq!(h.sent(), vec![kill_body("web", 15), state_body("web")]);
 }

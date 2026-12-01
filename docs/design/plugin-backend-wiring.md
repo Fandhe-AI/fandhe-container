@@ -117,6 +117,7 @@ kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。pr
 | plugin 側の終了 | `SHUTDOWN_BUDGET` 4 秒（< 終了待ち 5 秒） | plugin-macos |
 
 - stop: `StopRequest::grace` は 10 秒を超え得るが `RpcTimeout` は超えられない。推奨は、proxy が stop を「SIGTERM の kill RPC → 期限つきの state RPC でポーリング → 猶予が過ぎたら SIGKILL の kill RPC」に分け、どの往復も 10 秒以内に収めること。代案は DTO の stop に猶予を載せ plugin 側で待つ方式で、`grace` が 10 秒 − 余裕を超える指定を `InvalidArgument` で拒否する。どちらも承認待ち。plugin-macos の kill・state が未実装なので、段階 1 で代案の形にするかを実装 issue で決める
+  - 実装（W9・#4692）: 推奨の形を採った。最初の kill は `StopRequest::signal`（既定 SIGTERM）、照会の間隔は `wait_exit` の既定（100 ミリ秒）を使い回す。猶予 0 は照会しない。kill が `FailedPrecondition` なら state を 1 回読み直し、stopped なら返す。SIGKILL の後の終了は待たない（待つ期限は本書に無いため）。猶予は最初の kill の応答から数え、猶予の切れ目で照会の往復が飛んでいれば、SIGKILL はその往復の期限と後片付けの分まで遅れうる（有界）。猶予の内に state が返した `Timeout` は猶予切れとみなさずそのまま返す。plugin-macos は最初の kill の `Unimplemented` がそのまま返る。`wait_exit` の転送は #4692 の後続
 - CLI 全体の期限: 「1 コマンドの期限 = 起動の期限 + 各往復の期限の和 + 終了待ち + 回収待ち」という関係だけを書く。CLI 全体の上限を新設するかは未決（7 章）
 
 ### 4.6 環境変数

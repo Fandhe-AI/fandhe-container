@@ -13,7 +13,7 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 
 | ワークフロー | runner | 理由・備考 |
 | ------------ | ------ | ---------- |
-| `ci.yml` | `ubuntu-latest`（`platform-ci` は main への push と `workflow_dispatch` で `macos-latest`・`windows-latest`・`ubuntu-24.04-arm` も。`rust-ci` は同じイベントで `ubuntu-24.04-arm` も〔[ci](ci.md)「arm64 の `--all-features` の分離」〕） | macOS・Windows のネイティブ実行は OS 要件（[ci](ci.md)「3 OS CI」）。PR では使わない（macOS の同時実行枠待ちで CI が詰まったため）。`ubuntu-24.04-arm` は aarch64 Linux の実行時の確認（実機前提のステップを含む。#4807・#4892）で、public リポでは標準の GitHub ホステッド runner として無料 |
+| `ci.yml` | `ubuntu-latest`（`platform-ci` の x86_64 の ubuntu は pull_request と main への push で複数の leg に分けてよい〔[ci](ci.md)「x86_64 の ubuntu の leg の分割」〕。`platform-ci` は main への push と `workflow_dispatch` で `macos-latest`・`windows-latest`・`ubuntu-24.04-arm` も。`rust-ci` は同じイベントで `ubuntu-24.04-arm` も〔[ci](ci.md)「arm64 の `--all-features` の分離」〕） | macOS・Windows のネイティブ実行は OS 要件（[ci](ci.md)「3 OS CI」）。PR では使わない（macOS の同時実行枠待ちで CI が詰まったため）。`ubuntu-24.04-arm` は aarch64 Linux の実行時の確認（実機前提のステップを含む。#4807・#4892）で、public リポでは標準の GitHub ホステッド runner として無料 |
 | `update-external.yml`・`release.yml` | `ubuntu-latest` | |
 | `main-red-notify.yml` | `ubuntu-latest` | 監視する `ci.yml` の push と同じ値（Fandhe-AI/actions の `main-red-issue/README.md`） |
 | `linux-env-probe.yml` | `ubuntu-24.04`・`ubuntu-22.04`・`ubuntu-24.04-arm`（`escape-suite-probe` ジョブは `ubuntu-latest`） | ホステッド runner の KVM・sudo 可否の実測が目的（OS 要件）。`escape-suite-probe` は ESC スイートの実機ケースの実行可否の計測（#2022・SEC-2。必須チェックではない）。`id-mapping-probe` は範囲写像（production_launcher のシナリオ I）の前提〔uidmap・subuid・委譲 cgroup〕の計測（#2244・CORE-6。必須チェックではない。この実測を受けて #2376 で `platform-ci` へ組み込んだ） |
@@ -33,9 +33,9 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 - `codex / preflight`・`codex / review`・`codex / post_feedback`（`ai-review.yml`）と外部 App の `Cursor Bugbot`
 
 - ジョブ ID・`name:`・matrix の値を変えると check-run 名が変わる。**改名・追加・削除は ruleset の更新が必要**（リポジトリ設定のためオーナー作業）。旧名が必須のまま残ると新しい check-run が報告されず全 PR がマージ不能になり、新しいジョブが未登録だと implement-issue-tree の自動マージ前ゲート（PR 上の全 check-run が必須チェックに含まれること）で止まる
-- このため **新しいジョブ・ワークフローを増やさず、既存ジョブのステップとして足す**のが既定（`ci.yml` の各ステップのコメントにも同じ理由がある）。main への push と `workflow_dispatch` だけで出る matrix の要素（`platform-ci` の `macos-latest`・`windows-latest`・`ubuntu-24.04-arm`、`rust-ci` の `ubuntu-24.04-arm`）は PR の check-run を増やさないため、ruleset に登録しない
+- このため **新しいジョブ・ワークフローを増やさず、既存ジョブのステップとして足す**のが既定（`ci.yml` の各ステップのコメントにも同じ理由がある）。例外として、PR のクリティカルパスを縮めるために `platform-ci` の x86_64 の ubuntu の leg を同じジョブの matrix の要素として分けてよい（[ci](ci.md)「x86_64 の ubuntu の leg の分割」。従来の `platform-ci (ubuntu-latest)` の名前を残し、増えた leg の名前は main の run で一度成功してから ruleset に足す）。main への push と `workflow_dispatch` だけで出る matrix の要素（`platform-ci` の `macos-latest`・`windows-latest`・`ubuntu-24.04-arm`、`rust-ci` の `ubuntu-24.04-arm`）は PR の check-run を増やさないため、ruleset に登録しない
 - 例外: `main-red-notify.yml`（`workflow_run`）は check-run が既定ブランチの commit（main の push の head）に付き、PR の HEAD には付かないため、ruleset と自動マージ前ゲートに影響しない。品質ゲートではない通知のため必須チェックに登録しない
-- `ci-complete` は `lint-docs`・`rust-ci`・`platform-ci`・`bench-regression`・`cross-target-check` の `needs` 結果を fail-closed で検証する。ジョブを足したら `needs` にも追加する（漏れると失敗が反映されない）。skipped を許容するジョブは `allow_skipped` に明示する（現状は空）
+- `ci-complete` は `lint-docs`・`rust-ci`・`platform-ci`・`bench-regression`・`cross-target-check` の `needs` 結果を fail-closed で検証する。ジョブを足したら `needs` にも追加する（漏れると失敗が反映されない）。`platform-ci` の matrix の要素を足すだけなら `needs` は変わらない（`needs.platform-ci.result` が全要素を集約する）。skipped を許容するジョブは `allow_skipped` に明示する（現状は空）
 
 ## 発火条件
 
@@ -57,7 +57,7 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 6. action は **SHA 固定＋バージョンコメント**（`uses: owner/repo@<40 桁 SHA> # vX.Y.Z`）。`@latest` が許されるのは `Fandhe-AI/actions` のみ。新しい action は信頼できる配布元（GitHub 公式・組織内）に限り、既存と同じ版を使う。action の版の更新は本規約の範囲外
 7. `timeout-minutes` を必ず付ける（ハング時の多層防御。NFR-10）。reusable workflow を呼ぶジョブには付けられないので上流の契約に任せる
 8. 変更後は `actionlint .github/workflows/*.yml`（無ければ YAML の構文確認）と `yamllint` を通す。PR 上で CI を走らせ、変更前後の所要時間とジョブ数を PR 本文に書く
-9. `platform-ci` に実機前提のステップを足すときの条件は Linux の両 leg の形（`runner.os == 'Linux' && env.HANG_PROBE != 'true'`）にする。x86_64 だけに残すもの（依存監査・委譲スコープのハングプローブ `scope-hang-probe` 等）は [ci](ci.md)「arm64 の Linux の leg」に理由を載せる（#4892）
+9. `platform-ci` に実機前提のステップを足すときの条件は Linux の両 leg の形（`runner.os == 'Linux' && env.HANG_PROBE != 'true'`）にする。x86_64 の ubuntu の leg を部分に分けたあと（[ci](ci.md)「x86_64 の ubuntu の leg の分割」）は、これに実機前提の部分のフラグを足す。ほかのステップも、どの部分で実行するかのフラグを付ける（付けないと全部の leg で重複して走る）。x86_64 だけに残すもの（依存監査・委譲スコープのハングプローブ `scope-hang-probe` 等）は [ci](ci.md)「arm64 の Linux の leg」に理由を載せる（#4892）
 10. 所要時間の目安（2026-10-11 実測の PR 中央値）を超えて遅くしない: 下表
 
 ## 計測方法と実測値

@@ -24,11 +24,13 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fandhe_container_plugin::{PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir};
+use fandhe_container_plugin::{
+    PluginErrorCode, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir,
+};
 
 use super::{
-    AuditPeerAuthObserver, PeerAuditTarget, PluginContainerRuntime, RuntimeRpcSession,
-    SessionExchange,
+    AuditPeerAuthObserver, FrameExchange, PeerAuditTarget, PluginContainerRuntime,
+    RuntimeRpcSession, SessionExchange,
 };
 use crate::audit_log::AuditSink;
 use crate::observability::{OpName, OpOutcome, OpRecorder};
@@ -89,8 +91,13 @@ pub enum BackendOpenErrorKind {
     Untrusted,
     /// ホストが信頼性検証を行わない（`PluginTrustErrorKind::Unsupported`。対応外のアーキテクチャ）。
     TrustNotPerformed,
-    /// 起動対象・起動仕様・runtime directory・セッションの準備に失敗した。
+    /// 起動対象・起動仕様・runtime directory・セッションの準備、または [`probe_backend_runtime`] の往復
+    /// （spawn・接続・peer 認証）に失敗した。
     LaunchFailed,
+    /// [`probe_backend_runtime`] の往復が期限（都度起動の既定 `OneShotTimeout`）を過ぎた。
+    TimedOut,
+    /// [`probe_backend_runtime`] の応答がプロトコルに違反した（不正なフレーム・id の不一致・`pong` 以外）。
+    ProtocolViolation,
 }
 
 impl BackendOpenErrorKind {
@@ -104,6 +111,8 @@ impl BackendOpenErrorKind {
         Self::Untrusted,
         Self::TrustNotPerformed,
         Self::LaunchFailed,
+        Self::TimedOut,
+        Self::ProtocolViolation,
     ];
 
     /// 固定の英語の文言（パス・plugin 名・plugin 由来の文字列を含めない）。
@@ -117,6 +126,8 @@ impl BackendOpenErrorKind {
             Self::Untrusted => "platform backend plugin is not trusted",
             Self::TrustNotPerformed => "plugin trust verification is not performed on this host",
             Self::LaunchFailed => "platform backend plugin could not be launched",
+            Self::TimedOut => "platform backend plugin did not respond in time",
+            Self::ProtocolViolation => "platform backend plugin violated the protocol",
         }
     }
 
@@ -130,6 +141,9 @@ impl BackendOpenErrorKind {
             }
             Self::Untrusted => ErrorCode::PermissionDenied,
             Self::LaunchFailed => ErrorCode::Unavailable,
+            Self::TimedOut => ErrorCode::Timeout,
+            // core の `ErrorCode` に `DataLoss` は無く、往復の写像（`trait_error_from_plugin`）と同じく `Internal`。
+            Self::ProtocolViolation => ErrorCode::Internal,
         }
     }
 
@@ -144,6 +158,8 @@ impl BackendOpenErrorKind {
             Self::Untrusted => "plugin_backend_open_untrusted",
             Self::TrustNotPerformed => "plugin_backend_open_trust_not_performed",
             Self::LaunchFailed => "plugin_backend_open_launch_failed",
+            Self::TimedOut => "plugin_backend_open_timed_out",
+            Self::ProtocolViolation => "plugin_backend_open_protocol_violation",
         }
     }
 }
@@ -196,10 +212,12 @@ impl std::error::Error for BackendOpenError {}
 
 const OPEN_OP_NAME: &str = "plugin_backend_open";
 
-/// [`open_backend_runtime`] が記録器へ書く操作名の全部（REPAIR-4。`RUNTIME_RPC_OP_NAMES` と同じ形）。
+/// [`open_backend_runtime`] と [`probe_backend_runtime`] が記録器へ書く操作名の全部（REPAIR-4。
+/// `RUNTIME_RPC_OP_NAMES` と同じ形）。
 ///
-/// 先頭の `plugin_backend_open` が成功 / 失敗と所要時間を持ち、残りは失敗の内訳（所要時間 0 の失敗 1 件）。
-/// 一覧の読み込みは別に `ALLOWLIST_LOAD_OP_NAMES` の名前で記録される。
+/// 先頭の `plugin_backend_open` が入口の成功 / 失敗と所要時間を持ち、残りは失敗の内訳（所要時間 0 の失敗 1 件）。
+/// probe は先頭を [`BACKEND_PROBE_OP_NAME`] に分けて書き、失敗の内訳は同じ名前を使う（内訳の和 = 入口と probe の
+/// 失敗数の和）。一覧の読み込みは別に `ALLOWLIST_LOAD_OP_NAMES` の名前で記録される。
 pub const BACKEND_OPEN_OP_NAMES: &[&str] = &[
     OPEN_OP_NAME,
     "plugin_backend_open_unsupported_host",
@@ -210,7 +228,12 @@ pub const BACKEND_OPEN_OP_NAMES: &[&str] = &[
     "plugin_backend_open_untrusted",
     "plugin_backend_open_trust_not_performed",
     "plugin_backend_open_launch_failed",
+    "plugin_backend_open_timed_out",
+    "plugin_backend_open_protocol_violation",
 ];
+
+/// [`probe_backend_runtime`] の成功 / 失敗と所要時間を持つ操作名（REPAIR-4。内訳は [`BACKEND_OPEN_OP_NAMES`] と共有）。
+pub const BACKEND_PROBE_OP_NAME: &str = "plugin_backend_probe";
 
 /// `kind` のバックエンドを発見・検証し、都度起動のセッションを持つ proxy を返す（モジュール doc 参照）。
 ///
@@ -263,6 +286,8 @@ fn open_unrecorded(
         .verify_audited(candidate, options.sink)
         .map_err(|r| kind_for_rejection(r.error.kind(), lists.for_scope(candidate.origin())))?;
     let target = verified.into_launch_target().map_err(|_| K::LaunchFailed)?;
+    // socket パスの長さは往復のたびに、その回の名前で plugin の `call_once_inner` が bind の前に確かめる
+    // （`sun_path` 超えは `FailedPrecondition` になり probe で `LaunchFailed`。#4705）。
     let dir = RuntimeDir::from_env().map_err(|_| K::LaunchFailed)?;
     let spec = PluginLaunchSpec::new(target, Vec::new(), dir.path().to_path_buf())
         .map_err(|_| K::LaunchFailed)?;
@@ -274,6 +299,46 @@ fn open_unrecorded(
         SessionExchange::new(session, peer_audit),
         options.recorder,
     )))
+}
+
+/// 開いたランタイムへ死活確認（`ping`）を 1 往復させ、失敗を入口の種別へ写す（4.10・#4705）。
+///
+/// 都度起動（設計 4.4 の段階 1）では [`open_backend_runtime`] は spawn せず、plugin の起動・接続・peer 認証は
+/// 最初の往復で初めて起きる。cli はこの関数で起動できるかを確かめてから段階 1 の固定の失敗を返す。
+///
+/// 写像は往復の失敗の code（`RuntimeRpcSession` の畳み込みの後）で決める: `Timeout` は
+/// [`BackendOpenErrorKind::TimedOut`]、`DataLoss`（不正なフレーム・id の不一致・`pong` 以外の応答）は
+/// [`BackendOpenErrorKind::ProtocolViolation`]、それ以外（spawn・接続・peer 認証の失敗、閉じたセッション、
+/// plugin の `Error` の応答）は [`BackendOpenErrorKind::LaunchFailed`]。plugin の `Error` の応答は code だけが
+/// 運ばれるため、plugin が `Timeout` / `DataLoss` を返したときもその種別になる（どれも失敗で、成功へは倒れない）。
+/// 期限は新しい数値を持たず、セッションの既定（`OneShotTimeout`）のまま。`recorder` へ [`BACKEND_PROBE_OP_NAME`] の
+/// 成功 / 失敗と所要時間を書き、失敗なら内訳を 1 件足す。
+///
+/// 都度起動の socket パスがその回の名前で `sun_path` を超えるときは、plugin が bind・spawn の前に
+/// `FailedPrecondition` を返すため `LaunchFailed` になる（フレームの違反の `DataLoss` とは分かれる。#4705）。
+pub fn probe_backend_runtime<X: FrameExchange>(
+    runtime: &PluginContainerRuntime<X>,
+    recorder: &OpRecorder,
+) -> Result<(), BackendOpenError> {
+    let ping = || {
+        runtime.ping_unmapped().map_err(|e| {
+            BackendOpenError::from(match e.code() {
+                PluginErrorCode::Timeout => BackendOpenErrorKind::TimedOut,
+                PluginErrorCode::DataLoss => BackendOpenErrorKind::ProtocolViolation,
+                _ => BackendOpenErrorKind::LaunchFailed,
+            })
+        })
+    };
+    let result = match OpName::new(BACKEND_PROBE_OP_NAME) {
+        Ok(name) => recorder.record_op(&name, ping),
+        Err(_) => ping(),
+    };
+    if let Err(e) = &result
+        && let Ok(name) = OpName::new(e.kind.op_name())
+    {
+        let _ = recorder.record(&name, OpOutcome::Failure, Duration::ZERO);
+    }
+    result
 }
 
 /// 信頼性検証の拒否の種別と候補のスコープの一覧から、入口の失敗の種別への写像（PLUG-11・#2231 の決定 (5)(10)）。

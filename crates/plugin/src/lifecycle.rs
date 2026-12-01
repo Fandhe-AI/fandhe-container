@@ -1289,6 +1289,8 @@ fn spawn_error(e: &io::Error) -> PluginError {
 /// stderr の読み取りスレッドは戻るまでに停止させる。停止を確認できなかった場合は
 /// [`PluginStderr::reader_stopped`] が false になる。
 /// 非 unix では listener の bind が `Unimplemented` を返し、子は spawn されない。
+/// socket パス（`<socket_dir>/oneshot-<pid>-<seq>.sock`）が `sun_path` を超える等で bind できない
+/// ときは、spawn の前に `FailedPrecondition` を返す（往復のフレームの違反の `InvalidArgument` と分ける。#4705）。
 ///
 /// plugin の stderr は親へ継承させず [`OneShotOutcome::stderr`] で返す。本関数が親の stderr へ出す
 /// 構造化ログには、plugin の stderr の内容は含めず件数のみ載せる。失敗時の内容が必要な呼び出し側は
@@ -1491,6 +1493,12 @@ fn call_once_inner(
     );
     let listener = match UdsListener::bind_before(&plugin.socket_dir.join(name), deadline) {
         Ok(l) => l,
+        // socket パスの不正（`sun_path` 超え・NUL を含む等）は起動環境の問題で、往復のフレームの違反
+        // （`InvalidArgument`）と同じ code にすると呼び出し側が区別できない。`FailedPrecondition` に分ける（#4705）。
+        Err(e) if e.code() == PluginErrorCode::InvalidArgument => {
+            let e = PluginError::new(PluginErrorCode::FailedPrecondition, e.message());
+            return (Err(e), PluginStderr::empty());
+        }
         Err(e) => return (Err(e), PluginStderr::empty()),
     };
 

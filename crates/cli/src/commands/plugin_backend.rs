@@ -35,10 +35,11 @@
 //!   `AllowlistUntrustedOrMalformed` に写す（#2231 の決定 (10)）。
 //!   macOS の既定の user の置き場所は祖先（ホーム）の既定の拡張 ACL で拒否されうる（扱いは #3110）。
 //! - macOS（`plugin` feature あり）は、発見・一覧・検証・監査・計測を core の入口 `open_backend_runtime` に任せ、
-//!   入口の失敗の種別を [`BackendFailure`] へ写す（#4705・plugin-backend-wiring.md 4.10）。peer 拒否の監査の中継は
-//!   `PeerAuditTarget::Unavailable` を渡す（往復が無い間は中継の子を作らない）。入口が開けても往復は未配線のため
-//!   `DetachedLifecycleUnsupported` で止まる（往復と中継の配線は W7・#4691 の後）。Windows は従来どおり
-//!   この関数の中で発見・検証し、`TrustNotPerformedOnHost` で止まる。
+//!   入口の失敗の種別を [`BackendFailure`] へ写す（#4705・plugin-backend-wiring.md 4.10）。開けたら死活確認
+//!   （`ping`）を 1 往復させ、失敗は `LaunchFailed` / `TimedOut` / `ProtocolViolation` に分ける。peer 拒否の監査は
+//!   core の `open_peer_audit_relay` が作る中継へ送る（作れなければ `Unavailable`。4.7）。死活確認が通っても
+//!   都度起動ではコマンドをまたいでコンテナを保てないため `DetachedLifecycleUnsupported` で止まる（段階 2・#370）。
+//!   Windows は従来どおりこの関数の中で発見・検証し、`TrustNotPerformedOnHost` で止まる。
 //! - CLI 経由の 3 OS 最終確認は TASK-125。RPC を配線する際は REPAIR-5 のタイムアウトを必須とする。
 //!
 //! したがって [`backend_failure`] は現状必ず失敗を返す。
@@ -70,8 +71,8 @@ use fandhe_container_core::logging::{LogEvent, LogFields, LogLine, LogValue, enc
 use fandhe_container_core::observability::OpRecorder;
 #[cfg(feature = "plugin")]
 use fandhe_container_core::plugin_backend::{
-    BackendKind, BackendOpenError, BackendOpenErrorKind, BackendOpenOptions, PeerAuditTarget,
-    open_backend_runtime,
+    BackendKind, BackendOpenError, BackendOpenErrorKind, BackendOpenOptions, FrameExchange,
+    PluginContainerRuntime, open_backend_runtime, open_peer_audit_relay, probe_backend_runtime,
 };
 use fandhe_container_core::plugin_discovery::{
     DiscoveryOptions, DiscoveryReport, PathSearchPolicy, ScopedAllowlists,
@@ -102,10 +103,15 @@ pub(super) enum BackendFailure {
     /// 発見の走査が失敗した（core の入口の `DiscoveryFailed`。#4705）。コードの表の `Internal` は既定で、
     /// 入口の経路は走査のコード（権限 6・上限 5・その他 1）を保つ（[`error_for_open`]）。
     DiscoveryFailed,
-    /// 検証を通過した plugin の起動対象・セッションを作れなかった（core の入口の `LaunchFailed`。#4705）。
+    /// 検証を通過した plugin の起動対象・セッションを作れなかった、または死活確認の往復で起動・接続・peer 認証に
+    /// 失敗した（core の入口と probe の `LaunchFailed`。#4705）。
     LaunchFailed,
-    /// 検証を通過して開けたが、都度起動（段階 1・設計 4.4 の A）ではコマンドをまたいでコンテナを保てないため
-    /// 往復せずに止める（#4705。常駐の保持役は段階 2・#370）。
+    /// 死活確認の往復が期限を過ぎた（core の probe の `TimedOut`。#4705・設計 4.10）。
+    TimedOut,
+    /// 死活確認の応答がプロトコルに違反した（core の probe の `ProtocolViolation`。#4705・設計 4.10）。
+    ProtocolViolation,
+    /// 検証を通過して死活確認も通ったが、都度起動（段階 1・設計 4.4 の A）ではコマンドをまたいでコンテナを
+    /// 保てないため操作の往復はせずに止める（#4705。常駐の保持役は段階 2・#370）。
     DetachedLifecycleUnsupported,
     /// 起動の配線を持たない構成（`plugin` feature 無効の macOS・Windows）で検証を通過した。
     /// `plugin` feature 有効の macOS は core の入口を通るため返さない（#4705）。
@@ -115,7 +121,7 @@ pub(super) enum BackendFailure {
 
 impl BackendFailure {
     /// 全 variant（`classify` の走査対象。表の追加漏れをテストで検出する）。
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::NotInstalled,
         Self::TrustNotPerformedOnHost,
         Self::Untrusted,
@@ -123,6 +129,8 @@ impl BackendFailure {
         Self::AllowlistUntrustedOrMalformed,
         Self::DiscoveryFailed,
         Self::LaunchFailed,
+        Self::TimedOut,
+        Self::ProtocolViolation,
         Self::DetachedLifecycleUnsupported,
         Self::NotInvokable,
         Self::NoBackend,
@@ -133,8 +141,9 @@ impl BackendFailure {
             Self::NotInstalled | Self::AllowlistMissing | Self::DetachedLifecycleUnsupported => {
                 ErrorCode::FailedPrecondition
             }
-            Self::DiscoveryFailed => ErrorCode::Internal,
+            Self::DiscoveryFailed | Self::ProtocolViolation => ErrorCode::Internal,
             Self::LaunchFailed => ErrorCode::Unavailable,
+            Self::TimedOut => ErrorCode::Timeout,
             Self::TrustNotPerformedOnHost | Self::NotInvokable | Self::NoBackend => {
                 ErrorCode::Unimplemented
             }
@@ -151,6 +160,8 @@ impl BackendFailure {
             Self::AllowlistUntrustedOrMalformed => MSG_ALLOWLIST_UNTRUSTED_OR_MALFORMED,
             Self::DiscoveryFailed => MSG_DISCOVERY_FAILED,
             Self::LaunchFailed => MSG_LAUNCH_FAILED,
+            Self::TimedOut => MSG_TIMED_OUT,
+            Self::ProtocolViolation => MSG_PROTOCOL_VIOLATION,
             Self::DetachedLifecycleUnsupported => MSG_DETACHED_LIFECYCLE_UNSUPPORTED,
             Self::NotInvokable => MSG_NOT_INVOKABLE,
             Self::NoBackend => MSG_NO_BACKEND,
@@ -192,6 +203,8 @@ const MSG_ALLOWLIST_UNTRUSTED_OR_MALFORMED: &str =
     "plugin hash allowlist is untrusted or malformed";
 const MSG_DISCOVERY_FAILED: &str = "platform backend plugin discovery failed";
 const MSG_LAUNCH_FAILED: &str = "platform backend plugin could not be launched";
+const MSG_TIMED_OUT: &str = "platform backend plugin did not respond in time";
+const MSG_PROTOCOL_VIOLATION: &str = "platform backend plugin violated the protocol";
 const MSG_DETACHED_LIFECYCLE_UNSUPPORTED: &str =
     "platform backend plugin cannot keep containers across commands";
 const MSG_NOT_INVOKABLE: &str = "plugin backend invocation is not implemented";
@@ -443,19 +456,26 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
 }
 
 /// macOS（`plugin` feature 有効）の本番経路: core の入口 `open_backend_runtime` で発見 → 検証 → 起動対象の作成
-/// → proxy まで進め、結果を [`error_for_open`] でエラーへ写す（#4705・設計 4.1・4.4）。
+/// → proxy まで進め、開けたら `probe_backend_runtime` で死活確認を 1 往復させ、結果を [`error_for_open`] で
+/// エラーへ写す（#4705・設計 4.1・4.4・4.10）。
 ///
-/// 開けても往復しない（段階 1 の都度起動ではコマンドをまたいでコンテナを保てない。4.4 の A）。往復が無いので
-/// peer 認証の拒否も起きず、中継は作らず [`PeerAuditTarget::Unavailable`] を渡す（中継を作る関数と配線は、往復を
-/// 足す PR〔W7・#4691 の後〕でまとめて入れる）。`PATH` 警告は入口が stderr へ先に書き、エラー行は呼び出し元が
-/// 最後に書く（#3119）。記録器の内容（入口の成否と内訳・一覧の読み込み）は op ログの出力経路へ渡す（REPAIR-4）。
+/// 死活確認が通っても `DetachedLifecycleUnsupported`（5）で止まる。段階 1 の都度起動では plugin が往復ごとに
+/// 起動して終わり、コマンドをまたいでコンテナを保てないため（4.4 の A。保持役は段階 2・#370）。死活確認の期限は
+/// 都度起動の既定（`OneShotTimeout`）のままで、新しい数値を持たない。
 ///
-/// 既知の挙動（往復を足す PR まで）: 入口は開く前に runtime directory を解決・作成するため、`XDG_RUNTIME_DIR`
-/// が不正・基底が信頼できないときは検証を通っても `LaunchFailed`（9）になり、作った directory は残る。
+/// peer 認証の拒否の記録先は、入口の直前に core の `open_peer_audit_relay` で作る中継（4.7）。作るのはこの経路に
+/// 来たときだけで、プロセスが単一スレッドのうちに限られる（macOS のこの経路は store を開く前に来るため、cli の
+/// スレッドはまだ無い）。`--root` が無い・中継を作れないときは `Unavailable`（拒否は失敗として数え、固定の 1 行を
+/// 出す。入口は止めない）。`PATH` 警告は入口が stderr へ先に書き、エラー行は呼び出し元が最後に書く（#3119）。
+/// 記録器の内容（入口と死活確認の成否と内訳・一覧の読み込み・往復・peer 監査）は op ログの出力経路へ渡す（REPAIR-4）。
+///
+/// 既知の挙動: 入口は開く前に runtime directory を解決・作成するため、`XDG_RUNTIME_DIR` が不正・基底が
+/// 信頼できないときは検証を通っても `LaunchFailed`（9）になり、作った directory は残る。
 #[cfg(feature = "plugin")]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitError {
     let sink = production_audit_sink(global);
+    let peer_audit = open_peer_audit_relay(global.root.clone());
     let recorder = Arc::new(OpRecorder::new());
     let mut err = std::io::stderr();
     let opened = open_backend_runtime(
@@ -464,15 +484,26 @@ fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitE
             discovery,
             warnings: &mut err,
             sink: sink.as_ref(),
-            peer_audit: PeerAuditTarget::Unavailable,
+            peer_audit,
             recorder: Arc::clone(&recorder),
         },
     );
     let _ = err.flush();
-    // 開けたランタイムは往復せずに捨てる（都度起動のため子はまだ無い）。
-    let error = error_for_open(opened.map(drop));
+    let error = finish_open(opened, &recorder);
     export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
     error
+}
+
+/// 開けたランタイムへ死活確認を 1 往復だけ送り、入口と死活確認の結果をエラーへ写す（#4705）。下位経路の型で
+/// 汎用にしてあるのは、偽の往復で配線（成功でも 5・期限切れ 7・違反 1・起動失敗 9）を固定するため。
+/// 都度起動の子は往復の中で起動・回収され、ランタイムを捨てても残らない。
+#[cfg(feature = "plugin")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn finish_open<X: FrameExchange>(
+    opened: Result<PluginContainerRuntime<X>, BackendOpenError>,
+    recorder: &OpRecorder,
+) -> TraitError {
+    error_for_open(opened.and_then(|runtime| probe_backend_runtime(&runtime, recorder)))
 }
 
 /// 入口の結果からエラーへの写像。文言は [`failure_for_open`] の固定文言表から取り、発見の失敗だけはコードを
@@ -488,7 +519,7 @@ fn error_for_open(opened: Result<(), BackendOpenError>) -> TraitError {
     TraitError::new(code, failure.message())
 }
 
-/// core の入口の結果から失敗の分類への写像（#4705）。入口の文言は使わず、種別だけを本 module の固定文言表へ写す
+/// core の入口と死活確認の結果から失敗の分類への写像（#4705）。入口の文言は使わず、種別だけを本 module の固定文言表へ写す
 /// （C2）。種別は `#[non_exhaustive]` ではないが、追加時は試験の全件表が落ちる。
 ///
 /// `UnsupportedHost` は macOS では起きない（入口の対象外ホスト）が、写すなら [`BackendFailure::NoBackend`]。
@@ -506,6 +537,8 @@ fn failure_for_open(opened: Result<(), BackendOpenErrorKind>) -> BackendFailure 
         Err(K::Untrusted) => BackendFailure::Untrusted,
         Err(K::TrustNotPerformed) => BackendFailure::TrustNotPerformedOnHost,
         Err(K::LaunchFailed) => BackendFailure::LaunchFailed,
+        Err(K::TimedOut) => BackendFailure::TimedOut,
+        Err(K::ProtocolViolation) => BackendFailure::ProtocolViolation,
     }
 }
 
@@ -980,7 +1013,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・#4705: core の入口の結果から失敗の分類への写像を全種別で固定する。開けたら往復せず
+    /// PLUG-11・#4705: core の入口と死活確認の結果から失敗の分類への写像を全種別で固定する。死活確認まで通ったら
     /// `DetachedLifecycleUnsupported`（設計 4.4 の A）。一覧の 2 値は I5（#4697）の分類のまま。
     #[cfg(feature = "plugin")]
     #[test]
@@ -996,6 +1029,8 @@ mod tests {
             (K::Untrusted, F::Untrusted),
             (K::TrustNotPerformed, F::TrustNotPerformedOnHost),
             (K::LaunchFailed, F::LaunchFailed),
+            (K::TimedOut, F::TimedOut),
+            (K::ProtocolViolation, F::ProtocolViolation),
         ];
         assert_eq!(table.len(), K::ALL.len());
         for (kind, want) in table {
@@ -1020,15 +1055,66 @@ mod tests {
         }
         let e = error_for_open(Ok(()));
         assert_eq!(e.code(), ErrorCode::FailedPrecondition);
-        // 終了コード: 開けたら 5、起動できなければ 9、発見の失敗は 1。
+        // 終了コード: 死活確認まで通ったら 5、起動できなければ 9、期限切れは 7、違反と発見の失敗は 1。
         for (f, exit) in [
             (F::DetachedLifecycleUnsupported, 5),
             (F::LaunchFailed, 9),
+            (F::TimedOut, 7),
+            (F::ProtocolViolation, 1),
             (F::DiscoveryFailed, 1),
         ] {
             let e = crate::error::CliError::new(f.code(), f.message());
             assert_eq!(e.exit_code().get(), exit, "{f:?}");
         }
+    }
+
+    /// PLUG-11・REPAIR-5・#4705: 開けた後の死活確認の配線を偽の往復で固定する。応答があっても 5（都度起動で
+    /// コンテナが残らないため）、期限切れ 7、違反 1、起動失敗 9。開けなければ往復しない。
+    #[cfg(feature = "plugin")]
+    #[test]
+    fn plug11_4705_finish_open_probes_once_and_maps_exit_codes() {
+        use fandhe_container_core::plugin_backend::RuntimeRpcSession;
+        use fandhe_container_plugin::{
+            ControlMessage, Frame, PluginError, PluginErrorCode, RuntimeRequest, RuntimeResponse,
+            decode_message, encode_message,
+        };
+
+        /// 1 往復だけ答える偽の下位経路。`Ok` は pong、`Err` は下位経路の失敗。
+        struct Fake(Option<Result<(), PluginErrorCode>>);
+        impl FrameExchange for Fake {
+            fn exchange(&mut self, request: &Frame) -> Result<Frame, PluginError> {
+                let Ok(ControlMessage::Request { id, body }) =
+                    decode_message::<RuntimeRequest>(request)
+                else {
+                    panic!("not a request");
+                };
+                assert!(matches!(body, RuntimeRequest::Ping));
+                match self.0.take().expect("one exchange only") {
+                    Ok(()) => Ok(encode_message(&ControlMessage::Response {
+                        id,
+                        body: RuntimeResponse::Pong,
+                    })
+                    .unwrap()),
+                    Err(code) => Err(PluginError::new(code, "x")),
+                }
+            }
+        }
+        let run = |reply| {
+            let session = RuntimeRpcSession::new(Fake(Some(reply)), Arc::new(OpRecorder::new()));
+            let e = finish_open(Ok(PluginContainerRuntime::new(session)), &OpRecorder::new());
+            crate::error::CliError::new(e.code(), e.message())
+                .exit_code()
+                .get()
+        };
+        assert_eq!(run(Ok(())), 5);
+        assert_eq!(run(Err(PluginErrorCode::Timeout)), 7);
+        assert_eq!(run(Err(PluginErrorCode::DataLoss)), 1);
+        assert_eq!(run(Err(PluginErrorCode::Unavailable)), 9);
+        let e = finish_open::<Fake>(
+            Err(BackendOpenError::from(BackendOpenErrorKind::NotInstalled)),
+            &OpRecorder::new(),
+        );
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
     }
 
     /// C1・REPAIR-12: 失敗種別ごとのコードと文言を具体値で固定する。
@@ -1069,6 +1155,16 @@ mod tests {
                 BackendFailure::LaunchFailed,
                 ErrorCode::Unavailable,
                 "platform backend plugin could not be launched",
+            ),
+            (
+                BackendFailure::TimedOut,
+                ErrorCode::Timeout,
+                "platform backend plugin did not respond in time",
+            ),
+            (
+                BackendFailure::ProtocolViolation,
+                ErrorCode::Internal,
+                "platform backend plugin violated the protocol",
             ),
             (
                 BackendFailure::DetachedLifecycleUnsupported,

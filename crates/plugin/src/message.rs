@@ -30,8 +30,8 @@
 //!
 //! # 未実装（REPAIR-3）
 //!
-//! ACK 種別（ワイヤー形の変更を伴うため未定）・要求と応答の対応づけ（#1869 の設計）・gRPC 境界（TASK-108）は
-//! 別 sub で実装する。ストリームからの期限付き読み書きは `transport` の `UdsStream::read_frame` /
+//! ACK 種別（ワイヤー形の変更を伴うため未定）・gRPC 境界（TASK-108）は別 sub で実装する。要求と応答の ID の
+//! 対応づけは本 crate ではなく core の `plugin_backend`（#4663）が行う。ランタイム操作の本体型は [`crate::runtime_rpc`]（#4662）。ストリームからの期限付き読み書きは `transport` の `UdsStream::read_frame` /
 //! `write_frame`（#250）を使う。
 
 use std::fmt;
@@ -61,7 +61,8 @@ impl MessageId {
     }
 }
 
-/// 制御面メッセージのエンベロープ。`T` は要求・応答の本体型（置き場所は #1869 の設計の 4.3 で検討中。承認と実装 issue の起票は #2232）。
+/// 制御面メッセージのエンベロープ。`T` は要求・応答の本体型（ランタイム操作は [`crate::runtime_rpc`] の
+/// `RuntimeRequest`・`RuntimeResponse`。docs/design/plugin-backend-wiring.md 4.3 の案 A・#2232・#4662）。
 ///
 /// `#[non_exhaustive]` のため、呼び出し側の `match` は `_` 分岐を持つこと。
 #[derive(Clone, PartialEq, Eq)]

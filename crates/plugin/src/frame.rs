@@ -5,7 +5,7 @@
 //! 解釈は `message` モジュール（TASK-107.3・#247）、UDS の読み書き・タイムアウトは #248〜#250 の責務で、本モジュールは
 //! 純粋なデータ型のみを持ち I/O を行わない。
 //!
-//! # ワイヤーレイアウト（version 1。整数はすべてリトルエンディアン）
+//! # ワイヤーレイアウト（version 2。整数はすべてリトルエンディアン）
 //!
 //! ```text
 //! [version: u8][payload_len: u32][header_crc: u32] | [payload: N B] | [checksum: u32]
@@ -38,7 +38,12 @@ use crate::checksum::Crc32c;
 use crate::error::{PluginError, PluginErrorCode};
 
 /// 現行のフレーム版数。版ずれはフレームごとに検出し、ネゴシエーションは行わない。
-pub const PROTOCOL_VERSION: u8 = 1;
+///
+/// 2 はペイロードの本体を型つきのランタイム DTO（[`crate::runtime_rpc`]）にした版（#4662・#2232 の W1・
+/// docs/design/plugin-backend-wiring.md 4.3）。ヘッダのレイアウトは 1 と同じで、1 の相手とはヘッダ検証で
+/// `Unimplemented` になる（暫定の `Vec<String>` 本体を黙って誤読しない。PLUG-2・REPAIR-2）。
+/// 既存の plugin（macOS・Windows・microVM）は W7 で切り替えるまで版 2 のヘッダで `Vec<String>` を運ぶ。
+pub const PROTOCOL_VERSION: u8 = 2;
 /// ヘッダの固定長（`version` 1 + `payload_len` 4 + `header_crc` 4）。
 pub const FRAME_HEADER_LEN: usize = 9;
 /// トレーラ（チェックサム）の固定長。
@@ -383,7 +388,7 @@ mod tests {
     fn plug2_frame_header_roundtrip() {
         let h = FrameHeader::new(1234).unwrap();
         let bytes = h.to_bytes();
-        assert_eq!(&bytes[..5], &[1, 0xD2, 0x04, 0, 0]);
+        assert_eq!(&bytes[..5], &[2, 0xD2, 0x04, 0, 0]);
         assert_eq!(FrameHeader::from_bytes(bytes).unwrap(), h);
         assert_eq!(h.body_len(), 1238);
     }
@@ -391,8 +396,8 @@ mod tests {
     #[test]
     fn plug2_frame_header_matches_self_consistent_raw_header() {
         let bytes = FrameHeader::new(0).unwrap().to_bytes();
-        assert_eq!(&bytes[..5], &[1, 0, 0, 0, 0]);
-        assert_eq!(bytes, raw_header(1, 0));
+        assert_eq!(&bytes[..5], &[2, 0, 0, 0, 0]);
+        assert_eq!(bytes, raw_header(2, 0));
     }
 
     #[test]
@@ -414,16 +419,41 @@ mod tests {
     #[test]
     fn repair2_from_bytes_rejects_oversized_len_with_valid_crc() {
         assert_eq!(
-            code_of(FrameHeader::from_bytes(raw_header(1, MAX_PAYLOAD_LEN + 1))),
+            code_of(FrameHeader::from_bytes(raw_header(
+                PROTOCOL_VERSION,
+                MAX_PAYLOAD_LEN + 1
+            ))),
             PluginErrorCode::InvalidArgument
         );
     }
 
     #[test]
     fn plug2_from_bytes_rejects_unknown_version() {
-        let e = FrameHeader::from_bytes(raw_header(2, 8)).unwrap_err();
+        let e = FrameHeader::from_bytes(raw_header(3, 8)).unwrap_err();
         assert_eq!(e.code(), PluginErrorCode::Unimplemented);
-        assert!(e.message().contains('2') && e.message().contains('1'));
+        assert_eq!(
+            e.message(),
+            "unsupported frame version 3; supported version is 2"
+        );
+    }
+
+    /// PLUG-2・#4662: version 1（暫定の `Vec<String>` 本体の版）のヘッダは、CRC が正しくても
+    /// 検証で落ちる。一括版の復号も同じ。
+    #[test]
+    fn plug2_4662_version_1_header_is_rejected() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        let e = FrameHeader::from_bytes(raw_header(1, 8)).unwrap_err();
+        assert_eq!(e.code(), PluginErrorCode::Unimplemented);
+        assert_eq!(
+            e.message(),
+            "unsupported frame version 1; supported version is 2"
+        );
+        let mut wire = Frame::new(b"[\"ping\"]".to_vec()).unwrap().encode();
+        wire[..FRAME_HEADER_LEN].copy_from_slice(&raw_header(1, 8));
+        assert_eq!(
+            code_of(Frame::decode(&wire)),
+            PluginErrorCode::Unimplemented
+        );
     }
 
     #[test]
@@ -470,14 +500,14 @@ mod tests {
     fn repair2_decode_rejects_length_lie() {
         let wire = Frame::new(b"0123456789".to_vec()).unwrap().encode();
         let mut lie = wire.clone();
-        lie[..FRAME_HEADER_LEN].copy_from_slice(&raw_header(1, 9));
+        lie[..FRAME_HEADER_LEN].copy_from_slice(&raw_header(PROTOCOL_VERSION, 9));
         // 申告長が 1 バイト短いため、一括版は本体長不一致で拒否する。
         assert_eq!(
             code_of(Frame::decode(&lie)),
             PluginErrorCode::InvalidArgument
         );
         // 申告長に合わせて本体を切り詰めた場合はトレーラ不一致（DataLoss）。
-        let header = FrameHeader::from_bytes(raw_header(1, 9)).unwrap();
+        let header = FrameHeader::from_bytes(raw_header(PROTOCOL_VERSION, 9)).unwrap();
         let body = &wire[FRAME_HEADER_LEN..wire.len() - 1];
         assert_eq!(
             code_of(Frame::decode_body(header, body)),

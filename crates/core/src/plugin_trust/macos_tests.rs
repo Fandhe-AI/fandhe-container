@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::imp::{acl_verdict, verify_plugin_dir_below};
+use super::imp::{
+    acl_verdict, map_sys, map_sys_follow, map_sys_open_after_probe, verify_plugin_dir_below,
+};
 use super::{
     PluginTrustError, PluginTrustErrorKind, TrustTarget, VerifiedPluginDir, verify_plugin_dir,
 };
 use crate::sys::SysError;
-use crate::sys::plugin_fs::EBADF;
+use crate::sys::plugin_fs::{EBADF, ENOENT};
 
 const NAME: &str = "fandhe-container-plugin-x";
 const LINK: &str = "fandhe-container-plugin-link";
@@ -241,6 +243,23 @@ fn plug11_1865_acl_verdict_mapping() {
         acl_verdict(Err(SysError::Unsupported)),
         Err(PluginTrustErrorKind::Io)
     );
+}
+
+/// `ENOENT` はどの open の経路でも `NotFound`、他の errno は従来どおり `Io`（#4668・PLUG-11）。
+#[test]
+fn plug11_4668_enoent_maps_to_not_found() {
+    let gone = SysError::Os(ENOENT);
+    assert_eq!(map_sys(gone, true), PluginTrustErrorKind::NotFound);
+    assert_eq!(map_sys(gone, false), PluginTrustErrorKind::NotFound);
+    assert_eq!(map_sys_follow(gone), PluginTrustErrorKind::NotFound);
+    assert_eq!(
+        map_sys_open_after_probe(gone),
+        PluginTrustErrorKind::NotFound
+    );
+    let bad = SysError::Os(EBADF);
+    assert_eq!(map_sys(bad, true), PluginTrustErrorKind::Io);
+    assert_eq!(map_sys_follow(bad), PluginTrustErrorKind::Io);
+    assert_eq!(map_sys_open_after_probe(bad), PluginTrustErrorKind::Io);
 }
 
 /// 読み取り権限の無い祖先は `O_PATH` が無い macOS では開けず `Io` で拒否する（非 root 前提）。

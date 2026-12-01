@@ -11,12 +11,16 @@ name: CI
 # ci.yml から取り込み済み。
 # ruleset（branch protection）の必須チェックには、implement-issue-tree の自動マージ前
 # ゲート（G0。PR 上の全 check-run context が必須チェックに含まれることを要求する）に
-# 適合させるため、本 workflow が pull_request で生成する check-run 14 件（ci-complete・
-# lint-docs / * 5 件・rust-ci (ubuntu-latest) / * 5 件・platform-ci (ubuntu-latest) 1 件・
-# bench-regression 1 件・cross-target-check 1 件）をすべて個別に登録する。
-# push（main）・workflow_dispatch では platform-ci が 3 OS と arm64 の Linux になり 17 件
-# （platform-ci (macos-latest)・platform-ci (windows-latest)・platform-ci (ubuntu-24.04-arm) が加わる。
-# arm64 は #4771 の決定・#4807）。
+# 適合させるため、本 workflow が pull_request で生成する check-run 17 件（ci-complete・
+# lint-docs / * 5 件・rust-ci (ubuntu-latest) / * 5 件・platform-ci (ubuntu-latest) と
+# platform-ci (ubuntu-latest, cargo-test|integration|real-machine) の 4 件・bench-regression 1 件・
+# cross-target-check 1 件）をすべて個別に登録する（2026-12-01 に x86_64 の ubuntu を 4 部分に分けた。
+# 増えた 3 件は main の run で一度成功してから登録する。ci.md「x86_64 の ubuntu の leg の分割」）。
+# push（main）では platform-ci に macOS・Windows・arm64 の Linux が、rust-ci に arm64 の Linux が加わって
+# 25 件（platform-ci (macos-latest)・platform-ci (windows-latest)・platform-ci (ubuntu-24.04-arm) の 3 件と
+# rust-ci (ubuntu-24.04-arm) / * の 5 件が加わる。arm64 は #4771 の決定・#4807、rust-ci の arm64 は
+# ci.md「arm64 の `--all-features` の分離」）。workflow_dispatch では platform-ci は分けない 4 件（3 OS と
+# arm64 の Linux）で 22 件。
 # 2026-10-10 に macOS ランナーの同時実行枠（1 枠程度）待ちで全 PR の CI が詰まったため、
 # オーナー承認のもとで 3 OS のジョブを 2 段階で再構成した。
 # - 1 段階目（#1724）: rust-ci は ubuntu のみ・rust-ci-default-features と integration-test は
@@ -27,10 +31,11 @@ name: CI
 #   macOS・Windows 向けの型検査を行う。macOS・Windows のネイティブ実行は main への push と
 #   workflow_dispatch（release 前の 3 OS 確認を含む）で行う（ci.md「3 OS CI」）
 # 差し替えの ruleset 更新は main セッションが行う（下の ci-complete ジョブのコメント参照）。
-# ruleset に登録するのは PR で生成される 14 件で、push（main）だけで生成される
-# platform-ci (macos-latest|windows-latest|ubuntu-24.04-arm) は登録しない（登録すると PR が永久に待ちになる）。
-# 件数の範囲に注意: 14 件は本 workflow 分のみで、ruleset の必須チェック全体は
-# 本 workflow 分に本 workflow の外が生成する 4 件を足した 18 件になる。外の 4 件は
+# ruleset に登録するのは PR で生成される 17 件で、push（main）だけで生成される
+# platform-ci (macos-latest|windows-latest|ubuntu-24.04-arm) と rust-ci (ubuntu-24.04-arm) / * は登録しない
+# （登録すると PR が永久に待ちになる）。
+# 件数の範囲に注意: 17 件は本 workflow 分のみで、ruleset の必須チェック全体は
+# 本 workflow 分に本 workflow の外が生成する 4 件を足した 21 件になる（分割で増えた 3 件を登録するまでは 18 件）。外の 4 件は
 # ai-review.yml の codex / preflight・codex / review・codex / post_feedback 3 件と、
 # 外部 GitHub App の Cursor Bugbot 1 件。数え方: 本 workflow 分は
 # PR の `gh pr checks <PR> --json name,workflow` を workflow 名 CI で絞った件数、
@@ -205,13 +210,24 @@ permissions:
 concurrency:
   # PR ごとに一意な番号を group に含める（head_ref のみだと fork 間で同名ブランチの
   # 別 PR が同一グループになり、互いの CI を cancel し合う）。
-  # push（main）では group が `CI-refs/heads/main` になり、cancel-in-progress により main への
+  # push（main）では group が `ci-CI-refs/heads/main` になり、cancel-in-progress により main への
   # 新しい push は実行中の古い main の CI（macOS・Windows のネイティブ実行を含む 3 OS）を
   # 取り消す。取り消された commit の macOS・Windows の結果は残らず、OS 固有の実行時の誤りは
   # 後続 commit の main の CI（最新 commit を含む 3 OS 実行）で検出する（オーナー承認の挙動。
-  # ci.md「3 OS CI」）。workflow_dispatch を main へ向けて起動した場合も同じ group になる
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # ci.md「3 OS CI」）。
+  # workflow_dispatch（release 前の 3 OS 確認・繰り返し・ハングプローブ）は run ごとの group にして取り消さない。
+  # main へ向けた dispatch が push と同じ group だと、dispatch が実行中の main の push の run を取り消し
+  # （main-red-notify.yml が「検証されないまま終わった」として起票する）、後の push が dispatch の 3 OS 実行を取り消すため。
+  # 三項相当の `&&` / `||` は各分岐が空でない文字列のため取り違えない（PR 番号・ref・run_id は常に値を持つ）。
+  # github.event_name・PR 番号・ref・run_id は GitHub が設定する値で、利用者の入力を含まない
+  group: >-
+    ci-${{ github.workflow }}-${{ github.event_name == 'pull_request'
+    && format('pr-{0}', github.event.pull_request.number)
+    || github.event_name == 'push' && github.ref
+    || format('run-{0}', github.run_id) }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request'
+    || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
   # --------------------------------------------------
@@ -227,8 +243,10 @@ jobs:
   # `lint-docs / lint-docs-complete`（fail-closed。各 lint ジョブは boolean input の
   # if: を持つ条件付きジョブとして明示リストで skipped を判定する）で単一の result に
   # まとめられているため、本 workflow からは `needs.lint-docs.result` を信頼できる
-  # 単一値として扱える。rust-ci（ubuntu 1 要素の matrix）・platform-ci（pull_request では
-  # ubuntu 1 要素、push（main）・workflow_dispatch では 3 OS の matrix）は
+  # 単一値として扱える。rust-ci（pull_request では ubuntu 1 要素、push（main）・workflow_dispatch では
+  # arm64 の Linux を足した 2 要素の matrix）・platform-ci（pull_request では
+  # x86_64 の ubuntu を 4 つの部分に分けた 4 要素、push（main）ではそれに macOS・Windows・arm64 の Linux を
+  # 足した 7 要素、workflow_dispatch では 3 OS と arm64 の Linux の 4 要素の matrix）は
   # matrix の値ごとに別名のチェックが生成される。本 workflow 内の集約ジョブ
   # `ci-complete`（下部）は lint-docs・rust-ci・platform-ci・
   # bench-regression・cross-target-check の結果をまとめて fail-closed 判定する
@@ -263,7 +281,7 @@ jobs:
   # fmt/clippy/test/deny 各ジョブの result を明示チェックしてフェイルクローズで判定する
   # （本呼び出しからは `rust-ci (ubuntu-latest) / rust-base-ci-complete` として見える）。
   #
-  # ubuntu-latest のみで実行する（2026-10-10 のジョブ再構成・オーナー承認）: reusable は
+  # pull_request では ubuntu-latest のみで実行する（2026-10-10 のジョブ再構成・オーナー承認）: reusable は
   # 呼び出し 1 回で fmt / clippy / test / deny / complete の 5 ジョブを生み、3 OS matrix では
   # macOS ジョブが 5 本になって macOS ランナーの同時実行枠（1 枠程度）を占有していた。
   # fmt・deny は結果が OS に依らず、macOS・Windows の `--all-features` の clippy / test は
@@ -272,6 +290,14 @@ jobs:
   # 型検査が代わる。ci.md「3 OS CI」）。
   # matrix を ubuntu 1 要素で残すのは、check-run 名を `rust-ci (ubuntu-latest) / ...` のまま
   # 保ち、ruleset（必須チェック）の差し替えを macOS・Windows 分の削除だけに留めるため。
+  #
+  # main への push と workflow_dispatch では arm64 の Linux（ubuntu-24.04-arm）の要素を足す
+  # （ci.md「arm64 の `--all-features` の分離」）。arm64 の `--all-features` の clippy / test を platform-ci (ubuntu-24.04-arm) の
+  # 直列のステップから外し、並列のジョブにして main の CI の最長を縮めるため。PR の matrix は ubuntu-latest の
+  # 1 要素のまま（PR の check-run と必須チェックは変わらない）。arm64 の fmt・deny は x86_64 と重複するが、reusable に
+  # ジョブを個別に止める入力が無く、Linux の runner で macOS の枠を使わないため受容する。
+  # `&&` / `||` の三項相当は両分岐とも空でない文字列リテラルのため取り違えない。github.event_name は GitHub が
+  # 設定する値で、利用者の入力を含まない。fail-fast: false は arm64 の失敗が x86_64 のジョブを取り消さないため
   #
   # deny ジョブ（REPAIR-7 ステージ 5: セキュリティチェック・依存監査。TASK-86.4・#38）は
   # 次の 4 種を `make deny` と同一集合で実行する。
@@ -286,9 +312,14 @@ jobs:
   # 判断してもらう
   rust-ci:
     strategy:
+      fail-fast: false
       matrix:
-        # 1 要素の matrix（check-run 名の `(ubuntu-latest)` を保つため。上記コメント参照）
-        os: [ubuntu-latest]
+        # pull_request は 1 要素の matrix（check-run 名の `(ubuntu-latest)` を保つため）。push（main）・
+        # workflow_dispatch は arm64 の Linux を足す（上記コメント参照）
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-latest"]'
+          || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
     uses: Fandhe-AI/actions/.github/workflows/rust-base-ci.yml@latest
     permissions:
       contents: read
@@ -316,9 +347,13 @@ jobs:
       # 無効のままだと各ジョブが依存クレートを毎回フルビルドすることになる。
       # cache-key-prefix は他リポジトリとの衝突回避のため本リポ名にする。
       # 以前は windows-latest のみ無効化していた（reusable の prune ステップが Windows で
-      # 誤検出する既知の問題。fandhe-browser PR #409）が、ubuntu のみの実行になったため
-      # 条件式は不要になった
-      cache: true
+      # 誤検出する既知の問題。fandhe-browser PR #409）が、rust-ci が Windows で走らなくなったため
+      # その条件式は不要になった。
+      # arm64 の要素（ubuntu-24.04-arm）は cache を使わない: key は `runner.os`（どちらも Linux）を含み arch を
+      # 含まないため、x86_64 と同じ key になり、arm64 が保存すると PR の x86_64 が使えない blob を復元する
+      # （ci.md「arm64 の `--all-features` の分離」・github-actions.md「キャッシュ方針」）。代償は arm64 の clippy / test が毎回
+      # コールドビルドになることで、main・dispatch に閉じる
+      cache: ${{ matrix.os == 'ubuntu-latest' }}
       cache-key-prefix: fandhe-container
       # cache の保存は main への push だけにし、PR は restore のみにする
       # （Fandhe-AI/actions#165 の入力）。PR スコープの blob が main と同内容で重複保存され、
@@ -337,13 +372,14 @@ jobs:
   #   macOS・Windows の `--all-features` の clippy / test を含む）と、arm64 の Linux（ubuntu-24.04-arm。
   #   #4771 の決定・#4807）。release 前の 3 OS 確認は workflow_dispatch で本 workflow を実行して行う
   # - arm64 の Linux の leg は、ubuntu の leg と同じステップ（既定 feature の lint・test・doc、
-  #   `--all-features` の clippy・test、タイムアウトつきの結合試験、スクリプトの自己テスト、AppArmor の緩和以降の
+  #   タイムアウトつきの結合試験、スクリプトの自己テスト、AppArmor の緩和以降の
   #   実機前提の `--ignored` のステップ。条件は `runner.os == 'Linux'`。#4892）を回し、aarch64 の
   #   実行時の正しさ（syscall 番号・seccomp の arch・構造体の配置）を確かめる。結果がアーキテクチャに依らない依存監査
   #   （cargo-deny・cargo-about）・繰り返し入力の整合確認・委譲スコープのハングプローブ（`scope-hang-probe`）・
   #   委譲スコープでの試験の繰り返しは
   #   `matrix.os == 'ubuntu-latest'` で x86_64 の ubuntu だけに残す。macOS・Windows と同じく main・dispatch だけで出る
-  #   check-run で、必須チェックに登録しない
+  #   check-run で、必須チェックに登録しない。arm64 の `--all-features` の clippy・test は x86_64 と同じく
+  #   rust-ci（arm64 の要素は main・dispatch のみ）が担う（ci.md「arm64 の `--all-features` の分離」）
   # PR で見落とすのは macOS・Windows 固有の実行時の誤り（テストの失敗・BSD / Git Bash のツール差）で、
   # main への push 後の 3 OS 実行で検出する（rustdoc のリンクは cross-target-check が PR で検出する）。
   # main への新しい push は古い main の実行を取り消す（concurrency のコメント参照）。
@@ -357,9 +393,11 @@ jobs:
   # 7 本（rust-ci の 5 本＋旧 2 ジョブ）並んで全 PR の CI が待ち行列で詰まったため。各ジョブ
   # 自体は 2〜5 分で、問題はジョブ本数だった。ジョブを 1 本にまとめてもステップ・コマンド・
   # ステップごとの timeout-minutes は旧ジョブのまま移しており、検証範囲は変わらない。
-  # check-run 名は pull_request では `platform-ci (ubuntu-latest)` の 1 件、push（main）・
-  # workflow_dispatch では `platform-ci (<os>)` の 3 件。ruleset へは PR で出る 1 件だけを
-  # 登録する（登録は main セッションが行う）。
+  # check-run 名は pull_request では `platform-ci (ubuntu-latest)` と、x86_64 の ubuntu を分けた
+  # `platform-ci (ubuntu-latest, cargo-test)`・`(ubuntu-latest, integration)`・`(ubuntu-latest, real-machine)`
+  # の 4 件（2026-12-01。ci.md「x86_64 の ubuntu の leg の分割」）、push（main）ではそれに `platform-ci (<os>)` の
+  # 3 件を足した 7 件、workflow_dispatch では `platform-ci (<os>)` の 4 件。ruleset へは PR で出る 4 件だけを
+  # 登録する（増えた 3 件は main の run で一度成功してから。登録は main セッションが行う）。
   #
   # 実行順: 既定 feature のステップ（旧 rust-ci-default-features）→ macOS・Windows の
   # `--all-features` の clippy / test → 結合試験のステップ（旧 integration-test）。Linux 限定の
@@ -491,16 +529,40 @@ jobs:
   # 以下のステップのコメント・ステップ名にある「3 OS」「ubuntu・macos・windows」は、
   # push（main）・workflow_dispatch での実行を指す（pull_request では ubuntu のみ）。
   platform-ci:
+    # check-run 名は matrix の name で決める（ci.md「x86_64 の ubuntu の leg の分割」）。name を省くと GitHub が
+    # matrix の全部の値を名前に付けるため、従来の `platform-ci (<os>)` を保てない
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         # pull_request では ubuntu のみ、push（main）・workflow_dispatch では 3 OS と arm64 の Linux（上記コメント参照）。
-        # `&&` / `||` の三項相当は両分岐とも空でない文字列リテラルのため取り違えない。
+        # pull_request と push（main）では、PR のクリティカルパスを縮めるため x86_64 の ubuntu を 4 つの部分（part）に
+        # 分ける（ci.md「x86_64 の ubuntu の leg の分割」。利用者の決定 2026-12-01）。部分 checks は従来の名前
+        # `platform-ci (ubuntu-latest)` を保ち、ほかは `platform-ci (ubuntu-latest, <部分名>)`。各ステップは下の env の
+        # PART_* のフラグで自分の部分だけを実行し、フラグを持たない準備のステップ（checkout・toolchain・manifest の
+        # 検証・cargo build）は全部の leg で実行する。macOS・Windows・arm64 の Linux と workflow_dispatch の ubuntu は
+        # 部分 all の 1 本で全ステップを実行する（ハングプローブ・繰り返しの入力とジョブ上限の式は分けない 1 本の前提）。
+        # 部分名とフラグの整合は先頭の「platform-ci の部分の指定の検証」が fail-closed に確かめる。
+        # `&&` / `||` の三項相当は各分岐とも空でない文字列リテラルのため取り違えない。
         # github.event_name は GitHub が設定する値で、利用者の入力を含まない
-        os: >-
-          ${{ fromJSON(github.event_name == 'pull_request'
-          && '["ubuntu-latest"]'
-          || '["ubuntu-latest", "macos-latest", "windows-latest", "ubuntu-24.04-arm"]') }}
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"},
+          {"os": "macos-latest", "part": "all", "name": "platform-ci (macos-latest)"},
+          {"os": "windows-latest", "part": "all", "name": "platform-ci (windows-latest)"},
+          {"os": "ubuntu-24.04-arm", "part": "all", "name": "platform-ci (ubuntu-24.04-arm)"}]'
+          || github.event_name == 'pull_request'
+          && '[{"os": "ubuntu-latest", "part": "checks", "name": "platform-ci (ubuntu-latest)"},
+          {"os": "ubuntu-latest", "part": "cargo-test", "name": "platform-ci (ubuntu-latest, cargo-test)"},
+          {"os": "ubuntu-latest", "part": "integration", "name": "platform-ci (ubuntu-latest, integration)"},
+          {"os": "ubuntu-latest", "part": "real-machine", "name": "platform-ci (ubuntu-latest, real-machine)"}]'
+          || '[{"os": "ubuntu-latest", "part": "checks", "name": "platform-ci (ubuntu-latest)"},
+          {"os": "ubuntu-latest", "part": "cargo-test", "name": "platform-ci (ubuntu-latest, cargo-test)"},
+          {"os": "ubuntu-latest", "part": "integration", "name": "platform-ci (ubuntu-latest, integration)"},
+          {"os": "ubuntu-latest", "part": "real-machine", "name": "platform-ci (ubuntu-latest, real-machine)"},
+          {"os": "macos-latest", "part": "all", "name": "platform-ci (macos-latest)"},
+          {"os": "windows-latest", "part": "all", "name": "platform-ci (windows-latest)"},
+          {"os": "ubuntu-24.04-arm", "part": "all", "name": "platform-ci (ubuntu-24.04-arm)"}]') }}
     runs-on: ${{ matrix.os }}
     # ハングしたジョブの無期限実行を防ぐ多層防御。ubuntu は 35 分、macOS・Windows は 60 分（#3505）。
     # ubuntu ではランナー VM ごと止まる間欠事象があり、止まるとステップの timeout-minutes が効かず
@@ -521,6 +583,9 @@ jobs:
     # 代償: ubuntu の最後の container_grpc のステップ（開始は約 21〜25 分、試験の watchdog 各 900 秒、
     # 補助の期限 1860 秒）がハングすると、watchdog・補助より先にジョブの上限で取り消される
     # arm64 の Linux の leg（ubuntu-24.04-arm。#4807）は `matrix.os == 'ubuntu-latest'` に当たらないため 60 分になる
+    # x86_64 の ubuntu を部分に分けた leg（pull_request・push。2026-12-01）も上の ubuntu の 35 分のまま。各部分は
+    # 分ける前の 1 本より短く（実測は ci.md「x86_64 の ubuntu の leg の分割」）、上の開始時刻の値は分けない 1 本
+    # （workflow_dispatch）の前提
     # （実機前提のステップも回す〔#4892〕が上限は 60 分のまま。main の run は 1999〜2114 秒・#4810 の検証 run は
     # 2439 秒。container_grpc が約 39.7 分に始まるためハングすると watchdog より先にジョブ上限が効きうる。
     # 再評価条件: 成功 run が 3000 秒超、または行が残らないとき）
@@ -560,8 +625,23 @@ jobs:
       # crash_safety 等 required-features 付き結合試験を有効化する feature。
       # ビルド・存在確認・実行の全ステップで同一値を参照する（#827）
       INTEGRATION_TEST_FEATURES: fandhe-container-io/crash-test-server,fandhe-container-plugin/grpc
+      # x86_64 の ubuntu の leg の分割（ci.md「x86_64 の ubuntu の leg の分割」）: 部分名と、各ステップの `if:` が
+      # 参照するフラグ（true / false の文字列）。部分 all はすべて true。部分名・フラグ名の対応の正は
+      # scripts/check-platform-ci-parts.sh で、先頭の検証ステップが整合を確かめる
+      PLATFORM_CI_PART: ${{ matrix.part }}
+      PART_CHECKS: ${{ matrix.part == 'all' || matrix.part == 'checks' }}
+      PART_CARGO_TEST: ${{ matrix.part == 'all' || matrix.part == 'cargo-test' }}
+      PART_INTEGRATION: ${{ matrix.part == 'all' || matrix.part == 'integration' }}
+      PART_REAL_MACHINE: ${{ matrix.part == 'all' || matrix.part == 'real-machine' }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      # 部分（matrix の part）の指定の検証（ci.md「x86_64 の ubuntu の leg の分割」・REPAIR-7）。未知の部分名・
+      # フラグの食い違い（all で全部 true、ほかはちょうど 1 つ true でない）・ワークフローが参照する未知の
+      # env.PART_*・どのステップも参照しないフラグ・matrix の未知の部分名を失敗にし、部分の指定の誤りで
+      # ステップが黙ってどの leg からも抜けることを防ぐ（fail-closed）。条件を持たず全部の leg で実行する
+      - name: platform-ci の部分の指定の検証（REPAIR-7）
+        timeout-minutes: 2
+        run: make check-platform-ci-parts
       # REPAIR-7 ステージ 5（セキュリティチェック・依存監査。TASK-86.4・#38）の
       # 前提ファイル検証（fail-closed）。rust-ci が呼ぶ reusable
       # rust-base-ci.yml 側の deny ジョブは、Cargo.toml・deny.toml のいずれかが
@@ -601,17 +681,23 @@ jobs:
       - name: cargo build（既定 feature。ステージ 1）
         run: cargo build --workspace
       - name: cargo clippy（既定 feature）
+        if: env.PART_CHECKS == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
       # 試験用 feature 無効の `-p` 単独 lib/bin ビルドの clippy（#2640・REPAIR-7・REPAIR-12。経緯は #2550）。
       # ワークスペース単位の clippy は feature 統一で試験用 feature が有効になり、「無効の単独ビルドでだけ出る
       # dead_code・cfg 漏れ」を見逃す。全メンバーを `cargo metadata` で列挙して個別に見る。型検査段の結果は
       # OS に依らず、macOS・Windows の cfg 分岐は cross-target-check が PR で `--target` 付きで検査するため、
-      # ubuntu だけで実行する（直前の clippy で外部依存の成果物が温まっている）。既存ジョブのステップ（check-run 件数は不変）
-      - name: 試験用 feature 無効の -p 単独 lib/bin の clippy（#2640・REPAIR-12。ubuntu のみ）
-        if: runner.os == 'Linux'
+      # Linux だけで実行する。既存ジョブのステップ（check-run 件数は不変）。
+      # x86_64 の ubuntu（matrix.os == 'ubuntu-latest'）の分は cross-target-check へ移した（PR のクリティカルパスの
+      # platform-ci (ubuntu-latest) を短くするため。同じ x86_64 の ubuntu ランナーで同じ `make check-standalone-clippy` を
+      # --target なしで実行する型検査で、検査の範囲は変わらない）。本ステップは arm64 の Linux の leg（main への push と
+      # workflow_dispatch）で実行する
+      - name: 試験用 feature 無効の -p 単独 lib/bin の clippy（#2640・REPAIR-12。arm64 の Linux。x86_64 は cross-target-check）
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 10
         run: make check-standalone-clippy
       - name: cargo test（既定 feature）
+        if: env.PART_CARGO_TEST == 'true'
         run: cargo test --workspace
       # ディスク使用量の診断（#3868・REPAIR-7）。ubuntu ランナーで cargo test がビルドの段で
       # `No space left on device` になった再発の監視用。出力するだけで失敗にはしない。
@@ -624,14 +710,15 @@ jobs:
           du -sh target/debug target/debug/deps 2>/dev/null || true
       # macOS・Windows の `--all-features` の clippy / test（2026-10-10 の再構成で rust-ci〔reusable
       # rust-base-ci.yml の clippy / test ジョブ〕から移したもの）。コマンドは reusable と同一
-      # （`--locked` なし）。Linux は rust-ci (ubuntu-latest) が実行するため重複させない。
+      # （`--locked` なし）。Linux は rust-ci が実行するため重複させない（x86_64 は rust-ci (ubuntu-latest)、
+      # arm64 は main・dispatch の rust-ci (ubuntu-24.04-arm)。ci.md「arm64 の `--all-features` の分離」）。
       # timeout-minutes は reusable の clippy / test ジョブの既定値（各 30 分）に合わせる
       - name: cargo clippy（--all-features。macOS・Windows のみ）
-        if: matrix.os != 'ubuntu-latest'
+        if: runner.os != 'Linux'
         timeout-minutes: 30
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: cargo test（--all-features。macOS・Windows のみ）
-        if: matrix.os != 'ubuntu-latest'
+        if: runner.os != 'Linux'
         timeout-minutes: 30
         run: cargo test --workspace --all-features
       # rustdoc の警告（壊れた intra-doc リンク・private 項目へのリンク等）を -D warnings で fail
@@ -644,7 +731,7 @@ jobs:
       # cross-target-check が aarch64-apple-darwin・x86_64-pc-windows-msvc 向けの cargo doc で、
       # aarch64 Linux でだけ壊れる cfg(target_arch) 限定項目へのリンクは aarch64-unknown-linux-gnu 向けの cargo doc で検出する
       - name: cargo doc（既定 feature・-D warnings）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         shell: bash
         timeout-minutes: 10
         run: make doc
@@ -733,37 +820,37 @@ jobs:
       # core の plugin 無効構成（--no-default-features）の検証（PLUG-3・TASK-111.1・#262）。
       # 新ジョブは必須チェック名が増えるため既存ジョブへのステップとして追加する。
       - name: core plugin 無効構成の検証
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         shell: bash
         run: make test-core-no-plugin
       # CLI の plugin 無効構成（--no-default-features）の clippy と plugin 依存なしの検証（PLUG-3・#3204）。
       # main では 3 OS で cfg 分岐をネイティブに見る。既存ジョブへのステップ追加（check-run 件数は不変）
       - name: cli plugin 無効構成の検証
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 10
         shell: bash
         run: make check-cli-no-plugin
       # CLI がバックエンド実装 crate へ直接依存しない（CLI-1・PLUG-4・TASK-79.4）。既存ジョブへのステップ追加
       - name: cli のバックエンド直接依存なしの検証
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         shell: bash
         run: make check-cli-backend-deps
       # stack の依存方向（cli -> stack・stack -> core なし・循環なし。STACK-8・#4638・#4630）。既存ジョブへのステップ追加
       - name: stack の依存方向の検証（STACK-8・#4638）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         shell: bash
         run: make check-stack-deps
       # rust-vmm 系禁止クレートの混入なしの検証（MVM-4・TASK-73.1）。既存ジョブへのステップ追加（check-run 件数は不変）
       - name: rust-vmm 系禁止クレートの混入なしの検証（MVM-4・TASK-73.1）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         shell: bash
         run: make check-microvm-deps
       # plugin 起動対象の構築口 from_verified_file を呼ぶのが core の変換と許可した試験コードだけであることの
       # 機械判定（PLUG-11・#1857）。cargo を使わないソースの走査。既存ジョブへのステップ追加（check-run 件数は不変）
       - name: plugin 起動対象の構築箇所の検証（PLUG-11・#1857）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         shell: bash
         timeout-minutes: 5
         run: make check-launch-target
@@ -779,6 +866,7 @@ jobs:
       # されない）。target は治具ディレクトリ配下（.gitignore 済み）に作る。
       # 新ジョブは check-run 名が増えるため既存ジョブのステップとする（check-run 件数は不変）
       - name: venus 試験治具の fmt-check・clippy・test（GPU-6・TASK-172.4）
+        if: env.PART_CHECKS == 'true'
         shell: bash
         timeout-minutes: 15
         run: make poc-venus-jig-check
@@ -798,7 +886,7 @@ jobs:
       # （scripts/targets/deny-poc-venus-jig.sh・install-cargo-about.sh）。PR は自 PR と main のキャッシュしか
       # 読めず、main の push が保存したものを使う。新ジョブではなく既存ジョブのステップ（check-run 件数は不変）
       - name: cargo-deny・cargo-about のバイナリをキャッシュ復元（ubuntu のみ）
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && env.PART_CHECKS == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -807,7 +895,7 @@ jobs:
           key: cargo-tools-${{ runner.os }}-${{ hashFiles('scripts/versions.sh') }}
 
       - name: venus 試験治具の Cargo.lock の依存監査（cargo deny。ubuntu のみ）
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && env.PART_CHECKS == 'true'
         shell: bash
         timeout-minutes: 20
         run: make deny-poc-venus-jig
@@ -815,7 +903,7 @@ jobs:
       # ライセンス判定は OS に依らず、cargo-deny の導入を 3 回払わないため ubuntu のみ。
       # 既存ジョブへのステップ追加のため check-run 名は増えない。
       - name: deny.toml のライセンス fail-closed 自己テスト（OSS-4・OSS-5・REPAIR-9・TASK-90.2。ubuntu のみ）
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && env.PART_CHECKS == 'true'
         shell: bash
         timeout-minutes: 5
         run: make deny-license-fail-closed-selftest
@@ -823,7 +911,7 @@ jobs:
       # bans の判定も OS に依らず、cargo-deny の導入を 3 回払わないため ubuntu のみ。
       # 既存ジョブへのステップ追加のため check-run 名は増えない。
       - name: deny.toml の [bans] の rust-vmm 禁止クレートの fail-closed 自己テスト（MVM-4・REPAIR-9・TASK-73.2。ubuntu のみ）
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && env.PART_CHECKS == 'true'
         shell: bash
         timeout-minutes: 5
         run: make deny-bans-fail-closed-selftest
@@ -833,7 +921,7 @@ jobs:
       # 既存の platform-ci のステップとして足すため check-run 名は増えない（ruleset の変更は不要）。
       # 自己テストはスタブのみで OS に依らない。
       - name: ライセンス表記生成スクリプトの自己テスト（OSS-5・TASK-103.1。ubuntu のみ）
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && env.PART_CHECKS == 'true'
         shell: bash
         timeout-minutes: 5
         run: make third-party-licenses-selftest
@@ -842,7 +930,7 @@ jobs:
       # 固定導入し、版の完全一致を検査してから生成する（action は追加しない）。生成物はコミットせず
       # target/ 配下に出す。run に ${{ }} は埋め込まない。
       - name: サードパーティのライセンス表記を生成（cargo about。ubuntu のみ）
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && env.PART_CHECKS == 'true'
         shell: bash
         timeout-minutes: 20
         run: |
@@ -856,6 +944,7 @@ jobs:
 
       # 以下は旧 integration-test のステップ（REPAIR-7 ステージ 3: タイムアウト保護された結合試験）
       - name: integration test target 件数の判定
+        if: env.PART_INTEGRATION == 'true'
         id: count
         run: |
           set -euo pipefail
@@ -866,11 +955,11 @@ jobs:
           echo "::notice::integration test targets: ${count}"
 
       - name: 結合試験のビルド（ステージ 3。実行タイムアウトの時間枠を消費しないよう分離）
-        if: steps.count.outputs.count != '0' && env.HANG_PROBE != 'true'
+        if: steps.count.outputs.count != '0' && env.HANG_PROBE != 'true' && env.PART_INTEGRATION == 'true'
         run: cargo test --workspace --test '*' --features "${INTEGRATION_TEST_FEATURES}" --no-run
 
       - name: crash_safety の存在確認（IO-3・TASK-18.3.1。glob による無言除外の検出）
-        if: steps.count.outputs.count != '0' && env.HANG_PROBE != 'true'
+        if: steps.count.outputs.count != '0' && env.HANG_PROBE != 'true' && env.PART_INTEGRATION == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -1031,6 +1120,7 @@ jobs:
           exit 1
 
       - name: 結合試験の実行（ステージ 3・タイムアウト保護。REPAIR-5 / REPAIR-7）
+        if: env.PART_INTEGRATION == 'true'
         timeout-minutes: 10
         env:
           # 前段ステップの outputs も `${{ }}` を run: へ直接埋め込まず env 経由で
@@ -1066,7 +1156,9 @@ jobs:
       # !cancelled() を明示するのは、前段の cargo test が失敗しても保存済みの件数を集計するため
       # （暗黙の success() だと失敗時に集計が飛ぶ）。元の試験失敗の結論は前段ステップが維持する
       - name: crash_safety 件数の集計（IO-3・#1833）
-        if: ${{ !cancelled() && steps.count.outputs.count != '0' && env.HANG_PROBE != 'true' }}
+        if: >-
+          ${{ !cancelled() && steps.count.outputs.count != '0' && env.HANG_PROBE != 'true'
+          && env.PART_INTEGRATION == 'true' }}
         timeout-minutes: 5
         env:
           FANDHE_CONTAINER_CRASH_SUMMARY_DIR: ${{ runner.temp }}/crash-summary
@@ -1083,8 +1175,11 @@ jobs:
       # build.rs が判定スクリプトの一時 workspace を検査して確かめる。Windows の Git Bash では fixture の
       # `ln -s` が複製になるため、空白を含むパスと複製の経路だけを確かめる（詳細は自己テスト冒頭のコメント）。
       # 新ジョブは check-run 名が増えるため既存ジョブのステップとする（check-run 件数は不変）
-      - name: PLUG-4 判定スクリプトの自己テスト（TASK-109.4・REPAIR-12。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu（matrix.os == 'ubuntu-latest'）の実行は bench-regression の並列グループへ移した（PR の
+      # クリティカルパスの platform-ci (ubuntu-latest) を短くするため。#4475 と同じ形）。本ステップは macOS・Windows・
+      # arm64 の Linux の leg（main への push と workflow_dispatch）で実行する。x86_64 の ubuntu の検証範囲は変わらない
+      - name: PLUG-4 判定スクリプトの自己テスト（TASK-109.4・REPAIR-12。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 5
         run: make plug4-core-invariance-selftest
 
@@ -1095,8 +1190,10 @@ jobs:
       # make ターゲット経由で起動する（Makefile は SHELL := /bin/bash で、windows runner の make は Git Bash の
       # bash でレシピを実行する。本ジョブの既定 feature 側のステップも windows で make を使う）。
       # 新ジョブは check-run 名が増えるため既存ジョブのステップとする（check-run 件数は不変）
-      - name: CLI 3 OS 比較スクリプトの自己テスト（TASK-125.1・CLI-1。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由・同じ形）。
+      # x86_64 の ubuntu では本ステップが動かないため、直後の所要時間のステップは「not run」を Step Summary に出す
+      - name: CLI 3 OS 比較スクリプトの自己テスト（TASK-125.1・CLI-1。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         # 本ステップだけ timeout-minutes 10（他の自己テストは 5。#3238）。Windows の Git Bash はプロセス生成が遅く、
         # 実測は 2:25〜5:08（最悪 5:08 で timeout 5 を超過）。10 分なら最悪値でも上限比 51%。ジョブ上限（Windows は 60 分）の範囲内
         # #3378・#3399 の後の main の Windows は 149〜152 秒（上限比 25%。件数 92。#3378 単体は 76 秒・件数 84）。
@@ -1110,7 +1207,7 @@ jobs:
       # 上の自己テストの所要時間と上限（600 秒）との比を Step Summary に残し、余裕を可視化する（#3238）。
       # 70% 超は警告のみ（失敗にしない。超過そのものは本体ステップが落とす）。値は整数と OS 名だけ
       - name: CLI 3 OS 比較スクリプトの自己テストの所要時間（#3238）
-        if: always() && env.HANG_PROBE != 'true'
+        if: always() && env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 1
         run: |
           f="$RUNNER_TEMP/cli-parity-selftest.start"
@@ -1133,7 +1230,7 @@ jobs:
       # 期限（150 秒）を持ち、期限切れ時は子孫を回収して `deadline_exceeded` の行つきで失敗する。段ごとの経過は
       # `phase=<段> event=start|end elapsed=<秒>` で stderr に出る
       - name: CLI 比較スクリプトのタイムアウト回収確認（ネイティブ exe・#1548）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make cli-parity-native-reclaim-check
 
@@ -1155,7 +1252,7 @@ jobs:
       # 自己テストの実行環境として 3 OS で回す。新ジョブは check-run 名が増えるため既存ジョブの
       # ステップとする（check-run 件数は不変）
       - name: virtio-gpu ゲスト側確認スクリプトの自己テスト（TASK-172.6・GPU-6。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make vz-virtio-gpu-guest-check-selftest
 
@@ -1163,8 +1260,9 @@ jobs:
       # スタブの tar.xz・コンパイラ・curl だけを使い、ネットワーク・実ビルド・secrets は使わない。
       # 開発者の macOS（BSD tar / shasum）・Windows（Git Bash では unsupported-os の拒否）でも回すため
       # 3 OS で実行する。新ジョブは check-run 名が増えるため既存ジョブのステップとする（件数は不変）
-      - name: ゲストカーネルのビルドスクリプトの自己テスト（#1874・MAC-1。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由・同じ形）
+      - name: ゲストカーネルのビルドスクリプトの自己テスト（#1874・MAC-1。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 5
         run: make guest-kernel-build-selftest
 
@@ -1172,16 +1270,20 @@ jobs:
       # 疑似 ELF の fixture とスタブ cargo だけを使い、ネットワーク・実ビルド・secrets は使わない。
       # 開発者の macOS（BSD od / find / shasum）・Windows（Git Bash では unsupported-os の拒否）でも回すため
       # 3 OS で実行する。新ジョブは check-run 名が増えるため既存ジョブのステップとする（件数は不変）
-      - name: ゲスト initrd 梱包スクリプトの自己テスト（#1878・MAC-1。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の直列のステップへ移した（PLUG-4 の自己テストと同じ理由。並列グループに
+      # 入れない理由は bench-regression の同名のステップのコメント）
+      - name: ゲスト initrd 梱包スクリプトの自己テスト（#1878・MAC-1。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 5
         run: make guest-initrd-build-selftest
 
       # microVM の実カーネル試験用の最小 initrd 生成スクリプト（scripts/build-microvm-test-initrd.sh）の自己テスト（#3770・MVM-1・REPAIR-12）。
       # 一時ディレクトリとスタブの gzip だけを使い、実カーネル・ネットワーク・secrets は使わない。
       # Windows（Git Bash）では unsupported-os の拒否の契約だけを照合する。新ジョブは増やさず既存ジョブのステップとする
-      - name: microVM 最小 initrd 生成スクリプトの自己テスト（#3770・MVM-1。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の直列のステップへ移した（PLUG-4 の自己テストと同じ理由。並列グループに
+      # 入れない理由は bench-regression の同名のステップのコメント）
+      - name: microVM 最小 initrd 生成スクリプトの自己テスト（#3770・MVM-1。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 5
         run: make microvm-test-initrd-build-selftest
 
@@ -1189,7 +1291,7 @@ jobs:
       # 一時ファイルだけを使う。macOS では観測値を assert せず形式だけ照合し、ログが一次データになる。
       # 新ジョブは check-run 名が増えるため既存ジョブのステップとする（件数は不変）
       - name: /dev/fd 権限検査の観測スクリプトの自己テスト（#2088・MAC-1。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make dev-fd-perm-probe-selftest
 
@@ -1199,7 +1301,7 @@ jobs:
       # 動くため 3 OS で回す。フック側では実行しない（.claude/rules/git-hooks.md）。新ジョブは
       # check-run 名が増えるため既存ジョブのステップとする（check-run 件数は不変）
       - name: commit-msg 行長検査スクリプトの自己テスト（#1295・REPAIR-12。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make commit-msg-line-length-selftest
 
@@ -1207,7 +1309,7 @@ jobs:
       # 合成 fixture と jq だけを使う。BSD と Windows のシェルでのツール差を確かめるため 3 OS で回す。
       # 既存ジョブのステップ（check-run 件数は不変）
       - name: crash-summary 検査スクリプトの自己テスト（#1833・REPAIR-12。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make crash-summary-check-selftest
 
@@ -1234,27 +1336,27 @@ jobs:
       # BSD と Windows のシェルでのツール差（awk・find・grep）を確かめるため 3 OS で回す。
       # 既存ジョブのステップ（check-run 件数は不変）
       - name: plugin 起動対象の構築箇所の判定の自己テスト（#1857・REPAIR-12。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make check-launch-target-selftest
 
       # stack の依存方向の判定スクリプトの自己テスト（#4638・REPAIR-12）。スタブの cargo と jq・tsort だけを使う。
       # 既存ジョブのステップ（check-run 件数は不変）
       - name: stack 依存方向判定の自己テスト（#4638・REPAIR-12）
-        if: env.HANG_PROBE != 'true' && runner.os == 'Linux'
+        if: env.HANG_PROBE != 'true' && runner.os == 'Linux' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make check-stack-deps-selftest
 
       # 単独 clippy の判定スクリプトの自己テスト（#2640・REPAIR-12）。スタブの cargo と jq だけを使う。
       # 既存ジョブのステップ（check-run 件数は不変）
       - name: 単独 clippy 判定の自己テスト（#2640・REPAIR-12。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make check-standalone-clippy-selftest
 
       # 禁止クレート判定の自己テスト（MVM-4・TASK-73.1・REPAIR-12）。スタブの cargo のみ。既存ジョブのステップ
       - name: 禁止クレート判定の自己テスト（MVM-4・REPAIR-12。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make check-microvm-deps-selftest
 
@@ -1267,40 +1369,52 @@ jobs:
         run: make repeat-test-selftest
 
       # scope を作らない期限つき実行補助の自己テスト（#3505・REPAIR-5・REPAIR-12）。実プロセスのみ（setsid を使うため Linux のみ）。
-      - name: 期限つき実行補助の自己テスト（#3505。ubuntu のみ）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（PLUG-4 の自己テストと同じ理由）。
+      # 本ステップは arm64 の Linux の leg（main への push と workflow_dispatch）で実行する
+      - name: 期限つき実行補助の自己テスト（#3505。arm64 の Linux。x86_64 の ubuntu は bench-regression）
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
         timeout-minutes: 5
         run: make run-with-deadline-selftest
 
       # 委譲スコープ実行補助の自己テスト（#3486・REPAIR-5・REPAIR-12）。スタブの systemd-run / systemctl のみ。
       # Linux のステップからしか呼ばれない補助（systemd の user manager 専用・setsid 使用）のため ubuntu のみ。
-      - name: 委譲スコープ実行補助の自己テスト（#3486。ubuntu のみ）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（期限つき実行補助の自己テストと同じ）
+      - name: 委譲スコープ実行補助の自己テスト（#3486。arm64 の Linux。x86_64 の ubuntu は bench-regression）
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
         timeout-minutes: 5
         run: make run-in-user-scope-selftest
 
       # cargo の runner（.cargo/config.toml）に入れた試験バイナリ単位の watchdog の自己テスト（#3504・REPAIR-5・REPAIR-7）。
       # 期限切れ・正常終了・終了コードとシグナルの透過。スタブの子のみ。既存ジョブのステップ（check-run 件数は不変）
-      - name: 試験バイナリ watchdog の自己テスト（#3504。ubuntu のみ）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+      # x86_64 の ubuntu の実行は bench-regression の並列グループへ移した（期限つき実行補助の自己テストと同じ）
+      - name: 試験バイナリ watchdog の自己テスト（#3504。arm64 の Linux。x86_64 の ubuntu は bench-regression）
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest' && env.HANG_PROBE != 'true'
         timeout-minutes: 5
         run: make test-bin-watchdog-selftest
 
       # 実機前提テストの成功行照合スクリプト（試験ソースから期待行を導出してログと双方向照合。#2768・REPAIR-12）の
       # 自己テスト。fixture のみ。既存ジョブのステップ（check-run 件数は不変）
       - name: 成功行照合スクリプトの自己テスト（#2768・REPAIR-12。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make check-success-lines-selftest
 
       # Docker Hub 匿名 pull 残量プローブの自己テスト（CRI-3・REPAIR-12・#2818）。スタブの curl のみ。既存ジョブのステップ
       - name: Docker Hub 残量プローブの自己テスト（#2818・REPAIR-12。ubuntu・macos・windows）
-        if: env.HANG_PROBE != 'true'
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
         timeout-minutes: 5
         run: make docker-hub-ratelimit-probe-selftest
 
+      # platform-ci の部分の指定の検証スクリプト（scripts/check-platform-ci-parts.sh）の自己テスト（REPAIR-7・REPAIR-12）。
+      # fixture のワークフローと本物の ci.yml だけを使う。本物の ci.yml の部分名・フラグ名とスクリプトの対応表の
+      # ずれもここで検出する。ubuntu の部分 checks と、main・dispatch の macOS・Windows・arm64 の leg で実行する
+      - name: platform-ci の部分の指定の検証の自己テスト（REPAIR-7・REPAIR-12）
+        if: env.HANG_PROBE != 'true' && env.PART_CHECKS == 'true'
+        timeout-minutes: 5
+        run: make check-platform-ci-parts-selftest
+
       - name: AppArmor の非特権 user namespace 制限を緩和（unshare_isolation 用・Linux のみ。CORE-1・SEC-5）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -1318,11 +1432,11 @@ jobs:
           fi
 
       - name: unshare_isolation のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-core --test unshare_isolation --no-run
 
       - name: unshare_isolation の実行（実機前提テスト・--ignored。CORE-1・SEC-5・TASK-27.2）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1344,11 +1458,11 @@ jobs:
       # 成功行はシナリオごとに照合する: 別の user namespace の対象の拒否・pivot 済みの対象へ参加した後の `/`・
       # `setgroups` が deny の user namespace での補助グループの扱い（TASK-163 追補・#1457・#1460）。
       - name: exec_setns_join のビルド（Linux のみ。SUP-6・TASK-163.1）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-supervisor --features exec-test-support --test exec_setns_join --no-run
 
       - name: exec_setns_join の実行（実機前提テスト・--ignored。SUP-6・TASK-163.1）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1376,7 +1490,7 @@ jobs:
       # hosted runner では実行しない（sudo の用途は増やさない）ため、ここでは型検査・ビルドだけを行う。
       # 実行は AGENTS.md「実機前提テスト」の手順で実機に対して行い、結果を PR に記録する。
       - name: exec のビルド（Linux のみ。実行は実機前提。SUP-6・TASK-163.4）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-supervisor --features exec-test-support --test exec --no-run
 
       # container_options_ipc（`crates/supervisor/tests/container_options_ipc.rs`。SUP-12・TASK-169.3・#528）:
@@ -1384,11 +1498,11 @@ jobs:
       # unshare_isolation と同じく Linux 限定・上で緩和した sysctl を再利用し、新しい check-run・sudo・
       # permissions は追加しない。`--ignored` が届かなくても exit 0 になるため成功行を共通スクリプトで照合する（#2825・REPAIR-12）。
       - name: container_options_ipc のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-supervisor --test container_options_ipc --no-run
 
       - name: container_options_ipc の実行（実機前提テスト・--ignored。SUP-12・TASK-169.3）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1408,11 +1522,11 @@ jobs:
       # permissions は追加しない（rootless 経路のみ。rootful 経路は未検証）。`--ignored` が届かなくても
       # exit 0 になるため成功行を共通スクリプトで照合する（#2825・REPAIR-12）。
       - name: tmpfs_mount のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-core --test tmpfs_mount --no-run
 
       - name: tmpfs_mount の実行（実機前提テスト・--ignored。SUP-12・TASK-169.2）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1432,12 +1546,12 @@ jobs:
       # ホストのマウントは変えない。`--ignored` が届かなくても exit 0 になるため、成功行を共通スクリプトで
       # 照合し、前提（util-linux の unshare・非特権の user / mount namespace）は事前に fail-closed で確認する。
       - name: exec_child_setup のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test exec_child_setup --no-run
 
       - name: exec_child_setup の実行（実機前提テスト・--ignored。SUP-6・SEC-1・#2885）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1464,11 +1578,11 @@ jobs:
       # 上で緩和した sysctl を再利用し、新しい check-run・sudo・permissions は追加しない（rootless 経路のみ。
       # rootful 経路は人間担当で #1621 に記録する）。成功行を共通スクリプトで照合する（#2825・REPAIR-12）。
       - name: readonly_paths のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-core --test readonly_paths --no-run
 
       - name: readonly_paths の実行（実機前提テスト・--ignored。SEC-2・#1850）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1481,11 +1595,11 @@ jobs:
             --forbid 'readonly_paths: ignored' --forbid 'not applicable' --forbid 'root=true' --summary
 
       - name: config_paths_implicit_dev のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-core --test config_paths_implicit_dev --no-run
 
       - name: config_paths_implicit_dev の実行（実機前提テスト・--ignored。SEC-2・#2015）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1508,11 +1622,11 @@ jobs:
       # ro-clear の防御なしの errno は測定値のため assert しない（防御ありの EPERM と測定成立は試験自身が assert する）。
       # --ignored が届かないと exit 0 になるため、成功行 3 本を行頭・行末固定で照合して false-green を防ぐ。
       - name: sysfs_mount のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-core --test sysfs_mount --no-run
 
       - name: sysfs_mount の実行（実機前提テスト・--ignored。SEC-2・SEC-1・#2305・#2533）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1543,11 +1657,11 @@ jobs:
       # tmpfs_mount と同じく上で緩和した sysctl を再利用し、新しい check-run・sudo・permissions は
       # 追加しない（rootless 経路のみ。rootful 経路は未検証）。成功行を共通スクリプトで照合する（#2825・REPAIR-12）。
       - name: inject_files のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-core --test inject_files --no-run
 
       - name: inject_files の実行（実機前提テスト・--ignored。SUP-12・TASK-169.4.2）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1565,11 +1679,11 @@ jobs:
       # 新しい check-run・sudo・permissions は追加しない（rootless 経路のみ。rootful 経路は未検証）。
       # 成功行を共通スクリプトで照合する（#2825・REPAIR-12）。
       - name: etc_files_mount のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-core --test etc_files_mount --no-run
 
       - name: etc_files_mount の実行（実機前提テスト・--ignored。NET-12・#1872）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1588,11 +1702,11 @@ jobs:
       # 上で緩和した sysctl を再利用し、新しい check-run・sudo・permissions は追加しない（rootless 経路のみ。rootful 経路は未検証・#1621）。
       # 成功行は `(root=false)` まで固定のリテラルのため --subst は付けず、成功行を共通スクリプトで照合する（REPAIR-12）。
       - name: bind_mounts_real のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         run: cargo test -p fandhe-container-core --test bind_mounts_real --no-run
 
       - name: bind_mounts_real の実行（実機前提テスト・--ignored。SEC-1・SEC-5・#1916）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1610,12 +1724,12 @@ jobs:
       # 新しい check-run・sudo・permissions は追加しない（rootless 経路のみ。rootful 経路は未検証で #319 が担う）。
       # `--ignored` が届かなくても exit 0 になるため成功行を試験ソースから導出して双方向に照合する（#2825・REPAIR-12）。
       - name: lo_self_delivery のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-net --test lo_self_delivery --no-run
 
       - name: lo_self_delivery の実行（実機前提テスト・--ignored。NET-2・NET-11・#2077）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1632,12 +1746,12 @@ jobs:
       # （harness = false）。上で緩和した sysctl を使い回し、新しい check-run・sudo・permissions は追加しない（rootless のみ）。
       # `--ignored` が届かなくても exit 0 になるため成功行を試験ソースから導出して双方向に照合する（#2825・REPAIR-12）。
       - name: netns_holder_userns のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-net --test netns_holder_userns --no-run
 
       - name: netns_holder_userns の実行（実機前提テスト・--ignored。NET-9・CORE-6・#3197）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1657,12 +1771,12 @@ jobs:
       # 場面 V6（#4572）として、IPv4 の失敗の後に [::1] でつなぎ直して [::1] だけで待ち受ける対象へ届くことも照合する。
       # 成功行 6 行を試験ソースから導出して双方向に照合し（--min 6）、件数減を fail-closed にする（#2825・REPAIR-12）。
       - name: netns_dial_userns のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-net --test netns_dial_userns --no-run
 
       - name: netns_dial_userns の実行（実機前提テスト・--ignored。CRI-6・NET-3・SEC-1・#4479・#4480）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1680,12 +1794,12 @@ jobs:
       # 上で緩和した sysctl を使い回し、新しい check-run・sudo・permissions は追加しない（rootless のみ）。
       # `--ignored` が届かなくても exit 0 になるため成功行を試験ソースから導出して双方向に照合する（#2825・REPAIR-12）。
       - name: netns_holder_launch_userns のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-supervisor --test netns_holder_launch_userns --no-run
 
       - name: netns_holder_launch_userns の実行（実機前提テスト・--ignored。NET-9・CORE-1・#3198）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1704,7 +1818,7 @@ jobs:
       # 委譲スコープで包まず、scope を作らない補助で期限だけ持つ（試験自身の期限は 1 ケース 40 秒。補助 240 秒、ステップ 5 分の順）。
       # 上で緩和した sysctl を使い回し、新しいジョブ・check-run・sudo・permissions は増やさない。root の分岐は CI で回さない。
       - name: pod_holder のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -1719,7 +1833,7 @@ jobs:
           echo "PH_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: pod_holder の実行（実機前提テスト・--ignored。CRI-2・CORE-3・SEC-5・#2875）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1738,7 +1852,7 @@ jobs:
       # 範囲写像（`FANDHE_CONTAINER_TEST_ID_HELPER=1`）を要求する。委譲スコープでは包まない。util-linux の nsenter・setpriv が要る
       # （ランナーイメージの既定）。新しいジョブ・check-run・sudo・permissions は増やさない。
       - name: pod_holder_bin_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -1754,7 +1868,7 @@ jobs:
           echo "PHB_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: pod_holder_bin_real の実行（実機前提テスト・--ignored。CRI-2・CORE-1・SEC-5・#2875）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -1774,7 +1888,7 @@ jobs:
       # 試験自身の watchdog が 240 秒のため、補助 540 秒・ステップ 10 分とし、試験の watchdog、補助、ステップ、ジョブの順を保つ。
       # 上で緩和した AppArmor の sysctl を使い回す。委譲スコープでは包まない。新しいジョブ・check-run・sudo・permissions は増やさない。
       - name: pod_holder_provider_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -1791,7 +1905,7 @@ jobs:
           echo "PHPR_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: pod_holder_provider_real の実行（実機前提テスト・--ignored。CRI-2・CORE-1・SEC-5・#2877）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -1816,12 +1930,12 @@ jobs:
       # `--test-threads=1` は、解放された namespace の inode 番号を並行して走る
       # 別の試験の新しい namespace が再利用し「参照者 0 件」の判定が誤って失敗するのを避けるため（判定は緩めない）。
       - name: runtime_service_namespaces のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-cri --test runtime_service_namespaces --no-run
 
       - name: runtime_service_namespaces の実行（実機前提テスト・--ignored。CRI-2・TASK-59.2・TASK-59.3）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1842,12 +1956,12 @@ jobs:
       # 外側の試験は `unshare` で自身を再実行し内側の子が stdout を引き継ぐため、同じ `ok` 行が 2 回出るが受理される
       # （自己テストの「libtest module duplicated nested ok line」）。外側の成否は補助 run-with-deadline.sh が子の終了コードを素通しして担う（#2959・#3505）。
       - name: sec1_2536_protected_root_on_real_overlay のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --lib --no-run
 
       - name: sec1_2536_protected_root_on_real_overlay の実行（実機前提テスト・--ignored。SEC-1・OCI-4・SEC-5・#2536）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1868,7 +1982,7 @@ jobs:
       # 確かめる実機前提テスト。上で緩和した sysctl を使い回す。ビルドは sec1_2536 のステップが済ませた lib を使い回す。
       # 結果行（`ok`）と内側の成功行 `ok: sec1_2823_overmount` を、check-success-lines.sh が試験ソースから導出して照合する（#2959）。
       - name: sec1_2823_overmount_hides_child_in_real_namespace の実行（実機前提テスト・--ignored。SEC-1・CORE-2・#2823）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1890,7 +2004,7 @@ jobs:
       # pin の所有者違いの拒否）も照合する。上で緩和した sysctl を使い回し、ビルドは sec1_2536 のステップの lib を使い回す
       # （新しいビルドステップは足さない）。pid の試験は fork するため `--test-threads=1` で他の試験と並べない。新しいジョブ・check-run・sudo は増やさない。
       - name: net3_2872_real_holder_net_join_identity_and_ownership の実行（実機前提テスト・--ignored。NET-3・SEC-5・#2872・#2875）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1916,7 +2030,7 @@ jobs:
       # false-red になるだけで false-green にはならない）。`2 passed` を照合するため 1 回の起動で 2 件を実行する。
       # 成功行（mod 内の試験なので module 接頭辞つき）は `--libtest-module` で試験ソースから導出して照合する。
       - name: gpu cdi hooks の namespace 試験のビルド（バイナリの特定。GPU-2・SEC-1・#2987）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -1932,7 +2046,7 @@ jobs:
           echo "GPU_LIB_TEST_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: gpu cdi hooks の namespace 試験の実行（実機前提テスト・--ignored。GPU-2・SEC-1・#2987）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1955,7 +2069,7 @@ jobs:
       # check-run・permissions は増やさない。試験はバッチを送らずホストの nftables に触れない。`--ignored` が届かなくても
       # exit 0 になるため、成功行を試験ソースから導出して照合する（`--libtest-module`）。
       - name: net の socket 世代の namespace 試験のビルド（バイナリの特定。NET-3・SEC-1・#3356）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -1971,7 +2085,7 @@ jobs:
           echo "NET_LIB_TEST_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: net の socket 世代の namespace 試験の実行（実機前提テスト・--ignored。NET-3・SEC-1・#3068・#3356）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1997,7 +2111,7 @@ jobs:
       # ubuntu-latest が新しい世代へ変わってここが落ちたら、確認を緩めず `id-mapping-probe` を回し直して判断する。
       # root で走る分岐（root=true）は CI では回さない（実機確認は #1621）。新しい check-run・permissions は追加しない。
       - name: 範囲写像と委譲 cgroup の前提確認（sudo なし。CORE-6・SEC-5・#2376）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -2066,12 +2180,12 @@ jobs:
       # `--ignored` が届かなくても exit 0 になるため、成功行を行単位の完全一致で照合し、`ignored` 行の出現は失敗にする。
       # root で走る分岐は CI では回さない（実機確認は #1621）。
       - name: userns_extract のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-oci --test userns_extract --no-run
 
       - name: userns_extract の実行（実機前提テスト・--ignored。OCI-2・SEC-5・#2542・#2642）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2091,12 +2205,12 @@ jobs:
       # 非特権の user / mount namespace の中の実マウントで照合する実機前提テスト（harness = false）。
       # 新しい check-run・sudo・permissions は追加しない。成功行は行単位の完全一致で照合し、`ignored` 行の出現は失敗にする。
       - name: image_store_xdev のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-oci --test image_store_xdev --no-run
 
       - name: image_store_xdev の実行（実機前提テスト・--ignored。OCI-7・SEC-1・ERR-1・#2701）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2114,12 +2228,12 @@ jobs:
       # 依存するためその後に置く。`USER` を渡す。新しい check-run・sudo・permissions は追加しない。成功行は試験ソースから導出して
       # 双方向に照合し、`ignored` 行の出現は失敗にする。root で走る分岐は CI では回さない（#1621）。
       - name: staged_blob_owner のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-oci --test staged_blob_owner --no-run
 
       - name: staged_blob_owner の実行（実機前提テスト・--ignored。OCI-7・SEC-1・SEC-5・#2907）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2137,12 +2251,12 @@ jobs:
       # 委譲スコープは使わず scope を作らない補助で期限だけ持つ（試験の watchdog 120 秒 < 補助 240 秒 < ステップ < ジョブ）。
       # 新しい check-run・sudo・permissions は追加しない。root の分岐は CI では回さない（#1621）。
       - name: userns_helper_real のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-plugin-cri --test userns_helper_real --no-run
 
       - name: userns_helper_real の実行（実機前提テスト・--ignored。SEC-5・OCI-2・OCI-7・#4802）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2164,12 +2278,12 @@ jobs:
       # 照合する実機前提テスト（harness = false）。AppArmor の緩和と Landlock ABI 6 以上の fail-closed 確認は上のステップを
       # 再利用する（複製しない）。root の分岐は CI では回さない（#1621）。sudo・permissions・check-run は追加しない。
       - name: landlock_implicit_dev のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test landlock_implicit_dev --no-run
 
       - name: landlock_implicit_dev の実行（実機前提テスト・--ignored。CORE-5・SEC-4・#1657・#2768）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2186,12 +2300,12 @@ jobs:
       # ABI 6 以上の fail-closed 確認は上のステップを再利用する。`--ignored` が届かなくても exit 0 になるため成功行を試験
       # ソースから導出して照合する。root の分岐は CI では回さない（#1621）。sudo・permissions・check-run は追加しない。
       - name: fork_exec_isolation のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test fork_exec_isolation --no-run
 
       - name: fork_exec_isolation の実行（実機前提テスト・--ignored。CORE-1・CORE-5・#3295）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2209,12 +2323,12 @@ jobs:
       # 上のステップを再利用する（Landlock は使わない）。`--ignored` が届かなくても exit 0 になるため成功行を試験ソースから
       # 導出して照合する。root の分岐は CI では回さない（#1621）。sudo・permissions・check-run は追加しない。
       - name: capabilities のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test capabilities --no-run
 
       - name: capabilities の実行（実機前提テスト・--ignored。SEC-1・CORE-5・#3422）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2236,12 +2350,12 @@ jobs:
       # `--forbid 'not applicable'` は成功行の `not applicable []` に当たるため使わず、`verdict=not-applicable` と
       # `not applicable on this`（非 Linux・非対応アーキテクチャの行）で禁じる。sudo・permissions・check-run は追加しない。
       - name: escape_suite のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test escape_suite --no-run
 
       - name: escape_suite の実行（実機前提テスト・--ignored。SEC-2・SEC-4・SEC-5・CORE-5・#2016）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2258,7 +2372,7 @@ jobs:
             --forbid 'not applicable on this' --forbid 'root=true' --forbid 'kernel_audit=true' --summary
 
       - name: production_launcher のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2276,7 +2390,7 @@ jobs:
       # 失敗するため。引数は `start_contract::USER_SCOPE_WRAPPER_ARGS` と同じ）。ヘルパー有効の 1 回で全シナリオ
       # （範囲写像 I・I-user-applied を含む）を通す。
       - name: production_launcher の実行（実機前提テスト・--ignored・委譲スコープ。CORE-6・SEC-5・#2376）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2338,7 +2452,7 @@ jobs:
       # 前提（uidmap・subuid / subgid・委譲 cgroup）は試験自身が fail-closed に確認する。
       # cargo を経由せず委譲スコープで直接実行する。
       - name: exec_subordinate_e2e のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2354,7 +2468,7 @@ jobs:
           echo "ESE_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: exec_subordinate_e2e の実行（実機前提・--ignored・委譲スコープ。SEC-5・SEC-1・SEC-4・#2835・#3291）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2373,7 +2487,7 @@ jobs:
       # 本番の spawn_netns_holder を使う Attachable）で作った netns へ参加して通ることを inode の一致で照合する。
       # pasta は使わない（#3331）。前提は試験自身が fail-closed に確認する。新しいジョブ・check-run・sudo・permissions は増やさない。
       - name: exec_launch_netns_rootless のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2389,7 +2503,7 @@ jobs:
           echo "ELNR_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: exec_launch_netns_rootless の実行（実機前提・--ignored・委譲スコープ。SUP-6・NET-9・CORE-6・#3349）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2404,12 +2518,12 @@ jobs:
             --forbid 'PRECONDITION FAILED' --forbid 'root=true' --summary
 
       - name: rootless_file_owner のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test rootless_file_owner --no-run
 
       - name: rootless_file_owner の実行（実機前提テスト・--ignored。CORE-6・SEC-5・TASK-40.3・#2376）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2423,14 +2537,14 @@ jobs:
             --forbid 'helper case not requested' --forbid 'root=true' --forbid 'rootless_file_owner: ignored' --summary
 
       - name: rootless_holder_expiry のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test rootless_holder_expiry --no-run
 
       # holder の期限切れ後始末（別 user namespace からの SIGKILL・錨の照合・helper の終了と EOF の関係。CORE-6・SEC-5・
       # REPAIR-5・#2551）。範囲写像の前提は要らない（unshare の user namespace と setsid コマンドのみ。新しい check-run は増えない）。
       - name: rootless_holder_expiry の実行（実機前提テスト・--ignored。CORE-6・SEC-5・#2551）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2443,7 +2557,7 @@ jobs:
             --forbid 'rootless_holder_expiry: ignored' --forbid 'not applicable'
 
       - name: rootless_holder_memory のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test rootless_holder_memory --no-run
 
@@ -2451,7 +2565,7 @@ jobs:
       # CORE-6・SEC-5・SUP-12・#2628）。範囲写像の前提は要らない（unshare の user namespace のみ。Yama ptrace_scope=1 は
       # 祖先が読める。新しい check-run は増えない）。
       - name: rootless_holder_memory の実行（実機前提テスト・--ignored。CORE-6・SEC-5・#2628）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2465,14 +2579,14 @@ jobs:
             --forbid 'rootless_holder_memory: ignored' --forbid 'not applicable'
 
       - name: rootless_image_rootfs_remove のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test rootless_image_rootfs_remove --no-run
 
       # subuid 所有の rootfs の木の回収・削除（OCI-7・SEC-5・CORE-6・#2540）。範囲写像の前提は上の前提確認ステップと同じ
       # （sudo なし。新しい check-run・permissions は追加しない）。
       - name: rootless_image_rootfs_remove の実行（実機前提テスト・--ignored。OCI-7・SEC-5・#2540）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2490,12 +2604,12 @@ jobs:
             --summary
 
       - name: seccomp のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: cargo test -p fandhe-container-core --test seccomp --no-run
 
       - name: seccomp の実行（実機前提テスト・--ignored。CORE-5・TASK-38.4・#179・#2376）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2511,14 +2625,14 @@ jobs:
       # 非特権 user namespace で動く `--ignored` の試験（harness = false）。cargo 経由で直接実行する（委譲スコープは要らない）。helper ケース
       # （`FANDHE_CONTAINER_TEST_ID_HELPER=1`。uidmap・subuid）を有効にする。root 分岐（root=true）は CI では回さない（#1621）。
       - name: rootless_launch・rootless・rootless_uid_mapping のビルド（実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           cargo test -p fandhe-container-core \
             --test rootless_launch --test rootless --test rootless_uid_mapping --no-run
 
       - name: rootless_launch の実行（実機前提テスト・--ignored。CORE-6・SEC-1・SEC-5・#2596）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -2532,7 +2646,7 @@ jobs:
             --forbid 'helper case not requested' --forbid 'root=true' --forbid 'rootless_launch: ignored' --summary
 
       - name: rootless の実行（実機前提テスト・--ignored。CORE-6・SEC-1・SEC-5・#2596）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2549,7 +2663,7 @@ jobs:
             --forbid 'helper case not requested' --forbid 'root=true' --forbid 'rootless: ignored' --summary
 
       - name: rootless_uid_mapping の実行（実機前提テスト・--ignored。CORE-6・SEC-5・ESC-09・#2596）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2577,7 +2691,7 @@ jobs:
       # 期限だけ持つ。reaper・helper は試験バイナリ自身の再実行のため supervisor の bin は要らない。範囲写像は使わない。
       # 新しいジョブ・check-run・sudo・permissions は増やさない。
       - name: healthcheck_exec_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2593,7 +2707,7 @@ jobs:
           echo "HER_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: healthcheck_exec_real の実行（実機前提テスト・--ignored。SUP-4・SUP-6・REPAIR-5・#2441）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2619,7 +2733,7 @@ jobs:
       # helper が 2 秒以内に終わり、exec のコマンドが残らないこと。経過 ms・カーネル版は情報行 `stream_exec_real: info` で出る。
       # #4327 で mask_mismatch・stdio_kind を追加: mask 不一致・fd 種別不正の拒否の診断行〔段名・分類・errno〕と exec が起きないこと）。
       - name: stream_exec_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2635,7 +2749,7 @@ jobs:
           echo "SER_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: stream_exec_real の実行（実機前提テスト・--ignored。SUP-6・SEC-1・REPAIR-5・#3760）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2652,7 +2766,7 @@ jobs:
       # supervisor_bin_real（`crates/supervisor/tests/`。SUP-1・SUP-4・CORE-2・CORE-6・OCI-6・ESC-03・#2596）:
       # 試験自身が supervisor の bin と delete の補助役を `systemd-run --user --scope` で包むため、試験バイナリは外側を包まず直接実行する。
       - name: supervisor_bin_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2668,7 +2782,7 @@ jobs:
           echo "SBR_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: supervisor_bin_real の実行（実機前提テスト・--ignored。SUP-1・SUP-4・CORE-6・ESC-03・#2596）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2700,7 +2814,7 @@ jobs:
       # `fandhe-container-launcher` が同じディレクトリにあると rootful のインストールとみなされるが、
       # 試験本体が専用の work/bin へ CLI と supervisor だけを置き、launcher が無いことを確かめる。
       - name: start_stop_delete_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2716,7 +2830,7 @@ jobs:
           echo "SSD_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: start_stop_delete_real の実行（実機前提テスト・--ignored・委譲スコープ。CLI-1・SUP-4・SEC-1・#2596・#2833・#3097）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2740,7 +2854,7 @@ jobs:
       # 委譲スコープの中で直接実行する）。host モードは runner の netns を共有するだけで、ホストのネットワーク設定を変えない。
       # 新しい check-run・sudo・permissions は追加しない。
       - name: network_modes_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2756,7 +2870,7 @@ jobs:
           echo "NMR_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: network_modes_real の実行（実機前提テスト・--ignored・委譲スコープ。NET-6・NET-12・CLI-1・#3345）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2779,7 +2893,7 @@ jobs:
       # 前提・実行方法は network_modes_real と同じ（supervisor の bin を先にビルドして置き、試験バイナリを委譲スコープの中で
       # 直接実行する）。新しい check-run・sudo・permissions は追加しない。
       - name: local_image_gc のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2795,7 +2909,7 @@ jobs:
           echo "LIG_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: local_image_gc の実行（実機前提テスト・--ignored・委譲スコープ。OCI-7・CLI-1・#663）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2820,7 +2934,7 @@ jobs:
       # 同じ起動で回す。上の通しシナリオの期限（540 秒）を食わないよう別ステップにする。
       # ビルドは上の `LIG_BIN` を使い回す。新しい check-run・sudo・permissions は追加しない。
       - name: local_image_gc の 50 並行の実行（実機前提テスト・--ignored --scenario concurrent・委譲スコープ。OCI-7・#868）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2844,7 +2958,7 @@ jobs:
       # コンテナ参照は CLI の実 `create --image` で付けるため委譲スコープが要る。ビルドは上の `LIG_BIN` を使い回す。
       # 新しい check-run・sudo・permissions は追加しない。
       - name: local_image_gc のクラッシュ復旧の実行（実機前提テスト・--ignored --scenario crash・委譲スコープ。OCI-7・#667）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2873,7 +2987,7 @@ jobs:
       # - start_recover_real は CLI と supervisor を試験本体が専用の bin/ へ複製し、launcher が無いことを確かめる
       #   （target/debug の launcher が隣にあると rootful とみなされるため。CI のファイル削除では回避しない）。
       - name: 委譲 cgroup の CLI 実機前提テスト 3 本のビルド（バイナリの特定。実行の時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2895,7 +3009,7 @@ jobs:
           done
 
       - name: start_scope_real の実行（実機前提テスト・--ignored・包まない。CORE-3・CORE-4・SUP-1・CLI-1・#2081・#3105）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2911,7 +3025,7 @@ jobs:
             --summary
 
       - name: delete_cgroup_real の実行（実機前提テスト・--ignored・委譲スコープ。OCI-6・CORE-3・SEC-1・#2061・#3105）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2927,7 +3041,7 @@ jobs:
             --summary
 
       - name: start_recover_real の実行（実機前提テスト・--ignored・委譲スコープ。CORE-2・SEC-1・OCI-6・#2011・#3105）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2949,7 +3063,7 @@ jobs:
       # 置き場所: pull が無く短いので container_grpc の前に置く（末尾は ubuntu のジョブ上限 35 分〔#3505〕が watchdog より先に効きうる）。
       # 代償: 後続の pull 系の開始が少し遅れる。期限は 試験の watchdog 300 秒 < 補助 540 秒 < ステップ 10 分。
       - name: shim_v2_kill_all_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2966,7 +3080,7 @@ jobs:
           echo "SKAR_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: shim_v2_kill_all_real の実行（実機前提テスト・--ignored・委譲スコープ。CRI-5・CORE-4・REPAIR-12・#4055）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -2987,7 +3101,7 @@ jobs:
       # 置き場所: pull が無く短いので shim_v2_kill_all_real の直後・container_grpc の前に置く（末尾は ubuntu のジョブ上限 35 分
       # 〔#3505〕が watchdog より先に効きうる）。代償: 後続の pull 系の開始が少し遅れる。期限は 試験の watchdog 300 秒 < 補助 540 秒 < ステップ 10 分。
       - name: shim_v2_exec_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -3004,7 +3118,7 @@ jobs:
           echo "SXR_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: shim_v2_exec_real の実行（実機前提テスト・--ignored・委譲スコープ。CRI-5・SEC-1・REPAIR-12・#4150）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -3030,7 +3144,7 @@ jobs:
       #   sudo・permissions は追加しない。
       # - 置き場所: ジョブ末尾に近いとジョブ上限（35 分・#3505）が watchdog より先に効くため、Docker Hub の確認ステップの前に置く。
       - name: shim_v2_containerd_real のビルド（前提確認とバイナリの特定。CRI-5・TASK-62.6・#4104）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -3078,7 +3192,7 @@ jobs:
           echo "SVCR_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: shim_v2_containerd_real の実行（実機前提テスト・--ignored・委譲スコープ。CRI-5・CRI-7・PLUG-1・TASK-62.6・#4104）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -3124,7 +3238,7 @@ jobs:
       # - timeout: 試験の watchdog が 900 秒と 600 秒（2 試験の和）・pull の期限が 300 秒のため、実行ステップは標準の 10 分ではなく 30 分にする
       #   （watchdog より先に step timeout が切れると試験側の診断が失われる）。
       - name: Docker Hub の匿名 pull 残量の確認（production_binary_full_lifecycle_real の前提。CRI-3・#2818・#3312）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -3133,7 +3247,7 @@ jobs:
           echo "${line}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: production_binary_full_lifecycle_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 15
         run: |
           set -euo pipefail
@@ -3149,7 +3263,7 @@ jobs:
           echo "PCRI_TEST_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: container_grpc の実機前提試験 2 件の実行（--ignored・委譲スコープ。CRI-2・CRI-3・PLUG-1・#2818・#3225）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         # 全体期限 1860 秒 = timeout-minutes(32) × 60 - 60。2 試験の watchdog（各 900 秒）の和より後に効かせる（#3486・REPAIR-5）。
         timeout-minutes: 32
         run: |
@@ -3185,7 +3299,7 @@ jobs:
       # - 代償: このステップはジョブの最後にあり、ubuntu のジョブ上限は 35 分（#3505）。ハング時は watchdog の行が
       #   残らずジョブ上限で取り消されることがある。ジョブ上限は変えない。
       - name: production_binary_exec_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -3201,7 +3315,7 @@ jobs:
           echo "PCRI_EXEC_TEST_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: production_binary_exec_real の実行（--ignored・委譲スコープ。CRI-6・SEC-1・REPAIR-12・#3762）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         # 全体期限 540 秒 = timeout-minutes(10) × 60 - 60。試験の watchdog（480 秒）より後に効かせる（REPAIR-5）。
         timeout-minutes: 10
         run: |
@@ -3265,7 +3379,7 @@ jobs:
       # - 期限: 試験の watchdog 480 秒 < 補助 540 秒（= timeout-minutes 10 × 60 - 60）< ステップ 10 分。
       # - 代償: このステップはジョブの最後にあり、ubuntu のジョブ上限は 35 分（#3505）。ジョブ上限は変えない。
       - name: production_binary_attach_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -3281,7 +3395,7 @@ jobs:
           echo "PCRI_ATTACH_TEST_BIN=${bins}" >> "$GITHUB_ENV"
 
       - name: production_binary_attach_real の実行（--ignored・委譲スコープ。CRI-6・SUP-4・SEC-1・REPAIR-12・#4079）
-        if: runner.os == 'Linux' && env.HANG_PROBE != 'true'
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         # 全体期限 540 秒 = timeout-minutes(10) × 60 - 60。試験の watchdog（480 秒）より後に効かせる（REPAIR-5）。
         timeout-minutes: 10
         run: |
@@ -3327,8 +3441,17 @@ jobs:
   # であり、ベンチ回帰チェックはその対象外と整理する。
   bench-regression:
     runs-on: ubuntu-latest
-    # ハングに対する多層防御（他ジョブの timeout-minutes と同じ位置づけ）
-    timeout-minutes: 15
+    # ハングに対する多層防御（他ジョブの timeout-minutes と同じ位置づけ）。
+    # 20 分の根拠: 成功した PR の run（2026-11-28 時点の直近 8 件）は 653〜786 秒で、15 分（900 秒）に対し最大で 87%。
+    # platform-ci の x86_64 の ubuntu から自己テスト 8 件（直列で計約 96 秒）を本ジョブへ移したため（6 件は下の
+    # 並列グループ、initrd の 2 件は直列のステップ）、15 分のままでは余裕が 1 分前後になり、正常な run が上限で
+    # 取り消されうる。20 分（1200 秒）なら移した後の見込み（最大 880 秒前後。並列グループで全く縮まない最悪の
+    # 約 60 秒と、直列の 2 件の約 37 秒を足す）でも上限比 7 割台で、ハングしたときに止まるまでの時間は 5 分延びるだけ（自己テスト・
+    # ベンチの判定・閾値・比較対象は変えない。各自己テストは自身の期限と経過秒の照合を持ち、ジョブ上限はその外側の防御）。
+    # 移した 8 件のうち 6 件の x86_64 の ubuntu でのステップ単位の上限（platform-ci の timeout-minutes 5。cli-parity だけ 10）は、
+    # 並列ステップ「計測スクリプト群の自己テスト」の 15 分に置き換える（先例は #4475。根拠はそのステップのコメント）。
+    # 残る 2 件（guest-initrd-build・microvm-test-initrd-build）は直列のステップで、上限は platform-ci と同じ 5 分
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -3354,7 +3477,20 @@ jobs:
       # mac-small-files（TASK-70 準備・#1880・MAC-3。スタブの docker のみ。実測は #381・#354）
       # install-launcher（TASK-171 追補・#1721・SUP-14。スタブのみ）・cli-parity の期限・回収（#1688・REPAIR-5。platform-ci の ubuntu 分を移した）・
       # repeat-test（#2538・REPAIR-12）・lib（PR #1756。いずれも #4475 で platform-ci の ubuntu 分を移した）
+      # 次の 6 件も platform-ci の x86_64 の ubuntu 分を移した（PR のクリティカルパスの短縮。macOS・Windows・arm64 の
+      # Linux は platform-ci で実行する）: plug4-core-invariance（TASK-109.4・PLUG-4）・cli-parity（TASK-125.1・CLI-1）・
+      # guest-kernel-build（#1874・MAC-1）・run-with-deadline（#3505）・run-in-user-scope（#3486）・
+      # test-bin-watchdog（#3504。いずれも REPAIR-12）。
+      # いずれもスタブ・fixture・一時ディレクトリだけを使い、platform-ci の前段のビルド成果物を使わない。
+      # 同時に移した guest-initrd-build・microvm-test-initrd-build は並列グループに入れず、直後の直列ステップで実行する
+      # （理由はそのステップのコメント）
+      # ステップの上限は 15 分。x86_64 の ubuntu では、移した 6 件の platform-ci でのステップ単位の上限
+      # （timeout-minutes 5。cli-parity だけ 10）を、この並列ステップの 15 分に置き換える（先例は #4475 で移した 3 件）。
+      # 根拠: 移す前のこのステップは直近 8 件の成功した PR の run で 484〜532 秒。移した 6 件は直列で計約 60 秒のため、
+      # 並列で全く縮まない最悪でも約 600 秒の見込みで、15 分（900 秒）なら上限比 7 割程度。ハングしたときはジョブ上限
+      # （20 分）より先にこの上限で止まる
       - name: 計測スクリプト群の自己テスト（並列 3。REPAIR-12）
+        timeout-minutes: 15
         run: >-
           scripts/run-parallel.sh 3
           concurrent-memory-selftest
@@ -3366,6 +3502,12 @@ jobs:
           crictl-smoke-selftest
           install-launcher-selftest
           lib-selftest
+          cli-parity-selftest
+          test-bin-watchdog-selftest
+          guest-kernel-build-selftest
+          run-with-deadline-selftest
+          plug4-core-invariance-selftest
+          run-in-user-scope-selftest
           idle-memory-selftest
           idle-memory-supervised-selftest
           supervisor-pss-selftest
@@ -3378,6 +3520,22 @@ jobs:
           dns-helper-measure-selftest
           small-files-compare-selftest
           mac-small-files-selftest
+      # platform-ci の x86_64 の ubuntu から移した initrd 生成スクリプトの自己テスト 2 件は、並列グループに入れず
+      # 直列で実行する（platform-ci と同じく、ほかの自己テストと同時に動かさない）。上限は platform-ci と同じ 5 分。
+      # どちらも cpio を `set -o pipefail` の下の `tail -c +N | head -c M` で読む照合を持ち、head が先に終わると
+      # tail が EPIPE（または SIGPIPE）で 0 以外を返して照合が失敗しうる（起きるかはタイミング次第）。並列グループで
+      # 実際に起きた（PR #4981 の run 46100053285 の `FAIL: 1 init data differs`・`tail: Broken pipe`。直後の
+      # 「archive equals the independently built bytes」は ok で、生成物でなくパイプラインの終了コードだけが落ちた）。
+      # 直列にするのは platform-ci で同じ runner image でも成功してきた実行条件に戻すためで、競合そのものは
+      # 自己テスト側に残る（並列グループのほかの自己テストにも `| head`・`| grep -q` の形はあり、これまで失敗は
+      # 見ていない）。microvm-test-initrd-build は失敗していないが、同じ読み方のため予防で同じ扱いにする。
+      # 自己テストの照合・期待値は変えない（読み方の修正はこの変更の範囲外）
+      - name: ゲスト initrd 梱包スクリプトの自己テスト（#1878・MAC-1。x86_64 の ubuntu。platform-ci から移した分）
+        timeout-minutes: 5
+        run: make guest-initrd-build-selftest
+      - name: microVM 最小 initrd 生成スクリプトの自己テスト（#3770・MVM-1。x86_64 の ubuntu。platform-ci から移した分）
+        timeout-minutes: 5
+        run: make microvm-test-initrd-build-selftest
       - name: ベンチ比較の配線確認（プレースホルダ・性能回帰は未検出）
         run: make bench-check
       # 計測とログ出力のみ。baseline.json 未登録のため基準値比較はせず、Δp50 の 15% 回帰判定は
@@ -3531,6 +3689,13 @@ jobs:
           for pkg in fandhe-container-core fandhe-container-supervisor fandhe-container-cli; do
             cargo clippy -p "$pkg" --lib --bins --target aarch64-unknown-linux-musl -- -D warnings
           done
+      # 試験用 feature 無効の -p 単独 lib/bin の clippy（#2640・REPAIR-12）の x86_64 Linux（ホスト）の分。
+      # platform-ci (ubuntu-latest) から移した（PR のクリティカルパスの短縮）。同じ x86_64 の ubuntu ランナーで
+      # 同じ make ターゲットを --target なしで実行する型検査（リンク・テスト実行はしない）で、検査の範囲は変わらない。
+      # arm64 の Linux の分は main への push と workflow_dispatch の platform-ci の arm64 の leg が実行する
+      - name: 試験用 feature 無効の -p 単独 clippy（x86_64-unknown-linux-gnu・ホスト・#2640）
+        timeout-minutes: 10
+        run: make check-standalone-clippy
       - name: cargo check（aarch64-unknown-linux-gnu・クロス型検査）
         run: cargo check --workspace --all-targets --all-features --target aarch64-unknown-linux-gnu
       - name: cargo clippy（aarch64-unknown-linux-gnu）
@@ -3581,12 +3746,15 @@ jobs:
   # --------------------------------------------------
   # lint-docs・rust-ci・platform-ci・bench-regression・cross-target-check の結果を
   # 集約し、いずれかが失敗・キャンセルされれば本ジョブも failure にする fail-closed ゲート。
-  # rust-ci（ubuntu 1 要素）・platform-ci（pull_request は ubuntu 1 要素、push（main）・
-  # workflow_dispatch は 3 OS）は matrix ジョブのため、needs 上では OS ごとの結果ではなく
+  # rust-ci（pull_request は ubuntu 1 要素、push（main）・workflow_dispatch は arm64 の Linux を足した 2 要素）・
+  # platform-ci（pull_request は x86_64 の ubuntu を 4 部分に分けた 4 要素、push（main）はそれに macOS・Windows・
+  # arm64 の Linux を足した 7 要素、workflow_dispatch は 3 OS と arm64 の Linux の 4 要素）は
+  # matrix ジョブのため、needs 上では OS ごとの結果ではなく
   # 1 つの result に集約される（いずれかの OS が失敗・キャンセルされれば全体が failure /
   # cancelled になる。fail-fast: false でも集約結果には影響しない）。したがって本ジョブは
-  # pull_request では ubuntu の結果だけを、push（main）・workflow_dispatch では 3 OS すべての
-  # 結果を見る（判定ロジックはイベントで分けない）。
+  # pull_request では ubuntu の 4 部分の結果だけを、push（main）・workflow_dispatch では 3 OS と arm64 の Linux の
+  # すべての結果を見る（判定ロジックはイベントで分けない）。x86_64 の ubuntu の部分の leg を ruleset に登録する
+  # までは、本ジョブがそれらを集約する唯一の必須のゲートになる（ci.md「x86_64 の ubuntu の leg の分割」）。
   #
   # ruleset（branch protection）の必須チェックには本ジョブに加え、本 workflow が
   # 生成する check-run 全件を個別に登録する（冒頭コメント参照。implement-issue-tree
@@ -3597,8 +3765,9 @@ jobs:
   # 残ると新たな check-run が報告されず全 PR がマージ不能になる）。ruleset の
   # 変更はリポジトリ設定の変更のためオーナー承認を経る。
   # 本 workflow の check-run の内訳は pull_request で 1 + lint-docs 5 + rust-ci (ubuntu-latest) 5 +
-  # platform-ci (ubuntu-latest) 1 + bench-regression 1 + cross-target-check 1 = 14、push（main）・
-  # workflow_dispatch では platform-ci が 3 件になり 16（冒頭コメントと一致させる）。
+  # platform-ci (ubuntu-latest[, <部分名>]) 4 + bench-regression 1 + cross-target-check 1 = 17、push（main）では
+  # platform-ci が 7 件（x86_64 の ubuntu の 4 部分と macOS・Windows・arm64 の Linux）、rust-ci が arm64 の Linux の
+  # 5 件を足して 25、workflow_dispatch では platform-ci が 4 件（3 OS と arm64 の Linux）で 22（冒頭コメントと一致させる）。
   # 2 段階目の再構成（pull_request で macOS・Windows のネイティブランナーを使わない。オーナー承認）で、
   # ruleset から platform-ci (macos-latest)・platform-ci (windows-latest)・aarch64-linux-check を外し、
   # cross-target-check を足す（差し替えは main セッションが行う）。
@@ -3606,7 +3775,7 @@ jobs:
   # rust-ci (macos-latest|windows-latest) / * 10 件・rust-ci-default-features (<os>) 3 件・
   # integration-test (<os>) 3 件を platform-ci (<os>) 3 件へ差し替えた（ruleset の差し替えは
   # main セッションが行う）。ruleset の必須チェック全体は、PR の 14 件に ai-review.yml の codex 3 件と
-  # 外部 App の Cursor Bugbot 1 件（本 workflow の外）を足した 18 件（冒頭コメント参照）。
+  # 外部 App の Cursor Bugbot 1 件（本 workflow の外）を足した 21 件（分割で増えた 3 件の登録前は 18 件。冒頭コメント参照）。
   # platform-ci は if: を持たない（常に実行される）ため、allow_skipped には入れない。
   ci-complete:
     needs:

@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_plugin::{
     ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, JsonLinesPeerAuthObserver,
-    MAX_PAYLOAD_LEN, MessageId, PLUGIN_SOCKET_ENV, PluginErrorCode, RpcTimeout, UdsListener,
-    UdsStream, decode_message, encode_message,
+    MAX_PAYLOAD_LEN, MessageId, PLUGIN_SOCKET_ENV, PROTOCOL_VERSION, PluginErrorCode, RpcTimeout,
+    UdsListener, UdsStream, decode_message, encode_message,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-windows");
@@ -230,7 +230,7 @@ fn crc32c(bytes: &[u8]) -> u32 {
 
 fn raw_header(payload_len: u32) -> [u8; FRAME_HEADER_LEN] {
     let l = payload_len.to_le_bytes();
-    let p = [1u8, l[0], l[1], l[2], l[3]];
+    let p = [PROTOCOL_VERSION, l[0], l[1], l[2], l[3]];
     let c = crc32c(&p).to_le_bytes();
     [p[0], p[1], p[2], p[3], p[4], c[0], c[1], c[2], c[3]]
 }

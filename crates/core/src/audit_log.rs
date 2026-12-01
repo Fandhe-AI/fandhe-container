@@ -111,7 +111,7 @@
 //!   要るのは、複数スレッドの文脈から中継経由で段つきの層を記録する経路を足すとき（healthcheck は
 //!   単一スレッドの helper が `FileAuditSink` を直接使うため該当しない。#2441）。そのときは段だけでなく Entrypoint・ExecTarget などの層ごと運べるようにする
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod control_relay;
 mod coverage;
 mod file_sink;
@@ -119,7 +119,7 @@ mod file_writer;
 mod kernel_audit;
 mod landlock;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use control_relay::ControlAuditRelay;
 pub use coverage::{
     AUDIT_COVERAGE_RECORD_FAILED_LINE, AUDIT_COVERAGE_STRICT_REFUSAL, AuditCoverage,
@@ -730,7 +730,7 @@ pub enum PodNamespaceJoinOutcome {
 }
 
 impl PodNamespaceJoinOutcome {
-    /// 中継の閉じた表（添字がワイヤー上の値。増やすときは末尾に足す。中継は Linux 限定）。
+    /// 中継の閉じた表（添字がワイヤー上の値。増やすときは末尾に足す。中継はこの種類を Linux だけで運ぶ）。
     #[cfg(target_os = "linux")]
     pub(crate) const ALL: [Self; 16] = [
         Self::AcceptedUserIpc,
@@ -809,7 +809,7 @@ pub enum NetnsJoinOutcome {
 }
 
 impl NetnsJoinOutcome {
-    /// 中継の閉じた表（添字がワイヤー上の値。増やすときは末尾に足す。中継は Linux 限定）。
+    /// 中継の閉じた表（添字がワイヤー上の値。増やすときは末尾に足す。中継はこの種類を Linux だけで運ぶ）。
     #[cfg(target_os = "linux")]
     pub(crate) const ALL: [Self; 8] = [
         Self::Accepted,

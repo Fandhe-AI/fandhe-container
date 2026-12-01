@@ -65,6 +65,7 @@ impl PluginTrustErrorKind {
             PluginTrustErrorKind::NotDirectory => "not_directory",
             PluginTrustErrorKind::InvalidPath => "invalid_path",
             PluginTrustErrorKind::Io => "io",
+            PluginTrustErrorKind::NotFound => "not_found",
             PluginTrustErrorKind::SymlinkLoop => "symlink_loop",
             PluginTrustErrorKind::Unsupported => "unsupported",
             PluginTrustErrorKind::HashMismatch => "hash_mismatch",
@@ -89,6 +90,7 @@ impl PluginTrustErrorKind {
             }
             PluginTrustErrorKind::InvalidPath => "plugin path is invalid",
             PluginTrustErrorKind::Io => "failed to open or stat the plugin path",
+            PluginTrustErrorKind::NotFound => "plugin path does not exist",
             PluginTrustErrorKind::SymlinkLoop => "plugin symlink loops or the chain is too long",
             PluginTrustErrorKind::Unsupported => {
                 "plugin trust verification is not supported on this platform"
@@ -116,6 +118,7 @@ impl PluginTrustErrorKind {
             | PluginTrustErrorKind::TooLarge
             | PluginTrustErrorKind::InvalidPath => ErrorCode::InvalidArgument,
             PluginTrustErrorKind::Io => ErrorCode::Internal,
+            PluginTrustErrorKind::NotFound => ErrorCode::NotFound,
             PluginTrustErrorKind::Unsupported
             | PluginTrustErrorKind::VerificationMethodNotImplemented => ErrorCode::Unimplemented,
         }
@@ -245,7 +248,7 @@ mod tests {
     use crate::traits::TraitError;
     use std::path::Path;
 
-    const ALL: [PluginTrustErrorKind; 12] = [
+    const ALL: [PluginTrustErrorKind; 13] = [
         PluginTrustErrorKind::UntrustedOwner,
         PluginTrustErrorKind::GroupOrOtherWritable,
         PluginTrustErrorKind::ExtendedAcl,
@@ -253,6 +256,7 @@ mod tests {
         PluginTrustErrorKind::NotDirectory,
         PluginTrustErrorKind::InvalidPath,
         PluginTrustErrorKind::Io,
+        PluginTrustErrorKind::NotFound,
         PluginTrustErrorKind::SymlinkLoop,
         PluginTrustErrorKind::Unsupported,
         PluginTrustErrorKind::HashMismatch,
@@ -277,7 +281,7 @@ mod tests {
             );
             assert!(seen.insert(r), "duplicate reason {r}");
         }
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 13);
     }
 
     /// 受入基準 B: message は英語 ASCII で、パスを含まない。代表 3 種は具体値で照合する。

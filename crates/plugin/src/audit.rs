@@ -114,11 +114,12 @@ pub struct PeerAuthRejection<'a> {
     pub expected_pid: Option<u32>,
     /// 観測した peer pid（pid 系の理由で取得できた場合のみ）。
     pub peer_pid: Option<u32>,
-    /// この受け付けでの連続拒否回数（REPAIR-4）。`grpc::UdsIncoming` の accept のみ `Some`
-    /// （peer 拒否のバックオフの状態。PLUG-12・REPAIR-5）。他の経路は `None`。
+    /// この受け付けでの連続拒否回数（REPAIR-4）。`grpc::UdsIncoming` と
+    /// `UdsListener::accept_with_backoff` の accept のみ `Some`（peer 拒否のバックオフの状態。
+    /// `crate::peer_backoff`。PLUG-12・REPAIR-5・#4684）。他の経路は `None`。
     pub consecutive_rejections: Option<u32>,
     /// この拒否の後に受け付けへ入れる待ちのミリ秒（0 は待ちなし）。`consecutive_rejections` と同じく
-    /// `grpc::UdsIncoming` のみ `Some`。
+    /// `grpc::UdsIncoming` と `UdsListener::accept_with_backoff` のみ `Some`。
     pub backoff_ms: Option<u64>,
     /// 対象 socket のパス。
     pub socket_path: &'a Path,

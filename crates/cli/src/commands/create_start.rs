@@ -330,8 +330,8 @@ pub(super) const OP_LOG_ENV: &str = "FANDHE_CONTAINER_OP_LOG";
 ///
 /// [`export_ops`] から [`open_op_log`] だけが呼ばれる。open フラグの値はアーキテクチャごとに異なるため、
 /// 値は core の `open_flags::NofollowOpenFlags` から得る（SSOT は core の `sys`）。対応外アーキテクチャでは
-/// `NofollowOpenFlags::current()` が `None` を返し、`open_op_log` は何も開かず `None` を返す。非 Linux は
-/// 外側の `open_op_log` が常に `None` を返す（いずれも計測を出力しない fail-closed）。
+/// `NofollowOpenFlags::current()` が `None` を返し、`open_op_log` は何も開かず `None` を返す（計測を出力しない
+/// fail-closed）。macOS・Windows は同じ契約の `op_log_macos`・`op_log_windows` が担う（#4996）。
 ///
 /// 前提（SEC-1）: 本バイナリを setuid / setgid・file capability つきで導入しない。出力先は環境変数で
 /// 指定でき、検査は「実効 UID から見て差し替えられない経路か」だけを見るため、呼び出し元より高い権限で
@@ -619,18 +619,25 @@ mod op_log_file {
     const OP_LOG_OPEN_ATTEMPTS: u32 = 4;
 }
 
-/// 対応外の環境（macOS・Windows）は計測のファイル出力を拒否する
-/// （fail-closed。SEC-1・REPAIR-4）。macOS・Windows は実効 UID の取得と symlink / junction / reparse point の
-/// 安全な検査が未実装のため。x86_64 / aarch64 以外の Linux は core の `NofollowOpenFlags::current()` が
-/// `None` を返すことで `op_log_file` 内部で拒否される。
-/// 将来は各 OS の安全な open 実装を `sys` モジュールに追加して対応する。
-#[cfg(not(target_os = "linux"))]
+// macOS・Windows の安全な open（#4996）。OS の呼び出しは各 `crate::sys` のラッパーが持つ。
+#[cfg(target_os = "macos")]
+mod op_log_macos;
+#[cfg(windows)]
+mod op_log_windows;
+
+/// Linux・macOS・Windows 以外は計測のファイル出力を拒否する（fail-closed。SEC-1・REPAIR-4）。
+/// x86_64 / aarch64 以外の Linux は core の `NofollowOpenFlags::current()` が内部で拒否する。
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn open_op_log(_path: &std::ffi::OsStr) -> Option<std::fs::File> {
     None
 }
 
 #[cfg(target_os = "linux")]
 use op_log_file::open_op_log;
+#[cfg(target_os = "macos")]
+use op_log_macos::open_op_log;
+#[cfg(windows)]
+use op_log_windows::open_op_log;
 
 /// 1 回の計測出力（全 `op_stats` 行 + メタ行）の上限バイト数（REPAIR-4・REPAIR-5）。
 ///
@@ -694,10 +701,15 @@ fn write_ops_once(recorder: &OpRecorder, w: &mut dyn std::io::Write) -> std::io:
 /// open は O_NONBLOCK で行い、通常ファイル以外は拒否して書き込まない（REPAIR-5: 読み手のいない
 /// FIFO 等で CLI が無期限にブロックしない）。書き込みは [`write_ops_once`] による 1 回の write で、
 /// 同じファイルへ並行に追記する他の CLI プロセスと JSON 行が混ざらない（REPAIR-4）。
+///
+/// 記録が 0 件の記録器は書かない（メタ行だけの組を増やさない。#4996）。
 pub(super) fn export_ops(recorder: &OpRecorder, path: Option<&std::ffi::OsStr>) {
     let Some(path) = path.filter(|p| !p.is_empty()) else {
         return;
     };
+    if recorder.snapshot().is_empty() {
+        return;
+    }
     let Some(mut f) = open_op_log(path) else {
         return;
     };
@@ -1182,14 +1194,15 @@ mod tests {
         assert_eq!(req.bundle(), bundle.as_path());
     }
 
-    /// REPAIR-4: 計測は指定ファイルへ JSON Lines で追記され、未指定なら何も書かない。
-    /// Linux 以外は計測のファイル出力を拒否するため対象外（SEC-1）。
-    #[cfg(all(
-        target_os = "linux",
+    /// REPAIR-4・CLI-1: 計測は指定ファイルへ JSON Lines で追記され、未指定なら何も書かない（3 OS。#4996）。
+    #[cfg(any(
         all(
+            target_os = "linux",
             target_pointer_width = "64",
             any(target_arch = "x86_64", target_arch = "aarch64")
-        )
+        ),
+        target_os = "macos",
+        windows
     ))]
     #[test]
     fn repair4_export_ops_appends_json_lines() {
@@ -1212,6 +1225,16 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"op_stats\""));
         assert!(lines[1].contains("\"op_stats_meta\""));
+    }
+
+    /// REPAIR-4: 記録が 0 件の記録器は、出力先を指定してもファイルを作らない（メタ行だけの組を増やさない。#4996）。
+    #[test]
+    fn repair4_export_ops_skips_empty_recorder() {
+        let rec = OpRecorder::new();
+        let path = std::env::temp_dir().join(format!("fc-cli-oplog-empty-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        export_ops(&rec, Some(path.as_os_str()));
+        assert!(!path.exists());
     }
 
     /// write の呼び出しごとの引数長を記録し、台本どおりの結果を返す出力先（台本が尽きたら全量を受理）。
@@ -1737,12 +1760,14 @@ mod tests {
     }
 
     /// SEC-1: 対応外の OS・アーキテクチャは計測のファイル出力を拒否し、ファイルを作らない（fail-closed）。
-    #[cfg(not(all(
-        target_os = "linux",
+    #[cfg(not(any(
         all(
+            target_os = "linux",
             target_pointer_width = "64",
             any(target_arch = "x86_64", target_arch = "aarch64")
-        )
+        ),
+        target_os = "macos",
+        windows
     )))]
     #[test]
     fn sec1_open_op_log_refused_on_unsupported_target() {

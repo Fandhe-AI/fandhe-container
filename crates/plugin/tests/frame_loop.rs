@@ -1,5 +1,6 @@
 //! 共通の受信ループ `frame_loop` の結合試験（PLUG-1・PLUG-12・REPAIR-5・REPAIR-12。#3774）。
 //! 試験本体が core 役（`UdsListener::bind`・accept）、別スレッドが plugin 役（connect → `serve_until`）を担う。
+//! 型つきの本体の [`serve_typed_until`] も同じ形で照合する（#4691）。
 //! 子プロセスは使わない。待ちはすべて有限の期限つきで、超えたら失敗にする。
 #![cfg(unix)]
 
@@ -14,10 +15,13 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use fandhe_container_plugin::frame_loop::{IDLE_POLL, LoopExit, serve_until};
+use fandhe_container_plugin::frame_loop::{
+    IDLE_POLL, LoopExit, TypedRequestHandler, serve_typed_until, serve_until,
+};
 use fandhe_container_plugin::{
     ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, JsonLinesPeerAuthObserver, MessageId,
-    PluginError, PluginErrorCode, UdsListener, UdsStream, decode_message, encode_message,
+    PluginError, PluginErrorCode, RuntimeRequest, RuntimeResponse, UdsListener, UdsStream,
+    decode_message, encode_message,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -185,5 +189,72 @@ fn plug1_frame_loop_corrupted_header_checksum_ends_with_error() {
     assert_eq!(err.code(), PluginErrorCode::DataLoss);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     drop(s);
+    h.join().unwrap();
+}
+
+/// 型つきの本体で Ping だけに Pong を返す plugin 役（#4691）。
+struct TypedPing;
+
+impl TypedRequestHandler for TypedPing {
+    type Request = RuntimeRequest;
+    type Response = RuntimeResponse;
+
+    fn handle(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, PluginError> {
+        match request {
+            RuntimeRequest::Ping => Ok(RuntimeResponse::Pong),
+            _ => Err(PluginError::new(
+                PluginErrorCode::Unimplemented,
+                "operation is not implemented",
+            )),
+        }
+    }
+}
+
+#[test]
+fn plug1_plug2_4691_typed_loop_round_trips_then_disconnects_on_legacy_body() {
+    let dir = TempDir::new();
+    let l = UdsListener::bind(&dir.0.join("s.sock")).unwrap();
+    let path = l.path().to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
+    let h = std::thread::spawn(move || {
+        let mut c = UdsStream::connect(&path, WAIT, &mut JsonLinesPeerAuthObserver::new()).unwrap();
+        let _ = accepted_rx.recv_timeout(WAIT);
+        let _ = tx.send(serve_typed_until(
+            &mut c,
+            &mut TypedPing,
+            &AtomicBool::new(false),
+        ));
+    });
+    let mut s = l
+        .accept(WAIT, &mut JsonLinesPeerAuthObserver::new())
+        .unwrap();
+    accepted_tx.send(()).unwrap();
+
+    let ping = encode_message(&ControlMessage::Request {
+        id: MessageId::new(1),
+        body: RuntimeRequest::Ping,
+    })
+    .unwrap();
+    send(&mut s, &ping);
+    let mut head = [0u8; FRAME_HEADER_LEN];
+    s.read_exact(&mut head).unwrap();
+    let header = FrameHeader::from_bytes(head).unwrap();
+    let mut body = vec![0u8; header.body_len()];
+    s.read_exact(&mut body).unwrap();
+    let reply: ControlMessage<RuntimeResponse> =
+        decode_message(&Frame::decode_body(header, &body).unwrap()).unwrap();
+    assert_eq!(
+        reply,
+        ControlMessage::Response {
+            id: MessageId::new(1),
+            body: RuntimeResponse::Pong,
+        }
+    );
+
+    // 旧い文字列配列の本体は応答せず切断する（fail-closed）。
+    send(&mut s, &req(2, &["ping"]));
+    let out = rx.recv_timeout(WAIT + IDLE_POLL).expect("loop must end");
+    assert_eq!(out.unwrap_err().code(), PluginErrorCode::InvalidArgument);
     h.join().unwrap();
 }

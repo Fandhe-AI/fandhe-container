@@ -28,6 +28,9 @@
 //!
 //! # 未実装範囲（REPAIR-3）
 //! 本体型 `Vec<String>`（先頭要素が操作名）は spec 未規定の暫定契約で、型つき本体への置換は #1869 の設計（承認と実装 issue の起票は #2232）で確定する。
+//! 型つきの本体（W1 の `RuntimeRequest` / `RuntimeResponse`）は [`TypedRequestHandler`]・[`handle_typed_frame`]・
+//! [`serve_typed_until`] で扱う（#4691。plugin-macos の切り替えは同 issue の後続。plugin-windows・plugin-microvm は
+//! 文字列配列のまま）。
 //! [`UnimplementedHandler`] は未結線時・テスト用の全操作 `UNIMPLEMENTED` ハンドラで、実運用の要求は
 //! 各 plugin の adapter が処理する。
 //!
@@ -59,6 +62,9 @@
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::{
     ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, MessageId, PluginError, PluginErrorCode,
@@ -163,7 +169,27 @@ fn handle_frame_with<H: RequestHandler>(
     handler: &mut H,
     stop: Option<&AtomicBool>,
 ) -> Result<Frame, PluginError> {
-    let msg = decode_message::<Vec<String>>(frame)?;
+    reply_with(frame, |body: Vec<String>| {
+        if body.is_empty() || body.len() > REQUEST_BODY_MAX_ITEMS {
+            Err(PluginError::new(
+                PluginErrorCode::InvalidArgument,
+                "request body must have 1 to 64 items",
+            ))
+        } else if let Some(stop) = stop {
+            handler.handle_with_stop(&body, stop)
+        } else {
+            handler.handle(&body)
+        }
+    })
+}
+
+/// 要求の本体を `T` で復号し、`f` の結果を同じ `MessageId` の `Response` / `Error` に符号化する
+/// （文字列配列の本体と型つきの本体で共有する。#4691）。
+fn reply_with<T: DeserializeOwned, R: Serialize>(
+    frame: &Frame,
+    f: impl FnOnce(T) -> Result<R, PluginError>,
+) -> Result<Frame, PluginError> {
+    let msg = decode_message::<T>(frame)?;
     let (id, body) = match msg {
         ControlMessage::Request { id, body } => (id, body),
         // plugin は要求の受け手であり、Response / Error が届くのはプロトコル違反。
@@ -183,17 +209,7 @@ fn handle_frame_with<H: RequestHandler>(
             ));
         }
     };
-    let result = if body.is_empty() || body.len() > REQUEST_BODY_MAX_ITEMS {
-        Err(PluginError::new(
-            PluginErrorCode::InvalidArgument,
-            "request body must have 1 to 64 items",
-        ))
-    } else if let Some(stop) = stop {
-        handler.handle_with_stop(&body, stop)
-    } else {
-        handler.handle(&body)
-    };
-    let reply = match result {
+    let reply = match f(body) {
         Ok(out) => encode_message(&ControlMessage::Response { id, body: out }),
         Err(e) => error_frame(id, e),
     };
@@ -205,6 +221,31 @@ fn handle_frame_with<H: RequestHandler>(
             PluginError::new(PluginErrorCode::Internal, MSG_ENCODE_FAILED),
         ),
     }
+}
+
+/// 型つきの本体（W1 の `RuntimeRequest` / `RuntimeResponse` 等）を扱う要求ハンドラの境界（#4691・PLUG-1・PLUG-2）。
+///
+/// 本体の検証（件数・長さの上限・未知の欄の拒否）は `Request` の復号が担う。`Err` は同じ `MessageId` の
+/// `Error` 応答になる。メッセージに入力値を含めないこと（外部入力の反射防止）。
+pub trait TypedRequestHandler {
+    /// 要求の本体の型。
+    type Request: DeserializeOwned;
+    /// 応答の本体の型。
+    type Response: Serialize;
+
+    /// 1 要求を処理して応答の本体を返す。
+    fn handle(&mut self, request: Self::Request) -> Result<Self::Response, PluginError>;
+}
+
+/// [`handle_frame`] の型つき版（I/O なしの純粋関数。#4691）。
+///
+/// 本体が `H::Request` として復号できない要求（未知の操作・未知の欄・上限超え）は、エンベロープの
+/// 復号失敗と同じく `Err`（応答せず切断）にする。境界の契約が合わない相手と往復を続けない（fail-closed）。
+pub fn handle_typed_frame<H: TypedRequestHandler>(
+    frame: &Frame,
+    handler: &mut H,
+) -> Result<Frame, PluginError> {
+    reply_with(frame, |body| handler.handle(body))
 }
 
 /// [`recv_frame_until`] の結果。
@@ -456,6 +497,31 @@ pub fn serve_until_with<H: RequestHandler>(
     stop: &AtomicBool,
     policy: ShutdownPolicy,
 ) -> Result<LoopExit, PluginError> {
+    serve_frames(stream, stop, policy, |frame, stop| {
+        handle_frame_with(frame, handler, Some(stop))
+    })
+}
+
+/// [`serve_until`] の型つき版（#4691。[`ShutdownPolicy::CompleteFrame`] 固定）。
+///
+/// 受信・停止・切断の扱いは [`serve_until`] と同じで、本体だけを [`handle_typed_frame`] で処理する。
+pub fn serve_typed_until<H: TypedRequestHandler>(
+    stream: &mut UdsStream,
+    handler: &mut H,
+    stop: &AtomicBool,
+) -> Result<LoopExit, PluginError> {
+    serve_frames(stream, stop, ShutdownPolicy::CompleteFrame, |frame, _| {
+        handle_typed_frame(frame, handler)
+    })
+}
+
+/// 受信 → `reply` → 送信の繰り返し（[`serve_until_with`] と [`serve_typed_until`] の共通部）。
+fn serve_frames(
+    stream: &mut UdsStream,
+    stop: &AtomicBool,
+    policy: ShutdownPolicy,
+    mut reply: impl FnMut(&Frame, &AtomicBool) -> Result<Frame, PluginError>,
+) -> Result<LoopExit, PluginError> {
     stream.set_io_timeout(IDLE_POLL)?;
     let discard = policy == ShutdownPolicy::DiscardInProgress;
     loop {
@@ -482,7 +548,7 @@ pub fn serve_until_with<H: RequestHandler>(
                 Err(e) => return Err(e),
             },
         };
-        let reply = handle_frame_with(&frame, handler, Some(stop))?;
+        let reply = reply(&frame, stop)?;
         if discard {
             if let Send::Shutdown = send_frame_until(stream, &reply, FRAME_DEADLINE, stop)? {
                 return Ok(LoopExit::ShutdownRequested);
@@ -1086,5 +1152,85 @@ mod tests {
         let reply = handle_frame_with(&req(2, &["op"]), &mut o, Some(&stop)).expect("reply");
         assert_eq!(o.0, Some(true));
         assert!(matches!(decoded(&reply), ControlMessage::Response { .. }));
+    }
+
+    /// 型つきの本体の試験用ハンドラ。Ping に Pong、それ以外に `Unimplemented` を返し、呼ばれた回数を数える。
+    struct TypedProbe(usize);
+
+    impl TypedRequestHandler for TypedProbe {
+        type Request = crate::RuntimeRequest;
+        type Response = crate::RuntimeResponse;
+
+        fn handle(&mut self, request: Self::Request) -> Result<Self::Response, PluginError> {
+            self.0 += 1;
+            match request {
+                crate::RuntimeRequest::Ping => Ok(crate::RuntimeResponse::Pong),
+                _ => Err(PluginError::new(
+                    PluginErrorCode::Unimplemented,
+                    "operation is not implemented",
+                )),
+            }
+        }
+    }
+
+    fn typed_req(id: u64, body: crate::RuntimeRequest) -> Frame {
+        encode_message(&ControlMessage::Request {
+            id: MessageId::new(id),
+            body,
+        })
+        .expect("encode")
+    }
+
+    fn typed_decoded(f: &Frame) -> ControlMessage<crate::RuntimeResponse> {
+        decode_message(f).expect("decode")
+    }
+
+    #[test]
+    fn plug1_plug2_4691_typed_request_gets_typed_response_with_same_id() {
+        let mut h = TypedProbe(0);
+        let reply =
+            handle_typed_frame(&typed_req(7, crate::RuntimeRequest::Ping), &mut h).expect("reply");
+        assert_eq!(
+            typed_decoded(&reply),
+            ControlMessage::Response {
+                id: MessageId::new(7),
+                body: crate::RuntimeResponse::Pong,
+            }
+        );
+        assert_eq!(h.0, 1);
+    }
+
+    #[test]
+    fn plug1_repair3_4691_typed_handler_error_becomes_error_reply() {
+        let state = crate::RuntimeRequest::State(crate::IdBody {
+            id: crate::RuntimeId::new("c1").expect("id"),
+        });
+        let mut h = TypedProbe(0);
+        match typed_decoded(&handle_typed_frame(&typed_req(8, state), &mut h).expect("reply")) {
+            ControlMessage::Error { id, error } => {
+                assert_eq!(id.get(), 8);
+                assert_eq!(error.code(), PluginErrorCode::Unimplemented);
+                assert_eq!(error.message(), "operation is not implemented");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plug1_plug2_4691_typed_loop_disconnects_on_body_or_kind_mismatch() {
+        let mut h = TypedProbe(0);
+        // 旧い文字列配列の本体は型つきの本体として復号できない。応答せず切断する。
+        let err = handle_typed_frame(&req(1, &["ping"]), &mut h).unwrap_err();
+        assert_eq!(err.code(), PluginErrorCode::InvalidArgument);
+        // 本体は要求として復号できる形にし、種別の違反だけを見る。
+        let response = encode_message(&ControlMessage::Response {
+            id: MessageId::new(2),
+            body: crate::RuntimeRequest::Ping,
+        })
+        .expect("encode");
+        let err = handle_typed_frame(&response, &mut h).unwrap_err();
+        assert_eq!(err.code(), PluginErrorCode::InvalidArgument);
+        assert_eq!(err.message(), "unexpected message kind for plugin");
+        assert_eq!(h.0, 0);
     }
 }

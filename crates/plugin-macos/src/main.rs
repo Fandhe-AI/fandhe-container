@@ -3,7 +3,7 @@
 //! 呼び出し元: core 側 plugin proxy（#1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕）の `PluginLaunchSpec` / `ResidentPlugin` が検証済み fd を持つ起動対象（`PluginLaunchTarget`。#1856）経由で spawn し、
 //! `env_clear()` 後に `PLUGIN_SOCKET_ENV` のみ渡す（stdin / stdout は null、stderr は専用ソケット）。
 //! 役割は起動引数の解析と socket パス解決を `startup::run` へ委ね、core が bind 済みの UDS へ
-//! `UdsStream::connect`（peer credential 検証つき。PLUG-12）で接続し、`frame_loop::serve_until` で要求を
+//! `UdsStream::connect`（peer credential 検証つき。PLUG-12）で接続し、`frame_loop::serve_typed_until` で要求を
 //! 順次処理して結果を終了コードへ写すこと。
 //!
 //! 接続経路は peer 認証つき `UdsStream::connect` のみ（TASK-115.4・#388）。別 UID の listener には
@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use fandhe_container_plugin::{JsonLinesPeerAuthObserver, PluginError, PluginErrorCode, UdsStream};
 use fandhe_container_plugin_macos::adapter::{MacosRuntimeAdapter, PlatformBackend};
-use fandhe_container_plugin_macos::frame_loop::{LoopExit, serve_until};
+use fandhe_container_plugin_macos::frame_loop::{LoopExit, serve_typed_until};
 use fandhe_container_plugin_macos::startup::{self, RunOutcome};
 use fandhe_container_plugin_macos::sys::install_sigterm_flag;
 
@@ -92,7 +92,7 @@ fn main() -> ExitCode {
     };
     let mut adapter = MacosRuntimeAdapter::new(PlatformBackend::default())
         .with_op_sink(|ev| eprintln!("{}", ev.to_json_line()));
-    let outcome = serve_until(&mut stream, &mut adapter, stop);
+    let outcome = serve_typed_until(&mut stream, &mut adapter, stop);
     if matches!(outcome, Ok(LoopExit::ShutdownRequested)) {
         eprintln!("{{\"event\":\"plugin.shutdown\",\"reason\":\"signal\"}}");
     }

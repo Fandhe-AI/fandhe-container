@@ -5,7 +5,7 @@
 //!
 //! # 呼び出し文脈
 //! `main.rs` が接続前に [`install_sigterm_flag`] を 1 回呼び、得たフラグを
-//! `frame_loop::serve_until` へ渡す。SIGTERM は core 以外（運用者・OS・launchd 等）から届く経路で、
+//! `frame_loop::serve_typed_until` へ渡す。SIGTERM は core 以外（運用者・OS・launchd 等）から届く経路で、
 //! フラグが立つとフレームループが次の受信境界で抜け、`stop_all` で起動中の VM を停止してから終了する。
 //! core 自身の終了要求は SIGTERM を使わず接続切断（EOF）で伝わる（`ResidentPlugin::shutdown`）。
 //!

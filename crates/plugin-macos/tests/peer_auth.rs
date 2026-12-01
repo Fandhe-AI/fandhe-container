@@ -9,6 +9,8 @@
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
+#[path = "support/typed.rs"]
+mod typed;
 
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
@@ -17,8 +19,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fandhe_container_plugin::{
-    ControlMessage, JsonLinesPeerAuthObserver, MessageId, PLUGIN_SOCKET_ENV, PluginErrorCode,
-    RpcTimeout, UdsListener, decode_message, encode_message,
+    JsonLinesPeerAuthObserver, PLUGIN_SOCKET_ENV, RpcTimeout, RuntimeResponse, UdsListener,
+    decode_message,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-macos");
@@ -100,22 +102,13 @@ fn task115_4_plug12_same_uid_listener_is_accepted_without_rejection() {
         .expect("accept");
     assert_eq!(obs.len(), 0);
 
-    let req = encode_message(&ControlMessage::Request {
-        id: MessageId::new(7),
-        body: vec!["list".to_string()],
-    })
-    .expect("encode");
+    let [_, _, state] = typed::unimplemented_ops("a");
     stream
-        .write_frame(&req, RpcTimeout::default())
+        .write_frame(&typed::request(7, state), RpcTimeout::default())
         .expect("write");
     let r = stream.read_frame(RpcTimeout::default()).expect("read");
-    match decode_message::<Vec<String>>(&r).expect("decode") {
-        ControlMessage::Error { id, error } => {
-            assert_eq!(id.get(), 7);
-            assert_eq!(error.code(), PluginErrorCode::Unimplemented);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
+    let msg = decode_message::<RuntimeResponse>(&r).expect("decode");
+    assert_eq!(typed::expect_err(msg, 7), typed::unimplemented());
     drop(stream);
 
     let (code, err) = wait_exit(child);

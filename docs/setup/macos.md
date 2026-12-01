@@ -13,7 +13,7 @@ macOS 利用者が fandhe-container を使う前に整えておく前提条件�
 | 項目 | 状態 | 備考 |
 | ---- | ---- | ---- |
 | VM の設定・起動・停止、virtiofs のデバイス構成、ゲスト内 mount の指示と報告の検証（`crates/platform-macos`） | 実装済み（実機未確認） | 実行前提は entitlement とコード署名（下記）。実機確認は #1628 |
-| macOS backend plugin（`fandhe-container-plugin-macos`）の UDS 越しの create / start / stop | 実装済み（実機未確認） | create 要求ごとに kernel・initrd のパスを受け取る |
+| macOS backend plugin（`fandhe-container-plugin-macos`）の UDS 越しの create / start / stop | 実装済み（実機未確認） | create は bundle の `config.json` と固定の設置場所の kernel・initrd から組む。bind mount は未対応（#4691） |
 | microVM（Hypervisor.framework。`crates/microvm` の `hvf`・`fandhe-container-plugin-microvm` の start / stop） | 実装済み（実機確認は合成ゲストまで） | 実行前提は `com.apple.security.hypervisor` の署名と Apple Silicon の macOS 15 以降（「microVM（Hypervisor.framework）の entitlement とコード署名」節）。合成ゲストの記録は #3803、実 Linux ゲストは #3988 |
 | ゲストカーネル・initrd のビルドスクリプト | 実装済み（macOS ホストでのビルド・リンクと VM での起動は未確認） | `make guest-kernel-build`・`make guest-initrd-build` |
 | `fandhe-container setup` の手順表示 | 実装済み | 表示のみ。検出も適用もしない |
@@ -123,8 +123,8 @@ macOS で `fandhe-container setup` を実行すると、次の 3 ステップを
 - カーネル: `make guest-kernel-build` で作る。出力は `target/guest-kernel/<guest/kernel/source.lock の版>/arm64/Image`（ほかに `config`・`build-info.txt`）。GPL-2.0 で、ソース提供の材料と取得物の sha256 照合は `guest/kernel/README.md` にある。tarball の署名検証は未確認。ビルド環境のユーザー名・ホスト名は中立の固定値で埋め込まれる（#4590）。それ以前にビルドした Image はログを public の issue へ貼る前に作り直す（詳細は同 README）
 - initrd: `make guest-initrd-build` で作る（`rustup target add aarch64-unknown-linux-musl` が要る）。出力は `target/guest-initrd/aarch64/initrd.cpio.gz` と `build-info.txt`（`GUEST_INITRD_WITH_RUNTIME=1` で共用 VM 向けの cli・supervisor も入る。#2275）
 - どちらの成果物もコミットしない。macOS ホストでのビルド・リンクと VM での起動は未確認である（#1628）
-- 配置は判断待ちである。製品として kernel・initrd を置く既定の場所は無い。plugin-macos は create 要求ごとにパスを受け取るが、CLI から渡す経路は未実装（設計は #1869、承認と実装 issue の起票は #2232）。共用 VM の保持役とゲスト向けバイナリの配置は #1906 の判断待ち
-- 実機前提テストでは環境変数 `FANDHE_CONTAINER_MACOS_VM_KERNEL` などで渡す（`docs/verification/real-machine-tests.md`の「ゲスト資産の用意」を参照）。試験専用で、製品の設定経路ではない
+- 配置: plugin-macos は固定の `/usr/local/libexec/fandhe-container/guest/Image`（カーネル）と `/usr/local/libexec/fandhe-container/guest/initrd.img`（initrd。`make guest-initrd-build` の `initrd.cpio.gz` を置く）を読む。差し替える設定は無い（#4691・[plugin-backend-wiring.md](../design/plugin-backend-wiring.md) 4.3「W7 の決定」）。置くには管理者の権限が要る。CLI から plugin へ往復する配線は #4705 の残り。共用 VM の保持役とゲスト向けバイナリの配置は #1906 の判断待ち
+- platform-macos の実機前提テスト（`vm_boot` など）では環境変数 `FANDHE_CONTAINER_MACOS_VM_KERNEL` などで渡す（plugin-macos E2E は上の固定の設置場所を読む。`docs/verification/real-machine-tests.md`の「ゲスト資産の用意」を参照）。試験専用で、製品の設定経路ではない
 
 ## plugin の配置と信頼性検証
 

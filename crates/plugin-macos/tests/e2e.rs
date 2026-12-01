@@ -13,15 +13,17 @@
 //! - 層 B（`#[ignore]`・macOS のみ）: 実バイナリを spawn し、実 VM を plugin 経由で起動・停止する。
 //!   必要環境と実行コマンドは `AGENTS.md`「実機前提テスト」節。
 //!
-//! 待ちはすべて期限つきで、裸の `join()` は使わない（REPAIR-5）。暫定ワイヤー契約（型つき本体は #1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕 待ち）:
-//! create `["create", id, kernel, initrd|"", cmdline, console_log|"", (tag, host_dir, "ro"|"rw", guest_mount|"")*]` → `["created"]`、
-//! start → `["running"]`、stop → `["stopped"]`、ping → `["pong"]`。
+//! 待ちはすべて期限つきで、裸の `join()` は使わない（REPAIR-5）。本体は型つきの `RuntimeRequest` /
+//! `RuntimeResponse`（#4691・docs/design/plugin-backend-wiring.md 4.3）。create は bundle の `config.json` を
+//! plugin 側で検証し、カーネルと initrd は固定の設置場所（層 A は `with_guest_boot` で一時ディレクトリへ差し替え）。
 #![cfg(unix)]
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
+#[path = "support/typed.rs"]
+mod typed;
 
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -30,13 +32,14 @@ use std::time::Duration;
 
 use fandhe_container_platform_macos::config::VmConfigSpec;
 use fandhe_container_plugin::{
-    ControlMessage, JsonLinesPeerAuthObserver, MessageId, PluginError, PluginErrorCode, RpcTimeout,
-    UdsListener, UdsStream, decode_message, encode_message,
+    ControlMessage, JsonLinesPeerAuthObserver, PluginError, PluginErrorCode, RpcTimeout,
+    RuntimeRequest, RuntimeResponse, RuntimeState, UdsListener, UdsStream, decode_message,
 };
 use fandhe_container_plugin_macos::adapter::{
     BackendError, MacosBackend, MacosRuntimeAdapter, StopAllSummary,
 };
-use fandhe_container_plugin_macos::frame_loop::{LoopExit, serve_until};
+use fandhe_container_plugin_macos::frame_loop::{LoopExit, serve_typed_until};
+use typed::*;
 
 /// core 役が plugin 役の接続を待つ上限。
 const ACCEPT_WAIT: Duration = Duration::from_secs(20);
@@ -84,16 +87,8 @@ impl Drop for TempDir {
     }
 }
 
-fn request(id: u64, body: &[&str]) -> fandhe_container_plugin::Frame {
-    encode_message(&ControlMessage::Request {
-        id: MessageId::new(id),
-        body: body.iter().map(|s| s.to_string()).collect::<Vec<String>>(),
-    })
-    .expect("encode")
-}
-
 /// 要求を 1 件送り、応答 1 件を受ける（期限つき）。
-fn call(stream: &mut UdsStream, id: u64, body: &[&str]) -> ControlMessage<Vec<String>> {
+fn call(stream: &mut UdsStream, id: u64, body: RuntimeRequest) -> ControlMessage<RuntimeResponse> {
     stream
         .write_frame(&request(id, body), RpcTimeout::default())
         .expect("write");
@@ -101,30 +96,8 @@ fn call(stream: &mut UdsStream, id: u64, body: &[&str]) -> ControlMessage<Vec<St
     decode_message(&r).expect("decode")
 }
 
-/// 成功応答の本体を取り出す（`MessageId` の一致も確かめる）。
-fn expect_ok(msg: ControlMessage<Vec<String>>, want_id: u64) -> Vec<String> {
-    match msg {
-        ControlMessage::Response { id, body } => {
-            assert_eq!(id.get(), want_id);
-            body
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-}
-
-/// エラー応答の (code, message) を取り出す（`MessageId` の一致も確かめる）。
-fn expect_err(msg: ControlMessage<Vec<String>>, want_id: u64) -> (PluginErrorCode, String) {
-    match msg {
-        ControlMessage::Error { id, error } => {
-            assert_eq!(id.get(), want_id);
-            (error.code(), error.message().to_string())
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-}
-
-fn one(s: &str) -> Vec<String> {
-    vec![s.to_string()]
+fn not_found() -> (PluginErrorCode, String) {
+    (PluginErrorCode::NotFound, "container not found".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +165,10 @@ impl E2e {
         let dir = TempDir::new();
         let sock = dir.path().join("p.sock");
         let listener = UdsListener::bind(&sock).expect("bind");
+        for name in ["kernel", "initrd"] {
+            std::fs::write(dir.path().join(name), b"k").expect("guest asset");
+        }
+        let guest = dir.path().to_path_buf();
         let record = Arc::new(Mutex::new(Record::default()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (tx, outcome) = channel();
@@ -205,15 +182,17 @@ impl E2e {
                     .expect("plugin role connect");
                 let events: Arc<Mutex<Vec<EventRow>>> = Arc::new(Mutex::new(Vec::new()));
                 let sink = Arc::clone(&events);
-                let mut adapter = MacosRuntimeAdapter::new(backend).with_op_sink(move |ev| {
-                    sink.lock().expect("lock").push((
-                        ev.op,
-                        ev.error_code,
-                        ev.ok_total,
-                        ev.err_total,
-                    ));
-                });
-                let exit = serve_until(&mut stream, &mut adapter, &stop);
+                let mut adapter = MacosRuntimeAdapter::new(backend)
+                    .with_guest_boot(guest.join("kernel"), guest.join("initrd"))
+                    .with_op_sink(move |ev| {
+                        sink.lock().expect("lock").push((
+                            ev.op,
+                            ev.error_code,
+                            ev.ok_total,
+                            ev.err_total,
+                        ));
+                    });
+                let exit = serve_typed_until(&mut stream, &mut adapter, &stop);
                 let summary = adapter.stop_all();
                 let events = events.lock().expect("lock").clone();
                 let _ = tx.send(Outcome {
@@ -234,21 +213,13 @@ impl E2e {
         }
     }
 
-    fn call(&mut self, id: u64, body: &[&str]) -> ControlMessage<Vec<String>> {
+    fn call(&mut self, id: u64, body: RuntimeRequest) -> ControlMessage<RuntimeResponse> {
         call(self.stream.as_mut().expect("stream"), id, body)
     }
 
-    /// 0600 のダミー kernel を置き、そのパスを返す。
-    fn kernel(&self) -> String {
-        let p = self.dir.path().join("kernel");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&p)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, b"k"))
-            .expect("write kernel");
-        self.dir.join_str("kernel")
+    /// ゲスト側が用意する種類だけを持つ bundle。
+    fn plain(&self, name: &str) -> fandhe_container_plugin::RuntimeBundle {
+        bundle(self.dir.path(), name, PLAIN)
     }
 
     /// 接続を閉じて plugin 役の結果を期限つきで受ける。
@@ -266,18 +237,29 @@ impl E2e {
     }
 }
 
-/// PLUG-1・MAC-1: create → start → stop → ping が同一接続で往復し、切断後は回収対象が残らない。
+/// PLUG-1・MAC-1（#4691）: 型つきの create → start → stop → ping が同一接続で往復し、create は bundle と
+/// 固定の設置場所から VM の仕様を組む。切断後は回収対象が残らない。
 #[test]
-fn task115_6_plug1_mac1_create_start_stop_roundtrip_over_uds() {
+fn plug1_mac1_4691_typed_roundtrip_over_uds() {
     let mut h = E2e::start();
-    let k = h.kernel();
+    let b = h.plain("b1");
     assert_eq!(
-        expect_ok(h.call(1, &["create", "c1", &k, "", "console=hvc0", ""]), 1),
-        one("created")
+        expect_ok(h.call(1, create("c1", &b, Some(7))), 1),
+        status("c1", RuntimeState::Created, 7)
     );
-    assert_eq!(expect_ok(h.call(2, &["start", "c1"]), 2), one("running"));
-    assert_eq!(expect_ok(h.call(3, &["stop", "c1"]), 3), one("stopped"));
-    assert_eq!(expect_ok(h.call(4, &["ping"]), 4), one("pong"));
+    assert_eq!(
+        expect_ok(h.call(2, start("c1")), 2),
+        status("c1", RuntimeState::Running, 7)
+    );
+    assert_eq!(
+        expect_ok(h.call(3, stop("c1")), 3),
+        status("c1", RuntimeState::Stopped, 7)
+    );
+    assert_eq!(
+        expect_ok(h.call(4, RuntimeRequest::Ping), 4),
+        RuntimeResponse::Pong
+    );
+    let guest = h.dir.path().to_path_buf();
     let (o, rec) = h.disconnect();
     assert!(matches!(o.exit, Ok(LoopExit::PeerClosed)), "{:?}", o.exit);
     assert_eq!(
@@ -298,7 +280,18 @@ fn task115_6_plug1_mac1_create_start_stop_roundtrip_over_uds() {
     );
     let rec = rec.lock().expect("lock");
     assert_eq!(rec.launched.len(), 1);
-    assert_eq!(rec.launched[0].kernel.as_path(), Path::new(&k));
+    let spec = &rec.launched[0];
+    assert_eq!(spec.kernel.as_path(), guest.join("kernel"));
+    assert_eq!(
+        spec.initrd.as_ref().map(|p| p.as_path().to_path_buf()),
+        Some(guest.join("initrd"))
+    );
+    assert_eq!(
+        spec.effective_cmdline().expect("cmdline").as_str(),
+        "console=hvc0"
+    );
+    // ゲストが用意する種類（proc・tmpfs）はホストから共有しない。
+    assert!(spec.shares.shares().is_empty());
     assert_eq!(rec.stops, 1);
 }
 
@@ -306,9 +299,9 @@ fn task115_6_plug1_mac1_create_start_stop_roundtrip_over_uds() {
 #[test]
 fn task115_6_mac1_disconnect_with_running_vm_is_stopped_by_stop_all() {
     let mut h = E2e::start();
-    let k = h.kernel();
-    expect_ok(h.call(1, &["create", "c1", &k, "", "", ""]), 1);
-    expect_ok(h.call(2, &["start", "c1"]), 2);
+    let b = h.plain("b1");
+    expect_ok(h.call(1, create("c1", &b, None)), 1);
+    expect_ok(h.call(2, start("c1")), 2);
     let (o, rec) = h.disconnect();
     assert!(matches!(o.exit, Ok(LoopExit::PeerClosed)), "{:?}", o.exit);
     assert_eq!(
@@ -325,9 +318,9 @@ fn task115_6_mac1_disconnect_with_running_vm_is_stopped_by_stop_all() {
 #[test]
 fn task115_6_mac1_shutdown_flag_stops_running_vm() {
     let mut h = E2e::start();
-    let k = h.kernel();
-    expect_ok(h.call(1, &["create", "c1", &k, "", "", ""]), 1);
-    expect_ok(h.call(2, &["start", "c1"]), 2);
+    let b = h.plain("b1");
+    expect_ok(h.call(1, create("c1", &b, None)), 1);
+    expect_ok(h.call(2, start("c1")), 2);
     h.stop_flag.store(true, Ordering::SeqCst);
     // 接続は開いたまま（`IDLE_POLL` 1 秒＋余裕の期限内に抜けることを `wait_outcome` が検証する）。
     let (o, rec) = h.wait_outcome();
@@ -346,25 +339,69 @@ fn task115_6_mac1_shutdown_flag_stops_running_vm() {
     assert_eq!(rec.lock().expect("lock").stops, 1);
 }
 
-/// MAC-1: create の virtiofs 共有（タグ・読み取り専用）が VM 起動の仕様としてバックエンドへ届く。
+/// MAC-1・SEC-4・PLUG-1（#4691）: 不正な bundle（bind を含む・`config.json` が無い・JSON でない）は plugin 側で
+/// 固定文言の Error フレームで断られ、入力値（パス）を反射せず、接続は維持され、バックエンドへは届かない。
 #[test]
-fn task115_6_mac1_virtiofs_share_reaches_backend() {
+fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
     let mut h = E2e::start();
-    let k = h.kernel();
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(h.dir.path().join("share"))
-        .expect("mkdir share");
-    let share = h.dir.join_str("share");
-    expect_ok(
-        h.call(
-            1,
-            &["create", "c1", &k, "", "", "", "share0", &share, "ro", ""],
-        ),
-        1,
+    let bind = bundle(
+        h.dir.path(),
+        "bind",
+        r#"{"mounts":[{"destination":"/d","type":"bind","source":"/SECRET","options":["rbind"]}]}"#,
     );
-    expect_ok(h.call(2, &["start", "c1"]), 2);
-    let (o, rec) = h.disconnect();
+    let broken = bundle(h.dir.path(), "broken", "{SECRET");
+    let missing =
+        fandhe_container_plugin::RuntimeBundle::new(h.dir.join_str("SECRET")).expect("bundle");
+    let cases = [
+        (
+            &bind,
+            PluginErrorCode::Unimplemented,
+            "bind mounts are not supported on macOS yet",
+        ),
+        (
+            &missing,
+            PluginErrorCode::InvalidArgument,
+            "bundle config.json could not be read",
+        ),
+        (
+            &broken,
+            PluginErrorCode::InvalidArgument,
+            "bundle config.json is not valid",
+        ),
+    ];
+    for (i, (b, code, msg)) in cases.into_iter().enumerate() {
+        let id = u64::try_from(i).expect("small") + 1;
+        assert_eq!(
+            expect_err(h.call(id, create("c1", b, None)), id),
+            (code, msg.to_string())
+        );
+    }
+    // 拒否された create は登録されていない（start は NOT_FOUND）。接続は維持される。
+    assert_eq!(expect_err(h.call(4, start("c1")), 4), not_found());
+    assert_eq!(
+        expect_ok(h.call(5, RuntimeRequest::Ping), 5),
+        RuntimeResponse::Pong
+    );
+    let (_o, rec) = h.disconnect();
+    assert!(rec.lock().expect("lock").launched.is_empty());
+}
+
+/// PLUG-1（#4691）: kill・delete・state は登録済みのコンテナに対しても固定の `UNIMPLEMENTED` を返し、
+/// 状態を変えない（実装済みを装わない。REPAIR-3）。
+#[test]
+fn plug1_4691_kill_delete_state_are_unimplemented_over_uds() {
+    let mut h = E2e::start();
+    let b = h.plain("b1");
+    expect_ok(h.call(1, create("c1", &b, Some(3))), 1);
+    for (i, req) in unimplemented_ops("c1").into_iter().enumerate() {
+        let id = u64::try_from(i).expect("small") + 2;
+        assert_eq!(expect_err(h.call(id, req), id), unimplemented());
+    }
+    assert_eq!(
+        expect_ok(h.call(5, start("c1")), 5),
+        status("c1", RuntimeState::Running, 3)
+    );
+    let (o, _) = h.disconnect();
     assert_eq!(
         o.summary,
         StopAllSummary {
@@ -372,172 +409,25 @@ fn task115_6_mac1_virtiofs_share_reaches_backend() {
             remaining: 0
         }
     );
-    let rec = rec.lock().expect("lock");
-    assert_eq!(rec.launched.len(), 1);
-    let shares = rec.launched[0].shares.shares();
-    assert_eq!(shares.len(), 1);
-    assert_eq!(shares[0].tag.as_str(), "share0");
-    assert!(shares[0].access.is_read_only());
-}
-
-/// MAC-1・REPAIR-12（#2075）: 非空の console_log とゲスト内マウント先が UDS 越しにバックエンドへ届き、
-/// 実効 cmdline にゲスト init への指示が付く。
-#[test]
-fn task2075_mac1_guest_mount_and_console_log_reach_backend_over_uds() {
-    let mut h = E2e::start();
-    let k = h.kernel();
-    for name in ["s1", "s2"] {
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(h.dir.path().join(name))
-            .expect("mkdir share");
-    }
-    let (d1, d2) = (h.dir.join_str("s1"), h.dir.join_str("s2"));
-    let log = h.dir.join_str("console.log");
-    expect_ok(
-        h.call(
-            1,
-            &[
-                "create",
-                "c1",
-                &k,
-                "",
-                "console=hvc0",
-                &log,
-                "data",
-                &d1,
-                "rw",
-                "/mnt/fandhe/data",
-                "ro",
-                &d2,
-                "ro",
-                "/mnt/fandhe/ro",
-            ],
-        ),
-        1,
-    );
-    assert_eq!(expect_ok(h.call(2, &["start", "c1"]), 2), one("running"));
-    let (_o, rec) = h.disconnect();
-    let rec = rec.lock().expect("lock");
-    assert_eq!(rec.launched.len(), 1);
-    let spec = &rec.launched[0];
-    let mounts: Vec<Option<String>> = spec
-        .shares
-        .shares()
-        .iter()
-        .map(|s| s.guest_mount.as_ref().map(|m| m.as_str().to_string()))
-        .collect();
-    assert_eq!(
-        mounts,
-        vec![
-            Some("/mnt/fandhe/data".to_string()),
-            Some("/mnt/fandhe/ro".to_string())
-        ]
-    );
-    assert_eq!(
-        spec.effective_cmdline().expect("cmdline").as_str(),
-        "console=hvc0 fandhe.virtiofs=data:/mnt/fandhe/data:rw fandhe.virtiofs=ro:/mnt/fandhe/ro:ro"
-    );
-}
-
-/// MAC-1・SEC-4・REPAIR-12（#2075）: 不正なマウント先と、console_log なしのマウント先は Error フレームで拒否され、
-/// 固定文言のまま入力値を反射せず、接続は維持され、バックエンドへは届かない。
-#[test]
-fn task2075_mac1_sec4_invalid_guest_mount_is_rejected_over_uds() {
-    let mut h = E2e::start();
-    let k = h.kernel();
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(h.dir.path().join("s1"))
-        .expect("mkdir share");
-    let d1 = h.dir.join_str("s1");
-    let log = h.dir.join_str("console.log");
-    let rejected = "VM configuration was rejected";
-    let (code, msg) = expect_err(
-        h.call(
-            1,
-            &[
-                "create",
-                "c1",
-                &k,
-                "",
-                "console=hvc0",
-                &log,
-                "data",
-                &d1,
-                "rw",
-                "/etc/SECRET",
-            ],
-        ),
-        1,
-    );
-    assert_eq!(
-        (code, msg.as_str()),
-        (
-            PluginErrorCode::InvalidArgument,
-            format!("config.guest_mount_point_not_under_base: {rejected}").as_str()
-        )
-    );
-    assert!(!msg.contains("SECRET"), "{msg}");
-    let (code, msg) = expect_err(
-        h.call(
-            2,
-            &[
-                "create",
-                "c1",
-                &k,
-                "",
-                "console=hvc0",
-                &log,
-                "data",
-                &d1,
-                "rw",
-                "/mnt/fandhe/../SECRET",
-            ],
-        ),
-        2,
-    );
-    assert_eq!(
-        (code, msg.as_str()),
-        (
-            PluginErrorCode::InvalidArgument,
-            format!("config.guest_mount_point_invalid: {rejected}").as_str()
-        )
-    );
-    assert!(!msg.contains("SECRET"), "{msg}");
-    // 接続は維持され、拒否された create は登録されていない（start は NOT_FOUND）。
-    let (code, _) = expect_err(h.call(3, &["start", "c1"]), 3);
-    assert_eq!(code, PluginErrorCode::NotFound);
-    assert_eq!(expect_ok(h.call(4, &["ping"]), 4), one("pong"));
-    let (_o, rec) = h.disconnect();
-    assert!(rec.lock().expect("lock").launched.is_empty());
 }
 
 /// PLUG-1: 状態違反はエラーフレームになるが接続は維持され、固定文言に入力値（id・パス）を反射しない。
 #[test]
 fn task115_6_plug1_error_frames_keep_connection() {
     let mut h = E2e::start();
-    let k = h.kernel();
+    let b = h.plain("b1");
     let secret_id = "secret-id";
-    let (code, msg) = expect_err(h.call(1, &["start", secret_id]), 1);
-    assert_eq!(
-        (code, msg.as_str()),
-        (PluginErrorCode::NotFound, "container not found")
-    );
-    let (code, msg) = expect_err(h.call(2, &["stop", secret_id]), 2);
-    assert_eq!(
-        (code, msg.as_str()),
-        (PluginErrorCode::NotFound, "container not found")
-    );
-    expect_ok(h.call(3, &["create", secret_id, &k, "", "", ""]), 3);
-    let (code, msg) = expect_err(h.call(4, &["create", secret_id, &k, "", "", ""]), 4);
+    assert_eq!(expect_err(h.call(1, start(secret_id)), 1), not_found());
+    assert_eq!(expect_err(h.call(2, stop(secret_id)), 2), not_found());
+    expect_ok(h.call(3, create(secret_id, &b, None)), 3);
+    let (code, msg) = expect_err(h.call(4, create(secret_id, &b, None)), 4);
     assert_eq!(
         (code, msg.as_str()),
         (PluginErrorCode::AlreadyExists, "container already exists")
     );
-    assert!(!msg.contains(secret_id) && !msg.contains(&k), "{msg}");
-    expect_ok(h.call(5, &["start", secret_id]), 5);
-    let (code, msg) = expect_err(h.call(6, &["start", secret_id]), 6);
+    assert!(!msg.contains(secret_id) && !msg.contains("b1"), "{msg}");
+    expect_ok(h.call(5, start(secret_id)), 5);
+    let (code, msg) = expect_err(h.call(6, start(secret_id)), 6);
     assert_eq!(
         (code, msg.as_str()),
         (
@@ -546,7 +436,10 @@ fn task115_6_plug1_error_frames_keep_connection() {
         )
     );
     // 失敗のあとも同じ接続で応答する。
-    assert_eq!(expect_ok(h.call(7, &["ping"]), 7), one("pong"));
+    assert_eq!(
+        expect_ok(h.call(7, RuntimeRequest::Ping), 7),
+        RuntimeResponse::Pong
+    );
     let (o, _) = h.disconnect();
     assert_eq!(
         o.summary,
@@ -561,10 +454,10 @@ fn task115_6_plug1_error_frames_keep_connection() {
 #[test]
 fn task115_6_mac1_launch_failure_is_reported_and_counted_remaining() {
     let mut h = E2e::start();
-    let k = h.kernel();
+    let b = h.plain("b1");
     h.record.lock().expect("lock").fail_launch = true;
-    expect_ok(h.call(1, &["create", "c1", &k, "", "", ""]), 1);
-    let (code, msg) = expect_err(h.call(2, &["start", "c1"]), 2);
+    expect_ok(h.call(1, create("c1", &b, None)), 1);
+    let (code, msg) = expect_err(h.call(2, start("c1")), 2);
     assert_eq!(
         (code, msg.as_str()),
         (PluginErrorCode::Timeout, "VM launch did not finish in time")
@@ -596,21 +489,9 @@ mod real_vm {
     use std::time::Instant;
 
     use fandhe_container_plugin::PLUGIN_SOCKET_ENV;
+    use fandhe_container_plugin_macos::adapter::{GUEST_INITRD_PATH, GUEST_KERNEL_PATH};
 
     const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-macos");
-
-    /// 絶対パスの環境変数を読む。相対パス・非 UTF-8 は panic（要求本体へ未検証で入れない）。
-    fn env_abs(name: &str) -> Option<String> {
-        let v = std::env::var_os(name)?;
-        let s = v
-            .into_string()
-            .unwrap_or_else(|_| panic!("{name} must be UTF-8"));
-        assert!(
-            Path::new(&s).is_absolute(),
-            "{name} must be an absolute path"
-        );
-        Some(s)
-    }
 
     /// 子プロセスを Drop で必ず回収する。
     struct Child(std::process::Child);
@@ -624,22 +505,18 @@ mod real_vm {
     /// PLUG-1・MAC-1: 実バイナリを spawn し、plugin 経由で実 VM を起動・停止して終了コード 0 で終わる。
     ///
     /// 実機前提のため `#[ignore]` で既定集合から分離している（CI 通過のための弱体化ではない）。
-    /// 共有（virtiofs）とマウント先は渡さない（ゲスト init の initrd 梱包は #1878、実機確認は #1628）。
-    /// 署名対象は plugin バイナリ。手順は `AGENTS.md`「実機前提テスト」節。
+    /// ゲストのカーネルと initrd は固定の設置場所（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）に置く。bundle は
+    /// ゲスト側が用意する種類だけを持つ（bind は未対応で断られる。#4691）。署名対象は plugin バイナリ。
+    /// 手順は `docs/verification/real-machine-tests.md`。
     #[test]
-    #[ignore = "requires real macOS 13+ with Virtualization.framework, the plugin binary codesigned with com.apple.security.virtualization, and guest assets; MAC-1 PLUG-1; see AGENTS.md"]
+    #[ignore = "requires real macOS 13+ with Virtualization.framework, the plugin binary codesigned with com.apple.security.virtualization, and the guest kernel and initrd installed at /usr/local/libexec/fandhe-container/guest/{Image,initrd.img}; MAC-1 PLUG-1; see docs/verification/real-machine-tests.md"]
     fn task115_6_plug1_mac1_real_vm_boots_and_stops_via_plugin_binary() {
-        let kernel = env_abs("FANDHE_CONTAINER_MACOS_VM_KERNEL").unwrap_or_else(|| {
-            panic!(
-                "FANDHE_CONTAINER_MACOS_VM_KERNEL (absolute path to a guest kernel) is required. \
-                 Optional: FANDHE_CONTAINER_MACOS_VM_INITRD, FANDHE_CONTAINER_MACOS_VM_CMDLINE \
-                 (default \"console=hvc0\"). The plugin binary must be codesigned. See AGENTS.md."
-            )
-        });
-        let initrd = env_abs("FANDHE_CONTAINER_MACOS_VM_INITRD").unwrap_or_default();
-        let cmdline = std::env::var("FANDHE_CONTAINER_MACOS_VM_CMDLINE")
-            .unwrap_or_else(|_| "console=hvc0".to_string());
-
+        for p in [GUEST_KERNEL_PATH, GUEST_INITRD_PATH] {
+            assert!(
+                Path::new(p).is_file(),
+                "{p} is required (see docs/setup/macos.md)"
+            );
+        }
         let dir = TempDir::new();
         let sock = dir.join_str("p.sock");
         let listener = UdsListener::bind(Path::new(&sock)).expect("bind");
@@ -655,18 +532,24 @@ mod real_vm {
         );
         let mut obs = JsonLinesPeerAuthObserver::new();
         let mut stream = listener.accept(ACCEPT_WAIT, &mut obs).expect("accept");
+        let b = bundle(dir.path(), "real1", PLAIN);
 
-        assert_eq!(expect_ok(call(&mut stream, 1, &["ping"]), 1), one("pong"));
-        let body = ["create", "real1", &kernel, &initrd, &cmdline, ""];
-        assert_eq!(expect_ok(call(&mut stream, 2, &body), 2), one("created"));
-        // 起動期限は adapter 固定の 7 秒。失敗時はまず start の Error フレームのコード（TIMEOUT か）を確認する。
         assert_eq!(
-            expect_ok(call(&mut stream, 3, &["start", "real1"]), 3),
-            one("running")
+            expect_ok(call(&mut stream, 1, RuntimeRequest::Ping), 1),
+            RuntimeResponse::Pong
         );
         assert_eq!(
-            expect_ok(call(&mut stream, 4, &["stop", "real1"]), 4),
-            one("stopped")
+            expect_ok(call(&mut stream, 2, create("real1", &b, Some(1))), 2),
+            status("real1", RuntimeState::Created, 1)
+        );
+        // 起動期限は adapter 固定の 7 秒。失敗時はまず start の Error フレームのコード（TIMEOUT か）を確認する。
+        assert_eq!(
+            expect_ok(call(&mut stream, 3, start("real1")), 3),
+            status("real1", RuntimeState::Running, 1)
+        );
+        assert_eq!(
+            expect_ok(call(&mut stream, 4, stop("real1")), 4),
+            status("real1", RuntimeState::Stopped, 1)
         );
         drop(stream);
 
@@ -690,7 +573,7 @@ mod real_vm {
         assert!(err.contains("\"op\":\"stop\",\"result\":\"ok\""), "{err}");
         assert!(!err.contains("\"remaining\":"), "{err}");
         assert!(
-            !err.contains(&sock) && !err.contains(&kernel),
+            !err.contains(&sock) && !err.contains(GUEST_KERNEL_PATH),
             "stderr leaks a path: {err}"
         );
     }

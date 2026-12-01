@@ -8,6 +8,8 @@
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
+#[path = "support/typed.rs"]
+mod typed;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -16,10 +18,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fandhe_container_plugin::{
-    ControlMessage, FRAME_HEADER_LEN, Frame, FrameHeader, JsonLinesPeerAuthObserver,
-    MAX_PAYLOAD_LEN, MessageId, PLUGIN_SOCKET_ENV, PROTOCOL_VERSION, PluginErrorCode, RpcTimeout,
-    UdsListener, UdsStream, decode_message, encode_message,
+    ControlMessage, FRAME_HEADER_LEN, FrameHeader, JsonLinesPeerAuthObserver, MAX_PAYLOAD_LEN,
+    MessageId, PLUGIN_SOCKET_ENV, PROTOCOL_VERSION, PluginErrorCode, RpcTimeout, RuntimeRequest,
+    RuntimeResponse, UdsListener, UdsStream, decode_message, encode_message,
 };
+use typed::*;
 
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-macos");
 const WAIT: Duration = Duration::from_secs(30);
@@ -64,7 +67,7 @@ impl Harness {
     }
 
     /// 要求を送り、応答 1 件を受ける。
-    fn call(&mut self, id: u64, body: &[&str]) -> ControlMessage<Vec<String>> {
+    fn call(&mut self, id: u64, body: RuntimeRequest) -> ControlMessage<RuntimeResponse> {
         let f = request(id, body);
         self.stream()
             .write_frame(&f, RpcTimeout::default())
@@ -131,23 +134,15 @@ fn create_unique_dir() -> PathBuf {
     panic!("could not create a unique test dir");
 }
 
-fn request(id: u64, body: &[&str]) -> Frame {
-    encode_message(&ControlMessage::Request {
-        id: MessageId::new(id),
-        body: body.iter().map(|s| s.to_string()).collect::<Vec<String>>(),
-    })
-    .expect("encode")
+/// kill・delete・state が固定の `UNIMPLEMENTED` を同じ `MessageId` で返す（#4691）。
+fn expect_unimplemented(msg: ControlMessage<RuntimeResponse>, want_id: u64) {
+    assert_eq!(expect_err(msg, want_id), unimplemented());
 }
 
-fn expect_unimplemented(msg: ControlMessage<Vec<String>>, want_id: u64) {
-    match msg {
-        ControlMessage::Error { id, error } => {
-            assert_eq!(id.get(), want_id);
-            assert_eq!(error.code(), PluginErrorCode::Unimplemented);
-            assert_eq!(error.message(), "operation is not implemented");
-        }
-        other => panic!("unexpected {other:?}"),
-    }
+/// 未実装操作の 1 つ（kill）。
+fn kill(id: &str) -> RuntimeRequest {
+    let [k, _, _] = unimplemented_ops(id);
+    k
 }
 
 /// 切断後に読み取りが EOF（`Unavailable`）になることを確かめる。
@@ -162,8 +157,10 @@ fn expect_disconnected(h: &mut Harness) {
 #[test]
 fn task115_2_plug1_sequential_requests_keep_connection_and_exit_0_on_close() {
     let mut h = Harness::start();
-    expect_unimplemented(h.call(1, &["kill", "a"]), 1);
-    expect_unimplemented(h.call(2, &["list"]), 2);
+    for (i, req) in unimplemented_ops("a").into_iter().enumerate() {
+        let id = u64::try_from(i).expect("small") + 1;
+        expect_unimplemented(h.call(id, req), id);
+    }
     let (code, err) = h.finish();
     assert_eq!(code, 0, "{err}");
     assert_eq!(err, "");
@@ -173,30 +170,40 @@ fn task115_2_plug1_sequential_requests_keep_connection_and_exit_0_on_close() {
 fn task115_2_plug1_idle_longer_than_poll_still_served() {
     let mut h = Harness::start();
     std::thread::sleep(Duration::from_millis(2500));
-    expect_unimplemented(h.call(10, &["op"]), 10);
+    expect_unimplemented(h.call(10, kill("a")), 10);
     let (code, err) = h.finish();
     assert_eq!(code, 0, "{err}");
 }
 
+/// PLUG-1・#4691: 型つき本体として復号できない要求（暫定の文字列配列の本体・未知の操作）は応答せずに
+/// 切断し、終了コード 4 で終わる（境界の契約が合わない相手と往復を続けない。fail-closed）。
 #[test]
-fn task115_2_plug1_empty_body_gets_invalid_argument_and_continues() {
-    let mut h = Harness::start();
-    match h.call(4, &[]) {
-        ControlMessage::Error { id, error } => {
-            assert_eq!(id.get(), 4);
-            assert_eq!(error.code(), PluginErrorCode::InvalidArgument);
-        }
-        other => panic!("unexpected {other:?}"),
+fn plug1_4691_untyped_body_disconnects_with_code_4() {
+    for body in [
+        serde_json::json!(["create", "a", "/k", "", "", ""]),
+        serde_json::json!({"list": {}}),
+    ] {
+        let mut h = Harness::start();
+        expect_unimplemented(h.call(1, kill("a")), 1);
+        let f = encode_message(&ControlMessage::Request {
+            id: MessageId::new(2),
+            body,
+        })
+        .expect("encode");
+        h.stream()
+            .write_frame(&f, RpcTimeout::default())
+            .expect("write");
+        expect_disconnected(&mut h);
+        let (code, err) = h.finish();
+        assert_eq!(code, 4, "{err}");
+        assert!(err.starts_with("error: INVALID_ARGUMENT: "), "{err}");
     }
-    expect_unimplemented(h.call(5, &["op"]), 5);
-    let (code, _) = h.finish();
-    assert_eq!(code, 0);
 }
 
 #[test]
 fn task115_2_plug1_corrupt_header_disconnects_with_code_4() {
     let mut h = Harness::start();
-    expect_unimplemented(h.call(1, &["op"]), 1);
+    expect_unimplemented(h.call(1, kill("a")), 1);
     let mut hdr = FrameHeader::new(0).expect("hdr").to_bytes();
     if let Some(b) = hdr.get_mut(FRAME_HEADER_LEN - 1) {
         *b ^= 0xff;
@@ -251,7 +258,7 @@ fn task115_2_plug1_oversized_length_disconnects_without_body() {
 #[test]
 fn task115_2_plug1_checksum_mismatch_disconnects_with_code_4() {
     let mut h = Harness::start();
-    let mut bytes = request(1, &["op"]).encode();
+    let mut bytes = request(1, kill("a")).encode();
     if let Some(b) = bytes.last_mut() {
         *b ^= 0x01;
     }
@@ -267,7 +274,8 @@ fn task115_2_plug1_response_envelope_is_protocol_violation() {
     let mut h = Harness::start();
     let f = encode_message(&ControlMessage::Response {
         id: MessageId::new(1),
-        body: vec!["x".to_string()],
+        // 本体は要求として復号できる形にし、種別の違反の経路だけを見る。
+        body: RuntimeRequest::Ping,
     })
     .expect("encode");
     h.stream()
@@ -276,7 +284,10 @@ fn task115_2_plug1_response_envelope_is_protocol_violation() {
     expect_disconnected(&mut h);
     let (code, err) = h.finish();
     assert_eq!(code, 4, "{err}");
-    assert!(err.starts_with("error: INVALID_ARGUMENT: "), "{err}");
+    assert_eq!(
+        err.trim_end(),
+        "error: INVALID_ARGUMENT: unexpected message kind for plugin"
+    );
 }
 
 #[test]
@@ -292,93 +303,65 @@ fn task115_2_plug1_stalled_partial_frame_times_out() {
     assert!(err.starts_with("error: TIMEOUT: "), "{err}");
 }
 
-/// 応答が Error のとき (code, message) を返す。
-fn expect_error(msg: ControlMessage<Vec<String>>, want_id: u64) -> (PluginErrorCode, String) {
-    match msg {
-        ControlMessage::Error { id, error } => {
-            assert_eq!(id.get(), want_id);
-            (error.code(), error.message().to_string())
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-}
-
-/// 3 OS 共通の検証経路（TASK-115.3・#387）: 存在しない kernel と不正 id は固定文言の INVALID_ARGUMENT。
+/// 3 OS 共通の検証経路（TASK-115.3・#387・#4691）: create は plugin 側で bundle を検証し、固定文言で断る。
+/// bind（未対応）・`config.json` なし、の順に確かめる。いずれも登録されず（start は NOT_FOUND）、接続は
+/// 続き、入力値（パス）を反射しない。固定の設置場所にゲストカーネルが無い場合は、ホストの状態に依らない
+/// よう adapter の単体試験（`with_guest_boot`）で確かめる。
 #[test]
-fn task115_3_plug1_adapter_rejects_invalid_create_with_fixed_messages() {
+fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
     let mut h = Harness::start();
-    let r = expect_error(
-        h.call(1, &["create", "a", "/nonexistent/SECRET", "", "", ""]),
-        1,
+    let dir = h.dir.join("SECRET");
+    let bind = bundle(
+        &dir,
+        "bind",
+        r#"{"mounts":[{"destination":"/d","type":"bind","source":"/SECRET"}]}"#,
     );
-    assert_eq!(
-        r,
+    let missing =
+        fandhe_container_plugin::RuntimeBundle::new(dir.join("missing").to_str().expect("utf8"))
+            .expect("bundle");
+    let cases = [
         (
-            PluginErrorCode::InvalidArgument,
-            "config.path_not_found: VM configuration was rejected".to_string()
-        )
-    );
-    let r = expect_error(h.call(2, &["create", "..", "/k", "", "", ""]), 2);
-    assert_eq!(
-        r,
+            &bind,
+            PluginErrorCode::Unimplemented,
+            "bind mounts are not supported on macOS yet",
+        ),
         (
+            &missing,
             PluginErrorCode::InvalidArgument,
-            "invalid container id".to_string()
-        )
+            "bundle config.json could not be read",
+        ),
+    ];
+    for (i, (b, code, msg)) in cases.into_iter().enumerate() {
+        let id = u64::try_from(i).expect("small") + 1;
+        assert_eq!(
+            expect_err(h.call(id, create("a", b, None)), id),
+            (code, msg.to_string())
+        );
+    }
+    assert_eq!(
+        expect_err(h.call(3, start("a")), 3),
+        (PluginErrorCode::NotFound, "container not found".to_string())
     );
-    expect_unimplemented(h.call(3, &["kill", "a"]), 3);
+    expect_unimplemented(h.call(4, kill("a")), 4);
     let (code, err) = h.finish();
     assert_eq!(code, 0, "{err}");
-    // 計測は create の 2 回分のみ（未実装操作は対象外）。入力値は含まれない（REPAIR-4）。
-    let lines: Vec<&str> = err.lines().collect();
-    assert_eq!(lines.len(), 2, "{err}");
-    assert!(lines.iter().all(|l| l.starts_with("{\"event\":\"plugin.op\",\"op\":\"create\",\"result\":\"err\"")), "{err}");
+    // 計測は create 2 回と start 1 回（未実装操作は対象外）。入力値は含まれない（REPAIR-4）。
+    let ops: Vec<&str> = err
+        .lines()
+        .map(|l| l.split(",\"result\"").next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        ops,
+        vec![
+            "{\"event\":\"plugin.op\",\"op\":\"create\"",
+            "{\"event\":\"plugin.op\",\"op\":\"create\"",
+            "{\"event\":\"plugin.op\",\"op\":\"start\"",
+        ],
+        "{err}"
+    );
     assert!(!err.contains("SECRET"), "{err}");
 }
 
-/// create 成功後の start は、非 macOS では UNIMPLEMENTED、macOS では entitlement なしの VZ 失敗（Error）になる。
-/// いずれも接続は継続し、後続要求に応答する。起動失敗 VM は停止未確認として終了コード 5 で終わる。
-#[test]
-fn task115_3_mac1_start_returns_error_frame_and_keeps_connection() {
-    let mut h = Harness::start();
-    let kernel = h.dir.join("kernel");
-    std::fs::write(&kernel, b"k").expect("write kernel");
-    let k = kernel.to_str().expect("utf8").to_string();
-    match h.call(1, &["create", "a", &k, "", "", ""]) {
-        ControlMessage::Response { id, body } => {
-            assert_eq!(id.get(), 1);
-            assert_eq!(body, vec!["created".to_string()]);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    let (code, message) = expect_error(h.call(2, &["start", "a"]), 2);
-    #[cfg(not(target_os = "macos"))]
-    {
-        assert_eq!(code, PluginErrorCode::Unimplemented);
-        assert_eq!(
-            message,
-            "Virtualization.framework is only available on macOS"
-        );
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (code, message);
-    }
-    expect_unimplemented(h.call(3, &["delete", "a"]), 3);
-    let (code, err) = h.finish();
-    // 非 macOS の UnsupportedHost は VM 生成前の失敗で Created のまま残るため、成功終了（remaining 0）になる。
-    // macOS の VZ 失敗は VM が作られ得るため停止未確認として扱い、終了コード 5 で報告する（REPAIR-3）。
-    #[cfg(not(target_os = "macos"))]
-    {
-        assert_eq!(code, 0, "{err}");
-        assert!(!err.contains("\"remaining\":1"), "{err}");
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = code;
-    }
-    assert!(err.contains("\"op\":\"start\",\"result\":\"err\""), "{err}");
-}
 /// 子へ SIGTERM を送る（テスト側に FFI・依存を足さないため `kill` コマンドを使う）。
 fn sigterm(h: &Harness) {
     let mut cmd = Command::new("kill");
@@ -393,15 +376,12 @@ fn sigterm(h: &Harness) {
 fn task115_5_plug1_ping_roundtrip_keeps_connection() {
     let mut h = Harness::start();
     let t = Instant::now();
-    match h.call(11, &["ping"]) {
-        ControlMessage::Response { id, body } => {
-            assert_eq!(id.get(), 11);
-            assert_eq!(body, vec!["pong".to_string()]);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
+    assert_eq!(
+        expect_ok(h.call(11, RuntimeRequest::Ping), 11),
+        RuntimeResponse::Pong
+    );
     assert!(t.elapsed() < Duration::from_secs(10));
-    expect_unimplemented(h.call(12, &["kill", "a"]), 12);
+    expect_unimplemented(h.call(12, kill("a")), 12);
     let (code, err) = h.finish();
     assert_eq!(code, 0, "{err}");
     // ping は plugin.op 計測の対象外。
@@ -426,7 +406,7 @@ fn task115_5_mac1_sigterm_idle_exits_zero() {
 fn task115_5_mac1_sigterm_after_request_exits_zero() {
     let mut h = Harness::start();
     assert!(matches!(
-        h.call(1, &["ping"]),
+        h.call(1, RuntimeRequest::Ping),
         ControlMessage::Response { .. }
     ));
     sigterm(&h);

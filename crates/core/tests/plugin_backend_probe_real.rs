@@ -1,5 +1,6 @@
 //! 入口 `open_backend_runtime` から `probe_backend_runtime` の最初の `ping` が、本物の plugin プロセスとの往復で
-//! 通ることの結合試験（PLUG-11・PLUG-2・REPAIR-4・REPAIR-12・#4705）。
+//! 通ることの結合試験（PLUG-11・PLUG-2・REPAIR-4・REPAIR-12・#4705）。往復の記録（`plugin.call_once`）が入口に渡した
+//! 記録器へ入ることも照合する（#4690）。
 //!
 //! runtime directory の基底を既定の macOS の `TMPDIR`（`/private/var/folders/xx/<22 文字>/T`。56 バイト）と同じ
 //! 長さにする。都度起動の socket `<基底>/fandhe-container/oneshot-<pid>-<seq>.sock` は、その回の seq（最初は 0）
@@ -130,6 +131,15 @@ mod imp {
                     stats.success(),
                     stats.failure()
                 );
+                // 入口が往復の記録先に同じ記録器を渡している（#4690）。
+                let call = recorder
+                    .snapshot_op(&OpName::new("plugin.call_once").expect("name"))
+                    .expect("recorded");
+                println!(
+                    "RESULT call success={} failure={}",
+                    call.success(),
+                    call.failure()
+                );
             }
         }
         println!(
@@ -192,7 +202,7 @@ mod imp {
     }
 
     /// PLUG-11・PLUG-2・REPAIR-4・#4705: 既定の macOS の `TMPDIR` と同じ長さの runtime directory で、入口が開き
-    /// 最初の `ping` が本物の plugin との往復で `pong` になる。probe の記録は成功 1 件。
+    /// 最初の `ping` が本物の plugin との往復で `pong` になる。probe と往復（`plugin.call_once`）の記録は成功 1 件ずつ。
     pub fn run() {
         let root = trusted_base().join(format!("fc-ppr-root-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -245,6 +255,7 @@ mod imp {
                 "open ok".to_owned(),
                 "probe ok".to_owned(),
                 "probe success=1 failure=0".to_owned(),
+                "call success=1 failure=0".to_owned(),
                 "audit 0".to_owned(),
             ],
             "stderr={}",

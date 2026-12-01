@@ -1,6 +1,6 @@
 # バックエンド plugin の検証後の起動と RPC の配線の設計案
 
-執筆時、非 Linux（macOS）の CLI は plugin の発見・レジストリ・信頼性検証・許可済みハッシュ照合までで止まり、全段階を通っても `BackendFailure::NotInvokable` を返していた（#4705 で macOS は core の入口 `open_backend_runtime` を通り、開けても往復せず `DetachedLifecycleUnsupported` で止まる形に変わった。往復と peer 監査の中継の配線は W7・#4691 の後）。本書は、検証済みの plugin を起動し、`ContainerRuntime` の呼び出しを長さ接頭辞フレームの RPC として転送する「配線」の設計案をまとめる。
+執筆時、非 Linux（macOS）の CLI は plugin の発見・レジストリ・信頼性検証・許可済みハッシュ照合までで止まり、全段階を通っても `BackendFailure::NotInvokable` を返していた（#4705 で macOS は core の入口 `open_backend_runtime` を通り、peer 監査の中継を配線し、死活確認（ping）を 1 往復してから `DetachedLifecycleUnsupported` で止まる形に変わった。create などの操作の往復は 4.4 の段階 2 の後）。本書は、検証済みの plugin を起動し、`ContainerRuntime` の呼び出しを長さ接頭辞フレームの RPC として転送する「配線」の設計案をまとめる。
 
 > **位置づけ**: TASK-115・TASK-79 追補（#1869）の設計案。**オーナーの承認は未取得（承認待ち）**。本書の推奨は確定ではない。決定表（5 章）の状態はすべて「承認待ち」とし、承認後に 8 章の実装 issue を起票する。コードは変更しない。
 
@@ -129,7 +129,7 @@ kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。pr
 
 - peer 認証の拒否（当初案。実装は下の W5 の箇条書き）: core に `PeerAuthObserver` の実装 `AuditPeerAuthObserver` を置き、拒否 1 件につき 1 件記録する。フックはブロックする I/O をしない契約なので、拒否はメモリの有界バッファにため、呼び出しが戻った後に書く。socket のパスは監査の記録にだけ載せ、CLI の出力には出さない
 - CRI の gRPC 経路の peer 拒否（#2484 で配線済み。本書の承認状態とは独立）: plugin-cri が受付側なので、plugin 境界をまたがず plugin-cri のプロセス内で core の `ControlAuditRelay` → `FileAuditSink`（同じ `@audit.log`）へ書く。層は `plugin_peer`（理由は `plugin_peer_uid_mismatch` 等の閉じた語彙。パスは socket、uid・pid の値は載せない）。フックは有界キューへ `try_send` するだけで I/O をせず、専用 thread が sink へ書く（文字列の `drain_lines` ではなく型つきの `AuditRecord` を渡す点が上の形との差）。あふれ・書き込み失敗は固定語彙の行で stderr に残す。記録経路を作れなければ（Linux）起動しない。非 Linux は #2430 の判断待ちで stderr のみ。長さ接頭辞フレームの経路（core が接続する側）は上のとおり W5
-- 長さ接頭辞フレームの経路の peer 拒否（W5・#4689）: `BackendOpenOptions.peer_audit` は `PeerAuditTarget`（`Relay(Arc<ControlAuditRelay>)` か `Unavailable` の 2 値）で受け、`FileAuditSink` を直接渡せない。`FileAuditSink` は記録ごとに fork するため単一スレッドでしか書けず、多スレッドの呼び出し元からは書けないため。macOS・Linux の CLI は単一スレッドのうちに中継を作り、中継越しに `FileAuditSink`（`@audit.log`）へ書く（未実装。#4705 で入れる。中継を作る関数は core に置き、cli は呼ぶだけ）。信頼性検証の sink とは欄を分ける。フック `on_rejection` は件数上限（`UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1 = 17 件）の箱に積むだけで、超えた分は欠落として数える。呼び出しが戻った後に `record_until` でまとめて送り、期限は `RECORD_WAIT_LIMIT` の 1 回分を全件で分け合う。届かなかった分・欠落は `OpRecorder` に数え、固定の 1 行（`PEER_AUDIT_UNDELIVERED_LINE`）を stderr に出す。残る穴: Ctrl-C などのシグナルで終わると、ためた拒否は書かれない（`Drop` での flush も走らない）。送受信の途中の期限切れは中継を壊し（helper を止める）、以後その中継への記録は（同じ中継を渡した信頼性検証の分も）失敗に数える
+- 長さ接頭辞フレームの経路の peer 拒否（W5・#4689）: `BackendOpenOptions.peer_audit` は `PeerAuditTarget`（`Relay(Arc<ControlAuditRelay>)` か `Unavailable` の 2 値）で受け、`FileAuditSink` を直接渡せない。`FileAuditSink` は記録ごとに fork するため単一スレッドでしか書けず、多スレッドの呼び出し元からは書けないため。macOS・Linux の CLI は単一スレッドのうちに中継を作り、中継越しに `FileAuditSink`（`@audit.log`）へ書く（#4705 で配線済み。中継を作る関数は core の `open_peer_audit_relay` で、cli は入口の直前で呼ぶだけ。macOS では作った後の `probe` をしない。probe の書き込み確認が Linux の `O_TMPFILE` だけで macOS では常に失敗するため。書けない記録先は記録のときに失敗として数える）。信頼性検証の sink とは欄を分ける。フック `on_rejection` は件数上限（`UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1 = 17 件）の箱に積むだけで、超えた分は欠落として数える。呼び出しが戻った後に `record_until` でまとめて送り、期限は `RECORD_WAIT_LIMIT` の 1 回分を全件で分け合う。届かなかった分・欠落は `OpRecorder` に数え、固定の 1 行（`PEER_AUDIT_UNDELIVERED_LINE`）を stderr に出す。残る穴: Ctrl-C などのシグナルで終わると、ためた拒否は書かれない（`Drop` での flush も走らない）。送受信の途中の期限切れは中継を壊し（helper を止める）、以後その中継への記録は（同じ中継を渡した信頼性検証の分も）失敗に数える
 - 信頼性検証の拒否: 入口は `verify_candidate`（記録なし）ではなく `verify_candidate_audited` を使い、同じ sink へ書く
 - 起動 API の observer（`call_observed` の `PluginCallRecord` / `OneShotRecord` / `ResidentCallRecord`）: #1322 のとおり、proxy を配線する場所（4.1 の core のモジュール）で `OpRecorder` へ渡す。CLI は今の `production_runtime` が持つ `OpRecorder` を入口へ渡す
 - `Drop` 時に延期された後始末の記録: CLI の `main.rs` が終了時に `take_pending_child_cleanup_failures` を呼ぶので追加配線は要らない。段階 2 の保持役を作るときはそのホストでも取り出しを配線する
@@ -154,6 +154,7 @@ kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。pr
 
 - `BackendFailure::NotInvokable` をやめ、`BackendOpenError::kind()` に対応する固定文言の値へ置き換える。案: `LaunchFailed`（`Unavailable`。spawn・接続・peer 認証の失敗）・`TimedOut`（`Timeout`）・`ProtocolViolation`（`DataLoss`。ID の不一致・不正なフレーム）・`DetachedLifecycleUnsupported`（`FailedPrecondition`。4.4 の段階 1）・`AllowlistUnavailable`（#2198 の I5 と調整）
 - 方針は変えない: 文言は英語の定数だけ。パス・plugin 名・plugin 由来の文字列を出力へ出さない。`classify` で表との完全一致を確かめ、`ALL` が全値を走査する試験を残す。`PluginTrustError` を `?` で `TraitError` へ変えない
+- #4705 の実装: `ProtocolViolation` の code は `Internal`（core の `ErrorCode` に `DataLoss` が無く、4.3 の写像と同じ）。`TimedOut`・`ProtocolViolation` は入口の後の死活確認（core の `probe_backend_runtime`。ping 1 往復・期限はセッションの既定）で出る。plugin の `Error` の応答は code だけが運ばれ、`Timeout`・`DataLoss` はそれぞれの種別、ほかは `LaunchFailed`
 - 起動後の `ContainerRuntime` のエラー（4.3 の写像を通ったもの）は `OciRuntimeError` の今の経路（ERR-2 の終了コード）へそのまま流す
 
 ## 5. 決定事項の一覧

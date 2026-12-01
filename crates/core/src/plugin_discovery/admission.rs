@@ -27,7 +27,7 @@ use crate::traits::TraitError;
 
 use super::{
     DiscoveryReport, PluginAllowlistPath, PluginCandidate, PluginDirKind, PluginRegistry,
-    default_allowlist_paths,
+    PluginSearchDir, allowlist_paths_for, default_allowlist_paths,
 };
 
 impl DiscoveryReport {
@@ -64,6 +64,16 @@ impl ScopedAllowlists {
     /// [`crate::plugin_trust::ALLOWLIST_LOAD_OP_NAMES`] の名前で記録する（REPAIR-4）。
     pub fn load_default(recorder: &OpRecorder) -> Result<Self, AllowlistLoadError> {
         Self::load_from(&default_allowlist_paths(), recorder)
+    }
+
+    /// 指定した探索先（system / user）の直下の一覧を読む。本番の入口は [`Self::load_default`] だけで、
+    /// これは呼び出し側の試験が隔離した一時ディレクトリを渡すためのもの（#2231 の決定 (3)「試験は core の API に
+    /// パスを渡す」・#4697）。検証・分類・記録は [`Self::load_default`] と同じ。
+    pub fn load_in(
+        dirs: Vec<PluginSearchDir>,
+        recorder: &OpRecorder,
+    ) -> Result<Self, AllowlistLoadError> {
+        Self::load_from(&allowlist_paths_for(dirs), recorder)
     }
 
     /// [`Self::load_default`] の本体。`paths` はスコープごとに高々 1 つ（試験は一時ディレクトリを渡す）。

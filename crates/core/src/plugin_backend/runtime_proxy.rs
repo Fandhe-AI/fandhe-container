@@ -230,8 +230,9 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
     /// 経過時間によらず）猶予切れとみなさず、SIGKILL を送らずそのまま返す（plugin の応答は untrusted）。
     fn stop(&self, req: &StopRequest) -> Result<ContainerStatus, TraitError> {
         let id = req.id();
-        let first = self
-            .kill_or_observe_exit(&KillRequest::new(id.clone(), req.signal()).with_stop_intent())?;
+        let first = self.kill_or_observe_exit(
+            &KillRequest::new(id.clone(), req.signal()).with_stop_intent()?,
+        )?;
         if first.state() == ContainerState::Stopped {
             return Ok(first);
         }
@@ -242,7 +243,9 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
         {
             return Ok(st);
         }
-        self.kill_or_observe_exit(&KillRequest::new(id.clone(), Signal::SIGKILL).with_stop_intent())
+        self.kill_or_observe_exit(
+            &KillRequest::new(id.clone(), Signal::SIGKILL).with_stop_intent()?,
+        )
     }
 
     fn delete(&self, req: &DeleteRequest) -> Result<DeleteResponse, TraitError> {

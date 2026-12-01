@@ -836,8 +836,12 @@ fn sup9_4692_kill_with_stop_intent_uses_stop_signaler() {
     let h = harness(running("c1", 4242), LONG);
     for sig in [Signal::SIGTERM, Signal::SIGKILL] {
         let status =
-            h.rt.kill(&KillRequest::new(cid("c1"), sig).with_stop_intent())
-                .expect("kill");
+            h.rt.kill(
+                &KillRequest::new(cid("c1"), sig)
+                    .with_stop_intent()
+                    .expect("init"),
+            )
+            .expect("kill");
         assert_eq!(status.state(), ContainerState::Running);
     }
     assert_eq!(

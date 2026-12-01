@@ -649,7 +649,6 @@ mod tests {
     fn plug2_4692_kill_stop_intent_is_backward_compatible() {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        #[allow(dead_code)]
         struct OldKillBody {
             id: RuntimeId,
             signal: RuntimeSignal,
@@ -663,7 +662,11 @@ mod tests {
         };
         assert!(!k.stop_intent);
         assert_eq!(serde_json::to_value(&k).unwrap(), plain);
-        assert!(serde_json::from_value::<OldKillBody>(plain).is_ok());
+        let old: OldKillBody = serde_json::from_value(plain).unwrap();
+        assert_eq!(
+            (old.id, old.signal, old.target),
+            (k.id.clone(), k.signal, k.target)
+        );
         let intent = serde_json::to_value(KillBody {
             stop_intent: true,
             ..k

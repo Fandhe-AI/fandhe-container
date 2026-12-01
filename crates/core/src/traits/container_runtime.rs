@@ -594,9 +594,19 @@ impl KillRequest {
 
     /// 停止の意図つきにする（plugin 境界の proxy の stop が分けて送る kill。SUP-9・#4692）。
     /// 受け手は意図なしの kill と区別し、再起動の方針の対象から外す（plugin-cri は stop と同じ signaler）。
-    pub fn with_stop_intent(mut self) -> Self {
+    ///
+    /// 意図を受けられるのは init だけ。[`KillTarget::AllProcesses`] は [`ErrorCode::InvalidArgument`] で
+    /// 拒否する（cgroup 全体の kill は signaler を通らず、意図を supervisor へ残せないため。組を作れなく
+    /// して、受け手の kill の副作用より前に止める検査の 1 か所）。
+    pub fn with_stop_intent(mut self) -> Result<Self, TraitError> {
+        if self.target == KillTarget::AllProcesses {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "stop intent supports only the init process",
+            ));
+        }
         self.stop_intent = true;
-        self
+        Ok(self)
     }
 
     /// 停止の意図つきかを返す（既定は偽）。
@@ -1220,6 +1230,20 @@ impl DeleteResponse {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// SUP-9・#4692: 停止の意図は init の kill だけが受け、cgroup 全体の kill との組は作れない。
+    #[test]
+    fn sup9_4692_stop_intent_rejects_all_processes() {
+        let id = ContainerId::new("c1").expect("id");
+        let init = KillRequest::new(id.clone(), Signal::SIGTERM)
+            .with_stop_intent()
+            .expect("init");
+        assert!(init.stop_intent());
+        let all = KillRequest::all_processes(id, Signal::SIGKILL).expect("sigkill");
+        let err = all.with_stop_intent().expect_err("all processes");
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(err.message(), "stop intent supports only the init process");
+    }
 
     /// CRI-5・CORE-4: `KillRequest` の送信先。`new` は init、`all_processes` は SIGKILL だけ受ける。
     #[test]

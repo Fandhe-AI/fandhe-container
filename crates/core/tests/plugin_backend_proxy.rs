@@ -197,7 +197,9 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
         rt.kill(&kill).unwrap(),
         ContainerStatus::running(cid("web"), pid).with_instance(instance)
     );
-    let intent = KillRequest::new(cid("web"), Signal::SIGTERM).with_stop_intent();
+    let intent = KillRequest::new(cid("web"), Signal::SIGTERM)
+        .with_stop_intent()
+        .unwrap();
     assert_eq!(
         rt.kill(&intent).unwrap(),
         ContainerStatus::running(cid("web"), pid).with_instance(instance)

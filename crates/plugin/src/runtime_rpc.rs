@@ -11,6 +11,7 @@
 //! ```text
 //! {"create":{"id":"web","bundle":"/b","annotations":{"k":"v"},"instance":7}}
 //! {"kill":{"id":"web","signal":9,"target":"all_processes"}}
+//! {"kill":{"id":"web","signal":15,"target":"init","stop_intent":true}}
 //! "ping"
 //! {"status":{"id":"web","state":"running","pid":42,"exit_code":null,"instance":7}}
 //! ```
@@ -23,7 +24,8 @@
 //!   参照できない向きのため値で揃える。ずれたら core の proxy の変換で `InvalidArgument` になる。#4664）
 //! - [`RuntimeRequest`]・[`RuntimeResponse`] 経由で復号した本体の struct は JSON オブジェクトだけを受ける
 //!   （serde の derive は配列形も受けるため `map_only` を通す。本体の struct を直接復号しない）
-//! - `Option` の欄も省略を許さず、値か `null` を必須にする（`instance` が欄ごと落ちた応答を黙って受けない。契約 16）
+//! - `Option` の欄も省略を許さず、値か `null` を必須にする（`instance` が欄ごと落ちた応答を黙って受けない。契約 16）。
+//!   例外は [`KillBody::stop_intent`] で、省略を偽とする（意図なしの kill のワイヤー形を変えないため。#4692）
 //! - 検証エラーの文言は固定の英語で入力値を含めない。`decode_message` は分類と位置しか外へ出さない
 //!
 //! # 範囲外（REPAIR-3）
@@ -350,6 +352,16 @@ pub struct KillBody {
     pub signal: RuntimeSignal,
     /// 送り先。
     pub target: RuntimeKillTarget,
+    /// 停止の意図つきか（core の proxy の stop が分けて送る kill。#4692）。受け手は外からの kill と区別し、
+    /// 再起動の方針の対象から外す。欄の省略は偽（意図なし）。偽のときは送らないため、意図なしの kill の
+    /// ワイヤー形は欄を足す前と同じ。意図つきの kill は、欄を知らない旧い plugin では未知フィールドとして
+    /// 拒否される（fail-closed。黙って意図なしの kill にはならない）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_intent: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// stop の本体（`StopRequest::signal()` と猶予を運ぶ）。
@@ -494,8 +506,18 @@ mod tests {
                     id: id("web-1"),
                     signal: RuntimeSignal::new(9).unwrap(),
                     target: RuntimeKillTarget::AllProcesses,
+                    stop_intent: false,
                 }),
                 json!({"kill":{"id":"web-1","signal":9,"target":"all_processes"}}),
+            ),
+            (
+                RuntimeRequest::Kill(KillBody {
+                    id: id("web-1"),
+                    signal: RuntimeSignal::new(15).unwrap(),
+                    target: RuntimeKillTarget::Init,
+                    stop_intent: true,
+                }),
+                json!({"kill":{"id":"web-1","signal":15,"target":"init","stop_intent":true}}),
             ),
             (
                 RuntimeRequest::Stop(StopBody {
@@ -619,6 +641,39 @@ mod tests {
             Frame::new(br#"{"request":{"id":1,"body":["start","web-1"]}}"#.to_vec()).unwrap();
         let e = decode_message::<RuntimeRequest>(&frame).unwrap_err();
         assert_eq!(e.code(), PluginErrorCode::InvalidArgument);
+    }
+
+    /// PLUG-2・#4692: 停止の意図の欄の互換。省略は偽、意図なしの kill のワイヤー形は欄を足す前と同じで
+    /// 旧い形（欄なし・未知フィールド拒否）でも復号でき、意図つきの kill は旧い形では拒否される（fail-closed）。
+    #[test]
+    fn plug2_4692_kill_stop_intent_is_backward_compatible() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OldKillBody {
+            id: RuntimeId,
+            signal: RuntimeSignal,
+            target: RuntimeKillTarget,
+        }
+        let plain = json!({"id":"web-1","signal":9,"target":"init"});
+        let RuntimeRequest::Kill(k) =
+            serde_json::from_value::<RuntimeRequest>(json!({ "kill": plain.clone() })).unwrap()
+        else {
+            panic!("not a kill request");
+        };
+        assert!(!k.stop_intent);
+        assert_eq!(serde_json::to_value(&k).unwrap(), plain);
+        assert!(serde_json::from_value::<OldKillBody>(plain).is_ok());
+        let intent = serde_json::to_value(KillBody {
+            stop_intent: true,
+            ..k
+        })
+        .unwrap();
+        assert_eq!(intent["stop_intent"], json!(true));
+        assert!(serde_json::from_value::<OldKillBody>(intent).is_err());
+        assert_rejected(
+            json!({"kill":{"id":"web-1","signal":9,"target":"init","stop_intent":null}}),
+        );
     }
 
     /// SUP-12・#4662: create の往復でユーザー label と作成世代の 2 キーが残る。

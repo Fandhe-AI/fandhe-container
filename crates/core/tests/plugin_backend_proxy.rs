@@ -197,6 +197,11 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
         rt.kill(&kill).unwrap(),
         ContainerStatus::running(cid("web"), pid).with_instance(instance)
     );
+    let intent = KillRequest::new(cid("web"), Signal::SIGTERM).with_stop_intent();
+    assert_eq!(
+        rt.kill(&intent).unwrap(),
+        ContainerStatus::running(cid("web"), pid).with_instance(instance)
+    );
     let stopped = ContainerStatus::stopped(cid("web"), Some(143)).with_instance(instance);
     assert_eq!(rt.state(&StateRequest::new(cid("web"))).unwrap(), stopped);
     let delete = DeleteRequest::new(cid("web")).with_force(true);
@@ -208,6 +213,13 @@ fn plug1_4664_operations_round_trip_with_concrete_values() {
             id: rid("web"),
             signal: RuntimeSignal::new(9).unwrap(),
             target: RuntimeKillTarget::AllProcesses,
+            stop_intent: false,
+        }),
+        RuntimeRequest::Kill(KillBody {
+            id: rid("web"),
+            signal: RuntimeSignal::new(15).unwrap(),
+            target: RuntimeKillTarget::Init,
+            stop_intent: true,
         }),
         RuntimeRequest::State(IdBody { id: rid("web") }),
         RuntimeRequest::Delete(DeleteBody {
@@ -368,11 +380,13 @@ fn core1_4664_concurrent_calls_are_serialized() {
     assert_eq!(h.sent().len(), THREADS * CALLS);
 }
 
+/// stop が送る kill（停止の意図つき。SUP-9・#4692）。
 fn kill_body(id: &str, signal: u8) -> RuntimeRequest {
     RuntimeRequest::Kill(KillBody {
         id: rid(id),
         signal: RuntimeSignal::new(signal).unwrap(),
         target: RuntimeKillTarget::Init,
+        stop_intent: true,
     })
 }
 
@@ -529,6 +543,26 @@ fn repair5_4692_stop_does_not_sigkill_on_state_timeout_within_grace() {
         other => panic!("unexpected request: {other:?}"),
     });
     let stop = StopRequest::new(cid("web"), Duration::from_secs(24 * 60 * 60)).unwrap();
+    assert_eq!(
+        h.runtime.stop(&stop).unwrap_err().code(),
+        ErrorCode::Timeout
+    );
+    assert_eq!(h.sent(), vec![kill_body("web", 15), state_body("web")]);
+}
+
+/// REPAIR-5・PLUG-1: 猶予（50 ミリ秒）を過ぎてから state が Timeout を返しても、照会の期限切れと取り違えず
+/// SIGKILL を送らずそのエラーを返す（#4692。応答の遅れは偽の plugin が 100 ミリ秒止まって作る）。
+#[test]
+fn repair5_4692_stop_returns_state_timeout_arriving_after_grace() {
+    let h = harness(|req| match req {
+        RuntimeRequest::Kill(_) => Ok(status("web", RuntimeState::Running, Some(42), None, None)),
+        RuntimeRequest::State(_) => {
+            std::thread::sleep(Duration::from_millis(100));
+            Err(PluginError::new(PluginErrorCode::Timeout, "slow"))
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let stop = StopRequest::new(cid("web"), Duration::from_millis(50)).unwrap();
     assert_eq!(
         h.runtime.stop(&stop).unwrap_err().code(),
         ErrorCode::Timeout

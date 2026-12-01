@@ -7,7 +7,6 @@
 //! core の型と DTO の変換と、応答の本体（種別・id・状態と pid / exit_code の組）の検査だけを持つ。
 
 use std::sync::Mutex;
-use std::time::Instant;
 
 use fandhe_container_plugin::{
     CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginCallOutcome, PluginError,
@@ -203,6 +202,7 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
             id: runtime_id(req.id())?,
             signal: runtime_signal(req.signal().as_u8())?,
             target,
+            stop_intent: req.stop_intent(),
         };
         self.status(RuntimeRequest::Kill(body), req.id(), any_state)
     }
@@ -221,27 +221,28 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
     /// 限界: 猶予は最初の kill の応答を受けてから数える。往復は始めたら止められないため、猶予の切れ目で
     /// 照会の往復が飛んでいれば、SIGKILL はその往復の期限（10 秒以内）と後片付け（都度起動の子の終了待ち
     /// 5 秒・回収 2 秒・stderr 0.5 秒）の分まで遅れうる（有界）。先に state を読まないため、停止済み・
-    /// 未起動（created）の扱いは plugin の kill の応答による（created で kill が成功すれば猶予いっぱい照会する）。kill の失敗が `FailedPrecondition`（直前に終わった等）なら state を 1 回読み直し、
+    /// 未起動（created）の扱いは plugin の kill の応答による（created で kill が成功すれば猶予いっぱい
+    /// 照会する）。kill の失敗が `FailedPrecondition`（直前に終わった等）なら state を 1 回読み直し、
     /// stopped ならそれを返す。plugin が kill・state を `Unimplemented` で返す間（plugin-macos。W7）は
-    /// 最初の kill の `Unimplemented` をそのまま返す。kill の DTO は停止の意図を運ばないため、plugin 側は
-    /// この stop を外からの kill と区別できない（トレイトの「停止の意図つき」は plugin 境界では未充足）。
+    /// 最初の kill の `Unimplemented` をそのまま返す。2 回の kill はどちらも停止の意図つき
+    /// （[`KillRequest::with_stop_intent`]・DTO の `stop_intent`）で送り、plugin が外からの kill と区別できる
+    /// ようにする（再起動の方針の対象から外す。SUP-9）。照会の間に state が返した `Timeout` は、経過時間に
+    /// よらず猶予切れとみなさずそのまま返す（plugin の応答は untrusted）。
     fn stop(&self, req: &StopRequest) -> Result<ContainerStatus, TraitError> {
         let id = req.id();
-        let first = self.kill_or_observe_exit(&KillRequest::new(id.clone(), req.signal()))?;
+        let first = self
+            .kill_or_observe_exit(&KillRequest::new(id.clone(), req.signal()).with_stop_intent())?;
         if first.state() == ContainerState::Stopped {
             return Ok(first);
         }
-        if !req.grace().is_zero() {
-            let grace_end = Instant::now()
-                .checked_add(req.grace())
-                .ok_or_else(|| TraitError::new(ErrorCode::Internal, "stop deadline overflow"))?;
-            match wait_exit_by_polling(self, &WaitExitRequest::new(id.clone(), req.grace())?) {
-                // 照会の期限切れだけを猶予切れとみなす。猶予の内に state が返した Timeout はそのまま返す。
-                Err(e) if e.code() == ErrorCode::Timeout && Instant::now() >= grace_end => {}
-                done => return done,
-            }
+        // 照会の期限切れ（None）だけを猶予切れとみなす。state が返した Timeout は経過時間によらずそのまま返す。
+        if !req.grace().is_zero()
+            && let Some(st) =
+                wait_exit_by_polling(self, &WaitExitRequest::new(id.clone(), req.grace())?)?
+        {
+            return Ok(st);
         }
-        self.kill_or_observe_exit(&KillRequest::new(id.clone(), Signal::SIGKILL))
+        self.kill_or_observe_exit(&KillRequest::new(id.clone(), Signal::SIGKILL).with_stop_intent())
     }
 
     fn delete(&self, req: &DeleteRequest) -> Result<DeleteResponse, TraitError> {

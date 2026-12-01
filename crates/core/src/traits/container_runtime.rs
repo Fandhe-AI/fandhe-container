@@ -102,18 +102,21 @@ pub trait ContainerRuntime: Send + Sync {
     /// `Stopped` 以外を返さない契約を負う。plugin 境界の proxy（#1869・#4664）は往復を止められず
     /// 期限と取り消しの刻みを守れないため、#4692 の後続まで `Unimplemented` を返す。
     fn wait_exit(&self, req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
-        wait_exit_by_polling(self, req)
+        wait_exit_by_polling(self, req)?
+            .ok_or_else(|| TraitError::new(ErrorCode::Timeout, "wait exceeded its deadline"))
     }
 }
 
 /// [`ContainerRuntime::wait_exit`] の既定の本体（`state` の照会の繰り返し。REPAIR-3・REPAIR-5）。
 ///
 /// 既定の本体と、`wait_exit` を上書きしたうえで同じ照会を使う実装（plugin 境界の proxy の stop。
-/// W9・#4692）が共有する。契約は [`ContainerRuntime::wait_exit`] の doc のとおり。
+/// W9・#4692）が共有する。契約は [`ContainerRuntime::wait_exit`] の doc のとおりだが、照会自身の期限切れは
+/// `Ok(None)` で返す（`state` が返した `Timeout` の `Err` と区別するため。#4692）。既定の `wait_exit` が
+/// `None` を `Timeout` へ写す。
 pub(crate) fn wait_exit_by_polling<R: ContainerRuntime + ?Sized>(
     rt: &R,
     req: &WaitExitRequest<'_>,
-) -> Result<ContainerStatus, TraitError> {
+) -> Result<Option<ContainerStatus>, TraitError> {
     const CANCEL_SLICE: Duration = Duration::from_millis(10);
     let deadline = Instant::now()
         .checked_add(req.timeout())
@@ -126,14 +129,11 @@ pub(crate) fn wait_exit_by_polling<R: ContainerRuntime + ?Sized>(
         }
         let st = rt.state(&state_req)?;
         if st.state() == ContainerState::Stopped {
-            return Ok(st);
+            return Ok(Some(st));
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(TraitError::new(
-                ErrorCode::Timeout,
-                "wait exceeded its deadline",
-            ));
+            return Ok(None);
         }
         let sleep_end = now + req.poll_interval().min(deadline - now);
         loop {
@@ -534,6 +534,7 @@ pub struct KillRequest {
     id: ContainerId,
     signal: Signal,
     target: KillTarget,
+    stop_intent: bool,
 }
 
 impl KillRequest {
@@ -546,6 +547,7 @@ impl KillRequest {
             id,
             signal,
             target: KillTarget::Init,
+            stop_intent: false,
         }
     }
 
@@ -558,6 +560,7 @@ impl KillRequest {
             id,
             signal,
             target: KillTarget::AllProcesses,
+            stop_intent: false,
         })
     }
 
@@ -587,6 +590,18 @@ impl KillRequest {
     /// 送信先（init のみ / cgroup 全体）を返す。
     pub fn target(&self) -> KillTarget {
         self.target
+    }
+
+    /// 停止の意図つきにする（plugin 境界の proxy の stop が分けて送る kill。SUP-9・#4692）。
+    /// 受け手は意図なしの kill と区別し、再起動の方針の対象から外す（plugin-cri は stop と同じ signaler）。
+    pub fn with_stop_intent(mut self) -> Self {
+        self.stop_intent = true;
+        self
+    }
+
+    /// 停止の意図つきかを返す（既定は偽）。
+    pub fn stop_intent(&self) -> bool {
+        self.stop_intent
     }
 }
 

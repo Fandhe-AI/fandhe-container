@@ -6,6 +6,8 @@
 //! セッションが閉じること、複数スレッドからの呼び出しがデッドロックせず全往復が届くことも見る。
 //! stop が kill・state の往復に分かれる順序と、wait_exit が state の往復だけで終了を待ち、期限・取り消しを往復の
 //! 合間と、他スレッドが握るセッションのロックの取得待ちの間に確かめること（PLUG-1・REPAIR-5・#4692）も見る。
+//! 受け側の kill の DTO → core の要求の変換が、停止の意図と `all_processes` の組をシグナルの送信より前に
+//! 断ること（PLUG-1・SUP-9・#5010）も見る。
 #![cfg(feature = "plugin")]
 
 use std::num::NonZeroU32;
@@ -24,9 +26,10 @@ use fandhe_container_core::traits::{
     StopRequest, WaitExitRequest,
 };
 use fandhe_container_plugin::{
-    ControlMessage, CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginError, PluginErrorCode,
-    RuntimeAnnotations, RuntimeBundle, RuntimeId, RuntimeKillTarget, RuntimeRequest,
-    RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody, decode_message, encode_message,
+    ControlMessage, CreateBody, DeleteBody, Frame, IdBody, KillBody, MessageId, PluginError,
+    PluginErrorCode, RuntimeAnnotations, RuntimeBundle, RuntimeId, RuntimeKillTarget,
+    RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody, decode_message,
+    encode_message,
 };
 
 type Reply = Result<RuntimeResponse, PluginError>;
@@ -782,4 +785,56 @@ fn repair5_4692_wait_exit_honors_deadline_and_cancel_while_session_is_locked() {
         );
     });
     assert_eq!(h.sent(), vec![RuntimeRequest::Ping]);
+}
+
+/// PLUG-1・SUP-9・#5010: ワイヤーで復号できた `all_processes` と `stop_intent: true` の組を、受け側は
+/// kill の DTO → core の要求の変換で断り、シグナルを送らない。意図つきの init の kill は意図を保って届く。
+#[test]
+fn sup9_5010_receiver_rejects_stop_intent_with_all_processes_before_signal() {
+    let sent: Mutex<Vec<KillRequest>> = Mutex::new(Vec::new());
+    // 受け手: フレームを復号し、変換を通ったものだけを「送る」（副作用の記録）。
+    let receive = |frame: &Frame| -> Result<(), ErrorCode> {
+        let Ok(ControlMessage::Request {
+            body: RuntimeRequest::Kill(body),
+            ..
+        }) = decode_message::<RuntimeRequest>(frame)
+        else {
+            panic!("not a kill request");
+        };
+        let req = KillRequest::try_from(&body).map_err(|e| e.code())?;
+        sent.lock().unwrap().push(req);
+        Ok(())
+    };
+    let wire = |target, signal: u8, stop_intent| {
+        encode_message(&ControlMessage::Request {
+            id: MessageId::new(1),
+            body: RuntimeRequest::Kill(KillBody {
+                id: rid("web-1"),
+                signal: RuntimeSignal::new(signal).unwrap(),
+                target,
+                stop_intent,
+            }),
+        })
+        .unwrap()
+    };
+
+    let bad = wire(RuntimeKillTarget::AllProcesses, 9, true);
+    assert!(
+        std::str::from_utf8(bad.payload())
+            .unwrap()
+            .contains(r#""target":"all_processes","stop_intent":true"#)
+    );
+    assert_eq!(receive(&bad), Err(ErrorCode::InvalidArgument));
+    assert_eq!(sent.lock().unwrap().len(), 0);
+
+    assert_eq!(receive(&wire(RuntimeKillTarget::Init, 15, true)), Ok(()));
+    let id = ContainerId::new("web-1").unwrap();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec![
+            KillRequest::new(id, Signal::SIGTERM)
+                .with_stop_intent()
+                .unwrap()
+        ]
+    );
 }

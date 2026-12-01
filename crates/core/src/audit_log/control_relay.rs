@@ -1,4 +1,4 @@
-//! 複数スレッドのプロセスから制御チャネルの拒否と seccomp の拒否を期限付きで永続化する中継（Linux。SEC-4・REPAIR-5・SUP-1・SEC-1・#2058）。
+//! 複数スレッドのプロセスから制御チャネルの拒否と seccomp の拒否を期限付きで永続化する中継（Linux・macOS。SEC-4・REPAIR-5・SUP-1・SEC-1・#2058・#4689）。
 //!
 //! # 役割
 //!
@@ -27,7 +27,9 @@
 //!   pod の namespace join の受理と拒否。結果は閉じた表 `PodNamespaceJoinOutcome::ALL` で、パスは持たない）・
 //!   [`AuditEvent::NetnsJoin`]（#3069。init 所有の netns への参加指定の受理と拒否。結果は閉じた表 `NetnsJoinOutcome::ALL`）・
 //!   [`AuditEvent::ExecTarget`]（#4819。start の作業スレッドが出す pid の TARGET の解決の拒否。理由は閉じた表
-//!   `ViolationReason::EXEC_TARGET_REASONS`）の記録だけ（他の層と、表に無い理由の `Mount`・`PastaVerify`・`ExecTarget` は
+//!   `ViolationReason::EXEC_TARGET_REASONS`）の記録だけ。理由つきの `Mount`・`PodNamespaceJoin`・`NetnsJoin`・`ExecTarget` は
+//!   Linux でしか起きない（exec・pod・netns が Linux 限定）ため Linux だけが運び、macOS では `InvalidArgument`（枠が届いても
+//!   壊れた枠として捨てる。#4689）（他の層と、表に無い理由の `Mount`・`PastaVerify`・`ExecTarget` は
 //!   `InvalidArgument`。理由トークンは静的文字列の開いた語彙で、復号側が閉じた表へ戻せるものだけを運ぶ。それ以外の
 //!   理由つきの記録は単一スレッドの launch が `FileAuditSink` へ直接出す）。時刻・PID・
 //!   コンテナ ID・理由トークン（seccomp は種別トークンと syscall 番号・arch）を固定の枠で送り、helper が [`AuditRecord`] を
@@ -40,6 +42,12 @@
 //!   副原因 `ErrorDetail::IsolationForkAgain` を付けて返す（helper が通知 1 行を出せなくても種別が呼び出し元の
 //!   構造化ログに残る。SEC-4・REPAIR-2・REPAIR-4・#4702）。未知の値は従来の失敗として扱う
 //! - 親が終了すると socketpair が EOF になり helper も終了する。drop でも SIGKILL して回収を試みる
+//! - helper の pid は、一度「未回収の自分の子」と確かめられなくなったら（回収済み・`ECHILD`・失敗）回収済みの印を立て、
+//!   以後は `waitpid` も kill もしない（回収後に pid が再利用されると、別の子を回収・kill し得るため。SUP-1・SEC-4・#4689）
+//! - macOS（pidfd が無い）: kill は `waitpid(WNOHANG)` で未回収と確かめた直後の pid へ送る。構築は SIGCHLD が自動回収
+//!   （`SIG_IGN`・`SA_NOCLDWAIT`）か独自ハンドラなら `Unavailable` で拒否する（`FileAuditSink` と同じ検査。helper が回収されるまで
+//!   ゾンビとして pid を保持することが前提）。構築の後に呼び出しプロセスが SIGCHLD を変えないこと（変えると helper の終了と同時に
+//!   回収され、pid が自分の別の子へ再利用され得る）
 //! - [`ControlAuditRelay::spawn_ignoring_stop_signals`]（#3300。plugin-cri と supervisor が使う〔#3415〕）の helper は SIGTERM・SIGINT を無視する（グループ・cgroup 宛ての
 //!   停止で先に死なない）。終わるのは本体の終了（EOF）か SIGKILL のとき。本体が死んだ後の残存は最悪 [`RECORD_WAIT_LIMIT`]
 //!
@@ -79,7 +87,8 @@ const ACK_FAIL_FORK_AGAIN: u8 = 2;
 const CLOSE_FDS_FAILED_EXIT: i32 = 3;
 /// helper が停止シグナル（SIGTERM・SIGINT）を無視にできなかったときの終了コード（親の `probe` が失敗として検出する）。
 const IGNORE_SIGNALS_FAILED_EXIT: i32 = 4;
-/// helper が起動時の `RLIMIT_NPROC` の soft を設定できなかったときの終了コード（結合試験専用の口だけが設定を求める）。
+/// helper が起動時の `RLIMIT_NPROC` の soft を設定できなかったときの終了コード（結合試験専用の口だけが設定を求める。Linux）。
+#[cfg(target_os = "linux")]
 const NPROC_FAILED_EXIT: i32 = 5;
 /// 回収待ちの上限（drop 時）。
 const REAP_WAIT: Duration = Duration::from_secs(1);
@@ -112,10 +121,11 @@ const TAG_MOUNT_REASON: u8 = 0x85;
 /// 理由つき mount の枠の固定の追加部の長さ（理由の添字 1 ＋ `MOUNT_EXTRA_LEN`）。
 const MOUNT_REASON_EXTRA_LEN: usize = 1 + MOUNT_EXTRA_LEN;
 
-/// 理由つき mount で運べる理由（枠の添字）の閉じた表。start の作業スレッド（複数スレッド）が出す
+/// 理由つき mount で運べる理由（枠の添字）の閉じた表（Linux。理由の型が Linux 限定の exec にある）。start の作業スレッド（複数スレッド）が出す
 /// rootfs の固定（`RootfsDir::pin`）の検証後の差し替えの 2 理由だけ（SEC-4・SEC-1・#2623）。
 /// 理由トークンは静的文字列の開いた語彙のため、復号側はこの表から静的トークンを引き直す。
 /// 増やすときは表と試験を同時に更新する。
+#[cfg(target_os = "linux")]
 const MOUNT_REASONS: [crate::exec::ViolationReason; 2] = [
     crate::exec::ViolationReason::PathSymlinkOrNotDirectory,
     crate::exec::ViolationReason::PathMissing,
@@ -193,6 +203,7 @@ fn encode(record: &AuditRecord) -> Result<Vec<u8>, TraitError> {
         AuditEvent::Mount { path, reason: None } => {
             return encode_mount(record, path.as_ref());
         }
+        #[cfg(target_os = "linux")]
         AuditEvent::Mount {
             path,
             reason: Some(reason),
@@ -231,6 +242,7 @@ fn encode(record: &AuditRecord) -> Result<Vec<u8>, TraitError> {
             frame.push(index);
             return Ok(frame);
         }
+        #[cfg(target_os = "linux")]
         AuditEvent::PodNamespaceJoin { reason } => {
             let Some(index) = super::PodNamespaceJoinOutcome::ALL
                 .iter()
@@ -247,6 +259,7 @@ fn encode(record: &AuditRecord) -> Result<Vec<u8>, TraitError> {
             frame.push(index);
             return Ok(frame);
         }
+        #[cfg(target_os = "linux")]
         AuditEvent::NetnsJoin { reason } => {
             let Some(index) = super::NetnsJoinOutcome::ALL
                 .iter()
@@ -263,6 +276,7 @@ fn encode(record: &AuditRecord) -> Result<Vec<u8>, TraitError> {
             frame.push(index);
             return Ok(frame);
         }
+        #[cfg(target_os = "linux")]
         AuditEvent::ExecTarget { reason } => {
             let Some(index) = crate::exec::ViolationReason::EXEC_TARGET_REASONS
                 .iter()
@@ -437,7 +451,8 @@ fn encode_mount(record: &AuditRecord, path: Option<&AuditPath>) -> Result<Vec<u8
     Ok(frame)
 }
 
-/// 理由つきの `Mount`（#2623）を枠へ符号化する。理由は閉じた表 `MOUNT_REASONS` の添字で運び、表に無いトークンは拒否する。
+/// 理由つきの `Mount`（#2623。Linux）を枠へ符号化する。理由は閉じた表 `MOUNT_REASONS` の添字で運び、表に無いトークンは拒否する。
+#[cfg(target_os = "linux")]
 fn encode_mount_reason(
     record: &AuditRecord,
     path: Option<&AuditPath>,
@@ -504,6 +519,7 @@ fn decode_plugin_peer(rest: &[u8], id_len: usize) -> Option<(&[u8], AuditEvent)>
 
 /// `rest`（ID の後ろ）から理由つき mount の記録の ID と事象を組み直す。理由は表の静的トークンから作り、
 /// 枠のバイト列から文字列を作らない。壊れた枠・範囲外の添字は `None`。
+#[cfg(target_os = "linux")]
 fn decode_mount_reason(rest: &[u8], id_len: usize) -> Option<(&[u8], AuditEvent)> {
     let (id, after) = rest.split_at_checked(id_len)?;
     let reason = MOUNT_REASONS.get(usize::from(*after.first()?))?;
@@ -526,6 +542,55 @@ fn decode_mount(rest: &[u8], id_len: usize) -> Option<(&[u8], AuditEvent)> {
     Some((id, AuditEvent::Mount { path, reason: None }))
 }
 
+/// Linux でしか起きない記録の種類（理由つき mount・pod の namespace join・netns join・exec の対象）の先頭バイトか。
+const fn is_linux_only_tag(tag: u8) -> bool {
+    matches!(
+        tag,
+        TAG_MOUNT_REASON | TAG_POD_NAMESPACE_JOIN | TAG_NETNS_JOIN | TAG_EXEC_TARGET
+    )
+}
+
+/// `rest`（ID の後ろ）から、追加部が添字 1 バイトの枠の ID と添字を取り出す（長さは `extra` と厳密に一致させる）。
+#[cfg(target_os = "linux")]
+fn split_index_extra(rest: &[u8], id_len: usize, extra: usize) -> Option<(&[u8], usize)> {
+    if rest.len() != id_len.checked_add(extra)? {
+        return None;
+    }
+    let (id, extra) = rest.split_at(id_len);
+    Some((id, usize::from(*extra.first()?)))
+}
+
+/// Linux でしか起きない記録の種類を組み直す。表は閉じた静的な表で、範囲外の添字・壊れた枠は `None`。
+#[cfg(target_os = "linux")]
+fn decode_linux_only(tag: u8, rest: &[u8], id_len: usize) -> Option<(&[u8], AuditEvent)> {
+    match tag {
+        TAG_MOUNT_REASON => decode_mount_reason(rest, id_len),
+        TAG_POD_NAMESPACE_JOIN => {
+            let (id, i) = split_index_extra(rest, id_len, POD_NAMESPACE_JOIN_EXTRA_LEN)?;
+            Some((
+                id,
+                super::PodNamespaceJoinOutcome::ALL.get(i)?.audit_event(),
+            ))
+        }
+        TAG_NETNS_JOIN => {
+            let (id, i) = split_index_extra(rest, id_len, NETNS_JOIN_EXTRA_LEN)?;
+            Some((id, super::NetnsJoinOutcome::ALL.get(i)?.audit_event()))
+        }
+        TAG_EXEC_TARGET => {
+            let (id, i) = split_index_extra(rest, id_len, EXEC_TARGET_EXTRA_LEN)?;
+            let reason = crate::exec::ViolationReason::EXEC_TARGET_REASONS.get(i)?;
+            Some((id, reason.exec_target_audit_event()?))
+        }
+        _ => None,
+    }
+}
+
+/// macOS ではこれらの記録が起きない（符号化側も拒否する）。枠が届いても壊れた枠として捨てる（記録を捏造しない）。
+#[cfg(not(target_os = "linux"))]
+fn decode_linux_only(_tag: u8, _rest: &[u8], _id_len: usize) -> Option<(&[u8], AuditEvent)> {
+    None
+}
+
 /// 枠から記録を組み直す。壊れた枠は `None`（記録を捏造しない）。
 fn decode(frame: &[u8]) -> Option<AuditRecord> {
     let tag = *frame.first()?;
@@ -539,8 +604,6 @@ fn decode(frame: &[u8]) -> Option<AuditRecord> {
     }
     let (id, event) = if tag == TAG_MOUNT {
         decode_mount(rest, id_len)?
-    } else if tag == TAG_MOUNT_REASON {
-        decode_mount_reason(rest, id_len)?
     } else if tag == TAG_PLUGIN_PEER {
         decode_plugin_peer(rest, id_len)?
     } else if tag == TAG_PASTA_VERIFY {
@@ -550,28 +613,8 @@ fn decode(frame: &[u8]) -> Option<AuditRecord> {
         let (id, extra) = rest.split_at(id_len);
         let rejection = PASTA_VERIFY_REJECTIONS.get(usize::from(*extra.first()?))?;
         (id, rejection.audit_event())
-    } else if tag == TAG_POD_NAMESPACE_JOIN {
-        if rest.len() != id_len.checked_add(POD_NAMESPACE_JOIN_EXTRA_LEN)? {
-            return None;
-        }
-        let (id, extra) = rest.split_at(id_len);
-        let outcome = super::PodNamespaceJoinOutcome::ALL.get(usize::from(*extra.first()?))?;
-        (id, outcome.audit_event())
-    } else if tag == TAG_NETNS_JOIN {
-        if rest.len() != id_len.checked_add(NETNS_JOIN_EXTRA_LEN)? {
-            return None;
-        }
-        let (id, extra) = rest.split_at(id_len);
-        let outcome = super::NetnsJoinOutcome::ALL.get(usize::from(*extra.first()?))?;
-        (id, outcome.audit_event())
-    } else if tag == TAG_EXEC_TARGET {
-        if rest.len() != id_len.checked_add(EXEC_TARGET_EXTRA_LEN)? {
-            return None;
-        }
-        let (id, extra) = rest.split_at(id_len);
-        let reason =
-            crate::exec::ViolationReason::EXEC_TARGET_REASONS.get(usize::from(*extra.first()?))?;
-        (id, reason.exec_target_audit_event()?)
+    } else if is_linux_only_tag(tag) {
+        decode_linux_only(tag, rest, id_len)?
     } else if tag == TAG_SECCOMP {
         // 長さは厳密に一致させる（余りも不足も壊れた枠）。
         if rest.len() != id_len.checked_add(SECCOMP_EXTRA_LEN)? {
@@ -682,6 +725,11 @@ struct State {
 pub struct ControlAuditRelay {
     state: Mutex<State>,
     pid: u32,
+    /// 回収済みの印（[`poll_unless_reaped`]）。真になったら `pid` へ `waitpid` も kill もしない。鍵は確認と kill の間に
+    /// 別の呼び出しが回収しないよう、両者を 1 回の保持で行うためのもの（SUP-1・SEC-4・#4689）。
+    reaped: Mutex<bool>,
+    /// fork 直後に開いた pidfd（Linux。開けなければ `None` で pid へ送る）。macOS は pidfd が無い。
+    #[cfg(target_os = "linux")]
     pidfd: Option<OwnedFd>,
 }
 
@@ -720,7 +768,7 @@ impl ControlAuditRelay {
     /// `soft` にしてから動く（hard は変えない。helper の中の主経路の実 fork の `EAGAIN` の再現用。
     /// `tests/audit_sink_isolation.rs`。#4702・SEC-4）。上限は起動時に決まり、リレーの通信には試験用の要求を持たない。
     /// helper が上限を変えられなければ [`NPROC_FAILED_EXIT`] で終わり、以後の記録は helper 不在の失敗になる。
-    #[cfg(feature = "exec-test-support")]
+    #[cfg(all(target_os = "linux", feature = "exec-test-support"))]
     #[doc(hidden)]
     pub fn spawn_with_helper_nproc_soft_for_test(
         sink: FileAuditSink,
@@ -729,14 +777,21 @@ impl ControlAuditRelay {
         Self::spawn_inner(sink, false, Some(soft))
     }
 
-    /// `helper_nproc_soft` は結合試験専用の口（`ControlAuditRelay::spawn_with_helper_nproc_soft_for_test`）だけが
-    /// `Some` を渡す。
+    /// `helper_nproc_soft` は結合試験専用の口（`ControlAuditRelay::spawn_with_helper_nproc_soft_for_test`。Linux）だけが
+    /// `Some` を渡す（macOS では常に `None`）。
     fn spawn_inner(
         sink: FileAuditSink,
         ignore_stop: bool,
         helper_nproc_soft: Option<u64>,
     ) -> Result<Self, TraitError> {
         let unavailable = || err(ErrorCode::Unavailable, "failed to start the audit relay");
+        // macOS には pidfd が無い。SIGCHLD が自動回収か独自ハンドラだと helper が終了と同時に回収されて pid が再利用され得る
+        // ため、fork の前に拒否する（`FileAuditSink` と同じ検査。検査から fork までに disposition を変えられるのは、fork が
+        // 通る単一スレッドの呼び出しスレッドだけ。CORE-1・#4689）。
+        #[cfg(target_os = "macos")]
+        if !matches!(sys::child_signal_auto_reaps(), Ok(false)) {
+            return Err(unavailable());
+        }
         let (parent, child) = UnixStream::pair().map_err(|_| unavailable())?;
         let parent = dup_high(parent).ok_or_else(unavailable)?;
         let child = dup_high(child).ok_or_else(unavailable)?;
@@ -745,11 +800,14 @@ impl ControlAuditRelay {
                 if ignore_stop && sys::ignore_stop_signals().is_err() {
                     return IGNORE_SIGNALS_FAILED_EXIT;
                 }
+                #[cfg(target_os = "linux")]
                 if let Some(soft) = helper_nproc_soft
                     && set_own_nproc_soft(soft).is_err()
                 {
                     return NPROC_FAILED_EXIT;
                 }
+                #[cfg(not(target_os = "linux"))]
+                let _ = helper_nproc_soft;
                 if sys::close_fds_from_except(3, child.as_fd()).is_err() {
                     return CLOSE_FDS_FAILED_EXIT;
                 }
@@ -767,11 +825,12 @@ impl ControlAuditRelay {
             }
             Err(_) => return Err(unavailable()),
         };
-        // 回収前に開く（以後 pid が再利用されても元の子を指す）。
+        // 回収前に開く（以後 pid が再利用されても元の子を指す。Linux）。
         // 開いた後に未回収の自分の子だと確かめる。SIGCHLD が SIG_IGN／SA_NOCLDWAIT だと fork から
         // pidfd_open までの間に自動回収・PID 再利用が起き得る。確認できなければ helper は既に終了して
         // いる（または自分の子でない）ため、pidfd も数値 pid も保持せず起動失敗にする（どの経路でも
         // 送信・wait しない。fail-closed。回収済みなので回収の後始末は不要。SUP-1・SEC-4・CORE-1）。
+        #[cfg(target_os = "linux")]
         let pidfd = sys::pidfd_open(pid).ok();
         if !is_unreaped_own_child(sys::wait_pid_nohang(pid)) {
             return Err(unavailable());
@@ -782,6 +841,8 @@ impl ControlAuditRelay {
                 broken: false,
             }),
             pid,
+            reaped: Mutex::new(false),
+            #[cfg(target_os = "linux")]
             pidfd,
         })
     }
@@ -792,13 +853,33 @@ impl ControlAuditRelay {
         self.pid
     }
 
-    /// helper を SIGKILL する。どの経路でも、未回収の自分の子と確認できた場合だけ送る
-    /// （pidfd があればそれへ、無ければ pid へ。確認できなければ送らない。SUP-1・SEC-4）。
+    /// helper を SIGKILL する。どの経路でも、回収済みの印が無く、未回収の自分の子と確認できた場合だけ送る
+    /// （Linux は pidfd があればそれへ、無ければ pid へ。macOS は pid へ。確認できなければ送らない。SUP-1・SEC-4・#4689）。
+    /// 確認と送信は回収済みの印の鍵を持ったまま行う（間に別の呼び出しが回収して pid が再利用される窓を作らない）。
     fn kill_helper(&self) {
-        kill_if_unreaped(sys::wait_pid_nohang(self.pid), || match &self.pidfd {
+        // poison は確認と送信の途中の panic でしか起きない。状態が分からないので触れない（fail-closed）。
+        let Ok(mut reaped) = self.reaped.lock() else {
+            return;
+        };
+        if poll_unless_reaped(&mut reaped, || sys::wait_pid_nohang(self.pid)) {
+            let _ = self.send_kill();
+        }
+    }
+
+    /// 確認済みの helper へ SIGKILL を送る（Linux。pidfd があればそれへ、無ければ pid へ）。
+    #[cfg(target_os = "linux")]
+    fn send_kill(&self) -> Result<(), sys::SysError> {
+        match &self.pidfd {
             Some(fd) => sys::pidfd_send_signal(fd.as_fd(), sys::Signal::Kill),
             None => sys::kill_pid(self.pid, sys::Signal::Kill),
-        });
+        }
+    }
+
+    /// 確認済みの helper へ SIGKILL を送る（macOS。pidfd が無いので pid へ。helper は回収されるまでゾンビとして
+    /// pid を保持し、確認から送信までに回収されない〔回収するのは本型だけで、鍵を持っている〕）。
+    #[cfg(target_os = "macos")]
+    fn send_kill(&self) -> Result<(), sys::SysError> {
+        sys::kill_pid(self.pid, sys::Signal::Kill)
     }
 }
 
@@ -808,16 +889,21 @@ fn is_unreaped_own_child(polled: Result<Option<i32>, sys::SysError>) -> bool {
     matches!(polled, Ok(None))
 }
 
-/// 未回収の自分の子と確認できた場合だけ `send` を呼ぶ。呼んだら true。
-fn kill_if_unreaped<E>(
-    polled: Result<Option<i32>, sys::SysError>,
-    send: impl FnOnce() -> Result<(), E>,
+/// 回収済みの印 `reaped` が無いときだけ `poll`（`wait_pid_nohang`）を呼び、未回収の自分の子なら true を返す。
+/// それ以外（回収した・`ECHILD`・失敗）なら印を立てて false。印が立った後は `poll` を呼ばない（回収後に pid が
+/// 再利用されると、同じ pid への `waitpid` と kill が別の子に当たるため。SUP-1・SEC-4・#4689）。
+fn poll_unless_reaped(
+    reaped: &mut bool,
+    poll: impl FnOnce() -> Result<Option<i32>, sys::SysError>,
 ) -> bool {
-    if !is_unreaped_own_child(polled) {
+    if *reaped {
         return false;
     }
-    let _ = send();
-    true
+    let unreaped = is_unreaped_own_child(poll());
+    if !unreaped {
+        *reaped = true;
+    }
+    unreaped
 }
 
 impl ControlAuditRelay {
@@ -912,7 +998,8 @@ impl ControlAuditRelay {
 }
 
 /// helper 側: 自分の `RLIMIT_NPROC` の soft だけを `soft` にする（hard は変えない。#4702・SEC-4）。呼ぶのは
-/// 結合試験専用の起動口 `ControlAuditRelay::spawn_with_helper_nproc_soft_for_test` から起こした helper だけ。
+/// 結合試験専用の起動口 `ControlAuditRelay::spawn_with_helper_nproc_soft_for_test` から起こした helper だけ（Linux）。
+#[cfg(target_os = "linux")]
 fn set_own_nproc_soft(soft: u64) -> Result<(), sys::SysError> {
     let kind = crate::rlimits::RlimitKind::Nproc;
     let (_, hard) = sys::get_rlimit_self(kind)?;
@@ -965,9 +1052,13 @@ impl AuditSink for ControlAuditRelay {
 impl Drop for ControlAuditRelay {
     fn drop(&mut self) {
         self.kill_helper();
+        let pid = self.pid;
+        let Ok(reaped) = self.reaped.get_mut() else {
+            return;
+        };
         let end = Instant::now() + REAP_WAIT;
         while Instant::now() < end {
-            if !matches!(sys::wait_pid_nohang(self.pid), Ok(None)) {
+            if !poll_unless_reaped(reaped, || sys::wait_pid_nohang(pid)) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -1026,6 +1117,8 @@ mod tests {
                 broken: false,
             }),
             pid: 0x3fff_fff0,
+            reaped: Mutex::new(false),
+            #[cfg(target_os = "linux")]
             pidfd: None,
         });
         let holder = std::sync::Arc::clone(&relay);
@@ -1059,37 +1152,44 @@ mod tests {
         assert!(peer.read(&mut buf).is_err());
     }
 
-    /// SUP-1・SEC-4・CORE-1: 確認できない場合は送信 0 回（pidfd・pid どちらの送信手段でも同じ）。
+    /// SUP-1・SEC-4・#4689: 未回収（`Ok(None)`）の間は毎回確かめ、印は立てない。
     #[test]
-    fn kill_if_unreaped_unverified_sends_zero_times() {
-        let mut sent = 0;
-        let r = kill_if_unreaped(Err(sys::SysError::Os(10)), || {
-            sent += 1;
-            Ok::<(), ()>(())
-        });
-        assert_eq!((r, sent), (false, 0));
+    fn poll_unless_reaped_polls_every_time_while_unreaped() {
+        let mut reaped = false;
+        let mut polls = 0;
+        for _ in 0..3 {
+            assert!(poll_unless_reaped(&mut reaped, || {
+                polls += 1;
+                Ok(None)
+            }));
+        }
+        assert_eq!((reaped, polls), (false, 3));
     }
 
-    /// SUP-1・SEC-4: 未回収と確認できない場合（ECHILD・他エラー・回収済み）は送信しない。
+    /// SUP-1・SEC-4・#4689（点検の 2-b）: 回収した・`ECHILD`・他の失敗のどれでも印が立ち、以後は `waitpid` を
+    /// 呼ばない（回収後に pid が再利用されると、同じ pid への確認と kill が別の子に当たるため）。
     #[test]
-    fn kill_if_unreaped_sends_only_for_unreaped_child() {
-        let mut sent = 0;
-        assert!(kill_if_unreaped(Ok(None), || {
-            sent += 1;
-            Ok::<(), ()>(())
-        }));
-        assert_eq!(sent, 1);
-        for polled in [
+    fn poll_unless_reaped_never_touches_the_pid_after_reaping() {
+        for first in [
             Ok(Some(0)),
             Err(sys::SysError::Os(10)),
             Err(sys::SysError::Os(22)),
         ] {
-            assert!(!kill_if_unreaped(polled, || {
-                sent += 1;
-                Ok::<(), ()>(())
+            let mut reaped = false;
+            let mut polls = 0;
+            assert!(!poll_unless_reaped(&mut reaped, || {
+                polls += 1;
+                first
             }));
+            // 再利用された pid が未回収の子に見えても、確認そのものを呼ばない。
+            for _ in 0..3 {
+                assert!(!poll_unless_reaped(&mut reaped, || {
+                    polls += 1;
+                    Ok(None)
+                }));
+            }
+            assert_eq!((reaped, polls), (true, 1));
         }
-        assert_eq!(sent, 1);
     }
 
     fn sample(rejection: ControlPeerRejection, id: Option<&str>) -> AuditRecord {
@@ -1243,6 +1343,7 @@ mod tests {
         assert!(decode(&none_with_len).is_none());
     }
 
+    #[cfg(target_os = "linux")]
     fn reason_sample(
         path: Option<AuditPath>,
         reason: &'static str,
@@ -1264,6 +1365,7 @@ mod tests {
 
     /// SEC-4・#2623: 閉じた表の理由つき mount は枠を往復し、理由・ID・PID が一致する。
     #[test]
+    #[cfg(target_os = "linux")]
     fn sec4_2623_mount_with_closed_reason_round_trips() {
         for r in MOUNT_REASONS {
             for path in [None, Some(AuditPath::new("/a/b"))] {
@@ -1293,6 +1395,7 @@ mod tests {
 
     /// SEC-4・#2623: 表に無い理由の mount は運ばない（静的トークンを復号側で戻せない）。
     #[test]
+    #[cfg(target_os = "linux")]
     fn sec4_2623_mount_with_reason_outside_table_is_rejected() {
         for reason in ["x", "rootfs_is_host_root", "path_not_absolute"] {
             let rec = reason_sample(None, reason, None);
@@ -1302,6 +1405,7 @@ mod tests {
 
     /// REPAIR-2・#2623: 範囲外の添字・長さの食い違いは復号しない（記録を捏造しない）。
     #[test]
+    #[cfg(target_os = "linux")]
     fn repair2_2623_malformed_mount_reason_frames_are_not_decoded() {
         let rec = reason_sample(None, MOUNT_REASONS[0].as_str(), Some("c1"));
         let frame = encode(&rec).unwrap();
@@ -1318,6 +1422,7 @@ mod tests {
 
     /// 表の一貫性: 各理由は exec worker の写像でパスなしの理由つき Mount になる（start の記録と同じ写像）。
     #[test]
+    #[cfg(target_os = "linux")]
     fn sec4_2623_reason_table_matches_exec_worker_mapping() {
         for r in MOUNT_REASONS {
             match r.exec_worker_audit_event() {
@@ -1406,6 +1511,7 @@ mod tests {
     /// SEC-4・ERR-4・REPAIR-3・#3209: 段つきの記録を中継の枠へ通すと段は落ちる（枠は段の有無でバイト同一で、
     /// 復号後の記録は段なし・他の値は一致）。拒否ではなく落とすのは、記録そのものを失わないため。
     #[test]
+    #[cfg(target_os = "linux")]
     fn sec4_err4_3209_stage_is_dropped_by_relay_frame() {
         use super::super::AuditStage;
         use crate::exec::IsolationStage;
@@ -1442,6 +1548,34 @@ mod tests {
         }
     }
 
+    /// SEC-4・#4689: macOS では Linux だけの記録の種類（理由つき Mount）を符号化せず `InvalidArgument` を返し、
+    /// Linux だけのタグを付けた枠は復号しない（壊れた枠として捨てる）。
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn sec4_4689_linux_only_kinds_are_not_carried_off_linux() {
+        let rec = AuditRecord::new(
+            AuditTimestamp::from_unix_duration(Duration::new(5, 6)),
+            AuditPid::new(7).unwrap(),
+            AuditEvent::Mount {
+                path: None,
+                reason: Some(super::super::AuditReason::new("path_missing")),
+            },
+        );
+        assert_eq!(encode(&rec).unwrap_err().code(), ErrorCode::InvalidArgument);
+        let frame = encode(&mount_sample(None, Some("c1"))).unwrap();
+        for tag in [
+            TAG_MOUNT_REASON,
+            TAG_POD_NAMESPACE_JOIN,
+            TAG_NETNS_JOIN,
+            TAG_EXEC_TARGET,
+        ] {
+            assert!(is_linux_only_tag(tag));
+            let mut f = frame.clone();
+            f[0] = tag;
+            assert!(decode(&f).is_none(), "tag {tag}");
+        }
+    }
+
     fn exit_signal_sample(signal: i32, target: i32, id: Option<&str>) -> AuditRecord {
         let r = AuditRecord::new(
             AuditTimestamp::from_unix_duration(Duration::new(1_700_000_000, 9)),
@@ -1460,6 +1594,7 @@ mod tests {
     /// SEC-4・SEC-5・NET-3・#2872: pod_namespace_join の枠は 11 結果すべてで理由・コンテナ ID・PID・時刻が往復で一致し、
     /// 壊れた枠(不足・余り・表外の添字)は記録にならず、表に無い理由は符号化を拒否する。
     #[test]
+    #[cfg(target_os = "linux")]
     fn sec4_2872_pod_namespace_join_frame_round_trips() {
         for outcome in super::super::PodNamespaceJoinOutcome::ALL {
             let rec = AuditRecord::new(
@@ -1505,6 +1640,7 @@ mod tests {
     /// SEC-4・SUP-6・CRI-2・#4819: exec_target の枠は 12 理由すべてで理由・コンテナ ID・PID・時刻が往復で一致し、
     /// 壊れた枠（不足・余り・表外の添字）は記録にならず、表に無い理由は符号化を拒否する。
     #[test]
+    #[cfg(target_os = "linux")]
     fn sec4_4819_exec_target_frame_round_trips() {
         use crate::exec::ViolationReason;
         for reason in ViolationReason::EXEC_TARGET_REASONS {
@@ -1554,6 +1690,7 @@ mod tests {
     /// SEC-4・NET-1・SEC-1・#3069: netns_join の枠は 8 結果すべてで理由・コンテナ ID・PID・時刻が往復で一致し、
     /// 壊れた枠(不足・余り・表外の添字)は記録にならず、表に無い理由は符号化を拒否する。
     #[test]
+    #[cfg(target_os = "linux")]
     fn sec4_3069_netns_join_frame_round_trips() {
         for outcome in super::super::NetnsJoinOutcome::ALL {
             let rec = AuditRecord::new(

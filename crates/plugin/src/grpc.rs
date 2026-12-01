@@ -888,47 +888,7 @@ mod uds {
         peer_reject: PeerRejectBackoff,
     }
 
-    /// accept エラー後のバックオフ。
-    const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
-    /// 待たずに処理する連続 peer 拒否の件数（単発の拒否で正当な接続を遅らせない）。
-    const PEER_REJECT_BACKOFF_FREE: u32 = 3;
-    /// peer 拒否が `PEER_REJECT_BACKOFF_FREE` 件を超えた最初の待ち。
-    const PEER_REJECT_BACKOFF_BASE: Duration = Duration::from_millis(10);
-    /// peer 拒否のバックオフの上限。拒否の連打の最中に正当な同 UID の client が受ける追加遅延の
-    /// 最悪値でもある（client の接続期限の既定より十分小さい）。
-    const PEER_REJECT_BACKOFF_MAX: Duration = Duration::from_millis(500);
-
-    /// peer 拒否の連続回数と待ちを決める状態機械（PLUG-12・REPAIR-5）。`UdsIncoming::poll_next` が使う。
-    ///
-    /// 別 UID の相手が接続と切断を繰り返しても受け付けが空回りしないよう、連続拒否が
-    /// `PEER_REJECT_BACKOFF_FREE` 件を超えたら `BASE` 起点で倍々に待ち、`MAX` で頭打ちにする。
-    /// 解除は「peer 照合に合格した接続の受理」だけで行う。待ち行列が空（`Pending`）になった時点では
-    /// 解除しない。相手が間を空けて 1 接続ずつ繰り返すと毎回解除されて抑止が効かなくなるため。
-    #[derive(Debug, Default)]
-    pub(super) struct PeerRejectBackoff {
-        streak: u32,
-    }
-
-    impl PeerRejectBackoff {
-        /// 拒否を 1 件数え、(連続回数, この拒否の後の待ち) を返す。演算は飽和で panic しない。
-        pub(super) fn on_rejection(&mut self) -> (u32, Duration) {
-            self.streak = self.streak.saturating_add(1);
-            let over = self.streak.saturating_sub(PEER_REJECT_BACKOFF_FREE);
-            if over == 0 {
-                return (self.streak, Duration::ZERO);
-            }
-            let factor = 1u32.checked_shl(over.saturating_sub(1)).unwrap_or(u32::MAX);
-            let wait = PEER_REJECT_BACKOFF_BASE
-                .checked_mul(factor)
-                .map_or(PEER_REJECT_BACKOFF_MAX, |d| d.min(PEER_REJECT_BACKOFF_MAX));
-            (self.streak, wait)
-        }
-
-        /// 合格した接続を受理したので連続回数を戻す。
-        pub(super) fn on_accepted(&mut self) {
-            self.streak = 0;
-        }
-    }
+    use crate::peer_backoff::{ACCEPT_ERROR_BACKOFF, PeerRejectBackoff};
 
     impl UdsIncoming {
         /// bind 済みの `listener` を incoming にする。fd の dup・tokio 化に失敗したら `Internal`。
@@ -988,7 +948,7 @@ mod uds {
         /// 試験用: 現在の連続 peer 拒否回数。
         #[cfg(test)]
         pub(super) fn peer_reject_streak(&self) -> u32 {
-            self.peer_reject.streak
+            self.peer_reject.streak()
         }
 
         /// 試験用: peer 拒否または accept エラーの待ちが残っているか。
@@ -1666,51 +1626,6 @@ mod uds_peer_auth_tests {
             *events.lock().unwrap(),
             vec![(PeerAuthOp::Connect, PeerAuthRejectReason::UidMismatch)]
         );
-    }
-
-    /// PLUG-12・REPAIR-5: 待ちの表を具体値で照合する。
-    #[test]
-    fn plug12_peer_reject_backoff_schedule() {
-        let mut b = super::uds::PeerRejectBackoff::default();
-        let ms = Duration::from_millis;
-        let want = [
-            (1, 0),
-            (2, 0),
-            (3, 0),
-            (4, 10),
-            (5, 20),
-            (6, 40),
-            (7, 80),
-            (8, 160),
-            (9, 320),
-            (10, 500),
-            (11, 500),
-            (12, 500),
-        ];
-        for (n, w) in want {
-            assert_eq!(b.on_rejection(), (n, ms(w)));
-        }
-    }
-
-    /// PLUG-12・REPAIR-5: 回数が増えても panic せず上限の待ちになる。
-    #[test]
-    fn plug12_peer_reject_backoff_saturates() {
-        let mut b = super::uds::PeerRejectBackoff::default();
-        for _ in 0..200 {
-            b.on_rejection();
-        }
-        assert_eq!(b.on_rejection(), (201, Duration::from_millis(500)));
-    }
-
-    /// PLUG-12: 受理で連続回数が戻る。
-    #[test]
-    fn plug12_peer_reject_backoff_resets_on_accept() {
-        let mut b = super::uds::PeerRejectBackoff::default();
-        for _ in 0..5 {
-            b.on_rejection();
-        }
-        b.on_accepted();
-        assert_eq!(b.on_rejection(), (1, Duration::ZERO));
     }
 
     /// PLUG-12・REPAIR-5・REPAIR-4: 実ソケットで連続拒否に待ちが入り、正当な接続で解除される。

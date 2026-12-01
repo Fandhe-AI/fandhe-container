@@ -36,6 +36,8 @@ PLUG-11 の既定の検証方式は「許可済み sha256 ハッシュ一覧に�
 
 パス（案 A）: Linux の system は `/usr/libexec/fandhe-container/plugins/`、user は `<XDG_DATA_HOME>/fandhe-container/plugins/`。macOS は #1539 の探索先（`/usr/local/libexec/...`、user は `$XDG_DATA_HOME` の下、無ければ `~/Library/Application Support/...`）。
 
+- 既定のパスは `plugin_discovery::default_allowlist_paths` が探索先と同じ解決から返す（I2・#4669）。Windows・その他は空
+
 合成: **スコープ対応**を推奨する。system の候補は system の一覧、user の候補は user の一覧で照合する。和集合（どちらかにあれば可）は単純だが、user の一覧で system の候補を通せてしまい、`PATH` 由来の候補のスコープも決まらない。
 
 ### 3.2 指定方法
@@ -46,16 +48,20 @@ PLUG-11 の既定の検証方式は「許可済み sha256 ハッシュ一覧に�
 
 `VerifiedPluginFile` を `verify_file` で得て、その fd から読む（パスを開き直さない）。読む量は `MAX_ALLOWLIST_BYTES + 1` で止め、超えたら上限超過で拒否する（plugin 用の大きな上限は使わない）。読んだバイト列だけを `AllowedPluginHashes::parse` に渡す。本番の生成経路は検証済み fd を受ける 1 つの関数（例 `AllowedPluginHashes::from_verified`）に限り、`parse` は試験と内部用にする。最終要素の symlink は plugin と同じく実体で判定する。所有者は root か実効 UID、group / other 書き込み不可、全祖先も同じ基準とし、sticky bit も例外にしない。
 
+- 実装は `plugin_trust::load_allowlist`（スコープ 1 つ分。結果は `LoadedAllowlist`・失敗は `AllowlistLoadError`）と `AllowedPluginHashes::from_verified`（I3・#4670）。reason は `allowlist_missing` と、失敗の分類ごとの `allowlist_*`。失敗は `AllowlistLoadError::code`（`TraitError` へも同じ code で写す。message はパスを含まない固定文言）で、所有者・モード・ACL は `PERMISSION_DENIED`、種別・パス・symlink・上限超過・構文エラーは `INVALID_ARGUMENT`、open / fstat・読み取りの失敗は `INTERNAL`、未対応は `UNIMPLEMENTED`。呼び出しごとに注入された `OpRecorder` へ `plugin_allowlist_load`（`Missing` を含む `Ok` は成功・`Err` は失敗）と所要時間を記録し（panic の巻き戻しを含む）、`Missing` は内訳として `plugin_allowlist_load_missing` にも所要時間 0 で記録する（REPAIR-4）
+
 ### 3.4 無い・読めない・不正なときの挙動
 
 - 一覧ファイルが無い（ENOENT）: 空の一覧として全件拒否する。ただし理由（`reason`）は区別する（例 `allowlist_missing`）
 - 所有者・モードの不正、読めない、構文エラー、上限超過: エラーで止める。黙って空にしない（改ざんが「登録なし」に見えないようにするため）。それぞれ別の `reason` を付ける
-- 現状の `verify_plugin_dir` / `verify_file` は ENOENT を `Io` に写すので、「無い」を区別する種別（または一覧専用の写像）が要る
+- `verify_plugin_dir` / `verify_file` は ENOENT（宛先の無い symlink を含む）を `PluginTrustErrorKind::NotFound`（reason `not_found`・`ErrorCode::NotFound`）に写す（I1・#4668。以前は `Io`）。一覧の読み込み（I3）はこれを「無い」として扱う
 - CLI: `BackendFailure` に一覧用の種別と固定の英語文言を足す（案 `plugin hash allowlist is missing`・`plugin hash allowlist is untrusted or malformed`）。パス・plugin 名・行番号は出力に出さない（C2 の方針）。#1867 の分類の見直しと並べて決める
 
 ### 3.5 `PATH` 由来の候補
 
 登録前に `PluginDirKind::Path` を除く（推奨。警告の出力は残す）。スコープ対応の合成ではどの一覧にも当てはまらないため。代案は「ハッシュが一致すれば採る（優先度は最低のままで shadow しない）」。この場合、`PATH` に置ける者が一覧の既知ハッシュのバイナリを置くだけで登録できる点は変わらないが、内容は一致しているため実害は限定的である一方、スコープ別の一覧の意味が曖昧になる。推奨案は現在の `backend_failure` の挙動を変える（`plugin_backend.rs` の試験は PATH の候補がレジストリへ届くことを確かめている）ため、変更は実装 issue で試験とともに行う。
+
+- 実装は `DiscoveryReport::registry_without_path`（`PATH` 由来を除いてレジストリを作る。警告は報告に残る）と `ScopedAllowlists`（`load_default` でスコープごとに `load_allowlist` を呼び、`verify_audited` で候補を自分のスコープの一覧だけで照合する。`PATH` 由来は一覧を持たない）（I4・#4671）。CLI の `backend_failure` は前者へ切り替え済みで、`PATH` の候補は名前が一致しても「未導入」になる。一覧の読み込みの CLI 配線は I5
 
 ### 3.6 読む入口とタイミング
 
@@ -131,4 +137,4 @@ MVP では方式を選ぶ設定を置かず `Sha256Allowlist` 固定とする。
 
 - macOS の実機での祖先の所有者・モード（`/usr/local/libexec` 等）は未確認。#1865・#1863 の実装後に確かめる
 - rootful の実行で `HOME` が利用者のディレクトリを指すとき、user スコープの一覧を信頼してよいかは未確認
-- ファイルシステム上で O_NONBLOCK の fd から通常ファイルを読む挙動は Linux では問題ないと考えるが、実装 issue で試験する
+- O_NONBLOCK の fd から通常ファイルを読む挙動: `verify_file` の fd から読む結合試験（`crates/core/tests/plugin_allowlist_load.rs`。I3・#4670）で確かめる。Linux は CI の ubuntu、macOS は手元と main の CI

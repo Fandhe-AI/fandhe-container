@@ -36,7 +36,8 @@ publish = false
 [features]
 default = []
 grpc = ["dep:tonic", "dep:tokio", "dep:hyper-util"]
-# 結合試験用: `UdsIncoming` の期待 UID だけを差し替える口を公開する（#2484・PLUG-12。照合を省く経路ではない）。
+# 結合試験用: `UdsIncoming` と `UdsListener::accept_with_backoff` の期待 UID だけを差し替える口を公開する
+# （#2484・#4684・PLUG-12。照合を省く経路ではない）。
 # 本番の依存（core・plugin-cri・cli）では有効にしない。
 test-support = ["grpc"]
 
@@ -68,6 +69,10 @@ required-features = ["grpc"]
 [[test]]
 name = "grpc_uds"
 required-features = ["grpc"]
+
+[[test]]
+name = "accept_backoff"
+required-features = ["test-support"]
 
 # workspace の lint 設定を継承する（ルート Cargo.toml の [workspace.lints]。#1138）。
 [lints]

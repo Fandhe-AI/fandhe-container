@@ -76,9 +76,10 @@
 //! - 不正な行が 1 件でもあれば全体をエラーにする（部分採用しない。fail-closed）
 //! - 上限は全体 [`MAX_ALLOWLIST_BYTES`]・件数 [`MAX_ALLOWLIST_ENTRIES`]
 //!
-//! [`AllowedPluginHashes::parse`] は **バイト列のみ** を受け取り、パスからのロードは提供しない。
-//! 一覧ファイル自体も信頼できる所有者・group/other 書き込み不可であることを呼び出し側が fd 経由で
-//! 検証した内容だけを渡す契約とする（一覧が書き換え可能だと検証が無効になる）。
+//! [`AllowedPluginHashes::parse`] は **バイト列のみ** を受け取る（試験・内部用）。本番の生成経路は
+//! [`load_allowlist`]（スコープ 1 つ分）と [`AllowedPluginHashes::from_verified`] に限り、一覧ファイルも
+//! plugin と同じ検証（所有者・group/other 書き込み不可・全祖先・symlink は実体）を通した fd だけから
+//! 読む（一覧が書き換え可能だと検証が無効になる。#4670・`docs/design/plugin-hash-allowlist.md` 3.3）。
 //!
 //! # 検証方式の切替点（TASK-122.4・PLUG-11）
 //!
@@ -114,9 +115,10 @@
 //!   Linux ではその fd の実体が実行され、macOS 等は spawn 直前に実体のパスの dev / ino を保持 fd と
 //!   照合する（#1866。残余は確認から exec までの窓での同じ UID / root による差し替えで、脅威の外）。
 //!   ただし本番で起動を呼ぶ配線は未実装（設計は #1869、承認と実装 issue の起票は #2232）
-//! - 許可一覧ファイルの置き場所・指定方法（CLI フラグ / 固定パス）と、一覧ファイル自体の
-//!   所有者・モード検証の配線は未実装（呼び出し側の契約。上記）。設計案は
-//!   `docs/design/plugin-hash-allowlist.md`（設計は #1868、承認の追跡は #2231。オーナー承認待ちで未確定）
+//! - 一覧ファイルの既定パス（`plugin_discovery::default_allowlist_paths`。#4669）と検証済み fd からの
+//!   読み込み（[`load_allowlist`]。#4670）、`PATH` 由来の候補を除いたレジストリとスコープごとの一覧での照合
+//!   （`plugin_discovery::ScopedAllowlists`。#4671）は実装済み。CLI の起動経路で一覧を読んで照合する配線は
+//!   未実装（I5）。設計は `docs/design/plugin-hash-allowlist.md`（#2231 で承認）
 //! - 併用方式（ハッシュ AND 署名）は未実装（切替点は TASK-122.4 で実装済み）
 //! - レジストリへの配線は未実施で、本モジュール単体では未検証候補の登録を防がない
 //! - setuid / setgid ビット・拡張属性は判定対象外（PLUG-11 の記述範囲外）。ACL は macOS のみ拡張 ACL を
@@ -141,7 +143,12 @@ use sha2::{Digest as _, Sha256};
 use crate::plugin_discovery::PluginCandidate;
 use crate::traits::{ErrorCode, TraitError};
 
+mod allowlist;
 mod report;
+pub use allowlist::{
+    ALLOWLIST_LOAD_OP_NAMES, AllowlistLoadError, AllowlistLoadErrorKind, LoadedAllowlist,
+    load_allowlist,
+};
 pub use report::{record_plugin_trust_rejection, verify_candidate_audited};
 
 /// 検証対象の種別（拒否メッセージと種別チェックの切替に使う）。
@@ -172,6 +179,12 @@ pub enum PluginTrustErrorKind {
     InvalidPath,
     /// open / fstat の失敗、または検証中の実体不一致。
     Io,
+    /// 探索先・その祖先・ファイル（宛先の無い symlink を含む）が存在しない（`ENOENT`。PLUG-11・#4668）。
+    ///
+    /// 許可済みハッシュ一覧の「無い」を「読めない・信頼できない」（`Io` ほか）と区別するために `Io` から分けた
+    /// （`docs/design/plugin-hash-allowlist.md` 3.4・(5)(6)）。検証の途中で実体が消えた競合も `ENOENT` ならこれになる。
+    /// どちらも拒否で、受け入れ側に倒れる経路は無い。
+    NotFound,
     /// symlink のループ、またはホップ上限を超えるチェーン（PLUG-11・TASK-122.2）。
     SymlinkLoop,
     /// 非 Linux・対応外アーキテクチャ（同等検証が未実装）。
@@ -231,6 +244,7 @@ impl fmt::Display for PluginTrustError {
             PluginTrustErrorKind::NotDirectory => "not a directory (or a symlink)",
             PluginTrustErrorKind::InvalidPath => "invalid path",
             PluginTrustErrorKind::Io => "failed to open or stat",
+            PluginTrustErrorKind::NotFound => "does not exist",
             PluginTrustErrorKind::SymlinkLoop => "symlink loop or chain too long",
             PluginTrustErrorKind::Unsupported => {
                 "ownership verification is not supported on this platform"
@@ -260,6 +274,7 @@ impl From<PluginTrustError> for TraitError {
             | PluginTrustErrorKind::TooLarge
             | PluginTrustErrorKind::InvalidPath => ErrorCode::InvalidArgument,
             PluginTrustErrorKind::Io => ErrorCode::Internal,
+            PluginTrustErrorKind::NotFound => ErrorCode::NotFound,
             PluginTrustErrorKind::Unsupported
             | PluginTrustErrorKind::VerificationMethodNotImplemented => ErrorCode::Unimplemented,
         };
@@ -482,8 +497,7 @@ impl From<AllowedHashesParseError> for TraitError {
 ///
 /// 設定形式（設定ファイル方式・`sha256sum` 互換テキスト・埋め込みなし）はモジュール doc を参照。
 /// **空の一覧は全件拒否**（fail-closed）。ハッシュは秘密でないため通常の等値比較を使う。
-/// 呼び出し元（plugin 登録経路。配線は後続）は、信頼検証済みの一覧ファイルの内容だけを
-/// [`Self::parse`] へ渡すこと。
+/// 本番の生成経路は [`Self::from_verified`]（[`load_allowlist`] 経由）に限る。[`Self::parse`] は試験・内部用。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowedPluginHashes {
     digests: BTreeSet<Sha256Digest>,
@@ -745,6 +759,7 @@ mod imp {
                 }
             }
             SysError::Os(n) if n == sys::ELOOP => PluginTrustErrorKind::NotRegularFile,
+            SysError::Os(n) if n == sys::ENOENT => PluginTrustErrorKind::NotFound,
             _ => PluginTrustErrorKind::Io,
         }
     }
@@ -755,6 +770,7 @@ mod imp {
             SysError::Unsupported => PluginTrustErrorKind::Unsupported,
             SysError::Os(n) if n == sys::ELOOP => PluginTrustErrorKind::SymlinkLoop,
             SysError::Os(n) if n == sys::ENOTDIR => PluginTrustErrorKind::NotRegularFile,
+            SysError::Os(n) if n == sys::ENOENT => PluginTrustErrorKind::NotFound,
             _ => PluginTrustErrorKind::Io,
         }
     }
@@ -949,7 +965,7 @@ mod imp {
             };
             // 削除済みの実体は `... (deleted)` 付きで返るが、正当な実名が同じ接尾辞を持ちうるため
             // 文字列では判定しない。(6) の検証済み親からの open と保持 fd の dev/ino 照合で
-            // 実体の存在を確かめる（削除済みなら ENOENT か inode 不一致で拒否される）。
+            // 実体の存在を確かめる（削除済みなら ENOENT〔`NotFound`〕か inode 不一致〔`Io`〕で拒否される）。
             if !is_single_component(real_name) {
                 return Err(err(PluginTrustErrorKind::Io));
             }
@@ -1123,6 +1139,7 @@ mod tests {
                 ErrorCode::InvalidArgument,
             ),
             (PluginTrustErrorKind::Io, ErrorCode::Internal),
+            (PluginTrustErrorKind::NotFound, ErrorCode::NotFound),
             (PluginTrustErrorKind::Unsupported, ErrorCode::Unimplemented),
             (
                 PluginTrustErrorKind::HashMismatch,

@@ -243,12 +243,47 @@ fn plug11_task122_1_invalid_inputs() {
     let err = dir
         .verify_file(OsStr::new("fandhe-container-plugin-missing"))
         .expect_err("reject");
-    assert_eq!(err.kind(), PluginTrustErrorKind::Io);
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
     let te: TraitError = err.into();
-    assert_eq!(te.code(), ErrorCode::Internal);
+    assert_eq!(te.code(), ErrorCode::NotFound);
 
     let err = verify_dir(&tmp.0.join("nope")).expect_err("reject");
-    assert_eq!(err.kind(), PluginTrustErrorKind::Io);
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
+    assert_eq!(err.target(), TrustTarget::Directory);
+}
+
+/// PLUG-11・#4668: 存在しない一覧パス（ファイル・探索先・途中の祖先）は `NotFound` で、reason・code は
+/// 権限不正・読めない・上限超過とは別の具体値になる（「無い」を「読めない・不正」と区別する）。
+#[test]
+fn plug11_4668_missing_allowlist_path_is_not_found() {
+    let tmp = setup("nf", 0o755, 0o755);
+    let dir = verify_dir(&tmp.0).expect("dir ok");
+    let err = dir
+        .verify_file(OsStr::new("allowed-sha256sums"))
+        .expect_err("reject");
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
+    assert_eq!(err.target(), TrustTarget::File);
+    assert_eq!(err.path(), tmp.0.join("allowed-sha256sums"));
+    assert_eq!(err.reason(), "not_found");
+    assert_eq!(err.code(), ErrorCode::NotFound);
+    assert_eq!(err.message(), "plugin path does not exist");
+
+    // 途中の祖先が無い探索先も、無い要素のパスを指して NotFound になる。
+    let missing_mid = tmp.0.join("nope");
+    let err = verify_dir(&missing_mid.join("plugins")).expect_err("reject");
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
+    assert_eq!(err.target(), TrustTarget::Directory);
+    assert_eq!(err.path(), missing_mid);
+
+    // 書き込み可の一覧は従来どおり NotFound ではなく GroupOrOtherWritable で拒否する（回帰しない）。
+    let list = tmp.0.join("allowed-sha256sums");
+    fs::write(&list, b"").unwrap();
+    chmod(&list, 0o666);
+    let err = dir
+        .verify_file(OsStr::new("allowed-sha256sums"))
+        .expect_err("reject");
+    assert_eq!(err.kind(), PluginTrustErrorKind::GroupOrOtherWritable);
+    assert_eq!(err.reason(), "group_or_other_writable");
 }
 
 #[test]
@@ -493,7 +528,8 @@ fn plug11_task122_2_rejects_dangling_dir_and_fifo_targets() {
     symlink("missing-target", tmp.0.join("dangling")).unwrap();
     let dir = verify_dir(&tmp.0).expect("dir ok");
     let err = dir.verify_file(OsStr::new("dangling")).expect_err("reject");
-    assert_eq!(err.kind(), PluginTrustErrorKind::Io);
+    // 宛先の無い symlink は「無い」（#4668）。
+    assert_eq!(err.kind(), PluginTrustErrorKind::NotFound);
 
     let sub = tmp.0.join("subdir");
     fs::create_dir(&sub).unwrap();
@@ -885,4 +921,45 @@ mod launch_target {
         let e = hv.into_launch_target().expect_err("script rejected");
         assert_eq!(e.code(), PluginErrorCode::InvalidArgument);
     }
+}
+
+/// PLUG-11・#4670: 一覧は検証済みの fd だけから読む（検証後にパスを差し替えても fd の中身を読む。(4)）。
+/// 上限超過・構文エラーは空にせず止める（(6)）。
+#[test]
+fn plug11_4670_from_verified_reads_fd_not_path() {
+    use super::{AllowedPluginHashes, AllowlistLoadErrorKind, MAX_ALLOWLIST_BYTES};
+    let tmp = setup("fv", 0o755, 0o755);
+    let dir = verify_dir(&tmp.0).expect("dir ok");
+    let list = tmp.0.join("allowed-sha256sums");
+    let name = OsStr::new("allowed-sha256sums");
+    let digest = "ab".repeat(32);
+
+    fs::write(&list, format!("{digest}  p\n")).unwrap();
+    chmod(&list, 0o644);
+    let v = dir.verify_file(name).expect("file ok");
+    // 呼び出し側が先に fd を読んでオフセットが進んでいても、先頭から読む。
+    let mut head = [0u8; 8];
+    v.file().read_exact(&mut head).expect("advance offset");
+    // 検証後にパスの中身を不正な一覧へ差し替える。fd は元の実体を指したまま。
+    let swapped = tmp.0.join("swapped");
+    fs::write(&swapped, b"not-a-digest\n").unwrap();
+    fs::rename(&swapped, &list).unwrap();
+    let h = AllowedPluginHashes::from_verified(v).expect("reads the verified fd");
+    assert_eq!(h.len(), 1);
+
+    // 差し替え後の不正な一覧は構文エラーで止まる。
+    chmod(&list, 0o644);
+    let e = AllowedPluginHashes::from_verified(dir.verify_file(name).unwrap()).unwrap_err();
+    assert_eq!(
+        e.kind(),
+        AllowlistLoadErrorKind::Malformed(super::AllowedHashesParseErrorKind::InvalidDigest)
+    );
+    assert_eq!(e.reason(), "allowlist_invalid_digest");
+
+    // 上限 + 1 バイト（コメント行だけでも）は TooLarge。
+    fs::write(&list, vec![b'#'; MAX_ALLOWLIST_BYTES + 1]).unwrap();
+    let e = AllowedPluginHashes::from_verified(dir.verify_file(name).unwrap()).unwrap_err();
+    assert_eq!(e.kind(), AllowlistLoadErrorKind::TooLarge);
+    assert_eq!(e.reason(), "allowlist_too_large");
+    assert_eq!(e.path(), list);
 }

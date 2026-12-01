@@ -28,7 +28,7 @@
   - 変えた挙動に試験が 1 本も無いものは、「テストとビヘイビア ID の対応」の行に当たるため P1 のまま（#2144 も観点ごとに P1 と書いた項目は下げていない）
   - 指摘しないこと: 上の 3 つに当たり、P1 のまま残すもののどれにも当たらない指摘を P1 以上とすること。P2 として `findings` に入れる
   - 代わりに守る仕組み: P1 のまま残す行・規定（最低限の試験・ID・構造化された戻り値・カウント・構造化エラー）、CI の `make doc`（`RUSTDOCFLAGS="-D warnings"`。守るのは rustdoc の警告だけで、Markdown のリンクは対象外のため上の P2 に含めない）。block-priorities（P0・P1）・ruleset `main-protection`・必須の検査は変えない
-- macOS・Windows の `open_op_log`（`crates/cli/src/commands/create_start.rs`）は、実効 UID の取得と symlink / reparse point の安全な検査が未実装のため `None` を返す（SEC-1・REPAIR-4 の fail-closed）。これにより、記録器へ渡し `export_ops` まで届けた操作の記録が両 OS でファイルに出ないことは、[#4996](https://github.com/Fandhe-AI/fandhe-container/issues/4996) で解くまで指摘の対象外とする。範囲外（従来どおり各行の重さで指摘）: 記録器へ渡さず捨てる、`export_ops` を呼ばない、Linux で出ない、`open_op_log` の fail-closed を緩める変更（オーナー判断 2026-12-01・開発者 yu-doly・[#4995](https://github.com/Fandhe-AI/fandhe-container/pull/4995)・#4996）
+- macOS・Windows の `open_op_log`（`crates/cli/src/commands/create_start.rs`）は、実効 UID の取得と symlink / reparse point の安全な検査が未実装のため `None` を返す（SEC-1・REPAIR-4 の fail-closed）。記録器へ渡し `export_ops` まで届けた操作の記録が両 OS でファイルに出ないのは、この既知の制約による。この制約だけを理由にした「出力されない」指摘は除外せず P2 とし、指摘の中で [#4996](https://github.com/Fandhe-AI/fandhe-container/issues/4996) を挙げる。範囲外（従来どおり各行の重さで指摘）: 記録器へ渡さず捨てる、`export_ops` を呼ばない、Linux で出ない、`open_op_log` の fail-closed を緩める変更（オーナー判断 2026-12-01・開発者 yu-doly・[#4995](https://github.com/Fandhe-AI/fandhe-container/pull/4995)・#4996）
 
 ## 優先度定義
 

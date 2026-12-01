@@ -112,6 +112,20 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
         })
     }
 
+    /// [`Self::ping`] の `TraitError` へ写す前の形（入口の probe が `DataLoss` と plugin の `Internal` を
+    /// 分けるため。`trait_error_from_plugin` はどちらも `Internal` にする。#4705）。
+    pub(crate) fn ping_unmapped(&self) -> Result<(), PluginError> {
+        let mut session = self.session.lock().map_err(|_| {
+            PluginError::new(
+                PluginErrorCode::Unavailable,
+                "plugin backend session is unusable",
+            )
+        })?;
+        session.call_checked(RuntimeRequest::Ping, |r| {
+            matches!(r, RuntimeResponse::Pong).then_some(())
+        })
+    }
+
     fn call<T>(
         &self,
         request: RuntimeRequest,

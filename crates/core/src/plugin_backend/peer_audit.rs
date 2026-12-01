@@ -74,6 +74,36 @@ impl std::fmt::Debug for PeerAuditTarget {
     }
 }
 
+/// 状態ルート直下の `@audit.log` を記録先にした中継を作り、[`PeerAuditTarget::Relay`] を返す（4.7・#4705）。
+///
+/// 呼び出し元: cli の `plugin_backend`（macOS。入口 [`super::open_backend_runtime`] の直前）。`state_root` が `None`
+/// なら `StateRoot::resolve` の既定規則に従う（macOS は既定が無く失敗する。#2431）。
+///
+/// - 呼び出しプロセスが単一スレッドのときだけ作れる（中継の fork の条件。macOS は SIGCHLD が自動回収でないことも）。
+///   作れない・対応外のホストは [`PeerAuditTarget::Unavailable`]（拒否は失敗として数え、固定の 1 行を出す。入口は止めない）
+/// - plugin-cri・supervisor と違い、作った後に `ControlAuditRelay::probe` で記録先を確かめない。probe の書き込み確認は
+///   Linux の `O_TMPFILE` だけで、macOS では常に失敗するため。記録先が書けなければ記録のときに失敗として数えられ、
+///   結果は `Unavailable` と同じ（固定の 1 行。入口は止めない）
+/// - helper は SIGTERM・SIGINT を無視する（[`ControlAuditRelay::spawn_ignoring_stop_signals`]）。cli が停止シグナルを
+///   plugin へ転送して終わる間も、積んだ拒否の送り先が先に死なないため。helper は cli の終了（socketpair の EOF）か
+///   SIGKILL で終わる
+pub fn open_peer_audit_relay(state_root: Option<std::path::PathBuf>) -> PeerAuditTarget {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let relay = crate::audit_log::FileAuditSink::open_in_state_root(state_root)
+            .and_then(ControlAuditRelay::spawn_ignoring_stop_signals);
+        match relay {
+            Ok(relay) => PeerAuditTarget::Relay(Arc::new(relay)),
+            Err(_) => PeerAuditTarget::Unavailable,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = state_root;
+        PeerAuditTarget::Unavailable
+    }
+}
+
 /// [`AuditPeerAuthObserver::flush`] 1 回の結果（件数だけ。パスは載せない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PeerAuditFlush {

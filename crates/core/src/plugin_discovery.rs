@@ -30,7 +30,7 @@
 //!   握りつぶさず返す（fail-closed）
 //! - system と user に同名があれば両方返す。優先順位・重複解決は [`registry`] の責務
 //! - 許可済みハッシュ一覧の既定の置き場所（[`default_allowlist_paths`]。#4669・I2）は各探索先の直下の
-//!   [`ALLOWLIST_FILE_NAME`]。固定パスのみで上書きの経路は無い（#2231 の決定 (1)・(3)）。読み込みは I3（#4670）
+//!   [`ALLOWLIST_FILE_NAME`]。固定パスのみで上書きの経路は無い（#2231 の決定 (1)・(3)）。読み込みは `plugin_trust::load_allowlist`（I3・#4670）
 //!
 //! # 対応 OS
 //!

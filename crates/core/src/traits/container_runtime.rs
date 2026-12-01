@@ -2,7 +2,7 @@
 //!
 //! CRI サーバー層（`fandhe-container-cri`）・将来の containerd shim v2（CRI-5）は、
 //! この内部トレイトを呼ぶアダプタとなる想定（PoC-7 の原案）。実装は本 crate には置かず、
-//! 別プロセス plugin（`fandhe-container-plugin-cri` 等は TASK-114、バックエンド plugin は #1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕）が担い、core 側の
+//! 別プロセス plugin（`fandhe-container-plugin-cri` 等は TASK-114、バックエンド plugin は #1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕）が担い、core 側の
 //! proxy（G8・TASK-107。バックエンド plugin 向けは #1869 の設計の 4.1・4.3）が UDS＋長さ接頭辞フレームの RPC へ変換して
 //! `Box<dyn ContainerRuntime>` として呼び出し側へ渡す（PLUG-1）。
 //!
@@ -25,11 +25,11 @@ pub use crate::oci_runtime::PodShmSource;
 /// 1. 実装は panic せず、すべての結果を `Result` で返す（coding-rust.md）。
 /// 2. 相手の応答を待つ処理（plugin RPC・子プロセスの起動確認等）は無期限に待たず、
 ///    上限時間を超えたら [`ErrorCode::Timeout`] を返す（REPAIR-5）。既定タイムアウト値の
-///    決定は proxy 実装（G8・TASK-107/114）の責務であり、本トレイトは契約のみを定める。
+///    決定は proxy 実装（G8・TASK-107。バックエンド plugin 向けは #1869 の設計の 4.5・W3 #4664）の責務であり、本トレイトは契約のみを定める。
 /// 3. `Send + Sync` を要求する。呼び出し側は `Arc<dyn ContainerRuntime>` として複数スレッド
 ///    から共有できることを前提にしてよい。
 /// 4. 本 crate（core）にはこのトレイトのバックエンドの実装を置かない。実装は plugin 側にある
-///    （PLUG-1・#1869 の設計・TASK-114）。plugin 境界へ転送する proxy
+///    （PLUG-1・#1869 の設計）。plugin 境界へ転送する proxy
 ///    （`plugin_backend::PluginContainerRuntime`。`plugin` feature・#4664）だけは core に置く。
 ///    「実装済みを装わない」という REPAIR-3 の方針に基づく。
 ///    既定メソッド（`wait_exit`）は状態照会だけを使う期限つきの代替で、実装の代わりではない。
@@ -321,7 +321,7 @@ impl CreateRequest {
     ///
     /// `bundle` が絶対パスでない場合は [`ErrorCode::InvalidArgument`] を返す。plugin
     /// プロセスは呼び出し元と作業ディレクトリが異なるため、相対パスは解決先が曖昧になる
-    /// （fail-closed）。rootfs の外を指していないか等の詳しい検証は実装側（#1869 の設計・TASK-114・G3）の
+    /// （fail-closed）。rootfs の外を指していないか等の詳しい検証は実装側（#1869 の設計・G3）の
     /// 責務であり、本トレイトは形式検証のみを行う。
     pub fn new(id: ContainerId, bundle: PathBuf) -> Result<Self, TraitError> {
         if !bundle.is_absolute() {

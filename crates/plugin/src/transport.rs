@@ -2,7 +2,7 @@
 //!
 //! core 側が plugin プロセスからの接続を待ち受ける `UdsListener`（bind / listen / accept）と、
 //! accept / connect で得た検証済み 1 接続を表す `UdsStream` を提供する。待ち受けは core 側
-//! （TASK-109・#1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕・TASK-114）、接続（`UdsStream::connect`）は plugin プロセス側が使う。フレーム符号化（#245・#247）は本型の `Read` / `Write`
+//! （TASK-109・#1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕。core の `plugin_backend`）、接続（`UdsStream::connect`）は plugin プロセス側が使う。フレーム符号化（#245・#247）は本型の `Read` / `Write`
 //! の上に載る。
 //!
 //! # PLUG-12 の保護（本モジュールで実施する範囲）
@@ -27,7 +27,7 @@
 //!   同一 UID は脅威モデル外（socket と同一性の照合は行わず、ディレクトリ fd 基準で名前を操作する）
 //! - peer 認証で拒否した接続は 1 件ごとに監査イベントとして通知する（`crate::audit`。
 //!   `accept` / `connect` は受け手 `PeerAuthObserver` を必須引数に取り、既定の出力先は持たない。
-//!   SEC-4・TASK-124.5・#1388）。永続的な監査ログへの配線は core 側 proxy（#1869 の設計・TASK-114）で未実装（REPAIR-3）
+//!   SEC-4・TASK-124.5・#1388）。永続的な監査ログへの配線は core 側（`plugin_backend::peer_audit`。W5・#4689）で済み
 //! - accept した接続の peer credential（`SO_PEERCRED` / `getpeereid`。`crate::sys`）を検証し、
 //!   自 UID 以外は切断する。公開の [`UdsListener::accept`] は `PermissionDenied` を返す。起動経路
 //!   （`accept_peer_pid`）は UID 不一致も pid 不一致と同様に切断して待ち受けを続け、合算で
@@ -119,7 +119,7 @@ pub const UDS_RPC_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
 /// [`RpcTimeout`] の上限（10 秒）。これを超える指定は `InvalidArgument`（REPAIR-5）。
 ///
 /// 長時間待ちが必要な RPC（イメージ取得等）が出てきても本定数は緩めず、根拠つきで別の型・定数に
-/// 分離する（検出が弱まる方向の変更を避ける。TASK-114 設計時に再検討）。
+/// 分離する（検出が弱まる方向の変更を避ける。#1869 の設計の 4.5 は既存の定数を入れ子に使い、本定数は変えていない）。
 pub const UDS_RPC_TIMEOUT_MAX: Duration = Duration::from_secs(10);
 
 /// ACK / RPC 応答待ちのタイムアウト（PLUG-2・PLUG-5・REPAIR-5・TASK-107.6・#250）。
@@ -240,7 +240,7 @@ impl UdsListener {
     /// 1 接続を期限付きで受け付ける（REPAIR-5）。
     ///
     /// `timeout` が 0 または [`UDS_ACCEPT_TIMEOUT_MAX`] 超なら `InvalidArgument`、期限切れは `Timeout`。
-    /// 1 呼び出しで 1 接続まで。受付ループ・同時接続数の上限は呼び出し側（TASK-109・#1869 の設計・TASK-114）の責務。
+    /// 1 呼び出しで 1 接続まで。受付ループ・同時接続数の上限は呼び出し側（TASK-109・#1869 の設計）の責務。
     /// 本メソッドは拒否 1 件で即返るため、常駐の受付ループで繰り返し呼ぶと busy loop になる（#2252 P2-4）。
     /// 常駐の受付ループは本メソッドでなく [`Self::accept_with_backoff`] を使う（peer 拒否の連続に上限つきの
     /// 待ちを入れる。#4684）。accept の I/O エラー（`Internal`）の後の待ち

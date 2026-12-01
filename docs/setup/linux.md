@@ -161,3 +161,35 @@ fandhe-container-plugin-cri --socket <PATH> \
 - ストリーミングには TLS も認証も無い。URL に含まれる使い捨てトークン（単回使用・有効期間 60 秒）が唯一の認可なので、公開するときはファイアウォール等でアクセス元を kubelet に限るなど前段の守りを必ず置く
 - 外部公開で待ち受けたときは、起動時に stderr へ警告の 1 行（`cri_streaming_external_exposure`）を出す
 - 設計は `docs/design/cri-streaming-server.md`
+
+## plugin の許可済みハッシュ一覧（PLUG-11）
+
+plugin は、自分のスコープの許可済みハッシュ一覧に sha256 が載っているときだけ起動する（設計は [plugin-hash-allowlist.md](../design/plugin-hash-allowlist.md)、2026-11-13 に #2231 で承認）。
+
+> 現状（REPAIR-3）: Linux の CLI は plugin を起動しないため、一覧を読まない。一覧の読み込みと照合は core に実装済み（#4670・#4671）で、Linux で一覧を使う最初の経路は supervisor による `fandhe-container-plugin-net` の起動である。その bin の雛形は #4673、起動前の検証と一覧の照合は #4725 で、どちらも未実装。下の手順は、それらが入ったときに使う一覧の作り方である。
+
+- 置き場所（固定。フラグ・環境変数・`--root` で変える経路は無い）:
+  - system: `/usr/libexec/fandhe-container/plugins/allowed-sha256sums`
+  - user: `$XDG_DATA_HOME/fandhe-container/plugins/allowed-sha256sums`（`XDG_DATA_HOME` が絶対パスのときだけ。無ければ `~/.local/share/fandhe-container/plugins/allowed-sha256sums`）
+- 照合はスコープごと: system の plugin は system の一覧、user の plugin は user の一覧だけで照合する。`PATH` 探索で見つかった候補は登録の前に除く
+- 形式: `sha256sum` の出力の行。ラベル（ファイル名）部分は照合に使わない
+- 一覧ファイルも plugin と同じ所有者・モード・祖先の検査を受ける
+- 載せる対象は、そのスコープに置く plugin の bin（`fandhe-container-plugin-net` を含む。#3207 の D13-1 (A)）
+
+system スコープの例（root が要る。fandhe-container は実行しない）:
+
+```bash
+sha256sum /usr/libexec/fandhe-container/plugins/fandhe-container-plugin-net \
+  | sudo tee -a /usr/libexec/fandhe-container/plugins/allowed-sha256sums
+```
+
+user スコープの例（`XDG_DATA_HOME` を使わない場合）:
+
+```bash
+sha256sum ~/.local/share/fandhe-container/plugins/fandhe-container-plugin-net \
+  >> ~/.local/share/fandhe-container/plugins/allowed-sha256sums
+```
+
+- bin を差し替えたら、一覧から古い行を消してから新しい行を足す（古い行が残ると、差し替え前の bin も通る）
+- 一覧は呼び出しごとに読み直し、キャッシュしない
+- 一覧が無ければどの plugin も拒否し、読めない・信頼できない・形式が不正なら誤りで止まる。macOS の CLI では、それぞれ `plugin hash allowlist is missing`（`FAILED_PRECONDITION`・5）と `plugin hash allowlist is untrusted or malformed`（`PERMISSION_DENIED`・6）を出す

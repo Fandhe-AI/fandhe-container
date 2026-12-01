@@ -226,8 +226,8 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
     /// stopped ならそれを返す。plugin が kill・state を `Unimplemented` で返す間（plugin-macos。W7）は
     /// 最初の kill の `Unimplemented` をそのまま返す。2 回の kill はどちらも停止の意図つき
     /// （[`KillRequest::with_stop_intent`]・DTO の `stop_intent`）で送り、plugin が外からの kill と区別できる
-    /// ようにする（再起動の方針の対象から外す。SUP-9）。照会の間に state が返した `Timeout` は、経過時間に
-    /// よらず猶予切れとみなさずそのまま返す（plugin の応答は untrusted）。
+    /// ようにする（再起動の方針の対象から外す。SUP-9）。照会の間に state が返したエラーは（`Timeout` も
+    /// 経過時間によらず）猶予切れとみなさず、SIGKILL を送らずそのまま返す（plugin の応答は untrusted）。
     fn stop(&self, req: &StopRequest) -> Result<ContainerStatus, TraitError> {
         let id = req.id();
         let first = self

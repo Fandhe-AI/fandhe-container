@@ -534,6 +534,8 @@ impl SupervisedLifecycle {
 
     /// `req` のシグナルを 1 回送る（終了は待たない）。既定は意図なしの signaler、[`KillRequest::stop_intent`]
     /// なら stop と同じ意図つきの signaler（plugin 境界の proxy が stop を kill に分けて送る形。SUP-9・#4692）。
+    /// `AllProcesses` の kill は signaler を通らないため、意図つきでも意図は記録されない（proxy の stop は
+    /// `Init` だけを送る）。
     pub fn kill(
         &self,
         store: &dyn StateStore,

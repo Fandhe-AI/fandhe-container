@@ -17,8 +17,11 @@
 //! - x86_64・aarch64 以外は定数を確認していないため、すべて `Unsupported` を返す（fail-closed）。
 //! - 開いたファイルはすべて `O_CLOEXEC`（子プロセスへ継承しない）・`O_NONBLOCK`（読み手の無い FIFO で
 //!   止まらない。REPAIR-5）・`O_NOFOLLOW`（最終要素の symlink を辿らない）で開く。
+//! - 拡張 ACL（`chmod +a`）は mode ビットに現れないため、[`extended_acl_grants_modify`] で検査済みの fd から
+//!   読む（`acl_get_fd_np`。ACL 関数は `libc` に宣言が無く、型の照合はできない。定数だけ SDK の
+//!   `sys/acl.h` の値を本ファイルに写す）。
 
-use std::ffi::{CString, OsStr, c_char, c_int};
+use std::ffi::{CString, OsStr, c_char, c_int, c_void};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -44,6 +47,25 @@ const S_IFDIR: u16 = 0o040000;
 const S_IFLNK: u16 = 0o120000;
 /// `PATH_MAX`（`sys/syslimits.h`）。symlink の内容を読むバッファ長。
 const PATH_MAX: usize = 1024;
+/// `ENOENT`（`sys/errno.h`）。`acl_get_fd_np` が「拡張 ACL が無い」ときに返す。
+const ENOENT: i32 = 2;
+/// `EINVAL`（`sys/errno.h`）。`acl_get_entry` が「次の ACE が無い」ときに返す。
+const EINVAL: i32 = 22;
+
+// 拡張 ACL の定数（SDK の `sys/acl.h`。`libc` に対応物が無いため照合できない）。
+/// `ACL_TYPE_EXTENDED`（`acl_type_t`）。
+const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+/// `ACL_FIRST_ENTRY`・`ACL_NEXT_ENTRY`（`acl_entry_id_t`）。
+const ACL_FIRST_ENTRY: c_int = 0;
+const ACL_NEXT_ENTRY: c_int = -1;
+/// `ACL_EXTENDED_ALLOW`（`acl_tag_t`）。
+const ACL_EXTENDED_ALLOW: c_int = 1;
+/// `ACL_MAX_ENTRIES`。ACE を読む回数の上限（壊れた ACL で回り続けない。REPAIR-5）。
+const ACL_MAX_ENTRIES: usize = 128;
+/// ディレクトリの中身か自身を他人が差し替えられる権限（`acl_perm_t`）: `ACL_ADD_FILE`(1<<2)・
+/// `ACL_DELETE`(1<<4)・`ACL_ADD_SUBDIRECTORY`(1<<5)・`ACL_DELETE_CHILD`(1<<6)・`ACL_WRITE_SECURITY`(1<<12)・
+/// `ACL_CHANGE_OWNER`(1<<13)。XNU は ACL の `delete_child` を sticky bit より先に評価するため、sticky でも防げない。
+const ACL_DIR_MODIFY_MASK: u64 = (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 12) | (1 << 13);
 
 /// 定数を確認済みのアーキテクチャか。それ以外は `Unsupported` で拒否する。
 const SUPPORTED_ARCH: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
@@ -89,6 +111,13 @@ unsafe extern "C" {
     fn getgid() -> u32;
     fn getegid() -> u32;
     fn issetugid() -> c_int;
+    // 拡張 ACL（`sys/acl.h`）。`acl_t`・`acl_entry_t` は不透明なポインタ、`acl_type_t`・`acl_tag_t` は
+    // C の enum（`int`）、`acl_permset_mask_t` は `u_int64_t`。
+    fn acl_get_fd_np(fd: c_int, ty: c_int) -> *mut c_void;
+    fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
+    fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
+    fn acl_get_permset_mask_np(entry: *mut c_void, mask: *mut u64) -> c_int;
+    fn acl_free(obj: *mut c_void) -> c_int;
 }
 
 /// `fstatat`（`AT_SYMLINK_NOFOLLOW`）で得た要素の種別。
@@ -220,6 +249,71 @@ pub(crate) fn lstat_at(dir: &File, name: &OsStr) -> io::Result<EntryStat> {
     })
 }
 
+/// `acl_get_fd_np` が返した ACL を、drop で `acl_free` する所有者。
+struct AclGuard(*mut c_void);
+
+impl Drop for AclGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` は `acl_get_fd_np` が返した NULL でない ACL で、解放はこの 1 回だけ。
+        unsafe {
+            acl_free(self.0);
+        }
+    }
+}
+
+/// `dir` の拡張 ACL に、誰かへ差し替え系の権限（`ACL_DIR_MODIFY_MASK`）を許す allow の ACE があるか（SEC-1）。
+///
+/// ACE の対象（ユーザー・グループの GUID）は見ず、自分宛ての allow も `true` にする（保守的に拒否する側）。
+/// deny の ACE は許可を増やさないため見ない。拡張 ACL が無ければ `Ok(false)`。読めない（ENOENT 以外の失敗・
+/// ACE が上限を超える・ACE の解釈に失敗）なら `Err`（呼び出し側は信頼しない）。
+pub(crate) fn extended_acl_grants_modify(dir: &File) -> io::Result<bool> {
+    if !SUPPORTED_ARCH {
+        return Err(unsupported());
+    }
+    // SAFETY: `dir` の fd は呼び出しの間有効。失敗時は NULL と errno を返すだけで、成功時の ACL は
+    // `AclGuard` が 1 回だけ解放する。
+    let acl = unsafe { acl_get_fd_np(dir.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let e = io::Error::last_os_error();
+        return if e.raw_os_error() == Some(ENOENT) {
+            Ok(false)
+        } else {
+            Err(e)
+        };
+    }
+    let acl = AclGuard(acl);
+    let mut entry_id = ACL_FIRST_ENTRY;
+    for _ in 0..=ACL_MAX_ENTRIES {
+        let mut entry: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `acl.0` は有効な ACL、`entry` は書き込み先として有効。得た `entry` は `acl` の内部を
+        // 指し、`acl` が生きている間（このループの中）だけ使う。
+        if unsafe { acl_get_entry(acl.0, entry_id, &mut entry) } != 0 {
+            // Libc の `acl_get_entry` の EINVAL は「次の ACE が無い」と「不正な ACL」の両方だが、後者は
+            // 直前に `acl_get_fd_np` が返した ACL では起きないため終端として扱う。
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(EINVAL) {
+                Ok(false)
+            } else {
+                Err(e)
+            };
+        }
+        entry_id = ACL_NEXT_ENTRY;
+        let mut tag: c_int = 0;
+        let mut mask: u64 = 0;
+        // SAFETY: `entry` は直前の `acl_get_entry` が返した有効な ACE、`tag`・`mask` は書き込み先として有効。
+        let ok = unsafe {
+            acl_get_tag_type(entry, &mut tag) == 0 && acl_get_permset_mask_np(entry, &mut mask) == 0
+        };
+        if !ok {
+            return Err(io::Error::last_os_error());
+        }
+        if tag == ACL_EXTENDED_ALLOW && mask & ACL_DIR_MODIFY_MASK != 0 {
+            return Ok(true);
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::InvalidData))
+}
+
 /// `dir` 直下の symlink `name` の内容を読む。`PATH_MAX` 以上の内容は `InvalidData`（切り詰めを使わない）。
 pub(crate) fn read_link_at(dir: &File, name: &OsStr) -> io::Result<PathBuf> {
     if !SUPPORTED_ARCH {
@@ -266,7 +360,9 @@ pub(crate) fn create_append_at(dir: &File, name: &OsStr, mode: u16) -> io::Resul
 }
 
 /// 自前の定数・`struct stat`・関数宣言を `libc` の apple ターゲットと `const` 評価で照合する
-/// （#1318・#1838・#4996。方式は `docs/design/ffi-libc-check.md`）。対象外: `SUPPORTED_ARCH`（FFI の値でない）。
+/// （#1318・#1838・#4996。方式は `docs/design/ffi-libc-check.md`）。対象外: `SUPPORTED_ARCH`（FFI の値でない）、
+/// 拡張 ACL の定数・関数（`libc` に宣言が無い。値は SDK の `sys/acl.h` と目視で照合し、挙動は単体試験の
+/// `chmod +a` の拒否で確かめる）。
 #[cfg(test)]
 mod libc_abi {
     use libc::{c_char, c_int};
@@ -289,6 +385,8 @@ mod libc_abi {
         assert!(super::S_IFDIR == libc::S_IFDIR);
         assert!(super::S_IFLNK == libc::S_IFLNK);
         assert!(super::PATH_MAX as i128 == libc::PATH_MAX as i128);
+        assert!(super::ENOENT == libc::ENOENT);
+        assert!(super::EINVAL == libc::EINVAL);
     };
 
     // `struct stat`（64 bit inode 版）のサイズ・配置を `libc::stat` と照合する。

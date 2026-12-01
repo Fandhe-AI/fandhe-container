@@ -5050,15 +5050,18 @@ mod op_log_macos_windows {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).expect("chmod");
     }
 
-    /// 外部コマンド（mklink・icacls）を実行し、成功を確かめる。
+    /// 外部コマンド（mklink・icacls）を期限つきで実行し、成功を確かめる（REPAIR-5。期限切れは子を止めて
+    /// 回収し失敗にする。`Command::status()` は無期限に待つため使わない）。
     #[cfg(windows)]
     fn run_tool(cmd: &str, args: &[&OsStr]) {
-        let st = std::process::Command::new(cmd)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .status()
-            .expect("spawn");
+        let st = super::reap::run_within(
+            std::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null()),
+            super::reap::reap_within(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         assert!(st.success(), "{cmd} failed: {st}");
     }
 }

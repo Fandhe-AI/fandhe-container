@@ -322,6 +322,12 @@ pub(super) fn open_op_log_as(path: &OsStr, id: &TokenSids) -> Option<File> {
     None
 }
 
+// 試験の外部コマンドを期限つきで実行する共有補助（REPAIR-5。`Command::status()` は無期限に待つため使わない）。
+// inline の `mod tests` の中では `#[path]` が実在しないディレクトリ基準になるため、ファイルの階層で取り込む。
+#[cfg(test)]
+#[path = "../../../../core/tests/support/reap.rs"]
+mod reap;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,14 +360,17 @@ mod tests {
         open_op_log_as(p.as_os_str(), &id())
     }
 
-    /// 外部コマンドを実行し、成功を確かめる（icacls・mklink）。
+    /// 外部コマンド（icacls・mklink）を期限つきで実行し、成功を確かめる（REPAIR-5。期限切れは子を止めて
+    /// 回収し失敗にする。`Command::status()` は無期限に待つため使わない）。
     fn run(cmd: &str, args: &[&OsStr]) {
-        let st = std::process::Command::new(cmd)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .status()
-            .expect("spawn");
+        let st = super::reap::run_within(
+            std::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null()),
+            super::reap::reap_within(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         assert!(st.success(), "{cmd} failed: {st}");
     }
 

@@ -14,9 +14,13 @@
 //! 確かめ（デバイス・FIFO を開く副作用を起こさない）、開いた後に fd の dev / ino が検査時と同じことを
 //! 照合する（検査と open の間の差し替えを検出する）。
 //!
-//! 限界: ディレクトリの検査は mode ビットだけを見る。macOS の拡張 ACL（`chmod +a`）は mode に現れないため、
-//! 所有者か root が ACL で他人に `add_file`・`delete_child` を許したディレクトリも信頼する（ACL を付けられるのは
-//! 所有者か root だけで、攻撃者単独では作れない）。
+//! 拡張 ACL: macOS の ACL（`chmod +a`）は mode に現れず、XNU は ACL の `delete_child` を sticky bit より先に
+//! 評価する。そこで各ディレクトリの fd から拡張 ACL を読み、差し替え系の権限（`add_file`・`add_subdirectory`・
+//! `delete`・`delete_child`・`write_security`・`chown`）を許す allow の ACE があるか、ACL を読めなければ拒否する
+//! （`sys::op_log_macos::extended_acl_grants_modify`）。Linux 版は mode だけを見るが、POSIX ACL の名前つき
+//! エントリの書き込み許可は mask として mode の group ビットに現れ、sticky bit も ACL より優先するため、
+//! 「他人に書き込みを許すなら sticky を要する」と同じ契約になる。macOS は sticky で ACL を防げないため、
+//! allow の ACE は sticky の有無によらず拒否する。ACE の対象は見ない（自分宛ての allow も拒否する。保守側）。
 
 use crate::sys::op_log_macos::{self as sys, EntryKind};
 use std::collections::VecDeque;
@@ -36,7 +40,8 @@ const MAX_SYMLINK_HOPS: u32 = 8;
 const OP_LOG_OPEN_ATTEMPTS: u32 = 4;
 
 /// 開いた fd のディレクトリが、他ユーザーに差し替えられない状態かを fd から検査する（SEC-1）。
-/// ディレクトリであり、所有者が root か自分で、group / other 書き込み可なら sticky bit を要する。
+/// ディレクトリであり、所有者が root か自分で、group / other 書き込み可なら sticky bit を要し、拡張 ACL が
+/// 差し替え系の権限を許さない（読めない場合も拒否）。
 pub(super) fn dir_trusted(dir: &File, euid: u32) -> bool {
     let Ok(m) = dir.metadata() else {
         return false;
@@ -45,7 +50,10 @@ pub(super) fn dir_trusted(dir: &File, euid: u32) -> bool {
     let writable_by_others = mode & 0o022 != 0;
     let sticky = mode & 0o1000 != 0;
     let owner_ok = m.uid() == 0 || m.uid() == euid;
-    m.is_dir() && owner_ok && (!writable_by_others || sticky)
+    m.is_dir()
+        && owner_ok
+        && (!writable_by_others || sticky)
+        && matches!(sys::extended_acl_grants_modify(dir), Ok(false))
 }
 
 /// 解決待ちの経路要素。`..` は物理的な親（開いた fd のスタックの 1 つ手前）へ戻る。
@@ -178,12 +186,32 @@ pub(super) fn open_op_log_as(path: &OsStr, euid: u32) -> Option<File> {
     None
 }
 
+// 試験の外部コマンドを期限つきで実行する共有補助（REPAIR-5。`Command::status()` は無期限に待つため使わない）。
+// inline の `mod tests` の中では `#[path]` が実在しないディレクトリ基準になるため、ファイルの階層で取り込む。
+#[cfg(test)]
+#[path = "../../../../core/tests/support/reap.rs"]
+mod reap;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+
+    use super::reap;
+
+    /// 外部コマンド（mkfifo・chmod）を期限つきで実行し、成功を確かめる（期限切れは子を止めて回収し失敗）。
+    fn run(cmd: &str, args: &[&OsStr]) {
+        let st = reap::run_within(
+            std::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::null()),
+            reap::reap_within(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(st.success(), "{cmd} failed: {st}");
+    }
 
     /// 試験ごとの作業ディレクトリ（mode 0700・自分の所有）。drop で消す。
     struct Scratch(PathBuf);
@@ -285,11 +313,7 @@ mod tests {
     fn repair5_rejects_fifo_and_device() {
         let s = Scratch::new("fifo");
         let f = s.0.join("fifo");
-        let st = std::process::Command::new("mkfifo")
-            .arg(&f)
-            .status()
-            .expect("mkfifo");
-        assert!(st.success());
+        run("mkfifo", &[f.as_os_str()]);
         assert!(open(&f).is_none());
         assert!(open(Path::new("/dev/null")).is_none());
     }
@@ -303,5 +327,79 @@ mod tests {
         assert!(open(&p).is_some());
         assert!(s.0.join("ops.jsonl").exists());
         assert!(open_trusted_parent(Path::new("/.."), euid()).is_none());
+    }
+
+    /// SEC-1: 拡張 ACL で他人に `add_file`・`delete_child` を許す親は、mode が 0700 でも拒否して作らない。
+    /// deny だけの ACL（macOS のホームの `everyone deny delete` と同じ形）は受ける。
+    #[test]
+    fn sec1_rejects_parent_with_acl_granting_modify() {
+        let s = Scratch::new("acl");
+        let d = s.0.join("d");
+        std::fs::create_dir(&d).expect("mkdir");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let dir = File::open(&d).expect("open dir");
+        assert_eq!(sys::extended_acl_grants_modify(&dir).ok(), Some(false));
+        run(
+            "/bin/chmod",
+            &[
+                OsStr::new("+a"),
+                OsStr::new("everyone deny delete"),
+                d.as_os_str(),
+            ],
+        );
+        assert_eq!(sys::extended_acl_grants_modify(&dir).ok(), Some(false));
+        assert!(open(&d.join("deny.jsonl")).is_some());
+        run(
+            "/bin/chmod",
+            &[
+                OsStr::new("+a"),
+                OsStr::new("everyone allow add_file,delete_child"),
+                d.as_os_str(),
+            ],
+        );
+        assert_eq!(sys::extended_acl_grants_modify(&dir).ok(), Some(true));
+        let p = d.join("ops.jsonl");
+        assert!(open(&p).is_none());
+        assert!(!p.exists());
+        // 経路の途中のディレクトリでも拒否する。
+        let sub = d.join("sub");
+        std::fs::create_dir(&sub).expect("mkdir");
+        assert!(open(&sub.join("ops.jsonl")).is_none());
+        assert!(!sub.join("ops.jsonl").exists());
+    }
+
+    /// SEC-1: 差し替え系の 6 権限はどれか 1 つの allow でも拒否し、読み取り系だけの allow は受ける
+    /// （拡張 ACL の定数は `libc` と照合できないため、ビットの値をこの試験で固定する）。
+    #[test]
+    fn sec1_acl_modify_mask_covers_each_permission() {
+        let s = Scratch::new("aclmask");
+        for (i, perm) in [
+            "add_file",
+            "delete",
+            "add_subdirectory",
+            "delete_child",
+            "writesecurity",
+            "chown",
+            "list,search,readattr,readextattr,readsecurity",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let d = s.0.join(format!("d{i}"));
+            std::fs::create_dir(&d).expect("mkdir");
+            let ace = format!("everyone allow {perm}");
+            run(
+                "/bin/chmod",
+                &[OsStr::new("+a"), OsStr::new(&ace), d.as_os_str()],
+            );
+            let dir = File::open(&d).expect("open dir");
+            let want = !perm.starts_with("list");
+            assert_eq!(
+                sys::extended_acl_grants_modify(&dir).ok(),
+                Some(want),
+                "{perm}"
+            );
+            assert_eq!(open(&d.join("ops.jsonl")).is_none(), want, "{perm}");
+        }
     }
 }

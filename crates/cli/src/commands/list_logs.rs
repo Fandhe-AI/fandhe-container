@@ -498,6 +498,19 @@ mod tests {
             stderr_line(&e),
             "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"PERMISSION_DENIED\",\"message\":\"platform backend plugin failed trust verification\"}\n"
         );
+        // 一覧用の 2 値（#4697・#2231 の決定 (10)）。
+        let e = store_open_failure(&BackendFailure::AllowlistMissing.into_error());
+        assert_eq!(e.exit_code(), 5);
+        assert_eq!(
+            stderr_line(&e),
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"plugin hash allowlist is missing\"}\n"
+        );
+        let e = store_open_failure(&BackendFailure::AllowlistUntrustedOrMalformed.into_error());
+        assert_eq!(e.exit_code(), 6);
+        assert_eq!(
+            stderr_line(&e),
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"PERMISSION_DENIED\",\"message\":\"plugin hash allowlist is untrusted or malformed\"}\n"
+        );
         let e = store_open_failure(&TraitError::new(ErrorCode::FailedPrecondition, "detail"));
         assert_eq!(
             stderr_line(&e),

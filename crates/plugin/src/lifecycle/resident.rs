@@ -1,7 +1,7 @@
 //! plugin プロセスの常駐モード（PLUG-7・TASK-110.2・#259）。
 //!
 //! plugin プロセスを 1 回だけ起動し、確立した接続を保持したまま複数の要求を順次処理する。
-//! 呼び出し元は core 側の plugin proxy（#1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕・TASK-114 ほか。依存方向は `core -> plugin` のため、本モジュールは
+//! 呼び出し元は core の `plugin_backend`（#1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕。#4664・#4684。依存方向は `core -> plugin` のため、本モジュールは
 //! core の登録表を参照せず、検証済みの起動対象（fd）を持つ起動仕様 [`PluginLaunchSpec`] を受け取る。
 //! 起動仕様の型は都度起動モードと共用。モード選択 API は TASK-110.3 の `mode`。共用する終了待ち等の定数・型は中立な名前〔`PLUGIN_EXIT_TIMEOUT`・`PluginStderr`・`PluginTermination` など。#2608〕）。
 //!
@@ -43,7 +43,7 @@
 //! # 未実装（REPAIR-3）
 //!
 //! - core の別プロセス起動をまたいで外部管理の常駐 plugin へ再接続する経路（attach）。plugin 発見・
-//!   登録（TASK-109）と proxy（#1869 の設計・TASK-114）側の責務とする。PLUG-7 は「呼び出しごとに接続のみ行う」と
+//!   登録（TASK-109）と proxy（#1869 の設計）側の責務とする。PLUG-7 は「呼び出しごとに接続のみ行う」と
 //!   記すが、本実装は起動後に接続を保持する形である（spec 側の表現との差は PR で報告）。
 //! - 起動対象の信頼性検証そのもの（TASK-122・PLUG-11。core 側の責務で、本 API は検証済みの起動対象
 //!   [`super::PluginLaunchTarget`] の fd を受け取るだけ）。検証から spawn までの差し替え（TOCTOU）は、Linux は

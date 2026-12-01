@@ -3,7 +3,7 @@
 //! 子モジュール `mode` のモード選択 API（TASK-110.3・#260）。
 //!
 //! 呼び出しごとに plugin プロセスを spawn し、1 往復（要求フレーム送信 -> 応答フレーム受信）の
-//! 完了後に終了させる。呼び出し元は core 側の plugin proxy（#1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕・TASK-114 ほか。依存方向は
+//! 完了後に終了させる。呼び出し元は core の `plugin_backend`（#1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕。#4664・#4684。依存方向は
 //! `core -> plugin` のため、本モジュールは core の登録表を参照せず、検証済みの fd を持つ起動対象 [`PluginLaunchTarget`] を受け取る。#1856）。
 //!
 //! # 契約
@@ -35,7 +35,7 @@
 //!   他の socket・pipe・端末・通常ファイル・macOS）と、即時書き込みが全部は書けなかった場合は、固定長の延期表
 //!   （`drop_report`）へ積み、ホストが終了時に `take_pending_child_cleanup_failures` で取り出して出す。
 //!   即時に全部書けた記録は表へ積まない（重複させない）。SIGKILL・abort・シグナル再送出による終了と、取り出しを
-//!   呼ばないホスト（core の plugin proxy は #1869 の設計・TASK-114 で配線予定）では延期した記録は残らない（REPAIR-3）。plugin 由来の文字列は
+//!   呼ばないホスト（CLI は `main` で呼ぶ。core の plugin proxy 自身は呼ばない）では延期した記録は残らない（REPAIR-3）。plugin 由来の文字列は
 //!   載せない。`unreaped_error` で報告済みの子と、`Drop` の前に明示的な経路で手放した子（回収済み・他所で回収された
 //!   `Lost`。そこで返したグループ停止の失敗を含む）は記録しない。
 //! - 子の環境変数は `env_clear()` 後に [`PLUGIN_SOCKET_ENV`] を設定する（資格情報を継承させない）。

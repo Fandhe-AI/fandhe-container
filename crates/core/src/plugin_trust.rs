@@ -114,11 +114,12 @@
 //!   `HashVerifiedPluginFile::into_launch_target`（`plugin` feature 配下の `crate::plugin`・#1857）はあり、
 //!   Linux ではその fd の実体が実行され、macOS 等は spawn 直前に実体のパスの dev / ino を保持 fd と
 //!   照合する（#1866。残余は確認から exec までの窓での同じ UID / root による差し替えで、脅威の外）。
-//!   ただし本番で起動を呼ぶ配線は未実装（設計は #1869、承認と実装 issue の起票は #2232）
+//!   本番で起動を呼ぶのは core の入口 `plugin_backend::open_backend_runtime`（#4684。呼び出し元は macOS の
+//!   CLI・#4705。設計は docs/design/plugin-backend-wiring.md、2026-11-13 に #2232 で承認）
 //! - 一覧ファイルの既定パス（`plugin_discovery::default_allowlist_paths`。#4669）と検証済み fd からの
 //!   読み込み（[`load_allowlist`]。#4670）、`PATH` 由来の候補を除いたレジストリとスコープごとの一覧での照合
-//!   （`plugin_discovery::ScopedAllowlists`。#4671）は実装済み。CLI の起動経路で一覧を読んで照合する配線は
-//!   未実装（I5）。設計は `docs/design/plugin-hash-allowlist.md`（#2231 で承認）
+//!   （`plugin_discovery::ScopedAllowlists`。#4671）は実装済み。CLI の起動経路で一覧を読んで照合する配線も
+//!   済み（I5・#4697）。設計は `docs/design/plugin-hash-allowlist.md`（2026-11-13 に #2231 で承認）
 //! - 併用方式（ハッシュ AND 署名）は未実装（切替点は TASK-122.4 で実装済み）
 //! - レジストリへの配線は未実施で、本モジュール単体では未検証候補の登録を防がない
 //! - setuid / setgid ビット・拡張属性は判定対象外（PLUG-11 の記述範囲外）。ACL は macOS のみ拡張 ACL を

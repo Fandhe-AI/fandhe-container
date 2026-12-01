@@ -19,6 +19,8 @@
 //! [`verify_candidate_audited`] は検証方式の切替点（[`PluginVerificationMethod::verify`]）を通し、CLI の plugin
 //! バックエンド（`fandhe-container-cli` の `plugin_backend`。macOS・Windows の本番経路）が本番の `AuditSink`
 //! （`FileAuditSink::open_in_state_root`）を渡して呼ぶ。記録先を作れないときは `SinkFailed` として扱い、拒否は覆らない。
+//! core の入口 `plugin_backend::open_backend_runtime`（#4684。設計は docs/design/plugin-backend-wiring.md、
+//! 2026-11-13 に #2232 で承認）も同じく呼ぶ（どちらも `ScopedAllowlists::verify_audited` 経由）。
 //!
 //! # 未実装（REPAIR-3）
 //!
@@ -28,7 +30,6 @@
 //!   記録は `SinkFailed` のまま（拒否は覆らない）。失敗する例は、呼び出し元が複数スレッド、SIGCHLD が `SIG_DFL`
 //!   でない、ACL を判定できない FS（`docs/design/audit-non-linux.md` 8 章）。Windows は検証が常に `Unsupported` を
 //!   返し、`FileStateStore::open` が設計上の恒久拒否（`FailedPrecondition`。#2428 の案 C・#4332）で記録先を作れない
-//! - レジストリ登録・spawn の経路（#1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕）への配線: 現状の呼び出し元は CLI の plugin バックエンドだけ
 //!
 //! # `container_id` を付けない理由（R4）
 //!

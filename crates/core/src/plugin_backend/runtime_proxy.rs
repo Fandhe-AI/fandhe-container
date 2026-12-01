@@ -6,17 +6,18 @@
 //! 受け取る。往復・採番・応答のエンベロープの検証は親の [`RuntimeRpcSession`] が行い、本モジュールは
 //! core の型と DTO の変換と、応答の本体（種別・id・状態と pid / exit_code の組）の検査だけを持つ。
 
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fandhe_container_plugin::{
-    CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginCallOutcome, PluginError,
-    PluginErrorCode, PluginSession, RuntimeAnnotations, RuntimeBundle, RuntimeId,
+    CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginCallOutcome, PluginCallRecord,
+    PluginError, PluginErrorCode, PluginSession, RuntimeAnnotations, RuntimeBundle, RuntimeId,
     RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
 };
 
 use super::{AuditPeerAuthObserver, FrameExchange, RuntimeRpcSession, trait_error_from_plugin};
+use crate::observability::{OpName, OpOutcome, OpRecorder};
 use crate::traits::container_runtime::{
     WAIT_CANCEL_SLICE, wait_cancelled, wait_deadline_exceeded, wait_exit_polling_with,
 };
@@ -366,16 +367,21 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
 
 /// `PluginSession` を [`FrameExchange`] として包む（#4664）。値の drop で常駐の子を kill・回収する。
 ///
-/// 往復ごとの記録（モード・成否・エラーコード・所要時間）は `PluginSession::call` が JSON Lines で
-/// stderr へ 1 行出す（REPAIR-4）。peer 認証の拒否は受付の中では `audit` の箱に積むだけで、往復が戻った後に
+/// 往復ごとの記録は起動 API の observer（`PluginSession::call_observed` の `PluginCallRecord`）を受け、
+/// その操作名（都度起動は `plugin.call_once`）の成否と所要時間として `recorder` へ 1 往復 1 件入れる
+/// （設計 4.7・#1322・REPAIR-4・#4690）。成功・plugin の起動や接続の失敗・期限切れのどれでも 1 件で、
+/// エラーコード別の名前は作らない（種類数の上限 `MAX_TRACKED_OPS` を使い切らないため。失敗の内訳は
+/// [`RuntimeRpcSession`] の記録が持つ）。記録の失敗（種類数の上限など）は往復の結果を変えず、
+/// `dropped_records` に数えられるだけ。stderr へは出さない。
+/// peer 認証の拒否は受付の中では `audit` の箱に積むだけで、往復が戻った後に
 /// `flush` で記録先へ送る（PLUG-12・SEC-4・#4689。待たない・上限つき・戻った後に書く）。
 ///
-/// 暫定: stderr の JSON Lines は仮の出口で、`OpRecorder` へ渡す形（設計 4.7）は W6 で入れる。
 /// Linux の常駐の子はセッションを開いたスレッドの終了で SIGKILL される（`PluginSession::start` の
 /// スレッド寿命の契約。#1514・PLUG-7）。呼び出し側はそのスレッドを往復の間生かしておく。
 pub struct SessionExchange {
     session: PluginSession,
     audit: AuditPeerAuthObserver,
+    recorder: Arc<OpRecorder>,
 }
 
 impl std::fmt::Debug for SessionExchange {
@@ -387,9 +393,17 @@ impl std::fmt::Debug for SessionExchange {
 }
 
 impl SessionExchange {
-    /// 開始済みのセッションと監査の受け手を包む。
-    pub fn new(session: PluginSession, audit: AuditPeerAuthObserver) -> Self {
-        Self { session, audit }
+    /// 開始済みのセッションと監査の受け手、往復の記録先を包む。
+    pub fn new(
+        session: PluginSession,
+        audit: AuditPeerAuthObserver,
+        recorder: Arc<OpRecorder>,
+    ) -> Self {
+        Self {
+            session,
+            audit,
+            recorder,
+        }
     }
 }
 
@@ -413,9 +427,32 @@ fn frame_violation_as_data_loss(error: PluginError) -> PluginError {
     }
 }
 
+/// 起動 API の 1 往復の記録を操作名（`plugin.call_once` 等）の成否と所要時間として入れる（REPAIR-4・#4690）。
+/// 操作名の検証の失敗・記録の失敗は捨てる（往復の結果を変えない。上限は `dropped_records` が数える）。
+fn record_plugin_call(recorder: &OpRecorder, record: &PluginCallRecord) {
+    record_call(recorder, record.operation, record.success, record.elapsed);
+}
+
+/// [`record_plugin_call`] の本体（`PluginCallRecord` は plugin crate の外で組めないため、試験はこちらを呼ぶ）。
+fn record_call(recorder: &OpRecorder, operation: &str, success: bool, elapsed: Duration) {
+    let outcome = if success {
+        OpOutcome::Success
+    } else {
+        OpOutcome::Failure
+    };
+    if let Ok(name) = OpName::new(operation) {
+        let _ = recorder.record(&name, outcome, elapsed);
+    }
+}
+
 impl FrameExchange for SessionExchange {
     fn exchange(&mut self, request: &Frame) -> Result<Frame, PluginError> {
-        let result = self.session.call(request, &mut self.audit);
+        let recorder = &self.recorder;
+        let result = self
+            .session
+            .call_observed(request, &mut self.audit, &mut |record| {
+                record_plugin_call(recorder, record);
+            });
         // 記録の成否は往復の結果を変えない（届かなかった分は flush が数えて固定の 1 行を出す）。
         let _ = self.audit.flush();
         result
@@ -554,5 +591,33 @@ mod tests {
             Box::new(p)
         }
         let _ = boxed;
+    }
+
+    /// REPAIR-4・#4690: 往復の記録は操作名ごとに成否 1 件ずつ入る。名前の検証の失敗と種類数の上限は
+    /// 往復の結果に関わらず捨てられ、上限の分だけ `dropped_records` に数えられる。
+    #[test]
+    fn repair4_4690_record_call_counts_each_call_and_never_fails() {
+        use crate::observability::MAX_TRACKED_OPS;
+        let rec = OpRecorder::new();
+        let ms = Duration::from_millis;
+        record_call(&rec, "plugin.call_once", true, ms(3));
+        record_call(&rec, "plugin.call_once", false, ms(7));
+        record_call(&rec, "plugin.call_once", true, ms(1));
+        let s = rec
+            .snapshot_op(&OpName::new("plugin.call_once").unwrap())
+            .unwrap();
+        assert_eq!((s.success(), s.failure()), (2, 1));
+        record_call(&rec, "bad name\n", true, ms(1));
+        assert_eq!((rec.snapshot().len(), rec.dropped_records()), (1, 0));
+
+        let full = OpRecorder::new();
+        for i in 0..MAX_TRACKED_OPS {
+            record_call(&full, &format!("op{i}"), true, ms(1));
+        }
+        record_call(&full, "plugin.call_once", false, ms(1));
+        assert_eq!(
+            (full.snapshot().len(), full.dropped_records()),
+            (MAX_TRACKED_OPS, 1)
+        );
     }
 }

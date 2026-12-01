@@ -296,7 +296,7 @@ fn open_unrecorded(
     let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut peer_audit)
         .map_err(|_| K::LaunchFailed)?;
     Ok(PluginContainerRuntime::new(RuntimeRpcSession::new(
-        SessionExchange::new(session, peer_audit),
+        SessionExchange::new(session, peer_audit, Arc::clone(&options.recorder)),
         options.recorder,
     )))
 }

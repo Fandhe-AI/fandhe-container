@@ -424,7 +424,7 @@ mod imp {
         let (spec, sockets) = spec_with_decoys(plugins, decoys);
         let (mut obs, _) = observer(relay);
         let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut obs).expect("start");
-        let mut x = SessionExchange::new(session, obs);
+        let mut x = SessionExchange::new(session, obs, Arc::new(OpRecorder::new()));
         let before = audit_lines(state).len();
         let request = Frame::new(b"ping".to_vec()).expect("frame");
         let result = x.exchange(&request);

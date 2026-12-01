@@ -35,7 +35,7 @@ SHELL := /bin/bash
 	bench-check-selftest bench-baseline-selftest fio-bench-selftest fio-baseline-ratio-selftest \
 	startup-latency-selftest net-setup-timing-selftest net-throughput-rtt-selftest small-files-compare-selftest mac-small-files-selftest dns-helper-measure-selftest idle-memory-selftest \
 	idle-memory-supervised-selftest supervisor-pss-selftest concurrent-memory-selftest \
-	supervisor-independence-selftest restart-latency-selftest install-launcher-selftest crictl-smoke-selftest docker-hub-ratelimit-probe-selftest repeat-test repeat-test-selftest run-in-user-scope-selftest run-with-deadline-selftest test-bin-watchdog-selftest check-success-lines-selftest deny deny-poc-venus-jig \
+	supervisor-independence-selftest restart-latency-selftest install-launcher-selftest crictl-smoke-selftest docker-hub-ratelimit-probe-selftest repeat-test repeat-test-selftest run-in-user-scope-selftest run-with-deadline-selftest test-bin-watchdog-selftest check-success-lines-selftest check-platform-ci-parts check-platform-ci-parts-selftest deny deny-poc-venus-jig \
 	third-party-licenses install-cargo-about ci bench-check bench-check-manual bench-baseline-manual bench-plugin-boundary \
 	bench-macos-cold-start bench-baseline cli-parity fio-bench fio-baseline-ratio startup-latency \
 	startup-latency-docker startup-latency-report net-setup-timing net-throughput-rtt net-throughput-rtt-compare small-files-compare mac-small-files-docker mac-small-files-own mac-small-files-report dns-helper-measure idle-memory \
@@ -279,6 +279,12 @@ run-with-deadline-selftest: ## scope を作らない期限つき実行補助の�
 
 check-success-lines-selftest: ## 実機前提テストの成功行照合スクリプトの自己テスト（REPAIR-12・#2768。fixture のみ）
 	@scripts/check-success-lines-selftest.sh
+
+check-platform-ci-parts: ## ci.yml の platform-ci の部分（matrix の part）とフラグの整合を検証する（REPAIR-7。PLATFORM_CI_PART・PART_* 必須。jq が必要）
+	@scripts/with-tools.sh jq scripts/check-platform-ci-parts.sh
+
+check-platform-ci-parts-selftest: ## check-platform-ci-parts の自己テスト（REPAIR-7・REPAIR-12。fixture と本物の ci.yml のみ）
+	@scripts/check-platform-ci-parts-selftest.sh
 
 crictl-smoke-selftest: ## crictl 疎通確認スクリプトの自己テスト（CRI-1・TASK-60・REPAIR-12。スタブの crictl のみ・python3 が必要）
 	@scripts/with-tools.sh python3 scripts/cri/crictl-smoke-selftest.sh

@@ -398,6 +398,15 @@ name = "plugin_trust_audit_delivery"
 path = "tests/plugin_trust_audit_delivery.rs"
 harness = false
 
+# peer 認証の拒否が AuditPeerAuthObserver から中継（ControlAuditRelay）越しに本番の記録先（@audit.log）へ 1 拒否 1 行で
+# 届くことの結合試験（PLUG-12・SEC-4・#4689。別スレッドが生きたまま・上限ちょうどと + 1・期限切れの固定の 1 行・本物の
+# plugin セッションの往復）。中継は単一スレッドの時点で作るため独自 main（harness = false）。root 不要で既定の
+# テスト集合に含まれる。依存は不変。Linux と macOS で実行し、Windows は適用外。
+[[test]]
+name = "plugin_peer_audit_delivery"
+path = "tests/plugin_peer_audit_delivery.rs"
+harness = false
+
 # create の mounts[].destination 拒否が本番の記録先（@audit.log）へ届くことの結合試験（SEC-4・OCI-4・#2480）。
 # FileAuditSink は fork した子で書くため単一スレッドの独自 main（harness = false）。root 不要で既定のテスト集合に含まれる。
 [[test]]

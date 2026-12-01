@@ -1,0 +1,60 @@
+name: main-red-notify
+
+# ジョブ・ステップの追加・変更時は .claude/rules/github-actions.md に従う（runner 方針・permissions・必須チェック）。
+
+# main の CI（ci.yml）が赤（success 以外）で終わったら Issue で知らせ、緑に戻ったら close する
+# （Fandhe-AI/actions の main-red-issue）。判定は起動元の run ではなく、CI の main への push の
+# 最新の run で行う。新しい push に置き換えられて取り消された run の結果は通知せず、最新の run が
+# 赤のまま残ったときだけ通知する。success 以外は failure・cancelled・timed_out なども起票する
+# （入力で抑止できない）。CI の push の run は集約ジョブ ci-complete が `if: always()` で必ず動くため、
+# run 全体が skipped になることはない。
+# main の push だけで動く macOS・Windows・arm64 の Linux の leg（platform-ci）の失敗は PR の必須チェックに
+# 現れず、マージの後に main で初めて見つかる（.claude/rules/ci.md「3 OS CI」）。その失敗を見落とさない
+# ための通知で、品質ゲートではない。
+#
+# ci.yml のジョブにせず workflow_run の別 workflow にしている理由: workflow_run は既定ブランチの
+# workflow 定義だけが起動し、check-run も既定ブランチの commit（main の push の head）に付くため、
+# PR の HEAD に check-run を増やさない（ruleset の必須チェックと、PR 上の全 check-run が必須チェックに
+# 含まれることを求める自動マージ前ゲートを変えない）。required check には含めない。
+#
+# 監視する workflow は ID（367097638 = ci.yml の `CI`）で固定する。`if` と `workflow-id` の両方に
+# 同じ値を書く（起動元の ID を渡すと、同じ名前の別 workflow の run も照合を通るため）。ci.yml を
+# 作り直して ID が変わったら両方を書き換え、ci.yml の `name:` を変えたら `workflows:` と
+# `workflow-name` も同時に直す（名前で購読しているため、直さないと黙って起動しなくなる）。
+# ci.yml の push はブランチ（main）だけで絞り、tags を指定しない（main-red-issue の前提条件）。
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# 既定は権限なし。必要な権限はジョブ単位で最小に付ける
+permissions: {}
+
+# concurrency は付けない（待機枠の置き換えで新しい run の完了通知が取り消され、取りこぼすため）
+
+jobs:
+  notify:
+    # main への push で起動した CI に限る（PR・workflow_dispatch・同名の head ブランチの fork PR では動かさない）
+    if: >-
+      github.event.workflow_run.workflow_id == 367097638 &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    # public リポのため GitHub ホステッド runner（監視する ci.yml の push と同じ ubuntu-latest）
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Issue の起票・更新・close に必要な最小権限（github.token だけを使い、PAT・secrets は使わない）。
+    # actions: read は監視する workflow の最新の run の取得、contents: read は main の ref の読み取り
+    # （同じ名前のタグが無いことの確認）、issues: write は Issue とラベルの作成・更新・close に要る。
+    # checkout はせず、PR のコードはこの権限で動かない
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: Fandhe-AI/actions/main-red-issue@latest
+        with:
+          workflow-id: '367097638'
+          workflow-name: CI

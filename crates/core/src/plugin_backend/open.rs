@@ -1,0 +1,313 @@
+//! 発見 → 検証 → 起動 → proxy をまとめた 1 本の入口（W4・#4684。PLUG-1・PLUG-11・PLUG-12・SEC-4・
+//! REPAIR-4・REPAIR-5）。
+//!
+//! 設計は docs/design/plugin-backend-wiring.md 4.1・4.2・4.5・4.6・4.8・4.9（2026-11-13 に #2232 で
+//! オーナー承認）。呼び出し元は cli の `plugin_backend`（写像の配線は W8）。順序は
+//! 発見 → `PATH` 由来の除外 → レジストリ → 許可済みハッシュ一覧の読み込み → 所有者・モード・ハッシュの検証
+//! （拒否は監査へ 1 件）→ 保持 fd からの起動対象（`HashVerifiedPluginFile::into_launch_target`。パスを
+//! 開き直さない）→ `PluginSession::start` → [`PluginContainerRuntime`]。
+//!
+//! - 失敗は [`BackendOpenError`] の閉じた種別と固定文言だけで返し、パス・plugin 名・plugin 由来の文字列を
+//!   含めない。信頼性検証の拒否の詳細は監査の記録（`sink`）にだけ載る
+//! - 期限は新しい数値を持たない。都度起動の既定（`PluginMode::one_shot`。spawn → 応答は `OneShotTimeout`、
+//!   終了待ち / 回収は `PLUGIN_EXIT_TIMEOUT` / `PLUGIN_REAP_TIMEOUT`）の入れ子のまま
+//! - 環境変数は追加しない（#1319。`HOME` / `TMPDIR` の要否は W13 の実機確認で反映）
+//!
+//! 段階 1（設計 4.4 の A）のため都度起動に固定する。spawn は往復ごとで、セッションを開いたスレッドの
+//! 寿命の契約（Linux の常駐の子）はここでは効かない。常駐の保持役は段階 2（#370）。
+//!
+//! 対象のホストは macOS と Linux。Windows とその他は発見もせず [`BackendOpenErrorKind::UnsupportedHost`]
+//! を返す（4.9・#1415）。Linux は本番の呼び出し元を持たない（cli はホストごとにバックエンドを選び、Linux では
+//! 呼ばない）が、検証と起動の経路を PR の CI（ubuntu）で試験するため入口では拒否しない。
+
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fandhe_container_plugin::{PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir};
+
+use super::{
+    AuditPeerAuthObserver, PeerAuditTarget, PluginContainerRuntime, RuntimeRpcSession,
+    SessionExchange,
+};
+use crate::audit_log::AuditSink;
+use crate::observability::{OpName, OpOutcome, OpRecorder};
+use crate::plugin_discovery::{
+    DiscoveryOptions, ScopedAllowlists, discover_default_with_options, write_path_warnings,
+};
+use crate::plugin_trust::PluginTrustErrorKind;
+use crate::traits::ErrorCode;
+
+/// 入口が開くバックエンド（閉じた列挙。外部入力から plugin 名を組み立てない。将来 microvm）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    /// plugin-macos（Virtualization.framework）。
+    Macos,
+}
+
+impl BackendKind {
+    /// レジストリで引く plugin 名（接頭辞 `fandhe-container-plugin-` を除いた部分）。
+    fn plugin_name(self) -> &'static str {
+        match self {
+            Self::Macos => "macos",
+        }
+    }
+}
+
+/// [`open_backend_runtime`] が開いたランタイム。`Box<dyn ContainerRuntime>` へ変換して使える。
+pub type BackendRuntime = PluginContainerRuntime<SessionExchange>;
+
+/// [`open_backend_runtime`] への入力。
+pub struct BackendOpenOptions<'a> {
+    /// 発見の方針（`PATH` 探索の opt-in。`PATH` 由来の候補は警告を残して登録前に除く）。
+    pub discovery: DiscoveryOptions,
+    /// `PATH` 警告の出力先（呼び出し側の stderr。書き込みの失敗は本来の結果を変えない）。
+    pub warnings: &'a mut dyn Write,
+    /// 信頼性検証の拒否を 1 件ずつ記録する先（SEC-4。単一スレッドの入口で書く。中継を渡してもよい）。
+    pub sink: &'a dyn AuditSink,
+    /// peer 認証の拒否の記録先（PLUG-12・SEC-4・#4689）。中継か「作れなかった」の 2 値で、`FileAuditSink` は
+    /// 渡せない（往復の後に多スレッドの呼び出し側から書くため。[`AuditPeerAuthObserver`]）。
+    pub peer_audit: PeerAuditTarget,
+    /// 入口・一覧の読み込み・往復の成功 / 失敗と所要時間の記録先（REPAIR-4）。
+    pub recorder: Arc<OpRecorder>,
+}
+
+/// [`open_backend_runtime`] の失敗の種別（閉じた列挙。docs/design/plugin-backend-wiring.md 4.10）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendOpenErrorKind {
+    /// このホストでは plugin を発見も起動もしない（Windows とその他。4.9）。
+    UnsupportedHost,
+    /// 探索先の走査・レジストリの作成に失敗した。
+    DiscoveryFailed,
+    /// 管理ディレクトリに候補が無い（`PATH` 由来の候補は数えない）。
+    NotInstalled,
+    /// 許可済みハッシュ一覧が読めない・信頼できない・不正（一覧が無いだけなら `Untrusted`）。
+    AllowlistUnavailable,
+    /// 所有者・モード・祖先・ハッシュの検証で拒否した。
+    Untrusted,
+    /// ホストが信頼性検証を行わない（`PluginTrustErrorKind::Unsupported`。対応外のアーキテクチャ）。
+    TrustNotPerformed,
+    /// 起動対象・起動仕様・runtime directory・セッションの準備に失敗した。
+    LaunchFailed,
+}
+
+impl BackendOpenErrorKind {
+    /// 全種別（固定文言の試験が走査する）。
+    pub const ALL: &'static [Self] = &[
+        Self::UnsupportedHost,
+        Self::DiscoveryFailed,
+        Self::NotInstalled,
+        Self::AllowlistUnavailable,
+        Self::Untrusted,
+        Self::TrustNotPerformed,
+        Self::LaunchFailed,
+    ];
+
+    /// 固定の英語の文言（パス・plugin 名・plugin 由来の文字列を含めない）。
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::UnsupportedHost => "platform backend plugins are not used on this host",
+            Self::DiscoveryFailed => "platform backend plugin discovery failed",
+            Self::NotInstalled => "platform backend plugin is not installed",
+            Self::AllowlistUnavailable => "plugin allowlist could not be loaded",
+            Self::Untrusted => "platform backend plugin is not trusted",
+            Self::TrustNotPerformed => "plugin trust verification is not performed on this host",
+            Self::LaunchFailed => "platform backend plugin could not be launched",
+        }
+    }
+
+    /// 対応する core のエラーコード。
+    pub fn code(self) -> ErrorCode {
+        match self {
+            Self::UnsupportedHost | Self::TrustNotPerformed => ErrorCode::Unimplemented,
+            Self::DiscoveryFailed => ErrorCode::Internal,
+            Self::NotInstalled | Self::AllowlistUnavailable => ErrorCode::FailedPrecondition,
+            Self::Untrusted => ErrorCode::PermissionDenied,
+            Self::LaunchFailed => ErrorCode::Unavailable,
+        }
+    }
+
+    /// 失敗の内訳を記録する操作名（[`BACKEND_OPEN_OP_NAMES`] の 2 件目以降）。
+    fn op_name(self) -> &'static str {
+        match self {
+            Self::UnsupportedHost => "plugin_backend_open_unsupported_host",
+            Self::DiscoveryFailed => "plugin_backend_open_discovery_failed",
+            Self::NotInstalled => "plugin_backend_open_not_installed",
+            Self::AllowlistUnavailable => "plugin_backend_open_allowlist_unavailable",
+            Self::Untrusted => "plugin_backend_open_untrusted",
+            Self::TrustNotPerformed => "plugin_backend_open_trust_not_performed",
+            Self::LaunchFailed => "plugin_backend_open_launch_failed",
+        }
+    }
+}
+
+/// [`open_backend_runtime`] の失敗。種別と固定文言だけを持つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendOpenError {
+    kind: BackendOpenErrorKind,
+}
+
+impl BackendOpenError {
+    /// 種別。
+    pub fn kind(&self) -> BackendOpenErrorKind {
+        self.kind
+    }
+}
+
+impl From<BackendOpenErrorKind> for BackendOpenError {
+    fn from(kind: BackendOpenErrorKind) -> Self {
+        Self { kind }
+    }
+}
+
+impl std::fmt::Display for BackendOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind.message())
+    }
+}
+
+impl std::error::Error for BackendOpenError {}
+
+const OPEN_OP_NAME: &str = "plugin_backend_open";
+
+/// [`open_backend_runtime`] が記録器へ書く操作名の全部（REPAIR-4。`RUNTIME_RPC_OP_NAMES` と同じ形）。
+///
+/// 先頭の `plugin_backend_open` が成功 / 失敗と所要時間を持ち、残りは失敗の内訳（所要時間 0 の失敗 1 件）。
+/// 一覧の読み込みは別に `ALLOWLIST_LOAD_OP_NAMES` の名前で記録される。
+pub const BACKEND_OPEN_OP_NAMES: &[&str] = &[
+    OPEN_OP_NAME,
+    "plugin_backend_open_unsupported_host",
+    "plugin_backend_open_discovery_failed",
+    "plugin_backend_open_not_installed",
+    "plugin_backend_open_allowlist_unavailable",
+    "plugin_backend_open_untrusted",
+    "plugin_backend_open_trust_not_performed",
+    "plugin_backend_open_launch_failed",
+];
+
+/// `kind` のバックエンドを発見・検証し、都度起動のセッションを持つ proxy を返す（モジュール doc 参照）。
+///
+/// 一覧は呼び出しごとに読み、キャッシュしない（CORE-1・#2231 の決定 (8)）。同名候補の shadowed へは
+/// 自動フォールバックしない（レジストリの契約どおり）。start の段階 1 の扱い・stop / wait_exit の
+/// `Unimplemented` は [`PluginContainerRuntime`] のまま。
+pub fn open_backend_runtime(
+    kind: BackendKind,
+    options: BackendOpenOptions<'_>,
+) -> Result<BackendRuntime, BackendOpenError> {
+    let recorder = Arc::clone(&options.recorder);
+    let result = match OpName::new(OPEN_OP_NAME) {
+        Ok(name) => recorder.record_op(&name, || open_unrecorded(kind, options)),
+        Err(_) => open_unrecorded(kind, options),
+    };
+    if let Err(e) = &result
+        && let Ok(name) = OpName::new(e.kind.op_name())
+    {
+        let _ = recorder.record(&name, OpOutcome::Failure, Duration::ZERO);
+    }
+    result
+}
+
+fn open_unrecorded(
+    kind: BackendKind,
+    options: BackendOpenOptions<'_>,
+) -> Result<BackendRuntime, BackendOpenError> {
+    use BackendOpenErrorKind as K;
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Err(K::UnsupportedHost.into());
+    }
+    let report =
+        discover_default_with_options(&options.discovery).map_err(|_| K::DiscoveryFailed)?;
+    // 警告の出力失敗は本来の結果を隠さないよう無視する（cli の従来の扱いと同じ）。
+    let _ = write_path_warnings(&report, options.warnings);
+    let registry = report
+        .registry_without_path()
+        .map_err(|_| K::DiscoveryFailed)?;
+    let candidate = registry.get(kind.plugin_name()).ok_or(K::NotInstalled)?;
+    // 一覧の検証も plugin と同じ判定のため、対応外のホストではここで `Unimplemented` になる。
+    let lists = ScopedAllowlists::load_default(&options.recorder).map_err(|e| {
+        if e.code() == ErrorCode::Unimplemented {
+            K::TrustNotPerformed
+        } else {
+            K::AllowlistUnavailable
+        }
+    })?;
+    // 拒否は `sink` へ記録済み。記録の成否（`delivery`）は戻り値を変えない。
+    let verified =
+        lists
+            .verify_audited(candidate, options.sink)
+            .map_err(|r| match r.error.kind() {
+                PluginTrustErrorKind::Unsupported => K::TrustNotPerformed,
+                _ => K::Untrusted,
+            })?;
+    let target = verified.into_launch_target().map_err(|_| K::LaunchFailed)?;
+    let dir = RuntimeDir::from_env().map_err(|_| K::LaunchFailed)?;
+    let spec = PluginLaunchSpec::new(target, Vec::new(), dir.path().to_path_buf())
+        .map_err(|_| K::LaunchFailed)?;
+    let mut peer_audit =
+        AuditPeerAuthObserver::new(options.peer_audit, Arc::clone(&options.recorder));
+    let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut peer_audit)
+        .map_err(|_| K::LaunchFailed)?;
+    Ok(PluginContainerRuntime::new(RuntimeRpcSession::new(
+        SessionExchange::new(session, peer_audit),
+        options.recorder,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PLUG-11・#4684: 固定文言にパスの区切り・plugin 名・接頭辞が現れず、内訳の操作名が一覧と一致する。
+    #[test]
+    fn plug11_4684_messages_are_fixed_and_op_names_are_listed() {
+        for k in BackendOpenErrorKind::ALL {
+            let m = BackendOpenError::from(*k).to_string();
+            assert_eq!(m, k.message());
+            for banned in ["/", "\\", "macos", "fandhe-container-plugin"] {
+                assert!(!m.contains(banned), "{k:?}: {m}");
+            }
+        }
+        let names: Vec<_> = BackendOpenErrorKind::ALL
+            .iter()
+            .map(|k| k.op_name())
+            .collect();
+        assert_eq!(BACKEND_OPEN_OP_NAMES.get(1..), Some(names.as_slice()));
+        for n in BACKEND_OPEN_OP_NAMES {
+            assert!(OpName::new(*n).is_ok(), "{n}");
+        }
+        assert_eq!(BackendKind::Macos.plugin_name(), "macos");
+    }
+
+    /// PLUG-1・#4684: Windows とその他のホストは発見もせず `UnsupportedHost` を返し、内訳が残る（4.9）。
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn plug1_4684_unsupported_host_does_not_discover() {
+        struct NoSink;
+        impl AuditSink for NoSink {
+            fn record(
+                &self,
+                _: &crate::audit_log::AuditRecord,
+            ) -> Result<(), crate::traits::TraitError> {
+                Ok(())
+            }
+        }
+        let recorder = Arc::new(OpRecorder::new());
+        let mut warnings = Vec::new();
+        let err = open_backend_runtime(
+            BackendKind::Macos,
+            BackendOpenOptions {
+                discovery: DiscoveryOptions::new(),
+                warnings: &mut warnings,
+                sink: &NoSink,
+                peer_audit: PeerAuditTarget::Unavailable,
+                recorder: Arc::clone(&recorder),
+            },
+        )
+        .err()
+        .map(|e| e.kind());
+        assert_eq!(err, Some(BackendOpenErrorKind::UnsupportedHost));
+        assert!(warnings.is_empty());
+        let name = OpName::new("plugin_backend_open_unsupported_host").expect("name");
+        assert_eq!(recorder.snapshot_op(&name).map(|s| s.failure()), Some(1));
+    }
+}

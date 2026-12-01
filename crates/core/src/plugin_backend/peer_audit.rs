@@ -1,0 +1,287 @@
+//! peer 認証の拒否を監査の中継（`ControlAuditRelay`）越しに記録先へ 1 件ずつ書く observer（W5・#4689。
+//! PLUG-12・SEC-4・REPAIR-4・REPAIR-5）。
+//!
+//! 設計は docs/design/plugin-backend-wiring.md 4.7（2026-11-13 に #2232 でオーナー承認）。呼び出し元は
+//! [`super::SessionExchange`]（往復の後）と W4 の入口（`PluginSession::start` の受け手。都度起動の start は
+//! 受付をしないため拒否を生まない）。
+//!
+//! - 記録先は [`PeerAuditTarget`] の 2 値（中継・作れなかった）に限る。`FileAuditSink` は記録ごとに fork した子で
+//!   書くため単一スレッドの呼び出し側でしか主経路へ進めず、macOS には逃げ先が無い。中継は単一スレッドの時点で
+//!   作った helper へ socketpair 越しに渡すので、親が多スレッドでも書ける。`FileAuditSink`・`dyn AuditSink` を
+//!   受ける口は持たない（信頼性検証の記録先とは欄を分ける。#4689 の点検 2-a）
+//! - フック（[`PeerAuthObserver::on_rejection`]）はブロックする I/O をしない契約のため、拒否は件数上限つきの箱に
+//!   型つきの [`AuditRecord`] として積むだけにする（時刻と自 pid の読み取りだけ）。容量は 1 回の受付が出しうる最大
+//!   件数（`UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1）。あふれ・記録を組み立てられない拒否は欠落として数える
+//! - [`AuditPeerAuthObserver::flush`] は呼び出しが戻った後に、期限 [`RECORD_WAIT_LIMIT`] の 1 回分を全件で分け合い
+//!   `record_until` で送る（新しい待ち時間の数値は持たない。点検 2-d）。期限切れ・失敗・欠落は数え、1 件でもあれば
+//!   固定の 1 行 [`PEER_AUDIT_UNDELIVERED_LINE`] を stderr へ出す。失敗は再送しない（書けていた場合に 1 拒否
+//!   1 件を破る。audit-delivery.md）
+//! - 成否と所要時間は [`PEER_AUDIT_OP_NAMES`] の名前で `OpRecorder` へ残す
+//!
+//! やらないこと（点検 2-c）: シグナル（Ctrl-C など）で呼び出し側のプロセスが終わると、箱に積んだまま flush されて
+//! いない拒否は書かれない（drop が走らないため）。
+//!
+//! `consecutive_rejections`・`backoff_ms` は記録に載せない。`AuditEvent::PluginPeer` が path と理由だけを
+//! 持つため（plugin-cri の経路 #2484 と同じ）で、都度起動の受付ではどちらも常に `None`。
+
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fandhe_container_plugin::transport::UDS_ACCEPT_PEER_REJECTION_LIMIT;
+use fandhe_container_plugin::{PeerAuthObserver, PeerAuthRejectReason, PeerAuthRejection};
+
+use crate::audit_log::{
+    AuditRecord, AuditTimestamp, PluginPeerRejection, RECORD_WAIT_LIMIT, current_pid,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::audit_log::{AuditSink as _, ControlAuditRelay};
+use crate::observability::{OpName, OpOutcome, OpRecorder};
+
+/// 1 回の受付が出しうる拒否の最大件数（上限 + 打ち切りの 1 件）。flush までにためる上限。
+const PENDING_CAPACITY: usize = UDS_ACCEPT_PEER_REJECTION_LIMIT as usize + 1;
+
+const RECORD_OP_NAME: &str = "plugin_peer_audit";
+const DROPPED_OP_NAME: &str = "plugin_peer_audit_dropped";
+
+/// [`AuditPeerAuthObserver::flush`] が記録器へ書く操作名の全部（REPAIR-4）。
+///
+/// `plugin_peer_audit` が記録 1 件ごとの成功 / 失敗と所要時間（期限切れ・中継が無いときも失敗）、
+/// `plugin_peer_audit_dropped` が記録先へ渡せなかった拒否（箱のあふれ・記録の組み立ての失敗）1 件ごとの失敗
+/// （所要時間 0）。
+pub const PEER_AUDIT_OP_NAMES: &[&str] = &[RECORD_OP_NAME, DROPPED_OP_NAME];
+
+/// 届かなかった拒否があった flush が stderr へ 1 行出す固定の文言（値・パスを含めない。改行は書き手が付ける）。
+pub const PEER_AUDIT_UNDELIVERED_LINE: &str = r#"{"component":"core.plugin_backend","operation":"plugin_peer_audit","outcome":"undelivered"}"#;
+
+/// peer 認証の拒否の記録先（閉じた 2 値。`FileAuditSink` を直接渡せない形にする。モジュール doc）。
+pub enum PeerAuditTarget {
+    /// 単一スレッドの時点で作った中継（Linux・macOS）。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Relay(Arc<ControlAuditRelay>),
+    /// 中継を作れなかった（または対応外のホスト）。拒否は記録せず失敗として数え、固定の 1 行を出す。
+    Unavailable,
+}
+
+impl std::fmt::Debug for PeerAuditTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Relay(_) => f.write_str("Relay"),
+            Self::Unavailable => f.write_str("Unavailable"),
+        }
+    }
+}
+
+/// [`AuditPeerAuthObserver::flush`] 1 回の結果（件数だけ。パスは載せない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeerAuditFlush {
+    /// 中継が受け付けた件数。
+    pub recorded: u32,
+    /// 届かなかった件数（中継の失敗・期限切れ・中継が無い。再送しない）。
+    pub failed: u32,
+    /// 記録先へ渡せなかった件数（箱のあふれ・記録の組み立ての失敗）。
+    pub dropped: u32,
+}
+
+/// peer 認証の拒否を [`PeerAuditTarget`] へ 1 件ずつ記録する observer（モジュール doc 参照）。
+pub struct AuditPeerAuthObserver {
+    target: PeerAuditTarget,
+    recorder: Arc<OpRecorder>,
+    pending: Vec<AuditRecord>,
+    dropped: u32,
+}
+
+impl std::fmt::Debug for AuditPeerAuthObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditPeerAuthObserver")
+            .field("target", &self.target)
+            .field("pending", &self.pending.len())
+            .field("dropped", &self.dropped)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuditPeerAuthObserver {
+    /// 記録先と記録器を受け取る。箱は容量ぶんを先に確保し、フックの中で伸ばさない。
+    pub fn new(target: PeerAuditTarget, recorder: Arc<OpRecorder>) -> Self {
+        Self {
+            target,
+            recorder,
+            pending: Vec::with_capacity(PENDING_CAPACITY),
+            dropped: 0,
+        }
+    }
+
+    /// 拒否 1 件を記録として箱に積む（I/O をしない）。[`PeerAuthObserver::on_rejection`] の本体で、
+    /// `PeerAuthRejection` を crate の外で組み立てられない試験もここから入れる。
+    pub fn buffer_rejection(&mut self, reason: PeerAuthRejectReason, socket_path: &Path) {
+        let (Ok(ts), Ok(pid)) = (AuditTimestamp::now(), current_pid()) else {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        };
+        if self.pending.len() >= PENDING_CAPACITY {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.pending.push(AuditRecord::new(
+            ts,
+            pid,
+            peer_rejection(reason).audit_event(socket_path),
+        ));
+    }
+
+    /// 積んだ記録を期限 [`RECORD_WAIT_LIMIT`] の 1 回分で記録先へ送る。フックの外（呼び出しが戻った後）で呼ぶ。
+    // 中継の無い OS（Windows）では `Unavailable` だけになり、記録と期限を使わない。
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
+    pub fn flush(&mut self) -> PeerAuditFlush {
+        let deadline = Instant::now() + RECORD_WAIT_LIMIT;
+        let mut out = PeerAuditFlush::default();
+        let record_name = OpName::new(RECORD_OP_NAME).ok();
+        for record in self.pending.drain(..) {
+            let started = Instant::now();
+            let delivered = match &self.target {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                PeerAuditTarget::Relay(relay) => relay.record_until(&record, deadline).is_ok(),
+                PeerAuditTarget::Unavailable => false,
+            };
+            let outcome = if delivered {
+                out.recorded = out.recorded.saturating_add(1);
+                OpOutcome::Success
+            } else {
+                out.failed = out.failed.saturating_add(1);
+                OpOutcome::Failure
+            };
+            if let Some(name) = &record_name {
+                let _ = self.recorder.record(name, outcome, started.elapsed());
+            }
+        }
+        out.dropped = std::mem::take(&mut self.dropped);
+        if let Ok(name) = OpName::new(DROPPED_OP_NAME) {
+            for _ in 0..out.dropped {
+                let _ = self
+                    .recorder
+                    .record(&name, OpOutcome::Failure, Duration::ZERO);
+            }
+        }
+        if out.failed > 0 || out.dropped > 0 {
+            // 出せなくても本来の結果は変えない（監査の失敗は判定を覆さない）。
+            let _ = writeln!(std::io::stderr().lock(), "{PEER_AUDIT_UNDELIVERED_LINE}");
+        }
+        out
+    }
+}
+
+impl PeerAuthObserver for AuditPeerAuthObserver {
+    fn on_rejection(&mut self, event: &PeerAuthRejection<'_>) {
+        self.buffer_rejection(event.reason, event.socket_path);
+    }
+}
+
+impl Drop for AuditPeerAuthObserver {
+    /// 往復の途中の panic などで flush されずに残った記録も送る（黙って捨てない）。最悪 `RECORD_WAIT_LIMIT` 待つ。
+    fn drop(&mut self) {
+        if !self.pending.is_empty() || self.dropped > 0 {
+            let _ = self.flush();
+        }
+    }
+}
+
+/// plugin 側の拒否理由を core の閉じた語彙へ写す。将来 plugin 側に足される値は `Unknown` として記録する
+/// （plugin-cri の `telemetry::plugin_peer_rejection` と同じ表）。
+fn peer_rejection(reason: PeerAuthRejectReason) -> PluginPeerRejection {
+    match reason {
+        PeerAuthRejectReason::UidMismatch => PluginPeerRejection::PeerUidMismatch,
+        PeerAuthRejectReason::PeerUidUnavailable => PluginPeerRejection::PeerUidUnavailable,
+        PeerAuthRejectReason::PidMismatch => PluginPeerRejection::PeerPidMismatch,
+        PeerAuthRejectReason::PeerPidUnavailable => PluginPeerRejection::PeerPidUnavailable,
+        _ => PluginPeerRejection::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit_log::AuditEvent;
+
+    fn counts(recorder: &OpRecorder, name: &str) -> Option<(u64, u64)> {
+        recorder
+            .snapshot_op(&OpName::new(name).expect("name"))
+            .map(|s| (s.success(), s.failure()))
+    }
+
+    /// PLUG-12・SEC-4・#4689: 理由 4 種が閉じた語彙へ写り、記録の層は `plugin_peer`・パスは socket。
+    #[test]
+    fn sec4_4689_reasons_map_to_closed_vocabulary() {
+        let p = Path::new("/run/user/1000/fandhe/p.sock");
+        for (reason, token) in [
+            (
+                PeerAuthRejectReason::UidMismatch,
+                "plugin_peer_uid_mismatch",
+            ),
+            (
+                PeerAuthRejectReason::PidMismatch,
+                "plugin_peer_pid_mismatch",
+            ),
+            (
+                PeerAuthRejectReason::PeerUidUnavailable,
+                "plugin_peer_uid_unavailable",
+            ),
+            (
+                PeerAuthRejectReason::PeerPidUnavailable,
+                "plugin_peer_pid_unavailable",
+            ),
+        ] {
+            match peer_rejection(reason).audit_event(p) {
+                AuditEvent::PluginPeer { path, reason } => {
+                    assert_eq!(reason.as_str(), token);
+                    assert_eq!(path.as_path(), p);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+    }
+
+    /// SEC-4・REPAIR-4・#4689: 中継が無いときは記録せず、1 件ずつ固定の操作名の失敗として数える。
+    /// 容量（上限 + 1）を超えた分は欠落として数える（黙って捨てない）。2 回目の flush は空。
+    #[test]
+    fn sec4_4689_unavailable_target_counts_failures_and_overflow() {
+        let recorder = Arc::new(OpRecorder::new());
+        let mut obs =
+            AuditPeerAuthObserver::new(PeerAuditTarget::Unavailable, Arc::clone(&recorder));
+        assert_eq!(UDS_ACCEPT_PEER_REJECTION_LIMIT, 16);
+        for _ in 0..UDS_ACCEPT_PEER_REJECTION_LIMIT + 3 {
+            obs.buffer_rejection(PeerAuthRejectReason::PidMismatch, Path::new("/tmp/p.sock"));
+        }
+        assert_eq!(
+            obs.flush(),
+            PeerAuditFlush {
+                recorded: 0,
+                failed: 17,
+                dropped: 2
+            }
+        );
+        assert_eq!(counts(&recorder, RECORD_OP_NAME), Some((0, 17)));
+        assert_eq!(counts(&recorder, DROPPED_OP_NAME), Some((0, 2)));
+        assert_eq!(obs.flush(), PeerAuditFlush::default());
+        for n in PEER_AUDIT_OP_NAMES {
+            assert!(OpName::new(*n).is_ok(), "{n}");
+        }
+        assert!(!PEER_AUDIT_UNDELIVERED_LINE.contains('\n'));
+    }
+
+    /// SEC-4・#4689: flush されずに drop された記録も記録先へ送る（数えずに捨てない）。
+    #[test]
+    fn sec4_4689_drop_flushes_pending_records() {
+        let recorder = Arc::new(OpRecorder::new());
+        let mut obs =
+            AuditPeerAuthObserver::new(PeerAuditTarget::Unavailable, Arc::clone(&recorder));
+        obs.buffer_rejection(PeerAuthRejectReason::UidMismatch, Path::new("/tmp/p.sock"));
+        drop(obs);
+        assert_eq!(counts(&recorder, RECORD_OP_NAME), Some((0, 1)));
+    }
+}

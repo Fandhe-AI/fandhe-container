@@ -56,7 +56,8 @@
 //!   手で削除する。手順は `docs/setup/plugin-socket-recovery.md`。#1859）、bind ロックを取得でき管理下の
 //!   自 UID 所有 stale socket のみ削除して再 bind する（詳細は `uds_security` モジュール doc）
 //! - gRPC（TASK-108）
-//! - 要求 ID と応答 ID の対応づけ・要求→応答の 1 往復ヘルパー（core 側 proxy。#1869 の設計）
+//! - 要求 ID と応答 ID の対応づけ・要求→応答の 1 往復ヘルパー（本 crate では持たない。core の
+//!   `plugin_backend::RuntimeRpcSession` が受け持つ。#4663・#4664）
 //! - ACK 専用のワイヤー種別（`ControlMessage` のワイヤー形変更を伴うため行わない。本 crate での
 //!   「ACK / RPC 応答待ち」は [`UdsStream::read_frame`] を指す）
 //!
@@ -72,6 +73,7 @@ use std::time::{Duration, Instant};
 use crate::audit::PeerAuthObserver;
 use crate::error::{PluginError, PluginErrorCode};
 use crate::frame::Frame;
+use crate::peer_backoff::{BackoffObserver, PeerRejectBackoff};
 
 /// `accept` の期限の上限。これを超える指定は `InvalidArgument`（REPAIR-5）。
 /// 接続待ち（`connect`）は [`UDS_CONNECT_TIMEOUT_MAX`]、フレーム待ちは [`RpcTimeout`] が別に持つ。
@@ -161,6 +163,27 @@ impl TryFrom<Duration> for RpcTimeout {
     }
 }
 
+/// 1 回の受付 `accept` を [`BackoffObserver`] で包み、peer 拒否の後の待ちと連続回数の解除を行う
+/// （[`UdsListener::accept_with_backoff`] の本体。#4684）。拒否の通知が無かった失敗では待たない。
+fn with_peer_backoff(
+    backoff: &mut PeerRejectBackoff,
+    observer: &mut dyn PeerAuthObserver,
+    accept: impl FnOnce(&mut dyn PeerAuthObserver) -> Result<UdsStream, PluginError>,
+) -> Result<UdsStream, PluginError> {
+    let mut obs = BackoffObserver {
+        backoff,
+        inner: observer,
+        wait: Duration::ZERO,
+    };
+    let r = accept(&mut obs);
+    match &r {
+        Ok(_) => obs.backoff.on_accepted(),
+        Err(_) if !obs.wait.is_zero() => std::thread::sleep(obs.wait),
+        Err(_) => {}
+    }
+    r
+}
+
 /// plugin からの接続を待ち受ける UDS listener（PLUG-2・PLUG-12）。
 ///
 /// Drop 時は自分が作った socket ファイルに限り best-effort で削除する。
@@ -218,13 +241,12 @@ impl UdsListener {
     ///
     /// `timeout` が 0 または [`UDS_ACCEPT_TIMEOUT_MAX`] 超なら `InvalidArgument`、期限切れは `Timeout`。
     /// 1 呼び出しで 1 接続まで。受付ループ・同時接続数の上限は呼び出し側（TASK-109・#1869 の設計・TASK-114）の責務。
-    /// 常駐の受付ループで繰り返し呼ぶ呼び出し側は、拒否（`PermissionDenied`・`Internal` 等）が続く場合に備えて
-    /// レート制限かバックオフ（拒否のたびに間隔を延ばす・単位時間あたりの拒否件数に上限を設ける等）を自前で
-    /// 入れること。本メソッドは拒否 1 件で即返るため、無対策のループは busy loop になる（#2252 P2-4）。
+    /// 本メソッドは拒否 1 件で即返るため、常駐の受付ループで繰り返し呼ぶと busy loop になる（#2252 P2-4）。
+    /// 常駐の受付ループは本メソッドでなく [`Self::accept_with_backoff`] を使う（peer 拒否の連続に上限つきの
+    /// 待ちを入れる。#4684）。accept の I/O エラー（`Internal`）の後の待ち
+    /// （[`crate::peer_backoff::ACCEPT_ERROR_BACKOFF`]）は呼び出し側が入れる。
     /// observer への通知も呼び出しごとに出て件数の上限が無いため、observer にはあふれを集約する
-    /// 有界な実装（`JsonLinesPeerAuthObserver` 等）を使う。既存の例として、`grpc::UdsIncoming` は accept
-    /// エラーの後に短いバックオフを挟み、peer 拒否が続けば連続回数に応じた指数バックオフ（4 件目から 10ms 起点・
-    /// 上限 500ms・合格した接続の受理で解除。#2438）を入れる。
+    /// 有界な実装（`JsonLinesPeerAuthObserver` 等）を使う。
     /// 返す接続は peer credential が自 UID であることを確認済み。不一致は接続を切断して
     /// `PermissionDenied` を返す（呼び出し側の受付ループは継続してよい）。本メソッドは拒否 1 件で必ず返り、
     /// 自ら待ち受けを続けない（続けるのは起動経路の `accept_peer_pid` のみ）。peer 認証による拒否かどうかは
@@ -252,6 +274,51 @@ impl UdsListener {
                 poisoned: false,
                 io_timeout_unrestored: false,
             })
+    }
+
+    /// 常駐の受付ループ用の [`Self::accept`]。peer 拒否が続いたら上限つきの待ちを入れる（PLUG-12・REPAIR-5・#4684）。
+    ///
+    /// 呼び出し元は supervisor の VM 保持役（`vm_keeper::server`）の受付ループ。`backoff` はループの寿命の間
+    /// 1 つを持ち回す。待ちの表と解除の条件は `grpc::UdsIncoming`（#2438）と同じ
+    /// [`PeerRejectBackoff`]（4 件目から 10ms 起点で倍々・上限 500ms・合格した接続の受理でだけ解除）。
+    /// peer 拒否のときは、`observer` へ渡す監査イベントに `consecutive_rejections`・`backoff_ms` を
+    /// 載せ（REPAIR-4）、その待ちを入れてからエラーを返す。監査の通知は待ちの前だが、`observer` が行を
+    /// 外へ出すのは呼び出し側の drain 次第（待ちの後になる）。peer UID の取得不能（`Internal`）も拒否の
+    /// 通知を伴うので数えて待つ（grpc と同じ）。待ち切れ（`Timeout`）・accept の I/O エラーでは連続回数を
+    /// 変えず待ちも入れない（I/O エラーの待ちは [`Self::accept`] と同じく呼び出し側）。
+    /// 引数の検査・返す値・エラーは [`Self::accept`] と同じ。
+    pub fn accept_with_backoff(
+        &self,
+        timeout: Duration,
+        backoff: &mut PeerRejectBackoff,
+        observer: &mut dyn PeerAuthObserver,
+    ) -> Result<UdsStream, PluginError> {
+        with_peer_backoff(backoff, observer, |obs| self.accept(timeout, obs))
+    }
+
+    /// crate 外の結合試験用: 期待 UID を指定した [`Self::accept_with_backoff`]（#4684・PLUG-12）。
+    ///
+    /// 自プロセスからの接続を別 UID 相当として拒否させ、実際の peer credential の照合と監査イベントの
+    /// 全経路を通すための口（`grpc::UdsIncoming::with_expected_uid_for_test` と同じ趣旨。照合を省く経路
+    /// ではない）。feature `test-support`（既定で無効。本番の依存では有効にしない）の下にだけ存在する。
+    #[cfg(all(unix, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn accept_with_backoff_expected_uid_for_test(
+        &self,
+        timeout: Duration,
+        expected_uid: u32,
+        backoff: &mut PeerRejectBackoff,
+        observer: &mut dyn PeerAuthObserver,
+    ) -> Result<UdsStream, PluginError> {
+        with_peer_backoff(backoff, observer, |obs| {
+            self.inner
+                .accept_with(timeout, expected_uid, None, &mut || None, obs)
+                .map(|inner| UdsStream {
+                    inner,
+                    poisoned: false,
+                    io_timeout_unrestored: false,
+                })
+        })
     }
 
     /// [`Self::accept`] に「応答者を特定の子プロセスに限定する」「待機中に中断条件を確認する」を加えた版
@@ -1003,8 +1070,9 @@ mod imp {
             crate::uds_security::verify_peer(stream, expected_uid)
         }
 
-        /// `accept` の本体。`expected_uid` は公開経路では常に `self.euid`。
-        fn accept_with(
+        /// `accept` の本体。`expected_uid` は公開経路では常に `self.euid`（`test-support` の結合試験用の口だけが
+        /// 別の値を渡す）。
+        pub(super) fn accept_with(
             &self,
             timeout: Duration,
             expected_uid: u32,
@@ -2693,6 +2761,65 @@ mod tests {
                 Some(me.wrapping_add(1)),
                 l.path(),
             )
+        }
+
+        /// 監査イベントの (連続回数, 待ち ms) だけを記録する observer。
+        #[derive(Default)]
+        struct StreakRecorder(Vec<(Option<u32>, Option<u64>)>);
+        impl PeerAuthObserver for StreakRecorder {
+            fn on_rejection(&mut self, e: &crate::audit::PeerAuthRejection<'_>) {
+                self.0.push((e.consecutive_rejections, e.backoff_ms));
+            }
+        }
+
+        /// PLUG-12・REPAIR-5・REPAIR-4（#4684）: 常駐用の受付は peer 拒否の連続回数と待ちを監査イベントに載せ、
+        /// 4 件目から待ちを入れ、合格した接続の受理で連続回数を戻す。待ち切れでは戻さない。
+        #[test]
+        fn plug12_accept_with_backoff_reports_streak_and_resets_on_accept() {
+            let me = crate::sys::effective_uid();
+            let (l, dir, mut cs) = scripted_listener("bo", 5, 4);
+            let mut b = PeerRejectBackoff::default();
+            let mut rec = StreakRecorder::default();
+            let wait = Duration::from_secs(5);
+            for _ in 0..4 {
+                let e = l.accept_with_backoff(wait, &mut b, &mut rec).unwrap_err();
+                assert_eq!(e.code(), PluginErrorCode::PermissionDenied);
+            }
+            // 待ち切れは連続回数を戻さず、通知もしない。
+            let e = l
+                .accept_with_backoff(Duration::from_millis(50), &mut b, &mut rec)
+                .unwrap_err();
+            assert_eq!(e.code(), PluginErrorCode::Timeout);
+            // 5 件目の拒否は 20ms の待ちを入れてから返す。
+            cs.push(noop_connect(l.path()).unwrap());
+            let t = Instant::now();
+            l.accept_with_backoff(wait, &mut b, &mut rec).unwrap_err();
+            assert!(
+                t.elapsed() >= Duration::from_millis(20),
+                "{:?}",
+                t.elapsed()
+            );
+            let want = [(1, 0), (2, 0), (3, 0), (4, 10), (5, 20)];
+            assert_eq!(rec.0, want.map(|(n, w)| (Some(n), Some(w))).to_vec());
+            // 合格した接続の受理で戻る。次の拒否は 1 件目。
+            cs.push(noop_connect(l.path()).unwrap());
+            assert!(l.accept_with_backoff(wait, &mut b, &mut rec).is_ok());
+            l.inner.push_peer_uid_for_test(Ok(me.wrapping_add(1)));
+            cs.push(noop_connect(l.path()).unwrap());
+            l.accept_with_backoff(wait, &mut b, &mut rec).unwrap_err();
+            assert_eq!(rec.0.get(5), Some(&(Some(1), Some(0))));
+            // peer UID の取得不能も拒否の通知を伴うので数える（`Internal`）。
+            l.inner.push_peer_uid_for_test(Err(PluginError::new(
+                PluginErrorCode::Internal,
+                "peer uid lookup failed",
+            )));
+            cs.push(noop_connect(l.path()).unwrap());
+            let e = l.accept_with_backoff(wait, &mut b, &mut rec).unwrap_err();
+            assert_eq!(e.code(), PluginErrorCode::Internal);
+            assert_eq!(rec.0.get(6), Some(&(Some(2), Some(0))));
+            assert_eq!(rec.0.len(), 7);
+            drop(l);
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// PLUG-12・SEC-4・PLUG-7: 起動経路は UID 不一致を切断して継続し、後続の正しい子を受理する。

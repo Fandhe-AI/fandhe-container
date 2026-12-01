@@ -5,7 +5,7 @@ paths:
 
 # GitHub Actions 編集規約（リポ固有）
 
-CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは [ci](ci.md)、フックとの役割分担は [git-hooks](git-hooks.md)、Makefile・scripts の規約は [makefile](makefile.md) を参照する。本書はワークフロー（`ci.yml`・`ai-review.yml`・`update-external.yml`・`release.yml`・`linux-env-probe.yml`）を編集するときの規約。
+CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは [ci](ci.md)、フックとの役割分担は [git-hooks](git-hooks.md)、Makefile・scripts の規約は [makefile](makefile.md) を参照する。本書はワークフロー（`ci.yml`・`ai-review.yml`・`update-external.yml`・`release.yml`・`linux-env-probe.yml`・`main-red-notify.yml`）を編集するときの規約。
 
 ## runner 方針
 
@@ -13,8 +13,9 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 
 | ワークフロー | runner | 理由・備考 |
 | ------------ | ------ | ---------- |
-| `ci.yml` | `ubuntu-latest`（`platform-ci` は main への push と `workflow_dispatch` で `macos-latest`・`windows-latest`・`ubuntu-24.04-arm` も） | macOS・Windows のネイティブ実行は OS 要件（[ci](ci.md)「3 OS CI」）。PR では使わない（macOS の同時実行枠待ちで CI が詰まったため）。`ubuntu-24.04-arm` は aarch64 Linux の実行時の確認（実機前提のステップを含む。#4807・#4892）で、public リポでは標準の GitHub ホステッド runner として無料 |
+| `ci.yml` | `ubuntu-latest`（`platform-ci` の x86_64 の ubuntu は pull_request と main への push で複数の leg に分けてよい〔[ci](ci.md)「x86_64 の ubuntu の leg の分割」〕。`platform-ci` は main への push と `workflow_dispatch` で `macos-latest`・`windows-latest`・`ubuntu-24.04-arm` も。`rust-ci` は同じイベントで `ubuntu-24.04-arm` も〔[ci](ci.md)「arm64 の `--all-features` の分離」〕） | macOS・Windows のネイティブ実行は OS 要件（[ci](ci.md)「3 OS CI」）。PR では使わない（macOS の同時実行枠待ちで CI が詰まったため）。`ubuntu-24.04-arm` は aarch64 Linux の実行時の確認（実機前提のステップを含む。#4807・#4892）で、public リポでは標準の GitHub ホステッド runner として無料 |
 | `update-external.yml`・`release.yml` | `ubuntu-latest` | |
+| `main-red-notify.yml` | `ubuntu-latest` | 監視する `ci.yml` の push と同じ値（Fandhe-AI/actions の `main-red-issue/README.md`） |
 | `linux-env-probe.yml` | `ubuntu-24.04`・`ubuntu-22.04`・`ubuntu-24.04-arm`（`escape-suite-probe` ジョブは `ubuntu-latest`） | ホステッド runner の KVM・sudo 可否の実測が目的（OS 要件）。`escape-suite-probe` は ESC スイートの実機ケースの実行可否の計測（#2022・SEC-2。必須チェックではない）。`id-mapping-probe` は範囲写像（production_launcher のシナリオ I）の前提〔uidmap・subuid・委譲 cgroup〕の計測（#2244・CORE-6。必須チェックではない。この実測を受けて #2376 で `platform-ci` へ組み込んだ） |
 | `ai-review.yml`（`codex / review`） | self-hosted（codex 専用ラベル。呼び出し先 reusable の既定値） | 例外。資格情報を扱うため専用 runner を使う。fork PR は reusable 側が fail-closed で拒否する。`preflight`・`post_feedback` は `ubuntu-latest` |
 
@@ -32,17 +33,19 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 - `codex / preflight`・`codex / review`・`codex / post_feedback`（`ai-review.yml`）と外部 App の `Cursor Bugbot`
 
 - ジョブ ID・`name:`・matrix の値を変えると check-run 名が変わる。**改名・追加・削除は ruleset の更新が必要**（リポジトリ設定のためオーナー作業）。旧名が必須のまま残ると新しい check-run が報告されず全 PR がマージ不能になり、新しいジョブが未登録だと implement-issue-tree の自動マージ前ゲート（PR 上の全 check-run が必須チェックに含まれること）で止まる
-- このため **新しいジョブ・ワークフローを増やさず、既存ジョブのステップとして足す**のが既定（`ci.yml` の各ステップのコメントにも同じ理由がある）
-- `ci-complete` は `lint-docs`・`rust-ci`・`platform-ci`・`bench-regression`・`cross-target-check` の `needs` 結果を fail-closed で検証する。ジョブを足したら `needs` にも追加する（漏れると失敗が反映されない）。skipped を許容するジョブは `allow_skipped` に明示する（現状は空）
+- このため **新しいジョブ・ワークフローを増やさず、既存ジョブのステップとして足す**のが既定（`ci.yml` の各ステップのコメントにも同じ理由がある）。例外として、PR のクリティカルパスを縮めるために `platform-ci` の x86_64 の ubuntu の leg を同じジョブの matrix の要素として分けてよい（[ci](ci.md)「x86_64 の ubuntu の leg の分割」。従来の `platform-ci (ubuntu-latest)` の名前を残し、増えた leg の名前は main の run で一度成功してから ruleset に足す）。main への push と `workflow_dispatch` だけで出る matrix の要素（`platform-ci` の `macos-latest`・`windows-latest`・`ubuntu-24.04-arm`、`rust-ci` の `ubuntu-24.04-arm`）は PR の check-run を増やさないため、ruleset に登録しない
+- 例外: `main-red-notify.yml`（`workflow_run`）は check-run が既定ブランチの commit（main の push の head）に付き、PR の HEAD には付かないため、ruleset と自動マージ前ゲートに影響しない。品質ゲートではない通知のため必須チェックに登録しない
+- `ci-complete` は `lint-docs`・`rust-ci`・`platform-ci`・`bench-regression`・`cross-target-check` の `needs` 結果を fail-closed で検証する。ジョブを足したら `needs` にも追加する（漏れると失敗が反映されない）。`platform-ci` の matrix の要素を足すだけなら `needs` は変わらない（`needs.platform-ci.result` が全要素を集約する）。skipped を許容するジョブは `allow_skipped` に明示する（現状は空）
 
 ## 発火条件
 
 - `ci.yml`: `pull_request`・`push`（main のみ）・`workflow_dispatch`。push を default ブランチのみにして、PR ブランチの push と `pull_request` の二重実行を避ける（新しいワークフローも同じ）
-- `concurrency` は `group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}` と `cancel-in-progress: true`。PR 番号を含めるのは fork 間の同名ブランチの別 PR が互いを cancel しないため。main への push は新しい push が古い実行を取り消す（オーナー承認の挙動。[ci](ci.md)「3 OS CI」）。cancel してはいけない実行（release 等）は `cancel-in-progress: false` にする（`update-external.yml`・`release.yml`）
+- `ci.yml` の `concurrency` は、group を pull_request では `ci-<workflow>-pr-<PR 番号>`、push では `ci-<workflow>-<ref>`、それ以外（`workflow_dispatch`）では `ci-<workflow>-run-<run_id>` にし、`cancel-in-progress` は pull_request と main への push だけ真にする（式は `ci.yml` の `concurrency`）。PR 番号を含めるのは fork 間の同名ブランチの別 PR が互いを cancel しないため。main への push は新しい push が古い実行を取り消す（オーナー承認の挙動。[ci](ci.md)「3 OS CI」）。`workflow_dispatch`（release 前の 3 OS 確認・繰り返し・ハングプローブ）は run ごとの group で取り消さない（main へ向けた dispatch が push と同じ group だと、実行中の main の push の run を取り消して `main-red-notify.yml` が起票し、後の push が dispatch の 3 OS 実行を取り消すため）。`linux-env-probe.yml` は `group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}` と `cancel-in-progress: true` のまま。cancel してはいけない実行（release 等）は `cancel-in-progress: false` にする（`update-external.yml`・`release.yml`）
 - **`paths` / `paths-ignore` を、必須チェックを含むワークフローに付けない**。ワークフローが起動しないと必須チェックが pending のままになり、永久にマージできない。docs だけの変更で重い CI を省きたい場合は、ワークフロー単位の `paths` ではなく、ジョブ内で変更検知（`git diff` 等）して重いステップを `if:` で飛ばし、skipped を `ci-complete` の `allow_skipped` で許容する（新しい検知ジョブは check-run が増えるため ruleset の更新が要る。ユーザー判断事項）。必須チェックを含まないワークフロー（`linux-env-probe.yml` は `paths` で自身の変更時のみ）は `paths` を使ってよい
 - draft PR をスキップする場合は `pull_request` の `types` に `ready_for_review` を含める。ただし draft のとき `ci-complete` が skipped になり必須チェックを満たさなくなる点に注意（本リポジトリは draft を除外していない）
 - `schedule` は必要最小限の頻度にする（現状は `update-external.yml` の日次 1 回のみ）。手動のみのもの（`release.yml`・`linux-env-probe.yml`）に `schedule` を足さない
-- `${{ }}` は `run:` に直接埋め込まず `env:` 経由で渡す（スクリプトインジェクション対策）。`permissions` は最小（`contents: read`）にする
+- `main-red-notify.yml`: `workflow_run`（`ci.yml` の `CI` の `completed`・`branches: [main]`）。main の CI が赤（success 以外）で終わったら Issue を起票し、緑に戻ったら close する（Fandhe-AI/actions の `main-red-issue`。判定は CI の main への push の最新の run で行い、新しい push に取り消された run は通知しない）。main の push だけで動く macOS・Windows・arm64 の leg の失敗を見落とさないための通知。ジョブの `if` と `workflow-id` に `ci.yml` の workflow ID を固定で書く。`ci.yml` を作り直して ID が変わったら両方を、`ci.yml` の `name:` を変えたら `workflows:` と `workflow-name` を同時に直す（名前で購読しているため、直さないと黙って起動しなくなる）。`ci.yml` の `on.push` はブランチだけで絞り、`tags` を指定しない（main-red-issue の前提条件）。concurrency は付けない（待機枠の置き換えで完了通知を取りこぼすため）
+- `${{ }}` は `run:` に直接埋め込まず `env:` 経由で渡す（スクリプトインジェクション対策）。`permissions` は最小（`contents: read`）にする。例外は `main-red-notify.yml` で、最上位を `permissions: {}`、ジョブを `actions: read`（監視する workflow の最新の run の取得）・`contents: read`（main の ref の読み取り）・`issues: write`（Issue とラベルの作成・更新・close）にする（`github.token` だけを使い、checkout しない）
 
 ## ジョブ・ステップを追加するときのチェックリスト
 
@@ -54,7 +57,7 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 6. action は **SHA 固定＋バージョンコメント**（`uses: owner/repo@<40 桁 SHA> # vX.Y.Z`）。`@latest` が許されるのは `Fandhe-AI/actions` のみ。新しい action は信頼できる配布元（GitHub 公式・組織内）に限り、既存と同じ版を使う。action の版の更新は本規約の範囲外
 7. `timeout-minutes` を必ず付ける（ハング時の多層防御。NFR-10）。reusable workflow を呼ぶジョブには付けられないので上流の契約に任せる
 8. 変更後は `actionlint .github/workflows/*.yml`（無ければ YAML の構文確認）と `yamllint` を通す。PR 上で CI を走らせ、変更前後の所要時間とジョブ数を PR 本文に書く
-9. `platform-ci` に実機前提のステップを足すときの条件は Linux の両 leg の形（`runner.os == 'Linux' && env.HANG_PROBE != 'true'`）にする。x86_64 だけに残すもの（依存監査・委譲スコープのハングプローブ `scope-hang-probe` 等）は [ci](ci.md)「arm64 の Linux の leg」に理由を載せる（#4892）
+9. `platform-ci` に実機前提のステップを足すときの条件は Linux の両 leg の形（`runner.os == 'Linux' && env.HANG_PROBE != 'true'`）にする。x86_64 の ubuntu の leg を部分に分けたあと（[ci](ci.md)「x86_64 の ubuntu の leg の分割」）は、これに実機前提の部分のフラグを足す。ほかのステップも、どの部分で実行するかのフラグを付ける（付けないと全部の leg で重複して走る）。x86_64 だけに残すもの（依存監査・委譲スコープのハングプローブ `scope-hang-probe` 等）は [ci](ci.md)「arm64 の Linux の leg」に理由を載せる（#4892）
 10. 所要時間の目安（2026-10-11 実測の PR 中央値）を超えて遅くしない: 下表
 
 ## 計測方法と実測値
@@ -100,6 +103,7 @@ Actions のキャッシュはリポジトリあたり **10 GB** が上限（Org 
 - **key には中身を決める入力だけを入れる**。SHA・`run_id`・日付など毎回変わる値を入れない（再利用されない blob が溜まる）。ハッシュの入力は必要なファイルに絞る（`**/Cargo.lock` は `.agents/skills/make/samples/**`（`.claude/skills` の symlink 経由も）や `poc/venus-decoder/jig` の `Cargo.lock` の変更でもキーを変える。#1758 でスキルのサンプルが入っただけで clippy・test・deny のキーが変わった。reusable は [#165](https://github.com/Fandhe-AI/actions/pull/165) でルートの `Cargo.lock` だけにした）。`target/` のようにコンパイラの版で中身が変わるものは key に rustc の版（`rustc -vV` の release・commit-hash）を入れる。`rust-toolchain.toml` は stable 追従のため runner イメージの更新で rustc が変わり、key に無いと旧 rustc の blob に exact hit し続けて依存を毎回全再ビルドし、exact hit のため保存もされない（#165 で対応）
 - **`rust-ci` の key は `Cargo.toml` を含まない**（reusable 側の設計で、本リポジトリからは変えない）。ルート `Cargo.toml` の `[profile]`（例: `[profile.dev.package."*"]` の debuginfo）のように、`Cargo.lock` を変えずに依存の成果物を変える変更をマージしたら、main の `fandhe-container-Linux-{clippy,test}-v4-*` を `gh cache delete` で削除する。残すと既存 blob に exact hit したまま依存を毎回再ビルドし、exact hit のため保存し直されない（次に rustc か `Cargo.lock` が変わるまで続く）。マージ前に消すと main の push が旧内容で保存し直すため、必ずマージ後に消す
 - `restore-keys` で前方一致の部分復元を必ず効かせる（key が変わっても cold にしない）。追い出しが起きても、最新の main の blob は毎回アクセスされるため LRU の最後まで残り、ヒットは続く
+- `rust-ci` の arm64 の要素（`ubuntu-24.04-arm`。main・dispatch のみ）は `cache: false` にする。reusable の key は `runner.os` を含み arch を含まないため、x86_64 と同じ key になる（[ci](ci.md)「arm64 の `--all-features` の分離」）。arm64 にキャッシュを付けるなら、`cache-key-prefix` を分けたうえで上の容量の見積もりを行う
 - OS・ジョブをまたいで中身が同じなら key を共有する。中身が OS で変わるものは `runner.os` を入れる。使わなくなった key（2026-10-10 のジョブ再構成で `rust-ci` が ubuntu のみになった後の `fandhe-container-macOS-*`）は 7 日で消えるのを待つか、`gh cache delete` で消す（読むジョブが無いことを `ci.yml` で確かめてから消す）
 - **サイズを抑える**: 1 世代の合計が 10 GB に余裕をもって収まるようにする。`rust-ci` は reusable 側が `CARGO_INCREMENTAL=0` と保存前の workspace メンバー成果物の prune を行う。自前で `target/` を cache するなら同じことを行い、CI 限定の `CARGO_PROFILE_DEV_DEBUG=line-tables-only` なども検討する
 - 新しいキャッシュを足すときは、blob サイズ × 種別 × OS × key が変わる頻度（1 日あたり）× 7 日 で容量を見積もり、他のキャッシュと合わせて 10 GB に収まることを確かめる。復元時間が節約時間より長いジョブにはキャッシュを付けない

@@ -2520,29 +2520,17 @@ fn plug11_path_search_is_off_by_default_off_linux() {
     assert!(out.stdout.is_empty());
 }
 
-/// 非 Linux で PATH 由来の候補が採用されないときの終了コードと最終行（#1867）。macOS は信頼性検証の拒否
-/// （PERMISSION_DENIED = 6）、Windows はホストが検証しない（UNIMPLEMENTED = 8）。拒否の理由は照合しない。
+/// 非 Linux で PATH 由来の候補が登録前に除かれたときの最終行（#4671）。候補なしと同じ「未導入」
+/// （FAILED_PRECONDITION = 5）で、パス・plugin 名を含まない（C1）。
 #[cfg(not(target_os = "linux"))]
-fn path_search_rejection() -> (i32, &'static str) {
-    if cfg!(target_os = "macos") {
-        (
-            6,
-            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"PERMISSION_DENIED\",\"message\":\"platform backend plugin failed trust verification\"}",
-        )
-    } else {
-        (
-            8,
-            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNIMPLEMENTED\",\"message\":\"plugin trust verification is not performed on this host\"}",
-        )
-    }
-}
+const PATH_EXCLUDED_LINE: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"platform backend plugin is not installed\"}";
 
 /// PLUG-11・CLI-1・REPAIR-12: `--plugin-path-search` で opt-in すると候補ごとに警告が stderr へ出る
-/// （macOS / Windows の 2 候補で 2 行）。名前一致だけでは採用されず、macOS は信頼性検証の拒否（6）、
-/// Windows はホストが検証しないため 8 で拒否される。
+/// （macOS / Windows の 2 候補で 2 行）。PATH 由来の候補は登録前に除かれ（#2231 の決定 (7)・#4671）、
+/// 名前が一致しても「未導入」（5）になる。
 #[cfg(not(target_os = "linux"))]
 #[test]
-fn plug11_path_search_flag_warns_and_rejects_off_linux() {
+fn plug11_path_search_flag_warns_and_excludes_off_linux() {
     let tmp = path_candidate_dir("pathflag");
     let state = tmp.0.join("state");
     let out = run_env(
@@ -2554,20 +2542,22 @@ fn plug11_path_search_flag_warns_and_rejects_off_linux() {
         ],
         &[("PATH", tmp.0.as_os_str())],
     );
-    let (want_exit, want_line) = path_search_rejection();
-    assert_eq!(out.status.code(), Some(want_exit));
+    assert_eq!(out.status.code(), Some(5));
     assert_eq!(path_warning_lines(&out), 2);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let last = stderr.lines().last().expect("last line");
-    // 「未導入」（FAILED_PRECONDITION）とは別の識別子で、パス・plugin 名を含まない（C1）。
-    assert_eq!(last, want_line);
+    // 警告 2 行と最終のエラー行だけ（信頼性検証に進まないので検証の拒否の行は出ない）。
+    assert_eq!(stderr.lines().count(), 3);
+    assert_eq!(
+        stderr.lines().last().expect("last line"),
+        PATH_EXCLUDED_LINE
+    );
     assert!(out.stdout.is_empty());
 }
 
 /// PLUG-11・CLI-1・REPAIR-12: 環境変数 `FANDHE_CONTAINER_PLUGIN_PATH_SEARCH=1` でもフラグと同じ結果になる。
 #[cfg(not(target_os = "linux"))]
 #[test]
-fn plug11_path_search_env_warns_and_rejects_off_linux() {
+fn plug11_path_search_env_warns_and_excludes_off_linux() {
     let tmp = path_candidate_dir("pathenv");
     let state = tmp.0.join("state");
     let out = run_env(
@@ -2580,11 +2570,15 @@ fn plug11_path_search_env_warns_and_rejects_off_linux() {
             ),
         ],
     );
-    let (want_exit, want_line) = path_search_rejection();
-    assert_eq!(out.status.code(), Some(want_exit));
+    assert_eq!(out.status.code(), Some(5));
     assert_eq!(path_warning_lines(&out), 2);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(stderr.lines().last().expect("last line"), want_line);
+    // 警告 2 行と最終のエラー行だけ（信頼性検証に進まないので検証の拒否の行は出ない）。
+    assert_eq!(stderr.lines().count(), 3);
+    assert_eq!(
+        stderr.lines().last().expect("last line"),
+        PATH_EXCLUDED_LINE
+    );
     assert!(out.stdout.is_empty());
 }
 
@@ -4900,4 +4894,174 @@ fn win1_image_ls_without_image_root_is_unimplemented() {
         stderr.contains("default image root is defined only inside a Linux guest"),
         "{stderr}"
     );
+}
+
+/// macOS・Windows の op ログの出力先の検査を実バイナリで照合する（REPAIR-4・SEC-1・CLI-1・#4996）。
+///
+/// どちらの OS も create / start は plugin backend の経路で core へ到達する前に失敗し、その失敗 1 件の計測を
+/// op ログへ追記する。正しい出力先には「op_stats 行 + メタ行」が出て、symlink / reparse point・ハードリンク・
+/// 他人に差し替えを許す親のときは何も書かない（fail-closed）。他人の所有の拒否は管理者権限なしにファイルを
+/// 作れないため、照合する UID / SID を差し替えた単体試験（`create_start::op_log_macos`・`op_log_windows`）が担う。
+#[cfg(any(target_os = "macos", windows))]
+mod op_log_macos_windows {
+    use super::{TmpDir, run_env};
+    #[cfg(windows)]
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    /// create（または start）を `log` へ計測を出す設定で実行し、終了コードが失敗であることを確かめる。
+    fn run_with_log(tmp: &Path, log: &Path, op: &str) {
+        let root = tmp.join("root");
+        let bundle = tmp.join("b");
+        std::fs::create_dir_all(&bundle).expect("mkdir bundle");
+        let root_s = root.to_str().expect("utf-8 root");
+        let bundle_s = bundle.to_str().expect("utf-8 bundle");
+        let args: Vec<&str> = match op {
+            "create" => vec!["--root", root_s, "create", "--bundle", bundle_s, "c1"],
+            _ => vec!["--root", root_s, "start", "c1"],
+        };
+        let out = run_env(&args, &[("FANDHE_CONTAINER_OP_LOG", log.as_os_str())]);
+        assert_ne!(out.status.code(), Some(0), "{out:?}");
+    }
+
+    fn group(op: &str) -> String {
+        format!(
+            "{{\"event\":\"op_stats\",\"op\":\"{op}\",\"success\":0,\"failure\":1,\"count\":1,\"min_us\":"
+        )
+    }
+
+    const META: &str = "{\"event\":\"op_stats_meta\",\"ops\":1,\"dropped_records\":0}";
+
+    /// REPAIR-4・CLI-1: 正しい出力先には create と start の失敗の計測がこの順で 1 組ずつ追記される。
+    #[test]
+    fn repair4_plugin_backend_path_writes_op_log() {
+        let tmp = TmpDir::new("oplog-mw");
+        let log = tmp.0.join("ops.jsonl");
+        run_with_log(&tmp.0, &log, "create");
+        run_with_log(&tmp.0, &log, "start");
+        let text = std::fs::read_to_string(&log).expect("op log must be written");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        for (pair, op) in lines.chunks(2).zip(["create", "start"]) {
+            let stats = pair.first().copied().unwrap_or_default();
+            assert!(stats.starts_with(&group(op)), "{stats:?}");
+            assert!(stats.ends_with('}'), "{stats:?}");
+            assert_eq!(pair.get(1).copied(), Some(META), "{pair:?}");
+        }
+    }
+
+    /// SEC-1: ハードリンク（リンク数 2）の出力先には書かず、リンク先の中身を変えない。
+    #[test]
+    fn sec1_hardlinked_op_log_is_not_written() {
+        let tmp = TmpDir::new("oplog-mw-hl");
+        let victim = tmp.0.join("victim");
+        std::fs::write(&victim, b"keep").expect("write");
+        let log = tmp.0.join("ops.jsonl");
+        std::fs::hard_link(&victim, &log).expect("hard link");
+        run_with_log(&tmp.0, &log, "create");
+        assert_eq!(std::fs::read(&victim).expect("read"), b"keep");
+    }
+
+    /// SEC-1: 出力先・親が symlink（macOS）/ junction（Windows）なら辿らず、リンク先にファイルを作らない。
+    #[test]
+    fn sec1_linked_op_log_is_not_followed() {
+        let tmp = TmpDir::new("oplog-mw-link");
+        let real = tmp.0.join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        let link = tmp.0.join("link");
+        #[cfg(target_os = "macos")]
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        #[cfg(windows)]
+        run_tool(
+            "cmd",
+            &[
+                OsStr::new("/c"),
+                OsStr::new("mklink"),
+                OsStr::new("/J"),
+                link.as_os_str(),
+                real.as_os_str(),
+            ],
+        );
+        run_with_log(&tmp.0, &link.join("ops.jsonl"), "create");
+        assert!(!real.join("ops.jsonl").exists());
+        #[cfg(target_os = "macos")]
+        {
+            let target = real.join("target.jsonl");
+            std::fs::write(&target, b"keep").expect("write");
+            let file_link = tmp.0.join("file-link.jsonl");
+            std::os::unix::fs::symlink(&target, &file_link).expect("symlink");
+            run_with_log(&tmp.0, &file_link, "create");
+            assert_eq!(std::fs::read(&target).expect("read"), b"keep");
+        }
+    }
+
+    /// SEC-1: 他人に差し替えを許す親（macOS は sticky なしの 0777、Windows は Everyone の変更権限）には作らない。
+    /// macOS は sticky ありの 1777、Windows は追加だけの権限（AD）なら作る（共有の一時ディレクトリに相当）。
+    #[test]
+    fn sec1_parent_replaceable_by_others_is_refused() {
+        let tmp = TmpDir::new("oplog-mw-perm");
+        let dir = tmp.0.join("d");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let log = dir.join("ops.jsonl");
+        #[cfg(target_os = "macos")]
+        set_mode(&dir, 0o777);
+        #[cfg(windows)]
+        run_tool(
+            "icacls",
+            &[
+                dir.as_os_str(),
+                OsStr::new("/grant"),
+                OsStr::new("*S-1-1-0:(M)"),
+            ],
+        );
+        run_with_log(&tmp.0, &log, "create");
+        assert!(!log.exists());
+        #[cfg(target_os = "macos")]
+        set_mode(&dir, 0o1777);
+        #[cfg(windows)]
+        {
+            run_tool(
+                "icacls",
+                &[
+                    dir.as_os_str(),
+                    OsStr::new("/remove:g"),
+                    OsStr::new("*S-1-1-0"),
+                ],
+            );
+            run_tool(
+                "icacls",
+                &[
+                    dir.as_os_str(),
+                    OsStr::new("/grant"),
+                    OsStr::new("*S-1-1-0:(AD)"),
+                ],
+            );
+        }
+        run_with_log(&tmp.0, &log, "create");
+        let text = std::fs::read_to_string(&log).expect("op log must be written");
+        assert!(text.starts_with(&group("create")), "{text}");
+        #[cfg(target_os = "macos")]
+        set_mode(&dir, 0o700);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_mode(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// 外部コマンド（mklink・icacls）を期限つきで実行し、成功を確かめる（REPAIR-5。期限切れは子を止めて
+    /// 回収し失敗にする。`Command::status()` は無期限に待つため使わない）。
+    #[cfg(windows)]
+    fn run_tool(cmd: &str, args: &[&OsStr]) {
+        let st = super::reap::run_within(
+            std::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null()),
+            super::reap::reap_within(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(st.success(), "{cmd} failed: {st}");
+    }
 }

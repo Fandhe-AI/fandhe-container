@@ -251,6 +251,7 @@ main セッションはオーケストレーションに徹し、調査・実装
 | [makefile.md](.claude/rules/makefile.md) | **リポ固有**: Makefile は薄い入口・実体は scripts/・ターゲット追加時の手順・スクリプト規約 |
 | [github-actions.md](.claude/rules/github-actions.md) | **リポ固有**: runner 方針（public は GitHub ホステッド）・必須チェック名・発火条件・ジョブ追加チェックリスト・所要時間 |
 | [git-hooks.md](.claude/rules/git-hooks.md) | **リポ固有**: lefthook の時間予算・CI との役割分担（CI と重複する検査をフックに置かない） |
+| [pr-scope.md](.claude/rules/pr-scope.md) | **リポ固有**: PR の大きさの指針（レビュアーが一度で判断できる大きさ。行数・時間は目安） |
 
 ## Current Skills
 

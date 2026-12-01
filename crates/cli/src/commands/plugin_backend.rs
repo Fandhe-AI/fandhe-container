@@ -11,7 +11,7 @@
 //!
 //! # 監査（SEC-4・PLUG-11・#2013）
 //!
-//! 信頼性検証の拒否（所有者・モード・ハッシュ・検証しないホスト）は core の `verify_candidate_audited` で検証し、
+//! 信頼性検証の拒否（所有者・モード・ハッシュ・検証しないホスト）は core の `ScopedAllowlists::verify_audited` で検証し、
 //! 拒否 1 回につき層 `plugin_trust` の監査レコードを 1 件、`AuditSink` へ記録する。本番の記録先は
 //! `unavailable` が `FileAuditSink::open_in_state_root`（`<状態ルート>/@audit.log`）で作る。記録先を作れない
 //! ときは、常にその `TraitError` を返す私的な sink を渡し、`AuditDelivery::SinkFailed` として扱う（黙って捨てない。
@@ -29,8 +29,12 @@
 //!   試みる。macOS は `FileStateStore` 対応済み（OCI-5）で記録先を作れ、主経路（#2429）が成功すれば監査ファイルに残る
 //!   （代替経路は未実装で、主経路が失敗すれば `SinkFailed`。#2430）。Windows ホストは `FileStateStore::open` が
 //!   設計上の恒久拒否（`FailedPrecondition`。#2428 の案 C・#4332）を返し記録先を持たないため、記録は `SinkFailed` になる。
-//! - 許可済みハッシュ一覧の読み込みとスコープ対応の照合は core にある（`ScopedAllowlists`。#4671）が、本経路へは
-//!   未配線で、照合は既定の空の一覧（全件拒否）のまま（配線は I5。設計は `docs/design/plugin-hash-allowlist.md`・#2231）。
+//! - 許可済みハッシュ一覧: 候補が見つかった後で core の `ScopedAllowlists::load_default` で呼び出しごとに読み、
+//!   候補を自分のスコープの一覧だけで照合する（#4697・I5。設計は `docs/design/plugin-hash-allowlist.md`・#2231）。
+//!   スコープの一覧が無いときの拒否は `AllowlistMissing`、一覧が読めない・信頼できない・不正なら
+//!   `AllowlistUntrustedOrMalformed` に写す（#2231 の決定 (10)）。core の入口 `open_backend_runtime` は呼ばない
+//!   （入口は一覧が無いことを検証の拒否と区別せず、入口の呼び出しと `NotInvokable` の分け直しは W8・#4705）。
+//!   macOS の既定の user の置き場所は祖先（ホーム）の既定の拡張 ACL で拒否されうる（扱いは #3110）。
 //! - 検証を通過した plugin の起動と RPC は未実装。core 側の型つき `ContainerRuntime` proxy と spawn の配線は
 //!   #1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕、CLI 経由の 3 OS 最終確認は TASK-125。RPC を配線する際は REPAIR-5 のタイムアウトを必須とする。
 //!
@@ -48,8 +52,7 @@
 //!
 //! - PATH 由来の候補の扱い（A1）: 登録前に除く（#2231 の決定 (7)・#4671）。[`backend_failure`] は
 //!   core の `DiscoveryReport::registry_without_path` でレジストリを作るため、`PluginDirKind::Path` の候補は
-//!   名前が一致しても採用されず「未導入」になる。警告は呼び出し元が先に出力する。許可済みハッシュ一覧の
-//!   読み込みとスコープ対応の照合（`ScopedAllowlists`）の配線は I5（`docs/design/plugin-hash-allowlist.md` 6 章）。
+//!   名前が一致しても採用されず「未導入」になる。警告は呼び出し元が先に出力する。
 //! - `PluginTrustError` の写像（C2）: その `Display` と `From<PluginTrustError> for TraitError` は拒否対象の
 //!   パスを含む。出力へ流すときは `?` で `TraitError` へ変換せず、`kind()` だけを本 module の固定文言表へ
 //!   写し、パス・plugin 名を出力へ反射しないこと（配線時のレビュー観点）。
@@ -58,17 +61,19 @@ use std::io::Write;
 
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink, FileAuditSink};
 use fandhe_container_core::logging::{LogEvent, LogFields, LogLine, LogValue, encode_json_line};
+use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::plugin_discovery::{
-    DiscoveryOptions, DiscoveryReport, PathSearchPolicy, discover_default_with_options,
-    write_path_warnings,
+    DiscoveryOptions, DiscoveryReport, PathSearchPolicy, ScopedAllowlists,
+    discover_default_with_options, write_path_warnings,
 };
 use fandhe_container_core::plugin_trust::{
-    PluginTrustErrorKind, PluginVerificationMethod, verify_candidate_audited,
+    AllowlistLoadError, LoadedAllowlist, PluginTrustErrorKind,
 };
 use fandhe_container_core::state_store::StateRoot;
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
 use super::args::GlobalArgs;
+use super::create_start::{OP_LOG_ENV, export_ops};
 
 /// plugin 解決の失敗種別（閉じた列挙）。コードと固定文言の対応表の SSOT。
 ///
@@ -79,27 +84,33 @@ pub(super) enum BackendFailure {
     NotInstalled,
     TrustNotPerformedOnHost,
     Untrusted,
+    /// 候補のスコープの許可済みハッシュ一覧が無い（#2231 の決定 (5)(10)・I5）。
+    AllowlistMissing,
+    /// 許可済みハッシュ一覧が読めない・信頼できない・不正（#2231 の決定 (6)(10)・I5）。
+    AllowlistUntrustedOrMalformed,
     NotInvokable,
     NoBackend,
 }
 
 impl BackendFailure {
     /// 全 variant（`classify` の走査対象。表の追加漏れをテストで検出する）。
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::NotInstalled,
         Self::TrustNotPerformedOnHost,
         Self::Untrusted,
+        Self::AllowlistMissing,
+        Self::AllowlistUntrustedOrMalformed,
         Self::NotInvokable,
         Self::NoBackend,
     ];
 
     pub(super) fn code(self) -> ErrorCode {
         match self {
-            Self::NotInstalled => ErrorCode::FailedPrecondition,
+            Self::NotInstalled | Self::AllowlistMissing => ErrorCode::FailedPrecondition,
             Self::TrustNotPerformedOnHost | Self::NotInvokable | Self::NoBackend => {
                 ErrorCode::Unimplemented
             }
-            Self::Untrusted => ErrorCode::PermissionDenied,
+            Self::Untrusted | Self::AllowlistUntrustedOrMalformed => ErrorCode::PermissionDenied,
         }
     }
 
@@ -108,6 +119,8 @@ impl BackendFailure {
             Self::NotInstalled => MSG_NOT_INSTALLED,
             Self::TrustNotPerformedOnHost => MSG_TRUST_NOT_PERFORMED_ON_HOST,
             Self::Untrusted => MSG_UNTRUSTED,
+            Self::AllowlistMissing => MSG_ALLOWLIST_MISSING,
+            Self::AllowlistUntrustedOrMalformed => MSG_ALLOWLIST_UNTRUSTED_OR_MALFORMED,
             Self::NotInvokable => MSG_NOT_INVOKABLE,
             Self::NoBackend => MSG_NO_BACKEND,
         }
@@ -129,6 +142,9 @@ const MSG_NOT_INSTALLED: &str = "platform backend plugin is not installed";
 const MSG_TRUST_NOT_PERFORMED_ON_HOST: &str =
     "plugin trust verification is not performed on this host";
 const MSG_UNTRUSTED: &str = "platform backend plugin failed trust verification";
+const MSG_ALLOWLIST_MISSING: &str = "plugin hash allowlist is missing";
+const MSG_ALLOWLIST_UNTRUSTED_OR_MALFORMED: &str =
+    "plugin hash allowlist is untrusted or malformed";
 const MSG_NOT_INVOKABLE: &str = "plugin backend invocation is not implemented";
 const MSG_NO_BACKEND: &str = "no platform backend plugin exists for this platform";
 
@@ -173,10 +189,17 @@ pub(super) fn host_backend() -> Option<BackendPlugin> {
 /// PATH 由来の候補は登録前に除く（#2231 の決定 (7)・#4671。モジュール doc の A1）。警告は `report` に残るが、
 /// 出力は呼び出し元が本関数より先に行う。
 ///
+/// 候補が見つかった後で許可済みハッシュ一覧を `load` で呼び出しごとに読み（本番は core の
+/// `ScopedAllowlists::load_default`。キャッシュしない。#2231 の決定 (8)）、候補を自分のスコープの一覧だけで照合する
+/// （(2)）。試験は `ScopedAllowlists::load_in` で隔離した一覧を渡す。一覧の読み込みの成否と所要時間は `recorder` へ
+/// 記録される（REPAIR-4。op ログの出力経路へ渡すのは呼び出し元の [`unavailable`]）。
+///
 /// 信頼性検証の拒否は `sink` へ 1 件記録する（SEC-4・#2013。モジュール doc の「監査」）。記録の成否は戻り値を変えない。
 pub(super) fn backend_failure(
     backend: BackendPlugin,
     report: DiscoveryReport,
+    load: impl FnOnce(&OpRecorder) -> Result<ScopedAllowlists, AllowlistLoadError>,
+    recorder: &OpRecorder,
     sink: &dyn AuditSink,
 ) -> TraitError {
     let registry = match report.registry_without_path() {
@@ -186,12 +209,47 @@ pub(super) fn backend_failure(
     let Some(candidate) = registry.get(backend.name()) else {
         return BackendFailure::NotInstalled.into_error();
     };
+    // 一覧の失敗は `AllowlistLoadError` のパスを含む message を使わず、コードだけを固定文言へ写す（C2）。
+    let lists = match load(recorder) {
+        Ok(l) => l,
+        Err(e) => return failure_for_allowlist_error(e.code()).into_error(),
+    };
     // 所有者・モード・ハッシュの順の検証と、どの段の拒否の記録も 1 回の呼び出しで行う。
-    // 既定は空の許可一覧（全件拒否）。`ScopedAllowlists` で読んで照合する配線は I5
-    // （設計は docs/design/plugin-hash-allowlist.md・#2231）。
-    match verify_candidate_audited(candidate, &PluginVerificationMethod::default(), sink) {
-        Ok(_) => BackendFailure::NotInvokable.into_error(),
-        Err(rejection) => failure_for_trust_kind(rejection.error.kind()).into_error(),
+    let verified = lists
+        .verify_audited(candidate, sink)
+        .map(drop)
+        .map_err(|rejection| rejection.error.kind());
+    failure_for_verification(verified, lists.for_scope(candidate.origin())).into_error()
+}
+
+/// 一覧の読み込みの失敗（`AllowlistLoadError::code`）から分類への写像（#2231 の決定 (6)(10)）。
+/// 一覧の検証も plugin と同じ判定のため、検証しないホストの `Unimplemented` は
+/// [`BackendFailure::TrustNotPerformedOnHost`] に、それ以外（所有者・モード・種別・読み取り・構文・上限超過）は
+/// [`BackendFailure::AllowlistUntrustedOrMalformed`] に写す（core の入口 `open_backend_runtime` と同じ分け方）。
+fn failure_for_allowlist_error(code: ErrorCode) -> BackendFailure {
+    match code {
+        ErrorCode::Unimplemented => BackendFailure::TrustNotPerformedOnHost,
+        _ => BackendFailure::AllowlistUntrustedOrMalformed,
+    }
+}
+
+/// 照合の結果と候補のスコープの一覧から分類への写像（#2231 の決定 (5)(10)）。
+///
+/// 一覧が無いスコープは空の一覧（全件拒否）で照合するので、拒否は `HashMismatch` で返る。この組だけを
+/// [`BackendFailure::AllowlistMissing`] に分け、所有者・モード等の拒否は一覧の有無によらずその種別のまま
+/// [`failure_for_trust_kind`] で写す。検証を通過したら起動は未実装（[`BackendFailure::NotInvokable`]）。
+fn failure_for_verification(
+    verified: Result<(), PluginTrustErrorKind>,
+    scope_list: Option<&LoadedAllowlist>,
+) -> BackendFailure {
+    match verified {
+        Ok(()) => BackendFailure::NotInvokable,
+        Err(PluginTrustErrorKind::HashMismatch)
+            if matches!(scope_list, Some(LoadedAllowlist::Missing)) =>
+        {
+            BackendFailure::AllowlistMissing
+        }
+        Err(kind) => failure_for_trust_kind(kind),
     }
 }
 
@@ -313,7 +371,20 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
             let _ = write_path_warnings(&report, &mut err);
             let _ = err.flush();
             let sink = production_audit_sink(global);
-            backend_failure(backend, report, sink.as_ref())
+            // 一覧の読み込みの記録は、他のコマンドと同じ op ログの出力経路へ渡す（REPAIR-4・#4697）。
+            // 呼び出し元には記録器を持たないコマンドもあるため、全経路が通るここで書く。ここへ来るのは
+            // macOS・Windows だけで、両 OS の op ログのファイル出力は現状 `open_op_log` が拒否する（fail-closed）ため
+            // 実際には何も書かれない。出力は `open_op_log` の両 OS 対応と同時に有効になる。
+            let recorder = OpRecorder::new();
+            let e = backend_failure(
+                backend,
+                report,
+                ScopedAllowlists::load_default,
+                &recorder,
+                sink.as_ref(),
+            );
+            export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
+            e
         }
         Err(e) => e,
     }
@@ -402,6 +473,20 @@ mod tests {
         format!("fandhe-container-plugin-{name}{suffix}")
     }
 
+    /// 一覧を 1 つも読まない（system・user とも無い = 全件拒否）。ファイルシステムに触れず OS に依らない（#4697）。
+    fn no_lists(r: &OpRecorder) -> Result<ScopedAllowlists, AllowlistLoadError> {
+        ScopedAllowlists::load_in(Vec::new(), r)
+    }
+
+    /// 一覧を [`no_lists`] に固定した [`backend_failure`]。
+    fn failure(
+        backend: BackendPlugin,
+        report: DiscoveryReport,
+        sink: &dyn AuditSink,
+    ) -> TraitError {
+        backend_failure(backend, report, no_lists, &OpRecorder::new(), sink)
+    }
+
     fn report_with(tmp: &Tmp, names: &[&str]) -> DiscoveryReport {
         for n in names {
             std::fs::write(tmp.0.join(exe_name(n)), b"stub").expect("write");
@@ -414,7 +499,7 @@ mod tests {
     #[test]
     fn plug4_no_candidates_is_failed_precondition() {
         let tmp = Tmp::new("empty");
-        let e = backend_failure(
+        let e = failure(
             BackendPlugin::Macos,
             report_with(&tmp, &[]),
             &CollectSink::new(),
@@ -427,7 +512,7 @@ mod tests {
     #[test]
     fn plug4_other_plugin_only_is_failed_precondition() {
         let tmp = Tmp::new("other");
-        let e = backend_failure(
+        let e = failure(
             BackendPlugin::Windows,
             report_with(&tmp, &["other"]),
             &CollectSink::new(),
@@ -440,7 +525,7 @@ mod tests {
     #[test]
     fn plug11_untrusted_location_is_permission_denied() {
         let tmp = Tmp::new("untrusted");
-        let e = backend_failure(
+        let e = failure(
             BackendPlugin::Macos,
             report_with(&tmp, &["macos"]),
             &CollectSink::new(),
@@ -467,7 +552,7 @@ mod tests {
     fn sec4_2013_untrusted_rejection_is_recorded_once() {
         let (tmp, report) = writable_dir_report("audit-rec");
         let sink = CollectSink::new();
-        let e = backend_failure(BackendPlugin::Macos, report, &sink);
+        let e = failure(BackendPlugin::Macos, report, &sink);
         assert_eq!(e.code(), ErrorCode::PermissionDenied);
         assert_eq!(e.message(), MSG_UNTRUSTED);
         assert_no_path_or_name(&e, &tmp);
@@ -493,13 +578,13 @@ mod tests {
     fn sec4_2013_sink_failure_does_not_change_the_rejection() {
         let (_tmp, report) = writable_dir_report("audit-fail");
         let failing = UnavailableAuditSink(TraitError::new(ErrorCode::Internal, "x"));
-        let e = backend_failure(BackendPlugin::Macos, report, &failing);
+        let e = failure(BackendPlugin::Macos, report, &failing);
         assert_eq!(e.code(), ErrorCode::PermissionDenied);
         assert_eq!(e.message(), MSG_UNTRUSTED);
 
         let tmp = Tmp::new("audit-none");
         let sink = CollectSink::new();
-        let e = backend_failure(BackendPlugin::Macos, report_with(&tmp, &[]), &sink);
+        let e = failure(BackendPlugin::Macos, report_with(&tmp, &[]), &sink);
         assert_eq!(e.message(), MSG_NOT_INSTALLED);
         assert!(sink.records().is_empty());
     }
@@ -563,7 +648,7 @@ mod tests {
     fn plug11_windows_trust_not_performed_on_host() {
         let tmp = Tmp::new("unsupported");
         let sink = CollectSink::new();
-        let e = backend_failure(BackendPlugin::Macos, report_with(&tmp, &["macos"]), &sink);
+        let e = failure(BackendPlugin::Macos, report_with(&tmp, &["macos"]), &sink);
         assert_eq!(e.code(), ErrorCode::Unimplemented);
         assert_eq!(e.message(), MSG_TRUST_NOT_PERFORMED_ON_HOST);
         assert_no_path_or_name(&e, &tmp);
@@ -584,7 +669,7 @@ mod tests {
     fn plug11_macos_symlinked_ancestor_is_untrusted() {
         let tmp = Tmp::new("macos-untrusted");
         let sink = CollectSink::new();
-        let e = backend_failure(BackendPlugin::Macos, report_with(&tmp, &["macos"]), &sink);
+        let e = failure(BackendPlugin::Macos, report_with(&tmp, &["macos"]), &sink);
         assert_eq!(e.code(), ErrorCode::PermissionDenied);
         assert_eq!(e.message(), MSG_UNTRUSTED);
         assert_no_path_or_name(&e, &tmp);
@@ -630,7 +715,7 @@ mod tests {
         assert_eq!(report.registry_without_path().expect("registry").len(), 0);
         // 名前が一致しても未導入（FailedPrecondition）で、検証をしないので監査も 0 件。どの OS でも同じ。
         let sink = CollectSink::new();
-        let e = backend_failure(BackendPlugin::Macos, report, &sink);
+        let e = failure(BackendPlugin::Macos, report, &sink);
         assert_eq!(e.code(), ErrorCode::FailedPrecondition);
         assert_eq!(e.message(), MSG_NOT_INSTALLED);
         assert_no_path_or_name(&e, &tmp);
@@ -677,7 +762,7 @@ mod tests {
             (K::NotDirectory, BackendFailure::Untrusted),
             (K::InvalidPath, BackendFailure::Untrusted),
             (K::Io, BackendFailure::Untrusted),
-            // 消えた候補は従来の `Io` と同じく拒否（#4668。一覧用の分類は I5）。
+            // 消えた候補は従来の `Io` と同じく拒否（#4668）。一覧が無いことは `failure_for_verification` が分ける（#4697）。
             (K::NotFound, BackendFailure::Untrusted),
             (K::SymlinkLoop, BackendFailure::Untrusted),
             (K::Unsupported, BackendFailure::TrustNotPerformedOnHost),
@@ -694,11 +779,85 @@ mod tests {
     }
 
     /// 固定文言は引用符・バックスラッシュ・制御文字を含まない（出力への反射・エスケープ不要）。
+    /// パス・plugin 名・行番号も含まない（C2・#4697）。
     #[test]
     fn fixed_messages_need_no_escaping() {
         for k in BackendFailure::ALL {
-            assert!(!k.message().contains(['"', '\\']));
-            assert!(!k.message().chars().any(char::is_control));
+            let m = k.message();
+            assert!(!m.contains(['"', '\\', '/']), "{m}");
+            assert!(
+                !m.chars().any(|c| c.is_control() || c.is_ascii_digit()),
+                "{m}"
+            );
+            for word in ["macos", "windows", "fandhe-container-plugin", "sha256sums"] {
+                assert!(!m.contains(word), "{m}");
+            }
+        }
+    }
+
+    /// PLUG-11・ERR-2・#4697: 一覧用の 2 値の終了コード（無い = 5・信頼できない / 不正 = 6）。
+    #[test]
+    fn plug11_4697_allowlist_failures_exit_codes() {
+        for (k, want) in [
+            (BackendFailure::AllowlistMissing, 5),
+            (BackendFailure::AllowlistUntrustedOrMalformed, 6),
+        ] {
+            let e = crate::error::CliError::new(k.code(), k.message());
+            assert_eq!(e.exit_code().get(), want, "{k:?}");
+        }
+    }
+
+    /// PLUG-11・#2231 の決定 (6)(10)・#4697: 一覧の読み込みの失敗のコードから分類への写像。
+    #[test]
+    fn plug11_4697_allowlist_error_mapping_is_exact() {
+        use BackendFailure as F;
+        for (code, want) in [
+            (ErrorCode::Unimplemented, F::TrustNotPerformedOnHost),
+            (
+                ErrorCode::PermissionDenied,
+                F::AllowlistUntrustedOrMalformed,
+            ),
+            (ErrorCode::InvalidArgument, F::AllowlistUntrustedOrMalformed),
+            (ErrorCode::Internal, F::AllowlistUntrustedOrMalformed),
+            (
+                ErrorCode::FailedPrecondition,
+                F::AllowlistUntrustedOrMalformed,
+            ),
+        ] {
+            assert_eq!(failure_for_allowlist_error(code), want, "{code:?}");
+        }
+    }
+
+    /// PLUG-11・#2231 の決定 (5)(10)・#4697: 照合の結果とスコープの一覧から分類への写像。`HashMismatch` だけが
+    /// 一覧の有無で分かれ、所有者・モード等の拒否は一覧が無くてもその種別のまま。
+    #[test]
+    fn plug11_4697_verification_mapping_is_exact() {
+        use BackendFailure as F;
+        use PluginTrustErrorKind as K;
+        let missing = LoadedAllowlist::Missing;
+        let present = LoadedAllowlist::Present(Default::default());
+        let table = [
+            (Ok(()), Some(&missing), F::NotInvokable),
+            (Ok(()), Some(&present), F::NotInvokable),
+            (Err(K::HashMismatch), Some(&missing), F::AllowlistMissing),
+            (Err(K::HashMismatch), Some(&present), F::Untrusted),
+            // PATH のスコープ（一覧を持たない）は登録前に除かれるが、来ても無いとは言わない。
+            (Err(K::HashMismatch), None, F::Untrusted),
+            (Err(K::UntrustedOwner), Some(&missing), F::Untrusted),
+            (Err(K::GroupOrOtherWritable), Some(&missing), F::Untrusted),
+            (Err(K::ExtendedAcl), Some(&missing), F::Untrusted),
+            (
+                Err(K::Unsupported),
+                Some(&missing),
+                F::TrustNotPerformedOnHost,
+            ),
+        ];
+        for (verified, list, want) in table {
+            assert_eq!(
+                failure_for_verification(verified, list),
+                want,
+                "{verified:?} {list:?}"
+            );
         }
     }
 
@@ -720,6 +879,16 @@ mod tests {
                 BackendFailure::Untrusted,
                 ErrorCode::PermissionDenied,
                 "platform backend plugin failed trust verification",
+            ),
+            (
+                BackendFailure::AllowlistMissing,
+                ErrorCode::FailedPrecondition,
+                "plugin hash allowlist is missing",
+            ),
+            (
+                BackendFailure::AllowlistUntrustedOrMalformed,
+                ErrorCode::PermissionDenied,
+                "plugin hash allowlist is untrusted or malformed",
             ),
             (
                 BackendFailure::NotInvokable,
@@ -773,6 +942,189 @@ mod tests {
             for k in BackendFailure::ALL {
                 assert_ne!(*a, crate::commands::failure_message(k.code()));
             }
+        }
+    }
+
+    /// 一覧と候補を置く隔離した探索先（system・user の 2 つ）。起点は信頼できる場所に置き、ホームの ACL に
+    /// 依らない（Linux は `$HOME`、macOS は正規化した `temp_dir()`。core の `plugin_allowlist_load` と同じ。#3110）。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct ScopeFixture(PathBuf);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl ScopeFixture {
+        fn new(tag: &str) -> Self {
+            #[cfg(target_os = "linux")]
+            let base = PathBuf::from(std::env::var_os("HOME").expect("HOME must be set"));
+            #[cfg(target_os = "macos")]
+            let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp_dir");
+            fandhe_container_core::plugin_trust::verify_plugin_dir(&base)
+                .unwrap_or_else(|e| panic!("fixture base is not trusted: {:?}", e.kind()));
+            let root = base.join(format!(
+                "fc-cli-pb-scope-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            for d in [&root, &root.join("system"), &root.join("user")] {
+                std::fs::create_dir_all(d).expect("mkdir");
+                Self::chmod(d, 0o755);
+            }
+            Self(root)
+        }
+        fn chmod(p: &std::path::Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+        fn dir(&self, scope: &str) -> PathBuf {
+            self.0.join(scope)
+        }
+        fn search_dirs(&self) -> Vec<PluginSearchDir> {
+            vec![
+                PluginSearchDir::new(PluginDirKind::System, self.dir("system")),
+                PluginSearchDir::new(PluginDirKind::User, self.dir("user")),
+            ]
+        }
+        /// `scope` の探索先へ一覧を `mode` で書く。
+        fn write_list(&self, scope: &str, body: &str, mode: u32) {
+            let f = self.dir(scope).join("allowed-sha256sums");
+            std::fs::write(&f, body).expect("write list");
+            Self::chmod(&f, mode);
+        }
+        /// user の探索先へ macOS の backend の候補（中身 `stub`・0o755）を置いて発見する。
+        fn report(&self) -> DiscoveryReport {
+            let exe = self.dir("user").join(exe_name("macos"));
+            std::fs::write(&exe, b"stub").expect("write candidate");
+            Self::chmod(&exe, 0o755);
+            discover_with_options(&self.search_dirs(), None, &DiscoveryOptions::new())
+                .expect("discover")
+        }
+        /// 発見 → 本番と同じ `backend_failure`（一覧は本フィクスチャの探索先）→ CLI の構造化エラーの順に通し、
+        /// 終了コード・stderr の 1 行・監査の件数・一覧の読み込みの記録件数を返す。
+        fn run(&self) -> (u8, String, usize, u64) {
+            let sink = CollectSink::new();
+            let recorder = OpRecorder::new();
+            let dirs = self.search_dirs();
+            let e = backend_failure(
+                BackendPlugin::Macos,
+                self.report(),
+                |r| ScopedAllowlists::load_in(dirs, r),
+                &recorder,
+                &sink,
+            );
+            let dir = self.0.to_string_lossy();
+            assert!(!e.message().contains(dir.as_ref()), "{}", e.message());
+            let cli = crate::error::CliError::from(e);
+            let loads = recorder
+                .snapshot_op(
+                    &fandhe_container_core::observability::OpName::new("plugin_allowlist_load")
+                        .expect("op name"),
+                )
+                .map_or(0, |s| s.total());
+            (
+                cli.exit_code().get(),
+                cli.to_json_line(),
+                sink.records().len(),
+                loads,
+            )
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for ScopeFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn cli_line(code: &str, message: &str) -> String {
+        format!(r#"{{"level":"error","event":"cli_error","code":"{code}","message":"{message}"}}"#)
+            + "\n"
+    }
+
+    /// sha256("stub")。[`ScopeFixture::report`] の候補の中身のハッシュ。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const STUB_SHA256: &str = "725c546b990dd1b41f3d5791b37c3c0edcb1f08cf150bdae32a73dfd166e02d7";
+
+    /// PLUG-11・ERR-2・REPAIR-4・#4697: 隔離した一覧と候補で、一覧の欠落・ハッシュの一致 / 不一致・他スコープの
+    /// 一覧だけにある場合が、`backend_failure` を経て CLI の終了コードと構造化エラーの 1 行になる。
+    /// 一覧は呼び出しごとに system・user の 2 つを読み、記録器へ 2 件残る（読み込みの記録。#4697 の P1）。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn plug11_4697_allowlist_reaches_cli_output() {
+        let mismatch = "0".repeat(64);
+        let cases = [
+            (
+                "missing",
+                None,
+                None,
+                5,
+                "FAILED_PRECONDITION",
+                "plugin hash allowlist is missing",
+                1,
+            ),
+            (
+                "match",
+                None,
+                Some(STUB_SHA256),
+                8,
+                "UNIMPLEMENTED",
+                "plugin backend invocation is not implemented",
+                0,
+            ),
+            (
+                "mismatch",
+                None,
+                Some(mismatch.as_str()),
+                6,
+                "PERMISSION_DENIED",
+                MSG_UNTRUSTED,
+                1,
+            ),
+            // system の一覧にだけあっても user の候補は通らない（自分のスコープの一覧だけで照合。#2231 の (2)）。
+            (
+                "system-only",
+                Some(STUB_SHA256),
+                None,
+                5,
+                "FAILED_PRECONDITION",
+                "plugin hash allowlist is missing",
+                1,
+            ),
+        ];
+        for (tag, system, user, exit, code, message, audits) in cases {
+            let f = ScopeFixture::new(tag);
+            if let Some(h) = system {
+                f.write_list("system", &format!("{h}  macos\n"), 0o644);
+            }
+            if let Some(h) = user {
+                f.write_list("user", &format!("{h}  macos\n"), 0o644);
+            }
+            assert_eq!(f.run(), (exit, cli_line(code, message), audits, 2), "{tag}");
+        }
+    }
+
+    /// PLUG-11・ERR-2・#2231 の決定 (6)(10)・#4697: 一覧の読み込みの失敗（構文エラー・group 書き込み可）は
+    /// 照合へ進まず（監査 0 件）、終了コード 6 と固定文言の 1 行になる。message にパスを含まない。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn plug11_4697_allowlist_load_failure_reaches_cli_output() {
+        for (tag, body, mode) in [
+            ("malformed", "not-a-hash\n".to_owned(), 0o644),
+            ("writable", format!("{STUB_SHA256}\n"), 0o664),
+        ] {
+            let f = ScopeFixture::new(tag);
+            f.write_list("user", &body, mode);
+            let (exit, line, audits, loads) = f.run();
+            assert_eq!(exit, 6, "{tag}");
+            assert_eq!(
+                line,
+                cli_line(
+                    "PERMISSION_DENIED",
+                    "plugin hash allowlist is untrusted or malformed"
+                ),
+                "{tag}"
+            );
+            assert_eq!(audits, 0, "{tag}");
+            assert_eq!(loads, 2, "{tag}");
         }
     }
 }

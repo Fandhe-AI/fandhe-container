@@ -106,6 +106,30 @@ fn any_state(_: ContainerState) -> bool {
     true
 }
 
+/// 受け側（core の `ContainerRuntime` を背に持つ plugin）が kill の DTO を core の要求へ写す
+/// （[`PluginContainerRuntime`] の kill の逆。PLUG-1・SUP-9・#5010）。
+///
+/// ワイヤーでは `all_processes` と `stop_intent: true` の組も復号できるため、受け手は kill の副作用
+/// （シグナルの送信・状態の変更）より前にこの変換を通す。意図つきは [`KillRequest::with_stop_intent`] を
+/// 通るので、その組と `all_processes` の SIGKILL 以外は core の構築子と同じ `InvalidArgument` で断る。
+impl TryFrom<&KillBody> for KillRequest {
+    type Error = TraitError;
+
+    fn try_from(body: &KillBody) -> Result<Self, TraitError> {
+        let id = ContainerId::new(body.id.as_str())?;
+        let signal = Signal::new(body.signal.get())?;
+        let req = match body.target {
+            RuntimeKillTarget::Init => KillRequest::new(id, signal),
+            RuntimeKillTarget::AllProcesses => KillRequest::all_processes(id, signal)?,
+        };
+        if body.stop_intent {
+            req.with_stop_intent()
+        } else {
+            Ok(req)
+        }
+    }
+}
+
 fn session_unusable() -> TraitError {
     TraitError::new(ErrorCode::Unavailable, "plugin backend session is unusable")
 }
@@ -618,6 +642,56 @@ mod tests {
         assert_eq!(
             (full.snapshot().len(), full.dropped_records()),
             (MAX_TRACKED_OPS, 1)
+        );
+    }
+
+    fn kill_dto(signal: u8, target: RuntimeKillTarget, stop_intent: bool) -> KillBody {
+        KillBody {
+            id: RuntimeId::new("web").unwrap(),
+            signal: RuntimeSignal::new(signal).unwrap(),
+            target,
+            stop_intent,
+        }
+    }
+
+    /// PLUG-1・SUP-9・#5010: 受け側の kill の DTO → core の要求。意図は init だけで受け、
+    /// `all_processes` との組と `all_processes` の SIGKILL 以外は `InvalidArgument`。
+    #[test]
+    fn sup9_5010_kill_body_into_request() {
+        use RuntimeKillTarget::{AllProcesses, Init};
+        let to = |b: KillBody| KillRequest::try_from(&b);
+
+        let plain = to(kill_dto(15, Init, false)).unwrap();
+        assert_eq!(plain, KillRequest::new(cid(), Signal::SIGTERM));
+        let intent = to(kill_dto(15, Init, true)).unwrap();
+        assert_eq!(
+            intent,
+            KillRequest::new(cid(), Signal::SIGTERM)
+                .with_stop_intent()
+                .unwrap()
+        );
+        assert!(intent.stop_intent());
+        let all = to(kill_dto(9, AllProcesses, false)).unwrap();
+        assert_eq!(
+            all,
+            KillRequest::all_processes(cid(), Signal::SIGKILL).unwrap()
+        );
+
+        let err = to(kill_dto(9, AllProcesses, true)).unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                ErrorCode::InvalidArgument,
+                "stop intent supports only the init process"
+            )
+        );
+        let err = to(kill_dto(15, AllProcesses, false)).unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                ErrorCode::InvalidArgument,
+                KillRequest::ALL_PROCESSES_SIGNAL_MESSAGE
+            )
         );
     }
 }

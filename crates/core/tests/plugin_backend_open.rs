@@ -76,7 +76,7 @@ fn plug11_4684_open_child() {
         Ok(_) => println!("RESULT ok"),
         Err(e) => {
             let m = e.to_string();
-            println!("RESULT err {:?} {:?}", e.kind(), e.kind().code());
+            println!("RESULT err {:?} {:?}", e.kind(), e.code());
             println!(
                 "RESULT message-leaks {}",
                 m.contains(&root) || m.contains("macos") || m.contains('/')
@@ -303,6 +303,46 @@ fn plug1_4684_trusted_user_candidate_opens_runtime() {
             "audit 0".to_owned(),
             "path-warning false".to_owned(),
             "open success=1 failure=0".to_owned(),
+        ]
+    );
+}
+
+/// PLUG-11・SEC-4・#4705: 候補のスコープに一覧が無いときは、一覧が読めない場合（`AllowlistUnavailable`）とも
+/// 一覧に載っていない場合（`Untrusted`）とも分けて `AllowlistMissing` で止まる。拒否の監査は 1 件残る。
+#[test]
+fn plug11_4705_missing_allowlist_is_distinguished() {
+    let f = Fixture::new("nolist");
+    f.plugin(&f.user_dir(), b"payload-user");
+    assert_eq!(
+        f.run(),
+        vec![
+            "err AllowlistMissing FailedPrecondition".to_owned(),
+            "message-leaks false".to_owned(),
+            "audit 1".to_owned(),
+            "path-warning false".to_owned(),
+            "open success=0 failure=1".to_owned(),
+            "breakdown plugin_backend_open_allowlist_missing 1".to_owned(),
+        ]
+    );
+}
+
+/// PLUG-11・REPAIR-4・#4705: 探索先が読めないときは `DiscoveryFailed` で止まり、コードは走査の
+/// `PermissionDenied` を保つ（cli の終了コード 6。発見の原因を内部エラーに潰さない）。文言は固定。
+#[test]
+fn plug11_4705_unreadable_plugin_dir_keeps_permission_denied() {
+    let f = Fixture::new("unreadable");
+    chmod(&f.user_dir(), 0o000);
+    let lines = f.run();
+    chmod(&f.user_dir(), 0o700);
+    assert_eq!(
+        lines,
+        vec![
+            "err DiscoveryFailed PermissionDenied".to_owned(),
+            "message-leaks false".to_owned(),
+            "audit 0".to_owned(),
+            "path-warning false".to_owned(),
+            "open success=0 failure=1".to_owned(),
+            "breakdown plugin_backend_open_discovery_failed 1".to_owned(),
         ]
     );
 }

@@ -268,8 +268,7 @@ impl SessionExchange {
 /// unix の往復の `Unimplemented`（フレームの版の不一致）と `InvalidArgument`（長さの超過・本体長の
 /// 不一致）を `DataLoss` へ読み替え、[`RuntimeRpcSession`] がフレーム層の違反として区別できるようにする。
 ///
-/// ponytail: code だけで判定するため、都度起動の socket パスの不正（`InvalidArgument`）も `DataLoss` に
-/// なる（どちらもセッションを閉じる点は同じ）。区別が要るなら plugin crate に分類つきのエラーを足す。
+/// 都度起動の socket パスの不正は plugin が `FailedPrecondition` で返すため、ここでは読み替えない（#4705）。
 /// 非 unix の `PluginSession` は往復自体が `Unimplemented` のため読み替えない。
 fn frame_violation_as_data_loss(error: PluginError) -> PluginError {
     let frame_violation = matches!(

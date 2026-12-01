@@ -6,7 +6,7 @@
 //! 具体値で照合する。失敗の文言に一時ディレクトリのパスと plugin 名が出ないことも見る。入口は
 //! `XDG_DATA_HOME`・`PATH`・`XDG_RUNTIME_DIR` を読むため、親の試験がこの試験バイナリ自身を環境を差し替えた
 //! 子として起動し（`set_var` を使わない）、子の `RESULT` 行を照合する。都度起動のため起動の時点では spawn
-//! しない（往復は W8 以降の実 plugin で見る）。
+//! しない（実 plugin との往復は plugin_backend_probe_real.rs で見る）。
 //!
 //! 前提: `load_default` は system の一覧も読むので、ホストの system の探索先かその祖先が信頼できないと
 //! `allowlist_unavailable` になり、照合の差分で前提不成立と分かる（緩めて通さない。plugin_admission.rs と同じ）。
@@ -22,7 +22,8 @@ use std::time::Duration;
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::plugin_backend::{
-    BACKEND_OPEN_OP_NAMES, BackendKind, BackendOpenOptions, PeerAuditTarget, open_backend_runtime,
+    BACKEND_OPEN_OP_NAMES, BACKEND_PROBE_OP_NAME, BackendKind, BackendOpenOptions, PeerAuditTarget,
+    open_backend_runtime, probe_backend_runtime,
 };
 use fandhe_container_core::plugin_discovery::{DiscoveryOptions, PathSearchPolicy};
 use fandhe_container_core::plugin_trust::verify_plugin_dir;
@@ -37,6 +38,8 @@ mod reap;
 const CHILD_WITHIN: Duration = Duration::from_secs(30);
 /// 子として起動されたことを示す環境変数。
 const CHILD_MARKER: &str = "FANDHE_CONTAINER_TEST_PLUGIN_BACKEND_OPEN_CHILD";
+/// 子が入口の後に probe（最初の往復）も行うことを示す環境変数。
+const PROBE_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_BACKEND_OPEN_PROBE";
 /// 子が文言に含まれないことを確かめる文字列（fixture の root）。
 const ROOT_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_BACKEND_OPEN_ROOT";
 /// 開くバックエンドのファイル名。
@@ -52,7 +55,8 @@ impl AuditSink for CountSink {
     }
 }
 
-/// 子の本体: 入口を 1 回呼び、結果・監査件数・`PATH` 警告の有無・記録器の件数を `RESULT` 行で出す。
+/// 子の本体: 入口を 1 回呼び（[`PROBE_ENV`] があれば続けて probe も）、結果・監査件数・`PATH` 警告の有無・
+/// 記録器の件数を `RESULT` 行で出す。
 #[test]
 fn plug11_4684_open_child() {
     if std::env::var_os(CHILD_MARKER).is_none() {
@@ -72,6 +76,21 @@ fn plug11_4684_open_child() {
             recorder: Arc::clone(&recorder),
         },
     );
+    let result = match result {
+        Ok(runtime) if std::env::var_os(PROBE_ENV).is_some() => {
+            let probed = probe_backend_runtime(&runtime, &recorder);
+            let stats = recorder
+                .snapshot_op(&OpName::new(BACKEND_PROBE_OP_NAME).expect("name"))
+                .expect("recorded");
+            println!(
+                "RESULT probe success={} failure={}",
+                stats.success(),
+                stats.failure()
+            );
+            probed.map(|()| runtime)
+        }
+        other => other,
+    };
     match &result {
         Ok(_) => println!("RESULT ok"),
         Err(e) => {
@@ -108,7 +127,7 @@ fn plug11_4684_open_child() {
 struct Fixture {
     root: PathBuf,
     /// runtime directory の基底（0700）。Linux は `<root>/run`。macOS は `temp_dir()` の下だと都度起動の
-    /// socket パスが `sun_path`（104 バイト）を超え入口が `LaunchFailed` で止まるため、短い `/private/tmp` の下に置く。
+    /// socket パスが `sun_path`（104 バイト）を超え往復が `LaunchFailed` になるため、短い `/private/tmp` の下に置く。
     run: PathBuf,
 }
 
@@ -178,11 +197,11 @@ impl Fixture {
 
     /// 環境を `XDG_DATA_HOME`・`PATH`・`XDG_RUNTIME_DIR` だけにした子を起動し、`RESULT ` の行を返す。
     fn run(&self) -> Vec<String> {
-        self.run_with_runtime_dir(&self.run)
+        self.run_with(&self.run, false)
     }
 
-    /// [`Self::run`] の `XDG_RUNTIME_DIR` を `run` に差し替えたもの。
-    fn run_with_runtime_dir(&self, run: &Path) -> Vec<String> {
+    /// [`Self::run`] の `XDG_RUNTIME_DIR` を `run` に差し替え、`probe` なら入口の後に probe も行わせたもの。
+    fn run_with(&self, run: &Path, probe: bool) -> Vec<String> {
         let exe = std::env::current_exe().expect("current_exe");
         let mut cmd = std::process::Command::new(exe);
         cmd.args([
@@ -197,6 +216,9 @@ impl Fixture {
         .env("XDG_DATA_HOME", self.root.join("xdg"))
         .env("XDG_RUNTIME_DIR", run)
         .env("PATH", self.bin());
+        if probe {
+            cmd.env(PROBE_ENV, "1");
+        }
         let out =
             reap::output_within(&mut cmd, CHILD_WITHIN).unwrap_or_else(|e| panic!("child: {e}"));
         assert!(
@@ -305,7 +327,7 @@ fn plug11_4684_trusted_script_is_not_launched() {
 }
 
 /// PLUG-1・PLUG-11・REPAIR-4・#4684: 許可済みの候補は proxy まで開け、記録器に成功 1 件が残る。
-/// 実 plugin との往復は W8 で見る（ここの payload は実行できない）。
+/// 実 plugin との往復は plugin_backend_probe_real.rs で見る（ここの payload は実行できない）。
 #[test]
 fn plug1_4684_trusted_user_candidate_opens_runtime() {
     let f = Fixture::new("ok");
@@ -323,8 +345,9 @@ fn plug1_4684_trusted_user_candidate_opens_runtime() {
 }
 
 /// PLUG-11・REPAIR-4・#4705: 都度起動の socket パスが `sun_path`（Linux 108・macOS 104 バイト）に収まらない
-/// runtime directory では、往復の前に `LaunchFailed`（`Unavailable`。cli の終了コード 9）で止まる。往復まで
-/// 進むと spawn 前の `InvalidArgument` が `ProtocolViolation`（`Internal`）に化けるため。
+/// runtime directory では、入口は開け、最初の往復（probe）が bind・spawn の前に `LaunchFailed`（`Unavailable`。
+/// cli の終了コード 9）で止まる。フレームの違反の `ProtocolViolation`（`Internal`）には化けない。
+/// 収まる長さで往復が通ることは plugin_backend_probe_real.rs が見る。
 #[test]
 fn plug11_4705_too_long_socket_path_is_launch_failure() {
     let f = Fixture::new("sunpath");
@@ -337,13 +360,14 @@ fn plug11_4705_too_long_socket_path_is_launch_failure() {
     fs::create_dir(&run).expect("mkdir long run");
     chmod(&run, 0o700);
     assert_eq!(
-        f.run_with_runtime_dir(&run),
+        f.run_with(&run, true),
         vec![
+            "probe success=0 failure=1".to_owned(),
             "err LaunchFailed Unavailable".to_owned(),
             "message-leaks false".to_owned(),
             "audit 0".to_owned(),
             "path-warning false".to_owned(),
-            "open success=0 failure=1".to_owned(),
+            "open success=1 failure=0".to_owned(),
             "breakdown plugin_backend_open_launch_failed 1".to_owned(),
         ]
     );

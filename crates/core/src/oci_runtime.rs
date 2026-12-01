@@ -131,6 +131,9 @@ pub use image_rootfs::{
     ImageRootfsPrivilege, ImageRootfsUnpacked, ImageRootfsUnpacker, ReapOptions,
     StagingReclamation, UnverifiedReason, reap_stale_unpacks, reap_stale_unpacks_with,
 };
+#[cfg(feature = "exec-test-support")]
+#[doc(hidden)]
+pub use implicit_mounts::check_dev_shm_mounts_for_test;
 pub use kill::{KillTimeout, ProcessSignaler, kill};
 #[cfg(target_os = "linux")]
 pub use launch::ContainerChildProcess;

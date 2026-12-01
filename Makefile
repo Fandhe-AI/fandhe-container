@@ -280,8 +280,8 @@ run-with-deadline-selftest: ## scope を作らない期限つき実行補助の�
 check-success-lines-selftest: ## 実機前提テストの成功行照合スクリプトの自己テスト（REPAIR-12・#2768。fixture のみ）
 	@scripts/check-success-lines-selftest.sh
 
-check-platform-ci-parts: ## ci.yml の platform-ci の部分（matrix の part）とフラグの整合を検証する（REPAIR-7。PLATFORM_CI_PART・PART_* 必須）
-	@scripts/check-platform-ci-parts.sh
+check-platform-ci-parts: ## ci.yml の platform-ci の部分（matrix の part）とフラグの整合を検証する（REPAIR-7。PLATFORM_CI_PART・PART_* 必須。jq が必要）
+	@scripts/with-tools.sh jq scripts/check-platform-ci-parts.sh
 
 check-platform-ci-parts-selftest: ## check-platform-ci-parts の自己テスト（REPAIR-7・REPAIR-12。fixture と本物の ci.yml のみ）
 	@scripts/check-platform-ci-parts-selftest.sh

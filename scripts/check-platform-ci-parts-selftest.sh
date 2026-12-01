@@ -21,7 +21,12 @@ jobs:
     strategy:
       matrix:
         include: >-
-          ${{ fromJSON('[{"os":"ubuntu-latest","part":"checks"},{"os":"ubuntu-latest","part": "cargo-test"},
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          && '[{"os":"ubuntu-latest","part":"all"},{"os":"macos-latest","part":"all"}]'
+          || github.event_name == 'pull_request'
+          && '[{"os":"ubuntu-latest","part":"checks"},{"os":"ubuntu-latest","part": "cargo-test"},
+          {"os":"ubuntu-latest","part":"integration"},{"os":"ubuntu-latest","part":"real-machine"}]'
+          || '[{"os":"ubuntu-latest","part":"checks"},{"os":"ubuntu-latest","part":"cargo-test"},
           {"os":"ubuntu-latest","part":"integration"},{"os":"ubuntu-latest","part":"real-machine"},
           {"os":"macos-latest","part":"all"}]') }}
     steps:
@@ -29,12 +34,25 @@ jobs:
       - if: env.PART_CARGO_TEST == 'true'
       - if: env.PART_INTEGRATION == 'true'
       - if: runner.os == 'Linux' && env.PART_REAL_MACHINE == 'true'
+  other-job:
+    steps:
+      - run: "true"
 EOT
 sed 's/env.PART_INTEGRATION/env.PART_INTEGRATON/' "${work}/ok.yml" >"${work}/typo.yml"
 grep -v 'PART_CARGO_TEST' "${work}/ok.yml" >"${work}/unused.yml"
 sed 's/"part":"integration"/"part":"integ"/' "${work}/ok.yml" >"${work}/badpart.yml"
 grep -v '"part"' "${work}/ok.yml" | grep -v '{"os"' >"${work}/nopart.yml"
-sed 's/{"os":"ubuntu-latest","part":"real-machine"},//' "${work}/ok.yml" >"${work}/noleg.yml"
+# 全部のイベントの JSON から real-machine を外す（名前がファイルのどこにも無い）
+sed 's/{"os":"ubuntu-latest","part":"real-machine"}[],]//' "${work}/ok.yml" >"${work}/noleg.yml"
+# pull_request の JSON だけから cargo-test を外す（push の JSON には名前が残る。#5000 の Bugbot の指摘）
+sed 's/{"os":"ubuntu-latest","part": "cargo-test"},//' "${work}/ok.yml" >"${work}/noleg-pr.yml"
+# dispatch の JSON の ubuntu を all と checks の混在にする
+sed 's/\[{"os":"ubuntu-latest","part":"all"},/[{"os":"ubuntu-latest","part":"all"},{"os":"ubuntu-latest","part":"checks"},/' \
+  "${work}/ok.yml" >"${work}/mixed.yml"
+# pull_request の JSON を丸ごと消す（残りは all か 4 部分を満たす）
+awk '/github.event_name == .pull_request./ { skip = 3 } skip > 0 { skip--; next } { print }' "${work}/ok.yml" >"${work}/nopr.yml"
+# JSON として読めない文字列リテラル
+sed 's/{"os":"macos-latest","part":"all"}\]'"'"')/{"os":"macos-latest","part":"all"}'"'"')/' "${work}/ok.yml" >"${work}/badjson.yml"
 # コメントにだけ書かれたフラグは参照に数えない
 { grep -v 'PART_CARGO_TEST' "${work}/ok.yml"; echo '      # env.PART_CARGO_TEST == true'; } >"${work}/commentonly.yml"
 
@@ -83,6 +101,12 @@ expect 1 "workflow never references a flag" "${work}/unused.yml" all true true t
 expect 1 "workflow matrix has an unknown part" "${work}/badpart.yml" all true true true true "workflow matrix has unknown part 'integ'"
 expect 1 "workflow without matrix parts" "${work}/nopart.yml" all true true true true "no matrix part"
 expect 1 "workflow matrix lacks a part's leg" "${work}/noleg.yml" all true true true true "workflow matrix lacks part 'real-machine'"
+expect 1 "one event's matrix lacks a part" "${work}/noleg-pr.yml" all true true true true \
+  "matrix include literal #2: ubuntu-latest parts are 'checks,integration,real-machine'"
+expect 1 "matrix mixes all and a split part" "${work}/mixed.yml" all true true true true \
+  "matrix include literal #1: ubuntu-latest parts are 'all,checks'"
+expect 1 "matrix lacks one event's literal" "${work}/nopr.yml" all true true true true "has 2 JSON literal(s), want 3"
+expect 1 "matrix literal is not valid JSON" "${work}/badjson.yml" all true true true true "matrix include literal #3 is not valid JSON"
 expect 1 "flag referenced only in a comment" "${work}/commentonly.yml" all true true true true "no step in the workflow references env.PART_CARGO_TEST"
 expect 1 "workflow not found" "${work}/missing.yml" all true true true true "workflow not found"
 

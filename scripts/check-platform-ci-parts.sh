@@ -18,6 +18,10 @@
 #   4. ワークフローの matrix に書いた部分名（`"part": "<名>"`）がすべて既知の部分名で、all 以外の既知の
 #      部分名がすべて 1 回以上現れる（部分の leg が matrix から抜けて、その部分のステップが黙って
 #      どの leg でも実行されなくなることを防ぐ）
+#   5. platform-ci の matrix の include の式に書いたイベントごとの JSON（単一引用符の文字列。3 つちょうど）を 1 つずつ読み、
+#      それぞれの ubuntu-latest の部分の集合が「all だけ」か「all 以外の 4 部分ちょうど」であること。部分名の出現を
+#      ファイル全体で数えるだけでは、あるイベント（例: pull_request）の JSON から部分が抜けても、別のイベントの
+#      JSON に同じ名前があるため見逃す（#5000 の Bugbot の指摘）。JSON が読めないときも失敗にする（jq が必要）
 #
 # 終了コード: 0 合格 / 1 不合格（ワークフローが読めないときも 1） / 2 引数・必須入力の不足
 # macOS 標準の bash 3.2 でも動く書き方に限る（.claude/rules/makefile.md）。自己テストは
@@ -46,6 +50,8 @@ flag_of() {
     *) return 1 ;;
   esac
 }
+
+require_cmd jq
 
 if [ -z "${PLATFORM_CI_PART+set}" ]; then
   echo "PLATFORM_CI_PART is required" >&2
@@ -130,6 +136,39 @@ else
       fail "workflow matrix lacks part '${p}'"
     fi
   done
+  # 5. イベントごとの JSON の照合。platform-ci の `include: >-` から式の終わり（`}}`）までを取り出し、
+  #    単一引用符の中身のうち `[` で始まるもの（JSON の文字列リテラル。`'pull_request'` などのイベント名の
+  #    リテラルは除く）を 1 行に 1 つずつ並べる
+  block="$(awk '/^  platform-ci:/ { job = 1; next }
+    job && /^  [A-Za-z0-9_-]+:/ { exit }
+    job && /^        include: >-/ { inc = 1; next }
+    inc { print; if (/\) *}}[[:space:]]*$/) exit }' "${workflow}")"
+  literals="$(printf '%s' "${block}" | tr '\n' ' ' | awk -F"'" '{ for (i = 2; i <= NF; i += 2) if ($i ~ /^[[:space:]]*\[/) print $i }')"
+  if [ -z "${literals}" ]; then
+    fail "no JSON literal found in the platform-ci matrix include expression"
+  fi
+  want_split=""
+  for p in $(for q in ${parts}; do echo "${q}"; done | sort); do
+    want_split="${want_split:+${want_split},}${p}"
+  done
+  n=0
+  while IFS= read -r lit; do
+    [ -n "${lit}" ] || continue
+    n=$((n + 1))
+    if ! got="$(printf '%s' "${lit}" | jq -er '[.[] | select(.os == "ubuntu-latest") | .part] | sort | join(",")' 2>/dev/null)"; then
+      fail "matrix include literal #${n} is not valid JSON with ubuntu-latest entries"
+      continue
+    fi
+    if [ "${got}" != all ] && [ "${got}" != "${want_split}" ]; then
+      fail "matrix include literal #${n}: ubuntu-latest parts are '${got}', want 'all' or '${want_split}'"
+    fi
+  done <<EOT
+${literals}
+EOT
+  # イベントは workflow_dispatch・pull_request・それ以外（push）の 3 つ。リテラルの欠落や抽出の途中切れを検出する
+  if [ "${n}" -ne 3 ]; then
+    fail "platform-ci matrix include has ${n} JSON literal(s), want 3 (workflow_dispatch, pull_request, push)"
+  fi
 fi
 
 if [ "${failures}" -ne 0 ]; then

@@ -1058,6 +1058,41 @@ impl ProcessLauncher for ProductionLauncher {
         }
     }
 
+    /// 暗黙の供給済みマウントの供給(start が `mounts[]` の該当項目を許可表で照合する。OCI-4・SEC-1・#4717)。
+    /// 起動オプションは launch と同じ `launch_options`(未指定は既定)、devpts の `gid=` は spawn と同じ gid の写像
+    /// (範囲写像の gid か、egid の単一 ID)から devpts の作成と同じ規則で求める。求められなければ `None`(何も受けない)。
+    fn implicit_mount_supply(&self) -> Option<super::ImplicitSupply> {
+        #[cfg(target_os = "linux")]
+        {
+            let default_options;
+            let options = match &self.inner.launch_options {
+                Some(options) => options,
+                None => {
+                    default_options = LaunchOptions::try_default().ok()?;
+                    &default_options
+                }
+            };
+            let single_gid;
+            let gid_map = match &self.inner.subordinate {
+                Some(ids) => &ids.gid,
+                None => {
+                    single_gid =
+                        crate::rootless::single_id_mapping(crate::sys::effective_gid()).ok()?;
+                    &single_gid
+                }
+            };
+            let gid = crate::exec::devpts_gid(crate::exec::DevptsGidSource::Rootless(gid_map));
+            Some(super::ImplicitSupply::for_launch(
+                options,
+                gid == crate::sys::DevptsGid::Tty,
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match self.never {}
+        }
+    }
+
     /// start が設定の検証で拒否したときの記録先を貸す(SEC-4・#1915)。`rejection_audit_sink` の指定があればそれ、
     /// 無ければ launcher の監査 sink(#2481)。
     fn rejection_audit_sink(&self) -> Option<&dyn AuditSink> {
@@ -6400,6 +6435,53 @@ mod tests {
                 .any(|e| e.starts_with("spawn") || e.starts_with("landlock")),
             "{:?}",
             ev.lock().unwrap()
+        );
+    }
+
+    /// OCI-4・SEC-1（#4717）: 供給は launch と同じ起動オプション（未指定は既定）と gid の写像から求める。
+    /// egid の単一写像はコンテナ内 gid 5 を写さず devpts の `gid=` を省き、範囲写像は写す。`--ipc=host` は `/dev/shm` なし。
+    #[test]
+    fn oci4_sec1_4717_supply_follows_launch_options_and_gid_mapping() {
+        use super::super::ImplicitSupply;
+        let ev = events();
+        let default = LaunchOptions::try_default().expect("default options");
+        let mut l = launcher(FakeOps::new(&ev), rootless(), None);
+        assert_eq!(
+            l.implicit_mount_supply(),
+            Some(ImplicitSupply::for_launch(&default, false))
+        );
+        let host = options_with(&[], true, &[], LaunchIpcMode::Host);
+        l.inner.launch_options = Some(host.clone());
+        let host_supply = l.implicit_mount_supply();
+        assert_eq!(host_supply, Some(ImplicitSupply::for_launch(&host, false)));
+        assert_ne!(
+            host_supply,
+            Some(ImplicitSupply::for_launch(&default, false))
+        );
+
+        let (_scratch, src) = source_in(
+            "supply-subordinate",
+            "tester:100000:65536\n",
+            "tester:200000:65536\n",
+            helper_stand_in(),
+        );
+        let ids = resolve_privilege(
+            IsolationPrivilege::RootlessSubordinateIds,
+            Some(src),
+            1000,
+            1001,
+        )
+        .expect("resolved")
+        .expect("some");
+        let l = launcher_with(
+            FakeOps::new(&ev),
+            IsolationPrivilege::RootlessSubordinateIds,
+            Some(ids),
+            None,
+        );
+        assert_eq!(
+            l.implicit_mount_supply(),
+            Some(ImplicitSupply::for_launch(&default, true))
         );
     }
 

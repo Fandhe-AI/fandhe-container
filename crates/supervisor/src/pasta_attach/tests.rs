@@ -597,6 +597,11 @@ fn cri6_4074_guarded_process_forwards_take_stdin() {
 /// 内側の launcher への転送(転送漏れは降格・監査の欠落になる)。
 #[test]
 fn net9_launcher_forwards_mode_methods_to_inner() {
+    fn supply() -> fandhe_container_core::oci_runtime::ImplicitSupply {
+        let opts =
+            fandhe_container_core::oci_runtime::LaunchOptions::try_default().expect("options");
+        fandhe_container_core::oci_runtime::ImplicitSupply::for_launch(&opts, true)
+    }
     struct Inner(fandhe_container_core::oci_runtime::PodShmSource);
     impl ProcessLauncher for Inner {
         fn launch_mode(&self) -> fandhe_container_core::oci_runtime::LaunchMode {
@@ -607,6 +612,11 @@ fn net9_launcher_forwards_mode_methods_to_inner() {
         }
         fn pod_shm_source(&self) -> Option<&fandhe_container_core::oci_runtime::PodShmSource> {
             Some(&self.0)
+        }
+        fn implicit_mount_supply(
+            &self,
+        ) -> Option<fandhe_container_core::oci_runtime::ImplicitSupply> {
+            Some(supply())
         }
         fn last_launch_may_have_left_process(&self) -> bool {
             true
@@ -631,6 +641,8 @@ fn net9_launcher_forwards_mode_methods_to_inner() {
     let wrapped = w.wrap(Arc::new(Inner(source.clone())));
     // 転送しないと既定の `None` へ縮退し、pod の共有 `/dev/shm` が外れて本番 launcher が起動を拒否する(CRI-2・#4822)。
     assert_eq!(wrapped.pod_shm_source(), Some(&source));
+    // 転送しないと既定の `None` へ縮退し、start が runc の標準的な config を拒否する(OCI-4・SEC-1・#4717)。
+    assert_eq!(wrapped.implicit_mount_supply(), Some(supply()));
     assert_eq!(
         wrapped.launch_mode(),
         fandhe_container_core::oci_runtime::LaunchMode::SelfBounded

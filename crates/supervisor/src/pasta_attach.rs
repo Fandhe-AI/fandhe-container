@@ -1361,6 +1361,12 @@ impl ProcessLauncher for PastaAttachingLauncher {
         self.inner.pid_target()
     }
 
+    /// 暗黙の供給済み項目の供給を内側へ転送する（転送しないと既定の `None` へ縮退し、start が runc の標準的な config の
+    /// `/proc`・`/dev` 系を受けずに拒否する。OCI-4・SEC-1・#4717）。
+    fn implicit_mount_supply(&self) -> Option<fandhe_container_core::oci_runtime::ImplicitSupply> {
+        self.inner.implicit_mount_supply()
+    }
+
     /// 端末つき起動の opt-in を内側へ転送する（転送しないと `false` へ縮退し、端末つきの起動が拒否される。
     /// CRI-6・SEC-1・#4070）。supervisor 自身の opt-in と master の保持は #4074。
     fn supports_terminal(&self) -> bool {

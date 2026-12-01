@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use fandhe_container_core::dev_mounts::ImplicitDevMount;
+use fandhe_container_core::injected_files::InjectedFileSet;
 use fandhe_container_core::launch_isolation::LaunchIsolationRecord;
 #[cfg(target_os = "linux")]
 use fandhe_container_core::launch_isolation::{
@@ -33,11 +34,13 @@ use fandhe_container_core::launch_isolation::{
 };
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{
-    EffectiveNetwork, LaunchNetworkMode, LaunchSpec, LaunchedProcess, LifecycleOp, OciRuntimeError,
-    ProcessExit, ProcessLauncher, StartTimeouts, create, recover_interrupted_start, start,
+    EffectiveNetwork, ImplicitSupply, LaunchIpcMode, LaunchNetworkMode, LaunchOptions, LaunchSpec,
+    LaunchedProcess, LifecycleOp, OciRuntimeError, ProcessExit, ProcessLauncher, StartTimeouts,
+    create, recover_interrupted_start, start,
 };
 #[cfg(target_os = "linux")]
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+use fandhe_container_core::tmpfs::TmpfsMountSet;
 #[cfg(target_os = "linux")]
 use fandhe_container_core::traits::SupervisionState;
 use fandhe_container_core::traits::{
@@ -229,6 +232,8 @@ struct FakeLauncher {
     /// 起動した模擬プロセスが返す launch 時の分離の記録（既定は `None`）。
     #[cfg(target_os = "linux")]
     isolation: Mutex<Option<LaunchIsolationRecord>>,
+    /// `implicit_mount_supply` が返す暗黙の供給済み項目の供給（既定 `None`。#4717）。
+    implicit: Mutex<Option<ImplicitSupply>>,
 }
 
 impl FakeLauncher {
@@ -244,7 +249,12 @@ impl FakeLauncher {
             launched_networks: Mutex::new(Vec::new()),
             #[cfg(target_os = "linux")]
             isolation: Mutex::new(None),
+            implicit: Mutex::new(None),
         })
+    }
+
+    fn set_implicit(&self, supply: ImplicitSupply) {
+        *self.implicit.lock().unwrap_or_else(|e| e.into_inner()) = Some(supply);
     }
 
     fn set_network_mode(&self, mode: LaunchNetworkMode) {
@@ -317,6 +327,10 @@ impl LaunchedProcess for FakeProcess {
 impl ProcessLauncher for FakeLauncher {
     fn network_mode(&self) -> LaunchNetworkMode {
         *self.network_mode.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn implicit_mount_supply(&self) -> Option<ImplicitSupply> {
+        *self.implicit.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn launch(
@@ -826,6 +840,152 @@ fn err2_start_rejects_invalid_bind_mount_with_structured_error() {
     assert_eq!(
         store.status_of("it-badbind").state(),
         ContainerState::Created
+    );
+}
+
+/// runc の `Example()` と同じ `/proc`・`/dev`・`/dev/pts`・`/dev/shm`・`/sys`（`/dev/mqueue`・`/sys/fs/cgroup` なし）。
+fn runc_mounts() -> Value {
+    json!([
+        {"destination": "/proc", "type": "proc", "source": "proc"},
+        {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+         "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+        {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+         "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]},
+        {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+         "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
+        {"destination": "/sys", "type": "sysfs", "source": "sysfs",
+         "options": ["nosuid", "noexec", "nodev", "ro"]}
+    ])
+}
+
+/// `mounts` の config で create し、`opts` と tty の gid の写像から決まる供給を示す launcher で start する。
+fn start_with_implicit(
+    name: &str,
+    mounts: Value,
+    opts: &LaunchOptions,
+    tty: bool,
+) -> (
+    Result<(), OciRuntimeError>,
+    Arc<FakeLauncher>,
+    MemStateStore,
+    Bundle,
+) {
+    let mut cfg = valid_config();
+    cfg["mounts"] = mounts;
+    let b = Bundle::ready(name, &cfg);
+    let store = MemStateStore::new(None);
+    let id = format!("it-{name}");
+    b.create(&store, &id);
+    let launcher = FakeLauncher::new();
+    launcher.set_implicit(ImplicitSupply::for_launch(opts, tty));
+    let got = start(
+        &store,
+        &OpRecorder::new(),
+        &dynl(&launcher),
+        &start_req(&id),
+        &StartTimeouts::default(),
+    )
+    .map(|started| {
+        let (_, process) = started.into_parts();
+        process
+            .terminate(Duration::from_secs(1))
+            .expect("terminate");
+    });
+    (got, launcher, store, b)
+}
+
+fn default_opts() -> LaunchOptions {
+    LaunchOptions::try_default().expect("default options")
+}
+
+/// 拒否されたこと・launcher 0 回・状態は Created のままを確かめ、エラーを返す。
+fn rejected_without_process(
+    name: &str,
+    mounts: Value,
+    opts: &LaunchOptions,
+    tty: bool,
+) -> OciRuntimeError {
+    let (got, launcher, store, _b) = start_with_implicit(name, mounts, opts, tty);
+    let err = got.expect_err("must fail");
+    assert_eq!(err.op(), LifecycleOp::Start);
+    assert_eq!(launcher.launches(), 0);
+    assert_eq!(
+        store.status_of(&format!("it-{name}")).state(),
+        ContainerState::Created
+    );
+    err
+}
+
+/// OCI-4・SEC-1（#4717・#2347 の A-2）: 供給を示す launcher では runc の標準的な config が start の検証を通り、
+/// 暗黙の項目は bind として launcher へ渡らない（読み飛ばすだけ）。Linux 以外は検証の先の rootfs の固定で止まる。
+#[test]
+fn oci4_sec1_4717_start_accepts_runc_standard_config() {
+    let (got, launcher, _store, _b) =
+        start_with_implicit("runc-std", runc_mounts(), &default_opts(), true);
+    #[cfg(target_os = "linux")]
+    {
+        got.expect("start");
+        assert_eq!(*launcher.launched_binds.lock().expect("lock"), [vec![]]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(
+            got.expect_err("off linux").message(),
+            "start requires Linux to pin the rootfs directory"
+        );
+        assert_eq!(launcher.launches(), 0);
+    }
+}
+
+/// OCI-4・SEC-1（#4717）: `/dev/mqueue`・`/sys/fs/cgroup` は供給を示す launcher でも `Unimplemented` のまま。
+#[test]
+fn oci4_sec1_4717_start_rejects_mqueue_and_cgroup() {
+    let extras = [
+        (
+            "mq",
+            json!({"destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue"}),
+        ),
+        (
+            "cg",
+            json!({"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
+                      "options": ["nosuid", "noexec", "nodev", "relatime", "ro"]}),
+        ),
+    ];
+    for (name, extra) in extras {
+        let mut mounts = runc_mounts();
+        mounts.as_array_mut().expect("array").insert(4, extra);
+        let err = rejected_without_process(&format!("rej-{name}"), mounts, &default_opts(), true);
+        assert_eq!(err.code(), ErrorCode::Unimplemented, "{name}");
+        assert_eq!(
+            err.message(),
+            "mounts[4]: mount type is not supported (only bind mounts)",
+            "{name}"
+        );
+    }
+}
+
+/// OCI-4・SEC-1（#4717・#4716）: 許可表に反する暗黙の項目（tty の gid を写さない起動の devpts の `gid=5`、
+/// `--ipc=host` の `/dev/shm`）は `InvalidArgument` で拒否し、プロセスも Running の状態も残さない。
+#[test]
+fn oci4_sec1_4717_start_rejects_mismatching_implicit_mount() {
+    let err = rejected_without_process("mis-gid", runc_mounts(), &default_opts(), false);
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "mounts[2]: option value differs from the implicitly supplied mount"
+    );
+
+    let host = LaunchOptions::new(
+        TmpfsMountSet::new(),
+        InjectedFileSet::new(),
+        LaunchIpcMode::Host,
+    )
+    .expect("host options");
+    let err = rejected_without_process("mis-ipc-host", runc_mounts(), &host, true);
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "mounts[3]: /dev/shm is not mounted with --ipc=host"
     );
 }
 

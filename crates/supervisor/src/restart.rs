@@ -1477,6 +1477,12 @@ impl ProcessLauncher for SpecCapturingLauncher {
         self.inner.pid_target()
     }
 
+    /// 内側の launcher の暗黙の供給済み項目の供給を転送する(転送しないと既定の `None` になり、restart の再 launch で
+    /// start の検証が runc の標準的な config の `/proc`・`/dev` 系を拒否する。OCI-4・SEC-1・#4717)。
+    fn implicit_mount_supply(&self) -> Option<fandhe_container_core::oci_runtime::ImplicitSupply> {
+        self.inner.implicit_mount_supply()
+    }
+
     /// 内側の launcher の監査 sink を転送する(転送しないと既定の `None` になり、start の設定検証での拒否が
     /// 本番で監査に記録されず黙って落ちる。SEC-4・#1915)。
     fn rejection_audit_sink(&self) -> Option<&dyn fandhe_container_core::audit_log::AuditSink> {
@@ -2173,6 +2179,37 @@ mod tests {
         assert_eq!(wrapped.pod_shm_source(), Some(&source));
         let plain = SpecCapturingLauncher::new(Arc::new(SelfBoundedFake));
         assert_eq!(plain.pod_shm_source(), None);
+    }
+
+    struct ImplicitFake(fandhe_container_core::oci_runtime::ImplicitSupply);
+
+    impl ProcessLauncher for ImplicitFake {
+        fn launch(
+            &self,
+            _spec: &LaunchSpec,
+            _timeout: Duration,
+        ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
+            Err(TraitError::new(ErrorCode::Unimplemented, "unused"))
+        }
+
+        fn implicit_mount_supply(
+            &self,
+        ) -> Option<fandhe_container_core::oci_runtime::ImplicitSupply> {
+            Some(self.0)
+        }
+    }
+
+    /// OCI-4・SEC-1・#4717: `SpecCapturingLauncher` は内側の暗黙の供給済み項目の供給を転送する(転送しないと restart の
+    /// 再 launch で runc の標準的な config が拒否される)。内側が持たなければ `None` のまま。
+    #[test]
+    fn oci4_4717_spec_capturing_launcher_forwards_implicit_mount_supply() {
+        let opts =
+            fandhe_container_core::oci_runtime::LaunchOptions::try_default().expect("options");
+        let supply = fandhe_container_core::oci_runtime::ImplicitSupply::for_launch(&opts, true);
+        let wrapped = SpecCapturingLauncher::new(Arc::new(ImplicitFake(supply)));
+        assert_eq!(wrapped.implicit_mount_supply(), Some(supply));
+        let plain = SpecCapturingLauncher::new(Arc::new(SelfBoundedFake));
+        assert_eq!(plain.implicit_mount_supply(), None);
     }
 
     use fandhe_container_core::traits::ContainerState;

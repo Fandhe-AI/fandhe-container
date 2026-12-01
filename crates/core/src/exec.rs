@@ -179,6 +179,7 @@ pub use container_env::{ContainerEnv, ExecCommand};
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use device_probe::{PtySlaveProbe, make_char_device_for_test, open_pty_slave_for_test};
+pub(crate) use devices::devpts_gid;
 pub use devices::{
     DeviceLinkOutcome, DeviceLinkStatus, DeviceNodeOutcome, DeviceNodeStatus, DeviceReport,
     DevptsDirStatus, DevptsGidSource, DevptsOutcome, create_default_devices,

@@ -24,11 +24,12 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fandhe_container_plugin::{
-    PeerAuthObserver, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir,
-};
+use fandhe_container_plugin::{PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir};
 
-use super::{PluginContainerRuntime, RuntimeRpcSession, SessionExchange};
+use super::{
+    AuditPeerAuthObserver, PeerAuditTarget, PluginContainerRuntime, RuntimeRpcSession,
+    SessionExchange,
+};
 use crate::audit_log::AuditSink;
 use crate::observability::{OpName, OpOutcome, OpRecorder};
 use crate::plugin_discovery::{
@@ -62,11 +63,11 @@ pub struct BackendOpenOptions<'a> {
     pub discovery: DiscoveryOptions,
     /// `PATH` 警告の出力先（呼び出し側の stderr。書き込みの失敗は本来の結果を変えない）。
     pub warnings: &'a mut dyn Write,
-    /// 信頼性検証の拒否を 1 件ずつ記録する先（SEC-4。本番は `FileAuditSink`）。
+    /// 信頼性検証の拒否を 1 件ずつ記録する先（SEC-4。単一スレッドの入口で書く。中継を渡してもよい）。
     pub sink: &'a dyn AuditSink,
-    /// peer 認証の拒否の受け手（PLUG-12。都度起動は往復ごとの受付で使う）。セッションへ移り取り出す口は
-    /// 無いため、W5 で sink へ書く observer が入るまでは、呼び出し側が自前の出口を持つ observer を渡す。
-    pub peer_audit: Box<dyn PeerAuthObserver>,
+    /// peer 認証の拒否の記録先（PLUG-12・SEC-4・#4689）。中継か「作れなかった」の 2 値で、`FileAuditSink` は
+    /// 渡せない（往復の後に多スレッドの呼び出し側から書くため。[`AuditPeerAuthObserver`]）。
+    pub peer_audit: PeerAuditTarget,
     /// 入口・一覧の読み込み・往復の成功 / 失敗と所要時間の記録先（REPAIR-4）。
     pub recorder: Arc<OpRecorder>,
 }
@@ -242,8 +243,9 @@ fn open_unrecorded(
     let dir = RuntimeDir::from_env().map_err(|_| K::LaunchFailed)?;
     let spec = PluginLaunchSpec::new(target, Vec::new(), dir.path().to_path_buf())
         .map_err(|_| K::LaunchFailed)?;
-    let mut peer_audit = options.peer_audit;
-    let session = PluginSession::start(&spec, PluginMode::one_shot(), peer_audit.as_mut())
+    let mut peer_audit =
+        AuditPeerAuthObserver::new(options.peer_audit, Arc::clone(&options.recorder));
+    let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut peer_audit)
         .map_err(|_| K::LaunchFailed)?;
     Ok(PluginContainerRuntime::new(RuntimeRpcSession::new(
         SessionExchange::new(session, peer_audit),
@@ -297,7 +299,7 @@ mod tests {
                 discovery: DiscoveryOptions::new(),
                 warnings: &mut warnings,
                 sink: &NoSink,
-                peer_audit: Box::new(fandhe_container_plugin::JsonLinesPeerAuthObserver::new()),
+                peer_audit: PeerAuditTarget::Unavailable,
                 recorder: Arc::clone(&recorder),
             },
         )

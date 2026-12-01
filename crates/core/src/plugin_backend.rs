@@ -23,11 +23,16 @@
 //! 参照）。入口は都度起動に固定し、常駐の保持役は段階 2（#370）。cli からの配線は W8。
 
 mod open;
+mod peer_audit;
 mod runtime_proxy;
 
 pub use open::{
     BACKEND_OPEN_OP_NAMES, BackendKind, BackendOpenError, BackendOpenErrorKind, BackendOpenOptions,
     BackendRuntime, open_backend_runtime,
+};
+pub use peer_audit::{
+    AuditPeerAuthObserver, PEER_AUDIT_OP_NAMES, PEER_AUDIT_UNDELIVERED_LINE, PeerAuditFlush,
+    PeerAuditTarget,
 };
 pub use runtime_proxy::{PluginContainerRuntime, SessionExchange};
 

@@ -23,7 +23,9 @@
 //!   rootfs・process 等の他の欄は読まない（VM はゲストカーネルを起動するだけで、コンテナの実行は未実装。REPAIR-3）。
 //! - instance は要求に値があればそれを、`null` なら本 plugin が 1 から順に割り当てた値を、以後の status 応答で返す。
 //!   annotations は検証済みの値を受けるが、返す欄が `StatusBody` に無いため保持しない。
-//! - stop は協調停止（[`PLUGIN_STOP_GRACE`]）で、要求の `signal`・`grace_ms` は使わない（ゲストへ送る経路が無い）。
+//! - stop は協調停止（[`PLUGIN_STOP_GRACE`] 待って強制停止）。ゲストへ任意のシグナルを送る経路も猶予を変える経路も
+//!   無いため、この動きと一致する指定（`signal` が SIGTERM・`grace_ms` が [`PLUGIN_STOP_GRACE`]）だけを受け、
+//!   ほかは副作用の前に Error `UNIMPLEMENTED`（`only SIGTERM with a 5000 ms grace period is supported`）で断る。
 //!   delete が無いため stop が資源をすべて手放す。
 //! - `Ping`（TASK-115.5・#389）は登録簿・バックエンド・ファイルシステムに触れず即応答し、`plugin.op` 計測の対象外。
 //!   フレームループは単一スレッドで要求を順次処理するため、先行要求の処理中は完了後に応答する。
@@ -206,6 +208,11 @@ const MSG_MOUNT_TYPE_UNSUPPORTED: &str = "mount type is not supported";
 const MSG_CONFIG_UNREADABLE: &str = "bundle config.json could not be read";
 const MSG_CONFIG_TOO_LARGE: &str = "bundle config.json is too large";
 const MSG_CONFIG_INVALID: &str = "bundle config.json is not valid";
+const MSG_STOP_UNSUPPORTED: &str = "only SIGTERM with a 5000 ms grace period is supported";
+/// stop が受ける唯一のシグナル（協調停止は SIGTERM に当たる）。
+const STOP_SIGNAL_SIGTERM: u8 = 15;
+// 固定文言の 5000 ms と猶予の定数を揃える。
+const _: () = assert!(PLUGIN_STOP_GRACE.as_millis() == 5_000);
 
 /// platform-macos への委譲境界。実機は [`PlatformBackend`]、テストは偽実装。
 pub trait MacosBackend {
@@ -464,6 +471,10 @@ pub struct MacosRuntimeAdapter<B: MacosBackend> {
     /// テスト専用: 次の create の検証を、送信側が閉じるまで作業スレッド内で止める（応答しない OS 呼び出しの代役）。
     #[cfg(test)]
     validation_gate: Option<std::sync::mpsc::Receiver<()>>,
+    /// テスト専用: bundle を `/` 始まりの要求値からこのディレクトリ配下へ読み替える（`RuntimeBundle` は `/` 始まりを
+    /// 要求し、Windows の一時ディレクトリを表せないため。状態管理の試験を全 OS で回す）。
+    #[cfg(test)]
+    bundle_root: Option<PathBuf>,
 }
 
 impl<B: MacosBackend> MacosRuntimeAdapter<B> {
@@ -481,6 +492,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             workers: Workers::default(),
             #[cfg(test)]
             validation_gate: None,
+            #[cfg(test)]
+            bundle_root: None,
         }
     }
 
@@ -594,6 +607,11 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         // 以降はホストのファイルシステムに触れる。取り消せない呼び出しで要求処理を止めないよう作業スレッドへ
         // 隔離し、期限を過ぎたら結果を待たない（残った検証は副作用を持たず、結果は捨てられる。REPAIR-5）。
         let bundle = PathBuf::from(bundle.as_str());
+        #[cfg(test)]
+        let bundle = match &self.bundle_root {
+            Some(root) => root.join(bundle.strip_prefix("/").unwrap_or(&bundle)),
+            None => bundle,
+        };
         let (kernel, initrd) = (self.guest_kernel.clone(), self.guest_initrd.clone());
         #[cfg(test)]
         let gate = self.validation_gate.take();
@@ -672,8 +690,16 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         }
     }
 
-    /// 協調停止で止めて登録を外す。`signal`・`grace_ms` は使わない（モジュール doc）。
+    /// 協調停止で止めて登録を外す。協調停止と一致しない `signal`・`grace_ms` は副作用の前に断る（モジュール doc）。
     fn stop(&mut self, body: StopBody) -> Result<RuntimeResponse, PluginError> {
+        if body.signal.get() != STOP_SIGNAL_SIGTERM
+            || u128::from(body.grace_ms.get()) != PLUGIN_STOP_GRACE.as_millis()
+        {
+            return Err(PluginError::new(
+                PluginErrorCode::Unimplemented,
+                MSG_STOP_UNSUPPORTED,
+            ));
+        }
         let entry = self.entries.get(body.id.as_str()).ok_or_else(not_found)?;
         if matches!(entry.state, State::LaunchFailed) {
             return Err(PluginError::new(
@@ -1062,12 +1088,9 @@ mod tests {
 
     use super::*;
 
-    // 偽バックエンドを使う試験は `typed`（unix のみ。`RuntimeBundle` が `/` 始まりを要求する）に置く。
     /// launch に渡された構成のうち試験が見るもの（kernel・initrd・実効 cmdline・共有の件数）。
-    #[cfg_attr(not(unix), allow(dead_code))]
     type Launched = (PathBuf, Option<PathBuf>, String, usize);
 
-    #[cfg_attr(not(unix), allow(dead_code))]
     #[derive(Default)]
     struct Calls {
         launched: Vec<Launched>,
@@ -1087,7 +1110,6 @@ mod tests {
         next: u32,
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
     #[derive(Clone, Default)]
     struct Fake(Rc<RefCell<Calls>>);
 
@@ -1243,8 +1265,7 @@ mod tests {
     }
 
     /// 型つき要求の試験（PLUG-1・MAC-1・#4691）。bundle は `/` で始まる絶対パスに限る（`RuntimeBundle`）ため、
-    /// 一時ディレクトリをそのまま渡せる unix だけで回す（Windows の実バックエンドは常に `UNIMPLEMENTED`）。
-    #[cfg(unix)]
+    /// 試験専用の `bundle_root` で一時ディレクトリ配下へ読み替えて全 OS で回す。symlink を使う検証だけ unix に限る。
     mod typed {
         use fandhe_container_plugin::{
             DeleteBody, KillBody, RuntimeAnnotations, RuntimeBundle, RuntimeKillTarget,
@@ -1285,13 +1306,27 @@ mod tests {
             let b = dir.join(name);
             std::fs::create_dir_all(&b).expect("bundle dir");
             std::fs::write(b.join("config.json"), config).expect("config.json");
-            RuntimeBundle::new(b.to_str().expect("utf8")).expect("bundle")
+            rel_bundle(name)
+        }
+
+        /// 要求に載せる bundle（`/name`）。アダプタは `bundle_root`（[`Fixture::dir`]）配下へ読み替える。
+        fn rel_bundle(name: &str) -> RuntimeBundle {
+            RuntimeBundle::new(format!("/{name}")).expect("bundle")
+        }
+
+        /// 偽バックエンドと、bundle を `fx.dir` 配下へ読み替えるアダプタ。
+        fn adapter_with(
+            fx: &Fixture,
+            kernel: impl Into<PathBuf>,
+        ) -> (MacosRuntimeAdapter<Fake>, Fake) {
+            let f = Fake::default();
+            let mut a = MacosRuntimeAdapter::new(f.clone()).with_guest_boot(kernel, &fx.initrd);
+            a.bundle_root = Some(fx.dir.to_path_buf());
+            (a, f)
         }
 
         fn adapter(fx: &Fixture) -> (MacosRuntimeAdapter<Fake>, Fake) {
-            let f = Fake::default();
-            let a = MacosRuntimeAdapter::new(f.clone()).with_guest_boot(&fx.kernel, &fx.initrd);
-            (a, f)
+            adapter_with(fx, &fx.kernel)
         }
 
         fn rid(id: &str) -> RuntimeId {
@@ -1315,7 +1350,7 @@ mod tests {
             RuntimeRequest::Stop(StopBody {
                 id: rid(id),
                 signal: RuntimeSignal::new(15).expect("signal"),
-                grace_ms: StopGraceMillis::new(10_000).expect("grace"),
+                grace_ms: StopGraceMillis::new(5_000).expect("grace"),
             })
         }
 
@@ -1477,6 +1512,40 @@ mod tests {
             );
         }
 
+        /// PLUG-1・REPAIR-3・#4691: 協調停止（SIGTERM・5000 ms）と一致しない stop は、停止を呼ばず登録を残して
+        /// `UNIMPLEMENTED` の固定文言で断る。一致する指定は従来どおり止める。
+        #[test]
+        fn plug1_repair3_4691_stop_rejects_unsupported_signal_and_grace() {
+            let fx = fixture("stop-spec");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            ok(&mut a, start("a"));
+            let stop_with = |signal: u8, grace: u64| {
+                RuntimeRequest::Stop(StopBody {
+                    id: rid("a"),
+                    signal: RuntimeSignal::new(signal).expect("signal"),
+                    grace_ms: StopGraceMillis::new(grace).expect("grace"),
+                })
+            };
+            for (signal, grace) in [(9, 5_000), (2, 5_000), (15, 0), (15, 4_999), (15, 10_000)] {
+                assert_eq!(
+                    err_of(a.handle(stop_with(signal, grace))),
+                    (
+                        PluginErrorCode::Unimplemented,
+                        "only SIGTERM with a 5000 ms grace period is supported".to_string()
+                    ),
+                    "signal={signal} grace={grace}"
+                );
+            }
+            assert!(f.0.borrow().graceful.is_empty());
+            assert!(f.0.borrow().stopped.is_empty());
+            assert_eq!(
+                a.handle(stop_with(15, 5_000)).expect("stop"),
+                st("a", RuntimeState::Stopped, 1)
+            );
+            assert_eq!(f.0.borrow().graceful, vec![1]);
+        }
+
         /// TASK-115.5・REPAIR-4: ping は pong を返し、launch / stop を呼ばず、計測イベントも出さず、
         /// VM 実行中・起動失敗登録ありでも応答する。
         #[test]
@@ -1617,22 +1686,30 @@ mod tests {
                 a.handle(create("c", b, None))
             };
 
-            let missing = fx.dir.join("missing");
-            std::fs::create_dir_all(&missing).expect("dir");
-            let missing = RuntimeBundle::new(missing.to_str().expect("utf8")).expect("b");
-            assert_eq!(err_of(try_create(&mut a, &missing)), unreadable);
+            std::fs::create_dir_all(fx.dir.join("missing")).expect("dir");
+            assert_eq!(
+                err_of(try_create(&mut a, &rel_bundle("missing"))),
+                unreadable
+            );
 
-            let linked = fx.dir.join("linked");
-            std::fs::create_dir_all(&linked).expect("dir");
-            let target = fx.dir.join("bundle").join("config.json");
-            std::os::unix::fs::symlink(&target, linked.join("config.json")).expect("symlink");
-            let linked = RuntimeBundle::new(linked.to_str().expect("utf8")).expect("b");
-            assert_eq!(err_of(try_create(&mut a, &linked)), unreadable);
+            // symlink の作成は Windows で特権が要るため unix だけで確かめる。
+            #[cfg(unix)]
+            {
+                let linked = fx.dir.join("linked");
+                std::fs::create_dir_all(&linked).expect("dir");
+                let target = fx.dir.join("bundle").join("config.json");
+                std::os::unix::fs::symlink(&target, linked.join("config.json")).expect("symlink");
+                assert_eq!(
+                    err_of(try_create(&mut a, &rel_bundle("linked"))),
+                    unreadable
+                );
+            }
 
-            let dir_cfg = fx.dir.join("dircfg");
-            std::fs::create_dir_all(dir_cfg.join("config.json")).expect("dir");
-            let dir_cfg = RuntimeBundle::new(dir_cfg.to_str().expect("utf8")).expect("b");
-            assert_eq!(err_of(try_create(&mut a, &dir_cfg)), unreadable);
+            std::fs::create_dir_all(fx.dir.join("dircfg").join("config.json")).expect("dir");
+            assert_eq!(
+                err_of(try_create(&mut a, &rel_bundle("dircfg"))),
+                unreadable
+            );
 
             let big = bundle_with(&fx.dir, "big", "{}");
             let big_file = std::fs::OpenOptions::new()
@@ -1853,9 +1930,7 @@ mod tests {
         #[test]
         fn task115_3_mac1_missing_guest_kernel_does_not_leak_path() {
             let fx = fixture("no-kernel");
-            let f = Fake::default();
-            let mut a = MacosRuntimeAdapter::new(f)
-                .with_guest_boot(fx.dir.join("SECRETPATH-Image"), &fx.initrd);
+            let (mut a, _f) = adapter_with(&fx, fx.dir.join("SECRETPATH-Image"));
             assert_eq!(
                 err_of(a.handle(create("a", &fx.bundle, None))),
                 (
@@ -1976,6 +2051,7 @@ mod tests {
             let fx = fixture("unsupported");
             let mut a = MacosRuntimeAdapter::new(PlatformBackend::default())
                 .with_guest_boot(&fx.kernel, &fx.initrd);
+            a.bundle_root = Some(fx.dir.to_path_buf());
             a.handle(create("a", &fx.bundle, None)).expect("create");
             assert_eq!(
                 err_of(a.handle(start("a"))),

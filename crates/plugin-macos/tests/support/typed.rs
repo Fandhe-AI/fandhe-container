@@ -1,7 +1,7 @@
 //! plugin-macos の結合試験が共有する型つき要求の組み立て（#4691・PLUG-1）。
 //!
-//! `frame_loop.rs`・`e2e.rs` が `#[path]` で取り込む。bundle は `dir/<name>/config.json` を書いて作る。
-#![allow(dead_code)]
+//! `frame_loop.rs`・`e2e.rs`・`peer_auth.rs` が `#[path]` で取り込む（peer_auth・frame_loop は一部だけ使うため、
+//! 使わない項目にだけ理由つきで `dead_code` を許す）。bundle は `dir/<name>/config.json` を書いて作る。
 
 use std::path::Path;
 
@@ -13,6 +13,7 @@ use fandhe_container_plugin::{
 };
 
 /// ゲスト側が用意する種類だけを持つ普通の `config.json`。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub const PLAIN: &str = r#"{"ociVersion":"1.2.0","process":{"args":["sh"]},
     "mounts":[{"destination":"/proc","type":"proc","source":"proc"},
               {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid"]}]}"#;
@@ -22,6 +23,7 @@ pub fn rid(id: &str) -> RuntimeId {
 }
 
 /// `dir/name/config.json` に `config` を書いた bundle。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub fn bundle(dir: &Path, name: &str, config: &str) -> RuntimeBundle {
     let b = dir.join(name);
     std::fs::create_dir_all(&b).expect("bundle dir");
@@ -29,6 +31,7 @@ pub fn bundle(dir: &Path, name: &str, config: &str) -> RuntimeBundle {
     RuntimeBundle::new(b.to_str().expect("utf8")).expect("bundle")
 }
 
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub fn create(id: &str, bundle: &RuntimeBundle, instance: Option<u64>) -> RuntimeRequest {
     RuntimeRequest::Create(CreateBody {
         id: rid(id),
@@ -38,15 +41,17 @@ pub fn create(id: &str, bundle: &RuntimeBundle, instance: Option<u64>) -> Runtim
     })
 }
 
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub fn start(id: &str) -> RuntimeRequest {
     RuntimeRequest::Start(IdBody { id: rid(id) })
 }
 
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub fn stop(id: &str) -> RuntimeRequest {
     RuntimeRequest::Stop(StopBody {
         id: rid(id),
         signal: RuntimeSignal::new(15).expect("signal"),
-        grace_ms: StopGraceMillis::new(10_000).expect("grace"),
+        grace_ms: StopGraceMillis::new(5_000).expect("grace"),
     })
 }
 
@@ -67,6 +72,7 @@ pub fn unimplemented_ops(id: &str) -> [RuntimeRequest; 3] {
 }
 
 /// pid・終了コードなしの状態応答。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub fn status(id: &str, state: RuntimeState, instance: u64) -> RuntimeResponse {
     RuntimeResponse::Status(StatusBody {
         id: rid(id),
@@ -86,6 +92,7 @@ pub fn request(id: u64, body: RuntimeRequest) -> Frame {
 }
 
 /// 成功応答の本体を取り出す（`MessageId` の一致も確かめる）。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub fn expect_ok(msg: ControlMessage<RuntimeResponse>, want_id: u64) -> RuntimeResponse {
     match msg {
         ControlMessage::Response { id, body } => {

@@ -17,7 +17,8 @@
 //! `UNIMPLEMENTED` で拒否する。`cfg` を付けず 3 OS でビルドし、syscall・ファイルシステムへのアクセスをしない（CLI-1）。
 //!
 //! 未完（#4718）: 本番の launcher では、start を通った暗黙の項目を launch の Landlock の規則生成（`landlock::rules`）が
-//! まだ拒否する（`/dev`・`/dev/pts`・`/dev/shm` は `ImplicitMountConflict`。`InvalidArgument` で、監査には載らない）。
+//! まだ拒否する（`/dev`・`/dev/pts`・`/dev/shm` は `ImplicitMountConflict`。`InvalidArgument` で、launcher が宛先つきで
+//! 監査 sink に残す）。
 //! 受理が本番で起動まで通るのは、規則生成が本モジュールの受理を読み飛ばすようになってから（#4718）。
 //!
 //! # 許可表（供給側の値は `dev_mounts.rs`・`tmpfs.rs`・`sys.rs` の `DevptsCreate`・`exec::mount_proc`）

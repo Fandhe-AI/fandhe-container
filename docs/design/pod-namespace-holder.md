@@ -83,7 +83,7 @@
 
 ## pid・uts・/dev/shm の共有と TARGET（#2903）
 
-保持役（user → ipc → net）の上で、残り 4 項目をどう受けるかの設計。コードは変えない。ビヘイビア: CRI-2・CORE-3・SEC-5・SEC-1。Agent が決められない点は末尾の O1〜O6（人間担当 #4607）。
+保持役（user → ipc → net）の上で、残り 4 項目をどう受けるかの設計。コードは変えない。ビヘイビア: CRI-2・CORE-3・SEC-5・SEC-1。Agent が決められなかった点 O1〜O6 は #4607 でオーナーが 2026-11-13 に決めた（下の「オーナー判断（#4607）」）。
 
 ### uts の共有（受ける）
 
@@ -95,9 +95,9 @@
 - 攻撃面: コンテナは既定で `CAP_SYS_ADMIN` を持たず、seccomp が `setns`・`unshare` を禁じる。共有で増える面は無い
 - 実装単位: U1〜U5（下の表）
 
-### pid の共有（方式を設計。受けるかは O1・オーナー判断待ち）
+### pid の共有（受ける。O1）
 
-現状は pid が `POD`／`CONTAINER` のどちらでもコンテナごとの新しい pid namespace で、`NODE` は `UNIMPLEMENTED`。core は pid の path を `Unimplemented` にしている。理由は、init が PID 1 である証跡（`check_establish_preconditions`・`Pid1Target`・`reapply` の pid ns 照合）と、「init の終了で pid ns ごと回収される」という前提が共有と両立しないため。
+共有の実装（#4816・#4817）より前は、pid が `POD`／`CONTAINER` のどちらでもコンテナごとの新しい pid namespace で、`NODE` は `UNIMPLEMENTED`。core は pid の path を `Unimplemented` にしている。理由は、init が PID 1 である証跡（`check_establish_preconditions`・`Pid1Target`・`reapply` の pid ns 照合）と、「init の終了で pid ns ごと回収される」という前提が共有と両立しないため。
 
 - pod の PID 1: 保持役が段 2 で `unshare(CLONE_NEWPID)` の後に 1 回だけ fork した子 pod-init。単一スレッド・capability なし・non-dumpable で孤児の回収だけを行い、root は空の tmpfs へ `pivot_root` する（mount ns は保持役が pod の userns で作る。`/dev/shm` の案 A と共用）。pod-init が死ぬとその pid ns では fork できなくなる想定のため、保持役は pod-init を監視して死んだら終了し、plugin-cri は `SANDBOX_NOTREADY` にする（fail-closed）。カーネルの挙動は Linux v6.12（tag の commit `06090c9b622a7e1f797e775db4c035e0d779b76e`）の原文で確かめた（#4815）。
   - `unshare` 後の最初の fork が init になる: `kernel/pid.c` の `alloc_pid`（228〜241 行。新しい ns の最初の割り当ては `pid_min = 1`）と、`kernel/fork.c` の `copy_process`（2558〜2560 行。PID 1 が `child_reaper` になり `SIGNAL_UNKILLABLE`）
@@ -116,7 +116,7 @@
 - `Pid1Target`（exec・healthcheck）: pid を共有するコンテナでは `NSpid` の末尾が 1 でない対象を受ける。ただし launch pidfd の経路（#1461）で、記録した pod の pid ns の素性と一致するときだけ。記録 pid から開く縮退経路は拒否し、監査の語彙を足す（SEC-4）。#4813 で実装した（素性は `LaunchIsolationRecord::pod_pid_ns` に残し、語彙は `exec_target_joined_pid_namespace_mismatch`・`exec_target_joined_pid_namespace_requires_launch_pidfd`）
 - 停止と終了: init が終了しても子孫は pod-init へ付け替わって残るため、init の終了時と停止時にコンテナの cgroup へ `cgroup.kill` を書く（O4）。#4811 で実装した（supervisor の `pid_share`。監視ループは init の終了を観測した後・終了を記録する前、停止は起動ハンドルの回収の後に、core の `cgroups::kill_all_in_recorded` で止めて空になるのを 5 秒まで待ち、結果を `pid_shared_kill_all` の行に出す）。containerd の shim と同じ挙動であることを v2.1.0 の原文で確かめた: `cmd/containerd-shim-runc-v2/runc/util.go` の `ShouldKillAllOnExit`（31〜47 行。pid の namespace が path なしで宣言されていなければ真）と、`cmd/containerd-shim-runc-v2/task/service.go` の `handleInitExit`（696〜713 行。真なら `p.KillAll` の後に init の終了を公開する）
 - containerd との差: PID 1 はコンテナではない（rootfs・seccomp・cgroup の一式を持たない。CORE-7〜9）。兄弟コンテナの `/proc/<pid>/root`・`environ`・`fd` は Landlock の ptrace の境界で開けない（k8s では見える）。同じ uid の signal は届く。pod-init の `/proc/1/root` は空の root
-- 既定値: CRI の enum の 0 は `POD`。sandbox の pid が `POD`（未指定を含む）のときだけ保持役が pid ns を作る。食い違いは O3
+- 既定値: CRI の enum の 0 は `POD`。sandbox の pid が `POD`（未指定を含む）のときだけ保持役が pid ns を作る。食い違い（sandbox が `CONTAINER`・コンテナが `POD`〔未指定を含む〕）は O3 の決定どおりコンテナごとの新しい ns にする。containerd はコンテナの pid が `CONTAINER` でなければ sandbox の pid ns へ入れるため、containerd との差になる
   - 2026-11-19 にオーナーが確定した。CRI の proto（`crates/cri/proto/api.proto`）が既定を `POD` と明記し、containerd v2.1.0 もコンテナの pid が `CONTAINER` でなければ（未指定を含む）sandbox の pid ns へ入れる（`internal/cri/opts/spec_opts.go` 330 行）。kubelet は `shareProcessNamespace` が既定（false）のとき pid に `CONTAINER` を明示する（kubernetes v1.34.0 `pkg/kubelet/kuberuntime/util/util.go` の `PidNamespaceForPod`）ので、Kubernetes 経由で共有になるのは `shareProcessNamespace: true` の pod だけ。crictl などで設定を手書きして pid を省くと共有になる
 - plugin-cri の停止: 保持役は plugin-cri の停止（SIGKILL・SIGTERM・更新）で stdin の EOF を受けて pod-init を止めるため、pid を共有する pod は、pod-init の終了でカーネルが ns の残りを SIGKILL するため（`zap_pid_ns_processes`）、中のプロセスがすべて即座に止まる（preStop・猶予期間は効かない）。共有しない pod は plugin-cri が止まっている間も動き続け、plugin-cri の再起動後に sandbox が `SANDBOX_NOTREADY` になると、kubelet が猶予つきで止める（restartPolicy が Never でなければ作り直す。kubernetes v1.34.0 `pkg/kubelet/kuberuntime/kuberuntime_manager.go` の `computePodActions`〔1001〜1025 行〕は ready な sandbox が無いと `KillPod` と `CreateSandbox` を立て、Never では作り直さない）。containerd は pause コンテナが containerd と別に生きるため、containerd の再起動では pod が止まらない。この差は [cri-record-readoption.md](cri-record-readoption.md) の要確認事項 1 を (b) で確定したときに受け入れた（2026-11-19 のオーナー判断）
 - cri の bundle（#4817 で実装）: 記録の保持役の素性に pid ns があり、コンテナの pid が `POD`（未指定を含む）なら、config の pid に保持役の pid から作った `/proc/<holder>/ns/pid_for_children` を path として出す（user＋ipc の組に足す形）。この path が supervisor の kill-all（#4811）の対象の判定になる
@@ -127,7 +127,7 @@
 
 ### `NamespaceMode::TARGET`
 
-- pid の `TARGET`（方式を設計。受けるかは O5。core・supervisor は T1〔#4819〕で実装済みで、下の「実装（T1・#4819）」）: 対象コンテナの init の pid ns へ入る。保持役の「回収しないことで pid を固定する」保証は対象に及ばないため、core が状態ストアから `target_id` を解決し、supervisor の launch pidfd（#2626 の制御チャネル kind 6・`SCM_RIGHTS`）で対象を固定して未終了を確かめ、ns の fd を固定する。CRI の文字列からパスを作らない。証跡は「joined pid ns の init」を流用する。cri は同じ pod であること・対象の pid が `CONTAINER` であること・対象が存在することを検証する（T2・#4820 で実装済み。上の「`NamespaceMode::TARGET`」の判定は [cri-config-acceptance.md](cri-config-acceptance.md)）。対象の init が終了すると pid ns ごと止まる（k8s と同じ）
+- pid の `TARGET`（O5 で受ける。launch pidfd の経路だけで、縮退した経路は拒否する。core・supervisor は T1〔#4819〕で実装済みで、下の「実装（T1・#4819）」）: 対象コンテナの init の pid ns へ入る。保持役の「回収しないことで pid を固定する」保証は対象に及ばないため、core が状態ストアから `target_id` を解決し、supervisor の launch pidfd（#2626 の制御チャネル kind 6・`SCM_RIGHTS`）で対象を固定して未終了を確かめ、ns の fd を固定する。CRI の文字列からパスを作らない。証跡は「joined pid ns の init」を流用する。cri は同じ pod であること・対象の pid が `CONTAINER` であること・対象が存在することを検証する（T2・#4820 で実装済み。上の「`NamespaceMode::TARGET`」の判定は [cri-config-acceptance.md](cri-config-acceptance.md)）。対象の init が終了すると pid ns ごと止まる（k8s と同じ）
 - ipc・network・userns の `TARGET` は `UNIMPLEMENTED` のまま: kubelet が送らない（proto の注記は pid だけ `TARGET` を送る）、userns は proto 上 `POD` と `NODE` だけ、network と ipc は core が単独の join を受けない
 
 #### 実装（T1・#4819）: core・supervisor の受け口
@@ -177,12 +177,12 @@
 - 段 G（pid-target。#4820）: `crates/plugin-cri/tests/cri_exec_real.rs` の本番の実機前提試験で通す（[real-machine-tests.md](../verification/real-machine-tests.md)）。
 - 残り: 対象の Running を Create で要求しない（containerd v2.1.0 と差。Start で拒否する）。対象の再起動には追従しない。ipc・network・userns の `TARGET` は `UNIMPLEMENTED` のまま。
 
-### `/dev/shm` の共有（方式の比較。採否は O6）
+### `/dev/shm` の共有（案 A を採る。O6）
 
-- 案 A（推奨候補）: 保持役が pod の userns で mount ns を作り tmpfs（64 MiB・`nosuid,nodev,noexec,mode=1777`）を載せる。コンテナの init は `pivot_root` の前に保持役の mnt ns の fd へ `setns` して `open_tree(OPEN_TREE_CLONE)` で複製を取り、自分の mnt ns に戻って `move_mount` で rootfs の `/dev/shm` に載せる。カーネルの条件は Linux v6.12 の原文で確かめ、非特権の user + mount namespace の PoC も通った（#4806。下の脚注「案 A の一次情報と PoC」）
+- 案 A（採用。O6）: 保持役が pod の userns で mount ns を作り tmpfs（64 MiB・`nosuid,nodev,noexec,mode=1777`）を載せる。コンテナの init は `pivot_root` の前に保持役の mnt ns の fd へ `setns` して `open_tree(OPEN_TREE_CLONE)` で複製を取り、自分の mnt ns に戻って `move_mount` で rootfs の `/dev/shm` に載せる。カーネルの条件は Linux v6.12 の原文で確かめ、非特権の user + mount namespace の PoC も通った（#4806。下の脚注「案 A の一次情報と PoC」）
 - 案 B: plugin-cri の状態ルート下の pod ごとのディレクトリを bind する。簡単だがサイズ上限が無く、利用者のセッションの tmpfs を埋める DoS になる
 - 案 C: 共有しない（現状）。SysV IPC と mqueue は共有される
-- 実装: 案 A を S1〜S3（#4821・#4822・#4823）で実装した。S3 の受け渡しは下の「実装: S3（#4823）」の節。`#4607` の O6（方式と既定サイズ）の正式な判断の記録は、本書では扱わない（#4607 で扱う）。共有の条件と差は cri-config-acceptance.md の「pod の ipc 共有の受け入れ方式」
+- 実装: 案 A を S1〜S3（#4821・#4822・#4823）で実装した。S3 の受け渡しは下の「実装: S3（#4823）」の節。O6（案 A・既定 64 MiB）は #4607 で 2026-11-13 に決まった。条件だった S0（#4806）の一次情報と PoC は通った。共有の条件と差は cri-config-acceptance.md の「pod の ipc 共有の受け入れ方式」
 
 #### 脚注: 案 A の一次情報と PoC（S0・#4806）
 
@@ -278,23 +278,31 @@ PoC: `crates/core/src/oci_runtime/namespace_join.rs` の実機前提試験 `cri2
 - kubelet の実機（emptyDir のホスト側 0750 への到達性）は未確認のまま。SELinux 有効ノードは非対応（#4895）
 - 実機の確認は PR の `production_binary_exec_real`（段 M・termination-log。成功行は試験ソースから導出して照合）で取る。手元に Linux が無いため、本書の時点では未実行（Windows のスロットの実測も PR 本文で行う）
 
-### オーナー確認事項（#4607）
+### オーナー判断（#4607）
 
-| 記号 | 確認事項 | 推奨 |
-| ---- | -------- | ---- |
-| O1 | pid の共有を受けるか（可視性・同じ uid の signal） | 受ける。Landlock による遮断は差として明記 |
-| O2 | pod の PID 1 の実体 | 保持役の子 pod-init（pause コンテナは #2838 で却下済み） |
-| O3 | pid の既定値と食い違い（sandbox が `CONTAINER`・コンテナが `POD`） | コンテナごとの新しい ns にし差として明記。代案は `UNIMPLEMENTED` |
-| O4 | init 終了時の kill-all を既定にするか | 既定にする |
-| O5 | pid の `TARGET` を受けるか。対象の固定手段 | launch pidfd の経路だけ。縮退経路は拒否 |
-| O6 | `/dev/shm` の方式（A / B / C）と既定サイズ | A（PoC が通れば）、64 MiB |
+2026-11-13 にオーナーが判断シートの推奨一式どおり承認した（決定の記録は #4607 のコメント。#4607 は closed）。
+
+| 記号 | 決定 |
+| ---- | ---- |
+| O1 | pid の共有（`shareProcessNamespace`）を受ける。兄弟コンテナの `/proc/<pid>/root`・`environ`・`fd` が Landlock の ptrace の境界で開けない（k8s では見える）ことを containerd との差として明記する |
+| O2 | pod の PID 1 は保持役の子 pod-init（空の root・capability なし・non-dumpable）。pause コンテナは #2838 で却下済み |
+| O3 | 既定値の食い違い（sandbox は `CONTAINER`、コンテナは `POD`〔未指定〕）は、従来どおりコンテナごとの新しい ns にし、containerd との差として明記する |
+| O4 | init が終わったときの kill-all（`cgroup.kill`）を既定にする（containerd と同じ） |
+| O5 | pid の `TARGET` は launch の pidfd の経路だけで受ける。縮退した経路は拒否する |
+| O6 | `/dev/shm` は案 A（保持役の tmpfs を `open_tree` で複製する）。S0 の一次情報と PoC が通ったときに限る。既定の大きさは 64 MiB |
+
+決定の時点で未検証だった 3 点は、その後の issue で確かめた。
+
+- カーネルの挙動（`unshare` 後の最初の fork が init になる・init の死後はその ns で fork が失敗する）: P5（#4815）で Linux v6.12 の原文を確かめた（上の「pid の共有」）
+- containerd v2.1.0 の kill-all の箇所: P4（#4811）で原文を確かめた（上の「停止と終了」）
+- 案 A のカーネルの条件と PoC: S0（#4806）で通った（上の脚注「案 A の一次情報と PoC」）。通らなければ O6 を確定せずオーナーへ戻す条件だった
 
 ### セキュリティ上の要点
 
 - パスは自 sandbox の保持役の pid からだけ作る。`TARGET` は状態ストアと launch pidfd で固定する
 - ns は 1 回だけ開いて fd に固定し、素性を READY と launch の記録で照合する（TOCTOU）
 - pod-init は空の root・capability なし・non-dumpable。兄弟と pod-init の `/proc/<pid>/root` を開けないことを実機試験で必須にする
-- pid 共有は「init の終了で pid ns ごと回収される」前提を崩すため、縮退経路の拒否と kill-all を必須にする。判断が出るまでは `UNIMPLEMENTED` で fail-closed（REPAIR-3）
+- pid 共有は「init の終了で pid ns ごと回収される」前提を崩すため、縮退経路の拒否（#4813）と kill-all（#4811）を必須にする。#4607 の判断の前は `UNIMPLEMENTED` で fail-closed にしていた（REPAIR-3）
 - hostname は cri と保持役の両方で上限つきに検査し、エラー文言は固定文言にする（REPAIR-4）
 
 ## PortForward との関係（#3766）
@@ -380,7 +388,7 @@ plugin-cri の `ProductionPodHolder`（`crates/plugin-cri/src/pod_holder.rs`）�
 
 あわせて readopt の不具合を直した（H4 の残り）: 保持役の注入下では起動の前に `pending=1`（`network_pending=0`）を書くため、クラッシュ後の再採用が `network_owned=true` に倒すと、pod network provider を差さない本番で Stop・Remove が回収待ちから抜けられなくなる。`network_owned` は `network_pending` だけから導く（`pending_unresolved` には従来どおり数える）。R11（#2940）は #2877 に依存しており循環するため、ここで直した。
 
-未実装（REPAIR-3）: 保持役の pid から `PodNamespacePaths` を作って bundle へ渡す配線（H5・#2876）は配線済みで、POD のコンテナは user・ipc に join する。保持役の netns の bundle への受け渡しも H8（#2878）で実装済み。素性（pid・starttime・ns の dev:ino）の記録と再採用時の終了済みの確認は R11（#2940）で実装済み（再採用した pid からパスやシグナルは作らない。再起動後の保持役の再採用は未採用）。`/dev/shm` の共有は S3（#4823）で実装済み（下の「実装: S3（#4823）の受け渡し」）。未実装は、pod ネットワークの本番 provider（H10・#2879）と uts の共有（U1〜U5。#4608〜#4612）。
+未実装（REPAIR-3）: 保持役の pid から `PodNamespacePaths` を作って bundle へ渡す配線（H5・#2876）は配線済みで、POD のコンテナは user・ipc に join する。保持役の netns の bundle への受け渡しも H8（#2878）で実装済み。素性（pid・starttime・ns の dev:ino）の記録と再採用時の終了済みの確認は R11（#2940）で実装済み（再採用した pid からパスやシグナルは作らない。再起動後の保持役の再採用は未採用）。pid の共有（P1〜P8・M1。下の「共有拡張の単位（#2903）」の表）と `/dev/shm` の共有（S0〜S3。S3 は #4823、下の「実装: S3（#4823）の受け渡し」）は、#4607 の判断（2026-11-13）の後に起票して実装済み。未実装は、pod ネットワークの本番 provider（H10・#2879）と uts の共有（U1〜U5。#4608〜#4612）。
 
 ## 実装単位
 
@@ -404,7 +412,7 @@ rootful の netns は #2241 のオーナー判断に紐づけ、新規起票し�
 
 ### 共有拡張の単位（#2903）
 
-uts は #4334 の配下に起票済み。pid の `TARGET` は T1（#4819）と T2（#4820）として起票済みで、両方実装済み。pid の共有（P 系）・`/dev/shm` はオーナー判断（#4607）で形が変わりうるため未起票のままで、判断後に #4334 の配下へ起票する。
+uts は #4334 の配下に起票済み。pid の `TARGET` は T1（#4819）と T2（#4820）として起票済みで、両方実装済み。pid の共有（P 系・M1）と `/dev/shm`（S 系）は、#4607 の判断（2026-11-13）の後に #4334 の配下（`phase:7`）へ起票し、すべて実装済み（closed）。
 
 | 記号 | issue | 内容 | 担当 | 依存 |
 | ---- | ----- | ---- | ---- | ---- |
@@ -415,6 +423,17 @@ uts は #4334 の配下に起票済み。pid の `TARGET` は T1（#4819）と T
 | U5 | #4612 | cri: uts の path と hostname の抑止・実機試験の段 | oci-cri-builder | U3・U4 |
 | T1 | #4819 | core・supervisor: pid の `TARGET` の解決と固定（実装済み。上の「実装（T1・#4819）」） | runtime-builder | なし |
 | T2 | #4820 | cri・plugin-cri: `target_id` の検証と `--pid-target` の書き出し（実装済み。上の「実装（T2・#4820）」） | oci-cri-builder | T1 |
-| 判断 | #4607 | pid・`TARGET`・`/dev/shm` の受け入れ判断（O1〜O6。人間担当、#816 の配下） | 人間 | なし |
-
-判断後に起票する単位（未起票）: P1 core: join の pid の検査／P2 core: joined pid ns の init の証跡／P3 core: `Pid1Target`・reapply／P4 supervisor: init 終了時の `cgroup.kill`／M1 core＋supervisor: 保持役の mount ns と空の root／P5 core＋supervisor: pod-init と pid ns／P6 plugin-cri: pid の素性の照合と NOTREADY／P7 cri: bundle の pid の path と既定値／P8 ci: 実機試験／S0: 案 A の一次情報と PoC／S1: 保持役の shm の tmpfs／S2 core: `setns` の往復による clone と載せる処理／S3 cri: 受け渡し（#4823 で実装済み）。
+| P1 | #4809 | core: join の pid の検査（closed） | runtime-builder | なし |
+| P2 | #4812 | core: joined pid ns の init の証跡（closed） | runtime-builder | P1 |
+| P3 | #4813 | core: `Pid1Target`・reapply（closed） | runtime-builder | P2 |
+| P4 | #4811 | supervisor: init 終了時の `cgroup.kill`（closed） | runtime-builder | なし |
+| M1 | #4808 | core＋supervisor: 保持役の mount ns と空の root（closed） | runtime-builder | なし |
+| P5 | #4815 | core＋supervisor: pod-init と pid ns（closed） | runtime-builder | M1 |
+| P6 | #4816 | plugin-cri: pid の素性の照合と NOTREADY（closed） | oci-cri-builder | P5 |
+| P7 | #4817 | cri: bundle の pid の path と既定値（closed） | oci-cri-builder | P1・P2・P3・P4・P6 |
+| P8 | #4818 | ci: 実機試験（closed） | infra-builder | P7 |
+| S0 | #4806 | 案 A の一次情報と PoC（closed） | runtime-builder | なし |
+| S1 | #4821 | 保持役の shm の tmpfs（closed） | runtime-builder | S0・M1 |
+| S2 | #4822 | core: `setns` の往復による clone と載せる処理（closed） | runtime-builder | S0 |
+| S3 | #4823 | cri: 受け渡し（closed） | oci-cri-builder | S0・S1・S2 |
+| 判断 | #4607 | pid・`TARGET`・`/dev/shm` の受け入れ判断（O1〜O6。人間担当、#816 の配下。2026-11-13 に判断済み・closed） | 人間 | なし |

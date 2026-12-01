@@ -18,7 +18,7 @@ macOS 利用者が fandhe-container を使う前に整えておく前提条件�
 | ゲストカーネル・initrd のビルドスクリプト | 実装済み（macOS ホストでのビルド・リンクと VM での起動は未確認） | `make guest-kernel-build`・`make guest-initrd-build` |
 | `fandhe-container setup` の手順表示 | 実装済み | 表示のみ。検出も適用もしない |
 | CLI から plugin を起動する経路と RPC | 未実装（設計案 #1869 の承認と実装 issue の起票は #2232） | 現状、日常操作コマンドは `FAILED_PRECONDITION`（5）などで fail-closed に止まる |
-| macOS の plugin の信頼性検証（PLUG-11） | core・CLI とも実装済み（#1865・#1867。所有者・モード・祖先・symlink 実体・拡張 ACL） | 拒否は `PERMISSION_DENIED`（6）・`platform backend plugin failed trust verification`、候補なしは `FAILED_PRECONDITION`（5）・`platform backend plugin is not installed`。許可済みハッシュ一覧は未配線（設計は #1868、承認の追跡は #2231）のため、現状は全件拒否される |
+| macOS の plugin の信頼性検証（PLUG-11） | core・CLI とも実装済み（#1865・#1867。所有者・モード・祖先・symlink 実体・拡張 ACL） | 拒否は `PERMISSION_DENIED`（6）・`platform backend plugin failed trust verification`、候補なしは `FAILED_PRECONDITION`（5）・`platform backend plugin is not installed`。許可済みハッシュ一覧は読み込み済み（#4697）で、一覧が無ければ `plugin hash allowlist is missing`（5）。検証を通っても往復が未配線のため `platform backend plugin cannot keep containers across commands`（5）で止まる（#4705） |
 | `setup` のステップの自動検出・適用 | 未実装（TASK-125） | |
 
 判断待ち:

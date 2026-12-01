@@ -1,6 +1,6 @@
 # バックエンド plugin の検証後の起動と RPC の配線の設計案
 
-非 Linux（macOS）の CLI は plugin の発見・レジストリ・信頼性検証・許可済みハッシュ照合までで止まり、全段階を通っても `BackendFailure::NotInvokable` を返す。本書は、検証済みの plugin を起動し、`ContainerRuntime` の呼び出しを長さ接頭辞フレームの RPC として転送する「配線」の設計案をまとめる。
+執筆時、非 Linux（macOS）の CLI は plugin の発見・レジストリ・信頼性検証・許可済みハッシュ照合までで止まり、全段階を通っても `BackendFailure::NotInvokable` を返していた（#4705 で macOS は core の入口 `open_backend_runtime` を通り、開けても往復せず `DetachedLifecycleUnsupported` で止まる形に変わった。往復と peer 監査の中継の配線は W7・#4691 の後）。本書は、検証済みの plugin を起動し、`ContainerRuntime` の呼び出しを長さ接頭辞フレームの RPC として転送する「配線」の設計案をまとめる。
 
 > **位置づけ**: TASK-115・TASK-79 追補（#1869）の設計案。**オーナーの承認は未取得（承認待ち）**。本書の推奨は確定ではない。決定表（5 章）の状態はすべて「承認待ち」とし、承認後に 8 章の実装 issue を起票する。コードは変更しない。
 

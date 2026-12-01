@@ -57,6 +57,10 @@
 
 #![cfg(unix)]
 
+// 計測ログ（op ログ）の出力先を fd 相対で安全に開く macOS のラッパー（SEC-1・REPAIR-4・#4996）。
+#[cfg(target_os = "macos")]
+pub(crate) mod op_log_macos;
+
 /// 転送対象のシグナル番号（SIGHUP・SIGINT・SIGTERM。Linux・macOS 共通）。`signals` と `sa_mask` の共通の源。
 pub(crate) const FORWARDED_SIGNALS: [i32; 3] = [1, 2, 15];
 

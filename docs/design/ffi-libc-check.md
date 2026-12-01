@@ -19,7 +19,7 @@
 
 `sys`（`src/sys.rs` または `src/sys/` 配下）の中の `#[cfg(test)]` のモジュールに置く（宣言が非公開のため）。
 対象の宣言と同じ cfg（`target_os`・`target_arch`・`target_env`）の下に置き、ターゲットごとに違う値はその cfg の下で対応する `libc` の値と照合する。期待値に他ターゲットの値やリテラルを使わない。
-crates/cli では `imp` の子 `libc_abi`（`imp` の非公開宣言用）と、`tests` の子 `libc_abi_fixtures`（試験側の非公開定数用）。
+crates/cli では `imp` の子 `libc_abi`（`imp` の非公開宣言用）と、`tests` の子 `libc_abi_fixtures`（試験側の非公開定数用）。macOS の op ログの open（`sys/op_log_macos.rs`。#4996）は同ファイルの `libc_abi`。Windows の op ログの宣言（`sys/windows.rs`。#4996）は `libc` に対応物が無く（`libc` の Windows ターゲットは Win32 API を宣言しない）、cli の `libc` の dev-dependency も unix 限定のため、構造体の大きさと位置を同ファイルの試験で具体値に固定する。
 
 ## 照合の 3 種と標準形
 

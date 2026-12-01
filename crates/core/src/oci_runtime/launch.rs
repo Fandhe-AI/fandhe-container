@@ -1456,6 +1456,16 @@ pub trait ProcessLauncher: Send + Sync {
         None
     }
 
+    /// 暗黙の供給済みマウント（`/proc`・`/dev`・`/dev/pts`・`/dev/shm`）のその起動での供給（OCI-4・SEC-1・#4717）。start が
+    /// fork より前に `mounts[]` の該当項目を許可表で照合し、収まるものを読み飛ばす（何も載せない）。本番の launch の
+    /// Landlock の規則生成は #4718 まで暗黙の項目を拒否する（`implicit_mounts` の「未完」）。
+    ///
+    /// 既定は `None`（何も受けず、該当項目は bind の検証が `UNIMPLEMENTED` で拒否する。fail-closed）。ラッパー実装は
+    /// 必ず内側へ転送すること（転送しないと runc 既定の config が拒否される。拒否側へ倒れるので安全だが、起動できない）。
+    fn implicit_mount_supply(&self) -> Option<super::ImplicitSupply> {
+        None
+    }
+
     /// 起動オプションの pid namespace の TARGET(固定済みの対象の pid ns と launch pidfd。CRI-2・CORE-3・SEC-1・SEC-5・#4819)。
     /// start が pid の参加先として使う。
     ///

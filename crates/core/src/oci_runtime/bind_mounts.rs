@@ -13,8 +13,11 @@
 //!
 //! # 受け入れ規則
 //!
-//! - 種類: bind のみ（`type == "bind"`、または options に `bind` / `rbind`）。それ以外は `UNIMPLEMENTED`（受けるかは #2347 で判断待ち。docs/design/oci-mounts-implicit-entries.md）。
-//!   ただし bind でない `type == "sysfs"` は読み飛ばし（位置は元のまま）、`SysfsMountSpec` が受ける（#2020）
+//! - 種類: bind のみ（`type == "bind"`、または options に `bind` / `rbind`）。それ以外は `UNIMPLEMENTED`。
+//!   ただし bind でない `type == "sysfs"` は読み飛ばし（位置は元のまま）、`SysfsMountSpec` が受ける（#2020）。暗黙の
+//!   供給済み項目（`/proc`・`/dev`・`/dev/pts`・`/dev/shm` の tmpfs）は、start が許可表で受けたものだけを
+//!   `BindMountSet::from_mounts_accepting` で読み飛ばす（#2347 の A-2・#4717。docs/design/oci-mounts-implicit-entries.md）。
+//!   `/dev/mqueue`・`/sys/fs/cgroup`・表に無い tmpfs は `UNIMPLEMENTED` のまま
 //! - 受けるオプション: `bind`・`rbind`・`ro`・`rw`・`nosuid`・`nodev`・`noexec`・`exec`・`private`・`rprivate`・`rslave`
 //!   （`rslave` はホストの peer group から受けるだけの slave。ホストへは伝播しない。#2669・CRI-2・OCI-4・SEC-1。
 //!   `private`・`rprivate` との併記は `ConflictingPropagation`）
@@ -83,6 +86,7 @@ use std::fmt;
 use std::path::Path;
 
 use super::config::{CONFIG_MAX_MOUNTS, CONFIG_MAX_PATH_BYTES, OciMount};
+use super::implicit_mounts::AcceptedImplicitMounts;
 use super::mount_destination::MountDestination;
 use super::sysfs_mount::OciMountKind;
 use crate::audit_log::{AuditSink, AuditedRejection, record_mount_rejection};
@@ -507,7 +511,17 @@ impl BindMountSet {
     /// `mounts[]` を検証して bind の集合へ変換する。1 件でも拒否されれば全体を拒否する（fail-closed）。
     ///
     /// 件数は確保前に検証する。処理順は種類 → オプション → マウント元 → マウント先 → 先行 bind との関係。
+    /// 暗黙の供給済み項目は受けず `NotBind` で拒否する（受けるのは start の `Self::from_mounts_accepting`）。
     pub fn from_mounts(mounts: &[OciMount]) -> Result<Self, BindMountError> {
+        Self::from_mounts_accepting(mounts, &AcceptedImplicitMounts::default())
+    }
+
+    /// [`Self::from_mounts`] に加え、start が許可表で受けた暗黙の供給済み項目（`accepted`）を読み飛ばす（位置は元の
+    /// まま。何も載せない。#4717・OCI-4・SEC-1）。
+    pub(crate) fn from_mounts_accepting(
+        mounts: &[OciMount],
+        accepted: &AcceptedImplicitMounts,
+    ) -> Result<Self, BindMountError> {
         if mounts.len() > CONFIG_MAX_MOUNTS {
             return Err(BindMountError {
                 index: None,
@@ -520,7 +534,7 @@ impl BindMountSet {
         let mut out: Vec<BindMountSpec> = Vec::with_capacity(mounts.len());
         for (index, m) in mounts.iter().enumerate() {
             // `/sys` の sysfs は `SysfsMountSpec` が受ける（#2020）。位置（index）は元の `mounts[]` のまま保つ。
-            if OciMountKind::of(m) == OciMountKind::Sysfs {
+            if OciMountKind::of(m) == OciMountKind::Sysfs || accepted.contains(index) {
                 continue;
             }
             let opts = parse_options(index, m)?;
@@ -961,6 +975,39 @@ mod tests {
             .map(|m| (m.index(), m.destination().as_str().to_owned()))
             .collect();
         assert_eq!(seen, [(1, "/a".to_owned()), (3, "/b".to_owned())]);
+    }
+
+    /// OCI-4・SEC-1（#4717）: 許可表で受けた暗黙の項目だけを読み飛ばし（位置は元のまま）、受けていない
+    /// `from_mounts` と `/dev/mqueue` は `NotBind` のまま拒否する。
+    #[test]
+    fn oci4_sec1_4717_bind_set_skips_only_accepted_implicit_entries() {
+        use super::super::implicit_mounts::check_implicit_mounts;
+        let supply = super::super::ImplicitSupply::for_launch(
+            &super::super::LaunchOptions::try_default().expect("default options"),
+            true,
+        );
+        let proc = one(Some("proc"), "/proc", Some("proc"), &[]);
+        let c = cfg(json!([proc, bind(&[])]));
+        let accepted = check_implicit_mounts(c.mounts(), Some(supply)).expect("implicit");
+        let s = BindMountSet::from_mounts_accepting(c.mounts(), &accepted).expect("accepted");
+        let seen: Vec<_> = s.mounts().iter().map(|m| m.index()).collect();
+        assert_eq!(seen, [1]);
+        let e = BindMountSet::from_mounts(c.mounts()).expect_err("not accepted");
+        assert_eq!(
+            (e.kind().clone(), e.index()),
+            (BindMountErrorKind::NotBind, Some(0))
+        );
+
+        let mq = cfg(json!([
+            proc,
+            one(Some("mqueue"), "/dev/mqueue", Some("mqueue"), &[])
+        ]));
+        let accepted = check_implicit_mounts(mq.mounts(), Some(supply)).expect("implicit");
+        let e = BindMountSet::from_mounts_accepting(mq.mounts(), &accepted).expect_err("mqueue");
+        assert_eq!(
+            (e.kind().clone(), e.index()),
+            (BindMountErrorKind::NotBind, Some(1))
+        );
     }
 
     /// OCI-4: bind 以外の種類は UNIMPLEMENTED。位置を照合する。

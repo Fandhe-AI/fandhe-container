@@ -179,6 +179,7 @@ pub use container_env::{ContainerEnv, ExecCommand};
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use device_probe::{PtySlaveProbe, make_char_device_for_test, open_pty_slave_for_test};
+pub(crate) use devices::devpts_gid;
 pub use devices::{
     DeviceLinkOutcome, DeviceLinkStatus, DeviceNodeOutcome, DeviceNodeStatus, DeviceReport,
     DevptsDirStatus, DevptsGidSource, DevptsOutcome, create_default_devices,
@@ -205,7 +206,10 @@ pub use landlock::{
     LandlockAccessProbe, observe_landlock_path_access,
 };
 /// 本番 launcher（`oci_runtime::ProductionLauncher`。#1816）だけが使う crate 内の再公開。
-pub(crate) use landlock::{landlock_ruleset_from_config_with_dev, launch_isolation_from_ruleset};
+pub(crate) use landlock::{
+    is_implicit_mount_conflict, landlock_ruleset_from_config_with_dev,
+    launch_isolation_from_ruleset,
+};
 #[cfg(test)]
 pub(crate) use landlock::{ruleset_from_detection, ruleset_from_detection_with_dev};
 pub(crate) use launch_intermediate::{

@@ -1058,6 +1058,41 @@ impl ProcessLauncher for ProductionLauncher {
         }
     }
 
+    /// 暗黙の供給済みマウントの供給(start が `mounts[]` の該当項目を許可表で照合する。OCI-4・SEC-1・#4717)。
+    /// 起動オプションは launch と同じ `launch_options`(未指定は既定)、devpts の `gid=` は spawn と同じ gid の写像
+    /// (範囲写像の gid か、egid の単一 ID)から devpts の作成と同じ規則で求める。求められなければ `None`(何も受けない)。
+    fn implicit_mount_supply(&self) -> Option<super::ImplicitSupply> {
+        #[cfg(target_os = "linux")]
+        {
+            let default_options;
+            let options = match &self.inner.launch_options {
+                Some(options) => options,
+                None => {
+                    default_options = LaunchOptions::try_default().ok()?;
+                    &default_options
+                }
+            };
+            let single_gid;
+            let gid_map = match &self.inner.subordinate {
+                Some(ids) => &ids.gid,
+                None => {
+                    single_gid =
+                        crate::rootless::single_id_mapping(crate::sys::effective_gid()).ok()?;
+                    &single_gid
+                }
+            };
+            let gid = crate::exec::devpts_gid(crate::exec::DevptsGidSource::Rootless(gid_map));
+            Some(super::ImplicitSupply::for_launch(
+                options,
+                gid == crate::sys::DevptsGid::Tty,
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match self.never {}
+        }
+    }
+
     /// start が設定の検証で拒否したときの記録先を貸す(SEC-4・#1915)。`rejection_audit_sink` の指定があればそれ、
     /// 無ければ launcher の監査 sink(#2481)。
     fn rejection_audit_sink(&self) -> Option<&dyn AuditSink> {
@@ -1751,7 +1786,7 @@ impl Inner {
         // (`--shm-size`・`--tmpfs /dev/shm`)と配下の tmpfs は残し、下の重なりの検査が `OverlapsTmpfs` で(監査つきで)拒否する。
         // pod の共有 `/dev/shm` との併用は、既定の件を残すことで同じ `OverlapsTmpfs` になる(新しい拒否文言は作らない)。
         // `--ipc=host`(`/dev/shm` の件が無い)はそのまま。この検査は Landlock の ruleset 生成より前に行う(ruleset 側の
-        // `ImplicitMountConflict` は監査に載らないため、先にこちらで落とす)。
+        // `ImplicitMountConflict` より先に、重なりを示す拒否文言で落とす)。
         let bind_shm_effective_owned;
         let tmpfs: &crate::tmpfs::TmpfsMountSet = if spec.pinned_pod_shm().is_none()
             && spec
@@ -1814,7 +1849,33 @@ impl Inner {
                 // `--read-only` で config を複製しても `mounts()` は同じなので、bind の `index` はずれない。
                 spec.bind_mounts(),
             )
-            .map_err(|e| to_trait_error(&e))?;
+            .map_err(|e| {
+                // start が許可表で受けた暗黙の項目（`/dev`・`/dev/pts`・`/dev/shm`）は、#4718 で規則生成が受けるまで
+                // ここで `ImplicitMountConflict` になる。拒否は start の検証と同じく宛先つきで監査へ残す（SEC-4・#4717）。
+                // 記録の成否は拒否の結果を変えない。
+                if crate::exec::is_implicit_mount_conflict(&e) {
+                    let implicit = crate::dev_mounts::ImplicitDevMounts::for_tmpfs_set(tmpfs);
+                    let path = spec
+                        .config()
+                        .mounts()
+                        .iter()
+                        .map(|m| m.mount_destination())
+                        .find(|d| {
+                            implicit
+                                .entries()
+                                .iter()
+                                .any(|i| i.destination() == d.as_str())
+                        })
+                        .map(|d| d.as_path());
+                    let _ = crate::audit_log::record_mount_rejection(
+                        e.code,
+                        path,
+                        Some(id),
+                        self.audit_sink.as_ref(),
+                    );
+                }
+                to_trait_error(&e)
+            })?;
         // 分離の記録は `with_landlock` へ渡す ruleset そのものと pin 済み rootfs の fstat から、fork の前に作る
         // (入力を 1 つに保つ。作れなければ子を作らず拒否する。fail-closed。SUP-6・CORE-5・SEC-1・#2007)。
         let isolation_record = crate::exec::launch_isolation_from_ruleset(
@@ -3187,8 +3248,20 @@ mod tests {
         let rootfs = dir.join("rootfs");
         let rootfs_dir = RootfsDir::pin(&dir, &rootfs).expect("pin");
         let namespaces = config.namespaces().iter().map(|n| n.kind()).collect();
-        let binds = super::super::bind_mounts::BindMountSet::from_mounts(config.mounts())
-            .expect("valid binds");
+        // start と同じく、既定の起動（単一写像）の供給で暗黙の項目を受けてから bind の集合を作る（#4717）。
+        let accepted = super::super::implicit_mounts::check_implicit_mounts(
+            config.mounts(),
+            Some(super::super::ImplicitSupply::for_launch(
+                &LaunchOptions::try_default().expect("default options"),
+                false,
+            )),
+        )
+        .expect("accepted implicit mounts");
+        let binds = super::super::bind_mounts::BindMountSet::from_mounts_accepting(
+            config.mounts(),
+            &accepted,
+        )
+        .expect("valid binds");
         LaunchSpec::new(
             rootfs,
             rootfs_dir,
@@ -5958,6 +6031,52 @@ mod tests {
         }
     }
 
+    /// SEC-4・OCI-4（#4717）: start が許可表で受けた暗黙の `/dev` の tmpfs は、#4718 までは Landlock の規則生成が
+    /// `ImplicitMountConflict` で拒否する。その拒否は launch の監査 sink に宛先つきで 1 件残り、spawn しない。
+    #[test]
+    fn sec4_4717_landlock_implicit_mount_conflict_is_audited() {
+        let spec = spec_with_mounts(
+            "implicit-dev-audit",
+            serde_json::json!({}),
+            serde_json::json!([
+                {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+                 "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]}
+            ]),
+        );
+        assert!(spec.bind_mounts().is_empty());
+        let ev = events();
+        let sink = Arc::new(CollectSink {
+            records: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let l = ProductionLauncher {
+            inner: Inner::new(
+                Box::new(FakeOps::new(&ev)),
+                rootless(),
+                None,
+                Arc::clone(&sink) as Arc<dyn AuditSink>,
+                None,
+            ),
+        };
+        let err = l
+            .launch(&spec, Duration::from_secs(1))
+            .err()
+            .expect("refused");
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "container launch failed in the landlock stage"
+        );
+        let events = ev.lock().unwrap().clone();
+        assert!(events.iter().any(|e| e == "landlock"), "{events:?}");
+        assert!(!events.iter().any(|e| e.starts_with("spawn")), "{events:?}");
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 1, "{records:?}");
+        let line = format!("{:?}", records[0]);
+        assert!(line.contains("Mount"), "{line}");
+        assert!(line.contains("\"/dev\""), "{line}");
+    }
+
     /// 端末つき config の spec（`start` が `with_terminal(true)` を載せたもの相当）。
     fn terminal_spec(name: &str) -> LaunchSpec {
         spec_for(name, serde_json::json!({})).with_terminal(true)
@@ -6400,6 +6519,53 @@ mod tests {
                 .any(|e| e.starts_with("spawn") || e.starts_with("landlock")),
             "{:?}",
             ev.lock().unwrap()
+        );
+    }
+
+    /// OCI-4・SEC-1（#4717）: 供給は launch と同じ起動オプション（未指定は既定）と gid の写像から求める。
+    /// egid の単一写像はコンテナ内 gid 5 を写さず devpts の `gid=` を省き、範囲写像は写す。`--ipc=host` は `/dev/shm` なし。
+    #[test]
+    fn oci4_sec1_4717_supply_follows_launch_options_and_gid_mapping() {
+        use super::super::ImplicitSupply;
+        let ev = events();
+        let default = LaunchOptions::try_default().expect("default options");
+        let mut l = launcher(FakeOps::new(&ev), rootless(), None);
+        assert_eq!(
+            l.implicit_mount_supply(),
+            Some(ImplicitSupply::for_launch(&default, false))
+        );
+        let host = options_with(&[], false, &[], LaunchIpcMode::Host);
+        l.inner.launch_options = Some(host.clone());
+        let host_supply = l.implicit_mount_supply();
+        assert_eq!(host_supply, Some(ImplicitSupply::for_launch(&host, false)));
+        assert_ne!(
+            host_supply,
+            Some(ImplicitSupply::for_launch(&default, false))
+        );
+
+        let (_scratch, src) = source_in(
+            "supply-subordinate",
+            "tester:100000:65536\n",
+            "tester:200000:65536\n",
+            helper_stand_in(),
+        );
+        let ids = resolve_privilege(
+            IsolationPrivilege::RootlessSubordinateIds,
+            Some(src),
+            1000,
+            1001,
+        )
+        .expect("resolved")
+        .expect("some");
+        let l = launcher_with(
+            FakeOps::new(&ev),
+            IsolationPrivilege::RootlessSubordinateIds,
+            Some(ids),
+            None,
+        );
+        assert_eq!(
+            l.implicit_mount_supply(),
+            Some(ImplicitSupply::for_launch(&default, true))
         );
     }
 

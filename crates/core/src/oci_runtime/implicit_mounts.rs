@@ -6,11 +6,20 @@
 //! 暗黙の供給済みの項目は、config の値で載せ直さず、本ランタイムが既に供給しているマウントで満たす。受けてよいのは、
 //! 供給済みの属性を緩めず、供給側で満たせない制限も求めない指定だけである。本モジュールはその判定を純粋関数
 //! [`check_implicit_options`] と宛先を列挙する型 [`ImplicitTarget`] に固定する。分類は
-//! `sysfs_mount::OciMountKind::of` が [`ImplicitTarget::of`] で行う。その起動の `/dev/shm` の供給は
-//! [`DevShmSupply::for_launch`] が起動オプションから導く（#4716）。受理・読み飛ばしへの結線は後続（#4717）で、
-//! 照合の関数・型は今は lib の呼び出し元が無く、結線まで項目ごとに `expect(dead_code)` で未使用を抑えている（結線した
-//! 項目から外す。`expect` なので外し忘れは警告で分かる。結合試験の入口 `check_dev_shm_mounts_for_test` は
-//! `exec-test-support` の下だけで使う。REPAIR-3）。`cfg` を付けず 3 OS でビルドし、syscall・ファイルシステムへのアクセスをしない（CLI-1）。
+//! `sysfs_mount::OciMountKind::of` が [`ImplicitTarget::of`] で行う。その起動の供給（devpts の `gid=` と `/dev/shm`）は
+//! [`ImplicitSupply::for_launch`] が起動オプションと gid の写像から導く（#4716）。
+//!
+//! start は fork の前、bind mount の検証（`BindMountSet::from_mounts_accepting`）より先に [`check_implicit_mounts`] を
+//! 呼び、許可表に収まる項目の位置を [`AcceptedImplicitMounts`] として bind の検証へ渡して読み飛ばさせる（何も載せない。
+//! #4717）。収まらない項目は拒否し、start が launcher の監査 sink へ記録する（SEC-4）。供給を示さない launcher
+//! （`ProcessLauncher::implicit_mount_supply` が `None`）では何も受けず、従来どおり bind の検証が `UNIMPLEMENTED` で
+//! 拒否する（fail-closed）。`/dev/mqueue`・`/sys/fs/cgroup`・表に無い tmpfs は本モジュールの対象外で、bind の検証が
+//! `UNIMPLEMENTED` で拒否する。`cfg` を付けず 3 OS でビルドし、syscall・ファイルシステムへのアクセスをしない（CLI-1）。
+//!
+//! 未完（#4718）: 本番の launcher では、start を通った暗黙の項目を launch の Landlock の規則生成（`landlock::rules`）が
+//! まだ拒否する（`/dev`・`/dev/pts`・`/dev/shm` は `ImplicitMountConflict`。`InvalidArgument` で、launcher が宛先つきで
+//! 監査 sink に残す）。
+//! 受理が本番で起動まで通るのは、規則生成が本モジュールの受理を読み飛ばすようになってから（#4718）。
 //!
 //! # 許可表（供給側の値は `dev_mounts.rs`・`tmpfs.rs`・`sys.rs` の `DevptsCreate`・`exec::mount_proc`）
 //!
@@ -44,6 +53,7 @@ use std::fmt;
 
 use super::config::OciMount;
 use super::launch_options::{LaunchIpcMode, LaunchOptions};
+use super::sysfs_mount::OciMountKind;
 use crate::dev_mounts::{
     DEV_TMPFS_MODE, DEV_TMPFS_SIZE_BYTES, DEVPTS_MODE, DEVPTS_PTMXMODE, DevptsGid,
     ImplicitDevMount, ImplicitMountAttrs,
@@ -78,10 +88,6 @@ impl ImplicitTarget {
     }
 
     /// 供給側の制限の属性。
-    #[cfg_attr(
-        not(any(test, feature = "exec-test-support")),
-        expect(dead_code, reason = "wired into start in #4717")
-    )]
     fn attrs(self) -> ImplicitMountAttrs {
         match self {
             // `exec::mount_proc`（`sys::mount_proc_at`）は MS_NOSUID | MS_NODEV | MS_NOEXEC で載せる。
@@ -96,24 +102,31 @@ impl ImplicitTarget {
     }
 }
 
-/// 照合に使う、その起動での供給の値（起動の計画から呼び出し側が渡す）。
+/// 照合に使う、その起動での供給の値（launcher が [`ImplicitSupply::for_launch`] で導き、start へ渡す。#4717）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
-pub(crate) struct ImplicitSupply {
+pub struct ImplicitSupply {
     /// devpts に渡す `gid=`（5 か省略の 2 択。devpts の作成と同じ型。任意の gid を表せない）。
     pub(crate) devpts_gid: DevptsGid,
     /// `/dev/shm` の供給（既定の tmpfs か、コマンドラインのオプションで変えたものか）。
     pub(crate) dev_shm: DevShmSupply,
 }
 
+impl ImplicitSupply {
+    /// 起動オプションと devpts の gid の決定から導く。`tty_gid_mapped` はコンテナ内 gid 5 が写像されているか
+    /// （devpts に `gid=5` を渡すか）で、launcher は devpts の作成（`exec::devices`）と同じ規則で求める。
+    pub fn for_launch(options: &LaunchOptions, tty_gid_mapped: bool) -> Self {
+        Self {
+            devpts_gid: if tty_gid_mapped {
+                DevptsGid::Tty
+            } else {
+                DevptsGid::Omitted
+            },
+            dev_shm: DevShmSupply::for_launch(options),
+        }
+    }
+}
+
 /// その起動の `/dev/shm` の供給（#4714・SEC-1）。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DevShmSupply {
     /// 既定の tmpfs（`nosuid,nodev,noexec`・mode 1777）。大きさは `--shm-size` か既定の 64 MiB（バイト）。
@@ -129,17 +142,18 @@ pub(crate) enum DevShmSupply {
     NotSupplied,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 impl DevShmSupply {
-    /// 起動オプションの IPC モードと tmpfs 集合から導く（#4716）。`--ipc=host` は [`Self::NotSupplied`]。それ以外は
+    /// 起動オプションの IPC モードと tmpfs 集合から導く（#4716）。`--ipc=host` は [`Self::NotSupplied`]、pod の共有
+    /// `/dev/shm` は [`Self::Customized`]。それ以外は
     /// 集合の `/dev/shm` が既定の属性（[`TmpfsMountSpec::default_dev_shm`]）と大きさ以外で同値なら [`Self::Default`]、
     /// 違う・無い・大きさが無いなら [`Self::Customized`]（照合できないものは拒否側へ倒す。SEC-1）。
     pub(crate) fn for_launch(options: &LaunchOptions) -> Self {
         if options.ipc() == LaunchIpcMode::Host {
             return Self::NotSupplied;
+        }
+        // pod の共有 `/dev/shm`（#4822）は保持役の tmpfs を載せ、既定の tmpfs の属性で照合できないため拒否側へ倒す。
+        if options.pod_shm().is_some() {
+            return Self::Customized;
         }
         let Some(spec) = options
             .tmpfs()
@@ -168,10 +182,6 @@ impl DevShmSupply {
 /// 拒否の種類（固定の英文に写す。config の値を含めない。ERR-1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 pub(crate) enum ImplicitMountErrorKind {
     /// 許可表に無い option。
     UnsupportedOption,
@@ -192,32 +202,26 @@ pub(crate) enum ImplicitMountErrorKind {
     ShmSizeMismatch,
     /// `--ipc=host` で `/dev/shm` の tmpfs を載せない起動に、config の `/dev/shm` の tmpfs の項目がある（#4716）。
     DevShmNotSupplied,
+    /// config に `/dev/shm` の tmpfs の項目と bind の項目が両方ある（bind が既定の tmpfs を置き換えるため、tmpfs の
+    /// 項目を受けたことにしない。#4717）。
+    DevShmBindConflict,
 }
 
 /// 暗黙の供給済み項目の options の拒否（位置と種類だけを持つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 pub(crate) struct ImplicitMountError {
     index: usize,
     kind: ImplicitMountErrorKind,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 impl ImplicitMountError {
     /// `mounts[]` の位置。
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by start in #4717"))]
     pub(crate) fn index(&self) -> usize {
         self.index
     }
 
-    /// 拒否の種類。
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by start in #4717"))]
+    /// 拒否の種類（試験の照合用）。
+    #[cfg(test)]
     pub(crate) fn kind(&self) -> ImplicitMountErrorKind {
         self.kind
     }
@@ -252,16 +256,15 @@ impl fmt::Display for ImplicitMountError {
                 "/dev/shm size is controlled by --shm-size and differs from the config"
             }
             ImplicitMountErrorKind::DevShmNotSupplied => "/dev/shm is not mounted with --ipc=host",
+            ImplicitMountErrorKind::DevShmBindConflict => {
+                "/dev/shm is specified both as a tmpfs and as a bind mount"
+            }
         };
         write!(f, "mounts[{}]: {what}", self.index)
     }
 }
 
 /// `mounts[index]` の options が `target` の許可表に収まるかを照合する（受けるなら `Ok`）。最初の違反を返す。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 pub(crate) fn check_implicit_options(
     index: usize,
     target: ImplicitTarget,
@@ -313,10 +316,6 @@ pub(crate) fn check_implicit_options(
 }
 
 /// 値の無い、制限以外の flag（`strictatime`・`newinstance`）。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 fn check_flag(target: ImplicitTarget, key: &str) -> Result<(), ImplicitMountErrorKind> {
     // 宛先は網羅の `match` にする（宛先が増えたら許可表の更新漏れをコンパイルで止める。REPAIR-2）。
     let allowed = match target {
@@ -333,10 +332,6 @@ fn check_flag(target: ImplicitTarget, key: &str) -> Result<(), ImplicitMountErro
 }
 
 /// 値つき option（`mode=`・`size=`・`ptmxmode=`・`gid=`）。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 fn check_value(
     target: ImplicitTarget,
     key: &str,
@@ -385,10 +380,6 @@ fn check_value(
 }
 
 /// 8 進のモード（1〜4 桁）。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 fn parse_octal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
     if value.is_empty() || value.len() > 4 || !value.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
         return Err(ImplicitMountErrorKind::MalformedValue);
@@ -397,10 +388,6 @@ fn parse_octal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
 }
 
 /// 10 進の整数（u32）。2 桁以上で先頭が `0` のものは拒否する（カーネルは基数 0 で読み、8 進になるため）。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 fn parse_decimal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
     if value.is_empty()
         || !value.bytes().all(|b| b.is_ascii_digit())
@@ -415,10 +402,6 @@ fn parse_decimal(value: &str) -> Result<u32, ImplicitMountErrorKind> {
 
 /// tmpfs の `size=`（単位なしはバイト、`k`・`m`・`g` は 1024 の冪。`%` 指定は受けない）。2 桁以上で先頭が `0` の
 /// ものは拒否する（tmpfs の `memparse` は基数 0 で読み、`064m` は 8 進の 52 MiB になる。10 進と読み違えない）。
-#[cfg_attr(
-    not(any(test, feature = "exec-test-support")),
-    expect(dead_code, reason = "wired into start in #4717")
-)]
 fn parse_size(value: &str) -> Result<u64, ImplicitMountErrorKind> {
     let (digits, mul) = match value.as_bytes().last() {
         Some(b'k' | b'K') => (value.get(..value.len() - 1), 1024u64),
@@ -440,27 +423,52 @@ fn parse_size(value: &str) -> Result<u64, ImplicitMountErrorKind> {
         .ok_or(ImplicitMountErrorKind::MalformedValue)
 }
 
-/// 結合試験専用の入口: `config` の `mounts[]` のうち `/dev/shm` の tmpfs の項目を、`options` から導いた供給
-/// （[`DevShmSupply::for_launch`]）で照合する（OCI-4・SEC-1・#4716）。本番の起動経路への結線は #4717。
-/// devpts の `gid=` はこの入口の対象外（`/dev/shm` 以外の項目は見ない）。
-#[cfg(feature = "exec-test-support")]
-#[doc(hidden)]
-pub fn check_dev_shm_mounts_for_test(
-    config: &super::OciConfig,
-    options: &LaunchOptions,
-) -> Result<(), TraitError> {
-    let supply = ImplicitSupply {
-        devpts_gid: DevptsGid::Omitted,
-        dev_shm: DevShmSupply::for_launch(options),
-    };
-    let shm = ImplicitTarget::Dev(ImplicitDevMount::DevShm);
-    for (index, m) in config.mounts().iter().enumerate() {
-        if ImplicitTarget::of(m) == Some(shm) {
-            check_implicit_options(index, shm, m.options(), supply)
-                .map_err(ImplicitMountError::to_trait_error)?;
-        }
+/// start が許可表で受けた暗黙の供給済み項目の `mounts[]` の位置（bind の検証が読み飛ばす。#4717）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AcceptedImplicitMounts {
+    indices: Vec<usize>,
+}
+
+impl AcceptedImplicitMounts {
+    /// `index` の項目を受けたか。
+    pub(crate) fn contains(&self, index: usize) -> bool {
+        self.indices.contains(&index)
     }
-    Ok(())
+}
+
+/// `mounts[]` の暗黙の供給済み項目を、その起動の供給 `supply` の許可表で照合する（OCI-4・SEC-1・#4717）。
+///
+/// `supply` が `None`（供給を示さない launcher）なら何も受けない。`/dev/shm` の tmpfs の項目と bind の項目が併存すれば
+/// tmpfs の項目の位置で拒否する（[`ImplicitMountErrorKind::DevShmBindConflict`]）。最初の違反を返す。件数は config の
+/// 解析が上限を検証済み。
+pub(crate) fn check_implicit_mounts(
+    mounts: &[OciMount],
+    supply: Option<ImplicitSupply>,
+) -> Result<AcceptedImplicitMounts, ImplicitMountError> {
+    let mut accepted = AcceptedImplicitMounts::default();
+    let Some(supply) = supply else {
+        return Ok(accepted);
+    };
+    let shm_bind = mounts.iter().any(|m| {
+        OciMountKind::of(m) == OciMountKind::Bind && m.mount_destination().as_str() == DEV_SHM_PATH
+    });
+    for (index, m) in mounts.iter().enumerate() {
+        if OciMountKind::of(m) != OciMountKind::ImplicitSupplied {
+            continue;
+        }
+        let Some(target) = ImplicitTarget::of(m) else {
+            continue;
+        };
+        if shm_bind && target == ImplicitTarget::Dev(ImplicitDevMount::DevShm) {
+            return Err(ImplicitMountError {
+                index,
+                kind: ImplicitMountErrorKind::DevShmBindConflict,
+            });
+        }
+        check_implicit_options(index, target, m.options(), supply)?;
+        accepted.indices.push(index);
+    }
+    Ok(accepted)
 }
 
 #[cfg(test)]
@@ -812,11 +820,68 @@ mod tests {
                 K::DevShmNotSupplied,
                 "mounts[2]: /dev/shm is not mounted with --ipc=host",
             ),
+            (
+                K::DevShmBindConflict,
+                "mounts[2]: /dev/shm is specified both as a tmpfs and as a bind mount",
+            ),
         ];
         for (kind, msg) in cases {
             let e = ImplicitMountError { index: 2, kind }.to_trait_error();
             assert_eq!(e.code(), ErrorCode::InvalidArgument);
             assert_eq!(e.message(), msg);
         }
+    }
+
+    fn mounts(v: serde_json::Value) -> Vec<OciMount> {
+        let v = serde_json::json!({"ociVersion": "1.2.0", "root": {"path": "rootfs"}, "mounts": v});
+        crate::oci_runtime::parse_config_bytes(v.to_string().as_bytes())
+            .expect("valid config")
+            .mounts()
+            .to_vec()
+    }
+
+    /// OCI-4・SEC-1・#4717: 許可表に収まる暗黙の項目の位置だけを受け、sysfs・bind・その他は受けない。供給を示さない
+    /// （`None`）なら何も受けない。最初の違反を位置つきで返す。
+    #[test]
+    fn oci4_sec1_4717_check_implicit_mounts() {
+        let m = mounts(serde_json::json!([
+            {"destination": "/proc", "type": "proc", "source": "proc"},
+            {"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+            {"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"]},
+            {"destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue"},
+            {"destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
+        ]));
+        let got = check_implicit_mounts(&m, Some(ROOTFUL)).expect("accepted");
+        assert_eq!(got.indices, vec![0, 1, 4]);
+        assert_eq!(
+            check_implicit_mounts(&m, None),
+            Ok(AcceptedImplicitMounts::default())
+        );
+        let bad = mounts(serde_json::json!([
+            {"destination": "/proc", "type": "proc", "source": "proc"},
+            {"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["mode=700"]},
+            {"destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["ro"]},
+        ]));
+        let e = check_implicit_mounts(&bad, Some(ROOTFUL)).expect_err("mismatch");
+        assert_eq!((e.index(), e.kind()), (1, K::ValueMismatch));
+    }
+
+    /// OCI-4・SEC-1・#4717: `/dev/shm` の tmpfs の項目と bind の項目が併存すれば、並びに関わらず tmpfs の項目の位置で
+    /// 拒否する（bind が既定の tmpfs を置き換えるため）。bind だけなら暗黙の項目は無く、何も受けない。
+    #[test]
+    fn oci4_sec1_4717_dev_shm_tmpfs_and_bind_conflict() {
+        let tmpfs =
+            serde_json::json!({"destination": "/dev/shm", "type": "tmpfs", "source": "shm"});
+        let bind =
+            serde_json::json!({"destination": "/dev/shm", "type": "bind", "source": "/data/shm"});
+        for (list, at) in [
+            (serde_json::json!([tmpfs.clone(), bind.clone()]), 0),
+            (serde_json::json!([bind.clone(), tmpfs.clone()]), 1),
+        ] {
+            let e = check_implicit_mounts(&mounts(list), Some(ROOTFUL)).expect_err("conflict");
+            assert_eq!((e.index(), e.kind()), (at, K::DevShmBindConflict));
+        }
+        let got = check_implicit_mounts(&mounts(serde_json::json!([bind])), Some(ROOTFUL));
+        assert_eq!(got, Ok(AcceptedImplicitMounts::default()));
     }
 }

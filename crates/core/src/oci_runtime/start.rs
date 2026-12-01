@@ -70,7 +70,11 @@
 //!   Landlock の規則も同じ実効値から決まる。実効値は config の値と起動オプション `--read-only` の OR で、狭める方向のみ。CLI-1・CORE-5・SEC-1・SUP-12・#2767・#2828）
 //! - launcher が端末対応を opt-in していない（`ProcessLauncher::supports_terminal` が `false`。既定）ときの `process.terminal: true`
 //!   （opt-in した本番 launcher は init の pty を割り当てて master を返す。CRI-6・SEC-1・#4070）
-//! - `mounts` のうち bind・`/sys` の sysfs（`SysfsMountSpec`。読み取り専用で供給する。#2020）以外の種類・#1910 の拒否規則に反する bind（`BindMountSet`。検証済みの bind は
+//! - `mounts` のうち bind・`/sys` の sysfs（`SysfsMountSpec`。読み取り専用で供給する。#2020）・暗黙の供給済み項目
+//!   （`/proc`・`/dev`・`/dev/pts`・`/dev/shm` のうち許可表に一致するもの。何もせず読み飛ばす。launcher が
+//!   `ProcessLauncher::implicit_mount_supply` で供給を示す場合のみ。#2347 の A-2・#4717。本番の launch の Landlock の
+//!   規則生成は #4718 まで暗黙の項目を拒否する）以外の種類（`/dev/mqueue`・
+//!   `/sys/fs/cgroup`・許可表に無い tmpfs 等）・許可表に反する暗黙の項目・#1910 の拒否規則に反する bind（`BindMountSet`。検証済みの bind は
 //!   launcher が pivot 前に適用する。#1915。状態ルートとの重なりは字句・`canonicalize`・mountinfo の実体照合で検査する。`ro` の bind は root が書き込み可能でも受ける〔#1917。Landlock のルール生成へ検証済みの集合を渡す〕）
 //! - `linux.namespaces[].path` の指定のうち、`user` と `ipc` を組で指す以外（pod の user・ipc namespace への join だけを
 //!   受け、組に足す形で `network` の path も受ける。`NamespaceJoin` が fork の前に fd へ固定して所有者・種別・親子を検証し、
@@ -137,6 +141,7 @@ use super::cgroup_requirement::CgroupRequirement;
 use super::config::{NamespaceKind, OciConfig};
 use super::create::{ConfigAudit, validate_bundle_audited};
 use super::error::{LifecycleOp, OciRuntimeError};
+use super::implicit_mounts::check_implicit_mounts;
 use super::launch::{
     BundleLock, LaunchMode, LaunchSpec, LaunchedProcess, NoProcessEvidence, ProcessLauncher,
     RecordedCgroupOutcome, RootfsDir, StartTimeouts,
@@ -1256,7 +1261,9 @@ fn pin_rootfs_audited(
 
 /// `mounts[]` を検証済みの bind mount 集合へ変換する（TASK-29 追補・#1915・OCI-4・CORE-5・SEC-1・SEC-4）。
 ///
-/// 種類・オプション・元の字句（[`BindMountSet::from_mounts`]）、元が rootfs・bundle と同一またはその祖先で
+/// 先に暗黙の供給済み項目（`/proc`・`/dev`・`/dev/pts`・`/dev/shm`）を launcher の供給
+/// （[`ProcessLauncher::implicit_mount_supply`]）の許可表で照合し、一致した項目は読み飛ばす（違えば拒否。#4717）。
+/// 種類・オプション・元の字句（`BindMountSet::from_mounts_accepting`）、元が rootfs・bundle と同一またはその祖先で
 /// ないこと、`linux.readonlyPaths` / `maskedPaths` と宛先が重ならないことを検査する。いずれも fork の前に
 /// 終わる純粋な字句検査で、実体の照合は適用の段（`exec::mount_binds`）が担う。拒否は launcher の監査 sink
 /// （[`ProcessLauncher::rejection_audit_sink`]）へ記録する。記録の成否で拒否は覆さない。
@@ -1283,7 +1290,21 @@ fn validate_bind_mounts(
         }
         TraitError::new(code, message)
     };
-    let set = BindMountSet::from_mounts(config.mounts()).map_err(reject)?;
+    // 暗黙の供給済み項目（`/proc`・`/dev` 系）を bind の検証より先に許可表で照合し、受けた項目は何もせず読み飛ばす
+    // （config の値で載せ直さない。#2347 の A-2・#4717）。供給を示さない launcher では何も受けず、従来どおり拒否する。
+    let accepted = check_implicit_mounts(config.mounts(), launcher.implicit_mount_supply())
+        .map_err(|err| {
+            if let Some(sink) = launcher.rejection_audit_sink() {
+                let path = config
+                    .mounts()
+                    .get(err.index())
+                    .map(|m| m.mount_destination().as_path());
+                // 記録の成否は拒否の結果を変えない。
+                let _ = crate::audit_log::record_mount_rejection(err, path, Some(id), sink);
+            }
+            err.to_trait_error()
+        })?;
+    let set = BindMountSet::from_mounts_accepting(config.mounts(), &accepted).map_err(reject)?;
     if set.is_empty() {
         return Ok(set);
     }
@@ -1876,6 +1897,8 @@ mod tests {
         pod_shm: std::sync::OnceLock<super::super::PodShmSource>,
         /// `pid_target` が返す参加先(未設定なら `None`。#4819)。
         pid_target: std::sync::OnceLock<super::super::PinnedPidTarget>,
+        /// `implicit_mount_supply` が返す供給(未設定なら `None`。#4717)。
+        implicit: std::sync::OnceLock<super::super::ImplicitSupply>,
     }
 
     impl RecordingLauncher {
@@ -1902,6 +1925,7 @@ mod tests {
                 netns_target: std::sync::OnceLock::new(),
                 pod_shm: std::sync::OnceLock::new(),
                 pid_target: std::sync::OnceLock::new(),
+                implicit: std::sync::OnceLock::new(),
             })
         }
 
@@ -1993,6 +2017,10 @@ mod tests {
 
         fn pid_target(&self) -> Option<&super::super::PinnedPidTarget> {
             self.pid_target.get()
+        }
+
+        fn implicit_mount_supply(&self) -> Option<super::super::ImplicitSupply> {
+            self.implicit.get().copied()
         }
 
         fn rejection_audit_sink(&self) -> Option<&dyn crate::audit_log::AuditSink> {
@@ -2925,6 +2953,158 @@ mod tests {
             let err = start_rejected_after_rewrite(&format!("rej-bind-{name}"), &cfg);
             assert_eq!(err.code(), code, "case {name}");
             assert_eq!(err.message(), message, "case {name}");
+        }
+    }
+
+    /// runc の `Example()` と同じ暗黙の供給済み項目と `/sys`（`/dev/mqueue`・`/sys/fs/cgroup` は除く。#4717）。
+    fn runc_implicit_mounts() -> Value {
+        json!([
+            {"destination": "/proc", "type": "proc", "source": "proc"},
+            {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+             "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+            {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+             "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]},
+            {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+             "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
+            {"destination": "/sys", "type": "sysfs", "source": "sysfs",
+             "options": ["nosuid", "noexec", "nodev", "ro"]}
+        ])
+    }
+
+    fn state_of(store: &MemStateStore, name: &str) -> ContainerState {
+        let id = ContainerId::new(name).expect("id");
+        store
+            .get(&GetStateRequest::new(id))
+            .expect("stored")
+            .status()
+            .state()
+    }
+
+    /// 既定の起動オプション（private IPC・既定の `/dev/shm`）の供給を返す launcher。
+    fn implicit_launcher(tty_gid_mapped: bool) -> Arc<RecordingLauncher> {
+        let launcher = RecordingLauncher::new(false);
+        let opts = super::super::LaunchOptions::try_default().expect("default options");
+        let supply = super::super::ImplicitSupply::for_launch(&opts, tty_gid_mapped);
+        assert!(launcher.implicit.set(supply).is_ok());
+        launcher
+    }
+
+    /// OCI-4・SEC-1（#4717・#2347 の A-2）: 供給を示す launcher では runc の標準的な config が start の検証を通り、
+    /// 暗黙の項目は bind として launcher へ渡らない（読み飛ばすだけで config の値で載せ直さない）。供給を示さない
+    /// launcher では従来どおり `Unimplemented`。
+    #[test]
+    fn oci4_sec1_4717_start_accepts_runc_standard_implicit_mounts() {
+        let cfg = with_mounts(runc_implicit_mounts());
+        let (b, store) = created("implicit-ok");
+        b.write_config(&cfg);
+        let launcher = implicit_launcher(true);
+        let got = run(&store, &launcher, "implicit-ok");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                got.expect("start").status().state(),
+                ContainerState::Running
+            );
+            let specs = launcher.specs.lock().expect("lock");
+            assert_eq!(specs.first().expect("spec").bind_mounts().mounts().len(), 0);
+        }
+        // Linux 以外は検証を通った先の rootfs の固定で止まる（暗黙の項目では止まらない）。
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            got.expect_err("off linux").message(),
+            "start requires Linux to pin the rootfs directory"
+        );
+
+        let err = start_rejected_after_rewrite("implicit-nosupply", &cfg);
+        assert_eq!(err.code(), ErrorCode::Unimplemented);
+        assert_eq!(
+            err.message(),
+            "mounts[0]: mount type is not supported (only bind mounts)"
+        );
+    }
+
+    /// OCI-4・SEC-1（#4717）: `/dev/mqueue`・`/sys/fs/cgroup`・許可表に無い tmpfs は供給を示す launcher でも
+    /// `Unimplemented` のまま（launcher 0 回・状態は Created のまま）。
+    #[test]
+    fn oci4_sec1_4717_start_keeps_rejecting_mqueue_cgroup_and_other_tmpfs() {
+        let cases = [
+            (
+                "mq",
+                json!({"destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue",
+                          "options": ["nosuid", "noexec", "nodev"]}),
+            ),
+            (
+                "cg",
+                json!({"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
+                          "options": ["nosuid", "noexec", "nodev", "relatime", "ro"]}),
+            ),
+            (
+                "tmp",
+                json!({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs"}),
+            ),
+        ];
+        for (name, extra) in cases {
+            let mut mounts = runc_implicit_mounts();
+            mounts.as_array_mut().expect("array").push(extra);
+            let name = format!("implicit-rej-{name}");
+            let (b, store) = created(&name);
+            b.write_config(&with_mounts(mounts));
+            let launcher = implicit_launcher(true);
+            let err = run(&store, &launcher, &name).expect_err("must fail");
+            assert_eq!(err.code(), ErrorCode::Unimplemented, "{name}");
+            assert_eq!(
+                err.message(),
+                "mounts[5]: mount type is not supported (only bind mounts)",
+                "{name}"
+            );
+            assert_eq!(launcher.calls(), 0, "{name}");
+            assert_eq!(state_of(&store, &name), ContainerState::Created);
+        }
+    }
+
+    /// OCI-4・SEC-1・SEC-4（#4717）: 許可表に反する暗黙の項目（tty の gid を写さない起動での devpts の `gid=5`）と、
+    /// tmpfs と bind が併存する `/dev/shm` は fork の前に `InvalidArgument` で拒否し、launcher の監査 sink へ宛先つきで
+    /// 1 件残す（launcher 0 回・状態は Created のまま）。
+    #[test]
+    fn oci4_sec1_sec4_4717_start_rejects_mismatching_implicit_mount_with_audit() {
+        let shm_bind = json!([
+            {"destination": "/dev/shm", "type": "bind", "source": "/srv/shm", "options": ["rbind"]},
+            {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+             "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]}
+        ]);
+        let cases = [
+            (
+                "gid",
+                runc_implicit_mounts(),
+                false,
+                "mounts[2]: option value differs from the implicitly supplied mount",
+                "/dev/pts",
+            ),
+            (
+                "shm",
+                shm_bind,
+                true,
+                "mounts[1]: /dev/shm is specified both as a tmpfs and as a bind mount",
+                "/dev/shm",
+            ),
+        ];
+        for (name, mounts, tty, message, dest) in cases {
+            let name = format!("implicit-mis-{name}");
+            let (b, store) = created(&name);
+            b.write_config(&with_mounts(mounts));
+            let launcher = implicit_launcher(tty);
+            let sink = Arc::new(crate::audit_log::mount::tests::VecSink::new(false));
+            assert!(launcher.audit.set(Arc::clone(&sink)).is_ok());
+            let err = run(&store, &launcher, &name).expect_err("must fail");
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{name}");
+            assert_eq!(err.message(), message, "{name}");
+            assert_eq!(launcher.calls(), 0, "{name}");
+            assert_eq!(state_of(&store, &name), ContainerState::Created);
+            let recs = sink.snapshot();
+            assert_eq!(recs.len(), 1, "{name}");
+            let line = format!("{:?}", recs[0]);
+            assert!(line.contains(dest), "{line}");
+            assert!(!line.contains("/srv/shm"), "{line}");
         }
     }
 

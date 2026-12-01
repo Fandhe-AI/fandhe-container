@@ -483,6 +483,17 @@ fn from_landlock_rule(e: LandlockRuleError) -> ExecError {
     )
 }
 
+/// [`from_landlock_rule`] が写した `ImplicitMountConflict`（`mounts[]` が暗黙の `/dev`・`/dev/pts`・`/dev/shm` と
+/// 同じ宛先）か。launch が監査 sink へ記録する分岐に使う（SEC-4・#4717）。写像の書式と同じ場所で判定し、
+/// 理由コードの接頭辞で見る（`ExecError` は分類を持たないため）。
+pub(crate) fn is_implicit_mount_conflict(e: &ExecError) -> bool {
+    let code = crate::landlock::LandlockRuleErrorKind::ImplicitMountConflict { index: 0 }.as_str();
+    e.stage == IsolationStage::Landlock
+        && e.message
+            .strip_prefix(code)
+            .is_some_and(|rest| rest.starts_with(": "))
+}
+
 /// `stages.rs` が `cfg(test)` で差し替える偽物（`seccomp::testing` と同型）。
 #[cfg(test)]
 pub(super) mod testing {

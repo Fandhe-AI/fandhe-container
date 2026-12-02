@@ -1420,6 +1420,80 @@ fn cri2_4817_pid_path_per_sandbox_and_container_mode() {
     assert_eq!(err.message(), "namespace_options.pid is not supported");
 }
 
+/// CRI-2・CORE-3・SEC-5・#4612: 保持役が pod の uts を持ち ipc を join するときだけ uts が保持役へ join し、`hostname` を
+/// 出さない（保持役が設定済み）。network の `NODE` でも同じ。それ以外はコンテナごとの uts で `hostname` を出す。
+#[test]
+fn cri2_4612_uts_path_and_hostname_per_mode() {
+    use NamespaceMode::{Container, Node, Pod};
+    let shared = pod_paths().with_uts_namespace().expect("uts");
+    assert_eq!(shared.uts(), Some("/proc/4242/ns/uts"));
+    assert_eq!(pod_paths().uts(), None);
+    // pid と併せても同じ保持役の pid から導く。
+    let both = pod_paths()
+        .with_pid_namespace()
+        .and_then(PodNamespacePaths::with_uts_namespace)
+        .expect("both");
+    assert_eq!(both.pid(), Some("/proc/4242/ns/pid_for_children"));
+    assert_eq!(both.uts(), Some("/proc/4242/ns/uts"));
+    let mut sb = pod();
+    sb.hostname = "pod-1".into();
+    let build_ns = |o: Option<NamespaceOption>, paths: Option<&PodNamespacePaths>| -> Value {
+        let c = match o {
+            Some(o) => with_sc(|sc| sc.namespace_options = Some(o)),
+            None => ctr(),
+        };
+        let json =
+            build_runtime_config_with_pod_namespaces(&sb, &c, &ImageDefaults::default(), paths)
+                .expect("build");
+        serde_json::from_slice(json.as_bytes()).expect("json")
+    };
+    let uts_of = |v: &Value| {
+        v["linux"]["namespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["type"] == "uts")
+            .cloned()
+            .unwrap()
+    };
+    let joined = serde_json::json!({"type": "uts", "path": "/proc/4242/ns/uts"});
+    let fresh = serde_json::json!({"type": "uts"});
+    // POD/POD（既定）: 保持役の uts へ join し hostname なし。
+    let v = build_ns(None, Some(&shared));
+    assert_eq!(uts_of(&v), joined);
+    assert_eq!(v.get("hostname"), None);
+    // network NODE・ipc POD: ホストではなく保持役の uts（containerd との差。rootless でホストの uts へ入れない）。
+    let v = build_ns(Some(ns(Node, Container, Pod)), Some(&shared));
+    assert_eq!(uts_of(&v), joined);
+    assert_eq!(v.get("hostname"), None);
+    assert!(!kinds(&v).contains(&"network".to_owned()));
+    // pid と uts を両方持つ保持役でも uts は join し hostname なし。
+    let v = build_ns(None, Some(&both));
+    assert_eq!(uts_of(&v), joined);
+    assert_eq!(v.get("hostname"), None);
+    // ipc を join しない（CONTAINER）: コンテナごとの uts で hostname を出す。
+    let v = build_ns(Some(ns(Container, Container, Container)), Some(&shared));
+    assert_eq!(uts_of(&v), fresh);
+    assert_eq!(s(&v["hostname"]), "pod-1");
+    // 保持役が uts を持たない・供給元が無い: コンテナごとの uts で hostname を出す。
+    for paths in [Some(&pod_paths()), None] {
+        let v = build_ns(None, paths);
+        assert_eq!(uts_of(&v), fresh);
+        assert_eq!(s(&v["hostname"]), "pod-1");
+    }
+    // hostname の値の検査は join のときも効く（不正な値は INVALID_ARGUMENT）。
+    let mut bad = pod();
+    bad.hostname = "a/b".into();
+    let err = build_runtime_config_with_pod_namespaces(
+        &bad,
+        &ctr(),
+        &ImageDefaults::default(),
+        Some(&shared),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), CriErrorCode::InvalidArgument);
+}
+
 #[test]
 fn without_supplier_output_is_unchanged() {
     let plain = build(&pod(), &ctr());

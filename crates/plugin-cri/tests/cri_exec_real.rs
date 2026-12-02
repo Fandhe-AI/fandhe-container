@@ -38,6 +38,10 @@
 //!   兄弟 B は pid と開始時刻を変えずに running のまま残ること（kill-all はコンテナの cgroup に限る。#4811・#4882）、
 //!   pod-init を SIGKILL すると sandbox が `SANDBOX_NOTREADY` になること（#4816）を具体値で照合する。成功行 5 行（`pod-pid ok:`）を
 //!   CI が試験ソースから導出して照合する。pull は増やさない。
+//! - 段 U（#4612・CRI-2・CORE-3・SEC-5）: 段 P の pod P・Q と段 S の pod に hostname を付け、P の 2 コンテナの uts の inode が
+//!   一致して保持役の uts と同じで、hostname が sandbox の値であること、Q・node とは uts と hostname が違うこと、network `NODE` の
+//!   段 S の pod でもホストではなく保持役の uts を共有すること（containerd との差）を具体値で照合する。成功行 3 行（`pod-uts ok:`）を
+//!   CI が試験ソースから導出して照合する。pull は増やさない。
 //! - 段 G（#4820・CRI-2・CORE-3・SEC-1・SEC-5）: pid `CONTAINER` の対象と pid `TARGET` の debug コンテナで、
 //!   debug の exec が対象の init を PID 1（`/bin/sleep 614`）として読むこと、対象を止めると pid ns ごと止まり debug が Exited になる
 //!   ことを照合する。成功行 2 行（`pid-target ok:`）を CI が試験ソースから導出して照合する。pull は増やさない。
@@ -645,11 +649,12 @@ fn pod_net_client_script() -> String {
     )
 }
 
-/// network・ipc を `POD` にした sandbox を作り、台帳へ載せる。
+/// network・ipc を `POD` にした sandbox を作り、台帳へ載せる。`hostname` は保持役が pod の uts に付ける（#4612）。
 async fn run_pod_net_sandbox(
     c: &mut RuntimeServiceClient<Channel>,
     name: &str,
     uid_prefix: &str,
+    hostname: &str,
     token: &str,
     ledger: &reclaim::Ledger,
 ) -> String {
@@ -661,6 +666,7 @@ async fn run_pod_net_sandbox(
                 namespace: "default".into(),
                 attempt: 0,
             }),
+            hostname: hostname.into(),
             labels: reclaim::config_labels(TEST, token),
             ..Default::default()
         }),
@@ -840,6 +846,11 @@ fn is_pod_holder(pid: u32) -> bool {
 
 /// argv に `pod-holder` を含む保持役のうち、netns が `want`（`net:[<inode>]`）のものの pid。
 fn holder_pids_with_netns(want: &str) -> Vec<u32> {
+    holder_pids_with_ns("net", want)
+}
+
+/// argv に `pod-holder` を含む保持役のうち、`/proc/<pid>/ns/<kind>` が `want` のものの pid。
+fn holder_pids_with_ns(kind: &str, want: &str) -> Vec<u32> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -849,7 +860,7 @@ fn holder_pids_with_netns(want: &str) -> Vec<u32> {
             continue;
         };
         if is_pod_holder(pid)
-            && std::fs::read_link(format!("/proc/{pid}/ns/net"))
+            && std::fs::read_link(format!("/proc/{pid}/ns/{kind}"))
                 .is_ok_and(|l| l.to_string_lossy() == want)
         {
             pids.push(pid);
@@ -1429,8 +1440,24 @@ async fn pod_network_stage(
         "production_binary_exec_real: busybox image lacks the nc applet"
     );
 
-    let sb_p = run_pod_net_sandbox(c, "pod-exec-real-net-a", "uid-exec-neta", token, ledger).await;
-    let sb_q = run_pod_net_sandbox(c, "pod-exec-real-net-b", "uid-exec-netb", token, ledger).await;
+    let sb_p = run_pod_net_sandbox(
+        c,
+        "pod-exec-real-net-a",
+        "uid-exec-neta",
+        POD_UTS_HOST_P,
+        token,
+        ledger,
+    )
+    .await;
+    let sb_q = run_pod_net_sandbox(
+        c,
+        "pod-exec-real-net-b",
+        "uid-exec-netb",
+        POD_UTS_HOST_Q,
+        token,
+        ledger,
+    )
+    .await;
     let server_script = pod_net_server_script();
     let srv = create_started(
         c,
@@ -1499,6 +1526,8 @@ async fn pod_network_stage(
         let _ = writeln!(e, "{POD_NET_OK_ROUND_TRIP}");
         let _ = writeln!(e, "{POD_NET_OK_ISOLATED}");
     }
+    // 段 U（#4612）: pod の uts の共有。
+    pod_uts_stage(c, (&srv, &cli_p, &cli_q), &ns_p).await;
     // 段 F（#4487）: pod の後始末と段 4 の plugin-cri の SIGKILL の前に置く。
     pod_forward_stage(c, &sb_p, &sb_q, plugin_pid).await;
     // 段 M（#4823）: pod の `/dev/shm` の共有。pod の後始末の前に置く。
@@ -1509,6 +1538,85 @@ async fn pod_network_stage(
     // （他段の一時ディレクトリと同じ扱い。0700 の `temp_dir()` 配下で実行ごとに名前が違い、次の実行を塞がない）。
     drop(shm_src);
     remove_pod(c, ledger, &sb_q, &[&cli_q, &srv_q]).await;
+}
+
+// ---- 段 U（#4612）: pod の uts namespace の共有 ----
+
+/// 段 U の sandbox の hostname（固定リテラル。段 P の pod P・Q と、段 S の network `NODE` の pod）。
+const POD_UTS_HOST_P: &str = "fandhe-pod-uts-4612-p";
+const POD_UTS_HOST_Q: &str = "fandhe-pod-uts-4612-q";
+const POD_UTS_HOST_NODE_NET: &str = "fandhe-pod-uts-4612-node";
+/// 段 U の成功行 3 行（`check-success-lines.sh` が試験ソースから導出して照合する）。
+const POD_UTS_OK_SHARED: &str = "production_binary_exec_real: pod-uts ok: same-pod containers share the holder uts namespace and hostname";
+const POD_UTS_OK_ISOLATED: &str = "production_binary_exec_real: pod-uts ok: another pod and the node have a different uts namespace and hostname";
+const POD_UTS_OK_NODE_NET: &str = "production_binary_exec_real: pod-uts ok: a NODE-network pod shares the holder uts, not the node's";
+
+/// コンテナの uts の識別子（`uts:[<inode>]`）と hostname。
+async fn exec_uts(c: &mut RuntimeServiceClient<Channel>, id: &str) -> (String, String) {
+    let out = exec_sh(c, id, "readlink /proc/self/ns/uts; hostname").await;
+    let mut lines = out.lines();
+    let (Some(ns), Some(host), None) = (lines.next(), lines.next(), lines.next()) else {
+        panic!("unexpected uts output from {id}: {out:?}");
+    };
+    assert!(ns.starts_with("uts:["), "unexpected uts link: {ns}");
+    (ns.to_owned(), host.to_owned())
+}
+
+/// 試験プロセス（node）の uts の識別子と hostname。
+fn node_uts() -> (String, String) {
+    let ns = std::fs::read_link("/proc/self/ns/uts")
+        .expect("read own uts ns")
+        .to_string_lossy()
+        .into_owned();
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").expect("node hostname");
+    (ns, host.trim().to_owned())
+}
+
+/// 段 U（#4612・CRI-2・CORE-3・SEC-5）。段 P の pod P（`srv`・`cli`）と pod Q（`cli`）で、P の 2 コンテナの uts の
+/// inode が一致して P の保持役の uts と同じで、hostname が P の sandbox の値であること、Q・node の uts と hostname が
+/// P と違うことを具体値で照合する。pull は増やさない。
+async fn pod_uts_stage(
+    c: &mut RuntimeServiceClient<Channel>,
+    (srv, cli_p, cli_q): (&str, &str, &str),
+    ns_p: &str,
+) {
+    let (uts_srv, host_srv) = exec_uts(c, srv).await;
+    let (uts_p, host_p) = exec_uts(c, cli_p).await;
+    assert_eq!(uts_srv, uts_p, "same-pod containers must share the uts ns");
+    assert_eq!(host_srv, POD_UTS_HOST_P);
+    assert_eq!(host_p, POD_UTS_HOST_P);
+    // 保持役（段 P の netns の持ち主）の uts と一致する。
+    let holders = holder_pids_with_netns(ns_p);
+    let [holder] = holders.as_slice() else {
+        panic!("exactly one pod-holder must own the netns {ns_p}: {holders:?}");
+    };
+    assert_eq!(
+        holder_pids_with_ns("uts", &uts_p),
+        vec![*holder],
+        "the pod uts ns must be the holder's"
+    );
+    let _ = writeln_stderr(POD_UTS_OK_SHARED);
+
+    let (uts_q, host_q) = exec_uts(c, cli_q).await;
+    let (uts_node, host_node) = node_uts();
+    assert_ne!(uts_p, uts_q, "different pods must not share a uts ns");
+    assert_ne!(
+        uts_p, uts_node,
+        "the pod uts ns must differ from the node's"
+    );
+    assert_ne!(
+        uts_q, uts_node,
+        "the pod uts ns must differ from the node's"
+    );
+    assert_eq!(host_q, POD_UTS_HOST_Q);
+    assert_ne!(host_node, POD_UTS_HOST_P);
+    // Q も Q の保持役の uts を持つ（Q 側の join が落ちたコンテナごとの uts を通さない）。
+    let holders_q = holder_pids_with_ns("uts", &uts_q);
+    assert!(
+        matches!(holders_q.as_slice(), [h] if h != holder),
+        "the other pod uts ns must be its own holder's: {holders_q:?} (pod P holder {holder})"
+    );
+    let _ = writeln_stderr(POD_UTS_OK_ISOLATED);
 }
 
 // ---- 段 S（#4818）: pod の pid namespace の共有 ----
@@ -1540,6 +1648,8 @@ async fn run_pod_pid_sandbox(
             namespace: "default".into(),
             attempt: 0,
         }),
+        // network `NODE` の pod も保持役の uts を共有する（段 U の 3 行目。#4612）。
+        hostname: POD_UTS_HOST_NODE_NET.into(),
         labels: reclaim::config_labels(TEST, token),
         ..Default::default()
     };
@@ -1705,6 +1815,34 @@ async fn pod_pid_stage(
     assert_ne!(a_from_b, "1", "the container init is not the pod PID 1");
     assert_ne!(b_from_a, "1", "the container init is not the pod PID 1");
     let _ = writeln_stderr(POD_PID_OK_SHARED);
+
+    // 段 U の 3 行目（#4612）: network `NODE` の pod でも、2 コンテナはホストではなく保持役の uts を共有する
+    // （containerd はホストの uts に入る。rootless では初期 userns が所有するホストの uts へ入れないため）。
+    let (uts_a, host_a) = exec_uts(c, &a).await;
+    let (uts_b, host_b) = exec_uts(c, &b).await;
+    let (uts_node, _) = node_uts();
+    assert_eq!(
+        uts_a, uts_b,
+        "NODE-network pod containers must share the uts ns"
+    );
+    assert_ne!(
+        uts_a, uts_node,
+        "a NODE-network pod must not use the node uts ns"
+    );
+    assert_eq!(host_a, POD_UTS_HOST_NODE_NET);
+    assert_eq!(host_b, POD_UTS_HOST_NODE_NET);
+    let holders = holder_pids_with_ns("uts", &uts_a);
+    let [holder] = holders.as_slice() else {
+        panic!("exactly one pod-holder must own the uts ns {uts_a}: {holders:?}");
+    };
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{holder}/ns/pid_for_children"))
+            .expect("holder pid_for_children")
+            .to_string_lossy(),
+        ns_a,
+        "the uts holder must be the pod pid ns holder"
+    );
+    let _ = writeln_stderr(POD_UTS_OK_NODE_NET);
 
     // 2. 兄弟の init と pod-init の root・environ・fd は開けない（開けたら OPEN を出す）。
     for target in [a_from_b.as_str(), "1"] {
@@ -2576,6 +2714,22 @@ fn repair12_4487_pod_forward_literals_are_fixed() {
     }
     assert!(PF_OK_A_TO_B.ends_with("127.0.0.1:18182"));
     assert!(PF_OK_B_TO_A.ends_with("127.0.0.1:18181"));
+}
+
+/// 段 U の hostname・成功行が固定リテラルで、実行時の値（`{}`）を含まないことを具体値で固定する（#4612・REPAIR-12）。
+#[test]
+fn repair12_4612_pod_uts_literals_are_fixed() {
+    assert_eq!(POD_UTS_HOST_P, "fandhe-pod-uts-4612-p");
+    assert_eq!(POD_UTS_HOST_Q, "fandhe-pod-uts-4612-q");
+    assert_eq!(POD_UTS_HOST_NODE_NET, "fandhe-pod-uts-4612-node");
+    for line in [POD_UTS_OK_SHARED, POD_UTS_OK_ISOLATED, POD_UTS_OK_NODE_NET] {
+        // 接頭辞の文字列リテラルは CI の導出が期待行として拾うため、先頭 3 つの語で照合する（#4487 と同じ形）。
+        assert!(
+            line.starts_with(&["production_binary_exec_real:", "pod-uts", "ok:"].join(" ")),
+            "{line}"
+        );
+        assert!(!line.contains('{') && !line.contains('}'), "{line}");
+    }
 }
 
 /// 否定の期待文が cri の `error forwarding port {port}: connection failed` の書式と一致すること（CRI-6・#4487）。

@@ -1,5 +1,5 @@
 //! pod の保持役の namespace 確立 API(`oci_runtime::establish_pod_namespaces`)の結合試験
-//! (CRI-2・CORE-3・SEC-5・NET-2・TASK-29 追補・#2870)。
+//! (CRI-2・CORE-3・SEC-5・NET-2・TASK-29 追補・#2870・#4608)。
 //!
 //! libtest はテストをスレッドで実行し、マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` になるため、
 //! `harness = false` の単一スレッド `main` で動かす(`Cargo.toml` の `[[test]]`)。確立は呼び出しプロセスの
@@ -11,6 +11,8 @@
 //! - 返った写像・実際の `/proc/self/{uid,gid}_map`・計画(`single` は `0 <euid> 1`)の 3 者が完全一致すること
 //! - user / ipc / net / mnt の素性が呼び出し前と異なり、報告の `(dev, ino)` が `/proc/self/ns/*` と一致すること
 //!   （mnt は #4808。所有者が pod の userns であることは確立が `NS_GET_USERNS` で照合済みで、成功値はその証跡）
+//! - uts(#4608)の素性が呼び出し前と異なり、報告が `/proc/self/ns/uts` と一致し、`/proc/sys/kernel/hostname` と
+//!   報告の hostname がどちらも渡した値(`HOSTNAME`)であること。親の hostname は子の前後で変わらないこと
 //! - mount namespace の `/` が shared でない（`/proc/self/mountinfo` の `/` の行に `shared:` が無い。#4808）
 //! - pod-init の空の root（`create_pod_root`）が `nosuid,nodev,noexec` で、エントリが 0 件であること（#4808）
 //! - pod の `/dev/shm`（`mount_pod_shm`。#4821）が tmpfs で、mountinfo の `size=65536k`・`nosuid,nodev,noexec`、
@@ -20,6 +22,10 @@
 //! - `lo` が up であること(自己宛ての UDP 送受信が通る。down なら `ENETUNREACH`)
 //! - 子プロセスが残っていないこと
 //! - root で実行した場合は確立を拒否すること(`single` の euid 0 は HostRootIdentityMapping)
+//!
+//! # 既定の集合でも走る照合(#4608)
+//! 不正な hostname(空・64 バイト超・NUL)は副作用の前に固定文言の `InvalidArgument` で拒否され、呼び出しプロセスの
+//! namespace が変わらないこと。`--ignored` の有無に関わらず親で照合する(特権も非特権 user namespace も要らない)。
 //!
 //! # 実機前提テストとしての分離
 //! 非特権 user namespace を許可するホストが必要(AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1`
@@ -41,8 +47,10 @@ fn main() {
     if std::env::args().any(|a| a == "--child") {
         linux::child();
     } else if std::env::args().any(|a| a == "--ignored") {
+        linux::invalid_hostnames_rejected();
         linux::parent();
     } else {
+        linux::invalid_hostnames_rejected();
         precondition::self_check();
         println!(
             "pod_holder: ignored (real-machine test; run with `-- --ignored`, see docs/verification/real-machine-tests.md)"
@@ -77,6 +85,36 @@ mod linux {
         Duration::from_secs(secs * 4)
     }
 
+    /// 子が uts に設定する hostname(具体値で照合する)。
+    const HOSTNAME: &str = "fandhe-pod-4608";
+
+    fn current_hostname() -> String {
+        std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .expect("read hostname")
+            .trim_end_matches('\n')
+            .to_owned()
+    }
+
+    /// 不正な hostname は副作用の前に固定文言の `InvalidArgument` で拒否され、namespace が変わらない(#4608)。
+    pub fn invalid_hostnames_rejected() {
+        let names = ["user", "ipc", "net", "mnt", "uts"];
+        let before = names.map(ns_identity);
+        let long = "a".repeat(65);
+        for bad in ["", long.as_str(), "pod\0a"] {
+            let err =
+                establish_pod_namespaces(IsolationPrivilege::RootlessSingleId, None, Some(bad))
+                    .expect_err("invalid hostname");
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{bad:?}");
+            assert_eq!(
+                err.message(),
+                "the pod holder hostname is invalid",
+                "{bad:?}"
+            );
+        }
+        assert_eq!(names.map(ns_identity), before, "a namespace changed");
+        println!("pod_holder: invalid hostnames rejected before any namespace change");
+    }
+
     fn helper_requested() -> bool {
         std::env::var("FANDHE_CONTAINER_TEST_ID_HELPER").as_deref() == Ok("1")
     }
@@ -91,9 +129,15 @@ mod linux {
                 "pod_holder: subordinate case not requested (set FANDHE_CONTAINER_TEST_ID_HELPER=1)"
             );
         }
+        let host_before = current_hostname();
         for case in cases {
             run_child(case);
         }
+        assert_eq!(
+            current_hostname(),
+            host_before,
+            "the parent hostname changed"
+        );
     }
 
     fn run_child(case: &str) {
@@ -302,7 +346,8 @@ mod linux {
             other => panic!("unknown case {other}"),
         };
         if euid == 0 {
-            let err = establish_pod_namespaces(privilege, source).expect_err("root is rejected");
+            let err = establish_pod_namespaces(privilege, source, Some(HOSTNAME))
+                .expect_err("root is rejected");
             assert!(
                 matches!(
                     err.code(),
@@ -315,7 +360,7 @@ mod linux {
             return;
         }
 
-        let names = ["user", "ipc", "net", "mnt"];
+        let names = ["user", "ipc", "net", "mnt", "uts"];
         let before = names.map(ns_identity);
         // single は自プロセスの /proc/self/{setgroups,uid_map,gid_map} へ書く。non-dumpable のプロセスの /proc/self は
         // root（init user namespace の kuid 0）所有になり、unshare 後の namespace では写像が無く書き込みが拒否される
@@ -325,7 +370,8 @@ mod linux {
         if preset_non_dumpable {
             set_non_dumpable_for_test().expect("set non-dumpable");
         }
-        let got = establish_pod_namespaces(privilege, source).expect("establish pod namespaces");
+        let got = establish_pod_namespaces(privilege, source, Some(HOSTNAME))
+            .expect("establish pod namespaces");
 
         // 写像: 内側から読む /proc の host_id は開いた側基準で変わりうるため、報告(計画値)と
         // 実際の /proc は container_id・count の構造で照合し、host_id は計画値を具体値で固定する。
@@ -364,6 +410,9 @@ mod linux {
         assert_eq!(reported(got.ipc()), after[1]);
         assert_eq!(reported(got.net()), after[2]);
         assert_eq!(reported(got.mnt()), after[3]);
+        assert_eq!(got.uts().map(reported), Some(after[4]));
+        assert_eq!(got.hostname(), Some(HOSTNAME));
+        assert_eq!(current_hostname(), HOSTNAME);
         assert_root_not_shared();
 
         // pod-init の空の root（#4808）。属性は 3 つとも付き、中身は 0 件。

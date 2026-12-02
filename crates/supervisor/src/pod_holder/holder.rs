@@ -355,7 +355,8 @@ fn stage1(share_pid: bool) -> Result<(), StageEnd> {
             "failed to open the executable",
         )
     })?;
-    let ns = establish_pod_namespaces(privilege, source)
+    // hostname を渡して uts を作るのは U2(#4610)。それまでは uts を作らない(REPAIR-3)。
+    let ns = establish_pod_namespaces(privilege, source, None)
         .map_err(|e| from_trait(&e, "failed to establish the pod namespaces"))?;
     let (u, i, n, m) = (ns.user(), ns.ipc(), ns.net(), ns.mnt());
     let cstr = |s: String| {

@@ -17,6 +17,8 @@
 //! ├── @audit.log          監査ログ（`FileAuditSink` が追記。TASK-163 追補・#1594。open 後にのみ作られる）
 //! ├── @container-logs/    コンテナログ（supervisor が書く・CLI の logs が読む。ストアは触れない。#1543・SUP-7）
 //! ├── @supervisor-logs/   supervisor の構造化ログ（supervisor が書く。ストアは触れない。#2067・REPAIR-4）
+//! ├── .cri/images/        イメージストア（plugin-cri の pull と CLI の `--image-root` の既定。ストアは触れない。
+//! │                       [`CRI_IMAGE_STORE_SUBDIR`]。OCI-7・#4776）
 //! └── <id>/state.json     ContainerId をそのままパス要素に使う
 //! ```
 //!
@@ -260,6 +262,13 @@ pub const MAX_CORRUPTED_REPORT: usize = 256;
 /// 別プロセス（CLI・supervisor）が同じ状態ルートへ書く競合の試験が、保持側を再現するために
 /// 参照する。名前のみの公開で、ロックの取得・解放・検査を迂回する API ではない。
 pub const LOCK_FILE_NAME: &str = "@lock";
+
+/// 状態ルートからイメージストア（oci の `ImageStore` の root）への相対パス（OCI-7・REPAIR-1・#4776）。
+///
+/// plugin-cri の pull・在庫（`<state_root>/.cri/images`）と、CLI の `--image-root` を省いたときの Linux の既定
+/// （`docs/design/image-root-default.md`）が同じ位置を指すための単一の出所。本ストアはこのディレクトリを作らず触れない。
+/// 先頭の `.` で `ContainerId` の状態ディレクトリと衝突しない。
+pub const CRI_IMAGE_STORE_SUBDIR: &str = ".cri/images";
 const REVISION_FILE: &str = "@revision";
 /// `@revision` の初期化途中の一時ファイル名の接頭辞（新規ストア判定で無視する）。
 const REVISION_INIT_PREFIX: &str = "@revision.init-";
@@ -2609,6 +2618,17 @@ fn lock_file_until(file: &File, deadline: Instant) -> Result<(), TraitError> {
 #[cfg(test)]
 mod platform_tests {
     use super::*;
+
+    /// OCI-7・REPAIR-1（#4776）: plugin-cri と CLI が共有するイメージストアの相対パスの値を固定する。
+    #[test]
+    fn oci7_4776_cri_image_store_subdir_value_is_fixed() {
+        assert_eq!(CRI_IMAGE_STORE_SUBDIR, ".cri/images");
+        assert_eq!(
+            Path::new(CRI_IMAGE_STORE_SUBDIR).components().count(),
+            2,
+            "two plain components under the state root"
+        );
+    }
 
     /// OCI-5・IO-3: 許可リストの errno（EINVAL=22・ENOTSUP=45）で失敗したときだけ代替の fsync へ切り替える。
     #[test]

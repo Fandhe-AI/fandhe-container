@@ -90,7 +90,7 @@ use crate::supervised::SupervisedLifecycle;
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink, RECORD_WAIT_LIMIT};
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{self, ContainerCgroupRemover, OciRuntimeError};
-use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+use fandhe_container_core::state_store::{CRI_IMAGE_STORE_SUBDIR, FileStateStore, StateRoot};
 #[cfg(target_os = "linux")]
 use fandhe_container_core::traits::WaitExitRequest;
 use fandhe_container_core::traits::{
@@ -325,7 +325,7 @@ impl CriPluginBackends {
             Arc::clone(&state),
             Arc::clone(&lifecycle_recorder),
         )
-        .with_image_store_root(state_root.join(IMAGES_DIR));
+        .with_image_store_root(state_root.join(CRI_IMAGE_STORE_SUBDIR));
         if let Some(sink) = create_audit {
             runtime = runtime.with_create_audit_sink(sink);
         }
@@ -534,7 +534,7 @@ impl CriPluginBackends {
         let Some(root) = &self.state_root else {
             return StartupPullRecovery::Failed("FAILED_PRECONDITION");
         };
-        let images_root = root.join(IMAGES_DIR);
+        let images_root = root.join(CRI_IMAGE_STORE_SUBDIR);
         let recorder = Arc::clone(&self.recorder);
         let oci = self.oci_adapter();
         run_startup_pull_recovery(
@@ -1023,7 +1023,7 @@ fn production_pull_config(
     state_root: &std::path::Path,
     options: &fandhe_container_oci::layer::extract::ExtractOptions,
 ) -> Result<PullConfig, CriError> {
-    let mut pull = PullConfig::new(state_root.join(IMAGES_DIR))?;
+    let mut pull = PullConfig::new(state_root.join(CRI_IMAGE_STORE_SUBDIR))?;
     pull.extract_options = options.clone();
     pull.pull_deadline = PLUGIN_PULL_DEADLINE;
     Ok(pull)
@@ -2344,9 +2344,6 @@ impl NetworkPlugin for UnimplementedNetwork {
 /// bundle の置き場（状態ルート直下。先頭が `.` のため `ContainerId` の状態ディレクトリと衝突しない）。
 #[cfg(unix)]
 const BUNDLES_DIR: &str = ".cri/bundles";
-/// pull 済みイメージのキャッシュの置き場（`ImageService` の pull が使うキャッシュと同じ位置を想定する）。
-/// 非 unix でも `with_image_store_root` の引数に使うため cfg を付けない。
-const IMAGES_DIR: &str = ".cri/images";
 
 /// 状態ルート `state_root` 配下に bundle の置き場とイメージキャッシュを用意し、本番の [`BundleProvider`] を作る
 /// （CRI-2・OCI-4・SEC-1。#2433）。
@@ -2420,7 +2417,7 @@ pub fn bundle_provider_with_options(
 
     let fail = || CriError::failed_precondition("failed to prepare the bundle store");
     let bundles = prepare_private_dir(state_root, BUNDLES_DIR).map_err(|_| fail())?;
-    prepare_private_dir(state_root, IMAGES_DIR).map_err(|_| fail())?;
+    prepare_private_dir(state_root, CRI_IMAGE_STORE_SUBDIR).map_err(|_| fail())?;
     // SpecBundleProvider は root の正規化済みパスを要求する（途中の symlink を拒否する）。
     let bundles = std::fs::canonicalize(bundles).map_err(|_| fail())?;
     let mut source = ImageRootfsSource::new(production_extract_config(state_root, options)?);
@@ -2483,7 +2480,7 @@ pub fn production_image_store_in(
     state_root: &std::path::Path,
     recorder: Option<Arc<dyn OciOpRecorder>>,
 ) -> Result<Arc<crate::image_inventory::PersistentImageStore>, CriError> {
-    let root = prepare_private_dir(state_root, IMAGES_DIR)
+    let root = prepare_private_dir(state_root, CRI_IMAGE_STORE_SUBDIR)
         .map_err(|_| CriError::failed_precondition("failed to prepare the image store"))?;
     let store = match recorder {
         Some(recorder) => {

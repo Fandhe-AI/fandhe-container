@@ -30,6 +30,19 @@ mod reap;
 #[path = "support/scratch_root.rs"]
 mod scratch_root;
 
+/// OCI-7・REPAIR-1（#4776）: 公開定数 `CRI_IMAGE_STORE_SUBDIR` を crate の外から使うと、状態ルート直下の
+/// `.cri/images`（plugin-cri の pull・在庫と CLI の `--image-root` の既定が共有する位置）になる。3 OS で同じ値。
+#[test]
+fn oci7_4776_cri_image_store_subdir_joins_under_state_root() {
+    use fandhe_container_core::state_store::{CRI_IMAGE_STORE_SUBDIR, StateRoot};
+    let base = std::env::temp_dir();
+    let root = StateRoot::from_override(base.clone()).expect("absolute temp dir");
+    assert_eq!(
+        root.path().join(CRI_IMAGE_STORE_SUBDIR),
+        base.join(".cri").join("images")
+    );
+}
+
 /// OCI-5・SEC-4・CLI-1（#2247）: macOS では `open` が通り、状態ルートが 0700 で作られる。
 #[cfg(target_os = "macos")]
 #[test]

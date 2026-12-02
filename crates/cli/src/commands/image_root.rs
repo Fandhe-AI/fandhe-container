@@ -11,6 +11,7 @@
 //!
 //! - Linux（WSL2 ゲスト内を含む）: `<状態ルート>/.cri/images`。状態ルートは `StateRoot::resolve(--root)` の結果。
 //!   在庫を埋める経路は plugin-cri の `PullImage` だけで、そのキャッシュは既定の状態ルート直下の `.cri/images` にあるため。
+//!   相対パスは plugin-cri と共有する core の `state_store::CRI_IMAGE_STORE_SUBDIR`（#4776）。
 //!   Agent の記録した判断で、オーナー確認待ち。
 //! - macOS ホスト: 既定なし（恒久の fail-closed。#2431 案 A・承認済み）。`--root` の有無によらず拒否する。
 //! - Windows ホスト: `UNIMPLEMENTED`。core と CLI は WSL2 ゲスト内で動く構成で、ホスト側の `ImageStore::open` は恒久拒否
@@ -18,12 +19,8 @@
 
 use std::path::PathBuf;
 
-use fandhe_container_core::state_store::StateRoot;
+use fandhe_container_core::state_store::{CRI_IMAGE_STORE_SUBDIR, StateRoot};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
-
-/// plugin-cri の `IMAGES_DIR`（`crates/plugin-cri/src/adapter.rs`）と一致させる契約の定数。
-/// cli は plugin-cri に依存しないため二重定義で、値は試験で固定する。
-pub(super) const CRI_IMAGE_STORE_SUBDIR: &str = ".cri/images";
 
 /// macOS ホストで既定の image root を拒否するときの固定文言（#2431 案 A・MAC-4）。
 pub(super) const MSG_MACOS_NO_DEFAULT: &str = "default image root is not defined on a macOS host by design; pass --image-root or use the Linux guest path";
@@ -127,11 +124,5 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.code(), ErrorCode::Unimplemented);
         assert_eq!(e.message(), MSG_WINDOWS_NO_DEFAULT);
-    }
-
-    /// OCI-7: plugin-cri の `IMAGES_DIR` と一致させる契約の値を固定する。
-    #[test]
-    fn oci7_cri_image_store_subdir_matches_plugin_cri() {
-        assert_eq!(CRI_IMAGE_STORE_SUBDIR, ".cri/images");
     }
 }

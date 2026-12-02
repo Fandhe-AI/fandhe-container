@@ -1032,8 +1032,11 @@ async fn reclaim_restarting_dead_plugin(
     ChildGuard,
     RuntimeServiceClient<Channel>,
     reclaim::ReclaimReport,
+    Option<Channel>,
 ) {
     let slot = std::cell::RefCell::new(Some(guard));
+    // 起動し直したときの新しい Channel（呼び出し元が ImageService のクライアントを作り直す）。
+    let fresh = std::cell::RefCell::new(None);
     // 判断と回収 2 回は共有部品（#4326）。起動し直すときだけ、旧 guard を drop（kill と回収）してから新しい guard を入れる。
     let rr = reclaim::reclaim_restarting(
         &mut c,
@@ -1049,12 +1052,13 @@ async fn reclaim_restarting_dead_plugin(
             let mut g = spawn_server_inherit_env(plugin_bin, new_sock);
             let ch = connect_when_ready_with(new_sock, Some(&mut g), config).await;
             *slot.borrow_mut() = Some(g);
+            *fresh.borrow_mut() = Some(ch.clone());
             RuntimeServiceClient::new(ch)
         },
     )
     .await;
     let guard = slot.into_inner().expect("plugin guard is always kept");
-    (guard, c, rr.into_final())
+    (guard, c, rr.into_final(), fresh.into_inner())
 }
 
 /// 環境を引き継いで `bin` の本番バイナリを spawn する（段 C 用。`XDG_RUNTIME_DIR`・`DBUS_SESSION_BUS_ADDRESS` 等を
@@ -1101,11 +1105,39 @@ const FULL_IMAGE: &str = "docker.io/library/busybox:1.36";
 /// 実機前提試験の全体の watchdog。
 const FULL_WATCHDOG: Duration = Duration::from_secs(900);
 
+/// `FULL_IMAGE` のタグで `RemoveImage` を呼ぶ（段 R）。
+async fn remove_image_by_tag(images: &mut ImageServiceClient<Channel>) -> Result<(), PluginError> {
+    call_with_deadline(
+        images.remove_image(cri::RemoveImageRequest {
+            image: Some(image_spec(FULL_IMAGE)),
+        }),
+        RPC_DEADLINE,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// `FULL_IMAGE` のタグで引いた `ImageStatus` の在庫（無ければ `None`）。
+async fn image_status_by_tag(images: &mut ImageServiceClient<Channel>) -> Option<cri::Image> {
+    call_with_deadline(
+        images.image_status(cri::ImageStatusRequest {
+            image: Some(image_spec(FULL_IMAGE)),
+            verbose: false,
+        }),
+        RPC_DEADLINE,
+    )
+    .await
+    .expect("image status")
+    .into_inner()
+    .image
+}
+
 /// `production_binary_full_lifecycle_real` の本体 1 試行（#4285）。同じ metadata・トークンで何度走らせても、前の試行の記録が
 /// 回収されていなければ `ALREADY_EXISTS` で落ちる。`inject` のときは Start と Running の確認の直後に固定文言で panic する。
 /// 作った ID は台帳へ登録し、Remove に成功したら外す。`guarded` の `tokio::spawn` で走らせるため `'static + Send`。
 async fn full_lifecycle_scenario(
     mut c: Client,
+    mut images: ImageServiceClient<Channel>,
     token: String,
     ledger: reclaim::Ledger,
     image_ref: String,
@@ -1184,6 +1216,14 @@ async fn full_lifecycle_scenario(
         st.image_ref
     );
 
+    // 段 R（CRI-1・CRI-2・OCI-7・#4651）: 参照が残る間の RemoveImage は拒否され、在庫に残る。
+    let err = remove_image_by_tag(&mut images)
+        .await
+        .expect_err("RemoveImage must be rejected while a container references the image");
+    assert_eq!(err.code(), PluginErrorCode::FailedPrecondition, "{err:?}");
+    let kept = image_status_by_tag(&mut images).await;
+    assert_eq!(kept.map(|i| i.id), Some(image_ref.clone()));
+
     call_with_deadline(
         c.stop_container(cri::StopContainerRequest {
             container_id: id.clone(),
@@ -1198,6 +1238,11 @@ async fn full_lifecycle_scenario(
 
     remove_container(&mut c, &id).await.expect("remove");
     reclaim::forget_container(&ledger, &id);
+    // 段 R: 参照が外れた後の RemoveImage は成功し、タグで引けなくなる（blob は残るので後続の pull は回数を変えない）。
+    remove_image_by_tag(&mut images)
+        .await
+        .expect("RemoveImage after RemoveContainer");
+    assert_eq!(image_status_by_tag(&mut images).await, None);
     // 共有の状態ルートの他の記録に依らないよう、自分の sandbox とトークンで絞った件数を見る。
     let left = call_with_deadline(
         c.list_containers(cri::ListContainersRequest {
@@ -1224,6 +1269,8 @@ async fn full_lifecycle_scenario(
 /// 正規化タグが `ImageStatus`・`ListImages` に見える → ホストの network namespace の sandbox → **タグで** CreateContainer →
 /// StartContainer（`CONTAINER_RUNNING`）→ StopContainer（`CONTAINER_EXITED`）→ RemoveContainer → StopPodSandbox → RemovePodSandbox
 /// の一連が成功する。
+/// 段 R（CRI-1・CRI-2・OCI-7・#4651）: 参照が残る間の `RemoveImage` は `FAILED_PRECONDITION` で在庫に残り、RemoveContainer の後は
+/// 成功して `ImageStatus` から消える。pull 済みのイメージを使い、pull の回数は変えない。
 ///
 /// 残骸の回収（#4285・#4142 と同じ 2 層）: pull は 1 回だけで、本体（[`full_lifecycle_scenario`]）を 2 回走らせる。1 回目は
 /// Start と Running の確認の直後に注入した失敗で落とし、台帳とトークン label で絞った回収が自分の 1 件ずつを消すことを具体値で
@@ -1304,6 +1351,7 @@ async fn production_binary_full_lifecycle_real() {
         let r1 = reclaim::guarded(
             full_lifecycle_scenario(
                 c.clone(),
+                images.clone(),
                 token.clone(),
                 ledger.clone(),
                 image_ref.clone(),
@@ -1312,7 +1360,7 @@ async fn production_binary_full_lifecycle_real() {
             b1,
         )
         .await;
-        let (g1, c1, rep1) = reclaim_restarting_dead_plugin(
+        let (g1, c1, rep1, ch1) = reclaim_restarting_dead_plugin(
             guard,
             c,
             &ledger,
@@ -1324,6 +1372,9 @@ async fn production_binary_full_lifecycle_real() {
         .await;
         guard = g1;
         c = c1;
+        if let Some(ch) = ch1 {
+            images = ImageServiceClient::new(ch);
+        }
         if let Some(line) = reclaim::left_line(FULL_TEST, &rep1) {
             eprintln!("{line}");
         }
@@ -1352,6 +1403,7 @@ async fn production_binary_full_lifecycle_real() {
         let r2 = reclaim::guarded(
             full_lifecycle_scenario(
                 c.clone(),
+                images.clone(),
                 token.clone(),
                 ledger.clone(),
                 image_ref.clone(),
@@ -1360,7 +1412,7 @@ async fn production_binary_full_lifecycle_real() {
             b2,
         )
         .await;
-        let (g2, c2, rep2) = reclaim_restarting_dead_plugin(
+        let (g2, c2, rep2, _) = reclaim_restarting_dead_plugin(
             guard,
             c,
             &ledger,

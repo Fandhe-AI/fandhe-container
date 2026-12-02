@@ -22,7 +22,7 @@
 
 ## 想定済みの土台（導入時にバージョンをユーザー承認）
 
-- `libc`（=0.2.189。用途は自前の FFI 宣言の機械照合に限り、dev-dependencies のみ。製品コードの syscall・ioctl は各 crate の `sys` の自前宣言で行う。#1318・2026-10-12 のオーナー判断）
+- `libc`（=0.2.189。用途は自前の FFI 宣言の機械照合と試験での呼び出しに限り、dev-dependencies のみ。製品コードの syscall・ioctl は各 crate の `sys` の自前宣言で行う。#1318・2026-10-12 のオーナー判断。配置先の crate は #3290〔2026-11-13〕、試験での呼び出しは #4937〔2026-11-24。対象は #3290 と同じ crate と、承認時点の io の `libc::listen`〕で承認。配置先の一覧は [from-scratch-policy](../../docs/design/from-scratch-policy.md)「許容依存リスト」）
 - `nix` は土台に含めない（どの crate も使っていない。2026-10-15 のオーナー判断で不採用。必要になったら改めて承認を得る。[from-scratch-policy](../../docs/design/from-scratch-policy.md)「不採用の記録」）
 - `objc2-virtualization`（macOS Virtualization.framework の橋渡し層の土台。MAC 系）
 - `windows-sys`（Windows API）

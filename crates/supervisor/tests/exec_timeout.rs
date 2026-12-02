@@ -216,13 +216,13 @@ mod linux {
             || -> Result<ExecOutcome, TraitError> {
                 Err(TraitError::new(
                     ErrorCode::PermissionDenied,
-                    "exec stage SetNs: denied\nsecond line",
+                    "exec stage set_ns: denied\nsecond line",
                 ))
             },
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::PermissionDenied);
-        assert_eq!(err.message(), "exec stage SetNs: denied second line");
+        assert_eq!(err.message(), "exec stage set_ns: denied second line");
     }
 
     /// worker が panic で終わったら、結果なしの異常終了として `Internal`（成功を装わない）。
@@ -237,7 +237,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert!(
             err.message()
-                .starts_with("exec stage Spawn: the exec worker ended abnormally"),
+                .starts_with("exec stage spawn: the exec worker ended abnormally"),
             "{}",
             err.message()
         );
@@ -326,7 +326,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert_eq!(
             err.message(),
-            "exec stage Spawn: the worker result was not received in time"
+            "exec stage spawn: the worker result was not received in time"
         );
         assert!(
             elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(5),

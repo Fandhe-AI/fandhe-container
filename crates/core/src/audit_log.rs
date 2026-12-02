@@ -97,7 +97,7 @@
 //! - **worker の失敗**（worker の `err` 行。`exec::record_exec_worker_rejection_at`）: `err` 行の段の欄は
 //!   `IsolationStage::as_str` のトークンで、親は `IsolationStage::from_token` で引き直してそのまま記録の `stage` に載せる
 //!   （恒等の写像で、第 2 の対応表は持たない）。worker は違反を伴うときだけ `ExecError::stage` を運ぶ。bundle の rootfs の
-//!   固定の拒否〔`RootfsPinError`〕は段を持たないため、利用者向けメッセージ（`exec stage Validate:`）と同じ出所の
+//!   固定の拒否〔`RootfsPinError`〕は段を持たないため、利用者向けメッセージ（`exec stage validate:`）と同じ出所の
 //!   `Validate` を呼び出した段として運ぶ。欄の無い旧形式の行・未知のトークン・違反なしで段ありは
 //!   壊れた行として拒否し、記録しない（fail-closed）。違反ありで段なしは受理し、段を捏造せず段なしで記録する
 //!

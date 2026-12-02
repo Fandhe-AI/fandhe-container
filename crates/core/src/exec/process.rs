@@ -1449,7 +1449,7 @@ fn do_execve(entry: &Entrypoint, _exe: &ExecutableFd) -> SysError {
 ///
 /// launch の `F <step>`（`PrePivotStep` の 14 段）に対応する exec の段は無い（exec は pivot しない）。
 /// worker 側の段（`SetNs`・`CgroupJoin`・`Rlimits`・`CapabilityDrop`・`NoNewPrivs`・`Landlock`・`Seccomp`。fork の前）の
-/// 失敗は supervisor の `err` 行の `TraitError`（`exec stage {:?}: <message>`）で届き、`SetupFailed` には載らない。
+/// 失敗は supervisor の `err` 行の `TraitError`（`exec stage <段名>: <message>`。段名は `IsolationStage::as_str`）で届き、`SetupFailed` には載らない。
 /// launch の `E` 行は、この語彙のうち上表の `close_fds` から `stdio_null` の 11 段だけを受け（それ以外は親が
 /// `Malformed` にする）、加えて launch だけの段 `verify_caller`・`restriction_evidence`・`verify_root` を運ぶ
 /// （`launch_status::ExecPhaseStep`。#2895）。

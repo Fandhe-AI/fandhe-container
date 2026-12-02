@@ -133,7 +133,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::FailedPrecondition);
         assert_eq!(
             err.message(),
-            "exec stage SetNs: the process held by the launch pidfd is not the recorded exec target \
+            "exec stage set_ns: the process held by the launch pidfd is not the recorded exec target \
              (violation: exec_target/exec_target_pidfd_mismatch, SUP-6)"
         );
     }
@@ -150,7 +150,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::FailedPrecondition);
         assert_eq!(
             err.message(),
-            "exec stage SetNs: the exec target is not PID 1 of a directly nested PID namespace \
+            "exec stage set_ns: the exec target is not PID 1 of a directly nested PID namespace \
              (violation: exec_target/exec_target_not_nested_pid1, SUP-6)"
         );
     }

@@ -35,7 +35,7 @@
 //!   重ね（`nsenter --user --mount --root=/ --wd=/proc/<pid>/root/data -- mount -t tmpfs ... .`。root は host のまま、
 //!   cwd だけがコンテナの `/data` のマウント）、`/proc/<pid>/mountinfo` で重なり（マウント ID が launch の記録の `mnt_id`
 //!   と異なる tmpfs が上に載ること）を確かめたうえで exec し、`FailedPrecondition`・
-//!   `exec stage Landlock: landlock_mount_identity_mismatch ...`・監査 1 件（層 `mount`・理由
+//!   `exec stage landlock: landlock_mount_identity_mismatch ...`・監査 1 件（層 `mount`・理由
 //!   `landlock_mount_identity_mismatch`・path なし・container_id 一致）・コマンド未起動を照合する
 //! - シナリオ A（成功経路）: `config.json` の `process.user` が uid 1000・gid 1000・`additionalGids` [3000, 2000] の
 //!   コンテナを start し、Running の記録に cgroup の配置・`launch_isolation`・`rlimits` が載ることを確かめる。そのうえで
@@ -1401,7 +1401,7 @@ mod linux {
             assert_eq!(rejected.error.code(), ErrorCode::FailedPrecondition);
             let message = rejected.error.message();
             assert!(
-                message.starts_with("exec stage Landlock: landlock_mount_identity_mismatch")
+                message.starts_with("exec stage landlock: landlock_mount_identity_mismatch")
                     && message.ends_with(
                         "(violation: mount_target/landlock_mount_identity_mismatch, CORE-5)"
                     ),

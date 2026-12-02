@@ -146,7 +146,7 @@ mod linux {
         ExecRequest::new("/bin/true", ["true"]).expect("request")
     }
 
-    const REJECTION: &str = "exec stage SetNs: the exec target is not PID 1 of a directly nested PID namespace \
+    const REJECTION: &str = "exec stage set_ns: the exec target is not PID 1 of a directly nested PID namespace \
          (violation: exec_target/exec_target_not_nested_pid1, SUP-6)";
 
     /// SEC-4・SUP-6: 拒否 1 回 = レコード 1 件。層 `exec_target`・理由コード・パスなし・親（自）プロセスの PID。
@@ -312,7 +312,7 @@ mod linux {
     }
 
     /// worker の中で `reject_own_root` を `/` に対して呼んだときの実際の拒否（種別 `rootfs_pivot`）。
-    const ROOTFS_REJECTION: &str = "exec stage Validate: rootfs must not be the host root '/' \
+    const ROOTFS_REJECTION: &str = "exec stage validate: rootfs must not be the host root '/' \
          (violation: rootfs_pivot/rootfs_is_host_root, CORE-1)";
 
     /// 本番と同じ worker の中で、core の `reject_own_root` に自分の `/` を rootfs として渡す（必ず拒否される）。
@@ -449,7 +449,7 @@ mod linux {
             assert_eq!(
                 rejected.error.message(),
                 format!(
-                    "exec stage Validate: rootfs changed after validation \
+                    "exec stage validate: rootfs changed after validation \
                      (violation: mount_target/{reason}, CORE-1)"
                 )
             );

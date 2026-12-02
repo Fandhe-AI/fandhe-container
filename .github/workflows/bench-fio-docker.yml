@@ -5,11 +5,6 @@ name: Bench fio vs Docker
 # 必須チェックではない。PR・push の check-run を増やさないため workflow_dispatch だけで動かす。
 on:
   workflow_dispatch:
-  # 一時: PR の間に 1 回計測するため。マージ前に外す
-  pull_request:
-    paths:
-      - ".github/workflows/bench-fio-docker.yml"
-      - "scripts/bench/fio_bind_compare.sh"
 
 permissions:
   contents: read

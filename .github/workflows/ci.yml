@@ -1885,7 +1885,7 @@ jobs:
 
       # pod_holder_provider_real（`crates/plugin-cri/tests/pod_holder_provider_real.rs`。CRI-2・CORE-1・SEC-5・REPAIR-5・REPAIR-12・#2877・H6）:
       # plugin-cri の本番の保持役 provider（`ProductionPodHolder`）を本物の supervisor の bin の `pod-holder` モードで通す実機前提テスト
-      # （harness = false。シナリオ A〜D と最終行の 5 行）。supervisor の bin を先にビルドし（試験バイナリが `target/<profile>/` の隣から探す）、
+      # （harness = false。シナリオ A〜G と最終行の 8 行。G は #4611 の uts）。supervisor の bin を先にビルドし（試験バイナリが `target/<profile>/` の隣から探す）、
       # 試験自身の watchdog が 240 秒のため、補助 540 秒・ステップ 10 分とし、試験の watchdog、補助、ステップ、ジョブの順を保つ。
       # 上で緩和した AppArmor の sysctl を使い回す。委譲スコープでは包まない。新しいジョブ・check-run・sudo・permissions は増やさない。
       - name: pod_holder_provider_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
@@ -1915,8 +1915,8 @@ jobs:
             "${PHPR_BIN}" --ignored
           scripts/check-success-lines.sh --name pod_holder_provider_real \
             --src crates/plugin-cri/tests/pod_holder_provider_real.rs --log "${log}" \
-            --select '^pod_holder_provider_real: (scenario [A-F] ok:|the production pod holder provider works)' \
-            --min 7 \
+            --select '^pod_holder_provider_real: (scenario [A-G] ok:|the production pod holder provider works)' \
+            --min 8 \
             --forbid 'pod_holder_provider_real: ignored' --forbid 'not applicable' --forbid 'PRECONDITION FAILED' \
             --forbid 'WATCHDOG EXPIRED' --forbid 'root=true' --forbid 'FAILED' --summary
 

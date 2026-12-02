@@ -217,7 +217,7 @@ mod linux {
             }
             Err(_) => return ExitCode::from(5),
         };
-        if let Err(e) = establish_pod_namespaces(privilege, source) {
+        if let Err(e) = establish_pod_namespaces(privilege, source, None) {
             eprintln!("control establish failed: {:?} {}", e.code(), e.message());
             return ExitCode::from(4);
         }

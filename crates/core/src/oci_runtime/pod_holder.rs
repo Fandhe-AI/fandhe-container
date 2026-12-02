@@ -1,5 +1,5 @@
-//! pod の保持役が、pod で共有する user・ipc・net・mount namespace を確立する公開 API(Linux 限定。
-//! CRI-2・CORE-3・SEC-5・NET-2。#2870・#4808。設計は #2838 と `docs/design/pod-namespace-holder.md`)。
+//! pod の保持役が、pod で共有する user・ipc・net・mount・uts namespace を確立する公開 API(Linux 限定。
+//! CRI-2・CORE-3・SEC-5・NET-2。#2870・#4808・#4608。設計は #2838 と `docs/design/pod-namespace-holder.md`)。
 //!
 //! # 役割と呼び出し元
 //!
@@ -12,13 +12,23 @@
 //!
 //! # 手順(権限モデルの解決は launch と同じ `resolve_privilege` を使う)
 //!
-//! 1. 入口の検査(すべて副作用の前): 単一スレッド・`RootfulHostRoot` の拒否・入力元の整合
-//! 2. user(写像つき)→ ipc → net → mount の順に作る(mount は pod の userns が所有し、`/` は再帰 private。#4808)。`RootlessSingleId` は `exec::isolate` の `unshare(2)` 1 回、
+//! 1. 入口の検査(すべて副作用の前): hostname の再検査・単一スレッド・`RootfulHostRoot` の拒否・入力元の整合
+//! 2. user(写像つき)を作り、続けて ipc・net・mount(hostname を渡したときは uts も)を作る(mount は pod の userns が所有し、`/` は再帰 private。#4808)。`RootlessSingleId` は `exec::isolate` の `unshare(2)` 1 回、
 //!    `RootlessSubordinateIds` は `exec::isolate_rootless_subordinate`(holder・mapper 経由。呼び出しプロセスは
 //!    dumpable にならない。#2374)
 //! 3. `/proc/self/{uid,gid}_map` を読み戻し、計画と **完全一致** することを照合する(不一致は成功値を返さない)
-//! 4. ipc・net・mount の所有者が新しい user namespace であることを fd で照合し(`NS_GET_USERNS`)、各 namespace の
-//!    素性を報告する
+//! 4. ipc・net・mount(・uts)の所有者が新しい user namespace であることを fd で照合し(`NS_GET_USERNS`)、各
+//!    namespace の素性を報告する
+//!
+//! # uts と hostname(#4608。U1)
+//!
+//! hostname を渡すと uts namespace も作り、`sethostname` してから所有と素性を照合する。uts は ipc・net・mount と
+//! 同じ `unshare(2)` のフラグで作る(`RootlessSingleId` は user と合わせた 1 回、範囲写像は holder の user namespace
+//! へ入った後の残りの 1 回)。どちらの経路でもカーネルが新しい user namespace を所有者にするため、設計の
+//! 「net の後に `unshare(CLONE_NEWUTS)`」と所有・素性は変わらない(照合は手順 4)。hostname は呼び出し元(保持役。
+//! U2・#4610)が検証済みの値を渡すが、ここでもコンテナの hostname と同じ [`crate::exec::Hostname::new`] の規則
+//! (空・`HOST_NAME_MAX` の 64 バイト超・`[A-Za-z0-9-.]` 以外〔NUL を含む〕を拒否)で副作用の前に再検査する。
+//! `None` は uts を作らない(保持役が hostname を渡すようになる U2 までの経過。REPAIR-3)。
 //!
 //! # pod-init の空の root(#4808。O2)
 //!
@@ -49,6 +59,7 @@
 //! # 未実装・残余(REPAIR-3)
 //!
 //! - 保持役のプロセス(`pod-holder` モード。READY フレーム・終了条件・fd の整理)は #2874
+//! - 保持役から hostname を渡し READY に uts の素性を載せるのは U2(#4610)。`NamespaceJoin` の uts は U4(#4609)
 //! - `NamespaceJoin` の net 対応(user + ipc + net の join)は #2872
 //! - `RootfulHostRoot` は #2241 の決定（D1 A）で恒久拒否し `PermissionDenied`
 //!
@@ -60,7 +71,7 @@ use super::SubordinateIdSource;
 use super::launcher::{SubordinateIds, resolve_privilege};
 use super::namespace_join::identity_plain as identity;
 use crate::exec::{
-    IdMapping, IsolationConfig, IsolationPrivilege, Namespace, NamespaceSet, plan,
+    Hostname, IdMapping, IsolationConfig, IsolationPrivilege, Namespace, NamespaceSet, plan,
     plan_rootless_subordinate,
 };
 use crate::rootless::{IdKind, ProcHandle, RootlessError, TargetPid};
@@ -77,6 +88,7 @@ const MSG_TIMEOUT: &str = "the pod holder namespaces were not established within
 const MSG_DENIED: &str = "permission denied while establishing the pod holder namespaces";
 const MSG_PRECONDITION: &str = "a precondition for the pod holder namespaces was not met";
 const MSG_FAILED: &str = "failed to establish the pod holder namespaces";
+const MSG_HOSTNAME: &str = "the pod holder hostname is invalid";
 
 /// nsfs 上の namespace の素性(`st_dev`・`st_ino`)。保持役の READY フレームの材料(#2874)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +120,7 @@ pub struct PodHolderNamespaces {
     ipc: NamespaceIdentity,
     net: NamespaceIdentity,
     mnt: NamespaceIdentity,
+    uts: Option<(NamespaceIdentity, Hostname)>,
 }
 
 impl PodHolderNamespaces {
@@ -144,6 +157,16 @@ impl PodHolderNamespaces {
     /// 新しい mount namespace の素性(所有者は [`Self::user`]。`/` は再帰 private。#4808)。
     pub fn mnt(&self) -> NamespaceIdentity {
         self.mnt
+    }
+
+    /// 新しい uts namespace の素性(所有者は [`Self::user`]。hostname を渡さなかったときは `None`。#4608)。
+    pub fn uts(&self) -> Option<NamespaceIdentity> {
+        self.uts.as_ref().map(|(id, _)| *id)
+    }
+
+    /// uts namespace に `sethostname` した検証済みの hostname(hostname を渡さなかったときは `None`。#4608)。
+    pub fn hostname(&self) -> Option<&str> {
+        self.uts.as_ref().map(|(_, h)| h.as_str())
     }
 
     /// `lo` が up か。作成直後に up にできなければ確立自体が失敗するため、成功値では常に `true`(NET-2)。
@@ -211,6 +234,16 @@ fn verify_id_maps(
     Ok(())
 }
 
+/// hostname の再検査(純関数)。規則はコンテナの hostname と同じ [`Hostname::new`](上限は `HOST_NAME_MAX` の
+/// 64 バイト。`include/uapi/linux/utsname.h` の `__NEW_UTS_LEN`)。拒否は値を含まない固定文言の `InvalidArgument`。
+fn check_hostname(hostname: Option<&str>) -> Result<Option<Hostname>, TraitError> {
+    hostname
+        .map(|h| {
+            Hostname::new(h).map_err(|_| TraitError::new(ErrorCode::InvalidArgument, MSG_HOSTNAME))
+        })
+        .transpose()
+}
+
 /// `ExecError` を固定文言の `TraitError` へ写す(code は保つ。パス・errno・値は外へ出さない)。
 fn map_exec_error(e: &crate::exec::ExecError) -> TraitError {
     let message = match e.code {
@@ -222,16 +255,20 @@ fn map_exec_error(e: &crate::exec::ExecError) -> TraitError {
     TraitError::new(e.code, message)
 }
 
-/// pod で共有する user(写像つき)・ipc・net namespace を確立し、照合して素性を返す。
+/// pod で共有する user(写像つき)・ipc・net・mount namespace(`hostname` を渡したときは uts も)を確立し、照合して
+/// 素性を返す。
 ///
 /// 呼び出し元は保持役(H2・#2874)。権限モデルの解決は launch と同じ(`RootlessSingleId` は `subordinate_ids` を
-/// 渡さない、`RootlessSubordinateIds` は必須。取り違えは `InvalidArgument`)。契約(単一スレッド・機密なし・失敗時は
-/// プロセスを破棄・`lo` を up にする)はモジュール doc を参照。
+/// 渡さない、`RootlessSubordinateIds` は必須。取り違えは `InvalidArgument`)。`hostname` は副作用の前に再検査し、
+/// 不正なら `InvalidArgument`(#4608)。契約(単一スレッド・機密なし・失敗時はプロセスを破棄・`lo` を up にする)は
+/// モジュール doc を参照。
 pub fn establish_pod_namespaces(
     privilege: IsolationPrivilege,
     subordinate_ids: Option<SubordinateIdSource>,
+    hostname: Option<&str>,
 ) -> Result<PodHolderNamespaces, TraitError> {
-    // 1. 入口の検査(すべて副作用の前)。
+    // 1. 入口の検査(すべて副作用の前)。hostname は純関数の検査なので最初に見る。
+    let hostname = check_hostname(hostname)?;
     if !sys::self_is_single_threaded() {
         return Err(TraitError::new(
             ErrorCode::FailedPrecondition,
@@ -241,13 +278,18 @@ pub fn establish_pod_namespaces(
     check_request(privilege)?;
     let (euid, egid) = (sys::effective_uid(), sys::effective_gid());
     let subordinate = resolve_privilege(privilege, subordinate_ids, euid, egid)?;
+    let mut namespaces = NamespaceSet::empty()
+        .with(Namespace::User)
+        .with(Namespace::Ipc)
+        .with(Namespace::Net)
+        .with(Namespace::Mount);
+    if hostname.is_some() {
+        namespaces = namespaces.with(Namespace::Uts);
+    }
+    // `sethostname` は `unshare_and_configure` が uts を作った後に行う(`plan` が uts なしの hostname を拒否する)。
     let config = IsolationConfig {
-        namespaces: NamespaceSet::empty()
-            .with(Namespace::User)
-            .with(Namespace::Ipc)
-            .with(Namespace::Net)
-            .with(Namespace::Mount),
-        hostname: None,
+        namespaces,
+        hostname: hostname.clone(),
     };
     let (expected_uid, expected_gid) = expected_id_maps(euid, egid, subordinate.as_ref());
 
@@ -286,11 +328,17 @@ pub fn establish_pod_namespaces(
     let ipc = open_self_ns(c"/proc/self/ns/ipc")?;
     let net = open_self_ns(c"/proc/self/ns/net")?;
     let mnt = open_self_ns(c"/proc/self/ns/mnt")?;
+    let uts = hostname
+        .map(|h| open_self_ns(c"/proc/self/ns/uts").map(|fd| (fd, h)))
+        .transpose()?;
     let user_id = identity(user.as_fd())?;
     if user_id == before_user {
         return Err(TraitError::new(ErrorCode::PermissionDenied, MSG_NOT_NEW));
     }
-    for fd in [&ipc, &net, &mnt] {
+    for fd in [&ipc, &net, &mnt]
+        .into_iter()
+        .chain(uts.as_ref().map(|(fd, _)| fd))
+    {
         let owner = sys::ns_owner_userns(fd.as_fd()).map_err(|e| match e {
             sys::SysError::Os(errno) if errno == sys::EPERM => {
                 TraitError::new(ErrorCode::PermissionDenied, MSG_NOT_OWNED)
@@ -310,6 +358,9 @@ pub fn establish_pod_namespaces(
         ipc: ident(identity(ipc.as_fd())?),
         net: ident(identity(net.as_fd())?),
         mnt: ident(identity(mnt.as_fd())?),
+        uts: uts
+            .map(|(fd, h)| identity(fd.as_fd()).map(|id| (ident(id), h)))
+            .transpose()?,
     })
 }
 
@@ -803,10 +854,48 @@ mod tests {
     /// libtest はマルチスレッドのため、確立は副作用なしで `FailedPrecondition`(固定文言)。
     #[test]
     fn core3_2870_multi_threaded_caller_is_rejected() {
-        let err = establish_pod_namespaces(IsolationPrivilege::RootlessSingleId, None)
+        let err = establish_pod_namespaces(IsolationPrivilege::RootlessSingleId, None, Some("pod"))
             .expect_err("multi-threaded");
         assert_eq!(err.code(), ErrorCode::FailedPrecondition);
         assert_eq!(err.message(), MSG_MULTI_THREADED);
+    }
+
+    /// CRI-2・SEC-5: 不正な hostname(空・64 バイト超・NUL・規則外)は、単一スレッドの検査より前に固定文言の
+    /// `InvalidArgument` で拒否する(libtest はマルチスレッドなので、`FailedPrecondition` でないことが副作用の前の証跡)。
+    #[test]
+    fn cri2_sec5_4608_invalid_hostname_is_rejected_first() {
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            long.as_str(),
+            "pod\0a",
+            "pod/a",
+            "-pod",
+            "pod..a",
+            "pod.",
+        ] {
+            let err =
+                establish_pod_namespaces(IsolationPrivilege::RootlessSingleId, None, Some(bad))
+                    .expect_err("invalid hostname");
+            assert_eq!(err.code(), ErrorCode::InvalidArgument, "{bad:?}");
+            assert_eq!(err.message(), MSG_HOSTNAME, "{bad:?}");
+        }
+        // 64 バイトちょうどと通常の名前は受理し、`None` は uts を作らない。
+        let max = format!("{}.{}", "a".repeat(31), "b".repeat(32));
+        assert_eq!(max.len(), 64);
+        assert_eq!(
+            check_hostname(Some(&max))
+                .expect("64 bytes")
+                .map(|h| h.as_str().to_owned()),
+            Some(max.clone())
+        );
+        assert_eq!(
+            check_hostname(Some("pod-a.ns"))
+                .expect("valid")
+                .map(|h| h.as_str().to_owned()),
+            Some("pod-a.ns".to_owned())
+        );
+        assert_eq!(check_hostname(None), Ok(None));
     }
 
     /// rootful は #2241 の決定で恒久拒否（`PermissionDenied`）。

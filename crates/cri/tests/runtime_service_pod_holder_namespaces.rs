@@ -36,6 +36,8 @@ struct PerSandboxHolder {
     force_pid: Mutex<Option<u32>>,
     /// 真なら pod の pid ns の素性つきの保持役を返す（pid を共有する sandbox。#4817）。
     share_pid: Mutex<bool>,
+    /// 真なら pod の uts の素性つきの保持役を返す（hostname を渡した sandbox。#4612）。
+    share_uts: Mutex<bool>,
 }
 
 impl PerSandboxHolder {
@@ -46,6 +48,7 @@ impl PerSandboxHolder {
             exited: Mutex::new(false),
             force_pid: Mutex::new(None),
             share_pid: Mutex::new(false),
+            share_uts: Mutex::new(false),
         })
     }
     fn pid_of(&self, sandbox_id: &str) -> u32 {
@@ -63,13 +66,19 @@ impl PodNamespaceHolderProvider for PerSandboxHolder {
             .lock()
             .unwrap()
             .insert(req.sandbox_id.to_owned(), pid);
-        if !*self.share_pid.lock().unwrap() {
+        let share_pid = *self.share_pid.lock().unwrap();
+        let share_uts = *self.share_uts.lock().unwrap();
+        if !share_pid && !share_uts {
             return Ok(PodHolder::new(pid.try_into().unwrap()));
         }
         let ns = |ino| NamespaceIdentity { dev: 4, ino };
-        let identity = HolderIdentity::new(pid, 1, ns(11), ns(12), ns(13), shm_id())
-            .and_then(|i| i.with_pid_ns(ns(14)))
-            .unwrap();
+        let mut identity = HolderIdentity::new(pid, 1, ns(11), ns(12), ns(13), shm_id()).unwrap();
+        if share_pid {
+            identity = identity.with_pid_ns(ns(14)).unwrap();
+        }
+        if share_uts {
+            identity = identity.with_uts(ns(15)).unwrap();
+        }
         Ok(PodHolder::from_identity(identity))
     }
     fn release(&self, _sandbox_id: &str, _timeout: Duration) -> Result<(), CriError> {
@@ -96,6 +105,9 @@ struct Seen {
     net_path: Option<String>,
     /// 生成した config の pid の path（#4817）。
     pid_path: Option<String>,
+    /// 生成した config の uts の path と `hostname`（#4612）。
+    uts_path: Option<String>,
+    hostname: Option<String>,
 }
 
 #[derive(Default)]
@@ -135,6 +147,8 @@ impl BundleProvider for RecordingBundles {
             supplied_net: req.pod_namespaces.map(|p| p.net().to_owned()),
             net_path: ns_path(&value, "network"),
             pid_path: ns_path(&value, "pid"),
+            uts_path: ns_path(&value, "uts"),
+            hostname: value["hostname"].as_str().map(str::to_owned),
         });
         // bundle のパスは絶対パスで返す（Windows はドライブ接頭辞を要する。CLI-1）。
         let root = if cfg!(windows) {
@@ -216,6 +230,7 @@ fn sandbox_config(name: &str) -> PodSandboxConfig {
             namespace: "ns".into(),
             attempt: 0,
         }),
+        hostname: format!("host-{name}"),
         ..Default::default()
     }
 }
@@ -464,6 +479,53 @@ async fn cri2_4817_pid_is_joined_only_when_the_holder_has_a_pid_namespace() {
         Some(format!("/proc/{}/ns/pid_for_children", holder.pid_of(&shared)).as_str())
     );
     assert_eq!(seen[1].ipc_path, Some(paths(holder.pid_of(&shared)).1));
+}
+
+/// CRI-2・CORE-3・SEC-5・#4612: 素性に pod の uts がある保持役の sandbox では、コンテナの config の uts が自分の
+/// 保持役の `/proc/<pid>/ns/uts` へ join し `hostname` を出さない。素性に uts の無い保持役（hostname を渡さなかった・
+/// 検証の無い構成）では path なしのまま `hostname` を出す。
+#[tokio::test]
+async fn cri2_4612_uts_is_joined_only_when_the_holder_has_a_uts_namespace() {
+    let holder = PerSandboxHolder::new();
+    let bundles = Arc::new(RecordingBundles::default());
+    let svc = service(&holder, &bundles, true);
+    let plain = run(&svc, "plain").await;
+    *holder.share_pid.lock().unwrap() = true;
+    let pid_only = run(&svc, "pid-only").await;
+    *holder.share_uts.lock().unwrap() = true;
+    let shared = run(&svc, "shared").await;
+    let other = run(&svc, "other").await;
+    for (sb, name) in [
+        (&plain, "c1"),
+        (&pid_only, "c2"),
+        (&shared, "c3"),
+        (&other, "c4"),
+    ] {
+        create(&svc, sb, name, BTreeMap::new()).await.unwrap();
+    }
+    let seen = bundles.seen();
+    assert_eq!(seen.len(), 4);
+    for (s, want_sb, host) in [
+        (&seen[0], &plain, "host-plain"),
+        (&seen[1], &pid_only, "host-pid-only"),
+    ] {
+        assert_eq!(&s.sandbox_id, want_sb);
+        assert_eq!(s.uts_path, None);
+        assert_eq!(s.hostname.as_deref(), Some(host));
+    }
+    for (s, own, other) in [(&seen[2], &shared, &other), (&seen[3], &other, &shared)] {
+        assert_eq!(&s.sandbox_id, own);
+        assert_eq!(
+            s.uts_path,
+            Some(format!("/proc/{}/ns/uts", holder.pid_of(own)))
+        );
+        assert_ne!(
+            s.uts_path,
+            Some(format!("/proc/{}/ns/uts", holder.pid_of(other)))
+        );
+        assert_eq!(s.hostname, None);
+        assert_eq!(s.user_path, Some(paths(holder.pid_of(own)).0));
+    }
 }
 
 /// コンテナの ipc と mounts を指定して作る（#4823）。

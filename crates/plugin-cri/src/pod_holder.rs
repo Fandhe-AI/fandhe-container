@@ -36,8 +36,8 @@
 //! 保持役は `observe_process_start`（`/proc/<pid>/stat` の読み取りだけ）で終了済みを確かめるに留め、再採用はしない（要確認事項 1 の
 //! (a) は未採用）。rootful（uid 0）は #2241 の決定どおり `PERMISSION_DENIED` で恒久的に拒否する。
 //! uts（#4611・U3）: sandbox の hostname が空でなければ `--hostname` で渡し、READY の uts を `/proc/<pid>/ns/uts` と照合して
-//! 素性に載せる（記録ファイルには書かない。再採用した記録の素性は uts を持たない）。uts の path を bundle へ渡す配線と
-//! hostname の抑止は U5（#4612）で未実装のため、作った uts へコンテナはまだ join しない。
+//! 素性に載せる（記録ファイルには書かない。再採用した記録の素性は uts を持たない）。ipc を join するコンテナは、cri が
+//! 素性の uts から作る path で保持役の uts へ join し、config の hostname を出さない（U5・#4612）。
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;

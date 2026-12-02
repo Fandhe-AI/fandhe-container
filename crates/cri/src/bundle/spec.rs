@@ -26,6 +26,8 @@
 //!   `/dev/shm` は ipc を join し CRI mounts に `/dev/shm` が無いときだけ pod の tmpfs を共有する（条件は `shares_pod_shm`。
 //!   config.json には出さず、Start が `StartRequest` の pod shm として渡す。CRI-2・CORE-3・SEC-1・#4823）。それ以外は core がコンテナごとの tmpfs を載せる。`/proc/<pid>` を
 //!   Create の時点で書く方式は pid の再利用で別 pod の namespace へ入り得る（SEC-1）ため採らない。
+//!   uts は ipc を join し保持役が pod の uts を持つ（sandbox の hostname が空でない）ときだけ `/proc/<pid>/ns/uts` へ
+//!   join し、config.json に `hostname` を出さない（保持役が設定済み。network の `NODE` でも同じ。CRI-2・CORE-3・#4612）。
 //! - network namespace: `POD` / `CONTAINER` は `{"type":"network"}` を出す。`POD` で pod の netns のパスを受けたとき
 //!   （[`build_runtime_config_with_pod_netns`]。`NetworkPlugin` 経由で作って結線した netns。#2675・NET-1）は
 //!   `{"type":"network","path":…}` にする。保持役のパスがあり ipc も join するときは保持役の `/proc/<pid>/ns/net` を出す
@@ -525,6 +527,8 @@ pub struct PodNamespacePaths {
     net: String,
     /// 保持役の `pid_for_children`（保持役が pod の pid ns を持つときだけ。#4817）。
     pid: Option<String>,
+    /// 保持役の uts namespace（保持役が pod の uts を持つときだけ。#4612）。
+    uts: Option<String>,
 }
 
 /// `/proc/<pid>/ns/<kind>` と完全一致するパスから pid を取り出す。pid は 1 以上 `i32::MAX` 以下の正準な
@@ -572,6 +576,7 @@ impl PodNamespacePaths {
                 ipc: ipc.to_owned(),
                 net: net.to_owned(),
                 pid: None,
+                uts: None,
             }),
             _ => Err(CriError::internal("invalid pod namespace path")),
         }
@@ -585,6 +590,17 @@ impl PodNamespacePaths {
         let pid = holder_pid_of(&self.user, "user")
             .ok_or_else(|| CriError::internal("invalid pod namespace path"))?;
         self.pid = Some(format!("/proc/{pid}/ns/pid_for_children"));
+        Ok(self)
+    }
+
+    /// 保持役が pod の uts namespace を持つとき、`/proc/<pid>/ns/uts` を足す（CRI-2・CORE-3・SEC-5・#4612）。
+    ///
+    /// pid は user のパスと同じ保持役の pid から導く（#2776 の契約）。呼び出し側は、記録の素性に uts がある（provider が
+    /// READY の uts を照合した。#4611）ときだけ呼ぶ。sandbox の hostname が空なら保持役は uts を作らず、ここも呼ばれない。
+    pub fn with_uts_namespace(mut self) -> Result<Self, CriError> {
+        let pid = holder_pid_of(&self.user, "user")
+            .ok_or_else(|| CriError::internal("invalid pod namespace path"))?;
+        self.uts = Some(format!("/proc/{pid}/ns/uts"));
         Ok(self)
     }
 
@@ -607,6 +623,11 @@ impl PodNamespacePaths {
     /// pod の pid namespace のパス（`/proc/<pid>/ns/pid_for_children`。保持役が pid ns を持たなければ `None`。#4817）。
     pub fn pid(&self) -> Option<&str> {
         self.pid.as_deref()
+    }
+
+    /// pod の uts namespace のパス（`/proc/<pid>/ns/uts`。保持役が uts を持たなければ `None`。#4612）。
+    pub fn uts(&self) -> Option<&str> {
+        self.uts.as_deref()
     }
 }
 
@@ -1074,9 +1095,12 @@ fn namespaces<'a>(
         kind: "mount",
         path: None,
     });
+    // uts: ipc を join し保持役が pod の uts を持つときだけ join する（#4612。core は uts の join を user＋ipc の組に足す形で
+    // しか受けない）。network の `NODE` でも保持役の uts に入る（containerd はホストの uts に入るので差になる。rootless では
+    // 初期 userns が所有するホストの uts へ入れないため）。保持役が uts を持たない（hostname が空）ならコンテナごとの uts。
     out.push(NamespaceOut {
         kind: "uts",
-        path: None,
+        path: join.and_then(PodNamespacePaths::uts),
     });
     // user: 常に新しい namespace（SEC-5）。ipc を join するときは pod の user namespace に入る
     // （非特権では所有する user namespace ごとでなければ ipc に入れない）。写像の指定は未実装（#2240）。
@@ -1775,6 +1799,13 @@ fn build_inner(
         }
     }
     let namespaces = namespaces(ns_opts, pod, pod_netns)?;
+    // pod の uts へ join するときは hostname を出さない（保持役が設定済みで、core は uts の path と hostname の併記を
+    // 拒否する。#4612）。値の検査（`check_hostname`）は join の有無によらず済ませてある。
+    let hostname = hostname.filter(|_| {
+        !namespaces
+            .iter()
+            .any(|n| n.kind == "uts" && n.path.is_some())
+    });
     // 二次防御: net.* を受けたのに network エントリが保持役の netns でなければ fail-closed（判定の食い違い。#4406・SEC-1）。
     if has_net_sysctl {
         let expected = pod.map(PodNamespacePaths::net);

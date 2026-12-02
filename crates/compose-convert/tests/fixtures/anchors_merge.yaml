@@ -26,7 +26,7 @@ services:
   web:
     <<: *common
     restart: "no"
-    flag: yes
+    flag: yes  # yamllint disable-line rule:truthy
   api:
     command: serve
     <<: *common

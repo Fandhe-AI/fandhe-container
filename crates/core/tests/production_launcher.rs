@@ -121,6 +121,13 @@
 //!   否定: 素性が違う期待値は init が `PermissionDenied` で拒否して起動せず、user の join と pid が違う pod shm は start が
 //!   `InvalidArgument`（`pod_join_path_malformed` 1 件）で拒否し、状態は Created のまま子が残らない。成功行
 //!   `production_launcher: pod shared /dev/shm mounted (scenario=W-shm ...)`
+//! - シナリオ W-uts（pod の user・ipc・uts namespace への join。#4609・CRI-2・CORE-3・SEC-5・SEC-4）: 固有の hostname を持つ
+//!   コンテナ A を保持役の代わりにし、config の `hostname` を持たない B の `linux.namespaces` の `user`・`ipc`・`uts` に
+//!   `/proc/<A の pid>/ns/{user,ipc,uts}` を入れて start する。B のプローブの hostname が A のものと一致し、B の `ns/uts` が
+//!   A と同一で、監査に `pod_join_accepted_user_ipc_uts` が 1 件残る。否定: `hostname` との併用は `InvalidArgument`、
+//!   uts に A の ipc を指すと `InvalidArgument`（`pod_join_not_namespace_file`）、別コンテナ（別 user namespace）の uts は
+//!   `PermissionDenied`（`pod_join_uts_owner_mismatch`）で、状態は Created のまま。成功行
+//!   `production_launcher: pod shared uts namespace joined (scenario=W-uts ...)`
 //! - root で実行された場合: 主経路は非 root（SEC-5）。launch が拒否され、状態が Created に戻り、子が残らないことだけを
 //!   照合する（コンテナ内 root をホスト root へ写す起動は試さない）
 //!
@@ -1444,6 +1451,7 @@ mod linux {
         scenario_w_pod_ipc_join(&env, tag);
         scenario_w_net_pod_network_join(&env, tag);
         scenario_w_shm_pod_dev_shm(&env, tag);
+        scenario_w_uts_pod_hostname(&env, tag);
         scenario_pinned_netns_join(&env, tag);
         scenario_l_working_dir(&env, tag);
         scenario_m_n_working_dir_refused(&env, tag);
@@ -4554,6 +4562,170 @@ mod linux {
             assert_eq!(count_records(&sink, "pod_join_path_malformed"), 1);
             println!(
                 "production_launcher: pod shared /dev/shm mounted (scenario=W-shm content shared both ways, nosuid nodev noexec size=65536k, foreign identity and holder refused)"
+            );
+        }));
+        finish_started(a, verified);
+        assert!(
+            eventually(|| children_of_self().is_empty()),
+            "no child may remain after terminate"
+        );
+    }
+
+    /// 書き出した `config.json` の `hostname` を差し替える（`None` は欄ごと消す。シナリオ W-uts）。
+    fn patch_hostname(bundle: &Bundle, hostname: Option<&str>) {
+        let path = bundle.dir.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("json");
+        let object = config.as_object_mut().expect("config object");
+        match hostname {
+            Some(h) => object.insert("hostname".to_owned(), json!(h)),
+            None => object.remove("hostname"),
+        };
+        std::fs::write(&path, serde_json::to_vec(&config).expect("serialize")).expect("write");
+    }
+
+    /// W-uts: B の `linux.namespaces` に A の user・ipc と `uts_path` の uts を入れて start を試みる。`hostname` が偽なら
+    /// config の `hostname` を消す（uts の path と併用できないため）。
+    fn try_start_uts_member(
+        env: &Env,
+        launcher: &Arc<dyn ProcessLauncher>,
+        label: &str,
+        id: &ContainerId,
+        user_ipc_pid: impl std::fmt::Display,
+        uts_path: &str,
+        hostname: bool,
+    ) -> Result<
+        fandhe_container_core::oci_runtime::StartedContainer,
+        fandhe_container_core::oci_runtime::OciRuntimeError,
+    > {
+        let bundle = Bundle::new(label);
+        let ld = make_rootfs(&bundle.rootfs(), true);
+        write_config(&bundle, &ld, &[], json!([]));
+        if !hostname {
+            patch_hostname(&bundle, None);
+        }
+        patch_namespaces(
+            &bundle,
+            json!([
+                {"type": "pid"}, {"type": "mount"},
+                {"type": "ipc", "path": format!("/proc/{user_ipc_pid}/ns/ipc")},
+                {"type": "user", "path": format!("/proc/{user_ipc_pid}/ns/user")},
+                {"type": "uts", "path": uts_path}
+            ]),
+        );
+        do_create(env, &bundle, id);
+        wait_single_thread();
+        start(
+            &env.store,
+            &env.recorder,
+            launcher,
+            &StartRequest::new(id.clone()),
+            &timeouts(),
+        )
+    }
+
+    /// シナリオ W-uts: pod の user・ipc・uts namespace への join（#4609・CRI-2・CORE-3・SEC-5・SEC-4。モジュール doc）。
+    ///
+    /// 保持役の代わりの A は固有の hostname を持つ。B は config の `hostname` を持たないため、join しなければ自分の uts は
+    /// ホストの複製で hostname はホストのものになる。B の hostname が A のものに一致することで join を判別する。
+    fn scenario_w_uts_pod_hostname(env: &Env, tag: u32) {
+        const POD_HOSTNAME: &str = "fandhe-pod-uts";
+        let sink = Arc::new(MemSink(std::sync::Mutex::new(Vec::new())));
+        let sink_dyn: Arc<dyn AuditSink> = sink.clone();
+        let member: Arc<dyn ProcessLauncher> = Arc::new(
+            ProductionLauncher::builder()
+                .privilege(IsolationPrivilege::RootlessSingleId)
+                .audit_sink(sink_dyn)
+                .build()
+                .expect("build launcher for the pod member"),
+        );
+        let a_bundle = Bundle::new("wu-a");
+        let ld = make_rootfs(&a_bundle.rootfs(), true);
+        write_config(&a_bundle, &ld, &[], json!([]));
+        patch_hostname(&a_bundle, Some(POD_HOSTNAME));
+        let a_id = ContainerId::new(format!("plwua{tag}")).expect("id");
+        do_create(env, &a_bundle, &a_id);
+        wait_single_thread();
+        let a = start(
+            &env.store,
+            &env.recorder,
+            &env.launcher,
+            &StartRequest::new(a_id.clone()),
+            &timeouts(),
+        )
+        .unwrap_or_else(|e| panic!("start A failed: {:?} {}", e.code(), e.message()));
+        let a_pid = a.process().pid();
+        let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let a_lines = wait_probe_lines(&a);
+            assert_eq!(value_of(&a_lines, "HOSTNAME"), POD_HOSTNAME);
+            let a_uts = format!("/proc/{a_pid}/ns/uts");
+
+            // 正常: A の user・ipc・uts に B が join し、B の hostname は A のもの。
+            let b_id = ContainerId::new(format!("plwub{tag}")).expect("id");
+            let b = try_start_uts_member(env, &member, "wu-b", &b_id, a_pid, &a_uts, false)
+                .unwrap_or_else(|e| panic!("start B failed: {:?} {}", e.code(), e.message()));
+            let b_pid = b.process().pid();
+            let b_verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let b_lines = wait_probe_lines(&b);
+                assert_eq!(value_of(&b_lines, "HOSTNAME"), POD_HOSTNAME);
+                for shared in ["user", "ipc", "uts"] {
+                    assert_eq!(
+                        ns_link(b_pid, shared),
+                        ns_link(a_pid, shared),
+                        "B must share A's {shared} namespace"
+                    );
+                }
+                for own in ["pid", "mnt"] {
+                    assert_ne!(
+                        ns_link(b_pid, own),
+                        ns_link(a_pid, own),
+                        "B must have its own {own} namespace"
+                    );
+                }
+                assert_eq!(count_records(&sink, "pod_join_accepted_user_ipc_uts"), 1);
+            }));
+            finish_started(b, b_verified);
+
+            // 否定: いずれも fork の前に拒否され、状態は Created のまま子が残らない。
+            let refuse = |label: &str, uts: &str, hostname: bool, want: ErrorCode| -> String {
+                let id = ContainerId::new(format!("pl{label}{tag}")).expect("id");
+                let Err(err) = try_start_uts_member(env, &member, label, &id, a_pid, uts, hostname)
+                else {
+                    panic!("{label}: the uts join must be refused");
+                };
+                assert_eq!(err.code(), want, "{label}: {}", err.message());
+                assert_eq!(state_of(&env.store, &id), ContainerState::Created);
+                err.message().to_owned()
+            };
+            // hostname との併用は InvalidArgument（監査なし。他の InvalidArgument と文言で区別する）。
+            assert_eq!(
+                refuse("wur1", &a_uts, true, ErrorCode::InvalidArgument),
+                "hostname cannot be combined with a uts namespace path"
+            );
+            // 種別違い（uts に A の ipc）は InvalidArgument。
+            refuse(
+                "wur2",
+                &format!("/proc/{a_pid}/ns/ipc"),
+                false,
+                ErrorCode::InvalidArgument,
+            );
+            assert_eq!(count_records(&sink, "pod_join_not_namespace_file"), 1);
+            // 別のコンテナ（別 user namespace）の uts は PermissionDenied（取り違え）。
+            let c_id = ContainerId::new(format!("plwuc{tag}")).expect("id");
+            let c = start_net_holder(env, &env.launcher, "wu-c", &c_id);
+            let c_pid = c.process().pid();
+            let c_verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                refuse(
+                    "wur3",
+                    &format!("/proc/{c_pid}/ns/uts"),
+                    false,
+                    ErrorCode::PermissionDenied,
+                );
+                assert_eq!(count_records(&sink, "pod_join_uts_owner_mismatch"), 1);
+            }));
+            finish_started(c, c_verified);
+            println!(
+                "production_launcher: pod shared uts namespace joined (scenario=W-uts user, ipc and uts shared with the holder hostname, hostname with uts, wrong type and foreign uts refused)"
             );
         }));
         finish_started(a, verified);

@@ -107,7 +107,8 @@ exec-test-support = ["fandhe-container-core/exec-test-support"]
 # macOS の VM 保持役（src/vm_keeper.rs）。core の `plugin` feature は有効にしない（#2278・MAC-4・PLUG-3）。
 vm-keeper = ["dep:fandhe-container-plugin"]
 # start-status-test-support: `SupervisorLaunch::resolve_beside_with_status`（`/proc/self/status` の読み取りだけを差し替える入口）を有効にする。
-# plugin-cri の feature `rootful-test-support` 経由でのみ有効にし、製品のビルドには含めない（SEC-5・#4709・REPAIR-12）。依存は増えない。
+# 有効にする経路は試験用だけ: cli の feature `start-status-test-support`・plugin-cri の feature `rootful-test-support`・
+# supervisor 自身の dev-dependency（下記）。製品のビルドには含めない（SEC-5・#4709・REPAIR-12）。依存は増えない。
 start-status-test-support = []
 
 # 自己参照の dev-dependency（core の escape-probe と同じ仕組み。外部クレートの追加ではない）: supervisor 自身の

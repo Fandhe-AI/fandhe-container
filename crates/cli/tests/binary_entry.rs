@@ -1338,6 +1338,8 @@ fn sec5_4709_start_rootful_status_is_permission_denied_with_exit_6() {
         let facts = json_lines_contract::check_stream(&out.stderr, 4096).expect("one json line");
         assert_eq!(facts.len(), 1, "{uid}");
         assert_eq!(facts[0].str_of("code"), Some("PERMISSION_DENIED"), "{uid}");
+        // 拒否は偽 systemd-run の呼び出しより前に起きる（呼ばれると wrapper.argv が作られる）。
+        assert!(!dir.join("wrapper.argv").exists(), "{uid}");
     }
 
     // 注入ファイルが上限超過・通常ファイルでない（ディレクトリ）なら、読めない扱いで FAILED_PRECONDITION（5）の固定文言になる。
@@ -1362,6 +1364,7 @@ fn sec5_4709_start_rootful_status_is_permission_denied_with_exit_6() {
             ),
             "{bad:?}"
         );
+        assert!(!dir.join("wrapper.argv").exists(), "{bad:?}");
     }
 
     // 対照: 注入の uid を試験プロセス自身の実 uid（偽 user マネージャのソケットの実の所有者と一致。非 0）にすると、

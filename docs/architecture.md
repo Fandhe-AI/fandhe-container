@@ -270,7 +270,7 @@ microVM の OS ごとのバックエンド（KVM・Hypervisor.framework・WHP）
 - 採らなかった案: `crates/microvm-windows` の新設、`crates/platform-windows` への配置。いずれも [crate-naming.md](design/crate-naming.md) の確定一覧（REPAIR-1）を変えることになるため採らない
 - WHP の FFI の宣言方法（既存の `windows-sys`〔=0.61.2〕へ feature `Win32_System_Hypervisor` を足すか、自前宣言か）は実装の計画時に決める。feature の追加はユーザー承認を経る（[dependency-policy](../.claude/rules/dependency-policy.md)）
 - Hypervisor.framework の FFI は `sys` の自前宣言（`#[link(name = "Hypervisor", kind = "framework")]`）とし、新しい依存を足さない。TASK-192 は #4 の決定どおり `src/sys/hvf.rs` の自前宣言で実装し、新しい依存は足していない（TASK-192.20・#3802 の再実行で確認。[microvm-dependencies.md](design/microvm-dependencies.md)）。これは Agent の判断であり、オーナーの承認対象は WHP のみとする
-- microVM の FFI は各 crate の `sys` の自前宣言とし、`libc` は dev-dependencies の機械照合のみに使う。`nix` は採用しない（MVM-4）
+- microVM の FFI は各 crate の `sys` の自前宣言とし、`libc` は dev-dependencies の機械照合と試験での呼び出し（#4937）だけに使う。`nix` は採用しない（MVM-4）
 - WHP は引き続き将来オプションで、MVP には実装しない（MVM-5・WIN-6）
 
 本書で断定しない事項:

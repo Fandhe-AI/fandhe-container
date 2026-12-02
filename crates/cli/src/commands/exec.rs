@@ -15,7 +15,9 @@
 //!    監査なしで実行する経路は無い。SEC-4）。supervisor へ接続する前に作るのは、監査できない exec のために pidfd を
 //!    複製させないため
 //! 4. supervisor の制御チャネルから起動時 pidfd の複製を受け取る（`ExecPidfdSource`。`state.json` の pid から
-//!    `pidfd_open` する縮退はしない。SEC-1）
+//!    `pidfd_open` する縮退はしない。SEC-1）。失敗の `code` はそのまま写す: 接続できたが `Hello` を返さない
+//!    supervisor は `TIMEOUT`、接続できない・存在しない supervisor は `UNAVAILABLE`。期限切れ（REPAIR-5）と不在
+//!    （SUP-8。exec は拒否する SUP-6）を利用者が区別できるよう揃えない（#4704。supervisor の `control::client` の doc）
 //! 5. `run_command_with_pidfd_output_notify` を呼ぶ（監査 sink を必須引数として渡す。env は `config.json` の `process.env` の上に
 //!    2 で読んだ launch 時 env、その上に `--env` を重ねる）。exec 子 cgroup の排他作成の直後（worker の fork 前）に、4 の
 //!    接続で supervisor へ cgroup の名前を通知し ack を待つ。通知に失敗したら cgroup を消して exec しない（fail-closed）

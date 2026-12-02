@@ -25,6 +25,12 @@
 //! 絶対期限（`CLOCK_MONOTONIC`）を載せ、サーバの受信が遅れても送信期限が延びないようにする。期限の残りが余裕
 //! 以下なら接続せずに `Timeout` を返す（送らない）。
 //!
+//! 「接続できたが `Hello` を返さない相手」は期限で `Timeout`、「接続できない・存在しない相手」（ソケットが無い・
+//! 残骸だけ・`Hello` 前に切断）は `Unavailable` とし、両者を揃えない（#4634 のオーナー判断・#4704）。呼び出し側
+//! （CLI の `exec` ほか）が、期限切れ（REPAIR-5）と supervisor の不在（SUP-8。exec は縮退せず拒否する SUP-6）を
+//! `code` だけで区別できるようにするため。照合は `tests/control_exec_handover.rs` の
+//! `sup6_sup8_repair5_4704_*` と `sup6_sup8_sec4_2766_absent_supervisor_is_unavailable`。
+//!
 //! 非 Linux では同名の型が `Unimplemented` を返す（CLI に `cfg` を持ち込まないため）。
 
 use std::num::NonZeroU32;
@@ -510,7 +516,8 @@ mod linux {
             .set_write_timeout(Some(write_limit))
             .map_err(|_| unavailable())?;
 
-        // Hello（サーバが接続元の検証を通した合図）。
+        // Hello（サーバが接続元の検証を通した合図）。届かずに期限が来たら `Timeout`、Hello 前の切断は `Unavailable`
+        // （期限切れと不在を区別する。SUP-6・SUP-8・REPAIR-5・#4704。理由はモジュール doc）。
         let mut head = [0u8; HEADER_LEN];
         read_exact_until(&mut stream, &mut head, deadline).map_err(|e| io_error(&e))?;
         FrameHeader::decode(&head)

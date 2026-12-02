@@ -474,7 +474,7 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | 観点 | 確認内容 | 優先度 |
 | ---- | ---- | ---- |
 | 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか（`.claude/rules/japanese-style.md`） | P2 |
-| Conventional Commits | コミットメッセージを `git log <merge-base>..<head>` で読めたときは、Conventional Commits 形式か、type/scope が英語で説明文が日本語か、scope が変更した crate の短縮名と合うかを見る（`.claude/rules/conventional-commits.md`。読めないときは指摘しない）。書式（type の種類・scope の括弧・行長）は commit-msg フックと CI の commitlint（`make lint-commits`・`commitlint.config.mjs`）も確かめる。PR タイトルは AI レビューに届かないため、形式と説明文が日本語であることはマージする担当が確かめる | P2 |
+| Conventional Commits | コミットメッセージを `git log <merge-base>..<head>` で読めたときは、Conventional Commits 形式か、type/scope が英語で説明文が日本語か、scope が変更した crate に対して `.claude/rules/conventional-commits.md` の scope の表（`platform`・`stack` のように複数 crate をまとめる scope を含む）と省略の条件（複数 crate に跨る変更での scope の省略・主たる対象の選択）に合うかを見る（読めないときは指摘しない）。`git merge` が作る既定のマージコミット（`Merge branch '...' into ...` 等）は、commitlint の `defaultIgnores` と同じく対象から除く。書式（type の種類・scope の括弧・行長）は commit-msg フックと CI の commitlint（`make lint-commits`・`commitlint.config.mjs`）も確かめる。PR タイトルは AI レビューに届かないため、形式と説明文が日本語であることはマージする担当が確かめる | P2 |
 
 ### CI・ワークフロー
 

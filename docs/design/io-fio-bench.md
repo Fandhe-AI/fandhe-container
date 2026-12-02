@@ -272,6 +272,10 @@ Docker 2 行の `target_kind` は、コンテナ内で実行した fio の出力
 
 IOPS 倍率（candidate ÷ baseline。`make fio-baseline-ratio` の `ratios.iops.value`）: **未計測（fandhe 経路の公開と実機実測を待つ）**。
 
+### CI の仮想機での参考計測（#5056）
+
+`.github/workflows/bench-fio-docker.yml`（`workflow_dispatch` のみ）が `scripts/bench/fio_bind_compare.sh` で、ubuntu の GitHub ホステッド runner 上の `docker_bind_mount` と `fandhe_bind_mount`（rootless の CLI で起動したコンテナのカーネルの bind mount）を `direct=1`・`direct=0` で 1 回ずつ測り、IOPS と Docker 比を Step Summary と artifact に出す。両側とも runner の同じ fio のバイナリを rootfs に入れて使う。fandhe 側は I/O 共有プロトコル（IO-1）を通らないため、上の表の `fandhe_shared_mount` 行は埋めない。仮想機での 1 回の値は参考値で、合否・目標値の判定には使わない。
+
 ### 参考値（条件が違うため比較できない）
 
 PoC（Linux 実機。PoC linux-real-machine）で得られた fio 値を参考として記録するが、計測条件（`--direct=0`・`--size=64m`・`--runtime=15`・`--name=randwrite`）が本スクリプトの契約（`direct=1`・`size=256m`・`runtime=30`・`end_fsync=1`・`ioengine=psync`）と異なるため、上記の倍率の分母には使わない。

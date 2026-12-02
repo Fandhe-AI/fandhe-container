@@ -1258,12 +1258,12 @@ mod linux {
             &["--root", &root_s, "start", &map_id_s],
             START_TIMEOUT,
         )?;
-        let (op, code) = op_and_code(&out.stderr)?;
+        let (op, code, message) = error_fields(&out.stderr)?;
         if out.code != Some(2)
             || !out.stdout.is_empty()
             || op != "start"
             || code != "INVALID_ARGUMENT"
-            || error_message(&out.stderr)? != ID_MAPPINGS_MESSAGE
+            || message != ID_MAPPINGS_MESSAGE
         {
             return Err(format!(
                 "start with id mappings: want exit 2 op=start code=INVALID_ARGUMENT message {ID_MAPPINGS_MESSAGE:?}, got {:?} stdout={:?} stderr={:?}",
@@ -1294,7 +1294,9 @@ mod linux {
             "the id-mapping supervisor to exit",
         )?;
         // 残存の確認は、試行に固有の証跡（追跡した supervisor の終了〔上の待ち〕と、記録済みの cgroup）に絞る。
-        // `/proc` の全 PID の走査は、無関係なプロセスの読み取り拒否（`hidepid` 等）で合否が揺れるため使わない。
+        // `wait_supervisor_exit` は `/proc` の走査（`cmdline` を読めない PID は一致なし扱い）で、終了待ちにだけ使う。
+        // `/proc` の全 PID の走査は、無関係なプロセスの読み取り拒否（`hidepid` 等）で合否が揺れるため残存の判定には
+        // 使わず、読み取りの失敗を区別する `cgroup.events`・`cgroup.procs` で判定する。
         // 起動途中（exec 前・rootfs の切り替え前）の子も cgroup のメンバーとして捉えられる。supervisor の `prepare` が
         // 配置を記録してから拒否するため、記録は残る（docs/api/id-mappings.md）。cgroup v2 はメンバーのいる cgroup を
         // 削除できないため、cgroup が消えていればメンバーは居ない。残っていれば子孫の cgroup を含めて `cgroup.procs` が
@@ -1482,6 +1484,7 @@ mod linux {
     }
 
     /// stderr がちょうど 1 行で、その全体が JSON オブジェクトとして読めることを共有検査器で確かめ、
+    /// `event` が `oci_runtime_error`（ライフサイクル操作の失敗の形。ERR-2）であることを照合して、
     /// トップレベルの `op`・`code`・`message` を返す（入れ子・壊れた JSON・複数行は拒否。ERR-1・ERR-4・REPAIR-12）。
     fn error_fields(stderr: &str) -> Result<(String, String, String), String> {
         let facts = super::json_lines_contract::check_stream(
@@ -1497,11 +1500,13 @@ mod linux {
                 .map(str::to_string)
                 .ok_or_else(|| format!("no top-level string {k} in {stderr:?}"))
         };
+        let event = get("event")?;
+        if event != "oci_runtime_error" {
+            return Err(format!(
+                "event: want oci_runtime_error, got {event:?} in {stderr:?}"
+            ));
+        }
         Ok((get("op")?, get("code")?, get("message")?))
-    }
-
-    fn error_message(stderr: &str) -> Result<String, String> {
-        error_fields(stderr).map(|(_, _, m)| m)
     }
 
     fn op_and_code(stderr: &str) -> Result<(String, String), String> {

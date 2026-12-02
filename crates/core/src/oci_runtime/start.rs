@@ -2853,6 +2853,23 @@ mod tests {
         reject_config_id_mappings(&parsed).expect("empty arrays are accepted");
     }
 
+    /// SEC-5・CORE-6・TASK-40（#4911）: 空配列の `uidMappings` / `gidMappings` は start の経路でも拒否されず、
+    /// launcher が 1 回呼ばれて Running になる。成功する start は rootfs の固定を要するため Linux 限定（#2817）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec5_core6_start_accepts_empty_config_id_mappings() {
+        let name = "idmap-empty";
+        let (b, store) = created(name);
+        let mut cfg = valid_config();
+        cfg["linux"]["uidMappings"] = json!([]);
+        cfg["linux"]["gidMappings"] = json!([]);
+        b.write_config(&cfg);
+        let launcher = RecordingLauncher::new(false);
+        let record = run(&store, &launcher, name).expect("start");
+        assert_eq!(record.status().state(), ContainerState::Running);
+        assert_eq!(launcher.calls(), 1);
+    }
+
     /// OCI-1・SEC-5: `process.cwd` と非 root の `process.user`（uid・gid）は start で拒否せず、検証済みの値として
     /// launcher へ渡る（適用は子と launcher が行う）。`cwd` の正規化と、`..` を含む `cwd` の拒否も確かめる。
     #[cfg(target_os = "linux")]

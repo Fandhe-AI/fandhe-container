@@ -198,7 +198,7 @@ pub fn evaluate(f: &LauncherFindings) -> UserScopeReport {
             return report(diag(
                 Notice,
                 "LAUNCHER_CHECK_SKIPPED_AS_ROOT",
-                "the privileged launcher checks were skipped because this process runs as root; rootful start is not supported",
+                "the privileged launcher checks were skipped because this process runs as root; start as root is permanently refused by design, and elevated privileges come from the privileged launcher",
                 vec![
                     "Re-run fandhe-container doctor as the unprivileged user that starts containers",
                 ],
@@ -715,8 +715,11 @@ mod tests {
     #[test]
     fn sup14_skips_and_inconclusive() {
         let (out, st) = run(PrivilegeState::Rootful, LauncherState::NotChecked);
-        assert!(out.contains("\"code\":\"LAUNCHER_CHECK_SKIPPED_AS_ROOT\""));
-        assert!(out.ends_with("\"check\":\"launcher\",\"state\":\"rootful\"}\n"));
+        // #4710: 意図した恒久的な拒否を述べる固定文言（値を含まない）を行全体の完全一致で固定する。
+        assert_eq!(
+            out,
+            "{\"severity\":\"notice\",\"code\":\"LAUNCHER_CHECK_SKIPPED_AS_ROOT\",\"message\":\"the privileged launcher checks were skipped because this process runs as root; start as root is permanently refused by design, and elevated privileges come from the privileged launcher\",\"remediation\":[\"Re-run fandhe-container doctor as the unprivileged user that starts containers\"],\"check\":\"launcher\",\"state\":\"rootful\"}\n"
+        );
         assert_eq!(st, DoctorExitStatus::Ok);
         let (out, st) = run(PrivilegeState::Unreadable, LauncherState::NotChecked);
         assert!(out.contains("\"code\":\"LAUNCHER_CHECK_INCONCLUSIVE\""));

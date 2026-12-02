@@ -249,7 +249,7 @@ pub fn evaluate(f: &UserScopeFindings) -> UserScopeReport {
                 diagnostics: vec![diag(
                     Notice,
                     "USER_SCOPE_CHECK_SKIPPED_AS_ROOT",
-                    "the systemd-run and user manager checks were skipped because this process runs as root; rootful start is not supported",
+                    "the systemd-run and user manager checks were skipped because this process runs as root; start as root is permanently refused by design, and elevated privileges come from the privileged launcher",
                     vec![
                         "Re-run fandhe-container doctor as the unprivileged user that starts containers",
                     ],
@@ -761,6 +761,11 @@ mod tests {
         ));
         assert_eq!(codes(&r), ["USER_SCOPE_CHECK_SKIPPED_AS_ROOT"]);
         assert_eq!(r.diagnostics[0].severity, DoctorSeverity::Notice);
+        // #4710: 意図した恒久的な拒否を述べる固定文言（値を含まない）を完全一致で固定する。
+        assert_eq!(
+            r.diagnostics[0].message,
+            "the systemd-run and user manager checks were skipped because this process runs as root; start as root is permanently refused by design, and elevated privileges come from the privileged launcher"
+        );
         assert_eq!(r.exit_status().code(), 0);
 
         let r = evaluate(&findings(

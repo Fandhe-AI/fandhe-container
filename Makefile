@@ -33,7 +33,7 @@ SHELL := /bin/bash
 	crash-summary-check-selftest lib-selftest \
 	vz-virtio-gpu-guest-check-selftest guest-kernel-build guest-kernel-build-selftest guest-initrd-build guest-initrd-build-selftest microvm-test-initrd-build microvm-test-initrd-build-selftest dev-fd-perm-probe dev-fd-perm-probe-selftest third-party-licenses-selftest deny-license-fail-closed-selftest deny-bans-fail-closed-selftest \
 	bench-check-selftest bench-baseline-selftest fio-bench-selftest fio-baseline-ratio-selftest \
-	startup-latency-selftest net-setup-timing-selftest net-throughput-rtt-selftest small-files-compare-selftest mac-small-files-selftest dns-helper-measure-selftest idle-memory-selftest \
+	startup-latency-selftest net-setup-timing-selftest net-throughput-rtt-selftest small-files-compare-selftest fio-bind-compare-selftest mac-small-files-selftest dns-helper-measure-selftest idle-memory-selftest \
 	idle-memory-supervised-selftest supervisor-pss-selftest concurrent-memory-selftest \
 	supervisor-independence-selftest restart-latency-selftest install-launcher-selftest crictl-smoke-selftest docker-hub-ratelimit-probe-selftest repeat-test repeat-test-selftest run-in-user-scope-selftest run-with-deadline-selftest test-bin-watchdog-selftest check-success-lines-selftest check-platform-ci-parts check-platform-ci-parts-selftest deny deny-poc-venus-jig \
 	third-party-licenses install-cargo-about ci bench-check bench-check-manual bench-baseline-manual bench-plugin-boundary \
@@ -238,6 +238,9 @@ net-throughput-rtt-selftest: ## iperf3 スループットと 1 バイト TCP 往
 
 small-files-compare-selftest: ## bind / named volume 比較スクリプトの自己テスト（IO-7・REPAIR-12。実ハーネス不要）
 	@scripts/with-tools.sh jq scripts/bench/small_files_compare_selftest.sh
+
+fio-bind-compare-selftest: ## fio の fandhe / Docker 比較スクリプトの自己テスト（IO-8・REPAIR-12。Linux。実 Docker・fio 不要。#5056）
+	@scripts/with-tools.sh jq scripts/bench/fio_bind_compare_selftest.sh
 
 mac-small-files-selftest: ## MAC-3 小ファイル多数計測スクリプトの自己テスト（REPAIR-12。実 Docker Desktop 不要。#1880）
 	@scripts/with-tools.sh jq scripts/bench/mac_small_files_selftest.sh

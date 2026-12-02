@@ -14,6 +14,7 @@
 //!   タグ・コンテナ参照・blob は変わらない。
 //! - B: stopped のコンテナだけが参照するイメージへの `--force` なしの `image rm` は拒否される。`--force` ありはタグだけを外し
 //!   （`untagged` の 1 行のみ）、config / layer の blob・在庫の manifest・コンテナ参照は残る。
+//! - B2（#4700）: `--force` の後、残った digest から create した Created のコンテナは start できる（running になる）。
 //! - D（#664・TASK-184.2）: 参照するコンテナが無いイメージは `--force` なしの `image rm` で消え、manifest の在庫・config・
 //!   非共有レイヤーの blob もディスクから消える。
 //! - E（#664）: タグなしで stopped / created のコンテナだけが参照するイメージと blob は `image prune` の後も残り、
@@ -53,12 +54,11 @@
 //! blob は 4 KiB の倍数・圧縮されない決定的な擬似乱数・`sync_all` 済みにして、遅延割り当てや圧縮で値が揺れないようにする。
 //! この解釈と 5% の妥当性の確認は人間担当の #668（TASK-184.h1）で行う。
 //!
-//! # 未充足の受け入れ条件（要オーナー判断）
-//! 「`--force` 後に参照元の停止中コンテナを `start` できる」は現行の契約では観測できない。core の `start` は `Created` 以外を
-//! `FAILED_PRECONDITION` で拒否し、CLI に停止したコンテナを再起動する経路が無い。本試験はこの拒否を期待値として固定しない
-//! （B のコンテナには `start` を送らない）。C は残った manifest が参照の登録と起動に使えることの観測で、停止したコンテナ自身の
-//! 再起動ではない（#664 の「prune 後に停止中コンテナ自身を start できる」も同じ理由で未充足）。また `create --image` は展開器なしで、`start` はストアの blob を読まない（#2377）ため、C の成否は
-//! レイヤーが残った証拠にならない。レイヤーの残存は blob ファイルの大きさで直接照合する。
+//! # 停止済みコンテナの start（#4633 の案 A）
+//! 「`--force` 後に停止中コンテナを start できる」は「Created のコンテナの start は `--force` の後も成功する」に読み替え、
+//! B2 で固定する。core の `start` は Created だけを受け、停止済みの start は `FAILED_PRECONDITION` で拒否のまま
+//! （再起動経路は足さない。CORE-1）。Created の参照は `--force` でも使用中として拒否されるため、B2 の create は
+//! タグを外した後に digest で行う。`start` はストアの blob を読まない（#2377）ため、レイヤーの残存は blob の大きさで照合する。
 //!
 //! # 必要環境
 //! Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`（user マネージャ）。
@@ -354,6 +354,9 @@ mod linux {
                 );
                 println!(
                     "local_image_gc: image rm --force on an image used only by a stopped container removed only the tag; config and layer blobs, the manifest entry and the container reference were kept"
+                );
+                println!(
+                    "local_image_gc: image rm --force left the manifest usable; a created container from the untagged digest started and was listed as running"
                 );
                 println!(
                     "local_image_gc: a new container created from the untagged manifest digest started after image prune; restarting the stopped container itself is out of scope (start accepts only created)"
@@ -687,6 +690,38 @@ mod linux {
         expect(
             containers.len() == 1 && tags == [TAG_RUN],
             &format!("running image changed: {containers:?} {tags:?}"),
+        )?;
+
+        // B2（#4700・OCI-7・CLI-1・CORE-1）: `--force` でタグを外した後も、残った manifest の Created のコンテナは start できる。
+        // Created の参照は `--force` でも使用中として拒否されるため、create はタグを外した後に digest で行う。
+        let id_forced = format!("gcforced{pid}");
+        create_container(
+            &env,
+            &mut cleanup,
+            &id_forced,
+            "bundle-forced",
+            &fx_stop.digest(),
+        )?;
+        let forced = start_created(&env, &id_forced)?;
+        let (containers, tags) = references(&env, &fx_stop)?;
+        expect(
+            containers.len() == 2
+                && containers
+                    .iter()
+                    .any(|c| c.ends_with(&format!(".{id_stop}")))
+                && containers
+                    .iter()
+                    .any(|c| c.ends_with(&format!(".{id_forced}")))
+                && tags.is_empty(),
+            &format!("references after start following --force: {containers:?} {tags:?}"),
+        )?;
+        expect_blobs(&env, &fx_stop)?;
+        stop_container(&env, &forced)?;
+        delete_container(&env, &mut cleanup, &forced)?;
+        let (containers, _) = references(&env, &fx_stop)?;
+        expect(
+            containers.len() == 1 && containers[0].ends_with(&format!(".{id_stop}")),
+            &format!("references after deleting the forced container: {containers:?}"),
         )?;
 
         // D（#664・受け入れ条件 1）: 参照するコンテナが無いイメージは `--force` なしで消え、

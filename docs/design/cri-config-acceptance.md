@@ -274,7 +274,7 @@ CRI の `LinuxContainerSecurityContext.capabilities` のうち `drop_capabilitie
 - 入口の順序: CRI（#4793）と CLI の `--cap-add`（#4794）を同時に開けた。stack / compose の `cap_add`（#3611）は CLI の引数へ写す形のため、CLI の後に開ける（#4762 の判断 (4)）
 - 既定外の名前を許可リストに足すときは、名前ごとにオーナー判断を取る。許可リストを広げると、型 `ContainerCapabilities`（既定の部分集合しか作れない）と状態記録の検査の前提も変わる
 - core は `config.json` の `process.capabilities` を解釈する。bounding / effective / permitted の 3 集合が互いに等しく、かつ OCI 既定 14 個の部分集合のときに限り解釈済みとし、launch の `CapabilityDrop` 段へ渡す。型 `ContainerCapabilities` は OCI 既定集合の部分集合しか作れないため、設定から capability を足す経路は無い
-- `config.json` を直接書く経路では、`inheritable` / `ambient` が空でない指定、集合ごとに違う指定、既定外を含む指定は `UnappliedField::ProcessCapabilities` として create / start が `UNIMPLEMENTED` で拒否する。未知名・`CAP_` 接頭辞なし・小文字は `INVALID_ARGUMENT`
+- `config.json` を直接書く経路では、`inheritable` / `ambient` が空でない指定、集合ごとに違う指定、既定外を含む指定は `UnappliedField::ProcessCapabilities` として create / start が `UNIMPLEMENTED` で拒否する。未知名・`CAP_` 接頭辞なし・小文字は `INVALID_ARGUMENT`（この経路の名前は `CAP_` つき大文字の完全一致だけを受ける。core の `Capability::from_name`・試験 `sec1_cri2_capabilities_invalid_inputs_are_rejected`。CRI と CLI の名前の正規化〔大文字小文字を区別せず接頭辞は任意〕とは別）
 - exec は launch 時の分離の記録（`state.json` の `launchIsolation.capabilities`）の集合で再適用し、launch より広い集合を与えない。記録のキーが無い旧記録は、導入前の launch が必ず OCI 既定集合で起動したため OCI 既定集合として扱う。読み込み時は `restrict` で組み直し、未知名・既定外・件数超過は破損（`Internal`）
 - cri は add か drop の指定があるときだけ「OCI 既定 − drop + add」を 3 集合へ書く。どちらも無ければ `process.capabilities` を書かない
 - CLI は `--cap-drop` / `--cap-add` を起動オプション文書（`FCOPT1` の `cap-drop`・`cap-add`）で launch へ渡し、CLI と supervisor の復号のたびに `resolve_add_drop` で組を検証し直す。launch は「`config.json` の集合 − drop + add」で解き、add は `config.json` の集合の中でだけ戻す。`config.json` がすでに既定より狭く add がそれを超える場合は、start が `PERMISSION_DENIED`（`cap-add exceeds the capabilities granted by config.json`）で拒否する（#4794）
@@ -294,7 +294,7 @@ CRI の `LinuxContainerSecurityContext.capabilities` のうち `drop_capabilitie
 
 既知の差:
 
-- 名前の正規化は containerd と**一部食い違う**（containerd `v2.4.2` で照合済み。下記「外部の事実の照合」）。大文字小文字を区別しない点と `ALL` は一致する。食い違いは 2 点で、(1) containerd は名前へ無条件に `CAP_` を前置するため、`CAP_MKNOD` のように接頭辞つきで渡すと `CAP_CAP_MKNOD` になり何も drop されない（エラーにもならない）が、本実装は接頭辞を受けて drop する。(2) containerd は未知の名前を拒否せず無視するが、本実装は `INVALID_ARGUMENT` にする。どちらも本実装のほうが drop する範囲は狭くならない（厳しい側）。挙動を containerd に合わせるか、接頭辞つきを拒否するかは判断事項で、コードは変えていない（追跡: 末尾の表）
+- 名前の正規化は containerd と**一部食い違う**（containerd `v2.4.2` で照合済み。下記「外部の事実の照合」）。大文字小文字を区別しない点と `ALL` は一致する。食い違いは 2 点で、(1) containerd は名前へ無条件に `CAP_` を前置するため、`CAP_MKNOD` のように接頭辞つきで渡すと `CAP_CAP_MKNOD` になり何も drop されない（エラーにもならない）が、本実装は接頭辞を受けて drop する。(2) containerd は未知の名前を拒否せず無視するが、本実装は `INVALID_ARGUMENT` にする。どちらも本実装のほうが drop する範囲は狭くならない（厳しい側）。この挙動の維持は #2812 のオーナー判断（2026-11-13・判断シート節 13・案 A）で決まった。containerd をなぞると `CAP_MKNOD` を渡しても何も drop されず、利用者が落としたつもりの capability が残って分離を弱めるため、厳しい側を保つ
 - 集合ごとに別の値を指定する細かい制御は未対応（未適用として拒否）
 
 ### 既定外を入れない理由と、OCI・Docker の既定との差
@@ -574,7 +574,7 @@ pod の netns の結線（順 13）の最後で、`port_mappings` を `NetworkPl
 
 本実装はどちらにも寄せず `INVALID_ARGUMENT` で拒否する（上記「capabilities の受け入れ方式」の拒否の表）。許可リストが既定 14 個に限られるため、違いが出るのは「drop `CHOWN` と add `CHOWN`」のような組だけ。
 
-食い違い（drop_capabilities の 2 点）は #2812 で追跡する。`spec.rs` のドキュメントコメントは訂正済み。挙動を containerd に合わせるかはオーナー判断待ち（コードは変えていない）。
+食い違い（drop_capabilities の 2 点）は #2812 のオーナー判断（2026-11-13・案 A）で現状維持に決まった。接頭辞つきの名前も受けて drop し、未知名は `INVALID_ARGUMENT` にする。containerd より drop する範囲が狭くならない厳しい側のため（上記「既知の差」）。
 
 ### ContainerStatus・ListContainers の image_ref・image_id（CRI-2・OCI-1。#2831）
 

@@ -208,7 +208,7 @@ PoC: `crates/core/src/oci_runtime/namespace_join.rs` の実機前提試験 `cri2
 - S1（#4821 で実装）: 保持役は段 2 で、pod-init の空の root を作った後・capability を落とす前に、core の `mount_pod_shm` で自分の mount ns の `/dev/shm` に tmpfs を載せる
   - 中身はコンテナの既定の `/dev/shm`（`TmpfsMountSpec::default_dev_shm`。#1654）と同じ定義で、64 MiB・`nosuid,nodev,noexec`・mode 1777
   - 載せ先は `O_NOFOLLOW` で開いた fd のまま `move_mount` へ渡す。載せた後に開き直して、自分のマウントと同じ素性・属性 3 つ・mode を確かめる（fail-closed）。ホストに `/dev/shm` のディレクトリが無い構成では保持役が `FAILED_PRECONDITION` で起動しない
-  - マウントの fd は持たない。READY は版 4（112 バイト）で、tmpfs のルートの `st_dev`・`st_ino` を常に載せる（S2 が保持役の mnt ns へ入って開いた `/dev/shm` を照合する材料）
+  - マウントの fd は持たない。READY は版 4（112 バイト。uts を足した U2・#4610 で版 5・128 バイト）で、tmpfs のルートの `st_dev`・`st_ino` を常に載せる（S2 が保持役の mnt ns へ入って開いた `/dev/shm` を照合する材料）
   - 載せる場所を保持役の mount ns の `/dev/shm` にしたのは Agent の判断（issue は場所を決めていない）。v6.12 の `open_tree` は呼び出し側の今の mount ns に付いたマウントしか複製できない（`check_mnt`）ため、どこにも接続しない tmpfs を fd で持つ方式（pod-init の空の root と同じ形）は S2 で複製できない。付ける先は保持役の ns に既にあるディレクトリが要り、ホストの `/dev/shm` のディレクトリは Linux の標準の構成にあり、保持役自身は使わない。ns は private な複製のため、上に載せてもホストの `/dev/shm` は変わらない
   - S2 の注意: pod の tmpfs が載っていない（保持役が別物・途中で外れた）と、同じパスはホストの `/dev/shm` の tmpfs に解決する。S2 は開いた `/dev/shm` の `(dev, ino)` を READY の値と照合することを必須にする（無いとホストの `/dev/shm` を複製しうる）
 
@@ -228,7 +228,7 @@ PoC: `crates/core/src/oci_runtime/namespace_join.rs` の実機前提試験 `cri2
 #### 実装: S3（#4823）の受け渡し
 
 - 対象: pod の共有 `/dev/shm` を、CRI の `CreateContainer`・`StartContainer` の経路で保持役の素性つきで渡し、S2 の入口（supervisor の `--pod-shm`）へ届ける。S1・S2 の init 側の複製と supervisor の入口（`--pod-shm`）は変えない。core は `StartRequest` の欄と食い違いの検査だけを足す
-- 流れ（cri → plugin-cri → supervisor → core）: 保持役の READY v4 の shm の `(dev, ino)` を `HolderIdentity` の素性として記録し（メモリ上の `SandboxRecord.pod_holder` だけ）、`start_inputs` が Start のロック区間で条件を判定して `StartRequest` の欄へ載せる。plugin-cri は `StartOptions::with_pod_shm` で `--pod-shm <dev>:<ino>:/proc/<保持役の pid>/ns/mnt` に写す。以降は S2 の経路（supervisor の入口 → `LaunchOptions::with_pod_shm` → core の pin と複製）
+- 流れ（cri → plugin-cri → supervisor → core）: 保持役の READY（v4 以降）の shm の `(dev, ino)` を `HolderIdentity` の素性として記録し（メモリ上の `SandboxRecord.pod_holder` だけ）、`start_inputs` が Start のロック区間で条件を判定して `StartRequest` の欄へ載せる。plugin-cri は `StartOptions::with_pod_shm` で `--pod-shm <dev>:<ino>:/proc/<保持役の pid>/ns/mnt` に写す。以降は S2 の経路（supervisor の入口 → `LaunchOptions::with_pod_shm` → core の pin と複製）
 - 受け渡しの運び役は `StartRequest` の欄: cri の `StartOptions` だけでは足りない（cri から plugin-cri への唯一の経路が `ContainerRuntime::start(&StartRequest)` のため）。型は S2 の `PodShmSource` を `core::traits` から再 export する（cri の adapter は `core::traits` だけを参照する契約〔CRI-7〕のため）
 - 検査の二重化: core の `start` は `StartRequest` の欄が `Some` で launcher の指定と食い違えば、予約・fork の前に `FailedPrecondition` で拒否する。core を直接使う経路で欄を黙って無視して共有を落とさないため。欄が `None` なら従来どおり通す（supervisor は argv から launcher にだけ載せ、`StartRequest` には載せないため）
 
@@ -388,7 +388,7 @@ plugin-cri の `ProductionPodHolder`（`crates/plugin-cri/src/pod_holder.rs`）�
 
 あわせて readopt の不具合を直した（H4 の残り）: 保持役の注入下では起動の前に `pending=1`（`network_pending=0`）を書くため、クラッシュ後の再採用が `network_owned=true` に倒すと、pod network provider を差さない本番で Stop・Remove が回収待ちから抜けられなくなる。`network_owned` は `network_pending` だけから導く（`pending_unresolved` には従来どおり数える）。R11（#2940）は #2877 に依存しており循環するため、ここで直した。
 
-未実装（REPAIR-3）: 保持役の pid から `PodNamespacePaths` を作って bundle へ渡す配線（H5・#2876）は配線済みで、POD のコンテナは user・ipc に join する。保持役の netns の bundle への受け渡しも H8（#2878）で実装済み。素性（pid・starttime・ns の dev:ino）の記録と再採用時の終了済みの確認は R11（#2940）で実装済み（再採用した pid からパスやシグナルは作らない。再起動後の保持役の再採用は未採用）。pid の共有（P1〜P8・M1。下の「共有拡張の単位（#2903）」の表）と `/dev/shm` の共有（S0〜S3。S3 は #4823、下の「実装: S3（#4823）の受け渡し」）は、#4607 の判断（2026-11-13）の後に起票して実装済み。uts の共有は U1（#4608。core の `establish_pod_namespaces` が hostname を受けたときだけ user → ipc → net → uts の順で uts を作り `sethostname` し、素性と所有 userns を照合する。uts は ipc・net・mount と同じ `unshare(2)` で作り、所有は上の設計と同じ。hostname の再検査は core の `Hostname::new`〔コンテナの hostname と同じ〕で、cri の `check_hostname` より厳しく空も拒否するため、cri が通す名前の扱いは U2・U3 で揃える）を実装済み。U4（#4609。core の `NamespaceJoin` が uts の path を user＋ipc の組に足す形でだけ受け、所有 userns と種別を照合し、`isolate_join` が user → ipc → net → uts → pid の順で `setns` する。uts の path と config の `hostname` の併用は `InvalidArgument`。受理と所有者違いは監査の語彙 `pod_join_accepted_user_ipc_*uts`・`pod_join_uts_owner_mismatch`）も実装済み。未実装は、pod ネットワークの本番 provider（H10・#2879）と uts の共有の残り（U2・U3・U5。#4610〜#4612。U2 までは supervisor が hostname を渡さず uts を作らないため、本番で uts の path は出ない）。
+未実装（REPAIR-3）: 保持役の pid から `PodNamespacePaths` を作って bundle へ渡す配線（H5・#2876）は配線済みで、POD のコンテナは user・ipc に join する。保持役の netns の bundle への受け渡しも H8（#2878）で実装済み。素性（pid・starttime・ns の dev:ino）の記録と再採用時の終了済みの確認は R11（#2940）で実装済み（再採用した pid からパスやシグナルは作らない。再起動後の保持役の再採用は未採用）。pid の共有（P1〜P8・M1。下の「共有拡張の単位（#2903）」の表）と `/dev/shm` の共有（S0〜S3。S3 は #4823、下の「実装: S3（#4823）の受け渡し」）は、#4607 の判断（2026-11-13）の後に起票して実装済み。uts の共有は U1（#4608。core の `establish_pod_namespaces` が hostname を受けたときだけ user → ipc → net → uts の順で uts を作り `sethostname` し、素性と所有 userns を照合する。uts は ipc・net・mount と同じ `unshare(2)` で作り、所有は上の設計と同じ。hostname の再検査は core の `Hostname::new`〔コンテナの hostname と同じ〕で、cri の `check_hostname` より厳しく空も拒否するため、cri が通す名前の扱いは U2・U3 で揃える）を実装済み。U4（#4609。core の `NamespaceJoin` が uts の path を user＋ipc の組に足す形でだけ受け、所有 userns と種別を照合し、`isolate_join` が user → ipc → net → uts → pid の順で `setns` する。uts の path と config の `hostname` の併用は `InvalidArgument`。受理と所有者違いは監査の語彙 `pod_join_accepted_user_ipc_*uts`・`pod_join_uts_owner_mismatch`）も実装済み。U2（#4610。supervisor の `pod-holder` が段 1 の argv `--hostname <name>` を core の `Hostname::new` で再検査し〔空も拒否。不正は終了コード 2 と固定文言 `invalid pod-holder hostname`〕、core へ渡して作った uts の `(dev, ino)` を段 2 で `/proc/self/ns/uts` と照合し、READY の版 5〔128 バイト〕の 112・120 に載せる。作らないときは 0）も実装済み。未実装は、pod ネットワークの本番 provider（H10・#2879）と uts の共有の残り（U3・U5。#4611・#4612。U3 までは plugin-cri が `--hostname` を渡さず uts を作らないため、本番で uts の path は出ない。cri の `check_hostname` は空を `None` にして通すため、空の扱いは U3 で揃える）。
 
 ## 実装単位
 
@@ -416,10 +416,10 @@ uts は #4334 の配下に起票済み。pid の `TARGET` は T1（#4819）と T
 
 | 記号 | issue | 内容 | 担当 | 依存 |
 | ---- | ----- | ---- | ---- | ---- |
-| U1 | #4608 | core: 保持役の namespace 確立に uts を足す | runtime-builder | なし |
-| U2 | #4610 | supervisor: `pod-holder` の hostname と READY の uts の素性 | runtime-builder | U1 |
+| U1 | #4608 | core: 保持役の namespace 確立に uts を足す（実装済み） | runtime-builder | なし |
+| U2 | #4610 | supervisor: `pod-holder` の hostname と READY の uts の素性（実装済み） | runtime-builder | U1 |
 | U3 | #4611 | plugin-cri: hostname の受け渡しと uts の素性の照合 | oci-cri-builder | U2 |
-| U4 | #4609 | core: `NamespaceJoin` の uts | runtime-builder | なし |
+| U4 | #4609 | core: `NamespaceJoin` の uts（実装済み） | runtime-builder | なし |
 | U5 | #4612 | cri: uts の path と hostname の抑止・実機試験の段 | oci-cri-builder | U3・U4 |
 | T1 | #4819 | core・supervisor: pid の `TARGET` の解決と固定（実装済み。上の「実装（T1・#4819）」） | runtime-builder | なし |
 | T2 | #4820 | cri・plugin-cri: `target_id` の検証と `--pid-target` の書き出し（実装済み。上の「実装（T2・#4820）」） | oci-cri-builder | T1 |

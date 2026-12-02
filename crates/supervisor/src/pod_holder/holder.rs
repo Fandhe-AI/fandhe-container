@@ -2,12 +2,16 @@
 //! 設計は `docs/design/pod-namespace-holder.md`）。
 //!
 //! bin の main が第 1 引数 `pod-holder` で [`run`] へ振り分ける。core の
-//! `establish_pod_namespaces`（H1・#2870）で user（写像つき）・ipc・net・mount を作り、READY を返した後は待つだけ。
+//! `establish_pod_namespaces`（H1・#2870）で user（写像つき）・ipc・net・mount（hostname を受けたときは uts も。#4610）を作り、
+//! READY を返した後は待つだけ。
 //!
 //! # 手順（案 (a): `unshare(USER)` の後に自身を再 exec して non-dumpable を保つ）
-//! **段 1**（argv は `pod-holder`、pod の pid ns も作るときは `pod-holder --share-pid`。#4815）: fd 3 以上を閉じる → stdio と SIGTERM の検査 → `PR_SET_DUMPABLE 0` →
+//! **段 1**（argv は `pod-holder [--share-pid] [--hostname <name>]`。順序は固定。`--share-pid` は pod の pid ns も作る〔#4815〕、
+//! `--hostname` は pod の uts ns を作ってその名前を付ける〔#4610〕）: 引数の検査（hostname は core と同じ規則で再検査。シェルは
+//! 通さない）→ fd 3 以上を閉じる → stdio と SIGTERM の検査 → `PR_SET_DUMPABLE 0` →
 //! 権限モデルを `start` と同じ規則で決める → `/proc/self/exe` を開く → namespace を確立 → 素性を引数に載せて
-//! 開いた fd を `execveat` で再 exec。**段 2**（`pod-holder --stage2 <8 個の 10 進> <0|1>`。最後は pid の共有）: 直ちに `PR_SET_DUMPABLE 0` →
+//! 開いた fd を `execveat` で再 exec。**段 2**（`pod-holder --stage2 <10 個の 10 進> <0|1>`。user・ipc・net・mnt・uts の dev / ino
+//! で、uts を作らないときは `0 0`。最後は pid の共有）: 直ちに `PR_SET_DUMPABLE 0` →
 //! fd を再度閉じる → 引数・dumpable・素性・`uid_map`・子の不在を照合 → pod-init の空の root を作る（#4808。
 //! `create_pod_root`。mount ns の `CAP_SYS_ADMIN` が要るので capability を落とす前）→ 自分の mount ns の `/dev/shm` に
 //! pod で共有する tmpfs（64 MiB・`nosuid,nodev,noexec`・mode 1777）を載せる（#4821。`mount_pod_shm`）→ pid を共有するときは pod の
@@ -41,6 +45,7 @@ use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use fandhe_container_core::exec::Hostname;
 use fandhe_container_core::oci_runtime::{
     PodHolderWake, PodInit, create_pod_root, establish_pod_namespaces, mount_pod_shm,
     spawn_pod_init,
@@ -54,6 +59,12 @@ use crate::sys;
 const STAGE2: &str = "--stage2";
 /// 段 1 で pod の pid ns も作ることを示す引数（#4815）。
 const SHARE_PID: &str = super::POD_HOLDER_SHARE_PID;
+/// 段 1 で pod の uts ns を作り、続く引数の hostname を付けることを示す引数（#4610）。
+const HOSTNAME: &str = super::POD_HOLDER_HOSTNAME;
+/// 段 1 の引数の形が不正なときの固定文言。
+const USAGE_STAGE1: &str = "pod-holder takes only --share-pid and --hostname <name> in this order";
+/// 段 1 の hostname が不正なときの固定文言（値を載せない。REPAIR-4）。
+const INVALID_HOSTNAME: &str = "invalid pod-holder hostname";
 /// 停止の後に pod-init の回収を待つ上限（REPAIR-5）。
 const POD_INIT_STOP_LIMIT: Duration = Duration::from_secs(5);
 /// 再 exec の `argv[0]`（固定。パス文字列を使わない）。
@@ -90,10 +101,11 @@ fn from_trait(e: &TraitError, fallback: &'static str) -> Fail {
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
     let args: Vec<OsString> = args.collect();
     let result = match args.as_slice() {
-        [] => stage1(false),
-        [only] if only.as_bytes() == SHARE_PID.as_bytes() => stage1(true),
         [first, rest @ ..] if first.as_bytes() == STAGE2.as_bytes() => stage2(rest),
-        _ => return usage_error("pod-holder takes no arguments other than --share-pid"),
+        stage1_args => match parse_stage1_args(stage1_args) {
+            Ok(parsed) => stage1(parsed),
+            Err(m) => return usage_error(m),
+        },
     };
     match result {
         // 成功は戻らない（段 1 は exec、段 2 は待ちの後に `Ok` を返す）。
@@ -219,12 +231,47 @@ pub(super) fn sigterm_is_default(status: &str) -> Result<bool, &'static str> {
     Ok(clear)
 }
 
-/// 段 2 の引数（6 個の 10 進 u64: user・ipc・net の dev, ino）を解析する。個数・形式が不正なら `None`。
-pub(super) fn parse_stage2_args(args: &[OsString]) -> Option<([u64; 8], bool)> {
+/// 段 1 の引数の解析結果。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Stage1Args {
+    /// pod の pid ns と pod-init も作る（#4815）。
+    share_pid: bool,
+    /// pod の uts ns に付ける検証済みの hostname（#4610）。`None` は uts を作らない。
+    hostname: Option<Hostname>,
+}
+
+/// 段 1 の引数（`[--share-pid] [--hostname <name>]`。順序は固定）を解析する。hostname は core の
+/// `establish_pod_namespaces` と同じ規則（[`Hostname::new`]。空・64 バイト超・`[A-Za-z0-9-.]` 以外などを拒否）で検査し、
+/// 不正なら固定文言 [`INVALID_HOSTNAME`]、形が不正なら [`USAGE_STAGE1`]（いずれも値を載せない）。
+///
+/// cri の `check_hostname` は空の hostname を `None`（uts を作らない）にするが、保持役は空を受けない。空を「作らない」へ
+/// 読み替えるのは呼び出し元（plugin-cri。U3・#4611）の責務で、保持役へは `--hostname` を省いて伝える。
+pub(super) fn parse_stage1_args(args: &[OsString]) -> Result<Stage1Args, &'static str> {
+    let (share_pid, rest) = match args {
+        [first, rest @ ..] if first.as_bytes() == SHARE_PID.as_bytes() => (true, rest),
+        rest => (false, rest),
+    };
+    let hostname = match rest {
+        [] => None,
+        [flag, value] if flag.as_bytes() == HOSTNAME.as_bytes() => {
+            let value = value.to_str().ok_or(INVALID_HOSTNAME)?;
+            Some(Hostname::new(value).map_err(|_| INVALID_HOSTNAME)?)
+        }
+        _ => return Err(USAGE_STAGE1),
+    };
+    Ok(Stage1Args {
+        share_pid,
+        hostname,
+    })
+}
+
+/// 段 2 の引数（10 個の 10 進 u64: user・ipc・net・mnt・uts の dev, ino と、pid の共有の `0` / `1`）を解析する。
+/// 個数・形式が不正なら `None`。uts を作らなかったときの uts の欄は `0 0`。
+pub(super) fn parse_stage2_args(args: &[OsString]) -> Option<([u64; 10], bool)> {
     let [ids @ .., share] = args else {
         return None;
     };
-    if ids.len() != 8 {
+    if ids.len() != 10 {
         return None;
     }
     let share_pid = match share.as_bytes() {
@@ -232,7 +279,7 @@ pub(super) fn parse_stage2_args(args: &[OsString]) -> Option<([u64; 8], bool)> {
         b"1" => true,
         _ => return None,
     };
-    let mut out = [0u64; 8];
+    let mut out = [0u64; 10];
     for (slot, a) in out.iter_mut().zip(ids) {
         let s = std::str::from_utf8(a.as_bytes()).ok()?;
         if s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -341,7 +388,11 @@ fn ns_identity(path: &str) -> Result<NsId, Fail> {
 
 // ---- 段 1 ----
 
-fn stage1(share_pid: bool) -> Result<(), StageEnd> {
+fn stage1(args: Stage1Args) -> Result<(), StageEnd> {
+    let Stage1Args {
+        share_pid,
+        hostname,
+    } = args;
     close_inherited_fds()?;
     check_stdio()?;
     check_sigterm()?;
@@ -355,10 +406,20 @@ fn stage1(share_pid: bool) -> Result<(), StageEnd> {
             "failed to open the executable",
         )
     })?;
-    // hostname を渡して uts を作るのは U2(#4610)。それまでは uts を作らない(REPAIR-3)。
-    let ns = establish_pod_namespaces(privilege, source, None)
+    // hostname を受けたときだけ uts を作る（core が同じ規則で再検査する。#4608・#4610）。
+    let ns = establish_pod_namespaces(privilege, source, hostname.as_ref().map(Hostname::as_str))
         .map_err(|e| from_trait(&e, "failed to establish the pod namespaces"))?;
     let (u, i, n, m) = (ns.user(), ns.ipc(), ns.net(), ns.mnt());
+    // uts を作らなかったときは `0 0`（nsfs の ino は 0 にならない）。
+    let (td, ti) = ns.uts().map_or((0, 0), |t| (t.dev(), t.ino()));
+    // 求めた uts が無い（または求めていないのにある）READY を出さない（fail-closed）。
+    if hostname.is_some() != ns.uts().is_some() {
+        return Err(Fail::new(
+            ErrorCode::Internal,
+            "pod uts namespace does not match the request",
+        )
+        .into());
+    }
     let cstr = |s: String| {
         CString::new(s).map_err(|_| Fail::new(ErrorCode::Internal, "failed to build arguments"))
     };
@@ -374,6 +435,8 @@ fn stage1(share_pid: bool) -> Result<(), StageEnd> {
         cstr(n.ino().to_string())?,
         cstr(m.dev().to_string())?,
         cstr(m.ino().to_string())?,
+        cstr(td.to_string())?,
+        cstr(ti.to_string())?,
         cstr(if share_pid { "1" } else { "0" }.to_owned())?,
     ];
     // 成功すれば戻らない。環境変数は渡さない。
@@ -411,8 +474,18 @@ fn stage2(args: &[OsString]) -> Result<(), StageEnd> {
     let net = ns_identity("/proc/self/ns/net")?;
     let mnt = ns_identity("/proc/self/ns/mnt")?;
     let want = |d, i| NsId { dev: d, ino: i };
-    let [ud, ui, id, ii, nd, ni, md, mi] = expected;
-    if user != want(ud, ui) || ipc != want(id, ii) || net != want(nd, ni) || mnt != want(md, mi) {
+    let [ud, ui, id, ii, nd, ni, md, mi, td, ti] = expected;
+    // uts は段 1 で作ったときだけ照合して READY に載せる（#4610）。作らなかったときの uts は親から受け継いだもので載せない。
+    let uts = match (td, ti) {
+        (0, 0) => None,
+        (d, i) => Some((ns_identity("/proc/self/ns/uts")?, want(d, i))),
+    };
+    if user != want(ud, ui)
+        || ipc != want(id, ii)
+        || net != want(nd, ni)
+        || mnt != want(md, mi)
+        || uts.is_some_and(|(got, exp)| got != exp)
+    {
         return Err(Fail::new(
             ErrorCode::FailedPrecondition,
             "namespace identities do not match",
@@ -473,6 +546,10 @@ fn stage2(args: &[OsString]) -> Result<(), StageEnd> {
     check_sigterm()?;
 
     let ready = PodHolderReady::new(std::process::id(), user, ipc, net, mnt, pid_ns, shm)
+        .and_then(|r| match uts {
+            None => Ok(r),
+            Some((got, _)) => r.with_uts(got),
+        })
         .map_err(|e| from_trait(&e, "failed to build the READY frame"))?;
     write_stdout_bounded(PodHolderFrame::ready(&ready).as_bytes())
         .map_err(|_| Fail::new(ErrorCode::Unavailable, "failed to write READY"))?;
@@ -565,12 +642,12 @@ mod tests {
         assert!(sigterm_is_default("").is_err());
     }
 
-    /// 段 2 の引数は 8 個の 10 進（user・ipc・net・mnt の dev / ino。#4808）と、pid の共有の `0` か `1`（#4815）だけを受ける。
+    /// 段 2 の引数は 10 個の 10 進（user・ipc・net・mnt・uts の dev / ino。#4808・#4610）と、pid の共有の `0` か `1`（#4815）だけを受ける。
     #[test]
     fn cri2_stage2_args_parser() {
-        let ids = ["4", "1", "4", "2", "4", "3", "4", "5"];
+        let ids = ["4", "1", "4", "2", "4", "3", "4", "5", "4", "6"];
         let with = |last_id: &str, share: &str| {
-            let mut v = vec!["1", "2", "3", "4", "5", "6", "7"];
+            let mut v = vec!["1", "2", "3", "4", "5", "6", "7", "8", "9"];
             v.push(last_id);
             v.push(share);
             parse_stage2_args(&os(&v))
@@ -580,12 +657,19 @@ mod tests {
             v.push(share);
             assert_eq!(
                 parse_stage2_args(&os(&v)),
-                Some(([4, 1, 4, 2, 4, 3, 4, 5], want))
+                Some(([4, 1, 4, 2, 4, 3, 4, 5, 4, 6], want))
             );
         }
         assert_eq!(parse_stage2_args(&os(&ids)), None);
+        // 旧い形（8 個 + share）と 1 個多い形は受けない。
         assert_eq!(
-            parse_stage2_args(&os(&["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"])),
+            parse_stage2_args(&os(&["1", "2", "3", "4", "5", "6", "7", "8", "0"])),
+            None
+        );
+        assert_eq!(
+            parse_stage2_args(&os(&[
+                "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "0"
+            ])),
             None
         );
         for bad in ["-8", "", "0x8", "18446744073709551616"] {
@@ -593,6 +677,69 @@ mod tests {
         }
         for bad in ["2", "", "true", "01"] {
             assert_eq!(with("8", bad), None, "{bad:?}");
+        }
+    }
+
+    /// CRI-2・CORE-3・SEC-5・#4610: 段 1 の引数は `[--share-pid] [--hostname <name>]` の順だけを受け、hostname は core と
+    /// 同じ規則で検査する（空も拒否）。拒否は値を載せない固定文言。
+    #[test]
+    fn cri2_core3_sec5_4610_stage1_args_parser() {
+        let host = |h: &str| Some(Hostname::new(h).unwrap());
+        let ok = |share_pid, hostname| {
+            Ok(Stage1Args {
+                share_pid,
+                hostname,
+            })
+        };
+        assert_eq!(parse_stage1_args(&os(&[])), ok(false, None));
+        assert_eq!(parse_stage1_args(&os(&["--share-pid"])), ok(true, None));
+        assert_eq!(
+            parse_stage1_args(&os(&["--hostname", "fandhe-pod-4610"])),
+            ok(false, host("fandhe-pod-4610"))
+        );
+        assert_eq!(
+            parse_stage1_args(&os(&["--share-pid", "--hostname", "a.b-c"])),
+            ok(true, host("a.b-c"))
+        );
+        let len64 = format!("{}.{}", "a".repeat(31), "b".repeat(32));
+        assert_eq!(len64.len(), 64);
+        assert_eq!(
+            parse_stage1_args(&os(&["--hostname", &len64])),
+            ok(false, host(&len64))
+        );
+        let len65 = format!("{len64}c");
+        for bad in [
+            "",
+            "pod/a",
+            "a b",
+            "-a",
+            "a_b",
+            "a.",
+            "a\u{0}b",
+            len65.as_str(),
+        ] {
+            assert_eq!(
+                parse_stage1_args(&os(&["--hostname", bad])),
+                Err(INVALID_HOSTNAME),
+                "{bad:?}"
+            );
+        }
+        // UTF-8 でない値も同じ文言で拒否する。
+        let non_utf8 = vec![
+            OsString::from("--hostname"),
+            std::ffi::OsStr::from_bytes(b"a\xffb").to_owned(),
+        ];
+        assert_eq!(parse_stage1_args(&non_utf8), Err(INVALID_HOSTNAME));
+        for bad in [
+            &["--hostname"][..],
+            &["--hostname", "a", "b"],
+            &["--hostname", "a", "--share-pid"],
+            &["--share-pid", "--share-pid"],
+            &["--share-pid", "x"],
+            &["x"],
+            &["--hostname=a"],
+        ] {
+            assert_eq!(parse_stage1_args(&os(bad)), Err(USAGE_STAGE1), "{bad:?}");
         }
     }
 

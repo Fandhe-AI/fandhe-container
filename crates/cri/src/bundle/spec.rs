@@ -61,7 +61,8 @@
 //!   drop は no-op、未知名は `INVALID_ARGUMENT`。正規化は core の `parse_drop_list` に任せ、CLI の `create --cap-drop` と同じ規則。
 //!   containerd（`v2.4.2` で照合）とは 2 点で違う: (1) containerd は接頭辞つきの名前を drop しない（`CAP_CAP_...` になる）、
 //!   (2) containerd は未知名を無視する。どちらも本実装のほうが厳しい側（drop は狭くならない）。照合の記録は
-//!   `docs/design/cri-config-acceptance.md`「外部の事実の照合」。containerd に合わせるかはオーナー判断待ち（#2812）。
+//!   `docs/design/cri-config-acceptance.md`「外部の事実の照合」。containerd に合わせず厳しい側を保つことは #2812 の
+//!   オーナー判断（2026-11-13・案 A）で決まった（containerd をなぞると接頭辞つきの drop が効かず分離を弱めるため）。
 //!   `add_ambient_capabilities` は `UNIMPLEMENTED`（ambient は常に空。#4762 の判断 (2)）。
 //! - `log_path`（コンテナ）と `log_directory`（サンドボックス）は [`resolve_log_path`] で検証して結合し、受け入れる
 //!   （CRI-2・SUP-4・#2671）。結合結果は config.json には出さず、StartContainer が supervisor へ渡す。
@@ -432,7 +433,7 @@ struct CapabilitiesOut {
 /// 解決と拒否は core の `resolve_add_drop`（#4792）に任せ、CLI の `create --cap-add` / `--cap-drop` と同じ規則を使う。
 /// 名前は大文字小文字を区別せず、`CAP_` 接頭辞は任意。drop の `ALL` は全 drop。
 /// containerd とは異なり、接頭辞つきの名前も drop し（containerd は `CAP_CAP_...` になり drop されない）、
-/// 未知名は無視せず拒否する（どちらも厳しい側。#2812）。add と drop の同名は containerd（drop 優先）と違い
+/// 未知名は無視せず拒否する（どちらも厳しい側。#2812 のオーナー判断〔2026-11-13・案 A〕で維持に決定）。add と drop の同名は containerd（drop 優先）と違い
 /// 拒否する（#4762 のオーナー判断）。エラーは core の固定の英語の文言で、指定された名前を載せない。
 /// 両方とも指定が無ければ `None`。
 fn resolve_capabilities(

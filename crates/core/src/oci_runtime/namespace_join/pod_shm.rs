@@ -393,6 +393,7 @@ mod tests {
                 ipc: Path::new("/proc/1234/ns/ipc"),
                 net: None,
                 pid: None,
+                uts: None,
             };
             let other = source("/proc/4321/ns/mnt").expect("valid");
             let e = PinnedPodShm::pin(&other, Some(&join), Some(&paths)).expect_err("pid mismatch");

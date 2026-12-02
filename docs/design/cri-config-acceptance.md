@@ -339,9 +339,11 @@ CRI の `log_path`（コンテナ）と `log_directory`（サンドボックス�
 | ipc: 所有する user namespace が join 先と違う | `PermissionDenied` |
 | pid: 所有する user namespace が join 先と違う | `PermissionDenied`（pid の path は user と ipc の組に足す形でだけ受ける。#4809） |
 | pid: 呼び出し側自身の pid namespace・親（`NS_GET_PARENT`）が呼び出し側の pid namespace でない | `PermissionDenied`（#4809） |
-| mount / uts / cgroup / time の path、片方だけの path、pid（と network）単独の path | `Unimplemented` |
+| uts: 所有する user namespace が join 先と違う | `PermissionDenied`（uts の path は user と ipc の組に足す形でだけ受ける。#4609） |
+| uts の path と `hostname` の併用 | `InvalidArgument`（#4609） |
+| mount / cgroup / time の path、片方だけの path、pid・uts（と network）単独の path | `Unimplemented` |
 
-path は 1 回だけ開いて fd に固定する（pid の再利用で別 pod へ入る TOCTOU を閉じる）。中間プロセスは `setns(user)` → `setns(ipc)` → `/proc/self/{uid,gid}_map` を権限モデルの期待値と完全一致で照合（SEC-5）→ pid・mount・uts を `unshare` する（pid の path があるときは pid を `unshare` せず、写像の照合の前に `setns(pid)`〔setns の最後〕して以後に fork する init だけを参加させる。#4809）。`--ipc=host` との併用は `InvalidArgument`。
+path は 1 回だけ開いて fd に固定する（pid の再利用で別 pod へ入る TOCTOU を閉じる）。中間プロセスは `setns(user)` → `setns(ipc)` → `/proc/self/{uid,gid}_map` を権限モデルの期待値と完全一致で照合（SEC-5）→ pid・mount・uts を `unshare` する（pid の path があるときは pid を `unshare` せず、写像の照合の前に `setns(pid)`〔setns の最後〕して以後に fork する init だけを参加させる。#4809。uts の path があるときは uts を `unshare` せず `setns(uts)` する。#4609）。`--ipc=host` との併用は `InvalidArgument`。
 
 ### cri の出力
 

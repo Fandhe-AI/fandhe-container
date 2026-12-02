@@ -206,10 +206,7 @@ pub use landlock::{
     LandlockAccessProbe, observe_landlock_path_access,
 };
 /// 本番 launcher（`oci_runtime::ProductionLauncher`。#1816）だけが使う crate 内の再公開。
-pub(crate) use landlock::{
-    is_implicit_mount_conflict, landlock_ruleset_from_config_with_dev,
-    launch_isolation_from_ruleset,
-};
+pub(crate) use landlock::{landlock_ruleset_from_config_with_dev, launch_isolation_from_ruleset};
 #[cfg(test)]
 pub(crate) use landlock::{ruleset_from_detection, ruleset_from_detection_with_dev};
 pub(crate) use launch_intermediate::{

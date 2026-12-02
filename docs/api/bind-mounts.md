@@ -60,9 +60,28 @@ Linux の fandhe-container は、OCI `config.json` の `mounts[]` に書いた b
 | `/proc`・`/sys`・`/dev` とその配下の `destination`（`/dev/termination-log`・`/dev/shm` の 2 つだけ例外。上節） | 暗黙のマウントと固定の保護パスがあるため |
 | bind 同士で同一・入れ子の `destination` | 子の宛先がホストのディレクトリになるのを防ぐ |
 | `linux.readonlyPaths` / `maskedPaths` と重なる `destination` | 保護パスを覆えないようにする |
-| bind 以外の種類（`proc`・`tmpfs` など。`/sys` の sysfs を除く） | 未対応（`UNIMPLEMENTED`。受けるかは [#2347](https://github.com/Fandhe-AI/fandhe-container/issues/2347) で判断待ち。[判断記録](../design/oci-mounts-implicit-entries.md)） |
+| bind 以外の種類（`/sys` の sysfs と、下節の暗黙の供給済み項目を除く。`/dev/mqueue`・`/sys/fs/cgroup`・任意宛先の tmpfs など） | 未対応（`UNIMPLEMENTED`。[#2347](https://github.com/Fandhe-AI/fandhe-container/issues/2347) の決定〔2026-11-13〕で拒否のまま。任意宛先の tmpfs は後続の課題。[判断記録](../design/oci-mounts-implicit-entries.md)） |
 
 拒否する疑似 FS（mountinfo の fstype 名）は、`proc`・`sysfs`・`debugfs`・`tracefs`・`securityfs`・`cgroup`（v1）・`cgroup2`・`bpf`・`configfs`・`pstore`・`efivarfs`・`selinuxfs`・`smackfs`・`binfmt_misc`・`fusectl`・`resctrl`・`xenfs`・`nsfs`・`mqueue`・`devpts`・`binder`・`devtmpfs` の 22 種である。`devtmpfs`（ホストの `/dev`）は `f_type` が tmpfs と同じため、付け替えた木の mountinfo の fstype 名だけで判定する（SEC-1・#2129）。根拠と Linux v7.0 での出典（ファイル:行）と magic 値は `crates/core/src/exec/bind_mounts.rs` の `PSEUDO_FS_DENYLIST`。ext4・xfs・btrfs・tmpfs・overlayfs・NFS などデータを持つ通常の FS は受ける。
+
+## 暗黙の供給済み項目（`/proc`・`/dev`・`/dev/pts`・`/dev/shm`）
+
+runc・moby の既定 config にある `/proc`・`/dev`・`/dev/pts`・`/dev/shm`（tmpfs）の項目を受ける（OCI-4・SEC-1・CORE-5・[#2347](https://github.com/Fandhe-AI/fandhe-container/issues/2347) の A-2〔2026-11-13 のオーナー決定〕・#4713〜#4718）。config の値では載せ直さず、本ランタイムが常に載せているマウントで満たす。受けるのは、供給済みの属性を緩めず、供給側で満たせない制限も求めない指定だけである。Landlock の規則も増えない（項目が無い config と同じ規則で起動する）。
+
+| 宛先 | type | 受ける制限の flag | 受ける値つき option | その他に受ける option |
+| ---- | ---- | ----------------- | ------------------- | --------------------- |
+| `/proc` | proc | `nosuid`・`nodev`・`noexec` | なし | `rw` |
+| `/dev` | tmpfs | `nosuid` | `mode=755`・`size=65536k`（64 MiB） | `strictatime`・`rw`・`dev`・`exec` |
+| `/dev/pts` | devpts | `nosuid`・`noexec` | `mode=0620`・`ptmxmode=0666`・`gid=5`（端末の gid を写せる起動だけ） | `newinstance`・`rw`・`dev` |
+| `/dev/shm` | tmpfs | `nosuid`・`nodev`・`noexec` | `mode=1777`・`size=`（供給する大きさと同じ値だけ） | `rw` |
+
+- 値は数値として比べる（`mode=` は 8 進、`size=` は `k`・`m`・`g` の接尾辞か単位なしのバイト数、`gid=` は 10 進）。2 桁以上の先頭ゼロは拒否する
+- `ro`、供給側が付けていない制限（例: `/dev` の `noexec`）、供給側の制限を外す指定（例: `/proc` の `exec`）、表に無い option、重複は `INVALID_ARGUMENT`（`mounts[<位置>]: <固定の文言>`。config の値は載せない）で拒否し、監査に 1 件残る（SEC-4）
+- `/dev/shm` の大きさは `--shm-size`（無指定なら 64 MiB）で決める。`size=` が供給する大きさと違えば `/dev/shm size is controlled by --shm-size and differs from the config` で拒否する。`size=` の無い指定（moby の既定）は受け、大きさは変えない
+- `--ipc=host`（`/dev/shm` の tmpfs を載せない構成）では、`/dev/shm` の tmpfs の項目を `/dev/shm is not mounted with --ipc=host` で拒否する（載らないものを受けたことにしない）。`/dev/shm` の bind は `--ipc=host` でも受ける（上節）
+- `--tmpfs /dev/shm` などで `/dev/shm` の供給を変えた起動と、同じ config に `/dev/shm` の bind がある場合も、`/dev/shm` の tmpfs の項目を拒否する
+- `/dev/mqueue`・`/sys/fs/cgroup` は供給していないため、従来どおり `UNIMPLEMENTED` で拒否する。任意宛先の tmpfs（`mounts[]` の tmpfs の項目）も受けない（後続の課題。CLI の `--tmpfs` は受ける）
+- 照合の SSOT は `crates/core/src/oci_runtime/implicit_mounts.rs` の module doc、一次資料（runc・moby・runtime-spec）との対応は [判断記録](../design/oci-mounts-implicit-entries.md)「一次資料の確認」
 
 ## `/sys` の sysfs（bind 以外に受ける種類）
 
@@ -93,12 +112,14 @@ Docker / runc との差: 本実装は方式を事前に決め、縮退しない�
 - `source` に symlink が含まれるときは拒否する（辿らない）。存在しない `source` は作らずに拒否する
 - `destination` の経路に symlink があるときは拒否する。`destination` のディレクトリは rootfs の中に作る
 - rootless（user namespace を使う）の起動経路だけが対象。rootful では受けない
+- 暗黙の供給済み項目（`/proc`・`/dev`・`/dev/pts`・`/dev/shm`）は、config の options で載せ直さない（runc は config どおりに載せる）。供給側と違う値・制限は受けずに拒否し、`/dev/shm` の大きさは `--shm-size` で決める
+- `/dev/mqueue`・`/sys/fs/cgroup` の項目は拒否する（runc は載せる。runc の既定 config をそのまま使うと、この 2 項目を外す必要がある）
 
 ## 制約と未対応
 
 - `rslave` でホストから伝播してきたマウントには、ホスト側のマウントの属性とカーネルのロックが付き、こちらの `nosuid`・`nodev`・`ro`・`noexec` は付かない。疑似 FS と状態ルートの検査も付け替えた時点の 1 回だけである（HostToContainer の意味に内在する。引き起こせるのはホスト側の特権主体だけ。#2669）。実機での伝播の確認は [verification](../verification/bind-rslave-propagation.md)
 - `ro` の bind は、root が書き込み可能な構成でも受ける（CORE-5・#1917。#1910 の決定 B）。Landlock は祖先の書き込み権を子で取り消せないため、書き込みの禁止は実際に載せた bind mount の VFS の読み取り専用属性が担い、Landlock の側は `noexec`・`nodev` と同じ「狭められない制限」として監査用に記録するだけである。受けるのは start が検証した bind の集合（`spec.bind_mounts()`）と一致する `ro` の bind だけで、集合に無い・宛先が食い違う・`ro` の bind の下に書き込み可能な mount がある場合は起動前に拒否する。適用の段は、`landlock_add_rule` の前に開いた fd の `ST_RDONLY` と bind の事後検証の結果を確かめ、読み取り専用でなければ `FAILED_PRECONDITION` で拒否する。読み取り専用を外せないことの根拠は能力の削減（`CAP_SYS_ADMIN` を持たない）と既定の seccomp（`mount` 系・`mount_setattr` の拒否）の 2 本で、bind は `MNT_LOCKED` ではないためこの 2 本に依存する。残余: マウント元の別名（同じホストのディレクトリを rw の別の bind でも公開する場合など）は検出しない。実機での `EROFS` の確認は #1916。`root.readonly=true`（start が受け、pivot 直後に rootfs を読み取り専用にする。#2767。`create --read-only` でも同じ実効値になる。#2828）の構成では root に書き込み権が無いため、記録も要らず `ro` で適用される
-- bind と `/sys` の sysfs（下記）以外の `mounts[]` の種類は未対応
+- bind・`/sys` の sysfs・暗黙の供給済み項目以外の `mounts[]` の種類は未対応
 - 状態ルート（`StateStore::host_state_root`）と同一・祖先・子孫の `source` は start が拒否する（字句比較と `canonicalize` した実体の比較。SEC-1）。状態ルートを示せないストアでは bind つきの start を拒否する。適用の段も、固定した元に対して状態ルートとの重なりを毎回再検証する（元の属するマウントは fd の `mnt_id` で特定し、`rbind` のときだけ配下のマウントも照合する。保護対象と同じファイルシステム上でリンク数 2 以上の通常ファイルは状態ファイルへのハードリンクかもしれないため拒否する。start は状態ルート配下の通常ファイルのリンク数を上限つきで走査し、リンク数 2 以上のものがある〔または走査できない〕場合は、同じファイルシステム上のディレクトリ元も適用の段で拒否する）。元のマウント ID は `O_PATH` で固定した fd から取り、FIFO への差し替えでもブロックしない（REPAIR-5）。mountinfo は読み取りバイト数と行数に上限を設け、超過は構造化エラーで拒否する
 - 疑似 FS の拒否は拒否リストの方式のため、リストにない未知の疑似 FS は受ける。許可リスト方式にすると zfs・ceph・9p・virtiofs などを壊すため採らず、リストの見直しはカーネルの版を上げるときに行う（SEC-1・#2129）。実機での確認は #1916
 - FUSE（`fuse`・`fuseblk`・`fuse.lxcfs` などの派生名）はデータを持つ FS として受ける。FUSE デーモンが見せる中身は検出しない。中身はデーモンの資格情報の範囲を超えないためである

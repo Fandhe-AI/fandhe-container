@@ -352,6 +352,8 @@ pub struct BindMountSet {
     mounts: Vec<BindMountSpec>,
     /// start の段が検査した保護対象（状態ストアのルート）のファイルシステム内の実体。適用の段が毎回照合する（SEC-1）。
     protected: Vec<ProtectedFsRoot>,
+    /// start が許可表で受けた暗黙の供給済み項目の位置。Landlock の規則生成がこの位置の項目にルールを作らない（#4718）。
+    implicit: AcceptedImplicitMounts,
 }
 
 /// 保護対象のファイルシステム内の実体（mountinfo の `major:minor` と FS 内パス。bind mount の別名は同じ値になる）。
@@ -573,7 +575,14 @@ impl BindMountSet {
         Ok(Self {
             mounts: out,
             protected: Vec::new(),
+            implicit: accepted.clone(),
         })
+    }
+
+    /// start が許可表で受け、ここで読み飛ばした暗黙の供給済み項目の位置（Landlock の規則生成が参照する。#4718）。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn accepted_implicit(&self) -> &AcceptedImplicitMounts {
+        &self.implicit
     }
 
     /// 指定順の bind 一覧。

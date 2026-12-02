@@ -72,8 +72,8 @@
 //!   （opt-in した本番 launcher は init の pty を割り当てて master を返す。CRI-6・SEC-1・#4070）
 //! - `mounts` のうち bind・`/sys` の sysfs（`SysfsMountSpec`。読み取り専用で供給する。#2020）・暗黙の供給済み項目
 //!   （`/proc`・`/dev`・`/dev/pts`・`/dev/shm` のうち許可表に一致するもの。何もせず読み飛ばす。launcher が
-//!   `ProcessLauncher::implicit_mount_supply` で供給を示す場合のみ。#2347 の A-2・#4717。本番の launch の Landlock の
-//!   規則生成は #4718 まで暗黙の項目を拒否する）以外の種類（`/dev/mqueue`・
+//!   `ProcessLauncher::implicit_mount_supply` で供給を示す場合のみ。#2347 の A-2・#4717。launch の Landlock の
+//!   規則生成も読み飛ばす。#4718）以外の種類（`/dev/mqueue`・
 //!   `/sys/fs/cgroup`・許可表に無い tmpfs 等）・許可表に反する暗黙の項目・#1910 の拒否規則に反する bind（`BindMountSet`。検証済みの bind は
 //!   launcher が pivot 前に適用する。#1915。状態ルートとの重なりは字句・`canonicalize`・mountinfo の実体照合で検査する。`ro` の bind は root が書き込み可能でも受ける〔#1917。Landlock のルール生成へ検証済みの集合を渡す〕）
 //! - `linux.namespaces[].path` の指定のうち、`user` と `ipc` を組で指す以外（pod の user・ipc namespace への join だけを

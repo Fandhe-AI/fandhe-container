@@ -80,7 +80,9 @@
 //!   #4822・S2）を受けたときだけ pod で共有する（init が保持役の mount namespace の tmpfs を複製して載せる。`exec::pod_shm`）。
 //!   指定が無ければ共有されず、core がコンテナごとの tmpfs を載せる。本番の指定元（plugin-cri が保持役の pid と READY の
 //!   素性から組む配線）は S3（#4823）で未実装。SysV IPC と POSIX mqueue は ipc の join で共有される。
-//! - 周辺の未完: 保持役の素性の永続化と再起動後の再採用は #2940、rootless の本番 PodNetworkProvider（pasta）は #2879。
+//! - 保持役の素性の永続化は #2940 で実装済み（plugin-cri の sandbox 記録 v2 の `holder=` 行。診断と終了済みの確認だけに使う）。
+//!   再起動後の再採用は行わない（#4635 の判断。`docs/design/cri-record-readoption.md`「要確認事項」1）。
+//! - 周辺の未完: rootless の本番 PodNetworkProvider（pasta）は #2879。
 
 mod pid_target;
 mod pinned_net;

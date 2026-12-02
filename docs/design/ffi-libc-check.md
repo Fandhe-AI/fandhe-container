@@ -21,7 +21,7 @@
 
 `sys`（`src/sys.rs` または `src/sys/` 配下）の中の `#[cfg(test)]` のモジュールに置く（宣言が非公開のため）。
 対象の宣言と同じ cfg（`target_os`・`target_arch`・`target_env`）の下に置き、ターゲットごとに違う値はその cfg の下で対応する `libc` の値と照合する。期待値に他ターゲットの値やリテラルを使わない。
-crates/cli では `imp` の子 `libc_abi`（`imp` の非公開宣言用）と、`tests` の子 `libc_abi_fixtures`（試験側の非公開定数用）。macOS の op ログの open（`sys/op_log_macos.rs`。#4996）は同ファイルの `libc_abi`。同ファイルの拡張 ACL の関数・定数（`acl_get_fd_np` ほか）は `libc` に宣言が無いため照合の対象外で、値は SDK の `sys/acl.h` を写し、`chmod +a` の拒否を単体試験で確かめる。Windows の op ログの宣言（`sys/windows.rs`。#4996）は `libc` に対応物が無く（`libc` の Windows ターゲットは Win32 API を宣言しない）、cli の `libc` の dev-dependency も unix 限定のため、構造体の大きさと位置を同ファイルの試験で具体値に固定する。
+crates/cli では `imp` の子 `libc_abi`（`imp` の非公開宣言用）と、`tests` の子 `libc_abi_fixtures`（試験側の非公開定数用）。macOS の op ログの open（`sys/op_log_macos.rs`。#4996）は同ファイルの `libc_abi`。同ファイルの拡張 ACL の関数・定数（`acl_get_fd_np` ほか）は `libc` に宣言が無いため照合の対象外で、値は SDK の `sys/acl.h` を写し、`chmod +a` の拒否を単体試験で確かめる（SDK との一致は「一次情報との照合」の節。#4784）。Windows の op ログの宣言（`sys/windows.rs`。#4996）は `libc` に対応物が無く（`libc` の Windows ターゲットは Win32 API を宣言しない）、cli の `libc` の dev-dependency も unix 限定のため、構造体の大きさと位置を同ファイルの試験で具体値に固定する。
 
 ## 照合の 3 種と標準形
 
@@ -105,7 +105,7 @@ gnu 限定の分岐を残す理由: 外すと musl では型の違い（`c_int`�
 
 crates/cli（#1838）・crates/oci（#2590。#1837 の範囲に入れる。2026-10-23 のオーナー判断）・crates/net（#1841）・crates/gpu（#2989）・crates/io（#1842）・crates/plugin（#1843）・crates/supervisor（#1840）・crates/plugin-windows（#1846）・crates/platform-macos（#1844）・crates/plugin-macos（#1845）・crates/microvm（#3664。下の段落）・crates/plugin-microvm（#4726。下の段落）・crates/cri（#3669）・crates/guest-init（#2076。下の段落。dev-dependency は `cfg(target_os = "linux")` で、#3290 で事後承認。試験での `libc::raise` の呼び出しは #4937 で承認）は適用済み。crates/core（syscall 番号〔#1847〕・番号以外の定数〔#1848〕・構造体と関数の型〔#1849〕）も適用済み。#1837 の子 #1840〜#1849 はすべて完了している。未適用は crates/plugin-cri（dev-dependency の `libc` の追加は 2026-11-13 に承認済み〔#3290〕で、照合の実装は #3301 で追跡する。未照合の宣言は `signal`・`SIG_ERR`・`SIGINT`・`SIGTERM`・`poll`・`PollFd`・`NfdsT`・`POLL*`・`O_NONBLOCK`・`waitid`・`P_PID`・`WEXITED`・`WNOHANG`・`WNOWAIT`・`siginfo_t` の大きさと `si_pid` の位置、`sendmsg`・`recvmsg`・`MsgHdr`・`IoVec`・`cmsghdr` の大きさ・`SOL_SOCKET`・`SCM_RIGHTS`・`MSG_CTRUNC`・`MSG_NOSIGNAL`・`MSG_CMSG_CLOEXEC`（`sys/fd_passing.rs`。#4847）。このうち waitid の定数・`SigInfoBuf`・`PollFd`・`POLL*`・`O_NONBLOCK` は `sys.rs` の `abi_values`、`sys/fd_passing.rs` の定数と `MsgHdr`・`IoVec`・`cmsghdr` の大きさは同ファイルの `abi_values`〔いずれも const assert と `#[test]`〕で具体値を固定している。libc との照合ではない。#4415）で、dev-dependencies に `libc` を持たない crate（crates/platform-windows の手作業の突き合わせなど）には機械照合が無い。`sys` に新しい宣言を足す PR は同じ PR で照合も足す（`.claude/rules/coding-rust.md`）。関連: `.claude/rules/ci.md`「クロス型検査」。
 
-crates/microvm（#3664・MVM-4・REPAIR-12。dev-dependencies の `libc` は #3290 で承認）: Linux の `sys.rs` と macOS aarch64 の `sys/hvf.rs` に試験専用の `libc_abi` を置き、`const` 評価で照合する（関数は呼ばず新しい `unsafe` も足さない）。dev-dependency は `[target.'cfg(unix)'.dev-dependencies]`（`hvf.rs` が macOS で `libc` を参照するため `cfg(target_os = "linux")` にしない）。Linux 側は gnu の LP64 の x86_64・aarch64 に限る（`consts::SUPPORTED` と同じ。musl は `ioctl` の `request` が `c_int` で一致しない）。照合するもの: `mmap`・`munmap`・`madvise`・`sysconf`・`ioctl`（可変長のまま型のみ）・`sigaction`・`pthread_sigmask`・`pthread_self`・`pthread_kill`・`eventfd`・`poll` の型、`SigSet`・`SigAction`・`PollFd` のサイズ・アラインメント・オフセット、`PROT_*`・`MAP_*`・`MADV_*`・`EFD_*`・`POLL*`・`SC_PAGESIZE`（`_SC_PAGESIZE`）・`SIG_VCPU_KICK`（`SIGUSR2`）・`SIG_DFL`・`SIG_*`・`EBUSY`、`sys` 内の errno リテラル（EINVAL・EINTR・EBADF・ENOMEM・E2BIG）と試験内ローカル定数。`kick_handler` は `libc` に型付きのハンドラ型が無く引数の型のみ。macOS 側は `mmap`・`munmap`・`sysconf`・`dlsym`・`sysctlbyname` の型と定数で、`RTLD_DEFAULT` は生ポインタで `const` 評価できないため macOS 限定の `#[test]`（`mvm4_hvf_rtld_default_matches_libc`）で値を照合する（PR の `cross-target-check` では型検査のみで、値の照合は main の `platform-ci (macos-latest)`）。対象外: KVM uapi（`KVM_*` の ioctl 番号・`KVM_CAP_*`・`KVM_MEM_*`・`kvm_run` ほかの構造体。`libc` 0.2.189 に KVM の定義が無い。出典は `linux/kvm.h`・`asm/kvm.h`。aarch64 の `kvm_vcpu_init`〔サイズ 32・アライン 4〕や `KVM_ARM_VCPU_INIT` の番号は定義の横の const assert で固定済み）、`hv_*`（Hypervisor.framework）、`os_release`、上限・方針値、FFI でない安全なラッパー。評価されるターゲット: x86_64 Linux のネイティブ、`cross-target-check` の `aarch64-unknown-linux-gnu` と `aarch64-apple-darwin`。ずらし確認（ローカル）: `MAP_NORESERVE` の値を 1 ずらすと E0080、`sysconf` の引数型を `i64` にすると E0308 で落ちることを確かめた。
+crates/microvm（#3664・MVM-4・REPAIR-12。dev-dependencies の `libc` は #3290 で承認）: Linux の `sys.rs` と macOS aarch64 の `sys/hvf.rs` に試験専用の `libc_abi` を置き、`const` 評価で照合する（関数は呼ばず新しい `unsafe` も足さない）。dev-dependency は `[target.'cfg(unix)'.dev-dependencies]`（`hvf.rs` が macOS で `libc` を参照するため `cfg(target_os = "linux")` にしない）。Linux 側は gnu の LP64 の x86_64・aarch64 に限る（`consts::SUPPORTED` と同じ。musl は `ioctl` の `request` が `c_int` で一致しない）。照合するもの: `mmap`・`munmap`・`madvise`・`sysconf`・`ioctl`（可変長のまま型のみ）・`sigaction`・`pthread_sigmask`・`pthread_self`・`pthread_kill`・`eventfd`・`poll` の型、`SigSet`・`SigAction`・`PollFd` のサイズ・アラインメント・オフセット、`PROT_*`・`MAP_*`・`MADV_*`・`EFD_*`・`POLL*`・`SC_PAGESIZE`（`_SC_PAGESIZE`）・`SIG_VCPU_KICK`（`SIGUSR2`）・`SIG_DFL`・`SIG_*`・`EBUSY`、`sys` 内の errno リテラル（EINVAL・EINTR・EBADF・ENOMEM・E2BIG）と試験内ローカル定数。`kick_handler` は `libc` に型付きのハンドラ型が無く引数の型のみ。macOS 側は `mmap`・`munmap`・`sysconf`・`dlsym`・`sysctlbyname` の型と定数で、`RTLD_DEFAULT` は生ポインタで `const` 評価できないため macOS 限定の `#[test]`（`mvm4_hvf_rtld_default_matches_libc`）で値を照合する（PR の `cross-target-check` では型検査のみで、値の照合は main の `platform-ci (macos-latest)`）。対象外: KVM uapi（`KVM_*` の ioctl 番号・`KVM_CAP_*`・`KVM_MEM_*`・`kvm_run` ほかの構造体。`libc` 0.2.189 に KVM の定義が無い。出典は `linux/kvm.h`・`asm/kvm.h`。aarch64 の `kvm_vcpu_init`〔サイズ 32・アライン 4〕や `KVM_ARM_VCPU_INIT` の番号は定義の横の const assert で固定済みで、aarch64 の宣言は Linux v6.12 のヘッダと照合した〔「一次情報との照合」の節。#4784〕）、`hv_*`（Hypervisor.framework）、`os_release`、上限・方針値、FFI でない安全なラッパー。評価されるターゲット: x86_64 Linux のネイティブ、`cross-target-check` の `aarch64-unknown-linux-gnu` と `aarch64-apple-darwin`。ずらし確認（ローカル）: `MAP_NORESERVE` の値を 1 ずらすと E0080、`sysconf` の引数型を `i64` にすると E0308 で落ちることを確かめた。
 
 crates/oci の対象外（理由は照合モジュールのコメント）: FFI でない安全なラッパー群、`openat2` に渡す大きさ（`OpenHow` のサイズ照合に含まれる）、`struct linux_dirent64`（カーネルの構造体で `libc` に無い。ヘッダ部のオフセットが一致する `libc::dirent64` で `for_each_dirent` の `NAME_OFFSET` と `d_reclen` の位置を代わりに照合）。oci の `O_*` は `open_how.flags` に合わせて `u64` のため、`libc` の `c_int` を負でないことを確かめて広げて比べる。
 
@@ -156,7 +156,7 @@ crates/core の `mount`・`syscall`・`ioctl`・`prctl`・`sendfile`・`poll` �
 
 crates/core の構造体と関数の型（#1849）: 照合は `sys.rs` 最上位の `libc_abi`（構造体 7 種〔`RLimit64`・`SockaddrNl`・`PollFd`・`StatFs`・`MountAttr`・`SockFprog`・`WinSize`〔#3758〕〕と `SyscallNumber`・`BpfInstruction` のサイズ、関数 33 件・`sendfile` の型〔`off_t *`・`size_t`・`ssize_t`。#2759〕）、`sys/seccomp_notify.rs` の `libc_abi`（構造体 5 種〔`SeccompData`・`SeccompNotif`・`SeccompNotifResp`・`IoVec`・`Ucred`〕と gnu の `MsgHdr`・`CmsgHdr`、関数 5 件）、`sys/macos.rs`（関数 5 件〔`geteuid`・`fsync`、`plugin_fs` の可変長 `openat`・`fcntl` と `fstatat`〕と `plugin_fs` の構造体 `Stat`〔64 bit inode 版の `libc::stat` とサイズ・配置を照合。x86_64 の `fstatat$INODE64` の `link_name` は型で検査できない。#3096〕。`process` と `audit_fs` を含む全体は「`sys/macos.rs` の照合範囲」）で、いずれも `const` 評価。構造体は `size_of`・`align_of` とフィールドのオフセット、関数は同じ関数ポインタ型への自前と `libc` の代入で照合する。対象外と扱い（理由は `libc_abi` の doc）は次のとおり。
 
-- 対象外（`libc` 0.2.189 に対応物が無い）: `CapUserHeader`・`CapUserData`（capability.h）、`LandlockRulesetAttr`・`LandlockPathBeneathAttr`（landlock.h。サイズとオフセットは実行時の試験が照合）、`sys/bpf.rs` の `BpfProgLoadAttr`・`BpfProgAttachAttr`・`BpfProgQueryAttr`（`union bpf_attr`。bpf.h）、`ControlBuf`・`SendControlBuf`（バイトの入れ物。`cmsghdr` への整列だけ確認）。macOS の `acl_*` 6 件は `libc` の apple に宣言が無く未照合（SDK の `sys/acl.h` との照合は #2369 から未了）
+- 対象外（`libc` 0.2.189 に対応物が無い）: `CapUserHeader`・`CapUserData`（capability.h）、`LandlockRulesetAttr`・`LandlockPathBeneathAttr`（landlock.h。サイズとオフセットは実行時の試験が照合）、`sys/bpf.rs` の `BpfProgLoadAttr`・`BpfProgAttachAttr`・`BpfProgQueryAttr`（`union bpf_attr`。bpf.h）、`ControlBuf`・`SendControlBuf`（バイトの入れ物。`cmsghdr` への整列だけ確認）。macOS の `acl_*` 6 件は `libc` の apple に宣言が無く `libc` とは照合しない（SDK の `sys/acl.h` とは一致。「一次情報との照合」の節。#4784）
 - 型の綴りの違いで ABI は同じ: `prlimit` の `resource`（自前 `i32`・`libc` は `c_uint`。自前を `u32` に揃えるかはオーナー判断で `sys` の本体は変えていない）、`syscall` の第 1 引数（`SyscallNumber` は `repr(transparent)` の `i64`。`size_of`・`align_of` で `c_long` と照合）、`SockFprog.filter` の `*const`（`libc` は `*mut`）、自前の構造体を指すポインタ（`fstatfs`・`sendto`・`recvfrom`・`poll`・`prlimit`・`sendmsg`・`recvmsg`。ポインタ先の型を別々に書き、構造体の同一性は構造体の照合が保証する）
 - 一部だけの照合: `StatFs.f_flags` は gnu の `libc::statfs` で非公開の `f_spare` の先頭にあるため、gnu に限り `f_frsize` のオフセット + 1 語（80）で照合。`BpfInstruction` は `seccomp` の非公開フィールドのため `libc::sock_filter` とサイズ・アラインメントだけ。`SockaddrNl.nl_pad` は `nl_family` の直後で代替
 - gnu に限る（musl は core を CI でビルドしないため未照合。「musl の扱い（#3103）」参照）: `ioctl`・`prlimit`・`renameat2`、`MsgHdr`・`CmsgHdr`（musl は `size_t` でなく `int` / `socklen_t` と非公開のパディング）
@@ -166,8 +166,8 @@ crates/core の構造体と関数の型（#1849）: 照合は `sys.rs` 最上位
 
 | サブモジュール | 定数 | 構造体 | 関数 | 対象外・補足 |
 | -------------- | ---- | ------ | ---- | ------------ |
-| 最上位 | 4（`O_NONBLOCK`・`O_NOFOLLOW`・`EINVAL`・`ENOTSUP`）と `FULLFSYNC_FALLBACK_ERRNOS` の要素 2 | なし | 2（`geteuid`・`fsync`） | `acl_get_link_np`・`acl_get_entry`・`acl_free`、`ACL_TYPE_EXTENDED`・`ACL_FIRST_ENTRY`（`libc` に無く未照合。#2369） |
-| `plugin_fs` | 20 | 1（`Stat`） | 3（`openat`・`fcntl`・`fstatat`） | `acl_*` 3 件、`ACL_*` 2 件、`SUPPORTED_ARCH`、x86_64 の `fstatat$INODE64` の `link_name` |
+| 最上位 | 4（`O_NONBLOCK`・`O_NOFOLLOW`・`EINVAL`・`ENOTSUP`）と `FULLFSYNC_FALLBACK_ERRNOS` の要素 2 | なし | 2（`geteuid`・`fsync`） | `acl_get_link_np`・`acl_get_entry`・`acl_free`、`ACL_TYPE_EXTENDED`・`ACL_FIRST_ENTRY`（`libc` に無い。SDK とは一致。#4784） |
+| `plugin_fs` | 20 | 1（`Stat`） | 3（`openat`・`fcntl`・`fstatat`） | `acl_*` 3 件、`ACL_*` 2 件（SDK とは一致。#4784）、`SUPPORTED_ARCH`、x86_64 の `fstatat$INODE64` の `link_name` |
 | `audit_fs`（#2429） | 3（`O_RDWR`・`O_APPEND`・`O_CREAT`） | なし | なし | `CREATE_MODE`（方針値） |
 | `process`（#2429・#3630） | 14（`EINTR`・`ECHILD`・`EMFILE`・`EBADF`・`F_DUPFD_CLOEXEC`・`WNOHANG`・`SIGKILL`・`SIGCHLD`・`SIG_DFL`・`SIG_IGN`・`SA_NOCLDWAIT`・`POLLIN`・`PROC_PIDTASKINFO`・`PROC_PIDLISTFDS`） | 4（`PollFd`・`SigAction`・`ProcTaskInfo`・`ProcFdInfo`） | 12（`fork`・`_exit`・`getpid`・`waitpid`・`kill`・`poll`・`fcntl`・`close`・`sigaction`・`signal`・`__error`・`proc_pidinfo`） | `SIG_ERR`（`libc` に無い）・`MAX_FD_ENTRIES`・`SUPPORTED_ARCH`。`ProcTaskInfo` は `pti_threadnum`・`pti_priority` のオフセットだけの一部照合 |
 
@@ -186,3 +186,60 @@ crates/guest-init（#2076）は `src/sys.rs` の試験専用モジュール `lib
 Issue #2268 で fd 起点の mount 先の固定のため `openat`・`mkdirat` と定数 `O_PATH`・`O_DIRECTORY`・`O_NOFOLLOW`・`O_CLOEXEC`・`AT_FDCWD`・`EINVAL`（名前つき定数化）を足し、同じ `libc_abi` で照合した（定数は `libc` と const 評価、`openat`〔可変長〕・`mkdirat` は自前と `libc` を同じ関数ポインタ型へ代入）。`O_DIRECTORY`・`O_NOFOLLOW` は x86_64 と aarch64 で値が違うため cfg で分け、固定値テストもアーキごとに持つ。
 
 Issue #2269 で子の回収のため `waitpid` と定数 `WNOHANG`・`ECHILD`・`EINTR` を足し、試験専用（`cfg(test)`）の `prctl` と `PR_SET_CHILD_SUBREAPER`・`PR_GET_CHILD_SUBREAPER` とあわせて同じ `libc_abi` で照合した（定数 5 件は `libc` と const 評価、`waitpid`・`prctl`〔可変長〕は自前と `libc` を同じ関数ポインタ型へ代入。計 2 関数）。`waitpid` のラッパー `wait_any_child` は pid を -1 固定・flags を 0 か `WNOHANG` に限る。
+
+## 一次情報との照合（`libc` に無い宣言。#4784）
+
+`libc` に対応物が無く上の機械照合に載らない宣言のうち、aarch64 の KVM と macOS の拡張 ACL を、ヘッダの一次情報と照合した記録（2026-12-02）。
+照合は手元の clang で `_Static_assert` を並べた C ファイルを型検査して行い、ファイルとヘッダはリポに入れていない。
+Rust 側の期待値は各宣言の値と定義の横の const assert の値を写した。
+期待値を 1 つずらすと型検査が失敗することも確かめた。
+
+### aarch64 の KVM（crates/microvm。MVM-1・MVM-4）
+
+- 出典: torvalds/linux.git のタグ `v6.12`（commit `adc218676eef25575469234709c2d87185ca223a`）の
+  `arch/arm64/include/uapi/asm/kvm.h`・`include/uapi/linux/kvm.h`・`arch/arm64/include/uapi/asm/ptrace.h`。
+  stable の `v6.12` も同じ内容だった
+- 方法: uapi の木を組み、Apple clang 21.0.0 の `--target=aarch64-linux-gnu -nostdinc -fsyntax-only` で型検査した。
+  arm64 の `asm/types.h`・`asm/ioctl.h` は Kbuild の generic-y のため `asm-generic` を include するだけの写しを置き、
+  headers_install が除く `linux/compiler.h`・`linux/compiler_types.h` は空にし、`__user` は空に定義した
+- 結果: 127 件すべて一致。不一致・未確認は無い
+
+| 出典 | 照合した宣言 | 件数 |
+| ---- | ------------ | ---- |
+| `asm/kvm.h` | `kvm_vcpu_init`（サイズ 32・アライン 4、`target`・`features` のオフセットと大きさ） | 6 |
+| `asm/kvm.h` | `KVM_ARM_VCPU_POWER_OFF`・`KVM_ARM_VCPU_PSCI_0_2`、`KVM_VGIC_V3_ADDR_TYPE_DIST`・`_REDIST`、`KVM_DEV_ARM_VGIC_GRP_ADDR`・`_GRP_DIST_REGS`・`_GRP_CTRL`・`KVM_DEV_ARM_VGIC_CTRL_INIT` | 8 |
+| `asm/kvm.h` | `KVM_REG_ARM_CORE`、`KVM_REG_ARM_CORE_REG` の `regs[0]`・`regs[30]`・`pc`・`pstate`（0・60・64・66）、`ARM64_REG_PC`・`ARM64_REG_PSTATE` の id | 7 |
+| `asm/kvm.h` | `KVM_REG_ARM64_SYSREG`、op0・op1・CRn・CRm・op2 の shift と mask、`ARM64_SYS_REG(3,0,0,0,5)`（`MPIDR_EL1`） | 12 |
+| `asm/kvm.h` | `KVM_ARM_IRQ_TYPE_SHIFT`・`KVM_ARM_IRQ_TYPE_SPI`・`KVM_ARM_IRQ_NUM_SHIFT`・`KVM_ARM_IRQ_NUM_MASK`、`arm64_spi_irq_field(33)` | 5 |
+| `linux/kvm.h` | ioctl 番号 18（`KVM_GET_API_VERSION`・`KVM_CREATE_VM`・`KVM_CHECK_EXTENSION`・`KVM_GET_VCPU_MMAP_SIZE`・`KVM_CREATE_VCPU`・`KVM_RUN`・`KVM_SET_USER_MEMORY_REGION`・`KVM_GET_DIRTY_LOG`・`KVM_ARM_VCPU_INIT`・`KVM_ARM_PREFERRED_TARGET`・`KVM_CREATE_DEVICE`・`KVM_SET_DEVICE_ATTR`・`KVM_GET_DEVICE_ATTR`・`KVM_GET_ONE_REG`・`KVM_SET_ONE_REG`・`KVM_IRQ_LINE`・`KVM_IRQFD`・`KVM_IOEVENTFD`）と `KVM_API_VERSION` | 19 |
+| `linux/kvm.h` | `KVM_CAP_*` 8（`IRQCHIP`・`NR_MEMSLOTS`・`IRQFD`・`IOEVENTFD`・`READONLY_MEM`・`DEVICE_CTRL`・`ARM_PSCI_0_2`・`ARM_VM_IPA_SIZE`）、`KVM_MEM_*` 2、`KVM_IRQFD_FLAG_DEASSIGN`、`KVM_IOEVENTFD_FLAG_*` 3、`KVM_DEV_TYPE_ARM_VGIC_V3`、`KVM_REG_ARM64`・`KVM_REG_SIZE_U64`・`KVM_REG_SIZE_MASK` | 18 |
+| `linux/kvm.h` | 構造体 `kvm_create_device`・`kvm_device_attr`・`kvm_one_reg`・`kvm_userspace_memory_region`・`kvm_dirty_log`・`kvm_irq_level`・`kvm_irqfd`・`kvm_ioeventfd` のサイズ・アライン・Rust が使うフィールドのオフセット | 31 |
+| `linux/kvm.h` | `kvm_run` の `immediate_exit`（1）・`exit_reason`（8）・union（32）・`system_event` の `type`・`ndata`・`data`（32・36・40、要素 16）・全体（2352） | 8 |
+| `linux/kvm.h` | `KVM_EXIT_*` 7（`IO`・`HLT`・`MMIO`・`SHUTDOWN`・`FAIL_ENTRY`・`INTERNAL_ERROR`・`SYSTEM_EVENT`）、`KVM_EXIT_IO_IN`、`KVM_SYSTEM_EVENT_*` 5 | 13 |
+
+x86_64 だけの宣言（`kvm_regs`・`kvm_sregs`・`kvm_cpuid2` ほか）は本節の対象外で、従来どおり linux-libc-dev 7.0.0 の x86 側のヘッダで確かめたままである。
+
+### macOS の拡張 ACL（crates/core・crates/cri・crates/cli。MAC-1・PLUG-11・OCI-7）
+
+- 出典: Xcode 27.1（27A9275）の MacOSX SDK 27.0（build 26A425）の `usr/include/sys/acl.h`（sha256 の先頭 `9511f84f0abe1e10`。ホストは macOS 26.6.2）
+- 方法: SDK を `-isysroot` に渡し、`-arch arm64` と `-arch x86_64` の両方で `-fsyntax-only -Werror -Wincompatible-function-pointer-types` の型検査をした。
+  定数は値、関数は Rust の型を写した関数ポインタ型への代入で照合した
+- `acl_type_t`・`acl_tag_t` は負の値の無い enum のため、基底型は `unsigned int`（4 バイト）である。
+  `(acl_type_t)-1 > 0` で確かめた。`acl_entry_id_t` は `int`、`acl_permset_mask_t` は `u_int64_t`
+- 結果: 28 件すべて一致。不一致・未確認は無い。
+  cli の 2 件は符号の綴りだけが違い（`c_int` と `unsigned int`）、大きさが同じ 32 bit の整数で ABI は同じ
+
+| crate・場所 | 宣言 | 結果 |
+| ----------- | ---- | ---- |
+| core `sys/macos.rs` 最上位 | `acl_get_link_np(*const c_char, u32) -> *mut c_void`・`acl_get_entry(*mut c_void, c_int, *mut *mut c_void) -> c_int`・`acl_free(*mut c_void) -> c_int` | 一致 |
+| core `sys/macos.rs` 最上位 | `ACL_TYPE_EXTENDED: u32 = 0x100`・`ACL_FIRST_ENTRY: c_int = 0` | 一致 |
+| core `plugin_fs` | `acl_get_fd_np(c_int, u32) -> *mut c_void`・`acl_get_entry`・`acl_free`（型は最上位と同じ） | 一致 |
+| core `plugin_fs` | `ACL_TYPE_EXTENDED: u32 = 0x100`・`ACL_FIRST_ENTRY: c_int = 0` | 一致 |
+| cri `sys.rs` | `acl_get_link_np(*const c_char, u32)`・`acl_get_entry(*mut c_void, i32, *mut *mut c_void) -> i32`・`acl_free(*mut c_void) -> i32`、試験専用の `acl_from_text(*const c_char) -> *mut c_void`・`acl_set_file(*const c_char, u32, *mut c_void) -> i32` | 一致 |
+| cri `sys.rs` | `ACL_TYPE_EXTENDED: u32 = 0x100`・`ACL_FIRST_ENTRY: i32 = 0` | 一致 |
+| cli `sys/op_log_macos.rs` | `acl_get_entry`・`acl_get_permset_mask_np(*mut c_void, *mut u64) -> c_int`・`acl_free` | 一致 |
+| cli `sys/op_log_macos.rs` | `acl_get_fd_np(c_int, c_int)`・`acl_get_tag_type(*mut c_void, *mut c_int) -> c_int` | 一致（`acl_type_t`・`acl_tag_t` を `c_int` で書く。ABI は同じ） |
+| cli `sys/op_log_macos.rs` | `ACL_TYPE_EXTENDED = 0x100`・`ACL_FIRST_ENTRY = 0`・`ACL_NEXT_ENTRY = -1`・`ACL_EXTENDED_ALLOW = 1`・`ACL_MAX_ENTRIES = 128`・`ACL_DIR_MODIFY_MASK`（`ACL_WRITE_DATA`・`ACL_DELETE`・`ACL_APPEND_DATA`・`ACL_DELETE_CHILD`・`ACL_WRITE_SECURITY`・`ACL_CHANGE_OWNER` の和） | 一致 |
+
+件数は core 10（関数 6・定数 4）、cri 7（関数 5・定数 2）、cli 11（関数 5・定数 6）。
+SDK の版が上がって値や型が変わったときは、本節の方法で照合し直して記録を直す。

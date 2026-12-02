@@ -17,7 +17,7 @@
 | `crates/supervisor/src/start_client.rs` | 共有クライアントの `privilege_gate`。supervisor と同じ規則で uid 0 を `PermissionDenied` にする。読めない・壊れた入力は `FailedPrecondition`。CLI の `start` と plugin-cri の supervised の start が使う |
 | `crates/cli/src/commands/supervisor_start.rs` | 権限の規則は共有クライアント側にある（上の行）。CLI の `start` は uid 0 で、権限モデルの検査に到達すれば終了コード 6（`PERMISSION_DENIED`。8 の `UNIMPLEMENTED` ではない）。それより先に返る前提エラー（対象 ID が無ければ `NOT_FOUND`、supervisor が未配置なら終了コード 5）は従来どおり |
 | `crates/plugin-cri/src/pod_holder.rs` | `rootful_guard`: 実 uid か実効 uid が 0 の provider は `PermissionDenied` で拒否する。注入は実 uid か実効 uid が 0 なら行わない（`should_inject_pod_holder`） |
-| `crates/cli/src/doctor/user_scope_check.rs` | 拒否ではない。root で実行すると user scope の検査を飛ばし、notice（「rootful start is not supported」を含む）で案内する |
+| `crates/cli/src/doctor/user_scope_check.rs`・`launcher_check.rs`・`id_mapping_check.rs` | 拒否ではない。root で実行すると各検査を飛ばし、root での start が意図した恒久的な拒否であることと、権限の昇格は特権ランチャー（SUP-14）で行うことを述べる notice（値を含まない固定文言。試験で完全一致を固定。#4710）で案内する |
 | `crates/core/src/exec.rs` | `plan_rootful_host_root` / `isolate_rootful_host_root` が下位 API として存在する（D3 A-1）。本番経路は呼ばない。利用者は結合試験と CORE-7・CORE-9 の rootful 計測の構成 |
 | `crates/core/src/cgroups/device_policy.rs` | `RootfulHostRoot` を `DevicePolicyMode::Rootful` へ写す（下位 API の計測用） |
 
@@ -51,8 +51,8 @@ D1 A・D2 A・D3 A-1 に伴う変更。「済」は #4709 で完了したもの�
 | code・文言 | `launcher.rs`・`start_entry.rs`・`start_client.rs`・core の `pod_holder.rs`・plugin-cri の `pod_holder.rs` の `rootful_guard` | 済（#4709）。固定文言は値を含まない英語。文言の最終調整は別途行うため、本書には逐語で載せない |
 | 試験 | `launcher.rs`・`start_entry.rs`・`start_client.rs`・`supervisor_bin.rs` の rootful の期待値 | 済（#4709） |
 | doc | `docs/design/cgroups.md` の rootful の行・`crates/core/src/lib.rs`・`launcher.rs` のモジュール doc・`exec.rs` の下位 API の記述 | 済（#4709） |
-| doc | doctor の notice 文言（「rootful start is not supported」を含む）を変えるか | 残（変更の要否は未決） |
-| doc | `docs/design/startup-latency-bench.md`・`docs/design/bench-calibration.md`・`scripts/bench/concurrent_50_memory.sh` の rootful への言及 | 残（#4709 の docs 更新では未確認） |
+| doc | doctor の notice 文言・`docs/design/macos-shared-vm.md` の `privilege_gate` の記述・`docs/setup/linux.md` の uid 0 の `start` の説明 | 済（#4710） |
+| doc | `docs/design/startup-latency-bench.md`・`docs/design/bench-calibration.md`・`scripts/bench/concurrent_50_memory.sh` の rootful への言及 | 変更なし（#4710 で確認。どれも「拒否する」とだけ書き、未対応・code を述べていないため決定と食い違わない） |
 | 下位 API | `cgroups/device_policy.rs`（`DevicePolicyMode::Rootful`）・`crates/core/tests/namespace_isolation.rs`・`unshare_isolation.rs`・CORE-7・CORE-9 の rootful 計測 | 変更なし（D3 A-1 で残すため） |
 
 本変更（#4709）の対象外で `Unimplemented` のまま（変えない）:
@@ -65,7 +65,8 @@ D1 A・D2 A・D3 A-1 に伴う変更。「済」は #4709 で完了したもの�
 
 - 決定前（初版）に済んだこと: コード中の参照先を本書と #2241 に統一、拒否が `process.user` の照合より前に来ることのテスト固定、判断シートの整備（CLI の拒否と doctor の案内の追記、変更の棚卸しを含む）
 - 2026-11-13 の決定と #4709: code・試験・文書を `PermissionDenied` の恒久拒否へ差し替え（上の棚卸しの「済」）
-- 残り: 上の棚卸しの「残」の行。D13 待ちの rootful の network・`-p`・`up` は別判断で、本書の対象外
+- #4710: doctor の notice・利用者向け doc・計測まわりの記述を決定に揃えた（上の棚卸しの「済」「変更なし」）
+- D13 待ちの rootful の network・`-p`・`up` は別判断で、本書の対象外
 
 ## 判断事項（決定の記録）
 

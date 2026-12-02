@@ -19,6 +19,19 @@ fandhe-container の実行ファイル（CLI・supervisor・特権ランチャ�
 - CLI と supervisor は起動契約（`FCSUP1`）の版が揃っている必要がある。別々の版を混ぜない
 - `PATH` 上に symlink を置いて起動してもよい。CLI は `/proc/self/exe` の解決結果（実体のパス）を見るため、symlink の置き場所ではなく実体のディレクトリの supervisor を使う。`PATH` 探索・環境変数・引数による上書きは無い
 
+## root（uid 0）のままでは start できない
+
+uid 0（real / effective / saved / fs のどれかが 0）のままの `start` は、権限モデルの検査に到達すると
+`PERMISSION_DENIED`（終了コード 6）で拒否される。未実装ではなく意図した恒久的な拒否である
+（SEC-5・CORE-6・#2241 の決定 D1 A・#4709）。
+
+- 理由: user namespace を作らずホスト root のまま動かすと、コンテナ内 root がホスト root そのものになり、
+  非特権 UID への写像（SEC-5）が効かないため
+- 代替: 非 root の利用者で起動する。既定は下の rootless。権限の昇格が要る構成では、下の rootful の手順で
+  特権ランチャー（SUP-14）を置き、CLI は非 root のまま実行する（ランチャーは uid を 0 にしない）
+- root で `fandhe-container doctor` を実行すると、user scope・ID 写像・ランチャーの検査を省いた通知
+  （`*_CHECK_SKIPPED_AS_ROOT`）だけを出す
+
 ## rootful（インストールスクリプト）
 
 root で次を実行する（スクリプト内で sudo は呼ばない）。入力元と許可済みの sha256 は 3 つとも必須で、入力元の symlink は不可。

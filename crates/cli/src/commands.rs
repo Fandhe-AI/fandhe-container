@@ -1522,6 +1522,29 @@ mod tests {
             );
         }
     }
+
+    /// SEC-5・CORE-6・#4710: `main.rs` と本 module の doc が書く uid 0 の start の終了コードが、
+    /// core の `PERMISSION_DENIED` の値と一致し、`UNIMPLEMENTED`（8）と書いていないこと。
+    #[test]
+    fn sec5_4710_rootful_start_doc_matches_permission_denied_exit() {
+        let code = fandhe_container_core::oci_runtime::OCI_EXIT_PERMISSION_DENIED.get();
+        assert_eq!(code, 6);
+        let want = format!("`PERMISSION_DENIED`（{code}");
+        for (name, src) in [
+            ("main.rs", include_str!("main.rs")),
+            ("commands.rs", include_str!("commands.rs")),
+        ] {
+            let docs: Vec<&str> = src
+                .lines()
+                .filter(|l| l.starts_with("//!") && l.contains("uid 0"))
+                .collect();
+            assert!(docs.iter().any(|l| l.contains(&want)), "{name}: {docs:?}");
+            assert!(
+                docs.iter().all(|l| !l.contains("UNIMPLEMENTED")),
+                "{name}: {docs:?}"
+            );
+        }
+    }
 }
 /// `create` の `--network`・`--add-host`・`--dns` を argv から通す試験(NET-12・CLI-1・ERR-1・#1871)。
 ///

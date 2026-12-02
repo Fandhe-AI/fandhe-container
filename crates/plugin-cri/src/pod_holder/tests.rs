@@ -60,8 +60,16 @@ fn config_with_pid(
 
 /// 自分の pid を READY に入れ（`$$` を欄 A に出す）、`pid_ns` を載せた偽の保持役のスクリプト。
 fn ready_script_with_pid_ns(pid_ns: Option<NsId>, tail: &str) -> String {
+    ready_script_with(pid_ns, None, tail)
+}
+
+/// `ready_script_with_pid_ns` に uts の有無を足した形（#4611）。
+fn ready_script_with(pid_ns: Option<NsId>, uts: Option<NsId>, tail: &str) -> String {
     let ns = |i| NsId { dev: 4, ino: i };
-    let r = PodHolderReady::new(1, ns(10), ns(11), ns(12), ns(13), pid_ns, SHM).unwrap();
+    let mut r = PodHolderReady::new(1, ns(10), ns(11), ns(12), ns(13), pid_ns, SHM).unwrap();
+    if let Some(u) = uts {
+        r = r.with_uts(u).unwrap();
+    }
     let f = PodHolderFrame::ready(&r);
     let b = f.as_bytes();
     let (head, rest) = (octal(&b[..8]), octal(&b[16..]));
@@ -130,6 +138,125 @@ fn cri2_sec5_4816_ready_pid_ns_must_match_requested_sharing() {
         assert!(proc_gone(read_pid(&pidfile)), "{mode:?}");
         let _ = std::fs::remove_file(&pidfile);
     }
+}
+
+/// CRI-2・SEC-5・#4611: sandbox の hostname は `--share-pid` の後に `--hostname <名前>` で渡す。空なら渡さない。
+#[test]
+fn cri2_sec5_4611_hostname_argument_follows_sandbox_hostname() {
+    use fandhe_container_cri::runtime::v1::NamespaceMode;
+    let cases = [
+        (
+            "container",
+            NamespaceMode::Container,
+            "fandhe-pod-4611",
+            "pod-holder --hostname fandhe-pod-4611",
+        ),
+        (
+            "pod",
+            NamespaceMode::Pod,
+            "fandhe-pod-4611",
+            "pod-holder --share-pid --hostname fandhe-pod-4611",
+        ),
+        ("empty", NamespaceMode::Container, "", "pod-holder"),
+    ];
+    for (name, mode, hostname, want) in cases {
+        let argv = scratch(&format!("argv-host-{name}"));
+        let p = sh(&format!("echo \"$*\" >{}; exit 3", argv.display()), 8);
+        let mut cfg = config_with_pid(mode);
+        cfg.hostname = hostname.to_owned();
+        let e = p.spawn(&req(name, &cfg, 5000)).unwrap_err();
+        assert_eq!(e.code(), CriErrorCode::FailedPrecondition, "{name}");
+        assert_eq!(
+            std::fs::read_to_string(&argv).unwrap().trim(),
+            want,
+            "{name}"
+        );
+        let _ = std::fs::remove_file(&argv);
+    }
+}
+
+/// CRI-2・SEC-5・#4611: core の `Hostname` が受けない hostname は保持役を起動する前に固定の文言で拒否する。
+#[test]
+fn cri2_sec5_4611_invalid_hostname_is_rejected_before_spawn() {
+    for (i, hostname) in ["pod_a", "a b", "-a", &"a".repeat(65)]
+        .into_iter()
+        .enumerate()
+    {
+        let argv = scratch(&format!("argv-badhost-{i}"));
+        let p = sh(&format!("echo \"$*\" >{}; exit 3", argv.display()), 8);
+        let mut cfg = config();
+        cfg.hostname = hostname.to_owned();
+        let e = p.spawn(&req("badhost", &cfg, 5000)).unwrap_err();
+        assert_eq!(e.code(), CriErrorCode::InvalidArgument, "{hostname}");
+        assert_eq!(e.message(), MSG_INVALID_HOSTNAME, "{hostname}");
+        assert!(!argv.exists(), "{hostname}");
+    }
+}
+
+/// CRI-2・SEC-5・#4611: `pod_hostname` は空を `None`、受ける名前をそのまま、受けない名前を `INVALID_ARGUMENT` にする。
+#[test]
+fn cri2_sec5_4611_pod_hostname_maps_empty_to_none() {
+    assert!(pod_hostname("").unwrap().is_none());
+    assert_eq!(
+        pod_hostname("fandhe-pod-4611").unwrap().unwrap().as_str(),
+        "fandhe-pod-4611"
+    );
+    let e = pod_hostname("pod_a").unwrap_err();
+    assert_eq!(e.code(), ErrorCode::InvalidArgument);
+    assert_eq!(e.message(), MSG_INVALID_HOSTNAME);
+}
+
+/// CRI-2・SEC-5・#4611: READY の uts の有無は hostname の有無と一致しなければならない。食い違えば固定の文言で失敗し、
+/// 子は回収される。
+#[test]
+fn cri2_sec5_4611_ready_uts_must_match_requested_hostname() {
+    let cases = [
+        ("fandhe-pod-4611", None),
+        ("", Some(NsId { dev: 4, ino: 15 })),
+    ];
+    for (hostname, uts) in cases {
+        let pidfile = scratch("uts-mismatch");
+        let script = format!(
+            "echo $$ >{}; {}",
+            pidfile.display(),
+            ready_script_with(None, uts, "exec cat >/dev/null")
+        );
+        let mut cfg = config();
+        cfg.hostname = hostname.to_owned();
+        let e = sh(&script, 8).spawn(&req("uts", &cfg, 5000)).unwrap_err();
+        assert_eq!(e.code(), CriErrorCode::FailedPrecondition, "{hostname:?}");
+        assert_eq!(e.message(), MSG_UTS_MISMATCH, "{hostname:?}");
+        assert!(proc_gone(read_pid(&pidfile)), "{hostname:?}");
+        let _ = std::fs::remove_file(&pidfile);
+    }
+}
+
+/// CRI-2・SEC-5・#4611: READY の uts は `/proc/<pid>/ns/uts` の (dev, ino) と一致したときだけ受ける。
+#[test]
+fn cri2_sec5_4611_uts_identity_must_match_proc() {
+    let uts = NsId { dev: 4, ino: 15 };
+    check_uts_identity(uts, Some(uts)).unwrap();
+    for observed in [
+        Some(NsId { dev: 4, ino: 16 }),
+        Some(NsId { dev: 5, ino: 15 }),
+        None,
+    ] {
+        let e = check_uts_identity(uts, observed).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(e.message(), MSG_UTS_MISMATCH);
+    }
+}
+
+/// CRI-2・SEC-5・#4611: READY の uts は素性にそのまま載り、無ければ載らない。
+#[test]
+fn cri2_sec5_4611_holder_from_ready_carries_uts() {
+    let ns = |i| NsId { dev: 4, ino: i };
+    let base = PodHolderReady::new(4242, ns(10), ns(11), ns(12), ns(13), None, SHM).unwrap();
+    let none = holder_from_ready(&base, 1).unwrap();
+    assert!(none.identity().unwrap().uts().is_none());
+    let with = holder_from_ready(&base.with_uts(ns(15)).unwrap(), 1).unwrap();
+    let uts = with.identity().unwrap().uts().unwrap();
+    assert_eq!((uts.dev, uts.ino), (4, 15));
 }
 
 fn req<'a>(

@@ -35,6 +35,9 @@
 //! starttime を読めなければ fail-closed で子を回収して失敗）、記録ファイルへの書き込みは cri が行う。再起動後に再採用した記録の
 //! 保持役は `observe_process_start`（`/proc/<pid>/stat` の読み取りだけ）で終了済みを確かめるに留め、再採用はしない（要確認事項 1 の
 //! (a) は未採用）。rootful（uid 0）は #2241 の決定どおり `PERMISSION_DENIED` で恒久的に拒否する。
+//! uts（#4611・U3）: sandbox の hostname が空でなければ `--hostname` で渡し、READY の uts を `/proc/<pid>/ns/uts` と照合して
+//! 素性に載せる（記録ファイルには書かない。再採用した記録の素性は uts を持たない）。uts の path を bundle へ渡す配線と
+//! hostname の抑止は U5（#4612）で未実装のため、作った uts へコンテナはまだ join しない。
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -45,6 +48,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use fandhe_container_core::exec::Hostname;
 use fandhe_container_core::traits::types::{ErrorCode, TraitError};
 use fandhe_container_cri::adapter::{
     HolderIdentity, NamespaceIdentity, PodHolder, PodHolderLiveness, PodHolderRequest,
@@ -54,8 +58,8 @@ use fandhe_container_cri::error::CriError;
 use fandhe_container_net::dns_helper::identity::read_start_time;
 use fandhe_container_net::error::NetErrorCode;
 use fandhe_container_supervisor::pod_holder::{
-    NsId, POD_HOLDER_SHARE_PID, POD_HOLDER_SUBCOMMAND, PodHolderReady, READY_TIMEOUT,
-    holder_executable_beside, read_ready,
+    NsId, POD_HOLDER_HOSTNAME, POD_HOLDER_SHARE_PID, POD_HOLDER_SUBCOMMAND, PodHolderReady,
+    READY_TIMEOUT, holder_executable_beside, read_ready,
 };
 
 use crate::sys::child_exit_observed;
@@ -85,6 +89,9 @@ const MSG_OBSERVE_FAILED: &str = "failed to observe the recorded pod holder";
 const MSG_NS_MISMATCH: &str = "the pod holder namespaces do not match the report";
 const MSG_PID_NS_MISMATCH: &str =
     "the pod holder pid namespace does not match the requested sharing";
+const MSG_UTS_MISMATCH: &str = "the pod holder uts namespace does not match the requested hostname";
+/// sandbox の hostname が保持役（core の `Hostname::new`）の規則に合わない（#4611。値を載せない）。
+const MSG_INVALID_HOSTNAME: &str = "the pod sandbox hostname is not valid for the pod holder";
 const MSG_SHM_IS_HOST: &str = "the pod holder shm is not a private tmpfs";
 const MSG_SPAWN_FAILED: &str = "failed to start the pod holder";
 const MSG_POISONED: &str = "pod holder table is unavailable";
@@ -334,16 +341,21 @@ impl ProductionPodHolder {
     /// 子を起動して READY を検証する。失敗時は子を SIGKILL して回収を試み、回収できなかった子を返す。
     ///
     /// `share_pid` が真（sandbox の pid が `POD`）なら保持役に `--share-pid` を渡し、pod の pid ns と pod-init を作らせる
-    /// （#4815・#4816）。
+    /// （#4815・#4816）。`hostname` があれば `--hostname <name>` を続けて渡し、pod の uts を作らせる（#4611。argv の順は
+    /// 保持役の段 1 の固定順。シェルは通さない）。
     fn start_child(
         &self,
         ready_timeout: Duration,
         share_pid: bool,
+        hostname: Option<&Hostname>,
     ) -> Result<StartedHolder, (TraitError, Option<Child>)> {
         let (mut cmd, exe_fd) = self.resolve_command().map_err(|e| (e, None))?;
         cmd.arg(POD_HOLDER_SUBCOMMAND);
         if share_pid {
             cmd.arg(POD_HOLDER_SHARE_PID);
+        }
+        if let Some(h) = hostname {
+            cmd.arg(POD_HOLDER_HOSTNAME).arg(h.as_str());
         }
         cmd.env_clear()
             .current_dir("/")
@@ -374,7 +386,7 @@ impl ProductionPodHolder {
             }
         };
         drop(stdout);
-        if let Err(e) = self.verify_ready(&child, &ready, share_pid) {
+        if let Err(e) = self.verify_ready(&child, &ready, share_pid, hostname.is_some()) {
             drop(stdin);
             return Err((e, kill_and_reap(child)));
         }
@@ -405,13 +417,15 @@ impl ProductionPodHolder {
 
     /// READY の pid が spawn した子と一致し、`/proc/<pid>/ns/{user,ipc,net,mnt}` の素性が READY と一致することを確かめる
     /// （mnt は #4808）。pid ns は、求めたとき（`share_pid`）にだけ READY にあり、`/proc/<pid>/ns/pid_for_children` と一致する
-    /// こと。求めたのに無い・求めないのにある・素性が違うときは `MSG_PID_NS_MISMATCH`（#4816）。
+    /// こと。求めたのに無い・求めないのにある・素性が違うときは `MSG_PID_NS_MISMATCH`（#4816）。uts も同じ形で、hostname を
+    /// 渡したとき（`want_uts`）にだけ READY にあり、`/proc/<pid>/ns/uts` と一致すること（違えば `MSG_UTS_MISMATCH`。#4611）。
     /// この stat は ptrace のアクセス検査を通るため、再 exec で non-dumpable を保つ前提の直接の確認にもなる。
     fn verify_ready(
         &self,
         child: &Child,
         ready: &PodHolderReady,
         share_pid: bool,
+        want_uts: bool,
     ) -> Result<(), TraitError> {
         if ready.pid() != child.id() {
             return Err(TraitError::new(
@@ -423,6 +437,12 @@ impl ProductionPodHolder {
             || TraitError::new(ErrorCode::FailedPrecondition, MSG_PID_NS_MISMATCH);
         if ready.pid_ns().is_some() != share_pid {
             return Err(pid_ns_mismatch());
+        }
+        if ready.uts().is_some() != want_uts {
+            return Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                MSG_UTS_MISMATCH,
+            ));
         }
         if !self.verify_namespaces() {
             return Ok(());
@@ -458,6 +478,15 @@ impl ProductionPodHolder {
                 return Err(pid_ns_mismatch());
             }
         }
+        if let Some(want) = ready.uts() {
+            let got = std::fs::metadata(format!("/proc/{}/ns/uts", ready.pid()))
+                .ok()
+                .map(|m| NsId {
+                    dev: m.dev(),
+                    ino: m.ino(),
+                });
+            check_uts_identity(want, got)?;
+        }
         // 保持役の mnt ns は自分の mnt ns の複製なので、自分の `/dev/shm` が「ホストの tmpfs」の比較対象になる。
         // READY の shm がそれと同じ superblock（dev）なら pod の tmpfs ではない（#4823。init の照合は素性の一致までで、
         // READY の値自体がホストの tmpfs を指す場合を弾けない）。
@@ -470,6 +499,7 @@ impl ProductionPodHolder {
     /// `Err` の第 2 要素は、SIGKILL の後も回収を確認できない子が `orphans` に残った（資源が残りうる）こと。
     fn spawn_inner(&self, req: &PodHolderRequest<'_>) -> Result<PodHolder, (TraitError, bool)> {
         self.rootful_guard().map_err(|e| (e, false))?;
+        let hostname = pod_hostname(&req.config.hostname).map_err(|e| (e, false))?;
         let id = req.sandbox_id.to_owned();
         {
             let mut t = self.lock().map_err(|e| (e, false))?;
@@ -494,7 +524,8 @@ impl ProductionPodHolder {
             }
             t.spawning.insert(id.clone());
         }
-        let started = self.start_child(req.ready_timeout(), req.shares_pod_pid());
+        let started =
+            self.start_child(req.ready_timeout(), req.shares_pod_pid(), hostname.as_ref());
         let mut t = self.lock().map_err(|e| (e, false))?;
         t.spawning.remove(&id);
         match started {
@@ -753,6 +784,32 @@ fn check_shm_is_private(shm: NsId, own_dev: Option<u64>) -> Result<(), TraitErro
     }
 }
 
+/// sandbox の hostname を保持役へ渡す形にする（#4611・CRI-2・SEC-5）。空は `None`（`--hostname` を渡さず uts を作らない。
+/// cri の `check_hostname` が空を「hostname なし」とする扱いに揃える）。空でなければ保持役と同じ core の `Hostname::new`
+/// で検査し、通らなければ保持役を起動せずに `INVALID_ARGUMENT`（固定文言。値を載せない）。cri の `check_hostname` より
+/// 厳しいが、通らない名前はコンテナの hostname としても core が拒否するため、拒否が早まるだけ。
+fn pod_hostname(raw: &str) -> Result<Option<Hostname>, TraitError> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    Hostname::new(raw)
+        .map(Some)
+        .map_err(|_| TraitError::new(ErrorCode::InvalidArgument, MSG_INVALID_HOSTNAME))
+}
+
+/// READY の uts と観測した `/proc/<pid>/ns/uts` の素性（stat できなければ `None`）を照合する純関数（#4611。不一致・観測
+/// できないときは `MSG_UTS_MISMATCH` で fail-closed）。
+fn check_uts_identity(reported: NsId, observed: Option<NsId>) -> Result<(), TraitError> {
+    if observed == Some(reported) {
+        Ok(())
+    } else {
+        Err(TraitError::new(
+            ErrorCode::FailedPrecondition,
+            MSG_UTS_MISMATCH,
+        ))
+    }
+}
+
 /// READY と starttime から素性つきの [`PodHolder`] を作る（`HolderIdentity::new` が不変条件を再検証する）。
 fn holder_from_ready(
     ready: &PodHolderReady,
@@ -776,6 +833,10 @@ fn holder_from_ready(
     // pid を共有する sandbox は pod の pid ns の素性も記録に残す（再採用の照合。#2940・#4816）。
     if let Some(pid_ns) = ready.pid_ns() {
         identity = identity.with_pid_ns(ns(pid_ns)).map_err(unavailable)?;
+    }
+    // hostname を渡した sandbox は pod の uts の素性も残す（cri が uts の path を出すかの判断材料。#4611・U5〔#4612〕）。
+    if let Some(uts) = ready.uts() {
+        identity = identity.with_uts(ns(uts)).map_err(unavailable)?;
     }
     Ok(PodHolder::from_identity(identity))
 }

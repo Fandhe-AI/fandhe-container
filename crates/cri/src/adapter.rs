@@ -575,6 +575,8 @@ pub struct HolderIdentity {
     pid_ns: Option<NamespaceIdentity>,
     /// 保持役の mount ns の `/dev/shm` に載せた pod の tmpfs のルート（READY の shm。nsfs ではない。#4823）。
     shm: NamespaceIdentity,
+    /// pod の uts namespace（保持役に hostname を渡した sandbox だけ。#4611）。記録ファイルには書かない（メモリ上だけ）。
+    uts: Option<NamespaceIdentity>,
 }
 
 /// 素性の項目の整合性（supervisor の `PodHolderReady::new` と同じ不変条件）。pid は `1..=i32::MAX`、ino は非 0 で
@@ -624,13 +626,15 @@ impl HolderIdentity {
             net,
             pid_ns: None,
             shm,
+            uts: None,
         })
     }
 
     /// pod の pid namespace の素性を添える（pid を共有する sandbox。CRI-2・SEC-5・#4816）。ino が 0・他の ns と重なる・
     /// dev が違うなら `INVALID_ARGUMENT`（固定文言）。
     pub fn with_pid_ns(mut self, pid_ns: NamespaceIdentity) -> Result<Self, CriError> {
-        let others = [self.user, self.ipc, self.net];
+        let mut others = vec![self.user, self.ipc, self.net];
+        others.extend(self.uts);
         if pid_ns.ino == 0
             || pid_ns.dev != self.user.dev
             || others.iter().any(|o| o.ino == pid_ns.ino)
@@ -641,6 +645,25 @@ impl HolderIdentity {
         }
         self.pid_ns = Some(pid_ns);
         Ok(self)
+    }
+
+    /// pod の uts namespace の素性を添える（保持役に hostname を渡した sandbox。CRI-2・CORE-3・SEC-5・#4611）。ino が 0・
+    /// 他の ns（pid ns を含む）と重なる・dev が違うなら `INVALID_ARGUMENT`（固定文言）。
+    pub fn with_uts(mut self, uts: NamespaceIdentity) -> Result<Self, CriError> {
+        let mut others = vec![self.user, self.ipc, self.net];
+        others.extend(self.pid_ns);
+        if uts.ino == 0 || uts.dev != self.user.dev || others.iter().any(|o| o.ino == uts.ino) {
+            return Err(CriError::invalid_argument(
+                "pod holder identity is inconsistent",
+            ));
+        }
+        self.uts = Some(uts);
+        Ok(self)
+    }
+
+    /// pod の uts namespace の素性（hostname を渡さなかった sandbox は `None`。#4611）。
+    pub fn uts(&self) -> Option<NamespaceIdentity> {
+        self.uts
     }
 
     /// pod の `/dev/shm` の tmpfs のルートの素性（READY の値。`--pod-shm` の照合に使う。CRI-2・CORE-3・SEC-1・#4823）。
@@ -1164,6 +1187,40 @@ mod tests {
 
     fn cid(s: &str) -> ContainerId {
         ContainerId::new(s).unwrap()
+    }
+
+    /// CRI-2・CORE-3・SEC-5・#4611: uts の素性は `with_uts` で添えたときだけあり、ino 0・他の ns（pid ns を含む）との重複・
+    /// dev の違いは固定文言で拒否する。pid ns と uts はどちらの順で添えても互いの重複を拒否する。
+    #[test]
+    fn cri2_core3_sec5_4611_holder_identity_with_uts() {
+        let ns = |dev, ino| NamespaceIdentity { dev, ino };
+        let base = HolderIdentity::new(4242, 1, ns(4, 1), ns(4, 2), ns(4, 3), ns(48, 2)).unwrap();
+        assert_eq!(base.uts(), None);
+        let with = base.with_uts(ns(4, 5)).unwrap();
+        assert_eq!(with.uts(), Some(ns(4, 5)));
+        assert_eq!(with.pid_ns(), None);
+        let both = base
+            .with_pid_ns(ns(4, 4))
+            .unwrap()
+            .with_uts(ns(4, 5))
+            .unwrap();
+        assert_eq!(
+            (both.pid_ns(), both.uts()),
+            (Some(ns(4, 4)), Some(ns(4, 5)))
+        );
+        let pid_ns = base.with_pid_ns(ns(4, 4)).unwrap();
+        for bad in [ns(4, 0), ns(4, 1), ns(4, 2), ns(4, 3), ns(4, 4), ns(5, 5)] {
+            let e = pid_ns.with_uts(bad).unwrap_err();
+            assert_eq!(
+                e.message(),
+                "pod holder identity is inconsistent",
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            with.with_pid_ns(ns(4, 5)).unwrap_err().message(),
+            "pod holder identity is inconsistent"
+        );
     }
 
     /// start の要求を記録するだけの実行層（#4823 の `start_with_pod_shm` の試験用）。

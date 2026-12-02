@@ -129,7 +129,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert_eq!(
             err.message(),
-            "exec stage Spawn: the exec worker finished without handing over the pty master"
+            "exec stage spawn: the exec worker finished without handing over the pty master"
         );
         assert_eq!(calls.get(), 0);
         assert_eq!(*failed.borrow(), vec![ErrorCode::Internal]);

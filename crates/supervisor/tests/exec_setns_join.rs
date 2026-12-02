@@ -588,7 +588,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::FailedPrecondition);
         assert_eq!(
             err.message(),
-            "exec stage SetNs: the exec target shares the mount namespace with the caller; \
+            "exec stage set_ns: the exec target shares the mount namespace with the caller; \
              refusing to join (violation: exec_target/exec_target_shares_mount_namespace, SUP-6)"
         );
     }
@@ -976,7 +976,7 @@ mod linux {
             if code == ErrorCode::FailedPrecondition {
                 assert_eq!(
                     err.message(),
-                    "exec stage SetNs: the exec target does not belong to the recorded container \
+                    "exec stage set_ns: the exec target does not belong to the recorded container \
                      cgroup (violation: exec_target/exec_target_cgroup_mismatch, SEC-1)",
                     "{bad}"
                 );

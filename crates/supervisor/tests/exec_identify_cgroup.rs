@@ -108,7 +108,7 @@ mod linux {
     const IDENTIFIED: &str = "identified";
     const MOVED: &str = "moved";
     /// 本番の拒否メッセージ（`from_exec_error`。`exec_setns_join` と同じ文字列）。
-    const CGROUP_MISMATCH: &str = "exec stage SetNs: the exec target does not belong to the \
+    const CGROUP_MISMATCH: &str = "exec stage set_ns: the exec target does not belong to the \
          recorded container cgroup (violation: exec_target/exec_target_cgroup_mismatch, SEC-1)";
 
     fn timeout() -> Duration {

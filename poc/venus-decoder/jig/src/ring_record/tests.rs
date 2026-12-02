@@ -100,6 +100,8 @@ fn submit(payload: Vec<u8>) -> Submit3d {
 struct FakeBlobs {
     blobs: HashMap<u32, Vec<u8>>,
     fail_reads: Cell<bool>,
+    /// この offset 以上を読む呼び出しだけ `ReadFailed` にする（head・tail は通し、本体だけ落とす）。
+    fail_from: Option<u64>,
 }
 
 impl FakeBlobs {
@@ -122,7 +124,7 @@ impl BlobRead for FakeBlobs {
         self.blobs.get(&res_id).map(|b| b.len() as u64)
     }
     fn read_exact_at(&self, res_id: u32, offset: u64, buf: &mut [u8]) -> Result<(), BlobReadError> {
-        if self.fail_reads.get() {
+        if self.fail_reads.get() || self.fail_from.is_some_and(|f| offset >= f) {
             return Err(BlobReadError::ReadFailed);
         }
         let b = self.blobs.get(&res_id).ok_or(BlobReadError::NotHeld)?;
@@ -345,6 +347,32 @@ fn gpu6_1884_snapshot_rejects_missing_blob_out_of_range_and_short_read() {
         snap(&mut h, &bad),
         vec!["venus_jig event=ring_error ring=1 code=read_failed"]
     );
+}
+
+/// GPU-6・REPAIR-12（#4783）: head・tail の読みは通り、リング本体の `read_exact_at` が `ReadFailed` を返す経路。
+/// 種別は `read_failed` で、記録器にはリング分のレコードが残らず、以後そのリングは読まない。
+#[test]
+fn gpu6_4783_body_read_failed_records_nothing_and_stops_ring() {
+    let mut blobs = FakeBlobs::with(5, 256);
+    let mut h = hooks();
+    create(&mut h, 1, std_spec(), &[MON]);
+    blobs.put(5, 192, &[1, 2, 3, 4]);
+    blobs.put_u32(5, 64, 4);
+    blobs.fail_from = Some(192);
+    assert_eq!(
+        snap(&mut h, &blobs),
+        vec!["venus_jig event=ring_error ring=1 code=read_failed"]
+    );
+    let st = h.stats();
+    assert_eq!(
+        (st.recorded, st.empty, st.rejected, st.read_failed),
+        (0, 0, 0, 1)
+    );
+    blobs.fail_from = None;
+    assert!(snap(&mut h, &blobs).is_empty());
+    let p = payloads(h);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0], create_payload(1, std_spec(), &[MON]));
 }
 
 #[test]

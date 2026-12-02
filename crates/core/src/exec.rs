@@ -1190,12 +1190,13 @@ impl ExecError {
     }
 
     /// cgroup 参加の失敗（`CgroupError`）を変換する。`code` を保持し、段は `CgroupJoin`、
-    /// message に失敗した `CgroupStep` を載せる（TASK-32.4。`stages.rs` の `CgroupJoin` 実装から呼ぶ）。
+    /// message に失敗した `CgroupStep` を `as_str` の語彙で載せる（TASK-32.4。`stages.rs` の `CgroupJoin`
+    /// 実装から呼ぶ。Debug の CamelCase を出さない。ERR-4・#4766）。
     fn from_cgroup(err: crate::cgroups::CgroupError) -> Self {
         Self::new(
             err.code,
             IsolationStage::CgroupJoin,
-            format!("{:?}: {}", err.step, err.message),
+            format!("{}: {}", err.step.as_str(), err.message),
         )
     }
 
@@ -4856,8 +4857,8 @@ mod tests {
         );
     }
 
-    /// CORE-3（TASK-32.4）: cgroup 参加の失敗は `code` を保ち、段は `CgroupJoin`、message に
-    /// cgroup 側の段名を含む。
+    /// CORE-3（TASK-32.4）・ERR-4（#4766）: cgroup 参加の失敗は `code` を保ち、段は `CgroupJoin`、
+    /// message に cgroup 側の段名を `CgroupStep::as_str` の語彙で含む（旧: Debug の CamelCase）。
     #[test]
     fn core3_task32_4_exec_error_from_cgroup_keeps_code_and_names_stage() {
         use crate::cgroups::{CgroupError, CgroupStep};
@@ -4868,8 +4869,19 @@ mod tests {
         ));
         assert_eq!(e.code, ErrorCode::PermissionDenied);
         assert_eq!(e.stage, IsolationStage::CgroupJoin);
-        assert_eq!(e.message, "JoinContainer: denied");
+        assert_eq!(e.message, "join_container: denied");
         assert!(e.violation.is_none());
+        let e = ExecError::from_cgroup(CgroupError::new_for_test(
+            ErrorCode::NotFound,
+            CgroupStep::VerifyIdentity,
+            "gone",
+        ));
+        assert_eq!(e.message, "verify_identity: gone");
+        for step in CgroupStep::ALL {
+            let e =
+                ExecError::from_cgroup(CgroupError::new_for_test(ErrorCode::Internal, step, "m"));
+            assert_eq!(e.message, format!("{}: m", step.as_str()), "{step:?}");
+        }
     }
 
     /// CORE-6（TASK-40.2）: rootless の失敗は `code` を保ち、段は `UserNamespaceMap`、message に

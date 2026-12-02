@@ -2,22 +2,28 @@
 # scripts/bench/fio_bind_compare.sh の自己テスト（#5056・IO-8・REPAIR-12）。
 #
 # 役割: 実の fio・Docker・fandhe CLI・systemd を使わず、PATH のスタブ（docker・systemd-run・systemctl・
-# python3・fio・ldd）と cli-dir のスタブ CLI で、正常時の表の値・終了コードの読み取り（inspect）・
-# 異常時の回収（fandhe は delete --force、Docker は cidfile の ID だけ）・前提の欠如（3）・使い方の誤り（2）を
-# 具体値で照合する。実測は .github/workflows/bench-fio-docker.yml（dispatch）で行う。
-# 前提: Linux（timeout・run-in-user-scope.sh の run_limited を使うため）・jq・python3。
+# python3・fio・ldd）と cli-dir のスタブ CLI で次を具体値で照合する。
+# - 正常時の表の値・終了コードの読み取り（inspect）
+# - 異常時の回収（fandhe は kill → delete → 不存在の確認、Docker は cidfile の ID だけ）
+# - 応答待ちの期限（TERM を無視する相手も KILL で打ち切る）・中断（143）
+# - 回収できないときの 4 と状態の保持・前提の欠如（3）・使い方の誤り（2）
+# 実測は .github/workflows/bench-fio-docker.yml（dispatch）で行う。
+# 前提: Linux（timeout・setsid・run-in-user-scope.sh の run_limited）・jq・python3。引数は取らない。
 # 呼び出し元は Makefile の `fio-bind-compare-selftest` と ci.yml の `bench-regression`。fail-closed。
 
 set -euo pipefail
 umask 022
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib.sh
+source "${script_dir}/../lib.sh"
 target="${script_dir}/fio_bind_compare.sh"
 fixture="${script_dir}/../testdata/fio-bench/fio-3-ok.json"
 
-[ "$(uname -s)" = Linux ] || { echo "error: code=precondition message=Linux is required" >&2; exit 3; }
-for c in jq python3 timeout; do
-  command -v "${c}" >/dev/null 2>&1 || { echo "error: code=precondition message=${c} is required" >&2; exit 3; }
+[ "$#" -eq 0 ] || { echo "usage: fio_bind_compare_selftest.sh (no arguments)" >&2; exit 2; }
+[ "$(uname -s)" = Linux ] || { err_code precondition "Linux is required"; exit 3; }
+for c in jq python3 timeout setsid; do
+  command -v "${c}" >/dev/null 2>&1 || { err_code precondition "${c} is required"; exit 3; }
 done
 real_python="$(command -v python3)"
 
@@ -65,12 +71,15 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
 EOF
+# docker: run の失敗時だけコンテナが残る（${STUB_STATE}/docker-<cid>）。ps --filter id= と rm -f がそれを見る
 cat >"${stub}/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >>"${STUB_LOG}"
 case "$1" in
   info) exit "${STUB_DOCKER_INFO_RC:-0}" ;;
   import) cat >/dev/null ;;
+  ps) [ ! -e "${STUB_STATE}/docker-${6#id=}" ] || echo "${6#id=}" ;;
+  rm) [ "${STUB_DOCKER_RM_FAIL:-0}" = 0 ] || exit 1; rm -f "${STUB_STATE}/docker-$3" ;;
   run)
     cidfile="" data="" direct=""
     while [ "$#" -gt 0 ]; do
@@ -81,25 +90,41 @@ case "$1" in
       esac
       shift
     done
-    echo "cid-d${direct}" >"${cidfile}"
-    [ "${STUB_DOCKER_RUN_FAIL:-0}" = 0 ] || exit 1
+    cid="$(printf '%063d%s' 0 "${direct}")"
+    echo "${cid}" >"${cidfile}"
+    [ "${STUB_DOCKER_RUN_FAIL:-0}" = 0 ] || { : >"${STUB_STATE}/docker-${cid}"; exit 1; }
     write-fio-json "${data}/fio.json" "${direct}" 1000
     ;;
 esac
 EOF
+# fandhe CLI: 状態は <root>/<id>.status。STUB_FANDHE_HANG=term|ignore-term で最初の state だけ 30 秒止まる
 cat >"${cli}/fandhe-container" <<'EOF'
 #!/usr/bin/env bash
 echo "fandhe $*" >>"${STUB_LOG}"
 root="$2"; shift 2
 case "$1" in
-  create) echo "$3" >"${root}/$4.bundle" ;;
+  create) echo "$3" >"${root}/$4.bundle"; echo created >"${root}/$4.status" ;;
   start)
     cfg="$(cat "${root}/$2.bundle")/config.json"
     data="$(jq -r '.mounts[0].source' "${cfg}")"
     direct="$(jq -r '.process.args[] | select(startswith("--direct=")) | ltrimstr("--direct=")' "${cfg}")"
     write-fio-json "${data}/fio.json" "${direct}" 900
+    echo "${STUB_FANDHE_START_STATUS:-stopped}" >"${root}/$2.status"
     ;;
-  state) echo '{"ociVersion":"1.2.0","status":"stopped"}' ;;
+  state)
+    [ -e "${root}/$2.status" ] || {
+      echo '{"level":"error","event":"cli_error","code":"NOT_FOUND","message":"container not found"}' >&2
+      exit 3
+    }
+    if [ -n "${STUB_FANDHE_HANG:-}" ] && [ ! -e "${STUB_STATE}/hung" ]; then
+      : >"${STUB_STATE}/hung"
+      [ "${STUB_FANDHE_HANG}" != ignore-term ] || trap '' TERM
+      exec sleep 30
+    fi
+    echo "{\"ociVersion\":\"1.2.0\",\"status\":\"$(cat "${root}/$2.status")\"}"
+    ;;
+  kill) echo stopped >"${root}/$2.status" ;;
+  delete) [ "${STUB_FANDHE_DELETE_FAIL:-0}" = 0 ] || exit 1; rm -f "${root}/$2".* ;;
   inspect) echo "{\"exitCode\":${STUB_FANDHE_EXIT:-0}}" ;;
   logs) echo "stub fio log" ;;
 esac
@@ -108,36 +133,49 @@ EOF
 chmod +x "${stub}"/* "${cli}"/*
 
 n=0
-# run <名前> [env...]: スタブの環境で対象を実行し、rc・stdout・stderr・log・work・out を残す
-run() {
+# start_case [env...]: スタブの環境で対象を新しいセッションで背景に起動する（pid はプロセスグループ ID）
+start_case() {
   f0="${failures}"
   n=$((n + 1))
   case_dir="${tmp}/case${n}"
   mkdir "${case_dir}"
   work="${case_dir}/work" out="${case_dir}/out" log="${case_dir}/stub.log"
   : >"${log}"
-  rc=0
-  env PATH="${stub}:${PATH}" XDG_RUNTIME_DIR="${xdg}" STUB_LOG="${log}" USER="$(id -un)" \
-    FIO_BIND_COMPARE_SBIN_DIR="${sbin}" FIO_BIND_COMPARE_ETC_DIR="${etc}" "$@" \
-    bash "${target}" "${cli}" "${work}" "${out}" >"${case_dir}/stdout" 2>"${case_dir}/stderr" || rc=$?
+  t0="${SECONDS}"
+  env PATH="${stub}:${PATH}" XDG_RUNTIME_DIR="${xdg}" STUB_LOG="${log}" STUB_STATE="${case_dir}" \
+    USER="$(id -un)" FIO_BIND_COMPARE_SBIN_DIR="${sbin}" FIO_BIND_COMPARE_ETC_DIR="${etc}" "$@" \
+    setsid bash "${target}" "${cli}" "${work}" "${out}" >"${case_dir}/stdout" 2>"${case_dir}/stderr" &
+  pid=$!
 }
+# finish_case: 終了を待って rc と経過秒（elapsed）を残す
+finish_case() { rc=0; wait "${pid}" || rc=$?; elapsed=$((SECONDS - t0)); }
+run() { start_case "$@"; finish_case; }
 expect_rc() {
   [ "${rc}" = "$1" ] || { fail "$2: rc=${rc} want $1"; sed 's/^/  /' "${case_dir}/stderr" >&2; return 1; }
 }
-has() { grep -qF -- "$2" "$1"; }
+# has / lacks <file> <文字列> <名前>: 照合に外れたら必ず fail を呼ぶ
+has() { grep -qF -- "$2" "$1" || fail "$3: '$2' not in $(basename "$1")"; }
+lacks() { ! grep -qF -- "$2" "$1" || fail "$3: unexpected '$2' in $(basename "$1")"; }
+# reclaimed <名前>: running だった fio-d1 を kill → state → delete の順で回収し、work-dir が消えたこと
+reclaimed() {
+  has "${log}" "kill fio-d1 KILL" "$1"
+  [ "$(grep -A1 'kill fio-d1 KILL' "${log}" | grep -c 'state fio-d1')" = 1 ] || fail "$1: state after kill"
+  has "${log}" "delete fio-d1" "$1"
+  [ ! -e "${work}" ] || fail "$1: work-dir removed"
+}
 
-# 1. 正常: 表の値（Docker 1000・fandhe 900・比 0.9）・後始末（rmi・work の削除・rm -f なし）
+# 1. 正常: 表の値（Docker 1000・fandhe 900・比 0.9）・後始末（rmi・work の削除・rm -f と kill なし）
 run
 if expect_rc 0 ok; then
   for row in "| 1 | 1000 | 900 | 0.9 | 1 |" "| 0 | 1000 | 900 | 0.9 | 1 |"; do
-    has "${out}/summary.md" "${row}" || fail "ok: summary row ${row}"
+    has "${out}/summary.md" "${row}" "ok: summary row"
   done
-  has "${out}/summary.md" "CI の仮想機での参考値" || fail "ok: reference-value note"
+  has "${out}/summary.md" "Reference values on a CI virtual machine." "ok: reference-value note"
   [ "$(grep -c '^docker run .*--cidfile' "${log}")" = 2 ] || fail "ok: docker run with --cidfile x2"
-  has "${log}" "docker rmi fandhe-fio-bench:" || fail "ok: image removed"
-  ! has "${log}" "docker rm " || fail "ok: no docker rm on success"
-  for d in 1 0; do has "${log}" "delete fio-d${d}" || fail "ok: fandhe delete fio-d${d}"; done
-  ! has "${log}" "delete --force" || fail "ok: no forced delete on success"
+  has "${log}" "docker rmi fandhe-fio-bench:" "ok: image removed"
+  lacks "${log}" "docker rm " "ok: no docker rm on success"
+  for d in 1 0; do has "${log}" "delete fio-d${d}" "ok: fandhe delete"; done
+  lacks "${log}" "kill fio-d" "ok: no kill on success"
   [ ! -e "${work}" ] || fail "ok: work-dir removed"
   for f in docker-d1 docker-d0 fandhe-d1 fandhe-d0 ratio-d1 ratio-d0; do
     [ -s "${out}/${f}.json" ] || fail "ok: ${f}.json"
@@ -145,34 +183,73 @@ if expect_rc 0 ok; then
   pass "ok"
 fi
 
-# 2. fandhe の fio が非 0: inspect の exitCode で失敗し、delete --force で回収する
+# 2. fandhe の fio が非 0: inspect の exitCode で失敗し、delete と不存在の確認で回収する
 run STUB_FANDHE_EXIT=1
 if expect_rc 1 fandhe-exit; then
-  has "${case_dir}/stderr" "code=fio_failed" || fail "fandhe-exit: code"
-  has "${log}" "logs fio-d1" || fail "fandhe-exit: logs shown"
-  has "${log}" "delete --force fio-d1" || fail "fandhe-exit: forced delete"
-  has "${log}" "docker rmi fandhe-fio-bench:" || fail "fandhe-exit: image removed"
+  has "${case_dir}/stderr" "code=fio_failed" "fandhe-exit"
+  has "${log}" "logs fio-d1" "fandhe-exit"
+  [ "$(grep -A1 'delete fio-d1' "${log}" | grep -c 'state fio-d1')" = 1 ] || fail "fandhe-exit: state after delete"
+  has "${log}" "docker rmi fandhe-fio-bench:" "fandhe-exit"
   [ ! -e "${work}" ] || fail "fandhe-exit: work-dir removed"
   pass "fandhe-exit"
 fi
 
 # 3. Docker の fio が失敗: cidfile の ID だけを消し、固定名・他のコンテナには触れない
+cid1="$(printf '%063d1' 0)"
 run STUB_DOCKER_RUN_FAIL=1
 if expect_rc 1 docker-fail; then
-  has "${case_dir}/stderr" "code=fio_failed" || fail "docker-fail: code"
-  [ "$(grep '^docker rm ' "${log}")" = "docker rm -f cid-d1" ] || fail "docker-fail: rm only cid-d1"
-  has "${log}" "docker rmi fandhe-fio-bench:" || fail "docker-fail: image removed"
-  ! has "${log}" "fandhe " || fail "docker-fail: fandhe not started"
+  has "${case_dir}/stderr" "code=fio_failed" "docker-fail"
+  [ "$(grep '^docker rm ' "${log}")" = "docker rm -f ${cid1}" ] || fail "docker-fail: rm only ${cid1}"
+  [ ! -e "${case_dir}/docker-${cid1}" ] || fail "docker-fail: container removed"
+  has "${log}" "docker rmi fandhe-fio-bench:" "docker-fail"
+  lacks "${log}" "fandhe " "docker-fail: fandhe not started"
   pass "docker-fail"
 fi
 
-# 4. 前提の欠如は 3（Docker の daemon・Landlock ABI）
-run STUB_DOCKER_INFO_RC=1
-expect_rc 3 no-docker && has "${case_dir}/stderr" "code=precondition" && pass "no-docker"
-run STUB_LANDLOCK_ABI=5
-expect_rc 3 landlock && has "${case_dir}/stderr" "Landlock ABI >= 6 (got 5)" && pass "landlock"
+# 4. 応答待ちが TERM を無視しても期限 1 秒 + KILL の猶予 5 秒で打ち切り、running のコンテナを回収する
+run STUB_FANDHE_HANG=ignore-term STUB_FANDHE_START_STATUS=running FIO_BIND_COMPARE_CLI_TIMEOUT=1
+if expect_rc 1 hang; then
+  has "${case_dir}/stderr" "code=fio_failed" "hang"
+  { [ "${elapsed}" -ge 6 ] && [ "${elapsed}" -le 20 ]; } || fail "hang: elapsed=${elapsed}s want 6..20"
+  reclaimed hang
+  pass "hang"
+fi
 
-# 5. 使い方の誤り（相対の work-dir）は 2
+# 5. 中断（プロセスグループへ TERM）: 143 で終わり、running のコンテナを回収する。止まりの 30 秒は待たない
+start_case STUB_FANDHE_HANG=term STUB_FANDHE_START_STATUS=running
+k=0
+while [ ! -e "${case_dir}/hung" ] && [ "${k}" -lt 200 ]; do k=$((k + 1)); sleep 0.1; done
+[ -e "${case_dir}/hung" ] || fail "interrupt: hang not reached"
+t0="${SECONDS}"
+kill -TERM -- "-${pid}" 2>/dev/null || true
+finish_case
+if expect_rc 143 interrupt; then
+  [ "${elapsed}" -le 15 ] || fail "interrupt: elapsed=${elapsed}s want <=15"
+  reclaimed interrupt
+  pass "interrupt"
+fi
+
+# 6. 回収できない（delete・rm -f の失敗）: 4 で終わり、状態ルート・印・cidfile を残す
+run STUB_FANDHE_EXIT=1 STUB_FANDHE_DELETE_FAIL=1
+if expect_rc 4 fandhe-keep; then
+  has "${case_dir}/stderr" "code=cleanup_failed message=fandhe container fio-d1 may remain" "fandhe-keep"
+  { [ -e "${work}/fandhe-d1.owned" ] && [ -e "${work}/state/fio-d1.status" ]; } || fail "fandhe-keep: state kept"
+  pass "fandhe-keep"
+fi
+run STUB_DOCKER_RUN_FAIL=1 STUB_DOCKER_RM_FAIL=1
+if expect_rc 4 docker-keep; then
+  has "${case_dir}/stderr" "code=cleanup_failed message=docker container ${cid1} may remain" "docker-keep"
+  [ "$(cat "${work}/docker-d1.cid" 2>/dev/null)" = "${cid1}" ] || fail "docker-keep: cidfile kept"
+  pass "docker-keep"
+fi
+
+# 7. 前提の欠如は 3（Docker の daemon・Landlock ABI）
+run STUB_DOCKER_INFO_RC=1
+if expect_rc 3 no-docker; then has "${case_dir}/stderr" "code=precondition" "no-docker"; pass "no-docker"; fi
+run STUB_LANDLOCK_ABI=5
+if expect_rc 3 landlock; then has "${case_dir}/stderr" "Landlock ABI >= 6 (got 5)" "landlock"; pass "landlock"; fi
+
+# 8. 使い方の誤り（相対の work-dir）は 2
 f0="${failures}" rc=0
 bash "${target}" "${cli}" relative "${tmp}/o" >/dev/null 2>&1 || rc=$?
 if [ "${rc}" = 2 ]; then pass "usage"; else fail "usage: rc=${rc} want 2"; fi

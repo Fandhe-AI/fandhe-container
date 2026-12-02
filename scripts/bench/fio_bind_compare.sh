@@ -62,8 +62,9 @@ fandhe_one() {
     fi
     sleep 1
   done
+  # 終了コードは state（OCI の形）に無く、inspect にある
   local code
-  code="$(jq -r .exitCode <<<"${state}")"
+  code="$(timeout "${CLI_TIMEOUT}" "${cli}" --root "${root}" inspect "${id}" | jq -r .exitCode)"
   if [ "${code}" != 0 ]; then
     timeout "${CLI_TIMEOUT}" "${cli}" --root "${root}" logs "${id}" >&2 || true
     die fio_failed "fio in fandhe container exited with ${code}" 1

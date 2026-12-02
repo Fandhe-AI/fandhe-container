@@ -9,7 +9,7 @@
 | 1 | イメージ User の名前解決 | cri＋oci の fd 起点の読み取り（本変更で実装済み） | cri・oci | #2606 |
 | 2 | run_as_username | cri（`RootfsSource::prepare` へ解決要求 `UserResolveRequest` を渡す口の変更。順 1 の読み口を再利用。本変更で実装済み） | cri | #2664 |
 | 3 | dns_config | cri（bundle に resolv.conf を生成して `/etc/resolv.conf` へ ro で bind。変換の段は本変更で実装済み。start は core の制約〔状態ルート配下の source の拒否〕で現状は拒否される。`ro` の bind 自体は #1917 で受理済み。下記「dns_config の受け入れ方式」） | cri（end-to-end は core の解消待ち） | #2665 |
-| 4 | capabilities（drop を先行。add は既定 14 個の範囲で受理。ambient はオーナー判断。SEC-1） | core の `process.capabilities`（UnappliedField）の適用 → cri。drop は #2666、add は #4793 で実装済み。ambient は `UNIMPLEMENTED` のまま | core → cri | #2666・#4793 |
+| 4 | capabilities（drop は受け入れ。add は許可リスト〔OCI 既定 14 個〕で受け入れ、ambient は `UNIMPLEMENTED`。SEC-1） | core の `process.capabilities`（UnappliedField）の適用 → cri・cli。drop は #2666、add は #4762 の決定に従い core の解決（#4792）・CRI（#4793）・CLI の `--cap-add`（#4794）で実装済み。下記「capabilities の受け入れ方式」 | core → cri・cli | #2666・#4762・#4792・#4793・#4794 |
 | 5 | supplemental_groups（とイメージ User の補助グループ） | core の `additionalGids`（launcher が gid 写像と照合して `setgroups` で適用） → cri。本変更で実装済み。`ContainerStatus.user` の報告と機能フラグは #2771 で追加 | core → cri | #2667・#2771 |
 | 6 | stop_signal | core の `StopRequest` に `signal` を足し（PLUG-1 の境界変更）、cri が受け入れる。本変更で実装済み。イメージ config の `StopSignal` と ContainerStatus の報告は #2771 で追加 | core → cri | #2668・#2771 |
 | 7 | mount の propagation（HostToContainer は受け入れ済み。Bidirectional はオーナー判断待ち） | core が `rslave` の bind をホストの slave として載せる（本変更で実装済み）→ cri が HostToContainer を `rslave` へ変換（実装済み）。`rshared`（Bidirectional）は user namespace の中でコンテナからホストへ伝播できないため受けず `UNIMPLEMENTED` のまま。`linux.rootfsPropagation` は使わない。理由と緩和点は `docs/design/mount-propagation.md` | core → cri | #2669 |
@@ -253,14 +253,31 @@ kubelet の一次情報（kubernetes `v1.37.1`・`f78e722310e50bcaca9276be22276d
 
 - `ContainerStatus.stop_signal` は実際に stop で使う解決済みの値を返す（`ContainerRecord.stop_signal`。`RUNTIME_DEFAULT` は入れない）。`RUNTIME_DEFAULT` の config は SIGTERM（23）と報告され、別名の明示値（例: 15 = SIGPOLL）はそのまま返る（CRI の明示値の話。イメージ由来の値は上表のとおり正規名に寄る）。StopContainer・StopPodSandbox も同じ値を使う。置き場所と寿命は `applied_user` と同じ
 
-## capabilities の受け入れ方式（CRI-2・SEC-1。#2666・#4793）
+## capabilities の受け入れ方式（CRI-2・CLI-1・SEC-1。#2666・#4762・#4792・#4793・#4794）
 
-CRI の `LinuxContainerSecurityContext.capabilities` のうち `drop_capabilities` と `add_capabilities` を受け入れる。add の許可リストは OCI 既定 14 個だけで（#4762 の決定）、実行時の集合は core の `resolve_add_drop`（#4792）が「既定 − drop + add」で解く。結果は常に既定の部分集合。`add_ambient_capabilities` が空でなければ従来どおり `UNIMPLEMENTED`。
+CRI の `LinuxContainerSecurityContext.capabilities` のうち `drop_capabilities` と `add_capabilities` を受け入れる。CLI の `create --cap-drop` / `--cap-add` も同じ規則で受け入れる。範囲は #4762 のオーナー判断（2026-11-13・判断シート 11 の節 1）による。
 
-- core は `config.json` の `process.capabilities` を解釈する。bounding / effective / permitted の 3 集合が互いに等しく、かつ OCI 既定 14 個の部分集合（drop だけ）のときに限り解釈済みとし、launch の `CapabilityDrop` 段へ渡す。型 `ContainerCapabilities` は OCI 既定集合の部分集合しか作れないため、設定から capability を足す経路は無い
-- `inheritable` / `ambient` が空でない指定、集合ごとに違う指定、既定外を含む指定（add）は `UnappliedField::ProcessCapabilities` として create / start が `UNIMPLEMENTED` で拒否する。未知名・`CAP_` 接頭辞なし・小文字は `INVALID_ARGUMENT`
+- 許可リスト: add で受ける名前は OCI 既定 14 個だけ。`CAP_CHOWN`・`CAP_DAC_OVERRIDE`・`CAP_FSETID`・`CAP_FOWNER`・`CAP_MKNOD`・`CAP_NET_RAW`・`CAP_SETGID`・`CAP_SETUID`・`CAP_SETFCAP`・`CAP_SETPCAP`・`CAP_NET_BIND_SERVICE`・`CAP_SYS_CHROOT`・`CAP_KILL`・`CAP_AUDIT_WRITE`（core の `OCI_DEFAULT_CAPABILITIES`。ビットは `0xA80425FB`）
+- 実行時の集合: core の `resolve_add_drop`（#4792）が「既定 − drop + add」で解く。drop に `ALL` があれば全部を落としてから add を足す（例: drop `ALL`・add `NET_BIND_SERVICE` は `CAP_NET_BIND_SERVICE` 1 個）。add は drop で外した既定の要素を戻すだけで、結果は常に既定の部分集合になる
+- 名前の正規化と上限: add も drop と同じ #2812 の部品（`parse_drop_list` と単名の解釈 `parse_drop_name`）を使う。大文字小文字を区別せず、`CAP_` 接頭辞は任意。件数の上限 `MAX_DROP_NAMES`（82 件）と 1 件の長さの上限 `MAX_DROP_NAME_BYTES`（32 バイト）も drop と同じ
+- 拒否（検査の順は 名前の形式 → 既定外と add の `ALL` → 同名。文言は固定の英語で、指定された名前を載せない）
+
+  | 場合 | コード | message |
+  | ---- | ------ | ------- |
+  | 未知名・空・33 バイト以上・非 ASCII・件数超過（add・drop とも） | `INVALID_ARGUMENT` | `capability add or drop list is invalid` |
+  | add に既定外の名前（`SYS_ADMIN`・`SYS_MODULE`・`SYS_PTRACE`・`NET_ADMIN` など）か `ALL` | `PERMISSION_DENIED`（#2241 の D2 A に合わせる） | `adding capabilities outside the OCI default set is not allowed` |
+  | 同じ名前が add と drop の両方にある（drop の `ALL` は数えない） | `INVALID_ARGUMENT` | `a capability is both added and dropped; remove it from one of the lists` |
+
+- 同名を拒否する理由: #4792 の確認手順で一次情報を確かめたところ、containerd も moby も拒否せず、しかも勝つ側が逆だった（下記「add と drop の同名（containerd・moby）」）。どちらに寄せても片方の利用者の予想を黙って外すため、オーナーは拒否（`INVALID_ARGUMENT`。エラー文に直し方を書く）を選んだ（[#4762 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4762#issuecomment-6968445219)・PR #4857）
+- ambient: `add_ambient_capabilities` は拒否を続ける（空でなければ `UNIMPLEMENTED`。message は `add_ambient_capabilities is not supported`）。ambient は常に空のまま（#4762 の判断 (2)）
+- 権限モデル: rootless（SingleId・SubordinateIds）と特権ランチャー経由とで扱いを区別しない。集合が既定を超えないため（#4762 の判断 (3)）
+- 入口の順序: CRI（#4793）と CLI の `--cap-add`（#4794）を同時に開けた。stack / compose の `cap_add`（#3611）は CLI の引数へ写す形のため、CLI の後に開ける（#4762 の判断 (4)）
+- 既定外の名前を許可リストに足すときは、名前ごとにオーナー判断を取る。許可リストを広げると、型 `ContainerCapabilities`（既定の部分集合しか作れない）と状態記録の検査の前提も変わる
+- core は `config.json` の `process.capabilities` を解釈する。bounding / effective / permitted の 3 集合が互いに等しく、かつ OCI 既定 14 個の部分集合のときに限り解釈済みとし、launch の `CapabilityDrop` 段へ渡す。型 `ContainerCapabilities` は OCI 既定集合の部分集合しか作れないため、設定から capability を足す経路は無い
+- `config.json` を直接書く経路では、`inheritable` / `ambient` が空でない指定、集合ごとに違う指定、既定外を含む指定は `UnappliedField::ProcessCapabilities` として create / start が `UNIMPLEMENTED` で拒否する。未知名・`CAP_` 接頭辞なし・小文字は `INVALID_ARGUMENT`
 - exec は launch 時の分離の記録（`state.json` の `launchIsolation.capabilities`）の集合で再適用し、launch より広い集合を与えない。記録のキーが無い旧記録は、導入前の launch が必ず OCI 既定集合で起動したため OCI 既定集合として扱う。読み込み時は `restrict` で組み直し、未知名・既定外・件数超過は破損（`Internal`）
 - cri は add か drop の指定があるときだけ「OCI 既定 − drop + add」を 3 集合へ書く。どちらも無ければ `process.capabilities` を書かない
+- CLI は `--cap-drop` / `--cap-add` を起動オプション文書（`FCOPT1` の `cap-drop`・`cap-add`）で launch へ渡し、CLI と supervisor の復号のたびに `resolve_add_drop` で組を検証し直す。launch は「`config.json` の集合 − drop + add」で解き、add は `config.json` の集合の中でだけ戻す。`config.json` がすでに既定より狭く add がそれを超える場合は、start が `PERMISSION_DENIED`（`cap-add exceeds the capabilities granted by config.json`）で拒否する（#4794）
 
 | CRI の要求 | 結果 |
 | ---------- | ---- |
@@ -279,6 +296,14 @@ CRI の `LinuxContainerSecurityContext.capabilities` のうち `drop_capabilitie
 
 - 名前の正規化は containerd と**一部食い違う**（containerd `v2.4.2` で照合済み。下記「外部の事実の照合」）。大文字小文字を区別しない点と `ALL` は一致する。食い違いは 2 点で、(1) containerd は名前へ無条件に `CAP_` を前置するため、`CAP_MKNOD` のように接頭辞つきで渡すと `CAP_CAP_MKNOD` になり何も drop されない（エラーにもならない）が、本実装は接頭辞を受けて drop する。(2) containerd は未知の名前を拒否せず無視するが、本実装は `INVALID_ARGUMENT` にする。どちらも本実装のほうが drop する範囲は狭くならない（厳しい側）。挙動を containerd に合わせるか、接頭辞つきを拒否するかは判断事項で、コードは変えていない（追跡: 末尾の表）
 - 集合ごとに別の値を指定する細かい制御は未対応（未適用として拒否）
+
+### 既定外を入れない理由と、OCI・Docker の既定との差
+
+- 既定外を入れない理由: SEC-1 は capability を OCI 既定の最小セットに限り、`CAP_SYS_ADMIN`・`CAP_SYS_MODULE`・`CAP_SYS_PTRACE` 等を既定で拒否する。CORE-5 は許可を最小セットから明示的に開ける。既定外の add を受けると、利用者の指定 1 つで分離の前提（例: `CAP_SYS_ADMIN` が無いことに頼る `/sys` の ro。#2789）が崩れる
+- OCI runtime-spec は既定の集合を定めない。[`config.md`](https://github.com/opencontainers/runtime-spec/blob/92249139eea7161e13745abd4cb6d0ea02a3227a/config.md)（v1.3.0、commit `92249139`）の `process.capabilities` は値を capabilities(7) の名前とするだけで、例の config に `CAP_AUDIT_WRITE`・`CAP_KILL`・`CAP_NET_BIND_SERVICE` の 3 個が載る。本書の「OCI 既定 14 個」は、moby と containerd が OCI の spec を作るときに使う既定の集合を指す
+- moby（Docker）の既定: [`oci/caps/defaults.go`](https://github.com/moby/moby/blob/89c5e8fd66634b6128fc4c0e6f1236e2540e46e0/oci/caps/defaults.go)（v28.5.2、commit `89c5e8fd`）の `DefaultCapabilities` は上の 14 個と同じ。containerd の既定（[`pkg/oci/spec.go`](https://github.com/containerd/containerd/blob/061792f0ecf3684fb30a3a0eb006799b8c6638a7/pkg/oci/spec.go#L118-L135) の `defaultUnixCaps`。v2.1.0、commit `061792f0`）も同じ 14 個
+- Docker との差: 既定の集合は同じで、差は add の範囲にある。moby の [`TweakCapabilities`](https://github.com/moby/moby/blob/89c5e8fd66634b6128fc4c0e6f1236e2540e46e0/oci/caps/utils.go#L83-L126)（同じ commit）は、カーネルが知る任意の名前の add と add の `ALL`（drop にある名前を除く全部）と `--privileged`（全部）を受ける。本実装は既定外と `ALL` を `PERMISSION_DENIED` で拒否し、privileged も受けない（`UNIMPLEMENTED`）。containerd の CRI も既定外の add と add の `ALL` を受ける（下記「add と drop の同名（containerd・moby）」の `WithCapabilities`）
+- 未確認: Docker Desktop など配布物ごとの既定の上書き、containerd の設定（`base_runtime_spec` 等）で既定を変えた構成との差は確かめていない
 
 ## sysctls の受け入れ方式（CRI-2・CORE-3・SEC-1。#2670）
 
@@ -538,6 +563,16 @@ pod の netns の結線（順 13）の最後で、`port_mappings` を `NetworkPl
 | `ALL` の判定 | [`internal/cri/opts/spec_opts.go`](https://github.com/containerd/containerd/blob/b7a25261e029d68978bbf290df0a62fc819b3c51/internal/cri/opts/spec_opts.go#L198-L235)（`WithCapabilities`。L212 で `util.InStringSlice(drop, "ALL")`、`internal/cri/util/strings.go` L27-L34 は `strings.EqualFold`） | 一致（大文字小文字を区別しない） |
 | 名前の正規化 | 同 L227-L231。`"CAP_" + strings.ToUpper(c)` を無条件に前置する | 一致（大文字化）。**食い違い（接頭辞）**: `CAP_` つきの名前は `CAP_CAP_...` になる |
 | 未知名の扱い | [`pkg/oci/spec_opts.go`](https://github.com/containerd/containerd/blob/b7a25261e029d68978bbf290df0a62fc819b3c51/pkg/oci/spec_opts.go#L1124-L1139)（`WithDroppedCapabilities`）と `removeCap`（L1083-L1092）。完全一致で取り除くだけで、名前の検証をしない。対象は bounding・effective・permitted・inheritable | **食い違い**: containerd は未知名・接頭辞つきを黙って無視する。本実装は `INVALID_ARGUMENT`（未知名）と drop（接頭辞つき）にする |
+
+### add と drop の同名（containerd・moby。#4792 の確認手順）
+
+| 参照 | 挙動 | 出典 |
+| ---- | ---- | ---- |
+| containerd v2.1.0（CRI の `add_capabilities` / `drop_capabilities`） | add を足した後に drop を引く。同名は drop が勝つ | [internal/cri/opts/spec_opts.go L170-L207](https://github.com/containerd/containerd/blob/061792f0ecf3684fb30a3a0eb006799b8c6638a7/internal/cri/opts/spec_opts.go#L170-L207)（commit `061792f0`） |
+| moby v28.5.2（`docker run --cap-add` / `--cap-drop`） | drop を引いた後に add を足す。同名は add が勝つ | [oci/caps/utils.go L83-L126](https://github.com/moby/moby/blob/89c5e8fd66634b6128fc4c0e6f1236e2540e46e0/oci/caps/utils.go#L83-L126)（commit `89c5e8fd`） |
+| docker/cli v28.5.2（service 用の `EffectiveCapAddCapDrop`） | 「CapAdd takes precedence over CapDrop」。add が勝つ | [opts/capabilities.go L47-L83](https://github.com/docker/cli/blob/ecc694264de6b34e4b59d16245603382f22fa813/opts/capabilities.go#L47-L83)（commit `ecc69426`） |
+
+本実装はどちらにも寄せず `INVALID_ARGUMENT` で拒否する（上記「capabilities の受け入れ方式」の拒否の表）。許可リストが既定 14 個に限られるため、違いが出るのは「drop `CHOWN` と add `CHOWN`」のような組だけ。
 
 食い違い（drop_capabilities の 2 点）は #2812 で追跡する。`spec.rs` のドキュメントコメントは訂正済み。挙動を containerd に合わせるかはオーナー判断待ち（コードは変えていない）。
 

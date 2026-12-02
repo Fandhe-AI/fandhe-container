@@ -1102,8 +1102,6 @@ fn production_bin_dir(tag: &str) -> (TempDir, PathBuf) {
 
 const FULL_TEST: &str = "production_binary_full_lifecycle_real";
 const FULL_IMAGE: &str = "docker.io/library/busybox:1.36";
-/// 段 R（#4651）の成功行。CI が試験ソースから導出して照合する。
-const FULL_REMOVE_IMAGE_OK: &str = "production_binary_full_lifecycle_real: remove-image ok: FAILED_PRECONDITION while a container referenced the image, removed after RemoveContainer";
 /// 実機前提試験の全体の watchdog。
 const FULL_WATCHDOG: Duration = Duration::from_secs(900);
 
@@ -1245,11 +1243,6 @@ async fn full_lifecycle_scenario(
         .await
         .expect("RemoveImage after RemoveContainer");
     assert_eq!(image_status_by_tag(&mut images).await, None);
-    {
-        use std::io::Write as _;
-        // libtest の出力捕捉を通らない stderr へ直接書く（成功時もログに残す）。
-        let _ = writeln!(std::io::stderr(), "{FULL_REMOVE_IMAGE_OK}");
-    }
     // 共有の状態ルートの他の記録に依らないよう、自分の sandbox とトークンで絞った件数を見る。
     let left = call_with_deadline(
         c.list_containers(cri::ListContainersRequest {

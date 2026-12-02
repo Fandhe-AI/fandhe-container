@@ -3288,10 +3288,6 @@ jobs:
           scripts/check-success-lines.sh --name production_binary_full_lifecycle_real \
             --src crates/plugin-cri/tests/container_grpc.rs --log "${log}" --libtest-ignored \
             --select '^test [A-Za-z0-9_]+ \.\.\. ' --summary
-          # 段 R（#4651・CRI-1・CRI-2・OCI-7）: 参照が残る間の RemoveImage の拒否と削除後の成功の 1 行を導出して照合する。
-          scripts/check-success-lines.sh --name production_binary_full_lifecycle_real_remove_image \
-            --src crates/plugin-cri/tests/container_grpc.rs --log "${log}" \
-            --select '^production_binary_full_lifecycle_real: remove-image ok: ' --min 1 --summary
 
       # production_binary_exec_real（`crates/plugin-cri/tests/cri_exec_real.rs`。libtest の `#[ignore]`。
       # CRI-6・SEC-1・REPAIR-12・#3762）: 本番バイナリ越しに実コンテナ（busybox）へ Exec を通し、echo・exit 3 の

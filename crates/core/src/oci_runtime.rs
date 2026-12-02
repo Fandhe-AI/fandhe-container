@@ -132,6 +132,10 @@ pub use image_rootfs::{
     StagingReclamation, UnverifiedReason, reap_stale_unpacks, reap_stale_unpacks_with,
 };
 pub use implicit_mounts::ImplicitSupply;
+#[cfg(target_os = "linux")]
+pub(crate) use implicit_mounts::ImplicitTarget;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use implicit_mounts::check_implicit_mounts;
 pub use kill::{KillTimeout, ProcessSignaler, kill};
 #[cfg(target_os = "linux")]
 pub use launch::ContainerChildProcess;

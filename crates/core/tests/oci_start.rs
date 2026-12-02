@@ -25,8 +25,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use fandhe_container_core::dev_mounts::ImplicitDevMount;
+use fandhe_container_core::dev_mounts::{ImplicitDevMount, ImplicitDevMounts};
 use fandhe_container_core::injected_files::InjectedFileSet;
+#[cfg(target_os = "linux")]
+use fandhe_container_core::landlock::{LandlockRuleset, path_rules_for_launch_spec};
 use fandhe_container_core::launch_isolation::LaunchIsolationRecord;
 #[cfg(target_os = "linux")]
 use fandhe_container_core::launch_isolation::{
@@ -234,6 +236,9 @@ struct FakeLauncher {
     isolation: Mutex<Option<LaunchIsolationRecord>>,
     /// `implicit_mount_supply` が返す暗黙の供給済み項目の供給（既定 `None`。#4717）。
     implicit: Mutex<Option<ImplicitSupply>>,
+    /// 起動ごとに、渡された spec から本番と同じ規則生成（ABI 6・暗黙分は全部）で作ったパスルール（#4718）。
+    #[cfg(target_os = "linux")]
+    launched_rules: Mutex<Vec<Result<LandlockRuleset, String>>>,
 }
 
 impl FakeLauncher {
@@ -250,6 +255,8 @@ impl FakeLauncher {
             #[cfg(target_os = "linux")]
             isolation: Mutex::new(None),
             implicit: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            launched_rules: Mutex::new(Vec::new()),
         })
     }
 
@@ -356,6 +363,11 @@ impl ProcessLauncher for FakeLauncher {
                     .map(|m| (m.destination().as_str().to_owned(), m.source().to_owned()))
                     .collect(),
             );
+        #[cfg(target_os = "linux")]
+        self.launched_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path_rules_for_launch_spec(6, spec, ImplicitDevMounts::All));
         self.gate.pass();
         Ok(Box::new(FakeProcess(
             self.terminated.clone(),
@@ -935,6 +947,31 @@ fn oci4_sec1_4717_start_accepts_runc_standard_config() {
         );
         assert_eq!(launcher.launches(), 0);
     }
+}
+
+/// OCI-4・CORE-5・SEC-1（#4718・#2347 の A-2）: start が受けた runc の標準的な config の暗黙の項目は、launcher へ
+/// 渡る spec から作る Landlock の規則で拒否されず、規則は `mounts[]` が空の config と同一（`/`・`/dev`・`/dev/pts`・
+/// `/dev/shm` の 4 本。権利は広がらない）。Linux 限定（rootfs の固定と Landlock が Linux 限定のため）。
+#[cfg(target_os = "linux")]
+#[test]
+fn oci4_core5_sec1_4718_accepted_implicit_entries_keep_implicit_only_landlock_rules() {
+    let rules_of = |name: &str, mounts: Value| {
+        let (got, launcher, _store, _b) = start_with_implicit(name, mounts, &default_opts(), true);
+        got.expect("start");
+        let mut rules = launcher.launched_rules.lock().expect("lock");
+        assert_eq!(rules.len(), 1, "{name}");
+        rules.remove(0).expect("landlock rules")
+    };
+    let runc = rules_of("runc-landlock", runc_mounts());
+    let empty = rules_of("empty-landlock", json!([]));
+    assert_eq!(runc, empty);
+    assert_eq!(
+        runc.rules()
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect::<Vec<_>>(),
+        ["/", "/dev", "/dev/pts", "/dev/shm"]
+    );
 }
 
 /// OCI-4・SEC-1（#4717）: `/dev/mqueue`・`/sys/fs/cgroup` は供給を示す launcher でも `Unimplemented` のまま。

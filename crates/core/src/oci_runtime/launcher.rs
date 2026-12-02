@@ -1849,33 +1849,7 @@ impl Inner {
                 // `--read-only` で config を複製しても `mounts()` は同じなので、bind の `index` はずれない。
                 spec.bind_mounts(),
             )
-            .map_err(|e| {
-                // start が許可表で受けた暗黙の項目（`/dev`・`/dev/pts`・`/dev/shm`）は、#4718 で規則生成が受けるまで
-                // ここで `ImplicitMountConflict` になる。拒否は start の検証と同じく宛先つきで監査へ残す（SEC-4・#4717）。
-                // 記録の成否は拒否の結果を変えない。
-                if crate::exec::is_implicit_mount_conflict(&e) {
-                    let implicit = crate::dev_mounts::ImplicitDevMounts::for_tmpfs_set(tmpfs);
-                    let path = spec
-                        .config()
-                        .mounts()
-                        .iter()
-                        .map(|m| m.mount_destination())
-                        .find(|d| {
-                            implicit
-                                .entries()
-                                .iter()
-                                .any(|i| i.destination() == d.as_str())
-                        })
-                        .map(|d| d.as_path());
-                    let _ = crate::audit_log::record_mount_rejection(
-                        e.code,
-                        path,
-                        Some(id),
-                        self.audit_sink.as_ref(),
-                    );
-                }
-                to_trait_error(&e)
-            })?;
+            .map_err(|e| to_trait_error(&e))?;
         // 分離の記録は `with_landlock` へ渡す ruleset そのものと pin 済み rootfs の fstat から、fork の前に作る
         // (入力を 1 つに保つ。作れなければ子を作らず拒否する。fail-closed。SUP-6・CORE-5・SEC-1・#2007)。
         let isolation_record = crate::exec::launch_isolation_from_ruleset(
@@ -6031,50 +6005,65 @@ mod tests {
         }
     }
 
-    /// SEC-4・OCI-4（#4717）: start が許可表で受けた暗黙の `/dev` の tmpfs は、#4718 までは Landlock の規則生成が
-    /// `ImplicitMountConflict` で拒否する。その拒否は launch の監査 sink に宛先つきで 1 件残り、spawn しない。
+    /// OCI-4・CORE-5・SEC-1・SEC-4（#4718）: start が許可表で受けた暗黙の項目（runc の既定の `/proc`・`/dev`・
+    /// `/dev/pts`・`/dev/shm`）は Landlock の段で拒否されずに spawn する。記録した Landlock の規則と監査の記録は
+    /// `mounts[]` が空の spec と同一（受けた項目で権利が広がらない）。
     #[test]
-    fn sec4_4717_landlock_implicit_mount_conflict_is_audited() {
-        let spec = spec_with_mounts(
-            "implicit-dev-audit",
-            serde_json::json!({}),
+    fn oci4_4718_accepted_implicit_mounts_pass_landlock_with_identical_rules() {
+        let launch_rules = |name: &str, mounts: serde_json::Value| {
+            let spec = spec_with_mounts(name, serde_json::json!({}), mounts);
+            assert!(spec.bind_mounts().is_empty());
+            let ev = events();
+            let sink = Arc::new(CollectSink {
+                records: std::sync::Mutex::new(Vec::new()),
+                fail: false,
+            });
+            let l = ProductionLauncher {
+                inner: Inner::new(
+                    Box::new(FakeOps::new(&ev)),
+                    rootless(),
+                    None,
+                    Arc::clone(&sink) as Arc<dyn AuditSink>,
+                    None,
+                ),
+            };
+            let p = l.launch(&spec, Duration::from_secs(1)).expect("launched");
+            let events = ev.lock().unwrap().clone();
+            assert_eq!(
+                events.iter().filter(|e| e.starts_with("spawn")).count(),
+                1,
+                "{name}: {events:?}"
+            );
+            // 監査の記録（環境の Landlock ABI による縮退など）も暗黙分だけの起動と同じで、mount の拒否は増えない。
+            let audited: Vec<_> = sink
+                .records
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| format!("{:?}", r.event()))
+                .collect();
+            (
+                p.launch_isolation().expect("record").landlock().clone(),
+                audited,
+            )
+        };
+        // 既定の起動は tty の gid を写さないため、`/dev/pts` は `gid=5` を持たない形（#4717 の許可表）。
+        let runc = launch_rules(
+            "implicit-accepted",
             serde_json::json!([
+                {"destination": "/proc", "type": "proc", "source": "proc"},
                 {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
-                 "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]}
+                 "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+                {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+                 "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]},
+                {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+                 "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]}
             ]),
         );
-        assert!(spec.bind_mounts().is_empty());
-        let ev = events();
-        let sink = Arc::new(CollectSink {
-            records: std::sync::Mutex::new(Vec::new()),
-            fail: false,
-        });
-        let l = ProductionLauncher {
-            inner: Inner::new(
-                Box::new(FakeOps::new(&ev)),
-                rootless(),
-                None,
-                Arc::clone(&sink) as Arc<dyn AuditSink>,
-                None,
-            ),
-        };
-        let err = l
-            .launch(&spec, Duration::from_secs(1))
-            .err()
-            .expect("refused");
-        assert_eq!(err.code(), ErrorCode::InvalidArgument);
-        assert_eq!(
-            err.message(),
-            "container launch failed in the landlock stage"
-        );
-        let events = ev.lock().unwrap().clone();
-        assert!(events.iter().any(|e| e == "landlock"), "{events:?}");
-        assert!(!events.iter().any(|e| e.starts_with("spawn")), "{events:?}");
-        let records = sink.records.lock().unwrap();
-        assert_eq!(records.len(), 1, "{records:?}");
-        let line = format!("{:?}", records[0]);
-        assert!(line.contains("Mount"), "{line}");
-        assert!(line.contains("\"/dev\""), "{line}");
+        let empty = launch_rules("implicit-empty", serde_json::json!([]));
+        // root と暗黙の `/dev`・`/dev/pts`・`/dev/shm` の 4 本だけ。
+        assert_eq!(empty.0.rules().len(), 4);
+        assert_eq!(runc, empty);
     }
 
     /// 端末つき config の spec（`start` が `with_terminal(true)` を載せたもの相当）。

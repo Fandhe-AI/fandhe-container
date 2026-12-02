@@ -277,6 +277,29 @@ trait AbiProbe {
     fn abi_version(&mut self) -> Result<u32, SysError>;
 }
 
+/// 結合試験専用: start が作った `spec` の config と検証済みの bind の集合（start が許可表で受けた暗黙の供給済み項目の
+/// 位置を含む）から、本番 launcher と同じ規則生成でパスルールを作る（OCI-4・CORE-5・SEC-1・#4718）。
+///
+/// `LandlockSupport` は検出を通らないと得られないため、実カーネルに依らず `abi` を検出値として評価する
+/// （[`MIN_LANDLOCK_ABI`] 未満は拒否）。利用者 tmpfs は渡さない。製品コードからは呼ばない。
+#[cfg(feature = "exec-test-support")]
+pub fn path_rules_for_launch_spec(
+    abi: u32,
+    spec: &crate::oci_runtime::LaunchSpec,
+    implicit: crate::dev_mounts::ImplicitDevMounts,
+) -> Result<LandlockRuleset, String> {
+    let support = evaluate_abi(abi).map_err(|e| e.to_string())?;
+    build_path_rules_with_user_tmpfs(
+        &support,
+        spec.config().root(),
+        spec.config().mounts(),
+        &[],
+        implicit,
+        spec.bind_mounts(),
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// 本番実装。`crate::sys` のラッパーを呼ぶだけ。
 struct RealProbe;
 

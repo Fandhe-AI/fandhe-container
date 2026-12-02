@@ -137,7 +137,7 @@ crates/net の uapi 定数（`sys.rs` の外にある netlink・rtnetlink・nfne
 - `libc` に無いもの（出典を定義の横に書いた。書式は「出典: `include/uapi/<ヘッダー>`。Linux 7.0.14 の uapi〔linux-libc-dev 7.0.0-38.38〕で値を確認。libc 0.2.189 に無い」）: `NLMSGERR_ATTR_*`・`VETH_INFO_PEER`・`IFALIAS_MAX_LEN`（`IFALIASZ` = 256）・`RTMSG_LEN`・`NFGENMSG_LEN`・`NFTA_*` 全般・`NAT_RANGE_*` / `NF_NAT_RANGE_*`（nat と masq の重複定義は crate 内の一致で固定）・`is_dump_request` 内のローカル定数 `RTM_BASE`（その場のコメント）。出典の値は C の小さなプログラムで uapi ヘッダーから実際に出力して突き合わせた
 - 対象外（理由は各 `libc_abi` のコメント）: 方針値・上限（`MAX_*`・受信バッファ長・`MAX_ATTR_PAYLOAD_LEN`）、uapi に名前が無い値（`NFT_RULE_MAXEXPRS` はカーネル内部の上限、`NFT_PAYLOAD_MAX_FIELD` はカーネルの検査から導いた値、`NFT_EXPR_NAME_MAXLEN`）、expr 名の文字列、DNS ヘルパー・記録形式の定数、`dns_helper::is_msgsize` の `EMSGSIZE`（`sys.rs` の `consts::EMSGSIZE` が照合済み）
 - 確認: 値をわざとずらして `const` 評価が `E0080` で止まることを 4 例で確かめて戻した（素の `u16` の `IFLA_IFALIAS`、`u8` を広げて比べる `NFT_MSG_NEWRULE`、丸めて比べる `NLA_TYPE_MASK`、`const fn` 経由の `NfInetHook::Forward.value()`）
-- 新しい `unsafe`・関数呼び出し・依存の変更は無い。`sys.rs` の外に uapi 定数を足す PR は、同じ PR で照合か出典を足す
+- 新しい `unsafe`・関数呼び出し・依存の変更は無い。`sys` の外に uapi 定数を足す PR の義務（照合か出典）は、全 crate に向けた規則として `.claude/rules/coding-rust.md`「unsafe・FFI・syscall」に置く（#4667）
 
 crates/plugin（#1843）は `sys.rs` の末尾の `libc_abi`（cfg ごとの子モジュール）と、`tests` の子 `libc_abi_fixtures` で照合する。`MIT OR Apache-2.0` の境界ライブラリだが、dev-dependency のため製品の依存グラフは変わらない。対象外と扱いは次のとおり。
 

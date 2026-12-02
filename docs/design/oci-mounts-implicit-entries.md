@@ -2,7 +2,7 @@
 
 OCI `config.json` の `mounts[]` のうち、bind と `/sys` の sysfs 以外の項目（暗黙に供給済みの `/proc`・`/dev` 系、任意宛先の tmpfs など）を受けるか拒むかの判断材料を整理する（OCI-4・SEC-1・SEC-2・CORE-5）。
 
-> **位置づけ**: 状態は **オーナー承認待ち**（[#2347](https://github.com/Fandhe-AI/fandhe-container/issues/2347)）。本書は決定ではなく判断材料である。決まるまで `start` は bind と sysfs 以外を `Unimplemented` で拒否したままにする（分離を緩めない。fail-closed）。
+> **位置づけ**: **決定済み（2026-11-13、A-2）**。オーナーが [#2347](https://github.com/Fandhe-AI/fandhe-container/issues/2347) で A-2（緩い一致で暗黙の供給済み項目を受ける）を一式で採った。B（任意宛先の tmpfs）は見送り、後続の課題とする。`/dev/mqueue`・`/sys/fs/cgroup` は拒否のまま。実装は #4713〜#4718（許可表 `crates/core/src/oci_runtime/implicit_mounts.rs`・start の読み飛ばし #4717・Landlock の規則生成の読み飛ばし #4718）で、利用者向けの書き方は [bind-mounts](../api/bind-mounts.md)「暗黙の供給済み項目」。以下の「現状」「選択肢」は判断時点の材料として残す。
 
 - 対象ビヘイビア: OCI-4（`config.json` の互換性）・SEC-1・SEC-2・CORE-5
 - タスク: TASK-29 追補。関連: #1910（bind のみ受けるオーナー決定 2026-10-12）・#2020（sysfs を受ける。PR #2288）・#1609・#1651・#1657（暗黙の `/dev`）・PR #2344
@@ -87,7 +87,7 @@ OCI `config.json` の `mounts[]` のうち、bind と `/sys` の sysfs 以外の
 
 ## 選択肢
 
-### A. 一致する項目を供給済みとして受ける（Agent の推奨。決定ではない）
+### A. 一致する項目を供給済みとして受ける（A-2 を採用。2026-11-13）
 
 暗黙に供給済みの項目と一致する `mounts[]` の項目を、重複なく読み飛ばして受ける。「一致」の定義がオーナーの判断点である。
 
@@ -97,7 +97,7 @@ OCI `config.json` の `mounts[]` のうち、bind と `/sys` の sysfs 以外の
 - `--ipc=host`（`/dev/shm` を載せない構成）で `mounts[]` に `/dev/shm` があれば、載らないものを受けたことになるため拒否を推奨する。ただし #4888 のオーナー決定（2026-11-19）で、`/dev/shm` の bind は `--ipc=host` でも受ける。bind は載らないものを受けるのではなく、その宛先を供給する（tmpfs の項目は従来どおり拒否を推奨）
 - 触る箇所: `OciMountKind::of` に「暗黙に供給済み」の分類を足す／`BindMountSet::from_mounts` が sysfs と同様に読み飛ばすか、`SysfsMountSpec` と同じ形の専用検証型で照合・監査する／`landlock/rules.rs` の重複拒否を分類で除外する／`MountDestination` の正規化を共有する／`/proc` は `mount_proc` の属性と照合する
 
-### B. A に加えて任意宛先の tmpfs を受ける
+### B. A に加えて任意宛先の tmpfs を受ける（見送り。後続の課題）
 
 必要な設計:
 
@@ -111,9 +111,9 @@ OCI `config.json` の `mounts[]` のうち、bind と `/sys` の sysfs 以外の
 
 標準ツールが作る `config.json` は利用者側で書き換える必要があり、OCI-4 の互換性は下がる。決定時は `Unimplemented` を `InvalidArgument`（静的な文言。config の値を含めない）へ替える案を併記する。利用者向け doc（[bind-mounts](../api/bind-mounts.md)）の更新が要る。
 
-## 本書の時点で済んだこと・決定後に残る作業
+## 決定と実装
 
-- 済み: コード・doc の「見送り」の参照先を本書と #2347 に統一した（挙動は変えていない）
-- 残り: オーナーが A〜C を決めて #2347 にコメントで記録する。A・B なら #54 配下に実装 issue を起票する。C ならコードの変更と利用者 doc の更新
+- 決定: A-2 を一式で採用（#2347・2026-11-13）。B は見送り、C は採らない
+- 実装: 分類（#4713）、許可表（#4714）、`/dev/shm` の `size=` と `--shm-size`（#4715）、`--ipc=host`（#4716）、start での読み飛ばし（#4717）、launch の Landlock の規則生成での読み飛ばし（#4718。受けた項目はルールを作らず、規則は暗黙分だけの場合と同一。実際に載せる暗黙分に無い項目は `ImplicitMountConflict` で拒否する）
 - 受けない指定の拒否は今と同じく launcher の監査 sink に記録される（SEC-4）
-- #4713〜#4715（暗黙の `/dev/shm` を供給済みとして受ける作業。OPEN）への申し送り: `type=tmpfs` の `/dev/shm` と `type=bind` の `/dev/shm` が同じ config にあれば拒否する（#4888 の bind の受け入れと同居させない）
+- #4888 の bind の受け入れとの同居: `type=tmpfs` の `/dev/shm` と `type=bind` の `/dev/shm` が同じ config にあれば拒否する（#4717 で実装済み。`DevShmBindConflict`）

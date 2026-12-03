@@ -7,7 +7,8 @@
 #     作ったものは消さない（使い捨ての runner が前提）
 #   concurrent_memory_vs_docker.sh measure <work-dir> <image> <login>
 #     fandhe、Docker の順に測り、out/own.json と out/docker.json に書く。PSS を読むため root で実行する。
-#     fandhe のコンテナは <login> の権限で起動する。各 20 分で打ち切る
+#     fandhe のコンテナは <login> の権限で起動する。各 20 分で打ち切る。
+#     fandhe の計測が失敗したら、その試行のログを out/own-failure.log に残す
 #   concurrent_memory_vs_docker.sh report <work-dir>
 #     out/own.json と out/docker.json を out/report.json にまとめ、表を out/summary.md と標準出力へ出す。合否は出さない
 # 相対パスはリポジトリルートから読む。
@@ -62,7 +63,7 @@ measure() {
   [ -d "${work}/out" ] || die usage "run prepare first: ${work}/out not found" 2
   need docker timeout
   export CONCURRENT_MEMORY_TIMEOUT=1200 IDLE_WINDOW=60
-  BIN_DIR="${work}/bin" BUNDLE="${work}/bundle" TARGET=own RUN_AS="${login}" \
+  BIN_DIR="${work}/bin" BUNDLE="${work}/bundle" TARGET=own RUN_AS="${login}" FAILURE_LOG="${work}/out/own-failure.log" \
     "${ROOT_DIR}/scripts/targets/concurrent-memory.sh" >"${work}/out/own.json"
   DOCKER="$(command -v docker)" IMAGE="${image}" \
     "${ROOT_DIR}/scripts/targets/concurrent-memory-docker.sh" >"${work}/out/docker.json"

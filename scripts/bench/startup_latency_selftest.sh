@@ -1054,6 +1054,21 @@ STARTUP_LATENCY_TEST_UPTIME_FILE="$work/frozen-uptime" expect_rc "clock-changed"
 expect_contains "clock-changed-error" "clock-changed"
 expect_eq "clock-changed-stdout-empty" "" "$last_stdout"
 if grep -q '^delete ' "$stub_log"; then pass "clock-changed-delete-called"; else fail "clock-changed-delete-called"; fi
+# 2 つの時計を読む間に CPU を取られただけなら、時計の変更とみなさない（#5099）。区間の始めと終わりの
+# 読み取りの間に 0.1 秒の停止を挟んで再現し、挟めたことを記録で確かめる。
+cat >"$work/stall.bash" <<'STALL'
+if [[ "$0" == */startup_latency.sh ]]; then
+  set -T
+  trap 'case "$BASH_COMMAND" in "$STALL_AT=\"\$("*) echo "${BASH_COMMAND%%=*}" >>"$STALL_LOG"; sleep 0.1 ;; esac' DEBUG
+fi
+STALL
+for stall_at in t0 state_mono_us; do
+  reset_log
+  : >"$work/stall.log"
+  BASH_ENV="$work/stall.bash" STALL_AT="$stall_at" STALL_LOG="$work/stall.log" \
+    expect_rc "clock-read-stall-$stall_at" 0 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
+  if grep -qx "$stall_at" "$work/stall.log"; then pass "clock-read-stall-$stall_at-injected"; else fail "clock-read-stall-$stall_at-injected"; fi
+done
 # 単調時計の読み元が読めなければ前提欠如として exit 3。
 STARTUP_LATENCY_TEST_UPTIME_FILE="$work/no-such-uptime" expect_rc "missing-monotonic-clock" 3 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
 

@@ -137,8 +137,8 @@ impl LaunchedProcess for Sleeper {
         self.seen.0.lock().unwrap().signals.push(signal.as_u8());
         Ok(())
     }
-    fn exit_event_fd(&self) -> Option<BorrowedFd<'_>> {
-        Some(self.exit.as_fd())
+    fn wait_event_fds(&self) -> Vec<BorrowedFd<'_>> {
+        vec![self.exit.as_fd()]
     }
 }
 

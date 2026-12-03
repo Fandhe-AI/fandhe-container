@@ -27,7 +27,7 @@
 //! 1. 事前確認: 状態が `Running` で、`status.pid()` が起動ハンドルの pid と一致すること。違えば `FailedPrecondition`。
 //! 2. 監視開始の記録: `supervisor_pid` が `None` のときだけ自プロセスの pid を書く（自 pid を含め既に記録があれば `FailedPrecondition`。
 //!    同一プロセス内の二重 monitor を revision 競合後の `refresh` 経由でも開始させないため。`health`・`restart_count` は既存値を保つ）。
-//! 3. ループ: 周回の先頭で停止要求を確認し、`wait` で生存確認する。起動ハンドルが `exit_event_fd` を持てば出来事が
+//! 3. ループ: 周回の先頭で停止要求を確認し、`wait` で生存確認する。起動ハンドルが `wait_event_fds` を持てば出来事が
 //!    来るまで眠り、持たなければ `poll_interval` の周期で確認する。`Ok(None)` は生存、
 //!    `Ok(Some(_))` は終了（回収済み）、`Err` は握りつぶさず返す。ただし返す前に記録済みの `supervisor_pid` を
 //!    解除する（監視していないのに自 pid が残るのを防ぐ）。解除にも失敗したら [`MonitorOutcome::WaitFailedUnreleased`] で

@@ -55,6 +55,9 @@ impl AsFd for Waker {
     }
 }
 
+/// [`Bell::wait`] で合図と並べて待てる fd の数（コンテナの終了、pasta の終了と stderr、netns holder の終了）。
+const MAX_FDS: usize = 4;
+
 /// 何度でも出せる合図。待つ側が受け取るまで残り、待ちに入る直前の合図も取りこぼさない。
 #[derive(Debug)]
 pub(crate) struct Bell {
@@ -75,14 +78,22 @@ impl Bell {
         let _ = (&self.tx).write(&[1]);
     }
 
-    /// `fd` の準備・合図・`timeout` のどれかまで待ち、合図を受け取って `fd` の `revents` を返す（合図と期限切れでは 0）。
-    pub(crate) fn wait(&self, fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<i16> {
-        let [revents, rung] = poll_revents([fd, self.rx.as_fd()], POLL_IN, timeout)?;
+    /// `fds` のどれかの準備・合図・`timeout` のどれかまで待ち、合図を受け取って `fds` の `revents` を合わせて返す
+    /// （合図と期限切れでは 0）。`fds` が [`MAX_FDS`] 本を超えたら待たずに失敗する。
+    pub(crate) fn wait(&self, fds: &[BorrowedFd<'_>], timeout: Duration) -> io::Result<i16> {
+        // 余りは合図の fd で埋める（末尾は必ず合図）。
+        let mut polled = [self.rx.as_fd(); MAX_FDS + 1];
+        polled[..MAX_FDS]
+            .get_mut(..fds.len())
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .copy_from_slice(fds);
+        let revents = poll_revents(polled, POLL_IN, timeout)?;
+        let rung = revents[MAX_FDS];
         // 読み切れなかった分は次の待ちをすぐ戻すだけ。受け取る合図が無いのに起きたら失敗として返す（空回りさせない）。
         if rung != 0 && (&self.rx).read(&mut [0; 64])? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        Ok(revents)
+        Ok(revents.iter().take(fds.len()).fold(0, |all, r| all | r))
     }
 }
 
@@ -129,12 +140,12 @@ mod tests {
             bell.ring();
             bell.ring();
             let started = Instant::now();
-            assert_eq!(bell.wait(quiet.as_fd(), limit).unwrap(), 0);
+            assert_eq!(bell.wait(&[quiet.as_fd()], limit).unwrap(), 0);
             assert!(started.elapsed() < limit, "{:?}", started.elapsed());
             // 受け取った合図は残らない。
             let started = Instant::now();
             let timeout = Duration::from_millis(5);
-            assert_eq!(bell.wait(quiet.as_fd(), timeout).unwrap(), 0);
+            assert_eq!(bell.wait(&[quiet.as_fd()], timeout).unwrap(), 0);
             assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
         }
     }

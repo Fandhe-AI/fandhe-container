@@ -844,11 +844,13 @@ impl LaunchedProcess for ControlledProcess {
         self.inner.launch_pidfd()
     }
 
-    /// 受け箱への投入を監視へ知らせる先（`stop_intent`）が無ければ `None`（`wait` の周期でしか要求を処理できない）。
+    /// 受け箱への投入を監視へ知らせる先（`stop_intent`）が無ければ空（`wait` の周期でしか要求を処理できない）。
     #[cfg(target_os = "linux")]
-    fn exit_event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        self.slot.lock().stop_intent.as_ref()?;
-        self.inner.exit_event_fd()
+    fn wait_event_fds(&self) -> Vec<std::os::fd::BorrowedFd<'_>> {
+        if self.slot.lock().stop_intent.is_none() {
+            return Vec::new();
+        }
+        self.inner.wait_event_fds()
     }
 
     fn take_output(&self) -> Option<ContainerOutput> {

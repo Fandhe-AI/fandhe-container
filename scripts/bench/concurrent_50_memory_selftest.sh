@@ -877,7 +877,10 @@ STUB_CPU_FS="$work/cgfs" CPU_STEP=10000 run_fake --count 5 --trials 1 --idle-win
 expect_eq "idle-own-exit0" 0 "$rc"
 expect_eq "idle-own-values" "100000,0,5" "$(jq -r '.trial_results[0].idle_cpu | [.usage_usec, .daemon_usec, .cgroup_count] | join(",")' "$out")"
 expect_eq "idle-own-window" true "$(jq '.trial_results[0].idle_cpu.window_usec | . >= 2000000 and . < 20000000' "$out")"
+# 経過時間は /proc/uptime（10 ms 刻み）から取る。壁時計（1 usec 刻み）なら端数が出る
+expect_eq "idle-own-window-uptime" 0 "$(jq '.trial_results[0].idle_cpu.window_usec % 10000' "$out")"
 expect_has "idle-own-counted" "$out" '"counted": "cpu.stat usage_usec of every cgroup'
+jq '.trial_results[0].idle_cpu' "$out" >"$work/idle.json"
 STUB_CPU_FS="$work/cgfs" CPU_STEP=-1 run_fake --count 2 --trials 1 --idle-window 1
 expect_eq "idle-own-decrease-exit1" 1 "$rc"
 expect_has "idle-own-decrease-stderr" "$errf" "reason=idle-cpu-unavailable"
@@ -1645,6 +1648,37 @@ expect_report_rc2 "report-docker-daemon-count-zero" "$work/own-ok.json" "$work/d
 # 試行の pss_total_kb は整数（kB）に限る。1 試行目（最小値 5500）を 5500.5 にしても中央値 10500 は変わらない
 jq '.trial_results[0].pss_total_kb = 5500.5' "$work/own-ok.json" >"$work/own-frac.json"
 expect_report_rc2 "report-own-total-fraction" "$work/own-frac.json" "$work/dk-ok.json"
+# idle_cpu（CPU 使用量）の型・範囲・欠け。daemon_usec > usage_usec は刻みの差で起こりうるため受ける
+for side in own dk; do
+  jq --slurpfile i "$work/idle.json" '.trial_results[].idle_cpu = $i[0]' "$work/$side-ok.json" >"$work/$side-idle.json"
+done
+jq '.trial_results[0].idle_cpu |= (.usage_usec = 0 | .daemon_usec = 10000)' "$work/dk-idle.json" >"$work/dk-idle-tick.json"
+run_report --own-result "$work/own-idle.json" --docker-result "$work/dk-idle-tick.json"
+expect_eq "report-idle-exit0" 0 "$rc"
+expect_eq "report-idle-kept" 100000 "$(jq '.results.own.trial_results[2].idle_cpu.usage_usec' "$out")"
+while IFS='|' read -r name edit; do
+  jq ".trial_results[1] |= ($edit)" "$work/own-idle.json" >"$work/own-idle-bad.json"
+  expect_report_rc2 "report-own-idle-$name" "$work/own-idle-bad.json" "$work/dk-idle.json"
+  jq ".trial_results[1] |= ($edit)" "$work/dk-idle.json" >"$work/dk-idle-bad.json"
+  expect_report_rc2 "report-docker-idle-$name" "$work/own-idle.json" "$work/dk-idle-bad.json"
+done <<'CASES'
+window-zero|.idle_cpu.window_usec = 0
+window-negative|.idle_cpu.window_usec = -1
+window-fraction|.idle_cpu.window_usec = 1.5
+usage-negative|.idle_cpu.usage_usec = -1
+usage-fraction|.idle_cpu.usage_usec = 0.5
+usage-string|.idle_cpu.usage_usec = "1"
+usage-missing|del(.idle_cpu.usage_usec)
+daemon-negative|.idle_cpu.daemon_usec = -1
+daemon-null|.idle_cpu.daemon_usec = null
+cgroup-count-zero|.idle_cpu.cgroup_count = 0
+counted-other|.idle_cpu.counted = "other"
+null|.idle_cpu = null
+trial-missing|del(.idle_cpu)
+CASES
+expect_report_rc2 "report-idle-own-only" "$work/own-idle.json" "$work/dk-ok.json"
+expect_has "report-idle-own-only-stderr" "$errf" "idle_cpu is present in only one of own and docker"
+expect_report_rc2 "report-idle-docker-only" "$work/own-ok.json" "$work/dk-idle.json"
 cat "$work/own-ok.json" "$work/own-ok.json" >"$work/own-two.json"
 expect_report_rc2 "report-two-json-values" "$work/own-two.json" "$work/dk-ok.json"
 printf 'not json' >"$work/own-garbage.json"

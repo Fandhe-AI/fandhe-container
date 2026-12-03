@@ -211,6 +211,8 @@ readonly MAX_LOG_TAIL=5
 readonly LOG_MAX_KIB=256
 # 10 進整数（先頭 0 付きは bash 算術で 8 進になるため拒否。13 桁まで）。
 readonly num_re='^(0|[1-9][0-9]{0,12})$'
+# idle_cpu.counted の値（数えた範囲）。report は、この文字列と一致する結果だけを受ける
+readonly IDLE_COUNTED="cpu.stat usage_usec of every cgroup holding a process counted in process_count; daemon_usec is the utime+stime of the daemons among them"
 
 err() {
   local LC_ALL=C msg
@@ -1612,6 +1614,13 @@ container_ok() { # <i>
 
 # --- アイドル時の CPU 使用量（--idle-window） ---
 
+# 起動からの経過時間（10 ms 刻み）を UPTIME_USEC へ入れる。壁時計は時刻の補正で進み方が変わるため使わない。
+read_uptime() {
+  read_proc /proc/uptime || return 1
+  [[ "$PROC_TEXT" =~ ^([0-9]{1,10})\.([0-9]{2})\  ]] || return 1
+  UPTIME_USEC=$((10#${BASH_REMATCH[1]}${BASH_REMATCH[2]} * 10000))
+}
+
 # pid がいる cgroup を cpu_cgs へ集める。1 つでも読めない・ルート cgroup（他の処理も入る）なら 1。
 cpu_find_cgroups() { # <pid>...
   local p
@@ -1661,19 +1670,21 @@ measure_idle_cpu() { # [<daemon pid>...]
   IDLE_JSON=""
   [ "$idle_window" -gt 0 ] || return 0
   cpu_find_cgroups "${cpu_pids[@]}" || return 1
-  t0="${EPOCHREALTIME/[.,]/}"
+  read_uptime || return 1
+  t0="$UPTIME_USEC"
   cpu_read_cgroups || return 1
   cpu_read_daemons "$@" || return 1
   u0="$CPU_USEC" k0="$CPU_TICKS" s0="$CPU_STARTS"
   # 1 秒刻み（シグナル後の後始末を遅らせない）
   for ((i = 0; i < idle_window; i++)); do sleep 1; done
-  elapsed=$((${EPOCHREALTIME/[.,]/} - t0))
+  read_uptime || return 1
+  elapsed=$((UPTIME_USEC - t0))
   cpu_read_cgroups || return 1
   cpu_read_daemons "$@" || return 1
   usage=$((CPU_USEC - u0))
   ticks=$((CPU_TICKS - k0))
   [ "$CPU_STARTS" = "$s0" ] && [ "$elapsed" -gt 0 ] && [ "$usage" -ge 0 ] && [ "$ticks" -ge 0 ] || return 1
-  IDLE_JSON=", \"idle_cpu\": {\"window_usec\": ${elapsed}, \"usage_usec\": ${usage}, \"daemon_usec\": $((ticks * 1000000 / $(getconf CLK_TCK))), \"cgroup_count\": ${CPU_N}, \"counted\": \"cpu.stat usage_usec of every cgroup holding a process counted in process_count; daemon_usec is the utime+stime of the daemons among them\"}"
+  IDLE_JSON=", \"idle_cpu\": {\"window_usec\": ${elapsed}, \"usage_usec\": ${usage}, \"daemon_usec\": $((ticks * 1000000 / $(getconf CLK_TCK))), \"cgroup_count\": ${CPU_N}, \"counted\": \"${IDLE_COUNTED}\"}"
 }
 
 mem_available() {
@@ -1733,6 +1744,8 @@ readonly RESULT_MAX_BYTES=1048576
 # 比較に混ぜない）。試行ごとの pss_total_kb は正の整数（kB）に限る。docker の結果は内訳（daemon_pss_kb・
 # containers_pss_kb が非負の整数、daemon_process_count が正の整数）と、内訳の合計が pss_total_kb に一致する
 # ことも要求する（内訳は #219 で人間が比較に使う値のため、矛盾した入力からレポートを作らない）。
+# idle_cpu は、全試行にあって型と範囲が正しいか、どの試行にも無いかのどちらかに限る。daemon_usec <= usage_usec は
+# 求めない（daemon_usec は 10 ms 刻みの別の数え方で、使用量が小さいと丸めで usage_usec を超えうる）。
 load_result_file() { # <オプション名> <ファイル> <own|docker>
   local opt="$1" f="$2" want="$3" want_method size obj
   case "$want" in
@@ -1750,7 +1763,7 @@ load_result_file() { # <オプション名> <ファイル> <own|docker>
     err "invalid-result" "$opt must be at most $RESULT_MAX_BYTES bytes"
     exit 2
   fi
-  if ! obj="$(jq -cs --arg mode "$want" --arg method "$want_method" '
+  if ! obj="$(jq -cs --arg mode "$want" --arg method "$want_method" --arg counted "$IDLE_COUNTED" '
     def near($a; $b): (($a - $b) | if . < 0 then -. else . end) < 0.000001;
     def posint($x): ($x | type) == "number" and $x == ($x | floor) and $x >= 1;
     def nonnegint($x): ($x | type) == "number" and $x == ($x | floor) and $x >= 0;
@@ -1758,6 +1771,8 @@ load_result_file() { # <オプション名> <ファイル> <own|docker>
       then nonnegint(.daemon_pss_kb) and nonnegint(.containers_pss_kb) and posint(.daemon_process_count)
         and (.daemon_pss_kb + .containers_pss_kb) == .pss_total_kb
       else true end;
+    def idle_ok: (type == "object") and posint(.window_usec) and nonnegint(.usage_usec) and nonnegint(.daemon_usec)
+      and posint(.cgroup_count) and .counted == $counted;
     if length == 1 then .[0] else error("not a single JSON value") end
     | if (type == "object" and .schema_version == 1 and .benchmark == "concurrent_memory"
         and .mode == $mode and .method == $method
@@ -1770,13 +1785,14 @@ load_result_file() { # <オプション名> <ファイル> <own|docker>
     | if ($tr | type) == "array" and ($tr | length) == .trials
         and ($tr | all(type == "object" and .n_expected == $c and .n_started == $c and .zero_pss_count == 0
           and posint(.pss_total_kb) and breakdown_ok))
+        and (all($tr[]; has("idle_cpu") | not) or all($tr[]; .idle_cpu | idle_ok))
         and (.metrics[$k].unit == "kB") and (.metrics[$k].value | type) == "number" and .metrics[$k].value > 0
       then ([$tr[].pss_total_kb] | sort) as $t
         | ($t | length) as $n
         | (if $n % 2 == 1 then $t[($n - 1) / 2] else ($t[$n / 2 - 1] + $t[$n / 2]) / 2 end) as $med
         | if near(.metrics[$k].value; $med) then . else error("median does not match trial_results") end
       else error("trial_results inconsistent with count and trials") end' "$f" 2>/dev/null)"; then
-    err "invalid-result" "$opt is not a valid concurrent_memory result with mode=$want method=$want_method (schema_version 1, n_started_min == count, all trials N/N started with no zero PSS, integer pss_total_kb, docker breakdown summing to pss_total_kb, median recomputed from trial_results)"
+    err "invalid-result" "$opt is not a valid concurrent_memory result with mode=$want method=$want_method (schema_version 1, n_started_min == count, all trials N/N started with no zero PSS, integer pss_total_kb, docker breakdown summing to pss_total_kb, valid idle_cpu in all trials or in none, median recomputed from trial_results)"
     exit 2
   fi
   printf '%s' "$obj"
@@ -1792,6 +1808,10 @@ run_report() {
   dc="$(jq -r '.count' <<<"$dk")"
   if [ "$oc" != "$dc" ]; then
     err "invalid-result" "count differs between own ($oc) and docker ($dc); the comparison needs the same container count"
+    exit 2
+  fi
+  if [ "$(jq '.trial_results[0] | has("idle_cpu")' <<<"$own")" != "$(jq '.trial_results[0] | has("idle_cpu")' <<<"$dk")" ]; then
+    err "invalid-result" "idle_cpu is present in only one of own and docker; measure both with the same --idle-window"
     exit 2
   fi
   # 検証済みの 2 つの JSON は標準入力で jq へ渡す（printf は bash の組み込み）。--argjson でコマンドライン

@@ -23,10 +23,10 @@
 # 使い方:
 #   concurrent_50_memory.sh --bin-dir <絶対パス> --bundle <dir> --target <名前> --run-as <ログイン名>
 #       [--systemd-run <絶対パス（既定 /usr/bin/systemd-run）>] [--setpriv <絶対パス（既定 /usr/bin/setpriv）>]
-#       [--mode own] [--count N] [--trials N] [--min-procs N] [--settle SECS] [--timeout SECS]
+#       [--mode own] [--count N] [--trials N] [--min-procs N] [--settle SECS] [--idle-window SECS] [--timeout SECS]
 #       [--id-prefix STR] [--format json|text] [--output FILE] [--help]
 #   concurrent_50_memory.sh --mode docker --docker <docker CLI の絶対パス> --target <名前>
-#       [--image REF] [--count N] [--trials N] [--min-procs N] [--settle SECS] [--timeout SECS]
+#       [--image REF] [--count N] [--trials N] [--min-procs N] [--settle SECS] [--idle-window SECS] [--timeout SECS]
 #       [--id-prefix STR] [--format json|text] [--output FILE]
 #   concurrent_50_memory.sh --mode report --own-result <file> --docker-result <file> [--output FILE]
 #
@@ -136,7 +136,7 @@
 #
 # 計測手順（1 試行）: N 個を同時起動 → 起動完了待ち（期限 --timeout。launcher が生存し、`FCSUP1 OK` 行を
 #   出力済みで、ツリーのプロセス数が --min-procs 以上）→ --settle 秒待機して再確認 → 全ツリーの Pss（smaps_rollup）・
-#   VmRSS（status）を合算 → 全コンテナの起動条件を再確認（集計中に終了したコンテナがあれば失敗）→
+#   VmRSS（status）を合算 → --idle-window 秒（既定 0 = 測らない）の CPU 使用量 → 全コンテナの起動条件を再確認（集計中に終了したコンテナがあれば失敗）→
 #   全 launcher を停止・回収。--trials 回繰り返し、試行ごとの集約 PSS の
 #   中央値（偶数試行は中央 2 値の平均を小数 1 桁）を出力する。1 試行でも無効なら全体を失敗にする。
 #
@@ -166,7 +166,8 @@
 #   behavior・task・mode・target・timestamp・kernel・arch・count・trials・n_started_min・metrics
 #   （concurrent_<count>_pss_median_kb と参考の ..._rss_median_kb。unit kB）・trial_results[]。
 #   加算フィールド: 両モードに method、docker のみ params.image と trial_results[] の daemon_pss_kb・
-#   containers_pss_kb・daemon_process_count（デーモン固定分の内訳。#219 が見る）。text 形式は両モード共通の 4 行。
+#   containers_pss_kb・daemon_process_count（デーモン固定分の内訳。#219 が見る）。--idle-window が
+#   1 以上なら trial_results[].idle_cpu（CPU 使用量と数えた範囲）。text 形式は両モード共通の 4 行。
 #   launcher・bundle・docker CLI のパス、コンテナ ID、cmdline、環境変数は出力しない。
 #
 # 既知の制約:
@@ -210,6 +211,8 @@ readonly MAX_LOG_TAIL=5
 readonly LOG_MAX_KIB=256
 # 10 進整数（先頭 0 付きは bash 算術で 8 進になるため拒否。13 桁まで）。
 readonly num_re='^(0|[1-9][0-9]{0,12})$'
+# idle_cpu.counted の値（数えた範囲）。report は、この文字列と一致する結果だけを受ける
+readonly IDLE_COUNTED="cpu.stat usage_usec of every cgroup holding a process counted in process_count; daemon_usec is the utime+stime of the daemons among them"
 
 err() {
   local LC_ALL=C msg
@@ -248,6 +251,7 @@ count=50
 trials=3
 min_procs=2
 settle=2
+idle_window=0
 timeout_s=30
 id_prefix="fc-bench50"
 format="json"
@@ -276,6 +280,7 @@ while [ $# -gt 0 ]; do
     --trials) need_val $# "$1"; trials="$2"; shift 2 ;;
     --min-procs) need_val $# "$1"; min_procs="$2"; shift 2 ;;
     --settle) need_val $# "$1"; settle="$2"; shift 2 ;;
+    --idle-window) need_val $# "$1"; idle_window="$2"; shift 2 ;;
     --timeout) need_val $# "$1"; timeout_s="$2"; shift 2 ;;
     --id-prefix) need_val $# "$1"; id_prefix="$2"; shift 2 ;;
     --format) need_val $# "$1"; format="$2"; shift 2 ;;
@@ -301,6 +306,7 @@ check_range --trials "$trials" 1 20
 # launcher 自身も 1 プロセスとして数えるため、2 未満だと launcher だけが生存していても起動完了になる（CORE-9）。
 check_range --min-procs "$min_procs" 2 16
 check_range --settle "$settle" 0 600
+check_range --idle-window "$idle_window" 0 600
 check_range --timeout "$timeout_s" 1 3600
 
 case "$mode" in own | docker | report) ;; *) err "invalid-argument" "--mode must be own, docker or report"; exit 2 ;; esac
@@ -320,7 +326,7 @@ case "$mode" in
   own) reject_opts --docker --image --own-result --docker-result ;;
   docker) reject_opts --bin-dir --systemd-run --bundle --run-as --setpriv --own-result --docker-result ;;
   report)
-    reject_opts --bin-dir --systemd-run --bundle --run-as --setpriv --target --docker --image --count --trials --min-procs --settle --timeout --id-prefix --proc-root
+    reject_opts --bin-dir --systemd-run --bundle --run-as --setpriv --target --docker --image --count --trials --min-procs --settle --idle-window --timeout --id-prefix --proc-root
     [ "$format" = "json" ] || { err "invalid-argument" "--format must be json with --mode report"; exit 2; }
     [ -n "$own_result" ] && [ -n "$docker_result" ] || { err "invalid-argument" "--own-result and --docker-result are required with --mode report"; exit 2; }
     ;;
@@ -701,6 +707,9 @@ unit_tok=""
 DEM=()
 root_uid=0
 cgroup_fs="/sys/fs/cgroup"
+if [ "${FANDHE_CONCURRENT_MEMORY_SELFTEST:-}" = "1" ] && [ -n "${FANDHE_CONCURRENT_MEMORY_SELFTEST_CGROUP_FS:-}" ]; then
+  cgroup_fs="$FANDHE_CONCURRENT_MEMORY_SELFTEST_CGROUP_FS"
+fi
 out_tmp=""
 pids=()
 pstart=()
@@ -725,6 +734,8 @@ OWNED=()
 tree_pids=()
 children=()
 ok_flags=()
+cpu_pids=()
+declare -A cpu_cgs=()
 # docker モードの状態（TASK-50.2）。dk_active は最初のコンテナ起動を試みる直前から 1（on_exit が dk_stop を通す）。
 dk_active=0
 # on_exit（EXIT trap）に入ったら 1。dk_stop が後始末後にシグナル処理を戻してよいかの判定に使う。
@@ -1453,7 +1464,6 @@ if [ "$mode" = "own" ]; then
   root_exe_is_safe "$env_bin" || { err "unsupported-os" "$env_bin must be a regular root-owned executable that is not group/other writable"; exit 3; }
   if [ "${FANDHE_CONCURRENT_MEMORY_SELFTEST:-}" = "1" ]; then
     [ -z "${FANDHE_CONCURRENT_MEMORY_SELFTEST_ROOT_UID:-}" ] || root_uid="$FANDHE_CONCURRENT_MEMORY_SELFTEST_ROOT_UID"
-    [ -z "${FANDHE_CONCURRENT_MEMORY_SELFTEST_CGROUP_FS:-}" ] || cgroup_fs="$FANDHE_CONCURRENT_MEMORY_SELFTEST_CGROUP_FS"
   fi
   # 対象の利用者の user マネージャが動いていること（systemd-run --user の接続先。linger なしでログアウト済みなら無い）。
   if [ -z "$(find -P "$ra_rt/bus" -maxdepth 0 -type s -user "$ra_uid" -print 2>/dev/null)" ]; then
@@ -1602,6 +1612,81 @@ container_ok() { # <i>
   [ "${#tree_pids[@]}" -ge "$min_procs" ]
 }
 
+# --- アイドル時の CPU 使用量（--idle-window） ---
+
+# 起動からの経過時間（10 ms 刻み）を UPTIME_USEC へ入れる。壁時計は時刻の補正で進み方が変わるため使わない。
+read_uptime() {
+  read_proc /proc/uptime || return 1
+  [[ "$PROC_TEXT" =~ ^([0-9]{1,10})\.([0-9]{2})\  ]] || return 1
+  UPTIME_USEC=$((10#${BASH_REMATCH[1]}${BASH_REMATCH[2]} * 10000))
+}
+
+# pid がいる cgroup を cpu_cgs へ集める。1 つでも読めない・ルート cgroup（他の処理も入る）なら 1。
+cpu_find_cgroups() { # <pid>...
+  local p
+  cpu_cgs=()
+  for p in "$@"; do
+    read_proc "$proc/$p/cgroup" || return 1
+    [[ "$PROC_TEXT" =~ (^|$'\n')0::(/[^$'\n']+) ]] || return 1
+    cpu_cgs["${BASH_REMATCH[2]}"]=1
+  done
+}
+
+# cpu_cgs の usage_usec の合計を CPU_USEC へ、足した件数を CPU_N へ入れる。cpu.stat は子孫の分を含むため、祖先も cpu_cgs にある cgroup は足さない。
+cpu_read_cgroups() {
+  local cg up
+  CPU_USEC=0
+  CPU_N=0
+  for cg in "${!cpu_cgs[@]}"; do
+    up="${cg%/*}"
+    while [ -n "$up" ] && [ -z "${cpu_cgs["$up"]:-}" ]; do up="${up%/*}"; done
+    [ -z "$up" ] || continue
+    read_proc "${cgroup_fs}${cg}/cpu.stat" || return 1
+    [[ "$PROC_TEXT" =~ (^|$'\n')usage_usec\ ([0-9]{1,15})($'\n'|$) ]] || return 1
+    CPU_USEC=$((CPU_USEC + 10#${BASH_REMATCH[2]}))
+    CPU_N=$((CPU_N + 1))
+  done
+}
+
+# 常駐デーモンの utime + stime（tick）の合計を CPU_TICKS へ、起動時刻の並びを CPU_STARTS へ入れる。
+cpu_read_daemons() { # <pid>...
+  local p stat_f
+  CPU_TICKS=0
+  CPU_STARTS=""
+  for p in "$@"; do
+    read_proc "$proc/$p/stat" || return 1
+    read -ra stat_f <<<"${PROC_TEXT##*) }"
+    [[ "${stat_f[11]:-} ${stat_f[12]:-} ${stat_f[19]:-}" =~ ^[0-9]{1,15}\ [0-9]{1,15}\ [0-9]+$ ]] || return 1
+    CPU_TICKS=$((CPU_TICKS + stat_f[11] + stat_f[12]))
+    CPU_STARTS+=" ${stat_f[19]}"
+  done
+}
+
+# 全コンテナを動かしたまま --idle-window 秒待ち、その間の CPU 使用量を IDLE_JSON（trial_results の追加フィールド）へ入れる。
+# - 前提: cpu_pids に PSS を数えた全プロセスの pid。引数は、そのうち常駐デーモンの pid（内訳 daemon_usec に使う）
+# - 戻り値: 読めない・cgroup が消えた・値が減った・デーモンが入れ替わったら 1。コンテナの生存は呼び出し元が続けて確かめる
+measure_idle_cpu() { # [<daemon pid>...]
+  local i t0 u0 k0 s0 elapsed usage ticks
+  IDLE_JSON=""
+  [ "$idle_window" -gt 0 ] || return 0
+  cpu_find_cgroups "${cpu_pids[@]}" || return 1
+  read_uptime || return 1
+  t0="$UPTIME_USEC"
+  cpu_read_cgroups || return 1
+  cpu_read_daemons "$@" || return 1
+  u0="$CPU_USEC" k0="$CPU_TICKS" s0="$CPU_STARTS"
+  # 1 秒刻み（シグナル後の後始末を遅らせない）
+  for ((i = 0; i < idle_window; i++)); do sleep 1; done
+  read_uptime || return 1
+  elapsed=$((UPTIME_USEC - t0))
+  cpu_read_cgroups || return 1
+  cpu_read_daemons "$@" || return 1
+  usage=$((CPU_USEC - u0))
+  ticks=$((CPU_TICKS - k0))
+  [ "$CPU_STARTS" = "$s0" ] && [ "$elapsed" -gt 0 ] && [ "$usage" -ge 0 ] && [ "$ticks" -ge 0 ] || return 1
+  IDLE_JSON=", \"idle_cpu\": {\"window_usec\": ${elapsed}, \"usage_usec\": ${usage}, \"daemon_usec\": $((ticks * 1000000 / $(getconf CLK_TCK))), \"cgroup_count\": ${CPU_N}, \"counted\": \"${IDLE_COUNTED}\"}"
+}
+
 mem_available() {
   if read_kb /proc/meminfo MemAvailable; then printf '%s' "$READ_KB"; else printf '0'; fi
 }
@@ -1659,6 +1744,8 @@ readonly RESULT_MAX_BYTES=1048576
 # 比較に混ぜない）。試行ごとの pss_total_kb は正の整数（kB）に限る。docker の結果は内訳（daemon_pss_kb・
 # containers_pss_kb が非負の整数、daemon_process_count が正の整数）と、内訳の合計が pss_total_kb に一致する
 # ことも要求する（内訳は #219 で人間が比較に使う値のため、矛盾した入力からレポートを作らない）。
+# idle_cpu は、全試行にあって型と範囲が正しいか、どの試行にも無いかのどちらかに限る。daemon_usec <= usage_usec は
+# 求めない（daemon_usec は 10 ms 刻みの別の数え方で、使用量が小さいと丸めで usage_usec を超えうる）。
 load_result_file() { # <オプション名> <ファイル> <own|docker>
   local opt="$1" f="$2" want="$3" want_method size obj
   case "$want" in
@@ -1676,7 +1763,7 @@ load_result_file() { # <オプション名> <ファイル> <own|docker>
     err "invalid-result" "$opt must be at most $RESULT_MAX_BYTES bytes"
     exit 2
   fi
-  if ! obj="$(jq -cs --arg mode "$want" --arg method "$want_method" '
+  if ! obj="$(jq -cs --arg mode "$want" --arg method "$want_method" --arg counted "$IDLE_COUNTED" '
     def near($a; $b): (($a - $b) | if . < 0 then -. else . end) < 0.000001;
     def posint($x): ($x | type) == "number" and $x == ($x | floor) and $x >= 1;
     def nonnegint($x): ($x | type) == "number" and $x == ($x | floor) and $x >= 0;
@@ -1684,6 +1771,8 @@ load_result_file() { # <オプション名> <ファイル> <own|docker>
       then nonnegint(.daemon_pss_kb) and nonnegint(.containers_pss_kb) and posint(.daemon_process_count)
         and (.daemon_pss_kb + .containers_pss_kb) == .pss_total_kb
       else true end;
+    def idle_ok: (type == "object") and posint(.window_usec) and nonnegint(.usage_usec) and nonnegint(.daemon_usec)
+      and posint(.cgroup_count) and .counted == $counted;
     if length == 1 then .[0] else error("not a single JSON value") end
     | if (type == "object" and .schema_version == 1 and .benchmark == "concurrent_memory"
         and .mode == $mode and .method == $method
@@ -1696,13 +1785,14 @@ load_result_file() { # <オプション名> <ファイル> <own|docker>
     | if ($tr | type) == "array" and ($tr | length) == .trials
         and ($tr | all(type == "object" and .n_expected == $c and .n_started == $c and .zero_pss_count == 0
           and posint(.pss_total_kb) and breakdown_ok))
+        and (all($tr[]; has("idle_cpu") | not) or all($tr[]; .idle_cpu | idle_ok))
         and (.metrics[$k].unit == "kB") and (.metrics[$k].value | type) == "number" and .metrics[$k].value > 0
       then ([$tr[].pss_total_kb] | sort) as $t
         | ($t | length) as $n
         | (if $n % 2 == 1 then $t[($n - 1) / 2] else ($t[$n / 2 - 1] + $t[$n / 2]) / 2 end) as $med
         | if near(.metrics[$k].value; $med) then . else error("median does not match trial_results") end
       else error("trial_results inconsistent with count and trials") end' "$f" 2>/dev/null)"; then
-    err "invalid-result" "$opt is not a valid concurrent_memory result with mode=$want method=$want_method (schema_version 1, n_started_min == count, all trials N/N started with no zero PSS, integer pss_total_kb, docker breakdown summing to pss_total_kb, median recomputed from trial_results)"
+    err "invalid-result" "$opt is not a valid concurrent_memory result with mode=$want method=$want_method (schema_version 1, n_started_min == count, all trials N/N started with no zero PSS, integer pss_total_kb, docker breakdown summing to pss_total_kb, valid idle_cpu in all trials or in none, median recomputed from trial_results)"
     exit 2
   fi
   printf '%s' "$obj"
@@ -1718,6 +1808,10 @@ run_report() {
   dc="$(jq -r '.count' <<<"$dk")"
   if [ "$oc" != "$dc" ]; then
     err "invalid-result" "count differs between own ($oc) and docker ($dc); the comparison needs the same container count"
+    exit 2
+  fi
+  if [ "$(jq '.trial_results[0] | has("idle_cpu")' <<<"$own")" != "$(jq '.trial_results[0] | has("idle_cpu")' <<<"$dk")" ]; then
+    err "invalid-result" "idle_cpu is present in only one of own and docker; measure both with the same --idle-window"
     exit 2
   fi
   # 検証済みの 2 つの JSON は標準入力で jq へ渡す（printf は bash の組み込み）。--argjson でコマンドライン
@@ -2232,7 +2326,7 @@ dk_trials() {
   local d_pss d_n c_pss p c_before
   mkdir -m 700 "$tmpdir/cid" 2>/dev/null || { err "invalid-input" "cannot create the cidfile directory"; exit 1; }
   # コンテナは計測の全期間（起動完了待ち・settle・集計）より長く生きる。後始末は docker rm -f で行う。
-  dk_sleep=$((timeout_s + settle + 600))
+  dk_sleep=$((timeout_s + settle + idle_window + 600))
   if ! dk_image_present; then
     err "image-not-present" "image $image is not available locally (or docker failed); run 'docker pull' yourself first"
     exit 1
@@ -2320,6 +2414,8 @@ dk_trials() {
     c_pss=$((acc_pss - d_pss))
     pss_total="$acc_pss"
     rss_total="$acc_rss"
+    cpu_pids=("${!dk_seen[@]}")
+    if ! measure_idle_cpu "${DK_DAEMONS[@]}"; then err "measurement-failed" "trial=${t} reason=idle-cpu-unavailable"; exit 1; fi
     # 集計は 1 コンテナずつ順に行うため、集計中に終了したコンテナがあれば「N 個同時稼働時の集約値」ではない。
     # 全件の再確認で 1 つでも欠けていれば失敗にする（CORE-9。過少計上を公開しない）。
     dk_check_all
@@ -2332,8 +2428,8 @@ dk_trials() {
     mem_after="$(mem_available)"
     trial_pss+=("$pss_total")
     trial_rss+=("$rss_total")
-    trial_json+=("$(printf '{"trial": %s, "n_expected": %s, "n_started": %s, "zero_pss_count": %s, "pss_total_kb": %s, "rss_total_kb": %s, "mem_available_delta_kb": %s, "process_count": %s, "daemon_pss_kb": %s, "containers_pss_kb": %s, "daemon_process_count": %s}' \
-      "$t" "$count" "$n_started" "$zero_pss" "$pss_total" "$rss_total" "$((mem_before - mem_after))" "$acc_n" "$d_pss" "$c_pss" "$d_n")")
+    trial_json+=("$(printf '{"trial": %s, "n_expected": %s, "n_started": %s, "zero_pss_count": %s, "pss_total_kb": %s, "rss_total_kb": %s, "mem_available_delta_kb": %s, "process_count": %s, "daemon_pss_kb": %s, "containers_pss_kb": %s, "daemon_process_count": %s%s}' \
+      "$t" "$count" "$n_started" "$zero_pss" "$pss_total" "$rss_total" "$((mem_before - mem_after))" "$acc_n" "$d_pss" "$c_pss" "$d_n" "$IDLE_JSON")")
     # 次の試行へ進む前に必ず後始末する（残存は 4 を最優先で返す）。
     dk_stop || exit 4
     t=$((t + 1))
@@ -2445,6 +2541,7 @@ while [ "$t" -le "$own_trials" ]; do
   rss_total=0
   zero_pss=0
   proc_count=0
+  cpu_pids=()
   for i in "${!pids[@]}"; do
     if ! measure_container "$i"; then
       err "measurement-failed" "trial=${t} id=${id_prefix}-${t}-$((i + 1)) reason=${m_reason}"
@@ -2454,11 +2551,13 @@ while [ "$t" -le "$own_trials" ]; do
     pss_total=$((pss_total + m_pss))
     rss_total=$((rss_total + m_rss))
     proc_count=$((proc_count + m_n))
+    cpu_pids+=("${tree_pids[@]}")
   done
   if [ "$zero_pss" -gt 0 ]; then
     err "measurement-failed" "trial=${t} zero_pss_count=${zero_pss} (refusing to sum containers with PSS 0)"
     exit 1
   fi
+  if ! measure_idle_cpu; then err "measurement-failed" "trial=${t} reason=idle-cpu-unavailable"; exit 1; fi
   # 集計は 1 コンテナずつ順に行うため、先に集計したコンテナが後続の集計中に終了し得る。全コンテナの
   # 集計後に起動条件（launcher の生存・`FCSUP1 OK`・プロセス数 >= --min-procs）を全件で再確認し、1 つでも
   # 欠けていれば「N 個同時稼働時の集約値」ではないので失敗にする（CORE-9。過少計上を公開しない）。
@@ -2478,8 +2577,8 @@ while [ "$t" -le "$own_trials" ]; do
   mem_after="$(mem_available)"
   trial_pss+=("$pss_total")
   trial_rss+=("$rss_total")
-  trial_json+=("$(printf '{"trial": %s, "n_expected": %s, "n_started": %s, "zero_pss_count": %s, "pss_total_kb": %s, "rss_total_kb": %s, "mem_available_delta_kb": %s, "process_count": %s}' \
-    "$t" "$count" "$n_started" "$zero_pss" "$pss_total" "$rss_total" "$((mem_before - mem_after))" "$proc_count")")
+  trial_json+=("$(printf '{"trial": %s, "n_expected": %s, "n_started": %s, "zero_pss_count": %s, "pss_total_kb": %s, "rss_total_kb": %s, "mem_available_delta_kb": %s, "process_count": %s%s}' \
+    "$t" "$count" "$n_started" "$zero_pss" "$pss_total" "$rss_total" "$((mem_before - mem_after))" "$proc_count" "$IDLE_JSON")")
 
   # 次の試行へ進む前に必ず後始末する（残存は 4 を最優先で返す）。
   ln_stop || exit 4

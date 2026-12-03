@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 50 コンテナ同時起動の集約メモリを fandhe と Docker で比べるための、計測の前後の処理（#5057・CORE-9・SUP-1）。
+# 50 コンテナ同時起動の集約メモリとアイドル時の CPU を fandhe と Docker で比べるための、計測の前後の処理（#5057・CORE-9・SUP-1）。
 # 計測と集計は concurrent_50_memory.sh が行う。.github/workflows/bench-fio-docker.yml（dispatch のみ）が呼ぶ。
 # 使い方:
 #   concurrent_memory_vs_docker.sh prepare <cli-dir> <work-dir> <image>
@@ -61,7 +61,7 @@ measure() {
   local work="$1" image="$2" login="$3"
   [ -d "${work}/out" ] || die usage "run prepare first: ${work}/out not found" 2
   need docker timeout
-  export CONCURRENT_MEMORY_TIMEOUT=1200
+  export CONCURRENT_MEMORY_TIMEOUT=1200 IDLE_WINDOW=60
   BIN_DIR="${work}/bin" BUNDLE="${work}/bundle" TARGET=own RUN_AS="${login}" \
     "${ROOT_DIR}/scripts/targets/concurrent-memory.sh" >"${work}/out/own.json"
   DOCKER="$(command -v docker)" IMAGE="${image}" \
@@ -77,8 +77,15 @@ report() {
     "${ROOT_DIR}/scripts/targets/concurrent-memory-report.sh" >&2
   jq -er 'def median: sort | (.[(length - 1) / 2 | floor] + .[length / 2 | floor]) / 2;
     def r3: . * 1000 | round / 1000;
+    def ratio($a; $b): if $b > 0 then $a / $b | r3 else "n/a" end;
+    # f は {usec, window} を表示の値へ換算する。試行の中央値を PSS の表と同じ列順で並べる
+    def cpu_row($name; f):
+      def mid($side; usec): [.results[$side].trial_results[].idle_cpu | {usec: usec, window: .window_usec} | f] | median;
+      mid("own"; .usage_usec) as $o | mid("docker"; .usage_usec) as $k |
+      "| \($name) | \($o | r3) | \($k | r3) | \(mid("docker"; .daemon_usec) | r3) | \(ratio($o; $k)) | " +
+        "\(ratio($o; mid("docker"; .usage_usec - .daemon_usec))) |";
     .comparison as $c | .results.docker.trial_results as $t | ([$t[].daemon_pss_kb] | median) as $d |
-    "## \($c.count) containers started at once: aggregate PSS, fandhe vs Docker",
+    "## \($c.count) containers started at once: aggregate PSS and idle CPU, fandhe vs Docker",
     "",
     "Reference values on a CI virtual machine (GitHub-hosted ubuntu runner); no pass/fail.",
     "Median of \(.results.own.trials) trials, \($c.count)/\($c.count) started in every trial.",
@@ -92,7 +99,16 @@ report() {
     "The process sets differ: fandhe is each supervisor and its container (it has no daemon); " +
       "Docker is dockerd, containerd, each shim and its container.",
     "",
-    "Target (SUP-1): fandhe at or below 80% of Docker. Shown for reference only; the decision is #219."
+    "| Idle CPU | fandhe | Docker | of which Docker daemons | fandhe / Docker | without Docker daemons |",
+    "| ---- | ---- | ---- | ---- | ---- | ---- |",
+    cpu_row("CPU % (100% = one CPU)"; .usec / .window * 100),
+    cpu_row("CPU seconds"; .usec / 1000000),
+    "",
+    "Idle CPU is measured for about \([.results[].trial_results[].idle_cpu.window_usec / 1000000] | median | round) " +
+      "seconds while all containers sleep, over the same process sets as PSS.",
+    "Counted on both sides: \(.results.own.trial_results[0].idle_cpu.counted).",
+    "",
+    "PSS target (SUP-1): fandhe at or below 80% of Docker. Shown for reference only; the decision is #219."
   ' "${out}/report.json" >"${out}/summary.md" || die invalid_report "cannot render the report" 1
   cat "${out}/summary.md"
 }

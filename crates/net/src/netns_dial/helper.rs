@@ -524,10 +524,22 @@ mod tests {
         );
     }
 
+    /// listener を閉じ、その port を使用中のまま残す。
+    /// 戻り値を持つ間は `bind(0)` に同じ番号が渡らず、その宛先への接続は拒否される。
+    fn close_keeping_port(l: TcpListener) -> (TcpStream, TcpStream) {
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let held = (c, l.accept().unwrap().0);
+        // 並列の試験の fork 子が fd の複製を持っていても、listen を止める。
+        TcpStream::from(OwnedFd::from(l))
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+        held
+    }
+
     /// CRI-6: 誰も listen していない port への connect は Refused。
     #[test]
     fn cri6_4479_connect_refused() {
-        // IPv4 失敗後に `[::1]` へつなぎ直すため、同じ番号を両アドレスで確保し、ダイヤル直前に同時に閉じる。
+        // IPv4 失敗後に `[::1]` へつなぎ直すため、同じ番号を両アドレスで確保したまま listener を閉じる。
         // `[::1]` を bind できない環境は前提不成立として失敗させる（skip しない）。
         let (v4l, v6l) = (0..20)
             .find_map(|_| {
@@ -540,7 +552,9 @@ mod tests {
         let (a, b) = two_fds();
         let mut j = FakeJoiner::ok();
         let frame = req_frame(port);
-        drop((v4l, v6l));
+        // fork 子が持つ複製の代わり。
+        let _dup = v4l.try_clone().unwrap();
+        let _held = (close_keeping_port(v4l), close_keeping_port(v6l));
         let (out, resp, got) = drive(frame.as_bytes(), &[a.as_fd(), b.as_fd()], &mut j);
         assert_eq!(out, Outcome::Responded(DialErrorCode::Refused));
         assert_eq!(resp, DialResponse::Error(DialErrorCode::Refused));
@@ -639,15 +653,13 @@ mod tests {
         }
     }
 
-    /// `::1` と同じ番号の IPv4 listener を drop 済みにして `[::1]` だけで待ち受ける（番号の揺れを数回やり直す）。
-    /// `[::1]` 側は保持したまま返す。IPv4 を手放してからダイヤルまでの窓は std では塞げない（bind のみの socket を作れない）ため残る。
-    fn ipv6_only_listener() -> TcpListener {
+    /// `[::1]` だけで待ち受ける listener と、同じ番号の IPv4 側を押さえる接続。接続はダイヤルが済むまで持つ。
+    fn ipv6_only_listener() -> (TcpListener, (TcpStream, TcpStream)) {
         for _ in 0..20 {
             let v4l = TcpListener::bind("127.0.0.1:0").unwrap();
             let p = v4l.local_addr().unwrap().port();
             if let Ok(l) = TcpListener::bind(("::1", p)) {
-                drop(v4l);
-                return l;
+                return (l, close_keeping_port(v4l));
             }
         }
         panic!("could not bind an IPv6-only loopback listener");
@@ -656,7 +668,7 @@ mod tests {
     /// CRI-6・NET-3・#4572: `::1` だけで待ち受ける listener へつなぎ直して Connected（実ソケット）。
     #[test]
     fn cri6_net3_4572_falls_back_to_ipv6_loopback() {
-        let l = ipv6_only_listener();
+        let (l, _held) = ipv6_only_listener();
         let port = l.local_addr().unwrap().port();
         let (a, b) = two_fds();
         let mut j = FakeJoiner::ok();

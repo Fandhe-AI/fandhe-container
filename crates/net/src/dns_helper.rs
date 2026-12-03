@@ -1588,6 +1588,43 @@ pub fn spawn_dns_helper(
 mod tests {
     use super::*;
 
+    /// `Interrupted` のときだけ呼び直す。ほかの失敗（期限切れなど）はそのまま返す。
+    fn retry_interrupted<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        loop {
+            match f() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                r => return r,
+            }
+        }
+    }
+
+    /// 試験の受信。シグナルによる中断は待ち直す。
+    pub(super) fn recv_uninterrupted(
+        sock: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
+        retry_interrupted(|| sock.recv_from(buf))
+    }
+
+    /// REPAIR-5: 待ち直すのは `Interrupted` だけ。
+    #[test]
+    fn repair5_5098_retries_only_interrupted() {
+        use io::ErrorKind::{ConnectionRefused, Interrupted, TimedOut, WouldBlock};
+        let run = |errors: &[io::ErrorKind]| {
+            let mut it = errors.iter();
+            let mut calls = 0;
+            let r = retry_interrupted(|| {
+                calls += 1;
+                it.next().map_or(Ok(7), |k| Err(io::Error::from(*k)))
+            });
+            (r.map_err(|e| e.kind()), calls)
+        };
+        assert_eq!(run(&[Interrupted, Interrupted]), (Ok(7), 3));
+        for k in [WouldBlock, TimedOut, ConnectionRefused] {
+            assert_eq!(run(&[Interrupted, k]), (Err(k), 2));
+        }
+    }
+
     /// ヘッダー 12 バイト（ID・flags・QDCOUNT）を組む。
     fn hdr(id: u16, flags: u16, qd: u16) -> Vec<u8> {
         let mut v = id.to_be_bytes().to_vec();
@@ -1807,7 +1844,7 @@ mod tests {
         std::thread::scope(|sc| {
             let th = sc.spawn(|| server.serve(&handler, &stop));
             let mut buf = [0u8; 600];
-            let r = client.recv_from(&mut buf);
+            let r = recv_uninterrupted(&client, &mut buf);
             stop.store(true, Ordering::Relaxed);
             assert!(th.join().expect("join").is_ok());
             // 2 件目は空応答（0 バイト）で返る。前回の [1,2,3] は出ない。
@@ -1845,13 +1882,13 @@ mod tests {
             big,
         ] {
             client.send_to(&pkt, target).expect("send");
-            let r = client.recv_from(&mut buf);
+            let r = recv_uninterrupted(&client, &mut buf);
             assert!(r.is_err(), "malformed packet must not be answered");
         }
         client
             .send_to(&query_pkt(0xBEEF, 0x0100), target)
             .expect("send");
-        let (n, _) = client.recv_from(&mut buf).expect("reply");
+        let (n, _) = recv_uninterrupted(&client, &mut buf).expect("reply");
         assert_eq!(
             buf.get(..n),
             Some(&[0xBE, 0xEF, 0x81, 0x04, 0, 0, 0, 0, 0, 0, 0, 0][..])
@@ -2101,7 +2138,7 @@ mod tests {
             std::thread::scope(|sc| {
                 let th = sc.spawn(|| server.serve(&handler, &stop));
                 let mut buf = [0u8; 600];
-                let r = client.recv_from(&mut buf);
+                let r = recv_uninterrupted(&client, &mut buf);
                 stop.store(true, Ordering::Relaxed);
                 assert!(th.join().expect("join").is_ok());
                 assert_eq!(r.is_ok(), sent);
@@ -2130,7 +2167,7 @@ mod tests {
             for name in ["web", "nope"] {
                 let pkt = named_query(9, 0x0100, name, 1, 1);
                 client.send_to(&pkt, target).expect("send");
-                let (n, _) = client.recv_from(&mut buf).expect("reply");
+                let (n, _) = recv_uninterrupted(&client, &mut buf).expect("reply");
                 got.push(buf.get(..n).expect("len").to_vec());
             }
             stop.store(true, Ordering::Relaxed);

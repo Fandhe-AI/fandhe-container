@@ -7226,13 +7226,6 @@ pub(crate) fn directory_nofollow_nonblock_open_flags() -> Option<i32> {
     consts::SUPPORTED.then_some(consts::O_NONBLOCK | consts::O_NOFOLLOW | consts::O_DIRECTORY)
 }
 
-/// `O_PATH | O_NOFOLLOW`。最終要素を副作用なく固定するための値。
-///
-/// `crate::open_flags` が呼ぶ。対応外アーキテクチャでは `None`（fail-closed）。`unsafe` を含まない。
-pub(crate) fn path_nofollow_open_flags() -> Option<i32> {
-    consts::SUPPORTED.then_some(consts::O_PATH | consts::O_NOFOLLOW)
-}
-
 /// 自プロセスの実効 uid。
 pub(crate) fn effective_uid() -> u32 {
     // SAFETY: 引数なし・常に成功する副作用のない syscall。
@@ -8119,7 +8112,6 @@ mod tests {
         assert_eq!(nofollow_nonblock_open_flags(), Some(0o404_000));
         assert_eq!(nonblock_open_flag(), Some(0o4_000));
         assert_eq!(directory_nofollow_nonblock_open_flags(), Some(0o604_000));
-        assert_eq!(path_nofollow_open_flags(), Some(0o10_400_000));
         assert_eq!(
             (EPERM, ENOENT, EACCES, ENOTDIR, EINVAL, ELOOP),
             (1, 2, 13, 20, 22, 40)
@@ -9095,7 +9087,6 @@ mod tests {
         assert_eq!(nofollow_nonblock_open_flags(), Some(0o104_000));
         assert_eq!(nonblock_open_flag(), Some(0o4_000));
         assert_eq!(directory_nofollow_nonblock_open_flags(), Some(0o144_000));
-        assert_eq!(path_nofollow_open_flags(), Some(0o10_100_000));
         assert_eq!(
             (EPERM, ENOENT, EACCES, ENOTDIR, EINVAL, ELOOP),
             (1, 2, 13, 20, 22, 40)
@@ -10184,7 +10175,7 @@ mod tests {
             Err(DeviceNodeError::NotCharDevice { mode }) => mode & 0o170_000,
             other => panic!("{path}: unexpected result: {other:?}"),
         };
-        assert_eq!(kind("/"), 0o040_000);
+        assert_eq!(kind("/dev"), 0o040_000);
         let exe = std::env::current_exe().expect("current_exe");
         assert_eq!(kind(exe.to_str().expect("utf8 path")), 0o100_000);
     }
@@ -10223,14 +10214,11 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn open_o_path(path: &str) -> OwnedFd {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let flags = path_nofollow_open_flags().expect("supported arch");
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(path)
-            .expect("open O_PATH")
-            .into()
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::path::Path::new(path);
+        let dir = std::fs::File::open(path.parent().expect("parent")).expect("open parent");
+        let name = CString::new(path.file_name().expect("name").as_bytes()).expect("name");
+        open_path_nofollow_at(dir.as_fd(), &name).expect("open O_PATH")
     }
 
     /// 実機前提テストの子側であることを示す環境変数。

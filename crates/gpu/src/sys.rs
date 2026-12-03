@@ -15,7 +15,8 @@
 //! - 定数は `cfg(target_arch = ...)` ごとに個別に定義し、値が同じでも流用しない。対応外では各ラッパーが
 //!   [`SysError::Unsupported`] を返す（fail-closed）。対応 arch は LP64 の x86_64・aarch64 だけ
 //! - 戻り値が `-1` のときは直後に `std::io::Error::last_os_error()` で errno を確保する
-//! - 名前は 1 要素（`/` を含まない・空 / `.` / `..` でない）だけを受け、途中要素の symlink を辿らせない
+//! - fd 起点の関数の名前は 1 要素（`/` を含まない・空 / `.` / `..` でない）だけを受け、途中要素の symlink を
+//!   辿らせない。パス全体を受けて symlink を辿るのは `open_path` だけ
 //!
 //! # `libc` との機械照合について
 //! 試験専用モジュール `libc_abi`（#2989・#1837・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）が、
@@ -26,9 +27,12 @@
 
 #![cfg(target_os = "linux")]
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 
 /// syscall 失敗の分類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +51,7 @@ pub(crate) mod consts {
     pub const O_NOFOLLOW: i32 = 0o400_000;
     pub const O_CLOEXEC: i32 = 0o2_000_000;
     pub const O_PATH: i32 = 0o10_000_000;
+    pub const AT_FDCWD: i32 = -100;
     pub const AT_REMOVEDIR: i32 = 0x200;
     pub const S_IFCHR: u32 = 0o020_000;
     pub const S_IFBLK: u32 = 0o060_000;
@@ -65,6 +70,7 @@ pub(crate) mod consts {
     pub const O_NOFOLLOW: i32 = 0o100_000;
     pub const O_CLOEXEC: i32 = 0o2_000_000;
     pub const O_PATH: i32 = 0o10_000_000;
+    pub const AT_FDCWD: i32 = -100;
     pub const AT_REMOVEDIR: i32 = 0x200;
     pub const S_IFCHR: u32 = 0o020_000;
     pub const S_IFBLK: u32 = 0o060_000;
@@ -86,6 +92,7 @@ pub(crate) mod consts {
     pub const O_NOFOLLOW: i32 = 0;
     pub const O_CLOEXEC: i32 = 0;
     pub const O_PATH: i32 = 0;
+    pub const AT_FDCWD: i32 = 0;
     pub const AT_REMOVEDIR: i32 = 0;
     pub const S_IFCHR: u32 = 0;
     pub const S_IFBLK: u32 = 0;
@@ -140,12 +147,16 @@ fn check_supported() -> Result<(), SysError> {
     }
 }
 
-fn open_at_raw(dir: BorrowedFd<'_>, name: &CStr, flags: i32) -> Result<OwnedFd, SysError> {
+/// `dir` があれば直下の 1 要素 `name` を、`None` ならパス全体 `name` を開く。
+fn open_at_raw(dir: Option<BorrowedFd<'_>>, name: &CStr, flags: i32) -> Result<OwnedFd, SysError> {
     check_supported()?;
-    check_single_component(name)?;
-    // SAFETY: `name` は NUL 終端済みの `CStr` で呼び出しの間有効。`dir` は借用中の生存 fd。`flags` に
-    // `O_CREAT` を含まないため可変長引数 mode は読まれない。
-    let fd = unsafe { openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if dir.is_some() {
+        check_single_component(name)?;
+    }
+    let dirfd = dir.map_or(consts::AT_FDCWD, |d| d.as_raw_fd());
+    // SAFETY: `name` は NUL 終端済みの `CStr` で呼び出しの間有効。`dirfd` は借用中の生存 fd か `AT_FDCWD`。
+    // `flags` に `O_CREAT` を含まないため可変長引数 mode は読まれない。
+    let fd = unsafe { openat(dirfd, name.as_ptr(), flags) };
     if fd < 0 {
         return Err(last_error());
     }
@@ -156,7 +167,7 @@ fn open_at_raw(dir: BorrowedFd<'_>, name: &CStr, flags: i32) -> Result<OwnedFd, 
 /// `dir` 直下の 1 要素のディレクトリを `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` で開く。
 pub(crate) fn open_dir_nofollow_at(dir: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd, SysError> {
     open_at_raw(
-        dir,
+        Some(dir),
         name,
         consts::O_PATH | consts::O_DIRECTORY | consts::O_NOFOLLOW | consts::O_CLOEXEC,
     )
@@ -165,10 +176,22 @@ pub(crate) fn open_dir_nofollow_at(dir: BorrowedFd<'_>, name: &CStr) -> Result<O
 /// `dir` 直下の 1 要素を `O_PATH | O_NOFOLLOW | O_CLOEXEC` で開く（中身は開かない。デバイスの `open()` を呼ばない）。
 pub(crate) fn open_path_nofollow_at(dir: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd, SysError> {
     open_at_raw(
-        dir,
+        Some(dir),
         name,
         consts::O_PATH | consts::O_NOFOLLOW | consts::O_CLOEXEC,
     )
+}
+
+/// `path` の実体を `O_PATH | O_CLOEXEC` で固定する（symlink は辿る。FIFO・デバイスも開かない。REPAIR-5・GPU-2）。
+///
+/// std の `custom_flags` は musl で `O_PATH` を落として普通に開いてしまうため、代わりにこれを使う。
+pub(crate) fn open_path(path: &Path) -> io::Result<File> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    match open_at_raw(None, &path, consts::O_PATH | consts::O_CLOEXEC) {
+        Ok(fd) => Ok(fd.into()),
+        Err(SysError::Os(errno)) => Err(io::Error::from_raw_os_error(errno)),
+        Err(SysError::Unsupported) => Err(io::ErrorKind::Unsupported.into()),
+    }
 }
 
 /// `dir` 直下にディレクトリを作る。
@@ -266,6 +289,7 @@ mod libc_abi {
         let _: c_int = consts::O_NOFOLLOW;
         let _: c_int = consts::O_CLOEXEC;
         let _: c_int = consts::O_PATH;
+        let _: c_int = consts::AT_FDCWD;
         let _: c_int = consts::AT_REMOVEDIR;
         let _: mode_t = consts::S_IFCHR;
         let _: mode_t = consts::S_IFBLK;
@@ -278,6 +302,7 @@ mod libc_abi {
         assert!(consts::O_NOFOLLOW == libc::O_NOFOLLOW);
         assert!(consts::O_CLOEXEC == libc::O_CLOEXEC);
         assert!(consts::O_PATH == libc::O_PATH);
+        assert!(consts::AT_FDCWD == libc::AT_FDCWD);
         assert!(consts::AT_REMOVEDIR == libc::AT_REMOVEDIR);
         assert!(consts::S_IFCHR == libc::S_IFCHR);
         assert!(consts::S_IFBLK == libc::S_IFBLK);
@@ -406,6 +431,22 @@ mod tests {
             SysError::Os(22)
         );
         unlink_at(root.as_fd(), &a, true).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// REPAIR-5・GPU-2: `open_path` は symlink の先を `O_PATH` で固定する。普通に開くと `ENXIO` になる socket で確かめる。
+    #[test]
+    fn open_path_pins_symlink_target_without_opening() {
+        use std::os::unix::fs::FileTypeExt as _;
+        let d = tmp("path");
+        let _socket = std::os::unix::net::UnixListener::bind(d.join("s")).unwrap();
+        std::os::unix::fs::symlink("s", d.join("l")).unwrap();
+        let pinned = open_path(&d.join("l")).unwrap();
+        assert!(pinned.metadata().unwrap().file_type().is_socket());
+        assert_eq!(
+            open_path(&d.join("none")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -19,7 +19,7 @@
 //!   単一スレッドの区間の外から明示的に呼ぶ opt-in。
 //! - stderr: pipe で受け、先頭の [`PASTA_STDERR_CAP`] バイト分をエスケープして保持し、以降は読み捨てる。
 //!   読み出しは準備完了の待ちの間と `is_alive` / `stop*` の呼び出しのたびに行う（REPAIR-3: 長時間呼ばれないと
-//!   pipe〔64 KiB〕が満ちて pasta の書き込みが止まりうる。呼ぶときは [`PastaProcess::event_fds`] で分かる）。
+//!   pipe〔64 KiB〕が満ちて pasta の書き込みが止まりうる。呼ぶときは `PastaProcess::event_fds` で分かる）。
 //! - エラーの message は固定の英文で、パス・argv・pasta の出力を含まない（ERR-1）。診断の材料は
 //!   [`PastaDiagnostics`] として返し、構造化ログ（`pasta_ready` / `pasta_exit`）と監査（SEC-4）への記録は呼び出し側が行う。
 //! - Linux 以外では [`spawn_pasta`] は `Unimplemented`（置き場所の型を作れないため実際には到達しない。CLI-1）。

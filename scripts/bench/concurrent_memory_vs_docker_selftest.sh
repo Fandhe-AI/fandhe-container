@@ -50,9 +50,15 @@ check "import failure" 1 "$(STUB_DOCKER_RC=1 rc "${target}" prepare "${tmp}/cli"
 
 cat >"${tmp}/fixture.json" <<'J'
 {"comparison": {"count": 50, "own_pss_median_kb": 60, "docker_pss_median_kb": 300, "pss_ratio_own_to_docker": 0.2},
- "results": {"own": {"trials": 3}, "docker": {"trial_results": [
-   {"daemon_pss_kb": 110, "containers_pss_kb": 190}, {"daemon_pss_kb": 90, "containers_pss_kb": 210},
-   {"daemon_pss_kb": 100, "containers_pss_kb": 200}]}}}
+ "results": {"own": {"trials": 3, "trial_results": [
+   {"idle_cpu": {"window_usec": 60000000, "usage_usec": 300000, "daemon_usec": 0, "counted": "cgroups"}}]},
+  "docker": {"trial_results": [
+   {"daemon_pss_kb": 110, "containers_pss_kb": 190,
+    "idle_cpu": {"window_usec": 60000000, "usage_usec": 6000000, "daemon_usec": 5400000, "counted": "cgroups"}},
+   {"daemon_pss_kb": 90, "containers_pss_kb": 210,
+    "idle_cpu": {"window_usec": 60000000, "usage_usec": 1200000, "daemon_usec": 600000, "counted": "cgroups"}},
+   {"daemon_pss_kb": 100, "containers_pss_kb": 200,
+    "idle_cpu": {"window_usec": 60000000, "usage_usec": 1800000, "daemon_usec": 900000, "counted": "cgroups"}}]}}}
 J
 # 計測・集計のスタブ: 計測は引数を出す（STUB_RC で失敗）。集計は最後の引数（--output の値）へ fixture を写す
 cat >"${tmp}/aggregate.sh" <<'S'
@@ -65,17 +71,21 @@ check "measure without prepare" 2 "$(rc "${target}" measure "${tmp}/none" img us
 check "measure failure keeps the exit code" 4 "$(STUB_RC=4 rc "${target}" measure "${tmp}/w" img user)"
 check "docker is not measured after a failure" absent "$([ -e "${tmp}/w/out/docker.json" ] && echo present || echo absent)"
 check "measure" 0 "$(rc "${target}" measure "${tmp}/w" img user)"
-check "own args" "--bin-dir ${tmp}/w/bin --bundle ${tmp}/w/bundle --target own --run-as user" "$(cat "${tmp}/w/out/own.json")"
-check "docker args" "--mode docker --docker ${tmp}/stub/docker --target docker --image img" "$(cat "${tmp}/w/out/docker.json")"
+check "own args" "--bin-dir ${tmp}/w/bin --bundle ${tmp}/w/bundle --target own --run-as user --idle-window 60" "$(cat "${tmp}/w/out/own.json")"
+check "docker args" "--mode docker --docker ${tmp}/stub/docker --target docker --image img --idle-window 60" "$(cat "${tmp}/w/out/docker.json")"
 check "report exit" 0 "$(rc "${target}" report "${tmp}/w")"
 check "report row" "| 60 | 300 | 100 | 0.2 | 0.3 |" "$(grep '^| [0-9]' "${tmp}/out")"
+check "report CPU %" "| CPU % (100% = one CPU) | 0.5 | 3 | 1.5 | 0.167 | 0.5 |" "$(grep '^| CPU %' "${tmp}/out")"
+check "report CPU seconds" "| CPU seconds | 0.3 | 1.8 | 0.9 | 0.167 | 0.5 |" "$(grep '^| CPU s' "${tmp}/out")"
 check "report starts with the heading" "##" "$(head -c 2 "${tmp}/out")"
 check "summary.md equals stdout" "$(cat "${tmp}/out")" "$(cat "${tmp}/w/out/summary.md")"
-jq '.results.docker.trial_results = [{daemon_pss_kb: 100, containers_pss_kb: 400},
-  {daemon_pss_kb: 300, containers_pss_kb: 200}]' "${tmp}/fixture.json" >"${tmp}/even.json"
+jq '{idle_cpu: {window_usec: 60000000, usage_usec: 600000, daemon_usec: 600000}} as $i |
+  .results.docker.trial_results = [$i + {daemon_pss_kb: 100, containers_pss_kb: 400},
+  $i + {daemon_pss_kb: 300, containers_pss_kb: 200}]' "${tmp}/fixture.json" >"${tmp}/even.json"
 mv "${tmp}/even.json" "${tmp}/fixture.json"
 check "report exit (even trials)" 0 "$(rc "${target}" report "${tmp}/w")"
 check "report row (even trials)" "| 60 | 300 | 200 | 0.2 | 0.2 |" "$(grep '^| [0-9]' "${tmp}/out")"
+check "report without container CPU" "| CPU seconds | 0.3 | 0.6 | 0.6 | 0.5 | n/a |" "$(grep '^| CPU s' "${tmp}/out")"
 echo '{}' >"${tmp}/fixture.json"
 check "invalid report" 1 "$(rc "${target}" report "${tmp}/w")"
 check "no arguments" 2 "$(rc "${target}")"

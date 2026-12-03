@@ -2,7 +2,7 @@ name: Bench vs Docker
 
 # fandhe と Docker を同じ runner で測り Docker 比を出す。CI の仮想機での参考値で合否は出さない。
 # - fio-bind-compare: fio 4K ランダム write の IOPS（#5056・IO-8。scripts/bench/fio_bind_compare.sh）
-# - concurrent-memory: 50 コンテナ同時起動の集約 PSS（#5057・CORE-9・SUP-1。
+# - concurrent-memory: 50 コンテナ同時起動の集約 PSS とアイドル時の CPU（#5057・#5058・CORE-9・SUP-1。
 #   scripts/bench/concurrent_50_memory.sh と concurrent_memory_vs_docker.sh。N 件そろわなければ失敗）
 # 必須チェックではない。PR・push の check-run を増やさないため workflow_dispatch だけで動かす。
 on:

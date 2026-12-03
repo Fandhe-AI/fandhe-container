@@ -381,7 +381,8 @@ async fn sec5_request_values_do_not_influence_namespace_paths() {
     let (u, i) = paths(pid_a);
     assert_eq!(seen[0].user_path.as_deref(), Some(u.as_str()));
     assert_eq!(seen[0].ipc_path.as_deref(), Some(i.as_str()));
-    assert!(!format!("{:?}", seen[0]).contains("9999"));
+    // 記録には不規則な 16 進の sandbox ID も入るので、数字だけでなく渡したパスで探す（#5107）。
+    assert!(!format!("{:?}", seen[0]).contains("/proc/9999/"));
     assert!(!format!("{:?}", seen[0]).contains(&format!("/proc/{pid_b}/")));
 }
 

@@ -291,17 +291,41 @@ mod tests {
         server.join().expect("join");
     }
 
+    /// 準備の接続の期限（REPAIR-5）。
+    const SETUP_LIMIT: Duration = Duration::from_secs(5);
+
+    /// listener を閉じ、その port を使用中のまま残す。
+    /// 戻り値を持つ間は `bind(0)` に同じ番号が渡らず、その宛先への接続は拒否される。
+    /// `bind` だけの socket は使わない（macOS では接続が拒否されず期限切れになる）。
+    fn close_keeping_port(l: TcpListener) -> (TcpStream, TcpStream) {
+        let c =
+            TcpStream::connect_timeout(&l.local_addr().expect("addr"), SETUP_LIMIT).expect("conn");
+        // accept していない接続は listener と一緒に切れ、番号も残らない。
+        l.set_nonblocking(true).expect("nonblocking");
+        let deadline = Instant::now() + SETUP_LIMIT;
+        let held = loop {
+            match l.accept() {
+                Ok((s, _)) => break (c, s),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        };
+        // 並列の試験の fork 子が fd の複製を持っていても、listen を止める。
+        #[cfg(target_os = "linux")]
+        TcpStream::from(std::os::fd::OwnedFd::from(l))
+            .shutdown(std::net::Shutdown::Both)
+            .expect("shutdown");
+        held
+    }
+
     /// 待ち受けの無いポートは `Unavailable`（実際の拒否。IPv4・IPv6 の両方で閉じた番号を使う）。
     #[test]
     fn cri6_sec1_3755_closed_port_is_unavailable() {
-        let port = (0..20)
-            .find_map(|_| {
-                let v4 = TcpListener::bind("127.0.0.1:0").ok()?;
-                let p = v4.local_addr().ok()?.port();
-                let _v6 = TcpListener::bind(("::1", p)).ok()?;
-                Some(p)
-            })
-            .expect("precondition: could not reserve a port on both loopbacks");
+        let (v6l, _v4) = ipv6_only_listener();
+        let port = v6l.local_addr().expect("addr").port();
+        let _v6 = close_keeping_port(v6l);
         // 期限は広めにする（Windows は閉じた loopback の拒否が 1〜2 秒かかることがあり、2 回試すため）。
         let e = NodeLoopbackDialer::new()
             .dial(&node(), port, Duration::from_secs(10))
@@ -411,15 +435,16 @@ mod tests {
         }
     }
 
-    /// 前提: IPv4 を手放して `[::1]` だけ保持する listener。IPv6 の loopback が無い環境では明示的に失敗させる
-    /// （黙って return すると偽陽性になる）。IPv4 を手放してからダイヤルまでの窓は std では塞げない残余。
-    fn ipv6_only_listener() -> TcpListener {
+    /// 前提: `[::1]` だけで待ち受ける listener と、同じ番号の IPv4 側をローカル port として押さえる接続。
+    /// 接続はダイヤルが済むまで持つ。IPv6 の loopback が無い環境では明示的に失敗させる（黙って return すると偽陽性になる）。
+    fn ipv6_only_listener() -> (TcpListener, (TcpListener, TcpStream)) {
         for _ in 0..20 {
-            let v4l = TcpListener::bind("127.0.0.1:0").expect("bind v4");
-            let p = v4l.local_addr().expect("addr").port();
+            let peer = TcpListener::bind("127.0.0.1:0").expect("bind v4");
+            let v4 = TcpStream::connect_timeout(&peer.local_addr().expect("addr"), SETUP_LIMIT)
+                .expect("connect v4");
+            let p = v4.local_addr().expect("addr").port();
             if let Ok(l) = TcpListener::bind(("::1", p)) {
-                drop(v4l);
-                return l;
+                return (l, (peer, v4));
             }
         }
         panic!("precondition: could not bind an IPv6-only loopback listener");
@@ -428,7 +453,7 @@ mod tests {
     /// CRI-6・NET-3・#4575: `::1` だけで待ち受ける listener へ届き、往復できる（実ソケット）。
     #[test]
     fn cri6_net3_4575_falls_back_to_ipv6_loopback() {
-        let l = ipv6_only_listener();
+        let (l, _v4) = ipv6_only_listener();
         let port = l.local_addr().expect("addr").port();
         let io_limit = Duration::from_secs(5);
         let server = std::thread::spawn(move || {

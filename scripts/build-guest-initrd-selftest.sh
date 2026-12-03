@@ -36,6 +36,9 @@ ng() {
 check() { # $1=名前 $2=期待 $3=実際
     if [ "$2" = "$3" ]; then ok "$1"; else ng "$1 (expected '$2', got '$3')"; fi
 }
+# ファイルの一部を取り出す。$1=ファイル $2=開始位置（1 始まり。tail -c +N と同じ） $3=バイト数
+# tail | head は使わない。head が先に閉じると tail が書き込みに失敗し、pipefail で照合が落ちる（#4982）。
+slice() { dd if="$1" bs=1 skip=$(($2 - 1)) count="$3" 2>/dev/null; }
 skip() {
     printf 'skip: case %s\n' "$1"
 }
@@ -83,7 +86,7 @@ list_newc() {
     local f="$1" off=0 total hdr magic namesize filesize name mode uid gid
     total="$(wc -c <"$f" | tr -d ' ')"
     while [ "$off" -lt "$total" ]; do
-        hdr="$(tail -c +$((off + 1)) "$f" | head -c 110)"
+        hdr="$(slice "$f" $((off + 1)) 110)"
         magic="${hdr:0:6}"
         [ "$magic" = "070701" ] || { echo "bad-magic@$off"; return 1; }
         mode="${hdr:14:8}"
@@ -91,7 +94,7 @@ list_newc() {
         gid="${hdr:30:8}"
         filesize=$((16#${hdr:54:8}))
         namesize=$((16#${hdr:94:8}))
-        name="$(tail -c +$((off + 111)) "$f" | head -c "$namesize" | tr -d '\0')"
+        name="$(slice "$f" $((off + 111)) "$namesize" | tr -d '\0')"
         printf '%s %s %s %s %s\n' "$name" "$mode" "$uid" "$gid" "$filesize"
         off=$(((off + 110 + namesize + 3) / 4 * 4))
         if [ "$name" = "TRAILER!!!" ]; then
@@ -145,7 +148,7 @@ check "1 stdout is the initrd path" "$(cd -P "$sb" && pwd -P)/${out##*/}/initrd.
 entries="$(list_newc "$out/initrd.cpio" | grep -v '^ok' || true)"
 check "1 entries are exactly init and TRAILER" "init 000081ed 00000000 00000000 $good_size
 TRAILER!!! 00000000 00000000 00000000 0" "$entries"
-if tail -c +$((110 + 5 + 1 + 1)) "$out/initrd.cpio" | head -c "$good_size" | cmp -s - "$good"; then ok "1 init data equals the fixture"; else ng "1 init data differs"; fi
+if slice "$out/initrd.cpio" $((110 + 5 + 1 + 1)) "$good_size" | cmp -s - "$good"; then ok "1 init data equals the fixture"; else ng "1 init data differs"; fi
 # 独立に組み立てた期待バイト列とアーカイブ全体を比較する。
 exp="$sb/expected.cpio"
 z8=00000000

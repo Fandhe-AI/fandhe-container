@@ -97,8 +97,8 @@ jobs:
       - name: CLI と supervisor のビルド
         timeout-minutes: 20
         run: cargo build --release -p fandhe-container-cli -p fandhe-container-supervisor
-      # 両側とも runner の同じ sleep と共有ライブラリだけの rootfs を使う。
-      # 特権ランチャーは BIN_DIR に置かない（隣にあると rootful の経路に入る）
+      # 両側とも静的リンクの sleep 1 個だけの同じ rootfs を使う（runner の sleep は uutils の multicall で、
+      # コンテナ内では起動を拒む）。特権ランチャーは BIN_DIR に置かない（隣にあると rootful の経路に入る）
       - name: bundle と Docker image の用意
         timeout-minutes: 5
         run: |
@@ -107,11 +107,11 @@ jobs:
           cp target/release/fandhe-container target/release/fandhe-container-supervisor "${BIN_DIR}/"
           rootfs="${BUNDLE}/rootfs"
           mkdir -p "${rootfs}"/{proc,dev,tmp,usr/bin}
-          cp -L /usr/bin/sleep "${rootfs}/usr/bin/sleep"
-          for lib in $(ldd /usr/bin/sleep | grep -o '/[^ ]*'); do
-            mkdir -p "${rootfs}$(dirname "${lib}")"
-            cp -L "${lib}" "${rootfs}${lib}"
-          done
+          # 引数が秒数ならその秒数、infinity なら止められるまで眠る（Docker 側は `sleep <秒>` で起動する）
+          printf '%s\n' '#include <stdlib.h>' '#include <string.h>' '#include <unistd.h>' \
+            'int main(int c, char **v) {' \
+            '  if (c > 1 && strcmp(v[1], "infinity") != 0) return sleep((unsigned)atoi(v[1])) != 0;' \
+            '  for (;;) pause();' '}' | cc -static -O2 -x c -o "${rootfs}/usr/bin/sleep" -
           jq -n '{
             ociVersion: "1.2.0", root: {path: "rootfs", readonly: false},
             process: {user: {uid: 0, gid: 0}, args: ["/usr/bin/sleep", "infinity"], env: ["PATH=/usr/bin"], cwd: "/"},
@@ -124,13 +124,13 @@ jobs:
           set -euo pipefail
           sudo make concurrent-memory BIN_DIR="${BIN_DIR}" BUNDLE="${BUNDLE}" TARGET=own RUN_AS="$(id -un)" \
             CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}" | tee "${OUT_DIR}/own.json" >/dev/null
-      # 失敗時はスクリプトが状態を残す。supervisor とコンテナのログの先頭を出して原因を追えるようにする
+      # 失敗時はスクリプトが状態を残す。1 件目の状態・supervisor とコンテナのログの先頭を出す
       - name: fandhe の失敗時のログ
         if: failure()
         timeout-minutes: 2
         run: |
-          find /tmp/fandhe-concurrent-user.*/state -maxdepth 3 2>/dev/null | head -n 30
-          for f in $(find /tmp/fandhe-concurrent-user.*/state -type f -path '*fc-bench50-1-1[./]*' 2>/dev/null | head -n 5); do
+          for f in $(find /tmp/fandhe-concurrent-user.*/state -type f -path '*fc-bench50-1-1[./]*' \
+              2>/dev/null | head -n 5); do
             echo "== ${f}"
             head -c 4096 "${f}"
             echo

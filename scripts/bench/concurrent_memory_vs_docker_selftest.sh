@@ -2,9 +2,14 @@
 # concurrent_memory_vs_docker.sh と scripts/relax-apparmor-userns.sh の自己テスト（#5057・REPAIR-12）。
 # cc・docker・sysctl・集計はスタブで、prepare の生成物、measure の引数、report の値、緩和の成否、使い方の誤り（2）と失敗（1）を照合する。
 # 前提: Linux（timeout）・jq。呼び出し元は Makefile の `concurrent-memory-selftest`。fail-closed。
+# 終了コード: 0 全件一致 / 1 不一致・前提の欠如 / 2 使い方の誤り
 set -euo pipefail
-target="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/concurrent_memory_vs_docker.sh"
+# shellcheck source=../lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib.sh"
+target="${ROOT_DIR}/scripts/bench/concurrent_memory_vs_docker.sh"
 [ "$#" -eq 0 ] || { echo "usage: concurrent_memory_vs_docker_selftest.sh (no arguments)" >&2; exit 2; }
+require_cmd jq
+require_cmd timeout
 
 failures=0
 tmp="$(mktemp -d)"

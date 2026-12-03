@@ -10,7 +10,8 @@
 #     fandhe のコンテナは <login> の権限で起動する。各 20 分で打ち切る
 #   concurrent_memory_vs_docker.sh report <work-dir>
 #     out/own.json と out/docker.json を out/report.json にまとめ、表を out/summary.md と標準出力へ出す。合否は出さない
-# 終了コード: 0 成功 / 1 失敗 / 2 使い方の誤り / 3 前提の欠如
+# 相対パスはリポジトリルートから読む。
+# 終了コード: 0 成功 / 1 失敗 / 2 使い方の誤り / 3 前提の欠如 / 4 計測の後始末の失敗
 # 自己テスト: scripts/bench/concurrent_memory_vs_docker_selftest.sh
 set -euo pipefail
 # shellcheck source=../lib.sh

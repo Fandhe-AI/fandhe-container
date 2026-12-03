@@ -258,8 +258,7 @@ supervisor-pss-selftest: ## 監視プロセス常駐メモリ計測スクリプ�
 	@scripts/bench/supervisor_pss_selftest.sh
 
 concurrent-memory-selftest: ## 50 コンテナ同時起動メモリ計測スクリプトの自己テスト（CORE-9・REPAIR-12。スタブ・疑似 /proc）
-	@scripts/bench/concurrent_50_memory_selftest.sh
-	@scripts/bench/concurrent_memory_vs_docker_selftest.sh
+	@scripts/targets/concurrent-memory-selftest.sh
 
 supervisor-independence-selftest: ## 監視プロセス独立性実証スクリプトの自己テスト（SUP-5・REPAIR-12。スタブのみ）
 	@scripts/verify-supervisor-independence-selftest.sh

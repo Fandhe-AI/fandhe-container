@@ -422,10 +422,14 @@ pub trait MonitorObserver {
     fn observe(&self, event: &MonitorEvent);
 }
 
+/// `wait` の成功行をまとめて出すまでの時間。監視の周回ごとにログの専用スレッドを起こさない（SUP-1）。
+const WAIT_LOG_DELAY: Duration = Duration::from_secs(1);
+
 /// 1 行 1 JSON の構造化ログを stderr へ出す既定の観測器（値は固定語彙・数値のみ）。
 ///
 /// [`crate::stderr_sink`] の専用スレッドへ渡すだけで待たない。stderr の読み手が止まっても監視・回収・restart を
 /// 止めず、キューが満杯なら行を捨てる（REPAIR-5）。
+/// `wait` の成功行だけは約 1 秒ぶんまとめて渡す（行は減らさず、順序も変えない）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StderrLogObserver;
 
@@ -448,7 +452,12 @@ impl MonitorObserver for StderrLogObserver {
             event.elapsed.as_micros()
         );
         // 満杯・書き込み失敗でも監視は止めない（ログの欠落は許す）。
-        let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+        let sink = crate::stderr_sink::stderr();
+        if event.operation == MonitorOperation::Wait && event.error_code.is_none() {
+            sink.emit_deferred(line.into_bytes(), WAIT_LOG_DELAY);
+        } else {
+            let _ = sink.emit(line.into_bytes());
+        }
     }
 }
 

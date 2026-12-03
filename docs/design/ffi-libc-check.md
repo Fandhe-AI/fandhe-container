@@ -90,9 +90,9 @@ supervisor・cli の aarch64 musl の照合（#4825。gnu 限定だった項目�
 | ---- | ---- | ------------ |
 | supervisor `sys/linux.rs` の `control_ffi` の `libc_abi` | 構造体 2 種（`Msghdr`・`Cmsghdr`） | `Cmsghdr` の境界の完全一致（core の `CmsgHdr` と同じ理由で、自前が musl 以上であることを比べる） |
 | cli `sys.rs` の `layout_libc_abi` | 定数 7 件（`FORWARDED_SIGNALS` の 3・`SA_*` 3・`SIGCHLD`）、構造体 1 種（`SigAction`） | なし |
-| cli `sys.rs` の `imp` の `libc_abi` と `tests` の `libc_abi_fixtures` | なし | 全部（`sigaction`・`prctl` などの宣言が musl ではコンパイルされず、製品は `Unsupported` を返す `imp` を使う） |
+| cli `sys.rs` の `imp` の `libc_abi` と `tests` の `libc_abi_fixtures` | 全部（gnu と同じ。#5071） | なし |
 
-cli の `layout` も musl の製品には無く、照合のために試験のときだけコンパイルする。
+cli の aarch64 musl の製品は、gnu と同じ `layout` と `imp` を使う（#5071）。x86_64 musl は `Unsupported` を返す `imp` のまま。
 
 net の aarch64 musl の照合（#4827。gnu 限定だった項目の分）:
 

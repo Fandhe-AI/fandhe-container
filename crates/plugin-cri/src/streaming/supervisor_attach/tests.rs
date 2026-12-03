@@ -1380,12 +1380,15 @@ fn cri6_repair5_4287_pty_holder_waiting_on_full_master_is_cancellable() {
     let arbiter = table
         .acquire(arbiter_key(&master).expect("key"))
         .expect("acquire");
+    // カーネルは溜めた入力を後から ldisc へ流すので、満杯でも空きが戻りうる。
+    // pty の容量（約 70 KiB）より大きいデータを渡し、取り消すまで書き終わらないようにする。
+    let data = b"x\n".repeat(1 << 19);
     let cancel = AtomicBool::new(false);
     std::thread::scope(|sc| {
         let holder = sc.spawn(|| {
             write_all_retry(
                 &mut master,
-                b"a",
+                &data,
                 1,
                 &cancel,
                 &arbiter,

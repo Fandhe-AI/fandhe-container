@@ -221,12 +221,14 @@ impl LaunchedProcess for AttachIoProcess {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant};
 
     use fandhe_container_core::exec::{WindowSize, open_host_pty_for_test};
 
     use super::*;
+    use crate::deadline_read::read_capped_until;
 
     /// 入出力の取り出しだけを答える偽のプロセス。
     struct Fake {
@@ -292,6 +294,24 @@ mod tests {
         assert_eq!(data.read(&mut [0u8; 4]).expect("data"), 3);
     }
 
+    /// 期限つきで読むために、`poll` する fd（master の複製）を添えた読み手（REPAIR-5）。
+    struct PolledPty {
+        fd: OwnedFd,
+        reader: PtyOutputReader<std::fs::File>,
+    }
+
+    impl Read for PolledPty {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reader.read(buf)
+        }
+    }
+
+    impl AsFd for PolledPty {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.fd.as_fd()
+        }
+    }
+
     /// SUP-7・CRI-6・#4074: 実 pty の master を読むと、master への書き込みのエコーが読め、slave を閉じると EOF になる。
     #[test]
     fn sup7_4074_pty_reader_reads_echo_then_eof_after_slave_close() {
@@ -299,12 +319,18 @@ mod tests {
         let mut file = std::fs::File::from(master.into_owned_fd());
         // line discipline のエコー（ECHO は既定で有効）で、master への書き込みが master から読める。
         file.write_all(b"hi\n").expect("write");
-        let mut reader = PtyOutputReader::new(file);
-        let mut buf = [0u8; 16];
-        let n = reader.read(&mut buf).expect("echo");
-        assert_eq!(buf.get(..n), Some(&b"hi\r\n"[..]));
+        let mut reader = PolledPty {
+            fd: file.try_clone().expect("dup").into(),
+            reader: PtyOutputReader::new(file),
+        };
+        // エコーは分割して届きうるので、4 バイトそろうまで読む。
+        let until = Instant::now() + Duration::from_secs(10);
+        let echo = read_capped_until(&mut reader, 4, until, false).expect("echo");
+        assert_eq!(echo, b"hi\r\n");
         drop(slave);
-        assert_eq!(reader.read(&mut buf).expect("eof after slave close"), 0);
+        let until = Instant::now() + Duration::from_secs(10);
+        let rest = read_capped_until(&mut reader, 16, until, false).expect("eof after slave close");
+        assert_eq!(rest, b"");
     }
 
     fn pipe_stdin() -> (std::io::PipeReader, ContainerStdin) {

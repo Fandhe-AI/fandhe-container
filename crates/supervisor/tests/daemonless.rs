@@ -108,10 +108,11 @@ mod linux {
             let f = match fs::File::open(ent.path().join("environ")) {
                 Ok(f) => f,
                 Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                    ) =>
+                    if e.raw_os_error() == Some(3) // ESRCH
+                        || matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        ) =>
                 {
                     continue;
                 }

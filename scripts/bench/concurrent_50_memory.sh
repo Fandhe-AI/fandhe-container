@@ -1001,7 +1001,7 @@ ln_spawn() { # <id> <logfile>
 # すると、読めなかったスレッドの子孫が集計から抜けて過少計上になるため（CORE-9・SUP-1）。プロセス p 自体が
 # 消えた場合は 0（消滅は呼び出し側がメモリ値の読み取り時に検出して走査をやり直す）。
 ln_children() {
-  local p="$1" f d line got=0 ppid opened
+  local p="$1" f d line got=0 ppid
   children=()
   for f in "$proc/$p/task/"*/children; do
     # glob が一致しない（children 非対応のカーネル）場合はパターン文字列のまま来るので除く。
@@ -1022,24 +1022,20 @@ ln_children() {
   for d in "$proc"/[0-9]*/status; do
     [ -e "$d" ] || continue
     ppid=""
-    opened=0
-    {
-      opened=1
-      while IFS= read -r line; do
-        case "$line" in
-          PPid:*)
-            ppid="${line#PPid:}"
-            ppid="${ppid//[[:space:]]/}"
-            break
-            ;;
-        esac
-      done
-    } 2>/dev/null <"$d" || true
-    if [ "$opened" -eq 0 ]; then
+    if ! read_proc "$d"; then
       # 走査中に終了したプロセスは対象外。存在するのに読めない status は親を判定できないので失敗。
       [ -e "$d" ] || continue
       return 1
     fi
+    while IFS= read -r line; do
+      case "$line" in
+        PPid:*)
+          ppid="${line#PPid:}"
+          ppid="${ppid//[[:space:]]/}"
+          break
+          ;;
+      esac
+    done <<<"$PROC_TEXT"
     if [ "$ppid" = "$p" ]; then
       d="${d%/status}"
       children+=("${d##*/}")

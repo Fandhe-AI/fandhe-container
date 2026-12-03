@@ -927,3 +927,28 @@ fn accept_loop(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SUP-1・REPAIR-5・#5088: 接続の参照を持って待っている間に購読のハンドルを破棄すると、期限を待たずに起きる。
+    #[test]
+    fn sup1_repair5_5088_dropping_watched_connection_wakes_waiter() {
+        // 購読者の側は開いたままにする（起こすのがハンドルの破棄だけになる）。
+        let (held, _subscriber) = UnixStream::pair().unwrap();
+        let handle = WatchedConnection(Arc::new(held));
+        let connection = handle.connection().unwrap();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            // 破棄の前は何も起きていない。
+            let idle = poll_revents([connection.as_fd()], POLL_IN, Duration::ZERO).unwrap();
+            ready.send(idle).unwrap();
+            poll_revents([connection.as_fd()], POLL_IN, Duration::from_secs(30)).unwrap()
+        });
+        assert_eq!(waiting.recv().unwrap(), [0]);
+        drop(handle);
+        let [revents] = waiter.join().unwrap();
+        assert_eq!(revents & POLL_IN, POLL_IN);
+    }
+}

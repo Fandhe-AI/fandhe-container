@@ -1877,6 +1877,58 @@ mod tests {
         assert_eq!(closed.load(Ordering::SeqCst), 2);
     }
 
+    /// SUP-1・REPAIR-5・#5088: 購読が無ければ、待つ接続も期限も無い（定期的に起きない）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sup1_repair5_5088_no_watchers_wait_without_deadline() {
+        let (connections, timeout) = SignalSlot::new().exit_watch_events();
+        assert_eq!(connections.len(), 0);
+        assert_eq!(timeout, Duration::MAX);
+    }
+
+    /// SUP-1・REPAIR-5・#5088: 購読が複数なら、全部の接続と、最も早い期限までの残りを返す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sup1_repair5_5088_watchers_wait_until_earliest_deadline() {
+        struct Connected(Arc<UnixStream>);
+        impl ExitWatchHandle for Connected {
+            fn is_dead(&mut self) -> bool {
+                false
+            }
+            fn connection(&self) -> Option<Arc<UnixStream>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        let slot = SignalSlot::new();
+        let (fake, _, _) = Fake::new(100);
+        let _cp = ControlledProcess::new(Box::new(fake), slot.clone());
+        let started = Instant::now();
+        // 最短は先頭でも末尾でもない。
+        let held = [300, 100, 200].map(|secs| {
+            let connection = Arc::new(UnixStream::pair().unwrap().0);
+            let handle = Box::new(Connected(Arc::clone(&connection)));
+            let hold = Duration::from_secs(secs);
+            assert_eq!(slot.watch_exit(pid(100), handle, hold), ControlReason::Ok);
+            connection
+        });
+
+        let (connections, timeout) = slot.exit_watch_events();
+        assert_eq!(connections.len(), held.len());
+        assert!(
+            connections
+                .iter()
+                .zip(&held)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        let earliest = Duration::from_secs(100) + EXIT_WATCH_PRUNE_GRACE;
+        assert!(timeout <= earliest, "{timeout:?}");
+        assert!(
+            timeout >= earliest.saturating_sub(started.elapsed()),
+            "{timeout:?}"
+        );
+    }
+
     // ---- 世代ごとの入出力（SUP-7・SUP-3・CRI-6・#4074）----
 
     /// stdin の書き込み端と終了の観測を操作できる世代の偽。

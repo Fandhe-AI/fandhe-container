@@ -29,13 +29,7 @@ jobs:
       # ci.yml の実機前提テストと同じ緩和（sudo の用途はこれと fio の導入だけ）
       - name: AppArmor の非特権 user namespace 制限を緩和（CORE-1・SEC-5）
         timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          key_file="/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
-          if [ -e "${key_file}" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-            [ "$(cat "${key_file}")" = 0 ] || { echo "::error::apparmor_restrict_unprivileged_userns != 0"; exit 1; }
-          fi
+        run: sudo scripts/relax-apparmor-userns.sh
       - name: fio の導入
         timeout-minutes: 5
         run: |
@@ -69,7 +63,6 @@ jobs:
     env:
       IMAGE: fandhe-mem-bench:local
       WORK_DIR: ${{ github.workspace }}/target/mem-bench
-      CONCURRENT_MEMORY_TIMEOUT: "1200"
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -77,49 +70,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: stable
-      # sudo の用途はこの緩和と、PSS を読む計測（own は起動を runner へ降格する）だけ
+      # sudo の用途はこの緩和と、PSS を読む計測（fandhe の起動は runner へ降格する）だけ
       - name: AppArmor の非特権 user namespace 制限を緩和（CORE-1・SEC-5）
         timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          key_file="/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
-          if [ -e "${key_file}" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-            [ "$(cat "${key_file}")" = 0 ] || { echo "::error::apparmor_restrict_unprivileged_userns != 0"; exit 1; }
-          fi
+        run: sudo scripts/relax-apparmor-userns.sh
       - name: CLI と supervisor のビルド
         timeout-minutes: 20
         run: cargo build --release -p fandhe-container-cli -p fandhe-container-supervisor
       - name: bundle と Docker image の用意
         timeout-minutes: 5
         run: scripts/bench/concurrent_memory_vs_docker.sh prepare target/release "${WORK_DIR}" "${IMAGE}"
-      # shell: bash は pipefail のため
-      - name: fandhe の集約メモリ（50 コンテナ）
-        timeout-minutes: 25
-        shell: bash
-        run: >-
-          sudo make concurrent-memory BIN_DIR="${WORK_DIR}/bin" BUNDLE="${WORK_DIR}/bundle" TARGET=own
-          RUN_AS="$(id -un)" CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}"
-          | tee "${WORK_DIR}/out/own.json"
-      - name: Docker の集約メモリ（50 コンテナ）
-        timeout-minutes: 25
-        shell: bash
-        run: >-
-          sudo make concurrent-memory-docker DOCKER="$(command -v docker)" IMAGE="${IMAGE}"
-          CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}"
-          | tee "${WORK_DIR}/out/docker.json"
-      # stdout には実行したコマンド行も出るため、レポートは OUTPUT で受ける
-      - name: レポートの統合
-        timeout-minutes: 2
-        run: >-
-          make concurrent-memory-report OWN_RESULT="${WORK_DIR}/out/own.json"
-          DOCKER_RESULT="${WORK_DIR}/out/docker.json" OUTPUT="${WORK_DIR}/out/report.json"
+      - name: fandhe と Docker の集約メモリ（50 コンテナ）
+        timeout-minutes: 50
+        run: sudo scripts/bench/concurrent_memory_vs_docker.sh measure "${WORK_DIR}" "${IMAGE}" "$(id -un)"
       - name: Docker 比（CI の仮想機での参考値）
         timeout-minutes: 2
-        shell: bash
-        run: >-
-          scripts/bench/concurrent_memory_vs_docker.sh summary "${WORK_DIR}/out/report.json"
-          | tee -a "${WORK_DIR}/out/summary.md" "$GITHUB_STEP_SUMMARY"
+        run: scripts/bench/concurrent_memory_vs_docker.sh report "${WORK_DIR}" >> "$GITHUB_STEP_SUMMARY"
       - name: 結果の保存
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

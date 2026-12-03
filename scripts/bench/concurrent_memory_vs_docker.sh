@@ -5,8 +5,11 @@
 #   concurrent_memory_vs_docker.sh prepare <cli-dir> <work-dir> <image>
 #     <work-dir>（存在しない絶対パス）に bin・bundle・out を作り、同じ rootfs を <image> として docker import する。
 #     作ったものは消さない（使い捨ての runner が前提）
-#   concurrent_memory_vs_docker.sh summary <report.json>
-#     concurrent-memory-report の結果を Markdown で標準出力へ出す。合否は出さない
+#   concurrent_memory_vs_docker.sh measure <work-dir> <image> <login>
+#     fandhe、Docker の順に測り、out/own.json と out/docker.json に書く。PSS を読むため root で実行する。
+#     fandhe のコンテナは <login> の権限で起動する。各 20 分で打ち切る
+#   concurrent_memory_vs_docker.sh report <work-dir>
+#     out/own.json と out/docker.json を out/report.json にまとめ、表を out/summary.md と標準出力へ出す。合否は出さない
 # 終了コード: 0 成功 / 1 失敗 / 2 使い方の誤り / 3 前提の欠如
 # 自己テスト: scripts/bench/concurrent_memory_vs_docker_selftest.sh
 set -euo pipefail
@@ -53,9 +56,24 @@ C
     die import_failed "docker import failed" 1
 }
 
-summary() {
-  [ -f "$1" ] || die usage "<report.json> not found" 2
+measure() {
+  local work="$1" image="$2" login="$3"
+  [ -d "${work}/out" ] || die usage "run prepare first: ${work}/out not found" 2
+  need docker timeout
+  export CONCURRENT_MEMORY_TIMEOUT=1200
+  BIN_DIR="${work}/bin" BUNDLE="${work}/bundle" TARGET=own RUN_AS="${login}" \
+    "${ROOT_DIR}/scripts/targets/concurrent-memory.sh" >"${work}/out/own.json"
+  DOCKER="$(command -v docker)" IMAGE="${image}" \
+    "${ROOT_DIR}/scripts/targets/concurrent-memory-docker.sh" >"${work}/out/docker.json"
+}
+
+report() {
+  local out="$1/out"
+  [ -f "${out}/own.json" ] && [ -f "${out}/docker.json" ] || die usage "own.json and docker.json are required in ${out}" 2
   need jq
+  # 標準出力には実行したコマンド行が出るため、表に混ぜない
+  OWN_RESULT="${out}/own.json" DOCKER_RESULT="${out}/docker.json" OUTPUT="${out}/report.json" \
+    "${ROOT_DIR}/scripts/targets/concurrent-memory-report.sh" >&2
   jq -er 'def median: sort | .[length / 2 | floor];
     def r3: . * 1000 | round / 1000;
     .comparison as $c | .results.docker.trial_results as $t | ([$t[].daemon_pss_kb] | median) as $d |
@@ -74,11 +92,13 @@ summary() {
       "Docker is dockerd, containerd, each shim and its container.",
     "",
     "Target (SUP-1): fandhe at or below 80% of Docker. Shown for reference only; the decision is #219."
-  ' "$1" || die invalid_report "cannot render the report" 1
+  ' "${out}/report.json" >"${out}/summary.md" || die invalid_report "cannot render the report" 1
+  cat "${out}/summary.md"
 }
 
 case "${1:-}:$#" in
   prepare:4) prepare "$2" "$3" "$4" ;;
-  summary:2) summary "$2" ;;
-  *) die usage "prepare <cli-dir> <work-dir> <image> | summary <report.json>" 2 ;;
+  measure:4) measure "$2" "$3" "$4" ;;
+  report:2) report "$2" ;;
+  *) die usage "prepare <cli-dir> <work-dir> <image> | measure <work-dir> <image> <login> | report <work-dir>" 2 ;;
 esac

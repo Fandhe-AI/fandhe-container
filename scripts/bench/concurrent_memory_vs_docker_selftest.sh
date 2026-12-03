@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# scripts/bench/concurrent_memory_vs_docker.sh の自己テスト（#5057・REPAIR-12）。
-# cc・docker はスタブで、prepare の生成物・import した中身、summary の値、使い方の誤り（2）と失敗（1）を照合する。
+# concurrent_memory_vs_docker.sh と scripts/relax-apparmor-userns.sh の自己テスト（#5057・REPAIR-12）。
+# cc・docker・sysctl・集計はスタブで、prepare の生成物、measure の引数、report の値、緩和の成否、使い方の誤り（2）と失敗（1）を照合する。
 # 前提: Linux（timeout）・jq。呼び出し元は Makefile の `concurrent-memory-selftest`。fail-closed。
 set -euo pipefail
 target="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/concurrent_memory_vs_docker.sh"
@@ -43,18 +43,48 @@ check "bad image" 2 "$(rc "${target}" prepare "${tmp}/cli" "${tmp}/w2" -x)"
 check "missing cli" 2 "$(rc "${target}" prepare "${tmp}/none" "${tmp}/w2" img:local)"
 check "import failure" 1 "$(STUB_DOCKER_RC=1 rc "${target}" prepare "${tmp}/cli" "${tmp}/w3" img:local)"
 
-cat >"${tmp}/report.json" <<'J'
+cat >"${tmp}/fixture.json" <<'J'
 {"comparison": {"count": 50, "own_pss_median_kb": 60, "docker_pss_median_kb": 300, "pss_ratio_own_to_docker": 0.2},
  "results": {"own": {"trials": 3}, "docker": {"trial_results": [
    {"daemon_pss_kb": 110, "containers_pss_kb": 190}, {"daemon_pss_kb": 90, "containers_pss_kb": 210},
    {"daemon_pss_kb": 100, "containers_pss_kb": 200}]}}}
 J
-check "summary exit" 0 "$(rc "${target}" summary "${tmp}/report.json")"
-check "summary row" "| 60 | 300 | 100 | 0.2 | 0.3 |" "$(grep '^| [0-9]' "${tmp}/out")"
-echo '{}' >"${tmp}/bad.json"
-check "invalid report" 1 "$(rc "${target}" summary "${tmp}/bad.json")"
-check "missing report" 2 "$(rc "${target}" summary "${tmp}/none.json")"
+# 計測・集計のスタブ: 計測は引数を出す（STUB_RC で失敗）。集計は最後の引数（--output の値）へ fixture を写す
+cat >"${tmp}/aggregate.sh" <<'S'
+[ "$2" = report ] || { echo "$*"; exit "${STUB_RC:-0}"; }
+cp "${STUB_DIR}/fixture.json" "${!#}"
+S
+export CONCURRENT_MEMORY_SCRIPT="${tmp}/aggregate.sh"
+check "report without results" 2 "$(rc "${target}" report "${tmp}/w")"
+check "measure without prepare" 2 "$(rc "${target}" measure "${tmp}/none" img user)"
+check "measure failure keeps the exit code" 4 "$(STUB_RC=4 rc "${target}" measure "${tmp}/w" img user)"
+check "docker is not measured after a failure" absent "$([ -e "${tmp}/w/out/docker.json" ] && echo present || echo absent)"
+check "measure" 0 "$(rc "${target}" measure "${tmp}/w" img user)"
+check "own args" "--bin-dir ${tmp}/w/bin --bundle ${tmp}/w/bundle --target own --run-as user" "$(cat "${tmp}/w/out/own.json")"
+check "docker args" "--mode docker --docker ${tmp}/stub/docker --target docker --image img" "$(cat "${tmp}/w/out/docker.json")"
+check "report exit" 0 "$(rc "${target}" report "${tmp}/w")"
+check "report row" "| 60 | 300 | 100 | 0.2 | 0.3 |" "$(grep '^| [0-9]' "${tmp}/out")"
+check "report starts with the heading" "##" "$(head -c 2 "${tmp}/out")"
+check "summary.md equals stdout" "$(cat "${tmp}/out")" "$(cat "${tmp}/w/out/summary.md")"
+echo '{}' >"${tmp}/fixture.json"
+check "invalid report" 1 "$(rc "${target}" report "${tmp}/w")"
 check "no arguments" 2 "$(rc "${target}")"
+
+relax="${target%/bench/*}/relax-apparmor-userns.sh"
+export KEY_FILE="${tmp}/key"
+cat >"${tmp}/stub/sysctl" <<'S'
+#!/usr/bin/env bash
+echo "$*" >"${STUB_DIR}/sysctl.args"
+echo "${STUB_SYSCTL_VALUE:-0}" >"${KEY_FILE}"
+S
+chmod +x "${tmp}/stub/sysctl"
+check "relax without the key" 0 "$(rc "${relax}")"
+check "relax without the key does not call sysctl" absent "$([ -e "${tmp}/sysctl.args" ] && echo called || echo absent)"
+echo 1 >"${KEY_FILE}"
+check "relax" 0 "$(rc "${relax}")"
+check "relax args" "-w kernel.apparmor_restrict_unprivileged_userns=0" "$(cat "${tmp}/sysctl.args")"
+check "relax not applied" 1 "$(STUB_SYSCTL_VALUE=1 rc "${relax}")"
+check "relax with an argument" 2 "$(rc "${relax}" x)"
 
 [ "${failures}" -eq 0 ] || { echo "${failures} check(s) failed" >&2; exit 1; }
 echo "all passed"

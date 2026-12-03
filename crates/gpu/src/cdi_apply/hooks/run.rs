@@ -659,11 +659,7 @@ fn open_trusted_executable(path: &str) -> Result<File, CdiApplyError> {
     // まず O_PATH で実体を固定する。O_PATH は中身を開かないので、デバイスならドライバの open は走らず、
     // FIFO でも塞がらない（REPAIR-5）。最終要素の symlink は辿る（update-alternatives 等）が、種別は固定した
     // fd の fstat で通常ファイルだけに絞り、下で正規化先との同一性も確かめる（SEC-1・GPU-2）。
-    let pinned = OpenOptions::new()
-        .read(true)
-        .custom_flags(sys::consts::O_PATH)
-        .open(p)
-        .map_err(|err| map_io(&err))?;
+    let pinned = sys::open_path(p).map_err(|err| map_io(&err))?;
     let pm = pinned.metadata().map_err(|err| map_io(&err))?;
     if !pm.is_file() {
         return Err(denied());

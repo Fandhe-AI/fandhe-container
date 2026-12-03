@@ -11,8 +11,8 @@
 //!   `Some` を返す。それ以外は `None` で、呼び出し側は open を行わず拒否する（fail-closed）。
 //! - 返す値は `std::fs::OpenOptions::custom_flags` へ渡す前提で、`O_CLOEXEC` は std が常に付けるため
 //!   含めない。
-//! - 本モジュールは定数を返すだけで syscall を呼ばず、`unsafe` を含まない。fd 相対の open 処理自体は
-//!   呼び出し側が持つ。
+//! - 本モジュールは `unsafe` を含まない。fd 相対の open 処理は呼び出し側が持つ。例外は `O_PATH` の固定で、
+//!   std が musl で `custom_flags` の `O_PATH` を落とすため、値を渡さず `open_path_nofollow_at` が開く。
 
 /// 検証済みの open フラグの組（アーキテクチャ別の値を `sys` から取り込み済み）。
 ///
@@ -26,8 +26,6 @@ pub struct NofollowOpenFlags {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     directory_nofollow_nonblock: i32,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    path_nofollow: i32,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     file_nofollow_nonblock: i32,
 }
 
@@ -38,7 +36,6 @@ impl NofollowOpenFlags {
         Some(Self {
             nonblock: crate::sys::nonblock_open_flag()?,
             directory_nofollow_nonblock: crate::sys::directory_nofollow_nonblock_open_flags()?,
-            path_nofollow: crate::sys::path_nofollow_open_flags()?,
             file_nofollow_nonblock: crate::sys::nofollow_nonblock_open_flags()?,
         })
     }
@@ -59,9 +56,24 @@ impl NofollowOpenFlags {
         self.directory_nofollow_nonblock
     }
 
-    /// `O_PATH | O_NOFOLLOW`。最終要素を副作用なく固定する。
-    pub fn path_nofollow(self) -> i32 {
-        self.path_nofollow
+    /// `dir` 直下の 1 要素 `name` を `O_PATH | O_NOFOLLOW` で副作用なく固定する（SEC-1・REPAIR-5）。
+    ///
+    /// FIFO・デバイスも開かずに fd を返すため、種別は呼び出し側が `metadata` で確かめる。
+    /// `name` が 1 要素でなければ `EINVAL`、不在なら `NotFound`。
+    #[cfg(target_os = "linux")]
+    pub fn open_path_nofollow_at(
+        self,
+        dir: std::os::fd::BorrowedFd<'_>,
+        name: &std::ffi::OsStr,
+    ) -> std::io::Result<std::fs::File> {
+        use crate::sys::SysError;
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        match crate::sys::open_path_nofollow_at(dir, &name) {
+            Ok(fd) => Ok(fd.into()),
+            Err(SysError::Os(errno)) => Err(std::io::Error::from_raw_os_error(errno)),
+            Err(_) => Err(std::io::ErrorKind::Unsupported.into()),
+        }
     }
 
     /// `O_NONBLOCK | O_NOFOLLOW`。未存在のファイルを排他作成する。
@@ -98,7 +110,6 @@ mod tests {
         let f = NofollowOpenFlags::current().expect("supported");
         assert_eq!(f.nonblock(), 0o4_000);
         assert_eq!(f.directory_nofollow_nonblock(), 0o604_000);
-        assert_eq!(f.path_nofollow(), 0o10_400_000);
         assert_eq!(f.file_nofollow_nonblock(), 0o404_000);
     }
 
@@ -113,8 +124,39 @@ mod tests {
         let f = NofollowOpenFlags::current().expect("supported");
         assert_eq!(f.nonblock(), 0o4_000);
         assert_eq!(f.directory_nofollow_nonblock(), 0o144_000);
-        assert_eq!(f.path_nofollow(), 0o10_100_000);
         assert_eq!(f.file_nofollow_nonblock(), 0o104_000);
+    }
+
+    /// SEC-1・REPAIR-5: 対象を開かずに固定する。普通に開くと `ENXIO` になる socket で確かめる。
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_pointer_width = "64"
+    ))]
+    #[test]
+    fn sec1_open_path_nofollow_at_pins_without_opening() {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::FileTypeExt as _;
+        let f = NofollowOpenFlags::current().expect("supported");
+        let d = std::env::temp_dir().join(format!("fc-open-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("create dir");
+        let _socket = std::os::unix::net::UnixListener::bind(d.join("s")).expect("bind");
+        std::os::unix::fs::symlink("s", d.join("l")).expect("symlink");
+        let dir = std::fs::File::open(&d).expect("open dir");
+        let kind = |name: &str| {
+            f.open_path_nofollow_at(dir.as_fd(), name.as_ref())
+                .and_then(|file| file.metadata())
+                .map(|m| m.file_type())
+        };
+        assert!(kind("s").expect("socket").is_socket());
+        assert!(kind("l").expect("symlink").is_symlink());
+        assert_eq!(
+            kind("none").expect_err("missing").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(kind("a/b").expect_err("path").raw_os_error(), Some(22));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// SEC-1: 非 Linux ではフラグを提供しない（fail-closed）。

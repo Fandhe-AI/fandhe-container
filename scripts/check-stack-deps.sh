@@ -51,7 +51,7 @@ names="$(printf '%s' "${meta}" | jq -r '.packages[].name' | sort -u)" || {
   exit 1
 }
 for required in fandhe-container-cli fandhe-container-stack fandhe-container-plugin; do
-  if ! printf '%s\n' "${names}" | grep -Fxq "${required}"; then
+  if ! grep -Fxq "${required}" <<<"${names}"; then
     echo "NG: package ${required} is missing from the metadata" >&2
     exit 1
   fi

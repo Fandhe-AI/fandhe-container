@@ -118,7 +118,7 @@ else
     esac
   done
   for f in ${flags}; do
-    if ! printf '%s\n' "${refs}" | grep -qx "${f}"; then
+    if ! grep -qx "${f}" <<<"${refs}"; then
       fail "no step in the workflow references env.${f}"
     fi
   done
@@ -132,7 +132,7 @@ else
     fi
   done
   for p in ${parts}; do
-    if ! printf '%s\n' "${names}" | grep -qx -- "${p}"; then
+    if ! grep -qx -- "${p}" <<<"${names}"; then
       fail "workflow matrix lacks part '${p}'"
     fi
   done

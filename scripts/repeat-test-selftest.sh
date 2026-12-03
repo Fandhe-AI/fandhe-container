@@ -133,7 +133,7 @@ check() {
   rm -f "${work}/counter"
   local out rc=0
   out="$(env PATH="${work}/bin:${PATH}" STUB_MODE="${mode}" STUB_COUNTER="${work}/counter" "$@" "${target}" 2>&1)" || rc=$?
-  if [ "${rc}" -ne "${want_rc}" ] || ! printf '%s\n' "${out}" | grep -qF -- "${want_out}"; then
+  if [ "${rc}" -ne "${want_rc}" ] || ! grep -qF -- "${want_out}" <<<"${out}"; then
     echo "NG: ${name}: rc=${rc} (want ${want_rc}), want output containing '${want_out}'" >&2
     printf '%s\n' "${out}" >&2
     fails=$((fails + 1))
@@ -393,7 +393,7 @@ fi
 rc=0
 out="$(env -i PATH="${nosd_path}" STUB_MODE=scope-ok STUB_COUNTER="${work}/counter" STUB_BIN="${work}/bin/exec_x_bin" \
   PACKAGE=fandhe-container-x TEST_BIN=exec_x "${FL}" USER_SCOPE=1 "${nosd_bash}" "${target}" 2>&1)" || rc=$?
-if [ "${rc}" -ne 0 ] && ! printf '%s' "${out}" | grep -q '^skip:' && printf '%s' "${out}" | grep -q 'systemd-run'; then
+if [ "${rc}" -ne 0 ] && ! grep -q '^skip:' <<<"${out}" && grep -q 'systemd-run' <<<"${out}"; then
   echo "OK: scope-missing-systemd-run"
 else
   echo "NG: scope-missing-systemd-run rc=${rc}" >&2; printf '%s\n' "${out}" >&2; fails=$((fails + 1))

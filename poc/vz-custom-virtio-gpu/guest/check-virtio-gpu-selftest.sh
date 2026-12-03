@@ -33,7 +33,7 @@ expect_case() {
   fi
   while IFS= read -r line; do
     [ -n "$line" ] || continue
-    if ! printf '%s\n' "$out" | grep -qxF -- "$line"; then
+    if ! grep -qxF -- "$line" <<<"$out"; then
       echo "FAIL $name: missing line '$line'" >&2
       failures=$((failures + 1))
       return

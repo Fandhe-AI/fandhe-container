@@ -732,6 +732,8 @@ mod consts {
     pub const AT_EMPTY_PATH: i64 = 0x1000;
     // include/uapi/linux/fcntl.h の `AT_EXECVE_CHECK`（Linux 6.14+。全アーキテクチャ共通）。
     pub const AT_EXECVE_CHECK: i64 = 0x10000;
+    // arch/x86/entry/syscalls/syscall_64.tbl の `renameat2`。
+    pub const SYS_RENAMEAT2: ArchSysNo = ArchSysNo::new(316);
     // arch/x86/entry/syscalls/syscall_64.tbl の `memfd_create`。
     pub const SYS_MEMFD_CREATE: ArchSysNo = ArchSysNo::new(319);
     // include/uapi/linux/memfd.h の `MFD_CLOEXEC`・`MFD_ALLOW_SEALING`・`MFD_EXEC`（6.3+。全アーキテクチャ共通）。
@@ -942,7 +944,7 @@ mod consts {
     ///
     /// 値の読み出しは既存の `ArchSysNo::get` と試験専用の `SyscallNumber::raw` だけを使い、
     /// 型の保証（対応外 arch では番号を取り出せない）は変えない。名前は小文字化で `libc` の
-    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。29 件すべて照合）。
+    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。30 件すべて照合）。
     /// 対象外: 対応外 arch の `consts` と `seccomp_notify` の対応外側は `ArchSysNo::UNSUPPORTED` で
     /// 番号を持たず、照合する値が無い（#1619）。x32・ILP32 は `target_pointer_width = "64"` の cfg で
     /// 対応外（`libc` の x32 の番号は `__X32_SYSCALL_BIT` 付きで別物）。
@@ -972,6 +974,7 @@ mod consts {
             assert!(nr(super::SYS_PIDFD_SEND_SIGNAL) == libc::SYS_pidfd_send_signal);
             assert!(nr(super::SYS_PIDFD_OPEN) == libc::SYS_pidfd_open);
             assert!(nr(super::SYS_EXECVEAT) == libc::SYS_execveat);
+            assert!(nr(super::SYS_RENAMEAT2) == libc::SYS_renameat2);
             assert!(nr(super::SYS_MEMFD_CREATE) == libc::SYS_memfd_create);
             assert!(nr(super::SYS_LANDLOCK_CREATE_RULESET) == libc::SYS_landlock_create_ruleset);
             assert!(nr(super::SYS_LANDLOCK_ADD_RULE) == libc::SYS_landlock_add_rule);
@@ -1173,6 +1176,8 @@ mod consts {
     pub const AT_EMPTY_PATH: i64 = 0x1000;
     // include/uapi/linux/fcntl.h の `AT_EXECVE_CHECK`（Linux 6.14+。全アーキテクチャ共通）。
     pub const AT_EXECVE_CHECK: i64 = 0x10000;
+    // include/uapi/asm-generic/unistd.h の `__NR_renameat2`（x86_64 の 316 を流用しない）。
+    pub const SYS_RENAMEAT2: ArchSysNo = ArchSysNo::new(276);
     // include/uapi/asm-generic/unistd.h の `__NR_memfd_create`（aarch64 は asm-generic 表を使う）。
     pub const SYS_MEMFD_CREATE: ArchSysNo = ArchSysNo::new(279);
     // include/uapi/linux/memfd.h の `MFD_CLOEXEC`・`MFD_ALLOW_SEALING`・`MFD_EXEC`（6.3+。全アーキテクチャ共通）。
@@ -1379,7 +1384,7 @@ mod consts {
     ///
     /// 値の読み出しは既存の `ArchSysNo::get` と試験専用の `SyscallNumber::raw` だけを使い、
     /// 型の保証（対応外 arch では番号を取り出せない）は変えない。名前は小文字化で `libc` の
-    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。29 件すべて照合）。
+    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。30 件すべて照合）。
     /// 対象外: 対応外 arch の `consts` と `seccomp_notify` の対応外側は `ArchSysNo::UNSUPPORTED` で
     /// 番号を持たず、照合する値が無い（#1619）。x32・ILP32 は `target_pointer_width = "64"` の cfg で
     /// 対応外（`libc` の x32 の番号は `__X32_SYSCALL_BIT` 付きで別物）。
@@ -1409,6 +1414,7 @@ mod consts {
             assert!(nr(super::SYS_PIDFD_SEND_SIGNAL) == libc::SYS_pidfd_send_signal);
             assert!(nr(super::SYS_PIDFD_OPEN) == libc::SYS_pidfd_open);
             assert!(nr(super::SYS_EXECVEAT) == libc::SYS_execveat);
+            assert!(nr(super::SYS_RENAMEAT2) == libc::SYS_renameat2);
             assert!(nr(super::SYS_MEMFD_CREATE) == libc::SYS_memfd_create);
             assert!(nr(super::SYS_LANDLOCK_CREATE_RULESET) == libc::SYS_landlock_create_ruleset);
             assert!(nr(super::SYS_LANDLOCK_ADD_RULE) == libc::SYS_landlock_add_rule);
@@ -1549,6 +1555,7 @@ mod consts {
     pub const SYS_EXECVEAT: ArchSysNo = ArchSysNo::UNSUPPORTED;
     pub const AT_EMPTY_PATH: i64 = 0;
     pub const AT_EXECVE_CHECK: i64 = 0;
+    pub const SYS_RENAMEAT2: ArchSysNo = ArchSysNo::UNSUPPORTED;
     pub const SYS_MEMFD_CREATE: ArchSysNo = ArchSysNo::UNSUPPORTED;
     pub const MFD_CLOEXEC: u32 = 0;
     pub const MFD_ALLOW_SEALING: u32 = 0;
@@ -1912,15 +1919,6 @@ unsafe extern "C" {
     fn chmod(path: *const core::ffi::c_char, mode: u32) -> i32;
     // SAFETY（宣言そのものの妥当性）: `int unlinkat(int dirfd, const char *path, int flags)`。
     fn unlinkat(dirfd: i32, path: *const core::ffi::c_char, flags: i32) -> i32;
-    // SAFETY（宣言そのものの妥当性）: `int renameat2(int olddirfd, const char *oldpath, int newdirfd,
-    // const char *newpath, unsigned int flags)`（glibc 2.28 以降・musl 1.2.6 以降。出典: musl `WHATSNEW`）。
-    fn renameat2(
-        olddirfd: i32,
-        oldpath: *const core::ffi::c_char,
-        newdirfd: i32,
-        newpath: *const core::ffi::c_char,
-        flags: u32,
-    ) -> i32;
     // SAFETY（宣言そのものの妥当性）: `int fstatfs(int fd, struct statfs *buf)`。構造体は下の
     // [`StatFs`]（arch 別に個別定義）で、カーネルが書く 120 バイトを確保する。
     fn fstatfs(fd: i32, buf: *mut StatFs) -> i32;
@@ -4843,17 +4841,11 @@ pub(crate) fn open_path_nofollow_at(
 /// 上の 2 つの呼び出し側はどちらの原因でも同じく fail-closed に倒し、`EINVAL` では分岐しない（分岐するのは
 /// `ENOENT`・`EEXIST` だけ）。原因は errno のまま報告される。`SysError` は crate 全体で網羅 `match` されており、
 /// variant の追加は影響が広い。呼び出し側が原因ごとに扱いを変える必要が出た時点で追加する。
-/// #2165 で再確認した結果も同じで、見送った。`RENAME_NOREPLACE` は本関数内の固定値で外からフラグを渡す経路は無く、musl は
-/// リンク時の前提（下記）で、`EINVAL` の実行時の原因としては扱わない。再検討するのは、`EINVAL` で扱いを変える呼び出し側が
-/// 現れたとき、musl で本 crate をリンクする crate が加わったとき、フラグを外から渡す API を足すとき（SEC-1・OCI-4）。
+/// #2165 で再確認した結果も同じで、見送った。`RENAME_NOREPLACE` は本関数内の固定値で外からフラグを渡す経路は無い。
+/// 再検討するのは、`EINVAL` で扱いを変える呼び出し側が現れたとき、フラグを外から渡す API を足すとき（SEC-1・OCI-4）。
 ///
-/// # リンクの前提
-///
-/// `renameat2` は glibc 2.28 以降・musl 1.2.6 以降のシンボルで、それより古い libc ではリンク時にシンボル未解決
-/// エラーになる（実行時の未定義動作ではない）。`extern` 宣言の `// SAFETY` コメントと同じ前提。musl の版は
-/// musl の `WHATSNEW`（1.2.6 の新機能に「renameat2 interface」）と `src/linux/renameat2.c` を追加したコミット
-/// 05ce67fea99c（2024-05-23）で確認した。現状 musl ターゲットで本 crate をリンクする crate は無く、ビルドで検査
-/// された前提ではない。
+/// libc の `renameat2` ではなく `syscall(2)` で発行する。Rust 同梱の musl の `libc.a` にラッパーが無く、
+/// `aarch64-unknown-linux-musl` でリンクできないため（#4773・MAC-4）。
 pub(crate) fn rename_noreplace_at(
     old_dir: BorrowedFd<'_>,
     old: &CStr,
@@ -4867,17 +4859,20 @@ pub(crate) fn rename_noreplace_at(
     ensure_single_component(new)?;
     // include/uapi/linux/fs.h の `RENAME_NOREPLACE`（全アーキテクチャ共通）。
     const RENAME_NOREPLACE: u32 = 1;
+    let nr = consts::SYS_RENAMEAT2.get()?;
     // SAFETY: `old`・`new` は NUL 終端の借用で呼び出しの間生存し、上で 1 要素と検証済み（各 dirfd 直下の 1 エントリ
     // だけが対象になり、中間要素の symlink は辿られない）。`old_dir`・`new_dir` は生存中の
     // `BorrowedFd`。flags は `RENAME_NOREPLACE` のみで、改名先を置き換えない。副作用は 1 要素の改名のみで、
-    // ポインタは保持されない。
+    // ポインタは保持されない。可変長引数は register 幅（`i64` / ポインタ）で渡し、カーネルは int / unsigned int の
+    // 引数の下位 32 bit を読む。
     let rc = unsafe {
-        renameat2(
-            old_dir.as_raw_fd(),
+        ffi_syscall!(
+            nr,
+            i64::from(old_dir.as_raw_fd()),
             old.as_ptr(),
-            new_dir.as_raw_fd(),
+            i64::from(new_dir.as_raw_fd()),
             new.as_ptr(),
-            RENAME_NOREPLACE,
+            i64::from(RENAME_NOREPLACE),
         )
     };
     if rc == -1 { Err(last_error()) } else { Ok(()) }
@@ -5794,7 +5789,7 @@ const PIDFD_SIGNAL_PROCESS_GROUP: i64 = 1 << 2;
 /// `*const`(`libc` は `*mut`。レイアウトは同じ)。
 ///
 /// `target_env = "gnu"` に限るもの: `ioctl`(musl の `request` は `int`)・`prlimit`(musl の `resource` は `int`)・
-/// `renameat2`・`StatFs.f_flags` の位置(`libc` の gnu の `statfs` の非公開 `f_spare` の先頭。出典は glibc
+/// `StatFs.f_flags` の位置(`libc` の gnu の `statfs` の非公開 `f_spare` の先頭。出典は glibc
 /// `sysdeps/unix/sysv/linux/bits/statfs.h` で、`f_frsize` の直後 = 80)。core は musl 向けに CI でビルドしないため
 /// musl は未照合のまま残る。
 ///
@@ -6148,25 +6143,11 @@ mod libc_abi {
     // core は musl 向けに CI でビルドしないため未照合(読み替えで通さない)。
     #[cfg(target_env = "gnu")]
     mod gnu_fns {
-        use super::{c_char, c_int, c_ulong};
+        use super::{c_int, c_ulong};
         use core::mem::size_of;
 
         const _: unsafe extern "C" fn(c_int, c_ulong, ...) -> c_int = super::super::ioctl;
         const _: unsafe extern "C" fn(c_int, c_ulong, ...) -> c_int = libc::ioctl;
-        const _: unsafe extern "C" fn(
-            c_int,
-            *const c_char,
-            c_int,
-            *const c_char,
-            libc::c_uint,
-        ) -> c_int = super::super::renameat2;
-        const _: unsafe extern "C" fn(
-            c_int,
-            *const c_char,
-            c_int,
-            *const c_char,
-            libc::c_uint,
-        ) -> c_int = libc::renameat2;
 
         // `prlimit`: 自前は `resource: i32`・`*const RLimit64`。`libc` は `__rlimit_resource_t`(`c_uint`)と
         // `rlimit`(`prlimit64` は `rlimit64`)。幅・整列は同じ(`size_of` と構造体の照合)で、型の綴りの違い。
@@ -7382,6 +7363,7 @@ mod tests {
             consts::SYS_PIDFD_SEND_SIGNAL,
             consts::SYS_PIDFD_OPEN,
             consts::SYS_EXECVEAT,
+            consts::SYS_RENAMEAT2,
             consts::SYS_MEMFD_CREATE,
             consts::SYS_LANDLOCK_CREATE_RULESET,
             consts::SYS_LANDLOCK_ADD_RULE,
@@ -7398,7 +7380,7 @@ mod tests {
             consts::SYS_KEXEC_LOAD,
         ];
         let errors: Vec<_> = numbers.iter().map(|n| n.get().err()).collect();
-        assert_eq!(errors, vec![Some(SysError::Unsupported); 25]);
+        assert_eq!(errors, vec![Some(SysError::Unsupported); 26]);
     }
 
     /// CORE-5・TASK-39.1: Landlock 関連定数の固定値照合（arch ごとに個別定義した値の誤り検出）。

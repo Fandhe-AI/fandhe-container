@@ -11,7 +11,7 @@
 //! （[`reset_child_signal_if_ignored`]。plugin の子が自動回収されて pid が再利用され、転送が無関係な
 //! プロセスへ届く窓を閉じる。#1513・PLUG-7・PR #1572 事後監査の P2）。製品の依存に `libc` は入れない
 //! （dependency-policy）ため、`crates/plugin/src/sys.rs` と同じ流儀で必要最小限の `extern "C"` 宣言と構造体を自前で
-//! 持つ。宣言の正しさは dev-dependencies の `libc` との機械照合で守る（#1318・#1838。`imp::libc_abi` と
+//! 持つ。宣言の正しさは dev-dependencies の `libc` との機械照合で守る（#1318・#1838。`layout_libc_abi`・`imp::libc_abi`・
 //! `tests::libc_abi_fixtures`。方式は `docs/design/ffi-libc-check.md`）。
 //!
 //! # 構造体レイアウトと定数（一次情報）
@@ -32,8 +32,8 @@
 //! - musl（対象外）: 公開 `struct sigaction`（musl `include/signal.h`。handler の union・`sa_mask`・`sa_flags`・
 //!   `sa_restorer` の順）は glibc と同じ並びで、「handler・flags・restorer・mask の順」なのは libc が
 //!   カーネルへ渡す内部の `struct k_sigaction`（musl `src/internal/ksigaction.h`）である。したがって
-//!   並びの差は除外理由ではない。除外するのは、musl ターゲットを CI でビルド・試験しておらず、構造体
-//!   レイアウトと定数を実機で確認していないため（3 OS 一級対応は glibc の Linux と macOS の範囲。fail-closed）。
+//!   並びの差は除外理由ではない。除外するのは、musl の試験を CI でも実機でも実行していないため（3 OS 一級対応は
+//!   glibc の Linux と macOS の範囲。fail-closed）。aarch64 musl の並びと定数は型検査の段で照合する（`layout_libc_abi`）。
 //!   出典: musl v1.2.5 タグの上記 2 ファイル（`struct k_sigaction` は handler・flags・restorer・mask の順）。
 //! - 上記以外の OS・アーキテクチャ・libc は構造体を持たず `Unsupported` を返す（他 OS の値を流用しない。fail-closed）。
 //!
@@ -87,14 +87,19 @@ pub(crate) enum Disposition {
     KeptIgnored,
 }
 
+// aarch64 musl では `libc` との照合（`layout_libc_abi`）のためだけに試験のときに置く。製品は `Unsupported` の `imp` を使う。
 #[cfg(all(
     target_os = "linux",
-    target_env = "gnu",
+    any(
+        target_env = "gnu",
+        all(test, target_env = "musl", target_arch = "aarch64")
+    ),
     all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
+#[cfg_attr(target_env = "musl", allow(dead_code))]
 mod layout {
     /// glibc の `struct sigaction`（LP64 の x86_64 / aarch64 共通。152 バイト）。
     ///
@@ -185,6 +190,77 @@ mod layout {
     pub(super) fn mask_first_word(a: &SigAction) -> u64 {
         u64::from(a.mask)
     }
+}
+
+/// `FORWARDED_SIGNALS` と `layout`（定数・`SigAction`）を `libc` と照合する試験専用モジュール（#1838・#4825・MVM-4・REPAIR-7）。
+///
+/// 方針は `imp::libc_abi` と同じ。`imp` の無い aarch64 musl でも評価するため分けて置く。musl の製品は
+/// `Unsupported` の `imp` を使い、`layout` も `imp` の FFI 宣言（`sigaction`・`prctl` など）も持たない。
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                all(
+                    target_env = "gnu",
+                    target_pointer_width = "64",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(target_env = "musl", target_arch = "aarch64")
+            )
+        )
+    )
+))]
+mod layout_libc_abi {
+    use super::{FORWARDED_SIGNALS, layout};
+    use std::mem::{align_of, offset_of, size_of};
+
+    const _: () = assert!(FORWARDED_SIGNALS[0] == libc::SIGHUP);
+    const _: () = assert!(FORWARDED_SIGNALS[1] == libc::SIGINT);
+    const _: () = assert!(FORWARDED_SIGNALS[2] == libc::SIGTERM);
+    const _: () = assert!(layout::SA_RESTART == libc::SA_RESTART);
+    const _: () = assert!(layout::SA_NOCLDWAIT == libc::SA_NOCLDWAIT);
+    const _: () = assert!(layout::SA_RESETHAND == libc::SA_RESETHAND);
+    const _: () = assert!(layout::SIGCHLD == libc::SIGCHLD);
+
+    // --- `struct sigaction`（Linux。gnu と aarch64 musl）---
+    // `handler` は `sa_sigaction`（`sighandler_t`）、`restorer` は `Option<extern "C" fn()>`（同サイズ）。`sigset_t` の
+    // 中身は `libc` 側で非公開のため、`mask` はサイズ・オフセットで照合する。
+    #[cfg(target_os = "linux")]
+    const _: () = {
+        assert!(size_of::<layout::SigAction>() == size_of::<libc::sigaction>());
+        assert!(align_of::<layout::SigAction>() == align_of::<libc::sigaction>());
+        assert!(
+            offset_of!(layout::SigAction, handler) == offset_of!(libc::sigaction, sa_sigaction)
+        );
+        assert!(offset_of!(layout::SigAction, mask) == offset_of!(libc::sigaction, sa_mask));
+        assert!(offset_of!(layout::SigAction, flags) == offset_of!(libc::sigaction, sa_flags));
+        assert!(
+            offset_of!(layout::SigAction, restorer) == offset_of!(libc::sigaction, sa_restorer)
+        );
+        assert!(size_of::<usize>() == size_of::<libc::sighandler_t>());
+        assert!(size_of::<[u64; 16]>() == size_of::<libc::sigset_t>());
+        assert!(size_of::<i32>() == size_of::<libc::c_int>());
+        assert!(size_of::<usize>() == size_of::<Option<extern "C" fn()>>());
+    };
+
+    // --- `struct sigaction`（macOS）---
+    // `handler` は `__sigaction_u`（union。`sa_sigaction` として `sighandler_t`）、`mask` は `sigset_t`（`u32`）。
+    #[cfg(target_os = "macos")]
+    const _: () = {
+        assert!(size_of::<layout::SigAction>() == size_of::<libc::sigaction>());
+        assert!(align_of::<layout::SigAction>() == align_of::<libc::sigaction>());
+        assert!(
+            offset_of!(layout::SigAction, handler) == offset_of!(libc::sigaction, sa_sigaction)
+        );
+        assert!(offset_of!(layout::SigAction, mask) == offset_of!(libc::sigaction, sa_mask));
+        assert!(offset_of!(layout::SigAction, flags) == offset_of!(libc::sigaction, sa_flags));
+        assert!(size_of::<usize>() == size_of::<libc::sighandler_t>());
+        assert!(size_of::<u32>() == size_of::<libc::sigset_t>());
+        assert!(size_of::<i32>() == size_of::<libc::c_int>());
+    };
 }
 
 #[cfg(any(
@@ -577,8 +653,7 @@ mod imp {
     /// 方式と標準形は `docs/design/ffi-libc-check.md`。`libc` は dev-dependencies のみ。
     ///
     /// 照合する宣言と対象外:
-    /// - 照合する: `FORWARDED_SIGNALS`・`SIG_IGN`・`SIG_DFL`・`layout` の定数と `SigAction`（size・align・各
-    ///   フィールドのオフセットとサイズ）・`sigaction`・`raise`・`fork`・`_exit`・`waitpid`・`kill` の型・
+    /// - 照合する: `SIG_IGN`・`SIG_DFL`・`sigaction`・`raise`・`fork`・`_exit`・`waitpid`・`kill` の型・
     ///   `WNOHANG`・`SIGKILL`・`EINTR`・ハンドラ 2 種の引数型
     /// - 対象外（FFI ではない）: `REAP_LIMIT`（`Duration`）
     /// - 対象外（照合には `sigaddset` 等の呼び出しが要り、関数を呼ばない方針に反する）: `mask_of` のビット規則。
@@ -587,65 +662,20 @@ mod imp {
     ///   （`sighandler_t` は `size_t`）ため、引数の型 `c_int` だけを照合する
     #[cfg(test)]
     mod libc_abi {
-        use super::{FORWARDED_SIGNALS, SIG_DFL, SIG_IGN, layout};
-        use std::mem::{align_of, offset_of, size_of};
+        use super::{SIG_DFL, SIG_IGN, layout};
 
         // --- 定数 ---
-        const _: () = assert!(FORWARDED_SIGNALS[0] == libc::SIGHUP);
-        const _: () = assert!(FORWARDED_SIGNALS[1] == libc::SIGINT);
-        const _: () = assert!(FORWARDED_SIGNALS[2] == libc::SIGTERM);
         // `sighandler_t` は `size_t`。自前は `usize`（同じ幅）。
         const _: () = assert!(SIG_IGN == libc::SIG_IGN);
         const _: () = assert!(SIG_DFL == libc::SIG_DFL);
-        const _: () = assert!(layout::SA_RESTART == libc::SA_RESTART);
-        const _: () = assert!(layout::SA_NOCLDWAIT == libc::SA_NOCLDWAIT);
-        const _: () = assert!(layout::SA_RESETHAND == libc::SA_RESETHAND);
-        const _: () = assert!(layout::SIGCHLD == libc::SIGCHLD);
         // 試験関数内のローカル定数（項目として参照できない）: `plug7_installed_handler_reads_back_with_forwarded_signal_mask`
         // の `SIGPROF`（27）と `plug7_forwarding_is_limited_to_the_registering_process` のリテラル 26（SIGVTALRM）。
         const _: () = assert!(libc::SIGPROF == 27);
         const _: () = assert!(libc::SIGVTALRM == 26);
 
-        // --- `struct sigaction`（Linux gnu）---
-        // `handler` は `sa_sigaction`（`sighandler_t`）、`restorer` は `Option<extern "C" fn()>`（同サイズ）。`sigset_t` の
-        // 中身は `libc` 側で非公開のため、`mask` はサイズ・オフセットで照合する。
-        #[cfg(target_os = "linux")]
-        const _: () = {
-            assert!(size_of::<layout::SigAction>() == size_of::<libc::sigaction>());
-            assert!(align_of::<layout::SigAction>() == align_of::<libc::sigaction>());
-            assert!(
-                offset_of!(layout::SigAction, handler) == offset_of!(libc::sigaction, sa_sigaction)
-            );
-            assert!(offset_of!(layout::SigAction, mask) == offset_of!(libc::sigaction, sa_mask));
-            assert!(offset_of!(layout::SigAction, flags) == offset_of!(libc::sigaction, sa_flags));
-            assert!(
-                offset_of!(layout::SigAction, restorer) == offset_of!(libc::sigaction, sa_restorer)
-            );
-            assert!(size_of::<usize>() == size_of::<libc::sighandler_t>());
-            assert!(size_of::<[u64; 16]>() == size_of::<libc::sigset_t>());
-            assert!(size_of::<i32>() == size_of::<libc::c_int>());
-            assert!(size_of::<usize>() == size_of::<Option<extern "C" fn()>>());
-        };
-
-        // --- `struct sigaction`（macOS）---
-        // `handler` は `__sigaction_u`（union。`sa_sigaction` として `sighandler_t`）、`mask` は `sigset_t`（`u32`）。
-        #[cfg(target_os = "macos")]
-        const _: () = {
-            assert!(size_of::<layout::SigAction>() == size_of::<libc::sigaction>());
-            assert!(align_of::<layout::SigAction>() == align_of::<libc::sigaction>());
-            assert!(
-                offset_of!(layout::SigAction, handler) == offset_of!(libc::sigaction, sa_sigaction)
-            );
-            assert!(offset_of!(layout::SigAction, mask) == offset_of!(libc::sigaction, sa_mask));
-            assert!(offset_of!(layout::SigAction, flags) == offset_of!(libc::sigaction, sa_flags));
-            assert!(size_of::<usize>() == size_of::<libc::sighandler_t>());
-            assert!(size_of::<u32>() == size_of::<libc::sigset_t>());
-            assert!(size_of::<i32>() == size_of::<libc::c_int>());
-        };
-
         // --- 関数の型（呼ばない）---
         // 構造体へのポインタを含む `sigaction` は、自前側を自前の構造体、`libc` 側を `libc::sigaction` で書く
-        // （構造体の同一性は上のレイアウト照合が保証する）。
+        // （構造体の同一性は `layout_libc_abi` が保証する）。
         const _: unsafe extern "C" fn(
             libc::c_int,
             *const layout::SigAction,

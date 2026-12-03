@@ -1,0 +1,62 @@
+name: Bench fio vs Docker
+
+# fandhe（rootless の bind mount）と Docker の fio 4K ランダム write の IOPS と Docker 比を測る
+# （#5056・IO-8）。CI の仮想機での参考値で合否は出さない。計測は scripts/bench/fio_bind_compare.sh。
+# 必須チェックではない。PR・push の check-run を増やさないため workflow_dispatch だけで動かす。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fio-bind-compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      # ci.yml の実機前提テストと同じ緩和（sudo の用途はこれと fio の導入だけ）
+      - name: AppArmor の非特権 user namespace 制限を緩和（CORE-1・SEC-5）
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          key_file="/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+          if [ -e "${key_file}" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            [ "$(cat "${key_file}")" = 0 ] || { echo "::error::apparmor_restrict_unprivileged_userns != 0"; exit 1; }
+          fi
+      - name: fio の導入
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends fio
+      - name: CLI と supervisor のビルド
+        timeout-minutes: 20
+        run: cargo build --release -p fandhe-container-cli -p fandhe-container-supervisor
+      - name: fio の計測と Docker 比（CI の仮想機での参考値）
+        timeout-minutes: 15
+        env:
+          WORK_DIR: ${{ runner.temp }}/fio-bind-work
+          OUT_DIR: ${{ runner.temp }}/fio-bind-out
+        run: |
+          set -euo pipefail
+          USER="$(id -un)" scripts/bench/fio_bind_compare.sh target/release "${WORK_DIR}" "${OUT_DIR}"
+          cat "${OUT_DIR}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: 結果の保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fio-bind-compare
+          path: ${{ runner.temp }}/fio-bind-out
+          if-no-files-found: warn
+          retention-days: 30

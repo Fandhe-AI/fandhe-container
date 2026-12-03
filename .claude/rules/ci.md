@@ -135,7 +135,7 @@ macOS cold start 上乗せ確認（TASK-113.4・PLUG-6・MAC-2）は `benches/te
 6. `make net-setup-timing-selftest`（ネットワーク作成/接続/削除の所要時間計測スクリプトの自己テスト。TASK-139.5・NET-4）
 7. `make dns-helper-measure-selftest`（DNS ヘルパー計測スクリプトの自己テスト。TASK-141.3・NET-5）
 8. `make idle-memory-selftest`（アイドル時常駐メモリ計測スクリプト `scripts/bench/idle_memory.sh` の自己テスト。疑似 /proc のみで照合し実計測はしない。TASK-45.1・CORE-7・SUP-1）
-9. `make concurrent-memory-selftest`（50 コンテナ同時起動の集約メモリ計測スクリプトの自己テスト。TASK-50.1・TASK-50.2・CORE-9・SUP-1）
+9. `make concurrent-memory-selftest`（50 コンテナ同時起動の集約メモリ計測スクリプトと、Docker 比の前後処理 `scripts/bench/concurrent_memory_vs_docker.sh` の自己テスト。TASK-50.1・TASK-50.2・#5057・CORE-9・SUP-1）
 10. `make idle-memory-supervised-selftest`（監視プロセス付きのアイドル時常駐メモリ計測の自己テスト。TASK-47・CORE-7・SUP-1）
 11. `make supervisor-independence-selftest`（監視プロセス独立性の実証スクリプトの自己テスト。TASK-162・SUP-5）
 12. `make supervisor-pss-selftest`（監視プロセス常駐メモリ計測スクリプト `scripts/bench/supervisor_pss.sh` の自己テスト。疑似 /proc のみ。TASK-158・SUP-2）

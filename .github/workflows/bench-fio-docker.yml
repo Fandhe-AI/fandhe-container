@@ -3,7 +3,7 @@ name: Bench vs Docker
 # fandhe と Docker を同じ runner で測り Docker 比を出す。CI の仮想機での参考値で合否は出さない。
 # - fio-bind-compare: fio 4K ランダム write の IOPS（#5056・IO-8。scripts/bench/fio_bind_compare.sh）
 # - concurrent-memory: 50 コンテナ同時起動の集約 PSS（#5057・CORE-9・SUP-1。
-#   scripts/bench/concurrent_50_memory.sh。N 件そろわなければ失敗）
+#   scripts/bench/concurrent_50_memory.sh と concurrent_memory_vs_docker.sh。N 件そろわなければ失敗）
 # 必須チェックではない。PR・push の check-run を増やさないため workflow_dispatch だけで動かす。
 on:
   workflow_dispatch:
@@ -68,6 +68,7 @@ jobs:
     timeout-minutes: 75
     env:
       IMAGE: fandhe-mem-bench:local
+      WORK_DIR: ${{ github.workspace }}/target/mem-bench
       CONCURRENT_MEMORY_TIMEOUT: "1200"
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -76,14 +77,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: stable
-      # job の env では runner.temp を使えないため、ここで決める
-      - name: 作業ディレクトリの決定
-        run: |
-          {
-            echo "BIN_DIR=${RUNNER_TEMP}/mem-bin"
-            echo "BUNDLE=${RUNNER_TEMP}/mem-bundle"
-            echo "OUT_DIR=${RUNNER_TEMP}/mem-out"
-          } >> "$GITHUB_ENV"
       # sudo の用途はこの緩和と、PSS を読む計測（own は起動を runner へ降格する）だけ
       - name: AppArmor の非特権 user namespace 制限を緩和（CORE-1・SEC-5）
         timeout-minutes: 2
@@ -97,66 +90,41 @@ jobs:
       - name: CLI と supervisor のビルド
         timeout-minutes: 20
         run: cargo build --release -p fandhe-container-cli -p fandhe-container-supervisor
-      # 両側とも静的リンクの sleep 1 個だけの同じ rootfs を使う（runner の sleep は uutils の multicall で、
-      # コンテナ内では起動を拒む）。特権ランチャーは BIN_DIR に置かない（隣にあると rootful の経路に入る）
       - name: bundle と Docker image の用意
         timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          mkdir "${BIN_DIR}" "${BUNDLE}" "${OUT_DIR}"
-          cp target/release/fandhe-container target/release/fandhe-container-supervisor "${BIN_DIR}/"
-          rootfs="${BUNDLE}/rootfs"
-          mkdir -p "${rootfs}"/{proc,dev,tmp,usr/bin}
-          # 引数が秒数ならその秒数、infinity なら止められるまで眠る（Docker 側は `sleep <秒>` で起動する）
-          printf '%s\n' '#include <stdlib.h>' '#include <string.h>' '#include <unistd.h>' \
-            'int main(int c, char **v) {' \
-            '  if (c > 1 && strcmp(v[1], "infinity") != 0) return sleep((unsigned)atoi(v[1])) != 0;' \
-            '  for (;;) pause();' '}' | cc -static -O2 -x c -o "${rootfs}/usr/bin/sleep" -
-          jq -n '{
-            ociVersion: "1.2.0", root: {path: "rootfs", readonly: false},
-            process: {user: {uid: 0, gid: 0}, args: ["/usr/bin/sleep", "infinity"], env: ["PATH=/usr/bin"], cwd: "/"},
-            linux: {namespaces: [{type: "pid"}, {type: "mount"}, {type: "uts"}, {type: "ipc"}, {type: "user"}]}
-          }' > "${BUNDLE}/config.json"
-          tar -C "${rootfs}" -c . | timeout 120 docker import - "${IMAGE}" >/dev/null
+        run: scripts/bench/concurrent_memory_vs_docker.sh prepare target/release "${WORK_DIR}" "${IMAGE}"
+      # shell: bash は pipefail のため
       - name: fandhe の集約メモリ（50 コンテナ）
         timeout-minutes: 25
-        run: |
-          set -euo pipefail
-          sudo make concurrent-memory BIN_DIR="${BIN_DIR}" BUNDLE="${BUNDLE}" TARGET=own RUN_AS="$(id -un)" \
-            CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}" | tee "${OUT_DIR}/own.json" >/dev/null
+        shell: bash
+        run: >-
+          sudo make concurrent-memory BIN_DIR="${WORK_DIR}/bin" BUNDLE="${WORK_DIR}/bundle" TARGET=own
+          RUN_AS="$(id -un)" CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}"
+          | tee "${WORK_DIR}/out/own.json"
       - name: Docker の集約メモリ（50 コンテナ）
         timeout-minutes: 25
-        run: |
-          set -euo pipefail
-          sudo make concurrent-memory-docker DOCKER="$(command -v docker)" IMAGE="${IMAGE}" \
-            CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}" | tee "${OUT_DIR}/docker.json" >/dev/null
+        shell: bash
+        run: >-
+          sudo make concurrent-memory-docker DOCKER="$(command -v docker)" IMAGE="${IMAGE}"
+          CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}"
+          | tee "${WORK_DIR}/out/docker.json"
+      # stdout には実行したコマンド行も出るため、レポートは OUTPUT で受ける
+      - name: レポートの統合
+        timeout-minutes: 2
+        run: >-
+          make concurrent-memory-report OWN_RESULT="${WORK_DIR}/out/own.json"
+          DOCKER_RESULT="${WORK_DIR}/out/docker.json" OUTPUT="${WORK_DIR}/out/report.json"
       - name: Docker 比（CI の仮想機での参考値）
         timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          # stdout には実行したコマンド行も出るため、レポートは OUTPUT で受ける
-          make concurrent-memory-report OWN_RESULT="${OUT_DIR}/own.json" DOCKER_RESULT="${OUT_DIR}/docker.json" \
-            OUTPUT="${OUT_DIR}/report.json"
-          jq -r '.comparison as $c | .results.docker.trial_results as $t |
-            "## 50 containers started at once: aggregate PSS, fandhe vs Docker",
-            "",
-            "Reference values on a CI virtual machine (GitHub-hosted ubuntu runner); no pass/fail.",
-            "Median of \(.results.own.trials) trials, \($c.count)/\($c.count) started in every trial.",
-            "fandhe counts each supervisor and its container; Docker counts dockerd, containerd and the shims.",
-            "",
-            "| fandhe PSS (kB) | Docker PSS (kB) | of which Docker daemons (kB, median) | fandhe / Docker |",
-            "| ---- | ---- | ---- | ---- |",
-            "| \($c.own_pss_median_kb) | \($c.docker_pss_median_kb) | " +
-              "\([$t[].daemon_pss_kb] | sort | .[length / 2 | floor]) | " +
-              "\($c.pss_ratio_own_to_docker * 1000 | round / 1000) |",
-            "",
-            "Target (SUP-1): fandhe at or below 80% of Docker. Shown for reference only; the decision is #219."
-          ' "${OUT_DIR}/report.json" | tee "${OUT_DIR}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        run: >-
+          scripts/bench/concurrent_memory_vs_docker.sh summary "${WORK_DIR}/out/report.json"
+          | tee -a "${WORK_DIR}/out/summary.md" "$GITHUB_STEP_SUMMARY"
       - name: 結果の保存
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: concurrent-memory
-          path: ${{ runner.temp }}/mem-out
+          path: ${{ env.WORK_DIR }}/out
           if-no-files-found: warn
           retention-days: 30

@@ -260,7 +260,10 @@ comm_claims_name() {
 # saved・fs の 4 値）が対象の uid で、cgroup（0:: 行）が user@<uid>.service 配下の .scope であること。違えば終了コード 3。
 # 戻り値: 0 = 一致 / 10 = pid 消滅（走査やり直し）。
 verify_owner() { # <dir> <pid>
-  local dir="$1" pid="$2" line a b c d seen=0 cg="" re
+  local dir="$1" pid="$2" text line a b c d seen=0 cg="" re
+  # procfs は cat で一度に読む。read の行読みは lseek で戻るたびに中身が作り直され、State などの桁が変わると行がずれ、
+  # Uid 行を見落とすため（#5078）。$(<file) は bash 5.2 で、開けないと set -e でスクリプトごと終わるため使わない（#5069）。
+  text="$(cat -- "$dir/status" 2>/dev/null)" || { [ -d "$dir" ] || return 10; err "measurement-failed" "cannot read status of pid ${pid}"; exit 3; }
   while IFS= read -r line; do
     case "$line" in
       Uid:*)
@@ -272,11 +275,12 @@ verify_owner() { # <dir> <pid>
         fi
         ;;
     esac
-  done 2>/dev/null <"$dir/status" || { [ -d "$dir" ] || return 10; err "measurement-failed" "cannot read status of pid ${pid}"; exit 3; }
+  done <<<"$text"
   [ "$seen" -eq 1 ] || { err "measurement-failed" "pid ${pid} status has no Uid line"; exit 3; }
+  text="$(cat -- "$dir/cgroup" 2>/dev/null)" || { [ -d "$dir" ] || return 10; err "measurement-failed" "cannot read cgroup of pid ${pid}"; exit 3; }
   while IFS= read -r line; do
     case "$line" in 0::*) cg="$line" ;; esac
-  done 2>/dev/null <"$dir/cgroup" || { [ -d "$dir" ] || return 10; err "measurement-failed" "cannot read cgroup of pid ${pid}"; exit 3; }
+  done <<<"$text"
   re="^0::/user\.slice/user-${ra_uid}\.slice/user@${ra_uid}\.service/(.+/)?[^/]+\.scope(/.*)?\$"
   if ! [[ "$cg" =~ $re ]]; then
     err "measurement-failed" "pid ${pid} is not in a delegated scope of the --run-as user manager (user@${ra_uid}.service)"

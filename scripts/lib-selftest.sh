@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # scripts/lib.sh の workspace 判定（has_cargo・has_members・skip_unless_workspace）と run_limited の回帰テスト。
+# 依存を禁じる検査（scripts/targets/ の 4 本）が、大きい依存木でも見逃さないことも確かめる。
 #
 # 一時ディレクトリに scripts/lib.sh・scripts/versions.sh を複製した疑似リポジトリを作り、Cargo.toml・
 # crates/*/Cargo.toml の有無の組み合わせごとに判定結果と skip の出力を具体値で照合する。
@@ -203,6 +204,31 @@ check_range negative 1 -1 1 10
 check_range alpha 1 1a 1 10
 check_range ten-digits 1 1234567890 1 99999999999
 check_range nine-digits 0 123456789 1 999999999
+
+# 禁止した依存が先頭にある大きい依存木（5000 行）で、依存を禁じる検査が必ず失敗する（PLUG-3・PLUG-4・#5095）。
+deps="${root}/deps"
+make_repo "${deps}" 1 member
+mkdir -p "${deps}/bin" "${deps}/scripts/targets"
+cat >"${deps}/bin/cargo" <<'EOF'
+#!/bin/sh
+[ "$1" = tree ] || exit 0
+echo 'fandhe-container-plugin v0.0.0'
+echo 'fandhe-container-plugin-macos v0.0.0'
+awk 'BEGIN { for (i = 0; i < 5000; i++) print "filler-" i " v0.0.0" }'
+EOF
+chmod +x "${deps}/bin/cargo"
+for name in check-cli-no-plugin test-core-no-plugin plugin-feature-size check-cli-backend-deps; do
+  cp "${src_dir}/targets/${name}.sh" "${deps}/scripts/targets/"
+  for sh in "${shells[@]}"; do
+    rc=0
+    got="$(PATH="${deps}/bin:${PATH}" "${sh}" "${deps}/scripts/targets/${name}.sh" 2>&1)" || rc=$?
+    if [ "${rc}" = 1 ] && [[ "${got}" == *"NG: the "*"dependency tree contains "* ]]; then
+      pass "${name} rejects a large tree (${sh})"
+    else
+      fail "${name} rejects a large tree (${sh}): rc=${rc} got=${got}"
+    fi
+  done
+done
 
 for sh in "${shells[@]}"; do
   # shellcheck disable=SC2016 # BASH_VERSION は子の bash 側で展開させる

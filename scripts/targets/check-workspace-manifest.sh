@@ -23,7 +23,7 @@ out="$(cargo verify-project 2>&1)" || {
   echo "NG: Cargo.toml is not a valid manifest for cargo" >&2
   exit 1
 }
-if ! printf '%s\n' "${out}" | grep -q '"success"'; then
+if ! grep -q '"success"' <<<"${out}"; then
   echo "${out}" >&2
   echo "NG: cargo verify-project did not report success" >&2
   exit 1

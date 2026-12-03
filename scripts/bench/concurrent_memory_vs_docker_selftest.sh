@@ -71,7 +71,7 @@ check "measure without prepare" 2 "$(rc "${target}" measure "${tmp}/none" img us
 check "measure failure keeps the exit code" 4 "$(STUB_RC=4 rc "${target}" measure "${tmp}/w" img user)"
 check "docker is not measured after a failure" absent "$([ -e "${tmp}/w/out/docker.json" ] && echo present || echo absent)"
 check "measure" 0 "$(rc "${target}" measure "${tmp}/w" img user)"
-check "own args" "--bin-dir ${tmp}/w/bin --bundle ${tmp}/w/bundle --target own --run-as user --idle-window 60" "$(cat "${tmp}/w/out/own.json")"
+check "own args" "--bin-dir ${tmp}/w/bin --bundle ${tmp}/w/bundle --target own --run-as user --idle-window 60 --failure-log ${tmp}/w/out/own-failure.log" "$(cat "${tmp}/w/out/own.json")"
 check "docker args" "--mode docker --docker ${tmp}/stub/docker --target docker --image img --idle-window 60" "$(cat "${tmp}/w/out/docker.json")"
 check "report exit" 0 "$(rc "${target}" report "${tmp}/w")"
 check "report row" "| 60 | 300 | 100 | 0.2 | 0.3 |" "$(grep '^| [0-9]' "${tmp}/out")"

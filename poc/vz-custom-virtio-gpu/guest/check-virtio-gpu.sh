@@ -165,8 +165,8 @@ fi
 # conflicting として期待に関わらず拒否する（fail-closed）。
 feature() { # $1=name $2=expect
   local name="$1" expect="$2" got="unknown" plus=0 minus=0
-  if printf '%s\n' "$feats" | grep -qE "[ :]\\+$name( |\$)"; then plus=1; fi
-  if printf '%s\n' "$feats" | grep -qE "[ :]-$name( |\$)"; then minus=1; fi
+  if grep -qE "[ :]\\+$name( |\$)" <<<"$feats"; then plus=1; fi
+  if grep -qE "[ :]-$name( |\$)" <<<"$feats"; then minus=1; fi
   if [ "$plus" -eq 1 ] && [ "$minus" -eq 1 ]; then
     got="conflicting"
   elif [ "$plus" -eq 1 ]; then

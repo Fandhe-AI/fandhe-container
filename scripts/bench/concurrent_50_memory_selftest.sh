@@ -405,6 +405,28 @@ probe() { read_proc \"\$1\" || return 1; }
 if probe \"\$1\"; then echo readable; else echo unreadable; fi" _ "$work/no-such-pid/status" 2>&1 || true)"
 expect_eq "read-proc-gone" unreadable "$gone"
 
+# --- 1c. children の無いカーネルで、status を読む途中に State が縮んでも子を見落とさない（#5078） ---
+# 行読みする実装では、Pid 行を読んだ所で中身が縮み、次の行が Pid: から始まって子が抜ける。同じ inode を書き換えて再現する。
+shift_proc="$work/shift-proc"
+mkdir -p "$shift_proc/100/task/100" "$shift_proc/101"
+printf 'State:\tS (sleeping)\nPid:\t100\nPPid:\t1\n' >"$shift_proc/100/status"
+printf 'State:\tS (sleeping)\nPid:\t101\nPPid:\t100\n' >"$shift_proc/101/status"
+printf 'State:\tR (running)\nPid:\t101\nPPid:\t100\n' >"$work/shift-short"
+ln_children_src="$(sed -n '/^ln_children() {/,/^}/p' "$target")"
+shifted="$("$bash_bin" -c "set -euo pipefail
+${read_proc_src}
+${ln_children_src}
+proc=\"\$1\" short=\"\$2\"
+read() {
+  builtin read \"\$@\" || return
+  case \"\${line:-}\" in Pid:*101) cat \"\$short\" >\"\$proc/101/status\" ;; esac
+}
+ln_children 100
+echo \"\${children[*]}\"" _ "$shift_proc" "$work/shift-short" 2>&1 || true)"
+expect_eq "ln-children-status-shifts" 101 "$shifted"
+# 書き換えが起きていなければ、上の照合は何も確かめていない。
+expect_eq "ln-children-status-shifted" "$(cat "$work/shift-short")" "$(cat "$shift_proc/101/status")"
+
 # --- 2. 出力が check-bench-regression.sh のスキーマと互換 ---
 cat >"$work/baseline.json" <<'JSON'
 {
@@ -482,6 +504,21 @@ expect_has "startup-incomplete-stderr" "$errf" "startup-incomplete: trial=1 star
 expect_has "startup-incomplete-id" "$errf" "id=fc-bench50-1-3"
 expect_has "startup-incomplete-log-tail" "$errf" "stub: boom"
 expect_eq "startup-incomplete-no-residual" 0 "$(alive_stub_count)"
+
+# --- 6b. --failure-log: 失敗した回だけ、全コンテナのログを 1 つの新規ファイルへ写す（#5063） ---
+STUB_NO_ENVIRON=1 STUB_GHOST=1 run_fake --count 2 --trials 1 --failure-log "$work/failed.log"
+expect_eq "failure-log-exit1" 1 "$rc"
+expect_eq "failure-log-has-every-container" 2 "$(grep -c '^FCSUP1 OK ' "$work/failed.log")"
+expect_has "failure-log-id" "$work/failed.log" "fc-bench50-1-2.log"
+expect_eq "failure-log-tmpdir-removed" "" "$(find "$(sed -n 's/^==> \(.*\)\/[^/]* <==$/\1/p' "$work/failed.log" | head -n 1)" 2>/dev/null)"
+echo keep >"$work/failed.log"
+STUB_NO_ENVIRON=1 STUB_GHOST=1 run_fake --count 2 --trials 1 --failure-log "$work/failed.log"
+expect_eq "failure-log-exists-exit1" 1 "$rc"
+expect_has "failure-log-exists-stderr" "$errf" "cannot write --failure-log"
+expect_eq "failure-log-exists-unchanged" keep "$(cat "$work/failed.log")"
+run_fake --count 2 --trials 1 --failure-log "$work/success.log"
+expect_eq "failure-log-success-exit0" 0 "$rc"
+expect_eq "failure-log-success-absent" absent "$([ -e "$work/success.log" ] && echo present || echo absent)"
 
 # --- 7. --min-procs 未達（子を作らない launcher）→ exit 1。期限は短く ---
 start=$SECONDS

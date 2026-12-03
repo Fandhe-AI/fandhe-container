@@ -118,12 +118,19 @@
    }
    ```
 
-2. `config.json` の `process.args` を `["/bin/emit", "long"]`（条件に合わせて変える）にして create し、supervisor を起動する
+2. `config.json` の `process.args` を `["/bin/emit", "long"]`（条件に合わせて変える）にして create し、supervisor を起動する（bash で実行する）。supervisor は標準出力がパイプでないと起動を拒否するため、先に開いた FIFO へつなぐ
 
    ```bash
+   fifo=$(mktemp -d)/report
+   mkfifo "$fifo"
+   exec {fd}<>"$fifo"
    systemd-run --user --scope --quiet --collect -p Delegate=yes -- \
-     fandhe-container-supervisor start --root <状態ルート> [--cri-log-path <ログ>] <id>
+     fandhe-container-supervisor start --root <状態ルート> [--cri-log-path <ログ>] <id> >"$fifo" &
+   echo "supervisor の pid: $!"
+   IFS= read -r -t 60 -u "$fd" line; echo "${line:-<60 秒以内に報告なし>}"
    ```
+
+   `FCSUP1 OK <pid>`（pid はコンテナの init）が出れば起動している。`FCSUP1 ERR` か報告なしなら測らずに原因を調べる。止めるまでこのシェルを閉じない
 
 3. 起動から 5 秒待ち、root のシェルで測る（50 本なら `--pid` を 50 個並べて `--samples 3`）
 

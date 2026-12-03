@@ -266,7 +266,7 @@ done
 
 # forbid が期待行と矛盾する設定ミスは usage 扱い
 for bad in ${forbids[@]+"${forbids[@]}"}; do
-  if cut -f2 "${tmp}/expected" | grep -Fq -- "${bad}"; then
+  if grep -Fq -- "${bad}" < <(cut -f2 "${tmp}/expected"); then
     echo "::error::${name} --forbid '${bad}' conflicts with an expected line" >&2
     exit 2
   fi

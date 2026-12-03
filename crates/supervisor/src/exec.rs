@@ -2145,7 +2145,7 @@ fn respond_and_collect(
     let mut held = None;
     match policy {
         ListenerPolicy::Respond(responder) => {
-            let source = ListenerSource(received);
+            let source = ListenerSource::new(received);
             let report = responder.serve(&source, deadline.at, &mut || {
                 // worker の終了を先に見る（同じ刻みで終わった本当の結果を取り消しで上書きしない）。
                 if worker_finished(child) {

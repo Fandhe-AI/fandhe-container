@@ -8,8 +8,10 @@
 
 #![cfg(target_os = "linux")]
 
+use std::io::Read as _;
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +20,9 @@ use std::time::{Duration, Instant};
 use fandhe_container_core::exec::ExecCgroupName;
 use fandhe_container_core::oci_runtime::{LaunchedProcess, ProcessExit};
 use fandhe_container_core::traits::{ContainerId, Signal, TraitError};
-use fandhe_container_supervisor::control::listener::{ControlListener, effective_uid};
+use fandhe_container_supervisor::control::listener::{
+    CONTROL_SOCKET_NAME, ControlListener, effective_uid,
+};
 use fandhe_container_supervisor::control::observe::ControlObserver;
 use fandhe_container_supervisor::control::server::{PausableServer, ServeConfig};
 use fandhe_container_supervisor::control::target::{
@@ -398,14 +402,14 @@ fn sup3_repair5_failed_pause_does_not_relaunch_and_restores_control_channel() {
 }
 
 /// SUP-3・REPAIR-5・#2043: accept の停止に時間がかかっても、ガードの停止の予算は削られない
-/// （合計 2 秒 → ガード 1 秒・accept 1 秒。accept の poll が 600ms で、0.3 秒かかる回収が収まる）。
+/// （合計 2 秒 → ガード 1 秒・accept 1 秒。要求を送らない接続の読み取りが 600ms 続き、0.3 秒かかる回収が収まる）。
 #[test]
 fn sup3_repair5_guard_budget_survives_slow_accept_stop() {
     let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let rig = Rig::start_with(
         "split",
         ServeConfig {
-            poll_interval: Duration::from_millis(600),
+            read_deadline: Duration::from_millis(600),
             ..ServeConfig::default()
         },
     );
@@ -414,6 +418,13 @@ fn sup3_repair5_guard_budget_survives_slow_accept_stop() {
     handover
         .notify_created(&name(&own_name(707)), hold())
         .unwrap();
+    // Hello が届けば受け付け済みで、accept のスレッドは要求を待っている。
+    let mut silent =
+        UnixStream::connect(rig.root.join(rig.id.as_str()).join(CONTROL_SOCKET_NAME)).unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    silent.read_exact(&mut [0u8; 1]).unwrap();
     let started = Instant::now();
     rig.server.pause(Duration::from_secs(2)).unwrap();
     assert!(

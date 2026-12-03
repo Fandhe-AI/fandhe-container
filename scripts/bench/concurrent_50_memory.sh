@@ -24,7 +24,7 @@
 #   concurrent_50_memory.sh --bin-dir <絶対パス> --bundle <dir> --target <名前> --run-as <ログイン名>
 #       [--systemd-run <絶対パス（既定 /usr/bin/systemd-run）>] [--setpriv <絶対パス（既定 /usr/bin/setpriv）>]
 #       [--mode own] [--count N] [--trials N] [--min-procs N] [--settle SECS] [--idle-window SECS] [--timeout SECS]
-#       [--id-prefix STR] [--format json|text] [--output FILE] [--help]
+#       [--id-prefix STR] [--format json|text] [--output FILE] [--failure-log FILE] [--help]
 #   concurrent_50_memory.sh --mode docker --docker <docker CLI の絶対パス> --target <名前>
 #       [--image REF] [--count N] [--trials N] [--min-procs N] [--settle SECS] [--idle-window SECS] [--timeout SECS]
 #       [--id-prefix STR] [--format json|text] [--output FILE]
@@ -183,6 +183,8 @@
 #   - --output の親ディレクトリは実行ユーザー所有・group/other 書き込み不可で、祖先を含む全パス要素が非 symlink（".." 不可）に限る。
 #     / までの祖先ディレクトリは、所有者が実行ユーザーか root で、group/other 書き込み不可か sticky 付きに限る
 #     （startup_latency.sh・idle_memory_supervised.sh と同じ規則）。
+#   - --failure-log は own モードが失敗した回だけ、その試行の supervisor とコンテナの出力を 1 つの新規ファイルへ写す。
+#     --run-as の利用者の権限で書くので、その利用者が書ける場所を指定する。写せなくても終了コードは変わらない。
 #   - 集計後の再確認は「launcher の生存・`FCSUP1 OK`・プロセス数」を見る。集計中に子孫が入れ替わっても
 #     プロセス数が --min-procs 以上なら検出しない。
 #   - 起動時刻の照合からシグナル送信までの間に pid が再利用される可能性は残る（bash からは pidfd を
@@ -256,6 +258,7 @@ timeout_s=30
 id_prefix="fc-bench50"
 format="json"
 output=""
+failure_log=""
 proc_root=""
 proc_root_given=0
 
@@ -285,6 +288,7 @@ while [ $# -gt 0 ]; do
     --id-prefix) need_val $# "$1"; id_prefix="$2"; shift 2 ;;
     --format) need_val $# "$1"; format="$2"; shift 2 ;;
     --output) need_val $# "$1"; output="$2"; shift 2 ;;
+    --failure-log) need_val $# "$1"; failure_log="$2"; shift 2 ;;
     --proc-root) need_val $# "$1"; proc_root="$2"; proc_root_given=1; shift 2 ;;
     --help | -h)
       if ! usage 2>/dev/null; then err "output-failed" "cannot write usage to stdout"; exit 2; fi
@@ -324,9 +328,9 @@ reject_opts() { # <オプション名...>
 
 case "$mode" in
   own) reject_opts --docker --image --own-result --docker-result ;;
-  docker) reject_opts --bin-dir --systemd-run --bundle --run-as --setpriv --own-result --docker-result ;;
+  docker) reject_opts --bin-dir --systemd-run --bundle --run-as --setpriv --failure-log --own-result --docker-result ;;
   report)
-    reject_opts --bin-dir --systemd-run --bundle --run-as --setpriv --target --docker --image --count --trials --min-procs --settle --idle-window --timeout --id-prefix --proc-root
+    reject_opts --bin-dir --systemd-run --bundle --run-as --setpriv --failure-log --target --docker --image --count --trials --min-procs --settle --idle-window --timeout --id-prefix --proc-root
     [ "$format" = "json" ] || { err "invalid-argument" "--format must be json with --mode report"; exit 2; }
     [ -n "$own_result" ] && [ -n "$docker_result" ] || { err "invalid-argument" "--own-result and --docker-result are required with --mode report"; exit 2; }
     ;;
@@ -1350,6 +1354,16 @@ user_cleanup() {
   return 0
 }
 
+# 失敗した試行のログを --failure-log へ写す（#5063・REPAIR-4）。成功した試行のログは試行ごとに削除済み。
+# root が利用者の領域へ書かないよう、読むのは root、書くのは降格した dd（既存のパスには書かない）に分ける。
+save_failure_log() {
+  local logs=("$tmpdir"/*.log)
+  [ -n "$failure_log" ] && [ -n "$tmpdir" ] && [ -e "${logs[0]}" ] || return 0
+  tail -v -n +1 -- "${logs[@]}" 2>/dev/null |
+    run_demoted timeout 30 dd "of=$failure_log" bs=64K conv=excl status=none 2>/dev/null ||
+    err "output-failed" "cannot write --failure-log (it must be a new file that the --run-as user can create)"
+}
+
 # 終了時の後始末（EXIT trap）。後始末の途中で TERM / INT / HUP を再度受けても中断しないよう、最初に
 # 3 つのシグナルを無処理（':'）へ切り替える（idle_memory_supervised.sh の cleanup と同じ方式。
 # ln_stop は最大 20 秒ほど待つため、Ctrl+C の連打や外側 timeout の再送で launcher を残さない）。
@@ -1372,6 +1386,7 @@ on_exit() {
       err "cleanup-failed" "user state kept at ${user_tmp}"
     fi
   fi
+  if [ "$rc" -ne 0 ]; then save_failure_log; fi
   if [ -n "$tmpdir" ] && [ "$untracked" -eq 0 ] && [ "$keep_tmpdir" -eq 0 ]; then rm -rf "$tmpdir"; fi
   exit "$rc"
 }

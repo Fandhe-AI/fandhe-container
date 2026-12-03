@@ -483,6 +483,21 @@ expect_has "startup-incomplete-id" "$errf" "id=fc-bench50-1-3"
 expect_has "startup-incomplete-log-tail" "$errf" "stub: boom"
 expect_eq "startup-incomplete-no-residual" 0 "$(alive_stub_count)"
 
+# --- 6b. --failure-log: 失敗した回だけ、全コンテナのログを 1 つの新規ファイルへ写す（#5063） ---
+STUB_NO_ENVIRON=1 STUB_GHOST=1 run_fake --count 2 --trials 1 --failure-log "$work/failed.log"
+expect_eq "failure-log-exit1" 1 "$rc"
+expect_eq "failure-log-has-every-container" 2 "$(grep -c '^FCSUP1 OK ' "$work/failed.log")"
+expect_has "failure-log-id" "$work/failed.log" "fc-bench50-1-2.log"
+expect_eq "failure-log-tmpdir-removed" "" "$(find "$(sed -n 's/^==> \(.*\)\/[^/]* <==$/\1/p' "$work/failed.log" | head -n 1)" 2>/dev/null)"
+echo keep >"$work/failed.log"
+STUB_NO_ENVIRON=1 STUB_GHOST=1 run_fake --count 2 --trials 1 --failure-log "$work/failed.log"
+expect_eq "failure-log-exists-exit1" 1 "$rc"
+expect_has "failure-log-exists-stderr" "$errf" "cannot write --failure-log"
+expect_eq "failure-log-exists-unchanged" keep "$(cat "$work/failed.log")"
+run_fake --count 2 --trials 1 --failure-log "$work/success.log"
+expect_eq "failure-log-success-exit0" 0 "$rc"
+expect_eq "failure-log-success-absent" absent "$([ -e "$work/success.log" ] && echo present || echo absent)"
+
 # --- 7. --min-procs 未達（子を作らない launcher）→ exit 1。期限は短く ---
 start=$SECONDS
 STUB_MODE=nochild run_fake --count 2 --trials 1 --timeout 2

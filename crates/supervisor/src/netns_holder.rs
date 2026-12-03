@@ -537,17 +537,14 @@ mod tests {
     #[test]
     fn repair5_4733_drain_capped_with_zero_timeout_does_not_wait() {
         use std::io::Write as _;
-        let (mut r, mut w) = std::io::pipe().unwrap();
+        let (r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"diag").unwrap();
         let _w = crate::deadline_read::close_after(w, Duration::from_secs(5));
-        let t0 = Instant::now();
+        let mut r = crate::deadline_read::CountPolls(r, Default::default());
         let got = drain_capped(&mut r, Duration::ZERO);
         assert_eq!(got, "diag");
-        assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
-        );
+        // 読めた 1 回と、読めるものが無い 1 回だけ。待てば 3 回目の `poll` が入る。
+        assert_eq!(r.1.get(), 2);
     }
 
     /// stderr の書き込み端を持つ補助（`sleep`）の寿命（秒）。試験の検証区間（`ready` と終了の観測の待ちは各 10 秒まで）を
@@ -687,7 +684,8 @@ mod tests {
         assert_eq!(exit.code, Some(3));
         assert_eq!(exit.signal, None);
         assert_eq!(exit.stderr, "diag-line\\n");
-        assert!(took < Duration::from_millis(100), "{took:?}");
+        // 誤って待てば必ず `STDERR_DRAIN_TIMEOUT` 以上かかる。それより短い遅れは機械の混雑でも起きる。
+        assert!(took < STDERR_DRAIN_TIMEOUT, "{took:?}");
         // 回収済みなので以後は `None`（二度目の回収はしない）。
         assert!(holder.try_exit().expect("poll").is_none());
     }

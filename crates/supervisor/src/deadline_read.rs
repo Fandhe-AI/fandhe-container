@@ -125,6 +125,26 @@ impl Drop for CloseAfter {
     }
 }
 
+/// 試験用: `as_fd` の回数を数える読み手。[`read_capped_until`] は `poll` のたびに 1 回呼び、待つと必ず `poll` し直すので、
+/// 「待たずに戻った」ことを経過時間に頼らず照合できる（REPAIR-5・#4921）。
+#[cfg(test)]
+pub(crate) struct CountPolls<R>(pub(crate) R, pub(crate) std::cell::Cell<u32>);
+
+#[cfg(test)]
+impl<R: Read> Read for CountPolls<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(test)]
+impl<R: AsFd> AsFd for CountPolls<R> {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.1.set(self.1.get() + 1);
+        self.0.as_fd()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,16 +216,18 @@ mod tests {
     /// 期限切れで、読めるものが無ければ待たずに即座に `TimedOut` で戻る（読めた分は保持）。
     #[test]
     fn repair5_4733_expired_deadline_does_not_wait_when_nothing_readable() {
-        let (mut r, mut w) = std::io::pipe().unwrap();
+        let (r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"abc").unwrap();
         let _w = close_after(w, GUARD);
-        let t0 = Instant::now();
-        let got = read_capped_until(&mut r, 4096, t0 - Duration::from_millis(1), true);
+        let mut r = CountPolls(r, Default::default());
+        let past = Instant::now() - Duration::from_millis(1);
+        let got = read_capped_until(&mut r, 4096, past, true);
         assert!(
             matches!(&got, Err(ReadStop::TimedOut(b)) if b == b"abc"),
             "{got:?}"
         );
-        assert!(t0.elapsed() < Duration::from_millis(100));
+        // 読めた 1 回と、読めるものが無い 1 回だけ。待てば 3 回目の `poll` が入る。
+        assert_eq!(r.1.get(), 2);
     }
 
     /// writer を閉じれば EOF で期限を待たずに返る。

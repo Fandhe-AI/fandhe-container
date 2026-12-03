@@ -74,7 +74,7 @@ report() {
   # 標準出力には実行したコマンド行が出るため、表に混ぜない
   OWN_RESULT="${out}/own.json" DOCKER_RESULT="${out}/docker.json" OUTPUT="${out}/report.json" \
     "${ROOT_DIR}/scripts/targets/concurrent-memory-report.sh" >&2
-  jq -er 'def median: sort | .[length / 2 | floor];
+  jq -er 'def median: sort | (.[(length - 1) / 2 | floor] + .[length / 2 | floor]) / 2;
     def r3: . * 1000 | round / 1000;
     .comparison as $c | .results.docker.trial_results as $t | ([$t[].daemon_pss_kb] | median) as $d |
     "## \($c.count) containers started at once: aggregate PSS, fandhe vs Docker",

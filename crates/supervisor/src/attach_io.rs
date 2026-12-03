@@ -173,8 +173,8 @@ impl LaunchedProcess for AttachIoProcess {
         self.inner.launch_pidfd()
     }
 
-    fn exit_event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        self.inner.exit_event_fd()
+    fn wait_event_fds(&self) -> Vec<std::os::fd::BorrowedFd<'_>> {
+        self.inner.wait_event_fds()
     }
 
     /// tty なら master の読み取り側（stdout の 1 本）を 1 回だけ、非 tty なら内側の出力を転送する。

@@ -24,6 +24,8 @@ struct FakeHelper {
     alive: Arc<AtomicBool>,
     ev: Events,
     stop_delay: Duration,
+    /// `event_fds` が返す fd。
+    event: Option<OwnedFd>,
 }
 
 impl HelperHandle for FakeHelper {
@@ -32,6 +34,9 @@ impl HelperHandle for FakeHelper {
     }
     fn is_alive(&mut self) -> Result<bool, TraitError> {
         Ok(self.alive.load(Ordering::SeqCst))
+    }
+    fn event_fds(&mut self) -> Option<Vec<OwnedFd>> {
+        self.event.take().map(|fd| vec![fd])
     }
     fn stop(&mut self, detach_ok: bool) -> StopReport {
         std::thread::sleep(self.stop_delay);
@@ -55,6 +60,8 @@ struct FakeBackend {
     holder_alive: Arc<AtomicBool>,
     pasta_alive: Arc<AtomicBool>,
     stop_delay: Mutex<Duration>,
+    holder_event: Mutex<Option<OwnedFd>>,
+    pasta_event: Mutex<Option<OwnedFd>>,
 }
 
 impl FakeBackend {
@@ -66,6 +73,8 @@ impl FakeBackend {
             holder_alive: Arc::new(AtomicBool::new(true)),
             pasta_alive: Arc::new(AtomicBool::new(true)),
             stop_delay: Mutex::new(Duration::ZERO),
+            holder_event: Mutex::new(None),
+            pasta_event: Mutex::new(None),
         })
     }
 }
@@ -83,6 +92,7 @@ impl PastaAttachBackend for FakeBackend {
                 alive: Arc::clone(&self.holder_alive),
                 ev: Arc::clone(&self.ev),
                 stop_delay: *self.stop_delay.lock().unwrap(),
+                event: self.holder_event.lock().unwrap().take(),
             }),
             ready_ms: 7,
             generation: None,
@@ -100,6 +110,7 @@ impl PastaAttachBackend for FakeBackend {
                 alive: Arc::clone(&self.pasta_alive),
                 ev: Arc::clone(&self.ev),
                 stop_delay: *self.stop_delay.lock().unwrap(),
+                event: self.pasta_event.lock().unwrap().take(),
             }),
             ready_ms: 11,
             generation: Some(1),
@@ -119,7 +130,7 @@ struct FakeProcess {
     terminate_err: Mutex<Option<TraitError>>,
     /// `take_stdin` が返す書き込み端(転送の照合用。#4074)。
     stdin: Mutex<Option<fandhe_container_core::oci_runtime::ContainerStdin>>,
-    /// `exit_event_fd` が返す fd（中身は使わない）。
+    /// `wait_event_fds` が返す fd（中身は使わない）。
     exit: std::fs::File,
 }
 
@@ -168,8 +179,8 @@ impl LaunchedProcess for FakeProcess {
     fn take_stdin(&self) -> Option<fandhe_container_core::oci_runtime::ContainerStdin> {
         self.stdin.lock().unwrap().take()
     }
-    fn exit_event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        Some(std::os::fd::AsFd::as_fd(&self.exit))
+    fn wait_event_fds(&self) -> Vec<std::os::fd::BorrowedFd<'_>> {
+        vec![self.exit.as_fd()]
     }
 }
 
@@ -600,18 +611,109 @@ fn cri6_4074_guarded_process_forwards_take_stdin() {
     assert_eq!(got, "in");
 }
 
-/// NET-9・SUP-1・#5082: pasta と holder は `wait` の周期でしか見ないので、内側の終了 fd を渡さず周期を残す。
+/// NET-9・SUP-1: pasta か holder のどちらかの出来事を fd で知れなければ、周期で見るために fd を渡さない。
 #[test]
-fn net9_5082_guarded_process_keeps_periodic_wait() {
-    let ev: Events = Arc::default();
-    let backend = FakeBackend::new(&ev);
-    let (w, _b) = wiring(&backend);
-    attach(&w).expect("attach");
-    let inner = FakeProcess::new(&ev, vec![]);
-    assert!(inner.exit_event_fd().is_some());
-    let attachment = lock(&w.slot).take().expect("attachment");
-    let guarded = PastaGuardedProcess::new(inner, attachment, w.logger.clone());
-    assert!(guarded.exit_event_fd().is_none());
+fn net9_5088_guarded_process_keeps_periodic_wait_without_helper_fds() {
+    for (pasta, holder, want) in [(true, true, 3), (true, false, 0), (false, true, 0)] {
+        let ev: Events = Arc::default();
+        let backend = FakeBackend::new(&ev);
+        let fd = || Some(OwnedFd::from(File::open("/dev/null").unwrap()));
+        *backend.pasta_event.lock().unwrap() = pasta.then(fd).flatten();
+        *backend.holder_event.lock().unwrap() = holder.then(fd).flatten();
+        let (w, _b) = wiring(&backend);
+        attach(&w).expect("attach");
+        let attachment = lock(&w.slot).take().expect("attachment");
+        let guarded =
+            PastaGuardedProcess::new(FakeProcess::new(&ev, vec![]), attachment, w.logger.clone());
+        assert_eq!(
+            guarded.wait_event_fds().len(),
+            want,
+            "pasta={pasta} holder={holder}"
+        );
+    }
+}
+
+/// 渡された時間だけ本当に眠り、シグナルを受けると終わるフェイクのコンテナ。
+struct Sleeper {
+    ev: Events,
+    waited: std::sync::mpsc::Sender<()>,
+    killed: Mutex<bool>,
+    changed: std::sync::Condvar,
+    exit: std::os::unix::net::UnixStream,
+}
+
+impl LaunchedProcess for Sleeper {
+    fn pid(&self) -> NonZeroU32 {
+        NonZeroU32::new(77).unwrap()
+    }
+    fn wait(&self, timeout: Duration) -> Result<Option<ProcessExit>, TraitError> {
+        let _ = self.waited.send(());
+        let (killed, _) = self
+            .changed
+            .wait_timeout_while(self.killed.lock().unwrap(), timeout, |killed| !*killed)
+            .unwrap();
+        Ok(killed.then_some(ProcessExit::Signaled(15)))
+    }
+    fn terminate(&self, _t: Duration) -> Result<(), TraitError> {
+        Ok(())
+    }
+    fn signal(&self, signal: Signal, _d: Instant) -> Result<(), TraitError> {
+        push(&self.ev, format!("container signal {}", signal.as_u8()));
+        *self.killed.lock().unwrap() = true;
+        self.changed.notify_all();
+        Ok(())
+    }
+    fn wait_event_fds(&self) -> Vec<std::os::fd::BorrowedFd<'_>> {
+        vec![self.exit.as_fd()]
+    }
+}
+
+/// NET-9・SUP-1・REPAIR-5: 眠っている監視は、pasta・holder の途中死に周期（60 秒）を待たずに気付き、コンテナを止める。
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn net9_5088_helper_death_wakes_the_sleeping_monitor() {
+    use std::os::unix::net::UnixStream;
+    let limit = Duration::from_secs(10);
+    for dies in ["pasta", "holder"] {
+        let ev: Events = Arc::default();
+        let backend = FakeBackend::new(&ev);
+        let (pasta_fd, pasta_peer) = UnixStream::pair().unwrap();
+        let (holder_fd, holder_peer) = UnixStream::pair().unwrap();
+        *backend.pasta_event.lock().unwrap() = Some(pasta_fd.into());
+        *backend.holder_event.lock().unwrap() = Some(holder_fd.into());
+        let (w, _b) = wiring(&backend);
+        attach(&w).expect("attach");
+        let attachment = lock(&w.slot).take().expect("attachment");
+        let (exit, _container) = UnixStream::pair().unwrap();
+        let (waited, first_wait) = std::sync::mpsc::channel();
+        let inner = Box::new(Sleeper {
+            ev: Arc::clone(&ev),
+            waited,
+            killed: Mutex::new(false),
+            changed: std::sync::Condvar::new(),
+            exit,
+        });
+        let guarded = PastaGuardedProcess::new(inner, attachment, w.logger.clone());
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let bell = crate::monitor_wait::MonitorBell::default();
+            bell.arm();
+            let _ = done.send(bell.wait(&guarded, Duration::from_secs(60)));
+        });
+        first_wait.recv_timeout(limit).expect("first wait");
+        let (alive, peer) = match dies {
+            "pasta" => (&backend.pasta_alive, &pasta_peer),
+            _ => (&backend.holder_alive, &holder_peer),
+        };
+        alive.store(false, Ordering::SeqCst);
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+        let exit = result.recv_timeout(limit).expect(dies).expect("wait");
+        assert_eq!(exit, Some(ProcessExit::Signaled(15)), "{dies}");
+        assert!(events(&ev).contains(&"container signal 15".to_owned()));
+    }
 }
 
 /// 内側の launcher への転送(転送漏れは降格・監査の欠落になる)。
@@ -955,6 +1057,9 @@ impl HelperHandle for ChildHelper {
             Ok(Some(_)) => Ok(false),
             Err(_) => Err(TraitError::new(ErrorCode::Internal, "try_wait")),
         }
+    }
+    fn event_fds(&mut self) -> Option<Vec<OwnedFd>> {
+        None
     }
     fn stop(&mut self, _detach_ok: bool) -> StopReport {
         let _ = self.0.kill();

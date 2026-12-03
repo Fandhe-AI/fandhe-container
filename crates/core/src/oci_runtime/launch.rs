@@ -932,12 +932,13 @@ pub trait LaunchedProcess: Send {
         None
     }
 
-    /// 終了すると読める fd。`Some` なら、監視はこの fd が読めるまで周期的に [`Self::wait`] を呼ばなくてよい（SUP-1）。
+    /// [`Self::wait`] を呼ぶべきとき（終了など）に読める fd の組。空でなければ、監視はどれかが読めるまで周期的に
+    /// `wait` を呼ばなくてよい（SUP-1）。
     ///
-    /// 既定は `None`。`wait` の中で終了の検知以外の仕事も進める実装は `None` のままにする。
+    /// 既定は空。`wait` の中で進める仕事のどれかを fd で知らせられない実装も空にする。
     #[cfg(target_os = "linux")]
-    fn exit_event_fd(&self) -> Option<BorrowedFd<'_>> {
-        None
+    fn wait_event_fds(&self) -> Vec<BorrowedFd<'_>> {
+        Vec::new()
     }
 
     /// コンテナの stdout / stderr の読み取り側を 1 回だけ取り出す（TASK-164 追補・#1471・SUP-7・SUP-1）。
@@ -1279,8 +1280,8 @@ impl LaunchedProcess for ContainerChildProcess {
         self.child.pidfd()
     }
 
-    fn exit_event_fd(&self) -> Option<BorrowedFd<'_>> {
-        self.child.pidfd()
+    fn wait_event_fds(&self) -> Vec<BorrowedFd<'_>> {
+        self.child.pidfd().into_iter().collect()
     }
 
     fn launch_isolation(&self) -> Option<&crate::launch_isolation::LaunchIsolationRecord> {

@@ -4,7 +4,7 @@
 //! - 呼び出し元: supervisor の launch 手順 8（#1940）。検証済みの [`super::binary::PastaBinary`]（#1936）、
 //!   ポート公開の検証済みの型 [`super::port_forward::PastaPortForwards`]（#1937）、置き場所
 //!   [`super::run_dir::PastaRunDir`]、対象の netns を保持する holder の pid（#3197・#3198）を受けて [`spawn_pasta`] を呼ぶ。
-//!   実行中は `is_alive`（定期の呼び出しは supervisor の `pasta_attach` が `wait` の周期ごとに行う（#1940 で実装済み））、終了時は `stop` を呼ぶ。
+//!   実行中は `is_alive`（supervisor の `pasta_attach` が `wait` のたびに呼ぶ）、終了時は `stop` を呼ぶ。
 //! - 起動: `argv[0]` は常に `pasta`、env は空、cwd は `/`、stdin / stdout は null、stderr は pipe。argv は
 //!   [`pasta_argv`] の固定の並びで、シェルを介さない。pre_exec で `PR_SET_PDEATHSIG=SIGKILL` を設定し、
 //!   親が `getppid` と一致することを確かめる（12.10 の (1)。`sys::pasta`）。
@@ -19,7 +19,7 @@
 //!   単一スレッドの区間の外から明示的に呼ぶ opt-in。
 //! - stderr: pipe で受け、先頭の [`PASTA_STDERR_CAP`] バイト分をエスケープして保持し、以降は読み捨てる。
 //!   読み出しは準備完了の待ちの間と `is_alive` / `stop*` の呼び出しのたびに行う（REPAIR-3: 長時間呼ばれないと
-//!   pipe〔64 KiB〕が満ちて pasta の書き込みが止まりうる。定期呼び出しは supervisor の `pasta_attach` が行う。#1940 で実装済み）。
+//!   pipe〔64 KiB〕が満ちて pasta の書き込みが止まりうる。呼ぶときは `PastaProcess::event_fds` で分かる）。
 //! - エラーの message は固定の英文で、パス・argv・pasta の出力を含まない（ERR-1）。診断の材料は
 //!   [`PastaDiagnostics`] として返し、構造化ログ（`pasta_ready` / `pasta_exit`）と監査（SEC-4）への記録は呼び出し側が行う。
 //! - Linux 以外では [`spawn_pasta`] は `Unimplemented`（置き場所の型を作れないため実際には到達しない。CLI-1）。
@@ -375,6 +375,16 @@ pub struct PastaProcess {
     excerpt: StderrExcerpt,
 }
 
+/// 子が終了すると読める fd（回収した後も読めるまま）。終了済みのときと、pidfd を使えない環境では `None`（SUP-1）。
+#[cfg(target_os = "linux")]
+pub fn child_exit_fd(child: &mut Child) -> Option<std::os::fd::OwnedFd> {
+    // 未回収と分かった子の pid は再利用されないので、別のプロセスを指さない。
+    match child.try_wait() {
+        Ok(None) => crate::sys::process::pidfd_open(child.id()).ok(),
+        _ => None,
+    }
+}
+
 /// 期限つきで子の終了を待つ（待つだけで kill しない）。
 fn wait_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
     let started = Instant::now();
@@ -410,6 +420,17 @@ impl PastaProcess {
                 Err(_) => Err(err(NetErrorCode::Internal, MSG_PASTA_WAIT)),
             },
         }
+    }
+
+    /// [`Self::is_alive`] を呼ぶべきとき（終了・stderr の出力）に読める fd の組。取れなければ `None`（周期で呼ぶ。SUP-1）。
+    #[cfg(target_os = "linux")]
+    pub fn event_fds(&mut self) -> Option<Vec<std::os::fd::OwnedFd>> {
+        use std::os::fd::AsFd as _;
+        let mut fds = vec![child_exit_fd(self.child.as_mut()?)?];
+        if let Some(stderr) = &self.stderr {
+            fds.push(stderr.as_fd().try_clone_to_owned().ok()?);
+        }
+        Some(fds)
     }
 
     /// kill して期限内に回収する。回収できたら終了状態を返し、子を手放す。
@@ -956,6 +977,56 @@ mod tests {
         ex.push(&[b'A'; 10_000]);
         assert!(ex.text.len() <= PASTA_STDERR_CAP);
         assert_eq!(ex.text.len(), PASTA_STDERR_CAP);
+    }
+
+    /// SUP-1・#5088: pasta の stderr の出力と終了は、それぞれの fd が読めるようになって分かる。終了済みなら `None`。
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn sup1_5088_event_fds_tell_stderr_output_and_exit() {
+        use crate::sys::{Deadline, Readiness, wait_readable};
+        use std::io::Write as _;
+        use std::os::fd::{AsFd as _, OwnedFd};
+        use std::process::{Command, Stdio};
+
+        let ready = |fd: &OwnedFd, limit| wait_readable(fd.as_fd(), &Deadline::after(limit));
+        let limit = Duration::from_secs(10);
+        // 1 行受け取るごとに stderr へ 1 行書き、stdin が閉じたら終わる。
+        let mut child = Command::new("sh")
+            .args(["-c", "while read -r line; do echo \"$line\" >&2; done"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut pasta = PastaProcess {
+            pid: child.id(),
+            stderr: child.stderr.take(),
+            child: Some(child),
+            excerpt: StderrExcerpt::default(),
+        };
+        let fds = pasta.event_fds().expect("event fds");
+        let [exit, stderr] = fds.as_slice() else {
+            panic!("exit and stderr: {fds:?}");
+        };
+        assert_eq!(ready(exit, Duration::ZERO), Ok(Readiness::TimedOut));
+        assert_eq!(ready(stderr, Duration::ZERO), Ok(Readiness::TimedOut));
+
+        stdin.write_all(b"warn\n").expect("write");
+        assert_eq!(ready(stderr, limit), Ok(Readiness::Readable));
+        assert_eq!(pasta.is_alive(), Ok(true));
+        assert_eq!(ready(stderr, Duration::ZERO), Ok(Readiness::TimedOut));
+        assert_eq!(ready(exit, Duration::ZERO), Ok(Readiness::TimedOut));
+
+        drop(stdin);
+        assert_eq!(ready(exit, limit), Ok(Readiness::Readable));
+        assert_eq!(pasta.is_alive(), Ok(false));
+        // 回収した後も読めるまま。新しく取ることはできない。
+        assert_eq!(ready(exit, Duration::ZERO), Ok(Readiness::Readable));
+        assert!(pasta.event_fds().is_none());
     }
 
     #[test]

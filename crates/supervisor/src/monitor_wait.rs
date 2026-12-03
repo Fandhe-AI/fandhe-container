@@ -1,6 +1,6 @@
 //! 監視ループの 1 回の待ち（SUP-1・CORE-8・REPAIR-5・#5082）。
 //!
-//! Linux で起動ハンドルが `exit_event_fd` を持つときは、終了か合図が来るまで眠る。ほかは周期で確認する。
+//! Linux で起動ハンドルが `wait_event_fds` を持つときは、そのどれかか合図が来るまで眠る。ほかは周期で確認する。
 
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -39,14 +39,15 @@ impl MonitorBell {
 
     /// [`LaunchedProcess::wait`] と同じ結果を返す。合図で起きたら `Ok(None)`。
     ///
-    /// 待てないときと、終了 fd が読めるのに回収できないときは `interval` の周期に落とす（空回りしない）。
+    /// 待てないときと、fd が読めるのにコンテナの終了でないときは `interval` の周期に落とす（空回りしない）。
     pub(crate) fn wait(
         &self,
         process: &dyn LaunchedProcess,
         interval: Duration,
     ) -> Result<Option<ProcessExit>, TraitError> {
         let bell = self.slot().clone();
-        let (Some(exit), Some(bell)) = (process.exit_event_fd(), bell) else {
+        let fds = process.wait_event_fds();
+        let Some(bell) = bell.filter(|_| !fds.is_empty()) else {
             return process.wait(interval);
         };
         // 眠る前に、受け箱の要求の処理と回収を 1 回行う。
@@ -54,7 +55,7 @@ impl MonitorBell {
             return Ok(Some(exit));
         }
         crate::stderr_sink::hand_over_stderr();
-        match bell.wait(exit, crate::run::MAX_POLL_INTERVAL) {
+        match bell.wait(&fds, crate::run::MAX_POLL_INTERVAL) {
             Ok(0) => Ok(None),
             _ => process.wait(interval),
         }

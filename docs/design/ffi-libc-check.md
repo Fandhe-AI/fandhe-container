@@ -53,21 +53,21 @@ crates/cli の対象外: `REAP_LIMIT`（`Duration`。FFI ではない）、`mask
 | ---------- | -------------- | ---- |
 | x86_64-unknown-linux-gnu | `rust-ci`（clippy・test の `--all-features`）・`platform-ci`（ubuntu の `make lint`・`make test`） | コンパイル時検査（試験の実行を含む） |
 | aarch64-unknown-linux-gnu | `cross-target-check`（`cargo check`・`cargo clippy` の `--all-targets --all-features`） | 型検査（const の評価は行われる。試験は実行しない） |
-| aarch64-unknown-linux-musl（製品のゲストのターゲット。guest-init と core・supervisor・cli） | `cross-target-check` の `cargo check` / `cargo clippy -p fandhe-container-guest-init --all-targets` と、core・supervisor・cli の `--all-targets --all-features` の check / clippy・`--lib --bins` の単独 clippy（MAC-4・#2274） | 型検査（`cfg(test)` の const の評価は行われる。試験は実行しない） |
-| x86_64-unknown-linux-musl の全部と、net 自身の musl `--all-targets`（`libc_abi`） | なし（対象外。決定は「musl の扱い（#3103）」・#3216 の判断 3） | net を musl で使う配布物が無いため評価しない。net は supervisor・cli の依存 lib として型検査されるのみ |
+| aarch64-unknown-linux-musl（製品のゲストのターゲット。guest-init と core・supervisor・cli・net） | `cross-target-check` の `cargo check` / `cargo clippy -p fandhe-container-guest-init --all-targets` と、core・supervisor・cli・net の `--all-targets --all-features` の check / clippy・core・supervisor・cli の `--lib --bins` の単独 clippy（MAC-4・#2274・#4827） | 型検査（`cfg(test)` の const の評価は行われる。試験は実行しない） |
+| x86_64-unknown-linux-musl | なし（対象外。決定は「musl の扱い（#3103）」・#3216 の判断 3） | 配布物が無いため評価しない |
 | aarch64-apple-darwin | `cross-target-check`（既定 feature の clippy を含む）・main の `platform-ci`（macos。ネイティブ） | PR では型検査、main ではネイティブ |
 | x86_64-apple-darwin | なし | CI の空白。手元で `cargo check --all-targets --target x86_64-apple-darwin` を推奨する |
 | Windows | 対象外 | `sys` は `cfg(unix)`。Windows API の自前宣言は #1837 の範囲外 |
 
 ## musl の扱い（#3103）
 
-決定（#4772・2026-11-13 のオーナー承認。MVM-4・REPAIR-7・REPAIR-12）: gnu に限っていた照合に `aarch64-unknown-linux-musl` の節を足す。ゲスト向けの cli・supervisor（#2275・MAC-4）が musl の静的リンクで core・net をリンクし、自前の宣言を musl の libc に渡すため。core は #4824、supervisor・cli は #4825 で足した。net（#4827）はまだ足していない。
+決定（#4772・2026-11-13 のオーナー承認。MVM-4・REPAIR-7・REPAIR-12）: gnu に限っていた照合に `aarch64-unknown-linux-musl` の節を足す。ゲスト向けの cli・supervisor（#2275・MAC-4）が musl の静的リンクで core・net をリンクし、自前の宣言を musl の libc に渡すため。core は #4824、supervisor・cli は #4825、net は #4827 で足した。#3216 の判断 3 は net の musl の `--all-targets` を対象外としていたが、net をリンクする musl の配布物が加わったため改めた。
 
 - `x86_64-unknown-linux-musl` は対象外。再検討の条件は、x86_64 musl の配布物が加わったとき
 - musl の節は `cfg(all(target_env = "musl", target_arch = "aarch64"))` に限る
 - 評価は `cross-target-check` の型検査で行う（新しいジョブ・check-run は足さない）。`compile_error!` 等で musl のビルドを禁じることはしない
 - supervisor の `time_t` の照合は musl でも残し、非推奨警告は `cfg_attr` で許す
-- net の製品コードに `target_env` の分岐は無い。照合側は `sys/holder.rs` の `MsgHdr` と `sys/dial.rs` の `ioctl` の関数型を gnu に限る
+- net の製品コードに `target_env` の分岐は無い。照合側で gnu に限るのは `sys/dial.rs` の `libc::ioctl` の関数型だけ
 
 分類ごとの照合の形:
 
@@ -93,6 +93,15 @@ supervisor・cli の aarch64 musl の照合（#4825。gnu 限定だった項目�
 | cli `sys.rs` の `imp` の `libc_abi` と `tests` の `libc_abi_fixtures` | なし | 全部（`sigaction`・`prctl` などの宣言が musl ではコンパイルされず、製品は `Unsupported` を返す `imp` を使う） |
 
 cli の `layout` も musl の製品には無く、照合のために試験のときだけコンパイルする。
+
+net の aarch64 musl の照合（#4827。gnu 限定だった項目の分）:
+
+| 場所 | 照合 | 対象外と理由 |
+| ---- | ---- | ------------ |
+| `sys/holder.rs` の `libc_abi` | 構造体 1 種（`MsgHdr`） | なし |
+| `sys/dial.rs` の `libc_abi` | 定数 1 件（`SIOCGSKNS`。musl の `libc` でも `c_ulong` のため gnu と同じ式で比べる） | 関数型 1 件（`ioctl`。原型が glibc と違う） |
+
+net のほかの照合は `target_env` で分けておらず、aarch64 musl でもそのまま評価される。
 
 ## 手元での評価の確認（#1838）
 
@@ -125,10 +134,10 @@ crates/net の対象外（理由は照合モジュール `libc_abi` のコメン
 | ファイル | 定数 | 構造体 | 関数 | 補足 |
 | -------- | ---- | ------ | ---- | ---- |
 | `sys.rs`（#1841・#3045） | 45（`AF_NETLINK` は `u16` に範囲検査） | 2（`sockaddr_nl`・`pollfd`） | 12 | 上記の対象外のとおり |
-| `sys/holder.rs`（#3249・#4478） | 22 | 3（`iovec`・`ucred`・`msghdr`。`msghdr` は gnu のみ） | 7 | `CapUserHeader`・`CapUserData` は `libc` に無く対象外。`sendmsg`・`recvmsg` の `msghdr` 引数は型を別々に書く |
+| `sys/holder.rs`（#3249・#4478） | 22 | 3（`iovec`・`ucred`・`msghdr`） | 7 | `CapUserHeader`・`CapUserData` は `libc` に無く対象外。`sendmsg`・`recvmsg` の `msghdr` 引数は型を別々に書く |
 | `sys/pasta.rs`（#3319） | 3 | 0 | 1（`kill`） | なし |
 | `sys/process.rs`（#3320） | 9 | 0 | 3（`syscall`・`waitid`・`setsid_raw` と `setsid`） | `waitid` の `infop` と idtype の型は別々に書く |
-| `sys/dial.rs`（#4478） | 1（`SIOCGSKNS`） | 0 | 1（`ioctl`。gnu のみ） | musl では定数を広げて比べ、関数型は照合しない |
+| `sys/dial.rs`（#4478） | 1（`SIOCGSKNS`） | 0 | 1（`ioctl`。gnu のみ） | musl では `libc::ioctl` の関数型を照合しない |
 | `sys/unix_socket.rs`（#3517・#3071） | 4（`AF_UNIX` は `u16` に範囲検査） | 1（`sockaddr_un`） | 2（`socket`・`connect`） | `connect` の `sockaddr` 引数は型を別々に書く |
 | 合計 | 84 | 6 | 26 | |
 

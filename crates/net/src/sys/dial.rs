@@ -16,8 +16,8 @@
 //! - 返る fd は `open_namespace`（`fs/nsfs.c:95`・`:106`）が新規に割り当てた `O_CLOEXEC` の nsfs fd
 //!
 //! # `libc` 照合
-//! 定数と関数型は `libc_abi` で `libc` と `const` 評価で照合する。`ioctl` の第 2 引数は gnu では `c_ulong`、musl では
-//! `c_int` で自前宣言（`u64`）と一致しないため、関数型の照合は gnu に限る（core の `sys.rs` と同じ扱い）。
+//! 定数と関数型は `libc_abi` で `libc` と `const` 評価で照合する。`libc::ioctl` の第 2 引数は gnu では `c_ulong`、
+//! musl では `c_int` で自前宣言（`u64`）と一致しないため、`libc` 側の関数型は gnu でだけ比べる（core の `sys.rs` と同じ扱い）。
 
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 
@@ -105,7 +105,7 @@ mod tests {
 }
 
 /// 自前 FFI 宣言と `libc`（dev-dependencies のみ）の `const` 評価による機械照合（#1837・REPAIR-12。
-/// `docs/design/ffi-libc-check.md`）。`ioctl` の関数型は gnu に限る（上記）。
+/// `docs/design/ffi-libc-check.md`）。`libc::ioctl` の関数型は gnu に限る（上記）。
 #[cfg(all(
     test,
     target_pointer_width = "64",
@@ -114,19 +114,12 @@ mod tests {
 mod libc_abi {
     use super::{consts, ioctl};
 
-    // gnu の `libc::SIOCGSKNS` は `c_ulong`（x86_64・aarch64 では u64）。
-    #[cfg(target_env = "gnu")]
+    // `libc::SIOCGSKNS` は gnu でも musl でも `c_ulong`（x86_64・aarch64 では u64）。
     const _: () = assert!(consts::SIOCGSKNS == libc::SIOCGSKNS);
-    // musl の `libc::Ioctl` は `c_int` のため、符号なし 64 bit へ広げて比べる。
-    #[cfg(not(target_env = "gnu"))]
-    #[allow(clippy::unnecessary_cast)]
-    const _: () = assert!(consts::SIOCGSKNS == libc::SIOCGSKNS as u32 as u64);
 
-    #[cfg(target_env = "gnu")]
     const _: unsafe extern "C" fn(libc::c_int, libc::c_ulong, ...) -> libc::c_int = ioctl;
+    // musl の `libc::ioctl` は第 2 引数が `c_int` で型が違うため比べない。LP64 では同じ整数レジスタで渡り、musl は
+    // 下位 32 bit を読む（cmd は 32 bit）ため、受け渡しは一致する。
     #[cfg(target_env = "gnu")]
     const _: unsafe extern "C" fn(libc::c_int, libc::c_ulong, ...) -> libc::c_int = libc::ioctl;
-    // musl では関数型の照合を行わない（第 2 引数が `c_int` で自前の `u64` と一致しないため）。
-    #[cfg(not(target_env = "gnu"))]
-    const _: unsafe extern "C" fn(i32, u64, ...) -> i32 = ioctl;
 }

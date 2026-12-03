@@ -1148,9 +1148,9 @@ mod libc_abi {
         assert!(offset_of!(Ucred, gid) == offset_of!(libc::ucred, gid));
     };
 
-    // `MsgHdr`: gnu に限る（musl は `msg_iovlen`・`msg_controllen` を `int` / `socklen_t` と非公開パディングで持つ一方、
-    // 自前はカーネルの `user_msghdr` に合わせた `size_t`。core の `seccomp_notify` と同じ扱い）。
-    #[cfg(target_env = "gnu")]
+    // `MsgHdr`: musl は `msg_iovlen`・`msg_controllen` を 32 bit と非公開のパディングで持つため、大きさ・境界・公開フィールドの
+    // 位置を比べる（core の `seccomp_notify` と同じ。#4827）。
+    #[cfg(any(target_env = "gnu", all(target_env = "musl", target_arch = "aarch64")))]
     const _: () = {
         assert!(size_of::<MsgHdr>() == size_of::<libc::msghdr>());
         assert!(align_of::<MsgHdr>() == align_of::<libc::msghdr>());

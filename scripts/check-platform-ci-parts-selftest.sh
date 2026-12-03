@@ -83,7 +83,7 @@ expect() {
     failures=$((failures + 1))
     return
   fi
-  if [ -n "${needle}" ] && ! printf '%s' "${err}" | grep -qF -- "${needle}"; then
+  if [ -n "${needle}" ] && ! grep -qF -- "${needle}" <<<"${err}"; then
     echo "FAIL: ${label}: stderr lacks '${needle}': ${err}" >&2
     failures=$((failures + 1))
     return

@@ -40,10 +40,10 @@ run() { # <desc> <expected rc> <expected output fragment> [VAR=value...]
   shift 3
   local rc=0 out
   out="$(env PATH="${work}/bin:${PATH}" "$@" bash "${PROBE}" 2>&1)" || rc=$?
-  if [ "${rc}" != "${erc}" ] || ! printf '%s' "${out}" | grep -qF -- "${frag}"; then
+  if [ "${rc}" != "${erc}" ] || ! grep -qF -- "${frag}" <<<"${out}"; then
     echo "FAIL: ${desc} (rc=${rc} want ${erc}; out='${out}')"
     FAILS=$((FAILS + 1))
-  elif printf '%s' "${out}" | grep -qF SECRET-TOKEN-VALUE; then
+  elif grep -qF SECRET-TOKEN-VALUE <<<"${out}"; then
     echo "FAIL: ${desc} (token leaked)"
     FAILS=$((FAILS + 1))
   else
@@ -76,7 +76,7 @@ run "min zero" 2 "usage: PROBE_MIN_REMAINING must be 1-100" PROBE_MIN_REMAINING=
 run "min 101" 2 "usage: PROBE_MIN_REMAINING must be 1-100" PROBE_MIN_REMAINING=101
 rc=0
 out="$(env PATH="${work}/bin:${PATH}" PROBE_MIN_REMAINING=2 "${H1}" bash "${PROBE}" 2>&1)" || rc=$?
-if printf '%s' "${out}" | grep -qF exhausted; then
+if grep -qF exhausted <<<"${out}"; then
   echo "FAIL: below-minimum message must not contain 'exhausted'"
   FAILS=$((FAILS + 1))
 else

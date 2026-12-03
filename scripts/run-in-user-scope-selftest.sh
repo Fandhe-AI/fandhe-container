@@ -91,7 +91,7 @@ elapsed=$(($(date +%s) - start))
 expect_eq orphan-rc 0 "${rc}"
 [ "${elapsed}" -le 10 ] || fail "orphan: took ${elapsed}s (limit 10)"
 # GITHUB_ACTIONS=true のとき警告は stdout の ::warning:: 行になるため、out と err の両方を見る。
-cat "${work}/out" "${work}/err" | grep -q 'leftover_processes name=orphan' || fail "orphan: leftover warning missing"
+grep -q 'leftover_processes name=orphan' "${work}/out" "${work}/err" || fail "orphan: leftover warning missing"
 grep -q 'systemctl --user stop fandhe-ci-orphan-[0-9]*.scope' "${work}/calls" || fail "orphan: stop not called"
 cleanup_orphan
 

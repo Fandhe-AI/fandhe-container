@@ -40,7 +40,7 @@ run() {
     fails=$((fails + 1))
     return
   fi
-  if [ -n "${needle}" ] && ! grep -Fq -- "${needle}" "${summary}" && ! printf '%s' "${err}" | grep -Fq -- "${needle}"; then
+  if [ -n "${needle}" ] && ! grep -Fq -- "${needle}" "${summary}" && ! grep -Fq -- "${needle}" <<<"${err}"; then
     echo "FAIL: ${name} (missing output: ${needle})"
     fails=$((fails + 1))
     return

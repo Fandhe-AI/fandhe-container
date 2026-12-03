@@ -18,7 +18,7 @@ tree="$(cargo tree -p fandhe-container-cli -e normal,build,dev --target all --pr
   echo "NG: cargo tree failed" >&2
   exit 1
 }
-if printf '%s\n' "${tree}" | grep -Eq '^fandhe-container-(platform-(macos|windows)|plugin-(macos|windows|microvm)|microvm) v'; then
+if grep -Eq '^fandhe-container-(platform-(macos|windows)|plugin-(macos|windows|microvm)|microvm) v' <<<"${tree}"; then
   echo "NG: the cli dependency tree contains a macOS / Windows / microVM backend crate" >&2
   exit 1
 fi

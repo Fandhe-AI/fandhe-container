@@ -77,7 +77,7 @@ cat >"${stub}/docker" <<'EOF'
 echo "docker $*" >>"${STUB_LOG}"
 case "$1" in
   info) exit "${STUB_DOCKER_INFO_RC:-0}" ;;
-  import) cat >/dev/null ;;
+  import) cat >/dev/null; exit "${STUB_DOCKER_IMPORT_RC:-0}" ;;
   ps) [ ! -e "${STUB_STATE}/docker-${6#id=}" ] || echo "${6#id=}" ;;
   rm) [ "${STUB_DOCKER_RM_FAIL:-0}" = 0 ] || exit 1; rm -f "${STUB_STATE}/docker-$3" ;;
   run)
@@ -94,6 +94,8 @@ case "$1" in
     echo "${cid}" >"${cidfile}"
     [ "${STUB_DOCKER_RUN_FAIL:-0}" = 0 ] || { : >"${STUB_STATE}/docker-${cid}"; exit 1; }
     write-fio-json "${data}/fio.json" "${direct}" 1000
+    # STUB_LOCK_WORK=1: 書き込み権の無いディレクトリを残し、work-dir の rm -rf を失敗させる
+    [ "${STUB_LOCK_WORK:-0}" = 0 ] || { mkdir -p "${data}/locked"; : >"${data}/locked/f"; chmod 0500 "${data}/locked"; }
     ;;
 esac
 EOF
@@ -241,6 +243,21 @@ if expect_rc 4 docker-keep; then
   has "${case_dir}/stderr" "code=cleanup_failed message=docker container ${cid1} may remain" "docker-keep"
   [ "$(cat "${work}/docker-d1.cid" 2>/dev/null)" = "${cid1}" ] || fail "docker-keep: cidfile kept"
   pass "docker-keep"
+fi
+
+# 6b. work-dir の rm -rf の失敗は 4。import の失敗は計測の失敗（1）で、rmi も後始末の失敗も出さない
+run STUB_LOCK_WORK=1
+chmod -R u+w "${work}" 2>/dev/null || true
+if expect_rc 4 rm-fail; then
+  has "${case_dir}/stderr" "code=cleanup_failed message=${work} may remain" "rm-fail"
+  pass "rm-fail"
+fi
+run STUB_DOCKER_IMPORT_RC=1
+if expect_rc 1 import-fail; then
+  has "${case_dir}/stderr" "code=fio_failed message=docker import failed" "import-fail"
+  lacks "${case_dir}/stderr" "cleanup_failed" "import-fail"
+  lacks "${log}" "docker rmi" "import-fail"
+  pass "import-fail"
 fi
 
 # 7. 前提の欠如は 3（Docker の daemon・Landlock ABI）

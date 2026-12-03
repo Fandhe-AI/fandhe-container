@@ -116,7 +116,8 @@ fandhe_reclaim() {
 if [ "${1:-}" = --fandhe-one ]; then
   [ "$#" -eq 3 ] || die usage "--fandhe-one <direct> <work-dir>" 2
   one_d="$2" work="$3" cli="$3/bin/fandhe-container" root="$3/state" id="fio-d$2"
-  trap 'fandhe_reclaim "${one_d}" || exit 4' EXIT
+  # 後始末の間は INT・TERM を無視し、回収と確認を打ち切らせない
+  trap 'trap "" INT TERM; fandhe_reclaim "${one_d}" || exit 4' EXIT
   trap 'exit 143' INT TERM
   fandhe_one "${one_d}"
   exit 0
@@ -184,6 +185,7 @@ docker_reclaim() {
 main_cleanup() {
   local rc=$? failed=0 d
   trap - EXIT
+  trap '' INT TERM
   for d in 1 0; do
     docker_reclaim "${d}" || failed=1
     fandhe_reclaim "${d}" || failed=1
@@ -196,7 +198,10 @@ main_cleanup() {
     err_code cleanup_failed "kept ${work} (state root, cidfiles, markers) for manual cleanup"
     exit 4
   fi
-  rm -rf "${work}" || true
+  if ! rm -rf "${work}"; then
+    err_code cleanup_failed "${work} may remain"
+    exit 4
+  fi
   exit "${rc}"
 }
 
@@ -218,8 +223,9 @@ for lib in $(ldd "${fio_bin}" | grep -o '/[^ ]*'); do
   mkdir -p "${rootfs}$(dirname "${lib}")"
   cp -L "${lib}" "${rootfs}${lib}"
 done
+tar -C "${rootfs}" -c . | lim "${CLI_TIMEOUT}" docker import - "${image}" >/dev/null ||
+  die fio_failed "docker import failed" 1
 imported=1
-tar -C "${rootfs}" -c . | lim "${CLI_TIMEOUT}" docker import - "${image}" >/dev/null
 
 for d in 1 0; do
   # Docker（io-fio-bench.md の docker_bind_mount の手順）

@@ -918,6 +918,7 @@ scope_unit() { # <i>
 verify_demotion() { # <i>
   local stf="$proc/${pids[$1]}/status" line a b c d seen_uid=0 seen_gid=0 gs="" cg="" re
   m_reason="demotion-mismatch"
+  read_proc "$stf" || return 1
   while IFS= read -r line; do
     case "$line" in
       Uid:*)
@@ -932,7 +933,7 @@ verify_demotion() { # <i>
         ;;
       Groups:*) gs="${line#Groups:}" ;;
     esac
-  done 2>/dev/null <"$stf" || return 1
+  done <<<"$PROC_TEXT" || return 1
   [ "$seen_uid" -eq 1 ] && [ "$seen_gid" -eq 1 ] || return 1
   # shellcheck disable=SC2086 # Groups: 行は空白区切りの数値で、意図して単語分割する
   gs="$(printf '%s\n' $gs "$ra_gid" | sort -nu | tr '\n' ' ')"
@@ -942,9 +943,10 @@ verify_demotion() { # <i>
     return 0
   fi
   m_reason="scope-mismatch"
+  read_proc "$proc/${pids[$1]}/cgroup" || return 1
   while IFS= read -r line; do
     case "$line" in 0::*) cg="$line" ;; esac
-  done 2>/dev/null <"$proc/${pids[$1]}/cgroup" || return 1
+  done <<<"$PROC_TEXT" || return 1
   re="^0::/user\.slice/user-${ra_uid}\.slice/user@${ra_uid}\.service/(.+/)?$(scope_unit "$1")\.scope(/.*)?\$"
   [[ "$cg" =~ $re ]] || return 1
   m_reason=""
@@ -1093,6 +1095,7 @@ tracked_pid() { # <i> <pid>
 # 実 /proc 上で pid の real uid が --run-as の利用者か（疑似 /proc ではなく実プロセスの所有者。読めなければ 1）。
 real_uid_is_target() { # <pid>
   local line a
+  read_proc "/proc/$1/status" || return 1
   while IFS= read -r line; do
     case "$line" in
       Uid:*)
@@ -1103,7 +1106,7 @@ real_uid_is_target() { # <pid>
         return 1
         ;;
     esac
-  done 2>/dev/null <"/proc/$1/status"
+  done <<<"$PROC_TEXT"
   return 1
 }
 
@@ -1501,10 +1504,18 @@ fi
 # --- メモリ値の読み取り（読めない・数値でないものは 0 として足さず失敗にする） ---
 
 # <file> <key> → 値を READ_KB へ。0 = 成功、1 = 読めない／キー無し、3 = 数値でない。
+# procfs のファイルを lseek せず一度に読み、PROC_TEXT へ入れる。read の行読みは lseek で戻るたびに中身が
+# 作り直され、前の行（State・FDSize・Rss など）の桁が変わると行がずれて読めるため。
+read_proc() { # <file>
+  PROC_TEXT=""
+  { PROC_TEXT="$(<"$1")"; } 2>/dev/null
+}
+
 read_kb() {
   local line v
   READ_KB=""
   [ -r "$1" ] || return 1
+  read_proc "$1" || return 1
   while IFS= read -r line; do
     case "$line" in
       "$2:"*)
@@ -1516,7 +1527,7 @@ read_kb() {
         return 0
         ;;
     esac
-  done <"$1" 2>/dev/null || return 1
+  done <<<"$PROC_TEXT" || return 1
   return 1
 }
 
@@ -1876,6 +1887,7 @@ read_ppid() {
   local line
   READ_PPID=""
   [ -r "$proc/$1/status" ] || return 1
+  read_proc "$proc/$1/status" || return 1
   while IFS= read -r line; do
     case "$line" in
       PPid:*)
@@ -1886,7 +1898,7 @@ read_ppid() {
         return 0
         ;;
     esac
-  done <"$proc/$1/status" 2>/dev/null || return 1
+  done <<<"$PROC_TEXT" || return 1
   return 1
 }
 

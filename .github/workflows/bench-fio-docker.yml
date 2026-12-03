@@ -123,10 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           # TEMP-DEBUG
-          sed -i '918,955s/|| return 1/|| { echo "vd-fail L$LINENO a=$a b=$b c=$c d=$d gs=$gs cg=$cg re=$re" >\&2; return 1; }/' \
-            scripts/bench/concurrent_50_memory.sh
-          grep -c vd-fail scripts/bench/concurrent_50_memory.sh
-          for k in 1 2 3 4 5 6 7 8; do
+          for k in 1 2 3 4 5 6 7 8 9 10; do
             sudo make concurrent-memory BIN_DIR="${BIN_DIR}" BUNDLE="${BUNDLE}" TARGET=own RUN_AS="$(id -un)" \
               CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}" >/dev/null 2>"${RUNNER_TEMP}/dbg$k.err" \
               && echo "dbg run $k ok" || { echo "dbg run $k rc=$?"; grep -v '^$' "${RUNNER_TEMP}/dbg$k.err" | tail -n 30; }

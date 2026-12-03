@@ -323,6 +323,19 @@ macro_rules! libc_const_eq {
     };
 }
 
+/// ioctl の要求番号を musl の `libc` と照合する。musl の `Ioctl` は `c_int` で `_IOR` の値が負になるため、
+/// 符号なし 32 bit を経て自前の `u64` へ広げる。
+#[cfg(all(test, target_env = "musl", target_arch = "aarch64"))]
+macro_rules! libc_musl_ioctl_eq {
+    ($name:ident) => {{
+        const LIB: libc::c_int = libc::$name;
+        assert!(
+            super::$name == LIB as u32 as u64,
+            concat!("libc mismatch: ", stringify!($name))
+        );
+    }};
+}
+
 /// x86_64・aarch64 の `consts` が持つ番号以外の定数を `libc` と照合する一覧（#1848）。両 arch の
 /// `consts::libc_abi` から展開し、`super::` はその arch の `consts`、`libc::` はそのターゲットの `libc`
 /// を指す（他 arch の値は流用しない）。
@@ -341,9 +354,8 @@ macro_rules! libc_const_eq {
 /// - `LINUX_CAPABILITY_VERSION_3`（include/uapi/linux/capability.h の `_LINUX_CAPABILITY_VERSION_3`）
 ///
 /// 環境（`target_env`）で `libc` の型が変わる `Ioctl` 型（`NS_GET_*`・`TIOCGPTN`・`TIOCSPTLCK`）・
-/// `RLIMIT_*`・`PTRACE_CONT` は gnu に限って照合する。musl は `libc` の型が `c_int` で、
-/// `TIOCGPTN`（0x8004_5430）が負の値になるため、`as` の読み替えで通さず対象外とする
-/// （core は musl 向けに CI でビルドしない）。
+/// `RLIMIT_*`・`PTRACE_CONT` は、gnu と aarch64 musl の節に分けて照合する（x86_64 musl は対象外。
+/// `docs/design/ffi-libc-check.md`「musl の扱い」）。
 #[cfg(test)]
 macro_rules! libc_consts_checks {
     () => {
@@ -520,9 +532,7 @@ macro_rules! libc_consts_checks {
             libc_const_eq!(EAFNOSUPPORT, i32, c_int);
             libc_const_eq!(ECONNREFUSED, i32, c_int);
         };
-        // `libc` の型が環境で変わる定数は gnu に限る（`libc::Ioctl` = `c_ulong`、`RLIMIT_*` = `c_uint`、
-        // `PTRACE_CONT` = `c_uint`、`BINDERFS_SUPER_MAGIC` は gnu・uclibc にだけある。musl は `c_int` で
-        // `TIOCGPTN` が負になるため対象外）。
+        // `libc` の型が環境で変わる定数（gnu は `Ioctl` = `c_ulong`、`RLIMIT_*`・`PTRACE_CONT` = `c_uint`）。
         #[cfg(target_env = "gnu")]
         const _: () = {
             use libc::{c_long, c_uint, c_ulong};
@@ -555,6 +565,39 @@ macro_rules! libc_consts_checks {
             libc_const_eq!(RLIMIT_NICE, i32, c_uint);
             libc_const_eq!(RLIMIT_RTPRIO, i32, c_uint);
             libc_const_eq!(RLIMIT_RTTIME, i32, c_uint);
+        };
+        // aarch64 musl（`SIOC*` 以外は `c_int`）。`BINDERFS_SUPER_MAGIC` は musl の `libc` に無く対象外。
+        #[cfg(all(target_env = "musl", target_arch = "aarch64"))]
+        const _: () = {
+            use libc::{c_int, c_ulong};
+            libc_musl_ioctl_eq!(NS_GET_USERNS);
+            libc_const_eq!(SIOCGIFFLAGS, u64, c_ulong);
+            libc_const_eq!(SIOCSIFFLAGS, u64, c_ulong);
+            libc_musl_ioctl_eq!(NS_GET_PARENT);
+            libc_musl_ioctl_eq!(NS_GET_NSTYPE);
+            libc_musl_ioctl_eq!(NS_GET_OWNER_UID);
+            libc_musl_ioctl_eq!(TIOCGPTN);
+            libc_musl_ioctl_eq!(TIOCSPTLCK);
+            libc_musl_ioctl_eq!(TIOCSCTTY);
+            libc_musl_ioctl_eq!(TIOCGWINSZ);
+            libc_musl_ioctl_eq!(TIOCSWINSZ);
+            libc_const_eq!(PTRACE_CONT, i64, c_int);
+            libc_const_eq!(RLIMIT_CPU, i32, c_int);
+            libc_const_eq!(RLIMIT_FSIZE, i32, c_int);
+            libc_const_eq!(RLIMIT_DATA, i32, c_int);
+            libc_const_eq!(RLIMIT_STACK, i32, c_int);
+            libc_const_eq!(RLIMIT_CORE, i32, c_int);
+            libc_const_eq!(RLIMIT_RSS, i32, c_int);
+            libc_const_eq!(RLIMIT_NPROC, i32, c_int);
+            libc_const_eq!(RLIMIT_NOFILE, i32, c_int);
+            libc_const_eq!(RLIMIT_MEMLOCK, i32, c_int);
+            libc_const_eq!(RLIMIT_AS, i32, c_int);
+            libc_const_eq!(RLIMIT_LOCKS, i32, c_int);
+            libc_const_eq!(RLIMIT_SIGPENDING, i32, c_int);
+            libc_const_eq!(RLIMIT_MSGQUEUE, i32, c_int);
+            libc_const_eq!(RLIMIT_NICE, i32, c_int);
+            libc_const_eq!(RLIMIT_RTPRIO, i32, c_int);
+            libc_const_eq!(RLIMIT_RTTIME, i32, c_int);
         };
     };
 }
@@ -5788,10 +5831,9 @@ const PIDFD_SIGNAL_PROCESS_GROUP: i64 = 1 << 2;
 /// `repr(transparent)` の `i64`、`libc` は `c_long`。`size_of`・`align_of` で照合)、`SockFprog.filter` の
 /// `*const`(`libc` は `*mut`。レイアウトは同じ)。
 ///
-/// `target_env = "gnu"` に限るもの: `ioctl`(musl の `request` は `int`)・`prlimit`(musl の `resource` は `int`)・
-/// `StatFs.f_flags` の位置(`libc` の gnu の `statfs` の非公開 `f_spare` の先頭。出典は glibc
-/// `sysdeps/unix/sysv/linux/bits/statfs.h` で、`f_frsize` の直後 = 80)。core は musl 向けに CI でビルドしないため
-/// musl は未照合のまま残る。
+/// `target_env = "gnu"` に限るもの: `ioctl`・`prlimit` の関数型(理由は `gnu_fns` のコメント)。
+/// `StatFs.f_flags` の位置は gnu では非公開の `f_spare` の先頭(glibc `sysdeps/unix/sysv/linux/bits/statfs.h` で
+/// `f_frsize` の直後 = 80)、musl では公開フィールドと照合する。
 ///
 /// 対象外の構造体(`libc` 0.2.189 に対応物が無い。一次情報は Linux v6.12 の uapi ヘッダ):
 /// - `CapUserHeader`・`CapUserData`: include/uapi/linux/capability.h(supervisor の #1840 と同じ扱い)
@@ -6139,8 +6181,9 @@ mod libc_abi {
     #[cfg(feature = "exec-test-support")]
     const _: extern "C" fn(c_int) = super::sigterm_exit_handler;
 
-    // gnu に限るもの。musl は `ioctl` の `request` が `int`、`prlimit` の `resource` が `int` で型が違い、
-    // core は musl 向けに CI でビルドしないため未照合(読み替えで通さない)。
+    // musl は原型が glibc と違うため関数型を照合しない。LP64 では引数の受け渡しが一致する。
+    // - `ioctl`: `request` は musl が `int`、自前が `u64`。同じ整数レジスタで渡り、musl は下位 32 bit を読む(cmd は 32 bit)
+    // - `prlimit`: `resource` は musl も自前も `int` 幅。`rlimit` は `RLimit64` と同じ配置(構造体の照合)
     #[cfg(target_env = "gnu")]
     mod gnu_fns {
         use super::{c_int, c_ulong};

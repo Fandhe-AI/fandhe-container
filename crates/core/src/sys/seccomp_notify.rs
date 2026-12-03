@@ -104,13 +104,19 @@ mod libc_abi {
         libc_const_eq!(POLLERR, i16, c_short);
         libc_const_eq!(POLLHUP, i16, c_short);
     };
-    // `Ioctl` 型は環境で変わる（gnu は `c_ulong`、musl は `c_int` で負になり得る）ため gnu に限る。
+    // `Ioctl` 型は環境で変わる（gnu は `c_ulong`、musl は `c_int`）ため節を分ける。
     #[cfg(target_env = "gnu")]
     const _: () = {
         use libc::c_ulong;
         libc_const_eq!(SECCOMP_IOCTL_NOTIF_RECV, u64, c_ulong);
         libc_const_eq!(SECCOMP_IOCTL_NOTIF_SEND, u64, c_ulong);
         libc_const_eq!(SECCOMP_IOCTL_NOTIF_ID_VALID, u64, c_ulong);
+    };
+    #[cfg(all(target_env = "musl", target_arch = "aarch64"))]
+    const _: () = {
+        libc_musl_ioctl_eq!(SECCOMP_IOCTL_NOTIF_RECV);
+        libc_musl_ioctl_eq!(SECCOMP_IOCTL_NOTIF_SEND);
+        libc_musl_ioctl_eq!(SECCOMP_IOCTL_NOTIF_ID_VALID);
     };
 
     // ---- 構造体と `extern "C"` 関数の型（#1849・#1837） ----
@@ -165,13 +171,12 @@ mod libc_abi {
         assert!(offset_of!(Ucred, gid) == offset_of!(libc::ucred, gid));
     };
 
-    // `MsgHdr`・`CmsgHdr`: `libc::msghdr`・`libc::cmsghdr`。gnu に限る。musl は `msg_iovlen`・`msg_controllen`・
-    // `cmsg_len` を `int` / `socklen_t` と非公開のパディングで持つ一方、自前はカーネルの `user_msghdr` に合わせた
-    // `size_t` のため、フィールドが公開されている gnu でだけオフセットまで照合する（core は musl 向けに CI で
-    // ビルドしないため musl は未照合）。名前の対応は `name` = `msg_name`・`namelen` = `msg_namelen`・
+    // `MsgHdr`・`CmsgHdr`: `libc::msghdr`・`libc::cmsghdr`。自前はカーネルの `user_msghdr` に合わせた
+    // `size_t`。musl は `msg_iovlen`・`msg_controllen`・`cmsg_len` が 32 bit と非公開のパディングのため、
+    // 大きさ・境界・公開フィールドの位置だけを比べる。名前の対応は `name` = `msg_name`・`namelen` = `msg_namelen`・
     // `iov` = `msg_iov`・`iovlen` = `msg_iovlen`・`control` = `msg_control`・`controllen` = `msg_controllen`・
     // `flags` = `msg_flags`、`len` = `cmsg_len`・`level` = `cmsg_level`・`kind` = `cmsg_type`。
-    #[cfg(target_env = "gnu")]
+    #[cfg(any(target_env = "gnu", all(target_env = "musl", target_arch = "aarch64")))]
     const _: () = {
         use super::{CmsgHdr, MsgHdr};
         assert!(size_of::<MsgHdr>() == size_of::<libc::msghdr>());
@@ -185,7 +190,11 @@ mod libc_abi {
         assert!(offset_of!(MsgHdr, flags) == offset_of!(libc::msghdr, msg_flags));
 
         assert!(size_of::<CmsgHdr>() == size_of::<libc::cmsghdr>());
+        // musl は `cmsg_len` が 32 bit で境界が 4。自前の 8 はカーネルの `size_t` に合わせたもので、より厳しい。
+        #[cfg(target_env = "gnu")]
         assert!(align_of::<CmsgHdr>() == align_of::<libc::cmsghdr>());
+        #[cfg(target_env = "musl")]
+        assert!(align_of::<CmsgHdr>() >= align_of::<libc::cmsghdr>());
         assert!(offset_of!(CmsgHdr, len) == offset_of!(libc::cmsghdr, cmsg_len));
         assert!(offset_of!(CmsgHdr, level) == offset_of!(libc::cmsghdr, cmsg_level));
         assert!(offset_of!(CmsgHdr, kind) == offset_of!(libc::cmsghdr, cmsg_type));

@@ -61,35 +61,28 @@ crates/cli の対象外: `REAP_LIMIT`（`Duration`。FFI ではない）、`mask
 
 ## musl の扱い（#3103）
 
-決定: crates/core・crates/net の musl（`x86_64-unknown-linux-musl`・`aarch64-unknown-linux-musl`）は libc 照合の対象外とする（MVM-4・REPAIR-7・REPAIR-12・MS-6）。core・supervisor・cli の aarch64 musl は #2274（MAC-4）で `cross-target-check` に型検査（`cfg(test)` の const 評価を含む）を足した。net・x86_64 musl・gnu 限定の項目の musl 節は対象外のまま（新しいジョブ・check-run も足さない）。`StatFs` の `__fsword_t` の照合は gnu に移し、musl は公開の `f_flags` を直接照合する。supervisor の `time_t` の照合は musl でも残し、非推奨警告は `cfg_attr` で許す。
+決定（#4772・2026-11-13 のオーナー承認。MVM-4・REPAIR-7・REPAIR-12）: gnu に限っていた照合に `aarch64-unknown-linux-musl` の節を足す。ゲスト向けの cli・supervisor（#2275・MAC-4）が musl の静的リンクで core・net をリンクし、自前の宣言を musl の libc に渡すため。core は #4824 で足した。supervisor・cli（#4825）と net（#4827）はまだ足していない。
 
-根拠:
+- `x86_64-unknown-linux-musl` は対象外。再検討の条件は、x86_64 musl の配布物が加わったとき
+- musl の節は `cfg(all(target_env = "musl", target_arch = "aarch64"))` に限る
+- 評価は `cross-target-check` の型検査で行う（新しいジョブ・check-run は足さない）。`compile_error!` 等で musl のビルドを禁じることはしない
+- supervisor の `time_t` の照合は musl でも残し、非推奨警告は `cfg_attr` で許す
+- net の製品コードに `target_env` の分岐は無い。照合側は `sys/holder.rs` の `MsgHdr` と `sys/dial.rs` の `ioctl` の関数型を gnu に限る
 
-- musl の配布ターゲットは crates/guest-init（`aarch64-unknown-linux-musl`）だけで、guest-init は std のみ（`cargo tree -p fandhe-container-guest-init -e normal --target aarch64-unknown-linux-musl` は自身だけ。core・net を引かない）。
-- core・net を使う crate（cli・supervisor・cri・oci・plugin-cri・plugin-mcp）はすべて gnu の Linux 向けで、配布物の生成（`release.yml`）は発火条件を無効化中。
+分類ごとの照合の形:
 
-musl に関係する分岐の一覧:
+- 定数: musl の型に合わせて値を比べる。musl の `Ioctl` は `c_int` で `_IOR` の値（`TIOCGPTN` など）が負になるため、符号なし 32 bit を経て `u64` へ広げる
+- 構造体: 大きさ・境界・公開フィールドの位置を比べる。非公開のパディングは比べない
+- 関数の型: 原型が glibc と違うものは照合しない。LP64 の呼び出し規約で受け渡しが一致する理由をコメントに書く
 
-- 製品コードに `cfg(target_env = "musl")` の分岐は無い。宣言は glibc の原型に合わせてあり、musl との差（`ioctl` の `request` など）は各宣言のコメントに書いてある。
-- core の照合のうち `cfg(target_env = "gnu")` に限ったもの: `libc_consts_checks!` の gnu 節（`BINDERFS_SUPER_MAGIC`・`NS_GET_*`・`TIOCGPTN`・`TIOCSPTLCK`・`TIOCSCTTY`・`TIOCGWINSZ`・`TIOCSWINSZ`・`RLIMIT_*`・`PTRACE_CONT`）、`seccomp_notify.rs` の ioctl 定数 3 件、`libc_abi` の `StatFs.f_flags`、`ioctl`・`prlimit` の関数型、`MsgHdr`・`CmsgHdr`。
-- net の製品コードに `target_env` の分岐は無い。照合側では `sys/holder.rs` の `MsgHdr` の照合だけを `cfg(target_env = "gnu")` に限る（core の `seccomp_notify` と同じ扱い。musl の `msghdr` は非公開のパディングと型が glibc と違うため）。他の照合は arch の cfg のみ。
+core の aarch64 musl の照合（gnu 限定だった項目の分）:
 
-gnu 限定の分岐を残す理由: 外すと musl では型の違い（`c_int`・非公開フィールド）で通らないか、`as` の読み替えで通すことになり照合の意味が無くなる。gnu に限る形は、将来 musl を採るときに musl の節を足す土台にもなる。`compile_error!` 等で musl のビルドを機械的に禁じることはしない（製品挙動の変更になり、本 issue の範囲外）。
-
-手元の確認（commit 315e25aa。`aarch64-unknown-linux-musl` のみ。`x86_64-unknown-linux-musl` は toolchain に入っておらず未確認）:
-
-| 確認 | 結果 |
-| ---- | ---- |
-| `cargo check -p fandhe-container-net --all-targets --target aarch64-unknown-linux-musl` | 成功 |
-| `cargo check -p fandhe-container-core --lib --bins --target aarch64-unknown-linux-musl` | 成功 |
-| `cargo check -p fandhe-container-core --all-targets --target aarch64-unknown-linux-musl`（#2274 の修正前） | 失敗。`StatFs` の照合の `libc::__fsword_t`（gnu にしか無い）が E0425。名前解決で止まるため、その先の `const` 評価で musl に食い違いがあるかは未確認 |
-
-再検討の条件: musl で core・net をリンクする crate・配布物が加わったとき。その場合の作業案（採否・CI の追加はオーナー承認事項で、未実施）:
-
-- `cross-target-check` の既存ジョブにステップとして `cargo check` / `cargo clippy -p fandhe-container-core -p fandhe-container-net --all-targets --all-features --target <musl target>` を足す（新しいジョブ・check-run は増やさない）
-- `__fsword_t` の照合を gnu に限り、musl の `--all-targets` を通す（#2274 で実施済み）
-- musl の節を照合に足す（`c_int` の `Ioctl`・`resource`、`msghdr` の非公開パディング）
-- 製品の宣言（`ioctl` の `request` 型など）を musl に合わせて cfg で分けるかを判断する
+| 場所 | 照合 | 対象外と理由 |
+| ---- | ---- | ------------ |
+| `sys.rs` の `libc_consts_checks!` | 定数 28 件（`NS_GET_*` 4・`SIOC*` 2・`TIOC*` 5・`PTRACE_CONT`・`RLIMIT_*` 16） | `BINDERFS_SUPER_MAGIC`（musl の `libc` に無い） |
+| `sys/seccomp_notify.rs` | 定数 3 件（`SECCOMP_IOCTL_NOTIF_*`）、構造体 2 種（`MsgHdr`・`CmsgHdr`） | `CmsgHdr` の境界の完全一致（musl は `cmsg_len` が 32 bit で 4、自前はカーネルの `size_t` に合わせた 8。自前が musl 以上であることを比べる） |
+| `sys.rs` の `libc_abi` | `StatFs.f_flags` の位置（musl では公開フィールド。#2274） | 関数型 2 件（`ioctl`・`prlimit`。理由は `gnu_fns` のコメント） |
+| `seccomp.rs` の試験 | なし | io_uring の番号 3 件（実行時の試験で、型検査の段では評価されない） |
 
 ## 手元での評価の確認（#1838）
 
@@ -150,16 +143,16 @@ crates/plugin（#1843）は `sys.rs` の末尾の `libc_abi`（cfg ごとの子�
 
 crates/core の syscall 番号（#1847）の対象外（理由は照合モジュール `libc_abi` のコメント）: 対応外アーキテクチャの `consts` と `seccomp_notify` の対応外側（`ArchSysNo::UNSUPPORTED` で番号を持たない）、x32・ILP32（`target_pointer_width = "64"` の cfg で対応外）。照合は x86_64 と aarch64 の `consts` の 30 件ずつと `SYS_SECCOMP`（`sys/seccomp_notify.rs`）の各 1 件で、値は既存の `ArchSysNo::get` と試験専用の `SyscallNumber::raw` を通す `const fn` で読み、`sysno` の型の保証は変えない。
 
-crates/core の番号以外の定数（#1848）: 照合は `const` 評価で、試験専用の `libc_const_eq!`（両辺の型を引数で明記し `as i128` で比べる。64 bit 以下の整数では値を切り詰めず、`libc` の型が変われば E0308 で表に出る）を使う。x86_64 と aarch64 の `consts` は名前が同じ 186 件ずつ（`SYS_*`・`SUPPORTED` を除く）で、一覧 `libc_consts_checks!` を各 arch の `consts::libc_abi` から展開して 167 件ずつ照合し、19 件は `libc` に対応物が無く対象外（fs magic 6 件・`ST_VALID`・bpf 6 件・`KCMP_VM`・`KEXEC_SEGMENT_MAX`・Landlock 3 件・`LINUX_CAPABILITY_VERSION_3`。一次情報は `libc_consts_checks!` のコメント）。167 件のうち 27 件（`Ioctl` 型の `NS_GET_*`・`TIOCGPTN`・`TIOCSPTLCK`・`TIOCSCTTY`・`TIOCGWINSZ`・`TIOCSWINSZ`〔後者 3 件は #3758〕、`RLIMIT_*`、`PTRACE_CONT`、`BINDERFS_SUPER_MAGIC`）は `libc` の型が環境で変わる、または gnu にしか無いため `target_env = "gnu"` に限る（musl は `c_int` で `TIOCGPTN` が負になり、読み替えで通さない。core は musl 向けに CI でビルドしない。「musl の扱い（#3103）」参照）。名前が違う対応は `OPEN_TREE_AT_*`・`MOUNT_SETATTR_AT_*`（`libc` は `AT_EMPTY_PATH`・`AT_RECURSIVE`）、`PROC_MAGIC`（`PROC_SUPER_MAGIC`）、`DEVPTS_MAGIC`（`DEVPTS_SUPER_MAGIC`）、`ENOENT_ERRNO`・`EPERM_ERRNO`。`consts` の外は `sys.rs` 最上位の `libc_abi` で 9 件（`AT_FDCWD`・`TMPFS_MAGIC`・`PROC_MAGIC`・`DEVPTS_MAGIC`・`SIG_DFL`・`SIG_ERR`・`SIG_IGN`・`PIDFD_SIGNAL_PROCESS_GROUP`・`renameat2` 内の `RENAME_NOREPLACE`）、`sys/seccomp_notify.rs` で 18 件（ioctl の 3 件は gnu のみ）、`sys/macos.rs` の定数（最上位 4 件・`plugin_fs` 20 件・`audit_fs` 3 件・`process` 14 件。一覧は下の「`sys/macos.rs` の照合範囲」）〔#3096 で `AT_SYMLINK_NOFOLLOW`・`S_IFMT`・`S_IFREG`・`S_IFDIR`・`S_IFLNK` の 5 件を追加〕を照合する（`sys/bpf.rs` に照合できる定数は無い。内部の上限と方針値のみ）。対象外の方針値・試験の固定値は `sys.rs` 最上位の `libc_abi` のコメントに列挙した。macOS の `ACL_TYPE_EXTENDED`・`ACL_FIRST_ENTRY` は `libc` の apple に定義が無く未照合のまま残る（Apple SDK の `sys/acl.h` との照合は #2369 から未了）。`libc` の dev-dependency は macOS の照合のため `cfg(target_os = "linux")` から `cfg(unix)` に広げた（版・`Cargo.lock` は不変）。値をわざとずらして評価が失敗することを、そのまま比べる `O_NOFOLLOW`（aarch64）、広げて比べる `MOUNT_ATTR_NODEV`、gnu の ioctl `TIOCGPTN`、名前が違う `MOUNT_SETATTR_AT_RECURSIVE`、`consts` の外の `PROC_MAGIC`、`seccomp_notify` の `SO_PASSCRED`、macOS の `plugin_fs::F_GETPATH` で確認した（いずれも E0080）。
+crates/core の番号以外の定数（#1848）: 照合は `const` 評価で、試験専用の `libc_const_eq!`（両辺の型を引数で明記し `as i128` で比べる。64 bit 以下の整数では値を切り詰めず、`libc` の型が変われば E0308 で表に出る）を使う。x86_64 と aarch64 の `consts` は名前が同じ 196 件ずつ（`SYS_*`・`SUPPORTED` を除く）で、一覧 `libc_consts_checks!` を各 arch の `consts::libc_abi` から展開して 177 件ずつ照合し、19 件は `libc` に対応物が無く対象外（fs magic 6 件・`ST_VALID`・bpf 6 件・`KCMP_VM`・`KEXEC_SEGMENT_MAX`・Landlock 3 件・`LINUX_CAPABILITY_VERSION_3`。一次情報は `libc_consts_checks!` のコメント）。177 件のうち 29 件（`SIOCGIFFLAGS`・`SIOCSIFFLAGS`、`Ioctl` 型の `NS_GET_*`・`TIOCGPTN`・`TIOCSPTLCK`・`TIOCSCTTY`・`TIOCGWINSZ`・`TIOCSWINSZ`〔後者 3 件は #3758〕、`RLIMIT_*`、`PTRACE_CONT`、`BINDERFS_SUPER_MAGIC`）は `libc` の型が環境で変わる、または gnu にしか無いため、gnu の節（29 件）と aarch64 musl の節（28 件）に分ける（「musl の扱い（#3103）」参照）。名前が違う対応は `OPEN_TREE_AT_*`・`MOUNT_SETATTR_AT_*`（`libc` は `AT_EMPTY_PATH`・`AT_RECURSIVE`）、`PROC_MAGIC`（`PROC_SUPER_MAGIC`）、`DEVPTS_MAGIC`（`DEVPTS_SUPER_MAGIC`）、`ENOENT_ERRNO`・`EPERM_ERRNO`。`consts` の外は `sys.rs` 最上位の `libc_abi` で 9 件（`AT_FDCWD`・`TMPFS_MAGIC`・`PROC_MAGIC`・`DEVPTS_MAGIC`・`SIG_DFL`・`SIG_ERR`・`SIG_IGN`・`PIDFD_SIGNAL_PROCESS_GROUP`・`renameat2` 内の `RENAME_NOREPLACE`）、`sys/seccomp_notify.rs` で 18 件（ioctl の 3 件は gnu と aarch64 musl で節を分ける）、`sys/macos.rs` の定数（最上位 4 件・`plugin_fs` 20 件・`audit_fs` 3 件・`process` 14 件。一覧は下の「`sys/macos.rs` の照合範囲」）〔#3096 で `AT_SYMLINK_NOFOLLOW`・`S_IFMT`・`S_IFREG`・`S_IFDIR`・`S_IFLNK` の 5 件を追加〕を照合する（`sys/bpf.rs` に照合できる定数は無い。内部の上限と方針値のみ）。対象外の方針値・試験の固定値は `sys.rs` 最上位の `libc_abi` のコメントに列挙した。macOS の `ACL_TYPE_EXTENDED`・`ACL_FIRST_ENTRY` は `libc` の apple に定義が無く未照合のまま残る（Apple SDK の `sys/acl.h` との照合は #2369 から未了）。`libc` の dev-dependency は macOS の照合のため `cfg(target_os = "linux")` から `cfg(unix)` に広げた（版・`Cargo.lock` は不変）。値をわざとずらして評価が失敗することを、そのまま比べる `O_NOFOLLOW`（aarch64）、広げて比べる `MOUNT_ATTR_NODEV`、gnu の ioctl `TIOCGPTN`、名前が違う `MOUNT_SETATTR_AT_RECURSIVE`、`consts` の外の `PROC_MAGIC`、`seccomp_notify` の `SO_PASSCRED`、macOS の `plugin_fs::F_GETPATH` で確認した（いずれも E0080）。
 
 crates/core の `mount`・`syscall`・`ioctl`・`prctl`・`sendfile`・`poll` の extern 宣言は LP64 の x86_64・aarch64 だけで宣言し、それ以外は `unsupported_ffi`（`-1` / `ENOSYS` 相当を返すスタブ）に倒す（#3202・MVM-4・SUP-6）。照合の cfg は宣言の cfg と一致させる。
 
-crates/core の構造体と関数の型（#1849）: 照合は `sys.rs` 最上位の `libc_abi`（構造体 7 種〔`RLimit64`・`SockaddrNl`・`PollFd`・`StatFs`・`MountAttr`・`SockFprog`・`WinSize`〔#3758〕〕と `SyscallNumber`・`BpfInstruction` のサイズ、関数 32 件・`sendfile` の型〔`off_t *`・`size_t`・`ssize_t`。#2759〕）、`sys/seccomp_notify.rs` の `libc_abi`（構造体 5 種〔`SeccompData`・`SeccompNotif`・`SeccompNotifResp`・`IoVec`・`Ucred`〕と gnu の `MsgHdr`・`CmsgHdr`、関数 5 件）、`sys/macos.rs`（関数 5 件〔`geteuid`・`fsync`、`plugin_fs` の可変長 `openat`・`fcntl` と `fstatat`〕と `plugin_fs` の構造体 `Stat`〔64 bit inode 版の `libc::stat` とサイズ・配置を照合。x86_64 の `fstatat$INODE64` の `link_name` は型で検査できない。#3096〕。`process` と `audit_fs` を含む全体は「`sys/macos.rs` の照合範囲」）で、いずれも `const` 評価。構造体は `size_of`・`align_of` とフィールドのオフセット、関数は同じ関数ポインタ型への自前と `libc` の代入で照合する。対象外と扱い（理由は `libc_abi` の doc）は次のとおり。
+crates/core の構造体と関数の型（#1849）: 照合は `sys.rs` 最上位の `libc_abi`（構造体 7 種〔`RLimit64`・`SockaddrNl`・`PollFd`・`StatFs`・`MountAttr`・`SockFprog`・`WinSize`〔#3758〕〕と `SyscallNumber`・`BpfInstruction` のサイズ、関数 32 件・`sendfile` の型〔`off_t *`・`size_t`・`ssize_t`。#2759〕）、`sys/seccomp_notify.rs` の `libc_abi`（構造体 7 種〔`SeccompData`・`SeccompNotif`・`SeccompNotifResp`・`IoVec`・`Ucred`・`MsgHdr`・`CmsgHdr`〕、関数 5 件）、`sys/macos.rs`（関数 5 件〔`geteuid`・`fsync`、`plugin_fs` の可変長 `openat`・`fcntl` と `fstatat`〕と `plugin_fs` の構造体 `Stat`〔64 bit inode 版の `libc::stat` とサイズ・配置を照合。x86_64 の `fstatat$INODE64` の `link_name` は型で検査できない。#3096〕。`process` と `audit_fs` を含む全体は「`sys/macos.rs` の照合範囲」）で、いずれも `const` 評価。構造体は `size_of`・`align_of` とフィールドのオフセット、関数は同じ関数ポインタ型への自前と `libc` の代入で照合する。対象外と扱い（理由は `libc_abi` の doc）は次のとおり。
 
 - 対象外（`libc` 0.2.189 に対応物が無い）: `CapUserHeader`・`CapUserData`（capability.h）、`LandlockRulesetAttr`・`LandlockPathBeneathAttr`（landlock.h。サイズとオフセットは実行時の試験が照合）、`sys/bpf.rs` の `BpfProgLoadAttr`・`BpfProgAttachAttr`・`BpfProgQueryAttr`（`union bpf_attr`。bpf.h）、`ControlBuf`・`SendControlBuf`（バイトの入れ物。`cmsghdr` への整列だけ確認）。macOS の `acl_*` 6 件は `libc` の apple に宣言が無く `libc` とは照合しない（SDK の `sys/acl.h` とは一致。「一次情報との照合」の節。#4784）
 - 型の綴りの違いで ABI は同じ: `prlimit` の `resource`（自前 `i32`・`libc` は `c_uint`。自前を `u32` に揃えるかはオーナー判断で `sys` の本体は変えていない）、`syscall` の第 1 引数（`SyscallNumber` は `repr(transparent)` の `i64`。`size_of`・`align_of` で `c_long` と照合）、`SockFprog.filter` の `*const`（`libc` は `*mut`）、自前の構造体を指すポインタ（`fstatfs`・`sendto`・`recvfrom`・`poll`・`prlimit`・`sendmsg`・`recvmsg`。ポインタ先の型を別々に書き、構造体の同一性は構造体の照合が保証する）
-- 一部だけの照合: `StatFs.f_flags` は gnu の `libc::statfs` で非公開の `f_spare` の先頭にあるため、gnu に限り `f_frsize` のオフセット + 1 語（80）で照合。`BpfInstruction` は `seccomp` の非公開フィールドのため `libc::sock_filter` とサイズ・アラインメントだけ。`SockaddrNl.nl_pad` は `nl_family` の直後で代替
-- gnu に限る（musl は core を CI でビルドしないため未照合。「musl の扱い（#3103）」参照）: `ioctl`・`prlimit`、`MsgHdr`・`CmsgHdr`（musl は `size_t` でなく `int` / `socklen_t` と非公開のパディング）
+- 一部だけの照合: `StatFs.f_flags` は gnu の `libc::statfs` で非公開の `f_spare` の先頭にあるため `f_frsize` のオフセット + 1 語（80）で、musl では公開フィールドの位置で照合。`BpfInstruction` は `seccomp` の非公開フィールドのため `libc::sock_filter` とサイズ・アラインメントだけ。`SockaddrNl.nl_pad` は `nl_family` の直後で代替
+- gnu に限る（「musl の扱い（#3103）」参照）: `ioctl`・`prlimit` の関数型
 - 値をわざとずらして評価が失敗することを、`MountAttr` のフィールド順の入れ替え（x86_64 で E0080）と `kill` の期待型の変更（aarch64 で E0308）で確認した（ずらした変更はコミットしていない）
 
 `sys/macos.rs` の照合範囲（#4048・#2429・#3630・#3096。件数は実ファイルの各 `libc_abi` を正とする）:

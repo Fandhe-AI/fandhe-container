@@ -99,7 +99,6 @@ pub(crate) enum Disposition {
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-#[cfg_attr(target_env = "musl", allow(dead_code))]
 mod layout {
     /// glibc の `struct sigaction`（LP64 の x86_64 / aarch64 共通。152 バイト）。
     ///
@@ -122,6 +121,8 @@ mod layout {
     /// `SIGCHLD`（x86_64 / aarch64 とも 17。`asm-generic/signal.h`・`arch/x86/include/uapi/asm/signal.h`）。
     pub(super) const SIGCHLD: i32 = 17;
 
+    // 以下の関数は `imp` とその試験だけが使う。照合だけの musl では置かない。
+    #[cfg(target_env = "gnu")]
     pub(super) fn empty() -> SigAction {
         SigAction {
             handler: 0,
@@ -132,6 +133,7 @@ mod layout {
     }
 
     /// `sigs` を `sa_mask` に立てる。`__sigmask`・`__sigword`（`bits/sigsetops.h`）と同じ規則。範囲外は None。
+    #[cfg(target_env = "gnu")]
     pub(super) fn mask_of(sigs: &[i32]) -> Option<[u64; 16]> {
         let mut mask = [0u64; 16];
         for &sig in sigs {
@@ -143,7 +145,7 @@ mod layout {
 
     /// 読み戻し照合用: `sa_mask` の先頭 word だけ。Linux のカーネルは 8 バイト（`_NSIG` = 64 ビット）しか
     /// 読み書きせず、glibc の読み戻しは word 1 以降を未初期化にし得るため、初期化が保証された先頭だけを返す。
-    #[cfg(test)]
+    #[cfg(all(test, target_env = "gnu"))]
     pub(super) fn mask_first_word(a: &SigAction) -> u64 {
         a.mask[0]
     }

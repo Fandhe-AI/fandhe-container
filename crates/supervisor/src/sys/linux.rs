@@ -2326,6 +2326,8 @@ mod tests {
         // 相手を閉じた: POLLHUP。
         let (c, d) = UnixStream::pair().expect("pair");
         drop(d);
+        // 並列の他の試験の fork 子は、exec まで `d` の複製を持つ。複製が全部閉じた通知を待ってから見る（#5003）。
+        poll_revents([c.as_fd()], events, std::time::Duration::from_secs(5)).unwrap();
         let r = poll_revents_now(c.as_fd(), events).unwrap();
         assert_ne!(r & POLL_HUP, 0, "{r:#x}");
     }

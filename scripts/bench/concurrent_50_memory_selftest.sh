@@ -397,6 +397,14 @@ expect_eq "ok-behavior" "CORE-9,SUP-1" "$(jq -r '.behavior | join(",")' "$out")"
 expect_eq "ok-no-path-leak" 0 "$(grep -c -F "$work" "$out" || true)"
 expect_eq "ok-no-residual" 0 "$(alive_stub_count)"
 
+# --- 1b. 終わったプロセスの /proc を読んでも、スクリプトごと終わらず「読めない」として呼び出し側へ返る（#5069。bash 5.2） ---
+read_proc_src="$(sed -n '/^read_proc() {/,/^}/p' "$target")"
+gone="$("$bash_bin" -c "set -euo pipefail
+${read_proc_src}
+probe() { read_proc \"\$1\" || return 1; }
+if probe \"\$1\"; then echo readable; else echo unreadable; fi" _ "$work/no-such-pid/status" 2>&1 || true)"
+expect_eq "read-proc-gone" unreadable "$gone"
+
 # --- 2. 出力が check-bench-regression.sh のスキーマと互換 ---
 cat >"$work/baseline.json" <<'JSON'
 {

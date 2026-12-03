@@ -128,6 +128,8 @@ pub mod user_db;
 pub mod user_scope;
 #[cfg(all(unix, feature = "vm-keeper"))]
 pub mod vm_keeper;
+#[cfg(target_os = "linux")]
+mod wake;
 
 // 単体試験の一時領域の親を tmpfiles の flock 走査から守る共有部品（#3141・CORE-5・REPAIR-12）。
 // 利用者が Linux 限定のため Linux の試験ビルドだけで取り込む。試験専用で製品・rlib に影響しない。

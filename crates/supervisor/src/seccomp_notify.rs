@@ -63,7 +63,7 @@ pub const RECORD_QUEUE_CAPACITY: usize = 64;
 pub const RECORD_RATE_PER_SEC: u32 = 20;
 /// トークンバケットのバースト（一度に記録できる件数）。
 pub const RECORD_BURST: u32 = 64;
-/// listener を待つ 1 回の長さ（停止フラグを見る間隔）。
+/// listener を待つ 1 回の長さ（停止フラグと、未報告の集計を見る間隔）。
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// 集計の構造化ログを出す最小間隔。
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -166,6 +166,10 @@ pub trait NotifySource: Send + 'static {
     type Id: Copy + Send + 'static;
     /// 最大 `timeout` 待つ。
     fn wait(&self, timeout: Duration) -> Result<Ready, SourceError>;
+    /// 別スレッドから [`Self::wait`] を戻らせる口。返す供給元には、静かな間の `wait` に期限なし（`Duration::MAX`）を渡す。
+    fn waker(&self) -> Option<Box<dyn Fn() + Send>> {
+        None
+    }
     /// 通知を 1 件受け取る（対象が消えていれば `None`）。
     fn receive(&self) -> Result<Option<(Self::Id, Notified)>, SourceError>;
     /// 通知が応答待ちか（cookie 検証）。
@@ -470,6 +474,7 @@ fn settle_in_flight<S: NotifySource>(
     source: &S,
     counters: &Counters,
     in_flight: &mut VecDeque<InFlight<S::Id>>,
+    last_record: &mut Option<Receiver<()>>,
 ) {
     while let Some(front) = in_flight.front() {
         match front.finished.try_recv() {
@@ -487,6 +492,7 @@ fn settle_in_flight<S: NotifySource>(
         }
         if let Some(done) = in_flight.pop_front() {
             respond(source, counters, done.id);
+            *last_record = Some(done.finished);
         }
     }
 }
@@ -514,11 +520,14 @@ fn listener_main<S: NotifySource>(
     jobs: &SyncSender<Job>,
     counters: &Counters,
     stop: &AtomicBool,
+    idle_wait: Duration,
 ) {
     let mut bucket = Bucket::new(config.rate_per_sec, config.burst, Instant::now());
     let mut reported = CounterSnapshot::default();
     let mut last_report = Instant::now();
     let mut in_flight: VecDeque<InFlight<S::Id>> = VecDeque::new();
+    // 最後に応答した通知の記録の完了（recorder は FIFO なので、これが済めばそれ以前も済んでいる）。
+    let mut last_record: Option<Receiver<()>> = None;
     // 供給元が閉じた後は、完了待ちの分だけ期限まで見届けてから終わる(対象は既にいないが記録は残す)。
     let mut closing = false;
     loop {
@@ -526,7 +535,7 @@ fn listener_main<S: NotifySource>(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        settle_in_flight(source, counters, &mut in_flight);
+        settle_in_flight(source, counters, &mut in_flight, &mut last_record);
         // 応答を送れなくなったら終了して listener を閉じる(取りこぼした通知を保持し続けない。fail-closed)。
         if counters.respond_broken.load(Ordering::Acquire) {
             break;
@@ -538,10 +547,17 @@ fn listener_main<S: NotifySource>(
             std::thread::sleep(IN_FLIGHT_POLL);
             continue;
         }
-        let wait = if in_flight.is_empty() {
+        let wait = if !in_flight.is_empty() {
+            IN_FLIGHT_POLL
+        } else if last_record
+            .as_ref()
+            .is_some_and(|r| matches!(r.try_recv(), Err(TryRecvError::Empty)))
+            || !report_events(counters.snapshot(), reported).is_empty()
+        {
+            // これから増える集計と、まだ出していない集計を、次の通知を待たずに出す（REPAIR-4）。
             POLL_INTERVAL
         } else {
-            IN_FLIGHT_POLL
+            idle_wait
         };
         match source.wait(wait) {
             Ok(Ready::Readable) => {}
@@ -705,6 +721,7 @@ fn submit_record(
 /// 動作中の 2 本のスレッド。
 struct Live {
     stop: Arc<AtomicBool>,
+    wake: Option<Box<dyn Fn() + Send>>,
     listener: JoinHandle<()>,
     recorder: JoinHandle<()>,
     counters: Arc<Counters>,
@@ -762,6 +779,12 @@ impl SeccompNotifyHub {
         self.quiesce();
         let counters = Arc::new(Counters::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = source.waker();
+        let idle_wait = if wake.is_some() {
+            Duration::MAX
+        } else {
+            POLL_INTERVAL
+        };
         let (jobs_tx, jobs_rx) = sync_channel::<Job>(self.config.queue_capacity);
         let thread_err = |_e: std::io::Error| {
             TraitError::new(
@@ -785,7 +808,9 @@ impl SeccompNotifyHub {
             std::thread::Builder::new()
                 .name("seccomp-notify".into())
                 .spawn(move || {
-                    listener_main(&source, &resolve, config, &jobs_tx, &counters, &stop);
+                    listener_main(
+                        &source, &resolve, config, &jobs_tx, &counters, &stop, idle_wait,
+                    );
                     // source（listener fd）と jobs_tx をここで閉じる。以後カーネルは待機中の syscall を ENOSYS にする。
                 })
                 .map_err(thread_err)
@@ -796,6 +821,7 @@ impl SeccompNotifyHub {
         };
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(Live {
             stop,
+            wake,
             listener,
             recorder,
             counters,
@@ -849,11 +875,15 @@ const QUIESCE_TIMEOUT: Duration = Duration::from_secs(2);
 fn stop_and_join(live: Live, timeout: Duration) -> CounterSnapshot {
     let Live {
         stop,
+        wake,
         listener,
         recorder,
         counters,
     } = live;
     stop.store(true, Ordering::Release);
+    if let Some(wake) = wake {
+        wake();
+    }
     let deadline = Instant::now() + timeout;
     let listener_done = join_within(listener, timeout);
     // listener が終わると jobs_tx が閉じ、recorder は残りの依頼を処理して終わる。
@@ -1086,20 +1116,52 @@ impl<'a> ExecResponder<'a> {
 
 #[cfg(target_os = "linux")]
 mod real {
-    use super::{Notified, NotifySource, Ready, Responded, SourceError};
+    use super::{Notified, NotifySource, POLL_INTERVAL, Ready, Responded, SourceError};
+    use crate::wake::Waker;
     use fandhe_container_core::exec::{
         DenyOutcome, ListenerReadiness, NotificationId, SeccompListener,
     };
+    use std::io;
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// core の `SeccompListener` を [`NotifySource`] として使うアダプタ。
-    pub struct ListenerSource(pub SeccompListener);
+    pub struct ListenerSource {
+        listener: SeccompListener,
+        waker: Option<Arc<Waker>>,
+    }
+
+    impl ListenerSource {
+        /// 同期の応答者（`ExecResponder`）向け。待ちを起こす口は持たない。
+        pub fn new(listener: SeccompListener) -> Self {
+            Self {
+                listener,
+                waker: None,
+            }
+        }
+
+        /// 専用スレッド向け。口を作れなければ、定期的に起きる待ち方に戻るだけで監視は成り立つ。
+        pub(super) fn with_waker(listener: SeccompListener) -> Self {
+            Self {
+                listener,
+                waker: Waker::new().ok().map(Arc::new),
+            }
+        }
+    }
 
     impl NotifySource for ListenerSource {
         type Id = NotificationId;
 
-        fn wait(&self, timeout: Duration) -> Result<Ready, SourceError> {
-            self.0
+        fn wait(&self, mut timeout: Duration) -> Result<Ready, SourceError> {
+            if let Some(waker) = &self.waker {
+                timeout = match waker.wait(self.listener.as_fd(), timeout) {
+                    // 通知と閉鎖の読み分けは core に任せる（待たずに見る）。
+                    Ok(_) => Duration::ZERO,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(Ready::Idle),
+                    Err(_) => timeout.min(POLL_INTERVAL),
+                };
+            }
+            self.listener
                 .wait(timeout)
                 .map(|r| match r {
                     ListenerReadiness::Readable => Ready::Readable,
@@ -1109,8 +1171,13 @@ mod real {
                 .map_err(|_| SourceError)
         }
 
+        fn waker(&self) -> Option<Box<dyn Fn() + Send>> {
+            let waker = Arc::clone(self.waker.as_ref()?);
+            Some(Box::new(move || waker.wake()))
+        }
+
         fn receive(&self) -> Result<Option<(NotificationId, Notified)>, SourceError> {
-            self.0
+            self.listener
                 .receive()
                 .map(|n| {
                     n.map(|n| {
@@ -1128,11 +1195,11 @@ mod real {
         }
 
         fn is_pending(&self, id: NotificationId) -> Result<bool, SourceError> {
-            self.0.is_pending(id).map_err(|_| SourceError)
+            self.listener.is_pending(id).map_err(|_| SourceError)
         }
 
         fn deny_eperm(&self, id: NotificationId) -> Result<Responded, SourceError> {
-            self.0
+            self.listener
                 .deny_eperm(id)
                 .map(|o| match o {
                     DenyOutcome::Sent => Responded::Sent,
@@ -1153,7 +1220,7 @@ impl SeccompNotifyHub {
         &self,
         listener: fandhe_container_core::exec::SeccompListener,
     ) -> Result<(), TraitError> {
-        self.attach_source(real::ListenerSource(listener))
+        self.attach_source(ListenerSource::with_waker(listener))
     }
 }
 
@@ -1486,6 +1553,55 @@ mod tests {
         // 1 件目は recorder が取り（late）、2 件目がキューに入り（late）、残りは満杯で間引かれる。
         assert_eq!(snap.late + snap.suppressed, 6);
         assert!(snap.suppressed >= 3, "{snap:?}");
+    }
+
+    /// SUP-1・REPAIR-4・#5082: 起こす口がある供給元では、集計を出し終えた後は期限なしで待ち、停止は口で起こす。
+    #[test]
+    fn sup1_quiet_listener_waits_until_woken() {
+        struct Quiet {
+            first: Mutex<Option<(u64, Notified)>>,
+            waits: std::sync::mpsc::Sender<Duration>,
+            wake: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl NotifySource for Quiet {
+            type Id = u64;
+            fn wait(&self, t: Duration) -> Result<Ready, SourceError> {
+                if self.first.lock().unwrap().is_some() {
+                    return Ok(Ready::Readable);
+                }
+                let _ = self.waits.send(t);
+                let woken = self.wake.0.lock().unwrap();
+                drop(self.wake.1.wait_timeout_while(woken, t, |w| !*w).unwrap());
+                Ok(Ready::Idle)
+            }
+            fn waker(&self) -> Option<Box<dyn Fn() + Send>> {
+                let wake = Arc::clone(&self.wake);
+                Some(Box::new(move || {
+                    *wake.0.lock().unwrap() = true;
+                    wake.1.notify_all();
+                }))
+            }
+            fn receive(&self) -> Result<Option<(u64, Notified)>, SourceError> {
+                Ok(self.first.lock().unwrap().take())
+            }
+            fn is_pending(&self, _: u64) -> Result<bool, SourceError> {
+                Ok(true)
+            }
+            fn deny_eperm(&self, _: u64) -> Result<Responded, SourceError> {
+                Ok(Responded::Sent)
+            }
+        }
+        let (waits, seen) = std::sync::mpsc::channel();
+        let h = hub(Arc::new(Sink::default()), NotifyConfig::default());
+        let source = Quiet {
+            first: Mutex::new(Some((1, n(7)))),
+            waits,
+            wake: Arc::default(),
+        };
+        h.attach_with(source, identity()).unwrap();
+        while seen.recv_timeout(Duration::from_secs(10)).unwrap() != Duration::MAX {}
+        let snap = h.finish(Duration::from_secs(10)).expect("live");
+        assert_eq!((snap.recorded, snap.late), (1, 0));
     }
 
     /// REPAIR-5: 停止要求で、通知が来ていなくてもスレッドが終わり、`finish` が期限内に戻る。

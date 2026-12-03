@@ -563,7 +563,7 @@ impl SignalSlot {
             .retain_mut(|w| now < w.expires && !w.handle.is_dead());
     }
 
-    /// 預かっている終了購読の数（試験と計測用）。
+    /// 預かっている終了購読の数（accept ループが定期的に起きるかを決める。試験と計測にも使う）。
     pub fn exit_watcher_count(&self) -> usize {
         self.lock().exit_watchers.len()
     }

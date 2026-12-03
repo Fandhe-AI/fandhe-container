@@ -32,14 +32,13 @@
 //! 残る問題: `sendmsg` が成功した直後にクライアントが期限切れで接続を閉じると、`stdin_once` の端は渡った後に
 //! カーネルが閉じる（コンテナは EOF を受ける）。絶対期限とクライアントの余裕で窓を小さくするが、なくせない。
 //!
-//! サーバスレッドは停止可能（`accept` の non-blocking ポーリング）。restart の再 launch の再構成（#2043）で
-//! スレッドを止める必要が出たときの口である。
+//! サーバスレッドは接続か停止の合図でだけ起きる（終了購読を預かる間だけ、整理のため定期的にも起きる。#5082）。
+//! 停止は、restart の再 launch の再構成（#2043）でスレッドを止める必要が出たときの口である。
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -58,6 +57,8 @@ use super::protocol::{
 };
 use super::target::{ExitWatchHandle, SignalSlot, TakenInput, wait_reply};
 use crate::logs::TapStreams;
+use crate::sys::POLL_GONE_MASK;
+use crate::wake::Waker;
 
 /// 1 要求の種類（計測の操作名を分けるため。REPAIR-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +98,7 @@ pub struct ServeConfig {
     pub write_timeout: Duration,
     /// 送信期限の後に、返信を待つ猶予。
     pub reply_grace: Duration,
-    /// accept のポーリング間隔（停止要求を見る間隔でもある）。
+    /// 終了購読を整理する間隔と、`accept` に失敗したときの再試行の間隔（接続と停止の合図はこの間隔を待たない）。
     pub poll_interval: Duration,
 }
 
@@ -576,7 +577,7 @@ fn absolute_deadline_within(
 
 /// accept ループのスレッドとその停止の口。`Drop` で停止を要求して期限つきで join する。
 pub struct ControlServer {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Waker>,
     done: std::sync::mpsc::Receiver<()>,
     handle: Option<JoinHandle<()>>,
 }
@@ -612,7 +613,7 @@ impl ControlServer {
         guards: Option<Arc<ExecGuardPool>>,
     ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Waker::new()?);
         let (done_tx, done) = channel();
         let thread_stop = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
@@ -638,7 +639,7 @@ impl ControlServer {
 
     /// 停止を要求し、期限つきで終了を待つ。
     pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.wake();
         let Some(handle) = self.handle.take() else {
             return;
         };
@@ -659,7 +660,7 @@ impl ControlServer {
     /// 停止を要求し、`timeout` 内にスレッドが終わったことを確かめて join する（[`Self::shutdown`] と違い、
     /// 止まらなければ `false` を返して切り離さない。呼び出し側は再 launch をしない。#2043・REPAIR-5）。
     fn stop_confirmed(&mut self, timeout: Duration) -> bool {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.wake();
         let Some(handle) = self.handle.take() else {
             return true;
         };
@@ -840,11 +841,11 @@ fn accept_loop(
     slot: &SignalSlot,
     expected_uid: u32,
     config: &ServeConfig,
-    stop: &AtomicBool,
+    stop: &Waker,
     observer: &ControlObserver,
     guards: Option<&Arc<ExecGuardPool>>,
 ) {
-    while !stop.load(Ordering::SeqCst) {
+    while !stop.is_woken() {
         // 接続が続く間も期限切れ・相手が閉じた終了購読の fd が残らないよう、毎周回で整理する（#3683・REPAIR-5）。
         slot.prune_exit_watchers(Instant::now());
         match listener.accept() {
@@ -874,7 +875,18 @@ fn accept_loop(
                 );
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(config.poll_interval);
+                // 定期的に起きる必要があるのは、終了購読を整理する間だけ（#5082）。
+                let timeout = if slot.exit_watcher_count() > 0 {
+                    config.poll_interval
+                } else {
+                    Duration::MAX
+                };
+                match stop.wait(listener.as_fd(), timeout) {
+                    Ok(revents) if revents & POLL_GONE_MASK == 0 => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    // listener の異常や待てないターゲットでは、立ったままの事象で全力ループしない。
+                    _ => std::thread::sleep(config.poll_interval),
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {

@@ -791,7 +791,7 @@ mod control_ffi {
         // SAFETY（宣言そのものの妥当性）: `ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags)`。同上。
         fn recvmsg(fd: i32, msg: *mut Msghdr, flags: i32) -> isize;
         // SAFETY（宣言そのものの妥当性）: `int poll(struct pollfd *fds, nfds_t nfds, int timeout)`（`nfds_t` は Linux の
-        // glibc / musl の LP64 で `unsigned long` = u64）。stream-exec の要求元の消滅の検知（#4166）だけに使う。
+        // glibc / musl の LP64 で `unsigned long` = u64）。`poll_revents` だけが呼ぶ（#4166・#5082）。
         fn poll(fds: *mut Pollfd, nfds: u64, timeout: i32) -> i32;
     }
 
@@ -810,23 +810,24 @@ mod control_ffi {
     pub(super) const POLLNVAL: i16 = 0x0020;
     pub(super) const POLLRDHUP: i16 = 0x2000;
 
-    /// `fd` を `poll(timeout = 0)` で 1 回だけ見て、立っている `revents` を返す（待たない）。`EINTR` は `Interrupted`。
-    pub(super) fn poll_revents_now(
-        fd: std::os::fd::BorrowedFd<'_>,
+    /// `fds` を 1 回の `poll(2)` で最大 `timeout` 待ち、それぞれの `revents` を返す。`EINTR` は `Interrupted`。
+    pub(super) fn poll_revents<const N: usize>(
+        fds: [std::os::fd::BorrowedFd<'_>; N],
         events: i16,
-    ) -> io::Result<i16> {
-        use std::os::fd::AsRawFd as _;
-        let mut pfd = Pollfd {
+        timeout: std::time::Duration,
+    ) -> io::Result<[i16; N]> {
+        let mut pfds = fds.map(|fd| Pollfd {
             fd: fd.as_raw_fd(),
             events,
             revents: 0,
-        };
-        // SAFETY: `pfd` は `#[repr(C)]` の 8 バイト 1 要素で、この関数のスタック上にあり呼び出しの間有効かつ排他的。
-        // `nfds` は 1、`timeout` は 0 でブロックしない。`fd` は借用で開いている。カーネルは `revents` にだけ書く。
+        });
+        let timeout_ms = i32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+        // SAFETY: `pfds` は `#[repr(C)]` の 8 バイトの要素が `N` 個並ぶ配列で、この関数のスタック上にあり呼び出しの間
+        // 有効かつ排他的。`nfds` は同じ `N`。各 fd は `fds` の借用で開いている。カーネルは `revents` にだけ書く。
         // 本モジュールは LP64 の x86_64 / aarch64 でのみコンパイルされ、`nfds_t` は u64。
-        let rc = unsafe { poll(&raw mut pfd, 1, 0) };
+        let rc = unsafe { poll(pfds.as_mut_ptr(), N as u64, timeout_ms) };
         check(i64::from(rc))?;
-        Ok(pfd.revents)
+        Ok(pfds.map(|pfd| pfd.revents))
     }
 
     /// `struct iovec`（LP64 で 16 バイト）。
@@ -1347,10 +1348,11 @@ mod control_ffi {
     pub(super) const POLLNVAL: i16 = 0x0020;
     pub(super) const POLLRDHUP: i16 = 0x2000;
 
-    pub(super) fn poll_revents_now(
-        _fd: std::os::fd::BorrowedFd<'_>,
+    pub(super) fn poll_revents<const N: usize>(
+        _fds: [std::os::fd::BorrowedFd<'_>; N],
         _events: i16,
-    ) -> io::Result<i16> {
+        _timeout: std::time::Duration,
+    ) -> io::Result<[i16; N]> {
         Err(unsupported_control())
     }
 }
@@ -1418,7 +1420,18 @@ pub(crate) const POLL_HUP: i16 = control_ffi::POLLHUP;
 /// `events` には `POLLRDHUP` を含めること（要求しないと返らない）。失敗（`EINTR` 等）は `Err` で、呼び出し側が
 /// 「取り消さない」に倒す。LP64 の x86_64 / aarch64 以外は `Unsupported`。
 pub(crate) fn poll_revents_now(fd: BorrowedFd<'_>, events: i16) -> io::Result<i16> {
-    control_ffi::poll_revents_now(fd, events)
+    poll_revents([fd], events, std::time::Duration::ZERO).map(|[revents]| revents)
+}
+
+/// `fds` のどれかが準備できるまで `poll(2)` で最大 `timeout` 待ち、それぞれの `revents` を返す（期限切れはすべて 0）。
+/// `timeout` はミリ秒へ切り上げ、`i32::MAX` ミリ秒（約 24 日）で頭打ちにする。`EINTR` は `Interrupted` で返す。
+/// LP64 の x86_64 / aarch64 以外は `Unsupported`。
+pub(crate) fn poll_revents<const N: usize>(
+    fds: [BorrowedFd<'_>; N],
+    events: i16,
+    timeout: std::time::Duration,
+) -> io::Result<[i16; N]> {
+    control_ffi::poll_revents(fds, events, timeout)
 }
 
 /// UNIX ドメインソケットへ non-blocking で 1 回だけ接続を試みる（制御チャネルのクライアント。#2058・REPAIR-5）。

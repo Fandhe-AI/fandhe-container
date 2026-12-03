@@ -148,8 +148,9 @@ jobs:
         timeout-minutes: 2
         run: |
           set -euo pipefail
+          # stdout には実行したコマンド行も出るため、レポートは OUTPUT で受ける
           make concurrent-memory-report OWN_RESULT="${OUT_DIR}/own.json" DOCKER_RESULT="${OUT_DIR}/docker.json" \
-            > "${OUT_DIR}/report.json"
+            OUTPUT="${OUT_DIR}/report.json"
           jq -r '.comparison as $c | .results.docker.trial_results as $t |
             "## 50 containers started at once: aggregate PSS, fandhe vs Docker",
             "",

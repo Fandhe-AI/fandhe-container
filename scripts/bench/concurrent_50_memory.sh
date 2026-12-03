@@ -1514,10 +1514,11 @@ fi
 # --- メモリ値の読み取り（読めない・数値でないものは 0 として足さず失敗にする） ---
 
 # procfs のファイルを lseek せず一度に読み、PROC_TEXT へ入れる。read の行読みは lseek で戻るたびに中身が
-# 作り直され、前の行（State・FDSize・Rss など）の桁が変わると行がずれて読めるため。
+# 作り直され、前の行（State・FDSize・Rss など）の桁が変わると行がずれて読めるため。$(<file) は使わない。
+# bash 5.2 では、プロセスが終わって開けないときに set -e でスクリプトごと無言で終わるため（#5069）。
 read_proc() { # <file>
   PROC_TEXT=""
-  { PROC_TEXT="$(<"$1")"; } 2>/dev/null
+  { PROC_TEXT="$(cat -- "$1")"; } 2>/dev/null
 }
 
 # <file> <key> → 値を READ_KB へ。0 = 成功、1 = 読めない／キー無し、3 = 数値でない。

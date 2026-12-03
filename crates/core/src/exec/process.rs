@@ -133,6 +133,7 @@ use super::pty::{self, ExecPtySender, WindowSize};
 use super::rlimits::apply_rlimits;
 use super::rootfs::PreparedRootfs;
 use super::sealed_copy::{SealPolicy, check_not_on_noexec_mount, seal_entrypoint_copy};
+use super::seccomp_listener::wait_readable;
 use super::stages::{LaunchNotReady, LaunchReady};
 use super::sysctls::{self, SysctlPlan};
 use super::{
@@ -4177,7 +4178,7 @@ impl PreparedLaunchFailure {
     }
 }
 
-/// 待ちのポーリング間隔。
+/// pidfd で終了を待てないときのポーリング間隔。
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// `wait_timeout` に渡せる最大値（`Instant` の加算オーバーフローを避けるための丸め）。
 const WAIT_TIMEOUT_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -4215,10 +4216,13 @@ pub enum SignalDelivery {
 }
 
 /// `Mutex` の中身。`kills_sent` は実際に送った `SIGKILL` の回数（高々 1。テストの照合用）。
+/// `reap_attempts` は `waitpid` を呼んだ回数（待機中の起床の照合用。CORE-8・SUP-1）。
 #[derive(Debug)]
 struct ReapCell {
     state: ReapState,
     kills_sent: u32,
+    #[cfg(test)]
+    reap_attempts: u32,
 }
 
 /// 回収を観測した結果（終了状態と、期限超過の `SIGKILL` の後だったか）。
@@ -4405,6 +4409,8 @@ impl ContainerChild {
             reap: Mutex::new(ReapCell {
                 state: ReapState::Running,
                 kills_sent: 0,
+                #[cfg(test)]
+                reap_attempts: 0,
             }),
         }
     }
@@ -4459,7 +4465,8 @@ impl ContainerChild {
     /// - ハンドルを消費しない（`&self`）。`waitpid` / `kill` が失敗して `Err` で戻っても回収状態は
     ///   変わらず、呼び出し元は同じハンドルで再試行（kill・回収）できる
     ///
-    /// `waitpid(WNOHANG)` を 10ms 間隔でポーリングする（`EINTR` でも毎回期限を確認する）。
+    /// 待っている間は pidfd の通知で起きる。pidfd が無い環境では `waitpid(WNOHANG)` を 10ms 間隔で
+    /// ポーリングする（どちらも `EINTR` でも毎回期限を確認する）。
     /// `timeout` は 7 日に丸める。
     pub fn wait_timeout(&self, timeout: Duration) -> Result<ChildExit, ExecError> {
         const STAGE: IsolationStage = IsolationStage::Wait;
@@ -4670,6 +4677,10 @@ impl ContainerChild {
             }
             ReapState::Running | ReapState::Killed => {}
         }
+        #[cfg(test)]
+        {
+            cell.reap_attempts += 1;
+        }
         Self::apply_wait(cell, sys::wait_pid_nohang(self.pid))
     }
 
@@ -4727,8 +4738,12 @@ impl ContainerChild {
         Ok(None)
     }
 
-    /// `deadline` まで回収をポーリングする。観測できれば `Some`、期限なら `None`。
+    /// `deadline` まで回収を待つ。観測できれば `Some`、期限なら `None`。
+    ///
+    /// アイドル時に CPU を使わないよう、子の終了か期限まで pidfd で待つ（CORE-8・SUP-1）。待てるのは 1 回だけで、
+    /// 戻った後も回収できず期限も残っていれば（pidfd の異常）ポーリングへ退避し、空回りしない。
     fn poll_until(&self, deadline: Instant) -> Result<Option<Observed>, ExecError> {
+        let mut pidfd = self.pidfd();
         loop {
             if let Some(observed) = self.try_reap()? {
                 return Ok(Some(observed));
@@ -4738,7 +4753,10 @@ impl ContainerChild {
             if now >= deadline {
                 return Ok(None);
             }
-            std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline - now));
+            match pidfd.take().map(|fd| wait_readable(fd, deadline)) {
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline - now)),
+            }
         }
     }
 }
@@ -6809,6 +6827,35 @@ mod tests {
             Some(ChildExit::Exited(6))
         );
         assert_eq!(reap_snapshot(&handle).1, 0);
+    }
+
+    /// CORE-8・SUP-1・#5072: 終了しない子を待つ間は起きない。`waitpid` は待つ前と期限の後の 2 回だけ。
+    #[test]
+    fn core8_wait_for_exit_does_not_wake_while_the_child_runs() {
+        let handle = ContainerChild::new(spawn_sh("exec sleep 30"));
+        assert!(handle.pidfd().is_some());
+        let exit = handle.wait_for_exit(Duration::from_millis(300)).unwrap();
+        let attempts = handle.lock().reap_attempts;
+        handle.kill_and_reap(Duration::from_secs(10)).unwrap();
+        assert_eq!((exit, attempts), (None, 2));
+    }
+
+    /// REPAIR-5・#5072: 子が動いているのに読み取り可能な fd でも空回りせず、10ms 間隔のポーリングで期限まで待つ。
+    #[test]
+    fn repair5_wait_for_exit_does_not_spin_on_a_readable_fd() {
+        let readable = std::fs::File::open("/dev/null").unwrap().into();
+        let handle = ContainerChild::from_pidfd_result(spawn_sh("exec sleep 30"), Ok(readable));
+        let exit = handle.wait_for_exit(Duration::from_millis(100)).unwrap();
+        let attempts = handle.lock().reap_attempts;
+        // `sleep` は指定より早く戻らないので、100ms では待ちの前の 2 回と刻みごとの 10 回が上限。
+        assert!(attempts <= 12, "attempts={attempts}");
+        assert_eq!(exit, None);
+        // 差し替えた fd へは送れないので pid へ送る（未回収の自分の子）。
+        sys::kill_pid(handle.pid(), Signal::Kill).unwrap();
+        assert_eq!(
+            handle.wait_timeout(Duration::from_secs(10)).unwrap(),
+            ChildExit::Signaled(9)
+        );
     }
 
     /// CORE-2・OCI-6（TASK-30.1）: 未回収の子へ SIGTERM を送ると `Delivered`、子は `Signaled(15)` で回収され、

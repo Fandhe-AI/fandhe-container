@@ -956,6 +956,7 @@ for ((n = 1; n <= total; n++)); do
   fi
   start1="$REPLY_START"
   track_pid "$old_pid" "$start1"
+  now_us; w0="$REPLY_US"
   up_cs; up0="$REPLY_CS"
   end_cs=$((up0 + timeout_s * 100))
   # 計測開始時刻は同一性の再照合（sig_same_proc 内）の前に取る。再照合の所要時間は observed に含まれるが
@@ -981,10 +982,14 @@ for ((n = 1; n <= total; n++)); do
     nap "$poll_s"
   done
   up_cs; up1="$REPLY_CS"
+  now_us; w1="$REPLY_US"
   d_wall=$((t1 - t0))
   d_up=$(((up1 - up0) * 10000))
-  diff=$((d_wall - d_up))
-  [ "${diff#-}" -le 50000 ] || fail "clock changed during trial $n (wall and monotonic clocks disagree)"
+  # 単調時計の経過が、壁時計の経過の下限 t0-t1（単調時計を読む 2 点の内側）と上限 w0-w1（外側）の間に収まるかで
+  # 照合する。2 つの時計を読む間に CPU を取られた時間は上下限の幅に入るので、時計の変更とは数えない（#5105）。
+  if [ "$d_up" -lt $((d_wall - 50000)) ] || [ "$d_up" -gt $((w1 - w0 + 50000)) ]; then
+    fail "clock changed during trial $n (wall and monotonic clocks disagree)"
+  fi
   new_pid="$ST_PID"
   # 観測時: 新 pid が生存し launcher の子孫であること（SUP-3。state.json だけ残って新プロセスが既に終了した試行は採用しない）。
   # 計測区間（t1）の外で行うのでレイテンシには含まれない。起動時刻を控えて確定時に再照合する。

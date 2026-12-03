@@ -15,7 +15,7 @@
 //! `tests::libc_abi_fixtures`。方式は `docs/design/ffi-libc-check.md`）。
 //!
 //! # 構造体レイアウトと定数（一次情報）
-//! - Linux（`target_env = "gnu"` の glibc のみ。x86_64 / aarch64 とも同一）: `bits/sigaction.h` の `struct sigaction` は
+//! - Linux（glibc の x86_64 / aarch64 と musl の aarch64 で同一）: `bits/sigaction.h` の `struct sigaction` は
 //!   `{ sa_handler(8), sa_mask(__sigset_t = unsigned long[16] = 128), sa_flags(int, 後ろに 4 パディング), sa_restorer(8) }`
 //!   で 152 バイト。`SA_RESTART` = 0x10000000・`SA_RESETHAND` = 0x80000000（`asm-generic/signal-defs.h`）。
 //! - macOS: xnu の `sys/signal.h` の `struct sigaction` は `{ __sigaction_u(8), sa_mask(sigset_t = u32), sa_flags(int) }`
@@ -29,12 +29,11 @@
 //!   なお Linux のカーネルは `sa_mask` の先頭 8 バイトだけを読み書きし、glibc の読み戻しは残りの word に未初期化の値を
 //!   入れ得るため、読み戻しの照合は word 0 に限る。
 //! - `SA_NOCLDWAIT`: Linux 0x2（`asm-generic/signal-defs.h`）・macOS 0x20（xnu `bsd/sys/signal.h`）。
-//! - musl（対象外）: 公開 `struct sigaction`（musl `include/signal.h`。handler の union・`sa_mask`・`sa_flags`・
+//! - musl（aarch64 だけ。#5071）: 公開 `struct sigaction`（musl `include/signal.h`。handler の union・`sa_mask`・`sa_flags`・
 //!   `sa_restorer` の順）は glibc と同じ並びで、「handler・flags・restorer・mask の順」なのは libc が
-//!   カーネルへ渡す内部の `struct k_sigaction`（musl `src/internal/ksigaction.h`）である。したがって
-//!   並びの差は除外理由ではない。除外するのは、musl の試験を CI でも実機でも実行していないため（3 OS 一級対応は
-//!   glibc の Linux と macOS の範囲。fail-closed）。aarch64 musl の並びと定数は型検査の段で照合する（`layout_libc_abi`）。
-//!   出典: musl v1.2.5 タグの上記 2 ファイル（`struct k_sigaction` は handler・flags・restorer・mask の順）。
+//!   カーネルへ渡す内部の `struct k_sigaction`（musl `src/internal/ksigaction.h`）である（出典: musl v1.2.5 タグ）。
+//!   aarch64 は macOS のゲストで動かす配布物の対象で、並びと定数を `libc` と照合する（`layout_libc_abi`）。
+//!   x86_64 musl は配布物が無く照合もしないため対象外（`Unsupported`）。
 //! - 上記以外の OS・アーキテクチャ・libc は構造体を持たず `Unsupported` を返す（他 OS の値を流用しない。fail-closed）。
 //!
 //! # 契約
@@ -87,20 +86,17 @@ pub(crate) enum Disposition {
     KeptIgnored,
 }
 
-// aarch64 musl では `libc` との照合（`layout_libc_abi`）のためだけに試験のときに置く。製品は `Unsupported` の `imp` を使う。
+// `layout`・`layout_libc_abi`・`imp`・`tests` の cfg は同じ条件に揃える。対象は `libc` と照合する gnu と aarch64 musl だけ。
 #[cfg(all(
     target_os = "linux",
-    any(
-        target_env = "gnu",
-        all(test, target_env = "musl", target_arch = "aarch64")
-    ),
+    any(target_env = "gnu", all(target_env = "musl", target_arch = "aarch64")),
     all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
 mod layout {
-    /// glibc の `struct sigaction`（LP64 の x86_64 / aarch64 共通。152 バイト）。
+    /// glibc・musl の `struct sigaction`（LP64 の x86_64 / aarch64 共通。152 バイト）。
     ///
     /// `handler` / `restorer` は `usize` のため x32 ABI・aarch64 ILP32 ではサイズが 152 にならず、
     /// この定義は選ばれない（`imp` の対応外版で `Unsupported`。#1700・REPAIR-2）。
@@ -121,8 +117,6 @@ mod layout {
     /// `SIGCHLD`（x86_64 / aarch64 とも 17。`asm-generic/signal.h`・`arch/x86/include/uapi/asm/signal.h`）。
     pub(super) const SIGCHLD: i32 = 17;
 
-    // 以下の関数は `imp` とその試験だけが使う。照合だけの musl では置かない。
-    #[cfg(target_env = "gnu")]
     pub(super) fn empty() -> SigAction {
         SigAction {
             handler: 0,
@@ -133,7 +127,6 @@ mod layout {
     }
 
     /// `sigs` を `sa_mask` に立てる。`__sigmask`・`__sigword`（`bits/sigsetops.h`）と同じ規則。範囲外は None。
-    #[cfg(target_env = "gnu")]
     pub(super) fn mask_of(sigs: &[i32]) -> Option<[u64; 16]> {
         let mut mask = [0u64; 16];
         for &sig in sigs {
@@ -145,7 +138,7 @@ mod layout {
 
     /// 読み戻し照合用: `sa_mask` の先頭 word だけ。Linux のカーネルは 8 バイト（`_NSIG` = 64 ビット）しか
     /// 読み書きせず、glibc の読み戻しは word 1 以降を未初期化にし得るため、初期化が保証された先頭だけを返す。
-    #[cfg(all(test, target_env = "gnu"))]
+    #[cfg(test)]
     pub(super) fn mask_first_word(a: &SigAction) -> u64 {
         a.mask[0]
     }
@@ -196,21 +189,17 @@ mod layout {
 
 /// `FORWARDED_SIGNALS` と `layout`（定数・`SigAction`）を `libc` と照合する試験専用モジュール（#1838・#4825・MVM-4・REPAIR-7）。
 ///
-/// 方針は `imp::libc_abi` と同じ。`imp` の無い aarch64 musl でも評価するため分けて置く。musl の製品は
-/// `Unsupported` の `imp` を使い、`layout` も `imp` の FFI 宣言（`sigaction`・`prctl` など）も持たない。
+/// 方針は `imp::libc_abi` と同じ。
 #[cfg(all(
     test,
     any(
         target_os = "macos",
         all(
             target_os = "linux",
-            any(
-                all(
-                    target_env = "gnu",
-                    target_pointer_width = "64",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ),
-                all(target_env = "musl", target_arch = "aarch64")
+            any(target_env = "gnu", all(target_env = "musl", target_arch = "aarch64")),
+            all(
+                target_pointer_width = "64",
+                any(target_arch = "x86_64", target_arch = "aarch64")
             )
         )
     )
@@ -269,7 +258,7 @@ mod layout_libc_abi {
     target_os = "macos",
     all(
         target_os = "linux",
-        target_env = "gnu",
+        any(target_env = "gnu", all(target_env = "musl", target_arch = "aarch64")),
         all(
             target_pointer_width = "64",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -348,7 +337,7 @@ mod imp {
         RECORDED.store(sig, std::sync::atomic::Ordering::SeqCst);
     }
 
-    // SAFETY（宣言そのものの妥当性）: `int prctl(int option, ...)`（glibc）。可変長引数として宣言する
+    // SAFETY（宣言そのものの妥当性）: `int prctl(int option, ...)`（glibc・musl とも）。可変長引数として宣言する
     // （非可変長で宣言して呼ぶと、可変長引数の渡し方が異なる ABI で未定義動作になる）。可変長部は
     // `unsigned long`（LP64 で u64）なので呼び出し側は u64 で渡す。
     #[cfg(target_os = "linux")]
@@ -737,7 +726,7 @@ mod imp {
     target_os = "macos",
     all(
         target_os = "linux",
-        target_env = "gnu",
+        any(target_env = "gnu", all(target_env = "musl", target_arch = "aarch64")),
         all(
             target_pointer_width = "64",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -835,7 +824,7 @@ pub(crate) fn bind_child_to_parent_lifetime(cmd: &mut std::process::Command) {
     }
 }
 
-// 対象は構造体レイアウトを確認済みの `imp`（実装側）と同じ cfg に揃える（musl 等の fail-closed 側を
+// 対象は構造体レイアウトを確認済みの `imp`（実装側）と同じ cfg に揃える（x86_64 musl 等の fail-closed 側を
 // 実装側の試験で検証したことにしない。PR #1572 事後監査の P3）。
 #[cfg(all(
     test,
@@ -843,7 +832,7 @@ pub(crate) fn bind_child_to_parent_lifetime(cmd: &mut std::process::Command) {
         target_os = "macos",
         all(
             target_os = "linux",
-            target_env = "gnu",
+            any(target_env = "gnu", all(target_env = "musl", target_arch = "aarch64")),
             all(
                 target_pointer_width = "64",
                 any(target_arch = "x86_64", target_arch = "aarch64")

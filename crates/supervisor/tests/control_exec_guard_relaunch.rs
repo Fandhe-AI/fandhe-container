@@ -421,6 +421,9 @@ fn sup3_repair5_guard_budget_survives_slow_accept_stop() {
     // Hello が届けば受け付け済みで、accept のスレッドは要求を待っている。
     let mut silent =
         UnixStream::connect(rig.root.join(rig.id.as_str()).join(CONTROL_SOCKET_NAME)).unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     silent.read_exact(&mut [0u8; 1]).unwrap();
     let started = Instant::now();
     rig.server.pause(Duration::from_secs(2)).unwrap();

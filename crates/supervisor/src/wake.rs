@@ -68,12 +68,16 @@ mod tests {
         assert_eq!(waker.wait(rx.as_fd(), timeout).unwrap(), 0);
         assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
 
+        // 合図でも期限切れでも 0 が返るので、期限より前に戻ったことも見る。
+        let limit = Duration::from_secs(5);
+        let started = Instant::now();
         tx.write_all(b"x").unwrap();
-        assert_eq!(waker.wait(rx.as_fd(), Duration::MAX).unwrap(), POLL_IN);
+        assert_eq!(waker.wait(rx.as_fd(), limit).unwrap(), POLL_IN);
 
         let (_tx, quiet) = UnixStream::pair().unwrap();
         waker.wake();
-        assert_eq!(waker.wait(quiet.as_fd(), Duration::MAX).unwrap(), 0);
-        assert_eq!(waker.wait(quiet.as_fd(), Duration::MAX).unwrap(), 0);
+        assert_eq!(waker.wait(quiet.as_fd(), limit).unwrap(), 0);
+        assert_eq!(waker.wait(quiet.as_fd(), limit).unwrap(), 0);
+        assert!(started.elapsed() < limit, "{:?}", started.elapsed());
     }
 }

@@ -1599,7 +1599,10 @@ mod tests {
             wake: Arc::default(),
         };
         h.attach_with(source, identity()).unwrap();
-        while seen.recv_timeout(Duration::from_secs(10)).unwrap() != Duration::MAX {}
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seen.recv_timeout(Duration::from_secs(10)).unwrap() != Duration::MAX {
+            assert!(Instant::now() < deadline, "listener kept a timer");
+        }
         let snap = h.finish(Duration::from_secs(10)).expect("live");
         assert_eq!((snap.recorded, snap.late), (1, 0));
     }

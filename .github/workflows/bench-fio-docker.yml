@@ -124,17 +124,6 @@ jobs:
           set -euo pipefail
           sudo make concurrent-memory BIN_DIR="${BIN_DIR}" BUNDLE="${BUNDLE}" TARGET=own RUN_AS="$(id -un)" \
             CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}" | tee "${OUT_DIR}/own.json" >/dev/null
-      # 失敗時はスクリプトが状態を残す。1 件目の状態・supervisor とコンテナのログの先頭を出す
-      - name: fandhe の失敗時のログ
-        if: failure()
-        timeout-minutes: 2
-        run: |
-          for f in $(find /tmp/fandhe-concurrent-user.*/state -type f -path '*fc-bench50-1-1[./]*' \
-              2>/dev/null | head -n 5); do
-            echo "== ${f}"
-            head -c 4096 "${f}"
-            echo
-          done
       - name: Docker の集約メモリ（50 コンテナ）
         timeout-minutes: 25
         run: |

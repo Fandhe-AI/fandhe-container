@@ -237,7 +237,7 @@ make concurrent-memory-report OWN_RESULT=<own の出力> DOCKER_RESULT=<docker �
 - 後始末は SIGTERM → SIGKILL のまま（CLI の `stop` へは未切り替え。root の本スクリプトからは `RUN_AS` の利用者へ降格して呼ぶ配線が要るため。別 issue）
 - 集計の対象は supervisor を根とする子孫全体（コンテナ側プロセスを含む）。コンテナ側プロセスは環境変数を継承しないため、所有の証明は生存中に記録した pid・起動時刻の同一性で行う
 - 出力の読み方・SUP-1（Docker の 80% 以下）の判定は #219 の担当。スクリプトは合否を出さない
-- CI の参考値: `.github/workflows/bench-fio-docker.yml`（`workflow_dispatch` のみ）の `concurrent-memory` job が、ubuntu の GitHub ホステッド runner で own・docker・report を順に回し、PSS の中央値と Docker 比を Step Summary と artifact に出す（#5057）。両側とも runner の `sleep` だけの rootfs を使い、`OUTPUT` は使わず stdout を受ける。仮想機の値で #219 の判定には使わない
+- CI の参考値: `.github/workflows/bench-fio-docker.yml`（`workflow_dispatch` のみ）の `concurrent-memory` job が、ubuntu の GitHub ホステッド runner で own・docker・report を順に回し、PSS の中央値と Docker 比を Step Summary と artifact に出す（#5057）。両側とも静的リンクの `sleep` 1 個だけの同じ rootfs を使う（runner の `sleep` は uutils の multicall で、コンテナ内では起動を拒む）。仮想機の値で #219 の判定には使わない
 - 終了コード: 0 = 全試行 N/N 起動、1 = 計測失敗、2 = 引数エラー（bundle の複製失敗を含む）、3 = 前提欠如（非 root 実行・降格の不一致〔`demotion-mismatch`〕・対象の利用者の user マネージャの bus が無い）、4 = 後始末失敗（残存プロセス・スコープ・利用者の一時ディレクトリ、利用者の領域の root 所有ファイル）
 
 ## 実行後の確認

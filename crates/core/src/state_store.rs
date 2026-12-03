@@ -2919,6 +2919,8 @@ mod platform_tests {
         let waiter = open_lock(&path);
         lock_file_until(&waiter, Instant::now() + Duration::from_secs(5)).unwrap();
         releaser.join().unwrap();
+        // こちらも明示 unlock で解放する（並列の fork 子が複製を持つ間は、close だけでは解放されない。#5074）。
+        waiter.unlock().unwrap();
         drop(waiter);
         // 解放済みなら即座に取れる。
         let again = open_lock(&path);

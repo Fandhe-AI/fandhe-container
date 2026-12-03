@@ -935,6 +935,9 @@ mod tests {
         assert!(requester_gone(&helper), "half-closed peer");
         let (helper, plugin) = pair();
         drop(plugin);
+        // 並列の他の試験の fork 子は、exec まで `plugin` の複製を持つ。全部閉じた通知を待ってから見る（#5003）。
+        let events = sys::POLL_IN | sys::POLL_RDHUP;
+        sys::poll_revents([helper.as_fd()], events, Duration::from_secs(5)).unwrap();
         assert!(requester_gone(&helper), "closed peer");
     }
 

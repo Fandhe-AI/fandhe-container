@@ -129,8 +129,8 @@ jobs:
         if: failure()
         timeout-minutes: 2
         run: |
-          for f in $(find /tmp/fandhe-concurrent-user.*/state/@supervisor-logs \
-              /tmp/fandhe-concurrent-user.*/state/@container-logs -type f 2>/dev/null | head -n 3); do
+          find /tmp/fandhe-concurrent-user.*/state -maxdepth 3 2>/dev/null | head -n 30
+          for f in $(find /tmp/fandhe-concurrent-user.*/state -type f -path '*fc-bench50-1-1[./]*' 2>/dev/null | head -n 5); do
             echo "== ${f}"
             head -c 4096 "${f}"
             echo

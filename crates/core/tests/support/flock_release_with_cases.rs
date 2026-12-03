@@ -9,6 +9,7 @@
 use crate::flock_release::{
     LockRelease, release_lock_file, release_lock_file_with, shared_case_dir,
 };
+use crate::flock_release_cases::assert_lock_released_by_close;
 use std::cell::Cell;
 use std::fs::{File, TryLockError};
 use std::path::Path;
@@ -59,7 +60,7 @@ fn repair1_oci5_4566_release_with_unlock_failure_still_closes() {
     file.try_lock().unwrap();
     let result = release_lock_file_with(file, |_| Err(std::io::Error::other("injected")));
     assert_eq!(result, LockRelease::UnlockFailed);
-    assert!(open(&path).try_lock().is_ok());
+    assert_lock_released_by_close(&path);
 }
 
 /// 製品の入口 `release_lock_file` は実際に unlock するので、複製 fd が生きていてもロックが外れる。

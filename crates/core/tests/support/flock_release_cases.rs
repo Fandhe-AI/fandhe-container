@@ -12,11 +12,13 @@
 //!
 //! 各 crate は `crate::flock_release::shared_case_dir(tag)` を試験専用で用意する（一時ディレクトリの作り方が
 //! crate ごとに違うため、本ファイルの外に置く）。規則を変えるときは本ファイルと 6 か所を同じ PR で直す。
-//! 詳細は `docs/design/flock-release-audit.md`。待ちは無く、すべて `try_lock`（待たない）で判定する。
+//! 詳細は `docs/design/flock-release-audit.md`。判定は `try_lock`（待たない）で行う。例外は
+//! close だけで外れることの照合で、並列の試験の fork が複製を持つ間は外れないため、期限つきで待つ（#5106）。
 
 use crate::flock_release::{ExplicitUnlockFile, shared_case_dir};
 use std::fs::{File, TryLockError};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 fn open(path: &Path) -> File {
     std::fs::OpenOptions::new()
@@ -25,6 +27,21 @@ fn open(path: &Path) -> File {
         .write(true)
         .open(path)
         .expect("open lock file")
+}
+
+/// close だけで外すロックが取れるまで、期限つきで `try_lock` をやり直す。期限切れは失敗にする。
+/// 同じ試験バイナリの別の試験が fork した子は、exec か終了まで複製 fd を持つ（#5106・REPAIR-12）。
+pub(crate) fn assert_lock_released_by_close(path: &Path) {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        match open(path).try_lock() {
+            Ok(()) => return,
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("lock was not released by close: {e:?}"),
+        }
+    }
 }
 
 /// 陽性対照: 素の `File` は drop（close）だけでは、複製 fd が残る間ロックが外れない。
@@ -42,7 +59,7 @@ fn repair1_oci5_4566_plain_close_keeps_lock_while_duplicate_alive() {
         Err(TryLockError::WouldBlock)
     ));
     drop(dup);
-    assert!(open(&path).try_lock().is_ok());
+    assert_lock_released_by_close(&path);
 }
 
 /// `new` は包むだけで、生きている間はロックを保持し、drop で外れる。

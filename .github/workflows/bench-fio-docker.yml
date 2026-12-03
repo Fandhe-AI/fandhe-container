@@ -124,7 +124,12 @@ jobs:
           set -euo pipefail
           # TEMP-DEBUG
           sed -i 's|verify_demotion "$i" \|\| return 1|verify_demotion "$i" \|\| { grep -E "^(Uid\|Gid\|Groups\|State):" "$proc/${pids[i]}/status" >\&2; echo "want $ra_uid $ra_gid $ra_groups" >\&2; cat "$proc/${pids[i]}/cgroup" >\&2; return 1; }|' scripts/bench/concurrent_50_memory.sh
-          grep -n 'TEMPDBG\|want \$ra_uid' scripts/bench/concurrent_50_memory.sh
+          grep -n 'want \$ra_uid' scripts/bench/concurrent_50_memory.sh
+          for k in 1 2 3 4 5; do
+            sudo make concurrent-memory BIN_DIR="${BIN_DIR}" BUNDLE="${BUNDLE}" TARGET=own RUN_AS="$(id -un)" \
+              CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}" >/dev/null 2>"${RUNNER_TEMP}/dbg$k.err" \
+              && echo "dbg run $k ok" || { echo "dbg run $k rc=$?"; grep -v '^$' "${RUNNER_TEMP}/dbg$k.err" | tail -n 30; }
+          done
           sudo make concurrent-memory BIN_DIR="${BIN_DIR}" BUNDLE="${BUNDLE}" TARGET=own RUN_AS="$(id -un)" \
             CONCURRENT_MEMORY_TIMEOUT="${CONCURRENT_MEMORY_TIMEOUT}" | tee "${OUT_DIR}/own.json" >/dev/null
       # 失敗時はスクリプトが状態を残す。1 件目の状態・supervisor とコンテナのログの先頭を出す

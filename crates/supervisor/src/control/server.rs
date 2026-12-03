@@ -19,7 +19,7 @@
 //!
 //! ExitWatchRequest（kind 8。終了の購読。SUP-1・CRI-1・REPAIR-5・#3683）が成功した接続も例外で、接続の複製を
 //! [`super::target::SignalSlot`] が預かり（スレッドを増やさない）、コンテナの終了・世代交代・保持期限で閉じる
-//! （= 購読者の起床）。期限切れと相手が閉じた購読は accept ループが周回ごとに整理する。
+//! （= 購読者の起床）。期限切れと相手が閉じた購読は accept ループがその出来事で起きて整理する。
 //!
 //! ExecHandoverRequest が成功した接続だけは例外で、`exec_guard` のガードスレッドが閉じずに預かり（accept ループは先へ進む）、
 //! 2 つ目の要求（ExecCgroupNotify）と切断を監視する。ガードの数と待ちには上限がある（SUP-6・REPAIR-5・#2626）。
@@ -32,10 +32,11 @@
 //! 残る問題: `sendmsg` が成功した直後にクライアントが期限切れで接続を閉じると、`stdin_once` の端は渡った後に
 //! カーネルが閉じる（コンテナは EOF を受ける）。絶対期限とクライアントの余裕で窓を小さくするが、なくせない。
 //!
-//! サーバスレッドは接続か停止の合図でだけ起きる（終了購読を預かる間だけ、整理のため定期的にも起きる。#5082）。
+//! サーバスレッドは接続・停止の合図・預かった終了購読の出来事（終了・切断・期限）でだけ起きる（#5082）。
 //! 停止は、restart の再 launch の再構成（#2043）でスレッドを止める必要が出たときの口である。
 
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
@@ -55,9 +56,11 @@ use super::protocol::{
     ExitWatchRequestFrame, FrameHeader, HEADER_LEN, MAX_SIGNAL_BUDGET, RequestHeader,
     ResponseFrame, SIGNAL_REQUEST_PAYLOAD_LEN, SignalDeadline, SignalRequestFrame, encode_hello,
 };
-use super::target::{ExitWatchHandle, SignalSlot, TakenInput, wait_reply};
+use super::target::{
+    DEFAULT_MAX_EXIT_WATCHERS, ExitWatchHandle, SignalSlot, TakenInput, wait_reply,
+};
 use crate::logs::TapStreams;
-use crate::sys::POLL_GONE_MASK;
+use crate::sys::{POLL_GONE_MASK, POLL_IN, poll_revents};
 use crate::wake::Waker;
 
 /// 1 要求の種類（計測の操作名を分けるため。REPAIR-4）。
@@ -75,17 +78,31 @@ enum RequestOp {
 
 /// 終了購読の接続を、整理（[`SignalSlot::prune_exit_watchers`]）が non-blocking の 1 バイト読み取りで調べられる形にする。
 /// 購読者は Ack の後に何も送らない規約なので、読めたバイトは規約違反（落とす）、EOF は相手の切断、`WouldBlock` は生存。
-impl ExitWatchHandle for UnixStream {
+struct WatchedConnection(Arc<UnixStream>);
+
+impl ExitWatchHandle for WatchedConnection {
     fn is_dead(&mut self) -> bool {
         let mut byte = [0u8; 1];
         loop {
-            return match self.read(&mut byte) {
+            return match (&*self.0).read(&mut byte) {
                 Ok(_) => true,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => true,
             };
         }
+    }
+
+    fn connection(&self) -> Option<Arc<UnixStream>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for WatchedConnection {
+    /// 待っている accept ループを起こし、持っている参照を手放させる（それで購読者に EOF が届く）。
+    /// 書く側は閉じない（購読の `Response(Ok)` をまだ送っていないことがある）。
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Read);
     }
 }
 
@@ -98,7 +115,7 @@ pub struct ServeConfig {
     pub write_timeout: Duration,
     /// 送信期限の後に、返信を待つ猶予。
     pub reply_grace: Duration,
-    /// 終了購読を整理する間隔と、`accept` に失敗したときの再試行の間隔（接続と停止の合図はこの間隔を待たない）。
+    /// `accept` や待ちに失敗したときの再試行の間隔（接続・停止の合図・終了購読の出来事はこの間隔を待たない）。
     pub poll_interval: Duration,
 }
 
@@ -325,7 +342,11 @@ fn handle_exit_watch(
     let Ok(held) = stream.try_clone() else {
         return respond(&mut stream, ControlReason::Internal);
     };
-    let reason = slot.watch_exit(request.pid, Box::new(held), request.hold());
+    let reason = slot.watch_exit(
+        request.pid,
+        Box::new(WatchedConnection(Arc::new(held))),
+        request.hold(),
+    );
     respond(&mut stream, reason)
 }
 
@@ -836,6 +857,22 @@ impl super::target::RelaunchPause for PausableServer {
     }
 }
 
+/// 接続・停止の合図・終了購読の出来事のどれかまで待ち、`listener` の `revents` を返す。
+/// 購読の出来事は次の周回の整理で必ず一覧から外れるので、立ったままにならない。
+fn wait_for_event(listener: &UnixListener, slot: &SignalSlot, stop: &Waker) -> io::Result<i16> {
+    let (watched, timeout) = slot.exit_watch_events();
+    // 先頭が listener、続いて購読。残り（最低 1 つ）が停止の合図。
+    let mut fds = [stop.as_fd(); DEFAULT_MAX_EXIT_WATCHERS + 2];
+    let others = watched.iter().map(|connection| connection.as_fd());
+    for (entry, fd) in fds
+        .iter_mut()
+        .zip([listener.as_fd()].into_iter().chain(others))
+    {
+        *entry = fd;
+    }
+    poll_revents(fds, POLL_IN, timeout).map(|[revents, ..]| revents)
+}
+
 fn accept_loop(
     listener: &UnixListener,
     slot: &SignalSlot,
@@ -875,13 +912,7 @@ fn accept_loop(
                 );
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                // 定期的に起きる必要があるのは、終了購読を整理する間だけ（#5082）。
-                let timeout = if slot.exit_watcher_count() > 0 {
-                    config.poll_interval
-                } else {
-                    Duration::MAX
-                };
-                match stop.wait(listener.as_fd(), timeout) {
+                match wait_for_event(listener, slot, stop) {
                     Ok(revents) if revents & POLL_GONE_MASK == 0 => {}
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     // listener の異常や待てないターゲットでは、立ったままの事象で全力ループしない。

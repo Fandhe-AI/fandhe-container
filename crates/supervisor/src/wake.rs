@@ -5,7 +5,7 @@
 
 use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
-use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -45,6 +45,13 @@ impl Waker {
     /// `fd` が読めるか、合図が出るか、`timeout` が過ぎるまで待ち、`fd` の `revents` を返す（合図と期限切れでは 0）。
     pub(crate) fn wait(&self, fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<i16> {
         poll_revents([fd, self.end.as_fd()], POLL_IN, timeout).map(|[revents, _]| revents)
+    }
+}
+
+/// 合図が出ると読める状態になる fd（ほかの fd と並べて待つ用）。
+impl AsFd for Waker {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.end.as_fd()
     }
 }
 

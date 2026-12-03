@@ -24,7 +24,7 @@ use fandhe_container_supervisor::control::listener::{
 };
 use fandhe_container_supervisor::control::observe::ControlObserver;
 use fandhe_container_supervisor::control::protocol::{
-    ControlReason, HEADER_LEN, RESPONSE_LEN, ResponseFrame,
+    ControlReason, ExitWatchRequestFrame, HEADER_LEN, RESPONSE_LEN, ResponseFrame,
 };
 use fandhe_container_supervisor::control::server::{
     ControlServer, PeerCred, ServeConfig, peer_allowed, serve_connection,
@@ -92,6 +92,7 @@ struct Rig {
     _root: TempRoot,
     root_path: PathBuf,
     id: ContainerId,
+    slot: SignalSlot,
     signals: Arc<Mutex<Vec<u8>>>,
     exited: Arc<AtomicBool>,
     stop_monitor: Arc<AtomicBool>,
@@ -153,6 +154,7 @@ impl Rig {
             root_path: root.0.clone(),
             _root: root,
             id,
+            slot,
             signals,
             exited,
             stop_monitor,
@@ -735,7 +737,7 @@ fn repair5_3683_exit_watchers_are_bounded_and_reclaimed() {
     for t in threads {
         assert_eq!(t.join().unwrap(), ExitWatchOutcome::Cancelled);
     }
-    // 相手が閉じた購読は accept ループの整理（100ms 周期）で落ち、枠が空く。
+    // 相手が閉じた購読は accept ループの整理で落ち、枠が空く。
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let outcome = watcher(&rig).watch(
@@ -750,6 +752,48 @@ fn repair5_3683_exit_watchers_are_bounded_and_reclaimed() {
         assert!(Instant::now() < deadline, "{outcome:?}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// SUP-1・REPAIR-5・#5088: 購読の終了・期限・切断には、`poll_interval` を待たずに応じる。
+#[test]
+fn sup1_5088_exit_watch_events_do_not_wait_for_the_poll_interval() {
+    let config = ServeConfig {
+        poll_interval: Duration::from_secs(60),
+        ..ServeConfig::default()
+    };
+    let rig = Rig::start("xw-event", true, true, config);
+    let limit = Duration::from_secs(5);
+    let subscribe = |hold: Duration| {
+        let mut s = UnixStream::connect(rig.socket()).unwrap();
+        s.set_read_timeout(Some(limit)).unwrap();
+        s.read_exact(&mut [0u8; HEADER_LEN]).unwrap();
+        let request = ExitWatchRequestFrame::new(nz(PID), hold).unwrap();
+        s.write_all(&request.encode()).unwrap();
+        let mut response = [0u8; RESPONSE_LEN];
+        s.read_exact(&mut response).unwrap();
+        assert_eq!(
+            ResponseFrame::decode_payload(&[response[RESPONSE_LEN - 1]]).reason,
+            ControlReason::Ok
+        );
+        s
+    };
+
+    let mut kept = subscribe(Duration::from_secs(30));
+    let closed = subscribe(Duration::from_secs(30));
+    assert_eq!(rig.slot.exit_watcher_count(), 2);
+    drop(closed);
+    let deadline = Instant::now() + limit;
+    while rig.slot.exit_watcher_count() != 1 {
+        assert!(Instant::now() < deadline, "closed watcher is still held");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut expiring = subscribe(Duration::from_millis(1));
+    assert_eq!(expiring.read(&mut [0u8; 1]).expect("expiry"), 0);
+    assert_eq!(rig.slot.exit_watcher_count(), 1);
+
+    rig.exited.store(true, Ordering::SeqCst);
+    assert_eq!(kept.read(&mut [0u8; 1]).expect("exit"), 0);
 }
 
 /// SUP-1・CRI-1・#3683: 起動ハンドルの解放（スロットの clear）でも購読は閉じられ、購読者は起きる。

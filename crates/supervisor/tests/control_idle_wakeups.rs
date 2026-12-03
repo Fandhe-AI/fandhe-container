@@ -1,24 +1,29 @@
-//! 制御チャネルの受付が、接続と停止の合図でだけ起きることの結合試験（SUP-1・CORE-8・REPAIR-5・#5082）。
+//! 制御チャネルの受付が、接続・停止の合図・終了購読の出来事でだけ起きることの結合試験（SUP-1・CORE-8・REPAIR-5・#5082）。
 //!
 //! 受付のスレッドの起床回数をプロセス全体から探して数えるため、このファイルには試験を 1 件だけ置く。
 //! root・実コンテナは不要。
 
 #![cfg(target_os = "linux")]
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
+use std::num::NonZeroU32;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fandhe_container_core::traits::ContainerId;
+use fandhe_container_core::oci_runtime::{LaunchedProcess, ProcessExit};
+use fandhe_container_core::traits::{ContainerId, TraitError};
 use fandhe_container_supervisor::control::listener::{
     CONTROL_SOCKET_NAME, ControlListener, effective_uid,
 };
 use fandhe_container_supervisor::control::observe::ControlObserver;
+use fandhe_container_supervisor::control::protocol::{
+    ExitWatchRequestFrame, HEADER_LEN, RESPONSE_LEN,
+};
 use fandhe_container_supervisor::control::server::{ControlServer, ServeConfig};
-use fandhe_container_supervisor::control::target::SignalSlot;
+use fandhe_container_supervisor::control::target::{ControlledProcess, SignalSlot};
 
 const CONNECTIONS: u64 = 30;
 /// 接続の合間。
@@ -26,10 +31,27 @@ const GAP: Duration = Duration::from_millis(20);
 /// 受付のスレッドが自発的に眠る回数の上限。定期的に起きると、接続の合間だけで 1 接続あたり 10 回近くになる。
 const MAX_SWITCHES: u64 = CONNECTIONS * 5;
 
-fn spawn(listener: &ControlListener, poll_interval: Duration) -> ControlServer {
+const PID: NonZeroU32 = NonZeroU32::new(4321).unwrap();
+
+/// 終了購読の相手になるだけの、終わらないプロセス。
+struct Running;
+
+impl LaunchedProcess for Running {
+    fn pid(&self) -> NonZeroU32 {
+        PID
+    }
+    fn wait(&self, _timeout: Duration) -> Result<Option<ProcessExit>, TraitError> {
+        Ok(None)
+    }
+    fn terminate(&self, _timeout: Duration) -> Result<(), TraitError> {
+        Ok(())
+    }
+}
+
+fn spawn(listener: &ControlListener, slot: &SignalSlot, poll_interval: Duration) -> ControlServer {
     ControlServer::spawn(
         listener.try_clone_listener().expect("clone listener"),
-        SignalSlot::new(),
+        slot.clone(),
         effective_uid().expect("uid"),
         ServeConfig {
             poll_interval,
@@ -40,15 +62,28 @@ fn spawn(listener: &ControlListener, poll_interval: Duration) -> ControlServer {
     .expect("spawn server")
 }
 
-/// 受付が待ちに戻る間を空けてから接続し、受付の最初の 1 バイトを受け取る
+/// 受付が待ちに戻る間を空けてから接続し、受付の挨拶を受け取る
 /// （続けて繋ぐと、定期的に起きる実装でも眠る前に次の接続が届く）。
-fn greet(socket: &Path) {
+fn greet(socket: &Path) -> UnixStream {
     std::thread::sleep(GAP);
     let mut stream = UnixStream::connect(socket).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
-    stream.read_exact(&mut [0u8; 1]).expect("server greeting");
+    stream
+        .read_exact(&mut [0u8; HEADER_LEN])
+        .expect("server greeting");
+    stream
+}
+
+/// `CONNECTIONS` 回の接続の間に、受付のスレッドが自発的に眠った回数。
+fn switches_while_greeting(socket: &Path) -> u64 {
+    greet(socket);
+    let before = accept_switches();
+    for _ in 0..CONNECTIONS {
+        greet(socket);
+    }
+    accept_switches() - before
 }
 
 /// 受付のスレッドが自発的に眠った回数（`voluntary_ctxt_switches`）。
@@ -83,7 +118,8 @@ fn sup1_accept_loop_wakes_only_for_connections_and_stop() {
     let socket = root.join(id.as_str()).join(CONTROL_SOCKET_NAME);
 
     // 定期的に起きる受付なら、1 分眠っている間の接続と停止に応じられない。
-    let mut server = spawn(&listener, Duration::from_secs(60));
+    let slot = SignalSlot::new();
+    let mut server = spawn(&listener, &slot, Duration::from_secs(60));
     for _ in 0..3 {
         greet(&socket);
     }
@@ -96,14 +132,22 @@ fn sup1_accept_loop_wakes_only_for_connections_and_stop() {
         started.elapsed()
     );
 
-    let mut server = spawn(&listener, Duration::from_millis(1));
-    greet(&socket);
-    let before = accept_switches();
-    for _ in 0..CONNECTIONS {
-        greet(&socket);
-    }
-    let switches = accept_switches() - before;
+    let _process = ControlledProcess::new(Box::new(Running), slot.clone());
+    let mut server = spawn(&listener, &slot, Duration::from_millis(1));
+    let idle = switches_while_greeting(&socket);
+    let mut watcher = greet(&socket);
+    let request = ExitWatchRequestFrame::new(PID, Duration::from_secs(60)).expect("request");
+    watcher.write_all(&request.encode()).expect("subscribe");
+    watcher
+        .read_exact(&mut [0u8; RESPONSE_LEN])
+        .expect("response");
+    assert_eq!(slot.exit_watcher_count(), 1);
+    let watched = switches_while_greeting(&socket);
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
-    assert!(switches <= MAX_SWITCHES, "voluntary switches: {switches}");
+    assert!(idle <= MAX_SWITCHES, "voluntary switches: {idle}");
+    assert!(
+        watched <= MAX_SWITCHES,
+        "voluntary switches with a watcher: {watched}"
+    );
 }

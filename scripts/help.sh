@@ -145,7 +145,7 @@ cat <<'EOF'
                                         監視プロセス込みアイドル常駐メモリ回帰テストの自己テスト（TASK-47・CORE-7・REPAIR-12）
   supervisor-pss-selftest             scripts/bench/supervisor_pss_selftest.sh
                                         監視プロセス常駐メモリ計測スクリプトの自己テスト（TASK-158・SUP-2・REPAIR-12）
-  concurrent-memory-selftest          scripts/bench/concurrent_50_memory_selftest.sh
+  concurrent-memory-selftest          scripts/targets/concurrent-memory-selftest.sh
                                         50 コンテナ同時起動メモリ計測スクリプトの自己テスト（CORE-9・REPAIR-12。スタブ・疑似 /proc）
   supervisor-independence-selftest    scripts/verify-supervisor-independence-selftest.sh
                                         監視プロセス独立性実証スクリプトの自己テスト（SUP-5・REPAIR-12。スタブのみ）

@@ -41,8 +41,8 @@
 //! （accept ループが定期的に呼ぶ）で落とす。保持の数は [`DEFAULT_MAX_EXIT_WATCHERS`]、1 購読の長さは
 //! `MAX_EXIT_WATCH_HOLD` + [`EXIT_WATCH_PRUNE_GRACE`] で有界。
 //!
-//! 応答の遅れは最大で監視ループの poll 間隔（`start_entry::POLL_INTERVAL`、100ms）。`run.rs`・`restart.rs` の
-//! 公開関数のシグネチャは変えない（REPAIR-1）。全 OS でコンパイル・テストする（std のみ）。
+//! 要求は監視ループを起こす。周期で確認する構成では、応答が最大で poll 間隔（`start_entry::POLL_INTERVAL`）遅れる。
+//! `run.rs`・`restart.rs` の公開関数のシグネチャは変えない（REPAIR-1）。全 OS でコンパイル・テストする（std のみ）。
 
 use std::num::NonZeroU32;
 use std::sync::mpsc::{
@@ -637,7 +637,13 @@ impl SignalSlot {
                     deadline,
                     reply,
                 }) {
-                    Ok(()) => Ok(rx),
+                    Ok(()) => {
+                        // 監視ループは出来事が来るまで眠っているので、受け箱を見に来させる。
+                        if let Some(token) = &inner.stop_intent {
+                            token.notify();
+                        }
+                        Ok(rx)
+                    }
                     Err(TrySendError::Full(_)) => Err(ControlReason::Busy),
                     Err(TrySendError::Disconnected(_)) => Err(ControlReason::NoHandle),
                 }
@@ -814,6 +820,13 @@ impl LaunchedProcess for ControlledProcess {
     #[cfg(target_os = "linux")]
     fn launch_pidfd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.inner.launch_pidfd()
+    }
+
+    /// 受け箱への投入を監視へ知らせる先（`stop_intent`）が無ければ `None`（`wait` の周期でしか要求を処理できない）。
+    #[cfg(target_os = "linux")]
+    fn exit_event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.slot.lock().stop_intent.as_ref()?;
+        self.inner.exit_event_fd()
     }
 
     fn take_output(&self) -> Option<ContainerOutput> {

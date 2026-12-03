@@ -435,6 +435,17 @@ pub fn flush_stderr(deadline: Duration) -> EmitOutcome {
         .map_or(EmitOutcome::NothingQueued, |sink| sink.flush(deadline))
 }
 
+/// 共有の出口に溜めた行（[`StderrSink::emit_deferred`]）を、書かれるのを待たずに専用スレッドへ渡す。
+///
+/// 監視ループが長い待ちに入る直前に呼ぶ（次の呼び出しがいつ来るか分からず、行が手元に残るため）。
+#[cfg(target_os = "linux")]
+pub(crate) fn hand_over_stderr() {
+    if let Some(sink) = STDERR.get() {
+        let mut inner = sink.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.hand_over_deferred();
+    }
+}
+
 /// 共有の出口の専用スレッドを止める（restart の再 launch の直前。#2043・SUP-3・CORE-1）。
 ///
 /// 一度も使っていなければ何もしない（止めるためだけにスレッドを作らない）。期限内に止まらなければ `Err`。

@@ -27,7 +27,8 @@
 //! 1. 事前確認: 状態が `Running` で、`status.pid()` が起動ハンドルの pid と一致すること。違えば `FailedPrecondition`。
 //! 2. 監視開始の記録: `supervisor_pid` が `None` のときだけ自プロセスの pid を書く（自 pid を含め既に記録があれば `FailedPrecondition`。
 //!    同一プロセス内の二重 monitor を revision 競合後の `refresh` 経由でも開始させないため。`health`・`restart_count` は既存値を保つ）。
-//! 3. ループ: 周回の先頭で停止要求を確認し、`wait(poll_interval)` で生存確認する。`Ok(None)` は生存、
+//! 3. ループ: 周回の先頭で停止要求を確認し、`wait` で生存確認する。起動ハンドルが `exit_event_fd` を持てば出来事が
+//!    来るまで眠り、持たなければ `poll_interval` の周期で確認する。`Ok(None)` は生存、
 //!    `Ok(Some(_))` は終了（回収済み）、`Err` は握りつぶさず返す。ただし返す前に記録済みの `supervisor_pid` を
 //!    解除する（監視していないのに自 pid が残るのを防ぐ）。解除にも失敗したら [`MonitorOutcome::WaitFailedUnreleased`] で
 //!    wait の失敗と解除の失敗の両方を返し、呼び出し側が識別できるようにする。
@@ -221,6 +222,8 @@ pub struct StopToken {
     closed: Arc<AtomicBool>,
     /// 意図の設定と受付の閉鎖・最終確認を直列化する（取消の受理と終了判定の競合を防ぐ。SUP-9・#2440）。
     gate: Arc<std::sync::Mutex<()>>,
+    /// 眠っている監視ループを起こす合図。
+    bell: crate::monitor_wait::MonitorBell,
 }
 
 impl StopToken {
@@ -232,6 +235,12 @@ impl StopToken {
     /// 停止を要求する。
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.notify();
+    }
+
+    /// 監視ループを起こし、停止要求・受け箱・健康確認の結果を見させる。知らせる内容を置いた後に呼ぶ。
+    pub(crate) fn notify(&self) {
+        self.bell.ring();
     }
 
     /// 停止が要求済みか。
@@ -616,7 +625,7 @@ fn monitor_after_claim(
     let mut worker: Option<HealthWorker> = None;
     if let Some(wiring) = health {
         match observed(obs, MonitorOperation::HealthStart, || {
-            wiring.start_worker(state, process)
+            wiring.start_worker(state, process, stop)
         }) {
             Ok(w) => worker = Some(w),
             Err(_) => {
@@ -625,6 +634,7 @@ fn monitor_after_claim(
         }
     }
 
+    stop.bell.arm();
     loop {
         if let Some(w) = &worker {
             w.drain_events(obs);
@@ -637,7 +647,7 @@ fn monitor_after_claim(
             return Ok(MonitorOutcome::StopRequested { record });
         }
         match observed(obs, MonitorOperation::Wait, || {
-            process.wait(config.poll_interval())
+            stop.bell.wait(process, config.poll_interval())
         }) {
             Ok(None) => continue,
             Ok(Some(exit)) => {

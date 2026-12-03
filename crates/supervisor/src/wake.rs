@@ -1,8 +1,9 @@
 //! 専用スレッドが「fd の準備」と「停止の合図」のどちらかでだけ起きるための待ち（SUP-1・CORE-8・REPAIR-5・#5082）。
 //!
-//! 制御チャネルの accept ループと seccomp の listener ループが使う。停止フラグを見るためだけに定期的に起きない。
+//! 制御チャネルの accept ループと seccomp の listener ループが [`Waker`] を、監視ループが [`Bell`] を使う。
+//! 停止フラグを見るためだけに定期的に起きない。
 
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -47,6 +48,37 @@ impl Waker {
     }
 }
 
+/// 何度でも出せる合図。待つ側が受け取るまで残り、待ちに入る直前の合図も取りこぼさない。
+#[derive(Debug)]
+pub(crate) struct Bell {
+    tx: UnixStream,
+    rx: UnixStream,
+}
+
+impl Bell {
+    pub(crate) fn new() -> io::Result<Self> {
+        let (tx, rx) = UnixStream::pair()?;
+        tx.set_nonblocking(true)?;
+        rx.set_nonblocking(true)?;
+        Ok(Self { tx, rx })
+    }
+
+    /// 合図を出す。満杯で書けないときは、受け取られていない合図が既に残っている。
+    pub(crate) fn ring(&self) {
+        let _ = (&self.tx).write(&[1]);
+    }
+
+    /// `fd` の準備・合図・`timeout` のどれかまで待ち、合図を受け取って `fd` の `revents` を返す（合図と期限切れでは 0）。
+    pub(crate) fn wait(&self, fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<i16> {
+        let [revents, rung] = poll_revents([fd, self.rx.as_fd()], POLL_IN, timeout)?;
+        // 読み切れなかった分は次の待ちをすぐ戻すだけ。受け取る合図が無いのに起きたら失敗として返す（空回りさせない）。
+        if rung != 0 && (&self.rx).read(&mut [0; 64])? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(revents)
+    }
+}
+
 #[cfg(all(
     test,
     target_pointer_width = "64",
@@ -54,7 +86,6 @@ impl Waker {
 ))]
 mod tests {
     use super::*;
-    use std::io::Write as _;
     use std::time::Instant;
 
     /// SUP-1・REPAIR-5・#5082: 期限・fd の準備・待ちの前に出た合図のそれぞれで戻り、`revents` は `fd` の分だけを返す。
@@ -79,5 +110,25 @@ mod tests {
         assert_eq!(waker.wait(quiet.as_fd(), limit).unwrap(), 0);
         assert_eq!(waker.wait(quiet.as_fd(), limit).unwrap(), 0);
         assert!(started.elapsed() < limit, "{:?}", started.elapsed());
+    }
+
+    /// SUP-1・REPAIR-5・#5082: 合図は待ちの前に何度出しても残り、受け取った後は次の合図か期限まで待つ。
+    #[test]
+    fn sup1_bell_keeps_earlier_rings_and_can_ring_again() {
+        let bell = Bell::new().unwrap();
+        let (_tx, quiet) = UnixStream::pair().unwrap();
+        let limit = Duration::from_secs(5);
+        for _ in 0..2 {
+            bell.ring();
+            bell.ring();
+            let started = Instant::now();
+            assert_eq!(bell.wait(quiet.as_fd(), limit).unwrap(), 0);
+            assert!(started.elapsed() < limit, "{:?}", started.elapsed());
+            // 受け取った合図は残らない。
+            let started = Instant::now();
+            let timeout = Duration::from_millis(5);
+            assert_eq!(bell.wait(quiet.as_fd(), timeout).unwrap(), 0);
+            assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
+        }
     }
 }

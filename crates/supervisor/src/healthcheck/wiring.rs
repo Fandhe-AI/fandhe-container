@@ -96,10 +96,12 @@ impl HealthWiring {
     ///
     /// probe を作れないときは [`FailingProbe`] で回す（構造化ログ `healthcheck_probe_unavailable`）。
     /// attach・スレッド作成の失敗は `Err`（呼び出し側は `Unhealthy` を記録して監視を続ける）。
+    /// `monitor` は、イベントを転送する監視ループを起こす先。
     pub(crate) fn start_worker(
         &self,
         state: &SupervisedState,
         process: &dyn LaunchedProcess,
+        monitor: &StopToken,
     ) -> Result<HealthWorker, TraitError> {
         let probe: Arc<dyn HealthProbe> = match self.factory.probe_for(process) {
             Ok(p) => p,
@@ -114,7 +116,13 @@ impl HealthWiring {
             }
         };
         let sibling = state.attach_sibling()?;
-        HealthWorker::spawn(self.schedule, sibling, process.pid(), probe)
+        HealthWorker::spawn(
+            self.schedule,
+            sibling,
+            process.pid(),
+            probe,
+            monitor.clone(),
+        )
     }
 }
 
@@ -197,12 +205,13 @@ impl LaunchedProcess for PidView {
     }
 }
 
-/// スレッド側の観測器: イベントを有界のチャネルへ送る（満杯なら捨てる。スレッドを塞がない）。
-struct ChannelObserver(SyncSender<MonitorEvent>);
+/// スレッド側の観測器: イベントを有界のチャネルへ送り、監視ループを起こす（満杯なら捨てる。スレッドを塞がない）。
+struct ChannelObserver(SyncSender<MonitorEvent>, StopToken);
 
 impl MonitorObserver for ChannelObserver {
     fn observe(&self, event: &MonitorEvent) {
         let _ = self.0.try_send(event.clone());
+        self.1.notify();
     }
 }
 
@@ -235,6 +244,7 @@ impl HealthWorker {
         mut state: SupervisedState,
         pid: NonZeroU32,
         probe: Arc<dyn HealthProbe>,
+        monitor: StopToken,
     ) -> Result<Self, TraitError> {
         let stop = StopToken::new();
         let clock = Arc::new(WakeableClock::default());
@@ -245,7 +255,7 @@ impl HealthWorker {
         let handle = std::thread::Builder::new()
             .name("healthcheck-periodic".to_owned())
             .spawn(move || {
-                let obs = ChannelObserver(event_tx);
+                let obs = ChannelObserver(event_tx, monitor);
                 let process = PidView(pid);
                 let outcome = run_periodic(
                     &schedule,

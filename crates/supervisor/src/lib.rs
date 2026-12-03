@@ -96,6 +96,7 @@ pub mod launcher;
 pub mod launcher_probe;
 pub mod log_pipeline;
 pub mod logs;
+mod monitor_wait;
 pub mod net_error;
 pub mod netns_dial;
 #[cfg(target_os = "linux")]

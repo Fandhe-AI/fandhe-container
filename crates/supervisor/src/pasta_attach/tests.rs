@@ -119,6 +119,8 @@ struct FakeProcess {
     terminate_err: Mutex<Option<TraitError>>,
     /// `take_stdin` が返す書き込み端(転送の照合用。#4074)。
     stdin: Mutex<Option<fandhe_container_core::oci_runtime::ContainerStdin>>,
+    /// `exit_event_fd` が返す fd（中身は使わない）。
+    exit: std::fs::File,
 }
 
 impl FakeProcess {
@@ -128,6 +130,7 @@ impl FakeProcess {
             waits: Mutex::new(waits),
             terminate_err: Mutex::new(None),
             stdin: Mutex::new(None),
+            exit: std::fs::File::open("/dev/null").unwrap(),
         })
     }
 
@@ -164,6 +167,9 @@ impl LaunchedProcess for FakeProcess {
     }
     fn take_stdin(&self) -> Option<fandhe_container_core::oci_runtime::ContainerStdin> {
         self.stdin.lock().unwrap().take()
+    }
+    fn exit_event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        Some(std::os::fd::AsFd::as_fd(&self.exit))
     }
 }
 
@@ -592,6 +598,20 @@ fn cri6_4074_guarded_process_forwards_take_stdin() {
     let mut got = String::new();
     reader.read_to_string(&mut got).expect("read");
     assert_eq!(got, "in");
+}
+
+/// NET-9・SUP-1・#5082: pasta と holder は `wait` の周期でしか見ないので、内側の終了 fd を渡さず周期を残す。
+#[test]
+fn net9_5082_guarded_process_keeps_periodic_wait() {
+    let ev: Events = Arc::default();
+    let backend = FakeBackend::new(&ev);
+    let (w, _b) = wiring(&backend);
+    attach(&w).expect("attach");
+    let inner = FakeProcess::new(&ev, vec![]);
+    assert!(inner.exit_event_fd().is_some());
+    let attachment = lock(&w.slot).take().expect("attachment");
+    let guarded = PastaGuardedProcess::new(inner, attachment, w.logger.clone());
+    assert!(guarded.exit_event_fd().is_none());
 }
 
 /// 内側の launcher への転送(転送漏れは降格・監査の欠落になる)。

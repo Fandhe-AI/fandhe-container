@@ -1230,10 +1230,9 @@ mod control_ffi {
             assert!(offset_of!(Iovec, iov_len) == offset_of!(libc::iovec, iov_len));
         };
 
-        // `Msghdr`・`Cmsghdr`: `libc::msghdr`・`libc::cmsghdr`。gnu に限る（core の `seccomp_notify` と同じ理由。musl は
-        // `msg_iovlen`・`msg_controllen`・`cmsg_len` を `int` / `socklen_t` と非公開のパディングで持つ一方、自前はカーネルの
-        // `user_msghdr` に合わせた `size_t` のため、フィールドが公開されている gnu でだけオフセットまで照合する）。
-        #[cfg(target_env = "gnu")]
+        // `Msghdr`・`Cmsghdr`: `libc::msghdr`・`libc::cmsghdr`。musl は `msg_iovlen`・`msg_controllen`・`cmsg_len` を 32 bit と
+        // 非公開のパディングで持つため、大きさ・境界・公開フィールドの位置を比べる（core の `seccomp_notify` と同じ。#4825）。
+        #[cfg(any(target_env = "gnu", all(target_env = "musl", target_arch = "aarch64")))]
         const _: () = {
             assert!(size_of::<Msghdr>() == size_of::<libc::msghdr>());
             assert!(align_of::<Msghdr>() == align_of::<libc::msghdr>());
@@ -1246,7 +1245,11 @@ mod control_ffi {
             assert!(offset_of!(Msghdr, msg_flags) == offset_of!(libc::msghdr, msg_flags));
 
             assert!(size_of::<Cmsghdr>() == size_of::<libc::cmsghdr>());
+            // musl は `cmsg_len` が 32 bit で境界が 4。自前の 8 はカーネルの `size_t` に合わせたもので、より厳しい。
+            #[cfg(target_env = "gnu")]
             assert!(align_of::<Cmsghdr>() == align_of::<libc::cmsghdr>());
+            #[cfg(target_env = "musl")]
+            assert!(align_of::<Cmsghdr>() >= align_of::<libc::cmsghdr>());
             assert!(offset_of!(Cmsghdr, cmsg_len) == offset_of!(libc::cmsghdr, cmsg_len));
             assert!(offset_of!(Cmsghdr, cmsg_level) == offset_of!(libc::cmsghdr, cmsg_level));
             assert!(offset_of!(Cmsghdr, cmsg_type) == offset_of!(libc::cmsghdr, cmsg_type));

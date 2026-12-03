@@ -21,7 +21,7 @@
 
 `sys`（`src/sys.rs` または `src/sys/` 配下）の中の `#[cfg(test)]` のモジュールに置く（宣言が非公開のため）。
 対象の宣言と同じ cfg（`target_os`・`target_arch`・`target_env`）の下に置き、ターゲットごとに違う値はその cfg の下で対応する `libc` の値と照合する。期待値に他ターゲットの値やリテラルを使わない。
-crates/cli では `imp` の子 `libc_abi`（`imp` の非公開宣言用）と、`tests` の子 `libc_abi_fixtures`（試験側の非公開定数用）。macOS の op ログの open（`sys/op_log_macos.rs`。#4996）は同ファイルの `libc_abi`。同ファイルの拡張 ACL の関数・定数（`acl_get_fd_np` ほか）は `libc` に宣言が無いため照合の対象外で、値は SDK の `sys/acl.h` を写し、`chmod +a` の拒否を単体試験で確かめる（SDK との一致は「一次情報との照合」の節。#4784）。Windows の op ログの宣言（`sys/windows.rs`。#4996）は `libc` に対応物が無く（`libc` の Windows ターゲットは Win32 API を宣言しない）、cli の `libc` の dev-dependency も unix 限定のため、構造体の大きさと位置を同ファイルの試験で具体値に固定する。
+crates/cli では `layout_libc_abi`（転送対象のシグナル番号と `layout` 用）、`imp` の子 `libc_abi`（`imp` の非公開宣言用）と、`tests` の子 `libc_abi_fixtures`（試験側の非公開定数用）。macOS の op ログの open（`sys/op_log_macos.rs`。#4996）は同ファイルの `libc_abi`。同ファイルの拡張 ACL の関数・定数（`acl_get_fd_np` ほか）は `libc` に宣言が無いため照合の対象外で、値は SDK の `sys/acl.h` を写し、`chmod +a` の拒否を単体試験で確かめる（SDK との一致は「一次情報との照合」の節。#4784）。Windows の op ログの宣言（`sys/windows.rs`。#4996）は `libc` に対応物が無く（`libc` の Windows ターゲットは Win32 API を宣言しない）、cli の `libc` の dev-dependency も unix 限定のため、構造体の大きさと位置を同ファイルの試験で具体値に固定する。
 
 ## 照合の 3 種と標準形
 
@@ -61,7 +61,7 @@ crates/cli の対象外: `REAP_LIMIT`（`Duration`。FFI ではない）、`mask
 
 ## musl の扱い（#3103）
 
-決定（#4772・2026-11-13 のオーナー承認。MVM-4・REPAIR-7・REPAIR-12）: gnu に限っていた照合に `aarch64-unknown-linux-musl` の節を足す。ゲスト向けの cli・supervisor（#2275・MAC-4）が musl の静的リンクで core・net をリンクし、自前の宣言を musl の libc に渡すため。core は #4824 で足した。supervisor・cli（#4825）と net（#4827）はまだ足していない。
+決定（#4772・2026-11-13 のオーナー承認。MVM-4・REPAIR-7・REPAIR-12）: gnu に限っていた照合に `aarch64-unknown-linux-musl` の節を足す。ゲスト向けの cli・supervisor（#2275・MAC-4）が musl の静的リンクで core・net をリンクし、自前の宣言を musl の libc に渡すため。core は #4824、supervisor・cli は #4825 で足した。net（#4827）はまだ足していない。
 
 - `x86_64-unknown-linux-musl` は対象外。再検討の条件は、x86_64 musl の配布物が加わったとき
 - musl の節は `cfg(all(target_env = "musl", target_arch = "aarch64"))` に限る
@@ -83,6 +83,16 @@ core の aarch64 musl の照合（gnu 限定だった項目の分）:
 | `sys/seccomp_notify.rs` | 定数 3 件（`SECCOMP_IOCTL_NOTIF_*`）、構造体 2 種（`MsgHdr`・`CmsgHdr`） | `CmsgHdr` の境界の完全一致（musl は `cmsg_len` が 32 bit で 4、自前はカーネルの `size_t` に合わせた 8。自前が musl 以上であることを比べる） |
 | `sys.rs` の `libc_abi` | `StatFs.f_flags` の位置（musl では公開フィールド。#2274） | 関数型 2 件（`ioctl`・`prlimit`。理由は `gnu_fns` のコメント） |
 | `seccomp.rs` の試験 | なし | io_uring の番号 3 件（実行時の試験で、型検査の段では評価されない） |
+
+supervisor・cli の aarch64 musl の照合（#4825。gnu 限定だった項目の分）:
+
+| 場所 | 照合 | 対象外と理由 |
+| ---- | ---- | ------------ |
+| supervisor `sys/linux.rs` の `control_ffi` の `libc_abi` | 構造体 2 種（`Msghdr`・`Cmsghdr`） | `Cmsghdr` の境界の完全一致（core の `CmsgHdr` と同じ理由で、自前が musl 以上であることを比べる） |
+| cli `sys.rs` の `layout_libc_abi` | 定数 7 件（`FORWARDED_SIGNALS` の 3・`SA_*` 3・`SIGCHLD`）、構造体 1 種（`SigAction`） | なし |
+| cli `sys.rs` の `imp` の `libc_abi` と `tests` の `libc_abi_fixtures` | なし | 全部（`sigaction`・`prctl` などの宣言が musl ではコンパイルされず、製品は `Unsupported` を返す `imp` を使う） |
+
+cli の `layout` も musl の製品には無く、照合のために試験のときだけコンパイルする。
 
 ## 手元での評価の確認（#1838）
 

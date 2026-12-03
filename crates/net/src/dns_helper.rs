@@ -1588,41 +1588,58 @@ pub fn spawn_dns_helper(
 mod tests {
     use super::*;
 
-    /// `Interrupted` のときだけ呼び直す。ほかの失敗（期限切れなど）はそのまま返す。
-    fn retry_interrupted<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    /// `Interrupted` のときだけ、`limit` の残り時間を渡して呼び直す（残りが無ければそのまま返す）。
+    /// ほかの失敗（期限切れなど）はそのまま返す。
+    fn retry_interrupted<T>(
+        limit: Duration,
+        mut f: impl FnMut(Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let start = Instant::now();
+        let mut left = limit;
         loop {
-            match f() {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            let r = f(left);
+            left = limit.saturating_sub(start.elapsed());
+            match r {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted && !left.is_zero() => {}
                 r => return r,
             }
         }
     }
 
-    /// 試験の受信。シグナルによる中断は待ち直す。
+    /// 試験の受信。シグナルによる中断は、socket の受信期限の残り時間だけ待ち直す。
     pub(super) fn recv_uninterrupted(
         sock: &UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(usize, SocketAddr)> {
-        retry_interrupted(|| sock.recv_from(buf))
+        let limit = sock.read_timeout()?.expect("read timeout is set");
+        let r = retry_interrupted(limit, |left| {
+            sock.set_read_timeout(Some(left))?;
+            sock.recv_from(buf)
+        });
+        sock.set_read_timeout(Some(limit))?;
+        r
     }
 
-    /// REPAIR-5: 待ち直すのは `Interrupted` だけ。
+    /// REPAIR-5: 待ち直すのは `Interrupted` だけで、期限の残りがある間に限る。
     #[test]
     fn repair5_5098_retries_only_interrupted() {
         use io::ErrorKind::{ConnectionRefused, Interrupted, TimedOut, WouldBlock};
-        let run = |errors: &[io::ErrorKind]| {
+        let run = |limit, errors: &[io::ErrorKind]| {
             let mut it = errors.iter();
-            let mut calls = 0;
-            let r = retry_interrupted(|| {
-                calls += 1;
+            let mut waits = Vec::new();
+            let r = retry_interrupted(limit, |left| {
+                waits.push(left);
                 it.next().map_or(Ok(7), |k| Err(io::Error::from(*k)))
             });
-            (r.map_err(|e| e.kind()), calls)
+            assert!(waits.is_sorted_by(|a, b| a >= b), "{waits:?}");
+            (r.map_err(|e| e.kind()), waits.len())
         };
-        assert_eq!(run(&[Interrupted, Interrupted]), (Ok(7), 3));
+        let long = Duration::from_secs(600);
+        assert_eq!(run(long, &[Interrupted, Interrupted]), (Ok(7), 3));
         for k in [WouldBlock, TimedOut, ConnectionRefused] {
-            assert_eq!(run(&[Interrupted, k]), (Err(k), 2));
+            assert_eq!(run(long, &[Interrupted, k]), (Err(k), 2));
         }
+        assert_eq!(run(Duration::ZERO, &[Interrupted]), (Err(Interrupted), 1));
     }
 
     /// ヘッダー 12 バイト（ID・flags・QDCOUNT）を組む。

@@ -1,51 +1,23 @@
-//! 起動したコンテナプロセスの中で禁止 syscall が遮断されることの結合試験（CORE-5・TASK-38.4・#179。
-//! REPAIR-12 の機械照合）。
+//! 起動したコンテナプロセスの中で禁止 syscall が遮断されることの結合試験（CORE-5・TASK-38.4・REPAIR-12）。
 //!
-//! `seccomp_enforcement`（#178）は使い捨ての子で適用経路を呼ぶ検証にとどまる。本試験は、
-//! `with_landlock` を載せたステージ列で試験バイナリ自身を `/entry` として exec した実際のコンテナプロセス
-//! （新しい PID namespace の PID 1・pivot_root 後・capability 削減・`NO_NEW_PRIVS` 設定済み。
-//! `tests/support/real_entry.rs`。#2386・REPAIR-3）の**エントリポイントの中**で、ステージ列の**組み込み
-//! `Seccomp` 段**が載せたフィルタが禁止 syscall を拒否することを照合する。`ERRNO(EPERM)` の syscall は、
-//! エントリポイントが `probe_denied_syscalls_for_test` で観測して pivot 後の `/seccomp-probe` へ書いた記録
-//! （`SeccompProbeRecord`）の具体値で照合する。`KILL_PROCESS` の
-//! `unshare`・`ptrace`・`kexec_load`（ESC-06。`DeniedSyscall::deny_action`）は戻らず記録を書けないため、
-//! 1 件ずつ別のコンテナで、エントリポイント（`/entry --entry kill-<名前>`）の中から発行し、親が終了シグナル
-//! SIGSYS（31）を照合する（#2543・REPAIR-3）。`production_launcher` の
-//! シナリオ J・K は本番 launcher 経由の exec 後の拒否を照合する（#2012）。
-//!
-//! # 識別的な検査と網羅確認
-//! - 識別的（capability 不足ではなく seccomp が拒否したことを示せる）: `kcmp(自 pid, 自 pid, KCMP_VM)`
-//!   （フィルタが無ければ成功）・`/proc/thread-self/status` の `Seccomp: 2`。
-//!   禁止対象外の対照（`/proc` の読み出し）が動くことも確認する。適用前の対照として、組み込み段を載せる前に
-//!   `kcmp(自 pid, 自 pid)` が成功することも要求する（`Seccomp: 0` の検査では見分けられない、seccomp 以外の理由で
-//!   kcmp が通らない環境〔kcmp 非対応のカーネル・LSM〕と外側の拒否を検出する。満たさなければ skip せず前提欠如として失敗。
-//!   子はマーカー行 `precondition-failed` と専用の終了コード 3 で報告し、親が分類して 1 行目
-//!   `seccomp: PRECONDITION FAILED (test environment, not a seccomp filter regression)` で失敗させる。分類は既定の
-//!   テスト集合でも自己照合する。#2234・#2788・SEC-4・REPAIR-12）
-//! - 網羅確認: `mount`・`pivot_root`・`umount2` が `EPERM`。capability 不足でも
-//!   `EPERM` になり得るため、識別的な根拠とは扱わない
-//! - 引数つきルール: `socket(AF_VSOCK)`（上位 32 bit にゴミを足した変種を含む）が `EPERM`、陽性対照の
-//!   `socket(AF_UNIX)` が成功（MAC-4・SEC-1・#2277）。適用前の vsock 対照は置かない（フィルタ欠落時に
-//!   ホストで `net-pf-40` の自動ロードを起こしうるため。識別は kcmp の適用前対照と適用後の `EPERM` で行う）
-//! - 強制終了: `unshare`・`ptrace`・`kexec_load` は別のコンテナのエントリポイントで SIGSYS 終了
-//!   （`ChildExit::Signaled(31)`）。プローブが戻って終了コード 0 で終われば（フィルタ欠落）失敗
-//!
-//! x32 番号の `SECCOMP_RET_KILL_PROCESS` は本試験では扱わない（BPF の単体テストが照合する）。
-//!
-//! # 構成
-//! - 常に走る部分（3 OS 共通・既定のテスト集合）: プローブ対象が `DeniedSyscall::ALL` に含まれること、
-//!   記録の解析の自己テスト
-//! - 実機前提部分（Linux x86_64 / aarch64。`-- --ignored` 指定時のみ）: ディスパッチャが自身を
-//!   `--scenario seccomp <rootfs>` で再起動する（`unshare(CLONE_NEWPID)` の後に PID 1 になれるのは最初の
-//!   子だけのため）。
-//!
-//! # 実機前提テストとしての分離
-//! root もしくは非特権 user namespace を許可するホストと、Landlock ABI 6 以上（Linux 6.12 以上）が必要
-//! （`with_landlock` を載せて exec まで到達させるため。満たさなければ検出の失敗で panic）。GitHub ホステッド
-//! runner で保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。プローブの
-//! 引数は、フィルタが欠けていてもホストへ副作用が出ないもの（attach を伴わない ptrace・segment 数超過の
-//! kexec_load・コンテナの mount namespace に閉じる mount 系）に固定している。実行された場合は分離の拒否・
-//! 事前条件の不成立を含めあらゆる失敗を失敗として扱い、検証せずに成功する分岐は持たない。
+//! `with_landlock` を載せたステージ列で試験バイナリ自身を `/entry` として exec した実際のコンテナプロセス（新しい
+//! PID namespace の PID 1・pivot_root 後・capability 削減・`NO_NEW_PRIVS` 設定済み。`tests/support/real_entry.rs`。REPAIR-3）
+//! の**エントリポイントの中**で、組み込み `Seccomp` 段が載せたフィルタが禁止 syscall を拒否することを照合する。
+//! 照合する syscall（`EPERM`・引数つきルール・SIGSYS で終了する強制終了）は `entry_main` の doc。`production_launcher`
+//! のシナリオ J・K は本番 launcher 経由の exec 後の拒否を照合する。
+//! - 識別的な検査（capability 不足ではなく seccomp が拒否したことを示す）:
+//!   `kcmp(自 pid, 自 pid, KCMP_VM)`（フィルタが無ければ成功）・`/proc/thread-self/status` の `Seccomp: 2`。組み込み段の前に
+//!   `kcmp(自 pid, 自 pid)` が成功することも要求し（外側の拒否を検出する）、満たさなければ skip
+//!   せず前提欠如として失敗する（SEC-4。分類と 1 行目の文言は `isolate_scenario` と分類関数）
+//! - 常に走る部分（3 OS 共通）はプローブ対象が `DeniedSyscall::ALL` に含まれることと記録の解析の自己テスト。
+//!   実機前提部分（Linux x86_64 / aarch64。`-- --ignored` 指定時のみ）はディスパッチャが自身を `--scenario seccomp <rootfs>`
+//!   で再起動する（`unshare(CLONE_NEWPID)` の後に PID 1 になれるのは最初の子だけのため）
+//! - 前提: root もしくは非特権 user namespace を許可するホストと Landlock ABI 6 以上（Linux 6.12 以上。
+//!   満たさなければ検出の失敗で panic）。GitHub ホステッド runner で保証できないため `--ignored`
+//!   のみ実行する（ci.md「実機前提テスト」）。プローブの引数は、
+//!   フィルタが欠けていてもホストへ副作用が出ないもの（attach を伴わない ptrace・segment 数超過の kexec_load・
+//!   コンテナの mount namespace に閉じる mount 系）に固定している。分離の拒否・
+//!   事前条件の不成立を含むあらゆる失敗を失敗として扱う
 
 #[cfg(target_os = "linux")]
 use fandhe_container_core::exec::{ProbeOutcome, SeccompProbeRecord};
@@ -128,9 +100,9 @@ fn core5_record_parser_selftest() {
     );
 }
 
-/// 前提欠如を親へ報告するシナリオ（子）の専用終了コード（panic の 101・汎用失敗の 1 と区別する。#2788）。
+/// 前提欠如を親へ報告するシナリオ（子）の専用終了コード（panic の 101・汎用失敗の 1 と区別する）。
 const SCENARIO_PRECONDITION_EXIT: i32 = 3;
-/// 前提欠如を報告するシナリオの stderr のマーカー行の接頭辞（`seccomp_enforcement` と同じ方式。#2788）。
+/// 前提欠如を報告するシナリオの stderr のマーカー行の接頭辞（`seccomp_enforcement` と同じ方式）。
 const SCENARIO_MARKER: &str = "seccomp scenario: precondition-failed ";
 
 /// シナリオ（`--scenario` で再入した子）の結果の分類。ディスパッチャが子の終了コードと stderr から決める
@@ -180,7 +152,7 @@ fn classify_scenario(code: Option<i32>, stderr: &str) -> ScenarioOutcome {
     }
 }
 
-/// 前提欠如の panic メッセージ（1 行目で前提欠如と回帰を判別でき、値から決まるヒントだけを添える。#2788）。
+/// 前提欠如の panic メッセージ（1 行目で前提欠如と回帰を判別でき、値から決まるヒントだけを添える）。
 fn scenario_precondition_message(kcmp_before: &str, seccomp_before: &str) -> String {
     let hint = match (kcmp_before, seccomp_before) {
         ("errno=1", "0") => "kcmp is denied by something other than seccomp (e.g. an LSM)",
@@ -203,7 +175,7 @@ fn scenario_precondition_message(kcmp_before: &str, seccomp_before: &str) -> Str
     )
 }
 
-/// 前提欠如の分類とメッセージの自己照合（常に走る。CORE-5・SEC-4・REPAIR-12・#2788）。
+/// 前提欠如の分類とメッセージの自己照合（常に走る。CORE-5・SEC-4・REPAIR-12）。
 fn core5_precondition_classifier_selftest() {
     let marker =
         |k: &str, m: &str| format!("noise\n{SCENARIO_MARKER}kcmp_before={k} seccomp_before={m}\n");
@@ -304,7 +276,7 @@ fn main() {
     if std::env::args().any(|a| a == "--entry") {
         linux::entry_main();
     }
-    // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。出力はしない。#2888）。
+    // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。出力はしない）。
     real_entry::precondition::self_check();
     // シナリオ再入時は常に走る部分を繰り返さない。
     if std::env::args().any(|a| a == "--scenario") {
@@ -519,11 +491,12 @@ mod linux {
     fn isolate_scenario() {
         let is_root = is_root();
         // 適用前の対照観測: このシナリオ自身（= 組み込み段を載せる前）に seccomp フィルタが無いこと。
-        // 継承したフィルタ（コンテナ・サンドボックス上のテストランナー等）が既にあると、後段の
-        // `Seccomp: 2` や `EPERM` は組み込みフィルタの成果と区別できないため、失敗として扱う（CORE-5・REPAIR-12）。
-        // 適用前の kcmp 対照: 組み込み段の前で kcmp が成功すること。外側の拒否（seccomp・LSM・kcmp 非対応）は
-        // `Seccomp: 0` の検査では見分けられないため、skip せず前提欠如として失敗させる（CORE-5・ESC-06・#2234）。
-        // 前提を満たさない場合は、親（dispatcher）が 1 行目で判別できるよう、マーカー行と専用の終了コードで報告する（#2788）。
+        // 継承したフィルタ（コンテナ・サンドボックス上のテストランナー等）が既にあると、
+        // 後段の `Seccomp: 2` や `EPERM` は組み込みフィルタの成果と区別できないため、失敗と
+        // して扱う（CORE-5・REPAIR-12）。適用前の kcmp 対照: 組み込み段の前で kcmp が成功すること。
+        // 外側の拒否（seccomp・LSM・kcmp 非対応）は `Seccomp: 0` の検査では見分けられないため、
+        // skip せず前提欠如として失敗させる（CORE-5・ESC-06）。前提を満たさない場合は、親（dispatcher）
+        // が 1 行目で判別できるよう、マーカー行と専用の終了コードで報告する。
         let kcmp_before = probe_kcmp_self_for_test();
         let seccomp_before = seccomp_mode_of_self();
         let kcmp_text = match kcmp_before {
@@ -564,7 +537,7 @@ mod linux {
     }
 
     /// 強制終了対象の syscall をエントリポイント内で 1 件発行させ、SIGSYS で終了したことを照合する
-    /// （ESC-06・CORE-5・SEC-2・#2543）。
+    /// （ESC-06・CORE-5・SEC-2）。
     fn scenario_kill(rootfs: &Path, name: &str) {
         let child = spawn_entry(rootfs, &format!("kill-{name}"));
         let exit = child.wait_timeout(timeout()).unwrap_or_else(|e| {
@@ -651,8 +624,16 @@ mod linux {
 
     /// exec 後のエントリポイント（コンテナ内の PID 1。標準入出力は `/dev/null`）。モードは `--entry` の次の引数。
     /// - `seccomp-probe`: 禁止 syscall を観測して `/seccomp-probe` へ書く。失敗は何も書かずに非 0 で終わる。
-    /// - `kill-<名前>`: `KILL_PROCESS` の syscall を発行する。戻れば（フィルタ欠落）印を書いて 0 で終わり、
-    ///   親が失敗にする。
+    ///   `ERRNO(EPERM)` の syscall は親がこの記録（`SeccompProbeRecord`）の具体値で照合する。網羅確認として
+    ///   `mount`・`pivot_root`・`umount2` が `EPERM`（capability 不足でも `EPERM` になり得るため、
+    ///   識別的な根拠とは扱わない）。引数つきルールとして `socket(AF_VSOCK)`（上位 32 bit にゴミを足した変種を
+    ///   含む）が `EPERM`、陽性対照 `socket(AF_UNIX)` が成功（MAC-4・SEC-1）。適用前の vsock 対照は
+    ///   置かない（フィルタ欠落時にホストで `net-pf-40` の自動ロードを起こしうるため。
+    ///   識別は kcmp の適用前対照と適用後の `EPERM` で行う）
+    /// - `kill-<名前>`: `KILL_PROCESS` の `unshare`・`ptrace`・`kexec_load`（ESC-06。`DeniedSyscall::deny_action`）を 1 件発行する。
+    ///   通常は SIGSYS（`ChildExit::Signaled(31)`）で終了し、
+    ///   戻れば（フィルタ欠落）印を書いて 0 で終わり、親が失敗にする。
+    ///   x32 番号の `KILL_PROCESS` は BPF の単体テストが照合する
     /// - 未知・欠落: ファイルシステムに触れず非 0 で終わる。
     pub fn entry_main() -> ! {
         let args: Vec<String> = std::env::args().collect();
@@ -680,7 +661,7 @@ mod linux {
                     std::process::exit(5);
                 };
                 // コアダンプによる遅延は `probe_escape_syscall` が non-dumpable にして避ける（パイプ形式の core_pattern は
-                // RLIMIT_CORE=0 では避けられない。#2629）。
+                // RLIMIT_CORE=0 では避けられない）。
                 let outcome = probe_escape_syscall(*which);
                 write_new(KILL_RETURNED, &format!("{outcome:?}\n"));
                 std::process::exit(0);
@@ -724,8 +705,8 @@ mod linux {
             "pivot_root blocked"
         );
         assert_eq!(rec.umount2, ProbeOutcome::Errno(EPERM), "umount2 blocked");
-        // 引数つきルール（MAC-4・SEC-1・#2277）: socket の family が AF_VSOCK なら EPERM。上位 32 bit の
-        // ゴミを足しても同じ（カーネルの int への切り詰めと一致）。AF_UNIX は通る（socket 全体を拒否していない対照）。
+        // 引数つきルール（MAC-4・SEC-1）: socket の family が AF_VSOCK なら EPERM。上位 32 bit のゴミを足しても
+        // 同じ（カーネルの int への切り詰めと一致）。AF_UNIX は通る（socket 全体を拒否していない対照）。
         assert_eq!(
             rec.vsock,
             ProbeOutcome::Errno(EPERM),

@@ -1,54 +1,21 @@
 //! 読み取り専用にするパスの固定集合（`/proc` 配下の 5 件と `/sys`）の結合試験
-//! （SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補・#1850。ESC-04・ESC-05 の前提）。
+//! （SEC-2・CORE-1・CORE-5・SEC-5・TASK-29・REPAIR-3・REPAIR-5・REPAIR-12。ESC-04・ESC-05 の前提）。
 //!
-//! `harness = false` の単一スレッド `main` で動かす理由は `default_devices.rs` と同じ（`Cargo.toml` の `[[test]]`）。
-//! 非 Linux では `exec` モジュール自体がビルド対象外。
-//!
-//! # 流れ
-//! - 親: `proc/` と、利用者所有のフィクスチャ `sys/fs/cgroup/release_agent`（空の通常ファイル・0644）を持つ rootfs を
-//!   作る。分離（root は rootful、非 root は rootless）→ `spawn_container_probe`（`setup` なしの最小構成。
-//!   `run_pre_pivot` が `readonly_paths` を常に走らせる）→ 子をタイムアウト付きで待つ（REPAIR-5）。
-//! - 子（pivot 後。新しい PID namespace の PID 1）: 観測値を pipe へ `key=value` の行で書く。
-//!   `/proc/self/mountinfo` の対象 6 件のマウントポイントの `ro`、書き込み用 `open(2)` の errno（1 バイトも書かない）、
-//!   読み取りが従来どおり成功すること。あわせて、各マウントポイントの「見えている（最上位の）マウント」が実 procfs の上に
-//!   載っていること（#2005）を構造化して判定し、違反を `stack_violations=N` で出す。
-//! - 親は、子の終了後に観測値を具体値で照合し、ホスト側 rootfs に副作用が無い（フィクスチャの内容・モード不変、
-//!   `proc` が空）ことを確かめる。
-//!
-//! # 期待値
-//! - 存在する対象はすべて mountinfo に `ro` で現れる（`/sys` はフィクスチャがあるので含む）
-//! - rootful: `/proc/sys/kernel/core_pattern` と `/proc/sysrq-trigger` の書き込み open は `EROFS`（30）
-//! - rootfs の `/sys` 配下の利用者所有フィクスチャの書き込み open は、rootless・rootful とも `EROFS`
-//! - rootless の `/proc` 配下: 対象はホストの root 所有で、読み取り専用マウントの検査より先にパーミッション検査で
-//!   `EACCES`（13）になる可能性が高い。`EROFS` か `EACCES` のどちらかであることを要求し、観測値を出力する
-//!   （mountinfo の `ro` が主な保証。判定は弱めず、実機結果で期待を確定する）
-//!
-//! - `/proc` の最上位のマウントは fstype `proc`。存在する `/proc/*` の対象は、最上位のマウントが `ro` で、fstype が
-//!   `proc` で、親が `/proc` の最上位のマウントであること。保護の後に `/proc` へ新しい procfs が載ると、隠れた古い
-//!   `/proc/sys` の行は `ro` のまま残るが、親が最上位の procfs と食い違うため検出できる（#2005・SEC-2。pivot 前に
-//!   procfs をマウントし、保護をその上に載せる順序は `run_pre_pivot` で固定）
-//! - `/sys` は最上位のマウントが `ro`。本試験は `setup` なしの最小構成で動き `exec::mount_sysfs` の段を通らないため、`/sys` は
-//!   rootfs 上のディレクトリで fstype は `sysfs` ではない（観測値として出力のみ）。sysfs を供給した後の fstype と `ro` は
-//!   `tests/sysfs_mount.rs` が照合する（#2020。依存注記への回答として、本試験の `/sys` の
-//!   fstype は観測値の出力のみとする）
-//! - `/sys` の最上位とその配下のマウントに `ro` の無いものは 0 件（`sys_rw_submounts=0`）。利用者指定の tmpfs・注入ファイルは
-//!   型の段で `/sys` 配下を拒否される（#2233・SEC-2）ため、本試験は pivot 後にその状態を観測する
-//!
-//! # 判定ロジックの自己照合（REPAIR-12）
-//! mountinfo の積み方の判定（`stacking_violations`）は特権なしの純関数で、合成 fixture による自己照合を `--ignored`
-//! 指定の有無にかかわらず毎回実行する（CI の `cargo test --workspace` で走る）。
-//!
-//! # 実機前提テストとしての分離
-//! Linux 5.12 以降（`mount_setattr`）で、root もしくは非特権 user namespace を許可するホストが必要。GitHub ホステッド
-//! runner では保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。rootful 経路（root）の
-//! 実行は root 権限コマンドのため明示指示のもとで行い、結果を #1621 へ記録する。
-//!
-//! # fork 子で観測する理由（#2630・CORE-5・REPAIR-3）
-//! `spawn_container_probe` を使い続け、exec 後のエントリポイント内の観測へはまだ移さない。観測するのは mountinfo の
-//! `ro` と書き込み用 `open` の errno で、マウントの状態は execve をまたいで変わらないため移せる見込みはある。ただし
-//! exec 経路は Landlock が必須で、書き込み用 `open` の errno（`EROFS` / `EACCES`）への影響を `platform-ci` の
-//! `--ignored` で確かめる必要がある（手元では setgroups の拒否で `--ignored` を実行できない）。期待値を緩めずに
-//! 移すため、確認できる環境での後続変更とする。
+//! - 前提: Linux 5.12 以降（`mount_setattr`）で、root もしくは非特権 user namespace を許可するホスト。GitHub ホステッド
+//!   runner で保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。rootful 経路（root）の
+//!   実行は root 権限コマンドのため明示指示のもとで行い、結果を #1621 へ記録する。`harness = false` の理由は
+//!   `default_devices.rs` と同じ（`Cargo.toml` の `[[test]]`）。非 Linux では `exec` モジュール自体がビルド対象外
+//! - 流れ: 親が `proc/` と利用者所有のフィクスチャ `sys/fs/cgroup/release_agent`（空の通常ファイル・0644）を持つ
+//!   rootfs を作り、`spawn_container_probe`（`setup` なし。`run_pre_pivot` が `readonly_paths` を常に走らせる）で
+//!   子を起こして待つ（REPAIR-5）。
+//!   子（pivot 後の PID 1）が mountinfo の `ro`・書き込み用 `open(2)` の errno・読み取りの成功を pipe へ `key=value` で書き、
+//!   親が具体値で照合してホスト側 rootfs の不変（フィクスチャの内容・モード、`proc` が空）も確かめる
+//! - 期待値の詳細は `verify` の doc。存在する対象は mountinfo に `ro` で現れ、rootless の `/proc` 配下は `EROFS` か `EACCES`
+//! - 積み方の判定 `stacking_violations` は特権なしの純関数で、合成 fixture の自己照合を毎回実行する（REPAIR-12）
+//! - fork 子で観測する理由（CORE-5・REPAIR-3）: exec 後のエントリポイント内の観測へはまだ移さない。exec 経路は
+//!   Landlock が必須で、書き込み用 `open` の errno（`EROFS` / `EACCES`）への影響を `platform-ci` の `--ignored` で
+//!   確かめる必要がある（手元では setgroups の拒否で実行できない）。期待値を緩めずに移すため、
+//!   確認できる環境での後続変更とする
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -122,7 +89,7 @@ mod linux {
 
     fn make_rootfs() -> Rootfs {
         // 共有 /tmp 上の推測可能なパスを削除・再利用すると、競合で置かれた symlink を root が辿りうる。
-        // 一意名で排他作成し、既存パスは削除も採用もせず、配下も 1 階層ずつ作る（#2324・SEC-2・CORE-5）。
+        // 一意名で排他作成し、既存パスは削除も採用もせず、配下も 1 階層ずつ作る（SEC-2・CORE-5）。
         let base = temp_rootfs::exclusive_temp_dir("fandhe-readonly-paths", 0o755);
         temp_rootfs::create_dir_chain(&base, &["proc"]);
         let fixture = FIXTURE_REL.iter().fold(base.clone(), |p, c| p.join(c));
@@ -217,7 +184,7 @@ mod linux {
         Ok(v)
     }
 
-    /// `/sys` の最上位のマウントと `/sys/` 配下のマウントのうち `ro` の無いものの数（SEC-2・#2233）。
+    /// `/sys` の最上位のマウントと `/sys/` 配下のマウントのうち `ro` の無いものの数（SEC-2）。
     /// 前方一致だけの兄弟（`/sysx`）は数えない。壊れた mountinfo は `Err`。
     fn sys_rw_submounts(mountinfo: &str) -> Result<usize, String> {
         let mnts = parse_mountinfo(mountinfo)?;
@@ -324,7 +291,7 @@ mod linux {
         result.unwrap_or_else(|err| panic!("isolate failed: {err}"));
 
         let (mut reader, writer) = std::io::pipe().expect("create pipe");
-        // `setup` なしの最小構成。`readonly_paths` 段は常に走る（#1850）。
+        // `setup` なしの最小構成。`readonly_paths` 段は常に走る。
         let child = spawn_container_probe(&rootfs.0, StagePipeline::new(), move || observe(writer))
             .unwrap_or_else(|e| panic!("spawn: {e}"));
         let exit = child.wait_timeout(timeout()).unwrap_or_else(|e| {
@@ -354,6 +321,25 @@ mod linux {
             .unwrap_or_else(|| panic!("missing observation {key}:\n{text}"))
     }
 
+    /// 子の観測値の照合（期待値）。
+    /// - 存在する対象はすべて mountinfo に `ro` で現れる（`/sys` はフィクスチャがあるので含む）。
+    ///   読み取りは成功し続ける
+    /// - rootful: `/proc/sys/kernel/core_pattern` と `/proc/sysrq-trigger` の書き込み open は `EROFS`（30）
+    /// - `/sys` 配下の利用者所有フィクスチャの書き込み open は、rootless・rootful とも `EROFS`
+    /// - rootless の `/proc` 配下: 対象はホストの root 所有で、読み取り専用マウントの検査より先にパーミッション検査で
+    ///   `EACCES`（13）になる可能性が高い。`EROFS` か `EACCES` のどちらかを要求し、観測値を出力する
+    ///   （mountinfo の `ro` が主な保証。判定は弱めず、実機結果で期待を確定する）
+    /// - `/proc` の最上位のマウントは fstype `proc`。存在する `/proc/*` の対象は、最上位のマウントが `ro` で、fstype が
+    ///   `proc` で、親が `/proc` の最上位のマウントであること。保護の後に `/proc` へ新しい procfs が載ると、隠れた古い
+    ///   `/proc/sys` の行は `ro` のまま残るが、親が最上位の procfs と食い違うため検出できる（SEC-2。pivot 前に
+    ///   procfs をマウントし、保護をその上に載せる順序は `run_pre_pivot` で固定）
+    /// - `/sys` は最上位のマウントが `ro`。
+    ///   本試験は `setup` なしの最小構成で `exec::mount_sysfs` の段を通らないため、`/sys` は
+    ///   rootfs 上のディレクトリで fstype は `sysfs` ではない（観測値として出力のみ。sysfs 供給後の fstype と `ro` は
+    ///   `tests/sysfs_mount.rs` が照合する）
+    /// - `/sys` の最上位とその配下のマウントに `ro` の無いものは 0 件（`sys_rw_submounts=0`）。
+    ///   利用者指定の tmpfs・注入ファイルは
+    ///   型の段で `/sys` 配下を拒否される（SEC-2）ため、本試験は pivot 後にその状態を観測する
     fn verify(text: &str, root: bool) {
         let mut verified = 0usize;
         let mut targets: Vec<&str> = READONLY_PROC_PATHS.to_vec();

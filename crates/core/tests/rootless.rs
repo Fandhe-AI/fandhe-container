@@ -1,88 +1,23 @@
-//! rootless 起動での OCI Runtime ライフサイクル（`create` → `start` → `kill`）の結合試験と、検証できない
-//! 既知条件の記録（CORE-6・SEC-5・MS-2・TASK-40.4・#190・#2246）。
+//! rootless 起動での OCI Runtime ライフサイクル（`create` → `start` → `kill`）の結合試験と、
+//! 検証できない既知条件の記録（CORE-6・SEC-5・MS-2・TASK-40.4）。
 //!
-//! 部品ごとの結合試験（`rootless_id_map`〔40.1〕・`rootless_launch`〔40.2〕・`rootless_file_owner`〔40.3〕）に
-//! 対し、本ファイルは公開 API の `oci_runtime::{create, start, kill}` を **本番 `ProductionLauncher`** と
-//! `FileStateStore` で非 root ユーザーから通し、起動されたコンテナプロセスを「ホスト視点」で検査する。
-//! `oci_lifecycle.rs` の launcher は模擬で実プロセスも namespace 分離も使わないため、その不足を補う。
-//!
-//! libtest はマルチスレッドで、マルチスレッドからの `CLONE_NEWUSER`・fork は拒否されるため
-//! `harness = false` の単一スレッド `main` で動かす（`rootless_launch` と同じ理由。`ProductionLauncher` も
-//! 単一スレッドのプロセスだけを受け付ける）。非 Linux では OS 非該当（skip ではない）として成功終了する。
-//!
-//! # 受入基準の解釈（REPAIR-3）
-//! - 「非 root で一連のライフサイクルが成功する」は、create → start → kill を実行し、各段の状態・revision・
-//!   観測記録（REPAIR-4）と、起動したプロセスのホスト視点の写像（`/proc/<pid>/uid_map`・`gid_map`・
-//!   `status`）で照合する。検証できるのは **create / start / kill と、kill 直後の delete の拒否まで**で、
-//!   Running → Stopped の遷移と停止後の delete の成功は `crates/supervisor/tests/supervisor_bin_real.rs` のシナリオ D が照合する（下記「既知課題」）
-//! - コンテナ PID 1 は実エントリポイント（#2012）。試験バイナリ自身を rootfs の `/entry` へコピーし、
-//!   本番 launcher の `StagePipeline`（`with_landlock` 入り）で exec まで通して `--entry init` で再入させる
-//!   （`tests/support/real_entry.rs`）。ホストの `/proc/<pid>` の pid は、この exec 後の PID 1（`NSpid` の末尾が 1、
-//!   `cmdline` が `/entry --entry init`）で、`uid_map`・`gid_map`・`status` の照合もこの pid に対して行う。
-//!   実エントリポイントの標準入出力は `/dev/null` へ置換されるため、コンテナ視点の観測値（pid・uid・gid・hostname・
-//!   `NoNewPrivs`・`Seccomp`）は `/entry-report` へ書かせ、ホストが具体値で照合する
-//! - 起動ハンドルの所有者は試験プロセス自身（`start` が返す `LaunchedProcess`。supervisor〔TASK-157〕の代わり）。
-//!   本番 launcher の中間プロセスは PID 1 を作って終了し、PID 1 は child subreaper である試験プロセスへ再親付けされる
-//!   ため、PID 1 の親（`PPid`）は試験プロセスになる。kill は保持したハンドルの `signal` へ委ねる `ProcessSignaler`
-//!   （`HandleSignaler`）で行い、状態に記録された pid へ生の kill を送らない（SEC-1）
-//! - 状態ストアは `FileStateStore`。start は本番 launcher が確定した分離の記録（`launch_isolation`）を Running の
-//!   更新に載せるため、記録の存在と `/` の `(dev, ino)` が rootfs と一致することも照合する（SUP-6・SEC-1）
-//! - 最終手段（#2250・CORE-1・REPAIR-5）: 試験専用の中間プロセスは #2368 で無くなり、本番の中間プロセスの固まりは
-//!   `exec/launch_intermediate.rs` の単体テストが照合する。試験側では実エントリポイント（PID 1）に寿命の上限
-//!   （`process.env` の `FANDHE_CONTAINER_TEST_ENTRY_LIFETIME_SECS`）を持たせ、上限が来たら固有の終了コードで
-//!   自ら終わらせる（PID 1 が終われば PID namespace ごと落ちる）。試験プロセスが固まる・外から SIGKILL されても
-//!   ホストに残るのは上限までになる。シナリオ `abandoned` は kill を送らない放置ハンドルでこれを照合し、
-//!   各シナリオの終了後は `children_of_self()` が空であることも確かめる。親死亡時 SIGKILL（`PR_SET_PDEATHSIG`）の
-//!   公開口は、PID 1 の親が設計上すぐ終わる中間プロセスのため成功した起動ごとに PID 1 を殺してしまうので足さない
-//!
-//! # 流れ
-//! - ディスパッチャ: 一時 bundle（`config.json`・`rootfs/`・状態ルート）を排他的に作り、本番 launcher で
-//!   `create` → `start` する
+//! 部品ごとの結合試験（`rootless_id_map`・`rootless_launch`・`rootless_file_owner`）に対し、公開 API の
+//! `oci_runtime::{create, start, kill}` を本番 `ProductionLauncher` と `FileStateStore` で非 root ユーザーから通し、
+//! 起動されたコンテナプロセスをホスト視点で検査する（`oci_lifecycle.rs` の launcher は模擬）。`harness = false`
+//! の単一スレッド `main` で動かす（マルチスレッドからの `CLONE_NEWUSER`・fork は拒否される）。非 Linux では OS 非該当
+//! （skip ではない）として成功終了する。照合の詳細は
+//! `dispatcher`・`entry_init`・`abandoned`・`run`（既知課題）の doc。
 //! - モード `direct`: `RootlessSingleId`。`uid_map` は `0 <euid> 1`
-//! - モード `helper`（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ）: `RootlessSubordinateIds`
-//!   （`SubordinateIdSource::system(USER)`）。`/etc/subuid`・`/etc/subgid` の範囲写像を `newuidmap` / `newgidmap`
-//!   経由で書く。期待値は launcher と同じく subuid・subgid の両方を euid（と `USER`）の所有者で引く
-//! - root で実行された場合は、plan が `host_root_identity_mapping` で拒否されること（SEC-5）と、本番経路で
-//!   `RootlessSingleId` の start が拒否されて状態が Created のまま子が残らないこと・`RootlessSubordinateIds` の
-//!   構築が `PermissionDenied` になることだけを照合する
-//!
-//! # 実機前提テストとしての分離
-//! 非特権 user namespace を許可するホストと、Landlock ABI 6 以上（Linux 6.12 以上。実エントリポイントを exec まで
-//! 通すため。満たさないと失敗する）が必要。cgroup の委譲は要らない（config に `linux.resources`・`cgroupsPath` を
-//! 置かないため launcher は cgroup へ参加しない）。`-- --ignored` 指定時のみ実行し、未指定時は「ignored」を
-//! 出力して成功終了する（ci.md「実機前提テスト」。CI 通過のための弱体化ではない）。CI の
-//! `platform-ci`（ubuntu）では #2596 で helper ケースを有効にして実行し、成功行を照合する（AppArmor 緩和の
-//! `sudo sysctl` は CI が既に行う。root 分岐は CI で回さず #1621）。実行された場合は拒否を含むあらゆる失敗を失敗として扱い、検証せずに
-//! 成功する分岐は持たない。
-//!
-//! # 既知課題・未検証の条件（ホスト設定などで本テストが検証できない、または未実装で検証しないもの）
-//! - PID 1 の寿命の上限までの残り: 試験プロセスが外から SIGKILL された場合、PID 1 は上限（通常シナリオは
-//!   `lifecycle_entry_lifetime`）の間ホストに残りうる。上限より短い間隔で繰り返し殺される場合は無力
-//!   （外側の監視役 guard は導入しない。判断: 寿命の上限があるため残りは上限までに限られる。再親付けされた孫は
-//!   subreaper と fail-closed の子の照合〔`leftover_children`〕で検出・回収できる。試験プロセスと無関係な別プロセスから
-//!   PID 1 を止めるには、pid 指定の生の kill〔SEC-1 に反する〕か `sys` 外の新たな `unsafe`〔事前承認の範囲外〕が要り、
-//!   guard 自身も CI のタイムアウトやプロセスグループ単位の kill で一緒に殺されうる。実機で人が実行する際の運用上の
-//!   代替は `systemd-run --user --scope` の下で実行してスコープごと止めること。#2436）
-//! - AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1`（Ubuntu 23.10 以降・24.04 の既定）:
-//!   非特権 user namespace での写像書き込みやマウントが拒否され、`PermissionDenied` で失敗する。緩和は
-//!   sysctl を 0 にするか AppArmor プロファイルの付与（いずれも root 権限が必要）。CI が緩和しているのは
-//!   `unshare_isolation` のみ
-//! - `user.max_user_namespaces=0`・ディストリ固有の `kernel.unprivileged_userns_clone=0`:
-//!   `CLONE_NEWUSER` が EPERM になる
-//! - helper ケースの前提: `uidmap` パッケージ（setuid または file capability を持つ `newuidmap` /
-//!   `newgidmap`）と、`/etc/subuid`・`/etc/subgid` の自ユーザー行。opt-in 時に無ければ失敗とする
-//! - Docker コンテナ内（`make docker-ci` 等）: 既定の seccomp プロファイルが `CLONE_NEWUSER` を遮断し、
-//!   マスクされた `/proc` で proc マウントも拒否されるため検証できない
-//! - rootless の cgroup v2 委譲（systemd ユーザー slice の Delegate）: rootless 経路での cgroup 参加は
-//!   未検証（TASK-32・CORE-3・CORE-4）
-//! - SIGKILL 以外のシグナル（SIGTERM 等）の配送: 本試験は SIGKILL の kill の流れだけを範囲とする。常駐側の
-//!   `ProcessSignaler`（制御チャネル）経由の SIGTERM の配送は `crates/supervisor/tests/supervisor_bin_real.rs` の
-//!   シナリオ D が本番 launcher 経由で照合する（SUP-4・#2392）
-//! - Running → Stopped の遷移と停止後の delete の成功: Stopped への遷移は起動ハンドルの所有者である
-//!   supervisor（TASK-157）の責務。本試験は `kill` が状態を更新しない契約と、その結果 kill 直後の delete
-//!   （TASK-30.2・#152）が `FailedPrecondition` で拒否され状態が残ることだけを照合し、状態の書き換えに
-//!   よる代用はしない。遷移の記録と停止後の delete の成功（本番の remover）は `supervisor_bin_real` の
-//!   シナリオ D が照合する（#2392）
+//! - モード `helper`（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ）: `RootlessSubordinateIds`（`SubordinateIdSource::system(USER)`）。
+//!   `/etc/subuid`・`/etc/subgid` の範囲写像を `newuidmap` / `newgidmap` 経由で書く。期待値は launcher と同じく subuid・subgid
+//!   の両方を euid（と `USER`）の所有者で引く
+//! - root 実行: plan が `host_root_identity_mapping` で拒否されること（SEC-5）、本番経路で `RootlessSingleId` の start
+//!   が拒否されて状態が Created のまま子が残らないこと、`RootlessSubordinateIds` の構築が `PermissionDenied`
+//!   になることだけを照合する
+//! - 前提: 非特権 user namespace を許可するホストと Landlock ABI 6 以上（Linux 6.12 以上。満たさないと失敗する）。cgroup
+//!   の委譲は要らない。`-- --ignored` 指定時のみ実行し、未指定時は「ignored」
+//!   を出力して成功終了する（ci.md「実機前提テスト」）。拒否を含むあらゆる失敗を失敗として扱う。
+//!   `platform-ci`（ubuntu）では helper ケースを有効にして成功行を照合する（root 分岐は CI で回さず #1621）
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -103,7 +38,7 @@ mod scratch_root;
 
 #[cfg(target_os = "linux")]
 fn main() {
-    // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。出力はしない。#2888）。
+    // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。出力はしない）。
     real_entry::precondition::self_check();
     let args: Vec<String> = std::env::args().collect();
     if is_entry_mode(&args) {
@@ -156,7 +91,7 @@ mod linux {
     /// `StartTimeouts::new` の 600 秒上限を超えないよう 295 秒で打ち切る。
     const MAX_TIMEOUT_SECS: u64 = 295;
 
-    // 寿命の上限の定数・env の解析・見張りは `real_entry` に共有している（#2436・REPAIR-1）。
+    // 寿命の上限の定数・env の解析・見張りは `real_entry` に共有している（REPAIR-1）。
     use real_entry::{ENTRY_LIFETIME_MAX_SECS, EXIT_ENTRY_LIFETIME_EXPIRED};
 
     /// `abandoned` シナリオで使う短い寿命（秒）。
@@ -220,8 +155,29 @@ mod linux {
         }
     }
 
+    /// 検証できない・未実装の既知条件（ホスト設定などで本テストが検証しないもの）:
+    /// - PID 1 の寿命の上限までの残り: 試験プロセスが外から SIGKILL された場合、PID 1 は上限（通常シナリオは
+    ///   `lifecycle_entry_lifetime`）の間ホストに残りうる。上限より短い間隔で繰り返し殺される場合は無力。
+    ///   外側の監視役 guard は導入しない（残りは上限までで、再親付けされた孫は `leftover_children` の fail-closed
+    ///   の照合で検出・回収できる。外部から PID 1 を止めるには pid 指定の生の kill〔SEC-1 に反する〕か `sys`
+    ///   外の新たな `unsafe` が要る）。運用上の代替は `systemd-run --user --scope` の下で実行してスコープごと止めること
+    /// - AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1`（Ubuntu 23.10 以降・24.04 の既定）は写像書き込みやマウントを
+    ///   `PermissionDenied` で拒否する（緩和は sysctl を 0 にするか AppArmor プロファイルの付与。root 権限が必要。CI が
+    ///   緩和しているのは `unshare_isolation` のみ）。
+    ///   `user.max_user_namespaces=0`・`kernel.unprivileged_userns_clone=0` では `CLONE_NEWUSER` が EPERM になる
+    /// - helper ケースの前提: `uidmap`（`newuidmap` / `newgidmap`）と `/etc/subuid`・`/etc/subgid` の自ユーザー行。opt-in
+    ///   時に無ければ失敗とする
+    /// - Docker コンテナ内（`make docker-ci` 等）は、既定の seccomp が `CLONE_NEWUSER` を遮断し、マスクされた `/proc` で proc
+    ///   マウントも拒否されるため検証できない
+    /// - rootless の cgroup v2 委譲（systemd ユーザー slice の Delegate）: rootless 経路での cgroup 参加は未検証（TASK-32・CORE-3・
+    ///   CORE-4）
+    /// - SIGKILL 以外のシグナル（`ProcessSignaler` 経由の SIGTERM の配送）と、Running → Stopped の遷移・停止後の delete
+    ///   の成功は、起動ハンドルの所有者である supervisor（TASK-157。SUP-4）の責務で、
+    ///   `crates/supervisor/tests/supervisor_bin_real.rs` のシナリオ D が照合する。本試験は `kill` が状態を更新しない契約と、
+    ///   kill 直後の delete（TASK-30.2）が `FailedPrecondition` で拒否され状態が残ることだけを照合し、
+    ///   状態の書き換えによる代用はしない
     pub fn run() {
-        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を panic でも消す（#2887）。
+        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を panic でも消す。
         let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
         // ディスパッチャの argv は entry モードと判定されず、PID 1 の argv は判定される（判定の回帰検出）。
         let dispatcher_argv: Vec<String> =
@@ -243,8 +199,10 @@ mod linux {
     /// 寿命の上限（`ENTRY_LIFETIME_ENV`。無い・不正なら `ENTRY_LIFETIME_MAX_SECS`）が来たら
     /// `EXIT_ENTRY_LIFETIME_EXPIRED` で自分から終わる。PID 1 が終わるとカーネルがその PID namespace の全プロセスを
     /// 終わらせるため、PID 1 の起動ハンドルを持つ試験プロセスが固まった場合や外から SIGKILL された場合（PID 1 が
-    /// ホストの init へ再親付けされる）でも、ホストに残るのは寿命の上限までになる（#2250・CORE-1・REPAIR-5。
+    /// ホストの init へ再親付けされる）でも、ホストに残るのは寿命の上限までになる（CORE-1・REPAIR-5。
     /// `sys` の外に `unsafe` を置かずに済む試験側の最終手段）。
+    /// 親死亡時 SIGKILL（`PR_SET_PDEATHSIG`）の公開口は、PID 1 の親が
+    /// 設計上すぐ終わる中間プロセスのため成功した起動ごとに PID 1 を殺してしまうので足さない。
     pub fn entry_init() {
         let lifetime_secs = real_entry::arm_entry_lifetime();
         let mut lines = real_entry::entry_observations();
@@ -366,6 +324,21 @@ mod linux {
 
     // ---- ディスパッチャ ----
 
+    /// ディスパッチャ: 一時 bundle（`config.json`・`rootfs/`・状態ルート）を排他的に作り、本番 launcher で `create` →
+    /// `start` → `kill` を通す（REPAIR-3）。
+    /// - 照合: 各段の状態・revision・観測記録（REPAIR-4）と、
+    ///   起動したプロセスのホスト視点の写像（`/proc/<pid>/uid_map`・`gid_map`・`status`）。検証できるのは create / start /
+    ///   kill と kill 直後の delete の拒否まで（`run` の doc の既知課題）
+    /// - コンテナ PID 1 は実エントリポイント。試験バイナリ自身を rootfs の `/entry` へコピーし、本番 launcher の
+    ///   `StagePipeline`（`with_landlock` 入り）で exec まで通して `--entry init` で再入させる（`tests/support/real_entry.rs`）。
+    ///   ホストの `/proc/<pid>` は exec 後の PID 1（`NSpid` の末尾が 1、`cmdline` が `/entry --entry init`）で、標準入出力は
+    ///   `/dev/null` へ置換されるため、コンテナ視点の観測値（pid・uid・gid・hostname・`NoNewPrivs`・`Seccomp`）は
+    ///   `/entry-report` へ書かせ、ホストが具体値で照合する
+    /// - 起動ハンドルの所有者は試験プロセス（`start` が返す `LaunchedProcess`。supervisor〔TASK-157〕の代わり）。PID 1 は
+    ///   child subreaper である試験プロセスへ再親付けされ、`PPid` が試験プロセスになる。kill は保持したハンドルの
+    ///   `signal` へ委ねる `ProcessSignaler`（`HandleSignaler`）で行い、状態に記録された pid へ生の kill を送らない（SEC-1）
+    /// - start が Running の更新に載せる分離の記録（`launch_isolation`）の存在と、`/` の `(dev, ino)` が rootfs
+    ///   と一致すること（SUP-6・SEC-1）
     fn dispatcher() {
         let (euid, egid) = own_ids();
         if euid == 0 || egid == 0 {
@@ -384,7 +357,7 @@ mod linux {
         abandoned(euid, egid);
     }
 
-    /// 放置された起動ハンドル（#2250・CORE-1・REPAIR-5）: ハンドルの持ち主（試験プロセス）が kill を送らないまま
+    /// 放置された起動ハンドル（CORE-1・REPAIR-5）: ハンドルの持ち主（試験プロセス）が kill を送らないまま
     /// 固まった状況を模す。PID 1 は寿命の上限で自分から終わり（`Exited(EXIT_ENTRY_LIFETIME_EXPIRED)`）、
     /// `/proc/<pid>` が消え、子が残らないことを照合する。寿命より早い終了・大きく遅れた終了はどちらも失敗にする。
     /// 本番の中間プロセスの固まりは `exec/launch_intermediate.rs` の単体テストが照合済み（試験側から注入する口は
@@ -663,7 +636,7 @@ mod linux {
         if let Some(t) = terminated {
             t.expect("terminate");
         }
-        // 終了後に子が残っていない（PID 1 の取り残しがない）ことを fail-closed で確かめる（#2250）。
+        // 終了後に子が残っていない（PID 1 の取り残しがない）ことを fail-closed で確かめる。
         assert_no_leftover_children(timeout(), "after the lifecycle scenario finished");
 
         println!(
@@ -725,7 +698,7 @@ mod linux {
         assert_eq!(status_ids(p, "Gid:"), vec![egid; 4]);
         assert_ne!(euid, 0);
 
-        // 実エントリポイントであることの照合（#2012）: ホストの pid は exec 後の PID 1。
+        // 実エントリポイントであることの照合: ホストの pid は exec 後の PID 1。
         let nspid = status_str(p, "NSpid:");
         let levels: Vec<&str> = nspid.split_whitespace().collect();
         assert_eq!(levels.len(), 2, "NSpid must have two levels: {nspid:?}");
@@ -751,7 +724,7 @@ mod linux {
         assert_eq!(field("uid"), "0");
         assert_eq!(field("gid"), "0");
         assert_eq!(field("hostname"), HOSTNAME);
-        // 見張り（寿命の上限）が期待どおりの値で張られたこと（#2436・REPAIR-12）。
+        // 見張り（寿命の上限）が期待どおりの値で張られたこと（REPAIR-12）。
         assert_eq!(
             field("lifetime_secs"),
             lifecycle_entry_lifetime().as_secs().to_string()

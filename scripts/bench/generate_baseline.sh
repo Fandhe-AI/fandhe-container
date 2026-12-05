@@ -12,9 +12,8 @@
 #     [--environment <text>] [--arch <arch> --host-kind <kind>] <results.json>...
 #
 # --arch / --host-kind は同時にだけ指定でき、指定時だけ基準値に host: {arch, kind} を出力する
-# （実機前提ベンチの環境照合用。#2095・REPAIR-8）。書式は ^[a-z0-9_-]{1,32}$ で検査し、語彙の妥当性は
+# （実機前提ベンチの環境照合用・REPAIR-8）。書式は ^[a-z0-9_-]{1,32}$ で検査し、語彙の妥当性は
 # 呼び出し側（scripts/lib.sh の BENCH_MANUAL_ARCHES / BENCH_MANUAL_HOST_KINDS）が判定する。
-# 指定しなければ出力は従来と完全に同じ。
 #
 # 終了コード:
 #   0: 生成成功（往復検証に合格）

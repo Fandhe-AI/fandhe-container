@@ -4,8 +4,8 @@
 # 役割: 実ランタイム・root を使わず、bash のスタブランタイム（create / start / delete /
 # kill を模し、固定 sleep と呼び出しログを持つ）で、終了コード・出力 JSON の値・呼び出し
 # 順序・タイムアウト・後始末を具体値で機械照合する。own 実装の実測そのものは行わない
-# （own の実測は人間が #213 で実施する。スタブの出力形は CLI の state / kill / delete の実契約〔#1903・#1902〕に
-# 合わせてある〔#3123〕。startup_latency.sh 冒頭の「現状の制約」参照）。
+# （own の実測は人間が #213 で実施する。スタブの出力形は CLI の state / kill / delete の実契約に
+# 合わせてある。startup_latency.sh 冒頭の「現状の制約」参照）。
 # 呼び出し元は Makefile の `startup-latency-selftest` ターゲットと
 # `.github/workflows/ci.yml` の `bench-regression` ジョブ。
 #
@@ -463,7 +463,7 @@ expect_rc "output-existing-file" 2 --runtime "$stub" --bundle "$work/bundle" --i
 ln -s "$work/nonexistent-target" "$work/link.json"
 expect_rc "output-existing-symlink" 2 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --output "$work/link.json"
 expect_rc "output-parent-missing" 2 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --output "$work/nodir/x.json"
-# 検証後・書き込み前に作られたファイルで作成に失敗した場合（Codex P2）: exit 2 かつ stdout は空。
+# 検証後・書き込み前に作られたファイルで作成に失敗した場合: exit 2 かつ stdout は空。
 # 計測中（create 呼び出し時）に出力先を作って競合を再現する。
 race_out="$work/race.json"
 reset_log
@@ -471,7 +471,7 @@ STUB_CREATE_HOOK="$race_out" expect_rc "output-create-race" 2 --runtime "$stub" 
 expect_eq "output-create-race-stdout-empty" "" "$last_stdout"
 expect_eq "output-create-race-file-untouched" "preexisting" "$(cat "$race_out")"
 expect_eq "output-create-race-no-staging" "" "$(find "$work" -maxdepth 1 -name '.startup_latency.*' -print)"
-# 検証後に出力先が FIFO へ差し替えられた場合（Codex P0）: 開かずに exit 2 で終わり、
+# 検証後に出力先が FIFO へ差し替えられた場合: 開かずに exit 2 で終わり、
 # 無期限に待機しない。回帰時に自己テスト自体が止まらないよう外側にも timeout を掛ける。
 race_fifo="$work/race.fifo"
 reset_log
@@ -485,7 +485,7 @@ if [ "$elapsed" -lt 30 ]; then pass "output-fifo-race-bounded (${elapsed}s < 30s
 expect_eq "output-fifo-race-stdout-empty" "" "$(cat "$work/fifo.stdout")"
 if [ -p "$race_fifo" ]; then pass "output-fifo-race-still-fifo"; else fail "output-fifo-race-still-fifo"; fi
 expect_eq "output-fifo-race-no-staging" "" "$(find "$work" -maxdepth 1 -name '.startup_latency.*' -print)"
-# 書き込みが途中で失敗した場合（Codex P2）: 不完全な内容を出力先に残さず exit 2、一時ファイルも
+# 書き込みが途中で失敗した場合: 不完全な内容を出力先に残さず exit 2、一時ファイルも
 # 残さない。途中まで書いて失敗する dd を PATH の先頭に置いて再現する。
 mkdir -p "$work/faildd" "$work/partial"
 cat >"$work/faildd/dd" <<'FAILDD'
@@ -504,7 +504,7 @@ PATH="$work/faildd:$PATH" "$bash_bin" "$target_script" --target own --runtime "$
 expect_eq "output-partial-write-exit" "2" "$rc"
 expect_eq "output-partial-write-no-file" "" "$(find "$work/partial" -mindepth 1 -print)"
 expect_eq "output-partial-write-stdout-empty" "" "$(cat "$work/partial.stdout")"
-# 一時ファイルの作成が名前の衝突等で失敗した場合（Codex P1）: 既存のファイルを消さずに exit 2。
+# 一時ファイルの作成が名前の衝突等で失敗した場合: 既存のファイルを消さずに exit 2。
 # mktemp が既存の名前を返す（作成していない）状況を、既存ファイルのパスを返して失敗する
 # mktemp で再現し、そのファイルが残ることを確かめる。
 mkdir -p "$work/failmktemp" "$work/collide"
@@ -522,8 +522,8 @@ PATH="$work/failmktemp:$PATH" "$bash_bin" "$target_script" --target own --runtim
 expect_eq "output-staging-collision-exit" "2" "$rc"
 expect_eq "output-staging-collision-kept" "other" "$(cat "$work/collide/.startup_latency.taken")"
 expect_eq "output-staging-collision-no-output" "" "$(find "$work/collide" -name out.json -print)"
-# 出力先の祖先ディレクトリを他のユーザーが差し替えられる場合は拒否する（Codex P0 / Bugbot:
-# 一時ファイルのパス差し替えで別ファイルの権限・内容を変更させない）。計測前に exit 2。
+# 出力先の祖先ディレクトリを他のユーザーが差し替えられる場合は拒否する:
+# 一時ファイルのパス差し替えで別ファイルの権限・内容を変更させない。計測前に exit 2。
 mkdir -p "$work/gw" "$work/ow" "$work/sticky" "$work/ow2/target"
 chmod 0775 "$work/gw"
 chmod 0777 "$work/ow"
@@ -540,7 +540,7 @@ done
 reset_log
 expect_rc "output-sticky-dir" 0 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --output "$work/sticky/out.json"
 expect_eq "output-sticky-dir-written" "$last_stdout" "$(cat "$work/sticky/out.json")"
-# 先頭が "//" のパスでも祖先の検査が終わる（Bugbot: GNU dirname の不動点 "//" で止まる）。
+# 先頭が "//" のパスでも祖先の検査が終わる（GNU dirname の不動点 "//" で止まらない）。
 # 回帰時に自己テスト自体が止まらないよう外側に timeout を掛ける。
 reset_log
 rc=0
@@ -549,7 +549,7 @@ timeout 60 "$bash_bin" "$target_script" --target own --runtime "$stub" --bundle 
 expect_eq "output-double-slash-exit" "0" "$rc"
 expect_eq "output-double-slash-written" "own" "$(jq -r '.target' "$work/sticky/out2.json" 2>/dev/null)"
 # sticky な共有ディレクトリにある symlink（他人が所有すれば検査後に差し替えられる）を経由する
-# 出力先は、参照先が安全でも拒否する（Codex P0: パス上の symlink を拒否する）。
+# 出力先は、参照先が安全でも拒否する（パス上の symlink を拒否する）。
 mkdir -p "$work/safe-target"
 ln -s "$work/safe-target" "$work/sticky/link"
 reset_log
@@ -585,7 +585,7 @@ expect_rc "input-label-invalid" 2 --runtime "$stub" --bundle "$work/bundle" --la
 expect_rc "input-unknown-option" 2 --runtime "$stub" --bundle "$work/bundle" --bogus
 expect_rc "input-duplicate-option" 2 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --iterations 2
 expect_rc "input-value-missing" 2 --runtime "$stub" --bundle
-# --target は必須で、出力の target にそのまま記録する（Codex P2: 任意のランタイムを own と
+# --target は必須で、出力の target にそのまま記録する（任意のランタイムを own と
 # 記録しない）。
 default_args=()
 expect_rc "input-target-missing" 2 --runtime "$stub" --bundle "$work/bundle"
@@ -594,7 +594,7 @@ expect_rc "input-target-invalid" 2 --runtime "$stub" --bundle "$work/bundle" --t
 reset_log
 expect_rc "target-recorded" 0 --runtime "$stub" --bundle "$work/bundle" --target runc --iterations 1 --warmup 0
 expect_eq "target-recorded-value" "runc" "$(jq -r '.target' <<<"$last_stdout")"
-# --label を省略すると label は target と同じ値になる（Codex P2: target と label を食い違わせない）。
+# --label を省略すると label は target と同じ値になる（target と label を食い違わせない）。
 expect_eq "target-default-label" "runc" "$(jq -r '.label' <<<"$last_stdout")"
 reset_log
 expect_rc "target-explicit-label" 0 --runtime "$stub" --bundle "$work/bundle" --target runc --label baseline-1 --iterations 1 --warmup 0
@@ -603,14 +603,14 @@ default_args=(--target own)
 expect_rc "help" 0 --help
 expect_contains "help-timeout-range" "--timeout <1-120>"
 
-# --- 項目 3（#3203）: --timeout の上限 120 秒（CLI の start 受信期限 58.9 秒との差を確保）---
+# --- 項目 3: --timeout の上限 120 秒（CLI の start 受信期限 58.9 秒との差を確保）---
 reset_log
 export STUB_MODE=ok
 expect_rc "timeout-max-accepted" 0 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 120
 expect_eq "timeout-max-accepted-param" "120" "$(jq -r '.params.timeout_secs' <<<"$last_stdout")"
 expect_rc "timeout-60-accepted" 0 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 60
 
-# --- 項目 2（#3203）: スタブの実行中 delete 拒否は本物の CLI と同じ構造化エラー（FAILED_PRECONDITION・exit 5）---
+# --- 項目 2: スタブの実行中 delete 拒否は本物の CLI と同じ構造化エラー（FAILED_PRECONDITION・exit 5）---
 reset_log
 sroot="$work/stub-direct-root"
 mkdir -p "$sroot"
@@ -625,7 +625,7 @@ expect_eq "stub-delete-running-op" "delete" "$(jq -r '.op' <<<"$stub_err")"
 expect_eq "stub-delete-running-message" "container is still running" "$(jq -r '.message' <<<"$stub_err")"
 reset_log
 
-# --- 項目 1（#3203）: --runtime の信頼性検査（所有者・権限・symlink・祖先）---
+# --- 項目 1: --runtime の信頼性検査（所有者・権限・symlink・祖先）---
 # 所有者が他 uid の場面は root が無いと作れないため照合しない（実機確認は人間担当）。
 mkdir -p "$work/rt"
 cp "$stub" "$work/rt/gw"
@@ -672,7 +672,7 @@ STUB_MODE=create-fail expect_rc "create-fail" 1 --runtime "$stub" --bundle "$wor
 expect_contains "create-fail-log-tail" "stub: create failed"
 expect_eq "create-fail-sequence" "state create state" "$(cut -d' ' -f1 "$stub_log" | tr '\n' ' ' | sed 's/ $//')"
 # create が途中まで作って失敗した場合: 今回の作成物か他者の作成物かを区別できないため
-# delete / kill を送らず、残存 ID を報告して exit 4（Codex P0: create 未成功の ID に破壊的
+# delete / kill を送らず、残存 ID を報告して exit 4（create 未成功の ID に破壊的
 # 操作を送らない）。
 reset_log
 STUB_MODE=create-fail-delete-fail expect_rc "create-fail-partial" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 1
@@ -680,13 +680,13 @@ expect_contains "create-fail-leftover-id" "containers left behind: fandhe-startu
 expect_contains "create-fail-partial-warning" "inspect it manually"
 expect_eq "create-fail-partial-sequence" "state create state" "$(cut -d' ' -f1 "$stub_log" | tr '\n' ' ' | sed 's/ $//')"
 # create 失敗でコンテナ未作成なら、state が明確な不存在応答（NOT_FOUND）を返すため後始末
-# 失敗にせず、契約どおり exit 1（Codex P1 / Bugbot 指摘）。
+# 失敗にせず、契約どおり exit 1。
 reset_log
 STUB_MODE=create-fail-gone expect_rc "create-fail-gone" 1 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
 expect_contains "create-fail-gone-create-error" "runtime-create-failed"
 if [[ "$last_output" == *"containers left behind"* ]]; then fail "create-fail-gone-no-false-leftover"; else pass "create-fail-gone-no-false-leftover"; fi
 expect_eq "create-fail-gone-state-probed" "2" "$(grep -c '^state ' "$stub_log")"
-# created=0 の後始末の照会は、収集待ちを後始末の期限で切り詰めない（#2548・REPAIR-5・REPAIR-12・CORE-10）。
+# created=0 の後始末の照会は、収集待ちを後始末の期限で切り詰めない（REPAIR-5・REPAIR-12・CORE-10）。
 # --timeout 2 で state が 1.0 秒かかると、期限の残りは約 1.0 秒以下になる。収集の遅延 1.4 秒は残りより
 # 長く、上限（2 秒）より短い。切り詰めると collector-timeout で残存扱い（exit 4）になるが、切り詰めなければ
 # 不存在を確定して exit 1 になる。delete / kill は送らない。
@@ -706,13 +706,13 @@ expect_eq "create-fail-flush-straddles-sequence" "state create state" "$(cut -d'
 reset_log
 STUB_MODE=create-fail-state-error expect_rc "create-fail-state-error" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 1
 expect_contains "create-fail-state-error-leftover" "containers left behind: fandhe-startup-"
-# 文言に "not found" を含む自由文の権限エラーは明確な不存在応答ではないため exit 4（Codex P1:
-# 文言だけで消滅を確定しない）。
+# 文言に "not found" を含む自由文の権限エラーは明確な不存在応答ではないため exit 4:
+# 文言だけで消滅を確定しない。
 reset_log
 STUB_MODE=create-fail-notfound-text expect_rc "create-fail-notfound-text" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 1
 expect_contains "create-fail-notfound-text-leftover" "containers left behind: fandhe-startup-"
 expect_contains "create-fail-notfound-text-warning" "its absence could not be confirmed"
-# 所有を確かめられない ID には delete / kill を送らない（Codex P0）。
+# 所有を確かめられない ID には delete / kill を送らない。
 if grep -qE '^(delete|kill) ' "$stub_log"; then fail "create-fail-notfound-text-untouched"; else pass "create-fail-notfound-text-untouched"; fi
 # create がタイムアウトした場合は途中状態が残り得るため、state が不存在を示しても
 # 未作成とは確定せず exit 4（所有も確かめられないので delete / kill は送らない）。
@@ -725,7 +725,7 @@ reset_log
 STUB_MODE=create-fail-mixed-codes expect_rc "create-fail-mixed-codes" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
 if grep -qE '^(delete|kill) ' "$stub_log"; then fail "create-fail-mixed-codes-untouched"; else pass "create-fail-mixed-codes-untouched"; fi
 # NOT_FOUND に自由文・不正な JSON・code が文字列でない行が混ざる応答や、message が文字列で
-# ない NOT_FOUND も判定不能として exit 4（Codex P1: 解析できない行を捨てて不存在と判定しない）。
+# ない NOT_FOUND も判定不能として exit 4（解析できない行を捨てて不存在と判定しない）。
 for m in nf-plus-text nf-plus-badjson nf-plus-nonstring nf-badmsg nf-warn nf-otherevent; do
   reset_log
   STUB_MODE="create-fail-$m" expect_rc "create-fail-$m" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
@@ -736,19 +736,19 @@ done
 reset_log
 STUB_MODE=create-fail-plain expect_rc "create-fail-plain" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
 expect_eq "create-fail-plain-sequence" "state create state" "$(cut -d' ' -f1 "$stub_log" | tr '\n' ' ' | sed 's/ $//')"
-# 同じ ID の他者のコンテナがあり state が権限エラーを返す場合（Codex P0）: create 前の不存在を
+# 同じ ID の他者のコンテナがあり state が権限エラーを返す場合: create 前の不存在を
 # 確認できないため、create が ID 重複で失敗した後もその ID に delete / kill を送らず exit 4。
 reset_log
 STUB_MODE=foreign-perm expect_rc "foreign-perm" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
 expect_eq "foreign-perm-sequence" "state create state" "$(cut -d' ' -f1 "$stub_log" | tr '\n' ' ' | sed 's/ $//')"
 if grep -q '^FOREIGN-TOUCHED ' "$stub_log"; then fail "foreign-perm-untouched"; else pass "foreign-perm-untouched"; fi
-# 後続の state が他者のコンテナ（同じ ID・同じ bundle）を返しても操作を送らない（Codex P0:
-# bundle 一致は所有の証明にならない）。
+# 後続の state が他者のコンテナ（同じ ID・同じ bundle）を返しても操作を送らない:
+# bundle 一致は所有の証明にならない。
 reset_log
 STUB_MODE=foreign-late expect_rc "foreign-late" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
 if grep -q '^FOREIGN-TOUCHED ' "$stub_log"; then fail "foreign-late-untouched"; else pass "foreign-late-untouched"; fi
 # create 前の state が NOT_FOUND でも、その直後に他者が同じ ID で作成して create が ID 重複で
-# 失敗した場合は他者のコンテナに操作を送らない（Codex P0: 作成前の不存在は所有の証明に
+# 失敗した場合は他者のコンテナに操作を送らない（作成前の不存在は所有の証明に
 # ならない）。
 reset_log
 STUB_MODE=foreign-race expect_rc "foreign-race" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
@@ -799,7 +799,7 @@ mkdir -p "$pad_tmp"
 TMPDIR="$pad_tmp" STUB_MODE=state-pad expect_rc "state-truncated-rejected" 1 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 3
 expect_contains "state-truncated-reason" "(exit 125, reason=output-truncated, runtime_exit=0)"
 
-# --- 7c3. state 照会が 125 になる各発生源は理由コードと終了コードを出力する（Issue #1687・REPAIR-4・REPAIR-12） ---
+# --- 7c3. state 照会が 125 になる各発生源は理由コードと終了コードを出力する（REPAIR-4・REPAIR-12） ---
 # 収集の完了が上限（--timeout 1 の期限）を超えて遅れる: collector-timeout。経過時間も上限内に収まる（REPAIR-5）。
 reset_log
 reason_t0="${EPOCHREALTIME/./}"
@@ -928,7 +928,7 @@ reset_log
 STUB_MODE=delete-fail expect_rc "delete-fail" 4 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 1
 expect_contains "delete-fail-leftover-id" "fandhe-startup-"
 
-# --- 8b. 実行中コンテナの後始末（Bugbot 指摘）: delete 拒否 -> kill -> 終了待ちの delete 再試行で
+# --- 8b. 実行中コンテナの後始末: delete 拒否 -> kill -> 終了待ちの delete 再試行で
 #         成功し exit 0。kill 後も 2 回拒否されるため、delete は計 4 回呼ばれる ---
 reset_log
 STUB_MODE=running-race expect_rc "running-race" 0 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0
@@ -942,7 +942,7 @@ elapsed=$((SECONDS - started))
 if [ "$elapsed" -lt 15 ]; then pass "never-stops-bounded (${elapsed}s < 15s)"; else fail "never-stops-bounded (${elapsed}s)"; fi
 expect_contains "never-stops-leftover-id" "containers left behind: fandhe-startup-"
 
-# --- 8c. CLI の契約への照合（#3123・CLI-1・CORE-10） ---
+# --- 8c. CLI の契約への照合（CLI-1・CORE-10） ---
 # 状態ルート: 専用の /tmp/fcsl.* を全呼び出しの --root に渡し（スタブが形を検査）、正常終了で消す。
 # 利用者の既定の状態ルートは使わない。出力 JSON にはパスを含めない。
 reset_log
@@ -974,7 +974,7 @@ expect_contains "root-parent-leftover-id" "containers left behind: fandhe-startu
 expect_contains "root-parent-kept-root" "state root kept for manual inspection: /tmp/fcsl."
 
 # 後始末の delete・kill がいずれもハングしても、後始末全体を 1 つの期限（--timeout 2 秒）内に
-# 収めて exit 4（Codex P1。REPAIR-5）。期限が呼び出しごとに延びる実装（delete・kill が各
+# 収めて exit 4（REPAIR-5）。期限が呼び出しごとに延びる実装（delete・kill が各
 # --timeout 秒＋KILL 猶予を使い、その後さらに再試行）では 6 秒を超える。
 reset_log
 cleanup_t0="${EPOCHREALTIME/./}"
@@ -995,7 +995,7 @@ elapsed=$((SECONDS - started))
 if [ "$elapsed" -lt 15 ]; then pass "exec-never-bounded (${elapsed}s < 15s)"; else fail "exec-never-bounded (${elapsed}s)"; fi
 expect_contains "exec-never-error" "runtime-exec-not-observed"
 if grep -q '^delete ' "$stub_log"; then pass "exec-never-delete-called"; else fail "exec-never-delete-called"; fi
-# 最後の照会の収集待ちが観測期限をまたぐ場合（#2375・REPAIR-5・REPAIR-12・CORE-10）。state の収集が
+# 最後の照会の収集待ちが観測期限をまたぐ場合（REPAIR-5・REPAIR-12・CORE-10）。state の収集が
 # 0.6 秒遅れるので、2 回目の照会は期限（1 秒）の手前で復帰し、収集待ちだけが期限を越える。判定は state の
 # 復帰時刻と 124 で行うため collector-timeout にならず runtime-exec-not-observed になること。
 reset_log
@@ -1008,15 +1008,15 @@ expect_not_contains "exec-never-flush-straddles-no-state-failed" "runtime-state-
 expect_not_contains "exec-never-flush-straddles-no-collector-timeout" "reason=collector-timeout"
 expect_not_contains "exec-never-flush-straddles-no-unverified" "runtime-state-unverified"
 if grep -q '^delete ' "$stub_log"; then pass "exec-never-flush-straddles-delete-called"; else fail "exec-never-flush-straddles-delete-called"; fi
-# running を観測した照会の完了が期限（--timeout 1 秒）を過ぎた場合は成功結果に混ぜず exit 1
-# （Codex P1）。照会は 2 回（0.6 秒 + 0.6 秒）。
+# running を観測した照会の完了が期限（--timeout 1 秒）を過ぎた場合は成功結果に混ぜず exit 1。
+# 照会は 2 回（0.6 秒 + 0.6 秒）。
 reset_log
 STUB_MODE=exec-late expect_rc "exec-late" 1 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 1
 expect_contains "exec-late-error" "runtime-exec-not-observed"
 expect_eq "exec-late-stdout-empty" "" "$last_stdout"
 expect_eq "exec-late-state-count" "3" "$(grep -c '^state ' "$stub_log")"
 # 実行開始まで 1 秒かかるランタイムでも、照会回数ではなく期限（--timeout 3 秒）で打ち切る
-# ため成功し、照会は間隔（10ms）を空けるので回数が 1 秒 / 10ms 程度に収まる（Codex P1）。
+# ため成功し、照会は間隔（10ms）を空けるので回数が 1 秒 / 10ms 程度に収まる。
 reset_log
 STUB_MODE=exec-after-1s expect_rc "exec-after-1s" 0 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 3
 polls="$(jq -r '.samples_us[0].state_polls' <<<"$last_stdout")"
@@ -1025,8 +1025,8 @@ if [ "$polls" -ge 2 ] && [ "$polls" -le 110 ]; then pass "exec-after-1s-poll-cou
 # create 復帰（t1）より後なので、t1 からの経過（start_us + observe_us）は必ず 1 秒以上になる
 # （observe_us だけだと start 復帰〔ts〕との時刻差で 1 秒をわずかに下回り得る）。
 expect_eq "exec-after-1s-observe" "true" "$(jq -r '.samples_us[0] | .start_us + .observe_us >= 1000000' <<<"$last_stdout")"
-# 2 回目の照会がハングしても、観測期限（--timeout 3 秒）までの残り時間しか待たない（Codex P1。
-# REPAIR-5）。照会ごとに --timeout 秒を渡す実装では 1.5 + 3 秒を超える。
+# 2 回目の照会がハングしても、観測期限（--timeout 3 秒）までの残り時間しか待たない
+# （REPAIR-5）。照会ごとに --timeout 秒を渡す実装では 1.5 + 3 秒を超える。
 reset_log
 observe_t0="${EPOCHREALTIME/./}"
 STUB_MODE=exec-hang-poll expect_rc "exec-hang-poll" 1 --runtime "$stub" --bundle "$work/bundle" --iterations 1 --warmup 0 --timeout 3
@@ -1034,8 +1034,8 @@ observe_ms=$(((${EPOCHREALTIME/./} - observe_t0) / 1000))
 if [ "$observe_ms" -lt 4000 ]; then pass "exec-hang-poll-bounded (${observe_ms}ms < 4000ms)"; else fail "exec-hang-poll-bounded (${observe_ms}ms)"; fi
 expect_contains "exec-hang-poll-error" "runtime-exec-not-observed"
 
-# ランタイムの子プロセスがログファイルを開いたまま残っても、スクリプトはそれを待たない
-# （Codex P0 の確認）。ランタイムの stdout / stderr はパイプでなくファイルへ向け、stdin は
+# ランタイムの子プロセスがログファイルを開いたまま残っても、スクリプトはそれを待たない。
+# ランタイムの stdout / stderr はパイプでなくファイルへ向け、stdin は
 # /dev/null のため、子の終了や EOF を待つ箇所がない。子が残る 3 秒より十分短く終わること。
 reset_log
 holder_t0="${EPOCHREALTIME/./}"
@@ -1045,7 +1045,7 @@ if [ "$holder_ms" -lt 2500 ]; then pass "log-holder-not-waited (${holder_ms}ms <
 expect_eq "log-holder-children-spawned" "3" "$(wc -l <"$stub_state/holders" | tr -d ' ')"
 while read -r holder_pid; do kill "$holder_pid" 2>/dev/null || true; done <"$stub_state/holders"
 
-# --- 8d. 計測中の時計の変更（Codex P1）: 壁時計の区間を単調時計（/proc/uptime）と照合し、
+# --- 8d. 計測中の時計の変更: 壁時計の区間を単調時計（/proc/uptime）と照合し、
 #         食い違えばその回を結果に使わず exit 1、stdout は空。単調時計が進まない読み元に
 #         差し替えて、壁時計だけが 150ms 以上進む状況（時計の変更と同じ食い違い）を再現する ---
 echo "100.00 0.00" >"$work/frozen-uptime"
@@ -1054,7 +1054,7 @@ STARTUP_LATENCY_TEST_UPTIME_FILE="$work/frozen-uptime" expect_rc "clock-changed"
 expect_contains "clock-changed-error" "clock-changed"
 expect_eq "clock-changed-stdout-empty" "" "$last_stdout"
 if grep -q '^delete ' "$stub_log"; then pass "clock-changed-delete-called"; else fail "clock-changed-delete-called"; fi
-# 2 つの時計を読む間に CPU を取られただけなら、時計の変更とみなさない（#5099）。区間の始めと終わりの
+# 2 つの時計を読む間に CPU を取られただけなら、時計の変更とみなさない。区間の始めと終わりの
 # 読み取りの間に 0.1 秒の停止を挟んで再現し、挟めたことを記録で確かめる。
 cat >"$work/stall.bash" <<'STALL'
 if [[ "$0" == */startup_latency.sh ]]; then
@@ -1231,7 +1231,7 @@ reset_dlog
 DSTUB_MODE=run-fail-no-cid expect_rc "docker-run-fail-no-cid" 1 --runtime "$dstub" --iterations 1 --warmup 0
 expect_contains "docker-run-fail-no-cid-error" "docker-run-failed"
 if grep -q '^rm ' "$dstub_log"; then fail "docker-run-fail-no-cid-no-rm"; else pass "docker-run-fail-no-cid-no-rm"; fi
-# cidfile 無しの後始末の一覧は、収集待ちを後始末の期限で切り詰めない（#2639・REPAIR-5・REPAIR-12・CORE-10）。
+# cidfile 無しの後始末の一覧は、収集待ちを後始末の期限で切り詰めない（REPAIR-5・REPAIR-12・CORE-10）。
 # --timeout 2 で ps が 1.0 秒かかると、期限の残りは約 1.0 秒以下になる。収集の遅延 1.4 秒は残りより長く、
 # 上限（2 秒）より短い。切り詰めると残存扱い（exit 4・absence cannot be confirmed）になるが、切り詰めなければ
 # 一覧が空と確定して exit 1 になる。事前確認の ps は run 前なので遅くならない。
@@ -1248,7 +1248,7 @@ expect_not_contains "docker-run-fail-no-cid-flush-straddles-no-unconfirmed" "abs
 expect_not_contains "docker-run-fail-no-cid-flush-straddles-no-manual" "inspect it manually"
 if grep -q '^rm ' "$dstub_log"; then fail "docker-run-fail-no-cid-flush-straddles-no-rm"; else pass "docker-run-fail-no-cid-flush-straddles-no-rm"; fi
 expect_eq "docker-run-fail-no-cid-flush-straddles-sequence" "image ps run ps" "$(dlog_cmds)"
-# 事前確認の一覧の収集待ちの上限も --timeout 秒（固定 200ms でない。#2639・#1687）。
+# 事前確認の一覧の収集待ちの上限も --timeout 秒（固定 200ms でない。#2639）。
 reset_dlog
 DSTUB_MODE=ok STARTUP_LATENCY_TEST_COLLECT_DELAY=list.out:0.5 expect_rc "docker-preflight-list-collector-delay" 0 --runtime "$dstub" --iterations 1 --warmup 0 --timeout 2
 expect_eq "docker-preflight-list-collector-delay-samples" "1" "$(jq -r '.samples_us | length' <<<"$last_stdout")"
@@ -1404,7 +1404,7 @@ expect_rc "report-extra-iterations" 2 --mode report --own-result "$own_fixture" 
 expect_rc "own-result-in-oci-mode" 2 --mode oci --target own --runtime "$stub" --bundle "$work/bundle" --own-result "$own_fixture"
 default_args=(--target own)
 
-# --- 項目 4（#3203）: make の入口（scripts/targets/）が WARMUP・TIMEOUT・OUTPUT を通す ---
+# --- 項目 4: make の入口（scripts/targets/）が WARMUP・TIMEOUT・OUTPUT を通す ---
 # lib.sh は source 時にリポジトリルートへ移るので、パスはすべて絶対パスで渡す。
 targets_dir="${script_dir}/../targets"
 make_stdout="$work/make-entry.stdout"

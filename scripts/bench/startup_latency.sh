@@ -6,33 +6,27 @@
 # までの壁時計時間を複数回計測して中央値を出す。
 # CORE-10 は「create からプロセス実行開始までの起動時間の中央値が Docker 比で同等以下」
 # を求める（Linux の Docker ベースラインは 0.290〜0.298 秒・node4 実測）。本スクリプトは
-# TASK-46（担当: 人間）のうち Claude Code 担当分である計測ハーネスの準備までを担い、
-# 実機での実測・Docker 比較・Conditional Go 条件 1 の判定は #213（TASK-46.h1）で人間が行う。
-# Docker 側の計測と own・Docker の統合レポートは TASK-46.2（#842）で本スクリプトの
-# `--mode docker` / `--mode report` として追加した（下記「モード」）。
+# TASK-46（担当: 人間）のうち計測ハーネスの準備までを担い、実機での実測・Docker 比較・
+# Conditional Go 条件 1 の判定は #213（TASK-46.h1）で人間が行う。
+# Docker 側の計測と own・Docker の統合レポートは `--mode docker` / `--mode report`（TASK-46.2。下記「モード」）。
 #
 # 現状の制約（REPAIR-3: 実装済みを装わない）:
-#   - CLI の fandhe-container は create / start / stop / kill / delete / list / logs / inspect / state を
-#     持つ（#1903・#1902・#2059 は提供済み）。start は supervisor を user scope で起動し
-#     `FCSUP1 OK` を受けて復帰する（#1718・#2122）。本番 ProcessLauncher（#1715）とファイルベース
-#     StateStore（TASK-31）も提供済み。ランタイム呼び出し部（rt_create / rt_start / rt_delete /
-#     rt_kill / rt_state / rt_is_not_found の 6 関数）は CLI の契約（`state` の 1 行 JSON・不存在は
-#     stderr の `NOT_FOUND` で終了コード 3・実行中でない kill は `FAILED_PRECONDITION` で 5）に
-#     照合済み（#3123・CLI-1）。
+#   - ランタイム呼び出し部（rt_create / rt_start / rt_delete / rt_kill / rt_state / rt_is_not_found の 6 関数）は
+#     fandhe-container CLI の契約（CLI-1。`state` の 1 行 JSON・不存在は stderr の `NOT_FOUND` で終了コード 3・
+#     実行中でない kill は `FAILED_PRECONDITION` で 5）に照合済み。start は supervisor を user scope で起動し
+#     `FCSUP1 OK` を受けて復帰する。状態はファイルベースの StateStore（TASK-31）。
 #   - 状態ルートは毎回作る専用ディレクトリ（/tmp/fcsl.*・0700）を全呼び出しの `--root` に渡し、
 #     利用者の既定の状態ルートに計測のコンテナを残さない。/tmp に固定するのは制御ソケット
 #     （<root>/<id>/supervisor.sock.tmp-<pid>）を sun_path の 108 バイトに収めるため。後始末で
 #     残存があれば消さずに残し、パスを stderr に出す。
-#   - start は rootless のみ（rootful は #2241 の決定で PERMISSION_DENIED）。delete は委譲スコープの外から実行すると
+#   - start は rootless のみ（rootful は PERMISSION_DENIED）。delete は委譲スコープの外から実行すると
 #     cgroup を消せず exit 4 になるため、`systemd-run --user --scope -p Delegate=yes` の中で
 #     本スクリプトを実行する（手順の全文は AGENTS.md「実機前提テスト」の `startup_latency.sh`
 #     の項目。要点は下記「実機での実行手順」）。delete は状態を消した後にログのロックを最大でおよそ
 #     20 秒待つため、--timeout で打ち切られても NOT_FOUND と state で削除済みと確定する。
-#   - CLI を経由する誤差は下記「CLI 経由の誤差（#3124）」を参照。method は
-#     "cli-create-to-exec-observed"（CLI 経由であることを値で示す）。
+#   - method は "cli-create-to-exec-observed"（CLI 経由であることを値で示す。誤差は下記「CLI 経由の誤差」）。
 #   - create から `FCSUP1 OK` までの p95 回帰ベンチは別に benches/benches/startup_latency.rs
-#     （TASK-190・docs/design/startup-latency-bench.md）がある。区間は CORE-10 の中央値
-#     （create からプロセス実行開始まで）と異なる。
+#     （TASK-190・docs/design/startup-latency-bench.md）がある。区間は CORE-10 の中央値と異なる。
 #   - Linux 専用（単調時計として /proc/uptime を使う。CORE-10 の比較対象も Linux）。各区間の
 #     値は壁時計（EPOCHREALTIME）で測り、単調時計と照合して時計の変更を検出した回は失敗にする。
 #   - create が成功しなかった場合の未作成判定は、ERR-1 の構造化エラー（code: NOT_FOUND）を
@@ -62,14 +56,14 @@
 #   execve は観測点より後にずれ込み得る（docs/design/startup-latency-bench.md
 #   「CORE-10 の『プロセス実行開始』との差」・REPAIR-3）。
 #
-# 期限の関係（#3203）:
+# 期限の関係:
 #   --timeout（既定 10 秒・1〜120）は start 1 呼び出しの上限でもある。本番 CLI の start の受信期限は
 #   58.9 秒（CLI_START_RECEIVE_DEADLINE_MS）で、既定の 10 秒はそれより短い。start が遅いと CLI が構造化
 #   TIMEOUT を返す前に本スクリプトが打ち切る（runtime-start-failed・exit 1。この場合は stderr に hint を出す）。
-#   CLI 自身の TIMEOUT を観測したいときは --timeout 60 以上を渡す。健全なホストの start は 1 秒未満なので
-#   既定は変えない。後始末の最悪時間は 2 x --timeout のまま有界（REPAIR-5）。
+#   CLI 自身の TIMEOUT を観測したいときは --timeout 60 以上を渡す。後始末の最悪時間は 2 x --timeout のまま
+#   有界（REPAIR-5）。
 #
-# --runtime の検査（#3203・PLUG-11 に準ずる）:
+# --runtime の検査（PLUG-11 に準ずる）:
 #   symlink は解決し、解決先が通常ファイル・実行可能・所有者が実行ユーザーか root・group / other 書き込み不可で、
 #   解決先の祖先が --output と同じ基準（所有者が自分か root・g/o 書き込み不可。sticky は可）であること。
 #   以降は解決後のパスを exec する。PLUG-11 と揃えない点: 祖先の sticky ディレクトリを可にする。理由は
@@ -79,51 +73,41 @@
 #   TOCTOU 耐性は無い（検査は開始時の前提条件で、残余は祖先の検査で抑える。--output と同じ議論）。
 #   所有者が他 uid の場面は root の無い自己テストでは照合できない。
 #
-# 実機での実行手順（#213 向け・#3125。全文は AGENTS.md。未検証: 実機での通しは人間が行う）:
+# 実機での実行手順（#213 向け。全文は AGENTS.md。未検証: 実機での通しは人間が行う）:
 #   - 計測全体を `systemd-run --user --scope -p Delegate=yes -- bash scripts/bench/startup_latency.sh ...`
 #     で包み、リポジトリのルートから実行する（rootless・非 root。sudo は使わない）。
 #   - CLI（fandhe-container）と supervisor だけを利用者所有の専用ディレクトリへ置く（docs/setup/linux.md
 #     「rootless」）。fandhe-container-launcher を CLI の隣に置かない（置くと rootful のランチャー経路が
-#     選ばれる。#2442・SUP-14）。置き場所とその祖先は g/o 書き込み不可にする。rootless の supervisor は
+#     選ばれる。SUP-14）。置き場所とその祖先は g/o 書き込み不可にする。rootless の supervisor は
 #     CLI が検証しない運用規則である（REPAIR-3）。
 #   - 結果ファイルは `make startup-latency ... OUTPUT=<新規ファイル>`（または本スクリプトを `--output` 付きで
 #     直接実行）で作る。make は実行コマンド行（絶対パス入り）を stdout に出すため、その stdout ではなく
 #     OUTPUT のファイルを report モードの入力にする。WARMUP・TIMEOUT も make で渡せる。
 #   - 終了後に /tmp/fcsl.*・user scope・/sys/fs/cgroup の fc-* の残骸が無いことを確かめる。
 #
-# CLI 経由の誤差（#3124・CORE-10。数値は書かない。実測と合否判定は #213・#230 で人間が行う）:
+# CLI 経由の誤差（CORE-10。数値は書かない。実測と合否判定は #213・#230 で人間が行う）:
 #   oci モードは CLI を呼び出しごとに別プロセスで起動する（runc 等でも同じ）。区間内の呼び出しは
 #   create・start・state × state_polls の 2 + state_polls 回で、docker モード（run 1 回）より多い。
-#   - create_us: CLI プロセス 1 回分（timeout と収集の fork・exec と動的リンク・状態ストアの
-#     open）＋ create 本体。ハーネス上は create 本体と分離できない。
-#   - start_us: 次の 2 つを含む。製品の起動経路そのもの（誤差ではない）は、user scope の取得
-#     （systemd-run）・supervisor の手順（launcher・Landlock・Running の記録）・`FCSUP1 OK` の報告で、
-#     benches/benches/startup_latency.rs（TASK-190）の区間とほぼ同じ。CLI 経由の上乗せは CLI
-#     プロセス 1 回分（起動・状態ストアの open・存在確認の読み取り）と OK 受信後の終了。同じホストで
-#     本スクリプトの start_us と TASK-190 の区間を並べた差が上乗せの目安になる。
-#   - observe_us: start は Running の記録の後に OK を返すため、本番 CLI の通常経路では start 復帰直後の
-#     最初の state が running / stopped を返し state_polls=1 になる。このとき observe_us は CLI の
-#     state 1 往復（プロセス起動＋状態ストアの open と読み取り＋ JSON 出力）の所要そのもので、
-#     samples_us[].observe_us（state_polls=1 の回）から直接読める。上限は
-#     observe_us <= n x (state 1 回の所要) + (n-1) x (STATE_POLL_INTERVAL + sleep の起動)
-#     （n = state_polls）。ポーリング間隔が値に入るのは start 成功後も created が返る例外時だけで、
-#     観測期限 --timeout 秒で打ち切る（REPAIR-5）。
-#   - CLI 1 回分の固定費の目安は上記 observe_us（n=1）。上乗せの合計は目安として
-#     CLI 1 回分 x (2 + state_polls) だが、create・start の CLI 側の仕事は state より多いため
-#     厳密な上限ではない。
-#   - ハーネス側の上乗せ: 呼び出しごとの timeout と収集プロセス 1〜2 個の fork、時刻取得
-#     （wall_us・mono_us）のサブシェル。呼び出し回数分だけ oci の方が多く払う。
-#   - 偏りの向き: 上記の上乗せはすべて値を大きくする（own に不利）。一方、観測点が Running の記録の
-#     観測であり execve は後にずれ込み得るため、execve までを含む保証はない（own に有利になり得る）。
-#     両者は相殺せず別々に扱う。
-#   method の変更: 旧値 "create-to-exec-observed" は report モードで受けない（fail-closed。
-#   旧値の実測結果はまだ無い）。
+#   - create_us: CLI プロセス 1 回分＋ create 本体。ハーネス上は create 本体と分離できない。
+#   - start_us: 製品の起動経路そのもの（user scope の取得・supervisor の手順・`FCSUP1 OK` の報告。誤差ではない。
+#     benches/benches/startup_latency.rs の区間とほぼ同じ）に、CLI プロセス 1 回分と OK 受信後の終了が
+#     上乗せされる。同じホストで start_us と TASK-190 の区間を並べた差が上乗せの目安になる。
+#   - observe_us: 本番 CLI の通常経路では start 復帰直後の最初の state が running / stopped を返し
+#     state_polls=1 になり、observe_us は CLI の state 1 往復の所要そのもの（CLI 1 回分の固定費の目安。
+#     samples_us[].observe_us の state_polls=1 の回から読める）。上限は
+#     observe_us <= n x (state 1 回の所要) + (n-1) x (STATE_POLL_INTERVAL + sleep の起動)（n = state_polls）。
+#     ポーリング間隔が値に入るのは start 成功後も created が返る例外時だけで、観測期限 --timeout 秒で
+#     打ち切る（REPAIR-5）。
+#   - ハーネス側の上乗せ: 呼び出しごとの timeout と収集プロセス 1〜2 個の fork、時刻取得のサブシェル。
+#   - 偏りの向き: 上乗せはすべて値を大きくする（own に不利）。一方、観測点が Running の記録の観測で
+#     execve は後にずれ込み得るため、execve までを含む保証はない（own に有利になり得る）。相殺しない。
+#   method の旧値 "create-to-exec-observed" は report モードで受けない（fail-closed）。
 #
 # モード（--mode。既定 oci。TASK-46.2・CORE-10）:
 #   oci:    上記の own（OCI Runtime CLI 契約）計測。method = "cli-create-to-exec-observed"（CLI 経由）。
 #   docker: `docker run --rm --pull never ... --entrypoint true <image>` 全体の壁時計時間を計測する
-#           （イメージの ENTRYPOINT は `--entrypoint true` で明示的に上書きし、固定ワークロードを保つ）
-#           （spec の Docker ベースライン 0.290〜0.298 秒と同じ手法）。method = "docker-run-rm-total"。
+#           （イメージの ENTRYPOINT は `--entrypoint true` で明示的に上書きし、固定ワークロードを保つ。
+#           spec の Docker ベースライン 0.290〜0.298 秒と同じ手法）。method = "docker-run-rm-total"。
 #           --runtime は docker CLI の絶対パス。イメージは事前にローカルへ用意する（自動 pull
 #           しない）。実行コマンドは `true` に固定する。
 #   report: --own-result（oci の出力）と --docker-result（docker の出力）を 1 つの JSON に統合する。
@@ -197,14 +181,14 @@ readonly LOG_TAIL_LINES=20
 readonly LOG_MAX_KIB=1024
 # 出力を解析する呼び出し（state の照会 query_state・docker の一覧 list_run_containers）の後の
 # 収集プロセスの終了待ちの上限は、固定値でなく --timeout 秒に基づく値を呼び出し側が渡す
-# （負荷の高い runner で収集の終了が固定の短い上限を超えて偶発的に失敗するのを防ぐ。Issue #1687・#2639）。
+# （負荷の高い runner で収集の終了が固定の短い上限を超えて偶発的に失敗するのを防ぐ）。
 # 後始末で収集プロセスの自然終了を待つ上限（マイクロ秒）。超えたら SIGKILL で回収する。
 readonly LOG_REAP_WAIT_US=500000
 # start 復帰後に state で実行開始（running / stopped）を観測する照会の間隔（秒）。
 # 打ち切りは --timeout 秒の観測期限だけで判定し（REPAIR-5）、照会回数は間隔により
 # 期限 / 間隔 程度に収まる。観測点の上側推定は最大でこの間隔＋state 1 回分だけ遅れる。
 # 本番 CLI の通常経路では start 復帰時点で Running が記録済みのため初回の state で観測でき、
-# この間隔は値に入らない（入るのは start 成功後も created が返る例外時だけ。#3124）。
+# この間隔は値に入らない（入るのは start 成功後も created が返る例外時だけ）。
 readonly STATE_POLL_INTERVAL=0.01
 readonly STATE_POLL_INTERVAL_US=10000
 # kill 後に delete を再試行する最大回数と間隔（秒）。時間上限は --timeout 秒。
@@ -214,7 +198,7 @@ readonly DELETE_RETRY_INTERVAL_US=100000
 # 期限付きの呼び出し（実行開始の観測・後始末）で残り時間がこれ（マイクロ秒）を
 # 下回ったらランタイムを呼ばずに打ち切る。
 readonly MIN_CALL_BUDGET_US=100000
-# 後始末の初回の delete が期限から残す割合（残り時間の 1/N）。kill・再試行・削除済み確認の時間に充てる（#4017）。
+# 後始末の初回の delete が期限から残す割合（残り時間の 1/N）。kill・再試行・削除済み確認の時間に充てる。
 readonly DELETE_RESERVE_DIV=4
 # 計測区間の壁時計と単調時計（/proc/uptime。分解能 10ms）の許容差（マイクロ秒）。
 # 単調時計の読み取り 2 回分の丸め（各 10ms）に余裕を持たせた値。これを超える時計の
@@ -224,7 +208,7 @@ readonly CLOCK_TOLERANCE_US=30000
 readonly PATH_DEPTH_MAX=256
 # --timeout の上限（秒）。本番 CLI の start の受信期限（下の CLI_START_RECEIVE_DEADLINE_MS = 58.9 秒）に
 # CLI の起動・事前検査・終了の余裕と KILL_AFTER_SECS を足してもなお収まる値にして、CLI 自身の構造化
-# TIMEOUT を観測できるようにする（旧上限 60 秒は差が 1.1 秒しかなかった。#3203）。後始末の最悪時間は
+# TIMEOUT を観測できるようにする。後始末の最悪時間は
 # 2 x --timeout のまま有界（REPAIR-5）。
 readonly TIMEOUT_MAX_SECS=120
 # 本番 CLI の start の受信期限（ミリ秒）。出典は crates/supervisor/src/start_client.rs の
@@ -475,7 +459,7 @@ output_path_is_safe() {
   return 0
 }
 
-# --runtime の実体が信頼できるか（#3203・CORE-10・PLUG-11 の基準に準ずる）。symlink は解決して、
+# --runtime の実体が信頼できるか（CORE-10・PLUG-11 の基準に準ずる）。symlink は解決して、
 # 解決先が通常ファイル・実行可能・所有者が実行ユーザーか root・group / other 書き込み不可であり、
 # その親から / までが output_path_is_safe を満たすこと。通れば解決後のパスを stdout に出す。
 runtime_is_trusted() {
@@ -582,7 +566,7 @@ rt_deadline_us=""
 # query_state の結果（終了コード・status）。
 # state_rc: 0 で成功。失敗時はランタイムの終了コード、収集の未完了・不完全・切り詰めは 125
 #   （is_runtime_error の範囲外なので不存在とは扱わない。fail-closed）。
-# state_reason: 失敗の理由コード（成功時は空）。先に当てはまったものを採る（Issue #1687・REPAIR-4）。
+# state_reason: 失敗の理由コード（成功時は空）。先に当てはまったものを採る（REPAIR-4）。
 #   call-timeout       run_rt が 124（期限切れ、または残り時間が無く呼ばなかった）
 #   collector-timeout  収集プロセスが上限内に終わらなかった
 #   output-truncated   出力が上限超過で切り詰められた
@@ -717,7 +701,7 @@ flush_last_call() {
 # 124（timeout と同じ値）を返す。収集プロセスは cleanup が回収する（collector_pids）。
 # 計測区間への影響: 収集プロセスの fork は計時点の内側で行われ、呼び出しごとに上乗せされる
 # （process substitution の fork 1〜2 回分）。区間内の呼び出しは oci が 2 + state_polls 回、
-# docker が 1 回なので、一律ではなく呼び出し回数の分だけ oci の方が多い（#3124）。
+# docker が 1 回なので、一律ではなく呼び出し回数の分だけ oci の方が多い。
 run_rt() {
   local out="$1" errf="$2"
   shift 2
@@ -744,7 +728,7 @@ run_rt() {
     timeout --kill-after="$grace" "$limit" "$runtime" "$@" </dev/null >&"$ofd" 2>&1 {ofd}>&- || status=$?
   else
     # stderr 側の収集プロセスは stdout のパイプの書き込み端（ofd）を継承しないよう閉じる。継承すると
-    # stdout 側の収集プロセスが stderr 側の終了まで EOF にならず、flush の待ちが直列化される（Issue #1687）。
+    # stdout 側の収集プロセスが stderr 側の終了まで EOF にならず、flush の待ちが直列化される。
     exec {efd}> >(log_collect "$errf" {ofd}>&- >/dev/null)
     last_collector_pids+=("$!")
     collector_pids+=("$!")
@@ -760,7 +744,7 @@ us_to_secs() {
   printf '%d.%06d' $(($1 / 1000000)) $(($1 % 1000000))
 }
 
-# --- ランタイム呼び出し部（CLI 契約が変わった場合はこの 6 関数のみ差し替える。CLI の契約〔#1903・#1902〕に照合済み。#3123） ---
+# --- ランタイム呼び出し部（CLI 契約が変わった場合はこの 6 関数のみ差し替える。CLI の契約に照合済み） ---
 # グローバル --root（専用の状態ルート）はサブコマンドの前に置く（runc / crun と同じ位置）。
 rt_create() { run_rt "$1" "$1" --root "$state_root" create --bundle "$bundle" "$2"; }
 rt_start() { run_rt "$1" "$1" --root "$state_root" start "$2"; }
@@ -776,10 +760,10 @@ rt_state() { run_rt "$1" "$2" --root "$state_root" state "$3"; }
 # 別の code が 1 行でも混ざれば判定不能として偽にする（runc 等の構造化エラーを持たない
 # ランタイムは常に偽＝不明扱い）。ERR-1 の構造化エラーは確定済み（TASK-95.2）。
 # CLI の state の不存在応答は `{"level":"error","event":"cli_error","code":"NOT_FOUND","message":"container not found"}`・
-# 終了コード 3（#3120。`event` を持たない旧形式 `{"code":..,"message":..}` と、core 由来の
+# 終了コード 3（`event` を持たない旧形式 `{"code":..,"message":..}` と、core 由来の
 # `{"level":"error","event":"oci_runtime_error","op":..,"code":..,"message":..[,"truncated":true]}` も同じく読める。
-# `event` を持つ行は oci_runtime_error または cli_error かつ level error のときだけ受け付ける。#3118）
-# （#1903・#3123 で照合）。ただし状態ルートの親が無いときも同じ NOT_FOUND（message が
+# `event` を持つ行は oci_runtime_error または cli_error かつ level error のときだけ受け付ける）。
+# ただし状態ルートの親が無いときも同じ NOT_FOUND（message が
 # "parent of the state root not found"）で終了コード 3 になり、これはコンテナの不存在を示さない
 # ため、その行が 1 行でもあれば偽にする（fail-closed）。
 rt_is_not_found() {
@@ -798,7 +782,7 @@ rt_is_not_found() {
 
 # 失敗したコマンドのログ末尾を stderr へ出す。失敗した呼び出しの収集プロセスはまだ書き込み中の
 # ことがあり、負荷下では末尾が欠けるため、診断出力の前に上限付き（1 秒）で収集の終了を待つ。
-# 診断専用なので待ちが時間切れでも判定には使わない（Issue #1687）。
+# 診断専用なので待ちが時間切れでも判定には使わない。
 show_log() {
   flush_last_call 1000000 || true
   echo "--- last output of failed runtime command ---" >&2
@@ -808,9 +792,9 @@ show_log() {
 # state を 1 回呼び、state_rc・state_status・state_reason・state_raw_rc を設定する。state_status は
 # stdout が単一の OCI state JSON で id が一致するときだけその status、それ以外は空文字。
 # 収集の完了待ちの上限は --timeout 秒で、呼び出しの期限（rt_deadline_us）では切り詰めない。
-# 観測ループと後始末の created=0 の照会（#2548）で、最後の照会の収集待ちが期限をまたいでも
+# 観測ループと後始末の created=0 の照会で、最後の照会の収集待ちが期限をまたいでも
 # collector-timeout にしないため（期限の判定は待ちの前に取る state の復帰時刻と 124 で行う。
-# 負荷時の間欠失敗 #2375・#1687）。ただし state が 124（呼び出しの期限切れ）の分岐の診断用の待ちは
+# 負荷時の間欠失敗の防止）。ただし state が 124（呼び出しの期限切れ）の分岐の診断用の待ちは
 # 期限で切り詰める（観測ループの時間の上限を変えない）。待ちの最悪時間は 1 回分（--timeout 秒）で
 # 有界。観測点は待ちの前に取るので、待ちは計測値に乗らない。引数: <id>
 query_state() {
@@ -900,12 +884,12 @@ create_not_made() {
 # 例外: created=1 の delete が NOT_FOUND のときの削除済み確認（delete_reported_not_found）は、
 # 後始末の期限が尽きていても確認できるよう、期限の外で 1 回だけ足す。delete の収集待ち（≦ --timeout）と
 # state の呼び出し（≦ --timeout + KILL_AFTER_SECS）と state の収集待ち（≦ --timeout）の合計が上乗せで、
-# 全体は期限（--timeout）+ 3 × --timeout + KILL_AFTER_SECS 以下に有界（#4017・REPAIR-5）。
+# 全体は期限（--timeout）+ 3 × --timeout + KILL_AFTER_SECS 以下に有界（REPAIR-5）。
 # 初回の delete だけは期限の一部（DELETE_RESERVE_DIV 分の 1）を残して打ち切り、kill と再試行の
 # delete に呼び出せる時間を確保する（初回が期限を使い切ると、状態を消した後に打ち切られた delete を
-# 負荷時に「残存」と誤判定する。#4017）。
+# 負荷時に「残存」と誤判定する）。
 # 例外: created=0 の照会（query_state）の収集待ちは期限で切り詰めないため、その経路の最悪時間は
-# state 呼び出し（≦ --timeout）＋収集待ち（≦ --timeout）の 2 × --timeout になる（有界。#2548・REPAIR-5）。
+# state 呼び出し（≦ --timeout）＋収集待ち（≦ --timeout）の 2 × --timeout になる（有界。REPAIR-5）。
 finish_container() {
   local status=0
   rt_deadline_us=$(($(mono_us) + timeout_secs * 1000000))
@@ -924,7 +908,7 @@ delete_reported_not_found() {
   [ "$delete_gone_checked" = "0" ] || return 1
   is_runtime_error "$3" || return 1
   # 確認は後始末の期限の外で行う（期限が尽きた後でも state を呼べるようにし、収集待ちも期限で
-  # 切り詰めない。切り詰めや 124 で確認できないと削除済みを残存と誤判定する。#4017）。
+  # 切り詰めない。切り詰めや 124 で確認できないと削除済みを残存と誤判定する）。
   # 期限はこの関数の間だけ外し、すべての戻り経路の前に復元する（空のまま漏らさない）。
   local saved_deadline="$rt_deadline_us" confirmed=1
   rt_deadline_us=""
@@ -946,7 +930,7 @@ finish_container_within_deadline() {
   local log="$tmpdir/cleanup-$id.log"
   delete_gone_checked=0
   if [ "$created" = "0" ]; then
-    # 収集待ちは後始末の期限で切り詰めない（上限は --timeout 秒のまま。#2548・REPAIR-12）。
+    # 収集待ちは後始末の期限で切り詰めない（上限は --timeout 秒のまま。REPAIR-12）。
     # state が期限の大半を使っても、収集が上限内に終わるなら collector-timeout にしない。
     query_state "$id"
     if create_not_made; then
@@ -957,7 +941,7 @@ finish_container_within_deadline() {
     return 1
   fi
   local del_rc=0 final_deadline_us="$rt_deadline_us"
-  # 初回の delete は期限の手前で打ち切り、後続の kill・再試行・確認の分を残す（#4017）。
+  # 初回の delete は期限の手前で打ち切り、後続の kill・再試行・確認の分を残す。
   rt_deadline_us=$((final_deadline_us - (final_deadline_us - $(mono_us)) / DELETE_RESERVE_DIV))
   rt_delete "$log" "$id" || del_rc=$?
   rt_deadline_us="$final_deadline_us"
@@ -965,7 +949,7 @@ finish_container_within_deadline() {
     return 0
   fi
   # 初回の delete が NOT_FOUND なら（直前の delete が状態を消した後に打ち切られた場合は起きない
-  # ため）削除済みの確認を 1 回だけ行う。確定できなければ従来どおり kill と再試行へ進む。
+  # ため）削除済みの確認を 1 回だけ行う。確定できなければ kill と再試行へ進む。
   if delete_reported_not_found "$log" "$id" "$del_rc"; then
     return 0
   fi
@@ -1021,7 +1005,7 @@ read_cidfile() {
 # dk_list_by_label の結果を listed_ids（64 桁 16 進の ID 配列）へ入れる。取得失敗・想定外の
 # 出力は非ゼロを返す（未作成を確定できない）。docker ps の呼び出しは期限内（rt_deadline_us 設定中）で
 # 行うが、収集の完了待ちは期限で切り詰めず上限を --timeout 秒とする（query_state と同じ。ps が期限の
-# 大半を使っても、一覧が正しく空なら収集待ちの切り詰めで残存扱いにしない。#2639・#1687・REPAIR-12）。
+# 大半を使っても、一覧が正しく空なら収集待ちの切り詰めで残存扱いにしない。REPAIR-12）。
 list_run_containers() {
   local out="$tmpdir/list.out" line rc=0 flush_us flush_rc=0 saved_deadline
   listed_ids=()
@@ -1054,7 +1038,7 @@ list_run_containers() {
 #   cidfile がない・不正: ラベル一覧が空なら未作成とみなす。1 件でも見つかれば所有を証明
 #     できないので何も送らず exit 4 の対象にする。一覧の取得失敗も未作成を確定できないので同様。
 # 最悪時間: 期限内に収まる docker 呼び出しと、期限をまたげる最後の収集待ち 1 回（list_run_containers。
-# ≦ --timeout）の合計で 2 × --timeout 以下に有界（#2639・REPAIR-5）。期限が尽きた後は run_rt が
+# ≦ --timeout）の合計で 2 × --timeout 以下に有界（REPAIR-5）。期限が尽きた後は run_rt が
 # 呼び出さず 124 を返し収集プロセスの記録も空にするため、期限をまたぐ待ちが 2 回以上起きることはない。
 finish_container_docker() {
   local status=0

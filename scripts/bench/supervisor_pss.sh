@@ -262,7 +262,7 @@ comm_claims_name() {
 verify_owner() { # <dir> <pid>
   local dir="$1" pid="$2" text line a b c d seen=0 cg="" re
   # procfs は cat で一度に読む。read の行読みは lseek で戻るたびに中身が作り直され、State などの桁が変わると行がずれ、
-  # Uid 行を見落とすため（#5078）。$(<file) は bash 5.2 で、開けないと set -e でスクリプトごと終わるため使わない（#5069）。
+  # Uid 行を見落とすため。$(<file) は bash 5.2 で、開けないと set -e でスクリプトごと終わるため使わない。
   text="$(cat -- "$dir/status" 2>/dev/null)" || { [ -d "$dir" ] || return 10; err "measurement-failed" "cannot read status of pid ${pid}"; exit 3; }
   while IFS= read -r line; do
     case "$line" in

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # iperf3 スループットと 1 バイト TCP 往復の計測・Docker 比の算出スクリプト
-# （TASK-140 準備・#1882・NET-2・NET-3・REPAIR-5・REPAIR-12）。
+# （TASK-140 準備・NET-2・NET-3・REPAIR-5・REPAIR-12）。
 #
 # 役割: TASK-140（#319。人間担当）の条件 2（全経路・ストリーム数 1 と 4 のスループットが Docker の 90% 以上。
 # NET-2）と条件 3（1 バイト TCP 往復の p50 が Docker の 1.1 倍以内・p99 が 1.2 倍以内。NET-3）を測る入力を作る。
@@ -19,8 +19,8 @@
 # 重要（承認）: Agent は root でも docker でも実行しない。docker はホストの bridge・nftables を変えるため、
 # `--target docker|both` の実行は人間の承認後に行う。既定の `--target own` は docker に一切触れない。
 #
-# 値の位置づけ: 暫定値（#319 の 2026-10-12 のコメントの推奨案）。出力はすべて `provisional: true` を持ち、
-# NET-2・NET-3 の判定には使わない。判定は製品の起動経路（#1812〜#1819・#1873）がつながった後の測り直しで行う。
+# 値の位置づけ: 暫定値（#319）。出力はすべて `provisional: true` を持ち、NET-2・NET-3 の判定には使わない。
+# 判定は製品の起動経路（#1812〜#1819・#1873）がつながった後の測り直しで行う。
 #
 # 方法の差（`method` にも記録。比較時に読み違えないこと。REPAIR-3）:
 #   - 両側とも、ホストの同じ iperf3 と tcp_rtt_probe（検証済みの複製）を `nsenter --net=<netns>` でコンテナ役の

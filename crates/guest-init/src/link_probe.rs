@@ -1,31 +1,15 @@
-//! 試験用の virtiofs symlink・ハードリンク観測モード（MAC-1・SEC-4・REPAIR-3・TASK-65.1 追補・#1877・#1374）。
+//! 試験用の virtiofs symlink・ハードリンク観測モード（MAC-1・SEC-4・REPAIR-3・TASK-65.1 追補・#1374）。
 //!
 //! `AGENTS.md`「virtiofs の symlink・ハードリンク挙動の手動確認」の観測（ゲストからの `readlink`・`cat`・
-//! `stat`・`ln`）を、シェルもコマンドも無い initrd（#362）の中から行うために、init が hvc0 へ出す行を作る。
+//! `stat`・`ln`）を、シェルもコマンドも無い initrd の中から行うために、init が hvc0 へ出す行を作る。
 //! ホストの結合試験 `platform-macos/tests/virtiofs_link.rs`（macOS 実機）が読む。行の形・名前空間の SSOT は
 //! ホスト側 `guest_link_probe` で、`tests/contract.rs` が往復を照合する。呼び出し元は `init::run`
 //! （ready の後に 1 回）。**判定はしない**: 観測結果の解釈と #1374 への記録は人間、拒否範囲を緩めるかは
 //! オーナーの判断で、本モジュールは事実を 1 行 1 観測で出すだけ。
 //!
-//! # 起動条件（本番の起動では走らない）
-//!
-//! 予約キー `fandhe.guest-test=virtiofs-link` がちょうど 1 個あること（[`crate::probe::decode_test_mode`]。
-//! 利用者のコマンドラインでは `reject_reserved_keys` により注入できない）と、共有ごとの mount 成功
-//! （tag・mount point・access の完全一致）の AND。成立しない共有には FS 操作をせず `op=mount result=missing`
-//! を 1 行だけ出し、最後に必ず `done` を出す（ホストが期限切れを待たず理由の分かる形で終えるため）。
-//!
-//! # 出力（v1。1 行 1 観測・正常時は観測 18 行 + 終端 done）
-//!
-//! 行頭 `fandhe-guest-test: virtiofs-link v1 ` の後に `share=<ro|rw> name=<固定名> op=<op> result=<結果>`
-//! を続ける。結果は `ok`（`value=<文字列>` または `kind=<file|dir|symlink|other> nlink=<n> size=<n>` が付く
-//! ことがある）・`error errno=<n>`・`not-regular kind=<k>`（read の前の stat が通常ファイルでなかった）・
-//! `unprintable`（制御文字・非 UTF-8・行の上限超過。値は切り詰めて出さない）・`missing`。
-//!
-//! - `ro`（ReadOnly・`/mnt/fandhe/ro`）: `inside_link`・`abs_inside_link`・`dangling_inside_link` の各々に
-//!   `readlink` → `lstat` → `stat` → `read`（12 行）。
-//! - `rw`（ReadWrite・`/mnt/fandhe/rw`）: `src` の `create`（`create_new`・固定 1 行・`sync_all`）→ `sym` の
-//!   `symlink`（`sym -> src`。FUSE_SYMLINK）→ `hard` の `link`（`hard` ← `src`。FUSE_LINK）→ `sym` の
-//!   `readlink`・`lstat` → `hard` の `lstat`（6 行）。
+//! - 起動条件（本番の起動では走らない）は `link_plan`、出力（v1）の形と安全性は `run_virtiofs_link` の doc。
+//! - 安全性の要点: 共有の内容は untrusted で、行は検証済みの型（[`LinkValue`]・[`LinkLine`]）でしか作れない
+//!   （REPAIR-2）。書き込みは `rw` の mount の中の固定名 `src`・`sym`・`hard` だけで、既存のエントリは上書きしない。
 //!
 //! # 観測できないもの
 //!
@@ -33,16 +17,6 @@
 //! ホストの `VmConfigSpec::check_share_conflicts` が起動前に拒否するため fixture に入れられず、観測できない。
 //! また正常ゲストの観測は拒否を維持する判断の補強にしかならず、侵害ゲストが nodeid へ直接 FUSE 要求を送る
 //! 脅威は観測できない。
-//!
-//! # 安全性
-//!
-//! 共有の内容は untrusted。read は 65 バイトまで、行は 256 バイトまでで、行は検証済みの型（[`LinkValue`]・
-//! [`LinkLine`]）でしか作れない（REPAIR-2）。書き込みは `rw` の mount の中の固定名 `src`・`sym`・`hard` だけで、
-//! 名前は定数のため共有から読んだ名前を経路に使わない。`src` は `create_new`（`O_EXCL`）で開き、symlink・link は
-//! 既存のエントリを上書きしない（`EEXIST`）。read の前に stat（追従）で通常ファイルを確認し、FIFO・デバイスを
-//! open しない（PID 1 の停止を防ぐ）。stat から open までの差し替えの窓は、PID 1 しか動かない前提で許容する
-//! （`probe` と同じ。lib.rs「未実装」）。FS 操作の期限（REPAIR-5）はホストの
-//! `FANDHE_CONTAINER_MACOS_VM_PROBE_TIMEOUT_SECS` が担う（PID 1 にスレッドを足さない）。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -249,6 +223,12 @@ pub struct LinkPlan {
 }
 
 /// 起動条件（キーと共有ごとの mount 成功の AND）から計画を決める。`None` なら何も出さない。
+///
+/// 予約キー `fandhe.guest-test=virtiofs-link` がちょうど 1 個あること（[`crate::probe::decode_test_mode`]。
+/// 利用者のコマンドラインでは `reject_reserved_keys` により注入できない）と、共有ごとの mount 成功
+/// （tag・mount point・access の完全一致）の AND（本番の起動では走らない）。成立しない共有には FS 操作をせず
+/// `op=mount result=missing` を 1 行だけ出し、最後に必ず `done` を出す
+/// （ホストが期限切れを待たず理由の分かる形で終えるため）。
 pub fn link_plan(mode: TestMode, outcome: &ProcessOutcome) -> Option<LinkPlan> {
     if mode != TestMode::VirtiofsLink {
         return None;
@@ -270,6 +250,25 @@ pub fn link_plan(mode: TestMode, outcome: &ProcessOutcome) -> Option<LinkPlan> {
 }
 
 /// 計画に従って観測行を `emit` へ渡す（最後に done）。`ro_root`・`rw_root` は各共有の mount point。
+///
+/// 出力（v1。1 行 1 観測・正常時は観測 18 行 + 終端 done）: 行頭 `fandhe-guest-test: virtiofs-link v1 ` の後に
+/// `share=<ro|rw> name=<固定名> op=<op> result=<結果>` を続ける。結果は `ok`（`value=<文字列>` または
+/// `kind=<file|dir|symlink|other> nlink=<n> size=<n>` が付くことがある）・`error errno=<n>`・
+/// `not-regular kind=<k>`（read の前の stat が通常ファイルでなかった）・`unprintable`（制御文字・非 UTF-8・
+/// 行の上限超過。値は切り詰めて出さない）・`missing`。
+/// - `ro`（ReadOnly・`/mnt/fandhe/ro`）: `inside_link`・`abs_inside_link`・`dangling_inside_link` の各々に
+///   `readlink` → `lstat` → `stat` → `read`（12 行）。
+/// - `rw`（ReadWrite・`/mnt/fandhe/rw`）: `src` の `create`（`create_new`・固定 1 行・`sync_all`）→ `sym` の
+///   `symlink`（`sym -> src`。FUSE_SYMLINK）→ `hard` の `link`（`hard` ← `src`。FUSE_LINK）→ `sym` の
+///   `readlink`・`lstat` → `hard` の `lstat`（6 行）。
+///
+/// 安全性: 共有の内容は untrusted。read は 65 バイトまで、行は 256 バイトまでで、行は検証済みの型（[`LinkValue`]・
+/// [`LinkLine`]）でしか作れない（REPAIR-2）。書き込みは `rw` の mount の中の固定名 `src`・`sym`・`hard` だけで、
+/// 名前は定数のため共有から読んだ名前を経路に使わない。`src` は `create_new`（`O_EXCL`）で開き、symlink・link は
+/// 既存のエントリを上書きしない（`EEXIST`）。read の前に stat（追従）で通常ファイルを確認し、FIFO・デバイスを
+/// open しない（PID 1 の停止を防ぐ）。stat から open までの差し替えの窓は、PID 1 しか動かない前提で許容する
+/// （`probe` と同じ。lib.rs「mount 先の固定」の残る範囲）。FS 操作の期限（REPAIR-5）はホストの
+/// `FANDHE_CONTAINER_MACOS_VM_PROBE_TIMEOUT_SECS` が担う（PID 1 にスレッドを足さない）。
 pub fn run_virtiofs_link(
     plan: LinkPlan,
     ro_root: &Path,
@@ -434,7 +433,7 @@ mod tests {
             let n = N.fetch_add(1, Ordering::Relaxed);
             let p =
                 std::env::temp_dir().join(format!("fandhe-guest-link-{}-{n}", std::process::id()));
-            // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（REPAIR-12・#3475）。
+            // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（REPAIR-12）。
             let root = crate::test_root::test_root_at(p);
             Self(fs::canonicalize(&*root).unwrap(), root)
         }
@@ -466,7 +465,7 @@ mod tests {
         std::os::unix::fs::symlink(ro.join("missing"), ro.join("dangling_inside_link")).unwrap();
     }
 
-    /// MAC-1・SEC-4・#1877: 正常系の 19 行が完全一致し、rw にリンクが作られる。
+    /// MAC-1・SEC-4: 正常系の 19 行が完全一致し、rw にリンクが作られる。
     #[cfg(unix)]
     #[test]
     fn mac1_sec4_link_probe_run_emits_exact_lines() {
@@ -523,7 +522,7 @@ mod tests {
         );
     }
 
-    /// MAC-1・SEC-4・#1877: mount 不成立の共有には FS 操作をせず `mount result=missing` と done だけを出す。
+    /// MAC-1・SEC-4: mount 不成立の共有には FS 操作をせず `mount result=missing` と done だけを出す。
     #[cfg(unix)]
     #[test]
     fn mac1_sec4_link_probe_missing_share_never_touches_fs() {
@@ -569,7 +568,7 @@ mod tests {
         assert_eq!(fs::read_dir(&rw).unwrap().count(), 0);
     }
 
-    /// MAC-1・SEC-4・#1877: rw に既存のエントリがあれば EEXIST で拒否し、内容・リンク先を書き換えない。
+    /// MAC-1・SEC-4: rw に既存のエントリがあれば EEXIST で拒否し、内容・リンク先を書き換えない。
     #[cfg(unix)]
     #[test]
     fn mac1_sec4_link_probe_never_overwrites_existing_entries() {
@@ -615,7 +614,7 @@ mod tests {
             .to_string()
     }
 
-    /// MAC-1・SEC-4・#1877: read は 64 バイトまで受理し、超過・制御文字・非 UTF-8 は `unprintable`、CRLF は除く。
+    /// MAC-1・SEC-4: read は 64 バイトまで受理し、超過・制御文字・非 UTF-8 は `unprintable`、CRLF は除く。
     #[test]
     fn mac1_sec4_link_probe_read_limits() {
         let head = format!("{P}share=ro name=n op=read ");
@@ -646,7 +645,7 @@ mod tests {
         }
     }
 
-    /// MAC-1・SEC-4・#1877: 通常ファイルでないもの（ディレクトリ）は open せず `not-regular` にする。
+    /// MAC-1・SEC-4: 通常ファイルでないもの（ディレクトリ）は open せず `not-regular` にする。
     #[test]
     fn mac1_sec4_link_probe_read_skips_non_regular() {
         let t = Tmp::new();
@@ -658,7 +657,7 @@ mod tests {
         );
     }
 
-    /// MAC-1・SEC-4・#1877: 行はちょうど 256 バイトなら値つきで、257 バイトなら `unprintable` にする。
+    /// MAC-1・SEC-4: 行はちょうど 256 バイトなら値つきで、257 バイトなら `unprintable` にする。
     #[test]
     fn mac1_sec4_link_line_boundary_is_256_bytes() {
         let head = format!("{P}share=ro name=n op=readlink result=ok value=");
@@ -701,7 +700,7 @@ mod tests {
         }
     }
 
-    /// MAC-1・SEC-4・#1877: 起動条件はキーと共有ごとの mount 成功の AND で、access・tag・mount point は完全一致。
+    /// MAC-1・SEC-4: 起動条件はキーと共有ごとの mount 成功の AND で、access・tag・mount point は完全一致。
     #[test]
     fn mac1_sec4_link_plan_requires_key_and_exact_mounts() {
         use Access::{ReadOnly, ReadWrite};
@@ -741,7 +740,7 @@ mod tests {
         );
     }
 
-    /// MAC-1・#1877: 名前空間と接頭辞は他の行の名前空間・マーカーと包含関係にない。
+    /// MAC-1: 名前空間と接頭辞は他の行の名前空間・マーカーと包含関係にない。
     #[test]
     fn mac1_link_namespace_is_disjoint() {
         assert!(LINK_PREFIX.starts_with(LINK_NAMESPACE));

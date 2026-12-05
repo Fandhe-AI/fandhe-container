@@ -1,6 +1,5 @@
 //! CUDA ワークロード統合テスト（実機前提。GPU-2・TASK-127.6・#552・MS-10）。
 //!
-//! # 検証内容
 //! CDI の `deviceNodes`・`mounts`・`createContainer` フック・`env` を新しい PID / mount / UTS / IPC namespace
 //! の rootfs へ当てて起動したコンテナ相当の環境で、CUDA の行列積が 5 回中 5 回成功し、CPU 参照値との最大相対誤差が
 //! 1e-3 以下であること、および同じ実行の中で 4 種の namespace が分離されていること（独自の hostname・PID 1 が
@@ -9,27 +8,16 @@
 //! # 層 B: create-symlinks の全リンク網羅（TASK-127.5・GPU-2・REPAIR-12・#4589。実機の記録は #3001）
 //! 本物の `nvidia-cdi-hook create-symlinks` が作った symlink を、CDI spec の `--link <target>::<link>` 全件
 //! （同一 link は一意件数に畳み、usr-merge の rootfs では link 側を実位置へ正規化）と照合する。検証器は
-//! `tests/support/symlink_coverage_check.rs`（層 A の `tests/symlink_coverage.rs` と共有）。`update-ldcache`
-//! 等が同じ親に別の symlink を作りうるため、フック全体の前後ではなく `create-symlinks` フック 1 件ごとの
-//! 直前・直後だけで比べる（`run_create_container_hooks_with_recorder` の recorder が各試行の終了後・次の
-//! 起動前に同期で呼ばれる契約に依存する）。欠落・向き先違い・余分・既存・不正な親は 1 件でも不合格。
-//! 雛形の rootfs に期待リンクが既にあると `PreExisting` で落ちる。期待フックが 0 件の spec は前提欠如で失敗する。
-//! 代償: 本試験に統合したため、symlink の不一致があると CUDA 5/5 の試験も落ちる（無効化の手段は置かない。
-//! 弱体化と false-green を避ける）。成功行は既存の `gpu2_cuda_workload: ...` に加えて
-//! `gpu2_symlink_coverage_real: ...` を出す。core の経路（#2774）へ移すときは層 B の照合も同じ経路へ移す。
+//! `tests/support/symlink_coverage_check.rs`（層 A の `tests/symlink_coverage.rs` と共有）。窓の取り方は
+//! `WindowRecorder`、合否の規則は `gpu2_cuda_workload_five_trials_with_namespace_isolation` の doc を参照。
+//! core の経路（#2774）へ移すときは層 B の照合も同じ経路へ移す。
 //!
 //! # 未実装の宣言（REPAIR-3）
 //! core の pre-pivot 段への CDI 適用の配線は #2774 で未実装のため、本試験は製品の create / start 経路を通らない。
 //! 試験コードが `unshare(1)`・`mount(8)`・`pivot_root(8)` で core の `prepare_rootfs` 相当の順序を自分で組み立て、
-//! gpu crate の公開 API（`cdi_apply::*`）だけを検証する。core の配線を検証するものではない。#2774 の完了後は、
-//! core の経路で駆動する形へ移す。`unsafe` と依存を足さないため、特権操作は外部コマンドで行う。
-//!
-//! # 実行構造
-//! 外側（root のテストプロセス）が試行ごとに作業ディレクトリと rootfs の複製を作り、自分自身を
-//! `unshare --pid --fork --mount --uts --ipc` の下で再実行する（内側。環境変数 `FANDHE_GPU_CUDA_INNER=1`）。
-//! 内側は新しい PID namespace の PID 1 として CDI を当て、`pivot_root` 後にワークロードを起動し、
-//! namespace の証跡を `FC_GPU_INNER <key>=<value>` の行で標準出力へ出す。外側は証跡と出力行列を判定する。
-//! ワークロードの自己申告は信用せず、出力行列を試験側で CPU 参照値と照合する。
+//! gpu crate の公開 API（`cdi_apply::*`）だけを検証する（core の配線の検証ではない。#2774 の完了後は
+//! core の経路で駆動する形へ移す）。`unsafe` と依存を足さないため、特権操作は外部コマンドで行う。
+//! 実行構造は `gpu2_cuda_workload_five_trials_with_namespace_isolation` の doc を参照。
 //!
 //! # 実機前提
 //! root・NVIDIA GPU・CDI spec・rootfs 雛形・ビルド済みワークロードが要るため既定の集合から分離する
@@ -59,7 +47,7 @@ use fandhe_container_gpu::cdi_paths::{
 };
 use fandhe_container_gpu::cdi_spec::{DeviceNode, read_cdi_spec_file};
 
-// 層 B の検証器（`tests/symlink_coverage.rs` と共有。#4589）。
+// 層 B の検証器（`tests/symlink_coverage.rs` と共有）。
 #[path = "support/symlink_coverage_check.rs"]
 mod symlink_coverage_check;
 use symlink_coverage_check::{HookWindowCoverage, per_hook_expected, per_hook_repeated};
@@ -245,7 +233,7 @@ struct InnerReport {
     device_nodes: usize,
     binds: usize,
     cuda_device: String,
-    /// 層 B（#4589）: 窓を閉じて照合した `create-symlinks` フック数・期待件数・作成件数・不一致件数。
+    /// 層 B: 窓を閉じて照合した `create-symlinks` フック数・期待件数・作成件数・不一致件数。
     symlink_hooks: usize,
     symlink_expected: usize,
     symlink_created: usize,
@@ -467,8 +455,10 @@ fn symlink_expectation(sp: &Spec, rootfs: &Path) -> (usize, usize) {
     )
 }
 
-/// 実フックの試行が終わるたびに [`HookWindowCoverage`] へ通知する recorder（層 B。#4589）。
+/// 実フックの試行が終わるたびに [`HookWindowCoverage`] へ通知する recorder（層 B）。
 /// `run_create_container_hooks_with_recorder` が各試行の終了後・次の起動前に同期で呼ぶ契約に依存する。
+/// `update-ldcache` 等が同じ親に別の symlink を作りうるため、フック全体の前後ではなく `create-symlinks`
+/// フック 1 件ごとの直前・直後（窓）だけで symlink を比べる。
 struct WindowRecorder<'a>(&'a HookWindowCoverage);
 
 impl CdiHookRunRecorder for WindowRecorder<'_> {
@@ -498,6 +488,17 @@ fn load_edits(spec_path: &Path, devices: &str, rootfs: &Path) -> Spec {
 
 // ---------------------------------------------------------------- 外側
 
+/// 外側（root のテストプロセス）が試行ごとに作業ディレクトリと rootfs の複製を作り、自分自身を
+/// `unshare --pid --fork --mount --uts --ipc` の下で再実行する（内側。環境変数 `FANDHE_GPU_CUDA_INNER=1`）。
+/// 内側は新しい PID namespace の PID 1 として CDI を当て、`pivot_root` 後にワークロードを起動し、
+/// namespace の証跡を `FC_GPU_INNER <key>=<value>` の行で標準出力へ出す。外側は証跡と出力行列を判定する。
+/// ワークロードの自己申告は信用せず、出力行列を試験側で CPU 参照値と照合する。
+///
+/// 層 B（TASK-127.5）の合否: 欠落・向き先違い・余分・既存・不正な親は 1 件でも不合格。雛形の rootfs に
+/// 期待リンクが既にあると `PreExisting` で落ち、期待フックが 0 件の spec は前提欠如で失敗する。
+/// 本試験に統合したため、symlink の不一致があると CUDA 5/5 の試験も落ちる
+/// （弱体化と false-green を避けるため無効化の手段は置かない）。
+/// 成功行は既存の `gpu2_cuda_workload: ...` に加えて `gpu2_symlink_coverage_real: ...` を出す。
 #[test]
 #[ignore = "requires root, NVIDIA GPU, CDI spec, rootfs template and CUDA workload. GPU-2"]
 fn gpu2_cuda_workload_five_trials_with_namespace_isolation() {
@@ -545,7 +546,7 @@ fn gpu2_cuda_workload_five_trials_with_namespace_isolation() {
             && !probe.agg.hooks().is_empty(),
         "PRECONDITION: the CDI spec must provide deviceNodes, mounts and hooks"
     );
-    // 層 B の前提（#4589）: 期待リンクを持つ create-symlinks フックが 1 件以上あること。0 件は空振り合格になる。
+    // 層 B の前提: 期待リンクを持つ create-symlinks フックが 1 件以上あること。0 件は空振り合格になる。
     let (want_symlink_hooks, want_symlink_links) = symlink_expectation(&probe, &rootfs_tpl);
     assert!(
         want_symlink_hooks >= 1 && want_symlink_links >= 1,
@@ -609,7 +610,7 @@ fn gpu2_cuda_workload_five_trials_with_namespace_isolation() {
     println!(
         "gpu2_cuda_workload: {TRIALS}/{TRIALS} trials passed (max_rel_err={worst:e} <= 1e-3, cuda_device={device_name}, pid/mnt/uts/ipc namespaces isolated)"
     );
-    // 層 B の成功行（#4589）。各試行で作成件数 = 期待件数・不一致 0 を照合済み。
+    // 層 B の成功行。各試行で作成件数 = 期待件数・不一致 0 を照合済み。
     println!(
         "gpu2_symlink_coverage_real: {TRIALS}/{TRIALS} trials matched {want_symlink_links} links created by nvidia-cdi-hook create-symlinks (hooks={want_symlink_hooks}, missing=0 wrong_target=0 unexpected=0 preexisting=0)"
     );
@@ -978,7 +979,7 @@ fn inner_main() {
         .unwrap_or_else(|e| panic!("validate hooks: {e}"));
     let stage = verify_hook_stage(&rootfs).unwrap_or_else(|e| panic!("hook stage: {e}"));
     let state = CdiHookState::new(&want_hostname, host_pid).expect("hook state");
-    // 層 B（#4589）: create-symlinks フックごとの直前・直後だけで symlink を照合する（ldconfig 等は窓の外）。
+    // 層 B: create-symlinks フックごとの直前・直後だけで symlink を照合する（ldconfig 等は窓の外）。
     let layout = detect_usr_merge_layout(&rootfs).expect("rootfs layout");
     let per_hook = per_hook_expected(&hooks, &layout)
         .unwrap_or_else(|e| panic!("cannot extract create-symlinks links: {e:?}"));

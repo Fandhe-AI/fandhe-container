@@ -1,4 +1,4 @@
-//! `--downgrade=<key>[,...]` の値の解析と、格下げ許可の判定（TASK-182.1・#627・STACK-3・MS-12）。
+//! `--downgrade=<key>[,...]` の値の解析と、格下げ許可の判定（TASK-182.1・STACK-3・MS-12）。
 //!
 //! 役割: [`crate::entry`] が引数を解析する段で [`parse_downgrade_value`] を呼び、検証済みの
 //! [`DowngradeSet`] を作る。[`crate::report::FileConversionReport`] はファイルごとの判定
@@ -6,16 +6,16 @@
 //!
 //! # 2 段の判定
 //!
-//! 1. 起動時の静的判定: 指定キーの静的な分類（[`classify_key_path`]）が `error-unsupported-yet` でなければ
-//!    変換せず拒否する（`error-incompatible`・`unrecognized`・convert・warning は不可。STACK-3）。
+//! 1. 起動時の静的判定: 指定キーの静的な分類が `error-unsupported-yet` でなければ変換せず拒否する（STACK-3）。
+//!    詳細は `parse_downgrade_value` の doc。
 //! 2. ファイルごとの判定: 実際にそのファイルで `error-unsupported-yet` と記録されたキーだけを格下げする。
-//!    `services.*.network_mode` は静的には unsupported-yet だが、値が `host` / `container:` のファイルでは
-//!    `error-incompatible` へ上がるため、格下げされずに blocker として残る。
+//!    詳細は `DowngradeSet::permits` の doc。
 //!
 //! # TOML へ漏れない不変条件
 //!
 //! 格下げ対象は convert 分類ではなく [`crate::convert::convert_top_level`] の行き先を持たない。
-//! 格下げは警告扱いにするだけで、TOML の出力内容を変えない。この検査は #629 が担う（TOML の書き出しは #3613 で実装済み。stdout に格下げしたキーは現れない）。
+//! 格下げは警告扱いにするだけで、TOML の出力内容を変えない（stdout に格下げしたキーは現れない）。
+//! 検査は tests/downgrade_boundary_toml.rs（TASK-182.3）。
 //!
 //! # 入力の上限と PoC-16 との違い
 //!
@@ -62,6 +62,9 @@ impl DowngradeSet {
     }
 
     /// ファイルごとの判定。指定にあり、かつそのファイルで記録された分類が `error-unsupported-yet` のときだけ true。
+    ///
+    /// `services.*.network_mode` は静的には unsupported-yet だが、値が `host` / `container:` のファイルでは
+    /// `error-incompatible` へ上がるため、格下げされずに blocker として残る。
     pub fn permits(&self, key_path: &str, actual: KeyClass) -> bool {
         actual == KeyClass::ErrorUnsupportedYet && self.contains(key_path)
     }
@@ -118,6 +121,9 @@ impl DowngradeArgError {
 }
 
 /// `--downgrade=` の値を解析する（STACK-3・TASK-182.1）。
+///
+/// 起動時の静的判定: 指定キーの静的な分類（[`classify_key_path`]）が `error-unsupported-yet` でなければ
+/// 変換せず拒否する（`error-incompatible`・`unrecognized`・convert・warning は不可）。
 pub fn parse_downgrade_value(value: &str) -> Result<DowngradeSet, DowngradeArgError> {
     if value.len() > MAX_DOWNGRADE_VALUE_BYTES {
         return Err(DowngradeArgError::TooLong);
@@ -197,7 +203,7 @@ mod tests {
         assert!(set.contains("services.*.user"));
     }
 
-    /// STACK-6・TASK-153.3（#611）: stdin_open・tty は convert へ移ったため格下げの対象にならない。
+    /// STACK-6・TASK-153.3: stdin_open・tty は convert へ移ったため格下げの対象にならない。
     #[test]
     fn converted_stdin_open_and_tty_are_not_downgradable() {
         for (i, k) in ["services.*.tty", "services.*.stdin_open"]

@@ -3,7 +3,7 @@
 //! 呼び出し元は [`crate::convert`] の command / entrypoint 変換。分割できない入力は部分的に出さず
 //! [`ShellSplitError`] を返し、呼び出し側が `value_drops` へ記録する（fail-closed）。
 //!
-//! 判断（#597・TASK-151.hdep2 のオーナー判断 2026-10-10）: shlex は採らず、compose-go が使う
+//! 判断（TASK-151.hdep2 のオーナー判断）: shlex は採らず、compose-go が使う
 //! go-shellwords v1.0.12 の `Parse`（ParseEnv・ParseBacktick は無効）と同じ規則を自作する。
 //! go-shellwords（MIT）のコードは写さず、挙動の仕様とテストベクタで合わせている（帰属表示を要さない形）。
 //! shlex との違いは `&&` 等の演算子の扱い、ダブルクォート内の `\`、`#` がコメントでないこと、`\r` が区切りなこと。
@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(ok("日本語 テスト"), ["日本語", "テスト"]);
     }
 
-    /// STACK-3: #597 の照合ベクタ。
+    /// STACK-3: 照合ベクタ。
     #[test]
     fn stack3_split_597_vectors() {
         assert_eq!(

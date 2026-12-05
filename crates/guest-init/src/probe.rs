@@ -1,4 +1,4 @@
-//! 試験用の virtiofs プローブ（MAC-1・IO-5・TASK-65.4 追補・#1876）。
+//! 試験用の virtiofs プローブ（MAC-1・IO-5・TASK-65.4 追補）。
 //!
 //! ホストの結合試験 `platform-macos/tests/virtiofs_io.rs`（macOS 実機）が、ゲストの共有 `/mnt/fandhe/io`
 //! （tag `fandhe-io`・RW）への read / readdir / write の疎通を確かめるために、init が hvc0 へ出す行を作る。
@@ -6,35 +6,12 @@
 //! 呼び出し元は `init::run`（ready の後に 1 回）。OS 非依存で、root を引数に取るためホストの一時
 //! ディレクトリで 3 OS とも実 FS を使って試験できる。
 //!
-//! # 起動条件（本番の起動では走らない）
-//!
-//! 次の両方が成り立つときだけ走らせる。どちらか欠ければ何も出さず、キーが無い起動の出力は従来と同一。
-//!
-//! 1. コマンドラインに予約キー `fandhe.guest-test=virtiofs-io` のトークンがちょうど 1 個ある。ホストの
-//!    `reject_reserved_keys` が `fandhe.` 始まりの利用者指定を拒否するため、利用者は注入できず、有効に
-//!    できるのはホストのコードが `VmConfigSpec::with_guest_test` を呼んだときだけ。未知の値・重複は
-//!    fail-closed でプローブを走らせない（[`TestMode::Invalid`]）。
-//! 2. 指示に tag `fandhe-io`・mount point `/mnt/fandhe/io`・`rw` があり、その mount が実際に成功した
-//!    （多重防御。利用者データの共有へ 4096 行を書かないため）。
-//!
-//! 1 が成り立ち 2 が成り立たないときは、共有へ一切触れず全 op の `result=error` と `done` を出す。
-//! ホストが期限切れを待たず、理由の分かる失敗で落ちるようにするため。
-//!
-//! # 出力順
-//!
-//! mount 報告 → 起動完了マーカー → プローブ行（read → readdir → write → done）。op ごとに必ず 1 行だけ出す。
-//!
-//! # 安全性
-//!
-//! 共有の内容は untrusted。read は 257 バイトまで、readdir は件数上限つきで読み、行は検証済みの型
-//! （`ProbeValue`・`ProbeEntries`）でしか作れない。書き込み先は `out/write.txt` の 1 つだけで、
-//! `create_new`（`O_EXCL`）で開くため既存のファイルや symlink を辿らない。FS 操作の期限（REPAIR-5）は
-//! ホスト側の `FANDHE_CONTAINER_MACOS_VM_PROBE_TIMEOUT_SECS` が担う（PID 1 にスレッドを足さない）。
-//!
-//! # 他のモード
-//!
-//! symlink・ハードリンクの観測モード `virtiofs-link` は [`TestMode::VirtiofsLink`] で、行の生成は
-//! [`crate::link_probe`]（#1877）。両モードは値が排他（トークンは 1 個）で、同時には走らない。
+//! - 起動条件（本番の起動では走らない）: 予約キー `fandhe.guest-test=virtiofs-io` と共有の mount 成功の AND。
+//!   詳細は `decode_test_mode`・`probe_plan` の doc。
+//! - 安全性: 共有の内容は untrusted で、行は検証済みの型でしか作れず、書き込み先は固定の 1 つだけ。出力順と
+//!   詳細は `run_virtiofs_io` の doc。
+//! - 他のモード: symlink・ハードリンクの観測モード `virtiofs-link` は [`TestMode::VirtiofsLink`] で、行の生成は
+//!   [`crate::link_probe`]。両モードは値が排他（トークンは 1 個）で、同時には走らない。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -70,13 +47,19 @@ pub enum TestMode {
     Absent,
     /// virtiofs-io のプローブを要求している。
     VirtiofsIo,
-    /// virtiofs の symlink・ハードリンクの観測を要求している（[`crate::link_probe`]。#1877）。
+    /// virtiofs の symlink・ハードリンクの観測を要求している（[`crate::link_probe`]）。
     VirtiofsLink,
     /// キーはあるが値が未知、またはトークンが 2 個以上（fail-closed でプローブを走らせない）。
     Invalid,
 }
 
 /// コマンドラインの試験モードを復号する（`/proc/cmdline` は untrusted）。
+///
+/// 予約キー `fandhe.guest-test=` のトークンがちょうど 1 個あり、値が `virtiofs-io`（`VirtiofsIo`）か
+/// `virtiofs-link`（`VirtiofsLink`）のときだけ有効にする。
+/// ホストの `reject_reserved_keys` が `fandhe.` 始まりの利用者指定を拒否するため、利用者は注入できず、有効に
+/// できるのはホストのコードが `VmConfigSpec::with_guest_test` を呼んだときだけ。未知の値・重複は
+/// fail-closed でプローブを走らせない（`TestMode::Invalid`）。
 pub fn decode_test_mode(cmdline: &str) -> TestMode {
     let mut values = cmdline
         .split_ascii_whitespace()
@@ -99,6 +82,12 @@ pub enum ProbePlan {
 }
 
 /// 起動条件（キーと mount の AND）から計画を決める。`None` なら何も出さない。
+///
+/// 本番の起動では走らない。キー（`decode_test_mode` が `VirtiofsIo`）がなければ `None` で何も出さない。
+/// キーがあれば、指示に tag `fandhe-io`・mount point `/mnt/fandhe/io`・`rw` があり、その mount が実際に成功した
+/// ときだけ共有を使う（多重防御。利用者データの共有へ 4096 行を書かないため）。mount が成り立たないときは、
+/// 共有へ一切触れず全 op の `result=error` と `done` を出す（ホストが期限切れを待たず、理由の分かる失敗で
+/// 落ちるようにするため）。
 pub fn probe_plan(mode: TestMode, outcome: &ProcessOutcome) -> Option<ProbePlan> {
     match mode {
         // virtiofs-link の観測は `link_probe::link_plan` が担う（io のプローブは走らせない）。
@@ -119,6 +108,13 @@ pub fn probe_plan(mode: TestMode, outcome: &ProcessOutcome) -> Option<ProbePlan>
 }
 
 /// 計画に従ってプローブ行を `emit` へ渡す（op ごとに 1 行・最後に done）。`root` は共有の mount point。
+///
+/// 出力順: mount 報告 → 起動完了マーカー → プローブ行（read → readdir → write → done）。op ごとに必ず 1 行だけ出す。
+///
+/// 安全性: 共有の内容は untrusted。read は 257 バイトまで、readdir は件数上限つきで読み、行は検証済みの型
+/// （`ProbeValue`・`ProbeEntries`）でしか作れない。書き込み先は `out/write.txt` の 1 つだけで、
+/// `create_new`（`O_EXCL`）で開くため既存のファイルや symlink を辿らない。FS 操作の期限（REPAIR-5）は
+/// ホスト側の `FANDHE_CONTAINER_MACOS_VM_PROBE_TIMEOUT_SECS` が担う（PID 1 にスレッドを足さない）。
 pub fn run_virtiofs_io(plan: ProbePlan, root: &Path, emit: &mut dyn FnMut(ReportLine)) {
     match plan {
         ProbePlan::MountMissing => {
@@ -218,7 +214,7 @@ mod tests {
                 std::env::temp_dir().join(format!("fandhe-guest-probe-{}-{n}", std::process::id()));
             Self::at(p)
         }
-        /// 指定パスを第 1 候補に排他作成する。残骸は消さず別名で作る（REPAIR-12・#3475）。
+        /// 指定パスを第 1 候補に排他作成する。残骸は消さず別名で作る（REPAIR-12）。
         fn at(p: PathBuf) -> Self {
             let root = crate::test_root::test_root_at(p);
             Self(root.to_path_buf(), root)
@@ -232,7 +228,7 @@ mod tests {
             }
         }
     }
-    /// MAC-1・REPAIR-12・#3475: 残骸（古い `out/` の中身）があっても消さず別名で作られ、
+    /// MAC-1・REPAIR-12: 残骸（古い `out/` の中身）があっても消さず別名で作られ、
     /// drop 後は別名だけが消えて残骸は無傷で残る。
     #[test]
     fn mac1_repair12_tmp_leaves_stale_residue_untouched() {
@@ -259,7 +255,7 @@ mod tests {
 
     const P: &str = "fandhe-guest-test: virtiofs-io v1 ";
 
-    /// MAC-1・IO-5・#1876: 正常系の出力行は完全一致し、write は 4096 行を書く。
+    /// MAC-1・IO-5: 正常系の出力行は完全一致し、write は 4096 行を書く。
     #[test]
     fn mac1_io5_probe_run_emits_exact_lines_and_writes_file() {
         let t = Tmp::new();
@@ -280,7 +276,7 @@ mod tests {
         );
     }
 
-    /// MAC-1・IO-5・#1876: `in/` が無ければ read と readdir が error で、write は独立に成功する。
+    /// MAC-1・IO-5: `in/` が無ければ read と readdir が error で、write は独立に成功する。
     #[test]
     fn mac1_io5_probe_missing_input_reports_errors_per_op() {
         let t = Tmp::new();
@@ -296,7 +292,7 @@ mod tests {
         );
     }
 
-    /// MAC-1・IO-5・#1876: 既存の `out/write.txt`・symlink は拒否し、リンク先を書き換えない。
+    /// MAC-1・IO-5: 既存の `out/write.txt`・symlink は拒否し、リンク先を書き換えない。
     #[test]
     fn mac1_io5_probe_write_refuses_existing_file_and_symlink() {
         let t = Tmp::new();
@@ -324,7 +320,7 @@ mod tests {
         }
     }
 
-    /// MAC-1・IO-5・#1876: read の入力が不正（空・制御文字・上限超過・改行なしの長大）なら error。
+    /// MAC-1・IO-5: read の入力が不正（空・制御文字・上限超過・改行なしの長大）なら error。
     #[test]
     fn mac1_io5_probe_read_rejects_bad_first_line() {
         let long = "a".repeat(300);
@@ -360,7 +356,7 @@ mod tests {
         }
     }
 
-    /// MAC-1・IO-5・#1876: readdir は件数超過・`,` を含む名前を error にする。
+    /// MAC-1・IO-5: readdir は件数超過・`,` を含む名前を error にする。
     #[test]
     fn mac1_io5_probe_readdir_rejects_too_many_and_comma() {
         let t = Tmp::new();
@@ -383,7 +379,7 @@ mod tests {
         );
     }
 
-    /// MAC-1・IO-5・#1876: mount が成立していなければ共有へ触れず 3 つの error と done を出す。
+    /// MAC-1・IO-5: mount が成立していなければ共有へ触れず 3 つの error と done を出す。
     #[test]
     fn mac1_io5_probe_mount_missing_never_touches_share() {
         let t = Tmp::new();
@@ -400,7 +396,7 @@ mod tests {
         assert!(!t.0.join("out").join("write.txt").exists());
     }
 
-    /// MAC-1・IO-5・#1876: キーが無い・未知の値・トークンが 2 個ならプローブを走らせない。
+    /// MAC-1・IO-5: キーが無い・未知の値・トークンが 2 個ならプローブを走らせない。
     #[test]
     fn mac1_io5_decode_test_mode_is_fail_closed() {
         assert_eq!(decode_test_mode(""), TestMode::Absent);
@@ -449,7 +445,7 @@ mod tests {
         }
     }
 
-    /// MAC-1・IO-5・#1876: 起動条件はキーと mount 成功の AND で、RO・別 mount point・別 tag は不成立。
+    /// MAC-1・IO-5: 起動条件はキーと mount 成功の AND で、RO・別 mount point・別 tag は不成立。
     #[test]
     fn mac1_io5_probe_plan_requires_key_and_rw_mount() {
         use Access::{ReadOnly, ReadWrite};

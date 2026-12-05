@@ -1,12 +1,9 @@
-//! 入力ディレクトリの走査と読み込み（TASK-151.5・#600・STACK-3・MS-12）。
+//! 入力ディレクトリの走査と読み込み（TASK-151.5・STACK-3・MS-12）。
 //!
-//! 変換器の入力段。bin（`entry`。#602・TASK-151.7）が入力ディレクトリを渡して [`load_input_dir`] を呼び、
+//! 変換器の入力段。bin（`entry`。TASK-151.7）が入力ディレクトリを渡して [`load_input_dir`] を呼び、
 //! 返った本文を [`crate::compose_convert::parse_compose_yaml`] へ渡す。変換・出力は全件読めた後にだけ行う想定で、
 //! 失敗時に部分結果を返さない（読めなかったファイルが黙って欠ける fail-open を作らない）。
-//!
-//! PoC-16 は `read_dir` の反復エラーだけを伝播し、mode 000 のファイルや切れた symlink は後段の
-//! `read_to_string(..).expect(..)` で panic していた。本モジュールは検査と読み込みの全失敗を構造化エラーにし、
-//! ERR-2 の対応表と同じ非 0 の終了コードへ写す（STACK-3）。
+//! 検査と読み込みの全失敗は構造化エラーにし、ERR-2 の対応表と同じ非 0 の終了コードへ写す（STACK-3）。
 //!
 //! # 契約
 //!
@@ -16,14 +13,9 @@
 //! - エントリ数・候補件数・1 ファイルのバイト数・総バイト数に上限がある（超過は `ResourceExhausted`）。
 //! - `message` は固定の英語文言で、ファイルの中身・OS のエラー詳細は載せない。パスは構造化フィールド `path` に分け、
 //!   端末へ出す際のエスケープは `report_json::json_escape` を通す bin（`entry`）の責務とする。
-//!
-//! # 残余（REPAIR-3）
-//!
-//! - 検査（`metadata`）と `open` の間に FIFO へすり替えられると読み込みが止まりうる（TOCTOU）。`O_NONBLOCK` は
-//!   自前 FFI 定数が要り、この crate には `sys` が無いため入れない。入力ディレクトリは実行者自身のもので、
-//!   すり替えられる者は入力も自由に書ける前提とする。
-//! - 大文字拡張子（`.YAML`）は候補にしない。case-insensitive FS の扱い（IO-5）は現状維持。
-//! - `file_id` の導出と `compose.yml` / `compose.yaml` の同名重複の検出は出力名の関心事で、`entry`（#602）が担う（重複は変換せず終了コード 2）。
+//! - `file_id` の導出と `compose.yml` / `compose.yaml` の同名重複の検出は出力名の関心事で、`entry` が担う
+//!   （重複は変換せず終了コード 2）。
+//! - 残余（REPAIR-3）の TOCTOU・大文字拡張子の扱いは `load_input_dir` の doc を参照。
 
 use std::ffi::OsString;
 use std::fmt;
@@ -161,6 +153,12 @@ fn is_candidate(path: &Path) -> bool {
 }
 
 /// 入力ディレクトリ直下の `yml` / `yaml` を全件検査・読み込みして返す。1 件でも失敗したら `Err`。
+///
+/// 残余（REPAIR-3）:
+/// - 検査（`metadata`）と `open` の間に FIFO へすり替えられると読み込みが止まりうる（TOCTOU）。`O_NONBLOCK` は
+///   自前 FFI 定数が要り、この crate には `sys` が無いため入れない。入力ディレクトリは実行者自身のもので、
+///   すり替えられる者は入力も自由に書ける前提とする。
+/// - 大文字拡張子（`.YAML`）は候補にしない。case-insensitive FS の扱い（IO-5）は現状維持。
 pub fn load_input_dir(dir: &Path) -> Result<Vec<ComposeInput>, ComposeInputError> {
     let meta = fs::metadata(dir).map_err(|e| io_err(&e, "cannot access input directory", dir))?;
     if !meta.is_dir() {

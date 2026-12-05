@@ -6,21 +6,8 @@
 //! （`BindMountSet::from_mounts` → `mount_binds`）が行い、symlink・疑似 FS・状態ルートとの重なりなど
 //! 実体の検査もそちらが担う。本層は FS に触れない純粋関数で、3 OS でビルドできる（CLI-1）。
 //!
-//! 受理規則の SSOT は core の `parse_options`・`validate_source`（`crates/core/src/oci_runtime/bind_mounts.rs`）。
-//! 本層はそれと同じ集合だけを通す fail-closed の前段検査で、規則を変えるときは双方を更新する。
-//! - 受けるオプション: `bind`・`rbind`・`ro`・`rw`・`nosuid`・`nodev`・`noexec`・`exec`・`private`・
-//!   `rprivate`・`rslave`。`ro`/`rw`・`noexec`/`exec` は後勝ち。
-//! - 拒否: `suid`・`dev`（制限を外す。SEC-1）、`shared` 系の伝播、未知のすべて。
-//! - `nosuid`・`nodev` は指定の有無によらず常に付く（外した値を表現できない。REPAIR-2）。
-//!
-//! 出典（cncf-tags/container-device-interface v1.1.1 `cb98bcf66dc68530012483bd56e33e14d815e167`）:
-//! `pkg/cdi/container-edits.go` の `Apply` は CDI の mount を OCI の `mounts[]` へ追加する。上流は同じ
-//! `containerPath` の利用者 mount を置き換えるが、本実装は集計が重複を拒否し、core も重複を拒否する
-//! （fail-closed の意図的な差）。
-//!
-//! 順序: 出力は集計順を保つ。上流は深さ順に並べ替えるが、core は bind 同士の入れ子を拒否するため
-//! 順序による挙動差は出ない。
-//!
+//! 受理規則（core の `parse_options`・`validate_source` と同じ集合）・上流との差・出力の順序は
+//! `cdi_bind_mount`・`cdi_bind_mounts` の doc を参照。
 //! エラーの `message` は固定文言で、パスもオプションの値も載せない（A09）。
 //!
 //! 既知の前提と残余（REPAIR-3。本層では解決しない）:
@@ -32,8 +19,8 @@
 //! 4. 宛先経路上の symlink は gpu では解決しない。usr-merge のリンク（rootfs 直下の 6 件）は適用層が
 //!    `detect_usr_merge_layout` でコンテナ rootfs を検出し `normalize_cdi_spec_paths`（`PathLayouts.container`）
 //!    で避ける。それ以外の symlink を含む宛先は core の適用の段（契約 3・`path_symlink_or_not_directory`）が
-//!    拒否する（#1910 の項目 5）。固定する試験は `tests/cdi_mount_destination_links.rs`（#2985・GPU-1・
-//!    GPU-2・SEC-1）。検出を呼ぶ配線（どの rootfs を渡すか）は #2774 の範囲。
+//!    拒否する（#1910 の項目 5）。固定する試験は `tests/cdi_mount_destination_links.rs`（GPU-1・GPU-2・SEC-1）。
+//!    検出を呼ぶ配線（どの rootfs を渡すか）は #2774 の範囲。
 //! 5. `mounts[]` への合流と実 namespace の mountinfo での確認は #2774・#552 の範囲。
 
 use crate::cdi_edits::AggregatedEdits;
@@ -165,6 +152,16 @@ fn is_pseudo_fs_path(path: &str) -> bool {
 }
 
 /// CDI の `Mount` 1 件を検証して bind 指定へ変換する。
+///
+/// 受理規則の SSOT は core の `parse_options`・`validate_source`（`crates/core/src/oci_runtime/bind_mounts.rs`）。
+/// 本層はそれと同じ集合だけを通す fail-closed の前段検査で、規則を変えるときは双方を更新する。
+/// - 受けるオプション: `bind`・`rbind`・`ro`・`rw`・`nosuid`・`nodev`・`noexec`・`exec`・`private`・
+///   `rprivate`・`rslave`。`ro`/`rw`・`noexec`/`exec` は後勝ち。
+/// - 拒否: `suid`・`dev`（制限を外す。SEC-1）、`shared` 系の伝播、未知のすべて。
+/// - `nosuid`・`nodev` は指定の有無によらず常に付く（外した値を表現できない。REPAIR-2）。
+/// - 上流（cncf-tags/container-device-interface v1.1.1 `cb98bcf66dc68530012483bd56e33e14d815e167` の
+///   `pkg/cdi/container-edits.go` の `Apply`）は同じ `containerPath` の利用者 mount を置き換えるが、本実装は
+///   集計が重複を拒否し、core も重複を拒否する（fail-closed の意図的な差）。
 pub fn cdi_bind_mount(m: &Mount) -> Result<CdiBindMount, CdiSpecError> {
     if m.options.len() > CDI_APPLY_MAX_MOUNT_OPTIONS {
         return Err(err(
@@ -236,9 +233,9 @@ pub fn cdi_bind_mount(m: &Mount) -> Result<CdiBindMount, CdiSpecError> {
     }
     check_path(&m.host_path, "hostPath")?;
     check_path(&m.container_path, "containerPath")?;
-    // core の `BindMountSet` は #4888 で `/dev/termination-log`・`/dev/shm` の 2 宛先だけを許可リストで受けるが、CDI の
+    // core の `BindMountSet` は `/dev/termination-log`・`/dev/shm` の 2 宛先だけを許可リストで受けるが、CDI の
     // containerPath にはその例外を適用しない（GPU のデバイス供給は `/dev` 配下の bind を要さず、厳しい側のまま残す。
-    // 予約先の写しであり、core の許可リストとは意図して一致させない。#4888・GPU-2・SEC-1）。
+    // 予約先の写しであり、core の許可リストとは意図して一致させない。GPU-2・SEC-1）。
     if is_pseudo_fs_path(&m.container_path) {
         return Err(err(
             CdiSpecErrorCode::InvalidArgument,
@@ -260,6 +257,9 @@ pub fn cdi_bind_mount(m: &Mount) -> Result<CdiBindMount, CdiSpecError> {
 }
 
 /// 集計済み edits の `mounts` を集計順のまま変換する。1 件でも拒否されれば全体を拒否する。
+///
+/// 出力は集計順を保つ。上流は深さ順に並べ替えるが、core は bind 同士の入れ子を拒否するため
+/// 順序による挙動差は出ない。
 pub fn cdi_bind_mounts(edits: &AggregatedEdits) -> Result<Vec<CdiBindMount>, CdiSpecError> {
     edits.mounts().iter().map(cdi_bind_mount).collect()
 }

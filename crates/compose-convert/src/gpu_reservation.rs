@@ -4,28 +4,19 @@
 //! `driver: nvidia` かつ `capabilities` に `gpu` を含むものを「変換の対象」として見分け、
 //! それ以外は理由つきで [`GpuReservationDrop`] に記録する（黙って捨てない）。
 //!
-//! - 呼び出し元: TASK-151（#595・#598）の変換器が `devices` のノードを [`detect_gpu_reservations`] へ渡す。
-//!   [`GpuReservationDetection::drops`] の件数は、#599 が `value_drops` の [`DEVICES_KEY_PATH`] へ
-//!   加算する統合点になる。
+//! - 呼び出し元: TASK-151 の変換器が `devices` のノードを [`detect_gpu_reservations`] へ渡す。
+//!   [`GpuReservationDetection::drops`] の件数は、`value_drops` の [`DEVICES_KEY_PATH`] へ加算される。
 //! - 変換規則（TASK-156.2）: [`convert_gpu_reservations`] が検出結果を `nvidia.com/gpu=<id>|all` へ変換する。
 //!   `count`・`device_ids` が無いか `count: "all"` のときだけ `all` にする。`count: N` は GPU の個数であり
 //!   インデックスではなく一意な CDI 名にできないため、変換せず drop に記録する（spec の P1-9 訂正）。
 //!   `device_ids` の各要素は CDI デバイス名の規則で検証し、不正・`"all"`・重複が 1 つでもあれば
-//!   予約ごと drop にする（GPU の数を黙って減らさない）。
-//! - 検証（TASK-156.3・#626）: `mod tests` の合成フィクスチャで、`count` 数値指定の drop 記録と
-//!   TOML 往復（stack の型へ載せて書き出し・再パース）を照合する。実運用コーパス（PoC-16）に GPU 予約を含む
-//!   実ファイルが 0 件のため、検証は合成フィクスチャに限る。
-//! - 結線済み（#3612）: stack への書き込みと `value_drops` への加算、`deploy` / `resources` / `reservations` が
+//!   予約ごと drop にする（GPU の数を黙って減らさない。fail-closed）。
+//! - 結線: stack への書き込みと `value_drops` への加算、`deploy` / `resources` / `reservations` が
 //!   マッピングでない場合の記録は `convert/deploy.rs` が担う。
-//! - 未知フィールド（`options` など）は検出段では見ない: [`ComposeNode`] にキーの列挙が無く、検出段で見るには
-//!   トレイトの変更が要るため。`convert/deploy.rs` の `note_unsupported_device_attrs` が 1 キー 1 件で
-//!   [`DEVICES_KEY_PATH`] の drop に数える（`x-*` は数えず、`key_scan` が Warning で記録する。#4637）。
-//! - パーサーに依存しない: YAML 値への [`ComposeNode`] の実装は `convert/deploy.rs` にある（本モジュールは依存しない）。
-//! - 入力の大きさ: 再帰しない一段の走査。確保・複製の前に [`MAX_DEVICES`]・[`MAX_DEVICE_IDS`]・
-//!   [`MAX_DEVICE_ID_BYTES`]・[`MAX_DEVICE_IDS_TOTAL_BYTES`] を検証し、超過は構造化された
-//!   [`GpuDropReason`] で対象外にする（パーサーの `Budget`〔#595〕に依存しない）。
-//! - PoC-16 との差: PoC は不正な device_id を飛ばして残りを変換し、重複と `"all"` もそのまま通すが、`capabilities` の文字列でない要素を
-//!   無視するが、本実装は GPU の数が黙って減らないよう予約ごと対象外にして記録する（fail-closed）。
+//! - 検証（TASK-156.3）: `mod tests` の合成フィクスチャで、`count` 数値指定の drop 記録と
+//!   TOML 往復（stack の型へ載せて書き出し・再パース）を照合する。実運用コーパス（PoC-16）に
+//!   GPU 予約を含む実ファイルが 0 件のため、検証は合成フィクスチャに限る。
+//! - 入力の大きさ・未知フィールドの扱いは `detect_gpu_reservations` の doc を参照。
 
 /// `value_drops` に使うキーパス。識別子を含まない。
 pub const DEVICES_KEY_PATH: &str = "services.*.deploy.resources.reservations.devices";
@@ -40,6 +31,7 @@ pub const MAX_DEVICE_ID_BYTES: usize = 256;
 pub const MAX_DEVICE_IDS_TOTAL_BYTES: usize = 16 * 1024;
 
 /// 検出が入力の YAML ノードに求める最小の読み取り口。
+/// 実装は `convert/deploy.rs` にあり、本モジュールはパーサーに依存しない。
 pub trait ComposeNode: Sized {
     /// 文字列スカラーのとき `Some`。
     fn as_str(&self) -> Option<&str>;
@@ -240,7 +232,7 @@ pub struct GpuReservationConversion {
 }
 
 impl GpuReservationConversion {
-    /// `value_drops[DEVICES_KEY_PATH]` へ加算する件数（検出段と変換段の合計。#599 の統合点）。
+    /// `value_drops[DEVICES_KEY_PATH]` へ加算する件数（検出段と変換段の合計）。
     pub fn drop_count(&self) -> u64 {
         u64::try_from(self.drops.len()).unwrap_or(u64::MAX)
     }
@@ -281,6 +273,13 @@ pub fn convert_gpu_reservations<N: ComposeNode>(devices: &N) -> GpuReservationCo
 }
 
 /// `devices` ノードから GPU 予約を検出する（STACK-9）。
+///
+/// - 入力の大きさ: 再帰しない一段の走査。確保・複製の前に [`MAX_DEVICES`]・[`MAX_DEVICE_IDS`]・
+///   [`MAX_DEVICE_ID_BYTES`]・[`MAX_DEVICE_IDS_TOTAL_BYTES`] を検証し、超過は構造化された
+///   [`GpuDropReason`] で対象外にする（パーサーの `Budget` に依存しない）。
+/// - 未知フィールド（`options` など）は見ない: [`ComposeNode`] にキーの列挙が無く、検出段で見るには
+///   トレイトの変更が要るため。`convert/deploy.rs` の `note_unsupported_device_attrs` が 1 キー 1 件で
+///   [`DEVICES_KEY_PATH`] の drop に数える（`x-*` は数えず、`key_scan` が Warning で記録する）。
 pub fn detect_gpu_reservations<N: ComposeNode>(devices: &N) -> GpuReservationDetection<'_, N> {
     let mut out = GpuReservationDetection {
         reservations: Vec::new(),
@@ -787,9 +786,8 @@ mod tests {
         assert_eq!(cdi_names_for(&total), Err(GpuDropReason::DeviceIdTooLong));
     }
 
-    /// STACK-9・TASK-156.3（#626）: `count` の数値指定は変換されず、#599 が `value_drops` の
-    /// [`DEVICES_KEY_PATH`] へ加算する件数（`drop_count()`）に現れる。value_drops の本体は #599 で、
-    /// ここではその加算元を具体値で照合する。
+    /// STACK-9・TASK-156.3: `count` の数値指定は変換されず、`value_drops` へ加算する件数
+    /// （`drop_count()`）に現れる。ここではその加算元を具体値で照合する。
     #[test]
     fn stack_9_count_number_records_value_drop() {
         assert_eq!(
@@ -816,10 +814,9 @@ mod tests {
         assert_eq!(mixed.devices(), vec!["nvidia.com/gpu=all".to_owned()]);
     }
 
-    /// STACK-9・TASK-156.3（#626）: 変換結果を stack の型へ載せ、TOML へ書き出して再パースした値が
+    /// STACK-9・TASK-156.3: 変換結果を stack の型へ載せ、TOML へ書き出して再パースした値が
     /// 元と等しい。実運用コーパス（PoC-16）に GPU 予約を含む実ファイルが 0 件のため、入力は合成
-    /// フィクスチャに限る（実ファイルでの確認は対象外）。parse / serialize の公開入口と変換器本体は
-    /// 後続（#598）のため、ここでは stack の型を直接組み立てて `toml` で往復する。
+    /// フィクスチャに限る（実ファイルでの確認は対象外）。ここでは stack の型を直接組み立てて `toml` で往復する。
     #[test]
     fn stack_9_conversion_roundtrips_through_toml() {
         use fandhe_container_stack::schema::{

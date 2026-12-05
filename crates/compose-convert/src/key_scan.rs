@@ -1,9 +1,9 @@
-//! compose 文書のキーパス走査器（TASK-151.6・#601・STACK-3・REPAIR-12・MS-12）。
+//! compose 文書のキーパス走査器（TASK-151.6・STACK-3・REPAIR-12・MS-12）。
 //!
 //! 役割: [`crate::compose_convert::parse_compose_yaml`] が返した展開済み文書を歩き、出会ったキーを
 //! ユーザー定義名を `*` にした正規形のパスにして [`crate::classify::classify_key_path`] で分類し、
-//! [`KeyOccurrences`] に集計する。呼び出し元は #601 の結合試験（`unrecognized` 0 件の機械照合）、
-//! bin（#602）のレポート出力、`--downgrade`（TASK-182）を想定する。値の検証・変換は
+//! [`KeyOccurrences`] に集計する。呼び出し元は結合試験（`unrecognized` 0 件の機械照合）、
+//! bin のレポート出力、`--downgrade`（TASK-182）を想定する。値の検証・変換は
 //! [`crate::convert`] と `ValueDrops` の担当で、本モジュールは値を集計にも返り値にも載せない
 //! （`environment` に資格情報が入りうるため）。
 //!
@@ -17,14 +17,9 @@
 //!    `deploy.resources.limits`・`deploy.resources.reservations.devices` の中身・`x-*` の中身。
 //!    [`crate::classify::UNSCANNED_KEY_PREFIXES`] と整合し、試験で機械照合する）。
 //!    表に無い子（例 `deploy.resources.foo`）は記録して Unrecognized になる（fail-closed）。
-//!    降りない段のうち compose-spec が `^x-` を許す位置（[`crate::classify::EXTENSION_KEY_PARENTS`]）だけは、
-//!    直下の `x-*` に限って `<親>.<x-キー>` を記録する（利用者定義の名前の段は `*`。値の中へは降りない）。
-//!    変換器はこれらを drop に数えない（無視してよいキー。Warning）。
+//!    降りない段の `x-*`（[`crate::classify::EXTENSION_KEY_PARENTS`]）は `record_extension_keys` の doc を参照。
 //! 4. シーケンスとスカラーには降りない（要素の変換は `convert` の担当）。型が想定と違っても panic しない。
-//! 5. `services.*.network_mode` は値で分類を重くする（`host`・`container:` は error-incompatible）。
-//! 6. `services.*.volumes` の要素が Docker ソケットの bind なら、`services.*.volumes` を
-//!    error-incompatible として重く記録する（記録は 1 回）（D-16・STACK-7）。short syntax は文字列のマウント元、
-//!    long syntax はマッピングの `source` で判定し、`type` は問わない（bind・npipe のどちらも対象。fail-closed）。
+//! 5. `network_mode` の値と `volumes` の Docker ソケット bind による重み付けは `record_entry` の doc を参照。
 //!
 //! 再帰の深さはパーサーの深さ予算に、異なるパスの数は [`crate::report::MAX_KEY_PATHS`] に縛られる。
 
@@ -105,7 +100,8 @@ fn record_extension_children(parent: &str, map: &ComposeMapping, occ: &mut KeyOc
 }
 
 /// 降りない段のうち compose-spec が `^x-` を許す位置（[`EXTENSION_KEY_PARENTS`]）の `x-*` を限定して記録する
-/// （STACK-3・#4637）。変換器は同じキーを drop に数えないため、レポートに痕跡を残す役を担う。
+/// （STACK-3）。直下の `x-*` に限って `<親>.<x-キー>` を記録する（利用者定義の名前の段は `*`。値の中へは降りない）。
+/// 変換器は同じキーを drop に数えないため（無視してよいキー。Warning）、レポートに痕跡を残す役を担う。
 /// 型が想定と違えば何も記録しない。さらに下へは降りない。
 fn record_extension_keys(path: &str, value: &ComposeValue, occ: &mut KeyOccurrences) {
     if EXTENSION_KEY_PARENTS.contains(&path) {
@@ -150,6 +146,11 @@ fn is_socket_volume_entry(v: &ComposeValue) -> bool {
 }
 
 /// 1 キーを分類して記録する。値で分類が決まる 2 つのキーだけ値を引く。
+///
+/// - `services.*.network_mode`: 値で分類を重くする（`host`・`container:` は error-incompatible）。
+/// - `services.*.volumes`: 要素が Docker ソケットの bind なら error-incompatible として重く記録する
+///   （記録は 1 回。D-16・STACK-7）。short syntax は文字列のマウント元、long syntax はマッピングの
+///   `source` で判定し、`type` は問わない（bind・npipe のどちらも対象。fail-closed）。
 fn record_entry(path: &str, value: &ComposeValue, occ: &mut KeyOccurrences) {
     let mut class = classify_key_path(path);
     if path == NETWORK_MODE {
@@ -211,7 +212,7 @@ mod tests {
         assert_eq!(o.unrecognized_count(), 1);
     }
 
-    /// STACK-3・#4637: `deploy.resources` の子の分類と、降りない段の下を記録しないこと。
+    /// STACK-3: `deploy.resources` の子の分類と、降りない段の下を記録しないこと。
     #[test]
     fn stack3_deploy_resources_children_classified() {
         let o = scan(
@@ -246,7 +247,7 @@ mod tests {
         );
     }
 
-    /// STACK-3・#4637: 降りない段の `x-*` は Warning で記録する。名前の段は `*`、値の中へは降りない。
+    /// STACK-3: 降りない段の `x-*` は Warning で記録する。名前の段は `*`、値の中へは降りない。
     #[test]
     fn stack3_extension_keys_recorded_as_warning() {
         let o = scan(
@@ -270,7 +271,7 @@ mod tests {
         assert_eq!(o.unrecognized_count(), 0);
     }
 
-    /// STACK-3・#4637 陰性対照: 利用者のデータ側の `x-` や想定外の型では記録しない。
+    /// STACK-3 陰性対照: 利用者のデータ側の `x-` や想定外の型では記録しない。
     #[test]
     fn stack3_extension_keys_not_recorded_for_user_data() {
         let o = scan(

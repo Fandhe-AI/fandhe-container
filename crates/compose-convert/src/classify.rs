@@ -1,19 +1,17 @@
-//! compose のキー分類テーブル（TASK-151.2・#596・STACK-3・STACK-10・MS-12）。
+//! compose のキー分類テーブル（TASK-151.2・STACK-3・STACK-10・MS-12）。
 //!
 //! [`crate::compose_convert`] が読んだ単一モデルのキーパスを、STACK-3 の 4 分類
 //! （convert / warning / error-incompatible / error-unsupported-yet）と、どれにも当たらない
-//! `unrecognized` に振り分ける純粋関数と表を持つ。後段（TOML 変換 #598・value_drops #599・
-//! 走査 #600・`--downgrade` TASK-182）が呼ぶ。
+//! `unrecognized` に振り分ける純粋関数と表を持つ。後段（TOML 変換・value_drops・走査・
+//! `--downgrade` TASK-182）が呼ぶ。
 //!
 //! # 呼び出し側との契約
-//!
-//! 呼び出し側の走査器は `key_scan`（TASK-151.6・#601）。降下規則はそちらの `//!` を参照。
+//! 呼び出し側の走査器は `key_scan`（TASK-151.6）。降下規則はそちらの `//!` を参照。
 //!
 //! - 引数のパスは、ユーザー定義名（サービス名・ネットワーク名・環境変数名等）を `*` にした正規形
-//!   （例 `services.*.privileged`）。この関数は正規化しない。識別子を集計に混ぜないための走査側の責務。
+//!   （例 `services.*.privileged`）。この関数は正規化しない（識別子を集計に混ぜない走査側の責務）。
 //! - 表と同じ粒度のパスで分類する。Convert の入れ物キー（`healthcheck`・`deploy.resources.limits` 等）の
-//!   子は型で変換するため渡さない（渡すと Unrecognized）。降りない接頭辞は [`UNSCANNED_KEY_PREFIXES`]
-//!   （走査器の降下と一致させる。表に `<接頭辞>.` の行を持たない Convert 行）。そこでの `x-*` は
+//!   子は渡さない（渡すと Unrecognized）。降りない接頭辞は [`UNSCANNED_KEY_PREFIXES`]。そこでの `x-*` は
 //!   [`EXTENSION_KEY_PARENTS`] の親に限って走査器が Warning として記録する。
 //! - `deploy` の子（`placement`・`replicas` 等）と `network_mode` の値は走査側が明示的に引く
 //!   （値は [`classify_network_mode_value`]）。
@@ -21,15 +19,10 @@
 //! - [`KeyClass::is_error`] は Unrecognized でも true。表に無いキーを黙って通さない（fail-closed）。
 //!
 //! # PoC-16 との違い
-//!
-//! - 表を列挙できる const にした（受け入れ条件との機械照合のため。REPAIR-12）。
+//! - 表は列挙できる const（受け入れ条件との機械照合のため。REPAIR-12）。
 //! - トップレベル `profiles` は stack スキーマに行き先が無い（#584）ため ErrorUnsupportedYet。
-//! - `network_mode: service:<name>` は ErrorUnsupportedYet。STACK-10 の期待欄と TASK-188 (5) に従う
-//!   （PoC README は error-incompatible としており、spec 側の食い違い）。
-//! - 分類の重さは `Ord` の宣言順ではなく [`KeyClass::severity`] で明示する。
-//! - `x-` は最後のセグメントが `x-` で始まるときだけ Warning（非正規パスを Warning に化けさせない）。
-//! - PoC が未走査にした `networks.*`・`volumes.*`・`secrets.*`・`configs.*` 等の compose-spec 既知キー
-//!   （57 キー）は、本リポの走査器が降りるため葉の行として ErrorUnsupportedYet に分類した（#3614・STACK-3）。
+//! - 分類の重さは `Ord` の宣言順ではなく [`KeyClass::severity`] で決める。
+//! - `x-*` の扱いは `classify_key_path`、`network_mode` の値の扱いは `classify_network_mode_value` の doc を参照。
 
 use std::fmt;
 
@@ -137,13 +130,13 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     ("services.*.tmpfs", KeyClass::Convert),
     ("services.*.devices", KeyClass::Convert),
     ("services.*.profiles", KeyClass::Convert),
-    // TASK-153.1（#609・STACK-6）: PoC-16 で出現の多かった 2 キーを対象キーへ加えた。
+    // TASK-153.1（STACK-6）: PoC-16 で出現の多かった 2 キー。
     ("services.*.container_name", KeyClass::Convert),
     ("services.*.working_dir", KeyClass::Convert),
-    // TASK-153.2（#610・STACK-6）: cap_drop は CLI の --cap-drop へ、security_opt は未検証の文字列で持つ。
+    // TASK-153.2（STACK-6）: cap_drop は CLI の --cap-drop へ、security_opt は未検証の文字列で持つ。
     ("services.*.cap_drop", KeyClass::Convert),
     ("services.*.security_opt", KeyClass::Convert),
-    // TASK-153.3（#611・STACK-6）: 真偽値のみ。create への写しは未実装（REPAIR-3）。
+    // TASK-153.3（STACK-6）: 真偽値のみ。create への写しは未実装（REPAIR-3）。
     ("services.*.stdin_open", KeyClass::Convert),
     ("services.*.tty", KeyClass::Convert),
     ("services.*.deploy", KeyClass::Convert),
@@ -167,8 +160,8 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     ("include", KeyClass::ErrorUnsupportedYet),
     ("extends", KeyClass::ErrorUnsupportedYet),
     ("profiles", KeyClass::ErrorUnsupportedYet),
-    // PR #337 の指摘で Warning から再分類した 13 キー（STACK-3）のうち container_name は
-    // TASK-153.1（#609）で、stdin_open・tty は TASK-153.3（#611）で convert へ移した（STACK-6）。残り 10 キーが error-unsupported-yet。
+    // Warning から再分類した 13 キー（STACK-3）のうち container_name（TASK-153.1）・stdin_open・tty
+    // （TASK-153.3）は convert へ移した（STACK-6）。残り 10 キーが error-unsupported-yet。
     ("services.*.hostname", KeyClass::ErrorUnsupportedYet),
     ("services.*.domainname", KeyClass::ErrorUnsupportedYet),
     ("services.*.mac_address", KeyClass::ErrorUnsupportedYet),
@@ -184,7 +177,7 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
     ("services.*.network_mode", KeyClass::ErrorUnsupportedYet),
     ("services.*.user", KeyClass::ErrorUnsupportedYet),
     // cap_add は CRI の add_capabilities の受け入れのオーナー判断待ち（cri-config-acceptance.md・#2666）。
-    // 判断が出るまで変換しない（TASK-153.2・#610・SEC-1）。
+    // 判断が出るまで変換しない（TASK-153.2・SEC-1）。
     ("services.*.cap_add", KeyClass::ErrorUnsupportedYet),
     ("services.*.read_only", KeyClass::ErrorUnsupportedYet),
     ("services.*.logging", KeyClass::ErrorUnsupportedYet),
@@ -230,9 +223,9 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
         KeyClass::ErrorUnsupportedYet,
     ),
     ("services.*.volumes_from", KeyClass::ErrorUnsupportedYet),
-    // #3614（TASK-151 追補・STACK-3・STACK-10）: key_scan が降りる段の compose-spec 既知キーのうち、
-    // 表に無く Unrecognized になっていた 57 キー。spec に分類の規定が無いため、黙って落とさない
-    // 安全側の ErrorUnsupportedYet に統一した（出典 compose-spec/compose-spec の schema/compose-spec.json、
+    // STACK-3・STACK-10（TASK-151 追補）: key_scan が降りる段の compose-spec 既知キーのうち、
+    // 表に無く Unrecognized だった 57 キー。分類の規定が無いため、黙って落とさない安全側の
+    // ErrorUnsupportedYet に統一する（出典 compose-spec/compose-spec の schema/compose-spec.json、
     // commit 3a4a6995e4a971f6173dff9130cb3e38e6738651。NOTICE 参照）。葉の行だけを置き、中身へは降りない。
     // トップレベル（子へ降りない葉。ユーザー定義名をパスへ入れない）
     ("jobs", KeyClass::ErrorUnsupportedYet),
@@ -318,7 +311,7 @@ pub const KEY_CLASS_TABLE: &[(&str, KeyClass)] = &[
 
 /// 分類表が子キーへ降りないと宣言するキーパスの接頭辞（未走査の明示）。
 ///
-/// Convert の入れ物で子を型で変換するものだけを置く。#3614 で足した ErrorUnsupportedYet の葉の行
+/// Convert の入れ物で子を型で変換するものだけを置く。ErrorUnsupportedYet の葉の行
 /// （`networks.*.ipam`・`services.*.develop` 等）は、キー自体がエラー分類で子を列挙する意味が無いため置かない。
 pub const UNSCANNED_KEY_PREFIXES: &[&str] = &[
     "services.*.healthcheck",
@@ -331,7 +324,7 @@ pub const UNSCANNED_KEY_PREFIXES: &[&str] = &[
 ];
 
 /// compose-spec が `^x-` の拡張キーを許す位置のうち、[`UNSCANNED_KEY_PREFIXES`] の段で子へ降りない代わりに
-/// 走査器が `x-*` だけを限定して記録する親パス（STACK-3・#4637）。
+/// 走査器が `x-*` だけを限定して記録する親パス（STACK-3）。
 ///
 /// 末尾が `.*` のものは、その手前のマッピングの値（ユーザー定義名の段）の中身が親（`depends_on` の long 形の
 /// 条件・`ulimits` の `{soft, hard}`）。`devices` は要素（シーケンス）の中身が親。変換器はこれらの位置の
@@ -346,6 +339,8 @@ pub const EXTENSION_KEY_PARENTS: &[&str] = &[
 ];
 
 /// 静的な分類。表 → 最後のセグメントが `x-` なら Warning → それ以外は Unrecognized。
+///
+/// `x-` は最後のセグメントが `x-` で始まるときだけ Warning にする（非正規パスを Warning に化けさせない）。
 pub fn classify_key_path(path: &str) -> KeyClass {
     if let Some((_, class)) = KEY_CLASS_TABLE.iter().find(|(p, _)| *p == path) {
         return *class;
@@ -357,6 +352,9 @@ pub fn classify_key_path(path: &str) -> KeyClass {
 }
 
 /// `services.*.network_mode` の値による分類。`None` は文字列でない値。値は戻り値に載せない。
+///
+/// `network_mode: service:<name>` は ErrorUnsupportedYet（STACK-10 の期待欄・TASK-188 (5)。
+/// PoC README は error-incompatible としており、spec 側の食い違い）。
 pub fn classify_network_mode_value(value: Option<&str>) -> KeyClass {
     match value {
         Some(v) if v == "host" || v.starts_with("container:") => KeyClass::ErrorIncompatible,
@@ -364,7 +362,7 @@ pub fn classify_network_mode_value(value: Option<&str>) -> KeyClass {
     }
 }
 
-/// Docker ソケットの bind mount か（D-16 の影響指標）。値は保持しない。結線は `crate::key_scan`（#601）。
+/// Docker ソケットの bind mount か（D-16 の影響指標）。値は保持しない。結線は `crate::key_scan`。
 ///
 /// short syntax（`source:target[:mode]`）のマウント元（最初の `:` より前）がソケットのパス全体と
 /// 一致するときだけ true。マウント先だけの一致や `docker.sock.backup` のような接頭辞一致は false。
@@ -469,8 +467,8 @@ mod tests {
             .collect()
     }
 
-    /// STACK-3・STACK-6: 再分類した 13 キーのうち container_name（#609）・stdin_open・tty（#611）で
-    /// convert へ移動したもの以外は表の行として error-unsupported-yet。
+    /// STACK-3・STACK-6: 再分類した 13 キーのうち container_name・stdin_open・tty は
+    /// convert へ移動したため、それ以外が表の行として error-unsupported-yet。
     #[test]
     fn stack3_reclassified_keys_unsupported_yet_except_converted() {
         assert_eq!(RECLASSIFIED_13.len(), 13);

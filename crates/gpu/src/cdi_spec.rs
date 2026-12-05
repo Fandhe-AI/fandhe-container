@@ -10,56 +10,13 @@
 //! フィールド集合は CDI v1.1.x のもの（GPU-1）。v1.1.0 で `containerEdits.netDevices` と `intelRdt` の
 //! `schemata`・`enableMonitoring` が追加され、`enableCMT`・`enableMBM` が削除された。
 //!
-//! `cdiVersion` の検証（#2597・GPU-1・REPAIR-3）: 出典は cncf-tags/container-device-interface v1.1.1
-//! `cb98bcf66dc68530012483bd56e33e14d815e167` の `specs-go/version.go`（L25-62 の既知の版、L64-81 `ValidateVersion`、
-//! L92-95 `newVersion`、L110-118 `requiredVersion`、L131-256 各要件）・`specs-go/config.go` L67-73・`pkg/cdi/spec.go` の
-//! `ParseSpec`（`KnownFields(true)`）・`SPEC.md` L20-42, L193。上流と判定を揃え、上流より厳しくも緩くもしない。
-//! - 受ける版は 0.3.0・0.4.0・0.5.0・0.6.0・0.7.0・0.8.0・1.0.0・1.1.0 の 8 個だけ。先頭の `v` は 1 つだけ許し、
-//!   外した後の文字列が完全一致するときだけ受ける（`01.1.0`・`1.1`・`1.1.0-rc1`・空文字は不一致）。0.1.0・0.2.0 は
-//!   上流でも最小の版の既定（0.3.0）未満で必ず失敗するため拒否する。未知の版（1.1.1・1.2.0・2.0.0 など新しい版を含む）は
-//!   `InvalidArgument`（fail-closed。`Unimplemented` は「有効だが未適用」の意味なので使わない）。
-//! - フィールドごとの最小の版（新しい版から順に見て最初に当てはまったもの。宣言された版がそれより古ければ `InvalidArgument`）:
-//!   1.1.0 = `intelRdt.schemata`（空の列も含む）・`intelRdt.enableMonitoring: true`・`netDevices` 非空 /
-//!   0.7.0 = `intelRdt`・`additionalGids` 非空 / 0.6.0 = `annotations` 非空・`kind` の class に `.` /
-//!   0.5.0 = デバイス名の先頭が数字・`deviceNodes[].hostPath` が空でない / 0.4.0 = `mounts[].type` が空でない /
-//!   0.3.0 = 上記のどれにも当てはまらない場合。空文字・false は「無い」と同じ扱い（Go のゼロ値と同じ）。
-//! - `intelRdt`: v1.1.0 の `schemata`・`enableMonitoring` を受ける。`enableCMT`・`enableMBM` は上流 v1.1.x の
-//!   `IntelRdt` に無く、`ParseSpec` が宣言された版に関係なく未知フィールドとして拒否するため、本実装も
-//!   `InvalidArgument`（`CDI spec has an unknown field`。行・列つき）で拒否する。v0.7.0 の旧い綴りを書いた spec は
-//!   版に関係なく拒否される（REPAIR-3。版で分ける規則は上流に無いので採らない）。値（schemata の文字列）の意味は検証しない。
+//! 検査は上流（cncf-tags/container-device-interface v1.1.1）と判定を揃える。詳細は各関数の doc:
+//! - `cdiVersion`（GPU-1・REPAIR-3）: `validate_cdi_version`（既知の 8 個の版だけを受ける）。
+//! - `kind`・デバイス名・`permissions` の形式（GPU-1・SEC-1）: `validate_kind_names_permissions`。
+//! - netDevices（#2445・GPU-1・REPAIR-3）: 適用が未実装のため、1 件でもあれば [`parse_cdi_spec`] が
+//!   `Unimplemented` で spec 全体を拒否する（`reject_unapplied_edits` の doc）。
 //!
-//! netDevices（#2445・GPU-1・REPAIR-3）: ホストのネットワークインターフェースをコンテナの netns へ移す編集で、
-//! 適用は net crate の責務でありまだ無い。そのため型付きで解析・検証した上で、1 件でもあれば
-//! [`parse_cdi_spec`] が `Unimplemented` で spec 全体を拒否する（要求されないデバイスにだけあっても拒否する）。
-//!
-//! `kind`・デバイス名・`permissions` の形式検査（#2984・GPU-1・SEC-1）: 上流と判定を揃える。対象版は
-//! `cncf-tags/container-device-interface` v1.1.1（commit `cb98bcf66dc68530012483bd56e33e14d815e167`）。
-//! - `kind`: 最初の `/` で `vendor` と `class` に分け（`pkg/parser/parser.go` `ParseQualifier` L106-112）、
-//!   どちらも空でなく、`validateVendorOrClassName`（同 L145-169）を満たすこと。先頭は ASCII 英字、中間は ASCII 英数字と
-//!   `_` `-` `.`、末尾は ASCII 英数字（1 文字なら英字のみで可）。`:` と 2 つ目以降の `/` は不可。
-//!   検査の順は `ValidateVersion` → vendor → class（`pkg/cdi/spec.go` L114, L219-234）。
-//! - デバイス名: `ValidateDeviceName`（`parser.go` L176-214。`pkg/cdi/device.go` L69-72）。先頭は ASCII 英数字、
-//!   中間は ASCII 英数字と `_` `-` `.` `:`、末尾は ASCII 英数字。許可集合が ASCII だけなので、Go のバイト／rune 走査と
-//!   Rust のバイト走査の判定は同じ（非 ASCII はどちらも拒否）。
-//! - `permissions`: 省略・空文字・`none`（完全一致）、または全文字が `r` `w` `m` のいずれか（重複・順序は問わない）
-//!   （`pkg/cdi/container-edits.go` L46-47, L331-355）。`none` は v1.1.1 で入ったが版の要件は無い
-//!   （`SPEC.md` L37）ので `cdiVersion` に関係なく受ける。意味（省略・空は `rwm`、`none` は権限なし。`type` が `b` `c` のときだけ
-//!   cgroup の規則になる。同 L113-121、`SPEC.md` L143）の反映は TASK-129.1（#560）で、ここは値の形だけを見る。
-//! - `SPEC.md`（L195-204, L213-215）の文章（name segment 63 文字以下・prefix 253 文字以下・デバイス名に `:` なし）は
-//!   上流のコードが強制していない、または食い違う。コードに従い、長さの上限は足さず、デバイス名の中間の `:` は受ける。
-//! - 上流にあるが本リポが意図して足さない検査: devices 0 件・同名デバイスの重複・device の edits が空・annotations・
-//!   `hookName` の許可値（本リポの集計設計と食い違うため）。
-//!
-//! 責務境界（将来仕様。REPAIR-3）:
-//! - 本モジュールは構文・型・未知フィールド・重複キー・資源上限の検査までを行う。
-//!   `kind` / `name` の形式と `deviceNodes[].permissions` の値は本モジュールが検査する（#2984。下の節）。
-//!   パスの絶対性・正規形（#2978・#2979）、`type` の値（#2979。`cdi_apply/device_nodes.rs` の `parse_type`）、
-//!   `hookName` の許可値（#2980。`cdi_apply/hooks.rs` の `validate_create_container_hooks`）などの意味検証は行わない
-//!   （適用層・TASK-127 の責務）。値は保持するだけで、パスやコマンドの組み立てはしない。
-//! - `/var/run/cdi` の所有者・権限の検証、ディレクトリ走査、名前から spec への解決は後続タスクで扱う。解決済みの
-//!   (spec, 名前) の列の集計は `cdi_edits::aggregate_container_edits_across_specs`（TASK-126.2・GPU-1）が担う。
-//! - 未知フィールドは全構造体で拒否する（fail-closed）。将来の CDI 版で増えたフィールドを受けるには
-//!   本モジュールの型を拡張する。
+//! 責務境界（将来仕様。REPAIR-3）は `parse_cdi_spec` の doc を参照。
 //!
 //! 外部入力の扱い（`security.md`・`coding-rust.md`）: 入力バイト長を先に検証し、`serde-saphyr` の
 //! `Budget` を明示して深さ・ノード数・エイリアス展開を締める。エラーの `message` と `Debug` 出力には
@@ -98,8 +55,9 @@ const CDI_SPEC_ERROR_MESSAGE_MAX_BYTES: usize = 512;
 /// `const` 表＋`find` と表外への明示の倒し先にし、試験で表の網羅を照合する（REPAIR-1・ERR-1）。
 /// 文字列から戻すときは [`CdiSpecErrorCode::from_name`] の `None` を fail-closed で扱う。
 ///
-/// core の `ErrorCode` への写像は持たせない: gpu はワークスペース内の crate に依存せず、消費側がまだ無い（edits の適用層 `cdi_apply`
-/// は gpu 内に独自の `CdiApplyErrorCode` を持つ。gpu に依存する core・cri への配線は未実装・REPAIR-3）。写像は消費側を作るときにその crate に `ALL` 由来の表で置く。
+/// core の `ErrorCode` への写像は持たせない: gpu はワークスペース内の crate に依存せず、消費側がまだ無い
+/// （edits の適用層 `cdi_apply` は gpu 内に独自の `CdiApplyErrorCode` を持つ。gpu に依存する core・cri への
+/// 配線は未実装・REPAIR-3）。写像は消費側を作るときにその crate に `ALL` 由来の表で置く。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CdiSpecErrorCode {
@@ -254,9 +212,10 @@ impl fmt::Debug for EnvList {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CdiSpec {
-    /// `cdiVersion`（[`parse_cdi_spec`] が既知の版と、使っているフィールドに対する最小の版を検証する。モジュール doc 参照）。
+    /// `cdiVersion`（[`parse_cdi_spec`] が既知の版と、使っているフィールドに対する最小の版を検証する。
+    /// `validate_cdi_version` の doc 参照）。
     pub cdi_version: String,
-    /// `kind`（`vendor/class`。形式は [`parse_cdi_spec`] が検査する。モジュール doc 参照。#2984）。
+    /// `kind`（`vendor/class`。形式は [`parse_cdi_spec`] が検査する。`validate_kind_names_permissions` の doc 参照）。
     pub kind: String,
     /// 任意の注釈。
     #[serde(default)]
@@ -273,7 +232,7 @@ pub struct CdiSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CdiDevice {
-    /// デバイス名（文字種は [`parse_cdi_spec`] が検査する。モジュール doc 参照。#2984）。
+    /// デバイス名（文字種は [`parse_cdi_spec`] が検査する。`validate_kind_names_permissions` の doc 参照）。
     pub name: String,
     /// 任意の注釈。
     #[serde(default)]
@@ -351,7 +310,7 @@ pub struct DeviceNode {
     /// ファイルモード。
     #[serde(default)]
     pub file_mode: Option<u32>,
-    /// cgroup device の権限。省略・空文字・`none`、または `r` `w` `m` だけの文字列を受ける（#2984）。
+    /// cgroup device の権限。省略・空文字・`none`、または `r` `w` `m` だけの文字列を受ける。
     /// 省略・空は `rwm`、`none` は権限なしの意味で、反映は TASK-129.1（#560）。
     #[serde(default)]
     pub permissions: Option<String>,
@@ -469,10 +428,18 @@ fn classify(err: &serde_saphyr::Error) -> CdiSpecError {
 /// 入力長が [`CDI_SPEC_MAX_INPUT_BYTES`] を超えれば `ResourceExhausted`。`Budget` を明示し、
 /// 重複キー・マージキーは拒否する。パニックしない。
 ///
-/// 構文の検査に続けて、次の順で検査する（#2445・#2597・GPU-1）。
+/// 責務境界（将来仕様。REPAIR-3）:
+/// - 構文・型・未知フィールド（全構造体で拒否。fail-closed）・重複キー・資源上限と、`kind`・デバイス名・
+///   `permissions` の形式までを検査する。パスの絶対性・正規形（#2978・#2979）、`type` の値（#2979。`cdi_apply/device_nodes.rs` の
+///   `parse_type`）、`hookName` の許可値（#2980。`cdi_apply/hooks.rs` の `validate_create_container_hooks`）などの意味検証は
+///   適用層（TASK-127）の責務で、本層は値を保持するだけ（パスやコマンドの組み立てもしない）。
+/// - `/var/run/cdi` の所有者・権限の検証、ディレクトリ走査、名前から spec への解決は後続タスクで扱う。解決済みの
+///   (spec, 名前) の列の集計は `cdi_edits::aggregate_container_edits_across_specs`（TASK-126.2・GPU-1）が担う。
+///
+/// 構文の検査に続けて、次の順で検査する（#2445・GPU-1）。
 /// 1. `cdiVersion` が既知の版でない、または使っているフィールドの最小の版（`netDevices` なら 1.1.0）より古ければ
-///    `InvalidArgument`（モジュール doc 参照）
-///    （続けて）`kind`・デバイス名・`deviceNodes[].permissions` の形式が不正なら `InvalidArgument`（#2984。1 の直後）
+///    `InvalidArgument`（`validate_cdi_version` の doc 参照）。続けて `kind`・デバイス名・
+///    `deviceNodes[].permissions` の形式が不正なら `InvalidArgument`（`validate_kind_names_permissions` の doc 参照）
 /// 2. 各 `containerEdits` の名前（15 バイト以下・`.` `..` `/` `:` 空白 NUL 不可。`fandhe-container-net` の
 ///    `IfName::new` と同じ規則）と、1 つの edits 内の `hostInterfaceName`・`name` の重複を検査し `InvalidArgument`
 /// 3. 検査を通っても適用が未実装のため `Unimplemented`（spec 単位。REPAIR-3）
@@ -496,6 +463,10 @@ pub(crate) fn parse_cdi_spec_unchecked(input: &str) -> Result<CdiSpec, CdiSpecEr
 }
 
 /// 適用が未実装の編集（現状は `netDevices`）を含む spec を `Unimplemented` で拒否するゲート。
+///
+/// `netDevices`（#2445・GPU-1・REPAIR-3）はホストのネットワークインターフェースをコンテナの netns へ移す編集で、
+/// 適用は net crate の責務でありまだ無い。そのため型付きで解析・検証した上で、1 件でもあれば spec 全体を拒否する
+/// （要求されないデバイスにだけあっても拒否する）。
 pub(crate) fn reject_unapplied_edits(spec: &CdiSpec) -> Result<(), CdiSpecError> {
     let any = !spec.container_edits.net_devices.is_empty()
         || spec
@@ -638,6 +609,27 @@ fn required_version(spec: &CdiSpec) -> (CdiSpecVersion, &'static str) {
 /// `cdiVersion` を検証する（GPU-1・REPAIR-3）。未知の版・0.3.0 未満・使っているフィールドに対して古すぎる版は
 /// `InvalidArgument`（fail-closed）。メッセージは固定文言で、入力の値を載せない。
 ///
+/// 出典は cncf-tags/container-device-interface v1.1.1 `cb98bcf66dc68530012483bd56e33e14d815e167` の
+/// `specs-go/version.go`（L25-62 の既知の版、L64-81 `ValidateVersion`、L92-95 `newVersion`、L110-118 `requiredVersion`、
+/// L131-256 各要件）・`specs-go/config.go` L67-73・`pkg/cdi/spec.go` の `ParseSpec`（`KnownFields(true)`）・
+/// `SPEC.md` L20-42, L193。上流と判定を揃え、上流より厳しくも緩くもしない。
+/// - 受ける版は 0.3.0・0.4.0・0.5.0・0.6.0・0.7.0・0.8.0・1.0.0・1.1.0 の 8 個だけ。先頭の `v` は 1 つだけ許し、
+///   外した後の文字列が完全一致するときだけ受ける（`01.1.0`・`1.1`・`1.1.0-rc1`・空文字は不一致）。0.1.0・0.2.0 は
+///   上流でも最小の版の既定（0.3.0）未満で必ず失敗するため拒否する。未知の版
+///   （1.1.1・1.2.0・2.0.0 など新しい版を含む）は
+///   `InvalidArgument`（fail-closed。`Unimplemented` は「有効だが未適用」の意味なので使わない）。
+/// - フィールドごとの最小の版（新しい版から順に見て最初に当てはまったもの。
+///   宣言された版がそれより古ければ `InvalidArgument`）:
+///   1.1.0 = `intelRdt.schemata`（空の列も含む）・`intelRdt.enableMonitoring: true`・`netDevices` 非空 /
+///   0.7.0 = `intelRdt`・`additionalGids` 非空 / 0.6.0 = `annotations` 非空・`kind` の class に `.` /
+///   0.5.0 = デバイス名の先頭が数字・`deviceNodes[].hostPath` が空でない / 0.4.0 = `mounts[].type` が空でない /
+///   0.3.0 = 上記のどれにも当てはまらない場合。空文字・false は「無い」と同じ扱い（Go のゼロ値と同じ）。
+/// - `intelRdt`: v1.1.0 の `schemata`・`enableMonitoring` を受ける。`enableCMT`・`enableMBM` は上流 v1.1.x の
+///   `IntelRdt` に無く、`ParseSpec` が宣言された版に関係なく未知フィールドとして拒否するため、本実装も
+///   `InvalidArgument`（`CDI spec has an unknown field`。行・列つき）で拒否する。v0.7.0 の旧い綴りを書いた spec は
+///   版に関係なく拒否される（REPAIR-3。版で分ける規則は上流に無いので採らない）。
+///   値（schemata の文字列）の意味は検証しない。
+///
 /// `parse_cdi_spec` が呼ぶほか、parse を通らずに作られた [`CdiSpec`] に備えて `cdi_edits` の集計も呼ぶ。
 pub(crate) fn validate_cdi_version(spec: &CdiSpec) -> Result<(), CdiSpecError> {
     let Some(declared) = CdiSpecVersion::from_raw(&spec.cdi_version) else {
@@ -729,10 +721,29 @@ fn has_invalid_permissions(edits: &ContainerEdits) -> bool {
     })
 }
 
-/// `kind`・デバイス名・`deviceNodes[].permissions` の形式を検証する（#2984・GPU-1・SEC-1）。
+/// `kind`・デバイス名・`deviceNodes[].permissions` の形式を検証する（GPU-1・SEC-1）。
 /// 上流の順（kind → トップレベルの edits → 各デバイスの名前と edits）に見る。メッセージは固定文言で入力の値を載せない。
 /// 逆シリアライズ後の検査のため、エラーの行・列は `None`。`parse_cdi_spec` が呼ぶほか、parse を通らずに作られた
 /// [`CdiSpec`] に備えて `cdi_edits` の集計も呼ぶ。
+///
+/// 対象版は cncf-tags/container-device-interface v1.1.1（commit `cb98bcf66dc68530012483bd56e33e14d815e167`）。上流と判定を揃える。
+/// - `kind`: 最初の `/` で `vendor` と `class` に分け（`pkg/parser/parser.go` `ParseQualifier` L106-112）、
+///   どちらも空でなく、`validateVendorOrClassName`（同 L145-169）を満たすこと。先頭は ASCII 英字、中間は ASCII 英数字と
+///   `_` `-` `.`、末尾は ASCII 英数字（1 文字なら英字のみで可）。`:` と 2 つ目以降の `/` は不可。
+///   検査の順は `ValidateVersion` → vendor → class（`pkg/cdi/spec.go` L114, L219-234）。
+/// - デバイス名: `ValidateDeviceName`（`parser.go` L176-214。`pkg/cdi/device.go` L69-72）。先頭は ASCII 英数字、
+///   中間は ASCII 英数字と `_` `-` `.` `:`、末尾は ASCII 英数字。許可集合が ASCII だけなので、Go のバイト／rune 走査と
+///   Rust のバイト走査の判定は同じ（非 ASCII はどちらも拒否）。
+/// - `permissions`: 省略・空文字・`none`（完全一致）、または全文字が `r` `w` `m` のいずれか（重複・順序は問わない）
+///   （`pkg/cdi/container-edits.go` L46-47, L331-355）。`none` は v1.1.1 で入ったが版の要件は無い
+///   （`SPEC.md` L37）ので `cdiVersion` に関係なく受ける。意味（省略・空は `rwm`、`none` は権限なし。
+///   `type` が `b` `c` のときだけ cgroup の規則になる。同 L113-121、`SPEC.md` L143）の反映は
+///   TASK-129.1（#560）で、ここは値の形だけを見る。
+/// - `SPEC.md`（L195-204, L213-215）の文章（name segment 63 文字以下・prefix 253 文字以下・デバイス名に `:` なし）は
+///   上流のコードが強制していない、または食い違う。コードに従い、長さの上限は足さず、
+///   デバイス名の中間の `:` は受ける。
+/// - 上流にあるが本リポが意図して足さない検査: devices 0 件・同名デバイスの重複・device の edits が空・annotations・
+///   `hookName` の許可値（本リポの集計設計と食い違うため）。
 pub(crate) fn validate_kind_names_permissions(spec: &CdiSpec) -> Result<(), CdiSpecError> {
     let bad = |msg: &str| CdiSpecError::new(CdiSpecErrorCode::InvalidArgument, msg);
     const PERM: &str = "CDI deviceNodes entry has invalid permissions";
@@ -1144,7 +1155,7 @@ mod tests {
     const NAME_MSG: &str = "CDI device name is invalid";
     const PERM_MSG: &str = "CDI deviceNodes entry has invalid permissions";
 
-    /// GPU-1・SEC-1・#2984: kind の受理。
+    /// GPU-1・SEC-1: kind の受理。
     #[test]
     fn gpu1_sec1_2984_kind_accepts_valid() {
         for k in [
@@ -1163,7 +1174,7 @@ mod tests {
         }
     }
 
-    /// GPU-1・SEC-1・#2984: kind の拒否。
+    /// GPU-1・SEC-1: kind の拒否。
     #[test]
     fn gpu1_sec1_2984_kind_rejects_invalid() {
         for k in [
@@ -1192,7 +1203,7 @@ mod tests {
         }
     }
 
-    /// GPU-1・SEC-1・#2984: デバイス名の受理。
+    /// GPU-1・SEC-1: デバイス名の受理。
     #[test]
     fn gpu1_sec1_2984_device_name_accepts_valid() {
         for n in [
@@ -1210,7 +1221,7 @@ mod tests {
         }
     }
 
-    /// GPU-1・SEC-1・#2984: デバイス名の拒否。
+    /// GPU-1・SEC-1: デバイス名の拒否。
     #[test]
     fn gpu1_sec1_2984_device_name_rejects_invalid() {
         for n in [
@@ -1221,7 +1232,7 @@ mod tests {
         }
     }
 
-    /// GPU-1・SEC-1・#2984: permissions の受理（`none` は古い版でも受ける）。
+    /// GPU-1・SEC-1: permissions の受理（`none` は古い版でも受ける）。
     #[test]
     fn gpu1_sec1_2984_permissions_accepts_valid() {
         for p in [
@@ -1232,7 +1243,7 @@ mod tests {
         parse_cdi_spec(&spec_with("0.3.0", "v/c", "a", None)).expect("omitted");
     }
 
-    /// GPU-1・SEC-1・#2984: permissions の拒否（デバイスの edits とトップレベルの edits の両方）。
+    /// GPU-1・SEC-1: permissions の拒否（デバイスの edits とトップレベルの edits の両方）。
     #[test]
     fn gpu1_sec1_2984_permissions_rejects_invalid() {
         for p in [
@@ -1247,7 +1258,7 @@ mod tests {
         }
     }
 
-    /// GPU-1・SEC-1・#2984: エラーに入力の値を載せない。
+    /// GPU-1・SEC-1: エラーに入力の値を載せない。
     #[test]
     fn gpu1_sec1_2984_errors_do_not_leak_values() {
         let inputs = [
@@ -1262,7 +1273,7 @@ mod tests {
         }
     }
 
-    /// GPU-1・#2984: 版の検査が先（既存の版エラーのメッセージを変えない）。
+    /// GPU-1: 版の検査が先（既存の版エラーのメッセージを変えない）。
     #[test]
     fn gpu1_2984_version_error_takes_precedence() {
         let e = parse_cdi_spec(&spec_with("9.9.9", "bad", "-a", Some("x"))).expect_err("v");

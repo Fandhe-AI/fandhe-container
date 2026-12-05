@@ -1,4 +1,4 @@
-//! ゲスト PID 1 の協調停止の手順（OS 非依存。MAC-4・MAC-1・CORE-1・REPAIR-5・TASK-191・#2270。設計は
+//! ゲスト PID 1 の協調停止の手順（OS 非依存。MAC-4・MAC-1・CORE-1・REPAIR-5・TASK-191。設計は
 //! docs/design/macos-shared-vm.md の G3）。
 //!
 //! 停止要求（ホストの VZ `requestStop` → 仮想 power button → `init` の監視スレッド → `SIGPWR`、または
@@ -14,13 +14,7 @@
 //! 実際の syscall は `init` の `LinuxShutdownOps`（`sys` の安全なラッパー。PID 1 以外では何もしない）が
 //! [`ShutdownOps`] として担い、本モジュールは fake で単体試験できる。
 //!
-//! # 範囲と残余（REPAIR-3）
-//!
-//! - ゲスト内のコンテナの停止は、今は `kill(-1)` の一般手順で行う。ゲスト内 CLI 経由で supervisor を順に
-//!   止める手順は G6（#2273）以降。
-//! - 合計の最悪値（3 + 1 秒 + 回収の刻み）は、ホスト側の最短の猶予（`plugin-macos` の 5 秒）より短い。
-//!   `sync` は期限をかけられないため、最後の歯止めはホストの期限つきの強制停止（REPAIR-5）。
-//! - 実 VM での `requestStop` からの到達（PL061 GPIO と gpio-keys → `KEY_POWER`）は未確認で #1628・#2282。
+//! 範囲と残余（REPAIR-3）は [`run`] の doc を参照。
 
 use std::time::Duration;
 
@@ -89,6 +83,13 @@ fn wait_for_exit<O: ShutdownOps>(ops: &mut O, limit: Duration) -> bool {
 }
 
 /// 停止の手順を実行する。電源断が成功すれば戻らない。戻るのは電源断が失敗したときだけで、その errno を返す。
+///
+/// 範囲と残余（REPAIR-3）:
+/// - ゲスト内のコンテナの停止は、今は `kill(-1)` の一般手順で行う。ゲスト内 CLI 経由で supervisor を順に
+///   止める手順は G6（#2273）以降。
+/// - 合計の最悪値（3 + 1 秒 + 回収の刻み）は、ホスト側の最短の猶予（`plugin-macos` の 5 秒）より短い。
+///   `sync` は期限をかけられないため、最後の歯止めはホストの期限つきの強制停止（REPAIR-5）。
+/// - 実 VM での `requestStop` からの到達（PL061 GPIO と gpio-keys → `KEY_POWER`）は未確認で #1628・#2282。
 pub fn run<O: ShutdownOps>(ops: &mut O) -> Errno {
     ops.write_line(&ReportLine::shutdown_begin());
     if ops.signal_others(Signal::Term) != SignalOutcome::NoOthers

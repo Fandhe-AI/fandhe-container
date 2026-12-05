@@ -1,8 +1,7 @@
 //! バックエンド plugin（`ContainerRuntime` の実装を持つ別プロセス）へ要求を転送する core 側の部品
-//! （`plugin` feature 配下。PLUG-1・PLUG-12・REPAIR-5・ERR-1・SEC-1・#4663）。
+//! （`plugin` feature 配下。PLUG-1・PLUG-12・REPAIR-5・ERR-1・SEC-1）。
 //!
-//! 設計は docs/design/plugin-backend-wiring.md 4.3「ID の検証」「エラーの写像」（#1869。2026-11-13 に
-//! #2232 でオーナー承認）。本モジュールは次を持つ。
+//! 設計は docs/design/plugin-backend-wiring.md 4.3「ID の検証」「エラーの写像」。本モジュールは次を持つ。
 //!
 //! - [`RuntimeRpcSession`]: [`MessageId`] をセッションごとに 1 から採番し、応答（untrusted）の id と
 //!   エンベロープの種別を検証する。違反したらセッションを閉じて（下位の往復の値を drop して子を
@@ -10,11 +9,11 @@
 //! - [`trait_error_from_plugin`]: `PluginErrorCode` → core の [`ErrorCode`] の対応表。plugin が返した
 //!   `message` は使わず固定文言にする
 //! - [`PluginContainerRuntime`]: `ContainerRuntime` の proxy。core の要求型と DTO を相互に変換し、
-//!   `Mutex` で 1 往復ずつ直列にし、応答の種別・id・状態と pid / exit_code の組を検査する（#4664）
-//! - [`SessionExchange`]: `PluginSession` を [`FrameExchange`] として包む（#4664）
-//! - [`open_backend_runtime`]: 発見 → 検証 → 起動 → proxy の 1 本の入口（W4・#4684。PLUG-11・SEC-4）と、
-//!   開いた後の死活確認 [`probe_backend_runtime`]（#4705）
-//! - [`open_peer_audit_relay`]: peer 認証の拒否の記録先（中継）を状態ルートから作る（4.7・#4705）
+//!   `Mutex` で 1 往復ずつ直列にし、応答の種別・id・状態と pid / exit_code の組を検査する
+//! - [`SessionExchange`]: `PluginSession` を [`FrameExchange`] として包む
+//! - [`open_backend_runtime`]: 発見 → 検証 → 起動 → proxy の 1 本の入口（W4。PLUG-11・SEC-4）と、
+//!   開いた後の死活確認 [`probe_backend_runtime`]
+//! - [`open_peer_audit_relay`]: peer 認証の拒否の記録先（中継）を状態ルートから作る（4.7）
 //!
 //! 呼び出しごとの成功 / 失敗と所要時間は注入された [`OpRecorder`] へ記録する（REPAIR-4。操作名は
 //! [`RUNTIME_RPC_OP_NAMES`]）。

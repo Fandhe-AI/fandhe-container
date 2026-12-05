@@ -13,36 +13,27 @@
 //!
 //! - ディレクトリは `/` から 1 要素ずつ `O_PATH|O_DIRECTORY|O_NOFOLLOW` の fd 相対 open で辿り、
 //!   ルート・全祖先・探索先のそれぞれを開いた fd への `fstat` で判定する（中間 symlink は拒否、
-//!   祖先の所有者・モードも探索先と同一基準で検証する）
-//! - ファイルは検証済みディレクトリ fd からの相対 open（`openat`）で開き、開いた同一 fd への
-//!   `fstat` で判定する。パスの再 stat / lstat はしない
+//!   祖先の所有者・モードも探索先と同一基準で検証する）。ファイルは検証済みディレクトリ fd からの
+//!   相対 open（`openat`）で開き、開いた同一 fd への `fstat` で判定する（パスの再 stat / lstat はしない）
 //! - plugin ファイル名が symlink（チェーン含む）のときは、カーネルに追従 open（`O_NOFOLLOW`
-//!   なし）でチェーンを辿らせて **一度だけ** 実体 fd を得て、その fd の所有者・モードを判定する
-//!   （symlink 自体の属性では判定しない）。ホップ上限超過・ループはカーネルの `ELOOP`
-//!   （上限 40）を [`PluginTrustErrorKind::SymlinkLoop`] に写し、自前のループは持たない。
-//!   実体の正規パスは `/proc/thread-self/fd/N` の `readlink` で得て、その親ディレクトリを
-//!   通常の探索先と同じ `/` からの fd 相対ウォークで全祖先まで検証し、検証済み親からの
-//!   `O_PATH|O_NOFOLLOW` open の `dev/ino` が保持 fd と一致することを確かめる（保持 fd が
-//!   検証済みの祖先連鎖の下にあることの証明。パスから fd を開き直さない）
+//!   なし）でチェーンを辿らせて **一度だけ** 実体 fd を得て、その fd の所有者・モードを判定する。
+//!   ホップ上限超過・ループはカーネルの `ELOOP`（上限 40）を [`PluginTrustErrorKind::SymlinkLoop`] に写し、
+//!   自前のループは持たない。実体の正規パスは `/proc/thread-self/fd/N` の `readlink` で得て、その親ディレクトリを
+//!   探索先と同じ `/` からの fd 相対ウォークで全祖先まで検証し、検証済み親からの `O_PATH|O_NOFOLLOW` open の
+//!   `dev/ino` が保持 fd と一致することを確かめる（保持 fd が検証済みの祖先連鎖の下にあることの証明。
+//!   パスから fd を開き直さない）
 //! - 判定基準はディレクトリ・ファイルとも同一で、所有者が root か実効 UID であり、かつ
 //!   `mode & 0o022 == 0`。sticky bit 付きでも例外にしない
 //!
-//! # 検証方式（macOS。#1865・MAC-1・#1539）
+//! # 検証方式（macOS。MAC-1）
 //!
 //! 判定基準は Linux と同一（所有者・`mode & 0o022`・sticky も例外にしない・symlink は実体で判定・
-//! sha256 許可一覧）。実装は `plugin_trust/macos.rs` で、syscall は `sys::plugin_fs`（#1864）のラッパーのみ。
-//! コード署名の検証は使わない。Linux との差分は次のとおり。
-//!
-//! - `O_PATH` が無いため `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` で開く。読み取り権限の無い祖先は `Io` で拒否する
-//! - ファイルは `fstatat` で開く前に種別を確かめ、通常ファイル・symlink 以外（デバイス・FIFO・ソケット）は
-//!   open せずに拒否する（#3096）。通常ファイルは `O_NONBLOCK|O_NOCTTY` で 1 回だけ開いた fd をそのまま保持 fd
-//!   にし（開き直さない）、open 後の種別と dev/ino を probe と照合する。probe と open の間に同じ UID / root が
-//!   差し替える窓は残るが、検出して `Io` で拒否する
-//! - symlink の実体パスは `F_GETPATH` で得て、実体の親を `/` から検証し dev/ino を照合する。ホップ上限は 32
-//! - 辿った全ディレクトリ（実体の祖先を含む）とファイルに **拡張 ACL** があれば、中身を解釈せず
-//!   [`PluginTrustErrorKind::ExtendedAcl`] で拒否する（拒否だけの ACE も拒否）。判定不能は `Io`
-//!
-//! ## macOS 固有の祖先の扱い（規則は緩めない）
+//! sha256 許可一覧）。実装は `plugin_trust/macos.rs`（Linux との差分と順序の契約はその冒頭）で、
+//! コード署名の検証は使わない。辿った全ディレクトリ（実体の祖先を含む）とファイルに拡張 ACL があれば、
+//! 中身を解釈せず [`PluginTrustErrorKind::ExtendedAcl`] で拒否する（拒否だけの ACE も拒否。判定不能は `Io`）。
+//! macOS の plugin は Virtualization.framework の entitlement のために署名が要り、署名でバイナリが変わる。
+//! 許可一覧に載せるのは **署名後** のバイナリの sha256 とする（手順書への記載は #1867）。
+//! 祖先の扱いは緩めない:
 //!
 //! - `/tmp`・`/var`・`/etc` は `/private/...` への symlink のため、これらを経由する探索先は `NotDirectory` で拒否する。
 //!   `/private/tmp` は 1777 のため `GroupOrOtherWritable` で拒否する
@@ -50,20 +41,14 @@
 //! - ホーム配下のフォルダ（`~/Library` 等）は既定で `group:everyone deny delete` の拡張 ACL を持つことがあり、
 //!   その場合は `ExtendedAcl` で拒否される（実機未確認。user 探索先の扱いは #1863・#1867 の判断事項）
 //!
-//! ## 署名後のハッシュ
-//!
-//! macOS の plugin は Virtualization.framework の entitlement のために署名が要り、署名でバイナリが変わる。
-//! 許可一覧に載せるのは **署名後** のバイナリの sha256 とする（手順書への記載は #1867）。
-//!
 //! # ハッシュ照合（TASK-122.3・PLUG-11）
 //!
-//! 既定の検証方式は「許可済み sha256 ハッシュ一覧に一致するバイナリのみ登録する」方式
-//! （TASK-122.h1・#280）。[`VerifiedPluginFile::sha256`] / [`VerifiedPluginFile::verify_hash`] は
-//! 所有者・モード検証と **同一の保持 fd** の内容を先頭から固定長バッファでストリーミング計算し、
-//! シグネチャにパスを取らない（パスの再オープンによる TOCTOU を型の上で排除する）。成功後の
-//! fd オフセットは 0 に巻き戻す（後続が先頭から読める）。失敗時のオフセットは不定で、呼び出し側は
-//! fd を破棄する。照合に成功した fd は type-state の [`HashVerifiedPluginFile`] で返し、後続の
-//! 登録処理が「ハッシュ照合済み」を型で要求できる。
+//! 既定の検証方式は「許可済み sha256 ハッシュ一覧に一致するバイナリのみ登録する」方式（TASK-122.h1）。
+//! [`VerifiedPluginFile::sha256`] / [`VerifiedPluginFile::verify_hash`] は所有者・モード検証と
+//! **同一の保持 fd** を先頭から固定長バッファでストリーミング計算し、シグネチャにパスを取らない
+//! （再オープンによる TOCTOU を型の上で排除する）。成功後の fd オフセットは 0 に戻り、失敗時は不定
+//! （呼び出し側は fd を破棄する）。照合に成功した fd は type-state の [`HashVerifiedPluginFile`] で返し、
+//! 後続の登録処理が「ハッシュ照合済み」を型で要求できる。
 //!
 //! ## 許可一覧の設定形式
 //!
@@ -79,14 +64,14 @@
 //! [`AllowedPluginHashes::parse`] は **バイト列のみ** を受け取る（試験・内部用）。本番の生成経路は
 //! [`load_allowlist`]（スコープ 1 つ分）と [`AllowedPluginHashes::from_verified`] に限り、一覧ファイルも
 //! plugin と同じ検証（所有者・group/other 書き込み不可・全祖先・symlink は実体）を通した fd だけから
-//! 読む（一覧が書き換え可能だと検証が無効になる。#4670・`docs/design/plugin-hash-allowlist.md` 3.3）。
+//! 読む（一覧が書き換え可能だと検証が無効になる。`docs/design/plugin-hash-allowlist.md` 3.3）。
 //!
 //! # 検証方式の切替点（TASK-122.4・PLUG-11）
 //!
-//! TASK-122.h1（#280）の決定により、既定はハッシュ一覧方式、署名検証は opt-in の将来拡張で
-//! MVP では実装しない（鍵管理が不要でローカル導入の plugin と整合し、依存が `sha2` のみで済むため）。
-//! [`PluginVerificationMethod`] が方式の切替点で、[`PluginVerificationMethod::verify`] が唯一の
-//! 検証入口になる。core 内で閉じた列挙型のため、外部から未知の方式を注入できない。
+//! 署名検証は opt-in の将来拡張として MVP では実装しない（鍵管理が不要でローカル導入の plugin と整合し、
+//! 依存が `sha2` のみで済むため。TASK-122.h1）。[`PluginVerificationMethod`] が方式の切替点で、
+//! [`PluginVerificationMethod::verify`] が唯一の検証入口になる。core 内で閉じた列挙型のため、
+//! 外部から未知の方式を注入できない。
 //!
 //! - 既定は [`PluginVerificationMethod::Sha256Allowlist`]（空一覧＝全件拒否。fail-closed）
 //! - 未実装の方式（[`PluginVerificationMethod::Signature`]）の指定は黙って通さず、ハッシュ方式への
@@ -100,34 +85,27 @@
 //!
 //! # 限界（REPAIR-3。実装済みを装わない）
 //!
-//! - sticky bit 付きの祖先（`/tmp` 等）も例外にせず拒否する（fail-closed）。plugin は
-//!   他ユーザーが書き込めない祖先配下にのみ置ける
-//! - symlink を辿るのは plugin ファイル名（最終要素）だけ。探索先ディレクトリ自体や祖先の
-//!   symlink は従来どおり `NotDirectory` で拒否する
-//! - チェーン中間ホップの symlink が置かれたディレクトリ自体は検証しない（検証するのは探索先
-//!   連鎖と、最終実体およびその祖先連鎖）。最終実体は信頼できる所有者・書き込み不可の祖先配下に
-//!   限られ、内容の同一性はハッシュ照合（TASK-122.3）で担保する前提
+//! - sticky bit 付きの祖先（`/tmp` 等）も例外にせず拒否する（fail-closed）。plugin は他ユーザーが書き込めない
+//!   祖先配下にのみ置ける。symlink を辿るのは plugin ファイル名（最終要素）だけで、探索先ディレクトリ自体や
+//!   祖先の symlink は `NotDirectory` で拒否する
+//! - チェーン中間ホップの symlink が置かれたディレクトリ自体は検証しない（検証するのは探索先連鎖と、
+//!   最終実体およびその祖先連鎖）。最終実体は信頼できる所有者・書き込み不可の祖先配下に限られ、
+//!   内容の同一性はハッシュ照合（TASK-122.3）で担保する前提
 //! - Linux の symlink 経由の検証は実体の正規パスの取得に `/proc` を要する。未マウント環境では `Io` で
 //!   拒否する（fail-closed）。macOS は `F_GETPATH` を使い `/proc` を要さない
-//! - 署名の照合は未実装（切替点はあるが [`PluginVerificationMethod::Signature`] は常に拒否する）。ハッシュ照合は「計算時点」の内容を保証するもので、信頼された所有者
-//!   （root / 実効 UID）自身が計算後に内容を書き換える場合は防げない。照合済み fd から起動対象を作る変換
-//!   `HashVerifiedPluginFile::into_launch_target`（`plugin` feature 配下の `crate::plugin`・#1857）はあり、
-//!   Linux ではその fd の実体が実行され、macOS 等は spawn 直前に実体のパスの dev / ino を保持 fd と
-//!   照合する（#1866。残余は確認から exec までの窓での同じ UID / root による差し替えで、脅威の外）。
-//!   本番で起動を呼ぶのは core の入口 `plugin_backend::open_backend_runtime`（#4684。呼び出し元は macOS の
-//!   CLI・#4705。設計は docs/design/plugin-backend-wiring.md、2026-11-13 に #2232 で承認）
-//! - 一覧ファイルの既定パス（`plugin_discovery::default_allowlist_paths`。#4669）と検証済み fd からの
-//!   読み込み（[`load_allowlist`]。#4670）、`PATH` 由来の候補を除いたレジストリとスコープごとの一覧での照合
-//!   （`plugin_discovery::ScopedAllowlists`。#4671）は実装済み。CLI の起動経路で一覧を読んで照合する配線も
-//!   済み（I5・#4697）。設計は `docs/design/plugin-hash-allowlist.md`（2026-11-13 に #2231 で承認）
-//! - 併用方式（ハッシュ AND 署名）は未実装（切替点は TASK-122.4 で実装済み）
-//! - レジストリへの配線は未実施で、本モジュール単体では未検証候補の登録を防がない
+//! - ハッシュ照合は「計算時点」の内容を保証するもので、信頼された所有者（root / 実効 UID）自身が計算後に
+//!   内容を書き換える場合は防げない。照合済み fd から起動対象を作る変換 `HashVerifiedPluginFile::into_launch_target`
+//!   （`plugin` feature 配下の `crate::plugin`）は、Linux ではその fd の実体が実行され、macOS 等は spawn 直前に
+//!   実体のパスの dev / ino を保持 fd と照合する（残余は確認から exec までの窓での同じ UID / root による
+//!   差し替えで、脅威の外）。本番で起動を呼ぶのは core の入口 `plugin_backend::open_backend_runtime`
+//!   （設計は docs/design/plugin-backend-wiring.md）
+//! - 一覧の既定パス・検証済み fd からの読み込み（[`load_allowlist`]）・スコープごとの照合は実装済みで、
+//!   CLI の起動経路にも配線済み（I5。設計は `docs/design/plugin-hash-allowlist.md`）。レジストリ自体は
+//!   検証しないため、本モジュール単体では未検証候補の登録を防がない
+//!   （検証は呼び出し側が `ScopedAllowlists::verify_audited` で行う）
 //! - setuid / setgid ビット・拡張属性は判定対象外（PLUG-11 の記述範囲外）。ACL は macOS のみ拡張 ACL を
-//!   拒否する（#1539）。Linux の POSIX ACL は判定対象外
-//! - macOS は実装済み（#1865）。Windows はホストでは検証せず常に拒否する（fail-closed。#1415・#1539）
-//! - error-format 準拠の構造化エラー（`code` / `reason` / `message` の 1 行 JSON）と監査レコード化
-//!   （`PluginTrust` レイヤー）、監査つき検証ラッパーは `report` に実装済み（TASK-122.5・#283）。
-//!   レジストリ・本番 `AuditSink`・CLI の終了コード処理への配線は未実装
+//!   拒否する。Linux の POSIX ACL は判定対象外。Windows はホストでは検証せず常に拒否する（fail-closed）
+//! - error-format 準拠の構造化エラーと監査レコード化・監査つき検証ラッパーは `report` に実装済み（TASK-122.5）
 //!
 //! 本モジュールは `unsafe` を持たない（Linux・macOS では `sys` のラッパーと std のみを使う）。
 
@@ -169,7 +147,7 @@ pub enum PluginTrustErrorKind {
     UntrustedOwner,
     /// group または other に書き込みビットがある。
     GroupOrOtherWritable,
-    /// 拡張 ACL が付いている（macOS のみ。中身を解釈せず拒否する。PLUG-11・#1865・#1539）。
+    /// 拡張 ACL が付いている（macOS のみ。中身を解釈せず拒否する。PLUG-11）。
     /// 判定できない場合は `Io`（fail-closed）。Linux はこの種別を返さない。
     ExtendedAcl,
     /// 通常ファイルでない（symlink・FIFO・デバイス・ディレクトリ等）。
@@ -180,7 +158,7 @@ pub enum PluginTrustErrorKind {
     InvalidPath,
     /// open / fstat の失敗、または検証中の実体不一致。
     Io,
-    /// 探索先・その祖先・ファイル（宛先の無い symlink を含む）が存在しない（`ENOENT`。PLUG-11・#4668）。
+    /// 探索先・その祖先・ファイル（宛先の無い symlink を含む）が存在しない（`ENOENT`。PLUG-11）。
     ///
     /// 許可済みハッシュ一覧の「無い」を「読めない・信頼できない」（`Io` ほか）と区別するために `Io` から分けた
     /// （`docs/design/plugin-hash-allowlist.md` 3.4・(5)(6)）。検証の途中で実体が消えた競合も `ENOENT` ならこれになる。
@@ -624,7 +602,7 @@ impl VerifiedPluginFile {
 /// 構築は [`VerifiedPluginFile::verify_hash`] のみ。後続のレジストリ配線が型でハッシュ照合済みを
 /// 要求できる（TASK-122.3）。
 ///
-/// 起動対象への変換 `into_launch_target`（`plugin` feature 配下の `crate::plugin`・#1857）は
+/// 起動対象への変換 `into_launch_target`（`plugin` feature 配下の `crate::plugin`）は
 /// この型の値だけを受ける。
 #[derive(Debug)]
 pub struct HashVerifiedPluginFile {
@@ -669,7 +647,7 @@ pub enum PluginVerificationMethodKind {
     Signature,
 }
 
-/// plugin 登録時の検証方式の切替点（TASK-122.4・PLUG-11。#280 の決定）。
+/// plugin 登録時の検証方式の切替点（TASK-122.4・PLUG-11）。
 ///
 /// 後続のレジストリ配線が [`Self::verify`] を呼ぶ。既定はハッシュ一覧方式で、既定値の一覧は空のため
 /// 全件拒否（fail-closed）。入力は常に [`VerifiedPluginFile`] の保持 fd の内容であり、将来の署名検証も
@@ -998,12 +976,12 @@ mod imp {
     }
 }
 
-/// macOS の実装（#1865・PLUG-11・MAC-1）。`#[path]` は本ファイル基準（`src/`）で解決される。
+/// macOS の実装（PLUG-11・MAC-1）。`#[path]` は本ファイル基準（`src/`）で解決される。
 #[cfg(target_os = "macos")]
 #[path = "plugin_trust/macos.rs"]
 mod imp;
 
-/// Windows 等の実装。ホストでは検証せず常に拒否する（fail-closed。#1415・#1539 の決定）。
+/// Windows 等の実装。ホストでは検証せず常に拒否する（fail-closed）。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
     use super::*;
@@ -1014,7 +992,7 @@ mod imp {
         _private: (),
     }
 
-    /// Windows はホストでは検証しないため常に拒否する（fail-closed。PLUG-11・#1415・#1539）。
+    /// Windows はホストでは検証しないため常に拒否する（fail-closed。PLUG-11）。
     pub fn verify_plugin_dir(dir: &Path) -> Result<VerifiedPluginDir, PluginTrustError> {
         Err(PluginTrustError::new(
             PluginTrustErrorKind::Unsupported,

@@ -1,9 +1,9 @@
-//! plugin 信頼検証の拒否を error-format 準拠の構造化エラーと監査レコードにする（PLUG-11・ERR-1・SEC-4・TASK-122.5・#283）。
+//! plugin 信頼検証の拒否を error-format 準拠の構造化エラーと監査レコードにする（PLUG-11・ERR-1・SEC-4・TASK-122.5）。
 //!
 //! # 役割と呼び出し元
 //!
 //! 親モジュール `plugin_trust` が返す [`PluginTrustError`] に、拒否理由ごとに一意な安定トークン
-//! （[`PluginTrustError::reason`]）・静的英語 message・ERR-1 の `code` を与える。将来のレジストリ配線 /
+//! （[`PluginTrustError::reason`]）・静的英語 message・ERR-1 の `code` を与える。レジストリ配線 /
 //! CLI が、拒否を stderr の 1 行 JSON（[`PluginTrustError::write_json_line`]）と監査ログ
 //! （[`record_plugin_trust_rejection`]）へ出すために使う。
 //!
@@ -14,22 +14,22 @@
 //! - `message` は kind ごとの静的英語で、パス等の入力値を含めない。パスは別フィールド `path` に分離する
 //! - 監査は拒否 1 回につき 1 レコード。記録の成否で拒否を覆さない（fail-closed。[`AuditedRejection`]）
 //!
-//! # 本番経路への配線（SEC-4・#2013）
+//! # 本番経路への配線（SEC-4）
 //!
 //! [`verify_candidate_audited`] は検証方式の切替点（[`PluginVerificationMethod::verify`]）を通し、CLI の plugin
 //! バックエンド（`fandhe-container-cli` の `plugin_backend`。macOS・Windows の本番経路）が本番の `AuditSink`
 //! （`FileAuditSink::open_in_state_root`）を渡して呼ぶ。記録先を作れないときは `SinkFailed` として扱い、拒否は覆らない。
-//! core の入口 `plugin_backend::open_backend_runtime`（#4684。設計は docs/design/plugin-backend-wiring.md、
-//! 2026-11-13 に #2232 で承認）も同じく呼ぶ（どちらも `ScopedAllowlists::verify_audited` 経由）。
+//! core の入口 `plugin_backend::open_backend_runtime`（設計は docs/design/plugin-backend-wiring.md）も同じく呼ぶ
+//! （どちらも `ScopedAllowlists::verify_audited` 経由）。
 //!
 //! # 未実装（REPAIR-3）
 //!
-//! - 非 Linux の記録先（SEC-4・PLUG-11・#2430）: macOS は信頼性検証が動き（`plugin_trust/macos.rs`・#1865）、
-//!   `FileStateStore::open` も通る（#2247）。`FileAuditSink` の主経路の macOS 版（`run_isolated`・`open_checked`。#2429）
-//!   も実装済みで、主経路が成功すれば拒否は記録される。未実装なのは代替経路（#2430）で、主経路が失敗すると
+//! - 非 Linux の記録先（SEC-4・PLUG-11）: macOS は信頼性検証が動き（`plugin_trust/macos.rs`）、`FileStateStore::open` も
+//!   通る（#2247）。`FileAuditSink` の主経路の macOS 版（`run_isolated`・`open_checked`）も実装済みで、
+//!   主経路が成功すれば拒否は記録される。未実装なのは代替経路（#2430）で、主経路が失敗すると
 //!   記録は `SinkFailed` のまま（拒否は覆らない）。失敗する例は、呼び出し元が複数スレッド、SIGCHLD が `SIG_DFL`
 //!   でない、ACL を判定できない FS（`docs/design/audit-non-linux.md` 8 章）。Windows は検証が常に `Unsupported` を
-//!   返し、`FileStateStore::open` が設計上の恒久拒否（`FailedPrecondition`。#2428 の案 C・#4332）で記録先を作れない
+//!   返し、`FileStateStore::open` が設計上の恒久拒否（`FailedPrecondition`）で記録先を作れない
 //!
 //! # `container_id` を付けない理由（R4）
 //!
@@ -209,8 +209,8 @@ pub fn record_plugin_trust_rejection(
         path: AuditPath::new(error.path()),
         reason: AuditReason::new(error.reason()),
     };
-    // plugin の信頼検証はコンテナを特定する前に走り特定のコンテナに属さないため container_id は載せない（#1618・#2013。
-    // モジュール doc「`container_id` を付けない理由」）。
+    // plugin の信頼検証はコンテナを特定する前に走り特定のコンテナに属さないため container_id は載せない
+    // （モジュール doc「`container_id` を付けない理由」）。
     let delivery = deliver(event, None, sink);
     AuditedRejection { error, delivery }
 }
@@ -307,7 +307,7 @@ mod tests {
         );
     }
 
-    /// macOS の拡張 ACL 拒否（#1865・PLUG-11・#1539）の reason / message / code を具体値で固定する。
+    /// macOS の拡張 ACL 拒否（PLUG-11）の reason / message / code を具体値で固定する。
     #[test]
     fn plug11_1865_extended_acl_reason_message_code() {
         let e = err(PluginTrustErrorKind::ExtendedAcl, "/x");
@@ -361,7 +361,7 @@ mod tests {
         assert!(s.len() < 4096 + 512);
     }
 
-    /// 制御文字だらけのパスでも直列化後の `path` 値が 4096 バイト以下（Codex P2）。
+    /// 制御文字だらけのパスでも直列化後の `path` 値が 4096 バイト以下であること。
     #[test]
     fn plug11_task122_5_json_path_bound_holds_after_escaping() {
         let hostile = format!("/{}", "\u{1}".repeat(4000));

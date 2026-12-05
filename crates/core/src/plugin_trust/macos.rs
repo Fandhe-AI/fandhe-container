@@ -1,11 +1,11 @@
-//! `plugin_trust` の macOS 実装（PLUG-11・TASK-122 追補・#1865・MAC-1。#1539 のオーナー判断）。
+//! `plugin_trust` の macOS 実装（PLUG-11・TASK-122 追補・MAC-1）。
 //!
 //! # 役割と呼び出し元
 //!
 //! 親モジュール `plugin_trust` の `verify_plugin_dir`・`VerifiedPluginDir::verify_file` の macOS 版。
 //! 呼び出し元は `verify_candidate`（CLI の plugin 候補検証。`plugin_discovery` の列挙結果が入口）で、
 //! 判定基準（所有者が root か実効 UID・`mode & 0o022 == 0`・sticky も例外にしない・symlink は実体で判定）は
-//! Linux の実装と同一。syscall は `crate::sys::plugin_fs`（#1864）のラッパーだけを使い、
+//! Linux の実装と同一。syscall は `crate::sys::plugin_fs` のラッパーだけを使い、
 //! 本ファイルは `unsafe` を持たない。
 //!
 //! # Linux との差分
@@ -13,7 +13,7 @@
 //! - macOS には `O_PATH` が無い。ディレクトリは `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` で開くため、
 //!   読み取り権限の無い祖先は `Io` で拒否される（Linux は検索権限だけで通る）
 //! - `fstatat`（`plugin_fs::lstat_at`・`stat_follow_at`）で開く前に種別を確かめ、通常ファイル・symlink 以外
-//!   （デバイス・FIFO・ソケット・ディレクトリ）は open せずに拒否する（#3096・SEC-1）。通常ファイルは
+//!   （デバイス・FIFO・ソケット・ディレクトリ）は open せずに拒否する（SEC-1）。通常ファイルは
 //!   `O_NONBLOCK|O_NOCTTY` で 1 回だけ開き、その fd をそのまま保持 fd にする（開き直さない）。open 後の fd の
 //!   種別と dev/ino を probe と照合し、probe と open の間の差し替えは `Io` で拒否する
 //! - 実体の正規パスは `/proc` ではなく保持 fd への `F_GETPATH` で得る
@@ -52,7 +52,7 @@ pub struct VerifiedPluginDir {
 }
 
 /// 非追従 open の errno 写像。ファイルの open では `ELOOP` が O_NOFOLLOW の対象が symlink のとき。
-/// ディレクトリの open（`O_DIRECTORY` 付き）では XNU が symlink に `ENOTDIR` を返す（#3126）ため、
+/// ディレクトリの open（`O_DIRECTORY` 付き）では XNU が symlink に `ENOTDIR` を返すため、
 /// どちらも祖先・探索先の symlink 等として `NotDirectory` に写す（fail-closed）。
 pub(super) fn map_sys(e: SysError, dir_open: bool) -> PluginTrustErrorKind {
     match e {
@@ -79,8 +79,8 @@ pub(super) fn map_sys(e: SysError, dir_open: bool) -> PluginTrustErrorKind {
 }
 
 /// probe（`fstatat`）で通常ファイルと確かめた後の非追従 open の errno 写像。`ELOOP`（probe 後の symlink への
-/// 差し替え）を含め、種別の食い違いはすべて `Io` で拒否する（fail-closed。#3096）。probe 後に消えた `ENOENT` は
-/// Linux の open 後と同じく `NotFound`（#4668）。
+/// 差し替え）を含め、種別の食い違いはすべて `Io` で拒否する（fail-closed）。probe 後に消えた `ENOENT` は
+/// Linux の open 後と同じく `NotFound`。
 pub(super) fn map_sys_open_after_probe(e: SysError) -> PluginTrustErrorKind {
     match e {
         SysError::Unsupported => PluginTrustErrorKind::Unsupported,
@@ -224,7 +224,7 @@ impl VerifiedPluginDir {
         }
         let c = CString::new(file_name.as_bytes())
             .map_err(|_| err(PluginTrustErrorKind::InvalidPath))?;
-        // open の前に種別を確かめる（デバイス・FIFO・ソケットを開かない。#3096）。symlink は実体の検証へ進む。
+        // open の前に種別を確かめる（デバイス・FIFO・ソケットを開かない）。symlink は実体の検証へ進む。
         let pre = plugin_fs::lstat_at(self.fd.as_fd(), &c).map_err(|e| err(map_sys(e, false)))?;
         match pre.kind() {
             EntryKind::Regular => {}
@@ -263,7 +263,7 @@ impl VerifiedPluginDir {
         path: PathBuf,
     ) -> Result<VerifiedPluginFile, PluginTrustError> {
         let err = |k| PluginTrustError::new(k, TrustTarget::File, &path);
-        // (0) 追従 open の前に、辿った先の種別を確かめる（symlink 経由のデバイス・FIFO・ソケットを開かない。#3096）。
+        // (0) 追従 open の前に、辿った先の種別を確かめる（symlink 経由のデバイス・FIFO・ソケットを開かない）。
         let pre =
             plugin_fs::stat_follow_at(self.fd.as_fd(), name).map_err(|e| err(map_sys_follow(e)))?;
         if pre.kind() != EntryKind::Regular {

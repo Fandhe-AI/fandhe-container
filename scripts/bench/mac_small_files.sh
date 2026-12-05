@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MAC-3 の小ファイル多数ワークロードの計測（TASK-70 準備・#1880。計測定義は docs/design/mac-small-files-bench.md）。
+# MAC-3 の小ファイル多数ワークロードの計測（TASK-70 準備。計測定義は docs/design/mac-small-files-bench.md）。
 #
 # 役割: macOS で「小ファイルを多数扱うワークロード」を Docker Desktop（VirtioFS）側で計測し、自前側と同じ定義で
 # 比べられる JSON にする。MAC-3 の期待は、Docker Desktop を基準に壁時計時間の 15% 以上の短縮、または
@@ -16,10 +16,10 @@
 #   オーナー確認待ち。docs/design/mac-small-files-bench.md「オーナー確認待ち」）。
 #
 # 自前側（--mode own）は CLI の契約（create / start / state / logs / inspect / delete。CLI-1 の 3 OS 同一構文）で
-# 計測する（#3106）。bind は #1906 項目 2 の共有ルート構成（--shared-root 配下の --host-dir と --bundle）に従い、
-# 起動の口は #2232 の cli 1 本。ただし macOS の実経路（cli の置き換え #4705・共有ルートの構成 #2280・保持役の中継
-# #2281 ほか）は未実装のため、それが入るまで実機では最初の create / start が構造化エラーを返し、終了コード 1
-# （measurement-failed）で止まる（REPAIR-3: 実装済みを装わない）。差し替え点は「バックエンド差し替え点」の関数群。
+# 計測する。bind は共有ルート構成（--shared-root 配下の --host-dir と --bundle）に従う。ただし macOS の実経路
+# （cli の置き換え #4705・共有ルートの構成 #2280・保持役の中継 #2281 ほか）は未実装のため、それが入るまで実機では最初の
+# create / start が構造化エラーを返し、終了コード 1（measurement-failed）で止まる（REPAIR-3: 実装済みを装わない）。
+# 差し替え点は「バックエンド差し替え点」の関数群。
 #
 # 使い方:
 #   mac_small_files.sh --mode docker --runtime <abs docker CLI> --host-dir <abs dir> [--image REF] [--count N]
@@ -29,8 +29,12 @@
 #     [--label NAME] [--trial-timeout-secs N] [--timeout-secs N] [--output <abs new file>]
 #   mac_small_files.sh --mode report --own-result <file> --baseline-result <file> [--output <abs new file>]
 #   --count 2000〜50000（既定 2000）・--trials 5〜20（既定 5）・--batch 1〜4096（既定 20。count を割り切れること）。
-#   docker モードは bash 3.2 以上・perl（Time::HiRes）・jq で動く（macOS 標準の /bin/bash と /usr/bin/perl。#3104）。--host-dir は symlink を含まない実体の絶対パス（bind mount 元）。
-#   own モードは同じ依存に加え、--runtime に自前 CLI（create / start / state / logs / inspect / kill / delete）を取る。--shared-root は VM に構成済みの共有ルートの申告で、--host-dir と --bundle はその配下（互いに祖先・子孫でない）。--bundle は rootfs/ を含み config.json を含まない実体ディレクトリ（試行ごとに config.json を書き、終了時に消す）。--image-id は bundle の rootfs の元のイメージ ID の申告（検証しない。image_id_source=declared）。
+#   docker モードは bash 3.2 以上・perl（Time::HiRes）・jq で動く（macOS 標準の /bin/bash と /usr/bin/perl）。
+#   --host-dir は symlink を含まない実体の絶対パス（bind mount 元）。
+#   own モードは同じ依存に加え、--runtime に自前 CLI（create / start / state / logs / inspect / kill / delete）を取る。
+#   --shared-root は VM に構成済みの共有ルートの申告で、--host-dir と --bundle はその配下（互いに祖先・子孫でない）。
+#   --bundle は rootfs/ を含み config.json を含まない実体ディレクトリ（試行ごとに config.json を書き、終了時に消す）。
+#   --image-id は bundle の rootfs の元のイメージ ID の申告（検証しない。image_id_source=declared）。
 #
 # 出力 JSON: schema "fandhe-container.mac-small-files/v1"（report は ".../mac-small-files-report/v1"）。
 #   絶対パス・ホスト名・ユーザー名は含めない。
@@ -41,7 +45,7 @@
 #   2: 入力エラー（副作用の前に検出）
 #   3: 前提ツール欠如（jq・mktemp・perl〔Time::HiRes〕・timeout 相当）
 #   4: 後始末失敗（ラベル付きのコンテナが残る）
-#   （5 は使わない。own は #3106 で実装した）
+#   （5 は使わない）
 
 set -euo pipefail
 umask 077
@@ -127,10 +131,10 @@ for tool in jq mktemp perl; do
   }
 done
 
-# 各試行の壁時計を測る 1 プロセスのラッパー（#3104・MAC-3・REPAIR-5）。bash 5 の EPOCHREALTIME に頼らず、
+# 各試行の壁時計を測る 1 プロセスのラッパー（MAC-3・REPAIR-5）。bash 5 の EPOCHREALTIME に頼らず、
 # macOS 標準の bash 3.2 でも高分解能（gettimeofday のマイクロ秒）で測るため、perl の Time::HiRes を使う。
 # perl の起動は t0 の前、終了処理は t1 の後に起きるため、起動・終了の遅れは区間に入らない。
-# 区間は docker CLI の fork から終了までで、時刻の意味は従来の EPOCHREALTIME と同じ壁時計。
+# 区間は docker CLI の fork から終了までで、時刻の意味は EPOCHREALTIME と同じ壁時計。
 # 使い方: perl -e "$TIMED_EXEC_PL" <時刻ファイル> <コマンド> [引数...]。時刻ファイルへ "<t0_us> <t1_us>" を書く。
 # 子はシェルを介さず exec する。終了状態は子のものを返す（シグナル終了は 128+n。内部の誤りは 125、exec 失敗は 127）。
 # 標準出力・標準エラーには何も書かない（docker の出力を汚さない）。固定の文字列で、利用者の入力は埋め込まない。
@@ -311,9 +315,9 @@ docker_cleanup() {
 }
 
 # ---------------------------------------------------------------------------
-# own 側のバックエンド（#3106・MAC-3）。自前 CLI の契約（CLI-1 の 3 OS 同一構文）で 1 試行を
+# own 側のバックエンド（MAC-3）。自前 CLI の契約（CLI-1 の 3 OS 同一構文）で 1 試行を
 # create → start → state（stopped まで）→ logs → inspect → delete の順に動かす。CLI に `run` は無い。
-# --root は付けない: macOS の状態はゲスト側にあり（#1906 項目 3）、専用ルートが効く前提を置かない。
+# --root は付けない: macOS の状態はゲスト側にあり、専用ルートが効く前提を置かない。
 # 他のコンテナに触れないことは、乱数 tag の ID（fms-<tag>-<n>）と ID ごとの後始末で担保する。
 # 区間: wall = (create の t0 から stopped を返した state の t1) + (delete の t0 から t1)。logs・inspect は含めない
 # （docker では出力の転送が実行と並行するため）。state のポーリング間隔ぶんは own に不利な向きの偏り。
@@ -624,7 +628,7 @@ run_report() {
   jq -n --slurpfile o "$own_result" --slurpfile b "$baseline_result" --arg schema "$REPORT_SCHEMA" '
     ($o[0]) as $own | ($b[0]) as $base
     | (($own.workload == $base.workload) and ($own.image == $base.image) and ($own.image_id == $base.image_id) and ($own.mount_kind == $base.mount_kind)) as $same_wl
-    # 暫定の対応表（オーナー確認待ち。#3106）: 壁時計の own "cli-create-start-wait-delete-total" と docker "docker-run-rm-total" の 1 組だけを同等扱いにする。
+    # 暫定の対応表（オーナー確認待ち）: 壁時計の own "cli-create-start-wait-delete-total" と docker "docker-run-rm-total" の 1 組だけを同等扱いにする。
     | def pair_ok($k): $k == "wall_clock_median_ms" and ($own.metrics[$k].method == "cli-create-start-wait-delete-total") and ($base.metrics[$k].method == "docker-run-rm-total");
     def rate($k): if $same_wl and (($own.metrics[$k].method == $base.metrics[$k].method) or pair_ok($k)) and ($own.metrics[$k].unit == $base.metrics[$k].unit)
         and ($base.metrics[$k].value > 0)
@@ -690,7 +694,7 @@ validate_real_dir() { # <オプション名> <値>
   norm_path="$v"
 }
 
-# own の入力検査（副作用の前。#1906 項目 2 の共有ルート構成）: --shared-root 配下に --host-dir と --bundle があり、
+# own の入力検査（副作用の前）: --shared-root 配下に --host-dir と --bundle があり、
 # 互いに祖先・子孫でない。共有ルートの実際の構成は VM 側（#2280）で、本スクリプトは申告されたパスの包含だけを確かめる。
 validate_own_inputs() {
   [ -n "$shared_root" ] || usage_error "--shared-root is required for --mode own"
@@ -759,7 +763,7 @@ run_measure() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
-  # 時刻源の確認（#3104）。Debian 系では Time::HiRes が perl-base に無いことがあるため、実際に読み込めるかを試す。
+  # 時刻源の確認。Debian 系では Time::HiRes が perl-base に無いことがあるため、実際に読み込めるかを試す。
   # docker を呼ぶ前に止まる（cleanup_needed は 0 のまま）。新しい外部実行にも期限をつける（REPAIR-5）。
   perl_bin="$(command -v perl)"
   case "$perl_bin" in /*) ;; *) perl_bin="" ;; esac

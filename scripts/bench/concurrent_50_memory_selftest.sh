@@ -2,7 +2,7 @@
 # scripts/bench/concurrent_50_memory.sh の自己テスト（TASK-50.1・TASK-50.2・CORE-9・SUP-1・REPAIR-12）。
 #
 # 役割: bash 製のスタブ（CLI の create・systemd-run・supervisor の `start --root <R> <id>`。supervisor スタブは子として
-# sleep を起動し `FCSUP1 OK <pid>` を出して待つ。実バイナリの契約は #1717・#1819）で計測スクリプトを実行し、終了コード・出力・後始末を具体値で照合する。実ランタイム・root・
+# sleep を起動し `FCSUP1 OK <pid>` を出して待つ。実バイナリの契約に合わせる）で計測スクリプトを実行し、終了コード・出力・後始末を具体値で照合する。実ランタイム・root・
 # 実コンテナは使わない。docker モード・report モード（TASK-50.2）はスタブ docker CLI（bash）と疑似 /proc で
 # 照合する（実 Docker・root は使わない。デーモンの列挙は疑似 /proc の comm 走査なので、ホストの dockerd の有無に
 # 左右されない）。メモリ値の照合は、スタブが mktemp -d 配下の疑似 /proc（--proc-root）へ
@@ -39,7 +39,7 @@
 #   STUB_LAUNCHER_PSS: launcher 自身の Pss（既定 100）
 #   STUB_NO_SMAPS=1: smaps_rollup を書かない（読めない値の模擬）
 #   FAKE_PROC: 疑似 /proc のルート（設定時のみ疑似エントリを書く）
-#   案 A（#2099・SUP-14）の降格まわり（スタブの setpriv が `--` 以降を exec する。root は使わず、実効 uid は
+#   案 A（SUP-14）の降格まわり（スタブの setpriv が `--` 以降を exec する。root は使わず、実効 uid は
 #   FANDHE_CONCURRENT_MEMORY_SELFTEST_EUID=0 で注入し、--run-as には実行中の利用者を渡す）:
 #   STUB_FAKE_ID=1: スタブ setpriv が降格後の `id -u/-g/-G` に 99999 を返す（降格の不一致の模擬）
 #   STUB_STATUS_UID: 疑似 /proc の supervisor の status に書く Uid（既定は実行中の uid。起動後の不一致の模擬）
@@ -397,7 +397,7 @@ expect_eq "ok-behavior" "CORE-9,SUP-1" "$(jq -r '.behavior | join(",")' "$out")"
 expect_eq "ok-no-path-leak" 0 "$(grep -c -F "$work" "$out" || true)"
 expect_eq "ok-no-residual" 0 "$(alive_stub_count)"
 
-# --- 1b. 終わったプロセスの /proc を読んでも、スクリプトごと終わらず「読めない」として呼び出し側へ返る（#5069。bash 5.2） ---
+# --- 1b. 終わったプロセスの /proc を読んでも、スクリプトごと終わらず「読めない」として呼び出し側へ返る（bash 5.2） ---
 read_proc_src="$(sed -n '/^read_proc() {/,/^}/p' "$target")"
 gone="$("$bash_bin" -c "set -euo pipefail
 ${read_proc_src}
@@ -405,7 +405,7 @@ probe() { read_proc \"\$1\" || return 1; }
 if probe \"\$1\"; then echo readable; else echo unreadable; fi" _ "$work/no-such-pid/status" 2>&1 || true)"
 expect_eq "read-proc-gone" unreadable "$gone"
 
-# --- 1c. children の無いカーネルで、status を読む途中に State が縮んでも子を見落とさない（#5078） ---
+# --- 1c. children の無いカーネルで、status を読む途中に State が縮んでも子を見落とさない ---
 # 行読みする実装では、Pid 行を読んだ所で中身が縮み、次の行が Pid: から始まって子が抜ける。同じ inode を書き換えて再現する。
 shift_proc="$work/shift-proc"
 mkdir -p "$shift_proc/100/task/100" "$shift_proc/101"
@@ -449,12 +449,12 @@ expect_eq "even-trials-median" 13000.0 "$(jq -r '.metrics.concurrent_5_pss_media
 unset STUB_PSS_BY_TRIAL
 
 # --- 3a. トークンを継承しない子孫でも、生存中に記録した pid・起動時刻の同一性で追跡できれば計測できる
-#          （supervisor は dumpable=0 で environ を読めず、コンテナ側は環境変数を継承しない。#1820） ---
+#          （supervisor は dumpable=0 で environ を読めず、コンテナ側は環境変数を継承しない） ---
 STUB_NO_ENVIRON=1 run_fake --count 2 --trials 1
 expect_eq "tracked-without-token-exit0" 0 "$rc"
 expect_eq "tracked-without-token-no-residual" 0 "$(alive_stub_count)"
 
-# --- 3b. 帰属を証明できない子孫（実プロセスがなく起動時刻を記録できず、トークンも無い）は失敗にする（P1・後始末で回収できない） ---
+# --- 3b. 帰属を証明できない子孫（実プロセスがなく起動時刻を記録できず、トークンも無い）は失敗にする（後始末で回収できない） ---
 STUB_NO_ENVIRON=1 STUB_GHOST=1 run_fake --count 2 --trials 1
 expect_eq "untracked-exit1" 1 "$rc"
 expect_has "untracked-stderr" "$errf" "untracked-process"
@@ -505,7 +505,7 @@ expect_has "startup-incomplete-id" "$errf" "id=fc-bench50-1-3"
 expect_has "startup-incomplete-log-tail" "$errf" "stub: boom"
 expect_eq "startup-incomplete-no-residual" 0 "$(alive_stub_count)"
 
-# --- 6b. --failure-log: 失敗した回だけ、全コンテナのログを 1 つの新規ファイルへ写す（#5063） ---
+# --- 6b. --failure-log: 失敗した回だけ、全コンテナのログを 1 つの新規ファイルへ写す ---
 STUB_NO_ENVIRON=1 STUB_GHOST=1 run_fake --count 2 --trials 1 --failure-log "$work/failed.log"
 expect_eq "failure-log-exit1" 1 "$rc"
 expect_eq "failure-log-has-every-container" 2 "$(grep -c '^FCSUP1 OK ' "$work/failed.log")"
@@ -608,7 +608,7 @@ while read -r p st; do
 done <"$STUB_PIDFILE" || true
 
 # --- 12d2b. 一時的な中間プロセスだけを記録して launcher が死に、init は報告も記録もされない → 追跡不能（exit 4）・状態保持。
-#           中間プロセスの記録をコンテナ全体の追跡の証明にしない（codex 指摘 PRRT_kwDOUq78ts6tKUN0・SUP-5） ---
+#           中間プロセスの記録をコンテナ全体の追跡の証明にしない（SUP-5） ---
 : >"$STUB_PIDFILE"
 STUB_MODE=midonly run_target --count 2 --trials 1 --settle 1 --timeout 5
 expect_eq "midonly-exit4" 4 "$rc"
@@ -777,7 +777,7 @@ reclaim_kept "resignal"
 expect_eq "resignal-no-residual" 0 "$(alive_stub_count)"
 expect_eq "resignal-no-orphan-child" 0 "$(orphan_sleep_count)"
 
-# --- 12k2. init を報告・記録した後の中断は従来どおり 143（init を記録して回収できた経路。状態は削除される） ---
+# --- 12k2. init を報告・記録した後の中断は 143（init を記録して回収できた経路。状態は削除される） ---
 : >"$STUB_PIDFILE"
 : >"$out"; : >"$errf"
 FANDHE_CONCURRENT_MEMORY_SELFTEST=1 "$bash_bin" "$target" --bin-dir "$work/bin" --systemd-run "$work/systemd-run" --bundle "$work/bundle" --target own "${ra[@]}" \
@@ -805,7 +805,7 @@ expect_eq "signal-in-spawn-no-residual" 0 "$(alive_stub_count)"
 expect_eq "signal-in-spawn-no-orphan-child" 0 "$(orphan_sleep_count)"
 
 # --- 12m. create の失敗は計測失敗（exit 1。結果は公開せず、supervisor は 1 つも起動しない）。bundle の複製の失敗は exit 2
-#          （#1820） ---
+#           ---
 STUB_CREATE_FAIL="fc-bench50-1-1" run_fake --count 2 --trials 1 --timeout 5
 expect_eq "create-fail-exit1" 1 "$rc"
 expect_has "create-fail-stderr" "$errf" "reason=create-failed exit=5"
@@ -821,7 +821,7 @@ expect_has "bundle-copy-fail-stderr" "$errf" "cannot copy the bundle template"
 expect_eq "bundle-copy-fail-no-residual" 0 "$(alive_stub_count)"
 
 # --- 12n. config.json の root.path が複製内の相対パスでなければ、複製・create・起動の前に exit 2 で拒否する。
-#          cp -a は root.path を書き換えず、絶対パスだと全コンテナが同じ rootfs を共有する（codex 指摘 PRRT_kwDOUq78ts6tKUN5） ---
+#          cp -a は root.path を書き換えず、絶対パスだと全コンテナが同じ rootfs を共有する ---
 mk_rp_bundle() { # <名前> <config.json の内容>
   mkdir -p "$work/$1/rootfs"
   printf '%s\n' "$2" >"$work/$1/config.json"
@@ -839,7 +839,7 @@ for b in bundle-abs bundle-dotdot bundle-nonstring bundle-symlink; do
 done
 
 # ==========================================================================================
-# 案 A: 計測だけを root で行い、create・systemd-run・supervisor の起動は --run-as の利用者へ降格する（#2099・SUP-2・CORE-9・SUP-14）。
+# 案 A: 計測だけを root で行い、create・systemd-run・supervisor の起動は --run-as の利用者へ降格する（SUP-2・CORE-9・SUP-14）。
 # 実 root は使わない。実効 uid は FANDHE_CONCURRENT_MEMORY_SELFTEST_EUID で注入し、降格はスタブ setpriv（pid を変えずに exec）で模す。
 # ==========================================================================================
 
@@ -1005,7 +1005,7 @@ expect_has "root-owned-leftover-stderr" "$errf" "cleanup-failed: root-owned file
 kept_user="$(sed -n 's/.*user state kept at \(\/tmp\/fandhe-concurrent-user\.[A-Za-z0-9]*\).*/\1/p' "$errf" | head -n 1)"
 if [ -n "$kept_user" ] && [ -d "$kept_user" ]; then pass "root-owned-leftover-kept"; rm -rf -- "$kept_user"; else fail "root-owned-leftover-kept"; fi
 
-# --- 12zb. 利用者の作業ディレクトリを回収できなければ、成功形式の結果を公開せず exit 4（SUP-2・CORE-9。#2127 の指摘） ---
+# --- 12zb. 利用者の作業ディレクトリを回収できなければ、成功形式の結果を公開せず exit 4（SUP-2・CORE-9） ---
 # JSON を --output へ出す経路と、標準出力へ出す経路の両方で、公開が起きていないことを具体値で確かめる。
 rm -f -- "$work/published.json"
 NO_RM_USER_KEPT=1 FANDHE_CONCURRENT_MEMORY_SELFTEST_ROOT_UID="$(id -u)" run_target --count 2 --trials 1 --format json --output "$work/published.json"
@@ -1019,14 +1019,14 @@ expect_eq "no-publish-on-cleanup-failure-stdout-exit4" 4 "$rc"
 expect_eq "no-publish-on-cleanup-failure-stdout-bytes" 0 "$(wc -c <"$out" | tr -d ' ')"
 kept_user="$(sed -n 's/.*user state kept at \(\/tmp\/fandhe-concurrent-user\.[A-Za-z0-9]*\).*/\1/p' "$errf" | head -n 1)"
 [ -z "$kept_user" ] || rm -rf -- "$kept_user"
-# 回収できた場合は従来どおり公開される（exit 0・JSON が具体値で出る）。
+# 回収できた場合は公開される（exit 0・JSON が具体値で出る）。
 rm -f -- "$work/published.json"
 run_target --count 2 --trials 1 --format json --output "$work/published.json"
 expect_eq "publish-after-cleanup-exit0" 0 "$rc"
 expect_eq "publish-after-cleanup-benchmark" '"concurrent_memory"' "$(jq -c '.benchmark' "$work/published.json" 2>/dev/null)"
 rm -f -- "$work/published.json"
 
-# --- 12zc. root で実行する setpriv・env は根から全要素を検証する（SUP-14・SUP-2。privilege-separation.md 7 章。#2127 の指摘） ---
+# --- 12zc. root で実行する setpriv・env は根から全要素を検証する（SUP-14・SUP-2。privilege-separation.md 7 章） ---
 # 本物の root は使わない。所有者 uid は FANDHE_CONCURRENT_MEMORY_SELFTEST_EXE_OWNER_UID、検証の起点は ..._EXE_WALK_BASE で差し替え、
 # root_exe_is_safe を本体のスクリプトから取り出して直接呼ぶ（起点より上の /tmp 等は検査しない）。
 walk="$work/walk"
@@ -1068,7 +1068,7 @@ walk_check "exe-walk-directory-final-rejected" 1 "$walk/ok/bin"
 walk_check "exe-walk-missing-rejected" 1 "$walk/ok/bin/nothing"
 walk_check "exe-walk-dotdot-escape-rejected" 1 "$walk/../walk/ok/bin/tool"
 walk_check "exe-walk-wrong-owner-rejected" 1 "$walk/ok/bin/tool" "$(($(id -u) + 1))"
-# 英語以外のロケールでも / と安全な経路が拒否されない（種別を翻訳される %F でなく生のモードで判定する。#2127 の指摘）。
+# 英語以外のロケールでも / と安全な経路が拒否されない（種別を翻訳される %F でなく生のモードで判定する）。
 # ja ロケールの stat を模すスタブを PATH の先頭に置く（種別名を日本語に翻訳して返す。%F を使う実装だと全要素が拒否される）。
 mkdir -p "$work/jastat"
 {
@@ -1112,7 +1112,7 @@ expect_has "exe-walk-setpriv-unsafe-ancestor-stderr" "$errf" "--setpriv must be 
 expect_eq "exe-walk-setpriv-unsafe-ancestor-no-residual" 0 "$(alive_stub_count)"
 rm -rf -- "$walk"
 
-# --- 12zd. 作業ディレクトリの検証に失敗しても、作ったディレクトリを黙って残さず場所を報告する（SUP-2・CORE-9。#2127 の指摘） ---
+# --- 12zd. 作業ディレクトリの検証に失敗しても、作ったディレクトリを黙って残さず場所を報告する（SUP-2・CORE-9） ---
 # 形式が合わない場合: 何を指すか信用できないので削除せず、表示できるパスを報告する（exit 2）。
 rm -rf -- "$work/oddtmp"
 STUB_MKTEMP_PRINT="$work/oddtmp" run_target --count 2 --trials 1

@@ -1350,7 +1350,7 @@ user_cleanup() {
   return 0
 }
 
-# 失敗した試行のログを --failure-log へ写す（#5063・REPAIR-4）。成功した試行のログは試行ごとに削除済み。
+# 失敗した試行のログを --failure-log へ写す（REPAIR-4）。成功した試行のログは試行ごとに削除済み。
 # root が利用者の領域へ書かないよう、読むのは root、書くのは降格した dd（既存のパスには書かない）に分ける。
 save_failure_log() {
   local logs=("$tmpdir"/*.log)
@@ -1526,7 +1526,7 @@ fi
 
 # procfs のファイルを lseek せず一度に読み、PROC_TEXT へ入れる。read の行読みは lseek で戻るたびに中身が
 # 作り直され、前の行（State・FDSize・Rss など）の桁が変わると行がずれて読めるため。$(<file) は使わない。
-# bash 5.2 では、プロセスが終わって開けないときに set -e でスクリプトごと無言で終わるため（#5069）。
+# bash 5.2 では、プロセスが終わって開けないときに set -e でスクリプトごと無言で終わるため。
 read_proc() { # <file>
   PROC_TEXT=""
   { PROC_TEXT="$(cat -- "$1")"; } 2>/dev/null

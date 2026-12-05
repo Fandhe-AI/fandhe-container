@@ -1,20 +1,18 @@
 #!/usr/bin/env bash
-# ベンチ結果の絞り込み・照合・マージスクリプト（TASK-189 追補・#1899・REPAIR-8）。
+# ベンチ結果の絞り込み・照合・マージスクリプト（TASK-189・REPAIR-8）。
 #
 # 役割: make bench-check が各ベンチから集めた結果ファイル（<ベンチ名>.json）を 1 個の results.json へまとめ、
 # 比較スクリプト（scripts/check-bench-regression.sh）へ渡せる形にする。「baseline.json へ実測基準値が入るまでは
 # 比較しない」段階登録ベンチ（scripts/lib.sh の BENCH_STAGED_NAMES）の扱いをここに集約し、
-# bench-check.sh にベンチ名の接頭辞を直書きしない（起動 p95 等の追加が一覧への 1 語の追加で済む）。
-# 呼び出し元は scripts/targets/bench-check.sh と scripts/check-bench-regression-selftest.sh（cargo なしで
-# fixture 照合する）。
+# bench-check.sh にベンチ名の接頭辞を直書きしない。
+# 呼び出し元は scripts/targets/bench-check.sh と scripts/check-bench-regression-selftest.sh。
 #
 # 使い方:
 #   assemble_results.sh --baseline <baseline.json> --metrics <metrics.json> --staged "<ベンチ名...>" \
 #     --output <results.json> <ベンチ名>.json...
 #
 # 検査と処理:
-#   1. baseline.json の全 metric が metrics.json に存在すること（登録済み metric が metrics.json から
-#      消えたら入力エラー。すべてのベンチが対象）
+#   1. baseline.json の全 metric が metrics.json に存在すること（消えたら入力エラー。すべてのベンチが対象）
 #   2. 段階登録ベンチの結果は、baseline 登録済みの metric が「ない」か「全部」であること（部分登録・登録後に
 #      追加された metric の未登録は入力エラー。比較対象から metric が静かに外れる経路を作らない）
 #   3. 段階登録ベンチの結果は baseline 登録済みの metric だけ残す（未登録の間は比較しない）。段階登録でない

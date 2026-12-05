@@ -7,7 +7,7 @@
 # 検証したうえで、ウォームアップを除いた試行の中央値・最小・最大・p90・平均を操作ごとに集計して
 # 1 つの JSON（単位 ms）で出力する。TASK-140（担当: 人間）が PoC-15 の実測値
 # （作成 17.0ms・接続 39.5ms・削除 50.5ms。NET-4）や Docker と比べる入力として使う。
-# 実測・比較・合否判定は TASK-140 が行う。本スクリプトは合否判定を出さない。
+# 合否判定は TASK-140 が行い、本スクリプトは出さない。
 #
 # 呼び出し元: Makefile の `net-setup-timing` ターゲット（実機前提のため `make ci` には含めない）。
 # 自己テストは scripts/bench/net_setup_timing_selftest.sh（`net-setup-timing-selftest`・CI の
@@ -15,9 +15,9 @@
 #   cargo test -p fandhe-container-net --test network_paths_privileged --no-run   # 実行ファイルのパスを得る
 #   sudo make net-setup-timing EXE=<そのパス>
 #
-# 計測区間と PoC-15 との差（REPAIR-3: 実装済みを装わない。比較時に読み違えないこと）:
+# 計測区間（PoC-15 と比べるときに読み違えないこと。REPAIR-3: 実装済みを装わない）:
 #   - net_create: create_network の呼び出し全体（bridge 作成・gateway 付与・up・専用 nft テーブル作成）。
-#     PoC-15 (i) は DNS ヘルパーの起動を含むが、本計測は含まない（DNS ヘルパーは TASK-141 で未実装）。
+#     PoC-15 (i) と違い DNS ヘルパーの起動は含まない（DNS ヘルパーは TASK-141 で未実装）。
 #   - container_attach: attach_container（ポート公開なし）の呼び出し全体。netns の作成・pin、veth 作成・
 #     bridge 接続・peer の netns 移動、静的 IPAM、netns 内のアドレス・default route 設定を含み、到達確認
 #     （ping 等）は含まない。PoC-15 (ii) は「veth 作成から ping 到達まで」で netns 作成を含まない。

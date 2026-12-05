@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# DNS ヘルパーの正答率・レイテンシ・常駐 PSS 計測ラッパー兼集計スクリプト
-# （TASK-141.3・#323・NET-5・MS-8）。
+# DNS ヘルパーの正答率・レイテンシ・常駐 PSS 計測ラッパー兼集計スクリプト（TASK-141.3・NET-5・MS-8）。
 #
 # 役割: 実機前提テスト `crates/net/tests/dns_helper_privileged.rs` の `--measure` モードを `--exe` で受け取って
 # 実行し、1 クエリ 1 行の JSONL（series / trial / warmup / ok / latency_us）を検証したうえで、正答率と
 # p50 / p99 レイテンシ（単位 us）を全体・系列ごとに集計する。あわせて、専用 cgroup の `cgroup.procs` から
 # DNS ヘルパー本体の PID を取り、`/proc/<pid>/smaps_rollup` の Pss / Rss（単位 kB）を読む。
 # TASK-142（担当: 人間）が NET-5 の期待値（正答率 100%・p50 1ms 以下・p99 5ms 以下・常駐 PSS 5MB 以下）や
-# PoC-15 / PoC-17 の実測値と比べる入力として使う。実測・比較・合否判定は TASK-142 が行い、本スクリプトは
-# 合否判定を出さない。
+# PoC-15 / PoC-17 の実測値と比べる入力として使う。合否判定は TASK-142 が行い、本スクリプトは出さない。
 #
 # 呼び出し元: Makefile の `dns-helper-measure` ターゲット（実機前提のため `make ci` には含めない）。自己テストは
 # scripts/bench/dns_helper_measure_selftest.sh（`dns-helper-measure-selftest`・CI の bench-regression ジョブ）。
@@ -16,9 +14,7 @@
 #   cargo test -p fandhe-container-net --test dns_helper_privileged --no-run   # 実行ファイルのパスを得る
 #   sudo make dns-helper-measure EXE=<そのパス>
 #
-# PID 取得の方式（PoC-15 の不具合の再発防止）:
-#   PoC-15 は `sudo dns-helper & DNSPID=$!` で sudo 自身の PID を測り、PSS 1,615kB を不採用にした。PoC-17 は専用
-#   cgroup の `cgroup.procs` から実 PID を取る方式に直した（確定値 PSS 530kB）。本スクリプトも同じ方式を必須とする:
+# PID 取得の方式: sudo 自身の PID を測らないよう、専用 cgroup の `cgroup.procs` から実 PID を取る（PoC-17 の方式）。
 #   計測専用ヘルパーは READY より前に自身を本スクリプトが作った専用 cgroup へ参加させ、本スクリプトは
 #   `cgroup.procs` の PID が「ちょうど 1 個」であることを確かめ、`/proc/<pid>/exe` が検証済みの複製 exe と一致する
 #   ことを主たる証明にする（sudo・unshare・nsenter ではないことの確認）。補助として argv[1] も照合する。

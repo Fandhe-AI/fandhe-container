@@ -1,5 +1,5 @@
 //! nf_tables の `meta` expr（パケットのメタ情報をレジスタへ load）の型付きエンコード
-//! （NET-1・NET-11・REPAIR-2・#3060）。
+//! （NET-1・NET-11・REPAIR-2）。
 //!
 //! load 形式（`NFTA_META_DREG` + `NFTA_META_KEY`）だけを扱う。OS 非依存のコーデックで、
 //! ソケット・`unsafe` は持たない。expr 名 `"meta"` はコンパイル時定数に固定する
@@ -7,7 +7,7 @@
 //!
 //! # 呼び出し元
 //!
-//! postrouting の masquerade ルール（#3073）が `oifname != <bridge>` の照合のため、
+//! postrouting の masquerade ルール（`network::masquerade`）が `oifname != <bridge>` の照合のため、
 //! 本 expr（`OifName` をレジスタへ load）→ [`super::NftCmp`]（`Neq`）の順で
 //! [`super::NftRuleExprs`] へ積む。
 //!
@@ -299,7 +299,7 @@ mod tests {
     }
 }
 
-/// meta キーの `libc` 照合（NET-1・MVM-4・REPAIR-12。#3060。方式は `docs/design/ffi-libc-check.md`）。
+/// meta キーの `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 /// 宣言と同じく Linux の試験ビルド限定。`libc` に無い `NFTA_META_*` は定義の横に出典を書いた。
 #[cfg(all(test, target_os = "linux"))]
 mod libc_abi {

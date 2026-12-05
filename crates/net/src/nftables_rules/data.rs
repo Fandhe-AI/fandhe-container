@@ -1,5 +1,5 @@
 //! nf_tables の `NFTA_DATA_VALUE`（cmp・immediate が運ぶ定数データ）の型付きエンコード
-//! （TASK-138.3・NET-11・REPAIR-2・MS-8・#311）。
+//! （TASK-138.3・NET-11・REPAIR-2・MS-8）。
 //!
 //! [`super::NftCmp`]・[`super::NftImmediate`] が共有する OS 非依存のコーデック。ソケット・`unsafe` は持たない。
 //!
@@ -86,7 +86,7 @@ impl NftDataValue {
     }
 }
 
-/// data 属性のレジスタ幅の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は `docs/design/ffi-libc-check.md`）。
+/// data 属性のレジスタ幅の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 /// 宣言と同じく Linux の試験ビルド限定。`libc` に無い `NFTA_DATA_VALUE` は定義の横に出典を書いた。
 #[cfg(all(test, target_os = "linux"))]
 mod libc_abi {

@@ -5,7 +5,7 @@
 //! [`PastaBinary`] を作る。フィールドは非公開で、検証関数を通さずに作る経路は無い（REPAIR-2）。
 //!
 //! - 呼び出し元: cli（作成時に検証し、識別と版の日付を FCOPT1 へ記録。12.14）、supervisor（起動時に同じ関数で
-//!   再検証。#1940）、#1938（起動。[`PastaBinary::path`] を exec に使う）。
+//!   再検証）、`process`（起動。[`PastaBinary::path`] を exec に使う）。
 //! - 検証の基準は plugin の信頼検証（PLUG-11。`crates/core/src/plugin_trust.rs`）と同じ: `/` から全要素を fd 相対
 //!   （`O_PATH | O_NOFOLLOW`）で辿り、バイナリと全祖先の所有者を root か実効 UID に、`mode & 0o022 == 0`
 //!   （sticky でも例外にしない）に限る。判定は開いた fd への `fstat` で行い、パスを再 stat しない。net は core に

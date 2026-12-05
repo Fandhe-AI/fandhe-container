@@ -1,5 +1,5 @@
 //! nf_tables の `nat` expr（SNAT / DNAT。レジスタ指定の変換先）の型付きエンコード
-//! （TASK-138.3・NET-11・REPAIR-2・MS-8・#311）。
+//! （TASK-138.3・NET-11・REPAIR-2・MS-8）。
 //!
 //! 変換先アドレス・ポートはレジスタから読むため、直前に [`super::NftImmediate`] で値を置く。
 //! DNAT はポート公開（TASK-139）に使う。OS 非依存のコーデックで、ソケット・`unsafe` は持たない。
@@ -599,7 +599,7 @@ mod tests {
     }
 }
 
-/// nat expr の定数の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は `docs/design/ffi-libc-check.md`）。
+/// nat expr の定数の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 ///
 /// 宣言と同じく Linux の試験ビルド限定。`libc` に無い `NFTA_NAT_*`・`NAT_RANGE_*` は定義の横に出典を書いた。
 /// 非公開の `NFPROTO_*` と `NatType` / `NatFamily` の `wire_value`（`const fn`）も評価で照合する。

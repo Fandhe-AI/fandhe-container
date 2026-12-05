@@ -14,122 +14,70 @@
 //! - 権限不足（`CAP_NET_ADMIN` なし）の `-EPERM` や `-ENOMEM`・commit の失敗はバッチ先頭（BEGIN）の seq に
 //!   対して返る。BEGIN / END の非 0 errno は [`NftBatchPosition::Begin`] / [`NftBatchPosition::End`] として
 //!   記録し、バッチ全体の失敗なので本体の判定が揃っていなくても「判定済み」（[`Progress::Decided`]）にする。
-//!   ただし即座には確定せず、本体の失敗と同じく同期点まで読み、同じデータグラムの後続や別データグラムの
-//!   失敗も `failures()` に集める（失敗の全件返却。NET-11）
+//!   ただし即座には確定せず、同期点まで読んで後続や別データグラムの失敗も `failures()` に集める（NET-11）
 //! - BEGIN / END への errno 0 の ACK は許容して無視する（カーネル版数で返る場合がある）
 //! - 判定済みの条件は「本体の全 seq に判定が揃う」または「BEGIN / END が失敗した」。END は `NLM_F_ACK` を
-//!   持たず成功時は無応答のため待てないが、失敗（非 0 errno）が別データグラムで届き得る。そこで判定後に
-//!   同期点（nf_tables の `NFT_MSG_GETGEN` + `NLM_F_ACK` の別要求）を送り、その応答が届くまで読む
-//!   （`socket::drain_until_barrier`）。応答は FIFO のため、同期点への応答より前の応答はすべて `feed` 済みに
-//!   なり、[`NftBatchAckCollector::conclude`] で最終判定する。時間の経過で「終わり」と推定しない
-//! - 同期点への応答は `NFT_MSG_NEWGEN`（同じ seq）→ errno 0 の `NLMSG_ERROR` の順に届く
-//!   （`nf_tables_getgen` が NEWGEN を unicast してから 0 を返し、`netlink_rcv_skb` が ACK を積む）。
-//!   NEWGEN を受けずに届いた errno 0 の ACK は GETGEN が実行された証拠にならないので `DataLoss`、
-//!   同期点の seq を持つそれ以外の type も `DataLoss` にする（カーネル応答の境界検査）
-//! - 同期点の NEWGEN は外部入力として nfgenmsg を echo と同じ粒度で照合する（#3039・NET-3・SEC-1）。
-//!   ペイロードは 4 バイト以上、version は `NFNETLINK_V0`、family は `NFPROTO_UNSPEC` でなければ `DataLoss`
-//!   （`nf_tables_fill_gen_info` が `nfnl_msg_put(..., AF_UNSPEC, NFNETLINK_V0, ...)` で固定するため。根拠の版と
-//!   行は下の「stable・distro との差」）。`res_id`（世代番号）・flags・属性（`NFTA_GEN_ID` 等。世代番号は
-//!   未使用。REPAIR-3）は見ない。同じ seq の 2 通目の NEWGEN と同期点の ACK / エラー後の NEWGEN も `DataLoss`
-//!   （`nf_tables_getgen` は NEWGEN を 1 通だけ unicast してから ACK が積まれる）。拒否は `Unknown`（上位は
-//!   quarantine 側）
-//! - 同期点が非 0 errno で拒否された場合（権限不足のバッチでは同期点も `EPERM`）も、その応答はバッチより後に
-//!   処理された要求への応答なので読み切りの印になる。失敗を集めていれば `Aborted`、なければ適用状態を
-//!   確認できないので `Unknown` にする
+//!   持たず成功時は無応答のため待てないが、失敗が別データグラムで届き得る。そこで判定後に同期点
+//!   （`NFT_MSG_GETGEN` + `NLM_F_ACK` の別要求）を送り、その応答が届くまで読む（`socket::drain_until_barrier`）。
+//!   応答は FIFO のため、同期点への応答より前の応答はすべて `feed` 済みになり、
+//!   [`NftBatchAckCollector::conclude`] で最終判定する。時間の経過で「終わり」と推定しない
+//! - 同期点への応答は `NFT_MSG_NEWGEN`（同じ seq）→ errno 0 の `NLMSG_ERROR` の順に届く。NEWGEN を受けずに届いた
+//!   errno 0 の ACK、同期点の seq を持つそれ以外の type、同じ seq の 2 通目の NEWGEN、ACK / エラー後の NEWGEN は
+//!   `DataLoss`（カーネル応答の境界検査）
+//! - 同期点の NEWGEN は外部入力として nfgenmsg を照合する（NET-3・SEC-1）。ペイロードは 4 バイト以上、version は
+//!   `NFNETLINK_V0`、family は `NFPROTO_UNSPEC`（`nf_tables_fill_gen_info` が固定する値）でなければ `DataLoss`。
+//!   `res_id`（世代番号）・flags・属性は見ない（REPAIR-3）。拒否は `Unknown`（上位は quarantine 側）
+//! - 同期点が非 0 errno で拒否された場合（権限不足のバッチでは同期点も `EPERM`）も、バッチより後に処理された
+//!   要求への応答なので読み切りの印になる。失敗を集めていれば `Aborted`、なければ適用状態を確認できないので
+//!   `Unknown` にする
 //!
-//! # NEWRULE の echo 応答（ルールハンドルの取得。NET-3・CRI-2・SEC-1・#2839・#2905）
+//! # NEWRULE の echo 応答（ルールハンドルの取得。NET-3・CRI-2・SEC-1）
 //!
-//! `NLM_F_ECHO` 付きで積んだ NEWRULE（`NftBatchBytes::body_echo` が真の本体）には、ACK とは別に
-//! 追加したルールそのものが NEWRULE メッセージとして送り元へ返り（echo。`nlmsg_seq` は要求の seq）、
-//! ペイロードの `NFTA_RULE_HANDLE`（`__be64`）にカーネルが採番したハンドルが入る。
+//! `NLM_F_ECHO` 付きで積んだ NEWRULE（`NftBatchBytes::body_echo` が真の本体）には、ACK とは別に追加したルール
+//! そのものが NEWRULE メッセージとして送り元へ返り（`nlmsg_seq` は要求の seq）、ペイロードの
+//! `NFTA_RULE_HANDLE`（`__be64`）にカーネルが採番したハンドルが入る。
 //!
-//! ## 到着順と送信条件（一次情報。Linux v6.12 = commit `adc218676eef25575469234709c2d87185ca223a`）
-//!
-//! URL は `https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/<path>#L<行>`。
-//!
-//! - 到着順は **echo → 各 ACK → 同期点の応答**。`net/netfilter/nfnetlink.c` の `nfnetlink_rcv_batch` は
-//!   BEGIN / 本体の ACK・エラーを `err_list` に積むだけで（L430-433・L535-559。L537-540 のコメント
-//!   「Errors are delivered once the full batch has been processed」）、`ss->commit`（L574）の後、最後の
-//!   `nfnl_err_deliver`（L603）で送る。echo は `net/netfilter/nf_tables_api.c` の `nf_tables_commit`
-//!   （L10300〜。`nf_tables_rule_notify` の呼び出しは L10465 / L10475）が作り、末尾の `nft_commit_notify`
-//!   （L10173-10207・呼び出し L10623）が `nfnetlink_send`（nfnetlink.c L176-182）→ `nlmsg_notify`
-//!   （`net/netlink/af_netlink.c` L2564〜）で要求元へ unicast する。同じソケットの受信キュー（FIFO）に
-//!   入るため、成功したバッチでは echo（本体の順。複数件が 1 データグラムにまとまることがある）→ ACK の順
-//!   になる。それでも本実装は **両方の順を受理する**（判定の決め手は「同期点までに要求した echo が揃う
-//!   こと」で順序に依存しない。順序を厳格にしても安全性は増えず、別版のカーネルの差で `Unknown` になる
-//!   危険だけが増えるため）。
-//! - 送信条件: `nft_ctx_init`（nf_tables_api.c L130-148）が要求の `NLM_F_ECHO` を `ctx->report`
-//!   （L146。`include/net/netlink.h` L916-919 の `nlmsg_report`）に写し、`nf_tables_rule_notify`
-//!   （L3513-3554）は `NLM_F_ECHO` 付きなら必ず通知を作る（L3523-3525）。echo の flags は
-//!   `NLM_F_APPEND` / `NLM_F_CREATE` / `NLM_F_EXCL` だけで `NLM_F_REQUEST` は付かない（L3537-3540）。
-//!   `nf_tables_fill_rule_info`（L3454〜）の nfgenmsg は `family = ctx->family`・`res_id = nft_base_seq(net)`
-//!   （L3467-3468。**世代番号で 0 ではない**。version は `NFNETLINK_V0` 固定）で、`NFTA_RULE_TABLE` /
-//!   `NFTA_RULE_CHAIN`（NUL 込みの文字列。L3472・L3474）・`NFTA_RULE_HANDLE`（L3476）、条件つきで POSITION / EXPRESSIONS / USERDATA が続く。
-//! - echo が届かない場合: (1) 通知用 skb の確保・組み立ての失敗は `nfnetlink_set_err`（L3553）だが、
-//!   `do_one_set_err`（af_netlink.c L1561〜。飛ばす根拠は L1566-1567 の `sk == p->exclude_sk` と L1572 の
-//!   `nlk->portid == p->portid`）は要求元のソケットを飛ばすため要求元には何の知らせも無く echo
-//!   が欠ける、(2) 受信キューのあふれは `nlmsg_unicast`（`MSG_DONTWAIT`）の `netlink_overrun`
-//!   （af_netlink.c L350-360）で要求元に `ENOBUFS`（`socket` が `ResourceExhausted`・`Unknown` にする）、
-//!   (3) バッチの失敗（本体のエラー・commit の失敗）は abort で echo が出ない（`-EAGAIN` の replay では
-//!   最後の 1 回分だけ届く。nfnetlink.c L567-572 の `NFNL_BATCH_REPLAY` と L575-577 の commit の `-EAGAIN`）。(1) が黙って起きるため、「同期点までに要求した echo が
-//!   揃わなければ `Unknown`」が必須の守りになる。
-//! - BEGIN には `NLM_F_ECHO` を付けない前提: commit 後の `nf_tables_gen_notify(NEWGEN)`（L10624）は BEGIN
-//!   の `NLM_F_ECHO` を見るため、付けると BEGIN の seq に NEWGEN が届き `DataLoss` になる。
+//! - 到着順: 成功したバッチでは echo → 各 ACK → 同期点の応答の順になる（`nfnetlink_rcv_batch` が ACK を最後に
+//!   配送し、echo は commit の通知で先に受信キューへ入る）。本実装は両方の順を受理する。判定の決め手は「同期点
+//!   までに要求した echo が揃うこと」で、順序を厳格にしても安全性は増えず、別版カーネルの差で `Unknown` になる
+//!   危険だけが増えるため
+//! - 送信条件: 要求の `NLM_F_ECHO` が `ctx->report` に写り、`nf_tables_rule_notify` が必ず通知を作る。echo の
+//!   nfgenmsg は `family = ctx->family`・`res_id` = 世代番号（0 ではない）・version は `NFNETLINK_V0` 固定で、
+//!   `NFTA_RULE_TABLE` / `NFTA_RULE_CHAIN`（NUL 込みの文字列）・`NFTA_RULE_HANDLE` が続く
+//! - echo が届かない場合: (1) 通知用 skb の確保失敗は要求元のソケットを飛ばして通知されるため黙って echo が
+//!   欠ける、(2) 受信キューのあふれは要求元に `ENOBUFS`（`socket` が `ResourceExhausted`・`Unknown` にする）、
+//!   (3) バッチの失敗（本体のエラー・commit の失敗）は abort で echo が出ない（`-EAGAIN` の replay では最後の
+//!   1 回分だけ届く）。(1) が黙って起きるため、「同期点までに要求した echo が揃わなければ `Unknown`」が必須の守り
+//! - BEGIN には `NLM_F_ECHO` を付けない前提: commit 後の NEWGEN 通知は BEGIN の `NLM_F_ECHO` を見るため、付けると
+//!   BEGIN の seq に NEWGEN が届き `DataLoss` になる
 //!
 //! ## 検証の規則
 //!
-//! echo と ACK はどちらも同期点（GETGEN）への応答より前に届くため、読み切り判定は変えない。echo は外部入力
-//! として次を fail-closed（`DataLoss`・`Unknown`）にする: echo を要求していない本体への NEWRULE・同じ本体
-//! への重複・nfgenmsg より短いペイロード・BEGIN / END の seq への NEWRULE・**nfgenmsg の family、
+//! echo は外部入力として次を fail-closed（`DataLoss`・`Unknown`）にする: echo を要求していない本体への NEWRULE・
+//! 同じ本体への重複・nfgenmsg より短いペイロード・BEGIN / END の seq への NEWRULE・**nfgenmsg の family、
 //! `NFTA_RULE_TABLE`、`NFTA_RULE_CHAIN` が要求（`NftBatch::push_with` が積んだバイト列から取った期待値。
 //! `RuleEchoExpect`）とバイト単位で一致しないもの**（欠落・重複・ネスト・NUL の不正を含む。seq が合っていても
 //! 別のルールのハンドルを採ると、後の DELRULE が別のルールを消しうるため。SEC-1）・ハンドル属性の
-//! 欠落 / 重複 / 8 バイト以外 / 0（`NftRuleHandle::from_rule_attrs`）。加えて nfgenmsg の version が `NFNETLINK_V0`
-//! 以外のもの（v6.12・v5.15 とも `nf_tables_fill_rule_info` は `nfnl_msg_put(..., NFNETLINK_V0, ...)` で 0 に
-//! 固定するため、0 以外は解釈の前提が崩れた応答。#2970）も拒否する。比べるのは version・family の各 1 バイトと
-//! 2 つの名前だけで、`res_id`（世代番号）・flags・他の属性は見ない。エラーメッセージに名前や受信バイト列は
-//! 載せない。echo を要求した本体のハンドルが同期点までに揃わない場合と、失敗を集めたのに echo を受けていた
-//! （矛盾する応答）場合も `Unknown`（コミット済みかもしれないがハンドルが不明。上位は quarantine に倒す）。
+//! 欠落 / 重複 / 8 バイト以外 / 0（`NftRuleHandle::from_rule_attrs`）・nfgenmsg の version が `NFNETLINK_V0` 以外
+//! （解釈の前提が崩れた応答）。比べるのは version・family の各 1 バイトと 2 つの名前だけで、`res_id`・flags・
+//! 他の属性は見ない。エラーメッセージに名前や受信バイト列は載せない。echo を要求した本体のハンドルが同期点まで
+//! に揃わない場合と、失敗を集めたのに echo を受けていた（矛盾する応答）場合も `Unknown`（コミット済みかもしれ
+//! ないがハンドルが不明。上位は quarantine に倒す）。
 //!
-//! ## v5.15 との差（一次情報。Linux v5.15 = commit `8bb7eca972ad531c9b149c0a51ab43a417385813`。#2970・REPAIR-3）
+//! # カーネル版との照合（REPAIR-3）
 //!
-//! 同じ: `nft_ctx_init` の `ctx->report = nlmsg_report(nlh)`（L142）・`nf_tables_fill_rule_info` の
-//! `nfnl_msg_put(..., NFNETLINK_V0, nft_base_seq(net))`（L2884-2885）・`nft_commit_notify`（L8432〜。呼び出し L8750）
-//! → `nf_tables_gen_notify(NEWGEN)`（L8751）の順・`ss->commit`（nfnetlink.c L562）→ `nfnl_err_deliver`（L590）。
-//! よって echo の送信条件・到着順（echo → ACK → 同期点）・echo の version（0）は変わらず、version の照合は
-//! v5.15 でも正常な echo を拒否しない。
-//!
-//! 差: v5.15 の `nfnetlink_rcv_batch` は本体の `NLM_F_ACK`（L525）にしか errno 0 を積まず、v6.12 の BEGIN の ACK
-//! （L430-433）と END の ACK（L581-584）は無い。本実装は BEGIN / END に `NLM_F_ACK` を付けず errno 0 の ACK の到着を
-//! 判定に使わないので影響しない。
-//!
-//! ## stable・distro との差（#3039・NET-3・SEC-1・REPAIR-3）
-//!
-//! 同期点の NEWGEN（`nf_tables_fill_gen_info`）と echo（`nf_tables_fill_rule_info`）の形を、次の 6 版で
-//! `net/netfilter/nf_tables_api.c` / `nfnetlink.c` の一次情報から確かめた。どの版も NEWGEN は
-//! `nfnl_msg_put(skb, portid, seq, event, 0, AF_UNSPEC, NFNETLINK_V0, <世代番号>)`（family 0・version 0・
-//! res_id = 世代番号）で、`nf_tables_getgen` が NEWGEN を 1 通 unicast してから戻り、echo の送信条件
-//! （`ctx->report`・`NLM_F_ECHO`）・到着順（echo → ACK → 同期点）・echo の version 0・属性の並びも同じ。
-//!
-//! | 版（commit） | `nf_tables_fill_gen_info` / `nfnl_msg_put` | `nf_tables_getgen` の unicast |
-//! | --- | --- | --- |
-//! | upstream v5.15（`8bb7eca972ad531c9b149c0a51ab43a417385813`） | L7825 / L7833-7834 | L7927 |
-//! | upstream v6.12（`adc218676eef25575469234709c2d87185ca223a`） | L9218 / L9226-9227 | L9320 |
-//! | stable v5.15.223（`792fbe1537d8daeca9bd1917e84078b5432aadc2`） | L8502 / L8510-8511 | L8604 |
-//! | Ubuntu jammy `Ubuntu-5.15.0-203.213`（`b14aab7b783edc43be8c9f766561087b04fdfcba`。5.15.223 相当） | L8552 / L8560-8561 | L8654 |
-//! | stable v6.12.114（`85d82e0d7c2dfd3e75d34f35b7ebbf41f45c9c4e`） | L9294 / L9301-9302 | L9395 |
-//! | Ubuntu noble `Ubuntu-6.8.0-149.149`（`6dcf89bf9d1650d117680189bf4bbb596af7ab84`。6.8.12 相当） | L9097 / L9104-9105 | L9198 |
-//!
-//! 版による差は 2 つだけで、どちらも本実装の判定に影響しない。(a) BEGIN / END への errno 0 の ACK は v6.12 系にだけ
-//! あり、5.15 系と Ubuntu 6.8 には無い（判定に使わない）。(b) `res_id` を作る関数が v5.15 系の `nft_base_seq()` と
-//! v6.12.114・Ubuntu 6.8 の `nft_base_seq_be16()` で違う（意味は同じで、`res_id` は照合しない）。
-//!
-//! 未確認: Debian・RHEL 系などほかの distro、Ubuntu 24.04 の HWE（6.8 より新しい版）、6.1.y・6.6.y の stable、
-//! 各 distro の今後のパッチ。実カーネルでの観測は #1626（人間担当）。
+//! NEWGEN（`nf_tables_fill_gen_info`）と echo（`nf_tables_fill_rule_info`）の形、echo の送信条件・到着順を、
+//! upstream v5.15・v6.12、stable v5.15.223・v6.12.114、Ubuntu jammy（5.15.0-203）・noble（6.8.0-149）の
+//! `net/netfilter/nf_tables_api.c` / `nfnetlink.c` で確かめた。どの版も NEWGEN は family 0・version 0・
+//! res_id = 世代番号で、`nf_tables_getgen` が NEWGEN を 1 通 unicast してから戻る。版による差は 2 つで、どちらも
+//! 判定に影響しない。(a) BEGIN / END への errno 0 の ACK は v6.12 系にだけあり、本実装は BEGIN / END に
+//! `NLM_F_ACK` を付けず判定に使わない。(b) `res_id` を作る関数が版で違う（`res_id` は照合しない）。
+//! 未確認: Debian・RHEL 系などほかの distro、Ubuntu 24.04 の HWE、6.1.y・6.6.y の stable。実カーネルでの観測は
+//! #1626（人間担当）。
 //!
 //! # 未実装範囲（REPAIR-3）
 //!
-//! extended ACK（`NETLINK_EXT_ACK`）の解釈と、`NFTA_GEN_ID` による楽観的並行制御は未実装。
+//! nf_tables バッチでは extended ACK（`NETLINK_EXT_ACK`）の解釈と、`NFTA_GEN_ID` による楽観的並行制御は未実装。
 
 use std::fmt;
 use std::time::Duration;
@@ -566,10 +514,9 @@ impl NftBatchAckCollector {
             ))));
         }
         let nfg = NfGenMsg::decode(msg.payload()).map_err(|e| self.unknown(e))?;
-        // 応答の中身が要求と同じルールのものかを、family・テーブル名・チェイン名で照合する（SEC-1・#2905）。
+        // 要求と同じルールの応答かを family・テーブル名・チェイン名・version（NFNETLINK_V0）で照合する（SEC-1）。
         // seq が合っていても別のルールのハンドルを採ると、後の DELRULE が別のルールを消しうる。
-        // メッセージには名前の値や受信バイト列を載せない。version は NFNETLINK_V0 と照合し（#2970）、
-        // res_id（世代番号）は比べない。
+        // メッセージに名前の値や受信バイト列を載せない。res_id（世代番号）は比べない。
         let family_ok = nfg.family() == expect.family();
         let attrs = msg.attrs(NFGENMSG_LEN).map_err(|e| self.unknown(e))?;
         let identity = rule_table_chain_attrs(attrs);
@@ -597,11 +544,11 @@ impl NftBatchAckCollector {
     /// 同期点の seq を持つ 1 メッセージを判定する（応答は NEWGEN → errno 0 の ACK の順）。
     ///
     /// NEWGEN は nfgenmsg の version が `NFNETLINK_V0`・family が `NFPROTO_UNSPEC` であることを照合し、
-    /// 重複や ACK / エラー後の到着とあわせて `DataLoss` / `Unknown` で拒否する（#3039・NET-3・SEC-1）。
+    /// 重複や ACK / エラー後の到着とあわせて `DataLoss` / `Unknown` で拒否する（NET-3・SEC-1）。
     ///
-    /// errno 0 の ACK は、先に NEWGEN を受けていた場合だけ同期点の完了とする。GETGEN の応答を積めなかった
-    /// 場合は `nf_tables_getgen` がエラーを返し ACK が非 0 errno になるため、NEWGEN なしの errno 0 は
-    /// 想定外の応答として扱う。非 0 errno は読み切りの印として記録し、判定は [`Self::conclude`] に委ねる。
+    /// errno 0 の ACK は、先に NEWGEN を受けていた場合だけ同期点の完了とする（応答を積めないと `nf_tables_getgen`
+    /// がエラーを返し ACK が非 0 errno になるため、NEWGEN なしの errno 0 は想定外）。非 0 errno は読み切りの印として
+    /// 記録し、判定は [`Self::conclude`] に委ねる。
     fn feed_barrier(
         &mut self,
         msg_type: u16,
@@ -610,13 +557,13 @@ impl NftBatchAckCollector {
     ) -> Result<(), NftBatchError> {
         match msg_type {
             NEWGEN_TYPE => {
-                // 2 通目の NEWGEN と、同期点の ACK / エラーの後の NEWGEN は順序が崩れた応答（#3039）。
+                // 2 通目の NEWGEN と、同期点の ACK / エラーの後の NEWGEN は順序が崩れた応答。
                 if self.barrier_gen_seen || self.barrier_reply.is_some() {
                     return Err(self.unknown(data_loss(format!(
                         "duplicate or late generation reply for sync seq {seq}"
                     ))));
                 }
-                // nfgenmsg は echo と同じ粒度で照合する（version 0・family 0。res_id・属性は見ない。#3039）。
+                // nfgenmsg は echo と同じ粒度で照合する（version 0・family 0。res_id・属性は見ない）。
                 let nfg = NfGenMsg::decode(payload).map_err(|e| self.unknown(e))?;
                 if nfg.version() != NFNETLINK_V0 {
                     return Err(self.unknown(data_loss(format!(
@@ -1031,7 +978,7 @@ mod tests {
         b.finish().expect("finish")
     }
 
-    /// NET-3・SEC-1・#3039: 同期点の NEWGEN の nfgenmsg が想定外なら DataLoss / Unknown で拒否する。
+    /// NET-3・SEC-1: 同期点の NEWGEN の nfgenmsg が想定外なら DataLoss / Unknown で拒否する。
     #[test]
     fn net3_sec1_newgen_nfgenmsg_mismatch_is_data_loss() {
         let cases: [(&[u8], &str); 3] = [
@@ -1057,7 +1004,7 @@ mod tests {
         }
     }
 
-    /// NET-3・SEC-1・#3039: 同じ seq の 2 通目の NEWGEN と、ACK の後の NEWGEN は拒否する。
+    /// NET-3・SEC-1: 同じ seq の 2 通目の NEWGEN と、ACK の後の NEWGEN は拒否する。
     #[test]
     fn net3_sec1_duplicate_or_late_newgen_is_data_loss() {
         let want = "duplicate or late generation reply for sync seq 103";
@@ -1221,7 +1168,7 @@ mod tests {
         assert!(!c.barrier_reached());
     }
 
-    // ---- NEWRULE の echo 応答（NET-3・CRI-2・REPAIR-2・#2839） ----
+    // ---- NEWRULE の echo 応答（NET-3・CRI-2・REPAIR-2） ----
 
     /// 本体 2 件（index 0 = 101: echo 要求あり、index 1 = 102: echo 要求なし）のバッチ。begin = 100。
     fn echo_batch(echo: [bool; 2]) -> NftBatchBytes {
@@ -1236,7 +1183,7 @@ mod tests {
                 let mut m = NlMsgBuilder::new(ty, flags, seq, 0);
                 NfGenMsg::new(NFPROTO_IPV4, 0).put_into(&mut m)?;
                 if want {
-                    // 要求のテーブル名・チェイン名（echo の照合の期待値になる。SEC-1・#2905）。
+                    // 要求のテーブル名・チェイン名（echo の照合の期待値になる。SEC-1）。
                     m.put_attr(1, b"t\0")?;
                     m.put_attr(2, b"c\0")?;
                 }
@@ -1382,7 +1329,7 @@ mod tests {
     }
 
     /// NET-3: echo を受けたのに失敗が集まった（矛盾する応答）場合は Aborted と断定せず Unknown にする。
-    /// echo を受けていない失敗は従来どおり Aborted。
+    /// echo を受けていない失敗は通常どおり Aborted。
     #[test]
     fn net3_echo_with_failure_is_unknown_but_plain_failure_is_aborted() {
         let mut c = NftBatchAckCollector::new(&echo_batch([true, false]));
@@ -1401,7 +1348,7 @@ mod tests {
         assert_eq!(e.outcome(), NftBatchOutcome::Aborted);
     }
 
-    /// NET-3・SEC-1・#2970: echo の nfgenmsg の version が NFNETLINK_V0 以外なら、
+    /// NET-3・SEC-1: echo の nfgenmsg の version が NFNETLINK_V0 以外なら、
     /// seq が合っていても DataLoss・Unknown とし、ハンドルを記録しない。
     #[test]
     fn net3_sec1_echo_version_mismatch_is_data_loss() {
@@ -1424,7 +1371,7 @@ mod tests {
         }
     }
 
-    /// NET-3・SEC-1・#2905: echo の family・テーブル名・チェイン名が要求（IPv4・`t`・`c`）と違えば、
+    /// NET-3・SEC-1: echo の family・テーブル名・チェイン名が要求（IPv4・`t`・`c`）と違えば、
     /// seq が合っていても DataLoss・Unknown とし、ハンドルを記録しない。
     #[test]
     fn net3_sec1_echo_identity_mismatch_is_data_loss() {
@@ -1541,7 +1488,7 @@ mod tests {
         assert_eq!(c.rule_handles[1], handle(2));
     }
 
-    /// NET-3・#2905: 実カーネルの echo の形（res_id は世代番号で非 0・flags は CREATE|APPEND・
+    /// NET-3: 実カーネルの echo の形（res_id は世代番号で非 0・flags は CREATE|APPEND・
     /// POSITION とネストした EXPRESSIONS つき）は受理する。
     #[test]
     fn net3_echo_with_nonzero_res_id_and_extra_attrs_is_accepted() {
@@ -1565,7 +1512,7 @@ mod tests {
     }
 }
 
-/// ACK 判定が使う nf_tables のメッセージ種別の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は
+/// ACK 判定が使う nf_tables のメッセージ種別の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は
 /// `docs/design/ffi-libc-check.md`）。宣言と同じく Linux の試験ビルド限定。
 #[cfg(all(test, target_os = "linux"))]
 mod libc_abi {

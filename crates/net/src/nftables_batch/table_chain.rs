@@ -8,7 +8,7 @@
 //!
 //! 呼び出し側は `NftBatch::push_with(|seq| msg.build(seq))` で各メッセージを BEGIN / END の間へ積む。
 //! `build` は `NLM_F_REQUEST | NLM_F_ACK` を付与するため、バッチ側の検証（REQUEST・ACK 必須）を通る。
-//! 送信と ACK 判定は #306（TASK-137.3）、実機結合は `tests/nftables_batch_privileged.rs`（TASK-137.4・#307）が担当する。
+//! 送信と ACK 判定は `socket` / `ack`（TASK-137.3）、実機結合は `tests/nftables_batch_privileged.rs`（TASK-137.4）が担当する。
 //!
 //! # ワイヤーレイアウト
 //!
@@ -36,13 +36,11 @@
 //!
 //! - `NFTA_TABLE_FLAGS`（dormant / owner）、`NFTA_CHAIN_POLICY`（書き込み）/ `FLAGS` / `HANDLE`、チェインの handle 指定の削除
 //! - `DELCHAIN`・GETTABLE / GETCHAIN / GETRULE 以外の GET 系・`NFT_MSG_DESTROYTABLE`
-//!   （テーブルの dump 要求は [`TableDump`]・[`decode_table_name`]、ルールの dump は
-//!   `nftables_rules::RuleDump` で実装済み。NET-3・#3063）
+//!   （テーブルの dump 要求は [`TableDump`]・[`decode_table_name`]、ルールは `nftables_rules`（TASK-138）で実装済み。NET-3）
+//! - ARP / Bridge / Netdev の base chain と ingress hook（netdev は `NFTA_HOOK_DEV` が必須）
 //!
 //! 読み取りは `NFT_MSG_GETCHAIN` と応答の `NFTA_CHAIN_POLICY` の復号のみ実装済み（[`ChainGet`]・[`ChainInfo`]。
 //! TASK-148.1・NET-10。cli の `doctor` がホストの `ip filter FORWARD` チェイン policy を調べるために使う）。
-//! - ARP / Bridge / Netdev の base chain と ingress hook（netdev は `NFTA_HOOK_DEV` が必須）
-//! - ルール（TASK-138）
 
 use super::{
     NFNL_SUBSYS_NFTABLES, NFPROTO_ARP, NFPROTO_BRIDGE, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6,
@@ -149,7 +147,7 @@ impl NftFamily {
 /// カーネルが採番した nft テーブルのハンドル。0 は無効値で表現できない（REPAIR-2）。
 ///
 /// ルールハンドルはテーブルごとに採番されるため、記録したルールハンドルが「記録時のテーブル」のものかを
-/// 解除の前に照合する鍵として使う（テーブルが作り直されるとハンドルが変わる。NET-3・SEC-1・#3068）。
+/// 解除の前に照合する鍵として使う（テーブルが作り直されるとハンドルが変わる。NET-3・SEC-1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NftTableHandle(std::num::NonZeroU64);
 
@@ -308,7 +306,7 @@ impl TableCreate {
         }
     }
 
-    /// 所有トークンを `NFTA_TABLE_USERDATA` として載せる（TASK-139.4・#317）。削除時に `TableGet` の応答と
+    /// 所有トークンを `NFTA_TABLE_USERDATA` として載せる（TASK-139.4）。削除時に `TableGet` の応答と
     /// 照合し、同名の別者のテーブルを巻き込まないために使う。空・`NFT_USERDATA_MAXLEN` 超は `InvalidArgument`。
     pub fn with_userdata(mut self, data: &[u8]) -> Result<Self, NetError> {
         if data.is_empty() || data.len() > NFT_USERDATA_MAXLEN {
@@ -374,7 +372,7 @@ impl TableDelete {
         }
     }
 
-    /// ハンドルで削除対象を指定して作る（TASK-139.4・#317）。ハンドルはカーネルが採番して再利用しないため、
+    /// ハンドルで削除対象を指定して作る（TASK-139.4）。ハンドルはカーネルが採番して再利用しないため、
     /// `TableGet` で所有を確認した個体だけを（確認後に同名の別テーブルへ差し替えられても）削除できる。
     /// ハンドル指定のとき名前属性は載せない（カーネルはハンドルを優先する）。
     pub fn by_handle(family: NftFamily, name: NftName, handle: u64) -> Self {
@@ -416,7 +414,7 @@ impl TableDelete {
     }
 }
 
-/// `NFT_MSG_GETTABLE`。テーブルの存在を読み取り専用で照会する（TASK-139.4・#317・NET-11）。
+/// `NFT_MSG_GETTABLE`。テーブルの存在を読み取り専用で照会する（TASK-139.4・NET-11）。
 ///
 /// バッチ（BEGIN / END）を使わない単発の要求で、ルールセットを変更しない。存在すれば `NFT_MSG_NEWTABLE`
 /// の応答と errno 0 の ACK、無ければ `-ENOENT`（`NotFound`）が返る。bridge の消失後に、専用テーブルが
@@ -450,7 +448,7 @@ impl TableGet {
     }
 }
 
-/// `NFT_MSG_GETTABLE` の dump 要求。family のテーブルを全件列挙する（NET-3・#3063）。
+/// `NFT_MSG_GETTABLE` の dump 要求。family のテーブルを全件列挙する（NET-3）。
 ///
 /// 公開の前に、他の状態ルートが作った `fandhe_net_*` テーブルを見つけるために使う
 /// （`network::listener_dump`）。読み取り専用でルールセットを変更しない。`NLM_F_DUMP` は送信側
@@ -484,7 +482,7 @@ impl TableDump {
 }
 
 /// `NFT_MSG_GETTABLE` dump の応答 1 件（`NFT_MSG_NEWTABLE`）から `NFTA_TABLE_NAME` を取り出す
-/// （NET-3・#3063）。
+/// （NET-3）。
 ///
 /// カーネル応答は外部入力。短い・属性が壊れている・名前が無い／重複・NUL 終端でない・
 /// 接頭辞 `prefix` に一致する名前が [`NftName`] の検証を通らないものは `DataLoss`。接頭辞に一致しない
@@ -533,7 +531,7 @@ pub fn decode_table_name(
     found.ok_or_else(|| loss("table name attribute is missing"))
 }
 
-/// `NFT_MSG_GETTABLE` 応答（`NFT_MSG_NEWTABLE`）から読み取ったテーブルの識別情報（TASK-139.4・#317）。
+/// `NFT_MSG_GETTABLE` 応答（`NFT_MSG_NEWTABLE`）から読み取ったテーブルの識別情報（TASK-139.4）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableInfo {
     handle: Option<u64>,
@@ -951,7 +949,7 @@ mod tests {
         assert_eq!(attrs, vec![(1, false, false, b"fandhe\0".to_vec())]);
     }
 
-    /// NET-3・#3063: GETTABLE の dump 要求は nfgenmsg（family ipv4 = 2）だけで属性を持たない
+    /// NET-3: GETTABLE の dump 要求は nfgenmsg（family ipv4 = 2）だけで属性を持たない
     /// （type 0x0A01。DUMP フラグは送信側が足す）。
     #[test]
     fn net3_tabledump_is_bare_nfgenmsg() {
@@ -980,7 +978,7 @@ mod tests {
             .to_vec()
     }
 
-    /// NET-3・#3063: dump 応答からテーブル名を取り出し、異常はすべて DataLoss（名前の値は載せない）。
+    /// NET-3: dump 応答からテーブル名を取り出し、異常はすべて DataLoss（名前の値は載せない）。
     #[test]
     fn net3_decode_table_name_validates_reply() {
         let ok = table_reply(2, |b| {
@@ -1300,15 +1298,13 @@ mod tests {
     }
 }
 
-/// nf_tables の table / chain 系定数の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は
+/// nf_tables の table / chain 系定数の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は
 /// `docs/design/ffi-libc-check.md`）。
 ///
 /// 宣言と同じく Linux の試験ビルド限定。`libc` に無い `NFTA_TABLE_*`・`NFTA_CHAIN_*`・`NFTA_HOOK_*` は
 /// 定義の横に出典を書いた。`NFT_NAME_MAXLEN` は `NFT_TABLE_MAXNAMELEN` / `NFT_CHAIN_MAXNAMELEN` と名前が
 /// 違う対応で照合する。`NftFamily::nfproto`・`NfInetHook::value` は `const fn` の評価で照合する。
-///
-/// 対象外（黙って省かない）: 非公開の `NFGENMSG_LEN` は親の同名定義との一致のみ確かめる
-/// （`struct nfgenmsg` は `libc` に無く、出典は親の定義の横）。
+/// 対象外: 非公開の `NFGENMSG_LEN` は親の同名定義との一致のみ確かめる（`struct nfgenmsg` は `libc` に無い）。
 #[cfg(all(test, target_os = "linux"))]
 mod libc_abi {
     use super::{NfInetHook, NftFamily};

@@ -1,7 +1,7 @@
 //! pasta の PID ファイルの置き場所 `<state_root>/@pasta/<container-id>/` の作成・古い `pid` の掃除・削除
-//! （NET-9・SEC-1・REPAIR-5・#1938。`docs/design/rootless-network.md` 12.8）。
+//! （NET-9・SEC-1・REPAIR-5。`docs/design/rootless-network.md` 12.8）。
 //!
-//! - 呼び出し元: supervisor の launch（手順 8。#1940）が `PastaRunDir::prepare` で作り、
+//! - 呼び出し元: supervisor の launch（手順 8）が `PastaRunDir::prepare` で作り、
 //!   [`super::process::spawn_pasta`] に渡す。stop では `PastaRunDir::remove`、CLI の delete は残骸だけを
 //!   `remove_pasta_run_dir` で消す（記録の pid でのプロセスの探索・kill はしない。pid の再利用を避ける。12.10）。
 //! - 状態ルートは `BorrowedFd` で受ける（パス文字列を受けない）。作成・検査・削除はすべて fd 起点
@@ -11,20 +11,19 @@
 //!   `FailedPrecondition` とし、chmod で直さない（fail-closed）。
 //! - 既存の `pid` は通常ファイル・所有者 euid・nlink 1 のときだけ消す。それ以外（symlink・ディレクトリ・FIFO 等）は
 //!   `FailedPrecondition`。古い値が残ると準備完了の判定を誤らせるため、spawn の前に必ず消す。
-//! - 古い `pid` の削除は、呼び出し元が prepare の前に観測した同一性（[`RunDirExpectation`]。#3355・CORE-2・REPAIR-5）
+//! - 古い `pid` の削除は、呼び出し元が prepare の前に観測した同一性（[`RunDirExpectation`]。CORE-2・REPAIR-5）
 //!   と開いた fd の `(st_dev, st_ino)` が一致するときだけ行う。別物なら `FailedPrecondition` で何も消さない。
 //!   自分が今作ったディレクトリでは古い `pid` を消さない。`prepare` は観測と本処理を続けて行う薄い包みで、
 //!   観測と本処理の間を他者が書き換えうる文脈では排他の下で `prepare_expecting` を使う。
-//! - 削除も照合した置き場所に束縛する（#3411・CORE-2・REPAIR-5）。`PastaRunDir::remove` は保持 fd の同一性、
+//! - 削除も照合した置き場所に束縛する（CORE-2・REPAIR-5）。`PastaRunDir::remove` は保持 fd の同一性、
 //!   `remove_pasta_run_dir_expecting` は呼び出し元が控えた同一性、`remove_pasta_run_dir` は自分の観測に束縛する。
 //!   中身（`pid`）は照合済みの fd 起点で消し、最後の `rmdir` の直前に親の fd 起点で名前の先の同一性を取り直す。
 //!   別物（作り直された新しい世代・symlink・非ディレクトリ）なら [`RunDirRemoval::NotOurs`] で何も消さない。
 //! - 残余（REPAIR-3。supervisor のコンテナ単位のプロセス間ロックが担う範囲）: 観測より前に止まった worker は
-//!   新しい世代を「既存」として観測する／同じ既存ディレクトリを 2 者が観測すると同一性が等しく判別できない／
-//!   照合から unlink までの間は原理的に窓が残る（unlink-if-inode の syscall が無い）。
-//!   削除側でも、`rmdir` の直前の再照合から `rmdir` までの窓は残る（rmdir-by-fd・rmdir-if-inode の syscall が無い）。
-//!   `rmdir` は空のディレクトリしか消さないため、影響はその窓の中で作られ、まだ `pid` の無い新しい
-//!   ディレクトリに限られる。この窓もコンテナ単位のプロセス間ロックが担う。
+//!   新しい世代を「既存」として観測する／同じ既存ディレクトリを 2 者が観測すると同一性が判別できない／
+//!   照合から unlink までと、削除側の再照合から `rmdir` までの窓が原理的に残る（unlink-if-inode・
+//!   rmdir-by-fd・rmdir-if-inode の syscall が無い）。`rmdir` は空のディレクトリしか消さないため、影響は
+//!   その窓の中で作られ、まだ `pid` の無い新しいディレクトリに限られる。
 //! - 残余: 同じ UID による差し替えは信頼の範囲内（防がない）。
 //! - Linux 以外では [`PastaRunDir`] を作れない（`prepare` は Linux のみ。CLI-1）。
 //!
@@ -83,7 +82,7 @@ pub fn validate_container_id(id: &str) -> Result<(), NetError> {
     }
 }
 
-/// 置き場所ディレクトリの同一性 `(st_dev, st_ino)`（#3355・CORE-2）。
+/// 置き場所ディレクトリの同一性 `(st_dev, st_ino)`（CORE-2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunDirIdentity {
     dev: u64,
@@ -101,7 +100,7 @@ impl RunDirIdentity {
     }
 }
 
-/// 呼び出し元が prepare の前に観測した `@pasta/<id>` の状態（#3355・CORE-2）。
+/// 呼び出し元が prepare の前に観測した `@pasta/<id>` の状態（CORE-2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunDirExpectation {
     /// 観測時点で無かった。
@@ -110,7 +109,7 @@ pub enum RunDirExpectation {
     Existing(RunDirIdentity),
 }
 
-/// 削除の結果（#3411・CORE-2・REPAIR-5）。照合した置き場所だけを消し、別物には触れない。
+/// 削除の結果（CORE-2・REPAIR-5）。照合した置き場所だけを消し、別物には触れない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunDirRemoval {
     /// 照合した置き場所を消した。
@@ -144,7 +143,7 @@ impl PastaRunDir {
     /// 置き場所を作る（既存なら検査して再利用し、古い `pid` を消す）。
     ///
     /// `observe_run_dir` と `prepare_expecting` を続けて呼ぶ薄い包み。観測と本処理の間を他者が書き換えうる
-    /// 文脈では、排他の下で `prepare_expecting` を使う（#3355）。
+    /// 文脈では、排他の下で `prepare_expecting` を使う。
     pub fn prepare(
         state_root: std::os::fd::BorrowedFd<'_>,
         container_id: &str,
@@ -169,7 +168,7 @@ impl PastaRunDir {
     }
 
     /// `pid` と `<id>` ディレクトリを消す。保持している fd の同一性に束縛し、名前の先が別物なら
-    /// [`RunDirRemoval::NotOurs`] で何も消さない（#3411）。
+    /// [`RunDirRemoval::NotOurs`] で何も消さない。
     pub fn remove(self) -> Result<RunDirRemoval, NetError> {
         imp::remove(&self.held)
     }
@@ -189,7 +188,7 @@ pub fn observe_run_dir(
     imp::observe(state_root, container_id)
 }
 
-/// 控えた同一性 `expected` と一致する `@pasta/<id>/` だけを消す（#3411・CORE-2・REPAIR-5）。
+/// 控えた同一性 `expected` と一致する `@pasta/<id>/` だけを消す（CORE-2・REPAIR-5）。
 /// 別物は [`RunDirRemoval::NotOurs`] で何も消さない（`pid` にも触れない）。supervisor の後始末が使う。
 #[cfg(target_os = "linux")]
 pub fn remove_pasta_run_dir_expecting(
@@ -203,7 +202,7 @@ pub fn remove_pasta_run_dir_expecting(
 /// CLI の delete が残骸を消す入口。`@pasta/<id>/` が無ければ成功。記録の pid でのプロセスの探索・kill はしない。
 ///
 /// 観測（`observe_run_dir`）と `remove_pasta_run_dir_expecting` を続けて呼ぶ薄い包み。観測から削除までの間に
-/// 置き場所が替わったら `FailedPrecondition`（[`MSG_DIR_REPLACED`]）で何も消さない（#3411）。
+/// 置き場所が替わったら `FailedPrecondition`（[`MSG_DIR_REPLACED`]）で何も消さない。
 #[cfg(target_os = "linux")]
 pub fn remove_pasta_run_dir(
     state_root: std::os::fd::BorrowedFd<'_>,

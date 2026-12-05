@@ -1,75 +1,28 @@
-//! macOS（HVF）で実 Linux カーネルを `/init` まで起動する実機前提の結合試験（MVM-5・MVM-1・REPAIR-5・REPAIR-12・TASK-192・#3986）。
-//! `--ignored` 指定時だけ走る。`tests/kernel_boot.rs` の `arm64`（KVM。#3897・#3898）の macOS 対応物で、`hvf_microvm.rs`（#3799）が
-//! 合成 arm64 Image で確かめた `HvfMicroVm::assemble` → `start` → ゲスト起因の停止 → `stop` を、利用者が用意した
-//! 実 Linux の arm64 `Image` と最小 initrd（`scripts/build-microvm-test-initrd.sh`）で通す。人間担当の #3988 が実機で実行する。
-//!
-//! 必要環境: Apple Silicon の macOS 15 以降、`com.apple.security.hypervisor` 付きの ad-hoc 署名（`tests/hvf.entitlements`）、
-//! 非圧縮の arm64 `Image`、`MICROVM_TEST_INITRD_ARCH=aarch64 make microvm-test-initrd-build` の出力。root は不要。
-//! 手順は `docs/verification/real-machine-tests.md` の `hvf_kernel_boot` の項。1 プロセス 1 VM のため `--test-threads=1` で実行する。
-//! 環境変数: `FANDHE_CONTAINER_MICROVM_KERNEL`（必須）・`_INITRD`（既定 `target/microvm-test-initrd/aarch64/initrd.cpio`）・
-//! `_SERIAL_INITRD`（UART 試験用。既定 `target/microvm-test-initrd/aarch64-serial-echo/initrd.cpio`。#3987）・
-//! `_BLOCK_INITRD`（block-read 用。既定 `target/microvm-test-initrd/aarch64-block-read/initrd.cpio`。#4014）・
+//! macOS（HVF）で実カーネルを `/init` まで起動する実機前提の結合試験（MVM-5・MVM-1・REPAIR-5・REPAIR-12・TASK-192）。`--ignored` 指定時のみ。
+//! `kernel_boot.rs` の `arm64`（KVM）の macOS 版。Agent は未実施で、実機での実行・記録は #3988（人間担当。手順は `docs/verification/real-machine-tests.md`）。
+//! 必要環境: Apple Silicon の macOS 15 以降、`com.apple.security.hypervisor` 付きの ad-hoc 署名（`tests/hvf.entitlements`）、非圧縮の arm64 `Image`、
+//! `MICROVM_TEST_INITRD_ARCH=aarch64 make microvm-test-initrd-build` の出力。root は不要。1 プロセス 1 VM のため `--test-threads=1`。
+//! 環境変数: `FANDHE_CONTAINER_MICROVM_KERNEL`（必須）・`_INITRD`・`_SERIAL_INITRD`（UART 試験用）・`_BLOCK_INITRD`（block-read 用。既定パスは `initrd_spec`）・
 //! `_CMDLINE`（既定 `console=ttyS0 rdinit=/init`。末尾に `panic=0` を足す）・`_BOOT_TIMEOUT_SECS`（1..=600、既定 60）。
-//!
-//! 観測手段: ゲストの `/init` がシリアル（ns16550a の MMIO）へ書く固定文字列（`MARKER`）を行単位でちょうど 1 回数え、停止理由が
-//! `StopReason::GuestShutdown`（`/init` の `reboot(RESTART)` → PSCI SYSTEM_RESET → `hvc` の exit）、エラー 0 件、UART の取りこぼし
-//! 0 バイトであることを具体値で照合する。`ttyS0 at MMIO 0x9000000 (irq = N, ...)` の行から、シリアルが割り込みで結線されている
-//! こと（`N != 0`）も見る。期限切れで `stop` した `Requested` は合格にしない。負の対照は initrd 無しで、期限まで止まらないことを見る。
-//! 起点 vCPU は `HvfStopReport` に無いため照合しない（`kernel_boot` の KVM 版との差）。
-//!
-//! UART の送受信（#3987・MVM-5・MVM-1。`serial-echo` の initrd）: ゲストが `/dev/ttyS0` へ送信 FIFO（16 バイト）の 10 倍の行を書いて
-//! `tcdrain` し（THRE 割り込み #3892 が進まないと止まる）、ready を出す。ホストの起動スレッド（vCPU 以外のホストスレッド）が
-//! `SerialConsole::push_input`（#3893）で改行つきの行を 4 回押し、ゲストが読んだ行へ接頭辞を付けて書き戻すことを、
-//! 「接頭辞 + 入力」の行がちょうど 1 回出ることで照合する（tty の ECHO は入力そのものを返すため、入力の文字列だけでは根拠にならない）。
-//! 割り込みは `/proc/interrupts` を 2 回（最初と最後に）出させ、`ttyS0` の行の回数が `SERIAL_RX_ROUNDS + 1` 以上増えることで見る。
-//! 下限が「送信バイト数 / 16」でない理由: Linux の 8250 の割り込みハンドラは IIR が保留を返す間は同じ呼び出しの中で回るため、
-//! 即時に THRE が立つモデルでは長い行でも 1 回で済みうる（8250_core.c の挙動。版を固定した照合は未実施）。
-//! 入力だけの増分は分離しない（snapshot の出力自体が送信割り込みを起こすため）。入力の経路の証跡は書き戻しの行と `input_read_bytes`。
-//! `push_input` からゲストの RBR 読み出しまでの遅れ（試験内の `WFI_WAIT_MAX`〔10 ms の基準。#4039〕との比較用）は観測の行へ出すだけで assert しない
-//! （実行環境で揺れる。判定は #3988）。負の対照は入力を押さない版で、ゲストが rx timeout に落ち、書き戻しが入力に由来することを裏づける。
-//! `/init` は最初に `syslog(CONSOLE_OFF)` で printk を止める（非同期の printk が行の途中へ割り込み、行単位の照合が偽の失敗になるのを防ぐ）。
-//! vCPU 2 台の陽性（#3998。`hvf_kernel_boot_two_vcpus_reaches_init_and_shuts_down`）: AP（vCPU 1）は PSCI CPU_ON で起動する
-//! （#3803 が合成ゲストで確認済み）。上の 1 台と同じ照合に加え、起動ログの
-//! `SMP: Total of 2 processors activated.`・`smp: Brought up 1 node, 2 CPUs`・`CPU1: Booted secondary processor 0x0000000001`
-//! （FDT の `cpu@1` の `reg` と一致した MPIDR）が各ちょうど 1 行、vCPU 1 の `runs` が 1 以上（`exits` の下限は置かない。GIC つきの
-//! 実機では WFI も `VTIMER_ACTIVATED` も exit しないため。#3803・#3994）であることを見る。`CONFIG_SMP`・`CONFIG_NR_CPUS` 2 以上の要件は
-//! `kernel_boot` の aarch64 の項と同じ。cmdline の `nosmp`・`maxcpus=` は前提欠如（skip せず失敗）、`quiet` や 7 未満の `loglevel=` は
-//! 行が出ず照合で落ちる。exit 種別（`wfx` 等）は `VcpuExitObserver::on_exit` が vCPU 番号を持たないため全 vCPU の合計のまま。
-//!
-//! 全体期限（REPAIR-5）: `.cargo/config.toml` の watchdog は `--ignored` を素通しするため、本試験自身の `Watchdog`
-//! （超過で `hvf_kernel_boot: WATCHDOG EXPIRED` と終了コード 124）・ポーリング期限・`stop` の期限・外側の `recv_timeout` が層になる。
-//! 前提欠如は skip せず `hvf_kernel_boot: PRECONDITION FAILED (test environment, not a regression)` で落とす。
-//!
-//! 既知のリスク（起動が止まったときの切り分け。いずれも試験を緩めず、原因ごとに別 issue にする）:
-//! - 実カーネルは合成 Image が踏まなかった exit（システムレジスタの trap・SMC・ISV=0 の data abort）を踏みうる。`hvf_loop` は
-//!   これらを fail-closed で `Failed(..)` にする。`Failed(..)` は device model 側の問題であり、試験の欠陥ではない。
-//! - 実カーネルでの I-cache の clean の要否は未確認（`hvf/microvm.rs` の範囲外の項目・#3988）。起動できないときの切り分け先。
-//! - 内側の期限で panic すると起動スレッドが残り、同じプロセスの次の試験は VM の作成で `FailedPrecondition` になりうる。
-//!   `stop` の期限切れでは、切り離した vCPU スレッドが終わるまで RAM と VM が残り同じプロセスで作り直せない（終了後は回収される。#4032）。いずれも先に出た失敗を原因として読む。
-//! - 2 台の reboot では `smp_send_stop` が AP の停止を最大約 1 秒待つ。2 台で止まったときの `Failed(..)` も device model 側の
-//!   別 issue で、試験を緩めない（#3998）。
-//! - `guest/kernel/arm64-guest.config` は Virtualization.framework 用で `SERIAL_8250` などが無く、本試験の Image には使えない。
-//!
-//! virtio-block の block-read（#4014・MVM-5・MVM-1。`block-read` の initrd: `_BLOCK_INITRD`、既定
-//! `target/microvm-test-initrd/aarch64-block-read/initrd.cpio`）: backend の offset 0 に `BLOCK_SENTINEL` を置いた virtio-block 1 台を
-//! 載せ、ゲストが `/dev/vda` の先頭 32 バイトを読んで一致したときだけ出す `BLOCK_OK_MARKER` がちょうど 1 回、`BLOCK_MISMATCH_MARKER` と
-//! 既定の `MARKER` が 0 回であることを見る。virtio の SPI は FDT の既定の edge-rising と `IrqTrigger::LevelHigh` の 2 構成で起動する
-//! （FDT の trigger と HVF の線の注入方式は同じ layout から決まり、食い違えば `bind` が拒否する）。HVF の `QueueNotify` の処理
-//! （#4028）と、level の線の ACK 後の deassert / 上げ直し（#3863）が実カーネルで働くことの照合である。`InterruptACK` の後処理の結果は
-//! `RunningHvfMicroVm::interrupt_ack_counts` で読み、結果行に `acks=`・`deasserted=`・`reasserted=`・`not_applicable=`・`resets=`（`DeviceReset` 後の resample の回数。#4170・#4230）として出すだけで
-//! assert しない（判断材料。評価は #3988）。カーネルは `CONFIG_VIRTIO_MMIO`・`CONFIG_VIRTIO_BLK`・`CONFIG_BLOCK`・`CONFIG_DEVTMPFS`
-//! （`kernel_boot` の aarch64 の項と同じ）。負の対照は block デバイス無しで、不一致 marker が出る（一致 marker が block に由来する裏づけ）。
-//!
-//! 交渉結果の観測（#4289・MVM-5・MVM-1）: lib の `VcpuExitObserver::wants_values` / `on_value`（opt-in。MMIO の書き込み値を vCPU スレッドから
-//! dispatch の前に渡す。vCPU 番号は渡らない）で、観測器 `HvfBootObserver` が block の窓の `DRIVER_FEATURES`・STATUS を集計する
-//! （窓の集計と照合は `support/virtio_window.rs` で KVM の `kernel_boot.rs` と共有）。block-read の陽性 2 件は、FEATURES_OK `0x0B` が
-//! ちょうど 1 回・ビット 40（`VIRTIO_F_RING_RESET`。`docs/design/microvm-virtio-ring-reset.md`）が 0・上位ページがちょうど `0x1`
-//! （VERSION_1 のみ）・下位ページが提示集合の部分集合・DRIVER_OK `0x0F`・FAILED 0 件・QUEUE_READY=1 がちょうど 1 回であることを照合し、
-//! 結果行へ `features_ok=0x0b driver_features=0x... ring_reset=0` を足す。負の対照（block 無し）は窓が無いこと（`None`）を見る。
-//! 実機での確認は #3988（人間担当）。Agent は実行していない。
-//!
-//! 未実装（REPAIR-3）: virtio-net の `QueueNotify`（#4029）は未結線のため net は載せない。
-//! 実機での実行と記録は #3988（人間担当）。Agent は実カーネルでの起動を確かめていない（`serial-echo` と `block-read` の `/init` も未実行）。
+//! 観測: ゲストの `/init` が ns16550a の MMIO へ書く固定文字列（`MARKER`）を行単位でちょうど 1 回数え、停止理由が `StopReason::GuestShutdown`（PSCI
+//! SYSTEM_RESET → `hvc` の exit）・エラー 0 件・UART の取りこぼし 0 バイト・`ttyS0 at MMIO 0x9000000 (irq = N, ...)` の `N != 0` を照合する。期限切れで `stop`
+//! した `Requested` は合格にしない。
+//! serial-echo（#3987）: ゲストが送信 FIFO（16 バイト）の 10 倍の行を `/dev/ttyS0` へ書いて `tcdrain` し ready を出す。起動スレッドが
+//! `SerialConsole::push_input` で行を 4 回押し、ゲストが書き戻す「接頭辞 + 入力」の行がちょうど 1 回出ることで照合する（tty の ECHO
+//! は入力を返すため入力だけでは根拠にならない）。`/proc/interrupts` の `ttyS0` の行の回数は `SERIAL_RX_ROUNDS + 1` 以上増える（下限が送信バイト数 /
+//! 16 でないのは、THRE が即時に立つと 8250 のハンドラが 1 回で済むため）。
+//! vCPU 2 台の陽性: AP は PSCI CPU_ON で起動する。`ARM64_SMP_TOTAL_LINE`・`SMP_ONLINE_LINE`・`AP_BOOTED_PREFIX`（`support/guest_boot.rs`）が各ちょうど 1 行、vCPU 1 の
+//! `runs` が 1 以上（GIC つきの実機では WFI が exit しないため `exits` の下限は置かない）。`CONFIG_SMP`・`CONFIG_NR_CPUS` 2 以上が要り、cmdline の `nosmp`・
+//! `maxcpus=` は前提欠如（skip せず失敗）、`quiet` や 7 未満の `loglevel=` は行が出ず照合で落ちる。
+//! block-read（`_BLOCK_INITRD`）: `BLOCK_SENTINEL` を offset 0 に置いた virtio-block 1 台で `BLOCK_OK_MARKER` が 1 回、`BLOCK_MISMATCH_MARKER` と `MARKER` が 0 回。
+//! カーネルは `CONFIG_VIRTIO_MMIO`・`CONFIG_VIRTIO_BLK`・`CONFIG_BLOCK`・`CONFIG_DEVTMPFS`。未実装（REPAIR-3）: virtio-net の `QueueNotify`（#4029）は未結線で net
+//! は載せない。
+//! 全体期限（REPAIR-5）: `.cargo/config.toml` の watchdog は `--ignored` を素通しするため、本試験自身の `Watchdog`（超過で終了コード 124）・
+//! ポーリング期限・`stop` の期限・`recv_timeout` が層になる。前提欠如は skip せず `hvf_kernel_boot: PRECONDITION FAILED (test environment, not a regression)`
+//! で落とす。
+//! 既知のリスク: 実カーネルは合成 Image が踏まなかった exit（システムレジスタの trap・SMC・ISV=0 の data abort）を踏みうるが、`hvf_loop` は fail-closed
+//! で `Failed(..)` にする（device model 側の問題）。I-cache の clean の要否は未確認（#3988）。`guest/kernel/arm64-guest.config` は Virtualization.framework
+//! 用で本試験の Image には使えない。
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 #[path = "support/guest_boot.rs"]
@@ -117,7 +70,7 @@ const INITRD_CAP: u64 = 64 << 20;
 /// シリアル出力の蓄積上限（無制限確保の防止）。
 const OUTPUT_CAP: usize = 4 << 20;
 /// `stop` の期限（`stop` 自身の上限 60 秒以内）。
-/// 入力の遅れの比較用の基準（製品の `WFI_WAIT_MAX` を #4039 で消したため試験内に持つ）。
+/// 入力の遅れの比較用の基準（10 ms）。
 const WFI_WAIT_MAX: Duration = Duration::from_millis(10);
 const STOP_DEADLINE: Duration = Duration::from_secs(10);
 /// 外側の `recv_timeout` が内側（起動スレッドの全体）より余裕を持つための上乗せ。
@@ -292,7 +245,7 @@ struct BootPlan {
 }
 
 impl BootPlan {
-    /// virtio 無しで vCPU `vcpus` 台（既存の試験）。
+    /// virtio 無しで vCPU `vcpus` 台（block-read 以外の試験）。
     fn plain(vcpus: u32) -> Self {
         Self {
             layout: layout(vcpus),
@@ -416,7 +369,7 @@ impl Outcome {
 /// 起動スレッドの中でホスト側が行う対話。`RunningHvfMicroVm` は `!Send` なので閉包にせず、データ（`Send`）として渡して
 /// 起動スレッドの中で駆動する。`push_input` は vCPU ではないホストスレッドから呼ぶ（`hv_gic_set_spi` の非 vCPU スレッドからの経路。#3803）。
 enum Interaction {
-    /// 何もしない（既存の 2 試験と、入力を押さない負の対照）。
+    /// 何もしない（`serial-echo` の陽性以外の全試験。入力を押さない負の対照を含む）。
     None,
     /// `serial-echo` の initrd に対し、ready を見て 4 回の行を押し、書き戻しを待つ。
     SerialEcho(SerialEcho),
@@ -1091,7 +1044,7 @@ fn mvm5_3986_overall_deadline_exceeds_inner_budget() {
 }
 
 /// 試験の配置は virtio 窓 0・シリアルあり・vCPU 数の指定どおりで、FDT の virtio の割り込みの既定は edge-rising のまま
-/// （block-read の 2 構成の試験は #4014 で足した。配置は `block_layout`）。
+/// （block-read の配置は `block_layout`）。
 #[test]
 fn mvm5_3986_layout_without_virtio_is_valid() {
     let l = layout(1);

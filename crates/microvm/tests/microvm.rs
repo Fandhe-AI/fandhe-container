@@ -1,20 +1,19 @@
-//! `/dev/kvm` 実機前提の起動から停止までの結合試験（MVM-1・TASK-75.5・#700）。`--ignored` 指定時だけ走る。
+//! `/dev/kvm` 実機前提の起動から停止までの結合試験（MVM-1・TASK-75.5）。`--ignored` 指定時だけ走る。
 //! 必要環境: Linux・`/dev/kvm` の読み書き権限（`kvm` グループ等）。root は不要。
 //!
 //! 「最小デバイスモデルの microVM」とは vCPU 1 台・virtio-block 1 台・合成ペイロードの構成を指す。
-//! 実 Linux カーネルの起動完走は `tests/kernel_boot.rs`（#3771）が受け持つ。AP は本試験の範囲外。virtio-net を含む `start` と受信は
-//! `kvm_device.rs` の `kvm_device_net_rx_reaches_guest_without_kick` が受け持つ。
+//! 実 Linux カーネルの起動完走は `tests/kernel_boot.rs`、virtio-net の `start` と受信は `kvm_device.rs` の `kvm_device_net_rx_reaches_guest_without_kick` が受け持つ。
 //!
 //! 起動の観測手段: 停止後はホストからゲストの状態を読めない。そこで合成ペイロード自身に起動状態を
 //! 検証させ、結果を exit の種別の並び・exit の値（opt-in・上限つきの `BoundedRunLog`）・停止理由へ写す。
 //! ゲストは (1) RSI の boot_params の `HdrS` と `cmd_line_ptr`、(2) virtio-mmio の MagicValue と
 //! DeviceID（virtio-block）を読んで照合し、すべて一致したときだけ PIO の write を 3 回出す。
 //! ホストは `BoundedRunLog` が記録した exit の並び（`mmio, mmio, io, io, io`）、MMIO 読み出しの
-//! アドレスと長さ、PIO の port とデータ（`O`・`K`・`\n`）、`StopReason` で判定する（#3769）。
+//! アドレスと長さ、PIO の port とデータ（`O`・`K`・`\n`）、`StopReason` で判定する。
 //! 不一致は `ud2` で `GuestShutdown` になるため、「シャットダウン＝成功」とはみなさない。
 //! 負の対照は block 無しの同じペイロードで、未登録 MMIO が 0xFF 埋めとなり照合に失敗することを確かめる。
 //!
-//! aarch64（#3972）: 必要環境は aarch64 Linux・`/dev/kvm`・in-kernel GICv3・`KVM_CAP_ARM_PSCI_0_2`。合成 arm64 Image の
+//! aarch64: 必要環境は aarch64 Linux・`/dev/kvm`・in-kernel GICv3・`KVM_CAP_ARM_PSCI_0_2`。合成 arm64 Image の
 //! ゲスト（`support/arm64_image.rs` の `BOOT_CHECK_CODE`）が FDT の magic と virtio-mmio の MagicValue・DeviceID を
 //! 確かめ、全一致のときだけシリアルの THR へ `OK\n` を書き、成否に関わらず PSCI SYSTEM_OFF で止まる。
 //! ホストは exit の並び（`mmio×5, system_event`）と値・シリアル出力・`GuestShutdown` で判定する。

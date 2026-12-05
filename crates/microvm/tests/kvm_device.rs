@@ -2677,7 +2677,7 @@ fn kvm_device_start_failure_releases_resources() {
 /// MVM-1・#3734: `KVM_SET_FPU` の設定経路が効くこと（番兵の FCW の読み戻し）と、`setup_boot_vcpu` 後の FPU が
 /// fcw = 0x37F・fsw = 0・ftwx = 0 であること（`KVM_GET_FPU` の読み戻し）。
 ///
-/// MXCSR は照合しない: 実測（Linux 7.0.0-34-generic・2026-11-03）で `KVM_GET_FPU` の mxcsr は、新規 vCPU でも
+/// MXCSR は照合しない: 実測（Linux 7.0.0-34-generic）で `KVM_GET_FPU` の mxcsr は、新規 vCPU でも
 /// `KVM_SET_FPU` で 0x1F80 を書いた後でも 0 を返し（fcw は往復する）、読み戻しでは設定値を観測できなかった。
 /// 設定自体は行う（`X86FpuState::boot()` に含む）。MXCSR の観測は `KVM_GET_XSAVE` かゲストの `stmxcsr`（CPUID の設定が前提）で
 /// 後続に行う（REPAIR-3）。
@@ -2823,7 +2823,7 @@ fn kvm_device_boot_msrs_read_back_and_guest_rdmsr() {
 
 /// MVM-1・REPAIR-5・#3698: 組み立てた `MicroVm` はキューごとに ioeventfd を結ぶ（block はキュー 0、net は受信 0・送信 1）。
 /// ゲストの `QueueNotify`（キュー番号の 4 バイト書き込み）3 件は VM exit せず eventfd に数えられ、登録外の値（net へ 2）だけが
-/// MMIO exit で届く（datamatch。従来の経路）。完全一致で照合する: 一覧、最初の exit が値 2 の MMIO 書き込み、次が目印の OUT、
+/// MMIO exit で届く（datamatch。ioeventfd を介さない通常の経路）。完全一致で照合する: 一覧、最初の exit が値 2 の MMIO 書き込み、次が目印の OUT、
 /// 発火回数が 3 キューともちょうど 1（2 回目は 0）。
 #[cfg(target_arch = "x86_64")]
 #[test]

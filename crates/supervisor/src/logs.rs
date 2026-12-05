@@ -528,7 +528,7 @@ use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
@@ -730,6 +730,9 @@ pub enum PartEnd {
     Lf,
     /// LF なしの EOF で終わった（行の最後の断片）。
     Eof,
+    /// 行の途中で捨てた（行の最後の断片。内容なし。#4946）。
+    /// 送り手はこの後その行の残りを渡さない。既定の `append_part` は何も書かず、CRI ログは空の `F` で閉じる。
+    Dropped,
 }
 
 /// 1 行の断片の位置情報（SUP-7・CRI-2。#4580）。捕捉リーダーが [`LogSink::append_part`] へ渡す。
@@ -742,6 +745,8 @@ pub struct LinePart<'a> {
     pub end: PartEnd,
     /// その行の先頭断片（`index == 0` の断片）のバイト列。`index == 0` では空。
     pub head: &'a [u8],
+    /// 捕捉リーダーがこの断片を読み終えた時刻。CRI ログの行頭の時刻に使う（CRI-2。#4946）。
+    pub at: SystemTime,
 }
 
 /// sink の結果版メソッドの結果（SUP-7・CRI-2・REPAIR-4）。`Err`（以後呼ばない）と別に「受理しなかった」を返す。
@@ -766,11 +771,11 @@ pub trait LogSink: Send + Sync {
     fn append(&self, stream: StreamKind, line: &[u8]) -> Result<(), TraitError>;
 
     /// 行の断片を追記する（SUP-7・CRI-2。#4580）。`bytes` は LF を含まず長さは [`MAX_LINE_BYTES`] 以下。
-    /// 1 行の断片は `index` が 0 から 1 ずつ増えて届き、終端（[`PartEnd::Lf`]・[`PartEnd::Eof`]）の前は必ず
+    /// 1 行の断片は `index` が 0 から 1 ずつ増えて届き、終端（`Lf`・`Eof`・`Dropped`）の前は必ず
     /// [`PartEnd::Continued`]。読み取りエラーで終わった行は `Continued` しか届かず終端は来ない。
     ///
     /// 既定実装は行の終端まで追記を遅延し、現行の切り詰めと同じバイト列を [`Self::append`] へ渡す
-    /// （`Continued` では何もしない。終端で `index == 0` なら `bytes`、そうでなければ先頭断片 `part.head`）。
+    /// （`Continued`・`Dropped` では何もしない。終端で `index == 0` なら `bytes`、そうでなければ `part.head`）。
     /// `Err` の扱いと有限時間で戻ることは [`Self::append`] と同じ。
     fn append_part(
         &self,
@@ -779,7 +784,7 @@ pub trait LogSink: Send + Sync {
         part: LinePart<'_>,
     ) -> Result<(), TraitError> {
         match part.end {
-            PartEnd::Continued => Ok(()),
+            PartEnd::Continued | PartEnd::Dropped => Ok(()),
             _ if part.index == 0 => self.append(stream, bytes),
             _ => self.append(stream, part.head),
         }
@@ -1399,11 +1404,14 @@ struct LineSplitter<'a> {
     index: u64,
     /// 現在の行の先頭断片（`index > 0` の間だけ保持。行の終端・破棄・取消しで解放する）。
     head: Vec<u8>,
+    /// 直前の read が返った時刻（その read のデータから作る断片の `at`）。
+    read_at: SystemTime,
     summary: StreamSummary,
 }
 
 impl LineSplitter<'_> {
     fn feed(&mut self, chunk: &[u8]) {
+        self.read_at = SystemTime::now();
         let mut segs = chunk.split(|b| *b == b'\n').peekable();
         while let Some(seg) = segs.next() {
             let mut rest = seg;
@@ -1480,6 +1488,7 @@ impl LineSplitter<'_> {
                 index: self.index,
                 end,
                 head: if self.index == 0 { &[] } else { &self.head },
+                at: self.read_at,
             };
             // 取消しの確認と「実行中」の計上を不可分にする（要求後に新しい追記を始めない）。
             let Some(appended) = self
@@ -1614,6 +1623,7 @@ fn pump(
         buf: Vec::new(),
         index: 0,
         head: Vec::new(),
+        read_at: SystemTime::now(),
         summary: StreamSummary::default(),
     };
     let mut chunk = [0u8; READ_CHUNK_BYTES];
@@ -3254,6 +3264,7 @@ z
             index: 0,
             end: PartEnd::Lf,
             head: &[],
+            at: SystemTime::UNIX_EPOCH,
         };
         assert_eq!(
             ok.append_part_outcome(StreamKind::Stdout, b"a", p).unwrap(),

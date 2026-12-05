@@ -39,7 +39,7 @@
 #[cfg(unix)]
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
@@ -130,12 +130,17 @@ fn put_digits(buf: &mut [u8], start: usize, width: usize, mut value: i64) {
     }
 }
 
-/// 現在時刻の [`format_timestamp`]。時計がエポックより前なら 1970-01-01 に丸める（ログを止めない）。
-fn now_timestamp() -> [u8; CRI_TIMESTAMP_LEN] {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO);
-    format_timestamp(since)
+/// `at` の [`format_timestamp`]。エポックより前なら 1970-01-01 に丸める（ログを止めない）。
+fn timestamp_of(at: SystemTime) -> [u8; CRI_TIMESTAMP_LEN] {
+    format_timestamp(at.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO))
+}
+
+/// [`CriFileSink`] の `open_lines` の添字。
+fn stream_slot(stream: StreamKind) -> usize {
+    match stream {
+        StreamKind::Stdout => 0,
+        StreamKind::Stderr => 1,
+    }
 }
 
 /// 1 レコード（`<ts> <stream> <tag> <chunk>\n`）を `out` へ追記する。
@@ -172,9 +177,9 @@ pub fn encode_records(
 /// 捕捉側の 1 断片（[`LogSink::append_part`] の `bytes`。LF 抜き）を CRI のレコード列へ符号化して `out` へ追記する
 /// （純関数。containerd v2.1.0 の `redirectLogs` と同じ規則。CRI-2・SUP-7・#4582）。
 ///
-/// [`CRI_LOG_CHUNK_BYTES`] ごとに分け、`end` が [`PartEnd::Lf`] のときだけ最後のチャンクを `F`、それ以外
-/// （[`PartEnd::Continued`]・[`PartEnd::Eof`]・将来の変種）は全チャンクを `P` にする。空の `bytes` は `Lf` なら
-/// 内容なしの `F` 1 件（空行）、それ以外は何も書かない（空の `P` は雑音になるため。捕捉側は渡さない入力への防御）。
+/// [`CRI_LOG_CHUNK_BYTES`] ごとに分け、`end` が `Lf`・`Dropped` のときだけ最後のチャンクを `F`、それ以外
+/// （[`PartEnd::Continued`]・[`PartEnd::Eof`]・将来の変種）は全チャンクを `P` にする。空の `bytes` は `Lf`・`Dropped`
+/// なら内容なしの `F` 1 件（空行・捨てた行の終端）、それ以外は何も書かない（空の `P` は雑音になるため）。
 /// 呼び出し側が LF を含む入力を弾いておくこと（[`CriFileSink`] の `append_part` が拒否する）。
 pub fn encode_part_records(
     stream: StreamKind,
@@ -185,11 +190,11 @@ pub fn encode_part_records(
 ) {
     // `PartEnd` は non_exhaustive: 未知の変種は行の終端と見なさず `P`（続きがあるものとして扱う）にする。
     let last_tag = match end {
-        PartEnd::Lf => b'F',
+        PartEnd::Lf | PartEnd::Dropped => b'F',
         _ => b'P',
     };
     if bytes.is_empty() {
-        if end == PartEnd::Lf {
+        if last_tag == b'F' {
             push_record(stream, b'F', bytes, timestamp, out);
         }
         return;
@@ -241,6 +246,9 @@ pub fn deny_elevated_capabilities(status: &str) -> Result<(), TraitError> {
 /// `flush` で書き出す。書き込みに失敗したら失敗状態に固定し、以後の `append` は `Err` を返す（再書き込みで重複を作らない）。
 pub struct CriFileSink {
     inner: Mutex<Inner>,
+    /// ストリームごとに、最後に書いたレコードが `P` か（閉じていない行がある。添字は [`stream_slot`]）。
+    /// 書き込みの間も保持する。ロックの順は `open_lines` → `inner`。
+    open_lines: Mutex<[bool; 2]>,
     /// 開いたパス（`reopen` が同じパスを開き直す。`ReopenContainerLog`。CRI-2・#4652）。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     path: std::path::PathBuf,
@@ -805,6 +813,7 @@ impl CriFileSink {
                 remaining: max_bytes.saturating_sub(len),
                 id,
             }),
+            open_lines: Mutex::new([false; 2]),
             path,
             max_bytes,
             notices: std::sync::atomic::AtomicU64::new(0),
@@ -1222,14 +1231,20 @@ impl LogSink for CriFileSink {
         if line.contains(&b'\n') {
             return Err(invalid("log line must not contain a line feed"));
         }
-        let mut records = Vec::with_capacity(line.len() + CRI_TIMESTAMP_LEN + 8);
-        encode_records(stream, line, &now_timestamp(), &mut records);
-        self.write_records(&records)
+        let whole = LinePart {
+            index: 0,
+            end: PartEnd::Lf,
+            head: &[],
+            at: SystemTime::now(),
+        };
+        self.append_part(stream, line, whole)
     }
 
     /// 捕捉リーダーが渡す断片を `P` / `F` で書く（#4582・CRI-2・SUP-7）。LF を含む入力と [`MAX_LINE_BYTES`] を超える入力は
     /// 確保の前に `InvalidArgument` で拒否する（契約違反を黙って欠落させない。文言は固定で入力を含めない。ERR-1）。
-    /// 総量の上限・失敗状態の扱いは [`Self::append`] と同じ（1 断片分の全部か無しか）。
+    /// 書き込みは 1 断片分（先に書く閉じの `F` を含む）の全部か無しか。
+    /// 行頭（`index == 0`）で同じストリームの前の行が `P` のままなら、空の `F` で先に閉じる（`reopen` をまたいでも保つ）。
+    /// `Dropped` は開いた行を閉じるだけで、閉じる行が無ければ何も書かない（空行を足さない）。
     fn append_part(
         &self,
         stream: StreamKind,
@@ -1242,13 +1257,39 @@ impl LogSink for CriFileSink {
         if bytes.contains(&b'\n') {
             return Err(invalid("log line must not contain a line feed"));
         }
-        let mut records = Vec::with_capacity(bytes.len() + CRI_TIMESTAMP_LEN + 8);
-        // 1 断片に 1 時刻（containerd と同じ）。
-        encode_part_records(stream, bytes, part.end, &now_timestamp(), &mut records);
+        let mut open = self
+            .open_lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let slot = stream_slot(stream);
+        let was_open = open.get(slot).copied().unwrap_or(false);
+        let at = timestamp_of(part.at);
+        let mut records = Vec::with_capacity(bytes.len() + 2 * (CRI_TIMESTAMP_LEN + 8));
+        // 行頭で前の行が `P` のまま（読み取りエラー・取消し・EOF の後の再起動）なら、空の `F` で先に閉じる。
+        let close_stale = part.index == 0 && was_open;
+        if close_stale {
+            encode_part_records(stream, &[], PartEnd::Dropped, &at, &mut records);
+        }
+        // `close_stale` で閉じた後の `Dropped` は、二つ目の空の `F` を書かない。
+        let closed_only =
+            part.end == PartEnd::Dropped && bytes.is_empty() && !(was_open && !close_stale);
+        // 1 断片に 1 時刻（containerd と同じ）。時刻は捕捉時刻（#4946）。
+        if !closed_only {
+            encode_part_records(stream, bytes, part.end, &at, &mut records);
+        }
         if records.is_empty() {
             return Ok(());
         }
-        self.write_records(&records)
+        self.write_records(&records)?;
+        // `Continued`・`Eof` は内容があれば `P` を書いたので開いたまま。空なら前の状態（閉じた分を除く）のまま。
+        let now_open = match part.end {
+            PartEnd::Lf | PartEnd::Dropped => false,
+            _ => !bytes.is_empty() || (was_open && !close_stale),
+        };
+        if let Some(o) = open.get_mut(slot) {
+            *o = now_open;
+        }
+        Ok(())
     }
 
     fn flush(&self) -> Result<(), TraitError> {
@@ -1935,6 +1976,7 @@ mod tests {
             index: 0,
             end: PartEnd::Lf,
             head: &[],
+            at: SystemTime::UNIX_EPOCH,
         };
         assert_eq!(
             tee.append_part_outcome(StreamKind::Stdout, b"a", whole)

@@ -1,28 +1,27 @@
-//! ゲスト物理アドレス（GPA / IPA）の幅と最上位 GPA の照合（MVM-1・MVM-5・ERR-1。#4106・#4227）。
+//! ゲスト物理アドレス（GPA / IPA）の幅と最上位 GPA の照合（MVM-1・MVM-5・ERR-1）。
 //!
-//! 役割: 「VM が実際に使えるアドレス幅」と「レイアウトの最上位 GPA（終端・排他）」を、VM 資源を作る前に突き合わせる
-//! OS 非依存の純関数群。KVM・HVF のどちらも呼ばないので、既定のテスト集合（Linux x86_64 の PR CI）で境界値を照合できる。
+//! 役割: 「VM が実際に使えるアドレス幅」と「レイアウトの最上位 GPA（終端・排他）」を、VM 資源を作る前に突き合わせる OS 非依存の純関数群。
+//! KVM・HVF のどちらも呼ばないので、既定のテスト集合（Linux x86_64 の PR CI）で境界値を照合できる。
 //!
 //! 呼び出し元（いずれも VM fd / `hv_vm_create` より前。失敗しても後始末は要らない）:
-//! - x86_64（KVM）: `microvm::MicroVm::assemble` が CPUID leaf 0x8000_0008 の EAX\[7:0\] で [`check_gpa_fits`]（#4106）
-//! - aarch64（KVM）: 同 `assemble` が `KVM_CAP_ARM_VM_IPA_SIZE` の応答を [`kvm_arm64_type0_ipa_bits`] で幅に直し、
-//!   [`check_gpa_fits`] で `Arm64Layout::max_region_end` と照合する（#4227）
-//! - macOS（HVF）: `HvfMicroVm::assemble` が `hv_vm_config_get_default_ipa_size` の応答を [`hvf_ipa_bits`] で検査し、
-//!   [`check_gpa_fits`] で `Arm64Layout::max_region_end` と照合する（#4227）
+//! - x86_64（KVM）: `microvm::MicroVm::assemble` が CPUID leaf 0x8000_0008 の EAX\[7:0\] で [`check_gpa_fits`]
+//! - aarch64（KVM）: 同 `assemble` が `KVM_CAP_ARM_VM_IPA_SIZE` の応答を [`kvm_arm64_type0_ipa_bits`] で幅に直し、[`check_gpa_fits`] で
+//!   `Arm64Layout::max_region_end` と照合する
+//! - macOS（HVF）: `HvfMicroVm::assemble` が `hv_vm_config_get_default_ipa_size` の応答を [`hvf_ipa_bits`] で検査し、[`check_gpa_fits`] で
+//!   `Arm64Layout::max_region_end` と照合する
 //!
 //! # 方針
 //! - 超過はホストの能力に依存する失敗で、構成の誤り（`InvalidArgument`）ではなく `FailedPrecondition`。
-//! - カーネル・フレームワークの応答は外部入力として扱う。非対応・負・異常値は幅として使わず拒否する（fail-closed。
-//!   「36 bit とみなす」ような縮退はしない）。
+//! - カーネル・フレームワークの応答は外部入力として扱う。非対応・負・異常値は幅として使わず拒否する（fail-closed。「36 bit とみなす」ような縮退はしない）。
 //! - エラーの message は固定文で、幅・アドレス・シンボル名は載せない（ERR-1）。
 //!
-//! # 一次情報（Linux v6.12。2026-11 に原文で確認）
+//! # 一次情報（Linux v6.12）
 //! - `include/uapi/linux/kvm.h`: `KVM_CAP_ARM_VM_IPA_SIZE` は 165。
 //! - `arch/arm64/kvm/arm.c` の `kvm_vm_ioctl_check_extension`: 応答は `get_kvm_ipa_limit()`（ホストの IPA 上限のビット数）。
 //! - `arch/arm64/include/asm/kvm_mmu.h`: `KVM_PHYS_SHIFT` は 40（machine type 0 の既定幅）。
-//! - `arch/arm64/kvm/mmu.c` の `kvm_init_stage2_mmu`: type 0 では `KVM_PHYS_SHIFT > kvm_ipa_limit` のとき `-EINVAL`
-//!   （切り詰めない）。pKVM（`is_protected_kvm_enabled`）では `kvm_ipa_limit` 全体を使うが、ここでは 40 未満を一律に拒否する
-//!   安全側に倒す。明示指定（`KVM_VM_TYPE_ARM_IPA_SIZE(n)`）は `ARM64_MIN_PARANGE_BITS`（32）以上・上限以下。
+//! - `arch/arm64/kvm/mmu.c` の `kvm_init_stage2_mmu`: type 0 では `KVM_PHYS_SHIFT > kvm_ipa_limit` のとき `-EINVAL`（切り詰めない）。
+//!   pKVM（`is_protected_kvm_enabled`）では `kvm_ipa_limit` 全体を使うが、ここでは 40 未満を一律に拒否する安全側に倒す。
+//!   明示指定（`KVM_VM_TYPE_ARM_IPA_SIZE(n)`）は `ARM64_MIN_PARANGE_BITS`（32）以上・上限以下。
 //! - Apple: `hv_vm_config_get_default_ipa_size(uint32_t *)` は macOS 13.0 以降。
 //!   <https://developer.apple.com/documentation/hypervisor/hv_vm_config_get_default_ipa_size(_:)>
 //!

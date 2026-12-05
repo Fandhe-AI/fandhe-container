@@ -1,22 +1,20 @@
 //! `KVM_RUN` の VM exit の型と、`kvm_run` 領域のバイト列からの復号（TASK-74.4.1・MVM-1。OS 非依存）。
 //!
-//! `device::VcpuFd::run_once` が `KVM_RUN` の戻り後に `decode_exit` を呼び、vCPU fd に mmap した
-//! `kvm_run` 領域（`linux/kvm.h` の `struct kvm_run`）を [`VcpuExit`] へコピーして返す。OS 非依存にしてあるのは、
-//! TASK-74.4.2（#883。`crate::dispatch` が exit を各デバイスモデルへ振り分ける）が KVM なしで単体テストできるようにするため。
+//! `device::VcpuFd::run_once` が `KVM_RUN` の戻り後に `decode_exit` を呼び、vCPU fd に mmap した `kvm_run` 領域（`linux/kvm.h` の
+//! `struct kvm_run`）を [`VcpuExit`] へコピーして返す。OS 非依存なのは、`crate::dispatch`（exit を各デバイスモデルへ振り分ける）を
+//! KVM なしで単体テストできるようにするため。
 //!
 //! # 応答の書き戻し（TASK-74.4.2・MVM-1）
-//! ゲストの読み出し（IN・MMIO read）は、次の `KVM_RUN` の前に応答値を `kvm_run` 領域へ書かないと完了しない。
-//! `complete_io_in` / `complete_mmio_read` が領域の exit を読み直して種別・向き・長さを照合してから書く
-//! （不一致は fail-closed）。呼び出しは `device::VcpuFd::handle_exit` が担う。
+//! ゲストの読み出し（IN・MMIO read）は、次の `KVM_RUN` の前に応答値を `kvm_run` 領域へ書かないと完了しない。`complete_io_in` /
+//! `complete_mmio_read` が領域の exit を読み直して種別・向き・長さを照合してから書く（不一致は fail-closed）。呼び出しは `device::VcpuFd::handle_exit` が担う。
 //!
 //! # 未実装（REPAIR-3）
 //! - vCPU の外部からの停止（TASK-75）
 //!
 //! # 外部入力としての検証
-//! `kvm_run` 領域の内容はカーネル（と間接的にゲスト）が書いた値であり、各フィールドを検証してから使う
-//! （coding-rust.md「エラーハンドリング」）。`size` は 1 / 2 / 4、`count` は 1 以上、`data_offset + size * count` は
-//! 領域内かつ `data_offset >= sizeof(struct kvm_run)`（ヘッダ・exit union を IO データとして読み書きさせない。
-//! 防御の深さ）、MMIO の `len` は 1..=8。違反は [`MicrovmErrorCode::Internal`] の `malformed KVM exit` で返す。
+//! `kvm_run` 領域の内容はカーネル（と間接的にゲスト）が書いた値であり、各フィールドを検証してから使う（coding-rust.md「エラーハンドリング」）。
+//! `size` は 1 / 2 / 4、`count` は 1 以上、`data_offset + size * count` は領域内かつ `data_offset >= sizeof(struct kvm_run)`
+//! （ヘッダ・exit union を IO データとして読み書きさせない。防御の深さ）、MMIO の `len` は 1..=8。違反は [`MicrovmErrorCode::Internal`] の `malformed KVM exit` で返す。
 
 use crate::error::{MicrovmError, MicrovmErrorCode};
 use crate::stop::StopReason;
@@ -41,7 +39,7 @@ const KVM_EXIT_SHUTDOWN: u32 = 8;
 const KVM_EXIT_FAIL_ENTRY: u32 = 9;
 const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
 /// `KVM_EXIT_SYSTEM_EVENT`（Linux v6.12 `include/uapi/linux/kvm.h`。arch 共通の値）。aarch64 では in-kernel PSCI の
-/// SYSTEM_OFF / SYSTEM_RESET がこの exit で戻る（#3896・MVM-1）。`libc` に対応物が無く、具体値の試験で固定する（照合の追跡は #3664）。
+/// SYSTEM_OFF / SYSTEM_RESET がこの exit で戻る（MVM-1）。`libc` に対応物が無く、具体値の試験で固定する（照合の追跡は #3664）。
 pub(crate) const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
 /// `KVM_SYSTEM_EVENT_SHUTDOWN`（ゲストの電源断要求。PSCI SYSTEM_OFF）。v6.12 `linux/kvm.h`。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

@@ -1,7 +1,7 @@
 //! vCPU ループの終了理由 [`StopReason`]（OS 非依存・`unsafe` なし。MVM-1・MVM-5・REPAIR-5）。
 //!
 //! Linux の KVM バックエンド（`microvm`）と macOS の Hypervisor.framework バックエンド（`hvf_loop`・`hvf::vcpu`。
-//! TASK-192.9・#3791）が同じ語彙で終了理由を報告するため、`microvm` から移した（#3791）。`microvm` は互換のため
+//! TASK-192.9）が同じ語彙で終了理由を報告するため、`microvm` から移した。`microvm` は互換のため
 //! `microvm::StopReason` として再公開する。variant と [`StopReason::as_str`] の固定名は移動前と同一で、変えない。
 
 use crate::error::MicrovmErrorCode;
@@ -32,7 +32,7 @@ impl StopReason {
     }
 }
 
-/// VM ごとの unmap 系の失敗件数（drop の経路のみ。停止・解放の集約行に出す。#4382・#4411・#4439・MVM-1・MVM-5・REPAIR-4）。
+/// VM ごとの unmap 系の失敗件数（drop の経路のみ。停止・解放の集約行に出す。#4382・MVM-1・MVM-5・REPAIR-4）。
 /// OS 非依存（`unsafe` なし）。munmap 用（`unmap_failures=`）と HVF の `hv_vm_unmap` 用（`vm_unmap_failures=`）を
 /// 別インスタンスで持ち、混ぜない。
 ///
@@ -77,7 +77,7 @@ mod tests {
         );
     }
 
-    /// MVM-5・REPAIR-4: 失敗件数は 0 から数える（#4411）。
+    /// MVM-5・REPAIR-4: 失敗件数は 0 から数える。
     #[test]
     fn mvm5_4411_unmap_tally_counts() {
         let t = UnmapTally::default();

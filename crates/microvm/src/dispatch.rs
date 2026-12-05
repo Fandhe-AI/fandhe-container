@@ -1,22 +1,20 @@
 //! VM exit（MMIO / ポート I/O）のデバイスモデルへの振り分け（TASK-74.4.2・MVM-1・MVM-4・MS-7。OS 非依存）。
 //!
-//! `device::VcpuFd::handle_exit` が `run_once` の戻り値（[`VcpuExit`]）を [`ExitDispatcher::dispatch`] へ渡し、
-//! 登録済みの [`MmioDevice`]（virtio-mmio のトランスポートなど）または [`PortIoDevice`] へ相対オフセットで届ける。
-//! ゲストの読み出し（IN・MMIO read）の応答は [`DispatchOutcome::read_response`] で取り出し、呼び出し側が
-//! `kvm_run` 領域へ書き戻す（`crate::exit::complete_io_in` / `complete_mmio_read`）。OS 非依存にしてあるのは、
-//! KVM なしで振り分けの規則を単体テストするため。`unsafe` は使わない。
+//! `device::VcpuFd::handle_exit` が `run_once` の戻り値（[`VcpuExit`]）を [`ExitDispatcher::dispatch`] へ渡し、登録済みの [`MmioDevice`]
+//! （virtio-mmio のトランスポートなど）または [`PortIoDevice`] へ相対オフセットで届ける。ゲストの読み出し（IN・MMIO read）の応答は
+//! [`DispatchOutcome::read_response`] で取り出し、呼び出し側が `kvm_run` 領域へ書き戻す（`crate::exit::complete_io_in` / `complete_mmio_read`）。
+//! OS 非依存なのは、KVM なしで振り分けの規則を単体テストするため。`unsafe` は使わない。
 //!
 //! # 外部入力の扱い
-//! アドレス・ポート・長さ・回数はゲストが間接的に決める非信頼入力。範囲検査は checked 演算と `get()` で行い、
-//! 添字アクセス・`unwrap` を使わない。どのデバイスにも当たらないアクセス（空きポートの探査など）はゲストの
-//! 正常動作なのでホストのエラーにせず、読み出しは全バイト `0xFF`、書き込みは捨てて
-//! [`DispatchOutcome::Unhandled`] で返す（REPAIR-4 で呼び出し元が観測できる）。ホスト側の矛盾
-//! （登録の誤り・MMIO / IO 以外の exit を渡す）は [`MicrovmError`]。
+//! アドレス・ポート・長さ・回数はゲストが間接的に決める非信頼入力。範囲検査は checked 演算と `get()` で行い、添字アクセス・`unwrap` を使わない。
+//! どのデバイスにも当たらないアクセス（空きポートの探査など）はゲストの正常動作なのでホストのエラーにせず、読み出しは全バイト `0xFF`、
+//! 書き込みは捨てて [`DispatchOutcome::Unhandled`] で返す（REPAIR-4 で呼び出し元が観測できる）。ホスト側の矛盾（登録の誤り・
+//! MMIO / IO 以外の exit を渡す）は [`MicrovmError`]。
 //!
 //! # 未実装（REPAIR-3）
-//! virtqueue の処理（TASK-74.2.2・74.3.1）・割り込み配送（virtio-block は `crate::interrupt`・TASK-74.2.3、virtio-net は `crate::interrupt::complete_net_notify`・TASK-74.3.2）は、
-//! [`MmioAccess::Write`] の `QueueNotify` 等を受けた呼び出し元が後続 TASK で行う。COM1 の UART（`crate::uart`）は `microvm::DeviceBus` が登録済み（#3740）。他の PIO の具体デバイス
-//! （PIT・RTC 等）は未実装。
+//! virtqueue の処理（TASK-74.2.2・74.3.1）・割り込み配送（virtio-block は `crate::interrupt`・TASK-74.2.3、virtio-net は
+//! `crate::interrupt::complete_net_notify`・TASK-74.3.2）は、[`MmioAccess::Write`] の `QueueNotify` 等を受けた呼び出し元が後続 TASK で行う。
+//! COM1 の UART（`crate::uart`）は `microvm::DeviceBus` が登録済み。他の PIO の具体デバイス（PIT・RTC 等）は未実装。
 
 use crate::error::{MicrovmError, MicrovmErrorCode};
 use crate::exit::{IoDirection, VcpuExit};
@@ -404,7 +402,7 @@ impl ExitDispatcher {
 }
 
 /// MMIO 表の合計（virtio + シリアル）が [`MAX_BUS_DEVICES`] に収まるか、資源（VM fd 等）を作る前に検査する
-/// （MVM-1・MVM-5・#3898・#3882）。aarch64 はシリアルも virtio と同じ MMIO 表に載るため、有効なら 1 枠使う。
+/// （MVM-1・MVM-5）。aarch64 はシリアルも virtio と同じ MMIO 表に載るため、有効なら 1 枠使う。
 /// 超過は `InvalidArgument`。macOS（`hvf_abi::check_assemble_input`）と KVM aarch64（`plan_layout_arm64`）が共有する。
 pub fn check_mmio_bus_capacity(virtio_count: usize, serial: bool) -> Result<(), MicrovmError> {
     check_mmio_bus_capacity_with_limit(virtio_count, serial, MAX_BUS_DEVICES)

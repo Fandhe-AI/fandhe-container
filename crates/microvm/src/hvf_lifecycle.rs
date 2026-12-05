@@ -1,42 +1,38 @@
-//! macOS microVM の停止と資源の解放順序の OS 非依存コア（TASK-192.16・#3798・MVM-5・MVM-1・REPAIR-5）。`unsafe` なし。
+//! macOS microVM の停止と資源の解放順序の OS 非依存コア（TASK-192.16・MVM-5・MVM-1・REPAIR-5）。`unsafe` なし。
 //!
 //! 役割: `hvf::microvm` の `RunningHvfMicroVm::stop` と、stop を経ない drop の両方が通る「vCPU スレッドを期限つきで止める →
-//! 止まったと確かめられたときだけ資源を決まった順で解放する」手順を 1 か所に置く。`hv_*` を呼ばないため、`LoopHandle` と偽の
-//! 資源（drop の順を記録する型）で Linux の PR CI でも単体試験が走る（macOS の PR CI は型検査のみ）。
-//! 呼び出し元は `hvf::microvm`（macOS かつ aarch64 限定）。終了理由の語彙は Linux 版（`microvm::RunningMicroVm::stop`・#887）と
-//! 共有の `crate::stop::StopReason`、停止の期限の上限も Linux の `STOP_DEADLINE_MAX` と同じ 60 秒（[`VCPU_STOP_DEADLINE_MAX`]）。
+//! 止まったと確かめられたときだけ資源を決まった順で解放する」手順を 1 か所に置く。`hv_*` を呼ばないため、`LoopHandle` と偽の資源
+//! （drop の順を記録する型）で Linux の PR CI でも単体試験が走る（macOS の PR CI は型検査のみ）。呼び出し元は `hvf::microvm`
+//! （macOS かつ aarch64 限定）。終了理由の語彙は Linux 版と共有の `crate::stop::StopReason`、停止の期限の上限も Linux の
+//! `STOP_DEADLINE_MAX` と同じ 60 秒（[`VCPU_STOP_DEADLINE_MAX`]）。
 //!
 //! # 解放順序（[`stop_and_release`]）
 //! 1. 停止要求を立てて kick（`hv_vcpus_exit`）し、vCPU スレッドの報告を期限まで待つ（待つ間も kick し直す。`LoopHandle::stop`）。
-//!    スレッドは実行ループを抜けたら、owning thread 自身で vCPU を `hv_vcpu_destroy` し、続けて捕捉していた `Arc<VmWithGic>` を
-//!    落としてから報告を送る。つまり `Ok` で戻った時点で vCPU は破棄済みで、スレッド側の VM への参照も無い。
-//!    止まりを確かめる対象は vCPU 群と、RAM に触る補助スレッド（macOS の受信ポーラー `hvf-net-rx`。[`StopWithAux`]。#4030）。
-//!    補助スレッドは kick（世代番号の通知）で即座に起き、期限は vCPU と共有（下限 [`AUX_STOP_MIN`]）。スレッドは終了の直前に
-//!    transport・RAM のスロットの clone・割り込み線を落としてから報告する。
+//!    スレッドは実行ループを抜けたら、owning thread 自身で vCPU を `hv_vcpu_destroy` し、続けて捕捉していた `Arc<VmWithGic>` を落としてから
+//!    報告を送る。つまり `Ok` で戻った時点で vCPU は破棄済みで、スレッド側の VM への参照も無い。止まりを確かめる対象は vCPU 群と、
+//!    RAM に触る補助スレッド（macOS の受信ポーラー `hvf-net-rx`。[`StopWithAux`]）。補助スレッドは kick（世代番号の通知）で即座に起き、
+//!    期限は vCPU と共有（下限 [`AUX_STOP_MIN`]）。終了の直前に transport・RAM のスロットの clone・割り込み線を落としてから報告する。
 //! 2. `Ok` のときだけ、デバイス → ゲスト RAM → VM の順に drop する。
 //!    - デバイス: `GicSpiLine` の保持と dispatcher を VM より先に落とす。VM の破棄後に古い線から注入されないことは、`VmWithGic` の
 //!      生存フラグでも守られる（二重の防御）。
 //!    - ゲスト RAM: `GuestMapping` の drop は `hv_vm_unmap` が成功したときだけ backing を munmap する（失敗ならリークする）。
-//!      対応付けは `Arc<HvVm>` を保持するため、unmap は必ず `hv_vm_destroy` より前になる。unmap の後でなければ munmap しない
-//!      （ゲストがまだ書けうるメモリを解放しない）。
+//!      対応付けは `Arc<HvVm>` を保持するため、unmap は必ず `hv_vm_destroy` より前になる。
 //!    - VM: 最後の `Arc<VmWithGic>` の drop が GIC とともに `hv_vm_destroy` を行い、成功したら「1 プロセス 1 VM」の占有を戻す。
 //! 3. 期限切れ（`TIMEOUT`）・`Internal` で止まりを確かめられなかったときは、ゲスト RAM を解放せず、手放すだけにする
-//!    （[`ReleaseMemory::detach`]）。vCPU スレッドが [`drop_vcpu_thread_state`] で自分の保持（vCPU の破棄 → デバイス参照 →
-//!    スロットの clone → VM）を順に落とすと、最後の `Arc` の drop で unmap → munmap、続いて `hv_vm_destroy` が走る（#4032）。
-//!    切り離した vCPU スレッドが終わるまでは何も解放されず、終わった後に 1 回ずつ回収される。呼び出し元の契約は、全 vCPU スレッドが
-//!    スロットの clone と VM の `Arc` を持ち、vCPU を破棄した後に落とすこと（`hvf::vcpu::ExitHandlers::guest_memory`）。
-//!    #4034 の実機確認では、切り離した vCPU スレッドの終了後に `op=hvf.vm_unmap outcome=error` が出ず、同じプロセスで VM を作り直せた
-//!    （`hv_vm_destroy` が失敗すると排他を戻さないため、作り直せたことは destroy の成功を意味する。間接の根拠）。回収がそのスレッドの上で
-//!    成功したことを直接示す行（`op=hvf.deferred_reclaim`）は #4146 で足した。次の実機確認で照合する。
-//!    例外: 補助スレッドの停止を確かめられなかった場合（[`StopOutcome::aux_unconfirmed`]。#4030）は、補助が RAM をまだ触りうるため遅延回収に回さず
+//!    （[`ReleaseMemory::detach`]）。vCPU スレッドが [`drop_vcpu_thread_state`] で自分の保持（vCPU の破棄 → デバイス参照 → スロットの clone → VM）を
+//!    順に落とすと、最後の `Arc` の drop で unmap → munmap、続いて `hv_vm_destroy` が走る。切り離した vCPU スレッドが終わるまでは何も
+//!    解放されず、終わった後に 1 回ずつ回収される（成功は行 `op=hvf.deferred_reclaim`）。呼び出し元の契約は、全 vCPU スレッドがスロットの clone と
+//!    VM の `Arc` を持ち、vCPU を破棄した後に落とすこと（`hvf::vcpu::ExitHandlers::guest_memory`）。
+//!    例外: 補助スレッドの停止を確かめられなかった場合（[`StopOutcome::aux_unconfirmed`]）は、補助が RAM をまだ触りうるため遅延回収に回さず
 //!    RAM をリークする（`mem::forget`）。
-//!    例外: `release_devices` の失敗（デバイスの保持者が lock を持つ。期限切れの経路でも手放しの前に確かめ、失敗なら回収に回さない）では、デバイス → RAM → VM の順を強制できないため、従来どおり
-//!    RAM をリークする（`mem::forget`）。RAM の取得失敗（`take_within` の期限切れ・毒化）も、vCPU は停止確認済みで lock を持つ
-//!    のがホスト側のスレッドのため、`GuestMemorySlot` 側でリークする（別の経路。見直しは本 issue の範囲外）。
+//!    例外: `release_devices` の失敗（デバイスの保持者が lock を持つ。期限切れの経路でも手放しの前に確かめ、失敗なら回収に回さない）では、
+//!    デバイス → RAM → VM の順を強制できないため RAM をリークする（`mem::forget`）。RAM の取得失敗（`take_within` の期限切れ・毒化）も、
+//!    vCPU は停止確認済みで lock を持つのがホスト側のスレッドのため、`GuestMemorySlot` 側でリークする。
 //!
-//! # 複数 vCPU（#3884）
-//! 止まりの確認は「N 台すべてが報告した」こと（`hvf_loop::stop_all`。parked の AP を含む）。1 台でも確かめられなければ RAM を
-//! 手放すだけにし、残った vCPU スレッドの終了後に回収する（#4032）。AP の exit（SYSTEM_OFF・fail-closed の停止）は `VcpuSet::is_finished` が VM 全体の終了として伝え、停止時の集約でその理由を返す（#3891）。
+//! # 複数 vCPU
+//! 止まりの確認は「N 台すべてが報告した」こと（`hvf_loop::stop_all`。parked の AP を含む）。1 台でも確かめられなければ RAM を手放すだけにし、
+//! 残った vCPU スレッドの終了後に回収する。AP の exit（SYSTEM_OFF・fail-closed の停止）は `VcpuSet::is_finished` が VM 全体の終了として伝え、
+//! 停止時の集約でその理由を返す。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +52,7 @@ pub trait VcpuStopper {
     /// 停止を要求し、`deadline` まで終了報告を待つ。`Ok` で戻った時点で vCPU は破棄済みであること。
     fn stop(self, deadline: Duration) -> Result<VcpuSetStopReport, MicrovmError>;
 
-    /// [`VcpuStopper::stop`] に加え、補助スレッドの停止を確かめられなかったか（`aux_unconfirmed`）を返す（#4030・#4032）。
+    /// [`VcpuStopper::stop`] に加え、補助スレッドの停止を確かめられなかったか（`aux_unconfirmed`）を返す。
     ///
     /// 補助を持たない実装は既定のまま（常に `false`）。補助の停止が未確認なら、補助がゲスト RAM をまだ触りうるため、
     /// vCPU スレッドの終了後の遅延回収に回さず RAM を解放しない（[`stop_and_release`]）。
@@ -86,7 +82,7 @@ impl<K: VcpuKick> VcpuStopper for LoopHandle<K> {
     }
 }
 
-/// vCPU 以外で、ゲスト RAM とデバイスに触るスレッド（受信ポーラー `hvf-net-rx`。#4030）の期限つきの停止口。
+/// vCPU 以外で、ゲスト RAM とデバイスに触るスレッド（受信ポーラー `hvf-net-rx`）の期限つきの停止口。
 ///
 /// `Ok` で戻った時点で、そのスレッドが持つ資源（transport・RAM のスロットの clone・割り込み線）は解放済みであること。
 pub trait AuxStopper {
@@ -94,10 +90,10 @@ pub trait AuxStopper {
     fn stop(self, deadline: Duration) -> Result<StopReason, MicrovmError>;
 }
 
-/// 補助スレッドの停止に与える下限（vCPU の停止で期限を使い切っていても、起こして報告を受ける分だけは試みる。#4030）。
+/// 補助スレッドの停止に与える下限（vCPU の停止で期限を使い切っていても、起こして報告を受ける分だけは試みる）。
 pub const AUX_STOP_MIN: Duration = Duration::from_millis(100);
 
-/// vCPU 群と補助スレッド（受信ポーラー）をまとめて止める [`VcpuStopper`]（#4030・MVM-5・MVM-1・REPAIR-5）。
+/// vCPU 群と補助スレッド（受信ポーラー）をまとめて止める [`VcpuStopper`]（MVM-5・MVM-1・REPAIR-5）。
 ///
 /// [`stop_and_release`] の解放順（devices、memory、vm）は変えず、その前段の「止まりを確かめる」対象に補助スレッドを足す。
 /// 先に vCPU を止め、続けて残り時間（下限 [`AUX_STOP_MIN`]）で補助スレッドを止める。どちらかが `Err` なら `Err`
@@ -117,7 +113,7 @@ impl<S: VcpuStopper, A: AuxStopper> VcpuStopper for StopWithAux<S, A> {
         self.stop_detailed(deadline).result
     }
 
-    /// 補助の停止が `Err` なら `aux_unconfirmed` を立てる（vCPU 側の結果より優先して RAM を解放しない。#4030）。
+    /// 補助の停止が `Err` なら `aux_unconfirmed` を立てる（vCPU 側の結果より優先して RAM を解放しない）。
     fn stop_detailed(self, deadline: Duration) -> StopOutcome {
         let started = std::time::Instant::now();
         let vcpu_result = self.vcpus.stop(deadline);
@@ -151,7 +147,7 @@ pub trait ReleaseDevices {
     fn release_devices(&mut self, deadline: Duration) -> Result<(), MicrovmError>;
 }
 
-/// ゲスト RAM の解放を期限つきで試みる口（`GuestMemorySlot` が実装する。REPAIR-5・MVM-5・#4092）。
+/// ゲスト RAM の解放を期限つきで試みる口（`GuestMemorySlot` が実装する。REPAIR-5・MVM-5）。
 ///
 /// vCPU の停止を確かめた後に呼ぶ。vCPU スレッドが RAM の lock を持ったまま戻らない場合に備え、取得は `deadline` で打ち切り、
 /// 取れなければリークして `DeadlineExceeded` を返す。
@@ -159,7 +155,7 @@ pub trait ReleaseMemory {
     /// `deadline` まで試みて RAM を手放す。手放せなければ（リークして）`DeadlineExceeded`。
     fn release_memory(self, deadline: Duration) -> Result<(), MicrovmError>;
 
-    /// vCPU の停止を確かめられなかったときに呼ぶ。ゲストが書きうる中身を解放せずに、この参照だけを手放す（#4032）。
+    /// vCPU の停止を確かめられなかったときに呼ぶ。ゲストが書きうる中身を解放せずに、この参照だけを手放す。
     ///
     /// 共有型（`GuestMemorySlot`）は `Arc` を 1 つ減らすだけで、中身は最後の保持者（切り離した vCPU スレッド）の drop で
     /// 1 回だけ解放される。既定実装は持たない（各実装が「中身を解放しない手放し方」を決める）。
@@ -183,23 +179,23 @@ pub struct HvfStopReport {
     pub stats: HvRunStats,
     /// 最長の vCPU スレッドの開始から終了までの時間。
     pub elapsed: Duration,
-    /// 回収した vCPU の台数（AP の parked スレッドを含む。#3884）。
+    /// 回収した vCPU の台数（AP の parked スレッドを含む）。
     pub vcpu_count: u32,
-    /// vCPU ごとの実行統計（index 順。`[0]` が BSP。#3884）。
+    /// vCPU ごとの実行統計（index 順。`[0]` が BSP）。
     pub per_vcpu: Vec<HvRunStats>,
-    /// ゲスト RAM の backing の munmap の失敗件数（VM ごと。観測専用で停止の合否には使わない。MVM-5・REPAIR-4・#4411）。
+    /// ゲスト RAM の backing の munmap の失敗件数（VM ごと。観測専用で停止の合否には使わない。MVM-5・REPAIR-4）。
     /// 正常系では RAM を落とした後の最終値。0 でない場合は backing をリークしている（固定の 1 行 `op=hvf.host_unmap`
     /// も出る）。`hv_vm_unmap` の失敗は含まない（別カウンタの `vm_unmap_failures`。`op=hvf.vm_unmap`）。
     /// ゲストへ対応付ける前の `HostMapping` の失敗も含まない。
     pub unmap_failures: u64,
     /// `hv_vm_unmap` の失敗件数（VM ごと。`sys::hvf::GuestMapping` の drop の経路のみ。観測専用で停止の合否には使わない。
-    /// MVM-5・REPAIR-4・#4439）。同じ VM について出た `op=hvf.vm_unmap` の行数と一致し、0 でも集約行の
+    /// MVM-5・REPAIR-4）。同じ VM について出た `op=hvf.vm_unmap` の行数と一致し、0 でも集約行の
     /// ` vm_unmap_failures=` に出す。失敗した backing はリークし munmap されないため、`unmap_failures` とは互いに素。
     /// 集約行の時点の値で、期限切れ・遅延回収の経路で後から回収する失敗は含まない（`op=hvf.deferred_reclaim` で観測）。
     pub vm_unmap_failures: u64,
     /// MMIO exit 経路で受理判定に落ちて捨てた `QUEUE_NOTIFY` の件数（VM ごと。HVF は ioeventfd が無く常にこの経路。観測専用。
-    /// MVM-1・MVM-5・REPAIR-4・#4459）。`stop_and_release` が全 drop の後に [`Resources::mmio`] から 1 回だけ読んで入れ、
-    /// 集約行の ` mmio_ignored=` にも同じ値が載る（0 でも省かない。#4467）。4 バイト以外の幅の書き込みは含まない。
+    /// MVM-1・MVM-5・REPAIR-4）。`stop_and_release` が全 drop の後に [`Resources::mmio`] から 1 回だけ読んで入れ、
+    /// 集約行の ` mmio_ignored=` にも同じ値が載る（0 でも省かない）。4 バイト以外の幅の書き込みは含まない。
     pub mmio_ignored: u64,
 }
 
@@ -212,18 +208,18 @@ pub struct Resources<D, M, V> {
     pub memory: M,
     /// GIC つきの VM。
     pub vm: V,
-    /// munmap の失敗を数える VM ごとの集約先。読むだけで drop 順には関与しない（`unmap_failures=` に出す。#4411）。
+    /// munmap の失敗を数える VM ごとの集約先。読むだけで drop 順には関与しない（`unmap_failures=` に出す）。
     pub unmap: Arc<UnmapTally>,
     /// `hv_vm_unmap` の失敗を数える VM ごとの集約先（`unmap` とは別インスタンス）。読むだけで drop 順には関与しない
-    /// （`vm_unmap_failures=` に出す。#4439）。
+    /// （`vm_unmap_failures=` に出す）。
     pub vm_unmap: Arc<UnmapTally>,
     /// MMIO exit 経路で捨てた `QUEUE_NOTIFY` の件数の集約先（デバイスと共有）。読むだけで drop 順には関与しない
-    /// （`mmio_ignored=` に出す。#4467）。
+    /// （`mmio_ignored=` に出す）。
     pub mmio: Arc<QueueNotifyTally>,
 }
 
 /// `sys::hvf::GuestMapping` の drop で `hv_vm_unmap` が失敗したときの記録（固定の 1 行と VM ごとの件数。
-/// MVM-5・REPAIR-4・#4032・#4439）。行数と件数を一致させるため、行の出力と加算をここ 1 か所に置く。
+/// MVM-5・REPAIR-4）。行数と件数を一致させるため、行の出力と加算をここ 1 か所に置く。
 /// 呼び出し元は macOS aarch64 の `sys::hvf` だけ（他 OS では単体試験のみ）。
 #[cfg_attr(
     not(all(target_os = "macos", target_arch = "aarch64")),
@@ -243,9 +239,9 @@ pub(crate) fn report_vm_unmap_failure(code: MicrovmErrorCode, tally: &UnmapTally
 ///   [`DROP_STOP_DEADLINE`] で同じ手順を行ってからエラーを返す（不正な引数で解放が漏れないように）。
 /// - 期限切れ・`Internal` は止まりを確かめられていない。`memory` は [`ReleaseMemory::detach`] で手放し、`devices`・`vm` は drop する
 ///   （`vm` の `Arc` は切り離した vCPU スレッドと対応付けが保持するため、VM の破棄は起きない）。RAM と VM の回収は、
-///   そのスレッドが [`drop_vcpu_thread_state`] で最後の `Arc` を落とした時点で行われる（#4032）。エラーをそのまま返す。
+///   そのスレッドが [`drop_vcpu_thread_state`] で最後の `Arc` を落とした時点で行われる。エラーをそのまま返す。
 /// - 補助スレッドの停止を確かめられなかった場合（[`StopOutcome::aux_unconfirmed`]）は、vCPU の結果に依らず `memory` をリークする
-///   （遅延回収に回さない。補助が RAM を触りうる。#4030）。`devices`・`vm` は drop する。
+///   （遅延回収に回さない。補助が RAM を触りうる）。`devices`・`vm` は drop する。
 /// - `release_devices` の失敗は、デバイスの保持者が lock を持ち、デバイスが RAM・VM より後に落ちうる。順序を守れないため
 ///   `memory` をリークする（`mem::forget`。モジュール doc の例外）。
 pub fn stop_and_release<S, D, M, V>(
@@ -326,7 +322,7 @@ where
         }
         Err(e) => {
             // 止まりを確かめられていない。ゲストがまだ書けうるメモリを解放せず、参照だけ手放す。
-            // 切り離した vCPU スレッドが最後の `Arc` を落としたときに RAM → VM の順で回収される（#4032）。
+            // 切り離した vCPU スレッドが最後の `Arc` を落としたときに RAM → VM の順で回収される。
             // ただしデバイスを手放せたと確かめられたときだけ（devices → RAM → VM の順。MVM-5・REPAIR-5）。dispatcher の保持者が
             // lock を持つなどでデバイスが残る場合は、後で RAM と VM が先に落ちうるため RAM を回収に回さずリークする。
             // 待ちは停止の期限を使い切った後でも [`MEMORY_RELEASE_MIN`] に限る。
@@ -347,7 +343,7 @@ where
         }
     };
     // 全経路の drop を終えた後の値。期限切れ・遅延回収の経路では、切り離した vCPU スレッドが後で回収する RAM の失敗は
-    // 含まない（後からの回収は `op=hvf.deferred_reclaim`（munmap の失敗は `failed=host_ram`。#4440）と `op=hvf.host_unmap` で観測。#4411）。
+    // 含まない（後からの回収は `op=hvf.deferred_reclaim`（munmap の失敗は `failed=host_ram`）と `op=hvf.host_unmap` で観測）。
     let unmap_failures = unmap.count();
     let vm_unmap_failures = vm_unmap.count();
     let mmio_ignored = mmio.mmio_ignored();
@@ -382,7 +378,7 @@ where
     outcome.map_err(|(e, _)| e)
 }
 
-/// 切り離されうる vCPU スレッドが、終了時に自分の保持を決まった順で落とす（#4032・MVM-5・MVM-1・REPAIR-5）。
+/// 切り離されうる vCPU スレッドが、終了時に自分の保持を決まった順で落とす（MVM-5・MVM-1・REPAIR-5）。
 ///
 /// 呼び出し元は `hvf::vcpu` の vCPU スレッドの終わり（`spawn_gated` / `spawn_parked_ap`）。vCPU の破棄（`drop(exec)`）は呼び出し元が
 /// 先に行う（vCPU は `VmWithGic` を借用するため、VM を渡す前に破棄しないと借用検査が通らない。型で順序が守られる）。親が [`stop_and_release`] で期限切れに
@@ -399,7 +395,7 @@ pub fn drop_vcpu_thread_state<H, M, V>(handlers: H, memory: M, vm: V) {
     drop(vm);
 }
 
-/// このスレッドで実際に起きた `hv_vm_unmap`（ゲスト RAM の解放）・`hv_vm_destroy`（VM の破棄）の結果の記録（#4146・MVM-5・REPAIR-4）。
+/// このスレッドで実際に起きた `hv_vm_unmap`（ゲスト RAM の解放）・`hv_vm_destroy`（VM の破棄）の結果の記録（MVM-5・REPAIR-4）。
 ///
 /// 書き手は macOS の `sys::hvf` の drop（`GuestMapping`・`HvVm`）、読み手は `hvf_loop::spawn_loop` のスレッド本体（`body` が戻った後に
 /// [`take_thread_reclaim`]）。期限切れで切り離した vCPU スレッドが最後の保持者として回収したときだけ、そのスレッドの記録が埋まる。
@@ -409,7 +405,7 @@ pub fn drop_vcpu_thread_state<H, M, V>(handlers: H, memory: M, vm: V) {
 pub struct ThreadReclaim {
     /// このスレッドで実行した `hv_vm_unmap` の結果。
     pub guest_ram: Option<Result<(), MicrovmErrorCode>>,
-    /// このスレッドで実行した backing の munmap の結果（#4440）。書き手は `sys::hvf::HostMapping` の drop で、VM へ対応付けた
+    /// このスレッドで実行した backing の munmap の結果。書き手は `sys::hvf::HostMapping` の drop で、VM へ対応付けた
     /// backing だけを記録する（`hv_vm_unmap` が成功した後に走るため、`guest_ram` の `Ok` と対になる。対応付け前の backing は対象外）。
     /// 試験専用の明示 `GuestMapping::unmap()` の経路では `guest_ram` は記録されず `host_ram` だけが記録される（製品の vCPU スレッドでは使わない）。
     pub host_ram: Option<Result<(), MicrovmErrorCode>>,
@@ -433,7 +429,7 @@ fn merge_result(
     }
 }
 
-/// 呼び出しスレッドで `hv_vm_unmap` を実行した結果を記録する（`sys::hvf::GuestMapping` の drop から。#4146）。
+/// 呼び出しスレッドで `hv_vm_unmap` を実行した結果を記録する（`sys::hvf::GuestMapping` の drop から）。
 /// スレッドローカルの破棄中は何も記録しない（drop の中で panic させない）。
 pub fn record_guest_ram_unmap(r: Result<(), MicrovmErrorCode>) {
     let _ = THREAD_RECLAIM.try_with(|c| {
@@ -453,7 +449,7 @@ pub fn record_host_ram_unmap(r: Result<(), MicrovmErrorCode>) {
     });
 }
 
-/// 呼び出しスレッドで `hv_vm_destroy` を実行した結果を記録する（`sys::hvf::HvVm` の drop から。#4146）。
+/// 呼び出しスレッドで `hv_vm_destroy` を実行した結果を記録する（`sys::hvf::HvVm` の drop から）。
 pub fn record_vm_destroy(r: Result<(), MicrovmErrorCode>) {
     let _ = THREAD_RECLAIM.try_with(|c| {
         let mut v = c.get();
@@ -462,18 +458,18 @@ pub fn record_vm_destroy(r: Result<(), MicrovmErrorCode>) {
     });
 }
 
-/// 呼び出しスレッドの記録を取り出して空に戻す（`hvf_loop::spawn_loop` のスレッド本体から。#4146）。
+/// 呼び出しスレッドの記録を取り出して空に戻す（`hvf_loop::spawn_loop` のスレッド本体から）。
 pub fn take_thread_reclaim() -> ThreadReclaim {
     THREAD_RECLAIM
         .try_with(|c| c.replace(ThreadReclaim::default()))
         .unwrap_or_default()
 }
 
-/// 遅延回収の記録を 1 行にする（#4146・MVM-5・REPAIR-4）。記録が空なら `None`（行を出さない）。
+/// 遅延回収の記録を 1 行にする（MVM-5・REPAIR-4）。記録が空なら `None`（行を出さない）。
 ///
 /// 成功は `level=info op=hvf.deferred_reclaim outcome=ok thread=<name> released=guest_ram,host_ram,vm`（実行した分だけ並べる）。
 /// 1 つでも失敗していれば `level=error ... outcome=error` で、成功した名前を `released=`、失敗した名前を `failed=`、最初の失敗の
-/// コードを `code=` に出す。名前の並びは常に `guest_ram`、`host_ram`、`vm` の順（実際の解放順 `hv_vm_unmap` → munmap → `hv_vm_destroy`。#4440）。
+/// コードを `code=` に出す。名前の並びは常に `guest_ram`、`host_ram`、`vm` の順（実際の解放順 `hv_vm_unmap` → munmap → `hv_vm_destroy`）。
 /// `hv_vm_unmap` が失敗すると munmap は走らないため、`guest_ram` と `host_ram` の失敗は同時には起きない。
 pub fn deferred_reclaim_line(thread: &str, r: ThreadReclaim) -> Option<String> {
     if r.guest_ram.is_none() && r.host_ram.is_none() && r.vm.is_none() {
@@ -516,7 +512,7 @@ pub fn deferred_reclaim_line(thread: &str, r: ThreadReclaim) -> Option<String> {
     })
 }
 
-/// teardown の開始を記録し、開始後の vCPU 作成を拒否するための印（TASK-192.16・#3798・MVM-5）。
+/// teardown の開始を記録し、開始後の vCPU 作成を拒否するための印（TASK-192.16・MVM-5）。
 ///
 /// Apple の `hv_gic_create` の記述は「vCPU が走り出すとトポロジーは確定する」「vCPU を破棄するのは VM を teardown するときだけ」。
 /// 本 crate は pause・vCPU の再作成・hot-unplug を持たないため、vCPU の破棄は teardown の一部としてだけ起きる。この印は、
@@ -608,7 +604,7 @@ mod tests {
             Self(Arc::new(Mutex::new(Some(Rec("memory", Arc::clone(log))))))
         }
 
-        /// 解放時に munmap だけ失敗する模擬（#4440）。
+        /// 解放時に munmap だけ失敗する模擬。
         fn with_munmap_failure(log: &Arc<Mutex<Vec<&'static str>>>) -> Self {
             Self(Arc::new(Mutex::new(Some(Rec(
                 "memory_munmap_fails",
@@ -673,13 +669,13 @@ mod tests {
             if let Ok(mut v) = self.1.lock() {
                 v.push(self.0);
             }
-            // 実際の drop で起きる解放の記録の模擬（`sys::hvf` の drop と同じ呼び出し。#4146）。
+            // 実際の drop で起きる解放の記録の模擬（`sys::hvf` の drop と同じ呼び出し）。
             match self.0 {
                 "memory" => {
                     record_guest_ram_unmap(Ok(()));
                     record_host_ram_unmap(Ok(()));
                 }
-                // munmap だけ失敗する場合の注入（#4440）。
+                // munmap だけ失敗する場合の注入。
                 "memory_munmap_fails" => {
                     record_guest_ram_unmap(Ok(()));
                     record_host_ram_unmap(Err(MicrovmErrorCode::Internal));
@@ -805,7 +801,7 @@ mod tests {
         assert_eq!(snapshot(&log), vec!["handlers", "memory", "vm"]);
     }
 
-    /// REPAIR-5・MVM-5・MVM-1・#4032（旧 #3798）: 応答しない vCPU スレッドへの停止は `TIMEOUT` になる。その時点では何も解放されず
+    /// REPAIR-5・MVM-5・MVM-1: 応答しない vCPU スレッドへの停止は `TIMEOUT` になる。その時点では何も解放されず
     /// （RAM と VM は切り離したスレッドが持つ）、スレッドが後で終わると vCPU → デバイス参照 → RAM → VM の順に 1 回ずつ回収される。
     #[test]
     fn repair5_mvm5_4032_timeout_reclaims_after_vcpu_ends_in_order() {
@@ -1164,7 +1160,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), vec!["devices", "vm"]);
     }
 
-    /// REPAIR-5・MVM-5・#4032: 止まりを確かめられなくても、デバイスを手放せなければ RAM を回収に回さない（リーク）。
+    /// REPAIR-5・MVM-5: 止まりを確かめられなくても、デバイスを手放せなければ RAM を回収に回さない（リーク）。
     /// 後で切り離したスレッドが終わっても RAM（`SharedRam` の中身）は drop されない。
     #[test]
     fn repair5_mvm5_4032_timeout_with_stuck_devices_leaks_memory() {
@@ -1251,7 +1247,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), vec!["devices", "memory", "vm"]);
     }
 
-    /// REPAIR-5・MVM-5・#3884・#4032: 1 台でも止まりを確かめられなければ RAM を解放しない。devices と vm の手放しだけが起き、
+    /// REPAIR-5・MVM-5: 1 台でも止まりを確かめられなければ RAM を解放しない。devices と vm の手放しだけが起き、
     /// 止まらなかった vCPU スレッドが終わると RAM と VM が回収される。
     #[test]
     fn repair5_mvm5_3884_one_stuck_vcpu_defers_memory_to_its_thread() {
@@ -1350,7 +1346,7 @@ mod tests {
         (FakeAux(Arc::clone(&seen), r), seen)
     }
 
-    /// MVM-5・REPAIR-5・#4030: 補助が `Requested` なら従来どおり devices、memory、vm の順に解放される。
+    /// MVM-5・REPAIR-5: 補助が `Requested` なら devices、memory、vm の順に解放される。
     #[test]
     fn mvm5_4030_aux_ok_keeps_release_order() {
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1424,7 +1420,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), vec!["devices", "memory", "vm"]);
     }
 
-    /// 解放の中で munmap の失敗を `n` 件数える RAM の模擬（`HostMapping` の drop の代役。#4411）。
+    /// 解放の中で munmap の失敗を `n` 件数える RAM の模擬（`HostMapping` の drop の代役）。
     struct FailingRam(Arc<UnmapTally>, u32);
 
     impl ReleaseMemory for FailingRam {
@@ -1514,7 +1510,7 @@ mod tests {
     }
 
     /// 解放の中で `hv_vm_unmap` の失敗を `n` 件数える RAM の模擬（`GuestMapping` の drop の代役。製品と同じ
-    /// [`report_vm_unmap_failure`] を通す。#4439）。
+    /// [`report_vm_unmap_failure`] を通す）。
     struct VmUnmapFailingRam(Arc<UnmapTally>, u32);
 
     impl ReleaseMemory for VmUnmapFailingRam {
@@ -1617,7 +1613,7 @@ mod tests {
     }
 
     /// 件数 `n` を数えた `QueueNotifyTally` を作る。製品と同じ経路（トランスポートへの `QUEUE_NOTIFY` の書き込み。
-    /// 起動前の状態では受理判定に落ちて捨てられる）で数える（#4467）。
+    /// 起動前の状態では受理判定に落ちて捨てられる）で数える。
     fn mmio_tally(n: u32) -> Arc<QueueNotifyTally> {
         use crate::virtio_block::{MemoryBlockBackend, VirtioBlock};
         use crate::virtio_mmio::{IgnoredAccess, MmioWriteOutcome, VirtioMmioTransport, reg};

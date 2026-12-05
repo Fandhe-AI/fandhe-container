@@ -1,100 +1,76 @@
-//! macOS（Hypervisor.framework）の microVM 構成体 `HvfMicroVm`（TASK-192.15・#3797・MVM-5・MVM-1・MVM-4）。
+//! macOS（Hypervisor.framework）の microVM 構成体 `HvfMicroVm`（TASK-192.15・MVM-5・MVM-1・MVM-4）。
 //!
-//! 役割: 既にある部品（GIC つきの VM = `VmWithGic`〔#3792〕、ゲスト RAM = `HvfGuestRam`〔#3787〕、Image・initrd・FDT の配置 =
-//! `boot_arm64::load_arm64`〔#3790〕、virtio-mmio のデバイスモデルと SPI 注入 = `GicSpiLine`〔#3795〕、vCPU スレッド =
-//! `VcpuThread`〔#3791〕）を 1 つにまとめ、vCPU 0 を起動レジスタ込みで走らせる。Linux の `microvm::MicroVm::assemble` の対応物。
-//! 呼び出し元は plugin-microvm（#3800）。start / stop の API は #3798（モジュール doc の「start / stop と解放順序」）。
+//! 役割: GIC つきの VM（`VmWithGic`）・ゲスト RAM（`HvfGuestRam`）・Image / initrd / FDT の配置（`boot_arm64::load_arm64`）・
+//! virtio-mmio と SPI 注入（`GicSpiLine`）・vCPU スレッド（`VcpuThread`）を 1 つにまとめ、vCPU 0 を起動レジスタ込みで走らせる。
+//! Linux の `microvm::MicroVm::assemble` の対応物。呼び出し元は plugin-microvm。
 //!
 //! # 組み立ての順序（[`HvfMicroVm::assemble`]）
-//! 1. 構成値の検査（資源を作る前。`hvf_abi::check_assemble_input` と `Arm64Layout::validate`）と、実行時の既定 IPA 幅（`hv_vm_config_get_default_ipa_size`）に対する最上位 GPA の照合（`crate::gpa_width`。#4227）。`config.serial` と `layout.serial` を突き合わせ（#3882）、virtio + シリアルが MMIO 表の上限（`MAX_BUS_DEVICES`）を超える構成もここで拒否する。vcpus は 1 以上 `HVF_MAX_VCPUS`（32）以下で、構成の `vcpus` と `layout.vcpus` の一致も検査する（#3884）。
+//! 1. 構成値の検査（資源を作る前）: `hvf_abi::check_assemble_input`・`Arm64Layout::validate`・既定の IPA 幅
+//!    （`hv_vm_config_get_default_ipa_size`）に対する最上位 GPA の照合（`crate::gpa_width`）・`config.serial` と `layout.serial` の突き合わせ・
+//!    virtio + シリアルが MMIO 表の上限（`MAX_BUS_DEVICES`）を超える構成の拒否・vcpus が 1 以上 `HVF_MAX_VCPUS`（32）以下で `layout.vcpus` と一致すること。
 //! 2. VM + GIC（`VmWithGic::create`。GIC の配置違反は VM を作る前に拒否される）。
 //! 3. ゲスト RAM の登録（`HvfGuestRam::register_shared`。対応付けが `Arc<HvVm>` を保持する）。
 //! 4. Image・initrd・FDT の配置（`load_arm64`。Image ヘッダの検証はここ）。
-//! 5. virtio-mmio のデバイス群を `ExitDispatcher` に登録し、各デバイスの割り込みを `GicSpiLine` に結ぶ（block → net → シリアルの順。シリアルは `layout.serial` があるときだけ。THRE 割り込みは level の SPI で結ぶ。#3882・#3892）。
-//!    線の注入方式が FDT の trigger と一致するかをここで照合し（不一致は `InvalidArgument`）、`InterruptACK` の後処理
-//!    （level 扱いの deassert / resample。#3863）の route を `MmioHandler` へ結ぶ。
-//! 6. vCPU スレッドの作成（#3884）。まず vCPU 0 を `spawn_gated` で作り、続けて vCPU 1..N（AP）を `spawn_parked_ap` で順に作る。
-//!    全 vCPU の作成は start より前に終わる（vCPU が走り出すとトポロジーは確定する、に反しない）。途中の失敗は、作成済みの全台を
-//!    `stop_all` で回収してから返す。AP は `MPIDR_EL1` に `arm64_vcpu_mpidr_affinity(n)` を書いて照合し、起動要求まで parked で待つ
-//!    （CPU_ON は `hvf_smp::HvfPowerControl` が entry を検査して AP のメールボックスへ積み、AP の owning thread がレジスタを書いて起動する。#3891。
-//!    `HvfPowerControl` は BSP を先に spawn する順序を保つため空のスロットで作り、AP の spawn ごとに `attach` で結ぶ。全スロットは start より前に埋まる）。
-//!    vCPU 0 の `setup` で X0 = FDT の GPA・X1〜X3 = 0・PC = カーネルのエントリ・CPSR = `0x3c5`・
-//!    MPIDR_EL1 = FDT の `cpu@0` の `reg` を書き、読み戻して照合する。`SCTLR_EL1` は書かず、既定値で MMU・D-cache が off
-//!    （M = 0・C = 0）であることだけを確かめる（違反は `FailedPrecondition`）。
+//! 5. virtio-mmio のデバイス群を `ExitDispatcher` に登録し、各割り込みを `GicSpiLine` に結ぶ（block → net → シリアルの順。シリアルは
+//!    `layout.serial` があるときだけで、THRE 割り込みは level の SPI）。線の注入方式が FDT の trigger と一致するかを照合し
+//!    （不一致は `InvalidArgument`）、`InterruptACK` の後処理（level 扱いの deassert / resample）の route を `MmioHandler` へ結ぶ。
+//! 6. vCPU スレッドの作成: vCPU 0 を `spawn_gated`、続けて AP（1..N）を `spawn_parked_ap` で作る（全作成は start より前。途中の失敗は
+//!    作成済みの全台を `stop_all` で回収してから返す）。AP は `MPIDR_EL1` に `arm64_vcpu_mpidr_affinity(n)` を書いて照合し、起動要求まで
+//!    parked で待つ（CPU_ON は `hvf_smp::HvfPowerControl` が entry を検査して AP のメールボックスへ積む。`HvfPowerControl` は空のスロットで
+//!    作り、AP の spawn ごとに `attach` で結ぶ）。vCPU 0 の `setup` は X0 = FDT の GPA・X1〜X3 = 0・PC = カーネルのエントリ・CPSR = `0x3c5`・
+//!    MPIDR_EL1 = FDT の `cpu@0` の `reg` を書いて読み戻し照合する。`SCTLR_EL1` は書かず、既定値で MMU・D-cache が off（M = 0・C = 0）で
+//!    あることだけを確かめる（違反は `FailedPrecondition`）。
 //!
 //! # 失敗時の解放
-//! 途中で失敗したら、作成済みの資源をローカル変数の逆順 drop で解放する（RAM の unmap → munmap → VM の destroy）。
-//! 対応付けが `Arc<HvVm>` を保持するため、VM の破棄は必ず unmap の後になる。同じプロセスで再び `assemble` できる。
-//! 残余: `setup` の失敗で `spawn` が `Err` になった直後は、vCPU スレッドの終了処理中に VM の `Arc` が一瞬残りうる。その間の
-//! 再 assemble は `FailedPrecondition` になりうる（`spawn` より前の失敗では起きない）。
+//! 途中で失敗したら、作成済みの資源をローカル変数の逆順 drop で解放する（RAM の unmap → munmap → VM の destroy。VM の破棄は必ず unmap の後）。
+//! 同じプロセスで再び `assemble` できる。残余: `setup` の失敗で `spawn` が `Err` になった直後は、vCPU スレッドの終了処理中に VM の `Arc` が
+//! 一瞬残りうるため、その間の再 assemble は `FailedPrecondition` になりうる（`spawn` より前の失敗では起きない）。
 //!
-//! # start / stop と解放順序（TASK-192.16・#3798・MVM-5・MVM-1・REPAIR-5）
-//! `assemble` は vCPU 0 を作って起動レジスタを書くところまで行い、ゲストは走らせない（start gate。`VcpuThread::spawn_gated`）。
-//! [`HvfMicroVm::start`] がゲートを開いて [`RunningHvfMicroVm`] を返し、[`RunningHvfMicroVm::stop`] が期限（0 超 60 秒以下。
-//! Linux の `STOP_DEADLINE_MAX` と同じ）つきで止める。start しないまま drop すると、ゲストは一度も走らずに終わる。
-//! 終了理由は Linux と共有の `StopReason`（`stop` の `Requested`、PSCI の SYSTEM_OFF・SYSTEM_RESET は `GuestShutdown`、未対応・未知の
-//! exit は fail-closed の `Failed(Unimplemented / Internal)`）で、[`HvfStopReport`] に載せる。
-//! exit ごとの処理は `hvf::{mmio, hvc}`（#3793・#3794）が担う。WFI の exit・vtimer の exit は GIC つきでは来ず、来たら `Failed(Unimplemented)` で止める（#4039・#3995）。
+//! # start / stop（TASK-192.16・MVM-5・MVM-1・REPAIR-5）
+//! - `assemble` は vCPU 0 の起動レジスタまで書き、ゲストは走らせない（start gate）。[`HvfMicroVm::start`] がゲートを開いて
+//!   [`RunningHvfMicroVm`] を返し、[`RunningHvfMicroVm::stop`] が期限（0 超 60 秒以下。Linux の `STOP_DEADLINE_MAX` と同じ）つきで止める。
+//!   start しないまま drop すると、ゲストは一度も走らずに終わる。
+//! - 終了理由は Linux と共有の `StopReason`（`stop` の `Requested`、PSCI の SYSTEM_OFF・SYSTEM_RESET は `GuestShutdown`、未対応・未知の exit は
+//!   fail-closed の `Failed(Unimplemented / Internal)`）で、[`HvfStopReport`] に載せる。WFI・vtimer の exit は GIC つきでは来ず、来たら `Failed(Unimplemented)`。
 //!
 //! ## 解放順序（`hvf_lifecycle::stop_and_release`。stop と drop が同じ手順を通る。drop の期限は 5 秒）
-//! 1. 停止要求 → kick（`hv_vcpus_exit` と、parked の AP のメールボックスの通知。#4040。待つ間も 10 ms ごとに打ち直す）→ vCPU スレッドが実行ループを抜ける。
-//!    続けて、virtio-net がある構成の受信ポーラー `hvf-net-rx`（#4030）を止める（kick で即座に起きる。期限は vCPU と共有で下限 100ms。
-//!    `hvf_lifecycle::StopWithAux`）。ポーラーは終了の直前に transport・RAM のスロットの clone・割り込み線を落としてから報告する。
-//!    止まりを確かめられなければ RAM をリークする（fail-closed）。ポーラーの失敗は `VmShutdown` で全 vCPU を止める。
+//! 1. 停止要求 → kick（`hv_vcpus_exit` と parked の AP の通知。待つ間も 10 ms ごとに打ち直す）→ vCPU スレッドが実行ループを抜ける。
+//!    続けて virtio-net の受信ポーラー `hvf-net-rx` を止める（期限は vCPU と共有で下限 100ms。`hvf_lifecycle::StopWithAux`）。止まりを
+//!    確かめられなければ RAM をリークする（fail-closed）。ポーラーの失敗は `VmShutdown` で全 vCPU を止める。
 //! 2. owning thread が自分の vCPU を `hv_vcpu_destroy` し（vCPU はスレッドに束縛され、他スレッドからは破棄できない）、捕捉していた
-//!    `Arc<VmWithGic>` を落として報告を送る。報告を受けた時点で vCPU の破棄は済んでいる。
-//!    vCPU は N 台あり、parked の AP も同じく owning thread が破棄する。報告は「N 台すべてが破棄済み」のときだけ `Ok`（`stop_all`）。
+//!    `Arc<VmWithGic>` を落として報告を送る。報告は N 台すべてが破棄済みのときだけ `Ok`（`stop_all`）。
 //! 3. 報告が `Ok` のときだけ、デバイス → ゲスト RAM（`hv_vm_unmap` に成功したら munmap。失敗ならリーク）→ VM（最後の `Arc` の drop が
-//!    `hv_vm_destroy`）の順で解放する。ゲスト RAM の対応付けは `Arc<HvVm>` を握るため、unmap が `hv_vm_destroy` より後になることは型で
-//!    起きない。munmap が `hv_vm_destroy` より前でよいのは、unmap の成功後はゲストからその backing へ到達できないため。
-//!    ゲスト RAM は `GuestMemorySlot` が持ち、`release` がスロットの clone を `stop_and_release` へ渡し、
-//!    vCPU の停止を確かめた後に `take_within` で期限つきに取り出す（#4027・#4092）。vCPU スレッドは `ExitHandlers::guest_memory`（#4032）と virtio-block の
-//!    route 越し（#4028）にスロットの clone を持つ。停止の途中でブロック I/O を処理していた vCPU の `with_memory_mut` は
-//!    固定の RELEASED エラー（`Internal`）になり、その vCPU は `Failed(Internal)` で終わる（fail-closed。`Requested` にはならない）。
-//!    backing の unmap は停止の報告の後だけになる。route 内でメモリの lock を持つ vCPU がバックエンド I/O で応答しなくても、
-//!    stop は vCPU の停止待ちの期限で戻り（停止を確かめられなければ RAM をリーク）、RAM の取得も期限つきなので無期限には待たない
-//!    （REPAIR-5・#4092）。残余: route はバックエンド I/O の間 RAM の lock を持つ（I/O 中に lock を外す構造は、ファイルを
-//!    backing にするバックエンドを入れる TASK-75 / TASK-117 で見直す。REPAIR-3）。lock の毒化時は中身を解放せずリークする。
-//!    `assemble` が vCPU スレッドを作った後に失敗した場合は、全台を止めた後に assemble のスレッドでスロットを取り出して手放す（ゲートを
-//!    開けていないので安全。unmap と `hv_vm_destroy` を vCPU スレッドに担わせない）。
+//!    `hv_vm_destroy`）の順で解放する。ゲスト RAM は `GuestMemorySlot` が持ち、vCPU の停止を確かめた後に `take_within` で期限つきに取り出す。
+//!    vCPU スレッドは `ExitHandlers::guest_memory` と virtio-block の route 越しにスロットの clone を持ち、停止の途中でブロック I/O を処理して
+//!    いた vCPU の `with_memory_mut` は固定の RELEASED エラー（`Internal`）になって `Failed(Internal)` で終わる（fail-closed）。route 内で lock を
+//!    持つ vCPU が応答しなくても、stop は停止待ちの期限で戻り（確かめられなければ RAM をリーク）、RAM の取得も期限つき（REPAIR-5）。
+//!    残余: route はバックエンド I/O の間 RAM の lock を持つ（見直しは TASK-75 / TASK-117。REPAIR-3）。lock の毒化時は中身を解放せずリークする。
+//!    `assemble` が vCPU スレッドを作った後に失敗した場合は、全台を止めた後に assemble のスレッドでスロットを取り出して手放す。
 //!
-//! ## Apple の記述との関係
-//! `hv_gic_create` のドキュメント（<https://developer.apple.com/documentation/hypervisor/hv_gic_create(_:)> の Discussion。2026-11-04 に
-//! JSON 版で確認）は、vCPU が走り出すとトポロジーは確定するとみなされること、vCPU を破棄するのは VM を teardown するときだけにする
-//! こと、の 2 点を述べる。VM の破棄順序や、走行中の vCPU の破棄時の挙動には触れていない。本 crate は 1 プロセス 1 VM で pause・
-//! vCPU の再作成・hot-unplug を持たないため、停止は常に VM の teardown そのもので、「owning thread が vCPU を破棄し、同じ teardown の
-//! 中で unmap → `hv_vm_destroy` まで進める」ことは「teardown のときだけ破棄する」と矛盾しない。`VmWithGic::mark_teardown` が破棄の直前に
-//! 立つ印で、以後の vCPU 作成は `FailedPrecondition`。
-//! - 採らない案 1「`hv_vcpu_destroy` を呼ばず `hv_vm_destroy` に任せる」: vCPU が残ったままの `hv_vm_destroy` の成功が文書に無い。
-//!   失敗（`HV_BUSY` 等）すると `VM_EXISTS` が立ったままになり、同じプロセスで二度と VM を作れない。
-//! - 採らない案 2「vCPU スレッドで `hv_vm_destroy` まで行う」: 通常の停止と assemble の失敗経路では採らない（unmap と destroy は停止を
-//!   呼んだスレッドで行う）。期限切れの経路に限って、切り離したスレッドの終了時の回収として採る（#4032。下の「期限切れ」の節。#4034 の実機確認は間接の根拠のみ・直接の行は #4146）。
-//! - 実機では破棄の後に同じプロセスで作り直せて、`stop` の所要は合成ゲストで 103〜241 µs だった（#3803）。
-//!
-//! ## 期限切れ（`TIMEOUT`）のとき（#4032）
-//! 解放はデバイスの手放しと、親が持つ RAM のスロット・VM の参照の手放しに留める（`ReleaseMemory::detach`。ゲストがまだ書けうる
-//! メモリを解放しない fail-closed）。全 vCPU スレッドが `ExitHandlers::guest_memory` でスロットの clone と `Arc<VmWithGic>` を持つため、
-//! 切り離したスレッドが後で自力で終わると、`hvf_lifecycle::drop_vcpu_thread_state` の順（vCPU の破棄 → デバイスの参照 → スロット
-//! → VM）で最後の `Arc` が落ち、`hv_vm_unmap` → munmap → `hv_vm_destroy` が走って「1 プロセス 1 VM」の占有が戻る。スレッドが終わる
-//! までは何も解放されず、同じプロセスでの再 assemble は `FailedPrecondition` になる。`hv_vm_unmap` が失敗したら backing は
-//! リークし、`op=hvf.vm_unmap` の行で記録する（件数は停止の集約行の ` vm_unmap_failures=` にも載る。#4439）。
-//! #4034 の実機確認では、切り離した vCPU スレッドの終了後に `op=hvf.vm_unmap outcome=error` が出ず、同じプロセスで VM を作り直せた
-//! （destroy が失敗すると排他を戻さないため、作り直せたことは destroy の成功を意味する。間接の根拠）。回収がそのスレッドの上で成功した
-//! ことを直接示す行 `op=hvf.deferred_reclaim`（`outcome=ok thread=hvf-vcpu-N released=guest_ram,host_ram,vm`。munmap の失敗は `failed=host_ram`・#4440）は #4146 で足した。通常の
-//! `stop` では出ない。順序の単体試験は偽の資源（`hvf_lifecycle` の試験）で固定する。
-//! 回収されない経路: `release_devices` の失敗（デバイスの保持者が lock を持ち、デバイスが RAM・VM より後に落ちうる）と、RAM の
-//! 取得失敗（`take_within` の期限切れ・毒化。`GuestMemorySlot` がリーク）は、従来どおりプロセスの終了まで残る（plugin-microvm による再起動。#3800）。
+//! ## 期限切れ（`TIMEOUT`）のとき
+//! 解放はデバイスの手放しと、親が持つ RAM のスロット・VM の参照の手放しに留める（`ReleaseMemory::detach`。ゲストがまだ書けうるメモリを
+//! 解放しない fail-closed）。切り離したスレッドが後で自力で終わると、`hvf_lifecycle::drop_vcpu_thread_state` の順（vCPU の破棄 → デバイスの参照
+//! → スロット → VM）で最後の `Arc` が落ち、`hv_vm_unmap` → munmap → `hv_vm_destroy` が走って「1 プロセス 1 VM」の占有が戻る。それまでは何も
+//! 解放されず、再 assemble は `FailedPrecondition`。`hv_vm_unmap` の失敗は backing をリークし、`op=hvf.vm_unmap` の行で記録する（件数は停止の
+//! 集約行の ` vm_unmap_failures=` にも載る）。回収の成功は行 `op=hvf.deferred_reclaim`（通常の `stop` では出ない）で示す。回収されない経路:
+//! `release_devices` の失敗と RAM の取得失敗（`take_within` の期限切れ・毒化）は、プロセスの終了まで残る（plugin-microvm による再起動）。
 //! 巻き戻り（panic）時の drop 順は保証しない。
 //!
-//! # 範囲外（REPAIR-3。担当 issue）
-//! - virtio-block の QueueNotify の処理は #4028 で結線済み（`hvf_device_bus::HvfDeviceBus::queue_notify_routes`。#4293 で生成関数つきに汎用化。失敗は VM を止める）。virtio-net の QueueNotify（送信と
-//!   ゲストの kick による受信）も #4029 で結線済み。ホスト側の到着を契機にした受信は #4030 で受信ポーラー（`net_rx_poll`）を `start` で起動して結線済み、期限切れ後の最後の `Arc` での RAM の回収は #4032、
-//!   全体の追跡は #3908。
-//!   実カーネルでの block-read（edge と LevelHigh の割り込みの配送）は `tests/hvf_kernel_boot.rs`（#4014）で、ACK の後処理の結果は
-//!   [`HvfMicroVm::interrupt_ack_counts`] で読む。
-//! - PSCI は #3794 で実装済み（WFI / vtimer は #4039 で処理を消し fail-closed）。SMP は AP のスレッドと `MPIDR_EL1`・N 台の停止の集約まで #3884 で実装済みで、
-//!   CPU_ON による AP の実起動・AP ごとの `ExitHandlers`・CPU_OFF 後の parked への戻し・AP の exit による全台の停止の検知（`VcpuSet::is_finished`）は #3891 で実装済み（残余は `hvf_smp` の「未実装・逸脱」）。シリアルの入力（RX）、`NetDeviceConfig`（Linux 限定）との共通化、構造化ログ（crate にログ基盤が無い）。
-//! - 書いた範囲の PoC までの clean と I-cache 無効化の要否（合成 Image は無しで起動した。#3803。実カーネルは #3988）。
+//! ## 設計判断（Apple の記述との関係）
+//! `hv_gic_create` のドキュメントは、vCPU が走り出すとトポロジーは確定するとみなされること、vCPU を破棄するのは VM を teardown するときだけに
+//! すること、の 2 点を述べる。本 crate は 1 プロセス 1 VM で pause・vCPU の再作成・hot-unplug を持たないため、停止は常に VM の teardown そのもので、
+//! owning thread が vCPU を破棄し同じ teardown の中で unmap → `hv_vm_destroy` まで進めることは矛盾しない。`VmWithGic::mark_teardown` が
+//! 破棄の直前に立つ印で、以後の vCPU 作成は `FailedPrecondition`。
+//! - 採らない案 1「`hv_vcpu_destroy` を呼ばず `hv_vm_destroy` に任せる」: vCPU が残ったままの成功が文書に無く、失敗（`HV_BUSY` 等）すると
+//!   `VM_EXISTS` が立ったままになり、同じプロセスで二度と VM を作れない。
+//! - 採らない案 2「vCPU スレッドで `hv_vm_destroy` まで行う」: 通常の停止と assemble の失敗経路では採らない（停止を呼んだスレッドで行う）。
+//!   期限切れの経路に限って、切り離したスレッドの終了時の回収として採る。
+//!
+//! # 範囲外（REPAIR-3）
+//! - virtio-block・virtio-net の QueueNotify と受信ポーラー（`net_rx_poll`）は結線済み。全体の追跡は #3908。
+//!   実カーネルの block-read は `tests/hvf_kernel_boot.rs` で、ACK の後処理の結果は [`HvfMicroVm::interrupt_ack_counts`] で読む。
+//! - 未実装: シリアルの入力（RX）、`NetDeviceConfig`（Linux 限定）との共通化、構造化ログ（crate にログ基盤が無い）。SMP の残余は `hvf_smp` の「未実装・逸脱」。
+//! - 書いた範囲の PoC までの clean と I-cache 無効化の要否（合成 Image は無しで起動した）。
 //! - Image の署名・digest の検証は本層の責務ではない（plugin-microvm 側。PLUG-11）。構成値・パスはエラーに載せない（ERR-1）。
 //!
 //! `unsafe` は持たない（crate の `#![deny(unsafe_code)]` で担保）。

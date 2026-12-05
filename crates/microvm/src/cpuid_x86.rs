@@ -1,26 +1,22 @@
-//! x86_64 ゲストへ渡す CPUID 表の型と、vCPU ごとの調整（#3733・TASK-75.3.2・MVM-1・REPAIR-3）。
+//! x86_64 ゲストへ渡す CPUID 表の型と、vCPU ごとの調整（TASK-75.3.2・MVM-1・REPAIR-3）。
 //!
 //! OS 非依存・`unsafe` なし。`device::KvmDevice::supported_cpuid` が `KVM_GET_SUPPORTED_CPUID` の結果をこの型へ変換し、
-//! `microvm::MicroVm::assemble` が vCPU を作るたびに [`CpuidTable::for_vcpu`] で調整した表を作って
-//! `device::VcpuFd::set_cpuid`（`KVM_SET_CPUID2`）へ渡す（#3720 の AP も同じ経路を通る）。`KVM_SET_CPUID2` は
-//! 最初の `KVM_RUN` より前でなければならない（新しいカーネルは実行後の変更を拒否する）。
+//! `microvm::MicroVm::assemble` が vCPU を作るたびに [`CpuidTable::for_vcpu`] で調整した表を作って `device::VcpuFd::set_cpuid`
+//! （`KVM_SET_CPUID2`）へ渡す（AP も同じ経路）。`KVM_SET_CPUID2` は最初の `KVM_RUN` より前でなければならない（新しいカーネルは実行後の変更を拒否する）。
 //!
 //! # 調整の方針
-//! - APIC ID は vCPU id と同じにする（in-kernel LAPIC は APIC ID を vCPU id から決めるため、表の値がずれるとゲストが
-//!   自分の LAPIC を見失う）。書き換えるのは leaf 1 の EBX\[31:24\] と、leaf 0xB・0x1F の全 subleaf の EDX（x2APIC ID）だけ。
-//! - leaf 1 の ECX bit 31（hypervisor present）を立てる。ゲストが仮想化環境と判断して paravirt を使えるようにする。
-//!   ホストの機能は新たに露出しない（機能ビットは KVM の supported の範囲を超えない）。
-//! - 上記以外の leaf は触らない。leaf 0x8000_0008（物理アドレス幅）も書き換えず、[`CpuidTable::physical_address_bits`] で
-//!   ゲストが見る幅を読み、登録する最上位 GPA の照合に使う（#4106・MVM-1。照合は `microvm::check_physical_address_width`）。
+//! - APIC ID は vCPU id と同じにする（in-kernel LAPIC は APIC ID を vCPU id から決めるため、表の値がずれるとゲストが自分の LAPIC を見失う）。
+//!   書き換えるのは leaf 1 の EBX\[31:24\] と、leaf 0xB・0x1F の全 subleaf の EDX（x2APIC ID）だけ。
+//! - leaf 1 の ECX bit 31（hypervisor present）を立てる。ホストの機能は新たに露出しない（機能ビットは KVM の supported の範囲を超えない）。
+//! - 上記以外の leaf は触らない。leaf 0x8000_0008（物理アドレス幅）も書き換えず、[`CpuidTable::physical_address_bits`] でゲストが見る幅を読み、
+//!   登録する最上位 GPA の照合に使う（MVM-1。照合は `microvm::check_physical_address_width`）。
 //!
 //! # 範囲外（REPAIR-3）
-//! トポロジーの leaf（leaf 4 EAX\[31:26\]・leaf 1 EBX\[23:16\]・leaf 0xB の EAX / EBX / ECX の段数・0x8000_001E）の整合、
-//! KVM 署名の leaf 0x4000_000x（KVM が返した値のまま渡す）、機能ビットの絞り込みは未実装。
-//! leaf 0x8000_0008 は EAX\[7:0\] だけを参照する。EAX\[23:16\]（AMD の GuestPhysAddrSize）は未考慮（#4106）。
+//! トポロジーの leaf（leaf 4 EAX\[31:26\]・leaf 1 EBX\[23:16\]・leaf 0xB の EAX / EBX / ECX の段数・0x8000_001E）の整合、KVM 署名の leaf 0x4000_000x
+//! （KVM が返した値のまま渡す）、機能ビットの絞り込みは未実装。leaf 0x8000_0008 は EAX\[7:0\] だけを参照し、EAX\[23:16\]（AMD の GuestPhysAddrSize）は未考慮。
 //!
-//! 一次情報は Intel SDM の CPUID の章と、カーネルの `Documentation/virt/kvm/api.rst`
-//! （`KVM_GET_SUPPORTED_CPUID`・`KVM_SET_CPUID2`）。rust-vmm・Firecracker のコードは参照しない（MVM-4）。
-//! エラーの `message` に表の値は載せない（ERR-1）。
+//! 一次情報は Intel SDM の CPUID の章と、カーネルの `Documentation/virt/kvm/api.rst`（`KVM_GET_SUPPORTED_CPUID`・`KVM_SET_CPUID2`）。
+//! rust-vmm・Firecracker のコードは参照しない（MVM-4）。エラーの `message` に表の値は載せない（ERR-1）。
 
 use crate::error::{MicrovmError, MicrovmErrorCode};
 

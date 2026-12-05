@@ -1,20 +1,18 @@
 //! arm64 ゲストへ渡す FDT（Flattened Devicetree。DTB）の組み立て器（OS 非依存・`unsafe` なし）。
 //!
-//! 役割: Devicetree Specification v0.4「Flattened Devicetree (DTB) Format」（version 17・last_comp_version 16）の
-//! バイナリを、ノードとプロパティの追加呼び出しから組み立てる。arm64 のゲストは起動時に x0 = FDT の物理アドレスで
-//! 機器構成を受け取るため、macOS の Hypervisor.framework バックエンド（TASK-192・MVM-5）と将来の KVM aarch64
-//! （MVM-1）の両方が使う共有部品である。呼び出し元は `arm64_layout::build_guest_fdt`（#3788）。起動経路への結線は #3790・#3797。
+//! 役割: Devicetree Specification v0.4「Flattened Devicetree (DTB) Format」（version 17・last_comp_version 16）のバイナリを、
+//! ノードとプロパティの追加呼び出しから組み立てる。arm64 のゲストは起動時に x0 = FDT の物理アドレスで機器構成を受け取るため、
+//! macOS の Hypervisor.framework バックエンド（TASK-192・MVM-5）と将来の KVM aarch64（MVM-1）が共有する。呼び出し元は `arm64_layout::build_guest_fdt`。
 //!
-//! 契約（TASK-192.5・#3784・MVM-5・MVM-1・REPAIR-2）:
-//! - header と予約ブロックは固定長の型（`FdtHeader`・`FdtReserveEntry`）、structure block はトークン型つきの
-//!   writer で組み、生の `Vec<u8>` を手で組まない。値はすべてビッグエンディアン。
-//! - 入力（ノード名・プロパティ名・入れ子・全体サイズ）の違反は `MicrovmErrorCode::InvalidArgument`。
-//!   検証に失敗した呼び出しは builder の状態を一切変えない（部分的に壊れた blob を作らない）。
+//! 契約（TASK-192.5・MVM-5・MVM-1・REPAIR-2）:
+//! - header と予約ブロックは固定長の型（`FdtHeader`・`FdtReserveEntry`）、structure block はトークン型つきの writer で組み、
+//!   生の `Vec<u8>` を手で組まない。値はすべてビッグエンディアン。
+//! - 入力（ノード名・プロパティ名・入れ子・全体サイズ）の違反は `MicrovmErrorCode::InvalidArgument`。検証に失敗した呼び出しは
+//!   builder の状態を一切変えない（部分的に壊れた blob を作らない）。
 //! - 出力全体は `MAX_FDT_BYTES`（64 KiB。arm64 起動規約の 2 MiB 以下）に制限する。
 //! - エラー文言は固定の英語で、入力の中身をエコーしない。
 //!
-//! 未実装（REPAIR-3）: memory reservation のエントリ追加・`FDT_NOP`・兄弟ノード名の重複検査・phandle の採番・
-//! DTB の読み取り（パース）は対象外。
+//! 未実装（REPAIR-3）: memory reservation のエントリ追加・`FDT_NOP`・兄弟ノード名の重複検査・phandle の採番・DTB の読み取り（パース）は対象外。
 //!
 //! # 出力の並び
 //! header（40 バイト）→ memory reservation block（終端の 16 バイト 0 のみ）→ structure block → strings block。

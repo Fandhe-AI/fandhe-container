@@ -1,31 +1,27 @@
-//! MMIO（ISV=1 の data abort）の exit 処理（TASK-192.10・#3793・MVM-5・MVM-1・MVM-4）。
+//! MMIO（ISV=1 の data abort）の exit 処理（TASK-192.10・MVM-5・MVM-1・MVM-4）。
 //!
-//! 役割: `hvf::vcpu` の実行ループが分類した data abort を、Linux 版と共有する `ExitDispatcher`（virtio-mmio の
-//! デバイスモデル）へ渡す入口。復号済みの [`DataAbort`] と IPA から `VcpuExit::Mmio` を作り（変換規則は OS 非依存の
-//! `crate::mmio_abort`）、読み出しの応答を `SRT` の汎用レジスタへ書き戻し、PC を進める。
-//! シグネチャは `hvf::vcpu` との契約で変えない。
+//! 役割: `hvf::vcpu` の実行ループが分類した data abort を、Linux 版と共有する `ExitDispatcher`（virtio-mmio のデバイスモデル）へ渡す入口。
+//! 復号済みの [`DataAbort`] と IPA から `VcpuExit::Mmio` を作り（変換規則は OS 非依存の `crate::mmio_abort`）、読み出しの応答を `SRT` の
+//! 汎用レジスタへ書き戻し、PC を進める。シグネチャは `hvf::vcpu` との契約で変えない。
 //!
 //! # 契約
 //! - PC を進める責務はここにある（data abort は faulting 命令自身を指すため、ESR の IL の分だけ進める）。
-//! - どのデバイスにも当たらないアクセスは Linux 版と同じく続行する（読み出しは全バイト 0xFF、書き込みは捨てる）。
-//!   実装前（#3791 時点）の doc の「窓の外は `Failed` で止める」は #3793 の要件で上書きした。回数は [`MmioHandler::unhandled_count`] で観測する。
+//! - どのデバイスにも当たらないアクセスは Linux 版と同じく続行する（読み出しは全バイト 0xFF、書き込みは捨てる）。回数は [`MmioHandler::unhandled_count`] で観測する。
 //! - stage 1 のページテーブル引き中の fault（`s1ptw`）と translation fault 以外（permission fault 等）は MMIO として扱わず
 //!   fail-closed で止める（`mmio_abort::ensure_mmio_fault`）。
 //! - ゲスト由来のアドレス・値は信頼しない。長さは SAS で 1..=8 に限られ、dispatcher も再検査する。
 //!
-//! # 実機で確かめた前提（#3803）
-//! - Hypervisor.framework は例外 exit で PC を自動では進めない。data abort の exit 時点の PC は faulting 命令を指していた。
-//! - `HvVcpuExitException.physical_address` は下位ビットを含む完全な IPA である。窓 + 4 への書き込みの exit で確かめた
-//!   （`hvf_device_spi_reaches_guest` の準備完了の書き込み）。
+//! # 実機で確かめた前提
+//! - Hypervisor.framework は例外 exit で PC を自動では進めない。data abort の exit 時点の PC は faulting 命令を指す。
+//! - `HvVcpuExitException.physical_address` は下位ビットを含む完全な IPA（`hvf_device_spi_reaches_guest` の窓 + 4 への書き込みの exit で確認）。
 //!
 //! # 未実装（REPAIR-3）
-//! - `InterruptACK` の後処理（level 扱いの SPI の deassert / resample。#3863）は [`MmioHandler::with_ack_routes`] で結ぶ。
-//!   route の無いデバイスは回数（[`MmioHandler::interrupt_ack_count`]）だけ数えて続行する。後処理の結果（deassert / 上げ直しの回数）は
-//!   [`MmioHandler::with_ack_tallies`] の共有計数で外から読める（観測専用。`DeviceReset` の resample は別の項目 `resets` に数える。#4014・#4170）。
-//! - route の無いデバイスは `QueueNotify` を数えて [`MmioHandler::last_queue_notify`] に残すだけで、キューは処理せず続行する。
-//!   virtio-block（#4028）と virtio-net（#4029）は [`MmioHandler::with_queue_notify_routes`] で結んだ route が処理する
-//!   （失敗は VM を止める）。net のホスト側の到着を契機にした受信は #4030。
-//! - MMIO の値の観測口（#4289）は [`MmioHandler::with_observer`] で結ぶ opt-in で、`VcpuExitObserver::on_value` へ dispatch の前に渡す
+//! - `InterruptACK` の後処理（level 扱いの SPI の deassert / resample）は [`MmioHandler::with_ack_routes`] で結ぶ。route の無いデバイスは
+//!   回数（[`MmioHandler::interrupt_ack_count`]）だけ数えて続行する。結果の回数は [`MmioHandler::with_ack_tallies`] の共有計数で外から読める
+//!   （観測専用。`DeviceReset` の resample は別の項目 `resets` に数える）。
+//! - route の無いデバイスは `QueueNotify` を数えて [`MmioHandler::last_queue_notify`] に残すだけで、キューは処理せず続行する。virtio-block・
+//!   virtio-net は [`MmioHandler::with_queue_notify_routes`] で結んだ route が処理する（失敗は VM を止める）。
+//! - MMIO の値の観測口は [`MmioHandler::with_observer`] で結ぶ opt-in で、`VcpuExitObserver::on_value` へ dispatch の前に渡す
 //!   （vCPU 番号は渡らない。route・dispatch の結果には影響しない）。
 //! - ゲストが big-endian（`SCTLR_EL1.EE` / `E0E`）の場合は扱わない（little-endian 固定）。
 
@@ -51,9 +47,9 @@ pub struct MmioHandler {
     /// `InterruptACK` の後処理（level 扱いの線の deassert / resample。#3863）。route の無いデバイスは計数だけ。
     ack_routes: Vec<(DeviceId, Arc<dyn InterruptAckRoute>)>,
     interrupt_acks: u64,
-    /// ACK の後処理の結果の累計（観測専用。全 vCPU のハンドラが同じ `Arc` を共有する。#4014）。
+    /// ACK の後処理の結果の累計（観測専用。全 vCPU のハンドラが同じ `Arc` を共有する）。
     ack_tallies: Vec<(DeviceId, Arc<InterruptAckTally>)>,
-    /// `QueueNotify` の virtqueue 処理（#4028）。route の無いデバイスは計数だけで続行する（block・net は #4028・#4029 で route を結ぶ）。
+    /// `QueueNotify` の virtqueue 処理。route の無いデバイスは計数だけで続行する。
     queue_routes: Vec<(DeviceId, Arc<dyn QueueNotifyRoute>)>,
     /// MMIO の値の観測口（opt-in。`wants_values` が真の観測器にだけ値を渡す。#4289・MVM-5・MVM-1）。
     observer: Option<Arc<dyn VcpuExitObserver>>,
@@ -85,7 +81,7 @@ impl MmioHandler {
     }
 
     /// デバイスごとの `InterruptACK` の後処理の結果の計数を足す（#4014・MVM-5）。計数は `HvfDeviceBus` が 1 回だけ作り、
-    /// 全 vCPU のハンドラが同じ実体を共有する。route の成功時だけ数え、失敗は従来どおり VM を止める。
+    /// 全 vCPU のハンドラが同じ実体を共有する。route の成功時だけ数え、失敗は VM を止める。
     pub fn with_ack_tallies(mut self, tallies: Vec<(DeviceId, Arc<InterruptAckTally>)>) -> Self {
         self.ack_tallies = tallies;
         self
@@ -272,7 +268,7 @@ mod tests {
     use crate::virtio_block::{MemoryBlockBackend, VirtioBlock};
     use crate::virtio_mmio::VirtioMmioTransport;
 
-    /// ACK の route はデバイスの識別子で引かれ、保持される（#3863）。`hv_*` を呼ばないため vCPU の経路は別途実機で確かめる（#4015）。
+    /// ACK の route はデバイスの識別子で引かれ、保持される。`hv_*` を呼ばないため vCPU の経路は別途実機で確かめる。
     #[test]
     fn mvm5_3863_ack_routes_are_kept() {
         use crate::interrupt::{InterruptAckReport, LineResample};

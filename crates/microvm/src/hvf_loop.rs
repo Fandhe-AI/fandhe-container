@@ -1,32 +1,30 @@
-//! macOS の vCPU 実行ループ・exit の分類・期限つきの停止の OS 非依存コア（TASK-192.9・#3791・MVM-5・MVM-1・REPAIR-5）。`unsafe` なし。
+//! macOS の vCPU 実行ループ・exit の分類・期限つきの停止の OS 非依存コア（TASK-192.9・MVM-5・MVM-1・REPAIR-5）。`unsafe` なし。
 //!
 //! 役割: Hypervisor.framework の vCPU は作ったスレッドに束縛される（`hv_vcpu_run`・レジスタ操作・destroy は作成スレッドから呼ぶ）。
-//! 専用スレッドで vCPU を作って所有し、`run` → exit の分類 → 振り分け、を繰り返す論理と、停止要求（`AtomicBool` ＋ kick）、
-//! 作成待ち・停止待ちの期限、exit の種別と回数の観測（REPAIR-4。MMIO の値は opt-in の `on_value`・#4289）をここに置く。`hv_*` を呼ばないため、偽の実行体
-//! （[`VcpuExec`]）と偽の kick（[`VcpuKick`]）で Linux の PR CI でも単体試験が走る（macOS の PR CI は型検査のみ）。
+//! 専用スレッドで vCPU を作って所有し、`run` → exit の分類 → 振り分け、を繰り返す論理と、停止要求（`AtomicBool` ＋ kick）、作成待ち・停止待ちの期限、
+//! exit の種別と回数の観測（REPAIR-4。MMIO の値は opt-in の `on_value`）をここに置く。`hv_*` を呼ばないため、偽の実行体（[`VcpuExec`]）と偽の kick
+//! （[`VcpuKick`]）で Linux の PR CI でも単体試験が走る（macOS の PR CI は型検査のみ）。
 //!
-//! 呼び出し元は `hvf::vcpu`（macOS かつ aarch64 限定。`HvVcpu` に [`VcpuExec`] を、`VcpuCanceller` に [`VcpuKick`] を実装して
-//! [`spawn_loop`] と [`run_loop`] を使う）。Linux 版の先例は `microvm::MicroVm::start` / `RunningMicroVm::stop`（#886）で、
-//! 終了理由の語彙は `crate::stop::StopReason` を共有する。
+//! 呼び出し元は `hvf::vcpu`（macOS かつ aarch64 限定。`HvVcpu` に [`VcpuExec`] を、`VcpuCanceller` に [`VcpuKick`] を実装して [`spawn_loop`] と
+//! [`run_loop`] を使う）。Linux 版の先例は `microvm::MicroVm::start` / `RunningMicroVm::stop` で、終了理由の語彙は `crate::stop::StopReason` を共有する。
 //!
 //! # 契約
-//! - 停止: `LoopHandle::stop` は停止フラグ（`Release`）を立ててから kick する。ループは `Canceled` の戻りでフラグ（`Acquire`）を
-//!   確かめて抜ける。kick が実行より先に届いたときの取りこぼしに備え、待つ間も一定間隔で kick し直す。
-//!   macOS の kick は `hvf::vcpu::HvfKick`（`hv_vcpus_exit` と AP のメールボックスの通知）。GIC つきの構成の WFI は `hv_vcpu_run` の中で待ち、`hv_vcpus_exit` で起きる（#3803）ため、WFI の待ちを別に起こす手段は持たない（#3995・#4040）。
-//! - 期限: 作成待ち・停止待ち・drop の待ちはいずれも期限つき。期限切れは待っていたスレッドを切り離し、`DeadlineExceeded`
-//!   （表記 `TIMEOUT`）で返す。無期限の `join` はしない。
+//! - 停止: `LoopHandle::stop` は停止フラグ（`Release`）を立ててから kick する。ループは `Canceled` の戻りでフラグ（`Acquire`）を確かめて抜ける。
+//!   kick が実行より先に届いたときの取りこぼしに備え、待つ間も一定間隔で kick し直す。macOS の kick は `hvf::vcpu::HvfKick`（`hv_vcpus_exit` と
+//!   AP のメールボックスの通知）。GIC つきの構成の WFI は `hv_vcpu_run` の中で待ち、`hv_vcpus_exit` で起きるため、WFI の待ちを別に起こす手段は持たない。
+//! - 期限: 作成待ち・停止待ち・drop の待ちはいずれも期限つき。期限切れは待っていたスレッドを切り離し、`DeadlineExceeded`（表記 `TIMEOUT`）で返す。
+//!   無期限の `join` はしない。
 //! - fail-closed: 未知の exit・未対応の例外クラスは推測で続行せず VM を止める（[`run_loop`] の表）。
 //!
-//! # 複数 vCPU（#3884・MVM-5・MVM-1・REPAIR-5）
-//! AP（vCPU 1..N）のスレッドは `crate::hvf_smp::ApMailbox` で起動要求（PSCI CPU_ON）まで止めておく（待ちに壁時計の上限は持たせない。
-//! #3891）。CPU_OFF は [`ExitAction::Park`] で実行ループを [`LoopExit::Parked`] として抜け、AP のスレッドが park に戻る。
+//! # 複数 vCPU（MVM-5・MVM-1・REPAIR-5）
+//! AP（vCPU 1..N）のスレッドは `crate::hvf_smp::ApMailbox` で起動要求（PSCI CPU_ON）まで止めておく（待ちに壁時計の上限は持たせない）。
+//! CPU_OFF は [`ExitAction::Park`] で実行ループを [`LoopExit::Parked`] として抜け、AP のスレッドが park に戻る。
 //! N 台の停止は [`stop_all`] が集約する（全台へ先に停止を要求し、共有の期限で待つ）。
 //!
 //! # 未実装（REPAIR-3）
-//! SysReg trap は OS Lock レジスタ（`OSDLR_EL1`・`OSLAR_EL1`）の write だけ処理する（#4037。`crate::sysreg_os_lock`）。
-//! それ以外の SysReg（read を含む）は `Failed(Unimplemented)` で止める（exit ごとの実処理は MMIO〔#3793〕・PSCI / HVC〔#3794〕が実装済み）。
-//! WFI の exit と `VTIMER_ACTIVATED` は GIC つきの構成では来ない（#3803・#3988、判断 #3995）ため、待ちも起床も持たず診断ログを出して
-//! `Failed(Unimplemented)` で止める（#4039。WFE / WFIT / WFET は PC を進めて続行）。
+//! SysReg trap は OS Lock レジスタ（`OSDLR_EL1`・`OSLAR_EL1`）の write だけ処理する（`crate::sysreg_os_lock`）。それ以外の SysReg（read を含む）は
+//! `Failed(Unimplemented)` で止める。WFI の exit と `VTIMER_ACTIVATED` は GIC つきの構成では来ないため、待ちも起床も持たず診断ログを出して
+//! `Failed(Unimplemented)` で止める（WFE / WFIT / WFET は PC を進めて続行）。
 
 use std::fmt;
 use std::sync::Arc;
@@ -191,7 +189,7 @@ pub fn classify_exit(exit: &HvVcpuExit) -> HvExit {
 ///
 /// vCPU スレッドから同期で呼ばれるため、実装はブロックしないこと（ログ・メトリクスへの非同期な受け渡しに留める）。
 ///
-/// MMIO の値（STATUS・DRIVER_FEATURES 等への書き込み）は opt-in の [`VcpuExitObserver::on_value`] で渡す（#4289・MVM-5・MVM-1。
+/// MMIO の値（STATUS・DRIVER_FEATURES 等への書き込み）は opt-in の [`VcpuExitObserver::on_value`] で渡す（MVM-5・MVM-1。
 /// Linux の `RunObserver::wants_values` と `RunRecord::value` に相当）。種別だけを数える観測器は何も実装せず、値は取り出されない。
 /// 種別・値のどちらにも vCPU 番号は渡らない（必要になれば別途拡張する）。
 pub trait VcpuExitObserver: Send + Sync + fmt::Debug {
@@ -211,7 +209,7 @@ pub trait VcpuExitObserver: Send + Sync + fmt::Debug {
 }
 
 /// `observer` が値を求めている（[`VcpuExitObserver::wants_values`]）ときだけ、MMIO・PIO の `exit` を
-/// [`ExitValue`] にして [`VcpuExitObserver::on_value`] へ渡す（#4289）。観測器なし・値を求めない・値を持たない exit では何もしない。
+/// [`ExitValue`] にして [`VcpuExitObserver::on_value`] へ渡す。観測器なし・値を求めない・値を持たない exit では何もしない。
 /// 呼び出し元は macOS の `hvf::mmio` の dispatch 入口（dispatcher の lock を取る前）。変換規則は `ExitValue::from_exit` に任せ、
 /// ここでは持たない。結果は dispatch・停止の判断に影響しない（戻り値なし）。
 pub fn observe_exit_value(observer: Option<&dyn VcpuExitObserver>, exit: &VcpuExit) {
@@ -262,7 +260,7 @@ pub enum ExitAction {
     Continue,
     /// ループを抜ける（PSCI SYSTEM_OFF の `GuestShutdown` 等）。
     Stop(StopReason),
-    /// 実行ループを抜けて parked に戻る（PSCI CPU_OFF の成功。#3891）。vCPU は破棄せず、再度の CPU_ON を待つ。
+    /// 実行ループを抜けて parked に戻る（PSCI CPU_OFF の成功）。vCPU は破棄せず、再度の CPU_ON を待つ。
     Park,
 }
 
@@ -272,7 +270,7 @@ pub enum ExitAction {
 pub enum LoopExit {
     /// VM（または vCPU スレッド）の終了。理由つき。
     Stopped(StopReason),
-    /// CPU_OFF による parked への復帰（AP だけ。#3891）。
+    /// CPU_OFF による parked への復帰（AP だけ）。
     Parked,
 }
 
@@ -285,7 +283,7 @@ pub trait VcpuExec {
     /// ゲストの現在の PC。止まる前の診断ログ専用（REPAIR-4）。読めなければ `None`（停止理由には影響しない）。
     /// `dispatch_error` の行ではハンドラが動いた後の値で、PC を進めた後かもしれない。
     fn pc(&self) -> Option<u64>;
-    /// trap した命令の次へ PC を `bytes` だけ進める。WFE / WFIT / WFET の続行で [`run_loop_exit`] が呼ぶ（#4039・MVM-5）。
+    /// trap した命令の次へ PC を `bytes` だけ進める。WFE / WFIT / WFET の続行で [`run_loop_exit`] が呼ぶ（MVM-5）。
     /// PC を読めない・書けない・桁あふれは `Err`（推測で続けず fail-closed に止める）。
     fn advance_pc(&mut self, bytes: u64) -> Result<(), MicrovmError>;
 }
@@ -330,7 +328,7 @@ where
 /// | `Canceled` でフラグなし（取りこぼした kick の後着） | 続行 |
 /// | `Unknown` | `Stopped(Failed(Internal))`（止まる前に `kind=unknown_exit_reason` の診断ログを 1 行出す。REPAIR-4） |
 /// | OS Lock（`OSDLR_EL1`・`OSLAR_EL1`）の write 以外の SysReg / ISV=0 の data abort / 未知の EC | `Stopped(Failed(Unimplemented))`（esr の fail-closed 契約。REPAIR-3。止まる前に `unsupported_exit_line` の診断ログを 1 行出す。REPAIR-4・MVM-5） |
-/// | WFI の exit / `VTIMER_ACTIVATED` | `Stopped(Failed(Unimplemented))`（GIC つきでは来ない。`kind=wfi` / `kind=vtimer` の診断ログを 1 行出して止める。#4039・#3995） |
+/// | WFI の exit / `VTIMER_ACTIVATED` | `Stopped(Failed(Unimplemented))`（GIC つきでは来ない。`kind=wfi` / `kind=vtimer` の診断ログを 1 行出して止める） |
 /// | WFE / WFIT / WFET の exit | `exec.advance_pc` で命令長だけ PC を進めて続行（`dispatch` へ回さない。`Err` は診断ログの後 `Stopped(Failed(e.code()))`） |
 /// | OS Lock の SysReg write・それ以外 | `dispatch` の結果（`Continue` / `Stop(r)` / `Park` → `Parked` / `Err(e)` → `Stopped(Failed(e.code()))`。`Err` は全 code で止まる前に `dispatch_error_line` の診断ログを 1 行出す） |
 ///
@@ -372,7 +370,7 @@ where
                 log_unsupported_exit(exec, &exit);
                 return LoopExit::Stopped(StopReason::Failed(MicrovmErrorCode::Internal));
             }
-            // GIC つきの構成では WFI も VTIMER_ACTIVATED も exit しない（#3803・#3988・#3995）。来たら待たずに止める。
+            // GIC つきの構成では WFI も VTIMER_ACTIVATED も exit しない。来たら待たずに止める。
             HvExit::Exception {
                 class: EsrClass::Wfx(WfxKind::Wfi),
                 ..
@@ -508,8 +506,8 @@ fn dispatch_error_line(thread: &str, e: &MicrovmError, exit: &HvExit, pc: Option
 /// | `sysreg` | `esr`・`pc`・`op0`・`op1`・`crn`・`crm`・`op2`・`rt`・`dir`（`read` / `write`） |
 /// | `data_abort_isv0` | `esr`・`pc`・`iss`・`va`・`ipa` |
 /// | `unknown_ec` | `esr`・`pc`・`ec` |
-/// | `wfi` | `esr`・`pc`（#4039） |
-/// | `vtimer` | `pc`（ESR は無い。#4039） |
+/// | `wfi` | `esr`・`pc` |
+/// | `vtimer` | `pc`（ESR は無い） |
 /// | `unknown_exit_reason` | `pc`・`raw`（ESR は無い） |
 fn unsupported_exit_line(thread: &str, exit: &HvExit, pc: Option<u64>) -> String {
     let pc = pc_field(pc);
@@ -602,7 +600,7 @@ thread_local! {
     static CAPTURE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// 試験専用。`f` の実行中に現在のスレッドが `log_line` へ渡した行を集めて返す（#4292）。
+/// 試験専用。`f` の実行中に現在のスレッドが `log_line` へ渡した行を集めて返す。
 /// スレッドローカルなので並列の試験同士・別スレッドの行は混ざらない。
 #[cfg(test)]
 pub(crate) fn capture_log_lines<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
@@ -730,7 +728,7 @@ impl<K> LoopStart<K> {
         self.stop
     }
 
-    /// [`Self::ready`] の後、`LoopHandle::open_start` が呼ばれるまでゲストを走らせずに待つ（TASK-192.16・#3798・MVM-5）。
+    /// [`Self::ready`] の後、`LoopHandle::open_start` が呼ばれるまでゲストを走らせずに待つ（TASK-192.16・MVM-5）。
     ///
     /// 戻り値は `Ok(停止フラグ)`（開いた。[`run_loop`] へ進んでよい）か `Err(終了理由)`（走らせずに `(理由, 既定の統計)` で戻ること）。
     /// 開く前に stop / drop された場合は `Err(Requested)`、[`START_GATE_WAIT`] を超えた場合は `Err(Failed(DeadlineExceeded))`。
@@ -785,7 +783,7 @@ impl<K: VcpuKick> fmt::Debug for LoopHandle<K> {
 /// から戻ること（`stop` が `Ok` で戻った時点で vCPU が破棄済みである根拠）。`create_deadline` は 0 超 [`VCPU_STOP_DEADLINE_MAX`]
 /// 以下（`InvalidArgument`）。期限切れは停止フラグを立ててスレッドを切り離し `DeadlineExceeded` を返す（遅れて `ready` しても
 /// ループ先頭の検査で即 `Requested` になり、ゲストは走らない）。
-/// `body` が戻った後、このスレッドで遅延回収が起きていれば `op=hvf.deferred_reclaim` の行を出す（#4146）。
+/// `body` が戻った後、このスレッドで遅延回収が起きていれば `op=hvf.deferred_reclaim` の行を出す。
 pub fn spawn_loop<K, F>(
     name: &str,
     create_deadline: Duration,
@@ -823,7 +821,7 @@ where
         .spawn(move || {
             let name = thread_name;
             let started = Instant::now();
-            // 新しいスレッドの記録は空のはずだが、念のため空にしてから本体を回す（#4146）。
+            // 新しいスレッドの記録は空のはずだが、念のため空にしてから本体を回す。
             let _ = take_thread_reclaim();
             let (reason, stats) = body(start);
             let elapsed = started.elapsed();
@@ -838,7 +836,7 @@ where
                 elapsed.as_micros()
             ));
             // 期限切れで切り離されたこのスレッドが最後の保持者として回収した場合だけ、記録が埋まる。`body` の closure 内の drop
-            // （`vm_run` を含む）がすべて終わった後に読むので、`hv_vm_destroy` の結果も含む（#4146）。
+            // （`vm_run` を含む）がすべて終わった後に読むので、`hv_vm_destroy` の結果も含む。
             if let Some(line) = deferred_reclaim_line(&name, take_thread_reclaim()) {
                 log_line(format_args!("{line}"));
             }
@@ -926,7 +924,7 @@ impl<K: VcpuKick> LoopHandle<K> {
     /// 停止を要求し、`deadline` まで終了報告を待つ。
     ///
     /// `deadline` は 0 超 [`VCPU_STOP_DEADLINE_MAX`] 以下（`InvalidArgument`）。停止フラグを立てて kick し、待つ間も
-    /// 10ms ごとに kick し直す（期限切れの run の後に保留の kick を捨てるため。#3845）。ゲスト起因で既に終わって
+    /// 10ms ごとに kick し直す（期限切れの run の後に保留の kick を捨てるため）。ゲスト起因で既に終わって
     /// いたときは、その理由を返す。期限切れはスレッドを切り離して `DeadlineExceeded`（`TIMEOUT`）。
     /// `Ok` で戻った時点で vCPU は破棄済み。
     pub fn stop(mut self, deadline: Duration) -> Result<VcpuStopReport, MicrovmError> {
@@ -1009,7 +1007,7 @@ impl<K: VcpuKick> LoopHandle<K> {
     }
 }
 
-/// N 台の vCPU の停止報告の集約（#3884・MVM-5・MVM-1。Linux の `StopAggregate` 相当）。
+/// N 台の vCPU の停止報告の集約（MVM-5・MVM-1。Linux の `StopAggregate` 相当）。
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct VcpuSetStopReport {
@@ -1061,7 +1059,7 @@ impl VcpuSetStopReport {
     }
 }
 
-/// N 台の vCPU スレッドを共有の期限で止める（#3884・MVM-5・MVM-1・REPAIR-5）。
+/// N 台の vCPU スレッドを共有の期限で止める（MVM-5・MVM-1・REPAIR-5）。
 ///
 /// 全台へ先に停止を要求してから、1 回だけ取った終了時刻で各台の報告を待つ（待ちは N 台の合計ではなくほぼ 1 台分）。
 /// 期限切れの台は切り離し、`handles` は全部この関数の中で消費する（`Drop` の待ちを N 回直列に走らせない）。
@@ -1160,7 +1158,7 @@ impl<K: VcpuKick> Drop for LoopHandle<K> {
 
 #[cfg(test)]
 mod tests {
-    /// `capture_log_lines` は捕捉中の現スレッドの行だけを順に返し、別スレッドの行は混ざらない（#4292）。
+    /// `capture_log_lines` は捕捉中の現スレッドの行だけを順に返し、別スレッドの行は混ざらない。
     #[test]
     fn mvm5_4292_capture_log_lines_collects_on_current_thread() {
         let (r, lines) = super::capture_log_lines(|| {
@@ -1313,7 +1311,7 @@ mod tests {
         assert_eq!(c.count(ExitKind::Wfx), 0);
     }
 
-    /// 値を記録する偽観測器（#4289）。
+    /// 値を記録する偽観測器。
     #[derive(Debug, Default)]
     struct ValueRecorder {
         want: bool,
@@ -1564,7 +1562,7 @@ mod tests {
         assert_eq!(counts.count(ExitKind::Smc), 1);
     }
 
-    /// WFI の exit と `VTIMER_ACTIVATED` は待たずに `Failed(Unimplemented)` で止まり、dispatch は呼ばれない（#4039・#3995・MVM-5）。
+    /// WFI の exit と `VTIMER_ACTIVATED` は待たずに `Failed(Unimplemented)` で止まり、dispatch は呼ばれない（MVM-5）。
     #[test]
     fn mvm5_4039_wfi_and_vtimer_exits_fail_closed() {
         let (r, runs, dispatched, counts) = run_script(vec![Ok(exc(WFI))], None, CONT);
@@ -1578,7 +1576,7 @@ mod tests {
         assert_eq!(counts.count(ExitKind::Vtimer), 1);
     }
 
-    /// WFE / WFIT / WFET は PC を命令長（IL=1 で 4）だけ進めて続行し、dispatch へ回さない（#4039）。
+    /// WFE / WFIT / WFET は PC を命令長（IL=1 で 4）だけ進めて続行し、dispatch へ回さない。
     #[test]
     fn mvm5_4039_wfe_wfit_wfet_advance_pc_by_4_and_continue() {
         for (syndrome, name) in [(WFI | 1, "wfe"), (WFI | 2, "wfit"), (WFI | 3, "wfet")] {
@@ -1624,7 +1622,7 @@ mod tests {
         assert_eq!(exec.pc, Some(0x4000_100c));
     }
 
-    /// PC を進められない WFE は推測で続けず、`advance_pc` のコードで止まる（fail-closed。#4039）。
+    /// PC を進められない WFE は推測で続けず、`advance_pc` のコードで止まる（fail-closed）。
     #[test]
     fn mvm5_4039_wfe_advance_failure_stops() {
         for pc in [None, Some(u64::MAX - 1)] {
@@ -1652,7 +1650,7 @@ mod tests {
         }
     }
 
-    /// OS Lock の write（0 / 非 0 を問わず）は `dispatch` へ回り、read・近い符号化の別レジスタは止まる（#4037・MVM-5）。
+    /// OS Lock の write（0 / 非 0 を問わず）は `dispatch` へ回り、read・近い符号化の別レジスタは止まる（MVM-5）。
     #[test]
     fn mvm5_4037_run_loop_routes_only_os_lock_writes_to_dispatch() {
         // OSDLR_EL1 write rt=8（実機の値）・OSDLR rt=31・OSLAR_EL1 write rt=0。
@@ -1722,7 +1720,7 @@ mod tests {
             unsupported_exit_line("hvf-vcpu-0", &other, Some(0x1)),
             format!("{head} kind=unknown_ec esr=0x82000004 pc=0x1 ec=0x20")
         );
-        // WFI（EC=1・IL=1）と vtimer（#4039）
+        // WFI（EC=1・IL=1）と vtimer
         assert_eq!(
             unsupported_exit_line("hvf-vcpu-0", &exc_with(WFI, 0, 0), Some(0x4000_0000)),
             format!("{head} kind=wfi esr=0x6000000 pc=0x40000000")
@@ -2232,7 +2230,7 @@ mod tests {
         assert_eq!(h.stop(LONG).unwrap().reason, StopReason::Requested);
     }
 
-    /// 起動要求（メールボックスへの post）は AP の待ちに届く（#3891）。
+    /// 起動要求（メールボックスへの post）は AP の待ちに届く。
     #[test]
     fn mvm5_3891_parked_ap_start_request_is_observed() {
         let mb = Arc::new(crate::hvf_smp::ApMailbox::new());

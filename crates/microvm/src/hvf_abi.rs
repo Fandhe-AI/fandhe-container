@@ -1,4 +1,4 @@
-//! Hypervisor.framework（macOS・Apple Silicon）の ABI 値と純粋な検査（TASK-192.1・#3783・MVM-5・MVM-4）。
+//! Hypervisor.framework（macOS・Apple Silicon）の ABI 値と純粋な検査（TASK-192.1・MVM-5・MVM-4）。
 //!
 //! 呼び出し文脈: macOS バックエンドの `sys`（`src/sys/hvf.rs`）の安全なラッパーが、`hv_*` を呼ぶ前の
 //! 引数検査（[`check_map_range`]・[`check_vm_map`]）と、呼んだ後の戻り値の写像（[`classify_hv_return`]）にここを使う。
@@ -19,22 +19,19 @@
 //! | `HV_UNSUPPORTED` | `Unimplemented` |
 //! | 未知の値 | `Internal`（fail-closed） |
 //!
-//! # vCPU 側の値（TASK-192.2・#3786）
-//! [`HvReg`]・[`HvSysReg`]・[`HvInterruptType`] は FFI へ渡す値の newtype / enum、[`HvVcpuExitRaw`] は
-//! `hv_vcpu_exit_t` のレイアウト、[`decode_exit`] は exit reason の復号（未知の値は `Unknown` で fail-closed）。
-//! syndrome の解釈は #3785 の担当で、ここでは生値のまま運ぶ。
+//! # vCPU 側の値（TASK-192.2）
+//! [`HvReg`]・[`HvSysReg`]・[`HvInterruptType`] は FFI へ渡す値の newtype / enum、[`HvVcpuExitRaw`] は `hv_vcpu_exit_t` のレイアウト、
+//! [`decode_exit`] は exit reason の復号（未知の値は `Unknown` で fail-closed）。syndrome の解釈は `crate::esr` で、ここでは生値のまま運ぶ。
 //!
-//! # GICv3 の版判定（TASK-192.3・#3789）
+//! # GICv3 の版判定（TASK-192.3）
 //! [`parse_macos_product_version`]・[`check_gic_supported`] は `kern.osproductversion` の分解と macOS 15 未満の拒否。
-//! [`HvGicIntid`] の値は SDK ヘッダ（`hv_gic_types.h`）の列挙値で、実機でも確かめた（#3803）。
+//! [`HvGicIntid`] の値は SDK ヘッダ（`hv_gic_types.h`）の列挙値で、実機でも確かめた。
 //!
 //! # 出典
-//! 数値の一部と 3 つの名前は第三者バインディング由来で、SDK 27.2 のヘッダと照合した（#3803。食い違いは #3989 で直した）。
-//! vCPU 側の値（`hv_reg_t` の連番、exit reason 0〜3、`HV_INTERRUPT_TYPE_*` の 0 / 1、`hv_reg_t` /
-//! `hv_exit_reason_t` / `hv_interrupt_type_t` の幅 u32、`hv_sys_reg_t` の幅 u16、`hv_vcpu_exit_t` の
-//! レイアウト）は Apple の公開ドキュメントに基づき、同じヘッダ（`hv_vcpu_types.h` ほか）と一致した（#3803）。
-//! macOS 15 の SDK の時点の値は未確認である。`hv_sys_reg_t` の値は Arm ARM の (op0, op1, CRn, CRm, op2) から導出した
-//! （第三者リポジトリの一覧は写していない）。
+//! 数値の一部と 3 つの名前は第三者バインディング由来で、SDK 27.2 のヘッダと照合した。vCPU 側の値（`hv_reg_t` の連番、exit reason 0〜3、
+//! `HV_INTERRUPT_TYPE_*` の 0 / 1、`hv_reg_t` / `hv_exit_reason_t` / `hv_interrupt_type_t` の幅 u32、`hv_sys_reg_t` の幅 u16、`hv_vcpu_exit_t` の
+//! レイアウト）は Apple の公開ドキュメントに基づき、同じヘッダ（`hv_vcpu_types.h` ほか）と一致した。macOS 15 の SDK の時点の値は未確認である。
+//! `hv_sys_reg_t` の値は Arm ARM の (op0, op1, CRn, CRm, op2) から導出した（第三者リポジトリの一覧は写していない）。
 
 use crate::error::{MicrovmError, MicrovmErrorCode};
 use std::ops::BitOr;
@@ -353,11 +350,11 @@ fn invalid(msg: &'static str) -> MicrovmError {
     MicrovmError::new(MicrovmErrorCode::InvalidArgument, msg)
 }
 
-/// macOS バックエンドが受ける vCPU 数の上限（#3884・MVM-5・MVM-1・REPAIR-5）。
+/// macOS バックエンドが受ける vCPU 数の上限（MVM-5・MVM-1・REPAIR-5）。
 ///
 /// 固定値 32。根拠: (1) Linux（KVM）バックエンドの `microvm::MAX_VCPUS`（32）と揃え、plugin-microvm から見た上限を 2 つの
 /// バックエンドで同じにする。(2) GICR の窓と FDT の `cpu@N` が受ける `ARM64_MAX_VCPUS`（64）以内（下の const assert で固定）。
-/// フレームワーク側の実際の上限（`hv_vm_get_max_vcpu_count`）は照会しない。macOS 27.2・Apple M4 Max の値は 64 で（#3997）、
+/// フレームワーク側の実際の上限（`hv_vm_get_max_vcpu_count`）は照会しない。macOS 27.2・Apple M4 Max の値は 64 で、
 /// 照会しても受ける上限は 32 のままなのに、新しい FFI 宣言と macOS 14 での dyld の解決の確認が要るため。32 台を受けない機種では
 /// `hv_vcpu_create` が失敗し、`assemble` 全体が作成済みの資源を回収して失敗する（fail-closed）。64 は照会した値で、実機前提試験は
 /// 32 台を作っていない。
@@ -400,10 +397,10 @@ pub struct HvfAssembleInput {
 /// （[`crate::arm64_layout::ARM64_VIRTIO_MMIO_MAX`]）→ レイアウトの個数の一致 → シリアルの有無の一致 → MMIO 表の合計 →
 /// Image・initrd・cmdline の長さ。Image ヘッダの中身はここでは見ない（RAM 登録後の `load_arm64` が検証する）。
 ///
-/// MMIO 表の合計（#3882）: macOS ではシリアルも virtio と同じ MMIO 表（1 表 [`crate::dispatch::MAX_BUS_DEVICES`] 件）に載るため、
+/// MMIO 表の合計: macOS ではシリアルも virtio と同じ MMIO 表（1 表 [`crate::dispatch::MAX_BUS_DEVICES`] 件）に載るため、
 /// virtio + シリアル（有効なら 1）がその上限を超える構成は、VM・GIC・RAM を作る前に `InvalidArgument` で拒否する
 /// （作った後の段 5 で `ResourceExhausted` になるのを避ける）。virtio は単独なら 32 台まで受けるが、シリアルありでは 31 台まで。
-/// Linux の x86_64 `MicroVm` は UART が PIO 表（COM1）にあり別勘定。KVM aarch64 は同じ MMIO 表に載せ、同じ検査を共有する（#3898）。
+/// Linux の x86_64 `MicroVm` は UART が PIO 表（COM1）にあり別勘定。KVM aarch64 は同じ MMIO 表に載せ、同じ検査を共有する。
 pub fn check_assemble_input(input: &HvfAssembleInput) -> Result<(), MicrovmError> {
     use crate::arm64_layout::{ARM64_MAX_BOOTARGS, ARM64_VIRTIO_MMIO_MAX};
     use crate::boot_x86::{MAX_INITRD_BYTES, MAX_KERNEL_IMAGE_BYTES};
@@ -471,12 +468,12 @@ pub fn check_map_range(addr: u64, ipa: u64, size: u64, page_size: u64) -> Result
     Ok(())
 }
 
-/// 既定の IPA 幅（36 ビット = 64 GiB）に基づくゲスト物理アドレスの上限（TASK-192.4・#3787・MVM-5）。
+/// 既定の IPA 幅（36 ビット = 64 GiB）に基づくゲスト物理アドレスの上限（TASK-192.4・MVM-5）。
 ///
-/// macOS 27.2・Apple M4 Max の実機の既定は 36 ビット、最大は 40 ビットだった（#3997。他の機種・版は未確認）。`config = NULL` の
+/// macOS 27.2・Apple M4 Max の実機の既定は 36 ビット、最大は 40 ビットだった（他の機種・版は未確認）。`config = NULL` の
 /// VM でこの上限の直前のページは map でき、直後のページは `HV_BAD_ARGUMENT` だった。広げるには VM の作成時に IPA 幅を指定する変更が要る。
 /// この定数は FFI 引数の天井として残す。実行時の既定幅（`hv_vm_config_get_default_ipa_size`）との照合は `assemble` が
-/// `crate::gpa_width` で行う（#4227）。
+/// `crate::gpa_width` で行う。
 pub const HVF_DEFAULT_IPA_LIMIT: u64 = 1 << 36;
 
 /// ゲスト RAM を `[ipa, ipa + size)` に置けるか、IPA の上限に対して検査する（`hv_vm_map` の前に通す）。
@@ -495,11 +492,11 @@ pub fn check_ipa_limit(ipa: u64, size: u64, ipa_limit: u64) -> Result<(), Microv
     Ok(())
 }
 
-/// `HvVm::map`（`sys/hvf.rs`）が `hv_vm_map` の前に通す検査（#3844・MVM-5）。
+/// `HvVm::map`（`sys/hvf.rs`）が `hv_vm_map` の前に通す検査（MVM-5）。
 ///
 /// [`check_map_range`] の後に、[`HVF_DEFAULT_IPA_LIMIT`] に対する [`check_ipa_limit`] を行う（この順序）。
 /// `config = NULL` で作る VM の IPA 幅は既定値なので、既定の上限が FFI に渡せる範囲の天井になる。
-/// 上限の前後のページの挙動は実機で確かめた（#3997）。レイアウトごとの、より厳しい上限は `HvfGuestRam::register` が検査する。
+/// 上限の前後のページの挙動は実機で確かめた。レイアウトごとの、より厳しい上限は `HvfGuestRam::register` が検査する。
 pub fn check_vm_map(addr: u64, ipa: u64, size: u64, page_size: u64) -> Result<(), MicrovmError> {
     check_map_range(addr, ipa, size, page_size)?;
     check_ipa_limit(ipa, size, HVF_DEFAULT_IPA_LIMIT)
@@ -715,7 +712,7 @@ impl GicIntid {
     }
 }
 
-/// `hv_gic_distributor_reg_t` の列挙値（`GICD_CTLR` と `GICD_IROUTER<n>` のみ。#3960・#3974・MVM-5・REPAIR-2）。
+/// `hv_gic_distributor_reg_t` の列挙値（`GICD_CTLR` と `GICD_IROUTER<n>` のみ。MVM-5・REPAIR-2）。
 ///
 /// Apple の文書は、列挙値が ARM GICv3 仕様の distributor のレジスタオフセットに等しいと述べる
 /// （`hv_gic_get_distributor_reg`。macOS 15.0）。型の幅は `uint16_t`（`hv_gic_distributor_reg_t` の `rawValue` は `UInt16`）。
@@ -723,8 +720,8 @@ impl GicIntid {
 /// 出典: <https://developer.apple.com/documentation/hypervisor/hv_gic_get_distributor_reg(_:_:)>・
 /// <https://developer.apple.com/documentation/hypervisor/hv_gic_distributor_reg_t>・
 /// <https://developer.apple.com/documentation/hypervisor/hv_gic_distributor_reg_gicd_irouter32>・
-/// <https://developer.apple.com/documentation/hypervisor/hv_gic_distributor_reg_gicd_ctlr>（確認日 2026-11-05）。
-/// SDK ヘッダと一致した（幅は `uint16_t`、`GICD_IROUTER32` は 0x6100。#3803）。
+/// <https://developer.apple.com/documentation/hypervisor/hv_gic_distributor_reg_gicd_ctlr>
+/// SDK ヘッダと一致した（幅は `uint16_t`、`GICD_IROUTER32` は 0x6100）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GicDistributorReg(u16);
 
@@ -736,7 +733,7 @@ const GIC_SPI_MIN_INTID: u32 = 32;
 const GIC_SPI_MAX_INTID: u32 = 1019;
 
 impl GicDistributorReg {
-    /// `GICD_CTLR`（オフセット 0x0000。Arm IHI 0069）。観測用の getter が読む（#3974・#4041・MVM-5）。
+    /// `GICD_CTLR`（オフセット 0x0000。Arm IHI 0069）。観測用の getter が読む（MVM-5）。
     pub const fn ctlr() -> Self {
         Self(0)
     }
@@ -1238,13 +1235,13 @@ mod tests {
         assert_eq!(GicIntid::new(27).get(), 27);
     }
 
-    /// `HV_GIC_INT_EL1_VIRTUAL_TIMER` は SDK で 27。3 を渡すと実機で `HV_BAD_ARGUMENT` になる（#3803・#3989・MVM-5）。
+    /// `HV_GIC_INT_EL1_VIRTUAL_TIMER` は SDK で 27。3 を渡すと実機で `HV_BAD_ARGUMENT` になる（MVM-5）。
     #[test]
     fn mvm5_3989_virtual_timer_selector_matches_sdk() {
         assert_eq!(HvGicIntid::EL1_VIRTUAL_TIMER.bits(), 27);
     }
 
-    /// entitlements は XML コメントを持たず、キーは hypervisor の 1 つだけ（#3803・#3989・MVM-5）。
+    /// entitlements は XML コメントを持たず、キーは hypervisor の 1 つだけ（MVM-5）。
     ///
     /// コメント内の `--` は `codesign` が `AMFIUnserializeXML: syntax error` で拒否し、`plutil -lint` は通すため、
     /// 内容をここで照合する。実機で署名できたのはコメントなしの形なので、説明はコメントで足さない。

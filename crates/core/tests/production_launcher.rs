@@ -1,204 +1,33 @@
 //! 本番 `ProcessLauncher`（`oci_runtime::ProductionLauncher`）を `create` → `start` 経由で実プロセスに通す結合試験
-//! （CORE-1・CORE-2・CORE-5・SEC-1・SEC-5・REPAIR-3・REPAIR-12。TASK-29 追補・#1818）。
+//! （CORE-1・CORE-2・CORE-5・SEC-1・SEC-5・REPAIR-3・REPAIR-12・TASK-29）。
 //!
-//! 既存の `oci_start.rs` / `oci_lifecycle.rs` は launcher が模擬で、本番 launcher を実プロセスで通した試験が
-//! 無かった（`rootless.rs`・`rootless_file_owner.rs` も #2246 で本番 launcher 経由へ移行済み）。
-//! 本試験は `start` が検証して組み立てた `LaunchSpec` を本番 launcher が中間プロセス経由で PID 1 として
-//! 起動するところまでを、親から具体値で照合する。
+//! `start` が検証して組み立てた `LaunchSpec` を、本番 launcher が中間プロセス経由で PID 1 として起動するところまでを
+//! 親から具体値で照合する（模擬 launcher の `oci_start.rs` / `oci_lifecycle.rs` では通らない経路）。照合内容と期待する
+//! ErrorCode は各 `scenario_*` の doc、成功行（CI が試験ソースの文字列から導出して照合）はコードにある。
 //!
-//! # 照合項目
-//! - シナリオ A（正常起動。非 root）: `StartedContainer` の状態が Running で pid が `process().pid()` と一致する。
-//!   ホストの `/proc/<pid>/status` の `NSpid` 末尾が 1。コンテナ内プローブ（stdout の固定語彙の行）で、
-//!   PID 1・hostname・既定 `/dev` ノード 6 種の種別と `rdev`・symlink 4 本・`/dev/null` 書き込み・`/dev/zero` 読み出し・
-//!   `NoNewPrivs: 1`・`Seccomp: 2`（制限ステージ適用の間接証拠）を照合する。cgroup はホストの `/proc/<pid>/cgroup` と
-//!   プローブ内の `/proc/self/cgroup` が、作成した子 cgroup と完全一致する。終了後は回収され `/proc/<pid>` が消える
-//! - シナリオ B（起動失敗で何も残らない。#1817）: rootfs から `proc/` を除いて pre-pivot 段を失敗させ、`start` が
-//!   `Err`・状態が Created に戻る・`last_launch_may_have_left_process() == false`・`confirm_no_process` が `Ok`・
-//!   テストプロセスの子が 0 件であることを照合する
-//! - シナリオ C（拒否に副作用が無い）: 補助スレッドが生きている状態の `start` が `FailedPrecondition`（単一スレッド要求。
-//!   CORE-1）で拒否され、状態が Created のままで子が作られないことを照合する
-//! - シナリオ D（bind mount。#1915）: `mounts[]` に `/data` の bind（`rw`）を指定して start し、コンテナ内プローブが
-//!   `/data` へ固定の内容を書く。親はホスト側の元ディレクトリに同じ内容のファイルが現れることを完全一致で、
-//!   mountinfo 上の `/data` のオプションに `rw`・`nosuid`・`nodev` が含まれることを照合する
-//! - シナリオ DV（`/dev` 配下の bind の許可リスト。#4888・CRI-2・OCI-4・SEC-1・CORE-5）: `mounts[]` の `/dev/shm`（ディレクトリ）と
-//!   `/dev/termination-log`（ファイル）の bind を start し、コンテナ内の mountinfo の `/dev/shm` が 1 枚（bind。暗黙の tmpfs なし）で
-//!   `nosuid`・`nodev`、読み書きがホスト側の元と完全一致で現れ、分離の記録に `Mount` の規則 2 件があり暗黙の `DevShm` が無いことを照合する。
-//!   `ro` の `/dev/shm` の構成では書き込みが EROFS（30）になる
-//! - シナリオ E（状態ルートの bind 拒否。#2066・SEC-1）: 状態ルート自身とその symlink 別名を bind の元にした start が
-//!   `InvalidArgument` で拒否され、状態が Created のまま子が残らないことを照合する
-//! - シナリオ F（保護パスと重なる bind 先の拒否。SEC-1・SEC-2・OCI-4・#2015）: `mounts[]` の bind 先を `linux.readonlyPaths` にも
-//!   足した config の start が fork 前に `InvalidArgument` で拒否され、状態が Created のまま子が残らないことを照合する。
-//!   Landlock の Mount 識別子照合（CORE-5・#2071）の拒否理由は単体試験が照合する（記録後の差し替えは config では作れない）
-//! - シナリオ G（devtmpfs の bind 拒否。#2129・SEC-1）: ホストの `/dev`（fstype `devtmpfs`。`f_type` は tmpfs と同じで見分けられない）を
-//!   `bind` / `rbind` で元にした start が、付け替えた自分のマウントの mountinfo の fstype 名で拒否される。起動は失敗し、
-//!   状態が Created のまま子が残らず、後始末で bind 先（rootfs 内の `/data`）が残らないことを照合する
-//! - シナリオ H（start 後の状態ルート移動。#2129・SEC-1）: start が状態ルートを固定した後、launcher が子を作る前に
-//!   状態ルートを別名へ改名して同じパスに別の inode の複製を置くと、適用の段が記録パスを辿り直して食い違いを検出し fail-closed で拒否する。
-//!   状態ルートが動かない場合に受理される側はシナリオ D が担う。状態が Created のまま子が残らず、bind 先も残らないことを照合する
-//! - シナリオ I（範囲写像。`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ。CORE-6・SEC-5・#2009）: `RootlessSubordinateIds` の
-//!   launcher（`SubordinateIdSource::system(USER)`）で start し、ホストから読んだ PID 1 の `uid_map` / `gid_map` が
-//!   `/etc/subuid`・`/etc/subgid` の範囲写像（コンテナ 0 → 自 ID、コンテナ 1 以上 → subuid / subgid の範囲の先頭）と
-//!   完全一致することを照合する。opt-in 時に前提（`uidmap`・自ユーザーの subuid / subgid 行・`USER`）が無ければ失敗とする。
-//!   root で実行された場合は、この launcher の構築が `PermissionDenied`（SEC-5）で拒否されることだけを照合する
-//! - シナリオ S の範囲写像版（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ。CORE-6・SEC-5・SUP-12・#2628）: ホストのファイルを
-//!   `InjectedContent::from_file`（封印 memfd）にした注入を `RootlessSubordinateIds` の launcher で start し、注入の
-//!   内容とモードがコンテナ内で具体値で一致することを照合する（呼び出し元のメモリ由来の内容は launcher が拒否する。
-//!   holder のメモリに secret が無いことは `rootless_holder_memory` が照合する）。成功時は
-//!   `production_launcher: injected secret reached the container under subordinate id mapping (scenario=S-subordinate)` を出す
-//! - シナリオ Y（読み取り専用 rootfs。非 root。CORE-5・SEC-1・SUP-12・#2767）: `root.readonly=true` を start し、rootfs への新規作成・
-//!   既存ファイルへの書き込み・mkdir がすべて `EROFS`（30。Landlock だけが止めた `EACCES` は失敗）、`/` の per-mount オプションに
-//!   `ro` と `nodev`、`/proc` に `ro` が無い（非再帰）こと、`--tmpfs`（`/run`）・`/dev/shm`・`/dev/null`・rw の bind への書き込みが
-//!   成功しホスト側に内容が現れることを照合する。成功時は
-//!   `production_launcher: readonly rootfs refused writes with EROFS; tmpfs, /dev, bind writable (scenario=Y` を出す
-//! - シナリオ V（sysctls。CRI-2・CORE-3・#2670）: `linux.sysctl` の `kernel.shmmax` がコンテナ内の IPC namespace で指定値になり、
-//!   ホスト側の値が変わらないことを照合する。成功時は `production_launcher: sysctls applied (scenario=V` を出す
-//! - シナリオ J（exec 後の capability と seccomp の実効。#2012・SEC-1・CORE-5）: コンテナ内プローブ（`--with-restrictions`）の
-//!   `/proc/self/status` が `CapInh`・`CapAmb` = 0、`CapPrm`・`CapEff`・`CapBnd` = `0x0000_0000_a804_25fb`（OCI 既定の 14 個。
-//!   公開 API の `OCI_DEFAULT_CAPABILITIES` から組んだマスクとリテラルの両方と照合）で、ホストから見た同プロセスの
-//!   `/proc/<pid>/status` も同値であることを照合する。seccomp は、`mount(2)` が `EPERM`（`escape_probe_mount`。capability 不足でも
-//!   `EPERM` になり得るため網羅確認）、許可された `openat` / `read`（`/proc/thread-self/status`）が成功する対照、
-//!   `NoNewPrivs: 1`・`Seccomp: 2` を照合する
-//! - シナリオ K（exec 後の seccomp の識別的な拒否。#2012・SEC-2・CORE-5）: コンテナ内プローブ（`--seccomp-kill <name>`）が
-//!   `unshare` / `ptrace` / `kexec_load` を 1 件ずつ別の start で発行し、`ProcessExit::Signaled(31)`（SIGSYS。
-//!   `SECCOMP_RET_KILL_PROCESS`）で終了することを照合する。フィルタが無ければ `unshare(0)` は成功して戻るため識別的になる
-//! - シナリオ P（名前だけの `process.args[0]`。#2314・OCI-1・TASK-55 追補）: `args[0]` が `probe`（`/` 無し）、`process.env` の
-//!   `PATH` が `/nonexistent:/opt/bin:/usr/local/bin` で、`/opt/bin/probe` は実行ビット無し・`/usr/local/bin/probe` が実行可能
-//!   （`/probe` は削除して絶対パスの経路を断つ）。pivot 後に解決されて PID 1 として起動し、コンテナ内プローブが `READY` を
-//!   出して終了コード 7（`ProcessExit::Exited(7)`）で終わることを照合する。`PATH` のどこにも無い名前は `start` の失敗
-//!   （状態は Created のまま）か終了コード 127 で、成功起動にならず子も残らない
-//! - シナリオ Q（SIGSYS 終了の `exit_signal` 補助記録の配送。#2236・SEC-4・ESC-06・REPAIR-5。issue 本文の「シナリオ I」にあたる）:
-//!   単一スレッドの間に作った `ControlAuditRelay` を launcher の回収点の記録先（`exit_audit_sink`）にだけ渡し、start の後に補助スレッドを
-//!   立てて複数スレッドにした状態で `--seccomp-kill unshare` のコンテナの終了（`Signaled(31)`）を回収する。`<状態ルート>/@audit.log` に
-//!   当コンテナの `layer=exit_signal` の行がちょうど 1 行で、`signal` 31・`target_pid` = コンテナの PID・`syscall`/`arch` は null、
-//!   再度の `wait` / `terminate` の後も 1 行のままであることを照合する。成功行の前に
-//!   `production_launcher: exit_signal recorded once via audit relay (scenario=Q)` を出す
-//! - シナリオ U（`rslave` の bind。#2669・OCI-4・CRI-2・SEC-1）: 元（一時ディレクトリ）が属するホスト側のマウントの伝播を
-//!   `/proc/self/mountinfo` で先に読む。`shared:` か `master:` があれば `options: ["rbind", "rslave"]` の start が成功し、コンテナ内の
-//!   mountinfo で bind 先に `master:` があり `shared:` が無いことを照合する（`private` の bind は `master:` が無いシナリオ D で照合済み）。
-//!   どちらも無ければ（ホスト側が private）start が `FailedPrecondition` で失敗し、状態が Created のまま子が残らず、bind 先が
-//!   rootfs に作られないことを照合する。どちらの分岐でも `production_launcher: scenario=rslave-bind host=<..> ...` を出す。
-//!   ホスト側で後からマウントした内容がコンテナ内に見えること自体は root が要るため本試験では確かめない
-//!   （`docs/verification/bind-rslave-propagation.md`）
-//! - シナリオ S（launch 経路の entrypoint 系違反の記録。#2624・SEC-4・SUP-6）: 試験バイナリ自身のディレクトリを bind し、
-//!   `args[0]` をその中の試験バイナリ（PID 1 の `/proc/self/exe` と同一の inode）にした start が `PermissionDenied` で失敗し、
-//!   状態が Created のまま子が残らず、launcher の記録先に層 `entrypoint`・`reason=entrypoint_is_runtime_binary`・当コンテナの
-//!   ID・パスなしのレコードがちょうど 1 件あることを照合する。成功行の前に
-//!   `production_launcher: entrypoint violation recorded once and launch refused (scenario=S)` を出す
-//! - シナリオ X（launch 経路の entrypoint の実行失敗。#2763・SEC-4・CORE-5・REPAIR-12）: 3 ケースの `start` が、期待する ErrorCode で
-//!   失敗し、状態が Created のまま・`last_launch_may_have_left_process() == false`・`confirm_no_process` が `Ok`・子が残らず、
-//!   専用の記録先に監査の記録が 0 件（違反ではない失敗は記録しない）であることを照合する。メッセージは `Exec` 段の固定文言で、
-//!   `R` の前後の経路は公開 API から区別できない（成功行の `phase` は設計上の経路の表示）。
-//!   (1) ローダ欠落: rootfs 内の `PT_INTERP` のローダを消すと `NotFound`。ローダは `R` の前の `prepare_exec_child`
-//!   （`pin_interpreter`）で `O_PATH` で開かれ、不在はそこで拒否されるため、経路は `R` の前（`E <step> NOT_FOUND`）である。実カーネルで
-//!   `R` の後に `ENOENT` を決定的に起こす手段は無く、`R` の後の `NOT_FOUND` は単体試験
-//!   `sec4_2716_launch_fails_on_execveat_failure_after_ready_and_on_silence_after_ready` が担う。
-//!   (2) 0644: 実行ビットの無いエントリポイントは launch では事前検査が無く、`R` の後の `execveat` が `EACCES` →
-//!   `PermissionDenied`（`X PERMISSION_DENIED`）。(3) ゴミのバイト列: `#!` でも ELF でもない 0755 のファイルは `execveat` が
-//!   `ENOEXEC` → `InvalidArgument`（`X INVALID_ARGUMENT`）。各ケースの固有の成功行
-//!   `production_launcher: scenario=exec-failure case=<..> code=<..> phase=<..> ...` を CI が完全一致で照合する
-//! - シナリオ I・O の拡張（補助グループ。OCI-1・SEC-5・CORE-6・#2667）: 範囲写像（`FANDHE_CONTAINER_TEST_ID_HELPER=1`）で
-//!   `process.user` 1000:1000・`additionalGids` [3000, 2000] を指定すると、コンテナ内の `Groups:` が `2000,3000`、ホストから見た
-//!   `/proc/<pid>/status` の `Groups:` が subgid 先頭 + 1999 / + 2999 になる（成功行 `scenario=groups-applied gids=2000,3000
-//!   host_gids=<a>,<b>`）。単一 ID 写像で 0/0 に `additionalGids` [0] を指定した start は fork の前に `FailedPrecondition` で
-//!   拒否され、状態は Created のまま子が残らない（成功行 `scenario=groups-single-id-refused`）
-//! - シナリオ W（pod の user・ipc namespace への join。#2674・CRI-2・CORE-3・SEC-1・SEC-5）: コンテナ A を start し、B の
-//!   `linux.namespaces` の `user`・`ipc` に `/proc/<A の pid>/ns/{user,ipc}` の path を入れて start する。ホストから読んだ B の
-//!   `ns/user`・`ns/ipc` が A と同一で、`ns/pid`・`ns/mnt`・`ns/uts` は異なることを照合する。否定として、試験プロセス自身の
-//!   namespace を指す path は fork の前に `PermissionDenied` で拒否され、状態は Created のまま子が残らない。成功行の前に
-//!   `production_launcher: pod ipc namespace joined (scenario=W ...)` を出す
-//! - シナリオ W-net（pod の user・ipc・network namespace への join。#2872・CORE-3・SEC-5・NET-3・SEC-4）: `Loopback` の launcher で
-//!   起動したコンテナ A（netns は A の user namespace の所有）に対し、`FromConfig` の launcher で B の `linux.namespaces` の
-//!   `user`・`ipc`・`network` に `/proc/<A の pid>/ns/{user,ipc,net}` を入れて start する。B の `ns/user`・`ns/ipc`・`ns/net` が
-//!   A と同一で、`ns/pid`・`ns/mnt`・`ns/uts` は異なり、監査に `pod_join_accepted_user_ipc_net` が 1 件残る。否定として、
-//!   ホストの netns（HostShared のコンテナの `ns/net`）を組にした B は fork の前に `Unimplemented`（`pod_join_net_not_pod_owned`）、
-//!   別の `Loopback` コンテナの netns を組にした B は `PermissionDenied`（`pod_join_net_owner_mismatch`）で、状態は Created
-//!   のまま子が残らない。成功行 `production_launcher: pod network namespace joined (scenario=W-net ...)`
-//! - シナリオ W-shm（pod で共有する `/dev/shm`。#4822・CRI-2・CORE-3・SEC-1・SEC-5・CORE-5）: コンテナ A（既定の `/dev/shm`）を
-//!   保持役の代わりにし、A の `/dev/shm` の素性を期待値にした `LaunchOptions::with_pod_shm` の launcher で B（A の user・ipc に
-//!   join）を start する。B の init が pivot 前に A の mnt ns へ `setns` して `/dev/shm` を複製して載せる。B のプローブが
-//!   A の書いたファイルを読め（`PODSHM_READ from-a`）・自分の書き込みが通り（`PODSHM_WRITE ok`。Landlock の暗黙規則との整合）、
-//!   マウントが tmpfs の `nosuid,nodev,noexec`・`size=65536k` で、B から見た `/dev/shm` の素性が A と同じで B の書き込みが A に見える。
-//!   否定: 素性が違う期待値は init が `PermissionDenied` で拒否して起動せず、user の join と pid が違う pod shm は start が
-//!   `InvalidArgument`（`pod_join_path_malformed` 1 件）で拒否し、状態は Created のまま子が残らない。成功行
-//!   `production_launcher: pod shared /dev/shm mounted (scenario=W-shm ...)`
-//! - シナリオ W-uts（pod の user・ipc・uts namespace への join。#4609・CRI-2・CORE-3・SEC-5・SEC-4）: 固有の hostname を持つ
-//!   コンテナ A を保持役の代わりにし、config の `hostname` を持たない B の `linux.namespaces` の `user`・`ipc`・`uts` に
-//!   `/proc/<A の pid>/ns/{user,ipc,uts}` を入れて start する。B のプローブの hostname が A のものと一致し、B の `ns/uts` が
-//!   A と同一で、監査に `pod_join_accepted_user_ipc_uts` が 1 件残る。否定: `hostname` との併用は `InvalidArgument`、
-//!   uts に A の ipc を指すと `InvalidArgument`（`pod_join_not_namespace_file`）、別コンテナ（別 user namespace）の uts は
-//!   `PermissionDenied`（`pod_join_uts_owner_mismatch`）で、状態は Created のまま。成功行
-//!   `production_launcher: pod shared uts namespace joined (scenario=W-uts ...)`
-//! - root で実行された場合: 主経路は非 root（SEC-5）。launch が拒否され、状態が Created に戻り、子が残らないことだけを
-//!   照合する（コンテナ内 root をホスト root へ写す起動は試さない）
+//! # シナリオ
+//! - 起動: A（正常）・B（失敗で何も残さない）・C（複数スレッドは拒否）・dropped-handle・
+//!   P・R（entrypoint の解決）・S・X（entrypoint の拒否）
+//! - mount: D・DV・U（bind）・E・F・G・H（bind の拒否）・Y（読み取り専用 rootfs）・S（起動オプション）・V（sysctls）
+//! - 実行後の制限: J・T（capability）・K（seccomp の SIGSYS）・Q（`exit_signal` の記録）
+//! - namespace・端末・入力: W・W-net・W-shm・W-uts（pod への join）・N・Z・A-attach・pinned-netns（ネットワーク）・pty-init・STDIN
+//! - 範囲写像（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ。`uidmap`・subuid / subgid の自ユーザー行・`USER` が要る）:
+//!   I・S・補助グループ・N・A-attach。root 実行では launch の拒否（状態 Created・子なし）だけを照合する（SEC-5）
 //!
-//! # 必要環境
-//! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否するため、本試験は失敗する。CORE-5）
-//! - 非特権 user namespace を許可するホスト（`kernel.apparmor_restrict_unprivileged_userns=0` 等の緩和が要る場合がある）
-//! - 非特権ユーザーに委譲された cgroup v2 サブツリー（`DelegatedCgroup::detect` が成功すること）
-//! - 動的リンクのためホストの共有ライブラリを rootfs へコピーする（ネットワークは不要）
-//!
-//! # 実機前提テストとしての分離
-//! 上記の環境は GitHub ホステッド runner で保証できないため、`-- --ignored` 指定時のみ実行する（ci.md「実機前提
-//! テスト」。既定集合で動くはずの試験を移したものではない）。実行された場合は user namespace の拒否・Landlock ABI
-//! 不足・cgroup の委譲無しを含むあらゆる失敗を失敗として扱い、検証せずに成功する分岐は持たない。同一 cgroup に他
-//! プロセスがいると `prepare` が失敗するため、`cargo` を経由せず委譲スコープの中でビルド済みバイナリを直接実行する:
+//! # 前提と実機前提テストとしての分離
+//! Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否して失敗する。CORE-5）・非特権 user namespace を
+//! 許可するホスト・委譲された cgroup v2 サブツリー（`DelegatedCgroup::detect`）が要る。
+//! 動的リンクのためホストの共有ライブラリを
+//! rootfs へコピーする（ネットワークは不要）。
+//! GitHub ホステッド runner で保証できないため `-- --ignored` 指定時のみ実行し（ci.md「実機前提テスト」）、
+//! user namespace の拒否・Landlock ABI 不足・cgroup の委譲無しを含む失敗はすべて失敗として扱う。
+//! 同一 cgroup に他プロセスがいると `prepare` が失敗する。前提欠如の失敗行・既知の制約（REPAIR-3）は `linux::run` の
+//! doc。実行手順（委譲スコープ内でバイナリを直接実行）:
 //!
 //! ```text
 //! cargo test -p fandhe-container-core --test production_launcher --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/production_launcher-XXXX> --ignored
 //! ```
-//!
-//! 前提（委譲 cgroup・範囲写像の `USER`・`uidmap`・subuid / subgid の自ユーザー行）の欠如は、1 行目
-//! `production_launcher: PRECONDITION FAILED (test environment, not a cgroup delegation regression)` /
-//! `(... not a subordinate id mapping regression)` で失敗する（分類は `tests/support/precondition.rs`。#2888・REPAIR-12）。
-//!
-//! シナリオ I（範囲写像）は `uidmap` パッケージ（`/usr/bin/newuidmap`・`/usr/bin/newgidmap`）と `/etc/subuid`・
-//! `/etc/subgid` の自ユーザー行が要るため、`FANDHE_CONTAINER_TEST_ID_HELPER=1` を付けた時だけ実行する。実行時は成功行の前に
-//! `production_launcher: subordinate id mapping verified (uid extents=N, gid extents=M)` を出す。
-//!
-//! シナリオ N（Loopback モード。NET-6・CORE-6・SEC-1・#3064）は `LaunchNetworkMode::Loopback` の起動で、コンテナ内プローブが出す
-//! netns の識別子がホストと異なること・`/proc/self/net/dev` が `lo` とフォールバックトンネルだけであること・127.0.0.1 の自己宛て
-//! UDP が届くこと（`lo` が down だと受信が期限切れになる。#2077）と、終了後に netns の pin（nsfs のマウント・他プロセスの
-//! `ns/net`）が残らないことを照合し、`production_launcher: network loopback isolated lo up and self delivery ok; no netns pin
-//! after terminate (scenario=N)` を出す。範囲写像の経路は `(scenario=N-subordinate)`（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ）。
-//!
-//! シナリオ pty-init（端末つき起動。CRI-6・SEC-1・CORE-5・#4070）は `with_terminal_support()` の launcher で `process.terminal: true` を
-//! start し、`take_pty_master` で受けた master がホストの `/dev/pts` と別の devpts の pty であること、コンテナ内プローブの fd 0〜2 が
-//! その master の slave（`136:N`。N は master の `fdinfo` の `tty-index`）で PID 1 がセッションリーダー・制御端末が fd 0 であることを
-//! 照合する。あわせて `/dev/console` が同じ slave（`136:N`）の bind マウントで所有者が 0 であることを照合する（OCI-4・CORE-2・#4071。
-//! 割り当てと bind は制限の適用の前〔pre-stage〕）。terminal 無効で `/dev/console` を作らないことは単体試験が担う。
-//! 成功行は `production_launcher: init pty allocated from the container devpts and master handed over (scenario=pty-init)`。
-//!
-//! シナリオ Z（Host モードの netns 素性の同期点。NET-6・SEC-1・SEC-4・#3206）は `LaunchNetworkMode::Host` の起動で、exec 直前の
-//! 同期点が受理することと（コンテナ内の netns の識別子がホストと同じ）、試験用に基準を実在しない (dev, ino) へ差し替えた
-//! 起動が `FailedPrecondition`（メッセージは launcher の固定文言 `container launch failed in the netns_verify stage`。違反の理由は
-//! 監査記録が担う）で拒否され、監査 sink に段 `netns_verify`・理由 `netns_identity_mismatch` の記録が 1 件残り、状態が Created のまま
-//! 子が残らないことを照合する。成功行は `production_launcher: network host netns sync accepted; forged baseline rejected
-//! with audit and no process (scenario=Z)`。Loopback の拒否は実機で作れない（子の netns は起動の時点まで未知）ため、
-//! `judge` と立て替えの PID 1 を使う単体試験が受け持つ。
-//!
-//! シナリオ A-attach（Attachable モード。rootless の pasta 構成向けの同期点。NET-9・CORE-6・SEC-1・REPAIR-5・#1939）は
-//! `LaunchNetworkMode::Attachable` とフック（`NetnsAttachHook`）の組で起動する。フックは受け取った netns・user namespace の fd の
-//! 素性がホストと異なること（`/proc/self/ns/{net,user}` との比較）と、合図の前（フックの中。約 200 ms 待つ）に PID 1 が exec して
-//! いないこと（子の `/proc/<pid>/status` の `Name:` が exec 後のエントリ名 `probe` でない）を確かめ、Ok を返す。受理の後は
-//! コンテナ内プローブの `NETNS` がフックで受けた netns と一致しホストと異なること、`NETDEV_LO=true`・`NETDEV_EXTRA=none`・
-//! `UDP_SELF=ok` を照合する。拒否の側は Err を返すフックで起動し、`start` の code が保たれ、メッセージが launcher の固定文言
-//! `container launch failed in the netns_attach stage` で、状態が Created のまま子が残らないことを照合する。成功行は
-//! `production_launcher: network attachable netns handed over before exec; hook failure left no process (scenario=attachable)`。
-//! 範囲写像の経路は `(scenario=attachable-subordinate)`（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ）。
-//!
-//! 成功時の最終行: `production_launcher: pid1, default /dev nodes, landlock evidence, cgroup join verified; failed
-//! launch left no process; bind mount visible on host; post-exec capabilities and seccomp verified (root=false)`（root 実行時は拒否のみ照合する旨の別の行）。
-//!
-//! # 既知の制約（REPAIR-3）
-//! - Landlock の適用は、コンテナ内で `NoNewPrivs`・`Seccomp` を読む間接証拠に留まる。パス単位の拒否を直接観測する
-//!   には `core` の公開 API の追加が要るため、本試験の範囲外（`landlock_implicit_dev` 等が単体で観測している）。
-//!   capability と seccomp の実効はシナリオ J・K が exec 後のプロセスで直接照合する
-//! - seccomp の識別は、シナリオ J の exec 後の `kcmp` の `EPERM`（test 限定の入口 `probe_denied_syscalls_for_test`。
-//!   適用前の `kcmp` 対照は親側で要求し、満たさなければ前提欠如として失敗（1 行目 `production_launcher: PRECONDITION FAILED (test environment ...)`・#2788）とシナリオ K の SIGSYS が担う。`mount` の `EPERM` は網羅確認
-//! - bind 以外の `mounts[]` の種類、`ro` の bind の実機での `EROFS` の観測（ルール生成と適用の段は #1917 で実装済み、実機の確認は #1916）、段ごとの個別観測（#1916）、`linux.resources`、
-//!   supervisor 経由の起動は本試験の対象外で、`crates/supervisor/tests/supervisor_bin_real.rs`（#1819）が照合する
-//! - 実機での実行結果の記録は #1621（Phase 3 の分離系結合試験の実機実行。人間担当）
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -229,7 +58,7 @@ fn main() {
         linux::probe();
         return;
     }
-    // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。#2788・REPAIR-12）。
+    // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。REPAIR-12）。
     linux::self_check_precondition();
     real_entry::precondition::self_check();
     if std::env::args().any(|a| a == "--ignored") {
@@ -241,9 +70,10 @@ fn main() {
     }
 }
 
-// rootfs 構築の部品（`mkdir`・`install_binary_at`）を rootless 系の試験と共有する（#2246・REPAIR-1）。
-// 本試験が使うのはその 2 つだけで、直接ステージ経路の部品は `seccomp` 専用、報告の部品は rootless 系専用のため、
-// 未使用になる項目は real_entry.rs 側で個別に理由つきの dead_code 抑止を付けている（モジュール全体には抑止しない）。
+// rootfs 構築の部品（`mkdir`・`install_binary_at`）を rootless 系の試験と共有する（REPAIR-1）。
+// 本試験が使うのはその 2 つだけで、直接ステージ経路の部品は `seccomp` 専用、報告の部品は rootless 系専用の
+// ため、未使用になる項目は real_entry.rs 側で個別に理由つきの dead_code 抑止を
+// 付けている（モジュール全体には抑止しない）。
 #[cfg(all(
     target_os = "linux",
     all(
@@ -306,7 +136,7 @@ mod linux {
     use serde_json::json;
 
     /// launcher が子を作る直前（`cgroup_join_source` の呼び出し時。start の検証より後）に 1 回だけ実行する処理
-    /// （シナリオ H が状態ルートを改名する。#2129）。
+    /// （シナリオ H が状態ルートを改名する）。
     type PreSpawnHook = Box<dyn FnOnce() + Send>;
     static PRE_SPAWN_HOOK: std::sync::Mutex<Option<PreSpawnHook>> = std::sync::Mutex::new(None);
 
@@ -319,18 +149,19 @@ mod linux {
     /// シナリオ D の bind 先のコンテナ内パスと、書くファイル名。
     const BIND_DEST: &str = "/data";
     const BIND_FILE: &str = "from-container";
-    /// シナリオ DV（`/dev` 配下の bind の許可リスト。#4888）: ホスト側の元に置く初期の内容と、コンテナ内が書く内容。
+    /// シナリオ DV（`/dev` 配下の bind の許可リスト）: ホスト側の元に置く初期の内容と、コンテナ内が書く内容。
     const DEV_TERM_SEED: &str = "host-termination-seed\n";
     const DEV_TERM_WRITTEN: &str = "container-wrote-termination\n";
     const DEV_SHM_SEED: &str = "host-shm-seed\n";
     const DEV_SHM_WRITTEN: &str = "container-wrote-shm\n";
-    /// シナリオ S（起動オプション。SUP-12・CORE-5・SEC-1・#2625）の注入ファイルのコンテナ内パス・内容（ダミー値）・モード。
+    /// シナリオ S（起動オプション。SUP-12・CORE-5・SEC-1）の注入ファイルの
+    /// コンテナ内パス・内容（ダミー値）・モード。
     const LO_SECRET_PATH: &str = "/secrets/token";
     const LO_SECRET_CONTENT: &str = "dummy-secret-for-launch-options-test";
     const LO_SECRET_MODE: u32 = 0o440;
     /// シナリオ S で指定する tmpfs のコンテナ内パス。
     const LO_TMPFS_DEST: &str = "/run";
-    /// シナリオ Y（読み取り専用 rootfs。#2767）: 試験が rootfs に先に置く既存ファイル・内容と、rw の bind に書く内容。
+    /// シナリオ Y（読み取り専用 rootfs）: 試験が rootfs に先に置く既存ファイル・内容と、rw の bind に書く内容。
     const RO_MARKER_FILE: &str = "ro-marker";
     const RO_MARKER_CONTENT: &str = "ro-marker-original\n";
     const RO_DATA_FILE: &str = "y";
@@ -363,7 +194,7 @@ mod linux {
             == Some("0")
     }
 
-    /// 適用前の kcmp 対照の分類（#2788・CORE-5・SEC-4・REPAIR-12。純関数で自己照合する）。
+    /// 適用前の kcmp 対照の分類（CORE-5・SEC-4・REPAIR-12。純関数で自己照合する）。
     #[derive(Debug, PartialEq)]
     enum KcmpPrecondition {
         Ok,
@@ -403,7 +234,7 @@ mod linux {
         )
     }
 
-    /// 分類とメッセージの自己照合（`main` から既定集合でも毎回走らせる。#2788）。
+    /// 分類とメッセージの自己照合（`main` から既定集合でも毎回走らせる）。
     pub fn self_check_precondition() {
         assert_eq!(classify_kcmp_before(ProbeOutcome::Ok), KcmpPrecondition::Ok);
         assert_eq!(
@@ -560,7 +391,7 @@ mod linux {
                 field(key).split_whitespace().collect::<Vec<_>>().join(",")
             ));
         }
-        // シナリオ I の拡張（補助グループ。OCI-1・SEC-5・CORE-6・#2667）: `Groups:` をカンマ区切りで出す（空なら空文字）。
+        // シナリオ I の拡張（補助グループ。OCI-1・SEC-5・CORE-6）: `Groups:` をカンマ区切りで出す（空なら空文字）。
         emit(format!(
             "GROUPS {}",
             field("Groups:")
@@ -568,8 +399,9 @@ mod linux {
                 .collect::<Vec<_>>()
                 .join(",")
         ));
-        // シナリオ K（exec 後の seccomp の識別的な拒否。#2012）: 禁止 syscall を 1 件発行する。フィルタが効いていれば
-        // SIGSYS で終了して戻らない。戻った場合（フィルタ欠落）は固定語彙の行を出して正常終了し、親が失敗にする。
+        // シナリオ K（exec 後の seccomp の識別的な拒否）: 禁止 syscall を 1 件発行する。フィルタが効いていれば
+        // SIGSYS で終了して戻らない。戻った場合（フィルタ欠落）は固定語彙の行を出して正常終了し、
+        // 親が失敗にする。
         let args: Vec<String> = std::env::args().collect();
         if let Some(i) = args.iter().position(|a| a == "--seccomp-kill") {
             let name = args.get(i + 1).map_or("missing", String::as_str);
@@ -584,14 +416,14 @@ mod linux {
             emit(format!("SECCOMP_KILL_RETURNED {outcome:?}"));
             std::process::exit(0);
         }
-        // シナリオ J（exec 後の capability と seccomp の実効。#2012）。
+        // シナリオ J（exec 後の capability と seccomp の実効）。
         if args.iter().any(|a| a == "--with-restrictions") {
             for key in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
                 emit(format!("CAP {key} {}", field(&format!("{key}:"))));
             }
             // PID 1 かつ `Seccomp: 2` のときだけ発行される安全な入口。`mount` は seccomp が `EPERM` で拒否する。
             emit(format!("SECCOMP_MOUNT {:?}", escape_probe_mount()));
-            // exec 後の PID 1 の記録（`kcmp` の errno を識別的に照合する。#2234）。入口は PID 1 かつ `Seccomp: 2` でだけ発行する。
+            // exec 後の PID 1 の記録（`kcmp` の errno を識別的に照合する）。入口は PID 1 かつ `Seccomp: 2` でだけ発行する。
             match probe_denied_syscalls_for_test() {
                 Ok(rec) => {
                     for line in rec.render().lines() {
@@ -607,15 +439,15 @@ mod linux {
                 control.map_or_else(|e| format!("error:{:?}", e.kind()), |_| "ok".to_string())
             ));
         }
-        // シナリオ pty-init(端末つき起動。CRI-6・SEC-1・CORE-5・#4070): fd 0〜2 の pty の slave・セッション・制御端末を出す。
+        // シナリオ pty-init(端末つき起動。CRI-6・SEC-1・CORE-5): fd 0〜2 の pty の slave・セッション・制御端末を出す。
         if args.iter().any(|a| a == "--tty-report") {
             tty_report_probe(&mut emit);
         }
-        // シナリオ N(Loopback モード。NET-6・CORE-6・#3064): 新しい netns の識別子・インターフェース・自己宛て UDP 配送を出す。
+        // シナリオ N(Loopback モード。NET-6・CORE-6): 新しい netns の識別子・インターフェース・自己宛て UDP 配送を出す。
         if args.iter().any(|a| a == "--net-loopback") {
             net_loopback_probe(&mut emit);
         }
-        // シナリオ STDIN(SUP-7・CRI-6・SEC-1・#4069): fd 0 が pipe であること、親が書いた 1 行、書き込み端を閉じた後の EOF
+        // シナリオ STDIN(SUP-7・CRI-6・SEC-1): fd 0 が pipe であること、親が書いた 1 行、書き込み端を閉じた後の EOF
         // (EOF が来る = コンテナ側のどこにも書き込み端の複製が残っていない)を出す。親が書くまでここで待つ。
         if args.iter().any(|a| a == "--with-stdin") {
             let kind = std::fs::read_link("/proc/self/fd/0").map_or_else(
@@ -649,7 +481,7 @@ mod linux {
                 )
             ));
         }
-        // シナリオ V(sysctls の適用。#2670・CRI-2・CORE-3): コンテナ内の IPC namespace の `kernel.shmmax` を出す。
+        // シナリオ V(sysctls の適用。CRI-2・CORE-3): コンテナ内の IPC namespace の `kernel.shmmax` を出す。
         if args.iter().any(|a| a == "--with-sysctl") {
             let v = std::fs::read_to_string("/proc/sys/kernel/shmmax").map_or_else(
                 |e| format!("error:{:?}", e.kind()),
@@ -657,7 +489,7 @@ mod linux {
             );
             emit(format!("SYSCTL_SHMMAX {v}"));
         }
-        // シナリオ D（bind mount。#1915）: bind 先へ固定の内容を書き、mountinfo 上のマウントオプションを出す。
+        // シナリオ D（bind mount）: bind 先へ固定の内容を書き、mountinfo 上のマウントオプションを出す。
         if std::env::args().any(|a| a == "--with-bind") {
             let wrote = std::fs::write(format!("{BIND_DEST}/{BIND_FILE}"), BIND_CONTENT);
             emit(format!(
@@ -679,7 +511,7 @@ mod linux {
             );
             emit(format!("BIND_OPTS {opts}"));
         }
-        // シナリオ DV（`/dev` 配下の bind の許可リスト。#4888）: `/dev/termination-log`・`/dev/shm` の bind を読み書きし、
+        // シナリオ DV（`/dev` 配下の bind の許可リスト）: `/dev/termination-log`・`/dev/shm` の bind を読み書きし、
         // mountinfo 上の `/dev/shm` のマウント数と各オプションを出す。`--with-dev-binds-ro` は `/dev/shm` が `ro` の bind の構成で、
         // 書き込みの errno（EROFS=30）だけを出す。
         let dev_rw = std::env::args().any(|a| a == "--with-dev-binds");
@@ -744,7 +576,7 @@ mod linux {
                 ));
             }
         }
-        // シナリオ U（`rslave` の bind。#2669）: bind 先のマウントの optional fields（`master:N` など）を出す。
+        // シナリオ U（`rslave` の bind）: bind 先のマウントの optional fields（`master:N` など）を出す。
         if std::env::args().any(|a| a == "--with-rslave") {
             let optional = std::fs::read_to_string("/proc/self/mountinfo").map_or_else(
                 |e| format!("error:{:?}", e.kind()),
@@ -767,7 +599,7 @@ mod linux {
             );
             emit(format!("RSLAVE_OPTIONAL {optional}"));
         }
-        // シナリオ Y（読み取り専用 rootfs。#2767）: rootfs への書き込みの errno（VFS の EROFS=30 か、Landlock だけが止めた
+        // シナリオ Y（読み取り専用 rootfs）: rootfs への書き込みの errno（VFS の EROFS=30 か、Landlock だけが止めた
         // EACCES=13 かを区別する）・`/` と `/proc` の per-mount オプション・書き込み可能であるべきマウントへの書き込み。
         if std::env::args().any(|a| a == "--with-readonly-root") {
             let errno = |r: std::io::Result<()>| {
@@ -835,7 +667,7 @@ mod linux {
                 ))
             ));
         }
-        // シナリオ S（起動オプション。#2625）: IPC namespace の識別子・指定 tmpfs の種別・`/dev/shm` の有無・注入ファイル。
+        // シナリオ S（起動オプション）: IPC namespace の識別子・指定 tmpfs の種別・`/dev/shm` の有無・注入ファイル。
         if std::env::args().any(|a| a == "--with-launch-options") {
             let ipc = std::fs::read_link("/proc/self/ns/ipc").map_or_else(
                 |e| format!("error:{:?}", e.kind()),
@@ -870,7 +702,7 @@ mod linux {
             );
             emit(format!("LO_SECRET_MODE {mode}"));
         }
-        // シナリオ W-shm（pod で共有する `/dev/shm`。#4822）: A が書いた内容が見えること・自分の書き込みが通ること（Landlock の
+        // シナリオ W-shm（pod で共有する `/dev/shm`）: A が書いた内容が見えること・自分の書き込みが通ること（Landlock の
         // 暗黙規則と載せたマウントの整合）・`/dev/shm` のマウントの種別と属性。
         if std::env::args().any(|a| a == "--with-pod-shm") {
             let content = std::fs::read_to_string("/dev/shm/from-a")
@@ -905,7 +737,7 @@ mod linux {
             emit(format!("PODSHM_MOUNT {row}"));
         }
         emit(PROBE_READY.to_string());
-        // シナリオ P（名前だけの args[0]。#2314）: READY の後に指定の終了コードで終わる。
+        // シナリオ P（名前だけの args[0]）: READY の後に指定の終了コードで終わる。
         let args: Vec<String> = std::env::args().collect();
         if let Some(pos) = args.iter().position(|a| a == "--exit-code")
             && let Some(code) = args.get(pos + 1).and_then(|c| c.parse::<i32>().ok())
@@ -924,7 +756,7 @@ mod linux {
         dir: PathBuf,
     }
 
-    /// 保護済みの親ディレクトリ（共通補助 `scratch_root`。tmpfiles の掃除と flock 競合の回避。#2840・#2887）。
+    /// 保護済みの親ディレクトリ（共通補助 `scratch_root`。tmpfiles の掃除と flock 競合の回避）。
     fn scratch_root() -> &'static Path {
         scratch_root::scratch_root("fandhe-prodlaunch", timeout())
     }
@@ -988,7 +820,7 @@ mod linux {
     /// 自己宛て UDP の内容(固定)。
     const NET_PING: &[u8] = b"fandhe-loopback-ping";
 
-    /// シナリオ pty-init のコンテナ内プローブ(CRI-6・SEC-1・#4070)。std だけを使い、`unsafe`・libc は使わない。
+    /// シナリオ pty-init のコンテナ内プローブ(CRI-6・SEC-1)。std だけを使い、`unsafe`・libc は使わない。
     ///
     /// fd 0〜2 が同じ UNIX98 pty の slave(`rdev` が 136:N)であること、自分が PID 1 かつセッションリーダーであること、
     /// `/proc/self/stat` の `tty_nr`(制御端末)が fd 0 の `rdev` と一致することを、1 行ずつ出す。
@@ -1021,7 +853,7 @@ mod linux {
             "TTY_CTTY_MATCHES_FD0 {}",
             rdev_of(0).is_ok_and(|r| r == tty_nr && tty_nr != 0)
         ));
-        // `/dev/console`(OCI-4・CORE-2・#4071): init の slave の bind。symlink ではなく文字デバイスで、`rdev` が fd 0 と同じ
+        // `/dev/console`(OCI-4・CORE-2): init の slave の bind。symlink ではなく文字デバイスで、`rdev` が fd 0 と同じ
         // slave、マウント先として mountinfo にあり、所有者は単一写像の root(0)。
         match std::fs::symlink_metadata("/dev/console") {
             Ok(m) if m.file_type().is_symlink() => emit("TTY_CONSOLE symlink".to_string()),
@@ -1044,7 +876,7 @@ mod linux {
         ));
     }
 
-    /// シナリオ N のコンテナ内プローブ(NET-6・#3064)。std だけを使い、`unsafe`・libc は使わない。
+    /// シナリオ N のコンテナ内プローブ(NET-6)。std だけを使い、`unsafe`・libc は使わない。
     fn net_loopback_probe(emit: &mut dyn FnMut(String)) {
         let ns = std::fs::read_link("/proc/self/ns/net").map_or_else(
             |e| format!("error:{:?}", e.kind()),
@@ -1122,7 +954,7 @@ mod linux {
         write_config_groups(bundle, ld_library_path, extra_args, mounts, cwd, user, &[]);
     }
 
-    /// `write_config_with` に `process.user.additionalGids` を指定できる版(OCI-1・SEC-5・CORE-6・#2667)。
+    /// `write_config_with` に `process.user.additionalGids` を指定できる版(OCI-1・SEC-5・CORE-6)。
     fn write_config_groups(
         bundle: &Bundle,
         ld_library_path: &str,
@@ -1160,7 +992,7 @@ mod linux {
         .expect("write config.json");
     }
 
-    /// 書き出し済みの `config.json` の `root.readonly` を真にする（シナリオ Y。#2767）。
+    /// 書き出し済みの `config.json` の `root.readonly` を真にする（シナリオ Y）。
     fn set_root_readonly(bundle: &Bundle) {
         let path = bundle.dir.join("config.json");
         let mut config: serde_json::Value =
@@ -1264,7 +1096,7 @@ mod linux {
             .state()
     }
 
-    /// `state.json` から読み戻した launch 時の分離の記録を検証する(SUP-6・CORE-5・SEC-1・#2007)。`/` の識別子は
+    /// `state.json` から読み戻した launch 時の分離の記録を検証する(SUP-6・CORE-5・SEC-1)。`/` の識別子は
     /// ホスト側の rootfs ディレクトリの `(st_dev, st_ino)` と一致し(bind は inode と `st_dev` を保つ)、ルールは
     /// 先頭が rootfs で、`bind_dest` があれば `mounts[0]` 由来の Mount ルールを含む。
     fn assert_recorded_launch_isolation(
@@ -1310,7 +1142,8 @@ mod linux {
     fn do_create(env: &Env, bundle: &Bundle, id: &ContainerId) {
         let req = CreateRequest::new(id.clone(), bundle.dir.clone()).expect("absolute bundle");
         if let Err(e) = create(&env.store, &env.recorder, &req) {
-            // 間欠失敗（#2840）の再発時に 1 回でロック保持者を特定できるよう、bundle の flock の保持者を出す（判定は変えない）。
+            // 間欠失敗の再発時に 1 回でロック保持者を特定できるよう、bundle の flock の保持者を
+            // 出す（判定は変えない）。
             eprintln!(
                 "create failed for {}: lock holders: {}",
                 bundle.dir.display(),
@@ -1349,10 +1182,28 @@ mod linux {
         }
     }
 
+    /// 全シナリオを実行する。委譲された cgroup の中で動くため、
+    /// `cargo` を経由せずビルド済みバイナリを直接実行する（手順は冒頭）。
+    ///
+    /// 前提（委譲 cgroup・範囲写像の `USER`・`uidmap`・subuid / subgid の自ユーザー行）の欠如は、`PRECONDITION FAILED` を含む
+    /// 1 行目で失敗する（分類は `tests/support/precondition.rs`。REPAIR-12）。
+    ///
+    /// 既知の制約（REPAIR-3）:
+    /// - Landlock の適用は、コンテナ内で `NoNewPrivs`・`Seccomp` を読む間接証拠に留まる。
+    ///   パス単位の拒否を直接観測するには
+    ///   `core` の公開 API の追加が要るため範囲外（`landlock_implicit_dev` 等が単体で観測している）。capability と seccomp の
+    ///   実効はシナリオ J・K が exec 後のプロセスで直接照合する
+    /// - seccomp の識別は、シナリオ J の exec 後の `kcmp` の `EPERM`（test 限定の入口 `probe_denied_syscalls_for_test`。適用前の
+    ///   `kcmp` 対照は親側で要求し、満たさなければ前提欠如として失敗する）とシナリオ K の SIGSYS が担う。
+    ///   `mount` の `EPERM` は網羅確認
+    /// - 対象外: bind 以外の `mounts[]` の種類、`ro` の bind の実機での `EROFS` の観測（実機の確認は #1916）、
+    ///   段ごとの個別観測（#1916）、
+    ///   `linux.resources`、supervisor 経由の起動（`crates/supervisor/tests/supervisor_bin_real.rs`）
+    /// - 実機での実行結果の記録は #1621（Phase 3 の分離系結合試験の実機実行。人間担当）
     pub fn run() {
         let root = is_root();
         // 前提（委譲 cgroup・範囲写像の helper ケースの `uidmap`・subuid / subgid・`USER`）の欠如は、回帰と見分けられる
-        // `PRECONDITION FAILED` の 1 行目で失敗させる（#2888・REPAIR-12）。失敗の範囲は変えない。
+        // `PRECONDITION FAILED` の 1 行目で失敗させる（REPAIR-12）。失敗の範囲は変えない。
         let delegated = real_entry::precondition::delegated_cgroup();
         if subordinate_requested() && !root {
             real_entry::precondition::require_subordinate_ids(own_ids().0);
@@ -1484,7 +1335,12 @@ mod linux {
         }
     }
 
-    /// シナリオ A: 正常起動。
+    /// シナリオ A: 正常起動（非 root）。
+    /// - 状態: `StartedContainer` が Running で pid が `process().pid()` と一致する。ホストの `/proc/<pid>/status` の `NSpid` 末尾が 1
+    /// - コンテナ内プローブ（stdout の固定語彙の行）: PID 1・hostname・既定 `/dev` ノード 6 種の種別と `rdev`・symlink 4 本・
+    ///   `/dev/null` 書き込み・`/dev/zero` 読み出し・`NoNewPrivs: 1`・`Seccomp: 2`（制限ステージ適用の間接証拠）
+    /// - cgroup: ホストの `/proc/<pid>/cgroup` とプローブ内の `/proc/self/cgroup` が、作成した子 cgroup と完全一致する
+    /// - 終了後は回収され `/proc/<pid>` が消える
     fn scenario_a_normal(env: &Env, expected_cgroup: &str, tag: u32) {
         let bundle = Bundle::new("a");
         let ld = make_rootfs(&bundle.rootfs(), true);
@@ -1523,7 +1379,7 @@ mod linux {
                 std::fs::read_to_string(format!("/proc/{pid}/cgroup")).expect("cgroup");
             assert_eq!(host_cgroup.trim(), expected_cgroup);
 
-            // SEC-4・#2024: PID 1 が NEW_LISTENER で得た listener を launcher が検証して持っている。種別は notify で、
+            // SEC-4: PID 1 が NEW_LISTENER で得た listener を launcher が検証して持っている。種別は notify で、
             // 1 回だけ取り出せ、PID 1 側（コンテナ内）には残らない（ホストから見た PID 1 の fd に notify が無い）。
             let listener = started
                 .process()
@@ -1622,7 +1478,9 @@ mod linux {
         );
     }
 
-    /// シナリオ B: rootfs に `proc/` が無く pre-pivot 段が失敗する起動。何も残さない（#1817）。
+    /// シナリオ B: rootfs から `proc/` を除いて pre-pivot 段を失敗させる起動。何も残さない。
+    /// `start` が `Err`・状態が Created に戻る・`last_launch_may_have_left_process() == false`・`confirm_no_process` が `Ok`・
+    /// テストプロセスの子が 0 件であることを照合する。
     fn scenario_b_failed_launch_leaves_nothing(env: &Env, tag: u32) {
         let bundle = Bundle::new("b");
         let ld = make_rootfs(&bundle.rootfs(), false);
@@ -1666,7 +1524,8 @@ mod linux {
         );
     }
 
-    /// シナリオ C: 補助スレッドが生きている状態の start は fork 前に拒否される（副作用なし）。
+    /// シナリオ C: 補助スレッドが生きている状態の start は fork 前に `FailedPrecondition`（単一スレッド要求。
+    /// CORE-1）で拒否される。状態は Created のままで子が作られない（副作用なし）。
     fn scenario_c_multithreaded_refused(env: &Env, tag: u32) {
         let bundle = Bundle::new("c");
         let ld = make_rootfs(&bundle.rootfs(), true);
@@ -1708,7 +1567,7 @@ mod linux {
 
     /// シナリオ dropped-handle: 起動に成功したハンドルを terminate せずに捨てても、同じ launcher の
     /// `confirm_no_process` が子（PID 1）を kill・回収して `Ok` になる（`Handed` のまま詰まらない。
-    /// pasta ラッパーが attachment 欠落で terminate に失敗して捨てた場合と同じ状態。CORE-2・NET-9・REPAIR-5・#3432）。
+    /// pasta ラッパーが attachment 欠落で terminate に失敗して捨てた場合と同じ状態。CORE-2・NET-9・REPAIR-5）。
     fn scenario_dropped_handle_confirmed(env: &Env, tag: u32) {
         let bundle = Bundle::new("dh");
         let ld = make_rootfs(&bundle.rootfs(), true);
@@ -1747,8 +1606,9 @@ mod linux {
         println!("production_launcher: scenario=dropped-handle-confirmed pid gone");
     }
 
-    /// シナリオ D: `mounts[]` の bind mount が start と本番 launcher を通って適用される（#1915・OCI-4・IO-8・SEC-1）。
-    /// コンテナ内が bind 先へ書いた内容がホスト側の元に完全一致で現れ、bind 先のマウントに `nosuid`・`nodev` が付く。
+    /// シナリオ D: `mounts[]` の `/data` の bind mount（`rw`）が start と本番 launcher を通って適用される（OCI-4・IO-8・SEC-1）。
+    /// コンテナ内が bind 先へ書いた内容がホスト側の元に完全一致で現れ、mountinfo 上の `/data` のオプションに
+    /// `rw`・`nosuid`・`nodev` が含まれる。
     fn scenario_d_bind_mount(env: &Env, tag: u32) {
         let src = Bundle::new("d-src");
         let bundle = Bundle::new("d");
@@ -1823,10 +1683,11 @@ mod linux {
         );
     }
 
-    /// シナリオ DV: `mounts[]` の `/dev/shm`（ディレクトリ）・`/dev/termination-log`（ファイル）の bind が start と本番 launcher を通って
-    /// 適用される（許可リストの宛先。#4888・CRI-2・OCI-4・SEC-1・CORE-5）。暗黙の `/dev/shm` の tmpfs は載らず、コンテナ内の mountinfo の
-    /// `/dev/shm` は 1 枚（bind）で `nosuid`・`nodev`。コンテナ内の読み書きはホスト側の元と完全一致で現れる。分離の記録には
-    /// `Mount` の規則が 2 件（index 0・1）あり、暗黙の `DevShm` の規則は無い。`ro` の構成は `/dev/shm` への書き込みが EROFS（30）になる。
+    /// シナリオ DV: `mounts[]` の `/dev/shm`（ディレクトリ）・`/dev/termination-log`（ファイル）
+    /// の bind が start と本番 launcher を通って適用される（許可リストの宛先。CRI-2・OCI-4・SEC-1・CORE-5）。
+    /// 暗黙の `/dev/shm` の tmpfs は載らず、コンテナ内の mountinfo の `/dev/shm` は 1 枚（bind）で `nosuid`・`nodev`。
+    /// コンテナ内の読み書きはホスト側の元と完全一致で現れる。分離の記録には `Mount` の規則が 2 件（index
+    /// 0・1）あり、暗黙の `DevShm` の規則は無い。`ro` の構成は `/dev/shm` への書き込みが EROFS（30）になる。
     fn scenario_dev_binds(env: &Env, tag: u32, read_only: bool) {
         use fandhe_container_core::launch_isolation::RecordedTarget;
         let shm_src = Bundle::new(if read_only { "dvr-shm" } else { "dv-shm" });
@@ -2009,9 +1870,11 @@ mod linux {
         (shared, slave)
     }
 
-    /// シナリオ U: `rslave` の bind（#2669・OCI-4・CRI-2・SEC-1）。ホスト側の元のマウントが shared か slave なら起動でき、
+    /// シナリオ U: `rslave` の bind（OCI-4・CRI-2・SEC-1）。ホスト側の元のマウントが shared か slave なら起動でき、
     /// コンテナ内の bind 先は `master:` を持ち `shared:` を持たない。ホスト側が private なら rootfs に触れる前に
-    /// `FailedPrecondition` で拒否される（黙って private で載せない）。
+    /// `FailedPrecondition` で拒否される（黙って private で載せない）。拒否の分岐では状態が Created のまま子が
+    /// 残らず、bind 先が rootfs に作られない。ホスト側で後からマウントした内容がコンテナ内に見えること
+    /// 自体は root が要るため確かめない（`docs/verification/bind-rslave-propagation.md`）。
     fn scenario_u_rslave_bind(env: &Env, tag: u32) {
         let src = Bundle::new("u-src");
         let bundle = Bundle::new("u");
@@ -2124,7 +1987,7 @@ mod linux {
         );
     }
 
-    /// シナリオ S(SUP-12・CORE-5・SEC-1・#2625): `ProductionLauncher::builder().launch_options(..)` で渡した
+    /// シナリオ S(SUP-12・CORE-5・SEC-1): `ProductionLauncher::builder().launch_options(..)` で渡した
     /// `--ipc=host` + `--tmpfs /run` + 注入ファイルが、`create` → `start` の実プロセスへ実効状態として届くことを
     /// 具体値で照合する(IPC namespace の識別子がホストと一致・`/run` が tmpfs・`/dev/shm` を載せない・注入ファイルの
     /// 内容とモード・注入ディレクトリが専用 tmpfs)。supervisor の `ContainerOptions::launch_options` から同じ
@@ -2228,14 +2091,15 @@ mod linux {
         );
     }
 
-    /// シナリオ Y（読み取り専用 rootfs。CORE-5・SEC-1・SUP-12・#2767）: `root.readonly=true` の config を start し、
+    /// シナリオ Y（読み取り専用 rootfs。CORE-5・SEC-1・SUP-12）: `root.readonly=true` の config を start し、
     /// rootfs への新規作成・既存ファイルへの書き込み・mkdir が **`EROFS`（30）** で拒否されることを照合する。
-    /// Landlock だけが止めている場合は `EACCES`（13）になるため、これを失敗として扱う（VFS の読み取り専用化が効いていることの
-    /// 判別条件。カーネルは `got_write` が無いとき Landlock のフックより先に `EROFS` を返す: `fs/namei.c` の `lookup_open`・
-    /// `filename_create` と `fs/open.c` の `do_dentry_open` で書き込みアクセスの取得が `security_*` より先）。
-    /// あわせて `/` の per-mount オプションに `ro` と `nodev` が含まれる（属性の追加だけで `nodev` が落ちない）こと、
-    /// `/proc` に `ro` が付かない（非再帰）こと、`--tmpfs`（`/run`）・専用 `/dev`（`/dev/shm`・`/dev/null`）・rw の bind
-    /// （`/data`）への書き込みが成功し、bind はホスト側に内容が現れることを照合する。非 root の経路だけで回す。
+    /// Landlock だけが止めている場合は `EACCES`（13）になるため、これを失敗として扱う（VFS の読み取り専用化が
+    /// 効いていることの判別条件。カーネルは `got_write` が無いとき Landlock のフックより先に `EROFS` を返す:
+    /// `fs/namei.c` の `lookup_open`・`filename_create` と `fs/open.c` の `do_dentry_open` で書き込みアクセスの取得が `security_*`
+    /// より先）。あわせて `/` の per-mount オプションに `ro` と `nodev` が含まれる（属性の追加だけで `nodev` が
+    /// 落ちない）こと、`/proc` に `ro` が付かない（非再帰）こと、`--tmpfs`（`/run`）・専用
+    /// `/dev`（`/dev/shm`・`/dev/null`）・rw の bind（`/data`）への書き込みが成功し、bind はホスト側に内容が
+    /// 現れることを照合する。非 root の経路だけで回す。
     fn scenario_y_readonly_root(env: &Env, tag: u32) {
         let _ = env;
         let mut tmpfs = TmpfsMountSet::new();
@@ -2362,7 +2226,7 @@ mod linux {
             .build()
     }
 
-    /// シナリオ I(`FANDHE_CONTAINER_TEST_ID_HELPER=1`。CORE-6・SEC-5・#2009): `RootlessSubordinateIds` の launcher で
+    /// シナリオ I(`FANDHE_CONTAINER_TEST_ID_HELPER=1`。CORE-6・SEC-5): `RootlessSubordinateIds` の launcher で
     /// 起動し、ホストから見た PID 1 の `uid_map` / `gid_map` が `/etc/subuid`・`/etc/subgid` の範囲写像と完全一致する
     /// (コンテナ 0 → 自 ID、コンテナ 1 以上 → subuid / subgid の範囲)ことを照合する。コンテナ内の
     /// `/proc/self/uid_map` は読み手基準の表示になるため照合に使わない。前提(`uidmap`・subuid / subgid の自ユーザー行)が
@@ -2456,10 +2320,10 @@ mod linux {
         );
     }
 
-    /// シナリオ S の範囲写像版(`FANDHE_CONTAINER_TEST_ID_HELPER=1`。CORE-6・SEC-5・SUP-12・#2628): ホストのファイルを
+    /// シナリオ S の範囲写像版(`FANDHE_CONTAINER_TEST_ID_HELPER=1`。CORE-6・SEC-5・SUP-12): ホストのファイルを
     /// 封印 memfd(`InjectedContent::from_file`)にした注入が、`RootlessSubordinateIds` の launcher で拒否されず、
     /// 内容とモードが具体値でコンテナへ届くことを照合する。呼び出し元のメモリの内容(`from_bytes`)は start の前に
-    /// 拒否されることも照合する。
+    /// 拒否されることも照合する（holder のメモリに secret が無いことは `rootless_holder_memory` が照合する）。
     fn scenario_s_subordinate_sealed_inject(env: &Env, tag: u32) {
         let host_dir = scratch_root().join(format!("fandhe-plt-sealed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&host_dir);
@@ -2561,7 +2425,7 @@ mod linux {
     }
 
     /// root で実行された場合のシナリオ I: `RootlessSubordinateIds` の構築が `PermissionDenied` で拒否される
-    /// (コンテナ内 root をホスト root へ写さない。SEC-5・#2009)。
+    /// (コンテナ内 root をホスト root へ写さない。SEC-5)。
     fn scenario_i_root_refused() {
         let err = build_subordinate_launcher().expect_err("root must be refused");
         assert_eq!(err.code(), ErrorCode::PermissionDenied);
@@ -2587,7 +2451,7 @@ mod linux {
     }
 
     /// `run_probe_with` に `additionalGids` を指定できる版。ホストから見た補助グループを `HOST_GROUPS` 行として足す
-    /// (OCI-1・SEC-5・CORE-6・#2667)。
+    /// (OCI-1・SEC-5・CORE-6)。
     // 既存の `run_probe_with` と同じ並びに `additionalGids` を足した試験用ヘルパーで、引数は呼び出し側の
     // 試験ごとに全て異なる値を取る。構造体に束ねると 1 回限りの型が増えるため抑止する。
     #[allow(clippy::too_many_arguments)]
@@ -2736,7 +2600,7 @@ mod linux {
         );
     }
 
-    /// シナリオ O の拡張(OCI-1・SEC-5・CORE-6・#2667): 単一 ID 写像では `setgroups` が `deny` のため、
+    /// シナリオ O の拡張(OCI-1・SEC-5・CORE-6): 単一 ID 写像では `setgroups` が `deny` のため、
     /// `additionalGids` の指定は fork の前に `FailedPrecondition` で拒否され、状態は Created のまま子が残らない。
     fn scenario_o_groups_single_id_refused(env: &Env, tag: u32) {
         let bundle = Bundle::new("og");
@@ -2773,9 +2637,11 @@ mod linux {
         );
     }
 
-    /// シナリオ I の拡張(`FANDHE_CONTAINER_TEST_ID_HELPER=1`。OCI-1・SEC-5): 範囲写像で `process.user` 1000:1000 を
+    /// シナリオ I の拡張(`FANDHE_CONTAINER_TEST_ID_HELPER=1`。OCI-1・SEC-5・CORE-6): 範囲写像で `process.user` 1000:1000 を
     /// 指定すると、コンテナ内の実・実効・保存・FS の uid / gid が 1000 になり、ホストから見た uid は
     /// 「subuid の先頭 + 999」になる(コンテナ 1 → subuid 先頭)。
+    /// 補助グループ: `additionalGids` [3000, 2000] を指定すると、コンテナ内の `Groups:` が `2000,3000`、ホストから見た
+    /// `/proc/<pid>/status` の `Groups:` が subgid 先頭 + 1999 / + 2999 になる。
     fn scenario_i_user_applied(tag: u32) {
         use fandhe_container_core::rootless::{SubIdOwner, load_subordinate_ids};
         let state_dir = Bundle::new("istate");
@@ -2807,7 +2673,7 @@ mod linux {
             "{lines:?}"
         );
         println!("production_launcher: scenario=user-applied uid=gid=1000 host_uid={host_uid}");
-        // 補助グループ(#2667): additionalGids [3000, 2000] は gid 写像内(コンテナ 1 → subgid 先頭)なので適用され、
+        // 補助グループ: additionalGids [3000, 2000] は gid 写像内(コンテナ 1 → subgid 先頭)なので適用され、
         // コンテナ内の Groups: はカーネルがソートした 2000,3000、ホストからは subgid 先頭 + 1999 / + 2999 に見える。
         let gowner = SubIdOwner::new(euid, std::env::var("USER").ok()).expect("gid owner");
         let granges =
@@ -2832,7 +2698,7 @@ mod linux {
     }
 
     /// シナリオ E: 状態ルート自身、または状態ルートへの symlink 別名を bind mount の元にした start は、本番 launcher
-    /// へ渡る前に `InvalidArgument` で拒否され、状態は Created のまま子が残らない（SEC-1・SEC-4・#2066）。
+    /// へ渡る前に `InvalidArgument` で拒否され、状態は Created のまま子が残らない（SEC-1・SEC-4）。
     /// start 後の改名・別の bind mount による別名は、namespace 内の mount 権限が要るため本試験の範囲外
     /// （`exec::mount_binds` の単体試験が inode の鎖で照合する）。
     fn scenario_e_state_root_bind_refused(env: &Env, tag: u32) {
@@ -2879,15 +2745,15 @@ mod linux {
     }
 
     /// シナリオ F: `mounts[]` の bind 先が `linux.readonlyPaths` と重なる config は、fork 前に `InvalidArgument` で拒否される
-    /// （SEC-1・SEC-2・OCI-4・#2015。`check_against_protected_paths`。同一・祖先・子孫を字句で拒否する）。
+    /// （SEC-1・SEC-2・OCI-4。`check_against_protected_paths`。同一・祖先・子孫を字句で拒否する）。
     ///
-    /// 経緯: 旧シナリオ F は Landlock の Mount 識別子照合（CORE-5・#2071）を、`readonlyPaths` に `/dev` または bind 先を足して
-    /// 「記録後に別のマウントが重なる」起動で通そうとしたが、どちらも start 入口の重なり検査が先に拒否するため
-    /// launch 中の照合には到達しなかった。config だけでは記録後のマウント差し替えを作れない（`apply_readonly_paths` は
-    /// symlink を辿らず、重なりは字句で拒否される）ので、本シナリオは入口の拒否の副作用の無さ（状態は Created のまま・
-    /// 子が作られない）を固定する。Landlock 適用時の拒否理由そのもの（`ViolationReason::LandlockMountIdentityMismatch`）は
-    /// `exec/landlock.rs`・`landlock/apply.rs` の単体試験が照合する。本番経路で記録後に差し替える試験は、test 限定の
-    /// 注入口が core に無いため未実装。記録と一致する側はシナリオ A・D の成功が担う。
+    /// 状態は Created のまま子が作られない（入口の拒否の副作用の無さを固定する）。
+    /// config だけでは記録後のマウント差し替えを
+    /// 作れない（`apply_readonly_paths` は symlink を辿らず、重なりは字句で拒否される）。
+    /// Landlock の Mount 識別子照合（CORE-5）の
+    /// 拒否理由（`ViolationReason::LandlockMountIdentityMismatch`）は `exec/landlock.rs`・`landlock/apply.rs` の単体試験が照合する。
+    /// 本番経路で記録後に差し替える試験は test 限定の注入口が core に無いため未実装。
+    /// 記録と一致する側はシナリオ A・D の成功が担う。
     fn scenario_f_bind_over_protected_path_refused(env: &Env, tag: u32) {
         let src = Bundle::new("f-src");
         let bundle = Bundle::new("f");
@@ -2938,9 +2804,11 @@ mod linux {
     }
 
     /// シナリオ G: ホストの `/dev`（devtmpfs）を `bind` / `rbind` の元にした start は、付け替えた自分のマウントの
-    /// fstype 名（`devtmpfs`）で拒否され、後始末で bind 先が残らない（SEC-1・#2129）。`f_type` は tmpfs と同じ値の
-    /// ため `fstatfs` の判定では通り、mountinfo の照合だけが拒否する。拒否理由そのものは `exec::bind_mounts` の
-    /// 単体試験が照合する（launch 中の拒否は pivot 後の子で起き、状態 pipe では親へ届かない）。
+    /// fstype 名（`devtmpfs`）で拒否される。
+    /// 起動は失敗し、状態は Created のまま子が残らず、後始末で bind 先（rootfs 内の `/data`）が
+    /// 残らない（SEC-1）。`f_type` は tmpfs と同じ値のため `fstatfs` の判定では通り、mountinfo の照合だけが拒否する。
+    /// 拒否理由そのものは `exec::bind_mounts` の単体試験が照合する（launch 中の拒否は pivot 後の子で起き、
+    /// 状態 pipe では親へ届かない）。
     fn scenario_g_devtmpfs_bind_refused(env: &Env, tag: u32) {
         // 前提: ホストの `/dev` が devtmpfs であること（そうでない環境では本シナリオは意味を持たないため失敗させる）。
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo");
@@ -3019,11 +2887,12 @@ mod linux {
         }
     }
 
-    /// シナリオ H: start が状態ルートを固定した後（launcher が子を作る直前）に状態ルートが改名されると、適用の段が
-    /// 記録したパスを辿り直して食い違いを検出し、bind mount を行わず拒否する（SEC-1・#2129）。元は状態ルートと
-    /// 無関係なディレクトリで、改名が無ければ受理される（シナリオ D と同じ構成）。子を作る前に 1 回だけ、状態ルートを
-    /// 別名へ改名し、同じパスへ内容を複製した別の inode のディレクトリを置く（start の後始末が同じパスの状態ストアを
-    /// 使い続けられるようにするため。固定した実体は改名先に残る）。
+    /// シナリオ H: start が状態ルートを固定した後（launcher が子を作る直前）に状態ルートが改名されると、
+    /// 適用の段が記録したパスを辿り直して食い違いを検出し、bind mount を行わず拒否する（SEC-1）。
+    /// 元は状態ルートと無関係なディレクトリで、改名が無ければ受理される（シナリオ D と同じ構成）。
+    /// 子を作る前に 1 回だけ、状態ルートを別名へ改名し、同じパスへ内容を複製した別の inode の
+    /// ディレクトリを置く（start の後始末が同じパスの状態ストアを使い続けられるようにするため。
+    /// 固定した実体は改名先に残る）。状態は Created のまま子が残らず、bind 先も残らない。
     fn scenario_h_state_root_moved_after_start(env: &Env, tag: u32) {
         let src = Bundle::new("h-src");
         let bundle = Bundle::new("h");
@@ -3128,7 +2997,12 @@ mod linux {
         );
     }
 
-    /// シナリオ J: exec 後の capability と seccomp の実効（#2012・SEC-1・CORE-5）。
+    /// シナリオ J: exec 後の capability と seccomp の実効（SEC-1・CORE-5）。
+    /// - capability: コンテナ内プローブ（`--with-restrictions`）の `/proc/self/status` が `CapInh`・`CapAmb` = 0、
+    ///   `CapPrm`・`CapEff`・`CapBnd` = `0x0000_0000_a804_25fb`（OCI 既定の 14 個。公開 API の `OCI_DEFAULT_CAPABILITIES` から
+    ///   組んだマスクとリテラルの両方と照合）。ホストから見た同プロセスの `/proc/<pid>/status` も同値
+    /// - seccomp: `mount(2)` が `EPERM`（`escape_probe_mount`。capability 不足でも `EPERM` になり得るため網羅確認）、許可された
+    ///   `openat` / `read`（`/proc/thread-self/status`）が成功する対照、`NoNewPrivs: 1`・`Seccomp: 2`
     fn scenario_j_exec_restrictions(env: &Env, tag: u32) {
         // 公開 API の OCI 既定集合から組んだマスクと、リテラルの両方で照合する（`tests/capabilities.rs` の `mask_of` と同じ作り方）。
         let from_api = OCI_DEFAULT_CAPABILITIES
@@ -3137,7 +3011,8 @@ mod linux {
         const OCI_DEFAULT_MASK: u64 = 0x0000_0000_a804_25fb;
         assert_eq!(from_api, OCI_DEFAULT_MASK, "OCI default capability mask");
 
-        // 適用前の kcmp 対照（親は組み込みフィルタを載せていない）。外側が拒否する環境は前提欠如として失敗させる（#2234）。
+        // 適用前の kcmp 対照（親は組み込みフィルタを載せていない）。外側が拒否する環境は前提欠如と
+        // して失敗させる。
         let kcmp_before = probe_kcmp_self_for_test();
         let seccomp_before =
             status_field("/proc/self/status", "Seccomp:").unwrap_or_else(|| "unknown".to_string());
@@ -3226,7 +3101,7 @@ mod linux {
                 ProbeOutcome::Errno(1),
                 "post-exec umount2 EPERM"
             );
-            // 引数つきルール（MAC-4・SEC-1・#2277）。AF_UNIX は陽性対照。
+            // 引数つきルール（MAC-4・SEC-1）。AF_UNIX は陽性対照。
             assert_eq!(
                 rec.vsock,
                 ProbeOutcome::Errno(1),
@@ -3254,7 +3129,7 @@ mod linux {
         );
     }
 
-    /// シナリオ T: `process.capabilities` の drop が exec 後の PID 1 に効く（#2666・SEC-1・CRI-2）。
+    /// シナリオ T: `process.capabilities` の drop が exec 後の PID 1 に効く（SEC-1・CRI-2）。
     /// 3 集合を「OCI 既定 - CAP_NET_RAW - CAP_MKNOD」にすると、`CapPrm`・`CapEff`・`CapBnd` が
     /// `0xa80425fb` から bit 13・27 を除いた `0xa00405fb` になり、`CapInh`・`CapAmb` は 0 のまま。
     fn scenario_t_capabilities_drop(env: &Env, tag: u32) {
@@ -3326,7 +3201,7 @@ mod linux {
     /// 人間担当の準備手順が `unshare --net=<pin>` で pin したもの。docs/verification/real-machine-tests.md）。
     const PINNED_NETNS_ENV: &str = "FANDHE_CONTAINER_TEST_PINNED_NETNS";
 
-    /// シナリオ pinned-netns(NET-1・SEC-1・CORE-3・REPAIR-12・#3069): 供給側(#3074)とは独立に
+    /// シナリオ pinned-netns(NET-1・SEC-1・CORE-3・REPAIR-12): 供給側（#3074）とは独立に
     /// `LaunchOptions::with_netns_join` で参加先を直接注入し、本番 launcher の中間プロセスが user namespace の作成前に
     /// pin 済み netns へ `setns` して PID 1 を exec するまでの結線を通す。起動後に、コンテナの `/proc/<pid>/ns/net` が
     /// pin の inode と一致し、uid が非特権 UID(ホストの自 uid)に写像されていることを具体値で照合する。
@@ -3431,12 +3306,15 @@ mod linux {
         );
     }
 
-    /// シナリオ pty-init(CRI-6・SEC-1・CORE-5・#4070): 端末対応を opt-in した launcher で `process.terminal: true` を start すると、
+    /// シナリオ pty-init(CRI-6・SEC-1・CORE-5): 端末対応を opt-in した launcher で `process.terminal: true` を start すると、
     /// PID 1 がコンテナの devpts から pty を割り当て、slave を fd 0〜2 と制御端末にし、master が親へ返ることを照合する。
     ///
-    /// 親側: master は pty の master(`take_pty_master`。受信時に種別と master であることを検証済み)で、`st_dev` がホストの
-    /// `/dev/pts` と異なる(ホストの devpts の instance ではない)。プローブ側(master から読む): fd 0〜2 が `136:N` の同じ
-    /// slave、PID 1 がセッションリーダー、制御端末が fd 0 の slave。N は master の `fdinfo` の `tty-index` と一致する。
+    /// 親側: master は pty の master(`take_pty_master`。受信時に種別と master であることを検証済み)で、
+    /// `st_dev` がホストの `/dev/pts` と異なる(ホストの devpts の instance ではない)。プローブ側(master から読む): fd
+    /// 0〜2 が `136:N` の同じ slave、PID 1 がセッションリーダー、制御端末が fd 0 の slave。
+    /// N は master の `fdinfo` の `tty-index` と一致する。あわせて `/dev/console` が同じ slave（`136:N`）
+    /// の bind マウントで所有者が 0 であること（OCI-4・CORE-2。割り当てと bind は制限の適用の前〔pre-stage〕）
+    /// を照合する。terminal 無効で `/dev/console` を作らないことは単体試験が担う。
     fn scenario_pty_init(env: &Env, tag: u32) {
         let launcher: Arc<dyn ProcessLauncher> = Arc::new(
             ProductionLauncher::builder()
@@ -3514,7 +3392,7 @@ mod linux {
                 "init is the session leader"
             );
             assert_eq!(value_of(&lines, "TTY_CTTY_MATCHES_FD0"), "true");
-            // terminal 有効では pivot 後の `/dev/console` が同じ slave の bind(OCI-4・CORE-2・#4071)。
+            // terminal 有効では pivot 後の `/dev/console` が同じ slave の bind(OCI-4・CORE-2)。
             assert_eq!(
                 value_of(&lines, "TTY_CONSOLE"),
                 want,
@@ -3536,9 +3414,9 @@ mod linux {
         );
     }
 
-    /// シナリオ N(NET-6・CORE-6・SEC-1・#3064): `Loopback` モードの起動で、コンテナがホストと別の netns に入り、
+    /// シナリオ N(NET-6・CORE-6・SEC-1): `Loopback` モードの起動で、コンテナがホストと別の netns に入り、
     /// `lo`(とカーネルのフォールバックトンネル)だけを持ち、`lo` が up で 127.0.0.1 の自己宛て UDP が届くことを
-    /// 具体値で照合する(`lo` が down だと受信が期限切れになる: #2077)。コンテナの終了後に netns の pin
+    /// 具体値で照合する(`lo` が down だと受信が期限切れになる)。コンテナの終了後に netns の pin
     /// (nsfs のマウント・自 uid で読める他プロセスの `ns/net`)が残らないことも照合する。
     /// `subordinate` が真なら範囲写像(holder の user namespace へ `setns` した後の unshare)の経路で回す。
     fn scenario_n_network_loopback(env: &Env, tag: u32, subordinate: bool) {
@@ -3650,8 +3528,13 @@ mod linux {
         }
     }
 
-    /// シナリオ Z(NET-6・SEC-1・SEC-4・#3206): `Host` モードの起動が exec 直前の netns 素性の同期点を通る(受理)ことと、
-    /// 基準を差し替えた起動が拒否・監査・回収されることを具体値で照合する。
+    /// シナリオ Z(NET-6・SEC-1・SEC-4): `Host` モードの起動が exec 直前の netns 素性の同期点を通る(受理。
+    /// コンテナ内の netns の識別子がホストと同じ)ことと、試験用に基準を実在しない (dev, ino)
+    /// へ差し替えた起動が `FailedPrecondition` (メッセージは launcher の固定文言
+    /// `container launch failed in the netns_verify stage`。違反の理由は監査記録が担う)で拒否され、
+    /// 監査 sink に段 `netns_verify`・理由 `netns_identity_mismatch` の記録が 1 件残り、状態が Created のまま子が
+    /// 残らないことを具体値で照合する。Loopback の拒否は実機で作れない(子の netns は起動の時点まで
+    /// 未知)ため、`judge` と立て替えの PID 1 を使う単体試験が受け持つ。
     fn scenario_z_network_host_netns_sync(env: &Env, tag: u32) {
         let host_netns = std::fs::read_link("/proc/self/ns/net")
             .expect("host net ns")
@@ -3821,10 +3704,17 @@ mod linux {
         }
     }
 
-    /// シナリオ A-attach(NET-9・CORE-6・SEC-1・REPAIR-5・#1939): `Attachable` モードの同期点。受理の側は、フックが netns と
-    /// user namespace の fd(ホストと異なる素性)を合図の前に受け取り、その時点で PID 1 が exec しておらず、合図の後に
-    /// コンテナがフックで受けた netns の中で `lo` だけ up の状態で動くことを照合する。拒否の側は Err を返すフックで起動し、
-    /// `start` の code と固定文言・状態 Created・子が残らないことを照合する。
+    /// シナリオ A-attach(NET-9・CORE-6・SEC-1・REPAIR-5): `Attachable` モード（rootless の pasta 構成向け）の同期点。
+    /// `LaunchNetworkMode::Attachable` とフック（`NetnsAttachHook`）の組で起動する。
+    /// - 受理: フックは受け取った netns・user namespace の fd
+    ///   の素性がホストと異なること（`/proc/self/ns/{net,user}` と比較）と、
+    ///   合図の前（フックの中。約 200 ms 待つ）に PID 1 が exec していないこと（子の `/proc/<pid>/status` の `Name:` が
+    ///   exec 後のエントリ名 `probe` でない）を確かめ、Ok を返す。
+    ///   合図の後はコンテナ内プローブの `NETNS` がフックで受けた
+    ///   netns と一致しホストと異なり、`NETDEV_LO=true`・`NETDEV_EXTRA=none`・`UDP_SELF=ok` を照合する
+    /// - 拒否: Err を返すフックで起動し、`start` の code が保たれ、メッセージが launcher の固定文言
+    ///   `container launch failed in the netns_attach stage` で、状態が Created のまま子が残らない
+    ///
     /// `subordinate` が真なら範囲写像の経路で回す。
     fn scenario_attachable_network(env: &Env, tag: u32, subordinate: bool) {
         use std::sync::atomic::Ordering;
@@ -3966,7 +3856,7 @@ mod linux {
     }
 
     /// シナリオ V: `linux.sysctl` の namespaced キー(IPC 系 `kernel.shmmax`)が実際の IPC namespace と procfs を通って
-    /// コンテナ内で指定どおりの値になり、ホスト側の値が変わらないことを照合する(CRI-2・CORE-3・SEC-1・REPAIR-12・#2670)。
+    /// コンテナ内で指定どおりの値になり、ホスト側の値が変わらないことを照合する(CRI-2・CORE-3・SEC-1・REPAIR-12)。
     fn scenario_v_sysctls(env: &Env, tag: u32) {
         const WANT: &str = "4194304";
         const HOST_FILE: &str = "/proc/sys/kernel/shmmax";
@@ -4028,10 +3918,10 @@ mod linux {
         );
     }
 
-    /// シナリオ STDIN(SUP-7・CRI-6・SEC-1・#4069): `LaunchOptions::with_stdin(Pipe)` の本番 launcher の起動で、
-    /// `take_stdin` の書き込み端に書いた具体値が init の fd 0(pipe)に届き、書き込み端を drop すると EOF(0 バイト)になること、
-    /// 2 回目の `take_stdin` が `None` であること、書き込み端が close-on-exec かつ fd 3 以上であることを、期限つき
-    /// (`collect_probe` の期限)で照合する。EOF はコンテナ側に書き込み端の複製が無い証拠にもなる。
+    /// シナリオ STDIN(SUP-7・CRI-6・SEC-1): `LaunchOptions::with_stdin(Pipe)` の本番 launcher の起動で、
+    /// `take_stdin` の書き込み端に書いた具体値が init の fd 0(pipe)に届き、書き込み端を drop すると EOF(0 バイト)に
+    /// なること、2 回目の `take_stdin` が `None` であること、書き込み端が close-on-exec かつ fd 3 以上であることを、
+    /// 期限つき (`collect_probe` の期限)で照合する。EOF はコンテナ側に書き込み端の複製が無い証拠にもなる。
     fn scenario_stdin_pipe(env: &Env, tag: u32) {
         use std::os::fd::{AsFd as _, AsRawFd as _};
         const SENT: &str = "stdin-4069-payload";
@@ -4157,7 +4047,11 @@ mod linux {
             .to_string()
     }
 
-    /// シナリオ W: pod の user・ipc namespace への join（#2674・CRI-2・CORE-3・SEC-1・SEC-5）。
+    /// シナリオ W: pod の user・ipc namespace への join（CRI-2・CORE-3・SEC-1・SEC-5）。コンテナ A を start し、
+    /// B の `linux.namespaces` の `user`・`ipc` に `/proc/<A の pid>/ns/{user,ipc}` の path を入れて start する。
+    /// ホストから読んだ B の `ns/user`・`ns/ipc` が A と同一で、`ns/pid`・`ns/mnt`・`ns/uts` は異なる。否定として、
+    /// 試験プロセス自身の namespace を指す path は fork の前に `PermissionDenied` で拒否され、
+    /// 状態は Created のまま子が残らない。
     fn scenario_w_pod_ipc_join(env: &Env, tag: u32) {
         // 否定: 試験プロセス自身の namespace を指す path は、fork の前に PermissionDenied で拒否される。
         {
@@ -4337,7 +4231,13 @@ mod linux {
         (bundle, result)
     }
 
-    /// シナリオ W-net: pod の user・ipc・network namespace への join（#2872・CORE-3・SEC-5・NET-3・SEC-4。モジュール doc）。
+    /// シナリオ W-net: pod の user・ipc・network namespace への join（CORE-3・SEC-5・NET-3・SEC-4）。
+    /// `Loopback` の launcher で起動したコンテナ A（netns は A の user namespace の所有）に対し、`FromConfig` の launcher で B の
+    /// `linux.namespaces` の `user`・`ipc`・`network` に `/proc/<A の pid>/ns/{user,ipc,net}` を入れて start する。B の
+    /// `ns/user`・`ns/ipc`・`ns/net` が A と同一で、`ns/pid`・`ns/mnt`・`ns/uts` は異なり、監査に `pod_join_accepted_user_ipc_net` が
+    /// 1 件残る。否定: ホストの netns（HostShared のコンテナの `ns/net`）を組にした B は fork の前に `Unimplemented`
+    /// （`pod_join_net_not_pod_owned`）、別の `Loopback` コンテナの netns を組にした B は `PermissionDenied`
+    /// （`pod_join_net_owner_mismatch`）で拒否され、状態は Created のまま子が残らない。
     fn scenario_w_net_pod_network_join(env: &Env, tag: u32) {
         let mut tmpfs = TmpfsMountSet::new();
         tmpfs.ensure_default_dev_shm().expect("default dev shm");
@@ -4444,11 +4344,17 @@ mod linux {
         );
     }
 
-    /// シナリオ W-shm: pod で共有する `/dev/shm`（#4822・CRI-2・CORE-3・SEC-1・SEC-5・CORE-5。モジュール doc）。
+    /// シナリオ W-shm: pod で共有する `/dev/shm`（CRI-2・CORE-3・SEC-1・SEC-5・CORE-5）。
     ///
-    /// 保持役の代わりのコンテナ A（既定の `/dev/shm`〔64 MiB の tmpfs〕を持つ）の mnt ns を元に、B の launcher へ
-    /// `LaunchOptions::with_pod_shm`（A の `/dev/shm` の素性を期待値）を渡して B を start する。B の init が pivot 前に A の
-    /// mnt ns へ `setns` して A の `/dev/shm` を複製し、B の rootfs へ載せる（Landlock の暗黙規則と同じ識別子で記録される）。
+    /// 保持役の代わりのコンテナ A（既定の `/dev/shm`〔64 MiB の tmpfs〕を持つ）の mnt ns を元に、
+    /// B の launcher へ `LaunchOptions::with_pod_shm`（A の `/dev/shm` の素性を期待値）を渡して B を start する。
+    /// B の init が pivot 前に A の mnt ns へ `setns` して A の `/dev/shm` を複製し、B の rootfs へ載せる（Landlock の
+    /// 暗黙規則と同じ識別子で記録される）。B のプローブが A の書いたファイルを
+    /// 読め（`PODSHM_READ from-a`）・自分の書き込みが通り（`PODSHM_WRITE ok`。Landlock の暗黙規則との整合）、
+    /// マウントが tmpfs の `nosuid,nodev,noexec`・`size=65536k` で、B から見た `/dev/shm` の素性が A と同じで B の
+    /// 書き込みが A に見える。否定: 素性が違う期待値は init が `PermissionDenied` で拒否して起動せず、
+    /// user の join と pid が違う pod shm は start が `InvalidArgument`（`pod_join_path_malformed` 1 件）で拒否し、
+    /// 状態は Created のまま子が残らない。
     fn scenario_w_shm_pod_dev_shm(env: &Env, tag: u32) {
         use std::os::unix::fs::MetadataExt as _;
         // A・B の bundle は、プロセスの終了まで残す（drop すると rootfs が消え、他の mount ns から見える `/dev` などの
@@ -4574,7 +4480,7 @@ mod linux {
                 panic!("a mismatched pod shm identity must be refused");
             };
             assert_eq!(err.code(), ErrorCode::PermissionDenied, "{}", err.message());
-            // 拒否は監査に理由語つきで 1 件残る（SEC-4・#4822）。
+            // 拒否は監査に理由語つきで 1 件残る（SEC-4）。
             assert_eq!(count_records(&sink, "pod_shm_identity_mismatch"), 1);
             assert_eq!(state_of(&env.store, &id), ContainerState::Created);
             assert!(
@@ -4661,10 +4567,13 @@ mod linux {
         (bundle, result)
     }
 
-    /// シナリオ W-uts: pod の user・ipc・uts namespace への join（#4609・CRI-2・CORE-3・SEC-5・SEC-4。モジュール doc）。
+    /// シナリオ W-uts: pod の user・ipc・uts namespace への join（CRI-2・CORE-3・SEC-5・SEC-4）。
     ///
     /// 保持役の代わりの A は固有の hostname を持つ。B は config の `hostname` を持たないため、join しなければ自分の uts は
     /// ホストの複製で hostname はホストのものになる。B の hostname が A のものに一致することで join を判別する。
+    /// B の `ns/uts` が A と同一で、監査に `pod_join_accepted_user_ipc_uts` が 1 件残る。否定: `hostname` との併用は
+    /// `InvalidArgument`、uts に A の ipc を指すと `InvalidArgument`（`pod_join_not_namespace_file`）、別コンテナ（別 user
+    /// namespace）の uts は `PermissionDenied`（`pod_join_uts_owner_mismatch`）で、状態は Created のまま。
     fn scenario_w_uts_pod_hostname(env: &Env, tag: u32) {
         const POD_HOSTNAME: &str = "fandhe-pod-uts";
         let sink = Arc::new(MemSink(std::sync::Mutex::new(Vec::new())));
@@ -4783,7 +4692,10 @@ mod linux {
         std::fs::write(&path, serde_json::to_vec(&config).expect("serialize")).expect("write");
     }
 
-    /// シナリオ K: exec 後の seccomp が禁止 syscall を SIGSYS で拒否する（#2012・SEC-2・CORE-5）。
+    /// シナリオ K: exec 後の seccomp が禁止 syscall を SIGSYS で拒否する（SEC-2・CORE-5）。
+    /// コンテナ内プローブ（`--seccomp-kill <name>`）が `unshare` / `ptrace` / `kexec_load` を 1 件ずつ別の start で発行し、
+    /// `ProcessExit::Signaled(31)`（SIGSYS。`SECCOMP_RET_KILL_PROCESS`）で終了する。フィルタが無ければ `unshare(0)` は成功して
+    /// 戻るため識別的になる。
     fn scenario_k_seccomp_kill_after_exec(env: &Env, tag: u32) {
         // SIGSYS（x86_64・aarch64 とも 31）。`SECCOMP_RET_KILL_PROCESS` は seccomp 以外では生じない。
         const SIGSYS: i32 = 31;
@@ -4860,9 +4772,9 @@ mod linux {
         }
     }
 
-    /// シナリオ Q（SEC-4・ESC-06・REPAIR-5・#2236。issue 本文の「シナリオ I」にあたる。I は範囲写像で使用済みのため Q とする）:
-    /// SIGSYS で終了したコンテナの `exit_signal` 補助記録が、複数スレッドのプロセスから回収しても落ちず、本番と同じ配送経路
-    /// （`ControlAuditRelay` → `FileAuditSink` → `<状態ルート>/@audit.log`）にちょうど 1 件残ることを照合する。
+    /// シナリオ Q（SEC-4・ESC-06・REPAIR-5）: SIGSYS で終了したコンテナの `exit_signal` 補助記録が、
+    /// 複数スレッドのプロセスから回収しても落ちず、本番と同じ配送経路（`ControlAuditRelay` → `FileAuditSink` →
+    /// `<状態ルート>/@audit.log`）にちょうど 1 件残ることを照合する。
     ///
     /// 構成: 単一スレッドの間に relay を spawn し、launcher の回収点の記録先（`exit_audit_sink`）にだけ渡す（launch の時点の
     /// 記録先は `MemSink` のまま）。start の後に補助スレッドを立てて複数スレッドにしてから `wait` する（supervisor の監視スレッドが
@@ -4972,7 +4884,7 @@ mod linux {
         assert!(eventually(|| children_of_self().is_empty()));
     }
 
-    /// シナリオ S（SEC-4・SUP-6・SEC-1・REPAIR-3・#2624）: エントリポイントがランタイム自身のバイナリ（PID 1 の
+    /// シナリオ S（SEC-4・SUP-6・SEC-1・REPAIR-3）: エントリポイントがランタイム自身のバイナリ（PID 1 の
     /// `/proc/self/exe` と同じ `(st_dev, st_ino)`）の launch は、PID 1 が exec 前に状態 pipe へ返す違反が親（この
     /// テストプロセス = C）で層 `entrypoint` に記録され、起動失敗になる。
     ///
@@ -5076,8 +4988,21 @@ mod linux {
         );
     }
 
-    /// シナリオ X（#2763・SEC-4・CORE-5・REPAIR-12）: launch の entrypoint の実行失敗（ローダ欠落・0644・ゴミのバイト列）が、
-    /// ErrorCode つきの起動失敗になり、何も残さず監査にも記録されない。
+    /// シナリオ X（SEC-4・CORE-5・REPAIR-12）: launch の entrypoint の実行失敗（ローダ欠落・0644・ゴミのバイト列）が、
+    /// ErrorCode つきの起動失敗になり、何も残さず監査にも記録されない（違反ではない失敗は記録しない）。
+    ///
+    /// 3 ケースとも状態は Created のまま・`last_launch_may_have_left_process() == false`・`confirm_no_process` が `Ok`・子が
+    /// 残らず、専用の記録先に監査の記録が 0 件。
+    /// メッセージは `Exec` 段の固定文言で、`R` の前後の経路は公開 API から区別できない
+    /// （成功行の `phase` は設計上の経路の表示）。
+    /// - (1) ローダ欠落: rootfs 内の `PT_INTERP` のローダを消すと `NotFound`。ローダは `R` の前の `prepare_exec_child`
+    ///   （`pin_interpreter`）で `O_PATH` で開かれ、不在はそこで拒否される（`E <step> NOT_FOUND`）。実カーネルで `R` の後に
+    ///   `ENOENT` を決定的に起こす手段は無く、`R` の後の `NOT_FOUND` は単体試験
+    ///   `sec4_2716_launch_fails_on_execveat_failure_after_ready_and_on_silence_after_ready` が担う
+    /// - (2) 0644: 実行ビットの無いエントリポイントは launch では事前検査が無く、`R` の後の `execveat` が `EACCES` →
+    ///   `PermissionDenied`（`X PERMISSION_DENIED`）
+    /// - (3) ゴミのバイト列: `#!` でも ELF でもない 0755 のファイルは `execveat` が `ENOEXEC` → `InvalidArgument`
+    ///   （`X INVALID_ARGUMENT`）
     ///
     /// ケースごとに専用の記録先を持つ launcher を作る（`scenarios()` 共有の `MemSink` は他のシナリオの記録が溜まり、
     /// 0 件を照合できない）。cgroup の join は `container` の `join_hook` を使う（シナリオ S と同じ）。
@@ -5223,7 +5148,7 @@ mod linux {
         }
     }
 
-    /// シナリオ P（OCI-1・TASK-55 追補・#2314）: 名前だけの `process.args[0]` を、コンテナ内の `process.env` の
+    /// シナリオ P（OCI-1・TASK-55 追補）: 名前だけの `process.args[0]` を、コンテナ内の `process.env` の
     /// `PATH` で pivot 後に解決して実行する。`PATH` の前方にある実行ビットの無い同名ファイルは飛ばし、後方の
     /// 実行可能な `probe` を PID 1 として起動し、コンテナ内プローブの `READY` と具体値の終了コード 7 を照合する。
     /// `PATH` のどこにも無い名前は、`start` が失敗するか子が終了コード 127 で終わる（`exec` 層の `NotFound` と
@@ -5362,7 +5287,7 @@ mod linux {
         started: fandhe_container_core::oci_runtime::StartedContainer,
     ) {
         // 失敗の診断（子の stderr の 1 行）を終了状態の不一致の報告へ添えるため、待つ前に読み手を立てる
-        // （CI だけで SIGSEGV が観測された原因の切り分け用。#2376）。
+        // （CI だけで SIGSEGV が観測された原因の切り分け用）。
         let diag = started
             .process()
             .take_output()
@@ -5394,7 +5319,7 @@ mod linux {
         );
     }
 
-    /// シナリオ R（OCI-1・OCI-4・#2432）: `/` を含む相対パスの `process.args[0]` を、pivot と `process.cwd` の適用の
+    /// シナリオ R（OCI-1・OCI-4）: `/` を含む相対パスの `process.args[0]` を、pivot と `process.cwd` の適用の
     /// 後に cwd 起点で解決して実行する。R1 は非ルート cwd の `./entrypoint.sh`、R2 は `bin/app` で、いずれも
     /// 具体値の終了コード 7 と `READY` を照合する。R3（不在）と R4（`bin/app/.` が通常ファイル `bin/app` を指す。
     /// ENOTDIR 相当で拒否）は成功起動にならず（start の失敗なら Created のまま、起動後なら 127）、子が残らない。

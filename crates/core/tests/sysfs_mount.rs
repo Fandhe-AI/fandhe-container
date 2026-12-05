@@ -1,64 +1,24 @@
-//! `mounts[]` の sysfs を受けて `/sys` を読み取り専用で供給する段（`mount_sysfs`）の結合試験
-//! （SEC-2・OCI-4・CORE-1・CORE-5・TASK-29 追補・#2020。受け入れ条件 A1）。
+//! `mounts[]` の sysfs を受けて `/sys` を読み取り専用で供給する段（`mount_sysfs`）の結合試験（SEC-2・OCI-4・CORE-1・CORE-5・
+//! TASK-29。受け入れ条件 A1）。
 //!
-//! `harness = false` の単一スレッド `main` で動かす理由は `default_devices.rs` と同じ（`Cargo.toml` の `[[test]]`）。
-//! 非 Linux では `exec` モジュール自体がビルド対象外。
-//!
-//! # 流れ
-//! - 親: `proc/` と `sys/` を持つ rootfs を作る。分離（root は rootful、非 root は rootless）→
-//!   `spawn_container_probe_with_sysfs`（`verify_pinned` の直後に `mount_sysfs`、続いて `readonly_paths`・`masked_paths`・
-//!   `pivot_root` を本番と同じ順序で適用）→ 子をタイムアウト付きで待つ（REPAIR-5）。
-//! - 子（pivot 後。新しい PID namespace の PID 1）: `/proc/self/mountinfo` と書き込み用 `open(2)` の errno を
-//!   `key=value` の行で pipe へ書く（1 バイトも書かない）。
-//! - 親は具体値で照合し、ホスト側 rootfs に副作用が無い（`sys` が空のまま）ことを確かめる。
-//!
-//! # 期待値
-//! - `/sys` の最上位のマウントの fstype は `sysfs`、per-mount options に `ro`・`nosuid`・`nodev`・`noexec` がある
-//! - `/sys` 配下のすべてのマウントも同じ 4 つを持つ（rootless はホストの `/sys` の再帰 bind のため、`/sys/fs/cgroup` 等が
-//!   あればその行も含めて照合する）
-//! - 覆い（#2014）: `/sys/firmware`・`/sys/devices/virtual/powercap`・`/sys/devices/system/cpu/cpuN/thermal_throttle` の
-//!   うち存在するものはすべて、そのパスが `tmpfs` かつ `ro,nosuid,nodev,noexec` のマウントポイントで、`read_dir` が空。
-//!   存在しない対象は飛ばされる。rootful（新しい sysfs）では `/sys` 配下の子マウントは覆いの tmpfs だけ
-//! - 存在する覆いの tmpfs の直下への新規作成（`O_CREAT|O_EXCL`）は、rootful・rootless とも `EROFS`（`/sys` 配下に書き込み可能な
-//!   tmpfs が残らないことの確認。#2233・SEC-2）
-//! - `/sys/kernel/uevent_helper` 等の既存ファイルへの書き込み `open` は `EROFS`（30）。rootless はホストの root 所有の
-//!   ファイルでパーミッション検査が先に `EACCES`（13）になり得るため `EROFS` か `EACCES` を要求し、観測値を出力する
-//!   （mountinfo の `ro` が主な保証。`readonly_paths` と同じ流儀）
-//! - `/sys/fs/cgroup/cgroup.procs` があれば、書き込み `open` は拒否される（`exec::setns` の前提の裏付け）
-//!
-//! # シナリオ（`--ignored` 時は dispatcher が順に再 exec する。#2305）
-//! mount 属性を変える試行は同じ子の観測を壊すため、シナリオごとに別プロセスで動かす（`escape_suite.rs` の `--scenario` に倣う）。
-//! - `default`: 上の流れと期待値（従来の試験）
-//! - `ro-clear`: rootless の `/sys` の rbind の最上位の ro を、user namespace の root が `mount_setattr` で外せるかの測定
-//!   （SEC-2・SEC-1・#2305 の P2-1。root では「該当なし」を出力する: 問いは rbind 経路にしか無く、skip で通しているのではない）。
-//!   - 防御なしの測定: `StageKind::CgroupJoin` のフック（pivot 後・capability 削減前。全 capability あり・seccomp なし）で試し、
-//!     `ro_clear_errno=0|<errno>|unsupported|failed|precondition` を記録する。**値は測定対象そのもので未知のため、
-//!     どの errno でも assert しない**（0 なら外せた、`EPERM` ならロックされている）。測定が行われなかった
-//!     `precondition`・`unsupported`・`failed` は測定不成立として失敗にする（false-green を避ける）。
-//!     外せた場合は書き込みを一切せず、mountinfo の読み直しと書き込み用 `open(2)` の errno だけを観測する
-//!   - 防御ありの測定: 組み込みの制限段（capability 削減・seccomp）通過後のクロージャで同じ試行をし、
-//!     `ro_clear_defended_errno=1`（`EPERM`）を要求する。これは本番の防御（SEC-1・CORE-5）の性質なので assert する
-//!   - 手順と結果の記録先: `docs/verification/rootless-sysfs-readonly.md`・#2305
-//!
-//! # 判定ロジックの自己照合（REPAIR-12）
-//! mountinfo の判定（`sys_tree_violations`）は特権なしの純関数で、合成 fixture による自己照合を `--ignored` 指定の有無に
-//! かかわらず毎回実行する（CI の `cargo test --workspace` で走る）。`ro-clear` の判定（`ro_clear_verdict`）も同様。
-//!
-//! # 実機前提テストとしての分離
-//! Linux 5.12 以降（`open_tree`・`move_mount`・`mount_setattr`）で、root もしくは非特権 user namespace を許可する
-//! ホストが必要。GitHub ホステッド runner では保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。
-//! rootful 経路（root）の実行は root 権限コマンドのため明示指示のもとで行い、結果を #1621 へ記録する。
-//!
-//! # fork 子で観測する理由（#2630・CORE-5・REPAIR-3）
-//! `spawn_container_probe` 系を使い続け、exec 後のエントリポイント内の観測へは移さない。
-//! - 識別性: 観測するのは mountinfo の最上位のマウント・fstype・`ro` などのフラグ・覆ったファイルの内容・書き込み用
-//!   `open` の errno で、いずれもマウントの状態で決まる。マウントの状態は execve をまたいで変わらないため、fork 子で
-//!   観測しても exec 後の PID 1 と同じ結果になる。exec 経路は Landlock が必須で `EACCES` の発生源が増えるため、
-//!   Landlock を載せない fork 子のほうが拒否の理由を識別しやすい
-//! - 移せない事情: exec 経路の試験用入口（`spawn_container_with_stages_and_devices`）は `devices` しか渡せず、
-//!   `config_paths` / `sysfs` を受け取らない。本試験は #2533 で `platform-ci`（ubuntu）の `--ignored` 対象に
-//!   登録済みで、fork 子での観測は CI で継続して確かめられる
-//! - 移す条件（後続）: `config_paths` / `sysfs` を受け取る exec 経路の入口を足すときは、`platform-ci` の成功行の照合も同じ変更で更新する
+//! - 前提: Linux 5.12 以降（`open_tree`・`move_mount`・`mount_setattr`）で、root もしくは非特権 user namespace を許可するホスト。
+//!   GitHub ホステッド runner で保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。rootful
+//!   経路（root）の実行は root 権限コマンドのため明示指示のもとで行い、結果を #1621 へ記録する。`harness = false`
+//!   の理由は `default_devices.rs` と同じ。非 Linux では `exec` モジュール自体がビルド対象外
+//! - 流れ: 親が `proc/` と `sys/` を持つ rootfs を作り、`spawn_container_probe_with_sysfs`（`mount_sysfs`・`readonly_paths`・
+//!   `masked_paths`・`pivot_root` を本番と同じ順序で適用）で子を起こして期限付きで待つ（REPAIR-5）。子（pivot 後の PID
+//!   1）が `/proc/self/mountinfo` と書き込み用 `open(2)` の errno（1 バイトも書かない）を pipe へ書き、
+//!   親が具体値で照合してホスト側 rootfs の不変（`sys` が空のまま）も確かめる。期待値は `verify` の doc
+//! - シナリオ: mount 属性を変える試行は同じ子の観測を壊すため、`--ignored` 時は dispatcher
+//!   がシナリオごとに別プロセスで再 exec する。`default`（上の流れと期待値）と `ro-clear`（rootless の `/sys` の rbind
+//!   の最上位の ro を外せるかの測定。`run_ro_clear` の doc）
+//! - 判定ロジックの自己照合（REPAIR-12）: `sys_tree_violations` と `ro_clear_verdict` は特権なしの純関数で、合成 fixture
+//!   による自己照合を `--ignored` の有無にかかわらず毎回実行する
+//! - fork 子で観測する理由（CORE-5・REPAIR-3）: exec 後のエントリポイント内の観測へは移さない。
+//!   観測はマウントの状態で決まり execve をまたいで変わらず、exec 経路は Landlock が必須で `EACCES`
+//!   の発生源が増えるため、Landlock を載せない fork 子のほうが拒否の理由を識別しやすい。exec 経路の試験用入口は
+//!   `config_paths` / `sysfs` を受け取れないため移せない（`platform-ci` の `--ignored` 対象に登録済み。
+//!   入口を足すときは成功行の照合も同じ変更で更新する）
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -387,7 +347,7 @@ mod linux {
             Ok((vec!["/sys has no mount".to_string()], 0))
         );
         assert!(sys_tree_violations("10 1 0:5 / /sys rw\n").is_err());
-        // ro-clear の判定（#2305）。防御ありは EPERM のみ、防御なしは測定対象のため語彙内なら errno を問わない。
+        // ro-clear の判定。防御ありは EPERM のみ、防御なしは測定対象のため語彙内なら errno を問わない。
         let base = "sys_stack=2\ntop_opts=\"ro,nosuid\"\nro_clear_defended_errno=1\n";
         let verdict = |u: &str| ro_clear_verdict(&format!("{base}ro_clear_errno={u}\n"));
         assert_eq!(
@@ -476,7 +436,7 @@ mod linux {
         writeln!(writer, "read_ok:/sys/kernel={readable}").expect("write");
     }
 
-    /// 覆い（#2014）の観測。存在する対象のマウントと中身が空であることを照合し、結果を `key=value` で書く。
+    /// 覆いの観測。存在する対象のマウントと中身が空であることを照合し、結果を `key=value` で書く。
     fn observe_masks(writer: &mut std::io::PipeWriter, mountinfo: &str) {
         let (present, mut violations, unexpected) = match present_mask_targets() {
             Ok(present) => match sys_mask_check(mountinfo, &present) {
@@ -503,7 +463,7 @@ mod linux {
         for (i, msg) in unexpected.iter().enumerate() {
             writeln!(writer, "mask_unexpected:{i}={msg}").expect("write");
         }
-        // 覆いの tmpfs への新規作成の errno（SEC-2・#2233。作れてしまったら 0 で、消してから失敗として扱わせる）。
+        // 覆いの tmpfs への新規作成の errno（SEC-2。作れてしまったら 0 で、消してから失敗として扱わせる）。
         for t in &present {
             let probe = format!("{t}/.fandhe-probe");
             let errno = match std::fs::OpenOptions::new()
@@ -750,7 +710,17 @@ mod linux {
         }
     }
 
-    /// シナリオ `ro-clear`（SEC-2・SEC-1・#2305）。
+    /// シナリオ `ro-clear`（SEC-2・SEC-1）: rootless の `/sys` の rbind の最上位の ro を、user namespace の root が `mount_setattr`
+    /// で外せるかの測定。root では「該当なし」を出力する（問いは rbind 経路にしか無く、skip
+    /// で通しているのではない）。
+    /// - 防御なしの測定: `StageKind::CgroupJoin` のフック（pivot 後・capability 削減前。全 capability あり・seccomp なし）
+    ///   で試し、`ro_clear_errno=0|<errno>|unsupported|failed|precondition` を記録する。値は測定対象そのもので未知のため、
+    ///   どの errno でも assert しない（0 なら外せた、`EPERM` ならロックされている）。測定が行われなかった
+    ///   `precondition`・`unsupported`・`failed` は測定不成立として失敗にする（false-green を避ける）。
+    ///   外せた場合は書き込みを一切せず、mountinfo の読み直しと書き込み用 `open(2)` の errno だけを観測する
+    /// - 防御ありの測定: 組み込みの制限段（capability 削減・seccomp）通過後のクロージャで同じ試行をし、
+    ///   `ro_clear_defended_errno=1`（`EPERM`）を要求する。本番の防御（SEC-1・CORE-5）の性質なので assert する
+    /// - 手順と結果の記録先: `docs/verification/rootless-sysfs-readonly.md`・#2305
     fn run_ro_clear() {
         let rootfs = make_rootfs();
         let (root, egid) = isolate_self();
@@ -880,6 +850,19 @@ mod linux {
             .unwrap_or_else(|| panic!("missing observation {key}:\n{text}"))
     }
 
+    /// 子の観測値の照合（期待値）。
+    /// - `/sys` の最上位のマウントの fstype は `sysfs`、per-mount options に `ro`・`nosuid`・`nodev`・`noexec` がある
+    /// - `/sys` 配下のすべてのマウントも同じ 4 つを持つ（rootless はホストの `/sys` の再帰 bind のため、`/sys/fs/cgroup`
+    ///   等があればその行も含めて照合する）
+    /// - 覆い: `/sys/firmware`・`/sys/devices/virtual/powercap`・`/sys/devices/system/cpu/cpuN/thermal_throttle`
+    ///   のうち存在するものはすべて、そのパスが `tmpfs` かつ `ro,nosuid,nodev,noexec` のマウントポイントで、`read_dir`
+    ///   が空。存在しない対象は飛ばされる。rootful（新しい sysfs）では `/sys` 配下の子マウントは覆いの tmpfs だけ
+    /// - 存在する覆いの tmpfs の直下への新規作成（`O_CREAT|O_EXCL`）は、rootful・rootless とも `EROFS`（`/sys`
+    ///   配下に書き込み可能な tmpfs が残らないことの確認。SEC-2）
+    /// - `/sys/kernel/uevent_helper` 等の既存ファイルへの書き込み `open` は `EROFS`（30）。rootless はホストの root
+    ///   所有のファイルでパーミッション検査が先に `EACCES`（13）になり得るため `EROFS` か `EACCES` を要求し、
+    ///   観測値を出力する（mountinfo の `ro` が主な保証。`readonly_paths` と同じ流儀）
+    /// - `/sys/fs/cgroup/cgroup.procs` があれば、書き込み `open` は拒否される（`exec::setns` の前提の裏付け）
     fn verify(text: &str, root: bool) {
         assert_eq!(
             lookup(text, "violations"),
@@ -899,7 +882,7 @@ mod linux {
             "every existing masked /sys entry must be an empty read-only tmpfs:\n{text}"
         );
         if root {
-            // 新しい sysfs の子マウントは、覆いの tmpfs だけ（#2014。覆いの前は 0 件だった）。
+            // 新しい sysfs の子マウントは、覆いの tmpfs だけ。
             assert_eq!(
                 lookup(text, "mask_unexpected_children"),
                 "0",
@@ -911,7 +894,7 @@ mod linux {
                 "child mounts must be exactly the masks"
             );
         }
-        // `/sys` 配下に実在する唯一の tmpfs（覆い）にも、新しいファイルは作れない（EROFS。SEC-2・#2233）。
+        // `/sys` 配下に実在する唯一の tmpfs（覆い）にも、新しいファイルは作れない（EROFS。SEC-2）。
         let mut create_checked = 0usize;
         for l in text.lines() {
             if let Some(rest) = l.strip_prefix("mask_create_errno:") {

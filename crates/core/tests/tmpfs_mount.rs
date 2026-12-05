@@ -1,50 +1,24 @@
 //! tmpfs マウント（`fandhe_container_core::exec::mount_tmpfs`）の結合試験（SUP-12・TASK-169.2・MS-9）。
 //!
-//! `harness = false` の単一スレッド `main` で動かす理由・流れは `pivot_root_isolation.rs` と同じ
-//! （`Cargo.toml` の `[[test]]`）。非 Linux では `exec` モジュール自体がビルド対象外。
-//!
-//! 新マウント API（`fsopen`・`fsconfig`・`fsmount`・`move_mount`。Linux 5.2 以降）で載せたマウントを、実際の
-//! mountinfo で照合する（SUP-12・TASK-169 追補・#1472）。
-//!
-//! # 流れ
-//! - 親: `proc/`・`dev/`・`outside/` と symlink `link -> outside` を持つ rootfs を作る → 分離（root は
-//!   rootful、非 root は rootless）→ 自身を `--child <rootfs>` で起動（新しい PID namespace の PID 1）
-//!   → タイムアウト付きで終了コード 0 を待つ（REPAIR-5）→ 成功行を出力する
-//! - 子: `establish` → `prepare_rootfs` の後、同じ分離の中で次を順に照合する
-//!   1. **失敗時の後始末**: `/rb/one`（自動作成）→ `/link/x`（symlink で拒否）の 2 件を適用し、
-//!      `path_symlink_or_not_directory` で失敗すること、1 件目の tmpfs が呼び出しスレッドの mountinfo から
-//!      消えていること、自動作成した `rb` が rootfs に残らないこと、symlink の先に何も作られないこと
-//!   2. **検査後の差し替え**: `exec-test-support` の入口 `mount_tmpfs_with_attach_hook` で、移動検査の後・
-//!      付け替えの直前に `/swap` を改名して同名の新ディレクトリを作る。`failed_precondition` で失敗し、
-//!      `swap`・`swapped` のどちらにもマウントが残らず（自分のマウントを fd で外す）、両方が空のまま残ること
-//!   3. **順序の証跡**: `/dev` 配下の宛先（既定の `/dev/shm`）を含む集合を `create_default_devices` の結果なしで
-//!      `mount_tmpfs` に渡すと、`failed_precondition` で拒否され `dev/shm` も作られないこと（#1669 事後監査 P2）
-//!   4. **成功経路**: `/dev/shm`（未指定の既定 64 MiB。`ensure_default_dev_shm`・#1654）・`/scratch`（128 KiB）・`/roexec`（`ro,exec`・64 KiB）・
-//!      `/nosize`（サイズ未指定）を適用 → `pivot_root` の後、rootfs の自己 bind の `/` に `nodev` が付いていること
-//!      （`PivotReport::rootfs_nodev` と mountinfo。#1676 で rootful・rootless とも常に付与）、`/proc/self/mountinfo` で 4 件が fstype
-//!      `tmpfs`・`nosuid,nodev` で存在し、`noexec` / `ro` が指定どおりであること、サイズ指定の 3 件が
-//!      指定サイズであること、サイズ未指定の件に `size=` が出ないこと（カーネル既定のまま）、マウント先の
-//!      `stat` のモードが 1777 であることを具体値で照合する
-//!
-//! カーネルは既定値と同じ `mode=1777`・既定サイズの `size=` を mountinfo に表示しないため
-//! （`shmem_show_options`）、モードは `stat` で確かめる。サイズはページ単位へ切り上げて表示されるため、
-//! 4K / 16K / 64K ページのいずれでも表示が変わらない 64 KiB の倍数を使う。rootless でも tmpfs は user
-//! namespace 内で作れるため両経路とも成功を要求する（`create_default_devices` には依存しない）。
-//! 本試験の rootfs の `dev` は素のディレクトリで、`create_default_devices`（#1653）の tmpfs の上には載らない
-//! （本試験は rootless でも `create_default_devices` に依存しない構成のため。rootless の基本デバイスの供給は
-//! #1660 で bind になった）。`/dev` の tmpfs の上に載る組み合わせは本番の起動順
-//! （`create_default_devices` → `mount_tmpfs`）でのみ成り立ち、`mount_tmpfs` は `/dev` 配下の宛先に順序の証跡
-//! （`DeviceReport`）を要求する。そのため成功経路は、順序の検査だけを省く `exec-test-support` の入口
-//! `mount_tmpfs_over_bare_dev_for_test` で載せる（他の検証・後始末は `mount_tmpfs` と同一）。
-//! 失敗後に同じ分離を使い続けるのは後始末の照合のためで、本番の契約（失敗時はプロセスを破棄）とは別。
-//!
-//! # 実機前提テストとしての分離
-//! root もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では
-//! 保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。CI では
-//! `platform-ci` ジョブ（ubuntu-latest）が AppArmor の制限を緩和した後に rootless 経路で実行し、
-//! 成功行 `tmpfs_mount: mounts, flags and rollback verified (root=false)` を照合する。実行時は分離の
-//! 拒否を含めあらゆる失敗を失敗として扱う。rootful 経路（root）の実行は root 権限コマンドのため
-//! 明示指示のもとで行い、結果を PR に記録する。
+//! 新マウント API（`fsopen`・`fsconfig`・`fsmount`・`move_mount`。Linux 5.2 以降）で載せたマウントを、実際の mountinfo
+//! で照合する（SUP-12・TASK-169）。`harness = false` の単一スレッド `main` で動かす理由・流れは `pivot_root_isolation.rs`
+//! と同じ（`Cargo.toml` の `[[test]]`）。非 Linux では `exec` モジュール自体がビルド対象外。
+//! - 流れ: 親が `proc/`・`dev/`・`outside/` と symlink `link -> outside` を持つ rootfs を作り、分離（root は rootful、非 root は
+//!   rootless）→ 自身を `--child <rootfs>` で起動（新しい PID namespace の PID 1）→ タイムアウト付きで終了コード 0
+//!   を待つ（REPAIR-5）→ 成功行を出力する。子は `establish` → `prepare_rootfs` の後、同じ分離の中で後始末・
+//!   検査後の差し替え・順序の証跡・成功経路を順に照合する（`child` の doc）
+//! - rootless でも tmpfs は user namespace 内で作れるため両経路とも成功を要求する（`create_default_devices` には
+//!   依存しない）。本試験の rootfs の `dev` は素のディレクトリで、`create_default_devices` の tmpfs の上には
+//!   載らない。`/dev` の tmpfs の上に載る組み合わせは本番の起動順（`create_default_devices` → `mount_tmpfs`）
+//!   でのみ成り立ち、`mount_tmpfs` は `/dev` 配下の宛先に順序の証跡（`DeviceReport`）を要求する。
+//!   そのため成功経路は、順序の検査だけを省く `exec-test-support` の入口 `mount_tmpfs_over_bare_dev_for_test` で
+//!   載せる（他の検証・後始末は `mount_tmpfs` と同一）。失敗後に同じ分離を使い続けるのは後始末の照合の
+//!   ためで、本番の契約（失敗時はプロセスを破棄）とは別
+//! - 前提: root もしくは非特権 user namespace を許可するホスト。GitHub ホステッド runner で保証できないため `-- --ignored`
+//!   指定時のみ実行する（ci.md「実機前提テスト」）。CI では `platform-ci`（ubuntu-latest）が AppArmor
+//!   の制限を緩和した後に rootless 経路で実行し、成功行 `tmpfs_mount: mounts, flags and rollback verified (root=false)`
+//!   を照合する。分離の拒否を含むあらゆる失敗を失敗として扱う。rootful 経路（root）の実行は root
+//!   権限コマンドのため明示指示のもとで行い、結果を PR に記録する
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -130,7 +104,7 @@ mod linux {
 
     fn make_rootfs() -> Rootfs {
         // 共有 /tmp 上の推測可能なパスを削除・再利用すると、競合で置かれた symlink を root が辿りうる。
-        // 一意名で排他作成し、既存パスは削除も採用もせず、配下も 1 階層ずつ作る（#2324・SEC-2・CORE-5）。
+        // 一意名で排他作成し、既存パスは削除も採用もせず、配下も 1 階層ずつ作る（SEC-2・CORE-5）。
         let base = temp_rootfs::exclusive_temp_dir("fandhe-tmpfs", 0o755);
         temp_rootfs::create_dir_chain(&base, &["proc"]);
         temp_rootfs::create_dir_chain(&base, &["dev"]);
@@ -254,7 +228,7 @@ mod linux {
         );
     }
 
-    /// 検査後の差し替え（SUP-12・TASK-169 追補・#1472）: 移動検査の後・付け替えの直前にマウント先を改名し
+    /// 検査後の差し替え（SUP-12・TASK-169 追補）: 移動検査の後・付け替えの直前にマウント先を改名し
     /// 同名の新しいディレクトリを作っても、tmpfs は固定した実体（改名後の `swapped`）にしか載らず、名前の
     /// 位置（新しい `swap`）には載らない。事後検証が `failed_precondition` で拒否し、自分のマウントを fd で
     /// 外すため、どちらにもマウントは残らない。
@@ -296,6 +270,25 @@ mod linux {
         }
     }
 
+    /// 子（分離後の PID 1）: 次を順に照合する。
+    /// 1. 失敗時の後始末: `/rb/one`（自動作成）→ `/link/x`（symlink で拒否）の 2 件を適用し、`path_symlink_or_not_directory`
+    ///    で失敗すること、1 件目の tmpfs が呼び出しスレッドの mountinfo から消えていること、自動作成した `rb` が
+    ///    rootfs に残らないこと、symlink の先に何も作られないこと
+    /// 2. 検査後の差し替え: `exec-test-support` の入口 `mount_tmpfs_with_attach_hook` で、移動検査の後・付け替えの直前に
+    ///    `/swap` を改名して同名の新ディレクトリを作る。`failed_precondition` で失敗し、`swap`・`swapped`
+    ///    のどちらにもマウントが残らず（自分のマウントを fd で外す）、両方が空のまま残ること
+    /// 3. 順序の証跡: `/dev` 配下の宛先（既定の `/dev/shm`）を含む集合を `create_default_devices` の結果なしで `mount_tmpfs`
+    ///    に渡すと、`failed_precondition` で拒否され `dev/shm` も作られないこと
+    /// 4. 成功経路: `/dev/shm`（未指定の既定 64 MiB。`ensure_default_dev_shm`）・`/scratch`（128 KiB）・`/roexec`（`ro,exec`・64 KiB）・
+    ///    `/nosize`（サイズ未指定）を適用 → `pivot_root` の後、rootfs の自己 bind の `/` に `nodev`
+    ///    が付いていること（`PivotReport::rootfs_nodev` と mountinfo。rootful・rootless とも常に付与）、`/proc/self/mountinfo` で 4
+    ///    件が fstype `tmpfs`・`nosuid,nodev` で存在し、`noexec` / `ro` が指定どおりであること、サイズ指定の 3
+    ///    件が指定サイズであること、サイズ未指定の件に `size=` が出ないこと（カーネル既定のまま）、
+    ///    マウント先の `stat` のモードが 1777 であること
+    ///
+    /// カーネルは既定値と同じ `mode=1777`・既定サイズの `size=` を mountinfo に表示しないため（`shmem_show_options`）、
+    /// モードは `stat` で確かめる。サイズはページ単位へ切り上げて表示されるため、4K / 16K / 64K
+    /// ページのいずれでも表示が変わらない 64 KiB の倍数を使う。
     fn child(rootfs: &Path, _rootful: bool) {
         assert_eq!(
             std::process::id(),
@@ -318,12 +311,12 @@ mod linux {
         set.push(roexec).expect("push roexec");
         set.push(TmpfsMountSpec::new("/nosize", None).expect("nosize spec"))
             .expect("push nosize");
-        // `/dev/shm` は指定せず、既定 64 MiB が集合の先頭へ足されることを使う（#1654）。
+        // `/dev/shm` は指定せず、既定 64 MiB が集合の先頭へ足されることを使う。
         assert_eq!(
             set.ensure_default_dev_shm().expect("default shm"),
             DevShmOrigin::Default
         );
-        // 順序の証跡（SUP-12・CORE-1・#1669 事後監査 P2）: `/dev` 配下の宛先を含む集合は、同じ rootfs に対する
+        // 順序の証跡（SUP-12・CORE-1）: `/dev` 配下の宛先を含む集合は、同じ rootfs に対する
         // `create_default_devices` の結果なしでは何も作らずに拒否される（`dev/shm` も作られない）。
         let err = mount_tmpfs(&isolation, &prepared, None, &set).expect_err("order evidence");
         assert_eq!(err.stage, IsolationStage::MountTmpfs);
@@ -339,7 +332,7 @@ mod linux {
             !rootfs.join("dev/shm").exists(),
             "no dev/shm before the order check"
         );
-        // 本試験の `dev` は素のディレクトリ（`create_default_devices` に依存しない構成。#1660）のため、
+        // 本試験の `dev` は素のディレクトリ（`create_default_devices` に依存しない構成）のため、
         // 順序の検査だけを省く試験専用の入口でフラグ・サイズ・モードを照合する。
         let report =
             mount_tmpfs_over_bare_dev_for_test(&isolation, &prepared, &set).expect("mount tmpfs");
@@ -361,9 +354,9 @@ mod linux {
         let report = pivot_root(&isolation, prepared).expect("pivot_root");
 
         let info = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
-        // `prepare_rootfs` は rootful・rootless とも rootfs の自己 bind に `nodev` を付ける（#1676。オーナー判断
-        // 2026-10-10）。CI の platform-ci は本試験を rootless で走らせるため、rootless で `mount_setattr(2)` が
-        // 通り `nodev` が `/` に付くことの照合を兼ねる。
+        // `prepare_rootfs` は rootful・rootless とも rootfs の自己 bind に `nodev` を付ける。
+        // CI の platform-ci は本試験を rootless で走らせるため、
+        // rootless で `mount_setattr(2)` が通り `nodev` が `/` に付くことの照合を兼ねる。
         assert!(report.rootfs_nodev, "rootfs self-bind must be nodev");
         let (_, root_opts, _, _) = info
             .lines()

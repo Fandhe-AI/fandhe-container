@@ -1,80 +1,22 @@
-//! plugin プロセス側で `ContainerRuntime`・`StateStore`・`NetworkPlugin` の実装を選んで組み立てる口
-//! （TASK-114.2・#458・PLUG-1・CRI-2・CRI-7）。
+//! plugin プロセス側で `ContainerRuntime`・`StateStore`・`NetworkPlugin` の実装を選んで組み立てる口（TASK-114.2・PLUG-1・CRI-2・CRI-7）。
 //!
-//! 呼び出し元: 将来は `main.rs` の `Run`（サーバーの起動。TASK-114.3 以降の #459・#849・#850）が
-//! [`CriPluginBackends::production`] で組み立て、[`CriPluginBackends::runtime_service`] で
-//! `fandhe-container-cri` の `CriRuntimeService` を得る。`main.rs` の `Serve`（`--socket`）が `server::serve` で UDS＋gRPC にサーブする（#849）。
-//!
-//! 依存の向きは plugin-cri → cri・core の一方向で、core・cri から plugin-cri への辺は無い（CRI-7）。
-//! この向きは `crates/cri/tests/dependency_direction.rs` が `cargo metadata` で機械照合する（#2435）。
-//! [`CriPluginBackends`] は trait object だけを持ち、具象型を型として露出しない。
+//! 呼び出し元: `main.rs` の `Serve`（`--socket`。TASK-114.3）が [`CriPluginBackends::production`] で組み立て、[`CriPluginBackends::runtime_service`]
+//! で `CriRuntimeService` を得て `server::serve` で UDS＋gRPC にサーブする（既定 socket パスの解決と lifecycle からの起動は #459）。
+//! 依存の向きは plugin-cri → cri・core の一方向で、逆向きの辺は無い（CRI-7。
+//! `crates/cri/tests/dependency_direction.rs` が機械照合する）。[`CriPluginBackends`] は trait object だけを持ち、
+//! 具象型を型として露出しない。
 //!
 //! # 実装の置き場（CRI-7・PLUG-1）
-//!
-//! - `ContainerRuntime`: 実装は plugin 側（[`CoreLifecycleRuntime`]）。core のライブラリ関数
-//!   （`oci_runtime::create` / `delete` と状態ストアの読み取り）へ委ねる
-//! - `StateStore`: 既定実装 `FileStateStore` は core にある。本モジュールは二つ目の実装を作らず、
-//!   選んで開き注入するだけ（別実装への差し替えは [`CriPluginBackends::new`] の注入口）
-//! - `NetworkPlugin`: Linux では [`crate::netsetup::NetsetupNetwork`]（netsetup の操作単位へ対応づけ、`fandhe-container-net` の
-//!   TASK-139 統合 API を呼ぶ。TASK-114.4・#460・MS-4）。macOS ホストは `production()` 自体が既定の状態ルートを持たない恒久拒否の `FailedPrecondition`（#2431 案 A・#4665）、Windows は `Unimplemented` で、
-//!   注入口では [`UnimplementedNetwork`] を差せる
-//! - `VolumeProvider`: 実装は core 側に置く（データパスに接するため。ここには置かない）
+//! - `ContainerRuntime`: 実装は plugin 側（[`CoreLifecycleRuntime`]）。core のライブラリ関数へ委ねる
+//! - `StateStore`: 既定実装 `FileStateStore` は core にある。選んで開き注入するだけ（差し替えは [`CriPluginBackends::new`] の注入口）
+//! - `NetworkPlugin`: Linux では [`crate::netsetup::NetsetupNetwork`]（TASK-139 の統合 API。TASK-114.4・MS-4）。macOS は
+//!   `production()` 自体が恒久拒否の `FailedPrecondition`、Windows は `Unimplemented`。注入口では [`UnimplementedNetwork`] を差せる
+//! - `VolumeProvider`: 実装は core 側に置く（データパスに接するため）
 //!
 //! # 未実装・簡易実装（REPAIR-3）
-//!
-//! - `wait_exit` は Linux で supervisor の終了通知（制御チャネルの ExitWatchRequest）を使ったイベント駆動に上書きしている
-//!   （`crate::supervised` の `wait_exit`。通知が使えなければ core の既定と同じ照会へ退避し、期限・取り消しの戻り値も既定と
-//!   同じ。CRI-1・SUP-1・REPAIR-5。shim v2 の Wait が呼ぶ。#3666・#3683）。非 Linux は core の既定（状態ストアの照会）のまま
-//! - `start`・`kill`・`stop` は Linux で supervisor 経由の本番経路へ結線済み（`crate::supervised`。#2434）。契約・期限・
-//!   子プロセスの回収・前提（supervisor を plugin の実体と同じディレクトリに置く・`XDG_RUNTIME_DIR` が環境にある・rootful は
-//!   `UNIMPLEMENTED`）は同 module の doc に従う。実機での通し（委譲 scope 内）は未実施（#850・#2062）。非 Linux では
-//!   従来どおり `Unimplemented`（`MSG_LAUNCH_UNAVAILABLE`）
-//! - `delete` の cgroup 削除は本番の `DetectedCgroupRemover`（`fandhe_container_supervisor::cgroup_remover`。CLI と共有）で、
-//!   plugin プロセス自身の cgroup から委譲スコープを遅延検出する。plugin を委譲されたスコープの外（ログインセッション等）で
-//!   動かすと検出に失敗し、cgroup の配置を記録したコンテナの `delete` は記録を残したまま失敗する（fail-closed。CLI と同じ
-//!   方針で、検出の失敗を記録の経路へ回すかはオーナー判断待ち。#2133・#2060）。非 Linux は常に `Unimplemented`。
-//!   core の `delete` が成功した後に限り、supervisor の構造化ログ（`<root>/@supervisor-logs/<id>.log*`）も CLI と同じ
-//!   `remove_guarded_bounded_waiting` で消す（flock 保持中は `FailedPrecondition` として試し直す。待ちはコンテナログと共有する 10 秒で、guard は試行ごとにロック保持中に評価。#2964。失敗は戻り値に影響させず `Kept { code }` と記録器の `supervisor_log_remove` の失敗として計上する）。
-//!   続けてコンテナログ（`<root>/@container-logs/<id>.log*`・ロック。#2593・SUP-7・CRI-2・CLI-1）も CLI の `delete` と同じ
-//!   `remove_container_logs_guarded_bounded_waiting` で消す（同じ ID の sink が生きていれば `FailedPrecondition` で何も消さず、
-//!   最大 10 秒まで 50ms 間隔で試し直して sink の閉鎖を待つ。1 回の試行の期限は 5 秒。設計は
-//!   `docs/design/container-log-removal-wait.md`・#2634。削除関数そのものは stderr へ書かない）。残した結果は `DeleteResponse` の
-//!   `supervisor_log`・`container_log` に載せ（`Kept { code }`。rootfs の欄は core が埋める。#2633）、`Kept` が 1 件でもあれば
-//!   1 件につき 1 行の構造化ログ（`event: container_delete_cleanup`。パス・errno は含めない）を `LineSink`（有界キュー。待たない）経由で出す。
-//!   消せなくても `delete` は `Ok` のままにする: CRI 層は `Err` で記録を残して再試行するが、再試行は
-//!   core の `NOT_FOUND` で止まりログ削除まで届かないため、CLI と同じく成功として扱い、失敗は記録器の `container_log_remove`
-//!   の失敗として計上する（構造化エラーは [`CoreLifecycleRuntime::remove_container_log`] の `TraitError`）。最悪の上乗せは
-//!   supervisor ログと合わせて 20 秒（共有の待ち 10 + 各最後の試行 5 + 5）。失敗は `container_log_remove.<code>`（`failed_precondition`・`timeout`・`invalid_argument`・
-//!   `internal`・`other`）の操作名でも計上する（REPAIR-4）。待ち切れなかった失敗（`FailedPrecondition`）は警告行に `reason: sink_open_after_wait` を足して他の失敗と区別する（#2760。terminate を設定する経路が無く、待ちを伸ばさない判断は `docs/design/container-log-removal-wait.md`）。待ちを超えて残ったログは、plugin の起動時の走査（[`sweep_leftover_container_logs`]）と同じ ID の `create` の前の回収（`reclaim_before_create`）で消える（生きている sink・状態がある ID・帰属できない名前は残り、手動で消す。docs/setup/container-log-recovery.md）。
-//!   core の `delete` の成功後には起動オプション文書（`<root>/@container-options/<id>`）の残骸も、記録の無い ID に限りロックの下で期限つきに消す（失敗は `container_options_remove` の Failure と `target: container_options` の警告行。`create` の前にも同じ掃除をする。SUP-12・#2760）
-//! - OCI-7 のイメージ参照（#2791）: 本番は `with_image_store_root(<state_root>/.cri/images)` で在庫 root を持ち、`CreateRequest` の
-//!   annotations の予約キー `CRI_IMAGE_ID_ANNOTATION`（`CreateContainer` が bundle の image ID を載せる）があるとき、`create` が create ゲートの
-//!   共有の下で config digest から manifest を解決して参照を登録・確定し（`create_with_image`）、image root を状態記録に残す。`delete` は
-//!   記録した root の参照を外す（`delete_releasing_image_ref`。失敗は `image_ref` の `Kept` と警告行）。`RemoveImage` は `PersistentImageStore`
-//!   が使用中を `FAILED_PRECONDITION` で拒否する。アダプタは `crate::image_refs`（CLI と同式の暫定の 2 つ目。置き場所は #2315 の判断待ち）。
-//!   未実装（REPAIR-3）: register 後 bind 前のクラッシュで残る未確定の参照と、`Kept` で残った確定済みの参照の後追いの回収（CLI の
-//!   `ref_reconcile` 相当）は CRI 側に無く、残ると `RemoveImage` が拒否され続けうる（守る側に倒れる）。非 unix は在庫 root を使わず従来のまま
-//! - bundle 供給: 本番は `CriPluginBackends::production_bundle_provider`（unix のみ）（pull 済みイメージの再展開と
-//!   ContainerConfig → config.json 変換。#2433）。`ImageService` は同じ UDS でサーブし（`CriPluginBackends::image_service`。#2592）、
-//!   `PullImage` が登録したタグ・digest・image ID を同じ在庫から解決する（未知の参照は `NOT_FOUND`）。
-//!   在庫は `production()`（unix）では永続の `PersistentImageStore`（`<state_root>/.cri/images` の oci の ImageStore の
-//!   root 直下へ記録を保存し、起動時に読み戻す。再起動後も同じ ID・タグ・digest・サイズを返す。#4176・
-//!   `crate::image_inventory`）。注入（`new`・`with_recorder`）と非 unix は cri の `InMemoryImageStore`（プロセス内だけ）。
-//!   `RemoveImage` は #4177 で在庫の記録を外す実装済み（blob・rootfs は残し #471 系で回収）、oci の在庫との突き合わせは #4264、PullImage の取り消しの窓は #4178（REPAIR-3）。
-//!   展開の所有者写像は既定の `Keep` + `Strip` のまま
-//!   （#2241・#2315・#482 が前提）。展開・pull・起動時の回収の計装（`OciOpRecorder`）は `CoreOciRecorder` で
-//!   oci 専用の `OpRecorder`（[`CriPluginBackends::oci_op_recorder`]）へ `oci.*` の名前で記録する（REPAIR-4・#2900）。
-//!   共有記録器は操作名の種類に上限（`MAX_TRACKED_OPS`）があり、pull が枠を取ると `create`・`delete` の記録を捨てさせるため分ける。
-//!   エラー code は名前に混ぜず落とす（種類数が掛け算で増えるため）。同じ専用記録器へ、`PullImage` の失敗に付いたレジストリの HTTP 状態の区分を
-//!   `cri.pull_image.registry_http.<区分>`（固定の 8 種）の失敗として足す（`CoreCriRecorder`。#2966・docs/design/pull-inventory-wiring.md）。
-//!   起動時の残り pull の回収 GC（`ImageStore::recover_stale_pulls`）は `CriPluginBackends::recover_stale_image_pulls` で配線済み（#2819）。
-//!   [`UnimplementedBundleProvider`] は試験と非 unix 用に残す
-//! - `create` の `mounts[].destination` の拒否（宛先の遡り・rootfs 全体・相対 `..`）の監査記録（SEC-4・OCI-4・CRI-7・#2594）は、
-//!   記録先を注入したときだけ行う（[`CriPluginBackends::production_with_audit_sink`]。Linux の本番はこちら）。プロセスが常に複数
-//!   スレッド（`spawn_blocking` 等）のため `FileAuditSink` を直接渡せず、`main.rs` が単一スレッドの間に作った
-//!   `ControlAuditRelay` を渡す。`production()` と非 Linux（永続化経路が未実装。#2430 の判断待ち）では記録しない。
-//!   `start` の再検証は supervisor（`fandhe_container_supervisor::start_client` が起動する bin）側で記録する
-//! - 状態ルートは既定（`StateRoot::resolve(None)`）に固定し、外部入力から受けない
+//! 詳細は [`CoreLifecycleRuntime`]（`wait_exit`・`start`・`kill`・`stop`・`delete` の後始末・OCI-7 のイメージ参照）と
+//! [`CriPluginBackends`]（bundle 供給・在庫・状態ルート）の doc。`create` の `mounts[].destination` 拒否の監査記録（SEC-4・OCI-4）
+//! は記録先を注入したときだけ行う（`production_with_audit_sink` の doc。`production()` と非 Linux は記録しない）。
 
 use std::fmt;
 use std::path::PathBuf;
@@ -150,6 +92,14 @@ type ExtractResolver =
     Arc<dyn Fn() -> Result<crate::extract_identity::ExtractIdentity, CriError> + Send + Sync>;
 
 /// plugin プロセスが core のトレイト境界へ差す実装の組（trait object だけを持つ。CRI-7）。
+///
+/// # bundle 供給と在庫（REPAIR-3）
+/// 本番は `production_bundle_provider`（unix のみ）。`ImageService` は同じ UDS・同じ在庫でサーブし（`image_service`）、在庫は
+/// `production()`（unix）では永続の `PersistentImageStore`、注入と非 unix は `InMemoryImageStore`（プロセス内だけ）。
+/// 展開の所有者・特殊ビットは `extract_options_for` が start と同じ権限モデルの解決から選ぶ。未実装: `RemoveImage` の blob・rootfs
+/// の回収は #471 系、oci の在庫との突き合わせは #4264、PullImage の取り消しの窓は #4178。pull・展開・回収の計装は oci 専用の
+/// `OpRecorder`（[`CriPluginBackends::oci_op_recorder`]）へ記録する（REPAIR-4）。[`UnimplementedBundleProvider`] は試験と非 unix 用に残す。
+/// 状態ルートは既定（`StateRoot::resolve(None)`）に固定し、外部入力から受けない。
 #[derive(Clone)]
 pub struct CriPluginBackends {
     runtime: Arc<dyn ContainerRuntime>,
@@ -161,9 +111,9 @@ pub struct CriPluginBackends {
     recorder: Arc<OpRecorder>,
     /// 本番（`production()`）だけが持つライフサイクル記録器（core の `oci_runtime`・コンテナログ・net の bridge / netsetup の
     /// 操作名。最悪 53 種）。CRI 記録器と枠を分け、合算が `MAX_TRACKED_OPS` を超えて記録が捨てられるのを防ぐ
-    /// （REPAIR-4・#4380。pull 用は #2900 で分離済み）。注入で組んだときは `None`。
+    /// （REPAIR-4。pull 用は別の記録器 `oci_recorder`）。注入で組んだときは `None`。
     lifecycle_recorder: Option<Arc<OpRecorder>>,
-    /// oci の pull・展開・回収の操作統計（`oci.*`）と `cri.pull_image.registry_http.*`（#2966）専用の記録器。共有記録器とは枠を分ける（`MAX_TRACKED_OPS`。REPAIR-4・#2900）。
+    /// oci の pull・展開・回収の操作統計（`oci.*`）と `cri.pull_image.registry_http.*` 専用の記録器。共有記録器とは枠を分ける（`MAX_TRACKED_OPS`。REPAIR-4）。
     oci_recorder: Arc<OpRecorder>,
     /// pull と create の展開設定（`ExtractOptions`）を選ぶ権限モデルの解決器（本番は start と同じ解決。試験で差し替える。
     /// SEC-5・OCI-1・#2792）。
@@ -180,7 +130,7 @@ pub struct CriPluginBackends {
     _instance_lock: Option<Arc<crate::instance_lock::InstanceLock>>,
     /// `ImageService`（`PullImage` の登録先）と本番の `BundleProvider`（`CreateContainer` のタグ解決）が共有する在庫。
     /// `production()`（unix）は永続の `PersistentImageStore`、注入（`new`・`with_recorder`）と非 unix は
-    /// プロセス内だけの `InMemoryImageStore`（#4176。モジュール doc）。
+    /// プロセス内だけの `InMemoryImageStore`（#4176。`CriPluginBackends` の doc）。
     images: Arc<dyn ImageStore>,
     /// pod の namespace の保持役 provider（H6・#2877・CRI-2）。`production()` の Linux・非 root の構成だけが差し、注入で組んだ
     /// ときは `None`（[`Self::with_pod_holder_provider`] で差せる）。`runtime_service` が `with_pod_holder` へ渡す。
@@ -236,11 +186,11 @@ impl CriPluginBackends {
         }
     }
 
-    /// pod の namespace の保持役 provider を差す（試験と別実装への差し替え。H6・#2877・PLUG-1）。
+    /// pod の namespace の保持役 provider を差す（試験と別実装への差し替え。H6・PLUG-1）。
     /// 本番の provider は `production()` が Linux・非 root の構成で自動的に差す。
     ///
     /// Linux では具象の保持役の記憶を消す（`Self::pod_namespace_source` が `None` に戻り、PortForward の POD は
-    /// `UNIMPLEMENTED` のまま。古い表を dialer が引く乖離を作らない。#4486）。
+    /// `UNIMPLEMENTED` のまま。古い表を dialer が引く乖離を作らない）。
     pub fn with_pod_holder_provider(
         mut self,
         provider: Arc<dyn PodNamespaceHolderProvider>,
@@ -287,6 +237,7 @@ impl CriPluginBackends {
     /// Linux の本番（`main.rs`）はこちらを呼び、`sink` に単一スレッドの間に作った `ControlAuditRelay` を渡す。
     /// `production()` の `create` はこの拒否を記録しない。記録に失敗しても拒否の `code`・`message` は変えず、失敗は固定語彙の
     /// 1 行を stderr へ出す（relay の待ちは有界。`PLUGIN_RUNTIME_TIMEOUT` の内側）。
+    /// `production()` と非 Linux（#2430 の判断待ち）では記録しない。`start` の再検証は supervisor 側で記録する。
     pub fn production_with_audit_sink(sink: Arc<dyn AuditSink>) -> Result<Self, TraitError> {
         Self::production_inner(Some(sink))
     }
@@ -347,7 +298,7 @@ impl CriPluginBackends {
         }
         backends.state_root = Some(state_root);
         backends._instance_lock = Some(instance_lock);
-        // 保持役は Linux・非 root の本番構成だけで差す（rootful は従来どおり差さず、start は #2241 の決定で `PERMISSION_DENIED`。#2442）。
+        // 保持役は Linux・非 root の本番構成だけで差す（rootful は差さず、start は #2241 の決定で `PERMISSION_DENIED`）。
         // 試験ビルドでは環境変数で止められる（既定の集合の試験が AppArmor の緩和・supervisor の bin なしで動くように）。
         #[cfg(target_os = "linux")]
         if pod_holder_injection_enabled() {
@@ -493,7 +444,7 @@ impl CriPluginBackends {
         ))
     }
 
-    /// 本番の `ImageService`（`PullImage`・`ImageStatus`・`ListImages`・`RemoveImage`・`ImageFsInfo`）を作る（CRI-3・CRI-4・PLUG-1。#2592）。
+    /// 本番の `ImageService`（`PullImage`・`ImageStatus`・`ListImages`・`RemoveImage`・`ImageFsInfo`）を作る（CRI-3・CRI-4・PLUG-1）。
     ///
     /// `production_bundle_provider` と同じ在庫（[`Self::images`]）と、同じ `PullConfig`（キャッシュは
     /// `<state_root>/.cri/images`）を共有するため、`PullImage` で登録したタグを `CreateContainer` が解決でき、
@@ -560,7 +511,7 @@ impl CriPluginBackends {
 
     /// `NetworkPlugin` の実装。写像は [`crate::pod_network`]（`NetsetupPodNetwork` が cri の `PodNetworkProvider` を実装）。
     /// 本番の RPC からはまだ呼ばれない: 本番は rootless で `NetsetupPodNetwork` は rootful 前提のため `with_pod_network` を差さない
-    /// （保持役のある構成は `UNIMPLEMENTED` で拒否される。rootless の provider は H10〔#2879〕で未実装。#2675・REPAIR-3）。
+    /// （保持役のある構成は `UNIMPLEMENTED` で拒否される。rootless の provider は未実装で H10〔#2879〕が追跡する。REPAIR-3）。
     pub fn network(&self) -> &Arc<dyn NetworkPlugin> {
         &self.network
     }
@@ -589,8 +540,8 @@ impl CriPluginBackends {
     }
 
     /// oci の pull・展開・起動時の回収の操作統計（`oci.*`）と、`PullImage` の失敗のレジストリ HTTP 状態の区分
-    /// （`cri.pull_image.registry_http.*`。#2966）の記録器。共有記録器とは枠を分ける
-    /// （操作名の種類の上限 `MAX_TRACKED_OPS` を pull が使い切って `create`・`delete` の記録を捨てさせないため。REPAIR-4・#2900）。
+    /// （`cri.pull_image.registry_http.*`）の記録器。共有記録器とは枠を分ける
+    /// （操作名の種類の上限 `MAX_TRACKED_OPS` を pull が使い切って `create`・`delete` の記録を捨てさせないため。REPAIR-4）。
     pub fn oci_op_recorder(&self) -> &Arc<OpRecorder> {
         &self.oci_recorder
     }
@@ -627,12 +578,12 @@ impl CriPluginBackends {
         self.runtime_service(bundles).with_record_store(records)
     }
 
-    /// 実行層を接続した `CriRuntimeService` を作る。サーブは `server::serve` が担う（#849）。
+    /// 実行層を接続した `CriRuntimeService` を作る。サーブは `server::serve` が担う。
     ///
     /// CRI 側の計測は共有記録器（[`Self::op_recorder`]）へ `cri.*` の操作名で記録する。
     ///
     /// 実行層の呼び出しの待ち上限は [`PLUGIN_RUNTIME_TIMEOUT`] にする（CRI の既定 10 秒では supervisor の起動の受信期限
-    /// 〔約 58.9 秒〕より先に結果不明へ倒れるため。#2434・REPAIR-5）。
+    /// 〔約 58.9 秒〕より先に結果不明へ倒れるため。REPAIR-5）。
     pub fn runtime_service(&self, bundles: Arc<dyn BundleProvider>) -> CriRuntimeService {
         let service = CriRuntimeService::with_recorder(Arc::new(CoreCriRecorder::new(
             Arc::clone(&self.recorder),
@@ -658,40 +609,41 @@ fn pod_holder_injection_enabled() -> bool {
     crate::pod_holder::inject_for_current_process()
 }
 
-/// CRI サービスが実行層の呼び出しを待つ上限（REPAIR-5・#2434）。
+/// CRI サービスが実行層の呼び出しを待つ上限（REPAIR-5）。
 ///
 /// supervisor の起動結果の受信期限（`start_contract::cli_receive_deadline`）に 2 秒の余裕を足した値。CRI の既定
 /// （10 秒）のままだと、起動が成功しても結果不明（exited）に倒れる。`stop` の待ちは CRI 側がこれに SIGTERM の猶予を足す。
 ///
-/// `create` の最悪（#2760）: コンテナログ回収 5 秒 + supervisor ログ回収 5 秒（#4342）+ 起動オプション文書の掃除 10 秒 + 状態ロック 5 秒 + 監査記録 2 回（22.9 秒）= 47.9 秒。
+/// `create` の最悪: コンテナログ回収 5 秒 + supervisor ログ回収 5 秒 + 起動オプション文書の掃除 10 秒 + 状態ロック 5 秒 +
+/// 監査記録 2 回（22.9 秒）= 47.9 秒。
 /// running への force `delete` の最悪: 全体を [`PLUGIN_FORCE_DELETE_DEADLINE`]（47 秒）で打ち切る。後始末の前は、状態の読み取り 5 秒、
-/// stop 22 秒（`FORCE_DELETE_STOP_BUDGET`。状態ロックの待ちを含めて各段を admission で頭打ちにする。#3143）、
-/// core の delete 20 秒（状態ロック 3 回と exec 掃除 5 秒）の計 47 秒で、後始末（ログ 2 件〔共有の待ち 10 秒と各最後の試行 5 秒ずつ。#2964〕と
-/// 起動オプション文書 10 秒）は 47 秒までの残りに収める（#3027）。bundle の解放は件数で有界（`runtime_remove_one`）。
+/// stop 22 秒（`FORCE_DELETE_STOP_BUDGET`。状態ロックの待ちを含めて各段を admission で頭打ちにする）、
+/// core の delete 20 秒（状態ロック 3 回と exec 掃除 5 秒）の計 47 秒で、後始末（ログ 2 件〔共有の待ち 10 秒と各最後の試行 5 秒ずつ〕と
+/// 起動オプション文書 10 秒）は 47 秒までの残りに収める。bundle の解放は件数で有界（`runtime_remove_one`）。
 /// どちらもこの値に収まる（`tests/lifecycle_supervisor.rs` の `repair5_*_worst_case_fits_runtime_timeout` で照合する）。
-/// bundle の用意（`BundleProvider::prepare`）と core の create のファイル I/O は 2 段で上限づける（#2821）。RPC の応答は
+/// bundle の用意（`BundleProvider::prepare`）と core の create のファイル I/O は 2 段で上限づける。RPC の応答は
 /// この値で打ち切られ（DEADLINE_EXCEEDED）、実行層への dispatch より前の worker は取り消しの旗で打ち切られる（展開は
-/// エントリ単位。#2899）。dispatch 後の worker は打ち切れず、core の create 47.9 秒 + 失敗時の削除確認（この値）で有限になる
+/// エントリ単位）。dispatch 後の worker は打ち切れず、core の create 47.9 秒 + 失敗時の削除確認（この値）で有限になる
 /// （内訳は `docs/design/container-log-removal-wait.md`、照合は `repair5_create_worker_residual_is_bounded`）。
 pub const PLUGIN_RUNTIME_TIMEOUT: Duration = Duration::from_millis(60_900);
 
-/// `CoreLifecycleRuntime::delete`（force を含む）が自分で守る全体の期限（REPAIR-5・CRI-2・#3027）。
+/// `CoreLifecycleRuntime::delete`（force を含む）が自分で守る全体の期限（REPAIR-5・CRI-2）。
 ///
-/// 従来の文書が最悪として書いていた stop 17 秒 + ログ 2 件 20 秒 + 起動オプション文書 10 秒 = 47 秒をそのまま上限にする
+/// stop 17 秒 + ログ 2 件 20 秒 + 起動オプション文書 10 秒 = 47 秒を上限にする
 /// （17 秒は signaler の期限だけを数えた名目で、状態ロックの待ちを含めた stop の厳密な最悪は 42 秒。force delete の stop には
-/// 予算 `FORCE_DELETE_STOP_BUDGET`〔22 秒〕を持たせ、前置きの読み取り 5 秒・core の delete 20 秒と合わせて 47 秒に収める。#3143）。
+/// 予算 `FORCE_DELETE_STOP_BUDGET`〔22 秒〕を持たせ、前置きの読み取り 5 秒・core の delete 20 秒と合わせて 47 秒に収める）。
 /// 後始末（ログ・起動オプション文書）の各段は、いまの上限とこの期限までの残りの小さい方で試し、残りが 0 の段は試さず
 /// `Timeout` として残す（消さずに残す側。`Kept` と警告行で知らせる）。core の delete を含む stop までの 42 秒は
 /// 打ち切れないが、この値より先に終わる（stop は予算つき、core の delete の 20 秒は上限）。
-/// `PLUGIN_RUNTIME_TIMEOUT` との余裕（13.9 秒）は I/O の時間だけに充てる（#3143）。
+/// `PLUGIN_RUNTIME_TIMEOUT` との余裕（13.9 秒）は I/O の時間だけに充てる。
 pub const PLUGIN_FORCE_DELETE_DEADLINE: Duration = Duration::from_secs(47);
 
-/// イメージ由来 rootfs の用意（blob の検証と展開）の期限（REPAIR-5・#2821）。
+/// イメージ由来 rootfs の用意（blob の検証と展開）の期限（REPAIR-5）。
 ///
 /// `CreateContainer` の worker が `prepare` に使える時間の上限で、blob 1 本ごと・展開のエントリごと・展開の前後で確かめる。
 /// RPC の応答は [`PLUGIN_RUNTIME_TIMEOUT`] で先に打ち切られ、そのとき worker には取り消しの旗が立つ（dispatch 前なら次の確認で
-/// 止まる。#2899）。この値は取り消しが届かない場合の上限として残る。
-/// 値は既定（600 秒）のまま。変更はオーナー判断（本 issue では変えない）。
+/// 止まる）。この値は取り消しが届かない場合の上限として残る。
+/// 値は既定（600 秒）のまま。変更はオーナー判断。
 pub const PLUGIN_ROOTFS_DEADLINE: Duration = fandhe_container_cri::bundle::DEFAULT_ROOTFS_DEADLINE;
 
 /// 本番の rootfs 展開設定（`ImageService` の pull と同じ値 + [`PLUGIN_ROOTFS_DEADLINE`] の明示）。
@@ -706,21 +658,21 @@ fn production_extract_config(
     Ok(cfg)
 }
 
-/// 起動時の残りログの走査の全体の期限（#2760・REPAIR-5。サーブの開始は待たせず、別スレッドで走る）。
+/// 起動時の残りログの走査の全体の期限（REPAIR-5。サーブの開始は待たせず、別スレッドで走る）。
 ///
-/// コンテナログの走査と supervisor ログの走査（#4342）が共有する 1 つの枠で、コンテナログが先に全期限で走り、
+/// コンテナログの走査と supervisor ログの走査が共有する 1 つの枠で、コンテナログが先に全期限で走り、
 /// supervisor ログは残りの時間を使う（置き去りにされうる blocking タスクの壁時計の上限を 30 秒のまま保つ。
 /// 既存のコンテナログの走査の期限を食わず、2 つが共有の作業枠を奪い合わないよう並行させない）。
 pub const STARTUP_LOG_SWEEP_BUDGET: Duration = Duration::from_secs(30);
 
-/// plugin の起動時に 1 回、状態の記録が無い ID の残りコンテナログを回収する（#2760・CRI-2・SUP-7・REPAIR-4）。
+/// plugin の起動時に 1 回、状態の記録が無い ID の残りコンテナログを回収する（CRI-2・SUP-7・REPAIR-4）。
 ///
 /// CRI は ID を使い回さないため、delete の待ちを超えて残ったログは同じ ID の `create` では回収されない。ここで
 /// `@container-logs` を走査し、状態ストアに記録が無く、sink も生きていない ID のログだけを消す
 /// （`fandhe_container_supervisor::logs::sweep_stale_container_logs`。生きている sink・記録のある ID・帰属できない名前は残す。
 /// 読み取りに失敗した ID も消さない）。状態ルートを持たないストアでは `None`。消せた ID ごとに記録器の
 /// `container_log_reclaim` へ Success を計上する。呼び出し元は `main.rs` の `serve`（ブロッキングスレッド）と、shim v2 の serve の
-/// 起動時（`shim::startup_sweep`。scoped 状態ルートを裏の thread で走査する。#4280）。
+/// 起動時（`shim::startup_sweep`。scoped 状態ルートを裏の thread で走査する）。
 /// 走査はこの時点で存在する残りだけを対象にし、稼働中に発生した残りは次の起動まで残る（設計: `docs/design/container-log-removal-wait.md`）。
 /// supervisor ログ側は [`sweep_leftover_supervisor_logs`]。
 pub fn sweep_leftover_container_logs(
@@ -738,7 +690,7 @@ pub fn sweep_leftover_container_logs(
 }
 
 /// plugin の起動時に 1 回、状態の記録が無い ID の残り supervisor ログ（`@supervisor-logs`）を回収する
-/// （#4342・#4296・CRI-2・SUP-7・REPAIR-4）。
+/// （CRI-2・SUP-7・REPAIR-4）。
 ///
 /// [`sweep_leftover_container_logs`] と同じ guard（記録が無く、sink の flock が外れている ID だけ）と契約で、走査本体は
 /// `supervisor_log::sweep_stale_supervisor_logs`。消せた ID ごとに記録器の `supervisor_log_reclaim` へ Success を計上する
@@ -809,21 +761,21 @@ pub fn sweep_leftover_logs_at_startup(
     (containers, supervisors)
 }
 
-/// ログ削除の結果（`Ok`／`Err`）を `container_delete_cleanup` の結果へ写す（#2894・#2964・ERR-1）。
+/// ログ削除の結果（`Ok`／`Err`）を `container_delete_cleanup` の結果へ写す（ERR-1）。
 ///
 /// `Err` はコードをそのまま `Kept` に載せる。supervisor ログ側の枠の満杯は `ResourceExhausted`、期限切れは `Timeout`、
 /// ロックが待ちの期限まで解放されなかったときは `FailedPrecondition`（`remove_guarded_bounded_waiting` が分類する）。
 fn cleanup_outcome_of(result: &Result<RemovedLogs, TraitError>) -> CleanupOutcome {
     match result {
-        // guard が偽（同じ ID が再作成済み）の 0 件成功は `Removed` と報告しない（#3143・SUP-7）。
+        // guard が偽（同じ ID が再作成済み）の 0 件成功は `Removed` と報告しない（SUP-7）。
         Ok(removed) if removed.guard_declined() => CleanupOutcome::Superseded,
         Ok(_) => CleanupOutcome::Removed,
         Err(e) => CleanupOutcome::Kept { code: e.code() },
     }
 }
 
-/// 起動時の走査の結果の構造化ログ 1 行（`event: container_log_sweep`。#2760・REPAIR-4）。件数だけで、パス・ID は含めない。
-/// `workers_busy` は枠の満杯で打ち切ったことを示し、期限切れの `timed_out` とは別（#2894）。
+/// 起動時の走査の結果の構造化ログ 1 行（`event: container_log_sweep`。REPAIR-4）。件数だけで、パス・ID は含めない。
+/// `workers_busy` は枠の満杯で打ち切ったことを示し、期限切れの `timed_out` とは別。
 pub fn sweep_summary_line(r: &fandhe_container_supervisor::logs::SweepReport) -> String {
     sweep_line("container_log_sweep", r)
 }
@@ -924,7 +876,7 @@ pub fn pull_recovery_summary_line(
     PullRecoveryCounts::from_recovery(r).summary_line()
 }
 
-/// 起動時の pull 回収 GC の結末（#2819。`main.rs` の `serve` が分岐する）。
+/// 起動時の pull 回収 GC の結末（`main.rs` の `serve` が分岐する）。
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -940,9 +892,9 @@ pub enum StartupPullRecovery {
 }
 
 /// `images_root` の在庫を開いて `recover_stale_pulls` を 1 回呼び、`image_pull_recovery` を記録器へ計上する
-/// （OCI-7・OCI-1・REPAIR-4。#2819）。生存判定は `@pull.lock` の OS ロックで、生きている pull は回収しない。
+/// （OCI-7・OCI-1・REPAIR-4）。生存判定は `@pull.lock` の OS ロックで、生きている pull は回収しない。
 /// root は呼び出し側が状態ルート配下の固定位置を渡す（外部入力から受けない）。
-/// `oci` は oci 側の計装（`oci.pull.gc_recover`・`oci.store.lock`）の記録先で、本番は oci 専用の記録器への橋渡しを渡す（#2900）。
+/// `oci` は oci 側の計装（`oci.pull.gc_recover`・`oci.store.lock`）の記録先で、本番は oci 専用の記録器への橋渡しを渡す。
 #[cfg(unix)]
 pub fn recover_stale_image_pulls_in(
     images_root: &std::path::Path,
@@ -1017,7 +969,7 @@ pub const PLUGIN_PULL_DEADLINE: Duration = Duration::from_secs(540);
 /// 本番の `PullConfig`（キャッシュは `<state_root>/.cri/images`。pull と create の展開設定の単一の出所）。
 ///
 /// 所有者・特殊ビットは呼び出し元が `crate::extract_identity::extract_options_for` で選んだ値を渡す
-/// （start と同じ権限モデルの解決から。範囲写像の行は `ChownInUserNamespace` + `Strip`〔#4801〕。SEC-5・OCI-1・#2792・REPAIR-3）。
+/// （start と同じ権限モデルの解決から。範囲写像の行は `ChownInUserNamespace` + `PreserveIfChowned`。SEC-5・OCI-1・REPAIR-3）。
 #[cfg(unix)]
 fn production_pull_config(
     state_root: &std::path::Path,
@@ -1041,30 +993,54 @@ fn production_registry_config() -> RegistryClientConfig {
 /// core の `oci_runtime` のライブラリ関数へ委ねる plugin 側の `ContainerRuntime`（CRI-2）。
 ///
 /// `create`・`state`・`delete` は core の呼び出しで完結する。`start`・`kill`・`stop` は Linux で supervisor 経由
-/// （`crate::supervised`）、非 Linux では `Unimplemented`（モジュール doc の REPAIR-3）。
+/// （`crate::supervised`）、非 Linux では `Unimplemented`（下記の REPAIR-3）。
+///
+/// # 未実装・簡易実装（REPAIR-3）
+/// - `wait_exit` は Linux で supervisor の終了通知（制御チャネルの ExitWatchRequest）を使ったイベント駆動に上書きする
+///   （CRI-1・SUP-1・REPAIR-5。shim v2 の Wait が呼ぶ）。通知が使えなければ core の既定と同じ照会へ退避し、期限・取り消しの
+///   戻り値も既定と同じ。非 Linux は core の既定のまま。
+/// - `start`・`kill`・`stop` は Linux で supervisor 経由に結線済み（`crate::supervised`）。契約・期限・子プロセスの回収・前提
+///   （supervisor を plugin の実体と同じディレクトリに置く・`XDG_RUNTIME_DIR` が環境にある・rootful は `UNIMPLEMENTED`）は
+///   同 module の doc に従う。実機での通し（委譲 scope 内）は未実施（#2062）。非 Linux は `Unimplemented`（`MSG_LAUNCH_UNAVAILABLE`）。
+/// - `delete` の cgroup 削除は `DetectedCgroupRemover`（CLI と共有）で、plugin 自身の cgroup から委譲スコープを検出する。
+///   委譲スコープの外で動かすと検出に失敗し、cgroup の配置を記録したコンテナの `delete`
+///   は記録を残したまま失敗する（fail-closed。検出失敗を記録の経路へ回すかはオーナー判断待ち。#2133・#2060）。非 Linux は
+///   `Unimplemented`。
+/// - `delete` の後始末（supervisor ログ・コンテナログ・起動オプション文書。SUP-7・CRI-2・CLI-1・SUP-12）は core の `delete`
+///   が成功した後に限り CLI と同じ guard つきで消す。消せなくても `delete` は `Ok` のままで、結果は
+///   `Kept { code }`（`DeleteResponse` の `supervisor_log`・`container_log`）・記録器（REPAIR-4。失敗は
+///   `container_log_remove.<code>` の操作名でも計上）・警告行（`event: container_delete_cleanup`）に出る。待ちを超えて残ったログ
+///   （`FailedPrecondition`）は警告行に `reason: sink_open_after_wait` を足して区別し、起動時の走査（[`sweep_leftover_container_logs`]）と
+///   `create` 前の回収（`reclaim_before_create`）で消える（生きている sink・状態がある ID・帰属できない名前は残り、手動回収は
+///   docs/setup/container-log-recovery.md。最悪の上乗せは supervisor ログと合わせて 20 秒。詳細は各削除メソッドの doc）。
+/// - OCI-7 のイメージ参照: 本番は `with_image_store_root` で在庫 root を持ち、`create` が参照を登録・確定して image root
+///   を状態記録に残し、`delete` が外す。`RemoveImage` は `PersistentImageStore` が使用中を `FAILED_PRECONDITION` で拒否する。アダプタは
+///   `crate::image_refs`（置き場所は #2315 の判断待ち）。未確定の参照と `Kept` で残った確定済みの参照の後追い回収（CLI の
+///   `ref_reconcile` 相当）は未実装で、残ると `RemoveImage` が拒否され続けうる（守る側に倒れる）。
 pub struct CoreLifecycleRuntime {
     store: Arc<dyn StateStore>,
     recorder: Arc<OpRecorder>,
     /// `delete` が cgroup の配置を記録したコンテナを消すための remover（本番は遅延検出。注入で差し替えられる）。
     cgroups: Arc<dyn ContainerCgroupRemover>,
-    /// `create` の `mounts[].destination` 拒否の記録先（`with_create_audit_sink`。#2594）。無ければ記録しない。
+    /// `create` の `mounts[].destination` 拒否の記録先（`with_create_audit_sink`）。無ければ記録しない。
     create_audit: Option<Arc<dyn AuditSink>>,
-    /// supervisor ログとコンテナログの削除で共有する、ロック解放を待つ上限（`CONTAINER_LOG_LOCK_WAIT` 以下。#2634・#2964・REPAIR-5）。
+    /// supervisor ログとコンテナログの削除で共有する、ロック解放を待つ上限（`CONTAINER_LOG_LOCK_WAIT` 以下。REPAIR-5）。
     container_log_lock_wait: Duration,
-    /// `delete` 全体の期限（`PLUGIN_FORCE_DELETE_DEADLINE` 以下。後始末の各段の予算を残りで頭打ちにする。#3027・REPAIR-5）。
+    /// `delete` 全体の期限（`PLUGIN_FORCE_DELETE_DEADLINE` 以下。後始末の各段の予算を残りで頭打ちにする。REPAIR-5）。
     delete_deadline: Duration,
     /// core の delete へ渡す絶対期限（`None` は期限なし）。shim の delete が段の期限から決めて渡す（#4152）。
     core_delete_deadline: Option<Instant>,
     /// `delete` の後始末で残した資源の構造化ログ 1 行の出力先（本番は stderr の `LineSink`。試験で差し替える。#2633）。
     cleanup_warn: Arc<dyn Fn(String) + Send + Sync>,
     /// OCI-7 のイメージ参照の登録・解除に使う在庫 root（oci の `ImageStore` の root。本番は `<state_root>/.cri/images`）。
-    /// `None` の間は参照の登録も解除もしない（従来の create / delete。#2791・REPAIR-3）。
+    /// `None` の間は参照の登録も解除もしない（参照を扱わない create / delete。REPAIR-3）。
     image_store_root: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     supervised: SupervisedLifecycle,
 }
 
-/// `delete` の後始末で残した資源 1 件の構造化ログ 1 行（末尾の改行は付けない。`LineSink` が書き込み時に付ける）を作る（OCI-7・CRI-2・SUP-7・REPAIR-4）。
+/// `delete` の後始末で残した資源 1 件の構造化ログ 1 行（末尾の改行は付けない。`LineSink` が書き込み時に付ける）
+/// を作る（OCI-7・CRI-2・SUP-7・REPAIR-4）。
 ///
 /// 値は `ContainerId`（検証済みの文字種）・`CleanupTarget::as_str`・`ErrorCode::as_str` の固定語彙だけで組み、
 /// パス・errno・外部入力の文字列を含めない（ERR-1・ERR-2）。
@@ -1134,7 +1110,7 @@ impl LogStage {
 /// 値は `ContainerId`・`ErrorCode::as_str` の固定語彙だけで、パス・errno・文書の中身（env の値）を含めない（ERR-1・ERR-2）。
 fn options_cleanup_warning_line(id: &ContainerId, failure: OptionsCleanupFailure) -> String {
     // 全体の期限を使い切って試さなかった段は、文書が実在したか確かめていない。警告行だけを見た読み手が「文書が残った」と
-    // 誤読しないよう `existence` で示す（`reason` の語彙は増やさない。#3027 の決定。#3143・REPAIR-4）。
+    // 誤読しないよう `existence` で示す（`reason` の語彙は増やさない。REPAIR-4）。
     let (code, existence) = match failure {
         OptionsCleanupFailure::Skipped => (ErrorCode::Timeout, ",\"existence\":\"unverified\""),
         OptionsCleanupFailure::Failed(code) => (code, ""),
@@ -1216,12 +1192,12 @@ impl AuditSink for ObservedCreateAudit {
 /// cri の計測結果を core の `OpRecorder` へ流す橋渡し（操作名は `CriOpKind::as_str`）。
 /// 記録の失敗（名前種類の上限等）は `dropped_records` に計上され、RPC の結果は変えない。
 ///
-/// 2 本の記録器を持つ。`shared` は従来どおり `cri.<操作>` の成功 / 失敗とレイテンシを受ける。
+/// 2 本の記録器を持つ。`shared` は `cri.<操作>` の成功 / 失敗とレイテンシを受ける。
 /// `pull` は oci 専用の記録器で、`PullImage` の失敗に付いたレジストリの HTTP 状態の区分
-/// （`RegistryHttpClass`）を `cri.pull_image.registry_http.<区分>` の失敗として受ける（#2966・REPAIR-4・CRI-3）。
+/// （`RegistryHttpClass`）を `cri.pull_image.registry_http.<区分>` の失敗として受ける（REPAIR-4・CRI-3）。
 /// CRI 記録器の `MAX_TRACKED_OPS` を区分の 8 種で圧迫しないため分ける。pull 用記録器の名前数は
 /// oci 22 種 + 区分 8 種 = 30 種で上限（64）に収まる。CRI 記録器・ライフサイクル記録器の最悪数
-/// （48 種・53 種）は試験 `repair4_4380_*` が固定する（#4380）。
+/// （48 種・53 種）は試験 `repair4_4380_*` が固定する。
 /// `cri.pull_image`（共有）の失敗 1 件と区分側の 1 件は同じ失敗を別の切り口で数えたもの（二重計上）。
 /// 生の HTTP 状態・URL・資格情報は記録しない。
 struct CoreCriRecorder {
@@ -1451,7 +1427,7 @@ impl CoreLifecycleRuntime {
         self
     }
 
-    /// core の delete（状態記録の削除・cgroup・rootfs の木）へ絶対期限を渡す（`DeleteOptions::with_deadline`。#4152・#4239）。
+    /// core の delete（状態記録の削除・cgroup・rootfs の木）へ絶対期限を渡す（`DeleteOptions::with_deadline`）。
     ///
     /// 期限までに始められなければ記録を残して `Timeout`、rootfs の削除が期限で止まれば delete は成功のまま応答の
     /// `image_rootfs` が `Kept { Timeout }` になり、警告として出る（REPAIR-4・REPAIR-5）。既定は期限なし。
@@ -1477,7 +1453,7 @@ impl CoreLifecycleRuntime {
     /// 設定すると、`CreateRequest` の annotations に `CRI_IMAGE_ID_ANNOTATION` があるイメージつきの `create` が
     /// コンテナ参照を登録・確定し、`delete` が create 時に状態記録へ残した root の参照を外す。`RemoveImage` が見る在庫
     /// （`PersistentImageStore`）と同じ root を渡すこと（本番は `<state_root>/.cri/images`）。unix のみ有効で、
-    /// 非 unix では設定しても従来の create / delete のまま（REPAIR-3）。
+    /// 非 unix では設定しても参照を扱わない create / delete のまま（REPAIR-3）。
     #[must_use]
     pub fn with_image_store_root(mut self, root: PathBuf) -> Self {
         self.image_store_root = Some(root);
@@ -1503,7 +1479,7 @@ impl CoreLifecycleRuntime {
         &self.recorder
     }
 
-    /// core の `delete` が成功した後に、supervisor の構造化ログを期限つきで消す（#2067・#2434・#2964・REPAIR-4・REPAIR-5）。
+    /// core の `delete` が成功した後に、supervisor の構造化ログを期限つきで消す（REPAIR-4・REPAIR-5）。
     ///
     /// CLI の `delete` と同じ契約。`FailedPrecondition`（同じ ID の supervisor が drain 中にログの flock を保持）のあいだ
     /// 最大 `lock_wait` まで試し直し、1 回の試行の期限は [`SUPERVISOR_LOG_REMOVE_TIMEOUT`]（5 秒）。guard（状態ストアが
@@ -1512,8 +1488,8 @@ impl CoreLifecycleRuntime {
     /// `supervisor_log_remove` の失敗として観測できるようにする。
     ///
     /// `remaining` は `delete` 全体の期限までの残り。`lock_wait` と 1 回の試行の期限をこの残りで頭打ちにし
-    /// （最悪の所要は `lock_wait` + 試行の期限）、残りが 0 なら試さず `Timeout` として残す（#3027・REPAIR-5）。
-    /// 試さなかったときは [`LogStage::Skipped`] を返し、`delete` が警告行に `existence: unverified` を足す（#3260）。
+    /// （最悪の所要は `lock_wait` + 試行の期限）、残りが 0 なら試さず `Timeout` として残す（REPAIR-5）。
+    /// 試さなかったときは [`LogStage::Skipped`] を返し、`delete` が警告行に `existence: unverified` を足す。
     fn remove_supervisor_log(
         &self,
         id: &ContainerId,
@@ -1555,18 +1531,20 @@ impl CoreLifecycleRuntime {
     }
 
     /// コンテナログ（現在ログ・全世代・ロック）を消す。core の `delete` が成功した後にだけ呼ぶ（失敗した delete で
-    /// 稼働中のコンテナのログを消さないため。#2593・SUP-7・CRI-2・CLI-1）。
+    /// 稼働中のコンテナのログを消さないため。SUP-7・CRI-2・CLI-1）。
     ///
     /// CLI の `delete` と同じ契約に、sink の閉鎖待ちを足したもの。`FailedPrecondition` のあいだ最大
     /// `container_log_lock_wait`（既定 10 秒）まで 50ms 間隔で試し直し、1 回の試行の期限は 5 秒（同時実行枠は
     /// supervisor ログの削除と共有し、試行の間だけ占める）。running への force 削除では `Stopped` の記録後に supervisor が
-    /// drain してから sink を閉じるため、この待ちで窓を覆う（#2634）。stderr へは何も書かない。ロック取得後に状態ストアで ID が `NotFound` のままであることを確かめ、
+    /// drain してから sink を閉じるため、この待ちで窓を覆う。stderr へは何も書かない。ロック取得後に状態ストアで ID が
+    /// `NotFound` のままであることを確かめ、
     /// 読み取りに失敗したら fail-closed で削除を見送る（同じ ID で再作成されたインスタンスのログを消さない）。
     /// 状態ルートが無い（ホスト上のパスを持たない）ストアでは何もせず `Ok`。
     ///
     /// # Errors
     /// supervisor の `TraitError` をそのまま返す。`FailedPrecondition`（待ちの期限まで同じ ID の sink が閉じなかった）・
-    /// `Timeout`（期限切れ）・`ResourceExhausted`（枠の満杯。何も実行していない。#2894）・`InvalidArgument`（名前空間の不正）・`Internal`（ディレクトリ検査の失敗）。
+    /// `Timeout`（期限切れ）・`ResourceExhausted`（枠の満杯。何も実行していない）・`InvalidArgument`（名前空間の不正）・`Internal`
+    /// （ディレクトリ検査の失敗）。
     pub fn remove_container_log(&self, id: &ContainerId) -> Result<RemovedLogs, TraitError> {
         self.remove_container_log_within(
             id,
@@ -1577,7 +1555,7 @@ impl CoreLifecycleRuntime {
 
     /// [`Self::remove_container_log`] の待ちの上限を呼び出し側が渡す版。`delete` が supervisor ログと待ちを共有するため、
     /// 残りの予算（`container_log_lock_wait` 以下）と、`delete` 全体の期限で頭打ちにした 1 回の試行の期限を受け取る
-    /// （#2964・#3027・REPAIR-5）。
+    /// （REPAIR-5）。
     fn remove_container_log_within(
         &self,
         id: &ContainerId,
@@ -1605,8 +1583,8 @@ impl CoreLifecycleRuntime {
 
     /// [`Self::remove_container_log`] の結果を記録器の `container_log_remove` に計上する（戻り値には影響させない）。
     ///
-    /// `remaining` は `delete` 全体の期限までの残り。0 なら試さず `Timeout` として残す（#3027・REPAIR-5）。
-    /// 試さなかったときは [`LogStage::Skipped`]（警告行に `existence: unverified`。#3260）。
+    /// `remaining` は `delete` 全体の期限までの残り。0 なら試さず `Timeout` として残す（REPAIR-5）。
+    /// 試さなかったときは [`LogStage::Skipped`]（警告行に `existence: unverified`）。
     fn record_container_log_removal(
         &self,
         id: &ContainerId,
@@ -1659,10 +1637,11 @@ impl CoreLifecycleRuntime {
     }
 
     /// core の `create` の前に、同じ ID の前のインスタンスが残したコンテナログを回収し、起動オプション文書の残骸を掃除する
-    /// （CLI の `create` と同じ契約。#2760・CRI-2・SUP-7・SUP-12・REPAIR-4・REPAIR-5）。
+    /// （CLI の `create` と同じ契約。CRI-2・SUP-7・SUP-12・REPAIR-4・REPAIR-5）。
     ///
     /// CRI は ID を使い回さないため通常は何も無いが、`CreateContainer` が失敗した後の再試行や、手動で ID を指定した再作成で
-    /// 残りが新しい sink に混ざるのを防ぐ。待たずに 1 回だけ試し（コンテナログ 5 秒・supervisor ログ 5 秒・文書 10 秒が上限。supervisor ログは #4342）、生きている sink・状態が既にある
+    /// 残りが新しい sink に混ざるのを防ぐ。待たずに 1 回だけ試し（コンテナログ 5 秒・supervisor ログ 5 秒・文書 10
+    /// 秒が上限）、生きている sink・状態が既にある
     /// ID には触れない。ログ回収（どちらの種類でも）が期限切れなら、作業スレッドが残り得るため core を呼ばずに `Timeout` で失敗させる
     /// （後続の監査記録は単一スレッド前提の fork を要する。SEC-4）。それ以外の失敗は best effort で create を続ける。
     /// 状態ルートを持たないストアでは何もしない。
@@ -1715,13 +1694,13 @@ impl CoreLifecycleRuntime {
         Ok(())
     }
 
-    /// 状態の記録が無い ID の起動オプション文書を、ID 単位のロックの下で期限つきに消す（#2760・SUP-12・REPAIR-5）。
+    /// 状態の記録が無い ID の起動オプション文書を、ID 単位のロックの下で期限つきに消す（SUP-12・REPAIR-5）。
     ///
     /// 同じ ID の記録がある（作り直された新しいインスタンスかもしれない）ときは消さない。文書が無ければロックも作らない。
     /// 失敗は記録器の `container_options_remove` の Failure として計上する。Linux 以外は文書を書く経路が無く
     /// （`Unimplemented`）、対象外として `Ok` を返し何も計上しない。戻り値は呼び出し元が警告行を出すかの判断に使う。
     ///
-    /// `remaining` は呼び出し元の残りの予算（`create` は `OPTIONS_REMOVE_TIMEOUT`、`delete` は全体の期限までの残り。#3027）。
+    /// `remaining` は呼び出し元の残りの予算（`create` は `OPTIONS_REMOVE_TIMEOUT`、`delete` は全体の期限までの残り）。
     /// 全体の期限と `OPTIONS_REMOVE_TIMEOUT` の小さい方を期限にし、ロックの待ちはそれ以下にする。0 なら試さず `Timeout`。
     fn remove_stale_options(
         &self,
@@ -1779,7 +1758,7 @@ impl CoreLifecycleRuntime {
     }
 
     /// shim の delete が `AlreadyReclaimed`（状態記録が既に無い）と照合した ID の残骸 3 種（supervisor ログ・コンテナログ・
-    /// 起動オプション文書）を 1 回ずつ回収する（CRI-5・REPAIR-4・REPAIR-5・OCI-7・SEC-1・SUP-7・SUP-12・#4279。
+    /// 起動オプション文書）を 1 回ずつ回収する（CRI-5・REPAIR-4・REPAIR-5・OCI-7・SEC-1・SUP-7・SUP-12。
     /// `docs/design/shim-v2-production-binary.md` D7 の案 B）。
     ///
     /// 呼び出し元は `shim::reclaim::GuardedCore::reclaim_leftovers`。状態記録・cgroup・プロセスには触れず、パスは
@@ -2009,7 +1988,7 @@ const MSG_IMAGE_ROOT_UNCONFIGURED: &str = "image store root is not configured fo
 
 #[cfg(unix)]
 impl CoreLifecycleRuntime {
-    /// イメージつき create（OCI-7・CRI-2・#2791）。
+    /// イメージつき create（OCI-7・CRI-2）。
     ///
     /// 手順: image ID の検証 → 在庫を開く → 状態ルートの scope → create ゲートの共有 → manifest の解決 →
     /// image root を状態記録の annotations へ追加 → `create_with_image[_audited]`。呼び出し全体をゲートの共有で包む
@@ -2056,7 +2035,7 @@ impl CoreLifecycleRuntime {
     /// core の delete に、記録した在庫 root があればイメージ参照の解除を後置する（OCI-7・#2791）。
     ///
     /// create が状態記録へ残した image root を読み、設定済みの root を開いて一致を確かめる（値は信頼しない）。
-    /// 記録が無ければ従来の delete（`image_ref` は `NotApplicable`）。開けない・食い違う・root 未設定のときは
+    /// 記録が無ければ通常の delete（`image_ref` は `NotApplicable`）。開けない・食い違う・root 未設定のときは
     /// 状態を消さずに失敗する（fail-closed。CLI の `delete_with_recorded_image_root` と同じ方針）。
     /// 解除の失敗は `DeleteResponse::image_ref` の `Kept { code }` になり、delete の成否は変えない。
     fn delete_releasing_refs(
@@ -2111,7 +2090,7 @@ impl CoreLifecycleRuntime {
 
 #[cfg(not(unix))]
 impl CoreLifecycleRuntime {
-    /// 非 unix は在庫 root を使わず、従来の delete のまま（REPAIR-3）。
+    /// 非 unix は在庫 root を使わず、参照を扱わない delete のまま（REPAIR-3）。
     fn delete_releasing_refs(
         &self,
         req: &DeleteRequest,
@@ -2268,7 +2247,7 @@ impl ContainerRuntime for CoreLifecycleRuntime {
             .with_container_log(container_log.outcome());
         // 残した資源は `Err` にせず、応答と構造化ログで知らせる（再試行は core の `NOT_FOUND` で止まるため。#2633）。
         for (target, code) in response.kept() {
-            // 期限切れで試さなかったログの段だけ `existence: unverified` を足す（#3260）。
+            // 期限切れで試さなかったログの段だけ `existence: unverified` を足す。
             let skipped = match target {
                 CleanupTarget::SupervisorLog => supervisor_log.is_skipped(),
                 CleanupTarget::ContainerLog => container_log.is_skipped(),
@@ -2346,14 +2325,14 @@ impl NetworkPlugin for UnimplementedNetwork {
 const BUNDLES_DIR: &str = ".cri/bundles";
 
 /// 状態ルート `state_root` 配下に bundle の置き場とイメージキャッシュを用意し、本番の [`BundleProvider`] を作る
-/// （CRI-2・OCI-4・SEC-1。#2433）。
+/// （CRI-2・OCI-4・SEC-1）。
 ///
 /// 置き場は `<state_root>/.cri/{bundles,images}` の固定位置で、各ディレクトリは 0700 で作る。既存のものは symlink でなく、
 /// 状態ルートと同じ所有者で、group / other の権限が無いことを確かめ、反すれば消さずに拒否する（fail-closed）。
 /// 失敗の文言は固定で、パスや OS の文字列を含めない。
 ///
 /// 展開設定（所有者・特殊ビット）は既定（`Keep` + `Strip`）を明示して渡す。本番の `production_bundle_provider` は
-/// 権限モデルの解決結果を [`bundle_provider_with_options`] で渡す（#2792。`fandhe_container_cri::image_pull` の
+/// 権限モデルの解決結果を [`bundle_provider_with_options`] で渡す（`fandhe_container_cri::image_pull` の
 /// 「未実装範囲」を参照）。
 #[cfg(unix)]
 pub fn bundle_provider_in(
@@ -2362,11 +2341,11 @@ pub fn bundle_provider_in(
     bundle_provider_with(state_root, None, None)
 }
 
-/// [`bundle_provider_in`] に、タグ・digest 参照を image ID へ解決する在庫 `store` を足した形（CRI-2・CRI-3。#2592）。
+/// [`bundle_provider_in`] に、タグ・digest 参照を image ID へ解決する在庫 `store` を足した形（CRI-2・CRI-3）。
 ///
 /// `store` は `ImageService` と同じものを渡す。`None` なら image ID（`sha256:<hex>`）だけを受ける。展開設定は
 /// `production_pull_config`（`ImageService` の pull と同じ値）から `ImageExtractConfig::from_pull_config` で作る。
-/// `recorder` が `Some` なら展開の計装（`oci.layer.extract` 等）をそこへ渡す（REPAIR-4・#2900）。
+/// `recorder` が `Some` なら展開の計装（`oci.layer.extract` 等）をそこへ渡す（REPAIR-4）。
 #[cfg(unix)]
 pub fn bundle_provider_with(
     state_root: &std::path::Path,
@@ -2381,7 +2360,7 @@ pub fn bundle_provider_with(
     )
 }
 
-/// pull 側にも、範囲写像で展開した `unpack/` の削除器（再 exec helper の削除モード）を差す（#4800・SEC-5・OCI-7）。
+/// pull 側にも、範囲写像で展開した `unpack/` の削除器（再 exec helper の削除モード）を差す（SEC-5・OCI-7）。
 /// create 側（[`bundle_provider_with_options`]）と同じプロセス共有の削除器を使い、同時実行の上限を 1 つにする。
 #[cfg(unix)]
 fn attach_userns_helpers<C: fandhe_container_cri::image_pull::RegistryPullClient>(
@@ -2405,7 +2384,7 @@ fn attach_userns_helpers<C: fandhe_container_cri::image_pull::RegistryPullClient
     }
 }
 
-/// [`bundle_provider_with`] に展開設定 `options`（pull と同じ値）を足した形（SEC-5・OCI-1・#2792）。
+/// [`bundle_provider_with`] に展開設定 `options`（pull と同じ値）を足した形（SEC-5・OCI-1）。
 #[cfg(unix)]
 pub fn bundle_provider_with_options(
     state_root: &std::path::Path,
@@ -2427,8 +2406,8 @@ pub fn bundle_provider_with_options(
     if let Some(recorder) = recorder {
         source = source.with_recorder(recorder);
     }
-    // 範囲写像で展開した subuid 所有の木の削除は再 exec helper の削除モードへ回す（#4800・SEC-5・OCI-7）。
-    // 使うかどうかは展開設定（`ChownInUserNamespace` か）で決まり、範囲写像の行（`RootlessSubordinateIds`。#4801）で通る。
+    // 範囲写像で展開した subuid 所有の木の削除は再 exec helper の削除モードへ回す（SEC-5・OCI-7）。
+    // 使うかどうかは展開設定（`ChownInUserNamespace` か）で決まり、範囲写像の行（`RootlessSubordinateIds`）で通る。
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -2986,8 +2965,8 @@ mod tests {
         }
     }
 
-    /// #2760・REPAIR-4: 警告行の `reason` は、コンテナログが待ち切れなかった失敗にだけ付く。options 用の行は固定語彙。
-    /// REPAIR-4・REPAIR-5・CRI-5・#4152・#4239: rootfs の木の削除が期限で止まった（`Kept { Timeout }`）ときの警告の行は固定語彙で、
+    /// REPAIR-4: 警告行の `reason` は、コンテナログが待ち切れなかった失敗にだけ付く。options 用の行は固定語彙。
+    /// REPAIR-4・REPAIR-5・CRI-5: rootfs の木の削除が期限で止まった（`Kept { Timeout }`）ときの警告の行は固定語彙で、
     /// 既存の `LineSink` 経路（delete の終了前の書き出し待ち）へそのまま載る。
     #[test]
     fn repair4_4152_image_rootfs_timeout_warning_line() {
@@ -3029,14 +3008,14 @@ mod tests {
             options_cleanup_warning_line(&id, OptionsCleanupFailure::Failed(ErrorCode::Timeout)),
             "{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"c1\",\"target\":\"container_options\",\"code\":\"TIMEOUT\",\"message\":\"cleanup after delete left resources behind\"}"
         );
-        // 試さなかった段（期限切れ）だけ `existence` を足す。試して失敗した行は従来のまま（#3143）。
+        // 試さなかった段（期限切れ）だけ `existence` を足す。試して失敗した行はそのまま。
         assert_eq!(
             options_cleanup_warning_line(&id, OptionsCleanupFailure::Skipped),
             "{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"c1\",\"target\":\"container_options\",\"code\":\"TIMEOUT\",\"existence\":\"unverified\",\"message\":\"cleanup after delete left resources behind\"}"
         );
     }
 
-    /// #3260・REPAIR-4: 試さなかったログ 2 段の警告行だけ `existence` を持ち、試して失敗した行・段の写像は従来のまま。
+    /// REPAIR-4: 試さなかったログ 2 段の警告行だけ `existence` を持ち、試して失敗した行・段の写像はそのまま。
     #[test]
     fn repair4_sup7_3260_skipped_log_warning_has_unverified_existence() {
         let id = cid("c1");
@@ -3077,7 +3056,7 @@ mod tests {
         }
     }
 
-    /// #2894・#2964・ERR-1: ログ削除の `Err` は code をそのまま `Kept` に載せ、枠の満杯は `RESOURCE_EXHAUSTED` で警告行に出る。
+    /// ERR-1: ログ削除の `Err` は code をそのまま `Kept` に載せ、枠の満杯は `RESOURCE_EXHAUSTED` で警告行に出る。
     #[test]
     fn err1_2894_supervisor_log_busy_is_not_timeout() {
         assert_eq!(
@@ -3311,9 +3290,10 @@ mod tests {
         );
     }
 
-    /// REPAIR-4・NET-1・CORE-1（#4380）: ライフサイクル記録器（本番のみ）へ届きうる操作名の最悪数は 54 種（core の一覧が
+    /// REPAIR-4・NET-1・CORE-1: ライフサイクル記録器（本番のみ）へ届きうる操作名の最悪数は 54 種（core の一覧が
     /// start を含むため実際より 1 多い安全側の数え方。実際は 53 種）で、`MAX_TRACKED_OPS - 8` 以下。名前の出典: core の
-    /// `oci_runtime::LIFECYCLE_OP_NAMES`（create・start・kill・delete と image_ref_*・image_rootfs_*。公開一覧から数え直す。#4409）・本ファイルの `CoreLifecycleRuntime` の記録・`netsetup.rs` の `net.*`・`net_op_name` の 8 種・delete が `remove_with_recorder` 経由で書く `exec_cgroup_sweep_*`
+    /// `oci_runtime::LIFECYCLE_OP_NAMES`（create・start・kill・delete と image_ref_*・image_rootfs_*。公開一覧から数え直す）・本ファイルの
+    /// `CoreLifecycleRuntime` の記録・`netsetup.rs` の `net.*`・`net_op_name` の 8 種・delete が `remove_with_recorder` 経由で書く `exec_cgroup_sweep_*`
     /// （core の `cgroups::EXEC_CGROUP_SWEEP_OP_NAMES`。kill_all と unpopulated の各 5 名）。
     #[cfg(target_os = "linux")]
     #[test]
@@ -3413,7 +3393,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-4・NET-1（#4380）: `net_op_name` は配線済みの 8 種だけを `NetOpKind::as_str` と同じ名前で通し、他は通さない。
+    /// REPAIR-4・NET-1: `net_op_name` は配線済みの 8 種だけを `NetOpKind::as_str` と同じ名前で通し、他は通さない。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair4_4380_net_op_name_passes_only_wired_kinds() {
@@ -3814,7 +3794,7 @@ mod tests {
         assert_eq!(audited.message(), plain.message());
     }
 
-    /// SEC-4・#2594: Linux の本番の入口は、単一スレッドの間に作った relay を create の記録先として渡す。
+    /// SEC-4: Linux の本番の入口は、単一スレッドの間に作った relay を create の記録先として渡す。
     /// 実プロセスの結線は単一スレッド条件のためソースで固定する。
     #[test]
     fn sec4_2594_main_wires_the_relay_to_create() {

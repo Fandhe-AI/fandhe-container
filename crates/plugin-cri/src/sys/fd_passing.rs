@@ -1,21 +1,22 @@
-//! userns helper の展開モードが blob の fd を受け渡すための `SCM_RIGHTS` の送受信（`unsafe` 事前承認の範囲。
-//! SEC-5・OCI-1・REPAIR-5。#4847。coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! userns helper の展開モードが blob の fd を受け渡すための `SCM_RIGHTS` の送受信（`unsafe` 事前承認の範囲。SEC-5・OCI-1・REPAIR-5。
+//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! # 呼び出し文脈
-//! 親の `userns_helper::launcher`（展開要求の frame の後に [`send_fds`]）と、helper の `userns_helper::helper`
-//! （参加の後に [`recv_fds`]）だけが使う。fd は 1 バイトの token に添えて 1 通にまとめる（上限 [`MAX_FDS`] 本）。
+//! 親の `userns_helper::launcher`（展開要求の frame の後に [`send_fds`]）と、helper の `userns_helper::helper`（参加の後に [`recv_fds`]）
+//! だけが使う。fd は 1 バイトの token に添えて 1 通にまとめる（上限 [`MAX_FDS`] 本）。
 //!
 //! # 契約
 //! - `unsafe` はこのモジュールに閉じ、公開するのは安全な関数のみ（`unsafe fn` を公開しない）。
-//! - 受け取る側は `MSG_CMSG_CLOEXEC` で受け、制御バッファを `CMSG_LEN(期待本数 × 4)` に切る。超えた分はカーネルが閉じて
-//!   `MSG_CTRUNC` が立ち、受けた分も閉じてから `InvalidData` を返す。負値の fd が混ざる場合も、非負の分を閉じて拒否する。
-//!   制御データの形式違反（カーネルが組むため実際には起きない）は番号を読めないので fd を閉じられず `InvalidData` で返す。
-//!   受け手は短命な helper で、残った fd は終了で回収される。読めた fd は検証の前にすべて所有型にする。
-//! - LP64 の x86_64・aarch64 の Linux だけ実装し、他の組は `Unsupported` を返す（呼び出し側は fail-closed）。
-//!   `msghdr`・`cmsghdr` のレイアウトと定数は両アーキテクチャで同じで、`abi_values` で具体値として固定する
-//!   （plugin-cri は libc を dev-dependency に持たないため照合ではない。#3290）。参考実装は net の `sys/holder.rs`。
+//! - 受け取る側は `MSG_CMSG_CLOEXEC` で受け、制御バッファを `CMSG_LEN(期待本数 × 4)` に切る。
+//!   超えた分はカーネルが閉じて `MSG_CTRUNC` が立ち、受けた分も閉じてから `InvalidData` を返す。負値の fd が混ざる場合も、
+//!   非負の分を閉じて拒否する。制御データの形式違反（カーネルが組むため実際には起きない）は番号を読めないので fd
+//!   を閉じられず `InvalidData` で返す。受け手は短命な helper で、残った fd は終了で回収される。読めた fd
+//!   は検証の前にすべて所有型にする。
+//! - LP64 の x86_64・aarch64 の Linux だけ実装し、他の組は `Unsupported` を返す（呼び出し側は fail-closed）。`msghdr`・`cmsghdr`
+//!   のレイアウトと定数は両アーキテクチャで同じで、`abi_values` で具体値として固定する（plugin-cri は libc を dev-dependency
+//!   に持たないため照合ではない）。参考実装は net の `sys/holder.rs`。
 
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -339,7 +340,7 @@ mod tests {
         (a, b)
     }
 
-    /// SEC-5・OCI-1・#4847: 3 本の fd が token つきで往復し、中身が一致する。
+    /// SEC-5・OCI-1: 3 本の fd が token つきで往復し、中身が一致する。
     #[test]
     fn sec5_4847_three_fds_round_trip() {
         let (tx, rx) = pair_with_timeout();
@@ -359,7 +360,7 @@ mod tests {
         }
     }
 
-    /// SEC-5・REPAIR-5・#4847: 期待より多い fd は `InvalidData` で、受けた分も溢れた分も全部閉じる（相手側が EOF を見る）。
+    /// SEC-5・REPAIR-5: 期待より多い fd は `InvalidData` で、受けた分も溢れた分も全部閉じる（相手側が EOF を見る）。
     #[test]
     fn sec5_4847_excess_fds_are_rejected_and_all_closed() {
         let (tx, rx) = pair_with_timeout();
@@ -376,7 +377,7 @@ mod tests {
         }
     }
 
-    /// SEC-5・#4847: fd を添えない通信は 0 本として返る（本数の検査は呼び出し側）。相手が閉じれば `UnexpectedEof`。
+    /// SEC-5: fd を添えない通信は 0 本として返る（本数の検査は呼び出し側）。相手が閉じれば `UnexpectedEof`。
     #[test]
     fn sec5_4847_plain_byte_has_no_fds_and_closed_peer_is_eof() {
         let (mut tx, rx) = pair_with_timeout();
@@ -419,7 +420,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#4847: 受信期限が切れれば `WouldBlock` / `TimedOut`（無限に待たない）。
+    /// REPAIR-5: 受信期限が切れれば `WouldBlock` / `TimedOut`（無限に待たない）。
     #[test]
     fn sec5_4847_recv_times_out() {
         let (_tx, rx) = UnixStream::pair().expect("pair");

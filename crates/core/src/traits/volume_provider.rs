@@ -2,27 +2,20 @@
 //!
 //! ## core 側に実装を置く理由（PLUG-1・D-14）
 //!
-//! `ContainerRuntime`・`NetworkPlugin` は別プロセス plugin（UDS 境界）に実装を置き、
-//! `StateStore` は core に既定実装を持ちつつ plugin で差し替え可能にする。これに対して
-//! `VolumeProvider` は、トレイト定義・実装ともに本 crate（core）側に固定し、差し替え用の
-//! plugin 境界を持たない。理由は、このトレイトがデータパス（ファイル I/O）に直結するため
-//! である。plugin 境界（別プロセス＋UDS の RPC 往復）をデータパスに置くと、io crate が
-//! 提供するバッチ write-back・フラッシュバリア（IO-1・IO-2）による I/O 改善を IPC の
-//! オーバーヘッドが侵食してしまう（D-14「plugin 境界をデータパスに置かない」）。
+//! `ContainerRuntime`・`NetworkPlugin` は別プロセス plugin（UDS 境界）に実装を置き、`StateStore` は
+//! core の既定実装を plugin で差し替え可能にする。`VolumeProvider` はデータパス（ファイル I/O）に
+//! 直結するため、トレイト定義・実装とも core に固定し plugin 境界を持たない。境界の RPC 往復は
+//! io crate のバッチ write-back・フラッシュバリア（IO-1・IO-2）の効果を侵食する（D-14）。
+//! PoC-13 の机上見積もりでは、PoC-2 の batch 比で gRPC 境界が 17.62%、
+//! UDS＋長さ接頭辞フレームでも 3.71% の劣化になる。
 //!
-//! 具体的な見積もりは PoC-13（机上見積もり）による。PoC-2 の batch 比で、境界を
-//! gRPC にした場合は 17.62%、UDS＋長さ接頭辞フレームにした場合でも 3.71% の劣化になる。
-//! この劣化を避けるため、`VolumeProvider` はデータパスと同一プロセス（core）で動作する
-//! ボリュームのライフサイクル（create/remove/inspect）とコンテナへの接続
-//! （attach/detach）だけを抽象化する。read/write/flush 等のデータプレーン操作は本トレイト
-//! に載せず、io crate の共有プロトコル（IO-1 のバッチ write-back、IO-2 の FLUSH バリア）を
-//! 呼び出し側が直接使う。ACK・FLUSH ACK の保証範囲（IO-1・IO-2）は実装側が満たす契約として
-//! 参照するのみで、本トレイト自身はそれを保証しない。
+//! 本トレイトはボリュームのライフサイクル（create/remove/inspect）とコンテナへの接続
+//! （attach/detach）だけを抽象化する。read/write/flush 等のデータプレーン操作は載せず、io crate の
+//! 共有プロトコルを呼び出し側が直接使う。ACK・FLUSH ACK の保証範囲（IO-1・IO-2）は実装側が
+//! 満たす契約で、本トレイト自身は保証しない。
 //!
-//! ## REPAIR-3（実装済みを装わない）
-//!
-//! 本 crate には現時点で `VolumeProvider` の core 側実装がない。実装を担当する TASK は
-//! `05-tasks.md` に明示されておらず、将来の I/O 層統合（io crate との結線）で実装する。
+//! 実装状況（REPAIR-3）: 本 crate には現時点で core 側の実装がない。担当 TASK は `05-tasks.md` に
+//! 明示されておらず、将来の I/O 層統合（io crate との結線）で実装する。
 //!
 //! シグネチャは人間のアーキテクチャレビュー（#19・TASK-4.h1）前の暫定版であり、
 //! 「確認済み」の確定仕様ではない。
@@ -272,12 +265,10 @@ impl TryFrom<String> for GuestPath {
 
 /// 検証済みのホスト bind マウントパス。
 ///
-/// フィールドを非公開にし、[`HostBindPath::new`]（および [`TryFrom`] 実装）を通してのみ
-/// 作れるようにする。[`VolumeSource::Bind`] がこの型を保持することで、
-/// `VolumeSource::Bind(PathBuf::from("relative"))` のように enum variant を直接構築して
-/// [`VolumeSource::bind`] の絶対パス検証を迂回する経路を型のレベルで塞ぐ
-/// （coding-rust.md「壊れた値を表現できない」型の方針。[`VolumeName`]・[`GuestPath`] と
-/// 同じ形）。
+/// フィールドを非公開にし、[`HostBindPath::new`]（および [`TryFrom`] 実装）を通してのみ作れる。
+/// [`VolumeSource::Bind`] がこの型を保持することで、enum variant の直接構築による
+/// [`VolumeSource::bind`] の絶対パス検証の迂回を型のレベルで塞ぐ
+/// （coding-rust.md「壊れた値を表現できない」型の方針。[`VolumeName`]・[`GuestPath`] と同じ形）。
 ///
 /// # 検証範囲（security.md「パス要素は検証・正規化してからルート配下であることを確認する」）
 ///
@@ -297,25 +288,20 @@ impl HostBindPath {
     /// 入力パスを検証してホスト bind マウントパスを作る。
     ///
     /// 拒否条件（いずれかに該当すると [`ErrorCode::InvalidArgument`]。fail-closed）:
-    /// - 絶対パスでない（[`super::container_runtime::CreateRequest::new`] が bundle パスに
-    ///   課す制約と同じ理由で、相対パスは plugin プロセスとの作業ディレクトリの違いにより
-    ///   解決先が曖昧になる）
-    /// - NUL バイトを含む（[`GuestPath::new`] と同じ理由。実マウント時に OS の path API・
-    ///   FFI 境界へ渡す際、NUL 終端文字列として途中で切り詰められ、検証済みパスと実際に
-    ///   マウントされるパスが食い違う経路になる）
+    /// - 絶対パスでない（相対パスは plugin プロセスとの作業ディレクトリの違いで
+    ///   解決先が曖昧になる。[`super::container_runtime::CreateRequest::new`] と同じ理由）
+    /// - NUL バイトを含む（[`GuestPath::new`] と同じ理由。FFI 境界で NUL 終端として切り詰められ、
+    ///   検証済みパスと実際にマウントされるパスが食い違う）
     /// - `..`（親ディレクトリ）要素を 1 つでも含む（`/allowed/../../etc` のような経路で
-    ///   許可境界の外へ抜けるパストラバーサルを型のレベルで拒否する。security.md）
-    /// - Windows の `\\?\` verbatim プレフィックスを含む（レビュー指摘の是正: verbatim
-    ///   プレフィックスがあると `PathBuf::push`/`components()` の正規化規則が変わり、
-    ///   `.`・`..` セグメントがパストラバーサル判定を経ずに文字どおり残ってしまう。
-    ///   `components()` を使った以降の正規化・トラバーサル検証を、入力と保存値が一致する
-    ///   前提のまま安全に行うため、verbatim 形式はここで拒否する）
+    ///   許可境界の外へ抜けるパストラバーサルを拒否する。security.md）
+    /// - Windows の `\\?\` verbatim プレフィックスを含む（`PathBuf::push`/`components()` の
+    ///   正規化規則が変わり、`.`・`..` が判定を経ずに残る。入力と保存値が一致する前提で
+    ///   安全に検証するため、ここで拒否する）
     ///
     /// 非先頭の `.` セグメント・重複区切り文字・末尾区切り文字は [`GuestPath`] と同様に
     /// 読み飛ばして正規化し、保持する内部値・[`HostBindPath::as_path`] の戻り値の両方に
-    /// 反映する（`Path::components()` が持つ正規化規則に従う）。symlink の解決はここでは
-    /// 行わない（型ドキュメントの「検証範囲」を参照。実マウント時に provider 側で解決・
-    /// 境界確認する）。
+    /// 反映する。symlink の解決はここでは行わない（型ドキュメントの「検証範囲」を参照。
+    /// 実マウント時に provider 側で解決・境界確認する）。
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, TraitError> {
         use std::path::Component;
 
@@ -339,7 +325,7 @@ impl HostBindPath {
             if let Component::Prefix(prefix) = component {
                 // verbatim（`\\?\`・`\\?\UNC\`）プレフィックスは components()/push() の
                 // 正規化規則が非 verbatim パスと異なり、以降の `..` 検証・正規化の結果が
-                // 保存値と食い違う（Bugbot 指摘）。この型の検証範囲では区別して扱わず、
+                // 保存値と食い違う。この型の検証範囲では区別して扱わず、
                 // 単純に拒否する（型ドキュメント「拒否条件」を参照）。
                 if prefix.kind().is_verbatim() {
                     return Err(TraitError::new(
@@ -357,8 +343,7 @@ impl HostBindPath {
         }
         // `Path::components()` は非先頭の `.` セグメント・重複区切り文字・末尾区切り文字を
         // 読み飛ばした Component 列を返す（std のドキュメント）。verbatim プレフィックスは
-        // 上で拒否済みのため、ここで組み直しても入力と保存値は食い違わない（レビュー指摘:
-        // 正規化すると謳いながら元の path をそのまま保持していた不一致の是正）。
+        // 上で拒否済みのため、ここで組み直しても入力と保存値は食い違わない。
         let normalized: PathBuf = path.components().collect();
         Ok(Self(normalized))
     }
@@ -658,10 +643,9 @@ mod tests {
     /// 「detach 後は当該ボリュームを使う接続が無くなる」という契約を正しく反映するように
     /// する（AGENTS.md「テストとビヘイビア ID の対応」・REPAIR-12）。
     ///
-    /// レビュー指摘（PR #1077）の是正: 以前は状態を持たず常に成功を返していたため、
-    /// `NotFound`・`AlreadyExists` を要求する契約に違反する実装でもスタブ自身のテストが
-    /// 通ってしまっていた。`volumes` に create 済みのボリューム名を保持し、
-    /// `attachments` の値を [`VolumeSource`] に変更して `Bind` も含めた同一接続先の
+    /// 状態を持たないと `NotFound`・`AlreadyExists` を要求する契約に違反する実装でも
+    /// スタブ自身のテストが通ってしまう。そのため `volumes` に create 済みのボリューム名を保持し、
+    /// `attachments` の値を [`VolumeSource`] にして `Bind` も含めた同一接続先の
     /// 二重 attach を検出できるようにする。
     #[derive(Default)]
     struct StubVolumeProvider {
@@ -780,7 +764,7 @@ mod tests {
                 .lock()
                 .expect("attachments mutex must not be poisoned")
                 .remove(&(req.container_id().clone(), req.destination().clone()));
-            // レビュー指摘（PR #1077・Codex/Bugbot）の是正: HashMap::remove の戻り値
+            // HashMap::remove の戻り値
             // （取り除いたエントリの有無）を捨てず、対象の attach が存在しない場合は
             // VolumeProvider::detach のドキュメント契約どおり NotFound を返す。
             match removed {
@@ -972,8 +956,7 @@ mod tests {
     }
 
     /// PLUG-1: `HostBindPath` はドキュメントどおり、非先頭の `.` セグメント・重複区切り
-    /// 文字・末尾区切り文字を正規化して保持する（レビュー指摘の是正: 正規化を謳いながら
-    /// `as_path()` が元の未正規化パスをそのまま返していた不一致を機械照合する）。
+    /// 文字・末尾区切り文字を正規化して保持する（`as_path()` も正規化後の値を返すことを機械照合する）。
     #[test]
     fn plug1_host_bind_path_normalizes_dot_and_repeated_separators() {
         #[cfg(unix)]
@@ -1050,9 +1033,8 @@ mod tests {
     }
 
     /// PLUG-1: `HostBindPath` は Windows の `\\?\` verbatim プレフィックスを拒否する
-    /// （Bugbot 指摘の是正: verbatim 入力を `components()` で組み直すと `.`・`..` が
-    /// 正規化規則の違いで欠落し、保存値が入力と食い違っていた。ここでは受理せず拒否する
-    /// ことで、受理される値は常に入力と一致する保存値になることを保証する）。
+    /// （verbatim 入力を `components()` で組み直すと `.`・`..` が正規化規則の違いで欠落し、
+    /// 保存値が入力と食い違う。拒否することで、受理される値は常に入力と一致する保存値になる）。
     #[cfg(windows)]
     #[test]
     fn cri7_host_bind_path_rejects_verbatim_prefix() {
@@ -1069,9 +1051,8 @@ mod tests {
     /// 実装非依存の契約テスト（REPAIR-12: 挙動とテストの対応を機械照合する）。
     ///
     /// ここに置く関数は `&dyn VolumeProvider` を受け取り、実装の型を問わず同じ契約
-    /// （create/attach/detach/remove の状態遷移）を検証する。レビュー指摘（PR #1077）:
-    /// 従来はスタブ自身の実装を呼ぶだけのテストしか無く、将来の core 側実装が契約に
-    /// 違反しても検出できなかった。現時点で本契約テストを通る実装は
+    /// （create/attach/detach/remove の状態遷移）を検証する。スタブ自身の実装を呼ぶだけの
+    /// テストでは、将来の core 側実装が契約に違反しても検出できない。現時点で本契約テストを通る実装は
     /// [`super::StubVolumeProvider`] のみだが、関数を `&dyn VolumeProvider` 引数の形で
     /// 独立させたことで、将来の core 側実装（本 crate に実装を置く方針は module doc の
     /// 「core 側に実装を置く理由」を参照）が追加された際は同じ関数をそのまま呼んで契約を
@@ -1082,8 +1063,7 @@ mod tests {
 
         /// CRI-7: 同名のボリュームに対する 2 回目の `create` は
         /// [`ErrorCode::AlreadyExists`] を返す（[`VolumeProvider::create`] のドキュメント
-        /// 契約）。既存 doc 条件のうち契約テストが無かった項目を埋める対象
-        /// （レビュー指摘 PR #1077 で発覚した検証漏れの是正）。
+        /// 契約）。
         pub(crate) fn create_duplicate_returns_already_exists(provider: &dyn VolumeProvider) {
             let name = sample_volume_name();
             provider
@@ -1168,8 +1148,7 @@ mod tests {
         }
 
         /// CRI-7: 存在しないボリュームに対する `remove` は [`ErrorCode::NotFound`] を返す
-        /// （[`VolumeProvider::remove`] のドキュメント契約）。レビュー指摘（PR #1077）:
-        /// 状態を持たないスタブは常に成功していたため、この失敗条件を検証できていなかった。
+        /// （[`VolumeProvider::remove`] のドキュメント契約）。
         pub(crate) fn remove_missing_volume_returns_not_found(provider: &dyn VolumeProvider) {
             let name = sample_volume_name();
             let err = provider
@@ -1243,9 +1222,7 @@ mod tests {
         }
 
         /// CRI-7: 対応する attach が存在しない `detach` は [`ErrorCode::NotFound`] を返す
-        /// （[`VolumeProvider::detach`] のドキュメント契約）。レビュー指摘（PR #1077・
-        /// Codex/Bugbot）の是正: 状態を持たないスタブは `HashMap::remove` の戻り値を捨てて
-        /// 常に成功していたため、この失敗条件を検証できていなかった。
+        /// （[`VolumeProvider::detach`] のドキュメント契約）。
         pub(crate) fn detach_missing_attachment_returns_not_found(provider: &dyn VolumeProvider) {
             let destination = GuestPath::new("/data").expect("valid guest path");
             let err = provider

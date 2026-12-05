@@ -1,54 +1,25 @@
 //! `NetworkPlugin` 拡張点トレイト（TASK-4.3・CRI-7・PLUG-1・MS-0）。
 //!
-//! ネットワーク設定の制御面（bridge・veth・netns・ポート公開・DNAT の作成/削除）を
-//! 抽象化する拡張点。データパス（パケット転送そのもの）ではなく制御面の RPC なので、
-//! plugin 境界を越えるコストは許容範囲になる（PoC-13）。トレイト定義は本 crate（core）に
-//! 置くが、実装は本 crate には置かず、別プロセス plugin（`fandhe-container-plugin-net` 等。
-//! TASK-114）が担う。core 側の proxy（G8・TASK-107/114）が UDS＋長さ接頭辞フレームの
-//! RPC へ変換し、`Box<dyn NetworkPlugin>` として呼び出し側へ渡す（PLUG-1）。
+//! ネットワーク設定の制御面（bridge・veth・netns・ポート公開・DNAT の作成/削除）を抽象化する。
+//! 制御面の RPC なので plugin 境界を越えるコストは許容範囲（PoC-13）。実装は本 crate には置かず、
+//! 別プロセス plugin（`fandhe-container-plugin-net` 等。TASK-114）が担い、core 側の proxy
+//! （G8・TASK-107/114）が UDS＋長さ接頭辞フレームの RPC へ変換して呼び出し側へ渡す（PLUG-1）。
 //!
-//! # netsetup（PoC-15）粒度との対応
-//!
-//! CRI-7 の 2026-09-23 追記により、メソッド分割は PoC-15 の `netsetup` の操作粒度
-//! （`net-create`・`netns-create`・`veth-attach`・`publish-port`・`net-delete`）に
-//! そのまま対応づけられることが実機で確認されている。
-//!
-//! | netsetup（PoC-15） | メソッド | 単位 | 主な責務 | CRI 対応 |
-//! | ------------------ | -------- | ---- | -------- | -------- |
-//! | `net-create` | [`NetworkPlugin::create_network`] | ネットワーク | bridge・専用 nft テーブル（masquerade）・DNS ヘルパー | `SetUpPod` 相当 |
-//! | `netns-create` | [`NetworkPlugin::create_netns`] | コンテナ | 専用 netns の作成（lo の up を含む）。所属ネットワークを受け取り `net-delete` の追跡対象に加える | `SetUpPod` の一部 |
-//! | `veth-attach` | [`NetworkPlugin::attach`] | コンテナ | veth ペアの作成、bridge / netns への接続、アドレス・default route の設定 | `SetUpPod` の一部 |
-//! | `publish-port` | [`NetworkPlugin::publish_port`] | コンテナ | ポート公開（nft DNAT） | PortMapping |
-//! | （なし） | [`NetworkPlugin::unpublish_port`] | コンテナ | ポート公開 1 件の解除（DNAT の個別削除） | PortMapping の巻き戻し |
-//! | `net-delete` | [`NetworkPlugin::delete_network`] | ネットワーク | bridge・nft テーブル・関連 netns の一括削除 | `TearDownPod` 相当 |
-//!
-//! [`NetworkPlugin::detach`] は PoC-15 の `netsetup` には対応する操作粒度がない
-//! （PoC-15 はネットワーク単位の一括削除のみを実証した）。CNI の `DEL`・CRI の
-//! `StopPodSandbox`/`RemovePodSandbox` 相当のコンテナ単位の後始末として本トレイトが
-//! 独自に定義する。ポート公開（DNAT）→ veth → netns を逆順に解放し、
-//! [`NetworkPlugin::attach`] 前（netns のみ作成済み）でも呼び出せる。
-//!
-//! 分割の理由: ネットワーク単位とコンテナ単位のライフサイクルが異なるため、
-//! 単一メソッドに畳み込まずライフサイクル単位ごとに分ける。PoC-15 の実機実証で、
-//! この粒度でロールバックと冪等性の境界が引けることを確認している（CRI-7 追記）。
-//! DNS ヘルパーの起動・終了と `/etc/resolv.conf` の設定は `create_network` /
-//! `delete_network`（`SetUpPod` / `TearDownPod` 相当）に含まれ、DNS レジストリの更新は
-//! コンテナのライフサイクルイベント（`ContainerRuntime` 側の create/delete）にフックする
-//! 設計である。関連ビヘイビア: NET-1〜NET-5（bridge・veth・nft・DNS ヘルパー）。
-//! NET-11（netlink / nftables の自前実装）は plugin 実装側の関心事であり、本トレイトは
-//! 実装方式（netlink 直叩き・nft コマンド呼び出し等）に依存しない。
+//! メソッド分割は PoC-15 の `netsetup` の操作粒度（`net-create`・`netns-create`・`veth-attach`・
+//! `publish-port`・`net-delete`）に対応する（CRI-7 追記。対応は各メソッドの doc）。ネットワーク単位と
+//! コンテナ単位のライフサイクルが異なるため畳み込まず、この粒度でロールバックと冪等性の境界を引く。
+//! [`NetworkPlugin::detach`]・[`NetworkPlugin::unpublish_port`] は netsetup に対応する操作がなく独自に定義する。
+//! DNS ヘルパーの起動・終了と `/etc/resolv.conf` の設定は `create_network` / `delete_network` に含まれ、
+//! レジストリ更新は `ContainerRuntime` の create/delete にフックする設計（関連: NET-1〜NET-5）。
+//! 実装方式（NET-11: netlink / nftables の自前実装）は plugin 側の関心事で、トレイトは依存しない。
 //!
 //! # 未対応（スコープ外。#19・TASK-4.h1 と後続タスクへ引き継ぐ）
 //!
-//! - NET-6 の host / none モードは `NetworkPlugin` を経由しない。core の `LaunchNetworkMode`（`Host` / `Loopback` / `Attachable`）と
-//!   supervisor の起動経路が扱う（`docs/design/network-wiring.md` D5〜D8・#1870。config との突き合わせは #3058〔実装済み〕、
-//!   Loopback の netns は #3064〔実装済み〕、exec 直前の同期点での netns 素性の照合は #3206〔実装済み〕、pasta 構成の fd 2 本と合図は #1939〔実装済み〕、host モードの結線と構造化ログは #1873〔実装済み〕）
-//! - NET-9 の rootless ネットワーク（pasta 構成。確定済み〔Fandhe-AI/fandhe-container-spec#18〕）も `NetworkPlugin` を経由しない。
-//!   supervisor（core 側）が `crates/net` の関数で pasta を起動・監視・回収する（`docs/design/rootless-network.md`・#1935。実装は #1936〜#1940）
-//! - DNS ヘルパーのライフサイクルとレジストリ更新の詳細（NET-5・NET-7）、
-//!   `--add-host` / `--dns`（NET-12）、
-//!   ホスト側 bind IP の解釈（運ぶ口は任意指定の `host_ip` として足した。#2676）
-//! - 実装（TASK-114・G7 の net crate）と proxy（G8・TASK-107/114）
+//! - NET-6 の host / none と NET-9 の rootless（pasta 構成。確定済み〔Fandhe-AI/fandhe-container-spec#18〕）は
+//!   `NetworkPlugin` を経由せず、core の `LaunchNetworkMode` と supervisor が扱う
+//!   （`docs/design/network-wiring.md` D5〜D8・`docs/design/rootless-network.md`・#1935。rootless の実装は #1936〜#1940）。
+//! - DNS ヘルパーのライフサイクルとレジストリ更新の詳細（NET-5・NET-7）・`--add-host` / `--dns`（NET-12）・
+//!   ホスト側 bind IP の解釈（運ぶ口は任意指定の `host_ip`）・実装（TASK-114・G7 の net crate）と proxy（G8）
 //!
 //! シグネチャは人間のアーキテクチャレビュー（#19・TASK-4.h1）前の暫定版であり、
 //! 「確認済み」の確定仕様ではない（REPAIR-3）。
@@ -71,113 +42,44 @@ pub const MSG_UNPUBLISH_PORT_UNSUPPORTED: &str =
 ///
 /// # 契約
 /// 1. 実装は panic せず、すべての結果を `Result` で返す（coding-rust.md）。
-/// 2. 相手の応答を待つ処理（plugin RPC）は無期限に待たず、上限時間を超えたら
-///    [`ErrorCode::Timeout`] を返す（REPAIR-5）。既定タイムアウト値の決定は
-///    proxy 実装（G8・TASK-107/114）の責務であり、本トレイトは契約のみを定める。
-/// 3. `Send + Sync` を要求する。呼び出し側は `Arc<dyn NetworkPlugin>` として複数スレッド
-///    から共有できることを前提にしてよい。
-/// 4. 本 crate（core）にはこのトレイトの実装を置かない。実装は plugin 側にある
-///    （PLUG-1・TASK-114）。「実装済みを装わない」という REPAIR-3 の方針に基づく。
-/// 5. plugin の信頼境界（UDS の所有者・権限検証、別 UID からの接続切断等。
-///    PLUG-11・PLUG-12）はこのトレイトの外側、境界機構（`fandhe-container-plugin`）の
-///    責務であり、`NetworkPlugin` の呼び出し側はそれらが検証済みであることを
-///    前提にしてよい。
+/// 2. plugin RPC 等の応答待ちは無期限にせず、上限超過は [`ErrorCode::Timeout`]（REPAIR-5）。
+///    既定値は proxy 実装（G8・TASK-107/114）の責務。
+/// 3. `Send + Sync`・同期メソッド・ジェネリクスなし（dyn 互換。`Arc<dyn NetworkPlugin>` を複数スレッドで共有できる）。
+/// 4. 本 crate（core）に実装を置かない。実装は plugin 側にある（PLUG-1・TASK-114。REPAIR-3）。
+/// 5. plugin の信頼境界（UDS の所有者・権限検証、別 UID からの接続切断等。PLUG-11・PLUG-12）は
+///    境界機構（`fandhe-container-plugin`）の責務で、呼び出し側は検証済みを前提にしてよい。
 /// 6. **部分失敗時のロールバック**: [`Self::create_network`]・[`Self::create_netns`]・
-///    [`Self::attach`]・[`Self::publish_port`] が途中で失敗した場合、実装は作成済みの
-///    リソース（bridge・veth・nft テーブル・netns・DNAT ルール）を逆順に削除してから
-///    `Err` を返す（PoC-15 の 2026-09-24 修正に準拠）。[`Self::create_netns`] は netns
-///    作成後に lo の up を行うため、lo 設定が失敗した場合は作成済みの netns 自体を
-///    削除してから `Err` を返す。[`Self::publish_port`] は DNAT ルール追加後に失敗
-///    した場合、追加済みのルールを撤回してから `Err` を返す。撤回にも失敗した場合は
-///    [`ErrorCode::Internal`] を返し、`message` に残存資源を含める（fail-closed。
-///    呼び出し側はポート公開が残っている可能性があるものとして扱う）。ロールバックせず
-///    netns を残したまま `Err` を返すと、同じコンテナへの再試行が
-///    [`ErrorCode::AlreadyExists`]（契約 7）により恒久的に失敗するため、ロールバックは
-///    再試行可能性の前提でもある。
-/// 7. **二重作成の拒否**: 同名のネットワークや同じコンテナの netns が既にあれば
-///    [`ErrorCode::AlreadyExists`] を返す。前回の残骸を黙って再利用しない。
-/// 8. **前提違反**: 存在しないネットワークへの [`Self::create_netns`] / [`Self::attach`] /
-///    [`Self::publish_port`] / [`Self::detach`]、netns 未作成のコンテナへの
-///    [`Self::attach`]、netns が未作成、または既に [`Self::detach`] 済みのコンテナへの
-///    [`Self::detach`]、未 attach のコンテナへの [`Self::publish_port`] は
-///    [`ErrorCode::NotFound`] を返す。加えて [`Self::attach`]・
-///    [`Self::detach`] は、対象コンテナの netns が [`Self::create_netns`] で
-///    紐付けられたネットワーク（`CreateNetnsRequest::network`）と `req.network()` が
-///    一致しない場合、[`ErrorCode::FailedPrecondition`] を返す（異なるネットワークへの
-///    越境接続・越境解放を拒否し、[`Self::delete_network`] の追跡対象と実際の接続先の
-///    食い違いを防ぐ）。同様に [`Self::publish_port`] は、対象コンテナが
-///    [`Self::attach`] された際のネットワーク（`AttachRequest::network`）と
-///    `req.network()` が一致しない場合、[`ErrorCode::FailedPrecondition`] を返す
-///    （別ネットワークに属するコンテナ ID を渡して越境 DNAT を設定させないため）。
-///    [`Self::attach`] に関するこれらの判定は、対象コンテナが未 attach の場合にのみ
-///    行われる。既に attach 済みであれば契約 12 が優先し、これらより先に
-///    [`ErrorCode::AlreadyExists`] を返す。
-/// 9. **削除・解放はベストエフォートで続行**: [`Self::delete_network`]・[`Self::detach`]
-///    は個々の削除・解放に失敗しても残りを続け、1 件でも失敗があれば `Err`
-///    （[`ErrorCode::Internal`]。`message` に残存資源を含める。契約 6 の
-///    [`Self::publish_port`] と同じ fail-closed の表現）を返す（PoC-15 の `net-delete`
-///    に準拠。[`Self::detach`] も同じパターンを踏襲する）。
+///    [`Self::attach`]・[`Self::publish_port`] が途中で失敗したら、作成済みのリソース（bridge・
+///    veth・nft テーブル・netns・DNAT ルール）を逆順に削除してから `Err` を返す（PoC-15 の
+///    2026-09-24 修正に準拠）。撤回にも失敗したら [`ErrorCode::Internal`] で `message` に残存資源を
+///    含める（fail-closed。呼び出し側はポート公開が残っている可能性があるものとして扱う）。
+///    ロールバックせず netns を残したまま `Err` を返すと、同じコンテナへの再試行が
+///    [`ErrorCode::AlreadyExists`]（契約 7）で恒久的に失敗するため、再試行可能性の前提でもある。
+/// 7. **二重作成の拒否**: 同名のネットワーク・同じコンテナの netns が既にあれば
+///    [`ErrorCode::AlreadyExists`]（前回の残骸を黙って再利用しない）。
+/// 8. **前提違反**: 対象が存在しなければ [`ErrorCode::NotFound`]、対象コンテナが紐付いた
+///    ネットワークと `req.network()` が違えば [`ErrorCode::FailedPrecondition`]（越境接続・
+///    越境解放・越境 DNAT の拒否）。メソッドごとの前提は各 doc（attach は契約 12 が先）。
+/// 9. **削除・解放はベストエフォートで続行**: [`Self::delete_network`]・[`Self::detach`] は個々の
+///    失敗後も残りを続け、1 件でも失敗があれば `Err`（[`ErrorCode::Internal`]。`message` に残存資源を含める）。
 /// 10. **静的アドレスの検証**: [`Self::attach`] の `AttachRequest::address`
 ///     （[`AttachRequest::with_address`] 経由）が指定されている場合、実装は次を検証する。
-///     (a) 指定アドレスの prefix 長（`IpCidr::prefix_len`）が `req.network()` の
-///     [`Self::create_network`] 時のサブネット（`CreateNetworkRequest::subnet`）の
-///     prefix 長と一致すること。不一致であれば [`ErrorCode::InvalidArgument`] を返す
-///     （例: サブネットが `/24` のとき `/8` や `/32` を指定することはできない。
-///     prefix 長が異なると同じアドレス値でもサブネットの解釈が変わり、
+///     (a) prefix 長（`IpCidr::prefix_len`）が `req.network()` の [`Self::create_network`] 時の
+///     サブネット（`CreateNetworkRequest::subnet`）の prefix 長と一致すること。不一致なら
+///     [`ErrorCode::InvalidArgument`]（例: `/24` のサブネットに `/8` や `/32` は指定できない。
 ///     `AttachResponse::address` を経由して呼び出し側へ誤った境界情報が伝播するため）。
-///     (b) 指定アドレスが上記サブネットに含まれること。含まれない場合（アドレス
-///     ファミリの不一致を含む）、またはそのサブネットのネットワークアドレス・
-///     ブロードキャストアドレス・実装がゲートウェイとして使うアドレス等の
-///     ホスト割り当てに使えない予約アドレスであれば [`ErrorCode::InvalidArgument`]
-///     を返す（ゲートウェイと同じアドレスをコンテナに割り当てると、
-///     `AttachResponse::gateway` が指すホストとコンテナ自身が同じ IP になり
-///     default route の意味が崩れるため）。(c) 同一ネットワーク内の他コンテナが
-///     既にそのアドレスを使用中であれば [`ErrorCode::AlreadyExists`] を返す。
-///     アドレス未指定の場合は実装が動的に割り当てる（[`AttachRequest::with_address`] の
-///     doc のとおり）。動的に割り当てるアドレスも、(a)〜(b) と同じ制約
-///     （対象ネットワークのサブネット内・prefix 長一致・非予約）を満たさなければ
-///     ならない。これは新たな契約ではなく、(a)〜(b) が「実装が返す `AttachResponse`
-///     のアドレス」全般に適用される帰結である。
-/// 11. **ホストポートの二重公開の拒否**: [`Self::publish_port`] は、同じホスト側ポート
-///     番号とプロトコルの組が、ネットワーク・コンテナに関わらず既に公開済みであれば
-///     [`ErrorCode::AlreadyExists`] を返す。ホスト bind IP（任意の
-///     [`PublishPortRequest::host_ip`]）の有無にかかわらず、判定キーは
-///     `(host_port, protocol)` のみとする（緩めない）。[`Self::detach`]、
-///     [`Self::unpublish_port`]、または [`Self::delete_network`] で解放されたポートは
-///     再公開できる。
-/// 12. **二重 attach の拒否**: 既に [`Self::attach`] 済みのコンテナへの再度の
-///     [`Self::attach`] は、対象ネットワークが同一か別かを問わず
-///     [`ErrorCode::AlreadyExists`] を返し、状態（割り当て済みアドレス・attach
-///     済みネットワーク）を変更しない
-///     （[`crate::traits::volume_provider::VolumeProvider::attach`] の「同一コンテナへの
-///     二重 attach は `AlreadyExists`」と同じ扱い）。「対象ネットワークを問わず」を
-///     文字どおり満たすため、この判定は `req.network()` が [`Self::create_network`]
-///     済みかどうかや netns の紐付け（契約 8）の確認よりも前に行われる（契約 8 の
-///     [`ErrorCode::NotFound`] / [`ErrorCode::FailedPrecondition`] は、対象コンテナが
-///     まだ attach されていない場合にのみ適用される）。以前のアドレスを上書きせず
-///     `AlreadyExists` を返すことで、再 attach 時に前回のアドレスが割り当て済みの
-///     まま残る不整合を防ぐ。[`Self::detach`] 後の再 attach は前回のアドレスが
-///     解放されているため `Ok` になる（契約 9）。
-/// 13. **ポート公開の個別解除**（[`Self::unpublish_port`]。NET-3・CRI-2・PLUG-1）:
-///     前提違反は次の順で判定する。ネットワーク未作成は [`ErrorCode::NotFound`]、
-///     コンテナが未 attach なら [`ErrorCode::NotFound`]、attach 済みのネットワークと
-///     `req.network()` が違えば [`ErrorCode::FailedPrecondition`]（契約 8 と同じ越境の
-///     拒否）、一致する公開が記録されていなければ [`ErrorCode::NotFound`]。成功したら
-///     その公開の DNAT ルールと受け口の予約を解放し、解放した `(host_port, protocol)`
-///     は再公開できる（契約 11）。成功後の同じ要求は [`ErrorCode::NotFound`] になる
-///     （`Ok` を返さない。二重の [`Self::detach`] と同じ形で、「既に無い」と「今消した」を
-///     呼び出し側が区別できる）。ルールが残っていると確定している失敗はエラーを返し、
-///     公開の記録を保持する（同じ要求で再試行できる）。結果が不明な失敗（所有を証明
-///     できない場合を含む）は [`ErrorCode::Internal`] を返し、`message` に残った件数
-///     （"left behind"）を載せ、記録と受け口の予約を保持する（quarantine。解放は
-///     [`Self::delete_network`] だけが行う）。既定実装は [`ErrorCode::Unimplemented`]
-///     を返し、個別解除に対応しない plugin はそのままでよい。
-///
-/// メソッドは同期（`&self`、`async fn` を使わない）にし、ジェネリクスも持たない。
-/// dyn 互換（object safety）を保ち、async ランタイムへの依存を追加しない
-/// （依存最小方針。dependency-policy.md）。
+///     (b) 指定アドレスが上記サブネットに含まれること。含まれない場合（アドレスファミリの不一致を
+///     含む）、またはネットワークアドレス・ブロードキャストアドレス・実装がゲートウェイとして使う
+///     アドレス等の予約アドレスなら [`ErrorCode::InvalidArgument`]（ゲートウェイと同じアドレスを
+///     割り当てると `AttachResponse::gateway` が指すホストと同じ IP になり default route の意味が
+///     崩れるため）。(c) 同一ネットワーク内の他コンテナが使用中なら [`ErrorCode::AlreadyExists`]。
+///     未指定なら実装が動的に割り当てる。動的なアドレスも (a)〜(b) を満たさなければならない
+///     （新たな契約ではなく、実装が返す `AttachResponse` のアドレス全般に適用される帰結）。
+/// 11. **ホストポートの二重公開の拒否**: 詳細は [`Self::publish_port`] の doc。
+/// 12. **二重 attach の拒否**: 詳細は [`Self::attach`] の doc（判定は最初）。
+/// 13. **ポート公開の個別解除**: 詳細は [`Self::unpublish_port`] の doc。
 pub trait NetworkPlugin: Send + Sync {
-    /// ネットワーク（bridge・専用 nft テーブル・DNS ヘルパー）を作成する。
+    /// ネットワーク（bridge・専用 nft テーブル〔masquerade〕・DNS ヘルパー）を作成する。
     ///
     /// netsetup の `net-create` に対応し、CRI の `SetUpPod` 相当。前提: 同名の
     /// ネットワークが存在しないこと。存在する場合は [`ErrorCode::AlreadyExists`] を
@@ -202,60 +104,63 @@ pub trait NetworkPlugin: Send + Sync {
     /// veth ペアを作成し、bridge / netns へ接続してアドレス・default route を設定する。
     ///
     /// netsetup の `veth-attach` に対応し、`SetUpPod` の一部。前提（判定順）:
-    /// 対象コンテナが既に [`Self::attach`] 済みであれば、対象ネットワークが同一か
-    /// 別かを問わず最初に [`ErrorCode::AlreadyExists`] を返し状態を変更しない
-    /// （契約 12。以下の `req.network()` / netns の前提確認より先に判定する）。
-    /// 未 attach であれば続けて、`req.network()` が [`Self::create_network`] 済み
-    /// であること（未作成なら [`ErrorCode::NotFound`]）、対象コンテナの netns が
-    /// [`Self::create_netns`] 済みであること（未作成なら、`create_network` 未作成時
-    /// と同じ扱いとして [`ErrorCode::NotFound`]）を検証する。さらに、その netns が
-    /// [`Self::create_netns`] 呼び出し時に紐付けられたネットワーク
-    /// （`CreateNetnsRequest::network`）が `req.network()` と一致すること（不一致なら
-    /// [`ErrorCode::FailedPrecondition`]）。異なるネットワークに属する netns への接続を
-    /// 許すと、実際の接続先ネットワークと [`Self::delete_network`] が追跡する削除対象
-    /// ネットワークが食い違い、分離・後始末の契約が崩れるため。`req.address()` で
-    /// 静的アドレスが指定されている場合は prefix 長がサブネットと一致し、サブネット内・
-    /// 非予約（ネットワークアドレス・ブロードキャストアドレス・ゲートウェイのいずれでも
-    /// ない）・未使用であることを検証する（契約 10。prefix 長不一致・範囲外・予約
-    /// アドレスは [`ErrorCode::InvalidArgument`]、他コンテナが使用中なら
-    /// [`ErrorCode::AlreadyExists`]）。途中で失敗した場合は作成済みリソースを逆順に
-    /// 削除する（契約 6）。対応: NET-1・NET-2。
+    /// 1. 契約 12（二重 attach の拒否）: 対象コンテナが既に attach 済みであれば、対象ネットワークが
+    ///    同一か別かを問わず最初に [`ErrorCode::AlreadyExists`] を返し、状態（割り当て済みアドレス・
+    ///    attach 済みネットワーク）を変更しない（以下の確認より先に判定する。前回のアドレスが割り当て済みの
+    ///    まま残る不整合を防ぐ。[`crate::traits::volume_provider::VolumeProvider::attach`] の二重 attach と
+    ///    同じ扱い）。[`Self::detach`] 後の再 attach は前回のアドレスが解放されているため `Ok`（契約 9）。
+    /// 2. 未 attach なら、`req.network()` が [`Self::create_network`] 済みであること、対象コンテナの
+    ///    netns が [`Self::create_netns`] 済みであること（いずれも未作成なら [`ErrorCode::NotFound`]）。
+    /// 3. その netns が `create_netns` で紐付けられたネットワーク（`CreateNetnsRequest::network`）が
+    ///    `req.network()` と一致すること（不一致なら [`ErrorCode::FailedPrecondition`]。異なる
+    ///    ネットワークへの接続を許すと、接続先と [`Self::delete_network`] の追跡対象が食い違い、
+    ///    分離・後始末の契約が崩れるため）。
+    /// 4. `req.address()` の静的アドレスは契約 10（[`AttachRequest::with_address`]）のとおり検証する。
+    ///
+    /// 途中で失敗した場合は作成済みリソースを逆順に削除する（契約 6）。対応: NET-1・NET-2。
     fn attach(&self, req: &AttachRequest) -> Result<AttachResponse, TraitError>;
 
-    /// コンテナのポートをホスト側へ公開する（nft DNAT）。
+    /// コンテナのポートをホスト側へ公開する（nft DNAT。CRI の PortMapping に対応）。
     ///
     /// netsetup の `publish-port` に対応する。前提: `req.network()` が
     /// [`Self::create_network`] 済みで、対象コンテナが [`Self::attach`] 済みであること
     /// （いずれも未作成なら [`ErrorCode::NotFound`]）。加えて、対象コンテナが
     /// [`Self::attach`] された際のネットワーク（`AttachRequest::network`）が
     /// `req.network()` と一致すること（不一致なら [`ErrorCode::FailedPrecondition`]）。
-    /// 一致を要求しないと、別ネットワークに属するコンテナ ID を渡されても実装が
-    /// そのアドレスへ DNAT を設定でき、ネットワーク間の分離と [`Self::delete_network`]
-    /// が追跡する削除対象の食い違いを招く（[`Self::attach`] の契約 8 と同じ理由）。
+    /// 一致を要求しないと、別ネットワークのコンテナ ID を渡して越境 DNAT を設定でき、
+    /// ネットワーク間の分離と [`Self::delete_network`] の追跡対象が食い違う（契約 8 と同じ理由）。
     /// 宛先は生の IP アドレスではなく [`ContainerId`] で指定し、実装（plugin 側）が
-    /// attach 済みのアドレスへ解決する。これは PoC-15 との差分であり、ネットワーク外の
-    /// 任意ホストへ DNAT させる経路をトレイト境界で作らないための設計である
-    /// （#19 で確認する）。加えて、同じホスト側ポートとプロトコルの組がネットワーク・
-    /// コンテナに関わらず既に公開済みであれば [`ErrorCode::AlreadyExists`] を返す
-    /// （契約 11。ホスト bind IP は任意指定で、判定キーは常に
-    /// `(host_port, protocol)` のみ）。`host_ip` が `None` のときの意味は実装が決め、
-    /// 明示を要する実装は [`ErrorCode::Unimplemented`] を返してよい。
-    /// [`Self::detach`] / [`Self::delete_network`] で解放されたポートは再公開できる。DNAT ルール追加後に失敗した場合は追加済みの
-    /// ルールを撤回してから `Err` を返し、撤回にも失敗すれば [`ErrorCode::Internal`] を
-    /// 返す（契約 6）。対応: NET-4。
+    /// attach 済みのアドレスへ解決する。ネットワーク外の任意ホストへ DNAT させる経路を
+    /// トレイト境界で作らないための設計である（#19 で確認する）。
+    /// 契約 11: 同じホスト側ポートとプロトコルの組がネットワーク・コンテナに関わらず既に公開済みなら
+    /// [`ErrorCode::AlreadyExists`] を返す（ホスト bind IP は任意指定で、判定キーは常に
+    /// `(host_port, protocol)` のみ。緩めない）。[`Self::detach`]・[`Self::unpublish_port`]・
+    /// [`Self::delete_network`] で解放されたポートは再公開できる。`host_ip` が `None` のときの意味は
+    /// 実装が決め、明示を要する実装は [`ErrorCode::Unimplemented`] を返してよい。
+    /// DNAT ルール追加後に失敗した場合は追加済みのルールを撤回してから `Err` を返し、
+    /// 撤回にも失敗すれば [`ErrorCode::Internal`] を返す（契約 6）。対応: NET-4。
     fn publish_port(&self, req: &PublishPortRequest) -> Result<PortMapping, TraitError>;
 
     /// ポート公開 1 件を個別に解除する（DNAT ルールと受け口の予約の解放）。
     ///
-    /// [`Self::publish_port`] と対になる操作。呼び出し側は、公開の途中で失敗した
-    /// 操作（例: plugin-cri の `set_up_sandbox`）が、公開済みのポートをテーブル単位の
-    /// [`Self::delete_network`] に頼らず 1 件ずつ戻すために使う。前提・冪等性・失敗時の
-    /// 記録の扱いは契約 13。既定実装は [`ErrorCode::Unimplemented`]（固定文言
-    /// [`MSG_UNPUBLISH_PORT_UNSUPPORTED`]）を返し、成功を装わない（REPAIR-3）。
+    /// [`Self::publish_port`] と対になる操作（契約 13。NET-3・CRI-2・PLUG-1）。呼び出し側は、
+    /// 公開の途中で失敗した操作（例: plugin-cri の `set_up_sandbox`）が、公開済みのポートを
+    /// テーブル単位の [`Self::delete_network`] に頼らず 1 件ずつ戻すために使う。
+    /// - 前提違反は次の順で判定する。ネットワーク未作成・コンテナが未 attach は [`ErrorCode::NotFound`]、
+    ///   attach 済みのネットワークと `req.network()` が違えば [`ErrorCode::FailedPrecondition`]
+    ///   （契約 8 と同じ越境の拒否）、一致する公開が記録されていなければ [`ErrorCode::NotFound`]。
+    /// - 成功したらその公開の DNAT ルールと受け口の予約を解放し、解放した `(host_port, protocol)`
+    ///   は再公開できる（契約 11）。成功後の同じ要求は [`ErrorCode::NotFound`] になる（`Ok` を
+    ///   返さない。二重の [`Self::detach`] と同じ形で、「既に無い」と「今消した」を区別できる）。
+    /// - ルールが残っていると確定している失敗はエラーを返し、公開の記録を保持する（同じ要求で
+    ///   再試行できる）。結果が不明な失敗（所有を証明できない場合を含む）は [`ErrorCode::Internal`]
+    ///   を返し、`message` に残った件数（"left behind"）を載せ、記録と受け口の予約を保持する
+    ///   （quarantine。解放は [`Self::delete_network`] だけが行う）。
+    /// - 既定実装は [`ErrorCode::Unimplemented`]（固定文言 [`MSG_UNPUBLISH_PORT_UNSUPPORTED`]）を
+    ///   返し、個別解除に対応しない plugin はそのままでよい。成功を装わない（REPAIR-3）。
     ///
     /// PLUG-4 との関係: これは拡張点（PLUG-1）の 1 回限りの拡張で、plugin を足すために
-    /// core を書き換える変更ではない。nft のハンドル等の知識は plugin 側に閉じ、core には
-    /// 入らない。対応: NET-3・CRI-2。
+    /// core を書き換える変更ではない。nft のハンドル等の知識は plugin 側に閉じ、core には入らない。
     fn unpublish_port(
         &self,
         req: &UnpublishPortRequest,
@@ -296,7 +201,7 @@ pub trait NetworkPlugin: Send + Sync {
     /// `create_netns` の時点で追跡対象に入っているため回収できる。[`Self::detach`] 済みの
     /// コンテナは実装側の追跡対象から既に外れているため、削除対象に含まれない
     /// （二重削除の防止）。個々の削除に失敗しても残りの削除を続け、1 件でも失敗があれば
-    /// `Err` を返す（契約 9）。対応: NET-3・NET-5。
+    /// `Err` を返す（契約 9。PoC-15 の `net-delete` に準拠）。対応: NET-3・NET-5。
     fn delete_network(
         &self,
         req: &DeleteNetworkRequest,
@@ -1136,7 +1041,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     /// [`StubNetworkPlugin::create_netns`] が netns 名を決定的に導出するための
-    /// 変換規則（テスト用スタブ限定。P1 修正）。
+    /// 変換規則（テスト用スタブ限定）。
     ///
     /// 実際の plugin 実装が netns 名を `ContainerId` からどう導出するかは
     /// 人間のアーキテクチャレビュー（#19・TASK-4.h1）で確定する未確定事項であり、
@@ -1177,8 +1082,8 @@ mod tests {
     ///    (a)）。prefix 長が異なると、同じアドレス値でもサブネットの境界（ネットワーク
     ///    アドレス・ブロードキャストアドレスの位置）の解釈が変わり、かつ
     ///    `AttachResponse::address` を経由してその不一致な prefix 長がそのまま
-    ///    呼び出し側へ伝播してしまう（Codex P1 指摘。例: サブネットが `/24` の
-    ///    ネットワークに `/8` や `/32` を紛れ込ませられる経路になっていた）。
+    ///    呼び出し側へ伝播してしまう（例: サブネットが `/24` のネットワークに
+    ///    `/8` や `/32` を紛れ込ませられる）。
     /// 2. `address.addr()` が `subnet` に含まれること（契約 10 (b)）。アドレス
     ///    ファミリが異なる場合も [`IpCidr::contains`] が `false` を返すためここで
     ///    拒否される（IPv4 ネットワークへの IPv6 アドレス指定等）。
@@ -1186,11 +1091,9 @@ mod tests {
     ///    アドレス・ゲートウェイアドレス（[`subnet_gateway`]）のいずれとも一致しない
     ///    こと（契約 10 (b) の予約アドレス排除）。ゲートウェイと同じアドレスを
     ///    コンテナに割り当てると、`AttachResponse::gateway` が指すホストとコンテナ
-    ///    自身が同じ IP になり default route の意味が崩れる（Codex P1・Bugbot Low
-    ///    指摘）。
+    ///    自身が同じ IP になり default route の意味が崩れる。
     ///
-    /// 使用中かどうか（契約 10 (c)）は呼び出し側（`attach`）が `assigned_addresses`
-    /// を見て別途判定する。
+    /// 使用中かどうか（契約 10 (c)）は呼び出し側（`attach`）が `assigned_addresses` を見て別途判定する。
     fn validate_static_address(subnet: IpCidr, address: IpCidr) -> Result<(), TraitError> {
         if address.prefix_len() != subnet.prefix_len() {
             return Err(TraitError::new(
@@ -1330,7 +1233,7 @@ mod tests {
         /// `req.network()` のサブネットを参照するために `IpCidr` も保持する。
         networks: Mutex<HashMap<NetworkName, IpCidr>>,
         netns: Mutex<HashMap<ContainerId, NetworkName>>,
-        /// 導出済みの netns 名 → 所有コンテナ（P2 修正）。`derive_netns_name` の
+        /// 導出済みの netns 名 → 所有コンテナ。`derive_netns_name` の
         /// 仮規則は異なる `ContainerId`（例: `a.b` と `a_b`）を同じ `NetnsName` に
         /// 変換しうるため、`create_netns` はこのマップで衝突を検出して拒否する。
         netns_names: Mutex<HashMap<NetnsName, ContainerId>>,
@@ -1435,13 +1338,10 @@ mod tests {
                     "netns already exists for this container",
                 ));
             }
-            // P1 修正: 名前の導出を `netns.insert` より前に行う。導出（外部入力である
-            // `ContainerId` からの変換）が失敗しても追跡状態を汚さないようにするため
-            // （旧実装は insert 後に `.expect` しており、59 バイト以上の
-            // `ContainerId` や `.`・`_` を含む `ContainerId` で panic し、かつ
-            // netns が「作成済み」として残る不整合を招いていた）。
+            // 名前の導出を `netns.insert` より前に行う。導出（外部入力である
+            // `ContainerId` からの変換）が失敗しても追跡状態を汚さないため。
             let name = derive_netns_name(req.container())?;
-            // P2 修正: `derive_netns_name`（スタブ限定の仮規則）は `a.b` と `a_b` の
+            // `derive_netns_name`（スタブ限定の仮規則）は `a.b` と `a_b` の
             // ように異なる `ContainerId` を同じ `NetnsName` に変換しうる。導出名が
             // 他コンテナの netns 名と衝突する場合は、いずれの状態（`netns`・
             // `netns_names`）も変更する前に `AlreadyExists` で拒否する。
@@ -1462,8 +1362,8 @@ mod tests {
             // 問わず ErrorCode::AlreadyExists を返し、状態（assigned_addresses・
             // attached）を変更しない。「ネットワークを問わず」を文字どおり満たすため、
             // 対象ネットワークの存在確認や netns の紐付け確認より前に判定する
-            // （insert 前に判定することで、以前のアドレスが上書きされず割り当て済み
-            // のまま残る不整合〔Codex P1・Bugbot Low 指摘〕も防ぐ）。
+            // （insert 前に判定することで、前回のアドレスが上書きされず割り当て済み
+            // のまま残る不整合も防ぐ）。
             // VolumeProvider::attach の「二重 attach は AlreadyExists」と同じ扱いに揃える。
             if self
                 .attached
@@ -1585,8 +1485,7 @@ mod tests {
             // `Err` を返し、撤回にも失敗すれば `Internal` を返して message に残存資源を
             // 含める。このスタブは `set_fail_publish_port` が立っている間、まず
             // ルール相当の状態（`published`）を実際に積んでから撤回を試みることで、
-            // 「追加後に失敗する」契約 6 の経路を忠実に模擬する（旧実装はルールを
-            // 一切積まなかったため、撤回対象の状態そのものが存在しなかった）。
+            // 「追加後に失敗する」契約 6 の経路を忠実に模擬する。
             if self.fail_publish_port.load(Ordering::SeqCst) {
                 self.published
                     .lock()
@@ -1734,7 +1633,7 @@ mod tests {
             }
             netns.remove(req.container());
             drop(netns);
-            // P2 修正: netns 本体を解放したら、衝突検出用の逆引き（`netns_names`）
+            // netns 本体を解放したら、衝突検出用の逆引き（`netns_names`）
             // からも同じ名前を取り除く。`derive_netns_name` は決定的なので、
             // 作成時と同じ入力から同じ名前を再計算できる。
             if let Ok(name) = derive_netns_name(req.container()) {
@@ -1768,7 +1667,7 @@ mod tests {
                 .map(|(container, _)| container.clone())
                 .collect();
             for container in containers {
-                // P2 修正: netns_names（衝突検出用の逆引き）も netns 本体と一緒に
+                // netns_names（衝突検出用の逆引き）も netns 本体と一緒に
                 // 回収する（`derive_netns_name` は決定的なので再計算できる）。
                 if let Ok(derived) = derive_netns_name(&container) {
                     netns_names.remove(&derived);
@@ -2149,9 +2048,8 @@ mod tests {
         assert_eq!(err.code().as_str(), "ALREADY_EXISTS");
     }
 
-    /// P1 修正: `derive_netns_name` は `.`・`_` を含む有効な `ContainerId` を
-    /// panic せず決定的に変換する（旧実装は `netns.insert` 後に `.expect` しており、
-    /// この入力で panic していた）。
+    /// `derive_netns_name` は `.`・`_` を含む有効な `ContainerId` を
+    /// panic せず決定的に変換する。
     #[test]
     fn net1_derive_netns_name_replaces_dots_and_underscores() {
         let container = ContainerId::new("web.1_test").expect("valid container id");
@@ -2159,11 +2057,9 @@ mod tests {
         assert_eq!(name.as_str(), "netns-web-1-test");
     }
 
-    /// P1 修正: `derive_netns_name` は `IDENTIFIER_MAX_LEN`（64 バイト）を超える長さの
+    /// `derive_netns_name` は `IDENTIFIER_MAX_LEN`（64 バイト）を超える長さの
     /// `ContainerId` でも panic せず、`InvalidArgument` を返す（切り詰めによる
-    /// 異なる `ContainerId` 間の衝突を避けるため。旧実装は境界検証なしに文字列連結
-    /// するだけだったため、59 バイト以上の `ContainerId` で `NetnsName::new` の
-    /// 長さ検証に落ちて `.expect` が panic していた）。
+    /// 異なる `ContainerId` 間の衝突を避けるため）。
     #[test]
     fn net1_derive_netns_name_rejects_long_container_id() {
         let long_id = "a".repeat(200);
@@ -2173,7 +2069,7 @@ mod tests {
         assert_eq!(err.code().as_str(), "INVALID_ARGUMENT");
     }
 
-    /// P1 修正: `create_netns` は `.`・`_` を含む `ContainerId` では panic せず `Ok` を
+    /// `create_netns` は `.`・`_` を含む `ContainerId` では panic せず `Ok` を
     /// 返し、`NetnsStatus::name()` が導出規則どおりの具体値になる（名前導出は
     /// `netns.insert` より前に行われるため、導出に成功した場合のみ状態が変化する
     /// 契約が保たれる）。長すぎる `ContainerId` では名前導出が `Err` を返し、
@@ -2204,11 +2100,11 @@ mod tests {
             .expect_err("create_netns must not panic; it must reject a name that does not fit");
         assert_eq!(err.code().as_str(), "INVALID_ARGUMENT");
         // 導出は insert より前に行われるため、失敗した場合は netns に一切
-        // 記録が残らない（P1 修正の核心: 旧実装は insert 済みのまま panic していた）。
+        // 記録が残らない。
         assert_eq!(plugin.netns.lock().expect("lock netns").get(&long_id), None);
     }
 
-    /// P2 修正: `derive_netns_name`（スタブ限定の仮規則）は `a.b` と `a_b` のように
+    /// `derive_netns_name`（スタブ限定の仮規則）は `a.b` と `a_b` のように
     /// 異なる `ContainerId` を同じ `NetnsName` に変換しうる。`create_netns` は
     /// 導出名が既存の netns 名と衝突する場合、insert 前に `AlreadyExists` で拒否し、
     /// 追跡状態（`netns`）を汚さないことを確認する。
@@ -2318,9 +2214,8 @@ mod tests {
 
     /// 契約 12: 既に attach 済みのコンテナへの、同一ネットワークを指定した再 attach は
     /// `AlreadyExists`。状態（assigned_addresses・attached）が変化しないことも
-    /// 具体値で確認する（Codex P1・Bugbot Low 指摘: 旧実装は再 attach 時に
-    /// assigned_addresses へ新しいエントリを積み増すか、以前のアドレスが割り当て
-    /// 済みのまま残っていた）。
+    /// 具体値で確認する（再 attach で assigned_addresses へ新しいエントリを積み増さず、
+    /// 前回のアドレスが割り当て済みのまま残らない）。
     #[test]
     fn net2_attach_already_attached_to_same_network_is_already_exists() {
         let plugin = StubNetworkPlugin::new();
@@ -2445,7 +2340,7 @@ mod tests {
         );
     }
 
-    /// 契約 9・12: `detach` 後の再 attach は `Ok` になり、以前のアドレスが解放されて
+    /// 契約 9・12: `detach` 後の再 attach は `Ok` になり、前回のアドレスが解放されて
     /// いるため再利用される（同じコンテナが再び同じアドレスを取得する）。
     #[test]
     fn net1_attach_after_detach_reuses_released_address() {
@@ -2521,8 +2416,8 @@ mod tests {
     }
 
     /// 契約 10 (a): 静的アドレスの prefix 長がネットワークのサブネットの prefix 長と
-    /// 一致しない場合は `InvalidArgument`（Codex P1 指摘。`/24` のネットワークに
-    /// `/8` や `/32` を紛れ込ませられる経路になっていた）。
+    /// 一致しない場合は `InvalidArgument`（`/24` のネットワークに `/8` や `/32` を
+    /// 紛れ込ませない）。
     #[test]
     fn net1_attach_with_mismatched_prefix_length_is_invalid_argument() {
         let plugin = StubNetworkPlugin::new();
@@ -2685,7 +2580,7 @@ mod tests {
     }
 
     /// 契約 10 (b): ゲートウェイと同じ IPv4 静的アドレスを指定した `attach` は
-    /// `InvalidArgument`（Codex P1・Bugbot Low 指摘。ゲートウェイとコンテナが
+    /// `InvalidArgument`（ゲートウェイとコンテナが
     /// 同じ IP になり default route の意味が崩れるため）。
     #[test]
     fn net1_attach_with_gateway_as_static_address_is_invalid_argument() {
@@ -2802,8 +2697,7 @@ mod tests {
     /// 契約 10 の帰結（動的 IPAM）: `with_address` 未指定の `attach` が返す
     /// アドレスは、対象ネットワーク（`sample_network_name` とは別の
     /// `10.250.12.0/24`）のサブネット内・prefix 長一致であることを確認する
-    /// （旧実装は `sample_network_name` 用の固定値 `10.250.11.2/24` を無条件に
-    /// 返しており、別ネットワークではサブネット外の値になっていた）。
+    /// （固定値ではなく対象ネットワークのサブネットから選ばれる）。
     #[test]
     fn net1_attach_dynamic_address_is_within_target_network_subnet() {
         let plugin = StubNetworkPlugin::new();
@@ -3290,8 +3184,7 @@ mod tests {
     /// 返し、message に残存資源（ネットワーク名）を含める。配下の netns は
     /// ベストエフォートの回収が先に成功しているため削除済みのままだが、
     /// ネットワーク自体は `networks` に残り、同名での再作成が `AlreadyExists` に
-    /// なることで残存を確認できる（P1 修正: 旧実装は失敗注入時に状態を一切
-    /// 変更しておらず、契約 9 が要求する「残存資源」を再現できていなかった）。
+    /// なることで残存を確認できる（契約 9 が要求する「残存資源」の再現）。
     #[test]
     fn net3_delete_network_partial_failure_leaves_network_residual() {
         let plugin = StubNetworkPlugin::new();
@@ -3437,8 +3330,7 @@ mod tests {
     /// 契約 6 の後段: `publish_port` は DNAT ルール追加後に失敗し、撤回にも失敗した
     /// 場合、`Internal` を返し message に残存資源（ホスト側・コンテナ側ポート）を
     /// 含める。実際に `published` へルールが積まれた状態のまま残ることを具体値で
-    /// 検証する（P1 修正: 旧実装はルールを一切積まなかったため、撤回対象の状態も
-    /// 残存資源も再現できていなかった）。
+    /// 検証する。
     #[test]
     fn net4_publish_port_partial_failure_rollback_fails_leaves_residual() {
         let plugin = StubNetworkPlugin::new();
@@ -3805,8 +3697,7 @@ mod tests {
     /// 契約 9: `detach` は netns の解放に失敗すれば `Internal` を返し、message に
     /// 残存資源（netns）を含める。公開ポート・attach の解放はベストエフォートで
     /// 先に成功しているため削除済みのままだが、netns だけが追跡状態に残る
-    /// （P1 修正: 旧実装は失敗注入前に netns も含めてすべて削除していたため、
-    /// 契約 9 が要求する「残存資源」を再現できていなかった）。失敗注入を解除すると
+    /// （契約 9 が要求する「残存資源」の再現）。失敗注入を解除すると
     /// 同じ要求で再試行でき、残っていた netns も最終的に解放される。
     #[test]
     fn net3_detach_partial_failure_leaves_netns_residual() {

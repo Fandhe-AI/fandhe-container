@@ -14,9 +14,9 @@
 //! - マウント先は [`MountDestination`]（字句正規化・`..` 拒否）で検証する。`/proc` とその配下・`/sys` とその配下・`/dev`
 //!   そのものは覆い隠しになるため拒否する（`/sys` 配下は `readonly_paths` の RDONLY が子マウントに及ばず
 //!   書き込み可能のまま残るため。黙って読み取り専用へ丸めず拒否する。Docker の `--tmpfs` は受けるが本実装は
-//!   差がある。SEC-2・#2233。受け入れを広げる場合も必ず本 `push` を通すこと）。重複と件数上限（[`TMPFS_MAX_MOUNTS`]）も拒否する
+//!   差がある。SEC-2。受け入れを広げる場合も必ず本 `push` を通すこと）。重複と件数上限（[`TMPFS_MAX_MOUNTS`]）も拒否する
 //! - `/dev/shm` は暗黙の固定集合として常に載せる（オーナー判断 2・`docs/design/dev-default-mounts.md` 3.4・
-//!   TASK-29 追補・#1654）。[`TmpfsMountSet::ensure_default_dev_shm`] が、集合に `/dev/shm` が無いときだけ
+//!   TASK-29 追補）。[`TmpfsMountSet::ensure_default_dev_shm`] が、集合に `/dev/shm` が無いときだけ
 //!   既定（[`DEFAULT_DEV_SHM_SIZE_BYTES`]）の件を足す。`--shm-size` も `--tmpfs /dev/shm` も利用者の指定として
 //!   優先し、既定は足さない（同じマウント先に 2 枚重ねない）。`--tmpfs /dev/shm` でサイズを省くとカーネル既定になる。
 //!   既定の件も [`TMPFS_MAX_MOUNTS`] に数える。`--ipc=host` で足すかどうかは呼び出し側（supervisor）が決める
@@ -25,12 +25,14 @@
 //!
 //! # 未対応（REPAIR-3: 実装済みを装わない）
 //!
-//! `uid=`・`gid=`・`%` 指定・`suid` / `dev` の許可・OCI `mounts[]` からの tmpfs への変換（TASK-29 追補。#1910 の判断で bind 以外は拒否のまま。暗黙の `/dev/shm` に一致する項目は start が読み飛ばすだけで変換しない〔#2347 の A-2・#4717〕。許可表に無い tmpfs は拒否のまま。bind は `BindMountSet`）。
+//! `uid=`・`gid=`・`%` 指定・`suid` / `dev` の許可・OCI `mounts[]` からの tmpfs への変換（TASK-29 追補。#1910）。bind
+//! 以外は拒否のまま。暗黙の `/dev/shm` に一致する項目は start が読み飛ばすだけで変換しない〔#2347 の A-2〕。
+//! 許可表に無い tmpfs は拒否のまま。bind は `BindMountSet`。
 
 use crate::dev_mounts::ImplicitDevMount;
 use crate::oci_runtime::{CONFIG_MAX_PATH_BYTES, MountDestination};
 
-// `TmpfsMountFlags` は `nosuid`・`nodev` を常に付ける。暗黙の固定集合の定義が食い違ったらビルドを止める（#1657）。
+// `TmpfsMountFlags` は `nosuid`・`nodev` を常に付ける。暗黙の固定集合の定義が食い違ったらビルドを止める。
 const _: () =
     assert!(ImplicitDevMount::DevShm.attrs().nosuid && ImplicitDevMount::DevShm.attrs().nodev);
 use crate::traits::types::{ErrorCode, TraitError};
@@ -51,7 +53,7 @@ pub const DEV_SHM_PATH: &str = "/dev/shm";
 
 /// `--shm-size` 未指定時の `/dev/shm` の既定サイズ（64 MiB）。既定値の唯一の定義。
 ///
-/// Docker の既定 64 MiB と runc v1.5.2 の `size=65536k` に揃える（SUP-12・TASK-29 追補・#1654）。
+/// Docker の既定 64 MiB と runc v1.5.2 の `size=65536k` に揃える（SUP-12・TASK-29 追補）。
 pub const DEFAULT_DEV_SHM_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// [`TmpfsMountSet::ensure_default_dev_shm`] の結果（既定を足したかを呼び出し側のログ・報告へ渡す）。
@@ -164,7 +166,7 @@ impl TmpfsMountSpec {
     /// `--shm-size` 未指定時の既定の `/dev/shm`（[`DEFAULT_DEV_SHM_SIZE_BYTES`]・`noexec`・mode 1777）。
     pub fn default_dev_shm() -> Result<Self, TraitError> {
         let mut spec = Self::dev_shm(TmpfsSize::from_bytes(DEFAULT_DEV_SHM_SIZE_BYTES)?)?;
-        // 暗黙の固定集合の定義（Landlock 側のルールと共有。#1657）から属性を設定する。
+        // 暗黙の固定集合の定義（Landlock 側のルールと共有）から属性を設定する。
         let attrs = ImplicitDevMount::DevShm.attrs();
         spec.read_only = attrs.read_only;
         spec.exec = !attrs.noexec;
@@ -172,7 +174,7 @@ impl TmpfsMountSpec {
     }
 
     /// 表示・照合用の表現（`mode=1777,size=67108864`）。型付きフィールドからのみ組み立てる。カーネルへは
-    /// 渡さない（`crate::exec::mount_tmpfs` は新マウント API へ `mode`・`size` を型付きで渡す。SUP-12・TASK-169 追補・#1472）。
+    /// 渡さない（`crate::exec::mount_tmpfs` は新マウント API へ `mode`・`size` を型付きで渡す。SUP-12・TASK-169 追補）。
     pub fn data_string(&self) -> String {
         match self.size {
             Some(s) => format!("mode={:o},size={}", self.mode.bits(), s.bytes()),
@@ -204,7 +206,7 @@ impl TmpfsMountSet {
             return Err(invalid("tmpfs must not be mounted on /proc or below"));
         }
         // `/sys` 配下の利用者 tmpfs は sysfs を覆い隠し、`readonly_paths` の RDONLY（mount top のみ）が
-        // 子マウントへ及ばず書き込み可能のまま残る。黙って ro に丸めず拒否する（SEC-2・#2233）。
+        // 子マウントへ及ばず書き込み可能のまま残る。黙って ro に丸めず拒否する（SEC-2）。
         if dest == "/sys" || dest.starts_with("/sys/") {
             return Err(invalid("tmpfs must not be mounted on /sys or below"));
         }
@@ -236,7 +238,7 @@ impl TmpfsMountSet {
     /// `/dev/shm` が無ければ既定の件（64 MiB）を足す。何度呼んでも同じ結果になる（冪等）。
     ///
     /// 利用者の指定（`--shm-size`・`--tmpfs /dev/shm`）が既にあれば何もしない。supervisor の
-    /// `to_tmpfs_set` が `--ipc=host` 以外のときに呼ぶ（SUP-12・#1654）。件数上限は挿入の前に確かめる。
+    /// `to_tmpfs_set` が `--ipc=host` 以外のときに呼ぶ（SUP-12）。件数上限は挿入の前に確かめる。
     /// 既定の件は先頭へ挿入する。末尾へ足すと、先にある `/dev/shm/sub` を親が後から覆い隠すか
     /// 「親を子より後に指定」の不変条件に反するため。`/dev/shm` の親になりうる `/dev`・`/` は
     /// `push` と `MountDestination` で拒否済みなので、先頭挿入で親子順序は崩れない。
@@ -255,7 +257,7 @@ impl TmpfsMountSet {
         Ok(DevShmOrigin::Default)
     }
 
-    /// pod の共有 `/dev/shm`（保持役の tmpfs の複製。CRI-2・CORE-3・#4822）を載せる起動のために、既定の `/dev/shm` の件
+    /// pod の共有 `/dev/shm`（保持役の tmpfs の複製。CRI-2・CORE-3）を載せる起動のために、既定の `/dev/shm` の件
     /// （[`TmpfsMountSpec::default_dev_shm`] と同じ定義）だけを除いた集合を返す。
     ///
     /// 黙って共有の定義を差し替えない（fail-closed）: `/dev/shm` が無い（`--ipc=host`）・既定と違う（`--shm-size`・
@@ -264,7 +266,7 @@ impl TmpfsMountSet {
     ///
     /// 既定かどうかは定義の同値で判定する（集合は由来〔[`DevShmOrigin`]〕を持たない）。そのため既定と同じ定義の明示指定
     /// （`--shm-size 64m` 等）は既定と区別できず、pod の共有に置き換わる。大きさ・属性は同じで、違いは pod 内で共有される
-    /// ことだけ。`--pod-shm` を渡すのは CRI の経路（S3・#4823）で、kubelet はコンテナごとの `/dev/shm` の大きさを送らない。
+    /// ことだけ。`--pod-shm` を渡すのは CRI の経路（S3）で、kubelet はコンテナごとの `/dev/shm` の大きさを送らない。
     /// 由来の区別が要る呼び出し元ができたら、集合に由来を持たせる。
     pub fn without_default_dev_shm(&self) -> Result<Self, TraitError> {
         let default = TmpfsMountSpec::default_dev_shm()?;
@@ -300,7 +302,7 @@ impl TmpfsMountSet {
         Ok(out)
     }
 
-    /// `/dev/shm` を bind mount で受ける起動（許可リストの宛先。#4888・CRI-2・OCI-4）のために、既定の `/dev/shm` の件
+    /// `/dev/shm` を bind mount で受ける起動（許可リストの宛先。CRI-2・OCI-4）のために、既定の `/dev/shm` の件
     /// （[`TmpfsMountSpec::default_dev_shm`] と同じ定義）を 1 件だけ除いた実効の集合を返す（containerd v2.4.2 と同じく、bind が
     /// あれば暗黙の tmpfs を載せない）。
     ///
@@ -334,7 +336,7 @@ impl TmpfsMountSet {
 mod tests {
     use super::*;
 
-    /// CRI-2・OCI-4・SEC-1（#4888）: bind の `/dev/shm` のための実効集合。既定の `/dev/shm` だけを除き、既定と違う定義・配下の
+    /// CRI-2・OCI-4・SEC-1: bind の `/dev/shm` のための実効集合。既定の `/dev/shm` だけを除き、既定と違う定義・配下の
     /// tmpfs・他の件はそのまま残す（拒否は `check_against_tmpfs` が担う）。`/dev/shm` が無ければ変わらない。
     #[test]
     fn cri2_4888_without_default_dev_shm_lenient() {
@@ -377,7 +379,7 @@ mod tests {
         );
     }
 
-    /// CRI-2・CORE-3（#4822）: 既定の `/dev/shm` だけを除き、他の件の順序は保つ。`--shm-size`・`--tmpfs /dev/shm`・
+    /// CRI-2・CORE-3: 既定の `/dev/shm` だけを除き、他の件の順序は保つ。`--shm-size`・`--tmpfs /dev/shm`・
     /// `/dev/shm` が無い・配下の tmpfs は固定文言の `InvalidArgument`。
     #[test]
     fn cri2_4822_without_default_dev_shm() {
@@ -613,7 +615,7 @@ mod tests {
         assert_eq!(full.mounts().len(), 64);
     }
 
-    /// SUP-12・TASK-29 追補（#1654）: 空の集合へ既定の `/dev/shm`（64 MiB）を足す。
+    /// SUP-12・TASK-29 追補: 空の集合へ既定の `/dev/shm`（64 MiB）を足す。
     #[test]
     fn sup12_task29_default_dev_shm_added_when_unspecified() {
         assert_eq!(DEFAULT_DEV_SHM_SIZE_BYTES, 67_108_864);
@@ -630,7 +632,7 @@ mod tests {
         assert_eq!(set.mounts().len(), 1);
     }
 
-    /// SUP-12・TASK-29 追補（#1654）: 利用者の `--shm-size` が既定より優先される。
+    /// SUP-12・TASK-29 追補: 利用者の `--shm-size` が既定より優先される。
     #[test]
     fn sup12_task29_default_dev_shm_yields_to_shm_size() {
         let mut set = TmpfsMountSet::new();
@@ -647,7 +649,7 @@ mod tests {
         assert_eq!(shm[0].data_string(), "mode=1777,size=131072");
     }
 
-    /// SUP-12・TASK-29 追補（#1654）: `--tmpfs /dev/shm`（サイズ省略）も利用者の指定として扱う。
+    /// SUP-12・TASK-29 追補: `--tmpfs /dev/shm`（サイズ省略）も利用者の指定として扱う。
     #[test]
     fn sup12_task29_default_dev_shm_yields_to_tmpfs_flag() {
         let mut set = TmpfsMountSet::new();
@@ -658,7 +660,7 @@ mod tests {
         assert_eq!(set.mounts()[0].data_string(), "mode=1777");
     }
 
-    /// SUP-12・TASK-29 追補（#1654）: 既定は先頭へ入り、子 `/dev/shm/sub` との親子順序を保つ。
+    /// SUP-12・TASK-29 追補: 既定は先頭へ入り、子 `/dev/shm/sub` との親子順序を保つ。
     #[test]
     fn sup12_task29_default_dev_shm_inserted_before_child() {
         let mut set = TmpfsMountSet::new();
@@ -673,7 +675,7 @@ mod tests {
         assert_eq!(dests, ["/dev/shm", "/dev/shm/sub"]);
     }
 
-    /// SUP-12・TASK-29 追補（#1654）: 既定の件も上限 64 に数える。
+    /// SUP-12・TASK-29 追補: 既定の件も上限 64 に数える。
     #[test]
     fn sup12_task29_default_dev_shm_counts_toward_limit() {
         let mk = |n: usize| {

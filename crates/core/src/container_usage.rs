@@ -1,4 +1,4 @@
-//! コンテナの使用容量（bundle と rootfs）の読み取り専用計測（OCI-7・TASK-183・#2222）。
+//! コンテナの使用容量（bundle と rootfs）の読み取り専用計測（OCI-7・TASK-183）。
 //!
 //! `system df` の「コンテナ」行のために、`StateStore` に記録された全コンテナの bundle と、
 //! その `config.json` の `root.path` が指す rootfs の通常ファイルの見かけのサイズを集計する。
@@ -18,14 +18,11 @@
 //! （EMFILE・EIO 等）は黙殺せず `Internal` で返す。その他の OS は `Unimplemented`（fd 起点の走査と
 //! Windows のファイル ID による重複排除が未実装のため。OCI-7・SEC-1）。
 //!
-//! # 呼び出し文脈と排他
+//! # 排他と権限不足
 //!
-//! 読み取り専用。取るロックは `StateStore::list` の内部のものだけで、走査はロックの外で行う
-//! スナップショットである（走査中の create / delete とは整合しない。消えたエントリは飛ばす）。
+//! 読み取り専用。取るロックは `StateStore::list` の内部のものだけで、走査はロックの外で行うスナップショット
+//! （走査中の create / delete とは整合しない。消えたエントリは飛ばす）。
 //! oci の `ImageStoreGuard` を保持したまま呼ばない（重い走査で他の操作が Timeout する。REPAIR-5）。
-//!
-//! # 権限不足の扱い
-//!
 //! rootless では rootfs に subuid 所有の 0700 ディレクトリがあり得るため、読めなかった
 //! ディレクトリは全体を失敗させず `inaccessible_entries` に数える（過少計上は件数で示す）。
 //! 所有者専用の blob キャッシュを「過少計上せず失敗」とする oci 側とは前提が異なる。
@@ -473,7 +470,7 @@ mod tests {
         }
     }
 
-    /// pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+    /// pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
     struct Tmp(
         PathBuf,
         #[allow(dead_code)] // drop で後始末するための guard（#3434・REPAIR-12）。

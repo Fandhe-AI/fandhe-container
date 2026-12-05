@@ -1,34 +1,31 @@
-//! コンテナ用子 cgroup の `io.bfq.weight`（BFQ スケジューラの比例配分の重み）の検証・書き込み・読み戻し
-//! （SUP-13・CORE-4・TASK-170 追補・MS-9・#1534）。
+//! コンテナ用子 cgroup の `io.bfq.weight`（BFQ の比例配分の重み）の検証・書き込み・読み戻し（SUP-13・CORE-4・TASK-170
+//! 追補・MS-9）。
 //!
-//! # 役割
-//! `--blkio-weight` を `io.bfq.weight` があるときはそちらへ書くための部品。`io_weight` サブモジュールの
-//! `ContainerCgroup::set_blkio_weight` からだけ呼ばれ、単独の公開 API は持たない。
-//! 値は [`BfqWeight`]（検証済みの型）でしか表現できず、範囲外の値はカーネルへ渡らない。
+//! `--blkio-weight` を `io.bfq.weight` があるときはそちらへ書くための部品で、`io_weight` サブモジュールの
+//! `ContainerCgroup::set_blkio_weight` からだけ呼ばれ、単独の公開 API は持たない。値は
+//! [`BfqWeight`]（検証済みの型）でしか表現できず、範囲外の値はカーネルへ渡らない。
 //!
 //! # カーネル・runc の挙動（一次情報: `block/bfq-cgroup.c`・`bfq-iosched.h`、runc の `fs2/io.go`）
-//! - 値域は `1..=1000`（既定 100）で範囲外は `-ERANGE`。Docker の `--blkio-weight`（`10..=1000`）は
-//!   この値域に収まるため、`io.weight` 向けのような線形変換はせずそのまま書く（runc と同じ）
-//! - 書き込みは数値のみ（例 `500`）。新しいカーネルは `default N` も受け付けるが、古いカーネルの
-//!   `write_u64` は数値しか受け付けないため、両方で通る形を使う
+//! - 書き込みは数値のみ（例 `500`）。新しいカーネルは `default N` も受け付けるが、古いカーネルの `write_u64`
+//!   は数値しか受け付けないため、両方で通る形を使う
 //! - 読み戻しは新しいカーネルが `default N` の後に `MAJ:MIN N` 行が続く形、古いカーネルが `N` 単独。
 //!   解析は両方を受け付ける
-//! - ファイルがあることは「bfq の blkcg policy が登録されている」ことしか意味せず、どのデバイスが
-//!   実際に BFQ を使っているかまでは意味しない
+//! - ファイルがあることは「bfq の blkcg policy が登録されている」ことしか意味せず、どのデバイスが実際に BFQ
+//!   を使っているかまでは意味しない
 //!
 //! # 契約
-//! - ファイルが無い（`ENOENT`）ときは `Ok(None)` を返し、`io.weight` へのフォールバックは呼び出し側が決める。
-//!   `ENOENT` 以外の open 失敗（symlink の `ELOOP`・ディレクトリの `EISDIR`・権限不足等）はエラーで、
+//! - ファイルが無い（`ENOENT`）ときは `Ok(None)` を返し、`io.weight` へのフォールバックは呼び出し側が決める。`ENOENT`
+//!   以外の open 失敗（symlink の `ELOOP`・ディレクトリの `EISDIR`・権限不足等）はエラーで、
 //!   呼び出し側もフォールバックしない（fail-closed）
 //! - 書き込み先は保持している O_PATH ディレクトリ fd 起点の `openat`（`O_NOFOLLOW`）で、パスを再解決しない
-//! - 書き込み後に上限付きで読み戻し、値が要求と一致しなければ `FailedPrecondition`。読み戻しで失敗しても
-//!   巻き戻さない（`io_weight`・`io_max` と同じ契約）
-//! - 読み戻した内容はカーネル応答（外部入力）として `unwrap` / 添字アクセスなしで解析する
-//! - `unsafe` は持たない。待機を伴わないファイル I/O のみのためタイムアウトは設けない
+//! - 書き込み後に上限付きで読み戻し、値が要求と一致しなければ `FailedPrecondition`。
+//!   読み戻しで失敗しても巻き戻さない（`io_weight`・`io_max` と同じ契約）
+//! - 読み戻した内容はカーネル応答（外部入力）として `unwrap` / 添字アクセスなしで解析する。`unsafe` は持たない。
+//!   待機を伴わないファイル I/O のみのためタイムアウトは設けない
 //!
 //! # 未実装（REPAIR-3）
-//! - 保証するのは「値がファイルへ入ったこと」までで、配分に効くことは保証しない
-//! - デバイス別の重み（`--blkio-weight-device` 相当の `MAJ:MIN N` の書き込み）
+//! デバイス別の重み（`--blkio-weight-device` 相当の `MAJ:MIN N` の書き込み）。配分に効くことは保証せず、
+//! 保証するのは「値がファイルへ入ったこと」まで
 
 use std::fs::File;
 use std::io::Write as _;
@@ -46,6 +43,9 @@ pub const BFQ_WEIGHT_MAX: u16 = 1_000;
 const FILE_NAME: &str = "io.bfq.weight";
 
 /// 検証済みの `io.bfq.weight` 値。構築は検証付きコンストラクタのみ（不正値を表現できない）。
+///
+/// 値域は `1..=1000`（既定 100）で、範囲外はカーネルが `-ERANGE` で拒否する。Docker の `--blkio-weight`（`10..=1000`）は
+/// この値域に収まるため、`io.weight` 向けのような線形変換はせずそのまま書く（runc と同じ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BfqWeight {
     weight: u16,
@@ -171,7 +171,7 @@ pub(super) fn write_bfq_weight_at(
 mod tests {
     use super::*;
 
-    /// SUP-13・#1534: 重みの境界値と書き込み形式の完全一致。
+    /// SUP-13: 重みの境界値と書き込み形式の完全一致。
     #[test]
     fn sup13_issue1534_bfq_weight_bounds_and_serialize() {
         for bad in [0, 1001, u16::MAX] {
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(BfqWeight::new(500).unwrap().to_file_content(), "500");
     }
 
-    /// SUP-13・#1534: 読み戻し内容の解析（正常系と異常系）。
+    /// SUP-13: 読み戻し内容の解析（正常系と異常系）。
     #[test]
     fn sup13_issue1534_bfq_weight_parse() {
         let w = |n| BfqWeight::new(n).unwrap();

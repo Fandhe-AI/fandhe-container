@@ -1,12 +1,9 @@
-//! start 時の cgroup 手順（委譲スコープの記録 → mkdir → 制限の設定 → 参加フックの取得）を型で固定する
-//! （TASK-32 追補・#1716・MS-2。関連: CORE-1・CORE-3・CORE-4・OCI-6・SEC-1・REPAIR-3）。
+//! start 時の cgroup 手順を型で固定する（TASK-32 追補・MS-2。関連: CORE-1・CORE-3・CORE-4・OCI-6・SEC-1・REPAIR-3）。
 //!
-//! # 役割
-//! #1314 の決定（案 3-ii）では、create（CLI）は委譲スコープを記録せず、start の時点で supervisor が
-//! `detect` → スコープを状態記録へ追記 → `prepare`（`fc-<id>@<n>` を mkdir）→ 制限の設定 → `join_hook` を行う。
-//! 本モジュールはこの順序を、前段のトークンを値で消費する型の連鎖にして固定する。順序を入れ替えた呼び出しは
-//! コンパイルできない。特に「記録の前に mkdir する」と cgroup が delete に回収されずリークするため、
-//! 記録を最初の段にしている。
+//! create（CLI）は委譲スコープを記録せず、start の時点で supervisor が `detect` → スコープを状態記録へ追記 →
+//! `prepare`（`fc-<id>@<n>` を mkdir）→ 制限の設定 → `join_hook` を行う。本モジュールはこの順序を、
+//! 前段のトークンを値で消費する型の連鎖にして固定する。順序を入れ替えた呼び出しはコンパイルできない。
+//! 特に「記録の前に mkdir する」と cgroup が delete に回収されずリークするため、記録を最初の段にしている。
 //!
 //! ```text
 //! DelegatedCgroup::record_scope(store, observed)   -> CgroupScopeRecorded   （状態記録へ追記）
@@ -16,30 +13,16 @@
 //!   .into_join()                                   -> StartCgroup           （CgroupJoin の取得）
 //! ```
 //!
-//! # 呼び出し文脈・契約
-//! - 呼び出し元: start 経路の supervisor（`ProductionStartDeps::prepare_cgroup`。#1717・#1819）。fork の前に親で呼ぶ
-//!   （デバイス許可プログラムは cgroup にプロセスが入る前に付ける必要がある）
-//! - 既存の低レベル API（`prepare`・`join_hook`・`apply_default_device_policy`）は実機試験や exec 経路のために
-//!   `pub` のままだが、start の経路ではこの連鎖だけを使う
-//! - 失敗時の回収: 記録の後に落ちた場合、スコープは記録済みなので、作った cgroup は delete が記録の instance の
-//!   名前で回収する。記録の後・mkdir の前に落ちても delete は `NotPresent` で冪等に閉じる。`apply_limits`
-//!   以降の失敗では巻き戻さない（`prepare` の失敗時の巻き戻しは `prepare` 自身が行う）
-//! - 追記の後 `oci_runtime::start` の予約の前に、並行する delete が Created のレコードを消す競合がある。
-//!   このとき作った cgroup は記録が無くなるため、呼び出し元が [`StartCgroup::cgroup`] で `remove_child`
-//!   する（#1717 の責務）
-//! - 待機はストアの I/O とファイル I/O のみ。ストア側のタイムアウトは `StateStore` の契約 2 による
-//! - エラーは [`CgroupError`]。ストア由来のメッセージ（plugin が返しうる）は外へ流さず固定文言にする
-//!
-//! # 資源制限（#2019・TASK-29 追補。CORE-3・CORE-4・SUP-13）
-//! [`CgroupLimitPlan::with_resources`] で渡された [`ResourceLimitPlan`]（OCI `linux.resources` の memory・cpu・
-//! pids・blockIO を cgroup v2 の型へ変換したもの）は、段 3 の [`CgroupPrepared::apply_limits`] が書く。
-//! `enable_controllers` を呼べるのは退避済みの証明 [`Evacuated`] を持つ段 2 の結果だけなので、controller の
-//! 有効化と setter の呼び出しはここに置く。controller が委譲に無ければ `FailedPrecondition` で止まり、制限なしでは
-//! 起動しない（fail-closed）。
-//!
-//! # 未実装（REPAIR-3）
-//! - `memory.reservation`・`cpu.shares`・cpuset・hugetlb・`io.weight` のデバイス別・`unified`・`devices` は
-//!   パーサが未適用として拒否する（対応する setter が無い。追跡 issue は #2019 の PR 本文に記す）
+//! - 呼び出し元: start 経路の supervisor（`ProductionStartDeps::prepare_cgroup`）。fork の前に親で呼ぶ（デバイス許可プログラムは
+//!   cgroup にプロセスが入る前に付ける必要がある）
+//! - 既存の低レベル API（`prepare`・`join_hook`・`apply_default_device_policy`）は実機試験や exec 経路のために `pub` のままだが、
+//!   start の経路ではこの連鎖だけを使う
+//! - 失敗時の回収と並行 delete との競合は `record_scope` の doc、資源制限（TASK-29 追補。CORE-3・CORE-4・SUP-13）は `apply_limits`
+//!   の doc
+//! - 待機はストアの I/O とファイル I/O のみ（ストア側のタイムアウトは `StateStore` の契約 2）。エラーは [`CgroupError`]。
+//!   ストア由来のメッセージ（plugin が返しうる）は外へ流さず固定文言にする
+//! - 未実装（REPAIR-3）: `memory.reservation`・`cpu.shares`・cpuset・hugetlb・`io.weight` のデバイス別・`unified`・`devices`
+//!   はパーサが未適用として拒否する（対応する setter が無い。追跡 issue は #2019 の PR 本文に記す）
 
 use super::{
     AppliedMemoryLimits, BlkioWeightTarget, CgroupError, CgroupJoin, CgroupName, CgroupStep,
@@ -78,6 +61,12 @@ impl DelegatedCgroup {
     /// `Internal`（`cgroup_scope` を落とす plugin 実装の検出。この時点では mkdir していない）。
     /// instance は `observed.revision()` になり、標準の流れ（create の後の最初の書き込みで追記）では create の
     /// revision と一致する（トレイト契約 8）。
+    ///
+    /// 失敗時の回収: 記録の後に落ちた場合、スコープは記録済みなので、作った cgroup は delete が記録の instance
+    /// の名前で回収する。記録の後・mkdir の前に落ちても delete は `NotPresent` で冪等に閉じる。`apply_limits`
+    /// 以降の失敗では巻き戻さない（`prepare` の失敗時の巻き戻しは `prepare` 自身が行う）。追記の後 `oci_runtime::start`
+    /// の予約の前に、並行する delete が Created のレコードを消す競合がある。このとき作った cgroup
+    /// は記録が無くなるため、呼び出し元が [`StartCgroup::cgroup`] で `remove_child` する。
     pub fn record_scope<'a>(
         &'a self,
         store: &dyn StateStore,
@@ -117,38 +106,28 @@ impl DelegatedCgroup {
         })
     }
 
-    /// 回復後（`recover_interrupted_start` が予約を Created へ戻した後）に、記録済みの配置から連鎖を再開する
-    /// （段 1 の代わり。#2245・CORE-2・OCI-6・SEC-1）。
+    /// 回復後（`recover_interrupted_start` が予約を Created へ戻した後）に、記録済みの配置から連鎖を再開する（段 1
+    /// の代わり。CORE-2・OCI-6・SEC-1）。
     ///
-    /// 回復後のレコードは Created だが配置は記録済みのまま残り、[`Self::record_scope`] は記録済みを拒否する。
-    /// そのため delete と再作成なしに start し直す入口として、次の順で進める（順序は固定。破壊的な操作の前に
-    /// 照合と CAS を済ませる）:
+    /// 回復後のレコードは Created だが配置は記録済みのまま残り、[`Self::record_scope`] は記録済みを拒否する。そのため
+    /// delete と再作成なしに start し直す入口として、次の順で進める（順序は固定。破壊的な操作の前に照合と CAS
+    /// を済ませる）:
     ///
     /// 1. `observed` が Created・pid なし、かつ配置が記録済みであること（満たさなければ `FailedPrecondition`）
-    /// 2. 検出した委譲スコープが記録済みのスコープと **一致する**か、一致しなければ **記録し直す**（#4814。
-    ///    StateStore の契約 8 の記録し直し）。記録し直しは、記録のスコープを検証つきで開いて旧い
-    ///    `fc-<id>@<instance>` を何も止めずに消し（無ければそのまま）、不在の証跡（[`CgroupPlacementAbsence`]）を
-    ///    添えて `observed.revision()` での CAS で新しいスコープと書き込み直前の revision の組を書く（旧い配置を
-    ///    消してから新しい配置を書く）。旧い配置にプロセスが居る（回復していない）ときは何も止めず、ストアにも
-    ///    触れずに `FailedPrecondition`。書いた後に新しい配置になったことを照合する（食い違えば `Internal`）。
-    ///    新しい instance は使われたことのない revision のため残った cgroup は無く、手順 3・4 は飛ばす
-    /// 3. 一致したとき: `observed.revision()` での CAS で状態を書く（配置は契約 8 により引き継がれ、revision だけが
-    ///    進む）。並行する再開を、破壊的な手順 4 の前に直列化する。書いた後に配置が保たれていることを照合する
-    /// 4. 一致したとき: 残った `fc-<id>@<instance>` を fd 起点の削除経路で消す（`prepare` は同名の既存 cgroup を
-    ///    拒否するため）。プロセスが居る場合は kill せず、元の code を保って失敗する（止めるのは回復の責務）
-    ///
-    /// 記録し直しで消すのは、空であることを確かめた旧い cgroup だけである。後続の CAS が負けても（並行する再開・
-    /// 古い `observed`）、旧い配置は記録に残り、delete は `NotPresent` として扱う（何も止めていない）。
+    /// 2. 検出した委譲スコープが記録済みのスコープと **一致する**か、一致しなければ **記録し直す**（StateStore
+    ///    の契約 8。手順は `resume_recorded_scope_with` の doc）。記録し直した新しい instance は使われたことのない revision
+    ///    のため残った cgroup は無く、手順 3・4 は飛ばす
+    /// 3. 一致したとき: `observed.revision()` での CAS で状態を書く（配置は契約 8 により引き継がれ、revision だけが進む）。
+    ///    並行する再開を、破壊的な手順 4 の前に直列化する。書いた後に配置が保たれていることを照合する
+    /// 4. 一致したとき: 残った `fc-<id>@<instance>` を fd 起点の削除経路で消す（`prepare` は同名の既存 cgroup
+    ///    を拒否するため）。プロセスが居る場合は kill せず、元の code を保って失敗する（止めるのは回復の責務）
     ///
     /// 返る [`CgroupScopeRecorded`] の instance は、一致なら記録済みのまま、記録し直しなら新しい値で、以後は
     /// `.create_cgroup()` 以下を使う。
     ///
-    /// 残余: CAS で直列化した後も、先行する再開の `prepare` の後・launch の前に、後続の再開の手順 4 が先行の
-    /// 空の cgroup を消しうる。その場合、先行の参加フックは削除済みの cgroup へ参加できず（`cgroup.procs` への
-    /// 書き込みが失敗）、launch は fail-closed で失敗する（cgroup の外では起動しない）。
-    ///
-    /// CLI の `start` は毎回新しい一時 scope で supervisor を起動するため、実運用では検出スコープが記録済みと
-    /// 一致しないことが多く、手順 2 の記録し直しを通る（`docs/design/start-chain-resume.md`。#4779 の決定・案 B）。
+    /// 残余: CAS で直列化した後も、先行する再開の `prepare` の後・launch の前に、後続の再開の手順 4 が先行の空の cgroup
+    /// を消しうる。その場合、先行の参加フックは削除済みの cgroup へ参加できず（`cgroup.procs` への書き込みが失敗）、
+    /// launch は fail-closed で失敗する（cgroup の外では起動しない）。
     pub fn resume_recorded_scope<'a>(
         &'a self,
         store: &dyn StateStore,
@@ -162,6 +141,18 @@ impl DelegatedCgroup {
     }
 
     /// [`Self::resume_recorded_scope`] の本体。`remove_old` は記録し直しの前に旧い配置を消す関数（試験の継ぎ目）。
+    ///
+    /// 手順 2（記録し直し）: 記録のスコープを検証つきで開いて旧い `fc-<id>@<instance>`
+    /// を何も止めずに消し（無ければそのまま）、不在の証跡（[`CgroupPlacementAbsence`]）を添えて `observed.revision()` での CAS
+    /// で新しいスコープと書き込み直前の revision の組を書く（旧い配置を消してから新しい配置を書く）。
+    /// 旧い配置にプロセスが居る（回復していない）ときは何も止めず、ストアにも触れずに `FailedPrecondition`。
+    /// 書いた後に新しい配置になったことを照合する（食い違えば `Internal`）。
+    ///
+    /// CLI の `start` は毎回新しい一時 scope で supervisor を起動するため、実運用では検出スコープが記録済みと
+    /// 一致しないことが多く、手順 2 の記録し直しを通る（`docs/design/start-chain-resume.md`）。
+    ///
+    /// 記録し直しで消すのは、空であることを確かめた旧い cgroup だけである。後続の CAS が負けても
+    /// （並行する再開・古い `observed`）、旧い配置は記録に残り、delete は `NotPresent` として扱う（何も止めていない）。
     fn resume_recorded_scope_with<'a>(
         &'a self,
         store: &dyn StateStore,
@@ -184,7 +175,7 @@ impl DelegatedCgroup {
         };
         let scope = ContainerCgroupRemover::scope(self).map_err(|e| resume_error(&e))?;
         if scope.as_str() != placement.scope().as_str() {
-            // 旧い配置を消してから新しい配置を書く（契約 8 の記録し直し。#4814）。
+            // 旧い配置を消してから新しい配置を書く（契約 8 の記録し直し）。
             remove_old(observed.id(), placement).map_err(|e| absence_error(&e))?;
             let absent = CgroupPlacementAbsence::confirmed(placement.clone());
             let updated = store
@@ -277,7 +268,7 @@ impl<'a> CgroupScopeRecorded<'a> {
         &self.placement
     }
 
-    /// 追記後のレコード。`oci_runtime::start` に渡す revision はこれの `revision()` である（#1717）。
+    /// 追記後のレコード。`oci_runtime::start` に渡す revision はこれの `revision()` である。
     pub fn record(&self) -> &StateRecord {
         &self.record
     }
@@ -312,7 +303,7 @@ impl CgroupPrepared<'_> {
         &self.cgroup
     }
 
-    /// 退避済みの証明。`enable_controllers` を呼ぶ段（`apply_limits`。#2019）が使う。
+    /// 退避済みの証明。`enable_controllers` を呼ぶ段（`apply_limits`）が使う。
     pub fn evacuation_proof(&self) -> &Evacuated {
         &self.evacuated
     }
@@ -324,8 +315,14 @@ impl CgroupPrepared<'_> {
 
     /// `plan` に従って制限を設定する（段 3）。デバイス許可プログラム（rootful では適用、rootless では
     /// `NotApplied(Rootless)` を結果として返す。SEC-1）の後、`plan` に資源制限があれば必要な controller を
-    /// 有効化して memory → cpu → pids → blkio weight → io.max（デバイス順）の順に書く（#2019）。
+    /// 有効化して memory → cpu → pids → blkio weight → io.max（デバイス順）の順に書く。
     /// 失敗しても巻き戻さない（delete が回収する）。
+    ///
+    /// 資源制限（TASK-29 追補。CORE-3・CORE-4・SUP-13）: [`CgroupLimitPlan::with_resources`] で渡された [`ResourceLimitPlan`]（OCI
+    /// `linux.resources` の memory・cpu・pids・blockIO を cgroup v2 の型へ変換したもの）をここで書く。`enable_controllers`
+    /// を呼べるのは退避済みの証明 [`Evacuated`] を持つ段 2 の結果だけなので、controller の有効化と setter
+    /// の呼び出しはここに置く。controller が委譲に無ければ `FailedPrecondition` で止まり、
+    /// 制限なしでは起動しない（fail-closed）。
     pub fn apply_limits(
         self,
         recorder: &OpRecorder,
@@ -381,7 +378,7 @@ impl CgroupPrepared<'_> {
     }
 }
 
-/// 設定する制限の計画。デバイス許可の経路と、OCI `linux.resources` 由来の資源制限（#2019）を持つ。
+/// 設定する制限の計画。デバイス許可の経路と、OCI `linux.resources` 由来の資源制限を持つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CgroupLimitPlan {
@@ -513,7 +510,7 @@ mod tests {
     impl TmpDir {
         fn new(tag: &str) -> Self {
             // pid＋nanos の名前を create_dir_all せず、排他作成の ScratchDir の子（0700。状態ルートの祖先は
-            // group / others 書き込み不可でなければならない）を使う（#3478・REPAIR-12）。
+            // group / others 書き込み不可でなければならない）を使う（REPAIR-12）。
             let (scratch, p) =
                 crate::test_support::scratch_child(&format!("fandhe-start-chain-{tag}"), "d");
             Self(p, scratch)
@@ -726,8 +723,8 @@ mod tests {
             .unwrap()
     }
 
-    /// CORE-2・OCI-6・REPAIR-4（#2245）: 回復（予約 → Created）の後、delete なしで同じ配置から連鎖を再開できる。
-    /// 配置は変わらず revision だけが進み、回復結果は構造化ログの 1 行になり、`record_scope` は従来どおり拒否する。
+    /// CORE-2・OCI-6・REPAIR-4: 回復（予約 → Created）の後、delete なしで同じ配置から連鎖を再開できる。
+    /// 配置は変わらず revision だけが進み、回復結果は構造化ログの 1 行になり、`record_scope` は拒否する。
     #[test]
     fn core2_oci6_2245_resume_recorded_scope_keeps_placement_after_recovery() {
         let t = TmpDir::new("resume");
@@ -791,7 +788,7 @@ mod tests {
         assert!(!t.0.join("fc-web@0").exists());
     }
 
-    /// CORE-2・SEC-1（#2245）: 再開の前提が崩れていれば、ストアの revision も配置も変えずに
+    /// CORE-2・SEC-1: 再開の前提が崩れていれば、ストアの revision も配置も変えずに
     /// `FailedPrecondition`（段は `ResumeScope`）で拒否する。
     #[test]
     fn core2_2245_resume_recorded_scope_rejects_unmet_preconditions() {
@@ -886,7 +883,7 @@ mod tests {
         }
     }
 
-    /// CORE-2・OCI-6・SEC-1・PLUG-1（#4814）: 検出スコープが記録と違っても、旧い配置を消して不在を確かめた後なら、
+    /// CORE-2・OCI-6・SEC-1・PLUG-1: 検出スコープが記録と違っても、旧い配置を消して不在を確かめた後なら、
     /// CAS で新しいスコープと書き込み直前の revision の組へ記録し直して再開する（旧い配置を消してから書く）。
     /// 古い `observed` では消した後の CAS で負け、記録は変わらない。
     #[test]
@@ -962,7 +959,7 @@ mod tests {
         assert_eq!(matched.placement(), &want);
     }
 
-    /// CORE-3・SEC-1（#2245）: 配置を落とすストアは `Internal` で検出し、cgroup に触れない。
+    /// CORE-3・SEC-1: 配置を落とすストアは `Internal` で検出し、cgroup に触れない。
     #[test]
     fn core2_2245_resume_recorded_scope_detects_store_dropping_placement() {
         let t = TmpDir::new("resume-drop");

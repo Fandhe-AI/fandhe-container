@@ -1,35 +1,30 @@
-//! コンテナ用子 cgroup の `io.max`（デバイス単位の I/O 絶対値スロットル）の検証・書き込み・読み戻し
-//! （SUP-13・TASK-170.2・MS-9・#533）。
+//! コンテナ用子 cgroup の `io.max`（デバイス単位の I/O
+//! 絶対値スロットル）の検証・書き込み・読み戻し（SUP-13・TASK-170.2・MS-9）。
 //!
-//! # 役割
-//! 親モジュール [`super`]（委譲 cgroup 検出・子 cgroup 作成。TASK-32.1）が作った
-//! [`ContainerCgroup`] に対し、`io.max` へ `"<MAJ:MIN> rbps= wbps= riops= wiops="` を 1 デバイス分
-//! 書く。デバイスは [`BlockDevice`]（`dev_t` 幅を検証した数値 2 つ）、上限は [`IoMax`]（検証済みの型）
-//! でしか表現できず、呼び出し元の文字列を連結しないため、改行・空白・追加キーの混入で別デバイスや
-//! 別設定を書かせる経路はない。
+//! 親モジュール [`super`] が作った [`ContainerCgroup`] に対し、`io.max` へ `"<MAJ:MIN> rbps= wbps= riops= wiops="` を 1
+//! デバイス分書く。デバイスは [`BlockDevice`]（`dev_t` 幅を検証した数値 2 つ）、上限は
+//! [`IoMax`]（検証済みの型）でしか表現できず、呼び出し元の文字列を連結しないため、
+//! 改行・空白・追加キーの混入で別デバイスや別設定を書かせる経路はない。
 //!
-//! # 呼び出し文脈・契約
-//! - 呼び出し元: start の cgroup 連鎖（`start_chain` の `apply_limits`。OCI `linux.resources.blockIO` の
-//!   throttle の反映。TASK-29 追補・#2019）。CLI の `--device-read-bps` 等の受け付けは TASK-170.3・#534
-//! - 前提: 親 cgroup の `cgroup.subtree_control` で `io` controller が有効化済み
-//!   （[`super::DelegatedCgroup::enable_controllers`]）。未有効なら `io.max` が存在せず `FailedPrecondition`
-//! - 書き込み先は保持している O_PATH ディレクトリ fd 起点の `openat`（`O_NOFOLLOW`）で、
-//!   パス文字列から cgroup を再解決しない（TOCTOU・symlink 対策）
-//! - 1 回の呼び出しは 1 デバイス。複数デバイスは呼び出し側が繰り返す。途中で失敗しても巻き戻さない
-//!   （子 cgroup は空で、呼び出し側が `remove_child` で削除する前提。`set_memory_limits` と同じ契約）
+//! - 呼び出し元: start の cgroup 連鎖（`start_chain` の `apply_limits`。OCI `linux.resources.blockIO` の throttle の反映。TASK-29
+//!   追補・#2019）。CLI の `--device-read-bps` 等の受け付けは TASK-170.3・#534
+//! - 前提: 親 cgroup の `cgroup.subtree_control` で `io` controller が有効化済み（[`super::DelegatedCgroup::enable_controllers`]）。
+//!   未有効なら `io.max` が存在せず `FailedPrecondition`
+//! - 書き込み先は保持している O_PATH ディレクトリ fd 起点の `openat`（`O_NOFOLLOW`）で、パス文字列から cgroup
+//!   を再解決しない（TOCTOU・symlink 対策。TASK-32.1 と同じ姿勢）
+//! - 1 回の呼び出しは 1 デバイス。複数デバイスは呼び出し側が繰り返す。途中で失敗しても巻き戻さない（子 cgroup
+//!   は空で、呼び出し側が `remove_child` で削除する前提。`set_memory_limits` と同じ契約）
 //! - 書き込み後に上限付き（[`super::SMALL_FILE_LIMIT`]）で読み戻し、要求値と一致しなければ
 //!   `FailedPrecondition`（fail-closed）。1 コンテナの子 cgroup に設定するデバイス数は少数の想定で、
 //!   読み戻しが上限を超える場合もエラーになる（黙って切り詰めない）
 //! - 読み戻した内容はカーネル応答（外部入力）として `unwrap` / 添字アクセスなしで解析する。
-//!   カーネルは全項目が既定（`max`）のデバイス行を出力しないため、対象デバイスの行が無い場合は
-//!   「4 値すべて `max`」として扱う
-//! - 存在しないデバイス・ディスク全体でないデバイスの指定はカーネルが `ENODEV` で拒否し、
-//!   `InvalidArgument` として返す
+//!   カーネルは全項目が既定（`max`）のデバイス行を出力しないため、対象デバイスの行が無い場合は「4 値すべて
+//!   `max`」として扱う
 //! - `unsafe` は持たない。待機を伴わないファイル I/O のみのためタイムアウトは設けない
 //!
 //! # 未実装（REPAIR-3）
-//! - `--blkio-weight`（比例配分の重み）は絶対値スロットルの `io.max` では表現できない。cgroup v2 での
-//!   実体は `io.weight` で、`io_weight` サブモジュールが担う（TASK-170.4）。本モジュールは `io.max` のみを扱う
+//! - `--blkio-weight`（比例配分の重み）は絶対値スロットルの `io.max` では表現できない。cgroup v2 での実体は `io.weight` で、
+//!   `io_weight` サブモジュールが担う（TASK-170.4）。本モジュールは `io.max` のみを扱う
 //! - OCI `linux.resources.blockIO` の反映は #2019 で入った（`ResourceLimitPlan`）。`weightDevice`（デバイス別の
 //!   `io.weight`）は未対応で、パーサが未適用として拒否する
 
@@ -263,7 +258,7 @@ impl ContainerCgroup {
     /// 子 cgroup の `io.max` へ 1 デバイス分を書き込み、読み戻して検証した値を返す（SUP-13・TASK-170.2）。
     ///
     /// `io` controller が親で有効化されていない場合は `FailedPrecondition`。存在しない・ディスク全体で
-    /// ないデバイスは `InvalidArgument`。
+    /// ないデバイスはカーネルが `ENODEV` で拒否し、`InvalidArgument` として返す。
     ///
     /// open・write・読み戻し・事前検証のどこで失敗しても、成功・失敗の件数と所要時間を `recorder` へ
     /// 操作名 `cgroup.set_io_max` で記録する（REPAIR-4。全終了経路。`set_io_weight` と同じ形）。
@@ -461,7 +456,7 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn scratch(tag: &str) -> (crate::scratch_root::ScratchDir, std::path::PathBuf) {
-        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         crate::test_support::scratch_child(&format!("fc-iomax-{tag}"), "d")
     }
 

@@ -1,78 +1,29 @@
-//! コンテナ用 cgroup への既定のデバイス許可プログラムの適用と、rootless では適用しない結果の返却
-//! （TASK-32 追補・MS-2・#1680・SEC-1・CORE-1・CORE-4。関連: CORE-6・SEC-5・GPU-4・REPAIR-3・REPAIR-4）。
+//! コンテナ用 cgroup への既定のデバイス許可プログラムの適用と、rootless では適用しない結果の返却（TASK-32
+//! 追補・MS-2・SEC-1・CORE-1・CORE-4。関連: CORE-6・SEC-5・GPU-4・REPAIR-3・REPAIR-4）。
 //!
-//! # 役割
-//! [`ContainerCgroup::apply_default_device_policy`] が入口。OCI default devices と pty だけを許可する
-//! `BPF_PROG_TYPE_CGROUP_DEVICE` のプログラム（`device` サブモジュールの `DeviceProgram`。#1678）を、
-//! `sys::bpf`（#1679）のラッパーでロード・アタッチし、`BPF_PROG_QUERY` で付いたことを照合する。
-//! GPU 以外のコンテナでも許可リスト外のデバイスノードを開けなくするための層（SEC-1）。
+//! [`ContainerCgroup::apply_default_device_policy`] が入口。OCI default devices と pty だけを許可する `BPF_PROG_TYPE_CGROUP_DEVICE`
+//! のプログラム（`device` サブモジュールの `DeviceProgram`）を、`sys::bpf` のラッパーでロード・アタッチし、`BPF_PROG_QUERY`
+//! で付いたことを照合する。GPU 以外のコンテナでも許可リスト外のデバイスノードを開けなくするための層（SEC-1）。
 //!
-//! # 呼び出し文脈・契約
 //! - 呼び出し元: start 経路。`IsolationPrivilege` からの [`DevicePolicyMode`] の決定（`From` 実装）と
-//!   `cgroups::CgroupPrepared::apply_limits` の制限の段（#1716）は実装済みで、supervisor の `prepare_cgroup` が
-//!   `apply_limits` 経由で呼ぶ（#1717・#1819）。GPU の `deviceNodes` を足したプログラムでの再利用（#562）は、
-//!   内部の `apply_device_policy_at` に別の `DeviceProgram` を渡す形で行う
-//! - コンテナのプロセスが cgroup に入る（`CgroupJoin` 段）**前**に、cgroup を作った runtime 側のプロセスから
-//!   呼ぶ。コンテナ側の seccomp は `bpf` を拒否するため、子プロセスからは呼べない
-//! - 付けたプログラムは子孫の cgroup（exec 用の `exec-*`）にも効く。attach flags は 0 固定のため、子孫で
-//!   上書きも追加もできない（子孫へのアタッチは `EPERM`）
-//! - 祖先のプログラムとの関係（PR #1705 事後監査 P3-2・SEC-1・CORE-4）: 実効集合は
-//!   `compute_effective_progs`（v6.12 `kernel/bpf/cgroup.c`）が、自身にプログラムがあれば以降の祖先は
-//!   `BPF_F_ALLOW_MULTI` のものだけを足す形で作る。このため祖先が `BPF_F_ALLOW_MULTI` で付けたもの
-//!   （systemd のデバイス制限等）は残り、本プログラムと両方が評価される（どちらかが拒否すれば拒否）。
-//!   祖先が flags 0 で持つ場合は本アタッチが `EPERM` で失敗する。祖先が `BPF_F_ALLOW_OVERRIDE` で付けた
-//!   ものは本アタッチで実効集合から外れ、本 cgroup と子孫では本プログラム（OCI default devices と pty の
-//!   許可リスト）だけが効く。つまり委譲された cgroup より上位の `BPF_F_ALLOW_OVERRIDE` の制限は上書き
-//!   しうる。これは「上書きを許す」と付けた側が宣言した挙動として受け入れる方針とし、
-//!   `BPF_F_QUERY_EFFECTIVE` による実効集合の確認は行わない（`sys::bpf` の問い合わせは自 cgroup に
-//!   付いたものだけを数え、事前問い合わせの「数 0 でなければ拒否」もこの意味で判定する）
-//! - `BPF_PROG_ATTACH` を使い `BPF_LINK_CREATE` は使わない。プログラムの fd を閉じても外れず、cgroup の
-//!   削除で外れる（常駐デーモンを持たない CORE-1）
-//! - 1 つの cgroup につき 1 回だけ呼ぶ。同じ cgroup に flags 0 のプログラムがあるとアタッチは黙って置き換える
-//!   ため、アタッチ前に問い合わせてプログラム数が 0 でなければ `FailedPrecondition` で拒否する
-//!   （`open_child` が既存の cgroup を開き直す経路でも置き換えを検出するため。付けた後の問い合わせは
-//!   置き換え後もどちらも数 1 を返し検出できない）
-//! - 並行適用は呼び出し側が防ぐ（#1710 の Codex P2）。事前問い合わせとアタッチは不可分ではなく、同じ cgroup へ
-//!   2 つの呼び出しが同時に進むと、どちらも数 0 を見たうえで後のアタッチが先のプログラムを黙って置き換え、
-//!   事後照合（数 1・flags 0）も両方通りうる。本入口は排他制御を持たない（`open_child` で別ハンドルを取れる
-//!   ため、ハンドル単位のロックでは防げない）。呼び出し元は、コンテナを作るその起動フローの中で、自らが
-//!   作った cgroup に対してだけ、コンテナのプロセスを入れる前に 1 回だけ呼ぶ（#1314 の配線の前提）。既存の
-//!   cgroup を `open_child` で開き直して適用し直す経路には使わない
-//! - `target_fd` には [`ContainerCgroup::as_fd`]（O_PATH）をそのまま渡す。`cgroup_get_from_fd` が `fdget_raw`
-//!   を使うため通る（`sys::bpf` の一次情報）。開き直しや同一性の再確認はしない
-//! - エラーの写像（PR #1705 事後監査 P3-3・ERR 系・REPAIR-4）: `EINVAL` は「型が未対応・
-//!   `CONFIG_CGROUP_BPF` が無効」と「verifier による拒否」の両方を含む。ロードでは verifier ログの有無で
-//!   分け、ログつき（verifier まで進んで拒否）は本リポの命令列の不具合として `Internal`、ログ無し（verifier
-//!   の前で失敗）はカーネルの制限として `Unimplemented` にする。`EPERM` は capability 不足・祖先の
-//!   flags 0 のプログラム（アタッチのみ）・seccomp / LSM の拒否を含むため、コードは `PermissionDenied`
-//!   1 つにまとめ、段ごとに原因の候補を message に書く。verifier のシグナル保留中の `EAGAIN` は再試行せず
-//!   `Internal` で失敗する（fail-closed）
-//! - verifier ログ（PR #1705 事後監査 P3-4）: `message` と `Display` には入れず、1 行に整えた上限つきの
-//!   写しを [`CgroupError::verifier_log`] に持たせる。呼び出し側は構造化ログへ 1 フィールドとして出し、
-//!   CRI / MCP 等の外部応答には出さない
-//! - 失敗は fail-closed で `Err`。途中で失敗しても付いたプログラムを外す後始末はしない（外すには
-//!   `BPF_PROG_DETACH` の `sys` ラッパーが要り範囲外）。呼び出し側は `Err` を受けたらコンテナを起動せず
-//!   cgroup を削除する（削除で外れる）。待機を伴わない同期 syscall のみのためタイムアウトは設けない
+//!   `cgroups::CgroupPrepared::apply_limits` の制限の段を経て、supervisor の `prepare_cgroup` が呼ぶ。GPU の `deviceNodes`
+//!   を足したプログラムでの再利用（#562）は未実装で、内部の `apply_device_policy_at` に別の `DeviceProgram` を渡す形で行う
+//! - コンテナのプロセスが cgroup に入る（`CgroupJoin` 段）**前**に、cgroup を作った runtime 側のプロセスから呼ぶ。
+//!   コンテナ側の seccomp は `bpf` を拒否するため、子プロセスからは呼べない
+//! - 失敗は fail-closed で `Err`。途中で失敗しても付いたプログラムを外す後始末はしない（外すには `BPF_PROG_DETACH` の
+//!   `sys` ラッパーが要り範囲外）。呼び出し側は `Err` を受けたらコンテナを起動せず cgroup
+//!   を削除する（削除で外れる）。待機を伴わない同期 syscall のみのためタイムアウトは設けない
 //! - `unsafe` は持たない（`sys::bpf` の安全な API だけを使う）
-//!
-//! # rootful / rootless
-//! 経路は呼び出し元の申告 [`DevicePolicyMode`] で決め、`EPERM` を見て切り替えない（`exec` の
-//! `DevptsGidSource` と同じ考え方）。rootful で `EPERM` が出たら `PermissionDenied` で失敗し、rootless
-//! 扱いに縮退しない。ただし `DevptsGidSource` と違い、rootful なのに誤って `Rootless` を申告すると
-//! デバイス cgroup が付かないまま root のコンテナが動き制限が緩む。#1314 の配線では、検証済みの権限モデル
-//! （rootful の計画は euid 0 を要求し、rootless の計画は euid 0 を拒否する）からモードを決めること。
-//! 整合ガードとして、`Rootless` を申告したのに euid が 0 なら何も呼ばず `FailedPrecondition` を返す。
-//! BPF token を使わないため user namespace 内の capability ではロードできず、rootless では適用できない
-//! （`sys::bpf` の一次情報）。
+//! - 1 つの cgroup につき 1 回だけ呼ぶ（事前問い合わせの契約は `verify_pre_attach`）。
+//!   付け方の契約（子孫への効き方・attach の種別・祖先との関係）は `apply_device_policy_at`、rootful / rootless は
+//!   `DevicePolicyMode`、エラーの写像と verifier ログは `bpf_sys_error` / `bpf_load_error` の doc
 //!
 //! # テスト
 //! `cfg(test)` では `bpf(2)` を呼ばず、3 つの差し込み点（`device_prog_query` / `device_prog_load` /
-//! `device_prog_attach`）が呼び出しを記録して差し込み値を返す。root で単体テストを走らせてもホストの
-//! cgroup には届かない。このため lib の試験バイナリでは入口の本番経路（実際の `bpf(2)`）は通らず、
-//! 入口の結合試験は `crates/core/tests/cgroup_device_policy_rootless.rs` / `cgroup_device_policy_rootful.rs`
-//! （委譲 cgroup・root を要するため `#[ignore]` の実機前提テスト）に置く。層ごとの errno の実機照合
-//! （デバイス cgroup の `EPERM`・rootfs の `nodev` の `EACCES`）は `tests/device_cgroup_layers.rs`（#1681。
-//! 問い合わせは本モジュールの `query_device_programs_for_test`）が担う。
+//! `device_prog_attach`）が呼び出しを記録して差し込み値を返すため、root で単体テストを走らせてもホストの cgroup
+//! には届かない。入口の結合試験は `crates/core/tests/cgroup_device_policy_rootless.rs` / `cgroup_device_policy_rootful.rs`（委譲
+//! cgroup・root を要するため `#[ignore]` の実機前提テスト）、層ごとの errno の実機照合（デバイス cgroup の `EPERM`・rootfs の
+//! `nodev` の `EACCES`）は `tests/device_cgroup_layers.rs`（問い合わせは本モジュールの `query_device_programs_for_test`）が担う。
 
 use std::os::fd::BorrowedFd;
 
@@ -87,9 +38,15 @@ use crate::traits::ErrorCode;
 /// [`OpRecorder`] に記録する操作名（REPAIR-4）。
 const APPLY_DEFAULT_DEVICE_POLICY_OP_NAME: &str = "cgroup.apply_default_device_policy";
 
-/// デバイス許可プログラムの適用経路。呼び出し元の申告で決まり、`EPERM` で切り替わらない。
+/// デバイス許可プログラムの適用経路。呼び出し元の申告で決まり、`EPERM` を見て切り替えない（`exec` の `DevptsGidSource`
+/// と同じ考え方）。
 ///
-/// 誤って `Rootless` を申告すると制限が緩む点に注意（モジュール doc の「rootful / rootless」）。
+/// rootful で `EPERM` が出たら `PermissionDenied` で失敗し、rootless 扱いに縮退しない。ただし `DevptsGidSource` と違い、rootful
+/// なのに誤って `Rootless` を申告するとデバイス cgroup が付かないまま root のコンテナが動き制限が緩む。配線では、
+/// 検証済みの権限モデル（rootful の計画は euid 0 を要求し、rootless の計画は euid 0
+/// を拒否する）からモードを決めること。整合ガードとして、`Rootless` を申告したのに euid が 0 なら何も呼ばず
+/// `FailedPrecondition` を返す。BPF token を使わないため user namespace 内の capability ではロードできず、rootless
+/// では適用できない（`sys::bpf` の一次情報）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DevicePolicyMode {
@@ -99,7 +56,7 @@ pub enum DevicePolicyMode {
     Rootless,
 }
 
-/// 権限モデルから適用経路を決める（#1716・SEC-1）。`match` は網羅（ワイルドカード無し）で、variant を足すと
+/// 権限モデルから適用経路を決める（SEC-1）。`match` は網羅（ワイルドカード無し）で、variant を足すと
 /// コンパイルエラーになり見直しを強制できる。
 ///
 /// 渡すのは子の `isolate` が返す `IsolationReport` ではなく、launcher が **これから使う** 権限モデルである
@@ -161,8 +118,12 @@ impl ContainerCgroup {
     /// 事後問い合わせの照合を行う。`Rootless` では何も呼ばず `Ok(NotApplied(Rootless))` を返す（記録上は
     /// 成功）。`Rootless` なのに euid が 0 なら `FailedPrecondition`。契約と失敗時の扱いはモジュール doc。
     ///
-    /// 同じ cgroup への並行呼び出しは排他しない。呼び出し側が、自らが作った cgroup に対して起動フローの中で
-    /// 1 回だけ呼ぶことで防ぐ（並行時は後のアタッチが先のプログラムを置き換えうる。モジュール doc）。
+    /// 同じ cgroup への並行呼び出しは排他しない。事前問い合わせとアタッチは不可分ではなく、同じ cgroup へ 2
+    /// つの呼び出しが同時に進むと、どちらも数 0 を見たうえで後のアタッチが先のプログラムを黙って置き換え、
+    /// 事後照合（数 1・flags 0）も両方通りうる。`open_child` で別ハンドルを取れるため、
+    /// ハンドル単位のロックでは防げない。呼び出し側が、コンテナを作るその起動フローの中で、自らが作った cgroup
+    /// に対してだけ、コンテナのプロセスを入れる前に 1 回だけ呼ぶことで防ぐ。既存の cgroup を `open_child`
+    /// で開き直して適用し直す経路には使わない。
     ///
     /// どの段で失敗しても成否と所要時間を `recorder` へ操作名 `cgroup.apply_default_device_policy` で
     /// 記録する（REPAIR-4。`set_pids_max` と同じ形）。
@@ -197,7 +158,7 @@ fn apply_device_policy_recorded(
     )
 }
 
-/// rootless の結果。euid 0 は申告の誤りなので拒否する（モジュール doc の整合ガード）。
+/// rootless の結果。euid 0 は申告の誤りなので拒否する（`DevicePolicyMode` の doc の整合ガード）。
 fn rootless_outcome(euid: u32) -> Result<DevicePolicyOutcome, CgroupError> {
     if euid == 0 {
         return Err(CgroupError::precondition(
@@ -210,7 +171,23 @@ fn rootless_outcome(euid: u32) -> Result<DevicePolicyOutcome, CgroupError> {
     ))
 }
 
-/// `program` を `cgroup` に付ける本体。#562（GPU の許可リスト追加）が別の `DeviceProgram` を渡して再利用する。
+/// `program` を `cgroup` に付ける本体。GPU の許可リスト追加（#562）が別の `DeviceProgram` を渡して再利用する。
+///
+/// 付けたプログラムは子孫の cgroup（exec 用の `exec-*`）にも効く。attach flags は 0 固定のため、
+/// 子孫で上書きも追加もできない（子孫へのアタッチは `EPERM`）。`BPF_PROG_ATTACH` を使い `BPF_LINK_CREATE` は使わないため、
+/// プログラムの fd を閉じても外れず、cgroup の削除で外れる（常駐デーモンを持たない CORE-1）。`target_fd` には
+/// [`ContainerCgroup::as_fd`]（O_PATH）をそのまま渡す（`cgroup_get_from_fd` が `fdget_raw` を使うため通る。`sys::bpf` の一次情報）。
+/// 開き直しや同一性の再確認はしない。
+///
+/// 祖先のプログラムとの関係（SEC-1・CORE-4）: 実効集合は `compute_effective_progs`（v6.12 `kernel/bpf/cgroup.c`）が、
+/// 自身にプログラムがあれば以降の祖先は `BPF_F_ALLOW_MULTI` のものだけを足す形で作る。このため祖先が `BPF_F_ALLOW_MULTI`
+/// で付けたもの（systemd のデバイス制限等）は残り、本プログラムと両方が評価される（どちらかが
+/// 拒否すれば拒否）。祖先が flags 0 で持つ場合は本アタッチが `EPERM` で失敗する。祖先が `BPF_F_ALLOW_OVERRIDE`
+/// で付けたものは本アタッチで実効集合から外れ、本 cgroup と子孫では本プログラム（OCI default devices と pty
+/// の許可リスト）だけが効く。つまり委譲された cgroup より上位の `BPF_F_ALLOW_OVERRIDE` の制限は上書きしうる。
+/// これは「上書きを許す」と付けた側が宣言した挙動として受け入れる方針とし、`BPF_F_QUERY_EFFECTIVE`
+/// による実効集合の確認は行わない（`sys::bpf` の問い合わせは自 cgroup に付いたものだけを数え、
+/// 事前問い合わせの「数 0 でなければ拒否」もこの意味で判定する）。
 fn apply_device_policy_at(
     cgroup: BorrowedFd<'_>,
     mode: DevicePolicyMode,
@@ -251,13 +228,18 @@ fn apply_device_policy_at(
     verify_post_attach(&post).map(DevicePolicyOutcome::Applied)
 }
 
-/// `EPERM` の原因の候補（モジュール doc の「エラーの写像」）。ロードは `CAP_BPF` と `CAP_NET_ADMIN`
+/// `EPERM` の原因の候補（`bpf_sys_error` の doc）。ロードは `CAP_BPF` と `CAP_NET_ADMIN`
 /// （どちらも `CAP_SYS_ADMIN` で代替可）、問い合わせは `CAP_NET_ADMIN` か `CAP_SYS_ADMIN` を要する。
 const LOAD_EPERM_HINT: &str = " (missing CAP_BPF and CAP_NET_ADMIN, or CAP_SYS_ADMIN, in the init user namespace; or denied by seccomp/LSM)";
 const QUERY_EPERM_HINT: &str = " (missing CAP_NET_ADMIN or CAP_SYS_ADMIN in the init user namespace; or denied by seccomp/LSM)";
 const ATTACH_EPERM_HINT: &str = " (missing capability, an ancestor cgroup already holds a flags-0 device program, or denied by seccomp/LSM)";
 
 /// アタッチ前の照合: 既存プログラムがあれば拒否する（黙って置き換えない）。
+///
+/// 1 つの cgroup につき 1 回だけ呼ぶ。同じ cgroup に flags 0 のプログラムがあるとアタッチは黙って置き換えるため、
+/// アタッチ前に問い合わせてプログラム数が 0 でなければ `FailedPrecondition` で拒否する（`open_child` が既存の cgroup
+/// を開き直す経路でも置き換えを検出するため。付けた後の問い合わせは置き換え後もどちらも数 1
+/// を返し検出できない）。
 fn verify_pre_attach(q: &bpf::CgroupDeviceQuery) -> Result<(), CgroupError> {
     if q.prog_count() != 0 {
         return Err(CgroupError::precondition(
@@ -297,6 +279,11 @@ fn verify_post_attach(q: &bpf::CgroupDeviceQuery) -> Result<AppliedDevicePolicy,
 
 /// `bpf(2)` の errno を `CgroupError` へ写す（既存の `sys_error` は `EINVAL`・`ENOSYS` を `Internal` に
 /// 写すため使わない）。`EINVAL`・`ENOSYS` は「カーネルが対応していない」ので `Unimplemented`。
+///
+/// `EINVAL` は「型が未対応・`CONFIG_CGROUP_BPF` が無効」と「verifier による拒否」の両方を含む。ロードでの分け方は
+/// `bpf_load_error`。`EPERM` は capability 不足・祖先の flags 0 のプログラム（アタッチのみ）・seccomp / LSM の拒否を含むため、
+/// コードは `PermissionDenied` 1 つにまとめ、段ごとに原因の候補を message に書く。verifier のシグナル保留中の `EAGAIN`
+/// は再試行せず `Internal` で失敗する（fail-closed）。
 fn bpf_sys_error(step: CgroupStep, what: &str, err: SysError, eperm_hint: &str) -> CgroupError {
     let (code, message) = match err {
         SysError::Unsupported => (
@@ -329,8 +316,12 @@ fn bpf_sys_error(step: CgroupStep, what: &str, err: SysError, eperm_hint: &str) 
     CgroupError::new(code, step, message)
 }
 
-/// `BPF_PROG_LOAD` の失敗を写す。verifier がログつきで拒否した場合は本リポの命令列の不具合（`Internal`）。
-/// ログは `message` に入れず [`CgroupError::verifier_log`] に持たせる（モジュール doc の「verifier ログ」）。
+/// `BPF_PROG_LOAD` の失敗を写す。verifier がログつきで拒否した場合（verifier まで進んで拒否）は本リポの命令列の
+/// 不具合（`Internal`）、ログ無し（verifier の前で失敗）はカーネルの制限として `Unimplemented`（`bpf_sys_error`）。
+///
+/// ログは `message` と `Display` には入れず、1 行に整えた上限つきの写しを [`CgroupError::verifier_log`] に持たせる。
+/// 呼び出し側は構造化ログへ 1 フィールドとして出し、CRI / MCP 等の外部応答には出さない（verifier
+/// ログはカーネル内部の診断情報のため）。
 fn bpf_load_error(e: &bpf::BpfProgLoadError) -> CgroupError {
     let step = CgroupStep::LoadDeviceProgram;
     if let (SysError::Os(errno), Some(log)) = (e.cause, e.verifier_log.as_deref())
@@ -353,7 +344,7 @@ fn bpf_load_error(e: &bpf::BpfProgLoadError) -> CgroupError {
 ///
 /// `sys` の型を外へ出さないための写し。`tests/device_cgroup_layers.rs` が、コンテナ用 cgroup にプログラムが 1 件・
 /// attach flags 0 で付き、子孫の `exec-*` 自身には付かず、後始末の後にホストの cgroup へ残らないことを
-/// ID で照合するために使う（SEC-1・CORE-4・TASK-32 追補・#1681）。
+/// ID で照合するために使う（SEC-1・CORE-4・TASK-32 追補）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -573,7 +564,7 @@ mod dry_run {
     )
 ))]
 mod tests {
-    /// SEC-1（#1716）: 権限モデルから適用経路への写像（rootful のみ `Rootful`）。
+    /// SEC-1: 権限モデルから適用経路への写像（rootful のみ `Rootful`）。
     #[test]
     fn sec1_task32_isolation_privilege_maps_to_device_policy_mode() {
         assert_eq!(
@@ -637,7 +628,7 @@ mod tests {
     }
 
     /// SEC-1・CORE-4・TASK-32: rootful の呼び出し列と結果の完全一致。先頭の事前問い合わせは「既存プログラムを
-    /// 黙って置き換えない」ための追加（#1680 の設計判断）で、ロード・アタッチ・事後問い合わせは要求どおりの順。
+    /// 黙って置き換えない」ための照合で、ロード・アタッチ・事後問い合わせは要求どおりの順。
     /// 15・6・0 は `sys::bpf` 側で固定された値の配線確認（値そのものは bpf.rs の試験で照合済み）。
     #[test]
     fn sec1_core4_task32_rootful_call_sequence_is_exact() {
@@ -808,7 +799,7 @@ mod tests {
             (e.code, e.step),
             (ErrorCode::Internal, CgroupStep::LoadDeviceProgram)
         );
-        // verifier ログは外部応答に出しうる message へ入れず、別の口で持つ（PR #1705 事後監査 P3-4）。
+        // verifier ログは外部応答に出しうる message へ入れず、別の口で持つ。
         assert_eq!(
             e.message,
             "BPF_PROG_LOAD: errno 22: the verifier rejected the device program \
@@ -870,7 +861,7 @@ mod tests {
         run(DevicePolicyMode::Rootful, 0).0.unwrap_err()
     }
 
-    /// SEC-1・REPAIR-4・TASK-32（PR #1705 事後監査 P3-4）: verifier ログは改行・制御文字を空白へ置換した
+    /// SEC-1・REPAIR-4・TASK-32: verifier ログは改行・制御文字を空白へ置換した
     /// 1 行で持ち、message には入れない。`EACCES` の拒否も `EINVAL` と同じく `Internal`。
     #[test]
     fn sec1_repair4_task32_verifier_log_is_one_line_and_kept_out_of_message() {
@@ -887,7 +878,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・REPAIR-4・TASK-32（P3-4）: `from_utf8_lossy` の置換等で 4096 バイトを超える写しは、UTF-8 の
+    /// SEC-1・REPAIR-4・TASK-32: `from_utf8_lossy` の置換等で 4096 バイトを超える写しは、UTF-8 の
     /// 文字境界で 4096 バイト以下に切る（2 バイト文字 2049 個 = 4098 バイト → 2048 個 = 4096 バイト）。
     #[test]
     fn sec1_repair4_task32_verifier_log_is_bounded_to_4096_bytes() {
@@ -902,7 +893,7 @@ mod tests {
         assert_eq!(CGROUP_VERIFIER_LOG_MAX_BYTES, 4096);
     }
 
-    /// SEC-1・ERR 系・TASK-32（PR #1705 事後監査 P3-3）: verifier に届かない失敗は verifier ログを持たない。
+    /// SEC-1・ERR 系・TASK-32: verifier に届かない失敗は verifier ログを持たない。
     /// ログ無しの `EACCES` は `PermissionDenied`、シグナル保留中の `EAGAIN`（11）は再試行せず `Internal`。
     #[test]
     fn sec1_task32_load_errors_without_verifier_log() {
@@ -920,7 +911,7 @@ mod tests {
         assert_eq!(e.verifier_log(), None);
     }
 
-    /// SEC-1・ERR 系・TASK-32（P3-3）: `EPERM` は段ごとに原因の候補（capability・祖先の flags 0・
+    /// SEC-1・ERR 系・TASK-32: `EPERM` は段ごとに原因の候補（capability・祖先の flags 0・
     /// seccomp / LSM）を message に書く。ロードは `CAP_BPF` も要る。
     #[test]
     fn sec1_task32_eperm_messages_name_the_causes_per_step() {

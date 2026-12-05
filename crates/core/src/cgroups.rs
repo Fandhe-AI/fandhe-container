@@ -1,105 +1,37 @@
-//! 委譲済み cgroup v2 の検出と、コンテナ用子 cgroup の作成（CORE-3・TASK-32.1・MS-2・#158）。
+//! 委譲済み cgroup v2 の検出と、コンテナ用子 cgroup の作成（CORE-3・TASK-32.1・MS-2）。
 //!
-//! # 役割
-//! 非特権ユーザーに委譲された cgroup v2 サブツリー（自プロセスが属する cgroup）を検出し、その
-//! 配下にコンテナ用の子 cgroup を作る。controller（`memory`・`cpu` 等）の有効化は、cgroup v2 の
-//! no-internal-process 制約により「自プロセスが親 cgroup から退避済み」であることが前提になる。
-//! 本モジュールはその順序を型で強制する: [`DelegatedCgroup::prepare`] が退避と検証を済ませて
-//! 証明トークン [`Evacuated`] を返し、[`DelegatedCgroup::enable_controllers`] はそのトークンを
-//! 要求する（退避前に有効化するコードはコンパイルできない）。
+//! 非特権ユーザーに委譲された cgroup v2 サブツリー（自プロセスが属する cgroup）を検出し、その配下にコンテナ用の子
+//! cgroup を作る。controller（`memory`・`cpu` 等）の有効化は、no-internal-process 制約により自プロセスが親 cgroup
+//! から退避済みであることが前提で、本モジュールはその順序を型で強制する: [`DelegatedCgroup::prepare`]
+//! が退避と検証を済ませて証明トークン [`Evacuated`] を返し、[`DelegatedCgroup::enable_controllers`]
+//! はそのトークンを要求する（退避前に有効化するコードはコンパイルできない）。
 //!
-//! # 呼び出し文脈・契約
-//! - 呼び出し元: start 経路の supervisor。`detect` → `record_scope`（状態記録へスコープを追記）→ `create_cgroup`
-//!   （`prepare`）→ `apply_limits` → `into_join`（[`ContainerCgroup::join_hook`]）の順序は `start_chain` の型の連鎖で
-//!   固定済み（#1716。[`CgroupScopeRecorded`] 以降）。supervisor の `ProductionStartDeps::prepare_cgroup` から結線済み
-//!   （#1717・#1819）。参加フックは本番 launcher が起動のたびに `ContainerCgroup::join_hook` で作る
-//! - `unsafe` は持たない。syscall は `crate::sys` の薄いラッパー（`mkdirat`・`unlinkat`・`fstatfs`・
-//!   `O_NOFOLLOW` 付き `openat`）経由で、検証した実体を fd で固定する（TOCTOU・symlink 対策）
-//! - `/proc/self/cgroup`・`cgroup.procs` 等はカーネル応答（外部入力）として上限付きで読み、
-//!   `unwrap` / 添字アクセスを使わずに検証する
-//! - 待機を伴う処理はない（ファイル I/O のみ）ためタイムアウトは設けない
-//! - エラーは [`CgroupError`]（`ErrorCode`＋失敗した段）。`ExecError` への変換は `exec` 側（`ExecError::from_cgroup`）
-//!
-//! # レイアウト
 //! ```text
 //! <委譲された親 P>/            ← 自プロセスの元の所属。controller を有効化する対象
 //! ├── fc-runtime/             ← 退避リーフ（自プロセス〔runtime / supervisor〕の移動先）
 //! └── fc-<container-id>@<n>/  ← コンテナ用子 cgroup（この時点では空。名前は [`CgroupName::for_instance`]）
 //! ```
-//! コンテナ用子 cgroup の名前は、状態記録に配置を記録した時点のレコードの revision（instance `n`。ストア全体で
-//! 再利用されない。start で追記する標準の流れでは create の revision と一致する）を含む `fc-<id>@<n>` とする（TASK-30.3・OCI-6）。同じ ID の削除・再作成をまたいでも名前が
-//! 重ならないため、古いレコードを読んだ delete が再作成後のコンテナの cgroup を名前で消すことはない。
-//! `@` は `ContainerId` の許容文字に無いため、`fc-runtime` や ID だけの名前とも衝突しない。
-//! [`CgroupName::new`]（`fc-<id>`）は instance を持たない名前で、TASK-32 の結合試験が使う。delete はこの名前の
-//! cgroup を削除しないので、本番 launcher は `for_instance` で作る。
-//! 退避リーフは 1 supervisor = 1 委譲スコープを前提とする（CORE-1・D-19）。複数コンテナが同一
-//! スコープを共有する運用の扱いは本番 launcher（TASK-29 / TASK-157 系）で整合させる。退避リーフは自プロセスが入るため削除せず、
-//! スコープ終了時に systemd が回収する。
 //!
-//! # 実装済みの資源制限
-//! - `cpu.max`（TASK-32.3・#160）: [`ContainerCgroup::set_cpu_max`]（`cpu` サブモジュール。起動フローからは
-//!   未呼び出しで、本番 launcher〔TASK-29 / TASK-157 系〕で結線する）。`--cpus` 相当値の変換
-//!   [`CpuMax::parse_cpus`]（TASK-170.1・SUP-13）を含む
-//! - `memory.max` / `memory.swap.max`（TASK-32.2・#159）: [`ContainerCgroup::set_memory_limits`]
-//!   （同上。未結線）
-//! - `pids.max` / `io.max`（SUP-13・TASK-170.2・#533）: [`ContainerCgroup::set_pids_max`]（`pids` サブモジュール）・
-//!   [`ContainerCgroup::set_io_max`]（`io_max` サブモジュール。1 デバイス分の絶対値スロットル）（同上。未結線）
-//! - `io.weight`（SUP-13・TASK-170.4・#1474）: [`ContainerCgroup::set_io_weight`]（`io_weight` サブモジュール）と
-//!   `--blkio-weight` の変換 [`IoWeight::from_blkio_weight`]（同上。未結線）
-//! - `--blkio-weight` の書き込み先選択（SUP-13・#1534）: [`ContainerCgroup::set_blkio_weight`] は `io.bfq.weight` が
-//!   あれば無変換でそちらへ、無い（`ENOENT`）ときだけ変換して `io.weight` へ書く（runc 互換。`io_bfq_weight`
-//!   サブモジュール）。実際の書き込み先は [`BlkioWeightTarget`] で返す（未結線）
-//! - fork 後の子の `cgroup.procs` 参加（TASK-32.4・#161）: [`ContainerCgroup::join_hook`] が返す
-//!   [`CgroupJoin`] を `exec::StagePipeline` の `CgroupJoin` 段へ登録する（`exec::StageHook` 実装済み）
-//! - exec 経路の cgroup 参加（SUP-6・TASK-163.2・#501）: 記録した cgroup パスから fd で開いて `cgroup.procs` へ
-//!   書く `exec_join` サブモジュール（`exec::prepare_cgroup_join` / `join_cgroup` の実体。起動経路の
-//!   [`CgroupJoin`] とは別の入口）
-//! - デバイス cgroup の eBPF 命令列の組み立て（TASK-32 追補・#1678・SEC-1）: OCI default devices の許可リスト
-//!   から `BPF_PROG_TYPE_CGROUP_DEVICE` の命令列を作る `device` サブモジュール
-//! - デバイス cgroup のロード・アタッチ・事後検証（TASK-32 追補・#1680・SEC-1・CORE-1・CORE-4）:
-//!   [`ContainerCgroup::apply_default_device_policy`]（`device_policy` サブモジュール）。rootful では事前問い合わせ →
-//!   ロード → アタッチ（flags 0）→ 事後問い合わせの照合を行い、rootless では何も試さず
-//!   [`DevicePolicyOutcome::NotApplied`] を返す。start の連鎖の制限の段（[`CgroupPrepared::apply_limits`]）から呼ぶ
-//!   （#1716。`IsolationPrivilege` からの変換は `From` 実装。supervisor の `ProductionStartDeps::prepare_cgroup` から結線済み。#1717・#1819）
-//!   層ごとの errno の実機照合（デバイス cgroup の `EPERM`・rootfs の `nodev` の `EACCES`。#1681）は `tests/device_cgroup_layers.rs`
+//! - 呼び出し元: start 経路の supervisor（`ProductionStartDeps::prepare_cgroup`）。`detect` → `record_scope` → `create_cgroup`（`prepare`）→
+//!   `apply_limits` → `into_join`（[`ContainerCgroup::join_hook`]）の順序は `start_chain` の型の連鎖で固定する
+//! - `unsafe` は持たない。syscall は `crate::sys` の薄いラッパー（`mkdirat`・`unlinkat`・`fstatfs`・`O_NOFOLLOW` 付き
+//!   `openat`）経由で、検証した実体を fd で固定する（TOCTOU・symlink 対策）。エラーは
+//!   [`CgroupError`]（`ErrorCode`＋失敗した段）で、`ExecError` への変換は `ExecError::from_cgroup`。`/proc/self/cgroup`・`cgroup.procs`
+//!   等のカーネル応答（外部入力）は上限付きで読み、`unwrap` / 添字アクセスを使わず検証する。
+//!   待機を伴う処理は無い（ファイル I/O のみ）ためタイムアウトは設けない
+//! - 資源制限の setter（`cpu.max`〔`--cpus` 相当値の変換は `CpuMax::parse_cpus`。TASK-170.1・SUP-13〕・`memory.max` /
+//!   `memory.swap.max`・`pids.max`・`io.max`・`io.weight`・`--blkio-weight`）は start の連鎖の `apply_limits` が呼ぶ。各 setter は
+//!   `recorder: &OpRecorder` を受け取り、全終了経路（controller 未有効・事前検証・open / write
+//!   失敗・読み戻し不一致・成功）の成否とレイテンシを 1 setter = 1 操作として記録する（REPAIR-4・TASK-170 追補。
+//!   `memory.max` と `memory.swap.max` の 2 書き込みも 1 操作）。操作名は `cgroup.` + メソッド名で、各 setter の doc に書く。
+//!   子の参加（[`CgroupJoin`]）・exec 経路の参加（`exec_join`）・デバイス cgroup（`device`・`device_policy`）・delete
+//!   時の削除は各メソッドとサブモジュールの doc
+//! - 層ごとの errno の実機照合（デバイス cgroup の `EPERM`・rootfs の `nodev` の `EACCES`）は `tests/device_cgroup_layers.rs`
 //!   （実機前提・root。実行は人間担当で記録先は #1621）
-//!
-//! - delete 時の cgroup 削除（TASK-30.3・OCI-6）: [`DelegatedCgroup::open_child`] で名前から既存の子 cgroup を
-//!   検証つきで開き、`oci_runtime::ContainerCgroupRemover` の実装として [`DelegatedCgroup::remove_child`] へ渡す
-//!   （`oci_runtime::delete` が状態記録を消す前に `remove` / `remove_recorded` を呼ぶ。本番の呼び出し元は CLI の
-//!   `delete`〔`stop_delete::production_cgroup_remover`〕で結線済み。Linux では `DetectedCgroupRemover` が
-//!   `DelegatedCgroup::detect` を遅延で呼び、非 Linux では `Unimplemented` で fail-closed になる。supervisor の
-//!   後始末は delete を通らず `remove_child` で行う）。
-//!   `ContainerCgroupRemover::scope` は検出した委譲パス（[`DelegatedCgroup::path`] と同じ文字列）を返し、
-//!   delete は状態に記録された配置（`StateRecord::cgroup`）のスコープと一致するときは、記録された instance の
-//!   名前（`fc-<id>@<n>`）で削除・不存在確認を行う。一致しないとき（別の端末・スコープの回収後）は、#2060 の
-//!   オーナー決定（2026-10-16・案 B。#1314 の決定 3-ii の delete の行を変更）により、記録のスコープを
-//!   [`RecordedCgroupScope`]（`recorded_scope` サブモジュール。#2096）で fd 起点（`O_NOFOLLOW`）に検証つきで
-//!   開いて消す（`ContainerCgroupRemover::remove_recorded`）。検出時と同じ委譲の検証〔所有者・`cgroup.type`〕に
-//!   通らなければ何も消さず失敗し、スコープが無ければ `NotPresent` である。削除の直前に、コンテナ cgroup 直下に残った exec 用の
-//!   子 cgroup（`exec-*`）を `cgroup.kill` で止めて消す（全体で 5 秒の期限つき。失敗・件数上限の超過は
-//!   `Err` で返し、コンテナ cgroup の `rmdir` は試みない。#1596・SUP-6。コンテナ cgroup 自体には `cgroup.kill`
-//!   を書かない）。`remove` は停止済みのコンテナに対してだけ呼ぶ前提で、kill の前にコンテナ cgroup 自身の
-//!   `cgroup.procs` が空であることを確かめ、空でなければ何も kill せず `FailedPrecondition` を返す（OCI-6・CORE-2）
-//!
-//! # 資源制限 setter の計装（REPAIR-4・TASK-170 追補・#1535）
-//! 資源制限の各 setter は `recorder: &OpRecorder` を受け取り、setter の内部で全終了経路（controller 未有効・
-//! 事前検証・open / write 失敗・読み戻し不一致・成功）の成否とレイテンシを記録する。操作名は
-//! `cgroup.set_cpu_max` / `cgroup.set_pids_max` / `cgroup.set_io_max` / `cgroup.set_io_weight` /
-//! `cgroup.set_blkio_weight` / `cgroup.set_memory_limits` / `cgroup.apply_default_device_policy`
-//! （1 setter = 1 操作。`memory.max` と
-//! `memory.swap.max` の 2 書き込みは 1 操作）。
-//! 呼び出し側で包まず setter 側で計装する理由: (a) `oci_runtime::kill` と同じ依存注入の形に揃う、
-//! (b) 設計した時点では本番 launcher が未実装で、操作名の所有者が setter 側にしか置けず、呼び出し箇所ごとに名前と計装の
-//! 有無が分かれる非対称の再発を防ぐ、(c) 事前検証を含む全終了経路を漏れなく数えられる。
-//!
-//! # 未実装（REPAIR-3）
-//! - GPU の `deviceNodes` の追加（#562）
-//! - OCI `linux.resources`（memory・cpu・pids・blockIO の weight と throttle）の反映は #2019 で
-//!   `ResourceLimitPlan` と start の連鎖（`start_chain`）に入った。setter が無い項目（`memory.reservation`・
-//!   `cpu.shares`・cpuset・hugetlb・`unified`・`devices` ほか）は未適用として拒否する（#2019。追跡 issue は PR 本文に記す）
-//! - OCI `linux.cgroupsPath` の反映は行わない方針（コンテナの cgroup は常に委譲スコープ配下。指定は拒否。#2010）
-//! - cgroup v1 / hybrid は非対応（CORE-4。v2 以外は fail-closed）
+//! - 未実装（REPAIR-3）: GPU の `deviceNodes` の追加（#562）。OCI `linux.resources` の setter
+//!   が無い項目（`memory.reservation`・`cpu.shares`・cpuset・hugetlb・`unified`・`devices` ほか）は未適用として拒否する（#2019。
+//!   追跡 issue は PR 本文に記す）。OCI `linux.cgroupsPath` の反映は行わない（コンテナの cgroup は常に委譲スコープ配下。
+//!   指定は拒否）。cgroup v1 / hybrid は非対応（CORE-4。v2 以外は fail-closed）
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -138,7 +70,7 @@ mod device_policy;
 pub use device_policy::{
     AppliedDevicePolicy, DevicePolicyMode, DevicePolicyNotApplied, DevicePolicyOutcome,
 };
-/// 結合試験 `tests/device_cgroup_layers.rs` 専用の再公開（SEC-1・TASK-32 追補・#1681。通常の利用者は呼ばない）。
+/// 結合試験 `tests/device_cgroup_layers.rs` 専用の再公開（SEC-1・TASK-32 追補。通常の利用者は呼ばない）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use device_policy::{DeviceProgramQueryForTest, query_device_programs_for_test};
@@ -215,7 +147,7 @@ pub enum CgroupStep {
     EnableControllers,
     /// 失敗後の後始末。
     Cleanup,
-    /// start 時の委譲スコープの状態記録への追記（#1716・TASK-32 追補）。
+    /// start 時の委譲スコープの状態記録への追記（TASK-32 追補）。
     RecordScope,
     /// `memory.max` / `memory.swap.max` の設定（TASK-32.2）。
     SetMemoryLimit,
@@ -227,7 +159,7 @@ pub enum CgroupStep {
     SetIoMax,
     /// `io.weight` の検証・書き込み・読み戻し（SUP-13・TASK-170.4）。
     SetIoWeight,
-    /// `io.bfq.weight` の検証・書き込み・読み戻し（SUP-13・#1534）。
+    /// `io.bfq.weight` の検証・書き込み・読み戻し（SUP-13）。
     SetIoBfqWeight,
     /// fork 後の子プロセスの `cgroup.procs` への参加（TASK-32.4）。
     JoinContainer,
@@ -235,22 +167,22 @@ pub enum CgroupStep {
     ReadStats,
     /// 名前指定の削除の直前に、親直下の同名エントリが保持 fd と同一の cgroup であることの確認
     /// （差し替えの検出。`rmdir` のカーネル拒否〔`Cleanup` 段の `EBUSY` / `ENOTEMPTY`〕と区別する。
-    /// #1596・REPAIR-4）。
+    /// REPAIR-4）。
     VerifyIdentity,
-    /// デバイス cgroup の eBPF 命令列の組み立て（命令数の上限超過等。#1678・SEC-1）。
+    /// デバイス cgroup の eBPF 命令列の組み立て（命令数の上限超過等。SEC-1）。
     BuildDeviceProgram,
-    /// デバイス cgroup 入口の事前検証（rootless と申告したのに euid 0 の不整合等。#1680・SEC-1）。
+    /// デバイス cgroup 入口の事前検証（rootless と申告したのに euid 0 の不整合等。SEC-1）。
     DeviceCgroupPolicy,
     /// デバイス cgroup 用プログラムのアタッチ前の問い合わせ（`BPF_PROG_QUERY`）と、既存プログラムがある
-    /// 場合の拒否（#1680・SEC-1）。
+    /// 場合の拒否（SEC-1）。
     QueryDeviceProgram,
-    /// デバイス cgroup 用プログラムのロード（`BPF_PROG_LOAD`。#1680・SEC-1）。
+    /// デバイス cgroup 用プログラムのロード（`BPF_PROG_LOAD`。SEC-1）。
     LoadDeviceProgram,
-    /// デバイス cgroup 用プログラムのアタッチ（`BPF_PROG_ATTACH`。#1680・SEC-1）。
+    /// デバイス cgroup 用プログラムのアタッチ（`BPF_PROG_ATTACH`。SEC-1）。
     AttachDeviceProgram,
-    /// アタッチ後の問い合わせと照合（プログラム数 1・attach flags 0。#1680・SEC-1）。
+    /// アタッチ後の問い合わせと照合（プログラム数 1・attach flags 0。SEC-1）。
     VerifyDeviceProgram,
-    /// 回復後に記録済みの配置から start の連鎖を再開する段（`resume_recorded_scope`。#2245・CORE-2・OCI-6）。
+    /// 回復後に記録済みの配置から start の連鎖を再開する段（`resume_recorded_scope`。CORE-2・OCI-6）。
     ResumeScope,
 }
 
@@ -288,7 +220,7 @@ impl CgroupStep {
 
     /// 段名の snake_case 表現（`Display` と構造化ログで使う安定した語彙。ERR-1・ERR-4・REPAIR-4）。
     ///
-    /// `{:?}` の変種名を出力へ漏らさず、`oci_runtime::IsolationStage::as_str` と綴りの流儀を揃える（#3118）。
+    /// `{:?}` の変種名を出力へ漏らさず、`oci_runtime::IsolationStage::as_str` と綴りの流儀を揃える。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ReadSelfCgroup => "read_self_cgroup",
@@ -330,14 +262,14 @@ pub struct CgroupError {
     pub code: ErrorCode,
     /// 失敗した段。
     pub step: CgroupStep,
-    /// 人間向けの説明（英語）。CRI / MCP 等の外部応答へ出しうるため、verifier ログは含めない（#1680）。
+    /// 人間向けの説明（英語）。CRI / MCP 等の外部応答へ出しうるため、verifier ログは含めない。
     pub message: String,
-    /// verifier がデバイス許可プログラムを拒否したときの診断ログ（[`CgroupError::verifier_log`]。#1680）。
+    /// verifier がデバイス許可プログラムを拒否したときの診断ログ（[`CgroupError::verifier_log`]）。
     verifier_log: Option<String>,
 }
 
 /// [`CgroupError::verifier_log`] の上限バイト数（`sys::bpf` の verifier ログ用バッファと同じ 4096）。
-/// `from_utf8_lossy` の置換で元のバイト数を超えうるため、格納時に改めてこの上限で切る（#1680）。
+/// `from_utf8_lossy` の置換で元のバイト数を超えうるため、格納時に改めてこの上限で切る。
 pub const CGROUP_VERIFIER_LOG_MAX_BYTES: usize = 4096;
 
 impl CgroupError {
@@ -367,7 +299,7 @@ impl CgroupError {
     ///
     /// 1 行（改行・制御文字は空白へ置換済み）で [`CGROUP_VERIFIER_LOG_MAX_BYTES`] 以下。`message` と
     /// `Display` には含めない。呼び出し側は構造化ログへ 1 フィールドとして出し、CRI / MCP 等の外部応答には
-    /// 出さない（verifier ログはカーネル内部の診断情報のため。#1680・PR #1705 事後監査 P3-4・REPAIR-4）。
+    /// 出さない（verifier ログはカーネル内部の診断情報のため。REPAIR-4）。
     pub fn verifier_log(&self) -> Option<&str> {
         self.verifier_log.as_deref()
     }
@@ -707,6 +639,13 @@ fn validate_controller_request(
 }
 
 /// コンテナ用子 cgroup の名前（`fc-<container-id>@<instance>` または `fc-<container-id>`）。検証済みの 1 要素。
+///
+/// instance `n` は状態記録に配置を記録した時点のレコードの revision（ストア全体で再利用されない。start
+/// で追記する標準の流れでは create の revision と一致する。TASK-30.3・OCI-6）。同じ ID の削除・再作成をまたいでも名前が
+/// 重ならないため、古いレコードを読んだ delete が再作成後のコンテナの cgroup を名前で消すことはない。`@` は
+/// `ContainerId` の許容文字に無いため、`fc-runtime` や ID だけの名前とも衝突しない。[`CgroupName::new`]（`fc-<id>`）は instance
+/// を持たない名前で、TASK-32 の結合試験が使う。delete はこの名前の cgroup を削除しないので、本番 launcher は `for_instance`
+/// で作る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CgroupName(String);
 
@@ -733,7 +672,7 @@ impl CgroupName {
     }
 
     /// 状態記録の cgroup 配置の instance（create 時の revision）を含む名前 `fc-<id>@<n>` を作る
-    /// （TASK-30.3・OCI-6。本番のコンテナ用 cgroup の名前。モジュール doc「レイアウト」）。
+    /// （TASK-30.3・OCI-6。本番のコンテナ用 cgroup の名前。規則は `CgroupName` の doc）。
     ///
     /// instance はストア全体で再利用されないため、同じ ID でも別のレコードとは名前が重ならない。
     /// 255 バイトを超えると `InvalidArgument`（`prepare` でも delete でも同じ規則なので、作れない名前の
@@ -873,13 +812,18 @@ fn open_cgroup_root() -> Result<OwnedFd, CgroupError> {
 }
 
 /// 委譲された cgroup（検出結果）。
+///
+/// レイアウトはモジュール doc。退避リーフ `fc-runtime/` は 1 supervisor = 1 委譲スコープを前提とし（CORE-1・D-19。
+/// 複数コンテナが同一スコープを共有する運用は本番 launcher〔TASK-29 / TASK-157 系〕で整合させる）、
+/// 自プロセスが入るため削除せず、スコープ終了時に systemd が回収する。コンテナ用子 cgroup の名前の規則は `CgroupName`
+/// の doc。
 #[derive(Debug)]
 pub struct DelegatedCgroup {
     path: CgroupPath,
     fd: OwnedFd,
     controllers: ControllerSet,
     /// 自プロセスと一緒に退避リーフへ移す同伴プロセスの PID（自プロセスが fork した補助 helper。
-    /// 空なら従来どおり自プロセス以外がいる親を拒否する）。
+    /// 空なら自プロセス以外がいる親を拒否する）。
     companions: Vec<u32>,
 }
 
@@ -1077,8 +1021,8 @@ impl DelegatedCgroup {
 
     /// `prepare` が自プロセスと一緒に退避リーフへ移す同伴プロセスを宣言する。
     ///
-    /// 呼び出し元は、自プロセスが fork した監査 helper の PID を渡す（supervisor の制御チャネル。SUP-1・SEC-4・#2058）。
-    /// 宣言した PID 以外の他者は従来どおり動かさず拒否する（他者の PID を移さない）。
+    /// 呼び出し元は、自プロセスが fork した監査 helper の PID を渡す（supervisor の制御チャネル。SUP-1・SEC-4）。
+    /// 宣言した PID 以外の他者は動かさず拒否する（他者の PID を移さない）。
     #[must_use]
     pub fn with_companions(mut self, pids: &[u32]) -> Self {
         self.companions = pids.to_vec();
@@ -1111,7 +1055,7 @@ impl DelegatedCgroup {
     /// 削除する（`Self::remove_verified`。巻き戻しの失敗・fd が無く名前指定で消した事実はエラー文に併記）。
     ///
     /// 呼び出し元は、本関数で子 cgroup を作る前にこの委譲スコープ（`ContainerCgroupRemover::scope`）を
-    /// 状態記録へ記録し（start の経路では [`DelegatedCgroup::record_scope`]。#1716・#1314。TASK-30.3・OCI-6）、
+    /// 状態記録へ記録し（start の経路では [`DelegatedCgroup::record_scope`]。TASK-30.3・OCI-6）、
     /// 記録された配置の instance から [`CgroupName::for_instance`] で作った名前を渡す。記録の無いレコードの `oci_runtime::delete` は
     /// cgroup に触れず、`fc-<id>@<n>` 以外の名前の cgroup も削除しないため、それ以外の手順で作った子 cgroup は
     /// 回収されない。
@@ -1446,7 +1390,7 @@ impl DelegatedCgroup {
 
 /// `parent` 直下のコンテナ用子 cgroup を検証つきで開く（[`DelegatedCgroup::open_child`] の実体）。
 ///
-/// 記録済みスコープを開く経路（`RecordedCgroupScope`。#2096）も、親 fd を差し替えて共用する。`open_dir` は
+/// 記録済みスコープを開く経路（`RecordedCgroupScope`）も、親 fd を差し替えて共用する。`open_dir` は
 /// 子ディレクトリを開く関数で、本番は [`open_cgroup_dir`]（`O_NOFOLLOW`・cgroup2 確認）。テストだけが
 /// tmpfs 向けに差し替える。`euid` が 0 でなければ所有者が euid であることを確かめる。存在しなければ `Ok(None)`。
 fn open_child_with(
@@ -1524,9 +1468,9 @@ fn remove_verified_at(
 
 /// [`remove_verified_at`] の同一性不一致（名前のエントリが保持 fd と別の cgroup に差し替えられた）のエラー。
 ///
-/// `code` は従来どおり `FailedPrecondition`（delete の再試行の判定を変えない）で、段を
+/// `code` は `FailedPrecondition`（delete の再試行の判定を変えない）で、段を
 /// [`CgroupStep::VerifyIdentity`] にして `rmdir` のカーネル拒否（`Cleanup` 段の `EBUSY` / `ENOTEMPTY`）と
-/// 区別する。exec 用の子 cgroup の掃除はこれを「使用中で残す」ではなく失敗に数える（#1596・REPAIR-4・SUP-6）。
+/// 区別する。exec 用の子 cgroup の掃除はこれを「使用中で残す」ではなく失敗に数える（REPAIR-4・SUP-6）。
 fn identity_mismatch_error() -> CgroupError {
     CgroupError::precondition(
         CgroupStep::VerifyIdentity,
@@ -1536,10 +1480,19 @@ fn identity_mismatch_error() -> CgroupError {
 
 /// `oci_runtime::delete` が使う cgroup 削除（TASK-30.3・OCI-6）。対象は `fc-<id>@<instance>`（CORE-3 で作った子）だけ。
 ///
-/// 削除の直前に、直下の残留 `exec-*` を `cgroup.kill` で止めて消す。その待機は掃除全体で
-/// `EXEC_SWEEP_DELETE_TIMEOUT`（5 秒）の上限つき（REPAIR-5。超過は `Timeout`。#1596）。停止済みのコンテナに
-/// 対してだけ呼ぶ前提で、kill の前にコンテナ cgroup 自身の `cgroup.procs` が空であることを確かめ、空でなければ
-/// 何も kill せず `FailedPrecondition` を返す（OCI-6・CORE-2・SUP-6）。
+/// 削除の直前に、直下の残留 `exec-*` を `cgroup.kill` で止めて消す。その待機は掃除全体で `EXEC_SWEEP_DELETE_TIMEOUT`（5
+/// 秒）の上限つき（REPAIR-5。超過は `Timeout`）。停止済みのコンテナに対してだけ呼ぶ前提で、kill の前にコンテナ cgroup
+/// 自身の `cgroup.procs` が空であることを確かめ、空でなければ何も kill せず `FailedPrecondition`
+/// を返す（OCI-6・CORE-2・SUP-6）。掃除の失敗・件数上限の超過は `Err` で返し、コンテナ cgroup の `rmdir` は試みない。
+/// コンテナ cgroup 自体には `cgroup.kill` を書かない。
+///
+/// 状態に記録された配置（`StateRecord::cgroup`）のスコープと一致するときは、記録された instance
+/// の名前（`fc-<id>@<n>`）で削除・不存在確認を行う。一致しないとき（別の端末・スコープの回収後）は、`remove_recorded`
+/// が記録のスコープを `RecordedCgroupScope` で fd 起点（`O_NOFOLLOW`）に検証つきで開いて消す（検出時と同じ委譲の
+/// 検証〔所有者・`cgroup.type`〕に通らなければ何も消さず失敗し、スコープが無ければ `NotPresent`）。
+/// 本番の呼び出し元は CLI の `delete`（`stop_delete::production_cgroup_remover`）で、Linux では `DetectedCgroupRemover` が
+/// `DelegatedCgroup::detect` を遅延で呼び、非 Linux では `Unimplemented` で fail-closed になる。supervisor の後始末は delete を通らず
+/// `remove_child` で行う。
 impl ContainerCgroupRemover for DelegatedCgroup {
     /// 検出した委譲パス（[`DelegatedCgroup::path`]。ルートは `"/"`）を [`CgroupScope`] にして返す。
     ///
@@ -1560,7 +1513,7 @@ impl ContainerCgroupRemover for DelegatedCgroup {
     }
 
     /// 残留 `exec-*` の掃除の成否・レイテンシ・件数（`removed` / `left_*` / `failed`）を、`oci_runtime::delete`
-    /// に注入された `recorder` へ記録して削除する（REPAIR-4・#1596。操作名は `exec_cgroup_sweep_kill_all*`）。
+    /// に注入された `recorder` へ記録して削除する（REPAIR-4。操作名は `exec_cgroup_sweep_kill_all*`）。
     fn remove_with_recorder(
         &self,
         id: &ContainerId,
@@ -1570,7 +1523,7 @@ impl ContainerCgroupRemover for DelegatedCgroup {
         self.remove_container_cgroup(id, instance, Some(recorder))
     }
 
-    /// 記録された配置のスコープを検証つきで直接開いて、そのコンテナ cgroup を削除する（#2096・#2060 案 B）。
+    /// 記録された配置のスコープを検証つきで直接開いて、そのコンテナ cgroup を削除する。
     ///
     /// 検出した委譲スコープ（`self`）は使わない。`oci_runtime::delete` が、記録のスコープと
     /// [`Self::scope`] が食い違うときだけ呼ぶ。検証と契約は `RecordedCgroupScope` を参照。
@@ -1610,7 +1563,7 @@ impl DelegatedCgroup {
         )
     }
 
-    /// `cgroup.kill` を一切書かずにコンテナ cgroup を削除する（回復後の再開用。#2245・CORE-2・OCI-6）。
+    /// `cgroup.kill` を一切書かずにコンテナ cgroup を削除する（回復後の再開用。CORE-2・OCI-6）。
     ///
     /// コンテナ cgroup 自身や子孫の `exec-*` にプロセスが居る（または持ち主が生きている）ときは、
     /// 何も止めずに `FailedPrecondition` を返す。空の `exec-*` だけを消す。
@@ -1632,7 +1585,7 @@ impl DelegatedCgroup {
 }
 
 /// `parent`（委譲スコープの fd）直下の `fc-<id>@<instance>` を削除する本体。検出したスコープ
-/// （[`DelegatedCgroup`]）と記録済みスコープ（`RecordedCgroupScope`。#2096）の両方が共用する（削除の経路を
+/// （[`DelegatedCgroup`]）と記録済みスコープ（`RecordedCgroupScope`）の両方が共用する（削除の経路を
 /// 2 本にしない）。名前は `id` と `instance` から [`CgroupName::for_instance`] で作り、それ以外には届かない。
 /// `euid`・`open_dir` はテストの継ぎ目（[`open_child_with`] と同じ）。
 fn remove_container_cgroup_with(
@@ -1682,7 +1635,7 @@ fn remove_container_cgroup_with(
     }
 }
 
-/// 残留 `exec-*` の掃除が完了しなかったことを `TraitError` にする（#1596）。`code` は最初の失敗のものを保ち
+/// 残留 `exec-*` の掃除が完了しなかったことを `TraitError` にする。`code` は最初の失敗のものを保ち
 /// （件数上限の超過のみなら `FailedPrecondition`。再実行のたびに前進する）、メッセージは固定文言にする。
 fn sweep_removal_error(swept: &ExecChildSweep) -> TraitError {
     let code = swept.first_error.unwrap_or(ErrorCode::FailedPrecondition);
@@ -1704,7 +1657,7 @@ fn removal_error(e: CgroupError) -> TraitError {
 }
 
 /// 委譲スコープの検証（所有者と `cgroup.type`）。[`DelegatedCgroup::detect`] と
-/// `RecordedCgroupScope::open`（記録済みスコープを開く経路。#2096・OCI-6・CORE-3）が共用し、規則が食い違わないようにする。
+/// `RecordedCgroupScope::open`（記録済みスコープを開く経路。OCI-6・CORE-3）が共用し、規則が食い違わないようにする。
 ///
 /// euid が 0 でなければディレクトリ・`cgroup.procs`・`cgroup.subtree_control` の所有者が euid であること、
 /// `cgroup.type` が `domain` であることを確かめる。`cgroup.type` はルート cgroup にのみ存在しないため、
@@ -1758,7 +1711,7 @@ fn check_owned_by(dir: &OwnedFd, euid: u32) -> Result<(), CgroupError> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// メモリ上限（CORE-3・TASK-32.2・#159）
+// メモリ上限（CORE-3・TASK-32.2）
 // ---------------------------------------------------------------------------------------------
 
 /// 上限文字列の最大バイト数（パース前に検証し、巨大入力の処理を避ける）。
@@ -1767,7 +1720,7 @@ const MEMORY_LIMIT_INPUT_MAX: usize = 32;
 /// cgroup v2 のメモリ上限値（`memory.max` / `memory.swap.max` に書く値。CORE-3）。
 ///
 /// `Bytes` は `0..=i64::MAX` に制限する（カーネルの page counter 上限に張り付く値を避ける）。
-/// OCI `linux.resources.memory` の `-1`（無制限）・未指定の写像は呼び出し側（TASK-32.4・#161 以降）の
+/// OCI `linux.resources.memory` の `-1`（無制限）・未指定の写像は呼び出し側（TASK-32.4 以降）の
 /// 責務で、本型は受け取った値を検証して正規形で書くだけを担う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1935,7 +1888,7 @@ const SET_MEMORY_LIMITS_OP_NAME: &str = "cgroup.set_memory_limits";
 /// 資源制限 setter の本体 `f` を操作名 `op` で計測して実行する共通ヘルパー。
 ///
 /// 各 setter（`set_cpu_max` / `set_pids_max` / `set_io_max` / `set_io_weight` / `set_memory_limits` 等）が
-/// 自分の全終了経路を [`OpRecorder`] へ記録する形を 1 箇所に揃える（REPAIR-4・TASK-170 追補・#1535）。
+/// 自分の全終了経路を [`OpRecorder`] へ記録する形を 1 箇所に揃える（REPAIR-4・TASK-170 追補）。
 /// 操作名は各 setter が持つ固定の定数で、入力から生成しない。`OpName` の検証失敗（定数のため実際には
 /// 起きない）は `step` つきの [`CgroupError`] に写し、`f` は実行しない。
 pub(super) fn record_cgroup_op<T>(
@@ -1951,8 +1904,8 @@ pub(super) fn record_cgroup_op<T>(
 impl ContainerCgroup {
     /// 子 cgroup の `memory.max`（および要求があれば `memory.swap.max`）を設定し、読み戻した実効値を返す。
     ///
-    /// 呼び出し文脈: 起動フロー（TASK-32.4・#161）が `enable_controllers` の後・子プロセス参加の前に
-    /// 呼ぶ予定。`enabled` はその戻り値で、`memory` が含まれなければ書き込まず `FailedPrecondition`。
+    /// 呼び出し文脈: 起動フロー（TASK-32.4）が `enable_controllers` の後・子プロセス参加の前に
+    /// 呼ぶ。`enabled` はその戻り値で、`memory` が含まれなければ書き込まず `FailedPrecondition`。
     /// 書き込み順は `memory.max` → `memory.swap.max`。途中で失敗しても巻き戻さない（子 cgroup は空で、
     /// 呼び出し側が `DelegatedCgroup::remove_child` で削除する前提）。値は検証済みの正規形のみ書く。
     ///
@@ -2121,7 +2074,7 @@ mod tests {
         }
     }
 
-    /// ERR-1・ERR-4・#3118: `ALL` が全変種を重複なく持ち、`as_str` が `{:?}` の snake_case と一致する。
+    /// ERR-1・ERR-4: `ALL` が全変種を重複なく持ち、`as_str` が `{:?}` の snake_case と一致する。
     #[test]
     fn err1_cgroup_step_as_str_is_snake_case_of_variant_name() {
         let mut seen = [false; 27];
@@ -2151,7 +2104,7 @@ mod tests {
         assert!(seen.iter().all(|b| *b));
     }
 
-    /// ERR-1・ERR-4・#3118: `CgroupError` の `Display` は段名を snake_case で出す（バイト列を固定）。
+    /// ERR-1・ERR-4: `CgroupError` の `Display` は段名を snake_case で出す（バイト列を固定）。
     #[test]
     fn err1_cgroup_error_display_uses_snake_case_step() {
         let e = CgroupError::new_for_test(
@@ -2238,7 +2191,7 @@ mod tests {
 
     /// 一時ディレクトリ（std のみ）。drop で削除する。
     ///
-    /// pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+    /// pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
     struct TmpDir(
         std::path::PathBuf,
         #[allow(dead_code)] // drop で後始末するための guard（#3434・REPAIR-12）。

@@ -1,41 +1,26 @@
-//! exec 用の子 cgroup の作成・参加・`cgroup.kill` による停止・削除の fd 操作（SUP-6・SUP-4・TASK-163 追補・#1466・MS-9）。
+//! exec 用の子 cgroup の作成・参加・`cgroup.kill` による停止・削除の fd 操作（SUP-6・SUP-4・TASK-163 追補・MS-9）。
 //!
-//! # 役割と呼び出し文脈
+//! exec のコマンドは、実行後に親死亡シグナルを `prctl` で解除でき、二重 fork
+//! した子孫には親死亡シグナルが引き継がれない。そこで exec ごとにコンテナ cgroup の直下へ子
+//! cgroup（`exec-<nonce>`）を作り、コマンドだけをそこへ入れて、停止は `cgroup.kill` で子孫ごと行う（CORE-4: cgroup v2
+//! のみ）。呼び出し元は `exec::cgroup_join`（安全 API）。`unsafe` は持たず、syscall は `crate::sys` の既存ラッパー経由。
 //!
-//! exec のコマンドは、実行後に親死亡シグナルを `prctl` で解除でき、二重 fork した子孫には親死亡シグナルが
-//! 引き継がれない。そこで exec ごとにコンテナ cgroup の直下へ子 cgroup（`exec-<nonce>`）を作り、コマンドだけを
-//! そこへ入れて、停止は `cgroup.kill` で子孫ごと行う（CORE-4: cgroup v2 のみ）。呼び出し元は
-//! `exec::cgroup_join`（安全 API）で、その上に supervisor の `exec` モジュールが載る。`unsafe` は持たず、
-//! syscall は `crate::sys` の既存ラッパー経由。
-//!
-//! # 契約
-//!
-//! - 作成は検証済みのコンテナ cgroup のディレクトリ fd 相対（`mkdirat`。パスの再解決なし。SEC-1）。同名が既に
-//!   あれば `AlreadyExists` で失敗し、既存の cgroup を採用しない。作成直後に cgroup2・（非 root なら）所有者が euid・
-//!   `cgroup.procs` が空であることを確認し、`cgroup.procs` と `cgroup.kill` の書き込み fd を確保する。
-//!   `cgroup.kill`（Linux 5.14 以降）が開けなければ作成を巻き戻して拒否する（fail-closed。親死亡シグナルだけへ縮退しない）
-//! - **書き込み fd は制限の再適用の前に確保する**: exec 専用プロセスは再適用後に Landlock が掛かり、cgroupfs への
-//!   `open` / `rmdir` はできない。開いた後の fd への `write`（`cgroup.kill` へ `1`・`cgroup.procs` へ `0`）は
-//!   Landlock の対象外のため、worker は保持 fd で停止できる。**削除（`rmdir`）は制限の掛かっていない呼び出し
-//!   プロセスが名前から開き直して行う**（[`remove_exec_child_cgroup_at`]。冪等）
-//! - 参加は子（fork 直後・`exec` 前）が `cgroup.procs` へ `0`（書き手自身）を書く。子孫が存在する前に入るため
-//!   競合がない。この cgroup に controller は有効化しない（内部プロセス禁止規則: 親は pid1 を直接持つため
-//!   `cgroup.subtree_control` は空のまま）。親 cgroup の `memory.max`・`pids.max` 等は階層的に子孫へ掛かる
+//! - 作成は検証済みのコンテナ cgroup のディレクトリ fd 相対（`mkdirat`。パスの再解決なし。SEC-1）。同名が既にあれば
+//!   `AlreadyExists` で失敗し、既存の cgroup を採用しない。作成直後に cgroup2・（非 root なら）所有者が euid・`cgroup.procs`
+//!   が空であることを確認し、`cgroup.procs` と `cgroup.kill` の書き込み fd を確保する。`cgroup.kill`（Linux 5.14
+//!   以降）が開けなければ作成を巻き戻して拒否する（fail-closed。親死亡シグナルだけへ縮退しない）
+//! - **書き込み fd は制限の再適用の前に確保する**: exec 専用プロセスは再適用後に Landlock が掛かり、cgroupfs への `open` /
+//!   `rmdir` はできない。開いた後の fd への `write`（`cgroup.kill` へ `1`・`cgroup.procs` へ `0`）は Landlock の対象外のため、worker
+//!   は保持 fd で停止できる。**削除（`rmdir`）は制限の掛かっていない呼び出しプロセスが
+//!   名前から開き直して行う**（[`remove_exec_child_cgroup_at`]。冪等）
+//! - 参加は子（fork 直後・`exec` 前）が `cgroup.procs` へ `0`（書き手自身）を書く。
+//!   子孫が存在する前に入るため競合がない。この cgroup に controller は有効化しない（内部プロセス禁止規則: 親は pid1
+//!   を直接持つため `cgroup.subtree_control` は空のまま）。親 cgroup の `memory.max`・`pids.max` 等は階層的に子孫へ掛かる
 //! - 削除は `cgroup.kill` → `cgroup.events` の `populated 0` を上限時間つきで待つ → 保持 fd と同一性を確認して
 //!   `rmdir`（`remove_verified_at`）。カーネル応答は上限付きで読み、`unwrap` / 添字アクセスは使わない
-//! - **残骸の掃除（#1596）**: 呼び出しプロセスが `SIGKILL` された・後始末が上限を超えた・kill に失敗した場合に残った
-//!   `exec-*` を、検証済みのコンテナ cgroup の fd を起点に [`sweep_exec_children_at`] が掃除する（SUP-6・OCI-6・CORE-4）。
-//!   時機と対象は 2 つ。**delete 前**（`SweepMode::KillAll`）はコンテナが停止済みなので、直下の `exec-*` すべてに
-//!   `cgroup.kill` → `populated 0` を全体で 1 つの期限つきで待つ → 同一性確認つきで `rmdir`。停止済みであることは
-//!   呼び出し側の状態判定に頼らず、先にコンテナ cgroup 自身の `cgroup.procs` が空であることを確かめ、空でなければ
-//!   何も kill せず `FailedPrecondition` で返す（OCI-6・CORE-2）。**exec 開始時**
-//!   （`SweepMode::UnpopulatedOnly`）は並行する別の exec を壊さないよう `cgroup.kill` を一切書かず、プロセスの
-//!   居ない残骸だけを消す（プロセスの居るものは delete 前に回収される。割り切り）。さらに名前の pid の持ち主が
-//!   生きているものにも触れない（作成から `join_self` までの空の間の並行 exec を守る）。判定できないときは触れない
-//! - 掃除の列挙は `/proc/thread-self/fd/<N>` の `read_dir`（`sys` に `getdents64` ラッパーを足さず新しい `unsafe` を
-//!   増やさないため）。**列挙から使うのは名前だけ**で、名前ごとに [`validate_exec_child_name`]・コンテナ fd 相対の
-//!   `O_NOFOLLOW|O_DIRECTORY` open・cgroup2 検証・所有者検証を必ず通すため、列挙結果が偽装されても触れる先は
-//!   コンテナ fd 直下の検証済みの実体に限られる（SEC-1）。総エントリ数と候補数に上限を設け、超過は `truncated` で返す（REPAIR-5）
+//! - **残骸の掃除**（SUP-6・OCI-6・CORE-4）: 呼び出しプロセスが `SIGKILL` された・後始末が上限を超えた・kill
+//!   に失敗した場合に残った `exec-*` を、検証済みのコンテナ cgroup の fd を起点に [`sweep_exec_children_at`] が掃除する。
+//!   時機ごとの対象は `SweepMode` の doc、列挙の安全性（SEC-1・REPAIR-5）は `sweep_exec_children_at` の doc
 //! - 名前指定の `rmdir` は同一性確認と削除の間の差し替えを原理的に塞げない（`DelegatedCgroup` と同じ限界。
 //!   削除後に保持 fd 経由で消えたことを確認する）
 
@@ -57,7 +42,7 @@ pub(super) const EVENTS_LIMIT: u64 = 4096;
 
 /// 子 cgroup 名の最大長（`exec-<pid>-<連番>` は十分に収まる）。
 ///
-/// stream-exec の wire（supervisor `stream_exec::wire` の `Started` の固定長の名前欄）がこの値を参照する（#4221）。
+/// stream-exec の wire（supervisor `stream_exec::wire` の `Started` の固定長の名前欄）がこの値を参照する。
 pub const NAME_MAX_LEN: usize = 64;
 
 /// 空になるまでの待機の再読み取り間隔。
@@ -296,7 +281,7 @@ fn kill_wait_remove(
     }
 }
 
-/// exec 用の子 cgroup の有無（[`exec_child_presence_at`] の結果。#4221）。
+/// exec 用の子 cgroup の有無（[`exec_child_presence_at`] の結果）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecChildPresence {
     /// 名前のディレクトリが無い。
@@ -305,7 +290,7 @@ pub(crate) enum ExecChildPresence {
     Present,
 }
 
-/// コンテナ cgroup `container` 直下に `name` のディレクトリがあるかを **読み取り専用** で調べる（#4221・CRI-5・SEC-1）。
+/// コンテナ cgroup `container` 直下に `name` のディレクトリがあるかを **読み取り専用** で調べる（CRI-5・SEC-1）。
 ///
 /// `cgroup.kill`・`rmdir`・`cgroup.procs` への書き込みは一切しない。名前は helper の pid と連番で作られ、
 /// helper の回収後に別の helper が同じ名前を作りうるため、ここで kill すると別の exec を止めかねない。
@@ -336,10 +321,19 @@ pub(crate) const EXEC_SWEEP_CANDIDATE_LIMIT: usize = 256;
 /// delete 前の掃除全体で 1 つ持つ、`populated 0` を待つ期限（子ごとに積み重ねない。REPAIR-5）。
 ///
 /// 公開しているのは、plugin-cri が `delete` の待ちの上限（状態ロックの待ち 3 回分 + この値）を具体値で照合するため
-/// （`oci_runtime::delete` の module doc「待ちの上限」。#3027・CRI-2・REPAIR-5）。
+/// （`oci_runtime::delete` の module doc「待ちの上限」。CRI-2・REPAIR-5）。
 pub const EXEC_SWEEP_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 掃除の方式（時機ごとの対象の違いはモジュール doc）。
+/// 掃除の方式。時機ごとに対象が違う。
+///
+/// - `KillAll`（delete 前）: コンテナが停止済みなので、直下の `exec-*` すべてに `cgroup.kill` → `populated 0` を全体で 1
+///   つの期限つきで待つ → 同一性確認つきで `rmdir`。停止済みであることは呼び出し側の状態判定に頼らず、
+///   先にコンテナ cgroup 自身の `cgroup.procs` が空であることを確かめ、空でなければ何も kill せず `FailedPrecondition`
+///   で返す（OCI-6・CORE-2）
+/// - `UnpopulatedOnly`（exec 開始時）: 並行する別の exec を壊さないよう `cgroup.kill` を一切書かず、
+///   プロセスの居ない残骸だけを消す（プロセスの居るものは delete 前に回収される。割り切り）。さらに名前の pid
+///   の持ち主が生きているものにも触れない（作成から `join_self` までの空の間の並行 exec を守る）。
+///   判定できないときは触れない
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SweepMode {
     /// delete 前: すべての `exec-*` を `cgroup.kill` で止めて消す。コンテナ cgroup 自身の `cgroup.procs` が
@@ -366,7 +360,7 @@ pub(crate) struct ExecChildSweep {
     pub(crate) first_error: Option<ErrorCode>,
 }
 
-/// 掃除で 1 件の `exec-*` をどう扱ったか（[`ExecChildSweep`] の件数の単位。#1596・REPAIR-4）。
+/// 掃除で 1 件の `exec-*` をどう扱ったか（[`ExecChildSweep`] の件数の単位。REPAIR-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildDisposition {
     /// 削除した。
@@ -435,7 +429,7 @@ fn list_exec_child_names(
     Ok((names, truncated))
 }
 
-/// `KillAll` の前提: コンテナ cgroup 自身の `cgroup.procs` が空であること（OCI-6・CORE-2・SUP-6・#1596）。
+/// `KillAll` の前提: コンテナ cgroup 自身の `cgroup.procs` が空であること（OCI-6・CORE-2・SUP-6）。
 ///
 /// 空でなければ pid1 または exec の worker が居る（稼働中）ので、`exec-*` に `cgroup.kill` を書かず
 /// `FailedPrecondition` を返す。呼び出し側（`oci_runtime::delete` の状態判定）が停止済みを確かめていても、
@@ -453,7 +447,7 @@ fn require_container_stopped(container: std::os::fd::BorrowedFd<'_>) -> Result<(
     Ok(())
 }
 
-/// 列挙の `NotFound` を、コンテナ cgroup が削除済み（`removed`）なら残骸 0 件として扱う（OCI-6・#1596）。
+/// 列挙の `NotFound` を、コンテナ cgroup が削除済み（`removed`）なら残骸 0 件として扱う（OCI-6）。
 ///
 /// 並行する delete 等がコンテナ cgroup を先に消した場合、配下に残骸は無い。エラーにせず 0 件とし、続く判定
 /// （delete では `remove_child` の `NotFound` → `NotPresent`）に任せて冪等性を揃える。なお glibc の `readdir` は
@@ -517,10 +511,17 @@ fn owner_state(name: &str) -> OwnerState {
     }
 }
 
-/// `container` 直下の `exec-*` を `mode` に従って掃除する（契約はモジュール doc。#1596）。
+/// `container` 直下の `exec-*` を `mode` に従って掃除する（時機ごとの対象は `SweepMode` の doc）。
 ///
-/// 列挙に失敗したときだけ `Err`（コンテナ cgroup が並行して削除済みなら `Err` にせず 0 件。OCI-6）。個々の失敗は結果の `failed` / `first_error` に数えて次へ進む。`deadline` は
-/// `KillAll` の待機の全体の期限（`UnpopulatedOnly` では使わない）。
+/// 列挙は `/proc/thread-self/fd/<N>` の `read_dir`（`sys` に `getdents64` ラッパーを足さず新しい `unsafe` を増やさないため）。
+/// **列挙から使うのは名前だけ**で、名前ごとに [`validate_exec_child_name`]・コンテナ fd 相対の `O_NOFOLLOW|O_DIRECTORY`
+/// open・cgroup2 検証・所有者検証を必ず通すため、列挙結果が偽装されても触れる先はコンテナ fd
+/// 直下の検証済みの実体に限られる（SEC-1）。総エントリ数と候補数に上限を設け、超過は `truncated`
+/// で返す（REPAIR-5）。
+///
+/// 列挙に失敗したときだけ `Err`（コンテナ cgroup が並行して削除済みなら `Err` にせず 0 件。OCI-6）。
+/// 個々の失敗は結果の `failed` / `first_error` に数えて次へ進む。`deadline` は `KillAll` の待機の全体の期限（`UnpopulatedOnly`
+/// では使わない）。
 ///
 /// `recorder` があれば、掃除 1 回の成否・レイテンシ・打ち切りと、子 cgroup 1 件ごとの件数（`removed` /
 /// `left_*` / `failed`）を `SweepOpNames` の操作名で記録する（REPAIR-4）。delete 前の掃除は `oci_runtime::delete`
@@ -623,7 +624,7 @@ fn record_sweep(
 }
 
 /// 子 cgroup 1 件の扱いを件数として記録する（`removed` / `left_*` / `failed` を `export_json_lines` の
-/// 行から読めるようにする。REPAIR-4・#1596）。`Absent` はどの件数にも数えないため記録しない。
+/// 行から読めるようにする。REPAIR-4）。`Absent` はどの件数にも数えないため記録しない。
 fn record_child(recorder: &OpRecorder, mode: SweepMode, d: ChildDisposition, elapsed: Duration) {
     let names = sweep_op_names(mode);
     let (name, outcome) = match d {
@@ -726,7 +727,7 @@ fn sweep_one_unpopulated(
     }
 }
 
-/// 空と読んだ後の `remove_verified_at` の結果を分類する（#1596・REPAIR-4・SUP-6）。
+/// 空と読んだ後の `remove_verified_at` の結果を分類する（REPAIR-4・SUP-6）。
 ///
 /// 「使用中で残す」のは、読んでから削除するまでの間に参加されてカーネルが `rmdir` を `EBUSY` / `ENOTEMPTY` で
 /// 拒否した場合（`Cleanup` 段の `FailedPrecondition`）だけ。同一性不一致（`VerifyIdentity` 段。差し替えの検出）
@@ -746,7 +747,7 @@ fn classify_unpopulated_removal(result: Result<(), CgroupError>) -> ChildDisposi
 mod tests {
     use super::*;
 
-    /// REPAIR-4・CRI-6（#4409）: 公開一覧は具体値で固定し、実際に記録される名前の集合と一致する。
+    /// REPAIR-4・CRI-6: 公開一覧は具体値で固定し、実際に記録される名前の集合と一致する。
     #[test]
     fn repair4_4409_exec_cgroup_sweep_op_names_match_recorded_names() {
         assert_eq!(
@@ -795,7 +796,7 @@ mod tests {
     }
 
     fn tmp(label: &str) -> (crate::scratch_root::ScratchDir, std::path::PathBuf) {
-        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         crate::test_support::scratch_child(&format!("fandhe-execkill-{label}"), "d")
     }
 
@@ -823,7 +824,7 @@ mod tests {
         }
     }
 
-    /// CRI-5・SEC-1・#4221: 無い名前は `Absent`、不正な名前は検証で拒否する（どちらも書き込みをしない）。
+    /// CRI-5・SEC-1: 無い名前は `Absent`、不正な名前は検証で拒否する（どちらも書き込みをしない）。
     #[test]
     fn cri5_4221_presence_absent_and_invalid_name() {
         let (_scratch, d) = tmp("presence");
@@ -890,7 +891,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Unimplemented);
     }
 
-    /// SUP-6・#1596: 持ち主 pid の解析は `exec-<u32>-<u64>` の厳密な形だけを通す。
+    /// SUP-6: 持ち主 pid の解析は `exec-<u32>-<u64>` の厳密な形だけを通す。
     #[test]
     fn sup6_owner_pid_of_parses_only_strict_form() {
         assert_eq!(owner_pid_of("exec-123-4"), Some(123));
@@ -922,7 +923,7 @@ mod tests {
         (_scratch, d)
     }
 
-    /// SUP-6・#1596: 列挙は名前の検証を通ったものだけを返す（`exec-` で始まらない・不正文字は除く）。
+    /// SUP-6: 列挙は名前の検証を通ったものだけを返す（`exec-` で始まらない・不正文字は除く）。
     #[test]
     fn sup6_list_exec_child_names_returns_only_valid_names() {
         let (_scratch, d) = mixed_dir("list");
@@ -932,7 +933,7 @@ mod tests {
         assert!(!truncated);
     }
 
-    /// SUP-6・SEC-1・#1596: 名前の検証を通っても cgroup2 でない・symlink・通常ファイルには触れず、
+    /// SUP-6・SEC-1: 名前の検証を通っても cgroup2 でない・symlink・通常ファイルには触れず、
     /// すべて残して失敗に数える（`KillAll` は他の entry も含めて何も消さない）。
     #[test]
     fn sup6_sweep_does_not_touch_non_cgroup_entries() {
@@ -974,7 +975,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-4・#1596: 子 cgroup 1 件ごとの扱いが件数として記録される（`removed` / `failed` は `*_child` の
+    /// REPAIR-4: 子 cgroup 1 件ごとの扱いが件数として記録される（`removed` / `failed` は `*_child` の
     /// success / failure、`left_*` はそれぞれの操作の success。`Absent` は数えない）。掃除 1 回の打ち切りは
     /// `*_cut` の failure に、操作名は方式ごとに分かれる。
     #[test]
@@ -1017,7 +1018,7 @@ mod tests {
         assert_eq!(recorder.dropped_records(), 0);
     }
 
-    /// SUP-6・REPAIR-5・#1596: 候補が上限を超えたら上限件数までを返し、打ち切りを示す。
+    /// SUP-6・REPAIR-5: 候補が上限を超えたら上限件数までを返し、打ち切りを示す。
     #[test]
     fn sup6_list_exec_child_names_truncates_at_limit() {
         let (_scratch, d) = tmp("trunc");
@@ -1030,7 +1031,7 @@ mod tests {
         assert!(truncated);
     }
 
-    /// REPAIR-4・SUP-6・#1596: 空と読んだ後の削除結果の分類。カーネルの `EBUSY` / `ENOTEMPTY`（`Cleanup` 段の
+    /// REPAIR-4・SUP-6: 空と読んだ後の削除結果の分類。カーネルの `EBUSY` / `ENOTEMPTY`（`Cleanup` 段の
     /// `FailedPrecondition`）だけを使用中として残し、同一性不一致（差し替えの検出）は失敗に数える。
     #[test]
     fn repair4_unpopulated_removal_counts_identity_mismatch_as_failure() {
@@ -1069,7 +1070,7 @@ mod tests {
         );
     }
 
-    /// OCI-6・#1596: 列挙の `NotFound` は、コンテナ cgroup が削除済みのときだけ残骸 0 件として扱う。
+    /// OCI-6: 列挙の `NotFound` は、コンテナ cgroup が削除済みのときだけ残骸 0 件として扱う。
     /// 削除済みを確かめられない `NotFound` と他のエラーはそのまま返す。
     #[test]
     fn oci6_listing_not_found_of_removed_container_is_zero_children() {
@@ -1096,7 +1097,7 @@ mod tests {
         );
     }
 
-    /// OCI-6・#1596: 保持 fd のコンテナ cgroup が並行して消された場合、掃除はエラーにせず残骸 0 件を返す。
+    /// OCI-6: 保持 fd のコンテナ cgroup が並行して消された場合、掃除はエラーにせず残骸 0 件を返す。
     #[test]
     fn oci6_sweep_of_removed_container_reports_zero_stale_children() {
         for mode in [SweepMode::KillAll, SweepMode::UnpopulatedOnly] {
@@ -1111,7 +1112,7 @@ mod tests {
         }
     }
 
-    /// OCI-6・#1596: 生きているコンテナ cgroup（`cgroup.events` が開ける）は削除済みとみなさない。
+    /// OCI-6: 生きているコンテナ cgroup（`cgroup.events` が開ける）は削除済みとみなさない。
     #[test]
     fn oci6_live_container_is_not_treated_as_removed() {
         let (_scratch, d) = tmp("live");
@@ -1120,7 +1121,7 @@ mod tests {
         assert!(!container_removed(fd.as_fd()));
     }
 
-    /// CORE-2・OCI-6（#2245）: `UnpopulatedOnly` は populated な `exec-*` に `cgroup.kill` を書かず残す
+    /// CORE-2・OCI-6: `UnpopulatedOnly` は populated な `exec-*` に `cgroup.kill` を書かず残す
     /// （回復後の再開が破壊的停止をしない契約の土台）。
     #[test]
     fn core2_2245_unpopulated_only_never_writes_cgroup_kill() {
@@ -1139,7 +1140,7 @@ mod tests {
         assert!(child.is_dir());
     }
 
-    /// OCI-6・CORE-2・SUP-6・#1596: `KillAll` はコンテナ cgroup 自身の `cgroup.procs` が空でなければ何も
+    /// OCI-6・CORE-2・SUP-6: `KillAll` はコンテナ cgroup 自身の `cgroup.procs` が空でなければ何も
     /// kill・削除せず `FailedPrecondition` を返す。空なら掃除へ進む（ここでは tmpfs の子が cgroup2 検証で失敗 1）。
     /// `UnpopulatedOnly` はこの前提を持たない。
     #[test]

@@ -1,35 +1,26 @@
-//! exec 対象プロセスを稼働中コンテナの cgroup へ参加させるための fd 操作（SUP-6・TASK-163.2・#501・MS-9）。
+//! exec 対象プロセスを稼働中コンテナの cgroup へ参加させるための fd 操作（SUP-6・TASK-163.2・MS-9）。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! 起動経路の [`super::CgroupJoin`] は `prepare` が返す `ContainerCgroup` から作るが、exec 経路は別プロセス
-//! （exec 専用プロセス）で `state.json` の記録（cgroup 配置）しか持たない。このモジュールは、記録から core が
-//! 組み立てた期待 cgroup 絶対パスを `/sys/fs/cgroup` から 1 要素ずつ `O_NOFOLLOW` で辿って開き
-//! （[`open_cgroup_by_path`]）、`cgroup.procs` と自プロセスの所属確認用の fd を `setns` の **前** に
-//! 確保しておき（[`ExecJoinFds::prepare`]）、参加時に書き込みと読み戻し検証を行う（[`ExecJoinFds::join`]）。
-//! 呼び出し元は `exec::cgroup_join`（`prepare_cgroup_join` / `join_cgroup`）で、その上に supervisor の
-//! `exec` モジュールが薄く載る。`unsafe` は持たず、syscall は `crate::sys` の既存ラッパー経由。
-//!
-//! # 契約
+//! 起動経路の [`super::CgroupJoin`] は `prepare` が返す `ContainerCgroup` から作るが、exec 経路は別プロセス（exec
+//! 専用プロセス）で `state.json` の記録（cgroup 配置）しか持たない。このモジュールは、記録から core が組み立てた期待
+//! cgroup 絶対パスを `/sys/fs/cgroup` から 1 要素ずつ `O_NOFOLLOW` で辿って開き（[`open_cgroup_by_path`]）、`cgroup.procs`
+//! と自プロセスの所属確認用の fd を `setns` の **前** に確保しておき（[`ExecJoinFds::prepare`]）、
+//! 参加時に書き込みと読み戻し検証を行う（[`ExecJoinFds::join`]）。呼び出し元は `exec::cgroup_join`（`prepare_cgroup_join` /
+//! `join_cgroup`）。`unsafe` は持たず、syscall は `crate::sys` の既存ラッパー経由。
 //!
 //! - 開いたディレクトリは fd で固定し、以後のファイル操作はすべてその fd 相対（パスの再解決なし）。
-//!   `openat(dirfd, ..)` と保持済み fd への read / write は mount namespace に依存しないため、`setns` の後でも
-//!   成立する
-//! - カーネル応答（`cgroup.procs`・`/proc/self/cgroup`）は上限付きで読み、`unwrap` / 添字アクセスは使わない。
-//!   パス深さも `MAX_PATH_DEPTH` で上限検証する。待機を伴う処理はない（ファイル I/O のみ）
-//! - 非 root では、開いたディレクトリの所有者が euid であることを確認する（他主体が作った同名の cgroup を
-//!   採用しない。不一致は `PermissionDenied`）
+//!   `openat(dirfd, ..)` と保持済み fd への read / write は mount namespace に依存しないため、`setns` の後でも成立する
+//! - カーネル応答（`cgroup.procs`・`/proc/self/cgroup`）は上限付きで読み、`unwrap` / 添字アクセスは使わない。パス深さも
+//!   `MAX_PATH_DEPTH` で上限検証する。待機を伴う処理はない（ファイル I/O のみ）
+//! - 非 root では、開いたディレクトリの所有者が euid であることを確認する（他主体が作った同名の cgroup
+//!   を採用しない。不一致は `PermissionDenied`）
 //! - 参加は自プロセスの TGID（`cgroup.procs` はスレッドグループ全体を移す）を 1 回の `write_all` で書く。
-//!   カーネルは書き手の PID namespace で解決する。`setns(CLONE_NEWPID)` は以後の子にだけ効き自分の PID
-//!   namespace は変わらないため、参加は `setns` の前後どちらでも自分を指す
-//! - 検証失敗時の自プロセスの所属は不定。巻き戻しはせず、呼び出し側（exec 専用プロセス）は続行せず終了する
-//!   （fail-closed）
-//!
-//! # 前提
-//!
-//! cgroup v2 の移動は、移動元と移動先の共通祖先の `cgroup.procs` への書き込み権を要する。exec 専用プロセスは
-//! 委譲スコープの内側で動くこと（外からは `EACCES` → `PermissionDenied`）。supervisor 本体から呼ぶと
-//! supervisor 自身がコンテナ cgroup へ移るため、exec 専用プロセスからのみ呼ぶ。
+//!   カーネルは書き手の PID namespace で解決する。`setns(CLONE_NEWPID)` は以後の子にだけ効き自分の PID namespace
+//!   は変わらないため、参加は `setns` の前後どちらでも自分を指す
+//! - 検証失敗時の自プロセスの所属は不定。巻き戻しはせず、呼び出し側（exec
+//!   専用プロセス）は続行せず終了する（fail-closed）
+//! - 前提: cgroup v2 の移動は、移動元と移動先の共通祖先の `cgroup.procs` への書き込み権を要する。exec
+//!   専用プロセスは委譲スコープの内側で動くこと（外からは `EACCES` → `PermissionDenied`）。supervisor 本体から呼ぶと
+//!   supervisor 自身がコンテナ cgroup へ移るため、exec 専用プロセスからのみ呼ぶ
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -90,7 +81,7 @@ pub(crate) fn open_cgroup_by_path(path: &str) -> Result<OwnedFd, CgroupError> {
 /// [`open_cgroup_by_path`] と同じ手順で辿り、cgroup ルートより下の要素が無いときだけ `Ok(None)` を返す。
 ///
 /// cgroup ルート（`/sys/fs/cgroup`）自体を開けない場合は、`NotFound` でも `Err`（cgroupfs が見えない環境を
-/// 「不在」と誤認しない。#4221・fail-closed）。読み取り専用の消滅確認（`exec_child_presence_at`）が使う。
+/// 「不在」と誤認しない。fail-closed）。読み取り専用の消滅確認（`exec_child_presence_at`）が使う。
 pub(crate) fn open_cgroup_by_path_if_present(path: &str) -> Result<Option<OwnedFd>, CgroupError> {
     let comps = split_cgroup_path(CgroupStep::OpenRoot, path)?;
     let mut cur = open_cgroup_root()?;
@@ -167,7 +158,7 @@ impl ExecJoinFds {
         })
     }
 
-    /// 固定済みのコンテナ cgroup ディレクトリ fd（exec 用の子 cgroup の作成 `mkdirat` の起点。#1466）。
+    /// 固定済みのコンテナ cgroup ディレクトリ fd（exec 用の子 cgroup の作成 `mkdirat` の起点）。
     pub(crate) fn dir(&self) -> std::os::fd::BorrowedFd<'_> {
         self.dir.as_fd()
     }
@@ -223,7 +214,7 @@ mod tests {
     use super::*;
 
     fn tmp(label: &str) -> (crate::scratch_root::ScratchDir, std::path::PathBuf) {
-        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         crate::test_support::scratch_child(&format!("fandhe-execjoin-{label}"), "d")
     }
 
@@ -262,7 +253,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-12・#3434: 旧方式の pid だけの名前の残骸（FIFO の `cgroup.procs`）があっても `tmp` は別名の空の
+    /// REPAIR-12: pid だけの名前の残骸（FIFO の `cgroup.procs`）があっても `tmp` は別名の空の
     /// ディレクトリを返し、通常ファイルの `cgroup.procs` を置ける。残骸に触れず、drop は自分のパスだけを消す。
     #[cfg(unix)]
     #[test]

@@ -1,35 +1,23 @@
-//! コンテナ用子 cgroup の `cpu.max`（CPU 帯域制限）の検証・書き込み・読み戻し（CORE-3・TASK-32.3・MS-2・#160）。
+//! コンテナ用子 cgroup の `cpu.max`（CPU 帯域制限）の検証・書き込み・読み戻し（CORE-3・TASK-32.3・MS-2）。
 //!
-//! # 役割
-//! 親モジュール [`super`]（委譲 cgroup 検出・子 cgroup 作成。TASK-32.1）が作った
-//! [`ContainerCgroup`] に対し、`cpu.max` へ `"<quota|max> <period>"` を書く。値は
-//! [`CpuMax`]（検証済みの型）でしか表現できないため、範囲外の値はカーネルへ渡らない。
+//! 親モジュール [`super`] が作った [`ContainerCgroup`] に対し、`cpu.max` へ `"<quota|max> <period>"` を書く。値は
+//! [`CpuMax`]（検証済みの型）でしか表現できず、範囲外の値はカーネルへ渡らない。
 //!
-//! # 呼び出し文脈・契約
-//! - 呼び出し元: 起動フロー（`oci_runtime` の start 経路。OCI `linux.resources.cpu` の反映と結線は
-//!   本番 launcher〔TASK-29 / TASK-157 系〕の担当）。本モジュールは単体の API で、起動フローからはまだ呼ばれない
-//! - 前提: 親 cgroup の `cgroup.subtree_control` で `cpu` controller が有効化済み
-//!   （[`super::DelegatedCgroup::enable_controllers`]）。未有効なら `cpu.max` が存在せず
-//!   `FailedPrecondition`
-//! - 書き込み先は保持している O_PATH ディレクトリ fd 起点の `openat`（`O_NOFOLLOW`）で、
-//!   パス文字列から cgroup を再解決しない（TOCTOU・symlink 対策。TASK-32.1 と同じ姿勢）
-//! - 書き込み後に上限付きで読み戻し、要求値と一致しなければ `FailedPrecondition`（fail-closed）
-//! - 読み戻した内容はカーネル応答（外部入力）として `unwrap` / 添字アクセスなしで解析する
+//! - 呼び出し元: start の cgroup 連鎖（`start_chain` の `apply_limits`。OCI `linux.resources.cpu` の `quota` / `period` の反映は
+//!   `ResourceLimitPlan`〔#2019〕。TASK-29・TASK-157 系）
+//! - 前提: 親 cgroup の `cgroup.subtree_control` で `cpu` controller が有効化済み（[`super::DelegatedCgroup::enable_controllers`]）。
+//!   未有効なら `cpu.max` が存在せず `FailedPrecondition`
+//! - 書き込み先は保持している O_PATH ディレクトリ fd 起点の `openat`（`O_NOFOLLOW`）で、パス文字列から cgroup
+//!   を再解決しない（TOCTOU・symlink 対策。TASK-32.1 と同じ姿勢）
+//! - 書き込み後に上限付きで読み戻し、要求値と一致しなければ `FailedPrecondition`（fail-closed）。
+//!   読み戻した内容はカーネル応答（外部入力）として `unwrap` / 添字アクセスなしで解析する
 //! - `unsafe` は持たない。待機を伴わないファイル I/O のみのためタイムアウトは設けない
-//!
-//! # `--cpus` 相当値の変換（SUP-13・TASK-170(1)・MS-9・#532）
-//! [`CpuMax::parse_cpus`] / [`CpuMax::from_nano_cpus`] が CPU 数（例: `1.5`）を `quota period` へ変換する。
-//! 浮動小数は使わず Docker の `NanoCPUs` と同じ整数表現（1 CPU = 10^9 nano CPU）で扱い、
-//! `quota = nano_cpus * period / 10^9`（端数は切り捨て。要求より多い CPU 時間を与えない）とする。
-//! - `0` は `InvalidArgument`。無制限は [`CpuQuota::Unlimited`] で表し、「`--cpus 0` = 無制限」の写像は
-//!   呼び出し側（CLI。TASK-170.3・#534）の責務。OCI `linux.resources.cpu` の
-//!   `quota` / `period` の反映は #2019（`ResourceLimitPlan`）
-//! - 既定 period では 0.01 CPU 未満は quota が [`MIN_QUOTA_US`] 未満となり拒否される（fail-closed）
-//! - ホストの CPU 数との比較はしない（カーネルは quota > ncpu × period を受理する。上限方針は呼び出し側）
+//! - `--cpus` 相当値（SUP-13・TASK-170(1)・MS-9）は [`CpuMax::parse_cpus`] / [`CpuMax::from_nano_cpus`] が `quota period` へ変換する。
+//!   整数表現・拒否される値・ホストの CPU 数との比較は各メソッドの doc
 //!
 //! # 未実装（REPAIR-3）
-//! `--cpus` オプションの CLI 受け付けと起動フロー（launcher）からの結線、`cpu.weight`・`cpu.max.burst`・OCI `cpu.shares` の変換、親 cgroup の quota との階層整合検証
-//! （カーネルが書き込み時に `EINVAL` で拒否する場合は `Internal` として返る）。
+//! `--cpus` オプションの CLI 受け付け（TASK-170.3・#534）、`cpu.weight`・`cpu.max.burst`・OCI `cpu.shares` の変換、親 cgroup の quota
+//! との階層整合検証（カーネルが書き込み時に `EINVAL` で拒否する場合は `Internal` として返る）。
 
 use std::fs::File;
 use std::io::Write as _;
@@ -121,8 +109,11 @@ impl CpuMax {
 
     /// nano CPU 数（1 CPU = 10^9）を `quota period` へ変換する（SUP-13・TASK-170.1）。
     ///
-    /// `quota_us = nano_cpus * period_us / 10^9`（切り捨て）。乗算は `u128` で行いオーバーフローさせない。
-    /// 範囲外（quota・period）は [`CpuMax::new`] が `InvalidArgument` で拒否する。`0` も quota 下限未満で拒否。
+    /// 浮動小数は使わず Docker の `NanoCPUs` と同じ整数表現（1 CPU = 10^9 nano CPU）で扱う。
+    /// `quota_us = nano_cpus * period_us / 10^9`（端数は切り捨て。要求より多い CPU 時間を与えない）。乗算は `u128`
+    /// で行いオーバーフローさせない。既定 period では 0.01 CPU 未満は quota が `MIN_QUOTA_US`
+    /// 未満となり拒否される（fail-closed）。範囲外（quota・period）は [`CpuMax::new`] が `InvalidArgument` で拒否する。`0` も quota
+    /// 下限未満で拒否。
     pub fn from_nano_cpus(nano_cpus: u64, period_us: u64) -> Result<Self, CgroupError> {
         let quota = u128::from(nano_cpus) * u128::from(period_us) / u128::from(NANO_CPUS_PER_CPU);
         let quota = u64::try_from(quota)
@@ -133,7 +124,9 @@ impl CpuMax {
     /// `--cpus` 相当の 10 進文字列（`1`・`1.5`・`0.25`）を `quota period` へ変換する（SUP-13・TASK-170.1）。
     ///
     /// 受理するのは ASCII 数字、または `整数部.小数部`（各 1 桁以上、小数部は 9 桁以下）のみ。
-    /// 符号・空白・指数表記・`inf` / `nan`・小数部 10 桁以上は `InvalidArgument`。
+    /// 符号・空白・指数表記・`inf` / `nan`・小数部 10 桁以上は `InvalidArgument`。`0` も `InvalidArgument` で、
+    /// 無制限は [`CpuQuota::Unlimited`] で表す（「`--cpus 0` = 無制限」の写像は呼び出し側〔CLI。TASK-170.3・#534〕の責務）。
+    /// ホストの CPU 数との比較はしない（カーネルは quota > ncpu × period を受理する。上限方針は呼び出し側）。
     pub fn parse_cpus(s: &str, period_us: u64) -> Result<Self, CgroupError> {
         let bad = |why: &str| invalid(format!("invalid cpus value ({why})"));
         if s.is_empty() || s.len() > CPUS_INPUT_MAX {
@@ -434,7 +427,7 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn scratch(tag: &str) -> (crate::scratch_root::ScratchDir, std::path::PathBuf) {
-        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         crate::test_support::scratch_child(&format!("fc-cpumax-{tag}"), "d")
     }
 

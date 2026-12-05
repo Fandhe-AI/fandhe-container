@@ -1,25 +1,20 @@
-//! コンテナ用子 cgroup の `pids.max`（プロセス数上限）の検証・書き込み・読み戻し（SUP-13・TASK-170.2・MS-9・#533）。
+//! コンテナ用子 cgroup の `pids.max`（プロセス数上限）の検証・書き込み・読み戻し（SUP-13・TASK-170.2・MS-9）。
 //!
-//! # 役割
-//! 親モジュール [`super`]（委譲 cgroup 検出・子 cgroup 作成。TASK-32.1）が作った
-//! [`ContainerCgroup`] に対し、`pids.max` へ `max` または 10 進数を書く。値は [`PidsMax`]
-//! （検証済みの型）でしか表現できないため、範囲外の値はカーネルへ渡らない。
+//! 親モジュール [`super`] が作った [`ContainerCgroup`] に対し、`pids.max` へ `max` または 10 進数を書く。値は
+//! [`PidsMax`]（検証済みの型）でしか表現できず、範囲外の値はカーネルへ渡らない。
 //!
-//! # 呼び出し文脈・契約
-//! - 呼び出し元: start の cgroup 連鎖（`start_chain` の `apply_limits`。OCI `linux.resources.pids` の反映。
-//!   TASK-29 追補・#2019）。CLI の `--pids-limit` 相当の受け付けは TASK-170.3・#534
-//! - 前提: 親 cgroup の `cgroup.subtree_control` で `pids` controller が有効化済み
-//!   （[`super::DelegatedCgroup::enable_controllers`]）。未有効なら `pids.max` が存在せず `FailedPrecondition`
-//! - 書き込み先は保持している O_PATH ディレクトリ fd 起点の `openat`（`O_NOFOLLOW`）で、
-//!   パス文字列から cgroup を再解決しない（TOCTOU・symlink 対策。TASK-32.1 と同じ姿勢）
-//! - 書き込み後に上限付きで読み戻し、要求値と一致しなければ `FailedPrecondition`（fail-closed）
-//! - 読み戻した内容はカーネル応答（外部入力）として `unwrap` / 添字アクセスなしで解析する
+//! - 呼び出し元: start の cgroup 連鎖（`start_chain` の `apply_limits`。OCI `linux.resources.pids` の反映。TASK-29 追補・#2019）。CLI の
+//!   `--pids-limit` 受け付けは TASK-170.3・#534
+//! - 前提: 親 cgroup の `cgroup.subtree_control` で `pids` controller が有効化済み（[`super::DelegatedCgroup::enable_controllers`]）。
+//!   未有効なら `pids.max` が存在せず `FailedPrecondition`
+//! - 書き込み先は保持している O_PATH ディレクトリ fd 起点の `openat`（`O_NOFOLLOW`）で、パス文字列から cgroup
+//!   を再解決しない（TOCTOU・symlink 対策。TASK-32.1 と同じ姿勢）
+//! - 書き込み後に上限付きで読み戻し、要求値と一致しなければ `FailedPrecondition`（fail-closed）。
+//!   読み戻した内容はカーネル応答（外部入力）として `unwrap` / 添字アクセスなしで解析する
 //! - `unsafe` は持たない。待機を伴わないファイル I/O のみのためタイムアウトは設けない
-//!
-//! # `--pids-limit` の写像
-//! [`PidsMax::from_pids_limit`]: `-1` は無制限（`max`）、`1..=`[`PIDS_MAX_LIMIT`] はその値、
-//! `0` とその他の負数は `InvalidArgument`。Docker 流の「`0` = 無制限」の解釈は呼び出し側
-//! （CLI / launcher）の責務で、本モジュールは曖昧な値を黙って無制限にしない。
+//! - `--pids-limit` の写像: [`PidsMax::from_pids_limit`] は `-1` を無制限（`max`）、`1..=`[`PIDS_MAX_LIMIT`] をその値にし、`0`
+//!   とその他の負数は `InvalidArgument`。Docker 流の「`0` = 無制限」の解釈は呼び出し側（CLI / launcher）の責務で、
+//!   本モジュールは曖昧な値を黙って無制限にしない
 //!
 //! # 未実装（REPAIR-3）
 //! なし（OCI `linux.resources.pids` の反映は #2019 で入った）。
@@ -235,7 +230,7 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn scratch(tag: &str) -> (crate::scratch_root::ScratchDir, std::path::PathBuf) {
-        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         crate::test_support::scratch_child(&format!("fc-pidsmax-{tag}"), "d")
     }
 

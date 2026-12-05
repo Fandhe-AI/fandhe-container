@@ -6,13 +6,13 @@
 //!
 //! - 列の上限は断片の長さ + [`ITEM_OVERHEAD_BYTES`] の和で [`QUEUE_LIMIT_BYTES`]。列が空なら 1 件は必ず受ける
 //! - 行の途中で捨てたら内容なしの終端（[`PartEnd::Dropped`]）を上限を無視して 1 件積み、行の残りは終端まで捨てる
-//! - 記録先の最初の `Err` で失敗状態に固定して列を捨て、以後は同じコードの `Err` を返す（失った行は重複なく数える）
+//! - 回復しうる記録先（`owns_failure_state` が真）は失敗状態・`reopen` を記録先へ委ね、失った行は 1 回数える（設計文書 D5）
+//! - 回復しない記録先は最初の `Err` で失敗状態に固定して列を捨て、以後は同じコードの `Err` を返す（失った行は重複なく数える）
 //! - [`QueuedLogSink::close`] は受理を締め切り、受理済みの列を期限まで書き切る。[`QueuedLogSink::resume`] で受理を再開する。
 //!   `Drop` は待たずに締め切りだけ求める
 //! - 記録先は書き手から従来版（`append_part`・`flush`）で呼ぶ。受理の結果は列へ積んだ時点で返し済みのため
 //!
-//! 残る制約（REPAIR-3）: FS の中で止まった書き手は止められない（#4947）。包んだ記録先の `reopen`・
-//! `owns_failure_state` は外へ出さず（既定の実装のまま）、本番で包むのは `@container-logs` だけ（CRI ログは #4946 の後続）。
+//! 残る制約（REPAIR-3）: FS の中で止まった書き手は止められない（#4947）。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -22,7 +22,9 @@ use std::time::{Instant, SystemTime};
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
-use super::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, SinkOutcome, StreamKind};
+use super::{
+    LinePart, LogSink, MAX_LINE_BYTES, PartEnd, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
+};
 
 /// 出力先 1 つの列の上限（バイト。CORE-9・SUP-2 との照合は設計文書の D3）。
 pub const QUEUE_LIMIT_BYTES: usize = 4 * MAX_LINE_BYTES;
@@ -75,6 +77,8 @@ struct Item {
     end: PartEnd,
     /// 捕捉側の `index == 0`。書き手は断片の通し番号をここで 0 に戻す。
     starts_line: bool,
+    /// `Dropped` の終端が閉じる行を、捨てたときに数え済みか（行頭を捨てて前の行を閉じる終端は偽）。
+    counted: bool,
     at: SystemTime,
 }
 
@@ -83,8 +87,8 @@ struct Item {
 struct StreamState {
     /// 今の行の断片を積んでおり、終端はまだ積んでいない。
     line_open: bool,
-    /// 今の行を捨てている（終端まで積まない）。
-    skipping: bool,
+    /// 今の行を捨てている（終端まで積まない）。値は残りの断片へ返す `Unaccepted` のコード。
+    skipping: Option<ErrorCode>,
 }
 
 struct State {
@@ -132,6 +136,8 @@ fn slot(stream: StreamKind) -> usize {
 /// 記録先を出力先ごとの列と書き手スレッドで呼ぶ [`LogSink`]（契約はモジュール doc）。
 pub struct QueuedLogSink {
     inner: Arc<dyn LogSink>,
+    /// 記録先が開き直しで回復しうる（`owns_failure_state`）。
+    recoverable: bool,
     destination: &'static str,
     shared: Arc<Shared>,
 }
@@ -140,6 +146,7 @@ impl QueuedLogSink {
     /// 記録先 `inner` を包む。`destination` は報告に使う安定名。スレッドは最初の受理で作る。
     pub fn new(inner: Arc<dyn LogSink>, destination: &'static str) -> Self {
         Self {
+            recoverable: inner.owns_failure_state(),
             inner,
             destination,
             shared: Arc::new(Shared {
@@ -216,7 +223,7 @@ impl QueuedLogSink {
                 .filter(|e| matches!(e, Entry::Part(_)))
                 .count()
                 .saturating_add(usize::from(st.inflight)),
-            failed: st.failed,
+            failed: st.failed.or_else(|| self.inner_failure()),
         };
         drop(st);
         // `alive` は抜ける直前に偽になるため join はすぐ戻る。
@@ -232,6 +239,24 @@ impl QueuedLogSink {
         let mut st = self.shared.lock();
         if std::mem::take(&mut st.closed) {
             self.ensure_running(&mut st);
+        }
+    }
+
+    /// 回復しうる記録先の今の失敗（`failure_code` は待たない契約）。
+    fn inner_failure(&self) -> Option<ErrorCode> {
+        if self.recoverable {
+            self.inner.failure_code()
+        } else {
+            None
+        }
+    }
+
+    /// 回復しうる記録先の失敗中のコード。書き手を作れなかった固定の失敗（`st.failed`）を含む。
+    fn recoverable_failure(&self, st: &State) -> Option<ErrorCode> {
+        if self.recoverable {
+            st.failed.or_else(|| self.inner.failure_code())
+        } else {
+            None
         }
     }
 
@@ -262,11 +287,27 @@ impl QueuedLogSink {
                 st.alive = true;
                 st.handle = Some(handle);
             }
-            Err(_) => fail(st, ErrorCode::Internal, [false; 2], false),
+            Err(_) => self.spawn_failed(st),
         }
     }
 
-    /// 断片を列へ積む。満杯なら待たずに捨てて `Unaccepted(ResourceExhausted)`（契約はモジュール doc）。
+    /// 書き手を作れなかった。`Internal` で失敗状態に固定し、列を捨てる。
+    fn spawn_failed(&self, st: &mut State) {
+        fail(st, ErrorCode::Internal, [false; 2], false);
+        if self.recoverable {
+            // 以後も行ごとに数えて捨てる。列とともに数えた書きかけの行は行末まで飛ばす。
+            for i in 0..2 {
+                let mut s = st.streams.get(i).copied().unwrap_or_default();
+                if std::mem::take(&mut s.line_open) {
+                    s.skipping = Some(ErrorCode::Internal);
+                }
+                set_stream(st, i, s);
+            }
+        }
+    }
+
+    /// 断片を列へ積む。満杯なら待たずに捨てて `Unaccepted(ResourceExhausted)`、回復しうる記録先の失敗中は
+    /// `Unaccepted(記録先のコード)`（契約はモジュール doc）。
     fn enqueue(
         &self,
         stream: StreamKind,
@@ -277,31 +318,42 @@ impl QueuedLogSink {
     ) -> Result<SinkOutcome, TraitError> {
         let i = slot(stream);
         let mut st = self.shared.lock();
-        if let Some(code) = st.failed {
+        if let Some(code) = st.failed
+            && !self.recoverable
+        {
             return Err(failed_error(code));
         }
         let mut s = st.streams.get(i).copied().unwrap_or_default();
         // 終端の来なかった前の行（`line_open`）は、行頭を受理すれば記録先が行頭で閉じ、捨てれば `drop_part` が閉じる。
         if starts_line {
-            s.skipping = false;
+            s.skipping = None;
         }
+        let failing = self.recoverable_failure(&st);
         if st.closed {
-            if !s.skipping {
+            if s.skipping.is_none() {
                 st.dropped_lines = st.dropped_lines.saturating_add(1);
             }
-            s.skipping = end == PartEnd::Continued;
+            s.skipping = (end == PartEnd::Continued).then_some(ErrorCode::FailedPrecondition);
             set_stream(&mut st, i, s);
             // 締め切りは resume で解ける。`Err` だと `TeeLogSink` が出力先を恒久失敗として以後呼ばない。
             return Ok(SinkOutcome::Unaccepted(ErrorCode::FailedPrecondition));
         }
-        if s.skipping {
-            s.skipping = end == PartEnd::Continued;
+        if let Some(code) = s.skipping {
+            s.skipping = (end == PartEnd::Continued).then_some(code);
             set_stream(&mut st, i, s);
-            return Ok(SinkOutcome::Unaccepted(ErrorCode::ResourceExhausted));
+            return Ok(SinkOutcome::Unaccepted(code));
+        }
+        if let Some(code) = failing {
+            // 満杯と同じ場所で数える。失敗は記録先が通知するため `writer_stalled` は出さない。
+            drop_part(&mut st, i, s, (stream, end, starts_line, at), code);
+            drop(st);
+            self.shared.work.notify_one();
+            return Ok(SinkOutcome::Unaccepted(code));
         }
         let cost = bytes.len().saturating_add(ITEM_OVERHEAD_BYTES);
         if !st.queue.is_empty() && st.queued_bytes.saturating_add(cost) > QUEUE_LIMIT_BYTES {
-            drop_part(&mut st, i, s, stream, end, at);
+            let full = ErrorCode::ResourceExhausted;
+            drop_part(&mut st, i, s, (stream, end, starts_line, at), full);
             let first = !std::mem::replace(&mut st.stall_reported, true);
             drop(st);
             self.shared.work.notify_one();
@@ -319,12 +371,14 @@ impl QueuedLogSink {
                 bytes: bytes.to_vec(),
                 end,
                 starts_line,
+                counted: false,
                 at,
             }),
         );
         self.ensure_running(&mut st);
         self.shared.work.notify_one();
         match st.failed {
+            Some(code) if self.recoverable => Ok(SinkOutcome::Unaccepted(code)),
             Some(code) => Err(failed_error(code)),
             None => Ok(SinkOutcome::Accepted),
         }
@@ -347,13 +401,13 @@ fn push(st: &mut State, entry: Entry) {
 }
 
 /// 断片を捨てて行を数える。行の途中なら終端を上限を無視して積み、行の残りを捨てる設定にする。
+/// `starts_line` の断片を捨てたときの終端は前の行（数えていない）を閉じる。`code` は行の残りへ返すコード。
 fn drop_part(
     st: &mut State,
     i: usize,
     mut s: StreamState,
-    stream: StreamKind,
-    end: PartEnd,
-    at: SystemTime,
+    (stream, end, starts_line, at): (StreamKind, PartEnd, bool, SystemTime),
+    code: ErrorCode,
 ) {
     st.dropped_lines = st.dropped_lines.saturating_add(1);
     if s.line_open {
@@ -364,12 +418,13 @@ fn drop_part(
                 bytes: Vec::new(),
                 end: PartEnd::Dropped,
                 starts_line: false,
+                counted: !starts_line,
                 at,
             }),
         );
         s.line_open = false;
     }
-    s.skipping = end == PartEnd::Continued;
+    s.skipping = (end == PartEnd::Continued).then_some(code);
     set_stream(st, i, s);
 }
 
@@ -379,7 +434,8 @@ fn close_open_lines(st: &mut State) {
         let i = slot(stream);
         let s = st.streams.get(i).copied().unwrap_or_default();
         if s.line_open {
-            drop_part(st, i, s, stream, PartEnd::Continued, SystemTime::now());
+            let part = (stream, PartEnd::Continued, false, SystemTime::now());
+            drop_part(st, i, s, part, ErrorCode::FailedPrecondition);
         }
     }
 }
@@ -427,6 +483,9 @@ fn fail(st: &mut State, code: ErrorCode, open: [bool; 2], inflight: bool) {
 fn run_writer(shared: &Shared, inner: &dyn LogSink) {
     // ストリームごとの断片の通し番号と先頭断片（捨てた断片を飛ばしても記録先へ整った `LinePart` を渡す）。
     let mut lines: [(u64, Vec<u8>); 2] = Default::default();
+    // 回復しうる記録先で、`Err`（append・flush）を受けて残りを終端まで捨てている行（ストリームごと）。
+    let recoverable = inner.owns_failure_state();
+    let mut broken = [false; 2];
     let ops = Ops::new(&shared.recorder);
     let mut st = shared.lock();
     loop {
@@ -444,6 +503,11 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             break;
         };
         let (item, flush) = match entry {
+            Entry::Part(item)
+                if recoverable && skip_broken(&mut st, &mut broken, &mut lines, &item) =>
+            {
+                continue;
+            }
             Entry::Part(item) => {
                 st.unflushed = true;
                 st.inflight = true;
@@ -455,6 +519,7 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
         let mut lost_inflight = item
             .as_ref()
             .is_some_and(|it| !matches!(it.end, PartEnd::Continued | PartEnd::Dropped));
+        let written = item.as_ref().map(|it| (slot(it.stream), it.end));
         drop(st);
         let mut result = match item {
             Some(item) => ops.timed(ops.append.as_ref(), || write_item(inner, &mut lines, item)),
@@ -463,6 +528,8 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
         };
         st = shared.lock();
         st.inflight = false;
+        // 断片の書き込みの失敗（後に続く flush の失敗は書き終えた行を失ったとは数えない。#4953）。
+        let part_failed = written.filter(|_| result.is_err());
         if result.is_ok() && st.unflushed && st.queue.is_empty() {
             st.unflushed = false;
             // 追記は済んでいる。flush の失敗で書き終えた行を失ったとは数えない（#4953）。
@@ -471,14 +538,70 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             result = ops.timed(ops.flush.as_ref(), || inner.flush());
             st = shared.lock();
         }
-        if let Err(e) = result {
-            let open = [lines[0].0 > 0, lines[1].0 > 0];
-            fail(&mut st, e.code(), open, lost_inflight);
+        match result {
+            // 失敗状態は記録先が持ち、開き直しで戻る。書き手は抜けない。
+            Err(_) if recoverable => {
+                if let Some((i, end)) = part_failed {
+                    break_line(&mut st, &mut lines, i, end);
+                }
+                // append・flush のどちらの失敗でも、両ストリームの書きかけの行は失われうる。
+                // 行末まで捨て、終端（`skip_broken`）で 1 回数える。
+                for (b, line) in broken.iter_mut().zip(&lines) {
+                    *b |= line.0 > 0;
+                }
+            }
+            Err(e) => {
+                let open = [lines[0].0 > 0, lines[1].0 > 0];
+                fail(&mut st, e.code(), open, lost_inflight);
+            }
+            Ok(()) => {}
         }
     }
     st.alive = false;
     drop(st);
     shared.progress.notify_all();
+}
+
+/// 回復しうる記録先で書き込みが `Err` の断片の行を扱う。行の終端なら 1 回数えて閉じる。途中（`Continued`）なら
+/// 書きかけのまま残し、呼び出し元が行末まで捨てる状態へ移す。`Dropped` の終端は数えない（捨てたときに数え済みか、
+/// 内容を書き終えた前の行を閉じるだけ）。
+fn break_line(st: &mut State, lines: &mut [(u64, Vec<u8>); 2], i: usize, end: PartEnd) {
+    match end {
+        PartEnd::Continued => return,
+        PartEnd::Dropped => {}
+        _ => st.dropped_lines = st.dropped_lines.saturating_add(1),
+    }
+    if let Some(line) = lines.get_mut(i) {
+        *line = Default::default();
+    }
+}
+
+/// 終端まで捨てている行の断片を書かずに消費する（真なら消費した）。行は終端か次の行頭で 1 回数える。
+/// 数え済みの `Dropped`（`drop_part` が数えた）では数えない。
+fn skip_broken(
+    st: &mut State,
+    broken: &mut [bool; 2],
+    lines: &mut [(u64, Vec<u8>); 2],
+    item: &Item,
+) -> bool {
+    let i = slot(item.stream);
+    if !broken.get(i).copied().unwrap_or(false) {
+        return false;
+    }
+    if item.end == PartEnd::Continued && !item.starts_line {
+        return true;
+    }
+    if !(item.end == PartEnd::Dropped && item.counted && !item.starts_line) {
+        st.dropped_lines = st.dropped_lines.saturating_add(1);
+    }
+    if let Some(b) = broken.get_mut(i) {
+        *b = false;
+    }
+    if let Some(line) = lines.get_mut(i) {
+        *line = Default::default();
+    }
+    // 行頭なら終端の来なかった壊れた行を閉じただけで、この断片は次の行として書く。
+    !item.starts_line
 }
 
 /// 書き手の記録先の呼び出しを計る（名前は固定の文字列で、作れなければ計らずに呼ぶ）。
@@ -599,10 +722,15 @@ impl LogSink for QueuedLogSink {
     }
 
     /// 書き手を待たず、flush の印を列へ積む（書きかけ・積んだ断片があり、直前が印でないときだけ）。
+    /// 回復しうる記録先の固定の失敗は `Err` にしない（[`Self::flush_outcome`] が `Unaccepted` で返す）。
     fn flush(&self) -> Result<(), TraitError> {
         let mut st = self.shared.lock();
         if let Some(code) = st.failed {
-            return Err(failed_error(code));
+            return if self.recoverable {
+                Ok(())
+            } else {
+                Err(failed_error(code))
+            };
         }
         if (st.inflight || st.queue.iter().any(|e| matches!(e, Entry::Part(_))))
             && !matches!(st.queue.back(), Some(Entry::Flush))
@@ -612,9 +740,35 @@ impl LogSink for QueuedLogSink {
             self.shared.work.notify_one();
         }
         match st.failed {
-            Some(code) => Err(failed_error(code)),
-            None => Ok(()),
+            Some(code) if !self.recoverable => Err(failed_error(code)),
+            _ => Ok(()),
         }
+    }
+
+    /// 回復しうる記録先の失敗中は `Unaccepted`（記録先のコード）。
+    fn flush_outcome(&self) -> Result<SinkOutcome, TraitError> {
+        self.flush()?;
+        Ok(match self.failure_code() {
+            Some(code) => SinkOutcome::Unaccepted(code),
+            None => SinkOutcome::Accepted,
+        })
+    }
+
+    /// 記録先へそのまま委ねる（列を通さない）。書き込みとの直列化は記録先が持つ。
+    fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
+        self.inner.reopen(deadline, gate)
+    }
+
+    fn owns_failure_state(&self) -> bool {
+        self.recoverable
+    }
+
+    fn failure_code(&self) -> Option<ErrorCode> {
+        if !self.recoverable {
+            return None;
+        }
+        let st = self.shared.lock();
+        self.recoverable_failure(&st)
     }
 
     fn writers(&self, visit: &mut dyn FnMut(&QueuedLogSink)) {

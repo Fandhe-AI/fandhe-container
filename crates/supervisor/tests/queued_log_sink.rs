@@ -15,7 +15,7 @@ use fandhe_container_supervisor::log_pipeline::CaptureHub;
 use fandhe_container_supervisor::logs::cri::TeeLogSink;
 use fandhe_container_supervisor::logs::{
     CaptureSummary, LinePart, LogCapture, LogSink, MAX_LINE_BYTES, MemoryLogSink, OutputStreams,
-    PartEnd, QueuedLogSink, ReaderBudget, StreamKind,
+    PartEnd, QueuedLogSink, ReaderBudget, ReopenGate, RetiredWriter, StreamKind,
 };
 
 const K: usize = MAX_LINE_BYTES;
@@ -297,4 +297,96 @@ fn sup3_sup7_4946_slow_first_destination_does_not_starve_second() {
     drop(slow_gate);
     hub.resume_writers();
     assert!(hub.finish(WAIT).is_none());
+}
+
+/// 回復できる記録先: `!` で始まる断片で失敗状態に入り、開き直しまで `Err` を返す。書けた断片を残す。
+#[derive(Default)]
+struct Flaky {
+    failed: Mutex<bool>,
+    written: Mutex<Vec<(Vec<u8>, PartEnd)>>,
+}
+
+impl LogSink for Flaky {
+    fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+        unreachable!("the writer calls append_part")
+    }
+
+    fn append_part(
+        &self,
+        _: StreamKind,
+        bytes: &[u8],
+        part: LinePart<'_>,
+    ) -> Result<(), TraitError> {
+        let mut failed = self.failed.lock().unwrap();
+        *failed |= bytes.first() == Some(&b'!');
+        if *failed {
+            return Err(TraitError::new(ErrorCode::Internal, "injected"));
+        }
+        self.written
+            .lock()
+            .unwrap()
+            .push((bytes.to_vec(), part.end));
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), TraitError> {
+        Ok(())
+    }
+
+    fn reopen(&self, _: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
+        gate(&mut || *self.failed.lock().unwrap() = false);
+        Ok(RetiredWriter::default())
+    }
+
+    fn owns_failure_state(&self) -> bool {
+        true
+    }
+
+    fn failure_code(&self) -> Option<ErrorCode> {
+        self.failed.lock().unwrap().then_some(ErrorCode::Internal)
+    }
+}
+
+fn poll(what: &str, cond: impl Fn() -> bool) {
+    let limit = Instant::now() + WAIT;
+    while !cond() {
+        assert!(Instant::now() < limit, "timed out waiting for {what}");
+        std::thread::yield_now();
+    }
+}
+
+/// SUP-7・CRI-2・REPAIR-4: 回復できる記録先の失敗をまたぐ行は 1 回ずつ数え、`TeeLogSink` は失敗中も列を呼び続け、
+/// 開き直しの後の行は記録先へ戻る。失敗の途中で始まった長い行の残り（`tail`）と、失敗中の行（`mid`）で 2 行。
+#[test]
+fn sup7_cri2_4946_recoverable_failure_counts_spanning_line_once_and_resumes() {
+    let flaky = Arc::new(Flaky::default());
+    let q = Arc::new(QueuedLogSink::new(flaky.clone(), "cri_log"));
+    let primary = Arc::new(MemoryLogSink::default());
+    let (cap, tx) = start(Arc::new(TeeLogSink::new(primary.clone(), q.clone())));
+
+    let mut head = vec![b'!'];
+    head.extend(vec![b'x'; K]);
+    tx.send(head).expect("send");
+    poll("writer failure", || q.failure_code().is_some());
+    tx.send(b"tail\nmid\n".to_vec()).expect("send");
+    poll("mid line", || {
+        stdout_lines(&primary).last().map(Vec::as_slice) == Some(b"mid")
+    });
+    q.reopen(Instant::now() + WAIT, &|f| {
+        f();
+        true
+    })
+    .expect("reopen");
+    assert_eq!(q.failure_code(), None);
+    tx.send(b"ok\n".to_vec()).expect("send");
+    drop(tx);
+    let summary = cap.drain(WAIT).expect("drain");
+
+    assert_eq!(discarded(&summary), 0);
+    let r = q.close(Instant::now() + WAIT);
+    assert_eq!((r.settled, r.dropped_lines, r.failed), (true, 2, None));
+    assert_eq!(
+        *flaky.written.lock().unwrap(),
+        vec![(b"ok".to_vec(), PartEnd::Lf)]
+    );
 }

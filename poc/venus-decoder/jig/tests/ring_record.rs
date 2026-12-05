@@ -1,4 +1,4 @@
-//! リング（共有メモリ）の中身の記録の結合試験（GPU-6・REPAIR-2・REPAIR-5・REPAIR-12・TASK-172 後続・#1884）。
+//! リング（共有メモリ）の中身の記録の結合試験（GPU-6・REPAIR-2・REPAIR-5・REPAIR-12・TASK-172 後続）。
 //!
 //! 偽 frontend は主ソケットと backend 要求ソケットを持ち、`SHMEM_MAP` で受け取った memfd を保持して、ゲストの代わりに
 //! リングの buffer と tail を `write_at` で書く。照合するのは、記録ファイル（`replay::validate` を通る FCVNSREC）のレコードの順と

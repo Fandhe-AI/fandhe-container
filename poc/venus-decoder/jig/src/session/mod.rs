@@ -1,33 +1,25 @@
-//! vhost-user セッションと ctrl キューの応答ループ（GPU-6・REPAIR-5・TASK-172 F1.4・#1519）。Linux 限定。
+//! vhost-user セッションと ctrl キューの応答ループ（GPU-6・REPAIR-5・TASK-172 F1.4）。Linux 限定。
 //!
-//! 治具 VMM（frontend。crosvm 等）と接続済みの `UnixStream` 1 本分を最後まで処理する上位層。
-//! `vhost_user`（codec・fd 受け渡し・ゲストメモリ）、`virtqueue`（split ring）、`adapter`（ctrl 要求の応答）をつなぎ、
-//! 次の流れを作る。ネゴシエーション（`negotiation`）→ kick を受ける → ctrl キューから要求を取り出す →
-//! `CtrlAdapter::handle_ctrl` → 応答を used ring へ書く → call で通知する。受入基準 2（ゲストの Mesa venus の capset
-//! クエリが自前デコーダへ届いたことをログで確認）の前提で、実機での実行は F3（#725。人間担当）。
+//! 治具 VMM（frontend。crosvm 等）と接続済みの `UnixStream` 1 本分を最後まで処理する上位層。`vhost_user`（codec・fd 受け渡し・
+//! ゲストメモリ）、`virtqueue`（split ring）、`adapter`（ctrl 要求の応答）をつなぎ、ネゴシエーション（`negotiation`）→ kick を受ける →
+//! ctrl キューから要求を取り出す → `CtrlAdapter::handle_ctrl` → 応答を used ring へ書く → call で通知する。
+//! 受入基準 2（ゲストの Mesa venus の capset クエリが自前デコーダへ届いたことをログで確認）の実機での実行は F3（#725。人間担当）。
 //!
-//! 呼び出し元: `launch`（UDS を bind して `accept` した接続を渡す。F4・#1598）と結合試験。bind・所有者 / 権限 / symlink の検証は
-//! `launch` が行う。peer credential の検証（PLUG-12。`SO_PEERCRED`）は `launch` が accept 直後に行い、この関数に渡る接続は照合済み
-//! （`launch` の doc と設計書 10.9）。
+//! 呼び出し元: `launch`（UDS を bind して `accept` した接続を渡す）と結合試験。bind・所有者 / 権限 / symlink の検証と、
+//! peer credential の検証（PLUG-12。`SO_PEERCRED`）は `launch` が accept 直後に済ませる（`launch` の doc と設計書 10.9）。
 //!
-//! 待機はすべて期限つき（REPAIR-5）。単一 fd 用の `sys::wait_fd` を socket と ctrl の kick で交互に短く待つ方式のため、
-//! kick への反応には最大 [`SessionLimits::poll_slice`] の遅延が乗る（複数 fd の ppoll 化は unsafe の承認範囲外）。
-//! 共有メモリ（F5.2b.2・#1641）: `GET_SHMEM_CONFIG` への応答と `SET_BACKEND_REQ_FD` の fd の保持は `negotiation` が担い、終了時に
-//! host-visible の成立状況（`host_visible` 行）を出す。backend 要求（`SHMEM_MAP` / `SHMEM_UNMAP`）の期限つき送信は `Session::shmem_map` / `shmem_unmap`（#1642）で、
-//! ctrl の `RESOURCE_MAP_BLOB` / `UNMAP_BLOB` から呼ぶ（F5.2b.4a・#1643）。MAP は resource の大きさの memfd を作って frontend へ渡し、
-//! UNMAP 後も memfd は resource の寿命（UNREF・セッション終了）まで保持して再 MAP で再利用する。frontend の失敗・期限切れ・切断ではゲストへ ERR を返し adapter を巻き戻す（無応答にしない）。
-//! map 中の資源の解放（#1645 で確定）: map 中の `RESOURCE_UNREF` は拒否（`ERR_INVALID_PARAMETER`）、`CTX_DESTROY` は detach だけで map は残す、
-//! map が残ったままのセッション終了（正常・エラー）では `release_blobs_at_end` が期限つきで `SHMEM_UNMAP` を送ってから memfd を閉じる。
-//! 未実装（REPAIR-3）: cursorq（ring 1）の要求処理・`SET_CONFIG`・`VRING_NOFD`・inflight・
-//! `observe::snapshot_lines` の定期出力（終了時の集計出力は実装済み。定期出力と virtqueue 個別の観測カウンタは未実装）。
+//! 待機はすべて期限つき（REPAIR-5）。単一 fd 用の `sys::wait_fd` を socket と ctrl の kick で交互に短く待つため、kick への反応には
+//! 最大 [`SessionLimits::poll_slice`] の遅延が乗る（複数 fd の ppoll 化は unsafe の承認範囲外）。
+//! 共有メモリ: ctrl の `RESOURCE_MAP_BLOB` / `UNMAP_BLOB` から `Session::shmem_map` / `shmem_unmap` で backend 要求を送る。frontend の失敗・
+//! 期限切れ・切断ではゲストへ ERR を返し adapter を巻き戻す（無応答にしない）。map 中の資源の扱いは `adapter` の doc、終了時の片づけは
+//! `release_blobs_at_end`。host-visible の成立状況（`host_visible` 行）は終了時に出す。
+//! 未実装（REPAIR-3）: cursorq（ring 1）の要求処理・`SET_CONFIG`・`VRING_NOFD`・inflight・`observe::snapshot_lines` の定期出力
+//! （終了時の集計出力は実装済み）と virtqueue 個別の観測カウンタ。
 //!
-//! kick / call の fd は frontend が複製を持ち得るため、`O_NONBLOCK` を含む open file description のフラグと counter は
-//! 相手と共有され、poll の後に相手が eventfd を読み書きして状態を変えたり、フラグを落としたりできる。そこでセッションの
-//! スレッドは eventfd を直接 read / write せず、使い捨ての補助スレッドへ I/O を任せ、`recv_timeout` で期限を評価する
-//! （共有フラグに依存しない。REPAIR-5）。補助スレッド自身も I/O の前に期限つきの poll で readiness を待つので、満杯の socket
-//! や空の eventfd が渡されても期限で自力終了して fd ごと回収される。poll の後に相手が状態を変えた競合で I/O が止まった
-//! 場合だけ、起こす逆向きの操作（kick は 1 を書く）を別の切り離したスレッドで試む。それでも残るスレッドの数は
-//! プロセス全体で [`MAX_LIVE_WORKERS`] に抑え、超えたら `WORKER_LIMIT` で新規の I/O を拒否する。
+//! kick / call の fd は frontend が複製を持ち得るため、`O_NONBLOCK` を含む open file description のフラグと counter は相手と共有される。
+//! そこでセッションのスレッドは eventfd を直接 read / write せず、使い捨ての補助スレッドへ I/O を任せ `recv_timeout` で期限を評価する
+//! （REPAIR-5。詳細は `run_bounded`）。poll の後の競合で I/O が止まった場合だけ、起こす逆向きの操作（kick は 1 を書く）を別の切り離した
+//! スレッドで試す。残るスレッドの数はプロセス全体で [`MAX_LIVE_WORKERS`] に抑え、超えたら `WORKER_LIMIT` で新規の I/O を拒否する。
 //! 補助スレッドを使うぶん kick 1 回あたり数十 us の上乗せがあり、`ctrl_kick` のヒストグラムに現れる。
 //! 未対応（REPAIR-3・将来仕様）: kick / call の fd の種類（eventfd）検査。eventfd の生成は `sys` の承認範囲（U1〜U10）外の
 //! `unsafe` を要し、結合試験の偽 frontend が `UnixStream` で代用しているため、現状は種類によらず期限つき poll で守る。
@@ -136,7 +128,7 @@ pub enum SessionEnd {
 ///
 /// エラーで終わる場合は `session_error` の行を 1 行出してから `Err` を返す。どの経路でも保持する fd と mmap は `Drop` で解放される。
 /// map が残ったままの終了（正常・エラー）では、frontend へ期限つきで `SHMEM_UNMAP` を送ってから blob の memfd を閉じ、`blob_release` の
-/// 集計行を出す（片づけの成否は結果を変えない。#1645）。
+/// 集計行を出す（片づけの成否は結果を変えない）。
 /// 内部状態が `!Send` なので、この関数を呼ぶスレッドの中で完結する。
 pub fn run(
     sock: &UnixStream,
@@ -149,7 +141,7 @@ pub fn run(
 /// 受理した `SUBMIT_3D` の受け渡し点を受けるフック。返した行は `sink` へそのまま流す（停止の通知など）。
 pub type SubmitHook<'a> = &'a mut dyn FnMut(&Submit3d) -> Option<String>;
 
-/// セッションの途中に差し込む記録用フック（GPU-6・TASK-172 F6・#1602、リングの記録は #1884）。
+/// セッションの途中に差し込む記録用フック（GPU-6・TASK-172 F6。リングの記録を含む）。
 ///
 /// 呼び出し元は `launch`（`--record`）と結合試験。session はファイルに触れず、フックの後始末は呼び出し側が行う。
 /// 各メソッドは既定で何もしない。フックは ctrl の応答（used ring への書き戻しと call）を変えない。
@@ -158,7 +150,7 @@ pub trait SessionHooks {
     fn on_submit(&mut self, _submit: &Submit3d, _sink: &mut dyn FnMut(&str)) {}
     /// 応答を used ring へ公開する**前**に、受理した `SUBMIT_3D` ごとに呼ぶ（応答を捨てる提出は呼ばない）。
     /// `blobs` は保持中の blob の読み取り口。`DestroyRingMESA` の最終読み取りを、後続の `UNMAP_BLOB` / `RESOURCE_UNREF` による
-    /// memfd の解放より前に済ませるために使う（#1884）。
+    /// memfd の解放より前に済ませるために使う。
     fn before_response(
         &mut self,
         _submit: &Submit3d,
@@ -167,7 +159,7 @@ pub trait SessionHooks {
     ) {
     }
     /// 成功した `CTX_DESTROY` の応答を used ring へ公開する**前**に呼ぶ（応答を捨てる要求は呼ばない）。
-    /// ゲストが `DestroyRingMESA` なしに context を破棄しても、その ctx のリング登録を解放して ID の再利用に備える（#1884）。
+    /// ゲストが `DestroyRingMESA` なしに context を破棄しても、その ctx のリング登録を解放して ID の再利用に備える。
     fn on_ctx_destroy(&mut self, _ctx_id: u32, _blobs: &dyn BlobRead, _sink: &mut dyn FnMut(&str)) {
     }
     /// ctrl の kick を 1 回処理して `SUBMIT_3D` を 1 件以上受理し、call で通知した**後**に呼ぶ。
@@ -224,7 +216,7 @@ pub fn run_with_submit_hook(
     run_with_hooks(sock, limits, sink, &mut ClosureHooks(on_submit))
 }
 
-/// [`run`] に [`SessionHooks`] を足したもの（`--record` の提出本体とリングの記録。GPU-6・#1602・#1884）。
+/// [`run`] に [`SessionHooks`] を足したもの（`--record` の提出本体とリングの記録。GPU-6）。
 ///
 /// フックを呼ぶ提出は、応答を used ring へ書き戻せたものだけ。どの経路でも保持する fd と mmap は `Drop` で解放される。
 pub fn run_with_hooks(
@@ -241,14 +233,14 @@ pub fn run_with_hooks(
         blobs: BlobMemTable::default(),
     };
     let result = session.serve(sock, sink, hooks);
-    // #1641: host-visible 共有メモリが成立したか（しない場合は理由）。#725 の実機確認でログから直接読めるようにする。
+    // host-visible 共有メモリが成立したか（しない場合は理由）。#725 の実機確認でログから直接読めるようにする。
     // 成立の意味（セッション中に成立したか）を保つため、片づけで channel が壊れる前に出す。
     sink(&log::host_visible_line(
         session.state.host_visible().as_str(),
     ));
-    // #1645: map が残ったままの終了では、frontend の map の表を治具の状態と食い違わせないよう SHMEM_UNMAP を送ってから
+    // map が残ったままの終了では、frontend の map の表を治具の状態と食い違わせないよう SHMEM_UNMAP を送ってから
     // memfd を閉じる。片づけの成否は上のセッションの結果を変えない。
-    // #1884: memfd を閉じる前にリングの中身を 1 回記録する（ゲストは最初の reply 待ちで止まる見込みで、実機の本命の契機）。
+    // memfd を閉じる前にリングの中身を 1 回記録する（ゲストは最初の reply 待ちで止まる見込みで、実機の本命の契機）。
     hooks.before_release(&session.blobs, sink);
     session.release_blobs_at_end(sink);
     // REPAIR-4: 操作ごとの成功 / 失敗件数と所要時間、fd 受け渡し・ゲストメモリ I/O の集計を終了時に出す。
@@ -273,14 +265,14 @@ struct Session {
     limits: SessionLimits,
     metrics: SessionMetrics,
     /// blob の実メモリ（memfd）。`UNMAP_BLOB` の後も `UNREF` まで保持する。map が残ったままの終了では、
-    /// `release_blobs_at_end` が `SHMEM_UNMAP` を（期限つきで）送ってから表を空にして `Drop` で閉じる（#1645）。
+    /// `release_blobs_at_end` が `SHMEM_UNMAP` を（期限つきで）送ってから表を空にして `Drop` で閉じる。
     blobs: BlobMemTable,
 }
 
 /// blob の memfd の名前（`/proc/self/maps` に出るため固定文字列。ゲスト由来の値を入れない）。
 const BLOB_MEMFD_NAME: &std::ffi::CStr = c"venus-jig-blob";
 
-/// blob の実メモリ 1 件分（資源表は `File` を持てないので `session` が持つ。F5.2b.4a・#1643）。
+/// blob の実メモリ 1 件分（資源表は `File` を持てないので `session` が持つ。F5.2b.4a）。
 #[derive(Debug)]
 struct BlobMem {
     res_id: u32,
@@ -307,7 +299,7 @@ impl Default for BlobMemTable {
     }
 }
 
-/// リングの中身を読む口（#1884）。memfd は map せず `FileExt::read_exact_at`（safe）で読む。範囲は自前で長さと照合する。
+/// リングの中身を読む口。memfd は map せず `FileExt::read_exact_at`（safe）で読む。範囲は自前で長さと照合する。
 impl BlobRead for BlobMemTable {
     fn blob_len(&self, res_id: u32) -> Option<u64> {
         let b = self.slots.iter().flatten().find(|b| b.res_id == res_id)?;
@@ -487,7 +479,7 @@ fn fill(
 }
 
 impl Session {
-    /// セッション終了時の blob の片づけ（D3。GPU-6・REPAIR-5・#1645）。`run_with_submit_hook` が `serve` の後に呼ぶ。
+    /// セッション終了時の blob の片づけ（D3。GPU-6・REPAIR-5）。`run_with_submit_hook` が `serve` の後に呼ぶ。
     ///
     /// map 中の blob（frontend が 0 を返したもの）へ slot 順に 1 件ずつ `SHMEM_UNMAP` を送る。crosvm は backend の切断でも
     /// reset でも SHMEM_MAP の map を自分から消さない（設計書 10.4.4）ため、治具が自分で外す。最初の失敗（期限切れ・切断・
@@ -524,7 +516,7 @@ impl Session {
         sink(&log::blob_release_line(mapped, unmapped, memfds));
     }
 
-    /// `SHMEM_MAP` を frontend へ送り、応答を確かめる（#1642。呼び出し元は `execute_shmem`＝ctrl `MAP_BLOB`。#1643）。
+    /// `SHMEM_MAP` を frontend へ送り、応答を確かめる（呼び出し元は `execute_shmem`＝ctrl `MAP_BLOB`）。
     ///
     /// ゲート（REPLY_ACK 確定・host-visible 成立）を通らなければ送らずに `Err`（ログも出さない。呼び出し側が ctrl の
     /// エラーとして記録する）。送った場合は結果を 1 行ログに出し、治具側の失敗なら channel を閉じる。`fd` は借りるだけ。
@@ -537,7 +529,7 @@ impl Session {
         self.backend_exchange(&BackendRequest::ShmemMap(*req), Some(fd), sink)
     }
 
-    /// `SHMEM_UNMAP` を送る（#1642。MAP と同じ区間。fd なし）。
+    /// `SHMEM_UNMAP` を送る（MAP と同じ区間。fd なし）。
     fn shmem_unmap(
         &mut self,
         mapping: &ShmemMapping,
@@ -556,7 +548,7 @@ impl Session {
         self.backend_exchange_within(req, fd, timeout, sink)
     }
 
-    /// `backend_exchange` の期限を呼び出し側が決める版（終了時の片づけが全体の期限の残りを渡す。#1645）。
+    /// `backend_exchange` の期限を呼び出し側が決める版（終了時の片づけが全体の期限の残りを渡す）。
     fn backend_exchange_within(
         &mut self,
         req: &BackendRequest,
@@ -671,7 +663,7 @@ impl Session {
         let code = decoded.request.code();
         let need_reply = decoded.need_reply;
         // NEED_REPLY つき SET_PROTOCOL_FEATURES 自体にも応答するため、処理前後どちらかで REPLY_ACK が
-        // 確定していれば応答義務ありとする（初回有効化の ACK と、解除要求への従前義務の ACK。#1639）。
+        // 確定していれば応答義務ありとする（初回有効化の ACK と、解除要求への従前義務の ACK）。
         let ack_before = self.state.reply_ack();
         match self.state.handle(decoded.request, fds) {
             Ok(Some(reply)) => {
@@ -699,7 +691,7 @@ impl Session {
                 Ok(())
             }
             Ok(None) => Ok(()),
-            // 失敗した SET_* に NEED_REPLY があれば非 0 を返してからセッションを終える（fail-closed。#1639 D2）。
+            // 失敗した SET_* に NEED_REPLY があれば非 0 を返してからセッションを終える（fail-closed。D2）。
             // GET_* の失敗には応答しない（ack の値が応答値と誤解されうる）。送信失敗でも元のエラーを優先する。
             Err(e) => {
                 if need_reply
@@ -868,7 +860,7 @@ impl Session {
             self.metrics
                 .record(SessionOp::Notify, notified.is_ok(), started.elapsed());
             notified?;
-            // call の後に読むので、ゲストへの応答の内容とタイミングは変わらない（#1884）。
+            // call の後に読むので、ゲストへの応答の内容とタイミングは変わらない。
             if submitted > 0 {
                 hooks.after_notify(&self.blobs, sink);
             }
@@ -907,7 +899,7 @@ impl Session {
             .map(|c| c.ctx_id);
         let Some(op) = h.shmem else {
             // `h.submit`（受理した SUBMIT_3D の受け渡し点）は、応答を書き戻せた場合だけフックへ渡す
-            // （`dropped` で adapter を巻き戻した要求の提出は、ゲストが ACK を見ていないので捨てる。#1602）。
+            // （`dropped` で adapter を巻き戻した要求の提出は、ゲストが ACK を見ていないので捨てる）。
             return Processed {
                 response: h.response,
                 log_line: h.log_line,
@@ -956,9 +948,10 @@ impl Session {
 
     /// `MAP_BLOB` / `UNMAP_BLOB` の実体。frontend とのやりとりの結果を ctrl の結果語彙で返す。
     ///
-    /// 共有メモリが未成立・frontend の失敗・期限切れ・切断は `Unspec`、memfd を作れないときは `OutOfMemory`。
+    /// MAP は resource の大きさの memfd を作って frontend へ渡す。共有メモリが未成立・frontend の失敗・期限切れ・切断は `Unspec`、
+    /// memfd を作れないときは `OutOfMemory`。
     /// 失敗した MAP の新規 memfd は捨てる（UNMAP 後に残した memfd は保つ）。失敗した UNMAP は map 中のまま残す（frontend 側に map が残っているかもしれず、
-    /// 区間を再利用させない。残った map は終了時の片づけ `release_blobs_at_end` が扱う。#1645）。channel の破損は `backend_exchange` が扱う。
+    /// 区間を再利用させない。残った map は終了時の片づけ `release_blobs_at_end` が扱う）。channel の破損は `backend_exchange` が扱う。
     fn execute_shmem(&mut self, op: &ShmemOp, sink: &mut dyn FnMut(&str)) -> QueryResult {
         match op.kind {
             ShmemOpKind::Map => {

@@ -1,24 +1,21 @@
-//! venus のリング（ゲストと共有する blob）に書かれたコマンド列の記録（GPU-6・REPAIR-2・REPAIR-3・TASK-172 後続・#1884）。
+//! venus のリング（ゲストと共有する blob）に書かれたコマンド列の記録（GPU-6・REPAIR-2・REPAIR-3・TASK-172 後続）。
 //!
 //! 役割: ゲストの venus ドライバは通常のコマンドを `vkCreateRingMESA` で作ったリング（HOST3D の blob＝治具が `MAP_BLOB` で作る
-//! memfd）へ書き、virtqueue の `SUBMIT_3D` には制御（リングの作成・通知）しか載せない（設計書 10.4.5）。このため
-//! `SUBMIT_3D` の本体だけの記録（`recording`）ではゲストが提出したコマンドストリームを残せない。本モジュールは受理した
-//! `CreateRingMESA` の本体からリングの配置を検証つきで取り出し、契機ごとに `[cursor, tail)` の差分を読んで同じ記録器へ
-//! FCVNSREC の kind 1 の 1 レコードとして足す。
+//! memfd）へ書き、`SUBMIT_3D` には制御（リングの作成・通知）しか載せない（設計書 10.4.5）ため、`recording` だけではコマンドを
+//! 残せない。受理した `CreateRingMESA` の本体からリングの配置を検証つきで取り出し、契機ごとに `[cursor, tail)` の差分を
+//! 読んで同じ記録器へ FCVNSREC の kind 1 の 1 レコードとして足す。
 //!
 //! 呼び出し元: `session` が `SessionHooks` 経由で [`RecordingHooks`] を呼ぶ（`on_submit`・応答後の `after_notify`・終了時の
-//! `before_release`。Linux 限定）。本モジュールはファイルにも memfd にも触れず、読み取り口 [`BlobRead`] だけに依存するため
-//! 3 OS でビルドし、偽の `BlobRead` で単体試験する。
-//!
-//! 守る制約（#1822 の決定）: `unsafe` を足さない（memfd は map せず `FileExt::read_exact_at` で読む）。リングを消費しない
-//! （head・status・reply を書かない。dispatch は TASK-177.x）。`MmapRegion::map_shared` の契約は変えない。
+//! `before_release`。Linux 限定）。ファイルにも memfd にも触れず [`BlobRead`] だけに依存するため 3 OS でビルドする。
+//! 守る制約: `unsafe` を足さない（memfd は map せず `FileExt::read_exact_at` で読む）。リングを消費しない（head・status・reply を
+//! 書かない。dispatch は TASK-177.x）。`MmapRegion::map_shared` の契約は変えない。
 //!
 //! 信頼境界: `CreateRingMESA` の引数と共有メモリ上の head・tail はゲスト由来（untrusted）。長さは確保の前に検査し、
 //! 算術は checked / wrapping で行い、添字アクセスと `unwrap` を使わない。異常が出たリングはその記録だけを止め、
 //! ログ行を 1 回だけ出す（洪水の防止）。セッションは続ける。
 //!
 //! 記録しないもの（REPAIR-3）: reply ストリーム・期待出力・extra 領域・間接の cs の shmem・status・head の更新。
-//! `vkNotifyRingMESA` を契機にしない理由: 治具は status を書かず IDLE bit が立たないため、実機では来ない見込み（設計書 10.4.5。未実測・#725）。
+//! `vkNotifyRingMESA` は契機にしない: 治具は status を書かず IDLE bit が立たないため、実機では来ない見込み（設計書 10.4.5。未実測・#725）。
 //! Destroy なしに blob が `UNREF` された場合、直前のスナップショット以降の分は失う（`blob_not_held`）。
 //!
 //! 出典（値と配置だけを転記。コードは写さない。MVM-4）: Mesa `mesa-25.0.0` の `src/virtio/vulkan/vn_ring.c` と
@@ -104,7 +101,7 @@ pub trait BlobRead {
     fn read_exact_at(&self, res_id: u32, offset: u64, buf: &mut [u8]) -> Result<(), BlobReadError>;
 }
 
-/// 検証済みのリング配置。[`RingLayout::parse_create`] か [`RingLayout::new`] を通ったときだけ作れる（REPAIR-2）。
+/// 検証済みのリング配置。[`RingLayout::parse_create`] か `RingLayout::new` を通ったときだけ作れる（REPAIR-2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RingLayout {
     res_id: u32,
@@ -464,7 +461,7 @@ impl<W: Write> RecordingHooks<W> {
     /// 成功した `CTX_DESTROY` の応答の公開前に呼ぶ。その ctx のリングを最後に 1 回読んで表から外す。
     ///
     /// ゲストが `DestroyRingMESA` を出さずに context を破棄しても、同じ (ctx_id, ring_id) の再登録（`duplicate_ring`）や
-    /// 古い登録の滞留による `table_full` を起こさないための解放（adapter が ctx_id を再利用できる寿命に合わせる。#1884）。
+    /// 古い登録の滞留による `table_full` を起こさないための解放（adapter が ctx_id を再利用できる寿命に合わせる）。
     pub fn release_context(
         &mut self,
         ctx_id: u32,

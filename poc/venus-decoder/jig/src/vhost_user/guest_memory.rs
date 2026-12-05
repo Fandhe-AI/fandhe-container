@@ -1,50 +1,28 @@
-//! ゲストメモリ領域の mmap と境界検査つきアクセス（GPU-6・MVM-4・TASK-172 F1.2・#1517）。
+//! ゲストメモリ領域の mmap と境界検査つきアクセス（GPU-6・MVM-4・TASK-172 F1.2）。
 //!
 //! 役割: `SET_MEM_TABLE` の領域（[`MemRegion`]）と受け取った fd を検証して `MAP_SHARED` で map し、ゲスト物理アドレス
-//! （GPA）からの読み書きを境界検査つきのコピーだけで提供する。解放は `Drop`。呼び出し元は F1.3（`crate::virtqueue`。#1518。`QueueMemory` を実装して使う）と
-//! F1.4（セッション。#1519）。生ポインタ・スライス参照は公開しない（共有メモリへの参照は frontend / ゲストの同時書き込みで
-//! エイリアシング規則に反するため）。syscall は `crate::sys`（unsafe の承認範囲）に閉じる。
+//! （GPA）からの読み書きを境界検査つきのコピーだけで提供する。解放は `Drop`。呼び出し元は `crate::virtqueue`
+//! （`QueueMemory` を実装して使う）とセッション。生ポインタ・スライス参照は公開しない（共有メモリへの参照は frontend / ゲストの
+//! 同時書き込みでエイリアシング規則に反するため）。syscall は `crate::sys`（unsafe の承認範囲）に閉じる。
+//! map 方式: 領域ごとに fd の先頭（file offset 0）から `mmap_offset + memory_size` バイトを map し、領域の先頭をマップ内の
+//! `mmap_offset` の位置として扱う（ページ境界にそろっていなくても `EINVAL` にならない）。上限（[`MAX_REGION_SIZE`]・
+//! [`MAX_TOTAL_MAP_LEN`]）は mmap より前に検証する。
 //!
-//! # map 方式
-//! 領域ごとに fd の先頭（file offset 0）から `mmap_offset + memory_size` バイトを map し、領域の先頭をマップ内の
-//! `mmap_offset` の位置として扱う。ページ境界にそろっていない `mmap_offset` でも `EINVAL` にならず、ページサイズの
-//! 問い合わせも要らない。上限（[`MAX_REGION_SIZE`]・[`MAX_TOTAL_MAP_LEN`]）は mmap より前に検証する。
-//!
-//! # 縮小の封じ込め（SIGBUS 対策）
-//! map 前のファイル長検査だけでは、frontend が後から `ftruncate` で縮めると EOF を超えたアクセスが `SIGBUS` になり
-//! backend 全体が落ちる。このため `fcntl(F_GET_SEALS)` で `F_SEAL_SHRINK` を確認し、縮まないと確認できない fd
-//! （seal なしの memfd 等）は `SHRINK_NOT_SEALED` で map せず拒否する（fail-closed）。
-//! seal は取り消せないので、確認後に縮むことは無い。長さの検査は seal の確認後に行う。
-//! それより前に、backing file が治具自身の作る memfd と同じ shmem のファイルシステム（`st_dev`）にあることを確かめ、
-//! 違う fd（hugetlb の memfd・通常ファイル等）は `UNSUPPORTED_BACKING` で拒否する。hugetlb の memfd は hole punch の後に
-//! SIGBUS になり得て、huge page に揃わない長さの munmap が失敗してマッピングが残るため。
-//! 領域をまたぐアクセスは `OUT_OF_BOUNDS` で拒否する（PoC の割り切り）。`userspace_addr` は vring アドレスの変換
-//! （F1.3 / F1.4）で使うので [`GuestMemoryRegion::userspace_addr`] で保持だけし、ここでは使わない。
-//!
-//! # 排他性（プロセス内の並行アクセスの封じ込め）
-//! 読み書きは `copy_nonoverlapping`（非アトミック）なので、プロセス内で同じ backing memory へ並行にアクセスできると
-//! データ競合になる。これを safe API だけでは起こせないよう、次の 2 つを保証する。
-//! - 領域の型は `!Send` / `!Sync`（1 領域は 1 スレッドからしか使えない）
-//! - backing file（`st_dev`・`st_ino`）のアクセス範囲（ファイル上の `[mmap_offset, mmap_offset + memory_size)`）ごとに、
-//!   生きている領域は 1 個だけ。重なる範囲を別の領域で map しようとすると mmap より前に `BACKING_IN_USE` で拒否する
-//!   （占有一覧は `sys::MmapRegion` が持ち、seal・ファイル長の検査とあわせて map と不可分に行う）。
-//!   fd を複製（`dup`・`try_clone`・`/proc/self/fd` の再オープン）しても同じ inode なので同じ判定になる。
-//!   同じ memfd の重ならない範囲を別領域にする frontend（4 GiB 境界の上下で分ける等）は受け付ける
-//!
+//! # 縮小の封じ込めと排他性
+//! frontend が `ftruncate` で縮めると EOF を超えたアクセスが `SIGBUS` になり backend 全体が落ちる。このため `F_SEAL_SHRINK` を
+//! 確認できない fd（`SHRINK_NOT_SEALED`）と、治具自身の memfd と同じ shmem（`st_dev`）にない fd（`UNSUPPORTED_BACKING`）は
+//! map せず拒否する（fail-closed。検査順と理由は `GuestMemoryRegion::map` の doc）。読み書きは非アトミックな
+//! `copy_nonoverlapping` なので、領域の型は `!Send` / `!Sync`（1 領域は 1 スレッドからしか使えない）とし、backing file
+//! （`st_dev`・`st_ino`）の重なるアクセス範囲は生きている領域 1 個に限る（`BACKING_IN_USE`。fd を複製しても同じ inode なので
+//! 同じ判定）。領域をまたぐアクセスは `OUT_OF_BOUNDS` で拒否する（PoC の割り切り）。`userspace_addr` は
+//! [`GuestMemoryRegion::userspace_addr`] で保持だけし、ここでは使わない。
 //!
 //! # 残っている前提
-//! - frontend プロセスによる同時書き込みは、Rust の抽象機械の外にある非アトミックなコピー（`copy_nonoverlapping`）として
-//!   扱う（コピーした値が不定になるだけで、マッピング外は触らない）。アトミックなコピーへの置き換えは
-//!   `copy_nonoverlapping`（U8）と別の unsafe になり U1〜U10 の承認範囲外のため、承認を得るまで行わない
-//! - 後続の F1.3（virtqueue。#1518）は、[`GuestMemory::read_at`] でコピーした後のバッファだけを解析する。共有メモリから
-//!   同じ値を二度読むと、その間に frontend が書き換えて検査済みの値と使う値が食い違い得る（二度読み・TOCTOU）
-//! - `SET_MEM_TABLE` の送り直し（F1.4・#1519）では、古い [`GuestMemory`] を drop してから新しい表を map する
-//!   （生かしたままだと同じ memfd の重なる範囲が `BACKING_IN_USE` になる）。合計上限は `GuestMemory` 1 個の中だけで、
-//!   セッション単位の上限は F1.4 で決める
-//! - `vm.overcommit_memory=2`（厳格な課金）の環境では、長さだけを `ftruncate` で伸ばした shmem の memfd（ページ未割り当ての
-//!   疎なファイル）への初回の書き込みで、ページの課金に失敗すると `SIGBUS` になり得る（環境に依存する DoS）。治具は
-//!   seal と長さを検査するが、ページが実際に確保済みかは確かめない。製品版の fd 要件（TASK-173 系）への申し送りとして、
-//!   frontend 側での事前確保（`fallocate` 等）を要件にするか、backend 側で確保を確かめる方法を決める
+//! - frontend プロセスによる同時書き込みは、非アトミックなコピー（`copy_nonoverlapping`）として扱う（値が不定になるだけで、
+//!   マッピング外は触らない）。アトミックなコピーは U8 と別の unsafe で U1〜U10 の承認範囲外のため、承認を得るまで行わない
+//! - `SET_MEM_TABLE` の送り直しでは、古い [`GuestMemory`] を drop してから新しい表を map する（同じ memfd の重なる範囲が
+//!   `BACKING_IN_USE` になるため）。合計上限は `GuestMemory` 1 個の中だけで、セッション単位の上限は今は設けていない（F1.4 で決める）
+//! - 二度読み（TOCTOU）と `vm.overcommit_memory=2` での `SIGBUS` は `GuestMemory::read_at` と `GuestMemory` の doc
 
 use std::fs::File;
 use std::num::NonZeroUsize;
@@ -68,7 +46,7 @@ fn err(code: TransportErrorCode) -> TransportError {
 /// map 済みのゲストメモリ領域 1 個。
 ///
 /// `!Send` / `!Sync`（内部の `sys::MmapRegion` が生ポインタの marker を持つため）。同じ backing file の重なる範囲を
-/// 別の領域で同時に map できない（モジュール doc の「排他性」）。
+/// 別の領域で同時に map できない（モジュール doc の「縮小の封じ込めと排他性」）。
 #[derive(Debug)]
 pub struct GuestMemoryRegion {
     map: MmapRegion,
@@ -191,6 +169,11 @@ impl GuestMemoryRegion {
 /// `!Send` / `!Sync`（内部の `sys::MmapRegion` が生ポインタの marker を持つため）。`read_at` / `write_at` は `&self` から非アトミックに
 /// コピーするので、スレッド間で共有・移動できないことをコンパイル時に保証する（GPU-6）。
 ///
+/// `vm.overcommit_memory=2`（厳格な課金）の環境では、長さだけを `ftruncate` で伸ばした shmem の memfd（ページ未割り当ての疎なファイル）への
+/// 初回の書き込みで課金に失敗すると `SIGBUS` になり得る（環境に依存する DoS）。治具は seal と長さを検査するが、ページが確保済みかは
+/// 確かめない。製品版の fd 要件（TASK-173 系）への申し送り: frontend 側での事前確保（`fallocate` 等）を要件にするか、
+/// backend 側で確かめる方法を決める。
+///
 /// ```compile_fail,E0277
 /// fn need_sync<T: Sync>() {}
 /// need_sync::<fandhe_container_poc_venus_jig::vhost_user::guest_memory::GuestMemory>();
@@ -259,6 +242,9 @@ impl GuestMemory {
 
     /// `gpa` を含む 1 領域の中に収まるアクセスだけ許す。領域をまたぐと `OUT_OF_BOUNDS`。
     /// 領域が見つからない失敗も含めて 1 回の操作として観測カウンタに計上する（REPAIR-4）。
+    ///
+    /// 呼び出し側（`crate::virtqueue`）はこのコピーの後のバッファだけを解析する。共有メモリから同じ値を二度読むと、その間に
+    /// frontend が書き換えて検査済みの値と使う値が食い違い得る（二度読み・TOCTOU）。
     pub fn read_at(&self, gpa: u64, dst: &mut [u8]) -> Result<(), TransportError> {
         observe::global().observe(Op::MemRead, || self.find(gpa)?.read_raw(gpa, dst))
     }

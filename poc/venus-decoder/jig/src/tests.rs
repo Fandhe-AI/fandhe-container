@@ -94,7 +94,7 @@ fn task172_4_gpu6_bad_lengths_rejected() {
 
 #[test]
 fn task172_4_gpu6_unknown_type_is_unspec() {
-    // 0x0101 = RESOURCE_CREATE_2D（未実装。#1601 で BLOB 作成と SUBMIT_3D、#1643 で MAP_BLOB / UNMAP_BLOB は実装済み）。
+    // 0x0101 = RESOURCE_CREATE_2D（未実装。BLOB 作成・`SUBMIT_3D`・`MAP_BLOB` / `UNMAP_BLOB` は実装済み）。
     let h = handle_ctrl(&req(0x0101, 0, 0, 0, 0));
     assert_eq!(h.response.resp_type(), RESP_ERR_UNSPEC);
     assert_eq!(
@@ -494,7 +494,7 @@ fn d2_read_log_file_rejects_non_regular_without_opening() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// GPU-6（事後監査 PR #1611）: `symlink_metadata` と open の間に、別の通常ファイルへの rename と、通常ファイルへの
+/// GPU-6: `symlink_metadata` と open の間に、別の通常ファイルへの rename と、通常ファイルへの
 /// symlink に差し替えられたら `Replaced` で拒否する。元のファイルは別名で残し、inode 番号の再利用で一致しないようにする。
 #[cfg(unix)]
 #[test]
@@ -528,7 +528,7 @@ fn gpu6_read_log_file_rejects_replacement_between_stat_and_open() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// GPU-6・TASK-172 F6・#1602: 記録の 2 行は固定語彙と数値だけで、照合器は壊れた行に数えない。
+/// GPU-6・TASK-172 F6: 記録の 2 行は固定語彙と数値だけで、照合器は壊れた行に数えない。
 #[test]
 fn task1602_gpu6_record_lines_are_fixed_vocabulary_and_not_malformed() {
     use crate::log::{find_capset_queries, record_stopped_line, record_summary_line};
@@ -603,7 +603,7 @@ fn task1602_gpu6_is_priority_line_matches_only_known_events() {
     assert!(!is_priority_line("venus_jig event=launch_errors code=X"));
 }
 
-/// GPU-6・TASK-172 F5.2b.1（#1639）: ack のログ行は固定語彙と要求 ID だけで、照合器に壊れた行と見なされない。
+/// GPU-6・TASK-172 F5.2b.1: ack のログ行は固定語彙と要求 ID だけで、照合器に壊れた行と見なされない。
 #[test]
 fn f5_2b_1_gpu6_need_reply_ack_line_is_fixed_vocabulary() {
     let ok = crate::log::need_reply_ack_line(16, true);
@@ -615,7 +615,7 @@ fn f5_2b_1_gpu6_need_reply_ack_line_is_fixed_vocabulary() {
     assert_eq!(report.venus_get_capset_ok, 0);
 }
 
-/// GPU-6・TASK-172 F5.2b.3（#1642）: backend 要求のログ行は固定語彙と数値だけで、照合器に壊れた行と見なされない。
+/// GPU-6・TASK-172 F5.2b.3: backend 要求のログ行は固定語彙と数値だけで、照合器に壊れた行と見なされない。
 #[test]
 fn f5_2b_3_gpu6_backend_req_result_line_is_fixed_vocabulary() {
     use crate::log::{BackendReqOutcome as O, backend_req_result_line as line};

@@ -1,17 +1,17 @@
-//! ctrl 要求を自前 venus デコーダの capset 応答へ橋渡しするアダプタ（GPU-6・TASK-172.4・#888）。
+//! ctrl 要求を自前 venus デコーダの capset 応答へ橋渡しするアダプタ（GPU-6・TASK-172.4）。
 //!
-//! `session`（F1.4・#1519。vhost-user の ctrl キューの応答ループ）から要求 1 件ごとに [`CtrlAdapter::handle_ctrl`] が
+//! `session`（vhost-user の ctrl キューの応答ループ）から要求 1 件ごとに [`CtrlAdapter::handle_ctrl`] が
 //! 呼ばれ、`GET_CAPSET_INFO` は `capset_info`、`GET_CAPSET` は `respond_capset_query` へ渡す。
-//! #1520 で `GET_DISPLAY_INFO`（scanout なし）・`CTX_CREATE`（venus の context_init）・`CTX_DESTROY` を追加した。
+//! `GET_DISPLAY_INFO`（scanout なし）・`CTX_CREATE`（venus の context_init）・`CTX_DESTROY` も扱う。
 //! CTX の重複・未知を判定するため、作成済み ctx_id の表（上限 [`MAX_CONTEXTS`]）を [`CtrlAdapter`] が所有する。
 //! 未知の種別は `ERR_UNSPEC`、長さ・値の不正は `ERR_INVALID_PARAMETER` で拒否する（fail-closed）。
-//! #1601 で blob リソース（`RESOURCE_CREATE_BLOB`・`CTX_ATTACH_RESOURCE` / `DETACH_RESOURCE`・`RESOURCE_UNREF`。資源表は
-//! `resource`）と `SUBMIT_3D` の最小応答を追加した。`SUBMIT_3D` は受理して [`Handled::submit`] で本体を呼び出し側へ渡すだけで、
+//! blob リソース（`RESOURCE_CREATE_BLOB`・`CTX_ATTACH_RESOURCE` / `DETACH_RESOURCE`・`RESOURCE_UNREF`。資源表は
+//! `resource`）と `SUBMIT_3D` の最小応答を持つ。`SUBMIT_3D` は受理して [`Handled::submit`] で本体を呼び出し側へ渡すだけで、
 //! コマンドは実行しない。`CTX_DESTROY` はその ctx への attach を暗黙に外す。
-//! F5.2b.4a（#1643）で `RESOURCE_MAP_BLOB` / `UNMAP_BLOB` を追加した。adapter は検証して資源表を仮に更新するところまでで、
+//! `RESOURCE_MAP_BLOB` / `UNMAP_BLOB` は、adapter が検証して資源表を仮に更新するところまでで、
 //! [`Handled::shmem`] に実行指示（[`ShmemOp`]）を返す。実メモリ（memfd）の確保と frontend との `SHMEM_MAP` / `SHMEM_UNMAP` は
-//! `session` が行い、失敗時は adapter ごと巻き戻してゲストへ ERR を返す。map 中の資源の解放は確定済み（#1645）:
-//! map 中の `RESOURCE_UNREF` は拒否、`CTX_DESTROY` は detach だけで map は残し、終了時の片づけは `session` が行う。
+//! `session` が行い、失敗時は adapter ごと巻き戻してゲストへ ERR を返す。map 中の資源の `RESOURCE_UNREF` は拒否、
+//! `CTX_DESTROY` は detach だけで map は残し、終了時の片づけは `session` が行う。
 //! 未実装（REPAIR-3）: `SUBMIT_3D` の dispatch（TASK-177.x）。
 
 use fandhe_container_plugin_macos::gpu::venus::{
@@ -38,7 +38,7 @@ use crate::resource::{ResourceError, ResourceTable};
 /// `SUBMIT_3D` の ring_idx の上限（`NUM_RINGS` = 64。`INFO_RING_IDX` が立つときだけ検査する。設計書 10.4.3）。
 pub const MAX_RINGS: u8 = 64;
 
-/// 受理した `SUBMIT_3D` の受け渡し点。#1602（コマンドストリームの記録）が使う。
+/// 受理した `SUBMIT_3D` の受け渡し点。コマンドストリームの記録（`recording`）が使う。
 ///
 /// `session` は応答を書き戻せなかった要求（adapter を巻き戻した要求）の `submit` を捨てる契約で、
 /// ゲストが ACK を見ていない提出を記録しない。コマンドの実行はしない（TASK-177.x の範囲）。
@@ -79,7 +79,7 @@ pub enum ShmemOpKind {
     Unmap,
 }
 
-/// adapter が検証して資源表を仮に更新した `MAP_BLOB` / `UNMAP_BLOB` の実行指示（F5.2b.4a・#1643）。
+/// adapter が検証して資源表を仮に更新した `MAP_BLOB` / `UNMAP_BLOB` の実行指示（F5.2b.4a）。
 ///
 /// adapter は I/O を持たないので、frontend とのやりとり（memfd の確保・`SHMEM_MAP` / `SHMEM_UNMAP`）は `session` が行う。
 /// 失敗・巻き戻しの契約は `session` 側にある。`session` は失敗時に adapter を巻き戻し、ゲストへ ERR を返す。
@@ -271,7 +271,7 @@ impl CtrlAdapter {
                 Ok(slot) => {
                     // 順序が崩れて attach したまま破棄されても、後続の UNREF が拒否され続けず、
                     // スロット再利用時に古い所属が新しい ctx へ化けないようにする（設計書 10.4.3）。
-                    // map は ctx ではなくデバイスの host-visible 領域に属するので残す（D2。#1645）。
+                    // map は ctx ではなくデバイスの host-visible 領域に属するので残す（D2）。
                     self.resources.detach_all_from(slot);
                     QueryResult::Ok
                 }

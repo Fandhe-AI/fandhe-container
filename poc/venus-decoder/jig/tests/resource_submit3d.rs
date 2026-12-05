@@ -1,4 +1,4 @@
-//! blob リソース・ctx への割り当て・SUBMIT_3D の公開 API 結合試験（GPU-6・TASK-172.4・#1601。3 OS・既定集合）。
+//! blob リソース・ctx への割り当て・SUBMIT_3D の公開 API 結合試験（GPU-6・TASK-172.4。3 OS・既定集合）。
 //!
 //! `CtrlAdapter::handle_ctrl` へ ctx 作成 → blob 作成 → attach → SUBMIT_3D → detach → unref の順に要求を流し、
 //! 応答種別・ログ行・SUBMIT_3D の受け渡し点を具体値で照合する。session 経由の巻き戻しは `vhost_user_session.rs`

@@ -1,14 +1,9 @@
-//! vhost-user メッセージの codec（ヘッダ・ペイロードの復号と符号化。GPU-6・MVM-4・REPAIR-2・TASK-172 F1.1・#1516）。
+//! vhost-user メッセージの codec（ヘッダ・ペイロードの復号と符号化。GPU-6・MVM-4・REPAIR-2・TASK-172 F1.1）。
 //!
-//! 役割: 治具 VMM（暫定選定は crosvm の vhost-user frontend）とネゴシエーションするのに要る最小の要求種別だけを、
-//! 固定長の型で復号・符号化する。呼び出し元は `fd_passing`（F1.2。#1517）の受け渡し結果を
-//! 復号する `crate::session`（F1.4。#1519）。
-//!
-//! fd（`SCM_RIGHTS`）の送受信と共有メモリの mmap は `fd_passing` / `guest_memory`（Linux 限定。F1.2・#1517）が担当する。
-//!
-//! ヘッダ単位のソケット読み書きとネゴシエーション済み feature の照合は `crate::session`（F1.4・#1519）が実装済み。
-//! virtqueue と vring アドレスの値の意味の検証（アラインメント・log ビット）は `crate::virtqueue`（F1.3・#1518）が実装済み。
-//! ここで検査するのはワイヤー上の予約ビット・長さ・個数の上限だけ。
+//! 役割: 治具 VMM（暫定選定は crosvm の vhost-user frontend）とネゴシエーションするのに要る最小の要求種別だけを、固定長の型で復号・符号化する。
+//! 分担: fd（`SCM_RIGHTS`）の送受信と共有メモリの mmap は `fd_passing` / `guest_memory`（Linux 限定）、ヘッダ単位の
+//! ソケット読み書きと feature の照合は `crate::session`、virtqueue と vring アドレスの値の意味の検証（アラインメント・
+//! log ビット）は `crate::virtqueue` が担う。ここで検査するのはワイヤー上の予約ビット・長さ・個数の上限だけ。
 //!
 //! 入力は frontend 由来の untrusted。検査順は固定で、復号は 12 バイト未満（`SHORT_HEADER`）、version（`UNSUPPORTED_VERSION`）、
 //! 予約ビット・方向（`INVALID_FLAGS`）、size 上限（`PAYLOAD_TOO_LARGE`。ペイロードを読む前）、最小集合外の要求
@@ -19,7 +14,7 @@
 //! - QEMU `docs/interop/vhost-user.rst` タグ `v10.1.0`（SHA-256 `1c06e32a3306172499767170b0b64ce8de4a8a90cbe543a00cc1b3861ae5bccd`）
 //! - QEMU `docs/interop/vhost-user.rst` タグ `v11.1.0`（SHA-256 `6350c5fe2425be9028519050d164cbee7d277fa199959efe48e5ec859b74d787`。
 //!   protocol feature SHMEM〔bit 22。同タグでの名前は `SHMEM_MAP`〕・`GET_SHMEM_CONFIG`・`SET_BACKEND_REQ_FD`。
-//!   v11.0.x 以前の rst には SHMEM が無く、`v11.1.0-rc0` で入った）と master（コミット `615ece3c406b262996e569f29ea6eed0d81c4d8d`、
+//!   v11.0.x 以前の rst には SHMEM が無い）と master（コミット `615ece3c406b262996e569f29ea6eed0d81c4d8d`、
 //!   SHA-256 `684b11b15330ee23f2922aab9abd116efa1f48eb15b1b02b0233418e1a224257`。名前は `SHMEM`、ビットは同じ 22）
 //! - crosvm コミット `044c3e3fc53d` の `third_party/vmm_vhost/src/message.rs`
 //!   （`df6c31711167fe3b94080db4655826bb834cd2e9ac085915ce448652b8ab3495`）・`backend_client.rs`
@@ -106,15 +101,15 @@ pub const F_PROTOCOL_FEATURES: u64 = 1 << 30;
 /// protocol feature の MQ（bit 0）。治具が広告する（F1.4）。
 pub const PROTOCOL_F_MQ: u64 = 1 << 0;
 /// protocol feature の REPLY_ACK（bit 3）。確定すると、frontend が NEED_REPLY を立てた要求へ backend が応答する義務を負う
-/// （GPU-6・TASK-172 F5.2b.1・#1639。応答規則は `docs/design/venus-decoder-poc.md` 10.8）。
+/// （GPU-6・TASK-172 F5.2b.1。応答規則は `docs/design/venus-decoder-poc.md` 10.8）。
 pub const PROTOCOL_F_REPLY_ACK: u64 = 1 << 3;
 /// protocol feature の BACKEND_REQ（bit 5）。確定すると、frontend が backend 要求用のソケットを `SET_BACKEND_REQ_FD` で渡す
-/// （GPU-6・TASK-172 F5.2b.2・#1641。後続の `SHMEM_MAP` 送信は #1642）。
+/// （GPU-6・TASK-172 F5.2b.2）。
 pub const PROTOCOL_F_BACKEND_REQ: u64 = 1 << 5;
 /// protocol feature の CONFIG（bit 9）。virtio-gpu config の読み出しに要る。
 pub const PROTOCOL_F_CONFIG: u64 = 1 << 9;
 /// protocol feature の SHMEM（bit 22）。確定すると frontend が `GET_SHMEM_CONFIG` で共有メモリ領域の大きさを取得する。
-/// crosvm はこのビットが立つときだけ領域をゲストへ見せる（host-visible。GPU-6・TASK-172 F5.2b.2・#1641）。
+/// crosvm はこのビットが立つときだけ領域をゲストへ見せる（host-visible。GPU-6・TASK-172 F5.2b.2）。
 /// QEMU v11.1.0 の rst では `VHOST_USER_PROTOCOL_F_SHMEM_MAP`、master では `..._F_SHMEM` と名前が違うが、ビットは同じ。
 pub const PROTOCOL_F_SHMEM: u64 = 1 << 22;
 
@@ -199,7 +194,7 @@ impl RequestCode {
     /// QEMU `docs/interop/vhost-user.rst`（v10.1.0）の Communication 節は応答を求める要求として `GET_FEATURES`・
     /// `GET_PROTOCOL_FEATURES`・`GET_QUEUE_NUM`・`GET_VRING_BASE`・`GET_CONFIG` を挙げ（`GET_SHMEM_CONFIG` も応答本体を持つ）、REPLY_ACK 節は「応答本体を持つ要求は
     /// NEED_REPLY があっても挙動が変わらない」とする。このため真の要求には追加の ack を返さず、既存の応答で兼ねる
-    /// （GPU-6・TASK-172 F5.2b.1・#1639）。
+    /// （GPU-6・TASK-172 F5.2b.1）。
     pub fn has_reply_body(self) -> bool {
         matches!(
             self,

@@ -1,41 +1,31 @@
-//! split virtqueue の走査と used への書き戻し（GPU-6・MVM-4・REPAIR-2・TASK-172 F1.3・#1518）。
+//! split virtqueue の走査と used への書き戻し（GPU-6・MVM-4・REPAIR-2・TASK-172 F1.3）。
 //!
 //! 役割: vhost-user の `SET_VRING_NUM` / `SET_VRING_ADDR` / `SET_VRING_BASE` で受けた値を検証して [`QueueConfig`] にし、
-//! avail リングから要求の記述子チェーンを取り出し（[`SplitQueue::pop`]）、処理後に used リングへ書き戻す
-//! （[`SplitQueue::add_used`]）。呼び出し元は `crate::session`（セッションと応答ループ。F1.4・#1519。Linux 限定）。
-//! メモリへのアクセスは [`QueueMemory`] だけを通す。Linux では `vhost_user::guest_memory::GuestMemory`
-//! （境界検査つきのコピー）が実装し、合成リングのテストは OS を問わず動く。トランスポートに依存しないので `vhost_user` の外に置く。
+//! avail リングから要求の記述子チェーンを取り出し（[`SplitQueue::pop`]）、処理後に used リングへ書き戻す（[`SplitQueue::add_used`]）。
+//! 呼び出し元は `crate::session`（Linux 限定）。メモリへのアクセスは [`QueueMemory`] だけを通し、トランスポートに依存しないので
+//! `vhost_user` の外に置く。
 //!
-//! # 出典（確認日 2026-10-09。値だけを転記し、rust-vmm の `virtio-queue` 等のコードや構造体は参照も流用もしない。MVM-4）
-//! - OASIS VIRTIO 1.2 の「2.7 Split Virtqueues」: 2.7 のレイアウト（desc 16 バイトアラインメント・avail 2・used 4・
-//!   Queue Size は 2 の冪で最大 32768）、2.7.5 の記述子の `flags`（NEXT=1・WRITE=2・INDIRECT=4）、
-//!   2.7.6 の avail ring（`flags`・`idx`・`ring[]`・`used_event`）、2.7.8 の used ring（`flags`・`idx`・`ring[]`＝`id` le32 と `len` le32・
-//!   `avail_event`）、2.7.13 の Supplying / Receiving Used Buffers（要素を書いてから `idx` を更新する順序）、
-//!   2.7.4 の driver 要件（device-readable の記述子を device-writable より前に置く）
-//! - Linux `include/uapi/linux/virtio_ring.h`（`VIRTIO_RING_F_INDIRECT_DESC`=28・`VIRTIO_RING_F_EVENT_IDX`=29）
-//! - QEMU `docs/interop/vhost-user.rst`（`SET_VRING_ADDR` の flags の bit 0 が log 有効化、アドレスは frontend の user アドレス）
+//! 出典（確認日 2026-10-09。値だけを転記し、rust-vmm の `virtio-queue` 等のコードや構造体は参照も流用もしない。MVM-4）:
+//! OASIS VIRTIO 1.2「2.7 Split Virtqueues」（アラインメント・Queue Size の上限 32768・`flags`〔NEXT=1・WRITE=2・INDIRECT=4〕・
+//! 要素を書いてから `idx` を更新する順序）、Linux `include/uapi/linux/virtio_ring.h`、QEMU `docs/interop/vhost-user.rst`。節番号と値は
+//! 仕様の記憶と既存の `vhost_user` の出典に基づく転記で、仕様本文の再取得による照合は未実施（実機での疎通 F3 で食い違いが出たらここを直す）。
 //!
-//! 節番号と値は仕様の記憶と既存の `vhost_user` の出典に基づく転記で、仕様本文の再取得による照合は未実施。
-//! F1.4 の結合か実機（F3）で食い違いが出たらここを直す。
+//! 入力の扱い（fail-closed・TOCTOU）: リングと記述子はすべてゲスト由来の untrusted。avail の `idx`・`ring[]` の要素・記述子 16 バイトは、
+//! 共有メモリから 1 回だけローカルへコピーし、検査と使用を同じコピーに対して行う（同じ値を二度読まない。`vhost_user::guest_memory` の
+//! 「残っている前提」の規則）。走査は有限回（`min(MAX_CHAIN_LEN, num)`）で終わり、待機は持たない。エラーは固定語彙の code だけを持ち、
+//! ゲスト由来の値（アドレス・インデックス）をエコーしない。失敗した `pop` は `last_avail` を進めない
+//! （壊れた要求を黙って捨てない。以降の扱いは `session` が決める）。
 //!
-//! # 入力の扱い（fail-closed・TOCTOU）
-//! リングと記述子はすべてゲスト由来の untrusted。avail の `idx`・`ring[]` の要素・記述子 16 バイトは、共有メモリから
-//! 1 回だけローカルへコピーし、検査と使用を同じコピーに対して行う（同じ値を二度読まない。`vhost_user::guest_memory` の
-//! 「残っている前提」の規則）。走査は有限回（`min(MAX_CHAIN_LEN, num)`）で終わり、待機は持たない。
-//! エラーは固定語彙の code だけを持ち、ゲスト由来の値（アドレス・インデックス）をエコーしない。失敗した `pop` は
-//! `last_avail` を進めない（壊れた要求を黙って捨てない。以降の扱いは F1.4 が決める）。
-//!
-//! # 順序の前提
-//! `pop` は `avail.idx` を読んだ後に Acquire の fence、`add_used` は `used.ring` の要素を書いた後に Release の fence を置いてから
-//! `used.idx` を書く。`QueueMemory` の読み書きは非アトミックなコピーなので、これは Rust の抽象機械上の保証ではなく、
-//! fence が実機のバリア命令（x86_64 は TSO、aarch64 は dmb）になることに頼る前提として残る。
+//! 順序の前提: `pop` は `avail.idx` を読んだ後に Acquire、`add_used` は `used.ring` の要素を書いた後に Release の fence を置いてから
+//! `used.idx` を書く。`QueueMemory` の読み書きは非アトミックなコピーなので、Rust の抽象機械上の保証ではなく、fence が実機の
+//! バリア命令（x86_64 は TSO、aarch64 は dmb）になることに頼る前提として残る。
 //!
 //! # 扱わない範囲（実装済みを装わない。REPAIR-3）
-//! - `INDIRECT`（`VIRTIO_RING_F_INDIRECT_DESC`）と `EVENT_IDX`: `device::FEATURES` はどちらも広告しないので届かない前提で、
-//!   `INDIRECT` の記述子は拒否し、avail の `used_event`・used の `avail_event`（リング末尾の 2 バイト）は読み書きしない
-//! - packed virtqueue
-//! - kick / call の eventfd、`SET_VRING_ENABLE` の状態、`GET_VRING_BASE` の応答、ctrl / cursor キューとの対応づけ、
-//!   avail の `NO_INTERRUPT` と used の `flags`、観測カウンタ（いずれも F1.4）
+//! - `INDIRECT`（`VIRTIO_RING_F_INDIRECT_DESC`=28）と `EVENT_IDX`（`VIRTIO_RING_F_EVENT_IDX`=29）: `device::FEATURES` はどちらも
+//!   広告しないので届かない前提で、`INDIRECT` の記述子は拒否し、avail の `used_event`・used の `avail_event`（リング末尾の 2 バイト）は
+//!   読み書きしない。packed virtqueue も扱わない
+//! - kick / call の eventfd・`SET_VRING_ENABLE` の状態・`GET_VRING_BASE` の応答・ctrl / cursor キューとの対応づけ・avail の
+//!   `NO_INTERRUPT` と used の `flags`・観測カウンタ（いずれも `session` の範囲）
 
 use std::fmt;
 use std::sync::atomic::{Ordering, fence};

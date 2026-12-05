@@ -63,7 +63,7 @@ pub const FLAG_FENCE: u32 = 1 << 0;
 /// `VIRTIO_GPU_FLAG_INFO_RING_IDX`。
 pub const FLAG_INFO_RING_IDX: u32 = 1 << 1;
 
-/// `struct virtio_gpu_ctrl_hdr` の長さ（type・flags・fence_id・ctx_id・ring_idx・padding[3]）。
+/// `struct virtio_gpu_ctrl_hdr` の長さ（type・flags・fence_id・ctx_id・ring_idx・`padding[3]`）。
 pub const HDR_LEN: usize = 24;
 /// 固定部を含む要求の長さ（ヘッダ 24 + 本体 8）。
 pub const REQ_LEN: usize = HDR_LEN + 8;

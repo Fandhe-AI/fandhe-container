@@ -1,8 +1,8 @@
-//! backend 要求（`SHMEM_MAP` / `SHMEM_UNMAP`）の期限つき送受信とエラー型（GPU-6・REPAIR-2・REPAIR-5・TASK-172 F5.2b.3・#1642）。Linux 限定。
+//! backend 要求（`SHMEM_MAP` / `SHMEM_UNMAP`）の期限つき送受信とエラー型（GPU-6・REPAIR-2・REPAIR-5・TASK-172 F5.2b.3）。Linux 限定。
 //!
 //! 役割: `negotiation::State` が保持する backend 要求用 UDS へ、`vhost_user::backend_req` で組んだ 52 バイトの要求を
 //! NEED_REPLY つきで送り、frontend の u64 応答（0 = 成功、非 0 = 失敗）を検査して返す。呼び出し元は
-//! `Session::shmem_map` / `shmem_unmap`（さらにその呼び出し元は ctrl `MAP_BLOB` / `UNMAP_BLOB`＝`Session::execute_shmem`。#1643）。
+//! `Session::shmem_map` / `shmem_unmap`（さらにその呼び出し元は ctrl `MAP_BLOB` / `UNMAP_BLOB`＝`Session::execute_shmem`）。
 //!
 //! 期限（REPAIR-5）は呼び出しごとの 1 つで、送信と受信の全体を覆う（セッションからは `SessionLimits::message_timeout`）。
 //! fd は 52 バイトを送る最初の `sendmsg` に付ける（crosvm は先頭のヘッダ受信で添付 fd を受け、本体側の fd を

@@ -3,9 +3,9 @@
 //! ログは数値と固定語彙だけを出し、ゲストのバイト列や文字列をエコーしない（ログ注入の防止）。
 //! 照合器は実機前提テスト（`tests/real_machine_capset_log.rs`）が使い、入力の行長・行数・総量に上限を設ける。
 //!
-//! 書き出し側の [`LogSink`] は起動 bin（`launch`。#1598）が使い、照合器の上限に収まるよう総量・行長・行数を抑える（REPAIR-5）。
-//! 読み取り側の [`read_log_file`] は通常ファイル以外を open 前に拒否する（FIFO で open が止まるのを防ぐ。事後監査 #1528 D2）。
-//! Unix では open 後に `dev` / `ino` を open 前の値と比べ、間に別のファイルへ差し替えられたものを拒否する（事後監査 PR #1611）。
+//! 書き出し側の [`LogSink`] は起動 bin（`launch`）が使い、照合器の上限に収まるよう総量・行長・行数を抑える（REPAIR-5）。
+//! 読み取り側の [`read_log_file`] は通常ファイル以外を open 前に拒否する（FIFO で open が止まるのを防ぐ）。
+//! Unix では open 後に `dev` / `ino` を open 前の値と比べ、間に別のファイルへ差し替えられたものを拒否する。
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -143,7 +143,7 @@ pub fn resource_unref_line(res_id: Option<u32>, result: QueryResult) -> String {
     )
 }
 
-/// `RESOURCE_MAP_BLOB` のログ行（F5.2b.4a・#1643）。数値と固定語彙のみ。復号できなかった値と、成功以外の `map_info` は -1 で出す。
+/// `RESOURCE_MAP_BLOB` のログ行（F5.2b.4a）。数値と固定語彙のみ。復号できなかった値と、成功以外の `map_info` は -1 で出す。
 pub fn resource_map_blob_line(
     res_id: Option<u32>,
     offset: Option<u64>,
@@ -224,14 +224,14 @@ pub fn session_error_line(code: &str, request: Option<u32>) -> String {
     )
 }
 
-/// セッション終了時の blob の片づけの集計行（#1645）。数値だけを出す（ゲスト・frontend 由来のバイト列や fd 番号は出さない）。
+/// セッション終了時の blob の片づけの集計行。数値だけを出す（ゲスト・frontend 由来のバイト列や fd 番号は出さない）。
 /// `mapped` は片づけ前の map 中の件数、`unmapped` は frontend が 0 を返した `SHMEM_UNMAP` の件数、`memfds` は閉じた memfd の数。
 /// 照合器（`find_capset_queries`）では `Other` に分類され、壊れた行に数えられない。
 pub fn blob_release_line(mapped: usize, unmapped: usize, memfds: usize) -> String {
     format!("venus_jig event=blob_release mapped={mapped} unmapped={unmapped} memfds={memfds}")
 }
 
-/// REPLY_ACK 確定後に、NEED_REPLY が付いた要求へ ack を返したことを示すログ行（#1639）。固定語彙と要求 ID だけを出す。
+/// REPLY_ACK 確定後に、NEED_REPLY が付いた要求へ ack を返したことを示すログ行。固定語彙と要求 ID だけを出す。
 pub fn need_reply_ack_line(request: u32, ok: bool) -> String {
     let result = if ok { "ok" } else { "err" };
     format!("venus_jig event=need_reply_ack request={request} result={result}")
@@ -242,17 +242,17 @@ pub fn need_reply_ignored_line(request: u32) -> String {
     format!("venus_jig event=need_reply_ignored request={request}")
 }
 
-/// `GET_SHMEM_CONFIG` に答えたことを示すログ行（#1641）。固定語彙と数値だけを出す。
+/// `GET_SHMEM_CONFIG` に答えたことを示すログ行。固定語彙と数値だけを出す。
 pub fn shmem_config_line(nregions: u32, shmid: u8, size: u64) -> String {
     format!("venus_jig event=shmem_config request=44 nregions={nregions} shmid={shmid} size={size}")
 }
 
-/// `SET_BACKEND_REQ_FD` を受理した（UDS を保持した）ことを示すログ行（#1641）。fd 番号は出さない。
+/// `SET_BACKEND_REQ_FD` を受理した（UDS を保持した）ことを示すログ行。fd 番号は出さない。
 pub fn backend_req_line() -> String {
     "venus_jig event=backend_req request=21 result=accepted".to_string()
 }
 
-/// backend 要求（`SHMEM_MAP` / `SHMEM_UNMAP`）の結果（#1642）。
+/// backend 要求（`SHMEM_MAP` / `SHMEM_UNMAP`）の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendReqOutcome<'a> {
     /// frontend が 0 を返した。
@@ -263,7 +263,7 @@ pub enum BackendReqOutcome<'a> {
     Code(&'a str),
 }
 
-/// backend 要求を送った結果のログ行（#1642）。固定語彙と数値だけを出し、fd 番号・frontend 由来のバイト列は出さない。
+/// backend 要求を送った結果のログ行。固定語彙と数値だけを出し、fd 番号・frontend 由来のバイト列は出さない。
 /// `backend_req_line`（`request=21`。frontend 要求 `SET_BACKEND_REQ_FD` の受理）とはキー（`cmd=`）で区別する。
 pub fn backend_req_result_line(
     cmd: &str,
@@ -282,7 +282,7 @@ pub fn backend_req_result_line(
     )
 }
 
-/// セッション終了時の host-visible 共有メモリの成立状況（#1641）。`status` は固定語彙（`ready` ほか）。
+/// セッション終了時の host-visible 共有メモリの成立状況。`status` は固定語彙（`ready` ほか）。
 pub fn host_visible_line(status: &str) -> String {
     format!("venus_jig event=host_visible status={status}")
 }
@@ -306,7 +306,7 @@ pub fn record_stopped_line(reason: StopReason, records: u32) -> String {
     )
 }
 
-/// `CreateRingMESA` を受理したログ行（#1884）。`err` が `Some` なら記録対象にできなかった（`result=err code=<語彙>`）。
+/// `CreateRingMESA` を受理したログ行。`err` が `Some` なら記録対象にできなかった（`result=err code=<語彙>`）。
 /// 数値と固定語彙だけを出す。
 pub fn ring_create_line(
     ring_id: u64,
@@ -513,7 +513,7 @@ pub fn log_truncated_line() -> String {
     "venus_jig event=log_truncated reason=limit".to_string()
 }
 
-/// 上限つきのログ書き出し先（GPU-6・REPAIR-5・#1598）。1 行ずつ `write_all` し、バッファリングしない。
+/// 上限つきのログ書き出し先（GPU-6・REPAIR-5）。1 行ずつ `write_all` し、バッファリングしない。
 ///
 /// 総量が [`MAX_LOG_BYTES`]・行数が [`MAX_LINES`]・1 行が [`MAX_LINE_BYTES`] を超える行は書かず、打ち切り行
 /// （[`log_truncated_line`]）を 1 回だけ書いて以降は捨てる。打ち切り行の分は常に予約するので、書いたログ全体が
@@ -617,7 +617,7 @@ pub enum LogFileError {
     NotUtf8,
 }
 
-/// 治具のログファイルを上限つきで読む（事後監査 #1528 D2。実機前提テストが使う）。
+/// 治具のログファイルを上限つきで読む（実機前提テストが使う）。
 ///
 /// 手順: (1) `symlink_metadata` で通常ファイル以外を open 前に拒否する（FIFO は書き手が現れるまで open が止まるため）。
 /// (2) open する。(3) 開いた fd の `metadata` で通常ファイルであることと、Unix では `dev` / `ino` が (1) と同じであること

@@ -1,47 +1,18 @@
-//! bin の本体: 引数解析・ファイルごとの処理・終了コードの決定（TASK-151.7・#602・STACK-3・MS-12）。
+//! bin の本体: 引数解析・ファイルごとの処理・終了コードの決定（TASK-151.7・STACK-3・MS-12）。
 //!
 //! 役割: `main.rs` → [`crate::run`] から呼ばれ、入力ディレクトリの全ファイルを
 //! [`crate::input_scan::load_input_dir`] → [`crate::compose_convert::parse_compose_yaml`] →
 //! [`crate::key_scan::collect_key_occurrences`] ＋ [`crate::convert::convert_top_level`] →
 //! [`crate::report::FileConversionReport`] の順に処理し、[`crate::report_json`] で 1 行 JSON にして
-//! stderr 用の文字列として返す。入力がちょうど 1 件で対象（`error_free`。`--downgrade` ありなら
-//! `error_free_with_downgrade`）のときは、変換結果を `fandhe_container_stack::toml_output` で往復検証して
+//! stderr 用の文字列として返す。入力がちょうど 1 件で対象のときは、変換結果を TOML にして
 //! stdout 用の文字列にも入れる。純粋に文字列を組み立てるだけで、書き込みは [`crate::run`] が期限つきで行う。
 //!
-//! # 引数
-//!
-//! `fandhe-container-compose-convert [--downgrade=<key>[,...]] [--] <input_dir>`。`-h` / `--help` は usage を出して終了コード 0。
-//! `--downgrade=` の値は [`crate::downgrade::parse_downgrade_value`] で解析し、`error-unsupported-yet` 以外のキー・
-//! 空の要素・上限超過は、ディレクトリへ触れる前に `INVALID_ARGUMENT`（2）で止める（TASK-182.1・#627・STACK-3）。
-//! `=` のない `--downgrade`・繰り返し・UTF-8 でない値も 2。位置引数が 1 個でない・未知のフラグも 2。
-//! 引数の値は出力に入れない（拒否の詳細は分類名・表の固定のキーパス・番号だけ）。
-//!
-//! 拒否時の出力（TASK-182.2・#628・STACK-3。実バイナリの試験 `tests/bin_entry.rs` で全文一致を固定）は
-//! 1 行の JSON で、順に `code`（`INVALID_ARGUMENT`）・`message`（`--downgrade key is not error-unsupported-yet`）・
-//! `class`（`convert` / `warning` / `error-incompatible` / `unrecognized`）・`key_path`（表の行と完全一致したときだけ。
-//! `x-*` の warning と unrecognized では出さない）・`index`（0 起算の要素番号。文字列）。拒否が複数あるときは
-//! 最初の 1 件だけを出す。優先順位は `-h` / `--help`（0）、未知のフラグ・位置引数の誤り（2）、`--downgrade` の値の検査（2）、
-//! ディレクトリの走査（3・6・10 など）の順。空の値・空の要素・上限超過も 2 で `class` / `key_path` は持たない。
-//!
-//! # 終了コード
-//!
-//! レポートを出し終えたら 0。`error_free` でないファイルがあっても 0 とする（PoC-16 と同じ）。分類の結果は
-//! レポートの `error_free` で判断する。spec（STACK-3）は走査エラーの非 0 と `--downgrade` の不可キーでの 2 以外を
-//! 定めていないため、この判断を試験で固定する。入力の走査エラーは [`crate::input_scan::ComposeInputErrorCode::exit_code`]、
-//! 同じ `file_id`（`compose.yml` と `compose.yaml` の共存）は変換せず 2。
-//!
-//! # 変換可率（TASK-152.2・#606・STACK-4）
-//!
-//! `summary` 行の `conversion_rate` は出現数ベースの変換可率の計測で、算出は [`crate::conversion_rate`]。
-//! 80% 未満・判定不能でも終了コードは 0（レポートするだけでゲートにしない。判定は #607）。
-//!
-//! # TOML の書き出し（#3613・STACK-3・STACK-5）
-//!
-//! stdout は 1 本なので、TOML 文書を複数連結すると読み戻せない。そのため書くのは「入力が 1 件で、その
-//! ファイルが対象」のときだけで、集計行の `toml_output` が結果の固定語彙（[`TomlOutputStatus`]）を持つ。
-//! 入力が 0 件は `skipped-no-inputs`、2 件以上は `skipped-multiple-files`、1 件で対象外は `skipped-not-error-free`（どちらも stdout は空・終了コード 0）。
-//! 直列化・往復検証の失敗は stdout を空にして終了コード 1（fail-closed）。格下げしたキーはスキーマに行き先が無く
-//! 変換されないため TOML に現れない（TASK-182）。複数ファイルの一括書き出し（出力先の指定）は未実装（REPAIR-3）。
+//! - 引数: `fandhe-container-compose-convert [--downgrade=<key>[,...]] [--] <input_dir>`。
+//!   `-h` / `--help` は usage を出して 0。引数の誤りは 2。詳細は `run_args`。
+//! - 終了コード: レポートを出し終えたら 0（`error_free` でないファイルがあっても 0）。詳細は `run_dir`。
+//! - 変換可率（TASK-152.2・STACK-4）: `summary` 行の `conversion_rate` は出現数ベースの計測で、
+//!   算出は [`crate::conversion_rate`]。80% 未満・判定不能でも終了コードは 0（ゲートにしない。判定は #607）。
+//! - TOML の書き出し（STACK-3・STACK-5）: 入力 1 件で対象のときだけ stdout へ。詳細は `run_dir`。
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -138,6 +109,18 @@ fn file_id_of(path: &Path) -> String {
 }
 
 /// 引数列（プログラム名を除く）を処理して結果を返す。
+///
+/// - 終了コード 2 の誤り: `=` のない `--downgrade`・繰り返し・UTF-8 でない値・未知のフラグ・位置引数が 1 個でない。
+///   `--downgrade=` の値は `parse_downgrade_value` で解析し、`error-unsupported-yet` 以外のキー・空の要素・上限超過は
+///   ディレクトリへ触れる前に `INVALID_ARGUMENT`（2）で止める（TASK-182.1・STACK-3）。
+/// - 引数の値は出力に入れない（拒否の詳細は分類名・表の固定のキーパス・番号だけ）。
+/// - 拒否時の出力（TASK-182.2・STACK-3。実バイナリの試験 `tests/bin_entry.rs` で全文一致を固定）は 1 行の JSON で、
+///   順に `code`（`INVALID_ARGUMENT`）・`message`（`--downgrade key is not error-unsupported-yet`）・
+///   `class`（`convert` / `warning` / `error-incompatible` / `unrecognized`）・`key_path`（表の行と完全一致したときだけ。
+///   `x-*` の warning と unrecognized では出さない）・`index`（0 起算の要素番号。文字列）。拒否が複数あるときは
+///   最初の 1 件だけを出す。空の値・空の要素・上限超過も 2 で `class` / `key_path` は持たない。
+/// - 優先順位: `-h` / `--help`（0）、未知のフラグ・位置引数の誤り（2）、`--downgrade` の値の検査（2）、
+///   ディレクトリの走査（3・6・10 など）の順。
 pub fn run_args(args: &[OsString]) -> Outcome {
     match parse_args(args) {
         Parsed::Help => Outcome {
@@ -180,6 +163,19 @@ pub fn run_args(args: &[OsString]) -> Outcome {
     }
 }
 
+/// ディレクトリ 1 つを処理し、レポートと終了コードを組み立てる。
+///
+/// - 終了コード: レポートを出し終えたら 0。`error_free` でないファイルがあっても 0（PoC-16 と同じ）で、
+///   分類の結果はレポートの `error_free` で判断する。spec（STACK-3）は走査エラーの非 0 と `--downgrade` の
+///   不可キーでの 2 以外を定めていないため、この判断を試験で固定する。入力の走査エラーは
+///   [`crate::input_scan::ComposeInputErrorCode::exit_code`]、同じ `file_id`（`compose.yml` と `compose.yaml` の共存）は変換せず 2。
+/// - TOML の書き出し（STACK-3・STACK-5）: stdout は 1 本なので複数連結すると読み戻せない。書くのは入力が
+///   ちょうど 1 件で対象（`error_free`。`--downgrade` ありなら `error_free_with_downgrade`）のときだけで、
+///   `fandhe_container_stack::toml_output` で往復検証してから入れる。集計行の `toml_output` が結果の固定語彙
+///   （`TomlOutputStatus`）を持つ。入力 0 件は `skipped-no-inputs`、2 件以上は `skipped-multiple-files`、
+///   1 件で対象外は `skipped-not-error-free`（どれも stdout は空・終了コード 0）。直列化・往復検証の失敗は
+///   stdout を空にして終了コード 1（fail-closed）。格下げしたキーはスキーマに行き先が無く変換されないため
+///   TOML に現れない（TASK-182）。複数ファイルの一括書き出し（出力先の指定）は未実装（REPAIR-3）。
 fn run_dir(dir: &Path, downgrade: Option<&DowngradeSet>) -> Outcome {
     let inputs = match load_input_dir(dir) {
         Ok(v) => v,

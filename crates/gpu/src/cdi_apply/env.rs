@@ -4,18 +4,11 @@
 //! `cdi_edits::AggregatedEdits::env()`（集計済み。同じキーで値が違えば集計時に拒否済み）を、base の
 //! `process.env` に上流 CDI と同じ規則で重ね、検証済みの列を返すだけを担う。FS にも環境にも触れない
 //! （3 OS でビルドでき、`unsafe` なし。CLI-1）。フックの `env`（`cdi_apply::hooks`）とは別物で、こちらは
-//! コンテナ内で exec されるプロセスの環境変数である。
+//! コンテナ内で exec されるプロセスの環境変数である。上流との対応は `apply_cdi_env` の doc を参照。
 //!
-//! # 呼び出し文脈（配線は #2774）
+//! # 呼び出し文脈
 //! core の実行層が config.json の `process.env` を base として本関数へ渡し、戻りの列を `process.env` へ戻して
 //! exec する想定。配線は #2774、実機 GPU での確認は #552。`--env` と CDI env の優先順位も #2774 で決める。
-//!
-//! # 上流との対応
-//! cncf-tags/container-device-interface v1.1.1（cb98bcf66dc68530012483bd56e33e14d815e167）の
-//! `internal/ociedit/spec_editor.go` の `createEnvCacheMap` / `AddMultipleProcessEnv` / `addEnv` と同じ合成
-//! （キーは最初の `=` より前。既存キーはその位置を置換、無ければ末尾へ追加。base に重複キーがあれば最後の出現を
-//! 置換し、他の要素は触らない。実効値の後勝ち正規化は exec 直前の core の `dedup_env_last_wins` が行う）。
-//! 形式検査は `pkg/cdi/container-edits.go` の `ValidateEnv`（`=` が無い・キーが空を拒否）に NUL・長さの検査を足した。
 //!
 //! # 判断と残余
 //! - `LD_PRELOAD` 等のキー名の許可リストは設けない（上流に規則が無い）。CDI spec 自体の信頼は読み込み側
@@ -92,6 +85,12 @@ impl fmt::Debug for CdiProcessEnv {
 ///
 /// 上限超過は `ResourceExhausted`、形式不正（NUL・`=` 無し・キー空）は `InvalidArgument`。
 /// 確保より前に件数を見る。パニックしない。
+///
+/// 上流 cncf-tags/container-device-interface v1.1.1（cb98bcf66dc68530012483bd56e33e14d815e167）の
+/// `internal/ociedit/spec_editor.go` の `createEnvCacheMap` / `AddMultipleProcessEnv` / `addEnv` と同じ合成。
+/// キーは最初の `=` より前。既存キーはその位置を置換し、無ければ末尾へ追加する。base に重複キーがあれば
+/// 最後の出現を置換し、他の要素は触らない。実効値の後勝ち正規化は exec 直前の core の `dedup_env_last_wins` が行う。
+/// 形式検査は `pkg/cdi/container-edits.go` の `ValidateEnv`（`=` が無い・キーが空を拒否）に NUL・長さの検査を足した。
 pub fn apply_cdi_env(
     base: &[String],
     edits: &AggregatedEdits,

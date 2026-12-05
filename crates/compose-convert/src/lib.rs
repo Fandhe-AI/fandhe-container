@@ -1,28 +1,30 @@
 //! fandhe-container-compose-convert: `compose.yaml` → TOML の片方向変換ツール。
 //!
-//! YAML の読み込みとアンカー / マージキーの展開は [`compose_convert`] で実装済み（TASK-151.1・#595）。
-//! GPU 予約の検出（`gpu_reservation`。TASK-156.1・STACK-9）も実装済み。
-//! キー分類表（`classify`。TASK-151.2・#596・STACK-3）も実装済み。
-//! `container_name`・`working_dir` の変換（TASK-153.1・#609・STACK-6）も実装済み。
-//! `security_opt`・`cap_drop` の変換（TASK-153.2・#610・STACK-6）も実装済み。`cap_add` はオーナー判断待ちで error-unsupported-yet。
-//! `stdin_open`・`tty` の変換（TASK-153.3・#611・STACK-6）も実装済み。`create` への写しは未実装（REPAIR-3）。
-//! 入力ディレクトリの走査・読み込みとエラーの終了コード対応（`input_scan`。TASK-151.5・#600・STACK-3）も実装済み。
-//! スカラーと short syntax キーの TOML 変換（`convert`・`shell_split`。TASK-151.3.1・#864・STACK-3・MS-12）も実装済み。
-//! マッピング配列キー（long syntax）の short syntax への変換（`long_syntax`。TASK-151.3.2・#865・STACK-3）も実装済みで、`convert` へ結線済み（#599）。
-//! ファイル単位のレポートと `error_free` 判定（`report`。TASK-151.4・#599・STACK-3）も実装済み。
-//! キーパスの走査器（`key_scan`。TASK-151.6・#601・STACK-3）も実装済み。
-//! `build:` と Docker ソケット bind（short / long syntax）のエラーへの外部手順の案内の付与は TASK-154.1（`classify`・`report`・`report_json`・#614・STACK-7）で実装済み。移行手順の文書（`docs/design/build-migration.md`）は TASK-154.2（#615）。
-//! 出現数ベースの変換可率の集計と `summary` 行の `conversion_rate`（`conversion_rate`。TASK-152.2・#606・STACK-4）も実装済み。
-//! 引数解析とレポート出力（`entry`・`report_json`）、bin の結線は TASK-151.7（#602・STACK-3）で実装済み。
-//! bin は入力ディレクトリを受け取り、キー単位の変換レポート（4 分類・unrecognized の件数・`value_drops`・`downgraded`）を
-//! stderr へ 1 行 JSON で出す。入力が 1 件で対象（`error_free`）のときは、往復検証済みの TOML を stdout へ書く
-//! （`entry`・stack の `toml_output`。#3613・STACK-3・STACK-5）。複数ファイルの一括書き出しは未実装（REPAIR-3）。
-//! `--downgrade=<key>[,...]` の解析と格下げ許可の判定は `downgrade`（TASK-182.1・#627・STACK-3）で実装済み。
-//! 不可のキーの指定は変換せず `INVALID_ARGUMENT`（2）で止める。
-//! depends_on・ulimits・healthcheck・deploy.resources と GPU 予約の変換は実装済み（#3612・STACK-3・STACK-9）。
+//! bin は入力ディレクトリを受け取り、キー単位の変換レポートを stderr へ 1 行 JSON で出す。入力が 1 件で対象
+//! （`error_free`）のときは、往復検証済みの TOML を stdout へ書く（`entry` の冒頭。STACK-3・STACK-5）。
+//! 複数ファイルの一括書き出しは未実装（REPAIR-3）。
+//!
+//! 実装済みの範囲:
+//! - YAML の読み込みとアンカー / マージキーの展開は [`compose_convert`]（TASK-151.1）。
+//! - GPU 予約の検出は `gpu_reservation`（TASK-156.1・STACK-9）、キー分類表は `classify`（TASK-151.2・STACK-3）。
+//! - `container_name`・`working_dir`（TASK-153.1）、`security_opt`・`cap_drop`（TASK-153.2）、`stdin_open`・`tty`
+//!   （TASK-153.3）の変換（STACK-6）。`cap_add` はオーナー判断待ちで error-unsupported-yet。
+//!   `stdin_open`・`tty` の `create` への写しは未実装（REPAIR-3）。
+//! - `input_scan`（TASK-151.5。走査・読み込みとエラーの終了コード対応）・`report`（TASK-151.4。`error_free` 判定）・
+//!   `key_scan`（TASK-151.6。キーパスの走査器）（STACK-3）。
+//! - スカラーと short syntax は `convert`・`shell_split`（TASK-151.3.1・MS-12）、long syntax は `long_syntax`
+//!   （TASK-151.3.2。`convert` へ結線済み）で TOML へ変換する（STACK-3）。
+//! - depends_on・ulimits・healthcheck・deploy.resources と GPU 予約の変換（STACK-3・STACK-9）。
+//! - `build:` と Docker ソケット bind のエラーへの外部手順の案内は `classify`・`report`・`report_json`（TASK-154.1・STACK-7）。
+//!   移行手順の文書は `docs/design/build-migration.md`（TASK-154.2）。
+//! - 出現数ベースの変換可率の集計と `summary` 行の `conversion_rate` は `conversion_rate`（TASK-152.2・STACK-4）。
+//! - 引数解析とレポート出力（`entry`・`report_json`）、bin の結線（TASK-151.7）。
+//! - `--downgrade=<key>[,...]` の解析と格下げ許可は `downgrade`（TASK-182.1）。不可のキーの指定は変換せず
+//!   `INVALID_ARGUMENT`（2）で止める。
+//!
 //! `fandhe-container-stack` への一方向の path 依存は配線済み。YAML パーサーの依存は本 crate に限り、
 //! `fandhe-container-cli`・`fandhe-container-stack` の依存木には現れない（TASK-155 の経路へリンクしない）。
-//! 本体は G11（TASK-151 が変換器本体、TASK-152・153・154・156・182）で実装する。
+//! 本体は G11（TASK-151 が変換器本体、TASK-152・153・154・156・182）。
 //! plugin ではない独立ツールで、PLUG-1 区分の対象外（crate-naming.md 決定 5）。
 
 pub mod classify;

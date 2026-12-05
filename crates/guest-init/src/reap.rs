@@ -1,11 +1,11 @@
 //! PID 1 の子の回収ループ（`waitpid` による直接の子と孤児の回収）。OS 非依存の判断部分（MAC-4・CORE-1・
-//! TASK-191・#2269。設計は docs/design/macos-shared-vm.md の G2）。
+//! TASK-191。設計は docs/design/macos-shared-vm.md の G2）。
 //!
 //! `init` の `run` が ready の後に [`reap_until_stop`] へ入り、停止要求（`SIGTERM`・`SIGPWR`）で戻って
-//! `shutdown` の手順へ進む（#2270）。電源断に失敗したときだけ [`reap_forever`] へ落ちる。PID 1 は孤児（親が先に終わった子孫）の再親付け先
-//! になるため、回収しないとゾンビが溜まって pid 空間を食い潰す。実際の `waitpid(2)` は `init` の
-//! `LinuxWaiter`（`sys` の安全なラッパー経由）が [`ChildWaiter`] として担い、本モジュールは単体試験で
-//! fake を差し込めるよう OS 非依存に保つ（`process::GuestOps` と同じ方式）。
+//! `shutdown` の手順へ進む。電源断に失敗したときだけ [`reap_forever`] へ落ちる。PID 1 は孤児（親が先に
+//! 終わった子孫）の再親付け先になるため、回収しないとゾンビが溜まって pid 空間を食い潰す。
+//! 実際の `waitpid(2)` は `init` の `LinuxWaiter`（`sys` の安全なラッパー経由）が [`ChildWaiter`] として担い、
+//! 本モジュールは単体試験で fake を差し込めるよう OS 非依存に保つ（`process::GuestOps` と同じ方式）。
 //!
 //! # 契約
 //!
@@ -75,7 +75,7 @@ pub enum WaitResult {
 pub enum Event {
     /// 子が状態を変えた（`SIGCHLD`）。
     Child,
-    /// 停止要求（`SIGTERM`・`SIGPWR`。MAC-4・#2270）。
+    /// 停止要求（`SIGTERM`・`SIGPWR`。MAC-4）。
     Stop,
     /// 期限切れ。
     Timeout,
@@ -130,7 +130,7 @@ pub fn step<W: ChildWaiter>(w: &mut W, on_reaped: &mut dyn FnMut(i32, ChildStatu
     if reaped >= MAX_REAP_BATCH {
         // まだ回収できる子が残っているかもしれない。待たずに次のステップで続ける。ただし停止要求の確認
         // （`wait_event` だけが扱う）を飛ばすと、子が出続ける間は SIGTERM・SIGPWR が保留されたままになるため、
-        // 待ち時間ゼロで確認する（MAC-4・#2270）。
+        // 待ち時間ゼロで確認する（MAC-4）。
         return match w.wait_event(Duration::ZERO) {
             Event::Stop => Flow::StopRequested,
             _ => Flow::Continue,
@@ -146,7 +146,7 @@ pub fn step<W: ChildWaiter>(w: &mut W, on_reaped: &mut dyn FnMut(i32, ChildStatu
     }
 }
 
-/// 子と孤児を回収し続け、停止要求を受けたら戻る（MAC-4・CORE-1・#2270）。呼び出し元（`init`）が戻りの後に
+/// 子と孤児を回収し続け、停止要求を受けたら戻る（MAC-4・CORE-1）。呼び出し元（`init`）が戻りの後に
 /// 停止の手順（`shutdown`）へ進む。
 pub fn reap_until_stop<W: ChildWaiter>(w: &mut W, mut on_reaped: impl FnMut(i32, ChildStatus)) {
     while step(w, &mut on_reaped) != Flow::StopRequested {}

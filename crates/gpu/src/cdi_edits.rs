@@ -9,15 +9,7 @@
 //!   edits を先に連結し、続けてデバイス自身の edits を連結する（トップレベル → デバイス）。spec が 1 つなら
 //!   「トップレベル → デバイス（要求順）」、複数なら spec を初めて参照した位置にトップレベルが入る。
 //!   CDI の SPEC.md は連結順を規定しておらず、順序の SSOT は GPU-1（TASK-126・MS-10。fandhe-container-spec#14）。
-//! - 上流の出典（cncf-tags/container-device-interface）: v1.1.1（`cb98bcf66dc68530012483bd56e33e14d815e167`）の
-//!   `pkg/cdi/cache.go` L233-270（走査は L246-258）と `container-edits.go` の `Append` L218-240、
-//!   v0.7.0（`780f60f5e4ac27d7b1c729a986ed7edbb6af7c12`。`cdi_spec.rs` が指すフィールド集合の版）の
-//!   `cache.go` L226-264・`container-edits.go` L199-220。両版でロジックは同一。
-//! - 上流の `Append` は衝突を検出せず、`intelRdt` は後勝ちで上書きする。本実装は下記のとおり、より厳しく
-//!   fail-closed で拒否する（GPU-1 に明記された意図的な差）。
-//! - spec の同一性は `&CdiSpec` のアドレス（ポインタ同一性。上流の `map[*Spec]` と同じ）で判定する。内容が
-//!   同じでもアドレスの違う spec は別の spec として扱い、トップレベルをそれぞれ連結する（完全一致の要素は
-//!   下記の規則で畳まれる）。
+//! - 上流の出典と上流の `Append` との差（衝突の扱い）は `aggregate_container_edits_across_specs` の doc を参照。
 //! - `deviceNodes` は `path`、`mounts` は `containerPath`、`env` は `=` より前のキーで同一性を判定する。
 //!   完全に同一なら先勝ちで 1 件に畳み、同一キーで内容が異なれば黙って上書きせず `InvalidArgument`
 //!   で拒否する（fail-closed）。
@@ -31,19 +23,7 @@
 //! 走査と名前から spec への解決（本層は解決済みの (spec, 名前) の列を受ける）、パス正規化
 //! （TASK-126.3）、パスの組み立て・hooks の実行（TASK-127）は行わない。値は文字列のまま保持する。
 //! エラーの `message` は固定文言で、`env` の値などの内容を含めない。
-//!
-//! `cdiVersion`（GPU-1・REPAIR-3）: 参照された spec ごとに、集計の前（存在確認・曖昧名の判定より先）に
-//! [`crate::cdi_spec`] の版の検査を行い、未知の版や使っているフィールドに足りない版は `InvalidArgument`。
-//! parse を通らずに作られた `CdiSpec` への備えで、parse 側と同じ検査を共有する。
-//!
-//! 資源上限（`AGENTS.md`「リソース上限」・`coding-rust.md`）: 要求デバイス名は spec とは別経路の外部入力
-//! （CLI 引数・CRI のデバイス指定など）で、[`crate::cdi_spec::parse_cdi_spec`] の入力上限が及ばない。
-//! そのため件数（[`CDI_EDITS_MAX_REQUESTED_DEVICES`]）と各名前の長さ（[`CDI_EDITS_MAX_DEVICE_NAME_BYTES`]）を、
-//! 確保・重複除去・存在確認のどれよりも前に検証し、超過は `ResourceExhausted` で拒否する。
-//! 検証後の計算量は、要求件数 R・spec のデバイス数 D・集計対象の要素数 N に対して
-//! O((R + D) log R + N log N) 回の比較で、二乗時間の処理を持たない（D は参照された distinct な spec の
-//! デバイス数の総和）。各デバイスの edits と各 spec のトップレベル edits は高々 1 回しか連結しない
-//! （要求の重複は畳む）ため、出力の要素数は呼び出し側がすでに保持している spec の要素数を超えない。
+//! `cdiVersion` の検査と要求デバイス名の資源上限は `aggregate_requests`・`validate_request_limits` の doc を参照。
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,18 +39,17 @@ use crate::cdi_spec::{
 /// 根拠: 要求デバイス名という外部入力の資源上限で、デバイスの種類に依らない。GPU（nvidia.yaml）の例では
 /// デバイスは GPU ごとの index 名・UUID 名と `all` で、GPU 16 基を MIG で 7 分割し index 名・UUID 名の
 /// 両方を列挙しても 16 * 2 + 16 * 7 * 2 + 1 = 257 件に収まる。その約 4 倍を上限とする。非 GPU（USB・
-/// シリアル等）は 1 ホストあたりの要求が通常これより桁違いに少なく、同じ上限で足りる。spec に載せられるデバイス数は `parse_cdi_spec` の入力上限
-/// （[`crate::cdi_spec::CDI_SPEC_MAX_INPUT_BYTES`] とノード数上限）から数万件が上界で、本上限はそれより
-/// 小さい（spec に載せられる数を超える要求を許す値ではない）。
+/// シリアル等）は 1 ホストあたりの要求が通常これより桁違いに少なく、同じ上限で足りる。本上限は spec に
+/// 載せられるデバイス数の上界（`parse_cdi_spec` の入力上限から数万件）より小さい。
 pub const CDI_EDITS_MAX_REQUESTED_DEVICES: usize = 1024;
 
 /// 要求デバイス名 1 件の最大バイト数（UTF-8 のバイト長）。
 ///
 /// 根拠: 名前の長さの資源上限で、デバイスの種類に依らない。GPU の名前は index（`0`）・UUID 名（`GPU-` +
 /// 36 文字 = 40 バイト）・MIG の UUID 名・`all`、非 GPU の fixture の名前は `ttyusb0`・`bus001-dev002` で、
-/// いずれも数バイトから数十バイトに収まる。名前は借用のまま扱い複製しないが、重複除去と spec との照合の比較コストが名前の
-/// 長さに比例するため、[`CDI_EDITS_MAX_REQUESTED_DEVICES`] と合わせて比較の総量を有界にする。
-/// これより長い名前のデバイスが spec にあっても本関数からは要求できない（`ResourceExhausted`）。
+/// いずれも数バイトから数十バイトに収まる。重複除去と spec との照合の比較コストは名前の長さに比例するため、
+/// [`CDI_EDITS_MAX_REQUESTED_DEVICES`] と合わせて比較の総量を有界にする。これより長い名前のデバイスが
+/// spec にあっても本関数からは要求できない（`ResourceExhausted`）。
 pub const CDI_EDITS_MAX_DEVICE_NAME_BYTES: usize = 256;
 
 /// 集計済みの edits（`#[non_exhaustive]`。フィールドは参照アクセサで読む）。
@@ -257,11 +236,13 @@ enum DeviceLookup<'a> {
     Ambiguous,
 }
 
-/// 解決済みの (spec, デバイス名) 1 件（TASK-126.2 追補・#1888・GPU-1）。
+/// 解決済みの (spec, デバイス名) 1 件（TASK-126.2 追補・GPU-1）。
 ///
 /// 完全修飾名の分解と名前から spec への解決は呼び出し側（TASK-127 以降）の責務で、本型はその結果を
 /// [`aggregate_container_edits_across_specs`] へ渡す。spec は借用で、同じ spec を指す要求は同じ参照
-/// （アドレス）で渡すこと（同一性はアドレスで判定する）。
+/// （アドレス）で渡すこと（同一性はアドレスで判定する。上流の `map[*Spec]` と同じ）。内容が同じでも
+/// アドレスの違う spec は別の spec として扱い、トップレベルをそれぞれ連結する
+/// （完全一致の要素は集計規則で畳まれる）。
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct CdiDeviceRequest<'a> {
@@ -287,6 +268,15 @@ impl<'a> CdiDeviceRequest<'a> {
 }
 
 /// 要求の件数と各名前の長さを検証する。確保・重複除去・存在確認のどれよりも前に呼ぶ。
+///
+/// 資源上限（`AGENTS.md`「リソース上限」・`coding-rust.md`）: 要求デバイス名は spec とは別経路の外部入力
+/// （CLI 引数・CRI のデバイス指定など）で、[`crate::cdi_spec::parse_cdi_spec`] の入力上限が及ばない。
+/// そのため件数（[`CDI_EDITS_MAX_REQUESTED_DEVICES`]）と各名前の長さ（[`CDI_EDITS_MAX_DEVICE_NAME_BYTES`]）を
+/// 確保・重複除去・存在確認のどれよりも前に検証し、超過は `ResourceExhausted` で拒否する。
+/// 検証後の計算量は、要求件数 R・spec のデバイス数 D・集計対象の要素数 N に対して
+/// O((R + D) log R + N log N) 回の比較で、二乗時間の処理を持たない（D は参照された distinct な spec の
+/// デバイス数の総和）。各デバイスの edits と各 spec のトップレベル edits は高々 1 回しか連結しない
+/// （要求の重複は畳む）ため、出力の要素数は呼び出し側がすでに保持している spec の要素数を超えない。
 fn validate_request_limits<'n>(
     count: usize,
     mut names: impl Iterator<Item = &'n str>,
@@ -343,6 +333,14 @@ pub fn aggregate_container_edits(
 /// デバイスの edits を連結する。上限検証・エラーの意味は [`aggregate_container_edits`] と同じ。
 /// 同名のデバイスが別々の spec にあっても曖昧ではない（曖昧になるのは 1 つの spec 内で同名が複数あり、
 /// かつ要求されたときだけ）。要求の重複は (spec のアドレス, 名前) 単位で初出へ畳む。パニックしない。
+///
+/// 上流の `Append` は衝突を検出せず、`intelRdt` は後勝ちで上書きする。本実装は集計規則（モジュール doc）のとおり、
+/// より厳しく fail-closed で拒否する（GPU-1 に明記された意図的な差）。
+///
+/// 上流の出典（cncf-tags/container-device-interface）: v1.1.1（`cb98bcf66dc68530012483bd56e33e14d815e167`）の
+/// `pkg/cdi/cache.go` L233-270（走査は L246-258）と `container-edits.go` の `Append` L218-240、
+/// v0.7.0（`780f60f5e4ac27d7b1c729a986ed7edbb6af7c12`。`cdi_spec.rs` が指すフィールド集合の版）の
+/// `cache.go` L226-264・`container-edits.go` L199-220。両版でロジックは同一。
 pub fn aggregate_container_edits_across_specs(
     requests: &[CdiDeviceRequest<'_>],
 ) -> Result<AggregatedEdits, CdiSpecError> {
@@ -354,8 +352,13 @@ pub fn aggregate_container_edits_across_specs(
 ///
 /// `CdiSpec` は全フィールドが公開で `parse_cdi_spec` を通らずに作れるため、parse 側のゲートとは別に置く。
 /// 衝突する `netDevices` は `InvalidArgument` が先に返る。
+///
+/// `cdiVersion`（GPU-1・REPAIR-3）: 参照された spec ごとに、集計の前（存在確認・曖昧名の判定より先）に
+/// [`crate::cdi_spec`] の版の検査を行い、未知の版や使っているフィールドに足りない版は `InvalidArgument`。
+/// parse を通らずに作られた `CdiSpec` への備えで、parse 側と同じ検査を共有する。
 fn aggregate_requests(requests: &[CdiDeviceRequest<'_>]) -> Result<AggregatedEdits, CdiSpecError> {
-    // parse を通らずに作られた spec に備え、参照される spec ごとに 1 回 cdiVersion と kind・名前・permissions の形式（#2984）を検査する（GPU-1・REPAIR-3）。
+    // parse を通らずに作られた spec に備え、参照される spec ごとに 1 回
+    // cdiVersion と kind・名前・permissions の形式を検査する（GPU-1・REPAIR-3）。
     // 存在確認・曖昧名の判定より先に行う。
     let mut checked: BTreeSet<*const CdiSpec> = BTreeSet::new();
     for req in requests {
@@ -496,7 +499,7 @@ mod tests {
         parse_cdi_spec(y).expect("fixture parses")
     }
 
-    /// GPU-1・SEC-1・#2984: parse を通らずに書き換えられた kind・名前・permissions も集計が拒否する。
+    /// GPU-1・SEC-1: parse を通らずに書き換えられた kind・名前・permissions も集計が拒否する。
     #[test]
     fn gpu1_sec1_2984_aggregate_rejects_tampered_spec() {
         let base = spec(
@@ -570,7 +573,7 @@ mod tests {
             .collect()
     }
 
-    /// GPU-1・TASK-126.2・#1888: トップレベル → デバイス（要求順）。
+    /// GPU-1・TASK-126.2: トップレベル → デバイス（要求順）。
     #[test]
     fn gpu1_top_level_edits_precede_device_edits() {
         let a = aggregate_container_edits(&spec(&poc_like()), &["all", "0"]).unwrap();
@@ -613,7 +616,7 @@ mod tests {
         spec(&y)
     }
 
-    /// GPU-1・#1888: 1 つの spec から 2 デバイスを要求順に並べる。
+    /// GPU-1: 1 つの spec から 2 デバイスを要求順に並べる。
     #[test]
     fn gpu1_single_spec_order_is_top_then_devices_in_request_order() {
         let s = named_spec("s", &["a", "b"]);
@@ -624,7 +627,7 @@ mod tests {
         assert_eq!(env, ["E_s_top=1", "E_s_b=1", "E_s_a=1"]);
     }
 
-    /// GPU-1・#1888: 2 つの spec にまたがると、spec を初めて参照した位置にトップレベルが入る。
+    /// GPU-1: 2 つの spec にまたがると、spec を初めて参照した位置にトップレベルが入る。
     #[test]
     fn gpu1_two_specs_interleave_top_level_at_first_reference() {
         let sa = named_spec("A", &["x", "z"]);
@@ -656,7 +659,7 @@ mod tests {
         );
     }
 
-    /// GPU-1・#1888: トップレベルだけにある hooks は 1 回だけ、spec の初参照順に現れる。
+    /// GPU-1: トップレベルだけにある hooks は 1 回だけ、spec の初参照順に現れる。
     #[test]
     fn gpu1_top_level_only_hooks_appear_once_in_first_reference_order() {
         let y = |tag: &str| {
@@ -678,7 +681,7 @@ mod tests {
         assert_eq!(hook_last_args(&a), ["q1", "q2", "p1", "p2"]);
     }
 
-    /// GPU-1・#1888: 同一要素がトップレベルとデバイスにあれば 1 件に畳み、トップレベルの位置に置く。
+    /// GPU-1: 同一要素がトップレベルとデバイスにあれば 1 件に畳み、トップレベルの位置に置く。
     #[test]
     fn gpu1_identical_node_folds_to_top_level_position() {
         let s = spec(
@@ -718,7 +721,7 @@ mod tests {
         }
     }
 
-    /// GPU-1・#1888: spec をまたぐ衝突は拒否し、同一値は初出の位置に畳む。
+    /// GPU-1: spec をまたぐ衝突は拒否し、同一値は初出の位置に畳む。
     #[test]
     fn gpu1_cross_spec_conflict_and_fold() {
         let mk = |v: &str| {
@@ -745,7 +748,7 @@ mod tests {
         assert_eq!(env, ["K=1", "O_1=1"]);
     }
 
-    /// GPU-1・#1888: 複数 spec 入口の上限・曖昧さ・重複・同一性。
+    /// GPU-1: 複数 spec 入口の上限・曖昧さ・重複・同一性。
     #[test]
     fn gpu1_across_specs_boundaries() {
         let s = many_devices(CDI_EDITS_MAX_REQUESTED_DEVICES + 1);

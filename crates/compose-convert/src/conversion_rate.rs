@@ -1,10 +1,10 @@
-//! 出現数ベースの変換可率の集計（TASK-152.2・#606・STACK-4・MS-12）。
+//! 出現数ベースの変換可率の集計（TASK-152.2・STACK-4・MS-12）。
 //!
 //! 役割: [`crate::entry`] の `run_dir` が組み立てた [`FileConversionReport`] をファイルごとに [`ConversionRateTally`]
 //! へ足し、最後の `summary` 行（[`crate::report_json::summary_line`]）に載せる [`ConversionRate`] を作る。
 //! 実コーパスでの実測と 80% の妥当性判断は人間担当（#607・TASK-152.h1）で、本モジュールは計測だけを担う。
 //!
-//! # 計算式（STACK-4。PoC-16 の `aggregate.py` の `convert_occ / total_occ` と同じ）
+//! # 計算式（STACK-4。PoC-16 の `aggregate.py` の `convert_occ / total_occ`）
 //!
 //! - 分子: 分類が `convert` のキーパスの出現数の合計。
 //! - 分母: 全 5 分類（convert・warning・error-incompatible・error-unsupported-yet・unrecognized）の出現数の合計。
@@ -16,9 +16,7 @@
 //!
 //! # 判定（fail-closed）
 //!
-//! 比較は整数演算（`convert * 100 >= total * 80`、ちょうど 80% は満たす）。表示の率は切り捨てた 2 桁小数で、
-//! 79.999% が "80.00" と表示されて判定と食い違うのを防ぐ。次のときは [`ThresholdVerdict::Indeterminate`]:
-//! キー記録の溢れ・パース失敗ファイルの存在・分母 0。
+//! 比較は整数演算で、不完全な件数は判定不能に倒す。詳細は `verdict_of` の doc。
 //!
 //! 出力は件数と固定語彙だけで、入力由来の文字列（値・名前・パス）は含めない。
 
@@ -117,6 +115,11 @@ fn meets(convert: u64, total: u64) -> bool {
     u128::from(convert) * 100 >= u128::from(total) * u128::from(STACK4_THRESHOLD_PERCENT)
 }
 
+/// 基準との比較（fail-closed）。
+///
+/// 比較は整数演算（`convert * 100 >= total * 80`、ちょうど 80% は満たす）。表示の率は切り捨てた 2 桁小数で、
+/// 79.999% が "80.00" と表示されて判定と食い違うのを防ぐ。次のときは [`ThresholdVerdict::Indeterminate`]:
+/// キー記録の溢れ・パース失敗ファイルの存在・分母 0。
 fn verdict_of(convert: u64, total: u64, incomplete: bool) -> ThresholdVerdict {
     if incomplete || total == 0 {
         ThresholdVerdict::Indeterminate

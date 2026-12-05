@@ -1,6 +1,6 @@
 //! CDI `deviceNodes` の作成（`crate::cdi_apply`。TASK-127.1・GPU-2）に使う syscall の薄いラッパー
 //! （`crates/gpu` の `sys` モジュール。`unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・
-//! オーナー決定 2026-09-27〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
+//! オーナー決定〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! # 呼び出し文脈
@@ -19,11 +19,8 @@
 //!   辿らせない。パス全体を受けて symlink を辿るのは `open_path` だけ
 //!
 //! # `libc` との機械照合について
-//! 試験専用モジュール `libc_abi`（#2989・#1837・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）が、
-//! 自前の定数と `extern "C"` 宣言を `libc`（dev-dependencies のみ。`=0.2.189`。#3290 で crate ごとに承認済み）
-//! と `const` 評価で照合する。食い違えばビルドが E0080 / E0308 で落ちる。この `sys` に宣言を足す PR は
-//! 同じ PR で照合も足す（coding-rust.md）。評価ターゲットは x86_64 のネイティブと、aarch64 の
-//! `cross-target-check` の型検査。
+//! 自前の定数と `extern "C"` 宣言は試験専用モジュール `libc_abi`（MVM-4・REPAIR-12）が `libc` と照合する。
+//! この `sys` に宣言を足す PR は同じ PR で照合も足す（coding-rust.md）。
 
 #![cfg(target_os = "linux")]
 
@@ -264,7 +261,10 @@ pub(crate) fn unshare_mount_ns() -> Result<(), SysError> {
     if r < 0 { Err(last_error()) } else { Ok(()) }
 }
 
-/// 自前の定数・FFI 宣言と `libc` のコンパイル時照合（試験専用。#2989・#1837・MVM-4・REPAIR-12・GPU-2・SEC-1）。
+/// 自前の定数・FFI 宣言と `libc` のコンパイル時照合（試験専用。MVM-4・REPAIR-12・GPU-2・SEC-1）。
+///
+/// 方式は `docs/design/ffi-libc-check.md`。`libc` は dev-dependencies のみ（`=0.2.189`。#3290 で crate ごとに承認済み）。
+/// 評価ターゲットは x86_64 のネイティブと、aarch64 の `cross-target-check` の型検査。食い違えばビルドが落ちる。
 ///
 /// `cdi_apply` の `deviceNodes` 作成とフック実行が使う `openat` 系の定数・宣言の取り違え（例: aarch64 の
 /// `O_NOFOLLOW`）は symlink を辿る分離欠陥になりうるため、値と関数の型を `libc` と突き合わせる。

@@ -3,14 +3,14 @@
 //! # 責務境界
 //! 本層は (a) フック定義の起動前検証、(b) 「rootfs の自己 bind → `<rootfs>/proc` のマウント → フック → `pivot_root`」
 //! という実行順序の前提状態の検証、(c) フックの起動と結果の報告だけを担う。マウント・アンマウントは行わない
-//! （自己 bind と `/proc` は core の `exec::prepare_rootfs` が既に行う）。順序の制約は PoC-14 の dev-box02 で判明した
-//! もので、`nvidia-cdi-hook create-symlinks` は rootfs が自己 bind され `/proc` が見える状態でないと失敗する。
+//! （自己 bind と `/proc` は core の `exec::prepare_rootfs` が行う。順序の根拠は `check_hook_stage_mountinfo`）。
 //!
 //! # 呼び出し文脈（配線は #2774）
 //! core の pre-pivot 段で `prepare_rootfs` の後・`pivot_root` の前に、`verify_hook_stage` で証跡
 //! `CdiHookStage` を得て `run_create_container_hooks` を呼ぶ（いずれも Linux のみ）。失敗したら `pivot_root` へ
 //! 進まない（fail-closed）。順序を呼び出し側の申告ではなく実際の mountinfo で検証し、通過時だけ証跡を発行するため、
-//! 順序を逸脱した状態では実行 API を呼べない。コンテナプロセスの env は `cdi_apply::env`（フックの env とは別）、`create-symlinks` の全リンク網羅検証は `tests/symlink_coverage.rs`（#551。実フックでの照合（層 B）は `tests/cuda_workload.rs` の実機前提試験（#4589。実機の記録は #3001）。core の経路への移行は #2774）。
+//! 順序を逸脱した状態では実行 API を呼べない。`create-symlinks` の全リンク網羅検証は
+//! `tests/symlink_coverage.rs`（#551）。実フックでの照合（層 B）は `tests/cuda_workload.rs`（#4589。記録は #3001）。
 //!
 //! # 上流 runc との差と残余
 //! - フックの環境変数はフック指定分だけで、ホストの環境変数を継承しない（supervisor 側の秘密情報の漏えい防止。
@@ -18,11 +18,9 @@
 //! - スレッドを作らない（後続の Landlock・seccomp はスレッド単位で効くため）。stdout は捨て、stderr は bundle 内の
 //!   ファイルへ向けて終了後に先頭だけ読む。
 //! - タイムアウトは子プロセスの SIGKILL と回収まで。孫プロセスの残存、検証から exec までの TOCTOU は残余（REPAIR-3）。
-//! - rootless: user namespace 内ではホスト root 所有のフックが overflow uid に見えて所有者検査が拒否する。
+//! - rootless: ホスト root 所有のフックは user namespace 内では overflow uid に見えて所有者検査が拒否するため、
 //!   namespace に入る前に `open_hook_executables` で検査して fd を保持し、`run_create_container_hooks_with_recorder`
-//!   へ渡す契約とする（overflow uid を一律に信用しない）。
-//! - 計測は `run_create_container_hooks_with_recorder` の `CdiHookRunRecorder`（結果コードと所要時間。REPAIR-4）。
-//! - `createContainer` 以外の OCI フック名は `Unimplemented` で拒否する。
+//!   へ渡す契約とする（overflow uid を一律に信用しない）。計測は `CdiHookRunRecorder`（REPAIR-4）。
 //! - CDI spec ファイル自体の信頼（置き場所・所有者）は読み込み側（TASK-126）の責務で、本層は前提とする。
 //!
 //! エラーの `message` は固定の英語で、パス・引数・env の値を載せない（A09）。
@@ -174,6 +172,9 @@ fn validate_one(h: &Hook) -> Result<CdiCreateContainerHook, CdiApplyError> {
 }
 
 /// 集計済みのフックを全件検証する。1 件でも不正なら何も返さない（起動前に拒否。fail-closed）。
+///
+/// `createContainer` 以外の OCI フック名（`prestart`・`createRuntime`・`startContainer`・`poststart`・`poststop`）は
+/// `Unimplemented`、未知の名前は `InvalidArgument` で拒否する。
 pub fn validate_create_container_hooks(
     hooks: &[Hook],
 ) -> Result<Vec<CdiCreateContainerHook>, CdiApplyError> {
@@ -227,6 +228,9 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
 /// 実行順序の前提（自己 bind 済み・`<rootfs>/proc` が proc で rootfs の直下に積まれている・pivot 前）を
 /// mountinfo の文面から判定する純粋関数（GPU-2。3 OS でビルドし、単体試験で文面を注入する）。
 /// 同一 mount point が重なる場合は最後の項目を採る。
+///
+/// 順序の制約は PoC-14 の dev-box02 で判明したもので、`nvidia-cdi-hook create-symlinks` は rootfs が自己 bind され
+/// `/proc` が見える状態でないと失敗する。
 pub fn check_hook_stage_mountinfo(rootfs: &str, mountinfo: &str) -> Result<(), CdiApplyError> {
     if mountinfo.len() > CDI_HOOK_MAX_MOUNTINFO_BYTES {
         return Err(e(Code::ResourceExhausted, "mountinfo is too large"));

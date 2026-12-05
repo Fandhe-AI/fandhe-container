@@ -1,5 +1,4 @@
-//! rootfs 切替（`fandhe_container_core::exec::prepare_rootfs` / `pivot_root`）の結合試験
-//! （CORE-1・TASK-27.3・#135）。
+//! rootfs 切替（`fandhe_container_core::exec::prepare_rootfs` / `pivot_root`）の結合試験（CORE-1・TASK-27.3）。
 //!
 //! libtest はテストをスレッドで実行し、マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` に
 //! なるため、`harness = false` の単一スレッド `main` で動かす（`Cargo.toml` の `[[test]]`）。
@@ -8,18 +7,16 @@
 //! # 流れ
 //! - 親: 一時ディレクトリに rootfs（`proc/` と marker ファイル）を作る → 分離（`unshare_isolation` と
 //!   同じ分岐: root は rootful、非 root は rootless）→ 自身を `--child <rootfs>` で起動
-//!   （新しい PID namespace の PID 1 になる）→ タイムアウト付きで終了コード 0 を待つ（REPAIR-5）
-//!   → 一時ディレクトリを削除
+//!   （新しい PID namespace の PID 1）→ タイムアウト付きで終了コード 0 を待つ（REPAIR-5）→ 一時ディレクトリを削除
 //! - 子: `MountIsolation::establish` → `prepare_rootfs` → `pivot_root` の後、具体値で照合する。
 //!   `/` の内容が rootfs のみ・ホスト側パスが不可視・mountinfo に旧 root が無い・`/proc` に
 //!   ホストのプロセスが見えない・cwd が `/`
 //!
 //! # 実機前提テストとしての分離
-//! 実行には root もしくは非特権 user namespace を許可するホストが必要（AppArmor の
-//! `kernel.apparmor_restrict_unprivileged_userns=1` 等の環境では `PermissionDenied` になる）。
-//! GitHub ホステッド runner で保証できないため、`-- --ignored` 指定時のみ実行して既定のテスト集合
-//! から分離している（ci.md「実機前提テスト」）。実行された場合は分離の拒否を含めあらゆる失敗を
-//! 失敗として扱い、検証せずに成功終了する分岐は持たない。
+//! root もしくは非特権 user namespace を許可するホストが必要（AppArmor の
+//! `kernel.apparmor_restrict_unprivileged_userns=1` 等では `PermissionDenied`）。GitHub ホステッド runner で
+//! 保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。実行時は分離の拒否を含む
+//! あらゆる失敗を失敗として扱い、検証せずに成功終了する分岐は持たない。
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -91,7 +88,7 @@ mod linux {
 
     fn make_rootfs() -> Rootfs {
         // 共有 /tmp 上の推測可能なパスを削除・再利用すると、競合で置かれた symlink を root が辿りうる。
-        // 一意名で排他作成し、既存パスは削除も採用もせず、配下も 1 階層ずつ作る（#2324・SEC-2・CORE-5）。
+        // 一意名で排他作成し、既存パスは削除も採用もせず、配下も 1 階層ずつ作る（SEC-2・CORE-5）。
         let base = temp_rootfs::exclusive_temp_dir("fandhe-pivot", 0o755);
         temp_rootfs::create_dir_chain(&base, &["proc"]);
         std::fs::write(base.join(MARKER), b"marker").expect("write marker");

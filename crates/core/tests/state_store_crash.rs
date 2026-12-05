@@ -1,29 +1,23 @@
 //! 書き込み中の強制終了に対する `state.json` の耐性試験（TASK-31.2・OCI-5・REPAIR-5）。
 //!
 //! `FileStateStore` の書き込みは一意名の一時ファイルへ書いて fsync してから `rename` するため、
-//! 書き込み中のプロセスを SIGKILL で止めても既存の `state.json` は壊れず、読み手は旧値か新値だけを
-//! 見る（トレイト契約 4）。本試験は公開 API だけを使い、このテストバイナリ自身を子プロセスとして
-//! 再実行し（追加依存なし）、更新ループの途中で kill して、再 open 後の状態を具体値で照合する。
-//!
-//! kill のタイミングは確率的で、write と rename の間で止まる状況を毎回再現できるわけではない。
-//! その状況（途中までの一時ファイルが残った状態）の決定的な再現と掃除は、`state_store` のユニット
-//! テスト `oci5_temp_residue_does_not_affect_reads_and_is_swept_on_update` が担う。
-//! 子プロセスの待機には上限時間を設ける（REPAIR-5）。root 不要で既定のテスト集合で動く。
-//!
-//! 観測側は `@lock` を取らず `state.json` を直接読んで revision の前進を確認する（#1400）。子は
-//! sleep なしで `get`→`update` を繰り返し、`update` は fsync と rename を含めて `@lock` を保持する
-//! ため、`try_lock` の再試行（5ms 間隔・非公平）で待つ観測側は CI の fsync が遅いと取得に飢える。
-//! 一時ファイル→fsync→rename の書き方により、ロックなしの読み手も旧値か新値の完全な JSON だけを
-//! 見る（トレイト契約 4）ので、直接読みはロック非依存で契約 4 自体の検証にもなる。
-//!
-//! 失敗時の切り分け: 子の stderr は一時ログ（`child-<i>.log`）へ残し、期限切れ時は診断文字列に
-//! 子の終了状態・ログ末尾・観測回数を含める。(a) 子が終了済みでログに失敗理由がある、(b) 子が前進して
-//! いる（kill 後の `get` の revision が `last_seen` より大きい）のに直接読みで見えない、(c) 子は実行中で
-//! `child: started` はあるが前進が無い、または開始マーカーすら無い（runner 負荷での起動遅延）。
-//!
-//! `FileStateStore` は Linux 限定（他 OS の `open` は `Unimplemented`。非 Linux の fail-closed は
-//! `state_store_integration` の `oci5_open_is_unimplemented_outside_linux` で照合済み）のため、
-//! 本試験は Linux のみで実行する。
+//! 書き込み中のプロセスを SIGKILL で止めても既存の `state.json` は壊れず、
+//! 読み手は旧値か新値だけを見る（トレイト契約 4）。本試験は公開 API だけを使い、
+//! このテストバイナリ自身を子プロセスとして再実行し（追加依存なし）、更新ループの途中で kill して、再 open
+//! 後の状態を具体値で照合する。子プロセスの待機には上限時間を設ける（REPAIR-5）。root
+//! 不要で既定のテスト集合で動く。`FileStateStore` は Linux 限定（他 OS の `open` は `Unimplemented`。非 Linux の fail-closed は
+//! `state_store_integration` の `oci5_open_is_unimplemented_outside_linux` が照合する）のため Linux のみで実行する。
+//! - kill のタイミングは確率的で、write と rename の間で止まる状況を毎回再現できない。
+//!   その状況（途中までの一時ファイルが残った状態）の決定的な再現と掃除は `state_store` のユニットテスト
+//!   `oci5_temp_residue_does_not_affect_reads_and_is_swept_on_update` が担う
+//! - 観測側は `@lock` を取らず `state.json` を直接読んで revision の前進を確認する。子は sleep なしで `get`→`update`
+//!   を繰り返し、`update` は fsync と rename を含めて `@lock` を保持するため、`try_lock` の再試行（5ms 間隔・非公平）
+//!   で待つ観測側は CI の fsync が遅いと取得に飢える。ロックなしの読み手も旧値か新値の完全な JSON
+//!   だけを見る（トレイト契約 4）ので、直接読みは契約 4 自体の検証にもなる
+//! - 失敗時の切り分け: 子の stderr は一時ログ（`child-<i>.log`）へ残し、期限切れ時の診断文字列に子の終了状態・
+//!   ログ末尾・観測回数を含める。(a) 子が終了済みでログに失敗理由がある、(b) 子が前進している（kill 後の `get`
+//!   の revision が `last_seen` より大きい）のに直接読みで見えない、(c) 子は実行中で `child: started`
+//!   はあるが前進が無い、または開始マーカーすら無い（runner 負荷での起動遅延）
 
 #[cfg(target_os = "linux")]
 #[path = "support/scratch_root.rs"]
@@ -64,7 +58,7 @@ mod linux {
     /// テスト用一時ディレクトリ（drop で削除。0700）。
     ///
     /// `ScratchDir` の子（親は共有 flock を持つため親を渡さない）。pid だけの名前を先に消す旧方式の置き換え
-    /// （#3434・REPAIR-12）。
+    /// （REPAIR-12）。
     struct TmpDir(
         PathBuf,
         #[allow(dead_code)] // drop で後始末するための guard（#3434・REPAIR-12）。
@@ -96,7 +90,7 @@ mod linux {
         let Some(root) = std::env::var_os(ROOT_ENV) else {
             return;
         };
-        // 親が stderr をログへ向けているので、開始・初回成功・失敗理由がそこへ残る（#1400 の切り分け用）。
+        // 親が stderr をログへ向けているので、開始・初回成功・失敗理由がそこへ残る（切り分け用）。
         eprintln!("child: started pid={}", std::process::id());
         let store = open(Path::new(&root));
         let begin = Instant::now();

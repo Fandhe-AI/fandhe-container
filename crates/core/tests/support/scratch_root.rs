@@ -1,25 +1,21 @@
-//! 実機前提試験の一時領域の親ディレクトリ保護（#2840・#2887・CORE-5・REPAIR-12）。
+//! 実機前提試験の一時領域の親ディレクトリ保護（CORE-5・REPAIR-12）。
 //!
-//! `std::env::temp_dir()` 直下に bundle を作り製品の `oci_runtime::{create,start,delete}` を通す試験が、
-//! `systemd-tmpfiles-clean` の aging 走査（Ubuntu の `/tmp` は `D /tmp 1777 root root 30d`。走査中は
-//! サブディレクトリごとに `flock(LOCK_EX|LOCK_NB)`）と、製品の待たない `BundleLock`（`try_lock`）の競合で
-//! 間欠的に `container start is in progress in another process` で失敗するのを防ぐ。
-//! tmpfiles は LOCK_EX を取れないディレクトリを丸ごと飛ばす（tmpfiles.d(5)）ので、排他作成した 0700 の
-//! 親ディレクトリに共有 flock を試験終了まで持ち続け、bundle・作業ディレクトリを親の下へ置く。
-//!
-//! 不変条件: 本補助がロックするのは **親ディレクトリだけ**。製品がロックする bundle・rootfs・staging には
-//! 触れない（子の inode のロックと親のロックは干渉しない）。fd は `File::open` の O_CLOEXEC で子へ継承されない。
-//!
-//! 2 つの補助の使い分け（#2958）: プロセスで 1 つの `scratch_root` は harness = false で 1 本の試験を回すもの向け。
-//! libtest の並列試験や 1 試験内の複数 fixture は、試験ごとの `ScratchDir`（drop で親を消す）を使う。既定のテスト
-//! 集合の `oci_*` 等へ展開した。Linux 以外は `BundleLock`（Linux 限定）が無く競合しないため保護せず、親の排他作成
-//! だけを行う。bundle 等は必ず `ScratchDir::path()` の **子** に作る（親自体を製品がロックすると共有 flock と衝突する）。
-//!
-//! 取り込み方: core の結合試験は `#[path = "support/scratch_root.rs"]`、core の単体試験は `src/lib.rs` が
-//! `#[path = "../tests/support/scratch_root.rs"]` で取り込む（#3373）。supervisor・cli の試験は
-//! `#[path = "../../core/tests/support/scratch_root.rs"]` で同じファイルを取り込む（複製しない。保護条件の
-//! 修正を 1 箇所に保つため。試験専用で製品コード・rlib には影響しない）。`remove_scratch_root` は作成した
-//! プロセスでだけ削除する。成功行の照合を乱さないよう標準出力へは何も出さず、失敗は panic（英語）で表す。
+//! `std::env::temp_dir()` 直下に bundle を作り製品の `oci_runtime::{create,start,delete}` を通す試験が、`systemd-tmpfiles-clean` の aging
+//! 走査（Ubuntu の `/tmp` は `D /tmp 1777 root root 30d`。走査中はサブディレクトリごとに `flock(LOCK_EX|LOCK_NB)`）と、
+//! 製品の待たない `BundleLock`（`try_lock`）の競合で間欠的に `container start is in progress in another process`
+//! で失敗するのを防ぐ。tmpfiles は LOCK_EX を取れないディレクトリを丸ごと飛ばす（tmpfiles.d(5)）ので、排他作成した
+//! 0700 の親ディレクトリに共有 flock を試験終了まで持ち続け、bundle・作業ディレクトリを親の下へ置く。
+//! - 不変条件: ロックするのは**親ディレクトリだけ**。製品がロックする bundle・rootfs・staging には触れない（子の
+//!   inode のロックと親のロックは干渉しない）。fd は `File::open` の O_CLOEXEC で子へ継承されない
+//! - 使い分け: プロセスで 1 つの `scratch_root` は harness = false で 1 本の試験を回すもの向け。libtest の並列試験や 1
+//!   試験内の複数 fixture は、試験ごとの `ScratchDir`（drop で親を消す）を使う。Linux 以外は `BundleLock`（Linux 限定）
+//!   が無く競合しないため保護せず、親の排他作成だけを行う。bundle 等は必ず `ScratchDir::path()`
+//!   の**子**に作る（親自体を製品がロックすると共有 flock と衝突する）
+//! - 取り込み方: core の結合試験は `#[path = "support/scratch_root.rs"]`、core の単体試験は `src/lib.rs` が
+//!   `#[path = "../tests/support/scratch_root.rs"]`、supervisor・cli の試験は `#[path = "../../core/tests/support/scratch_root.rs"]`
+//!   で同じファイルを取り込む（複製しない。保護条件の修正を 1 箇所に保つため。試験専用で製品コード・rlib
+//!   には影響しない）。`remove_scratch_root` は作成したプロセスでだけ削除する。
+//!   成功行の照合を乱さないよう標準出力へは何も出さず、失敗は panic（英語）で表す
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
@@ -88,7 +84,7 @@ impl Drop for ScratchRootCleanup {
 /// 同一プロセス内の `ScratchDir` の名前衝突を避ける連番。
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 試験ごとの保護済み親ディレクトリ（#2958）。Linux では排他作成した 0700 の親に共有 flock を保持し、
+/// 試験ごとの保護済み親ディレクトリ。Linux では排他作成した 0700 の親に共有 flock を保持し、
 /// drop で親を消す（作成した pid でだけ）。bundle・状態ルート・rootfs は `path()` の子に作ること。
 #[allow(dead_code)] // 取り込む試験ごとに使う項目が異なり、未使用の取り込み先があるため。
 pub struct ScratchDir {

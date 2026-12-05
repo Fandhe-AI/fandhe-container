@@ -1,37 +1,24 @@
 //! pod の保持役の namespace 確立 API(`oci_runtime::establish_pod_namespaces`)の結合試験
-//! (CRI-2・CORE-3・SEC-5・NET-2・TASK-29 追補・#2870・#4608)。
+//! (CRI-2・CORE-3・SEC-5・NET-2・TASK-29)。
 //!
-//! libtest はテストをスレッドで実行し、マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` になるため、
-//! `harness = false` の単一スレッド `main` で動かす(`Cargo.toml` の `[[test]]`)。確立は呼び出しプロセスの
-//! namespace を変えるので、親は自身を `--child <case>` で再入させて期限つきで待つ(REPAIR-5)。
+//! `harness = false` の単一スレッド `main`(マルチスレッドからの `CLONE_NEWUSER` は `EINVAL`。`Cargo.toml` の `[[test]]`)。
+//! 確立は呼び出し元の namespace を変えるので、親は自身を `--child <case>` で再入させて期限つきで待つ(REPAIR-5)。
 //!
 //! # 子の照合(ケース `single`、`FANDHE_CONTAINER_TEST_ID_HELPER=1` のときは `subordinate` も)
 //! - (`subordinate` のみ)呼び出し前に `PR_SET_DUMPABLE=0` にし、呼び出し後も non-dumpable であること
-//!   (`single` は自プロセスの `/proc/self` へ写像を書くため事前に non-dumpable にしない。#2875)
 //! - 返った写像・実際の `/proc/self/{uid,gid}_map`・計画(`single` は `0 <euid> 1`)の 3 者が完全一致すること
-//! - user / ipc / net / mnt の素性が呼び出し前と異なり、報告の `(dev, ino)` が `/proc/self/ns/*` と一致すること
-//!   （mnt は #4808。所有者が pod の userns であることは確立が `NS_GET_USERNS` で照合済みで、成功値はその証跡）
-//! - uts(#4608)の素性が呼び出し前と異なり、報告が `/proc/self/ns/uts` と一致し、`/proc/sys/kernel/hostname` と
-//!   報告の hostname がどちらも渡した値(`HOSTNAME`)であること。親の hostname は子の前後で変わらないこと
-//! - mount namespace の `/` が shared でない（`/proc/self/mountinfo` の `/` の行に `shared:` が無い。#4808）
-//! - pod-init の空の root（`create_pod_root`）が `nosuid,nodev,noexec` で、エントリが 0 件であること（#4808）
-//! - pod の `/dev/shm`（`mount_pod_shm`。#4821）が tmpfs で、mountinfo の `size=65536k`・`nosuid,nodev,noexec`、
-//!   `st_mode` の 1777、報告の素性と `/dev/shm` の `stat` が一致すること
-//! - pod-init（`spawn_pod_init`。#4815）が pod の pid ns の PID 1（`NSpid` の末尾 1）で、`CapEff`・`CapPrm` が 0、自己検査
-//!   （non-dumpable）を通って生き続けること。SIGKILL で回収できる（root と pid ns の素性は `pod_holder_bin_real` のシナリオ G）
-//! - `lo` が up であること(自己宛ての UDP 送受信が通る。down なら `ENETUNREACH`)
-//! - 子プロセスが残っていないこと
+//! - user / ipc / net / mnt / uts の素性が呼び出し前と異なり、報告の `(dev, ino)` が `/proc/self/ns/*` と一致すること
+//!   （mnt の所有者が pod の userns であることは確立が `NS_GET_USERNS` で照合済み）
+//! - `/proc/sys/kernel/hostname` と報告の hostname がどちらも渡した値(`HOSTNAME`)で、親の hostname は不変
+//! - mnt の `/` が shared でないこと・pod-init の空の root(`create_pod_root`)・pod の `/dev/shm`(`mount_pod_shm`)・
+//!   pod-init(`spawn_pod_init`。SIGKILL で回収できる)・`lo` が up・子プロセスが残らないこと(詳細は各 `assert_*` の doc)
 //! - root で実行した場合は確立を拒否すること(`single` の euid 0 は HostRootIdentityMapping)
 //!
-//! # 既定の集合でも走る照合(#4608)
-//! 不正な hostname(空・64 バイト超・NUL)は副作用の前に固定文言の `InvalidArgument` で拒否され、呼び出しプロセスの
-//! namespace が変わらないこと。`--ignored` の有無に関わらず親で照合する(特権も非特権 user namespace も要らない)。
-//!
 //! # 実機前提テストとしての分離
-//! 非特権 user namespace を許可するホストが必要(AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1`
-//! では失敗する)。`-- --ignored` 指定時のみ実行する(docs/verification/real-machine-tests.md)。範囲写像は
-//! `uidmap`・subuid / subgid の自ユーザー行・Linux 6.9 以降が要り、前提が無ければ `PRECONDITION FAILED` で失敗する
-//! (skip で成功にしない)。CI の `platform-ci` の ubuntu で実行する（#2875）。
+//! 非特権 user namespace を許可するホストが必要(AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` では失敗する)。
+//! `-- --ignored` 指定時のみ、CI の `platform-ci` の ubuntu で実行する(docs/verification/real-machine-tests.md)。
+//! 範囲写像は `uidmap`・subuid / subgid の自ユーザー行・Linux 6.9 以降が要り、前提が無ければ
+//! `PRECONDITION FAILED` で失敗する(skip で成功にしない)。
 
 #[cfg(target_os = "linux")]
 #[path = "support/precondition.rs"]
@@ -95,7 +82,8 @@ mod linux {
             .to_owned()
     }
 
-    /// 不正な hostname は副作用の前に固定文言の `InvalidArgument` で拒否され、namespace が変わらない(#4608)。
+    /// 不正な hostname(空・64 バイト超・NUL)は副作用の前に固定文言の `InvalidArgument` で拒否され、namespace が変わらない。
+    /// `--ignored` の有無に関わらず親で照合する(特権も非特権 user namespace も要らない)。
     pub fn invalid_hostnames_rejected() {
         let names = ["user", "ipc", "net", "mnt", "uts"];
         let before = names.map(ns_identity);
@@ -243,7 +231,7 @@ mod linux {
         assert_eq!((n, buf[0]), (1, b'p'));
     }
 
-    /// pod-init が pid ns の PID 1 で、capability を持たず、自己検査（non-dumpable）を通って生き続けていること（#4815）。
+    /// pod-init が pid ns の PID 1 で、capability を持たず、自己検査（non-dumpable）を通って生き続けていること。
     fn assert_pod_init(pid: u32) {
         // 自己検査に失敗すると数 ms で終わるため、少し待ってから見る。
         std::thread::sleep(Duration::from_millis(300));
@@ -274,7 +262,7 @@ mod linux {
         // `pod_holder_bin_real` のシナリオ G で照合する。
     }
 
-    /// pod の `/dev/shm`（#4821）が 64 MiB・mode 1777・`nosuid,nodev,noexec` の tmpfs で、報告の素性と一致すること。
+    /// pod の `/dev/shm` が 64 MiB・mode 1777・`nosuid,nodev,noexec` の tmpfs で、報告の素性と一致すること。
     fn assert_pod_shm(dev: u64, ino: u64) {
         let md = std::fs::metadata("/dev/shm").expect("stat /dev/shm");
         assert_eq!(
@@ -307,7 +295,7 @@ mod linux {
         assert!(!sb.iter().any(|o| o.starts_with("mode=")), "{line}");
     }
 
-    /// `/` のマウントが shared でない（確立で再帰 private にした。#4808）。
+    /// `/` のマウントが shared でない（確立で再帰 private にした）。
     fn assert_root_not_shared() {
         let info = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
         let root = info
@@ -363,9 +351,8 @@ mod linux {
         let names = ["user", "ipc", "net", "mnt", "uts"];
         let before = names.map(ns_identity);
         // single は自プロセスの /proc/self/{setgroups,uid_map,gid_map} へ書く。non-dumpable のプロセスの /proc/self は
-        // root（init user namespace の kuid 0）所有になり、unshare 後の namespace では写像が無く書き込みが拒否される
-        // ため、single では事前に non-dumpable にしない（実機の CI で PermissionDenied になった。#2875）。範囲写像は
-        // 別 holder が書くので、non-dumpable の維持の照合は subordinate だけで行う。
+        // root 所有になり unshare 後の namespace では書き込みが拒否されるため、single では事前に non-dumpable にしない。
+        // 範囲写像は別 holder が書くので、non-dumpable の維持の照合は subordinate だけで行う。
         let preset_non_dumpable = case == "subordinate";
         if preset_non_dumpable {
             set_non_dumpable_for_test().expect("set non-dumpable");
@@ -415,7 +402,7 @@ mod linux {
         assert_eq!(current_hostname(), HOSTNAME);
         assert_root_not_shared();
 
-        // pod-init の空の root（#4808）。属性は 3 つとも付き、中身は 0 件。
+        // pod-init の空の root。属性は 3 つとも付き、中身は 0 件。
         let root = create_pod_root().expect("create the pod root");
         let attrs = root.attrs().expect("pod root attrs");
         assert_eq!(
@@ -423,10 +410,10 @@ mod linux {
             (true, true, true)
         );
         assert_eq!(root_entry_count(&root).expect("entries"), 0);
-        // pod の `/dev/shm`（#4821）。確立した mount ns の `/dev/shm` に載せる。
+        // pod の `/dev/shm`。確立した mount ns の `/dev/shm` に載せる。
         let shm = mount_pod_shm().expect("mount the pod /dev/shm");
         assert_pod_shm(shm.dev(), shm.ino());
-        // pod の PID 1（pod-init。#4815）。確立と同じ単一スレッドの子から作る。pod-init は non-dumpable を自分で確かめる
+        // pod の PID 1（pod-init）。確立と同じ単一スレッドの子から作る。pod-init は non-dumpable を自分で確かめる
         // ため、作る前に non-dumpable にする（single は確立の前にはできない。上のコメント）。
         if !preset_non_dumpable {
             set_non_dumpable_for_test().expect("set non-dumpable");

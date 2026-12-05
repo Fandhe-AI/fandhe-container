@@ -1,43 +1,27 @@
-//! rootless 起動フローへの統合（`exec::plan_rootless_subordinate` /
-//! `isolate_rootless_subordinate` → `spawn_container`）の結合試験（CORE-6・SEC-5・TASK-40.2・#188）。
+//! rootless 起動フローへの統合（`exec::plan_rootless_subordinate` / `isolate_rootless_subordinate` → `spawn_container`）
+//! の結合試験（CORE-6・SEC-5・TASK-40.2）。
 //!
-//! libtest はマルチスレッドで、マルチスレッドからの `CLONE_NEWUSER`・fork は拒否されるため
-//! `harness = false` の単一スレッド `main` で動かす（`rootless_id_map` と同じ理由）。非 Linux では
-//! `exec` モジュール自体がビルド対象外（OS 非該当であり skip ではない）。
-//!
-//! # 受入基準の解釈（REPAIR-3）
-//! 本試験の経路は `with_landlock` を載せず、制限適用の証跡 `LaunchReady` が作られない（fail-closed。#1714）ため、
-//! `exec_entrypoint` は rootless でも `PermissionDenied` で exec を拒否する。そのため「非 root で分離から exec 段まで
-//! 到達できること」を、子が `Exited(126)` で終わり stderr に `PERMISSION_DENIED` が出る（setup 失敗の
-//! 125 ではない）ことで照合する。user namespace の作成・写像の書き込み・`MS_PRIVATE`・自己 bind・
-//! `/proc` マウント・`pivot_root` がホスト root なしで成功したことの証になる。
-//!
-//! # 流れ
-//! - ディスパッチャ: 一時 rootfs を作り、自身を `--scenario <name> <rootfs>` で再起動して
-//!   タイムアウト付きで終了コード 0 を待つ（REPAIR-5）。root で実行された場合は、plan が
-//!   `HostRootIdentityMapping` で拒否されること（SEC-5）だけを照合する
-//! - シナリオ `direct`: `single_id_mapping(euid)` と `IdMapWriter::Direct`。自プロセスの `uid_map` の
-//!   読み戻しが `0 <euid> 1` であることと、Exec 段への到達を照合する
-//! - シナリオ `helper`（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ）: `/etc/subuid`・`/etc/subgid` の
-//!   範囲写像を `newuidmap` / `newgidmap` 経由で書く。extent が 2 件以上で plan と一致することと、
-//!   Exec 段への到達を照合する
-//!
-//! # 実機前提テストとしての分離
-//! 非特権 user namespace を許可するホストが必要（AppArmor の
-//! `kernel.apparmor_restrict_unprivileged_userns=1` 等では `PermissionDenied`）。`-- --ignored` 指定時のみ
-//! 実行し、未指定時は「ignored」を出力して成功終了する（ci.md「実機前提テスト」）。CI の
-//! `platform-ci`（ubuntu）では #2596 で helper ケースを有効にして実行し、成功行を照合する（root 分岐は CI で回さず #1621）。実行された場合は拒否を含む
-//! あらゆる失敗を失敗として扱い、検証せずに成功する分岐は持たない。helper ケースは env の opt-in 時のみ
-//! 実行し、opt-in 時に前提（uidmap・subuid/subgid 行）が無ければ失敗とする。
-//!
-//! # 寿命の上限と残った子の照合（#2436・CORE-1・REPAIR-5）
-//! 本試験には exec される実エントリポイントが無い（`/entry` は `#!/bin/true` で、`LaunchReady` が無いため実行されない）。
-//! そのため `rootless` 系と違い、env で渡す寿命の上限（`real_entry::arm_entry_lifetime`）は持たない。また scenario
-//! プロセスは `isolate_rootless_subordinate`・`spawn_container` の前提として単一スレッドでなければならず、見張り
-//! スレッドも置けない。代わりに、固まりうる待ちはすべて期限つきで、期限を過ぎたら kill する（helper の
-//! `DEFAULT_HELPER_TIMEOUT`・`ContainerChild::wait_timeout`・ディスパッチャの `wait_deadline`）。さらにディスパッチャは
-//! child subreaper になり、各 scenario の後に `leftover_children::assert_no_leftover_children` で、再親付けされた
-//! holder・mapper・コンテナ PID 1 を含む子が残っていないことを fail-closed で照合する（残りは kill・回収して失敗にする）。
+//! libtest はマルチスレッドで、マルチスレッドからの `CLONE_NEWUSER`・fork は拒否されるため `harness = false`
+//! の単一スレッド `main` で動かす（`rootless_id_map` と同じ理由）。非 Linux では `exec`
+//! モジュール自体がビルド対象外（OS 非該当であり skip ではない）。
+//! - 受入基準の解釈（REPAIR-3）: 本試験の経路は `with_landlock` を載せず制限適用の証跡 `LaunchReady`
+//!   が作られない（fail-closed）ため、`exec_entrypoint` は rootless でも `PermissionDenied` で exec を拒否する。そのため「非
+//!   root で分離から exec 段まで到達できること」を、子が `Exited(126)` で終わり stderr に `PERMISSION_DENIED` が出る（setup
+//!   失敗の 125 ではない）ことで照合する。user namespace の作成・写像の書き込み・`MS_PRIVATE`・自己 bind・`/proc`
+//!   マウント・`pivot_root` がホスト root なしで成功した証になる
+//! - ディスパッチャ: 一時 rootfs を作り、自身を `--scenario <name> <rootfs>` で再起動して期限付きで終了コード 0
+//!   を待つ（REPAIR-5）。root で実行された場合は、plan が `HostRootIdentityMapping` で拒否されること（SEC-5）
+//!   だけを照合する。寿命の上限と残った子の照合（CORE-1・REPAIR-5）は `dispatcher` の doc
+//! - シナリオ `direct`: `single_id_mapping(euid)` と `IdMapWriter::Direct`。自プロセスの `uid_map` の読み戻しが `0 <euid> 1`
+//!   であることと、Exec 段への到達を照合する
+//! - シナリオ `helper`（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ）: `/etc/subuid`・`/etc/subgid` の範囲写像を `newuidmap`・
+//!   `newgidmap` 経由で書く。extent が 2 件以上で plan と一致することと、Exec 段への到達を照合する。前提（uidmap・
+//!   subuid/subgid 行）が無ければ失敗とする
+//! - 前提: 非特権 user namespace を許可するホスト（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` 等では
+//!   `PermissionDenied`）。`-- --ignored` 指定時のみ実行し、未指定時は「ignored」
+//!   を出力して成功終了する（ci.md「実機前提テスト」）。`platform-ci`（ubuntu）では helper
+//!   ケースを有効にして成功行を照合する（root 分岐は CI で回さず #1621）。
+//!   拒否を含むあらゆる失敗を失敗として扱い、検証せずに成功する分岐は持たない
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -48,7 +32,7 @@ fn main() {
 #[path = "support/leftover_children.rs"]
 mod leftover_children;
 
-// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・REPAIR-12）。
+// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。
 #[cfg(target_os = "linux")]
 #[path = "support/precondition.rs"]
 mod precondition;
@@ -212,6 +196,15 @@ mod linux {
         }
     }
 
+    /// ディスパッチャ（`--scenario` を再起動して期限つきで待つ）。寿命の上限と残った子の
+    /// 照合（CORE-1・REPAIR-5）: 実エントリポイントが無い（`/entry` は `#!/bin/true` で `LaunchReady` が
+    /// 無いため実行されない）ので、`rootless` 系と違い env で渡す寿命の上限（`real_entry::arm_entry_lifetime`）
+    /// は持たない。scenario プロセスは `isolate_rootless_subordinate`・`spawn_container` の前提として単一スレッドで、
+    /// 見張りスレッドも置けない。代わりに固まりうる待ちはすべて期限つきで、期限を過ぎたら kill
+    /// する（helper の `DEFAULT_HELPER_TIMEOUT`・`ContainerChild::wait_timeout`・`wait_deadline`）。さらにディスパッチャは child
+    /// subreaper になり、各 scenario の後に `leftover_children::assert_no_leftover_children` で、再親付けされた
+    /// holder・mapper・コンテナ PID 1 を含む子が残っていないことを fail-closed で照合する（残りは
+    /// kill・回収して失敗にする）。
     fn dispatcher() {
         let (euid, egid) = own_ids();
         if euid == 0 || egid == 0 {
@@ -229,7 +222,7 @@ mod linux {
         let mut names = vec!["direct"];
         if helper_requested() {
             // helper ケースの前提（`USER`・`uidmap`・subuid / subgid の自ユーザー行）の欠如は、子の scenario へ進む前に
-            // 回帰と見分けられる 1 行目で失敗させる（#2888）。
+            // 回帰と見分けられる 1 行目で失敗させる。
             crate::precondition::require_subordinate_ids(own_ids().0);
             names.push("helper");
         } else {
@@ -238,7 +231,7 @@ mod linux {
             );
         }
         // scenario が holder・mapper・コンテナ PID 1 を残して終わった（kill された）場合に、init ではなく
-        // このプロセスへ再親付けさせ、後続の子の照合で見えるようにする（#2436）。
+        // このプロセスへ再親付けさせ、後続の子の照合で見えるようにする。
         let _subreaper = ChildSubreaper::enable().expect("enable child subreaper");
         let exe = std::env::current_exe().expect("current_exe");
         for name in names {
@@ -259,7 +252,7 @@ mod linux {
                 panic!("scenario {name} did not exit within the limit");
             };
             // 終了コードの照合や stderr の収集より前に、残存した子（holder・mapper・PID 1）を必ず回収する。
-            // 残った子が stderr を継承していると EOF が来ないため、回収が先（#2436・REPAIR-5）。
+            // 残った子が stderr を継承していると EOF が来ないため、回収が先（REPAIR-5）。
             let leftover = leftover_children::reap_leftover_children(timeout());
             let mut pipe = child.stderr.take().expect("piped stderr");
             let (tx, rx) = std::sync::mpsc::channel();
@@ -299,7 +292,7 @@ mod linux {
         crate::precondition::require_subordinate_ids(euid);
         let name = std::env::var("USER").ok();
         let uowner = SubIdOwner::new(euid, name.clone()).expect("uid owner");
-        // shadow は subgid の数値の行も gid ではなく uid で照合する（#2390）。
+        // shadow は subgid の数値の行も gid ではなく uid で照合する。
         let gowner = SubIdOwner::new(euid, name).expect("gid owner");
         let uranges =
             load_subordinate_ids(Path::new("/etc/subuid"), &uowner).expect("load /etc/subuid");

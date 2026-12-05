@@ -1,36 +1,26 @@
-//! namespace 分離（`fandhe_container_core::exec::isolate`）の結合試験（CORE-1・SEC-5・
-//! TASK-27.2・#134）。
+//! namespace 分離（`fandhe_container_core::exec::isolate`）の結合試験（CORE-1・SEC-5・TASK-27.2）。
 //!
-//! libtest はテストをスレッドで実行し、マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` に
-//! なるため、`harness = false` の単一スレッド `main` で動かす（`Cargo.toml` の `[[test]]`）。
-//! 非 Linux では `exec` モジュール自体がビルド対象外（OS 非該当であり skip ではない）。
-//!
-//! # 流れ
-//! - 親: 分離（hostname `fandhe-probe`）→ hostname を照合 → 自身を `--child` で起動
-//!   （新しい PID namespace の PID 1 になる）→ タイムアウト付きで終了コード 0 を待つ（REPAIR-5）
-//! - 子: PID が 1 → `/proc` をマウント → `/proc` の数値ディレクトリが `1` のみ
-//!   （ホストのプロセスが不可視）→ hostname を照合
-//!
-//! # 範囲写像経路で呼び出しプロセスが dumpable にならないこと（CORE-6・SEC-5・SEC-1・#2374）
-//! 非 root のとき、本体の分離より前に自身を `--subordinate-non-dumpable` で再起動する。子は
-//! `PR_SET_DUMPABLE=0` にして `exec::isolate_rootless_subordinate`（`IdMapWriter::Direct`）を呼び、
-//! user namespace 内の uid 0・`uid_map` / `gid_map` の読み戻し・namespace の変化・子プロセス 0 件・
-//! 呼び出し後も non-dumpable であることを照合する。親（子の祖先）は、子の実行中に `/proc/<子>` の所有者 uid を
-//! 繰り返し標本し、全件が 0（non-dumpable のプロセスは root 所有に見える）であることを照合する。
-//! 窓があれば所有者が子の uid に変わり、標本で検出できる。
-//!
-//! # 実機前提テストとしての分離
-//! 実行には root もしくは非特権 user namespace を許可するホストが必要（AppArmor の
-//! `kernel.apparmor_restrict_unprivileged_userns=1` 等の環境では `PermissionDenied` になる）。
-//! 既定のテスト集合（`--all-features` を含む）からは `#[ignore]` 相当（`-- --ignored` 指定時のみ実行）で
-//! 分離している（ci.md「実機前提テスト」）。CI では `platform-ci`（ubuntu-latest）が AppArmor の
-//! 制限を緩めた上で `--ignored` 付きで実行する（#1159）。実行された場合は分離の拒否を含め
-//! あらゆる失敗を失敗として扱い、検証せずに成功終了する分岐は持たない。
+//! libtest はテストをスレッドで実行し、マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` になるため、`harness = false`
+//! の単一スレッド `main` で動かす（`Cargo.toml` の `[[test]]`）。非 Linux では `exec` モジュール自体がビルド対象外（OS
+//! 非該当であり skip ではない）。
+//! - 流れ: 親が分離（hostname `fandhe-probe`）→ hostname を照合 → 自身を `--child` で起動（新しい PID namespace の PID 1）→
+//!   タイムアウト付きで終了コード 0 を待つ（REPAIR-5）。子は PID が 1 → `/proc` をマウント → `/proc`
+//!   の数値ディレクトリが `1` のみ（ホストのプロセスが不可視）→ hostname を照合
+//! - 範囲写像経路で呼び出しプロセスが dumpable にならないこと（CORE-6・SEC-5・SEC-1）: 非 root のとき、
+//!   本体の分離より前に自身を `--subordinate-non-dumpable` で再起動する。子は `PR_SET_DUMPABLE=0` にして
+//!   `exec::isolate_rootless_subordinate`（`IdMapWriter::Direct`）を呼び、user namespace 内の uid 0・`uid_map` / `gid_map` の読み戻し・
+//!   namespace の変化・子プロセス 0 件・呼び出し後も non-dumpable であることを照合する。親（子の祖先）は、
+//!   子の実行中に `/proc/<子>` の所有者 uid を繰り返し標本し、全件が 0（non-dumpable のプロセスは root 所有に見える）
+//!   であることを照合する。窓があれば所有者が子の uid に変わり、標本で検出できる
+//! - 前提: root もしくは非特権 user namespace を許可するホスト（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` 等では
+//!   `PermissionDenied`）。`-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。CI では `platform-ci`（ubuntu-latest）
+//!   が AppArmor の制限を緩めた上で `--ignored` 付きで実行する。分離の拒否を含むあらゆる失敗を失敗として扱い、
+//!   検証せずに成功終了する分岐は持たない
 
 #[path = "support/reap.rs"]
 mod reap;
 
-// 予測できる名前の作成を避けるための排他作成の一時領域（#3478・#3434・REPAIR-12）。
+// 予測できる名前の作成を避けるための排他作成の一時領域（REPAIR-12）。
 #[cfg(target_os = "linux")]
 #[path = "support/scratch_root.rs"]
 mod scratch_root;
@@ -233,7 +223,7 @@ mod linux {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
         // 共有 /tmp の予測できる名前へ create せず、排他作成の ScratchDir の子へ create_new する。
-        // 先置きの symlink は辿らず EEXIST で失敗し、panic の unwind でも drop で消える（#3478・REPAIR-12）。
+        // 先置きの symlink は辿らず EEXIST で失敗し、panic の unwind でも drop で消える（REPAIR-12）。
         let scratch =
             crate::scratch_root::ScratchDir::new("fandhe-subordinate-non-dumpable", timeout());
         let log = scratch.path().join("child.log");

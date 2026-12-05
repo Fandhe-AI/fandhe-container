@@ -1,57 +1,30 @@
 //! 覆うパスの固定集合（`/proc` 配下の 10 件）の結合試験
-//! （SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補・#1851）。
+//! （SEC-2・CORE-1・CORE-5・SEC-5・TASK-29・REPAIR-3・REPAIR-5・REPAIR-12）。
 //!
-//! `harness = false` の単一スレッド `main` で動かす理由は `default_devices.rs` と同じ（`Cargo.toml` の `[[test]]`）。
-//! 非 Linux では `exec` モジュール自体がビルド対象外。
-//!
-//! # 流れ
-//! - 親: 利用者所有のフィクスチャを持つ rootfs を作る。`proc/` には対象 10 件に対応する中身つきのファイル（`secret`）と
-//!   ディレクトリ（中にファイルを持つ）、読み取り専用化側の `proc/sys` を置く。ただし `spawn_container_probe_with_devices`
-//!   は `prepare_rootfs` で `rootfs/proc` に実 procfs をマウントするため、子から見える対象は実カーネルの `/proc` で
-//!   あり、フィクスチャは隠れる（ホスト側で不変かの確認にだけ使う）。対象の有無はカーネル依存（例: `timer_stats` が無い
-//!   カーネルでは実装は正常に不在として飛ばす）なので、子が各対象の有無を観測し、存在する対象にだけ期待値を要求する。分離（root は rootful、非 root は rootless）→ `spawn_container_probe_with_devices`
-//!   （`setup` 付き。`create_default_devices` → `readonly_paths` → `masked_paths` を本番と同じ順序で適用）→
-//!   子をタイムアウト付きで待つ（REPAIR-5）。
-//! - 子（pivot 後。新しい PID namespace の PID 1）: コンテナ内から確かめられる観測値（読んだ長さ・`readdir` の件数・
-//!   作成 `open` の errno・対象の有無）を pipe へ `key=value` の行で書き、`ready` を書いたら親が許すまで待つ。
-//!   子の `/proc` は覆いの後の状態で、子は mountinfo を読まない。
-//! - 親は `ready` を受けたら `/proc/<子の PID>/mountinfo`（子の mount namespace・root から見た経路）を読んで
-//!   マウントの種別・per-mount options を照合し、続けて子を解放して終了を待つ。ホスト側 rootfs に副作用が無い
-//!   （フィクスチャの内容不変）ことも確かめる。
-//!
-//! # 期待値
-//! 実 procfs 上で存在する対象にだけ次を要求し、不在の対象は mountinfo にマウントポイントが無いことだけを確かめる
-//! （最低 1 件は存在して覆われていること）。
-//! - ファイルの対象: 読むと 0 バイト。mountinfo にマウントポイントが現れ、`nodev` は付かない（付くと開けない）
-//! - ディレクトリの対象: 空（`readdir` が 0 件）。mountinfo に `tmpfs` と `ro`・`nosuid`・`nodev`・`noexec` があり、
-//!   中への作成 `open(O_CREAT|O_WRONLY)` は `EROFS`（30）で拒否される
-//! - 読み取り専用化側（`proc/sys`）は引き続き `ro` のマウントポイント（順序の回帰検査）
-//! - rootless は rootful と同じ期待を要求する（弱めない）。差が出た場合は実機結果を踏まえて理由を記録する
-//!
-//! - 最上位（見えている）マウントの照合（#2005・SEC-2）: 覆いは、見えている `/proc`（fstype `proc`）の上に載っていること
-//!   （最上位のマウントの親が `/proc` の最上位のマウント）。保護の後に `/proc` へ新しい procfs が載ると覆いが隠れるため、
-//!   その積み方の食い違いを検出する。`/proc/sys` は最上位のマウントが `ro` の `proc`
-//!
-//! # 判定ロジックの自己照合（REPAIR-12）
-//! mountinfo の積み方の判定（`stacking_violations`）は特権なしの純関数で、合成 fixture による自己照合を `--ignored`
-//! 指定の有無にかかわらず毎回実行する（CI の `cargo test --workspace` で走る）。
-//!
-//! # 実機前提テストとしての分離
-//! Linux 5.12 以降（`open_tree`・`move_mount`・`mount_setattr`）で、root もしくは非特権 user namespace を許可する
-//! ホストが必要。GitHub ホステッド runner では保証できないため `-- --ignored` 指定時のみ実行する
-//! （ci.md「実機前提テスト」）。rootful 経路（root）の実行は root 権限コマンドのため明示指示のもとで行い、結果を
-//! #1621 へ記録する。
-//!
-//! # fork 子で観測する理由（#2630・CORE-5・REPAIR-3）
-//! `spawn_container_probe` 系を使い続け、exec 後のエントリポイント内の観測へは移さない。
-//! - 識別性: 観測するのは mountinfo の最上位のマウント・fstype・`ro` などのフラグ・覆ったファイルの内容・書き込み用
-//!   `open` の errno で、いずれもマウントの状態で決まる。マウントの状態は execve をまたいで変わらないため、fork 子で
-//!   観測しても exec 後の PID 1 と同じ結果になる。exec 経路は Landlock が必須で `EACCES` の発生源が増えるため、
-//!   Landlock を載せない fork 子のほうが拒否の理由を識別しやすい
-//! - 移せない事情: exec 経路の試験用入口（`spawn_container_with_stages_and_devices`）は `devices` しか渡せず、
-//!   `config_paths` / `sysfs` を受け取らない。本試験は `platform-ci` の `--ignored` 対象でもなく、移行後の観測を CI で
-//!   確かめる手段が無い
-//! - 移す条件（後続）: `config_paths` / `sysfs` を受け取る exec 経路の入口と `platform-ci` への登録を同じ変更で入れる
+//! - 前提: Linux 5.12 以降（`open_tree`・`move_mount`・`mount_setattr`）で、root もしくは非特権 user namespace を
+//!   許可するホスト。GitHub ホステッド runner で保証できないため `-- --ignored` 指定時の
+//!   み実行する（ci.md「実機前提テスト」）。rootful 経路（root）の実行は root 権限コマンドの
+//!   ため明示指示のもとで行い、結果を #1621 へ記録する。`harness = false` の理由は `default_devices.rs` と
+//!   同じ（`Cargo.toml` の `[[test]]`）。非 Linux では `exec` モジュール自体がビルド対象外
+//! - 流れ: 親が `proc/` にフィクスチャを置いた rootfs を作り、分離（root は rootful、非 root は rootless）
+//!   の後 `spawn_container_probe_with_devices` で子を起こす（`create_default_devices` → `readonly_paths` → `masked_paths` を本番と
+//!   同じ順序で適用）。子から見える対象は `prepare_rootfs` がマウントする実 `/proc` で、
+//!   フィクスチャはホスト側の不変確認にだけ使う。子はタイムアウト付きで待つ（REPAIR-5）
+//! - 子（pivot 後の PID 1）: 読んだ長さ・`readdir` の件数・作成 `open` の errno・対象の有無を pipe へ `key=value` で書き、
+//!   `ready` の後は親が許すまで待つ。子の `/proc` は覆いの後の状態で、子は mountinfo を読まない。
+//!   親は `/proc/<子の PID>/mountinfo` で種別・per-mount options を照合する
+//! - 期待値: 対象の有無はカーネル依存。存在する対象にだけ要求し、不在はマウントポイントが無いことだけ
+//!   確かめる（最低 1 件は覆われていること）。rootless も rootful と同じ期待で、弱めない
+//!   - ファイル: 読むと 0 バイト。mountinfo にマウントポイントが現れ、`nodev` は付かない
+//!   - ディレクトリ: `readdir` が 0 件。`tmpfs` と `ro`・`nosuid`・`nodev`・`noexec`。`open(O_CREAT|O_WRONLY)` は `EROFS`（30）
+//!   - `proc/sys`: 引き続き `ro` のマウントポイント（順序の回帰検査）
+//!   - 覆いは見えている `/proc`（fstype `proc`）の上に載る（SEC-2）。保護の後に新しい procfs が載ると覆いが隠れるため
+//! - 積み方の判定 `stacking_violations` は特権なしの純関数で、合成 fixture の自己照合を毎回実行する（REPAIR-12）
+//! - fork 子で観測する理由（CORE-5・REPAIR-3）: 観測はマウント状態で決まり execve をまたいで変わらない。
+//!   exec 経路は Landlock が必須で `EACCES` の発生源が増えるため、載せない fork 子のほうが拒否の理由を
+//!   識別しやすい。exec 経路の試験用入口（`spawn_container_with_stages_and_devices`）は `config_paths` / `sysfs` を渡せず、
+//!   本試験は `platform-ci` の `--ignored` 対象でもなく、移行後の観測を CI で確かめる手段が無い。移す条件は、
+//!   それらを受け取る入口と `platform-ci` への登録を同じ変更で入れること
 
 #[cfg(target_os = "linux")]
 #[path = "support/temp_rootfs.rs"]

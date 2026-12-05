@@ -1,25 +1,23 @@
-//! user namespace UID/GID 写像（`fandhe_container_core::rootless`）の結合試験
-//! （CORE-6・SEC-5・TASK-40.1・#187）。
+//! user namespace UID/GID 写像（`fandhe_container_core::rootless`）の結合試験（CORE-6・SEC-5・TASK-40.1）。
 //!
-//! libtest はマルチスレッドで、マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` になるため
-//! `harness = false` の単一スレッド `main` で動かす（`unshare_isolation` と同じ理由）。
-//! 非 Linux では `rootless` モジュール自体がビルド対象外（OS 非該当であり skip ではない）。
+//! libtest はマルチスレッドで、マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` になるため `harness = false`
+//! の単一スレッド `main` で動かす（`unshare_isolation` と同じ理由）。非 Linux では `rootless`
+//! モジュール自体がビルド対象外（OS 非該当であり skip ではない）。
 //!
 //! # 流れ
-//! - 親: 自身を `--child` で起動 → 子の `ready` 行をタイムアウト付きで待つ → 子 pid に写像を設定
-//!   （`Direct`。`FANDHE_CONTAINER_TEST_ID_HELPER=1` のときは `newuidmap` / `newgidmap` 経由の
-//!   範囲写像も追加で検証）→ `uid_map` を具体値で照合 → 親から見た子の実 UID が非特権（≠0）を照合 →
-//!   子へ継続を通知し、終了コード 0 をタイムアウト付きで待つ（REPAIR-5）
+//! - 親: 自身を `--child` で起動 → 子の `ready` 行をタイムアウト付きで待つ → 子 pid に写像を設定（`Direct`。
+//!   `FANDHE_CONTAINER_TEST_ID_HELPER=1` のときは `newuidmap` / `newgidmap` 経由の範囲写像も追加で検証）→ `uid_map`
+//!   を具体値で照合 → 親から見た子の実 UID が非特権（≠0）を照合 → 子へ継続を通知し、終了コード 0
+//!   をタイムアウト付きで待つ（REPAIR-5）
 //! - 子: `unshare_user_namespace` → `ready` を出力 → 継続を待つ → 自分の UID が 0 であることを照合
 //!
 //! # 実機前提テストとしての分離
-//! 非特権 user namespace を許可するホストが必要（AppArmor の
-//! `kernel.apparmor_restrict_unprivileged_userns=1` 等では `PermissionDenied`）。
-//! `-- --ignored` 指定時のみ実行し、未指定時は「ignored」を出力して成功終了する（ci.md
-//! 「実機前提テスト」）。CI の `platform-ci` への組み込みは別 PR（ci.yml は infra-builder 担当）。
-//! 実行された場合は拒否を含むあらゆる失敗を失敗として扱い、検証せずに成功する分岐は持たない。
-//! Helper ケースは env の opt-in 時のみ実行し、opt-in 時に前提（uidmap・subuid/subgid 行）が
-//! 無ければ失敗とする。root で実行された場合は euid 0 の自 ID 写像が SEC-5 で拒否されることを照合する。
+//! 非特権 user namespace を許可するホストが必要（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` 等では
+//! `PermissionDenied`）。`-- --ignored` 指定時のみ実行し、未指定時は「ignored」
+//! を出力して成功終了する（ci.md「実機前提テスト」）。CI の `platform-ci` への組み込みは別 PR（ci.yml は infra-builder
+//! 担当）。拒否を含むあらゆる失敗を失敗として扱い、検証せずに成功する分岐は持たない。Helper ケースは env の
+//! opt-in 時のみ実行し、opt-in 時に前提（uidmap・subuid/subgid 行）が無ければ失敗とする。root で実行された場合は euid 0
+//! の自 ID 写像が SEC-5 で拒否されることを照合する。
 
 #[path = "support/reap.rs"]
 mod reap;

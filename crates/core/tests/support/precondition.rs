@@ -1,40 +1,27 @@
-//! 実機前提試験の「試験環境の前提欠如」を、回帰と 1 行目で見分けられる形にする共有部品の正本
-//! （#3028・#2888・#2957・CORE-5・SEC-4・REPAIR-1・REPAIR-12）。
+//! 実機前提試験の前提欠如を回帰と 1 行目で見分けられる形にする共有部品の正本（CORE-5・SEC-4・REPAIR-1・REPAIR-12）。
 //!
-//! # 役割と呼び出し元
-//! core・supervisor・cli・oci の実機前提試験が、委譲 cgroup・範囲写像の前提（`uidmap`・`/etc/subuid`・
-//! `/etc/subgid`）・Landlock の前提が欠けたとき、`expect` の文言ではなく
-//! `<試験名>: PRECONDITION FAILED (test environment, not a <X> regression): ...` の 1 行目で失敗させる。
-//! - core: `production_launcher` と rootless 系・cgroup 系（`cgroup_*`・`cgroups*` 等 23 本。#2956）。
-//!   `cgroups_release_agent` の既定試験 `sec6_task35_*` が行う `DelegatedCgroup::detect()` の拒否そのものの検証
-//!   （CORE-4・SEC-6）は、検証が逆になるため通さない
-//! - supervisor: `exec_setns_join`・`exec_identify_cgroup`（panic 版を直接取り込む）
-//! - cli: `start_stop_delete_real` ほか 3 本（`crates/cli/tests/support/precondition.rs` の薄いアダプタ経由で
-//!   `Result` 版を使う）
-//! - oci: `pull_e2e` の実機モード（委譲 cgroup・opt-in 時の範囲写像。OCI-1）
+//! core・supervisor・cli・oci の実機前提試験が、委譲 cgroup・範囲写像の前提（`uidmap`・`/etc/subuid`・`/etc/subgid`）・Landlock
+//! の前提が欠けたとき、`expect` の文言ではなく `<試験名>: PRECONDITION FAILED (test environment, not a <X> regression): ...` の
+//! 1 行目で失敗させる。呼び出し元:
+//! - core: `production_launcher` と rootless 系・cgroup 系。`cgroups_release_agent` の既定試験 `sec6_task35_*` が行う
+//!   `DelegatedCgroup::detect()` の拒否そのものの検証（CORE-4・SEC-6）は、検証が逆になるため通さない
+//! - supervisor: `exec_setns_join`・`exec_identify_cgroup`
+//! - cli: `start_stop_delete_real` ほか（`crates/cli/tests/support/precondition.rs` の薄いアダプタ経由で `Result` 版を使う）
+//! - oci: `pull_e2e` の実機モード（OCI-1）
 //!
-//! # 契約
-//! - 2 層を持つ。`try_*` は `Result<_, Failure>` を返し、`Failure::Precondition` は前提欠如、`Failure::Other` は
-//!   回帰の可能性ありの失敗（従来の汎用メッセージ）。`failed`・`delegated_cgroup` 等の panic 版は `try_*` の薄い包み
-//! - 失敗の範囲は変えない（前提欠如は従来どおり非 0 終了。成功・skip へ分岐する経路は作らない）
-//! - 分類は fail-closed。環境起因と断定できる組だけを前提欠如とし、それ以外は回帰の可能性ありとして
-//!   `Failure::Other` のまま失敗させる（`classify_*` が `false` を返す）
-//! - メッセージにホストのパス・ユーザー名・ID の値・errno を含めない（固定の英語文と種別だけ）
-//! - メッセージは標準出力・標準エラーへ出さない（`PRECONDITION FAILED` を禁止行とする CI の step があるため。
-//!   `self_check` は文字列の照合だけを行う）
-//!
-//! # 置き場所の判断
-//! `#[path]` 共有を選び、補助 crate にしない。`test_name()` が `env!("CARGO_CRATE_NAME")` で試験名を得るため、
-//! `#[path]` なら取り込む試験バイナリごとに正しい名前が 1 行目に入る（補助 crate では全メッセージが補助 crate の
-//! 名前になり `<試験名>: PRECONDITION FAILED` の契約が壊れる）。依存の追加も要らない（`minimal_rootfs.rs` と同じ判断）。
-//!
-//! # 取り込み方
-//! core: `real_entry.rs` が `pub mod precondition` として取り込む。`real_entry.rs` を使わない試験は
-//! `#[path = "support/precondition.rs"] mod precondition;`。他 crate は
-//! `#[path = "../../core/tests/support/precondition.rs"]` で直接取り込む（cli はアダプタ経由）。
-//! libtest の試験は ignore しない `repair12_precondition_self_check` で、`harness = false` の試験は
-//! `main` の先頭で `self_check()` を呼び、既定の `cargo test` で自己照合を走らせる。
-//! 取り込み元ごとに使わない項目があるため、該当項目には `#[allow(dead_code)]` を付ける。
+//! 契約と置き場所:
+//! - 2 層: `try_*` は `Result<_, Failure>` を返し、`Failure::Precondition` は前提欠如、`Failure::Other` は回帰の可能性ありの失敗。
+//!   `failed`・`delegated_cgroup` 等の panic 版は `try_*` の薄い包み
+//! - 失敗の範囲は変えない（前提欠如は非 0 終了。成功・skip へ分岐する経路は作らない）。分類は fail-closed:
+//!   環境起因と断定できる組だけを前提欠如とし、それ以外は `Failure::Other` のまま失敗させる
+//! - メッセージにホストのパス・ユーザー名・ID の値・errno を含めず（固定の英語文と種別だけ）、標準出力・
+//!   標準エラーへ出さない（`PRECONDITION FAILED` を禁止行とする CI の step があるため。`self_check`
+//!   は文字列の照合だけを行う）
+//! - `#[path]` 共有で補助 crate にしない: `test_name()` が `env!("CARGO_CRATE_NAME")` で試験名を得るため、
+//!   取り込む試験バイナリごとに正しい名前が 1 行目に入る。取り込みは core の `real_entry.rs` が `pub mod precondition`、
+//!   他は `#[path = "support/precondition.rs"]`（他 crate は `../../core/tests/support/precondition.rs`）。libtest の試験は
+//!   `repair12_precondition_self_check`、`harness = false` の試験は `main` の先頭の `self_check()` で自己照合する。
+//!   使わない項目には `#[allow(dead_code)]` を付ける
 
 use fandhe_container_core::cgroups::CgroupStep;
 use fandhe_container_core::landlock::LandlockUnavailable;
@@ -266,7 +253,7 @@ pub fn landlock_support() -> fandhe_container_core::landlock::LandlockSupport {
     try_landlock_support().unwrap_or_else(|f| panic_on(f))
 }
 
-/// 分類とメッセージの自己照合（各試験の `main` から既定集合でも毎回走らせる。出力はしない。#2888・REPAIR-12）。
+/// 分類とメッセージの自己照合（各試験の `main` から既定集合でも毎回走らせる。出力はしない。REPAIR-12）。
 pub fn self_check() {
     let name = test_name();
     let first = |kind: Kind, what: &str| message(kind, what).lines().next().map(str::to_owned);

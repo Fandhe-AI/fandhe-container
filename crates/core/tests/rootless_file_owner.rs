@@ -1,47 +1,33 @@
-//! rootless 起動フローでコンテナ内 root が作るファイルの所有者写像の結合試験
-//! （CORE-6・SEC-5・TASK-40.3・#189・#2246）。コンテナ内 uid 0 で作成したファイルが、ホスト側から見て
-//! 写像先の非特権 UID（≠ 0）の所有になることを `stat` で照合する。
+//! rootless 起動フローでコンテナ内 root が作るファイルの所有者写像の結合試験（CORE-6・SEC-5・TASK-40.3）。
+//! コンテナ内 uid 0 で作成したファイルが、ホスト側から見て写像先の非特権 UID（≠ 0）の所有になることを
+//! `stat` で照合する。
 //!
-//! 起動は本番 `oci_runtime::ProductionLauncher`（`create` → `start`）で行う。`harness = false` の単一スレッド
-//! `main` で動かすのは、`ProductionLauncher` が単一スレッドのプロセスだけを受け付ける（マルチスレッドからの
-//! `CLONE_NEWUSER`・fork は拒否される）ためで、`rootless_launch` と同じ理由である。非 Linux では
-//! `rootless` / `exec` モジュール自体がビルド対象外（OS 非該当であり skip ではない）。
-//!
-//! # 受入基準の解釈（REPAIR-3）
-//! 起動経路は本番 launcher の `StagePipeline`（`with_landlock` 入り。`LaunchReady` がそろうため exec まで到達する）。
-//! コンテナ PID 1 として exec された実エントリポイント（試験バイナリ自身を rootfs の `/entry` へコピーして
-//! `--entry <name>` で再入したもの。`tests/support/real_entry.rs`）がコンテナ内 uid 0 でファイルを作り、
-//! 分離されていない外側のディスパッチャ（ホスト視点）が `stat` で所有者を照合する。
-//! 実エントリポイントの標準入出力は `/dev/null` へ置換されるため、コンテナ視点の観測値は `/entry-report` へ書く。
-//! 範囲写像（`RootlessSubordinateIds`）は本番 launcher の `SubordinateIdSource` 経路を通る（#2009）。
-//!
-//! `rootless_uid_mapping`（ESC-09）との違い: 本試験は作成と `chown` の所有者写像を、ホスト上の bundle 配下の
-//! rootfs で照合する。`rootless_uid_mapping` は PID 1・pivot 済み rootfs であることの証跡（`/` の一覧）・`id_mapping` の記録と RESULT 行を見る
-//! （こちらも本番 launcher 経由。#2391）。
-//!
-//! # 流れ
-//! - ディスパッチャ: 一時 bundle（`config.json`・`rootfs/`〔実エントリポイント入り〕・状態ルート）を排他的に作り、
-//!   `FileStateStore` と本番 launcher で `create` → `start` を行い、起動ハンドルの `wait` が `Exited(0)`（REPAIR-5 の
-//!   期限つき）になることと、`start` の返した記録が Running で `launch_isolation` を持ち `/` の `(dev, ino)` が rootfs と
-//!   一致することを照合する。続けて `/entry-report` の `pid=1`・`uid=0`・`gid=0`・コンテナ視点の所有者と、作成された
-//!   ファイルの所有者をホスト視点で具体値照合する。root で実行された場合は、ホスト root への写像が
-//!   `host_root_identity_mapping` で拒否されること（SEC-5）と、本番経路の `RootlessSubordinateIds` の構築が
-//!   `PermissionDenied` で拒否されることだけを照合する
-//! - 実エントリポイント（`--entry <name>`）: `/root-created` を作る。helper では `/chowned` を作って `chown(1, 1)` する
-//!   （exec 後も OCI 既定の `CAP_CHOWN` が残ることの実証を兼ねる）
+//! - 前提: 非特権 user namespace を許可するホスト（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` 等では
+//!   `PermissionDenied`）と Landlock ABI 6 以上（Linux 6.12 以上。実エントリポイントを exec まで通すため）。
+//!   cgroup の委譲は要らない（config に `linux.resources`・`cgroupsPath` を置かないため launcher は cgroup
+//!   へ参加しない）。`-- --ignored` 指定時のみ実行し、未指定時は「ignored」を
+//!   出力して成功終了する（ci.md「実機前提テスト」）。CI の `platform-ci` への組み込みは別 PR。
+//!   拒否を含むあらゆる失敗を失敗として扱い、検証せず成功する分岐は持たない
+//! - `harness = false` の単一スレッド `main` で本番 `ProductionLauncher`（`create` → `start`）
+//!   を起動する（マルチスレッドからの `CLONE_NEWUSER`・fork が拒否されるため）。非 Linux はビルド対象外
+//! - 経路（REPAIR-3）: `StagePipeline`（`with_landlock` 入り）で exec まで到達する。
+//!   実エントリポイント（試験バイナリ自身を rootfs の `/entry` へコピーして `--entry <name>` で再入。
+//!   `tests/support/real_entry.rs`）がコンテナ内 uid 0 でファイルを作り、外側のディスパッチャ（ホスト視点）が `stat`
+//!   で所有者を照合する。実エントリポイントの標準入出力は `/dev/null` へ置換されるため、コンテナ視点の観測値は
+//!   `/entry-report` へ書く。範囲写像（`RootlessSubordinateIds`）は本番 launcher の `SubordinateIdSource` 経路を通る
+//! - 照合: `wait` が `Exited(0)`（期限つき。REPAIR-5）、`start` の記録が Running で `launch_isolation` の `/` の `(dev, ino)` が rootfs
+//!   と一致、`/entry-report` の `pid=1`・`uid=0`・`gid=0` と所有者が具体値で一致する。root 実行ではホスト root への写像が
+//!   `host_root_identity_mapping` で拒否されること（SEC-5）と `RootlessSubordinateIds` の構築が `PermissionDenied`
+//!   で拒否されることだけを照合する
+//! - 実エントリポイント（`--entry <name>`）は `/root-created` を作る
 //! - ケース `direct`（`RootlessSingleId`）: ns 内 uid 0 が作ったファイルはホスト側で euid・egid 所有
-//! - ケース `helper`（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ。`RootlessSubordinateIds`）: `/etc/subuid`・
-//!   `/etc/subgid` の範囲写像。ns 内 0 → euid、ns 内 1 → subuid 範囲の先頭（いずれも ≠ 0）。期待値は launcher と
-//!   同じく subuid・subgid の両方を euid（と `USER`）の所有者で引く
-//!
-//! # 実機前提テストとしての分離
-//! 非特権 user namespace を許可するホスト（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` 等では
-//! `PermissionDenied`）と、Landlock ABI 6 以上（Linux 6.12 以上。実エントリポイントを exec まで通すため）が必要。
-//! cgroup の委譲は要らない（config に `linux.resources`・`cgroupsPath` を置かないため launcher は cgroup へ参加しない）。
-//! `-- --ignored` 指定時のみ実行し、未指定時は「ignored」を出力して成功終了する（ci.md「実機前提テスト」）。CI の
-//! `platform-ci` への組み込みは別 PR。実行された場合は拒否を含むあらゆる失敗を失敗として扱い、
-//! 検証せずに成功する分岐は持たない。helper ケースは env の opt-in 時のみ実行し、opt-in 時に前提
-//! （uidmap・subuid/subgid 行）が無ければ失敗とする。
+//! - ケース `helper`（`FANDHE_CONTAINER_TEST_ID_HELPER=1` の時だけ。`RootlessSubordinateIds`）: `/etc/subuid`・`/etc/subgid` の範囲写像で
+//!   ns 内 0 → euid、ns 内 1 → subuid 範囲の先頭（いずれも ≠ 0）。`/chowned` を作って `chown(1, 1)` する（exec 後も
+//!   `CAP_CHOWN` が残る実証）。期待値は launcher と同じく subuid・subgid の両方を euid（と `USER`）の所有者で引く。
+//!   前提（uidmap・subuid/subgid 行）が無ければ失敗とする
+//! - `rootless_uid_mapping`（ESC-09）との違い: 本試験は作成と `chown` の所有者写像をホスト上の bundle 配下の rootfs
+//!   で照合する。`rootless_uid_mapping` は PID 1・pivot 済み rootfs であることの証跡（`/` の一覧）・`id_mapping` の記録と
+//!   RESULT 行を見る
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -62,7 +48,7 @@ mod scratch_root;
 
 #[cfg(target_os = "linux")]
 fn main() {
-    // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。出力はしない。#2888）。
+    // 前提欠如の分類の自己照合（既定のテスト集合でも常に走る。出力はしない）。
     real_entry::precondition::self_check();
     if std::env::args().any(|a| a == "--entry") {
         linux::entry();
@@ -123,7 +109,7 @@ mod linux {
         StartTimeouts::new(limit, timeout(), timeout()).expect("start timeouts")
     }
 
-    /// 実エントリポイントの寿命の上限（#2436・CORE-1・REPAIR-5）。ディスパッチャの `wait(scenario_deadline())` と
+    /// 実エントリポイントの寿命の上限（CORE-1・REPAIR-5）。ディスパッチャの `wait(scenario_deadline())` と
     /// 後始末より必ず長く取り、遅いホストでも正常系が `EXIT_ENTRY_LIFETIME_EXPIRED` に化けないようにする。
     /// 処理自体（`read_dir`・`create_new`・`chown`・`sync_all` 等）が固まったときだけ効く。
     fn entry_lifetime() -> Duration {
@@ -165,7 +151,7 @@ mod linux {
     }
 
     pub fn run() {
-        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を panic でも消す（#2887）。
+        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を panic でも消す。
         let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
         dispatcher();
     }
@@ -245,7 +231,7 @@ mod linux {
                     .expect_err("root launch must be rejected");
             let v = err.violation.expect("violation record");
             assert_eq!(v.reason.as_str(), "host_root_identity_mapping");
-            // 本番経路でも、root での範囲写像の launcher の構築が拒否される（SEC-5・#2009）。
+            // 本番経路でも、root での範囲写像の launcher の構築が拒否される（SEC-5）。
             let refused = real_entry::build_rootless_launcher(true)
                 .expect_err("root must be refused for the subordinate-id launcher");
             assert_eq!(refused.code(), ErrorCode::PermissionDenied);
@@ -267,7 +253,7 @@ mod linux {
         }
     }
 
-    /// 寿命の上限の発火（#2436・CORE-1・REPAIR-5）: 処理が固まって終わらない実エントリポイント（`hang` モード）が、
+    /// 寿命の上限の発火（CORE-1・REPAIR-5）: 処理が固まって終わらない実エントリポイント（`hang` モード）が、
     /// 短い寿命の上限で自ら `Exited(EXIT_ENTRY_LIFETIME_EXPIRED)` になり、`/proc/<pid>` が消え、子が残らないことを照合する。
     /// 寿命より早い終了・大きく遅れた終了はどちらも失敗にする。
     fn hung_entrypoint_bounded(euid: u32, egid: u32) {
@@ -423,7 +409,7 @@ mod linux {
             std::panic::resume_unwind(p);
         }
         terminated.expect("terminate");
-        // 終了後に子が残っていない（PID 1・holder・mapper の取り残しがない）ことを fail-closed で確かめる（#2436）。
+        // 終了後に子が残っていない（PID 1・holder・mapper の取り残しがない）ことを fail-closed で確かめる。
         assert_no_leftover_children(timeout(), &format!("after scenario {name} finished"));
         // 成功行は子の照合まで通ってから出す（CI の完全一致 grep の文言は変えない）。
         for line in lines {

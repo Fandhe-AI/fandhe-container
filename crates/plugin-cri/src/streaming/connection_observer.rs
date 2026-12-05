@@ -1,30 +1,11 @@
-//! ストリーミングサーバーの接続イベント（`ConnectionObserver`）を plugin-cri の telemetry へ流す本番実装（#4163・CRI-6・REPAIR-4）。
+//! ストリーミングサーバーの接続イベント（`ConnectionObserver`）を plugin-cri の telemetry へ流す本番実装（CRI-6・REPAIR-4）。
 //!
 //! 呼び出し元: cri の `StreamingServer` の accept タスクと接続タスクが [`ConnectionObserver::observe`] を同期で呼ぶ。
 //! 注入は `streaming::bind_production_streaming` が `bind_with_observer` へ渡し、`main.rs` が共有 `OpRecorder` と
-//! `telemetry::stderr_sink()` で組み立てる。これが無いと接続の受理・上限超過の拒否・期限切れが telemetry に出ない。
+//! `telemetry::stderr_sink()` で組み立てる。
 //!
-//! # 出力
-//! - 件数・レイテンシ: 共有 `OpRecorder` の 4 つの操作名（下表）。既存の 60 秒周期の `op_stats` 行に出る（正の件数はこちら）。
-//! - 異常の構造化行: 理由ごとの累計が 2 のべき乗（1, 2, 4, …）に達した時だけ
-//!   `{"event":"cri_streaming_connection","op":…,"outcome":"error","reason":<固定語彙>,"count":<累計>}` を 1 行出す。
-//!   共有の stderr sink は peer 認証の監査行とも共用のため、接続の洪水で監査行を押し出さないための間引き
-//!   （理由ごとにプロセス寿命で高々 64 行。REPAIR-5・SEC-4）。
-//!
-//! | イベント | 操作名 | 結果 | 異常行の reason |
-//! | --- | --- | --- | --- |
-//! | `Finished{Completed}` | `cri.streaming.connection` | 成功 | なし |
-//! | `Finished{HttpError}` | `cri.streaming.connection` | 失敗 | なし（クライアント起因の雑音。件数のみ） |
-//! | `Finished{DeadlineExceeded}` | `cri.streaming.connection_deadline` | 失敗 | `deadline_exceeded` |
-//! | `Rejected` | `cri.streaming.connection_rejected` | 失敗 | `max_connections` |
-//! | `AcceptFailed` | `cri.streaming.accept_failed` | 失敗 | `accept_failed` |
-//!
-//! # 契約
-//! - ブロックしない: `observe` は `OpRecorder::record`（短い mutex と算術のみ）、`AtomicU64::fetch_add`、
-//!   `LineSink::submit`（`try_send` のみ。満杯は件数へ集約）だけで I/O をしない。書き込みは `LineSink` の専用 thread が担う（REPAIR-5）。
-//! - 出さない情報: トークン・コンテナ ID・入出力の内容・URL のパス・相手アドレス。`ConnectionEvent` が文字列を持たず、
-//!   本実装もそれ以外の情報源を参照しない。行に埋めるのは `&'static str` と `u64` だけ（ログインジェクション不可。REPAIR-4）。
-//! - 未実装（REPAIR-3）: Upgrade 後のセッションの停止時のドレイン方針は別 issue（#4111。REPAIR-5）。
+//! 出力（件数・レイテンシ・異常の構造化行・イベントの対応表）は `TelemetryConnectionObserver` の doc、
+//! ブロックしない・出さない情報の契約は `observe` の doc。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +36,21 @@ pub const REASON_DEADLINE_EXCEEDED: &str = "deadline_exceeded";
 pub const REASON_ACCEPT_FAILED: &str = "accept_failed";
 
 /// [`ConnectionObserver`] の本番実装。共有記録器へ件数を、sink へ間引いた異常行を渡す。
+///
+/// 出力:
+/// - 件数・レイテンシ: 共有 `OpRecorder` の 4 つの操作名（下表）。既存の 60 秒周期の `op_stats` 行に出る（正の件数はこちら）。
+/// - 異常の構造化行: 理由ごとの累計が 2 のべき乗（1, 2, 4, …）に達した時だけ
+///   `{"event":"cri_streaming_connection","op":…,"outcome":"error","reason":<固定語彙>,"count":<累計>}` を 1 行出す。
+///   共有の stderr sink は peer 認証の監査行とも共用のため、接続の洪水で監査行を押し出さないための間引き
+///   （理由ごとにプロセス寿命で高々 64 行。REPAIR-5・SEC-4）。
+///
+/// | イベント | 操作名 | 結果 | 異常行の reason |
+/// | --- | --- | --- | --- |
+/// | `Finished{Completed}` | `cri.streaming.connection` | 成功 | なし |
+/// | `Finished{HttpError}` | `cri.streaming.connection` | 失敗 | なし（クライアント起因の雑音。件数のみ） |
+/// | `Finished{DeadlineExceeded}` | `cri.streaming.connection_deadline` | 失敗 | `deadline_exceeded` |
+/// | `Rejected` | `cri.streaming.connection_rejected` | 失敗 | `max_connections` |
+/// | `AcceptFailed` | `cri.streaming.accept_failed` | 失敗 | `accept_failed` |
 pub struct TelemetryConnectionObserver {
     recorder: Arc<OpRecorder>,
     sink: LineSink,
@@ -98,6 +94,12 @@ impl TelemetryConnectionObserver {
 }
 
 impl ConnectionObserver for TelemetryConnectionObserver {
+    /// 契約:
+    /// - ブロックしない: `observe` は `OpRecorder::record`（短い mutex と算術のみ）、`AtomicU64::fetch_add`、
+    ///   `LineSink::submit`（`try_send` のみ。満杯は件数へ集約）だけで I/O をしない。書き込みは `LineSink` の専用 thread が担う（REPAIR-5）。
+    /// - 出さない情報: トークン・コンテナ ID・入出力の内容・URL のパス・相手アドレス。`ConnectionEvent` が文字列を持たず、
+    ///   本実装もそれ以外の情報源を参照しない。行に埋めるのは `&'static str` と `u64` だけ（ログインジェクション不可。REPAIR-4）。
+    /// - 停止時のドレイン（REPAIR-3・REPAIR-5）: この型の責務ではなく、`streaming::stop_streaming_on` が期限つきドレインを担う。
     fn observe(&self, event: ConnectionEvent) {
         // record の失敗（名前数の上限など）は記録器側の dropped_records に計上されるため無視する。
         match event {
@@ -191,7 +193,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// 受理 2・拒否 1・期限切れ 1 で、件数と行が種別・回数とも具体値どおり（CRI-6・REPAIR-4・#4163）。
+    /// 受理 2・拒否 1・期限切れ 1 で、件数と行が種別・回数とも具体値どおり（CRI-6・REPAIR-4）。
     #[test]
     fn cri6_repair4_4163_counts_and_lines_per_kind() {
         let rec = Arc::new(OpRecorder::new());
@@ -250,7 +252,7 @@ pub(crate) mod tests {
         assert_eq!(r.failure(), 1000);
     }
 
-    /// 書き込みが止まった sink でも `observe` は待たない（REPAIR-5・#4163）。
+    /// 書き込みが止まった sink でも `observe` は待たない（REPAIR-5）。
     #[test]
     fn repair5_4163_observe_does_not_block_on_stalled_sink() {
         struct Stall(std::sync::mpsc::Receiver<()>);

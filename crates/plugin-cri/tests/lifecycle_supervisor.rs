@@ -1,8 +1,8 @@
 //! `CoreLifecycleRuntime` の start・kill・stop・delete が supervisor 経由の本番経路へ結線されていることの結合試験
-//! （CRI-2・PLUG-1・SUP-1・SUP-9・REPAIR-5・TASK-114 追補・#2434）。Linux 限定・root 不要で既定のテスト集合に入る。
+//! （CRI-2・PLUG-1・SUP-1・SUP-9・REPAIR-5・TASK-114 追補）。Linux 限定・root 不要で既定のテスト集合に入る。
 //!
 //! 偽の systemd-run・supervisor（一時ディレクトリの sh スクリプト）を `FixedLaunchStarter` で注入して、成功の分岐と
-//! fail-closed の分岐を具体値で照合する。実際の systemd・委譲 cgroup・制御チャネルは使わない（実機での通しは #850・#2062）。
+//! fail-closed の分岐を具体値で照合する。実際の systemd・委譲 cgroup・制御チャネルは使わない（実機での通しは #2062）。
 //! スクリプトはプロセスで 1 回だけ書いてから使う（並行する試験が書き込み中のファイルを exec して ETXTBSY になるのを避ける）。
 
 #![cfg(target_os = "linux")]
@@ -101,7 +101,7 @@ fn scripts() -> &'static Scripts {
     static SCRIPTS: OnceLock<Scripts> = OnceLock::new();
     SCRIPTS.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("fc-2434-{}", std::process::id()));
-        // 前回の残骸があれば消してから作る（REPAIR-12・#3375）。
+        // 前回の残骸があれば消してから作る（REPAIR-12）。
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -154,13 +154,13 @@ struct Sim {
     deletes: AtomicU32,
     /// 状態ストアの `delete` が呼ばれたら立ち、以後 `get` は `NotFound` を返す（ログ削除の guard が通るように）。
     deleted: AtomicBool,
-    /// 状態ストアの `delete` に入れる遅延（ミリ秒。core の delete が長引く場面の再現。#3027）。
+    /// 状態ストアの `delete` に入れる遅延（ミリ秒。core の delete が長引く場面の再現）。
     delete_delay_ms: std::sync::atomic::AtomicU64,
-    /// true なら `delete` の後も `get` が記録を返し続ける（同じ ID が再作成済みの場面の再現。guard が偽になる。#3027）。
+    /// true なら `delete` の後も `get` が記録を返し続ける（同じ ID が再作成済みの場面の再現。guard が偽になる）。
     recreate_after_delete: AtomicBool,
-    /// 状態ストアの `get` が呼ばれた回数（`StateStore` の呼び出し回数の数え方の照合。#3143）。
+    /// 状態ストアの `get` が呼ばれた回数（`StateStore` の呼び出し回数の数え方の照合）。
     gets: AtomicU32,
-    /// 状態ストアの `get` に入れる遅延（ミリ秒。状態ロックの待ちが予算を食う場面の再現。#3143）。
+    /// 状態ストアの `get` に入れる遅延（ミリ秒。状態ロックの待ちが予算を食う場面の再現）。
     get_delay_ms: std::sync::atomic::AtomicU64,
 }
 
@@ -364,7 +364,7 @@ fn cri2_start_reports_running_status() {
     assert_eq!(h.rt.tracked_supervisors(), 1);
 }
 
-/// CRI-2・SUP-4（#2671）: `StartRequest` の CRI ログの書き先は supervisor の argv `--cri-log-path <path> <id>` として渡る。
+/// CRI-2・SUP-4: `StartRequest` の CRI ログの書き先は supervisor の argv `--cri-log-path <path> <id>` として渡る。
 #[test]
 fn cri2_start_passes_cri_log_path_to_supervisor_argv() {
     let root = temp_root("crilog");
@@ -378,7 +378,7 @@ fn cri2_start_passes_cri_log_path_to_supervisor_argv() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// CRI-6・SUP-7・#4076: `StartRequest::stdin` は supervisor の argv `--stdin <open|once> <id>` として渡り、
+/// CRI-6・SUP-7: `StartRequest::stdin` は supervisor の argv `--stdin <open|once> <id>` として渡り、
 /// 書き先と併用すると `--cri-log-path` の後・ID の前に載る。`Closed`（既定）は `--stdin` を載せない。
 #[test]
 fn cri6_start_passes_stdin_to_supervisor_argv() {
@@ -417,7 +417,7 @@ fn cri6_start_passes_stdin_to_supervisor_argv() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// CRI-2・CORE-3・SEC-1・#4823: `StartRequest::pod_shm` は supervisor の argv `--pod-shm <dev>:<ino>:<パス> <id>` として渡り、
+/// CRI-2・CORE-3・SEC-1: `StartRequest::pod_shm` は supervisor の argv `--pod-shm <dev>:<ino>:<パス> <id>` として渡り、
 /// 無ければ `--pod-shm` を載せない。
 #[test]
 fn cri2_4823_start_passes_pod_shm_to_supervisor_argv() {
@@ -438,7 +438,7 @@ fn cri2_4823_start_passes_pod_shm_to_supervisor_argv() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// CRI-2・CORE-3・SEC-1・SEC-5・#4820: `StartRequest::pid_target` は supervisor の argv `--pid-target <対象の ID> <id>` として渡り、
+/// CRI-2・CORE-3・SEC-1・SEC-5: `StartRequest::pid_target` は supervisor の argv `--pid-target <対象の ID> <id>` として渡り、
 /// 無ければ `--pid-target` を載せない。
 #[test]
 fn cri2_4820_start_passes_pid_target_to_supervisor_argv() {
@@ -468,7 +468,7 @@ fn cri2_start_maps_supervisor_err_code() {
     assert_eq!(e.message(), "container is not created");
 }
 
-/// SEC-4・CORE-5・CRI-2・ERR-1（#2716）: launch の `Exec` 段の失敗（`R` の後の `execveat` の errno 分類）は、
+/// SEC-4・CORE-5・CRI-2・ERR-1: launch の `Exec` 段の失敗（`R` の後の `execveat` の errno 分類）は、
 /// `TraitError` の code と固定文言のまま届き、CRI の gRPC Status は NotFound / PermissionDenied / InvalidArgument
 /// と同じ固定文言になる（パス・errno は載らない）。
 #[test]
@@ -621,7 +621,7 @@ fn cri2_reaps_exited_supervisors() {
 }
 
 /// CRI-2・ERR-3・PLUG-1・REPAIR-4: 追跡枠（上限 1）が埋まっている間の start は `RESOURCE_EXHAUSTED` と固定文言で断り、
-/// 新しい supervisor を起動しない。先の子が終了して回収されれば枠が戻り、次の start は成功する（#2609）。
+/// 新しい supervisor を起動しない。先の子が終了して回収されれば枠が戻り、次の start は成功する。
 #[test]
 fn cri2_start_rejects_when_tracking_limit_reached_resource_exhausted() {
     let sim = running("c-ok", 4242);
@@ -692,7 +692,7 @@ fn sup9_stop_escalates_to_sigkill_after_grace() {
     );
 }
 
-/// SUP-9・CRI-2（#2668）: `StopRequest::with_signal` の指定シグナルを stop の意図つきで送る。
+/// SUP-9・CRI-2: `StopRequest::with_signal` の指定シグナルを stop の意図つきで送る。
 #[test]
 fn sup9_stop_sends_requested_signal_with_stop_intent() {
     let sigint = Signal::new(2).expect("2 is valid");
@@ -707,7 +707,7 @@ fn sup9_stop_sends_requested_signal_with_stop_intent() {
     assert_eq!(h.sim.calls(), [(Kind::Stop, sigint)]);
 }
 
-/// SUP-9・REPAIR-5・CRI-2（#2668）: 指定シグナルで止まらなくても、猶予後は無条件に SIGKILL へ昇格する。
+/// SUP-9・REPAIR-5・CRI-2: 指定シグナルで止まらなくても、猶予後は無条件に SIGKILL へ昇格する。
 #[test]
 fn sup9_stop_custom_signal_still_escalates_to_sigkill() {
     let sigint = Signal::new(2).expect("2 is valid");
@@ -787,7 +787,7 @@ fn sup9_stop_race_exit_before_delivery_is_ok() {
     assert_eq!(h.sim.state(), ContainerState::Stopped);
 }
 
-/// REPAIR-5・CRI-2・#3143: 送信が終了との競合（FAILED_PRECONDITION / UNAVAILABLE）で失敗し、読み直しで Stopped を観測済みなら、
+/// REPAIR-5・CRI-2: 送信が終了との競合（FAILED_PRECONDITION / UNAVAILABLE）で失敗し、読み直しで Stopped を観測済みなら、
 /// 予算つきの stop は追加の状態読み取りをせずに成功する（読み取りは入口・core の kill・読み直しの 3 回だけ）。
 #[test]
 fn repair5_3143_stop_within_observed_stopped_skips_extra_read() {
@@ -830,7 +830,7 @@ fn cri2_kill_uses_plain_signal_without_intent() {
     assert_eq!(h.sim.calls(), [(Kind::Plain, Signal::SIGTERM)]);
 }
 
-/// SUP-9・#4692: 停止の意図つきの kill は stop と同じ意図つきの signaler で送る（SIGKILL も同じ）。
+/// SUP-9: 停止の意図つきの kill は stop と同じ意図つきの signaler で送る（SIGKILL も同じ）。
 #[test]
 fn sup9_4692_kill_with_stop_intent_uses_stop_signaler() {
     let h = harness(running("c1", 4242), LONG);
@@ -904,7 +904,7 @@ fn cri2_delete_with_cgroup_uses_injected_remover() {
         .snapshot_op(&OpName::new("supervisor_log_remove").expect("name"))
         .expect("log removal recorded");
     assert_eq!((stats.success(), stats.failure()), (1, 0));
-    // コンテナログ（#2593）は `@container-logs` が無くても 0 件で成功として計上される。
+    // コンテナログは `@container-logs` が無くても 0 件で成功として計上される。
     let stats = recorder
         .snapshot_op(&OpName::new("container_log_remove").expect("name"))
         .expect("container log removal recorded");
@@ -944,7 +944,7 @@ fn temp_root(tag: &str) -> PathBuf {
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)
     ));
-    // 前回の残骸があれば消してから作る（REPAIR-12・#3375）。
+    // 前回の残骸があれば消してから作る（REPAIR-12）。
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).expect("mkdir");
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -990,7 +990,7 @@ fn force_runtime(sim: &Arc<Sim>, rec: &Arc<OpRecorder>, wait: Duration) -> CoreL
         .with_container_log_lock_wait(wait)
 }
 
-/// SUP-7・CRI-2・#2634: running への force 削除で、`Stopped` の後に supervisor が sink を閉じるまでの窓を待ち、
+/// SUP-7・CRI-2: running への force 削除で、`Stopped` の後に supervisor が sink を閉じるまでの窓を待ち、
 /// ログとロックファイルを消す。
 #[test]
 fn sup7_cri2_force_delete_running_waits_for_sink_and_removes_logs() {
@@ -1019,7 +1019,7 @@ fn sup7_cri2_force_delete_running_waits_for_sink_and_removes_logs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// SUP-7・CRI-2・REPAIR-4・REPAIR-5・#2634: 待ちの期限までに sink が閉じなければ、`delete` は `Ok` のままログを残し、
+/// SUP-7・CRI-2・REPAIR-4・REPAIR-5: 待ちの期限までに sink が閉じなければ、`delete` は `Ok` のままログを残し、
 /// 失敗を `failed_precondition` の内訳つきで計上する。
 #[test]
 fn sup7_cri2_force_delete_running_keeps_logs_after_wait_deadline() {
@@ -1067,7 +1067,7 @@ fn supervisor_log_names(root: &Path) -> Vec<String> {
     v
 }
 
-/// SUP-7・CRI-2・REPAIR-5・#2964: supervisor ログの flock が drain 中に保持されていても、解放を期限つきで待って消す。
+/// SUP-7・CRI-2・REPAIR-5: supervisor ログの flock が drain 中に保持されていても、解放を期限つきで待って消す。
 #[test]
 fn sup7_cri2_2964_force_delete_waits_for_supervisor_log_release() {
     let root = temp_root("suplog-ok");
@@ -1094,7 +1094,7 @@ fn sup7_cri2_2964_force_delete_waits_for_supervisor_log_release() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// SUP-7・CRI-2・REPAIR-4・REPAIR-5・#2964: 待ちの期限までロックが解放されなければ、`delete` は `Ok` のまま
+/// SUP-7・CRI-2・REPAIR-4・REPAIR-5: 待ちの期限までロックが解放されなければ、`delete` は `Ok` のまま
 /// supervisor ログを残し、`FailedPrecondition`・`sink_open_after_wait` の警告と Failure の計上で知らせる。
 #[test]
 fn sup7_repair5_2964_force_delete_keeps_supervisor_log_when_lock_outlives_wait() {
@@ -1127,7 +1127,7 @@ fn sup7_repair5_2964_force_delete_keeps_supervisor_log_when_lock_outlives_wait()
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// REPAIR-5・#2964: 2 つのログの待ちは共有され、独立に待つ場合（2 倍）より短く済む。
+/// REPAIR-5: 2 つのログの待ちは共有され、独立に待つ場合（2 倍）より短く済む。
 #[test]
 fn repair5_2964_force_delete_shares_wait_between_both_logs() {
     let root = temp_root("suplog-share");
@@ -1153,7 +1153,7 @@ fn repair5_2964_force_delete_shares_wait_between_both_logs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// REPAIR-5・#2634・#2760・#3027・#3143: 後始末（ログ 2 件〔待ちは共有〕+ 起動オプション文書の掃除）の最悪は 30 秒で、
+/// REPAIR-5: 後始末（ログ 2 件〔待ちは共有〕+ 起動オプション文書の掃除）の最悪は 30 秒で、
 /// force delete の stop の予算（22 秒）と、前置きの読み取り 5 秒・core の delete 20 秒を足すと
 /// `PLUGIN_FORCE_DELETE_DEADLINE`（47 秒）にちょうど一致する。
 ///
@@ -1193,7 +1193,7 @@ fn repair5_force_delete_worst_case_fits_runtime_timeout() {
         FORCE_DELETE_STOP_BUDGET
     );
     assert_eq!(FORCE_DELETE_STOP_BUDGET, Duration::from_secs(22));
-    // ログ 2 件は待ち（CONTAINER_LOG_LOCK_WAIT）を共有する: 共有の待ち + 各ログの最後の試行（#2964）。
+    // ログ 2 件は待ち（CONTAINER_LOG_LOCK_WAIT）を共有する: 共有の待ち + 各ログの最後の試行。
     assert_eq!(CONTAINER_LOG_LOCK_WAIT, Duration::from_secs(10));
     let logs =
         CONTAINER_LOG_LOCK_WAIT + SUPERVISOR_LOG_REMOVE_TIMEOUT + CONTAINER_LOG_REMOVE_TIMEOUT;
@@ -1209,7 +1209,7 @@ fn repair5_force_delete_worst_case_fits_runtime_timeout() {
     assert!(PLUGIN_FORCE_DELETE_DEADLINE < PLUGIN_RUNTIME_TIMEOUT);
 }
 
-/// REPAIR-5・CRI-2・#3027・#3143: `RemoveContainer`（running への force delete）の最悪を、core の delete を含めて数える。
+/// REPAIR-5・CRI-2: `RemoveContainer`（running への force delete）の最悪を、core の delete を含めて数える。
 /// 数え方の規則は「`StateStore` の呼び出し 1 回につき `STATE_LOCK_TIMEOUT` を 1 回」。後始末の前の合計は
 /// 前置きの読み取り 5 + stop の予算 22 + core の delete 20 = 47 秒で、全体の期限（47 秒）に一致し、全体の最悪は期限で決まる。
 /// 期限を共有しない場合の合計（77 秒）は `PLUGIN_RUNTIME_TIMEOUT` を超える（採らない形が崩れることの証跡）。
@@ -1240,7 +1240,7 @@ fn repair5_cri2_3027_remove_container_worst_case_fits_runtime_timeout() {
     assert!(unshared > PLUGIN_RUNTIME_TIMEOUT);
 }
 
-/// REPAIR-5・#3143: `StopContainer`（予算なしの stop）の厳密な最悪は `grace + 42 秒` で、CRI 側の待ち
+/// REPAIR-5: `StopContainer`（予算なしの stop）の厳密な最悪は `grace + 42 秒` で、CRI 側の待ち
 /// （`PLUGIN_RUNTIME_TIMEOUT + grace`）に収まる。
 #[test]
 fn repair5_3143_stop_strict_count_fits_stop_container_timeout() {
@@ -1261,7 +1261,7 @@ fn repair5_3143_stop_strict_count_fits_stop_container_timeout() {
     }
 }
 
-/// REPAIR-5・#3143: 最悪の分岐（SIGTERM で止まらず SIGKILL で止まる）の stop が `StateStore::get` を 5 回だけ呼ぶ
+/// REPAIR-5: 最悪の分岐（SIGTERM で止まらず SIGKILL で止まる）の stop が `StateStore::get` を 5 回だけ呼ぶ
 /// （入口・SIGTERM の core kill・猶予 0 の確認・SIGKILL の core kill・SIGKILL 後の確認）。数え方の規則の照合。
 #[test]
 fn repair5_3143_force_delete_stop_store_calls_are_bounded() {
@@ -1286,7 +1286,7 @@ fn repair5_3143_force_delete_stop_store_calls_are_bounded() {
     );
 }
 
-/// REPAIR-5・#3143: 予算の残りがその段の最悪の所要（送信 11 秒）に満たなければ、その段を始めずに固定文言の `Timeout` で止める。
+/// REPAIR-5: 予算の残りがその段の最悪の所要（送信 11 秒）に満たなければ、その段を始めずに固定文言の `Timeout` で止める。
 /// 状態の読み取りに 200ms かかる世界で予算 11.3 秒 → 入口の読み取りと SIGTERM は始められ、SIGKILL は始められない。
 #[test]
 fn repair5_3143_force_delete_refuses_stop_stage_when_budget_short() {
@@ -1315,7 +1315,7 @@ fn repair5_3143_force_delete_refuses_stop_stage_when_budget_short() {
     assert_eq!(sim.state(), ContainerState::Running);
 }
 
-/// REPAIR-5・CRI-2・SUP-7・#3027: core の delete が長引いて全体の期限までの残りが少ないとき、後始末の各段は残りで
+/// REPAIR-5・CRI-2・SUP-7: core の delete が長引いて全体の期限までの残りが少ないとき、後始末の各段は残りで
 /// 頭打ちになり、期限を大きく超えない（頭打ちが無ければ共有の待ち 3 秒と試行で 3 秒以上かかる）。
 /// 消せなかったログは残し（`FailedPrecondition`）、`delete` 自体は `Ok` のまま。
 #[test]
@@ -1346,7 +1346,7 @@ fn repair5_cri2_3027_force_delete_cuts_cleanup_at_deadline() {
     assert!(elapsed < Duration::from_millis(1000), "{elapsed:?}");
     assert_eq!(supervisor_log_names(&root), ["c1.log", "c1.log.lock"]);
     assert_eq!(log_dir_names(&root), ["c1.log", "c1.log.lock"]);
-    // 試して失敗した行には `existence` を付けない（#3260）。
+    // 試して失敗した行には `existence` を付けない。
     let lines = warnings.lock().expect("lock").clone();
     assert_eq!(lines.len(), 2, "{lines:?}");
     for target in ["supervisor_log", "container_log"] {
@@ -1364,7 +1364,7 @@ fn repair5_cri2_3027_force_delete_cuts_cleanup_at_deadline() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// REPAIR-5・CRI-2・REPAIR-4・#3027: core の delete だけで全体の期限を使い切ったときは、後始末の段を試さず
+/// REPAIR-5・CRI-2・REPAIR-4: core の delete だけで全体の期限を使い切ったときは、後始末の段を試さず
 /// `Timeout` として残す（ログは消さない）。警告行は固定語彙の code だけで知らせる。
 #[test]
 fn repair5_cri2_3027_force_delete_skips_cleanup_when_deadline_exhausted() {
@@ -1399,7 +1399,7 @@ fn repair5_cri2_3027_force_delete_skips_cleanup_when_deadline_exhausted() {
     );
     let lines = warnings.lock().expect("lock").clone();
     for target in ["supervisor_log", "container_log"] {
-        // 試さなかったログの段は存在を確かめていないため `existence` を持つ（#3260）。
+        // 試さなかったログの段は存在を確かめていないため `existence` を持つ。
         let needle = format!(
             "{{\"level\":\"warn\",\"event\":\"container_delete_cleanup\",\"id\":\"c1\",\"target\":\"{target}\",\"code\":\"TIMEOUT\",\"existence\":\"unverified\",\"message\":\"cleanup after delete left resources behind\"}}"
         );
@@ -1415,7 +1415,7 @@ fn repair5_cri2_3027_force_delete_skips_cleanup_when_deadline_exhausted() {
             "{lines:?}"
         );
     }
-    // 試さなかった起動オプション文書の段は、存在を確かめていないことを `existence` で示す（#3143）。
+    // 試さなかった起動オプション文書の段は、存在を確かめていないことを `existence` で示す。
     let options: Vec<&String> = lines
         .iter()
         .filter(|l| l.contains("\"target\":\"container_options\""))
@@ -1428,7 +1428,7 @@ fn repair5_cri2_3027_force_delete_skips_cleanup_when_deadline_exhausted() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// SUP-7・CRI-2・SEC-1・#3027・#3143: 同じ ID が再作成済み（guard が偽）のとき、plugin-cri の経路でも supervisor ログを消さない。
+/// SUP-7・CRI-2・SEC-1: 同じ ID が再作成済み（guard が偽）のとき、plugin-cri の経路でも supervisor ログを消さない。
 /// 結果は `Superseded`（`Removed` と報告しない）で、警告行は出さない。
 #[test]
 fn sup7_cri2_3027_force_delete_keeps_supervisor_log_when_id_recreated() {
@@ -1453,12 +1453,12 @@ fn sup7_cri2_3027_force_delete_keeps_supervisor_log_when_id_recreated() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// REPAIR-5・#2760: `create` の最悪所要（ログ回収 + 起動オプション文書の掃除 + 状態ロック + 監査記録 2 回）は
+/// REPAIR-5: `create` の最悪所要（ログ回収 + 起動オプション文書の掃除 + 状態ロック + 監査記録 2 回）は
 /// `PLUGIN_RUNTIME_TIMEOUT` に収まる（RPC 側の内訳）。bundle の用意は worker 側の上限
 /// （`repair5_create_worker_residual_is_bounded`）で別に示す。
 ///
-/// 状態ロックを 1 回と数えるのは、#3027 の規則（`StateStore` の呼び出し 1 回につき `STATE_LOCK_TIMEOUT` を 1 回）に照らして
-/// 正しい（#3143）: create の経路は `lock_for_create`（`try_lock` で待たない）、検証、`StateStore::create` の順で、
+/// 状態ロックを 1 回と数えるのは、規則（`StateStore` の呼び出し 1 回につき `STATE_LOCK_TIMEOUT` を 1 回）に照らして
+/// 正しい: create の経路は `lock_for_create`（`try_lock` で待たない）、検証、`StateStore::create` の順で、
 /// `StateStore` の呼び出しは 1 回だけ（`tests/adapter.rs` の `repair5_3143_create_calls_state_store_once`）。
 /// 回収の guard の `get` は期限つきの作業スレッド（ログ 5 秒・文書 10 秒）の中で評価され、その期限に含まれる。
 #[test]
@@ -1478,7 +1478,7 @@ fn repair5_create_worst_case_fits_runtime_timeout() {
     assert!(total < PLUGIN_RUNTIME_TIMEOUT);
 }
 
-/// REPAIR-5・#2821: `create` の worker の残存は rootfs の期限 + core の create の 47.9 秒で有限になり、RPC の応答は
+/// REPAIR-5: `create` の worker の残存は rootfs の期限 + core の create の 47.9 秒で有限になり、RPC の応答は
 /// worker を待たず `PLUGIN_RUNTIME_TIMEOUT` で打ち切られる。分割できない区間（blob 1 本の検証・展開全体）は大きさの上限で有界。
 #[test]
 fn repair5_create_worker_residual_is_bounded() {
@@ -1493,14 +1493,14 @@ fn repair5_create_worker_residual_is_bounded() {
         Duration::from_millis(647_900)
     );
     assert!(PLUGIN_RUNTIME_TIMEOUT < PLUGIN_ROOTFS_DEADLINE);
-    // #2899: RPC の期限切れの後、dispatch 前の worker は取り消しで止まる。dispatch 後は打ち切れず、
+    // RPC の期限切れの後、dispatch 前の worker は取り消しで止まる。dispatch 後は打ち切れず、
     // core の create（47.9 秒）+ 失敗時の削除確認（confirm_removed は PLUGIN_RUNTIME_TIMEOUT まで）で有限になる。
     assert_eq!(
         core_create + PLUGIN_RUNTIME_TIMEOUT,
         Duration::from_millis(108_800)
     );
     assert!(core_create + PLUGIN_RUNTIME_TIMEOUT < PLUGIN_ROOTFS_DEADLINE);
-    // #3142: 巻き戻しの release も `PLUGIN_RUNTIME_TIMEOUT` で打ち切られる（従来は上限が無かった）。
+    // 巻き戻しの release も `PLUGIN_RUNTIME_TIMEOUT` で打ち切られる。
     assert_eq!(
         core_create + PLUGIN_RUNTIME_TIMEOUT + PLUGIN_RUNTIME_TIMEOUT,
         Duration::from_millis(169_700)
@@ -1511,18 +1511,18 @@ fn repair5_create_worker_residual_is_bounded() {
     assert_eq!(DEFAULT_MAX_EXTRACTED_BYTES, 8 * 1024 * 1024 * 1024);
 }
 
-/// REPAIR-5・CRI-2・#3142: RemovePodSandbox の最悪は pod 単位の合計期限（`PLUGIN_RUNTIME_TIMEOUT` 1 回分）で決まり、
-/// 配下の数によらず kubelet の `--runtime-request-timeout` の既定（2 分。`defaults.go`）に収まる。従来の逐次
-/// （配下 1 件ごとに `PLUGIN_RUNTIME_TIMEOUT`）は 2 件で既定を超えていた（採らない形が崩れることの証跡）。
+/// REPAIR-5・CRI-2: RemovePodSandbox の最悪は pod 単位の合計期限（`PLUGIN_RUNTIME_TIMEOUT` 1 回分）で決まり、
+/// 配下の数によらず kubelet の `--runtime-request-timeout` の既定（2 分。`defaults.go`）に収まる。逐次に回す形
+/// （配下 1 件ごとに `PLUGIN_RUNTIME_TIMEOUT`）は 2 件で既定を超える（採らない形が崩れることの証跡）。
 #[test]
 fn repair5_cri2_3142_remove_pod_sandbox_worst_case_fits_kubelet_timeout() {
     let kubelet_default = Duration::from_secs(120);
     assert_eq!(PLUGIN_RUNTIME_TIMEOUT, Duration::from_millis(60_900));
-    // 従来: 2 件の配下で 2 × 60.9 = 121.8 秒。
+    // 逐次の場合: 2 件の配下で 2 × 60.9 = 121.8 秒。
     let sequential_two = PLUGIN_RUNTIME_TIMEOUT * 2;
     assert_eq!(sequential_two, Duration::from_millis(121_800));
     assert!(sequential_two > kubelet_default);
-    // 新: 合計期限 1 回分。余裕は 59.1 秒（同期部分の ε を含めても収まる）。
+    // 合計期限 1 回分の場合: 余裕は 59.1 秒（同期部分の ε を含めても収まる）。
     assert!(PLUGIN_RUNTIME_TIMEOUT < kubelet_default);
     assert_eq!(
         kubelet_default - PLUGIN_RUNTIME_TIMEOUT,
@@ -1530,7 +1530,7 @@ fn repair5_cri2_3142_remove_pod_sandbox_worst_case_fits_kubelet_timeout() {
     );
 }
 
-/// REPAIR-5・CRI-2・#3142: RemoveContainer の bundle 解放は RPC と同じ `PLUGIN_RUNTIME_TIMEOUT` の期限を共有する。
+/// REPAIR-5・CRI-2: RemoveContainer の bundle 解放は RPC と同じ `PLUGIN_RUNTIME_TIMEOUT` の期限を共有する。
 /// core の後始末までの最悪（`PLUGIN_FORCE_DELETE_DEADLINE` 47 秒）の残りが解放の取り分で、RPC の期限を超えない。
 #[test]
 fn repair5_cri2_3142_remove_container_release_within_runtime_timeout() {

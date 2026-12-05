@@ -1,52 +1,11 @@
-//! plugin-cri の本番 `ExecStreamLauncher`（supervisor の `stream-exec` helper 経由。CRI-6・SEC-1・SUP-6・PLUG-1・REPAIR-5・#3761）。
+//! plugin-cri の本番 `ExecStreamLauncher`（supervisor の `stream-exec` helper 経由。CRI-6・SEC-1・SUP-6・PLUG-1・REPAIR-5）。
 //!
 //! 呼び出し元: `streaming::production_stream_dispatcher` が `ExecStreamHandler` に包んで `with_exec` する。セッション（cri の
-//! `exec::run_exec_session`）が `launch_timeout` を付けて [`SupervisorExecLauncher::launch`] を呼ぶ。cri crate に実装を
-//! 置かないのは PLUG-1（実行系の実装は plugin 側）のため。
+//! `exec::run_exec_session`）が `launch_timeout` を付けて [`SupervisorExecLauncher::launch`] を呼ぶ。実装を cri crate に置かないのは
+//! PLUG-1（実行系の実装は plugin 側）のため。設計は `docs/design/cri-streaming-server.md`「本番 backend の設計」。
 //!
-//! # 方式（設計は `docs/design/cri-streaming-server.md`「本番 backend の設計」・案 α）
-//! Exec ごとに supervisor の実行ファイル（plugin-cri の実体と同じディレクトリの固定名。`PATH` 探索なし）を
-//! `stream-exec` で起動して単一スレッドの helper にし、bin は保持役と同じ共通口（`pod_holder::open_supervisor_beside`）で
-//! 検査し検証済み fd で exec する（#4499・PLUG-11）。パスを持たない socketpair（helper の fd 0）で次をやり取りする。
-//! 1. 要求された stdio の端（`UnixStream::pair` の片側）を `SCM_RIGHTS` で渡す（`send_stdio_handover`）
-//! 2. helper が `Started` を返す（exec の子 cgroup の通知後）。tty のときは続けて `PtyMaster`（ちょうど 1 回）、
-//!    その後 `Spawned`（高々 1 回）、最後に `Result`。順序違反（`Started` 前の `PtyMaster`・`Spawned`、tty で `Started` の
-//!    次が `PtyMaster` でない、`Result` 待ちの間の重複または非 tty の `PtyMaster`）は拒否し helper を kill する（SEC-1）
-//! 3. 専用 std スレッドが `Result` を待ち、終了コードを std の `UnixStream::pair` 経由で tokio 側へ渡す
-//!    （tokio の `sync`・`io-util`・`process` feature は使わない。`log_attach` と同じ橋渡し）
-//!
-//! コマンドは helper が supervisor の既存の exec 入口（namespace・cgroup・rlimit・capability・NNP・Landlock・seccomp の段）
-//! を通して実行するため、本 crate は分離を広げない（SEC-1）。
-//!
-//! # 後始末（REPAIR-5）
-//! [`ExecSession`] の `exit` future を drop する（セッションの終了・切断・期限切れ）と、持ち主の `HelperGuard` が helper を
-//! SIGKILL する。helper の channel が閉じると supervisor の `exec_guard` が通知済みの exec 子 cgroup を回収する。回収できない
-//! helper は専用スレッドが有限の期限（`REAP_BUDGET`）まで `try_wait` して回収し、期限後は Child を保持一覧へ移して（落とさない）、その数が上限に達したら新しい exec を `RESOURCE_EXHAUSTED` にする。kill は呼び出しスレッドをブロックしない。
-//! [`SupervisorExecLauncher::shutdown_all`] は plugin-cri の停止時に追跡中の全 helper を kill する。停止後の `launch` は拒否し、登録の競合で漏れた helper も直ちに止める。
-//!
-//! 要求元の異常終了（#4166・SUP-6・SEC-1・REPAIR-5）: plugin-cri が kill される間もなく異常終了（SIGKILL 等）しても、helper は
-//! fd 0 の channel の切断（`POLLHUP`・`POLLRDHUP`）を exec の間に見て、コマンドを止めて回収してから 2 秒程度で終わる
-//! （`supervisor` の `stream_exec::channel::requester_gone`）。この検知が成り立つ **要求元側の契約**: `watch_result` が結果を
-//! 受けるまで（exec を続けたい間は）channel の自分の側を閉じず、`shutdown` もせず、端を他のプロセスへ渡さない
-//! （子プロセスへ継承させない。渡すと plugin-cri が死んでも端が閉じず、従来の期限と `hold_grace` で終わる）。
-//!
-//! # インスタンスの照合（#4286・CRI-5・SEC-1・CORE-1）
-//! 状態ストアの読み取り（`store.get`）の直後、Running・pid の確認より前に、`ExecLaunch::instance`（URL 発行時に実行層が
-//! 報告した値）と record のインスタンス識別子を `instance_matches` で比べる。不一致（値違い・片側だけ `None`）は helper を
-//! 起動せず `FAILED_PRECONDITION`（`MSG_EXEC_INSTANCE_CHANGED`）で拒否する。pid も同じ record から取るため TOCTOU は無い。
-//! この拒否は cri 側で `ExecStreamOutcome::InstanceChanged`（操作名 `cri.exec.instance_changed`）として他の起動失敗と区別して計装される（#4324・REPAIR-4）。残る起動失敗も cri 側で期限切れ・stdio の食い違い・起動役のエラーの 3 原因に分けて数える（`cri.exec.launch_timeout`・`cri.exec.stdio_mismatch`・`cri.exec.launch_error`。#4381）。
-//! 保護されない残余: 両側とも `None`（識別子を報告しない実装・記録の無い旧い `state.json`）は判定できないので通す。
-//!
-//! # 未実装・簡易実装・残余（REPAIR-3）
-//! - tty: 実装済み（#4416・#4417）。本番の spawner は能力 `tty = true` で `--tty` を付けて起動し、`PtyMaster` の検証と
-//!   resize の転送を受け側が担う。tty のときは stdio の fd を送らない（mask 0 は契約。SEC-1）。0 行 0 列の resize はそのまま渡す。
-//! - helper の fd 1 は `/dev/null`。fd 2 は AF_UNIX の socketpair で受け、上限つきで固定語彙の構造化ログへ転送する
-//!   （[`diagnostics`]。上限・転送の規則・停止・残余は同モジュールの doc。#4171・REPAIR-4・REPAIR-5）。
-//! - セッションは最長 `MAX_EXEC_HOLD_SECS`（1 時間）で helper が止める（kubelet の idle 4 時間より短い）。
-//! - 同時セッション 64・回収できない helper の保持 8 は暫定値のまま承認（#4586・2026-11-13）。見直す条件は、実機の確認（#3730）か運用で `RESOURCE_EXHAUSTED` を観測したとき、または `StreamingConfig::max_connections` の既定を変えるとき。
-//! - plugin-cri が SIGKILL された場合も helper は channel の切断を検知して通常 2 秒以内に終わる（#4166。実機照合は #4167 の
-//!   `production_binary_exec_real` の段 4）。残る窓: listener の受け渡し前・通知処理中の最大 5 秒の遅れ・channel の端の漏れ（helper の doc を参照）。
-//! - `WindowSize` の 0 行・0 列はそのまま渡す（カーネルは受け付け、害が無い）。
+//! 方式（`stream-exec` helper との socketpair のやり取りと順序検査）と後始末（REPAIR-5）は `SupervisorExecLauncher` の doc、
+//! 未実装・簡易実装・残余（REPAIR-3）は `launch` の doc。
 
 use std::fs::File;
 use std::future::Future;
@@ -85,10 +44,10 @@ use crate::telemetry::LineSink;
 pub mod diagnostics;
 use diagnostics::DiagTracker;
 
-/// 同時に走らせる exec セッションの上限（`StreamingConfig::max_connections` の既定と同じ。暫定値のまま承認〔#4586・2026-11-13〕。見直す条件はモジュール doc の残余を参照）。
+/// 同時に走らせる exec セッションの上限（`StreamingConfig::max_connections` の既定と同じ。暫定値。見直す条件は `launch` の doc の残余を参照）。
 pub const MAX_EXEC_SESSIONS: usize = 64;
 
-/// kill 後に回収できず保持する helper の上限（暫定値のまま承認〔#4586・2026-11-13〕。POD の PortForward の helper の保持〔#4116 項目 11〕と同じ値。見直す条件は同上）。
+/// kill 後に回収できず保持する helper の上限（暫定値。POD の PortForward の helper の保持と同じ値。見直す条件は同上）。
 pub const MAX_STUCK_HELPERS: usize = 8;
 
 /// stdio の fd を helper へ渡す期限。
@@ -115,11 +74,11 @@ pub struct SpawnedHelper {
     pub child: Child,
     /// plugin 側の channel の端。
     pub channel: StdUnixStream,
-    /// helper の fd 2（診断の受け口）の plugin 側の端。`None` なら読み手を起動しない（#4171）。
+    /// helper の fd 2（診断の受け口）の plugin 側の端。`None` なら読み手を起動しない。
     pub diagnostics: Option<StdUnixStream>,
 }
 
-/// helper が対応する機能（本番の spawner は `tty = true`。試験の偽 spawner は false を宣言できる。#4417）。
+/// helper が対応する機能（本番の spawner は `tty = true`。試験の偽 spawner は false を宣言できる）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HelperCapabilities {
     /// helper が pty を割り当てて `PtyMaster` を返せるか。
@@ -140,7 +99,7 @@ pub struct ProductionHelperSpawner;
 
 impl HelperSpawner for ProductionHelperSpawner {
     fn spawn(&self, args: &StreamExecArgs) -> Result<SpawnedHelper, CriError> {
-        // 保持役・netns-dial と同じ共通口で解決・検査する（所有者・g/o 書き込み・祖先・通常ファイル・読み取り。PLUG-11・#4499）。
+        // 保持役・netns-dial と同じ共通口で解決・検査する（所有者・g/o 書き込み・祖先・通常ファイル・読み取り。PLUG-11）。
         let exe = open_supervisor_beside().map_err(|e| CriError::from(&e))?;
         spawn_verified(&exe, args)
     }
@@ -151,7 +110,7 @@ impl HelperSpawner for ProductionHelperSpawner {
 }
 
 /// 検証済みの fd（`/proc/self/fd/N`）を exec して helper を起動する。`exe` は起動が終わるまで呼び出し側が保持する
-/// （検査から exec までのパス再解決による差し替えの窓を作らない。`argv[0]` は `stream_exec_command` の固定値のまま。#4499）。
+/// （検査から exec までのパス再解決による差し替えの窓を作らない。`argv[0]` は `stream_exec_command` の固定値のまま）。
 fn spawn_verified(
     exe: &VerifiedSupervisorExe,
     args: &StreamExecArgs,
@@ -159,7 +118,7 @@ fn spawn_verified(
     try_spawn_verified(exe, args).map_err(HelperSpawnFailure::into_cri)
 }
 
-/// `spawn_verified` の元の `io::Error` を保つ版。試験が失敗の errno を確かめるための継ぎ目（#4550）。
+/// `spawn_verified` の元の `io::Error` を保つ版。試験が失敗の errno を確かめるための継ぎ目。
 fn try_spawn_verified(
     exe: &VerifiedSupervisorExe,
     args: &StreamExecArgs,
@@ -167,7 +126,7 @@ fn try_spawn_verified(
     try_spawn_helper_command(stream_exec_command(&exe.exec_path(), args))
 }
 
-/// helper の起動の失敗。元の `io::Error` を保つ（試験で errno を見るため。#4550）。
+/// helper の起動の失敗。元の `io::Error` を保つ（試験で errno を見るため）。
 ///
 /// 外へ出す `CriError` の文言は `into_cri` の固定文字列のままで、元のエラーを応答へ漏らさない（PLUG-11・CRI-6）。
 // 元の `io::Error` は試験（`raw_os_error`）だけが読むため、試験でない構成では dead_code を許す。
@@ -181,7 +140,7 @@ pub(crate) enum HelperSpawnFailure {
 }
 
 impl HelperSpawnFailure {
-    /// 従来どおりの固定文言の `Unavailable` へ写す。
+    /// 固定文言の `Unavailable` へ写す。
     pub(crate) fn into_cri(self) -> CriError {
         match self {
             Self::ChannelSetup(_) => CriError::unavailable("exec channel setup failed"),
@@ -200,14 +159,14 @@ impl HelperSpawnFailure {
 
 /// helper の `Command` に fd 0（channel の socketpair）と fd 2（診断の socketpair）を結線して起動する。
 ///
-/// 本番の spawner と結合試験（`tests/exec_helper_diag_real.rs`。#4171）が共有する。fd 2 は AF_UNIX の socketpair
+/// 本番の spawner と結合試験（`tests/exec_helper_diag_real.rs`）が共有する。fd 2 は AF_UNIX の socketpair
 /// （core の診断出力は socket にしか書かないため pipe にしない）で、親に残る helper 側の端は起動後に閉じる
 /// （helper の終了で読み手が EOF を観測できるようにするため。CRI-6・SUP-6・REPAIR-5）。
 pub fn spawn_helper_command(command: Command) -> Result<SpawnedHelper, CriError> {
     try_spawn_helper_command(command).map_err(HelperSpawnFailure::into_cri)
 }
 
-/// `spawn_helper_command` の本体。失敗の `io::Error` を保って返す（#4550）。
+/// `spawn_helper_command` の本体。失敗の `io::Error` を保って返す。
 pub(crate) fn try_spawn_helper_command(
     mut command: Command,
 ) -> Result<SpawnedHelper, HelperSpawnFailure> {
@@ -245,7 +204,7 @@ pub(crate) struct Shared {
     /// 回収スレッドを作れなかった kill 済み helper。Child を落とさず終了確認まで保持する。
     stuck: Mutex<Vec<Child>>,
     live: Mutex<Live>,
-    /// fd 2 の読み手の追跡（終了時に上限つきで待つ。#4171）。
+    /// fd 2 の読み手の追跡（終了時に上限つきで待つ）。
     pub(crate) diag: Arc<DiagTracker>,
 }
 
@@ -342,7 +301,7 @@ impl Shared {
 pub(crate) struct HelperGuard {
     pub(crate) child: Mutex<Option<Child>>,
     pub(crate) shared: Arc<Shared>,
-    /// fd 2 の読み手への停止の印。`kill` の先頭で立てる（#4171）。
+    /// fd 2 の読み手への停止の印。`kill` の先頭で立てる。
     pub(crate) diag_stop: Arc<AtomicBool>,
     pub(crate) _slot: Slot,
 }
@@ -351,7 +310,7 @@ impl HelperGuard {
     /// SIGKILL を送って回収する。呼び出しスレッドをブロックしない（tokio の実行時の上で呼ばれうる）。
     /// 直ちに回収できなければ、専用スレッドが `wait` する（Child を落とさず zombie を作らない）。
     pub(crate) fn kill(&self) {
-        // 読み手は EOF に頼らず止める（fork した worker が書き込み端を継承しうるため。#4171）。
+        // 読み手は EOF に頼らず止める（fork した worker が書き込み端を継承しうるため）。
         self.diag_stop.store(true, Ordering::SeqCst);
         let taken = self
             .child
@@ -495,13 +454,17 @@ fn decode_exit(buf: [u8; 5]) -> Result<i32, CriError> {
 }
 
 /// `Result` を待つ専用スレッドの本体。予期しない frame・受信失敗は helper を kill して内部エラーにする。
+///
+/// 要求元の異常終了（SUP-6・SEC-1・REPAIR-5）を helper が検知する前提の契約: 結果を受けるまで（exec を続けたい間は）channel の
+/// 自分の側を閉じず、`shutdown` もせず、端を他のプロセスへ渡さない（子プロセスへ継承させない。渡すと plugin-cri が死んでも端が
+/// 閉じず、検知できずに `hold_grace` の期限で終わる）。
 fn watch_result(
     channel: StdUnixStream,
     guard: Weak<HelperGuard>,
     mut exit_w: StdUnixStream,
     deadline: Instant,
 ) {
-    // `Spawned`（コマンドのホスト側 pid。#4316）は高々 1 回読み捨てて `Result` を待つ。CRI の Exec は pid を使わず、
+    // `Spawned`（コマンドのホスト側 pid）は高々 1 回読み捨てて `Result` を待つ。CRI の Exec は pid を使わず、
     // `ExecSession` にも置き場が無い（pid が要るのは shim v2 の経路で、そちらは `task_exec` が記録する）。
     let mut spawned_seen = false;
     let (result, code) = loop {
@@ -571,12 +534,32 @@ impl TerminalResizer for PtyResizer {
 }
 
 /// 本番の `ExecStreamLauncher`。
+///
+/// 方式:
+/// Exec ごとに supervisor の実行ファイル（plugin-cri の実体と同じディレクトリの固定名。`PATH` 探索なし）を `stream-exec` で起動して
+/// 単一スレッドの helper にし、bin は保持役と同じ共通口（`pod_holder::open_supervisor_beside`）で検査し検証済み fd で exec する（PLUG-11）。
+/// コマンドは helper が supervisor の既存の exec 入口（namespace・cgroup・rlimit・capability・NNP・Landlock・seccomp の段）を通して
+/// 実行するため、本 crate は分離を広げない（SEC-1）。パスを持たない socketpair（helper の fd 0）で次をやり取りする。
+/// 1. 要求された stdio の端（`UnixStream::pair` の片側）を `SCM_RIGHTS` で渡す（`send_stdio_handover`。tty のときは送らない。mask 0 は契約）
+/// 2. helper が `Started` を返す（exec の子 cgroup の通知後）。tty のときは続けて `PtyMaster`（ちょうど 1 回）、その後 `Spawned`（高々 1 回）、
+///    最後に `Result`。順序違反（`Started` 前の `PtyMaster`・`Spawned`、tty で `Started` の次が `PtyMaster` でない、`Result` 待ちの間の
+///    重複または非 tty の `PtyMaster`）は拒否し helper を kill する（SEC-1）
+/// 3. 専用 std スレッドが `Result` を待ち、終了コードを std の `UnixStream::pair` 経由で tokio 側へ渡す（`log_attach` と同じ橋渡し）
+///
+/// 後始末（REPAIR-5）:
+/// [`ExecSession`] の `exit` future を drop する（終了・切断・期限切れ）と、持ち主の `HelperGuard` が helper を SIGKILL する（呼び出しスレッドは
+/// ブロックしない）。helper の channel が閉じると supervisor の `exec_guard` が通知済みの exec 子 cgroup を回収する。回収できない helper は専用スレッドが `REAP_BUDGET` まで `try_wait` し、期限後は Child を保持一覧へ移して（落とさない）、
+/// 数が上限に達したら新しい exec を `RESOURCE_EXHAUSTED` にする。[`SupervisorExecLauncher::shutdown_all`] は停止時に追跡中の全 helper を kill し、
+/// 停止後の `launch` は拒否し、登録の競合で漏れた helper も直ちに止める。要求元の異常終了（SUP-6・SEC-1）: plugin-cri が SIGKILL 等で死んでも、
+/// helper は fd 0 の channel の切断（`POLLHUP`・`POLLRDHUP`。`supervisor` の `stream_exec::channel::requester_gone`）を見て、
+/// コマンドを止めて回収してから 2 秒程度で終わる（要求元側の契約は `watch_result` の doc）。
+/// インスタンスの照合（CRI-5・CORE-1）は `launch_blocking` の doc。
 pub struct SupervisorExecLauncher {
     state_root: PathBuf,
     store: Arc<dyn StateStore>,
     spawner: Arc<dyn HelperSpawner>,
     shared: Arc<Shared>,
-    /// helper の fd 2 の診断の転送先（既定は共有の stderr sink。#4171）。
+    /// helper の fd 2 の診断の転送先（既定は共有の stderr sink）。
     diag_sink: LineSink,
 }
 
@@ -603,7 +586,7 @@ impl SupervisorExecLauncher {
         self
     }
 
-    /// fd 2 の読み手が全て終わるまで最大 `timeout` 待ち、残った数を返す（終了時に上限つきで呼ぶ。REPAIR-5・#4171）。
+    /// fd 2 の読み手が全て終わるまで最大 `timeout` 待ち、残った数を返す（終了時に上限つきで呼ぶ。REPAIR-5）。
     pub fn wait_diagnostics_idle(&self, timeout: Duration) -> usize {
         self.shared.diag.wait_idle(timeout)
     }
@@ -637,6 +620,12 @@ impl SupervisorExecLauncher {
     }
 
     /// 状態を照合して helper を起動し、`Started`（tty なら `PtyMaster` も）まで進める。ブロッキング。
+    ///
+    /// インスタンスの照合（CRI-5・SEC-1・CORE-1）: `store.get` の直後、Running・pid の確認より前に、`ExecLaunch::instance`
+    /// （URL 発行時に実行層が報告した値）と record の識別子を `instance_matches` で比べる。不一致（値違い・片側だけ `None`）は
+    /// helper を起動せず `FAILED_PRECONDITION`（`MSG_EXEC_INSTANCE_CHANGED`）で拒否する。pid も同じ record から取るため TOCTOU は無い。
+    /// この拒否は cri 側で `ExecStreamOutcome::InstanceChanged`（`cri.exec.instance_changed`）として他の起動失敗と区別して計装される（REPAIR-4）。
+    /// 保護されない残余: 両側とも `None`（識別子を報告しない実装・記録の無い旧い `state.json`）は判定できないので通す。
     fn launch_blocking(
         &self,
         req: &ExecLaunch,
@@ -679,7 +668,7 @@ impl SupervisorExecLauncher {
                 }
             })?;
         // 作り直されたコンテナでは同一性がもう成り立たないため、Running・pid の確認より先に照合する。pid も
-        // 同じ record から取るので、照合と pid の間に TOCTOU は無い。helper の起動前に返す（#4286・CRI-5・SEC-1・CORE-1）。
+        // 同じ record から取るので、照合と pid の間に TOCTOU は無い。helper の起動前に返す（CRI-5・SEC-1・CORE-1）。
         if !instance_matches(
             req.instance,
             record.instance().map(ContainerInstance::value),
@@ -696,7 +685,7 @@ impl SupervisorExecLauncher {
             return Err(cancelled());
         }
         // tty のときは stdio の fd を送らない（mask 0。契約: コマンドの fd 0〜2 は pty の slave になり、
-        // `with_tty()` と helper の引数解析が mask 0 を強制する。ホストの fd をコンテナへ渡さない。SEC-1・#4417）。
+        // `with_tty()` と helper の引数解析が mask 0 を強制する。ホストの fd をコンテナへ渡さない。SEC-1）。
         let mask = if req.tty {
             StdioMask::from_presence(false, false, false)
         } else {
@@ -710,7 +699,7 @@ impl SupervisorExecLauncher {
             mask,
             req.cmd.clone(),
         )
-        // tty のときは `--tty` を付ける（mask 0 のときだけ成功する。#4417）。
+        // tty のときは `--tty` を付ける（mask 0 のときだけ成功する）。
         .and_then(|a| if req.tty { a.with_tty() } else { Ok(a) })
         .map_err(|_| CriError::invalid_argument("exec request was rejected"))?;
 
@@ -822,8 +811,8 @@ impl SupervisorExecLauncher {
                     Ok(_) => CriError::internal("exec ended before it started"),
                 });
             }
-            // この経路は `Signal` を送らないので、`SignalAck` が来るのは想定外（#4282。想定外の frame として失敗にする）。
-            // `Spawned` が `Started` より前に来るのも順序違反（#4316）。
+            // この経路は `Signal` を送らないので、`SignalAck` が来るのは想定外（想定外の frame として失敗にする）。
+            // `Spawned` が `Started` より前に来るのも順序違反。
             Ok(
                 HelperMessage::PtyMaster(_)
                 | HelperMessage::SignalAck { .. }
@@ -835,7 +824,7 @@ impl SupervisorExecLauncher {
         }
         let pty = if req.tty {
             match recv_from_helper(&channel, started_deadline) {
-                // 検証は受信側（`recv_from_helper`）が済ませる。受信の失敗で戻ると channel を drop し再利用しない（#4100）。
+                // 検証は受信側（`recv_from_helper`）が済ませる。受信の失敗で戻ると channel を drop し再利用しない。
                 Ok(HelperMessage::PtyMaster(master)) => Some(master),
                 Err(ChannelError::NotPtyMaster) => {
                     return Err(CriError::internal("exec pty is invalid"));
@@ -927,6 +916,14 @@ fn bridge_pty(master: &PtyMaster) -> Result<(StdUnixStream, StdUnixStream), CriE
 }
 
 impl ExecStreamLauncher for SupervisorExecLauncher {
+    /// 未実装・簡易実装・残余（REPAIR-3）:
+    /// - tty は提供済み。本番の spawner は能力 `tty = true` で `--tty` を付けて起動し、`PtyMaster` の検証と resize の転送を受け側が担う
+    ///   （`WindowSize` の 0 行・0 列はそのまま渡す。カーネルは受け付け、害が無い）。
+    /// - helper の fd 1 は `/dev/null`。fd 2 は AF_UNIX の socketpair で受け、上限つきで固定語彙の構造化ログへ転送する（[`diagnostics`]。REPAIR-4）。
+    /// - セッションは最長 `MAX_EXEC_HOLD_SECS`（1 時間）で helper が止める（kubelet の idle 4 時間より短い）。
+    /// - 同時セッション 64・回収できない helper の保持 8 は暫定値。見直す条件は、実機の確認（#3730）か運用で `RESOURCE_EXHAUSTED` を観測したとき、
+    ///   または `StreamingConfig::max_connections` の既定を変えるとき。
+    /// - 異常終了の検知に残る窓: listener の受け渡し前・通知処理中の最大 5 秒の遅れ・channel の端の漏れ（helper の doc を参照）。
     fn launch(
         &self,
         req: ExecLaunch,

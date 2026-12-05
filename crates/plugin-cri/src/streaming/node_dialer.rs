@@ -1,31 +1,10 @@
-//! NODE ネットワーク（hostNetwork）の pod 向け `PortForwardDialer` の本番実装（CRI-6・SEC-1・REPAIR-3・REPAIR-5・#3755）。
+//! NODE ネットワーク（hostNetwork）の pod 向け `PortForwardDialer` の本番実装（CRI-6・SEC-1・REPAIR-3・REPAIR-5）。
 //!
 //! 呼び出し元: cri の `PortForwardHandler`（Upgrade 後のセッション）が `spawn_blocking` 上で呼ぶ。`production_stream_dispatcher`
 //! が `PortForwardHandler` へ注入する。cri はホストの loopback へつなぐ実装を持たない設計のため（URL を知る者に
 //! ホストのローカルサービスを晒す経路になる）、NODE に限って plugin-cri だけがここに置く。
 //!
-//! # 接続先（SEC-1・#4575）
-//! 可変なのはポート番号だけで、アドレスは定数 `127.0.0.1`、失敗したら `::1` の 2 つに固定する（`LOOPBACK_ADDRS`）。
-//! 要求の文字列・HTTP ヘッダ・sandbox の記録からアドレスを組み立てない。期限（呼び出し側の `dial_timeout`）は 2 回の
-//! 試行で 1 つを共有し延ばさない。IPv4 の失敗が期限切れ、または残りが 0 のときは IPv6 を試さない。両方失敗したときは
-//! 理由を問わず `UNAVAILABLE "port forward dial failed"`、どちらかが期限切れなら `TIMEOUT "port forward dial timed out"`
-//! （POD の netns-dial helper〔#4572〕と同じ写像）。成功後は `peer_addr` が接続した宛先と完全一致することを多層防御として
-//! 確かめる（`::ffff:127.0.0.1` などの写像アドレスは正規化せず拒否する）。
-//!
-//! 承認の範囲: 「IPv4 で失敗したら `::1` でつなぎ直す・宛先は 2 つに固定・期限は延ばさない」は #4116 の項目 2 の
-//! オーナー判断（2026-11-12。containerd の `tcp4` の次に `tcp6` を試す挙動に合わせる）。両方失敗したときの理由の選び方、
-//! peer の完全一致への締め込み、net の内部関数を公開せず本モジュールに小さく持つことは Agent の判断で、オーナーの承認は
-//! 得ていない。
-//!
-//! # POD ネットワーク（REPAIR-3）
-//! 本 dialer は POD の target を `UNIMPLEMENTED` で断る（RPC 時にも cri が断る多層防御）。pod の netns 内の loopback への
-//! 接続は `PodNetnsDialer`（#4484。保持役の fd と `netns-dial` helper）が担い、結線は #4486 で済み（`ProductionPortForward::pod_network`）、実機の通しは `tests/cri_exec_real.rs` の段 F で照合済み（#4487）。
-//!
-//! # 残余
-//! hostNetwork の pod の port-forward はホストの loopback 上の任意のサービスへ届く。これは hostNetwork の性質で、
-//! 認可は単回トークンの URL（TTL 60 秒）と kubelet / apiserver が担う。URL 発行後に sandbox が消えても dialer は
-//! 記録を照合しない（トークンの TTL とセッションの idle の期限で有界）。`::1` を試すため、`::1` だけで待ち受ける
-//! ホストのサービスにも届く（containerd と同じ挙動。認可は変わらない）。
+//! 接続先（SEC-1）・承認の範囲・POD ネットワークの扱い（REPAIR-3）・残余は `NodeLoopbackDialer` の doc。
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -92,6 +71,28 @@ fn dial_loopback_with<T>(
 }
 
 /// host の loopback の指定ポートへ期限つきで接続する dialer。
+///
+/// 接続先（SEC-1）:
+/// 可変なのはポート番号だけで、アドレスは定数 `127.0.0.1`、失敗したら `::1` の 2 つに固定する（`LOOPBACK_ADDRS`）。
+/// 要求の文字列・HTTP ヘッダ・sandbox の記録からアドレスを組み立てない。期限（呼び出し側の `dial_timeout`）は 2 回の
+/// 試行で 1 つを共有し延ばさない。IPv4 の失敗が期限切れ、または残りが 0 のときは IPv6 を試さない。両方失敗したときは
+/// 理由を問わず `UNAVAILABLE "port forward dial failed"`、どちらかが期限切れなら `TIMEOUT "port forward dial timed out"`
+/// （POD の netns-dial helper と同じ写像）。成功後は `peer_addr` が接続した宛先と完全一致することを多層防御として
+/// 確かめる（`::ffff:127.0.0.1` などの写像アドレスは正規化せず拒否する）。
+///
+/// 承認の範囲: 「IPv4 で失敗したら `::1` でつなぎ直す・宛先は 2 つに固定・期限は延ばさない」はオーナー判断（#4116 の項目 2。
+/// containerd の `tcp4` の次に `tcp6` を試す挙動に合わせる）。両方失敗したときの理由の選び方、peer の完全一致への締め込み、
+/// net の内部関数を公開せず本モジュールに小さく持つことは Agent の判断で、オーナーの承認は得ていない。
+///
+/// POD ネットワーク（REPAIR-3）:
+/// 本 dialer は POD の target を `UNIMPLEMENTED` で断る（RPC 時にも cri が断る多層防御）。pod の netns 内の loopback への
+/// 接続は `PodNetnsDialer`（保持役の fd と `netns-dial` helper）が担い、結線は `ProductionPortForward::pod_network`。
+///
+/// 残余:
+/// hostNetwork の pod の port-forward はホストの loopback 上の任意のサービスへ届く。これは hostNetwork の性質で、
+/// 認可は単回トークンの URL（TTL 60 秒）と kubelet / apiserver が担う。URL 発行後に sandbox が消えても dialer は
+/// 記録を照合しない（トークンの TTL とセッションの idle の期限で有界）。`::1` を試すため、`::1` だけで待ち受ける
+/// ホストのサービスにも届く（containerd と同じ挙動。認可は変わらない）。
 #[derive(Debug, Clone)]
 pub struct NodeLoopbackDialer {
     connect: Connector,
@@ -366,7 +367,7 @@ mod tests {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080)
     }
 
-    /// CRI-6・NET-3・#4575: IPv4 が成功したら IPv6 は試さない。
+    /// CRI-6・NET-3: IPv4 が成功したら IPv6 は試さない。
     #[test]
     fn cri6_net3_4575_ipv4_success_does_not_try_ipv6() {
         let (out, calls) = run(vec![Ok(())], vec![1000]);
@@ -374,7 +375,7 @@ mod tests {
         assert_eq!(calls, vec![(v4(), Duration::from_millis(1000))]);
     }
 
-    /// CRI-6・NET-3・#4575: IPv4 拒否の後、残りの期間で `::1` へ接続する。
+    /// CRI-6・NET-3: IPv4 拒否の後、残りの期間で `::1` へ接続する。
     #[test]
     fn cri6_net3_4575_ipv4_refused_then_ipv6_success_uses_remaining() {
         let (out, calls) = run(
@@ -391,7 +392,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#4575: IPv4 で期限切れなら IPv6 を試さない。
+    /// REPAIR-5: IPv4 で期限切れなら IPv6 を試さない。
     #[test]
     fn repair5_4575_ipv4_timeout_does_not_try_ipv6() {
         let (out, calls) = run(vec![err(io::ErrorKind::TimedOut)], vec![1000]);
@@ -399,7 +400,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
     }
 
-    /// REPAIR-5・#4575: 残りが 0 なら IPv6 を試さない。
+    /// REPAIR-5: 残りが 0 なら IPv6 を試さない。
     #[test]
     fn repair5_4575_zero_remaining_skips_ipv6() {
         let (out, calls) = run(vec![err(io::ErrorKind::ConnectionRefused)], vec![1000, 0]);
@@ -407,7 +408,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
     }
 
-    /// CRI-6・NET-3・#4575: 両方失敗したときの分類（POD の helper と同じ写像）。
+    /// CRI-6・NET-3: 両方失敗したときの分類（POD の helper と同じ写像）。
     #[test]
     fn cri6_net3_4575_both_fail_mapping() {
         use io::ErrorKind as K;
@@ -450,7 +451,7 @@ mod tests {
         panic!("precondition: could not bind an IPv6-only loopback listener");
     }
 
-    /// CRI-6・NET-3・#4575: `::1` だけで待ち受ける listener へ届き、往復できる（実ソケット）。
+    /// CRI-6・NET-3: `::1` だけで待ち受ける listener へ届き、往復できる（実ソケット）。
     #[test]
     fn cri6_net3_4575_falls_back_to_ipv6_loopback() {
         let (l, _v4) = ipv6_only_listener();
@@ -494,7 +495,7 @@ mod tests {
         assert_eq!(peer, s.local_addr().expect("local"));
     }
 
-    /// CRI-6・#4575: 両方で待ち受けるときは IPv4 を優先する。
+    /// CRI-6: 両方で待ち受けるときは IPv4 を優先する。
     #[test]
     fn cri6_net3_4575_prefers_ipv4_when_both_listen() {
         let (v4l, _v6l) = (0..20)
@@ -524,7 +525,7 @@ mod tests {
         TcpStream::connect_timeout(&other, t)
     }
 
-    /// SEC-1・#4575: 接続した宛先と peer が一致しなければ拒否する（完全一致の照合が効いていること）。
+    /// SEC-1: 接続した宛先と peer が一致しなければ拒否する（完全一致の照合が効いていること）。
     #[test]
     fn sec1_4575_peer_mismatch_is_rejected() {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");

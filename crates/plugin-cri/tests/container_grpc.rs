@@ -1,43 +1,39 @@
 //! Container 系 RPC と ImageService の UDS＋gRPC 境界越しの結合試験
-//! （TASK-114.3.2・#850・#2592・PLUG-1・PLUG-2・PLUG-12・CRI-2・CRI-3・CRI-7・REPAIR-5・REPAIR-12）。
+//! （TASK-114.3.2・PLUG-1・PLUG-2・PLUG-12・CRI-2・CRI-3・CRI-7・REPAIR-5・REPAIR-12）。
 //!
 //! 3 段で確かめる。
 //!
 //! - 段 A（既定の集合・root 不要・ネットワーク不要）: 実バイナリ `fandhe-container-plugin-cri` を絶対パスで spawn し（PATH 探索なし）、
 //!   同じ UDS で `ImageService` がサーブされていること（`ListImages`・`ImageStatus`・`PullImage` の入力検証）と、Container 系 RPC が
-//!   境界を越えて届き成功することを具体値で固定する。バイナリが起動して作った状態ルートの `.cri/images` に、偽のレジストリクライアントで
-//!   pull 済みキャッシュを用意し、image ID（`sha256:<hex>`）で CreateContainer → Status → Remove まで通す。タグの解決は在庫が
-//!   プロセス内だけで、CI ではレジストリへ出られないため、ここでは「未知のタグは `NOT_FOUND`（半端な記録を残さない）」で照合し、
-//!   成功側は段 C に置く。あわせて `Version`・`UpdateRuntimeConfig`（#2896）の応答も境界越しに具体値で照合する。
-//! - 段 B: 同じ `server::serve`（実 UDS・peer UID 検証つき）にフェイクの実行層を注入した `CriRuntimeService` を載せ、
-//!   PodSandbox 作成からコンテナの作成・起動・停止・削除・サンドボックスの停止・削除までの一連が `connect_uds_channel` 越しに
-//!   成功することを確かめる。
+//!   境界を越えて届き成功することを具体値で固定する。状態ルートの `.cri/images` に偽のレジストリクライアントで pull 済みキャッシュを
+//!   用意し、image ID（`sha256:<hex>`）で CreateContainer → Status → Remove まで通す。CI ではレジストリへ出られないため、タグの解決は
+//!   「未知のタグは `NOT_FOUND`（半端な記録を残さない）」で照合し、成功側は段 C に置く。`Version`・`UpdateRuntimeConfig` の応答も具体値で照合する。
+//! - 段 B: 同じ `server::serve`（実 UDS・peer UID 検証つき）にフェイクの実行層を注入した `CriRuntimeService` を載せ、PodSandbox 作成から
+//!   コンテナの作成・起動・停止・削除・サンドボックスの停止・削除までの一連が `connect_uds_channel` 越しに成功することを確かめる。
 //! - 段 C（`#[ignore]`・実機前提）: 本番バイナリで `PullImage`（実レジストリ）→ タグで CreateContainer → Start → Stop → Remove →
 //!   サンドボックスの停止・削除まで通す。理由と前提は該当の試験の doc コメントを参照（`AGENTS.md`「実機前提テスト」）。
-//! - 段 E（`#[ignore]`・実機前提。#3225）: running のコンテナを残して plugin-cri だけを SIGKILL し、同じ（本物の）状態ルートで
-//!   起動し直した後の再採用（running のまま・要約行・壊れた記録）と、Stop・Remove・サンドボックスの停止・削除までを通す。
+//! - 段 E（`#[ignore]`・実機前提）: running のコンテナを残して plugin-cri だけを SIGKILL し、同じ（本物の）状態ルートで起動し直した後の
+//!   再採用（running のまま・要約行・壊れた記録）と、Stop・Remove・サンドボックスの停止・削除までを通す。
 //!
 //! ハーネス（TempDir・ChildGuard・接続待ち）は `pod_sandbox_grpc.rs` と同じもの（試験 crate 間でモジュールを共有できないため複製）。
-//! 段 A のキャッシュ用の偽クライアント・tar の組み立ては `crates/cri/tests/bundle_image_rootfs.rs` を最小化して写したもの
-//! （sha256 は oci の `Digest::sha256_of`）。段 B のフェイクは `crates/cri/tests/adapter_integration.rs` の `LifecycleRuntime` を
-//! 最小化して写したもの。待ちはすべて期限つき。
+//! 段 A の偽クライアント・tar は `crates/cri/tests/bundle_image_rootfs.rs`、段 B のフェイクは `crates/cri/tests/adapter_integration.rs` の
+//! `LifecycleRuntime` を最小化して写したもの。待ちはすべて期限つき。
 //!
-//! Linux 限定の理由: `CriPluginBackends::production()` の既定の状態ルートは Linux（ゲスト）でだけ
-//! 定義され、macOS / Windows では `Unimplemented` になるため（`tests/adapter.rs` と同じ扱い。黙って通すのではなく
-//! この明示を残す）。段 B も試験の構成を揃えるため Linux 限定にする。
+//! Linux 限定の理由: `CriPluginBackends::production()` の既定の状態ルートは Linux（ゲスト）でだけ定義され、macOS / Windows では
+//! `Unimplemented` になるため（`tests/adapter.rs` と同じ扱い）。段 B も試験の構成を揃えるため Linux 限定にする。
 
 #![cfg(target_os = "linux")]
 
-// 残骸・PID 再利用と衝突しない排他作成の補助（REPAIR-12・#3435）。
+// 残骸・PID 再利用と衝突しない排他作成の補助（REPAIR-12）。
 #[path = "../../net/tests/support/exclusive_dir.rs"]
 mod exclusive_dir;
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
-// 実機前提試験の失敗後の残骸の回収（#4142・#4285）。取り込む試験ごとに使う項目が異なる。
+// 実機前提試験の失敗後の残骸の回収。取り込む試験ごとに使う項目が異なる。
 #[path = "support/cri_real_reclaim.rs"]
 mod reclaim;
-// shim_v2_*_real の一意な ID とおとりの部品。harness = false の試験では自己照合が走らないため、既定の集合のここで走らせる（#4285）。
+// shim_v2_*_real の一意な ID とおとりの部品。harness = false の試験では自己照合が走らないため、既定の集合のここで走らせる。
 #[path = "support/shim_real_unique.rs"]
 mod shim_unique;
 
@@ -84,7 +80,7 @@ use tonic::transport::Channel;
 const BIN: &str = env!("CARGO_BIN_EXE_fandhe-container-plugin-cri");
 const WATCHDOG: Duration = Duration::from_secs(60);
 /// `reclaim_restarting` を包む試験の期限。内部は回収 2 回（各 `CLEANUP_BUDGET`）と起動し直しを行うため、
-/// 回収 2 回分に起動し直しの余裕 60 秒を足す。ステップ・試験バイナリの期限（300 秒）より小さく、層の順序は崩さない（#4326・REPAIR-5）。
+/// 回収 2 回分に起動し直しの余裕 60 秒を足す。ステップ・試験バイナリの期限（300 秒）より小さく、層の順序は崩さない（REPAIR-5）。
 const RESTART_WATCHDOG: Duration = Duration::from_secs(2 * reclaim::CLEANUP_BUDGET.as_secs() + 60);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(10);
 const RPC_DEADLINE: Duration = Duration::from_secs(5);
@@ -99,7 +95,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        // 残骸・PID 再利用との衝突を避ける排他作成（既存のパスは消さず連番を進める。REPAIR-12・#3435）。
+        // 残骸・PID 再利用との衝突を避ける排他作成（既存のパスは消さず連番を進める。REPAIR-12）。
         // 別 UID（root）の `#[ignore]` の場面を持つ試験があるため、予測できる名前を消す補助は使わない。
         Self(exclusive_dir::create(&format!("fccg-{tag}")).expect("create temp dir"))
     }
@@ -148,10 +144,10 @@ fn spawn_server(sock: &Path, xdg: &Path) -> ChildGuard {
         .arg(sock)
         .env_clear()
         .env("XDG_RUNTIME_DIR", xdg)
-        // 既定の集合では本番の保持役（AppArmor の緩和と supervisor の bin が要る）を注入しない。実機前提の試験は注入する（H6・#2877）。
+        // 既定の集合では本番の保持役（AppArmor の緩和と supervisor の bin が要る）を注入しない。実機前提の試験は注入する（H6）。
         .env("FANDHE_CONTAINER_TEST_POD_HOLDER", "off")
         // userns を作れない環境でも既定の集合が通るよう、展開設定を 1 対 1（Keep + PreserveIfOwnerMapped）に固定する。
-        // 範囲写像の helper 展開は userns_helper_real と実機前提の試験が担う（#4801）。
+        // 範囲写像の helper 展開は userns_helper_real と実機前提の試験が担う。
         .env("FANDHE_CONTAINER_TEST_EXTRACT_IDENTITY", "single-id")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -463,7 +459,7 @@ fn pull_fixture_image(cache_dir: &Path) -> String {
     };
     let hex = |d: &Digest| d.as_str().trim_start_matches("sha256:").to_owned();
     let blobs = HashMap::from([(hex(&config_digest), config), (hex(&layer_digest), layer)]);
-    // プラグイン本体（spawn_server が 1 対 1 に固定）と同じ展開設定で pull する（記録の照合が一致する。#4801）。
+    // プラグイン本体（spawn_server が 1 対 1 に固定）と同じ展開設定で pull する（記録の照合が一致する）。
     let mut pull = PullConfig::new(cache_dir).expect("pull config");
     let (uid, gid) = {
         use std::os::unix::fs::MetadataExt;
@@ -512,7 +508,7 @@ async fn pull_image(
 }
 
 /// 段 C 専用の `PullImage`。`call_with_deadline`（`PluginError` へ写してメタデータを捨てる）を通さず、
-/// 生の `tonic::Status` を返してレジストリの HTTP 状態（トレーラーメタデータ。#2898）を読めるようにする（#2966）。
+/// 生の `tonic::Status` を返してレジストリの HTTP 状態（トレーラーメタデータ）を読めるようにする。
 /// 期限切れは `DEADLINE_EXCEEDED` の固定文言の `Status` へ写す。
 async fn pull_image_raw(
     c: &mut ImageServiceClient<Channel>,
@@ -530,14 +526,14 @@ async fn pull_image_raw(
     }
 }
 
-/// `pull_image_raw` の失敗を、HTTP 状態の区分つきの固定の 1 行にする（#2966・CRI-3・REPAIR-4）。
+/// `pull_image_raw` の失敗を、HTTP 状態の区分つきの固定の 1 行にする（CRI-3・REPAIR-4）。
 /// 429 は Docker Hub の匿名 pull の rate limit と分かる専用の行にする。生の message・参照・URL は出さない
 /// （`status.message()` を読まない）。
 fn pull_failure_line(status: &tonic::Status) -> String {
     pull_failure_line_for("production_binary_full_lifecycle_real", status)
 }
 
-/// `pull_failure_line` の試験名つき版（#3225。再起動の実機前提試験も同じ書式の固定行を出す）。
+/// `pull_failure_line` の試験名つき版（再起動の実機前提試験も同じ書式の固定行を出す）。
 fn pull_failure_line_for(test: &str, status: &tonic::Status) -> String {
     use fandhe_container_cri::error::registry_http_status_from_metadata;
     use fandhe_container_cri::instrument::{RegistryHttpClass, code_name};
@@ -559,7 +555,7 @@ fn pull_failure_line_for(test: &str, status: &tonic::Status) -> String {
     }
 }
 
-/// 失敗行の書式の固定（#2966・CRI-3）。既定の集合で回り、実レジストリを要しない。
+/// 失敗行の書式の固定（CRI-3）。既定の集合で回り、実レジストリを要しない。
 #[test]
 fn cri3_pull_failure_line_identifies_rate_limit() {
     use fandhe_container_cri::error::REGISTRY_HTTP_STATUS_METADATA_KEY;
@@ -611,7 +607,7 @@ fn cri3_pull_failure_line_identifies_rate_limit() {
 /// `Status` を UDS＋gRPC 越しに呼び、実行層ありで pod network 無しの構成の応答を具体値で照合する
 /// （`RuntimeReady`=true・`NetworkReady`=false〔`NetworkPluginNotReady`〕・既定ハンドラ 1 件・features・空の `info`）。
 /// 本番は core の network namespace の join が未実装で `with_pod_network` を差さないため、段 A も同じ値になる
-/// （CRI-1・CRI-2・#2830・`docs/design/cri-status-rpc.md`）。
+/// （CRI-1・CRI-2・`docs/design/cri-status-rpc.md`）。
 async fn assert_status_runtime_ready_network_not_ready(c: &mut Client, verbose: bool) {
     let resp = call_with_deadline(c.status(cri::StatusRequest { verbose }), RPC_DEADLINE)
         .await
@@ -656,7 +652,7 @@ async fn assert_status_runtime_ready_network_not_ready(c: &mut Client, verbose: 
     assert!(resp.info.is_empty());
 }
 
-/// `Version` と `UpdateRuntimeConfig` を UDS＋gRPC 越しに呼び、具体値で照合する（CRI-1・CRI-2・#2896・
+/// `Version` と `UpdateRuntimeConfig` を UDS＋gRPC 越しに呼び、具体値で照合する（CRI-1・CRI-2・
 /// `docs/design/cri-status-rpc.md`）。kubelet は `version == "0.1.0"` でなければ起動しない。
 async fn assert_version_and_update_runtime_config(c: &mut Client) {
     let v = call_with_deadline(
@@ -756,7 +752,7 @@ async fn container_rpcs_reach_the_plugin_binary() {
         assert_eq!(id.len(), 64);
         let st = container_status(&mut c, &id).await.expect("status");
         assert_eq!(st.state, cri::ContainerState::ContainerCreated as i32);
-        // 在庫に無い image ID の指定なので digest 参照は無く、image_ref も image ID（#2831・CRI-2・OCI-1）。
+        // 在庫に無い image ID の指定なので digest 参照は無く、image_ref も image ID（CRI-2・OCI-1）。
         assert_eq!(st.image_id, image_id);
         assert_eq!(st.image_ref, image_id);
         assert_eq!(list_containers_len(&mut c).await, 1);
@@ -791,7 +787,7 @@ async fn container_rpcs_reach_the_plugin_binary() {
 struct FakeRuntime {
     calls: Mutex<Vec<String>>,
     states: Mutex<HashMap<String, ContainerState>>,
-    /// `start` の遅延（ミリ秒。0 = なし）。実行中の RPC を作って停止の契約を試す段 E 用（#3226）。
+    /// `start` の遅延（ミリ秒。0 = なし）。実行中の RPC を作って停止の契約を試す段 E 用。
     start_delay_ms: std::sync::atomic::AtomicU64,
 }
 
@@ -1017,7 +1013,7 @@ async fn container_lifecycle_crosses_the_uds_grpc_boundary() {
     .expect("watchdog");
 }
 
-/// 回収を実行し、plugin が死んでいた（終了済み・到達不能）なら同じ状態ルートで起動し直して回収し直す（#4285）。
+/// 回収を実行し、plugin が死んでいた（終了済み・到達不能）なら同じ状態ルートで起動し直して回収し直す。
 /// 旧 plugin が生きたまま到達不能だと `.cri/@instance.lock` を握り続けるため、新 plugin の起動前に旧 guard を drop
 /// （kill と回収）して lock を解放してから spawn する。両試行の後始末で共通に使う。
 async fn reclaim_restarting_dead_plugin(
@@ -1037,7 +1033,7 @@ async fn reclaim_restarting_dead_plugin(
     let slot = std::cell::RefCell::new(Some(guard));
     // 起動し直したときの新しい Channel（呼び出し元が ImageService のクライアントを作り直す）。
     let fresh = std::cell::RefCell::new(None);
-    // 判断と回収 2 回は共有部品（#4326）。起動し直すときだけ、旧 guard を drop（kill と回収）してから新しい guard を入れる。
+    // 判断と回収 2 回は共有部品。起動し直すときだけ、旧 guard を drop（kill と回収）してから新しい guard を入れる。
     let rr = reclaim::reclaim_restarting(
         &mut c,
         ledger,
@@ -1132,7 +1128,7 @@ async fn image_status_by_tag(images: &mut ImageServiceClient<Channel>) -> Option
     .image
 }
 
-/// `production_binary_full_lifecycle_real` の本体 1 試行（#4285）。同じ metadata・トークンで何度走らせても、前の試行の記録が
+/// `production_binary_full_lifecycle_real` の本体 1 試行。同じ metadata・トークンで何度走らせても、前の試行の記録が
 /// 回収されていなければ `ALREADY_EXISTS` で落ちる。`inject` のときは Start と Running の確認の直後に固定文言で panic する。
 /// 作った ID は台帳へ登録し、Remove に成功したら外す。`guarded` の `tokio::spawn` で走らせるため `'static + Send`。
 async fn full_lifecycle_scenario(
@@ -1204,7 +1200,7 @@ async fn full_lifecycle_scenario(
     if inject {
         panic!("{}", reclaim::injected_message(FULL_TEST));
     }
-    // 解決結果の報告（#2831）: image_id は PullImage の image_ref と同じ（proto の MUST）、image_ref は digest 参照。
+    // 解決結果の報告: image_id は PullImage の image_ref と同じ（proto の MUST）、image_ref は digest 参照。
     assert_eq!(st.image_id, image_ref);
     let repo = FULL_IMAGE.rsplit_once(':').map_or(FULL_IMAGE, |(r, _)| r);
     assert!(
@@ -1216,7 +1212,7 @@ async fn full_lifecycle_scenario(
         st.image_ref
     );
 
-    // 段 R（CRI-1・CRI-2・OCI-7・#4651）: 参照が残る間の RemoveImage は拒否され、在庫に残る。
+    // 段 R（CRI-1・CRI-2・OCI-7）: 参照が残る間の RemoveImage は拒否され、在庫に残る。
     let err = remove_image_by_tag(&mut images)
         .await
         .expect_err("RemoveImage must be rejected while a container references the image");
@@ -1265,17 +1261,16 @@ async fn full_lifecycle_scenario(
     reclaim::forget_sandbox(&ledger, &sb);
 }
 
-/// 段 C（実機前提・`#[ignore]`。PLUG-1・CRI-1・CRI-2・CRI-3・#2592）: 本番バイナリ越しに、`PullImage`（実レジストリ）→
-/// 正規化タグが `ImageStatus`・`ListImages` に見える → ホストの network namespace の sandbox → **タグで** CreateContainer →
-/// StartContainer（`CONTAINER_RUNNING`）→ StopContainer（`CONTAINER_EXITED`）→ RemoveContainer → StopPodSandbox → RemovePodSandbox
-/// の一連が成功する。
-/// 段 R（CRI-1・CRI-2・OCI-7・#4651）: 参照が残る間の `RemoveImage` は `FAILED_PRECONDITION` で在庫に残り、RemoveContainer の後は
+/// 段 C（実機前提・`#[ignore]`。PLUG-1・CRI-1・CRI-2・CRI-3）: 本番バイナリ越しに、`PullImage`（実レジストリ）→ 正規化タグが
+/// `ImageStatus`・`ListImages` に見える → ホストの network namespace の sandbox → **タグで** CreateContainer → StartContainer
+/// （`CONTAINER_RUNNING`）→ StopContainer（`CONTAINER_EXITED`）→ RemoveContainer → StopPodSandbox → RemovePodSandbox の一連が成功する。
+/// 段 R（CRI-1・CRI-2・OCI-7）: 参照が残る間の `RemoveImage` は `FAILED_PRECONDITION` で在庫に残り、RemoveContainer の後は
 /// 成功して `ImageStatus` から消える。pull 済みのイメージを使い、pull の回数は変えない。
 ///
-/// 残骸の回収（#4285・#4142 と同じ 2 層）: pull は 1 回だけで、本体（[`full_lifecycle_scenario`]）を 2 回走らせる。1 回目は
-/// Start と Running の確認の直後に注入した失敗で落とし、台帳とトークン label で絞った回収が自分の 1 件ずつを消すことを具体値で
-/// 照合する。2 回目は同じ metadata・トークンで最後まで通す（回収が効いていなければ `ALREADY_EXISTS`）。回収の時点で plugin が
-/// 死んでいれば、同じ状態ルートで起動し直してから回収する。sandbox の uid と label にトークンを、label に所有者（試験名）を入れる。
+/// 残骸の回収（2 層）: pull は 1 回だけで、本体（[`full_lifecycle_scenario`]）を 2 回走らせる。1 回目は Start と Running の確認の直後に
+/// 注入した失敗で落とし、台帳とトークン label で絞った回収が自分の 1 件ずつを消すことを具体値で照合する。2 回目は同じ metadata・
+/// トークンで最後まで通す（回収が効いていなければ `ALREADY_EXISTS`）。回収の時点で plugin が死んでいれば、同じ状態ルートで起動し直して
+/// から回収する。sandbox の uid と label にトークンを、label に所有者（試験名）を入れる。
 ///
 /// `#[ignore]` の理由（既定の集合から分ける）: (1) StartContainer は supervisor 経由の本番経路で、`systemd --user` の委譲 cgroup scope の
 /// 中で動かす必要がある（Landlock ABI・user manager の private ソケット・`XDG_RUNTIME_DIR` も要る）、(2) 外向き HTTPS で実レジストリ
@@ -1283,8 +1278,8 @@ async fn full_lifecycle_scenario(
 /// （`cargo build -p fandhe-container-supervisor --bin fandhe-container-supervisor`）。試験は plugin と supervisor だけを
 /// 専用ディレクトリへ複製し、隣に特権ランチャー（`fandhe-container-launcher`）が無い構成（SUP-14 の rootful 経路に入らない）で
 /// 実行する。前提が欠けていれば skip せず失敗させる（`start_stop_delete_real` と同じ扱い）。
-/// pull の失敗時はレジストリの HTTP 状態を `production_binary_full_lifecycle_real:` で始まる固定行で出す（429 は rate limit と識別。#2966）。
-/// CI では `platform-ci`（ubuntu）が委譲スコープの中で実行する（#2818）。実機確認は人間担当（結果は #442）。実行例:
+/// pull の失敗時はレジストリの HTTP 状態を `production_binary_full_lifecycle_real:` で始まる固定行で出す（429 は rate limit と識別）。
+/// CI では `platform-ci`（ubuntu）が委譲スコープの中で実行する。実機確認は人間担当（結果は #442）。実行例:
 /// `systemd-run --user --scope -p Delegate=yes cargo test -p fandhe-container-plugin-cri --test container_grpc -- --ignored --exact production_binary_full_lifecycle_real`
 #[tokio::test]
 #[ignore = "requires systemd --user delegated scope, supervisor bin, and outbound HTTPS to a registry (CRI-1/CRI-2/CRI-3, #2592)"]
@@ -1311,7 +1306,7 @@ async fn production_binary_full_lifecycle_real() {
         let mut c = RuntimeServiceClient::new(ch.clone());
         let mut images = ImageServiceClient::new(ch.clone());
 
-        // 失敗時はレジストリの HTTP 状態を固定行で出す（429 は rate limit と分かる。#2966）。成否の判定は変えない。
+        // 失敗時はレジストリの HTTP 状態を固定行で出す（429 は rate limit と分かる）。成否の判定は変えない。
         let image_ref = match pull_image_raw(&mut images, FULL_IMAGE, PULL_DEADLINE).await {
             Ok(r) => r,
             Err(st) => {
@@ -1448,7 +1443,7 @@ async fn production_binary_full_lifecycle_real() {
     .await
     .expect("watchdog");
 }
-// ---- 段 D: 同じ状態ルートで 2 回起動する再起動（R9 #2938。CRI-1・CRI-2・CORE-1・REPAIR-4・REPAIR-5）----
+// ---- 段 D: 同じ状態ルートで 2 回起動する再起動（R9・CRI-1・CRI-2・CORE-1・REPAIR-4・REPAIR-5）----
 
 /// 子を kill して回収し、そこまでの stderr 全体を返す（読み手は別スレッドで期限つき。pipe を詰まらせない）。
 fn kill_and_collect_stderr(mut guard: ChildGuard) -> String {
@@ -1467,7 +1462,7 @@ fn kill_and_collect_stderr(mut guard: ChildGuard) -> String {
     rx.recv_timeout(REAP_GRACE).unwrap_or_default()
 }
 
-/// 停止シグナルを送って正常停止を待ち、終了コード 0 を確かめて stderr 全体を返す（全体の期限つき。#3226・REPAIR-5）。
+/// 停止シグナルを送って正常停止を待ち、終了コード 0 を確かめて stderr 全体を返す（全体の期限つき。REPAIR-5）。
 async fn terminate_and_collect_stderr(mut guard: ChildGuard, signal: &str) -> String {
     let pid = guard.0.id().to_string();
     let mut kill = Command::new("kill");
@@ -1589,7 +1584,7 @@ async fn cri1_cri2_core1_records_survive_plugin_restart() {
         assert!(!records_dir(&xdg.0, "sandboxes").join(format!("{sb}.rec")).exists());
         assert!(records_dir(&xdg.0, "containers").join(format!("{garbage}.rec")).is_file());
         drop((c, ch));
-        // 2 回目の停止は SIGTERM（正常停止。#3226）。1 回目の SIGKILL（クラッシュ経路）は残す。
+        // 2 回目の停止は SIGTERM（正常停止）。1 回目の SIGKILL（クラッシュ経路）は残す。
         let second_stderr = terminate_and_collect_stderr(guard, "TERM").await;
         assert!(
             second_stderr.contains("cri plugin shutdown: signal=SIGTERM stage=serve"),
@@ -1624,7 +1619,7 @@ async fn cri1_cri2_core1_records_survive_plugin_restart() {
     .expect("watchdog");
 }
 
-/// 段 D（CRI-1・CRI-6・REPAIR-4・REPAIR-12・#4285。root 不要・ネットワーク不要）: plugin が SIGKILL で死んだ後、同じ状態ルートで
+/// 段 D（CRI-1・CRI-6・REPAIR-4・REPAIR-12。root 不要・ネットワーク不要）: plugin が SIGKILL で死んだ後、同じ状態ルートで
 /// 起動し直した plugin が記録を再採用し、許可リストの所有者 label を持つ自分の記録だけを回収できる。
 ///
 /// 照合: (1) 死んだ plugin への接続では回収が `unverified` を返し [`reclaim::plugin_unreachable`] が真になる（起動し直しが要る判定）。
@@ -1737,7 +1732,7 @@ async fn cri1_cri6_4285_owned_residue_is_readopted_and_reclaimed_after_plugin_si
     .expect("watchdog");
 }
 
-/// 段 D（CRI-1・CRI-6・REPAIR-12・#4326。root 不要・ネットワーク不要）: 外側の回収が使う [`reclaim::reclaim_restarting`] は、
+/// 段 D（CRI-1・CRI-6・REPAIR-12。root 不要・ネットワーク不要）: 外側の回収が使う [`reclaim::reclaim_restarting`] は、
 /// plugin が死んでいたら起動し直して回収し直す。実機前提試験（`cri_exec_real`・`cri_attach_real`）の外側の回収と同じ部品の、
 /// 既定の集合での唯一の証拠になる。
 ///
@@ -1863,7 +1858,7 @@ async fn cri2_record_limit_exceeded_stops_startup() {
     .expect("watchdog");
 }
 
-// ---- 段 F: ストリーミングサーバーの起動と注入（#3754。CRI-6・REPAIR-3・REPAIR-5）----
+// ---- 段 F: ストリーミングサーバーの起動と注入（CRI-6・REPAIR-3・REPAIR-5）----
 
 /// 子プロセスが LISTEN している TCP の local address を `/proc` から集める（IPv4・IPv6）。
 /// 自分の fd が持つ socket の inode だけを数え、壊れた行は診断つきで panic する（試験補助）。
@@ -1945,7 +1940,7 @@ async fn cri6_3754_production_binary_streaming_listens_on_loopback_only() {
     .expect("watchdog");
 }
 
-/// 段 F-2（CRI-6・REPAIR-3）: Exec（#3761）・Attach（#3763）・PortForward の NODE（#3755）は本番バイナリで結線済みで、
+/// 段 F-2（CRI-6・REPAIR-3）: Exec・Attach・PortForward の NODE は本番バイナリで結線済みで、
 /// 未知の ID は `NOT_FOUND`（`UNIMPLEMENTED` ではない）。POD の PortForward の未結線は単体試験で照合する。
 #[tokio::test]
 async fn cri6_repair3_3754_production_binary_wired_streaming_rpcs_report_not_found() {
@@ -1979,7 +1974,7 @@ async fn cri6_repair3_3754_production_binary_wired_streaming_rpcs_report_not_fou
         )
         .await
         .expect_err("attach");
-        // Attach は結線済み（stdout のみの要求。#3763・#4078）。未知の ID は存在照合の NOT_FOUND になる。
+        // Attach は結線済み（stdout のみの要求）。未知の ID は存在照合の NOT_FOUND になる。
         assert_eq!(e.code(), PluginErrorCode::NotFound);
         assert_eq!(e.message(), "container not found");
         let e = call_with_deadline(
@@ -1998,7 +1993,7 @@ async fn cri6_repair3_3754_production_binary_wired_streaming_rpcs_report_not_fou
     .expect("watchdog");
 }
 
-// ---- 段 E: SIGTERM / SIGINT による正常停止（#3226。CRI-1・CORE-1・PLUG-12・REPAIR-4・REPAIR-5）----
+// ---- 段 E: SIGTERM / SIGINT による正常停止（CRI-1・CORE-1・PLUG-12・REPAIR-4・REPAIR-5）----
 
 /// フラグが立つまで待つ shutdown future（`tokio::sync` は承認範囲外のためポーリング）。
 async fn wait_flag(flag: Arc<std::sync::atomic::AtomicBool>) {
@@ -2160,7 +2155,7 @@ async fn assert_binary_graceful_stop(signal: &str, signal_name: &str) {
     let mut guard = spawn_server(&sock, &xdg.0);
     let ch = connect_when_ready(&sock, Some(&mut guard)).await;
     drop(ch);
-    // ストリーミングの待ち受け（#3754）はプロセスの終了と一緒に消える。停止前の port を控えて、停止後に拒否されることを照合する。
+    // ストリーミングの待ち受けはプロセスの終了と一緒に消える。停止前の port を控えて、停止後に拒否されることを照合する。
     let streaming_addr = wait_streaming_listener(guard.0.id()).await;
     let err = terminate_and_collect_stderr(guard, signal).await;
     assert!(
@@ -2206,7 +2201,7 @@ async fn cri1_sigint_stops_the_binary_gracefully() {
         .expect("watchdog");
 }
 
-// ---- 段 E（実機前提）: running のコンテナを残した plugin-cri の再起動（#3225。CRI-1・CRI-2・CORE-1）----
+// ---- 段 E（実機前提）: running のコンテナを残した plugin-cri の再起動（CRI-1・CRI-2・CORE-1）----
 
 /// 自分が作ったファイルだけを Drop で消すガード（壊れた記録の後始末。plugin は壊れた記録を消さない仕様のため）。
 struct OwnedFile(PathBuf);
@@ -2257,7 +2252,7 @@ fn identity_of(st: &cri::ContainerStatus) -> (String, i64, i64, String, String, 
 
 const RESTART_TEST: &str = "production_binary_restart_readopts_running_container_real";
 
-/// 段 E（実機前提・`#[ignore]`。CRI-1・CRI-2・CORE-1・SUP-5・REPAIR-4・REPAIR-12・#3225・#2942）: running のコンテナ
+/// 段 E（実機前提・`#[ignore]`。CRI-1・CRI-2・CORE-1・SUP-5・REPAIR-4・REPAIR-12・実機確認は #2942）: running のコンテナ
 /// （本番の supervisor・委譲 cgroup つき）と sandbox を残したまま plugin-cri だけを SIGKILL し、同じ状態ルートで起動し直した
 /// 新しいプロセスが記録を再採用すること（sandbox は NOTREADY、コンテナは core の状態どおり running で同一の実体）、
 /// 壊れた記録 1 件があっても起動が止まらず固定語彙の要約行に件数が出ること、自分で spawn していない supervisor を通して
@@ -2266,9 +2261,9 @@ const RESTART_TEST: &str = "production_binary_restart_readopts_running_container
 /// `#[ignore]` の理由: `production_binary_full_lifecycle_real` と同じ（委譲 cgroup scope・supervisor の bin・外向き HTTPS）。
 /// 加えて、supervisor の起動が本物の `XDG_RUNTIME_DIR/systemd/private` を要するため `XDG_RUNTIME_DIR` を一時ディレクトリへ
 /// 向けられず、本物の状態ルート（`$XDG_RUNTIME_DIR/fandhe-container`）を共有する。そのため前提検査として記録と bundle が
-/// 空であることを確かめ、満たさなければ失敗する（fail-closed）。先頭の回収（#4285）は、残骸があるときにだけ使い捨ての
+/// 空であることを確かめ、満たさなければ失敗する（fail-closed）。先頭の回収は、残骸があるときにだけ使い捨ての
 /// plugin を起動し、許可リストの所有者 label（`io.fandhe-container.test.owner`）を持つ記録だけを消す（ちょうど 1 回）。
-/// label の無い残骸・許可リスト外の残骸は消さず、前提検査（[`restart_gate`]）が従来どおり失敗させる。本体は残骸を許さず、
+/// label の無い残骸・許可リスト外の残骸は消さず、前提検査（[`restart_gate`]）が失敗させる。本体は残骸を許さず、
 /// 件数・フィルタなしの一覧の照合は厳密なまま。本体が失敗したら、plugin を起動し直して自分のトークンの記録を回収する。
 /// 試験が消すのは自分で作った壊れた記録 1 件と、台帳・自分のトークンの記録だけ。
 /// 同じバイナリの `#[ignore]` 試験とはインスタンスロックのため直列（`--test-threads=1`）で実行する。
@@ -2288,7 +2283,7 @@ async fn production_binary_restart_readopts_running_container_real() {
         let (bin_dir, plugin_bin) = production_bin_dir("bin-restart");
         let _keep_bin_dir = &bin_dir;
 
-        // 先頭の回収（ちょうど 1 回。#4285）: 残骸があるときだけ使い捨ての plugin を起動し、許可リストの所有者 label の記録を消す。
+        // 先頭の回収（ちょうど 1 回）: 残骸があるときだけ使い捨ての plugin を起動し、許可リストの所有者 label の記録を消す。
         if state_root_dirt(&xdg) > 0 {
             head_reclaim(&plugin_bin, &dir.0.join("h.sock")).await;
         }
@@ -2345,7 +2340,7 @@ fn state_root_dirt(xdg: &Path) -> usize {
         + count_entries(&state_root.join(".cri/bundles"), None)
 }
 
-/// 段 E の前提検査（#4285）。残骸が 0 件なら `Ok`。固定の文言で失敗を返す（既定の集合で照合する）。
+/// 段 E の前提検査。残骸が 0 件なら `Ok`。固定の文言で失敗を返す（既定の集合で照合する）。
 fn restart_gate(xdg: &Path) -> Result<(), String> {
     match state_root_dirt(xdg) {
         0 => Ok(()),
@@ -2355,7 +2350,7 @@ fn restart_gate(xdg: &Path) -> Result<(), String> {
     }
 }
 
-/// 許可リストの所有者 label の記録を、所有者ごとに 1 回ずつの一覧で回収する（#4285）。label の無い記録には触れない。
+/// 許可リストの所有者 label の記録を、所有者ごとに 1 回ずつの一覧で回収する。label の無い記録には触れない。
 async fn reclaim_owned(c: &mut Client) -> Vec<reclaim::ReclaimReport> {
     let ledger = reclaim::Ledger::default();
     let mut out = Vec::new();
@@ -2443,7 +2438,7 @@ async fn restart_body(
                 .get_or_insert_with(Default::default)
                 .namespace_options = Some(cri::NamespaceOption {
                 network: cri::NamespaceMode::Node as i32,
-                // kubelet の既定と同じくコンテナごとの pid ns にする（CRI の enum の 0 は `POD`。#4817）。pod の pid ns を
+                // kubelet の既定と同じくコンテナごとの pid ns にする（CRI の enum の 0 は `POD`）。pod の pid ns を
                 // 共有すると、plugin-cri の SIGKILL で保持役が止まり pod-init ごとコンテナが消えるため、running のまま
                 // 再採用する本試験の前提が成り立たない。
                 pid: cri::NamespaceMode::Container as i32,

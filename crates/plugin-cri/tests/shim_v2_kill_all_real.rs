@@ -1,41 +1,23 @@
 //! 配布する shim バイナリの `Kill(all=true)` が、実 cgroup でコンテナ内の init 以外のプロセスも止めることを照合する
-//! 実機前提の試験（CRI-5・CORE-4・REPAIR-5・REPAIR-12。#4055。実装は #3680・PR #4050）。
-//!
-//! # 感度の設計（なぜホストのプロセスを cgroup へ移すのか）
-//! core は PID namespace を必須にしている。init を殺すだけでも、カーネルの pidns teardown でコンテナ内の子孫は
-//! すべて死ぬ。そのため「コンテナ内の子が死んだ」だけでは、`cgroup.kill` が効いたのか init だけが kill されたのかを
-//! 区別できない。区別できるのは「コンテナの cgroup に居るが、PID namespace の外に居るプロセス」だけである。
-//! そこで試験が起動したホストのプロセス（sleeper）を init と同じ leaf cgroup の `cgroup.procs` へ移し、これを証拠にする。
-//! - シーン A（`all=true`）: init・コンテナ内の子・移した sleeper がすべて止まる（sleeper の死因は SIGKILL）。
-//! - シーン B（対照。`all=false`）: init とコンテナ内の子は止まるが、sleeper は生き残る。A に感度があることの証拠。
-//! - 実 cgroup に対する `kill_recorded_container_cgroup` の直接呼び出し: 空の cgroup は `WasEmpty`、Delete 後は
-//!   `AlreadyAbsent`（shim の RPC では到達できない。停止後の Kill は `TaskService::kill` が先に `NOT_FOUND` を返す）。
-//!
-//! 「配置の記録が無いときは `FAILED_PRECONDITION`」は実機では再現しない（状態記録の改ざんが要る）。core の
-//! `cri5_kill_all_without_placement_is_failed_precondition`、plugin-cri の `lifecycle_supervisor.rs` の
-//! `cri5_kill_all_processes_without_placement_is_failed_precondition`、shim の層の
-//! `cri5_4055_kill_all_failed_precondition_maps_to_code_9`（`crates/cri/src/shim_v2/task_service.rs`）が照合する。
+//! 実機前提の試験（CRI-5・CORE-4・REPAIR-5・REPAIR-12）。
 //!
 //! containerd・ctr・レジストリからの pull は使わない（`shim_v2_containerd_real` は containerd 経由の確認で、人間担当 #3685）。
 //! 配布する shim を `start` でデーモンとして起動し、ttrpc（`support/shim_wire.rs`）で Create -> Start -> State -> Kill ->
-//! State -> Delete -> Shutdown を直接呼ぶ。
+//! State -> Delete -> Shutdown を直接呼ぶ。シーン A（`all=true`）・B（対照 `all=false`）・C（空 cgroup への直接呼び出し）の
+//! 照合と感度の設計は `scene_all`・`scene_control`・`scene_recorded_empty`・`scenario` の doc、成功行は `LINE_ALL`・`LINE_CONTROL`・`LINE_RECORDED`。
 //!
 //! # 必要環境
 //! Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2（`cgroup.kill` は 5.14 以上）・非 root・非特権 user namespace・
 //! `systemd-run --user`（user マネージャ）・委譲 scope・`XDG_RUNTIME_DIR`。前提が欠けたら skip ではなく 1 行目
-//! `PRECONDITION FAILED` で失敗する。
-//!
-//! # 実機前提テストとしての分離
-//! `--ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。Agent はホストで実行しない（transient scope を作るため）。
+//! `PRECONDITION FAILED` で失敗する。`--ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。
+//! Agent はホストで実行しない（transient scope を作るため）。失敗は `shim_v2_kill_all_real: FAILED: ...`、
+//! 全体の期限切れは `WATCHDOG EXPIRED` と終了コード 124。
 //!
 //! ```text
 //! cargo build -p fandhe-container-supervisor --bin fandhe-container-supervisor
 //! cargo test -p fandhe-container-plugin-cri --test shim_v2_kill_all_real --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/shim_v2_kill_all_real-XXXX> --ignored
 //! ```
-//!
-//! 成功行（固定。3 行）は `LINE_ALL`・`LINE_CONTROL`・`LINE_RECORDED`。失敗は `shim_v2_kill_all_real: FAILED: ...`、
-//! 全体の期限切れは `WATCHDOG EXPIRED` と終了コード 124。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -69,7 +51,7 @@ mod shim_wire;
 #[cfg(target_os = "linux")]
 #[path = "../../oci/tests/support/test_root.rs"]
 mod test_root;
-// 実行ごとに一意な ID・namespace と旧形式の残骸のおとり（#4285）。
+// 実行ごとに一意な ID・namespace と旧形式の残骸のおとり。
 #[cfg(target_os = "linux")]
 #[path = "support/shim_real_unique.rs"]
 mod shim_unique;
@@ -535,7 +517,7 @@ mod linux {
         Ok(())
     }
 
-    /// シーン A: `Kill(all=true)` が init・コンテナ内の子・移したホストのプロセスをすべて止める。
+    /// シーン A: `Kill(all=true)` が init・コンテナ内の子・移したホストのプロセス（sleeper）をすべて止める（sleeper の死因は SIGKILL）。
     fn scene_all(dir: &Path, namespace: &str) -> Result<Scene, String> {
         let id = format!("kar{}", shim_unique::run_tag());
         let scene = launch(dir, namespace, &id, 1)?;
@@ -584,7 +566,8 @@ mod linux {
     }
 
     /// シーン C: 試験側が寿命を管理する専用 cgroup（自分の委譲 cgroup の子）で、空は `WasEmpty`、rmdir 後は `AlreadyAbsent`。
-    /// systemd の回収と競合しないため `WasEmpty` を厳密に要求できる。
+    /// systemd の回収と競合しないため `WasEmpty` を厳密に要求できる。shim の RPC では到達できない（停止後の Kill は
+    /// `TaskService::kill` が先に `NOT_FOUND` を返す）ため、`kill_recorded_container_cgroup` を実 cgroup に対して直接呼ぶ。
     fn scene_recorded_empty() -> Result<(), String> {
         let own = proc_cgroup(std::process::id()).ok_or("cannot read own cgroup")?;
         let id = format!("kcr{}", shim_unique::run_tag());
@@ -620,7 +603,7 @@ mod linux {
         }
     }
 
-    /// シーン B（対照）: `Kill(all=false)` は init とコンテナ内の子を止めるが、移したホストのプロセスは止めない。
+    /// シーン B（対照）: `Kill(all=false)` は init とコンテナ内の子を止めるが、移したホストのプロセスは止めない（A に感度があることの証拠）。
     fn scene_control(dir: &Path, namespace: &str) -> Result<Scene, String> {
         let id = format!("kbr{}", shim_unique::run_tag());
         let scene = launch(dir, namespace, &id, 2)?;
@@ -828,6 +811,18 @@ mod linux {
         }
     }
 
+    /// 通しの本体。成功行は `LINE_ALL`・`LINE_CONTROL`・`LINE_RECORDED`。
+    ///
+    /// 感度の設計（なぜホストのプロセスを cgroup へ移すのか）: core は PID namespace を必須にしている。init を殺すだけでも、
+    /// カーネルの pidns teardown でコンテナ内の子孫はすべて死ぬ。そのため「コンテナ内の子が死んだ」だけでは、`cgroup.kill` が
+    /// 効いたのか init だけが kill されたのかを区別できない。区別できるのは「コンテナの cgroup に居るが、PID namespace の外に居る
+    /// プロセス」だけである。そこで試験が起動したホストのプロセス（sleeper）を init と同じ leaf cgroup の `cgroup.procs` へ移し、
+    /// これを証拠にする。
+    ///
+    /// 「配置の記録が無いときは `FAILED_PRECONDITION`」は実機では再現しない（状態記録の改ざんが要る）。core の
+    /// `cri5_kill_all_without_placement_is_failed_precondition`、plugin-cri の `lifecycle_supervisor.rs` の
+    /// `cri5_kill_all_processes_without_placement_is_failed_precondition`、shim の層の
+    /// `cri5_4055_kill_all_failed_precondition_maps_to_code_9`（`crates/cri/src/shim_v2/task_service.rs`）が照合する。
     fn scenario() -> Result<(), String> {
         check_preconditions();
         let sup_src = sibling_artifact(SUPERVISOR_NAME);
@@ -838,13 +833,13 @@ mod linux {
         let dir: PathBuf = (*work).to_path_buf();
         let bin = dir.join("bin");
         std::fs::create_dir(&bin).map_err(|e| format!("mkdir bin: {e}"))?;
-        // umask に依らず 0755 にする（supervisor の bin の祖先検査は group / other 書き込み可を拒否する。#4499）。
+        // umask に依らず 0755 にする（supervisor の bin の祖先検査は group / other 書き込み可を拒否する）。
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .map_err(|e| format!("chmod bin: {e}"))?;
         install_exe(Path::new(SHIM_SRC), &bin.join(SHIM_NAME))?;
         install_exe(&sup_src, &bin.join(SUPERVISOR_NAME))?;
         let namespace = format!("fckillall{}", shim_unique::run_tag());
-        // 旧形式（pid だけ）の残骸があっても結果に影響しないことの確認用のおとり（#4285）。Drop で自分の分だけ消す。
+        // 旧形式（pid だけ）の残骸があっても結果に影響しないことの確認用のおとり。Drop で自分の分だけ消す。
         let pid = std::process::id();
         let _decoy = shim_unique::Decoy::place(&format!("fckillall{pid}"), &format!("kar{pid}"))?;
         for id in scene_ids() {

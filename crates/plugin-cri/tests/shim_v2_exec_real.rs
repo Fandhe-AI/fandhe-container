@@ -1,41 +1,24 @@
 //! 配布する shim バイナリ経由の `Exec` が、コンテナの init の namespace・cgroup・seccomp・capability を超えないことを
-//! 実コンテナで照合する実機前提の試験（CRI-5・CRI-1・SEC-1・REPAIR-5・REPAIR-12・TASK-62.7。#4150。実装は #4148・#4149）。
+//! 実コンテナで照合する実機前提の試験（CRI-5・CRI-1・SEC-1・REPAIR-5・REPAIR-12・TASK-62.7）。
 //!
 //! 呼び出し元は CI の `platform-ci`（ubuntu）と人間の実機確認。配布する shim を `start` でデーモンとして起動し、
 //! ttrpc（`support/shim_wire.rs`）で Create -> Start -> Exec -> Start(exec_id) -> State(exec_id) -> Delete(exec_id) ->
 //! Kill -> Delete -> Shutdown を直接呼ぶ。containerd・ctr・レジストリからの pull は使わない
-//! （containerd 経由の確認は人間担当 #3685）。
-//!
-//! # 照合する項目（SEC-1。すべてホストの `/proc` から読む）
-//! - capability・seccomp: init と exec のプロセスの `CapEff` がどちらも OCI 既定（`00000000a80425fb`）で、
-//!   `CapEff`・`CapPrm`・`CapBnd` は exec が init を超えない。`CapInh`・`CapAmb` は 0。`Seccomp` は両方 `2`。
-//! - namespace: `/proc/<pid>/ns/*` の 8 種（cgroup ipc mnt net pid time user uts）の inode が init と一致する。
-//!   陰性対照として、config が新しく作る 5 種（ipc mnt pid user uts）は init の値が試験プロセスのものと異なる。
-//! - cgroup: init の cgroup は `fc-<id>@<instance>` の leaf、exec のプロセスはその直下の `exec-*` 子 cgroup
-//!   （supervisor の exec が作る。#1466・CORE-4）に居る。exit 後に子 cgroup が回収される。
-//!
-//! # Issue の文面と異なる点
-//! - ハーネスは `harness = false`。shim の exec は stdio が `/dev/null` のため、試験バイナリ自身を
-//!   rootfs の `/probe` として init と exec のコマンドの両方に使う独自 argv の再入が要る（兄弟の
-//!   `shim_v2_kill_all_real` と同じ形）。`--ignored`・委譲 scope・全体期限・`PRECONDITION FAILED` の契約は保つ。
-//! - cgroup は「init と同じ」ではなく「init の直下の `exec-*` 子 cgroup」で照合する（exec は init と同じ cgroup にならない）。
+//! （containerd 経由の確認は人間担当 #3685）。照合する項目（capability・seccomp・namespace・cgroup）とハーネスの形は `run_all` の doc、
+//! 成功行（4 行）は `LINE_CAPS`・`LINE_NS`・`LINE_CGROUP`・`LINE_EXIT`。
 //!
 //! # 必要環境
 //! Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2（`cgroup.kill` は 5.14 以上）・非 root・非特権 user namespace・
 //! `systemd-run --user`（user マネージャ）・委譲 scope・`XDG_RUNTIME_DIR`。前提が欠けたら skip ではなく 1 行目
-//! `PRECONDITION FAILED` で失敗する。
-//!
-//! # 実機前提テストとしての分離
-//! `--ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。Agent はホストで実行しない（transient scope を作るため）。
+//! `PRECONDITION FAILED` で失敗する。`--ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。
+//! Agent はホストで実行しない（transient scope を作るため）。失敗は `shim_v2_exec_real: FAILED: ...`、
+//! 全体の期限切れは `WATCHDOG EXPIRED` と終了コード 124。
 //!
 //! ```text
 //! cargo build -p fandhe-container-supervisor --bin fandhe-container-supervisor
 //! cargo test -p fandhe-container-plugin-cri --test shim_v2_exec_real --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/shim_v2_exec_real-XXXX> --ignored
 //! ```
-//!
-//! 成功行（固定。4 行）は `LINE_CAPS`・`LINE_NS`・`LINE_CGROUP`・`LINE_EXIT`。失敗は `shim_v2_exec_real: FAILED: ...`、
-//! 全体の期限切れは `WATCHDOG EXPIRED` と終了コード 124。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -66,7 +49,7 @@ mod shim_wire;
 #[cfg(target_os = "linux")]
 #[path = "../../oci/tests/support/test_root.rs"]
 mod test_root;
-// 実行ごとに一意な ID・namespace と旧形式の残骸のおとり（#4285）。
+// 実行ごとに一意な ID・namespace と旧形式の残骸のおとり。
 #[cfg(target_os = "linux")]
 #[path = "support/shim_real_unique.rs"]
 mod shim_unique;
@@ -531,6 +514,17 @@ mod linux {
     }
 
     /// 本体のシナリオ。1 つのコンテナで exec を通し、4 項目を照合する。
+    ///
+    /// 照合する項目（SEC-1。すべてホストの `/proc` から読む）。成功行は `LINE_CAPS`・`LINE_NS`・`LINE_CGROUP`・`LINE_EXIT`。
+    /// - capability・seccomp: init と exec のプロセスの `CapEff` がどちらも OCI 既定（`00000000a80425fb`）で、
+    ///   `CapEff`・`CapPrm`・`CapBnd` は exec が init を超えない。`CapInh`・`CapAmb` は 0。`Seccomp` は両方 `2`。
+    /// - namespace: `/proc/<pid>/ns/*` の 8 種（cgroup ipc mnt net pid time user uts）の inode が init と一致する。
+    ///   陰性対照として、config が新しく作る 5 種（ipc mnt pid user uts）は init の値が試験プロセスのものと異なる。
+    /// - cgroup: init の cgroup は `fc-<id>@<instance>` の leaf、exec のプロセスはその直下の `exec-*` 子 cgroup
+    ///   （supervisor の exec が作る。CORE-4）に居る（init と同じ cgroup にはならない）。exit 後に子 cgroup が回収される。
+    ///
+    /// ハーネスは `harness = false`。shim の exec は stdio が `/dev/null` のため、試験バイナリ自身を rootfs の `/probe` として
+    /// init と exec のコマンドの両方に使う独自 argv の再入が要る（兄弟の `shim_v2_kill_all_real` と同じ形）。
     fn run_all(dir: &Path, namespace: &str, id: &str) -> Result<(), String> {
         let sock = start_shim(dir, namespace, id)?;
         let bundle = write_bundle(dir)?;
@@ -568,13 +562,13 @@ mod linux {
         // exec を通す（env 空・cwd `/`・user なし・stdio なし）。
         rpc(&sock, "Exec", &exec_request(id, EXEC_ID, exec_spec()))?;
         let start = rpc(&sock, "Start", &exec_id_request(id, EXEC_ID))?;
-        // StartResponse の pid（field 1 の varint）は DeleteResponse の pid と同じ形（#4318）。
+        // StartResponse の pid（field 1 の varint）は DeleteResponse の pid と同じ形。
         let start_pid = decode_delete_response(&start.payload)
             .ok_or("undecodable exec StartResponse")?
             .pid;
         let st = wait_exec_state(&sock, id, STATUS_RUNNING)?;
         let (exec_pid, exec_dir) = find_exec_pid(&leaf)?;
-        // launch は helper の Spawned を待つため、Start の応答と State の pid は実コマンドの pid と一致する（#4318・CRI-5）。
+        // launch は helper の Spawned を待つため、Start の応答と State の pid は実コマンドの pid と一致する（CRI-5）。
         if start_pid != exec_pid || st.pid != exec_pid {
             return Err(format!(
                 "exec pid mismatch: StartResponse={start_pid} State={} actual={exec_pid}",
@@ -885,13 +879,13 @@ mod linux {
         let dir: PathBuf = (*work).to_path_buf();
         let bin = dir.join("bin");
         std::fs::create_dir(&bin).map_err(|e| format!("mkdir bin: {e}"))?;
-        // umask に依らず 0755 にする（supervisor の bin の祖先検査は group / other 書き込み可を拒否する。#4499）。
+        // umask に依らず 0755 にする（supervisor の bin の祖先検査は group / other 書き込み可を拒否する）。
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .map_err(|e| format!("chmod bin: {e}"))?;
         install_exe(Path::new(SHIM_SRC), &bin.join(SHIM_NAME))?;
         install_exe(&sup_src, &bin.join(SUPERVISOR_NAME))?;
         let namespace = format!("fcexec{}", shim_unique::run_tag());
-        // 旧形式（pid だけ）の残骸があっても結果に影響しないことの確認用のおとり（#4285）。Drop で自分の分だけ消す。
+        // 旧形式（pid だけ）の残骸があっても結果に影響しないことの確認用のおとり。Drop で自分の分だけ消す。
         let pid = std::process::id();
         let _decoy = shim_unique::Decoy::place(&format!("fcexec{pid}"), &format!("xer{pid}"))?;
         for p in state_dirs(&namespace, Some(&container_id()))? {

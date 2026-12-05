@@ -1,5 +1,4 @@
-//! plugin-cri の本番バイナリ越しに、実コンテナへの CRI Exec を通す実機前提試験
-//! （CRI-6・SEC-1・REPAIR-5・REPAIR-12・TASK-63.2・#3762。親 #3726・前提 #3761）。
+//! plugin-cri の本番バイナリ越しに、実コンテナへの CRI Exec を通す実機前提試験（CRI-6・SEC-1・REPAIR-5・REPAIR-12・TASK-63.2）。
 //!
 //! 呼び出し文脈: 本番バイナリ（`main.rs` が `with_streaming` と本番の `ExecStreamLauncher` を注入した構成）に対し、
 //! UDS＋gRPC で `Exec` を呼んで URL を得て、client-go 相当の SPDY クライアント（`crates/cri/tests/support/spdy_client.rs`）で
@@ -7,48 +6,15 @@
 //! （busybox の `sleep 300`）へ入る。既定の集合の `streaming.rs`（偽 launcher）・`streaming_grpc.rs`（未知 ID の `NOT_FOUND`）は
 //! 実コンテナを使わないため、次を本物で具体値に固定する。
 //!
-//! - `echo` の stdout と `Success` の Status、`exit 3` の `NonZeroExitCode`（cause の reason `ExitCode`・message `"3"`）
-//! - exec のプロセスの `/proc/<pid>/status` の `CapEff`・`CapPrm`・`CapBnd`・`Seccomp` が、コンテナの init を超えないこと（SEC-1）。
-//!   `CapEff` は OCI 既定（`0xa80425fb`）と一致し、`Seccomp` は 2（filter）
+//! - 基本（echo・`exit 3`・exec のプロセスの capability / seccomp が init を超えない）と段 4（要求元の異常終了。SUP-6）: `scenario` の doc
+//! - 段 T（tty の往復と resize）・段 P（pod の netns の隔離）・段 F（POD の PortForward）・段 U（hostname と uts）・段 G（pid `TARGET`）・
+//!   段 S（pod の pid ns の共有と保護）: 各段の関数の doc。仕様 ID は CRI-2・CORE-3・NET-3・SEC-1・SEC-5・SUP-1
+//! - 段 P・F・S・U・G の成功行（`pod-net ok:`・`port-forward ok:`・`pod-pid ok:`・`pod-uts ok:`・`pid-target ok:`）は CI が
+//!   試験ソースから導出して照合する。いずれも pull は増やさない。
 //!
-//! - 要求元の異常終了（段 4。SUP-6・SEC-1・REPAIR-5・#4167）: 終わらない exec（`sleep 617`）を SPDY で開いたまま plugin-cri を SIGKILL
-//!   すると、helper（`--timeout-ms` は 60 秒以上）が fd 0 の切断を検知して 2 秒以内に終わり、exec のコマンドが `/proc` に残らない。
-//!   helper は plugin-cri の子から探し、開始時刻つきで消滅を判定する（plugin-cri の死後は init 等へ再親付けされるため）。
-//!   段 4 の後は再起動した plugin-cri が記録を再採用して後始末する（本物の状態ルートに記録を残さないため）。
-//!
-//! - 段 T（#4417・CRI-6・SEC-1・REPAIR-12）: tty の Exec（`/bin/sh`。stdin・stdout・resize、stderr は張らない）で、入力 `echo ab$((1+2))cd`
-//!   の実行結果 `ab3cd` が stdout に往復すること、resize（100x30 → 120x40）の後の `stty size` の出力が送った寸法（`30 100`・`40 120`）
-//!   と一致すること、`exit` で error ストリームが `Success`・GOAWAY が OK で終わることを具体値で照合する。pull は増やさない。
-//!
-//! - 段 P（#4405・CRI-2・CORE-3・NET-3・REPAIR-12）: network・ipc を `POD` にした sandbox 2 個（P・Q）で、P の 2 コンテナが
-//!   保持役の netns 内で `127.0.0.1` を往復し（busybox の `nc`）、Q のコンテナからは届かないことと、netns の inode が
-//!   pod ごとに異なり保持役（`pod-holder`）の netns と一致することを具体値で照合する。pull は増やさない。
-//!   成功行 2 行（`pod-net ok:`）を CI が試験ソースから導出して照合する。
-//!
-//! - 段 F（#4487・CRI-6・NET-3・SEC-1・REPAIR-5・REPAIR-12。設計 #3766）: 段 P の pod A（18181）と pod B（18182）の待ち受けへ、
-//!   CRI の PortForward（本番の `PodNetnsDialer` → `netns-dial` helper）で往復できること、A の URL は B へ・B の URL は A へ届かないこと、
-//!   どちらの URL も host の `127.0.0.1` の listener へ縮退しないこと（受理数の不変）を具体値で照合する。否定は dial 失敗の種類が
-//!   区別できないため、前後の正の往復と host への直接接続を括弧とする。各セッションの後に helper が残らないことも確かめる。
-//!   成功行 5 行（`port-forward ok:`）を CI が試験ソースから導出して照合する。pull は増やさない。
-//!
-//! - 段 S（#4818・CRI-2・SEC-1・SEC-5・SUP-1・REPAIR-12）: pid・ipc を `POD` にした sandbox（保持役が pod の pid ns と pod-init を持つ。
-//!   #4815〜#4817）で、pod 内 2 コンテナが同じ pid ns に入り互いの pid が見えること、兄弟コンテナと pod-init（pod の PID 1）の
-//!   `/proc/<pid>/root`・`environ`・`fd` を開けないこと（Landlock の ptrace の境界・non-dumpable）、同じ uid の signal が兄弟の init へ
-//!   届くこと（`USR1` の trap で終了コード 42）、init が終わると孤児（`/bin/sleep 613`）が止まり、
-//!   兄弟 B は pid と開始時刻を変えずに running のまま残ること（kill-all はコンテナの cgroup に限る。#4811・#4882）、
-//!   pod-init を SIGKILL すると sandbox が `SANDBOX_NOTREADY` になること（#4816）を具体値で照合する。成功行 5 行（`pod-pid ok:`）を
-//!   CI が試験ソースから導出して照合する。pull は増やさない。
-//! - 段 U（#4612・CRI-2・CORE-3・SEC-5）: 段 P の pod P・Q と段 S の pod に hostname を付け、P の 2 コンテナの uts の inode が
-//!   一致して保持役の uts と同じで、hostname が sandbox の値であること、Q・node とは uts と hostname が違うこと、network `NODE` の
-//!   段 S の pod でもホストではなく保持役の uts を共有すること（containerd との差）を具体値で照合する。成功行 3 行（`pod-uts ok:`）を
-//!   CI が試験ソースから導出して照合する。pull は増やさない。
-//! - 段 G（#4820・CRI-2・CORE-3・SEC-1・SEC-5）: pid `CONTAINER` の対象と pid `TARGET` の debug コンテナで、
-//!   debug の exec が対象の init を PID 1（`/bin/sleep 614`）として読むこと、対象を止めると pid ns ごと止まり debug が Exited になる
-//!   ことを照合する。成功行 2 行（`pid-target ok:`）を CI が試験ソースから導出して照合する。pull は増やさない。
-//!
-//! 失敗後の残骸の回収（#4142）: 本体を 2 回走らせる（1 回目は StartContainer の直後に注入した失敗、回収、2 回目は同じ metadata で通す）。
-//! 注入では plugin-cri を SIGKILL してから panic させ、外側の回収が死活を判定して起動し直して回収する（#4326。共有部品 `reclaim_restarting`）。
-//! 回収の部品は `support/cri_real_reclaim.rs`（トークンのラベルと台帳の ID だけを期限つきで Stop / Remove する）。
+//! 失敗後の残骸の回収: 本体を 2 回走らせる（1 回目は StartContainer の直後に注入した失敗、回収、2 回目は同じ metadata で通す）。
+//! 注入では plugin-cri を SIGKILL してから panic させ、外側の回収が死活を判定して起動し直して回収する（共有部品 `reclaim_restarting`。
+//! 部品は `support/cri_real_reclaim.rs`。トークンのラベルと台帳の ID だけを期限つきで Stop / Remove する）。
 //!
 //! ハーネス（TempDir・ChildGuard・接続待ち・pull の失敗行）は `container_grpc.rs` の段 C と同じものを最小化して複製した
 //! （試験 crate 間でモジュールを共有できないため）。`container_grpc.rs` は変更しない（波及の最小化。REPAIR-1）。
@@ -225,7 +191,7 @@ fn image_spec(image: &str) -> cri::ImageSpec {
     }
 }
 
-/// `PullImage`。生の `tonic::Status` を返してレジストリの HTTP 状態（トレーラーメタデータ）を読めるようにする（#2966）。
+/// `PullImage`。生の `tonic::Status` を返してレジストリの HTTP 状態（トレーラーメタデータ）を読めるようにする。
 async fn pull_image_raw(
     c: &mut ImageServiceClient<Channel>,
     image: &str,
@@ -342,9 +308,9 @@ async fn exec_once(c: &mut RuntimeServiceClient<Channel>, id: &str, cmd: &[&str]
     }
 }
 
-// ---- 段 T（#4417）: tty の往復と resize ----
+// ---- 段 T: tty の往復と resize ----
 
-/// 段 T の成功行（CI が `--require` で照合する。#4417）。
+/// 段 T の成功行（CI が `--require` で照合する）。
 const TTY_OK: &str =
     "production_binary_exec_real: tty ok: round trip and resize (30x100, 40x120) matched stty size";
 
@@ -379,8 +345,10 @@ fn read_until_contains(s: &mut Spdy, id: u32, from: usize, needle: &[u8]) -> usi
     }
 }
 
-/// 段 T（#4417・CRI-6・SEC-1・REPAIR-12）: tty の Exec（`kubectl exec -it` に当たる）で、シェルへの入力の往復と resize の
+/// 段 T（CRI-6・SEC-1・REPAIR-12）: tty の Exec（`kubectl exec -it` に当たる）で、シェルへの入力の往復と resize の
 /// 反映（`stty size` の出力が送った寸法と一致）を本番の経路で具体値に固定する。tty では stderr を張らない。
+/// 入力 `echo ab$((1+2))cd` の実行結果 `ab3cd` が stdout に往復すること、resize（100x30 → 120x40）の後の `stty size` の出力が
+/// 送った寸法（`30 100`・`40 120`）と一致すること、`exit` で error ストリームが `Success`・GOAWAY が OK で終わることを照合する。
 async fn tty_stage(c: &mut RuntimeServiceClient<Channel>, id: &str) {
     let url = call_with_deadline(
         c.exec(cri::ExecRequest {
@@ -610,7 +578,7 @@ fn lock_srv(srv: &SharedSrv) -> std::sync::MutexGuard<'_, Srv> {
     srv.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 外側の回収が呼ぶ起動し直し（#4326）。旧 plugin-cri を kill・回収して `.cri/@instance.lock` を解放してから、
+/// 外側の回収が呼ぶ起動し直し。旧 plugin-cri を kill・回収して `.cri/@instance.lock` を解放してから、
 /// `sock` で起動し直して接続し、共有の `srv` を差し替えて新しい client を返す。`srv` の lock は await をまたがない。
 async fn restart_plugin(srv: &SharedSrv, bin: &Path, sock: &Path) -> RuntimeServiceClient<Channel> {
     kill_and_reap(&mut lock_srv(srv).guard);
@@ -626,7 +594,7 @@ async fn restart_plugin(srv: &SharedSrv, bin: &Path, sock: &Path) -> RuntimeServ
     RuntimeServiceClient::new(ch)
 }
 
-// ---- 段 P（#4405）: POD ネットワークの pod 内 2 コンテナが保持役の netns で 127.0.0.1 を往復する ----
+// ---- 段 P: POD ネットワークの pod 内 2 コンテナが保持役の netns で 127.0.0.1 を往復する ----
 
 /// 段 P の待ち受けポート。新しい netns の中なので他と衝突しない。
 const POD_NET_PORT: u16 = 18181;
@@ -649,7 +617,7 @@ fn pod_net_client_script() -> String {
     )
 }
 
-/// network・ipc を `POD` にした sandbox を作り、台帳へ載せる。`hostname` は保持役が pod の uts に付ける（#4612）。
+/// network・ipc を `POD` にした sandbox を作り、台帳へ載せる。`hostname` は保持役が pod の uts に付ける。
 async fn run_pod_net_sandbox(
     c: &mut RuntimeServiceClient<Channel>,
     name: &str,
@@ -705,7 +673,7 @@ async fn create_started(
     create_started_with_mounts(c, sb, name, command, Vec::new(), token, ledger).await
 }
 
-/// [`create_started`] に namespace_options を足したもの（段 G の pid `CONTAINER` / `TARGET`。#4820）。
+/// [`create_started`] に namespace_options を足したもの（段 G の pid `CONTAINER` / `TARGET`）。
 async fn create_started_ns(
     c: &mut RuntimeServiceClient<Channel>,
     sb: &str,
@@ -718,7 +686,7 @@ async fn create_started_ns(
     create_started_full(c, sb, name, command, Vec::new(), Some(ns), token, ledger).await
 }
 
-/// [`create_started`] に CRI の `mounts` を足したもの（段 M の `/dev/shm` の bind。#4823）。
+/// [`create_started`] に CRI の `mounts` を足したもの（段 M の `/dev/shm` の bind）。
 async fn create_started_with_mounts(
     c: &mut RuntimeServiceClient<Channel>,
     sb: &str,
@@ -834,7 +802,7 @@ async fn round_trip_until_match(c: &mut RuntimeServiceClient<Channel>, id: &str)
 }
 
 /// 保持役の本体か（argv に `pod-holder` を含み、`NSpid` が 1 段＝ホストの pid ns にだけ居る）。pid を共有する pod では
-/// 保持役が fork した pod-init も同じ argv を持つが、pod の pid ns の PID 1 なので `NSpid` が 2 段になり除かれる（#4815）。
+/// 保持役が fork した pod-init も同じ argv を持つが、pod の pid ns の PID 1 なので `NSpid` が 2 段になり除かれる。
 fn is_pod_holder(pid: u32) -> bool {
     cmdline_args(pid).is_some_and(|a| a.iter().any(|x| x == "pod-holder"))
         && std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|st| {
@@ -874,7 +842,7 @@ fn holders_with_netns(want: &str) -> usize {
     holder_pids_with_netns(want).len()
 }
 
-// ---- 段 M（#4823）: pod の /dev/shm の共有 ----
+// ---- 段 M: pod の /dev/shm の共有 ----
 
 /// 段 M で pod の `/dev/shm` に書くファイルと内容（固定リテラル）。
 const POD_SHM_FILE_A: &str = "/dev/shm/fandhe-pod-shm-4823-a";
@@ -885,7 +853,7 @@ const POD_SHM_PAYLOAD_B: &str = "fandhe-pod-shm-4823-b";
 const POD_SHM_OK_SHARED: &str = "production_binary_exec_real: pod-shm ok: a file written to /dev/shm by one container was read by its sibling";
 const POD_SHM_OK_TMPFS: &str = "production_binary_exec_real: pod-shm ok: the pod /dev/shm is the holder tmpfs, not the node's or another pod's";
 const POD_SHM_OK_MOUNT: &str = "production_binary_exec_real: pod-shm ok: a container with a /dev/shm mount did not get the pod /dev/shm";
-/// termination-log の成功行と、書き込むメッセージ（#4888 の申し送り・#4823）。
+/// termination-log の成功行と、書き込むメッセージ。
 const TERMINATION_LOG_OK: &str = "production_binary_exec_real: termination-log ok: exec wrote the message through the /dev/termination-log mount";
 const TERMINATION_LOG_MESSAGE: &str = "fandhe-termination-log-4823";
 
@@ -909,7 +877,7 @@ async fn shm_presence(c: &mut RuntimeServiceClient<Channel>, id: &str, path: &st
     .await
 }
 
-/// 段 M（#4823・CRI-2・CORE-3・SEC-1・SEC-5）。段 P の pod P（`srv`・`cli_p`）と pod Q（`cli_q`）を使い回し、
+/// 段 M（CRI-2・CORE-3・SEC-1・SEC-5）。段 P の pod P（`srv`・`cli_p`）と pod Q（`cli_q`）を使い回し、
 /// P にだけ `/dev/shm` の bind を持つ 3 個目のコンテナを足す。pod の後始末の前に呼ぶ。
 async fn pod_shm_stage(
     c: &mut RuntimeServiceClient<Channel>,
@@ -1105,7 +1073,7 @@ async fn remove_pod(
     reclaim::forget_sandbox(ledger, sb);
 }
 
-// ---- 段 F（#4487）: POD ネットワークの port-forward（netns-dial helper 経由）----
+// ---- 段 F: POD ネットワークの port-forward（netns-dial helper 経由）----
 
 /// 段 F の pod B の待ち受けポート（pod A は段 P の 18181）。
 const POD_FORWARD_PORT_B: u16 = 18182;
@@ -1355,10 +1323,12 @@ fn assert_no_netns_dial_helpers(plugin_pid: u32) {
     }
 }
 
-/// 段 F（#4487・CRI-6・NET-3・SEC-1・REPAIR-5・REPAIR-12。設計 #3766）。本番の `PodNetnsDialer`（dial ごとの
+/// 段 F（CRI-6・NET-3・SEC-1・REPAIR-5・REPAIR-12）。本番の `PodNetnsDialer`（dial ごとの
 /// `netns-dial` helper）で、pod A・B の URL が自分の pod の `127.0.0.1` だけへつながり（取り違えが無い）、
 /// host の `127.0.0.1` へ縮退しないことを 2x2 と host の否定で照合する。否定は dial 失敗の種類が区別できないため、
-/// 前後の正の往復と host への直接接続を括弧として置く。pull は増やさない。`sb_p`:18181 は段 P の待ち受けを使う。
+/// 前後の正の往復と host への直接接続を括弧として置く。pod A（18181。段 P の待ち受け）の URL は B へ・B（18182）の URL は A へ届かず、
+/// どちらの URL も host の `127.0.0.1` の listener へ縮退しない（受理数の不変）。各セッションの後に helper が残らないことも確かめる。
+/// 成功行 5 行（`port-forward ok:`）は CI が試験ソースから導出して照合する。pull は増やさない。
 async fn pod_forward_stage(
     c: &mut RuntimeServiceClient<Channel>,
     sb_p: &str,
@@ -1422,9 +1392,10 @@ async fn pod_forward_stage(
     }
 }
 
-/// 段 P（#4405・CRI-2・CORE-3・NET-3・REPAIR-12）。pod network provider の無い本番構成で、`POD` の network を持つ
+/// 段 P（CRI-2・CORE-3・NET-3・REPAIR-12）。pod network provider の無い本番構成で、`POD` の network を持つ
 /// 同じ pod の 2 コンテナが保持役の netns 内で `127.0.0.1` を往復し、別の pod からは届かないことを照合する。
-/// pull は増やさない（既存の busybox を使う）。
+/// netns の inode が pod ごとに異なり、保持役（`pod-holder`）の netns と一致することも具体値で照合する。
+/// 成功行 2 行（`pod-net ok:`）は CI が試験ソースから導出して照合する。pull は増やさない（既存の busybox を使う）。
 async fn pod_network_stage(
     c: &mut RuntimeServiceClient<Channel>,
     node_id: &str,
@@ -1526,11 +1497,11 @@ async fn pod_network_stage(
         let _ = writeln!(e, "{POD_NET_OK_ROUND_TRIP}");
         let _ = writeln!(e, "{POD_NET_OK_ISOLATED}");
     }
-    // 段 U（#4612）: pod の uts の共有。
+    // 段 U: pod の uts の共有。
     pod_uts_stage(c, (&srv, &cli_p, &cli_q), &ns_p).await;
-    // 段 F（#4487）: pod の後始末と段 4 の plugin-cri の SIGKILL の前に置く。
+    // 段 F: pod の後始末と段 4 の plugin-cri の SIGKILL の前に置く。
     pod_forward_stage(c, &sb_p, &sb_q, plugin_pid).await;
-    // 段 M（#4823）: pod の `/dev/shm` の共有。pod の後始末の前に置く。
+    // 段 M: pod の `/dev/shm` の共有。pod の後始末の前に置く。
     let (third, shm_src) =
         pod_shm_stage(c, &sb_p, (&srv, &cli_p, &cli_q), &ns_p, token, ledger).await;
     remove_pod(c, ledger, &sb_p, &[&srv, &cli_p, &third]).await;
@@ -1540,7 +1511,7 @@ async fn pod_network_stage(
     remove_pod(c, ledger, &sb_q, &[&cli_q, &srv_q]).await;
 }
 
-// ---- 段 U（#4612）: pod の uts namespace の共有 ----
+// ---- 段 U: pod の uts namespace の共有 ----
 
 /// 段 U の sandbox の hostname（固定リテラル。段 P の pod P・Q と、段 S の network `NODE` の pod）。
 const POD_UTS_HOST_P: &str = "fandhe-pod-uts-4612-p";
@@ -1572,9 +1543,10 @@ fn node_uts() -> (String, String) {
     (ns, host.trim().to_owned())
 }
 
-/// 段 U（#4612・CRI-2・CORE-3・SEC-5）。段 P の pod P（`srv`・`cli`）と pod Q（`cli`）で、P の 2 コンテナの uts の
+/// 段 U（CRI-2・CORE-3・SEC-5）。段 P の pod P（`srv`・`cli`）と pod Q（`cli`）で、P の 2 コンテナの uts の
 /// inode が一致して P の保持役の uts と同じで、hostname が P の sandbox の値であること、Q・node の uts と hostname が
-/// P と違うことを具体値で照合する。pull は増やさない。
+/// P と違うことを具体値で照合する。network `NODE` の段 S の pod でもホストではなく保持役の uts を共有する（containerd との差）。
+/// 成功行 3 行（`pod-uts ok:`）は CI が試験ソースから導出して照合する。pull は増やさない。
 async fn pod_uts_stage(
     c: &mut RuntimeServiceClient<Channel>,
     (srv, cli_p, cli_q): (&str, &str, &str),
@@ -1619,7 +1591,7 @@ async fn pod_uts_stage(
     let _ = writeln_stderr(POD_UTS_OK_ISOLATED);
 }
 
-// ---- 段 S（#4818）: pod の pid namespace の共有 ----
+// ---- 段 S: pod の pid namespace の共有 ----
 
 /// 段 S の成功行 5 行（`check-success-lines.sh` が試験ソースから導出して照合する。プレースホルダは使わない）。
 const POD_PID_OK_SHARED: &str = "production_binary_exec_real: pod-pid ok: two containers in the pod share the pid namespace and see each other";
@@ -1648,7 +1620,7 @@ async fn run_pod_pid_sandbox(
             namespace: "default".into(),
             attempt: 0,
         }),
-        // network `NODE` の pod も保持役の uts を共有する（段 U の 3 行目。#4612）。
+        // network `NODE` の pod も保持役の uts を共有する（段 U の 3 行目）。
         hostname: POD_UTS_HOST_NODE_NET.into(),
         labels: reclaim::config_labels(TEST, token),
         ..Default::default()
@@ -1782,7 +1754,13 @@ fn pod_init_of_pid_ns(want: &str) -> u32 {
     *init
 }
 
-/// 段 S（#4818・CRI-2・SEC-1・SEC-5・SUP-1・REPAIR-12）。モジュール doc の 5 点を照合する。pull は増やさない。
+/// 段 S（CRI-2・SEC-1・SEC-5・SUP-1・REPAIR-12）。pid・ipc を `POD` にした sandbox（保持役が pod の pid ns と pod-init を持つ）で、
+/// 次の 5 点を照合する。成功行 5 行（`pod-pid ok:`）は CI が試験ソースから導出して照合する。pull は増やさない。
+/// - pod 内 2 コンテナが同じ pid ns に入り互いの pid が見える。
+/// - 兄弟コンテナと pod-init（pod の PID 1）の `/proc/<pid>/root`・`environ`・`fd` を開けない（Landlock の ptrace の境界・non-dumpable）。
+/// - 同じ uid の signal が兄弟の init へ届く（`USR1` の trap で終了コード 42）。
+/// - init が終わると孤児（`/bin/sleep 613`）が止まり、兄弟 B は pid と開始時刻を変えずに running のまま残る（kill-all はコンテナの cgroup に限る）。
+/// - pod-init を SIGKILL すると sandbox が `SANDBOX_NOTREADY` になる。
 async fn pod_pid_stage(
     c: &mut RuntimeServiceClient<Channel>,
     token: &str,
@@ -1816,7 +1794,7 @@ async fn pod_pid_stage(
     assert_ne!(b_from_a, "1", "the container init is not the pod PID 1");
     let _ = writeln_stderr(POD_PID_OK_SHARED);
 
-    // 段 U の 3 行目（#4612）: network `NODE` の pod でも、2 コンテナはホストではなく保持役の uts を共有する
+    // 段 U の 3 行目: network `NODE` の pod でも、2 コンテナはホストではなく保持役の uts を共有する
     // （containerd はホストの uts に入る。rootless では初期 userns が所有するホストの uts へ入れないため）。
     let (uts_a, host_a) = exec_uts(c, &a).await;
     let (uts_b, host_b) = exec_uts(c, &b).await;
@@ -1869,7 +1847,7 @@ async fn pod_pid_stage(
     let _ = writeln_stderr(POD_PID_OK_SIGNAL);
 
     // 4. init が終わると孤児が止まる（kill-all）。孤児の存在を先に確かめる（陽性対照）。止める範囲は孤児を作った
-    // コンテナの cgroup に限られ、兄弟 B は巻き込まない（#4882）。B のホスト視点の pid と開始時刻を先に控える。
+    // コンテナの cgroup に限られ、兄弟 B は巻き込まない。B のホスト視点の pid と開始時刻を先に控える。
     let sibling_argv = ["/bin/sleep", "612"];
     let sibling = live_pids_with_argv(&sibling_argv);
     assert_eq!(
@@ -1956,13 +1934,13 @@ async fn pod_pid_stage(
     remove_pod(c, ledger, &sb, &[&a, &b, &o]).await;
 }
 
-/// 段 G（#4820）の成功行 2 行（`check-success-lines.sh` が試験ソースから導出して照合する）。
+/// 段 G の成功行 2 行（`check-success-lines.sh` が試験ソースから導出して照合する）。
 const PID_TARGET_OK_VIEW: &str =
     "production_binary_exec_real: pid-target ok: the debug container saw the target init as PID 1";
 const PID_TARGET_OK_STOP: &str =
     "production_binary_exec_real: pid-target ok: stopping the target stopped the debug container";
 
-/// 段 G（#4820・CRI-2・CORE-3・SEC-1・SEC-5・REPAIR-12）。kubelet の ephemeral container と同じ形（debug コンテナの pid を
+/// 段 G（CRI-2・CORE-3・SEC-1・SEC-5・REPAIR-12）。kubelet の ephemeral container と同じ形（debug コンテナの pid を
 /// `TARGET`・`target_id` に対象の ID）で、本番の plugin-cri → supervisor `--pid-target` → 対象の pid namespace への参加を通す。
 /// sandbox は pid `CONTAINER`・ipc `POD`（保持役の user ns に入る）。pull は増やさない（既存のイメージを使い回す）。
 ///
@@ -2084,7 +2062,18 @@ fn writeln_stderr(line: &str) -> std::io::Result<()> {
     writeln!(std::io::stderr(), "{line}")
 }
 /// 試験本体（sandbox の作成から exec の照合・後始末まで）。`inject` が真なら StartContainer と Running の確認の直後に
-/// 固定文言で panic する（失敗後の回収の自己照合。#4142）。作った ID は台帳へ登録し、Remove が成功したら外す。
+/// 固定文言で panic する（失敗後の回収の自己照合）。作った ID は台帳へ登録し、Remove が成功したら外す。
+///
+/// 基本の照合: `echo` の stdout と `Success` の Status、`exit 3` の `NonZeroExitCode`（cause の reason `ExitCode`・message `"3"`）。
+/// exec のプロセスの `/proc/<pid>/status` の `CapEff`・`CapPrm`・`CapBnd`・`Seccomp` が、コンテナの init を超えないこと（SEC-1）。
+/// `CapEff` は OCI 既定（`0xa80425fb`）と一致し、`Seccomp` は 2（filter）。
+///
+/// 段 4（要求元の異常終了。SUP-6・SEC-1・REPAIR-5）: 終わらない exec（`sleep 617`）を SPDY で開いたまま plugin-cri を SIGKILL
+/// すると、helper（`--timeout-ms` は 60 秒以上）が fd 0 の切断を検知して 2 秒以内に終わり、exec のコマンドが `/proc` に残らない。
+/// helper は plugin-cri の子から探し、開始時刻つきで消滅を判定する（plugin-cri の死後は init 等へ再親付けされるため）。
+/// 段 4 の後は再起動した plugin-cri が記録を再採用して後始末する（本物の状態ルートに記録を残さないため）。
+///
+/// 段 P・F・S・U・G・T は各段の関数の doc。
 async fn scenario(
     mut c: RuntimeServiceClient<Channel>,
     token: String,
@@ -2118,7 +2107,7 @@ async fn scenario(
         .namespace_options = Some(cri::NamespaceOption {
         network: cri::NamespaceMode::Node as i32,
         // kubelet の既定（shareProcessNamespace なし）と同じくコンテナごとの pid ns にする。CRI の enum の 0 は `POD` で、
-        // 未指定だと pod の pid ns を共有し `/proc/1` が pod-init になる（#4817）。共有は段 S（#4818）が照合する。
+        // 未指定だと pod の pid ns を共有し `/proc/1` が pod-init になる。共有は段 Sが照合する。
         pid: cri::NamespaceMode::Container as i32,
         ..Default::default()
     });
@@ -2129,7 +2118,7 @@ async fn scenario(
         .pod_sandbox_id;
     reclaim::record_sandbox(&ledger, &sb);
 
-    // termination-log（#4823・#4888 の申し送り）: ホストの一時ファイルを `/dev/termination-log` へ bind する。本体は 2 回走るため
+    // termination-log: ホストの一時ファイルを `/dev/termination-log` へ bind する。本体は 2 回走るため
     // 実行ごとに作る（`temp_dir()` 配下・symlink なし・状態ルートと重ならない）。
     let tl_dir = TempDir::new("termlog");
     let tl_file = tl_dir.0.join("termination-log");
@@ -2184,7 +2173,7 @@ async fn scenario(
     .expect("status body");
     assert_eq!(st.state, cri::ContainerState::ContainerRunning as i32);
     if inject {
-        // plugin-cri が予期せず死んだ場面を作る（#4326）。外側の回収が起動し直して回収する。
+        // plugin-cri が予期せず死んだ場面を作る。外側の回収が起動し直して回収する。
         kill_and_reap(&mut lock_srv(&srv).guard);
         panic!("{}", reclaim::injected_message(TEST));
     }
@@ -2243,7 +2232,7 @@ async fn scenario(
     assert_eq!(hex_field(&exec_st, "CapInh"), 0);
     assert_eq!(hex_field(&exec_st, "CapAmb"), 0);
 
-    // 本体 c（ipc 未指定 = POD）が pod の `/dev/shm` に入っていること（#4823）。本体の network は NODE のため、ipc namespace が
+    // 本体 c（ipc 未指定 = POD）が pod の `/dev/shm` に入っていること。本体の network は NODE のため、ipc namespace が
     // c と同じ保持役を引き、その `/dev/shm` の `dev:ino` と c の `/dev/shm` を照合する。
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -2272,7 +2261,7 @@ async fn scenario(
         );
     }
     // termination-log: exec が `/dev/termination-log` へ書いた内容がホストのファイルに現れる（pod shm と termination-log の
-    // 両方を持つコンテナへの exec の再適用を通す。#3201）。
+    // 両方を持つコンテナへの exec の再適用を通す）。
     exec_sh(
         &mut c,
         &id,
@@ -2288,22 +2277,22 @@ async fn scenario(
         let _ = writeln!(std::io::stderr(), "{TERMINATION_LOG_OK}");
     }
 
-    // 段 T（#4417）: tty の往復と resize。段 4 は plugin-cri を殺すため、その前に置く。
+    // 段 T: tty の往復と resize。段 4 は plugin-cri を殺すため、その前に置く。
     tty_stage(&mut c, &id).await;
     {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "{TTY_OK}");
     }
 
-    // 段 P（#4405）: POD ネットワークの pod 内往復。
+    // 段 P: POD ネットワークの pod 内往復。
     let plugin_pid = lock_srv(&srv).guard.0.id();
     pod_network_stage(&mut c, &id, &token, &ledger, plugin_pid).await;
-    // 段 S（#4818）: pod の pid namespace の共有。
+    // 段 S: pod の pid namespace の共有。
     pod_pid_stage(&mut c, &token, &ledger).await;
-    // 段 G（#4820）: pid namespace の TARGET（debug コンテナ）。
+    // 段 G: pid namespace の TARGET（debug コンテナ）。
     pid_target_stage(&mut c, &token, &ledger).await;
 
-    // 4. 要求元の異常終了（SUP-6・SEC-1・REPAIR-5・#4167）: 終わらない exec を開いたまま plugin-cri を SIGKILL すると、
+    // 4. 要求元の異常終了（SUP-6・SEC-1・REPAIR-5）: 終わらない exec を開いたまま plugin-cri を SIGKILL すると、
     //    helper が 2 秒以内に終わり、exec のコマンドが残らない。helper の期限は 60 秒以上で、期限や hold_grace では説明できない。
     const LONG_ARG: &str = "617";
     let long_argv = ["/bin/sleep", LONG_ARG];
@@ -2386,7 +2375,7 @@ async fn scenario(
 
     // plugin-cri を再起動して記録を再採用させ、同じ状態ルートの後始末をそこで行う
     // （本物の状態ルートに記録を残さない。残った場合は docs/setup/cri-record-recovery.md の手順で回収する）。
-    // 新しい接続は共有の `srv` へも入れる（外側の回収が最新の接続を使えるように。#4142）。
+    // 新しい接続は共有の `srv` へも入れる（外側の回収が最新の接続を使えるように）。
     let mut new_guard = spawn_server_inherit_env(&plugin_bin, &sock2);
     let config2 = GrpcClientConfig::new()
         .with_request_timeout(Duration::from_secs(600))
@@ -2398,7 +2387,7 @@ async fn scenario(
         ch: new_ch,
     };
 
-    // 後始末（成功経路。#4285）。SIGKILL の後に再採用された記録を、台帳とトークンの回収で消す。Stop だけは先に通して
+    // 後始末（成功経路）。SIGKILL の後に再採用された記録を、台帳とトークンの回収で消す。Stop だけは先に通して
     // 結果を厳密に見る。回収が Remove・一覧での残存確認を担い、回収した ID が自分の 1 件ずつであることを具体値で照合する。
     call_with_deadline(
         c.stop_container(cri::StopContainerRequest {
@@ -2428,7 +2417,7 @@ async fn scenario(
 
 /// 段階（本番バイナリ越しの実コンテナへの exec）。
 ///
-/// 失敗後の回収（#4142）: 本体（[`scenario`]）を 2 回走らせる。1 回目は StartContainer の直後に固定文言で panic させ
+/// 失敗後の回収: 本体（[`scenario`]）を 2 回走らせる。1 回目は StartContainer の直後に固定文言で panic させ
 /// （注入）、回収が `containers=1 sandboxes=1 left=0` で旧 ID を `NOT_FOUND` にすることを照合する。2 回目は同じ metadata で
 /// 最後まで通し、`ALREADY_EXISTS` にならないことを機械照合する。2 回目が失敗しても回収してから元の panic を再送出する。
 /// 回収にも失敗したら残った ID と回収手順の文書を 1 行で出す（uid にトークンが入るので次の実行は守られる）。
@@ -2524,7 +2513,7 @@ async fn production_binary_exec_real() {
             }
             Ok(()) => panic!("{TEST}: injected attempt did not fail"),
         }
-        // 注入で plugin-cri が死んでいるので、起動し直して回収したことを具体値で照合する（#4326）。
+        // 注入で plugin-cri が死んでいるので、起動し直して回収したことを具体値で照合する。
         assert!(rr1.restarted(), "{rr1:?}");
         assert!(reclaim::plugin_unreachable(&rr1.first), "{rr1:?}");
         assert_eq!(rep1.reclaimed_containers.len(), 1, "{rr1:?}");
@@ -2586,7 +2575,7 @@ async fn production_binary_exec_real() {
             }
             None => Err(reclaim::AttemptFailure::Deadline),
         };
-        // 段 4 の後は plugin-cri が再起動済みなので、回収は共有の入れ物の最新の接続で行う（死んでいれば起動し直す。#4326）。
+        // 段 4 の後は plugin-cri が再起動済みなので、回収は共有の入れ物の最新の接続で行う（死んでいれば起動し直す）。
         let mut c = RuntimeServiceClient::new(lock_srv(&srv).ch.clone());
         let rr2 = reclaim::reclaim_restarting(
             &mut c,
@@ -2639,7 +2628,7 @@ fn repair12_precondition_self_check() {
 }
 
 /// 期待マスクのリテラルを core の `OCI_DEFAULT_CAPABILITIES` から導いた値と突き合わせる（リテラルの打ち間違いで
-/// 試験が弱まるのを防ぐ。SEC-1・#3762）。
+/// 試験が弱まるのを防ぐ。SEC-1）。
 #[test]
 fn sec1_3762_oci_default_mask_literal_matches_core() {
     use fandhe_container_core::capabilities::OCI_DEFAULT_CAPABILITIES;
@@ -2649,7 +2638,7 @@ fn sec1_3762_oci_default_mask_literal_matches_core() {
     assert_eq!(derived, OCI_DEFAULT_MASK, "derived {derived:#x}");
 }
 
-/// `/proc/<pid>/status` の解析が固定の入力から具体値を読めること（SEC-1・#3762）。
+/// `/proc/<pid>/status` の解析が固定の入力から具体値を読めること（SEC-1）。
 #[test]
 fn sec1_3762_status_parser_reads_cap_and_seccomp() {
     let text = "Name:\tcat\nCapInh:\t0000000000000000\nCapPrm:\t00000000a80425fb\nCapEff:\t00000000a80425fb\nCapBnd:\t00000000a80425fb\nCapAmb:\t0000000000000000\nSeccomp:\t2\n";
@@ -2660,7 +2649,7 @@ fn sec1_3762_status_parser_reads_cap_and_seccomp() {
     assert_eq!(m.get("Seccomp").map(String::as_str), Some("2"));
 }
 
-/// 段 P の command が固定リテラルとポート・ペイロードの定数だけから作られることを具体値で固定する（#4405・REPAIR-12）。
+/// 段 P の command が固定リテラルとポート・ペイロードの定数だけから作られることを具体値で固定する（REPAIR-12）。
 #[test]
 fn repair12_4405_pod_net_commands_are_fixed() {
     assert_eq!(
@@ -2673,7 +2662,7 @@ fn repair12_4405_pod_net_commands_are_fixed() {
     );
 }
 
-/// 包含判定が tty のエコー混じりの出力から結果だけを見分けること（REPAIR-12・#4417）。
+/// 包含判定が tty のエコー混じりの出力から結果だけを見分けること（REPAIR-12）。
 #[test]
 fn cri6_4417_contains_helper_matches_tty_output() {
     let echoed_and_result = b"echo ab$((1+2))cd\r\nab3cd\r\n/ # ";
@@ -2683,13 +2672,13 @@ fn cri6_4417_contains_helper_matches_tty_output() {
     assert!(!contains(b"", b"30 100"));
 }
 
-/// resize の JSON が kubelet の `TerminalSize` と同じキーで出ること（CRI-6・#4417）。
+/// resize の JSON が kubelet の `TerminalSize` と同じキーで出ること（CRI-6）。
 #[test]
 fn cri6_4417_resize_json_literal() {
     assert_eq!(resize_json(100, 30), br#"{"Width":100,"Height":30}"#);
 }
 
-/// 段 F の command・期待文・成功行が固定リテラルで、実行時の値（`{}`）を含まないことを具体値で固定する（#4487・REPAIR-12）。
+/// 段 F の command・期待文・成功行が固定リテラルで、実行時の値（`{}`）を含まないことを具体値で固定する（REPAIR-12）。
 #[test]
 fn repair12_4487_pod_forward_literals_are_fixed() {
     assert_eq!(
@@ -2706,7 +2695,7 @@ fn repair12_4487_pod_forward_literals_are_fixed() {
     ] {
         assert!(
             // 接頭辞の文字列リテラルは CI の導出が期待行として拾うため、定数の先頭 3 つの語で照合する
-            // （check-success-lines.sh の導出対象にしない。#4487）。
+            // （check-success-lines.sh の導出対象にしない）。
             line.starts_with(&["production_binary_exec_real:", "port-forward", "ok:"].join(" ")),
             "{line}"
         );
@@ -2716,14 +2705,14 @@ fn repair12_4487_pod_forward_literals_are_fixed() {
     assert!(PF_OK_B_TO_A.ends_with("127.0.0.1:18181"));
 }
 
-/// 段 U の hostname・成功行が固定リテラルで、実行時の値（`{}`）を含まないことを具体値で固定する（#4612・REPAIR-12）。
+/// 段 U の hostname・成功行が固定リテラルで、実行時の値（`{}`）を含まないことを具体値で固定する（REPAIR-12）。
 #[test]
 fn repair12_4612_pod_uts_literals_are_fixed() {
     assert_eq!(POD_UTS_HOST_P, "fandhe-pod-uts-4612-p");
     assert_eq!(POD_UTS_HOST_Q, "fandhe-pod-uts-4612-q");
     assert_eq!(POD_UTS_HOST_NODE_NET, "fandhe-pod-uts-4612-node");
     for line in [POD_UTS_OK_SHARED, POD_UTS_OK_ISOLATED, POD_UTS_OK_NODE_NET] {
-        // 接頭辞の文字列リテラルは CI の導出が期待行として拾うため、先頭 3 つの語で照合する（#4487 と同じ形）。
+        // 接頭辞の文字列リテラルは CI の導出が期待行として拾うため、先頭 3 つの語で照合する（段 F と同じ形）。
         assert!(
             line.starts_with(&["production_binary_exec_real:", "pod-uts", "ok:"].join(" ")),
             "{line}"
@@ -2732,7 +2721,7 @@ fn repair12_4612_pod_uts_literals_are_fixed() {
     }
 }
 
-/// 否定の期待文が cri の `error forwarding port {port}: connection failed` の書式と一致すること（CRI-6・#4487）。
+/// 否定の期待文が cri の `error forwarding port {port}: connection failed` の書式と一致すること（CRI-6）。
 #[test]
 fn cri6_4487_pf_error_text_matches_cri_format() {
     let fmt = |port: u16| format!("error forwarding port {port}: connection failed");
@@ -2741,7 +2730,7 @@ fn cri6_4487_pf_error_text_matches_cri_format() {
 }
 
 /// 段 M・termination-log の command・成功行が固定リテラルで、実行時の値（`{}`）を含まないことを具体値で固定する
-/// （#4823・REPAIR-12）。
+/// （REPAIR-12）。
 #[test]
 fn repair12_4823_pod_shm_literals_are_fixed() {
     assert_eq!(
@@ -2754,7 +2743,7 @@ fn repair12_4823_pod_shm_literals_are_fixed() {
     );
     assert_eq!(TERMINATION_LOG_MESSAGE, "fandhe-termination-log-4823");
     for line in [POD_SHM_OK_SHARED, POD_SHM_OK_TMPFS, POD_SHM_OK_MOUNT] {
-        // 接頭辞の文字列リテラルは CI の導出が期待行として拾うため、先頭 3 つの語で照合する（#4487 と同じ形）。
+        // 接頭辞の文字列リテラルは CI の導出が期待行として拾うため、先頭 3 つの語で照合する（段 F と同じ形）。
         assert!(
             line.starts_with(&["production_binary_exec_real:", "pod-shm", "ok:"].join(" ")),
             "{line}"

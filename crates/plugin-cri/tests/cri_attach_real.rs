@@ -1,6 +1,5 @@
 //! plugin-cri の本番バイナリ越しに、実コンテナへの完全版 CRI Attach（stdin・stdin_once・tty・resize）を通す実機前提試験
-//! （CRI-6・SUP-4・SEC-1・REPAIR-5・REPAIR-12・TASK-63.3・#4079。設計は `docs/design/cri-streaming-server.md` の #3765、
-//! 実装は #4069〜#4078）。
+//! （CRI-6・SUP-4・SEC-1・REPAIR-5・REPAIR-12・TASK-63.3。設計は `docs/design/cri-streaming-server.md`）。
 //!
 //! 呼び出し文脈: 本番バイナリ（`main.rs` が `with_streaming` と本番の `SupervisorAttachBackend` を注入した構成）に対し、
 //! UDS＋gRPC で `Attach` を呼んで URL を得て、client-go 相当の SPDY クライアント（`crates/cri/tests/support/spdy_client.rs`）で
@@ -13,16 +12,14 @@
 //! - 場面 B（tty）: tty の不一致の拒否（D7。`MSG_ATTACH_TTY_MISMATCH`）、`echo` の往復、resize の反映（`stty size` の出力が
 //!   送った寸法と一致）、`exit` による終了
 //!
-//! 失敗後の残骸の回収（#4142）: 本体を 2 回走らせる（1 回目は場面 A の StartContainer の直後に注入した失敗、回収、2 回目は同じ metadata で通す）。
-//! 注入では plugin-cri を SIGKILL してから panic させ、外側の回収が死活を判定して起動し直して回収する（#4326。共有部品 `reclaim_restarting`）。
-//! 回収の部品は `support/cri_real_reclaim.rs`。
+//! 失敗後の残骸の回収: 本体を 2 回走らせる（1 回目は場面 A の StartContainer の直後に注入した失敗、回収、2 回目は同じ metadata で通す）。
+//! 注入では plugin-cri を SIGKILL してから panic させ、外側の回収が死活を判定して起動し直して回収する（共有部品 `reclaim_restarting`。
+//! 回収の部品は `support/cri_real_reclaim.rs`）。ハーネスは `cri_exec_real.rs` と同じものを最小化して複製した（試験 crate 間で共有できないため）。
 //!
-//! ハーネスは `cri_exec_real.rs` と同じものを最小化して複製した（試験 crate 間でモジュールを共有できないため）。
-//!
-//! 残余（REPAIR-3）: 実 crictl（`crictl attach -i -t`）・kubectl での確認は人間担当（#3730 の子）。`StdinNotOpen` は
-//! 既定の集合（`crates/cri/tests/streaming_attach.rs`）で照合済みのため扱わない。attach の Status は終了コードを持たないので、
-//! 終了コードは、`StopContainer` を送らずに CRI が自然終了を観測して exited にした後の `ContainerStatus` で見る
-//! （`ContainerStatus`・`ListContainers` は running の記録について実行層の状態を読む。#4174・#4175・CRI-1・CRI-2）。
+//! 残余（REPAIR-3）: 実 crictl（`crictl attach -i -t`）・kubectl での確認は人間担当（#3730 の子）。`StdinNotOpen` は既定の集合
+//! （`crates/cri/tests/streaming_attach.rs`）で照合済みのため扱わない。attach の Status は終了コードを持たないので、終了コードは、
+//! `StopContainer` を送らずに CRI が自然終了を観測して exited にした後の `ContainerStatus` で見る（`ContainerStatus`・
+//! `ListContainers` は running の記録について実行層の状態を読む。CRI-1・CRI-2）。
 //!
 //! Linux 限定の理由: 本番の既定の状態ルート・supervisor・Landlock・cgroup v2・pty は Linux でだけ成り立つ（`cri_exec_real.rs` と同じ）。
 
@@ -62,7 +59,7 @@ const TEST: &str = "production_binary_attach_real";
 const STARTUP_DEADLINE: Duration = Duration::from_secs(10);
 const RPC_DEADLINE: Duration = Duration::from_secs(5);
 const REAP_GRACE: Duration = Duration::from_secs(5);
-/// StopContainer を送らずに自然終了の観測（exited）を待つ上限（#4175。試験の watchdog より十分短い）。
+/// StopContainer を送らずに自然終了の観測（exited）を待つ上限（試験の watchdog より十分短い）。
 const NATURAL_EXIT_DEADLINE: Duration = Duration::from_secs(30);
 /// pull の期限（ImageService の pull 期限 540 秒に収まる範囲）。
 const PULL_DEADLINE: Duration = Duration::from_secs(300);
@@ -187,7 +184,7 @@ fn image_spec(image: &str) -> cri::ImageSpec {
     }
 }
 
-/// `PullImage`。生の `tonic::Status` を返してレジストリの HTTP 状態（トレーラーメタデータ）を読めるようにする（#2966）。
+/// `PullImage`。生の `tonic::Status` を返してレジストリの HTTP 状態（トレーラーメタデータ）を読めるようにする。
 async fn pull_image_raw(
     c: &mut ImageServiceClient<Channel>,
     image: &str,
@@ -316,7 +313,7 @@ async fn container_status(c: &mut RuntimeServiceClient<Channel>, id: &str) -> cr
 }
 
 /// セッションが終わった（tap の EOF = コンテナの終了）後、`StopContainer` を送らずに CRI が自然終了を観測するのを
-/// 待ち、`CONTAINER_EXITED` の `ContainerStatus` を返す（#4174・#4175。CRI-1・CRI-2・REPAIR-12）。
+/// 待ち、`CONTAINER_EXITED` の `ContainerStatus` を返す（CRI-1・CRI-2・REPAIR-12）。
 ///
 /// `ContainerStatus` は running の記録について実行層の状態を期限つきで読み、停止済みなら終了コードを取り込む。
 /// 取り込みが 1 回で済まないことがあるため、期限（[`NATURAL_EXIT_DEADLINE`]）つきで繰り返し読む。
@@ -341,10 +338,10 @@ async fn wait_natural_exit(
 }
 
 /// 自然終了の観測の後の照合（`ListContainers` の EXITED フィルタに 1 件だけ返ること、続く `StopContainer` が
-/// 冪等に成功して終了コード・終了時刻が変わらないこと）をまとめて行い、終了コードを返す（#4175・E2 の本番経路での確認）。
+/// 冪等に成功して終了コード・終了時刻が変わらないこと）をまとめて行い、終了コードを返す（E2 の本番経路での確認）。
 async fn exited_exit_code(c: &mut RuntimeServiceClient<Channel>, id: &str) -> i32 {
     // ContainerStatus より先に、EXITED フィルタの ListContainers だけで自然終了が検知されることを期限つきで確かめる
-    // （List の観測を外すとこの段が期限切れで失敗する。#4175・REPAIR-12）。
+    // （List の観測を外すとこの段が期限切れで失敗する。REPAIR-12）。
     let deadline = Instant::now() + NATURAL_EXIT_DEADLINE;
     loop {
         let listed = call_with_deadline(
@@ -470,7 +467,7 @@ fn assert_success_end(s: &mut Spdy, error: u32) {
     assert_eq!(s.wait_goaway(), goaway_status::OK);
 }
 
-/// 起動中の plugin-cri とその接続。注入で plugin-cri を殺し、外側の回収が起動し直すため、本体と外側で共有する（#4326）。
+/// 起動中の plugin-cri とその接続。注入で plugin-cri を殺し、外側の回収が起動し直すため、本体と外側で共有する。
 struct Srv {
     guard: ChildGuard,
 }
@@ -495,7 +492,7 @@ fn kill_and_reap(guard: &mut ChildGuard) {
     panic!("plugin binary was not reaped within {REAP_GRACE:?} after SIGKILL");
 }
 
-/// 外側の回収が呼ぶ起動し直し（#4326）。旧 plugin-cri を kill・回収して `.cri/@instance.lock` を解放してから、
+/// 外側の回収が呼ぶ起動し直し。旧 plugin-cri を kill・回収して `.cri/@instance.lock` を解放してから、
 /// `sock` で起動し直して接続し、共有の `srv` を差し替えて新しい client を返す。`srv` の lock は await をまたがない。
 async fn restart_plugin(srv: &SharedSrv, bin: &Path, sock: &Path) -> RuntimeServiceClient<Channel> {
     kill_and_reap(&mut lock_srv(srv).guard);
@@ -509,7 +506,7 @@ async fn restart_plugin(srv: &SharedSrv, bin: &Path, sock: &Path) -> RuntimeServ
 }
 
 /// 試験本体（sandbox の作成から場面 A・B の照合・後始末まで）。`inject` が真なら場面 A の StartContainer の直後に固定文言で
-/// panic する（失敗後の回収の自己照合。#4142）。作った ID は台帳へ登録し、Remove が成功したら外す。
+/// panic する（失敗後の回収の自己照合）。作った ID は台帳へ登録し、Remove が成功したら外す。
 async fn scenario(
     mut c: RuntimeServiceClient<Channel>,
     token: String,
@@ -560,7 +557,7 @@ async fn scenario(
     )
     .await;
     if inject {
-        // plugin-cri が予期せず死んだ場面を作る（#4326）。外側の回収が起動し直して回収する。
+        // plugin-cri が予期せず死んだ場面を作る。外側の回収が起動し直して回収する。
         kill_and_reap(&mut lock_srv(&srv).guard);
         panic!("{}", reclaim::injected_message(TEST));
     }
@@ -703,7 +700,7 @@ async fn scenario(
 
 /// 段階（本番バイナリ越しの実コンテナへの完全版 attach）。
 ///
-/// 失敗後の回収（#4142）: 本体（[`scenario`]）を 2 回走らせる。1 回目は場面 A の StartContainer の直後に固定文言で panic させ
+/// 失敗後の回収: 本体（[`scenario`]）を 2 回走らせる。1 回目は場面 A の StartContainer の直後に固定文言で panic させ
 /// （注入）、回収が `containers=1 sandboxes=1 left=0` で旧 ID を `NOT_FOUND` にすることを照合する。2 回目は同じ metadata で
 /// 場面 A・B を最後まで通し、`ALREADY_EXISTS` にならないことを機械照合する。回収にも失敗したら残った ID と回収手順の
 /// 文書を 1 行で出す（uid にトークンが入るので次の実行は守られる）。
@@ -785,7 +782,7 @@ async fn production_binary_attach_real() {
             }
             Ok(()) => panic!("{TEST}: injected attempt did not fail"),
         }
-        // 注入で plugin-cri が死んでいるので、起動し直して回収したことを具体値で照合する（#4326）。
+        // 注入で plugin-cri が死んでいるので、起動し直して回収したことを具体値で照合する。
         assert!(rr1.restarted(), "{rr1:?}");
         assert!(reclaim::plugin_unreachable(&rr1.first), "{rr1:?}");
         assert_eq!(rep1.reclaimed_containers.len(), 1, "{rr1:?}");
@@ -889,7 +886,7 @@ fn repair12_precondition_self_check() {
     precondition::self_check();
 }
 
-/// 包含判定が tty のエコー混じりの出力から結果だけを見分けること（REPAIR-12・#4079）。
+/// 包含判定が tty のエコー混じりの出力から結果だけを見分けること（REPAIR-12）。
 #[test]
 fn cri6_4079_contains_helper_matches_tty_output() {
     let echoed_and_result = b"echo ab$((1+2))cd\r\nab3cd\r\n/ # ";
@@ -899,7 +896,7 @@ fn cri6_4079_contains_helper_matches_tty_output() {
     assert!(!contains(b"", b"30 100"));
 }
 
-/// resize の JSON が kubelet の `TerminalSize` と同じキーで出ること（CRI-6・#4079）。
+/// resize の JSON が kubelet の `TerminalSize` と同じキーで出ること（CRI-6）。
 #[test]
 fn cri6_4079_resize_json_literal() {
     assert_eq!(resize_json(100, 30), br#"{"Width":100,"Height":30}"#);

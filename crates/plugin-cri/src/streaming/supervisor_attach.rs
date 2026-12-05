@@ -1,45 +1,11 @@
 //! plugin-cri の完全版 `AttachBackend`（supervisor の kind 9 で入力の fd と出力の tap を受ける。
-//! CRI-6・SEC-1・SUP-4・SUP-7・PLUG-1・REPAIR-2・REPAIR-3・REPAIR-5・#4077）。
+//! CRI-6・SEC-1・SUP-4・SUP-7・PLUG-1・REPAIR-2・REPAIR-3・REPAIR-5）。
 //!
-//! 呼び出し元: `adapter::CriPluginBackends::supervisor_attach_backend` が組み、`main.rs` が
-//! `streaming::bind_production_streaming` へ渡す。セッション（cri の `attach::run_session`）が接続時に
-//! [`SupervisorAttachBackend::attach`] を呼ぶ。cri の `AttachBackend` / `AttachSession` は変えない（PLUG-1。設計は
-//! `docs/design/cri-streaming-server.md`「完全版 Attach の設計（#3765）」の D1〜D9）。
+//! 呼び出し元: `adapter::CriPluginBackends::supervisor_attach_backend` が組み、`main.rs` が `streaming::bind_production_streaming` へ渡す。
+//! セッション（cri の `attach::run_session`）が接続時に [`SupervisorAttachBackend::attach`] を呼ぶ。cri の `AttachBackend` /
+//! `AttachSession` は変えない（PLUG-1。設計は `docs/design/cri-streaming-server.md`「完全版 Attach の設計」の D1〜D9）。
 //!
-//! # 方式
-//! 1. 状態ストアで Running と pid1 を確かめる（`exec_launcher` と同じ写像）
-//! 2. `AttachIoSource::obtain`（本番は制御チャネルの kind 9。本数・`MSG_CTRUNC`・種別は supervisor 側のクライアントが検証）で
-//!    入力の fd（stdin の pipe の書き込み端、tty なら pty master の複製）と出力の tap を受ける
-//! 3. `validate_attach_io` が要求との形の照合をやり直す（多層防御。`AttachIoSource` は注入でき、中身を信用しない。D9）。
-//!    不一致は固定文言の `INTERNAL` で、`AttachIo` の drop が全 fd を閉じる（fail-closed）
-//! 4. 入力は専用 std スレッドと socketpair で橋渡しする（`AsyncFd` を使わない理由: `O_NONBLOCK` は open file description 単位で、
-//!    dup した fd に立てると supervisor 側の同じ記述にも効き、pty master を blocking で読む捕捉のリーダーが `EAGAIN` で壊れる）。
-//!    pty master は書き込みと `TIOCSWINSZ` 専用で読まない（読むと捕捉から出力を奪う。出力は必ず tap から受ける）
-//! 5. tap は std の `UnixStream` を非ブロッキングにして tokio へ載せる（supervisor の書き手とは別の記述）。EOF かエラーは
-//!    そのストリームの終端で、開いている tap がすべて終端したときだけ `exited` の合図を立てる（片側だけの EOF で終えない）
-//! 6. `exited` は tap の EOF と専用スレッドの kind 8（`ExitNotifier`）の購読から作る。`Transient`（ExitWatch の枠が満杯）や
-//!    `NoSupervisor` のときは状態ストアの照会（1 秒刻み）へ退避する。D6 の「ポーリングはしない」は主経路の話で、この照会は退避経路
-//!
-//! # 後始末（REPAIR-5）
-//! セッションの部品がすべて drop されると取り消しの旗が立ち、監視スレッドは 10 ms 刻みで抜ける。入力スレッドは socket の EOF
-//! （`poll_shutdown`・drop）か書き込みの失敗で抜ける。スレッドは detached でプロセスの停止を待たせない
-//! （`shutdown::SHUTDOWN_TOTAL_BOUND` を延ばさない）。同時数は [`MAX_ATTACH_SESSIONS`] で、止まったスレッドも数える。
-//!
-//! # 未実装・簡易実装・残余（REPAIR-3）
-//! - 本番の attach は結線済み（#4078）: `production_stream_dispatcher` は `ProductionAttach::interactive` で `read_only` を付けず、
-//!   bundle の `tty/stdin` の拒否も解除済みで、RPC 時の整合検査は cri の `attach_impl`（D7）が担う。実機の通し確認
-//!   （tty のコンテナの起動・`crictl attach -i -t`）は `tests/cri_attach_real.rs`（#4079・C11。往復・EOF・resize を実機前提試験で照合済み）
-//! - `AttachSession.stdin` の「バッファしない」に対し、socketpair のバッファ分だけ先行する（`exec_launcher` と同じ逸脱）
-//! - コンテナが stdin を読まず pipe / pty が満杯でも、入力スレッドは待たない `poll(POLLOUT)` と書き込みを書き込み先の記述（dev/ino）ごとの排他の中で行い、10 ms 刻みで再確認するだけで、セッションの
-//!   drop（取り消し）で抜ける（`write` で無期限に止まらない）。書き込みは詰まらない大きさに絞る（fifo は 512 バイト、
-//!   pty・socket は 1 バイト）ため、大きな貼り付けは遅い。排他の保持者が plugin 外の書き手のせいで `write` に止まると同じ記述（同じコンテナ）の入力だけが進まず（別コンテナは進む）、同じ記述の他セッションは取り消しで抜けられる（#4134）。保持者本人の取り消しは pipe だけ、自分専用の `O_NONBLOCK` 記述へ開き直して解消した（#4287）。pty・socket は残余（理由・再評価条件は `ArbiterTable` の doc と設計書。#4232）。生きたセッションが読まれない stdin を待ち続ける間は枠を占有する
-//! - `stdin_once` のとき `obtain` が戻った後に future が drop されると、`AttachIo` の drop で唯一の書き込み端が閉じ、コンテナは
-//!   EOF を受ける（supervisor 側の `sendmsg` 直後の窓と同種の残余で、なくせない）
-//! - tty でも stdin を要求しない接続には master が渡らず、resize は `None`
-//! - resize の失敗は `AttachSession::resize` が `()` を返す契約のため捨てる
-//! - 非対応の Linux のアーキテクチャ（x86_64・aarch64 以外）では `poll_writable` が `Unsupported` を返すため attach の stdin が効かない。
-//!   入力スレッドは資源を返して終わり、固定行 `POLL_UNSUPPORTED_LINE` を stderr へプロセスで一度だけ出す（REPAIR-4・#4135）
-//! - 同時セッション 64 は暫定値のまま承認（#4586・2026-11-13）。見直す条件は、実機の確認（#3730）か運用で `RESOURCE_EXHAUSTED` を観測したとき、または `StreamingConfig::max_connections` の既定を変えるとき
+//! 方式（6 段）・後始末（REPAIR-5）・未実装・簡易実装・残余（REPAIR-3）は `SupervisorAttachBackend` の doc。
 
 use std::fs::File;
 use std::future::Future;
@@ -68,7 +34,7 @@ use fandhe_container_supervisor::control::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// 同時に持つ attach セッションの上限（`log_attach::MAX_ATTACH_FOLLOWERS` と同値。暫定値のまま承認〔#4586・2026-11-13〕。見直す条件はモジュール doc に同じ）。
+/// 同時に持つ attach セッションの上限（`log_attach::MAX_ATTACH_FOLLOWERS` と同値。暫定値。見直す条件はモジュール doc に同じ）。
 pub const MAX_ATTACH_SESSIONS: usize = 64;
 
 /// kind 9 の取得に渡す期限（supervisor 側でも 5 秒以内に抑えられる）。
@@ -77,7 +43,7 @@ const OBTAIN_BUDGET: Duration = Duration::from_secs(5);
 /// 取り消しや書き込みの再試行を見直す刻み。
 const TICK: Duration = Duration::from_millis(10);
 
-/// 書き込み調停の排他の取得を再試行する刻み（#4134）。保持は短く有限なので `TICK` より細かくし、
+/// 書き込み調停の排他の取得を再試行する刻み。保持は短く有限なので `TICK` より細かくし、
 /// 複数セッションの同時入力（pty は 1 バイト単位）の速度を `lock()` のときから大きく落とさない。
 const ARBITER_RETRY: Duration = Duration::from_millis(1);
 
@@ -191,7 +157,7 @@ impl TapReader {
 }
 
 /// SPDY の `RST_STREAM` や中継で破棄された読み口のように、EOF を読まずに drop された tap も終端として数える。
-/// `ended` で冪等なので、EOF 経路との二重の減算は起きない（CRI-6・REPAIR-5・#4077）。
+/// `ended` で冪等なので、EOF 経路との二重の減算は起きない（CRI-6・REPAIR-5）。
 impl Drop for TapReader {
     fn drop(&mut self) {
         self.end();
@@ -362,7 +328,7 @@ fn sleep_cancellable(d: Duration, cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::SeqCst)
 }
 
-/// `arbiter` を取り消しを見ながら取る（REPAIR-5・CRI-6・#4134）。取り消されたら `None`。
+/// `arbiter` を取り消しを見ながら取る（REPAIR-5・CRI-6）。取り消されたら `None`。
 /// 保持者が plugin 外の書き手のせいで `write` の中で止まっても、待つ側はここで抜けられる。
 /// 毒（保持者の panic）は中身が `()` で守る不変条件がないので無視して取る。
 fn lock_cancellable<'a>(arbiter: &'a Mutex<()>, cancel: &AtomicBool) -> Option<MutexGuard<'a, ()>> {
@@ -444,34 +410,29 @@ fn arbiter_key(file: &File) -> Result<ArbiterKey, CriError> {
     Ok((m.dev(), m.ino()))
 }
 
-/// 入力スレッドの書き込みを、書き込み先の記述（dev/ino）ごとに調停する排他の表（REPAIR-5・CRI-6・#4077・#4134・#4232）。
+/// 入力スレッドの書き込みを、書き込み先の記述（dev/ino）ごとに調停する排他の表（REPAIR-5・CRI-6）。
 ///
-/// 同じコンテナへの複数 attach は同じ open file description（stdin の pipe・pty master）へ並行して書く。
-/// `poll(POLLOUT)` の Ready から `write` までの間に別セッションが空きを使い切ると、blocking の `write` が無期限に
-/// 止まり、取り消しも見えなくなる。そこで「待たない poll → 書き込み」を排他の中で行い、この plugin 内の書き手同士では
-/// 空きを奪い合わない。保持中に待つ処理はない（poll は待たず、書き込みは空きが確かめられた大きさに絞る）。
-/// 排他の取得待ちも `try_lock` と取り消しの確認の繰り返しで、取り消しを見る（#4134）。
+/// 同じコンテナへの複数 attach は同じ open file description（stdin の pipe・pty master）へ並行して書く。`poll(POLLOUT)` の Ready から
+/// `write` までの間に別セッションが空きを使い切ると、blocking の `write` が無期限に止まり取り消しも見えなくなる。そこで「待たない
+/// poll → 書き込み」を排他の中で行い、この plugin 内の書き手同士では空きを奪い合わない。保持中に待つ処理はなく、排他の取得待ちも
+/// `try_lock` と取り消しの確認の繰り返しで取り消しを見る。
 ///
-/// 排他は記述ごとに分ける。pipe・socket は記述ごとに固有の inode を持ち、同じコンテナの複数 attach は supervisor から
-/// 同じ記述の dup を受けるので同じキーになる。pty master は ptmx ノード自身の inode を返すため、同じ devpts instance の
-/// master は同じキーに畳まれるが、本番の init の pty はコンテナごとの独立した devpts から割り当てられる
-/// （`docs/design/dev-default-mounts.md`）ので、衝突は同じコンテナ内に限られる（余計に直列化されるだけで、別の記述へ書く経路は生まれない）。
+/// - キー: pipe・socket は記述ごとに固有の inode で、同じコンテナの複数 attach は supervisor から同じ記述の dup を受けるので同じキーになる。
+///   pty master は ptmx ノード自身の inode を返すため同じ devpts instance の master は同じキーに畳まれるが、本番の init の pty は
+///   コンテナごとの独立した devpts から割り当てられる（`docs/design/dev-default-mounts.md`）ので、衝突は同じコンテナ内に限られる
+///   （余計に直列化されるだけ）。将来 attach が別の pty を対象にするなら pty 番号をキーに足す必要があり、
+///   core の `PtyMaster` に番号の取得口が要る。
+/// - 表は backend が持つ（本番の backend は 1 つ）。項目は `Weak` で、最後の保持者が終わると次の [`ArbiterTable::acquire`] で掃除される。
+///   生きた項目は入力スレッド数以下で上限は [`MAX_ATTACH_SESSIONS`]。満杯のときは共有の排他へ縮退せず、固定文言の
+///   `RESOURCE_EXHAUSTED` で拒否する（fail-closed）。
 ///
-/// 表は backend が持つ（本番の backend は 1 つ）。項目は `Weak` で、最後の保持者（入力スレッド）が終わると次の
-/// [`ArbiterTable::acquire`] で掃除される。生きた項目は入力スレッド数以下で、上限は [`MAX_ATTACH_SESSIONS`]。
-/// 満杯のときは共有の排他へ縮退せず、固定文言の `RESOURCE_EXHAUSTED` で拒否する（fail-closed）。
-///
-/// 残余（#4232。REPAIR-3）: plugin 外の書き手（supervisor 自身など）が同じ記述へ書く場合は調停できない。`poll` と `write` の
-/// 間に空きを使い切られると、保持者は記述が空くか閉じるまで `write` の中で止まり取り消しを見られず、その間は同じ記述
-/// （同じコンテナ）の入力だけが進まない。別の記述の入力は進む。同じ記述の他セッションは取り消しで抜け、スレッド・fd・枠を返せる。
-/// 保持者本人の取り消しは pipe（本番の stdin）だけ #4287 で解消した: `/proc/self/fd/N` から `O_NONBLOCK` の専用記述へ開き直し
-/// （[`reopen_pipe_nonblocking`]）、`write` が `EAGAIN` で即戻るので保持は有限になる。pty は開き直すと新しい pty が割り当てられ、
-/// socket は開けないため `PollFirst` のまま残る（残余。スレッド宛てシグナルは `SA_RESTART` の回避に `sigaction`・`pthread_kill` の
-/// FFI と `libc` の機械照合が要り承認待ち。本番で master へ書くのは plugin-cri だけで、起きない見込み）。再評価条件・比較は
-/// `docs/design/cri-streaming-server.md`。
-///
-/// 同じ devpts instance の複数の pty master は同じキー（ptmx の dev/ino）に畳まれる。将来 attach が別の pty を対象にするなら
-/// pty 番号をキーに足す必要があり、core の `PtyMaster` に番号の取得口が要る。
+/// 残余（REPAIR-3）: plugin 外の書き手（supervisor 自身など）が同じ記述へ書く場合は調停できない。`poll` と `write` の間に空きを
+/// 使い切られると、保持者は記述が空くか閉じるまで `write` の中で止まり取り消しを見られず、その間は同じ記述（同じコンテナ）の入力だけが
+/// 進まない（別の記述の入力は進み、同じ記述の他セッションは取り消しで抜けてスレッド・fd・枠を返せる）。保持者本人の取り消しは pipe
+/// （本番の stdin）だけ、`/proc/self/fd/N` から `O_NONBLOCK` の専用記述へ開き直して解消している（[`reopen_pipe_nonblocking`]。`write` が
+/// `EAGAIN` で即戻る）。pty は開き直すと新しい pty が割り当てられ、socket は開けないため `PollFirst` のまま残る（スレッド宛てシグナルの案は
+/// `sigaction`・`pthread_kill` の FFI と `libc` の機械照合が要り承認待ち。本番で master へ書くのは plugin-cri だけで、起きない見込み）。
+/// 再評価条件・比較は `docs/design/cri-streaming-server.md`。
 struct ArbiterTable {
     map: Mutex<std::collections::HashMap<ArbiterKey, std::sync::Weak<Mutex<()>>>>,
     cap: usize,
@@ -515,7 +476,7 @@ impl ArbiterTable {
 /// 非対応の組での警告を出したか（プロセス単位。非対応かどうかはビルドの組で決まり、セッションごとに出す意味がないため）。
 static POLL_UNSUPPORTED_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// `poll_writable` が非対応の組で出す警告行（固定語彙・英語。fd・パス・ID は含めない。REPAIR-4・CRI-6・#4135）。
+/// `poll_writable` が非対応の組で出す警告行（固定語彙・英語。fd・パス・ID は含めない。REPAIR-4・CRI-6）。
 const POLL_UNSUPPORTED_LINE: &str = "{\"level\":\"warn\",\"event\":\"cri_attach_stdin\",\"code\":\"UNIMPLEMENTED\",\"reason\":\"poll_unsupported\",\"message\":\"attach stdin is not supported on this platform\"}";
 
 /// `poll_writable` の失敗が「この組では非対応」か。
@@ -533,7 +494,7 @@ fn warn_poll_unsupported_once(warned: &AtomicBool, sink: &LineSink) -> bool {
     true
 }
 
-/// 入力の書き方（CRI-6・REPAIR-5・#4287）。
+/// 入力の書き方（CRI-6・REPAIR-5）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WriteMode {
     /// supervisor と共有の記述（`O_NONBLOCK` を立てられない）。排他の中で「待たない poll → 書き込み」をする。
@@ -543,13 +504,13 @@ enum WriteMode {
     OwnNonblocking,
 }
 
-/// 無名 pipe（FIFO）の書き込み端を `/proc/self/fd/N` から `O_NONBLOCK` の専用記述として開き直す（CRI-6・REPAIR-5・#4287）。
+/// 無名 pipe（FIFO）の書き込み端を `/proc/self/fd/N` から `O_NONBLOCK` の専用記述として開き直す（CRI-6・REPAIR-5）。
 ///
 /// 呼び出し元は `attach` の `ValidInput::Pipe` の分岐。共有の記述に `O_NONBLOCK` を立てると supervisor 側の捕捉のリーダーが
 /// 壊れるため、開き直しで別の open file description を作る。FIFO 以外は開かずに `None` を返す: pty master の
 /// `/proc/self/fd/N` を開くと新しい pty が割り当てられて入力が別の端末へ流れ、socket は `ENXIO` になるため。開いた後も
-/// FIFO であることと (dev, ino) の一致を照合し、外れたら閉じて `None`。失敗はすべて `None` で、呼び出し側は従来の
-/// 共有記述の経路（`PollFirst`。残余は `ArbiterTable` の doc）へ戻る（attach を止めない。入力の完全性は変わらない）。
+/// FIFO であることと (dev, ino) の一致を照合し、外れたら閉じて `None`。失敗はすべて `None` で、呼び出し側は共有記述の経路
+/// （`PollFirst`。残余は `ArbiterTable` の doc）へ戻る（attach を止めない。入力の完全性は変わらない）。
 fn reopen_pipe_nonblocking(file: &File) -> Option<File> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -575,7 +536,7 @@ fn reopen_pipe_nonblocking(file: &File) -> Option<File> {
 /// のため）。書ける確認から書き込みまでは記述ごとの排他（[`ArbiterTable`]）で調停するので、コンテナが読まず pipe / pty が満杯でも、
 /// セッションの drop（取り消し）で抜けてスレッド・fd・枠を返せる。1 回の書き込みは、確認した空きに収まる大きさに
 /// 絞る（`slice`: fifo は `PIPE_BUF` 以下、pty・socket は 1 バイト）。`arbiter` は本番では [`ArbiterTable`] から得た記述ごとの排他
-/// （試験は局所の排他）で、取得待ちでも取り消しを見る（#4134）。
+/// （試験は局所の排他）で、取得待ちでも取り消しを見る。
 fn write_all_retry(
     file: &mut File,
     mut data: &[u8],
@@ -597,7 +558,7 @@ fn write_all_retry(
             };
             if mode == WriteMode::OwnNonblocking {
                 // 自分専用の `O_NONBLOCK` 記述: poll を挟まず直接書く。空きが無ければ `WouldBlock` で即戻るので、
-                // 保持は 1 回の書き込みの間に限られる（#4287）。
+                // 保持は 1 回の書き込みの間に限られる。
                 let part = data.get(..slice.min(data.len())).unwrap_or_default();
                 match file.write(part) {
                     Ok(0) => return false,
@@ -699,7 +660,7 @@ struct Inner {
     io_source: Arc<dyn AttachIoSource>,
     exit_notifier: Arc<dyn ExitNotifier>,
     active: Arc<AtomicUsize>,
-    /// 入力の書き込み先の記述ごとの排他の表（#4232）。
+    /// 入力の書き込み先の記述ごとの排他の表。
     arbiters: ArbiterTable,
 }
 
@@ -745,6 +706,25 @@ impl Inner {
 }
 
 /// 本番の完全版 `AttachBackend`。
+///
+/// # 方式
+/// 1. 状態ストアで Running と pid1 を確かめる（`exec_launcher` と同じ写像）
+/// 2. `AttachIoSource::obtain`（本番は制御チャネルの kind 9。本数・`MSG_CTRUNC`・種別は supervisor 側のクライアントが検証）で
+///    入力の fd（stdin の pipe の書き込み端、tty なら pty master の複製）と出力の tap を受ける
+/// 3. `validate_attach_io` が要求との形の照合をやり直す（多層防御。`AttachIoSource` は注入でき、中身を信用しない。D9）。
+///    不一致は固定文言の `INTERNAL` で、`AttachIo` の drop が全 fd を閉じる（fail-closed）
+/// 4. 入力は専用 std スレッドと socketpair で橋渡しする（`AsyncFd` を使わない理由: `O_NONBLOCK` は open file description 単位で、
+///    dup した fd に立てると supervisor 側の同じ記述にも効き、捕捉のリーダーが `EAGAIN` で壊れる）。pty master は書き込みと
+///    `TIOCSWINSZ` 専用で読まない（読むと捕捉から出力を奪う。出力は必ず tap から受ける）
+/// 5. tap は std の `UnixStream` を非ブロッキングにして tokio へ載せる。EOF かエラーはそのストリームの終端で、開いている tap が
+///    すべて終端したときだけ `exited` の合図を立てる（片側だけの EOF で終えない）
+/// 6. `exited` は tap の EOF と専用スレッドの kind 8（`ExitNotifier`）の購読から作る。`Transient`（ExitWatch の枠が満杯）や
+///    `NoSupervisor` のときは状態ストアの照会（1 秒刻み）へ退避する（D6 の「ポーリングはしない」は主経路の話）
+///
+/// # 後始末（REPAIR-5）
+/// セッションの部品がすべて drop されると取り消しの旗が立ち、監視スレッドは 10 ms 刻みで抜ける。入力スレッドは socket の EOF
+/// （`poll_shutdown`・drop）か書き込みの失敗で抜ける。スレッドは detached でプロセスの停止を待たせない
+/// （`shutdown::SHUTDOWN_TOTAL_BOUND` を延ばさない）。同時数は [`MAX_ATTACH_SESSIONS`] で、止まったスレッドも数える。
 pub struct SupervisorAttachBackend {
     inner: Arc<Inner>,
 }
@@ -774,6 +754,20 @@ impl SupervisorAttachBackend {
 }
 
 impl AttachBackend for SupervisorAttachBackend {
+    /// 未実装・簡易実装・残余（REPAIR-3）:
+    /// - RPC 時の整合検査は cri の `attach_impl`（D7）が担う。実機の通しは `tests/cri_attach_real.rs`（C11）
+    /// - `AttachSession.stdin` の「バッファしない」に対し、socketpair のバッファ分だけ先行する（`exec_launcher` と同じ逸脱）
+    /// - コンテナが stdin を読まず pipe / pty が満杯でも、入力スレッドは待たない `poll(POLLOUT)` と書き込みを記述（dev/ino）ごとの排他の中で行い、
+    ///   10 ms 刻みで再確認するだけで、セッションの drop（取り消し）で抜ける。書き込みは詰まらない大きさに絞る（fifo は 512 バイト、
+    ///   pty・socket は 1 バイト）ため、大きな貼り付けは遅い。plugin 外の書き手が排他を長く持つ残余は `ArbiterTable` の doc。
+    ///   生きたセッションが読まれない stdin を待ち続ける間は枠を占有する
+    /// - `stdin_once` のとき `obtain` が戻った後に future が drop されると、`AttachIo` の drop で唯一の書き込み端が閉じ、コンテナは
+    ///   EOF を受ける（supervisor 側の `sendmsg` 直後の窓と同種の残余で、なくせない）
+    /// - tty でも stdin を要求しない接続には master が渡らず、resize は `None`。resize の失敗は `AttachSession::resize` が `()` を返す契約のため捨てる
+    /// - 非対応の Linux のアーキテクチャ（x86_64・aarch64 以外）では `poll_writable` が `Unsupported` を返すため attach の stdin が効かない。
+    ///   入力スレッドは資源を返して終わり、固定行 `POLL_UNSUPPORTED_LINE` を stderr へプロセスで一度だけ出す（REPAIR-4）
+    /// - 同時セッション 64 は暫定値。見直す条件は、実機の確認（#3730）か運用で `RESOURCE_EXHAUSTED` を観測したとき、
+    ///   または `StreamingConfig::max_connections` の既定を変えるとき
     fn attach(
         &self,
         target: AttachTarget,
@@ -815,7 +809,7 @@ impl AttachBackend for SupervisorAttachBackend {
                         1
                     };
                     // FIFO は専用の非ブロッキング記述へ開き直し、元の記述はすぐ閉じる（唯一の書き込み端が閉じたときに
-                    // コンテナへ EOF が届く性質を保つ）。失敗・socket は共有記述のまま（#4287）。
+                    // コンテナへ EOF が届く性質を保つ）。失敗・socket は共有記述のまま。
                     let (file, mode) = match reopen_pipe_nonblocking(&file) {
                         Some(own) => (own, WriteMode::OwnNonblocking),
                         None => (file, WriteMode::PollFirst),

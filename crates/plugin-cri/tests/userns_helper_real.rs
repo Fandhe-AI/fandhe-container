@@ -1,21 +1,21 @@
 //! userns helper（隠し引数 `__extract-in-userns`）を実バイナリで本番の参加経路（`--no-join` なし）で通す実機前提の結合試験
-//! （SEC-5・OCI-1・CORE-6・REPAIR-5・REPAIR-12。#4795。親 issue #4777 の H1。設計は `docs/design/userns-extract-helper.md`）。
+//! （SEC-5・OCI-1・CORE-6・REPAIR-5・REPAIR-12。設計は `docs/design/userns-extract-helper.md`）。
 //!
 //! 必要環境: 非 root・非特権 user namespace を許す環境（`kernel.apparmor_restrict_unprivileged_userns` の緩和など）・
 //! `uidmap`（`newuidmap` / `newgidmap`）・自分の subuid / subgid の行・Linux 6.9 以降（範囲写像の helper の停止手段）。
 //! `harness = false` で `-- --ignored` 指定時のみ動かす（AGENTS.md）。前提の欠落・root は終了コード 1（成功を装わない）。
-//! 全体 watchdog は 120 秒で、超えたら `WATCHDOG EXPIRED` と終了コード 124。CI へは platform-ci の ubuntu に組み込み済み（#4802）。
+//! 全体 watchdog は 120 秒で、超えたら `WATCHDOG EXPIRED` と終了コード 124。CI へは platform-ci の ubuntu に組み込み済み。
 //!
 //! # シナリオ（各成功行は固定の文字列。`scripts/check-success-lines.sh` が本ファイルのリテラルから導出して照合する）
 //! - Inspect: 参加後に joined・euid 0・egid 0・threads 1・dumpable 0・写像 2 行以上
 //! - StatTarget: 自分が所有するディレクトリが、名前空間の中では uid 0 の所有に見える
-//! - Remove（H3。#4800）: 範囲写像の user namespace の中で作った subuid 所有の木（最上位自身も subuid 所有・0700、
+//! - Remove（H3）: 範囲写像の user namespace の中で作った subuid 所有の木（最上位自身も subuid 所有・0700、
 //!   0555 の子を含む）は、ホスト側の削除では消えず（陽性対照）、削除モードで消える。親ディレクトリは残る。木の作成は本試験
 //!   バイナリを `--populate <dir>` で再実行した子（単一スレッド）が行う
-//! - Extract（#4847）: tar の所有者（uid 1000・gid 1000）が、範囲写像の user namespace の中では tar の値のまま見える
+//! - Extract: tar の所有者（uid 1000・gid 1000）が、範囲写像の user namespace の中では tar の値のまま見える
 //!   （`ChownInUserNamespace`。StatTarget で `d/` の fd を名前空間の中から見る）。ホストから見ると別の（subuid の）所有者で
 //!   あることを陽性対照にする。blob の fd と展開先の fd だけを渡し、パスは渡さない。後始末は削除モード
-//! - 対応表（#4801・#4849）: 本番の解決 `resolve_extract_identity` → `extract_options_for` が `ChownInUserNamespace`（本番の写像）+
+//! - 対応表: 本番の解決 `resolve_extract_identity` → `extract_options_for` が `ChownInUserNamespace`（本番の写像）+
 //!   `PreserveIfChowned` を返し、その options のまま、0700 の bundle を閉じ込めの祖先として本番の注入点
 //!   `SubordinateLayerExtractor::extract_layers` で展開すると（rootfs は create と同じく 0755）、所有者は tar の値のまま見え、
 //!   setuid / setgid / sticky が保たれる。別の uid（名前空間内の uid 1000 = ホストでは別の subuid）は bundle の下へ届かない
@@ -249,7 +249,7 @@ mod linux {
         isolate_rootless_subordinate(&plan).unwrap_or_else(|e| fail(&format!("enter userns: {e}")));
     }
 
-    /// Remove（H3。#4800）: subuid 所有の木はホスト側では消せず、削除モードで消える。親は残る。
+    /// Remove（H3）: subuid 所有の木はホスト側では消せず、削除モードで消える。親は残る。
     fn remove_subordinate_owned_tree(launcher: &UsernsHelperLauncher, budget: WorkBudget) {
         use std::os::unix::fs::DirBuilderExt as _;
         let base = std::env::temp_dir().join(format!("userns-helper-rm-{}", std::process::id()));
@@ -351,7 +351,7 @@ mod linux {
         (conv(maps.uid()), conv(maps.gid()))
     }
 
-    /// Extract（#4847）: tar の uid / gid（1000）は、名前空間の中では tar の値のまま見え、ホストからは subuid の所有者に見える。
+    /// Extract: tar の uid / gid（1000）は、名前空間の中では tar の値のまま見え、ホストからは subuid の所有者に見える。
     fn extract_keeps_tar_owners_in_namespace(launcher: &UsernsHelperLauncher, budget: WorkBudget) {
         use std::os::unix::fs::DirBuilderExt as _;
 
@@ -388,7 +388,7 @@ mod linux {
             digest,
         )
         .unwrap_or_else(|e| fail(&format!("layer spec: {e:?}")));
-        // 期待する写像は、親が同じ解決で得たもの（helper が参加した写像と指紋で照合される。SEC-5・#4848）。
+        // 期待する写像は、親が同じ解決で得たもの（helper が参加した写像と指紋で照合される。SEC-5）。
         let (uid_map, gid_map) = expected_maps();
         let request = ExtractRequest::new(
             ExtractSpecialBits::Strip,
@@ -447,7 +447,7 @@ mod linux {
         );
     }
 
-    /// 子の役（#4849）: 範囲写像の user namespace に入り、`other` なら名前空間内の uid / gid 1000（ホストでは別の subuid）に
+    /// 子の役: 範囲写像の user namespace に入り、`other` なら名前空間内の uid / gid 1000（ホストでは別の subuid）に
     /// なって `path` を開く。開けたら 0、開けなければ 1。単一スレッドで処理する（watchdog の前）。
     fn probe_reach(path: &str, other: bool) -> ExitCode {
         use std::os::unix::process::CommandExt as _;
@@ -479,7 +479,7 @@ mod linux {
             .success()
     }
 
-    /// 対応表（#4801・#4849）: 本番の解決が返す展開設定で、本番の注入点を通して展開する。所有者は名前空間の中で tar の値のまま、
+    /// 対応表: 本番の解決が返す展開設定で、本番の注入点を通して展開する。所有者は名前空間の中で tar の値のまま、
     /// setuid / setgid / sticky は 0700 の bundle を祖先とする閉じ込めで保たれ、別 uid は bundle の下へ届かない。
     fn table_row_extracts_with_tar_owners_and_keeps_special_bits(launcher: &UsernsHelperLauncher) {
         use std::os::unix::fs::DirBuilderExt as _;

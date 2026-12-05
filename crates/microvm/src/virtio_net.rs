@@ -1,24 +1,19 @@
 //! virtio-net デバイス（TASK-74.3.1・MVM-1・MVM-4・MS-7。OS 非依存・unsafe なし）。
 //!
-//! `virtio_mmio` の [`VirtioMmioTransport`](crate::virtio_mmio::VirtioMmioTransport) に包んで使う
-//! [`VirtioDevice`] 実装。receiveq（キュー 0）と transmitq（キュー 1）の split virtqueue（`virtqueue`）を扱い、
-//! ゲストが送るフレームを [`NetBackend::send`] へ、[`NetBackend::recv`] が返すフレームをゲストの受信バッファへ流す。
-//! virtio-block（`virtio_block`）と同じ流儀で、トランスポート・ゲストメモリ・virtqueue は作り直さず再利用する。
+//! `virtio_mmio` の [`VirtioMmioTransport`](crate::virtio_mmio::VirtioMmioTransport) に包んで使う [`VirtioDevice`] 実装。
+//! receiveq（キュー 0）と transmitq（キュー 1）の split virtqueue（`virtqueue`）を扱い、ゲストが送るフレームを [`NetBackend::send`] へ、
+//! [`NetBackend::recv`] が返すフレームをゲストの受信バッファへ流す。トランスポート・ゲストメモリ・virtqueue は `virtio_block` と同じく再利用する。
 //!
 //! # 呼び出し契約
-//! `KVM_RUN` の MMIO exit を振り分ける側（TASK-74.4.2 の `dispatch`）は、`QueueNotify(0)` で
-//! [`VirtioNet::process_rx`]、`QueueNotify(1)` で [`VirtioNet::process_tx`]、停止（`QueueStopped(i)`）は
-//! トランスポートが `VirtioDevice::queue_stopped` から [`VirtioNet::stop_queue`] を呼んで済ませる（#4031）。処理結果の `completed` が 1 以上なら
-//! `raise_interrupt(InterruptReason::UsedBuffer)` を呼ぶ（割り込みの実配送は `crate::interrupt::complete_net_notify`。TASK-74.3.2・#881）。
-//! リング破損は `Err` で返り、`Err` でも途中までの要求は used へ書かれ `used.idx` が進んでいることがある。
-//! その内訳は [`VirtioNet::rx_stats_before_error`] / [`VirtioNet::tx_stats_before_error`] で取り、
-//! `completed` が 1 以上なら `Err` でも `UsedBuffer` を上げる。壊れたチェーンは `last_avail` を進めないため、
-//! 以後の呼び出しも同じ `Err` になる（停止・リセットの判断は呼び出し元が行う）。
-//!
-//! backend にフレームが届いたことを知らせる通知（eventfd 等）は無い。ゲストの kick が無くても受信を進めるため、
-//! 呼び出し元は期限ごとに `process_rx` を呼ぶ。その経路が `crate::interrupt::poll_net_rx`（状態の確認つき）と、
-//! Linux の `microvm` の受信ポーラー専用スレッド（#3742・MVM-1・REPAIR-5）。backend の到着通知への置き換えは
-//! 将来仕様（REPAIR-3。TASK-75 / TASK-117 で TAP を導入するときに検討する）。
+//! - `KVM_RUN` の MMIO exit を振り分ける側（TASK-74.4.2 の `dispatch`）は、`QueueNotify(0)` で [`VirtioNet::process_rx`]、`QueueNotify(1)` で
+//!   [`VirtioNet::process_tx`] を呼ぶ。停止（`QueueStopped(i)`）はトランスポートが `VirtioDevice::queue_stopped` から [`VirtioNet::stop_queue`] を呼んで済ませる。
+//! - 処理結果の `completed` が 1 以上なら `raise_interrupt(InterruptReason::UsedBuffer)` を呼ぶ（実配送は `crate::interrupt::complete_net_notify`。TASK-74.3.2）。
+//! - リング破損は `Err` で返り、`Err` でも途中までの要求は used へ書かれ `used.idx` が進んでいることがある。内訳は
+//!   [`VirtioNet::rx_stats_before_error`] / [`VirtioNet::tx_stats_before_error`] で取り、`completed` が 1 以上なら `Err` でも `UsedBuffer` を上げる。
+//!   壊れたチェーンは `last_avail` を進めないため、以後の呼び出しも同じ `Err` になる（停止・リセットの判断は呼び出し元が行う）。
+//! - backend にフレームが届いたことを知らせる通知（eventfd 等）は無い。ゲストの kick が無くても受信を進めるため、呼び出し元は期限ごとに
+//!   `process_rx` を呼ぶ（`crate::interrupt::poll_net_rx`〔状態の確認つき〕と、Linux の `microvm` の受信ポーラー専用スレッド。REPAIR-5）。
+//!   backend の到着通知への置き換えは将来仕様（REPAIR-3。TASK-75 / TASK-117 で TAP を導入するときに検討する）。
 //!
 //! # 受信の保持と取りこぼし
 //! 受信用のゲストバッファが無いとき、取り出したフレームは device が固定長の staging buffer に 1 フレームだけ保持し
@@ -26,23 +21,18 @@
 //! 小さすぎるバッファに当たったフレームは捨てて、バッファは used len 0 で返す（ゲストのリングを止めない）。
 //!
 //! # 範囲外（REPAIR-3。将来仕様）
-//! ctrl vq・マルチキュー・チェックサム / TSO / UFO オフロード・`MRG_RXBUF`・`STATUS`・`MTU`・`EVENT_IDX`・
-//! `INDIRECT`・packed。TAP などの実 backend は起動フローの TASK-75 / TASK-117 で決める
-//! （TAP の `TUNSETIFF` は `sys` の unsafe が要るため本モジュールでは扱わない）。
-//! 割り込みの実配送（`KVM_IRQFD` / `ioeventfd`）は `crate::interrupt::complete_net_notify`（TASK-74.3.2・#881。実装済み）。
+//! ctrl vq・マルチキュー・チェックサム / TSO / UFO オフロード・`MRG_RXBUF`・`STATUS`・`MTU`・`EVENT_IDX`・`INDIRECT`・packed。
+//! TAP などの実 backend は TASK-75 / TASK-117 で決める（TAP の `TUNSETIFF` は `sys` の unsafe が要るため本モジュールでは扱わない）。
 //!
 //! # 準拠先
-//! OASIS "Virtual I/O Device (VIRTIO) Version 1.2" の 5.1（Network Device。5.1.3 feature bits・
-//! 5.1.4 device configuration layout・5.1.6 device operation）。待ちを持たない同期処理なので REPAIR-5 の
-//! タイムアウトは不要。広告するのは `VIRTIO_NET_F_MAC` だけで、`VERSION_1` はトランスポートが加える。
-//! 送信ヘッダの `flags` のうち `NEEDS_CSUM` と `gso_type != NONE` だけを拒否し（どちらも未合意のオフロード）、
-//! その他のビットは無視する（受信側の意味しか持たないビットを含むため）。この寛容側の扱いは仕様書本文での
-//! 再確認が済んでいない判断であり、厳格化が必要なら 5.1.6.2 を確かめて直す。
+//! OASIS "Virtual I/O Device (VIRTIO) Version 1.2" の 5.1（Network Device。5.1.3 feature bits・5.1.4 device configuration layout・5.1.6 device operation）。
+//! 待ちを持たない同期処理なので REPAIR-5 のタイムアウトは不要。広告するのは `VIRTIO_NET_F_MAC` だけで、`VERSION_1` はトランスポートが加える。
+//! 送信ヘッダの `flags` のうち `NEEDS_CSUM` と `gso_type != NONE` だけを拒否し（どちらも未合意のオフロード）、その他のビットは無視する
+//! （受信側の意味しか持たないビットを含むため）。この寛容側の扱いは仕様書本文での再確認が済んでいない判断であり、厳格化が必要なら 5.1.6.2 を確かめて直す。
 //!
 //! # 外部入力の扱い
-//! 記述子の内容・ヘッダ・フレーム長はゲストが決める非信頼入力。bounce / staging は
-//! `NET_HDR_LEN + MAX_FRAME_LEN` の固定長を `new` で 1 回だけ確保し、ゲストが指定した長さでは確保しない。
-//! 1 回の処理はキュー長で頭打ち。算術は checked 演算で行い、panic・添字アクセスを使わない。
+//! 記述子の内容・ヘッダ・フレーム長はゲストが決める非信頼入力。bounce / staging は `NET_HDR_LEN + MAX_FRAME_LEN` の固定長を `new` で 1 回だけ確保し、
+//! ゲストが指定した長さでは確保しない。1 回の処理はキュー長で頭打ち。算術は checked 演算で行い、panic・添字アクセスを使わない。
 //! ゲストへ書くのはヘッダ + フレームの長さだけで、bounce の残り（前のフレームの残骸）は書かない。
 
 use std::collections::VecDeque;

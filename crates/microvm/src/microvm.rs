@@ -1,124 +1,95 @@
 //! ゲストメモリの初期化（TASK-75.1）と VM 構成体の組み立て（TASK-75.2）（MVM-1・MS-7。Linux のみ・unsafe なし）。
 //!
-//! # aarch64（KVM）の組み立て（#3696・MVM-1）
-//! aarch64 も MVM-1 の対象（spec は Linux〔KVM〕でアーキテクチャを除外しない）。x86_64 の「irqchip は vCPU より前」と違い、順序は
-//! 構成検証（`plan_layout_arm64`）→ VM → ゲスト RAM（GPA `ARM64_RAM_BASE`）→ **vCPU（`KVM_ARM_VCPU_INIT` まで）** → vGICv3 の作成と
-//! アドレス設定 → `CTRL_INIT` → デバイスの irqfd。vGIC の初期化は「全 vCPU の作成後」で、初期化前の irqfd は `EAGAIN` で拒否される
-//! （根拠は `crate::device` のモジュール doc。Linux v6.12）。irqfd の GSI は SPI 番号（INTID = GSI + 32）で、`DeviceSlot::gsi` は
-//! FDT の `interrupts` のセル値と一致させる（virtio は SPI 16 から連番）。`load_kernel` は Image・initrd・FDT を `boot_arm64::load_arm64` で置き、
-//! `setup_boot_vcpu` は X0 = FDT・PC = Image の先頭・PSTATE = EL1h を `KVM_SET_ONE_REG` で書いて読み戻す。
-//! drop の順序は vCPU → デバイス（irqfd の解除）→ vGIC → メモリ → VM fd。
-//! **SMP（#3899・MVM-1・REPAIR-5）**: vCPU 0 は RUNNABLE、AP（1..N）は `KVM_ARM_VCPU_POWER_OFF` で作り、ゲストの PSCI CPU_ON を
-//! `KVM_ARM_VCPU_PSCI_0_2` によりカーネル内で処理する（userspace へ exit しないので `psci.rs` の状態機械は使わない）。電源 off の AP の
-//! `KVM_RUN` はカーネルの中で眠り（Linux v6.12 `kvm_vcpu_sleep`）、停止要求の kick（`-EINTR`）で戻る想定のため、stop・drop は
-//! N 台を期限つきで回収できる（期限は kick が届かなかったときの後詰め。電源 off の AP の kick での即時停止は x86_64 の HLT でしか実機確認しておらず、aarch64 は #3781 で未確認。#4229）。`MPIDR_EL1` は KVM が reset で `reset_mpidr`（Aff0 = id & 0xf・Aff1 = (id >> 4) & 0xff・Aff2 = (id >> 12) & 0xff・bit 31）
-//! から決める値で、id < 64 では FDT の `cpu@N` の `reg`（`arm64_vcpu_mpidr_affinity`）と一致する。`assemble` が全台を読んで照合し、
-//! 不一致は書き換えず `Internal` で失敗する。
-//! **範囲外（REPAIR-3）**: level の virtio SPI（resamplefd が未実装のため
-//! `Unimplemented`）・`SCTLR_EL1` の確認。実機（KVM aarch64）での実行は未検証（実機前提試験は `tests/kvm_device.rs` の `kvm_device_arm64_*`）。
-//!
 //! # VM 構成体（TASK-75.2）
-//! [`MicroVm::assemble`] が検証済みの [`MicroVmConfig`] から、VM fd・in-kernel irqchip・登録済みゲストメモリ・
-//! virtio デバイス群（MMIO の窓と GSI 割り込み線つき）・vCPU 群を 1 つの [`MicroVm`] に束ねる。配置は
-//! [`VIRTIO_MMIO_BASE`] から [`VIRTIO_MMIO_WINDOW`] 刻みで block → net の順、GSI は [`VIRTIO_GSI_BASE`] から連番。
-//! カーネルのロードと `virtio_mmio.device=<size>@<base>:<irq>` の cmdline 生成は [`MicroVm::load_kernel`]
-//! （TASK-75.3.1・#884。実体は `crate::boot_x86`）。vCPU 0 のレジスタ初期化（long mode・エントリへの RIP）は [`MicroVm::setup_boot_vcpu`]（TASK-75.3.2・#885）。
+//! [`MicroVm::assemble`] が検証済みの [`MicroVmConfig`] から、VM fd・in-kernel irqchip・登録済みゲストメモリ・virtio デバイス群
+//! （MMIO の窓と GSI 割り込み線つき）・vCPU 群を 1 つの [`MicroVm`] に束ねる。配置は [`VIRTIO_MMIO_BASE`] から [`VIRTIO_MMIO_WINDOW`] 刻みで
+//! block → net の順、GSI は [`VIRTIO_GSI_BASE`] から連番。[`MicroVm::load_kernel`] がカーネルのロード（実体は `crate::boot_x86`）と
+//! `virtio_mmio.device=<size>@<base>:<irq>` の cmdline 生成を、[`MicroVm::setup_boot_vcpu`] が vCPU 0 のレジスタ初期化を行う（TASK-75.3）。
 //! 呼び出し元は `fandhe-container-plugin-microvm`（TASK-117）。構成は非信頼の入力として、ioctl の前に上限を検証する。
+//! - KVM 内部領域: identity map（[`IDENTITY_MAP_ADDR`]）と TSS（[`TSS_ADDR`]）は vCPU の作成前に置き、RAM・MMIO の窓と重ならないことを `plan_layout` が検証する。
+//!   e820 は RAM・MP テーブルの予約に加え、virtio-mmio の窓・IOAPIC・LAPIC・identity map・TSS を `system_regions` から 1 対 1 で type 2 として載せる（`e820_reservations`）。
+//! - 範囲外（REPAIR-3）: 一時停止（pause）。複数 vCPU の exit 処理は 1 つの Mutex で直列にする簡易実装で、デバイス単位の並行は範囲外。
 //!
-//! KVM 内部領域（#3732）: identity map（[`IDENTITY_MAP_ADDR`]）と TSS（[`TSS_ADDR`]）は vCPU の作成前に置き、RAM・MMIO の窓と
-//! 重ならないことを `plan_layout` が検証する。AP の起動コードの e820 への予約領域としての記載は範囲外（REPAIR-3）。
-//! e820 は RAM・MP テーブルの予約（#3888）に加え、virtio-mmio の窓・IOAPIC・LAPIC・identity map・TSS を `system_regions` から
-//! 1 対 1 で type 2 として載せる（#4106。`e820_reservations`）。
+//! # aarch64（KVM）の組み立て（MVM-1）
+//! 順序は構成検証（`plan_layout_arm64`）→ VM → ゲスト RAM（GPA `ARM64_RAM_BASE`）→ **vCPU（`KVM_ARM_VCPU_INIT` まで）** → vGICv3 の作成とアドレス設定 →
+//! `CTRL_INIT` → デバイスの irqfd（x86_64 の「irqchip は vCPU より前」と逆。根拠は `crate::device` のモジュール doc）。
+//! - irqfd の GSI は SPI 番号（INTID = GSI + 32）で、`DeviceSlot::gsi` は FDT の `interrupts` のセル値と一致させる（virtio は SPI 16 から連番）。
+//! - `load_kernel` は Image・initrd・FDT を `boot_arm64::load_arm64` で置き、`setup_boot_vcpu` は X0 = FDT・PC = Image の先頭・PSTATE = EL1h を `KVM_SET_ONE_REG` で書いて読み戻す。
+//! - drop の順序は vCPU → デバイス（irqfd の解除）→ vGIC → メモリ → VM fd。
+//! - SMP（REPAIR-5）: vCPU 0 は RUNNABLE、AP（1..N）は `KVM_ARM_VCPU_POWER_OFF` で作り、PSCI CPU_ON を `KVM_ARM_VCPU_PSCI_0_2` によりカーネル内で処理する
+//!   （`psci.rs` の状態機械は使わない）。電源 off の AP の `KVM_RUN` はカーネルの中で眠り（Linux v6.12 `kvm_vcpu_sleep`）、停止要求の kick（`-EINTR`）で戻る想定のため、
+//!   stop・drop は N 台を期限つきで回収できる（期限は kick が届かなかったときの後詰め。aarch64 での kick による即時停止は x86_64 の HLT でしか実機確認しておらず、#3781 で未確認）。
+//! - `MPIDR_EL1` は KVM が reset で `reset_mpidr`（Aff0 = id & 0xf・Aff1 = (id >> 4) & 0xff・Aff2 = (id >> 12) & 0xff・bit 31）から決める値で、
+//!   id < 64 では FDT の `cpu@N` の `reg`（`arm64_vcpu_mpidr_affinity`）と一致する。`assemble` が全台を読んで照合し、不一致は書き換えず `Internal` で失敗する。
+//! - 範囲外（REPAIR-3）: level の virtio SPI（resamplefd が未実装のため `Unimplemented`）・`SCTLR_EL1` の確認。実機（KVM aarch64）での実行は未検証（実機前提試験は `tests/kvm_device.rs` の `kvm_device_arm64_*`）。
 //!
-//! 範囲外（REPAIR-3）: MSR / FPU の設定（CPUID は #3733 で vCPU ごとに設定済み。実カーネルの起動完走に必要。#886 以降の追跡事項）・一時停止（pause）・
-//! 複数 vCPU の exit 処理は 1 つの Mutex で直列にする簡易実装で、デバイス単位の並行は範囲外。
+//! # 起動と停止（TASK-75.4.1）
+//! [`MicroVm::start`] が vCPU 0 を初期化し、vCPU ごとの専用スレッド（`microvm-vcpu-<n>`）で実行ループを始め、[`RunningMicroVm`] を返す。
+//! AP は `KVM_MP_STATE_UNINITIALIZED` のまま `KVM_RUN` に入り、BSP の INIT/SIPI で起動する。vCPU 数は ioctl・スレッド生成の前に `1..=`[`MAX_VCPUS`] で検証する。
+//! 全スレッドが 1 つの停止信号を共有し、停止は [`RunningMicroVm::stop`]（期限つき。`Ok` で戻った時点で全スレッド join 済み・fd・mmap・irqfd 解放済み）で、
+//! 呼び忘れても drop が回収する。1 台が `Requested` 以外（ゲストのシャットダウン・失敗・panic）で終わると全台を止める。終了は [`StopReason`] で
+//! 1 つの [`StopReport`]（全台の統計の合計・きっかけの vCPU 番号）に集約し、同じ後始末を通る。
+//! 停止要求は `immediate_exit` と kick（`SIGUSR2`）で実行中の `KVM_RUN` を即時に中断する（REPAIR-5。`VCPU_POLL_INTERVAL` を待たない）。
 //!
-//! # 起動と停止（TASK-75.4.1・#886）
-//! [`MicroVm::start`] が vCPU 0 を初期化し、vCPU ごとの専用スレッド（`microvm-vcpu-<n>`）で実行ループを始め、
-//! [`RunningMicroVm`] を返す（#3738）。AP は `KVM_MP_STATE_UNINITIALIZED` のまま `KVM_RUN` に入り、BSP の INIT/SIPI で起動する（#3737）。
-//! 数は ioctl・スレッド生成の前に `1..=`[`MAX_VCPUS`] で検証する。全スレッドが 1 つの停止信号を共有し、停止は
-//! [`RunningMicroVm::stop`]（期限つき。`Ok` で戻った時点で全スレッド join 済み・fd・mmap・irqfd 解放済み）で、
-//! 呼び忘れても drop が回収する。1 台が `Requested` 以外（ゲストのシャットダウン・失敗・panic）で終わると全台を止める。
-//! 終了は [`StopReason`] で 1 つの [`StopReport`]（全台の統計の合計・きっかけの vCPU 番号）に集約し、同じ後始末を通る。
-//! 停止要求は `immediate_exit` と kick（`SIGUSR2`）で実行中の `KVM_RUN` を即時に中断する（#3736・REPAIR-5。`VCPU_POLL_INTERVAL` を待たない）。
-//!
-//! # virtio-net の受信ポーラー（#3742・MVM-1・REPAIR-5）
+//! # virtio-net の受信ポーラー（MVM-1・REPAIR-5）
 //! ゲストの kick なしで backend のフレームを受信キューへ配送するため、virtio-net を含む VM には専用スレッド `microvm-net-rx`
-//! （`NetRxPoller`。1 VM に 1 本で全 net デバイスを担当）を足す。[`NET_RX_POLL_INTERVAL`] ごとに `interrupt::poll_net_rx` を呼ぶ。
-//! 選択の理由: vCPU ループ内のポーリングは、in-kernel irqchip で HLT が `KVM_RUN` の中で待たれるため受信遅延が最大
-//! `VCPU_POLL_INTERVAL` になる。別スレッドなら irqfd の注入で vCPU を起こせ、`StopAggregate` の参加者にすれば停止・panic・drop・
-//! spawn 失敗の後始末と「`stop` が `Ok` で戻れば解放済み」の契約を vCPU と共有できる。却下: backend の到着通知（`NetBackend` に
-//! API が無く実 backend も未定。TASK-75・TASK-117 で TAP を導入したら置き換えを検討する。REPAIR-3）。ロックは共有部 →
-//! トランスポートの順で vCPU の `dispatch_exit` と揃える。待ちは停止要求で即座に起き、リング破損・lock の poison は fail-closed で全台を止める。
-//! `start` は virtio-net を含む構成でもこのポーラーつきで起動する（#3743）。実機での確認は `tests/kvm_device.rs` の
-//! `kvm_device_net_rx_reaches_guest_without_kick`。
+//! （`NetRxPoller`。1 VM に 1 本で全 net デバイスを担当）を足し、[`NET_RX_POLL_INTERVAL`] ごとに `interrupt::poll_net_rx` を呼ぶ。
+//! vCPU ループ内のポーリングだと、in-kernel irqchip では HLT が `KVM_RUN` の中で待たれるため受信遅延が最大 `VCPU_POLL_INTERVAL` になる。
+//! 別スレッドなら irqfd の注入で vCPU を起こせ、`StopAggregate` の参加者にすれば停止・panic・drop・spawn 失敗の後始末と
+//! 「`stop` が `Ok` で戻れば解放済み」の契約を vCPU と共有できる。backend の到着通知は `NetBackend` に API が無く実 backend も未定のため見送り
+//! （TASK-75・TASK-117 で TAP を導入したら再検討。REPAIR-3）。ロックは共有部 → トランスポートの順で vCPU の `dispatch_exit` と揃える。
+//! 待ちは停止要求で即座に起き、リング破損・lock の poison は fail-closed で全台を止める。実機確認は `tests/kvm_device.rs` の `kvm_device_net_rx_reaches_guest_without_kick`。
 //!
-//! # シリアル（TASK-75.5・#3740・MVM-1）
-//! `DeviceBus` が 8250 / 16550 互換の UART を COM1（0x3f8〜0x3ff）の PIO へ常に登録する。ホストは
-//! [`MicroVm::serial_console`] / [`RunningMicroVm::serial_console`] の [`SerialConsole`]（clone。fd を持たない）から
-//! THR 出力を上限つきバッファで取り出す。ハンドルは vCPU スレッドの `MicroVm` の drop 後も生きる。lock が poison したら
-//! ホスト API は `Internal`、ゲスト側は応答しない（fail-closed）。x86_64 では COM1 の IRQ 4 を `KVM_IRQ_LINE` の level 線
-//! （`crate::irq::IrqLevelLine`）で UART に結ぶ（#3918。THRE・受信データの割り込み。実機確認は #3781）。
-//! aarch64（KVM）には PIO が無く、同じモデルを MMIO（FDT の `ns16550a`・既定の窓 `0x0900_0000`）へ virtio の後に登録する
-//! （#3898。`serial_console()` は x86_64 と同じバッファを返す）。割り込みは SPI 1（INTID 33）を `KVM_IRQ_LINE` の level 線
-//! （`crate::irq::IrqLevelLine`）で UART に結び、FDT は `LevelSpi`（`interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>`）で広告する（#3943。
-//! vGIC の `init()` の後に結ぶ。実機確認は #3781）。
+//! # シリアル（TASK-75.5・MVM-1）
+//! `DeviceBus` が 8250 / 16550 互換の UART を COM1（0x3f8〜0x3ff）の PIO へ常に登録する。ホストは [`MicroVm::serial_console`] /
+//! [`RunningMicroVm::serial_console`] の [`SerialConsole`]（clone。fd を持たない）から THR 出力を上限つきバッファで取り出す。
+//! ハンドルは vCPU スレッドの `MicroVm` の drop 後も生きる。lock が poison したらホスト API は `Internal`、ゲスト側は応答しない（fail-closed）。
+//! - x86_64: COM1 の IRQ 4 を `KVM_IRQ_LINE` の level 線（`crate::irq::IrqLevelLine`）で UART に結ぶ（THRE・受信データの割り込み。実機確認は #3781）。
+//! - aarch64（KVM）: PIO が無く、同じモデルを MMIO（FDT の `ns16550a`・既定の窓 `0x0900_0000`）へ virtio の後に登録する（`serial_console()` は x86_64 と同じバッファを返す）。
+//!   割り込みは SPI 1（INTID 33）を `KVM_IRQ_LINE` の level 線（`crate::irq::IrqLevelLine`）で UART に結び、FDT は `LevelSpi`
+//!   （`interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>`）で広告する（vGIC の `init()` の後に結ぶ。実機確認は #3781）。
 //!
-//! # ioeventfd と通知スレッド（#3698・MVM-1・REPAIR-5）
+//! # ioeventfd と通知スレッド（MVM-1・REPAIR-5）
 //! `assemble` は各 virtio デバイスのキュー（block はキュー 0、net は受信 0・送信 1。数はトランスポートのキュー数から列挙）の
 //! `QueueNotify`（`mmio_base + 0x50` への 4 バイトの書き込み。値 = キュー番号）を ioeventfd に結ぶ。ゲストの kick では VM exit が起きず、
 //! `start` が起動する専用スレッド `microvm-ioevent`（`IoEventPoller`）が eventfd と停止用の wake eventfd を [`IOEVENT_IDLE_WAIT`] を後詰めの上限に `poll(2)` で待って
 //! 処理する（結ぶ側と待つ側は同じ変更で入れる。待つ側が無いと virtio の処理が止まる）。datamatch つきの登録なので、キュー番号以外の値・
-//! 4 バイト以外の幅の書き込みは従来どおり MMIO exit で dispatcher に届き、そのままでよい（「直す」対象ではない）。受理条件
-//! （DRIVER_OK 前・FAILED など）は MMIO 経路と共有の `VirtioMmioTransport::accept_queue_notify`。`KVM_CAP_IOEVENTFD` が無いホストでは
-//! `assemble` が `FailedPrecondition` で失敗する（MMIO 経路への自動フォールバックはしない）。組み立て後・`start` 前は
-//! [`MicroVm::queue_notifiers`] と [`MicroVm::consume_queue_notify`] で観測できる。aarch64 は型検査のみで実機は未検証（#3781）。
-//! 受信ポーラー（`NetRxPoller`）とは別スレッドで、統合は TAP の到着通知（TASK-117）で再評価する（REPAIR-3）。
+//! 4 バイト以外の幅の書き込みは MMIO exit で dispatcher に届き、そのままでよい（「直す」対象ではない）。受理条件（DRIVER_OK 前・FAILED など）は
+//! MMIO 経路と共有の `VirtioMmioTransport::accept_queue_notify`。`KVM_CAP_IOEVENTFD` が無いホストでは `assemble` が `FailedPrecondition` で失敗する
+//! （MMIO 経路への自動フォールバックはしない）。組み立て後・`start` 前は [`MicroVm::queue_notifiers`] と [`MicroVm::consume_queue_notify`] で観測できる。
+//! aarch64 は型検査のみで実機は未検証（#3781）。受信ポーラー（`NetRxPoller`）とは別スレッドで、統合は TAP の到着通知（TASK-117）で再評価する（REPAIR-3）。
 //!
-//! # 失敗時の解放（TASK-75.4.2・#887・ERR-1・REPAIR-4）
-//! 失敗はすべて `Result` の [`MicrovmError`]（機械可読な `code` と英語の `message`）で返し、panic しない。
-//! 解放は RAII で成り立つ: `assemble` の `Err` は戻る前に VM fd・irqchip・memslot と mmap・irqfd・vCPU fd と
-//! kvm_run の mmap をすべて解放する。`start` の `Err` は `self` を消費して解放する（やり直しは `assemble` から）。
-//! `load_kernel` / `setup_boot_vcpu` の `Err` では `MicroVm` が残り、drop すれば同じ順序で解放される。
-//! スレッドの生成に失敗しても `body`（`MicroVm`）はクロージャごと drop される。段ごとの確認は
-//! `mvm1_887_*`（KVM 不要）と `tests/kvm_device.rs` の `kvm_device_start_failure_releases_resources`（実機前提）。
-//!
+//! # 失敗時の解放（TASK-75.4.2・ERR-1・REPAIR-4）
+//! 失敗はすべて `Result` の [`MicrovmError`]（機械可読な `code` と英語の `message`）で返し、panic しない。解放は RAII で成り立つ:
+//! `assemble` の `Err` は戻る前に VM fd・irqchip・memslot と mmap・irqfd・vCPU fd と kvm_run の mmap をすべて解放する。
+//! `start` の `Err` は `self` を消費して解放する（やり直しは `assemble` から）。`load_kernel` / `setup_boot_vcpu` の `Err` では `MicroVm` が残り、
+//! drop すれば同じ順序で解放される。スレッドの生成に失敗しても `body`（`MicroVm`）はクロージャごと drop される。
+//! 段ごとの確認は `mvm1_887_*`（KVM 不要）と `tests/kvm_device.rs` の `kvm_device_start_failure_releases_resources`（実機前提）。
 //! drop の順序は宣言順で固定する: vCPU → デバイス（dispatcher・ioeventfd の解除・irqfd の解除）→ メモリ（memslot の削除と munmap）→ VM fd。
 //! [`IrqFd`]・[`IoEventFd`]・[`RegisteredGuestRam`] は VM fd の dup を持つので、順序に依らず解除が効く。
 //!
 //! # ゲストメモリ（TASK-75.1）
-//! TASK-75（microVM の起動フロー）の起点。`crate::guest_memory` のアクセス型 [`GuestMemory`] に、実機の backing を
-//! 与える。[`GuestRam::new`] が匿名 mmap（私有・ゼロ埋め・`MAP_NORESERVE`・`MADV_DONTFORK`・`MADV_DONTDUMP`。`MADV_HUGEPAGE` は付けず、THP を使うかはホストの方針しだい）でゲスト RAM を確保し、
-//! [`GuestRam::register`] が `KVM_SET_USER_MEMORY_REGION` で VM の memslot に登録して
-//! `GuestMemory<RegisteredGuestRam>` を返す。`unsafe` は `crate::sys` に閉じ、本モジュールは入力の検証・errno の
-//! 分類・寿命の管理だけを持つ。所有先の判断は docs/design/microvm-memory-ownership.md。
-//!
-//! # 呼び出し元の想定
-//! 後続の VM 構成体（TASK-75.2・#697）と plugin-microvm（TASK-117）が、非信頼の VM 構成（サイズ・GPA）から呼ぶ。
-//! そのため size・GPA は ioctl の前にすべて検証し、slot は `u16` で受ける（KVM は上位 16 bit を address space id に使う）。
-//!
-//! memslot のフラグ（`KVM_MEM_READONLY` / `KVM_MEM_LOG_DIRTY_PAGES`）は [`GuestRam::register_with_flags`] で領域ごとに指定できる（#4158）。
-//! `LOG_DIRTY_PAGES` つきの memslot の dirty bitmap は `GuestMemory::<RegisteredGuestRam>::dirty_log` で取れる（#4225。`crate::dirty_log`）。
-//!
-//! # 範囲外（REPAIR-3）
-//! hugepage の opt-in（採らない判断を記録済み。docs/design/microvm-memory-ownership.md の #4159 の節）・`KVM_CLEAR_DIRTY_LOG` / dirty ring（dirty log の取得自体は #4225 で実装済み）・`KVM_VM_TYPE_ARM_IPA_SIZE(n)` による IPA 幅の明示指定は未実装
-//! （複数領域と `KVM_CAP_NR_MEMSLOTS` の照会は #3697、x86_64 の物理アドレス幅〔CPUID leaf 0x8000_0008〕と最上位 GPA の照合・
-//! e820 の予約表記は #4106、aarch64 の `KVM_CAP_ARM_VM_IPA_SIZE`（machine type 0 = 40 bit）と最上位 GPA の照合は #4227 で実装済み。下記）。
-//!
-//! # 複数領域（#3697・MVM-1）
-//! x86_64 は RAM を MMIO hole `[X86_LOW_RAM_LIMIT, 4 GiB)` の前後に分け、領域ごとに別の memslot（slot = 領域の index）で登録する
-//! （`plan_ram_regions_x86`・[`register_ram_regions`]）。slot の上限は登録の前に `KVM_CAP_NR_MEMSLOTS` で確かめ、足りなければ
-//! `ResourceExhausted`。aarch64 の RAM は hole が無いので 1 領域のまま同じ経路を通る。macOS（HVF）は 1 領域。
-//! e820 は登録した領域の一覧から作る（`boot_x86::plan_boot`）。x86_64 の `assemble` は `create_vm` の前に、vCPU に渡す CPUID の
-//! 物理アドレス幅と最上位 GPA（`system_regions` の最大の終端）を照合し、収まらなければ `FailedPrecondition`（#4106）。aarch64 も同じく
-//! `create_vm` の前に `KVM_CAP_ARM_VM_IPA_SIZE` から machine type 0 の幅（40 bit。上限が 40 未満なら拒否）を決めて `Arm64Layout::max_region_end` と照合する（#4227。`crate::gpa_width`）。
-//! 判断記録は docs/design/microvm-memory-ownership.md。
+//! `crate::guest_memory` のアクセス型 [`GuestMemory`] に、実機の backing を与える。[`GuestRam::new`] が匿名 mmap（私有・ゼロ埋め・`MAP_NORESERVE`・
+//! `MADV_DONTFORK`・`MADV_DONTDUMP`。`MADV_HUGEPAGE` は付けず、THP を使うかはホストの方針しだい）でゲスト RAM を確保し、[`GuestRam::register`] が
+//! `KVM_SET_USER_MEMORY_REGION` で VM の memslot に登録して `GuestMemory<RegisteredGuestRam>` を返す。`unsafe` は `crate::sys` に閉じ、
+//! 本モジュールは入力の検証・errno の分類・寿命の管理だけを持つ。所有先の判断は docs/design/microvm-memory-ownership.md。
+//! - 呼び出し元の想定: VM 構成体と plugin-microvm（TASK-117）が、非信頼の VM 構成（サイズ・GPA）から呼ぶ。size・GPA は ioctl の前にすべて検証し、
+//!   slot は `u16` で受ける（KVM は上位 16 bit を address space id に使う）。
+//! - フラグ: memslot のフラグ（`KVM_MEM_READONLY` / `KVM_MEM_LOG_DIRTY_PAGES`）は [`GuestRam::register_with_flags`] で領域ごとに指定できる。
+//!   `LOG_DIRTY_PAGES` つきの memslot の dirty bitmap は `GuestMemory::<RegisteredGuestRam>::dirty_log` で取れる（`crate::dirty_log`）。
+//! - 複数領域: x86_64 は RAM を MMIO hole `[X86_LOW_RAM_LIMIT, 4 GiB)` の前後に分け、領域ごとに別の memslot（slot = 領域の index）で登録する
+//!   （`plan_ram_regions_x86`・[`register_ram_regions`]）。slot の上限は登録の前に `KVM_CAP_NR_MEMSLOTS` で確かめ、足りなければ `ResourceExhausted`。
+//!   aarch64 の RAM は hole が無いので 1 領域のまま同じ経路を通る。macOS（HVF）は 1 領域。e820 は登録した領域の一覧から作る（`boot_x86::plan_boot`）。
+//! - GPA 幅: x86_64 の `assemble` は `create_vm` の前に、vCPU に渡す CPUID の物理アドレス幅（leaf 0x8000_0008）と最上位 GPA（`system_regions` の最大の終端）を照合し、
+//!   収まらなければ `FailedPrecondition`。aarch64 も `create_vm` の前に `KVM_CAP_ARM_VM_IPA_SIZE` から machine type 0 の幅（40 bit。上限が 40 未満なら拒否）を決めて
+//!   `Arm64Layout::max_region_end` と照合する（`crate::gpa_width`）。判断記録は docs/design/microvm-memory-ownership.md。
+//! - 範囲外（REPAIR-3）: hugepage の opt-in（採らない判断を記録済み。docs/design/microvm-memory-ownership.md）・`KVM_CLEAR_DIRTY_LOG` / dirty ring・
+//!   `KVM_VM_TYPE_ARM_IPA_SIZE(n)` による IPA 幅の明示指定は未実装。
 //!
 //! # 寿命
 //! [`RegisteredGuestRam`] は VM fd を dup して持つ（`'vm` の借用を持たないので、VM 構成体が VM fd と一緒に保持できる）。
-//! drop では slot を削除してから munmap する。削除に失敗したら mapping を解放せず漏らす（ゲストがまだ書けるメモリを
-//! 別の用途に再利用させない fail-closed）。
-//! slot 削除の後の munmap が失敗したら `level=error op=kvm.guest_ram_unmap outcome=error leaked=guest_ram` の 1 行を出す（#4330・REPAIR-4）。
+//! drop では slot を削除してから munmap する。削除に失敗したら mapping を解放せず漏らす（ゲストがまだ書けるメモリを別の用途に再利用させない fail-closed）。
+//! slot 削除の後の munmap が失敗したら `level=error op=kvm.guest_ram_unmap outcome=error leaked=guest_ram` の 1 行を出す（REPAIR-4）。
 
 #![cfg(target_os = "linux")]
 
@@ -190,7 +161,7 @@ pub const VIRTIO_MMIO_BASE: u64 = 0xd000_0000;
 pub const VIRTIO_MMIO_WINDOW: u64 = 0x1000;
 /// 最初のデバイスの GSI。以降は 1 ずつ増やす（既存の `probe_queue_interrupt` も GSI 5 を使う）。
 ///
-/// # GSI の範囲の根拠（x86_64・#3698・MVM-1）
+/// # GSI の範囲の根拠（x86_64・MVM-1）
 /// `KVM_CREATE_IRQCHIP` は既定の IRQ ルーティングを設定し（Linux v6.12 の `arch/x86/kvm/x86.c` の `KVM_CREATE_IRQCHIP` の処理が
 /// `arch/x86/kvm/irq_comm.c` の `kvm_setup_default_irq_routing` を呼ぶ）、その表 `default_routing[]` は GSI 0..=15 を
 /// PIC と IOAPIC の両方（`ROUTING_ENTRY2`）、16..=23 を IOAPIC のみ（`ROUTING_ENTRY1`）へ結ぶ。したがって
@@ -435,12 +406,12 @@ impl GuestRam {
         self.register_with_flags(vm, slot, base, MemslotFlags::NONE)
     }
 
-    /// [`GuestRam::register`] に memslot のフラグを指定する（#4158・MVM-1）。1 つの `GuestRam` が 1 つの memslot なので領域ごとの指定になる。
+    /// [`GuestRam::register`] に memslot のフラグを指定する（MVM-1）。1 つの `GuestRam` が 1 つの memslot なので領域ごとの指定になる。
     ///
     /// `READONLY` は `KVM_CAP_READONLY_MEM` を VM fd へ照会し、非対応なら ioctl を呼ばず `FailedPrecondition`。
     /// 読み取り専用になるのはゲスト側の書き込み（MMIO exit になる）だけで、ホストの mapping は書き込み可能のまま
-    /// （[`GuestMemory`] のホストからの書き込みは従来どおり通る）。ホストのメモリ保護ではない。
-    /// `LOG_DIRTY_PAGES` は追跡を有効にし、dirty bitmap は `GuestMemory::<RegisteredGuestRam>::dirty_log` で取得する（#4225）。
+    /// （[`GuestMemory`] のホストからの書き込みは通る）。ホストのメモリ保護ではない。
+    /// `LOG_DIRTY_PAGES` は追跡を有効にし、dirty bitmap は `GuestMemory::<RegisteredGuestRam>::dirty_log` で取得する。
     pub fn register_with_flags(
         self,
         vm: &VmFd,
@@ -741,8 +712,7 @@ fn plan_ram_regions_x86(mem_size: u64) -> Result<Vec<GuestMemoryRegion>, Microvm
     Ok(regions)
 }
 
-/// 使用中の領域（RAM・MMIO の窓）が互いに重ならないことを確かめる（KVM 不要の純粋関数。#3697）。
-/// 以前は `mem_size <= VIRTIO_MMIO_BASE` で暗に保証していた。違反は `InvalidArgument`（値は載せない）。
+/// 使用中の領域（RAM・MMIO の窓）が互いに重ならないことを確かめる（KVM 不要の純粋関数）。違反は `InvalidArgument`（値は載せない）。
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn check_occupied_disjoint(occupied: &[Region]) -> Result<(), MicrovmError> {
     for (i, (kind, range)) in occupied.iter().enumerate() {
@@ -816,7 +786,7 @@ const _: () = assert!(MAX_VIRTIO_DEVICES < MAX_BUS_DEVICES);
 /// aarch64（KVM）の構成を検証して配置とデバイスの割り当てを計算する（ioctl 前の純粋な処理。MVM-1・#3696）。
 ///
 /// x86_64 の CI でも単体試験が走るよう arch で外さない（aarch64 以外では `assemble` から呼ばれない）。検査:
-/// - vCPU 数は `1..=`[`MAX_VCPUS`]（範囲外は `InvalidArgument`。2 以上は AP を `KVM_ARM_VCPU_POWER_OFF` で作り CPU_ON で起こす。#3899）。
+/// - vCPU 数は `1..=`[`MAX_VCPUS`]（範囲外は `InvalidArgument`。2 以上は AP を `KVM_ARM_VCPU_POWER_OFF` で作り CPU_ON で起こす）。
 /// - RAM の大きさ・virtio の台数（[`MAX_VIRTIO_DEVICES`] 以下）・`Arm64Layout::validate`。
 /// - virtio の trigger が level（`LevelHigh`）の構成は `Unimplemented`: level は ACK 後の deassert / resamplefd
 ///   （`KVM_IRQFD_FLAG_RESAMPLE`）が要り、未実装のまま受けると割り込みが張り付く（既定の edge は通す）。
@@ -1147,9 +1117,9 @@ fn poisoned() -> MicrovmError {
     MicrovmError::new(MicrovmErrorCode::Internal, "virtio device lock poisoned")
 }
 
-/// デバイスのキュー `queue` の `QueueNotify`（`mmio_base + 0x50` への 4 バイトの書き込みで値がキュー番号）を ioeventfd に結ぶ（#3698・MVM-1）。
+/// デバイスのキュー `queue` の `QueueNotify`（`mmio_base + 0x50` への 4 バイトの書き込みで値がキュー番号）を ioeventfd に結ぶ（MVM-1）。
 ///
-/// datamatch つきなので、キュー番号以外の値・4 バイト以外の幅の書き込みは従来どおり MMIO exit で dispatcher に届く
+/// datamatch つきなので、キュー番号以外の値・4 バイト以外の幅の書き込みは MMIO exit で dispatcher に届く
 /// （範囲外のキュー番号は受理条件で無視される）。`KVM_CAP_IOEVENTFD` が無いホストは `FailedPrecondition`（fail-closed）。
 fn register_queue_ioeventfd(
     vm: &VmFd,
@@ -1178,9 +1148,9 @@ struct BoundDevice<D: VirtioDevice, L, Q> {
 pub use crate::interrupt::QueueNotifyReport;
 
 /// MMIO / PIO dispatcher と block / net デバイス群と COM1 の UART。KVM に依存しない（`L` は割り込み線で本番は [`IrqFd`]、
-/// `Q` はキューごとの通知器で本番は `Arc<`[`IoEventFd`]`>`。#3698）。
+/// `Q` はキューごとの通知器で本番は `Arc<`[`IoEventFd`]`>`）。
 ///
-/// UART（#3740・MVM-1）は常に COM1 へ登録し、`serial` はホストへ出力を渡す共有ハンドル。
+/// UART（MVM-1）は常に COM1 へ登録し、`serial` はホストへ出力を渡す共有ハンドル。
 struct DeviceBus<B: BlockBackend, N: NetBackend, L, Q = ()> {
     dispatcher: ExitDispatcher,
     block: Vec<BoundDevice<VirtioBlock<B>, L, Q>>,
@@ -1214,12 +1184,12 @@ fn make_notifiers<D: VirtioDevice, Q>(
 
 /// UART をどの表へ登録するか（`DeviceBus::new_with_notifiers` の引数。MVM-1）。
 enum SerialAttach {
-    /// x86_64 の COM1（PIO 0x3f8）。`line` ありは `KVM_IRQ_LINE` の level 線（#3918）、無しは IIR が常に「保留なし」。
+    /// x86_64 の COM1（PIO 0x3f8）。`line` ありは `KVM_IRQ_LINE` の level 線、無しは IIR が常に「保留なし」。
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     Com1Pio {
         line: Option<Arc<dyn LevelInterruptLine>>,
     },
-    /// aarch64 の MMIO（FDT の `ns16550a`。#3898）。`line` ありは `KVM_IRQ_LINE` の SPI の level 線（#3943）、無しは IIR が常に「保留なし」。
+    /// aarch64 の MMIO（FDT の `ns16550a`）。`line` ありは `KVM_IRQ_LINE` の SPI の level 線、無しは IIR が常に「保留なし」。
     /// virtio の登録の後に登録し、virtio の `DeviceId` を変えない。
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     Mmio {
@@ -1277,7 +1247,7 @@ impl<B: BlockBackend + Send + 'static, N: NetBackend + Send + 'static, L, Q> Dev
     /// `make_notifier(slot, queue)` でキューごとの通知器（本番は ioeventfd）を得る。
     ///
     /// キュー番号はトランスポートが持つキュー数（block 1・net 2）から列挙し、呼び出し側に 0 / 1 を直書きしない。
-    /// 途中の失敗は作成済みのローカル値と `bus` の drop で逆順に解放される（`Err` は戻る前に解放済み。#887・#3698）。
+    /// 途中の失敗は作成済みのローカル値と `bus` の drop で逆順に解放される（`Err` は戻る前に解放済み）。
     fn new_with_notifiers(
         slots: &[DeviceSlot],
         block: Vec<B>,
@@ -1297,8 +1267,8 @@ impl<B: BlockBackend + Send + 'static, N: NetBackend + Send + 'static, L, Q> Dev
             queue_notify: Arc::default(),
         };
         // PIO と MMIO は別の表なので virtio の窓とは衝突しない。
-        // 線ありは x86_64 の KVM（`KVM_IRQ_LINE` の GSI 4。#3918）。線なしは IIR が常に「保留なし」の従来の経路。
-        // aarch64 には PIO が無く、シリアルは MMIO（ns16550a）で virtio の後に登録する（#3898）。
+        // 線ありは x86_64 の KVM（`KVM_IRQ_LINE` の GSI 4）。線なしは IIR が常に「保留なし」の従来の経路。
+        // aarch64 には PIO が無く、シリアルは MMIO（ns16550a）で virtio の後に登録する。
         let mmio_serial = match serial {
             SerialAttach::Com1Pio { line } => {
                 let com1 = match line {
@@ -1480,9 +1450,9 @@ impl<B: BlockBackend + Send + 'static, N: NetBackend + Send + 'static> MicroVm<B
     /// 構成を検証し、VM → irqchip → identity map / TSS（x86_64）→ ゲストメモリ → デバイス → vCPU の順に組み立てる。
     ///
     /// irqchip は vCPU より前に作る必要がある。途中で失敗したときはローカル変数の drop が逆順に後始末する
-    /// （段ごとの確認は `mvm1_887_*`・#887）。この順序は x86_64 のもので、aarch64 は vCPU の後に vGIC を作る（モジュール doc の「aarch64（KVM）の組み立て」。level の SPI は最初の ioctl より前に `Unimplemented`）。
+    /// （段ごとの確認は `mvm1_887_*`）。この順序は x86_64 のもので、aarch64 は vCPU の後に vGIC を作る（モジュール doc の「aarch64（KVM）の組み立て」。level の SPI は最初の ioctl より前に `Unimplemented`）。
     ///
-    /// vCPU ごとに `KVM_SET_CPUID2`（APIC ID = vCPU id。`cpuid_x86`・#3733）も設定する。
+    /// vCPU ごとに `KVM_SET_CPUID2`（APIC ID = vCPU id。`cpuid_x86`）も設定する。
     ///
     /// `Err` のとき、それまでに取った fd・mmap・irqfd はすべて戻る前に解放済み。構成値・パスはログに載せない（REPAIR-4）。
     pub fn assemble(
@@ -1508,7 +1478,7 @@ impl<B: BlockBackend + Send + 'static, N: NetBackend + Send + 'static> MicroVm<B
     /// vGICv3 の作成とアドレス設定 → `CTRL_INIT` → デバイス（irqfd）。x86_64 と違い irqchip は vCPU の**後**で、irqfd は
     /// vGIC の初期化後でないと `EAGAIN` で拒否される（根拠は `crate::device` のモジュール doc）。
     /// シリアルは MMIO の ns16550a を virtio の後に登録し、SPI 1（INTID 33）を `KVM_IRQ_LINE` の level 線で結ぶ
-    /// （#3898・#3943。COM1 の PIO は登録しない。線は vGIC の `init()` の後に作る）。`KVM_IRQ_LINE` は同期・非ブロックで待ちを持たない。
+    /// （COM1 の PIO は登録しない。線は vGIC の `init()` の後に作る）。`KVM_IRQ_LINE` は同期・非ブロックで待ちを持たない。
     #[cfg(target_arch = "aarch64")]
     fn assemble_inner(
         kvm: &KvmDevice,
@@ -1604,7 +1574,7 @@ impl<B: BlockBackend + Send + 'static, N: NetBackend + Send + 'static> MicroVm<B
         )?;
         let ram = plan_ram_regions_x86(config.mem_size)?;
         // CPUID は最初の KVM_RUN と KVM_SET_SREGS より前に vCPU ごとに設定する（APIC ID = vCPU id。#3733）。
-        // 物理アドレス幅の照合（#4106・MVM-1）を VM 資源の作成前に行うため、ここで取得する。
+        // 物理アドレス幅の照合（MVM-1）を VM 資源の作成前に行うため、ここで取得する。
         let cpuid = kvm.supported_cpuid()?;
         #[cfg(target_arch = "x86_64")]
         {
@@ -1724,7 +1694,7 @@ impl<B: BlockBackend + Send + 'static, N: NetBackend + Send + 'static> MicroVm<B
     ///
     /// cmdline は `user_cmdline` の後ろに、組み立て済みの各デバイスの `virtio_mmio.device=<size>@<base>:<irq>` を
     /// block → net の順で足す（x86_64 の場合。aarch64 は virtio を FDT のノードで渡すので cmdline には足さず、bootargs は 2047 バイトまで。
-    /// 超過は `InvalidArgument`。詳細は `crate::boot_arm64`）。戻り値の [`LoadedKernel`] を [`MicroVm::setup_boot_vcpu`]（#885）に渡す。
+    /// 超過は `InvalidArgument`。詳細は `crate::boot_arm64`）。戻り値の [`LoadedKernel`] を [`MicroVm::setup_boot_vcpu`] に渡す。
     /// x86_64 の検証と配置の詳細は `crate::boot_x86`。
     pub fn load_kernel(
         &mut self,
@@ -1986,7 +1956,7 @@ impl<B: BlockBackend + Send + 'static, N: NetBackend + Send + 'static> MicroVm<B
     /// ゲストの THR 出力（`console=ttyS0`）が溜まる。
     ///
     /// 上限つき（[`crate::uart::MAX_OUTPUT_BYTES`]）。中身は非信頼のゲスト出力なので、表示・記録時はエスケープすること。
-    /// aarch64 は SPI 1（INTID 33）の level 線で割り込みを結んでいる（#3943。実機確認は #3781）。
+    /// aarch64 は SPI 1（INTID 33）の level 線で割り込みを結んでいる（実機確認は #3781）。
     pub fn serial_console(&self) -> SerialConsole {
         self.devices.serial.clone()
     }
@@ -2021,9 +1991,9 @@ impl<B: BlockBackend + Send + 'static, N: NetBackend + Send + 'static> MicroVm<B
 /// kick）が届かなかったときの**後詰めの上限**であり、停止の遅延は決めない（停止は即時。`IOEVENT_IDLE_WAIT` と同じ考え方）。
 /// 期限切れは正常系（in-kernel irqchip の VM は HLT をユーザー空間へ出さず `KVM_RUN` の中で待つ）として継続する。
 ///
-/// 期限ごとに `KVM_RUN` の再入と常駐の監視スレッド `kvm-run-deadline` の武装・解除が起きる（スレッドの生成・join は #4288 で無くなった）ため、
-/// アイドル時の起床は 1 vCPU・1 秒あたり期限切れ 1 / 間隔 回になる。以下の実測は生成・join が残っていた #4229 の時点のもの（自発的コンテキストスイッチは約 2 倍）。実測（x86_64・HLT ゲスト）は 100 ms で約 10 回/秒・約 20 回/秒、
-/// 1 s で約 1 回/秒・約 2 回/秒（`docs/design/microvm-ioevent-wake.md` の #4229 の節。MVM-1・CORE-7・REPAIR-5）。
+/// 期限ごとに `KVM_RUN` の再入と常駐の監視スレッド `kvm-run-deadline` の武装・解除が起きる（スレッドの生成・join はしない）ため、
+/// アイドル時の起床は 1 vCPU・1 秒あたり期限切れ 1 / 間隔 回になる。実測（x86_64・HLT ゲスト）は 100 ms で約 10 回/秒、
+/// 1 s で約 1 回/秒（`docs/design/microvm-ioevent-wake.md`。MVM-1・CORE-7・REPAIR-5）。
 /// 「無くす」（無期限）は `run_once` が 0 と [`RUN_DEADLINE_MAX`](crate::device::RUN_DEADLINE_MAX) 超を拒否するため採らない。
 /// 上限は drop の待ち（`DROP_STOP_WAIT`）より短く保ち、コンパイル時に検査する。
 pub const VCPU_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -2031,19 +2001,19 @@ pub const VCPU_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const _: () = assert!(VCPU_POLL_INTERVAL.as_millis() < DROP_STOP_WAIT.as_millis());
 const _: () =
     assert!(VCPU_POLL_INTERVAL.as_millis() <= crate::device::RUN_DEADLINE_MAX.as_millis());
-// 常駐の期限監視スレッドの ack・join の待ちは、drop の待ち（`DROP_STOP_WAIT`）の中に収まる（#4288・REPAIR-5）。
+// 常駐の期限監視スレッドの ack・join の待ちは、drop の待ち（`DROP_STOP_WAIT`）の中に収まる（REPAIR-5）。
 const _: () = assert!(
     (crate::device::RUN_WATCHDOG_JOIN_WAIT.as_millis()
         + crate::device::RUN_WATCHDOG_ACK_WAIT.as_millis())
         < DROP_STOP_WAIT.as_millis()
 );
-// 受信ポーラーの周期（`NET_RX_POLL_INTERVAL`。#3742）と範囲は OS 非依存の `net_rx_poll` へ移した（#4030）。公開パスは再公開で保つ。
+// 受信ポーラーの周期（`NET_RX_POLL_INTERVAL`）と範囲は OS 非依存の `net_rx_poll` が持ち、公開パスは再公開で保つ。
 pub use crate::net_rx_poll::NET_RX_POLL_INTERVAL;
-/// ioeventfd の通知スレッド（`IoEventPoller`）が 1 回の `poll(2)` で待つ上限（#3698・#4160・MVM-1・CORE-7・REPAIR-5）。
+/// ioeventfd の通知スレッド（`IoEventPoller`）が 1 回の `poll(2)` で待つ上限（MVM-1・CORE-7・REPAIR-5）。
 ///
 /// 通知も停止要求も eventfd（停止は wake 用 eventfd。`StopSignal::add_waker`）で `poll` が即時に戻るので、この値は通知や停止の
 /// 遅延ではなく、**wake が万一効かなかったときの後詰めの上限**である。アイドル時の起床は毎秒 1 回以下になる
-/// （10 ms 周期だった頃は毎秒約 100 回。判断と実測は `docs/design/microvm-ioevent-wake.md`）。
+/// （判断と実測は `docs/design/microvm-ioevent-wake.md`）。
 /// `sys::poll_readable` の上限（60 s）以下で、[`RunningMicroVm`] の drop の待ち上限（5 s）より十分短い。
 pub const IOEVENT_IDLE_WAIT: Duration = Duration::from_secs(1);
 const _: () = assert!(IOEVENT_IDLE_WAIT.as_millis() < DROP_STOP_WAIT.as_millis());
@@ -2077,7 +2047,7 @@ pub struct StopReport {
     pub unmap_failures: u64,
     /// MMIO exit 経路で受理判定に落ちて捨てた `QUEUE_NOTIFY` の件数（VM ごと。観測専用。#4459・MVM-1・MVM-5・REPAIR-4）。
     /// ioeventfd 経路の無視（`ioevent.ignored`）とは互いに素で、4 バイト以外の幅の書き込みは含まない。
-    /// 停止の集約行 `op=microvm.vcpus_stopped` の ` mmio_ignored=` にも同じ値が載る（#4467）。
+    /// 停止の集約行 `op=microvm.vcpus_stopped` の ` mmio_ignored=` にも同じ値が載る。
     pub mmio_ignored: u64,
 }
 
@@ -2358,31 +2328,25 @@ fn poll_error(e: SysError) -> MicrovmError {
 }
 
 /// `assemble` が結んだキューごとの ioeventfd を待ち、発火したキューの通知を処理する専用スレッド `microvm-ioevent` の本体
-/// （#3698・MVM-1・REPAIR-5）。1 VM に 1 本で全デバイスの全キューを担当する。
+/// （MVM-1・REPAIR-5）。1 VM に 1 本で全デバイスの全キューを担当する。
 ///
 /// # 経路の選択と理由
 /// ioeventfd を結ぶと `QueueNotify` の書き込みでは VM exit が起きなくなる。結ぶ側（`assemble`）と待つ側（本スレッド）は
-/// 切り離せない（待つ側が無いと virtio の処理が止まる）ため、同じ変更で入れた。
-/// - 一定間隔の `consume` の読み出し（`NetRxPoller` の形）は採らない。MMIO exit の中で同期に処理していた QueueNotify に周期ぶんの遅延を足し、
-///   block I/O の性能が後退する。`poll(2)` は発火した時点で戻る。
-/// - `NetRxPoller`（backend の到着をゲストの kick なしで取り出す）とは役割が違うので統合しない。TAP の到着通知（TASK-117）を
-///   導入するときに再評価する（REPAIR-3）。
+/// 切り離せない（待つ側が無いと virtio の処理が止まる）。
+/// - 一定間隔の `consume` の読み出し（`NetRxPoller` の形）は採らない: QueueNotify に周期ぶんの遅延を足し、block I/O の性能が後退する。`poll(2)` は発火した時点で戻る。
+/// - `NetRxPoller` とは役割が違うので統合しない（TAP の到着通知〔TASK-117〕を導入するときに再評価。REPAIR-3）。
 /// - `StopAggregate` の参加者にして、停止・panic・drop・spawn 失敗の後始末と「`stop` が `Ok` で戻れば解放済み」の契約を vCPU と共有する。
 ///
 /// # 契約
 /// 1 歩ごとに、停止要求を確かめ、**共有部の lock を持たずに** events と wake 用 eventfd を `poll` し（停止要求は wake 用 eventfd で即時に届く。
-/// 後詰めの待ち上限は [`IOEVENT_IDLE_WAIT`]。#4160）、発火した eventfd を `consume` して（N 回の kick は 1 回に合算される。処理は 1 回でキューの未処理分を全部進める）、
+/// 後詰めの待ち上限は [`IOEVENT_IDLE_WAIT`]）、発火した eventfd を `consume` して（N 回の kick は 1 回に合算される。処理は 1 回でキューの未処理分を全部進める）、
 /// 共有部の lock → トランスポートの lock の順（vCPU の `dispatch_exit` と同じ）で [`IoEventTarget::complete_ioevent`] を呼ぶ。
-/// ゲストの値でテーブルを引かない: 発火元は登録時に固定した `(DeviceId, queue)`。受理条件（DRIVER_OK 前・FAILED など）は
-/// MMIO 経路と共有の `accept_queue_notify` で、満たさない通知は読み捨てる。リング破損・lock の poison・`poll` の失敗は
-/// 構造化ログ 1 行を出して `Finish(Failed)` にし、全スレッドを止める（fail-closed）。
+/// ゲストの値でテーブルを引かない: 発火元は登録時に固定した `(DeviceId, queue)`。受理条件は MMIO 経路と共有の `accept_queue_notify` で、満たさない通知は読み捨てる。
+/// リング破損・lock の poison・`poll` の失敗は構造化ログ 1 行を出して `Finish(Failed)` にし、全スレッドを止める（fail-closed）。
+/// 異常 revents（`POLLERR` / `POLLHUP` / `POLLNVAL`）は初回で `Finish(Failed(Internal))` にして全スレッドを止める（REPAIR-5）。
+/// eventfd では一時的な異常ではなく（`POLLERR` はカウンタの飽和）、fd を待ちから外すと kick が黙って捨てられるため縮退は採らない。`POLLIN` と同時でも異常を優先する。
 ///
-/// `events` は `shared` より前に宣言して先に落とす（この clone が最後の参照にならず、ioeventfd の解除が irqfd・メモリより前になる順を
-/// `BoundDevice` に任せる）。
-///
-/// 異常 revents（`POLLERR` / `POLLHUP` / `POLLNVAL`）は初回で `Finish(Failed(Internal))` にして全スレッドを止める（#4101・REPAIR-5）。
-/// eventfd では一時的な異常ではなく（`POLLERR` はカウンタの飽和）、fd を待ちから外すと kick が黙って捨てられるため縮退は採らない。
-/// 打ち切るので `poll` が即時に戻り続ける空回りも起きない。`POLLIN` と同時でも異常を優先する。
+/// `events` は `shared` より前に宣言して先に落とす（この clone が最後の参照にならず、ioeventfd の解除が irqfd・メモリより前になる順を `BoundDevice` に任せる）。
 struct IoEventPoller<S: IoEventTarget, E: IoEventSource, W: IoEventWaiter = SysIoEventWaiter> {
     events: Vec<(DeviceId, u16, Arc<E>)>,
     ready: Vec<sys::PollReadiness>,
@@ -2630,7 +2594,7 @@ struct AggState {
 
 /// 停止・解放完了の集約行（正常系・失敗終了）の本文を組み立てる純関数。`StopAggregate::complete_one` から呼ばれる。
 /// `unmap_failures` は munmap の失敗件数、`mmio_ignored` は MMIO exit 経路で捨てた `QUEUE_NOTIFY` の件数で、
-/// どちらも 0 でも必ず出す（キーを省かない。#4382・#4467・MVM-1・REPAIR-4）。
+/// どちらも 0 でも必ず出す（キーを省かない。MVM-1・REPAIR-4）。
 fn vcpus_stopped_log_line(
     stop_reason: StopReason,
     vcpus: u32,
@@ -3054,10 +3018,10 @@ where
 /// [`spawn_loops`] の本体。`spawn` はスレッド生成（試験でだけ失敗を注入する）。`gate_wait` は起動ゲートの待ち上限。
 ///
 /// `aux`（受信ポーラー等）は vCPU の後に生成し、vCPU と同じ集約・起動ゲート・ロールバックに参加する。台数の検証と
-/// [`StopReport::vcpu_count`] は vCPU 数だけを数える（#3742）。
+/// [`StopReport::vcpu_count`] は vCPU 数だけを数える。
 ///
 /// 数を検証してから確保する。k 本目の生成が失敗したら、全台へ停止を要求し、生成済みを 1 つの期限（[`DROP_STOP_WAIT`]）で
-/// 回収してから失敗を返す。未生成の `body` と失敗した job は drop される（fd・mmap は解放される。#887）。
+/// 回収してから失敗を返す。未生成の `body` と失敗した job は drop される（fd・mmap は解放される）。
 #[allow(clippy::too_many_arguments)] // 件数の集約先（ioevent・unmap・mmio）は VM ごとの観測値で、束ねる型を増やさない。
 fn spawn_loops_gated<T, S>(
     bodies: Vec<T>,
@@ -3171,7 +3135,7 @@ where
 /// 生きる監視スレッドのみ。vCPU スレッドが終わった後の停止要求はシグナルを送らない。
 ///
 /// 全 vCPU スレッドが 1 つの `StopSignal` を共有するので、停止要求は全台へ届く。1 台が `Requested` 以外（ゲストのシャットダウン・
-/// exit 処理の失敗・panic）で終わったときも全台を止める（fail-closed。#3738）。`stop`・drop の待ちは全スレッドへ 1 つの期限を当てる。
+/// exit 処理の失敗・panic）で終わったときも全台を止める（fail-closed）。`stop`・drop の待ちは全スレッドへ 1 つの期限を当てる。
 ///
 /// 範囲外（REPAIR-3）: 一時停止（pause）。
 #[derive(Debug)]
@@ -3279,11 +3243,11 @@ impl RunningMicroVm {
         self.handles.iter().all(JoinHandle::is_finished)
     }
 
-    /// vCPU スレッドの終了を観測するハンドルの複製を返す（#3744・MVM-1・REPAIR-5）。
+    /// vCPU スレッドの終了を観測するハンドルの複製を返す（MVM-1・REPAIR-5）。
     ///
     /// [`RunningMicroVm::stop`] は `self` を消費し、期限切れ（`DeadlineExceeded`）ではスレッドを切り離すため、
     /// 期限切れの後に終了を知る手段は無い。`stop` や drop の**前**に取得しておけば、ハンドルはそれらの後も有効で、
-    /// plugin-microvm の adapter が切り離した VM の計数枠を返してよいかの判定に使う（#3745）。
+    /// plugin-microvm の adapter が切り離した VM の計数枠を返してよいかの判定に使う。
     pub fn exit_watch(&self) -> VcpuExitWatch {
         VcpuExitWatch {
             cell: Arc::clone(&self.exit),
@@ -3386,10 +3350,10 @@ impl ExitCell {
     }
 }
 
-/// 切り離した vCPU スレッドの終了を期限つきで観測するハンドル（#3744・MVM-1・REPAIR-5。[`RunningMicroVm::exit_watch`]）。
+/// 切り離した vCPU スレッドの終了を期限つきで観測するハンドル（MVM-1・REPAIR-5。[`RunningMicroVm::exit_watch`]）。
 ///
 /// `Arc` の複製で、[`RunningMicroVm`] の `stop`・drop の後も独立に生きる。`stop` が `DeadlineExceeded` で戻ったあと
-/// スレッドが後で終わったかを [`VcpuExitWatch::wait`] で知る。plugin-microvm の adapter が期限切れ VM の計数枠を返す判定に使う（#3745）。
+/// スレッドが後で終わったかを [`VcpuExitWatch::wait`] で知る。plugin-microvm の adapter が期限切れ VM の計数枠を返す判定に使う。
 ///
 /// # 観測できる範囲（REPAIR-3）
 /// - `Exited` は `MicroVm` の解放完了（vCPU fd と kvm_run の mmap、dispatcher と irqfd の解除、memslot の削除と munmap、VM fd の close）
@@ -3473,9 +3437,9 @@ impl<B: BlockBackend + Send + 'static, N: NetBackend + Send + 'static> MicroVm<B
     /// カーネルのエントリへ vCPU 0 を初期化し（[`MicroVm::setup_boot_vcpu`]）、vCPU ごとの専用スレッドで実行ループを始める（TASK-75.4.1・MVM-1）。
     ///
     /// `self` はスレッドが所有し、停止時に解放される。[`MicroVm::load_kernel`] の後に呼ぶ。vCPU は 1 台につき 1 スレッドで、
-    /// 台数は確保の前に `1..=`[`MAX_VCPUS`] を検証する（範囲外は `InvalidArgument`。#3738）。virtio-net を含む構成では、ゲストの kick なしで受信を処理する専用スレッド `microvm-net-rx`（`NetRxPoller`。期限ごとの
-    /// `process_rx`。#3742）を vCPU スレッドと一緒に起動し、停止・失敗・drop の後始末を共有する（#3743）。backend の到着通知は将来仕様（MVM-1・TASK-117・REPAIR-3）。aarch64 は SMP 対応（AP は POWER_OFF で作り CPU_ON で起こす。#3899。PSCI の SYSTEM_OFF / SYSTEM_RESET は `GuestShutdown` に分類される。#3896）。他 arch は `Unimplemented`。`run_once` の初回に SIGUSR2 の
-    /// handler が入る注意事項は [`VcpuFd::run_once`] を参照。失敗時の網羅的な後始末の検証は #887。
+    /// 台数は確保の前に `1..=`[`MAX_VCPUS`] を検証する（範囲外は `InvalidArgument`）。virtio-net を含む構成では、ゲストの kick なしで受信を処理する専用スレッド `microvm-net-rx`（`NetRxPoller`。期限ごとの
+    /// `process_rx`）を vCPU スレッドと一緒に起動し、停止・失敗・drop の後始末を共有する。backend の到着通知は将来仕様（MVM-1・TASK-117・REPAIR-3）。aarch64 は SMP 対応（AP は POWER_OFF で作り CPU_ON で起こす。PSCI の SYSTEM_OFF / SYSTEM_RESET は `GuestShutdown` に分類される）。他 arch は `Unimplemented`。`run_once` の初回に SIGUSR2 の
+    /// handler が入る注意事項は [`VcpuFd::run_once`] を参照。失敗時の網羅的な後始末の検証は `mvm1_887_*`。
     pub fn start(self, loaded: &LoadedKernel) -> Result<RunningMicroVm, MicrovmError> {
         let started = Instant::now();
         let result = self.start_inner(loaded, started);
@@ -4389,7 +4353,7 @@ mod lifecycle_tests {
         assert_eq!(Arc::strong_count(&p.hold), 1);
     }
 
-    /// REPAIR-4・REPAIR-5・#3738: ゲートが期限切れになったスレッドはゲスト実行へ進まず、全台が停止して body が解放される。
+    /// REPAIR-4・REPAIR-5: ゲートが期限切れになったスレッドはゲスト実行へ進まず、全台が停止して body が解放される。
     #[test]
     fn mvm1_3738_gate_expiry_does_not_run_guest() {
         let p = Probe::new();
@@ -4573,7 +4537,7 @@ mod assemble_tests {
         assert_eq!(dropped.get(), 2);
     }
 
-    /// MVM-1・#3698: `complete_ioevent` は未登録のデバイスを `InvalidArgument`、受理条件を満たさない通知（DRIVER_OK 前）を
+    /// MVM-1: `complete_ioevent` は未登録のデバイスを `InvalidArgument`、受理条件を満たさない通知（DRIVER_OK 前）を
     /// 失敗にせず `Ok(None)` で読み捨てる（MMIO 経路の無視と同じ意味）。
     #[test]
     fn mvm1_3698_complete_ioevent_ignores_unaccepted_notify() {
@@ -4951,7 +4915,7 @@ mod assemble_tests {
     fn mvm1_697_plan_layout_rejects_invalid_config() {
         assert_plan_err(plan_layout(0, 4096, 0, 0), "vcpu count out of range");
         assert_plan_err(plan_layout(33, 4096, 0, 0), "vcpu count out of range");
-        // #3697: hole を超える RAM は 4 GiB 以上の 2 領域目に分かれて受理される（以前は拒否）。
+        // #3697: hole を超える RAM は 4 GiB 以上の 2 領域目に分かれて受理される。
         assert!(plan_layout(1, VIRTIO_MMIO_BASE + 4096, 0, 0).is_ok());
         assert_plan_err(
             plan_layout(1, MAX_GUEST_RAM_BYTES + 4096, 0, 0),
@@ -5433,7 +5397,7 @@ mod assemble_tests {
         })
     }
 
-    /// MVM-1・MVM-5・REPAIR-4・#4459: DRIVER_OK 前の QUEUE_NOTIFY を MMIO exit 経路（`dispatch_exit_with`）で流した回数が、
+    /// MVM-1・MVM-5・REPAIR-4: DRIVER_OK 前の QUEUE_NOTIFY を MMIO exit 経路（`dispatch_exit_with`）で流した回数が、
     /// VM ごとの計数に具体値で数えられる。QUEUE_NOTIFY 以外の無視と ioeventfd 経路（`complete_ioevent`）は数えない。
     #[test]
     fn mvm1_4459_dispatch_exit_counts_mmio_ignored_queue_notify() {
@@ -5837,8 +5801,8 @@ mod tests {
         }
     }
 }
-/// 起動途中の失敗で取得済みの資源が解放されること（TASK-75.4.2・#887・MVM-1・ERR-1）。KVM は使わない。
-/// 受信ポーラー（#3742・MVM-1・REPAIR-5）の試験。KVM 不要（`HeapBacking` のゲストメモリと `MemoryNetBackend`）。
+/// 起動途中の失敗で取得済みの資源が解放されること（TASK-75.4.2・MVM-1・ERR-1）。KVM は使わない。
+/// 受信ポーラー（MVM-1・REPAIR-5）の試験。KVM 不要（`HeapBacking` のゲストメモリと `MemoryNetBackend`）。
 #[cfg(test)]
 mod net_rx_tests {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -6256,7 +6220,7 @@ mod net_rx_tests {
     }
 }
 
-/// ioeventfd の通知スレッド（`IoEventPoller`）の試験。KVM なしで、実の eventfd と偽の対象で契約を確かめる（#3698・MVM-1・REPAIR-5）。
+/// ioeventfd の通知スレッド（`IoEventPoller`）の試験。KVM なしで、実の eventfd と偽の対象で契約を確かめる（MVM-1・REPAIR-5）。
 #[cfg(test)]
 mod ioevent_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6678,7 +6642,7 @@ mod ioevent_tests {
         assert_eq!(Arc::strong_count(&shared), 1);
     }
 
-    /// MVM-1・CORE-7・REPAIR-5・#4229: `vcpu_loop` は `step` に `VCPU_POLL_INTERVAL`（後詰めの上限）をそのまま渡す。
+    /// MVM-1・CORE-7・REPAIR-5: `vcpu_loop` は `step` に `VCPU_POLL_INTERVAL`（後詰めの上限）をそのまま渡す。
     #[test]
     fn mvm1_4229_vcpu_poll_interval_is_backstop() {
         struct Rec(Arc<Mutex<Vec<Duration>>>);
@@ -6983,7 +6947,7 @@ mod ioevent_tests {
         assert!(shared.lock().unwrap().calls.is_empty());
     }
 
-    /// MVM-1・REPAIR-5・#4101: 回帰確認。`Readable` は従来どおり `complete_ioevent` を 1 回呼んで続行する。
+    /// MVM-1・REPAIR-5・#4101: `Readable` は `complete_ioevent` を 1 回呼んで続行する。
     #[test]
     fn mvm1_4101_readable_still_dispatches() {
         let (mut poller, shared, _calls) = scripted(vec![sys::PollReadiness::Readable]);
@@ -7040,7 +7004,7 @@ mod ioevent_tests {
                 .map(|_| (d[0], 0, Arc::new(EventFd::new().unwrap())))
                 .collect()
         };
-        // wake 用の 1 本を足すので、events の上限は `MAX_POLL_FDS - 1`（#4160）。
+        // wake 用の 1 本を足すので、events の上限は `MAX_POLL_FDS - 1`。
         for bad in [0, sys::MAX_POLL_FDS] {
             let e = IoEventPoller::new(Arc::clone(&shared), mk(bad), Arc::default())
                 .err()

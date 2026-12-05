@@ -5,22 +5,22 @@
 //! `crate::interrupt::InterruptLine` を実装し、`signal` で書いた eventfd を KVM が GSI の割り込みに変える。
 //! [`IoEventFd`] はゲストの `QueueNotify` 書き込み（VM exit なし）で発火する eventfd を持ち、
 //! [`IoEventFd::consume`] で回数を読む。[`IrqFd`]・[`IoEventFd`] はどちらも VM fd を dup して所有する（VM 構成体が VM fd と
-//! 一緒に保持できる。TASK-75.2・#3698）。どちらも drop で登録を解く。
-//! #3918 で x86_64 の COM1 用に `KVM_IRQ_LINE` の level 線 `IrqLevelLine`（x86_64 のみ）を足した（`VmFd::register_irq_line` が返す）。
-//! #3943 で aarch64 のシリアルの SPI（INTID 33）にも同じ線を広げた（`VmFd::register_spi_line`。`irq` は `Arm64SpiIrqLine` のエンコード）。
+//! 一緒に保持できる。TASK-75.2）。どちらも drop で登録を解く。
+//! `KVM_IRQ_LINE` の level 線 `IrqLevelLine` は x86_64 の COM1 に `VmFd::register_irq_line`、aarch64 のシリアルの SPI（INTID 33）に
+//! `VmFd::register_spi_line` が返す（`irq` は `Arm64SpiIrqLine` のエンコード）。
 //!
 //! # 待ちを持たない設計（REPAIR-5）
 //! eventfd は非ブロックで、読み取りは [`EventFd::consume`] のみ（`WouldBlock` は 0 件）。この module 自体は待たない。
-//! `assemble` が結んだ ioeventfd を期限つきの `poll(2)` で待つ通知スレッドは `crate::microvm` の `IoEventPoller`（#3698。
-//! 待ちは `crate::sys::poll_readable`）が持つ。
+//! `assemble` が結んだ ioeventfd を期限つきの `poll(2)` で待つ通知スレッドは `crate::microvm` の `IoEventPoller`
+//! （待ちは `crate::sys::poll_readable`）が持つ。
 //!
 //! # 残余（REPAIR-3・REPAIR-4）
 //! drop 時の `KVM_IRQFD` / `KVM_IOEVENTFD` の解除が失敗しても panic せず待たない。失敗は種別ごとの件数
 //! （[`deassign_failures`]）と構造化ログ 1 行（`op=kvm.irqfd.deassign` / `op=kvm.ioeventfd.deassign`。`level=error`・
-//! `released=false`）で観測できる（#3679・REPAIR-4）。その場合、カーネルは eventfd の file を VM の破棄まで保持するだけで、
+//! `released=false`）で観測できる（REPAIR-4）。その場合、カーネルは eventfd の file を VM の破棄まで保持するだけで、
 //! VM fd を close すれば解放される。ただし登録が残った組は、同じ VM で次の ASSIGN が `EBUSY` / `EEXIST` で失敗しうる。
 //! VM ごとの解除失敗の件数は `IoEventTally`（`IoEventFd::with_tally`）が数え、`StopReport::ioevent` と
-//! `fandhe-container-plugin-microvm` の stop の結果行（`unbind_failed=`）へ出る（#4161）。irqfd の件数の露出は未実装（REPAIR-3）。
+//! `fandhe-container-plugin-microvm` の stop の結果行（`unbind_failed=`）へ出る。irqfd の件数の露出は未実装（REPAIR-3）。
 
 #![cfg(target_os = "linux")]
 
@@ -46,7 +46,7 @@ fn io_error(what: &str, e: &io::Error) -> MicrovmError {
     )
 }
 
-/// ある種別の解除失敗の累計（プロセス全体）。`last_os_error` の 0 は errno の記録なし（#3679・REPAIR-4）。
+/// ある種別の解除失敗の累計（プロセス全体）。`last_os_error` の 0 は errno の記録なし（REPAIR-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeassignFailureStat {
     /// 解除（`KVM_IRQFD` / `KVM_IOEVENTFD` の DEASSIGN）が失敗した回数。
@@ -217,7 +217,7 @@ impl Drop for IrqFd {
     }
 }
 
-/// `KVM_IRQ_LINE` で割り込み線を駆動する level 線（x86_64 は GSI、aarch64 は vGIC の SPI。#3918・#3943・MVM-1・REPAIR-3）。
+/// `KVM_IRQ_LINE` で割り込み線を駆動する level 線（x86_64 は GSI、aarch64 は vGIC の SPI。MVM-1・REPAIR-3）。
 ///
 /// 呼び出し元は `SerialConsole::port_device_with_irq`（UART のモデルが線の値を決めて `set_level` で伝える。
 /// `crate::microvm::assemble` が COM1 = IRQ 4 に結ぶ）。edge 注入の [`IrqFd`] と違い線の値を持つので level 線に使える。
@@ -230,14 +230,14 @@ impl Drop for IrqFd {
 /// 新しい要因ごとに立ち上がりが 1 回起きる。ISR が最後の IIR 読み出しの後 `iret` の前に入力が届くと余分な配送が 1 回起きるが、
 /// そのときの IIR は 0x01（`IRQ_NONE`）で無害。
 ///
-/// # aarch64（#3943）
+/// # aarch64
 /// `irq` フィールドは `Arm64SpiIrqLine` のエンコード（種別 SPI = 1 を 24 ビット目、INTID を下位 16 ビット。INTID 33 で `0x0100_0021`）。
 /// irqfd の GSI は SPI 番号（`GuestSpi::dt_cell()` = 1）だが、`KVM_IRQ_LINE` は INTID（`GuestSpi::intid()` = 33）を取る。
 /// 取り違えるとカーネルは `EINVAL`（INTID < 32）か別の SPI を駆動する。vGIC が level の SPI の `line_level` を保持するので
-/// resamplefd は要らない（`reject_level_spi` が irqfd / virtio の level を拒否するのとは別の話で、ここは「直さない」こと）。
+/// resamplefd は要らない（`reject_level_spi` が irqfd / virtio の level を拒否するのとは別の話）。
 ///
 /// VM fd の dup を所有する。drop では何もしない（VM fd が全部 close されると irqchip ごと破棄され、線の deassert は不要）。
-/// カーネルの一次情報は v6.12 の `include/uapi/linux/kvm.h`（`struct kvm_irq_level`・`KVM_IRQ_LINE`）と `arch/x86/kvm/x86.c` の
+/// 一次情報: v6.12 の `include/uapi/linux/kvm.h`（`struct kvm_irq_level`・`KVM_IRQ_LINE`）と `arch/x86/kvm/x86.c` の
 /// `kvm_vm_ioctl_irq_line`（irqchip が無いと `-ENXIO`。結果の書き戻しは `KVM_IRQ_LINE_STATUS` だけ）。
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Debug)]

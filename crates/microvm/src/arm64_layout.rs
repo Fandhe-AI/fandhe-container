@@ -2,42 +2,37 @@
 //!
 //! 役割: RAM・GICv3（distributor / redistributor）・virtio-mmio の窓と SPI 番号を 1 か所で定め、
 //! 同じ値から [`crate::fdt::FdtBuilder`] で arm64 ゲスト向けの FDT を組み立てる。
-//! GIC 作成（#3792）・ゲスト RAM 登録（#3787）・Image/initrd/FDT 配置（#3790）・VM 組み立て（#3797）が
-//! 同じ [`Arm64Layout`] を共有する前提で、macOS の Hypervisor.framework（TASK-192・MVM-5）と
-//! 将来の KVM aarch64（#3696・MVM-1）の両方から使える。
+//! macOS の Hypervisor.framework（TASK-192・MVM-5）と将来の KVM aarch64（MVM-1）が同じ [`Arm64Layout`] を共有する。
 //!
-//! 契約（TASK-192.6・#3788・MVM-5・MVM-1・REPAIR-2）:
+//! 契約（TASK-192.6・MVM-5・MVM-1・REPAIR-2）:
 //! - 消費側は [`Arm64Layout::validate`] を先に呼ぶ。[`build_guest_fdt`] も内部で再実行する（fail-closed）。
 //! - 違反は `InvalidArgument`。メッセージは固定の英語で入力をエコーしない。演算はすべて checked。
 //! - GICD / GICR の基底は候補値である。アライン・大きさは [`Arm64Layout::check_gic_geometry`] が
-//!   `hv_gic_get_distributor_base_alignment` 等の実値（[`GicGeometry`]）に対して検証する（#3792）。
+//!   `hv_gic_get_distributor_base_alignment` 等の実値（[`GicGeometry`]）に対して検証する。
 //!   virtual timer の PPI は [`check_virtual_timer_intid`] が API の INTID と照合する。FDT を API の値から
-//!   組み直さず照合で fail-closed にするのは、`build_guest_fdt` の署名変更を #3790・#3797 へ波及させないため。
+//!   組み直さず照合で fail-closed にするのは、`build_guest_fdt` の署名変更を消費側へ波及させないため。
 //!
-//! SMP とシリアル（#3864・MVM-5・MVM-1）:
+//! SMP とシリアル（MVM-5・MVM-1）:
 //! - `cpus` には vCPU 数ぶんの `cpu@N` を出す。`reg` は [`arm64_vcpu_mpidr_affinity`]（Aff0 = n % 16、Aff1 = n / 16）。
-//!   HVF は vCPU n の `MPIDR_EL1` にこの値を書いて読み戻し照合する（#3884。GICv3 は redistributor を `GICR_TYPER` の
+//!   HVF は vCPU n の `MPIDR_EL1` にこの値を書いて読み戻し照合する（GICv3 は redistributor を `GICR_TYPER` の
 //!   affinity で引くため、FDT の値と一致している必要がある）。上限は [`ARM64_MAX_VCPUS`]。
 //! - シリアルは `layout.serial` が `Some` のときだけ、8250 互換（`ns16550a`・`reg-shift = 0`・`reg-io-width = 1`）の
-//!   MMIO ノードと `/chosen/stdout-path` を出す（実体の無いデバイスを FDT に載せない）。モデルは
-//!   [`crate::uart::SerialConsole::mmio_device`]。PL011 は clock ノードと phandle が要り、既存モデルを流用できないため採らない。
-//! - `interrupts` は level-high の SPI（[`ARM64_SERIAL_SPI`]）で出す（#3892・MVM-5・MVM-1）。線は `crate::uart` の
-//!   THRE 状態から [`crate::interrupt::LevelInterruptLine`] で駆動する（macOS は `hv_gic_set_spi`）。トリガは
-//!   `virtio_spi_trigger` と独立で常に level。SPI 番号は virtio の基点（既定 16）より下で重ならない
-//!   （[`Arm64Layout::validate`] が重なりを拒否）。実ゲストでの確認は #3988。
+//!   MMIO ノードと `/chosen/stdout-path` を出す。モデルは [`crate::uart::SerialConsole::mmio_device`]。
+//!   PL011 は clock ノードと phandle が要り、既存モデルを流用できないため採らない。
+//! - `interrupts` は level-high の SPI（[`ARM64_SERIAL_SPI`]）。線は `crate::uart` の THRE 状態から
+//!   [`crate::interrupt::LevelInterruptLine`] で駆動する（macOS は `hv_gic_set_spi`）。トリガは `virtio_spi_trigger` と
+//!   独立で常に level。SPI 番号は virtio の基点（既定 16）より下で重ならない（[`Arm64Layout::validate`] が拒否）。
+//! - [`SerialInterrupt::Polled`] は `interrupts` を出さない配置（Linux の 8250 は irq = 0 で timer ポーリング）。本番では使わない。
 //!
-//! - [`SerialInterrupt::Polled`]（#3898・MVM-1）: `interrupts` を出さない配置。本番の経路（KVM aarch64 は #3943 で `KVM_IRQ_LINE`
-//!   の SPI を結線して `LevelSpi` を使う）では現在使わない。Linux の 8250 は irq = 0 で timer ポーリングになる。
+//! vCPU 1..N のスレッドは parked で待ち、ゲストの PSCI CPU_ON（状態機械は `psci.rs`、結線は `hvf_smp`）で起動する。
+//! 実 Linux ゲストでの確認は #3988。PCI は範囲外。IPA 上限は HVF の既定の 36 ビット
+//! （ホストが実際に使える幅との照合は `crate::gpa_width` が組み立て時に行う）。
 //!
-//! HVF の AP は vCPU 1..N のスレッド（#3884）が parked で待ち、ゲストの PSCI CPU_ON（状態機械は `psci.rs`〔#3883〕、結線は
-//! `hvf_smp`〔#3891〕）で起動する。合成ゲストでは実機で確かめた（#3803）。実 Linux ゲストの確認は #3998・#3988。
-//! PCI は範囲外。IPA 上限は HVF の既定の 36 ビットで（ホストが実際に使える幅との照合は `crate::gpa_width` が組み立て時に行う。#4227）、macOS 27.2・Apple M4 Max の実機の既定と一致した（#3997）。
-//!
-//! virtio の通知方式（#3795・#3863）: 既定の FDT は edge-rising で、macOS の `hv_gic_set_spi(intid, true)` を 1 回呼べば
+//! virtio の通知方式: 既定の FDT は edge-rising で、macOS の `hv_gic_set_spi(intid, true)` を 1 回呼べば
 //! edge が 1 回立つ（edge の `false` は無視されるため deassert は不要）。`Arm64Layout::virtio_spi_trigger` を
 //! `LevelHigh` にすると FDT が level-high になり、InterruptACK の後に線を下げる / 上げ直す必要がある
 //! （`crate::interrupt::complete_interrupt_ack`）。FDT の trigger と線の注入方式の食い違いは
-//! [`check_virtio_spi_injection`] が組み立て時に拒否する。SPI 番号が API の範囲内かは [`check_spi_intid`] が照合する。
+//! [`check_virtio_spi_injection`] が拒否する。SPI 番号が API の範囲内かは [`check_spi_intid`] が照合する。
 //!
 //! # 出典（Linux `Documentation/devicetree/bindings`）
 //! `arm/psci.yaml`・`serial/8250.yaml`・`interrupt-controller/arm,gic-v3.yaml`・`timer/arm,arch_timer.yaml`・`virtio/mmio.yaml`・`arm/cpus.yaml`。
@@ -73,7 +68,7 @@ pub const ARM64_MAX_VCPUS: u32 = 64;
 /// virtio-mmio の窓の刻み（設定空間 0x100 とレジスタ 0x100 を収める）。
 pub const ARM64_VIRTIO_MMIO_STRIDE: u64 = 0x200;
 /// virtio-mmio の個数の上限。シリアルを有効にすると MMIO 表（`dispatch::MAX_BUS_DEVICES` = 32）を
-/// 1 枠使うため、そのときの実効上限は 31（#3882・#3898・MVM-5。32 台はシリアルなしのときだけ）。
+/// 1 枠使うため、そのときの実効上限は 31（MVM-5。32 台はシリアルなしのときだけ）。
 pub const ARM64_VIRTIO_MMIO_MAX: u32 = 32;
 /// virtio-mmio の最初の SPI 番号（DT のセル値。GIC の INTID は 32 + n）。
 pub const ARM64_VIRTIO_SPI_BASE: u32 = 16;
@@ -113,7 +108,7 @@ const TIMER_PPIS: [u32; 4] = [
     ARM64_TIMER_VIRT_PPI,
     ARM64_TIMER_HYP_PPI,
 ];
-/// 注入方式を FDT の `interrupts` 第 3 セルへ写す（#3795・#3863）。既定は edge-rising で、macOS の
+/// 注入方式を FDT の `interrupts` 第 3 セルへ写す。既定は edge-rising で、macOS の
 /// `hv_gic_set_spi(intid, level)` は edge なら `true` を 1 回渡せば発生する。level-high は opt-in
 /// （[`Arm64Layout::virtio_spi_trigger`]）で、ACK 後の deassert / resample が要る（`crate::interrupt::complete_interrupt_ack`）。
 const fn dt_irq_type(t: IrqTrigger) -> u32 {
@@ -281,7 +276,7 @@ impl Arm64Layout {
         Ok(self)
     }
 
-    /// 既定の窓でシリアルを有効にし、割り込みを FDT に出さない（ポーリング）。本番の経路では使わない選択肢（#3898・#3943・MVM-1）。
+    /// 既定の窓でシリアルを有効にし、割り込みを FDT に出さない（ポーリング）。本番の経路では使わない選択肢（MVM-1）。
     pub fn with_default_serial_polled(mut self) -> Result<Self, MicrovmError> {
         self.serial = Some(MmioRegion::new(ARM64_SERIAL_BASE, ARM64_SERIAL_SIZE));
         self.serial_interrupt = SerialInterrupt::Polled;
@@ -300,7 +295,7 @@ impl Arm64Layout {
         })
     }
 
-    /// シリアルの SPI（`serial` が `Some` で `LevelSpi` のときだけ。`Polled` は `None`。#3892・#3898）。
+    /// シリアルの SPI（`serial` が `Some` で `LevelSpi` のときだけ。`Polled` は `None`）。
     pub fn serial_spi(&self) -> Option<GuestSpi> {
         match self.serial_interrupt {
             SerialInterrupt::LevelSpi => self.serial.map(|_| GuestSpi(ARM64_SERIAL_SPI)),
@@ -617,9 +612,9 @@ pub struct GuestFdtConfig<'a> {
 /// vCPU `index` の MPIDR affinity（`MPIDR` の下位 24 ビット。Aff0 = index % 16、Aff1 = index / 16）。
 ///
 /// GICv3 の SGI の TargetList は 16 ビットで、1 クラスタの Aff0 は 0..15 に限る（KVM の既定の割り当てと同形）。
-/// FDT の `cpu@N` の `reg` と vCPU の `MPIDR_EL1` はこの値で一致させる（#3864・MVM-5）。KVM が reset で決める値
+/// FDT の `cpu@N` の `reg` と vCPU の `MPIDR_EL1` はこの値で一致させる（MVM-5）。KVM が reset で決める値
 /// （Linux v6.12 `reset_mpidr`。Aff0 = id & 0xf・Aff1 = (id >> 4) & 0xff・Aff2 = (id >> 12) & 0xff・bit 31）の affinity と
-/// id < 4096 で同形のため、KVM では書かず読んで照合する（#3899）。
+/// id < 4096 で同形のため、KVM では書かず読んで照合する。
 /// `index >= ARM64_MAX_VCPUS` は `InvalidArgument`。
 pub fn arm64_vcpu_mpidr_affinity(index: u32) -> Result<u32, MicrovmError> {
     if index >= ARM64_MAX_VCPUS {

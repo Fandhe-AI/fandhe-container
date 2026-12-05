@@ -1,50 +1,41 @@
 //! `/dev/kvm` のオープンと VM fd の作成（TASK-74.1.1・MVM-1・MVM-4。Linux のみ）。
 //!
-//! 将来の起動フロー（TASK-75）・`fandhe-container-plugin-microvm`（TASK-117）から呼ばれる入口。
+//! 起動フロー（TASK-75）・`fandhe-container-plugin-microvm`（TASK-117）から呼ばれる入口。
 //! [`KvmDevice`] が `/dev/kvm` を `O_RDWR | O_CLOEXEC` で開き、API 版数 12 を確認してから
-//! [`KvmDevice::create_vm`] で [`VmFd`] を返し、[`VmFd::create_vcpu`] で [`VcpuFd`] を返す（TASK-74.1.2）。
-//! TASK-74.4.1 で [`VcpuFd::run_once`]（`KVM_RUN` を 1 回発行して VM exit を [`VcpuExit`] で返す）と、
-//! 実機で実行を示す自己診断 [`KvmDevice::probe_guest_execution`] を足した。
-//! TASK-74.4.2（#883）で exit のデバイスへの振り分けと IN・MMIO read の応答の書き戻し（[`VcpuFd::handle_exit`]。
-//! 振り分け先は `crate::dispatch`）と、実機で確かめる自己診断 [`KvmDevice::probe_exit_dispatch`] を足した。
-//! ゲストメモリ（アクセス型は TASK-74.1 配下の後続 sub-issue、mmap と KVM 登録は TASK-75.1。docs/design/microvm-memory-ownership.md）・
-//! 停止は `microvm::RunningMicroVm::stop` が `StopSignal` を立て、実行中の `KVM_RUN` を `immediate_exit` と kick で即時に中断する（TASK-75.4.1・#886・#3736）。
-//! 一時停止は未実装で、後続が [`VmFd`]・[`VcpuFd`]（いずれも `AsFd`）を使って足す（REPAIR-3）。
-//! `run_once` は期限つき（`immediate_exit` とシグナルで中断し `DeadlineExceeded`。REPAIR-5）で、結果と所要時間を
-//! [`RunStats`]・[`RunObserver`] へ残す（REPAIR-4）。期限の監視は vCPU ごとの常駐スレッド（`RunWatchdog`）が担い、
-//! `KVM_RUN` ごとの処理は武装・解除だけでスレッドの生成・join をしない（#4288・MVM-1・CORE-7）。
-//! TASK-74.2.3（#879）で割り込み通知を足した: [`VmFd::create_irqchip`]（x86_64。vCPU より前に作る）・
-//! [`VmFd::register_irqfd`]（`KVM_IRQFD`。eventfd への書き込みで GSI の割り込みを注入）・
-//! [`VmFd::register_ioeventfd`]（`KVM_IOEVENTFD`。ゲストの `QueueNotify` を VM exit なしで eventfd へ）と、
-//! 実機で確かめる自己診断 [`KvmDevice::probe_queue_interrupt`]。in-kernel irqchip を作った VM では x86_64 の HLT が
-//! userspace へ exit せず `KVM_RUN` の中で待つ（割り込みが無ければ `run_once` の期限で `DeadlineExceeded`）。
-//! #3918（MVM-1）で x86_64 の COM1（IRQ 4）の level 線 `VmFd::register_irq_line`（`KVM_IRQ_LINE`）を足した。
-//! #3943（MVM-1）で aarch64 のシリアルの SPI（INTID 33）も同じ `KVM_IRQ_LINE` の level 線にした（`VmFd::register_spi_line`。vGIC の `init()` の後）。
-//! #3696（MVM-1）で aarch64 の vGICv3（`KVM_CREATE_DEVICE`。`VgicV3`）と起動レジスタ（`KVM_SET_ONE_REG`。`VcpuFd::set_arm64_boot_state`）を足した。
-//! resamplefd による level の再注入は未実装（TASK-75。REPAIR-3）。#3698 で [`IoEventFd`] を VM fd の dup を所有する型にし、
-//! `microvm::MicroVm::assemble` が各 virtio デバイスのキューへ結び、`start` が eventfd を期限つきの `poll(2)` で待つ通知スレッドを起動する。
-//! TASK-75.3.2（#885）で x86_64 の起動時のレジスタ初期化 [`VcpuFd::set_boot_state`]（long mode・RIP = カーネルのエントリ・RSI = boot_params）と
-//! 観測用の `VcpuFd::regs`（x86_64 のみ）を足した（CPUID は #3733 の [`VcpuFd::set_cpuid`]。LAPIC の LINT は #3735。REPAIR-3）。#3734 で起動用の `VcpuFd::set_msrs`・`VcpuFd::set_fpu` と観測用の `VcpuFd::msrs`・`VcpuFd::fpu`（いずれも x86_64 のみ） を足した。
-//! #3735（MVM-1）で BSP の LAPIC の LVT LINT0 = ExtINT・LINT1 = NMI を設定する `VcpuFd::set_boot_lints` と観測用の `VcpuFd::lapic_lints`（x86_64 のみ） を足した。
+//! [`KvmDevice::create_vm`] で [`VmFd`] を、[`VmFd::create_vcpu`] で [`VcpuFd`] を返す（TASK-74.1.2）。
+//! - 実行（TASK-74.4.1）: [`VcpuFd::run_once`] が `KVM_RUN` を 1 回発行し VM exit を [`VcpuExit`] で返す。期限つき
+//!   （`immediate_exit` とシグナルで中断し `DeadlineExceeded`。REPAIR-5）で、結果と所要時間を [`RunStats`]・[`RunObserver`] へ残す（REPAIR-4）。
+//!   期限の監視は vCPU ごとの常駐スレッド（`RunWatchdog`）が担い、`KVM_RUN` ごとの処理は武装・解除だけでスレッドの生成・join をしない（CORE-7）。
+//! - exit の振り分け（TASK-74.4.2）: [`VcpuFd::handle_exit`] が exit を `crate::dispatch` のデバイスへ振り分け、IN・MMIO read の応答を書き戻す。
+//! - 割り込み（TASK-74.2.3）: [`VmFd::create_irqchip`]（x86_64。vCPU より前に作る）・[`VmFd::register_irqfd`]（`KVM_IRQFD`）・
+//!   [`VmFd::register_ioeventfd`]（`KVM_IOEVENTFD`。ゲストの `QueueNotify` を VM exit なしで eventfd へ）。in-kernel irqchip の VM では
+//!   x86_64 の HLT が userspace へ exit せず `KVM_RUN` の中で待つ（割り込みが無ければ `run_once` の期限で `DeadlineExceeded`）。
+//!   level 線は `VmFd::register_irq_line`（`KVM_IRQ_LINE`。x86_64 の COM1 = IRQ 4）と、aarch64 のシリアルの SPI（INTID 33）を同じ線にする
+//!   `VmFd::register_spi_line`（vGIC の `init()` の後）。resamplefd による level の再注入は未実装（TASK-75。REPAIR-3）。
+//! - 起動状態: x86_64 は [`VcpuFd::set_boot_state`]（long mode・RIP = カーネルのエントリ・RSI = boot_params。TASK-75.3.2）・[`VcpuFd::set_cpuid`]・
+//!   `VcpuFd::{set_msrs, set_fpu, set_boot_lints}` と観測用の `regs`・`msrs`・`fpu`・`lapic_lints`。aarch64 は `VcpuFd::set_arm64_boot_state`（`KVM_SET_ONE_REG`）と `VgicV3`。
+//! - 停止: `microvm::RunningMicroVm::stop` が `StopSignal` を立て、実行中の `KVM_RUN` を `immediate_exit` と kick で即時に中断する（TASK-75.4.1）。
+//!   一時停止は未実装（REPAIR-3）。ゲストメモリは docs/design/microvm-memory-ownership.md（mmap と KVM 登録は TASK-75.1）。
+//!
 //! 失敗は panic せず [`MicrovmError`]（ERR-1）で返す。`unsafe` は `crate::sys` に閉じる。
 //!
 //! # アーキテクチャ別の vCPU 作成
-//! - x86_64: `KVM_CREATE_VCPU` だけで vCPU fd が使える。レジスタ設定は TASK-75.3.2 の `VcpuFd::set_boot_state`
+//! - x86_64: `KVM_CREATE_VCPU` だけで vCPU fd が使える。レジスタ設定は `VcpuFd::set_boot_state`（TASK-75.3.2）。
 //! - aarch64: `KVM_CREATE_VCPU` の後に VM fd へ `KVM_ARM_PREFERRED_TARGET`、vCPU fd へ `KVM_ARM_VCPU_INIT`
-//!   （features は `KVM_ARM_VCPU_PSCI_0_2` のみ。先に `KVM_CAP_ARM_PSCI_0_2` を確かめ、無ければ `FailedPrecondition`。
-//!   #3896）を発行して初期化済みの vCPU を返す。AP（vCPU 1..N）は `create_arm64_vcpu` で `KVM_ARM_VCPU_POWER_OFF` 付きにし、
-//!   CPU_ON はカーネル内の PSCI が処理する（`psci.rs` の userspace 状態機械は KVM では使わない。#3899）。未初期化だと `KVM_RUN` が ENOEXEC で失敗する。aarch64 はネイティブ CI が無く（#2274）型検査のみで実行は未検証
+//!   （features は `KVM_ARM_VCPU_PSCI_0_2` のみ。先に `KVM_CAP_ARM_PSCI_0_2` を確かめ、無ければ `FailedPrecondition`）を発行する。
+//!   未初期化だと `KVM_RUN` が ENOEXEC で失敗する。AP（vCPU 1..N）は `create_arm64_vcpu` で `KVM_ARM_VCPU_POWER_OFF` 付きにし、
+//!   CPU_ON はカーネル内の PSCI が処理する（`psci.rs` の userspace 状態機械は KVM では使わない）。ネイティブ CI が無く（#2274）型検査のみで実行は未検証。
 //!
-//! # aarch64 の割り込みコントローラー（#3696）
-//! x86_64 の `KVM_CREATE_IRQCHIP` は無く、vGICv3 を `KVM_CREATE_DEVICE`（`KVM_DEV_TYPE_ARM_VGIC_V3`）で作る。順序は
+//! # aarch64 の割り込みコントローラー（MVM-1）
+//! vGICv3 を `KVM_CREATE_DEVICE`（`KVM_DEV_TYPE_ARM_VGIC_V3`）で作る（`KVM_CREATE_IRQCHIP` は x86_64 のみ）。順序は
 //! 「vCPU を全部作る → vGIC を作ってアドレス（distributor・redistributor）を設定 → `KVM_DEV_ARM_VGIC_CTRL_INIT` → irqfd」。
 //! 根拠（Linux v6.12）: `Documentation/virt/kvm/devices/arm-vgic-v3.rst` は CTRL_INIT を「全 vCPU の作成後」と定め、
 //! `virt/kvm/eventfd.c` の `kvm_irqfd_assign` は `kvm_arch_intc_initialized()` が偽なら `-EAGAIN` を返す（初期化前の irqfd は拒否される）。
 //! irqfd の GSI は SPI 番号に等しい（`arch/arm64/kvm/vgic/vgic-irqfd.c` の既定 routing は pin = GSI で、注入は INTID = pin + 32）。
 //!
 //! aarch64 の machine type（IPA サイズ）は既定の 0（= 40 bit。Linux の `KVM_PHYS_SHIFT`）を使う。上限が 40 未満のホストでは
-//! `KVM_CREATE_VM` が EINVAL になるため、`KvmDevice::arm_vm_ipa_size` で上限を照会して VM を作る前に拒否する（#4227。
-//! 明示指定 `KVM_VM_TYPE_ARM_IPA_SIZE(n)` は範囲外。判断記録は docs/design/microvm-memory-ownership.md の #4227 の節）。
+//! `KVM_CREATE_VM` が EINVAL になるため、`KvmDevice::arm_vm_ipa_size` で上限を照会して VM を作る前に拒否する
+//! （明示指定 `KVM_VM_TYPE_ARM_IPA_SIZE(n)` は範囲外。判断記録は docs/design/microvm-memory-ownership.md）。
 //! [`KvmDevice`]・[`VmFd`]・[`VcpuFd`] は `OwnedFd` を持つため `Send` / `Sync`。
 
 #![cfg(target_os = "linux")]
@@ -563,7 +554,7 @@ impl VcpuFd {
     /// `apic_base`・`interrupt_bitmap` は読んだ値のまま保つ。最初の [`VcpuFd::run_once`] より前に、BSP（vCPU 0）にだけ呼ぶ。
     /// GDT・ページテーブルなど `state` が指すゲストメモリの内容は呼び出し側が先に書く（`boot_x86::write_boot_tables`）。
     /// in-kernel irqchip のある VM の AP（vCPU 1 以上）は INIT/SIPI を待つため触らない。CPUID は [`VcpuFd::set_cpuid`]、MSR・FPU は [`VcpuFd::set_msrs`]・[`VcpuFd::set_fpu`]
-    /// （`MicroVm::setup_boot_vcpu` が続けて呼ぶ）で別に設定する。LAPIC の LINT は [`VcpuFd::set_boot_lints`]（#3735）。
+    /// （`MicroVm::setup_boot_vcpu` が続けて呼ぶ）で別に設定する。LAPIC の LINT は [`VcpuFd::set_boot_lints`]。
     #[cfg(target_arch = "x86_64")]
     pub fn set_boot_state(&mut self, state: &BootCpuState) -> Result<(), MicrovmError> {
         let fd = self.fd.as_fd();
@@ -736,11 +727,11 @@ impl VcpuFd {
         ))
     }
 
-    /// aarch64 の起動レジスタ（X0〜X3・PSTATE・PC）を `KVM_SET_ONE_REG` で設定する（MVM-1・#3696。aarch64 のみ）。
+    /// aarch64 の起動レジスタ（X0〜X3・PSTATE・PC）を `KVM_SET_ONE_REG` で設定する（MVM-1。aarch64 のみ）。
     ///
     /// 値は `boot_arm64::ArmBootState`（Image のエントリ・FDT の GPA・EL1h で DAIF マスク）。最初の `run_once` より前に
     /// vCPU 0 にだけ呼ぶ。`SCTLR_EL1`（MMU・D-cache off）は `KVM_ARM_VCPU_INIT` のリセット値に依存し、本メソッドは書かない
-    /// （確認は範囲外。REPAIR-3）。AP は `create_arm64_vcpu` の `PoweredOff` で作り、CPU_ON はカーネル内の PSCI が処理する（#3899）。
+    /// （確認は範囲外。REPAIR-3）。AP は `create_arm64_vcpu` の `PoweredOff` で作り、CPU_ON はカーネル内の PSCI が処理する。
     #[cfg(target_arch = "aarch64")]
     pub fn set_arm64_boot_state(&mut self, s: &ArmBootState) -> Result<(), MicrovmError> {
         let fd = self.fd.as_fd();
@@ -829,12 +820,12 @@ impl VcpuFd {
         })
     }
 
-    /// BSP の LAPIC の LVT LINT0 を ExtINT、LINT1 を NMI（ともにマスク解除）にして `KVM_SET_LAPIC` で書き戻す（#3735・MVM-1。
+    /// BSP の LAPIC の LVT LINT0 を ExtINT、LINT1 を NMI（ともにマスク解除）にして `KVM_SET_LAPIC` で書き戻す（MVM-1。
     /// x86_64 のみ）。設定後の LINT の値を返す。
     ///
-    /// `MicroVm::setup_boot_vcpu` が全 vCPU に呼ぶ（BSP と同じ経路。#3737）。PIC 経由の virtual wire mode（MP 仕様 1.4）でカーネルを起動する前提で、
+    /// `MicroVm::setup_boot_vcpu` が全 vCPU に呼ぶ（BSP と同じ経路）。PIC 経由の virtual wire mode（MP 仕様 1.4）でカーネルを起動する前提で、
     /// マスクも解除する理由は `lapic_x86` モジュールを参照。in-kernel irqchip が前提で、無い VM では `FailedPrecondition`。
-    /// AP にも同じ値を書けるが、INIT で LVT がマスクへ戻るため設定が残るのは INIT までである（#3737）。
+    /// AP にも同じ値を書けるが、INIT で LVT がマスクへ戻るため設定が残るのは INIT までである。
     /// エラー message にレジスタ値は載せない（ERR-1）。
     #[cfg(target_arch = "x86_64")]
     pub fn set_boot_lints(&mut self) -> Result<crate::lapic_x86::LapicLints, MicrovmError> {
@@ -914,7 +905,7 @@ impl VcpuFd {
     /// `timeout` を超えてもゲストが exit しないときは、別スレッドが `kvm_run.immediate_exit` を立てて
     /// 呼び出しスレッドへ `SIGUSR2` を送り（何もしない handler を `sigaction` で入れる。既存の別 handler があれば
     /// 失敗にする）、`KVM_RUN` を中断して `DeadlineExceeded` を返す（REPAIR-5）。監視スレッドは vCPU ごとの常駐 1 本で、
-    /// 戻る前に解除の応答（ack）を待ち（生成・join は `KVM_RUN` ごとには行わない。#4288）、`immediate_exit` は下ろす。`timeout` は 0 より大きく [`RUN_DEADLINE_MAX`] 以下。
+    /// 戻る前に解除の応答（ack）を待ち（生成・join は `KVM_RUN` ごとには行わない）、`immediate_exit` は下ろす。`timeout` は 0 より大きく [`RUN_DEADLINE_MAX`] 以下。
     /// EINTR / EAGAIN は [`VcpuExit::Interrupted`]（再実行できる）。exit のデバイスへの振り分けと
     /// IN・MMIO 読み出しの応答の書き戻しは [`VcpuFd::handle_exit`] が担う（次の `run_once` の前に呼ぶ）。結果と所要時間は統計と記録器へ残す（REPAIR-4）。
     pub fn run_once(&mut self, timeout: Duration) -> Result<VcpuExit, MicrovmError> {
@@ -1092,16 +1083,16 @@ impl VcpuFd {
     }
 }
 
-/// 外部（`RunningMicroVm::stop` / drop）から vCPU の `KVM_RUN` へ停止を伝える信号（#3736・MVM-1・REPAIR-5）。
+/// 外部（`RunningMicroVm::stop` / drop）から vCPU の `KVM_RUN` へ停止を伝える信号（MVM-1・REPAIR-5）。
 ///
 /// 所有関係: `RunningMicroVm` と vCPU ループが持つのはこの `Arc<StopSignal>` だけで、スレッド識別子は持たない。
 /// [`StopSignal::request`] は状態の更新と condvar の通知だけを行い、シグナルは送らない。kick（`SIGUSR2`）を出すのは
 /// 常駐の期限監視スレッド（`RunWatchdog`）だけで、`KickCell` が武装中（`KVM_RUN` の発行中）のときにしか送らない。
 /// 解除と送信は同じ mutex で直列なので、vCPU スレッドが終わった後に `request` が呼ばれても `pthread_kill` は発行されず、
 /// 終了したスレッドへの送信も tid の再利用も構造上起きない。
-/// 全 vCPU スレッドが同じ信号を共有する（#3738。run ごとの完了状態は共有せず、`run_bounded` のローカルに置く）。
+/// 全 vCPU スレッドが同じ信号を共有する（run ごとの完了状態は共有せず、`run_bounded` のローカルに置く）。
 ///
-/// 実体は `Arc<StopState>` の薄い包みで、`Clone` は同じ状態を共有する。常駐の監視スレッドは武装中の間だけ clone を持つ（#4288）。
+/// 実体は `Arc<StopState>` の薄い包みで、`Clone` は同じ状態を共有する。常駐の監視スレッドは武装中の間だけ clone を持つ。
 #[derive(Debug, Default, Clone)]
 pub(crate) struct StopSignal(Arc<StopState>);
 
@@ -1332,10 +1323,10 @@ impl Drop for RunDoneGuard<'_> {
 }
 
 /// vCPU ごとに 1 本だけ常駐する期限監視スレッド（`kvm-run-deadline`）。`KVM_RUN` ごとに作らず、
-/// [`RunWatchdog::run_watched`] が武装・解除（ack 待ち）だけを行う（#4288・MVM-1・CORE-7・REPAIR-5）。
+/// [`RunWatchdog::run_watched`] が武装・解除（ack 待ち）だけを行う（MVM-1・CORE-7・REPAIR-5）。
 ///
-/// 呼び出し元は `VcpuFd::run_bounded`（vCPU スレッド）。監視の本体は従来どおり [`watch_run`] で、停止要求・期限・kick の
-/// 契約（#3736）は変えない。kick の宛先の生存は `sys::KickCell` が保つ。
+/// 呼び出し元は `VcpuFd::run_bounded`（vCPU スレッド）。監視の本体は [`watch_run`] で、停止要求・期限・kick の
+/// 契約を持つ。kick の宛先の生存は `sys::KickCell` が保つ。
 ///
 /// fail-closed: 監視スレッドの死亡・ack の期限切れ・前回の仕事の取り残しは、期限なしで実行せず `Internal` にする。
 /// drop は `Shutdown` を伝え、`RUN_WATCHDOG_JOIN_WAIT` 以内に終われば join し、超えたら切り離して構造化ログを出す。
@@ -1712,7 +1703,7 @@ enum IrqStage {
     GetDeviceAttr,
     Irqfd,
     Ioeventfd,
-    /// `KVM_IRQ_LINE`（#3918・#3943）。x86_64 の COM1 と aarch64 のシリアルの SPI の level 線。
+    /// `KVM_IRQ_LINE`。x86_64 の COM1 と aarch64 のシリアルの SPI の level 線。
     #[cfg_attr(
         not(any(target_arch = "x86_64", target_arch = "aarch64")),
         allow(dead_code)
@@ -1940,10 +1931,10 @@ impl VmFd {
         classify_memslot_count(n)
     }
 
-    /// memslot のフラグがこの VM で使えるかを登録の前に確かめる（#4157・MVM-1・#4105）。
+    /// memslot のフラグがこの VM で使えるかを登録の前に確かめる（MVM-1）。
     ///
     /// `READONLY` を含むときだけ VM fd に `KVM_CAP_READONLY_MEM` を照会する（x86 の SEV-ES・SNP と arm64 の pKVM の保護 VM で 0 を返すため
-    /// `/dev/kvm` でなく VM fd。v6.12。詳細は `memslot_flags` のモジュール doc）。非対応は `FailedPrecondition`。`GuestRam::register_with_flags` が登録の前に同じ判定を通す（#4158）。
+    /// `/dev/kvm` でなく VM fd。v6.12。詳細は `memslot_flags` のモジュール doc）。非対応は `FailedPrecondition`。`GuestRam::register_with_flags` が登録の前に同じ判定を通す。
     pub fn check_memslot_flags(&self, flags: MemslotFlags) -> Result<(), MicrovmError> {
         check_memslot_flags_supported(flags, self)
     }
@@ -1959,7 +1950,7 @@ impl VmFd {
             .map_err(|e| classify_irq_error(IrqStage::CreateIrqchip, e))
     }
 
-    /// vGICv3 を作り、distributor・redistributor の GPA を設定する（aarch64 のみ。MVM-1・#3696）。
+    /// vGICv3 を作り、distributor・redistributor の GPA を設定する（aarch64 のみ。MVM-1）。
     ///
     /// `KVM_CAP_DEVICE_CTRL` を確かめてから `KVM_CREATE_DEVICE`（`KVM_DEV_TYPE_ARM_VGIC_V3`）→
     /// `KVM_DEV_ARM_VGIC_GRP_ADDR` の DIST・REDIST。**初期化（`VgicV3::init`）は含まない**: 初期化は全 vCPU の作成後で、
@@ -2022,7 +2013,7 @@ impl VmFd {
         Ok(IrqFd::registered(vm_fd, event, gsi))
     }
 
-    /// `irq`（`kvm_irq_level.irq` にそのまま入れる値）を `KVM_IRQ_LINE` で駆動する level 線を作る（x86_64 と aarch64。#3918・#3943・MVM-1）。
+    /// `irq`（`kvm_irq_level.irq` にそのまま入れる値）を `KVM_IRQ_LINE` で駆動する level 線を作る（x86_64 と aarch64。MVM-1）。
     /// x86_64 は GSI、aarch64 は SPI のエンコード済みの値（aarch64 の `register_spi_line` が作る）。
     ///
     /// UART の割り込み（`crate::interrupt::LevelInterruptLine`）の結線に使う。`KVM_IRQFD` は edge 注入で線の値を持てないため
@@ -2059,7 +2050,7 @@ impl VmFd {
 
     /// ゲストの `spec` への書き込みを VM exit なしで eventfd へ通す（`KVM_IOEVENTFD`）。
     ///
-    /// 条件に合わない書き込みは従来どおり MMIO / PIO exit で `dispatch` に届く。同じ組の二重登録は `AlreadyExists`。
+    /// 条件に合わない書き込みは MMIO / PIO exit で `dispatch` に届く。同じ組の二重登録は `AlreadyExists`。
     /// `KVM_CAP_IOEVENTFD` が無いホストは `FailedPrecondition`（fail-closed。MMIO exit への自動フォールバックはしない。#3698）。
     /// 返った [`IoEventFd`] は VM fd の dup を所有する（順序は [`VmFd::register_irqfd`] と同じ。dup → eventfd 作成 → `KVM_IOEVENTFD`）。
     pub fn register_ioeventfd(&self, spec: IoEventSpec) -> Result<IoEventFd, MicrovmError> {
@@ -2369,8 +2360,8 @@ impl KvmDevice {
     /// x86_64 のリセット状態（CS:IP = F000:FFF0、線形 0xFFFFFFF0）のまま GPA `0xFFFFF000` に置いた 1 ページから
     /// 実行され、レジスタ設定は不要。ゲストのコードは固定のリテラルで外部入力は届かない。VM・ページ・vCPU の
     /// 寿命はこの関数の中で完結する（戻る前に vCPU、登録ページ、VM の順に解放する）。
-    /// 将来 `fandhe-container-plugin-microvm`（TASK-117）の利用可否の確認にも使える。汎用のゲストメモリは
-    /// #696（TASK-75.1）の担当でこれは別物。ゲストが想定どおり終わらないときは 1 回 5 秒の期限で中断して失敗にする
+    /// 将来 `fandhe-container-plugin-microvm`（TASK-117）の利用可否の確認にも使える。汎用のゲストメモリ（TASK-75.1）とは
+    /// 別物。ゲストが想定どおり終わらないときは 1 回 5 秒の期限で中断して失敗にする
     /// （最大 8 回でも打ち切る）。他 arch は `Unimplemented`。
     pub fn probe_guest_execution(&self) -> Result<GuestExecutionProbe, MicrovmError> {
         #[cfg(target_arch = "x86_64")]

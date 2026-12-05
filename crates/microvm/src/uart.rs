@@ -1,63 +1,55 @@
-//! 8250 / 16550 互換の最小 UART（COM1）のレジスタモデル（TASK-75.5・#3739・MVM-1・REPAIR-3。OS 非依存・`unsafe` なし）。
+//! 8250 / 16550 互換の最小 UART（COM1）のレジスタモデル（TASK-75.5・MVM-1・REPAIR-3。OS 非依存・`unsafe` なし）。
 //!
 //! ゲストカーネルのコンソール（`console=ttyS0`）の出力をホストが受け取るためのデバイスモデル。
 //! レジスタモデル（[`Uart16550`]）と、PIO バス・ホストで共有するハンドル（[`SerialConsole`]）を持つ。
 //! arm64 ゲストは MMIO（FDT の `ns16550a`・`reg-shift = 0`・`reg-io-width = 1`）でも同じモデルを使う
-//! ([`SerialConsole::mmio_device`]・割り込みつきは [`SerialConsole::mmio_device_with_irq`]。#3864・#3892・MVM-5)。
-//! `microvm::DeviceBus`（Linux のみ）が [`SerialConsole::port_device`] を
-//! `crate::dispatch::ExitDispatcher::register_pio` に `(COM1_BASE, UART_PORT_LEN, ..)` で常に登録し、
-//! ホストは `microvm::MicroVm::serial_console` / `microvm::RunningMicroVm::serial_console`（macOS の MMIO 経路は `hvf::HvfMicroVm::serial_console`。#3882）で得た
-//! [`SerialConsole`] から出力を取り出す（#3740）。実機前提試験は `tests/kvm_device.rs`。
+//! （[`SerialConsole::mmio_device`]・割り込みつきは [`SerialConsole::mmio_device_with_irq`]。MVM-5）。
+//! `microvm::DeviceBus`（Linux のみ）が [`SerialConsole::port_device`] を `crate::dispatch::ExitDispatcher::register_pio` に
+//! `(COM1_BASE, UART_PORT_LEN, ..)` で常に登録し、ホストは `microvm::MicroVm::serial_console` / `microvm::RunningMicroVm::serial_console`
+//! （macOS の MMIO 経路は `hvf::HvfMicroVm::serial_console`）で得た [`SerialConsole`] から出力を取り出す。実機前提試験は `tests/kvm_device.rs`。
 //!
 //! # レジスタ
-//! offset 0..8 の 8 ビットデバイス。THR / RBR・IER・IIR / FCR・LCR・MCR・LSR・MSR・SCR。LCR の DLAB（bit7）が
-//! 立つと offset 0 / 1 は DLL / DLM に切り替わる。LSR は常に THRE | TEMT（0x60。DR=0）で、ゲストは
-//! ポーリングで送信を進められる（Linux の 8250 コンソールの `wait_for_xmitr` 相当）。MSR は Linux の
-//! `autoconfig()` が MCR=0x1A（ループバック）を書いて `MSR & 0xF0 == 0x90` を確かめるため、MCR を写す。
+//! offset 0..8 の 8 ビットデバイス。THR / RBR・IER・IIR / FCR・LCR・MCR・LSR・MSR・SCR。LCR の DLAB（bit7）が立つと offset 0 / 1 は DLL / DLM に切り替わる。
+//! LSR は常に THRE | TEMT（0x60。DR=0）で、ゲストはポーリングで送信を進められる（Linux の 8250 コンソールの `wait_for_xmitr` 相当）。
+//! MSR は Linux の `autoconfig()` が MCR=0x1A（ループバック）を書いて `MSR & 0xF0 == 0x90` を確かめるため、MCR を写す。
 //! ループバック中の THR への書き込みはコンソール出力ではないので出力バッファへ送らず、数だけ数える。
 //!
-//! # 出力バッファ
-//! THR への書き込みは上限（既定 [`MAX_OUTPUT_BYTES`]）つきのバッファへ溜める。溢れたら古いものから捨て、
-//! 捨てた数を [`UartStats::dropped_bytes`] に数える（ゲストが無限に書いてもホストの確保は上限で頭打ち。CORE-7）。
-//! [`Uart16550::take_output`] / [`SerialConsole::take_output`] で取り出す。共有は `Arc<Mutex<..>>`（[`SerialConsole`]）で、
-//! vCPU スレッドが `MicroVm` を drop した後も clone したハンドルがバッファを保持する。バッファの中身はゲスト由来の
-//! 非信頼バイト列なので、呼び出し元が表示・記録するときはエスケープすること（ログへは出さない。`Debug` にも出さない）。
+//! # 出力バッファと外部入力
+//! - THR への書き込みは上限（既定 [`MAX_OUTPUT_BYTES`]）つきのバッファへ溜め、溢れたら古いものから捨てて [`UartStats::dropped_bytes`] に数える
+//!   （ゲストが無限に書いてもホストの確保は上限で頭打ち。CORE-7）。[`Uart16550::take_output`] / [`SerialConsole::take_output`] で取り出す。
+//!   共有は `Arc<Mutex<..>>`（[`SerialConsole`]）で、vCPU スレッドが `MicroVm` を drop した後も clone したハンドルがバッファを保持する。
+//! - バッファの中身はゲスト由来の非信頼バイト列なので、呼び出し元が表示・記録するときはエスケープすること（ログへは出さない。`Debug` にも出さない）。
+//! - offset・幅・値はゲストが決める非信頼入力。`offset >= 8` と 1 バイト以外の幅は `PortIoOutcome::Ignored`（読み出しは dispatcher が 0xFF 埋め）。
+//!   添字アクセス・`unwrap` は使わず、計数は saturating で行う。
 //!
-//! # 外部入力の扱い
-//! offset・幅・値はゲストが決める非信頼入力。`offset >= 8` と 1 バイト以外の幅は `PortIoOutcome::Ignored`
-//! （読み出しは dispatcher が 0xFF 埋め）。添字アクセス・`unwrap` は使わず、計数は saturating で行う。
+//! # THRE 割り込み（MVM-5・MVM-1）
+//! - 線が結線されている（[`SerialConsole::mmio_device_with_irq`]・x86 は [`SerialConsole::port_device_with_irq`]）ときだけ有効。線の無い経路
+//!   （[`SerialConsole::port_device`]・[`SerialConsole::mmio_device`]）は IIR が常に「保留なし」（0x01）を返す。
+//! - IER.ETBEI（bit1）が 1 で THRE 保留があるとき、IIR は 0x02（FIFO 有効時は 0xC2）を返し、[`Uart16550::irq_level`] が `High` になる。
+//!   保留は ETBEI を 0 から 1 にしたとき・THR 書き込み（ループバック中も含む）・FCR の送信 FIFO リセット（bit2）で立ち、
+//!   IIR の読み出し（THRE を返したとき）と ETBEI を 0 にしたときに下がる（QEMU の `hw/char/serial.c` と 16550 の理解。LSR.THRE は常に 1 で、送信は即時に終わる）。
+//!   MCR.OUT2 では線を絞らない（QEMU と同じ）。優先度は RLS > RDA > CTI > THRE > MSR（PC16550D / TL16C550 のデータシートの IIR 表）。
+//! - 線の更新はモデルが自分の線へ値の変化だけを伝える。ゲストの MMIO アクセスの後と、ホストの [`SerialConsole::push_input`] の後に、
+//!   UART の lock を持ったまま行う（arm64 は macOS の level SPI〔`crate::spi::SpiLevelLine`〕、x86 は KVM の `KVM_IRQ_LINE`〔`crate::irq::IrqLevelLine`〕）。
+//! - x86 の Linux の `serial8250_do_startup` の THRE 試験（IER=THRI → IIR、IER=0 → IER=THRI → IIR）は、ETBEI の 0 から 1 のたびに
+//!   保留を立てるため 2 回とも 0x02 を返し BUG_THRE を立てない（`drivers/tty/serial/8250/8250_port.c`）。
 //!
-//! # THRE 割り込み（#3892・MVM-5・MVM-1）
-//! 線が結線されている（[`SerialConsole::mmio_device_with_irq`]・x86 は [`SerialConsole::port_device_with_irq`] を呼んだ）
-//! ときだけ有効で、線の無い経路（[`SerialConsole::port_device`]・[`SerialConsole::mmio_device`]）は従来どおり IIR が常に「保留なし」（0x01）を返す。
-//! IER.ETBEI（bit1）が 1 で THRE 保留があるとき、IIR は 0x02（FIFO 有効時は 0xC2）を返し、[`Uart16550::irq_level`] が
-//! `High` になる。保留は ETBEI を 0 から 1 にしたとき・THR 書き込み（ループバック中も含む）・FCR の送信 FIFO リセット
-//! （bit2）で立ち、IIR の読み出し（THRE を返したとき）と ETBEI を 0 にしたときに下がる（QEMU の `hw/char/serial.c` と
-//! 16550 の理解。LSR.THRE は常に 1 で、送信は即時に終わる）。MCR.OUT2 では線を絞らない（QEMU と同じ）。
-//! 優先度は RLS > RDA > CTI > THRE > MSR（PC16550D / TL16C550 のデータシートの IIR 表。QEMU の `hw/char/serial.c` も同じ）。
-//! 線の更新はモデルが自分の線（[`SerialConsole::mmio_device_with_irq`] が設定）へ値の変化だけを伝える。ゲストの MMIO
-//! アクセスの後と、ホストの [`SerialConsole::push_input`] の後に、UART の lock を持ったまま行う
-//! （arm64 は macOS の level SPI〔`crate::spi::SpiLevelLine`〕、x86 は KVM の `KVM_IRQ_LINE`〔`crate::irq::IrqLevelLine`。#3918〕）。
-//! x86 の Linux の `serial8250_do_startup` の THRE 試験（IER=THRI → IIR、IER=0 → IER=THRI → IIR）は、ETBEI の 0 から 1 のたびに
-//! 保留を立てるため 2 回とも 0x02 を返し BUG_THRE を立てない（`drivers/tty/serial/8250/8250_port.c`）。
-//!
-//! # ゲスト入力（#3893・MVM-5・MVM-1・CORE-7）
-//! ホストは [`SerialConsole::push_input`] でゲストへ文字を渡す。入力は上限（既定 [`MAX_INPUT_BYTES`]）つきの受信 FIFO に
-//! 積み、溢れた分は**新しく入ってきた超過分**を捨てて [`UartStats::input_dropped_bytes`] に数える（ハードウェアの overrun と
-//! 同じ向き。送信バッファが古い方から捨てるのとは逆）。RBR の読み出しで先頭を返し（空なら 0）、LSR.DR は FIFO が空でない間 1。
-//! IER.ERBFI（bit0）が 1 で FIFO が空でなければ、線がある経路だけ IIR は 0x04（FIFO 有効時は 0xC4）で線は `High`。
-//! THRE と同時に保留なら受信データが上（データシートの優先度）。IIR の読み出しでは下ろさず、RBR で読み切ると下がる
-//! （THRE の保留は 0x04 を返した IIR 読み出しでは下がらない）。FCR bit1 は受信 FIFO を空にし、捨てた数を
-//! [`UartStats::input_flushed_bytes`] に数える（Linux は起動時に書くので、その前に積んだ入力は消える）。
-//! 受信トリガ（FCR bit7:6）は見ず、空でなければ常に出す（実効トリガ 1）。CTI を実装しないので、トリガを守ると
-//! 1 文字では割り込みが来ない。Linux の 8250 は IIR の種類によらず LSR.DR を見て読み切るので RDA で足りる。
-//! 入力のバイト列は非信頼で、ゲストへ渡すだけ。ログ・`Debug` へは出さない。ホストスレッドから線を更新するので
-//! ロック順は「UART → 線（GIC の生存フラグ）」で、vCPU 側と同じ。WFI で待つゲストへは `hv_gic_set_spi` 自身が届く（GIC つきでは WFI は exit しない。#3995・#4041）。
+//! # ゲスト入力（MVM-5・MVM-1・CORE-7）
+//! - ホストは [`SerialConsole::push_input`] でゲストへ文字を渡す。上限（既定 [`MAX_INPUT_BYTES`]）つきの受信 FIFO に積み、溢れたら
+//!   **新しく入ってきた超過分**を捨てて [`UartStats::input_dropped_bytes`] に数える（ハードウェアの overrun と同じ向き。送信バッファが古い方から捨てるのとは逆）。
+//! - RBR の読み出しで先頭を返し（空なら 0）、LSR.DR は FIFO が空でない間 1。IER.ERBFI（bit0）が 1 で FIFO が空でなければ、線がある経路だけ
+//!   IIR は 0x04（FIFO 有効時は 0xC4）で線は `High`。THRE と同時に保留なら受信データが上。IIR の読み出しでは下ろさず、RBR で読み切ると下がる
+//!   （THRE の保留は 0x04 を返した IIR 読み出しでは下がらない）。
+//! - FCR bit1 は受信 FIFO を空にし、捨てた数を [`UartStats::input_flushed_bytes`] に数える（Linux は起動時に書くので、その前に積んだ入力は消える）。
+//! - 受信トリガ（FCR bit7:6）は見ず、空でなければ常に出す（実効トリガ 1）。CTI を実装しないので、トリガを守ると 1 文字では割り込みが来ない。
+//!   Linux の 8250 は IIR の種類によらず LSR.DR を見て読み切るので RDA で足りる。
+//! - 入力のバイト列は非信頼で、ゲストへ渡すだけ。ログ・`Debug` へは出さない。ホストスレッドから線を更新するのでロック順は「UART → 線（GIC の生存フラグ）」で、vCPU 側と同じ。
 //!
 //! # 未実装（REPAIR-3）
-//! - x86 の線なしの PIO（[`SerialConsole::port_device`]）は IIR が従来どおり常に「保留なし」を返す（届かない THRE を報告すると
-//!   ドライバが来ない割り込みを待つため）。`microvm::assemble` は x86_64 で [`SerialConsole::port_device_with_irq`] を使い、
-//!   [`COM1_IRQ`] を `KVM_IRQ_LINE` の level 線で結ぶ（#3918）。実機での確認は #3781。KVM aarch64 は MMIO の `mmio_device_with_irq` で SPI 1（INTID 33）を `KVM_IRQ_LINE` の level 線（`IrqLevelLine`）に結ぶ（#3943。MMIO の窓は #3898）。線なしの `mmio_device`（ポーリング）は試験と線を持たない構成用。
+//! - x86 の線なしの PIO（[`SerialConsole::port_device`]）は IIR が常に「保留なし」を返す（届かない THRE を報告するとドライバが来ない割り込みを待つため）。
+//!   `microvm::assemble` は x86_64 で [`SerialConsole::port_device_with_irq`] を使い、[`COM1_IRQ`] を `KVM_IRQ_LINE` の level 線で結ぶ（実機での確認は #3781）。
+//!   KVM aarch64 は MMIO の `mmio_device_with_irq` で SPI 1（INTID 33）を `KVM_IRQ_LINE` の level 線（`IrqLevelLine`）に結ぶ。
+//!   線なしの `mmio_device`（ポーリング）は試験と線を持たない構成用。
 //! - 受信トリガ（FCR bit7:6）・CTI（IIR 0x0C）・LSR.OE と RLS 割り込みは未実装。ループバック中の THR 書き込みは RX へ回さない。
 
 use std::collections::VecDeque;
@@ -285,7 +277,7 @@ impl Uart16550 {
         self.iir_reports && self.ier & IER_ETBEI != 0 && self.int_pending & INT_THRE != 0
     }
 
-    /// 割り込み線が今あるべき値。受信データ（ERBFI=1 で FIFO が空でない）か THRE（ETBEI=1 で保留）があれば `High`（#3892・#3893）。
+    /// 割り込み線が今あるべき値。受信データ（ERBFI=1 で FIFO が空でない）か THRE（ETBEI=1 で保留）があれば `High`。
     pub fn irq_level(&self) -> IrqLevel {
         if self.irq_wired && (self.rda_pending() || self.thre_pending()) {
             IrqLevel::High

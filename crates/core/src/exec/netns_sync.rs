@@ -1,19 +1,12 @@
-//! entrypoint の exec 直前の同期点と、network namespace の素性（dev, ino）の照合
-//! （NET-6・SEC-1・SEC-4・REPAIR-2・REPAIR-5。#3206。方式は `docs/design/network-wiring.md` D8）。
+//! entrypoint の exec 直前の同期点と、network namespace の素性（dev, ino）の照合（NET-6・SEC-1・SEC-4・REPAIR-2・REPAIR-5。方式は
+//! `docs/design/network-wiring.md` D8）。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! `network_mode=host`（供給元は supervisor の netns のまま）と `loopback`・`attachable`（新しい netns）の起動で、PID 1 が
-//! 実際にいる network namespace が指定どおりかを、exec の前に呼び出しプロセス C が確かめる。呼び出し元は
-//! `launch_intermediate::launch_via_intermediate`（C 側の [`receive_and_verify`]）と、その中の PID 1
-//! （子側の [`NetnsSyncSender::hand_over_current_netns`]）だけ。
-//!
-//! 本番の supervisor は `PR_SET_DUMPABLE=0` で、exec 前の子もそれを継承する。このため C が procfs で子の
-//! `/proc/<pid>/ns/net` を開く方式は使えない（non-dumpable のプロセスの ns リンクは `CAP_SYS_PTRACE` 無しに開けない）。
-//! dumpable を 1 に戻す・`CAP_SYS_PTRACE` を足すことはせず、**子が自分の `/proc/thread-self/ns/net` を開いて
-//! `SCM_RIGHTS` で C へ渡す**。C は受け取った fd を種別・形式と (dev, ino) で検証する。
-//!
-//! # 流れ
+//! `network_mode=host`（供給元は supervisor の netns のまま）と `loopback`・`attachable`（新しい netns）の起動で、PID 1
+//! が実際にいる network namespace が指定どおりかを、exec の前に呼び出しプロセス C が確かめる。呼び出し元は
+//! `launch_intermediate` の C 側 [`receive_and_verify`] と、PID 1 の [`NetnsSyncSender::hand_over_current_netns`] だけ。本番の supervisor
+//! は `PR_SET_DUMPABLE=0` で exec 前の子も継承するため、C が `/proc/<pid>/ns/net` を開く方式は使えない（`CAP_SYS_PTRACE`
+//! 無しに開けない）。dumpable の復帰も `CAP_SYS_PTRACE` の付与もせず、子が自分の `/proc/thread-self/ns/net` を開いて
+//! `SCM_RIGHTS` で C へ渡し、C が種別・形式と (dev, ino) で検証する。
 //!
 //! ```text
 //! C : 基準(baseline)として自分の netns の (dev, ino) を fork の前に取る → socketpair を作る → fork
@@ -24,51 +17,36 @@
 //!     → 合格(Attachable はフックが Ok かつ期限内)なら ACK、不合格なら PID 1 を kill
 //! ```
 //!
-//! # Attachable(rootless の pasta 構成。NET-9・CORE-6・#1939)
-//!
-//! 子は netns と user namespace の fd を**この順で 2 本**、1 通の `SCM_RIGHTS` で渡す。C は種別(`net:` / `user:`)を位置ごとに
-//! 検証し、フックへ所有権ごと渡す。フックが失敗・期限切れ・不正のときは ACK を送らず PID 1 を kill して回収する。
-//! フックは C の単一スレッドの区間で呼ばれる(契約は `oci_runtime::NetnsAttachHook`)。
-//!
-//! # ワイヤー形式（REPAIR-2。AF_UNIX `SOCK_SEQPACKET` の socketpair。パスを持たない。listener 用とは別）
-//!
-//! | 方向 | 内容 |
-//! | ---- | ---- |
-//! | 子 → C | 本文 1 バイト `N`（[`TOKEN_NETNS`]）＋ `SCM_RIGHTS` の fd 1 本(Attachable は netns・user namespace の 2 本をこの順で）。受信側の `SO_PASSCRED` で送信元の pid が付く |
-//! | 子 → C（失敗時） | `E` ＋ コード 1 バイト（fd 無し。netns を開けなかったときの best-effort の通知） |
-//! | C → 子 | 本文 1 バイト `A`。検証の完了。子はこれを待ってから exec に進む |
-//!
-//! 受信側は期待する fd の種別の列（`[Net]` か `[Net, User]`）を取る。
-//!
-//! # 受信側の検証（fail-closed。拒否した fd は `OwnedFd` の drop で閉じる）
-//!
-//! 切り詰め（`MSG_TRUNC` / `MSG_CTRUNC`）が無い・本文がちょうど `N`・fd がちょうど期待の本数・送信元 pid が C が起動した
-//! PID 1 と一致・各 fd が close-on-exec・`fstatfs` が nsfs・`readlink(/proc/self/fd/N)` が位置ごとの期待の種別
-//! （`net:[<st_ino>]` / `user:[<st_ino>]`）。
-//! すべて満たしたときだけ (dev, ino) を取り出し、モードの期待と比べる。
-//!
-//! # 信頼の前提（pid だけを照合する根拠。`seccomp_listener` と同じ）
-//!
-//! 子の端を持つのは C が fork した PID 1 だけで、端は `SOCK_CLOEXEC`、送信は exec 前の 1 回だけである。pid 照合は配線の
-//! 取り違えへの照合であり、悪意ある送信者への認証ではない（`seccomp_listener` の「信頼の前提」を参照）。
-//!
-//! # 時間上限（REPAIR-5）
-//!
-//! 子の ACK 待ちは [`NETNS_SYNC_ACK_TIMEOUT`]、C の受信は launch の単一期限の残りまで。EOF（相手の死）・期限切れ・
-//! `A` 以外の本文では、子は exec せずに終了する。
+//! - Attachable（rootless の pasta 構成。NET-9・CORE-6）: 子は netns と user namespace の fd をこの順で 2 本、1 通の `SCM_RIGHTS`
+//!   で渡し、C は種別（`net:` / `user:`）を位置ごとに検証してフックへ所有権ごと渡す。
+//!   フックが失敗・期限切れ・不正なら ACK を送らず PID 1 を kill して回収する。フックは C
+//!   の単一スレッドの区間で呼ばれる（契約は `oci_runtime::NetnsAttachHook`）。
+//! - ワイヤー形式（REPAIR-2。AF_UNIX `SOCK_SEQPACKET` の socketpair。パスを持たない。listener 用とは別）: 子 → C は本文
+//!   1 バイト `N`（[`TOKEN_NETNS`]）＋ `SCM_RIGHTS` の fd（Attachable は 2 本）で、受信側の `SO_PASSCRED` が送信元の pid
+//!   を付ける。失敗時は `E` ＋コード 1 バイト（fd 無し。best-effort）。C → 子は本文 1 バイト `A`（検証の完了。
+//!   子はこれを待ってから exec に進む）。
+//! - 受信側の検証（fail-closed。拒否した fd は `OwnedFd` の drop で閉じる）: 切り詰め（`MSG_TRUNC` / `MSG_CTRUNC`）
+//!   が無い・本文がちょうど `N`・fd がちょうど期待の本数（`[Net]` か `[Net, User]`）・送信元 pid が C の起動した PID 1
+//!   と一致・各 fd が close-on-exec・`fstatfs` が nsfs・`readlink(/proc/self/fd/N)` が位置ごとの期待の種別（`net:[<st_ino>]` /
+//!   `user:[<st_ino>]`）。すべて満たしたときだけ (dev, ino) を取り出してモードの期待と比べる。
+//! - 信頼の前提: 子の端を持つのは C が fork した PID 1 だけで、端は `SOCK_CLOEXEC`、送信は exec 前の 1 回だけ。pid
+//!   照合は配線の取り違えへの照合であり、悪意ある送信者への認証ではない（`seccomp_listener`
+//!   の「信頼の前提」と同じ）。
+//! - 時間上限（REPAIR-5）: 子の ACK 待ちは [`NETNS_SYNC_ACK_TIMEOUT`]、C の受信は launch の単一期限の残りまで。
+//!   EOF・期限切れ・`A` 以外の本文では、子は exec せずに終了する。
 //!
 //! # 範囲と残余（REPAIR-3）
 //!
-//! - 同期点を通すのは `LaunchNetworkMode::Loopback`・`Attachable`・`Host` の起動と、`FromConfig` で pod の netns へ
-//!   join する起動（`EffectiveNetwork::PodJoined`。#2872）。join は `SameAsBaseline` の基準に **pin 時に固定した
-//!   netns の素性** を渡し、PID 1 の netns がそれと一致することを確かめる（`setns` は固定した fd で行うため通常は一致する。
-//!   D8 の多重防御）。join しない `FromConfig`（`HostShared`）は通さない
-//! - `network_mode=host` の構造化ログと、net crate の `HostNetns` を使う結線は supervisor の start に実装済み
-//!   （#1873・PR #3322）。pasta 構成のフックの実装（holder の保持と pasta の起動）も #1940 で実装済み
-//! - user namespace と netns の所有関係は C では照合しない（`NS_GET_USERNS` の ioctl は新しい `unsafe`）。holder の
-//!   `setns(user)` → `setns(net)` が組の違いを `EPERM` / `EINVAL` で fail-closed にする
-//! - 基準は launch の入口で C 自身の netns から取る。C は `Threads: 1` の supervisor で、start の入口から launch までの間に
-//!   `setns` / `unshare(CLONE_NEWNET)` をしないため、D8 の「supervisor が start の入口で取る基準」と同じ値になる
+//! - 同期点を通すのは `LaunchNetworkMode::Loopback`・`Attachable`・`Host` と、`FromConfig` で pod の netns へ join
+//!   する起動（`EffectiveNetwork::PodJoined`）。join は `SameAsBaseline` の基準に pin 時に固定した netns の素性を渡し、PID 1
+//!   の netns がそれと一致することを確かめる（`setns` は固定した fd で行うため通常は一致する。D8
+//!   の多重防御）。join しない `FromConfig`（`HostShared`）は通さない。
+//! - `network_mode=host` の構造化ログと、net crate の `HostNetns` を使う結線は supervisor の start に実装済み。pasta
+//!   構成のフックの実装（holder の保持と pasta の起動）も実装済み。
+//! - user namespace と netns の所有関係は C では照合しない（`NS_GET_USERNS` の ioctl は新しい `unsafe`）。holder の `setns(user)` →
+//!   `setns(net)` が組の違いを `EPERM` / `EINVAL` で fail-closed にする。
+//! - 基準は launch の入口で C 自身の netns から取る。C は `Threads: 1` で、start の入口から launch までの間に `setns` /
+//!   `unshare(CLONE_NEWNET)` をしないため、D8 の基準と同じ値になる。
 
 use std::fs::File;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};

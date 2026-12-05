@@ -1,36 +1,33 @@
-//! mountinfo の overlayfs の super_options から、層（`lowerdir`・`upperdir`・`workdir`）のパスを取り出す純関数
-//! （SEC-1・OCI-4・SEC-5・TASK-29 追補・#2166・#2317）。
+//! mountinfo の overlayfs の super_options から、層（`lowerdir`・`upperdir`・`workdir`）
+//! のパスを取り出す純関数（SEC-1・OCI-4・SEC-5・TASK-29 追補）。
 //!
-//! # 役割と呼び出し文脈
+//! bind mount の元が overlayfs 上にあると、overlay は別の superblock なので、inode の照合も mountinfo の `(dev, path)`
+//! の照合も、下層・上層・workdir の実体が状態ルートや rootfs と同じでも検出できない。`super::bind_mounts` の
+//! `check_overlay_layers` は、付け替えた木の mountinfo のうち fstype が `overlay`
+//! の行から本モジュールで層のパスを取り出し、各層を `/` から `O_NOFOLLOW` で辿って inode の照合にかける。
+//! 保護対象の側が overlay 上にある逆方向の照合（`protected_overlay_layers`）も同じ解析を使う。
+//! 本モジュールは文字列の解析だけで、ファイルシステムには触れない。
 //!
-//! bind mount の元が overlayfs 上にあると、overlay は別の superblock なので、inode の照合も mountinfo の
-//! `(dev, path)` の照合も、その下層・上層・workdir の実体が状態ルートや rootfs と同じでも検出できない。
-//! 適用の段（`super::bind_mounts` の `check_overlay_layers`）は、付け替えた木の mountinfo のうち fstype が
-//! `overlay` の行から本モジュールで層のパスを取り出し、各層を `/` から `O_NOFOLLOW` で辿って inode の照合にかける。
-//! 本モジュールは文字列の解析だけを担い、ファイルシステムには触れない。
-//! 保護対象の側が overlay 上にある逆方向の照合（`protected_overlay_layers`。#2317）からも同じ解析を使う。
+//! # 入力の書式（Linux v7.0 の一次情報）
 //!
-//! # 入力の書式（Linux v7.0 の一次情報。#2166）
-//!
-//! - 出力側: `fs/overlayfs/params.c:1049`（`ovl_show_options`）が `seq_show_option` で
-//!   `lowerdir`（`:` 区切りの 1 本の値。`:1065`）・`lowerdir+`・`datadir+`（1 オプションが 1 層。`:1072`/`:1074`）・
-//!   `upperdir`・`workdir`（`:1077`/`:1078`）を出す。`lowerdir` と `lowerdir+`/`datadir+` は併用しない（`:1060` のコメント）。
+//! - 出力側: `fs/overlayfs/params.c:1049`（`ovl_show_options`）が `seq_show_option` で `lowerdir`（`:` 区切りの 1 本の値。`:1065`）
+//!   ・`lowerdir+`・`datadir+` （1 オプションが 1 層。`:1072`/`:1074`）・`upperdir`・`workdir`（`:1077`/`:1078`）を出す。`lowerdir` と
+//!   `lowerdir+`/`datadir+` は併用しない（`:1060`）。
 //! - エスケープ: `include/linux/seq_file.h:264`（`seq_show_option`）は、名前を `",= \t\n\\"`、値を `", \t\n\\"` について
-//!   `seq_escape` する（8 進 3 桁の `\ooo`）。値の `:` はエスケープされない。そのため、`,` は常にオプションの区切りで、
-//!   名前に `:` や `,` を含む層はカーネル側が `\:`（保存済みの文字列）として持ち、`\134:` の形で現れうる。
+//!   `seq_escape` する（8 進 3 桁の `\ooo`）。値の `:` はエスケープされない。`,` は常にオプションの区切りで、
+//!   名前に `:` や `,` を含む層はカーネル側が `\:` として持ち、`\134:` の形で現れうる。
 //! - 上限: `OVL_MAX_STACK` は `fs/overlayfs/params.h:20` で 500。
 //!
 //! # 解析の規則（fail-closed）
 //!
 //! 1. super_options を `,` で分ける。名前が上の 5 つ以外のオプションは無視する。
 //! 2. 値の 8 進エスケープ（`\ooo`、値が 0o377 以下）を戻す。それ以外の `\` の使い方は `Err`。
-//! 3. 戻した値に対し、`lowerdir` は区切りでない `:` で分ける（`::` の data-only 層の区切りも受ける）。
-//!    戻した結果に残る `\:`・`\\`・`\,`・`\=` は 1 文字に戻す。それ以外の `\` は `Err`（バックスラッシュを含む層名は拒否する）。
+//! 3. 戻した値に対し、`lowerdir` は区切りでない `:` で分ける（`::` の data-only 層の区切りも受ける）。戻した結果に残る
+//!    `\:`・`\\`・`\,`・`\=` は 1 文字に戻す。それ以外の `\` は `Err`（バックスラッシュを含む層名は拒否する）。
 //! 4. UTF-8 でない・NUL を含む・空の要素・層が 1 つも無い・層の数や長さが上限超過は `Err`。
 //!
-//! # 未対応・残余（REPAIR-3）
-//!
-//! 入れ子の overlay（層そのものが overlay の上にある）の再帰的な解析はしない。呼び出し側が拒否で代える。
+//! 未対応・残余（REPAIR-3）: 入れ子の overlay（層そのものが overlay の上にある）の再帰的な解析はしない。
+//! 呼び出し側が拒否で代える。
 
 /// 1 マウントで受ける lower 層の最大数（カーネルの `OVL_MAX_STACK`。`fs/overlayfs/params.h:20`）。
 pub(super) const OVERLAY_MAX_LOWER_LAYERS: usize = 500;
@@ -197,7 +194,7 @@ mod tests {
         overlay_layer_paths(s).unwrap_or_else(|e| panic!("{s:?}: {e:?}"))
     }
 
-    /// SEC-1・#2166: 通常の書式（lowerdir の `:` 区切り・upperdir・workdir）と無関係なオプションの無視。
+    /// SEC-1: 通常の書式（lowerdir の `:` 区切り・upperdir・workdir）と無関係なオプションの無視。
     #[test]
     fn sec1_2166_parses_plain_layers_and_ignores_other_options() {
         assert_eq!(
@@ -208,7 +205,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・#2166: `lowerdir+`・`datadir+` は 1 オプション 1 層で `:` では分けない。
+    /// SEC-1: `lowerdir+`・`datadir+` は 1 オプション 1 層で `:` では分けない。
     #[test]
     fn sec1_2166_parses_lowerdir_plus_and_datadir_plus() {
         assert_eq!(
@@ -217,7 +214,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・#2166: 8 進エスケープ（空白・`,`・`:`）と、戻した `\` が後段で `\:` として働く形。
+    /// SEC-1: 8 進エスケープ（空白・`,`・`:`）と、戻した `\` が後段で `\:` として働く形。
     #[test]
     fn sec1_2166_decodes_octal_and_colon_escapes() {
         assert_eq!(paths("lowerdir=/a\\040b:/c\\054d"), ["/a b", "/c,d"]);
@@ -229,14 +226,14 @@ mod tests {
         );
     }
 
-    /// SEC-1・#2166: data-only 層（`::`）は層として照合する。
+    /// SEC-1: data-only 層（`::`）は層として照合する。
     #[test]
     fn sec1_2166_data_only_layers_are_included() {
         assert_eq!(paths("lowerdir=/a::/d"), ["/a", "/d"]);
         assert_eq!(paths("lowerdir=/a::/d::/e"), ["/a", "/d", "/e"]);
     }
 
-    /// SEC-1・#2166: 不正なエスケープ・空の要素・NUL・UTF-8 でない値・層が無い入力は `Err`（panic しない）。
+    /// SEC-1: 不正なエスケープ・空の要素・NUL・UTF-8 でない値・層が無い入力は `Err`（panic しない）。
     #[test]
     fn sec1_2166_malformed_input_is_rejected_without_panic() {
         let err = |s: &str| overlay_layer_paths(s).expect_err(s);
@@ -265,7 +262,7 @@ mod tests {
         assert_eq!(err("lowerdir"), OverlayParseError::NoLayers);
     }
 
-    /// SEC-1・#2166: 層の数と 1 層の長さの上限（境界値）。
+    /// SEC-1: 層の数と 1 層の長さの上限（境界値）。
     #[test]
     fn sec1_2166_limits_are_enforced_at_the_boundary() {
         let many = |n: usize| {
@@ -288,7 +285,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・#2166: 境界値の並びで panic しない（任意の入力に対する堅牢性）。
+    /// SEC-1: 境界値の並びで panic しない（任意の入力に対する堅牢性）。
     #[test]
     fn sec1_2166_odd_inputs_do_not_panic() {
         for s in [

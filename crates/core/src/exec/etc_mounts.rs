@@ -1,55 +1,53 @@
-//! 管理ルートに生成した `/etc/hosts`・`/etc/resolv.conf` を、pivot 前の rootfs へ fd 起点で bind mount する段
-//! （NET-12・NET-8・CORE-1・SEC-1・SEC-4・SEC-5・TASK-185 追補・#1872。設計は `docs/design/network-wiring.md` の D9）。
+//! 管理ルートに生成した `/etc/hosts`・`/etc/resolv.conf` を、pivot 前の rootfs へ fd 起点で bind mount
+//! する段（NET-12・NET-8・CORE-1・SEC-1・SEC-4・SEC-5・TASK-185 追補。設計は `docs/design/network-wiring.md` の D9）。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! 元のファイルは [`crate::etc_files::create_etc_files`]（supervisor の start。#1873）が
-//! `<state_root>/@container-etc/<id>/` に作る。本段は `run_pre_pivot` の `inject_files` の後・`mount_binds` の前で、
-//! その元を rootfs の `/etc/hosts`・`/etc/resolv.conf` に載せる。`crate::oci_runtime` の launcher だけが
-//! [`EtcFileMounts::verify`] を呼んで組み立て、子（PID 1）が [`mount_etc_files`] を呼ぶ。
+//! 元のファイルは [`crate::etc_files::create_etc_files`]（supervisor の start）が `<state_root>/@container-etc/<id>/` に作る。
+//! 本段は `run_pre_pivot` の `inject_files` の後・`mount_binds` の前で、その元を rootfs の `/etc/hosts`・`/etc/resolv.conf`
+//! に載せる。`crate::oci_runtime` の launcher だけが fork 前に [`EtcFileMounts::verify`] を呼んで組み立て、子（PID 1）が
+//! [`mount_etc_files`] を呼ぶ。
 //!
 //! ```text
 //! launcher（fork 前）: EtcFileMounts::verify(state_root, id, 選択, root_readonly)   // 元を辿って所有者・権限・nlink を検査
 //! 子（新しい mount namespace）: mount_etc_files(&isolation, &prepared, &mounts)    // 元を辿り直して (dev, ino) を照合し bind
 //! ```
 //!
-//! # 元の検証が 2 段である理由
-//!
-//! user namespace の中では `fstat` の uid が写像後の値になり、所有者が実効 uid であることを確かめられない。そこで
-//! 所有者・権限・nlink は fork 前に（ホストの uid のまま）検査して `(st_dev, st_ino)` を記録し、子は同じ正規化済みパスを
-//! `/` から 1 要素ずつ `O_NOFOLLOW` で辿り直して `(st_dev, st_ino)` と nlink 1 の一致だけを要求する。状態ルートは 0700・
-//! 実効 uid 所有のため、他者は検査後に差し替えられない。`open_tree` は同じ mount namespace の fd を要求するので、
-//! fork 前に開いた fd は使えない。
+//! 元の検証は 2 段: user namespace の中では `fstat` の uid が写像後の値になるため、所有者・権限・nlink は fork
+//! 前に（ホストの uid のまま）検査して `(st_dev, st_ino)` を記録する。子は同じ正規化済みパスを `/` から 1
+//! 要素ずつ `O_NOFOLLOW` で辿り直し、`(st_dev, st_ino)` と nlink 1 の一致だけを要求する。状態ルートは 0700・実効 uid
+//! 所有で他者は差し替えられない。`open_tree` は同じ mount namespace の fd を要求するので、fork 前に開いた fd
+//! は使えない。
 //!
 //! # 契約（1 件ごとの順序）
 //!
-//! 1. **先の固定**: rootfs の fd から `etc` を `O_PATH|O_NOFOLLOW|O_DIRECTORY` で開く。無い・symlink・非ディレクトリは
-//!    `InvalidArgument`。続けて `etc` の fd の下の `hosts` / `resolv.conf` を `O_PATH|O_NOFOLLOW` で開く。symlink や
-//!    通常ファイル以外は `InvalidArgument`（symlink は解決せず拒否を続ける。D9 の決定・#3210）。親ディレクトリは作らない
-//! 2. **先が無いとき**: 書き込み可能な rootfs なら空の通常ファイル（0644）を `O_EXCL|O_NOFOLLOW` で作る。実効の
-//!    `root.readonly=true`（`read_only`）や `EROFS` では rootfs へ書かず `FailedPrecondition` で拒否する
-//! 3. **shared の上には載せない**: 先の属するマウントが shared なら `FailedPrecondition`
-//! 4. **属性**: 元を `open_tree(OPEN_TREE_CLONE)` で切り離して複製し、`nosuid,nodev,noexec`（`read_only` なら `ro` も）を
-//!    切り離した状態で付ける（`attr_clr` は 0）。付け替え前にフラグを照合し、先が動いていないことを fd で確かめてから
-//!    `move_mount(2)`（fd 指定）で載せる
-//! 5. **事後検証**: 先を開き直し、マウントが新しいものである・自分のものである・`(st_dev, st_ino)` が元と一致する・
-//!    フラグが要求どおりであることを確かめる
-//! 6. **失敗時の後始末**: この呼び出しで載せたマウントを新しい順に `MNT_DETACH` で外し、自分が作った空ファイルを
-//!    `(st_dev, st_ino)` が一致するときだけ消す。後始末の失敗は元のエラーの message に `; cleanup failed: ...` として併記する
+//! 1. 先の固定: rootfs の fd から `etc` を `O_PATH|O_NOFOLLOW|O_DIRECTORY` で開く（無い・symlink・非ディレクトリは
+//!    `InvalidArgument`）。続けて `hosts` / `resolv.conf` を `O_PATH|O_NOFOLLOW` で開き、symlink や通常ファイル以外は解決せず
+//!    `InvalidArgument`（D9）。親ディレクトリは作らない。
+//! 2. 先が無いとき: 書き込み可能な rootfs なら空の通常ファイル（0644）を `O_EXCL|O_NOFOLLOW` で作る。実効の
+//!    `root.readonly=true`（`read_only`）や `EROFS` では rootfs へ書かず `FailedPrecondition`。
+//! 3. 先のマウントが shared なら `FailedPrecondition`。
+//! 4. 元を `open_tree(OPEN_TREE_CLONE)` で複製し、切り離した状態で `nosuid,nodev,noexec`（`read_only` なら `ro` も）
+//!    を付ける（`attr_clr` は 0）。付け替え前にフラグを照合し、先が動いていないことを fd で確かめて
+//!    `move_mount(2)`（fd 指定）で載せる。
+//! 5. 事後検証: 先を開き直し、新しいマウント・自分のマウント・`(st_dev, st_ino)`
+//!    が元と一致・フラグが要求どおりであることを確かめる。
+//! 6. 失敗時: 載せたマウントを新しい順に `MNT_DETACH` で外し、自分が作った空ファイルを `(st_dev, st_ino)`
+//!    一致のときだけ消す。後始末の失敗は元のエラーの message に `; cleanup failed: ...` として併記する。
 //!
-//! `read_only` の既定は rw（Docker と同等。書き換えても自分の生成ファイルにしか及ばない）。実効の `root.readonly=true` では
-//! ro で載せる（containerd の `containerMounts` が `readonly_rootfs` を hosts / resolv.conf の `Readonly` に写す挙動に
-//! 揃えた、閉じた側の選択。一次情報の確認は #2859）。
+//! `read_only` の既定は rw（Docker と同等。書き換えても自分の生成ファイルにしか及ばない）。実効の
+//! `root.readonly=true` では ro で載せる（containerd の `containerMounts` が `readonly_rootfs` を hosts / resolv.conf の `Readonly`
+//! に写す挙動に揃えた、閉じた側の選択。一次情報の確認は #2859）。
 //!
 //! # 未実装・残余（REPAIR-3）
 //!
-//! - 本番の起動経路は `RootfulHostRoot` を launcher が `PermissionDenied` で意図して恒久拒否している（#2241・SEC-5）ため、動くのは rootless の
-//!   2 モデルだけ。rootful 固有の分岐は持たない
-//! - 範囲写像でコンテナの uid 0 が実効 uid に写らない構成では、元の辿り直しが `EACCES` になり `FailedPrecondition` で拒否する
-//! - 先が symlink の場合は解決せず拒否する（D9 の決定・#3210。再検討の条件は D9 の「残余・見直し条件」）。違反記録は付けて
-//!   親へ渡し、状態 pipe の段 `etc_files` → 親の `resolve_pre_pivot_status` → `record_launch_mount_rejection_at`
-//!   （段 `mount_etc_files`）→ 本番 launcher の `audit_sink` の順で監査の記録先へ届く（配線済み。#1815・#1816・#1819・SEC-4）
-//! - `/etc/hostname` は対象外（D9）
+//! - 本番の起動経路は `RootfulHostRoot` を launcher が `PermissionDenied` で意図して恒久拒否する（SEC-5）ため、動くのは
+//!   rootless の 2 モデルだけ。rootful 固有の分岐は持たない。
+//! - 範囲写像でコンテナの uid 0 が実効 uid に写らない構成では、元の辿り直しが `EACCES` になり
+//!   `FailedPrecondition` で拒否する。
+//! - 先が symlink の場合は解決せず拒否する（D9。再検討の条件は D9 の「残余・見直し条件」）。
+//!   違反記録は付けて親へ渡し、状態 pipe の段 `etc_files` → 親の `resolve_pre_pivot_status` →
+//!   `record_launch_mount_rejection_at`（段 `mount_etc_files`）→ 本番 launcher の `audit_sink`
+//!   の順で監査の記録先へ届く（SEC-4）。
+//! - `/etc/hostname` は対象外（D9）。
 
 use std::ffi::CString;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};

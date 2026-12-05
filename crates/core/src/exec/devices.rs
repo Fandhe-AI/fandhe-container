@@ -1,35 +1,24 @@
-//! コンテナ起動時の `/dev` 用 tmpfs のマウントと、基本デバイスノード 6 種・default symlink 4 本・`/dev/pts` の devpts・`/dev/ptmx` の作成
-//! （CORE-1・CORE-6・SEC-1・SEC-5・TASK-27.6・TASK-29 追補・#834・#1297・#1653・#1656・#1660・MS-2）。
+//! コンテナ起動時の `/dev` 用 tmpfs のマウントと、基本デバイスノード 6 種・default symlink 4 本・`/dev/pts` の
+//! devpts・`/dev/ptmx` の作成（CORE-1・CORE-6・SEC-1・SEC-5・TASK-27.6・TASK-29 追補・MS-2）。
 //!
-//! # 役割と呼び出し文脈
+//! `docker export` 由来の rootfs には `/dev/null` 等が無く、無いとプログラムが異常終了する（PoC-15 で `iperf3 -s` が
+//! SIGSEGV）。OCI の default devices（`null`・`zero`・`full`・`random`・`urandom`・`tty`）を、CDI の deviceNodes（TASK-127）
+//! とは独立した常設の責務として作る。作成先は rootfs の `dev` ではなく、`dev` に載せる専用の tmpfs（runc 方式。
+//! `docs/design/dev-default-mounts.md` 3.1）で、ノードがホスト側に残らず、イメージ同梱の `dev` 配下は覆い隠される。
+//! 覆い隠す効果は `dev` 配下に限り、rootfs の他の部分のデバイスノードは `prepare_rootfs` が rootful・rootless
+//! を問わず自己 bind に付ける `nodev` で開けない。この `nodev` は rootfs の mount top 1 枚だけに掛かり、
+//! 後から載せる `/dev` の tmpfs・devpts・rootless の bind には及ばない（汎用のデバイス cgroup は #1677。SEC-1）。tmpfs
+//! は `sys::mount_dev_tmpfs_on`（0755・64 MiB・`nosuid|strictatime`。`nodev`・`noexec` なし）で載せる。default symlink 4 本（`dev/fd`
+//! → `/proc/self/fd`、`dev/stdin`・`dev/stdout`・`dev/stderr` → `/proc/self/fd/{0,1,2}`）も同じルート fd 起点で作る（無いと
+//! `exec` 前検査の `verify_script_fd_path` が新 root の `/dev/fd/N` を解決できず、シェバン付きスクリプトを拒否する）。
+//! 参照先は pivot 後のコンテナ内で解決され、作成時にホスト側では辿らない。`/dev/pts` は毎回新しい独立
+//! instance の devpts で、ホストの pty は見えない。`/dev/ptmx` は `pts/ptmx` への相対 symlink（runc の `setupPtmx` と同じ。
+//! ただし既存エントリは unlink しない）。
 //!
-//! `docker export` 由来の rootfs には `/dev/null` 等が入っておらず、これらが無いとプログラムが
-//! 異常終了する（PoC-15 で `iperf3 -s` が SIGSEGV する事象を確認）。OCI Runtime Spec の
-//! default devices に相当する 6 種（`null`・`zero`・`full`・`random`・`urandom`・`tty`）を、
-//! CDI の deviceNodes（GPU 系・TASK-127）とは独立した常設の責務として作る。
-//!
-//! 作成先はホスト上の rootfs ディレクトリの `dev` ではなく、本モジュールが `dev` に載せる専用の tmpfs
-//! （runc 方式。設計ドラフト `docs/design/dev-default-mounts.md` 3.1・オーナー判断 2026-10-10）である。
-//! これによりノードがホスト側の rootfs に残らず、イメージ同梱の `dev` 配下（偽ノード等）は tmpfs に
-//! 覆い隠されてコンテナから見えない。覆い隠す効果は `dev` 配下に限る（#1667 の事後監査 P2）: rootfs の残りの
-//! 部分にイメージが同梱したデバイスノードは、`prepare_rootfs` が rootful・rootless を問わず自己 bind に付ける `nodev`
-//! （#1676。オーナー判断 2026-10-10）で開けない。`nodev` は rootfs の mount top 1 枚だけに掛かり、本モジュールが
-//! 後から載せる `/dev` の tmpfs・devpts・rootless の bind（#1660）には及ばない。汎用のデバイス cgroup は #1677 で扱う（SEC-1）。
-//! tmpfs の作成は `sys::mount_dev_tmpfs_on`（#1652。mode 0755・64 MiB・`nosuid|strictatime`・`nodev`/`noexec`
-//! なし）を使う。
-//!
-//! あわせて OCI Runtime Spec の default symlink 4 本（`dev/fd` → `/proc/self/fd`、`dev/stdin`・
-//! `dev/stdout`・`dev/stderr` → `/proc/self/fd/{0,1,2}`。#1297）も同じマウントのルート fd 起点で作る。これが
-//! 無いと `exec` 前検査（`process.rs` の `verify_script_fd_path`）が新 root の `/dev/fd/N` を解決できず、
-//! シェバン付きスクリプトを拒否する。参照先は pivot 後のコンテナ内で解決され、作成時にホスト側では辿らない。
-//!
-//! 続けて、OCI Runtime Spec の Default Filesystems の `/dev/pts`（devpts）を暗黙の固定集合として常に載せ
-//! （#1656。設計ドラフト `dev-default-mounts.md` 3.3・オーナー判断 2026-10-10 の判断 2）、`/dev/ptmx` を
-//! `pts/ptmx` への相対 symlink にする（runc の `setupPtmx` と同じ。ただし既存エントリの unlink はしない）。
-//! devpts は毎回新しい独立 instance で、ホストの pty は見えない。
-//!
-//! `crate::exec` の最小実行フロー第 3 段。呼び出し元は TASK-29 の `oci_runtime` と fork 段（#831）を
-//! 想定し、次の順で通す。
+//! 呼び出しは同じスレッドで「`prepare_rootfs` -> `create_default_devices` -> `mount_tmpfs`（`/dev` 配下の宛先へは `DeviceReport`
+//! を順序の証跡として渡す）/ `inject_files` -> `pivot_root`」の順。`prepare_rootfs` の `check_no_submounts`
+//! は準備時点の検査で、本モジュールが載せた tmpfs は `pivot_root` を越えて新 root の `/dev` になるため、
+//! ノード作成は「準備の後・切替の前」に置く。
 //!
 //! ```text
 //! prepare_rootfs(&isolation, rootfs) -> PreparedRootfs
@@ -41,104 +30,77 @@
 //!   -> pivot_root(&isolation, prepared)
 //! ```
 //!
-//! `prepare_rootfs` の `check_no_submounts` は準備時点の検査であり、本モジュールが載せた tmpfs は
-//! `pivot_root` を越えて新 root の `/dev` になる。ノード作成は「準備の後・切替の前」に置く。
-//!
 //! # 契約
 //!
-//! - **fd 起点**: [`PreparedRootfs`] の新しい mount top の fd から `dev` を `O_PATH|O_NOFOLLOW|O_DIRECTORY`
-//!   で開き（無ければ作る）、その fd へ tmpfs を載せる。以後の作成（`mknodat`・`symlink`）の起点は
-//!   **載せたマウントのルート fd** で、パス文字列を連結せず、マウント後に名前で `dev` を開き直した fd を
-//!   作成の起点にしない（開き直しは事後検証専用）。`dev` が symlink・非ディレクトリなら
-//!   `path_symlink_or_not_directory` の違反記録付きで、何もマウントせず拒否する（rootfs の外へ作らない）
-//! - **ホストへ伝播させない・移動検査**: マウント直前に `dev` が shared propagation でないこと、fd 固定後に
-//!   改名・移動・削除されていないことを確かめ、違反は `target_on_shared_mount`・`target_moved` の記録付きで
-//!   拒否する（`mount_tmpfs` と同じ）
-//! - **事後条件**: マウント後に `dev` を開き直し（作成はしない）、tmpfs であること、マウント前の fd とは別の
-//!   マウントであること、自分のマウントそのものであることを確かめる（fail-closed。`mount_tmpfs` と同じ判定）
-//! - **対応カーネル**: Linux 5.2 以降の新マウント API。未対応（`ENOSYS`）は `mount(2)` へ縮退せず
-//!   `Unimplemented`（段 `CreateDevices`）で拒否する
-//! - **tmpfs 上の `EEXIST` は検証を残す**: 新しい tmpfs は空で、マウント namespace は呼び出しスレッド専用の
-//!   ため通常は起きず、結果はすべて `Created` になる。それでも `EEXIST` が起きた場合（`/proc/<pid>/root`
-//!   経由で第三者が書き込んだ等）は、既存エントリが文字デバイス・`rdev`・モード（0666）まで完全一致のとき
-//!   だけ [`DeviceNodeStatus::AlreadyPresent`] とし、それ以外は `FailedPrecondition`（段 `CreateDevices`）で
-//!   拒否する（拒否へ一律に倒さず、従来の検証を弱めない）
-//! - **モード補正**: `mknodat` のモードは umask で削られるため、作成に成功したノードだけを
-//!   `O_PATH|O_NOFOLLOW` で開き直し、文字デバイス・`rdev` の一致を検証した fd に対して magic link
-//!   経由で 0666 に補正する（作成直後の差し替えで別 inode の権限を変えない）
-//! - **default symlink は完全一致のみ受け入れる**: ノード 6 種の作成後に symlink 4 本をマウントのルート fd
-//!   の magic link 起点で `symlink(2)` する（最終要素は辿らない）。`EEXIST` は `readlink(2)` の結果が
-//!   期待する参照先と 1 バイトも違わず一致するときだけ [`DeviceLinkStatus::AlreadyPresent`] とし、別の
-//!   参照先・通常ファイル・ディレクトリは上書きせず `FailedPrecondition`（段 `CreateDevices`）で拒否する
-//! - **供給方式は申告で決める（#1660）**: [`DevptsGidSource`] が `Rootful` なら `mknodat(2)`、`Rootless` なら
-//!   ホストのノードの bind で基本デバイスを供給する。`mknod` の `EPERM` を見て経路を切り替えない。rootful の
-//!   `EPERM` は `PermissionDenied`（段 `CreateDevices`）のまま拒否し、rootless の bind へ縮退しない
-//! - **rootless は bind で供給する（#1660。オーナー判断 2026-10-10 の判断 4・方式 (a)。CORE-6・SEC-5）**:
-//!   非特権 user namespace では `mknod(2)` が `EPERM` になる。そこで 6 種それぞれについて、(1) `pivot_root` の前に
-//!   開いたホストの `/dev` の fd 起点で `<名前>` を `O_PATH|O_NOFOLLOW` で開き、(2) その fd の `fstat` で文字
-//!   デバイスと `rdev`（固定表の major/minor）を確かめ（不一致は `host_device_node_unexpected` の違反記録付きで
-//!   bind せず拒否する。種別 `mount_target`・層 Mount にホスト側の `/dev/<名前>` を記録）、(3) tmpfs のルート fd
-//!   起点でモード 0 の空ファイルを `O_CREAT|O_EXCL|O_NOFOLLOW` で作って（`EEXIST` は受け入れず拒否し、既存の
-//!   エントリは消さない）`O_PATH` で固定し、作成時の fd との同一 inode を照合し、(4) 検証した fd を
-//!   `open_tree(2)` で複製して `move_mount(2)` で空ファイルの上へ載せ、(5) 載せた後に名前を `O_PATH|O_NOFOLLOW` で
-//!   開き直して文字デバイス・`rdev`・自分のマウントであることを再確認する（不一致は違反なしの
-//!   `FailedPrecondition`。rootful の作成直後の検証と同じ扱い）。結果は [`DeviceNodeStatus::BoundFromHost`]。
-//!   bind 元は固定表の名前だけで、任意のパス・major/minor を受け付ける経路は作らない（CDI の deviceNodes は
-//!   TASK-127）。`AT_RECURSIVE` は付けずホスト側の子マウントを持ち込まない。`nosuid`・`noexec`・`nodev` は付与しない
-//!   （ルートが文字デバイス 1 個で守る対象が無く、`nodev` はノードを使えなくする。`sys::open_tree_clone` の doc）。
-//!   ホストの `/dev` は `unshare(CLONE_NEWNS)` の後・`pivot_root` の前に開く（`open_tree` の `check_mnt` が、
-//!   fd のマウントが呼び出しスレッドの mount namespace に属することを要求するため）。`open_tree`・`move_mount` は
-//!   seccomp の適用前に呼ぶ（既定の拒否集合に含まれるため）。user namespace が載せた tmpfs 上の `mknod` は仮に
-//!   できても `nodev` 相当で開けないと考えられる一方、bind はホストの devtmpfs の superblock を保つため開ける
-//!   はずだが、カーネルのソース（`may_open_dev`・`alloc_super`）での確認は本実装では行っておらず、実機での
-//!   `/dev/null` への書き込みと `/dev/zero` の読み出しの結合試験（`default_devices`）が裏付ける（未確認）
-//! - **新マウント API が無いカーネルは fail-closed（#1660）**: `open_tree`・`move_mount` の `ENOSYS` は `mount(2)` の
-//!   `MS_BIND` へ縮退せず `Unimplemented`（段 `CreateDevices`。Linux 5.2 以降が必要）で拒否する
-//! - **失敗時の後始末**: どこかで失敗したら、この呼び出しが載せたマウントを fd 経由で `umount2(MNT_DETACH)` で
-//!   外し（名前から開き直した先は外さない）、この呼び出しが作った `ptmx`（参照先が一致するときだけ）・`pts`
-//!   （同じ inode のときだけ）・`dev` を消す（`unlinkat(AT_REMOVEDIR)` は空ディレクトリしか消えないため既存の
-//!   内容は壊さない）。順序は devpts → `ptmx` → `pts` → rootless の bind（作成の逆順に外し、外した後に名前が
-//!   作った空ファイルと同じ inode のときだけ空ファイルを消す。#1660）→ `/dev` の tmpfs → `dev`。tmpfs ごと外すので
-//!   ノードは残らない。後始末は最善努力で、失敗しても元のエラーを返す。呼び出し後もプロセスは
-//!   破棄する（`crate::exec` のモジュール doc の契約）
-//! - **`/dev/pts` は `/dev` のマウントのルート fd 起点**: `pts` を 0755 で作り、`O_PATH|O_NOFOLLOW|O_DIRECTORY` で
-//!   固定した fd にだけ devpts を載せる（`sys::mount_devpts_on`。`mode=620`・`ptmxmode=666`・`max=61`・`nosuid|noexec` は
-//!   固定）。`nodev` は付けない（pty のスレーブと `ptmx` は文字デバイスで、`nodev` では開けない。devpts の中に
-//!   置けるのはカーネルが作る pty ノードだけで、利用者が任意のデバイスを作る経路は無い）。`pts` が symlink・
-//!   非ディレクトリなら違反記録付きで何もマウントせず拒否する。マウント後は tmpfs と同じ 3 点（devpts であること・
-//!   別マウントであること・自分のマウントそのものであること）で事後検証する
-//! - **`gid=` の決定**: [`DevptsGidSource`] で呼び出し元が申告する（基本デバイスの供給方式と同じ入力）。rootful は常に 5、rootless は検証済みの gid の
-//!   写像でコンテナ内 gid 5 が写像されているときだけ 5、いなければ `gid=` を渡さない（判断 3）。省いたときは
-//!   固定語彙の構造化ログを待たない出力経路（`exec::diagnostic` の表。AF_UNIX の socket 以外では捨てる）で 1 行出し、[`DevptsOutcome::gid`] も `None` になる。申告がずれても
-//!   緩む方向には働かない（rootless で `Rootful` を渡せばカーネルが `EINVAL` で拒否し、rootful で `Rootless` を
-//!   渡せば `gid=` が付かないだけ）
-//! - **`ptmx` は完全一致のみ受け入れる**: devpts のマウント後に `ptmx` → `pts/ptmx` を default symlink と同じ
-//!   fd 起点の magic link 方式で作る。`EEXIST` は参照先が完全一致のときだけ受け入れ、別の参照先・通常ファイル・
-//!   デバイスノードは上書きも unlink もせず `FailedPrecondition` で拒否する
-//! - **1 プロセス 1 回**: 同じ [`PreparedRootfs`] に 2 回呼ぶと tmpfs が重なる（2 回目は新しい tmpfs 上で
-//!   再び `Created` になり、rootfs の外へは書かない）。重ね掛けの検出（拒否）は行わない
-//! - **同一スレッド**: `MountIsolation::establish` と同じスレッドで呼ぶ
+//! - fd 起点: mount top の fd から `dev` を `O_PATH|O_NOFOLLOW|O_DIRECTORY` で開き（無ければ作る）、tmpfs を載せる。
+//!   以後の作成（`mknodat`・`symlink`）は載せたマウントのルート fd 起点で、パス文字列を連結せず、開き直した
+//!   fd は事後検証専用。`dev` が symlink・非ディレクトリなら `path_symlink_or_not_directory` の違反記録付きで、
+//!   何もマウントせず拒否する（rootfs の外へ作らない）。
+//! - 伝播と移動: マウント直前に `dev` が shared propagation でないこと・fd
+//!   固定後に改名・移動・削除されていないことを確かめ、違反は `target_on_shared_mount`・`target_moved`
+//!   の記録付きで拒否する（`mount_tmpfs` と同じ）。
+//! - 事後条件: `dev` を開き直し（作成はしない）、tmpfs であること・マウント前の fd
+//!   とは別のマウントであること・自分のマウントそのものであることを確かめる（fail-closed。`mount_tmpfs`
+//!   と同じ判定）。
+//! - カーネル: Linux 5.2 以降の新マウント API。未対応（`ENOSYS`）は `mount(2)` へ縮退せず
+//!   `Unimplemented`（段 `CreateDevices`）で拒否する。
+//! - `EEXIST`: 新しい tmpfs は空で、mount namespace は呼び出しスレッド専用のため通常は起きず、結果はすべて
+//!   `Created` になる。それでも起きた場合（`/proc/<pid>/root` 経由で第三者が書き込んだ等）は、
+//!   既存が文字デバイス・`rdev`・モード 0666 まで完全一致のときだけ [`DeviceNodeStatus::AlreadyPresent`]、それ以外は
+//!   `FailedPrecondition`（段 `CreateDevices`）で拒否する（一律に拒否へ倒さず、従来の検証を弱めない）。
+//! - モード補正: `mknodat` のモードは umask で削られるため、作成に成功したノードだけを `O_PATH|O_NOFOLLOW`
+//!   で開き直し、文字デバイス・`rdev` の一致を検証した fd に対して magic link 経由で 0666
+//!   に補正する（作成直後の差し替えで別 inode の権限を変えない）。
+//! - symlink・`ptmx`: ノード 6 種の後、マウントのルート fd の magic link 起点で `symlink(2)`
+//!   する（最終要素は辿らない）。`ptmx` は devpts のマウント後に同じ方式で作る。`EEXIST` は `readlink(2)`
+//!   の結果が期待する参照先と 1 バイトも違わず一致するときだけ [`DeviceLinkStatus::AlreadyPresent`]、
+//!   別の参照先・通常ファイル・ディレクトリ・デバイスノードは上書きも unlink もせず `FailedPrecondition`（段
+//!   `CreateDevices`）で拒否する。
+//! - 供給方式は [`DevptsGidSource`] の申告で決める。`Rootful` は `mknodat(2)`、`Rootless` はホストのノードの
+//!   bind（CORE-6・SEC-5。固定表の 6 名だけ。詳細は `bind_host_devices`）。`mknod` の `EPERM`
+//!   を見て経路を切り替えない。rootful の `EPERM` は `PermissionDenied`（段 `CreateDevices`）のまま拒否し、rootless の bind
+//!   へ縮退しない。
+//! - `/dev/pts`: `pts` を 0755 で作り、`O_PATH|O_NOFOLLOW|O_DIRECTORY` で固定した fd にだけ devpts
+//!   を載せる（`sys::mount_devpts_on`。`mode=620`・`ptmxmode=666`・`max=61`・`nosuid|noexec` は固定）。`nodev` は付けない（pty
+//!   のスレーブと `ptmx` は文字デバイスで、`nodev` では開けない。devpts の中に置けるのはカーネルが作る pty
+//!   ノードだけで、利用者が任意のデバイスを作る経路は無い）。`pts` が
+//!   symlink・非ディレクトリなら違反記録付きで何もマウントせず拒否する。マウント後は tmpfs と同じ 3
+//!   点（devpts であること・別マウントであること・自分のマウントそのものであること）で事後検証する。
+//! - `gid=`: rootful は常に 5、rootless は検証済みの gid の写像でコンテナ内 gid 5 が写像されているときだけ 5、
+//!   いなければ渡さない。省いたときは固定語彙の 1 行を待たない出力経路（`exec::diagnostic` の表。AF_UNIX の
+//!   socket 以外では捨てる）で出し、[`DevptsOutcome::gid`] も `None` になる。
+//!   申告がずれても緩む方向には働かない（rootless で `Rootful` を渡せばカーネルが `EINVAL` で拒否し、rootful で
+//!   `Rootless` を渡せば `gid=` が付かないだけ）。
+//! - 失敗時: この呼び出しが載せたマウントを fd 経由で `umount2(MNT_DETACH)`
+//!   で外し（名前から開き直した先は外さない）、この呼び出しが作った `ptmx`（参照先が一致するときだけ）
+//!   ・`pts`（同じ inode のときだけ）・`dev` を消す（`unlinkat(AT_REMOVEDIR)`
+//!   は空ディレクトリしか消えないため既存の内容は壊さない）。順序は devpts → `ptmx` → `pts` → rootless の
+//!   bind（作成の逆順に外し、外した後に名前が作った空ファイルと同じ inode のときだけ空ファイルを消す）→
+//!   `/dev` の tmpfs → `dev`。tmpfs ごと外すのでノードは残らない。後始末は最善努力で、
+//!   失敗しても元のエラーを返す。呼び出し後もプロセスは破棄する（`crate::exec` のモジュール doc の契約）。
+//! - 1 プロセス 1 回: 同じ [`PreparedRootfs`] に 2 回呼ぶと tmpfs が重なる（2 回目は新しい tmpfs 上で再び `Created`
+//!   になり、rootfs の外へは書かない）。重ね掛けの検出（拒否）は行わない。
+//!   同じスレッドで呼ぶ（`MountIsolation::establish` と同じ）。
 //!
 //! # 未対応（REPAIR-3: 実装済みを装わない）
 //!
-//! - rootless の bind を実機で通した記録。本モジュールの rootless 経路は dry-run の単体テストで呼び出し列・
-//!   拒否・後始末を照合しており、実マウントでの確認（非特権 user namespace・Linux 5.2 以降）は結合試験
-//!   `tests/default_devices.rs`（人間担当・`-- --ignored`）が担う
-//! - `/dev/console` は本モジュールでは作らない。`process.terminal: true` の init の pty は #4070、その slave の
-//!   `/dev/console` への bind は #4071 で launch に実装済み（opt-in した launcher のみ。pivot 後・ステージ列の前に
-//!   `exec::pty::bind_console` が行い、terminal 無効では `/dev/console` は無い。設計ドラフト 3.5）
+//! - rootless の bind を実機で通した記録。rootless 経路は dry-run
+//!   の単体テストで呼び出し列・拒否・後始末を照合しており、実マウントでの確認（非特権 user namespace・Linux
+//!   5.2 以降）は結合試験 `tests/default_devices.rs`（人間担当・`-- --ignored`）が担う。
+//! - `/dev/console` は本モジュールでは作らない。`process.terminal: true` の init の pty の slave は、opt-in した launcher
+//!   だけが pivot 後・ステージ列の前に `exec::pty::bind_console` で `/dev/console` へ bind する（terminal 無効では
+//!   `/dev/console` は無い。設計ドラフト 3.5）。
 //!
 //! # 単体テストの安全策
 //!
-//! `mknodat(2)`・tmpfs のマウント・解除・マウント観測は `cfg(test)` では dry-run に差し替わる
-//! （`mknod_syscall`・`mount_dev_tmpfs_syscall`・`mount_devpts_syscall`・`umount_dev_syscall`・
-//! `observe_dev_mount`・`observe_pts_mount`）。rootless の bind も同様に、`open_tree`・`move_mount`・bind 後の
-//! 再確認（`open_tree_syscall`・`move_mount_syscall`・`observe_bound_node`）が dry-run になり、ホストの `/dev` は
-//! 一時ディレクトリへ差し替えられる（`open_host_dev_syscall`）。ホストのノードの検証（`sys::verify_device_node_fd`）と
-//! 空ファイルの作成・削除は実ファイルシステムで行う。root で
-//! `cargo test` を実行してもホストへ実ノードやマウントを作らない。symlink は特権不要で一時ディレクトリ内
-//! にしか作られないため dry-run にせず実ファイルシステムで照合する。実機での挙動は結合試験
-//! `tests/default_devices.rs`（`-- --ignored`）で確認する。
+//! `mknodat(2)`・tmpfs のマウント・解除・マウント観測は `cfg(test)` では dry-run に差し替わる（`mknod_syscall`・
+//! `mount_dev_tmpfs_syscall`・`mount_devpts_syscall`・`umount_dev_syscall`・`observe_dev_mount`・`observe_pts_mount`）。rootless の bind も
+//! `open_tree`・`move_mount`・bind 後の再確認（`open_tree_syscall`・`move_mount_syscall`・`observe_bound_node`）が dry-run になり、
+//! ホストの `/dev` は一時ディレクトリへ差し替えられる（`open_host_dev_syscall`）。
+//! ホストのノードの検証（`sys::verify_device_node_fd`）と空ファイルの作成・削除は実ファイルシステムで行う。root
+//! で `cargo test` を実行してもホストへ実ノードやマウントを作らない。symlink
+//! は特権不要で一時ディレクトリ内にしか作られないため dry-run にせず実ファイルシステムで照合する。
+//! 実機での挙動は結合試験 `tests/default_devices.rs`（`-- --ignored`）で確認する。
 
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
@@ -255,16 +217,16 @@ const PTMX_LINK: DefaultLink = DefaultLink {
 /// devpts の `gid=` に渡す tty グループ（runc の既定と同じ。設計ドラフト `dev-default-mounts.md` 3.3）。
 const DEVPTS_GID: u32 = sys::DevptsGid::TTY_GID;
 
-/// devpts の `gid=` と基本デバイスノードの供給方式を決めるための権限モデルの入力（オーナー判断 2026-10-10 の
-/// 判断 3・4。CORE-6・SEC-5）。
+/// devpts の `gid=` と基本デバイスノードの供給方式を決めるための権限モデルの入力（CORE-6・SEC-5）。
 ///
 /// `Rootful` は基本デバイスを `mknodat(2)` で作り、`Rootless` はホストのノードを bind で供給する
-/// （`DeviceSupply`。#1660）。`mknod` の `EPERM` を見て経路を切り替える方式にはせず、この申告で明示的に決める。
+/// （`DeviceSupply`）。`mknod` の `EPERM` を見て経路を切り替える方式にはせず、この申告で明示的に決める。
 ///
-/// 呼び出し元（本番 launcher〔`oci_runtime::launcher`〕。rootless は検証済みの写像から `Rootless(gid_map)` を渡す。`Rootful` は本番では使わず（#2241 の決定）、launcher は `RootfulHostRoot` を `PermissionDenied` で拒否する）が、すでに検証済みの写像を渡す。子（PID 1）側で
-/// `/proc/self/gid_map` を独自に解析し直さない。申告が実態とずれた場合も緩む方向には働かない:
-/// rootless で `Rootful` を渡すと `gid=5` が写像されずカーネルが `EINVAL` で拒否し（fail-closed）、
-/// rootful で `Rootless` を渡すと `gid=` が付かないだけで権限は広がらない。
+/// 呼び出し元（本番 launcher〔`oci_runtime::launcher`〕。rootless は検証済みの写像から `Rootless(gid_map)` を渡す。`Rootful`
+/// は本番では使わず、launcher は `RootfulHostRoot` を `PermissionDenied` で拒否する）が、
+/// すでに検証済みの写像を渡す。子（PID 1）側で `/proc/self/gid_map` を独自に解析し直さない。
+/// 申告が実態とずれた場合も緩む方向には働かない: rootless で `Rootful` を渡すと `gid=5` が写像されずカーネルが
+/// `EINVAL` で拒否し（fail-closed）、rootful で `Rootless` を渡すと `gid=` が付かないだけで権限は広がらない。
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum DevptsGidSource<'a> {
@@ -275,10 +237,9 @@ pub enum DevptsGidSource<'a> {
     Rootless(&'a IdMapSet),
 }
 
-/// devpts の `gid=` の決定（純粋関数）。rootful は `Tty`（5）、rootless は gid 5 が写像されていれば
-/// `Tty`、されていなければ `Omitted`（`gid=` のキー自体を渡さない）。結果は [`sys::DevptsGid`] の 2 通りに
-/// 限られ、任意の gid を作る経路は無い（#1663 事後監査 P3）。start の `mounts[]` の許可表の `gid=` も、launcher が
-/// 本関数で同じ値を求めて照合する（#4717）。
+/// devpts の `gid=` の決定（純粋関数）。rootful は `Tty`（5）、rootless は gid 5 が写像されていれば `Tty`、
+/// されていなければ `Omitted`（`gid=` のキー自体を渡さない）。結果は [`sys::DevptsGid`] の 2 通りに限られ、任意の
+/// gid を作る経路は無い。start の `mounts[]` の許可表の `gid=` も、launcher が本関数で同じ値を求めて照合する。
 pub(crate) fn devpts_gid(source: DevptsGidSource<'_>) -> sys::DevptsGid {
     let mapped = match source {
         DevptsGidSource::Rootful => true,
@@ -395,7 +356,7 @@ pub struct DeviceReport {
     /// `/dev/pts` の devpts と `/dev/ptmx` の結果（#1656）。
     pub devpts: DevptsOutcome,
     /// 載せた `/dev` の tmpfs のルートの識別情報。`mount_tmpfs` が `/dev` 配下の宛先（`/dev/shm` 等）を載せる前に、
-    /// rootfs の `dev` が今もこのマウントであることを確かめる証跡に使う（#1669 事後監査 P2。SUP-12・CORE-1）。
+    /// rootfs の `dev` が今もこのマウントであることを確かめる証跡に使う（SUP-12・CORE-1）。
     /// crate の外からは読めず、`DeviceReport` 自体も `non_exhaustive` のため crate の外では作れない。
     pub(super) dev_mount: DevMountIdentity,
 }
@@ -493,7 +454,7 @@ struct BoundNode {
 enum DeviceSupply {
     /// `mknodat(2)` で作る（rootful）。
     Mknod,
-    /// ホストの `/dev/<名前>` を fd 起点で bind する（rootless。オーナー判断 2026-10-10 の判断 4）。
+    /// ホストの `/dev/<名前>` を fd 起点で bind する（rootless）。
     BindFromHost,
 }
 
@@ -690,12 +651,28 @@ fn host_node_path(d: &DefaultDevice) -> PathBuf {
 }
 
 /// rootless 経路: ホストの基本デバイス 6 種を、`/dev` の tmpfs 上の空ファイルへ fd 起点で bind する
-/// （方式 (a)。`docs/design/dev-default-mounts.md` 3.6・オーナー判断 2026-10-10 の判断 4。CORE-6・SEC-5・#1660）。
+/// （`docs/design/dev-default-mounts.md` 3.6。CORE-6・SEC-5）。
 ///
-/// ホストの `/dev` は `MountIsolation::establish` の `unshare(CLONE_NEWNS)` の後・`pivot_root` の前に開く
-/// （`open_tree` の `check_mnt` が、fd のマウントが呼び出しスレッドの mount namespace に属することを要求するため。
-/// `sys::open_tree_clone` の doc）。bind 元は固定表の名前だけで、任意のパス・major/minor を受け付ける経路は
-/// 作らない（CDI の deviceNodes は TASK-127 の別経路）。`open_tree`・`move_mount` は seccomp の適用前に呼ぶ。
+/// ホストの `/dev` は `MountIsolation::establish` の `unshare(CLONE_NEWNS)` の後・`pivot_root` の前に開く（`open_tree` の `check_mnt`
+/// が、fd のマウントが呼び出しスレッドの mount namespace に属することを要求するため。`sys::open_tree_clone` の doc）。
+/// bind 元は固定表の名前だけで、任意のパス・major/minor を受け付ける経路は作らない（CDI の deviceNodes は
+/// TASK-127 の別経路）。`open_tree`・`move_mount` は seccomp の適用前に呼ぶ（既定の拒否集合に含まれるため）。
+///
+/// 6 種それぞれについて、(1) ホストの `/dev` の fd 起点で `<名前>` を `O_PATH|O_NOFOLLOW` で開き、(2) その fd の `fstat`
+/// で文字デバイスと `rdev`（固定表の major/minor）を確かめ（不一致は `host_device_node_unexpected` の違反記録付きで
+/// bind せず拒否する。種別 `mount_target`・層 Mount にホスト側の `/dev/<名前>` を記録）、(3) tmpfs のルート fd
+/// 起点でモード 0 の空ファイルを `O_CREAT|O_EXCL|O_NOFOLLOW` で作って（`EEXIST` は受け入れず拒否し、
+/// 既存のエントリは消さない）`O_PATH` で固定し、作成時の fd との同一 inode を照合し、(4) 検証した fd を
+/// `open_tree(2)` で複製して `move_mount(2)` で空ファイルの上へ載せ、(5) 載せた後に名前を `O_PATH|O_NOFOLLOW`
+/// で開き直して文字デバイス・`rdev`・自分のマウントであることを再確認する（不一致は違反なしの
+/// `FailedPrecondition`。rootful の作成直後の検証と同じ扱い）。結果は [`DeviceNodeStatus::BoundFromHost`]。`AT_RECURSIVE`
+/// は付けずホスト側の子マウントを持ち込まない。`nosuid`・`noexec`・`nodev`
+/// は付与しない（ルートが文字デバイス 1 個で守る対象が無く、`nodev` はノードを使えなくする。
+/// `sys::open_tree_clone` の doc）。`open_tree`・`move_mount` の `ENOSYS` は `mount(2)` の `MS_BIND` へ縮退せず `Unimplemented`（段
+/// `CreateDevices`。Linux 5.2 以降が必要）で拒否する。user namespace が載せた tmpfs 上の `mknod` は仮にできても `nodev`
+/// 相当で開けないと考えられる一方、bind はホストの devtmpfs の superblock を保つため開けるはずだが、
+/// カーネルのソース（`may_open_dev`・`alloc_super`）での確認は本実装では行っておらず、実機での `/dev/null`
+/// への書き込みと `/dev/zero` の読み出しの結合試験（`default_devices`）が裏付ける（未確認）。
 fn bind_host_devices(mount: BorrowedFd<'_>, binds: &mut Vec<BoundNode>) -> Result<(), ExecError> {
     let host_dev =
         open_host_dev_syscall().map_err(|e| ExecError::from_sys(e, STAGE, "open(host /dev)"))?;
@@ -1055,7 +1032,7 @@ fn move_mount_syscall(
     scripted.unwrap_or(Ok(()))
 }
 
-/// `/dev` 用の nodev なし tmpfs の付け替え先（#1664 事後監査 P2。SEC-1・CORE-1）。
+/// `/dev` 用の nodev なし tmpfs の付け替え先（SEC-1・CORE-1）。
 ///
 /// `sys::mount_dev_tmpfs_on` は付け替え先を任意の `BorrowedFd` で受けるため、型で固定しているのは作成
 /// パラメータ（[`sys::DevTmpfsCreate`]）だけで、crate 内の別の箇所から利用者の `--tmpfs` の行き先などへ
@@ -2698,7 +2675,7 @@ mod tests {
         }
     }
 
-    /// SUP-12・CORE-1（#1669 事後監査 P2）: `/dev` 配下の宛先（既定の `/dev/shm`）を載せるには、同じ rootfs に
+    /// SUP-12・CORE-1: `/dev` 配下の宛先（既定の `/dev/shm`）を載せるには、同じ rootfs に
     /// 対する `create_default_devices` の結果を要求し、rootfs の `dev` が今もその tmpfs のルートであることを
     /// 確かめる。証跡なし・差し替え・不在・別の rootfs の結果は、何も作らずに `FailedPrecondition` で拒否する。
     #[test]
@@ -2785,7 +2762,7 @@ mod tests {
         out
     }
 
-    /// SEC-1・CORE-1（#1664 事後監査 P2）: nodev なしの tmpfs を載せる `sys::mount_dev_tmpfs_on` の呼び出しは
+    /// SEC-1・CORE-1: nodev なしの tmpfs を載せる `sys::mount_dev_tmpfs_on` の呼び出しは
     /// 本モジュールの 1 か所（[`target::DevMountTarget`] を受ける `mount_dev_tmpfs_syscall`）だけで、固定パラメータ
     /// `DevTmpfsCreate::new` も本モジュールと `sys` の単体テストからしか作られない。crate 内の別の箇所から
     /// 利用者の `--tmpfs` の行き先などへ nodev なしの tmpfs を載せる誤配線を、ソースの走査で機械的に検出する

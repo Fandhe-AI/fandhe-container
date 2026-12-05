@@ -1,7 +1,5 @@
-//! 本番 launcher が使う、中間プロセス経由のコンテナ起動（TASK-29 追補・#1816。CORE-1・CORE-2・CORE-5・
-//! SEC-1・SEC-4・SEC-5・REPAIR-2・REPAIR-3・REPAIR-5）。
-//!
-//! # 役割と呼び出し文脈
+//! 本番 launcher が使う、中間プロセス経由のコンテナ起動（TASK-29 追補。
+//! CORE-1・CORE-2・CORE-5・SEC-1・SEC-4・SEC-5・REPAIR-2・REPAIR-3・REPAIR-5）。
 //!
 //! `oci_runtime` の本番 `ProcessLauncher`（`ProductionLauncher`）が、fork 前の準備（分離計画・Landlock の
 //! ruleset・ステージ列・状態 pipe）を済ませたうえで呼ぶ唯一の起動入口 [`spawn_container_via_intermediate`]。
@@ -14,65 +12,66 @@
 //!   -> (listener の受け渡しの後)状態 pipe の 2 行目(exec 前の `R`/`E`。entrypoint 系の違反)を読み、同様に記録・判定(#2624)
 //! ```
 //!
-//! - **二重 fork の理由**: `unshare(CLONE_NEWPID)` の効果は次の子にだけ及ぶ。呼び出しプロセスを分離すると
-//!   supervisor 自身が namespace に入ってしまうため、使い捨ての I が分離して PID 1 を作る
-//! - **I は監査 sink に触れない**: PID 1 が死んだ後の I は新しい PID namespace の中にあり、`fork` が失敗する。
+//! - 二重 fork: `unshare(CLONE_NEWPID)` の効果は次の子にだけ及ぶ。呼び出しプロセスを分離すると supervisor 自身が
+//!   namespace に入ってしまうため、使い捨ての I が分離して PID 1 を作る。
+//! - I は監査 sink に触れない: PID 1 が死んだ後の I は新しい PID namespace の中にあり、`fork` が失敗する。
 //!   `FileAuditSink::record` は内部で fork するため、I で記録すると主経路が使えない。C は元の PID namespace で
-//!   `Threads: 1` なので sink が主経路で書ける
-//! - **PID の再利用**: C は child subreaper（[`ChildSubreaper`] の証跡を引数に取る）。I の終了で PID 1 は C へ
-//!   再親付けされ、C が回収するまで pid は解放されない。pidfd は報告の受領直後に開けばよく、確認応答は要らない
-//! - **fork は `Threads: 1` が前提**: C が複数スレッドなら I を作らず `FailedPrecondition` で拒否する(副作用は
-//!   pipe の作成のみ)。I は C の単一スレッドの fork 子で、`fork_single_threaded_no_flush` を使うため C の stdio
-//!   バッファを二重に出力しない
+//!   `Threads: 1` なので sink が主経路で書ける。
+//! - PID の再利用: C は child subreaper（[`ChildSubreaper`] の証跡を引数に取る）。I の終了で PID 1 は C
+//!   へ再親付けされ、C が回収するまで pid は解放されない。pidfd は報告の受領直後に開けばよく、
+//!   確認応答は要らない。
+//! - fork は `Threads: 1` が前提: C が複数スレッドなら I を作らず `FailedPrecondition` で拒否する（副作用は pipe
+//!   の作成のみ）。I は C の単一スレッドの fork 子で、`fork_single_threaded_no_flush` を使うため C の stdio
+//!   バッファを二重に出力しない。
+//! - seccomp の listener の受け渡し（SEC-4・TASK-41 追補）: C は fork の前に socketpair（`SOCK_SEQPACKET`。C の端は
+//!   `SO_PASSCRED`）を作り、子の端を PID 1 へ渡す。I は C の端を閉じてから動く。PID 1 は最終段 `Seccomp` で
+//!   `NEW_LISTENER` 付きの適用をして listener を送り、C の ACK を待ってから exec する。C は状態（`P`）
+//!   の判定が成功した後に期限つきで受け取り、検証（[`super::seccomp_listener`]）に通ったものを [`LaunchedChild`]
+//!   に載せる。**EOF・期限切れ・検証の不一致は PID 1 を回収して起動失敗**（listener 無しで走らせない）。
+//!   副作用として、`Seccomp` 段より前の段（Landlock 等）で PID 1 が失敗した場合も、C は listener
+//!   を受け取れず起動失敗として観測する（具体的な原因は PID 1 の stderr に残る）。応答ループは #2025。本番の
+//!   filter は当面 ERRNO 版のため通知は生じない。
+//! - netns の素性の同期点（NET-6・SEC-1・SEC-4。`docs/design/network-wiring.md` D8）: `IntermediateSpec::netns_sync` が
+//!   `Some`（`network_mode=host` / `loopback` の起動）なら、C は fork の前に基準（自分の netns の (dev, ino)）を取り、
+//!   listener 用とは別の socketpair を作る。PID 1 は開始ゲートの通過後・`child_main` の前に自分の netns を送って ACK
+//!   を待ち、C は中間プロセスの回収後・状態 `P` の判定の前に受信して期待と照合する（[`super::netns_sync`]）。
+//!   不一致・形式違反は層 `mount` に 1 件記録し、EOF・期限切れを含むどの失敗でも PID 1
+//!   を回収して起動失敗（fail-closed）。C の端は I で閉じるので、C が死ぬと PID 1 は EOF で exec せずに終わる。
+//! - 報告 pipe（REPAIR-2）は ASCII 1 行・LF 終端・最大 [`REPORT_MAX_BYTES`] バイトで、`K <pid>`（1 以上の 10 進）か
+//!   `R <CODE> <phase>`（isolate | spawn）だけを運び、英語メッセージ・パス・errno は運ばない。
+//!   復号は厳格（単一スペース区切り・フィールド数固定・全トークンが許可リスト内・末尾に余分なバイト無し）。
+//! - 時間上限（REPAIR-5）: `timeout` を入口で 1 つの期限にし、
+//!   報告の読み取りと状態の読み取りは同じ期限から残り時間を導く。
+//!   失敗後の後始末が足す上限は固定値（中間プロセスの回収 [`INTERMEDIATE_REAP_TIMEOUT`]、`kill_and_reap` の
+//!   `KILL_REAP_TIMEOUT`）で、戻りは `timeout` ＋後始末の上限以内。
 //!
-//! # seccomp の listener の受け渡し(SEC-4・TASK-41 追補・#2024。監査配送 2/6)
-//!
-//! C は fork の前に socketpair(`SOCK_SEQPACKET`。C の端は `SO_PASSCRED`)を作り、子の端を PID 1 へ渡す。I は C の端を
-//! 閉じてから動く。PID 1 は最終段 `Seccomp` で `NEW_LISTENER` 付きの適用をして listener を送り、C の ACK を待ってから
-//! exec する。C は状態(`P`)の判定が成功した後に期限つきで受け取り、検証([`super::seccomp_listener`])に通ったものを
-//! [`LaunchedChild`] に載せる。**EOF・期限切れ・検証の不一致は PID 1 を回収して起動失敗**(listener 無しで走らせない)。
-//! 副作用として、`Seccomp` 段より前の段(Landlock 等)で PID 1 が失敗した場合も、C は listener を受け取れず
-//! 起動失敗として観測する(従来は PID 1 の終了として観測していた。具体的な原因は PID 1 の stderr に残る)。
-//! 応答ループは #2025。本番の filter は当面 ERRNO 版のため通知は生じない。
-//!
-//! # netns の素性の同期点(NET-6・SEC-1・SEC-4・#3206。`docs/design/network-wiring.md` D8)
-//!
-//! `IntermediateSpec::netns_sync` が `Some`(`network_mode=host` / `loopback` の起動)なら、C は fork の前に基準(自分の netns の
-//! (dev, ino))を取り、listener 用とは別の socketpair を作る。PID 1 は開始ゲートの通過後・`child_main` の前に自分の netns を
-//! 送って ACK を待ち、C は中間プロセスの回収後・状態 `P` の判定の前に受信して期待と照合する([`super::netns_sync`])。不一致・
-//! 形式違反は層 `mount` に 1 件記録し、EOF・期限切れを含むどの失敗でも PID 1 を回収して起動失敗(fail-closed)。
-//! C の端は I で閉じるので、C が死ぬと PID 1 は EOF で exec せずに終わる。
-//!
-//! # 報告 pipe のワイヤー形式(REPAIR-2。ASCII 1 行・LF 終端・最大 [`REPORT_MAX_BYTES`] バイト)
+//! 報告 pipe（REPAIR-2）のワイヤー形式:
 //!
 //! ```text
 //! K <pid>\n              PID 1 のホスト側 pid(1 以上の 10 進。先頭 0 なし)
 //! R <CODE> <phase>\n     失敗(<CODE> は ErrorCode、<phase> は isolate | spawn)
 //! ```
 //!
-//! 運ぶのは pid・`ErrorCode`・固定語彙の段名だけで、英語メッセージ・パス・errno は運ばない。復号は厳格(単一
-//! スペース区切り・フィールド数固定・全トークンが許可リスト内・末尾に余分なバイト無し)。
+//! # 未実装・残余（REPAIR-3）
 //!
-//! # 時間上限(REPAIR-5)
-//!
-//! `timeout` を入口で 1 つの期限に変換し、報告の読み取りと状態の読み取りは同じ期限から残り時間を導く。失敗後の
-//! 後始末が足す上限は固定値(中間プロセスの回収 [`INTERMEDIATE_REAP_TIMEOUT`]、`kill_and_reap` の
-//! `KILL_REAP_TIMEOUT`)で、戻りは `timeout` ＋後始末の上限以内。
-//!
-//! # 未実装・残余(REPAIR-3)
-//!
-//! - **報告前の PID 1(CORE-2)**: I が PID 1 を作った後、`K` の報告前に停止・終了すると C は pid を知れない。
-//!   I は `isolate`(範囲写像の mapper の fork)の前に起動ごとの識別子(`LaunchTag`)を `comm` へ設定し、mapper と PID 1 はそれを継承する(期限切れで I だけが殺されても、再親付けされた mapper を同じ探索で回収する。mapper の子の helper〔`newuidmap` / `newgidmap`〕は exec で識別子を失うため、mapper は自分のセッションを作り、探索は識別子を持つプロセスを錨に「親が錨」か「セッション ID が錨」の子孫を列挙して先に kill・回収する。錨は子孫が居ないと確かめるまで回収しない)。C は報告の
-//!   無い失敗で I を SIGKILL して回収した後(PID 1 は C へ再親付け済み)、`/proc` から「親が C で `comm` が
-//!   識別子と一致する」子を探して `kill_and_reap` する(`recover_unreported_init`)。I を回収できない場合は
-//!   再親付けが起きないため探索せず、I を `unreaped` で返し、探索できなかった識別子を `rescans` で返す(呼び出し側が
-//!   起動予約を保持し、`confirm_no_process` が I の回収後に `rescan_unreported_init` で再探索する。#1817)。報告が `R`(失敗)の経路も、I が範囲写像の失敗で mapper を kill せずに残す(helper ごと C に回収させる)ため、I の回収後に同じ探索を行う(#2009)
-//! - **開始ゲート(CORE-2)**: PID 1 は C が `K` の pid を受領して pidfd を開き、1 行の許可を書くまで exec に進まない
-//!   (exec で `comm` の識別子が失われると、報告前の PID 1 を特定できなくなるため)。C が許可せず閉じる・期限
-//!   ([`START_GATE_TIMEOUT`])切れの PID 1 は exec せずに終了する
-//! - **探索の fail-closed**: `/proc` の列挙・stat / comm の読み取りや解析の失敗は `reap_error` に残し、消滅を
-//!   確認できた場合(対象が `ENOENT`/`ESRCH` で消えた)と区別する
-//! - 回収できなかった子は [`PreparedLaunchFailure::unreaped`] で呼び出し側(launcher)へ返す。握りつぶさない
+//! - 報告前の PID 1（CORE-2）: I が PID 1 を作った後、`K` の報告前に停止・終了すると C は pid を知れない。I は
+//!   `isolate`（範囲写像の mapper の fork）の前に起動ごとの識別子（`LaunchTag`）を `comm` へ設定し、mapper と PID 1
+//!   はそれを継承する（期限切れで I だけが殺されても、再親付けされた mapper を同じ探索で回収する。mapper
+//!   の子の helper〔`newuidmap` / `newgidmap`〕は exec で識別子を失うため、mapper は自分のセッションを作り、
+//!   探索は識別子を持つプロセスを錨に「親が錨」か「セッション ID が錨」の子孫を列挙して先に
+//!   kill・回収する。錨は子孫が居ないと確かめるまで回収しない）。C は報告の無い失敗で I を SIGKILL
+//!   して回収した後（PID 1 は C へ再親付け済み）、`/proc` から「親が C で `comm` が識別子と一致する」
+//!   子を探して `kill_and_reap` する（`recover_unreported_init`）。I
+//!   を回収できない場合は再親付けが起きないため探索せず、I を `unreaped` で返し、探索できなかった識別子を
+//!   `rescans` で返す（呼び出し側が起動予約を保持し、`confirm_no_process` が I の回収後に `rescan_unreported_init`
+//!   で再探索する）。報告が `R`（失敗）の経路も、I が範囲写像の失敗で mapper を kill せずに残す（helper ごと C
+//!   に回収させる）ため、I の回収後に同じ探索を行う。
+//! - 開始ゲート（CORE-2）: PID 1 は C が `K` の pid を受領して pidfd を開き、1 行の許可を書くまで exec
+//!   に進まない（exec で `comm` の識別子が失われると、報告前の PID 1 を特定できなくなるため）。C
+//!   が許可せず閉じる・期限（[`START_GATE_TIMEOUT`]）切れの PID 1 は exec せずに終了する。
+//! - 探索の fail-closed: `/proc` の列挙・stat / comm の読み取りや解析の失敗は `reap_error` に残し、
+//!   消滅を確認できた場合（対象が `ENOENT`/`ESRCH` で消えた）と区別する。回収できなかった子は
+//!   [`PreparedLaunchFailure::unreaped`] で呼び出し側（launcher）へ返す。握りつぶさない。
 
 use std::io::Write as _;
 use std::num::NonZeroU32;
@@ -599,7 +598,7 @@ pub(crate) struct IntermediateSpec<'a> {
     pub(crate) terminal: bool,
 }
 
-/// 中間プロセス経由でコンテナの PID 1 を起動する(本番 launcher の唯一の起動入口。#1816)。
+/// 中間プロセス経由でコンテナの PID 1 を起動する(本番 launcher の唯一の起動入口)。
 ///
 /// `timeout` を上限に、中間プロセスの報告と pivot 前段の結果を読む。成功なら PID 1 の [`ContainerChild`](pidfd
 /// つき。呼び出し側が回収の所有者)を返す。失敗・期限切れ・形式違反のいずれでも起動失敗とし、生成済みの PID 1 と
@@ -609,17 +608,17 @@ pub(crate) struct IntermediateSpec<'a> {
 /// 前提: 呼び出しプロセスが `Threads: 1`(満たさなければ `FailedPrecondition`。副作用は pipe の作成のみ)。成功
 /// (`P`)の後は seccomp の listener を受け取り、さらに PID 1 が `execveat` の直前に書く 2 行目(`R`)まで読んで成功とする。
 /// エントリポイントの検証の失敗(`E`。entrypoint 系の違反 8 理由。`launch_status` の「exec 前の 2 行目」)は起動失敗として
-/// 返り、違反ありなら C が `audit_entrypoint_violation` で層 `entrypoint` に 1 件記録する(SEC-4・#2624)。
+/// 返り、違反ありなら C が `audit_entrypoint_violation` で層 `entrypoint` に 1 件記録する(SEC-4)。
 /// `R` の後の `execveat` 自体の errno 由来の失敗は、PID 1 が `X <CODE>` を書き、C が `R` の後も EOF まで読んで
-/// 起動失敗にする(違反ではないため記録の対象外。#2716)。EOF が来なければ期限切れで失敗にして PID 1 を回収する。
+/// 起動失敗にする(違反ではないため記録の対象外)。EOF が来なければ期限切れで失敗にして PID 1 を回収する。
 ///
-/// `dev.tty.legacy_tiocsti` の警告(CORE-5・SEC-1・REPAIR-4・REPAIR-5・#1739・#2008): 中間プロセスの fork に成功した
-/// 後、C の側で 1 回だけ、host の値が `1` のときに固定の 1 行を C の stderr へ出す(従来経路
-/// `spawn_container_with_stages` と同じ契約。観測のみで起動の可否は変えない)。fork 前の拒否(複数スレッド・pipe・
-/// fork の失敗)では出さない。出力は待たず(AF_UNIX の socket 以外へは書かない)、報告を読む期限を食わない。
-/// restart の再 launch(#2043)も本入口を通るため launch のたびに 1 行出る(supervisor は再出力しない)(host のグローバルな値の観測のため)。
-/// stderr が AF_UNIX の socket でない構成(CLI の `start` は null)では捨てられるため、supervisor が start の成功後に
-/// 同じ観測を自分のログ(`@supervisor-logs`)へも残す。
+/// `dev.tty.legacy_tiocsti` の警告(CORE-5・SEC-1・REPAIR-4・REPAIR-5): 中間プロセスの fork に成功した後、C の側で 1
+/// 回だけ、host の値が `1` のときに固定の 1 行を C の stderr へ出す(従来経路 `spawn_container_with_stages` と同じ契約。
+/// 観測のみで起動の可否は変えない)。fork 前の拒否(複数スレッド・pipe・fork の失敗)では出さない。
+/// 出力は待たず(AF_UNIX の socket 以外へは書かない)、報告を読む期限を食わない。restart の再 launch
+/// も本入口を通るため launch のたびに 1 行出る(supervisor は再出力しない。host のグローバルな値の観測のため)。
+/// stderr が AF_UNIX の socket でない構成(CLI の `start` は null)では捨てられるため、supervisor が start
+/// の成功後に同じ観測を自分のログ(`@supervisor-logs`)へも残す。
 pub(crate) fn spawn_container_via_intermediate(
     spec: IntermediateSpec<'_>,
     stages: StagePipeline,
@@ -2943,7 +2942,7 @@ mod tests {
             .and_then(|s| parent_pid_of(&s))
     }
 
-    /// CORE-2(#2009・Codex P1): 識別子つきの mapper が helper を残して終了した(ゾンビ化し、helper は C へ再親付け
+    /// CORE-2: 識別子つきの mapper が helper を残して終了した(ゾンビ化し、helper は C へ再親付け
     /// された)場合でも、再探索は mapper のゾンビを錨として回収せずに保ち、セッション ID で helper を特定して kill・
     /// 回収してから mapper を回収する(識別子の消失で Clean に進まない)。
     #[test]
@@ -3829,7 +3828,7 @@ mod tests {
         assert!(sink.0.lock().unwrap().is_empty());
     }
 
-    /// CORE-2(#2009・Codex P1): I が識別子つきの mapper(helper つき)を残したまま `R`(isolate 失敗)を報告して
+    /// CORE-2: I が識別子つきの mapper(helper つき)を残したまま `R`(isolate 失敗)を報告して
     /// 終了しても、C は I の回収後に識別子で再探索し、helper と mapper を kill・回収する。結果は残存なし(`unreaped`・
     /// `reap_error`・`rescans` が空)で、両者とも `/proc` に残らない。
     #[test]

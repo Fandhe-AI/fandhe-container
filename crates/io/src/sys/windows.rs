@@ -1,18 +1,18 @@
 //! Windows 向け FFI の薄いラッパー（`crates/io` の `sys` 系モジュール。`src/sys/` 配下。
 //! `unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
-//! 2026-09-27〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
+//! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
-//! 提供機能は [`open_file_beneath`] と [`flush_file_buffers`]。後者は `crate::barrier` の
-//! Windows の代替フラッシュ（IO-2・IO-3・TASK-15.3・#88）が、ファイル・ディレクトリの
-//! ハンドルに `FlushFileBuffers` を明示的に発行するために使う（std の `File::sync_all` の
-//! 実装に依存しない）。前者は`crate::writeback::AppendFileSink::open_in`
-//! （IO-2・IO-3・TASK-15.3・#88）が、書き込み先のファイルを「先に開いたディレクトリ
-//! ハンドル相対」で開くために `NtCreateFile`（`OBJECT_ATTRIBUTES.RootDirectory`）を呼ぶ。
-//! パスを再解決しないため、sink が同期する親ディレクトリハンドルがファイルを開いた
-//! ディレクトリそのものであることを、識別子の比較（ファイル ID が 0 や非一意になる FS で
-//! 誤判定しうる。Cursor #1146 指摘）ではなく構造で保証する。std の安定 API には
-//! ディレクトリハンドル相対のオープンがないため FFI で持つ。
+//! 提供機能は [`open_file_beneath`] と [`flush_file_buffers`]。
+//! - [`flush_file_buffers`]: `crate::barrier` の Windows の代替フラッシュ（IO-2・IO-3・TASK-15.3）が、
+//!   ファイル・ディレクトリのハンドルに `FlushFileBuffers` を明示的に発行するために使う
+//!   （std の `File::sync_all` の実装に依存しない）。
+//! - [`open_file_beneath`]: `crate::writeback::AppendFileSink::open_in`（IO-2・IO-3・TASK-15.3）が、
+//!   書き込み先のファイルを「先に開いたディレクトリハンドル相対」で開くために `NtCreateFile`
+//!   （`OBJECT_ATTRIBUTES.RootDirectory`）を呼ぶ。パスを再解決しないため、sink が同期する親
+//!   ディレクトリハンドルがファイルを開いたディレクトリそのものであることを、識別子の比較
+//!   （ファイル ID が 0 や非一意になる FS で誤判定しうる）ではなく構造で保証する。std の安定 API
+//!   にはディレクトリハンドル相対のオープンがないため FFI で持つ。
 //!
 //! # 不変条件
 //! - `unsafe` は本モジュール内に閉じ、公開するのは安全な関数のみ（`unsafe fn` を外へ
@@ -109,16 +109,17 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 /// `dir`（開いたディレクトリハンドル）直下のファイル `name` を、パスを再解決せずに
 /// 書き込み用に開く（`NtCreateFile` の `RootDirectory`。IO-2・IO-3・TASK-15.3）。
 ///
-/// 末端の reparse point は辿らない（`FILE_OPEN_REPARSE_POINT`。辿らずに reparse point
-/// 自体を開くため、通常ファイルかどうかは呼び出し側が属性で確かめる）。ディレクトリは
-/// 開かない（`FILE_NON_DIRECTORY_FILE`）。`name` は単一の名前であること（区切り文字・
-/// `:`・NUL を含む名前や、末尾が `.` / 空白の名前〔Win32 からは同じ名前で開けない〕は
-/// `InvalidInput`）。`mode` の対応: `CreateNew` は `FILE_CREATE`（既存なら
-/// `AlreadyExists`）、`CreateOrOpen` は `FILE_OPEN_IF`、`Existing` は `FILE_OPEN`、
-/// `CreateOrAppend` は `FILE_OPEN_IF` かつ `FILE_WRITE_DATA` を外した追記専用アクセス
-/// （std の `append(true)` と同じ）。既存の中身を変える作成方法（`FILE_OVERWRITE_IF` 等）は
-/// 使わない（reparse point 自体を開いた場合も、呼び出し側の種別確認の前に変更しない）。どのアクセスも `FlushFileBuffers` に必要な
-/// 書き込み系の権限（`FILE_WRITE_DATA` または `FILE_APPEND_DATA`）を含む。
+/// - 末端の reparse point は辿らない（`FILE_OPEN_REPARSE_POINT`。辿らずに reparse point 自体を
+///   開くため、通常ファイルかどうかは呼び出し側が属性で確かめる）。ディレクトリは開かない
+///   （`FILE_NON_DIRECTORY_FILE`）。
+/// - `name` は単一の名前であること（区切り文字・`:`・NUL を含む名前や、末尾が `.` / 空白の名前
+///   〔Win32 からは同じ名前で開けない〕は `InvalidInput`）。
+/// - `mode`: `CreateNew` は `FILE_CREATE`（既存なら `AlreadyExists`）、`CreateOrOpen` は
+///   `FILE_OPEN_IF`、`Existing` は `FILE_OPEN`、`CreateOrAppend` は `FILE_OPEN_IF` かつ
+///   `FILE_WRITE_DATA` を外した追記専用アクセス（std の `append(true)` と同じ）。
+/// - 既存の中身を変える作成方法（`FILE_OVERWRITE_IF` 等）は使わない（reparse point 自体を開いた
+///   場合も、呼び出し側の種別確認の前に変更しない）。どのアクセスも `FlushFileBuffers` に必要な
+///   書き込み系の権限（`FILE_WRITE_DATA` または `FILE_APPEND_DATA`）を含む。
 pub(crate) fn open_file_beneath(dir: &File, name: &str, mode: LeafOpen) -> io::Result<File> {
     if name.is_empty()
         || name == "."
@@ -197,7 +198,7 @@ pub(crate) fn open_file_beneath(dir: &File, name: &str, mode: LeafOpen) -> io::R
 }
 
 /// `FlushFileBuffers` を明示的に発行し、ハンドルが指すファイル（またはディレクトリ）の
-/// バッファをデバイスまで書き出す（IO-2・IO-3・TASK-15.3・#88）。
+/// バッファをデバイスまで書き出す（IO-2・IO-3・TASK-15.3）。
 ///
 /// ハンドルには書き込み系のアクセス（`FILE_WRITE_DATA` または `FILE_APPEND_DATA`）が
 /// 必要で、読み取り専用のハンドルは失敗する（成功を偽装しない。呼び出し側は FlushAck を
@@ -224,7 +225,7 @@ mod tests {
     );
     impl TmpDir {
         fn new(tag: &str) -> Self {
-            // 残骸・PID 再利用との衝突を避けるため作成前に削除する（REPAIR-12・#3435）。
+            // 残骸・PID 再利用との衝突を避けるため作成前に削除する（REPAIR-12）。
             // 排他作成の補助は unix 限定のため、Windows は作成前の削除（A）を使う。
             let root = crate::test_root::test_root("fcio-win", tag);
             Self(root.to_path_buf(), root)

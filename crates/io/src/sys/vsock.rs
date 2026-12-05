@@ -1,10 +1,10 @@
 //! Linux `AF_VSOCK` の syscall 薄いラッパー（`crates/io` の `sys` モジュール配下。`unsafe`
-//! 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! # 呼び出し文脈
-//! `crate::vsock`（IO-1 の vsock トランスポート。#1119）が、listen / accept / connect と
+//! `crate::vsock`（IO-1 の vsock トランスポート）が、listen / accept / connect と
 //! 接続元・自ソケットのアドレス取得のために呼ぶ。read / write / shutdown / タイムアウト設定は
 //! 取得した fd を std の `TcpStream`（`From<OwnedFd>`）に包んで行うため、ここには含めない
 //! （`crate::stream_io::TimedStream` 参照）。ここが担うのは std が持たない `AF_VSOCK` 固有の
@@ -19,7 +19,7 @@
 //! - カーネルが返す `sockaddr_vm` は、長さ（`addrlen`）と `svm_family` を検証してから読む
 //! - 定数・構造体レイアウトは `cfg(target_arch = ...)` ごとに個別定義し、他アーキの定義を流用しない。
 //!   対応外アーキテクチャでは各ラッパーが [`IoErrorCode::Unimplemented`] を返す（fail-closed）。
-//!   対応 arch は LP64 の x86_64・aarch64 だけで、x32 ABI・aarch64 ILP32 は対応外（#1700）
+//!   対応 arch は LP64 の x86_64・aarch64 だけで、x32 ABI・aarch64 ILP32 は対応外
 //! - 待機はすべて期限（`Instant`）つきの `poll(2)`。無期限にブロックしない（REPAIR-5）
 //!
 //! # 定数の出典（一次確認済み）
@@ -422,7 +422,7 @@ pub(crate) fn connect_nonblocking_until(
     Ok(Some(fd))
 }
 
-/// 自前の FFI 宣言を `libc` 0.2.189 と `const` 評価で照合する（#1842・IO-1・MVM-4・REPAIR-12）。関数は呼ばない。
+/// 自前の FFI 宣言を `libc` 0.2.189 と `const` 評価で照合する（IO-1・MVM-4・REPAIR-12）。関数は呼ばない。
 /// 対応 arch（LP64 の x86_64 / aarch64）の `consts` と同じ cfg の下にあり、そのターゲットの `libc` と比べる。
 ///
 /// 対象外（理由つき）:

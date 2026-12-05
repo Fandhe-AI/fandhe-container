@@ -1,10 +1,10 @@
 //! UDS クライアントの期限つき非ブロッキング `connect(2)`（`crates/io` の `sys` モジュール配下。
-//! `unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! `unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! # 呼び出し文脈
-//! `crate::uds_client::UdsClientConnection::connect`（IO-1・PLUG-12・REPAIR-5。#3165）が、
+//! `crate::uds_client::UdsClientConnection::connect`（IO-1・PLUG-12・REPAIR-5）が、
 //! パス検査の後・peer uid の照合の前に呼ぶ。std の `UnixStream::connect` は期限を持てず、
 //! listener の backlog が満杯だと無期限にブロックしうるため、非ブロッキングの `connect` を
 //! 5 ms 刻みで再試行して期限（`Instant`）で打ち切る（REPAIR-5）。`crates/plugin` の
@@ -323,7 +323,7 @@ pub(crate) fn connect_unix_until(
     }
 }
 
-/// 自前の FFI 宣言を `libc` と `const` 評価で照合する（#1837・IO-1・REPAIR-12）。関数は呼ばない。
+/// 自前の FFI 宣言を `libc` と `const` 評価で照合する（IO-1・REPAIR-12）。関数は呼ばない。
 #[cfg(test)]
 #[cfg(any(
     target_os = "macos",

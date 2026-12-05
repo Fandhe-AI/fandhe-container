@@ -1,96 +1,39 @@
-//! syscall・FFI の薄いラッパー（`crates/io` の `sys` モジュール。`unsafe`
-//! 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
-//! 2026-09-27〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
+//! syscall・FFI の薄いラッパー（`crates/io` の `sys` モジュール。`unsafe` 事前承認の範囲。
+//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
+//! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
+//! `libc` / `nix` は製品の依存に入れず（dependency-policy）、`Cargo.toml` を変えずに必要最小限の
+//! `extern "C"` 宣言を自前で持つ。`libc` は試験専用の dev-dependency として宣言の機械照合にだけ使う
+//! （MVM-4・REPAIR-12。`docs/design/ffi-libc-check.md`）。
 //!
-//! # 呼び出し文脈
-//! `crates/io/src/server.rs`（TASK-13.2.1・#820）が accept した UDS 接続の
-//! peer credential を検証する（PLUG-12・security.md「UDS は所有者・権限・
-//! symlink を検証してから bind し、別 UID からの接続は peer credential 検証で
-//! 切断する」）ために、std だけでは取得できない次の値を FFI で直接取得する。
-//! `libc` / `nix` は製品の依存に入れない
-//! （dependency-policy。`std::os::unix::net::UnixStream::peer_cred` は
-//! unstable のため使えない）ため、本モジュールが必要最小限のラッパーを持つ。
+//! # 提供するもの
+//! - peer credential（PLUG-12・security.md。`crates/io/src/server.rs`〔TASK-13.2.1〕が accept した
+//!   UDS 接続の検証用）: Linux は `SO_PEERCRED`、macOS は `getpeereid(2)` で接続元の接続時点の
+//!   実効 uid を取る。`geteuid(2)` の自プロセス euid は `ServerInner::bind` が bind 前に 1 回取得して
+//!   保存し、`check_socket_owner` と accept ごとの `verify_peer_credential` の基準にする
+//! - 永続化（IO-2・IO-3）: Linux は `syncfs(2)`（TASK-15.2.1・TASK-15.2.2）、macOS は
+//!   `F_FULLFSYNC`（[`full_fsync`]。TASK-15.3）
+//! - ハンドル相対のファイル操作（TASK-19.2・IO-5。Linux の x86_64 / aarch64・macOS）: `openat`・
+//!   `mkdirat`・`unlinkat`・`renameat`・`linkat`・`fdopendir`/`readdir`。`crate::guest_files` と
+//!   `AppendFileSink::open_in` が使う
 //!
-//! - Linux: `getsockopt(2)` の `SOL_SOCKET`/`SO_PEERCRED` で接続元の
-//!   `struct ucred`（pid・接続時点の実効 uid・gid）を取得する
-//! - macOS: `getpeereid(2)` で接続元の接続時点の実効 uid・gid を取得する
-//! - 両 OS 共通: `geteuid(2)` で自プロセスの実効 uid を取得する
-//!   （`crate::server::imp::ServerInner::bind` が bind 前に 1 回だけ取得し、
-//!   `crate::server::imp::check_socket_owner` による親ディレクトリ所有者との
-//!   照合に使ったうえで保存し、accept ごとの peer credential 照合
-//!   〔`crate::server::imp::verify_peer_credential`〕の基準にする）
-//! - Linux 専用: `syncfs(2)` で fd が属するファイルシステム全体を永続化する
-//!   （IO-2・TASK-15.2.1・#823）。FLUSH バリア（[`crate::barrier::FlushBarrier`]）
-//!   以前の書き込みを実際に永続化してから FlushAck を返す処理は、
-//!   `crate::writeback::serve_connection`（`Flush` 受信）→
-//!   `crate::writeback::AppendFileSink::persist` →
-//!   `crate::barrier::persist_file_system`（dup した fd・helper スレッド・
-//!   タイムアウト付き）→ 本関数、の順で呼ぶ（TASK-15.2.2・#824）。
-//! - macOS 専用: `fcntl(2)` の `F_FULLFSYNC` でファイル・ディレクトリをドライブの
-//!   キャッシュまで永続化する（[`full_fsync`]。IO-2・IO-3・TASK-15.3・#88。
-//!   `crate::barrier` の macOS の代替フラッシュが helper スレッドから呼ぶ）。
-//! - Linux（x86_64 / aarch64）・macOS: `openat(2)`・`mkdirat(2)`・`unlinkat(2)`・
-//!   `renameat(2)`・`linkat(2)`・`fdopendir(3)`/`readdir(3)` でディレクトリハンドル
-//!   相対にファイル・ディレクトリを作る・開く・消す・改名する・リンクする・列挙する（TASK-19.2・IO-5・#100。
-//!   `crate::guest_files` が共有ルート配下への作成で使う。下記「ハンドル相対の
-//!   ファイル操作」節）。`crate::writeback::AppendFileSink::open_in` も、書き込み先の
-//!   ファイルをディレクトリハンドル相対で開き、そのハンドルを親ディレクトリとして
-//!   同期させるために使う（IO-2・IO-3・TASK-15.3・#88）。
-//!
-//! # 「実 uid」ではなく「接続時点の実効 uid（euid）」（H2・#820
-//! security-auditor 指摘対応）
-//! `SO_PEERCRED` が返す `struct ucred.uid` も `getpeereid(2)` が返す値も、
-//! 接続元プロセスの実 uid（real uid）ではなく、接続を確立した時点の実効 uid
-//! （effective uid・euid）である（setuid されたプロセスが接続した場合、
-//! 実 uid とは異なりうる）。また、接続元が本プロセスとは別の user namespace
-//! に属する場合、その uid が本プロセス側の namespace にマッピングされて
-//! いなければ `overflowuid`（Linux の既定値 `65534`）として観測されることが
-//! あり、この場合も本プロセスの実効 uid とは一致せず拒否される
-//! （`crate::server` モジュール doc「peer credential の検証」節参照）。
+//! # 「実 uid」ではなく「接続時点の実効 uid（euid）」
+//! `SO_PEERCRED` も `getpeereid(2)` も、接続元の実 uid ではなく接続を確立した時点の euid を返す
+//! （setuid されたプロセスでは実 uid と異なりうる）。別の user namespace の接続元は uid がマップされて
+//! いなければ `overflowuid`（Linux 既定 `65534`）として観測され、本プロセスの euid と一致せず拒否される
+//! （`crate::server` モジュール doc「peer credential の検証」節）。
 //!
 //! # 契約（事前承認の条件を満たす設計）
-//! - `unsafe fn` はこのモジュールの外へ公開しない。公開するのは安全な関数
-//!   （[`peer_uid`]・[`effective_uid`]・[`syncfs`]・[`full_fsync`]・[`mkdir_beneath`]・
-//!   [`open_dir_beneath`]・[`create_leaf_beneath`]・[`open_leaf_beneath`]・
-//!   [`open_dir_path`]・[`unlink_beneath`]・
-//!   [`rename_beneath`]・[`link_beneath`]・[`for_each_dir_entry`]・
-//!   [`read_dir_entries`]）のみで、`unsafe` はこのモジュール内に閉じる
-//! - すべての `unsafe` ブロック・`unsafe extern "C"` 宣言に `// SAFETY:` で
-//!   理由と維持すべき不変条件を明記する
-//! - `fd` は呼び出し元が `&UnixStream`（または [`syncfs`] の場合 `AsFd`）を
-//!   借用し続けている間だけ渡される（シグネチャが借用を要求するため、
-//!   呼び出しの間 fd がクローズされないことを型で保証する）
-//! - syscall の定数（`SOL_SOCKET`・`SO_PEERCRED`）はアーキテクチャごとに
-//!   `cfg(target_arch = ...)` で個別に定義し、値が同じであっても他アーキ
-//!   テクチャの定義を流用しない（coding-rust.md）。対応していない
-//!   アーキテクチャでは [`IoErrorCode::Unimplemented`] を返す（fail-closed）。対応 arch は LP64 の x86_64・
-//!   aarch64 だけで、各 `cfg` に `target_pointer_width = "64"` を含める。x32 ABI・aarch64 ILP32 は
-//!   構造体レイアウトと `long` 幅が異なるため対応外とする（#1700・REPAIR-2）。
-//!   `syncfs` はこの分岐が不要（下記「`syncfs` の定数について」参照）
-//! - `extern "C"` の引数の型・幅は Linux の glibc/musl・macOS の libSystem の
-//!   宣言に合わせる（`socklen_t` は `u32`、`uid_t`/`gid_t` は `u32`、`c_int` は
-//!   `i32`）
-//! - 戻り値が `-1` の場合は `std::io::Error::last_os_error()` で errno を
-//!   拾う
-//!
-//! # `libc` / `nix` について
-//! `libc`（#86・[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4)
-//! 系列で採用は承認済み）は自動運転下では「追加時点で新しい版があれば PR で
-//! 確認する」という運用条件を満たせないため、本モジュールは `Cargo.toml` を
-//! 変更せず、既存の `getsockopt`・`getpeereid`・`geteuid` と同じ流儀で
-//! 必要最小限の `extern "C"` 宣言を自前で持つ（dependency-policy「ユーザー
-//! 承認制」）。ただし #1318 の決定により、`libc` は試験専用の dev-dependency
-//! として宣言の機械照合にだけ使う（子モジュール `libc_abi`・`beneath::libc_abi`・
-//! `tests::libc_abi_fixtures` と `sys/vsock.rs` の `libc_abi`。#1842・MVM-4・REPAIR-12。
-//! 方式は `docs/design/ffi-libc-check.md`）。製品コードは `libc` を参照しない。
-//!
-//! # `syncfs` の定数について
-//! `syncfs(2)` はアーキテクチャ非依存の libc シンボル名で呼び出す（生の
-//! syscall 番号を直接発行しない）ため、`SOL_SOCKET`/`SO_PEERCRED` のような
-//! `cfg(target_arch = ...)` ごとの定数定義は不要（coding-rust.md の対象は
-//! 「syscall 番号・構造体レイアウトのアーキテクチャ差」であり、libc の
-//! シンボル解決はこれに当たらない）。
+//! - `unsafe fn` は公開せず、公開するのは安全な関数のみ。すべての `unsafe` ブロック・
+//!   `unsafe extern "C"` 宣言に `// SAFETY:` で理由と維持すべき不変条件を明記する。`fd` は呼び出し元が
+//!   `&UnixStream`（[`syncfs`] は `AsFd`）を借用し続けている間だけ渡される
+//! - syscall 定数は `cfg(target_arch = ...)` ごとに個別定義し、他アーキの定義を流用しない
+//!   （coding-rust.md）。対応は LP64 の x86_64・aarch64 だけで各 `cfg` に `target_pointer_width = "64"` を
+//!   含める（x32 ABI・aarch64 ILP32 は構造体レイアウトと `long` 幅が異なるため対応外。REPAIR-2）。
+//!   それ以外は [`IoErrorCode::Unimplemented`]（fail-closed）。`syncfs` は libc シンボル名で呼ぶため
+//!   この分岐が不要
+//! - `extern "C"` の引数の型・幅は glibc/musl・libSystem の宣言に合わせる（`socklen_t`・`uid_t`/`gid_t` は
+//!   `u32`、`c_int` は `i32`）。戻り値 `-1` は `last_os_error()` で errno を拾う
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -109,8 +52,8 @@ use crate::error::{IoError, IoErrorCode};
 ///
 /// errno はスレッドローカルで、後続の libc 呼び出し（`format!` のメモリ確保等）
 /// で上書きされうるため、関数の先頭で [`io::Error::last_os_error`] を確保して
-/// から使う（I3・#820 security-auditor 再監査指摘対応）。呼び出し元は syscall
-/// の戻り値を判定した直後、他の処理を挟まずにこの関数を呼ぶ。
+/// から使う。呼び出し元は syscall の戻り値を判定した直後、他の処理を挟まず
+/// にこの関数を呼ぶ。
 fn last_os_error_to_ioerror(context: &str) -> IoError {
     let err = io::Error::last_os_error();
     IoError::new(IoErrorCode::Internal, format!("{context}: {err}"))
@@ -125,7 +68,7 @@ pub(crate) mod uds;
 ///
 /// 同じシンボル名を別々の引数型（`*const SockaddrVm` と `*const SockaddrUn`）で宣言すると
 /// `clashing_extern_declarations` が出るため、アドレスは型を消した `*const c_void` で受け、
-/// 呼び出し側が自分の `sockaddr_*` 構造体のポインタを渡す（IO-1・#3165）。
+/// 呼び出し側が自分の `sockaddr_*` 構造体のポインタを渡す（IO-1）。
 mod sock_raw {
     unsafe extern "C" {
         // SAFETY（宣言そのものの妥当性）: POSIX の
@@ -142,7 +85,7 @@ mod linux {
 
     // ucred 関連の定義は、使う側の `peer_uid`（x86_64 / aarch64 のみ実装。
     // 他アーキテクチャは fail-closed）と同じ cfg に揃え、対応外アーキテクチャで
-    // 未使用の宣言として clippy を落とさない（#1538・REPAIR-7）。
+    // 未使用の宣言として clippy を落とさない（REPAIR-7）。
 
     /// `linux/socket.h` の `struct ucred` と同じレイアウト（`#[repr(C)]` で
     /// 固定）。フィールド名・型は glibc/musl と一致させる。
@@ -164,12 +107,10 @@ mod linux {
     ))]
     pub(super) const UCRED_SIZE: usize = core::mem::size_of::<Ucred>();
 
-    // UCRED_SIZE は u32 に収まらなければならない不変条件をコンパイル時に
-    // 保証する（H5・#820 security-auditor 指摘対応。`struct ucred` は
-    // pid/uid/gid の 3 フィールドのみで実際には 12 バイトだが、将来
-    // フィールドが増えても `optlen` に渡す `u32` の範囲を超えないことを
-    // 明示し、`peer_uid` 側で実行時に panic しうる
-    // `u32::try_from(...).expect(...)` を使わずに済むようにする）。
+    // UCRED_SIZE は u32 に収まらなければならない不変条件をコンパイル時に保証する
+    // （`struct ucred` は pid/uid/gid の 3 フィールドのみで実際には 12 バイトだが、
+    // 将来フィールドが増えても `optlen` に渡す `u32` の範囲を超えないことを明示し、
+    // `peer_uid` 側で実行時に panic しうる `u32::try_from(...).expect(...)` を使わずに済む）。
     #[cfg(all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -179,18 +120,17 @@ mod linux {
     /// `getsockopt` の `optlen` に渡す `struct ucred` のバイト長（`u32`）。
     /// 上記の `const assert` により `as u32` での切り捨ては発生しない
     /// （コンパイル時に不変条件を保証済みのキャストであり、実行時に
-    /// panic する経路を持たない。H5・#820 security-auditor 指摘対応）。
+    /// panic する経路を持たない）。
     #[cfg(all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(super) const UCRED_LEN: u32 = UCRED_SIZE as u32;
 
-    // SOL_SOCKET・SO_PEERCRED の値は asm-generic の socket.h 由来で x86_64・
-    // aarch64 双方とも同じ値（1・17）だが、coding-rust.md の「定数を流用
-    // しない」方針に従い、アーキテクチャごとに個別の定数として定義する
-    // （どちらかの値を将来アーキ固有に変更した場合、もう一方の cfg 分岐は
-    // 影響を受けない）。
+    // SOL_SOCKET・SO_PEERCRED の値は asm-generic の socket.h 由来で x86_64・aarch64
+    // 双方とも同じ値（1・17）だが、coding-rust.md の「定数を流用しない」方針に従い、
+    // アーキテクチャごとに個別の定数として定義する（一方を将来アーキ固有に変更しても、
+    // もう一方の cfg 分岐は影響を受けない）。
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     pub(super) const SOL_SOCKET: i32 = 1;
     #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -235,8 +175,7 @@ unsafe extern "C" {
 
 /// 接続済みの `stream` の相手側（接続元）の、接続時点の実効 uid（euid）を
 /// 取得する（PLUG-12・security.md。実 uid ではない点・user namespace の外の
-/// uid が `overflowuid` として見える点はモジュール doc 参照。H2・#820
-/// security-auditor 指摘対応）。
+/// uid が `overflowuid` として見える点はモジュール doc 参照）。
 ///
 /// `stream` を借用し続けている間だけ有効な fd を渡すため、呼び出し中に
 /// fd がクローズされることはない。取得できない場合（syscall 失敗・
@@ -255,9 +194,8 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> Result<u32, IoError> {
             uid: 0,
             gid: 0,
         };
-        // H5・#820 security-auditor 指摘対応: 実行時に panic しうる
-        // `u32::try_from(...).expect(...)` を使わず、コンパイル時に不変条件を
-        // 保証済みの定数（`linux::UCRED_LEN`）を使う。
+        // 実行時に panic しうる `u32::try_from(...).expect(...)` を使わず、コンパイル時に
+        // 不変条件を保証済みの定数（`linux::UCRED_LEN`）を使う。
         let mut len = linux::UCRED_LEN;
 
         // SAFETY: fd は呼び出し元が `&UnixStream` を借用し続けている間だけ
@@ -334,28 +272,23 @@ mod syncfs_raw {
     //! 衝突しないよう、専用のサブモジュールに分離する）。
 
     unsafe extern "C" {
-        // SAFETY（宣言そのものの妥当性）: glibc / musl の
-        // `int syncfs(int fd)`（man 2 syncfs）と同じ引数・戻り値の型・幅
-        // （`c_int` は `i32`）で宣言している。ポインタ引数を取らないため、
-        // メモリレイアウトの誤りによる不変条件違反の余地がない。呼び出し側の
-        // 不変条件は呼び出し箇所（[`super::syncfs`]）の SAFETY コメントを
-        // 参照。
+        // SAFETY（宣言そのものの妥当性）: glibc / musl の `int syncfs(int fd)`（man 2 syncfs）と
+        // 同じ引数・戻り値の型・幅（`c_int` は `i32`）で宣言している。ポインタ引数を取らないため、
+        // メモリレイアウトの誤りによる不変条件違反の余地がない。呼び出し側の不変条件は
+        // 呼び出し箇所（[`super::syncfs`]）の SAFETY コメントを参照。
         pub(super) fn syncfs(fd: i32) -> i32;
     }
 }
 
-/// `syncfs(2)` の戻り値を [`IoError`] へ解釈する（`syncfs` 本体から分離し、
-/// 単体テストで判定ロジックだけを検証できるようにするための private
-/// ヘルパー）。
+/// `syncfs(2)` の戻り値を [`IoError`] へ解釈する（`syncfs` 本体から分離し、単体テストで
+/// 判定ロジックだけを検証できるようにするための private ヘルパー）。
 ///
 /// - `0` → 永続化に成功した（`Ok(())`）
-/// - `-1` → syscall が失敗した。呼び出し元が syscall 直後・他の処理を挟まず
-///   本関数を呼ぶことを前提に、ここで `last_os_error_to_ioerror` を呼んで
-///   errno を拾う（I3 対応と同じく、errno はスレッドローカルで後続の処理に
-///   よって上書きされうるため）
-/// - それ以外 → `syncfs(2)` の仕様（0 または -1 のみを返す）にない値であり、
-///   fail-closed で [`IoErrorCode::Internal`] にする（0 以外を成功として
-///   扱わない）
+/// - `-1` → syscall が失敗した。呼び出し元が syscall 直後・他の処理を挟まず本関数を呼ぶことを
+///   前提に、ここで `last_os_error_to_ioerror` を呼んで errno を拾う（errno はスレッドローカルで
+///   後続の処理によって上書きされうるため）
+/// - それ以外 → `syncfs(2)` の仕様（0 または -1 のみを返す）にない値であり、fail-closed で
+///   [`IoErrorCode::Internal`] にする（0 以外を成功として扱わない）
 #[cfg(target_os = "linux")]
 fn syncfs_rc_to_result(rc: i32) -> Result<(), IoError> {
     match rc {
@@ -369,32 +302,24 @@ fn syncfs_rc_to_result(rc: i32) -> Result<(), IoError> {
 }
 
 /// `fd` が属するファイルシステム全体を永続化する（`syncfs(2)`。Linux 専用・
-/// IO-2・TASK-15.2.1・#823）。
+/// IO-2・TASK-15.2.1）。
 ///
-/// 同期される範囲は `fd` が指すファイルだけではなく、`fd` が属する
-/// **ファイルシステム全体**である（man 2 syncfs）。FLUSH バリア
-/// （[`crate::barrier::FlushBarrier`]）以前の書き込みが永続化済みであることを
-/// 保証する FlushAck（IO-2）は、この意味論を前提に組み立てる
-/// （呼び出し元は `crate::barrier::persist_file_system`。TASK-15.2.2・#824）。
-///
-/// エラーを返したら同じ fd で再試行しない（errseq は `struct file` ごとに
-/// 1 回だけ報告するため、再試行が 0 を返して永続化を偽装しうる。呼び出し側の
-/// sink はポイズンする）。
+/// - 範囲: `fd` が指すファイルだけではなく、`fd` が属する**ファイルシステム全体**
+///   （man 2 syncfs）。FLUSH バリア（[`crate::barrier::FlushBarrier`]）以前の書き込みが
+///   永続化済みであることを保証する FlushAck（IO-2）は、この意味論を前提に組み立てる
+///   （呼び出し元は `crate::barrier::persist_file_system`。TASK-15.2.2）。
+/// - 再試行: エラーを返したら同じ fd で再試行しない（errseq は `struct file` ごとに 1 回だけ
+///   報告するため、再試行が 0 を返して永続化を偽装しうる。呼び出し側の sink はポイズンする）。
+///   EINTR でも再試行しない（man 2 syncfs の ERRORS は `EBADF`・`EIO`・`ENOSPC`・`EDQUOT` のみ）。
+/// - エラー: [`IoErrorCode::Internal`] を返し、panic しない。`fd` は呼び出し元が借用し続けている
+///   間だけ有効な値を渡すため、呼び出しの間にクローズ・再利用されることはない。
 ///
 /// # カーネル版数の要件（IO-2 の保証範囲）
-/// `syncfs(2)` は Linux 2.6.39・glibc 2.14 で追加された（man 2 syncfs の
-/// STANDARDS: Linux。他 OS には存在しない）。Linux 5.8 未満では不正な fd
-/// （`EBADF`）以外の失敗を報告せず、書き戻しに失敗した inode があっても
-/// `0` を返しうる。Linux 5.8 以降は、前回の `syncfs()` 呼び出し以降に
-/// 書き戻しに失敗した inode があればエラーを返す。FLUSH ACK の永続化保証は
-/// 実行環境のカーネル版数に依存し、5.8 未満のカーネルは呼び出し元
-/// （`crate::barrier::persist_file_system`）が事前に検出して拒否する（TASK-15.2.2・#824）。
-///
-/// `fd` は呼び出し元が借用し続けている間だけ有効な値を渡すため、呼び出しの
-/// 間にクローズ・再利用されることはない。EINTR による再試行は行わない
-/// （man 2 syncfs の ERRORS は `EBADF`・`EIO`・`ENOSPC`・`EDQUOT` のみで、
-/// シグナル割り込みによる失敗は定義されていない）。エラー時は
-/// [`IoErrorCode::Internal`] を返し、panic しない。
+/// `syncfs(2)` は Linux 2.6.39・glibc 2.14 で追加された（他 OS には存在しない）。Linux 5.8
+/// 未満では不正な fd（`EBADF`）以外の失敗を報告せず、書き戻しに失敗した inode があっても
+/// `0` を返しうる。5.8 以降は前回の `syncfs()` 以降に書き戻しに失敗した inode があればエラーを
+/// 返す。FLUSH ACK の永続化保証は実行環境のカーネル版数に依存し、5.8 未満のカーネルは呼び出し元
+/// （`crate::barrier::persist_file_system`）が事前に検出して拒否する。
 #[cfg(target_os = "linux")]
 pub(crate) fn syncfs(fd: impl AsFd) -> Result<(), IoError> {
     let raw_fd = fd.as_fd().as_raw_fd();
@@ -427,9 +352,9 @@ mod full_fsync_raw {
 const MAX_FULL_FSYNC_EINTR_RETRIES: u32 = 64;
 
 /// macOS: `fcntl(fd, F_FULLFSYNC)` を明示的に発行し、ファイル（またはディレクトリ）の
-/// データ・メタデータをドライブのキャッシュまで書き出す（IO-2・IO-3・TASK-15.3・#88。
-/// Codex #1146 P0: std の `File::sync_all` は `F_FULLFSYNC` を使うことを API として
-/// 保証しないため、実装に依存せず明示する）。
+/// データ・メタデータをドライブのキャッシュまで書き出す（IO-2・IO-3・TASK-15.3。
+/// std の `File::sync_all` は `F_FULLFSYNC` を使うことを API として保証しないため、
+/// 実装に依存せず明示する）。
 ///
 /// `crate::barrier` の macOS の永続化経路（helper スレッド・タイムアウト付き）から
 /// 呼ばれる。`F_FULLFSYNC` を拒否する FS（一部のネットワーク FS 等）では失敗を返し、
@@ -464,35 +389,27 @@ pub(crate) fn full_fsync(file: &std::fs::File) -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// ハンドル相対のファイル操作（TASK-19.2・IO-5・#100。`crate::guest_files` 専用）
+// ハンドル相対のファイル操作（TASK-19.2・IO-5。`crate::guest_files` 専用）
 // ---------------------------------------------------------------------------
 //
-// `crate::guest_files::GuestFileCreator` が共有ルートのディレクトリハンドルを
-// 起点に、パス文字列を再解決せずに祖先を 1 個ずつ辿る・作る・消すための薄い
-// ラッパー群。祖先の走査（どの名前をどの順で辿るか）・衝突の再検証・取り消しの
-// 判断は安全なコード（`guest_files`）が持ち、本節は 1 回の syscall / libc 呼び出し
-// ごとの安全な入口だけを提供する（unsafe の範囲を最小にするため）。
+// `crate::guest_files::GuestFileCreator` が共有ルートのディレクトリハンドルを起点に、
+// パス文字列を再解決せずに祖先を 1 個ずつ辿る・作る・消すための薄いラッパー群。走査・衝突の
+// 再検証・取り消しの判断は安全なコード（`guest_files`）が持ち、本節は 1 回の syscall / libc
+// 呼び出しごとの安全な入口だけを提供する（unsafe の範囲を最小にするため）。
 //
-// # アーキテクチャ差（Codex P0 指摘への確認記録を含む）
-// `open(2)` のフラグは Linux でもアーキテクチャごとに値が違う。x86_64 は
-// `include/uapi/asm-generic/fcntl.h` の値（`O_DIRECTORY = 0o200000`・
-// `O_NOFOLLOW = 0o400000`）を使うが、arm64 は
-// `arch/arm64/include/uapi/asm/fcntl.h` が AArch32 互換のため独自に
-// `O_DIRECTORY = 0o40000`・`O_NOFOLLOW = 0o100000`（`O_DIRECT = 0o200000`・
-// `O_LARGEFILE = 0o400000`）を定義し直している。asm-generic の値を arm64 へ
-// 流用すると、`O_DIRECTORY` のつもりで `O_DIRECT`、`O_NOFOLLOW` のつもりで
-// `O_LARGEFILE` を渡すことになり、symlink 非追従の保証が失われる。そのため
-// 定数は `beneath_consts` で OS・アーキテクチャごとに個別定義し、値を固定値の
-// テストで照合する（coding-rust.md「定数を流用しない」）。対応外のアーキ
-// テクチャ（Linux の x86_64 / aarch64 以外）では実装を丸ごとビルドから除外し、
-// 同じシグネチャの関数が常に `Unsupported` を返す（fail-closed。`guest_files`
-// は作成も走査も行えずエラーを返す）。
+// # アーキテクチャ差
+// `open(2)` のフラグは Linux でもアーキテクチャごとに値が違う。x86_64 は asm-generic の
+// `O_DIRECTORY = 0o200000`・`O_NOFOLLOW = 0o400000`、arm64 は独自に `O_DIRECTORY = 0o40000`・
+// `O_NOFOLLOW = 0o100000`（`O_DIRECT = 0o200000`・`O_LARGEFILE = 0o400000`）を定義する。
+// asm-generic の値を arm64 へ流用すると symlink 非追従の保証が失われるため、定数は
+// `beneath_consts` で OS・アーキテクチャごとに個別定義し固定値のテストで照合する
+// （coding-rust.md「定数を流用しない」）。対応外（Linux の x86_64 / aarch64 以外）では実装を
+// ビルドから除外し、同じシグネチャの関数が常に `Unsupported` を返す（fail-closed）。
 //
 // # 構造体レイアウトの前提
-// `struct dirent` は全体を宣言せず、先頭からの固定オフセットで `d_ino`（u64）と
-// `d_name`（NUL 終端）だけを読む。Linux（glibc・musl の 64 ビット版）は
-// `d_ino(8) d_off(8) d_reclen(2) d_type(1) d_name`、macOS（64 ビット inode 版。
-// arm64 は常にこの版、x86_64 は `$INODE64` シンボルで明示）は
+// `struct dirent` は先頭からの固定オフセットで `d_ino`（u64）と `d_name`（NUL 終端）だけを読む。
+// Linux（glibc・musl の 64 ビット版）は `d_ino(8) d_off(8) d_reclen(2) d_type(1) d_name`、
+// macOS（64 ビット inode 版。arm64 は常にこの版、x86_64 は `$INODE64` シンボルで明示）は
 // `d_ino(8) d_seekoff(8) d_reclen(2) d_namlen(2) d_type(1) d_name`。
 
 /// ハンドル相対の操作（[`mkdir_beneath`]・[`open_dir_beneath`]・
@@ -520,7 +437,7 @@ pub(crate) fn full_fsync(file: &std::fs::File) -> io::Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BeneathError {
     /// 辿ろうとした要素が symlink だった（辿らない。IO-5。呼び出し側で `EscapesRoot` に
-    /// 写す。#3352）。
+    /// 写す）。
     AncestorSymlink,
     /// 辿ろうとした要素が symlink 以外の非ディレクトリだった。
     AncestorNotDirectory,
@@ -746,14 +663,13 @@ mod beneath {
             ) -> i32;
 
             // SAFETY（宣言そのものの妥当性）: POSIX の `DIR *fdopendir(int fd)`・
-            // `struct dirent *readdir(DIR *)`・`void rewinddir(DIR *)`・
-            // `int closedir(DIR *)`。DIR は不透明ポインタ（`*mut c_void`）、dirent は
-            // 先頭バイトへのポインタとして扱い、`d_ino`・`d_name` だけを固定
-            // オフセットで読む（`beneath_consts::DIRENT_*`）。macOS の x86_64 は
-            // 64 ビット inode 版の DIR / dirent を扱うシンボル（`$INODE64`）を
-            // fdopendir・readdir・rewinddir で揃えて明示する（混在させると DIR の
-            // レイアウトが食い違う。closedir は版を持たない）。arm64 の macOS は
-            // 64 ビット inode 版のみのため接尾辞を付けない。
+            // `struct dirent *readdir(DIR *)`・`void rewinddir(DIR *)`・`int closedir(DIR *)`。
+            // DIR は不透明ポインタ（`*mut c_void`）、dirent は先頭バイトへのポインタとして扱い、
+            // `d_ino`・`d_name` だけを固定オフセットで読む（`beneath_consts::DIRENT_*`）。
+            // macOS の x86_64 は fdopendir・readdir・rewinddir を 64 ビット inode 版
+            // （`$INODE64`）で揃えて明示する（混在させると DIR のレイアウトが食い違う。
+            // closedir は版を持たない）。arm64 の macOS は 64 ビット inode 版のみのため
+            // 接尾辞を付けない。
             #[cfg_attr(
                 all(target_os = "macos", target_arch = "x86_64"),
                 link_name = "fdopendir$INODE64"
@@ -839,7 +755,7 @@ mod beneath {
     ///
     /// Linux では `O_DIRECTORY|O_NOFOLLOW` は末端が symlink でも `ENOTDIR` を返す
     /// （`ELOOP` ではない）ため、`ENOTDIR` のときは [`is_symlink_beneath`] で種類を
-    /// 判別する（#3352）。分類が変わるだけで、どちらも拒否である（fail-closed）。
+    /// 判別する。分類が変わるだけで、どちらも拒否である（fail-closed）。
     pub(crate) fn open_dir_beneath(dir: &File, name: &str) -> Result<File, BeneathError> {
         let cname = cstr(name)?;
         // SAFETY: `dir`・`cname` は mkdir_beneath と同じ。O_CREAT を指定しない
@@ -907,20 +823,18 @@ mod beneath {
         })
     }
 
-    /// `dir` 直下の通常ファイル `name` を、ハンドル相対・symlink 非追従で書き込み用に
-    /// 開く（`openat` + `O_WRONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK` に `mode` ごとの
-    /// `O_CREAT|O_EXCL`・`O_CREAT`・`O_CREAT|O_APPEND` を足す。mode 0o666。
-    /// umask 適用前）。切り詰めは行わない（呼び出し側が通常ファイルであることを
-    /// 確かめてから `set_len` で行う）。
+    /// `dir` 直下の通常ファイル `name` を、ハンドル相対・symlink 非追従で書き込み用に開く
+    /// （`openat` + `O_WRONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK` に `mode` ごとの `O_CREAT|O_EXCL`・
+    /// `O_CREAT`・`O_CREAT|O_APPEND` を足す。mode 0o666。umask 適用前）。切り詰めは行わない
+    /// （呼び出し側が通常ファイルであることを確かめてから `set_len` で行う）。
     ///
-    /// `crate::writeback::AppendFileSink::open_in`（IO-2・IO-3・TASK-15.3・#88）が、
-    /// 開いたファイルが `dir` のエントリであることを構造で保証するために使う
-    /// （パスを再解決しないため、呼び出し後に `dir` のパスが差し替えられても、返す
-    /// fd は `dir` のハンドルが指すディレクトリの中で開いたもの）。末端の symlink は
-    /// `ELOOP` で失敗する（`Io(kind)`）。`O_NONBLOCK` は、末端が FIFO のときに読み手を
-    /// 無期限に待たないため（REPAIR-5。読み手がいなければ `ENXIO`）。通常ファイルでは
-    /// 効果がない。通常ファイルかどうかの確認は呼び出し側が開いた fd で行う。
-    /// `CreateNew` で既存（symlink を含む）は `AlreadyExists`。
+    /// - 用途: `crate::writeback::AppendFileSink::open_in`（IO-2・IO-3・TASK-15.3）が、開いたファイルが
+    ///   `dir` のエントリであることを構造で保証するために使う（パスを再解決しないため、呼び出し後に
+    ///   `dir` のパスが差し替えられても、返す fd は `dir` のハンドルが指すディレクトリの中で開いたもの）。
+    /// - エラー: 末端の symlink は `ELOOP` で失敗する（`Io(kind)`）。`CreateNew` で既存（symlink を含む）は
+    ///   `AlreadyExists`。
+    /// - `O_NONBLOCK`: 末端が FIFO のときに読み手を無期限に待たないため（REPAIR-5。読み手がいなければ
+    ///   `ENXIO`）。通常ファイルでは効果がない。通常ファイルかどうかの確認は呼び出し側が開いた fd で行う。
     pub(crate) fn open_leaf_beneath(
         dir: &File,
         name: &str,
@@ -1168,7 +1082,7 @@ mod beneath {
         }
     }
 
-    /// `raw` の関数の型と `beneath_consts` を `libc` と照合する（#1842・IO-5・IO-2・REPAIR-12）。関数は呼ばない。
+    /// `raw` の関数の型と `beneath_consts` を `libc` と照合する（IO-5・IO-2・REPAIR-12）。関数は呼ばない。
     /// 親 `beneath` と同じ cfg（macOS、Linux の LP64 x86_64 / aarch64）の下にあり、ターゲットごとの
     /// `libc` の値と比べる。対象外: `LINKAT_FLAGS`（`libc` に無い方針値。`AT_SYMLINK_FOLLOW` を
     /// 含まないことだけ照合）。
@@ -1393,7 +1307,7 @@ mod beneath {
     }
 }
 
-/// 自前の FFI 宣言を `libc` 0.2.189 と `const` 評価で照合する（#1842・PLUG-12・IO-2・MVM-4・REPAIR-12）。
+/// 自前の FFI 宣言を `libc` 0.2.189 と `const` 評価で照合する（PLUG-12・IO-2・MVM-4・REPAIR-12）。
 /// 関数は呼ばない。ターゲットごとに `cfg` を揃え、そのターゲットの `libc` の値・レイアウトと比べる。
 /// `beneath` の定数・関数は `beneath::libc_abi`、`TEST_O_PATH` は `tests::libc_abi_fixtures`、
 /// vsock は `sys/vsock.rs` の `libc_abi` で照合する。
@@ -1401,7 +1315,7 @@ mod beneath {
 /// 対象外（理由つき）:
 /// - `linux::UCRED_SIZE`・`linux::UCRED_LEN`: `size_of::<Ucred>()` 由来で、構造体のサイズ照合に含まれる
 /// - `MAX_FULL_FSYNC_EINTR_RETRIES`: 再試行の上限で FFI ではない
-/// - 安全なラッパー群と `windows.rs`（Windows API。#1837 の範囲外）
+/// - 安全なラッパー群と `windows.rs`（Windows API は範囲外）
 #[cfg(test)]
 mod libc_abi {
     #[cfg(all(
@@ -1474,7 +1388,7 @@ mod libc_abi {
 mod tests {
     use super::*;
 
-    /// E・#820（PLUG-12）: `effective_uid` はプロセスの実行ユーザーの uid を
+    /// PLUG-12: `effective_uid` はプロセスの実行ユーザーの uid を
     /// 返し、成功する（呼び出しが panic しないことと、`libc` の `geteuid(2)`
     /// と同じ意味論で非負の `u32` を返すことの確認。テスト実行ユーザーの
     /// 実際の uid は環境依存のため具体値までは固定しない）。
@@ -1486,7 +1400,7 @@ mod tests {
         let _ = uid;
     }
 
-    /// E・#820（PLUG-12）: 自分自身に接続した UDS ソケットの相手側 uid は、
+    /// PLUG-12: 自分自身に接続した UDS ソケットの相手側 uid は、
     /// 自プロセスの実効 uid と一致する（同一プロセス内の自己接続のため）。
     #[test]
     fn e_820_peer_uid_of_self_connected_socket_matches_effective_uid() {
@@ -1502,7 +1416,7 @@ mod tests {
         }
     }
 
-    /// IO-2・TASK-15.2.1・#823: `syncfs_rc_to_result(0)` は永続化成功として
+    /// IO-2・TASK-15.2.1: `syncfs_rc_to_result(0)` は永続化成功として
     /// `Ok(())` になる。
     #[cfg(target_os = "linux")]
     #[test]
@@ -1510,7 +1424,7 @@ mod tests {
         assert_eq!(syncfs_rc_to_result(0), Ok(()));
     }
 
-    /// IO-2・TASK-15.2.1・#823: `syncfs(2)` の仕様にない戻り値（`0`・`-1` 以外）
+    /// IO-2・TASK-15.2.1: `syncfs(2)` の仕様にない戻り値（`0`・`-1` 以外）
     /// は、それを成功として扱わず `Internal` で拒否する（fail-closed）。
     #[cfg(target_os = "linux")]
     #[test]
@@ -1525,7 +1439,7 @@ mod tests {
         }
     }
 
-    /// IO-2・TASK-15.2.1・#823: `syncfs_rc_to_result(-1)` は
+    /// IO-2・TASK-15.2.1: `syncfs_rc_to_result(-1)` は
     /// `last_os_error_to_ioerror` 経由で `Internal` になり、メッセージが
     /// 呼び出しの文脈（`"syncfs failed"`）から始まる（errno の説明文自体は
     /// 環境依存のため固定しない）。
@@ -1540,7 +1454,7 @@ mod tests {
         );
     }
 
-    /// IO-2・TASK-15.2.1・#823: 一時ディレクトリを開いた fd に対する
+    /// IO-2・TASK-15.2.1: 一時ディレクトリを開いた fd に対する
     /// `syncfs` は成功する（ファイルは作らない。tempfile 系 crate は使わず
     /// `std::env::temp_dir()` を直接開く）。
     #[cfg(target_os = "linux")]
@@ -1551,7 +1465,7 @@ mod tests {
         syncfs(&dir).expect("syncfs on the temp dir's filesystem must succeed");
     }
 
-    /// IO-2・TASK-15.2.1・#823: `O_PATH` で開いた fd（データ操作 syscall を
+    /// IO-2・TASK-15.2.1: `O_PATH` で開いた fd（データ操作 syscall を
     /// 拒否する）に対する `syncfs` は `EBADF` で失敗し、`Internal` になる。
     /// `O_PATH` の値はアーキテクチャごとに個別定義する（coding-rust.md
     /// 「定数を流用しない」。値自体はどちらも `0o10000000`）。
@@ -1568,7 +1482,7 @@ mod tests {
     ))]
     const TEST_O_PATH: i32 = 0o10_000_000;
 
-    /// `TEST_O_PATH` を `libc` と照合する（#1842。使う試験は `io2_syncfs_on_o_path_fd_returns_ebadf`）。
+    /// `TEST_O_PATH` を `libc` と照合する（使う試験は `io2_syncfs_on_o_path_fd_returns_ebadf`）。
     #[cfg(all(
         target_os = "linux",
         target_pointer_width = "64",
@@ -1627,7 +1541,7 @@ mod tests {
         full_fsync(&dir_handle).expect("F_FULLFSYNC on a directory must succeed");
     }
 
-    /// IO-5・TASK-19.2（Codex P0 指摘の照合）: Linux x86_64 の `open(2)` 等の
+    /// IO-5・TASK-19.2: Linux x86_64 の `open(2)` 等の
     /// 定数は asm-generic の値（`include/uapi/asm-generic/fcntl.h`）。
     #[cfg(all(
         target_os = "linux",
@@ -1657,7 +1571,7 @@ mod tests {
         assert_eq!(c::DIRENT_NAME_OFFSET, 19);
     }
 
-    /// IO-5・TASK-19.2（Codex P0 指摘の照合）: Linux aarch64 は
+    /// IO-5・TASK-19.2: Linux aarch64 は
     /// `arch/arm64/include/uapi/asm/fcntl.h` が `O_DIRECTORY`・`O_NOFOLLOW` を
     /// asm-generic と異なる値（0o40000・0o100000）で定義し直す。asm-generic の
     /// 0o200000・0o400000 は arm64 では `O_DIRECT`・`O_LARGEFILE` にあたる。
@@ -1738,7 +1652,7 @@ mod tests {
         );
         impl TmpDir {
             fn new(tag: &str) -> Self {
-                // 残骸・PID 再利用との衝突を避けるため作成前に削除する（REPAIR-12・#3435）。
+                // 残骸・PID 再利用との衝突を避けるため作成前に削除する（REPAIR-12）。
                 let root = crate::test_root::test_root("fcio-sys", tag);
                 Self(root.to_path_buf(), root)
             }

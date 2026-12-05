@@ -1,5 +1,5 @@
 //! ストリーム型トランスポート（UDS・vsock）が共有する、フレーム単位の期限付き
-//! read / write の部品（IO-1・REPAIR-5・TASK-13.2.1・#820、vsock 追加は #1119）。
+//! read / write の部品（IO-1・REPAIR-5・TASK-13.2.1）。
 //!
 //! # 役割と呼び出し文脈
 //! - `crate::server`（UDS サーバー。[`crate::server::UdsConnection`]）と
@@ -11,8 +11,7 @@
 //!   fd を包んだ `TcpStream`（std の `From<OwnedFd>`。`read` / `write` /
 //!   `SO_RCVTIMEO` / `SO_SNDTIMEO` / `shutdown` / `dup` はソケットのアドレスファミリに
 //!   依存しない syscall のため vsock にもそのまま使える。`crate::vsock` 参照）を実装する。
-//! - 挙動は UDS 専用だった時点（#820・#1115）から変えていない。macOS の
-//!   `EINVAL` 判定（[`SET_TIMEOUT_EINVAL_MEANS_PEER_SHUTDOWN`]）は UDS の
+//! - macOS の `EINVAL` 判定（[`SET_TIMEOUT_EINVAL_MEANS_PEER_SHUTDOWN`]）は UDS の
 //!   macOS 向けヒューリスティックで、vsock（Linux 限定）では `false` の分岐だけを通る。
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -64,7 +63,7 @@ impl TimedStream for std::net::TcpStream {
 /// accept の期限切れを表すエラー（`crate::server` / `crate::vsock` の accept の全経路で共有する。
 /// ループ先頭・成功経路・WouldBlock・再試行判定のどこで期限切れを検出しても
 /// 同じ `code` / `message` を返し、観測イベントの見分けがつくようにする。
-/// REPAIR-4・REPAIR-5・#820）。
+/// REPAIR-4・REPAIR-5）。
 pub(crate) fn accept_timeout_error() -> IoError {
     IoError::new(
         IoErrorCode::Timeout,
@@ -72,16 +71,16 @@ pub(crate) fn accept_timeout_error() -> IoError {
     )
 }
 
-/// 受付ループの再試行判定（H3・H4・#820 security-auditor 指摘対応）。
+/// 受付ループの再試行判定。
 ///
 /// `remaining` が `Duration::ZERO` なら [`IoErrorCode::Timeout`]、
 /// `retries` が `max_retries` を超えていれば [`IoErrorCode::Unavailable`]
-/// （相手に起因する異常であり、実装バグを示す `Internal` ではない。H4）、
+/// （相手に起因する異常であり、実装バグを示す `Internal` ではない）、
 /// どちらでもなければ `None`（再試行を続ける）を返す純粋関数。
 ///
 /// 呼び出し元（`crate::server` / `crate::vsock` の accept）は、この判定の**前に**必ず件数の
-/// 加算・（peer credential 拒否の場合の）拒否の通知を済ませておく（H3。
-/// 期限の直前に起きた拒否も件数・記録に残すため）。
+/// 加算・（peer credential 拒否の場合の）拒否の通知を済ませておく
+/// （期限の直前に起きた拒否も件数・記録に残すため）。
 pub(crate) fn accept_retry_deadline_or_limit(
     remaining: Duration,
     retries: u32,
@@ -106,21 +105,15 @@ pub(crate) fn accept_retry_deadline_or_limit(
 /// 「短時間に大量の切断が続く」病的なケースの保険）。
 pub(crate) const MAX_ACCEPT_ABORT_RETRIES: u32 = 32;
 
-/// サーバーが受信してはならない応答系種別（`Ack`・`FlushAck`・`Nack`）を拒否する
-/// （IO-1・REPAIR-2・#820 レビュー指摘）。
+/// サーバーが受信してはならない応答系種別（`Ack`・`FlushAck`・`Nack`）を拒否する（IO-1・REPAIR-2）。
 ///
-/// UDS・vsock のサーバー側はクライアントからの `Write` / `Flush` のみを受け取る
-/// 想定であり（`Ack` / `FlushAck` はサーバーからクライアントへ返す側）、
-/// クライアントからこれらが届くのはプロトコル違反として扱う
-/// （`FrameKind` の全バリアントを列挙する `match` にし、将来種別が
-/// 追加された場合はここがコンパイルエラーになって判断漏れを防ぐ。
-/// fail-closed）。`crates/io/src/recv_limits.rs` モジュール doc の
-/// 「スコープ外」節が「サーバー側で Ack / FlushAck を受信した場合の拒否は
-/// TASK-13.2.1（#820）が担う」としている箇所の実体がこの関数である。
+/// UDS・vsock のサーバー側はクライアント発の要求だけを受け取る想定で、`Ack` / `FlushAck` /
+/// `Nack` が届くのはプロトコル違反として扱う（`FrameKind` の全バリアントを列挙する `match` にし、
+/// 将来種別が追加された場合はここがコンパイルエラーになって判断漏れを防ぐ。fail-closed）。
 ///
-/// v2 のファイル操作要求（`Create`・`WriteFile`・`Close`）はクライアント発の要求
-/// なのでここでは受理する。接続のモード（F3）に合わない種別の拒否は処理側
-/// （単一 sink モードは `writeback::serve_connection`）が担う。
+/// v2 のファイル操作要求（`Create`・`WriteFile`・`Close`）はクライアント発の要求なのでここでは
+/// 受理する。接続のモード（F3）に合わない種別の拒否は処理側（単一 sink モードは
+/// `writeback::serve_connection`）が担う。
 pub(crate) fn reject_client_originated_response_frame(kind: FrameKind) -> Result<(), IoError> {
     match kind {
         FrameKind::Write
@@ -140,9 +133,9 @@ pub(crate) fn reject_client_originated_response_frame(kind: FrameKind) -> Result
 /// 4: `ReceiveLimits::admit` で確保前の受理判定→5: 検証済みの `body_len` を上限に
 /// 本体を読む→6: `Frame::decode_body`）を実装する共通部。
 ///
-/// `accept_kind` は「この側が受信してよい種別」の判定で、サーバー側は
-/// `Write` / `Flush` のみ、クライアント側は `Ack` / `FlushAck` のみを通す
-/// （方向違いのフレームは `InvalidArgument`。IO-1・REPAIR-2）。`limits` は
+/// `accept_kind` は「この側が受信してよい種別」の判定で、サーバー側は要求系
+/// （`Write` / `Flush` / `Create` / `WriteFile` / `Close`）のみ、クライアント側は応答系
+/// （`Ack` / `FlushAck` / `Nack`）のみを通す（方向違いのフレームは `InvalidArgument`。IO-1・REPAIR-2）。`limits` は
 /// bind / connect で渡された値を使い、既定値を暗黙に使わない（TASK-13.4）。
 /// `pending_frames` は常に 0（単一接続のみを担い、複数接続を跨ぐキューを持たない。
 /// `crate::server` の「範囲外」節参照）。
@@ -218,20 +211,14 @@ pub(crate) fn send_frame_on<S: TimedStream>(
 /// `BodyBuffer` 参照）。
 pub(crate) const BODY_READ_CHUNK: usize = 64 * 1024;
 
-/// `set_read_timeout` / `set_write_timeout` に渡す残り時間の下限
-/// （#1115 codex レビュー指摘対応・macOS CI 実バグ修正）。
+/// `set_read_timeout` / `set_write_timeout` に渡す残り時間の下限。
 ///
-/// これらの std API は `Duration` をマイクロ秒精度の `timeval` へ変換して
-/// `setsockopt(2)` へ渡す。期限直前で `remaining_or_timeout` が返す残り
-/// 時間がこの精度を下回る（例: 数百ナノ秒）と、`timeval` 変換の結果が
-/// 実質ゼロになる。macOS はゼロの `SO_RCVTIMEO` / `SO_SNDTIMEO` を
-/// `EINVAL` で拒否し（`is_peer_shutdown_einval` はこの `EINVAL` を「相手が
-/// すでに切断した」と判定する既存のヒューリスティック）、相手がまだ接続
-/// したままでも `Unavailable` を誤って返してしまう
-/// （`repair5_uds_send_times_out_on_unresponsive_peer` の macOS CI 再現失敗。
-/// PR #1115 の `bench-regression` 以外の rust-ci macOS ジョブで観測。
-/// 期限を過ぎたかどうかの判定自体は変えず、`timeval` 精度未満の残り時間を
-/// 「実質期限切れ」として扱うだけで直す）。
+/// これらの std API は `Duration` をマイクロ秒精度の `timeval` へ変換して `setsockopt(2)` へ渡す。
+/// 期限直前の残り時間がこの精度を下回る（例: 数百ナノ秒）と変換結果が実質ゼロになり、macOS は
+/// ゼロの `SO_RCVTIMEO` / `SO_SNDTIMEO` を `EINVAL` で拒否する（`is_peer_shutdown_einval` は
+/// この `EINVAL` を「相手がすでに切断した」と判定するため、相手が接続したままでも `Unavailable`
+/// を誤って返してしまう）。期限を過ぎたかどうかの判定自体は変えず、`timeval` 精度未満の残り時間を
+/// 「実質期限切れ」として扱う。
 pub(crate) const MIN_REMAINING_TIMEOUT: Duration = Duration::from_micros(1);
 
 /// `deadline` までの残り時間を返す。残りが [`MIN_REMAINING_TIMEOUT`] 未満
@@ -251,18 +238,15 @@ pub(crate) fn remaining_or_timeout(deadline: Instant) -> Result<Duration, IoErro
     }
 }
 
-/// `io::Error` を `IoError` へ変換する（`crate::error` の `IoErrorCode`・
-/// ERR-1 対応）。相手から届いたデータを message に含めず、`ErrorKind`
-/// 程度の情報のみを載せる（security.md「情報漏えい」観点）。
+/// `io::Error` を `IoError` へ変換する（ERR-1 対応）。相手から届いたデータを message に含めず、
+/// `ErrorKind` 程度の情報のみを載せる（security.md「情報漏えい」観点）。
 ///
-/// `WouldBlock` / `TimedOut` もここでは `Timeout` に写像するが、
-/// `read_exact_until` / `read_body_until` / `write_all_until` は
-/// これらのエラーを本関数に渡さず、`remaining_or_timeout` によるフレーム
-/// 全体の期限の再計算へループを戻す（REPAIR-5・#820 レビュー指摘。ただし
-/// 読み取り経路の drain モードでの `WouldBlock` は、ループを戻さず EOF と
-/// 同じ `Unavailable` にする。[`ReadWait`] 参照）。テスト
-/// （`task13_2_1_map_io_error_maps_would_block_and_timed_out_to_timeout`）
-/// のために写像自体はここに残す。
+/// `WouldBlock` / `TimedOut` もここでは `Timeout` に写像するが、`read_exact_until` /
+/// `read_body_until` / `write_all_until` はこれらを本関数に渡さず、`remaining_or_timeout` による
+/// フレーム全体の期限の再計算へループを戻す（REPAIR-5）。ただし読み取り経路の drain モードでの
+/// `WouldBlock` は、ループを戻さず EOF と同じ `Unavailable` にする（[`ReadWait`] 参照）。
+/// 写像自体はテスト（`task13_2_1_map_io_error_maps_would_block_and_timed_out_to_timeout`）の
+/// ために残す。
 pub(crate) fn map_io_error(e: io::Error) -> IoError {
     match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
@@ -279,48 +263,33 @@ pub(crate) fn map_io_error(e: io::Error) -> IoError {
     }
 }
 
-/// この OS で、`set_read_timeout` / `set_write_timeout`（`setsockopt(2)` の
-/// `SO_RCVTIMEO` / `SO_SNDTIMEO`）が返す `EINVAL` を「相手がすでに切断した」
-/// ことの手がかりとして扱うか。macOS だけ `true`（根拠は
-/// [`is_peer_shutdown_einval`] 参照。H7・#820）。
+/// この OS で、`set_read_timeout` / `set_write_timeout`（`setsockopt(2)` の `SO_RCVTIMEO` /
+/// `SO_SNDTIMEO`）が返す `EINVAL` を「相手がすでに切断した」ことの手がかりとして扱うか。
+/// macOS だけ `true`（根拠は [`is_peer_shutdown_einval`] 参照）。
 ///
 /// cfg を実行時の判定から切り離して bool 定数に閉じ込め、判定関数
-/// （[`classify_read_timeout_error`]・[`map_write_timeout_error`]）には引数で
-/// 渡す。これにより macOS 側の分岐も Linux 上のユニットテストで確かめられる。
+/// （[`classify_read_timeout_error`]・[`map_write_timeout_error`]）には引数で渡す。これにより
+/// macOS 側の分岐も Linux 上のユニットテストで確かめられる。
 pub(crate) const SET_TIMEOUT_EINVAL_MEANS_PEER_SHUTDOWN: bool = cfg!(target_os = "macos");
 
-/// タイムアウト設定の失敗が「相手の切断を示す `EINVAL`」かを判定する純粋関数
-/// （D・H7・#820。PR #1113 の macOS CI 失敗の修正）。
+/// タイムアウト設定の失敗が「相手の切断を示す `EINVAL`」かを判定する純粋関数。
 ///
-/// `einval_means_peer_shutdown` には通常 [`SET_TIMEOUT_EINVAL_MEANS_PEER_SHUTDOWN`]
-/// を渡す（テストだけが両方の値を渡す）。`true` かつ `e` が OS の返した
-/// `EINVAL`（`kind() == InvalidInput` かつ `raw_os_error()` を持つ）のときだけ
-/// `true` を返す。std が OS を呼ばずに合成する `InvalidInput`（`Duration::ZERO`
-/// を渡した場合等。`raw_os_error()` を持たない）は対象外にし、実装の誤りを
-/// 相手の切断と取り違えない（加えて `remaining_or_timeout` が
-/// `Duration::ZERO` を渡さない）。
+/// `einval_means_peer_shutdown` には通常 [`SET_TIMEOUT_EINVAL_MEANS_PEER_SHUTDOWN`] を渡す
+/// （テストだけが両方の値を渡す）。`true` かつ `e` が OS の返した `EINVAL`
+/// （`kind() == InvalidInput` かつ `raw_os_error()` を持つ）のときだけ `true` を返す。std が OS を
+/// 呼ばずに合成する `InvalidInput`（`Duration::ZERO` を渡した場合等。`raw_os_error()` を持たない）は
+/// 対象外にし、実装の誤りを相手の切断と取り違えない。
 ///
-/// # macOS で `EINVAL` を相手の切断とみなす根拠
-/// - 実測: macOS CI では、相手が close した後のソケットに対する
-///   `set_read_timeout` が `EINVAL`（os error 22）を返す
-///   （`io1_uds_recv_reports_unavailable_on_peer_close` が再現するケースと、
-///   PR #1113 で失敗した 2 テスト）
-/// - XNU のソース（`sosetoptlock`）を読む限り、ソケットが送受信とも
-///   shutdown 済み（`SS_CANTRCVMORE` と `SS_CANTSENDMORE` の両方が立った状態。
-///   UDS では相手の close でこの状態になるように見える）のとき、setsockopt は
-///   オプションの種類によらず `EINVAL` を返すように見える。macOS の
-///   `setsockopt(2)` のマニュアルの `[EINVAL]` 項にも、接続済みであることを
-///   要するオプションを接続されていないソケットに指定した場合に返るとある。
-///   ただしどの状態で `EINVAL` になるかを実機で網羅的に確かめたものではない
-///
-/// # Linux（`false`）
-/// Linux では相手が切断済みでも `setsockopt` 自体は成功し、直後の
-/// `read` / `write` が `map_io_error` の切断系 `ErrorKind` を返す。したがって
-/// `EINVAL` は相手の接続とは無関係な実装上の異常（不正な timeout 値の指定等）を
-/// 示す可能性が高い。macOS の判断を Linux に転用すると、本来 `Internal`
-/// （実装バグ）として報告すべきものを相手の切断に読み替えてバグを隠す側に
-/// 倒れるため、Linux では常に `false` を返す（H7・#820 security-auditor 指摘
-/// 対応）。
+/// - macOS（`true`）の根拠: 相手が close した後のソケットへの `set_read_timeout` が `EINVAL`
+///   （os error 22）を返すことを実測している（`io1_uds_recv_reports_unavailable_on_peer_close`）。
+///   XNU の `sosetoptlock` を読む限り、送受信とも shutdown 済み（`SS_CANTRCVMORE` と
+///   `SS_CANTSENDMORE` が両方立った状態。UDS では相手の close でこうなるように見える）の
+///   ソケットへの setsockopt は、オプションによらず `EINVAL` を返すように見える（どの状態で
+///   `EINVAL` になるかを実機で網羅的に確かめたものではない）。
+/// - Linux（`false`）: 相手が切断済みでも `setsockopt` は成功し、直後の `read` / `write` が
+///   `map_io_error` の切断系 `ErrorKind` を返す。`EINVAL` は不正な timeout 値の指定等の実装上の
+///   異常を示す可能性が高く、macOS の判断を転用すると `Internal`（実装バグ）を相手の切断に
+///   読み替えて隠すため、常に `false` を返す。
 pub(crate) fn is_peer_shutdown_einval(e: &io::Error, einval_means_peer_shutdown: bool) -> bool {
     einval_means_peer_shutdown
         && e.kind() == io::ErrorKind::InvalidInput
@@ -338,24 +307,20 @@ pub(crate) enum ReadTimeoutAction {
     Fail(IoError),
 }
 
-/// 読み取り経路（`read_exact_until`・`read_body_until`）の `set_read_timeout`
-/// の失敗を処置へ振り分ける純粋関数（IO-1・REPAIR-5・#820。PR #1113 の macOS
-/// CI 失敗の修正）。
+/// 読み取り経路（`read_exact_until`・`read_body_until`）の `set_read_timeout` の失敗を処置へ
+/// 振り分ける純粋関数（IO-1・REPAIR-5）。
 ///
 /// - [`is_peer_shutdown_einval`] が `true`（macOS の `EINVAL`）:
 ///   [`ReadTimeoutAction::DrainWithoutTimeout`]
-/// - それ以外（Linux の `EINVAL`・他の `ErrorKind`・std が合成した
-///   `InvalidInput`）: `Internal` の [`ReadTimeoutAction::Fail`]
+/// - それ以外（Linux の `EINVAL`・他の `ErrorKind`・std が合成した `InvalidInput`）:
+///   `Internal` の [`ReadTimeoutAction::Fail`]
 ///
 /// # 失敗にせず読み続ける理由
-/// 相手が close 前に送り切ったデータは受信バッファに残っており、ここで
-/// `Unavailable` にすると正当なフレーム（1 フレーム送って閉じる相手の最後の
-/// フレーム等）を読まずに失う。以前の実装（H7）は macOS の `EINVAL` を
-/// 読み取り経路でも `Unavailable` にしていたため、このフレームを失っていた。
-/// タイムアウトを設定できなくてもハングしないことは、XNU の性質（送受信とも
-/// shutdown 済みのソケットの read は受信バッファのデータを返し、尽きれば 0 を
-/// 返してブロックしないように見えること）には依存させず、[`ReadWait`] が
-/// ソケットを nonblocking にしてから read することで担保する。
+/// 相手が close 前に送り切ったデータは受信バッファに残っており、ここで `Unavailable` にすると
+/// 正当なフレーム（1 フレーム送って閉じる相手の最後のフレーム等）を読まずに失う。
+/// タイムアウトを設定できなくてもハングしないことは、XNU の性質（送受信とも shutdown 済みの
+/// ソケットの read は受信バッファのデータを返し、尽きれば 0 を返してブロックしないように見える
+/// こと）には依存させず、[`ReadWait`] がソケットを nonblocking にしてから read することで担保する。
 pub(crate) fn classify_read_timeout_error(
     e: io::Error,
     einval_means_peer_shutdown: bool,
@@ -370,12 +335,11 @@ pub(crate) fn classify_read_timeout_error(
     }
 }
 
-/// 書き込み経路（`write_all_until`）の `set_write_timeout` の失敗を
-/// `IoError` へ変換する純粋関数（D・H7・#820）。
+/// 書き込み経路（`write_all_until`）の `set_write_timeout` の失敗を `IoError` へ変換する純粋関数。
 ///
 /// - [`is_peer_shutdown_einval`] が `true`（macOS の `EINVAL`）: `Unavailable`
-///   （相手が閉じていれば書けないため、読み取り経路と違い続行しない。
-///   切断済みの相手への操作を実装バグを示す `Internal` で誤って報告しない）
+///   （相手が閉じていれば書けないため、読み取り経路と違い続行しない。切断済みの相手への操作を
+///   実装バグを示す `Internal` で誤って報告しない）
 /// - それ以外: `Internal`
 pub(crate) fn map_write_timeout_error(e: io::Error, einval_means_peer_shutdown: bool) -> IoError {
     if is_peer_shutdown_einval(&e, einval_means_peer_shutdown) {
@@ -391,41 +355,27 @@ pub(crate) fn map_write_timeout_error(e: io::Error, einval_means_peer_shutdown: 
     }
 }
 
-/// 読み取り経路（`read_exact_until`・`read_body_until`）の 1 回の呼び出しの
-/// 間、各 read の前の期限判定・待ち時間の設定と、相手の切断後に受信バッファの
-/// 残りを読み出す drain モードを管理する（IO-1・REPAIR-5・#820。PR #1113 の
-/// macOS CI 失敗の修正）。
+/// 読み取り経路（`read_exact_until`・`read_body_until`）の 1 回の呼び出しの間、各 read の前の
+/// 期限判定・待ち時間の設定と、相手の切断後に受信バッファの残りを読み出す drain モードを管理する
+/// （IO-1・REPAIR-5）。
 ///
 /// # drain モード
-/// [`Self::before_read`] で `set_read_timeout` の失敗が
-/// [`ReadTimeoutAction::DrainWithoutTimeout`] に振り分けられると、ソケットを
-/// nonblocking に切り替えて drain モードへ入る。drain モードでは:
+/// [`Self::before_read`] で `set_read_timeout` の失敗が [`ReadTimeoutAction::DrainWithoutTimeout`]
+/// に振り分けられると、ソケットを nonblocking に切り替えて入る。drain モードでは:
 ///
-/// - 各 read の前の期限判定（`remaining_or_timeout`）は通常時と同じく行う
-/// - `set_read_timeout` はその呼び出しの残りでは呼び直さない（相手の切断は
-///   元に戻らず、呼び直しても同じ失敗になるだけのため）
-/// - read はブロックせず、データ・0（EOF）・`WouldBlock` のいずれかで即座に
-///   返る。`WouldBlock` は受信バッファが空であることを示し、相手はもう送って
-///   こないため EOF と同じ `Unavailable` にする（呼び出し元が
-///   [`Self::is_draining`] で判定する。通常時のように待ち直すと期限まで
-///   busy loop になる）
+/// - 各 read の前の期限判定（`remaining_or_timeout`）は通常時と同じく行い、`set_read_timeout` は
+///   呼び直さない（相手の切断は元に戻らず、同じ失敗になるだけのため）
+/// - read はブロックせず、データ・0（EOF）・`WouldBlock` のいずれかで即座に返る。`WouldBlock` は
+///   受信バッファが空で相手はもう送ってこないため EOF と同じ `Unavailable` にする（呼び出し元が
+///   [`Self::is_draining`] で判定する。通常時のように待ち直すと期限まで busy loop になる）
 ///
 /// # blocking への復帰
-/// [`Self::finish`] が読み取り関数の終了時（成功・失敗とも）に blocking へ
-/// 戻し、読み取り関数の外から見たソケットの状態を「blocking＋呼び出しごとの
-/// タイムアウト」に保つ。`EINVAL` が相手の切断以外の原因だった場合に
-/// nonblocking のまま返すと、次の recv / send で `set_*_timeout` が成功しても
-/// read / write が `WouldBlock` を返し続け、期限まで busy loop になりうる
-/// （`write_all_until` は blocking＋`SO_SNDTIMEO` が前提）。相手が本当に切断
-/// 済みなら、次の recv は再び drain モードへ入り、send は `set_write_timeout`
-/// の失敗で `Unavailable` になるため、戻しても害はない。
-///
-/// nonblocking の切り替えが失敗した場合は `Internal` を返す（fail-closed。
-/// 復帰の失敗では受信済みのフレームも失う）。accept 経路（`accept_with`）は
-/// 相手が切断済みの接続にも `set_nonblocking(false)` を呼んでおり、その接続の
-/// 最初の `set_read_timeout` が `EINVAL` になる
-/// `io1_uds_recv_reports_unavailable_on_peer_close` が macOS CI で通っている
-/// ことから、この状態のソケットでも切り替えは成功すると見込んでいる。
+/// [`Self::finish`] が読み取り関数の終了時（成功・失敗とも）に blocking へ戻し、ソケットの状態を
+/// 「blocking＋呼び出しごとのタイムアウト」に保つ（`EINVAL` が切断以外の原因なのに nonblocking の
+/// まま返すと、次の recv / send で `WouldBlock` を返し続け期限まで busy loop になりうる。
+/// `write_all_until` は blocking＋`SO_SNDTIMEO` が前提）。相手が本当に切断済みなら、次の recv は
+/// 再び drain モードへ入り、send は `set_write_timeout` の失敗で `Unavailable` になるため戻しても
+/// 害はない。nonblocking の切り替えに失敗したら `Internal`（fail-closed）。
 pub(crate) struct ReadWait {
     draining: bool,
 }
@@ -498,14 +448,13 @@ impl ReadWait {
     }
 }
 
-/// `buf` を埋め切るまで読む。フレーム全体の `deadline` を基準に毎回残り
-/// 時間を計算し直すため、1 バイトずつ小出しに送ってくる相手でも
-/// フレーム全体の期限で打ち切られる（期限後に read を始めず、各 read の待ちも
-/// 残り時間が上限。超過はソケットのタイムアウトの粒度の範囲に収まる。
+/// `buf` を埋め切るまで読む。フレーム全体の `deadline` を基準に毎回残り時間を計算し直すため、
+/// 1 バイトずつ小出しに送ってくる相手でもフレーム全体の期限で打ち切られる（期限後に read を
+/// 始めず、各 read の待ちも残り時間が上限。超過はソケットのタイムアウトの粒度の範囲に収まる。
 /// REPAIR-5）。
 ///
-/// 相手が切断済みでも受信バッファに残ったデータは読み切り、尽きたところで
-/// `Unavailable` を返す（macOS の扱いは [`ReadWait`] 参照。IO-1・#820）。
+/// 相手が切断済みでも受信バッファに残ったデータは読み切り、尽きたところで `Unavailable` を返す
+/// （macOS の扱いは [`ReadWait`] 参照。IO-1）。
 pub(crate) fn read_exact_until<S: TimedStream>(
     stream: &mut S,
     buf: &mut [u8],
@@ -527,10 +476,9 @@ pub(crate) fn read_exact_with<S: TimedStream>(
     what: &'static str,
     wait: &mut ReadWait,
 ) -> Result<(), IoError> {
-    // 1 バイトも読めていない EOF はフレーム境界での正常な切断、読み途中の EOF は
-    // 不完全なフレームでの切断なので、メッセージで区別する
-    // （SIGKILL テスト用サーバー `crash_test_server` が正常切断だけを終了コード 0 に
-    // するため。TASK-18.1.1・#825・IO-3）。
+    // 1 バイトも読めていない EOF はフレーム境界での正常な切断、読み途中の EOF は不完全な
+    // フレームでの切断なので、メッセージで区別する（`crash_test_server` が正常切断だけを
+    // 終了コード 0 にする。TASK-18.1.1・IO-3）。
     let mut filled = 0usize;
     let peer_closed = |filled: usize| {
         if filled == 0 {
@@ -569,11 +517,9 @@ pub(crate) fn read_exact_with<S: TimedStream>(
                         | io::ErrorKind::TimedOut
                 ) =>
             {
-                // 個々の read 呼び出しの期限切れ（`WouldBlock` /
-                // `TimedOut`）では即座に諦めず、`remaining_or_timeout` に
-                // よるフレーム全体の期限の再計算へループを戻す
-                // （REPAIR-5）。期限を過ぎていれば次の周回の先頭で
-                // `remaining_or_timeout` が `Timeout` を返す。
+                // 個々の read の期限切れ（`WouldBlock` / `TimedOut`）では諦めず、
+                // `remaining_or_timeout` によるフレーム全体の期限の再計算へループを戻す
+                // （REPAIR-5）。期限後は次の周回の先頭で `Timeout` になる。
                 continue;
             }
             Err(e) => return Err(map_io_error(e)),
@@ -582,38 +528,22 @@ pub(crate) fn read_exact_with<S: TimedStream>(
     Ok(())
 }
 
-/// 受信中のフレーム本体（`body_len` バイト）を、届いた分だけ少しずつ
-/// 確保しながらためるバッファ（REPAIR-2・security.md の DoS 対策。#820
-/// codex P0 指摘対応）。[`read_body_until`] が読み取りループの中で使う。
+/// 受信中のフレーム本体（`body_len` バイト）を、届いた分だけ少しずつ確保しながらためるバッファ
+/// （REPAIR-2・security.md の DoS 対策）。[`read_body_until`] が読み取りループの中で使う。
 ///
-/// # 確保容量の上限（#820 codex P0 指摘対応）
-/// 容量を `body_len` 以下に保つ。`Vec::extend_from_slice` 等の
-/// 償却つき成長は容量を幾何級数的に増やすため、実際の確保容量が受理済みの
-/// `body_len` を超えうる（以前の実装の問題）。本型は次の 2 点でこれを防ぐ:
-///
-/// - 初期容量は `min(body_len, BODY_READ_CHUNK)`
-/// - 空き領域を使い切ったときだけ `reserve_exact(min(BODY_READ_CHUNK,
-///   body_len - 容量))` で伸ばす（`reserve_exact` は償却つきの上乗せを
-///   せず、要求量は `body_len` を超えない。std の文書はアロケータが要求より
-///   多い領域を返すことを許すが、現行の `Vec` はその余剰を容量に含めない。
-///   容量の推移はテストで具体値を照合する）。`resize` は伸ばした直後に
-///   その空き領域をゼロ埋めするためだけに呼び、容量ぴったりまでしか
-///   伸ばさないので内部で再確保は起きない
-///
-/// 伸長は空きを使い切ったときに限るため、相手が 1 バイトずつ小出しに
-/// 送ってきても再確保は最大 `ceil(body_len / BODY_READ_CHUNK)` 回、
-/// ゼロ埋めも各バイト 1 回ずつに収まる（1 回の read ごとにゼロ埋めや
-/// 再確保をやり直す実装にすると、小出しの相手に CPU を浪費させられる）。
-/// 読み込み先は `Vec` の領域そのもので、ペイロード大の中間バッファ・
-/// 二重コピーを使わない（以前の実装が持っていた 64 KiB のスタック上の
-/// 一時配列も使わない）。
-///
-/// # 不変条件
-/// `filled <= buf.len() <= buf.capacity() <= body_len`。`buf.len()` は
-/// 初期化済み（ゼロ埋め済みまたは受信済み）の範囲、`filled` はそのうち
-/// 実際に受信したバイト数を表す。受信していないゼロ埋め領域を本体として
-/// 返さないよう、[`Self::into_body`] は `filled == body_len` のときだけ
-/// 本体を返す。
+/// - 確保容量: 常に `body_len` 以下に保つ（償却つき成長は容量を `body_len` 超へ増やしうるため
+///   使わない）。初期容量は `min(body_len, BODY_READ_CHUNK)`、空き領域を使い切ったときだけ
+///   `reserve_exact(min(BODY_READ_CHUNK, body_len - 容量))` で伸ばす。std はアロケータが要求より
+///   多い領域を返すことを許すが、現行の `Vec` はその余剰を容量に含めない（容量の推移はテストで
+///   具体値を照合する）。
+/// - 再確保・ゼロ埋め: `resize` は伸ばした領域のゼロ埋めのためだけに容量ぴったりまで呼ぶので
+///   内部で再確保しない。小出しに送る相手でも再確保は最大 `ceil(body_len / BODY_READ_CHUNK)` 回、
+///   ゼロ埋めは各バイト 1 回に収まる。
+/// - 読み込み先は `Vec` の領域そのもので、ペイロード大の中間バッファ・二重コピーを使わない。
+/// - 不変条件: `filled <= buf.len() <= buf.capacity() <= body_len`。`buf.len()` は初期化済み
+///   （ゼロ埋め済みまたは受信済み）の範囲、`filled` はそのうち実際に受信したバイト数。受信して
+///   いないゼロ埋め領域を本体として返さないよう、[`Self::into_body`] は `filled == body_len`
+///   のときだけ本体を返す。
 pub(crate) struct BodyBuffer {
     buf: Vec<u8>,
     filled: usize,
@@ -698,35 +628,20 @@ impl BodyBuffer {
     }
 }
 
-/// `body_len` バイトの本体を、届いた分だけ少しずつ確保しながら読む
-/// （申告された長さだけで一度に確保しない。security.md の DoS 対策）。
-/// 確保容量を `body_len` 以下に保つ仕組みは [`BodyBuffer`] を参照
-/// （#820 codex P0 指摘対応）。
+/// `body_len` バイトの本体を、届いた分だけ少しずつ確保しながら読む（申告された長さだけで
+/// 一度に確保しない。security.md の DoS 対策）。確保容量を `body_len` 以下に保つ仕組みは
+/// [`BodyBuffer`] を参照。
 ///
-/// # `AdmittedHeader::allocate_body` を経由しない理由（B1・#820 レビュー
-/// 指摘。security P2）
-/// `crate::recv_limits::AdmittedHeader::allocate_body` は一括確保する経路
-/// （`crate::protocol::Frame::decode_body` 等が本体をまるごと読める場合
-/// 向け）であり、本関数は相手が遅い・悪意ある場合でも接続 1 本あたりの
-/// 瞬間的なメモリ使用量を抑えるため、あえて `body_len` 分を分割して読む。
-/// どちらの経路でも「確保量の上限は `admit` を通過した
-/// `AdmittedHeader`（ここでは `body_len`）からしか得ない」という契約は
-/// 変わらない（`crates/io/src/recv_limits.rs` モジュール doc「埋める穴」
-/// 節・`AdmittedHeader::allocate_body` のドキュメンテーションコメント
-/// 参照）。
-///
-/// # 受信 1 フレームあたりの確保量
-/// 本関数が返す本体の容量は `body_len` ちょうど。呼び出し元
-/// （[`ConnectionInner::recv_frame`]）はこれを
-/// `AdmittedHeader::decode_body_owned` → `crate::protocol::Frame::decode_body_owned`
-/// へ所有権ごと渡し、チェックサム検証後に末尾のチェックサムを落とした同じ
-/// 領域をペイロードとして使う（複製しない。#820 codex P0 指摘対応）。
-/// したがって 1 フレームの受信で申告長に比例して確保するのは、
-/// `AdmittedHeader` 由来の `body_len` ぶんの 1 回だけである。
-///
-/// # 相手の切断後（IO-1・#820）
-/// 相手が切断済みでも受信バッファに残ったデータは読み切り、尽きたところで
-/// `Unavailable` を返す（macOS の扱いは [`ReadWait`] 参照）。
+/// - 一括確保の `crate::recv_limits::AdmittedHeader::allocate_body` を経由しない理由: 相手が遅い・
+///   悪意ある場合でも接続 1 本あたりの瞬間的なメモリ使用量を抑えるため、`body_len` 分を分割して
+///   読む。どちらの経路でも確保量の上限は `admit` を通過した `AdmittedHeader`（ここでは
+///   `body_len`）からしか得ない。
+/// - 確保量: 返す本体の容量は `body_len` ちょうど。呼び出し元（`recv_frame_on`）はこれを
+///   `AdmittedHeader::decode_body_owned` → `crate::protocol::Frame::decode_body_owned` へ
+///   所有権ごと渡し、チェックサム検証後に末尾のチェックサムを落とした同じ領域をペイロードとして
+///   使う（複製しない）。1 フレームの受信で申告長に比例して確保するのは `body_len` ぶんの 1 回だけ。
+/// - 相手の切断後（IO-1）: 受信バッファに残ったデータは読み切り、尽きたところで `Unavailable`
+///   を返す（macOS の扱いは [`ReadWait`] 参照）。
 pub(crate) fn read_body_until<S: TimedStream>(
     stream: &mut S,
     body_len: usize,
@@ -770,10 +685,9 @@ pub(crate) fn read_body_with<S: TimedStream>(
                         | io::ErrorKind::TimedOut
                 ) =>
             {
-                // read_exact_with と同じ理由でループを戻す（REPAIR-5）。
-                // `BodyBuffer::read_once` はエラー時に `filled` を進めない
-                // ため、ゼロ埋め済みの未受信領域が本体として数えられる
-                // ことはない。
+                // read_exact_with と同じ理由でループを戻す（REPAIR-5）。`read_once` は
+                // エラー時に `filled` を進めないため、未受信のゼロ埋め領域が本体として
+                // 数えられることはない。
                 continue;
             }
             Err(e) => return Err(map_io_error(e)),
@@ -833,7 +747,7 @@ pub(crate) fn write_all_until<S: TimedStream>(
 mod direction_tests {
     use super::*;
 
-    /// IO-1・REPAIR-2・#3161: サーバーは Create / WriteFile / Close を受理し、
+    /// IO-1・REPAIR-2: サーバーは Create / WriteFile / Close を受理し、
     /// Ack / FlushAck / Nack（応答系）を InvalidArgument で拒否する。
     #[test]
     fn io1_server_accepts_file_requests_and_rejects_responses() {

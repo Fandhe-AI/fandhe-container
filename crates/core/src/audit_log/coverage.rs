@@ -1,35 +1,28 @@
-//! 監査の記録を 100% 満たせない環境の判定と方針（SEC-4・TASK-41 追補・#2027。監査配送 6/6）。
+//! 監査の記録を 100% 満たせない環境の判定と方針（SEC-4・TASK-41 追補。監査配送 6/6）。
 //!
-//! # 役割と呼び出し文脈
+//! 監査の配送は 2 層に分かれる（`docs/design/audit-delivery.md` 4 章・7 章）。
 //!
-//! 監査の配送は 2 層に分かれる（`docs/design/audit-delivery.md` 4 章・7 章。2026-10-15 採用・#2018）。
+//! - **確実な層**: seccomp の ERRNO 側の拒否を USER_NOTIF で supervisor が記録する経路。
+//!   記録先を作れない環境では起動を拒否する（fail-closed）。判定は supervisor の入口（`run_main`）が持つ
+//! - **カーネル監査に頼る層**: `KILL_PROCESS` の `AUDIT_SECCOMP` と Landlock の `AUDIT_LANDLOCK_*`。記録を書くのはカーネルで、
+//!   読み手は外部（auditd 等）。使えない環境では警告して起動を続け、縮退を 3 か所（inspect・構造化ログ・監査記録）に出す。
+//!   厳格モード（[`AuditCoveragePolicy::Strict`]）では縮退を拒否する
 //!
-//! - **確実な層**: seccomp の ERRNO 側の拒否を USER_NOTIF で supervisor が受けて記録する経路。記録先を作れない
-//!   環境では起動を拒否する（fail-closed）。判定は supervisor の入口（`run_main`）が持ち、本モジュールの対象外
-//! - **カーネル監査に頼る層**: `KILL_PROCESS` の `AUDIT_SECCOMP` と Landlock の `AUDIT_LANDLOCK_*`。記録を書くのは
-//!   カーネルで、読み手は外部（auditd 等）。使えない環境では警告して起動を続け、縮退を 3 か所（inspect・構造化ログ・
-//!   監査記録）に出す。厳格モード（[`AuditCoveragePolicy::Strict`]）では縮退を拒否する
+//! 本モジュールは後者の縮退の判定（[`assess`]）と方針による拒否（[`AuditCoverage::enforce`]）、観測値の読み取り（Linux 限定の
+//! [`KernelAuditProbe::read_host`]）を持つ。呼び出し元は本番 launcher の `launch_checked`（fork の前に評価・強制・記録）と supervisor の手順
+//! 4（cgroup の追記より前の前倒し判定）。型と純関数は 3 OS で公開する（CLI-1）。
 //!
-//! 本モジュールは後者の「縮退の判定」（[`assess`]）と「方針による拒否」（[`AuditCoverage::enforce`]）、観測値の
-//! 読み取り（Linux 限定の [`KernelAuditProbe::read_host`]）を持つ。呼び出し元は core の本番 launcher
-//! （`oci_runtime::launcher` の `launch_checked`。fork の前に評価・強制・記録する）と、supervisor の手順 4
-//! （cgroup の追記より前の前倒し判定）。型と純関数は 3 OS で公開する（CLI-1）。
-//!
-//! # 契約と残余（REPAIR-3: 実装済みを装わない）
-//!
-//! - [`KernelAuditLayerStatus::Requested`] は「観測できる範囲に否定する証拠が無く、記録を要求した」だけを意味する。
-//!   外部の読み手がいるか・exclude 規則・backlog の超過は**非特権では確かめられない**（`AUDIT_GET` は
+//! - [`KernelAuditLayerStatus::Requested`] は「観測できる範囲に否定する証拠が無く、記録を要求した」だけを意味する（REPAIR-3:
+//!   実装済みを装わない）。外部の読み手がいるか・exclude 規則・backlog の超過は**非特権では確かめられない**（`AUDIT_GET` は
 //!   `CAP_AUDIT_CONTROL` / `CAP_AUDIT_READ` が要り、要求しない）ため判定に使わない。「記録された」とは書かない
-//! - `AUDIT_SECCOMP` は `audit_enabled` に依存しない（v6.12 の `audit_seccomp` は有効・無効にかかわらず記録を強制
-//!   する。`docs/design/audit-seccomp-reader.md` 2.2・#2237）。記録が出なくなる条件は `CONFIG_AUDITSYSCALL` の欠如・
-//!   起動時の `audit=0`・exclude 規則・backlog 超過で、前二者を下記の観測が拾う。一方 Landlock の `AUDIT_LANDLOCK_*`
-//!   は v6.15 の `security/landlock/audit.c` が `audit_enabled` を見て早期に戻る箇所を持つ（同書 5 章）。プロセス内の
-//!   読み手と `CAP_AUDIT_READ` の付与は未決（オーナー承認待ち。現状は付与しない）
-//! - 観測は固定の 3 点に限る: `/proc/sys/kernel/seccomp/actions_logged`（`kill_process` を含むか）、`/proc/cmdline`
-//!   の `audit=0` 系、`/proc/self/loginuid` の有無（`CONFIG_AUDIT` を持つカーネルだけが作る）。読めなかった観測は
-//!   [`KernelAuditLayerStatus::Unknown`] とし、縮退と同じに扱う
-//! - 出力（診断行・監査記録・inspect・`state.json`）は固定語彙と数値だけで、`/proc/cmdline` などホスト由来の
-//!   文字列は転記しない（ログ注入の余地を作らない）
+//! - `AUDIT_SECCOMP` は `audit_enabled` に依存しない（v6.12。`docs/design/audit-seccomp-reader.md` 2.2）。記録が出なくなる条件は `CONFIG_AUDITSYSCALL`
+//!   の欠如・起動時の `audit=0`・exclude 規則・backlog 超過で、前二者を下記の観測が拾う。Landlock の `AUDIT_LANDLOCK_*` は v6.15 が
+//!   `audit_enabled` を見て早期に戻る箇所を持つ（同書 5 章）。プロセス内の読み手と `CAP_AUDIT_READ` の付与は未決（オーナー承認待ち。
+//!   現状は付与しない）
+//! - 観測は固定の 3 点に限る: `/proc/sys/kernel/seccomp/actions_logged`（`kill_process` を含むか）、`/proc/cmdline` の `audit=0` 系、`/proc/self/loginuid`
+//!   の有無（`CONFIG_AUDIT` を持つカーネルだけが作る）。読めなかった観測は [`KernelAuditLayerStatus::Unknown`] とし、縮退と同じに扱う。
+//!   出力（診断行・監査記録・inspect・`state.json`）は固定語彙と数値だけで、`/proc/cmdline`
+//!   などホスト由来の文字列は転記しない（ログ注入の余地を作らない）
 
 use std::fmt;
 use std::str::FromStr;
@@ -316,7 +309,7 @@ impl KernelAuditProbe {
             return Some(hex.chars().all(|c| c == '0'));
         }
         match unsigned.chars().next() {
-            // 符号だけ(`audit=+`・`audit=-`)は数値として不正。値が空(`audit=`)だけは従来どおり無効扱い。
+            // 符号だけ(`audit=+`・`audit=-`)は数値として不正。値が空(`audit=`)だけは無効扱い。
             None => {
                 if value.is_empty() {
                     Some(true)

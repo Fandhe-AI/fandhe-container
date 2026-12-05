@@ -1,24 +1,19 @@
-//! seccomp 拒否報告から監査レコードを作るフック（SEC-4・CORE-5・TASK-41.2・#193）。
+//! seccomp 拒否報告から監査レコードを作るフック（SEC-4・CORE-5・TASK-41.2）。
 //!
-//! # 役割
+//! カーネルの seccomp 拒否報告（SIGSYS の siginfo、または user notification の `seccomp_notif`）を検証済みの [`SeccompDenialReport`] に変換し、
+//! [`AuditRecord`] をちょうど 1 件組み立てて [`AuditSink`] へ渡す。OS 非依存の純粋な関数で、syscall・I/O・`unsafe` を持たない。
 //!
-//! カーネルの seccomp 拒否報告（SIGSYS の siginfo、または user notification の `seccomp_notif`）を
-//! 検証済みの [`SeccompDenialReport`] に変換し、[`AuditRecord`] をちょうど 1 件組み立てて
-//! [`AuditSink`] へ渡す。OS 非依存の純粋な関数で、syscall・I/O・`unsafe` を持たない。
-//!
-//! # 呼び出し元・契約
-//!
-//! - 呼び出し元は supervisor の USER_NOTIF listener ループ（`fandhe-container-supervisor` の `seccomp_notify`。#2025）。
-//!   SIGSYS ハンドラ経由（`from_sigsys`）は未実装（REPAIR-3）。supervisor の start 経路は `ProductionLauncherBuilder::
-//!   seccomp_errno_delivery(UserNotif)` で ERRNO 側の 43 件を通知にし、ループが PID を変換して本フックで記録してから
-//!   `-EPERM` で応答する。それ以外の launcher（既定の `Errno`）は従来どおり `ERRNO(EPERM)` で報告が発生しない。exec 経路（#2385）は filter を `USER_NOTIF` で載せ、応答者は exec の親（supervisor の `exec`。
-//!   期限つきの本フック `record_seccomp_denial_for_until` で記録。#2544）。`unshare`・`ptrace`・`kexec_load` は `KILL_PROCESS`（ESC-06）。`KILL_PROCESS` では終了するプロセス自身が記録を書けず、
-//!   プロセス内の SIGSYS ハンドラ経由の `SeccompDenialReport::from_sigsys` も使えない。そのため KILL 側では
-//!   本フックを使わない（正の記録はカーネルの `AUDIT_SECCOMP`、補助は親の回収点が出す
-//!   `AuditEvent::ExitSignal`。#2004）
-//! - カーネル報告値は untrusted。構築子で検証し、panic しない。syscall 番号・arch は拒否された試行を
-//!   落とさないよう値を保存する（SEC-4 の 100% 記録）
-//! - シンクの失敗は握りつぶさず `Err` で伝播する。リトライ・フォールバックは呼び出し側（`write_with_fallback`・#840 の `KernelAuditFallback`）の担当
+//! - 呼び出し元は supervisor の USER_NOTIF listener ループ（`fandhe-container-supervisor` の `seccomp_notify`）。SIGSYS ハンドラ経由（`from_sigsys`）
+//!   は未実装（REPAIR-3）。supervisor の start 経路は `ProductionLauncherBuilder::seccomp_errno_delivery(UserNotif)` で ERRNO 側の 43 件を通知にし、
+//!   ループが PID を変換して本フックで記録してから `-EPERM` で応答する。それ以外の launcher（既定の `Errno`）は `ERRNO(EPERM)`
+//!   で報告が発生しない。exec 経路は filter を `USER_NOTIF` で載せ、応答者は exec の親（supervisor の `exec`。期限つきの本フック
+//!   `record_seccomp_denial_for_until` で記録）
+//! - `unshare`・`ptrace`・`kexec_load` は `KILL_PROCESS`（ESC-06）。終了するプロセス自身は記録を書けず、プロセス内の SIGSYS ハンドラ経由の
+//!   `SeccompDenialReport::from_sigsys` も使えないため、KILL 側では本フックを使わない（正の記録はカーネルの `AUDIT_SECCOMP`、
+//!   補助は親の回収点が出す `AuditEvent::ExitSignal`）
+//! - カーネル報告値は untrusted。構築子で検証し、panic しない。syscall 番号・arch
+//!   は拒否された試行を落とさないよう値を保存する（SEC-4 の 100% 記録）
+//! - シンクの失敗は握りつぶさず `Err` で伝播する。リトライ・フォールバックは呼び出し側（`write_with_fallback`・`KernelAuditFallback`）の担当
 
 use crate::traits::{ContainerId, TraitError};
 

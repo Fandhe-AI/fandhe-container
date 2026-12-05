@@ -1,116 +1,29 @@
-//! 分離違反の監査レコード型（SEC-4・TASK-41.1・#192）。
+//! 分離違反の監査レコード型（SEC-4・TASK-41.1）。固定スキーマで、syscall も I/O も持たない（OS 非依存。3 OS でコンパイルされる）。
 //!
 //! # 役割
 //!
-//! `AuditLayer` の 11 種（seccomp・landlock・mount・plugin_trust・plugin_peer・exec_target・entrypoint・
-//! control_channel・exit_signal・audit_coverage・pasta_verify）で起きた分離違反の試行と、それに付随する補助の記録を、
-//! 原因特定に必要な情報（syscall 番号・対象パス・プロセス ID・タイムスタンプ）付きで表す固定スキーマの型を定義する。
-//! `exit_signal` は違反そのものではなく回収点が見た終了シグナルの補助記録、`audit_coverage` は監査を 100% 満たせない
-//! 環境で起動を続けた縮退の記録である。
-//! 本モジュール本体（`audit_log.rs`）の型定義は syscall も I/O も持たない（OS 非依存。3 OS でコンパイルされる）。
-//! I/O を持つのは下位モジュール（`file_writer`・`kernel_audit`・`control_relay`・`file_sink` など）である。
+//! `AuditLayer` の各層で起きた分離違反の試行と補助の記録を、原因特定に要る情報（syscall 番号・対象パス・プロセス ID・
+//! タイムスタンプ）付きで表す。`exit_signal` は回収点が見た終了シグナルの補助記録、`audit_coverage` は監査を 100% 満たせない
+//! 環境で起動を続けた縮退の記録で、いずれも違反そのものではない。I/O は下位モジュール（`file_writer`・`kernel_audit`・
+//! `control_relay`・`file_sink` など）が持つ。層ごとの記録点・理由語彙・パスの有無は [`AuditEvent`] の各 variant の doc に書く。
 //!
-//! # 呼び出し元・契約
+//! # 契約
 //!
-//! - マウント検証/API レイヤーの記録ヘルパと記録先トレイトは [`mount`]・[`AuditSink`]（TASK-41.4・#195。
-//!   `exec::audit_mount_violation` と `oci_runtime::audit_mount_config_error` がここを使う。
-//!   本番 sink `FileAuditSink`〔#1594〕は実装済み。CLI の create は destination 拒否を配線済み〔#2480〕。plugin-cri の peer 認証の拒否は層 `plugin_peer` として配線済み〔#2484〕。healthcheck 等への配線は未実装）
-//! - exec の対象の拒否（層 `exec_target`）は `exec::audit_exec_violation` / `exec::record_exec_target_rejection`
-//!   が [`AuditEvent::ExecTarget`] として記録する。supervisor の通しの入口 `run_command` が親プロセス側で
-//!   1 拒否 1 件を記録する（#1465。worker の経路の拒否は `exec::record_exec_worker_rejection_at` で、種別 `rootfs_pivot`
-//!   の `rootfs_is_host_root` は層 `mount` のパスなし・理由コードつきの 1 件になる）。パスは持たない（型で保証）
-//! - エントリポイント検証の拒否（層 `entrypoint`。#1595）は `exec::audit_entrypoint_violation` /
-//!   `exec::record_entrypoint_rejection` が [`AuditEvent::Entrypoint`] として記録する。launch と exec の
-//!   子が共有する検証（`exec_checked_entrypoint` 等）の拒否理由 8 種を載せる層で、exec の
-//!   `SetupFailed` は supervisor の `run_command*` が親側で 1 拒否 1 件を記録する。パスは持たない
-//!   （型で保証）。記録の PID と時刻は記録を行った親プロセスのもので、時刻は拒否から最大で exec の
-//!   上限時間ぶん遅れ得る。ワイヤー形式には安定値 `entrypoint` が `layer` に増える（既存の層の行は不変。
-//!   `reason` を持つ層は plugin_trust・plugin_peer・exec_target・entrypoint・pasta_verify・control_channel と、理由つきの mount のレコード）。launch 経路（本番 launcher の子）の entrypoint 違反は、子が状態 pipe の exec 前の 2 行目で返し、親〔launcher の呼び出し元〕が `exec::audit_entrypoint_violation` で記録して配線済み（#2624）。`R` の後の `execveat` の errno 由来の失敗は `X` 行で届き起動失敗になるが、違反ではないため記録しない（#2716）。状態 pipe を持たない `spawn_container` 系の子は、製品コードからの呼び出し元が無いため配線しないと決定（#2716。製品の入口を足すときは状態 pipe 付きの `spawn_container_via_intermediate` を通すこと。REPAIR-3）
-//! - pasta バイナリの起動時の再検証の拒否（層 `pasta_verify`。SEC-4・PLUG-11・NET-9・#3330）は、supervisor の start の入口が
-//!   [`AuditEvent::PastaVerify`] として中継 sink（`ControlAuditRelay`）経由で 1 拒否 1 件を配送する（実装済み）。理由は
-//!   [`PastaVerifyRejection`] の 2 種（`pasta_record_changed`・`pasta_permission_denied`）で、パスは持たない（型で保証）。
-//!   作成時（CLI の create）の `PermissionDenied` は D2 と両立しないため記録しない
-//! - pod の namespace への join（`linux.namespaces[].path`。層 `pod_namespace_join`。SEC-4・SEC-5・CORE-3・NET-3・#2872）は、
-//!   start の素性検査の受理と拒否を [`AuditEvent::PodNamespaceJoin`] として 1 件ずつ配送する（閉じた語彙の
-//!   [`PodNamespaceJoinOutcome`] 21 種。パス・pid・inode は持たない〔型で保証〕。作業スレッドからは `ControlAuditRelay` が運ぶ）
-//! - supervisor の制御チャネルの接続元の拒否（層 `control_channel`。SEC-4・SEC-1・SUP-1・#2058）は、制御チャネルのサーバー
-//!   （`fandhe-container-supervisor` の `control/server.rs`）が `ControlObserver::record_peer_rejection`
-//!   （`control/observe.rs`）経由で [`AuditEvent::ControlPeer`] として記録する。理由は [`ControlPeerRejection`] の 2 種
-//!   （`control_peer_uid_mismatch`・`control_peer_credentials_unavailable`）で、パス・接続元の uid と pid は持たない。
-//!   コンテナ ID は observer が持っていれば付く。supervisor は複数スレッドのため配送は中継 `ControlAuditRelay` を通し、
-//!   記録先へ書けなければ構造化ログ（`control_peer_rejected`）に出す
-//! - 終了シグナルの補助記録（層 `exit_signal`。SEC-4・ESC-06・#2004）は、本番 launcher の回収点
-//!   （`oci_runtime::launch` の `with_exit_audit`・`record_exit_signal_once`）が、SIGSYS で終わったのを初めて見たときに
-//!   回収の後で 1 回だけ [`AuditEvent::ExitSignal`] として記録する。[`record_exit_signal_until`] を [`RECORD_WAIT_LIMIT`]
-//!   の期限つきで使い、記録先は supervisor が単一スレッドの間に作った `ControlAuditRelay`（`exit_audit_sink`。#2236）。
-//!   コンテナ ID・signal・target_pid（回収した側の PID namespace の値）を載せ、syscall・arch は持たない。
-//!   seccomp 由来とは断定できない補助の記録で、正の記録はカーネルの `AUDIT_SECCOMP`。pid 1 以外の子孫は観測できない
-//! - 監査の縮退の記録（層 `audit_coverage`。SEC-4・#2027）の判定は `coverage` モジュール（[`assess`]・[`AuditCoverage`]・
-//!   [`AuditCoveragePolicy`] の `best-effort`・`strict`）で行う。本番 launcher の `assess_audit_coverage` が fork の前に評価し、
-//!   厳格モードなら起動を拒否する。縮退していれば [`AuditEvent::AuditCoverageDegraded`] を `mount::deliver_until` で
-//!   コンテナ ID つき・launch の期限つきの 1 件として配送する。書けなければ [`AUDIT_COVERAGE_RECORD_FAILED_LINE`] を出し、
-//!   分離の記録（`state.json` の `launchIsolation`・inspect）にも失敗を載せる（#2468）。理由は `reason` ではなく
-//!   `seccomp_kill`・`landlock` の 2 欄（ワイヤーでは `seccomp_kill_reason`・`landlock_reason`。`coverage_reasons()`）で持つ
-//! - TASK-41.3（#194）の Landlock フックは [`landlock_denial_record`] で実装済み（プロセス内で観測した
-//!   `EACCES` の写像まで。ワークロードの拒否のカーネル側監査〔Linux 6.15+ の `AUDIT_LANDLOCK_*`〕による
-//!   捕捉は未実装）
-//! - TASK-41.2（#193。seccomp フックは `seccomp_hook` に実装済み。拒否報告 [`SeccompDenialReport`] から
-//!   レコードを 1 件組み立てて [`AuditSink`] へ渡す。ただし現行フィルタは禁止 syscall に `ERRNO(EPERM)` を返し
-//!   〔`unshare`・`ptrace`・`kexec_load` は `KILL_PROCESS` で終了するが、終了するプロセス自身は記録を書けない〕
-//!   通知は発生しない既定の launcher では、フックは呼ばれない。supervisor の start 経路は
-//!   `ProductionLauncherBuilder::seccomp_errno_delivery(UserNotif)` で ERRNO 側を USER_NOTIF にし、listener ループ
-//!   〔`fandhe-container-supervisor::seccomp_notify`。#2025〕が `record_seccomp_denial_for` で記録してから `-EPERM` で応答する。
-//!   exec 経路〔SUP-6〕も #2544 で USER_NOTIF になり、exec の親が listener に応答して記録する（`docs/design/audit-delivery.md` 9.4）。KILL 側の正の記録はカーネルの
-//!   `AUDIT_SECCOMP`、親の回収点が出す `exit_signal` 層の補助記録は [`AuditEvent::ExitSignal`]〔#2004〕）・41.4（#195 マウント検証/API。
-//!   `exec::IsolationViolation` からの写像もここで扱う）が、違反検知時に [`AuditRecord`] を組み立てる
-//! - ローカルファイルへの JSON Lines 書き込み（主経路）は `file_writer` で実装済み（TASK-41.5.1・#839）。
-//!   型自体に `serde` の derive は付けず、非公開 DTO でワイヤースキーマへ写す（共通ログ型 `LogLine` 経由で書く。#3115・ERR-4）。
-//!   主経路の失敗時のカーネル監査（NETLINK_AUDIT）フォールバックは `kernel_audit` で実装済み（TASK-41.5.2・#840）。
-//!   両者を束ねる本番 sink `FileAuditSink`（`AuditSink` 実装。#1594）も実装済みで、supervisor の exec は
-//!   `exec::default_audit_sink` で構築する。一方、常時の二重記録（tee）によるクラッシュ・改ざん時の記録保持は **未実装**（REPAIR-3: 実装済みを装わない。追跡先は #3417 のコメントで諮る）。
-//!   launch 経路（launcher）への配線は supervisor の start 経路から結線済み（#1819。`default_audit_sink` の sink を本番 launcher へ渡す）で、
-//!   healthcheck は単一スレッドの exec 専用 helper（supervisor の `healthcheck-exec`）が `FileAuditSink` を直接使う（#2441。周期実行の結線は #2953 で実装済み。`@audit.log` のサイズ上限は `AUDIT_LOG_MAX_BYTES`）。CLI の exec への配線は #2626 が追う（未実装）。plugin 信頼検証は
-//!   CLI の plugin バックエンド（`fandhe-container-cli` の `plugin_backend`。macOS・Windows の本番経路）に配線済み
-//!   （#2013）。記録先は `FileAuditSink::open_in_state_root` で作り、macOS では主経路（`file_writer` の fd 相対 open と
-//!   拡張 ACL の拒否、`file_sink` の `run_isolated` の macOS 版。#2429）が成功すれば `Recorded` になる（代替経路は
-//!   未実装で、主経路が失敗すれば `SinkFailed`。#2430）。Windows では `FileStateStore` が未実装のため記録先を作れず
-//!   `SinkFailed` になる。発見・検証・spawn は core の入口 `plugin_backend::open_backend_runtime`（W4・#4684）が持ち、
-//!   peer 拒否の記録は `plugin_backend::peer_audit`（W5・#4689）が担う（設計は docs/design/plugin-backend-wiring.md 4.7）
-//! - レイヤーごとのペイロードを [`AuditEvent`] の enum で持ち、「syscall の無い seccomp 違反」のような
-//!   不正な組み合わせを構築できない（REPAIR-2）。値は各 newtype の構築子が検証する
+//! - ペイロードは [`AuditEvent`] の enum で持ち、不正な組み合わせを構築できない（REPAIR-2）。値は各 newtype の構築子が検証する
 //! - 秘密情報（資格情報・環境変数・namespace 識別子）は含めない。ホスト側の実パスを載せるかは各フックで判断する
-//!
-//! # 将来仕様
-//!
-//! syscall 番号はアーキテクチャ相対（x86_64 / aarch64 で異なる）ため、seccomp レコードは
-//! アーキ識別子（`AUDIT_ARCH_*`。[`AuditSyscallArch`]）を併せて持つ（#193 で決定）。
-//! コンテナ ID は #1618 で [`AuditRecord::container_id`] として追加済み（検証済みの `ContainerId` のみ。
-//! mount・exec_target・entrypoint の配送ヘルパが載せる。seccomp は supervisor の listener ループが `record_seccomp_denial_for` で載せる〔#2025〕。
-//! pasta_verify〔start の入口。#3330〕・control_channel〔observer が分かる場合〕・exit_signal〔#2004〕・audit_coverage〔#2027〕も載せる。landlock への配線は未実装。
-//! plugin_trust は検証がコンテナを特定する前に走り特定のコンテナに属さないため、載せない〔#2013〕。plugin_peer も特定のコンテナに属さないため載せない）。
-//! 拒否した段は #3121 で [`AuditRecord::stage`] として追加済み（`IsolationStage` と同じ固定語彙の [`AuditStage`]）。
-//! `ExecError::stage` が手元にある記録点（`exec` のマウント・exec 対象・entrypoint の違反と launch の pre-pivot 失敗）と、
-//! supervisor の exec の親の記録が載せる。他の層は載せない（キー自体を出さない）。親の記録点の段の対応づけ（#3209・#3294）:
-//!
-//! - **entrypoint**（worker の `ok` 行。`exec::record_entrypoint_rejection_at`）: 結果行で届いた `ExecChildStep` を
-//!   `ExecChildStep::stage` で写す。届かなければ載せない
-//! - **worker の失敗**（worker の `err` 行。`exec::record_exec_worker_rejection_at`）: `err` 行の段の欄は
-//!   `IsolationStage::as_str` のトークンで、親は `IsolationStage::from_token` で引き直してそのまま記録の `stage` に載せる
-//!   （恒等の写像で、第 2 の対応表は持たない）。worker は違反を伴うときだけ `ExecError::stage` を運ぶ。bundle の rootfs の
-//!   固定の拒否〔`RootfsPinError`〕は段を持たないため、利用者向けメッセージ（`exec stage validate:`）と同じ出所の
-//!   `Validate` を呼び出した段として運ぶ。欄の無い旧形式の行・未知のトークン・違反なしで段ありは
-//!   壊れた行として拒否し、記録しない（fail-closed）。違反ありで段なしは受理し、段を捏造せず段なしで記録する
-//!
-//! pid1 の PID は未検証の候補しか得られないため載せない。フィールドは非公開かつ `#[non_exhaustive]` なので、
-//! 後から追加しても破壊的変更にならない。
-//!
-//! # 段を載せない記録点と理由（未実装。#3209・REPAIR-3）
-//!
-//! - **制御チャネルの中継**（`ControlAuditRelay`）: 枠が段を運ばず、段つきの記録を通すと段は落ちる（拒否せず記録は
-//!   残す。試験で固定）。現行の配線では段つきの記録（単一スレッドの launch と pre-pivot）は `FileAuditSink` へ直接
-//!   書かれ中継を通らず、exec の親も中継ではなく `FileAuditSink` を使うため、段を運ぶ必要が生じていない。拡張が
-//!   要るのは、複数スレッドの文脈から中継経由で段つきの層を記録する経路を足すとき（healthcheck は
-//!   単一スレッドの helper が `FileAuditSink` を直接使うため該当しない。#2441）。そのときは段だけでなく Entrypoint・ExecTarget などの層ごと運べるようにする
+//! - 書き込み: 主経路は `file_writer` の JSON Lines（TASK-41.5.1）、失敗時のカーネル監査（NETLINK_AUDIT）は `kernel_audit`（TASK-41.5.2）。
+//!   両者を束ねる本番 sink は `FileAuditSink`（[`AuditSink`] 実装）。型に `serde` の derive は付けず、非公開 DTO でワイヤースキーマへ写す（ERR-4）
+//! - mount の記録ヘルパと記録先は [`mount`]・[`AuditSink`]（TASK-41.4）。Landlock は [`landlock_denial_record`]（TASK-41.3。
+//!   プロセス内で観測した `EACCES` の写像まで）
+//! - seccomp（TASK-41.2）: 拒否報告 [`SeccompDenialReport`] から 1 件組み立てて [`AuditSink`] へ渡す。現行フィルタは禁止 syscall に
+//!   `ERRNO(EPERM)`（`unshare`・`ptrace`・`kexec_load` は `KILL_PROCESS` で終了し、終了するプロセス自身は記録を書けない）を返して通知しないため、
+//!   既定の launcher ではフックは呼ばれない。KILL 側の正の記録はカーネルの `AUDIT_SECCOMP` で、親の回収点の補助記録は `exit_signal` 層。
+//!   supervisor の start 経路と exec 経路（SUP-6）は USER_NOTIF にし、listener が `record_seccomp_denial_for` で記録する（`docs/design/audit-delivery.md` 9.4）
+//! - 未実装（REPAIR-3: 実装済みを装わない）: 常時の二重記録（tee）によるクラッシュ・改ざん時の記録保持（追跡先 #3417）・CLI の exec への
+//!   配線（#2626）・landlock への container_id の配線・ワークロードの Landlock 拒否のカーネル監査（Linux 6.15+ の `AUDIT_LANDLOCK_*`）による捕捉・
+//!   macOS で主経路が失敗したときの代替経路（#2430。失敗は `SinkFailed`）。Windows は `FileStateStore` 未実装で記録先を作れず `SinkFailed`
+//! - plugin 信頼検証は CLI の plugin バックエンド（macOS・Windows の本番経路）に配線済みで、発見・検証・spawn は
+//!   `plugin_backend::open_backend_runtime`、peer 拒否の記録は `plugin_backend::peer_audit`（設計は docs/design/plugin-backend-wiring.md 4.7）
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod control_relay;
@@ -530,11 +443,8 @@ impl AuditLayer {
 pub enum AuditEvent {
     /// seccomp 違反。syscall・arch は必須。パスは持たない（ユーザー空間ポインタは TOCTOU になるため）。
     ///
-    /// 破壊的変更（TASK-41.2・SEC-4）: TASK-41.1 の `Seccomp { syscall }` に必須の `arch` を追加した。
-    /// syscall 番号はアーキ相対で arch 無しでは解釈できず、後から任意項目にすると誤解釈した記録を
-    /// 構築できてしまうため、互換形（任意項目・別 variant）にしない。本 crate は `publish = false` で
-    /// 外部利用者がおらず、リポ内の構築・match は同 PR で追随済み。
-    /// 移行手順: 構築は `Seccomp { syscall, arch: AuditSyscallArch::from_raw(<AUDIT_ARCH_*>) }` とし、
+    /// syscall 番号はアーキ相対で arch 無しでは解釈できず、任意項目にすると誤解釈した記録を構築できてしまうため、
+    /// `arch` は必須とし互換形（任意項目・別 variant）にしない（TASK-41.2・SEC-4。本 crate は `publish = false`）。
     /// パターンは `Seccomp { syscall, .. }` と書く（`arch` を読むなら `AuditRecord::seccomp_arch()`）。
     Seccomp {
         /// 拒否された syscall。
@@ -551,13 +461,10 @@ pub enum AuditEvent {
     },
     /// マウント検証 / API の拒否。パス検証による拒否ならパスあり、計画段階の拒否ならなし。
     ///
-    /// 違反の理由コード（`ViolationReason` の静的トークン。例: `rootfs_is_host_root`）を `reason` に載せる
-    /// （SEC-4・TASK-41.4 追補・#1701）。理由の語彙を持たない API 層（OCI config の拒否。
-    /// `record_mount_rejection`）は `None` で、その行の出力は従来と変わらない。OCI 側に理由トークンを
-    /// 持たせるかは #652（TASK-98.1）の共通ログ型と合わせて決める（REPAIR-3）。
+    /// 違反の理由コード（`ViolationReason` の静的トークン。例: `rootfs_is_host_root`）を `reason` に載せる（SEC-4・TASK-41.4）。
+    /// 理由の語彙を持たない API 層（OCI config の拒否。`record_mount_rejection`）は `None`。
+    /// OCI 側に理由トークンを持たせるかは #652（TASK-98.1）の共通ログ型と合わせて決める（REPAIR-3）。
     ///
-    /// 破壊的変更: `Seccomp` の `arch`（TASK-41.2）と同じく、フィールド追加で構築とパターンが壊れる。
-    /// 移行手順: 構築は `Mount { path, reason: None }`（理由を持つ経路は `Some(..)`）、
     /// パターンは `Mount { path, .. }` と書く（理由を読むなら `AuditRecord::reason()`）。
     Mount {
         /// 拒否されたマウント先パス。
@@ -588,6 +495,9 @@ pub enum AuditEvent {
     /// 理由トークンだけを持ち、**パスは持たない**（型で保証する。REPAIR-2）。期待 cgroup パス・
     /// ホスト側パス・namespace 識別子はコンテナ ID と cgroup 配置の記録から再導出でき原因特定に不要で、
     /// システム共通の監査ログ（カーネル監査フォールバック）へホスト構成を露出させないため。
+    ///
+    /// supervisor の通しの入口 `run_command` が親プロセス側で 1 拒否 1 件を記録する。worker の経路の拒否は
+    /// `exec::record_exec_worker_rejection_at` で、種別 `rootfs_pivot` の `rootfs_is_host_root` は層 `mount` のパスなし・理由コードつきの 1 件になる。
     ExecTarget {
         /// 拒否理由トークン（`exec_target_*` 等の静的トークン。[`AuditReason`] 参照）。
         reason: AuditReason,
@@ -597,6 +507,13 @@ pub enum AuditEvent {
     /// 理由トークンだけを持ち、**パスは持たない**（型で保証する。REPAIR-2）。対象は常にそのコンテナの
     /// エントリポイントか新 root の `/dev`・`/proc`・`/dev/null` で理由コードだけで原因を特定でき、
     /// システム共通の監査ログへコンテナ内パスやホスト構成を出さないため。
+    ///
+    /// launch と exec の子が共有する検証（`exec_checked_entrypoint` 等）の拒否理由を載せる層で、exec の `SetupFailed` は
+    /// supervisor の `run_command*` が親側で 1 拒否 1 件を記録する。
+    /// 記録の PID と時刻は記録を行った親プロセスのもので、時刻は拒否から最大で exec の上限時間ぶん遅れ得る。launch 経路の違反は子が
+    /// 状態 pipe の exec 前の 2 行目で返し、親が `exec::audit_entrypoint_violation` で記録する。`R` の後の `execveat` の errno 由来の失敗は
+    /// `X` 行で届き起動失敗になるが、違反ではないため記録しない。状態 pipe を持たない `spawn_container` 系の子は製品コードからの
+    /// 呼び出し元が無く配線しない（製品の入口を足すときは状態 pipe 付きの `spawn_container_via_intermediate` を通す。REPAIR-3）。
     Entrypoint {
         /// 拒否理由トークン（`entrypoint_*` 等の静的トークン。[`AuditReason`] 参照）。
         reason: AuditReason,
@@ -605,6 +522,9 @@ pub enum AuditEvent {
     ///
     /// 理由トークンだけを持ち、**パスは持たない**（型で保証する。REPAIR-2）。構築は
     /// [`PastaVerifyRejection::audit_event`] で行う。
+    ///
+    /// supervisor の start の入口が中継 sink（`ControlAuditRelay`）経由で 1 拒否 1 件を配送する。作成時（CLI の create）の
+    /// `PermissionDenied` は D2 と両立しないため記録しない。
     PastaVerify {
         /// 拒否理由トークン（[`PastaVerifyRejection::as_str`]）。
         reason: AuditReason,
@@ -613,6 +533,8 @@ pub enum AuditEvent {
     ///
     /// 理由トークンだけを持ち、**パス・pid・inode は持たない**（型で保証する。REPAIR-2・REPAIR-4）。コンテナ ID は
     /// 記録の共通部に載る。構築は [`PodNamespaceJoinOutcome::audit_event`] で行う。
+    ///
+    /// start の素性検査の受理と拒否を 1 件ずつ配送する（閉じた語彙の [`PodNamespaceJoinOutcome`] 21 種）。作業スレッドからは `ControlAuditRelay` が運ぶ。
     PodNamespaceJoin {
         /// 結果の理由トークン（[`PodNamespaceJoinOutcome::as_str`]）。
         reason: AuditReason,
@@ -629,6 +551,10 @@ pub enum AuditEvent {
     ///
     /// 理由トークンだけを持ち、パス・接続元の uid・pid は持たない（型で保証する。REPAIR-2）。
     /// 構築は [`ControlPeerRejection::audit_event`] で行う。
+    ///
+    /// 制御チャネルのサーバー（supervisor の `control/server.rs`）が `ControlObserver::record_peer_rejection`（`control/observe.rs`）経由で記録する。
+    /// コンテナ ID は observer が持っていれば付く。複数スレッドのため中継 `ControlAuditRelay` を通し、
+    /// 記録先へ書けなければ構造化ログ（`control_peer_rejected`）に出す。
     ControlPeer {
         /// 拒否理由トークン（[`ControlPeerRejection::as_str`]）。
         reason: AuditReason,
@@ -639,6 +565,10 @@ pub enum AuditEvent {
     /// カーネルの `AUDIT_SECCOMP` が担い、本種別はそれと突き合わせるための補助に限る。コンテナ内の
     /// `kill(SIGSYS)` と区別できないため seccomp 由来とは断定せず、**syscall・arch を型として持たない**
     /// （終了シグナルから syscall を推測した記録を作れない。REPAIR-2）。
+    ///
+    /// 本番 launcher の回収点（`oci_runtime::launch` の `with_exit_audit`・`record_exit_signal_once`）が、SIGSYS で終わったのを初めて見たときに
+    /// 回収の後で 1 回だけ `record_exit_signal_until` を `RECORD_WAIT_LIMIT` の期限つきで使って記録する。記録先は supervisor が
+    /// 単一スレッドの間に作った `ControlAuditRelay`（`exit_audit_sink`）。コンテナ ID を載せる。pid 1 以外の子孫は観測できない。
     ExitSignal {
         /// 終了シグナル。
         signal: AuditSignal,
@@ -647,11 +577,14 @@ pub enum AuditEvent {
         /// `pid=` と一致する。記録した側の PID は [`AuditRecord::pid`]。
         target_pid: AuditPid,
     },
-    /// カーネル監査頼みの層が縮退したまま起動を続けた記録（SEC-4・TASK-41 追補・#2027。監査配送 6/6）。
+    /// カーネル監査頼みの層が縮退したまま起動を続けた記録（SEC-4・TASK-41 追補。監査配送 6/6）。
     ///
     /// 固定語彙の理由トークンだけを持ち、パス・ホスト由来の文字列は持たない（型で保証する。REPAIR-2）。
     /// 縮退していない層は `None`。構築は [`AuditCoverage::degraded_event`]（両方 `None` の値を作らない）。
-    /// #2018 の承認事項 3（方式の実装に必要な範囲の `AuditEvent` の変更）による追加。
+    ///
+    /// 本番 launcher の `assess_audit_coverage` が fork の前に評価し、縮退していれば `mount::deliver_until` でコンテナ ID つき・launch の期限つきの
+    /// 1 件として配送する。書けなければ `AUDIT_COVERAGE_RECORD_FAILED_LINE` を出し、分離の記録（`state.json` の `launchIsolation`・inspect）にも
+    /// 失敗を載せる。ワイヤーでは理由を `reason` ではなく `seccomp_kill_reason`・`landlock_reason` の 2 欄で持つ（`coverage_reasons()`）。
     AuditCoverageDegraded {
         /// `KILL_PROCESS` の `AUDIT_SECCOMP` が縮退している場合の理由。
         seccomp_kill: Option<AuditReason>,
@@ -955,7 +888,7 @@ impl AuditEvent {
 
 /// 固定スキーマの監査レコード（SEC-4）。
 ///
-/// # `pid` と `container_id` の意味（#1618）
+/// # `pid` と `container_id` の意味
 ///
 /// - [`AuditRecord::pid`] は**記録を組み立てたプロセス**の PID であり、違反した側とは限らない。
 ///   mount・exec_target・entrypoint の層（`mount::deliver` 経由）では supervisor・exec の親・launch の側の
@@ -993,13 +926,23 @@ impl AuditRecord {
         }
     }
 
-    /// 拒否した段を載せる（SEC-4・ERR-4・#3121）。
+    /// 拒否した段を載せる（SEC-4・ERR-4）。
     ///
-    /// 経路検査の拒否は汎用の理由トークンで記録されるため、どの段（readonly_paths か masked_paths か等）
-    /// の拒否かは `ExecError::stage` にしか無かった。段を知る呼び出し側（`exec` の記録点）だけがこれで足す。
-    /// 段を持たない記録ではワイヤーにキー自体を出さず、既存の行は変わらない。
-    /// 制御チャネルの中継（`ControlAuditRelay`）は枠が段を運ばないので、通すと段は落ちる（REPAIR-3。試験で固定、
-    /// 理由はモジュール doc の「段を載せない記録点と理由」。#3209）。
+    /// 経路検査の拒否は汎用の理由トークンで記録されるため、どの段（readonly_paths か masked_paths か等）かは `ExecError::stage` にしか無い。
+    /// 段を知る記録点（`exec` のマウント・exec 対象・entrypoint の違反と launch の pre-pivot 失敗、supervisor の exec の親）だけがこれで足す。
+    /// 段を持たない記録ではワイヤーにキー自体を出さない。親の記録点の段の対応づけ:
+    ///
+    /// - entrypoint（worker の `ok` 行。`exec::record_entrypoint_rejection_at`）: 結果行で届いた `ExecChildStep` を `ExecChildStep::stage` で写す。届かなければ載せない
+    /// - worker の失敗（`err` 行。`exec::record_exec_worker_rejection_at`）: `err` 行の段の欄は `IsolationStage::as_str` のトークンで、
+    ///   親は `IsolationStage::from_token` で引き直してそのまま載せる（恒等の写像で第 2 の対応表は持たない）。worker は違反を伴うときだけ
+    ///   `ExecError::stage` を運ぶ。bundle の rootfs の固定の拒否（`RootfsPinError`）は段を持たないため、利用者向けメッセージ
+    ///   （`exec stage validate:`）と同じ出所の `Validate` を呼び出した段として運ぶ。段の欄が無い行・未知のトークン・違反なしで段ありは
+    ///   壊れた行として拒否し記録しない（fail-closed）。違反ありで段なしは受理し、段を捏造せず段なしで記録する
+    ///
+    /// 載せない記録点（未実装。REPAIR-3・#3209）: 制御チャネルの中継（`ControlAuditRelay`）は枠が段を運ばず、通すと段は落ちる（試験で固定）。
+    /// 現行の段つきの記録（単一スレッドの launch と pre-pivot・exec の親）は `FileAuditSink` へ直接書かれ中継を通らないため、運ぶ必要が無い。
+    /// 複数スレッドの文脈から中継経由で段つきの層を記録する経路を足すときは、段だけでなく Entrypoint・ExecTarget などの層ごと運べるようにする
+    /// （healthcheck は単一スレッドの helper が `FileAuditSink` を直接使うため該当しない）。
     #[must_use]
     pub(crate) fn with_stage(mut self, stage: AuditStage) -> Self {
         self.stage = Some(stage);
@@ -1011,11 +954,12 @@ impl AuditRecord {
         self.stage
     }
 
-    /// 検証済みのコンテナ ID を載せる（#1618）。
+    /// 検証済みのコンテナ ID を載せる。
     ///
-    /// [`ContainerId`] は構築時に文字種・長さが検証済みなので、ファイル（JSON Lines）にも
-    /// カーネル監査の key=value にも生の値で出せる。`new` のシグネチャは変えず、ID を知る
-    /// 呼び出し側（`mount::deliver` 等）だけがこれで足す。
+    /// [`ContainerId`] は構築時に文字種・長さが検証済みなので、ファイル（JSON Lines）にもカーネル監査の key=value にも生の値で出せる。
+    /// ID を知る呼び出し側（`mount::deliver` 等）だけがこれで足す。載せる層: mount・exec_target・entrypoint（配送ヘルパ）、seccomp（supervisor の
+    /// listener ループが `record_seccomp_denial_for` で）、pasta_verify・control_channel（observer が分かる場合）・exit_signal・audit_coverage。
+    /// 載せない層: plugin_trust（検証がコンテナを特定する前に走る）・plugin_peer（特定のコンテナに属さない）。
     #[must_use]
     pub fn with_container_id(mut self, id: ContainerId) -> Self {
         self.container_id = Some(id);
@@ -1367,7 +1311,7 @@ mod tests {
         assert!(r.syscall().is_none());
     }
 
-    /// SEC-4・SEC-5・NET-3・#2872・#4809・#4609: pod_namespace_join の層トークンと 21 結果のトークン(固定値・重複なし・
+    /// SEC-4・SEC-5・NET-3: pod_namespace_join の層トークンと 21 結果のトークン(固定値・重複なし・
     /// `pod_join_` 接頭辞)、レコードのアクセサ(パスを持たない)。
     #[cfg(target_os = "linux")]
     #[test]

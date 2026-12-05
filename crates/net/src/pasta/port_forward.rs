@@ -1,8 +1,8 @@
 //! pasta へ渡すポート公開指定の検証済みの型と、`-t` / `-u` / `-T` / `-U` の引数配列への変換
-//! （TASK-147 追補・#1937・NET-9・NET-12・ERR-1・REPAIR-2・NET-6・SEC-4）。
+//! （TASK-147 追補・NET-9・NET-12・ERR-1・REPAIR-2・NET-6・SEC-4）。
 //!
 //! 呼び出し元は、CLI の `-p` の入口（`docs/design/rootless-network.md` 12.14 の cli 単位が [`PastaPortForward::parse`]
-//! を呼ぶ）と、pasta を起動する単位（#1938。[`PastaPortForwards::pasta_args`] の戻りを argv の一部として連結する）。
+//! を呼ぶ）と、pasta を起動する単位（`process`。[`PastaPortForwards::pasta_args`] の戻りを argv の一部として連結する）。
 //! シェルを介さず `OsString` の配列で返す。
 //!
 //! # 契約

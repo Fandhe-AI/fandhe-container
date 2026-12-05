@@ -1,9 +1,9 @@
-//! pasta の起動・準備完了の待ち・途中死の検出・段階を上げた停止と回収（NET-9・REPAIR-5・ERR-1・SEC-4・REPAIR-4・#1938。
+//! pasta の起動・準備完了の待ち・途中死の検出・段階を上げた停止と回収（NET-9・REPAIR-5・ERR-1・SEC-4・REPAIR-4。
 //! `docs/design/rootless-network.md` 12.7〜12.10）。
 //!
-//! - 呼び出し元: supervisor の launch 手順 8（#1940）。検証済みの [`super::binary::PastaBinary`]（#1936）、
-//!   ポート公開の検証済みの型 [`super::port_forward::PastaPortForwards`]（#1937）、置き場所
-//!   [`super::run_dir::PastaRunDir`]、対象の netns を保持する holder の pid（#3197・#3198）を受けて [`spawn_pasta`] を呼ぶ。
+//! - 呼び出し元: supervisor の launch 手順 8。検証済みの [`super::binary::PastaBinary`]、
+//!   ポート公開の検証済みの型 [`super::port_forward::PastaPortForwards`]、置き場所
+//!   [`super::run_dir::PastaRunDir`]、対象の netns を保持する holder の pid を受けて [`spawn_pasta`] を呼ぶ。
 //!   実行中は `is_alive`（supervisor の `pasta_attach` が `wait` のたびに呼ぶ）、終了時は `stop` を呼ぶ。
 //! - 起動: `argv[0]` は常に `pasta`、env は空、cwd は `/`、stdin / stdout は null、stderr は pipe。argv は
 //!   [`pasta_argv`] の固定の並びで、シェルを介さない。pre_exec で `PR_SET_PDEATHSIG=SIGKILL` を設定し、
@@ -979,7 +979,7 @@ mod tests {
         assert_eq!(ex.text.len(), PASTA_STDERR_CAP);
     }
 
-    /// SUP-1・#5088: pasta の stderr の出力と終了は、それぞれの fd が読めるようになって分かる。終了済みなら `None`。
+    /// SUP-1: pasta の stderr の出力と終了は、それぞれの fd が読めるようになって分かる。終了済みなら `None`。
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")

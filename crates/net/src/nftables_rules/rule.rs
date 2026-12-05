@@ -1,4 +1,4 @@
-//! nf_tables の `NFT_MSG_NEWRULE` メッセージの組み立て（TASK-138.2・NET-11・REPAIR-2・MS-8・#310）。
+//! nf_tables の `NFT_MSG_NEWRULE` メッセージの組み立て（TASK-138.2・NET-11・REPAIR-2・MS-8）。
 //!
 //! テーブル・チェイン名と expr 列（[`NftRuleExprs`]）から、ルール追加メッセージを `NlMsgBuilder` で
 //! 組み立てる OS 非依存のコーデック。ソケット・`unsafe` は持たない。
@@ -24,7 +24,7 @@
 //! テーブル名・チェイン名は [`NftName`] で検証済み。expr 列は件数・サイズを `NftRuleExprs` が
 //! 上限検証済みで、rtattr の u16 長を超える場合は `build` が `InvalidArgument` を返す。
 //!
-//! # ルール削除（TASK-138.3・#311）
+//! # ルール削除（TASK-138.3）
 //!
 //! [`RuleDelete`] は `NFT_MSG_DELRULE` をハンドル指定で組み立てる。kernel はハンドルなしの DELRULE を
 //! 「チェイン内（CHAIN のみ）/ テーブル内（TABLE のみ）の全ルール削除」と解釈するため、
@@ -38,10 +38,10 @@
 //! # 未実装範囲（REPAIR-3。実装済みを装わない）
 //!
 //! - `NFTA_RULE_POSITION`（挿入位置の指定）・`NFTA_RULE_USERDATA`・`NLM_F_REPLACE`
-//! - GETRULE dump によるハンドルの再照会（dump 自体は [`RuleDump`]・[`DumpedRule`] で実装済みだが、expr 列のみを読む。
-//!   ハンドルは dump で復元せず、`network::recorded` が記録した値（#3068）を使う。NET-3・#3063）。ハンドルの取得は [`RuleCreate::build_echo`]（NEWRULE の
-//!   `NLM_F_ECHO` 応答。バッチ層 `nftables_batch` の ACK 判定が回収し、[`NftRuleHandle::from_rule_attrs`]
-//!   で復号する。NET-3・CRI-2・#2839）。プロセス再起動後は、メンバー記録に永続化した値から復元する（#3068）
+//! - GETRULE dump によるハンドルの再照会（dump 自体は [`RuleDump`]・[`DumpedRule`] で実装済みだが、expr 列のみを
+//!   読む。NET-3）。ハンドルの取得は [`RuleCreate::build_echo`]（NEWRULE の `NLM_F_ECHO` 応答。`nftables_batch` の
+//!   ACK 判定が回収し、[`NftRuleHandle::from_rule_attrs`] で復号する。NET-3・CRI-2）。プロセス再起動後は、
+//!   メンバー記録に永続化した値から復元する。
 
 use std::num::NonZeroU64;
 
@@ -118,14 +118,13 @@ impl RuleCreate {
         Ok(b)
     }
 
-    /// `build` に `NLM_F_ECHO` を足して組み立てる（NET-3・CRI-2・#2839）。
+    /// `build` に `NLM_F_ECHO` を足して組み立てる（NET-3・CRI-2）。
     ///
     /// カーネルは追加したルールを NEWRULE の応答（echo）として送り元へ返し、そのペイロードに採番した
-    /// `NFTA_RULE_HANDLE` が入る。バッチ層（`NftBatch::push_with`）は echo 付きの本体を記録し、
-    /// ACK 判定（`NftBatchAck::rule_handle`）が応答からハンドルを取り出す。バッチ層は積んだ要求の
-    /// family・テーブル名・チェイン名を期待値として持ち、echo の同項目と一致しなければ拒否する（SEC-1・#2905）。
-    /// ハンドルを必要としない
-    /// 呼び出し元は `build` を使う（既定は変えない）。
+    /// `NFTA_RULE_HANDLE` が入る。バッチ層（`NftBatch::push_with`）は echo 付きの本体を記録し、ACK 判定
+    /// （`NftBatchAck::rule_handle`）が応答からハンドルを取り出す。積んだ要求の family・テーブル名・
+    /// チェイン名を期待値として持ち、echo の同項目と一致しなければ拒否する（SEC-1）。
+    /// ハンドルを必要としない呼び出し元は `build` を使う。
     pub fn build_echo(&self, seq: u32) -> Result<NlMsgBuilder, NetError> {
         let mut b =
             start_nft_request(NFT_MSG_NEWRULE, self.flags() | NLM_F_ECHO, self.family, seq)?;
@@ -185,7 +184,7 @@ impl NftRuleHandle {
 
 /// NEWRULE ペイロードの属性列から、所属テーブル名（`NFTA_RULE_TABLE`）とチェイン名
 /// （`NFTA_RULE_CHAIN`）の生バイト列（末尾の NUL 込み）をちょうど 1 件ずつ取り出す純デコーダ
-/// （NET-3・SEC-1・#2905）。
+/// （NET-3・SEC-1）。
 ///
 /// バッチ層が 2 箇所で共有する: 積む時点（`NftBatch::push_with`。自分で組み立てた要求から echo の期待値を
 /// 取る。エラーは `InvalidArgument` に写す）と、echo の受信時（`NftBatchAckCollector`。カーネル応答を
@@ -222,7 +221,7 @@ pub(crate) fn rule_table_chain_attrs(
     }
 }
 
-/// `NFT_MSG_GETRULE` の dump 要求。1 テーブルの全ルールを読み取り専用で列挙する（NET-3・#3063）。
+/// `NFT_MSG_GETRULE` の dump 要求。1 テーブルの全ルールを読み取り専用で列挙する（NET-3）。
 ///
 /// 公開の前に、他の状態ルートが投入した DNAT ルールの受け口を調べるために使う
 /// （`network::listener_dump`）。`NFTA_RULE_TABLE` を付けてカーネル側でテーブルを絞り込む。family 全体を
@@ -268,9 +267,9 @@ impl RuleDump {
     }
 }
 
-/// `NFT_MSG_GETRULE` dump の応答 1 件（`NFT_MSG_NEWRULE`）から読み取ったルール（NET-3・#3063）。
+/// `NFT_MSG_GETRULE` dump の応答 1 件（`NFT_MSG_NEWRULE`）から読み取ったルール（NET-3）。
 ///
-/// ハンドルは読まない（再起動後のハンドルは dump ではなく `network::recorded` の記録から復元する。#3068）。
+/// ハンドルは読まない（再起動後のハンドルは dump ではなく `network::recorded` の記録から復元する）。
 /// expr 列だけを保持する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DumpedRule {
@@ -567,7 +566,7 @@ mod tests {
         NftRuleHandle::from_rule_attrs(msg.attrs(NFGENMSG_LEN).expect("attrs"))
     }
 
-    /// NET-3・#3063: GETRULE の dump 要求は nfgenmsg（ipv4）と `NFTA_RULE_TABLE`（NUL 終端）だけを持つ
+    /// NET-3: GETRULE の dump 要求は nfgenmsg（ipv4）と `NFTA_RULE_TABLE`（NUL 終端）だけを持つ
     /// （type 0x0A07。DUMP フラグは送信側が足す）。
     #[test]
     fn net3_ruledump_carries_only_table() {
@@ -589,7 +588,7 @@ mod tests {
         assert_eq!(msg.payload().first(), Some(&2));
     }
 
-    /// NET-3・#3063: dump 応答の復号は family・テーブル名の不一致、重複した expr 属性を DataLoss にし、
+    /// NET-3: dump 応答の復号は family・テーブル名の不一致、重複した expr 属性を DataLoss にし、
     /// expr 列が無いルールは空として受理する。
     #[test]
     fn net3_dumped_rule_decode_checks_binding() {
@@ -675,7 +674,7 @@ mod tests {
     }
 }
 
-/// ルールのメッセージ種別の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は `docs/design/ffi-libc-check.md`）。
+/// ルールのメッセージ種別の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 /// 宣言と同じく Linux の試験ビルド限定。`libc` に無い `NFTA_RULE_*` は定義の横に出典を書いた。
 #[cfg(all(test, target_os = "linux"))]
 mod libc_abi {

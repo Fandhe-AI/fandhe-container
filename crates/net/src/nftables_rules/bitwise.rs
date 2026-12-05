@@ -1,5 +1,5 @@
 //! nf_tables の `bitwise` expr（レジスタのビット演算）の型付きエンコード
-//! （NET-1・NET-11・REPAIR-2・#3060）。
+//! （NET-1・NET-11・REPAIR-2）。
 //!
 //! `dreg = (sreg & mask) ^ xor`（`NFT_BITWISE_MASK_XOR`）だけを扱う。OS 非依存のコーデックで、
 //! ソケット・`unsafe` は持たない。expr 名 `"bitwise"` はコンパイル時定数に固定する
@@ -7,10 +7,10 @@
 //!
 //! # 呼び出し元
 //!
-//! postrouting の masquerade ルール（#3073）が `ip saddr <subnet>/<n>` の照合のため、
+//! postrouting の masquerade ルール（`network::masquerade`）が `ip saddr <subnet>/<n>` の照合のため、
 //! [`super::NftPayload`]（saddr をレジスタへ load）→ 本 expr（プレフィックスのマスク）→
 //! [`super::NftCmp`]（ネットワークアドレスとの比較）の順で [`super::NftRuleExprs`] へ積む。
-//! プレフィックス長からのマスク生成などの用途別ヘルパーは呼び出し側（#3073）が持つ。
+//! プレフィックス長からのマスク生成などの用途別ヘルパーは呼び出し側が持つ。
 //!
 //! # ワイヤーレイアウト
 //!

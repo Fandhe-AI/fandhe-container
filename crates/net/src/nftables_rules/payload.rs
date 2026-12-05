@@ -1,5 +1,5 @@
 //! nf_tables の `payload` expr（パケットフィールドのレジスタへの load）の型付きエンコード
-//! （TASK-138.2・NET-11・REPAIR-2・MS-8・#310）。
+//! （TASK-138.2・NET-11・REPAIR-2・MS-8）。
 //!
 //! network header / transport header の `base`・`offset`・`len` を、データレジスタ `dreg` へ読み込む
 //! expr を [`NftExpr`] へ変換する OS 非依存のコーデック。ソケット・`unsafe` は持たない。
@@ -9,7 +9,7 @@
 //! # 呼び出し元
 //!
 //! [`super::RuleCreate`] に積む [`super::NftRuleExprs`] へ `to_expr` の結果を `push` する。
-//! 後続の cmp / bitwise と組み合わせるパケット照合は #311 と TASK-139（network 統合）が担当する。
+//! cmp / bitwise と組み合わせるパケット照合は TASK-139（network 統合）が利用する。
 //!
 //! # ワイヤーレイアウト
 //!
@@ -490,7 +490,7 @@ mod tests {
     }
 }
 
-/// payload expr とレジスタ番号の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は
+/// payload expr とレジスタ番号の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は
 /// `docs/design/ffi-libc-check.md`）。
 ///
 /// 宣言と同じく Linux の試験ビルド限定。`libc` に無い `NFTA_PAYLOAD_*` は定義の横に出典を書いた。

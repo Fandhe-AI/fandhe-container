@@ -1,5 +1,5 @@
 //! nf_tables の `cmp` expr（レジスタと定数の比較）の型付きエンコード
-//! （TASK-138.3・NET-11・REPAIR-2・MS-8・#311）。
+//! （TASK-138.3・NET-11・REPAIR-2・MS-8）。
 //!
 //! 比較が偽ならルールの評価はそこで打ち切られる。DNAT ルールではプロトコル・宛先ポートの照合に使う。
 //! OS 非依存のコーデックで、ソケット・`unsafe` は持たない。expr 名 `"cmp"` はコンパイル時定数に固定する
@@ -312,7 +312,7 @@ mod tests {
     }
 }
 
-/// cmp expr の演算子の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は `docs/design/ffi-libc-check.md`）。
+/// cmp expr の演算子の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 /// 宣言と同じく Linux の試験ビルド限定。`wire_value`（`const fn`）を評価で照合する。
 /// `libc` に無い `NFTA_CMP_*` は定義の横に出典を書いた。
 #[cfg(all(test, target_os = "linux"))]

@@ -1,19 +1,19 @@
 //! `NETLINK_NETFILTER` ソケットでの nf_tables バッチ送信と ACK / エラー判定（TASK-137.3・NET-11・
 //! REPAIR-5・MS-8・#306。Linux のみ）。
 //!
-//! `NftBatch`（#304・#305）が組み立てた閉じたバッチを 1 データグラムで送り、本体メッセージごとの
+//! `NftBatch` が組み立てた閉じたバッチを 1 データグラムで送り、本体メッセージごとの
 //! ACK / `NLMSG_ERROR` を [`NftBatchAckCollector`] で判定する。往復全体を 1 つの期限で覆い、無応答で
 //! ハングしない（REPAIR-5）。
 //!
 //! # 構成と責務境界
 //!
-//! - dump（`dump_table_names`・`dump_rules`。NET-3・#3063）は読み取り専用で、`NetlinkRouteSocket::dump_with_seq`
+//! - dump（`dump_table_names`・`dump_rules`。NET-3）は読み取り専用で、`NetlinkRouteSocket::dump_with_seq`
 //!   に `NLMSG_DONE` 終端を明示して往復する
 //! - ソケットの open / bind / send / recv は `NetlinkRouteSocket`（TASK-136.2。protocol だけ
 //!   `NETLINK_NETFILTER` に差し替えて再利用）が担い、本型は seq の採番・往復の直列化・期限の管理だけを持つ。
 //!   rtnetlink 固有の往復（dump / DONE の終端規則）は公開しない
 //! - 判定ロジックは `ack` の状態機械。ここは「`recv(残り時間)` → `feed`」を繰り返す薄いループ
-//! - seq はソケットが所有する（呼び出し側は指定できない）。以前に時間切れしたバッチの遅延応答は
+//! - seq はソケットが所有する（呼び出し側は指定できない）。時間切れしたバッチの遅延応答は
 //!   `[begin_seq..=end_seq]` の外になり、衝突しない。マルチキャストは購読しない
 //!
 //! # 未実装範囲（REPAIR-3）
@@ -162,11 +162,10 @@ fn exchange(
 /// END の判定と後続の失敗を確実に集める。
 ///
 /// END は `NLM_F_ACK` を持たず成功時は無応答で、失敗（非 0 errno）は本体の ACK と別のデータグラムで
-/// 届き得る。静止窓のような時間による推定では取りこぼし得るため、判定後に別要求の同期点
-/// （[`encode_barrier`] の `NFT_MSG_GETGEN` + `NLM_F_ACK`）を送り、その応答（`NLMSG_ERROR`。errno 0 の
-/// ACK でも拒否でもよい）を完了条件にする。最終判定は呼び出し側が `conclude` で行う。
-/// 応答は FIFO なので、同期点への応答より前に積まれた END の失敗は必ず先に `feed` される（NET-11）。
-/// 同期点の応答は NEWGEN と ACK の 2 データグラムになるため、1 データグラムで終わると仮定しない。
+/// 届き得る。時間による推定では取りこぼし得るため、判定後に別要求の同期点（[`encode_barrier`] の
+/// `NFT_MSG_GETGEN` + `NLM_F_ACK`）を送り、その応答（`NLMSG_ERROR`。errno 0 の ACK でも拒否でもよい）を
+/// 完了条件にする。最終判定は呼び出し側が `conclude` で行う。応答は FIFO なので、同期点への応答より前の
+/// END の失敗は必ず先に `feed` される（NET-11）。同期点の応答は NEWGEN と ACK の 2 データグラムになる。
 ///
 /// 全体期限（REPAIR-5）を `deadline` で共有し、期限切れ・確認不能は `Unknown` にする。上限
 /// （[`MAX_TRAILING_DATAGRAMS`]）まで読んでも同期点への応答が来なければ `ResourceExhausted`（`Unknown`）。
@@ -213,21 +212,20 @@ fn drain_until_barrier(
 /// 同期点（`NFT_MSG_GETGEN` + `NLM_F_REQUEST | NLM_F_ACK`、nfgenmsg は `NFPROTO_UNSPEC`・res_id 0。
 /// 計 20 バイト）のバイト列を組み立てる（NET-11）。
 ///
-/// nfnetlink が通常の要求として受理し、必ず ACK を返す要求を選ぶ。カーネル（`net/netfilter/nfnetlink.c`・
-/// `nf_tables_api.c`）での経路と選定理由:
+/// nfnetlink が通常の要求として受理し、必ず ACK を返す要求を選ぶ。選定理由（`net/netfilter/nfnetlink.c`・
+/// `nf_tables_api.c`）:
 ///
 /// - `nfnetlink_rcv` は `CAP_NET_ADMIN` を検査し（なければ `-EPERM` の ACK。バッチの BEGIN と同じ扱い）、
-///   `NFNL_MSG_BATCH_BEGIN` 以外を `netlink_rcv_skb(nfnetlink_rcv_msg)` へ渡す
-/// - `nfnetlink_rcv_msg` は nf_tables サブシステムの `NFT_MSG_GETGEN` コールバック（`nf_tables_getgen`）を
-///   呼び、これは同じ seq の `NFT_MSG_NEWGEN` を unicast して 0 を返す。続いて `netlink_rcv_skb` が
-///   `NLM_F_ACK` に応じて errno 0 の `NLMSG_ERROR` を積む。NEWGEN を積めなければエラーが返り、ACK は
-///   非 0 errno になる。nf_tables が未ロードでも非バッチ経路は `request_module` で読み込む
+///   `NFNL_MSG_BATCH_BEGIN` 以外を `nfnetlink_rcv_msg` へ渡す。nf_tables が未ロードでも非バッチ経路は
+///   `request_module` で読み込む
+/// - `nf_tables_getgen` は同じ seq の `NFT_MSG_NEWGEN` を unicast して 0 を返し、続いて `netlink_rcv_skb` が
+///   `NLM_F_ACK` に応じて errno 0 の `NLMSG_ERROR` を積む。NEWGEN を積めなければ ACK は非 0 errno になる
 /// - nfnetlink への送信はカーネル内で同期的に処理され、送信が戻った時点で直前のバッチの応答は受信
-///   キューに積まれている。よって後から送った同期点への応答は、バッチのすべての応答より後に届く
+///   キューに積まれている。よって同期点への応答は、バッチのすべての応答より後に届く
 /// - `NLMSG_NOOP` は `NLMSG_MIN_TYPE` 未満の制御メッセージで nfnetlink の要求ではないため使わない。
 ///   BEGIN / END への `NLM_F_ACK` はカーネル版数によっては ACK されないため完了条件にできない
 /// - GETGEN は読み取りのみの照会で、ルールセットを変更しない
-/// - 応答の NEWGEN の nfgenmsg は family 0・version 0 であることを ack 側が照合する（#3039）
+/// - 応答の NEWGEN の nfgenmsg は family 0・version 0 であることを ack 側が照合する
 fn encode_barrier(seq: u32) -> Result<Vec<u8>, NetError> {
     let mut b = NlMsgBuilder::new(
         nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_GETGEN),
@@ -264,7 +262,7 @@ impl NetlinkNetfilterSocket {
     /// このソケットが束縛された network namespace と現在の boot ID から、nft ハンドルの世代を作る。
     ///
     /// ソケットを開いたスレッドの namespace を使う（プロセス既定の `/proc/self` ではない）。記録の書き込みと
-    /// 照合はこの値で行う。namespace を採れていないソケットは `FailedPrecondition`（fail-closed。NET-3・SEC-1・#3068）。
+    /// 照合はこの値で行う。namespace を採れていないソケットは `FailedPrecondition`（fail-closed。NET-3・SEC-1）。
     pub fn host_generation(&self) -> Result<crate::network_store::HostGeneration, NetError> {
         let netns = self.netns.ok_or_else(|| {
             NetError::new(
@@ -276,15 +274,13 @@ impl NetlinkNetfilterSocket {
     }
 
     /// 専用テーブルの識別情報（ハンドル・ユーザーデータ）を `NFT_MSG_GETTABLE` で照会する
-    /// （読み取り専用。TASK-139.4・#317）。
+    /// （読み取り専用。TASK-139.4）。
     ///
     /// 無ければカーネルの `ENOENT` を `NotFound` のまま返す。それ以外の失敗（権限不足・期限切れ・欠落・
     /// 応答の不整合）は存在不明として `Err` のまま返す（fail-closed）。`timeout` は順番待ちと往復を通した
-    /// 全体の期限（REPAIR-5）。
-    ///
-    /// seq はバッチと同じ空間（`next_seq`）から確保し、使った範囲を再利用しない。route 用の採番器（1 起点）
-    /// を使うと、時間切れしたバッチの遅延 ACK（同じ fd に届く seq 1…）と衝突して、古い `ENOENT` を
-    /// 照会結果と取り違えるため（NET-11・REPAIR-5）。
+    /// 全体の期限（REPAIR-5）。seq はバッチと同じ空間（`next_seq`）から確保し、使った範囲を再利用しない
+    /// （route 用の 1 起点の採番器だと、時間切れしたバッチの遅延 ACK と衝突し、古い `ENOENT` を
+    /// 取り違える。NET-11・REPAIR-5）。
     pub fn table_info(&self, req: &TableGet, timeout: Duration) -> Result<TableInfo, NetError> {
         let deadline = Deadline::after(timeout);
         let _turn = self.gate.acquire(&deadline, timeout)?;
@@ -332,14 +328,15 @@ impl NetlinkNetfilterSocket {
         ChainInfo::decode(msg.payload())
     }
 
-    /// `family` のテーブル名を `NFT_MSG_GETTABLE` の dump で全件列挙する（読み取り専用。NET-3・#3063）。
+    /// `family` のテーブル名を `NFT_MSG_GETTABLE` の dump で全件列挙する（読み取り専用。NET-3）。
     ///
     /// 公開の前に他の状態ルートの `fandhe_net_*` テーブルを見つけるための入口。応答はカーネル由来の外部入力で、
     /// 接頭辞 `prefix` に一致するテーブルだけを返し（他者のテーブルは名前を検証せず読み飛ばす）、
-    /// 一致したものが復号できなければ `DataLoss`（fail-closed）。総数の上限 `max_total`（接頭辞で絞る前の件数）を超えたら `ResourceExhausted`。
-    /// 一致したテーブル数の上限は呼び出し側が掛ける（応答の総量は `MAX_REPLY_BYTES` / `MAX_REPLY_MESSAGES` で既に上限がある）。`timeout` は順番待ちと
-    /// 往復を通した全体の期限（REPAIR-5）。dump 中の変更（`NLM_F_DUMP_INTR`）は `FailedPrecondition`。
-    /// seq の確保は [`Self::table_info`] と同じ（バッチ用の空間から取り、再利用しない）。
+    /// 一致したものが復号できなければ `DataLoss`（fail-closed）。総数の上限 `max_total`（接頭辞で絞る前の件数）を
+    /// 超えたら `ResourceExhausted`。一致したテーブル数の上限は呼び出し側が掛ける（応答の総量は
+    /// `MAX_REPLY_BYTES` / `MAX_REPLY_MESSAGES` で上限がある）。`timeout` は順番待ちと往復を通した全体の期限
+    /// （REPAIR-5）。dump 中の変更（`NLM_F_DUMP_INTR`）は `FailedPrecondition`。seq の確保は
+    /// [`Self::table_info`] と同じ。
     pub fn dump_table_names(
         &self,
         family: NftFamily,
@@ -384,11 +381,11 @@ impl NetlinkNetfilterSocket {
         Ok(names)
     }
 
-    /// 1 テーブルの全ルールを `NFT_MSG_GETRULE` の dump で列挙する（読み取り専用。NET-3・#3063）。
+    /// 1 テーブルの全ルールを `NFT_MSG_GETRULE` の dump で列挙する（読み取り専用。NET-3）。
     ///
     /// 要求にテーブル名を付けてカーネル側で絞り込む。応答の各ルールの family・テーブル名が要求と
     /// 一致することを確かめ、1 件でも復号できなければ `DataLoss`。期限・seq・`NLM_F_DUMP_INTR` の扱いは
-    /// [`Self::dump_table_names`] と同じ。ルールのハンドルは読まない（再起動後のハンドルは記録から復元する。#3068）。
+    /// [`Self::dump_table_names`] と同じ。ルールのハンドルは読まない（再起動後のハンドルは記録から復元する）。
     pub fn dump_rules(
         &self,
         req: &RuleDump,
@@ -426,9 +423,8 @@ impl NetlinkNetfilterSocket {
     /// `fill` が `NftBatch::push_with` で本体メッセージを積む。`timeout` は順番待ち・送信・応答待ちを
     /// 通した全体の期限で、超えれば `Timeout`（REPAIR-5）。`NetOpKind::NftBatch` として記録する。
     ///
-    /// `fill` は呼び出し元のスレッドで同期的に実行され、本関数はその実行を中断できない。したがって
-    /// `fill` は待機・I/O・ロック取得などで止まらない短い CPU 処理に限ること。`fill` から戻った時点で
-    /// 期限が過ぎていれば何も送らず `Timeout`（`NotSent`）を返す（期限切れの組み立て結果は送信しない）。
+    /// `fill` は呼び出し元のスレッドで同期的に実行され、中断できない。待機・I/O・ロック取得などで止まらない
+    /// 短い CPU 処理に限ること。戻った時点で期限が過ぎていれば何も送らず `Timeout`（`NotSent`）を返す。
     /// seq は組み立て前に確保し、残りの seq 空間が最大バッチに足りなければ 1 から採番し直す
     /// （バッチ内に seq 0 を含めない）。
     ///
@@ -482,7 +478,7 @@ impl NetlinkNetfilterSocket {
 mod tests {
     use super::*;
 
-    /// NET-3・SEC-1・#3068: ソケットの世代は、ソケットを開いたスレッドの network namespace を指す
+    /// NET-3・SEC-1: ソケットの世代は、ソケットを開いたスレッドの network namespace を指す
     /// （`/proc/self` ではない）。別スレッドが unshare した後に開いたソケットを別スレッドへ渡しても、
     /// 開いた時点の namespace のままで、メインスレッドで開いたソケットとは異なる。
     /// `CAP_SYS_ADMIN` が要るため既定では実行しない。実行: `unshare --map-root-user --net -- \
@@ -617,7 +613,7 @@ mod tests {
         assert_eq!(ack.body_seqs(), &[11, 12][..]);
     }
 
-    /// NET-3・#2839: echo 付き NEWRULE 2 件を、echo → ACK → NEWGEN → ACK（同期点）の通しで受け、
+    /// NET-3: echo 付き NEWRULE 2 件を、echo → ACK → NEWGEN → ACK（同期点）の通しで受け、
     /// ハンドルが添字ごとに具体値で返る。echo が欠ければ成功にならない。
     #[test]
     fn net3_exchange_returns_echoed_rule_handles() {

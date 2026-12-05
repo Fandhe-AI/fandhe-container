@@ -1,5 +1,5 @@
 //! nf_tables の `masq` expr（masquerade。送信元 NAT）の型付きエンコード
-//! （TASK-138.2・NET-11・REPAIR-2・MS-8・#310）。
+//! （TASK-138.2・NET-11・REPAIR-2・MS-8）。
 //!
 //! 汎用層（[`NftExpr`]）の上に載る OS 非依存のコーデック。ソケット・`unsafe` は持たない。
 //! expr 名 `"masq"` はコンパイル時定数に固定する（kernel の expr 名によるモジュール自動ロードを
@@ -237,7 +237,7 @@ mod tests {
     }
 }
 
-/// masq expr の定数の照合（NET-1・MVM-4・REPAIR-12。#3102。方式は `docs/design/ffi-libc-check.md`）。
+/// masq expr の定数の照合（NET-1・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 /// 宣言と同じく Linux の試験ビルド限定。`libc` に `NFTA_MASQ_*`・`NF_NAT_RANGE_*` は無いため、定義の横に出典を
 /// 書き、nat 側の同値の重複定義（`NAT_RANGE_*`）との一致だけを crate 内で固定する。
 #[cfg(all(test, target_os = "linux"))]

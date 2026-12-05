@@ -1,6 +1,6 @@
 //! FCOPT1 の kind `pasta` の本文（作成時に検証した pasta の実体の記録）と、起動時の再検証（NET-9・PLUG-11・SEC-4・SUP-12）。
 //!
-//! `docs/design/rootless-network.md` 12.4 / 12.14 の実装（#3199）。cli が作成時に [`super::binary::verify_pasta_binary`] で
+//! `docs/design/rootless-network.md` 12.4 / 12.14 の実装。cli が作成時に [`super::binary::verify_pasta_binary`] で
 //! 解決・検証した [`PastaBinary`] から [`PastaRecord`] を作り、本文（[`PastaRecord::to_body`]）を起動オプション文書へ書く。
 //! supervisor は文書を復号するたびに本文を未信頼の入力として [`PastaRecord::parse_body`] で形だけ検証し（副作用なし）、
 //! 起動の直前に [`PastaRecord::reverify`] でバイナリを辿り直す。exec に使えるのは `reverify` が返す [`PastaBinary`] だけで、
@@ -16,9 +16,10 @@
 //! （絶対・UTF-8・制御文字なし・`.` / `..` なし・3072 バイト以下）を課すため、改行はパスに現れず区切りが一意になる。
 //! 本文全体は [`PASTA_RECORD_MAX_BYTES`] 以下。
 //!
-//! # 将来仕様・残余（REPAIR-3）
+//! # 残余（REPAIR-3）
 //!
-//! - start 経路からの再検証の呼び出しは supervisor が #1940 で実装済み。SEC-4 の監査の記録のうち起動時の識別の不一致と権限違反は supervisor の start の入口が #3330 で実装済み、作成時の `PermissionDenied` は D2 と両立しないため記録しない。本モジュールは
+//! - start 経路からの再検証は supervisor が呼ぶ。SEC-4 の監査の記録のうち起動時の識別の不一致と権限違反は
+//!   supervisor の start の入口が記録し、作成時の `PermissionDenied` は D2 と両立しないため記録しない。本モジュールは
 //!   監査の記録先を持たず、呼び出し側が [`PastaRecord::reverify`] の失敗を分類して記録する。
 //! - エラーは固定の英文だけで、パス・値・子の出力を含めない。
 

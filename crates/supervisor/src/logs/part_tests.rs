@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
 use super::{
-    CancelGate, LinePart, LogSink, MAX_LINE_BYTES, MemoryLogSink, PartEnd, READ_CHUNK_BYTES,
-    StreamKind, StreamSummary, pump,
+    CancelGate, LinePart, LineSplitter, LogSink, MAX_LINE_BYTES, MemoryLogSink, PartEnd,
+    READ_CHUNK_BYTES, StreamKind, StreamSummary, pump,
 };
 
 const K: usize = MAX_LINE_BYTES;
@@ -332,4 +332,59 @@ fn cri2_sup7_4946_part_at_is_read_time() {
     assert_eq!(got[0].1, got[1].1);
     assert!(before <= reads[0] && reads[0] <= got[0].1);
     assert!(got[1].1 < reads[1]);
+}
+
+/// 前の read で満杯になった先頭断片の `at` は、後の read の時刻ではなく前の read の時刻（CRI-2・SUP-7・#4946）。
+#[test]
+fn cri2_sup7_4946_full_buffer_part_keeps_previous_read_time() {
+    use std::time::{Duration, SystemTime};
+    #[derive(Default)]
+    struct AtLog(Mutex<Vec<(PartEnd, usize, SystemTime)>>);
+    impl LogSink for AtLog {
+        fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+            Ok(())
+        }
+        fn append_part(
+            &self,
+            _: StreamKind,
+            bytes: &[u8],
+            part: LinePart<'_>,
+        ) -> Result<(), TraitError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((part.end, bytes.len(), part.at));
+            Ok(())
+        }
+    }
+    let sink = AtLog::default();
+    let gate = CancelGate::default();
+    let mut sp = LineSplitter {
+        kind: StreamKind::Stdout,
+        sink: &sink,
+        cancel: &gate,
+        cancelled: false,
+        sink_failed: false,
+        line_unaccepted: false,
+        buf: Vec::new(),
+        index: 0,
+        head: Vec::new(),
+        read_at: SystemTime::now(),
+        summary: StreamSummary::default(),
+    };
+    sp.feed(&body(K));
+    assert!(sink.0.lock().unwrap().is_empty());
+    // 前の read が 1 時間前だったことにする（時計の差し替えの代わり）。
+    let earlier = SystemTime::now() - Duration::from_secs(3600);
+    sp.read_at = earlier;
+    let before = SystemTime::now();
+    sp.feed(b"x\n");
+    let got = sink.0.lock().unwrap().clone();
+    assert_eq!(got.len(), 2);
+    assert_eq!(
+        (got[0].0, got[0].1, got[0].2),
+        (PartEnd::Continued, K, earlier)
+    );
+    assert_eq!((got[1].0, got[1].1), (PartEnd::Lf, 1));
+    assert!(before <= got[1].2);
 }

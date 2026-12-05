@@ -1404,14 +1404,15 @@ struct LineSplitter<'a> {
     index: u64,
     /// 現在の行の先頭断片（`index > 0` の間だけ保持。行の終端・破棄・取消しで解放する）。
     head: Vec<u8>,
-    /// 直前の read が返った時刻（その read のデータから作る断片の `at`）。
+    /// `buf` の中身を最後に受け取った read の時刻（次に渡す断片の `at`）。
     read_at: SystemTime,
     summary: StreamSummary,
 }
 
 impl LineSplitter<'_> {
     fn feed(&mut self, chunk: &[u8]) {
-        self.read_at = SystemTime::now();
+        // 前の read で満杯になった `buf` は、この read の中身を取り込む前にその read の時刻で渡す。
+        let at = SystemTime::now();
         let mut segs = chunk.split(|b| *b == b'\n').peekable();
         while let Some(seg) = segs.next() {
             let mut rest = seg;
@@ -1426,6 +1427,7 @@ impl LineSplitter<'_> {
                         return;
                     }
                 }
+                self.read_at = at;
                 let room = MAX_LINE_BYTES.saturating_sub(self.buf.len());
                 let (now, later) = rest
                     .split_at_checked(room.min(rest.len()))
@@ -1437,6 +1439,7 @@ impl LineSplitter<'_> {
                 return;
             }
             if segs.peek().is_some() {
+                self.read_at = at;
                 self.emit_part(PartEnd::Lf);
             }
         }

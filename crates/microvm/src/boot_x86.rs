@@ -1,36 +1,32 @@
 //! x86_64 の Linux カーネル（bzImage）・initrd・cmdline のゲストメモリへのロード（TASK-75.3.1・MVM-1・MS-7。OS 非依存・unsafe なし）。
 //!
-//! 呼び出し元は `MicroVm::load_kernel`（Linux のみ）と、将来の plugin-microvm（TASK-117）。
-//! 戻り値の [`LoadedKernel`] を #885（TASK-75.3.2）の [`BootCpuState::for_kernel`] が受け取り、`entry` を RIP、`boot_params` を RSI に設定する。
+//! 呼び出し元は `MicroVm::load_kernel`（Linux のみ）と plugin-microvm（TASK-117）。戻り値の [`LoadedKernel`] を
+//! [`BootCpuState::for_kernel`]（TASK-75.3.2）が受け取り、`entry` を RIP、`boot_params` を RSI に設定する。
 //! `MicroVm::setup_boot_vcpu` が [`write_boot_tables`] で GDT・IDT・ページテーブルを書き、vCPU 0 へ [`BootCpuState`] を設定する。
 //!
 //! # 準拠するブートプロトコル（一次情報）
 //! kernel.org の v6.12 の `Documentation/arch/x86/boot.rst`（setup header・64-bit Boot Protocol）と
-//! `Documentation/arch/x86/zero-page.rst`（boot_params の配置）。定数と配置はこの 2 つの文書から自前で導いた。
+//! `Documentation/arch/x86/zero-page.rst`（boot_params の配置）から定数と配置を自前で導いた。
 //! Firecracker・rust-vmm（`linux-loader` 等）のコードは参照も流用もしない（MVM-4）。
 //!
-//! - bzImage の setup header（イメージの 0x1F1 から、`0x202 + (0x201 の値)` まで）を boot_params の同じオフセットへ写し、
+//! - setup header（イメージの 0x1F1 から、`0x202 + (0x201 の値)` まで）を boot_params の同じオフセットへ写し、
 //!   loader が書くフィールド（`type_of_loader`・`ramdisk_image` / `ramdisk_size`・`cmd_line_ptr`）と e820 を埋める。
-//! - protected-mode 部（イメージのオフセット `(setup_sects + 1) * 512` から末尾）を `load_addr` へ置く。
-//!   64-bit のエントリは `load_addr + 0x200`（`XLF_KERNEL_64`）。
-//! - 実行時の展開先の開始は relocatable なら `max(align_up(load_addr, kernel_alignment), pref_address)`、
-//!   でなければ `pref_address`（`arch/x86/boot/compressed/head_64.S` が `LOAD_PHYSICAL_ADDR` と比べて大きい方を使う）。
-//!   `[runtime_start, runtime_start + init_size)` が RAM に収まらない配置は拒否する（`init_size`）。
+//! - protected-mode 部（オフセット `(setup_sects + 1) * 512` から末尾）を `load_addr` へ置く。64-bit のエントリは `load_addr + 0x200`（`XLF_KERNEL_64`）。
+//! - 展開先の開始は relocatable なら `max(align_up(load_addr, kernel_alignment), pref_address)`、でなければ `pref_address`
+//!   （`arch/x86/boot/compressed/head_64.S` が `LOAD_PHYSICAL_ADDR` と比べて大きい方を使う）。
+//!   `[runtime_start, runtime_start + init_size)` が RAM に収まらない配置は拒否する。
 //! - initrd は `initrd_addr_max` 以下かつカーネルの確保域より上、4 KiB 境界の先頭に置く。
 //!
-//! # 低位メモリの配置
-//! [`ZERO_PAGE_ADDR`]・[`CMDLINE_ADDR`] と、#885 が使う GDT（[`BOOT_GDT_START`]）・IDT（[`BOOT_IDT_START`]）・起動スタック
-//! （[`BOOT_STACK_TOP`]）・ページテーブル（[`BOOT_PML4_ADDR`]..[`BOOT_TABLES_END`]。`[BOOT_SCRATCH_START, BOOT_SCRATCH_END)` の内側）
-//! を 1 か所で定義し、重ならないことを `const` の assert で担保する。
+//! # 低位メモリと vCPU の初期状態（TASK-75.3.2）
+//! - 配置: [`ZERO_PAGE_ADDR`]・[`CMDLINE_ADDR`]・GDT（[`BOOT_GDT_START`]）・IDT（[`BOOT_IDT_START`]）・起動スタック（[`BOOT_STACK_TOP`]）・
+//!   ページテーブル（[`BOOT_PML4_ADDR`]..[`BOOT_TABLES_END`]。`[BOOT_SCRATCH_START, BOOT_SCRATCH_END)` の内側）は重ならないことを `const` の assert で担保する。
+//! - 状態（64-bit Boot Protocol）: long mode（CR0.PE|PG・CR4.PAE・EFER.LME|LMA）・`__BOOT_CS`（0x10）/ `__BOOT_DS`（0x18）・RSI = boot_params・
+//!   割り込み禁止（IF=0）・GPA 0..4 GiB の 2 MiB ページによる恒等写像。GDT のバイト列と `kvm_segment` の値は同じ記述子から導く（REPAIR-2）。
 //!
-//! # vCPU の初期状態（TASK-75.3.2）
-//! 64-bit Boot Protocol（boot.rst）の条件に従う: long mode（CR0.PE|PG・CR4.PAE・EFER.LME|LMA）・`__BOOT_CS`（0x10）/ `__BOOT_DS`（0x18）・
-//! RSI = boot_params・割り込み禁止（IF=0）・GPA 0..4 GiB の 2 MiB ページによる恒等写像（カーネルの確保域・zero page・cmdline を覆う）。
-//! GDT のバイト列と `kvm_segment` の値は同じ記述子から導き、食い違いを型と試験で防ぐ（REPAIR-2）。
-//!
-//! # MSR・FPU の初期値（#3734・MVM-1）
+//! # MSR・FPU の初期値（MVM-1）
 //! [`boot_msrs`] が vCPU 0 の `KVM_SET_MSRS` に渡す表、[`X86FpuState::boot`] が `KVM_SET_FPU` に渡す値を KVM から切り離して組み立てる
-//! （既定のテスト集合で具体値を照合するため。適用は `device::VcpuFd::{set_msrs, set_fpu}`、呼び出しは `MicroVm::setup_boot_vcpu`）。
+//! （適用は `device::VcpuFd::{set_msrs, set_fpu}`）。FPU はレガシー領域だけを設定し XSAVE / XCRS は設定しない（スナップショット用途は未実装。REPAIR-3）。
+//! MTRRdefType（0x2FF）など CPUID の機能ビットに依存する MSR は入れない（CPUID は `cpuid_x86`）。
 //!
 //! | MSR | index | 値 | 根拠 |
 //! | --- | ----- | -- | ---- |
@@ -40,19 +36,13 @@
 //! | STAR / LSTAR / CSTAR / SFMASK | 0xC000_0081..0084 | 0 | `syscall_init` が書く。0 は canonical 検査に通る |
 //! | KERNEL_GS_BASE | 0xC000_0102 | 0 | 同上（`swapgs` 用。カーネルが設定） |
 //!
-//! 外したもの: MTRRdefType（0x2FF）など CPUID の機能ビットに依存する MSR は、CPUID の設定（#3733）に依存するため今回は入れない。
-//! 一次情報は Linux v6.12 の `arch/x86/include/asm/msr-index.h`・`arch/x86/kvm/x86.c`、`Documentation/virt/kvm/api.rst`
-//! （KVM_SET_MSRS / KVM_SET_FPU）、Intel SDM Vol.1（FNINIT 後の FCW = 0x37F・MXCSR = 0x1F80）・Vol.4（MSR 番号）。実機での受理と
-//! 読み戻しは `tests/kvm_device.rs` で照合する（MXCSR は Linux 7.0.0-34 の `KVM_GET_FPU` が常に 0 を返し照合できない。観測は後続。REPAIR-3）。Firecracker・rust-vmm のコードは参照しない（MVM-4）。
-//!
-//! FPU は `KVM_SET_FPU`（レガシー領域）だけを設定し、XSAVE / XCRS は設定しない。KVM の vCPU リセットで XCR0 は x87 のみ・xsave ヘッダは
-//! 既知の状態になり、ゲストカーネルは CPUID（#3733）を見て自分で XSETBV する。`KVM_SET_XSAVE` / `KVM_SET_XCRS` が要るのは
-//! スナップショットと復元の用途で、その用途は未実装（REPAIR-3）。
+//! 一次情報は Linux v6.12 の `arch/x86/include/asm/msr-index.h`・`arch/x86/kvm/x86.c`、`Documentation/virt/kvm/api.rst`、
+//! Intel SDM Vol.1（FNINIT 後の FCW = 0x37F・MXCSR = 0x1F80）・Vol.4（MSR 番号）。実機での受理と読み戻しは `tests/kvm_device.rs` で照合する
+//! （MXCSR は Linux 7.0.0-34 の `KVM_GET_FPU` が常に 0 を返し照合できない。REPAIR-3）。Firecracker・rust-vmm のコードは参照しない（MVM-4）。
 //!
 //! # 範囲外（REPAIR-3）
-//! ELF vmlinux・PVH エントリ・aarch64 の FDT / Image・`setup_data`・ACPI（MP テーブルは `mptable_x86`・#3888）・EFI・4 GiB 超への配置（`ext_*`）・
-//! 複数の RAM 領域・`min_alignment`・MSR / FPU / LAPIC の設定（CPUID は `cpuid_x86`・#3733。実カーネルの起動完走に必要。#886 以降の追跡事項）・start / stop（#886）・
-//! ファイルからの読み込み（呼び出し元が上限つきで読んで渡す）は未実装。
+//! ELF vmlinux・PVH エントリ・aarch64 の FDT / Image・`setup_data`・ACPI（MP テーブルは `mptable_x86`）・EFI・4 GiB 超への配置（`ext_*`）・
+//! 複数の RAM 領域・`min_alignment`・ファイルからの読み込み（呼び出し元が上限つきで読んで渡す）は未実装。
 //!
 //! # 外部入力の扱い
 //! カーネルイメージ・initrd・cmdline は非信頼入力。長さは上限定数で書き込みの前に拒否し、オフセット計算は checked 演算と
@@ -497,12 +487,12 @@ pub struct BootPlan {
     pub e820: Vec<E820Entry>,
 }
 
-/// ロード先・initrd の位置・e820 を決める。`ram` は登録済みの RAM 領域（base の昇順。#3697）。
+/// ロード先・initrd の位置・e820 を決める。`ram` は登録済みの RAM 領域（base の昇順）。
 ///
 /// 先頭の領域は GPA 0 から始まること。カーネル・initrd・boot_params は先頭の領域（low RAM）の中に置き、
-/// e820 は領域の一覧から機械的に作る（先頭の領域は従来の 3 本、2 番目以降は RAM 1 本ずつ）ので、KVM に登録した memslot と一致する。
+/// e820 は領域の一覧から機械的に作る（先頭の領域は 3 本、2 番目以降は RAM 1 本ずつ）ので、KVM に登録した memslot と一致する。
 ///
-/// `reserved` は RAM 以外の領域（#4106）で、1 本ずつ type 2 として加え、全体を addr の昇順に並べる。size 0・終端の溢れ・
+/// `reserved` は RAM 以外の領域で、1 本ずつ type 2 として加え、全体を addr の昇順に並べる。size 0・終端の溢れ・
 /// RAM / MP テーブルの予約 / 予約どうしとの重なり・合計が `E820_MAX` 超は `InvalidArgument`（fail-closed。SEC-1）。
 pub fn plan_boot(
     header: &SetupHeader,
@@ -1023,7 +1013,7 @@ impl BootCpuState {
 ///
 /// 書く範囲は固定の低位領域 `[BOOT_GDT_START, BOOT_TABLES_END)` の内側だけで、zero page・cmdline とは重ならない（const assert）。
 /// 領域が GPA 0 から始まらない、または [`BOOT_TABLES_END`] に届かないときは書く前に `InvalidArgument`。
-/// 恒等写像は 4 GiB 全域を覆い、RAM の外（MMIO 窓）へのアクセスは従来どおり VM exit になる。
+/// 恒等写像は 4 GiB 全域を覆い、RAM の外（MMIO 窓）へのアクセスは VM exit になる。
 pub fn write_boot_tables<B: GuestMemoryBacking>(
     mem: &mut GuestMemory<B>,
 ) -> Result<(), MicrovmError> {
@@ -1778,7 +1768,7 @@ mod tests {
     }
 
     /// MVM-1・TASK-75.3.1: relocatable でも展開先 max(align_up(load, alignment), pref_address) から init_size が RAM に収まらなければ拒否する
-    /// （pref=16 MiB・init_size=4 MiB・RAM=8 MiB で 2 MiB へ再配置しても展開先 16〜20 MiB は RAM 外。Codex 指摘の再現）。
+    /// （pref=16 MiB・init_size=4 MiB・RAM=8 MiB で 2 MiB へ再配置しても展開先 16〜20 MiB は RAM 外になる）。
     #[test]
     fn mvm1_884_relocatable_rejects_when_decompress_window_outside_ram() {
         let img = Img {
@@ -1797,7 +1787,7 @@ mod tests {
         let mut m = mem(20 * MIB);
         let l = load_linux(&mut m, &img, None, &cmd(""), &[]).unwrap();
         assert_eq!(l.kernel_addr, GuestAddress::new(16 * MIB));
-        // pref_address が無い relocatable は従来どおり 2 MiB。
+        // pref_address が無い relocatable は 2 MiB。
         let img = Img {
             pref: 0,
             init_size: 4 * MIB as u32,

@@ -1,27 +1,25 @@
 //! KVM の ioctl の薄いラッパー（`crates/microvm` の `sys` モジュール。TASK-74.1.1・MVM-1。
 //! `unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・
-//! オーナー決定 2026-09-27〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
+//! オーナー決定〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! # 呼び出し文脈
-//! `crate::device` の `KvmDevice` が、`/dev/kvm` を開いた fd に対して `KVM_GET_API_VERSION` と
-//! `KVM_CREATE_VM` を発行する。open は std（`O_CLOEXEC` 付き）で行うため open の FFI は持たない。
-//! VM fd に対する `KVM_CREATE_VCPU`（TASK-74.1.2）と、aarch64 のみ `KVM_ARM_PREFERRED_TARGET` /
-//! `KVM_ARM_VCPU_INIT` も発行する。TASK-74.4.1 で vCPU fd の `kvm_run` 領域の mmap（`KvmRunMap`）・
-//! `KVM_RUN`・`KVM_SET_USER_MEMORY_REGION`（自己診断用の 1 ページ。`GuestPage`・`RegisteredPage`）を足した。
-//! TASK-74.4.2 で `kvm_run` 領域への応答の書き戻し（`KvmRunMap::write_from`。`device::VcpuFd::handle_exit` が呼ぶ）を足した。
-//! TASK-75.3.2 で vCPU のレジスタ初期化用に `KVM_GET_REGS` / `KVM_SET_REGS` / `KVM_GET_SREGS` / `KVM_SET_SREGS`
-//! （x86_64 のみ。`KvmRegs`・`KvmSregs` ほか。`device::VcpuFd::set_boot_state` / `regs` が呼ぶ）を足した。
-//! #3731（TASK-75.3.2・MVM-1・MVM-4）で x86_64 の `KVM_GET_SUPPORTED_CPUID`・`KVM_SET_CPUID2`・`KVM_{GET,SET}_MSRS`・
-//! `KVM_{GET,SET}_FPU`・`KVM_{GET,SET}_LAPIC`・`KVM_SET_TSS_ADDR`・`KVM_SET_IDENTITY_MAP_ADDR` を足した
-//! （CPUID は #3733 で `device` が呼ぶ。他は呼び出し側を #3732・#3734・#3735 で足す。それまでは試験からだけ呼ぶ）。
-//! #4225 で `KVM_GET_DIRTY_LOG`（VM fd。`kvm_get_dirty_log`）を足した（`crate::microvm` の `RegisteredGuestRam` が `crate::dirty_log` の継ぎ目を通して呼ぶ）。
-//! TASK-74.2.3 で `KVM_CHECK_EXTENSION`・`KVM_CREATE_IRQCHIP`（x86_64 のみ）・`KVM_IRQFD`・`KVM_IOEVENTFD` と
-//! `eventfd` を足した（`crate::irq` の `EventFd`・`IrqFd`・`IoEventFd` と `device::VmFd` のメソッドが呼ぶ）。
-//! eventfd の読み書きは std の `File` で行い、ここには読み書きの `unsafe` を持たない。
-//! #3698 で ioeventfd の通知スレッドが eventfd を期限つきで待つための `poll(2)` のラッパー（`poll_readable`）を足した。
-//! `KVM_RUN` 以外の ioctl はブロックしない同期呼び出しで、`KVM_RUN` はゲストが exit しない限り戻らない
-//! （期限は `crate::device` が `KvmRunMap::set_immediate_exit` と `KickCell::kick`（`SIGUSR2`。`KickCell::armed` の中の間だけ送る）で中断する。REPAIR-5）。停止要求（`RunningMicroVm::stop` / drop）も同じ監視スレッド経由でこれを使う（#3736）。監視スレッドは vCPU ごとの常駐 1 本で、`KickCell` が kick の宛先の生存を保つ（#4288）。
+//! `crate::device` の `KvmDevice` が、`/dev/kvm` を開いた fd（system fd）に対して `KVM_GET_API_VERSION`・`KVM_CREATE_VM` と、
+//! x86_64 のみ `KVM_GET_SUPPORTED_CPUID` を発行する。
+//! open は std（`O_CLOEXEC` 付き）で行うため open の FFI は持たない。ここが持つ ioctl・ラッパー:
+//! - VM fd: `KVM_CREATE_VCPU`（TASK-74.1.2）・`KVM_CHECK_EXTENSION`（system fd でも可）・`KVM_CREATE_IRQCHIP`（x86_64 のみ）・`KVM_IRQFD`・`KVM_IOEVENTFD`・
+//!   `KVM_GET_DIRTY_LOG`（`kvm_get_dirty_log`。`crate::microvm` の `RegisteredGuestRam` が `crate::dirty_log` の継ぎ目を通して呼ぶ）・
+//!   x86_64 の `KVM_SET_TSS_ADDR`・`KVM_SET_IDENTITY_MAP_ADDR`。aarch64 のみ `KVM_ARM_PREFERRED_TARGET`。
+//! - vCPU fd: `kvm_run` 領域の mmap（`KvmRunMap`。`write_from` は `device::VcpuFd::handle_exit` が応答の書き戻しに呼ぶ）・`KVM_RUN`・
+//!   aarch64 のみ `KVM_ARM_VCPU_INIT`。x86_64 のみ `KVM_{GET,SET}_{REGS,SREGS}`（`device::VcpuFd::set_boot_state` / `regs` が呼ぶ。TASK-75.3.2）・
+//!   `KVM_SET_CPUID2`・`KVM_{GET,SET}_MSRS`・`KVM_{GET,SET}_FPU`・`KVM_{GET,SET}_LAPIC`。
+//! - `KVM_SET_USER_MEMORY_REGION`（自己診断用の 1 ページ。`GuestPage`・`RegisteredPage`）と、`eventfd`（`crate::irq` の `EventFd`・`IrqFd`・`IoEventFd` と
+//!   `device::VmFd` のメソッドが呼ぶ）。eventfd の読み書きは std の `File` で行い、ここには読み書きの `unsafe` を持たない。
+//! - `poll_readable`: ioeventfd の通知スレッドが eventfd を期限つきで待つための `poll(2)` のラッパー。
+//!
+//! `KVM_RUN` 以外の ioctl はブロックしない同期呼び出しで、`KVM_RUN` はゲストが exit しない限り戻らない。期限と停止要求
+//! （`RunningMicroVm::stop` / drop）は `crate::device` の常駐の監視スレッド（vCPU ごとに 1 本）が `KvmRunMap::set_immediate_exit` と
+//! `KickCell::kick`（`SIGUSR2`。`KickCell::armed` の中の間だけ送る）で中断し、`KickCell` が kick の宛先の生存を保つ（REPAIR-5）。
 //!
 //! # 契約（事前承認の条件を満たす設計）
 //! - `unsafe fn` はこのモジュールの外へ公開しない
@@ -31,13 +29,12 @@
 //! - 戻り値が `-1` のときは直後に `std::io::Error::last_os_error()` で errno を確保する
 //!
 //! # `libc` との機械照合について
-//! 導入済み（#3664・MVM-4・REPAIR-12。dev-dependencies の `libc` は #3290 で承認）。試験専用の `libc_abi` が
-//! `mmap`・`munmap`・`madvise`・`sysconf`・`ioctl`（関数の型のみ）・`sigaction`・`pthread_*`・`eventfd`・`poll` の型、
-//! `SigSet`・`SigAction`・`PollFd` のレイアウト、`MAP_*`・`MADV_*`・`EFD_*`・`POLL*` 等の定数と errno のリテラルを
-//! `const` 評価で照合する。`KVM_*` の ioctl 番号・`KVM_CAP_*`・`kvm_run` ほかの KVM uapi 構造体は `linux/kvm.h` /
-//! `asm/kvm.h` のカーネル ABI で `libc` に対応物が無く、サイズ・オフセット・値を各定義の横の const assert（と具体値の試験）で
-//! 固定する（対象外の一覧と出典は `libc_abi` のコメント）。上限の `KVM_MAX_CPUID_ENTRIES`・`MAX_IO_MSRS` は
-//! カーネル内部の値で uapi にも無い。
+//! 試験専用の `libc_abi`（MVM-4・REPAIR-12。dev-dependencies の `libc` は承認済み）が、`mmap`・`munmap`・`madvise`・`sysconf`・
+//! `ioctl`（関数の型のみ）・`sigaction`・`pthread_*`・`eventfd`・`poll` の型、`SigSet`・`SigAction`・`PollFd` のレイアウト、
+//! `MAP_*`・`MADV_*`・`EFD_*`・`POLL*` 等の定数と errno のリテラルを `const` 評価で照合する。`KVM_*` の ioctl 番号・`KVM_CAP_*`・
+//! `kvm_run` ほかの KVM uapi 構造体は `linux/kvm.h` / `asm/kvm.h` のカーネル ABI で `libc` に対応物が無く、サイズ・オフセット・値を
+//! 各定義の横の const assert（と具体値の試験）で固定する（対象外の一覧と出典は `libc_abi` のコメント）。
+//! 上限の `KVM_MAX_CPUID_ENTRIES`・`MAX_IO_MSRS` はカーネル内部の値で uapi にも無い。
 
 #![cfg(target_os = "linux")]
 
@@ -135,7 +132,7 @@ pub(crate) mod consts {
     pub const KVM_CHECK_EXTENSION: u64 = super::io(super::KVMIO, 0x03);
     /// `_IO(KVMIO, 0x60)`（x86_64 のみ定義。vCPU を作る前に発行する）。
     pub const KVM_CREATE_IRQCHIP: u64 = super::io(super::KVMIO, 0x60);
-    /// `_IOW(KVMIO, 0x61, struct kvm_irq_level)`（8 バイト。x86_64 と aarch64。in-kernel irqchip の線を駆動する。#3918・#3943）。
+    /// `_IOW(KVMIO, 0x61, struct kvm_irq_level)`（8 バイト。x86_64 と aarch64。in-kernel irqchip の線を駆動する）。
     /// x86_64 は GSI、aarch64 は vGIC の SPI / PPI（`irq` の配置は [`arm64_spi_irq_field`]）。
     pub const KVM_IRQ_LINE: u64 = super::iow(super::KVMIO, 0x61, 8);
     /// `_IOW(KVMIO, 0x76, struct kvm_irqfd)`（32 バイト）。
@@ -193,15 +190,15 @@ pub(crate) mod consts {
     pub const KVM_CAP_IRQCHIP: super::KvmCap = super::KvmCap(0);
     pub const KVM_CAP_IRQFD: super::KvmCap = super::KvmCap(32);
     pub const KVM_CAP_IOEVENTFD: super::KvmCap = super::KvmCap(36);
-    /// `KVM_CAP_NR_MEMSLOTS`（Linux v6.12 `include/uapi/linux/kvm.h` で 10。VM が使える memslot の上限数を返す。#3697）。
-    /// `libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_CAP_NR_MEMSLOTS`（Linux v6.12 `include/uapi/linux/kvm.h` で 10。VM が使える memslot の上限数を返す）。
+    /// `libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_CAP_NR_MEMSLOTS: super::KvmCap = super::KvmCap(10);
-    /// `KVM_MEM_LOG_DIRTY_PAGES`（Linux v6.12 `include/uapi/linux/kvm.h` で `1UL << 0`。memslot の dirty page 追跡。#4157）。
-    /// `libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_MEM_LOG_DIRTY_PAGES`（Linux v6.12 `include/uapi/linux/kvm.h` で `1UL << 0`。memslot の dirty page 追跡）。
+    /// `libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1;
-    /// `KVM_MEM_READONLY`（v6.12 `kvm.h` で `1UL << 1`。`KVM_CAP_READONLY_MEM` が要る。#4157）。`libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_MEM_READONLY`（v6.12 `kvm.h` で `1UL << 1`。`KVM_CAP_READONLY_MEM` が要る）。`libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_MEM_READONLY: u32 = 2;
-    /// `KVM_CAP_READONLY_MEM`（v6.12 `kvm.h` で 81。#4157）。`libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_CAP_READONLY_MEM`（v6.12 `kvm.h` で 81）。`libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_CAP_READONLY_MEM: super::KvmCap = super::KvmCap(81);
     pub const KVM_IRQFD_FLAG_DEASSIGN: u32 = 1 << 0;
     pub const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 0;
@@ -254,10 +251,10 @@ pub(crate) mod consts {
     pub const KVM_ARM_VCPU_INIT: u64 = super::iow(super::KVMIO, 0xAE, 32);
     /// `_IOR(KVMIO, 0xaf, struct kvm_vcpu_init)`（32 バイト）。
     pub const KVM_ARM_PREFERRED_TARGET: u64 = super::ior(super::KVMIO, 0xAF, 32);
-    /// `KVM_CAP_ARM_PSCI_0_2`（v6.12 `linux/kvm.h`。#3896）。`libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_CAP_ARM_PSCI_0_2`（v6.12 `linux/kvm.h`）。`libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_CAP_ARM_PSCI_0_2: super::KvmCap = super::KvmCap(102);
-    /// `KVM_CAP_ARM_VM_IPA_SIZE`（v6.12 `linux/kvm.h` で 165。応答はホストの IPA 上限ビット数。#4227）。
-    /// `libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_CAP_ARM_VM_IPA_SIZE`（v6.12 `linux/kvm.h` で 165。応答はホストの IPA 上限ビット数）。
+    /// `libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_CAP_ARM_VM_IPA_SIZE: super::KvmCap = super::KvmCap(165);
     /// `KVM_ARM_VCPU_PSCI_0_2`（v6.12 `asm/kvm.h`）。features の**ビット番号**でマスクではない（`1 << 値` で立てる）。
     pub const KVM_ARM_VCPU_PSCI_0_2: u32 = 2;
@@ -297,15 +294,15 @@ pub(crate) mod consts {
     pub const KVM_CAP_IRQCHIP: super::KvmCap = super::KvmCap(0);
     pub const KVM_CAP_IRQFD: super::KvmCap = super::KvmCap(32);
     pub const KVM_CAP_IOEVENTFD: super::KvmCap = super::KvmCap(36);
-    /// `KVM_CAP_NR_MEMSLOTS`（Linux v6.12 `include/uapi/linux/kvm.h` で 10。VM が使える memslot の上限数を返す。#3697）。
-    /// `libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_CAP_NR_MEMSLOTS`（Linux v6.12 `include/uapi/linux/kvm.h` で 10。VM が使える memslot の上限数を返す）。
+    /// `libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_CAP_NR_MEMSLOTS: super::KvmCap = super::KvmCap(10);
-    /// `KVM_MEM_LOG_DIRTY_PAGES`（Linux v6.12 `include/uapi/linux/kvm.h` で `1UL << 0`。memslot の dirty page 追跡。#4157）。
-    /// `libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_MEM_LOG_DIRTY_PAGES`（Linux v6.12 `include/uapi/linux/kvm.h` で `1UL << 0`。memslot の dirty page 追跡）。
+    /// `libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1;
-    /// `KVM_MEM_READONLY`（v6.12 `kvm.h` で `1UL << 1`。`KVM_CAP_READONLY_MEM` が要る。#4157）。`libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_MEM_READONLY`（v6.12 `kvm.h` で `1UL << 1`。`KVM_CAP_READONLY_MEM` が要る）。`libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_MEM_READONLY: u32 = 2;
-    /// `KVM_CAP_READONLY_MEM`（v6.12 `kvm.h` で 81。#4157）。`libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_CAP_READONLY_MEM`（v6.12 `kvm.h` で 81）。`libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_CAP_READONLY_MEM: super::KvmCap = super::KvmCap(81);
     pub const KVM_IRQFD_FLAG_DEASSIGN: u32 = 1 << 0;
     pub const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 0;
@@ -353,15 +350,15 @@ pub(crate) mod consts {
     pub const KVM_IOEVENTFD: u64 = 0;
     pub const KVM_CAP_IRQFD: super::KvmCap = super::KvmCap(0);
     pub const KVM_CAP_IOEVENTFD: super::KvmCap = super::KvmCap(0);
-    /// `KVM_CAP_NR_MEMSLOTS`（Linux v6.12 `include/uapi/linux/kvm.h` で 10。VM が使える memslot の上限数を返す。#3697）。
-    /// `libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_CAP_NR_MEMSLOTS`（Linux v6.12 `include/uapi/linux/kvm.h` で 10。VM が使える memslot の上限数を返す）。
+    /// `libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_CAP_NR_MEMSLOTS: super::KvmCap = super::KvmCap(0);
-    /// `KVM_MEM_LOG_DIRTY_PAGES`（Linux v6.12 `include/uapi/linux/kvm.h` で `1UL << 0`。memslot の dirty page 追跡。#4157）。
-    /// `libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_MEM_LOG_DIRTY_PAGES`（Linux v6.12 `include/uapi/linux/kvm.h` で `1UL << 0`。memslot の dirty page 追跡）。
+    /// `libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 0;
-    /// `KVM_MEM_READONLY`（v6.12 `kvm.h` で `1UL << 1`。`KVM_CAP_READONLY_MEM` が要る。#4157）。`libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_MEM_READONLY`（v6.12 `kvm.h` で `1UL << 1`。`KVM_CAP_READONLY_MEM` が要る）。`libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_MEM_READONLY: u32 = 0;
-    /// `KVM_CAP_READONLY_MEM`（v6.12 `kvm.h` で 81。#4157）。`libc` に対応物が無く、具体値の試験で固定する（#3664）。
+    /// `KVM_CAP_READONLY_MEM`（v6.12 `kvm.h` で 81）。`libc` に対応物が無く、具体値の試験で固定する。
     pub const KVM_CAP_READONLY_MEM: super::KvmCap = super::KvmCap(0);
     pub const KVM_IRQFD_FLAG_DEASSIGN: u32 = 0;
     pub const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 0;
@@ -662,9 +659,8 @@ const _: () = {
     assert!(consts::KVM_SET_SREGS == 0x4138_AE84);
 };
 
-// ---- #3731（TASK-75.3.2・MVM-1・MVM-4）: x86_64 起動用の構造体 ----
-// CPUID 系は #3733 で `device` が呼ぶ。他の呼び出し側（`device` / `microvm`）は #3732・#3734・#3735 で足す。それまでは
-// 試験からだけ使うため `dead_code` を許可し、呼び出しが入ったら外す。
+// ---- x86_64 起動用の構造体（TASK-75.3.2・MVM-1・MVM-4） ----
+// 呼び出し側（`device` / `microvm`）が無い型は試験からだけ使うため `dead_code` を許可する。
 
 /// x86_64 の `struct kvm_cpuid_entry2`（`asm/kvm.h`。40 バイト）。
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -739,7 +735,7 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// `FlexBuf` の要素型（#3840・MVM-1・MVM-4・REPAIR-2）。sys 内でだけ実装できる（`sealed::Sealed` が private）。
+/// `FlexBuf` の要素型（MVM-1・MVM-4・REPAIR-2）。sys 内でだけ実装できる（`sealed::Sealed` が private）。
 ///
 /// # Safety
 ///
@@ -1001,7 +997,7 @@ const _: () = {
 //   固定した x86_64・aarch64 の `struct sigaction` のレイアウト。第 2・3 引数は NULL 可。
 // - `pthread_sigmask`: `SigSet` は 128 バイトの `sigset_t`（上の const assert）。第 2・3 引数は NULL 可。
 // - `eventfd`: `int eventfd(unsigned int initval, int flags)`（glibc。TASK-74.2.3）。値渡しだけでポインタを取らない。
-// - `poll`: `int poll(struct pollfd *fds, nfds_t nfds, int timeout)`（glibc。#3698）。LP64 で `nfds_t` は `unsigned long` = u64。
+// - `poll`: `int poll(struct pollfd *fds, nfds_t nfds, int timeout)`（glibc）。LP64 で `nfds_t` は `unsigned long` = u64。
 //   `PollFd` は下の const assert（8 バイト・アライン 4）で固定した `struct pollfd`。可変長ではない。
 // - `pthread_self` / `pthread_kill`: `pthread_t` は glibc の LP64 で `unsigned long` = u64。`pthread_kill` は
 //   errno を戻り値で返す（errno 変数は触らない）。
@@ -1054,7 +1050,7 @@ const SIG_SETMASK: i32 = 2;
 
 extern "C" fn kick_handler(_sig: i32) {}
 
-/// vCPU スレッドへの kick（`pthread_kill`）の宛先セル。常駐の期限監視スレッドと vCPU スレッドが共有する（#4288・MVM-1・REPAIR-5）。
+/// vCPU スレッドへの kick（`pthread_kill`）の宛先セル。常駐の期限監視スレッドと vCPU スレッドが共有する（MVM-1・REPAIR-5）。
 ///
 /// vCPU スレッドが [`KickCell::armed`] の閉包の中で `KVM_RUN` を発行している間だけ、自分の `pthread_t` がセルに入る。
 /// 監視スレッド（`crate::device` の `RunWatchdog`）は [`KickCell::kick`] で、武装中のときだけ送る。
@@ -1340,7 +1336,7 @@ pub(crate) const MAX_POLL_TIMEOUT: std::time::Duration = std::time::Duration::fr
 ///
 /// 呼び出し元は ioeventfd の通知スレッド（`microvm::IoEventPoller`）。`ready[i]` に `fds[i]` の結果（[`PollReadiness`]）を書き、
 /// `Idle` 以外の件数を返す。読める（`POLLIN` のみ）は `Readable`、異常（`POLLERR` / `POLLHUP` / `POLLNVAL`）は `POLLIN` が
-/// 同時に立っていても `Abnormal`（#4101・REPAIR-5。異常を読める扱いにすると `take` が 0 を返して即時に戻り続け空回りする）。
+/// 同時に立っていても `Abnormal`（REPAIR-5。異常を読める扱いにすると `take` が 0 を返して即時に戻り続け空回りする）。
 /// `ready` は先に全て `Idle` に戻す。
 /// `fds` と `ready` の長さが違う・`MAX_POLL_FDS` 超過は `Os(EINVAL)`。`timeout` は ms に切り上げ [`MAX_POLL_TIMEOUT`] で頭打ち
 /// （無期限・負値は渡さない）。`EINTR` は 0 件の成功として返す（呼び出し側が次の周回で再度待つ）。
@@ -1471,7 +1467,7 @@ pub(crate) const fn arm64_spi_irq_field(intid: u32) -> Option<u32> {
 
 /// `KVM_IRQ_LINE`（VM fd。x86_64 と aarch64。in-kernel irqchip が前提）。`irq` の線を `level` に駆動する。
 /// `irq` は `kvm_irq_level.irq` にそのまま入る値で、x86_64 は GSI、aarch64 は `arm64_spi_irq_field` のエンコード済みの値。
-/// edge 注入の `KVM_IRQFD` と違い、線の値そのものを持つので level 線（`LevelInterruptLine`）に使える（#3918・#3943・MVM-1）。
+/// edge 注入の `KVM_IRQFD` と違い、線の値そのものを持つので level 線（`LevelInterruptLine`）に使える（MVM-1）。
 /// irqchip が無い VM fd では `ENXIO`。他 arch は `Unsupported`。
 #[cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -1756,7 +1752,7 @@ impl Drop for KvmRunMap {
 /// 自己診断用の 4 KiB のゲストページ（`alloc_zeroed` したヒープ）。登録前だけ書き込める。
 ///
 /// `Box` を使わないのは、登録後にカーネル（ゲスト）が書く領域へ Rust の一意参照を残さないため。
-/// 汎用のゲストメモリ backing は #696（TASK-75.1）の担当で、これは #882 の自己診断専用
+/// 汎用のゲストメモリ backing は TASK-75.1 の担当で、これは自己診断専用
 /// （docs/design/microvm-memory-ownership.md「#882 の例外」）。
 #[derive(Debug)]
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -2125,7 +2121,7 @@ fn madvise_guest_ram(ptr: NonNull<u8>, len: usize, advice: i32) -> Result<(), Sy
 /// `GuestRamMap::map` の mmap 成功後の段（NULL 検査と `madvise` 2 回）。失敗時は munmap して `Err` を返す。
 ///
 /// `advise` を引数にするのは、`madvise` の失敗を試験で注入するため（本番は syscall を包む閉包）。
-/// 失敗経路の munmap も失敗したら固定の 1 行を出し、返すエラーは元のまま変えない（#4382・MVM-1・REPAIR-4）。
+/// 失敗経路の munmap も失敗したら固定の 1 行を出し、返すエラーは元のまま変えない（MVM-1・REPAIR-4）。
 ///
 /// # Safety
 ///
@@ -2157,7 +2153,7 @@ unsafe fn finish_guest_ram_map(
 
 /// map の失敗経路で mmap した領域を munmap して `err` を返す。munmap も失敗したら `line` を 1 行出す。
 ///
-/// 失敗経路の時点では VM ごとの集約先が無いため、件数には数えず行だけで観測する（#4382）。
+/// 失敗経路の時点では VM ごとの集約先が無いため、件数には数えず行だけで観測する。
 /// `GuestRamMap::map` / `KvmRunMap::map` から呼ばれる。
 ///
 /// # Safety
@@ -2180,8 +2176,8 @@ unsafe fn rollback_failed_map(
 
 pub(crate) use crate::stop::UnmapTally;
 
-/// `GuestRamMap` の munmap 失敗時に出す固定の 1 行（MVM-1・REPAIR-4・#4330）。HVF の `op=hvf.host_unmap`
-/// （#4292）と同じ文法。errno・アドレス・長さは出さず（ホストのアドレス配置を漏らさない）完全な定数にする。
+/// `GuestRamMap` の munmap 失敗時に出す固定の 1 行（MVM-1・REPAIR-4）。HVF の `op=hvf.host_unmap`
+/// と同じ文法。errno・アドレス・長さは出さず（ホストのアドレス配置を漏らさない）完全な定数にする。
 const GUEST_RAM_UNMAP_FAILED_LINE: &str =
     "level=error op=kvm.guest_ram_unmap outcome=error leaked=guest_ram";
 
@@ -2268,10 +2264,10 @@ pub(crate) fn kvm_create_device(vm: BorrowedFd<'_>, ty: u32) -> Result<OwnedFd, 
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// `KVM_SET_DEVICE_ATTR`（デバイス fd）で、値 `value`（u64）を属性 `(group, attr)` へ書く（aarch64 のみ。#3696）。
+/// `KVM_SET_DEVICE_ATTR`（デバイス fd）で、値 `value`（u64）を属性 `(group, attr)` へ書く（aarch64 のみ）。
 /// vGIC の `GRP_ADDR`（8 バイトのアドレス）・`GRP_NR_IRQS`（先頭 4 バイトだけ読まれる）・`GRP_CTRL`（`addr` は読まれない）に使う。
 ///
-/// 前提（#3949）: 呼べる `(group, attr)` は、カーネルが `addr` の先から読む値が 8 バイト以下のものに限る。
+/// 前提: 呼べる `(group, attr)` は、カーネルが `addr` の先から読む値が 8 バイト以下のものに限る。
 /// 8 バイトを超える属性は専用のラッパーを足すこと（組ごとのサイズはカーネル実装依存で、実行時検査の表は持たない）。
 #[cfg(all(target_arch = "aarch64", target_pointer_width = "64"))]
 pub(crate) fn kvm_set_device_attr_u64(
@@ -2303,10 +2299,10 @@ pub(crate) fn kvm_set_device_attr_u64(
     if r < 0 { Err(last_error()) } else { Ok(()) }
 }
 
-/// `KVM_GET_DEVICE_ATTR`（デバイス fd）で属性 `(group, attr)` を u64 として読む（aarch64 のみ。#3696）。
+/// `KVM_GET_DEVICE_ATTR`（デバイス fd）で属性 `(group, attr)` を u64 として読む（aarch64 のみ）。
 /// `GRP_ADDR` は 8 バイトの値を返す。`GRP_DIST_REGS` は 4 バイト（上位は 0 のまま）を返す。
 ///
-/// 前提（#3949）: 呼べる `(group, attr)` は、カーネルが `addr` の先へ書く値が 8 バイト以下のものに限る
+/// 前提: 呼べる `(group, attr)` は、カーネルが `addr` の先へ書く値が 8 バイト以下のものに限る
 /// （現状の呼び出し元は `GRP_ADDR`・`GRP_DIST_REGS` だけ）。8 バイトを超える属性は本関数を使わず専用のラッパーを足すこと。
 /// 組ごとのサイズはカーネル実装依存のため実行時検査はしない。
 #[cfg(all(target_arch = "aarch64", target_pointer_width = "64"))]
@@ -2339,8 +2335,8 @@ pub(crate) fn kvm_get_device_attr_u64(
     if r < 0 { Err(last_error()) } else { Ok(value) }
 }
 
-/// `KVM_SET_ONE_REG`（vCPU fd）で 64 bit レジスタ `id` に `value` を書く（aarch64 のみ。#3696）。
-/// `id` のサイズ種別が U64 でなければ ioctl を呼ばず `SysError::Os(EINVAL)`（#3949・MVM-1）。
+/// `KVM_SET_ONE_REG`（vCPU fd）で 64 bit レジスタ `id` に `value` を書く（aarch64 のみ）。
+/// `id` のサイズ種別が U64 でなければ ioctl を呼ばず `SysError::Os(EINVAL)`（MVM-1）。
 #[cfg(all(target_arch = "aarch64", target_pointer_width = "64"))]
 pub(crate) fn kvm_set_one_reg_u64(
     vcpu: BorrowedFd<'_>,
@@ -2368,8 +2364,8 @@ pub(crate) fn kvm_set_one_reg_u64(
     if r < 0 { Err(last_error()) } else { Ok(()) }
 }
 
-/// `KVM_GET_ONE_REG`（vCPU fd）で 64 bit レジスタ `id` を読む（aarch64 のみ。#3696）。
-/// `id` のサイズ種別が U64 でなければ ioctl を呼ばず `SysError::Os(EINVAL)`（#3949・MVM-1）。
+/// `KVM_GET_ONE_REG`（vCPU fd）で 64 bit レジスタ `id` を読む（aarch64 のみ）。
+/// `id` のサイズ種別が U64 でなければ ioctl を呼ばず `SysError::Os(EINVAL)`（MVM-1）。
 #[cfg(all(target_arch = "aarch64", target_pointer_width = "64"))]
 pub(crate) fn kvm_get_one_reg_u64(vcpu: BorrowedFd<'_>, id: u64) -> Result<u64, SysError> {
     if !consts::SUPPORTED {
@@ -2825,7 +2821,7 @@ pub(crate) fn kvm_set_identity_map_addr(vm: BorrowedFd<'_>, addr: u64) -> Result
 }
 
 /// 自前の FFI 宣言と `libc` の機械照合（`const` 評価のみ。関数は呼ばず、新しい `unsafe` も足さない。
-/// MVM-4・REPAIR-7・REPAIR-12・#3664。方式は `docs/design/ffi-libc-check.md`）。
+/// MVM-4・REPAIR-7・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 ///
 /// 対象は gnu の LP64 の x86_64・aarch64 だけ（`consts::SUPPORTED` と同じ。musl は `ioctl` の `request` が
 /// `c_int` で宣言が合わない）。対応外 arch のゼロ値の `consts` は呼ばれないため対象外。食い違いを見つけたら
@@ -3230,7 +3226,7 @@ mod tests {
         assert_eq!(head, [5, 1, 6]);
     }
 
-    /// MVM-1・#3679: ゲスト RAM は fork 先へ引き継がれず（`dc`）、コアダンプにも含まれない（`dd`）。
+    /// MVM-1: ゲスト RAM は fork 先へ引き継がれず（`dc`）、コアダンプにも含まれない（`dd`）。
     ///
     /// smaps の VMA は、試験が自分で置いて所有を確かめた範囲 `[p, p+len)` の両端と一致するものだけを対象にする
     /// （カーネルが選んだアドレスを含む VMA を探さない。#4420・REPAIR-12）。
@@ -3534,14 +3530,14 @@ mod tests {
     /// 試験が所有を確かめた範囲（穴）の中で `body` を実行し、`body` が終えた後に穴が解放されたことを確かめる補助。
     ///
     /// `/proc/self/{maps,smaps}` のアドレス照合は、並列の別試験が解放直後の同じアドレスへ mmap すると誤る
-    /// （#4412・#4420・REPAIR-12）。そこで PROT_NONE の予約の中へ `MAP_FIXED` で穴（`pages` ページ）を置き、
+    /// （REPAIR-12）。そこで PROT_NONE の予約の中へ `MAP_FIXED` で穴（`pages` ページ）を置き、
     /// 陽性対照（使用中の範囲への `MAP_FIXED_NOREPLACE` は失敗）で所有を確かめてから `body(p, len)` を呼ぶ。
     /// `body` は穴を `GuestRamMap` 等に渡して解放（drop・巻き戻し）する。その後、同じ範囲へ NOREPLACE で置き直せれば
     /// 解放済みと判断する。
     /// (1) 後始末で munmap するのは自分の予約の両端だけで、穴は置き直せた時だけ解除する（他スレッドの領域を巻き込まない）。
     /// (2) 穴を他スレッドに取られて置き直せなかった場合に備え、新しい予約で最大 `ATTEMPTS` 回やり直す。
     ///     本当に解放されない不具合なら毎回失敗するので、1 回も成功しなければ失敗にする。
-    /// libc との照合は `libc_abi`（#3664）。定数は Linux の x86_64・aarch64 共通の ABI 値。
+    /// libc との照合は `libc_abi`。定数は Linux の x86_64・aarch64 共通の ABI 値。
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn with_owned_hole(pages: usize, mut body: impl FnMut(*mut c_void, usize)) {
         const PROT_NONE: i32 = 0;

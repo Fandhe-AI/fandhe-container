@@ -1,24 +1,22 @@
-//! SMCCC / PSCI の応答決定と vCPU 電源状態機械（OS 非依存・`unsafe` なし。TASK-192.11・#3794・#3883・MVM-5・MVM-1・REPAIR-3）。
+//! SMCCC / PSCI の応答決定と vCPU 電源状態機械（OS 非依存・`unsafe` なし。TASK-192.11・MVM-5・MVM-1・REPAIR-3）。
 //!
 //! 役割: arm64 ゲストが HVC（FDT の `psci` ノードは `method = "hvc"`。`arm64_layout.rs`）で呼ぶ PSCI の関数 ID を復号し、
 //! X0 へ返す値か VM の停止かを決める。vCPU ごとの電源状態（[`PsciCpus`]）と、実際の起動・停止の境界（[`CpuPowerControl`]）を持つ。
 //! 呼び出し元は macOS の `hvf::hvc`（レジスタの読み書きと PC の扱いはそちらの責務）。KVM の aarch64 でも再利用できるよう OS 依存を持たない。
 //!
 //! # 契約
-//! 節・表の番号は「一次情報の確認状況」の版（DEN0022 F.b・DEN0028 H）のもの。
+//! 節・表の番号は DEN0022 F.b（PSCI 1.3・REL）・DEN0028 H（SMCCC v1.7・EAC）の版のもの。
 //! - 関数 ID は W0 にある（DEN0028 §2.5・§2.5.1 Table 2-1）。X0 の上位 32 bit は無視する（DEN0028 §3.1。[`function_id_from_x0`]）。
-//!   PSCI_FEATURES の引数（照会する関数 ID。DEN0022 §5.1.15 で uint32）も W1 として同様に切り詰める。
-//!   SMC32 の関数の引数（CPU_ON の W1〜W3 等。DEN0028 §2.6・DEN0022 §5.2.1）も下位 32 bit に切り詰める。
+//!   PSCI_FEATURES の引数（DEN0022 §5.1.15 で uint32）と SMC32 の関数の引数（CPU_ON の W1〜W3 等。DEN0028 §2.6・DEN0022 §5.2.1）も下位 32 bit に切り詰める。
 //! - 戻り値は DEN0022 §5.2.2 Table 5（SUCCESS 0・NOT_SUPPORTED -1・INVALID_PARAMETERS -2・DENIED -3・ALREADY_ON -4・ON_PENDING -5・
 //!   INTERNAL_FAILURE -6・NOT_PRESENT -7・DISABLED -8・INVALID_ADDRESS -9）。NOT_PRESENT・DISABLED は返さないので定数を持たない。
-//!   X0 へは i64 へ符号拡張した値を書く（-1 は `0xFFFF_FFFF_FFFF_FFFF`。[`PsciReturn::to_x0`]）。SMC64 は X0 の 64 bit 符号つきが必須で、
-//!   SMC32 は W0 の 32 bit 符号つきで X0 の上位 32 bit は UNDEFINED（DEN0028 §5.1）のため、符号拡張は許された選択である。
+//!   X0 へは i64 へ符号拡張した値を書く（-1 は `0xFFFF_FFFF_FFFF_FFFF`。[`PsciReturn::to_x0`]。SMC64 は X0 の 64 bit 符号つきが必須で、
+//!   SMC32 は W0 の 32 bit 符号つき・X0 の上位 32 bit は UNDEFINED〔DEN0028 §5.1〕のため許された選択）。
 //!   DEN0028 §7.1 Table 7-1 の戻り値（-2 NOT_REQUIRED 等）は Arm Architecture Calls（`0x8000_xxxx`）用で PSCI の戻り値ではない。
 //! - 32 bit / 64 bit の ID は別物として完全一致で引く。存在しない組み合わせ（例: `0xC400_0008`、CPU_OFF の SMC64 版）や未知の ID は
-//!   NOT_SUPPORTED（-1）で、停止しない（DEN0028 §5.2。DEN0022 §5.3.2 も未実装の関数は NOT_SUPPORTED）。
-//! - 呼び出しは `HVC #0` だけを扱う。imm16 が 0 でない呼び出しは関数 ID を見ず NOT_SUPPORTED で再開する（推測で成功にしない）。
-//!   DEN0028 §2.10 は準拠した呼び出しの imm を 0 とし、HVC の非 0 をハイパーバイザーベンダー向けに割り当てるため、
-//!   これは仕様の強制ではなく「ベンダー定義の呼び出しを持たない本実装の選択」である。
+//!   NOT_SUPPORTED（-1）で、停止しない（DEN0028 §5.2。DEN0022 §5.3.2）。
+//! - 呼び出しは `HVC #0` だけを扱う。imm16 が 0 でない呼び出しは関数 ID を見ず NOT_SUPPORTED で再開する（推測で成功にしない。
+//!   DEN0028 §2.10 は非 0 をハイパーバイザーベンダー向けとするが、ベンダー定義の呼び出しを持たない本実装の選択であって仕様の強制ではない）。
 //! - [`PsciAction::SystemOff`] と [`PsciAction::SystemReset`] は区別して返す。ただし `hvf::hvc` はどちらも
 //!   `StopReason::GuestShutdown` に写す（再起動は対象外。区別が要る時は `StopReason` へ足し、plugin-microvm の固定名と揃える）。
 //! - PSCI_FEATURES は [`is_implemented`] の単一の表から導くため、実処理との不一致は起きない（試験で機械照合する）。
@@ -26,39 +24,27 @@
 //! - CPU_OFF が返しうる失敗値は DENIED のみ（DEN0022 §5.1.3・§5.2.2）。成功時は戻らない。
 //! - `Err` は VMM 側の不変条件違反（caller の範囲外・状態の符号の破損）だけに使う。ゲスト由来の値の誤りは常に PSCI の戻り値で返す。
 //!
-//! # 電源状態機械（#3883）
-//! vCPU 0 は ON、他は OFF で始まる。CPU_ON は compare_exchange で OFF→ON_PENDING に進めた呼び出しだけが [`CpuPowerControl::power_on`] を呼ぶ
-//! （同じ対象への二重起動を防ぐ）。DEN0022 §6.6 Figure 9 の遷移に合わせ、ON の対象への CPU_ON は ALREADY_ON、
-//! ON_PENDING の対象への CPU_ON は ON_PENDING を返す（§5.1.4・§5.6.2）。起動が失敗したら OFF へ戻す。
-//! ON_PENDING→ON は対象 vCPU がレジスタを書き終えて実行に入る直前に `hvf_smp::run_parked_ap`（#3891）が [`PsciCpus::confirm_on`] で刻む。
-//! CPU_OFF は呼び出し元自身にしか効かず、成功したら OFF にして [`PsciAction::CpuOff`] を返す。
-//! OFF にしてから実際に parked になるまでの窓（§6.6 の「処理済みで OFF」との差）では、その vCPU はゲストの命令をもう実行せず、
-//! この間の CPU_ON は AP のメールボックスに残って park に戻った時点で処理される（`hvf_smp` の「CPU_OFF の窓」）。
-//! 対象の指定（target_cpu）は MPIDR の affinity 形式（DEN0022 §5.1.4・§5.1.5。Aff3 は bit 39:32、Aff2 は bit 23:16、
-//! Aff1 は bit 15:8、Aff0 は bit 7:0。bit 63:40 と bit 31:24 は MBZ）。MBZ ビットが立つ値と存在しない vCPU は INVALID_PARAMETERS
-//! （§5.6.2 の「不正な MPIDR」・§5.7.2 の「存在しない affinity instance」の読みで、MBZ の違反を名指しする規定ではない）。
-//! AFFINITY_INFO の `lowest_affinity_level` は uint32 で値は 0〜3（§5.1.5）。PSCI 1.0 以降は 0 より上を支援しなくてよく、
-//! 互換の値を返すか INVALID_PARAMETERS を返すかのどちらか（§5.7.1）なので、0 以外は INVALID_PARAMETERS とする。
-//! AFFINITY_INFO の戻り値は ON 0・OFF 1・ON_PENDING 2・INVALID_PARAMETERS・DISABLED（§5.1.5・§5.7.1。DISABLED は返さない）。
-//! CPU_ON の戻り値は SUCCESS・INVALID_PARAMETERS・INVALID_ADDRESS・ALREADY_ON・ON_PENDING・INTERNAL_FAILURE・DENIED（§5.1.4・§5.6.2）。
-//! entry の妥当性（ゲスト RAM 内か）は純粋層が知らないため [`CpuPowerControl`] 側が [`PowerControlError::InvalidAddress`] で返す。
-//!
-//! # 一次情報の確認状況（REPAIR-3・#3920）
-//! 2026-11-04 に Arm の文書サービス（documentation-service.arm.com）の PDF で確認した。
-//! - DEN0022 F.b（PSCI 1.3・REL。文書名 `DEN0022F.b_Power_State_Coordination_Interface.pdf`）
-//! - DEN0028 H（SMCCC v1.7・品質 EAC。文書名 `DEN0028_SMCCC_1_7_H.pdf`。確認した版 H・G・F・E はいずれも EAC 品質）
-//!
-//! 上記の節・表の番号はこの版のもの。戻り値の数値・target_cpu の MBZ・`lowest_affinity_level` の扱いに実装との食い違いは無かった。
-//! Linux の `include/uapi/linux/psci.h` との突き合わせは補助にとどめる。
+//! # 電源状態機械
+//! - 初期状態: vCPU 0 は ON、他は OFF。CPU_ON は compare_exchange で OFF→ON_PENDING に進めた呼び出しだけが [`CpuPowerControl::power_on`] を呼ぶ
+//!   （同じ対象への二重起動を防ぐ）。起動が失敗したら OFF へ戻す。DEN0022 §6.6 Figure 9 に合わせ、ON の対象への CPU_ON は ALREADY_ON、
+//!   ON_PENDING の対象への CPU_ON は ON_PENDING（§5.1.4・§5.6.2）。ON_PENDING→ON は対象 vCPU が実行に入る直前に `hvf_smp::run_parked_ap` が [`PsciCpus::confirm_on`] で刻む。
+//! - CPU_OFF は呼び出し元自身にしか効かず、成功したら OFF にして [`PsciAction::CpuOff`] を返す。OFF にしてから実際に parked になるまでの窓
+//!   （§6.6 の「処理済みで OFF」との差）では、その vCPU はゲストの命令をもう実行せず、この間の CPU_ON は AP のメールボックスに残って
+//!   park に戻った時点で処理される（`hvf_smp` の「CPU_OFF の窓」）。
+//! - target_cpu は MPIDR の affinity 形式（DEN0022 §5.1.4・§5.1.5。Aff3 は bit 39:32、Aff2 は bit 23:16、Aff1 は bit 15:8、Aff0 は bit 7:0。
+//!   bit 63:40 と bit 31:24 は MBZ）。MBZ ビットが立つ値と存在しない vCPU は INVALID_PARAMETERS（§5.6.2・§5.7.2 の読み）。
+//! - AFFINITY_INFO の `lowest_affinity_level` は uint32 で値は 0〜3（§5.1.5）。PSCI 1.0 以降は 0 より上を支援しなくてよく（§5.7.1）、0 以外は INVALID_PARAMETERS とする。
+//!   戻り値は ON 0・OFF 1・ON_PENDING 2・INVALID_PARAMETERS・DISABLED（返さない。§5.1.5・§5.7.1）。
+//! - CPU_ON の戻り値は SUCCESS・INVALID_PARAMETERS・INVALID_ADDRESS・ALREADY_ON・ON_PENDING・INTERNAL_FAILURE・DENIED（§5.1.4・§5.6.2）。
+//!   entry の妥当性（ゲスト RAM 内か）は純粋層が知らないため [`CpuPowerControl`] 側が [`PowerControlError::InvalidAddress`] で返す。
 //!
 //! # 未実装・逸脱（REPAIR-3）
-//! CPU_SUSPEND・SYSTEM_SUSPEND・SYSTEM_RESET2・SMCCC_VERSION（FDT に `arm,smccc` を出さない）・再起動。
-//! PSCI 1.0 の mandatory 関数（DEN0022 §6.9 Table 17 の PSCI 1.0 列: PSCI_VERSION・CPU_SUSPEND・CPU_OFF・CPU_ON・AFFINITY_INFO・
-//! SYSTEM_OFF・SYSTEM_RESET・PSCI_FEATURES）のうち CPU_SUSPEND を返さない（NOT_SUPPORTED）のは DEN0022 からの逸脱で、
-//! 電源管理を入れるときに見直す。MIGRATE は NOT_SUPPORTED（MIGRATE_INFO_TYPE が 2 のとき DEN0022 §5.1.7 に合う）。
-//! SMCCC_VERSION に応答しない（NOT_SUPPORTED）のは、PSCI 1.0 以降で報告すべき（should。DEN0022 §5.16.2）との差で、
-//! 呼び出し元は SMCCC v1.0 の実装と解釈する（DEN0028 §7.2・§7.2.3）。NOT_PRESENT・DISABLED も返さない。
-//! HVF での AP の実起動と CPU_OFF 後の parked への戻しは `hvf_smp`（#3891）で結んだ。BSP の CPU_OFF は DENIED のまま。
+//! - 未実装: CPU_SUSPEND・SYSTEM_SUSPEND・SYSTEM_RESET2・SMCCC_VERSION（FDT に `arm,smccc` を出さない）・再起動。NOT_PRESENT・DISABLED も返さない。
+//! - PSCI 1.0 の mandatory 関数（DEN0022 §6.9 Table 17 の PSCI 1.0 列: PSCI_VERSION・CPU_SUSPEND・CPU_OFF・CPU_ON・AFFINITY_INFO・
+//!   SYSTEM_OFF・SYSTEM_RESET・PSCI_FEATURES）のうち CPU_SUSPEND を返さない（NOT_SUPPORTED）のは DEN0022 からの逸脱で、電源管理を入れるときに見直す。
+//! - MIGRATE は NOT_SUPPORTED（MIGRATE_INFO_TYPE が 2 のとき DEN0022 §5.1.7 に合う）。SMCCC_VERSION に応答しない（NOT_SUPPORTED）のは、
+//!   PSCI 1.0 以降で報告すべき（should。DEN0022 §5.16.2）との差で、呼び出し元は SMCCC v1.0 の実装と解釈する（DEN0028 §7.2・§7.2.3）。
+//! - BSP の CPU_OFF は DENIED のまま。HVF での AP の実起動と CPU_OFF 後の parked への戻しは `hvf_smp`。
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -220,7 +206,7 @@ pub enum PsciAction {
     SystemOff,
     /// SYSTEM_RESET。再起動は対象外のため呼び出し側が停止に写す。
     SystemReset,
-    /// CPU_OFF が成功した。呼び出し元には戻らないので、呼び出し側は vCPU `index` を parked へ戻す（HVF は `ExitAction::Park`。#3891）。
+    /// CPU_OFF が成功した。呼び出し元には戻らないので、呼び出し側は vCPU `index` を parked へ戻す（HVF は `ExitAction::Park`）。
     CpuOff {
         /// 停止する vCPU の index。
         index: u32,
@@ -291,7 +277,7 @@ pub enum PowerControlError {
 /// vCPU の実際の起動・停止の境界。純粋層はゲストのアドレスを知らないため、entry の妥当性もここで判断する。
 ///
 /// 契約: 呼び出し元 vCPU のスレッドから呼ばれる。実装は他の vCPU への通知だけを行い、長く待たない。
-/// 呼び出し側（[`handle_call`]）はロックを握らずに呼ぶ。HVF の実装は [`crate::hvf_smp::HvfPowerControl`]（#3891）。
+/// 呼び出し側（[`handle_call`]）はロックを握らずに呼ぶ。HVF の実装は [`crate::hvf_smp::HvfPowerControl`]。
 pub trait CpuPowerControl: Send + Sync {
     /// vCPU `index` を `entry` から `context_id` を X0 に入れて起動する。
     fn power_on(&self, index: u32, entry: u64, context_id: u64) -> Result<(), PowerControlError>;
@@ -378,7 +364,7 @@ impl PsciCpus {
         CpuPowerState::from_raw(s.load(Ordering::SeqCst))
     }
 
-    /// ON_PENDING→ON を刻む。対象 vCPU が実行に入る直前に `hvf_smp::run_parked_ap`（#3891）が呼ぶ。他の状態は `FailedPrecondition`。
+    /// ON_PENDING→ON を刻む。対象 vCPU が実行に入る直前に `hvf_smp::run_parked_ap` が呼ぶ。他の状態は `FailedPrecondition`。
     pub fn confirm_on(&self, index: u32) -> Result<(), MicrovmError> {
         let s = self.slot(index)?;
         s.compare_exchange(

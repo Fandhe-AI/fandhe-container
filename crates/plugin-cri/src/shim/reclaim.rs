@@ -1,9 +1,10 @@
-//! delete action の停止・回収（CRI-5・CRI-7・PLUG-1・TASK-62.6・REPAIR-3・REPAIR-5・#4152）。
+//! delete action の停止・回収（CRI-5・CRI-7・PLUG-1・TASK-62.6・REPAIR-3・REPAIR-5）。
 //!
-//! 呼び出し元: `shim::delete_in`（記録の照合が `Recorded` のとき [`reclaim_recorded`]、`AlreadyReclaimed` のとき [`reclaim_leftovers`]）。呼び出し先: 実行層（本番は
-//! [`crate::adapter::CoreLifecycleRuntime`] の `stop`・`delete`。手順は複製しない）。
+//! 呼び出し元: `shim::delete_in`（記録の照合が `Recorded` のとき [`reclaim_recorded`]、`AlreadyReclaimed` のとき [`reclaim_leftovers`]）。
+//! 呼び出し先: 実行層（本番は [`crate::adapter::CoreLifecycleRuntime`] の `stop`・`delete`。手順は複製しない）。
 //!
-//! 段の分解（`delete(force=true)` には寄せない。force は内部で停止しても終了状態を捨てるため、containerd へ返す終了コードが取れない）:
+//! 段の分解（`delete(force=true)` には寄せない。force は内部で停止しても終了状態を捨てるため、containerd
+//! へ返す終了コードが取れない）:
 //!
 //! | 記録の状態 | 呼び出し | 応答 |
 //! | --- | --- | --- |
@@ -12,15 +13,15 @@
 //! | Running・pid つき Created | stop（猶予 0・SIGKILL）→ delete | 停止で得た Stopped の終了コード |
 //! | Creating・未知の状態 | 呼ばない | `FAILED_PRECONDITION`（fail-closed。core の delete も拒否する） |
 //! | 記録なし（`NotRecorded`） | 呼ばない（状態ルートも作らない） | 固定の応答（`None`） |
-//! | 回収済み（`AlreadyReclaimed`） | 残骸 3 種の guard つき削除を 1 回ずつ（[`reclaim_leftovers`]。#4279・D7） | 固定の応答（`None`） |
+//! | 回収済み（`AlreadyReclaimed`） | 残骸 3 種の guard つき削除を 1 回ずつ（[`reclaim_leftovers`]。D7） | 固定の応答（`None`） |
 //!
-//! 期限（REPAIR-5）: containerd は shim の delete を 5 秒（`io.containerd.timeout.shim.cleanup`）で kill するため、全体は
-//! bootstrap の絶対期限（`SHIM_DELETE_DEADLINE`。`delete_recorded` が開始時刻から数え、照合・回収・socket 掃除・計測が共有する）に
-//! 収める。各段の待ちは段の予算と残り時間の短い方で、照合の読み取り（状態ロックの待ち）も同じ期限で打ち切る。各段を作業スレッドで走らせて `recv_timeout` で待ち、切れたら `DEADLINE_EXCEEDED` を返す
-//! （内側の `stop_within` の予算は段の最悪値で admit するため短い予算を一律に拒む。外側の待ちで有界にする）。毎回、照合からやり直すので、
-//! 途中で期限切れ・kill されても記録の状態で続きの段から回収できる。回収は照合した記録の世代（bundle・revision）を stop・delete の直前に読み直して確かめ、再作成された別のコンテナに触れない
-//! （SEC-1・CORE-1）。回収が触れるのは照合済みの id の記録だけで、`-bundle` は
-//! 照合にだけ使い削除の対象にしない。状態記録の pid へ生のシグナルは送らない（PID 再利用対策。SEC-1・CORE-1）。
+//! 期限（REPAIR-5）: containerd は shim の delete を 5 秒（`io.containerd.timeout.shim.cleanup`）で kill するため、全体は bootstrap
+//! の絶対期限（`SHIM_DELETE_DEADLINE`。`delete_recorded` が開始時刻から数え、照合・回収・socket 掃除・計測が共有する）に収める。
+//! 各段は作業スレッドで走らせ、段の予算と残り時間の短い方まで `recv_timeout` で待ち（照合の読み取り〔状態ロックの待ち〕も同じ期限で打ち切る）、切れたら `DEADLINE_EXCEEDED`
+//! を返す（内側の `stop_within` は短い予算を一律に拒むため外側で有界にする）。毎回、照合からやり直すので、
+//! 途中で期限切れ・kill されても記録の状態で続きの段から回収できる。回収は照合した記録の世代（bundle・revision）
+//! を stop・delete の直前に読み直して再作成された別のコンテナに触れず、触れるのは照合済みの id の記録だけ（`-bundle`
+//! は照合にだけ使う）。状態記録の pid へ生のシグナルは送らない（PID 再利用対策。SEC-1・CORE-1）。
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -42,7 +43,7 @@ use super::DeleteTarget;
 #[cfg(test)]
 pub(crate) use fandhe_container_cri::shim_v2::bootstrap::SHIM_DELETE_DEADLINE;
 
-/// 照合した記録の世代（bundle・revision・cgroup の instance。SEC-1・CORE-1・#4152）。
+/// 照合した記録の世代（bundle・revision・cgroup の instance。SEC-1・CORE-1）。
 ///
 /// 照合後に並行する回収が旧記録を消し、同じ id が別の bundle で再作成されたとき、id だけを渡した stop・delete が新しいコンテナに
 /// 触れないよう、副作用の直前に記録を読み直して一致を確かめる（不一致は `FAILED_PRECONDITION`。次の delete が照合からやり直す）。
@@ -79,7 +80,7 @@ impl Generation {
 
     /// `rec` が固定した世代の記録として受け入れられるか（`same_container` に加え、revision の下限と、instance 未記録の世代の
     /// 再作成の拒否）。instance が無い世代は、照合時が Created（PID なし）・Stopped なら revision の完全一致、稼働中なら
-    /// 状態の後退（再作成後の Created）と PID の変化（再作成後の別プロセス）を拒む（SEC-1・CORE-1・#4152）。
+    /// 状態の後退（再作成後の Created）と PID の変化（再作成後の別プロセス）を拒む（SEC-1・CORE-1）。
     pub(crate) fn accepts(&self, rec: &StateRecord) -> bool {
         if !self.same_container(rec) || rec.revision() < self.revision {
             return false;
@@ -109,18 +110,18 @@ impl Generation {
 /// core の delete を始めてよい内側期限の下限。これ未満なら delete を始めず `DEADLINE_EXCEEDED` にする（record は残る）。
 pub(crate) const MIN_CLEANUP: Duration = Duration::from_millis(1);
 
-/// `AlreadyReclaimed` の残骸の回収が、全体の期限の末尾に残す余裕（#4279・REPAIR-5）。
+/// `AlreadyReclaimed` の残骸の回収が、全体の期限の末尾に残す余裕（REPAIR-5）。
 ///
 /// 回収の後に走る `flush_delete_warnings`（fallback の書き込みの分として最大 200ms を残す）と、bootstrap の socket 掃除
 /// （`acquire_lock_until` が同じ絶対期限を見る）が、期限切れで失敗しないようにする。`ReclaimBudget`（Recorded の経路）とは独立。
 pub(crate) const LEFTOVER_RESERVE: Duration = Duration::from_millis(500);
 
-/// 残骸の回収の 1 段を試してよい予算の下限（#4279）。これ未満の段は試さず、`existence: unverified` の警告行を出す。
+/// 残骸の回収の 1 段を試してよい予算の下限。これ未満の段は試さず、`existence: unverified` の警告行を出す。
 /// 試行は予算の 1/2 以下に抑えられるため、これ未満では 1 回の試行も意味のある時間にならない。
 pub(crate) const LEFTOVER_MIN_ATTEMPT: Duration = Duration::from_millis(50);
 
 /// 段の残り `left` に収まる後始末の期限（`default` を上限に残りの 2/3）。`remove` 段の開始時と、実行層が世代確認（状態ロックの待ちを含む）の
-/// 後に残りから決め直すときの両方が使う（REPAIR-5・#4152）。
+/// 後に残りから決め直すときの両方が使う（REPAIR-5）。
 pub(crate) fn cleanup_within_left(default: Duration, left: Duration) -> Duration {
     default.min(left.saturating_mul(2) / 3)
 }
@@ -182,7 +183,7 @@ pub(crate) trait ReclaimRuntime: Send + Sync + 'static {
         generation: &Generation,
         stage_end: Instant,
     ) -> Result<DeleteResponse, TraitError>;
-    /// 記録の無い（`AlreadyReclaimed`）ID の残骸 3 種を、`deadline` までに 1 回ずつ回収する（#4279・D7）。
+    /// 記録の無い（`AlreadyReclaimed`）ID の残骸 3 種を、`deadline` までに 1 回ずつ回収する（D7）。
     ///
     /// 状態記録・cgroup・プロセスに触れない。世代は無く、各段の guard（状態記録が無いこと）をロック保持中に評価する。
     fn reclaim_leftovers(
@@ -196,7 +197,7 @@ pub(crate) trait ReclaimRuntime: Send + Sync + 'static {
 ///
 /// core が自身の読み取りで得る記録を、照合した bundle と、固定の revision 以上のものに限る（読み取りの結果を検証するので、検証と読み出しの間の窓が無い）。
 /// core の stop・delete は読んだ記録の revision を基準に更新・削除するため、再作成された別 bundle のコンテナには届かない
-/// （revision は再利用されない。SEC-1・CORE-1・#4152）。revision の変化（supervisor の `Stopped` 記録など同一コンテナの更新）は許す。
+/// （revision は再利用されない。SEC-1・CORE-1）。revision の変化（supervisor の `Stopped` 記録など同一コンテナの更新）は許す。
 pub(crate) struct GuardedCore {
     build: Box<
         dyn Fn(Arc<dyn StateStore>, Duration) -> crate::adapter::CoreLifecycleRuntime + Send + Sync,
@@ -240,7 +241,7 @@ impl GuardedCore {
     fn current(&self, id: &ContainerId, expected: &Generation) -> Result<StateRecord, TraitError> {
         let rec = self.store.get(&GetStateRequest::new(id.clone()))?;
         // bundle だけでなく revision も厳密に照合する。revision は再利用されず（同じ id・同じ bundle で再作成されても
-        // 値が変わる）、旧世代の stop・delete が再作成後の記録を受け入れない（SEC-1・CORE-1・#4152）。
+        // 値が変わる）、旧世代の stop・delete が再作成後の記録を受け入れない（SEC-1・CORE-1）。
         if !expected.same_container(&rec) || rec.revision() != expected.revision {
             return Err(changed());
         }
@@ -291,7 +292,7 @@ impl StateStore for PinnedStore {
     }
 
     /// 期限を落とさず中の store へ渡す（既定の実装は `delete` へ委譲して期限を捨てる。ロック待ちと、ロックを取った後・記録を消す前の
-    /// 確認は core の `FileStateStore` が行う。REPAIR-5・#4239）。
+    /// 確認は core の `FileStateStore` が行う。REPAIR-5）。
     fn delete_until(
         &self,
         req: &DeleteStateRequest,
@@ -334,7 +335,7 @@ impl ReclaimRuntime for GuardedCore {
         stage_end: Instant,
     ) -> Result<DeleteResponse, TraitError> {
         // 世代確認は状態ロックを待ちうるので、後始末の予算は確認の後の残りから決め直す（開始前に計算した値を使うと、待った分だけ
-        // 段の期限を超える。REPAIR-5・#4152）。足りなければ記録に触れずに失敗にする。
+        // 段の期限を超える。REPAIR-5）。足りなければ記録に触れずに失敗にする。
         self.current(req.id(), generation)?;
         let left = stage_end.saturating_duration_since(Instant::now());
         let cleanup = cleanup_within_left(self.default_cleanup, left);
@@ -347,7 +348,7 @@ impl ReclaimRuntime for GuardedCore {
         self.set_pin(generation);
         // 後始末の期限（残りの 2/3 以下）を絶対期限として core へ渡す。状態ロックの待ち・記録を消す直前・rootfs の木の削除が
         // この期限を見て、足りなければ記録を残して `Timeout`、木の削除が止まれば `Kept { Timeout }` を返す。外側の段の期限までに
-        // 応答と警告を組み立てる余裕（残りの 1/3）を残す（REPAIR-5・REPAIR-4・#4152・#4239）。
+        // 応答と警告を組み立てる余裕（残りの 1/3）を残す（REPAIR-5・REPAIR-4）。
         let core = (self.build)(Arc::clone(&self.pinned), cleanup)
             .with_core_delete_deadline(Instant::now() + cleanup);
         fandhe_container_core::traits::ContainerRuntime::delete(&core, req)
@@ -481,7 +482,7 @@ pub(crate) fn reclaim_recorded(
 }
 
 /// `AlreadyReclaimed` の ID の残骸 3 種（supervisor ログ・コンテナログ・起動オプション文書）を回収する（CRI-5・REPAIR-4・REPAIR-5・
-/// OCI-7・SEC-1・#4279。`docs/design/shim-v2-production-binary.md` D7）。
+/// OCI-7・SEC-1。`docs/design/shim-v2-production-binary.md` D7）。
 ///
 /// 呼び出し元は `shim::delete_in`。回収は best effort で、失敗・期限切れでも delete を失敗にせず固定の応答（`Ok(None)`）を返す
 /// （containerd に TaskExit 255 や再試行を誘発しない）。結果は実行層が警告行（stderr）と記録器の操作名で残す。各段は flock を待たず

@@ -1,37 +1,21 @@
-//! shim v2 バイナリ（`containerd-shim-fandhe-container-v2`）が登録するサービスの組み立て（CRI-5・CRI-7・PLUG-1・TASK-62.6・#3684）。
+//! shim v2 バイナリ（`containerd-shim-fandhe-container-v2`）が登録するサービスの組み立て（CRI-5・CRI-7・PLUG-1・TASK-62.6）。
 //!
-//! 呼び出し元: `src/bin/containerd_shim_v2.rs` の main が [`production_registry`]（serve 用）と [`production_delete`]（delete の前段）を
-//! `fandhe_container_cri::shim_v2::bootstrap::run_cli_with_hooks` の注入口として渡す。`production_registry` は serve（常駐デーモン）のときだけ呼ばれる。
-//! 本番の `ContainerRuntime`（[`crate::adapter::CoreLifecycleRuntime`]）は plugin-cri にしか無く、cri から plugin-cri への依存は
-//! `crates/cri/tests/dependency_direction.rs` が禁じているため、bin の置き場所をここにした
-//! （判断は `docs/design/shim-v2-production-binary.md`）。辺の向きは plugin-cri → cri・core の一方向のままで、core は変わらない（PLUG-4）。
+//! 呼び出し元: `src/bin/containerd_shim_v2.rs` の main が [`production_registry`]（serve 用。常駐デーモンのときだけ）
+//! と [`production_delete`]（delete の前段）を `fandhe_container_cri::shim_v2::bootstrap::run_cli_with_hooks` の注入口として渡す。
+//! 本番の `ContainerRuntime`（[`crate::adapter::CoreLifecycleRuntime`]）は plugin-cri にしか無く、cri から plugin-cri
+//! への依存は `crates/cri/tests/dependency_direction.rs` が禁じているため、bin
+//! の置き場所をここにした（`docs/design/shim-v2-production-binary.md`）。辺の向きは plugin-cri → cri・core の一方向のままで、core
+//! は変わらない（PLUG-4）。
 //!
-//! 組み立て（Linux）: 既定の状態ルート（`StateRoot::resolve(None)`。外部入力から受けない）の下を containerd の address・namespace ごとに分けた（`scoped_root`。状態ルートの兄弟に置く） `FileStateStore` の上に
-//! `CoreLifecycleRuntime` を作り、`RuntimeAdapter` で包んで `TaskService`（v2・v3。`with_shared_created` で共有）を登録する。
-//! exec（#4149）: `ShimExecLauncher`（#4148）を同じ状態ストアから作って v2・v3 へ `with_exec_launcher` で差す。停止時は登録簿の drop で
-//! 追跡中の helper を kill したのち、共有記録器の操作統計を stderr へ 1 回書き出す（`serve_end::ServeEndLauncher`。#4408）。
-//! デーモンの監査の記録先（`ServeContext::audit_sink`）を `with_create_audit_sink` に渡し、create の `mounts[].destination` の拒否を
-//! peer UID の拒否と同じ `@audit.log` へ残す（SEC-4）。
-//!
-//! インスタンスロック（`.cri/@instance.lock`）は取らない。shim は pod（コンテナ）ごとに 1 プロセスあり、plugin-cri とも状態ルートを
-//! 共有するため、取ると 2 つ目の shim と plugin-cri を締め出す。shim は回収記録・CRI 記録・在庫を持たないのでロックが守る対象も無い。
-//! 並行の制御は core の `StateStore` の `@lock` に任せる（CLI と同じ前提）。
+//! 組み立ての詳細と、インスタンスロックを取らない理由（2 つ目の shim と plugin-cri を締め出さないため）は
+//! `registry_parts_with_sink` の doc、delete action（CRI-5・SEC-1・REPAIR-3・REPAIR-4・REPAIR-5）の検証・照合・回収の手順は [`production_delete`]
+//! の doc。
 //!
 //! 前提: rootless のみ。uid 0（rootful の containerd と、rootlesskit 配下で euid が 0 になる shim）の `start` は plugin-cri の
-//! `supervised` と同じく `UNIMPLEMENTED`（#2442・#2241）。supervisor は shim の実体と同じディレクトリの固定名から解決する。
-//!
-//! delete action（#4151・#4152・CRI-5・SEC-1・REPAIR-3・REPAIR-4・REPAIR-5）: [`production_delete`] を bootstrap の注入口
-//! （`run_cli_with_hooks`）へ渡す。`-id`・`-bundle` の検証（[`validate_delete_invocation`]）と、serve が使う状態ルートの記録との照合
-//! （`delete_preflight_in`・[`match_delete_record`]。読み取りだけで、状態ルートの作成・書き込み・シグナル・プロセス起動をしない）の結果
-//! [`DeleteRecordMatch`] が `Recorded` のときだけ、`reclaim` が残ったコンテナを止めて回収し（停止・削除。既存の
-//! `CoreLifecycleRuntime` を使う）終了状態を返す。記録なし・回収済みは何もせず成功する（冪等）。判断は
-//! `docs/design/shim-v2-production-binary.md` D5・D6。bin 経由の試験は `tests/shim_bin_delete_reclaim.rs`（#4153。本物の
-//! start → Create → デーモンの SIGKILL → delete の回収と冪等）と `tests/shim_bin_bootstrap.rs` の `cri5_4151_*`（不正な引数）。
+//! `supervised` と同じく `UNIMPLEMENTED`（#2241）。supervisor は shim の実体と同じディレクトリの固定名から解決する。
 //!
 //! 未実装（REPAIR-3）: 非 Linux（macOS は既定の状態ルートが未決定で #2431、`start`・`kill`・`stop` も `Unimplemented`）は Shutdown だけの
-//! `EmptyTaskService` を登録する（exec も `UNIMPLEMENTED`）。
-//! `-publish-binary` による TaskCreate・TaskStart・TaskDelete・TaskExit の publish は実装済み（#4155・#4156）。非 Linux の delete は
-//! 引数の検証だけで、記録の照合はしない（既定の状態ルートが未決定で #2431）。
+//! `EmptyTaskService` を登録する（exec も `UNIMPLEMENTED`）。非 Linux の delete は引数の検証だけで、記録の照合はしない。
 
 use std::path::{Path, PathBuf};
 
@@ -57,15 +41,15 @@ pub fn production_registry(ctx: ServeContext) -> Result<ServiceRegistry, CriErro
     }
 }
 
-/// containerd の address と namespace ごとに分けた状態ルートを返す（CRI-5・#3684）。
+/// containerd の address と namespace ごとに分けた状態ルートを返す（CRI-5）。
 ///
-/// bootstrap の socket は address・namespace・ID ごとに分かれるため、状態も同じ粒度で分ける。分けないと、同一ユーザーが
-/// 別 namespace で同じ ID を作ったときに状態が衝突し、別 shim の State・Kill・Delete が同じ記録を参照できてしまう。
-/// 置き場所は既定の状態ルート `base` の中ではなく兄弟（`<base>-shim-state/<address のハッシュ>/<namespace>`）にする。bootstrap の socket ディレクトリ（`<base>-shim`。`SOCKET_DIR_NAME`）とは別名にし、状態が ttrpc socket・`.lock`・ログと同居しないようにする。`base` 直下に
-/// 置くと途中の要素が有効な `ContainerId` と衝突し、`FileStateStore::list` が fail-closed で失敗して CLI・plugin-cri が
-/// `base` を開けなくなるため。途中の各階層は 1 つずつ 0700 で作り、既存の階層も symlink でなく他者が触れない権限であることを確かめる。
-/// namespace は検証済みの identifier（英数字と `._-`）なのでパス要素として安全で、address は FNV-1a の 16 桁 16 進に潰す。
-/// namespace が無い（containerd 以外の起動）ときは分けない。
+/// bootstrap の socket は address・namespace・ID ごとに分かれるため、状態も同じ粒度で分ける（分けないと、別 namespace の同じ ID
+/// で状態が衝突し、別 shim の State・Kill・Delete が同じ記録を参照できてしまう）。置き場所は `base`
+/// の中ではなく兄弟（`<base>-shim-state/<address のハッシュ>/<namespace>`）で、bootstrap の socket ディレクトリ（`<base>-shim`。
+/// `SOCKET_DIR_NAME`）とは別名にする。`base` 直下に置くと途中の要素が有効な `ContainerId` と衝突し、`FileStateStore::list` が fail-closed
+/// で失敗して CLI・plugin-cri が `base` を開けなくなるため。途中の各階層は 1 つずつ 0700 で作り、既存の階層も symlink
+/// でなく他者が触れない権限であることを確かめる。namespace は検証済みの identifier（英数字と `._-`）、address は FNV-1a の 16 桁
+/// 16 進に潰す。namespace が無い（containerd 以外の起動）ときは分けない。
 #[cfg(target_os = "linux")]
 pub(crate) fn scoped_root(
     base: &std::path::Path,
@@ -186,6 +170,18 @@ pub(crate) fn registry_parts_in(
 }
 
 /// [`registry_parts_in`] の本体。起動時の走査と終了時の操作統計（#4408）の送り先を引数で受ける（試験が行を捕まえる）。
+///
+/// 組み立て（Linux）: 既定の状態ルート（`StateRoot::resolve(None)`。外部入力から受けない）の下を containerd の
+/// address・namespace ごとに分けた（`scoped_root`。状態ルートの兄弟に置く）`FileStateStore` の上に `CoreLifecycleRuntime` を作り、
+/// `RuntimeAdapter` で包んで `TaskService`（v2・v3。`with_shared_created` で共有）を登録する。`ShimExecLauncher`
+/// を同じ状態ストアから作って `with_exec_launcher` で差し、停止時は登録簿の drop で追跡中の helper を kill したのち、
+/// 共有記録器の操作統計を stderr へ 1 回書き出す（`serve_end::ServeEndLauncher`）。デーモンの監査の記録先（`ServeContext::audit_sink`）
+/// を `with_create_audit_sink` に渡し、create の `mounts[].destination` の拒否を peer UID の拒否と同じ `@audit.log` へ残す（SEC-4）。
+///
+/// インスタンスロック（`.cri/@instance.lock`）は取らない。shim は pod（コンテナ）ごとに 1 プロセスあり、
+/// plugin-cri とも状態ルートを共有するため、取ると 2 つ目の shim と plugin-cri を締め出す。shim
+/// は回収記録・CRI 記録・在庫を持たないのでロックが守る対象も無い。並行の制御は core の `StateStore` の `@lock`
+/// に任せる（CLI と同じ前提）。
 #[cfg(target_os = "linux")]
 pub(crate) fn registry_parts_with_sink(
     root: fandhe_container_core::state_store::StateRoot,
@@ -212,14 +208,14 @@ pub(crate) fn registry_parts_with_sink(
             .map_err(|_| CriError::internal("cannot open the state store"))?,
     );
     let mut runtime = core_runtime_for(Arc::clone(&state));
-    // 起動時の走査（#4280）と exec の起動役（pid 未着・インスタンス不一致の計数。#4379）は serve の core の記録器を共有する
-    // （shim の 1 プロセスで計数を 1 つに揃える）。`with_create_audit_sink` の再代入より前に Arc を取る。
+    // 起動時の走査と exec の起動役（pid 未着・インスタンス不一致の計数）は serve の core の記録器を共有する（shim の 1
+    // プロセスで計数を 1 つに揃える）。`with_create_audit_sink` の再代入より前に Arc を取る。
     let sweep_recorder = Arc::clone(runtime.recorder());
     let launcher = Arc::new(
         crate::task_exec::ShimExecLauncher::production(state_root, Arc::clone(&state))
             .with_recorder(Arc::clone(&sweep_recorder)),
     );
-    // 終了時（登録簿の drop）に helper を止めてから共有記録器の操作統計を 1 回書き出す（#4149・#4408）。
+    // 終了時（登録簿の drop）に helper を止めてから共有記録器の操作統計を 1 回書き出す。
     let final_stats = serve_end::FinalOpStatsExport::new(
         Arc::clone(&sweep_recorder),
         sink.clone(),
@@ -233,7 +229,7 @@ pub(crate) fn registry_parts_with_sink(
         runtime = runtime.with_create_audit_sink(sink);
     }
     let adapter = RuntimeAdapter::new(Arc::new(runtime));
-    // イベント 6 種の送り先（`-publish-binary` が無ければ `None`。cri 側が `disabled` を記録する。CRI-5・#4155・#4156）。
+    // イベント 6 種の送り先（`-publish-binary` が無ければ `None`。cri 側が `disabled` を記録する。CRI-5）。
     let publisher = fandhe_container_cri::shim_v2::publish::exec_publisher_for(&ctx);
     let mut v2 = TaskService::new(TaskApiVersion::V2, adapter.clone())
         .with_shutdown(ctx.shutdown().clone())
@@ -251,7 +247,8 @@ pub(crate) fn registry_parts_with_sink(
         reg.register(svc)
             .map_err(|_| CriError::internal("cannot register task service"))?;
     }
-    // 登録簿の組み立てに成功した後で、残りのコンテナログ → supervisor ログの順に裏の thread で 1 回だけ走査する（D7・#4280・#4343。待たない）。
+    // 登録簿の組み立てに成功した後で、残りのコンテナログ → supervisor ログの順に裏の thread で 1 回だけ走査する（D7。
+    // 待たない）。
     let _ = startup_sweep::spawn_startup_log_sweep(
         state,
         sweep_recorder,
@@ -285,10 +282,11 @@ impl DeleteTarget {
     }
 }
 
-/// delete の対象と状態ルートの記録との照合結果（副作用なしで得る。REPAIR-4・#4151）。
+/// delete の対象と状態ルートの記録との照合結果（副作用なしで得る。REPAIR-4）。
 ///
-/// 停止・回収（#4152）がこの値を受け取り、`Recorded` のときだけ状態記録・cgroup・プロセスに触れる。`NotRecorded` は副作用 0 回、
-/// `AlreadyReclaimed` は ID 単位の残骸 3 種の guard つき削除だけを行う（#4279・D7）。どちらも固定の応答（pid 0・終了状態 137）で成功する。
+/// 停止・回収がこの値を受け取り、`Recorded` のときだけ状態記録・cgroup・プロセスに触れる。`NotRecorded` は副作用 0 回、
+/// `AlreadyReclaimed` は ID 単位の残骸 3 種の guard つき削除だけを行う（D7）。どちらも固定の応答（pid 0・終了状態 137）
+/// で成功する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DeleteRecordMatch {
@@ -317,7 +315,7 @@ fn has_dot_segment(p: &Path) -> bool {
         .any(|seg| seg == b"." || seg == b"..")
 }
 
-/// delete の `-id`・`-bundle` を検証する（副作用は `lstat` だけ。全 OS 共通。CRI-5・SEC-1・#4151）。
+/// delete の `-id`・`-bundle` を検証する（副作用は `lstat` だけ。全 OS 共通。CRI-5・SEC-1）。
 ///
 /// 呼び出し元は [`production_delete`]（delete action の前段）。`-id` は core の `ContainerId` に通す（`parse_args` の identifier 規則より緩い
 /// ので多層防御）。`-bundle` は containerd v2.1.4 の `core/runtime/v2/bundle.go` が `<state>/<namespace>/<id>` で組むため、
@@ -449,9 +447,9 @@ pub(crate) fn delete_preflight_in(
     delete_preflight_store_in(inv, base).map(|(_, _, m)| m)
 }
 
-/// [`delete_preflight_in`] に、検証済みの対象と、照合に使った開き済みのストアを添えて返す版（回収が同じストアを使うため。#4152）。
+/// [`delete_preflight_in`] に、検証済みの対象と、照合に使った開き済みのストアを添えて返す版（回収が同じストアを使うため）。
 ///
-/// ストアは記録がありうるとき（`NotRecorded` 以外）だけ `Some`。`NotRecorded` では状態ルートを作らない（#4151 の挙動を維持する）。
+/// ストアは記録がありうるとき（`NotRecorded` 以外）だけ `Some`。`NotRecorded` では状態ルートを作らない。
 #[cfg(target_os = "linux")]
 pub(crate) fn delete_preflight_store_in(
     inv: &ShimInvocation,
@@ -479,11 +477,11 @@ pub(crate) fn delete_preflight_store_in(
     }
 }
 
-/// delete action の本体（検証 → 照合 → 回収）を、状態ルートの基底と実行層の組み立てを引数で受けて行う（試験が差し込む。#4152）。
+/// delete action の本体（検証 → 照合 → 回収）を、状態ルートの基底と実行層の組み立てを引数で受けて行う（試験が差し込む）。
 ///
 /// `Recorded` のとき `make_runtime` を呼んで [`reclaim::reclaim_recorded`] へ進む。`AlreadyReclaimed` は実行層を作り、
-/// 状態記録・cgroup・プロセスに触れず ID 単位の残骸 3 種だけを [`reclaim::reclaim_leftovers`] で回収する（#4279・D7）。
-/// `NotRecorded` は実行層を作らず状態ルートも作らない。どちらも `Ok(None)`（冪等。呼び出し元は固定の応答を返す）。
+/// 状態記録・cgroup・プロセスに触れず ID 単位の残骸 3 種だけを [`reclaim::reclaim_leftovers`] で回収する（D7）。`NotRecorded`
+/// は実行層を作らず状態ルートも作らない。どちらも `Ok(None)`（冪等。呼び出し元は固定の応答を返す）。
 /// 毎回照合からやり直すため、期限切れや kill の後の再実行は記録の状態で続きの段から回収する（CRI-5・REPAIR-5）。
 #[cfg(target_os = "linux")]
 pub(crate) fn delete_in(
@@ -519,13 +517,20 @@ pub(crate) fn delete_in(
     }
 }
 
-/// bootstrap の delete の前段（`run_cli_with_hooks` の `before_delete`）として渡す本番の実装（CRI-5・SEC-1・#4151・#4152）。
+/// bootstrap の delete の前段（`run_cli_with_hooks` の `before_delete`）として渡す本番の実装（CRI-5・SEC-1）。
 ///
 /// Linux は既定の状態ルート（`StateRoot::resolve(None)`。外部入力から受けない）で、引数の検証・記録の照合の後、記録のあるコンテナだけを
 /// 停止して回収し、終了状態を返す（`Some`）。記録なし・回収済みは `None`（固定の応答）。`deadline` は bootstrap が数える delete 全体の
 /// 絶対期限で、照合・各段（上限は `ReclaimBudget::PRODUCTION`）・socket 掃除・計測の待ちが共有する（containerd の cleanup の 5 秒より短い。
-/// `docs/design/shim-v2-production-binary.md` D6）。非 Linux は引数の検証だけで
-/// `None` を返す（既定の状態ルートが未決定で #2431。REPAIR-3）。
+/// `docs/design/shim-v2-production-binary.md` D6）。非 Linux は引数の検証だけで `None` を返す（既定の状態ルートが未決定で #2431。
+/// REPAIR-3）。
+///
+/// 検証と照合: `-id`・`-bundle` の検証（[`validate_delete_invocation`]）と、serve
+/// が使う状態ルートの記録との照合（`delete_preflight_in`・[`match_delete_record`]。読み取りだけで、
+/// 状態ルートの作成・書き込み・シグナル・プロセス起動をしない）の結果 [`DeleteRecordMatch`] が `Recorded` のときだけ、`reclaim`
+/// が残ったコンテナを止めて回収し（停止・削除。既存の `CoreLifecycleRuntime` を使う）終了状態を返す。記録なし・回収済みは何もせず成功する（冪等）。判断は
+/// `docs/design/shim-v2-production-binary.md` D5・D6。試験は `tests/shim_bin_delete_reclaim.rs`・`tests/shim_bin_bootstrap.rs`。契約:
+/// CRI-5・SEC-1・REPAIR-3・REPAIR-4・REPAIR-5。
 pub fn production_delete(
     inv: &ShimInvocation,
     deadline: std::time::Instant,
@@ -574,18 +579,18 @@ pub fn production_delete(
 
 /// delete の警告行（`CoreLifecycleRuntime` の後始末の警告）が `sink` から書き出されるのを、共有期限 `deadline` までに待つ。
 ///
-/// delete は応答の後すぐプロセスを終了し、`LineSink` の専用 thread のキューを待たないため、待たないと Kept として残した資源の警告が
-/// 失われる（REPAIR-4）。期限内に書き出せなかった・キューへ積めず捨てた行があるときは、`fallback`（本番は stderr へ直接）に固定語彙の
-/// 1 行（`shim_delete_warnings_unflushed`）を出して欠落を残す。書き出せたかを返す（#4152）。
+/// delete は応答の後すぐプロセスを終了し、`LineSink` の専用 thread のキューを待たないため、待たないと Kept
+/// として残した資源の警告が失われる（REPAIR-4）。期限内に書き出せなかった・キューへ積めず捨てた行があるときは、
+/// `fallback`（本番は stderr へ直接）に固定語彙の 1 行（`shim_delete_warnings_unflushed`）を出して欠落を残す。書き出せたかを返す。
 ///
-/// どの待ちも `deadline` を超えない（REPAIR-5）。stderr の受け手が止まると `fallback` の書き込み自体が（専用 writer の内部ロックの
-/// 待ちも含めて）戻らないため、書き込みは使い捨ての別 thread で行い、期限つきで結果を待つ（戻らなければ thread ごと捨てる。
-/// プロセスは応答の後に終了する）。この方式にしたのは、期限切れのときだけ直接書かない案では欠落の事実が残らず、応答の後へ回す案は
-/// `bootstrap`（cri crate）の応答の出力契約を変えるため。`sink` の待ちには期限の末尾の一部（`FALLBACK_RESERVE` まで）を残し、
-/// 待ちが期限いっぱいまで使われて `fallback` の分が無くなるのを避ける。
+/// どの待ちも `deadline` を超えない（REPAIR-5）。stderr の受け手が止まると `fallback` の書き込み自体が戻らないため、
+/// 書き込みは使い捨ての別 thread で行い、期限つきで結果を待つ（戻らなければ thread ごと捨てる。
+/// プロセスは応答の後に終了する）。期限切れのときだけ直接書く案では欠落の事実が残らず、応答の後へ回す案は
+/// `bootstrap`（cri crate）の応答の出力契約を変えるため、この方式にした。`sink` の待ちには期限の末尾の一部（`FALLBACK_RESERVE`
+/// まで）を残し、`fallback` の分が無くなるのを避ける。
 ///
-/// stdout の `DeleteResponse` の書き出し（`bootstrap`）は数十バイトで pipe の容量（64 KiB）に収まるため、受け手が読まなくても
-/// ブロックしない（受け手が閉じていれば `EPIPE` で即失敗）。
+/// stdout の `DeleteResponse` の書き出し（`bootstrap`）は数十バイトで pipe の容量（64 KiB）に収まるため、
+/// 受け手が読まなくてもブロックしない（受け手が閉じていれば `EPIPE` で即失敗）。
 #[cfg(target_os = "linux")]
 pub(crate) fn flush_delete_warnings(
     sink: &crate::telemetry::LineSink,

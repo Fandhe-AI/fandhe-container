@@ -1,66 +1,22 @@
-//! SIGTERM / SIGINT の受信記録（`unsafe` 事前承認の範囲。#3226・CRI-1・CORE-1・REPAIR-3・REPAIR-5。
-//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! SIGTERM / SIGINT の受信記録（`unsafe` 事前承認の範囲。CRI-1・CORE-1・REPAIR-3・REPAIR-5。coding-rust.md「unsafe・FFI・syscall」
+//! 節・オーナー決定
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! # 呼び出し文脈
-//! `main.rs` が受付の前に [`install_shutdown_signals`] を 1 回呼び、受信は [`received`] で見る
-//! （`shutdown` モジュールの待ち future と、起動段の境界での確認）。受け取ったら新しい接続と RPC を止め、
-//! 実行中の RPC を期限つきで待って終了する（停止の契約は `docs/design/cri-record-readoption.md`「停止の契約」）。
+//! `main.rs` が受付の前に [`install_shutdown_signals`] を 1 回呼び、受信は [`received`] で見る（`shutdown` モジュールの待ち future と、
+//! 起動段の境界での確認）。受け取ったら新しい接続と RPC を止め、実行中の RPC
+//! を期限つきで待って終了する（停止の契約は `docs/design/cri-record-readoption.md`）。
 //!
-//! # シグナルの受け方の判断（#3226 の A3）
-//! - 採用: 最小限の `extern "C"` 宣言を自前で持つ（`crates/plugin-macos/src/sys.rs` と同じ流儀）。`signal(3)` は
-//!   glibc・musl・macOS とも BSD セマンティクスでハンドラが解除されず、`struct sigaction` のレイアウト差も踏まない。
-//! - 不採用: tokio の `signal` feature（workspace 依存の feature 変更で承認が要る。Cargo.toml の方針で使わない）。
-//!   `signalfd` + `sigprocmask`（ブロックしたマスクが exec 後の子〔supervisor・getent 等〕へ引き継がれる）。
-//!   self-pipe + `AsyncFd`（FFI の宣言が増える。検知遅延が数百 ms 許されるので atomic のポーリングで足りる）。
-//! - 継承した `SIG_IGN` も上書きする。常駐サーバーで SIGTERM が無視されると止める手段が SIGKILL だけになるため。
-//!
-//! libc との機械照合: plugin-cri は dev-dependencies に `libc` を持たないため未導入（依存の追加は承認事項。
-//! 番号の出典は Linux `include/uapi/asm-generic/signal.h`〔SIGINT=2・SIGTERM=15。x86_64・aarch64 とも同じ〕と
-//! macOS `sys/signal.h`〔同値〕）。導入の承認は #3290 で追う。waitid・poll・`O_NONBLOCK` の値は
-//! 末尾の `abi_values`（const assert と `#[test]`。#4415）で具体値として固定する（libc との照合ではない）。
-//!
-//! # fork した子への継承（#3300）
-//! 登録したハンドラは exec しない `fork` の子へ引き継がれ、そうした子は停止シグナルでは死なない（atomic を立てるだけ）。
-//! 前提と帰結:
-//! - exec した子（`std::process::Command` 経由の supervisor・systemd-run・getent 等）は、`execve` で捕捉中のハンドラが
-//!   `SIG_DFL` に戻る（`SIG_IGN` は引き継がれる）ため問題にならない。
-//! - exec しない fork の原始は core の `fork_single_threaded*`（`sys` の `fork` 宣言）だけで、plugin-cri の依存に
-//!   `fandhe-container-cli`（もう 1 つの `fork` 宣言）は無い。可否は **fork の瞬間の `Threads: 1`** で決まる（join 済み・
-//!   終了済みのスレッドは数えない）。だから窓は「ハンドラの登録から常駐スレッド（`LineSink`・forwarder・tokio の
-//!   blocking pool）ができるまでの間に、**メインスレッドが直接**呼ぶ処理」であり、スレッドで包んだ呼び出しの最中は
-//!   メインが待っていて `Threads >= 2` になるため `MultiThreaded` で拒否される。
-//! - 起動段の調査結果（#3415。調べた時点は main の 81577bce、静的な読解による）。窓の中でメインが直接呼ぶ処理は
-//!   fork に到達しない:
-//!
-//!   | 段 | 主な呼び出し | fork の呼び出し点への到達 |
-//!   | -- | ------------ | ------------------------- |
-//!   | backends の構築 | `StateRoot::resolve`・`FileStateStore::open`・インスタンスロック（sleep の再試行のみ）・`LinuxNetsetup::with_recorder`・`ReclaimStore::open`・`NetsetupNetwork::with_reclaim_store`・`CoreLifecycleRuntime::with_recorder` | 無し（ファイル操作と構築のみ。構築時に回収・netns 操作は走らない） |
-//!   | bundle・記録ストア・image service | `production_bundle_provider`（`bundle_provider_with`）・`production_record_store`・`image_service`（`OciRegistryClient::new`） | 無し（ディレクトリの作成・検証と設定の組み立てのみ） |
-//!   | pull の回収 | `recover_stale_image_pulls` | worker スレッドで包む（メインは待ち）。fork は `MultiThreaded` で拒否 |
-//!   | 記録の再採用 | `readopt_records`（core の呼び出しは cri の `call_with_deadline`、孤児 bundle は `orphan_bundles::with_deadline`） | 呼び出しはすべてスレッドで包まれ、メインは直接 core を呼ばない |
-//!   | ランタイム・forwarder | tokio の current_thread ランタイム・`PeerAuditForwarder::spawn` | 無し（以後は常駐スレッドができる） |
-//!
-//!   fork の呼び出し点（`audit_log` の隔離の子・launch の中間プロセス・mapper・exec・seccomp listener・image rootfs の
-//!   userns の子）は、CRI の RPC 経路（常駐スレッドの後）か、上のスレッドで包んだ経路からしか呼ばれない。よって届く経路は
-//!   見つかっていない。万一届いても、子が継承するのは捕捉中のハンドラ（atomic を立てるだけ）で停止シグナルでは死なず、
-//!   親の待ちは各段の期限と SIGKILL で回収される。常駐スレッドの後に image rootfs の userns の fork が `MultiThreaded`
-//!   で拒否される点は別件（#2315）で、ここでは扱わない。
-//! - 監査 relay の helper は fork の直後に自分で SIGTERM・SIGINT を `SIG_IGN` にする
-//!   （`ControlAuditRelay::spawn_ignoring_stop_signals`）。継承に頼らない。
-//!
-//! 固定する試験: 結合試験 `shutdown_audit_helper`（登録後に exec した子の `SigCgt` にビットが無いこと、helper の
-//! `SigIgn` にビットがあること）。
-//!
-//! # 契約
+//! # 契約（シグナルの受け方・fork 継承の詳細は [`install_shutdown_signals`] の doc）
 //! - `unsafe fn` は公開しない。公開するのは安全な [`install_shutdown_signals`] と [`received`] のみ。
-//! - ハンドラは `static AtomicI32` への compare_exchange だけを行う（async-signal-safe。確保・ロック・I/O・panic なし）。
-//!   最初に届いた 1 つだけを記録し、2 回目以降のシグナルは何もしない（停止の途中で再度届いても全体の上限は変わらない）。
-//! - 登録するのは番号を確認済みの組（Linux の x86_64 / aarch64・macOS）だけ。Linux の他アーキテクチャは
-//!   登録を試みず `UNIMPLEMENTED` を返す（呼び出し側は fail-closed で起動しない）。
+//! - ハンドラは atomic への compare_exchange だけを行い（async-signal-safe）、最初に届いた 1 つだけを記録する。
+//! - 登録するのは番号を確認済みの組（Linux の x86_64 / aarch64・macOS）だけ。Linux
+//!   の他アーキテクチャは登録を試みず `UNIMPLEMENTED` を返す（呼び出し側は fail-closed で起動しない）。
 //! - 上記以外の unix は何も登録せず `Ok` を返し、[`received`] は常に `None`（実装済みを装わない。REPAIR-3。
-//!   SIGTERM は既定動作のまま届き、後始末を経ずに終了する）。SIGHUP は対象外（既定動作）。
+//!   SIGTERM は既定動作のまま届き、後始末を経ずに終了する）。SIGHUP は対象外。
+//! - 登録したハンドラは exec しない `fork` の子へ引き継がれ、その子は停止シグナルでは死なない。exec した子は `SIG_DFL`
+//!   に戻る。
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -86,6 +42,9 @@ impl ShutdownSignal {
 }
 
 /// 最初に受け取ったシグナルの符号（0 = 未受信、1 = SIGTERM、2 = SIGINT）。立てるのはハンドラだけ。
+///
+/// ハンドラは `static AtomicI32` への compare_exchange だけを行う（async-signal-safe。確保・ロック・I/O・panic なし）。最初に届いた 1
+/// つだけを記録し、2 回目以降のシグナルは何もしない（停止の途中で再度届いても全体の上限は変わらない）。
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
 const CODE_TERM: i32 = 1;
 const CODE_INT: i32 = 2;
@@ -168,6 +127,28 @@ mod imp {
 /// 登録失敗は `INTERNAL`、Linux の未確認アーキテクチャは `UNIMPLEMENTED`（どちらも固定文言）。
 /// 後始末を経ずに死ぬ状態で動かさないため、呼び出し側は fail-closed で起動しない。
 /// 上記以外の非対応 unix では登録せず `Ok` を返す（モジュール doc「契約」。REPAIR-3）。
+///
+/// 最小限の `extern "C"` 宣言を自前で持つ（`crates/plugin-macos/src/sys.rs` と同じ流儀）。`signal(3)` は glibc・musl・macOS とも
+/// BSD セマンティクスでハンドラが解除されず、`struct sigaction` のレイアウト差も踏まない。継承した `SIG_IGN`
+/// も上書きする（SIGTERM が無視されると止める手段が SIGKILL だけになるため）。tokio の `signal` feature（依存 feature
+/// の変更に承認が要る）・`signalfd` + `sigprocmask`（ブロックしたマスクが exec 後の子へ引き継がれる）・self-pipe + `AsyncFd`
+/// は採らない（検知遅延が数百 ms 許されるので atomic のポーリングで足りる）。
+///
+/// libc との機械照合は未導入（dev-dependencies に `libc` が無い。依存の追加は承認事項で #3290 で追う）。番号の出典は Linux
+/// `include/uapi/asm-generic/signal.h` と macOS `sys/signal.h`（SIGINT=2・SIGTERM=15）。waitid・poll・`O_NONBLOCK` の値は末尾の `abi_values`
+/// で具体値として固定する。
+///
+/// fork した子への継承: 登録したハンドラは exec しない `fork` の子へ引き継がれ、
+/// そうした子は停止シグナルでは死なない（atomic を立てるだけ）。
+/// - exec した子（supervisor・systemd-run・getent 等）は、`execve` で捕捉中のハンドラが `SIG_DFL` に戻る（`SIG_IGN` は引き継がれる）
+///   ため問題にならない。
+/// - exec しない fork の原始は core の `fork_single_threaded*` だけで、可否は **fork の瞬間の `Threads: 1`** で決まる。
+///   窓は「ハンドラの登録から常駐スレッド（`LineSink`・forwarder・tokio の blocking pool）ができるまでの間に、
+///   **メインスレッドが直接**呼ぶ処理」で、スレッドで包んだ呼び出しの最中は `Threads >= 2` になり `MultiThreaded`
+///   で拒否される。起動段の構築処理は窓の中で fork に到達しない（静的な読解）。万一届いても親の待ちは各段の期限と
+///   SIGKILL で回収される。image rootfs の userns の fork が常駐スレッドの後に `MultiThreaded` で拒否される点は別件（#2315）。
+/// - 監査 relay の helper は fork の直後に自分で SIGTERM・SIGINT を `SIG_IGN` にする（`ControlAuditRelay::spawn_ignoring_stop_signals`。結合試験
+///   `shutdown_audit_helper` が固定）。
 pub fn install_shutdown_signals() -> Result<(), PluginError> {
     register()
 }
@@ -208,7 +189,7 @@ fn register() -> Result<(), PluginError> {
     Ok(())
 }
 
-/// [`poll_writable`] の結果（REPAIR-5・CRI-6・#4077）。
+/// [`poll_writable`] の結果（REPAIR-5・CRI-6）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WritePoll {
     /// 1 バイト以上書ける（パイプは `PIPE_BUF` まで、pty は空きがある）。
@@ -221,13 +202,13 @@ pub enum WritePoll {
 
 /// `fd` が書き込み可能になるまで最大 `timeout_ms` ミリ秒待つ（`poll(2)`。`fd` の記述のフラグは変えない）。
 ///
-/// 呼び出し元は `supervisor_attach` の入力スレッド。blocking の `write` の前に呼び、取り消しを見ながら
-/// 有限の刻みで待つことで、コンテナが stdin を読まなくても回収できるようにする（REPAIR-5）。
-/// 失敗（`poll` の `EINTR` 以外のエラー）は `Err`。非対応の組では常に `Err(Unsupported)`
-/// （呼び出し側は書き込みを諦め、警告を一度だけ出す。REPAIR-4・#4135）。
+/// 呼び出し元は `supervisor_attach` の入力スレッド。blocking の `write` の前に呼び、
+/// 取り消しを見ながら有限の刻みで待つことで、コンテナが stdin を読まなくても回収できるようにする（REPAIR-5）。
+/// 失敗（`poll` の `EINTR` 以外のエラー）は `Err`。非対応の組では常に `Err(Unsupported)`（呼び出し側は書き込みを諦め、
+/// 警告を一度だけ出す。REPAIR-4）。
 ///
-/// `timeout_ms` は `u16`（最大 65535 ms）。`0` はすぐに返る。`poll` に負の値を渡すと無期限に待つため、負の期限は
-/// 型で表現できないようにしてある（REPAIR-5・#4135）。
+/// `timeout_ms` は `u16`（最大 65535 ms）。`0` はすぐに返る。`poll` に負の値を渡すと無期限に待つため、
+/// 負の期限は型で表現できない（REPAIR-5）。
 pub fn poll_writable(
     fd: std::os::fd::BorrowedFd<'_>,
     timeout_ms: u16,
@@ -235,12 +216,10 @@ pub fn poll_writable(
     poll_imp::poll_writable(fd, timeout_ms)
 }
 
-/// `open(2)` の `O_NONBLOCK`（CRI-6・REPAIR-5・#4287）。利用者は 2 つ: `/proc/self/fd/N` の開き直し
-/// （streaming の attach。`None` なら開き直さない）と、pod_holder の保持役 bin の open（`None` なら固定文言の
-/// `FAILED_PRECONDITION` で拒否する。MVM-4・REPAIR-1・#4441）。
-/// 値は Linux の `include/uapi/asm-generic/fcntl.h`（x86_64・aarch64 とも 0o4000）。他の組は `None`
-/// （開き直さず従来の共有記述の経路を使う）。`libc` の機械照合は plugin-cri には未導入（#3290）で、
-/// 値は `abi_values` で具体値として固定する（#4415）。
+/// `open(2)` の `O_NONBLOCK`（CRI-6・REPAIR-5）。利用者は 2 つ: `/proc/self/fd/N` の開き直し（streaming の attach。`None` なら開き直さない）
+/// と、pod_holder の保持役 bin の open（`None` なら固定文言の `FAILED_PRECONDITION` で拒否する。MVM-4・REPAIR-1）。値は Linux の
+/// `include/uapi/asm-generic/fcntl.h`（x86_64・aarch64 とも 0o4000）。他の組は `None`（開き直さず共有記述の経路を使う）。`libc`
+/// の機械照合は plugin-cri には未導入（#3290）で、値は `abi_values` で具体値として固定する。
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -343,7 +322,7 @@ mod poll_imp {
     }
 }
 
-/// `waitid` の定数と `siginfo_t` の受け皿。`child_exit_observed` が使い、`abi_values` が具体値を固定する（#4415）。
+/// `waitid` の定数と `siginfo_t` の受け皿。`child_exit_observed` が使い、`abi_values` が具体値を固定する。
 /// 値は Linux の x86_64・aarch64 で共通（`include/uapi/linux/wait.h`・`include/uapi/asm-generic/siginfo.h`）。
 #[cfg(all(
     target_os = "linux",
@@ -367,17 +346,17 @@ mod waitid_abi {
     pub(super) struct SigInfoBuf(pub(super) [u8; 128]);
 }
 
-/// 自分の子が終了済みかを、回収せずに確かめる（Linux の x86_64・aarch64 のみ。H6・#2877・CRI-2・SEC-5・REPAIR-5）。
+/// 自分の子が終了済みかを、回収せずに確かめる（Linux の x86_64・aarch64 のみ。H6・CRI-2・SEC-5・REPAIR-5）。
 ///
-/// 呼び出し元は本番の保持役 provider（`crate::pod_holder`）。sandbox の記録が残る間は子を `wait` せず、pid を zombie のまま
-/// 保って再利用を防ぐ契約のため、`waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` で終了だけを観測する。
-/// `Ok(true)` は終了済み（未回収のまま）、`Ok(false)` は未終了。自分の子でない pid・回収済みの pid などは `Err`
-/// （呼び出し側は判定不能として fail-closed に扱う）。
+/// 呼び出し元は本番の保持役 provider（`crate::pod_holder`）。sandbox の記録が残る間は子を `wait` せず、pid を zombie
+/// のまま保って再利用を防ぐ契約のため、`waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` で終了だけを観測する。`Ok(true)`
+/// は終了済み（未回収のまま）、`Ok(false)` は未終了。自分の子でない pid・回収済みの pid などは
+/// `Err`（呼び出し側は判定不能として fail-closed に扱う）。
 ///
-/// 番号とレイアウトの出典（plugin-cri は `libc` の dev-dependency を持たず機械照合は未導入。承認の判断は #3290、値は `abi_values` で具体値として固定。#4415）:
-/// `P_PID=1`・`WEXITED=4`・`WNOHANG=1`・`WNOWAIT=0x0100_0000` は Linux `include/uapi/linux/wait.h`。`siginfo_t` は 128 バイトで、
-/// `si_pid` は `include/uapi/asm-generic/siginfo.h` の 64 ビット（`__ARCH_SI_PREAMBLE_SIZE = 4 * sizeof(int)`）でオフセット 16 の
-/// `int`（x86_64・aarch64 とも同じ）。
+/// 番号とレイアウトの出典（`libc` による機械照合は未導入で #3290 で追う。値は `abi_values` で固定）:
+/// `P_PID=1`・`WEXITED=4`・`WNOHANG=1`・`WNOWAIT=0x0100_0000` は Linux `include/uapi/linux/wait.h`。`siginfo_t` は 128 バイトで、`si_pid` は
+/// `include/uapi/asm-generic/siginfo.h` の 64 ビット（`__ARCH_SI_PREAMBLE_SIZE = 4 * sizeof(int)`）でオフセット 16 の `int`（x86_64・aarch64
+/// とも同じ）。
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -428,11 +407,11 @@ pub fn child_exit_observed(_pid: std::num::NonZeroU32) -> std::io::Result<bool> 
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-/// 展開モードの blob の fd の `SCM_RIGHTS` の受け渡し（#4847。ファイルは `sys/fd_passing.rs`）。
+/// 展開モードの blob の fd の `SCM_RIGHTS` の受け渡し（ファイルは `sys/fd_passing.rs`）。
 #[cfg(target_os = "linux")]
 pub(crate) mod fd_passing;
 
-/// userns helper（`userns_helper`。#4795・SEC-5・REPAIR-5）が使う自プロセスの硬化 syscall の薄いラッパー。
+/// userns helper（`userns_helper`。SEC-5・REPAIR-5）が使う自プロセスの硬化 syscall の薄いラッパー。
 ///
 /// 呼び出し元は `userns_helper::helper` だけ。`unsafe` はこのモジュールの中に閉じ、公開するのは安全な関数のみ
 /// （coding-rust.md「事前承認の範囲」）。LP64 の x86_64・aarch64 の Linux だけ実装し、他の組は `Unsupported` を返す
@@ -572,7 +551,7 @@ mod tests {
 
     /// 静的状態を共有するため 1 件にまとめる（CRI-1・REPAIR-5）。ハンドラは直接呼ぶ（自プロセスへ raise しない）。
     /// `install_shutdown_signals()` は呼ばない: libtest のプロセスで SIGINT・SIGTERM が効かなくなり Ctrl-C で
-    /// 止まらなくなるため（#3300）。登録の成功は本番バイナリの試験（`container_grpc` の停止の段）と、別プロセスで
+    /// 止まらなくなるため。登録の成功は本番バイナリの試験（`container_grpc` の停止の段）と、別プロセスで
     /// 登録する結合試験 `shutdown_audit_helper` が担う。
     #[test]
     fn handler_records_only_the_first_signal() {
@@ -608,7 +587,7 @@ mod tests {
         (a, b)
     }
 
-    /// 期限の型は負にならず、`poll` へ渡す値は常に 0 以上（無期限の待ちにならない。REPAIR-5・CRI-6・#4135）。
+    /// 期限の型は負にならず、`poll` へ渡す値は常に 0 以上（無期限の待ちにならない。REPAIR-5・CRI-6）。
     #[test]
     fn cri6_repair5_4135_timeout_converts_without_going_negative() {
         use std::os::fd::AsFd as _;
@@ -639,7 +618,7 @@ mod tests {
     }
 
     /// 子の終了の観測は回収しない（終了後も `/proc/<pid>` が残る）。生きている子は `false`、回収後は `Err`。
-    /// （H6・#2877・CRI-2・REPAIR-5）
+    /// （H6・CRI-2・REPAIR-5）
     #[cfg(target_os = "linux")]
     #[test]
     fn cri2_child_exit_observed_does_not_reap() {
@@ -684,7 +663,7 @@ mod tests {
     }
 }
 
-/// waitid・poll・`O_NONBLOCK` の ABI 値の具体値の固定（MVM-4・REPAIR-12・CRI-2・#4415）。
+/// waitid・poll・`O_NONBLOCK` の ABI 値の具体値の固定（MVM-4・REPAIR-12・CRI-2）。
 ///
 /// plugin-cri は dev-dependency の `libc` を持たない（承認は #3290）ため libc との照合ではなく、カーネル / libc の
 /// ヘッダ由来の値を具体値で固定する。`const _` の assert は `cargo check --all-targets` でも評価されるので、

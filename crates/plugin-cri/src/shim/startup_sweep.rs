@@ -1,31 +1,29 @@
-//! shim v2 の serve の起動時の `@container-logs`・`@supervisor-logs` 走査（D7 の「2 つ目の契機」。CRI-5・SUP-7・REPAIR-4・REPAIR-5・#4280・#4343）。
+//! shim v2 の serve の起動時の `@container-logs`・`@supervisor-logs` 走査（D7 の「2 つ目の契機」。CRI-5・SUP-7・REPAIR-4・REPAIR-5）。
 //!
-//! 呼び出し元: `shim::registry_parts_in`（登録簿の組み立てに成功した後。serve だけが通る）。呼び出し先: plugin-cri の起動時の走査と同じ
-//! [`crate::adapter::sweep_leftover_logs_at_startup`]（新しい削除ロジックは持たない。guard は「状態記録が無い」かつ「sink の flock が
-//! 外れている」。読み取りの失敗は消さない側へ倒れる）。
-//!
-//! 背景: shim の状態は containerd の address・namespace ごとの scoped 状態ルートに置かれ、plugin-cri 自身の起動時の走査（#2760）は
-//! そこを見ない。CRI は ID を使い回さないため、delete の `AlreadyReclaimed` での回収（#4279）が走らなかったコンテナログは溜まり続ける。
+//! 呼び出し元: `shim::registry_parts_in`（登録簿の組み立てに成功した後。serve だけが通る）。呼び出し先は plugin-cri
+//! の起動時の走査と同じ [`crate::adapter::sweep_leftover_logs_at_startup`]（削除ロジックは持たない。guard は「状態記録が無い」
+//! かつ「sink の flock が外れている」。読み取りの失敗は消さない側へ倒れる）。背景: shim の状態は containerd の
+//! address・namespace ごとの scoped 状態ルートにあり、plugin-cri の起動時の走査はそこを見ない。CRI は ID を使い回さないため、
+//! delete の `AlreadyReclaimed` での回収が走らなかったコンテナログは溜まり続ける。
 //!
 //! 契約:
 //! - 走査は detached の std thread で 1 回だけ行い、serve の開始を待たせない。全体の期限は [`SHIM_STARTUP_LOG_SWEEP_BUDGET`]
-//! - 対象は `@container-logs` → `@supervisor-logs` の順（#4296 のオーナー判断）。期限は 1 つを共有し、コンテナログを全期限で先に走査して
-//!   supervisor ログは残り時間で走る（コンテナログの期限を食わない・置き去りにされうる thread の上限を保つ・共有の削除作業枠を奪い合わない）。
-//!   コンテナログが期限を使い切ると supervisor ログは予算 0 の `timed_out` になり、残りは次の shim の起動で回収される
-//! - `@container-options`（起動オプション文書）は走査しない（容認する残余。D7）
-//! - 出力は件数だけの要約行（`event: container_log_sweep` と `event: supervisor_log_sweep`）。何も無かったときは出さない
-//!   （コンテナごとに起動する shim の `daemon.log` を空の行で埋めない）。thread を作れなかった固定行は両方の走査が走らないことを表す
-//! - どちらかの回収が 1 件以上あったときだけ、走査の完了時点の共有記録器のスナップショットを core の `OpRecorder::export_json_lines` 形式
-//!   （`event: op_stats` 行と `op_stats_meta` 行）で 1 回だけ `emit` へ流す（#4319・REPAIR-4）。値は固定語彙の操作名と整数だけで、
-//!   ID・パスは含まない。書き出しの失敗・送り先の詰まりは走査の結果・削除に影響しない（送り先は `try_send` で行を件数へ集約する）
+//! - 対象は `@container-logs` → `@supervisor-logs` の順で、期限は 1 つを共有する（コンテナログを全期限で先に走査し、supervisor ログは残り時間で走る。コンテナログの期限を食わず、
+//!   置き去りにされうる thread の上限を保ち、共有の削除作業枠を奪い合わない）。
+//!   コンテナログが期限を使い切ると supervisor ログは予算 0 の `timed_out` になり、残りは次の shim の起動で回収される。
+//!   `@container-options` は走査しない（容認する残余。D7）
+//! - 出力は件数だけの要約行（`event: container_log_sweep` と `event: supervisor_log_sweep`）。何も無かったときは出さない（コンテナごとに起動する shim の `daemon.log` を空の行で埋めない）。thread
+//!   を作れなかった固定行は両方の走査が走らないことを表す
+//! - どちらかの回収が 1 件以上あったときだけ、共有記録器のスナップショットを core の `OpRecorder::export_json_lines`
+//!   形式（`event: op_stats` 行と `op_stats_meta` 行）で 1 回だけ `emit` へ流す（REPAIR-4）。値は固定語彙の操作名と整数だけで
+//!   ID・パスは含まない。書き出しの失敗・送り先の詰まりは走査の結果・削除に影響しない（`try_send`
+//!   で行を件数へ集約する）。書き出しは走査完了時点の 1 回と、serve の終了時の 1 回（`shim::serve_end`。計数が 1
+//!   件以上のときだけ）の計 2 時点
 //!
-//! 書き出しはこの走査完了時点の 1 回と、serve の終了時の 1 回（`shim::serve_end`。#4408。計数が 1 件以上のときだけ）の計 2 時点である。
-//!
-//! 残余（REPAIR-3）: 定期出力・ファイル公開口は無い（`docs/design/cri-op-stats-export.md`）。SIGKILL や停止の期限切れでは終了時の書き出しも出ない。
-//!
-//! 残余: 並行して起動した別の shim の走査とは競合しうるが、ID ごとの削除はロックの下で guard を評価するため無害（片方が消し、もう片方は
-//! 見送る）。serve が走査より先に終わるとプロセスの終了で走査が途中で切れ、次の shim の起動時に回収される。稼働中に発生した残りも次の
-//! 起動まで残る。
+//! 残余（REPAIR-3）: 定期出力・ファイル公開口は無い（`docs/design/cri-op-stats-export.md`）。SIGKILL
+//! や停止の期限切れでは終了時の書き出しも出ない。並行して起動した別の shim の走査とは競合しうるが、ID
+//! ごとの削除はロックの下で guard を評価するため無害。serve が走査より先に終わると走査が途中で切れ、次の shim
+//! の起動時に回収される。
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;

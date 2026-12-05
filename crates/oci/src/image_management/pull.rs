@@ -1,72 +1,55 @@
-//! pull 経路のリース登録とステージング領域の確保（OCI-7・TASK-183.9・MS-4・#474）。
+//! pull 経路のリース登録とステージング領域の確保（OCI-7・TASK-183.9・MS-4）。
 //!
-//! GC（`image rm` / `image prune`）が「参照あり」とみなす根拠は参照テーブルだけである。進行中の pull が
-//! 使う blob を GC に消させないため、pull は次の 2 つを守る。
+//! GC（`image rm` / `image prune`）が「参照あり」とみなす根拠は参照テーブルだけ。進行中の pull が使う blob を
+//! GC に消させないため、pull は次を守る。
+//! - (A) 既存 blob の再利用: 使う前に、排他区間（[`ImageStore::lock`]）の下で自分の [`PullId`] のリースを登録する
+//!   （[`PullSession::lease_existing_blob`]）。各 pull は自分の ID のリースだけに触れる。
+//! - (B) 新規取得 blob: GC の走査対象外の `<root>/staging/<pull-id>/` へ書く（[`PullSession::open_staged_blob`] が
+//!   返す [`StagedBlobWriter`]）。`blobs/sha256` には公開するまで何も置かないため、`image ls` にも参照テーブルの
+//!   走査にも現れない。
+//! - (C) 公開: 取得と digest 検証が済んだら、排他区間の下で「ステージングから `blobs/sha256` への移動」「manifest
+//!   （在庫と構成）とタグの登録」「自分のリースの解放」を行う（[`PullSession::publish`]）。完了まで当該イメージは
+//!   `image ls` に現れない。失敗・中断時は自分のリースを解放してステージングを削除する（[`PullSession::abort`]。
+//!   publish の失敗時にも内部で同じ手順を行う）。
 //!
-//! - (A) 既存 blob の再利用: 使う前に、排他区間（[`ImageStore::lock`]）の下で自分の [`PullId`] の
-//!   リースを登録する（[`PullSession::lease_existing_blob`]）。各 pull は自分の ID のリースだけに触れる。
-//! - (B) 新規取得 blob: GC の走査対象外のステージング領域 `<root>/staging/<pull-id>/` へ書く
-//!   （[`PullSession::open_staged_blob`] が返す [`StagedBlobWriter`]）。`blobs/sha256` には公開するまで何も置かないため、
-//!   書き込み中のファイルは `image ls` にも参照テーブルの走査にも現れない。
-//!
-//! 呼び出し文脈: pull の全体処理（レジストリ取得 → 検証 → 公開）から使う想定である。
-//! cri の `OciImagePuller::pull` が唯一の呼び出し元として配線済み（#2539。本番の `PullImage` へは plugin-cri の
-//! ImageService（#2592）から到達する。`docs/design/pull-inventory-wiring.md`）。
-//!
-//! - (C) 公開: 取得と digest 検証が済んだら、排他区間の下で「ステージングから `blobs/sha256` への
-//!   移動」「manifest（在庫と構成）とタグの登録」「自分のリースの解放」を行う（[`PullSession::publish`]）。
-//!   公開が完了するまで当該イメージは `image ls` に現れない。失敗・中断時は自分のリースを解放し、
-//!   ステージングを削除する（[`PullSession::abort`]。publish の失敗時にも内部で同じ手順を行う）。
-//!
-//! 呼び出し文脈: pull の全体処理（レジストリ取得 → 検証 → 公開）から使う想定である。
-//! `RegistryClient::fetch_blob` の `dest` には [`PullSession::open_staged_blob`] の writer を渡し、成功後に
+//! 呼び出し文脈: `RegistryClient::fetch_blob` の `dest` に [`PullSession::open_staged_blob`] の writer を渡し、成功後に
 //! [`StagedBlobWriter::commit`] → [`PullSession::verify_staged_blob`] で検証してから [`PullSession::publish`] を呼ぶ。
-//! cri の `OciImagePuller::pull` が唯一の呼び出し元として配線済み（#2539。本番の `PullImage` へは plugin-cri の
-//! ImageService（#2592）から到達する。`docs/design/pull-inventory-wiring.md`）。
+//! 唯一の呼び出し元は cri の `OciImagePuller::pull`（`docs/design/pull-inventory-wiring.md`）。
 //!
-//! ロックの規律: ガードを持ったまま digest 検証（再ハッシュ）・通信をしない。公開直前の完全性は、
-//! 検証時に控えたファイルの指紋（サイズ・時刻・inode 等）の照合で保つ。既存宛先の内容検証は
-//! ガードの外で行い、ガード内では指紋の照合だけをする。ガードの中で行うファイル操作は、
-//! 公開（OCI-7 (C) の「排他の下で移動」）の `hard_link` / `remove_file`（同一ファイルシステム内の
-//! メタデータ操作）に限る。リース登録は「リース登録 → 使う」の順に固定する。並行する prune は
-//! ガードの内側でリースを数え直すため、登録後に blob が消されることはない
-//! （OCI-7 の「余分に残す方向にのみ誤る」）。
+//! ロックの規律:
+//! - ガードを持ったまま digest 検証（再ハッシュ）・通信をしない。公開直前の完全性は、検証時に控えたファイルの
+//!   指紋（サイズ・時刻・inode 等）の照合で保つ。既存宛先の内容検証はガードの外で行い、ガード内では指紋の照合だけ。
+//! - ガードの中で行うファイル操作は、公開の `hard_link` / `remove_file`（同一ファイルシステム内のメタデータ操作）に限る。
+//! - 「リース登録 → 使う」の順に固定する。並行する prune はガードの内側でリースを数え直すため、登録後に blob が
+//!   消されることはない（OCI-7 の「余分に残す方向にのみ誤る」）。
 //!
-//! root の fd 起点（OCI-7・SEC-1・#2694）: staging の作成・`@pull.lock`・ステージングした blob の検証・
-//! `blobs/sha256` への公開・fsync・中止の削除は、`ImageStore::open` が検査した root を保持する `RootHandle` の
-//! fd 起点（`root_handle::StagingDir` / `PullDir` / `BlobDir`）で行い、入口の再検査の後に root が差し替え
-//! られてもおとりへ書き込み・削除が届かない。fetcher の書き込み先も [`StagedBlobWriter`] が同じ fd 起点で開く
-//! （#2765）。検証後の読み取りも [`PullSession::open_verified_staged_blob`] が同じ fd 起点で開いたハンドルを渡し
-//! （#2893）、リース済み blob も [`PullSession::open_leased_blob`] が root の fd 起点で開く（#4179）。展開先 `unpack/` の作成・展開・記録・公開元・後始末も
-//! [`PullSession::create_unpack_dir`] / [`UnpackDir`] / [`PullSession::remove_unpack_dir`] が同じ fd 起点で行う（#4180）。パスは返さない。根拠は `docs/design/image-store-root-trust.md` の論点 3。
+//! root の fd 起点（OCI-7・SEC-1）: staging の作成・`@pull.lock`・ステージングした blob の検証・公開・fsync・中止の
+//! 削除・fetcher の書き込み先・検証後とリース済み blob の読み取り・展開先 `unpack/` は、`ImageStore::open` が検査した
+//! root を保持する `RootHandle` の fd 起点（`root_handle::StagingDir` / `PullDir` / `BlobDir`）で行い、入口の再検査の
+//! 後に root が差し替えられてもおとりへ書き込み・削除が届かない（パスは返さない）。根拠は
+//! `docs/design/image-store-root-trust.md` の論点 3。
 //!
-//! 公開する blob の信頼条件（OCI-1・SEC。oci の `layer.rs` の `check_blob_trust` と同じ条件。公開入口は
-//! 所有者の照合が必須で、本モジュールは判定の本体を `blob_trust_violation` 経由で使う）: 通常ファイル・
-//! 所有者がステージング領域と同じ・ハードリンク数 1・group / other 書き込み不可（unix）。ステージングの
-//! blob は検証時に開いたハンドルで確認し、権限だけ 0600 へ狭める（所有者・リンク数は変えられないので拒否）。
-//! 公開直前と既存宛先の受け入れでも同じ条件を確かめ、満たさない宛先は受け入れず検証済みの実体で置き換える。
-//! Windows ホストは `ImageStore::open` が恒久拒否のため、Windows 専用の公開経路（一時名での固定）は持たない（#4377）。
+//! 公開する blob の信頼条件（OCI-1・SEC。`layer.rs` の `check_blob_trust` と同じ条件。公開入口は所有者の照合が必須で、
+//! 判定の本体は `blob_trust_violation`）: 通常ファイル・所有者がステージング領域と同じ・ハードリンク数 1・
+//! group / other 書き込み不可（unix）。ステージングの blob は検証時に開いたハンドルで確認し、権限だけ 0600 へ狭める
+//! （所有者・リンク数は変えられないので拒否）。公開直前と既存宛先の受け入れでも同じ条件を確かめ、満たさない宛先は
+//! 受け入れず検証済みの実体で置き換える。
 //!
-//! 公開の移動は `hard_link` で宛先を置き換えずに作り、成功後にステージング側の名前を消す
-//! （公開後のハードリンク数を 1 に保つ。oci の `layer.rs` の `check_blob_trust` の条件と整合）。宛先が既にある
-//! 通常ファイル（並行 pull が先に公開した同 digest）は、ガードの外で内容を検証した実体と
-//! 指紋が一致するときだけ受け入れ、それ以外は検証済みのステージングで置き換える。
+//! 公開の移動は `hard_link` で宛先を置き換えずに作り、成功後にステージング側の名前を消す（公開後のハードリンク数 1）。
+//! 並行 pull が先に公開した同 digest の宛先は、ガードの外で検証した実体と指紋が一致するときだけ受け入れ、それ以外は
+//! 検証済みのステージングで置き換える。
 //!
-//! 未実装（実装済みを装わない。REPAIR-3）:
-//! - Windows ホストは `ImageStore::open` が設計上の恒久拒否（#2428 の案 C・#4333。#4181 は not planned）のため、
-//!   Windows 専用の実装は持たない（#4377）。非 unix に残るのは、型検査のための拒否・`Unimplemented` の stub
-//!   （[`PullSession::verify_staged_blob`]・[`PullSession::open_verified_staged_blob`]・[`PullSession::open_leased_blob`] 等）と、
-//!   macOS と共有するパス起点の shim だけ。
-//! - `PullSession` に `Drop` は実装しない（ロック待ちの Timeout・panic 中の毒化があり、ロックを取る
-//!   `Drop` は危険なため）。publish も abort もせずに drop すると、リースとステージングが残る
-//!   （余分に残す側）。呼び出し側は失敗経路で [`PullSession::abort`] を呼ぶ契約である。
-//! - （配線済み）回収 GC の起動時の呼び出しは plugin-cri の `serve` が行う（#2819）。CLI は呼ばない。回収 GC 本体は
-//!   `ImageStore::recover_stale_pulls`（#852）で実装済みで、drop またはクラッシュでステージングの
-//!   `@pull.lock` のロックが外れたものを回収する。
-//! - リースの取得・解放と公開は、在庫・タグ・リースを `@image-inventory.json` へ排他の中で保存する
-//!   （#2380・`inventory_persist`）。保存の順序は「リース解放の保存 → ステージング削除」で、保存に失敗
-//!   したらテーブルを戻してステージングを消さずに返す。公開の保存に失敗しても公開済みの blob は消さない。
-//!   `system df` のステージング容量の集計は `usage` で実装済み（#2222）。
+//! 未実装・保証範囲（REPAIR-3）:
+//! - Windows ホストは `ImageStore::open` が設計上の恒久拒否（#4333）のため専用の公開経路は持たない。非 unix に残る
+//!   のは、型検査のための拒否・`Unimplemented` の stub と、macOS と共有するパス起点の shim だけ。
+//! - `PullSession` に `Drop` は実装しない（ロック待ちの Timeout・panic 中の毒化があり、ロックを取る `Drop` は危険なため）。
+//!   publish も abort もせずに drop すると、リースとステージングが残る（余分に残す側）。呼び出し側は失敗経路で
+//!   [`PullSession::abort`] を呼ぶ契約である。
+//! - 回収 GC の本体は `ImageStore::recover_stale_pulls`（drop またはクラッシュでステージングの `@pull.lock` のロックが
+//!   外れたものを回収）で、起動時の呼び出しは plugin-cri の `serve` が行う（CLI は呼ばない）。
+//! - リースの取得・解放と公開は、在庫・タグ・リースを `@image-inventory.json` へ排他の中で保存する（`inventory_persist`）。
+//!   保存の順序は「リース解放の保存 → ステージング削除」で、保存に失敗したらテーブルを戻してステージングを消さずに返す。
+//!   公開の保存に失敗しても公開済みの blob は消さない。`system df` のステージング容量の集計は `usage` で行う。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -380,14 +363,14 @@ impl ImageStore {
 
     /// blob 置き場の親 `<root>/blobs` だけを（無ければ 0700 で）検査済み root の fd 起点で作って開く。呼び出し側が
     /// [`BlobDirParent::metadata`] で所有者・権限を確かめてから [`BlobDirParent::ensure_sha256`] を呼ぶ
-    /// （検証前に配下を作らない。OCI-7・SEC-1・CRI-3・#4320）。
+    /// （検証前に配下を作らない。OCI-7・SEC-1・CRI-3）。
     pub fn ensure_blob_dir_parent(&self) -> Result<BlobDirParent, OciError> {
         let blobs = self.handle().ensure_subdir(BLOB_DIR[0])?;
         Ok(BlobDirParent { blobs })
     }
 
     /// `blobs` と `blobs/sha256` 自身のメタデータ（開いた fd の fstat。この順）を返す。どちらかが無ければ `None`、
-    /// symlink・非ディレクトリは `FailedPrecondition`（create 経路が従来と同じ信頼条件を課すための入口。#4283）。
+    /// symlink・非ディレクトリは `FailedPrecondition`（create 経路が同じ信頼条件を課すための入口）。
     pub fn cached_blob_dir_metadata(&self) -> Result<Option<[std::fs::Metadata; 2]>, OciError> {
         let h = self.handle();
         let Some(blobs) = h.open_subdir("blobs").map_err(subdir_err)? else {
@@ -409,7 +392,7 @@ impl ImageStore {
     /// 呼ぶたびに root の fd から `blobs/sha256` を開き直して `openat2`（`NO_SYMLINKS`・`O_NOFOLLOW`）で開く。返したハンドルは
     /// 未検証で、信頼条件・digest・サイズの確認は呼び出し側が同じハンドルで行う（OCI-1）。無ければ `NotFound`、
     /// 通常ファイルでなければ `FailedPrecondition`。Linux x86_64 / aarch64 以外の unix はパス起点。
-    /// 非 unix（Windows ホスト）は `ImageStore::open` が設計上の恒久拒否（#2428 の案 C・#4333。#4181 は not planned）のため到達しない（型検査のための stub。#4377）。
+    /// 非 unix（Windows ホスト）は `ImageStore::open` が設計上の恒久拒否（#4333）のため到達しない（型検査のための stub）。
     pub fn open_cached_blob(&self, digest: &Digest) -> Result<File, OciError> {
         open_blob_readonly(self, hex_of(digest)?)
     }
@@ -426,7 +409,7 @@ impl ImageStore {
         }
         #[cfg(not(unix))]
         {
-            // Windows ホストは `ImageStore::open` が恒久拒否のため到達しない（#4333）。型検査のための stub（#4377・#4407）。
+            // Windows ホストは `ImageStore::open` が恒久拒否のため到達しない（#4333）。型検査のための stub。
             Err(super::store::windows_host_rejected())
         }
     }
@@ -451,7 +434,7 @@ fn open_blob_readonly(store: &ImageStore, hex: &str) -> Result<File, OciError> {
     }
     #[cfg(not(unix))]
     {
-        // Windows ホストは `ImageStore::open` が恒久拒否のため到達しない（#4333）。型検査のための stub（#4377・#4407）。
+        // Windows ホストは `ImageStore::open` が恒久拒否のため到達しない（#4333）。型検査のための stub。
         let _ = (store, hex);
         Err(super::store::windows_host_rejected())
     }
@@ -571,7 +554,7 @@ impl PullPublishRequest {
     }
 }
 
-/// ステージング削除の結果。コミット後の削除失敗は公開の失敗にしない（残置は無害で #852・#477 が回収する）。
+/// ステージング削除の結果。コミット後の削除失敗は公開の失敗にしない（残置は無害で回収 GC が拾う）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StagingCleanup {
@@ -848,7 +831,7 @@ impl PullSession<'_> {
     }
 
     /// `staging_dir()` のパスが、`begin_pull` で保持している pull ディレクトリの fd と同じ実体であることを確かめる
-    /// （OCI-7・SEC-1・#2893・#4180）。`unpack/` を含む fd 起点の操作はこの照合に依らずおとりへ届かないため、
+    /// （OCI-7・SEC-1）。`unpack/` を含む fd 起点の操作はこの照合に依らずおとりへ届かないため、
     /// これは差し替えを検出して fail-closed にする検出器である（cri が展開の前と、記録・公開の前に呼ぶ）。
     /// 違えば（`staging/<id>` が差し替えられている）`Internal`（`image store root changed after open`）で拒否する。
     /// パス起点の実装（Linux x86_64 / aarch64 以外）は常に通る。
@@ -1074,7 +1057,7 @@ impl PullSession<'_> {
         })
     }
 
-    /// [`PullSession::verify_staged_blob`] を通した blob を、pull ディレクトリの fd 起点で開いて返す（OCI-7・SEC-1・CRI-3・#2893）。
+    /// [`PullSession::verify_staged_blob`] を通した blob を、pull ディレクトリの fd 起点で開いて返す（OCI-7・SEC-1・CRI-3）。
     ///
     /// cri の config の読み取りと layer の展開（`VerifiedLayerBlob::from_file`）の入力用で、書き込みには使わない
     /// （書き込み先は [`PullSession::open_staged_blob`]）。パスを返さないため、`begin_pull` の後に root・`staging`・
@@ -1087,7 +1070,7 @@ impl PullSession<'_> {
     /// `cfg` ごとの扱い:
     /// - Linux x86_64 / aarch64: 検査済み root の fd からの `openat2`（`NO_SYMLINKS`・`O_NOFOLLOW`）。
     /// - その他の unix（macOS 等）: `PullDir` がパス起点のため、差し替えは指紋の照合で `DataLoss` として検出する。
-    /// - 非 unix（Windows）: Windows ホストは `ImageStore::open` が設計上の恒久拒否（#2428 の案 C・#4333。#4181 は not planned）のため到達しない。型検査のための `Unimplemented` の stub だけを残す（#4377）。
+    /// - 非 unix（Windows）: Windows ホストは `ImageStore::open` が設計上の恒久拒否（#4333）のため到達しない。型検査のための `Unimplemented` の stub だけを残す。
     pub fn open_verified_staged_blob(&self, digest: &Digest) -> Result<File, OciError> {
         let hex = hex_of(digest)?;
         let Some(entry) = self.verified.get(digest) else {
@@ -1124,7 +1107,7 @@ impl PullSession<'_> {
         }
         #[cfg(not(unix))]
         {
-            // Windows ホストは `ImageStore::open` が恒久拒否のため到達しない（#4333）。型検査のための stub（#4377・#4407）。
+            // Windows ホストは `ImageStore::open` が恒久拒否のため到達しない（#4333）。型検査のための stub。
             let _ = (hex, entry);
             Err(super::store::windows_host_rejected())
         }
@@ -1147,7 +1130,7 @@ impl PullSession<'_> {
     }
 
     /// [`PullSession::lease_existing_blob`] でリース済みの既存 blob（`blobs/sha256/<hex>`）を、検査済み root の fd 起点で
-    /// 開いて返す（OCI-7・SEC-1・CRI-3・#4179）。
+    /// 開いて返す（OCI-7・SEC-1・CRI-3）。
     ///
     /// cri の再利用判定・config の読み取り・layer の検証の入力用（読み取り専用）。パス文字列を `open` へ渡さず、
     /// 呼ぶたびに root の fd から `blobs/sha256` を開き直してから blob を `openat2`（`NO_SYMLINKS`・`O_NOFOLLOW`）で開くため、
@@ -1160,7 +1143,7 @@ impl PullSession<'_> {
     /// `cfg` ごとの扱い:
     /// - Linux x86_64 / aarch64: 検査済み root の fd 起点の `openat2`。
     /// - その他の unix（macOS 等）: `BlobDir` がパス起点（最終要素のみ symlink を辿らない）。入口の再検査に頼る。
-    /// - 非 unix（Windows）: Windows ホストは `ImageStore::open` が設計上の恒久拒否（#2428 の案 C・#4333。#4181 は not planned）のため到達しない。型検査のための `Unimplemented` の stub だけを残す（#4377）。
+    /// - 非 unix（Windows）: Windows ホストは `ImageStore::open` が設計上の恒久拒否（#4333）のため到達しない。型検査のための `Unimplemented` の stub だけを残す。
     pub fn open_leased_blob(&self, digest: &Digest) -> Result<File, OciError> {
         let hex = hex_of(digest)?;
         if !self.leased.contains(digest) {
@@ -1181,7 +1164,7 @@ impl PullSession<'_> {
         digest: &Digest,
         max_bytes: u64,
     ) -> Result<VerifiedBlob, OciError> {
-        // Windows ホストは `ImageStore::open` が恒久拒否のため到達しない（#4333）。パスを開き直す検証は持たない（#4377）。
+        // Windows ホストは `ImageStore::open` が恒久拒否のため到達しない（#4333）。パスを開き直す検証は持たない。
         #[cfg(not(unix))]
         {
             let _ = (digest, max_bytes);
@@ -1334,7 +1317,7 @@ impl PullSession<'_> {
 
     /// 呼び出し側の明示的な中断。自分のリースを解放し、ステージングを削除する。
     ///
-    /// ロックを取れない（Timeout・毒化）場合はリースが残り（余分に残す側。#852・#477 が回収）、
+    /// ロックを取れない（Timeout・毒化）場合はリースが残り（余分に残す側。回収 GC が拾う）、
     /// ステージングも削除せずそのエラーを返す（同 ID を再利用した新しい pull を遅れて消さないため。
     /// 残骸は回収 GC が拾う）。
     pub fn abort(mut self) -> Result<PullAbortOutcome, OciError> {
@@ -1363,7 +1346,7 @@ impl PullSession<'_> {
         self.leased.clear();
         self.verified.clear();
         // リース解放を永続化してからステージングを消す（永続化済みのリースがあれば staging/<id> がある、
-        // という順序を保つ。#2380）。保存に失敗したらテーブルを戻し、ステージングは消さずに返す
+        // という順序を保つ）。保存に失敗したらテーブルを戻し、ステージングは消さずに返す
         // （残骸とリースは回収 GC が拾う。余分に残す側）。
         if let Err(e) = guard.persist_inventory(before) {
             self.pull_lock.take();
@@ -1535,7 +1518,7 @@ impl PullSession<'_> {
                             }
                             // symlink・FIFO 等の通常ファイルでない宛先（ディレクトリを除く）は、検証済みの
                             // ステージングで原子的に置き換える。rename は名前を置き換えるだけで、symlink の先
-                            // には書き込まない（cri の従来の公開と同じ。#2539・OCI-1・SEC）。
+                            // には書き込まない（cri の公開と同じ。OCI-1・SEC）。
                             Ok(Some(m)) if !m.is_dir() => {
                                 bd.rename_from(&self.pull_dir, hex, hex).map_err(|_| {
                                     err(
@@ -1694,7 +1677,7 @@ fn sync_published_blobs(
     Ok(())
 }
 
-// Windows ホストは設計上 `ImageStore` を開けない（#4333・#2428 案 C。拒否は store.rs の試験が照合）ため、
+// Windows ホストは設計上 `ImageStore` を開けない（#4333。拒否は store.rs の試験が照合）ため、
 // ストアを開く試験はこのモジュールで unix に限る。ストアを開かない試験は下の `store_free_tests` で全 OS に残す。
 #[cfg(all(test, unix))]
 mod tests {
@@ -1718,9 +1701,9 @@ mod tests {
             let p = {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).expect("chmod");
-                // unix の `ImageStore::open` は root を `canonicalize` した正規パスで保持する（#2381）。
+                // unix の `ImageStore::open` は root を `canonicalize` した正規パスで保持する。
                 // macOS の一時ディレクトリ（`/var` → `/private/var` の symlink 配下）では、非正規パスのままだと
-                // 障害注入の照合キーやストアが返すパスとの比較が食い違うため、ストアと同じ正規パスに揃える（#2537）。
+                // 障害注入の照合キーやストアが返すパスとの比較が食い違うため、ストアと同じ正規パスに揃える。
                 fs::canonicalize(&p).expect("canonicalize")
             };
             Root(p)
@@ -2740,7 +2723,7 @@ mod tests {
     }
 
     /// verify の直後に、公開前のステージングの blob そのものが 0600 へ狭まっている（OCI-7・SEC-1・OCI-1・
-    /// REPAIR-12。#2820・#2800）。`secure_staged_blob` は `cfg(unix)` で、非 Unix の `verify_staged_blob` は
+    /// REPAIR-12）。`secure_staged_blob` は `cfg(unix)` で、非 Unix の `verify_staged_blob` は
     /// digest を検証するだけで権限を変えない（std ではモードビットと所有者を扱えない）ため、本試験は unix 限定。
     /// umask はプロセス全体の状態で並列試験を巻き込むので変えず、`set_permissions` で先に緩めたファイルを使う。
     #[cfg(unix)]
@@ -2764,7 +2747,7 @@ mod tests {
     }
 
     /// `secure_staged_blob` を直接呼ぶと、返ったハンドルも名前側も 0600 で、同一の実体（dev / inode）を指す
-    /// （OCI-7・SEC-1・OCI-1・REPAIR-12。#2820）。unix 限定の理由は上の試験と同じ。
+    /// （OCI-7・SEC-1・OCI-1・REPAIR-12）。unix 限定の理由は上の試験と同じ。
     #[cfg(unix)]
     #[test]
     fn oci7_sec1_secure_staged_blob_returns_handle_restricted_to_0600() {
@@ -2784,8 +2767,8 @@ mod tests {
         assert_eq!((nm.dev(), nm.ino()), (hm.dev(), hm.ino()));
     }
 
-    /// 通常ファイルでないもの・symlink は、権限を変える前に拒否する（OCI-7・SEC-1・OCI-1・REPAIR-12。#2820）。
-    /// 所有者違反は、実ファイルでは `tests/staged_blob_owner.rs`（範囲写像の subuid 所有・`--ignored`・#2907）が
+    /// 通常ファイルでないもの・symlink は、権限を変える前に拒否する（OCI-7・SEC-1・OCI-1・REPAIR-12）。
+    /// 所有者違反は、実ファイルでは `tests/staged_blob_owner.rs`（範囲写像の subuid 所有・`--ignored`）が
     /// 照合し、純粋関数の判定は `layer.rs` の `oci1_sec_blob_trust_rejects_untrusted_metadata`（`UnexpectedOwner`）が
     /// 照合する（同じ `blob_trust_violation` を使う）。ハードリンクは `oci1_verify_does_not_chmod_hard_linked_blob` で照合済み。
     #[cfg(unix)]

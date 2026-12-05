@@ -1,13 +1,11 @@
-//! 検査済み root の fd 起点の staging 操作（`StagingDir` / `PullDir`。OCI-7・SEC-1・REPAIR-3・#2694）。
+//! 検査済み root の fd 起点の staging 操作（`StagingDir` / `PullDir`。OCI-7・SEC-1・REPAIR-3）。
 //!
 //! # 役割と呼び出し元
 //!
-//! `pull::PullSession`（staging の作成・`@pull.lock`・blob の検証・公開・中止）と `pull_recovery`
-//! （クラッシュで残った staging の走査と回収）が、`<root>/staging/<pull-id>/` に対する操作を
-//! `RootHandle` の検査済み root の fd 起点で行うための口である。入口の `reverify_root` の後に root が
-//! 別のディレクトリへ差し替えられても、作成・書き込み・削除は検査済みの実体にだけ届き、おとりには届かない
-//! （`root_handle` のモジュール doc の「入口の検出と区間内の閉じ込めの 2 層」の続き）。
-//!
+//! `pull::PullSession`（staging の作成・`@pull.lock`・blob の検証・公開・中止）と `pull_recovery`（クラッシュで
+//! 残った staging の走査と回収）が、`<root>/staging/<pull-id>/` に対する操作を検査済み root の fd 起点で行う口。
+//! 入口の `reverify_root` の後に root が別のディレクトリへ差し替えられても、作成・書き込み・削除は検査済みの
+//! 実体にだけ届き、おとりには届かない（`root_handle` のモジュール doc の「入口の検出と区間内の閉じ込めの 2 層」の続き）。
 //! - `StagingDir`: 開いた `<root>/staging`。pull ディレクトリの作成・列挙・削除の起点。
 //! - `PullDir`: 開いた `<root>/staging/<pull-id>`。`@pull.lock`・ステージングした blob の stat / open / unlink と、
 //!   `BlobDir`（`blobs/sha256`）への公開（`link_from` / `rename_from`）の元になる。
@@ -19,26 +17,19 @@
 //!
 //! `root_handle` と同じ分割（`cfg(target_os/arch)` は本ファイルと `root_handle.rs` の中だけ）。Linux の
 //! x86_64 / aarch64 は root の fd からの `openat2`（`RESOLVE_IN_ROOT | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV`、
-//! 最後の要素も `O_NOFOLLOW`）と `*at`。それ以外の unix はパス起点の従来実装で、差し替えは入口の再検査だけで検出する。
-//! Windows ホストは `ImageStore::open` が設計上の恒久拒否のため到達しない（#4333）。Windows 専用の実装は持たない（#4377）。
+//! 最後の要素も `O_NOFOLLOW`）と `*at`。それ以外の unix はパス起点の実装で、差し替えは入口の再検査だけで検出する。
+//! Windows ホストは `ImageStore::open` が設計上の恒久拒否のため到達せず（#4333）、専用の実装は持たない。
 //!
-//! # fetcher の書き込み先（#2765）
+//! # fd 起点にした操作
 //!
-//! fetcher（`RegistryClient::fetch_blob`）の書き込み先も、`PullSession::open_staged_blob` が返す
-//! `StagedBlobWriter` が `PullDir` の fd 起点（`create_new_file` で `<hex>.part` を排他作成し、`link_name` で
-//! `<hex>` へ確定、`unlink` で `.part` を消す）で行う。パスは渡さない。
-//!
-//! # 検証後の読み取り（#2893）
-//!
-//! 検証後の読み取りも、`PullSession::open_verified_staged_blob` が `PullDir::open_nofollow` で開いたハンドルを
-//! 渡す。パスは返さず、パスで辿った pull ディレクトリの照合も要らない。
-//!
-//! # 展開先 `unpack/` の fd 起点（#4180）
-//!
-//! 展開先 `unpack/`（とその下の `entry/`・`rootfs/`）の作成は `PullDir::create_unpack_dir`（`mkdirat` → `O_NOFOLLOW`
-//! で開く）が行い、開いた `UnpackDir` が子ディレクトリの作成・`unpack-record` の排他作成・公開先への `renameat`・
-//! 展開器へ渡す根（`layer::ExtractRoot`）を fd 起点で担う。後始末は `PullDir::remove_child_tree`。`staging/<id>` が
-//! 検査後に別のディレクトリ（おとり）へ差し替えられても、これらは検査済みの実体にだけ届く。
+//! - fetcher の書き込み先: `PullSession::open_staged_blob` が返す `StagedBlobWriter` が `PullDir` の fd 起点
+//!   （`create_new_file` で `<hex>.part` を排他作成し、`link_name` で `<hex>` へ確定、`unlink` で `.part` を消す）で行う。
+//! - 検証後の読み取り: `PullSession::open_verified_staged_blob` が `PullDir::open_nofollow` で開いたハンドルを渡す。
+//!   パスは返さず、パスで辿った pull ディレクトリの照合も要らない。
+//! - 展開先 `unpack/`（とその下の `entry/`・`rootfs/`）: `PullDir::create_unpack_dir`（`mkdirat` → `O_NOFOLLOW` で開く）
+//!   が作り、開いた `UnpackDir` が子ディレクトリの作成・`unpack-record` の排他作成・公開先への `renameat`・展開器へ
+//!   渡す根（`layer::ExtractRoot`）を担う。後始末は `PullDir::remove_child_tree`。`staging/<id>` が検査後におとりへ
+//!   差し替えられても、これらは検査済みの実体にだけ届く。
 
 pub(crate) use imp::{PullDir, StagingDir, UnpackDir};
 
@@ -519,7 +510,7 @@ mod imp {
             fs::remove_dir(self.0.join(id.as_str()))
         }
 
-        /// `<root>/staging` 自身を fsync する（Windows ホストは到達しない。#2539・OCI-7・#4377）。
+        /// `<root>/staging` 自身を fsync する（Windows ホストは到達しない。OCI-7）。
         pub(crate) fn sync(&self) -> io::Result<()> {
             File::open(&self.0)?.sync_all()
         }
@@ -563,7 +554,7 @@ mod imp {
             Ok(PullDir(self.0.clone()))
         }
 
-        /// `<root>/staging/<id>` 自身を fsync する（Windows ホストは到達しない。OCI-7・#4377）。
+        /// `<root>/staging/<id>` 自身を fsync する（Windows ホストは到達しない。OCI-7）。
         pub(crate) fn sync(&self) -> io::Result<()> {
             File::open(&self.0)?.sync_all()
         }

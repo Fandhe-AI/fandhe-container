@@ -1,52 +1,46 @@
-//! イメージストア単位の排他区間（OCI-7・TASK-183.2・MS-4・#473）。
+//! イメージストア単位の排他区間（OCI-7・TASK-183.2・MS-4）。
 //!
-//! `image rm` / `image prune` の GC は「排他取得 → 参照テーブルの数え直し → 削除 → 解放」を単一の
-//! 排他区間で行い、その間に参照テーブルを変える操作（create の参照登録・delete の参照解除・
-//! `image tag` のタグ登録・`image rm` の untag・pull のリース登録 / 公開 / 解放）を割り込ませない。
-//! 本モジュールはその区間を `ImageStore::lock` の RAII ガードとして提供する。
-//! 後続の #474・#475（pull）・#476（prune）・#479（tag）・#480 / #481（rm）・#853（create / delete。入口は `register_container_ref` / `release_container_ref`）が使う。
+//! `image rm` / `image prune` の GC は「排他取得 → 参照テーブルの数え直し → 削除 → 解放」を単一の排他区間で行い、
+//! その間に参照テーブルを変える操作（create の参照登録・delete の参照解除・`image tag` のタグ登録・`image rm` の
+//! untag・pull のリース登録 / 公開 / 解放）を割り込ませない。本モジュールはその区間を `ImageStore::lock` の RAII
+//! ガードとして提供し、pull・prune・tag・rm・create / delete（入口は `register_container_ref` /
+//! `release_container_ref`）が使う。
 //!
 //! # 契約
 //!
-//! - `ReferenceTable` の変更メソッドはすべて `&mut self` のため、`ImageStore` 経由では
-//!   ガード（排他区間）の内側でしか変更できない。読み取りも同じガード越しに行い、GC の数え直しを
-//!   区間内に置く。テーブルを `ImageStore` の外へ取り出す API は置かない。
-//! - 排他はスレッド間（プロセス内 `Mutex`）とプロセス間（root 直下の `@lock` ファイルへの OS ロック）
-//!   の両方に効く。待機は両段で単一の期限を共有し、超過は `Timeout`（REPAIR-5）。
-//!   OS ロックは保持プロセスが死ねば OS が解放する。
-//! - プロセス内 `Mutex` が毒化していたら `Internal` で拒否する（fail-closed）。区間内で panic すると
-//!   テーブルが半端な状態の可能性があり、それを GC が読んで削除を決めると誤削除になりうるため。
-//!   OCI-7 の「余分に残す方向にのみ誤る」と整合させる。
+//! - `ReferenceTable` の変更メソッドはすべて `&mut self` のため、`ImageStore` 経由ではガード（排他区間）の内側
+//!   でしか変更できない。読み取りも同じガード越しに行い、GC の数え直しを区間内に置く。テーブルを `ImageStore` の
+//!   外へ取り出す API は置かない。
+//! - 排他はスレッド間（プロセス内 `Mutex`）とプロセス間（root 直下の `@lock` ファイルへの OS ロック）の両方に効く。
+//!   待機は両段で単一の期限を共有し、超過は `Timeout`（REPAIR-5）。OS ロックは保持プロセスが死ねば OS が解放する。
+//! - プロセス内 `Mutex` が毒化していたら `Internal` で拒否する（fail-closed）。区間内で panic するとテーブルが
+//!   半端な状態の可能性があり、それを GC が読んで削除を決めると誤削除になりうるため（OCI-7 の「余分に残す方向にのみ
+//!   誤る」と整合）。
 //! - `ImageStore` は `Send + Sync`。ガードは `MutexGuard` を含むため `!Send`（取得したスレッドで解放する）。
-//! - ガードを保持したまま `StateStore` の操作や start の `BundleLock` を取らない
-//!   （create は「排他下で参照登録 → 解放 → レイヤー展開・StateStore 作成」の順。循環させない）。
+//! - ガードを保持したまま `StateStore` の操作や start の `BundleLock` を取らない（create は「排他下で参照登録 →
+//!   解放 → レイヤー展開・StateStore 作成」の順。循環させない）。
 //!
-//! # 未実装・前提（実装済みを装わない。REPAIR-3）
+//! # 永続化と前提（REPAIR-3）
 //!
-//! - コンテナ参照（エントリと世代カウンタ）は #2341 で root 直下の `@container-refs.json` へ、manifest の
-//!   在庫・タグ・pull リースは #2380 で `@image-inventory.json`（`inventory_persist`）へ永続化済み。
-//!   排他区間に入るたびにどちらもディスクから読み直し（ファイルが無ければメモリ上の内容を保つ）、読み込みに
-//!   失敗したら `lock` 自体がエラーを返す。削除の永続化（削除ジャーナルと取得時の再試行。`gc_journal`・#851）も
-//!   実装済み。保存はひとまとまりの操作の入口が排他の中で行い、ガードから下位メソッドを直接呼んだ変更は
-//!   保存されない（試験と `with_table` の種入れ用の口。ファイルがあれば次の排他取得でディスクの内容になる）。
-//!   在庫を埋める経路（pull → `ImageStore`）は cri の `OciImagePuller::pull` に配線済み（#2539）。本番の `PullImage` へは #2592 で到達済み。
-//! - root の所有者・権限・祖先の検査は `open` / `with_table` で行う（#2381・SEC-1。unix のみ）。root は
-//!   現在の実効 uid の所有で group / other に書き込めないこと（`0o022` が立っていない。0700 と 0755 は受理、
-//!   0770・0757・1777 は拒否）、祖先は root か実効 uid の所有で、group / other に書き込めないこと
-//!   （sticky bit 付きは許す）を、副作用（`@lock` の作成）より前に確かめ、違反は `PermissionDenied`。
-//!   root は `canonicalize` した正規パスと open 時の dev / ino を保持し、`lock` と create ゲートの
-//!   取得ごとに同じ検査を `@lock` / ゲートファイルの作成より前に再実行する（`reverify_root`・#2547）。
-//!   権限の基準（厳密な 0700 か現行の `0o022` か）と root の所有者の基準はオーナー判断待ちで、現行を保つ
-//!   （選択肢と影響は `docs/design/image-store-root-trust.md`・#2547）。残る制約: Windows は検査しない
-//!   （Windows ホストは検査ではなく `open` が設計上の恒久拒否。#2428 の案 C・#4333）、
-//!   macOS の拡張 ACL は見ない（根拠は同 doc）。
-//! - 再検査から使用までの差し替え（TOCTOU）は、Linux の x86_64 / aarch64 では root を開いたまま持つ
-//!   `RootHandle`（`root_handle`）の fd 起点の `openat2` / `*at` で閉じる（#2638）。入口の `reverify_root` が
-//!   差し替えを検出して拒否し、区間内の永続化操作（`@lock`・参照・在庫・ジャーナル・blob の削除）は検査済みの
-//!   実体にだけ届く。macOS 等の他の unix・アーキテクチャはパス起点＋入口の再検査のままで、「root と祖先は所有者専用」の
-//!   前提で防ぐ。Windows ホストは `open` が恒久拒否のため到達しない。
-//!   `usage` の読み取りと `pull` の staging・公開はパス起点のまま（根拠は同 doc の論点 3）。
-//!   Linux 5.6 未満など `openat2` が使えない環境では `open` が `Unimplemented` で拒否する。
+//! - 永続化: コンテナ参照（エントリと世代カウンタ）は root 直下の `@container-refs.json`、manifest の在庫・タグ・
+//!   pull リースは `@image-inventory.json`（`inventory_persist`）、削除は削除ジャーナルと取得時の再試行
+//!   （`gc_journal`）。排他区間に入るたびにどちらもディスクから読み直し（ファイルが無ければメモリ上の内容を保つ）、
+//!   読み込みに失敗したら `lock` 自体がエラーを返す。保存はひとまとまりの操作の入口が排他の中で行い、ガードから
+//!   下位メソッドを直接呼んだ変更は保存されない（試験と `with_table` の種入れ用。ファイルがあれば次の排他取得で
+//!   ディスクの内容になる）。在庫を埋める経路（pull → `ImageStore`）は cri の `OciImagePuller::pull` に配線済み。
+//! - root の所有者・権限・祖先の検査は `open` / `with_table` で行う（SEC-1。unix のみ）。root は現在の実効 uid の
+//!   所有で group / other に書き込めないこと（`0o022` が立っていない。0700 と 0755 は受理、0770・0757・1777 は拒否）、
+//!   祖先は root か実効 uid の所有で group / other に書き込めないこと（sticky bit 付きは許す）を、副作用
+//!   （`@lock` の作成）より前に確かめ、違反は `PermissionDenied`。root は `canonicalize` した正規パスと open 時の
+//!   dev / ino を保持し、`lock` と create ゲートの取得ごとに同じ検査を `@lock` / ゲートファイルの作成より前に再実行
+//!   する（`reverify_root`）。権限の基準（厳密な 0700 か現行の `0o022` か）と root の所有者の基準はオーナー判断待ちで、
+//!   現行を保つ（選択肢と影響は `docs/design/image-store-root-trust.md`・#2547）。残る制約: Windows ホストは検査では
+//!   なく `open` が設計上の恒久拒否（#4333）、macOS の拡張 ACL は見ない（根拠は同 doc）。
+//! - 再検査から使用までの差し替え（TOCTOU）は、Linux の x86_64 / aarch64 では root を開いたまま持つ `RootHandle`
+//!   （`root_handle`）の fd 起点の `openat2` / `*at` で閉じる。入口の `reverify_root` が差し替えを検出して拒否し、
+//!   区間内の永続化操作・`usage` の読み取り・`pull` の staging・公開は検査済みの実体にだけ届く。macOS 等の他の unix・
+//!   アーキテクチャはパス起点＋入口の再検査で、「root と祖先は所有者専用」の前提で防ぐ。Linux 5.6 未満など
+//!   `openat2` が使えない環境では `open` が `Unimplemented` で拒否する。
 
 use crate::flock_release::ExplicitUnlockFile;
 #[cfg(any(unix, test))]
@@ -97,21 +91,21 @@ impl ImageStore {
     /// 空の参照テーブルでストアを開く。root は存在するディレクトリ（symlink 不可）でなければならない。
     ///
     /// unix では root が実効 uid の所有で group / other に書き込めず、祖先も root か実効 uid の所有で
-    /// 他者に書き込めない（sticky 付きを除く）ことを要求し、違反は `PermissionDenied`（OCI-7・SEC-1・#2381）。
+    /// 他者に書き込めない（sticky 付きを除く）ことを要求し、違反は `PermissionDenied`（OCI-7・SEC-1）。
     ///
     /// 非 unix（Windows ホスト）は root の検査・副作用より前に設計上の恒久拒否（`FailedPrecondition`・固定 message。
-    /// OCI-7・SEC-1・OCI-5・#2428 の案 C・#4333）。core・CLI は WSL2 ゲスト内で動くため呼び出し元が無い。
+    /// OCI-7・SEC-1・OCI-5・#4333）。core・CLI は WSL2 ゲスト内で動くため呼び出し元が無い。
     pub fn open(root: &Path) -> Result<Self, OciError> {
         Self::with_table(root, ReferenceTable::new())
     }
 
-    /// 既存の参照テーブル（永続化からの読み込み結果。#853 等）でストアを開く。
+    /// 既存の参照テーブル（永続化からの読み込み結果）でストアを開く。
     ///
     /// 非 unix は [`Self::open`] と同じく、最初に設計上の恒久拒否を返す（root は見ない・何も作らない）。
     #[cfg(not(unix))]
     pub fn with_table(root: &Path, table: ReferenceTable) -> Result<Self, OciError> {
         // 副作用（root の検査・ディレクトリ作成・`@lock` の open）より前に Windows ホストを拒否する。
-        // Windows 専用のストア実装は持たない（#4377。#4333 の恒久拒否で到達しなくなった実装を削除済み）。
+        // Windows 専用のストア実装は持たない（#4333 の恒久拒否で到達しない）。
         let _ = (root, table);
         Err(windows_host_rejected())
     }
@@ -330,7 +324,7 @@ pub(super) fn wait_or_timeout(deadline: Instant) -> Result<(), OciError> {
 }
 
 impl ImageStore {
-    /// root と祖先の信頼性を再検査する（`lock` / create ゲートの取得ごと。副作用より前に呼ぶ。#2547・SEC-1）。
+    /// root と祖先の信頼性を再検査する（`lock` / create ゲートの取得ごと。副作用より前に呼ぶ。SEC-1）。
     ///
     /// open 時の dev / ino と食い違えば差し替えとして `Internal`。非 unix は `open` の時点で恒久拒否されるため到達しない（#4333）。
     pub(super) fn reverify_root(&self) -> Result<(), OciError> {
@@ -374,14 +368,13 @@ impl ImageStore {
 const WINDOWS_HOST_REJECTED_MESSAGE: &str =
     "image store is rejected on Windows hosts by design; it runs inside the Linux guest";
 
-/// Windows ホストで `ImageStore` を開こうとしたときの設計上の拒否（OCI-7・SEC-1・OCI-5・#4333・#4377）。
+/// Windows ホストで `ImageStore` を開こうとしたときの設計上の拒否（OCI-7・SEC-1・OCI-5・#4333）。
 ///
-/// core・CLI・supervisor は WSL2 ゲスト内で動く構成（`docs/design/windows-execution-layout.md`・#1415）で、
+/// core・CLI・supervisor は WSL2 ゲスト内で動く構成（`docs/design/windows-execution-layout.md`）で、
 /// Windows ホストで oci のイメージストアを開く設計上の呼び出し元は無い。所有者 SID・DACL の検査も持たないため、
-/// 信頼検査なしにパス起点で動く状態を作らず、副作用の前に `FailedPrecondition` で恒久的に拒否する
-/// （#2428 の案 C。#4181 は not planned）。`Unimplemented` ではなく前提（Linux ゲスト内で動く）の
-/// 不成立を表す。core の `FileStateStore::open`（#4332）と流儀をそろえる。pull 側の非 unix の stub
-/// からも同じ値を返す。
+/// 信頼検査なしにパス起点で動く状態を作らず、副作用の前に `FailedPrecondition` で恒久的に拒否する。
+/// `Unimplemented` ではなく前提（Linux ゲスト内で動く）の不成立を表す。core の `FileStateStore::open` と
+/// 流儀をそろえる。pull 側の非 unix の stub からも同じ値を返す。
 #[cfg(not(unix))]
 pub(super) fn windows_host_rejected() -> OciError {
     OciError::new(
@@ -577,7 +570,7 @@ pub(super) mod test_hook {
     }
 }
 
-// Windows ホストは設計上の拒否（#4333・#2428 案 C）で `ImageStore::open` が開けないため、ストアを開く以下の
+// Windows ホストは設計上の拒否（#4333）で `ImageStore::open` が開けないため、ストアを開く以下の
 // 試験は unix に限る（CI を通すための skip ではなく前提の不成立。拒否そのものは `windows_rejection_tests` が照合する）。
 #[cfg(all(test, unix))]
 mod tests {

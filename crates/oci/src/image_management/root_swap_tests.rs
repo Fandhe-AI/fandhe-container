@@ -3,7 +3,7 @@
 //! `ImageStore::lock` の入口の再検査（`reverify_root`）は差し替えを検出して拒否するが、検査から使用までの
 //! 隙間は検出できない。そこで `RootHandle`（root の fd 起点の `openat2` / `*at`）が、隙間に差し替えが
 //! 入っても差し替え後のディレクトリへ書かず・消さないことを、決定的に差し替えを再現して具体値で照合する。
-//! fd 起点は Linux の x86_64 / aarch64 だけなので、試験も同じ cfg に限る（他の OS は従来のパス起点＋
+//! fd 起点は Linux の x86_64 / aarch64 だけなので、試験も同じ cfg に限る（他の OS はパス起点＋
 //! 入口の再検査で、既存の `oci7_sec1_lock_rejects_swapped_root` が見る）。
 
 #![cfg(all(
@@ -141,7 +141,7 @@ fn oci7_sec1_root_swapped_after_reverify_keeps_inventory_in_verified_root() {
     let _ = fs::remove_dir_all(&moved);
 }
 
-/// OCI-7・SEC-1・#2638: 排他区間の中で root が差し替わった後の削除の復旧（ジャーナルの読み・blob の削除・
+/// OCI-7・SEC-1: 排他区間の中で root が差し替わった後の削除の復旧（ジャーナルの読み・blob の削除・
 /// ジャーナルの消滅）は、検査済みの root にだけ作用し、おとりの同名の blob は内容 `decoy` のまま残る。
 #[test]
 fn oci7_sec1_gc_after_root_swap_touches_only_verified_root() {
@@ -345,9 +345,9 @@ fn oci7_sec1_check_staging_dir_current_rejects_swapped_pull_dir() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// OCI-7・SEC-1・#2694: `begin_pull` の排他区間の直後に root が差し替わっても、staging・pull ディレクトリ・
+/// OCI-7・SEC-1: `begin_pull` の排他区間の直後に root が差し替わっても、staging・pull ディレクトリ・
 /// `@pull.lock` は検査済みの root にだけ作られ、おとりは空のまま。`open_staged_blob` の書き込み先も検査済みの
-/// root の pull ディレクトリ（#2765）で、検証後の読み取り（`open_verified_staged_blob`。#2893）は検査済みの
+/// root の pull ディレクトリで、検証後の読み取り（`open_verified_staged_blob`）は検査済みの
 /// root の検証済み blob を返し（同名のおとりは読まない）、次の `lock` は入口の再検査で `Internal` になる。
 #[test]
 fn oci7_sec1_root_swapped_during_begin_pull_keeps_staging_in_verified_root() {
@@ -519,9 +519,9 @@ fn fetch_setup(label: &str) -> (PathBuf, ImageStore, Vec<u8>) {
     (root, store, b"layer-bytes-for-fetch".to_vec())
 }
 
-/// OCI-7・SEC-1・OCI-1（#2765）: root 全体が `begin_pull` の後・書き込みの前に差し替わっても、fetcher の書き込みは
+/// OCI-7・SEC-1・OCI-1: root 全体が `begin_pull` の後・書き込みの前に差し替わっても、fetcher の書き込みは
 /// 保持している検査済みの pull ディレクトリへ届く。おとりの root は空のまま、完全な内容が `moved` 側に確定し、
-/// 検証・公開も `moved` 側の `blobs/sha256` へ通る（#2694 で残っていた隙間が閉じたことの機械照合）。
+/// 検証・公開も `moved` 側の `blobs/sha256` へ通る。
 #[test]
 fn oci7_sec1_fetch_after_root_swap_writes_into_verified_root() {
     use std::os::unix::fs::MetadataExt;

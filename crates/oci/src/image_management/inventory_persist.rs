@@ -1,60 +1,48 @@
-//! manifest の在庫・タグ・pull リースのディスク永続化（OCI-7・TASK-183 追補・#2380）。
+//! manifest の在庫・タグ・pull リースのディスク永続化（OCI-7・TASK-183 追補）。
 //!
-//! # 役割と呼び出し元
+//! # 役割
 //!
-//! CLI は常駐デーモンを持たない（CORE-1）ため、プロセスが変わるとメモリ上の参照テーブルは失われる。
-//! コンテナ参照（`container_ref_persist`・#2341）に続き、テーブルの残り 3 種、つまり manifest の在庫と構成
-//! （`manifests`）・タグ（`tag_refs`）・pull リース（`pull_leases`）をイメージストア root 直下の
-//! [`IMAGE_INVENTORY_FILE_NAME`] へ保存する。読み込みは `ImageStore::lock` の排他区間に入るたびに
-//! （`store` モジュール）行い、書き込みは在庫・タグ・リースを変えるひとまとまりの操作の入口
-//! （`tag`・`remove`・`prune`・`gc_journal` の復旧・`pull`・`pull_recovery`）が排他区間の中で行う。
-//! これにより、別プロセスの `PullSession` のリースが `image rm` / `image prune` と削除ジャーナルの復旧の
-//! 数え直しに入り、`image tag` のタグがプロセスをまたいで残る。
-//!
-//! コンテナ参照は別ファイル（`@container-refs.json`）のまま分ける。各操作が書き換えるのはどちらか一方の
-//! ファイルだけで、1 操作 = 1 ファイルの原子的な更新で整合を保てるため。
+//! CLI は常駐デーモンを持たない（CORE-1）ため、コンテナ参照（`container_ref_persist`）以外の 3 種
+//! （`manifests`・`tag_refs`・`pull_leases`）を root 直下の [`IMAGE_INVENTORY_FILE_NAME`] へ保存する。
+//! コンテナ参照は別ファイルのまま分け、1 操作 = 1 ファイルの原子的な更新で整合を保つ。
+//! - 読み込み: `ImageStore::lock` の排他区間に入るたび（`store`）。
+//! - 書き込み: 在庫・タグ・リースを変える操作の入口（`tag`・`remove`・`prune`・`gc_journal` の復旧・`pull`・
+//!   `pull_recovery`）が排他区間の中で行う。別プロセスのリースとタグがプロセスをまたいで効く。
 //!
 //! # 書き込みの規約
 //!
-//! 下位の変更メソッド（`register_manifest`・`register_tag`・`acquire_lease` 等）は保存しない。保存するのは
-//! ひとまとまりの操作の入口だけで、手順は「在庫部分の複製を取る → 変更 → `ReferenceTable::persist_inventory`
-//! で 1 回だけ保存 → 失敗したら複製へ戻してエラー」とする。保存先の root は `ImageStore::lock` が区間ごとに
-//! 設定する `journal_root` を使う（単体のテーブルでは `None` で保存しない）。ガードから下位メソッドを直接
-//! 呼んだ変更は保存されず、ファイルがあれば次の排他取得でディスクの内容に置き換わる（試験と `with_table` の
-//! 種入れ用の口。コンテナ参照と同じ扱い）。保存の最後の親ディレクトリ `fsync` だけが失敗した場合は、
-//! ディスクは新しい状態でメモリは戻り、次の排他取得でディスクに揃う。
+//! - 下位の変更メソッド（`register_manifest`・`acquire_lease` 等）は保存しない。入口が「在庫部分の複製 → 変更 →
+//!   `ReferenceTable::persist_inventory` で 1 回保存 → 失敗したら複製へ戻してエラー」を行う。保存先は
+//!   `ImageStore::lock` が設定する `journal_root`（単体のテーブルは `None` で保存しない）。
+//! - ガードから下位メソッドを直接呼んだ変更（試験と `with_table` の種入れ用）は保存されず、次の排他取得で
+//!   ディスクの内容に置き換わる。親ディレクトリ `fsync` だけの失敗は、ディスクが新しくメモリが戻り、次の取得で揃う。
 //!
 //! # 形式と安全性
 //!
-//! JSON（`version`・digest 昇順の `manifests`・`TagKey` 昇順の `tags`・blob 昇順の `leases`）。書き込みは
-//! 一時ファイル → `fsync` → `rename` → （unix は）親ディレクトリの `fsync` で、途中で落ちても古い完全な
-//! ファイルか新しい完全なファイルのどちらかしか読まれない。読み込みは外部入力として扱い、確保の前に
-//! サイズを、蓄積の前に件数を上限検証し、壊れた・矛盾したファイルは fail-closed で拒否する（空として
-//! 扱うとリースや参照が消えて GC が誤削除するため）。タグが在庫に無い manifest を指すファイルは
-//! `register_tag` の不変条件違反として `DataLoss` とする。group / other に書き込み権のあるファイル
-//! （`PermissionDenied`）・symlink・通常ファイル以外（`Internal`）も拒否する。
+//! - 形式: JSON（`version`・digest 昇順の `manifests`・`TagKey` 昇順の `tags`・blob 昇順の `leases`）。
+//!   一時ファイル → `fsync` → `rename` → （unix は）親ディレクトリの `fsync` で、古い完全なファイルか新しい完全な
+//!   ファイルしか読まれない。
+//! - 読み込みは外部入力: 確保の前にサイズ、蓄積の前に件数を上限検証し、壊れた・矛盾したファイルは fail-closed
+//!   （空扱いだとリースや参照が消えて GC が誤削除するため）。在庫に無い manifest を指すタグは `DataLoss`。
+//!   group / other に書き込み権のあるファイルは `PermissionDenied`、symlink・通常ファイル以外は `Internal`。
+//! - root の所有者・権限・祖先は `ImageStore::open` が検査し `lock` と create ゲートの取得ごとに再検査する
+//!   （unix のみ）。ここでは通常ファイル・symlink・権限・dev/ino だけを見る。読み書きは検査済み root のハンドル
+//!   （`root_handle::RootHandle`）起点で、Linux の x86_64 / aarch64 では検査後の root 差し替えが届かない。
 //!
-//! root の所有者・権限・祖先の検査は `ImageStore::open` が行い、`lock` と create ゲートの取得ごとに
-//! 再検査する（#2381・#2547。unix のみ）。root は所有者専用のディレクトリである前提で、ここでは
-//! 通常ファイル・symlink・権限・dev/ino だけを見る。
-//! 読み書きは検査済み root のハンドル（`root_handle::RootHandle`）起点で、Linux の x86_64 / aarch64 では
-//! 検査後に root が差し替えられても差し替え後のディレクトリへ届かない（#2638）。
+//! # 版（v2）
 //!
-//! # 版（v2・#2377）
+//! - 書き込みは常に version 2。manifest ごとに任意の `layer_media_types`（layers と同じ並びの descriptor
+//!   `mediaType`。受理表 `layer::LAYER_MEDIA_TYPES` の閉じた集合）。読み込みは 1 と 2 を受け、v1（または項目なし）は
+//!   未記録（`None`）。未記録のイメージは本番のレイヤー展開（`ImageStore::image_layers`）が `FailedPrecondition` で
+//!   拒否し、再 pull で埋まる。
+//! - `DataLoss`: v1 のファイルに `layer_media_types` がある・件数の不一致・受理表の外の値。version 2 を知らない
+//!   バイナリは `unsupported image inventory file version` で拒否する（fail-closed）。`BYTES_PER_MANIFEST` は受理表の
+//!   最長の mediaType から導く。`rootfs.diff_ids` は在庫に持たず config blob から読み直す（`layers.rs`）。
 //!
-//! 書き込みは常に version 2。manifest ごとに任意の `layer_media_types`（layers と同じ並びの descriptor `mediaType`。
-//! 受理表 `layer::LAYER_MEDIA_TYPES` の閉じた集合）を持てる。読み込みは 1 と 2 を受け、v1（または項目なし）の
-//! manifest は mediaType が未記録（`None`）になる。未記録のイメージは本番のレイヤー展開（`ImageStore::image_layers`）が
-//! `FailedPrecondition` で拒否し、同じイメージの再 pull（公開時の再登録）で埋まる。v1 のファイルに `layer_media_types` が
-//! あるもの・件数の不一致・受理表の外の値は `DataLoss`。旧バイナリは version 2 を `unsupported image inventory file version`
-//! で拒否する（fail-closed。新旧のバイナリで同じ root を共有しない前提）。`BYTES_PER_MANIFEST` は受理表の最長の
-//! mediaType から導く。`rootfs.diff_ids` は在庫に持たず、登録済みの config blob を読み直して得る（`layers.rs`）。
+//! # 既知の残り（REPAIR-3）
 //!
-//! # 既知の残り（実装済みを装わない。REPAIR-3）
-//!
-//! `staging/<pull-id>` が無いのに残った永続化済みのリース（保存の順序「リース解放を保存してからステージングを
-//! 消す」を守る限り通常は生じない）を解放する経路は無い。`recover_stale_pulls` はステージングを手がかりに
-//! 回収するため、その経路が拾えない孤児リースは blob を余分に残す側にだけ作用する。
+//! `staging/<pull-id>` が無いのに残った永続化済みリース（保存順序を守る限り通常は生じない）を解放する経路は無い。
+//! `recover_stale_pulls` はステージングを手がかりにするため、拾えない孤児リースは blob を余分に残す側にだけ作用する。
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,7 +105,7 @@ pub const MAX_IMAGE_INVENTORY_FILE_BYTES: u64 = MAX_IMAGE_MANIFESTS as u64 * BYT
 
 /// 書き込む形式の版。2 は manifest ごとの任意の `layer_media_types` を足した形（#2377）。
 const FORMAT_VERSION: u32 = 2;
-/// 読み込みで受ける最小の版（1 は `layer_media_types` を持たない旧形式。読むと mediaType は未記録になる）。
+/// 読み込みで受ける最小の版（1 は `layer_media_types` を持たない形式。読むと mediaType は未記録になる）。
 const MIN_READ_FORMAT_VERSION: u32 = 1;
 
 fn e(code: OciErrorCode, msg: &'static str) -> OciError {
@@ -807,7 +795,7 @@ fn write_and_rename(root: &RootHandle, tmp: &str, bytes: &[u8]) -> Result<(), Oc
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Windows ホストは設計上 `ImageStore` を開けない（#4333・#2428 案 C。拒否は store.rs の試験が照合）ため、
+    // Windows ホストは設計上 `ImageStore` を開けない（#4333。拒否は store.rs の試験が照合）ため、
     // ストアを開く試験とその補助だけを unix に限る（永続化層の関数だけの試験は全 OS で回す）。
     #[cfg(unix)]
     use crate::image_management::ImageStore;
@@ -833,7 +821,7 @@ mod tests {
     }
 
     /// 試験ごとに一意な一時 root。既存の名前は消さず・辿らず、排他作成（unix は 0700）で作り、
-    /// drop で自分が作ったパスだけを消す（共有部品 `test_root`。#3237・#3506・OCI-7・REPAIR-12）。
+    /// drop で自分が作ったパスだけを消す（共有部品 `test_root`。OCI-7・REPAIR-12）。
     use crate::test_root::TestRoot;
 
     /// 指定パスを第 1 候補に root を排他作成する。既にあれば別名になるため、呼び出し側は返り値を使う。

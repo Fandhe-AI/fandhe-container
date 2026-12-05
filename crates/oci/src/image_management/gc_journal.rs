@@ -1,41 +1,36 @@
-//! 削除ジャーナルと、削除の永続化完了確認・再試行（OCI-7・TASK-183.11.1・MS-4・#851）。
+//! 削除ジャーナルと、削除の永続化完了確認・再試行（OCI-7・TASK-183.11.1・MS-4）。
 //!
 //! `image rm`（完全削除）と `image prune` は、テーブルを変える前に「消す blob の一覧」をジャーナル
-//! （ストア root 直下の `@gc-pending.json`、0600）として永続化する（一時ファイル → fsync → rename →
-//! root の fsync）。blob を unlink し終えたら `blobs/sha256` を fsync し、ジャーナルを削除して root を
-//! fsync する。**この最後の fsync の成功が削除確定のコミット点**で、`api-io-share.md` IO-2 の
-//! fsync 契約（`docs/api/io-barrier.md`）にならう。
-//!
-//! 途中でクラッシュしても、次に [`super::ImageStore::lock`] を取ったとき
-//! （[`ReferenceTable::resume_pending_deletion`]）にジャーナルを読み、**参照を数え直してから**削除を
-//! やり直す。ジャーナルが永続化される前の中断は「削除前」、後の中断は「削除後」の一貫した状態に
-//! 収束する。数え直しで参照・リースが見つかった blob は消さない（余分に残す側にだけ誤る）。
-//! ジャーナルの検証に失敗したら、ファイルに触らず fail-closed（lock 自体を失敗させる）。
-//!
-//! 永続的に消せない blob（symlink・非通常ファイル・`remove_file` が恒久的に失敗する等）で
-//! 新しい削除が恒久的に拒否されないよう、消せなかった blob の再試行には上限
-//! （[`MAX_GC_RETRY_ATTEMPTS`] 回）を設ける。上限に達したらその blob はジャーナルから外して
-//! 孤児として残し（余分に残す側にだけ誤る）、[`DeletionDurability::Abandoned`] で報告する。
-//! 残った孤児ファイルは運用者がストアの `blobs/sha256` から手動で確認・削除する。
-//!
-//! 信頼境界: ジャーナルの読み込みは種別・group/other の書き込み権限・サイズ・件数・未知フィールドを
-//! 検査するが、所有者（uid）は検査しない。ストア root 自体の所有者・権限・祖先の検査は
-//! `ImageStore::open` が行う（#2381。unix のみ）ため、ここでは root が信頼できることを前提とする。
-//! 本モジュールの永続化操作（ジャーナル・一時ファイルの回収・blob の削除と fsync）は検査済み root の
-//! ハンドル（`root_handle::RootHandle`）起点で、Linux の x86_64 / aarch64 では検査後に root が差し替えられても
-//! 差し替え後のディレクトリへ届かない（#2638）。
-//! 書き込み中のクラッシュで残る一時ファイル `@gc-pending.json.tmp-*` は、lock 取得時に回収する。
+//! （root 直下の `@gc-pending.json`、0600）として永続化する（一時ファイル → fsync → rename → root の fsync）。
+//! blob を unlink し終えたら `blobs/sha256` を fsync し、ジャーナルを削除して root を fsync する。
+//! **この最後の fsync の成功が削除確定のコミット点**で、IO-2 の fsync 契約（`docs/api/io-barrier.md`）にならう。
 //!
 //! 呼び出し元: `remove`（`execute_image_rm`）・`prune`（`execute_image_prune`）・`store`（lock 時の再試行）。
 //!
-//! 未実装・保証範囲（実装済みを装わない。REPAIR-3）:
-//! - 保証するのはジャーナルと blob ファイルの unlink の永続化だけである。manifest の在庫・タグ・
-//!   pull リースのテーブル自体はまだメモリ上の別物で、テーブルの永続化は別 issue の担当。
-//!   そのため再試行時の新しいプロセスのテーブルには、ジャーナルの manifest が既に無いことが多い。
-//! - Windows ではディレクトリを std で開けないため、ディレクトリの fsync は行わない（no-op）。
-//!   そのため Windows では削除が完了しても [`DeletionDurability::Confirmed`] は返さず
-//!   [`DeletionDurability::Unconfirmed`] を返す（永続化を確認できていない）。
-//! - コンテナ参照テーブルの未解決（unresolved）参照の考慮は、その永続化が入ってから足す。
+//! # 復旧と再試行
+//!
+//! - クラッシュ後、次に [`super::ImageStore::lock`] を取ったとき（[`ReferenceTable::resume_pending_deletion`]）に
+//!   ジャーナルを読み、**参照を数え直してから**削除をやり直す。永続化前の中断は「削除前」、後の中断は
+//!   「削除後」に収束する。数え直しで参照・リースが見つかった blob は消さない（余分に残す側にだけ誤る）。
+//! - ジャーナルの検証に失敗したら、ファイルに触らず fail-closed（lock 自体を失敗させる）。
+//! - 消せない blob（symlink・非通常ファイル・`remove_file` が恒久的に失敗する等）の再試行は
+//!   [`MAX_GC_RETRY_ATTEMPTS`] 回まで。上限に達した blob はジャーナルから外して孤児として残し、
+//!   [`DeletionDurability::Abandoned`] で報告する（運用者が `blobs/sha256` から手動で確認・削除する）。
+//! - 書き込み中のクラッシュで残る `@gc-pending.json.tmp-*` は、lock 取得時に回収する。
+//!
+//! 信頼境界: ジャーナルの読み込みは種別・group/other の書き込み権限・サイズ・件数・未知フィールドを検査するが、所有者
+//! （uid）は検査しない。root の所有者・権限・祖先の検査は `ImageStore::open` が行う（unix のみ）ため、
+//! ここでは root が信頼できることを前提とする。永続化操作（ジャーナル・一時ファイルの回収・blob の削除と
+//! fsync）は検査済み root のハンドル（`root_handle::RootHandle`）起点で、Linux の x86_64 / aarch64 では
+//! 検査後に root が差し替えられても差し替え後のディレクトリへ届かない。
+//!
+//! # 保証範囲（REPAIR-3）
+//!
+//! - 保証するのはジャーナルと blob ファイルの unlink の永続化。manifest の在庫・タグ・pull リースは
+//!   `@image-inventory.json`、コンテナ参照は `@container-refs.json` に別途永続化される。
+//! - Windows ではディレクトリを std で開けず fsync は no-op のため、削除が完了しても
+//!   [`DeletionDurability::Confirmed`] は返さず [`DeletionDurability::Unconfirmed`] を返す。
+//! - 構成が分からないコンテナ参照（unresolved）が残る間は、数え直しで blob を 1 つも消さない。
 
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
@@ -315,7 +310,7 @@ fn from_raw(raw: RawJournal) -> Result<GcJournal, OciError> {
 /// したがって、クラッシュで復活し得るのは最後に fsync で確定した状態以下の削除意図だけで、消滅の直前に
 /// 確定する状態は墓標（意図なし）である。消滅していない状態は(1)で参照の追加を拒否するので、ジャーナル
 /// 作成後に追加された参照が、復活したジャーナルで消されることはない。別プロセスの復旧も、manifest・
-/// タグ・リースは `@image-inventory.json`（`inventory_persist`・#2380）、コンテナ参照は
+/// タグ・リースは `@image-inventory.json`（`inventory_persist`）、コンテナ参照は
 /// `@container-refs.json` に永続化されて排他取得ごとに読み直されるため、別プロセスのリースや再公開された
 /// blob の参照を数え直しに含め、それらの blob を消さない。
 pub(super) fn journal_exists(root: &RootHandle) -> bool {
@@ -324,8 +319,8 @@ pub(super) fn journal_exists(root: &RootHandle) -> bool {
 
 /// [`journal_exists`] の `Result` 版。root 配下の別マウント（`EXDEV`）だけを `mount_crossing()` として返す。
 ///
-/// stat の失敗は従来どおり存在とみなす（fail-closed）が、`EXDEV` は「ジャーナルがある」ではなく対応外の
-/// 構成なので、"pending deletion" という誤った原因を出さずに原因を示す（OCI-7・SEC-1・ERR-1・#2701）。
+/// stat の失敗は存在とみなす（fail-closed）。ただし `EXDEV` は「ジャーナルがある」ではなく対応外の
+/// 構成なので、"pending deletion" という誤った原因を出さずに原因を示す（OCI-7・SEC-1・ERR-1）。
 pub(super) fn journal_state(root: &RootHandle) -> Result<bool, OciError> {
     match root.stat_name(GC_JOURNAL_FILE_NAME) {
         Ok(None) => Ok(false),
@@ -395,11 +390,10 @@ fn persist_journal(
         }
         Err(PublishError::AfterPublish) if !revoke_on_unsynced => Ok(()),
         Err(PublishError::AfterPublish) => {
-            // rename 済みで root の fsync だけが失敗した。ジャーナルは見えているが、ディレクトリエントリの
-            // 永続化は未確定である。読み戻せても永続化の証明にならないため、削除（テーブル更新・unlink）は
-            // 始めずに必ず Err を返す。取り消しは直接 unlink せず、墓標への置換を確定してから行う
-            // （`remove_journal`）。確定できなければ見えているジャーナルか墓標が残り、変更は拒否され続け、
-            // 次の lock の復旧が片づける（blob は消えないので余分に残す側にだけ誤る）。
+            // rename 済みで root の fsync だけが失敗した。ディレクトリエントリの永続化は未確定で、読み戻せても
+            // 証明にならないため、削除（テーブル更新・unlink）は始めず必ず Err を返す。取り消しは直接 unlink
+            // せず、墓標への置換を確定してから行う（`remove_journal`）。確定できなければジャーナルか墓標が残って
+            // 変更は拒否され続け、次の lock の復旧が片づける（blob は消えないので余分に残す側にだけ誤る）。
             let revoked = remove_journal(root).is_ok();
             let msg = if revoked {
                 "failed to persist gc journal"
@@ -445,8 +439,8 @@ fn publish_journal(root: &RootHandle, bytes: &[u8]) -> Result<(), PublishError> 
 ///
 /// `prefixes` のいずれかで始まる root 直下の通常ファイルだけを消す（symlink・ディレクトリ・固定名の
 /// 本体ファイルは触らない）。対象は GC ジャーナルの一時ファイル（`@gc-pending.json.tmp-*`）と
-/// コンテナ参照テーブルの一時ファイル（`@container-refs.json.tmp-*`。#2379・OCI-7）と在庫ファイルの
-/// 一時ファイル（`@image-inventory.json.tmp-*`。#2380）。いずれも書き手が
+/// コンテナ参照テーブルの一時ファイル（`@container-refs.json.tmp-*`。OCI-7）と在庫ファイルの
+/// 一時ファイル（`@image-inventory.json.tmp-*`）。いずれも書き手が
 /// 排他区間の中でしか作らないため、排他を取った時点で残っているものは中断した書き込みの残骸で、PID の
 /// 生存確認は要らない。走査は 1 回にまとめ、件数は `MAX_CACHE_SCAN_ENTRIES` で打ち切る。
 pub(super) fn reap_stale_tmp(root: &RootHandle, prefixes: &[&str]) {
@@ -743,8 +737,8 @@ impl super::JournalRoot {
     }
 
     /// 読み取り専用 API（`list_images`・`disk_usage`・`ExpandedSizePlan::measure`）用。排他区間のハンドルが
-    /// あれば同じ規則で照合し、無い単体テーブルは従来どおり `root` を検査なしで開く（読み取りのみで、
-    /// 永続化操作は行わないため拒否しない。#2701）。
+    /// あれば同じ規則で照合し、無い単体テーブルは `root` を検査なしで開く（読み取りのみで、
+    /// 永続化操作は行わないため拒否しない）。
     pub(super) fn resolve_read(&self, root: &Path) -> Result<Arc<RootHandle>, OciError> {
         self.resolve_with(root, false)
     }
@@ -837,7 +831,7 @@ impl ReferenceTable {
     /// ストアの排他区間の内側で呼ぶ（[`super::ImageStore::lock`] が取得直後に呼ぶ）。無ければ
     /// `Ok(None)`（費用は stat 1 回）。ジャーナルが信頼できない・壊れているときはファイルに触らず
     /// エラーを返す（fail-closed）。冪等で、片づいた後の 2 回目は `Ok(None)`。`blobs/sha256` が root 配下の
-    /// 別マウントなら、ジャーナルに触れず `FailedPrecondition` で止まる（#2701）。ガードの外の単体テーブルでは、
+    /// 別マウントなら、ジャーナルに触れず `FailedPrecondition` で止まる。ガードの外の単体テーブルでは、
     /// 本番ビルドは `FailedPrecondition` で拒否する。
     pub fn resume_pending_deletion(
         &mut self,
@@ -884,7 +878,7 @@ impl ReferenceTable {
             }
         }
         // untag・manifest 除去を blob の削除より前に永続化する。保存できなければ blob を消さず、ジャーナルを
-        // 残したまま失敗とする（次の lock が同じ復旧をやり直す。fail-closed。#2380・OCI-7）。
+        // 残したまま失敗とする（次の lock が同じ復旧をやり直す。fail-closed。OCI-7）。
         self.persist_inventory(before)?;
         // 数え直し: 構成に含む manifest かリースがある blob は残す。
         // 構成が分からないコンテナ参照が残る間は blob を消さない（#2341・OCI-7）。
@@ -979,9 +973,9 @@ mod tests {
             let p = {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).expect("chmod");
-                // unix の `ImageStore::open` は root を `canonicalize` した正規パスで保持する（#2381）。
+                // unix の `ImageStore::open` は root を `canonicalize` した正規パスで保持する。
                 // macOS の一時ディレクトリ（`/var` → `/private/var` の symlink 配下）では、非正規パスのままだと
-                // 障害注入の照合キーやストアが返すパスとの比較が食い違うため、ストアと同じ正規パスに揃える（#2537）。
+                // 障害注入の照合キーやストアが返すパスとの比較が食い違うため、ストアと同じ正規パスに揃える。
                 fs::canonicalize(&p).expect("canonicalize")
             };
             Root(p)

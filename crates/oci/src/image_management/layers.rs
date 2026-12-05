@@ -1,4 +1,4 @@
-//! `ImageStore` からレイヤー展開に必要な情報（blob・mediaType・diff_id）を引く読み取り口（OCI-7・OCI-1・#2377）。
+//! `ImageStore` からレイヤー展開に必要な情報（blob・mediaType・diff_id）を引く読み取り口（OCI-7・OCI-1）。
 //!
 //! # 役割と呼び出し元
 //!
@@ -11,14 +11,14 @@
 //!
 //! 1. [`ImageStore::lock`] の期限つき排他の中で構成を複製し、**ガードをすぐ手放す**。展開の全体にわたって排他を
 //!    保持しない（呼び出し元が参照を登録済みで、GC から blob は守られる。REPAIR-5）
-//! 2. 在庫に無ければ `NotFound`、`mediaType` が未記録（v1 の在庫・旧経路の登録）なら `FailedPrecondition`
+//! 2. 在庫に無ければ `NotFound`、`mediaType` が未記録（v1 の在庫など）なら `FailedPrecondition`
 //!    （再 pull で埋まる。黙って推測しない）
 //! 3. config blob は検査済み root の fd 起点（`open_cached_blob`）で開き、同じハンドルで信頼条件を確かめ、上限つきで
 //!    1 回だけ読み、**読んだバイト列そのもの**の sha256 を config digest と照合してから `rootfs.diff_ids` を解析する
 //! 4. layers・`mediaType`・`diff_ids` の件数が一致しなければ `DataLoss`
 //!
 //! 返す [`StoredImageLayer::blob_path`] は情報用で、**開くのには使わない**。blob は [`ImageStore::open_verified_layer`]
-//! が fd 起点で開き、同じハンドルで信頼条件・digest・サイズを確かめる（パスの開き直しによる差し替えを避ける。#4283）。
+//! が fd 起点で開き、同じハンドルで信頼条件・digest・サイズを確かめる（パスの開き直しによる差し替えを避ける）。
 //!
 //! エラーメッセージは固定の英語で、パスや OS のエラー文字列を含めない。
 

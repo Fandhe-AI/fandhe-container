@@ -256,7 +256,7 @@ fn journal_for_a(root: &Root) {
     .expect("journal");
 }
 
-/// OCI-7・#2400: 別インスタンス（別プロセス相当）の pull リースは、削除ジャーナルの復旧の数え直しに入り、
+/// OCI-7: 別インスタンス（別プロセス相当）の pull リースは、削除ジャーナルの復旧の数え直しに入り、
 /// そのリースが守る blob を消さない。復旧の untag・manifest 除去は永続化される。
 #[test]
 fn oci7_recovery_counts_other_instances_lease_and_persists_removal() {

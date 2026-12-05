@@ -100,7 +100,7 @@ impl ExpandedSizePlan {
     /// [`MAX_EXPANDED_SCAN_BYTES`] を超えたら `ResourceExhausted`。権限・I/O の失敗は `Internal`。
     /// 非 Unix では blob を安全に開けないため `Unimplemented`（`open_blob_nofollow` と同じ fail-closed）。
     ///
-    /// 読み取りは検査済み root の fd 起点（#2695）。計画を排他区間で取った場合、`root` がその区間の root と
+    /// 読み取りは検査済み root の fd 起点。計画を排他区間で取った場合、`root` がその区間の root と
     /// 別のディレクトリなら `InvalidArgument`（ガードを手放した後に差し替えられたパスを読まない）。
     pub fn measure(&self, root: &Path) -> Result<ExpandedUsage, OciError> {
         let handle = self.root.resolve_read(root)?;

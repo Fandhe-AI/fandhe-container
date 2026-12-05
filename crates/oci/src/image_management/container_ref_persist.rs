@@ -1,38 +1,37 @@
-//! コンテナ参照テーブル（エントリと世代カウンタ）のディスク永続化（OCI-7・TASK-183.8 追補・#2341）。
+//! コンテナ参照テーブル（エントリと世代カウンタ）のディスク永続化（OCI-7・TASK-183.8 追補）。
 //!
 //! # 役割と呼び出し元
 //!
-//! CLI は常駐デーモンを持たない（CORE-1）ため、プロセスが変わると参照テーブルのメモリ上の内容は失われる。
-//! 別プロセスの `image rm` / `image prune` が使用中の manifest を消さないよう、また世代カウンタが 1 から
-//! やり直して過去の世代を再発行しないよう、コンテナ参照の部分だけをイメージストア root 直下の
-//! [`CONTAINER_REFS_FILE_NAME`] へ保存する。読み込みは `ImageStore::lock` の排他区間に入るたびに
-//! （`store` モジュール）、書き込みはコンテナ参照を変える `ImageStore` の入口（`container_ref` / `reconcile`）が
-//! 排他区間の中で行う。
+//! CLI は常駐デーモンを持たない（CORE-1）ため、プロセスが変わると参照テーブルの内容は失われる。別プロセスの
+//! `image rm` / `image prune` が使用中の manifest を消さず、世代カウンタが 1 からやり直さないよう、コンテナ
+//! 参照の部分だけを root 直下の [`CONTAINER_REFS_FILE_NAME`] へ保存する。
+//! - 読み込み: `ImageStore::lock` の排他区間に入るたび（`store` モジュール）。
+//! - 書き込み: コンテナ参照を変える入口（`container_ref` / `reconcile`）が排他区間の中で行う。
 //!
-//! # 永続化しないもの（実装済みを装わない。REPAIR-3）
+//! # 永続化しないもの（REPAIR-3）
 //!
-//! manifest の在庫と構成・タグ・pull リースは、別ファイル `@image-inventory.json` に永続化する（#2380。
-//! `inventory_persist`）。各操作が書き換えるのはどちらか一方のファイルだけで、
-//! 両方を同じ排他区間で読み直す。在庫ファイルが無い（`PullImage` への到達前など、在庫がまだ空）場合などは、
-//! 読み直した直後のエントリがテーブルに無い manifest を指しうる。読み込みでは在庫を確かめない。参照数の集計・未確定の
-//! 一覧・照合・`remove_manifest` の参照確認は manifest の在庫が無くても正しく動く。一方 blob の参照は
-//! manifest の構成から数えるため、在庫に無い manifest への参照は構成が分からず、その manifest だけが
-//! 使う blob を守れない。このため `has_unresolved_container_refs` が真の間は `image rm` / `image prune` が
-//! blob ファイルを一切削除しない（残す側へ倒す。manifest の外し自体は従来どおり）。残ったままの一時ファイル（クラッシュ時の `*.tmp-*`）は、`ImageStore::lock` の
-//! 取得直後（排他区間の中。書き手は排他の中でしか作らないので残っているものは中断の残骸）に通常ファイルだけを回収する（#2379・OCI-7。
-//! 照合 `reconcile_container_refs` も最初に lock を取るので同じ経路で回収される）。読み込みは固定名のファイルしか見ない。
+//! manifest の在庫と構成・タグ・pull リースは別ファイル `@image-inventory.json`（`inventory_persist`）。各操作は
+//! どちらか一方だけを書き換え、両方を同じ排他区間で読み直す。読み込みでは在庫を確かめないため、在庫が空
+//! （`PullImage` への到達前など）だと、読み直した直後のエントリが在庫に無い manifest を指しうる。
+//! - 参照数の集計・未確定の一覧・照合・`remove_manifest` の参照確認は、在庫が無くても正しく動く。
+//! - blob の参照は manifest の構成から数えるため、在庫に無い manifest だけが使う blob は守れない。そこで
+//!   `has_unresolved_container_refs` が真の間は `image rm` / `image prune` が blob ファイルを一切削除しない
+//!   （残す側へ倒す。manifest の外し自体は行う）。
+//! - クラッシュ時の `*.tmp-*` は、`ImageStore::lock` の取得直後（排他区間の中。書き手は排他の中でしか作らない
+//!   ので残りは中断の残骸）に通常ファイルだけを回収する（OCI-7。`reconcile_container_refs` も最初に lock を取る
+//!   ので同じ経路）。読み込みは固定名のファイルしか見ない。
 //!
 //! # 形式と安全性
 //!
-//! JSON（`version`・`next_generation`・id 昇順の `entries`）。書き込みは一時ファイル → `fsync` → `rename`
-//! → （unix は）親ディレクトリの `fsync` で、途中で落ちても古い完全なファイルか新しい完全なファイルの
-//! どちらかしか読まれない。読み込みは外部入力として扱い、確保の前にサイズと件数の上限を検証し、壊れた・
-//! 矛盾したファイルは fail-closed で拒否する（空として扱うと参照が消えて GC が誤削除するため）。
-//! 世代の矛盾（`generation >= next_generation`・重複）は再発行の恐れがあるため `DataLoss` とする。
-//! group / other に書き込み権のあるファイル（`PermissionDenied`）・symlink・通常ファイル以外（`Internal`）も拒否する。
-//! root の所有者・権限・祖先の検査は `ImageStore::open` が行う（#2381。unix のみ）。読み書きは検査済み root の
-//! ハンドル（`root_handle::RootHandle`）起点で、Linux の x86_64 / aarch64 では検査後に root が差し替えられても
-//! 差し替え後のディレクトリへ届かない（#2638。他の OS はパス起点で入口の再検査のみ）。
+//! - 形式: JSON（`version`・`next_generation`・id 昇順の `entries`）。書き込みは一時ファイル → `fsync` →
+//!   `rename` → （unix は）親ディレクトリの `fsync`。途中で落ちても古い完全なファイルか新しい完全なファイルしか読まれない。
+//! - 読み込みは外部入力として扱い、確保の前にサイズと件数の上限を検証し、壊れた・矛盾したファイルは
+//!   fail-closed で拒否する（空として扱うと参照が消えて GC が誤削除するため）。世代の矛盾
+//!   （`generation >= next_generation`・重複）は再発行の恐れがあるため `DataLoss`。group / other に書き込み権の
+//!   あるファイルは `PermissionDenied`、symlink・通常ファイル以外は `Internal` で拒否する。
+//! - root の所有者・権限・祖先の検査は `ImageStore::open` が行う（unix のみ）。読み書きは検査済み root の
+//!   ハンドル（`root_handle::RootHandle`）起点で、Linux の x86_64 / aarch64 では検査後に root が差し替えられても
+//!   差し替え後のディレクトリへ届かない（他の OS はパス起点で入口の再検査のみ）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -491,7 +490,7 @@ fn write_and_rename(root: &RootHandle, tmp: &str, bytes: &[u8]) -> Result<(), Oc
 mod tests {
     use super::*;
     // ストアを開く試験（unix 限定）だけが使う道具。Windows ホストは設計上 `ImageStore` を開けない
-    // （#2428 の案 C・#4333・OCI-5・OCI-7。拒否は store.rs の `windows_rejection_tests` が具体値で照合）。
+    // （#4333・OCI-5・OCI-7。拒否は store.rs の `windows_rejection_tests` が具体値で照合）。
     #[cfg(unix)]
     use crate::image_management::root_handle::rh;
     #[cfg(unix)]
@@ -634,7 +633,7 @@ mod tests {
         let _ = fs::remove_dir_all(r);
     }
 
-    /// OCI-7・#2341: 解除した ID の再登録は過去の世代を再発行せず、旧世代の解除は効かない。
+    /// OCI-7: 解除した ID の再登録は過去の世代を再発行せず、旧世代の解除は効かない。
     #[cfg(unix)]
     #[test]
     fn oci7_generation_is_not_reissued_after_reopen() {

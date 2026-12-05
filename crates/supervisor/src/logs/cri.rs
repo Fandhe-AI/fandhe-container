@@ -250,6 +250,9 @@ pub struct CriFileSink {
     /// ストリームごとに、最後に書いたレコードが `P` か（閉じていない行がある。添字は [`stream_slot`]）。
     /// 書き込みの間も保持する。ロックの順は `open_lines` → `inner`。
     open_lines: Mutex<[bool; 2]>,
+    /// `inner` の失敗コードの写し（`inner` の下で更新する）。書き手が FS の中で `inner` を持ったままでも
+    /// [`LogSink::failure_code`] が待たずに読めるようにする。
+    failure: Mutex<Option<ErrorCode>>,
     /// 開いたパス（`reopen` が同じパスを開き直す。`ReopenContainerLog`。CRI-2・#4652）。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     path: std::path::PathBuf,
@@ -303,10 +306,10 @@ enum Inner {
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         id: FileId,
     },
-    /// 失敗状態に固定された（最初のエラーコードを持つ。`reopen` が解除する）。
+    /// 失敗状態に固定された（最初のエラーコードは `failure` に持つ。`reopen` が解除する）。
     // 非 unix では `open` が常に失敗し、この状態を作る経路が無い。
     #[cfg_attr(not(unix), allow(dead_code))]
-    Failed(ErrorCode),
+    Failed,
 }
 
 /// ファイルの同一性（`st_dev`, `st_ino`）。
@@ -815,6 +818,7 @@ impl CriFileSink {
                 id,
             }),
             open_lines: Mutex::new([false; 2]),
+            failure: Mutex::new(None),
             path,
             max_bytes,
             notices: std::sync::atomic::AtomicU64::new(0),
@@ -827,7 +831,8 @@ impl CriFileSink {
     /// 状態は `Mutex<Inner>` の下にあるため、書き込みの失敗の記録と `reopen` の差し替えは同じ境界で直列化される）。
     #[cfg(unix)]
     fn enter_failed(&self, inner: &mut Inner, code: ErrorCode) {
-        *inner = Inner::Failed(code);
+        *inner = Inner::Failed;
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
         self.notices
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         report_destination_failure(1, code);
@@ -870,7 +875,7 @@ impl CriFileSink {
                 *remaining -= need;
                 Ok(())
             }
-            Inner::Failed(_) => Err(internal("cri log sink is in failed state")),
+            Inner::Failed => Err(internal("cri log sink is in failed state")),
         }
     }
 
@@ -997,7 +1002,7 @@ impl CriFileSink {
             // `Failed` では旧 writer は drop 済み（flock も外れている）なので、別 inode と同じ手順で開き直す（開き直しは
             // 失敗状態の解除が目的のため、ここで断らない）。
             if !writes_to(&guard, id) {
-                if matches!(&*guard, Inner::Failed(_)) {
+                if matches!(&*guard, Inner::Failed) {
                     return Ok(Some(None));
                 }
                 return Err(unopenable());
@@ -1189,6 +1194,7 @@ impl CriFileSink {
                     id,
                 };
                 old = Some(std::mem::replace(guard, new_state));
+                *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
             }
         });
         // 旧 writer は呼び出し元が応答の後に drop し、そこで旧 fd の flock が外れる（flush 済みで書き込みは起きない）。
@@ -1304,7 +1310,7 @@ impl LogSink for CriFileSink {
                 }
                 Ok(())
             }
-            Inner::Failed(_) => Err(internal("cri log sink is in failed state")),
+            Inner::Failed => Err(internal("cri log sink is in failed state")),
         }
     }
 
@@ -1392,11 +1398,7 @@ impl LogSink for CriFileSink {
     }
 
     fn failure_code(&self) -> Option<ErrorCode> {
-        match &*self.inner.lock().unwrap_or_else(PoisonError::into_inner) {
-            Inner::Failed(code) => Some(*code),
-            #[cfg(unix)]
-            Inner::Active { .. } => None,
-        }
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -2374,7 +2376,7 @@ mod tests {
                     let m = writer.get_ref().metadata().expect("fstat");
                     (m.dev(), m.ino())
                 }
-                Inner::Failed(_) => panic!("must be active"),
+                Inner::Failed => panic!("must be active"),
             };
             assert_eq!((dev, ino), (at_path.dev(), at_path.ino()));
             assert_eq!(at_path.nlink(), 1, "no temporary name or hard link");
@@ -3071,7 +3073,7 @@ mod tests {
             sink.append(StreamKind::Stdout, b"a").expect("append");
             let remaining = |s: &CriFileSink| match &*s.inner.lock().expect("lock") {
                 Inner::Active { remaining, .. } => *remaining,
-                Inner::Failed(_) => u64::MAX,
+                Inner::Failed => u64::MAX,
             };
             assert_eq!(remaining(&sink), 42);
             sink.faults.flush.store(true, Ordering::SeqCst);
@@ -3283,7 +3285,7 @@ mod tests {
         fn cri2_file_sink_fails_closed_after_write_error() {
             let t = Tmp::new("fail");
             let sink = CriFileSink::open(&t.log("0.log")).expect("open");
-            *sink.inner.lock().expect("lock") = Inner::Failed(ErrorCode::Internal);
+            *sink.inner.lock().expect("lock") = Inner::Failed;
             assert!(sink.append(StreamKind::Stdout, b"x").is_err());
             assert!(sink.flush().is_err());
             let lf = sink.append(StreamKind::Stdout, b"a\nb");

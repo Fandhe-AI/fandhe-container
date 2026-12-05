@@ -852,7 +852,7 @@ pub trait LogSink: Send + Sync {
     }
 
     /// この sink が自分で失敗状態に固定されているときの最初のエラーコード（CRI ログの [`cri::CriFileSink`] が返す。
-    /// 開き直しで解除される。試験での観測用。既定は `None`）。
+    /// 開き直しで解除される。既定は `None`）。列つきの sink は捕捉スレッドから呼ぶため、書き込みを待たずに返す。
     fn failure_code(&self) -> Option<fandhe_container_core::traits::ErrorCode> {
         None
     }

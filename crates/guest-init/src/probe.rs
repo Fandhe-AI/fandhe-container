@@ -55,7 +55,8 @@ pub enum TestMode {
 
 /// コマンドラインの試験モードを復号する（`/proc/cmdline` は untrusted）。
 ///
-/// コマンドラインに予約キー `fandhe.guest-test=virtiofs-io` のトークンがちょうど 1 個あるときだけ有効にする。
+/// 予約キー `fandhe.guest-test=` のトークンがちょうど 1 個あり、値が `virtiofs-io`（`VirtiofsIo`）か
+/// `virtiofs-link`（`VirtiofsLink`）のときだけ有効にする。
 /// ホストの `reject_reserved_keys` が `fandhe.` 始まりの利用者指定を拒否するため、利用者は注入できず、有効に
 /// できるのはホストのコードが `VmConfigSpec::with_guest_test` を呼んだときだけ。未知の値・重複は
 /// fail-closed でプローブを走らせない（`TestMode::Invalid`）。

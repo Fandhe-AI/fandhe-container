@@ -1,121 +1,24 @@
 //! `ContainerRuntime` アダプタ: core からの型つきの create / start / stop 要求を `fandhe-container-platform-macos`
-//! の VM 起動へ委譲し、失敗を plugin のエラーフレームへ写す（TASK-115.3・#387・#4691。
-//! PLUG-1・MAC-1・ERR-1・REPAIR-2・REPAIR-3・REPAIR-5・REPAIR-12）。
+//! の VM 起動へ委譲し、失敗を plugin のエラーフレームへ写す（TASK-115.3。
+//! PLUG-1・MAC-1・ERR-1・REPAIR-2・REPAIR-3・REPAIR-5・REPAIR-12）。設計は docs/design/plugin-backend-wiring.md 4.3。
 //!
 //! 呼び出し元: `main.rs` が [`MacosRuntimeAdapter`] を [`crate::frame_loop::serve_typed_until`] の
-//! `TypedRequestHandler` として渡す。フレームと本体（[`RuntimeRequest`] / [`RuntimeResponse`]。core の proxy
-//! 〔`crates/core/src/plugin_backend/runtime_proxy.rs`〕と同じ型）の復号・符号化は共有の受信ループが担い、
-//! 本モジュールは「要求 → platform-macos の関数呼び出し → 応答 / [`PluginError`]」だけを担う。呼び出し先の VM 操作は
-//! [`MacosBackend`] 越しにし、実 VM を起動できない 3 OS の CI でも偽実装でテストできるようにする。
+//! `TypedRequestHandler` として渡す。フレームと本体（[`RuntimeRequest`] / [`RuntimeResponse`]）の復号・符号化は
+//! 共有の受信ループが担い、本モジュールは「要求 → platform-macos の関数呼び出し → 応答 / [`PluginError`]」だけを担う。
+//! VM 操作は [`MacosBackend`] 越しにし、実 VM を起動できない 3 OS の CI でも偽実装でテストできるようにする。
 //!
-//! # 操作（docs/design/plugin-backend-wiring.md 4.3。#2232 のオーナー判断・#4691）
-//!
-//! | 要求 | 成功応答 |
-//! | ---- | -------- |
-//! | `Create` | `Status`（`created`・pid / 終了コードなし・instance） |
-//! | `Start` | `Status`（`running`） |
-//! | `Stop` | `Status`（`stopped`。登録を外す） |
-//! | `Ping` | `Pong` |
-//! | `Kill`・`Delete`・`State` | Error `UNIMPLEMENTED`（`operation is not implemented`。#4692 以降） |
-//!
-//! - create は bundle の `config.json` の `mounts[]` を分類し（下の節）、kernel・initrd は固定の配置
-//!   （[`GUEST_KERNEL_PATH`]・[`GUEST_INITRD_PATH`]）、cmdline は固定の [`GUEST_CMDLINE`] で VM 構成を作って登録する。
-//!   rootfs・process 等の他の欄は読まない（VM はゲストカーネルを起動するだけで、コンテナの実行は未実装。REPAIR-3）。
-//! - instance は要求に値があればそれを、`null` なら本 plugin が 1 から順に割り当てた値を、以後の status 応答で返す。
-//!   annotations は検証済みの値を受けるが、返す欄が `StatusBody` に無いため保持しない。
-//! - stop は協調停止（[`PLUGIN_STOP_GRACE`] 待って強制停止）。ゲストへ任意のシグナルを送る経路も猶予を変える経路も
-//!   無いため、この動きと一致する指定（`signal` が SIGTERM・`grace_ms` が [`PLUGIN_STOP_GRACE`]）だけを受け、
-//!   ほかは副作用の前に Error `UNIMPLEMENTED`（`only SIGTERM with a 5000 ms grace period is supported`）で断る。
-//!   delete が無いため stop が資源をすべて手放す。
-//! - `Ping`（TASK-115.5・#389）は登録簿・バックエンド・ファイルシステムに触れず即応答し、`plugin.op` 計測の対象外。
-//!   フレームループは単一スレッドで要求を順次処理するため、先行要求の処理中は完了後に応答する。
-//!
-//! # `mounts[]` の分類（4.3。2026-12-01 の開発者判断）
-//!
-//! | 項目 | 扱い |
-//! | ---- | ---- |
-//! | `type` が `bind`、または `options` に `bind` / `rbind` | Error `UNIMPLEMENTED`（`bind mounts are not supported on macOS yet`） |
-//! | `type` が [`GUEST_PROVIDED_MOUNT_TYPES`] のいずれか | ゲスト側が自分で用意する種類として、ホスト側では共有せず通す |
-//! | それ以外の `type`・`type` なし | Error `UNIMPLEMENTED`（`mount type is not supported`） |
-//!
-//! bind をホストから共有してゲスト内へ写す経路（virtiofs のマウント先 `/mnt/fandhe/...`・コンソールログで結果を
-//! 確かめる既存の決まり）は、インスタンスの状態ディレクトリが本 plugin に無いため後続に回した。黙って通すと
-//! create は成功するのにコンテナからマウントが見えないため、固定の文言で断る（REPAIR-3・SEC-4）。
-//! `config.json` の大きさ・件数の上限は core の `oci_runtime::config` と同じ値（[`CONFIG_MAX_BYTES`] ほか）。
-//!
-//! # エラー対応表（[`to_plugin_error`] が唯一の変換箇所）
-//!
-//! | platform-macos | `PluginErrorCode` |
-//! | -------------- | ----------------- |
-//! | `Config`（既定） | `INVALID_ARGUMENT` |
-//! | `Config`: `PathIo`・`UrlConversion`・`DiskAttachment`・`ConsoleLogOpen`・`ConsoleLogWriter`・`ConsoleLogRotation`・`ConsoleLogRemove` | `INTERNAL` |
-//! | `Config`: `ConsoleLogNotOwned`・`ConsoleLogInsecureMode`・`ConsoleLogParentWorldWritable` | `PERMISSION_DENIED` |
-//! | `Config`: `ConsoleLogInUse` | `FAILED_PRECONDITION` |
-//! | `Config`: `SharedDirScanTimeout` | `TIMEOUT` |
-//! | `Vm`: `VirtualizationUnsupported`・`InvalidConfiguration`・`InvalidState` | `FAILED_PRECONDITION` |
-//! | `Vm`: `InvalidTimeout` | `INVALID_ARGUMENT` |
-//! | `Vm`: `StartFailed`・`StopFailed` | `INTERNAL` |
-//! | `Vm`・`GuestMount`: `Timeout`、`Vm`: `Cancelled` | `TIMEOUT` |
-//! | `Vm::CallbackLost`・`GuestMount::VmStopped`・`GuestMount::ReportChannelClosed` | `UNAVAILABLE` |
-//! | `GuestMount::Failed`・`InvalidReport` | `INTERNAL` |
-//! | `VirtiofsIo::Protocol` | 同名コードへ 1:1（`resource_exhausted` は `FAILED_PRECONDITION`） |
-//! | `VirtiofsIo::ReadOnlyShare` | `FAILED_PRECONDITION` |
-//! | `VirtiofsIo::InFlightLimitTooSmall`・`InvalidReconnectPolicy` | `INVALID_ARGUMENT` |
-//! | `VirtiofsIo::ConnectionLost`・`ReconnectFailed` | 未永続化 write があれば `DATA_LOSS`、なければ `UNAVAILABLE` |
-//! | 上記以外・将来追加分 | `INTERNAL`（fail-closed） |
-//! | [`BackendError::UnsupportedHost`] | `UNIMPLEMENTED` |
-//! | [`BackendError::LaunchTimedOut`]・create の検証の期限超過 | `TIMEOUT` |
-//! | [`BackendError::LaunchNotStarted`]・create の検証の作業枠が埋まっている | `UNAVAILABLE` |
-//! | create の検証の作業スレッドを起こせない・異常終了した | `INTERNAL` |
-//!
-//! message は先頭に元の `code()` を付ける（core が元の分類を区別できる）。`Config` 系は `message()` が要求由来の
-//! パスを埋め込むため使わず固定文言にする（入力の反射防止）。`GuestMount` 系も共有タグを含むため固定文言にする。
-//! `VirtiofsIo` 系（共有タグ・相手由来の本文を含む）と将来追加される分類も固定文言にする。`message()` を
-//! そのまま載せるのは `Vm` 系（操作名・VM 状態・期限・VZ の NSError の domain / code で、要求由来の値を含まない）だけ。
-//! アダプタ自身の検証エラー（`config.json` の読み取り・分類）も固定文言のみで、パスや type の値を含めない。
-//!
-//! # 取り消せない OS 呼び出しの隔離（REPAIR-5）
-//!
-//! ファイルシステムに触れる処理（create の `config.json` の読み取りと kernel・initrd の検証、start の `Vm::launch`）は
-//! 応答しないファイルシステム（NFS・autofs 等）の上で 1 回の OS 呼び出しが戻らないことがある。これらは
-//! [`crate::isolate::run`] で作業スレッドへ隔離し、要求処理スレッドは [`CREATE_VALIDATION_TIMEOUT`]・
-//! [`LAUNCH_TOTAL_TIMEOUT`] だけ待って `TIMEOUT` を返す。戻らない作業スレッドは残るが数を上限で抑え
-//! （[`crate::isolate::MAX_WORKERS`]。create 用・launch 用で別々に 4、合計 8）、上限に達した側は新しい
-//! 処理を開始せず `UNAVAILABLE` で拒否する。start の期限超過は VM が作られ得るため停止未確認
-//! （`LaunchFailed`）として扱う。stop は VM キューへの期限つき要求だけでファイルシステムに触れない。
-//!
-//! start の期限超過時は取り消しフラグを立て、作業スレッド側の `Vm::launch_cancellable` が「構成構築後・
-//! VM 生成前」と「VM 生成後・開始要求前」に確認して起動を中止する。確認点の間は取り消せず、その場合に完成した
-//! `Vm` は作業スレッド側で drop されて停止要求が走る（完了は確認できないため `LaunchFailed` の扱いは変えない）。
-//!
-//! # 運用上の制約（挙動は fail-closed。REPAIR-3）
-//! - 停止要求が VM の `Error` 状態で拒否された VM（停止未確認）と `LaunchFailed` は登録に残り、同時実行上限
-//!   （停止待ち 2 秒では 1）に算入される。そのため以後の `start` は plugin プロセスを再起動するまで
-//!   `FAILED_PRECONDITION` で拒否される（回復手順は plugin の再起動）。Virtualization.framework が `Error` から
-//!   `Stopped` へ自発的に遷移するかは実機未確認で、遷移すれば `stop` の再試行で登録が外れる。
-//! - フレームループが異常終了した場合の終了コードは、停止できない VM が残っていても 4（`main.rs`）。残った
-//!   VM の数は stderr の `plugin.cleanup` 行の `remaining` に出る。
-//! - 期限超過で残った作業スレッドが Virtualization.framework の呼び出し中に `main` が戻った場合（プロセス
-//!   終了）の挙動は実機未確認。
-//!
-//! # 未実装範囲（実装済みを装わない。REPAIR-3）
-//! - kill / delete / state（W9 #4692 以降）。コンソールログの削除（`VmConfigSpec::remove_console_logs`）は delete の
-//!   実装時に呼ぶ予定。
-//! - bind の共有（上の節）・rootfs ブロックデバイス・CPU / メモリ指定・ゲスト内でのコンテナの実行。
-//! - VM が作られ得た起動失敗（`VmError::StartFailed`・`GuestMount` 等）の後の `start` 再試行は拒否する
-//!   （VM 生成前に確定した失敗〔`UnsupportedHost`・構成エラー〕は `Created` のまま再試行・`stop` を許す。
-//!   失敗した VM の停止は非同期で完了を確認できず、VM が重複し得るため。
-//!   `stop` も拒否し、同じ ID の再作成を許さない。登録は plugin プロセス終了まで残る）。同時実行 VM 数は
-//!   [`SHUTDOWN_BUDGET`] 内に逐次停止できる数から 1 台分の処理余裕を引いた数（停止待ち 2 秒なら 1）に制限する。
-//!   停止できず残った VM は `stop_all` の `remaining` として報告し、回収は `Vm` の drop 停止要求（非同期）と
-//!   core の終了処理に委ね、完了は保証しない。
-//! - 1 コンテナ = 1 VM。MAC-4 は確定（既定は常駐 VM 共用 + 軽量プロセス分離）だが、既定方式は未実装（TASK-191。
-//!   設計の確定は #1905）。状態はプロセス内メモリのみ（都度起動モードでは引き継げない）。
-//! - VM 操作の期限は core 側 RPC・都度起動の合計期限（10 秒）と終了猶予（5 秒）に収まる固定値
-//!   （[`LAUNCH_START_TIMEOUT`] 等・[`SHUTDOWN_BUDGET`]）。既定の `OpTimeouts` は使わない。
-//! - `stop` 操作は協調停止（[`MacosBackend::stop_graceful`]。[`PLUGIN_STOP_GRACE`] 5 秒待って、止まらなければ
-//!   破壊的な停止へ切り替える。MAC-4・TASK-191・#2270）。`stop_all`（終了時の一括停止）は [`SHUTDOWN_BUDGET`] 4 秒と
-//!   `max_running` が破壊的な停止の所要を前提にするため、破壊的な停止だけを行う。
+//! # 操作と契約（詳細は各関数の doc）
+//! - `Create` は `created`・`Start` は `running`・`Stop` は `stopped`（登録を外す）の `Status` を返す。`Ping`（TASK-115.5）は `Pong`
+//! - `Kill`・`Delete`・`State` は Error `UNIMPLEMENTED`（`operation is not implemented`。W9 #4692 以降）
+//! - create は `mounts[]` を分類し、bind は断る（SEC-4）。rootfs・process は読まず、コンテナの実行は未実装（REPAIR-3）
+//! - stop は協調停止だけを受け、それと一致しない `signal`・`grace_ms` は副作用の前に断る（MAC-4・TASK-191）
+//! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
+//! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
+//!   埋まっていれば `UNAVAILABLE`。start の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）（REPAIR-5）
+//! - 停止未確認の VM は登録に残る。同時実行上限に算入され、停止できないまま残れば `plugin.cleanup` の `remaining` に出る（REPAIR-3）
+//! - 未実装: コンソールログの削除（delete 時）・bind の共有・rootfs ブロックデバイス・CPU / メモリ指定・ゲスト内のコンテナ実行。
+//!   1 コンテナ = 1 VM で、MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
+//! - 実機未確認: 期限超過で残った作業スレッドが Virtualization.framework の呼び出し中にプロセスが終了した場合の挙動
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -136,7 +39,7 @@ use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use crate::frame_loop::TypedRequestHandler;
 use crate::isolate::{self, IsolateError, Workers};
 
-/// ゲストカーネルの固定の配置（4.3。既存の決まりが無いため新設。2026-12-01 の開発者判断）。
+/// ゲストカーネルの固定の配置（4.3）。
 pub const GUEST_KERNEL_PATH: &str = "/usr/local/libexec/fandhe-container/guest/Image";
 /// ゲスト initrd の固定の配置（`make guest-initrd-build` の出力を置く先。4.3）。
 pub const GUEST_INITRD_PATH: &str = "/usr/local/libexec/fandhe-container/guest/initrd.img";
@@ -161,7 +64,7 @@ pub const MAX_CONTAINERS: usize = 64;
 pub const LAUNCH_START_TIMEOUT: Duration = Duration::from_secs(3);
 /// 同 `stop` 完了待ち。停止はゲスト mount 待ちの失敗後始末と終了時停止でも使う。
 pub const LAUNCH_STOP_TIMEOUT: Duration = Duration::from_secs(2);
-/// `stop` 操作の協調停止の猶予（ゲストが電源断するのを待つ上限。MAC-4・TASK-191・#2270）。超えたら破壊的な
+/// `stop` 操作の協調停止の猶予（ゲストが電源断するのを待つ上限。MAC-4・TASK-191）。超えたら破壊的な
 /// 停止（[`LAUNCH_STOP_TIMEOUT`] の期限つき）へ切り替える。停止要求の発行（状態照会の期限
 /// [`LAUNCH_STATE_QUERY_TIMEOUT`]）+ 猶予 + 強制停止が、10 秒の RPC 期限に収まる固定値で、ゲスト init の最悪
 /// （約 4 秒）より長い。`Vm::shutdown` の既定 30 秒は共用 VM の経路（G14・#2281）で使う。
@@ -223,7 +126,7 @@ pub trait MacosBackend {
     /// 期限つきで VM を停止する（破壊的な停止）。
     fn stop(&self, handle: &Self::Handle) -> Result<(), BackendError>;
     /// ゲストへ協調停止を要求し、[`PLUGIN_STOP_GRACE`] 内に止まらなければ [`MacosBackend::stop`] 相当へ
-    /// 切り替える（MAC-4・#2270）。既定の実装は破壊的な停止だけを行う（協調停止を持たない偽実装向け）。
+    /// 切り替える（MAC-4）。既定の実装は破壊的な停止だけを行う（協調停止を持たない偽実装向け）。
     /// 最悪の所要は [`PLUGIN_STOP_GRACE`] + [`LAUNCH_STOP_TIMEOUT`] + 要求の発行。
     fn stop_graceful(&self, handle: &Self::Handle) -> Result<(), BackendError> {
         self.stop(handle)
@@ -255,7 +158,7 @@ impl BackendError {
     /// 停止済みとして登録を外す（TASK-115.3・MAC-1）。停止完了を確認できるのは `Stopped` だけで、
     /// `Error` を含む他の状態は停止を確認できないため false（登録を残し、`stop` は失敗、`stop_all` は
     /// `remaining` に数える。停止未確認を成功扱いしない。REPAIR-3）。`Error` の VM が `Stopped` へ
-    /// 遷移した後の `stop` 再試行で登録が外れる。
+    /// 遷移した後の `stop` 再試行で登録が外れる。遷移するかは実機未確認。
     fn is_already_halted(&self) -> bool {
         use fandhe_container_platform_macos::vm::VmState;
         matches!(
@@ -360,7 +263,7 @@ impl MacosBackend for PlatformBackend {
     }
 
     fn stop_graceful(&self, handle: &Self::Handle) -> Result<(), BackendError> {
-        // どの経路で止まったか（`ShutdownOutcome`）は、plugin の応答には載せない（観測は #2282 の実機確認で
+        // どの経路で止まったか（`ShutdownOutcome`）は plugin の応答に載せない（観測は #2282 の実機確認で
         // 必要になった時点で OpEvent 等へ足す。REPAIR-4）。
         handle
             .shutdown()
@@ -520,6 +423,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// [`SHUTDOWN_BUDGET`] 内で [`Self::stop_all_within`] を行う。
     ///
     /// `Vm` の `Drop` は停止を要求するだけで待たないため、接続終了時に `main.rs` が明示的に呼ぶ。
+    /// 破壊的な停止だけを行う（`SHUTDOWN_BUDGET` 4 秒と `max_running` が破壊的な停止の所要を前提にするため。MAC-4）。
     pub fn stop_all(&mut self) -> StopAllSummary {
         self.stop_all_within(SHUTDOWN_BUDGET)
     }
@@ -572,8 +476,10 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     }
 
     /// 同時に実行できる VM 数の上限。[`SHUTDOWN_BUDGET`] 内で逐次停止できる数から 1 台分の処理余裕を引いた数
-    /// （最低 1。停止待ちが 0 なら制限しない）。余裕を引くのは、先の停止が期限ぎりぎりまでかかっても
-    /// `stop_all_within` が最後の VM の停止を試みられる（残り時間が停止待ち以上になる）ようにするため（REPAIR-5）。
+    /// （最低 1。停止待ちが 0 なら制限しない。停止待ち 2 秒では 1）。余裕を引くのは、先の停止が期限ぎりぎりまで
+    /// かかっても `stop_all_within` が最後の VM の停止を試みられる（残り時間が停止待ち以上になる）ようにするため
+    /// （REPAIR-5）。停止未確認の VM（`LaunchFailed`・`Error` 状態で停止を拒否された VM）は登録に残って算入される。
+    /// そのため以後の `start` は plugin プロセスを再起動するまで `FAILED_PRECONDITION` で拒否される（REPAIR-3）。
     fn max_running(&self) -> usize {
         let per_stop = self.backend.stop_timeout().as_millis();
         if per_stop == 0 {
@@ -585,6 +491,13 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             .max(1)
     }
 
+    /// bundle を検証して VM 構成を登録する（VM は起動しない）。
+    ///
+    /// - 構成: kernel・initrd は固定の配置（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）、cmdline は `GUEST_CMDLINE`
+    /// - 読まないもの: rootfs・process 等。VM はゲストカーネルを起動するだけで、コンテナの実行は未実装（REPAIR-3）
+    /// - instance: 要求に値があればそれを、`null` なら 1 から順に割り当てた値を、以後の status 応答で返す
+    /// - annotations: 検証済みの値を受けるが、返す欄が `StatusBody` に無いため保持しない
+    /// - 検証の期限: `CREATE_VALIDATION_TIMEOUT` を超えたら `TIMEOUT`。作業枠が埋まっていれば `UNAVAILABLE`（REPAIR-5）
     fn create(&mut self, body: CreateBody) -> Result<RuntimeResponse, PluginError> {
         let CreateBody {
             id,
@@ -648,6 +561,11 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         Ok(status(id, RuntimeState::Created, instance))
     }
 
+    /// 登録済みの VM を起動する（`Vm::launch` は作業スレッドへ隔離し、`LAUNCH_TOTAL_TIMEOUT` だけ待つ）。
+    ///
+    /// - 期限超過: `TIMEOUT`。VM が作られ得るため停止未確認（`LaunchFailed`）として扱う（REPAIR-5）
+    /// - 作業枠: create 用・launch 用で別々に 4（合計 8。`isolate::MAX_WORKERS`）。埋まっていれば `UNAVAILABLE`
+    /// - 同時実行数: `max_running` を超えると `FAILED_PRECONDITION`
     fn start(&mut self, body: IdBody) -> Result<RuntimeResponse, PluginError> {
         let running = self
             .entries
@@ -671,11 +589,10 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 "too many running VMs",
             ));
         }
-        // VM が作られ得た失敗は LaunchFailed にして再試行を拒否する（失敗した VM の停止は非同期で完了を
-        // 確認できず、再試行すると VM が重複し得るため。後始末は backend.launch が担う）。LaunchFailed は
-        // 上の上限判定にも算入する（停止未確認の VM を除外して別 ID を起動すると終了予算を超える。REPAIR-5）。
-        // VM 生成前に確定した失敗（非 macOS・構成エラー等）は Created のまま残し、修正後の再試行と
-        // stop による登録解除を許す（REPAIR-3）。
+        // VM が作られ得た失敗は LaunchFailed にして再試行を拒否する（停止は非同期で完了を確認できず、再試行すると
+        // VM が重複し得る。後始末は backend.launch が担う）。上限判定にも算入する（除外すると別 ID の起動で
+        // 終了予算を超える。REPAIR-5）。VM 生成前に確定した失敗（非 macOS・構成エラー等）は Created のまま残し、
+        // 再試行と stop による登録解除を許す（REPAIR-3）。
         match self.backend.launch(&entry.spec) {
             Ok(handle) => {
                 entry.state = State::Running(handle);
@@ -690,7 +607,11 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         }
     }
 
-    /// 協調停止で止めて登録を外す。協調停止と一致しない `signal`・`grace_ms` は副作用の前に断る（モジュール doc）。
+    /// 協調停止で止めて登録を外す。delete が無いため stop が資源をすべて手放す。
+    ///
+    /// ゲストへ任意のシグナルを送る経路も猶予を変える経路も無い。この動きと一致する指定（`signal` が SIGTERM・
+    /// `grace_ms` が `PLUGIN_STOP_GRACE`）だけを受け、ほかは副作用の前に Error `UNIMPLEMENTED`
+    /// （`only SIGTERM with a 5000 ms grace period is supported`）で断る（MAC-4・TASK-191）。
     fn stop(&mut self, body: StopBody) -> Result<RuntimeResponse, PluginError> {
         if body.signal.get() != STOP_SIGNAL_SIGTERM
             || u128::from(body.grace_ms.get()) != PLUGIN_STOP_GRACE.as_millis()
@@ -729,7 +650,8 @@ impl<B: MacosBackend> TypedRequestHandler for MacosRuntimeAdapter<B> {
     fn handle(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, PluginError> {
         let started = Instant::now();
         let (idx, op, result) = match request {
-            // ヘルスチェックは状態・計測に触れない（TASK-115.5）。
+            // ヘルスチェックは登録簿・バックエンド・ファイルシステム・計測に触れず即応答する（TASK-115.5）。
+            // フレームループは単一スレッドで順次処理するため、先行要求の処理中は完了後に応答する。
             RuntimeRequest::Ping => return Ok(RuntimeResponse::Pong),
             RuntimeRequest::Create(body) => (0, "create", self.create(body)),
             RuntimeRequest::Start(body) => (1, "start", self.start(body)),
@@ -786,7 +708,15 @@ fn build_spec(kernel: &Path, initrd: &Path) -> Result<VmConfigSpec, PluginError>
     Ok(spec)
 }
 
-/// bundle の `config.json` を上限つきで読み、`mounts[]` を分類する（モジュール doc の表）。
+/// bundle の `config.json` を上限つきで読み、`mounts[]` を分類する（MAC-1・SEC-4）。
+///
+/// - 通す: `type` が `GUEST_PROVIDED_MOUNT_TYPES` のいずれか（ゲストが自分で用意する種類で、ホスト側では共有しない）
+/// - Error `UNIMPLEMENTED`（`bind mounts are not supported on macOS yet`）: `type` が `bind`、または `options` に `bind` / `rbind`
+/// - Error `UNIMPLEMENTED`（`mount type is not supported`）: それ以外の `type`・`type` なし
+/// - 理由: bind をゲストへ写す経路は、インスタンスの状態ディレクトリが本 plugin に無いため未実装（REPAIR-3）。
+///   黙って通すと create は成功するのにコンテナからマウントが見えない
+/// - 上限: 大きさ・件数は core の `oci_runtime::config` と同じ値（`CONFIG_MAX_BYTES` ほか）
+/// - 検証エラー（`config.json` の読み取り・分類）は固定文言のみで、パスや type の値を含めない（ERR-1）
 ///
 /// symlink・通常ファイル以外は開かず、開いた後に同じファイルか（unix は dev / inode）を確かめる。開く前の
 /// 差し替えで FIFO を掴んだ場合の待ちは、呼び出し側の [`CREATE_VALIDATION_TIMEOUT`] が打ち切る。
@@ -942,6 +872,9 @@ fn config_to_plugin(e: ConfigError) -> PluginError {
     to_plugin_error(&PlatformError::Config(e))
 }
 
+/// `BackendError` を plugin のエラーへ写す。固定文言のみで要求由来の値を含めない（`Platform` は `to_plugin_error`）。
+///
+/// `UnsupportedHost` は `UNIMPLEMENTED`・`LaunchTimedOut` は `TIMEOUT`・`LaunchNotStarted` は `UNAVAILABLE`。
 fn backend_to_plugin(e: &BackendError) -> PluginError {
     match e {
         BackendError::Platform(p) => to_plugin_error(p),
@@ -981,7 +914,13 @@ const VIRTIOFS_IO_TO_PLUGIN: [(&str, PluginErrorCode); 8] = [
     ("virtiofs_io.already_exists", PluginErrorCode::AlreadyExists),
 ];
 
-/// platform-macos のエラーを plugin のエラーフレーム用へ変換する唯一の箇所（モジュール doc の対応表）。
+/// platform-macos のエラーを plugin のエラーフレーム用へ変換する唯一の箇所（ERR-1）。
+///
+/// - 対応: 本体の `match` のとおり。将来追加される分類を含む未知の分類は `INTERNAL`（fail-closed）
+/// - `VirtiofsIo` の `ConnectionLost`・`ReconnectFailed`: 未永続化 write があれば `DATA_LOSS`、なければ `UNAVAILABLE`
+/// - message: 先頭に元の `code()` を付ける（core が元の分類を区別できる）
+/// - 固定文言: `Config`・`GuestMount`・`VirtiofsIo` と未知の分類は `message()` が要求由来のパス・共有タグ・相手由来の本文を
+///   含み得るため使わない（入力の反射防止）。`message()` を載せるのは `Vm` 系だけ（操作名・VM 状態・期限・NSError の domain / code）
 pub fn to_plugin_error(e: &PlatformError) -> PluginError {
     use PluginErrorCode as C;
     let (code, detail): (C, String) = match e {
@@ -1177,7 +1116,7 @@ mod tests {
     }
 
     /// 試験用ディレクトリ。既存の名前は消さず・辿らず排他作成（unix は 0700）し、Drop で自分が作った
-    /// パスだけを消す（共有部品 `test_root`。REPAIR-12・#3375・#3506）。Deref 先は正規化済みのパス。
+    /// パスだけを消す（共有部品 `test_root`。REPAIR-12）。Deref 先は正規化済みのパス。
     struct TmpDir {
         canon: PathBuf,
         #[allow(dead_code)] // Drop で消す所有者。`raw` は unix の試験だけが使う
@@ -1514,7 +1453,7 @@ mod tests {
         }
 
         /// PLUG-1・REPAIR-3・#4691: 協調停止（SIGTERM・5000 ms）と一致しない stop は、停止を呼ばず登録を残して
-        /// `UNIMPLEMENTED` の固定文言で断る。一致する指定は従来どおり止める。
+        /// `UNIMPLEMENTED` の固定文言で断る。一致する指定は止める。
         #[test]
         fn plug1_repair3_4691_stop_rejects_unsupported_signal_and_grace() {
             let fx = fixture("stop-spec");

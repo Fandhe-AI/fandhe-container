@@ -1,41 +1,29 @@
-//! core 役 → plugin-microvm（UDS 境界）→ microVM の起動 → 停止の結合試験（TASK-117.4・#713。PLUG-1・MVM-1・PLUG-12・REPAIR-5・REPAIR-12）。
+//! core 役 → plugin-microvm（UDS 境界）→ microVM の起動 → 停止の結合試験（TASK-117.4。PLUG-1・MVM-1・PLUG-12・REPAIR-5・REPAIR-12）。
 //!
-//! 兄弟の `plugin-macos/tests/e2e.rs`（TASK-115.6）・`plugin-windows/tests/e2e.rs`（TASK-116.6）と同じ 2 層構成。
-//! 「core」役は共有境界 crate `fandhe-container-plugin` の `UdsListener`（core が bind し plugin が connect する既存契約）を
-//! 試験本体が担う。core 側の plugin-microvm 起動経路（`BackendKind` への追加）は #1869 の設計の 4.9 の範囲で未結線のため、
-//! ここでは境界の wire 契約（ping / start / stop）を固定する（REPAIR-3）。
+//! 兄弟の `plugin-macos/tests/e2e.rs`（TASK-115.6）・`plugin-windows/tests/e2e.rs`（TASK-116.6）と同じ 2 層構成。「core」役は共有境界 crate
+//! `fandhe-container-plugin` の `UdsListener` を試験本体が担う。core 側の起動経路（`BackendKind` への追加）は #1869 の設計の 4.9
+//! の範囲で未結線のため、境界の wire 契約（ping / start / stop）を固定する（REPAIR-3）。
 //!
-//! - 層 A（既定集合・unix・KVM 不要）: plugin 役のスレッドが `main.rs` と同じ順
-//!   （peer 認証つき connect → `MicrovmRuntimeAdapter` → `serve` → `stop_all`）を偽バックエンドで実行し、実 UDS 上で
-//!   次を具体値で照合する。
+//! - 層 A（既定集合・unix・KVM 不要）: plugin 役のスレッドが `main.rs` と同じ順（peer 認証つき connect → `MicrovmRuntimeAdapter` →
+//!   `serve` → `stop_all`）を偽バックエンドで実行し、実 UDS 上で次を具体値で照合する。
 //!   - 起動・停止の往復、initrd の到達、切断時の `stop_all` による回収、起動失敗の Error フレームと接続の維持
-//!   - `serve_until` と停止フラグ（SIGTERM 相当。#3747）による実行中 VM の停止と、停止に入った後に届いた要求が処理されないこと
-//!   - イメージパスの読み取り失敗（実体でない・存在しない・権限なし）が固定文言の Error フレームになり、
-//!     パスや OS の文言を漏らさないこと（#3841）
-//!   - 停止期限切れで切り離した VM の枠が、終了を観測するまで返されず、観測後の start で回収されること（#3745）
-//!   - 構造化ログの結果行: stop の結果行に ioeventfd の件数（` ignored=`・` unbind_failed=`）が出ること（#4161）、
-//!     切断時の `stop_all` が複数台の件数を合算して集約行へ出すこと（#4438）。結果行は stderr へ直接書かれるため、
-//!     自身を子プロセスで再実行して集める
-//!   - 層 B で使う `check_kvm_stop_line` を、偽の行の受理・拒否で固定すること（#4456）と、adapter が KVM 形で実際に
-//!     組み立てた stop の結果行が同じ関数を通り、`mmio_ignored` を持たない旧い形は拒否されること（#4465）
-//! - 層 B（`#[ignore]`・実機前提）: 実バイナリを spawn し、Linux x86_64 では本物の `KvmBackend`（`/dev/kvm` が要る）、
-//!   Linux aarch64 でも本物の `KvmBackend`（`/dev/kvm` と in-kernel vGICv3・`KVM_CAP_ARM_PSCI_0_2` が要る。#3959）、
-//!   macOS aarch64 では本物の `HvfBackend`（Apple Silicon の macOS 15 以降と entitlement つきの署名が要る。TASK-192.18・#3800）で、
-//!   合成ゲスト（Linux x86_64 は合成 bzImage、aarch64 は合成 arm64 Image）を起動・停止する。UDS ホップを含む完全な通し。手順は `AGENTS.md`「実機前提テスト」節。
+//!   - `serve_until` と停止フラグ（SIGTERM 相当）による実行中 VM の停止と、停止に入った後に届いた要求が処理されないこと
+//!   - イメージパスの読み取り失敗（実体でない・存在しない・権限なし）が固定文言の Error フレームになり、パスや OS
+//!     の文言を漏らさないこと
+//!   - 停止期限切れで切り離した VM の枠が、終了を観測するまで返されず、観測後の start で回収されること
+//!   - 構造化ログの結果行（stderr へ直接書かれるため、自身を子プロセスで再実行して集める）: stop の結果行の件数と、
+//!     切断時の `stop_all` による複数台の件数の合算
+//!   - 層 B で使う `check_kvm_stop_line` を、偽の行の受理・拒否と、adapter が KVM 形で実際に組み立てた stop
+//!     の結果行で固定すること
+//! - 層 B（`#[ignore]`・実機前提）: 実バイナリを spawn し、本物の `KvmBackend`（Linux x86_64 は `/dev/kvm`、aarch64 は加えて in-kernel vGICv3
+//!   と `KVM_CAP_ARM_PSCI_0_2`）か `HvfBackend`（macOS aarch64。macOS 15 以降と entitlement つきの署名が要る。TASK-192.18）で、
+//!   合成ゲスト（x86_64 は合成 bzImage、aarch64 は合成 arm64 Image）を起動・停止する。手順は `AGENTS.md`「実機前提テスト」節。
 //!
-//! 層 B の合成ゲストは起動状態（x86_64 は boot_params の `HdrS` と cmd_line_ptr、Linux aarch64 は x0 が指す FDT の magic）を
-//! 確かめて自己ループする。`KvmBackend` は block / net を付けない
-//! ため、`crates/microvm/tests/microvm.rs` の virtio-mmio 照合ペイロードは使えない。ホスト側からゲストの exit の種別は
-//! 観測できないので、停止理由 `requested`（停止要求の割り込みで止まった）が「正しいエントリで動き続けた」ことの判別材料になる。
-//! 不正なら x86_64 は `ud2`、Linux aarch64 は PSCI SYSTEM_OFF で止まる。
-//! shutdown を期待する負の対照は、停止要求と shutdown exit のどちらが先に観測されるかが競合し、
-//! 寛容な assert になるため置かない。Linux aarch64 の層 B は、ネイティブ arm64 の CI が無く（#2274）型検査のみ
-//! `cross-target-check` の `aarch64-unknown-linux-gnu` が担い、実機での実行は人間担当の #3781。
-//! KVM の stop の結果行は `check_kvm_stop_line` で照合する。期待形は
-//! `level=info op=plugin.microvm.stop outcome=ok elapsed_us=<数> vms=0 ignored=<数> unbind_failed=0 unmap_failures=0 mmio_ignored=0`
-//! で、`elapsed_us`・`ignored` は数字であることだけを見て、残りはこの順で完全一致させる（#4456・#4465）。
-//! 層 B（実機）と層 A（adapter の実出力・偽の行）の両方が同じ関数を通す。
-//! 待ちはすべて期限つきで、超過時は kill して失敗にする（REPAIR-5）。
+//! 層 B の合成ゲストは起動状態（x86_64 は boot_params の `HdrS` と cmd_line_ptr、Linux aarch64 は x0 が指す FDT の magic）
+//! を確かめて自己ループする。`KvmBackend` は block / net を付けないため virtio-mmio 照合ペイロードは使えない。停止理由
+//! `requested`（停止要求の割り込みで止まった）が「正しいエントリで動き続けた」ことの判別材料で、不正なら x86_64 は
+//! `ud2`、Linux aarch64 は PSCI SYSTEM_OFF で止まる。Linux aarch64 の層 B はネイティブ arm64 の CI が無く（#2274）、
+//! 実機での実行は人間担当の #3781。待ちはすべて期限つきで、超過時は kill して失敗にする（REPAIR-5）。
 #![cfg(unix)]
 
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -96,17 +84,18 @@ impl Drop for TempDir {
     }
 }
 
-/// KVM の stop の結果行を照合する（MVM-1・REPAIR-4・REPAIR-12・#4456）。
+/// KVM の stop の結果行を照合する（MVM-1・REPAIR-4・REPAIR-12）。
 ///
+/// 期待形は `level=info op=plugin.microvm.stop outcome=ok elapsed_us=<数> vms=0 ignored=<数> unbind_failed=0 unmap_failures=0 mmio_ignored=0`。
 /// 実機前提の `real_kvm` / `real_kvm_arm64` の stop 試験が、plugin バイナリの stderr 全体を渡して呼ぶ。
 /// 起点は `op=plugin.microvm.stop outcome=` を含む行で、ちょうど 1 行だけを選ぶ（`stop_all` や microvm 本体の
 /// `unmap_failures=` を持つ行を取り違えないため）。`elapsed_us` と `ignored`（ゲストの通知の時機で変わる）は
 /// 数字であることだけを見て、残りは `vms=0 unbind_failed=0 unmap_failures=0 mmio_ignored=0` をこの順で完全一致させる。
 ///
-/// 現行の adapter の KVM 変換（`vm_unmap_failures: None`・`mmio_ignored: Some(..)`。#4459）に合わせた形で、
+/// 現行の adapter の KVM 変換（`vm_unmap_failures: None`・`mmio_ignored: Some(..)`）に合わせた形で、
 /// ` vm_unmap_failures=`（HVF の項目）は付かない。`mmio_ignored` を 0 固定にするのは、`KvmBackend` が block / net を
 /// 付けないため `VirtioMmioTransport` が無く `QUEUE_NOTIFY` の無視を数える経路が無く、合成ゲストも MMIO を叩かないため
-/// （構成が変わったか計数が退行したときに検出する。#4465）。
+/// （構成が変わったか計数が退行したときに検出する）。
 fn check_kvm_stop_line(err: &str) -> Result<(), String> {
     const ANCHOR: &str = "op=plugin.microvm.stop outcome=";
     let lines: Vec<&str> = err.lines().filter(|l| l.contains(ANCHOR)).collect();
@@ -214,7 +203,7 @@ mod mock_core {
         pub stop_ioevent: Option<fandhe_container_microvm::interrupt::IoEventCounts>,
         /// 設定すると成功した stop がこの munmap 失敗件数を返す（`stop_all` の合算の経路。#4438）。
         pub stop_unmap: Option<u64>,
-        /// 設定すると成功した stop がこの MMIO 経路の無視件数を返す（結果行の ` mmio_ignored=` の経路。#4459・#4465）。
+        /// 設定すると成功した stop がこの MMIO 経路の無視件数を返す（結果行の ` mmio_ignored=` の経路）。
         pub stop_mmio: Option<u64>,
     }
 
@@ -596,7 +585,7 @@ fn mvm1_repair12_4456_kvm_stop_line_check_accepts_and_rejects_fixed_lines() {
         "level=info op=plugin.microvm.stop outcome=ok elapsed_us=1 vms=0 ignored=2 unbind_failed=1",
         "unexpected stop line",
     );
-    // HVF の現行形（#4455・#4459。ignored= が無い）。
+    // HVF の現行形（ignored= が無い）。
     rejected(
         "level=info op=plugin.microvm.stop outcome=ok elapsed_us=1 vms=0 unmap_failures=0 vm_unmap_failures=0 mmio_ignored=0",
         "non-numeric  ignored=",
@@ -606,7 +595,7 @@ fn mvm1_repair12_4456_kvm_stop_line_check_accepts_and_rejects_fixed_lines() {
         "ignored=0 unbind_failed=0 unmap_failures=0 mmio_ignored=0|ignored=0 unmap_failures=0 unbind_failed=0 mmio_ignored=0",
         "ignored=0 unbind_failed=0 unmap_failures=0 mmio_ignored=0|ignored=0 unbind_failed=1 unmap_failures=0 mmio_ignored=0",
         "ignored=0 unbind_failed=0 unmap_failures=0 mmio_ignored=0|ignored=0 unbind_failed=0 unmap_failures=1 mmio_ignored=0",
-        // #4465: mmio_ignored= の欠落（#4456 の旧形）・固定 0 以外・数字でない値・余り・順序・HVF 項目の混入。
+        // mmio_ignored= の欠落（旧形）・固定 0 以外・数字でない値・余り・順序・HVF 項目の混入。
         "ignored=0 unbind_failed=0 unmap_failures=0 mmio_ignored=0|ignored=0 unbind_failed=0 unmap_failures=0",
         "mmio_ignored=0|mmio_ignored=1",
         "mmio_ignored=0|mmio_ignored=x",
@@ -711,10 +700,10 @@ fn mvm1_repair4_4161_stop_log_carries_ioevent_counts_via_uds() {
     );
 }
 
-/// MVM-1・REPAIR-4・REPAIR-12・#4465: adapter が KVM 形（`vm_unmap_failures: None`・`mmio_ignored: Some(0)`）で
+/// MVM-1・REPAIR-4・REPAIR-12: adapter が KVM 形（`vm_unmap_failures: None`・`mmio_ignored: Some(0)`）で
 /// 実際に組み立てた stop の結果行が、実機試験と同じ `check_kvm_stop_line` を通る。固定行では adapter の形の変化
 /// （`count_suffix` の順序・キー・`Some`/`None` の出し分け）を検出できないため、本物の出力を既定集合で照合する。
-/// `stop_mmio = None`（#4459 より前の形）の陰性対照も同じ仕組みで確かめる。
+/// `stop_mmio = None`（`mmio_ignored` を持たない旧い形）の陰性対照も同じ仕組みで確かめる。
 ///
 /// 残余: 偽 backend の値は `KvmBackend::stop` の変換と手で揃えており、その写像の変更には追従しない
 /// （そちらは実機の層 B・#3781 が検出する）。結果行は stderr へ直接書かれるため、自身を子プロセスで再実行して集める。
@@ -1302,7 +1291,7 @@ mod real_kvm {
         );
         assert!(!err.contains("outcome=error"), "{err}");
         assert!(!err.contains("op=plugin.microvm.stop_all"), "{err}");
-        // #4456・MVM-1・REPAIR-4: 本物の KvmBackend の stop の結果行は ignored= / unbind_failed= / unmap_failures= / mmio_ignored= をこの順で必ず持つ（#4465）。
+        // MVM-1・REPAIR-4: 本物の KvmBackend の stop の結果行は ignored= / unbind_failed= / unmap_failures= / mmio_ignored= をこの順で必ず持つ。
         if let Err(why) = check_kvm_stop_line(&err) {
             panic!("{why}\n{err}");
         }
@@ -1323,14 +1312,14 @@ mod real_kvm {
     }
 }
 
-/// 合成 arm64 Image の正本（`crates/microvm/tests/support/arm64_image.rs`。複製しない・#3800）。
-/// macOS aarch64 の HVF と Linux aarch64 の KVM（#3959）が使う。
+/// 合成 arm64 Image の正本（`crates/microvm/tests/support/arm64_image.rs`。複製しない）。
+/// macOS aarch64 の HVF と Linux aarch64 の KVM が使う。
 #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
 #[path = "../../microvm/tests/support/arm64_image.rs"]
 mod arm64_image;
 
 /// 層 B: 実バイナリ + 実 KVM（Linux aarch64・`/dev/kvm` と in-kernel vGICv3・`KVM_CAP_ARM_PSCI_0_2` が要る実機前提。
-/// #3959・MVM-1・PLUG-1・REPAIR-12）。`MicroVm` は arm64 Image + FDT で起動する。ネイティブ arm64 の CI が無く（#2274）、
+/// MVM-1・PLUG-1・REPAIR-12）。`MicroVm` は arm64 Image + FDT で起動する。ネイティブ arm64 の CI が無く（#2274）、
 /// 実機での実行は人間担当の #3781。KVM は 1 プロセスに複数 VM を作れるため `--test-threads=1` は不要。
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod real_kvm_arm64 {
@@ -1435,7 +1424,7 @@ mod real_kvm_arm64 {
         );
         assert!(!err.contains("outcome=error"), "{err}");
         assert!(!err.contains("op=plugin.microvm.stop_all"), "{err}");
-        // #4456・MVM-1・REPAIR-4: 本物の KvmBackend の stop の結果行は ignored= / unbind_failed= / unmap_failures= / mmio_ignored= をこの順で必ず持つ（#4465）。
+        // MVM-1・REPAIR-4: 本物の KvmBackend の stop の結果行は ignored= / unbind_failed= / unmap_failures= / mmio_ignored= をこの順で必ず持つ。
         if let Err(why) = check_kvm_stop_line(&err) {
             panic!("{why}\n{err}");
         }
@@ -1571,7 +1560,7 @@ mod real_hvf {
             !us.is_empty() && us.bytes().all(|b| b.is_ascii_digit()),
             "{line}"
         );
-        // 末尾の ` vm_unmap_failures=0` は #4455、` mmio_ignored=0` は #4459（adapter が `None` のままなら不一致になる。デバイス無しの構成のため 0）。
+        // 末尾の ` vm_unmap_failures=0`・` mmio_ignored=0` は adapter が `None` のままなら不一致になる（デバイス無しの構成のため 0）。
         assert_eq!(
             line,
             format!(

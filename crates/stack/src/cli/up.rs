@@ -1,34 +1,24 @@
-//! `up`: 依存グラフのトポロジカル順でサービスを起動し、宣言したネットワークへ接続する
-//! （STACK-8・STACK-2・TASK-155.1・TASK-155.2・#618・#619）。
+//! `up`: 依存グラフのトポロジカル順でサービスを起動し、
+//! 宣言したネットワークへ接続する（STACK-8・STACK-2・TASK-155.1・TASK-155.2）。
 //!
-//! 呼び出し元は CLI の `up` サブコマンド（cli crate の `commands::up`。#4638）。profiles で絞った
-//! `BTreeMap<String, Service>` を受ける（`plan_startup` と同じ理由）。
-//! 流れ: `plan_startup`（循環・未定義の依存先は起動ゼロで失敗）→ `completed` 条件の事前検査
-//! （未対応なので起動ゼロで失敗）→ `plan_networks`（`[networks]` の検証。失敗は起動ゼロ・用意ゼロ）
-//! → 参照されるネットワークを名前の昇順に [`NetworkProvisioner::ensure`]（失敗は起動ゼロ）
-//! → 計画の各ステップで、healthy 条件の待ち → started 条件の待ち
-//! → [`ServiceLauncher::launch`]。待ちはそれぞれの方針の期限で有界（REPAIR-5）。
+//! 呼び出し元は CLI の `up` サブコマンド（cli crate の `commands::up`）。profiles で絞った `BTreeMap<String, Service>`
+//! を受ける（`plan_startup` と同じ理由）。流れ: `plan_startup`（循環・未定義の依存先は起動ゼロで失敗）→ `completed`
+//! 条件の事前検査（未対応なので起動ゼロで失敗）→ `plan_networks`（`[networks]` の検証。失敗は起動ゼロ・用意ゼロ）→
+//! 参照されるネットワークを名前の昇順に [`NetworkProvisioner::ensure`]（失敗は起動ゼロ）→ 計画の各ステップで、healthy
+//! 条件の待ち → started 条件の待ち → [`ServiceLauncher::launch`]。待ちはそれぞれの方針の期限で有界（REPAIR-5）。
 //!
-//! 途中で失敗したら最初のエラーで止め、ロールバックはしない（停止・ネットワークの片付けは
-//! `down`〔#620〕の責務）。[`UpFailure::launched`] に起動済みのサービス名を起動順で、
-//! [`UpFailure::networks`] に用意済みのネットワークを返す。
+//! 途中で失敗したら最初のエラーで止め、ロールバックはしない（停止・ネットワークの片付けは `down`〔#620〕の責務）。
+//! [`UpFailure::launched`] に起動済みのサービス名を起動順で、[`UpFailure::networks`] に用意済みのネットワークを返す。
 //!
-//! 実装済み（stack 側の部品）: コンテナ ID の規則（[`ServiceContainerId`]・[`ProjectName`]・
-//! [`resolve_project_name`]）、`create` / `start` の argv の組み立てと拒否規則（[`create_argv`]・[`start_argv`]）、
-//! `command` / `entrypoint` / `working_dir` の合成（[`process_args`]・[`process_cwd`]。bundle の `config.json`
-//! 用）、TOML の parse 入口（`crate::toml_input`）、`up <service>` の依存閉包（`crate::depends_on::dependency_closure`）。
-//!
-//! 本番の 4 ポート（Launcher・DependencyObserver・HealthSource・NetworkProvisioner）は cli crate が持つ
-//! （`stack -> core` の辺を張らない。#4630）。実装済みを装わない（REPAIR-3）。未実装:
+//! 本番の 4 ポート（Launcher・DependencyObserver・HealthSource・NetworkProvisioner）は cli crate が持つ（`stack -> core` の辺を張らない）。
+//! 実装済みを装わない（REPAIR-3）。未実装:
 //! - `completed` 条件の待機（未対応として止める）、`logs`（#622）の logs フラグ
 //! - 1 サービスの複数ネットワーク（CLI の `--network` が 1 回までのため拒否）、rootful（D13 待ち）
-//! - `healthcheck`・`volumes`・`deploy`・`restart` 等、`create` に写す先の無いフィールド
-//!   （[`create_argv`] が `UNIMPLEMENTED` で拒否する）
+//! - `healthcheck`・`volumes`・`deploy`・`restart` 等、`create` に写す先の無いフィールド（[`create_argv`] が `UNIMPLEMENTED` で拒否する）
 //!
-//! 外部入力の扱い: サービス名と `Service` は TOML 由来。本モジュールはシェルもパスも組み立てず
-//! ポートへ渡すだけで、検証は実装側の責務（契約は [`ServiceLauncher`]）。エラーと報告には
-//! `Service` の内容（`env` に資格情報を含みうる）を入れない。
-//! `UpError::{Launch, NetworkProvision, Internal}` の `Display` は名前を出さず、名前はフィールドで得る。
+//! 外部入力の扱い: サービス名と `Service` は TOML 由来。本モジュールはシェルもパスも組み立てずポートへ渡すだけで、
+//! 検証は実装側の責務（契約は [`ServiceLauncher`]）。エラーと報告には `Service` の内容（`env` に資格情報を含みうる）
+//! を入れない。`UpError::{Launch, NetworkProvision, Internal}` の `Display` は名前を出さず、名前はフィールドで得る。
 
 use std::collections::BTreeMap;
 use std::fmt;

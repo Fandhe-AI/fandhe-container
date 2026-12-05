@@ -1,29 +1,27 @@
 //! fandhe-container-plugin-windows: Windows バックエンド plugin バイナリ（`fandhe-container-platform-windows` の実装を別プロセス化）。
 //!
-//! 本 crate は lib（起動設定の解決ロジック。本ファイル）と bin（`src/main.rs`。薄い入口）で構成する。
-//! バイナリ名 `fandhe-container-plugin-windows` は発見規約の接頭辞に一致する（PLUG-4・PLUG-11）。
-//! Windows ホストでは plugin の発見をしない（#1539）。起動経路は windows-execution-layout.md（#1862。2026-11-13 に #2230 で承認）で
-//! 決まった: cli が隣の補助の実行ファイルを固定名で起動して中継し（D1）、本 crate はその補助へ作り替える（D2。#4672）。
-//! core の入口（docs/design/plugin-backend-wiring.md 4.9）は本 crate を起動しない。
-//! 既存契約では socket の絶対パスは `env_clear()` 後に環境変数 [`PLUGIN_SOCKET_ENV`] のみで渡る。
+//! - 構成: lib（起動設定の解決ロジック。本ファイル）と bin（`src/main.rs`。薄い入口）。
+//!   バイナリ名は発見規約の接頭辞に一致する（PLUG-4・PLUG-11）
+//! - Windows ホストでは plugin の発見をしない（#1539）。起動経路は windows-execution-layout.md（#2230 で承認）で決まった: cli
+//!   が隣の補助の実行ファイルを固定名で起動して中継し（D1）、本 crate はその補助へ作り替える（D2。#4672）。core
+//!   の入口（docs/design/plugin-backend-wiring.md 4.9）は本 crate を起動しない
+//! - socket の絶対パスは `env_clear()` 後に環境変数 [`PLUGIN_SOCKET_ENV`] のみで渡る。引数構文 `--socket <path>` / `--socket=<path>` と既定
+//!   socket 名 [`DEFAULT_SOCKET_NAME`] は本リポ独自の暫定値（spec 未規定）
+//! - 接続方向（PLUG-12）: core が bind し plugin が connect する。plugin 側 bind（listen モード）は導入せず（TASK-116.4）、peer 認証つき
+//!   `UdsStream::connect`（接続直後に server の peer UID を照合し、不一致は 1 バイトも送らず切断）のみで、
+//!   迂回する起動フラグ・環境変数は設けない。bind 側の保護（0700 配置ディレクトリ・stale 判定・accept 時の peer 検証）は
+//!   core 側 `UdsListener` が担う。discovery 登録はバイナリ名（`fandhe-container-plugin-*`）で満たし、UDS 上の登録 RPC は spec
+//!   未規定のため設けない
+//! - 提供: 起動設定の解決（TASK-116.1）、フレーム送受信ループ（TASK-116.2。本体は共有 crate `fandhe-container-plugin::frame_loop` で、
+//!   [`frame_loop`] は再 export と停止方針の固定のみ）、create / start / stop の platform-windows への委譲（[`adapter`]。TASK-116.3）、SIGTERM
+//!   でのグレースフルシャットダウン（[`sys`]・`frame_loop::serve_until`）と `ping` 応答（TASK-116.5）
 //!
 //! # 未実装範囲（REPAIR-3）
-//! 起動設定の解決は TASK-116.1（#392）、UDS 接続後のフレーム送受信ループは TASK-116.2（#393）で実装し、本体は #3776 で共有 crate `fandhe-container-plugin::frame_loop` へ移した（[`frame_loop`] は再 export と停止方針の固定のみ）。
-//! `ContainerRuntime` アダプタ（#394。[`adapter`]）は create / start / stop を platform-windows へ委譲済みで、
-//! ゲスト内ランタイム起動・kill / delete / state・型つき本体は未実装。
-//! SIGTERM でのグレースフルシャットダウン（[`sys`]・`frame_loop::serve_until`）と `ping` 応答（[`adapter`]）は実装済み（TASK-116.5・#396）。
-//! SIGKILL・猶予超過・Windows ホスト上の終了要求ではマウント残留の余地があり、ゲスト内ランタイムの停止は未実装。実バックエンドは Windows ホスト上で `wsl.exe` を起動して WSL2 を操作する（WIN-1。[`adapter`] 参照）。
-//! plugin 境界機構の UDS は現状 unix 限定のため、Windows ホスト上の UDS 経路は #2230 の D2 で廃止を決めた（作り替えは #4672）。
-//! 非 unix ビルドでは既定パス解決が `Unimplemented`、非 Windows ビルドでは create が `Unimplemented` となり fail-closed になる。
-//!
-//! # 暫定契約（spec 未規定）
-//! 引数構文 `--socket <path>` / `--socket=<path>` と既定 socket 名 [`DEFAULT_SOCKET_NAME`] は本リポ独自の暫定値。
-//! 接続方向は既存契約（core が bind し plugin が connect）の connect 側を #393 で実装した。
-//! #395（TASK-116.4）で、plugin 側 bind（listen モード）は導入せず connect 側を維持すると確定した。
-//! plugin の接続経路は peer 認証つき `UdsStream::connect`（接続直後に server の peer UID を照合し、不一致は
-//! 1 バイトも送らず切断。PLUG-12）のみで、迂回する起動フラグ・環境変数は設けない。bind 側の保護（0700 配置
-//! ディレクトリ・stale 判定・accept 時の peer 検証）は core 側 `UdsListener` が担う。discovery 登録は
-//! バイナリ名（`fandhe-container-plugin-*`。#392）で満たし、UDS 上の登録 RPC は spec 未規定のため設けない。
+//! - ゲスト内ランタイムの起動・停止、kill / delete / state、型つき本体は未実装
+//! - SIGKILL・猶予超過・Windows ホスト上の終了要求ではマウント残留の余地がある。実バックエンドは Windows ホスト上で
+//!   `wsl.exe` を起動して WSL2 を操作する（WIN-1。[`adapter`] 参照）
+//! - plugin 境界機構の UDS は現状 unix 限定のため、Windows ホスト上の UDS 経路は #2230 の D2 で廃止を決めた（作り替えは #4672）。
+//!   非 unix ビルドでは既定パス解決が `Unimplemented`、非 Windows ビルドでは create が `Unimplemented` となり fail-closed になる
 //!
 //! 対応 ID: TASK-116・PLUG-1・PLUG-4・PLUG-11・PLUG-12・WIN-1・REPAIR-3。
 

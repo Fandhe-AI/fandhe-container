@@ -1,51 +1,25 @@
 //! fandhe-container-plugin-microvm: microVM 制御 plugin バイナリ（`fandhe-container-microvm` の起動・停止の制御面を別プロセス化）。
 //!
-//! 本 crate は lib（起動設定の解決。本ファイル・[`frame_loop`]・[`adapter`]）と bin（`src/main.rs`。薄い入口）で構成する。
-//! バイナリ名 `fandhe-container-plugin-microvm` は発見規約の接頭辞に一致する（PLUG-4・PLUG-11）。
-//! 既存契約では socket の絶対パスは `env_clear()` 後に環境変数 [`PLUGIN_SOCKET_ENV`] のみで渡る。
-//! 対象は制御面のみで、VM 内部の I/O パスは plugin 境界の外に置く（PLUG-1・MVM-1）。
-//! 3 OS 展開方針（MVM-5）: 動かすバックエンドは Linux の KVM と macOS（aarch64）の Hypervisor.framework（#3927。実機確認は合成ゲストまで。#3803）で、Windows の扱いは `docs/architecture.md` の
-//! 「microVM の 3 OS 展開方針（MVM-5）」節を正とする。
-//!
-//! # 接続方向（PLUG-12）
-//! core が `UdsListener::bind` し、plugin は peer 認証つきの `UdsStream::connect`（接続直後に server の peer UID を
-//! 照合し、不一致は 1 バイトも送らず切断）で接続してから要求フレームを受ける。plugin 側に bind / listen する
-//! モードは設けず、迂回する起動フラグ・環境変数も設けない（plugin-macos / plugin-windows と同じ契約。
-//! #395 / docs/design/plugin-backend-wiring.md）。bind 側の保護（0700 配置ディレクトリ・stale 判定・accept 時の
-//! peer 検証）は core 側 `UdsListener` が担う。
-//!
-//! # 実装済み（TASK-117.1・#710）
-//! 起動設定の解決・peer 認証つき接続・長さ接頭辞フレームの送受信ループ・`ping` / `pong` の最小 RPC 往復。
-//!
-//! # 実装済み（TASK-117.2・#711）
-//! `start` / `stop` の制御面 RPC と `fandhe-container-microvm` への委譲（契約は [`adapter`] の doc）。VM 内部の I/O は
-//! UDS を通らない（MVM-1）。plugin プロセスは SIGUSR2 を他の用途に使わない（microvm の vCPU 実行が handler を入れる）。
-//!
-//! # 実装済み（TASK-117.3・#712）
-//! peer 認証の統合を `tests/peer_auth.rs` で固定した（製品コードの変更なし）。同一 UID の受理と拒否 0 件・
-//! socket 0600 とディレクトリ 0700・既定パスが検証済みの runtime directory 配下で connector が socket を作らないことは
-//! 既定集合、別 UID の listener の拒否は `#[ignore]` の実機前提試験（PLUG-12）。
-//!
-//! # 実装済み（TASK-117.4・#713）
-//! core 役 → plugin-microvm（UDS 境界）→ microVM の起動 → 停止の結合試験を `tests/e2e.rs` に置いた（製品コードの変更なし）。
-//! 「core」役は共有境界 crate の `UdsListener` を試験本体が担う（core 側の起動経路 `BackendKind` は #1869 の設計の 4.9 で未結線）。
-//! 層 A は偽バックエンドで既定集合（unix・KVM 不要）、層 B は実バイナリ + 実 KVM で `#[ignore]`（Linux x86_64・`/dev/kvm`。macOS aarch64 は実 HVF。#3800）。
-//!
-//! # 実装済み（#3747。PLUG-1・REPAIR-3・REPAIR-5）
-//! SIGTERM で新しい要求の受付をやめ（[`frame_loop::serve_until`]。本体は共有 crate にある。#3774）、`stop_all` で実行中の VM を期限つきに止め、
-//! 結果行（`stopped=` / `failed=` / `remaining=` / `detached=`。件数を持つ backend は末尾に ` ignored=` / ` unbind_failed=` / ` unmap_failures=` / ` vm_unmap_failures=` / ` mmio_ignored=` の合算も付く。#4438・#4455）を出して終わる。回収しきれなければ終了コード 5。
-//! 詳細は `main.rs` の doc。受信フラグの登録は [`sys`]（#3746）。
+//! - 構成: lib（起動設定の解決。本ファイル・[`frame_loop`]・[`adapter`]）と bin（`src/main.rs`。薄い入口）。バイナリ名は発見規約の接頭辞に一致する
+//! - 対象は制御面のみ。VM 内部の I/O パスは plugin 境界の外に置く（PLUG-1・MVM-1）。socket の絶対パスは環境変数 [`PLUGIN_SOCKET_ENV`] のみで渡る
+//! - 3 OS（MVM-5）: KVM（Linux）と Hypervisor.framework（macOS aarch64。実機確認は合成ゲストまで。#3803）。Windows は `docs/architecture.md` を正とする
+//! - 接続方向（PLUG-12）: plugin は peer 認証つきの `UdsStream::connect` で core の `UdsListener` へ接続する（server の peer UID が
+//!   不一致なら 1 バイトも送らず切断）。plugin 側に bind / listen するモードと迂回する起動フラグ・環境変数は設けない。
+//!   bind 側の保護（0700 配置ディレクトリ・stale 判定・accept 時の peer 検証）は core 側（docs/design/plugin-backend-wiring.md）
+//! - 提供: 起動設定・フレームの送受信ループ・`ping` / `pong`（TASK-117.1）、`start` / `stop` の制御面 RPC（TASK-117.2。契約は
+//!   [`adapter`] の doc）
+//! - 終了: SIGTERM で新しい要求の受付をやめ（[`frame_loop::serve_until`]）、`stop_all` で実行中の VM を期限つきに止める。
+//!   回収しきれなければ終了コード 5（詳細は `main.rs`・[`sys`]。REPAIR-5）
+//! - 試験: `tests/peer_auth.rs`（TASK-117.3。別 UID の listener の拒否は `#[ignore]` の実機前提）、`tests/e2e.rs`（TASK-117.4。層 A は偽
+//!   backend、層 B は実 KVM / HVF の `#[ignore]`）
 //!
 //! # 未実装範囲（REPAIR-3）
-//! - kill / delete / state、create と start の分離、block / net の指定、2 台以上の vCPU は `UNIMPLEMENTED`
-//!   （型つき本体と合わせて #1869 の設計）。実 Linux カーネルの起動完走は保証しない（microvm 側の未実装）。
-//! - SIGKILL では後始末が効かない。Windows には SIGTERM の経路が無い（SIGINT・SIGHUP も対象外）。
-//! - 要求本体 `Vec<String>` は暫定契約で、型つき本体（W1 の `RuntimeRequest`・#4662）への置換は未着手。
-//! - core 側からの plugin-microvm 起動経路（`BackendKind` への追加）は #1869 の設計の 4.9 で扱う。
-//! - 非 unix ビルドでは既定パス解決・接続が `Unimplemented` となり fail-closed になる。
-//!
-//! # 暫定契約（spec 未規定）
-//! 引数構文 `--socket <path>` / `--socket=<path>` と既定 socket 名 [`DEFAULT_SOCKET_NAME`] は本リポ独自の暫定値。
+//! - kill / delete / state、create と start の分離、block / net の指定、2 台以上の vCPU は `UNIMPLEMENTED`（型つき本体と合わせて #1869
+//!   の設計）。実 Linux カーネルの起動完走は保証しない
+//! - SIGKILL では後始末が効かない。Windows には SIGTERM の経路が無い（SIGINT・SIGHUP も対象外）
+//! - 要求本体 `Vec<String>` は暫定契約で、型つき本体（W1 の `RuntimeRequest`・#4662）への置換は未着手。core
+//!   側の起動経路（`BackendKind`）は #1869 の設計の 4.9
+//! - 非 unix ビルドでは既定パス解決・接続が `Unimplemented` となり fail-closed になる
 //!
 //! 対応 ID: TASK-117・PLUG-1・PLUG-4・PLUG-11・PLUG-12・MVM-1・REPAIR-3・REPAIR-5。
 

@@ -1,37 +1,15 @@
-//! `profiles` の起動対象絞り込みのうち、`--profile` 引数と環境変数の解析（STACK-10・TASK-187.1・#631）。
+//! `profiles` の起動対象絞り込みのうち、`--profile` 引数と環境変数の解析（STACK-10・TASK-187.1）。
 //!
-//! 呼び出し元は CLI の `up` 結線（#3639）。結線側が argv から `--profile` の値を集め、環境変数
-//! [`PROFILES_ENV`] を読んで [`resolve_active_profiles`] へ渡す。本モジュールは `std::env` も argv も
-//! 読まない純関数で、アクティブなプロファイル集合 [`ActiveProfiles`] だけを返す。
-//! サービスの有効判定と `up <service>` の明示指定による追加は [`select_enabled_services`]（#632・TASK-187.2）、
-//! `depends_on` による無効サービス参照の拒否（有効 → 無効の辺はエラー）は同関数の末尾で行う（#633・TASK-187.3）。
-//! `up <service>` で起動対象を明示対象とその依存の閉包へ狭める処理は本モジュールの範囲外（#3639 の結線側）で、
-//! 本モジュールは `targets()` で明示対象を渡すところまでを担う（REPAIR-3）。
+//! 呼び出し元は CLI の `up` 結線（#3639）。結線側が argv から `--profile` の値を集め、環境変数 [`PROFILES_ENV`] を読んで
+//! [`resolve_active_profiles`] へ渡す。本モジュールは `std::env` も argv も読まない純関数で、アクティブなプロファイル集合
+//! [`ActiveProfiles`] だけを返す。
 //!
-//! 規則（compose の文書化された挙動に合わせる。出典: compose-spec `15-profiles.md` の名前の正規表現と、
-//! docker compose の `--profile` / `COMPOSE_PROFILES`。一次情報の再確認（#632）はネットワーク外で実施できず未確認）:
-//! - `--profile` が 1 つ以上あればそれだけを使い、環境変数は見ない（合算しない。不正な値でも無視する）。
-//! - `--profile` が無いときだけ環境変数をカンマで分割し、前後の空白を除き、空要素を飛ばす。
-//! - `--profile` の値はカンマで分割しない。1 値が 1 名前で、カンマを含めば名前不正になる。
-//! - 名前は `[a-zA-Z0-9][a-zA-Z0-9_.-]+`（2 文字以上）。fail-closed のため 1 文字の名前は拒否する。
-//! - `--profile '*'`（docker compose CLI のワイルドカード拡張）は未対応で名前不正として拒否する（REPAIR-3）。
-//!
-//! 環境変数名は `COMPOSE_PROFILES` ではなく `FANDHE_CONTAINER_PROFILES` とする（本リポの慣例。
-//! `COMPOSE_PROFILES` を受けるかはオーナー判断待ち）。
-//!
-//! 有効サービスの規則（#632。compose-spec `15-profiles.md` に合わせる。上記と同じく一次情報は未確認）:
-//! - `profiles` が空のサービスは常に有効。
-//! - `profiles` を持つサービスは、実効集合のどれか 1 つと一致すれば有効。
-//! - 明示対象（`up <service>`）の `profiles` は実効集合に加わる（同じ profile を持つ他サービスも有効になる）。
-//! - 存在しない明示対象・不正な対象の profile 名は fail-closed で拒否する。
-//!
-//! 無効サービス参照の拒否（#633・TASK-187.3。STACK-10・compose-spec `15-profiles.md` に合わせる）:
-//! - 有効なサービスが `depends_on` で無効なサービス（定義はあるが有効集合に無い）を参照したら、
-//!   依存先を自動では有効にせず [`ServiceSelectError::DisabledDependency`] で拒否する（起動前・1 つも起動しない）。
-//! - 無効なサービス自身の `depends_on` は見ない（起動しないため）。有効 → 有効の辺は拒否しない。
-//! - `services` に無い名前への参照は本検査の対象外で、絞り込み後の `plan_startup` の `UNKNOWN_DEPENDENCY` が担う。
-//! - 明示対象（`up <service>`）が無効なサービスに依存する場合も拒否する。依存先も明示対象に含めれば通る。
-//! - 複数の違反があるときは、サービス名・依存先名の昇順で最初の 1 件を返す（決定的）。
+//! - 解析の規則は [`resolve_active_profiles`] の doc。
+//!   サービスの有効判定・明示対象の追加・無効サービス参照の拒否（TASK-187.2・TASK-187.3）は [`select_enabled_services`] の doc
+//! - `up <service>` で起動対象を明示対象とその依存の閉包へ狭める処理は本モジュールの範囲外（#3639 の結線側）で、`targets()`
+//!   で明示対象を渡すところまでを担う（REPAIR-3）
+//! - 環境変数名は `COMPOSE_PROFILES` ではなく `FANDHE_CONTAINER_PROFILES` とする（本リポの慣例。`COMPOSE_PROFILES`
+//!   を受けるかはオーナー判断待ち）
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -52,7 +30,7 @@ pub const MAX_ACTIVE_PROFILES: usize = 256;
 /// プロファイル名 1 つの最大バイト数（文字の検査より先に見る）。
 pub const MAX_PROFILE_NAME_BYTES: usize = 64;
 
-/// アクティブなプロファイルの集合（重複なし・昇順）。#632 が有効サービスの判定に使う。
+/// アクティブなプロファイルの集合（重複なし・昇順）。有効サービスの判定に使う。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActiveProfiles(BTreeSet<String>);
 
@@ -225,6 +203,14 @@ fn add_name(
 ///
 /// `cli_values` が 1 件以上なら環境変数は見ない。0 件なら `env_value`（未設定は `None`）を
 /// カンマ分割して使う。どちらも無ければ空集合（`profiles` を持たないサービスだけが有効になる）。
+///
+/// 規則（compose の文書化された挙動に合わせる。出典: compose-spec `15-profiles.md` の名前の正規表現と、
+/// docker compose の `--profile` / `COMPOSE_PROFILES`。一次情報の再確認はネットワーク外で実施できず未確認）:
+/// - `--profile` が 1 つ以上あればそれだけを使い、環境変数は見ない（合算しない。不正な値でも無視する）。
+/// - `--profile` が無いときだけ環境変数をカンマで分割し、前後の空白を除き、空要素を飛ばす。
+/// - `--profile` の値はカンマで分割しない。1 値が 1 名前で、カンマを含めば名前不正になる。
+/// - 名前は `[a-zA-Z0-9][a-zA-Z0-9_.-]+`（2 文字以上）。fail-closed のため 1 文字の名前は拒否する。
+/// - `--profile '*'`（docker compose CLI のワイルドカード拡張）は未対応で名前不正として拒否する（REPAIR-3）。
 pub fn resolve_active_profiles<'a, I>(
     cli_values: I,
     env_value: Option<&OsStr>,
@@ -297,7 +283,7 @@ pub enum SelectLimit {
     NameBytes,
 }
 
-/// 有効サービス判定の失敗（STACK-10・TASK-187.2・#632）。`Display` は untrusted なサービス名・
+/// 有効サービス判定の失敗（STACK-10・TASK-187.2）。`Display` は untrusted なサービス名・
 /// profile 名を出さず、明示対象の 0 始まりの位置だけを出す（端末の偽装を避ける）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -317,7 +303,7 @@ pub enum ServiceSelectError {
         /// 超過した上限。
         limit: SelectLimit,
     },
-    /// 有効なサービスが、profile で無効なサービスを `depends_on` で参照している（STACK-10・#633）。
+    /// 有効なサービスが、profile で無効なサービスを `depends_on` で参照している（STACK-10）。
     /// 名前は untrusted のため `Display` には出さない（結線側が無害化して表示する）。
     DisabledDependency {
         /// 参照元（有効）のサービス名。
@@ -384,7 +370,7 @@ pub fn is_service_enabled(service: &Service, active: &ActiveProfiles) -> bool {
 }
 
 /// 有効サービスの判定結果（STACK-10・TASK-187.2）。CLI の `up` 結線（#3639）が [`Self::select`] で
-/// `UpProject.services` を作る。`depends_on` の検査（#633）は [`select_enabled_services`] が済ませている。
+/// `UpProject.services` を作る。`depends_on` の検査は [`select_enabled_services`] が済ませている。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnabledServices {
     effective: ActiveProfiles,
@@ -438,8 +424,19 @@ impl EnabledServices {
 /// 明示対象の `profiles` は実効集合に加わり、明示対象自身は常に有効になる。`targets` は
 /// サービス名の完全一致で引く `&str` で、argv の非 UTF-8 の扱いは結線側（#3639）が行う。
 /// 存在しない対象・不正な profile 名・上限超過は fail-closed でエラーにする。
-/// 有効 → 無効の `depends_on` も `DisabledDependency` で拒否する（#633。検査の呼び忘れを
-/// 防ぐため本関数に組み込み、`EnabledServices` は検査を通った構成だけが得る）。
+///
+/// 有効サービスの規則（compose-spec `15-profiles.md` に合わせる。一次情報は未確認）:
+/// - `profiles` が空のサービスは常に有効。`profiles` を持つサービスは、実効集合のどれか 1 つと一致すれば有効。
+/// - 明示対象（`up <service>`）の `profiles` は実効集合に加わる（同じ profile を持つ他サービスも有効になる）。
+///
+/// 無効サービス参照の拒否（TASK-187.3。STACK-10）。検査の呼び忘れを防ぐため本関数に組み込み、
+/// `EnabledServices` は検査を通った構成だけが得る:
+/// - 有効なサービスが `depends_on` で無効なサービス（定義はあるが有効集合に無い）を参照したら、
+///   依存先を自動では有効にせず [`ServiceSelectError::DisabledDependency`] で拒否する（起動前・1 つも起動しない）。
+/// - 無効なサービス自身の `depends_on` は見ない（起動しないため）。有効 → 有効の辺は拒否しない。
+/// - `services` に無い名前への参照は本検査の対象外で、絞り込み後の `plan_startup` の `UNKNOWN_DEPENDENCY` が担う。
+/// - 明示対象（`up <service>`）が無効なサービスに依存する場合も拒否する。依存先も明示対象に含めれば通る。
+/// - 複数の違反があるときは、サービス名・依存先名の昇順で最初の 1 件を返す（決定的）。
 pub fn select_enabled_services<'a, I>(
     services: &BTreeMap<String, Service>,
     active: &ActiveProfiles,
@@ -898,7 +895,7 @@ mod tests {
         }
     }
 
-    /// STACK-10・#633: 有効 → 無効の depends_on は拒否される。
+    /// STACK-10: 有効 → 無効の depends_on は拒否される。
     #[test]
     fn stack_10_enabled_depends_on_disabled_rejected() {
         let m = dep_map(&[("web", &[], &["debug"]), ("debug", &["dbg"], &[])]);

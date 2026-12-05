@@ -1,33 +1,29 @@
 //! fandhe-container-plugin-windows バイナリの入口（薄いラッパー。ロジックは lib 側）。
 //!
-//! 別プロセス（windows-execution-layout.md〔#1862。2026-11-13 に #2230 で承認〕で本 crate は起動役の補助へ作り替える。#4672）。argv / 環境変数を lib の `resolve_startup` へ渡し、
-//! core が bind 済みの UDS へ `UdsStream::connect`（peer credential 検証つき。PLUG-12）で接続して
-//! `frame_loop::serve` で要求を `adapter::WindowsRuntimeAdapter` へ渡して順次処理する
-//! （TASK-116.2・#393、TASK-116.3・#394）。終了時に stderr へ 1 行 JSON
-//! （英語・機械可読）を出す。
+//! 別プロセス（windows-execution-layout.md〔#2230 で承認〕で本 crate は起動役の補助へ作り替える。#4672）。argv / 環境変数を lib の
+//! `resolve_startup` へ渡し、core が bind 済みの UDS へ `UdsStream::connect`（peer credential 検証つき。PLUG-12）で接続して `frame_loop::serve`
+//! で要求を `adapter::WindowsRuntimeAdapter` へ渡して順次処理する（TASK-116.2、TASK-116.3）。終了時に stderr へ 1 行
+//! JSON（英語・機械可読）を出す。
 //!
-//! serve 終了後（正常切断・異常終了とも）に `release_all` で保持中の共有マウントを解除し、件数を出す（WIN-2）。
-//! 実行場所（Windows ホスト側か WSL2 内か）と core との接続経路は未確定（#1415 でオーナー判断待ち）。
-//! 現状の実バックエンドは `wsl.exe` を起動できる Windows ホスト上でだけ動作し、非 Windows では create が
-//! `UNIMPLEMENTED`。一方で plugin 境界機構の UDS は unix 限定で、両方を満たす経路はまだ無い。
-//!
-//! 終了コード: 0 = 相手の正常切断または SIGTERM でループ終了、1 = SIGTERM ハンドラの登録失敗・Linux の未確認アーキテクチャ（TASK-116.5・#396）、2 = 起動設定の解決失敗、3 = 接続失敗、
-//! 4 = フレームループの異常終了（転送エラー・プロトコル違反）、5 = 共有マウントの解除失敗が残った
-//! （serve の結果に関わらず優先。`plugin.cleanup` は `remaining` の件数のみを出す）。終了後に残った
-//! マウントを本 plugin から回収する手段は未実装で、対象の特定に必要な情報も出力しない（プロセスを
-//! またぐ回収は #1412。理由は `adapter` のモジュール doc「未実装範囲」を参照。WIN-2・REPAIR-3）。
-//! SIGTERM（#396）: 次の受信境界（検知遅れは最大 `IDLE_POLL` 1 秒）でループを抜け、`plugin.shutdown` を出して
-//! 上記の `release_all`（最大 `RELEASE_ALL_BUDGET` 4 秒）で共有マウントを解除してから終了する。要求処理中に届いた場合は、各段の境界（次の WSL2 操作の着手前）で要求を打ち切って解除へ進む（実行中の 1 段は中断できず、その持ち分までは待つ）。SIGKILL・猶予超過では
-//! マウントが残り得る（回収は #1412）。SIGINT / SIGHUP は対象外。
-//! Windows ホスト上の終了要求は未実装（REPAIR-3）: Windows ビルドは何も登録せず `Ok` で進むため、切断（EOF）
-//! 以外の終了要求では `release_all` を通らない（実行場所の判断は #1415、プロセスをまたぐ回収は #1412）。
-//! SIGTERM ハンドラを登録するのは Linux（x86_64 / aarch64）・macOS のみで、Linux の他アーキテクチャは
-//! 起動を終了コード 1 で拒否する（`sys` のモジュール doc 参照）。
-//! ヘルスチェック（`ping`）は adapter が即応答する。
-//! 接続経路は peer 認証つき `UdsStream::connect` のみ（TASK-116.4・#395・PLUG-12）。別 UID の listener は
-//! `PERMISSION_DENIED`・終了コード 3 で fail-closed し、`peer_auth_rejections` に件数のみ出す。
-//! 出力は固定文言と列挙名のみで、socket パス・引数値・環境変数値・受信データを含めない。
-//! peer 認証の拒否イベントは件数のみ出す（永続的な監査ログへの配線は #1869 の設計の 4.7 で未実装。REPAIR-3）。
+//! - 接続経路は peer 認証つき `UdsStream::connect` のみ（TASK-116.4・PLUG-12）。別 UID の listener は `PERMISSION_DENIED`・終了コード 3 で
+//!   fail-closed し、`peer_auth_rejections` に件数のみ出す（永続的な監査ログへの配線は #1869 の設計の 4.7 で未実装。REPAIR-3）。
+//!   出力は固定文言と列挙名のみで、socket パス・引数値・環境変数値・受信データを含めない
+//! - serve 終了後（正常切断・異常終了とも）は `release_all` で保持中の共有マウントを解除し、件数を出す（WIN-2）。
+//!   終了コード: 0 = 相手の正常切断または SIGTERM でループ終了、1 = SIGTERM ハンドラの登録失敗・Linux
+//!   の未確認アーキテクチャ（TASK-116.5）、2 = 起動設定の解決失敗、3 = 接続失敗、4 =
+//!   フレームループの異常終了（転送エラー・プロトコル違反）、5 = 共有マウントの解除失敗が残った（serve
+//!   の結果に関わらず優先。`plugin.cleanup` は `remaining` の件数のみを出す）。終了後に残ったマウントを本 plugin
+//!   から回収する手段は未実装で、対象の特定に必要な情報も出力しない（プロセスをまたぐ回収は #1412。理由は
+//!   `adapter::WindowsRuntimeAdapter::release_all` の doc。REPAIR-3）
+//! - SIGTERM: 次の受信境界（検知遅れは最大 `IDLE_POLL` 1 秒）でループを抜け、`plugin.shutdown` を出して `release_all`（最大
+//!   `RELEASE_ALL_BUDGET` 4 秒）で共有マウントを解除してから終了する。要求処理中に届いた場合は、各段の境界（次の WSL2
+//!   操作の着手前）で要求を打ち切って解除へ進む（実行中の 1 段は中断できず、その持ち分までは待つ）。
+//!   SIGKILL・猶予超過ではマウントが残り得る（回収は #1412）。SIGINT / SIGHUP は対象外
+//! - SIGTERM ハンドラを登録するのは Linux（x86_64 / aarch64）・macOS のみで、Linux の他アーキテクチャは起動を終了コード 1
+//!   で拒否する（`sys` の doc 参照）。Windows ビルドは何も登録せず `Ok` で進むため、切断（EOF）以外の終了要求（Windows
+//!   ホスト上の終了要求は未実装。REPAIR-3）では `release_all` を通らない
+//! - 実行場所（Windows ホスト側か WSL2 内か）と core との接続経路は未確定（#1415 でオーナー判断待ち）。実バックエンドは
+//!   Windows ホスト上でだけ動作し、非 Windows では create が `UNIMPLEMENTED`。UDS は unix 限定で、両方を満たす経路はまだ無い
 
 use std::process::ExitCode;
 use std::time::Duration;

@@ -1,73 +1,23 @@
-//! 要求ハンドラ（`frame_loop::RequestHandler` の実装）。TASK-117.1・#710、TASK-117.2・#711。PLUG-1・MVM-1・REPAIR-3。
+//! 要求ハンドラ（`frame_loop::RequestHandler` の実装。TASK-117.1・TASK-117.2。PLUG-1・MVM-1・REPAIR-3）。
 //!
-//! 呼び出し元: `main.rs` が `frame_loop::serve_until` へ渡す。要求の先頭要素（操作名）で分岐する暫定契約
-//! （本体 `Vec<String>`。型つき本体〔W1 の `RuntimeRequest`・#4662〕への置換は未着手。core の入口に乗せるのは
-//! docs/design/plugin-backend-wiring.md 4.9 で範囲外の将来候補）。
-//! microVM 本体の操作は [`MicrovmBackend`] 越しに `fandhe-container-microvm` へ委譲する。backend は OS で分かれる:
-//! Linux は `KvmBackend`（同時 4 台。x86_64 は bzImage で cmdline は 4095 バイトまで、aarch64 は arm64 Image と FDT〔#3696〕で cmdline は 2047 バイトまで〔#3971〕）、macOS の aarch64 は `HvfBackend`（Hypervisor.framework。同時 1 台・
-//! arm64 Image・cmdline は 2047 バイトまで。TASK-192.18・#3800・MVM-5）、それ以外（macOS x86_64・Windows）は常に
-//! `UNIMPLEMENTED` の `UnsupportedBackend`。上限（同時台数・cmdline）は OS ではなく backend の性質として
-//! [`MicrovmBackend::VM_LIMIT`]・[`MicrovmBackend::CMDLINE_MAX_BYTES`] が持つ。
+//! 呼び出し元: `main.rs` が `frame_loop::serve_until` へ渡す。要求の先頭要素（操作名）で分岐する暫定契約（本体 `Vec<String>`。
+//! 型つき本体〔W1 の `RuntimeRequest`・#4662〕への置換は未着手。core の入口に乗せるのは docs/design/plugin-backend-wiring.md 4.9
+//! で範囲外の将来候補）。ワイヤー契約は `handle` の doc。
 //!
-//! # 操作（暫定ワイヤー契約・spec 未規定）
-//! | 操作 | 要求 | 応答 |
-//! | ---- | ---- | ---- |
-//! | ping | `["ping"]` | `["pong"]` |
-//! | start | `["start", id, kernel_path, initrd_path または "", cmdline, vcpus, mem_mib]`（ちょうど 7 要素） | `["running"]` |
-//! | stop | `["stop", id]`（ちょうど 2 要素） | `["stopped", <停止理由の固定名>]` |
-//!
-//! 上記以外（kill・delete・state・I/O 系の名前を含む）は `UNIMPLEMENTED`（実装済みを装わない。REPAIR-3）。
-//! 現時点の `vcpus` は 1 のみ受ける（2 以上は microvm 側が未実装のため `UNIMPLEMENTED`）。block / net は付けない。
-//!
-//! # I/O パスは境界を通らない（MVM-1）
-//! UDS が運ぶのは制御操作（ping / start / stop）だけ。デバイスモデル（virtio-mmio・virtqueue・block / net backend）と
-//! vCPU の exit 処理は plugin プロセス内の `fandhe-container-microvm` が担い、デバイスの読み書きのために RPC を発行する
-//! 経路は持たない（受理する操作の集合は [`ACCEPTED_OPS`] で機械照合する）。
-//!
-//! # 入力検証と資源
-//! 要素数 → id → 重複・上限 → 数値 → パス → イメージ読み込み → backend の順で fail-closed に検証する。エラー文言は固定で、
-//! id・パス・cmdline・I/O エラー文言を反射しない。イメージは symlink・非通常ファイルを拒否し、上限を読む前に判定する。
-//! unix では `/` から要素ごとに `openat(O_NOFOLLOW)` で辿り、祖先の symlink も拒否する（SEC-1。#3748）。
-//! 同時 VM 数は backend ごとの [`MicrovmBackend::VM_LIMIT`]（既定は [`MAX_VMS`]）で抑える。停止は [`STOP_DEADLINE`]（RPC 期限より短い。REPAIR-5）。
-//!
-//! stop の結果行（`op=plugin.microvm.stop`）は、backend が ioeventfd の件数を持つとき末尾に ` ignored=N unbind_failed=M` を足す（#4161・MVM-1・REPAIR-4。
-//! `ignored` は `op=microvm.ioevent` の経路で受理条件を満たさず捨てた通知、`unbind_failed` は `op=kvm.ioeventfd.deassign` と同じ解除失敗の VM ごとの件数。
-//! 数値と固定キーのみ。件数を持たない backend〔HVF 等〕・start・エラーは従来の行。UDS の応答は変えない）。
-//! あわせて backend が munmap の失敗件数を持つとき、その後ろに ` unmap_failures=K` を 0 件でも省かず足す（#4410・MVM-1・REPAIR-4。
-//! KVM は `StopReport::unmap_failures` の VM ごとの値で、`op=microvm.vcpus_stopped` の `unmap_failures=` と同じ。ホストのメモリのリークの兆候。
-//! HVF は `HvfStopReport::unmap_failures`（ゲスト RAM の backing の munmap のみ。`hv_vm_unmap` の失敗は含まない）の VM ごとの値で、
-//! `op=hvf.microvm.stop` の `unmap_failures=` と同じ。#4411・#4437）。
-//! HVF はさらに続けて ` vm_unmap_failures=K` を 0 件でも足す（`hv_vm_unmap` の失敗。`HvfStopReport::vm_unmap_failures` の VM ごとの値で、
-//! `op=hvf.microvm.stop` の同名キー・`op=hvf.vm_unmap` の行数と同じ。`unmap_failures` とは互いに素。#4455・MVM-5・REPAIR-4）。KVM・偽 backend は `None` で出さない。
-//! ioeventfd の件数と独立に出し（順序は ioevent → unmap → vm_unmap）、持たない backend〔試験の偽 backend 等。`UnsupportedBackend` は VM を作れず該当しない〕は従来の行。
-//! 終了時の一括停止の行（`op=plugin.microvm.stop_all`）には、止めた VM の件数を同じ固定キーと順序で合算して末尾に足す（#4438・MVM-1・REPAIR-4。[`StopAllReport::result_line`]）。
-//! 合算は項目ごとに独立で、`Some` を返した VM だけを足し、全 VM が `None`（0 台を含む）の項目は出さない。予算切れで切り離した VM も `stop` が `Ok` なら含め、
-//! `Err`（`failed`）の VM は件数を持たないため含めない（`failed` や切り離しがあるとき合算は下限）。
-//! 末尾にはさらに ` mmio_ignored=L` を 0 件でも足す（#4459・MVM-1・MVM-5・REPAIR-4）。MMIO exit 経路（KVM の datamatch に合わない書き込みと、ioeventfd が無く常にこの経路の HVF）で
-//! 受理判定に落ちて捨てた `QUEUE_NOTIFY` の VM ごとの件数で、値は KVM が `StopReport::mmio_ignored`、HVF が `HvfStopReport::mmio_ignored`。
-//! 既存の ` ignored=`（ioeventfd 経路）とは互いに素で、4 バイト以外の幅の書き込みは含まない。順序は ioevent → unmap → vm_unmap → mmio_ignored。
-//! 偽 backend は `None` で出さない。`stop_all` も同じ規則で合算する。
-//! # 注意・残余（REPAIR-3）
-//! - plugin プロセスは SIGUSR2 を使わない（microvm の `run_once` がプロセス全体の handler を入れる）。
-//! - stop が `TIMEOUT` の後、vCPU スレッドが自力で終わるまで資源（ゲスト RAM・fd）が残る。backend から終了を観測できないため、
-//!   期限切れで切り離した VM は、終了を観測するまで [`MicrovmBackend::VM_LIMIT`] の計数に残す（`detached`。資源上限。REPAIR-5）。
-//!   終了の観測は `stop` の前に取った [`MicrovmBackend::ExitWatch`] への待たない照会（`VcpuExitWatch::state`。待ちの期限は 0）で行い、
-//!   契機は `start` 要求の上限判定の直前と [`MicrovmRuntimeAdapter::reclaim_detached`] の明示呼び出しだけ（監視スレッドは持たない。#3745）。
-//!   終了（`Released`）を観測したものだけ枠を返し、観測できない間は返さない（fail-closed）。
-//! - 残余: `KVM_RUN` や ioctl の中で D 状態のまま戻らない vCPU スレッドは `Pending` のままで枠は返らない（回復は plugin の再起動）。
-//!   microvm 側で memslot の削除に失敗した場合は、`Released` でもゲスト RAM の mapping が残りうる（microvm 側の fail-closed の既存仕様）。
-//!   macOS（`HvfBackend`）では TIMEOUT の後に `detached` が生じ、枠は返らない（`Pending` 固定）。microvm が TIMEOUT 時にゲスト RAM の
-//!   対応付けをリークし、プロセスが終わるまで同じプロセスで VM を作り直せないため。回収は plugin の再起動で、後から回収する件は #3908。
-//!   `UnsupportedBackend`（macOS x86_64・Windows）では VM を作れないため `detached` は生じない。
-//! - macOS の Hypervisor.framework は 1 プロセスに 1 VM（#3783）。上限 1 の 2 台目は `RESOURCE_EXHAUSTED`（`too many microVMs`）で拒否する。
-//!   シリアル出力の取り出し・block / net・SMP は未接続。実機の記録は人間担当の #3803。
-//! - イメージ読み込みは別スレッドで走らせ [`IMAGE_READ_DEADLINE`] で `TIMEOUT` にする（REPAIR-5）。期限切れのスレッドは取り消せず、
-//!   I/O が戻るまで読み込みの枠（`MAX_INFLIGHT_READS`。adapter ごとの計数器で、本番は 1 adapter のためプロセス全体の上限と等価。#3900）を保持する。枠が尽きると、I/O が戻るまで（戻らなければ plugin の再起動まで）
-//!   `RESOURCE_EXHAUSTED` になる。
-//! - 呼び出し側は symlink を含まないパスを渡す
-//!   （祖先の symlink は unix で拒否される。macOS の `/tmp`・`/var`、merged-usr の `/lib` なども拒否される。`/` は信頼する起点）。
-//!   Windows は祖先を検査せず、lstat の失敗の分類（`map_lstat_error`）も best-effort（reparse point は未検査。Windows の backend は `UnsupportedBackend` で `start` が `UNIMPLEMENTED` のため VM は起動しない）。
-//! - 実 Linux カーネルの起動完走は保証しない（実機での通しの記録は #3781 等で、KVM aarch64 のシリアル割り込みは SPI で結線済み〔#3943・#3955〕）。実 KVM の通しは `tests/e2e.rs` の `#[ignore]` 試験（TASK-117.4・#713）、実 Hypervisor.framework の通しは同じ `tests/e2e.rs` の macOS aarch64 の `#[ignore]` 試験（TASK-192.18・#3800）。
+//! - 操作: `ping` / `start` / `stop` の 3 つ。それ以外（kill・delete・state・I/O 系の名前を含む）は `UNIMPLEMENTED`（REPAIR-3）
+//! - 委譲: microVM 本体の操作は [`MicrovmBackend`] 越しに `fandhe-container-microvm` へ委譲する。backend は OS で分かれる:
+//!   Linux は `KvmBackend`、macOS の aarch64 は `HvfBackend`（TASK-192.18・MVM-5）、それ以外は常に `UNIMPLEMENTED` の `UnsupportedBackend`
+//! - 上限: 同時台数・cmdline は OS ではなく backend の性質として [`MicrovmBackend::VM_LIMIT`]・[`MicrovmBackend::CMDLINE_MAX_BYTES`] が持つ
+//! - I/O パスは境界を通らない（MVM-1）: UDS が運ぶのは制御操作だけで、デバイスの読み書きのために RPC を発行する経路は持たない
+//!   （受理する操作の集合は [`ACCEPTED_OPS`] で機械照合する）
+//! - 入力は fail-closed に検証し（順序は `do_start` の doc）、エラー文言は固定で id・パス・cmdline・I/O エラー文言を反射しない
+//! - 停止は [`STOP_DEADLINE`]（RPC 期限より短い。REPAIR-5）。stop の結果行（`op=plugin.microvm.stop`）の件数は観測専用で、UDS の応答を変えない（REPAIR-4）
+//! - 切り離した VM・イメージ読み込みの枠・symlink を含むパスの残余は `reclaim_detached`・`read_image` の doc（REPAIR-3・REPAIR-5）
+//! - plugin プロセスは SIGUSR2 を使わない（microvm の `run_once` がプロセス全体の handler を入れる）
+//! - 実 Linux カーネルの起動完走は保証しない（実機での通しは #3781）。
+//!   実機の通しは `tests/e2e.rs` の `#[ignore]` 試験（KVM は TASK-117.4、Hypervisor.framework は TASK-192.18）
+//! - macOS の Hypervisor.framework は 1 プロセスに 1 VM のため、上限 1 の 2 台目は `RESOURCE_EXHAUSTED`（`too many microVMs`）で拒否する。
+//!   シリアル出力の取り出し・block / net・SMP は未接続（実機の記録は人間担当の #3803）
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -112,9 +62,9 @@ pub const STOP_ALL_BUDGET: Duration = Duration::from_secs(4);
 /// cmdline 本文の最大バイト数の既定（x86 boot protocol の `CMDLINE_CAPACITY` は NUL 込みの容量のため 1 引く）。
 const X86_CMDLINE_MAX_BYTES: usize = CMDLINE_CAPACITY as usize - 1;
 
-/// Linux の KVM backend の cmdline 本文の最大バイト数（MVM-1・#3971）。aarch64 は FDT の `bootargs` の上限
+/// Linux の KVM backend の cmdline 本文の最大バイト数（MVM-1）。aarch64 は FDT の `bootargs` の上限
 /// （microvm の `arm64_layout`・`load_arm64` と同じ定数。入口で拒否しないと別の段のエラーになる）、x86_64 は boot protocol の値。
-/// x86_64・aarch64 以外の Linux は従来どおり既定の 4095。
+/// x86_64・aarch64 以外の Linux は既定の 4095。
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const KVM_CMDLINE_MAX_BYTES: usize = fandhe_container_microvm::arm64_layout::ARM64_MAX_BOOTARGS;
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -181,7 +131,7 @@ pub struct BootSpec {
     pub cmdline: String,
 }
 
-/// 切り離した VM の終了観測の結果（PLUG-1・REPAIR-5・#3745）。真偽値にせず、将来の状態を足せる形にする。
+/// 切り離した VM の終了観測の結果（PLUG-1・REPAIR-5）。真偽値にせず、将来の状態を足せる形にする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DetachedState {
@@ -191,7 +141,7 @@ pub enum DetachedState {
     Released,
 }
 
-/// [`MicrovmBackend::stop`] の成功時の結果（#4161・MVM-1・REPAIR-4）。
+/// [`MicrovmBackend::stop`] の成功時の結果（MVM-1・REPAIR-4）。
 ///
 /// `reason` は UDS の応答 `["stopped", <reason>]` に載る固定名。`ioevent` は stop の結果行（`op=plugin.microvm.stop`）の
 /// `ignored=` / `unbind_failed=` に出す件数で、件数を持たない backend（ioeventfd を使わない HVF 等）は `None`
@@ -202,18 +152,19 @@ pub struct StopOutcome {
     pub reason: &'static str,
     /// ioeventfd の無視・解除失敗の件数。持たない backend は `None`。
     pub ioevent: Option<IoEventCounts>,
-    /// munmap の失敗件数。KVM は `kvm_run` とゲスト RAM の合計（#4410）、HVF はゲスト RAM の backing のみ
-    /// （`hv_vm_unmap` の失敗は含まない。#4437）。持たない backend は `None`（0 と偽らない）。
+    /// munmap の失敗件数（ホストのメモリのリークの兆候）。KVM は `kvm_run` とゲスト RAM の合計、HVF はゲスト RAM の
+    /// backing のみ（`hv_vm_unmap` の失敗は含まない）。持たない backend は `None`（0 と偽らない）。
     pub unmap_failures: Option<u64>,
-    /// `hv_vm_unmap` の失敗件数（HVF の `HvfStopReport::vm_unmap_failures`。`unmap_failures` とは互いに素。#4455・MVM-5・REPAIR-4）。
+    /// `hv_vm_unmap` の失敗件数（HVF の `HvfStopReport::vm_unmap_failures`。`unmap_failures` とは互いに素。MVM-5・REPAIR-4）。
     /// 期限切れ・遅延回収で後から回収する分は含まない（`op=hvf.deferred_reclaim`）。持たない backend は `None`（0 と偽らない）。
     pub vm_unmap_failures: Option<u64>,
     /// MMIO exit 経路で受理判定に落ちて捨てた `QUEUE_NOTIFY` の件数（KVM は `StopReport::mmio_ignored`、HVF は `HvfStopReport::mmio_ignored`。
-    /// ioeventfd 経路の `ioevent.ignored` とは互いに素。#4459・MVM-1・MVM-5・REPAIR-4）。持たない backend は `None`（0 と偽らない）。
+    /// ioeventfd 経路の `ioevent.ignored` とは互いに素。4 バイト以外の幅の書き込みは含まない。MVM-1・MVM-5・REPAIR-4）。
+    /// 持たない backend は `None`（0 と偽らない）。
     pub mmio_ignored: Option<u64>,
 }
 
-/// stop の結果行に載せる backend の件数（観測専用。応答や成否には影響しない。#4161・#4410）。
+/// stop の結果行に載せる backend の件数（観測専用。応答や成否には影響しない）。
 /// start・エラー・件数を持たない backend は `Default`（すべて `None`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct StopLineCounts {
@@ -301,7 +252,7 @@ impl MicrovmBackend for KvmBackend {
             unmap_failures: Some(r.unmap_failures),
             // KVM の `StopReport` は `hv_vm_unmap` に相当する件数を持たない。
             vm_unmap_failures: None,
-            // `StopReport::mmio_ignored`（MMIO exit 経路で捨てた QUEUE_NOTIFY。#4459）。
+            // `StopReport::mmio_ignored`（MMIO exit 経路で捨てた QUEUE_NOTIFY）。
             mmio_ignored: Some(r.mmio_ignored),
         })
     }
@@ -372,12 +323,12 @@ impl MicrovmBackend for HvfBackend {
             ioevent: None,
             // microvm の `HvfStopReport::unmap_failures`（VM ごとのゲスト RAM の backing の munmap の失敗件数。
             // `hv_vm_unmap` の失敗は含まず、`op=hvf.vm_unmap` の行が別にある）。集約行 `op=hvf.microvm.stop` の
-            // `unmap_failures=` と同じ値（#4411・#4437・MVM-5・REPAIR-4）。
+            // `unmap_failures=` と同じ値（MVM-5・REPAIR-4）。
             unmap_failures: Some(r.unmap_failures),
             // `HvfStopReport::vm_unmap_failures`（`hv_vm_unmap` の失敗）。集約行 `op=hvf.microvm.stop` の同名キーと同じ値。
-            // 期限切れ・遅延回収の失敗は含まない（`op=hvf.deferred_reclaim`。#4439・#4455・MVM-5・REPAIR-4）。
+            // 期限切れ・遅延回収の失敗は含まない（`op=hvf.deferred_reclaim`。MVM-5・REPAIR-4）。
             vm_unmap_failures: Some(r.vm_unmap_failures),
-            // `HvfStopReport::mmio_ignored`（HVF は ioeventfd が無く QUEUE_NOTIFY は常に MMIO exit。#4459・MVM-5）。
+            // `HvfStopReport::mmio_ignored`（HVF は ioeventfd が無く QUEUE_NOTIFY は常に MMIO exit。MVM-5）。
             mmio_ignored: Some(r.mmio_ignored),
         })
     }
@@ -530,12 +481,16 @@ enum ImageKind {
 /// イメージを読む。symlink・非通常ファイルを拒否し、上限は読む前（metadata）と読み込み中（`take`）で二重に判定する。
 ///
 /// lstat と open の間の差し替えは unix で dev / ino の照合により検出する。unix では `/` から要素ごとに
-/// `O_NOFOLLOW` で辿って祖先の symlink を拒否し（`sys::open_regular_nofollow`。#3748）、Windows は祖先を検査しない（残余）。
-/// lstat の段の失敗も open の段と同じ分類にする（`map_lstat_error`。#3890）。
+/// `O_NOFOLLOW` で辿って祖先の symlink を拒否し（`sys::open_regular_nofollow`）、Windows は祖先を検査しない（残余）。
+/// lstat の段の失敗も open の段と同じ分類にする（`map_lstat_error`）。
 ///
 /// 応答しない FUSE 等で同期 I/O が止まっても RPC ハンドラ全体を止めないよう、実処理は別スレッドで走らせ
 /// [`IMAGE_READ_DEADLINE`] で打ち切る（REPAIR-5）。期限切れのスレッドは detach し、I/O の復帰後に自力で終わる。
-/// 枠は I/O が戻るまで保持し、`limiter`（adapter ごと）で生存中の読み込みが `MAX_INFLIGHT_READS` に達すると `RESOURCE_EXHAUSTED` になる。
+/// 枠は I/O が戻るまで保持し、`limiter`（adapter ごと）で生存中の読み込みが `MAX_INFLIGHT_READS` に達すると、
+/// I/O が戻るまで（戻らなければ plugin の再起動まで）`RESOURCE_EXHAUSTED` になる。
+/// 呼び出し側は symlink を含まないパスを渡す（unix は祖先の symlink も拒否し、macOS の `/tmp`・`/var`、
+/// merged-usr の `/lib` なども拒否される。`/` は信頼する起点）。Windows は祖先を検査せず、分類も best-effort
+/// （reparse point は未検査。Windows の backend は `UnsupportedBackend` で `start` が `UNIMPLEMENTED`）。
 fn read_image(
     limiter: &ReadLimiter,
     path: &Path,
@@ -564,13 +519,13 @@ fn read_image(
 }
 
 /// 実行中（期限切れで detach 済みを含む）の読み込みスレッド数の上限（REPAIR-5・リソース上限）。
-/// 枠は adapter ごとに持つ（本番は 1 プロセス 1 adapter のためプロセス全体の上限と等価。#3900）。
+/// 枠は adapter ごとに持つ（本番は 1 プロセス 1 adapter のためプロセス全体の上限と等価）。
 const MAX_INFLIGHT_READS: usize = 8;
 
-/// 読み込みスレッドの枠の計数器。adapter が所有し、`read_image` へ渡す（#3900）。
+/// 読み込みスレッドの枠の計数器。adapter が所有し、`read_image` へ渡す。
 ///
-/// 以前はプロセス全体の static だったため、同じ試験バイナリ内で並列に走る別 adapter の読み込みと枠を取り合い、
-/// 並列度が高いと `start` が `RESOURCE_EXHAUSTED` になる間欠失敗の原因になっていた。
+/// プロセス全体の static にすると、同じ試験バイナリ内で並列に走る別 adapter と枠を取り合い、並列度が高いと
+/// `start` が `RESOURCE_EXHAUSTED` になる間欠失敗になるため、adapter ごとに持つ。
 /// 計数器は `Arc` で reader スレッドにも渡すため、期限切れで detach したスレッドが adapter より長生きしても有効。
 #[derive(Clone, Debug)]
 struct ReadLimiter {
@@ -625,7 +580,7 @@ fn map_io(e: std::io::Error, kind: ImageKind) -> PluginError {
 
 /// `sys::open_regular_nofollow` の失敗を写す。入力不正（`INVALID_ARGUMENT`）にするのは「実体ではない」
 /// （ELOOP / ENOTDIR。`sys::is_not_real_entry`）だけで、EMFILE・EIO・ENAMETOOLONG 等は `INTERNAL`
-/// （NotFound / PermissionDenied は従来どおり）。`read_image_blocking` から呼ぶ（ERR-1・SEC-1・#3841）。
+/// （NotFound は `NOT_FOUND`、PermissionDenied は `PERMISSION_DENIED`）。`read_image_blocking` から呼ぶ（ERR-1・SEC-1）。
 #[cfg(unix)]
 fn map_nofollow_error(e: crate::sys::NoFollowOpenError, kind: ImageKind) -> PluginError {
     use crate::sys::{NoFollowOpenError as E, is_not_real_entry};
@@ -646,14 +601,14 @@ fn map_nofollow_error(e: crate::sys::NoFollowOpenError, kind: ImageKind) -> Plug
 }
 
 /// `symlink_metadata` の失敗を写す。open の段の `map_nofollow_error` と同じ入力不正には同じ
-/// `INVALID_ARGUMENT` と固定文言を返す（ERR-1・SEC-1・#3890。`read_image_blocking` から呼ぶ）。
+/// `INVALID_ARGUMENT` と固定文言を返す（ERR-1・SEC-1。`read_image_blocking` から呼ぶ）。
 ///
 /// ENOTDIR は `ErrorKind` で、ELOOP は sys の定数で判定する。lstat の失敗には祖先 / 最終要素の区別が無く、2 つの文言を
 /// 分ける手がかりはパスの形（末尾区切り）だけで、`ErrorKind` は std が OS ごとに errno を写した結果だから。
 /// - `NotADirectory`: 末尾区切りありは最終要素がディレクトリでない（`MSG_NOT_REGULAR`）、なしは
 ///   祖先が実ディレクトリでない（`MSG_BAD_ANCESTOR`）。`file/x/` のように両方当てはまる場合は前者になる。
 /// - ELOOP（`sys::is_not_real_entry`。unix のみ）: 祖先の symlink の解決の失敗（`MSG_BAD_ANCESTOR`）。
-/// - それ以外は従来どおり `map_io`（`map_io` 自体は他の失敗にも使うため変えない）。
+/// - それ以外は `map_io`。
 ///
 /// Windows は祖先を検査せず（残余）、この分類は best-effort（祖先が通常ファイルなら OS が
 /// `NOT_FOUND` 相当を返しうる。Windows では試験していない）。
@@ -730,14 +685,15 @@ pub struct StopAllReport {
     pub failed: usize,
     /// 予算切れで止めなかった台数。
     pub remaining: usize,
-    /// 止めた VM の ioeventfd の件数の合算（#4438）。1 台でも `Some` を返せば `Some`、全台 `None`（0 台を含む）なら `None`。
-    /// `stop` が `Ok` の VM は `stopped` でも `remaining`（予算切れの 1ms 停止）でも含め、`Err` の VM（`failed`）は含めない。
+    /// 止めた VM の ioeventfd の件数の合算。1 台でも `Some` を返せば `Some`、全台 `None`（0 台を含む）なら `None`。
+    /// `stop` が `Ok` の VM は `stopped` でも `remaining`（予算切れの 1ms 停止）でも含め、`Err` の VM（`failed`）は含めない
+    /// （`failed` や切り離しがあるとき合算は下限）。
     pub ioevent: Option<IoEventCounts>,
-    /// 止めた VM の munmap の失敗件数の合算（#4438）。含める VM と `None` の扱いは `ioevent` と同じ。
+    /// 止めた VM の munmap の失敗件数の合算。含める VM と `None` の扱いは `ioevent` と同じ。
     pub unmap_failures: Option<u64>,
-    /// 止めた VM の `hv_vm_unmap` の失敗件数の合算（#4455）。含める VM と `None` の扱いは `ioevent` と同じ。
+    /// 止めた VM の `hv_vm_unmap` の失敗件数の合算。含める VM と `None` の扱いは `ioevent` と同じ。
     pub vm_unmap_failures: Option<u64>,
-    /// 止めた VM の MMIO exit 経路で捨てた `QUEUE_NOTIFY` 件数の合算（#4459）。含める VM と `None` の扱いは `ioevent` と同じ。
+    /// 止めた VM の MMIO exit 経路で捨てた `QUEUE_NOTIFY` 件数の合算。含める VM と `None` の扱いは `ioevent` と同じ。
     pub mmio_ignored: Option<u64>,
 }
 
@@ -770,7 +726,7 @@ impl StopAllReport {
     }
 
     /// `main.rs` が終了時に出す `op=plugin.microvm.stop_all` の行を組む。台数に続けて、件数があれば stop の行と同じ接尾辞を足す
-    /// （id・パスは載せない。REPAIR-4）。件数が全て `None` なら従来の行と同一。
+    /// （id・パスは載せない。REPAIR-4）。件数が全て `None` なら接尾辞なしの行。
     pub fn result_line(&self, detached: usize) -> String {
         format!(
             "level={} op=plugin.microvm.stop_all stopped={} failed={} remaining={} detached={detached}{}",
@@ -822,7 +778,7 @@ pub struct MicrovmRuntimeAdapter<B: MicrovmBackend> {
     /// 停止が期限切れで切り離された（終了未観測の）VM の観測ハンドル。件数を [`MicrovmBackend::VM_LIMIT`] の計数に含める。
     /// `vms.len() + detached.len() <= B::VM_LIMIT` が保たれるため、長さは上限で抑えられる。
     detached: Vec<B::ExitWatch>,
-    /// イメージ読み込みスレッドの枠（adapter ごと。#3900）。
+    /// イメージ読み込みスレッドの枠（adapter ごと）。
     reads: ReadLimiter,
 }
 
@@ -837,7 +793,7 @@ impl<B: MicrovmBackend> MicrovmRuntimeAdapter<B> {
         }
     }
 
-    /// 読み込み枠の上限を指定して作る（試験用。#3900）。
+    /// 読み込み枠の上限を指定して作る（試験用）。
     #[cfg(test)]
     fn with_read_limiter(backend: B, reads: ReadLimiter) -> Self {
         Self {
@@ -852,7 +808,15 @@ impl<B: MicrovmBackend> MicrovmRuntimeAdapter<B> {
     }
 
     /// 終了を観測できた切り離し VM の枠を返し、返した件数を返す。待たない照会のみ（O(VM_LIMIT)。冪等）。
-    /// `start` の上限判定の直前から呼ばれる（#3745・REPAIR-5）。
+    /// `start` の上限判定の直前から呼ばれる（REPAIR-5）。
+    ///
+    /// - 切り離し: stop が `TIMEOUT` の後、vCPU スレッドが自力で終わるまで資源（ゲスト RAM・fd）が残る。backend から終了を
+    ///   観測できないため、期限切れで切り離した VM は終了を観測するまで `VM_LIMIT` の計数に残す（資源上限）
+    /// - 観測: `stop` の前に取った `ExitWatch` への待たない照会（`VcpuExitWatch::state`。待ちの期限は 0）。契機は `start` の
+    ///   上限判定の直前とこの関数の明示呼び出しだけで、監視スレッドは持たない。`Released` を観測したものだけ枠を返す（fail-closed）
+    /// - 残余: `KVM_RUN` や ioctl の中で D 状態のまま戻らない vCPU スレッドは `Pending` のままで枠は返らない（回復は plugin の再起動）。
+    ///   microvm 側で memslot の削除に失敗した場合は、`Released` でもゲスト RAM の mapping が残りうる
+    /// - `HvfBackend` は `Pending` 固定で枠は返らない（`HvfExitWatch` の doc）。`UnsupportedBackend` は VM を作れず切り離しは生じない
     pub fn reclaim_detached(&mut self) -> usize {
         let before = self.detached.len();
         let backend = &self.backend;
@@ -871,7 +835,8 @@ impl<B: MicrovmBackend> MicrovmRuntimeAdapter<B> {
         self.vms.is_empty()
     }
 
-    /// 全 VM を `budget` 内で登録順に止める。止めた VM の件数は [`StopAllReport`] に合算する（`Err` の VM は含めない。#4438）。予算切れ以降の VM は 1ms の期限で停止要求だけ出して切り離す。各 VM の期限は `min(STOP_DEADLINE, 残り予算)`。
+    /// 全 VM を `budget` 内で登録順に止める。止めた VM の件数は [`StopAllReport`] に合算する（`Err` の VM は含めない）。
+    /// 予算切れ以降の VM は 1ms の期限で停止要求だけ出して切り離す。各 VM の期限は `min(STOP_DEADLINE, 残り予算)`。
     pub fn stop_all(&mut self, budget: Duration) -> StopAllReport {
         let started = Instant::now();
         let mut report = StopAllReport {
@@ -921,6 +886,9 @@ impl<B: MicrovmBackend> MicrovmRuntimeAdapter<B> {
         }
     }
 
+    /// 起動する。要素数 → id → 重複・上限 → 数値 → パス → イメージ読み込み → backend の順に fail-closed で検証する。
+    ///
+    /// 上限判定の直前に切り離した VM の枠を回収する（`reclaim_detached`）。上限は `B::VM_LIMIT`（切り離し中を含む）。
     fn do_start(&mut self, body: &[String]) -> Result<Vec<String>, PluginError> {
         let [_, id, kernel, initrd, cmdline, vcpus, mem_mib] = body else {
             return Err(invalid(MSG_MALFORMED));
@@ -1014,10 +982,10 @@ impl<B: MicrovmBackend> MicrovmRuntimeAdapter<B> {
     /// 結果行 1 行を組む（id・パス・cmdline は載せない。REPAIR-4）。
     ///
     /// 成功で `ioevent` が `Some` のときだけ、末尾に ` ignored=N unbind_failed=M`（数値と固定キーのみ。0 件でも出す）を足し、
-    /// 続けて `unmap_failures` が `Some` のときだけ ` unmap_failures=K`（0 件でも出す。#4410）を足し、
-    /// さらに `vm_unmap_failures` が `Some` のときだけ ` vm_unmap_failures=K`（0 件でも出す。#4455）、
-    /// 最後に `mmio_ignored` が `Some` のときだけ ` mmio_ignored=L`（0 件でも出す。#4459）を足す。
-    /// すべて `None`（件数を持たない backend・start・エラー）は従来の行と同一。`ignored` は `op=microvm.ioevent` の経路、
+    /// 続けて `unmap_failures` が `Some` のときだけ ` unmap_failures=K`（0 件でも出す）を足し、
+    /// さらに `vm_unmap_failures` が `Some` のときだけ ` vm_unmap_failures=K`（0 件でも出す）、
+    /// 最後に `mmio_ignored` が `Some` のときだけ ` mmio_ignored=L`（0 件でも出す）を足す。
+    /// すべて `None`（件数を持たない backend・start・エラー）は接尾辞なしの行。`ignored` は `op=microvm.ioevent` の経路、
     /// `unbind_failed` は `op=kvm.ioeventfd.deassign` の件数と同じ事象の VM ごとの値（個々の失敗はそちらの行に出る）。
     fn result_line(
         op: &str,
@@ -1060,6 +1028,13 @@ impl<B: MicrovmBackend> MicrovmRuntimeAdapter<B> {
 }
 
 impl<B: MicrovmBackend> RequestHandler for MicrovmRuntimeAdapter<B> {
+    /// 要求の先頭要素（操作名）で分岐する（暫定ワイヤー契約・spec 未規定）。
+    ///
+    /// - `["ping"]` は `["pong"]`
+    /// - `["start", id, kernel_path, initrd_path または "", cmdline, vcpus, mem_mib]`（ちょうど 7 要素）は `["running"]`。
+    ///   `vcpus` は 1 のみ受ける（2 以上は microvm 側が未実装のため `UNIMPLEMENTED`）。block / net は付けない
+    /// - `["stop", id]`（ちょうど 2 要素）は `["stopped", <停止理由の固定名>]`
+    /// - 上記以外は `UNIMPLEMENTED`（実装済みを装わない。REPAIR-3）
     fn handle(&mut self, body: &[String]) -> Result<Vec<String>, PluginError> {
         match body.first().map(String::as_str) {
             Some(OP_PING) if body.len() == 1 => Ok(vec![REPLY_PONG.to_string()]),
@@ -1091,7 +1066,7 @@ impl<B: MicrovmBackend> RequestHandler for MicrovmRuntimeAdapter<B> {
 mod tests {
     use super::*;
 
-    /// `open_regular_nofollow` の errno を固定文言へ写す（ERR-1・SEC-1・#3841）。ELOOP / ENOTDIR だけが入力不正。
+    /// `open_regular_nofollow` の errno を固定文言へ写す（ERR-1・SEC-1）。ELOOP / ENOTDIR だけが入力不正。
     #[cfg(all(
         unix,
         any(
@@ -1414,7 +1389,7 @@ mod tests {
         }
     }
 
-    /// MVM-1・REPAIR-4・#4161・#4410: stop の結果行は件数があれば `ignored=` / `unbind_failed=` / `unmap_failures=` を足し、無ければ従来と同一。値は数値のみ。
+    /// MVM-1・REPAIR-4: stop の結果行は件数があれば `ignored=` / `unbind_failed=` / `unmap_failures=` を足し、無ければ接尾辞なし。値は数値のみ。
     #[test]
     fn mvm1_4161_stop_result_line_carries_ioevent_counts() {
         type A = MicrovmRuntimeAdapter<FakeBackend>;
@@ -1807,7 +1782,7 @@ mod tests {
         assert!(!e.message().contains("link/kernel"));
         assert_eq!(a.backend.starts, 0);
         assert!(a.is_empty());
-        // 陽性対照: 同じ実体を実パスで渡せば従来どおり起動する。
+        // 陽性対照: 同じ実体を実パスで渡せば起動する。
         assert_eq!(
             a.handle(&start_req("a", &real)).expect("ok"),
             s(&["running"])
@@ -2298,7 +2273,7 @@ mod tests {
         );
         assert_eq!(r.ioevent, Some(IoEventCounts::new(4, 5)));
         assert_eq!(r.unmap_failures, Some(7));
-        // 全台 None: 合算も None で行は従来と同一。
+        // 全台 None: 合算も None で行は接尾辞なし。
         let (r, d) = stop_all_with("c4438-4", &[], &[], STOP_ALL_BUDGET);
         assert_eq!((r.ioevent, r.unmap_failures), (None, None));
         assert_eq!(

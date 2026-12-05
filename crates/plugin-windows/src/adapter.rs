@@ -1,62 +1,26 @@
-//! `ContainerRuntime` 相当の要求を `fandhe-container-platform-windows` へ委譲するアダプタ
-//! （TASK-116.3・#394。PLUG-1・WIN-1・WIN-2・ERR-1・REPAIR-2・REPAIR-3・REPAIR-4・REPAIR-5）。
+//! `ContainerRuntime` 相当の要求を `fandhe-container-platform-windows` へ委譲するアダプタ（TASK-116.3。
+//! PLUG-1・WIN-1・WIN-2・ERR-1・REPAIR-2・REPAIR-3・REPAIR-4・REPAIR-5）。
 //!
-//! `frame_loop::serve` が復号した要求本体（`Vec<String>`）を [`WindowsRuntimeAdapter`]
-//! （[`RequestHandler`]）が受け取り、create / start / stop を platform-windows の WSL2 検出・virtiofs
-//! 共有マウントの準備・解除へ対応づける。platform-windows の失敗は [`to_plugin_error`] で 1 箇所に集約し、
-//! plugin のエラーフレーム（`code` / `message`）として core へ返す。
+//! `frame_loop::serve` が復号した要求本体（`Vec<String>`）を [`WindowsRuntimeAdapter`]（[`RequestHandler`]）が受け取り、create / start / stop を
+//! platform-windows の WSL2 検出・virtiofs 共有マウントの準備・解除へ対応づける。platform-windows の失敗は [`to_plugin_error`] で 1
+//! 箇所に集約し、plugin のエラーフレーム（`code` / `message`）として core へ返す。
 //!
-//! # 暫定ワイヤー契約（spec 未規定。型つき本体へは置換しない。#2230 の D2 で UDS 越しの plugin 経路を廃止し、起動役の補助へ作り替える。#4672）
-//! | 操作 | 要求本体 | 成功応答本体 |
-//! | ---- | -------- | ------------ |
-//! | create | `["create", id, distro, policy, (mount_name, host_dir, mode)*]` | `["created", "", ""]` |
-//! | start | `["start", id]` | `["running", transport, warning]` |
-//! | stop | `["stop", id]` | `["stopped", "", ""]` |
-//! | ping | `["ping"]`（要素 1 つのみ） | `["pong"]`（1 要素） |
-//!
-//! `ping` はヘルスチェック（TASK-116.5・#396）。登録簿・バックエンド・`wsl.exe` に触れずメモリ内だけで応答し、
-//! 内部状態（件数・id）を返さず、操作記録も出さない。単一スレッドで順次処理するため先行要求の後ろに並び、
-//! 最悪でも [`REQUEST_BUDGET`] ＋送受信で core の RPC 既定期限内に応答する。core 側のタイムアウト・
-//! 再起動判定は対象外（PLUG-4）。余分な要素は `INVALID_ARGUMENT`。
-//!
-//! `policy` は `prefer-virtiofs` / `require-virtiofs`、`mode` は `ro` / `rw`。`transport` は
-//! `virtiofs` / `9p` / 未観測は空、`warning` は 9P 降格の警告コード（WIN-2）または空。
-//!
-//! # 未実装範囲（REPAIR-3）
-//! - ゲスト内ランタイムの起動ステップ（[`GuestStart`]）の実体は未実装で、既定の [`UnimplementedGuestStart`]
-//!   は `UNIMPLEMENTED` を返す（成功を装わない）。start は共有マウントの準備後にこれが失敗し、
-//!   マウントはロールバックされる。
-//! - 終了時（SIGTERM 含む）に止める対象は共有マウントのみで、ゲスト内ランタイムの停止は未実装（`GuestStart` の実体が無い）。
-//! - kill / delete / state は未実装（`UNIMPLEMENTED`）。状態はプロセス内メモリのみで永続化しない。
-//! - delete が無いため stop が保持資源をすべて手放す（上限 [`MAX_CONTAINERS`] を残骸で埋めない）。
-//! - プロセスをまたぐ共有マウントの回収は未実装（#1412 で実装する。WIN-2・REPAIR-3）。現状は接続終了時・
-//!   adapter 破棄時に [`WindowsRuntimeAdapter::release_all`] が解除を試み、解除できなかった件数を
-//!   [`ReleaseAllReport::remaining`] で返すだけで、プロセス終了後は本 plugin から回収できない。
-//!   - 解除に使う記録（マウント ID）はゲスト内 `/run/fandhe/<nonce>` に既にあるが、マウント先のパスと
-//!     コンテナ ID を含まないため、別プロセスからは回収対象を特定できない。
-//!   - 起動時の一括解除は採らない。起動モード（都度起動・常駐。PLUG-7）は #1869 の設計の 4.4 で
-//!     確定し、都度起動では別の plugin プロセスが使用中のマウントと残骸を区別できず、稼働中のコンテナの
-//!     マウントを外す恐れがある。
-//!   - ホスト側への保存も採らない。WSL の VM 再起動でマウントが消えた後も記録が残り、古い記録で別の
-//!     マウントを外す恐れがある。
-//!   - #1412 では、ゲスト内の記録を正とし、コンテナ ID 指定の stop と core 側の後始末から回収する。
-//!
-//! # 期限（REPAIR-5）
-//! 要求 1 件の WSL2 操作全体（検出・マウント準備・回復・解除）は、受信時に始まる合計期限
-//! [`REQUEST_BUDGET`]（要求元の plugin RPC 既定期限 `UDS_RPC_TIMEOUT_DEFAULT` から応答の余裕を引いた値）を
-//! 共有し、各段には残り時間から配分する。期限切れは `TIMEOUT` のエラーフレームで返し、解除できなかった
-//! マウントの所有情報は保持して stop / 終了時の解除で回収する（WIN-2）。
-//!
-//! # 実行場所の前提（WIN-1）
-//! 実バックエンド [`PlatformBackend`] は Windows ホスト上で `wsl.exe` を起動して WSL2 の検出・virtiofs
-//! マウントを行う。したがって本 plugin は Windows ホスト側プロセスとして動く前提である。非 Windows
-//! ビルド（WSL2 ゲスト内の Linux 等）では `wsl.exe` を解決できず、create は `UNIMPLEMENTED` で
-//! fail-closed になる（成功を装わない）。Windows ホスト上の UDS 接続は plugin 境界機構側が未対応で、
-//! #2230 の D2 で UDS 経路ごと廃止すると決めた（作り替えは #4672。REPAIR-3）。
-//!
-//! # 外部入力の扱い
-//! 受信文字列はすべて untrusted。platform-windows へは検証済み newtype（`DistroName`・`MountName`・
-//! `HostDir`）経由でのみ渡し、検証エラーの message は固定文言で受信値を反射しない。
+//! - 暫定ワイヤー契約（spec 未規定。型つき本体へは置換しない。#2230 の D2 で UDS 越しの plugin 経路を廃止し、
+//!   起動役の補助へ作り替える。#4672）と `ping` は `handle_within` の doc
+//! - 期限（REPAIR-5）: 要求 1 件の WSL2 操作全体は合計期限 [`REQUEST_BUDGET`] を共有し、期限切れは `TIMEOUT`（詳細は `REQUEST_BUDGET`
+//!   の doc）。解除できなかったマウントの所有情報は保持し、stop / 終了時の解除で回収する（WIN-2）
+//! - 実行場所の前提（WIN-1）: 実バックエンド [`PlatformBackend`] は Windows ホスト上で `wsl.exe` を起動して WSL2 の検出・virtiofs
+//!   マウントを行う。非 Windows ビルドでは `wsl.exe` を解決できず、create は `UNIMPLEMENTED` で fail-closed（成功を装わない）。Windows
+//!   ホスト上の UDS 接続は plugin 境界機構側が未対応で、#2230 の D2 で UDS 経路ごと廃止すると決めた（作り替えは #4672。
+//!   REPAIR-3）
+//! - 外部入力: 受信文字列はすべて untrusted。platform-windows へは検証済み newtype（`DistroName`・`MountName`・`HostDir`）
+//!   経由でのみ渡し、検証エラーの message は固定文言で受信値を反射しない
+//! - 未実装（REPAIR-3）: ゲスト内ランタイムの起動ステップ（[`GuestStart`]。既定の [`UnimplementedGuestStart`] は `UNIMPLEMENTED`）、kill /
+//!   delete / state、ゲスト内ランタイムの停止。状態はプロセス内メモリのみで永続化しない。delete が無いため stop
+//!   が保持資源をすべて手放す（上限 [`MAX_CONTAINERS`] を残骸で埋めない）
+//! - プロセスをまたぐ共有マウントの回収は未実装（#1412 で実装する。WIN-2・REPAIR-3）。現状は接続終了時・adapter 破棄時に
+//!   [`WindowsRuntimeAdapter::release_all`] が解除を試み、残った件数を [`ReleaseAllReport::remaining`] で返すだけで、プロセス終了後は本
+//!   plugin から回収できない
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -116,7 +80,7 @@ const MAX_ID_LEN: usize = 255;
 const MSG_SHUTTING_DOWN: &str = "plugin is shutting down";
 const MSG_DEADLINE: &str = "request deadline exceeded before the WSL2 operation started";
 const MSG_UNIMPLEMENTED: &str = "operation is not implemented";
-/// ヘルスチェック要求の操作名（TASK-116.5・#396。plugin-macos と同じ文字列の暫定契約。PLUG-1）。
+/// ヘルスチェック要求の操作名（TASK-116.5。plugin-macos と同じ文字列の暫定契約。PLUG-1）。
 pub const OP_PING: &str = "ping";
 /// ヘルスチェックの成功応答（1 要素。内部状態を含めない）。
 pub const REPLY_PONG: &str = "pong";
@@ -291,7 +255,10 @@ pub trait GuestStart<P> {
     fn start(&self, prepared: &P, remaining: Duration) -> Result<(), WinError>;
 }
 
-/// 既定の起動ステップ。実体が無いため `UNIMPLEMENTED` を返す（REPAIR-3）。
+/// 既定の起動ステップ。実体が無いため `UNIMPLEMENTED` を返す（成功を装わない。REPAIR-3）。
+///
+/// start は共有マウントの準備後にこれが失敗し、マウントはロールバックされる。終了時（SIGTERM 含む）に止める対象は
+/// 共有マウントのみで、ゲスト内ランタイムの停止は未実装（`GuestStart` の実体が無い）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnimplementedGuestStart;
 
@@ -637,13 +604,29 @@ impl<B: WindowsBackend, G: GuestStart<B::Prepared>> WindowsRuntimeAdapter<B, G> 
 
     /// 要求 1 件を、いまから `total` 以内の合計期限で処理する（[`RequestHandler::handle`] の本体。
     /// 本番は [`REQUEST_BUDGET`]、テストは期限切れの経路を確かめるため短い値を渡す。REPAIR-5）。
+    ///
+    /// 暫定ワイヤー契約（spec 未規定。型つき本体へは置換しない。#2230 の D2 で UDS 越しの plugin 経路を廃止し、
+    /// 起動役の補助へ作り替える。#4672）:
+    ///
+    /// | 操作 | 要求本体 | 成功応答本体 |
+    /// | ---- | -------- | ------------ |
+    /// | create | `["create", id, distro, policy, (mount_name, host_dir, mode)*]` | `["created", "", ""]` |
+    /// | start | `["start", id]` | `["running", transport, warning]` |
+    /// | stop | `["stop", id]` | `["stopped", "", ""]` |
+    /// | ping | `["ping"]`（要素 1 つのみ。余分な要素は `INVALID_ARGUMENT`） | `["pong"]`（1 要素） |
+    ///
+    /// `policy` は `prefer-virtiofs` / `require-virtiofs`、`mode` は `ro` / `rw`。`transport` は `virtiofs` / `9p` /
+    /// 未観測は空、`warning` は 9P 降格の警告コード（WIN-2）または空。`ping` はヘルスチェック（TASK-116.5）で、
+    /// 登録簿・バックエンド・`wsl.exe` に触れず内部状態（件数・id）を返さず操作記録も出さない。単一スレッドで順次処理する
+    /// ため先行要求の後ろに並び、最悪でも [`REQUEST_BUDGET`] ＋送受信で core の RPC 既定期限内に応答する。
+    /// core 側のタイムアウト・再起動判定は対象外（PLUG-4）。
     fn handle_within(
         &mut self,
         body: &[String],
         total: Duration,
         stop: Option<&AtomicBool>,
     ) -> Result<Vec<String>, PluginError> {
-        // ヘルスチェックは状態・バックエンド・時計に一切触れず即応答する（TASK-116.5・#396）。
+        // ヘルスチェックは状態・バックエンド・時計に一切触れず即応答する（TASK-116.5）。
         // `release_all_done` を倒す前に処理するのは、ping で終了時の解除が二重に走る余地を作らないため。
         if body.first().map(String::as_str) == Some(OP_PING) {
             return if body.len() == 1 {
@@ -665,12 +648,23 @@ impl<B: WindowsBackend, G: GuestStart<B::Prepared>> WindowsRuntimeAdapter<B, G> 
 
     /// 保持中のマウントをすべて解除する（接続終了・異常終了時の後始末。WIN-2・REPAIR-5）。
     ///
-    /// `serve` 終了後に呼ぶ（冪等）。呼ばれないまま破棄された場合（panic・早期 return）に限り [`Drop`] が
-    /// 1 回呼ぶ。本関数が最後まで走った後の `Drop` は再試行しない（解除の合計を [`RELEASE_ALL_BUDGET`] の
-    /// 1 回分に収め、呼び出し元の終了猶予を超えない）。全体で [`RELEASE_ALL_BUDGET`] の
-    /// 合計期限を持ち、各解除には残り時間（最大 [`RELEASE_BUDGET`]）だけを渡す。解除に失敗した・期限切れで
-    /// 着手できなかった準備済みマウントは `entries` に残し、件数を [`ReleaseAllReport::remaining`] で返す
-    /// （手動回収または次回の stop / release_all で再試行できる）。
+    /// `serve` 終了後に呼ぶ（冪等）。呼ばれないまま破棄された場合（panic・早期 return）に限り [`Drop`] が 1 回呼ぶ。
+    /// 本関数が最後まで走った後の `Drop` は再試行しない（解除の合計を [`RELEASE_ALL_BUDGET`] の 1 回分に収め、
+    /// 呼び出し元の終了猶予を超えない）。全体で [`RELEASE_ALL_BUDGET`] の合計期限を持ち、各解除には残り時間（最大
+    /// [`RELEASE_BUDGET`]）だけを渡す。解除に失敗した・期限切れで着手できなかった準備済みマウントは `entries` に残し、
+    /// 件数を [`ReleaseAllReport::remaining`] で返す（手動回収または次回の stop / release_all で再試行できる）。
+    ///
+    /// プロセスをまたぐ共有マウントの回収は未実装（#1412 で実装する。WIN-2・REPAIR-3）で、プロセス終了後は本 plugin
+    /// から回収できない。
+    ///
+    /// - 解除に使う記録（マウント ID）はゲスト内 `/run/fandhe/<nonce>` に既にあるが、マウント先のパスとコンテナ ID
+    ///   を含まないため、別プロセスからは回収対象を特定できない
+    /// - 起動時の一括解除は採らない。起動モード（都度起動・常駐。PLUG-7）は #1869 の設計の 4.4 で確定し、
+    ///   都度起動では別の plugin プロセスが使用中のマウントと残骸を区別できず、
+    ///   稼働中のコンテナのマウントを外す恐れがある
+    /// - ホスト側への保存も採らない。WSL の VM 再起動でマウントが消えた後も記録が残り、
+    ///   古い記録で別のマウントを外す恐れがある
+    /// - #1412 では、ゲスト内の記録を正とし、コンテナ ID 指定の stop と core 側の後始末から回収する
     pub fn release_all(&mut self) -> ReleaseAllReport {
         self.release_all_within(RELEASE_ALL_BUDGET)
     }
@@ -794,7 +788,7 @@ pub struct SessionOutcome {
     pub cleanup: ReleaseAllReport,
 }
 
-/// 接続 1 本分のセッションを処理する（`main.rs` から呼ばれる。TASK-116.5・#396）。
+/// 接続 1 本分のセッションを処理する（`main.rs` から呼ばれる。TASK-116.5）。
 ///
 /// `stop`（SIGTERM フラグ）が立つまで要求を処理し、終了要因（切断・SIGTERM・異常終了）に関わらず
 /// `release_all` で保持中の共有マウントを解除し、`plugin.shutdown` / `plugin.cleanup` を stderr へ出す

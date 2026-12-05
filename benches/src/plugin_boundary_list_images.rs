@@ -1,4 +1,4 @@
-//! plugin 境界ベンチの計測ハーネス（TASK-113.2・#271。代表操作 B「イメージ一覧」）。
+//! plugin 境界ベンチの計測ハーネス（TASK-113.2。代表操作 B「イメージ一覧」）。
 //!
 //! PLUG-5（MS-3）は「別プロセス＋UDS＋長さ接頭辞フレーム」の制御面往復コストを、代表操作
 //! (A) 作成〜起動相当（N=3）と (B) イメージ一覧（N=1）について 1 試行 1,000 回 × 5 試行で
@@ -9,20 +9,16 @@
 //! 結果出力のみ）と、本モジュール内のユニットテスト（`harness = false` のベンチには
 //! `#[test]` を置けないため、ロジックはライブラリ側に置く。REPAIR-12）。
 //! 結果 JSON は `scripts/check-bench-regression.sh` の results スキーマ（`schema_version: 1`）に
-//! 適合する。Δp50 算出・CORE-10 比（`delta_p50` モジュール）は #272（TASK-113.3）で追加した。
-//! 回帰ゲートへの常時接続（`make bench-check` 対象化）は実測基準値の確定後（TASK-88.h1・TASK-113.h1）。
+//! 適合する。Δp50 算出・CORE-10 比は `delta_p50` モジュール（TASK-113.3）。
+//! `make bench-check` は実行するが、`benches/baseline.json` 未登録の間は比較対象外
+//! （実測基準値の確定は TASK-88.h1・TASK-113.h1）。
 //!
 //! 計測対象は **模擬制御コア**（固定の少数件のイメージ参照文字列を返すだけ）であり、実 OCI
 //! イメージストアではない（REPAIR-3）。実処理を混ぜると境界コストが埋もれるため（PoC-13 と
 //! 同じ整理）。
 //!
-//! - 同一プロセス経路: [`ImageLister`] 越しに直接呼ぶ。1 呼び出しが時計分解能を下回りうるため、
-//!   1 サンプル = [`INPROC_BATCH`] 回の経過時間 ÷ 回数
-//! - 境界越し経路（`cfg(unix)`）: 自分自身を子プロセス（plugin 役）として起動し、UDS 上で
-//!   `encode_message → write_frame → read_frame → decode_message` の往復を 1 サンプルとして計測
-//! - 集計: 試行ごとの p50 を出し、試行間の中央値を最終値とする（PoC-13 と同じ。[`p50`]）
-//! - 非 unix（Windows）では UDS 転送が `Unimplemented`（WIN-1 により WSL2 内 Linux 側機構に
-//!   乗る）のため境界経路は計測できず、片方だけの結果を成功として出さない（fail-closed）
+//! 同一プロセス経路・境界越し経路・集計（試行ごとの p50 → 試行間の中央値。PoC-13 と同じ）・
+//! 非 unix の扱いは各関数・型の doc を参照。
 
 use crate::delta_p50::{self, Delta};
 use std::fmt;
@@ -40,6 +36,7 @@ pub const SMOKE_SAMPLES: usize = 20;
 /// スモークモードの試行数。
 pub const SMOKE_TRIALS: usize = 1;
 /// 同一プロセス経路で 1 サンプルに含める呼び出し回数。
+/// 1 呼び出しが時計分解能を下回りうるため、1 サンプル = この回数分の経過時間 ÷ 回数。
 pub const INPROC_BATCH: usize = 1_000;
 
 /// 同一プロセス経路の metric 名。
@@ -262,7 +259,8 @@ pub use boundary::{
     PluginProcess, TempDir, measure_framed, run_framed_with_child, serve_connection, serve_socket,
 };
 
-/// 境界越し経路。非 unix では UDS 転送が `Unimplemented` のため計測不能。
+/// 境界越し経路。非 unix では UDS 転送が `Unimplemented`（WIN-1 により WSL2 内 Linux 側機構に乗る）のため計測不能。
+/// 片方だけの結果を成功として出さない（fail-closed）。
 #[cfg(not(unix))]
 pub fn run_framed_with_child(_trials: usize, _samples: usize) -> Result<f64, BenchError> {
     Err(BenchError::new(
@@ -458,7 +456,8 @@ mod boundary {
         serve_connection(&mut stream, &MockImageStore)
     }
 
-    /// 往復 1 回。応答の ID・種別・本文（模擬コアの期待一覧と完全一致）を照合し、経過 ns を返す。
+    /// 往復 1 回（`encode_message → write_frame → read_frame → decode_message`）。
+    /// 応答の ID・種別・本文（模擬コアの期待一覧と完全一致）を照合し、経過 ns を返す。
     fn round_trip(stream: &mut UdsStream, id: u64, expected: &[String]) -> Result<f64, BenchError> {
         let timeout = rpc_timeout()?;
         let req = ControlMessage::Request {

@@ -1,7 +1,7 @@
-//! scope 取得だけを測る診断モード（`--scope-only`。TASK-190 追補・#2124・CORE-10・REPAIR-8）。
+//! scope 取得だけを測る診断モード（`--scope-only`。TASK-190 追補・CORE-10・REPAIR-8）。
 //!
-//! 起動 p95 の本計測は、systemd の transient scope 取得（`systemd-run --user --scope` の D-Bus の往復）の費用を含む
-//! （#2089）。p95 が悪化したとき、製品側（core の create・supervisor・ランチャー）の回帰か、systemd・D-Bus の揺れかを
+//! 起動 p95 の本計測は、systemd の transient scope 取得（`systemd-run --user --scope` の D-Bus の往復）の費用を含む。
+//! p95 が悪化したとき、製品側（core の create・supervisor・ランチャー）の回帰か、systemd・D-Bus の揺れかを
 //! 切り分けるため、本計測と同じ包み込み（`scope_wrap::scoped_noop_command`）で自明なコマンド
 //! （自分自身の `--startup-latency-noop`）だけを起動し、`systemd-run` の起動から終了を回収するまでを測る。
 //!

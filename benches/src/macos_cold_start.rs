@@ -5,22 +5,18 @@
 //! 各モードは plugin を挟まない同一プロセス経路（同じ操作の直接呼び出し）を同条件で計測し、
 //! その**差（上乗せ）**が MAC-2 の cold start 目標（2 秒）の PLUG-6 の期待（1% 未満＝20 ms 未満）に収まるか判定する。
 //! 常駐の子は `Model::new()` 後に準備完了通知（1 フレーム）を送り、親は計測開始前にそれを受け取る（accept は接続成立のみを示すため）。
-//! 計測区間は都度起動が「spawn → 準備完了通知の受信」、常駐が「接続済み plugin への代表操作 A×3＋B×1 の 4 RPC」のみで、
-//! 常駐 plugin の起動・接続・子プロセス回収は計測区間の外に置く。
-//! 参照値は PoC-13（長さ接頭辞フレーム: 都度 2.043 ms／常駐 4.500 ms、gRPC: 2.537 ms／5.032 ms）。
+//! 常駐の計測は接続済み plugin への代表操作 A×3＋B×1 の 4 RPC のみで、
+//! plugin の起動・接続・子プロセス回収は計測区間の外に置く。
 //!
-//! 実 VM の cold start（`Vm::launch` から ready マーカー観測まで）の実機計測は別物で、
-//! `crates/platform-macos/tests/vm_cold_start.rs` と `docs/design/macos-vm-cold-start-bench.md`（#1879）にある。
+//! 実 VM の cold start の実機計測は別物（`crates/platform-macos/tests/vm_cold_start.rs`・`docs/design/macos-vm-cold-start-bench.md`）。
 //!
-//! 呼び出し元: `benches/plugin_boundary_macos_cold_start.rs`（薄い `main`）と
-//! `tests/macos_cold_start.rs`（macOS 結合試験）、子プロセス側 `bin/plugin_boundary_stub.rs`（plugin 役のみ）。
-//! 純粋ロジック（定数・比率・判定・ログ整形）は全 OS で単体テストし、計測部（`cfg(unix)`）の
-//! 実行は macOS のみで有効化する（他 OS では呼び出し側が skip を明示する）。
+//! 呼び出し元: `benches/plugin_boundary_macos_cold_start.rs`（薄い `main`）・`tests/macos_cold_start.rs`（macOS 結合試験）・
+//! `bin/plugin_boundary_stub.rs`（子プロセス側。plugin 役のみ）。純粋ロジックは全 OS で単体テストし、
+//! 計測部（`cfg(unix)`）は macOS のみ実行する（他 OS では呼び出し側が skip を明示する）。
 //!
 //! 計測対象は 113.1・113.2 と同じ **模擬制御コア**であり、実 macOS バックエンド plugin
 //! （`crates/plugin-macos`。TASK-115）や macOS 独自 VM の cold start 実測（TASK-70・人間担当）ではない
-//! （REPAIR-3）。PoC-13 との差分: 常駐モードは plugin の起動を計測区間の外に置き（PoC-13 は起動込みの 4.500 ms）、
-//! 都度起動・常駐とも非 plugin 経路との差を上乗せとして判定する。
+//! （REPAIR-3）。参照値（PoC-13）の常駐 4.500 ms は plugin の起動込みで、本計測の常駐は起動を区間の外に置く。
 //! gRPC 経路（TASK-108）は未実装のため同条件比較はフレーム行のみで、gRPC 値は参照ログに出すだけ。
 //! 実測基準値の登録と回帰ゲート（`baseline.json`）への接続は TASK-88.h1・TASK-113.h1。
 

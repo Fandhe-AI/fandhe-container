@@ -1,54 +1,15 @@
 //! 小ファイル多数ワークロードの files/s 計測ロジック（TASK-189・IO-6・IO-7・REPAIR-8）。
 //!
 //! `benches/benches/small_files.rs`（`harness = false` の薄い入口）から呼ばれる。計測定義の記録は
-//! `docs/design/small-files-bench.md`（承認は #1897）。回帰ゲート（`benches/metrics.json`・
-//! `scripts/check-bench-regression.sh` の対象）へは登録済み（#1899）。baseline 未登録の間は比較対象外（基準値は #230）。
+//! `docs/design/small-files-bench.md`。回帰ゲート（`benches/metrics.json`・`scripts/check-bench-regression.sh` の
+//! 対象）へは登録済み。baseline 未登録の間は比較対象外（基準値は #230）。
 //!
-//! # 計測する区間（1 ファイル）
-//!
-//! `GuestFileCreator::create_file` → 固定長の write を 1 回（`BatchSink::write_batch`）→ 永続化
-//! （`BatchSink::persist`。FLUSH 相当）まで。files/s = 件数 ÷（最初の `create_file` の直前から
-//! 最後の永続化の完了まで）。作業ディレクトリの用意・`GuestFileCreator` の構築・書き込む `Batch`
-//! の組み立て・後始末は区間に入れない。祖先ディレクトリの作成は区間に入る。
-//!
-//! # 経路（`--route`）
-//!
-//! 2 つの経路を持ち、結果の `method`・`wire_path`・`params.route` で区別する（#2074）。
-//!
-//! | `--route` | 内容 | `method` の接頭辞 | `wire_path` |
-//! | --------- | ---- | ----------------- | ----------- |
-//! | `server-api`（既定） | サーバー側の API を直接呼ぶ（`serve_*_connection` を通さない）。符号化・復号・UDS を含まない | `server-api-direct/` | `false` |
-//! | `wire` | UDS 越しに I/O 共有層のフレーム（Create → WriteFile → Close → Flush。#1886 の v2）を送る。符号化・復号・UDS の往復・ACK の待ちを区間に含む（`small_files/wire.rs`）。Linux と macOS のみ | `wire-uds/` | `true` |
-//!
-//! 回帰ゲートの引数は `--route wire`（`scripts/lib.sh` の `bench_args_for`）。既定を `server-api`
-//! のままにしているのは、Windows（UDS なし）の引数なしスモークと、`scripts/bench/small_files_compare.sh`
-//! （server-api 経路で照合する）を壊さないため。経路の違う値同士は比べない（`method` を必ず照合する）。
-//!
-//! # FLUSH の位置（`method`）
-//!
-//! - `--batch-size 1`（既定）: 1 ファイルごとに永続化する（IO-2 の契約どおり。`flush-per-file`）
-//! - `--batch-size K`（K > 1）: K ファイルごと（と最後）にだけ永続化する（`flush-every-k`）。PoC と
-//!   比べるための参考値で IO-2 の保証外。Linux の `syncfs` が file system 全体を書き戻すことに
-//!   依存するため、`PersistSupport::Supported` の環境でのみ受け付ける
-//!
-//! # 2 構成（IO-7）
-//!
-//! `--config bind|named-volume` は結果に記録するラベルで、挙動は変えない。いまの main には
-//! `VolumeProvider` の実装が無く、置き場所の違い（利用者指定のホストディレクトリか、ランタイム
-//! 管理のディレクトリか）は呼び出し側が `--root` で与える（REPAIR-3: 実装済みを装わない）。
-//!
-//! # 既知の限界
-//!
-//! - `create_file` は作成のたびに祖先ディレクトリの実在エントリを読み直す。平置きで N 件作ると
-//!   読むエントリの合計は約 N²/2 になり、この走査も計測値に含まれる。ツリー配置では 1 回あたり
-//!   高々約 452 件
-//! - 期限（REPAIR-5）は協調的で、各ファイルの処理の前に照合する。`create_file` の内部で止まった
-//!   syscall には割り込めない。応答を待つ永続化だけは `IoTimeout` で切る
-//!
-//! # 後始末
-//!
-//! 書き込み先は `--root` の下に新しく作る専用サブディレクトリだけで、終了時（失敗時を含む）に
-//! 自分が作ったものだけを消す。`--root` の既存の内容には触れず、symlink は辿らない。
+//! 詳細は次の項目の doc にある。
+//! - 計測する区間（1 ファイル）と既知の限界: `run_trial`
+//! - 経路（`--route`）と回帰ゲートの引数: `Route`
+//! - FLUSH の位置（`--batch-size`・`method`）: `Plan`
+//! - 2 構成（`--config`。IO-7）: `Config`
+//! - 後始末（書き込み先と削除の範囲）: `WorkDir`
 
 pub mod wire;
 
@@ -137,7 +98,7 @@ impl std::fmt::Display for SmallFilesError {
 
 impl std::error::Error for SmallFilesError {}
 
-/// `fandhe_container_io` のエラーを、操作名つきでパスを含まない構造化エラーへ写す（REPAIR-4・IO-6・#4114）。
+/// `fandhe_container_io` のエラーを、操作名つきでパスを含まない構造化エラーへ写す（REPAIR-4・IO-6）。
 ///
 /// `op` は呼び出し元が与える固定の英語ラベルで、message を `<op> failed (<IoErrorCode>)` にして
 /// どの操作の失敗かを切り分けられるようにする。パス・OS 由来の文字列・引用符・バックスラッシュは
@@ -158,7 +119,7 @@ fn new_guest_file_creator(root: &Path) -> Result<GuestFileCreator, SmallFilesErr
     GuestFileCreator::new(root.to_path_buf()).map_err(|e| from_io("create guest file creator", &e))
 }
 
-/// ファイルシステム操作の失敗を、操作名つきの構造化エラーへ写す（REPAIR-4・IO-6・#4049）。
+/// ファイルシステム操作の失敗を、操作名つきの構造化エラーへ写す（REPAIR-4・IO-6）。
 ///
 /// `op` は呼び出し元が与える固定の英語ラベルで、`AlreadyExists` 等がどの操作で起きたかを
 /// 切り分けるために message に載せる。パス・OS 由来の文字列・引用符・バックスラッシュは含めない
@@ -185,7 +146,16 @@ impl Layout {
     }
 }
 
-/// 計測する経路（モジュール doc「経路」参照）。
+/// 計測する経路。結果の `method`・`wire_path`・`params.route` で区別する。
+///
+/// | `--route` | 内容 | `method` の接頭辞 | `wire_path` |
+/// | --------- | ---- | ----------------- | ----------- |
+/// | `server-api`（既定） | サーバー側の API を直接呼ぶ（`serve_*_connection` を通さない）。符号化・復号・UDS を含まない | `server-api-direct/` | `false` |
+/// | `wire` | UDS 越しに I/O 共有層のフレーム（Create → WriteFile → Close → Flush。#1886 の v2）を送る。符号化・復号・UDS の往復・ACK の待ちを区間に含む（`small_files/wire.rs`）。Linux と macOS のみ | `wire-uds/` | `true` |
+///
+/// 回帰ゲートの引数は `--route wire`（`scripts/lib.sh` の `bench_args_for`）。既定を `server-api`
+/// のままにしているのは、Windows（UDS なし）の引数なしスモークと、`scripts/bench/small_files_compare.sh`
+/// （server-api 経路で照合する）を壊さないため。経路の違う値同士は比べない（`method` を必ず照合する）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     /// UDS 越しのフレーム（Linux / macOS のみ）。
@@ -203,7 +173,9 @@ impl Route {
     }
 }
 
-/// 2 構成のラベル（挙動は変えない。モジュール doc 参照）。
+/// 2 構成（IO-7）のラベル。`--config bind|named-volume` は結果に記録するだけで、挙動は変えない。
+/// いまの main には `VolumeProvider` の実装が無く、置き場所の違い（利用者指定のホストディレクトリか、
+/// ランタイム管理のディレクトリか）は呼び出し側が `--root` で与える（REPAIR-3: 実装済みを装わない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Config {
     Bind,
@@ -220,6 +192,12 @@ impl Config {
 }
 
 /// 検証済みの計測計画。
+///
+/// FLUSH の位置（`batch_size` が `method` を決める）:
+/// - `--batch-size 1`（既定）: 1 ファイルごとに永続化する（IO-2 の契約どおり。`flush-per-file`）
+/// - `--batch-size K`（K > 1）: K ファイルごと（と最後）にだけ永続化する（`flush-every-k`）。PoC と
+///   比べるための参考値で IO-2 の保証外。Linux の `syncfs` が file system 全体を書き戻すことに
+///   依存するため、`PersistSupport::Supported` の環境でのみ受け付ける
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub count: u64,
@@ -485,6 +463,18 @@ fn flush_timeout(deadline: Instant) -> Result<IoTimeout, SmallFilesError> {
 
 /// 1 試行（計測区間）を `plan.route` の経路で実行して所要時間を返す。`trial_root` は存在する
 /// ディレクトリ。
+///
+/// 計測区間（1 ファイル）: `GuestFileCreator::create_file` → 固定長の write を 1 回（`BatchSink::write_batch`）→
+/// 永続化（`BatchSink::persist`。FLUSH 相当）まで。files/s = 件数 ÷（最初の `create_file` の直前から
+/// 最後の永続化の完了まで）。作業ディレクトリの用意・`GuestFileCreator` の構築・書き込む `Batch` の組み立て・
+/// 後始末は区間に入れない。祖先ディレクトリの作成は区間に入る。
+///
+/// 既知の限界:
+/// - `create_file` は作成のたびに祖先ディレクトリの実在エントリを読み直す。平置きで N 件作ると
+///   読むエントリの合計は約 N²/2 になり、この走査も計測値に含まれる。ツリー配置では 1 回あたり
+///   高々約 452 件
+/// - 期限（REPAIR-5）は協調的で、各ファイルの処理の前に照合する。`create_file` の内部で止まった
+///   syscall には割り込めない。応答を待つ永続化だけは `IoTimeout` で切る
 pub fn run_trial(
     trial_root: &Path,
     plan: &Plan,
@@ -502,7 +492,7 @@ pub fn run_trial(
 /// `server-api` 経路の 1 試行（計測区間）。
 ///
 /// 試行の期限 `trial_deadline` と全体の期限 `overall_deadline` を各ファイルの処理の前に照合する
-/// （協調的。モジュール doc 参照）。永続化は `plan.batch_size` 件ごと（と最後）に行う。
+/// （協調的。`run_trial` の doc 参照）。永続化は `plan.batch_size` 件ごと（と最後）に行う。
 fn run_trial_server_api(
     trial_root: &Path,
     plan: &Plan,
@@ -543,7 +533,10 @@ fn run_trial_server_api(
     Ok(start.elapsed())
 }
 
-/// 作業用の専用サブディレクトリ。`Drop` で自分が作ったものだけを消す（symlink は辿らない）。
+/// 作業用の専用サブディレクトリ。
+///
+/// 書き込み先は `--root` の下に新しく作るこのサブディレクトリだけ。終了時（失敗時を含む）に `Drop` で
+/// 自分が作ったものだけを消し、`--root` の既存の内容には触れず、symlink は辿らない。
 struct WorkDir {
     path: PathBuf,
     /// `cleanup` が成功済みなら `true`（`Drop` の再試行を省く）。
@@ -589,8 +582,8 @@ impl WorkDir {
     ) -> Result<Self, SmallFilesError> {
         // 時計の刻みが粗い環境（macOS はマイクロ秒刻み。Linux の CI ランナーでも間欠的に観測）では、
         // 同一プロセスの並列スレッドが同じ時刻値を得て名前が衝突し `AlreadyExists` になりうる。
-        // プロセス内で単調増加する連番を足して一意にする。衝突は harness の名前の問題で、
-        // crates/io の二重作成ではない（IO-6・REPAIR-12・#3650・#3901）。
+        // プロセス内で単調増加する連番を足して一意にする。
+        // 衝突は名前の問題で crates/io の二重作成ではない（IO-6・REPAIR-12）。
         let seq = WORKDIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = root.join(format!("{prefix}-{pid}-{nanos:x}-{seq}"));
         #[cfg_attr(not(unix), allow(unused_mut))]
@@ -922,7 +915,7 @@ pub fn execute(command: Command) -> Result<Execution, SmallFilesError> {
 
 #[cfg(test)]
 mod tests {
-    /// REPAIR-4・IO-6（#4049）: `from_fs` は操作の固定ラベルと失敗種別を message に載せ、code は据え置く。
+    /// REPAIR-4・IO-6: `from_fs` は操作の固定ラベルと失敗種別を message に載せ、code は据え置く。
     #[test]
     fn repair4_io6_from_fs_names_the_operation() {
         let e = super::from_fs(
@@ -933,7 +926,7 @@ mod tests {
         assert_eq!(e.message, "create work dir failed (AlreadyExists)");
     }
 
-    /// REPAIR-4・IO-6（#4049）: 作業ディレクトリの作成失敗は操作名を含み、パスを含まない。
+    /// REPAIR-4・IO-6: 作業ディレクトリの作成失敗は操作名を含み、パスを含まない。
     #[test]
     fn repair4_io6_workdir_create_failure_names_the_operation() {
         let missing = std::env::temp_dir().join(format!("fsf-missing-{}", std::process::id()));
@@ -945,7 +938,7 @@ mod tests {
         assert!(!e.message.contains(&*missing.to_string_lossy()));
     }
 
-    /// REPAIR-4・IO-6（#4049）: 試行ディレクトリの衝突は `create trial dir` の失敗として切り分けられる。
+    /// REPAIR-4・IO-6: 試行ディレクトリの衝突は `create trial dir` の失敗として切り分けられる。
     #[test]
     fn repair4_io6_trial_dir_collision_names_the_operation() {
         let base = std::env::temp_dir().join(format!("fsf-trialcol-{}", std::process::id()));
@@ -962,8 +955,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// REPAIR-12・IO-6（#3901）: 同じ root・prefix・pid・時刻値でも、連番により名前がすべて異なり
-    /// 作成も成功する（粗い時計の再現。#3650）。
+    /// REPAIR-12・IO-6: 同じ root・prefix・pid・時刻値でも、連番により名前がすべて異なり
+    /// 作成も成功する（粗い時計の再現）。
     #[test]
     fn repair12_io6_workdir_names_are_unique_for_identical_clock_value() {
         let root = std::env::temp_dir().join(format!("fsf-uniq-{}", std::process::id()));
@@ -1262,7 +1255,7 @@ mod tests {
         assert!(json.contains("\"route\": \"server-api\""));
     }
 
-    /// REPAIR-8・#2074: wire 経路の method・wire_path・route・保証の扱い。
+    /// REPAIR-8: wire 経路の method・wire_path・route・保証の扱い。
     #[test]
     fn repair8_results_json_wire_method() {
         let m = Measurement {
@@ -1296,7 +1289,7 @@ mod tests {
         assert!(json.contains("\"wire_path\": true"));
     }
 
-    /// REPAIR-8・#2074: `--route` の解釈と、wire の K の上限。
+    /// REPAIR-8: `--route` の解釈と、wire の K の上限。
     #[test]
     fn repair8_parse_args_route() {
         let run = |extra: &[&str]| {

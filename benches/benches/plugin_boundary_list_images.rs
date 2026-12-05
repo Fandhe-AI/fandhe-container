@@ -1,4 +1,4 @@
-//! `fandhe-container-benches` の `plugin_boundary_list_images` ベンチ（`harness = false`。TASK-113.2・#271）。
+//! `fandhe-container-benches` の `plugin_boundary_list_images` ベンチ（`harness = false`。TASK-113.2）。
 //!
 //! 代表操作 B（イメージ一覧）の plugin 境界往復コストと同一プロセス呼び出しコストを計測する
 //! （PLUG-5・PLUG-6）。計測ロジックは `fandhe_container_benches::plugin_boundary_list_images` にあり、
@@ -12,7 +12,7 @@
 //! - `--plugin-serve <path>`: 子プロセス（plugin 役）モード。本ベンチが自分自身を起動する内部用
 //! - `--bench`: cargo が自動付与するため無視
 //!
-//! Δp50 と CORE-10 比（#272・TASK-113.3）は stderr へ構造化ログとして出す。
+//! Δp50 と CORE-10 比（TASK-113.3）は stderr へ構造化ログとして出す。
 //! 結果 JSON の回帰判定は `scripts/check-bench-regression.sh` が担い、本ベンチ単体では合否判定をしない。
 
 use fandhe_container_benches::plugin_boundary_list_images::{
@@ -49,10 +49,9 @@ fn run(mode: Mode) -> Result<(), BenchError> {
         }
         Mode::Smoke => {
             let inproc = measure_inproc(&MockImageStore, SMOKE_TRIALS, SMOKE_SAMPLES)?;
-            // スモークは配線確認のみで合否ゲートではない。境界越し経路が未実装の環境（Windows 等。
-            // WIN-1）に限り、同一プロセス経路だけ検証して `framed: null` と stderr の警告で
-            // 「境界経路は未計測」を明示する（成功扱いの沈黙にしない）。それ以外の失敗、および
-            // 本計測（`--output`）の未実装は非ゼロ終了のまま（fail-closed。PLUG-5）。
+            // スモークは配線確認のみで合否ゲートではない。境界越し経路が未実装の環境（Windows 等。WIN-1）に限り、
+            // 同一プロセス経路だけ検証し `framed: null` と stderr の警告で未計測を明示する。
+            // それ以外の失敗と本計測（`--output`）の未実装は非ゼロ終了のまま（fail-closed。PLUG-5）。
             let framed = match run_framed_with_child(SMOKE_TRIALS, SMOKE_SAMPLES) {
                 Ok(v) => Some(v),
                 Err(e) if e.code == "unimplemented" => {

@@ -1,11 +1,11 @@
-//! コンテナ起動レイテンシ p95 の回帰ベンチの計測ロジック（TASK-190・#1900・REPAIR-8・CORE-10）。
+//! コンテナ起動レイテンシ p95 の回帰ベンチの計測ロジック（TASK-190・REPAIR-8・CORE-10）。
 //!
 //! `benches/benches/startup_latency.rs`（`harness = false` の薄い入口）から呼ばれる。計測定義の詳細は
 //! `docs/design/startup-latency-bench.md`、CI での扱いの決定は `docs/design/bench-calibration.md` にある。
 //!
 //! # 計測区間（CORE-10 と同じ「create からプロセス実行開始まで」の本番経路版）
 //! - 始点: core の `oci_runtime::create` を呼ぶ直前
-//! - 終点: supervisor の bin（本番 launcher まで到達する。#1819）が結果チャネルへ書く
+//! - 終点: supervisor の bin（本番 launcher まで到達する）が結果チャネルへ書く
 //!   `FCSUP1 OK <pid>` の 1 行を読み終えた時刻
 //! - CLI と `state` の往復は含まない（`scripts/bench/startup_latency.sh`〔TASK-46.1〕は CLI 経由・中央値で、
 //!   区間も統計量も別。取り違えないよう metric 名を `startup_create_to_supervisor_ok_p95_ms` にする）
@@ -17,7 +17,8 @@
 //! # REPAIR-3（実装済みを装わない）
 //! 分離を弱めた起動（Landlock なし・フェイクの launcher・supervisor の迂回）は実装しない。本番経路が失敗したら
 //! 失敗として数え、metric を出さない（fail-closed）。CI では実行できず、実測は人間担当（実機前提。AGENTS.md）。
-//! 回帰ゲートへの登録（`BENCH_NAMES`・`metrics.json`・`baseline.json`）は #1901 の範囲で、本モジュールは行わない。
+//! CI の回帰ゲート（`BENCH_NAMES`）には載せず、実機の結果を `make bench-check-manual` で基準値と比べる
+//! （基準値の実測は #230）。
 
 pub mod args;
 pub mod output;

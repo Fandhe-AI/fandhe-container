@@ -1,38 +1,36 @@
-//! macOS（Apple Silicon）のゲスト RAM（TASK-192.4・#3787・MVM-5・MVM-1・MVM-4）。
+//! macOS（Apple Silicon）のゲスト RAM（TASK-192.4・MVM-5・MVM-1・MVM-4）。
 //!
-//! Linux の `crate::microvm` の `GuestRam` / `RegisteredGuestRam` に対応する。匿名 mmap の確保（[`HvfGuestRam`]）と、
-//! `HvVm` への `hv_vm_map`（RWX）による対応付け（[`RegisteredHvfRam`]）だけを持ち、アクセスは OS 非依存の
-//! `crate::guest_memory::GuestMemory` を通すコピー API に限る（参照を外へ出さない。判断記録
-//! `docs/design/microvm-memory-ownership.md`）。後続の VM 構成体（#3797）と GIC 配置の検証（#3792）が使う。
+//! Linux の `crate::microvm` の `GuestRam` / `RegisteredGuestRam` に対応する。匿名 mmap の確保（[`HvfGuestRam`]）と、`HvVm` への
+//! `hv_vm_map`（RWX）による対応付け（[`RegisteredHvfRam`]）だけを持ち、アクセスは OS 非依存の `crate::guest_memory::GuestMemory` を
+//! 通すコピー API に限る（参照を外へ出さない。判断記録 `docs/design/microvm-memory-ownership.md`）。
 //! `unsafe` は `sys/hvf.rs` に閉じ、このファイルは持たない。
 //!
 //! # 寿命の契約
-//! 登録済みの RAM は `&'vm HvVm` を借用するため、`HvVm`（`hv_vm_destroy`）より先に drop される。drop は
-//! `hv_vm_unmap` が成功したときだけ munmap し、失敗したら backing をリークする（fail-closed）。
+//! 登録済みの RAM は `&'vm HvVm` を借用するため、`HvVm`（`hv_vm_destroy`）より先に drop される。drop は `hv_vm_unmap` が成功した
+//! ときだけ munmap し、失敗したら backing をリークする（fail-closed）。
 //!
-//! # volatile アクセスの前提（MVM-1・MVM-5・#3844・#3862）
-//! - `read` / `write`（とその上の `GuestMemory` の `read_u16_le` などの多バイトの読み書き）は 1 バイト単位の
-//!   volatile コピーで、2 / 4 / 8 バイトの値を 1 命令でも原子的にも読み書きしない。vCPU が並行して書く値は
-//!   途中の状態（tear）で読めることがある。
-//! - 例外は virtqueue の共有 index（`avail.idx`・`used.idx`）専用の `read_u16_le_aligned` /
-//!   `write_u16_le_aligned`（#3862）。2 バイト整列した u16 を単一の volatile で読み書きし、tear しない。
-//!   「単一命令」は Rust の言語仕様の保証ではなく、aarch64 の `ldrh` / `strh` に下りる前提（Linux の
-//!   `READ_ONCE` / `WRITE_ONCE` と同じ）。ring の要素・記述子・u32 以上には適用しない（理由は `virtqueue` のモジュール doc）。
-//! - volatile はバイト同士の順序もゲストとの順序も保証せず、Rust のメモリモデルの上では `fence` も非 atomic の
-//!   アクセスを順序づけない。順序は arm64 の実機のバリア命令に頼る（`virtqueue.rs` のモジュール doc と同じ前提）。
-//! - デバイス側（virtqueue とその上の virtio デバイス）の責務: 記述子は 1 回だけコピーして同じ値で検査して使う
-//!   （TOCTOU 防止）。読む順序と書く順序は fence で表す（`SplitQueue::pop` の Acquire・`add_used` の Release）。
-//!   tear しうる値（記述子など）も非信頼入力として範囲検査で受け止め、リング破損として扱う。
+//! # volatile アクセスの前提（MVM-1・MVM-5）
+//! - `read` / `write`（とその上の `GuestMemory` の `read_u16_le` などの多バイトの読み書き）は 1 バイト単位の volatile コピーで、
+//!   2 / 4 / 8 バイトの値を 1 命令でも原子的にも読み書きしない。vCPU が並行して書く値は途中の状態（tear）で読めることがある。
+//! - 例外は virtqueue の共有 index（`avail.idx`・`used.idx`）専用の `read_u16_le_aligned` / `write_u16_le_aligned`。2 バイト整列した
+//!   u16 を単一の volatile で読み書きし、tear しない。「単一命令」は Rust の言語仕様の保証ではなく、aarch64 の `ldrh` / `strh` に下りる前提
+//!   （Linux の `READ_ONCE` / `WRITE_ONCE` と同じ）。ring の要素・記述子・u32 以上には適用しない（理由は `virtqueue` のモジュール doc）。
+//! - volatile はバイト同士の順序もゲストとの順序も保証せず、Rust のメモリモデルの上では `fence` も非 atomic のアクセスを順序づけない。
+//!   順序は arm64 の実機のバリア命令に頼る（`virtqueue.rs` のモジュール doc と同じ前提）。
+//! - デバイス側（virtqueue とその上の virtio デバイス）の責務: 記述子は 1 回だけコピーして同じ値で検査して使う（TOCTOU 防止）。
+//!   読む順序と書く順序は fence で表す（`SplitQueue::pop` の Acquire・`add_used` の Release）。tear しうる値（記述子など）も
+//!   非信頼入力として範囲検査で受け止め、リング破損として扱う。
 //!
 //! # 範囲外（REPAIR-3）
-//! - 複数領域・`hv_vm_protect`: 対象外（#4023 のオーナー判断 2026-11-07。#4033 で記録）。RAM は `ARM64_RAM_BASE` 以上の
-//!   単一領域で、MMIO・GIC の窓はすべて RAM より下にあり穴が無い。保護の変更を求める要件も無い（MVM-5・MVM-1）。
-//!   再評価条件は 2 つ: RAM の中に MMIO の穴が要るとき、読み取り専用の領域が要るとき。判断記録は
-//!   `docs/design/microvm-memory-ownership.md` 末尾。
-//! - `Sync`: 不要（共有は `Arc<Mutex<..>>`。`Send` は #4024 で導入済み）。
-//! - 期限切れで切り離したスレッドの資源の回収: #4032 で実装済み（vCPU スレッドの終了時に最後の `Arc` で回収。実機での確認は #4034。成功は vCPU スレッドでの遅延回収時に `op=hvf.deferred_reclaim` の行で出る・#4146。munmap の失敗は同行の `failed=host_ram`・#4440）。
-//! - IPA の上限の値は既定の 36 ビット（実機の値は #3997）。`register` はレイアウトの上限を、`HvVm::map` は既定の上限を検査する（#3844）。
-//! - 解除失敗の記録は `sys::hvf::GuestMapping` の drop が 1 行出す（`op=hvf.vm_unmap`。#4032）。その後の munmap の失敗は `HostMapping` の drop が 1 行出す（`op=hvf.host_unmap`。#4292）。構造化ログ基盤は未導入。 件数は `HvfStopReport::unmap_failures` と停止の集約行（`op=hvf.microvm.stop` / `drop`）の `unmap_failures=` にも載る（#4411）。`hv_vm_unmap` の失敗件数は別カウンタで `HvfStopReport::vm_unmap_failures` と集約行の ` vm_unmap_failures=` に載り、`op=hvf.vm_unmap` の行数と一致する（#4439）。
+//! - 複数領域・`hv_vm_protect`: 対象外（オーナー判断）。RAM は `ARM64_RAM_BASE` 以上の単一領域で、MMIO・GIC の窓はすべて RAM より下にあり
+//!   穴が無く、保護の変更を求める要件も無い（MVM-5・MVM-1）。再評価条件は、RAM の中に MMIO の穴が要るとき・読み取り専用の領域が要るとき。
+//!   判断記録は `docs/design/microvm-memory-ownership.md` 末尾。
+//! - `Sync`: 不要（共有は `Arc<Mutex<..>>`）。期限切れで切り離したスレッドの資源は vCPU スレッドの終了時に最後の `Arc` で回収する。
+//! - IPA の上限の値は既定の 36 ビット。`register` はレイアウトの上限を、`HvVm::map` は既定の上限を検査する。
+//! - 解除失敗の記録は `sys::hvf::GuestMapping` の drop が 1 行出す（`op=hvf.vm_unmap`）。その後の munmap の失敗は `HostMapping` の drop が 1 行出す
+//!   （`op=hvf.host_unmap`）。構造化ログ基盤は未導入。件数は `HvfStopReport::unmap_failures` と停止の集約行（`op=hvf.microvm.stop` / `drop`）の
+//!   `unmap_failures=` にも載る。`hv_vm_unmap` の失敗件数は別カウンタで `HvfStopReport::vm_unmap_failures` と集約行の ` vm_unmap_failures=` に載り、
+//!   `op=hvf.vm_unmap` の行数と一致する。
 
 use crate::error::{MicrovmError, MicrovmErrorCode};
 use crate::guest_memory::{GuestAddress, GuestMemory, GuestMemoryBacking};
@@ -41,7 +39,7 @@ use crate::hvf_abi::{MemoryFlags, check_ipa_limit};
 use crate::sys::{GuestMapping, HostMapping, HvVm};
 
 // `RegisteredHvfRam<'static>`・`HvfGuestRam` とそれを持つ `GuestMemory` が `Send` であることを固定する。`HostMapping` の
-// `Send`（#4022・#4024）から自動で導出される。vCPU スレッドへ move するための前提（#3908）。`Sync` は不要（共有は `Arc<Mutex<..>>`）。
+// `Send` から自動で導出される。vCPU スレッドへ move するための前提。`Sync` は不要（共有は `Arc<Mutex<..>>`）。
 const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<GuestMemory<RegisteredHvfRam<'static>>>();
@@ -97,10 +95,10 @@ impl HvfGuestRam {
     }
 
     /// [`Self::register`] の `Arc` 版。対応付けが VM を `Arc` で保持するため `'static` になり、`VmWithGic` を `Arc` で共有する構成体
-    /// （`HvfMicroVm`。#3797）が自己参照なしに RAM を持てる。検査の順序と失敗時の解放は `register` と同じ。
+    /// （`HvfMicroVm`）が自己参照なしに RAM を持てる。検査の順序と失敗時の解放は `register` と同じ。
     ///
     /// 契約: 対応付けが残る間は `Arc<HvVm>` も残るので、VM の破棄（`hv_vm_destroy`）は必ず unmap の後になる。
-    /// `GuestMapping` は `Send`（`!Sync`。#4024）。vCPU スレッドへの実際の受け渡しの配線は #3908（REPAIR-3）。
+    /// `GuestMapping` は `Send`（`!Sync`）。
     pub fn register_shared(
         self,
         vm: &VmWithGic,

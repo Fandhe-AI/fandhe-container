@@ -1,22 +1,22 @@
 //! ゲスト物理メモリのアクセス型（TASK-74.2.2・MVM-1・MVM-4・MS-7。OS 非依存・unsafe なし）。
 //!
-//! virtqueue（`virtqueue`）と virtio デバイス（`virtio_block` ほか）が、ゲストが書いた descriptor・データを
-//! 読み書きする唯一の入口。docs/design/microvm-memory-ownership.md の決め事に従い、(1) アドレスは
-//! [`GuestAddress`] の newtype、(2) 外へ参照を渡さず常にコピーで読み書きする（vCPU が並行して書き換えるため）、
-//! (3) backing は [`GuestMemoryBacking`] で差し替える。実機の mmap backing と KVM への登録は `crate::microvm`（TASK-75.1。Linux のみ）が持つ。
+//! virtqueue（`virtqueue`）と virtio デバイス（`virtio_block` ほか）が、ゲストが書いた descriptor・データを読み書きする唯一の入口。
+//! docs/design/microvm-memory-ownership.md の決め事に従い、(1) アドレスは [`GuestAddress`] の newtype、(2) 外へ参照を渡さず常にコピーで
+//! 読み書きする（vCPU が並行して書き換えるため）、(3) backing は [`GuestMemoryBacking`] で差し替える。実機の mmap backing と KVM への登録は
+//! `crate::microvm`（TASK-75.1。Linux のみ）が持つ。
 //!
 //! # 範囲外（REPAIR-3）
 //! hugepage の opt-in は持たない（THP を使うかはホストの方針しだい。判断は docs/design/microvm-memory-ownership.md の #4159 の節）。
-//! memslot のフラグは `GuestRam::register_with_flags`（`crate::microvm`。Linux）で指定できる（#4158）。
+//! memslot のフラグは `GuestRam::register_with_flags`（`crate::microvm`。Linux）で指定できる。
 //!
-//! # 複数領域（#3697・MVM-1）
+//! # 複数領域（MVM-1）
 //! 領域は昇順・非重複で最大 [`MAX_GUEST_MEMORY_REGIONS`] 個（`from_regions`）。MMIO hole の前後など、領域の間の隙間（hole）と、
 //! 隣接していても 2 領域をまたぐ範囲のアクセスは `InvalidArgument` で拒否する（別々の mapping をまたいで読み書きしない）。
-//! 本モジュールが提供する backing は [`HeapBacking`]（`Vec<u8>`。試験と KVM を使わない用途）だけで、mmap の backing は `crate::microvm`（Linux）と `crate::hvf::memory`（macOS。TASK-192.4）が提供する。
+//! 本モジュールが提供する backing は [`HeapBacking`]（`Vec<u8>`。試験と KVM を使わない用途）だけで、mmap の backing は `crate::microvm`（Linux）と
+//! `crate::hvf::memory`（macOS。TASK-192.4）が提供する。
 //!
 //! # 外部入力の扱い
-//! アドレス・長さはゲストが決める非信頼入力。範囲検査はすべて checked 演算で行い、panic しない。
-//! エラーの `message` に値は載せない（ERR-1）。
+//! アドレス・長さはゲストが決める非信頼入力。範囲検査はすべて checked 演算で行い、panic しない。エラーの `message` に値は載せない（ERR-1）。
 
 use crate::error::{MicrovmError, MicrovmErrorCode};
 

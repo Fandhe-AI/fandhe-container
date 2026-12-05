@@ -1,11 +1,9 @@
 //! arm64 Linux の Image・initrd・FDT のゲストメモリへの配置と、起動時のレジスタの値（OS 非依存・`unsafe` なし）。
 //!
-//! 役割: x86_64 の [`crate::boot_x86::load_linux`] に相当する arm64 側の入口。Image ヘッダを検証し、
-//! カーネル・initrd・FDT の置き場所を決めて [`GuestMemory`] へ書き、起動時に vCPU へ入れる値を
-//! [`ArmBootState`] で返す。呼び出し元は macOS の VM 組み立て（#3797・TASK-192.15）と、
-//! KVM aarch64 の `MicroVm::load_kernel`（#3696）。レジスタへの実書き込み（`hv_vcpu_set_reg`）と `SCTLR_EL1`・キャッシュの保守・
-//! MPIDR は呼び出し側の責務で、本層は「どこに何を置き、各レジスタに何を入れるか」だけを返す
-//! （TASK-192.7・#3790・MVM-5・MVM-1・MVM-4）。
+//! 役割: x86_64 の [`crate::boot_x86::load_linux`] に相当する arm64 側の入口。Image ヘッダを検証し、カーネル・initrd・FDT の置き場所を決めて
+//! [`GuestMemory`] へ書き、起動時に vCPU へ入れる値を [`ArmBootState`] で返す。呼び出し元は macOS の VM 組み立て（TASK-192.15）と KVM aarch64 の
+//! `MicroVm::load_kernel`。レジスタへの実書き込み（`hv_vcpu_set_reg`）・`SCTLR_EL1`・キャッシュの保守・MPIDR は呼び出し側の責務で、
+//! 本層は「どこに何を置き、各レジスタに何を入れるか」だけを返す（TASK-192.7・MVM-5・MVM-1・MVM-4）。
 //!
 //! 一次情報: Linux の `Documentation/arch/arm64/booting.rst`（Image ヘッダ・配置・起動時のレジスタ）。
 //! Firecracker・rust-vmm（`linux-loader` 等）のコードは参照も流用もしない（MVM-4）。
@@ -18,22 +16,18 @@
 //! FDT                     : 天井 - 64 KiB を 2 MiB 境界に切り下げ（8 バイト境界・2 MiB 以下）
 //! 天井                    : min(RAM 終端, カーネルを覆う 1 GiB 境界 + 32 GiB)
 //! ```
-//! initrd と FDT を「上から詰める」1 方式に統一する理由: `image_size = 0` の旧形式ではカーネルの BSS の大きさが
-//! 分からず、booting.rst はカーネル直後のメモリを空けておくことを求める。`image_size` が有っても同じ方式で
-//! 安全に置ける。initrd は 1 GiB 境界・最大 32 GiB の窓に収める（booting.rst）。
+//! initrd と FDT を「上から詰める」1 方式に統一する理由: `image_size = 0` の旧形式ではカーネルの BSS の大きさが分からず、booting.rst は
+//! カーネル直後のメモリを空けておくことを求める。`image_size` が有っても同じ方式で安全に置ける。initrd は 1 GiB 境界・最大 32 GiB の窓に収める。
 //!
 //! # 外部入力の扱い（ERR-1・REPAIR-2）
-//! Image・initrd・cmdline は非信頼入力。長さの上限（plugin-microvm の読み込み上限と同じ
-//! [`crate::boot_x86::MAX_KERNEL_IMAGE_BYTES`]・[`crate::boot_x86::MAX_INITRD_BYTES`]）をバイトを読む前に検査し、
-//! 演算はすべて checked。計画がすべて通るまでゲストメモリへ書かない。
-//! エラーは `InvalidArgument` で、メッセージは固定の英語（入力値をエコーしない）。
-//! イメージの署名・digest の検証は本層の責務ではない（plugin-microvm 側の経路）。
+//! Image・initrd・cmdline は非信頼入力。長さの上限（plugin-microvm の読み込み上限と同じ [`crate::boot_x86::MAX_KERNEL_IMAGE_BYTES`]・
+//! [`crate::boot_x86::MAX_INITRD_BYTES`]）をバイトを読む前に検査し、演算はすべて checked。計画がすべて通るまでゲストメモリへ書かない。
+//! エラーは `InvalidArgument` で、メッセージは固定の英語（入力値をエコーしない）。署名・digest の検証は plugin-microvm 側の責務。
 //!
 //! # 範囲外（REPAIR-3）
-//! 圧縮 Image（`Image.gz`。将来は展開後の Image を渡す前処理を足す）・EFI stub 起動（将来は PE/COFF 経由の起動）・
-//! BE カーネル（将来は SCTLR の EE ビットと FDT のエンディアンを合わせる）・複数の RAM 領域・ファイルからの読み込み（呼び出し側が上限つきで読む）・キャッシュの保守（#3797）。
-//! vCPU 数は `Arm64Layout::validate` の上限に従い（#3864）、シリアルと `stdout-path` は `layout.serial` が `Some` のときだけ出す。
-//! 新しいゲスト RAM はゼロなので BSS のゼロ化はカーネル自身の起動処理に任せる。
+//! 圧縮 Image（`Image.gz`）・EFI stub 起動（PE/COFF 経由）・BE カーネル（SCTLR の EE ビットと FDT のエンディアンの整合が要る）・
+//! 複数の RAM 領域・ファイルからの読み込み（呼び出し側が上限つきで読む）・キャッシュの保守。vCPU 数は `Arm64Layout::validate` の上限に従い、
+//! シリアルと `stdout-path` は `layout.serial` が `Some` のときだけ出す。新しいゲスト RAM はゼロなので BSS のゼロ化はカーネル自身に任せる。
 //!
 //! ビヘイビア: MVM-5・MVM-1・MVM-4・ERR-1・REPAIR-2・REPAIR-3。
 
@@ -409,14 +403,13 @@ pub const SCTLR_EL1_EE: u64 = 1 << 25;
 /// CPU_ON で起動する AP（vCPU `index`）へ入れるレジスタの値（#3891・MVM-5・MVM-1。HVF の AP が使う。KVM aarch64〔#3899〕はカーネル内の PSCI と reset が同じ状態を入れるので本型は使わない）。
 ///
 /// PSCI の CPU_ON は entry を PC に、context_id を X0 に入れて AP を起動する（DEN0022 §5.1.4 の引数、§5.6.1・§6.4.3.7）。
-/// 起動時の状態は DEN0022 F.b（PSCI 1.3・REL。2026-11-04 に確認。版と取得元は `psci.rs` の「一次情報の確認状況」と同じ）の
-/// §6.4「Initial state after CPU_ON, CPU_SUSPEND」が述べる。戻る EL は §6.4.1（Table 14）の最上位の実装済み Non-secure EL
-/// （ハイパーバイザ無効なら EL1h）、Execution state は呼び出し時と一致（§6.4.3.1）、`SPSR_ELx.{D,A,I,F}` = {1,1,1,1}（§6.4.3.3）、
-/// stage 1 の MMU とキャッシュは無効で `SCTLR_ELx.{I, C, M}` = {0, 0, 0}（§6.4.3.4）、エンディアンは呼び出し元のものの復元
-/// （§6.4.3.2。本層はリトルエンディアンのゲストだけを対象にする）。CPSR = [`ARM64_BOOT_CPSR`] は §6.4.1・§6.4.3.3 に一致する。
-/// X1〜X3 = 0 は DEN0022 §6.4 が定めない値で、Linux の `booting.rst` の BSP の契約に揃えた選択である。
-/// MMU off・D-cache off は初回起動では #3797、再 CPU_ON では [`sctlr_for_cpu_on`]（I-cache off も含む。#3936）が担い、
-/// キャッシュが呼び出し元から見て clean かつ coherent であること（§6.4.3.4）はホスト側の責務である。実書き込みは owning thread が行う。
+/// 起動時の状態は DEN0022 F.b（PSCI 1.3・REL。版と取得元は `psci.rs` の「一次情報の確認状況」と同じ）の §6.4 が述べる。戻る EL は
+/// §6.4.1（Table 14）の最上位の実装済み Non-secure EL（ハイパーバイザ無効なら EL1h）、Execution state は呼び出し時と一致（§6.4.3.1）、
+/// `SPSR_ELx.{D,A,I,F}` = {1,1,1,1}（§6.4.3.3）、stage 1 の MMU とキャッシュは無効で `SCTLR_ELx.{I, C, M}` = {0, 0, 0}（§6.4.3.4）、
+/// エンディアンは呼び出し元のものの復元（§6.4.3.2。本層はリトルエンディアンのゲストだけ）。CPSR = [`ARM64_BOOT_CPSR`] は §6.4.1・§6.4.3.3 に一致する。
+/// X1〜X3 = 0 は DEN0022 §6.4 が定めない値で、Linux の `booting.rst` の BSP の契約に揃えた選択。MMU off・D-cache off は初回起動では
+/// VM 組み立て側、再 CPU_ON では [`sctlr_for_cpu_on`]（I-cache off も含む）が担い、キャッシュが呼び出し元から見て clean かつ coherent で
+/// あること（§6.4.3.4）はホスト側の責務。実書き込みは owning thread が行う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApBootRegs {
     /// 起動アドレス（CPU_ON の entry）。

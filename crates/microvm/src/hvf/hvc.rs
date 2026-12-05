@@ -1,4 +1,4 @@
-//! HVC / SMC の exit 処理（PSCI の最小実装。TASK-192.11・#3794・MVM-5・MVM-1・REPAIR-3）。
+//! HVC / SMC の exit 処理（PSCI の最小実装。TASK-192.11・MVM-5・MVM-1・REPAIR-3）。
 //!
 //! 役割: `hvf::vcpu` の実行ループが分類した HVC / SMC を受け、X0（関数 ID）・X1 を読んで OS 非依存の `crate::psci` に
 //! 応答を決めさせ、X0 へ書いて再開するか VM を止める。シグネチャは `hvf::vcpu::dispatch` との契約で変えない。
@@ -10,15 +10,16 @@
 //! - レジスタの読み書きの失敗は `Err` で返し、ループは `Failed` で VM を止める（fail-closed）。
 //!
 //! # PC の扱い
-//! HVC の preferred return address は次の命令なので、HVF の exit 時点の PC は既に HVC の次を指しているとみなし、
-//! HVC では PC を進めない（`handle_hvc` の 1 箇所に閉じ込めた）。この仮定は `tests/hvf_device.rs` の `hvf_device_psci_version_then_system_off` が
-//! 実機で観測し、外れていればその試験が落ちる（実機では次の命令だった。#3803）。trap した SMC は SMC 自身を指すので命令長だけ進める。
+//! HVC の preferred return address は次の命令なので、HVF の exit 時点の PC は既に HVC の次を指しているとみなし、HVC では PC を進めない
+//! （`handle_hvc` の 1 箇所に閉じ込めた）。この仮定は `tests/hvf_device.rs` の `hvf_device_psci_version_then_system_off` が実機で観測し、
+//! 外れていればその試験が落ちる。trap した SMC は SMC 自身を指すので命令長だけ進める。
 //!
 //! # 未実装（REPAIR-3）
-//! FDT は `method = "hvc"` のため SMC はゲストの誤りで NOT_SUPPORTED を返す。HVF は SMC で exit する（GIC なしの VM の 20 回すべてで EC 0x17・syndrome 0x5e00_0000・
-//! PC は SMC 自身。macOS 27.2・Apple M4 Max。#3997）。`handle_smc` を実機で通す試験は無い。1 vCPU 構成（`HvcHandler::new()`）の実挙動は CPU_ON(0) が ALREADY_ON・CPU_ON(他) が INVALID_PARAMETERS・CPU_OFF が DENIED・AFFINITY_INFO(0) が ON。
-//! N 台構成（#3891）では全 vCPU のハンドラが共有の `PsciCpus` と `hvf_smp::HvfPowerControl` を持つ。CPU_ON(1..N) は entry を検査して AP のメールボックスへ積み、
-//! CPU_OFF は AP では `ExitAction::Park`（呼び出し元の vCPU を parked に戻す）、BSP では DENIED。`PsciAction::CpuOff` の index が自分と違う場合は不変条件違反で `Err`（fail-closed）。
+//! FDT は `method = "hvc"` のため SMC はゲストの誤りで NOT_SUPPORTED を返す。HVF は SMC で exit する（GIC なしの VM で EC 0x17・syndrome 0x5e00_0000・
+//! PC は SMC 自身）。`handle_smc` を実機で通す試験は無い。1 vCPU 構成（`HvcHandler::new()`）では CPU_ON(0) が ALREADY_ON・CPU_ON(他) が INVALID_PARAMETERS・
+//! CPU_OFF が DENIED・AFFINITY_INFO(0) が ON。N 台構成では全 vCPU のハンドラが共有の `PsciCpus` と `hvf_smp::HvfPowerControl` を持つ。
+//! CPU_ON(1..N) は entry を検査して AP のメールボックスへ積み、CPU_OFF は AP では `ExitAction::Park`（呼び出し元の vCPU を parked に戻す）、
+//! BSP では DENIED。`PsciAction::CpuOff` の index が自分と違う場合は不変条件違反で `Err`（fail-closed）。
 
 use crate::error::{MicrovmError, MicrovmErrorCode};
 use crate::hvf_abi::{HvReg, HvVcpuExitException};

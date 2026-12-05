@@ -1,27 +1,23 @@
-//! arm64 の ESR（例外 syndrome）の復号（TASK-192.8・#3785・MVM-5・MVM-1）。OS 非依存・`unsafe` なし。
+//! arm64 の ESR（例外 syndrome）の復号（TASK-192.8・MVM-5・MVM-1）。OS 非依存・`unsafe` なし。
 //!
-//! 役割: ゲストの例外 exit で得る syndrome（`hv_vcpu_exit_exception_t.syndrome`。ESR_EL2 相当の u64）を、
-//! EC（Exception Class）と ISS で分類した型へ写す純関数群。`hv_*` や KVM を呼ばないため、Linux の PR CI で
-//! 単体試験が走る（macOS の PR CI は型検査のみ）。呼び出し元は macOS バックエンドの実行ループ（#3791 の exit 分類。
-//! MMIO は #3793、PSCI / HVC は #3794、WFI は #3796）で、KVM の aarch64 でも再利用できる。
+//! 役割: ゲストの例外 exit で得る syndrome（`hv_vcpu_exit_exception_t.syndrome`。ESR_EL2 相当の u64）を、EC（Exception Class）と ISS で
+//! 分類した型へ写す純関数群。`hv_*` や KVM を呼ばないため、Linux の PR CI で単体試験が走る（macOS の PR CI は型検査のみ）。
+//! 呼び出し元は macOS バックエンドの実行ループの exit 分類（MMIO・PSCI / HVC・WFI）で、KVM の aarch64 でも再利用できる。
 //!
 //! # 一次情報（ビット位置の出典）
-//! Arm Architecture Reference Manual for A-profile（DDI 0487）の「ESR_EL2, Exception Syndrome Register (EL2)」と、
-//! ISS 符号化の各節（Data Abort / WF* / HVC・SVC / SMC / MSR・MRS・System instruction。いずれも AArch64 state）。
-//! 要確認: 本実装時点で Arm 公式ページの版 ID までは機械的に確認できていない（二次資料の hafnium・barebox・zephyr の
-//! 定義と一致を確認）。Linux の `esr.h`（GPL）は参照も流用もしない（MVM-4・licensing）。
+//! Arm Architecture Reference Manual for A-profile（DDI 0487）の「ESR_EL2, Exception Syndrome Register (EL2)」と、ISS 符号化の各節
+//! （Data Abort / WF* / HVC・SVC / SMC / MSR・MRS・System instruction。いずれも AArch64 state）。
+//! 要確認: Arm 公式ページの版 ID までは機械的に確認できていない（二次資料の hafnium・barebox・zephyr の定義と一致を確認）。
+//! Linux の `esr.h`（GPL）は参照も流用もしない（MVM-4・licensing）。
 //!
 //! # 契約
 //! - bit 63:37 は RES0、36:32 は ISS2。分類には使わず無視する。
-//! - [`EsrClass::Other`]（未知の EC）と [`EsrClass::DataAbortUnsupported`]（ISV=0）は fail-closed の入口で、
-//!   呼び出し側は推測で続行せず VM を止めること。
-//! - PC の進め方は呼び出し側の責務。HVC の優先戻り先は次の命令、HCR_EL2.TSC で trap した SMC の優先戻り先は
-//!   SMC 命令自身、data abort も faulting 命令を指す（HVC と data abort は #3803、SMC は #3997 で実機の exit を確かめた）。
-//!   進める量は [`instruction_length`] で得る。
+//! - [`EsrClass::Other`]（未知の EC）と [`EsrClass::DataAbortUnsupported`]（ISV=0）は fail-closed の入口で、呼び出し側は推測で続行せず VM を止めること。
+//! - PC の進め方は呼び出し側の責務。HVC の優先戻り先は次の命令、HCR_EL2.TSC で trap した SMC の優先戻り先は SMC 命令自身、data abort も
+//!   faulting 命令を指す（実機の exit で確認済み）。進める量は [`instruction_length`] で得る。
 //!
 //! # 未実装（REPAIR-3）
-//! ISV=0 の命令の自前デコード（ゲストメモリから命令を読んで解釈する攻撃面を作らないため行わない）・AArch32 の EC・
-//! ISS2 と FEAT_LS64 等の拡張の復号。
+//! ISV=0 の命令の自前デコード（ゲストメモリから命令を読んで解釈する攻撃面を作らないため行わない）・AArch32 の EC・ISS2 と FEAT_LS64 等の拡張の復号。
 
 /// EC（bit 31:26）の位置。
 const EC_SHIFT: u32 = 26;

@@ -1,15 +1,15 @@
-//! memslot のフラグ（`KVM_SET_USER_MEMORY_REGION` の `flags`）を型で表し、`KVM_CHECK_EXTENSION` で対応を判定する（#4157・MVM-1・#4105）。
+//! memslot のフラグ（`KVM_SET_USER_MEMORY_REGION` の `flags`）を型で表し、`KVM_CHECK_EXTENSION` で対応を判定する（MVM-1）。
 //!
 //! 役割: 未知のビットを持つ値を作れない [`MemslotFlags`] と、カーネルの対応を照会する継ぎ目
 //! `MemslotCapabilityQuery`、その判定の純関数 `check_memslot_flags_supported` を提供する。
 //! 呼び出し文脈: [`crate::device::VmFd::check_memslot_flags`] が VM fd を継ぎ目として渡す。
-//! 結線（#4158）: `register_memslot_checked` が「対応の照会 → 登録 ioctl」を行い、`GuestRam::register_with_flags`（Linux）が呼ぶ。
-//! dirty log の取得（`KVM_GET_DIRTY_LOG`）は `crate::dirty_log`（#4225）。未実装（REPAIR-3）: hugepage は採らない判断を記録済み（#4159。docs/design/microvm-memory-ownership.md）。
+//! 結線: `register_memslot_checked` が「対応の照会 → 登録 ioctl」を行い、`GuestRam::register_with_flags`（Linux）が呼ぶ。
+//! dirty log の取得（`KVM_GET_DIRTY_LOG`）は `crate::dirty_log`。未実装（REPAIR-3）: hugepage は採らない判断を記録済み（docs/design/microvm-memory-ownership.md）。
 //!
 //! 一次情報（Linux v6.12）: `KVM_MEM_READONLY` は `Documentation/virt/kvm/api.rst` のとおり `KVM_CAP_READONLY_MEM` が許すときだけ
 //! 設定できる。`KVM_MEM_LOG_DIRTY_PAGES` は cap の照会を要さない（`check_memory_region_flags` の既定の有効フラグ）。
 //! `KVM_MEM_GUEST_MEMFD`（bit 2）は `KVM_SET_USER_MEMORY_REGION2` 専用で本 crate は扱わず、[`MemslotFlags::try_from_raw`] が拒否する。
-//! `KVM_CAP_READONLY_MEM` の返し方（v6.12 の原文で確認済み。#4226）: system fd は x86・arm64 とも常に 1。VM fd は
+//! `KVM_CAP_READONLY_MEM` の返し方（v6.12 の原文で確認済み）: system fd は x86・arm64 とも常に 1。VM fd は
 //! x86 が `!kvm->arch.has_protected_state`（SEV-ES・SNP の VM でだけ 0）、arm64 が pKVM の保護 VM でだけ 0（`arm.c` の
 //! `kvm_vm_is_protected` と `pkvm_ext_allowed`）で、それ以外は 1。本 crate の VM（machine type 0）はどちらも 1 になる。
 //! 照会先を VM fd にするのは、将来ほかの VM type を作ったときにも正しく判定するため。

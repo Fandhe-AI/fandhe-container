@@ -1,76 +1,67 @@
 //! Hypervisor.framework の VM・ゲストメモリの薄いラッパー（`crates/microvm` の `sys` モジュールの macOS 版。
-//! TASK-192.1・#3783・MVM-5・MVM-4。`unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・
-//! オーナー決定 2026-09-27〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
-//! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
+//! TASK-192.1・MVM-5・MVM-4。`unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・
+//! オーナー決定〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)〕）。
 //!
 //! # 呼び出し文脈
-//! `crate::hvf` が `HvVm`・`HostMapping`・`GuestMapping`・`HvVcpu`・`VcpuCanceller` を再公開し、macOS バックエンド（TASK-192 配下の
-//! vCPU・GIC・ゲスト RAM の各子 issue）がここへ追記する。`hv_*` は同期呼び出しでゲストを走らせない。
+//! `crate::hvf` が `HvVm`・`HostMapping`・`GuestMapping`・`HvVcpu`・`VcpuCanceller` を再公開する。`hv_*` は同期呼び出しでゲストを走らせない。
 //! 引数の検査と戻り値の写像は OS 非依存の純関数 `crate::hvf_abi` が受け持ち、ここは FFI と RAII だけを持つ。
 //!
 //! # 契約（事前承認の条件を満たす設計）
 //! - `unsafe fn` はこのモジュールの外へ公開しない
 //! - すべての `unsafe` ブロック・`unsafe extern "C"` 宣言に `// SAFETY:` で理由と維持すべき不変条件を明記する
-//! - ホストメモリは `mmap` で確保する（Apple の制約。`malloc` は不可）。`HvVm::map` は
-//!   `HostMapping` を値で受け取り `GuestMapping` が所有する。ゲストへの対応付けの解除（`hv_vm_unmap`）が成功
-//!   するまで munmap しない。解除に失敗したら backing は解放せず意図的にリークする（fail-closed）。
-//!   `mem::forget` で `GuestMapping` を捨てても backing はリークするだけで、解放されない（安全）。
-//!   `GuestMapping` は `&HvVm` を借用するか（`map`）`Arc<HvVm>` を保持する（`map_shared`、#3797）ため、対応付けが生きている間は `hv_vm_destroy` も起きない
-//! - `HostMapping` は `Send`・`!Sync`（`unsafe impl Send` は 1 件。#4022 の個別承認・#4024）。`GuestMapping` は自動で `Send`
-//!   になる（`HvVm` は自動で `Send + Sync`）。ゲスト RAM を vCPU スレッドへ move するための前提（#3908）
-//! - `HvVm::map` は範囲・ページ境界に加えて既定の IPA 上限（`HVF_DEFAULT_IPA_LIMIT`）も FFI の前に検査する（#3844）
+//! - ホストメモリは `mmap` で確保する（Apple の制約。`malloc` は不可）。`HvVm::map` は `HostMapping` を値で受け取り `GuestMapping` が所有する。
+//!   ゲストへの対応付けの解除（`hv_vm_unmap`）が成功するまで munmap しない。解除に失敗したら backing は解放せず意図的にリークする（fail-closed）。
+//!   `mem::forget` で `GuestMapping` を捨てても backing はリークするだけで、解放されない（安全）。`GuestMapping` は `&HvVm` を借用するか
+//!   （`map`）`Arc<HvVm>` を保持する（`map_shared`）ため、対応付けが生きている間は `hv_vm_destroy` も起きない
+//! - `HostMapping` は `Send`・`!Sync`（`unsafe impl Send` は 1 件。個別承認済み）。`GuestMapping` は自動で `Send` になる（`HvVm` は自動で `Send + Sync`）。
+//!   ゲスト RAM を vCPU スレッドへ move するための前提
+//! - `HvVm::map` は範囲・ページ境界に加えて既定の IPA 上限（`HVF_DEFAULT_IPA_LIMIT`）も FFI の前に検査する
 //! - 1 プロセス 1 VM。2 個目の `HvVm::create` は `hv_vm_create` を呼ばず `FailedPrecondition`
 //! - `hv_vm_destroy` が失敗したら VM はプロセス内に残るため、排他のフラグは戻さない（fail-closed）
 //!
-//! # vCPU の契約（TASK-192.2・#3786）
+//! # vCPU の契約（TASK-192.2）
 //! - `HvVcpu` は作ったスレッドに束縛される（`hv_vcpu_run`・レジスタ操作・destroy は owning thread から呼ぶ）。
 //!   生ポインタ入りの `PhantomData` で `!Send`・`!Sync` にして型で強制する。
-//! - 他スレッドからの停止は `VcpuCanceller`（id と排他ロックだけを持つ `Send + Sync`）が `hv_vcpus_exit` で行う。
-//!   destroy は同じロックを持って id を `None` にしてから呼ぶため、破棄済み（番号が再利用されうる）の id へ
-//!   `hv_vcpus_exit` を送らない。他スレッドからの `hv_vcpus_exit` は `HV_EXIT_REASON_CANCELED` の説明からの
-//!   読みで、実機前提の試験で観測する。
-//! - `run_once` は期限つき（監視スレッドが `hv_vcpus_exit` で中断し `DeadlineExceeded`。REPAIR-5）で、結果と所要時間を
-//!   `HvRunStats`・`HvRunObserver` へ残す（REPAIR-4）。期限なしの `hv_vcpu_run` は公開しない。
-//! - run していない vCPU への `hv_vcpus_exit` は保留され、次の `hv_vcpu_run` がゲストへ入らず `Canceled` で戻る。保留はその
-//!   1 回で消える（SDK ヘッダと実機のプローブ。#3803）。`hv_vcpu_run` の戻りから監視スレッドが止まるまでの窓に届いた
-//!   監視スレッドの `cancel` も保留になるため、`run_once` は期限が発火した run の後に保留を捨てる（#3845）。
+//! - 他スレッドからの停止は `VcpuCanceller`（id と排他ロックだけを持つ `Send + Sync`）が `hv_vcpus_exit` で行う。destroy は同じロックを
+//!   持って id を `None` にしてから呼ぶため、破棄済み（番号が再利用されうる）の id へ `hv_vcpus_exit` を送らない。他スレッドからの
+//!   `hv_vcpus_exit` は `HV_EXIT_REASON_CANCELED` の説明からの読みで、実機前提の試験で観測する。
+//! - `run_once` は期限つき（監視スレッドが `hv_vcpus_exit` で中断し `DeadlineExceeded`。REPAIR-5）で、結果と所要時間を `HvRunStats`・
+//!   `HvRunObserver` へ残す（REPAIR-4）。期限なしの `hv_vcpu_run` は公開しない。
+//! - run していない vCPU への `hv_vcpus_exit` は保留され、次の `hv_vcpu_run` がゲストへ入らず `Canceled` で戻る。保留はその 1 回で消える
+//!   （SDK ヘッダと実機のプローブ）。`hv_vcpu_run` の戻りから監視スレッドが止まるまでの窓に届いた `cancel` も保留になるため、`run_once` は
+//!   期限が発火した run の後に保留を捨てる。
 //! - exit 領域は `HvVcpu` の寿命内だけ有効で、`run` の戻りの時点でコピーして値を返す（参照を外へ出さない）。
-//! - `HvVcpu` は `&HvVm` を借用し、vCPU が残ったまま `hv_vm_destroy` が走らない。vCPU スレッドで使うときは
-//!   `HvVm` を `Arc` で共有するか `std::thread::scope` を使う（#3791 の担当）。
-//! - `hv_vcpu_set_pending_interrupt` は GIC（#3789）を使う本ツリーの既定経路では使わない（GIC 無しとの比較用）。
+//! - `HvVcpu` は `&HvVm` を借用し、vCPU が残ったまま `hv_vm_destroy` が走らない。vCPU スレッドで使うときは `HvVm` を `Arc` で共有するか
+//!   `std::thread::scope` を使う。
+//! - `hv_vcpu_set_pending_interrupt` は GIC を使う本ツリーの既定経路では使わない（GIC 無しとの比較用）。
 //!
 //! # `libc` との機械照合について
-//! `hv_*` は Hypervisor.framework の宣言で `libc` の範囲外。`mmap`・`munmap`・`sysconf`・`dlsym`・`sysctlbyname` と
-//! 下の定数は `libc` に対応物があり、試験専用の `libc_abi` で `const` 評価により照合済み（#3664・MVM-4。
-//! dev-dependencies の `libc` は #3290 で承認）。定数は macOS の値で、Linux の値を流用しない。`hv_vm_config_t`・`hv_vcpu_config_t` は
-//! 不透明なポインタで NULL を渡す。`hv_*` と `HvVcpuExitRaw`（Hypervisor.framework の構造体）は `libc` に
+//! `hv_*` は Hypervisor.framework の宣言で `libc` の範囲外。`mmap`・`munmap`・`sysconf`・`dlsym`・`sysctlbyname` と下の定数は `libc` に
+//! 対応物があり、試験専用の `libc_abi` で `const` 評価により照合済み（MVM-4）。定数は macOS の値で、Linux の値を流用しない。
+//! `hv_vm_config_t`・`hv_vcpu_config_t` は不透明なポインタで NULL を渡す。`hv_*` と `HvVcpuExitRaw`（Hypervisor.framework の構造体）は `libc` に
 //! 対応物が無く、レイアウトは `hvf_abi` の const assert で固定する。
 //!
-//! # 既定の IPA 幅（#4227・MVM-1・MVM-5）
-//! `hv_vm_config_get_default_ipa_size`（macOS 13.0 以降。<https://developer.apple.com/documentation/hypervisor/hv_vm_config_get_default_ipa_size(_:)>）
-//! を GIC と同じ `dlsym` で解決する（[`default_ipa_bits`]。見つからなければ `Unimplemented`）。`hv_vm_create(NULL)` の VM が
-//! 使う幅で、`HvfMicroVm::assemble` が最上位 GPA と照合する。`unsafe` はこのファイルの transmute と呼び出しの 2 か所。
+//! # 既定の IPA 幅（MVM-1・MVM-5）
+//! `hv_vm_config_get_default_ipa_size`（macOS 13.0 以降）を GIC と同じ `dlsym` で解決する（[`default_ipa_bits`]。見つからなければ
+//! `Unimplemented`）。`hv_vm_create(NULL)` の VM が使う幅で、`HvfMicroVm::assemble` が最上位 GPA と照合する。`unsafe` はこのファイルの
+//! transmute と呼び出しの 2 か所。
 //!
-//! # GICv3 の契約（TASK-192.3・#3789・MVM-5・MVM-4）
-//! - `hv_gic_*` は macOS 15.0 で入った。Rust の既定の deployment target（11.0）で `extern` に直接宣言すると、
-//!   macOS 14 では dyld がシンボルを解決できずプロセスが起動しない。そこで **どの `extern` ブロックにも宣言せず**、
-//!   `dlsym(RTLD_DEFAULT, ..)` で実行時に探す。deployment target を 15 に上げる案は 14 で起動できなくなるため採らない。
-//! - `dlopen` は使わない。探すのは起動時に `#[link]` で読み込み済みの image（Hypervisor.framework と libSystem）だけで、
-//!   新しいライブラリを実行時に読み込まない（security.md「動的ライブラリの実行時ロードを行わない」）。`dlclose` もしない
-//!   ため、解決した関数ポインタはプロセスの寿命の間有効。
-//! - 手順は「`kern.osproductversion` の版判定（15 未満は `Unimplemented`）→ 11 個のシンボル解決」の順。1 つでも見つから
-//!   なければ GIC の関数を何も返さない。12 個目の `hv_gic_get_distributor_reg`（#3960。macOS 15.0 で導入。
-//!   <https://developer.apple.com/documentation/hypervisor/hv_gic_get_distributor_reg(_:_:)>）だけは任意で、無ければ
-//!   `GicApi::distributor_reg` が `Unimplemented` を返し、観測用の getter（`VmWithGic::spi_routing`・`distributor_ctlr`）が `Unimplemented` を受け取る（読むのは `GICD_CTLR` と `GICD_IROUTER<n>`。#3974・#4041）。結果（エラーを含む）は `OnceLock` にプロセスで 1 回だけ作る。
-//! - 関数ポインタは `GicApi` の private フィールドに閉じ、`sys` の外へ出さない。`hv_gic_*` は `libc` に対応物が無いため
-//!   機械照合の対象外。`hv_gic_config_t` は OS オブジェクトで、`os_release`（libSystem・macOS 10.10 以降なので直接リンクしてよい）
-//!   で解放する。作成順序（VM の後・vCPU の前）を型で強制するのは #3792 の担当。
-//! - 出典: 関数名・シグネチャは Apple の Hypervisor ドキュメント（各 `hv_gic_*` のページ）。SDK 27.2 のヘッダと一致した（#3803）。
-//!
-//! # 出典
-//! 関数名・引数の型・`hv_memory_flags_t` の値は Apple の Hypervisor.framework の公開ドキュメント由来。
-//! SDK 27.2 のヘッダと一致した（#3803）。vCPU 側のうち `hv_vcpu_set_reg`・`hv_vcpu_get_sys_reg` /
-//! `set_sys_reg` は対の形から推定し、同じヘッダで確かめた。
+//! # GICv3 の契約（TASK-192.3・MVM-5・MVM-4）
+//! - `hv_gic_*` は macOS 15.0 で入った。Rust の既定の deployment target（11.0）で `extern` に直接宣言すると、macOS 14 では dyld が
+//!   シンボルを解決できずプロセスが起動しない。そこで **どの `extern` ブロックにも宣言せず**、`dlsym(RTLD_DEFAULT, ..)` で実行時に探す。
+//!   deployment target を 15 に上げる案は 14 で起動できなくなるため採らない。
+//! - `dlopen` は使わない。探すのは起動時に `#[link]` で読み込み済みの image（Hypervisor.framework と libSystem）だけで、新しいライブラリを
+//!   実行時に読み込まない（security.md「動的ライブラリの実行時ロードを行わない」）。`dlclose` もしないため、解決した関数ポインタは
+//!   プロセスの寿命の間有効。
+//! - 手順は「`kern.osproductversion` の版判定（15 未満は `Unimplemented`）→ 11 個のシンボル解決」の順。1 つでも見つからなければ GIC の
+//!   関数を何も返さない。12 個目の `hv_gic_get_distributor_reg`（macOS 15.0 で導入）だけは任意で、無ければ `GicApi::distributor_reg` が
+//!   `Unimplemented` を返し、観測用の getter（`VmWithGic::spi_routing`・`distributor_ctlr`）が受け取る（読むのは `GICD_CTLR` と `GICD_IROUTER<n>`）。
+//!   結果（エラーを含む）は `OnceLock` にプロセスで 1 回だけ作る。
+//! - 関数ポインタは `GicApi` の private フィールドに閉じ、`sys` の外へ出さない。`hv_gic_*` は `libc` に対応物が無いため機械照合の対象外。
+//!   `hv_gic_config_t` は OS オブジェクトで、`os_release`（libSystem・macOS 10.10 以降なので直接リンクしてよい）で解放する。
+//!   作成順序（VM の後・vCPU の前）は `hvf::gic` が型で強制する。
+//! - 出典: 関数名・シグネチャ・`hv_memory_flags_t` の値は Apple の Hypervisor ドキュメント（各 `hv_gic_*` のページ）で、SDK 27.2 のヘッダと一致した。
+//!   vCPU 側のうち `hv_vcpu_set_reg`・`hv_vcpu_get_sys_reg` / `set_sys_reg` は対の形から推定し、同じヘッダで確かめた。
 
 use crate::error::{MicrovmError, MicrovmErrorCode};
 use crate::hvf_abi::{
@@ -103,7 +94,7 @@ unsafe extern "C" {
 // SAFETY: 宣言は Hypervisor.framework（macOS 11 以降・Apple Silicon）の C ABI に一致させている
 // （`hv_vcpu_t` = u64、`hv_reg_t` = u32、`hv_sys_reg_t` = u16、`hv_interrupt_type_t` = u32、
 // bool = C の `_Bool`、`hv_vcpu_config_t` は不透明ポインタで NULL を渡す）。
-// `hv_vcpu_set_reg`・`hv_vcpu_get_sys_reg` / `set_sys_reg` は対の形から推定し、SDK 27.2 のヘッダで確かめた（#3803）。
+// `hv_vcpu_set_reg`・`hv_vcpu_get_sys_reg` / `set_sys_reg` は対の形から推定し、SDK 27.2 のヘッダで確かめた。
 // 呼び出しはすべて下の安全なラッパー（`HvVcpu`・`VcpuCanceller`）経由で、出力引数はローカル変数だけを渡す。
 unsafe extern "C" {
     fn hv_vcpu_create(
@@ -138,7 +129,7 @@ unsafe extern "C" {
 
 // SAFETY: 宣言は macOS（LP64）の libSystem の C ABI に一致させている（`dlsym` は `<dlfcn.h>`、
 // `sysctlbyname` は `<sys/sysctl.h>`、`os_release` は `<os/object.h>` の宣言。`size_t` = usize）。
-// `dlsym`・`sysctlbyname` は libc に対応物があり `libc_abi` で照合済み（#3664）。`os_release` は libc に無い。
+// `dlsym`・`sysctlbyname` は libc に対応物があり `libc_abi` で照合済み。`os_release` は libc に無い。
 unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn sysctlbyname(
@@ -184,9 +175,9 @@ fn host_page_size() -> Result<usize, MicrovmError> {
 #[derive(Debug)]
 pub struct HvVm {
     _private: (),
-    /// ゲスト RAM の backing の munmap 失敗を数える VM ごとの集約先。`map_with` が対応付けた `HostMapping` へ配る（#4411）。
+    /// ゲスト RAM の backing の munmap 失敗を数える VM ごとの集約先。`map_with` が対応付けた `HostMapping` へ配る。
     unmap_tally: Arc<UnmapTally>,
-    /// `hv_vm_unmap` の失敗を数える VM ごとの集約先（`unmap_tally` とは別インスタンス）。`map_with` が `GuestMapping` へ配る（#4439）。
+    /// `hv_vm_unmap` の失敗を数える VM ごとの集約先（`unmap_tally` とは別インスタンス）。`map_with` が `GuestMapping` へ配る。
     vm_unmap_tally: Arc<UnmapTally>,
 }
 
@@ -216,12 +207,12 @@ impl HvVm {
         })
     }
 
-    /// `hv_vm_unmap` 失敗の集約先（停止・解放の集約行の `vm_unmap_failures=` 用。MVM-5・REPAIR-4・#4439）。
+    /// `hv_vm_unmap` 失敗の集約先（停止・解放の集約行の `vm_unmap_failures=` 用。MVM-5・REPAIR-4）。
     pub(crate) fn vm_unmap_tally(&self) -> Arc<UnmapTally> {
         Arc::clone(&self.vm_unmap_tally)
     }
 
-    /// munmap 失敗の集約先（停止・解放の集約行の `unmap_failures=` 用。MVM-5・REPAIR-4・#4411）。
+    /// munmap 失敗の集約先（停止・解放の集約行の `unmap_failures=` 用。MVM-5・REPAIR-4）。
     pub(crate) fn unmap_tally(&self) -> Arc<UnmapTally> {
         Arc::clone(&self.unmap_tally)
     }
@@ -230,7 +221,7 @@ impl HvVm {
     ///
     /// `hv_vm_map` の前に、範囲（`offset + size <= host.len()`）・ページ境界・桁あふれと、ゲスト範囲
     /// `[ipa, ipa + size)` が既定の IPA 上限（`HVF_DEFAULT_IPA_LIMIT`）の内側であることを検査し、
-    /// 違反は `hv_vm_map` を呼ばずに `InvalidArgument` にする（#3844）。
+    /// 違反は `hv_vm_map` を呼ばずに `InvalidArgument` にする。
     /// `host` は値で受け取り、戻り値の `GuestMapping` が所有する（解除成功まで munmap しない）。
     /// 失敗時は対応付けが作られていないため `host` を drop して安全。
     pub fn map<'a>(
@@ -245,7 +236,7 @@ impl HvVm {
     }
 
     /// [`HvVm::map`] の `Arc` 版。戻り値の対応付けが `Arc<HvVm>` を保持するため `'static` で、`VmWithGic` を `Arc` で
-    /// 共有する構成体（#3797）が自己参照なしにゲスト RAM を持てる。
+    /// 共有する構成体が自己参照なしにゲスト RAM を持てる。
     ///
     /// 対応付けが生きている間は `Arc` の参照が残るので `hv_vm_destroy`（`HvVm::drop`）は必ず `hv_vm_unmap` の後になる
     /// （unmap を VM 破棄の後に回さない。破棄後に作り直した別 VM の IPA を誤って unmap する危険を型で断つ）。
@@ -294,7 +285,7 @@ impl HvVm {
         let rc = unsafe { hv_vm_map(addr as *mut c_void, ipa, size, flags.bits()) };
         classify_hv_return(HvOp::VmMap, rc)?;
         // 対応付けが成功してから VM の集約先を付ける。これ以前（検査・`hv_vm_map` の失敗）で落ちる backing の munmap 失敗は
-        // VM が決まる前のため数えない（固定の 1 行だけで観測。#4411）。
+        // VM が決まる前のため数えない（固定の 1 行だけで観測）。
         host.unmap_tally = Some(Arc::clone(&self.unmap_tally));
         Ok(GuestMapping {
             _vm: keep,
@@ -312,8 +303,8 @@ impl HvVm {
 impl HvVm {
     /// 呼び出しスレッドに束縛された vCPU を作る（config は NULL）。
     ///
-    /// 同じスレッドで 2 個目を作ると実機では `HV_BUSY` で失敗し、`FailedPrecondition` を返す（#3997。製品は vCPU ごとに専用スレッドを持つ）。
-    /// GIC は vCPU より前に作る必要があるため、外部には `crate::hvf::gic::VmWithGic::create_vcpu` だけが公開される（#3792）。
+    /// 同じスレッドで 2 個目を作ると実機では `HV_BUSY` で失敗し、`FailedPrecondition` を返す（製品は vCPU ごとに専用スレッドを持つ）。
+    /// GIC は vCPU より前に作る必要があるため、外部には `crate::hvf::gic::VmWithGic::create_vcpu` だけが公開される。
     pub(crate) fn create_vcpu(&self) -> Result<HvVcpu<'_>, MicrovmError> {
         let mut id: u64 = 0;
         let mut exit: *const HvVcpuExitRaw = ptr::null();
@@ -346,7 +337,7 @@ impl Drop for HvVm {
     fn drop(&mut self) {
         // SAFETY: 引数なし。`GuestMapping` が `&HvVm` を借用するか `Arc<HvVm>` を保持するため、対応付けが残った状態では到達しない。
         let rc = unsafe { hv_vm_destroy() };
-        // 実行したスレッドの結果を記録する。vCPU スレッドでの遅延回収なら `hvf_loop::spawn_loop` が行にする（#4146）。
+        // 実行したスレッドの結果を記録する。vCPU スレッドでの遅延回収なら `hvf_loop::spawn_loop` が行にする。
         let r = classify_hv_return(HvOp::VmDestroy, rc);
         crate::hvf_lifecycle::record_vm_destroy(r.as_ref().map(|_| ()).map_err(|e| e.code()));
         if let Err(e) = &r {
@@ -364,8 +355,8 @@ impl Drop for HvVm {
 
 /// ゲストへ見せるホスト側メモリ（匿名 mmap。drop で munmap）。
 ///
-/// 生ポインタを持つが `Send` にした（所有権の移動だけを許す。#4022 のオーナー判断・#4024。vCPU スレッドへゲスト RAM を
-/// 渡すための前提。#3908）。`Sync` は足さない（`&HostMapping` の複数スレッド共有は型で禁じる。共有は `Arc<Mutex<..>>`）。
+/// 生ポインタを持つが `Send` にした（所有権の移動だけを許す。オーナー判断済み。vCPU スレッドへゲスト RAM を
+/// 渡すための前提）。`Sync` は足さない（`&HostMapping` の複数スレッド共有は型で禁じる。共有は `Arc<Mutex<..>>`）。
 ///
 /// ```no_run
 /// # use fandhe_container_microvm::hvf::HostMapping;
@@ -385,7 +376,7 @@ pub struct HostMapping {
     ptr: *mut c_void,
     len: usize,
     page_size: usize,
-    /// munmap 失敗の加算先。`HvVm::map*` の成功で付く（それ以前は `None`）。#4411
+    /// munmap 失敗の加算先。`HvVm::map*` の成功で付く（それ以前は `None`）。
     unmap_tally: Option<Arc<UnmapTally>>,
 }
 
@@ -484,7 +475,7 @@ impl HostMapping {
         Ok(())
     }
 
-    /// `offset` から `buf.len()` バイトを 1 バイトずつ volatile で読む（TASK-192.4・#3787・MVM-5・MVM-1）。
+    /// `offset` から `buf.len()` バイトを 1 バイトずつ volatile で読む（TASK-192.4・MVM-5・MVM-1）。
     ///
     /// 登録後はゲストが並行して書き換えうるため、参照（`&[u8]`）を作らない。範囲外は `InvalidArgument`。
     pub fn read_into(&self, offset: usize, buf: &mut [u8]) -> Result<(), MicrovmError> {
@@ -497,7 +488,7 @@ impl HostMapping {
         Ok(())
     }
 
-    /// `offset` へ `data` を 1 バイトずつ volatile で書く（TASK-192.4・#3787・MVM-5・MVM-1）。範囲外は `InvalidArgument`。
+    /// `offset` へ `data` を 1 バイトずつ volatile で書く（TASK-192.4・MVM-5・MVM-1）。範囲外は `InvalidArgument`。
     pub fn write_from(&mut self, offset: usize, data: &[u8]) -> Result<(), MicrovmError> {
         self.check_span(offset, data.len())?;
         for (i, b) in data.iter().enumerate() {
@@ -508,7 +499,7 @@ impl HostMapping {
         Ok(())
     }
 
-    /// 範囲と、実際のホストポインタの 2 バイト整列を検査してポインタを返す（整列 u16 アクセスの共通部。#3862）。
+    /// 範囲と、実際のホストポインタの 2 バイト整列を検査してポインタを返す（整列 u16 アクセスの共通部）。
     fn aligned_u16_ptr(&self, offset: usize) -> Result<*mut u16, MicrovmError> {
         self.check_span(offset, 2)?;
         let p = (self.ptr as *mut u8).wrapping_add(offset);
@@ -529,7 +520,7 @@ impl HostMapping {
         Ok(u16::from_le(unsafe { p.read_volatile() }))
     }
 
-    /// `v` を LE で `offset` へ整列した単一の volatile 書きで置く（`used.idx` 用。契約は読みと同じ。#3862）。
+    /// `v` を LE で `offset` へ整列した単一の volatile 書きで置く（`used.idx` 用。契約は読みと同じ）。
     pub fn write_u16_le_aligned(&mut self, offset: usize, v: u16) -> Result<(), MicrovmError> {
         let p = self.aligned_u16_ptr(offset)?;
         // SAFETY: `aligned_u16_ptr` が範囲と整列を検査済み。領域は self の生存中有効で、&mut self により Rust 側の
@@ -547,7 +538,7 @@ impl Drop for HostMapping {
         // それ以外にここへ来るのは対応付けていない backing（`map` の前、または検査か `hv_vm_map` の失敗で
         // 対応付けができなかったとき）だけなので、ゲストから見えている領域は munmap しない。
         // 試験の失敗注入では ptr をページ境界からずらすが、munmap は引数を参照外しせず不正なら EINVAL を返すだけ。
-        // 失敗は固定の 1 行（`op=hvf.host_unmap`。#4292）で観測し、それ以外は何もしない（リークを受け入れる・panic しない）。
+        // 失敗は固定の 1 行（`op=hvf.host_unmap`）で観測し、それ以外は何もしない（リークを受け入れる・panic しない）。
         let rc = unsafe { munmap(self.ptr, self.len) };
         // VM へ対応付けた backing（`unmap_tally` あり）だけ、遅延回収の記録へ結果を載せる（`op=hvf.deferred_reclaim` の `host_ram`。
         // #4440）。対応付け前の backing は回収ではないので載せない。試験専用の明示 `unmap()` の経路では `guest_ram` なしで載る。
@@ -556,7 +547,7 @@ impl Drop for HostMapping {
         }
         if let Some(line) = crate::hvf_abi::host_unmap_failure_line(rc) {
             crate::hvf_loop::log_line(format_args!("{line}"));
-            // 失敗は VM ごとの件数にも数える（停止の報告と集約行へ届く。#4411）。
+            // 失敗は VM ごとの件数にも数える（停止の報告と集約行へ届く）。
             if let Some(t) = &self.unmap_tally {
                 t.record_failure();
             }
@@ -564,7 +555,7 @@ impl Drop for HostMapping {
     }
 }
 
-/// 対応付けが VM を生かしておくための参照。借用（`HvVm::map`）か `Arc`（`HvVm::map_shared`、#3797）。
+/// 対応付けが VM を生かしておくための参照。借用（`HvVm::map`）か `Arc`（`HvVm::map_shared`）。
 /// どちらも対応付けが残る間 `hv_vm_destroy` が走らないことを保証する。
 // 中身は読まない（保持して寿命を延ばすだけ）ため dead_code を許す。
 #[allow(dead_code)]
@@ -589,7 +580,7 @@ pub struct GuestMapping<'a> {
     /// 登録済みの backing。解除成功時のみ drop し、失敗時は `leak_host` でリークする。
     host: Option<HostMapping>,
     /// `hv_vm_unmap` の失敗件数の集約先（VM と共有。drop の失敗だけを数え、明示の `unmap()` の失敗は数えない。
-    /// `op=hvf.vm_unmap` の行数と件数を一致させるため。#4439）。
+    /// `op=hvf.vm_unmap` の行数と件数を一致させるため）。
     vm_unmap_tally: Arc<UnmapTally>,
 }
 
@@ -641,7 +632,7 @@ impl GuestMapping<'_> {
             .ok_or_else(|| invalid_arg("guest memory access out of range"))
     }
 
-    /// 対応付けの先頭から `offset` の位置を `buf.len()` バイト読む（volatile のコピー。TASK-192.4・#3787）。
+    /// 対応付けの先頭から `offset` の位置を `buf.len()` バイト読む（volatile のコピー。TASK-192.4）。
     pub fn read_into(&self, offset: usize, buf: &mut [u8]) -> Result<(), MicrovmError> {
         let pos = self.host_span(offset, buf.len())?;
         self.host
@@ -650,7 +641,7 @@ impl GuestMapping<'_> {
             .read_into(pos, buf)
     }
 
-    /// 対応付けの先頭から `offset` の位置へ `data` を書く（volatile のコピー。TASK-192.4・#3787）。
+    /// 対応付けの先頭から `offset` の位置へ `data` を書く（volatile のコピー。TASK-192.4）。
     pub fn write_from(&mut self, offset: usize, data: &[u8]) -> Result<(), MicrovmError> {
         let pos = self.host_span(offset, data.len())?;
         self.host
@@ -659,7 +650,7 @@ impl GuestMapping<'_> {
             .write_from(pos, data)
     }
 
-    /// 対応付けの先頭から `offset` の位置の整列した u16 を単一命令の volatile で読む（#3862）。
+    /// 対応付けの先頭から `offset` の位置の整列した u16 を単一命令の volatile で読む。
     ///
     /// `host_offset` がページ境界でも、backing 側がホストポインタで整列を再検査する。
     pub fn read_u16_le_aligned(&self, offset: usize) -> Result<u16, MicrovmError> {
@@ -670,7 +661,7 @@ impl GuestMapping<'_> {
             .read_u16_le_aligned(pos)
     }
 
-    /// 対応付けの先頭から `offset` の位置へ整列した u16 を単一命令の volatile で書く（#3862）。
+    /// 対応付けの先頭から `offset` の位置へ整列した u16 を単一命令の volatile で書く。
     pub fn write_u16_le_aligned(&mut self, offset: usize, v: u16) -> Result<(), MicrovmError> {
         let pos = self.host_span(offset, 2)?;
         self.host
@@ -694,17 +685,17 @@ impl GuestMapping<'_> {
 impl Drop for GuestMapping<'_> {
     fn drop(&mut self) {
         // 失敗時は backing をリークし、munmap しない（対応付けが残りうるため）。エラーは呼び出し元へ返せない（期限切れで
-        // 切り離した vCPU スレッドが最後の `Arc` として落とす場合を含む。#4032）ため、リークしたことを 1 行だけ記録する。
+        // 切り離した vCPU スレッドが最後の `Arc` として落とす場合を含む）ため、リークしたことを 1 行だけ記録する。
         let was_active = self.active;
         let r = self.release();
         if was_active {
-            // 明示の `unmap()` の後（active でない）は記録しない。遅延回収の行の材料（#4146）。
+            // 明示の `unmap()` の後（active でない）は記録しない。遅延回収の行の材料。
             crate::hvf_lifecycle::record_guest_ram_unmap(
                 r.as_ref().map(|_| ()).map_err(|e| e.code()),
             );
         }
         if let Err(e) = r {
-            // 固定の 1 行と VM ごとの件数（`vm_unmap_failures=`）を同じ関数で出す（#4439）。
+            // 固定の 1 行と VM ごとの件数（`vm_unmap_failures=`）を同じ関数で出す。
             crate::hvf_lifecycle::report_vm_unmap_failure(e.code(), &self.vm_unmap_tally);
         }
         self.active = false;
@@ -724,7 +715,7 @@ const _: () = {
     assert_send_sync::<VcpuCanceller>();
 };
 
-// `HvVcpu` が `Send` でも `Sync` でもないことをコンパイル時に固定する（#3844）。実装すると 2 つの impl が
+// `HvVcpu` が `Send` でも `Sync` でもないことをコンパイル時に固定する。実装すると 2 つの impl が
 // 両方当てはまって型推論が曖昧になり（E0283）、cross-target-check の `cargo check` で落ちる。
 // 下の doctest は stable の rustdoc がエラー番号を照合しないため、stable の CI ではこちらが担う。
 const _: fn() = || {
@@ -742,7 +733,7 @@ const _: fn() = || {
     let _ = <HvVcpu<'static> as AmbiguousIfSync<_>>::some_item;
 };
 
-// `HostMapping` は `Send`（#4022・#4024）にしたが `Sync` ではないことをコンパイル時に固定する。実装すると 2 つの impl が
+// `HostMapping` は `Send` にしたが `Sync` ではないことをコンパイル時に固定する。実装すると 2 つの impl が
 // 両方当てはまって型推論が曖昧になり（E0283）、cross-target-check の `cargo check` で落ちる。`Send` 側は曖昧にならないので
 // 負のガードは置かず、正の assert で固定する。
 const _: fn() = || {
@@ -760,7 +751,7 @@ const _: fn() = || {
 impl VcpuCanceller {
     /// `hv_vcpus_exit` で実行中の `hv_vcpu_run` を `Canceled` で戻させる。vCPU 破棄後は `FailedPrecondition`。
     ///
-    /// `run` の前に呼ぶと保留され、次の `run` がゲストへ入らず `Canceled` で戻る（#3803）。
+    /// `run` の前に呼ぶと保留され、次の `run` がゲストへ入らず `Canceled` で戻る。
     pub fn cancel(&self) -> Result<(), MicrovmError> {
         let guard = self.id.lock().unwrap_or_else(|e| e.into_inner());
         let Some(id) = *guard else {
@@ -789,7 +780,7 @@ impl VcpuCanceller {
 /// ```
 ///
 /// `Send` でないこと（スレッド間の移動を型で禁じる。エラー番号 E0277 を照合するのは nightly の rustdoc だけで、
-/// stable では上の const の判定が担う。#3844）:
+/// stable では上の const の判定が担う）:
 ///
 /// ```compile_fail,E0277
 /// use fandhe_container_microvm::hvf::HvVcpu;
@@ -846,7 +837,7 @@ impl HvVcpu<'_> {
     ///
     /// 外部の `VcpuCanceller::cancel` による停止は `Ok(Canceled)`。run の間に届いた外部の `cancel` も次の run を
     /// `Ok(Canceled)` で戻すため、呼び出し側は自分の停止条件を確かめる（`hvf_loop` は停止フラグが無ければ続行する）。
-    /// 期限の発火で送った `cancel` は `discard_pending_cancel` で捨て、次の run へ漏らさない（#3845）。
+    /// 期限の発火で送った `cancel` は `discard_pending_cancel` で捨て、次の run へ漏らさない。
     /// 未知の理由は `Unknown` で、呼び出し側は VM を止める（fail-closed）。結果と所要時間は `stats` と観測器
     /// （`set_observer`）へ、エラー経路も含めて残す（REPAIR-4）。期限の入力検査の失敗は発行前のため記録しない。
     pub fn run_once(&mut self, timeout: Duration) -> Result<HvVcpuExit, MicrovmError> {
@@ -866,10 +857,10 @@ impl HvVcpu<'_> {
         result
     }
 
-    /// 期限の発火で残りうる保留の `cancel` を捨てる（#3845）。
+    /// 期限の発火で残りうる保留の `cancel` を捨てる。
     ///
     /// 保留の有無は照会できない。そこで `cancel` を足して保留を確定させ、ゲストへ入らず `Canceled` で戻る run で消費する。
-    /// 同じ理由の `hv_vcpu_run` は PC を動かさない（#3803）。`Canceled` 以外はゲストが走って exit を失ったことになるため
+    /// 同じ理由の `hv_vcpu_run` は PC を動かさない。`Canceled` 以外はゲストが走って exit を失ったことになるため
     /// `Internal` で失敗にする（fail-closed）。呼び出しの前に監視スレッドは止まっており、後から `cancel` は届かない。
     /// ここで外部の `cancel` を消費しても、`hvf_loop` は期限切れの後に停止フラグを見直し、stop は kick を再送するので、
     /// 停止は失われない。
@@ -977,7 +968,7 @@ impl HvVcpu<'_> {
         classify_hv_return(HvOp::VcpuSetSysReg, rc)
     }
 
-    /// 保留中の割り込みを設定する。GIC（#3789）を使う既定経路では使わない（GIC 無しとの比較用）。
+    /// 保留中の割り込みを設定する。GIC を使う既定経路では使わない（GIC 無しとの比較用）。
     pub fn set_pending_interrupt(
         &mut self,
         kind: HvInterruptType,
@@ -999,7 +990,7 @@ impl Drop for HvVcpu<'_> {
         }
     }
 }
-// ---- GICv3（TASK-192.3・#3789）。`hv_gic_*` は直接リンクせず `dlsym` で解決する（モジュール doc） ----
+// ---- GICv3（TASK-192.3）。`hv_gic_*` は直接リンクせず `dlsym` で解決する（モジュール doc） ----
 
 // `hv_gic_*` の関数ポインタ型。`hv_gic_config_t` は OS オブジェクト（不透明ポインタ）、`hv_gic_intid_t` は
 // `uint16_t`、`bool` は C の `_Bool`、`size_t` = usize。
@@ -1010,7 +1001,7 @@ type GicSetSpiFn = unsafe extern "C" fn(u32, bool) -> c_int;
 type GicGetSizeFn = unsafe extern "C" fn(*mut usize) -> c_int;
 type GicGetRangeFn = unsafe extern "C" fn(*mut u32, *mut u32) -> c_int;
 type GicGetIntidFn = unsafe extern "C" fn(u16, *mut u32) -> c_int;
-// `hv_gic_get_distributor_reg(hv_gic_distributor_reg_t reg, uint64_t *value)`。`hv_gic_distributor_reg_t` は `uint16_t`（#3960）。
+// `hv_gic_get_distributor_reg(hv_gic_distributor_reg_t reg, uint64_t *value)`。`hv_gic_distributor_reg_t` は `uint16_t`。
 type GicGetDistributorRegFn = unsafe extern "C" fn(u16, *mut u64) -> c_int;
 
 /// シンボル解決の失敗の固定文（シンボル名は載せない。ERR-1）。
@@ -1021,7 +1012,7 @@ fn gic_symbol_missing() -> MicrovmError {
     )
 }
 
-// ---- 既定の IPA 幅（#4227・MVM-1・MVM-5）。`hv_vm_config_get_default_ipa_size` は macOS 13.0 で入った ----
+// ---- 既定の IPA 幅（MVM-1・MVM-5）。`hv_vm_config_get_default_ipa_size` は macOS 13.0 で入った ----
 
 type VmConfigGetDefaultIpaSizeFn = unsafe extern "C" fn(*mut u32) -> c_int;
 
@@ -1107,7 +1098,7 @@ macro_rules! resolve {
 /// 実行時に解決した `hv_gic_*` の関数表（macOS 15 以降）。関数ポインタは private で `sys` の外へ出さない。
 /// `Copy` な関数ポインタだけを持つので `Send + Sync`。取得は [`GicApi::get`]。
 ///
-/// 公開範囲（#3867・MVM-5・MVM-4）: 構造体・`get`・照会 6 種（`distributor_size`・`distributor_base_alignment`・
+/// 公開範囲（MVM-5・MVM-4）: 構造体・`get`・照会 6 種（`distributor_size`・`distributor_base_alignment`・
 /// `redistributor_size`・`redistributor_base_alignment`・`spi_interrupt_range`・`intid`）は `pub` のまま残す。
 /// 照会は VM・GIC の作成前に呼ぶ前提（`HvfGic::probe` が VM 作成前に呼ぶ）で、副作用が無く失敗は戻り値で返る。
 /// 外部の実機前提試験 `hvf_device_gic_symbols_resolve` が配置検証と切り離してシンボル解決と生の値を観測するのにも使う。
@@ -1125,7 +1116,7 @@ pub struct GicApi {
     get_redistributor_base_alignment: GicGetSizeFn,
     get_spi_interrupt_range: GicGetRangeFn,
     get_intid: GicGetIntidFn,
-    /// 任意のシンボル（#3960）。見つからなければ `None` で、GIC 自体は使える（11 個の必須の規則には含めない）。
+    /// 任意のシンボル。見つからなければ `None` で、GIC 自体は使える（11 個の必須の規則には含めない）。
     get_distributor_reg: Option<GicGetDistributorRegFn>,
 }
 
@@ -1241,7 +1232,7 @@ impl GicApi {
     /// シンボルが無ければ `Unimplemented`。戻りは [`classify_hv_return`] で写す。`reg` は検証済みの newtype からしか作れない。
     /// 呼び出し元（`hvf::gic` の SPI sink）は縮退先（学習したヒント）を持つので、失敗は無視してよい。
     /// 出典: <https://developer.apple.com/documentation/hypervisor/hv_gic_get_distributor_reg(_:_:)>（distributor 版には
-    /// redistributor 版にある「owning thread で呼ぶ」注記が無い。実機のプローブでは非 vCPU スレッドから呼べた。#3803）。
+    /// redistributor 版にある「owning thread で呼ぶ」注記が無い。実機のプローブでは非 vCPU スレッドから呼べた）。
     pub(crate) fn distributor_reg(&self, reg: GicDistributorReg) -> Result<u64, MicrovmError> {
         let f = self.get_distributor_reg.ok_or_else(|| {
             MicrovmError::new(
@@ -1251,7 +1242,7 @@ impl GicApi {
         })?;
         let mut out = 0u64;
         // SAFETY: 解決元の Hypervisor.framework は読み込み済みで unload されない（`lookup` の SAFETY）。出力先はローカル変数
-        // `out` だけで呼び出しの間生きている。`reg.bits()` は検証済みの distributor のレジスタオフセット（`GICD_CTLR` か `GICD_IROUTER<n>`。観測用の getter から。#3974・#4041）（`uint16_t`）。
+        // `out` だけで呼び出しの間生きている。`reg.bits()` は検証済みの distributor のレジスタオフセット（`GICD_CTLR` か `GICD_IROUTER<n>`。観測用の getter から）（`uint16_t`）。
         let rc = unsafe { f(reg.bits(), &mut out) };
         classify_hv_return(HvOp::GicGetDistributorReg, rc)?;
         Ok(out)
@@ -1278,7 +1269,7 @@ impl GicApi {
     }
 
     /// VM に GIC を作る。VM が存在する間（`&HvVm`）だけ呼べ、`config` は消費する。
-    /// 作成順序（vCPU より前・VM につき 1 回）は `crate::hvf::gic::HvfGic::create` が型で強制する（#3792）ため、
+    /// 作成順序（vCPU より前・VM につき 1 回）は `crate::hvf::gic::HvfGic::create` が型で強制するため、
     /// crate の外へは公開しない。
     pub(crate) fn create(&self, _vm: &HvVm, config: GicConfig) -> Result<(), MicrovmError> {
         // SAFETY: 解決元の Hypervisor.framework は読み込み済みで unload されない（`lookup` の SAFETY）。`config.raw` は `GicConfig` が所有する有効な OS オブジェクトで、呼び出しの間生きている
@@ -1315,13 +1306,13 @@ impl Drop for GicConfig {
     fn drop(&mut self) {
         // SAFETY: `raw` は `config_create` が返した NULL でない OS オブジェクトで、ここ以外で解放されない
         // （`create` は config を消費するが解放しない）。`hv_gic_create` は retain しないが、`create` の後に解放しても
-        // 以後の `hv_gic_*`・`hv_vcpu_create`・`hv_vm_destroy` は成功した（実機のプローブ。#3803）。
+        // 以後の `hv_gic_*`・`hv_vcpu_create`・`hv_vm_destroy` は成功した（実機のプローブ）。
         unsafe { os_release(self.raw) };
     }
 }
 
 /// 自前の FFI 宣言と `libc` の機械照合（`const` 評価のみ。関数は呼ばず、新しい `unsafe` も足さない。
-/// MVM-4・REPAIR-12・#3664。方式は `docs/design/ffi-libc-check.md`）。
+/// MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 ///
 /// 対象外: `hv_*`（Hypervisor.framework。`libc` に無く、出典は Apple の文書と SDK 27.2 のヘッダ。#3803）、
 /// `os_release`（`<os/object.h>`）、`dlsym` で解決する `hv_gic_*` ほかの関数ポインタ型。
@@ -1381,7 +1372,7 @@ mod libc_abi {
         libc::size_t,
     ) -> c_int = libc::sysctlbyname;
 
-    /// `RTLD_DEFAULT`（`(void *)-2`）が `libc` と一致する（MVM-4・#3664）。
+    /// `RTLD_DEFAULT`（`(void *)-2`）が `libc` と一致する（MVM-4）。
     #[test]
     fn mvm4_hvf_rtld_default_matches_libc() {
         assert_eq!(RTLD_DEFAULT, libc::RTLD_DEFAULT);
@@ -1393,7 +1384,7 @@ mod tests {
     use super::*;
 
     /// munmap の失敗（ページ境界でない ptr は EINVAL）を注入し、固定の 1 行がちょうど 1 回出ることを照合する
-    /// （MVM-5・REPAIR-4・#4292）。mmap だけで entitlement は不要。
+    /// （MVM-5・REPAIR-4）。mmap だけで entitlement は不要。
     #[test]
     fn mvm5_4292_host_unmap_failure_emits_one_line() {
         let page = HostMapping::page_size().expect("page size");
@@ -1412,7 +1403,7 @@ mod tests {
         drop(m);
     }
 
-    /// munmap の失敗が VM ごとの件数に数えられる。成功の対照は 0（MVM-5・REPAIR-4・#4411）。
+    /// munmap の失敗が VM ごとの件数に数えられる。成功の対照は 0（MVM-5・REPAIR-4）。
     #[test]
     fn mvm5_4411_host_unmap_failure_records_tally() {
         let page = HostMapping::page_size().expect("page size");
@@ -1437,7 +1428,7 @@ mod tests {
     }
 
     /// munmap の結果が、対応付けた backing（`unmap_tally` あり）の drop でだけスレッドの回収記録の `host_ram` に載る
-    /// （MVM-5・REPAIR-4・#4440）。対応付け前（`None`）は載らない。
+    /// （MVM-5・REPAIR-4）。対応付け前（`None`）は載らない。
     #[test]
     fn mvm5_4440_host_unmap_records_thread_reclaim() {
         use crate::hvf_lifecycle::{ThreadReclaim, take_thread_reclaim};
@@ -1476,7 +1467,7 @@ mod tests {
         assert_eq!(take_thread_reclaim(), ThreadReclaim::default());
     }
 
-    /// 成功した munmap は行を出さない（#4292）。
+    /// 成功した munmap は行を出さない。
     #[test]
     fn mvm5_4292_host_unmap_success_emits_no_line() {
         let page = HostMapping::page_size().expect("page size");
@@ -1485,7 +1476,7 @@ mod tests {
         assert_eq!(lines, Vec::<String>::new());
     }
 
-    /// `HostMapping` を別スレッドへ move して読み書きと drop ができる（`Send` の実行時確認。MVM-5・MVM-1・SEC-1・#4024）。
+    /// `HostMapping` を別スレッドへ move して読み書きと drop ができる（`Send` の実行時確認。MVM-5・MVM-1・SEC-1）。
     /// mmap だけで entitlement は不要。
     #[test]
     fn mvm5_4024_host_mapping_moves_across_threads() {

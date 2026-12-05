@@ -1,6 +1,6 @@
-//! HVF の AP（vCPU 1..N）を PSCI CPU_ON で起動し、CPU_OFF で parked へ戻す OS 非依存コア（#3891・MVM-5・MVM-1・REPAIR-3・REPAIR-5）。`unsafe` なし。
+//! HVF の AP（vCPU 1..N）を PSCI CPU_ON で起動し、CPU_OFF で parked へ戻す OS 非依存コア（MVM-5・MVM-1・REPAIR-3・REPAIR-5）。`unsafe` なし。
 //!
-//! 役割: `crate::psci` の電源状態機械（#3883）と、`hvf::vcpu` の parked の AP スレッド（#3884）を結ぶ。`hv_*` を呼ばないため、
+//! 役割: `crate::psci` の電源状態機械と、`hvf::vcpu` の parked の AP スレッドを結ぶ。`hv_*` を呼ばないため、
 //! 偽の実行体（[`VcpuExec`]）で Linux の PR CI でも単体試験が走る（macOS の PR CI は型検査のみ）。
 //!
 //! # 構成
@@ -24,7 +24,7 @@
 //! - ビッグエンディアンのゲストは対象外（`SCTLR_EL1.EE` を 0 にして起動する。`boot_arm64::sctlr_for_cpu_on`）。
 //! - VM の終了（SYSTEM_OFF・SYSTEM_RESET・fail-closed の停止・異常終了。CPU_OFF の Park とは別）は、終わった vCPU のスレッドが
 //!   [`VmShutdown::trigger`] を呼び、全 vCPU の停止フラグを立てて kick する（BSP の実行・AP の parked 待ちを即解除）。
-//!   呼び出し側の `stop` を待たずに他の vCPU が止まる。`VcpuSet::is_finished` は従来どおり状態を調べるだけ。
+//!   呼び出し側の `stop` を待たずに他の vCPU が止まる。`VcpuSet::is_finished` は状態を調べるだけ。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};

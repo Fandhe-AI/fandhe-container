@@ -1,19 +1,15 @@
-//! macOS（HVF）microvm のデバイスバスの OS 非依存コア（MVM-5・MVM-1・REPAIR-1・#4293）。
+//! macOS（HVF）microvm のデバイスバスの OS 非依存コア（MVM-5・MVM-1・REPAIR-1）。
 //!
-//! virtio-mmio のデバイス群とシリアル、それを引く `ExitDispatcher` を束ねる。割り込み線は
-//! HVF の GIC から直接作らず、呼び出し側が渡す生成関数で作る。本番（`hvf::microvm` の
-//! `HvfMicroVm::assemble`）は `VmWithGic::spi_line` / `serial_line` を渡し、試験は偽の GIC
-//! （`spi::tests::RecordingGic`）の線を渡す。これで HVF なしでも（Linux の既定のテスト集合でも）
-//! 本番と同じ登録順・注入方式の照合・route の組み立てを通せる。
+//! virtio-mmio のデバイス群とシリアル、それを引く `ExitDispatcher` を束ねる。割り込み線は HVF の GIC から直接作らず、呼び出し側が渡す生成関数で作る。
+//! 本番（`hvf::microvm` の `HvfMicroVm::assemble`）は `VmWithGic::spi_line` / `serial_line` を渡し、試験は偽の GIC（`spi::tests::RecordingGic`）の線を渡す。
+//! これで HVF なしでも（Linux の既定のテスト集合でも）本番と同じ登録順・注入方式の照合・route の組み立てを通せる。
 //!
 //! 線の生成関数の契約:
 //!
-//! - virtio の生成関数の引数 `index` は virtio の通し番号（block → net の順に 0 から）。
-//!   窓（`layout.virtio_mmio_window(index)`）と同じ番号である。
+//! - virtio の生成関数の引数 `index` は virtio の通し番号（block → net の順に 0 から）。窓（`layout.virtio_mmio_window(index)`）と同じ番号である。
 //! - シリアルの生成関数は `layout.serial` が `Some` のときだけ、virtio の登録の後に 1 回呼ばれる。
 //!
-//! Linux では本番がこのバスを使わず、使うのは試験だけである（macOS aarch64 では本番と試験が使う）。
-//! 公開 API は増やさない（`pub(crate)`）。`unsafe` は持たない。
+//! Linux では本番がこのバスを使わず、使うのは試験だけである（macOS aarch64 では本番と試験が使う）。公開 API は増やさない（`pub(crate)`）。`unsafe` は持たない。
 
 use std::sync::{Arc, Mutex};
 
@@ -38,14 +34,14 @@ fn internal(m: &'static str) -> MicrovmError {
 
 /// 登録済みのデバイス 1 台（トランスポート・識別子・窓・割り込み線）。
 pub(crate) struct HvfBoundDevice<D: VirtioDevice, L> {
-    /// QueueNotify の route（#4028）と ACK の route（#3863）が型つきで触る。dispatcher と共有する。
+    /// QueueNotify の route と ACK の route が型つきで触る。dispatcher と共有する。
     transport: Arc<Mutex<VirtioMmioTransport<D>>>,
     id: DeviceId,
     window: MmioRegion,
     line: L,
     /// 注入する SPI の INTID（`layout.virtio_spi(index)` の値。診断用）。
     spi_intid: u32,
-    /// ACK の後処理の結果の累計（観測専用。全 vCPU のハンドラと共有する。#4014）。
+    /// ACK の後処理の結果の累計（観測専用。全 vCPU のハンドラと共有する）。
     ack_tally: Arc<InterruptAckTally>,
 }
 
@@ -68,7 +64,7 @@ pub(crate) struct HvfSerial {
     id: DeviceId,
     #[allow(dead_code)]
     window: MmioRegion,
-    /// THRE 割り込みの INTID（level の SPI。#3892）。診断用に保持する。
+    /// THRE 割り込みの INTID（level の SPI）。診断用に保持する。
     #[allow(dead_code)]
     spi_intid: u32,
 }
@@ -79,7 +75,7 @@ pub(crate) struct HvfDeviceBus<B: BlockBackend, N: NetBackend, L> {
     serial: Option<HvfSerial>,
     block: Vec<HvfBoundDevice<VirtioBlock<B>, L>>,
     net: Vec<HvfBoundDevice<VirtioNet<N>, L>>,
-    /// 全 virtio デバイスのトランスポートが共有する、MMIO exit 経路で捨てた QUEUE_NOTIFY の件数（VM ごと。HVF は常にこの経路。#4459）。
+    /// 全 virtio デバイスのトランスポートが共有する、MMIO exit 経路で捨てた QUEUE_NOTIFY の件数（VM ごと。HVF は常にこの経路）。
     queue_notify: Arc<QueueNotifyTally>,
 }
 
@@ -172,7 +168,7 @@ where
             bus.net.push(dev);
             index += 1;
         }
-        // シリアルは virtio の後に登録する（virtio の DeviceId を変えない）。THRE 割り込みは level の SPI で結ぶ（#3892）。
+        // シリアルは virtio の後に登録する（virtio の DeviceId を変えない）。THRE 割り込みは level の SPI で結ぶ。
         if let Some(window) = layout.serial {
             let console = SerialConsole::new();
             let (line, spi_intid) = serial_line()?;
@@ -229,7 +225,7 @@ where
         })
     }
 
-    /// MMIO exit 経路で捨てた QUEUE_NOTIFY の共有の計数（`HvfVmParts` が停止の報告の集約先として持つ。#4459）。
+    /// MMIO exit 経路で捨てた QUEUE_NOTIFY の共有の計数（`HvfVmParts` が停止の報告の集約先として持つ）。
     pub(crate) fn queue_notify_tally(&self) -> Arc<QueueNotifyTally> {
         Arc::clone(&self.queue_notify)
     }
@@ -261,7 +257,7 @@ where
             .collect()
     }
 
-    /// 全デバイスの `InterruptACK` の後処理（#3863）。
+    /// 全デバイスの `InterruptACK` の後処理。
     pub(crate) fn ack_routes(&self) -> Vec<(DeviceId, Arc<dyn InterruptAckRoute>)> {
         fn route<
             D: VirtioDevice + Send + 'static,
@@ -282,7 +278,7 @@ where
         b.chain(n).collect()
     }
 
-    /// 全デバイスの `InterruptACK` の後処理の結果の計数（観測専用。#4014）。`Arc` の clone を全 vCPU が共有する。
+    /// 全デバイスの `InterruptACK` の後処理の結果の計数（観測専用）。`Arc` の clone を全 vCPU が共有する。
     pub(crate) fn ack_tallies(&self) -> Vec<(DeviceId, Arc<InterruptAckTally>)> {
         let b = self.block.iter().map(|d| (d.id, Arc::clone(&d.ack_tally)));
         let n = self.net.iter().map(|d| (d.id, Arc::clone(&d.ack_tally)));
@@ -292,7 +288,7 @@ where
     /// virtio-block の `QueueNotify` の処理（virtqueue の処理と完了の割り込み。#4028・MVM-5・MVM-1）。
     ///
     /// 台ごとに 1 回だけ作り、全 vCPU の `MmioHandler` が同じ実体（`Arc`）を共有する。ゲスト RAM は `memory` スロットの
-    /// clone で受け渡す（解放後の通知は `Internal` で fail-closed）。virtio-net の台にも同じ形で route を作る（#4029）。
+    /// clone で受け渡す（解放後の通知は `Internal` で fail-closed）。virtio-net の台にも同じ形で route を作る。
     pub(crate) fn queue_notify_routes<M: GuestMemoryBacking + Send + 'static>(
         &self,
         memory: &GuestMemorySlot<M>,

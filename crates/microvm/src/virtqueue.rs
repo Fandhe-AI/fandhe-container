@@ -11,11 +11,11 @@
 //! packed は広告しないので扱わない（REPAIR-3）。順序（avail.idx を読んでから ring を読む・used 要素を書いてから
 //! used.idx を書く）は fence で表す。コピー API は非アトミックなので、実機のバリアになることに依存する。
 //!
-//! # 共有 index の単一命令アクセス（#3862・MVM-1・MVM-5・REPAIR-3）
+//! # 共有 index の単一命令アクセス（MVM-1・MVM-5・REPAIR-3）
 //! `avail.idx`（ゲストが書く）の読みと `used.idx`（デバイスが書く）の書きだけは、2 バイト整列した単一の
 //! volatile アクセス（`GuestMemory::read_u16_le_aligned` / `write_u16_le_aligned`）で行い、相手が書く途中の値
 //! （tear）を見せない・見ない。「単一命令」は Rust の言語仕様の保証ではなく、x86_64・aarch64 で自然整列した
-//! 2 バイトの volatile が 1 命令に下りる前提（Linux の `READ_ONCE` / `WRITE_ONCE` と同じ）。順序は従来どおり
+//! 2 バイトの volatile が 1 命令に下りる前提（Linux の `READ_ONCE` / `WRITE_ONCE` と同じ）。順序は
 //! fence と実機のバリア命令に頼り、Rust のメモリモデル上の正式な同期ではない。
 //!
 //! index 以外には適用しない（使われない unsafe を増やさないため）。

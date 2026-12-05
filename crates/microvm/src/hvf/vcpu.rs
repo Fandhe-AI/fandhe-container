@@ -1,39 +1,40 @@
-//! macOS の vCPU 専用スレッドと実行ループの外殻（TASK-192.9・#3791・MVM-5・MVM-1・REPAIR-5）。`unsafe` なし。
+//! macOS の vCPU 専用スレッドと実行ループの外殻（TASK-192.9・MVM-5・MVM-1・REPAIR-5）。`unsafe` なし。
 //!
-//! 役割: Hypervisor.framework の vCPU は作ったスレッドに束縛される（`hv_vcpu_run`・レジスタ操作・destroy は作成スレッドから
-//! 呼ぶ）。専用スレッドで `HvVcpu` を作って所有し、レジスタ初期化（`setup`）の後に実行ループを回す。ループ・停止・期限・観測の
-//! 論理は OS 非依存の `crate::hvf_loop` にあり（`hv_*` を呼ばない偽の実行体で単体試験できる）、本ファイルは次だけを持つ。
-//! - `HvVcpu` への [`VcpuExec`]（`pc` は未対応 exit の診断ログ用に `HvReg::PC` を読む。#4035・REPAIR-4。`advance_pc` は WFE 系の続行用。#4039）と `VcpuCanceller` への [`VcpuKick`] の実装（kick は `HvfKick`〔`hv_vcpus_exit` と AP のメールボックスの通知〕をそのまま渡す。#4040）
+//! 役割: Hypervisor.framework の vCPU は作ったスレッドに束縛される（`hv_vcpu_run`・レジスタ操作・destroy は作成スレッドから呼ぶ）。
+//! 専用スレッドで `HvVcpu` を作って所有し、レジスタ初期化（`setup`）の後に実行ループを回す。ループ・停止・期限・観測の論理は
+//! OS 非依存の `crate::hvf_loop` にあり（`hv_*` を呼ばない偽の実行体で単体試験できる）、本ファイルは次だけを持つ。
+//! - `HvVcpu` への [`VcpuExec`]（`pc` は未対応 exit の診断ログ用に `HvReg::PC` を読む。`advance_pc` は WFE 系の続行用）と `VcpuCanceller` への
+//!   [`VcpuKick`] の実装（kick は `HvfKick`〔`hv_vcpus_exit` と AP のメールボックスの通知〕をそのまま渡す）
 //! - [`VcpuThread::spawn`] と、分類した exit を `hvf::{mmio, hvc, sysreg}` のハンドラへ振り分ける関数
 //!
-//! 呼び出し元は #3797（構成体の組み立て。`setup` に PC・CPSR・X0（FDT のアドレス）等の初期化を渡し、ハンドラ状態を持たせる）。
-//! `mmio`・`hvc` の関数シグネチャは担当 issue（#3793・#3794。いずれも実装済み）との契約で、変えるときは振り分ける関数と揃える。
+//! 呼び出し元は構成体の組み立て（`hvf::microvm`。`setup` に PC・CPSR・X0（FDT のアドレス）等の初期化を渡し、ハンドラ状態を持たせる）。
+//! `mmio`・`hvc` の関数シグネチャとの契約は、変えるときは振り分ける関数と揃える。
 //!
 //! # 寿命の契約
 //! スレッドは `Arc<VmWithGic>` の複製を持ち、vCPU が生きている間は VM が破棄されない。呼び出し元は自分の `Arc` とゲスト RAM
-//! （`GuestMapping` は `&HvVm` を借用する）を、[`VcpuHandle::stop`] が戻るまで保つこと。`stop` が期限切れになったら、
-//! スレッドが自力で終わるまで VM とゲスト RAM は残る（無期限の `join` はしない）。終わった時点で、スレッドが vCPU の破棄 →
-//! デバイスの参照 → RAM のスロットの clone（[`ExitHandlers::guest_memory`]）→ VM の順に落とし、最後の `Arc` として unmap・munmap・
-//! `hv_vm_destroy` を行う（#4032。回収の成功は `hvf_loop::spawn_loop` が `op=hvf.deferred_reclaim` の行で出す・#4146。#4034 の実機確認は間接の根拠のみ）。
+//! （`GuestMapping` は `&HvVm` を借用する）を、[`VcpuHandle::stop`] が戻るまで保つこと。`stop` が期限切れになったら、スレッドが自力で
+//! 終わるまで VM とゲスト RAM は残る（無期限の `join` はしない）。終わった時点で、スレッドが vCPU の破棄 → デバイスの参照 →
+//! RAM のスロットの clone（[`ExitHandlers::guest_memory`]）→ VM の順に落とし、最後の `Arc` として unmap・munmap・`hv_vm_destroy` を
+//! 行う（回収の成功は `hvf_loop::spawn_loop` が `op=hvf.deferred_reclaim` の行で出す）。
 //!
-//! # 開始の制御と破棄の順序（TASK-192.16・#3798）
+//! # 開始の制御と破棄の順序（TASK-192.16）
 //! [`VcpuThread::spawn_gated`] は vCPU を作って `setup` を済ませた後、[`VcpuHandle::open_start`] が呼ばれるまでゲストを走らせない
-//! （microVM の組み立てと `start` を分ける。[`VcpuThread::spawn`] は直後に開く従来の形）。ゲートの待ちは上限つきで、開く前の
-//! stop / drop は走らせずに終わる。`spawn_gated` のスレッドは終了時、`VmWithGic::mark_teardown`（以後の vCPU 作成を拒否）→
-//! owning thread での vCPU の破棄 → `Arc<VmWithGic>` の解放、の順で戻る（`hvf::microvm` の解放順序）。`spawn`（従来の形）は
-//! 印を立てない（同じ VM に vCPU を作り直す既存の結合試験があるため）。
+//! （[`VcpuThread::spawn`] は直後に開く形）。ゲートの待ちは上限つきで、開く前の stop / drop は走らせずに終わる。`spawn_gated` のスレッドは
+//! 終了時、`VmWithGic::mark_teardown`（以後の vCPU 作成を拒否）→ owning thread での vCPU の破棄 → `Arc<VmWithGic>` の解放、の順で戻る
+//! （`hvf::microvm` の解放順序）。`spawn` は印を立てない（同じ VM に vCPU を作り直す結合試験があるため）。
 //!
-//! # AP（vCPU 1..N）の parked スレッド（#3884・MVM-5・MVM-1・REPAIR-5）
+//! # AP（vCPU 1..N）の parked スレッド（MVM-5・MVM-1・REPAIR-5）
 //! [`VcpuThread::spawn_parked_ap`] は index 1 以上の vCPU を専用スレッド `hvf-vcpu-{index}` で作り、`MPIDR_EL1` に
 //! `arm64_vcpu_mpidr_affinity(index)`（FDT の `cpu@index` の `reg`）を書いて読み戻し、起動要求（PSCI CPU_ON）まで止めておく。
-//! parked の間は `hv_vcpu_run` を呼ばず、待ちに壁時計の上限は持たない（`hvf_smp::ApMailbox::wait`）。CPU_ON は
-//! `hvf_smp::HvfPowerControl` がメールボックスへ積み、owning thread がレジスタ（X0〜X3・PC・CPSR・SCTLR_EL1）を書いて ON を確定し
-//! （`PsciCpus::confirm_on`）実行ループに入る。CPU_OFF は `ExitAction::Park` で実行ループを抜けて park に戻る（#3891）。vCPU の破棄は
-//! 停止要求（kick がメールボックスも起こす）で待ちが解けたときだけ、owning thread が `mark_teardown` の後に行う。
-//! N 台の停止は [`VcpuSet`] が `hvf_loop::stop_all` で集約し、どれか 1 台が終われば [`VcpuSet::is_finished`] が真になる。
+//! parked の間は `hv_vcpu_run` を呼ばず、待ちに壁時計の上限は持たない（`hvf_smp::ApMailbox::wait`）。CPU_ON は `hvf_smp::HvfPowerControl` が
+//! メールボックスへ積み、owning thread がレジスタ（X0〜X3・PC・CPSR・SCTLR_EL1）を書いて ON を確定し（`PsciCpus::confirm_on`）実行ループに入る。
+//! CPU_OFF は `ExitAction::Park` で park に戻る。vCPU の破棄は停止要求（kick がメールボックスも起こす）で待ちが解けたときだけ、owning thread が
+//! `mark_teardown` の後に行う。N 台の停止は [`VcpuSet`] が `hvf_loop::stop_all` で集約し、どれか 1 台が終われば [`VcpuSet::is_finished`] が真になる。
 //!
 //! # 未実装（REPAIR-3）
-//! exit ごとの処理は mmio・hvc・sysreg（OS Lock の write のみ。#4037）が実装済み。WFI の exit・`VTIMER_ACTIVATED`（GIC つきでは来ない。#3803・#3988・#3995）・それ以外の SysReg trap・ISV=0 の data abort・未知の EC は `hvf_loop::run_loop` が `Failed(Unimplemented)` で VM を止める（fail-closed。#4039）。WFE / WFIT / WFET は `hvf_loop` が PC を進めて続行する。各ハンドラに残る制限は `hvf::{mmio, hvc}` の「未実装」節を参照。
+//! exit ごとの処理は mmio・hvc・sysreg（OS Lock の write のみ）が実装済み。WFI の exit・`VTIMER_ACTIVATED`（GIC つきでは来ない）・それ以外の
+//! SysReg trap・ISV=0 の data abort・未知の EC は `hvf_loop::run_loop` が `Failed(Unimplemented)` で VM を止める（fail-closed）。
+//! WFE / WFIT / WFET は `hvf_loop` が PC を進めて続行する。各ハンドラに残る制限は `hvf::{mmio, hvc}` の「未実装」節を参照。
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -131,8 +132,8 @@ impl VcpuExec for HvfExec<'_> {
     }
 }
 
-/// vCPU スレッドの kick。`hv_vcpus_exit` に加え、AP ではメールボックスの待ちも起こす（parked の AP が停止要求に即応する。#3891）。
-/// BSP は `mailbox = None`。`LoopHandle` の kick と `VmShutdown` の peer の閉包は同じ 2 つの手段（cancel → メールボックスの notify）だけを使う（#4040）。
+/// vCPU スレッドの kick。`hv_vcpus_exit` に加え、AP ではメールボックスの待ちも起こす（parked の AP が停止要求に即応する）。
+/// BSP は `mailbox = None`。`LoopHandle` の kick と `VmShutdown` の peer の閉包は同じ 2 つの手段（cancel → メールボックスの notify）だけを使う。
 #[derive(Debug)]
 pub struct HvfKick {
     canceller: VcpuCanceller,
@@ -288,8 +289,8 @@ impl VcpuThread {
     /// vCPU は `VmWithGic::create_vcpu` で作る（GIC を vCPU より先に作る契約を迂回しない。MVM-5・TASK-192.12）。
     ///
     /// 作成と `setup` の成否は `config.create_deadline` まで待って返す（失敗は `setup` のエラーのまま）。`setup` は PC・CPSR・
-    /// 引数レジスタ等の初期化で、#3797 が渡す。ゲストが未対応の exit（OS Lock の write 以外の SysReg trap・ISV=0 の data abort・未知の EC。`hvf_loop::run_loop` の表）に達するとループは `Failed(Unimplemented)` で
-    /// 終わり、[`VcpuHandle::is_finished`] で観測できる。寿命の契約はモジュールの doc を参照。
+    /// 引数レジスタ等の初期化。ゲストが未対応の exit（OS Lock の write 以外の SysReg trap・ISV=0 の data abort・未知の EC。`hvf_loop::run_loop` の表）に
+    /// 達するとループは `Failed(Unimplemented)` で終わり、[`VcpuHandle::is_finished`] で観測できる。寿命の契約はモジュールの doc を参照。
     pub fn spawn<S>(
         vm: Arc<VmWithGic>,
         setup: S,
@@ -320,7 +321,7 @@ impl VcpuThread {
     }
 
     /// AP（vCPU `index`。1 以上 [`HVF_MAX_VCPUS`] 未満）の専用スレッド `hvf-vcpu-{index}` を作り、CPU_ON まで parked で待たせる
-    /// （#3884・#3891・MVM-5・MVM-1・REPAIR-5）。戻り値の `u64` は読み戻した `MPIDR_EL1` の生の値（観測用。記録は #3803）。
+    /// （MVM-5・MVM-1・REPAIR-5）。戻り値の `u64` は読み戻した `MPIDR_EL1` の生の値（観測用）。
     ///
     /// スレッド内で `VmWithGic::create_vcpu` → `MPIDR_EL1` の書き込み → 読み戻し → `check_vcpu_mpidr_readback` で照合し、成功したら
     /// `hvf_smp::run_parked_ap` に入る。`mailbox` は呼び出し元が `HvfPowerControl::attach` で結ぶものと同じ実体で、`cpus` は BSP のハンドラと
@@ -355,11 +356,9 @@ impl VcpuThread {
             &name,
             config.create_deadline,
             move |start: LoopStart<HvfKick>| {
-                // vCPU は `vm_run`（`vm` の `Arc` の clone）を借用する。`vm` 自身は借用させず、終了時に
-                // `drop_vcpu_thread_state` へ move して、vCPU・デバイス参照・スロットの後に落とす（#4032）。
-                // `vm_run` はこの closure のローカルで、関数のスコープの終わりに落ちる。`drop_vcpu_thread_state` が
-                // `vm` を落とした時点で `vm_run` が最後の `Arc` を持っていれば、VM の解放はここ（`vm_run` の drop）になる。
-                // 順序の根拠は `vm_run` の drop 位置ではなく、vCPU を先に破棄してから `vm` を渡すことにある。
+                // vCPU は `vm_run`（`vm` の `Arc` の clone）を借用する。`vm` 自身は借用させず、終了時に `drop_vcpu_thread_state` へ move して、
+                // vCPU・デバイス参照・スロットの後に落とす。`drop_vcpu_thread_state` が `vm` を落とした時点で `vm_run` が最後の `Arc`
+                // なら、VM の解放は `vm_run` の drop になる。順序の根拠は、vCPU を先に破棄してから `vm` を渡すこと。
                 let vm_run = Arc::clone(&vm);
                 let mut vcpu = match vm_run.create_vcpu() {
                     Ok(v) => v,
@@ -464,11 +463,9 @@ impl VcpuThread {
             "hvf-vcpu-0",
             config.create_deadline,
             move |start: LoopStart<HvfKick>| {
-                // vCPU は `vm_run`（`vm` の `Arc` の clone）を借用する。`vm` 自身は借用させず、終了時に
-                // `drop_vcpu_thread_state` へ move して、vCPU・デバイス参照・スロットの後に落とす（#4032）。
-                // `vm_run` はこの closure のローカルで、関数のスコープの終わりに落ちる。`drop_vcpu_thread_state` が
-                // `vm` を落とした時点で `vm_run` が最後の `Arc` を持っていれば、VM の解放はここ（`vm_run` の drop）になる。
-                // 順序の根拠は `vm_run` の drop 位置ではなく、vCPU を先に破棄してから `vm` を渡すことにある。
+                // vCPU は `vm_run`（`vm` の `Arc` の clone）を借用する。`vm` 自身は借用させず、終了時に `drop_vcpu_thread_state` へ move して、
+                // vCPU・デバイス参照・スロットの後に落とす。`drop_vcpu_thread_state` が `vm` を落とした時点で `vm_run` が最後の `Arc`
+                // なら、VM の解放は `vm_run` の drop になる。順序の根拠は、vCPU を先に破棄してから `vm` を渡すこと。
                 let vm_run = Arc::clone(&vm);
                 let mut vcpu = match vm_run.create_vcpu() {
                     Ok(v) => v,

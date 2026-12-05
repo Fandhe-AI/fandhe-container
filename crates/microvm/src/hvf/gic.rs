@@ -1,61 +1,42 @@
-//! macOS の GICv3 の作成順序の強制と、配置・timer の照合（TASK-192.12・#3792・MVM-5・MVM-1）。
+//! macOS の GICv3 の作成順序の強制と、配置・timer の照合（TASK-192.12・MVM-5・MVM-1）。
 //!
-//! 役割: Hypervisor.framework の `hv_gic_create` は「VM 作成後・vCPU 作成前・VM につき 1 回」しか呼べない。
-//! この順序を型で強制する。流れは `HvVm` → [`VmWithGic`]（GIC 作成済み）→ `HvVcpu` で、vCPU は
-//! [`VmWithGic::create_vcpu`] からだけ作れる（`HvVm::create_vcpu`・`GicApi::create`・`GicApi::config_create`・`GicApi::set_spi`・`GicConfig` は crate 外へ公開しない）。
-//! 後続の VM 構成体（#3797）が [`VmWithGic`] / [`HvfGic`] を使い、virtio の完了通知は [`GicSpiLine`]（#3795）が担う。
+//! 役割: `hv_gic_create` は「VM 作成後・vCPU 作成前・VM につき 1 回」しか呼べない。この順序を型で強制する。流れは `HvVm` → [`VmWithGic`]
+//! （GIC 作成済み）→ `HvVcpu` で、vCPU は [`VmWithGic::create_vcpu`] からだけ作れる（`HvVm::create_vcpu`・`GicApi::create`・
+//! `GicApi::config_create`・`GicApi::set_spi`・`GicConfig` は crate 外へ公開しない）。virtio の完了通知は [`GicSpiLine`] が担う。
 //!
 //! # 順序の契約
-//! - [`HvfGic::create`] は `HvVm` を値で消費する。生きている vCPU は `&HvVm` を借用するため、vCPU が残る間は
-//!   `HvVm` を move できず「vCPU 作成後の GIC 作成」は借用検査で書けない。GIC 作成済みの VM は [`VmWithGic`] に
-//!   包まれて裸の `HvVm` へ戻れないため、2 個目の GIC も書けない（Issue の例示は `&HvVm` だが、それでは
-//!   vCPU と共存できて順序を強制できない）。
-//! - 起動手順は VM → GIC → ゲスト RAM の登録（`register(vgic.vm(), ..)`）→ vCPU の順になる。
-//! - 検証は VM 作成より前に行える（[`HvfGic::probe`]）。[`VmWithGic::create`] は probe が失敗すれば VM を作らない。
-//!   [`HvfGic::create`] も内部で再検証し（fail-closed）、失敗時は受け取った `HvVm` をその場で drop（destroy）する。
-//! - macOS 15 未満・シンボル未解決は `GicApi::get` の `Unimplemented` をそのまま返す。
+//! - [`HvfGic::create`] は `HvVm` を値で消費する。生きている vCPU は `&HvVm` を借用するため、vCPU が残る間は `HvVm` を move できず
+//!   「vCPU 作成後の GIC 作成」は借用検査で書けない。GIC 作成済みの VM は [`VmWithGic`] に包まれて裸の `HvVm` へ戻れないため 2 個目の GIC も書けない。
+//!   [`VmWithGic`] は VM を `Arc<HvVm>` で持ち、ゲスト RAM の対応付け（`HvVm::map_shared`）が参照を保持して「unmap → `hv_vm_destroy`」の順を保証する。
+//! - 起動手順は VM → GIC → ゲスト RAM の登録（`register(vgic.vm(), ..)`）→ vCPU の順。
+//! - 検証は VM 作成より前に行える（[`HvfGic::probe`]）。[`VmWithGic::create`] は probe が失敗すれば VM を作らない。[`HvfGic::create`] も内部で
+//!   再検証し（fail-closed）、失敗時は受け取った `HvVm` をその場で drop（destroy）する。macOS 15 未満・シンボル未解決は `GicApi::get` の `Unimplemented` をそのまま返す。
 //! - `GicConfig` は `!Send` のため、config 作成から `hv_gic_create` までを呼び出しスレッドで同期に終える。
 //!
 //! # 検証の内容
-//! 配置の違反（アライン・窓の不足）は `InvalidArgument`、フレームワークの異常値と virtual timer の INTID の不一致は
-//! `Internal`（純関数は `crate::arm64_layout`。FDT を API の値から組み直さず照合で fail-closed にする）。
-//! `hv_gic_get_redistributor_size` は vCPU 1 台分である（SDK ヘッダの「a single GIC redistributor」。実機の値は 131072。#3803）。
+//! 配置の違反（アライン・窓の不足）は `InvalidArgument`、フレームワークの異常値と virtual timer の INTID の不一致は `Internal`
+//! （純関数は `crate::arm64_layout`。FDT を API の値から組み直さず照合で fail-closed にする）。`hv_gic_get_redistributor_size` は
+//! vCPU 1 台分（SDK ヘッダの「a single GIC redistributor」。実機の値は 131072）。
 //!
-//! # SPI の注入（TASK-192.13・#3795・MVM-5・MVM-1）
-//! [`GicSpiLine`] は `crate::interrupt::InterruptLine` の macOS 実装で、virtio-mmio 1 台分の SPI に対応する。
-//! 呼び出し元は virtio デバイスの完了通知（`complete_block_notify` 等。Linux の `IrqFd` と同じ位置）。
-//! - 通知方式は FDT の trigger と一致させる（#3863）。既定は edge-rising で、`trigger` は `hv_gic_set_spi(intid, true)` を
-//!   1 回呼ぶだけ（edge の `false` は framework が無視するため呼ばない）。`Arm64Layout::virtio_spi_trigger` を `LevelHigh`
-//!   にした構成では、InterruptACK の後に `crate::interrupt::complete_interrupt_ack` が `resample` を呼び、要因が無ければ
-//!   `set_spi(intid, false)`（deassert）、残っていれば `set_spi(intid, true)`（上げ直し）にする。線の作成
-//!   （[`VmWithGic::spi_line_with_injection`]）で FDT の trigger と注入方式の食い違いを `InvalidArgument` で拒否する。
-//!   呼び出しは data abort の exit 1 回につき高々 1 回で増幅せず、待ちも持たない（REPAIR-5 不要）。
-//! - INTID は `Arm64Layout` の SPI 番号 + 32 で、作成時に `hv_gic_get_spi_interrupt_range` の範囲内か検証する
-//!   （範囲外は `InvalidArgument`。[`HvfGic::probe`] が全 virtio の SPI を VM 作成前に先に検査する）。
-//! - スレッド: `hv_gic_set_spi` を vCPU の owning thread 以外から呼べるかは Apple のドキュメントに記述が無い。
-//!   引数が整数と bool だけで失敗は戻り値で返るため [`GicSpiLine`] は `Send + Sync` とする。実機では非 vCPU スレッドから
-//!   呼べて、`wfi` で待つゲストへ 1 ms 以内に届いた（macOS 27.2・#3803）。`hvf_device_spi_reaches_guest` が照合する。
-//! - 寿命: `hv_gic_set_spi` は VM を取らないため、古い line が後から作った別の VM へ注入しうる。
-//!   [`VmWithGic`] が持つ生存フラグ（`RwLock<bool>`）を各 line が共有し、`Drop` で書き込みロックを取って false にする。
-//!   `trigger` と `resample` は読み取りロックを `set_spi` の間保持するので、破棄と注入は競合せず、破棄後は `Internal` で拒否する。
-//! - 起床と宛先の決定は持たない（#3995・#4041）: GIC つきの実機では WFI も virtual timer も exit しない（macOS 27.2・#3803・#3994）ので、
-//!   `set_spi` の成功後に WFI の待ちを起こす通知も、`GICD_IROUTER<n>`・`GICD_CTLR` を読んで宛先を決める処理も無い。
-//!   ゲストを起こすのは `hv_gic_set_spi` 自身で、非 vCPU スレッドからの呼び出しも届く（#3803 の再実行で 12 回とも到達）。
-//!   sink の手順は「生存フラグの確認 → `hv_gic_set_spi` → 結果を返す」だけである。ロック順は UART → 生存フラグ（読み取り）。
-//! - 観測用の getter（#3960・#3974・#4041）: [`VmWithGic::spi_routing`]（`GICD_IROUTER<intid>`）と [`VmWithGic::distributor_ctlr`]（`GICD_CTLR`）は
-//!   実機試験 `hvf_device_spi_reaches_guest` の観測のために残す。製品の経路は読まない。`hv_gic_get_distributor_reg` は macOS 15.0 で導入され、
-//!   実機のプローブでは非 vCPU スレッドから `GICD_IROUTER48` を読め、ゲストの初期化後の `GICD_CTLR` は `0x53` だった（#3803）。一次資料:
-//!   <https://developer.apple.com/documentation/hypervisor/hv_gic_get_distributor_reg(_:_:)>（確認日 2026-11-05）。
-//! - 残余: MSI の範囲は GIC の config に MSI を設定しないため対象外。
-//!
-//! # 範囲外（REPAIR-3）
-//! MSI・
-//! `hv_gic_get_redistributor_base` の照合・`HvGicIntid` の virtual timer 以外の照合・
-//! vCPU の個別 drop（本 crate では持たない。破棄は teardown の一部としてだけ起き、`mark_teardown` の後の再作成を拒否する。#3798）。`unsafe` は持たない。
-//!
-//! # 所有（#3797）
-//! [`VmWithGic`] は内部の VM を `Arc<HvVm>` で持つ。ゲスト RAM の対応付け（`HvVm::map_shared`）が VM への参照を保持し、
-//! 「unmap → `hv_vm_destroy`」の順を参照数で保証するため。`HvfGic::create` が `HvVm` を値で消費する点は変わらない。
+//! # SPI の注入（TASK-192.13・MVM-5・MVM-1）
+//! [`GicSpiLine`] は `crate::interrupt::InterruptLine` の macOS 実装で、virtio-mmio 1 台分の SPI に対応する（Linux の `IrqFd` と同じ位置）。
+//! - 通知方式は FDT の trigger と一致させる。既定は edge-rising で、`trigger` は `hv_gic_set_spi(intid, true)` を 1 回呼ぶだけ（edge の `false` は
+//!   framework が無視するため呼ばない）。`Arm64Layout::virtio_spi_trigger` を `LevelHigh` にした構成では、InterruptACK の後に
+//!   `crate::interrupt::complete_interrupt_ack` が `resample` を呼び、要因が無ければ `set_spi(intid, false)`、残っていれば `set_spi(intid, true)` にする。
+//!   食い違いは線の作成（[`VmWithGic::spi_line_with_injection`]）が `InvalidArgument` で拒否する。呼び出しは data abort の exit 1 回につき高々 1 回で、待ちも持たない（REPAIR-5 不要）。
+//! - INTID は `Arm64Layout` の SPI 番号 + 32 で、作成時に `hv_gic_get_spi_interrupt_range` の範囲内か検証する（範囲外は `InvalidArgument`。
+//!   [`HvfGic::probe`] が全 virtio の SPI を VM 作成前に先に検査する）。
+//! - スレッド: `hv_gic_set_spi` を vCPU の owning thread 以外から呼べるかは Apple のドキュメントに記述が無い。引数が整数と bool だけで失敗は
+//!   戻り値で返るため [`GicSpiLine`] は `Send + Sync` とする。実機では非 vCPU スレッドから呼べて、`wfi` で待つゲストへ 1 ms 以内に届く。
+//! - 寿命: `hv_gic_set_spi` は VM を取らないため、古い line が後から作った別の VM へ注入しうる。[`VmWithGic`] が持つ生存フラグ（`RwLock<bool>`）を
+//!   各 line が共有し、`Drop` で書き込みロックを取って false にする。`trigger` と `resample` は読み取りロックを `set_spi` の間保持するので、
+//!   破棄と注入は競合せず、破棄後は `Internal` で拒否する。ロック順は UART → 生存フラグ（読み取り）。
+//! - 起床と宛先の決定は持たない: GIC つきの実機では WFI も virtual timer も exit しないので、WFI の待ちを起こす通知も `GICD_IROUTER<n>`・
+//!   `GICD_CTLR` を読んで宛先を決める処理も無い。sink の手順は「生存フラグの確認 → `hv_gic_set_spi` → 結果を返す」だけ。
+//! - 観測用の getter: [`VmWithGic::spi_routing`]（`GICD_IROUTER<intid>`）と [`VmWithGic::distributor_ctlr`]（`GICD_CTLR`）は実機試験
+//!   `hvf_device_spi_reaches_guest` の観測用で、製品の経路は読まない。`hv_gic_get_distributor_reg` は macOS 15.0 で導入された。
+//! - 範囲外（REPAIR-3）: MSI（GIC の config に MSI を設定しない）・`hv_gic_get_redistributor_base` の照合・`HvGicIntid` の virtual timer 以外の照合・
+//!   vCPU の個別 drop（破棄は teardown の一部としてだけ起き、`mark_teardown` の後の再作成を拒否する）。`unsafe` は持たない。
 
 use std::sync::{Arc, RwLock};
 
@@ -134,7 +115,7 @@ impl HvfGic {
     /// 検証（[`Self::probe`]・`vcpus` が `HVF_MAX_VCPUS` 以下であること）が失敗すると `vm` はここで drop される（資源を作る前に `InvalidArgument`）。
     pub fn create(vm: HvVm, layout: &Arm64Layout) -> Result<VmWithGic, MicrovmError> {
         let gic = Self::probe(layout)?;
-        // vCPU 数の上限（HVF_MAX_VCPUS）。以前は WFI の通知口の束の作成が担っていた検査で、GIC を作る前に拒否する。
+        // vCPU 数の上限（HVF_MAX_VCPUS）。GIC を作る前に拒否する。
         if layout.vcpus > HVF_MAX_VCPUS {
             return Err(MicrovmError::new(
                 MicrovmErrorCode::InvalidArgument,
@@ -200,15 +181,15 @@ impl VmWithGic {
         &self.vm
     }
 
-    /// SPI `intid` の `GICD_IROUTER<intid>` の生値を読む（実機の観測用。#3960・MVM-5）。
+    /// SPI `intid` の `GICD_IROUTER<intid>` の生値を読む（実機の観測用）。
     ///
     /// `&self` で VM の生存を保証する。`intid` が SPI の範囲（32..=1019）外なら `InvalidArgument`、`hv_gic_get_distributor_reg`
-    /// が使えなければ `Unimplemented`。観測用で、製品の経路はこの値を読まない（#4041）。
+    /// が使えなければ `Unimplemented`。観測用で、製品の経路はこの値を読まない。
     pub fn spi_routing(&self, intid: u32) -> Result<u64, MicrovmError> {
         GicApi::get()?.distributor_reg(GicDistributorReg::irouter(intid)?)
     }
 
-    /// `GICD_CTLR` の生値を読む（実機の観測用。ゲストの初期化後は `0x53` で ARE = 1 だった。#3803・#3974）。
+    /// `GICD_CTLR` の生値を読む（実機の観測用。ゲストの初期化後は `0x53` で ARE = 1）。
     pub fn distributor_ctlr(&self) -> Result<u64, MicrovmError> {
         GicApi::get()?.distributor_reg(GicDistributorReg::ctlr())
     }
@@ -225,10 +206,9 @@ impl VmWithGic {
 
     /// 呼び出しスレッドに束縛された vCPU を作る（GIC 作成後なので順序の条件を満たす）。
     ///
-    /// 呼び出し側（#3797）の手順: 最初の `run_once` の前に `set_sys_reg(HvSysReg::MPIDR_EL1, ..)` で
-    /// affinity を FDT の `cpu@0` の `reg`（`ARM64_BOOT_CPU_MPIDR`。Aff0..Aff2 = 0）に合わせ、読み戻して確かめる
-    /// （読み戻しは書いた値のままだった。ゲストの `mrs` には RES1 の bit 31 が立つ。#3803）。vCPU の実行開始後はトポロジが確定する。
-    /// 試験の `0x8000_0001` はレジスタ往復の確認で、起動の契約ではない。
+    /// 呼び出し側の手順: 最初の `run_once` の前に `set_sys_reg(HvSysReg::MPIDR_EL1, ..)` で affinity を FDT の `cpu@0` の `reg`
+    /// （`ARM64_BOOT_CPU_MPIDR`。Aff0..Aff2 = 0）に合わせ、読み戻して確かめる（ゲストの `mrs` には RES1 の bit 31 が立つ）。
+    /// vCPU の実行開始後はトポロジが確定する。
     ///
     /// ```compile_fail
     /// // 外部からは GIC を経ない vCPU 作成を書けない。
@@ -274,14 +254,13 @@ impl VmWithGic {
         Ok(GicSpiLine(SpiLine::new(sink, intid, injection)))
     }
 
-    /// シリアルの SPI を level 形で駆動する [`GicSerialLine`] を作る（#3892・MVM-5・MVM-1）。
+    /// シリアルの SPI を level 形で駆動する [`GicSerialLine`] を作る（MVM-5・MVM-1）。
     ///
     /// `layout.serial` が無ければ `InvalidArgument`。INTID は GIC 作成時に照会した範囲で検証する。
-    /// 生存フラグを共有するので、ホスト側の `SerialConsole` の clone が VM より長生きしても、VM の破棄後の注入は
-    /// `Internal` で拒否される。呼び出しは MMIO exit を処理する vCPU スレッドから UART の lock の下で行い、待ちは持たない
-    /// （REPAIR-5 不要）。ロック順は dispatcher → UART → 生存フラグ（読み取り）で、`Drop` の書き込みロックは vCPU 停止後に取られる。
-    /// ホストスレッドの `SerialConsole::push_input`（#3893）も UART の lock の下で呼ぶ（ロック順は同じ）。`hv_gic_set_spi` は
-    /// vCPU 以外のスレッドから呼べる（実機で確認。#3803）。
+    /// 生存フラグを共有するので、`SerialConsole` の clone が VM より長生きしても、VM の破棄後の注入は `Internal` で拒否される。
+    /// 呼び出しは MMIO exit を処理する vCPU スレッドから UART の lock の下で行い、待ちは持たない（REPAIR-5 不要）。
+    /// ロック順は dispatcher → UART → 生存フラグ（読み取り）で、`Drop` の書き込みロックは vCPU 停止後に取られる。
+    /// ホストスレッドの `SerialConsole::push_input` も UART の lock の下で呼ぶ（ロック順は同じ）。
     pub fn serial_line(&self, layout: &Arm64Layout) -> Result<GicSerialLine, MicrovmError> {
         let spi = layout.serial_spi().ok_or_else(|| {
             MicrovmError::new(
@@ -326,12 +305,12 @@ impl SpiSink for HvfGicSink {
                 "spi line outlived its vm; refusing to inject",
             ));
         }
-        // 成否はそのまま呼び出し元へ返す。起床も宛先の決定もしない（#3995・#4041）。
+        // 成否はそのまま呼び出し元へ返す。起床も宛先の決定もしない。
         self.api.set_spi(intid, level)
     }
 }
 
-/// virtio-mmio 1 台分の SPI を `hv_gic_set_spi` で注入する [`InterruptLine`]（#3795・#3863）。
+/// virtio-mmio 1 台分の SPI を `hv_gic_set_spi` で注入する [`InterruptLine`]。
 /// 契約はモジュール doc の「SPI の注入」。
 #[derive(Debug, Clone)]
 pub struct GicSpiLine(SpiLine<HvfGicSink>);

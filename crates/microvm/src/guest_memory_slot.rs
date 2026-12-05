@@ -1,26 +1,23 @@
-//! ゲスト RAM を複数スレッドで共有するスロット（#4025・MVM-1・MVM-5・REPAIR-5。OS 非依存・`unsafe` なし）。
+//! ゲスト RAM を複数スレッドで共有するスロット（MVM-1・MVM-5・REPAIR-5。OS 非依存・`unsafe` なし）。
 //!
-//! [`GuestMemory`] を `Arc<Mutex<Option<_>>>` で包み、vCPU スレッド（MMIO exit の処理）と VM 構成体が
-//! 同じゲスト RAM を触れるようにする入れ物。停止の経路は [`GuestMemorySlot::take`] で決まった時点に
-//! 中身を取り出して解放する。最後の `Arc` が落ちたときは中身が 1 回だけ drop される。
+//! [`GuestMemory`] を `Arc<Mutex<Option<_>>>` で包み、vCPU スレッド（MMIO exit の処理）と VM 構成体が同じゲスト RAM を触れるようにする
+//! 入れ物。停止の経路は [`GuestMemorySlot::take`] で決まった時点に中身を取り出して解放する。最後の `Arc` が落ちたときは中身が 1 回だけ drop される。
 //!
 //! # 契約
 //! - ロックはメモリのコピー 1 回分だけ持ち、待ちを持たない。そのためタイムアウトは不要（REPAIR-5）。
-//! - ロックの順序は、dispatcher の lock を解放した後に、トランスポート、メモリの順で取る（#4026 の契約）。
-//!   `with_memory` / `with_memory_mut` のクロージャの中で他の lock を取らない。
-//! - 取り出し済みと lock の毒化は、固定の文言の [`MicrovmError`]（`Internal`）で返し、panic しない。
-//!   毒化で `take` が `Err` を返しても中身は `Mutex` の中に残り、最後の `Arc` で drop される
-//!   （リークはしないが解放の時点は決まらない。扱いは呼び出し元が決める）。
+//! - ロックの順序は、dispatcher の lock を解放した後に、トランスポート、メモリの順で取る。`with_memory` / `with_memory_mut` の
+//!   クロージャの中で他の lock を取らない。
+//! - 取り出し済みと lock の毒化は、固定の文言の [`MicrovmError`]（`Internal`）で返し、panic しない。毒化で `take` が `Err` を返しても
+//!   中身は `Mutex` の中に残り、最後の `Arc` で drop される（リークはしないが解放の時点は決まらない。扱いは呼び出し元が決める）。
 //! - ゲストが書きうるメモリを vCPU が使っている間は解放しない。`take` を呼ぶ時点は呼び出し元が決める。
 //!
-//! # 未結線（REPAIR-3）
-//! #4026 で `interrupt::BlockQueueNotifyRoute` が使い始めた。#4027 で `hvf::microvm` の `HvfVmParts` が macOS のゲスト RAM の所有に使う（clone はまだ持たない）。
-//! vCPU スレッドへの clone の結線は #4028（`MmioHandler` への block の route 結線）と #4032（`ExitHandlers::guest_memory`。
-//! 全 vCPU が無条件で持つ）で済み、期限切れで切り離したスレッドが終わった後の最後の `Arc` での回収は
-//! `hvf_lifecycle::ReleaseMemory::detach` と `drop_vcpu_thread_state` が担う（#4032。実機での確認は #4034・成功の行は #4146）。
+//! # 使われ方
+//! `interrupt::BlockQueueNotifyRoute` と `hvf::microvm` の `HvfVmParts`（macOS のゲスト RAM の所有）が使う。vCPU スレッドへの clone は
+//! `MmioHandler` の block の route と `ExitHandlers::guest_memory`（全 vCPU が無条件で持つ）で結ばれ、期限切れで切り離したスレッドが
+//! 終わった後の最後の `Arc` での回収は `hvf_lifecycle::ReleaseMemory::detach` と `drop_vcpu_thread_state` が担う。
 //!
 //! # cfg
-//! `interrupt::BoundAckRoute` と同じく Linux と macOS（aarch64）だけ。Windows（WHP）は MVP 外（MVM-5）。
+//! `interrupt::BoundAckRoute` と同じく Linux と macOS（aarch64）だけ。Windows（WHP）は MVM-5 の MVP 外。
 
 use std::sync::{Arc, Mutex};
 
@@ -98,11 +95,10 @@ impl<M: GuestMemoryBacking> GuestMemorySlot<M> {
 impl<M: GuestMemoryBacking> GuestMemorySlot<M> {
     /// [`Self::take`] と同じだが、lock が毒化していたら中身を永久にリークしてからエラーを返す（fail-closed）。
     ///
-    /// `hvf::microvm` の解放が使う。毒化のまま `Err` で戻ると、呼び出し元の構造体の drop で最後の `Arc` が落ち、
-    /// vCPU スレッドが残っていても RAM が解放されうる。これは期限切れの経路（ゲストがまだ書けうるメモリを
-    /// 解放しない）と食い違うため、`Arc` を 1 つ `forget` して中身が drop されないようにする。
-    /// 何度呼んでも `Arc` が増えるだけで中身は drop されない。回収はプロセスの終了だけ（毒化・取得失敗の経路は #4032 でも
-    /// 変えない。vCPU は停止確認済みで、lock を持つのはホスト側のスレッドのため）。
+    /// `hvf::microvm` の解放が使う。毒化のまま `Err` で戻ると、呼び出し元の構造体の drop で最後の `Arc` が落ち、vCPU スレッドが残っていても
+    /// RAM が解放されうる。これは期限切れの経路（ゲストがまだ書けうるメモリを解放しない）と食い違うため、`Arc` を 1 つ `forget` して
+    /// 中身が drop されないようにする。何度呼んでも `Arc` が増えるだけで中身は drop されない。回収はプロセスの終了だけ
+    /// （vCPU は停止確認済みで、lock を持つのはホスト側のスレッドのため、毒化・取得失敗の経路でも変えない）。
     pub fn take_or_leak(&self) -> Result<Option<GuestMemory<M>>, MicrovmError> {
         match self.inner.lock() {
             Ok(mut guard) => Ok(guard.take()),

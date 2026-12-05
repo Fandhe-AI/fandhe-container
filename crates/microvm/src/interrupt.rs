@@ -3,15 +3,15 @@
 //! 呼び出し文脈: ゲストの `QueueNotify` を受けた側（Linux では `crate::irq` の ioeventfd、それ以外では
 //! `crate::dispatch` の MMIO exit）が [`complete_block_notify`]（virtio-net は [`complete_net_notify`]）を呼び、virtqueue の処理結果に応じて
 //! [`InterruptLine::trigger`] でゲストへ割り込みを 1 回注入する。Linux の [`InterruptLine`] 実装は
-//! `crate::irq::IrqFd`（`KVM_IRQFD`）、macOS は `crate::hvf::gic::GicSpiLine`（`hv_gic_set_spi`。#3795）、試験では回数を数える偽物を使う。virtio-net（TASK-74.3.2・#881）も
+//! `crate::irq::IrqFd`（`KVM_IRQFD`）、macOS は `crate::hvf::gic::GicSpiLine`（`hv_gic_set_spi`）、試験では回数を数える偽物を使う。virtio-net（TASK-74.3.2）も
 //! [`InterruptLine`] と [`IoEventSpec`] を使い回し、`QueueNotify` のキュー番号で振り分ける [`complete_net_notify`] を持つ。
 //!
-//! QueueNotify の route（#4026・#4029）: [`QueueNotifyRoute`] と `BlockQueueNotifyRoute`・`NetQueueNotifyRoute` がトランスポート・ゲスト RAM のスロット・割り込み線を束ねて
+//! QueueNotify の route: [`QueueNotifyRoute`] と `BlockQueueNotifyRoute`・`NetQueueNotifyRoute` がトランスポート・ゲスト RAM のスロット・割り込み線を束ねて
 //! [`complete_block_notify`]（net は [`complete_net_notify`]）を呼ぶ。ロックは dispatcher の解放後に、トランスポート、メモリの順。
 //!
 //! 待ち（ブロック）は持たない同期処理のため REPAIR-5 のタイムアウトは不要。割り込みの既定は edge 扱い。
 //!
-//! # level 扱いの SPI（#3863・MVM-5・MVM-1）
+//! # level 扱いの SPI（MVM-5・MVM-1）
 //! macOS の `hv_gic_set_spi(intid, level)` は level 形の API のため、FDT の trigger を level-high にする構成では
 //! ゲストの `InterruptACK` の書き込み（virtio-mmio の `InterruptStatus` は読み取りで消えない。VIRTIO 1.2 4.2.2）の後に
 //! 線を下げる（deassert）か、要因が残っていれば上げ直す（resample）必要がある。その判断を [`InterruptLine::resample`] と
@@ -77,7 +77,7 @@ pub enum IrqLevel {
 ///
 /// [`InterruptLine`]（trigger と ACK 後の resample。virtio の ACK 駆動）とは別物で、UART の「ACK」は IIR の読み出しのため、
 /// デバイスモデル側が線の値を決めて [`LevelInterruptLine::set_level`] で伝える。macOS は `hv_gic_set_spi`
-/// （`crate::spi::SpiLevelLine`）。x86 の COM1（IRQ 4）は `crate::irq::IrqLevelLine`（`KVM_IRQ_LINE`。#3918）で
+/// （`crate::spi::SpiLevelLine`）。x86 の COM1（IRQ 4）は `crate::irq::IrqLevelLine`（`KVM_IRQ_LINE`）で
 /// 結線済み、KVM aarch64 のシリアルの SPI（INTID 33）も同じ線（#3943）で結線済み（KVM の `IrqFd` は edge で線の値を持てないため別に持つ）。virtio の level 化（resamplefd）は未実装（REPAIR-3）。待ちは持たない（REPAIR-5 不要）。
 pub trait LevelInterruptLine: Send + Sync + std::fmt::Debug {
     /// 線を `level` にする。失敗はホスト側の問題（ゲストの入力では起きない）。
@@ -102,7 +102,7 @@ pub struct InterruptAckReport {
 ///
 /// - `ignored`: 通知スレッドが受理判定（`complete_ioevent`）に回して `Ok(None)`（DRIVER_OK 前・FAILED・ready でないキュー等）で
 ///   捨てた回数。複数回の kick が 1 回にまとまったものは 1 件。`take() == 0` の起床は数えない。MMIO exit 経路で捨てたものは対象外
-///   （`crate::virtio_mmio::QueueNotifyTally` が数え、`StopReport::mmio_ignored` へ出る。#4459）。
+///   （`crate::virtio_mmio::QueueNotifyTally` が数え、`StopReport::mmio_ignored` へ出る）。
 ///   `op=microvm.ioevent` の経路に対応する。
 /// - `unbind_failed`: `IoEventFd` の drop での `KVM_IOEVENTFD` 解除の失敗。`op=kvm.ioeventfd.deassign` の行と同じ事象
 ///   （そちらはプロセス全体の件数、本型は VM ごと）。
@@ -156,15 +156,15 @@ impl IoEventTally {
     }
 }
 
-/// `InterruptACK` の後処理の結果の累計（観測専用。#4014・#3863・MVM-5）。
+/// `InterruptACK` の後処理の結果の累計（観測専用。MVM-5）。
 ///
 /// 呼び出し元は macOS の `hvf::mmio` のハンドラだけで、デバイス 1 台につき 1 つを全 vCPU が `Arc` で共有する。
-/// `DeviceReset`（Status=0）の後の resample は、`acks` 等には混ぜず別カウンタ `resets` に数える（#4170）。
+/// `DeviceReset`（Status=0）の後の resample は、`acks` 等には混ぜず別カウンタ `resets` に数える。
 /// 実 Linux ゲストは virtio ドライバの probe・remove のたびに Status=0 を書くため、リセット経由で線が下がる頻度は
 /// ACK 経由とは別の level 化の判断材料になる（費用は `Relaxed` の加算 1 回）。内訳は持たない: リセット直後は
 /// `interrupt_status == 0` で `Reasserted` にならず、`Deasserted`（level 線）か `NotApplicable`（edge 線）かは
 /// 線の注入方式で決まり実行時に変わらないため、回数 1 つで足りる。数えるのは route の後処理が成功したときだけ
-/// （route の無いデバイスと失敗時は数えない）。値は判断材料で、合否には使わない（判断は #3988）。
+/// （route の無いデバイスと失敗時は数えない）。値は判断材料で、合否には使わない。
 /// 各計数は `u64` の加算で、実用上あふれない。
 #[derive(Debug, Default)]
 pub struct InterruptAckTally {
@@ -187,7 +187,7 @@ pub struct InterruptAckCounts {
     pub reasserted: u64,
     /// 線が edge 扱いで何もしなかった回数（[`LineResample::NotApplicable`]）。
     pub not_applicable: u64,
-    /// `DeviceReset`（Status=0）の後に resample を行った回数（#4170）。`acks` 等には含めない。
+    /// `DeviceReset`（Status=0）の後に resample を行った回数。`acks` 等には含めない。
     /// 線が level なら deassert、edge なら何もしなかった回数に等しい。
     pub resets: u64,
 }
@@ -209,7 +209,7 @@ impl InterruptAckTally {
         }
     }
 
-    /// `DeviceReset` の後処理 1 回分を数える（#4170）。`acks` 等の既存の計数は変えない。
+    /// `DeviceReset` の後処理 1 回分を数える。`acks` 等の既存の計数は変えない。
     pub fn record_reset(&self) {
         Self::bump(&self.resets);
     }
@@ -227,7 +227,7 @@ impl InterruptAckTally {
     }
 }
 
-/// ゲストの `InterruptACK` を処理した後に、線の値を `interrupt_status` に合わせる（#3863・MVM-5・MVM-1）。
+/// ゲストの `InterruptACK` を処理した後に、線の値を `interrupt_status` に合わせる（MVM-5・MVM-1）。
 ///
 /// 呼び出し元は MMIO exit が `MmioWriteOutcome::InterruptAcknowledged` を返したとき（macOS では `hvf::mmio`）で、
 /// `transport` の lock を持った状態で呼ぶ（デバイスの完了通知と ACK の競合で割り込みを取りこぼさないため）。
@@ -475,7 +475,7 @@ impl QueueNotifyReport {
     }
 }
 
-/// `QueueNotify` を受けた後の処理の口（#4026・MVM-1・MVM-5。MMIO exit 側が dispatcher の lock を解放した後に呼ぶ）。
+/// `QueueNotify` を受けた後の処理の口（MVM-1・MVM-5。MMIO exit 側が dispatcher の lock を解放した後に呼ぶ）。
 ///
 /// 呼び出し文脈: MMIO exit が `MmioWriteOutcome::QueueNotify(q)` を返し、受理判定（`accept_queue_notify`）を済ませた後に
 /// `q` を渡して呼ぶ。Linux の `DeviceBus::complete_queue_notify` に相当する OS 非依存の口。
@@ -494,7 +494,7 @@ pub trait QueueNotifyRoute: Send + Sync + std::fmt::Debug {
 
 /// virtio-block 1 台分の [`QueueNotifyRoute`]（トランスポート・ゲスト RAM のスロット・割り込み線を束ねる）。
 ///
-/// macOS では `hvf::microvm` の `HvfDeviceBus` が 1 台ごとに作り `MmioHandler` へ渡して結線済み（#4028）。net は `NetQueueNotifyRoute`（#4029）。
+/// macOS では `hvf::microvm` の `HvfDeviceBus` が 1 台ごとに作り `MmioHandler` へ渡して結線済み。net は `NetQueueNotifyRoute`。
 /// `line.trigger()` はメモリの lock の中で呼ばれる。`guest_memory_slot` の「クロージャの中で他の lock を取らない」
 /// の例外で、`GicSpiLine::trigger`（`HvfGicSink::set_spi`）が取る Rust の lock は、VM の生存を示す `alive` の読み取りだけ
 /// （起床の通知は #4041・#4042 で削除）。末端で、memory・transport・dispatcher を待たない。
@@ -574,7 +574,7 @@ fn net_queue_out_of_range(queue: u16) -> (NetQueueStats, Option<MicrovmError>) {
 /// （`Unknown`）で返す（block の route とは違う。止めるかどうかは呼び出し元の `queue_notify_action` が決める）。
 /// ロックの順は transport、memory の順。`line.trigger()` がメモリの lock の中で呼ばれる例外は
 /// `BlockQueueNotifyRoute` と同じ。範囲は送信とゲストの kick による受信。ホスト側の到着を契機にした
-/// 受信（macOS の受信ポーラー）は [`NetRxPollRoute`] の実装（#4030）が担う。
+/// 受信（macOS の受信ポーラー）は [`NetRxPollRoute`] の実装が担う。
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub struct NetQueueNotifyRoute<B: NetBackend, M: GuestMemoryBacking, L> {
     transport: std::sync::Arc<std::sync::Mutex<VirtioMmioTransport<VirtioNet<B>>>>,
@@ -660,7 +660,7 @@ where
     }
 }
 
-/// virtio-net で `QueueNotify(queue)` を受けた後の処理（TASK-74.3.2・#881・MVM-1）。
+/// virtio-net で `QueueNotify(queue)` を受けた後の処理（TASK-74.3.2・MVM-1）。
 ///
 /// 呼び出し文脈: ioeventfd か MMIO exit が返す `MmioWriteOutcome::QueueNotify(i)` の `i` を `queue` に渡す。
 /// backend にフレームが届いたとき（ゲストの kick なし）は呼び出し元が `queue = 0` で呼ぶ。
@@ -732,7 +732,7 @@ pub enum NetRxPollOutcome {
     Polled(NetNotifyReport),
 }
 
-/// ゲストの kick なしで virtio-net の受信を 1 回処理する（#3742・MVM-1・REPAIR-5）。
+/// ゲストの kick なしで virtio-net の受信を 1 回処理する（MVM-1・REPAIR-5）。
 ///
 /// 呼び出し元は受信ポーラー（Linux では `microvm` の `NetRxPoller`、macOS では `net_rx_poll` の `hvf-net-rx`。期限ごとに呼ぶ）。kick 経路と同じ lock の下で直列に呼ぶ前提。
 /// 先にトランスポートの状態を確かめ、ドライバ未初期化（`DRIVER_OK` なし）・`FAILED` / `DEVICE_NEEDS_RESET`・receiveq が
@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(tally.snapshot(), IoEventCounts::new(2, 1));
     }
 
-    /// ACK の後処理の結果が種別ごとに数えられ、写しが具体値になる（#4014・MVM-5）。
+    /// ACK の後処理の結果が種別ごとに数えられ、写しが具体値になる（MVM-5）。
     #[test]
     fn mvm5_4014_ack_tally_counts_each_resample_kind() {
         let tally = InterruptAckTally::default();
@@ -830,7 +830,7 @@ mod tests {
         assert_eq!(c.resets, 0);
     }
 
-    /// DeviceReset 後の resample は `resets` にだけ数えられ、ACK の計数と混ざらない（#4170・MVM-5・MVM-1）。
+    /// DeviceReset 後の resample は `resets` にだけ数えられ、ACK の計数と混ざらない（MVM-5・MVM-1）。
     #[test]
     fn mvm5_4170_ack_tally_counts_device_reset_resample_separately() {
         let gic = RecordingGic::default();
@@ -870,7 +870,7 @@ mod tests {
         assert_eq!((c.acks, c.deasserted, c.resets), (1, 1, 2));
     }
 
-    /// MVM-5・MVM-1（#3863）: assert → ACK → deassert の呼び出し列が `(intid, level)` で具体値になる。
+    /// MVM-5・MVM-1: assert → ACK → deassert の呼び出し列が `(intid, level)` で具体値になる。
     #[test]
     fn mvm5_3863_transport_ack_drives_level_deassert() {
         let gic = RecordingGic::default();

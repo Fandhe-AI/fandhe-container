@@ -12,7 +12,7 @@
 //!   （docs/design/microvm-memory-ownership.md）
 //! - legacy（Version = 1）・packed virtqueue・共有メモリ領域レジスタは非対応（未知のレジスタとして無視する）
 //! - `VIRTIO_F_RING_RESET`（ビット 40）によるキュー個別の reset・再有効化と `QueueReset`（0x0c0）は非対応。
-//!   提示せず、要求は拒否し、レジスタは未知として無視する（判断は docs/design/microvm-virtio-ring-reset.md・#4169）
+//!   提示せず、要求は拒否し、レジスタは未知として無視する（判断は docs/design/microvm-virtio-ring-reset.md）
 //!
 //! # 準拠先
 //! OASIS "Virtual I/O Device (VIRTIO) Version 1.2" の 4.2.2（MMIO レジスタ配置）・2.1（Device Status）・
@@ -307,10 +307,10 @@ pub enum MmioWriteOutcome {
     /// 指定キューが kick された。
     QueueNotify(u16),
     /// `InterruptACK` を受け、`interrupt_status` を更新した。level 扱いの割り込み線は呼び出し元が
-    /// `crate::interrupt::complete_interrupt_ack` で deassert / resample する（#3863・MVM-5）。Status=0 のリセット（`DeviceReset`）も `interrupt_status` を 0 にするため同じ後処理を要する。
+    /// `crate::interrupt::complete_interrupt_ack` で deassert / resample する（MVM-5）。Status=0 のリセット（`DeviceReset`）も `interrupt_status` を 0 にするため同じ後処理を要する。
     InterruptAcknowledged,
     /// ready だったキューが QueueReady=0 で停止された（動作開始後も受理する）。デバイス側の停止は
-    /// トランスポートが [`VirtioDevice::queue_stopped`] で済ませており、呼び出し元は観測にだけ使う（#4031）。
+    /// トランスポートが [`VirtioDevice::queue_stopped`] で済ませており、呼び出し元は観測にだけ使う。
     /// 止めたキューは動作開始後の `QueueReady=1` では再開しない（RING_RESET 非対応）。復帰は Status=0 の reset から。
     QueueStopped(u16),
     /// FEATURES_OK が立った（negotiation 成功）。
@@ -404,7 +404,7 @@ pub struct VirtioMmioTransport<D: VirtioDevice> {
     queues: Vec<QueueConfig>,
     interrupt_status: u32,
     config_generation: u32,
-    /// MMIO exit 経路で捨てた `QUEUE_NOTIFY` の件数。`reset` では戻さない（#4459）。
+    /// MMIO exit 経路で捨てた `QUEUE_NOTIFY` の件数。`reset` では戻さない。
     queue_notify: std::sync::Arc<QueueNotifyTally>,
 }
 
@@ -446,13 +446,13 @@ impl<D: VirtioDevice> VirtioMmioTransport<D> {
         })
     }
 
-    /// 捨てた `QUEUE_NOTIFY` の計数を VM ごとの共有の計数へ差し替える（`DeviceBus` が全デバイスで 1 つを共有する。#4459）。
+    /// 捨てた `QUEUE_NOTIFY` の計数を VM ごとの共有の計数へ差し替える（`DeviceBus` が全デバイスで 1 つを共有する）。
     pub fn with_queue_notify_tally(mut self, tally: std::sync::Arc<QueueNotifyTally>) -> Self {
         self.queue_notify = tally;
         self
     }
 
-    /// 共有の計数に数えた、MMIO exit 経路で捨てた `QUEUE_NOTIFY` の件数（VM 全体の合算。#4459）。
+    /// 共有の計数に数えた、MMIO exit 経路で捨てた `QUEUE_NOTIFY` の件数（VM 全体の合算）。
     pub fn mmio_ignored_notifies(&self) -> u64 {
         self.queue_notify.mmio_ignored()
     }
@@ -626,12 +626,12 @@ impl<D: VirtioDevice> VirtioMmioTransport<D> {
         Ok(q)
     }
 
-    /// `QueueNotify(value)` を配送してよいか判定し、よければキュー番号を返す（MVM-1・#3698）。
+    /// `QueueNotify(value)` を配送してよいか判定し、よければキュー番号を返す（MVM-1）。
     ///
     /// MMIO の `QUEUE_NOTIFY` 書き込み（`write_reg`）と、ioeventfd の通知スレッド（`microvm::IoEventPoller`）の
     /// 両方がこの 1 か所を通る。KVM の ioeventfd はデバイスの状態に関係なく発火するため、通知の意味が 2 経路でずれないよう受理条件を共有する。
     /// 異常状態（FAILED / DEVICE_NEEDS_RESET）では DRIVER_OK が残っていても配送しない。範囲外のキューと ready でないキューも無視する。
-    /// 無視した件数は呼び出し側が数える。MMIO 経路（`write_reg`）は [`QueueNotifyTally`]、ioeventfd 経路は `IoEventTally` で、本関数自身は数えない（#4459）。
+    /// 無視した件数は呼び出し側が数える。MMIO 経路（`write_reg`）は [`QueueNotifyTally`]、ioeventfd 経路は `IoEventTally` で、本関数自身は数えない。
     pub fn accept_queue_notify(&self, value: u64) -> Result<u16, IgnoredAccess> {
         if !self.status.contains(DeviceStatus::DRIVER_OK)
             || self.status.contains(DeviceStatus::FAILED)
@@ -647,7 +647,7 @@ impl<D: VirtioDevice> VirtioMmioTransport<D> {
         u16::try_from(value).map_err(|_| IgnoredAccess::InvalidSelector)
     }
 
-    /// デバイスが持つキューの数（virtio-block は 1、virtio-net は 2）。ioeventfd の登録対象の列挙に使う（#3698）。
+    /// デバイスが持つキューの数（virtio-block は 1、virtio-net は 2）。ioeventfd の登録対象の列挙に使う。
     pub fn queue_count(&self) -> usize {
         self.queues.len()
     }
@@ -1223,7 +1223,7 @@ mod tests {
             wr(&mut t, reg::QUEUE_READY, 1),
             ign(IgnoredAccess::WrongDeviceState)
         );
-        // デバイスの停止はトランスポートが 1 回だけ呼ぶ（#4031）。
+        // デバイスの停止はトランスポートが 1 回だけ呼ぶ。
         assert_eq!(t.device().stopped, vec![0u16]);
     }
 

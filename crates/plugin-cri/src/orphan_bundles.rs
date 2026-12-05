@@ -5,12 +5,12 @@
 //! を作る経路や、記録の削除後・bundle の解放前のクラッシュで生じる。
 //!
 //! 呼び出し元: 本番の `serve` が受付の開始前に 1 回だけ呼ぶ（`record_readoption`。常駐ループは作らない。CORE-1）。順序は
-//! `readopt_sandboxes` → `readopt_containers` → `release_stale_creates` → 本関数。解放に失敗した `stale_create`の記録が残っている間は、
+//! `readopt_sandboxes` → `readopt_containers` → `release_stale_creates` → 本関数。解放に失敗した `stale_create` の記録が残っている間は、
 //! その bundle が「記録あり」として孤児扱いにならないため、この順が要る。
 //!
 //! 排他: `Arc<InstanceLock>` を引数に取り（取得関数以外から作れないので、ロックを持たない経路では型として呼べない）、
-//! 期限切れの解放 worker にも複製を持たせる。`CriPluginBackends::reclaim_orphan_bundles` はロックを持たない backends に`FAILED_PRECONDITION`
-//! を返す。残余: 照会から解放までの窓は、受付の開始前・インスタンスロックの下・状態ルートを共有するCLI は
+//! 期限切れの解放 worker にも複製を持たせる。`CriPluginBackends::reclaim_orphan_bundles` はロックを持たない backends に `FAILED_PRECONDITION`
+//! を返す。残余: 照会から解放までの窓は、受付の開始前・インスタンスロックの下・状態ルートを共有する CLI は
 //! `.cri/bundles` を使わない、の 3 点で許容する。
 //!
 //! 回収の条件（すべて満たしたものだけ。fail-closed）:
@@ -20,7 +20,7 @@
 //! 3. core の照会が `NOT_FOUND` だけ。Present と Undetermined は残す。
 //!
 //! 期限（REPAIR-5）: 列挙・1 件の照会・1 件の解放は期限つきで、全体の期限を超えたら残りを試みない。
-//! 結果は件数のみ（REPAIR-4）。
+//! 期限切れの解放以降は打ち切る。結果は件数のみ（REPAIR-4。ID・パスを含まない）。
 
 use std::collections::HashSet;
 use std::sync::Arc;

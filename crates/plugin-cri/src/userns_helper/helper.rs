@@ -157,7 +157,7 @@ fn run(sock: &UnixStream, target: OwnedFd, join: bool) -> Result<Report, HelperE
 ///
 /// 要求 frame の後に blob の fd を `SCM_RIGHTS` で 1 通受ける（受信も同じ期限）。fd の数・token が要求と一致しなければ
 /// `InvalidRequest`。各 fd は `VerifiedLayerBlob::from_file`（信頼条件と digest・サイズの再検証）を通し、fd 1 を `/proc/self/fd/N`
-/// として開いた `ExtractRoot` へoci の `extract_image_layers_confined_in` で展開する。要求の祖先の旗が立っているときは、blob
+/// として開いた `ExtractRoot` へ oci の `extract_image_layers_confined_in` で展開する。要求の祖先の旗が立っているときは、blob
 /// の通の後に別の通（[`EXTRACT_ANCESTOR_FD_TOKEN`]）で閉じ込めの祖先の fd を 1 本受け、ディレクトリであることを確かめて
 /// `ExtractRoot` として oci へ渡す（`PreserveIfChowned` の閉じ込めを 0700 の祖先で判定）。所有者の方針は `ChownInUserNamespace` で、
 /// 写像は参加に使ったもの（要求では受けない。`--no-join`〔試験専用〕だけは写像が無いので `Keep`）。
@@ -287,7 +287,7 @@ fn extract(
 /// symlink を辿らず（リンク自体を unlink する）、マウントをまたがない（`FailedPrecondition` → `RemoveRefused`）。不在は成功（冪等）。
 ///
 /// 削除モード（H3）: fd 1（親ディレクトリ）の複製を `/proc/self/fd/N` として oci の `ExtractRoot` で開き、
-/// 直下の固定名（[`RemoveTarget::child_name`]）の木を`remove_child_tree_bounded`（symlink
+/// 直下の固定名（[`RemoveTarget::child_name`]）の木を `remove_child_tree_bounded`（symlink
 /// を辿らない・マウントをまたがない・深さの上限）で消す。パス・名前は要求で受けない。helper 自身は期限を持たず、
 /// 親の期限切れの kill で止まる（削除は冪等で、再実行が続きから消す）。
 fn remove_child_tree(parent: &File, target: RemoveTarget) -> Result<(), HelperErrorCode> {

@@ -1,10 +1,10 @@
 //! plugin-cri の本番の pod namespace 保持役 provider（Linux のみ。CRI-2・CORE-1・CORE-3・SEC-1・SEC-5・PLUG-11・REPAIR-5。
-//! 設計は`docs/design/pod-namespace-holder.md`）。
+//! 設計は `docs/design/pod-namespace-holder.md`）。
 //!
 //! `fandhe-container-cri` の `PodNamespaceHolderProvider`（注入点）の本番実装 [`ProductionPodHolder`]。
 //! `CriPluginBackends::runtime_service`（`crate::adapter`）が Linux・非 root の本番構成で差し、`CriRuntimeService` の `RunPodSandbox` が `spawn`、
 //! `StopPodSandbox`・`RemovePodSandbox` が `release`、Status・List・`CreateContainer` が `liveness` を呼ぶ。保持役の本体は supervisor の bin
-//! の`pod-holder` モード（`fandhe_container_supervisor::pod_holder`）で、本 provider はそれを子プロセスとして起動し READY を受ける側。
+//! の `pod-holder` モード（`fandhe_container_supervisor::pod_holder`）で、本 provider はそれを子プロセスとして起動し READY を受ける側。
 //!
 //! 信頼境界: bin は plugin-cri の実体と同じディレクトリの固定名（[`holder_executable_beside`]）で、
 //! `PATH`・環境変数・引数による上書きは作らない（PLUG-11。検証と exec は `open_trusted_executable` の doc。fail-closed）。
@@ -169,8 +169,8 @@ impl VerifiedSupervisorExe {
     }
 }
 
-/// plugin-cri の実体の隣の固定名の supervisor の bin を解決・検査する。保持役の起動と、後続の netns-dial helper
-/// （#4484）の起動が同じ検査を共有する（`PATH`・環境変数・引数による上書きは作らない。PLUG-11）。
+/// plugin-cri の実体の隣の固定名の supervisor の bin を解決・検査する。保持役の起動、netns-dial helper
+/// （#4484）・stream-exec helper の起動、supervisor の直接起動が同じ検査を共有する（`PATH`・環境変数・引数による上書きは作らない。PLUG-11）。
 pub(crate) fn open_supervisor_beside() -> Result<VerifiedSupervisorExe, TraitError> {
     let exe = std::env::current_exe().map_err(|_| {
         TraitError::new(
@@ -212,17 +212,21 @@ struct Table {
 ///
 /// - 子は sandbox の記録が残る間 `wait`（回収）しない。pid を zombie のままでも保って再利用を防ぐ（SEC-5）。生存は
 ///   [`crate::sys::child_exit_observed`]（`waitid(WNOWAIT)`）で見て、回収は `release` が終了を確かめた後に限る。
-/// - 追跡する子は [`MAX_TRACKED_POD_HOLDERS`] 件まで（起動途中・回収できなかった子を含む）。超えたら `RESOURCE_EXHAUSTED`。
+/// - 追跡する子は [`MAX_TRACKED_POD_HOLDERS`] 件まで（起動途中・回収できなかった子を含む。1 件あたり
+///   stdin のパイプ 1 本の fd を保つ）。超えたら `RESOURCE_EXHAUSTED`。
 ///   起動失敗で SIGKILL 後も回収を確認できなかった子は sandbox ID 付きで保持し、`spawn` は [`CriError::with_resource_retained`]
-///   付きの`Err` を返す（`release` が回収を再試行する）。
+///   付きの `Err` を返す（`release` が回収を再試行する）。
 /// - 解放は stdin を閉じる → 期限つきで待つ → SIGKILL → 回収の順。READY・解放・回収の待ちはすべて期限つきで、
 ///   ロックはブロックしない syscall の間だけ保つ。エラー文言は固定の英文でパス・pid・errno を含めない（REPAIR-4）。
 ///
 /// 未実装・簡易実装（REPAIR-3）:
-/// - uts・`open_pod_namespaces`・`open_supervisor_beside` の契約は各関数の doc。pod ネットワークの本番 provider（rootless の pasta）
-///   は未実装（#2879）。保持役の pid から作る `PodNamespacePaths`（user・ipc の join と netns）は bundle へ配線済み。
+/// - uts: sandbox の hostname が空でなければ `--hostname` で渡し、READY の uts を `/proc/<pid>/ns/uts` と照合して素性に載せる
+///   （記録ファイルには書かない。再採用した記録の素性は uts を持たない）。ipc を join するコンテナは、cri が素性の uts から作る
+///   path で保持役の uts へ join し、config の hostname を出さない。
+/// - `open_pod_namespaces` の契約はその関数の doc。pod ネットワークの本番 provider（rootless の pasta）は未実装（#2879）。
+///   保持役の pid から作る `PodNamespacePaths`（user・ipc の join と netns）は bundle へ配線済み。
 /// - 素性（pid・starttime・user / ipc / net / uts の dev:ino）は READY の検証後に集めて `PodHolder::from_identity`
-///   で返し（starttimeを読めなければ fail-closed で子を回収して失敗）、記録ファイルへの書き込みは cri が行う。
+///   で返し（starttime を読めなければ fail-closed で子を回収して失敗）、記録ファイルへの書き込みは cri が行う。
 ///   再起動後に再採用した記録の保持役は `observe_process_start`（`/proc/<pid>/stat` の読み取りだけ）
 ///   で終了済みを確かめるに留め、再採用はしない。rootful（uid 0）は `PERMISSION_DENIED` で恒久的に拒否する。
 pub struct ProductionPodHolder {
@@ -405,7 +409,7 @@ impl ProductionPodHolder {
     /// READY の pid が spawn した子と一致し、`/proc/<pid>/ns/{user,ipc,net,mnt}` の素性が READY と一致することを確かめる。pid ns は、
     /// 求めたとき（`share_pid`）にだけ READY にあり、`/proc/<pid>/ns/pid_for_children` と一致すること。
     /// 求めたのに無い・求めないのにある・素性が違うときは `MSG_PID_NS_MISMATCH`。uts も同じ形で、hostname
-    /// を渡したとき（`want_uts`）にだけREADY にあり、`/proc/<pid>/ns/uts` と一致すること（違えば `MSG_UTS_MISMATCH`）。この stat は
+    /// を渡したとき（`want_uts`）にだけ READY にあり、`/proc/<pid>/ns/uts` と一致すること（違えば `MSG_UTS_MISMATCH`）。この stat は
     /// ptrace のアクセス検査を通るため、再 exec で non-dumpable を保つ前提の直接の確認にもなる。
     fn verify_ready(
         &self,

@@ -8,18 +8,23 @@
 //!   （multi-arch の index digest）とタグ無し pull の repo 名が残らないため（`docs/design/pull-inventory-wiring.md`）
 //! - 書き込みと起動時の読み込みは oci の `ImageStore::lock()` の排他区間の中で行う。`list` / `get` はメモリ上の表示だけを読む
 //! - `upsert`・`remove` は排他区間で読み直し、cri の `InMemoryImageStore` で組み直して、一時ファイル → fsync → rename →
-//!   ディレクトリの fsync で原子的に書く。成功後だけメモリを差し替える
+//!   ディレクトリの fsync で原子的に書く。メモリは書けたときに永続側の内容へ揃える（rename 前の失敗はメモリも元のまま。
+//!   rename 後のディレクトリ fsync の失敗は永続側が新しい内容なので、メモリも揃えたうえで `Io` を返す。`commit_with` の doc）
 //! - `remove` は対象の image ID を参照するコンテナがあれば `ImageStoreError::InUse` を返し記録を外さない
-//!   （`register_container_ref` と同じ `@lock` の下で原子的。タグだけの参照は数えない）。blob・rootfs には触れない（回収は #471 系）
+//!   （`register_container_ref` と同じ `@lock` の下で原子的。タグだけの参照は数えず、確定前の参照は数える）。
+//!   該当が無ければファイルを書かない（冪等）。blob・rootfs には触れない（回収は #471 系）
 //!
 //! # fail-closed
 //! - root の不信・排他の失敗・読み取りの I/O 失敗は [`PersistentImageStore::open`] が `Err` で返す（起動を止める）
-//! - 記録ファイルだけが壊れている（不正・矛盾・symlink・所有者違い・group / other の書き込み権・上限超過）ときは
-//!   「使えない」状態で開き、`list`・`get`・`upsert` は `ImageStoreError::Corrupt` を返す。空の在庫扱いも上書きもしない
+//! - 記録ファイルだけが壊れている（不正・矛盾・通常ファイルでない・symlink・所有者違い・group / other の書き込み権・
+//!   上限超過）ときは「使えない」状態で開き、`list`・`get`・`upsert` は `ImageStoreError::Corrupt` を返す。空の在庫扱いも
+//!   上書きもしない（既存コンテナの stop / remove を通すため）。直すには記録を手で直して plugin を再起動する
 //! - エラー文言にパス・OS の文字列・イメージ名を含めない
 //!
 //! # 残余（REPAIR-3）
 //! - 読み書きはパス起点。`lock()` が root を再検査し、root と祖先は所有者専用という前提で守る（読み取りは fstat と lstat の dev / ino を照合）
+//! - `upsert` は `CriImageService::pull` の blocking worker の中で呼ばれる。oci のロック待ち（既定 5 秒）と fsync は実行器の
+//!   スレッドを止めない
 //! - publish の後・upsert の完了前にプロセスが死ぬと oci の在庫にだけ載り、同じ参照の次の `PullImage` で揃う
 //! - oci の在庫との突き合わせ（manifest が消えた記録を落とす）は未実装で、#4264 で追跡
 

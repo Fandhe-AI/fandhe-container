@@ -3,8 +3,10 @@
 //! - 入口: 起動引数の解析と終了コードの規則は [`startup`]、実装の組み立て口は [`adapter`]（TASK-114.2）。
 //! - サーバー: `server` が `--socket <PATH>` の UDS 上で `RuntimeService` を gRPC サーブする（unix のみ。TASK-114.3.1・PLUG-1・PLUG-2）。
 //!   接続の向きは `docs/design/plugin-backend-wiring.md` 4.9 のとおり、plugin-cri がサーバー、core 側が `connect_uds_channel` で接続する。
-//! - `ImageService` は同じ UDS・listener でサーブし、`PullImage` の在庫を `CreateContainer` のタグ解決と共有する（CRI-3）。在庫はプロセス内だけ。
+//! - `ImageService` は同じ UDS・listener でサーブし、`PullImage` の在庫を `CreateContainer` のタグ解決と共有する（CRI-3）。在庫はプロセス内だけで、再起動でタグの対応は失われる（キャッシュは残る）。
 //! - 未実装（REPAIR-3）: 既定 socket パスの解決と lifecycle からの起動（#459）、在庫の永続化（TASK-183・#2315・#2380）。
+//!   start / kill / stop と cgroup remover は supervisor 経由（`supervised`。Linux のみ）で、本番の `BundleProvider` とともに結線済み。
+//!   `CreateContainer` はタグ・digest・image ID を受ける。
 //! - crictl の通しの pod.json は、core が pod の network namespace の join を受けるまでホストの namespace（NODE）を指定する
 //!   （`docs/verification/crictl-smoke.md`・#442）。
 //! - 試験: Container 系 4 RPC の UDS＋gRPC 越しの到達は `tests/container_grpc.rs`、PLUG-12 の別 UID 拒否は `tests/integration.rs`。
@@ -17,7 +19,7 @@
 //!   それ以外は `UNIMPLEMENTED`。
 //! - shim v2 バイナリ `containerd-shim-fandhe-container-v2`（`src/bin/containerd_shim_v2.rs`）も本 crate が持つ（CRI-5・CRI-7・TASK-62.6）。
 //!   本番の `ContainerRuntime` が本 crate にしか無く cri から本 crate への依存は禁止のため。登録簿の組み立ては [`shim`]。
-//! - op-stats のスナップショットファイルを安全に開いて原子的に置き換える部品は [`snapshot_file`]（CRI-6・REPAIR-4・SEC-1。`--op-stats-file` で結線済み）。
+//! - op-stats のスナップショットファイルを安全に開いて原子的に置き換える部品は [`snapshot_file`]（CRI-6・REPAIR-4・SEC-1。`telemetry::OpStatsFileSink` が使い、`--op-stats-file` で結線済み）。
 //! - user namespace の中で展開・削除する再 exec helper の入口は [`userns_helper`]（隠し引数 `__extract-in-userns`。blob の fd は `SCM_RIGHTS` で渡す。
 //!   SEC-5・OCI-1・CORE-6・REPAIR-5。設計は `docs/design/userns-extract-helper.md`）。
 //!

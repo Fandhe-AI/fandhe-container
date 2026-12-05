@@ -6,20 +6,20 @@
 //! # 契約
 //! - 公開面は型 [`SnapshotTarget`] で、生のパスを持ち回らない。[`SnapshotTarget::open`] が置き先ディレクトリを `O_NOFOLLOW|O_DIRECTORY`
 //!   で開き、fstat で「実効 UID 所有・group/other 書き込み不可（sticky の例外なし）」を要求する。
-//!   以降の作成・確認・rename・削除はすべてそのディレクトリ fd起点（`/proc/self/fd/<fd>/<名前>`）で行い、
+//!   以降の作成・確認・rename・削除はすべてそのディレクトリ fd 起点（`/proc/self/fd/<fd>/<名前>`）で行い、
 //!   パスの再解決による親の差し替えを受けない。std だけで実現し `unsafe` は足さない（`/proc` が見えない環境は open
 //!   が失敗し fail-closed）。
 //! - 置き換えは「同じディレクトリの一時ファイル（`O_CREAT|O_EXCL|O_NOFOLLOW`・0600）へ書く → fsync → rename → ディレクトリ
-//!   fsync」。最終名が通常ファイル以外（symlink・ディレクトリ・FIFO 等）なら置き換えずに失敗する。
-//!   サイズ上限（[`SnapshotLimit`]）超過は何も作らずに失敗する。
+//!   fsync」。読み手は常に完全な 1 スナップショットを見る。最終名が通常ファイル以外（symlink・ディレクトリ・FIFO 等）なら置き換えずに失敗する。
+//!   サイズ上限（[`SnapshotLimit`]）超過は何も作らずに失敗する（計数は呼び出し側）。
 //! - エラーは固定語彙の [`SnapshotError`] で、パス・errno・コンテナ ID を含めない（SEC-4）。setuid / setgid などで uid・gid の 4
 //!   値が食い違う実行は `UntrustedProcess` で拒否する。
 //! - 非 Linux は実効 UID の確実な取得・symlink / reparse point を辿らない検査・`/proc/self/fd` 相当が無いため、opt-in を `Unsupported`
 //!   で拒否する（fail-closed）。
 //!
 //! # 受容する残余
-//! - 最終名の確認と rename の間に差し替えられるのは同じ UID だけ（ディレクトリへの rename はカーネルが拒否する）。
-//!   祖先ディレクトリの差し替えは最初の open の瞬間だけの窓。file capability だけが付いた実行は uid・gid
+//! - 最終名の確認と rename の間に差し替えられるのは同じ UID だけ（置き先は実効 UID 所有で g/o 書き込み不可。ディレクトリへの rename はカーネルが拒否する）。
+//!   祖先ディレクトリの差し替えは最初の open の瞬間だけの窓（1 要素ずつ固定する歩き方は範囲外）。file capability だけが付いた実行は uid・gid
 //!   に現れず検出できない。
 //! - クラッシュで残った一時ファイル（`.<名前>.tmp.<pid>.<連番>`）は回収しない。
 //! - rename 後のディレクトリ fsync の失敗は `SyncFailed` で返すが、置き換え自体は済んでいる。

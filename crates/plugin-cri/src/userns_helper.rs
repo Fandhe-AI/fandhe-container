@@ -1,6 +1,6 @@
 //! user namespace の中で展開・削除するための再 exec helper の入口（SEC-5・OCI-1・CORE-6・REPAIR-5）。
 //!
-//! マルチスレッドの plugin-cri プロセスは core の `isolate_rootless_subordinate`（単一スレッド必須）を呼べず、範囲写像のuser
+//! マルチスレッドの plugin-cri プロセスは core の `isolate_rootless_subordinate`（単一スレッド必須）を呼べず、範囲写像の user
 //! namespace に入れない。そこで plugin-cri 自身（`/proc/self/exe`）を固定の隠し引数 [`USERNS_HELPER_ARG`] で再 exec した単一スレッドの
 //! helper を作る。本モジュールが提供するのは次の 6 点:
 //! - 入口の振り分け: `main.rs` の先頭で第 1 引数が [`USERNS_HELPER_ARG`] なら [`run_helper_main`] へ渡す（tokio を起動しない）
@@ -8,14 +8,14 @@
 //! - namespace への参加: `helper`（Linux のみ。dumpable を落とし、fd を閉じ、`Threads: 1` を確かめて参加する）
 //! - 結果の返却: [`wire`]（OS 非依存の固定長 frame。上限検査・固定語彙のエラー）
 //! - 削除モード（H3）: `helper` が親ディレクトリ fd の直下の固定名の木を名前空間の中で消し、`remover`（Linux x86_64 / aarch64）
-//!   がcri の注入点 `SubordinateTreeRemover` の本番実装として上限・期限・回収を持つ
+//!   が cri の注入点 `SubordinateTreeRemover` の本番実装として上限・期限・回収を持つ
 //! - 展開モード（OCI-1・OCI-2）: `launcher` の `run_extract_bounded` が展開要求の frame の後に blob の fd を `SCM_RIGHTS` で送り、`helper`
 //!   が参加の後に blob を再検証して oci の `extract_image_layers_confined_in` で展開する。`extractor` が cri
-//!   の注入点`SubordinateLayerExtractor` の本番実装として `run_extract_bounded` を呼ぶ（枠・期限・回収は `slots`
+//!   の注入点 `SubordinateLayerExtractor` の本番実装として `run_extract_bounded` を呼ぶ（枠・期限・回収は `slots`
 //!   で削除器と共通の処理を別インスタンスで持つ）
 //!
 //! 未配線（REPAIR-3）: CI への組み込み（H7・#4802）は未。範囲写像の行は `ChownInUserNamespace` + `PreserveIfChowned`（create は 0700
-//! のbundle を祖先として helper へ渡す）。削除・展開は cri の pull・create へ配線済み。設計は `docs/design/userns-extract-helper.md`。
+//! の bundle を祖先として helper へ渡す）。削除・展開は cri の pull・create へ配線済み。設計は `docs/design/userns-extract-helper.md`。
 
 pub mod wire;
 

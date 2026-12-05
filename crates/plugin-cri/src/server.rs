@@ -1,13 +1,13 @@
 //! CRI `RuntimeService` と `ImageService` を同じ UDS 上の gRPC でサーブする（TASK-114.3.1・PLUG-1・PLUG-2・PLUG-12・CRI-2・CRI-3）。
 //!
 //! 呼び出し元は `main.rs` の `Serve`。`adapter::CriPluginBackends` が組み立てた `CriRuntimeService`・`CriImageService` を同じ router に載せ、
-//! `fandhe-container-plugin::grpc` の `UdsIncoming`（accept 直後・最初の read より前に peer UID を検証。別 UID は切断）と`serve_router`
-//! に載せる。クライアント（core 側）は `connect_uds_channel` で接続する。peer UID の検証は listener 単位のため`ImageService`
+//! `fandhe-container-plugin::grpc` の `UdsIncoming`（accept 直後・最初の read より前に peer UID を検証。別 UID は切断）と `serve_router`
+//! に載せる。クライアント（core 側）は `connect_uds_channel` で接続する。peer UID の検証は listener 単位のため `ImageService`
 //! も対象になる。gRPC は TCP で待ち受けない（`streaming` の loopback TCP のサーバーは別）。socket
 //! の配置検証（所有者・0700・symlink・`sun_path` 長・既存パスの拒否）は `UdsListener::bind` に一本化し、
 //! 本モジュールは再実装しない。
 //!
-//! 契約: メッセージ上限は `GRPC_MAX_MESSAGE_BYTES` を両方向に設定し、要求の期限・同時接続数・ヘッダ上限は`GrpcServerConfig`
+//! 契約: メッセージ上限は `GRPC_MAX_MESSAGE_BYTES` を両方向に設定し、要求の期限・同時接続数・ヘッダ上限は `GrpcServerConfig`
 //! に従う（REPAIR-5）。`UdsIncoming::new` は tokio ランタイムの内側で呼ぶ必要があるため [`serve`] は async。未実装（REPAIR-3）
 //! と停止の契約（CRI-1・REPAIR-5）の詳細は [`serve_with_audit`] の doc。
 
@@ -67,7 +67,7 @@ pub async fn serve_with_images<F: Future<Output = ()>>(
 ///
 /// 停止の契約（CRI-1・REPAIR-5）: `shutdown` の完了で次の順に止まる。(1) listener を即座に閉じる（`StopOnShutdown`。tonic
 /// は接続のドレインが終わるまで incoming を持つため、そのままでは停止中の新しい connect が積まれる）。閉じると
-/// `UdsListener::drop` が bind 時の dev/ino と一致するsocket だけを検証済みディレクトリの fd 基点で unlink
+/// `UdsListener::drop` が bind 時の dev/ino と一致する socket だけを検証済みディレクトリの fd 基点で unlink
 /// する（パスの再解決をしない。PLUG-12）。(2) tonic の graceful 停止で実行中の RPC の完了を待つ。
 /// (3) `config` の shutdown 猶予を過ぎたら接続を強制的に閉じ、`TIMEOUT` を返す（結果不明の RPC
 /// の記録は再起動時の照合表で扱う）。インスタンスロックは fd の close で外れ、

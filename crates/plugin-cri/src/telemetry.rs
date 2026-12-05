@@ -1,13 +1,13 @@
 //! 稼働中の可観測性出力（peer 認証の拒否の監査行と CRI 操作の件数・レイテンシ。SEC-4・REPAIR-4・REPAIR-5）。
 //!
 //! 呼び出し元は `server::serve`（監査の配送）と `main.rs`（操作統計の定期出力）。`fandhe-container-plugin` の
-//! `JsonLinesPeerAuthObserver`はメモリへ積むだけで出力しないため、受付の外（別 task）で回収し、有限キュー経由で専用 thread が
-//! stderr へ JSON Linesで書く。受付処理（`on_rejection`）は短い mutex の取得とメモリへの追記だけで、I/O をしない。
+//! `JsonLinesPeerAuthObserver` はメモリへ積むだけで出力しないため、受付の外（別 task）で回収し、有限キュー経由で専用 thread が
+//! stderr へ JSON Lines で書く。受付処理（`on_rejection`）は短い mutex の取得とメモリへの追記だけで、I/O をしない。
 //! ストリーミングサーバーの接続の件数（`cri.streaming.*`）は共有記録器に載り、異常の構造化行（`cri_streaming_connection`。
-//! 2のべき乗の累計でのみ出す）もこの sink へ出る（`streaming::connection_observer`。CRI-6）。
+//! 2 のべき乗の累計でのみ出す）もこの sink へ出る（`streaming::connection_observer`。CRI-6）。
 //!
 //! - 監査の永続化（SEC-4・PLUG-12）は [`PeerAuditForwarder`]、スナップショットファイル（CRI-6・REPAIR-4・REPAIR-5・SEC-4。
-//!   設計は`docs/design/cri-op-stats-export.md` の案 C）は [`OpStatsFileSink`] の doc。
+//!   設計は `docs/design/cri-op-stats-export.md` の案 C）は [`OpStatsFileSink`] の doc。
 //! - 未実装（REPAIR-3）: Prometheus / OpenMetrics 形式の公開口は未対応（形式は stderr と同じ JSON Lines のまま）。
 //!   監視基盤の要件が出たら再評価する（`docs/design/cri-op-stats-export.md` 7 章。CRI-6・REPAIR-4）
 
@@ -156,10 +156,10 @@ pub fn plugin_peer_rejection(reason: PeerAuthRejectReason) -> PluginPeerRejectio
 /// 構造化行（固定語彙のみ）で `notices` へ残す。判定（接続の切断）は記録の成否に影響されない（fail-closed）。
 ///
 /// 永続化: 拒否は stderr の JSON Lines に加えて、型つきの `AuditRecord`（層 `plugin_peer`）を core の `AuditSink`（本番は `ControlAuditRelay`
-/// →`FileAuditSink`。`<状態ルート>/@audit.log`）へ 1 件ずつ渡す。フック（`on_rejection`）では有界キューへ `try_send` するだけで I/O
+/// → `FileAuditSink`。`<状態ルート>/@audit.log`）へ 1 件ずつ渡す。フック（`on_rejection`）では有界キューへ `try_send` するだけで I/O
 /// をしない（`plugin-backend-wiring.md` 4.7 の「フックでは I/O をしない・有界バッファ・書き込み失敗を黙って捨てない」
 /// と同じ趣旨。ただし文字列回収ではなく型つきの記録を直接渡し、JSON 行の読み直しを避ける。REPAIR-2）。永続化経路は
-/// Linux 限定（`ControlAuditRelay` が Linux 限定、非 Linux の `FileAuditSink` は #2430 の判断待ち）。非 Linux では`PeerAuditForwarder`
+/// Linux 限定（`ControlAuditRelay` が Linux 限定、非 Linux の `FileAuditSink` は #2430 の判断待ち）。非 Linux では `PeerAuditForwarder`
 /// を渡さず、拒否は stderr にだけ残る。
 pub struct PeerAuditForwarder {
     tx: std::sync::mpsc::SyncSender<AuditRecord>,
@@ -511,13 +511,12 @@ struct FileSinkInner {
 /// ブロックしない。前の書き込みが終わっていなければその周期は飛ばして数える（同時に抱えるスナップショットは高々 1 つ）。
 ///
 /// 失敗（上限超過・書き込み失敗）と飛ばしは黙って捨てず、固定語彙の 1 行（パス・errno・コンテナ ID を含めない）を
-/// `notices`（本番は stderr の [`LineSink`]）へ残す。呼び出し元は `main.rs`が `spawn` し、
+/// `notices`（本番は stderr の [`LineSink`]）へ残す。呼び出し元は `main.rs` が `spawn` し、
 /// [`op_stats_export_loop_with`] へ渡す（`--op-stats-file` 指定時のみ。停止時は [`write_final_snapshot`] が最後の 1 回を書く）。
 ///
 /// 1 周期分の操作統計（記録器ごとのブロックを CRI → ライフサイクル → oci の順に連結。版のヘッダ行は付けない）を専用
-/// thread が`SnapshotTarget::replace` で原子的に置き換える。失敗・飛ばしは `op_stats_file_failed` / `op_stats_file_skipped`
-/// の固定語彙の行で残す。`main.rs` へは `--op-stats-file` で結線済みで、指定時だけ開き、停止時は期限つきで最後の 1
-/// 回を書く。本番は CRI 記録器・ライフサイクル記録器・oci 専用記録器の 3 つで、1 周期に `op_stats_meta` 行が 3
+/// thread が `SnapshotTarget::replace` で原子的に置き換える。失敗・飛ばしは `op_stats_file_failed` / `op_stats_file_skipped`
+/// の固定語彙の行で残す。本番は CRI 記録器・ライフサイクル記録器・oci 専用記録器の 3 つで、1 周期に `op_stats_meta` 行が 3
 /// 行出る（この順）。
 #[derive(Clone)]
 pub struct OpStatsFileSink {
@@ -757,7 +756,7 @@ pub async fn op_stats_export_loop_many(recorders: Vec<Arc<OpRecorder>>, period: 
 }
 
 /// [`op_stats_export_loop_many`] の出力先を差し替えられる版。`file` が `Some` なら、同じ周期の内容をスナップショットファイルへも
-/// 渡す。`None` の挙動は `op_stats_export_loop_many` と同じ。`main.rs`は、`--op-stats-file` が
+/// 渡す。`None` の挙動は `op_stats_export_loop_many` と同じ。`main.rs` は、`--op-stats-file` が
 /// 有効なときに [`spawn_op_stats_file_sink`] した sink をここへ渡す。
 pub async fn op_stats_export_loop_with(
     recorders: Vec<Arc<OpRecorder>>,

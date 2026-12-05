@@ -13,12 +13,12 @@
 //! 共有 fixture `crates/core/testdata/image_ref_key_cases.txt` を両 crate の単体試験が照合して抑える。
 //!
 //! # 参照キーの形式
-//! 新形式（SHA-256）のキーだけを書く。scope は開いた状態ストアの `host_state_root()` の SHA-256 の先頭 32 桁で、CLI の `state_scope` と同じ規則。
+//! 新形式（SHA-256）のキーだけを書き、旧形式（FNV）と旧 scope の読み戻しは持たない。scope は開いた状態ストアの `host_state_root()` の SHA-256 の先頭 32 桁で、CLI の `state_scope` と同じ規則。
 //!
 //! # config から manifest への解決
 //! 参照テーブルのキーは platform manifest の digest だが、CRI が持つのは image ID（config digest）である。
 //! [`resolve_manifest`] が在庫を 1 回だけ排他して引き、`config == image ID` の manifest を digest の昇順で先頭から選ぶ
-//! （展開済み rootfs は image ID が鍵なのでどれでも同じ）。無ければ `NotFound`（fail-closed）。
+//! （展開済み rootfs は image ID が鍵なのでどれでも同じ。`RemoveImage` 側は同じ config を持つ全 manifest の参照を見る）。無ければ `NotFound`（fail-closed）。
 //!
 //! # 残余（REPAIR-3）
 //! register の後・bind の前のクラッシュで残った未確定の参照と、delete が解除できずに残した確定済みの参照を回収する経路

@@ -241,6 +241,38 @@ fn cri2_sup7_4946_mid_line_drop_passes_one_empty_dropped() {
     assert_eq!(ev.try_iter().collect::<VecDeque<_>>(), want);
 }
 
+/// CRI-2・SUP-7: 終端の来なかった行の後の行頭を満杯で捨てたら、前の行を `Dropped` で閉じる（`P` だけの行を残さない）。
+#[test]
+fn cri2_sup7_4946_dropped_line_head_closes_unterminated_line() {
+    let (inner, ev, release) = Gated::new(None, None);
+    let q = QueuedLogSink::new(inner, "test");
+    let ok = Ok(SinkOutcome::Accepted);
+    let a = part(0, PartEnd::Continued, t(0));
+    assert_eq!(q.append_part_outcome(StreamKind::Stdout, b"a", a), ok);
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    let k = vec![b'e'; K];
+    for i in 1..=3 {
+        let e = part(0, PartEnd::Lf, t(i));
+        assert_eq!(q.append_part_outcome(StreamKind::Stderr, &k, e), ok);
+    }
+    // stdout の "a" の行は終端が来ないまま次の行頭が満杯で捨てられる。
+    let b = part(0, PartEnd::Lf, t(4));
+    assert_eq!(q.append_part_outcome(StreamKind::Stdout, &k, b), FULL);
+    drop(release);
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
+    let rest: Vec<Ev> = ev.try_iter().collect();
+    let closed = Ev::Part {
+        index: 1,
+        end: PartEnd::Dropped,
+        bytes: Vec::new(),
+        head: b"a".to_vec(),
+        at: t(4),
+    };
+    assert_eq!(rest.get(3), Some(&closed));
+    assert_eq!(rest.get(4), Some(&Ev::Flush));
+    assert_eq!(rest.len(), 5);
+}
+
 /// SUP-7・REPAIR-4: 記録先の最初の `Err` で失敗状態に固定し、列を捨てて失った行を重複なく数える。
 #[test]
 fn sup7_4946_inner_failure_is_fixed() {

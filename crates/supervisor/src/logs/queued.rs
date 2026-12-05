@@ -239,12 +239,11 @@ impl QueuedLogSink {
         if let Some(code) = st.failed {
             return Err(failed_error(code));
         }
-        // 行の頭では前の行の状態を捨てる（終端の来なかった前の行は記録先が行頭で閉じる）。
-        let mut s = if starts_line {
-            StreamState::default()
-        } else {
-            st.streams.get(i).copied().unwrap_or_default()
-        };
+        let mut s = st.streams.get(i).copied().unwrap_or_default();
+        // 終端の来なかった前の行（`line_open`）は、行頭を受理すれば記録先が行頭で閉じ、捨てれば `drop_part` が閉じる。
+        if starts_line {
+            s.skipping = false;
+        }
         if st.closed {
             if !s.skipping {
                 st.dropped_lines = st.dropped_lines.saturating_add(1);

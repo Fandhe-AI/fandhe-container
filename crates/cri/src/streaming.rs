@@ -2,24 +2,18 @@
 //!
 //! `Exec`・`Attach`・`PortForward` の RPC 自体はデータを流さず、kubelet / apiserver が後から HTTP で接続する
 //! 「ストリーミングサーバーの URL」を返すだけである。本モジュールはその URL の発行（[`StreamingUrlIssuer`]）と、
-//! URL を受ける HTTP/1.1 サーバー（[`StreamingServer`]）の土台を持つ。呼び出し元は
-//! `runtime_service::CriRuntimeService` の `exec`・`attach`・`port_forward`（`with_streaming` で注入したときだけ）と、
-//! サーバーを起動して注入する `fandhe-container-plugin-cri` の `streaming`（#3754）。
+//! URL を受ける HTTP/1.1 サーバー（[`StreamingServer`]）の土台を持つ。呼び出し元は `CriRuntimeService` の `exec`・`attach`・
+//! `port_forward`（`with_streaming` で注入したときだけ）と、サーバーを起動して注入する plugin-cri の `streaming`。
 //!
 //! ## 未実装（REPAIR-3）
 //!
-//! 結線していない種別（[`StreamHandler::wiring`] が答えない種別）の URL は発行しない。RPC は [`StreamingUrlIssuer::require_wired`] で
-//! `UNIMPLEMENTED` になり、URL を返してから HTTP の 501 にする形にはしない。多層防御として、有効なトークンへの要求でハンドラが
-//! 無い種別は [`NotImplementedHandler`] が `501 Not Implemented` を返す（issuer を経る通常の経路では到達しない）。
+//! 結線していない種別（[`StreamHandler::wiring`] が答えない種別）の URL は発行せず、RPC は [`StreamingUrlIssuer::require_wired`] で
+//! `UNIMPLEMENTED` になる。多層防御として、有効なトークンへの要求でハンドラが無い種別は [`NotImplementedHandler`] が `501 Not Implemented` を返す。
 //!
-//! - Attach（TASK-63.3）: SPDY/3.1 の codec（[`spdy`]）・remotecommand の交渉（[`remotecommand`]）・セッション（[`attach`]）は実装済み。
-//!   stdio を渡す本番の `attach::AttachBackend` は plugin-cri が注入した構成だけ結線する（Linux は `streaming::supervisor_attach`〔kind 9 の tap と fd〕、
-//!   非 Linux は読み取り専用の `streaming::log_attach`〔回転ログの follow〕。実機の通しは plugin-cri の `tests/cri_attach_real.rs`）。
-//! - Exec（TASK-63.2）: [`exec::ExecStreamHandler`] が同じ codec・交渉で実装済み。stdio を持つ起動役 [`exec::ExecStreamLauncher`] の本番の実装は
-//!   plugin-cri の `streaming::exec_launcher`（supervisor の `stream-exec` helper 経由）で、Linux で注入した構成だけ結線する（実機の通しは `tests/cri_exec_real.rs`）。
-//! - PortForward（TASK-63.4）: NODE ネットワークの pod だけ plugin-cri が本番の dialer を注入する。POD ネットワークの pod は、`supports_pod_network` が真の
-//!   dialer を注入した構成（本番は plugin-cri の保持役のある構成の `PodNetnsDialer`）だけ結線し、それ以外は `UNIMPLEMENTED`（#3755）。
-//! - backend・起動役を注入しない構成（`with_streaming` の無い構成・非 Linux の Exec など）では、RPC は URL を返さず `UNIMPLEMENTED` のまま。
+//! - Attach（TASK-63.3）・Exec（TASK-63.2）: codec・交渉・セッションは実装済み。stdio を渡す backend・起動役は plugin-cri が注入した構成だけ結線する
+//! - PortForward（TASK-63.4）: NODE ネットワークの pod だけ本番の dialer を注入する。POD ネットワークの pod は `supports_pod_network` が真の
+//!   dialer を注入した構成だけ結線し、それ以外は `UNIMPLEMENTED`（#3755）
+//! - backend・起動役を注入しない構成（`with_streaming` の無い構成・非 Linux の Exec など）では、RPC は URL を返さず `UNIMPLEMENTED` のまま
 //!
 //! ## 安全側の既定
 //!

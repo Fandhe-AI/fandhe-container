@@ -1,11 +1,11 @@
-//! k8s の remotecommand サブプロトコル（`*.channel.k8s.io`）の交渉と、ストリームの割り当て（CRI-6・TASK-63.3・#681）。
+//! k8s の remotecommand サブプロトコル（`*.channel.k8s.io`）の交渉と、ストリームの割り当て（CRI-6・TASK-63.3）。
 //!
 //! kubelet / crictl は `Attach`・`Exec` の URL へ `Upgrade: SPDY/3.1` と `X-Stream-Protocol-Version` を付けて
 //! 接続し、101 の後に SPDY のストリームを `streamtype` ヘッダで error / stdin / stdout / stderr / resize として
 //! 開く。本モジュールは HTTP 層の交渉（[`negotiate`]・[`upgrade_response`]）、ストリームの種別
 //! （[`StreamType`]）、error ストリームへ書く `metav1.Status` の JSON（[`status_success`]・[`status_failure`]）、
 //! resize の JSON の読み取り（[`ResizeParser`]）を持つ純粋な部品で、IO は持たない。呼び出し元は
-//! `streaming::attach`（Attach）と、将来の Exec（#680）。SPDY のフレームは `streaming::spdy` が扱う。
+//! `streaming::attach`（Attach）と `streaming::exec`（Exec）。SPDY のフレームは `streaming::spdy` が扱う。
 //!
 //! ## 対応するサブプロトコル
 //!
@@ -14,7 +14,7 @@
 //! （`channel.k8s.io`。既知の不具合つき）と WebSocket（`v5.channel.k8s.io` 等）は扱わない（#678 の判断）。
 //! 一次情報: kubernetes/kubernetes の `staging/src/k8s.io/apimachinery/pkg/util/remotecommand/constants.go`・
 //! `cri-streaming/pkg/streaming/remotecommand/httpstream.go`・`apimachinery/.../httpstream/httpstream.go`
-//! （2026-11-02 に master を確認）。
+//! （master で確認）。
 
 use std::time::Duration;
 

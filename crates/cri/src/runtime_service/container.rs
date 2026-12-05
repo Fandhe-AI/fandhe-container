@@ -291,32 +291,25 @@ impl ContainerRecord {
         start_stdin_mode(&self.config)
     }
 
-    /// ContainerStatus 応答用の変換（CRI-1・TASK-58.3・#435）。
+    /// ContainerStatus 応答用の変換（CRI-1・TASK-58.3）。
     ///
-    /// labels・annotations・mounts は保持した値を無改変で返す。`log_path` は結合済みの絶対パス（`resolved_log_path`。
-    /// containerd と同じ。kubelet の GetContainerLogs と crictl logs が直接開く）があればそれ、無ければ保持した値を返す。`envs`・`command`・`args` は
-    /// 応答項目に無く（秘密値が入り得る）、返さない。`exit_code` は実行層が報告した値（不明は 0）、
-    /// `reason` は `exit_reason` で導く（`Completed`・`Error`・`OOMKilled`）。
+    /// labels・annotations・mounts は保持した値を無改変で返す。`log_path` は結合済みの絶対パス（`resolved_log_path`）が
+    /// あればそれ、無ければ保持した値を返す。`envs`・`command`・`args` は秘密値が入り得るため返さない。
+    /// `exit_code` は実行層が報告した値（不明は 0）、`reason` は `exit_reason` で導く（`Completed`・`Error`・`OOMKilled`）。
     ///
-    /// - `image`（#2901）: CreateContainer 時に在庫から得た `repo_tags[0]` があれば、containerd と同じく新しい `ImageSpec`
-    ///   （`image` のみ。annotations・`user_specified_image` は落ちる）に置き換える。タグが無い・報告の無い経路は `config.image` のまま。
-    ///   containerd b7a2526 の `container_status.go` L65 は Status のたびに在庫を引くが、本実装は create 時のスナップショット。
-    ///   `to_summary`（ListContainers）は containerd の `toCRIContainer` と同じく置き換えず `config.image` を返す。
+    /// - `image`: CreateContainer 時に在庫から得た `repo_tags[0]` があれば、新しい `ImageSpec`（`image` のみ）に置き換える。
+    ///   タグが無い・報告の無い経路は `config.image` のまま。Status のたびに在庫を引く containerd と違い create 時の
+    ///   スナップショット。`to_summary`（ListContainers）は置き換えず `config.image` を返す。
     ///
     /// **方針として空の項目と未実装の明示（REPAIR-3・CRI-2）**:
-    /// - `image_ref`・`image_id`（#2831）: `BundleProvider` が報告した CreateContainer 時の解決結果を返す。
-    ///   `image_id` は image ID（`sha256:<config digest>`。`PullImageResponse.image_ref` と同じ）、`image_ref` は在庫の
-    ///   `repo_digests[0]`（無ければ image ID。multi-arch のタグ pull では index digest で containerd と同じ。#2969）。報告の無い経路（スタブ・外部 bundle）は両方空（digest を推測しない。
-    ///   containerd は空を返さない本リポ固有の挙動）。containerd b7a2526 は Status の時点で在庫を引き直すが、
-    ///   本実装は create 時のスナップショットを返し続ける（既知の差。`docs/design/cri-config-acceptance.md`）。
-    /// - `user`: 実行層の経路で `BundleProvider` が報告した config.json の `process.user`（起動時に適用する値。
-    ///   `applied_user`）を返す。報告の無い経路（スタブ等）と、補助グループが空で実プロセスのグループと一致を保証できない場合は `None`。`supplemental_groups` は重複除去後の最終の
-    ///   集合で、主 gid は自動では含めない（containerd は含めることがある既知の差）。`stop_signal` は実際に
-    ///   stop で使う解決済みの値（#2771）。
-    /// - `message`: 常に空（決定。#2901）。containerd が書くのは start 失敗の `retErr.Error()` だけで、実行層の応答文字列を
-    ///   外へ出さない方針に合わない。OOM でも空。
-    /// - `info`（verbose）: 常に空（決定。#2901）。containerd の `info` は config（envs）・OCI spec（ホストパス）等で、
-    ///   内部のパス・構成を出さない方針に合わない。将来値を入れる場合も、キーは `"info"` の 1 つで値は JSON 文字列とする。
+    /// - `image_ref`・`image_id`: `BundleProvider` が報告した CreateContainer 時の解決結果を返す。`image_id` は
+    ///   `sha256:<config digest>`、`image_ref` は在庫の `repo_digests[0]`（無ければ image ID）。報告の無い経路
+    ///   （スタブ・外部 bundle）は両方空（digest を推測しない）。create 時のスナップショットを返し続ける
+    /// - `user`: `BundleProvider` が報告した config.json の `process.user`（`applied_user`）。報告の無い経路と、
+    ///   補助グループが空で実プロセスと一致を保証できない場合は `None`。`supplemental_groups` は重複除去後の最終の集合で、
+    ///   主 gid は含めない。`stop_signal` は stop で使う解決済みの値
+    /// - `message`・`info`: 常に空（実行層の応答文字列や内部のパス・構成を出さない方針。OOM でも空）。
+    ///   将来値を入れる場合も、キーは `"info"` の 1 つで値は JSON 文字列とする
     ///
     /// 差の詳細は `docs/design/cri-config-acceptance.md`。
     pub(super) fn to_status(&self, id: &str) -> v1::ContainerStatus {

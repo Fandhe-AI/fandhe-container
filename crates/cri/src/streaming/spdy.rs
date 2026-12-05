@@ -1,32 +1,28 @@
-//! SPDY/3.1 のフレーム codec（CRI-6・TASK-63.3・#681。設計記録は `docs/design/cri-streaming-server.md`）。
+//! SPDY/3.1 のフレーム codec（CRI-6・TASK-63.3。設計記録は `docs/design/cri-streaming-server.md`）。
 //!
 //! kubelet / crictl が `Attach`・`Exec`・`PortForward` で使う Upgrade 後のワイヤー形式（`Upgrade: SPDY/3.1`）を、
-//! バイト列と型付きの [`Frame`] の間で変換する。呼び出し元は `streaming::attach` のセッションと、将来の Exec
-//! （#680）・PortForward（#682）。HTTP の Upgrade・`streamType` の割り当て・k8s のサブプロトコルは
-//! `streaming::remotecommand` が持ち、本モジュールは SPDY の層だけを扱う。
+//! バイト列と型付きの [`Frame`] の間で変換する。呼び出し元は `streaming::attach`・`exec`・`port_forward` のセッション。
+//! HTTP の Upgrade・`streamType` の割り当て・k8s のサブプロトコルは `streaming::remotecommand` が持ち、本モジュールは SPDY の層だけを扱う。
 //!
 //! ## 形式（SPDY/3 draft。SPDY/3.1 もフレームの版は 3）
 //!
 //! - 制御フレーム: `1 | version(15) | type(16) | flags(8) | length(24) | payload`
 //! - データフレーム: `0 | stream-id(31) | flags(8) | length(24) | payload`
-//! - ヘッダブロック: `count(32)` の後に `name-len(32) name value-len(32) value` を繰り返し、
-//!   送信方向ごとにセッション全体で 1 つの zlib ストリーム（SPDY/3 の辞書つき）で圧縮する。
-//!   ブロックごとに `Z_SYNC_FLUSH` で区切る。複数値は NUL 区切りで 1 つの値に入れる。
-//! - 一次情報: moby/spdystream の `spdy/read.go`・`write.go`（commit c59e5d73daa301bde452ea77545bdf51e32554a2）で
-//!   バイト配置を確認した。Python の zlib（辞書つき）が作ったブロックを復号する試験で他実装との互換を固定している
+//! - ヘッダブロック: `count(32)` の後に `name-len(32) name value-len(32) value` を繰り返し、送信方向ごとにセッション全体で
+//!   1 つの zlib ストリーム（SPDY/3 の辞書つき）で圧縮する。ブロックごとに `Z_SYNC_FLUSH` で区切り、複数値は NUL 区切りで 1 つの値に入れる
+//! - 一次情報: moby/spdystream の `spdy/read.go`・`write.go` で確認し、Python の zlib（辞書つき）のブロックを復号する試験で互換を固定している
 //!
 //! ## 安全側の上限（外部入力。REPAIR-5）
 //!
-//! フレーム長（[`MAX_INCOMING_PAYLOAD`]）は確保の前に検査する。ヘッダブロックは展開後のサイズ
-//! （[`MAX_HEADER_BLOCK`]）・組数（[`MAX_HEADER_COUNT`]）に上限があり、zlib bomb は上限に達した時点で拒否する。
-//! 違反はすべて [`SpdyError`] になり、呼び出し側が GOAWAY で接続を閉じる（部分的に解釈して続行しない）。
+//! フレーム長（[`MAX_INCOMING_PAYLOAD`]）は確保の前に検査する。ヘッダブロックは展開後のサイズ（[`MAX_HEADER_BLOCK`]）・組数
+//! （[`MAX_HEADER_COUNT`]）に上限があり、zlib bomb は上限に達した時点で拒否する。違反はすべて [`SpdyError`] になり、
+//! 呼び出し側が GOAWAY で接続を閉じる（部分的に解釈して続行しない）。
 //!
 //! ## flow control を送信側で強制しない（draft からの意図的な逸脱）
 //!
-//! SPDY/3.1 は窓（既定 64 KiB）を超える DATA の送信を禁じる。しかし実際のクライアント（client-go が使う
-//! moby/spdystream）は flow control を実装せず、WINDOW_UPDATE を送らず、受け取っても「unhandled frame type」として
-//! 捨てる。窓を強制すると 64 KiB を送った時点で永久に止まるため、本実装は WINDOW_UPDATE と SETTINGS を
-//! 受理して無視し、DATA の送信を窓で止めない。代わりに送信側の滞留はセッションの出力バッファ上限で、
+//! SPDY/3.1 は窓（既定 64 KiB）を超える DATA の送信を禁じる。しかし実際のクライアント（client-go が使う moby/spdystream）は
+//! WINDOW_UPDATE を送らず、受け取っても捨てるため、窓を強制すると 64 KiB で永久に止まる。本実装は WINDOW_UPDATE と SETTINGS を受理して
+//! 無視し、DATA の送信を窓で止めない。代わりに送信側の滞留はセッションの出力バッファ上限で、
 //! 受信側の滞留は stdin の滞留上限（`attach.rs`）で有界にする。
 
 use std::fmt;

@@ -141,7 +141,7 @@ fn exec_request(container_id: &str) -> v1::ExecRequest {
 }
 
 /// 結線した種別の有効なトークンに `200 OK` と種別名の本文を返すテスト用ハンドラ。
-/// 200 は、有効なトークンがハンドラへ届いた証拠になる（#3753・REPAIR-3。以前は 501 で代用していた）。
+/// 200 は、有効なトークンがハンドラへ届いた証拠になる（#3753・REPAIR-3）。
 struct AcceptHandler {
     wiring: StreamWiring,
 }

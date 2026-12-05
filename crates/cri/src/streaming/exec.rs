@@ -1,34 +1,29 @@
 //! Exec のストリーミング本体（SPDY/3.1 上の Kubernetes remotecommand v4・v3・v2。
-//! CRI-6・TASK-63.2・#680・REPAIR-2・REPAIR-5・REPAIR-4。設計記録は `docs/design/cri-streaming-server.md`）。
+//! CRI-6・TASK-63.2・REPAIR-2・REPAIR-4・REPAIR-5。設計記録は `docs/design/cri-streaming-server.md`）。
 //!
-//! [`ExecStreamHandler`] は [`super::StreamHandler`] の実装で、[`super::StreamDispatcher::with_exec`] で登録する
-//! （単独で `StreamingServer::bind_with_handler` に渡してもよい）。トークンの照合に成功した `Exec` の要求を受け、
-//! HTTP/1.1 Upgrade（`SPDY/3.1`）で 101 を返したあと、error・stdin・stdout・stderr（tty なら resize）の各ストリームを
-//! 受け付け、注入された [`ExecStreamLauncher`] が返す stdio とクライアントの間で双方向に中継する。
-//! SPDY のフレーム codec（[`super::spdy`]）・握手と版の選択・`streamtype` の割り当て・Status・resize の解析・
-//! 期限（[`super::remotecommand`]）は Attach（#681）と共通で、本モジュールは Exec 固有の起動・終了コードの
-//! 通知・stdin の滞留の扱いだけを持つ。
+//! [`ExecStreamHandler`] は [`super::StreamHandler`] の実装で、[`super::StreamDispatcher::with_exec`] で登録する。
+//! トークンの照合に成功した `Exec` の要求を受け、HTTP/1.1 Upgrade（`SPDY/3.1`）で 101 を返したあと、
+//! error・stdin・stdout・stderr（tty なら resize）の各ストリームを受け付け、注入された [`ExecStreamLauncher`] が返す
+//! stdio とクライアントの間で双方向に中継する。SPDY の codec（[`super::spdy`]）・握手と版の選択・Status・resize の解析・
+//! 期限（[`super::remotecommand`]）は Attach と共通で、本モジュールは Exec 固有の起動・終了コードの通知・stdin の滞留の扱いだけを持つ。
 //!
 //! ## 未実装（REPAIR-3）
 //!
-//! [`ExecStreamLauncher`] の本番の実装は plugin-cri の `streaming::exec_launcher`（supervisor の `stream-exec` helper 経由。
-//! #3761・PLUG-1）にあり、本 crate には置かない。本番は tty を宣言する（#4417。[`ExecStreamHandler::without_tty`] は tty を扱えない起動役向けの opt-out）が、相対 `argv[0]` も断る（[`ExecStreamHandler::absolute_command_only`]）。
-//! WebSocket（`v5.channel.k8s.io`）も未対応。
+//! [`ExecStreamLauncher`] の本番の実装は plugin-cri の `streaming::exec_launcher`（supervisor の `stream-exec` helper 経由。PLUG-1）にあり、
+//! 本 crate には置かない。本番は tty を宣言し（[`ExecStreamHandler::without_tty`] は tty を扱えない起動役向けの opt-out）、
+//! 相対 `argv[0]` も断る（[`ExecStreamHandler::absolute_command_only`]）。WebSocket（`v5.channel.k8s.io`）も未対応。
 //!
-//! ## プロトコルの要点（kubernetes v1.34 の kubelet / apimachinery と moby/spdystream で確認）
+//! ## プロトコルの要点
 //!
 //! - 交渉: [`super::remotecommand::negotiate`]（v4・v3・v2。クライアントの提示順で最初に対応する版）
-//! - ストリーム: ヘッダ `streamtype` で種別を決める。保存済みの `ExecRequest` が求める組
-//!   （[`StreamOptions::expected`]）だけを受け付け、想定外・重複は RST_STREAM で拒否する
-//!   クライアントが RST_STREAM で閉じた stdin・stdout・stderr・error・resize は、以後その ID へ DATA・FIN を送らず、
-//!   stdout・stderr の読み手は解放する（SPDY/3 §2.3.7。CRI-6・TASK-63.2）
-//! - 計装: セッションの結果・所要時間と backend・通信路の読み書きの成否を [`CriOpRecorder`] へ渡す
-//!   （[`ExecStreamHandler::with_recorder`]。REPAIR-4）
-//! - 終了の通知: error ストリームへ書く。v4 は `metav1.Status` の JSON（成功は `Success`、非 0 は
-//!   `NonZeroExitCode` と `ExitCode` の cause）。v3・v2 は成功時に何も書かず、非 0 は終了コードの文
-//! - フロー制御: moby/spdystream は WINDOW_UPDATE を送らず、受けても無視する。したがってこちらも送信窓に従わず、
-//!   受信した WINDOW_UPDATE・SETTINGS・HEADERS は読み捨てる（従うと Go のクライアントと 64 KiB で詰まる）。
-//!   代わりに送信キューの上限（[`MAX_SEND_QUEUE_BYTES`]）と stdin の書き込み待ちで背圧を TCP に任せる
+//! - ストリーム: ヘッダ `streamtype` で種別を決め、保存済みの `ExecRequest` が求める組（[`StreamOptions::expected`]）だけを
+//!   受け付け、想定外・重複は RST_STREAM で拒否する。クライアントが RST_STREAM で閉じたストリームへは以後 DATA・FIN を送らず、
+//!   stdout・stderr の読み手は解放する（SPDY/3 §2.3.7）
+//! - 終了の通知: error ストリームへ書く。v4 は `metav1.Status` の JSON（成功は `Success`、非 0 は `NonZeroExitCode` と `ExitCode` の cause）。
+//!   v3・v2 は成功時に何も書かず、非 0 は終了コードの文
+//! - フロー制御: moby/spdystream は WINDOW_UPDATE を送らず受けても無視するため、こちらも送信窓に従わず受信した WINDOW_UPDATE・
+//!   SETTINGS・HEADERS は読み捨てる（従うと Go のクライアントと 64 KiB で詰まる）。代わりに送信キューの上限
+//!   （[`MAX_SEND_QUEUE_BYTES`]）と stdin の書き込み待ちで背圧を TCP に任せる
 
 use std::collections::VecDeque;
 use std::fmt;

@@ -1,95 +1,28 @@
-//! 起動時の sandbox 記録の再採用（R6 #2935。CRI-1・CRI-2・REPAIR-4・REPAIR-5・SEC-5。設計は
-//! `docs/design/cri-record-readoption.md`）。
+//! 起動時の sandbox・コンテナ記録の再採用（R6 #2935・R7 #2936。CRI-1・CRI-2・OCI-7・REPAIR-4・REPAIR-5・SEC-5。
+//! 設計は `docs/design/cri-record-readoption.md`）。
 //!
-//! 役割: plugin-cri の再起動で失われた `SandboxRegistry` を、記録ストア（`with_record_store` で注入）の
-//! sandbox 記録から復元する。呼び出し元は plugin-cri の `serve` が受付を始める前に 1 回だけ呼ぶ想定
-//! （本番の配線と stderr への要約行の出力は plugin-cri の `serve`。R9 #2938。実装済み）。呼び先は [`RecordStore::list`] と `record` の
-//! 厳密な復号、および保持役 provider の読み取り専用の観測（素性を持つ記録 1 件につき 1 回。R11）だけで、
-//! 実行層・`PodNetworkProvider` は呼ばない。
+//! 役割: plugin-cri の再起動で失われた `SandboxRegistry` を、記録ストア（`with_record_store` で注入）の記録から復元する。
+//! plugin-cri の `serve` が受付の開始前に `readopt_sandboxes` → `readopt_containers` → `release_stale_creates` →
+//! 孤児 bundle の回収の順で 1 回だけ呼ぶ（解放に失敗した `stale_create` の記録が残る間は bundle が孤児扱いにならないため）。
 //!
 //! 契約:
-//! - **副作用なし**: 記録のファイルを書き換えず、消さない（壊れた記録も残す。手動回収は R10）。次の Stop・Remove が
-//!   確定版を書く・消す
-//! - **registry が空であること**: 空でなければ `FAILED_PRECONDITION`。件数・保持量の上限超過や列挙の失敗・期限切れは
-//!   起動を失敗させ、registry は空のまま（途中までの登録を残さない）
-//! - **期限（REPAIR-5）**: 1 件ごとの読み取りと列挙全体の期限は [`ListBudget`]（ストア側）。復号後に全体の期限を再確認する
-//! - **計測（REPAIR-4）**: `cri.record_store_load` の標本を、採用 1 件ごとに成功、壊れた記録 1 件ごとに失敗で出す。
-//!   ID・パス・config・errno は渡さない
+//! - **副作用なし**: 記録のファイルを書き換えず消さない（壊れた記録も残す。手動回収は R10）。実行層は `state` の照会だけで、
+//!   `delete`・`stop`・`start`・`BundleProvider::release` は呼ばない。registry の `Mutex` を持ったまま照会しない
+//! - **registry が空であること**: 空でなければ `FAILED_PRECONDITION`。上限超過・列挙の失敗・期限切れは起動を失敗させ、
+//!   registry は空のまま（途中までの登録を残さない）。期限（REPAIR-5）は [`ListBudget`] で、復号後に全体の期限を再確認する
+//! - **計測（REPAIR-4）**: `cri.record_store_load` へ採用 1 件ごとに成功、壊れた記録 1 件ごとに失敗を出す（ID・パス・config・errno は渡さない）
 //!
-//! 再採用した sandbox の値（保持役は再起動で終了しているため常に `NotReady`）:
+//! sandbox: 保持役は再起動で終了しているため常に `NotReady`。`network_pending=1` は資源を作った可能性を否定できないため
+//! `network_owned=true`（回収待ち）へ倒す（fail-closed）。`pending=1` だけは保持役の起動だけが理由で、ネットワーク資源の
+//! 所有と数えない（数えると pod network provider 未注入の本番で Stop・Remove が抜けられない。H6・#2877）。
+//! 記録の pid から namespace のパスを作らず、シグナルも送らない（SEC-5）。保持役の素性（R11 #2940）は診断と終了済みの確認にだけ使う。
 //!
-//! | 記録 | 登録する値 |
-//! | ---- | ---------- |
-//! | `pending=0` かつ `network_pending=0` | `NotReady`、`network_owned` は記録どおり、`network_pending=false` |
-//! | `network_pending=1` | `NotReady`、`network_pending=false`、`network_owned=true`（回収待ち） |
-//! | `pending=1` かつ `network_pending=0` | `NotReady`、`network_owned` は記録どおり（保持役だけの作成途中。回収待ちにしない） |
+//! コンテナ: 所属 sandbox を再採用できた記録だけを、core の状態（`RuntimeAdapter::state` を記録にある ID だけ期限つきで 1 件ずつ
+//! 照会。記録の無い core のコンテナには触れない。SEC-1）と純粋関数 `reconcile` で照合して登録する。`NOT_FOUND` だけが Absent で、
+//! 他の失敗・期限切れ・実行層未注入は Undetermined（unknown にして何も消さない）。確定 × Absent は exited（`runtime_owned=false`）、
+//! `in_flight=create` × Absent は登録せず `stale_create` として `release_stale_creates` が再照会する。
 //!
-//! `network_pending=1` は pod network provider の予約の時点で書かれ、資源を作った可能性を否定できないため、記録を
-//! 破棄せず回収待ちへ倒す（fail-closed）。`pending=1` だけの記録は保持役の起動だけが理由で、保持役は plugin-cri の
-//! 終了（stdin の EOF）で消えるため、ネットワーク資源の所有とは数えない。数えると本番（pod network provider 未注入）で
-//! Stop・Remove が `FAILED_PRECONDITION` から抜けられなくなる（H6・#2877）。どちらも `pending_unresolved` には数える。
-//! 再採用した記録の pid から namespace のパスを作らず、シグナルも送らない（SEC-5・#2776）。
-//!
-//! # 保持役の素性（R11 #2940。CRI-2・SEC-5・SEC-1）
-//!
-//! sandbox 記録 v2 は保持役の素性（pid・starttime・user / ipc / net の dev:ino）を `holder=` 行に持つ。再採用は素性を
-//! `SandboxRecord::recorded_holder` へ戻すが、`pod_holder` は常に `None` のまま、`holder_owned`・`holder_pending` も偽、
-//! 状態は `NotReady` で、値は素性の観測結果で変えない。素性は診断と「終了済み」の確認にだけ使う。
-//! - 観測は `PodNamespaceHolderProvider::observe_process_start`（`/proc/<pid>/stat` を読むだけ。pidfd・シグナル・回収・
-//!   `/proc/<pid>/ns/*` の参照をしない）を、素性を持つ記録 1 件につき 1 回、registry のロックの外で呼ぶ。件数は
-//!   `max_sandboxes` で有界で、全体期限の再確認の前に行う。provider 未注入・観測の失敗は `holder_unobserved`。
-//! - 分類（[`super::holder_identity::classify_recorded_holder`]）: 不在は `holder_gone`、starttime の不一致は
-//!   `holder_pid_reused`（どちらも記録の保持役は終了済み）、一致は `holder_start_time_match`（終了を確認できない）。
-//! - 残余: boot id を記録しないので、`holder_start_time_match` は再起動をまたぐ偶然の一致を否定できず、Ready・
-//!   パス・シグナルの根拠にしない。保持役を再起動後も生かし pidfd で照合して再採用する案（要確認事項 1 の (a)）は
-//!   採らない（2026-11-19 のオーナー判断で (b) に確定。#4885）。`pending=1` の記録は spawn の前に書かれるため
-//!   素性を持たず、素性と `pod_netns` による pending の分岐の精緻化は R12 #2941 に残す（上の表は変えない）。
-//!
-//! # コンテナ記録の再採用と core の状態との照合（R7 #2936。CRI-1・OCI-7・CORE-1）
-//!
-//! [`CriRuntimeService::readopt_containers`] は [`CriRuntimeService::readopt_sandboxes`] の後に 1 回だけ呼び、
-//! コンテナ記録のうち所属 sandbox を再採用できたものだけを登録する。core の状態は `RuntimeAdapter::state`
-//! （`ContainerRuntime::state` → `StateStore::get`）を **記録にある ID だけ** 1 件ずつ期限つきで照会して得る。
-//! CRI 記録の無い core のコンテナには触れない（照会もしない。SEC-1）。核となる写像は純粋関数 `reconcile`
-//! （15 セルを 1 か所に集める）。core の応答は次のとおり 3 値に写す（`CorePresence`）。
-//!
-//! - Present: 状態を返した。Absent: `NOT_FOUND` だけ。Undetermined: それ以外（`INTERNAL`・ID 不一致・
-//!   `DEADLINE_EXCEEDED`・`UNAVAILABLE`・`PERMISSION_DENIED`・`UNIMPLEMENTED`・1 件の期限切れ・実行層未注入）
-//!
-//! | CRI 記録 | core | 登録する状態 | `runtime_owned` |
-//! | -------- | ---- | ------------ | --------------- |
-//! | 確定 / in_flight=start / stop | Present | core の lifecycle を写す（Created→created・Running→running・Stopped→exited・その他→unknown） | true |
-//! | 確定 / in_flight=start / stop | Absent | exited（終了コード・時刻は記録の値） | false |
-//! | in_flight=create | Present | unknown（再 Start は拒否） | true |
-//! | in_flight=create | Absent | 登録しない（`stale_create`。消去は R8 #2937 の `release_stale_creates`） | - |
-//! | in_flight=remove | Present | unknown（Remove の続き待ち） | true |
-//! | in_flight=remove | Absent | unknown（Remove の続き待ち。`remove_pending`） | true |
-//! | 任意 | Undetermined | unknown（`CONTAINER_UNKNOWN`。何も消さない） | true |
-//!
-//! 登録する記録はどれも `in_flight=false`。in_flight=remove × Absent を `runtime_owned=true` にするのは、偽だと
-//! kubelet の再試行がメモリ上の除去だけになり、記録ファイルと bundle が残るため（真なら `delete` の `NOT_FOUND`
-//! を許容して release → 記録の削除まで進める）。in_flight=start / stop × Absent は v1 の R5 が書かない組だが、
-//! 復号器は受理するため確定 × Absent と同じに扱う。
-//!
-//! 副作用なし: 呼ぶのは `state` だけで、`delete`・`stop`・`kill`・`start`・`RecordStore::put` / `remove`・
-//! `BundleProvider::release` は呼ばない。registry の `Mutex` を持ったまま照会しない（ロック順序は registry > core）。
-//!
-//! # R8 #2937: bundle の release と記録の回収
-//!
-//! - `stale_create`: [`CriRuntimeService::release_stale_creates`] が `readopt_containers` の直後に 1 回、core を再照会して
-//!   `NOT_FOUND` のときだけ `BundleProvider::release` → `RecordStore::remove` の順で消す（記録は所有の証明なので最後）。
-//! - 確定 × core に無い（`runtime_owned=false`）: 実行層接続時にこの組が生じるのは再採用だけ（Create の巻き戻しは記録を
-//!   消すか `runtime_owned=true` にする）。`RemoveContainer` / `RemovePodSandbox` が core の `delete` を呼ばずに bundle の
-//!   解放と記録ファイルの削除まで行う（`runtime_remove_one` の `call_core=false`）。
-//! - 孤児 bundle（CRI 記録が無く core にも無い `.cri/bundles/<id>`）の回収は、インスタンスロックの型が要るため plugin-cri の
-//!   `orphan_bundles`。core の照会の写し方は [`probe_core_presence`] を共有する。
-//!
-//! 呼び出し順（R9 #2938 が plugin-cri の `serve` で受付の開始前に配線済み）: `readopt_sandboxes` → `readopt_containers` → `release_stale_creates`
-//! → 孤児 bundle の回収。解放に失敗した `stale_create` の記録が残る間はその bundle が孤児扱いにならないため、この順が要る。
-//!
-//! 未実装（REPAIR-3）: 素性と `pod_netns` による pending の精緻化、`pod_netns`・provider 識別子の永続と再起動後の
-//! `tear_down` は R12 #2941（手動回収の手順は R10 #2939 で整備済み）。
-//! `pod_netns` に載る報告済み IP（`PodSandboxStatus.network`。#2873）も記録に無いため再起動で失われ、再採用後の network は空。
+//! 未実装（REPAIR-3）: 素性と `pod_netns` による pending の精緻化、`pod_netns`・provider 識別子の永続と再起動後の `tear_down` は R12 #2941。
 
 use std::collections::HashSet;
 use std::sync::Arc;

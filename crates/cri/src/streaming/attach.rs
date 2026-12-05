@@ -1,28 +1,24 @@
-//! Attach のストリーミング（CRI-6・TASK-63.3・#681。設計記録は `docs/design/cri-streaming-server.md`）。
+//! Attach のストリーミング（CRI-6・TASK-63.3。設計記録は `docs/design/cri-streaming-server.md`）。
 //!
 //! `RuntimeService.Attach` が返した URL（`/attach/<token>`）へ kubelet / crictl が接続したときの処理を持つ。
 //! [`AttachHandler`] が [`super::StreamHandler`] として HTTP の Upgrade（SPDY/3.1 + remotecommand の交渉）を行い、
 //! 101 の後は 1 接続 1 タスクのセッション（`run_session`）が SPDY のフレームと、実行中コンテナの
-//! stdin / stdout / stderr（[`AttachBackend`] が供給する非同期 IO）を中継する。呼び出し元は
-//! `StreamingServer`（`bind_with_handler` に [`super::StreamDispatcher`] 経由で渡す）。
+//! stdin / stdout / stderr（[`AttachBackend`] が供給する非同期 IO）を中継する。呼び出し元は `StreamingServer`。
 //!
 //! ## 本番の [`AttachBackend`]（REPAIR-3）
 //!
-//! 非 Linux の本番は plugin-cri の回転ログの follow（読み取り専用。#3763）で、[`AttachHandler::read_only`] で組む。
-//! stdin・tty は RPC 時（`StreamingUrlIssuer::require_attach_options`）と接続時（backend）の両方で `INVALID_ARGUMENT` にする。
-//! Linux の本番は完全版（stdin・tty・resize。supervisor の制御チャネル kind 9 の fd と tap。#3765 の設計・#4077・#4078）で、
-//! `read_only` を付けない。RPC 時の整合検査（構成と要求の不一致を `FAILED_PRECONDITION`）は `runtime_service` の `attach_impl`（D7）が担う。
-//! backend を注入しない構成では Attach は結線されず（`StreamHandler::wiring`）、RPC は URL を返さず `UNIMPLEMENTED` になる（#3753）。実装済みを装わない。
+//! 非 Linux の本番は plugin-cri の回転ログの follow（読み取り専用）で、[`AttachHandler::read_only`] で組む。stdin・tty は RPC 時
+//! （`StreamingUrlIssuer::require_attach_options`）と接続時（backend）の両方で `INVALID_ARGUMENT` にする。Linux の本番は完全版
+//! （stdin・tty・resize）で `read_only` を付けず、RPC 時の整合検査（構成と要求の不一致は `FAILED_PRECONDITION`）は
+//! `runtime_service` の `attach_impl` が担う。backend を注入しない構成では Attach は結線されず、RPC は URL を返さず `UNIMPLEMENTED` になる。
 //!
 //! ## セッションの構造
 //!
-//! tokio の `sync`・`io-util` feature を使わないため、チャネルもタスク分割も使わず、1 つのタスクが
-//! `poll_fn` で SPDY の入出力・backend の stdio・期限を多重化する（`Session::poll_step`）。各 IO は
-//! 滞留に上限があり（`OUT_HIGH_WATER`・`STDIN_PENDING_CAP`）、上限に達したら読むのをやめて背圧にする。
-//!
-//! 段階: ストリームの作成（`stream_creation_timeout`）→ backend の接続（`backend_timeout`）→ 中継
-//! （`stream_idle_timeout`）→ コンテナ終了後の出力の流し切り（`drain_timeout`）→ 終了（Status・GOAWAY を
-//! `close_timeout` 内に送る）。どの終了でも backend の stdio・終了通知は破棄（drop）して資源を解放する。
+//! 1 つのタスクが `poll_fn` で SPDY の入出力・backend の stdio・期限を多重化する（`Session::poll_step`。tokio の `sync`・`io-util` は使わない）。
+//! 各 IO の滞留には上限があり（`OUT_HIGH_WATER`・`STDIN_PENDING_CAP`）、達したら読むのをやめて背圧にする。
+//! 段階: ストリームの作成（`stream_creation_timeout`）→ backend の接続（`backend_timeout`）→ 中継（`stream_idle_timeout`）→
+//! コンテナ終了後の出力の流し切り（`drain_timeout`）→ 終了（Status・GOAWAY を `close_timeout` 内に送る）。
+//! どの終了でも backend の stdio・終了通知は破棄（drop）して資源を解放する。
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;

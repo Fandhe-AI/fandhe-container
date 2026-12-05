@@ -1644,7 +1644,7 @@ impl OciOpRecorder for SwapAfterFirstLayer {
 /// OCI-7・SEC-1・CRI-3・#4283: create の展開の途中で、rootfs の親（bundle）が別名へ移されておとりへの symlink に
 /// 差し替わっても、展開・chmod・`proc` の作成は作った実体にだけ届き、おとり側の `rootfs/`（0700・空）は無傷で、
 /// 最後の照合が `FAILED_PRECONDITION` で拒否する。パス起点の `remove_extracted_tree` でおとりを消さない。
-/// 旧実装（パスで開き直す chmod・`proc`）は、おとりの `rootfs` を 0755 にして `proc` を作っていた。
+/// パスで開き直す chmod・`proc` なら、おとりの `rootfs` を 0755 にして `proc` を作ってしまう。
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1704,7 +1704,7 @@ fn oci7_sec1_create_rootfs_swapped_parent_is_not_written() {
 
 /// OCI-7・SEC-1・#4321: 本番の `ImageRootfsSource::release` は bundle を fd で受けて消すため、確認の後に bundle のパスが
 /// おとりへの symlink に差し替わっても、おとり側の `rootfs/` の木は消えず、fd が指す元の実体の `rootfs/` だけが消える。
-/// 旧実装（`rootfs` のパスから `remove_extracted_tree_bounded` が親を開く）は、おとりの `rootfs/keep` を消していた。
+/// `rootfs` のパスから `remove_extracted_tree_bounded` が親を開く形なら、おとりの `rootfs/keep` を消してしまう。
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

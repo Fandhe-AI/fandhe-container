@@ -674,7 +674,7 @@ fn make_decoy(root: &Path) -> PathBuf {
 }
 
 /// release の途中（確認の後・削除の前）で `<root>/<id>` がおとりへの symlink に差し替わったら、`FAILED_PRECONDITION` で
-/// 名前に触れず、おとりの `keep`・`rootfs/keep` は無傷。旧実装（パス起点の `remove_dir_all`）はおとりの木を消していた。
+/// 名前に触れず、おとりの `keep`・`rootfs/keep` は無傷。パス起点の `remove_dir_all` ならおとりの木を消してしまう。
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -759,8 +759,8 @@ fn oci7_sec1_4321_prepare_success_path_swap_is_rejected_and_decoy_is_untouched()
 }
 
 /// bundle root 自体が巻き戻しの途中でおとりへの symlink に差し替わっても、構築時に固定した fd 起点で作った実体
-/// （`b-real/ctr1`）だけを消し、おとりの `ctr1/keep` は無傷。旧実装の `fs::remove_dir_all(<root>/<id>)` は symlink を辿り
-/// おとりの木を消していた。
+/// （`b-real/ctr1`）だけを消し、おとりの `ctr1/keep` は無傷。`fs::remove_dir_all(<root>/<id>)` なら symlink を辿り
+/// おとりの木を消してしまう。
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

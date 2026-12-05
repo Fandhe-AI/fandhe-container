@@ -9,10 +9,9 @@
 //!   （取り込み手順と限界は [`crate::image_pull`]）。RPC が期限切れ・取り消しで破棄されたときは番人が旗を立て、worker は次の確認点で止まる（REPAIR-5）
 //! - `PullImage` の `sandbox_config` は無視する（Pod 単位の pull 文脈は未対応）。同時 pull 数は [`DEFAULT_MAX_CONCURRENT_PULLS`] で制限する
 //!   （blocking プールの枯渇防止。REPAIR-5）
-//! - `ImageStatus` の `verbose` 拡張情報（`info`）は未実装で常に空。OCI image config 由来の情報は TASK-183（OCI-7）で追加する。
+//! - `ImageStatus` の `verbose` 拡張情報（`info`）は未実装で常に空。OCI image config 由来の情報と展開後サイズの算出は TASK-183（OCI-7）で追加する。
 //!   取り込み時の digest 検証（OCI-1）は PullImage の責務で、本 RPC は読み取りのみ
-//! - [`InMemoryImageStore`] は試験・注入用のプロセス内メモリ実装。本番の永続実装は plugin-cri の `PersistentImageStore`
-//!   （oci の ImageStore の root 直下へ記録を保存する。形式は [`encode_image_records`]）。展開後サイズの算出は TASK-183（OCI-7）
+//! - [`InMemoryImageStore`] は試験・注入用のメモリ実装。本番の永続実装は plugin-cri の `PersistentImageStore`（形式は [`encode_image_records`]）
 //! - 失敗は `CriError`（ERR-3。`crate::error`）で組み立て、トレイトの境界で `Status` へ変換する（TASK-97.2）
 //! - リスナー・メッセージ長上限・UDS の権限と peer credential 検証（PLUG-12）は plugin-cri（TASK-108）の責務
 //!

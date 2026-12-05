@@ -7,7 +7,6 @@
 //! `PermissionDenied`・`ResourceExhausted` は ERR-3 の表に無い拡張で、spec への反映要否は報告事項とする。
 //!
 //! ## レジストリの HTTP 状態の運び方（CRI-3・OCI-1・REPAIR-4・ERR-1）
-//!
 //! - gRPC コード: oci の分類（`code_for_http_status`）を `From<PullError>` の表で写す。401/403 は `PERMISSION_DENIED`、404 は `NOT_FOUND`、
 //!   408 は `DEADLINE_EXCEEDED`、429 と 5xx は `UNAVAILABLE`、その他の 4xx は `INVALID_ARGUMENT`。
 //! - HTTP 状態は message に入れず、トレーラーのメタデータ [`REGISTRY_HTTP_STATUS_METADATA_KEY`]（10 進。範囲は 100..=599）でだけ運ぶ。範囲外は付けない。

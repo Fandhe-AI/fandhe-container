@@ -221,9 +221,8 @@ impl Session {
 /// `serve_connection` は 1 フレームを `recv_frame` で受け取り、`BatchBuffer` へ
 /// 積む・ACK を返すまでを終えてから次の `recv_frame` を呼ぶ。したがって
 /// `n + 1` 回目の `recv_frame` 呼び出しの通知は「先頭 `n` フレームの処理完了」
-/// を意味する（`send_writes` の mpsc 送信完了ではサーバーの取り込みを保証
-/// できない。codex レビュー #82 PRRT_kwDOUq78ts6m6sCi・PRRT_kwDOUq78ts6m60UW
-/// 指摘への対応。REPAIR-12）。
+/// を意味する（`send_writes` の mpsc 送信完了ではサーバーの取り込みを保証できない。
+/// REPAIR-12）。
 struct RecvCountingEnd {
     inner: DuplexEnd,
     calls: u64,
@@ -608,11 +607,9 @@ fn io4_graceful_shutdown_one_connection_closed_while_other_stays_live() {
 
     // B をまず 4 件 ACK 済みまで進めて静止点を作る（write_and_ack が戻った
     // 時点でファイル状態が確定する。Session::write_and_ack のコメント参照）。
-    // その後さらに 2 件を ACK を待たずに送り、B に未 ACK の端数
-    // （`unacked`）を残したまま A の close を迎えさせる（codex レビュー #82
-    // PRRT_kwDOUq78ts6m6iBl 指摘への対応。B が全件 ACK 済みで保留中の書き込み
-    // が無い状態だと、A の close が B の未 ACK 分に干渉する回帰
-    // （誤って書き込む・破棄する等）を検出できないため）。
+    // その後さらに 2 件を ACK を待たずに送り、B に未 ACK の端数（`unacked`）を残したまま A の close を
+    // 迎えさせる（B が全件 ACK 済みで保留中の書き込みが無い状態だと、A の close が B の未 ACK 分に
+    // 干渉する回帰〔誤って書き込む・破棄する等〕を検出できないため）。
     let bodies_b1: Vec<Vec<u8>> = (0..4u32).map(|seq| body_for(1, seq, BODY_LEN)).collect();
     let (mut session_b, b_recv_calls) = start_observed_session(create_sink(&b_path), config, 10);
     session_b.write_and_ack(&bodies_b1);

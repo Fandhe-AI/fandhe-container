@@ -190,8 +190,7 @@ fn io4_concurrent_write_eight_clients_many_batches_exact_bytes() {
 ///
 /// 検証対象は `serve_connection` がバッチ単位で発火させる書き込みの境界が
 /// 複数接続の並行スケジューリング下でも保たれるかであり、`AppendFileSink`
-/// 単体の並行安全性ではない（直列化は [`SharedSink`] の doc 参照。codex #1123
-/// レビュー指摘への対応）。
+/// 単体の並行安全性ではない（直列化は [`SharedSink`] の doc 参照）。
 #[test]
 fn io4_concurrent_write_shared_file_batches_never_interleave() {
     const CLIENTS: u16 = 4;
@@ -315,8 +314,7 @@ fn io4_concurrent_write_shared_file_batches_never_interleave() {
 /// `Mutex` 獲得）の頻度が最大になり、複数接続からの獲得競合が最も起きやすい
 /// 設定でも per-client の順序が壊れないことを確認する。ここでも検証対象は
 /// `serve_connection` 側のスケジューリング・直列化の正しさであり、
-/// `AppendFileSink` 単体の並行安全性ではない（[`SharedSink`] の doc 参照。
-/// codex #1123 レビュー指摘への対応）。
+/// `AppendFileSink` 単体の並行安全性ではない（[`SharedSink`] の doc 参照）。
 #[test]
 fn io4_concurrent_write_shared_file_batch_size_one_preserves_per_client_order() {
     const CLIENTS: u16 = 4;
@@ -475,12 +473,10 @@ fn io4_concurrent_write_varied_body_sizes_exact_bytes() {
 fn io4_concurrent_write_bytes_limit_trigger_exact_bytes() {
     const CLIENTS: u16 = 4;
     const FRAMES: u32 = 4;
-    // body_for は最低でも BODY_HEADER_LEN バイトを要求するため、これより
-    // 小さい body 長は使えない（BODY_LEN=4 で試すと body_for がスレッド内で
-    // panic し、まだ barrier_wait_within に到達していない他クライアントの
-    // 分が deadline（REPAIR-5）まで待たされた末に panic する — 修正前は
-    // `barrier.wait()` が無期限で永久に揃わずテストがハングした回帰点なので
-    // コメントに残す）。
+    // body_for は最低でも BODY_HEADER_LEN バイトを要求するため、これより小さい body 長は使えない
+    // （BODY_LEN=4 だと body_for がスレッド内で panic し、まだ barrier_wait_within に到達していない他
+    // クライアントが deadline（REPAIR-5）まで待たされた末に panic する。`barrier.wait()` は無期限で
+    // 永久に揃わずハングするため使わない）。
     const BODY_LEN: usize = harness::BODY_HEADER_LEN;
     let frame_payload_len = REQUEST_ID_WIRE_LEN + BODY_LEN;
     let max_bytes = frame_payload_len * 2;

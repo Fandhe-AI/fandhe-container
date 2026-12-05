@@ -1,14 +1,14 @@
 #![cfg(test)]
 //! PoC-8（`03-poc/ai-self-repair`）BREAK-1（ACK 未送信）・BREAK-2（フレーム長破壊）
 //! 相当の破壊を、本番の [`serve_connection`]・[`PipelineClient`] を実際に動かして
-//! 送受信経路へ注入する結合試験（TASK-89.1・REPAIR-7・IO-1・MS-1・#122）。
+//! 送受信経路へ注入する結合試験（TASK-89.1・REPAIR-7・IO-1・MS-1）。
 //!
 //! ## 既存テストとの役割分担
 //!
-//! - `tests/frame_integrity.rs`（TASK-83.1・REPAIR-2・#116）: BREAK-2 を
+//! - `tests/frame_integrity.rs`（TASK-83.1・REPAIR-2）: BREAK-2 を
 //!   [`Frame::decode`] / [`Frame::decode_body`] の単体レベルで確認済み
 //!   （送受信経路そのものは経由しない）
-//! - `tests/responsiveness.rs`（TASK-85・REPAIR-5・#118）: BREAK-1 を、テスト内で
+//! - `tests/responsiveness.rs`（TASK-85・REPAIR-5）: BREAK-1 を、テスト内で
 //!   手書きした「ACK を返さないスタブサーバー」（`spawn_silent_server`。`recv_frame`
 //!   のみを実装し `send_frame` を一度も呼ばない）で確認済み
 //! - **本ファイルで新たに示すこと**: 本番の [`serve_connection`] を実際に動かし、
@@ -446,11 +446,9 @@ fn wire_id(value: u64) -> WireRequestId {
 /// より十分短く、`serve_connection` を確定的に短時間で終わらせるため）。
 ///
 /// 200ms では、CI ランナーのスケジューリング遅延で `serve_connection` の起動が
-/// クライアント側の最初の送信と競合し、ACK 破棄以外の理由（サーバーが
-/// `Write` 到達前にタイムアウトする）で試験が失敗しうるため 1 秒に広げてある
-/// （Cursor Bugbot 指摘・#122・PR #1134）。[`response_timeout`] の既定値（10 秒・
-/// 最小 5 秒）より十分短いままなので、テストの意図（サーバー側を先に確定的に
-/// タイムアウトさせる）は変わらない。
+/// クライアント側の最初の送信と競合し、ACK 破棄以外の理由（サーバーが `Write` 到達前にタイムアウト
+/// する）で試験が失敗しうるため 1 秒に広げてある。[`response_timeout`] の既定値（10 秒・最小 5 秒）
+/// より十分短いままなので、テストの意図（サーバー側を先に確定的にタイムアウトさせる）は変わらない。
 fn short_timeout() -> IoTimeout {
     IoTimeout::new(Duration::from_secs(1)).expect("1s must be a valid timeout")
 }

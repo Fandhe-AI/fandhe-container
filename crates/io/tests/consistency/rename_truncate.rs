@@ -596,7 +596,7 @@ fn io4_truncate_live_session_append_mode_lands_at_new_eof() {
     );
 }
 
-/// IO-4・REPAIR-6・TASK-14.2（T5。Codex #1125 レビュー指摘）: `create_sink`
+/// IO-4・REPAIR-6・TASK-14.2（T5）: `create_sink`
 /// （通常モード、非 `O_APPEND`）で開いたライブセッション中に、別ハンドルで
 /// `set_len(0)` する。[`AppendFileSink`] の `write_batch` はバッチごとに現在の
 /// EOF へ位置合わせするため、truncate 後の M 件は新しい EOF（先頭）から穴なしで

@@ -1,15 +1,14 @@
-//! SIGKILL 耐性テスト（IO-3・TASK-18）の試行判定ロジック（TASK-18.1.2・#826）。
+//! SIGKILL 耐性テスト（IO-3・TASK-18）の試行判定ロジック（TASK-18.1.2）。
 //!
 //! 役割: 1 回の SIGKILL 試行で観測した事実（[`TrialObservation`]）から、その試行を損失集計に
 //! 含めてよいか（有効試行）を判定し（[`classify_trial`]）、有効試行が目標数に達するまで
 //! 試行を繰り返す台帳（[`TrialLedger`]・[`run_until_valid`]）を提供する。
 //! ACK を観測できなかった試行や、サーバーが kill 前に終了していた試行を「無効試行」として
-//! 除外するのは、spec の Linux 実機検証（`sigkill_flushack.py`・`sigkill_precise2.py`）で
-//! codex P1 指摘を受けて採った方式に揃えるため（IO-3）。
+//! 除外するのは、spec の Linux 実機検証（`sigkill_flushack.py`・`sigkill_precise2.py`）で採った
+//! 方式に揃えるため（IO-3）。
 //!
-//! さらに #95（TASK-18.2）で、kill 後にディスク上の `data.bin` を読んだレコード列を期待値
-//! （seq 0..n）と照合する純粋関数（`disk_check::check_disk_records`）と、有効試行の損失集計
-//! （[`loss_summary`]）を追加した。
+//! TASK-18.2 として、kill 後にディスク上の `data.bin` を読んだレコード列を期待値（seq 0..n）と
+//! 照合する純粋関数（`disk_check::check_disk_records`）と、有効試行の損失集計（[`loss_summary`]）も持つ。
 //!
 //! 呼び出し元: `crash_safety.rs` の `unix` モジュール（実プロセスを使う 1 試行の実行と、
 //! フラッシュ済み / 未フラッシュ対照の 2 ケース）。本モジュールは OS 非依存の純粋ロジックで、

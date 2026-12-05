@@ -1,71 +1,29 @@
 //! OCI Runtime Spec の `config.json` の型定義と、外部入力として安全なパーサ（TASK-29.1.1・CORE-2・OCI-4）。
 //!
-//! # 役割と呼び出し元
-//!
-//! bundle の `config.json` を検証済みの [`OciConfig`] に変換する。TASK-29.2（create）が
-//! `load_config(<bundle>/config.json)` を呼び、結果を `exec::Entrypoint` や rootfs / mount の
-//! セットアップへ渡す想定。`start` が `mounts[]` の bind を検証して launcher へ渡す（#1915）。bind 以外の種類の適用は未実装。`mounts[].destination` は TASK-29.1.2 で
-//! `MountDestination` に正規化済み（`..` 等を拒否）。rootfs 内 symlink の解決は create 側
-//! （TASK-29.2・bind は #1913）の担当で、本モジュールは行わない。bind の宛先は適用の段（`exec::mount_binds`）が fd 起点で辿る。
+//! bundle の `config.json` を検証済みの [`OciConfig`] に変換する。TASK-29.2（create）が `load_config` を呼び、結果を
+//! `exec::Entrypoint` や rootfs / mount のセットアップへ渡す。`start` が `mounts[]` の bind を検証して launcher へ渡す
+//! （bind 以外の種類の適用は未実装）。`mounts[].destination` は TASK-29.1.2 で正規化済み。
+//! rootfs 内 symlink の解決は create 側（TASK-29.2）の担当で、本モジュールでは行わない。bind の宛先は適用の段
+//! （`exec::mount_binds`）が fd 起点で辿る。
 //!
 //! # 型設計（REPAIR-2）
-//!
-//! - 2 層構成: 非公開の raw 層（`#[derive(Deserialize)]`）で JSON を受け、検証を通過した値だけを
-//!   公開型に詰める。公開型のフィールドは非公開で、生成経路はパース関数のみ。
-//! - OCI Runtime Spec の拡張性規則に従い、未知のプロパティはエラーにせず無視する（例外: `linux.resources` と
-//!   その下の object は、新しい版の制限を黙って落とさないよう未知のキーを `Data` で拒否する。#2019・SEC-1）。
-//!   ただし既知フィールドの重複キー・必須欠落・型不一致・未知の namespace type はエラーにする。
-//!   既知フィールドの省略はキーが無い場合に限り、キーがあって値が `null` のものは省略とみなさず
-//!   型不一致（`Data`）として拒否する（OCI の JSON Schema に `null` を許すフィールドが無いため。
-//!   根拠は `present` を参照）。object 型のフィールドに配列を書く位置指定（serde の derive が既定で
-//!   受理する形）と、列挙値（namespace type）の型不一致も同様に `Data` として拒否する。
-//!   未知プロパティ（読み飛ばす対象）内の重複キーは検出せず受理する（無視する値であり、
-//!   解釈結果に影響しないため。既知フィールドの重複は serde の重複検出で拒否される）。
+//! - 2 層構成: 非公開の raw 層（`#[derive(Deserialize)]`）で JSON を受け、検証を通過した値だけを公開型に詰める。
+//!   公開型のフィールドは非公開で、生成経路はパース関数のみ
+//! - 未知のプロパティは OCI の拡張性規則に従い無視する。既知フィールドの重複キー・必須欠落・型不一致・`null` は
+//!   拒否する（全体の規則と例外は `parse_config_bytes` の doc）
 //!
 //! # 未解釈のセクション（REPAIR-3・fail-closed の判断材料）
+//! パースの成功は「形式が正しく上限内である」ことだけを意味し、「そのまま実行してよい」ことは意味しない。
+//! 本パーサが解釈しないプロパティは、値を読み飛ばして指定の有無を [`UnappliedField`] として保持し、
+//! [`OciConfig::unapplied_fields`] で返す（黙って破棄しない）。TASK-29.2 の `create` は一覧が空でない config を
+//! `Unimplemented` で拒否する（fail-closed）。対象の一覧は [`UnappliedField`] の doc。
 //!
-//! パースの成功（`Ok`）は「形式が正しく上限内である」ことだけを意味し、「そのまま実行してよい」
-//! ことは意味しない。OCI Runtime Spec が定義するプロパティのうち本パーサが解釈しないもの
-//! （`process.capabilities` の `inheritable` / `ambient` と OCI 既定の部分集合でない指定〔drop だけを解釈済み。#2666〕・`process.noNewPrivileges`・`process.rlimits`〔SEC-1・TASK-27.4.3 系〕、
-//! `linux.seccomp`〔CORE-5・TASK-38〕、`linux.resources` のうち setter が無い項目〔#2019。memory / cpu / pids /
-//! blockIO の weight・throttle は解釈済みで、`resources.rs` の型に正規化する〕、
-//! `mounts[].uidMappings` / `gidMappings`、`hooks` 等）は、
-//! 値を読み飛ばすが指定の有無を [`UnappliedField`] として保持し、[`OciConfig::unapplied_fields`] で
-//! 返す（黙って破棄しない）。TASK-29.2 の `create` はこの一覧が空でない config を
-//! `Unimplemented` で拒否する（fail-closed。個別フィールドの許可は、適用する後続タスクが
-//! 解釈済みへ移すことで行う）。
-//! 一覧は `schema/config-schema.json`・`defs.json`・`config-linux.json` が定義するプロパティから、
-//! 解釈済みのものと `annotations`（任意のメタデータで、ランタイムの挙動を変えない）を除いたもの。
-//!
-//! # `linux.maskedPaths` / `readonlyPaths`（解釈済み。SEC-2・TASK-29 追補・#1852）
-//!
-//! 要素は絶対パス必須で、`..`・NUL・`\`・`/` のみ・空文字を拒否し、連続 `/`・`.` 要素・末尾 `/` を正規化する
-//! （[`ProtectedPath`]。`mounts[].destination` と規則を共有するが相対パスは拒否）。件数は
-//! [`CONFIG_MAX_MASKED_PATHS`] / [`CONFIG_MAX_READONLY_PATHS`]、1 要素は [`CONFIG_MAX_PATH_BYTES`] 以下。
-//! 指定は固定集合（`crate::path_masks`）に**追加**されるだけで、空配列・省略でも固定集合は適用される
-//! （外す・緩める手段は無い。#1315 のオーナー判断）。存在しないパス（ENOENT）は runc と同様に飛ばし、
-//! 存在するのに適用できなければ起動を止める（runc の `libcontainer/rootfs_linux.go` の `maskPaths` /
-//! `readonlyPath` が ENOENT を飛ばす挙動に合わせた。OCI Runtime Spec は存在しない場合を規定しない）。
-//! 経路の途中に symlink・非ディレクトリがあれば runc と違い拒否する（rootfs 内の symlink を辿らない）。
-//!
-//! # 実行ファイルの検証
-//!
-//! `process.args` は 1 件以上であることだけを検証する。`args[0]` の空文字・実行可能性の検証は
-//! `exec::Entrypoint` 側の担当（本モジュールでは行わない）。名前だけの `args[0]` を `process.env` の `PATH` で解決するのも
-//! exec 側（pivot 後の子。OCI-1・#2314）。`/` を含む相対パスも exec 側が pivot と `process.cwd` の適用後に
-//! cwd 起点で解決する（`..` は拒否。OCI-1・OCI-4・#2432）。
-//!
-//! # 入力上限（DoS 防止）
-//!
-//! 読み込み前にバイト長を [`CONFIG_MAX_BYTES`] で制限し、デシリアライズ中は配列の件数と文字列の
-//! 長さを上限超過の時点で中断する（上限を超えた要素は型として組み立てず、件数分のアロケーションを
-//! しない。エスケープ展開用の serde_json の作業バッファは入力全体の上限で抑える）。ネスト深さは
-//! serde_json 既定の再帰上限（128）に任せる。
-//!
-//! # エラーの秘密情報非漏洩
-//!
-//! serde_json のエラー文字列は不正な入力値（例: `env` の値）をそのまま含むため、保持・出力しない。
-//! [`OciConfigError`] は分類・位置（行・列）・固定文言・検証で判明した自前のフィールド名だけを持つ。
+//! - `linux.maskedPaths` / `readonlyPaths`（SEC-2）は解釈済みで、固定集合に追加するだけ（詳細は `OciConfig::masked_paths` の doc）
+//! - `process.args` は 1 件以上であることだけを検証する。`args[0]` の実行可能性と `PATH`・相対パスの解決は
+//!   `exec::Entrypoint` の担当（OCI-1・OCI-4）
+//! - 入力上限（DoS 防止）: 読み込み前に [`CONFIG_MAX_BYTES`] でバイト長を制限し、件数・長さの超過で中断する
+//! - エラーの秘密情報非漏洩: serde_json のエラー文字列は入力値を含むため保持・出力しない
+//!   （[`OciConfigError`] は分類・位置・固定文言・自前のフィールド名だけを持つ）
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -111,9 +69,9 @@ pub const CONFIG_MAX_PATH_BYTES: usize = 4096;
 /// `mounts` の最大件数。
 pub const CONFIG_MAX_MOUNTS: usize = 1024;
 /// `linux.maskedPaths` の最大件数（moby / containerd の既定は 14 件。1 件ごとに pivot 前に fd の open とマウントが
-/// 走るため、`mounts` より小さく抑えて起動時間の暴走を防ぐ。#1852）。
+/// 走るため、`mounts` より小さく抑えて起動時間の暴走を防ぐ）。
 pub const CONFIG_MAX_MASKED_PATHS: usize = 256;
-/// `linux.readonlyPaths` の最大件数（moby / containerd の既定は 5 件。理由は [`CONFIG_MAX_MASKED_PATHS`] と同じ。#1852）。
+/// `linux.readonlyPaths` の最大件数（moby / containerd の既定は 5 件。理由は [`CONFIG_MAX_MASKED_PATHS`] と同じ）。
 pub const CONFIG_MAX_READONLY_PATHS: usize = 256;
 /// `mounts[].options` の最大件数。
 pub const CONFIG_MAX_MOUNT_OPTIONS: usize = 64;
@@ -127,7 +85,7 @@ pub const CONFIG_MAX_ID_MAPPINGS: usize = 340;
 pub const CONFIG_MAX_OCI_VERSION_BYTES: usize = 64;
 /// `hostname` の最大バイト長（`HOST_NAME_MAX` 相当）。
 pub const CONFIG_MAX_HOSTNAME_BYTES: usize = 64;
-/// `linux.resources.blockIO.throttle*Device` 1 リストあたりの最大件数（1 件ごとに `io.max` へ書くため抑える。#2019）。
+/// `linux.resources.blockIO.throttle*Device` 1 リストあたりの最大件数（1 件ごとに `io.max` へ書くため抑える）。
 pub const CONFIG_MAX_THROTTLE_DEVICES: usize = 64;
 /// マウント種別（`mounts[].type`）の最大バイト長。
 const MOUNT_TYPE_MAX_BYTES: usize = 256;
@@ -169,7 +127,7 @@ pub enum OciConfigErrorKind {
 
 /// `config.json` の読み込み・検証エラー（ERR-1: 機械可読な `code` / `message`）。
 ///
-/// 入力値は保持しない（モジュール doc の「秘密情報非漏洩」参照）。
+/// 入力値は保持しない（モジュール doc の「エラーの秘密情報非漏洩」参照）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OciConfigError {
     code: ErrorCode,
@@ -598,6 +556,13 @@ macro_rules! unapplied_fields {
         ///
         /// [`OciConfig::unapplied_fields`] が返す。値は保持しない（読み飛ばす）。TASK-29.2 が
         /// fail-closed の判断（拒否 / 最小権限で起動）に使う。モジュール doc「未解釈のセクション」参照。
+        ///
+        /// 本パーサが解釈しない主なもの: `process.capabilities` の `inheritable` / `ambient` と OCI 既定の部分集合でない指定
+        /// （drop だけを解釈済み）、`process.noNewPrivileges`・`process.rlimits`（SEC-1・TASK-27.4.3 系）、`linux.seccomp`（CORE-5・
+        /// TASK-38）、`linux.resources` のうち setter が無い項目（memory / cpu / pids / blockIO の weight・throttle は解釈済みで、
+        /// `resources.rs` の型に正規化する）、`mounts[].uidMappings` / `gidMappings`、`hooks` 等。一覧は `schema/config-schema.json`・
+        /// `defs.json`・`config-linux.json` が定義するプロパティから、解釈済みのものと `annotations`（任意のメタデータで、
+        /// ランタイムの挙動を変えない）を除いたもの。
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[non_exhaustive]
         pub enum UnappliedField {
@@ -802,7 +767,7 @@ fn parse_cap_list(list: &RawCapList) -> Result<CapabilitySet, OciConfigError> {
     Ok(set)
 }
 
-/// `process.capabilities` を許可集合へ解釈する（SEC-1・CRI-2・#2666）。
+/// `process.capabilities` を許可集合へ解釈する（SEC-1・CRI-2）。
 ///
 /// 返す真偽値は「解釈できなかった指定がある」（`UnappliedField::ProcessCapabilities` を記録する）。
 /// 解釈済みにするのは、bounding / permitted / effective の 3 集合が互いに等しく、かつ OCI 既定集合の
@@ -894,7 +859,7 @@ struct RawLinux {
     time_offsets: Seen,
 }
 
-/// `linux.resources`（#2019・CORE-3・CORE-4）。cgroup v2 で表せて setter がある項目だけを解釈し、
+/// `linux.resources`（CORE-3・CORE-4）。cgroup v2 で表せて setter がある項目だけを解釈し、
 /// 残りの既知項目は [`UnappliedField`] に記録して `create` / `start` が拒否する。
 ///
 /// 未知のキーは OCI の拡張性規則（無視）に従わず、`deny_unknown_fields` で `Data` として拒否する。新しい版の
@@ -1213,6 +1178,10 @@ impl OciProcess {
     }
 
     /// 実行するコマンドと引数（1 件以上）。
+    ///
+    /// 検証は件数だけで、`args[0]` の空文字・実行可能性の検証は `exec::Entrypoint` 側の担当。名前だけの `args[0]` を
+    /// `process.env` の `PATH` で解決するのも exec 側（pivot 後の子。OCI-1）。`/` を含む相対パスも exec 側が pivot と
+    /// `process.cwd` の適用後に cwd 起点で解決する（`..` は拒否。OCI-1・OCI-4）。
     pub fn args(&self) -> &[String] {
         &self.args
     }
@@ -1247,7 +1216,7 @@ impl OciMount {
     }
 
     /// 利用者指定の tmpfs(検証済み)を Landlock のルール生成へ渡すための `mounts[]` 相当の 1 件にする
-    /// (SUP-12・CORE-5・#2625)。`nosuid`・`nodev` を常に付け、`ro` / `rw`・`noexec` は型付きの属性から導く。
+    /// (SUP-12・CORE-5)。`nosuid`・`nodev` を常に付け、`ro` / `rw`・`noexec` は型付きの属性から導く。
     #[cfg(target_os = "linux")]
     pub(crate) fn from_user_tmpfs(spec: &crate::tmpfs::TmpfsMountSpec) -> Self {
         let mut options = vec![
@@ -1387,7 +1356,7 @@ pub struct OciConfig {
 impl OciConfig {
     /// `root.readonly` を true にした複製を返す(狭める方向だけ。`readonly:true` を false に戻す経路は無い)。
     ///
-    /// 呼び出し元は launcher の `Inner::launch`。起動オプションの `--read-only`(CLI-1・SUP-12・#2828)があるとき、
+    /// 呼び出し元は launcher の `Inner::launch`。起動オプションの `--read-only`(CLI-1・SUP-12)があるとき、
     /// Landlock の root 規則・分離の記録・mount の RDONLY が同じ実効値になるよう、この複製を Landlock 側へ渡す。
     #[cfg(target_os = "linux")]
     pub(crate) fn with_root_readonly_forced(&self) -> Self {
@@ -1406,36 +1375,44 @@ impl OciConfig {
 
     /// `process.capabilities` から解釈した許可集合（無指定は OCI 既定集合。OCI 既定の部分集合、つまり
     /// drop だけを受ける。add・`inheritable`・`ambient` は [`UnappliedField::ProcessCapabilities`]
-    /// として拒否側へ倒すため、ここには反映されない。SEC-1・CRI-2・#2666）。
+    /// として拒否側へ倒すため、ここには反映されない。SEC-1・CRI-2）。
     pub fn capabilities(&self) -> ContainerCapabilities {
         self.capabilities
     }
 
     /// `linux.maskedPaths`（検証済み。固定集合に**追加**する指定で、固定集合を外す・緩める手段ではない。
-    /// 適用は pivot 前の `masked_paths` 段。SEC-2・TASK-29 追補・#1852）。
+    /// 適用は pivot 前の `masked_paths` 段。SEC-2・TASK-29 追補）。
+    ///
+    /// 要素は絶対パス必須で、`..`・NUL・バックスラッシュ・`/` のみ・空文字を拒否し、連続 `/`・`.` 要素・末尾 `/`
+    /// を正規化する（[`ProtectedPath`]。`mounts[].destination` と規則を共有するが相対パスは拒否）。件数は
+    /// [`CONFIG_MAX_MASKED_PATHS`] / [`CONFIG_MAX_READONLY_PATHS`]、1 要素は [`CONFIG_MAX_PATH_BYTES`] 以下。指定は固定集合
+    /// （`crate::path_masks`）に追加されるだけで、空配列・省略でも固定集合は適用される（外す・
+    /// 緩める手段は無い）。存在しないパス（ENOENT）は runc と同様に飛ばし、
+    /// 存在するのに適用できなければ起動を止める（OCI Runtime Spec は存在しない場合を規定しない）。経路の途中に
+    /// symlink・非ディレクトリがあれば runc と違い拒否する（rootfs 内の symlink を辿らない）。
     pub fn masked_paths(&self) -> &[ProtectedPath] {
         &self.masked_paths
     }
 
     /// `linux.readonlyPaths`（検証済み。固定集合に**追加**する指定。適用は pivot 前の `readonly_paths` 段。
-    /// SEC-2・TASK-29 追補・#1852）。
+    /// SEC-2・TASK-29 追補）。
     pub fn readonly_paths(&self) -> &[ProtectedPath] {
         &self.readonly_paths
     }
 
     /// `linux.sysctl`（検証済み。namespaced のキー〔IPC 系・net 系〕だけ。適用は pivot 前の `apply_sysctls` 段で、
-    /// 要る名前空間との整合は start と launcher が確かめる。CRI-2・CORE-3・SEC-1・#2670）。
+    /// 要る名前空間との整合は start と launcher が確かめる。CRI-2・CORE-3・SEC-1）。
     pub fn sysctls(&self) -> &SysctlSet {
         &self.sysctls
     }
 
     /// `linux.resources`（解釈済みの項目のみ。キーが無ければ `None`、`{}` は全項目 `None` の `Some`。
-    /// cgroup v2 への反映は start の cgroup 連鎖が行う。#2019・CORE-3・CORE-4）。
+    /// cgroup v2 への反映は start の cgroup 連鎖が行う。CORE-3・CORE-4）。
     pub fn linux_resources(&self) -> Option<&LinuxResourceLimits> {
         self.resources.as_ref()
     }
 
-    /// `linux.cgroupsPath`（値は配置に使わない方針で、指定があれば create / start が拒否する。#2010）。
+    /// `linux.cgroupsPath`（値は配置に使わない方針で、指定があれば create / start が拒否する）。
     pub fn cgroups_path(&self) -> Option<&CgroupsPath> {
         self.cgroups_path.as_ref()
     }
@@ -1551,7 +1528,7 @@ fn convert_mount(raw: RawMount) -> Result<OciMount, OciConfigError> {
     })
 }
 
-/// `linux.maskedPaths` / `linux.readonlyPaths` を検証済みの型へ変換する（絶対パス必須。#1852）。
+/// `linux.maskedPaths` / `linux.readonlyPaths` を検証済みの型へ変換する（絶対パス必須）。
 fn convert_protected_paths<L: Limit>(
     list: Option<Bounded<BoundedStr<L>, impl Limit>>,
     field: &'static str,
@@ -1861,6 +1838,21 @@ impl RawConfig {
 /// メモリ上の `config.json` をパースして検証する。
 ///
 /// `bytes` が [`CONFIG_MAX_BYTES`] を超える場合は解析せず `TooLarge` を返す。
+///
+/// 未知のプロパティの扱い（OCI-4・REPAIR-2）:
+/// - OCI Runtime Spec の拡張性規則に従い、未知のプロパティはエラーにせず無視する。例外は `linux.resources` とその下の
+///   object で、新しい版の制限を黙って落とさないよう未知のキーを `Data` で拒否する（SEC-1）
+/// - 既知フィールドの重複キー・必須欠落・型不一致・未知の namespace type はエラーにする。
+///   既知フィールドの省略はキーが無い場合に限り、キーがあって値が `null` のものは省略とみなさず型不一致
+///   （`Data`）として拒否する（OCI の JSON Schema に `null` を許すフィールドが無いため。根拠は `present`）
+/// - object 型のフィールドに配列を書く位置指定（serde の derive が既定で受理する形）と、列挙値（namespace
+///   type）の型不一致も同様に `Data` として拒否する
+/// - 未知プロパティ（読み飛ばす対象）内の重複キーは検出せず受理する（無視する値であり、
+///   解釈結果に影響しないため。既知フィールドの重複は serde の重複検出で拒否される）
+///
+/// 入力上限（DoS 防止）: デシリアライズ中は配列の件数と文字列の長さを上限超過の時点で中断し、
+/// 上限を超えた要素は型として組み立てない（件数分のアロケーションをしない。エスケープ展開用の serde_json
+/// の作業バッファは入力全体の上限で抑える）。ネスト深さは serde_json 既定の再帰上限（128）に任せる。
 pub fn parse_config_bytes(bytes: &[u8]) -> Result<OciConfig, OciConfigError> {
     if bytes.len() > CONFIG_MAX_BYTES {
         return Err(OciConfigError::too_large());
@@ -2191,7 +2183,7 @@ mod tests {
 
     /// 書き手のいない FIFO でブロックせず、非通常ファイルとして拒否する（REPAIR-5・ERR-1）。
     /// Linux / macOS の双方で実行する（`mkfifo` の失敗は skip せずテスト失敗にする）。
-    /// 一時領域は pid だけの名前にせず `ScratchDir` の下に置く（残骸との衝突を避ける。#3373・REPAIR-12）。
+    /// 一時領域は pid だけの名前にせず `ScratchDir` の下に置く（残骸との衝突を避ける。REPAIR-12）。
     #[cfg(unix)]
     #[test]
     fn repair5_load_config_rejects_fifo_without_blocking() {
@@ -2202,7 +2194,7 @@ mod tests {
         fifo_config_rejected_in(scratch.path());
     }
 
-    /// 旧方式の pid だけの名前の残骸（FIFO）が残っていても、`ScratchDir` 上の FIFO 試験が通る（#3373・REPAIR-12）。
+    /// 旧方式の pid だけの名前の残骸（FIFO）が残っていても、`ScratchDir` 上の FIFO 試験が通る（REPAIR-12）。
     /// 残骸は排他作成できた場合だけ自分で消す（既にあれば本物の残骸として使い、消さない）。
     #[cfg(unix)]
     #[test]
@@ -2278,7 +2270,7 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::InvalidArgument, "{path:?}");
             assert_eq!(*e.kind(), OciConfigErrorKind::Data, "{path:?}");
         }
-        // 省略（キー自体が無い）は従来どおり受理する。
+        // 省略（キー自体が無い）は受理する。
         for path in OPTIONAL.iter().chain(&DEFAULT_BOOL) {
             let mut v = base();
             let (last, parent) = path.split_last().expect("non-empty path");
@@ -2476,7 +2468,7 @@ mod tests {
             let keys: Vec<&str> = path.split('.').collect();
             let (last, parent) = keys.split_last().expect("non-empty path");
             // `process.capabilities` だけは型付きで解釈する（`null`・未知キーは `Data`）。拒否側になる指定
-            // （集合ごとに違う・`inheritable` あり）で未適用の記録を確かめる（#2666）。
+            // （集合ごとに違う・`inheritable` あり）で未適用の記録を確かめる。
             let values = if field == UnappliedField::ProcessCapabilities {
                 vec![
                     json!({"bounding": ["CAP_KILL"]}),
@@ -2618,7 +2610,7 @@ mod tests {
         assert!(caps_cfg(json!({"bounding": vec!["CAP_KILL"; CONFIG_MAX_CAPABILITIES]})).is_ok());
     }
 
-    /// SEC-2・OCI-4（#1852）: `maskedPaths` / `readonlyPaths` は解釈済みで、未適用に残らない。
+    /// SEC-2・OCI-4: `maskedPaths` / `readonlyPaths` は解釈済みで、未適用に残らない。
     #[test]
     fn sec2_masked_and_readonly_paths_are_interpreted() {
         let mut v = base();
@@ -2651,7 +2643,7 @@ mod tests {
         v
     }
 
-    /// #2019・CORE-3: 受理する項目は具体値に正規化され、未適用に残らない。swap は合計表現から差へ変換する。
+    /// CORE-3: 受理する項目は具体値に正規化され、未適用に残らない。swap は合計表現から差へ変換する。
     #[test]
     fn core3_resources_are_interpreted_into_concrete_values() {
         let cfg = parse(&with_resources(json!({
@@ -2715,7 +2707,7 @@ mod tests {
         assert_eq!(parse(&base()).expect("valid").linux_resources(), None);
     }
 
-    /// #2019・SEC-1: 意味的に不正な値は `Invalid`（固定のキー名つき）で拒否する。
+    /// SEC-1: 意味的に不正な値は `Invalid`（固定のキー名つき）で拒否する。
     #[test]
     fn sec1_resources_reject_invalid_values() {
         let dup = json!([
@@ -2778,7 +2770,7 @@ mod tests {
         }
     }
 
-    /// #2019・SEC-1: 未知のキー・`null`・型不一致は `Data`、throttle の件数超過は `LimitExceeded`。
+    /// SEC-1: 未知のキー・`null`・型不一致は `Data`、throttle の件数超過は `LimitExceeded`。
     /// 入力値もキー名もメッセージに出さない。
     #[test]
     fn sec1_resources_reject_unknown_keys_null_and_oversized_lists() {
@@ -2816,7 +2808,7 @@ mod tests {
         );
     }
 
-    /// #2019・SEC-1: setter が無い既知の項目は未適用として記録される（create / start が拒否する）。
+    /// SEC-1: setter が無い既知の項目は未適用として記録される（create / start が拒否する）。
     #[test]
     fn sec1_resources_unsupported_known_keys_are_unapplied() {
         let cfg = parse(&with_resources(json!({
@@ -2868,7 +2860,7 @@ mod tests {
         ));
     }
 
-    /// OCI-4（#1852）: 不正な要素は `Invalid`（フィールド名つき）で拒否する。
+    /// OCI-4: 不正な要素は `Invalid`（フィールド名つき）で拒否する。
     #[test]
     fn oci4_masked_and_readonly_paths_reject_invalid_elements() {
         for (key, field) in [
@@ -2903,7 +2895,7 @@ mod tests {
         }
     }
 
-    /// OCI-4（#1852）: 件数・長さの上限の境界（ちょうどは受理、超過は `LimitExceeded`）。
+    /// OCI-4: 件数・長さの上限の境界（ちょうどは受理、超過は `LimitExceeded`）。
     #[test]
     fn oci4_masked_and_readonly_paths_limits() {
         for (key, count_field, item_field, max) in [
@@ -2942,7 +2934,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・CORE-3（#2670）: namespaced な `linux.sysctl` は解釈済みで、未適用に残らない。
+    /// CRI-2・CORE-3: namespaced な `linux.sysctl` は解釈済みで、未適用に残らない。
     #[test]
     fn cri2_sysctl_namespaced_keys_are_interpreted() {
         let mut v = base();
@@ -2970,7 +2962,7 @@ mod tests {
         assert!(parse(&base()).expect("valid").sysctls().is_empty());
     }
 
-    /// CRI-2・SEC-1（#2670）: 名前空間を持たない・文法違反・値の型不一致は `InvalidArgument`、UTS 系は `Unimplemented`。
+    /// CRI-2・SEC-1: 名前空間を持たない・文法違反・値の型不一致は `InvalidArgument`、UTS 系は `Unimplemented`。
     #[test]
     fn cri2_sysctl_rejections() {
         for (sysctl, code) in [
@@ -2996,7 +2988,7 @@ mod tests {
         assert!(parse(&v).is_err());
     }
 
-    /// CRI-2（#2670）: 重複キーは拒否し、件数・キー長・値長の上限はちょうどが受理、超過は `LimitExceeded`。
+    /// CRI-2: 重複キーは拒否し、件数・キー長・値長の上限はちょうどが受理、超過は `LimitExceeded`。
     #[test]
     fn cri2_sysctl_duplicates_and_limits() {
         let dup = br#"{"ociVersion":"1.2.0","root":{"path":"rootfs"},"linux":{"sysctl":{"kernel.shmmax":"1","kernel.shmmax":"2"}}}"#;

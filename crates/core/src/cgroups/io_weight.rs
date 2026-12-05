@@ -1,50 +1,29 @@
-//! コンテナ用子 cgroup の `io.weight`（I/O の比例配分の重み）の検証・書き込み・読み戻しと、
-//! Docker 流 `--blkio-weight` からの変換（SUP-13・CORE-4・TASK-170.4・MS-9・#1474）。
+//! 子 cgroup の `io.weight`（I/O の比例配分の重み）の検証・書き込み・読み戻しと `--blkio-weight`
+//! の変換（SUP-13・CORE-4・TASK-170.4・MS-9）。
 //!
-//! # 役割
-//! 親モジュール [`super`] が作った [`ContainerCgroup`] に対し、`io.weight` へ `default <N>` を書く。
-//! 値は [`IoWeight`]（検証済みの型）でしか表現できないため、範囲外の値はカーネルへ渡らない。
-//! 絶対値スロットルの `io.max`（`io_max` サブモジュール）とは別ファイルで、併存できる。
+//! 親モジュール [`super`] が作った [`ContainerCgroup`] に対し、`io.weight` へ `default <N>` を書く。値は
+//! [`IoWeight`]（検証済みの型）でしか表現できず、範囲外の値はカーネルへ渡らない。絶対値スロットルの
+//! `io.max`（`io_max` サブモジュール）とは別ファイルで、併存できる。
 //!
-//! # 呼び出し文脈・契約
-//! - 呼び出し元: 起動フロー（`--blkio-weight` の受け付けと launcher への結線は TASK-29 / TASK-157 系の担当）。
-//!   本モジュールは単体の API で、起動フローからはまだ呼ばれない
-//! - 前提: 親 cgroup の `cgroup.subtree_control` で `io` controller が有効化済み
-//!   （[`super::DelegatedCgroup::enable_controllers`]）。未委譲なら有効化の時点で拒否される
-//! - `io.weight` が存在しない（`io` が未有効、またはカーネルが提供しない）場合は `FailedPrecondition`
-//!   （[`CgroupStep::SetIoWeight`]）で、成功扱いにしない
-//! - 書き込み先は保持している O_PATH ディレクトリ fd 起点の `openat`（`O_NOFOLLOW`）で、
-//!   パス文字列から cgroup を再解決しない（TOCTOU・symlink 対策）
-//! - 書き込み後に上限付きで読み戻し、`default` 行が要求値と一致しなければ `FailedPrecondition`（fail-closed）
-//! - 書き込みが成功した後に読み戻し（解析・一致確認）で失敗しても巻き戻さず、書いた値はカーネルに残る
-//!   （子 cgroup は空で、呼び出し側が `remove_child` で削除する前提。`io_max` サブモジュールと同じ契約）
-//! - 読み戻した内容はカーネル応答（外部入力）として `unwrap` / 添字アクセスなしで解析する
-//! - `unsafe` は持たない。待機を伴わないファイル I/O のみのためタイムアウトは設けない
-//!
-//! # `--blkio-weight` の写像
-//! [`IoWeight::from_blkio_weight`]: `10..=1000` を `1..=10000` へ写す線形写像（整数除算・切り捨て）
-//! `io.weight = 1 + (blkio_weight - 10) * 9999 / 990`。範囲外（`0` を含む）は `InvalidArgument`。
-//! Docker 流の「`0` = 未指定」の解釈は呼び出し側の責務で、本モジュールは曖昧な値を黙って既定値にしない。
-//! 線形写像の性質上、Docker 既定相当の 500 は 4950 へ写り cgroup v2 の既定 100 とは一致しない
-//! （未指定時は書き込まず既定 100 を保つ運用とする）。
-//!
-//! # `--blkio-weight` の書き込み先（#1534）
-//! [`ContainerCgroup::set_blkio_weight`] は runc（`fs2/io.go`）互換で書き込み先を 1 つに決める。
-//! `io.bfq.weight` があれば変換せずそこへだけ書き（BFQ の値域 `1..=1000` に Docker 値が収まる）、
-//! `ENOENT` のときだけ上の写像で `io.weight` へ書く。`ENOENT` 以外の open 失敗はフォールバックせず
-//! エラーにする（fail-closed）。実際の書き込み先は [`BlkioWeightTarget`] で返し、呼び出し側が
-//! 利用者へ示せる。`io.bfq.weight` の詳細は `io_bfq_weight` サブモジュールを参照。
-//!
-//! 設計判断: 両方のファイルへ書く案は、失敗面が倍になりどちらが効いているか示せず、runc / crun の
-//! 挙動からも外れるため採らない。`io.bfq.weight` があっても BFQ が使われているとは限らず、
-//! 配分に効くことは保証しない。
+//! - 呼び出し元: start の cgroup 連鎖（`start_chain` の `apply_limits` が [`ContainerCgroup::set_blkio_weight`] を呼ぶ。OCI
+//!   `linux.resources.blockIO.weight` の反映。TASK-29・TASK-157 系）
+//! - 前提: 親 cgroup の `cgroup.subtree_control` で `io` controller が有効化済み（[`super::DelegatedCgroup::enable_controllers`]。
+//!   未委譲なら有効化の時点で拒否される）。`io.weight` が存在しない（`io` が未有効、
+//!   またはカーネルが提供しない）場合は `FailedPrecondition`（[`CgroupStep::SetIoWeight`]）で、成功扱いにしない
+//! - 書き込み先は保持している O_PATH ディレクトリ fd 起点の `openat`（`O_NOFOLLOW`）で、パス文字列から cgroup
+//!   を再解決しない（TOCTOU・symlink 対策）
+//! - 書き込み後に上限付きで読み戻し、`default` 行が要求値と一致しなければ `FailedPrecondition`（fail-closed）。
+//!   書き込みが成功した後に読み戻し（解析・一致確認）で失敗しても巻き戻さず、書いた値はカーネルに残る（子
+//!   cgroup は空で、呼び出し側が `remove_child` で削除する前提。`io_max` サブモジュールと同じ契約）
+//! - 読み戻した内容はカーネル応答（外部入力）として `unwrap` / 添字アクセスなしで解析する。`unsafe` は持たない。
+//!   待機を伴わないファイル I/O のみのためタイムアウトは設けない
+//! - `--blkio-weight` の写像は [`IoWeight::from_blkio_weight`]（`10..=1000` を `1..=10000` へ線形に写す。式と境界は同メソッドの
+//!   doc）。書き込み先の決め方（`io.bfq.weight` 優先）は [`ContainerCgroup::set_blkio_weight`] の doc
 //!
 //! # 未実装（REPAIR-3）
-//! - `io.weight` は I/O コスト制御が提供するファイルで、`io` を有効化してもカーネル構成によっては存在しない。
-//!   重みが実効を持つのは対象デバイスで比例配分が有効な場合に限られ、本 API は「値がファイルへ入ったこと」
-//!   までを保証する（配分の実効は保証しない）
-//! - デバイス別重み（`--blkio-weight-device` 相当）
-//! - OCI `linux.resources.blockIO.weight` からの反映と launcher への結線（TASK-29 / TASK-157 系）
+//! - `io.weight` は I/O コスト制御が提供するファイルで、カーネル構成によっては `io` を有効化しても存在しない。本 API
+//!   が保証するのは「値がファイルへ入ったこと」までで、配分の実効は保証しない
+//! - デバイス別重み（`--blkio-weight-device` 相当・OCI `linux.resources.blockIO.weightDevice`）
 
 use std::fs::File;
 use std::io::Write as _;
@@ -134,6 +113,12 @@ impl IoWeight {
     }
 
     /// `--blkio-weight`（`10..=1000`）から `io.weight` への線形変換。範囲外は `InvalidArgument`。
+    ///
+    /// `10..=1000` を `1..=10000` へ写す線形写像（整数除算・切り捨て）で、
+    /// `io.weight = 1 + (blkio_weight - 10) * 9999 / 990`。
+    /// `0` も範囲外で、Docker 流の「`0` = 未指定」の解釈は呼び出し側の責務（曖昧な値を黙って既定値にしない）。
+    /// 線形写像の性質上、Docker 既定相当の 500 は 4950 へ写り cgroup v2 の既定 100 とは一致しない
+    /// （未指定時は書き込まず既定 100 を保つ運用とする）。
     pub fn from_blkio_weight(weight: u16) -> Result<Self, CgroupError> {
         Self::from_blkio(BlkioWeight::new(weight)?)
     }
@@ -221,13 +206,16 @@ impl ContainerCgroup {
         write_io_weight_recorded(self.fd.as_fd(), recorder, weight)
     }
 
-    /// `--blkio-weight` を書く（SUP-13・CORE-4・#1534）。runc 互換で書き込み先を 1 つに決める。
+    /// `--blkio-weight` を書く（SUP-13・CORE-4）。runc（`fs2/io.go`）互換で書き込み先を 1 つに決める。
     ///
-    /// - `io.bfq.weight` がある: 変換せずそこへだけ書く
-    /// - `io.bfq.weight` が無い（`ENOENT`）: 変換して `io.weight` へ書く
-    /// - `io.bfq.weight` の open が `ENOENT` 以外で失敗: エラー（`io.weight` へフォールバックしない）
+    /// - `io.bfq.weight` がある: 変換せずそこへだけ書く（BFQ の値域 `1..=1000` に Docker 値が収まる。詳細は `io_bfq_weight`
+    ///   サブモジュール）
+    /// - `io.bfq.weight` が無い（`ENOENT`）: [`IoWeight::from_blkio_weight`] の写像で変換して `io.weight` へ書く
+    /// - `io.bfq.weight` の open が `ENOENT` 以外で失敗: エラー（`io.weight` へフォールバックしない。fail-closed）
     ///
-    /// 保証するのは値がファイルへ入ったことまでで、配分に効くことは保証しない。
+    /// 実際の書き込み先は [`BlkioWeightTarget`] で返し、呼び出し側が利用者へ示せる。両方のファイルへ書くことはしない
+    /// （失敗面が倍になりどちらが効いているか示せず、runc / crun の挙動からも外れるため）。`io.bfq.weight` があっても
+    /// BFQ が使われているとは限らず、保証するのは値がファイルへ入ったことまでで、配分に効くことは保証しない。
     /// 操作名 `cgroup.set_blkio_weight` で全終了経路を記録する（REPAIR-4）。
     pub fn set_blkio_weight(
         &self,
@@ -393,7 +381,7 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn scratch(tag: &str) -> (crate::scratch_root::ScratchDir, std::path::PathBuf) {
-        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         crate::test_support::scratch_child(&format!("fc-ioweight-{tag}"), "d")
     }
 
@@ -524,7 +512,7 @@ mod tests {
         std::fs::read_to_string(base.join(name)).unwrap()
     }
 
-    /// SUP-13・#1534: `--blkio-weight` の境界値。
+    /// SUP-13: `--blkio-weight` の境界値。
     #[test]
     fn sup13_issue1534_blkio_weight_bounds() {
         for bad in [0, 9, 1001, u16::MAX] {
@@ -536,7 +524,7 @@ mod tests {
         assert_eq!(blkio(1000).weight(), 1000);
     }
 
-    /// SUP-13・#1534: `io.bfq.weight` があればそこへ無変換で書き、`io.weight` は触らない。
+    /// SUP-13: `io.bfq.weight` があればそこへ無変換で書き、`io.weight` は触らない。
     #[cfg(all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -553,7 +541,7 @@ mod tests {
         assert_eq!(read(&base, "io.weight"), "default 100\n");
     }
 
-    /// SUP-13・#1534: `io.bfq.weight` が無ければ変換して `io.weight` へ書く。
+    /// SUP-13: `io.bfq.weight` が無ければ変換して `io.weight` へ書く。
     #[cfg(all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -572,7 +560,7 @@ mod tests {
         assert!(!base.join("io.bfq.weight").exists());
     }
 
-    /// SUP-13・#1534: 両方とも無ければ `io.weight` 側の `FailedPrecondition`。
+    /// SUP-13: 両方とも無ければ `io.weight` 側の `FailedPrecondition`。
     #[cfg(all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -586,7 +574,7 @@ mod tests {
         assert_eq!(e.step, CgroupStep::SetIoWeight);
     }
 
-    /// SUP-13・#1534: `io.bfq.weight` が ENOENT 以外（ここでは EISDIR）で開けないときは
+    /// SUP-13: `io.bfq.weight` が ENOENT 以外（ここでは EISDIR）で開けないときは
     /// `io.weight` へフォールバックせずエラーにする。
     #[cfg(all(
         target_pointer_width = "64",
@@ -603,7 +591,7 @@ mod tests {
         assert_eq!(read(&base, "io.weight"), "default 100\n");
     }
 
-    /// SUP-13・#1534: `io.bfq.weight` が symlink なら拒否し、リンク先も `io.weight` も変えない。
+    /// SUP-13: `io.bfq.weight` が symlink なら拒否し、リンク先も `io.weight` も変えない。
     #[cfg(all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -621,7 +609,7 @@ mod tests {
         assert_eq!(read(&base, "io.weight"), "default 100\n");
     }
 
-    /// SUP-13・#1534: 読み戻しの不一致は成功扱いにせず、巻き戻さない。
+    /// SUP-13: 読み戻しの不一致は成功扱いにせず、巻き戻さない。
     /// `999\n` へ `10` を書くと `O_TRUNC` なしの上書きで `109\n` が残る。
     #[cfg(all(
         target_pointer_width = "64",
@@ -642,7 +630,7 @@ mod tests {
         assert_eq!(read(&base, "io.bfq.weight"), "109\n");
     }
 
-    /// SUP-13・#1534: 読み戻しが形式不正なら解析エラーで失敗する。
+    /// SUP-13: 読み戻しが形式不正なら解析エラーで失敗する。
     #[cfg(all(
         target_pointer_width = "64",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -661,7 +649,7 @@ mod tests {
         );
     }
 
-    /// SUP-13・#1534・REPAIR-4: `set_blkio_weight` の成功・失敗が `cgroup.set_blkio_weight` に記録される。
+    /// SUP-13・REPAIR-4: `set_blkio_weight` の成功・失敗が `cgroup.set_blkio_weight` に記録される。
     /// 記録はラッパー経由（record_op）で、ここでは同じ名前と実体で直接確かめる。
     #[cfg(all(
         target_pointer_width = "64",

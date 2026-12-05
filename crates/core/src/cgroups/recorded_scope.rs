@@ -1,49 +1,25 @@
-//! 状態記録に残した委譲スコープを、検証つきで直接開いてコンテナ cgroup を消す経路（#2096・OCI-6・CORE-3）。
+//! 状態記録に残した委譲スコープを、検証つきで直接開いてコンテナ cgroup を消す経路（OCI-6・CORE-3）。
 //!
-//! # 役割と呼び出し元
-//!
-//! `oci_runtime::delete` は、記録された配置（`StateRecord::cgroup`）のスコープと、削除側の remover が
-//! 検出したスコープ（[`super::DelegatedCgroup`]）が食い違うとき、従来は `FailedPrecondition` で拒否していた
-//! （#1314 の決定 3-ii）。#2060 のオーナー決定（2026-10-16・案 B）でこれを変え、記録のスコープを fd 起点で
-//! 開いて消せるようにした。本モジュールがその実体で、`DelegatedCgroup` の
-//! `ContainerCgroupRemover::remove_recorded` が [`remove_recorded_with`] を呼ぶ（CLI の `delete` は
-//! `DetectedCgroupRemover` 経由でここへ届く）。別プロセスからコンテナ cgroup が空かを確かめる #2011 も、
-//! 検出スコープとの一致を条件にせず [`RecordedCgroupScope::open`] へ揃え、問い合わせ・停止の経路
-//! ([`ensure_no_process_in_recorded`]。下の「別プロセスの残存の確認」) を同じ規則で提供する。
+//! `oci_runtime::delete` は、記録された配置（`StateRecord::cgroup`）のスコープが、削除側の remover
+//! が検出したスコープ（[`super::DelegatedCgroup`]）と食い違うとき、記録のスコープを fd 起点で開いて消す。
+//! 本モジュールがその実体で、`DelegatedCgroup` の `ContainerCgroupRemover::remove_recorded` が [`remove_recorded_with`] を呼ぶ（CLI の
+//! `delete` は `DetectedCgroupRemover` 経由でここへ届く）。別プロセスからコンテナ cgroup が空かを確かめる経路も、
+//! 検出スコープとの一致を条件にせず [`RecordedCgroupScope::open`] を使う（[`ensure_no_process_in_recorded`]。
+//! 結果の意味は同関数の doc）。
 //!
 //! # 契約（fail-closed）
-//!
-//! - 記録のスコープは `state.json` 由来の外部入力として扱う。`/sys/fs/cgroup` から 1 要素ずつ
-//!   `O_NOFOLLOW`・O_PATH で開いて cgroup2 を確かめる（symlink・別 FS への誘導を拒否）。要素と深さは
-//!   `CgroupScope` の検証とは独立にもう一度検証する（多層防御）。ID だけからパスを組み立てない
-//! - 開いたスコープは、検出時と同じ規則（[`super::verify_delegated_scope`]）で委譲を検証する。euid が 0 でなければ
-//!   ディレクトリ・`cgroup.procs`・`cgroup.subtree_control` の所有者が euid であること、`cgroup.type` が
-//!   `domain` であること。euid 0 では所有者の検証を省く（検出と同じ。root の状態ルートは root 所有という前提）
-//! - 消す対象は `fc-<id>@<instance>`（記録された instance から作る名前）だけ。コンテナ cgroup 自身の
-//!   `cgroup.procs` が空でなければ何も kill せず `FailedPrecondition` を返す（共用する
-//!   `remove_container_cgroup_with` の掃除が確かめる）。待機は `exec-*` の掃除の 5 秒上限だけ（REPAIR-5）
-//! - スコープ（または途中の要素）が存在しなければ `Ok(None)`（呼び出し側で `NotPresent`）。他の失敗は
-//!   すべてエラーで、何も kill・削除しない。`TraitError` の message は固定文言で、パス・errno を含めない
-//!
-//! # 別プロセスの残存の確認（#2011・CORE-2・SEC-1）
-//!
-//! `ProductionLauncher::confirm_no_process_recorded` が、台帳に無い ID（クラッシュした supervisor が起動した
-//! 残存）を記録済みの配置から確かめるために呼ぶ。`oci_runtime::start::recover_interrupted_start` が取得済みの
-//! レコードの配置を渡す。結果は [`RecordedCgroupOutcome`]:
-//!
-//! - スコープまたはコンテナ cgroup が無い → `AlreadyAbsent`。cgroup v2 ではプロセスや子 cgroup が居る
-//!   cgroup は `rmdir` できないため、無いことはプロセスが居ないことを意味する（PID 1 の死で scope が回収された
-//!   場合や、記録の後・mkdir の前に落ちた場合）。`NotFound` 以外の失敗は `Ok` にしない
-//! - `cgroup.events` の `populated 0` → `WasEmpty`
-//! - `populated 1` → `cgroup.kill` へ書いて期限内に `populated 0` を待つ → `Killed`。delete が空でなければ
-//!   拒否する（利用者の停止操作が前提）のと違い、回復は起動権の所有ロックを取れた後（起動者が居ない）にだけ
-//!   走り、pid が未記録のため stop・kill では止められない孤児を回収する。届くのは検証済みの
-//!   `fc-<id>@<instance>`（子孫を含む）だけ
-//!
-//! 残余: 記録したパスと同じ cgroup 名前空間から見ていること、コンテナ内のプロセスが cgroup の外へ移った場合は
-//! 検出できないこと（delete と同じ限界）。
-//!
-//! `unsafe` は持たず、syscall は既存の `crate::sys` のラッパー経由（新しい宣言なし）。
+//! - 記録のスコープは `state.json` 由来の外部入力として扱う。`/sys/fs/cgroup` から 1 要素ずつ `O_NOFOLLOW`・O_PATH で開いて
+//!   cgroup2 を確かめる（symlink・別 FS への誘導を拒否）。要素と深さは `CgroupScope`
+//!   の検証とは独立にもう一度検証する（多層防御）。ID だけからパスを組み立てない
+//! - 開いたスコープは、検出時と同じ規則（[`super::verify_delegated_scope`]）で委譲を検証する。euid が 0
+//!   でなければディレクトリ・`cgroup.procs`・`cgroup.subtree_control` の所有者が euid であること、`cgroup.type` が `domain`
+//!   であること。euid 0 では所有者の検証を省く（検出と同じ。root の状態ルートは root 所有という前提）
+//! - 消す対象は `fc-<id>@<instance>`（記録された instance から作る名前）だけ。コンテナ cgroup 自身の `cgroup.procs`
+//!   が空でなければ何も kill せず `FailedPrecondition` を返す（共用する `remove_container_cgroup_with` の掃除が確かめる）。
+//!   待機は `exec-*` の掃除の 5 秒上限だけ（REPAIR-5）
+//! - スコープ（または途中の要素）が存在しなければ `Ok(None)`（呼び出し側で `NotPresent`）。
+//!   他の失敗はすべてエラーで、何も kill・削除しない。`TraitError` の message は固定文言で、パス・errno を含めない
+//! - `unsafe` は持たず、syscall は既存の `crate::sys` のラッパー経由（新しい宣言なし）
 
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 
@@ -117,7 +93,23 @@ impl RecordedCgroupScope {
 
 /// 記録された配置のコンテナ cgroup に、プロセスが居ないことを確かめる（居れば止める）。`deadline` まで待つ。
 ///
-/// 本番の入口（`ensure_no_process_with` に実 `/sys/fs/cgroup` と euid を渡す）。#2011・CORE-2・SEC-1。
+/// 本番の入口（`ensure_no_process_with` に実 `/sys/fs/cgroup` と euid を渡す）。CORE-2・SEC-1。
+///
+/// `ProductionLauncher::confirm_no_process_recorded` が、台帳に無い ID（クラッシュした supervisor
+/// が起動した残存）を記録済みの配置から確かめるために呼ぶ。`oci_runtime::start::recover_interrupted_start`
+/// が取得済みのレコードの配置を渡す。結果は [`RecordedCgroupOutcome`]:
+///
+/// - スコープまたはコンテナ cgroup が無い → `AlreadyAbsent`。cgroup v2 ではプロセスや子 cgroup が居る cgroup は `rmdir`
+///   できないため、無いことはプロセスが居ないことを意味する（PID 1 の死で scope が回収された場合や、
+///   記録の後・mkdir の前に落ちた場合）。`NotFound` 以外の失敗は `Ok` にしない
+/// - `cgroup.events` の `populated 0` → `WasEmpty`
+/// - `populated 1` → `cgroup.kill` へ書いて期限内に `populated 0` を待つ → `Killed`。delete が空でなければ拒否する（利用者の
+///   停止操作が前提）のと違い、回復は起動権の所有ロックを取れた後（起動者が居ない）にだけ走り、pid
+///   が未記録のため stop・kill では止められない孤児を回収する。届くのは検証済みの
+///   `fc-<id>@<instance>`（子孫を含む）だけ
+///
+/// 残余: 記録したパスと同じ cgroup 名前空間から見ていること、コンテナ内のプロセスが cgroup
+/// の外へ移った場合は検出できないこと（delete と同じ限界）。
 pub fn ensure_no_process_in_recorded(
     id: &ContainerId,
     placement: &CgroupPlacement,
@@ -150,7 +142,7 @@ pub(super) fn ensure_no_process_with(
     kill_all_with(id, placement, deadline, euid, open_root, open_dir).map(|r| r.outcome)
 }
 
-/// 記録された配置のコンテナ cgroup の kill-all の結果（CRI-2・SUP-1・CORE-4・REPAIR-4・#4811）。
+/// 記録された配置のコンテナ cgroup の kill-all の結果（CRI-2・SUP-1・CORE-4・REPAIR-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RecordedKillAll {
@@ -163,7 +155,7 @@ pub struct RecordedKillAll {
 }
 
 /// 記録された配置のコンテナ cgroup のプロセスを `cgroup.kill` で全部止め、`deadline` まで空になるのを待つ
-/// （CRI-2・SUP-1・CORE-4・REPAIR-5・#4811）。
+/// （CRI-2・SUP-1・CORE-4・REPAIR-5）。
 ///
 /// pod の pid ns を共有するコンテナでは、init が終わっても子孫は pod の PID 1 へ付け替わって残るため、supervisor が
 /// init の終了時と停止時に呼ぶ（containerd の shim の `ShouldKillAllOnExit` と同じ扱い）。止める前に数えた件数を返す。
@@ -373,7 +365,7 @@ pub(super) fn remove_recorded_with(
 }
 
 /// 記録された配置のコンテナ cgroup を、`cgroup.kill` を一切書かずに消す（回復後の配置の記録し直しの前提。
-/// CORE-2・OCI-6・SEC-1・#4814）。
+/// CORE-2・OCI-6・SEC-1）。
 ///
 /// `cgroups::DelegatedCgroup::resume_recorded_scope` が、検出スコープと記録のスコープが食い違うときに呼ぶ。
 /// スコープかコンテナ cgroup が無ければ `NotPresent`、空なら消して `Removed`。プロセスが居る（子孫の `exec-*` を
@@ -488,7 +480,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn tmp(label: &str) -> (crate::scratch_root::ScratchDir, std::path::PathBuf) {
-        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         crate::test_support::scratch_child(&format!("fandhe-recscope-{label}"), "d")
     }
 
@@ -555,7 +547,7 @@ mod tests {
         )
     }
 
-    /// OCI-6（#2096）: 記録したスコープの要素が無い場合は `NotPresent`（何も作らない）。
+    /// OCI-6: 記録したスコープの要素が無い場合は `NotPresent`（何も作らない）。
     #[test]
     fn oci6_recorded_scope_absent_is_not_present() {
         let (_scratch, root) = tmp("absent");
@@ -571,7 +563,7 @@ mod tests {
         assert!(!root.join("user.slice").join("x.scope").exists());
     }
 
-    /// SEC-1（#2096）: スコープの所有者が euid と違えば `PermissionDenied` で、何も触れない。
+    /// SEC-1: スコープの所有者が euid と違えば `PermissionDenied` で、何も触れない。
     #[test]
     fn sec1_recorded_scope_owner_mismatch_is_permission_denied() {
         let (_scratch, root) = tmp("owner");
@@ -589,7 +581,7 @@ mod tests {
         );
     }
 
-    /// CORE-3（#2096）: `cgroup.type` が `domain` でなければ `FailedPrecondition` で、何も削除しない。
+    /// CORE-3: `cgroup.type` が `domain` でなければ `FailedPrecondition` で、何も削除しない。
     #[test]
     fn core3_recorded_scope_wrong_cgroup_type_is_failed_precondition() {
         let (_scratch, root) = tmp("type");
@@ -601,7 +593,7 @@ mod tests {
         assert!(ctr.is_dir());
     }
 
-    /// OCI-6（#2096）: 記録の instance と名前が違うコンテナ cgroup（`fc-c1@8`）には触れず `NotPresent`。
+    /// OCI-6: 記録の instance と名前が違うコンテナ cgroup（`fc-c1@8`）には触れず `NotPresent`。
     #[test]
     fn oci6_recorded_scope_other_instance_is_untouched() {
         let (_scratch, root) = tmp("instance");
@@ -615,7 +607,7 @@ mod tests {
         assert!(other.is_dir());
     }
 
-    /// CORE-2・SEC-1（#4814）: kill しない削除は、スコープが無ければ `NotPresent`、`exec-*` にプロセスが居れば
+    /// CORE-2・SEC-1: kill しない削除は、スコープが無ければ `NotPresent`、`exec-*` にプロセスが居れば
     /// `cgroup.kill` に書かずディレクトリも残して `FailedPrecondition`。
     #[test]
     fn core2_4814_recorded_removal_without_kill_never_kills() {
@@ -649,7 +641,7 @@ mod tests {
         assert!(exec.is_dir());
     }
 
-    /// OCI-6・CORE-2（#2096）: コンテナ cgroup の `cgroup.procs` が空でなければ `FailedPrecondition` で、
+    /// OCI-6・CORE-2: コンテナ cgroup の `cgroup.procs` が空でなければ `FailedPrecondition` で、
     /// `exec-*` の `cgroup.kill` にも書かず、ディレクトリも残す。
     #[test]
     fn oci6_recorded_scope_nonempty_container_is_refused() {
@@ -669,7 +661,7 @@ mod tests {
         assert!(ctr.join("exec-1-2").is_dir());
     }
 
-    /// SEC-1（#2096）: ルート cgroup の記録は非 root では `PermissionDenied`、不正な要素・過大な深さは
+    /// SEC-1: ルート cgroup の記録は非 root では `PermissionDenied`、不正な要素・過大な深さは
     /// `FailedPrecondition`（`CgroupScope` を経由せず直接渡して多層防御を確かめる）。
     #[test]
     fn sec1_recorded_scope_rejects_invalid_components_and_non_root_root() {
@@ -685,7 +677,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::FailedPrecondition);
     }
 
-    /// ERR-2（#2096）: `TraitError` の message は固定文言で、tmp のパス・errno の文字列を含まない。
+    /// ERR-2: `TraitError` の message は固定文言で、tmp のパス・errno の文字列を含まない。
     #[test]
     fn oci6_recorded_scope_errors_hide_paths() {
         let (_scratch, root) = tmp("hide");
@@ -704,7 +696,7 @@ mod tests {
         );
     }
 
-    // ---- #2011: 別プロセスの残存の確認（ensure_no_process_with） ----
+    // ---- 別プロセスの残存の確認（ensure_no_process_with） ----
 
     fn ensure(
         root: &Path,
@@ -734,7 +726,7 @@ mod tests {
         ctr
     }
 
-    /// CORE-2（#2011）: スコープが無い・コンテナ cgroup が無い・名前を作れない場合は `AlreadyAbsent`。
+    /// CORE-2: スコープが無い・コンテナ cgroup が無い・名前を作れない場合は `AlreadyAbsent`。
     #[test]
     fn core2_issue2011_absent_scope_or_container_is_already_absent() {
         let (_scratch, root) = tmp("ens-absent");
@@ -749,7 +741,7 @@ mod tests {
         );
     }
 
-    /// CORE-2（#2011）: `populated 0` は `WasEmpty` で、`cgroup.kill` には書かない。
+    /// CORE-2: `populated 0` は `WasEmpty` で、`cgroup.kill` には書かない。
     #[test]
     fn core2_issue2011_unpopulated_is_was_empty_without_kill() {
         let (_scratch, root) = tmp("ens-empty");
@@ -762,7 +754,7 @@ mod tests {
         assert_eq!(fs::read_to_string(ctr.join("cgroup.kill")).expect("r"), "");
     }
 
-    /// CORE-2・SEC-1（#2011）: `populated 1` は `cgroup.kill` へ `1` を書き、`populated 0` を確かめて `Killed`。
+    /// CORE-2・SEC-1: `populated 1` は `cgroup.kill` へ `1` を書き、`populated 0` を確かめて `Killed`。
     #[test]
     fn core2_issue2011_populated_is_killed_and_confirmed() {
         let (_scratch, root) = tmp("ens-kill");
@@ -789,7 +781,7 @@ mod tests {
         assert_eq!(fs::read_to_string(ctr.join("cgroup.kill")).expect("r"), "1");
     }
 
-    /// CRI-2・SUP-1・CORE-4（#4811）: 件数の読み取りに失敗しても `cgroup.kill` は書き、件数は `None` で `Killed`
+    /// CRI-2・SUP-1・CORE-4: 件数の読み取りに失敗しても `cgroup.kill` は書き、件数は `None` で `Killed`
     /// （数えるのは観測のためだけで、読みの失敗・遅れで止めずに返さない）。
     #[test]
     fn cri2_sup1_4811_kill_all_kills_even_when_counting_fails() {
@@ -822,7 +814,7 @@ mod tests {
         assert_eq!(fs::read_to_string(ctr.join("cgroup.kill")).expect("r"), "1");
     }
 
-    /// CRI-2・SUP-1・CORE-4（#4811）: kill-all は止める前の `cgroup.procs` の件数を返し、`cgroup.kill` に `1` を書いて
+    /// CRI-2・SUP-1・CORE-4: kill-all は止める前の `cgroup.procs` の件数を返し、`cgroup.kill` に `1` を書いて
     /// 期限内に `populated 0`・`cgroup.procs` が空になるのを確かめる。無い・空のときは書かずに 0 件。
     #[test]
     fn cri2_sup1_4811_kill_all_counts_and_empties_container() {
@@ -873,7 +865,7 @@ mod tests {
         assert_eq!(fs::read_to_string(ctr.join("cgroup.kill")).expect("r"), "");
     }
 
-    /// REPAIR-5・CORE-2（#2011）: kill 後も `populated 1` のままなら期限で `Timeout`（`Ok` にしない）。
+    /// REPAIR-5・CORE-2: kill 後も `populated 1` のままなら期限で `Timeout`（`Ok` にしない）。
     #[test]
     fn core2_issue2011_still_populated_after_kill_times_out() {
         let (_scratch, root) = tmp("ens-timeout");
@@ -883,7 +875,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Timeout);
     }
 
-    /// CORE-2（#2011）: 期限切れで `populated 1` なら kill せずに `Timeout`。
+    /// CORE-2: 期限切れで `populated 1` なら kill せずに `Timeout`。
     #[test]
     fn core2_issue2011_expired_deadline_does_not_kill() {
         let (_scratch, root) = tmp("ens-expired");
@@ -895,7 +887,7 @@ mod tests {
         assert_eq!(fs::read_to_string(ctr.join("cgroup.kill")).expect("r"), "");
     }
 
-    /// CORE-2（#2011）: `cgroup.kill` が無ければ `Ok` にせず `Unimplemented`。
+    /// CORE-2: `cgroup.kill` が無ければ `Ok` にせず `Unimplemented`。
     #[test]
     fn core2_issue2011_missing_cgroup_kill_is_unimplemented() {
         let (_scratch, root) = tmp("ens-nokill");
@@ -904,7 +896,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Unimplemented);
     }
 
-    /// SEC-1（#2011）: スコープの所有者不一致は `PermissionDenied`、`cgroup.events` の欠落・解析不能は `Ok` にしない。
+    /// SEC-1: スコープの所有者不一致は `PermissionDenied`、`cgroup.events` の欠落・解析不能は `Ok` にしない。
     #[test]
     fn sec1_issue2011_unverifiable_states_are_errors() {
         let (_scratch, root) = tmp("ens-err");

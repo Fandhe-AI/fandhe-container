@@ -1,6 +1,6 @@
 //! バイナリ `fandhe-container-plugin-mcp` の入口（MCP サーバー plugin の参照実装。MCP-1・MCP-2。TASK-118・MS-4）。
 //!
-//! TASK-118.1（#464）で独立バイナリとしてビルドできるようにした雛形。MCP クライアントが stdio で
+//! TASK-118.1 の独立バイナリ。MCP クライアントが stdio で
 //! 起動するか、core が PLUG-4 の発見機構で起動するかは未確定のため、stdout は JSON-RPC の応答経路
 //! として予約し何も書かない。診断は stderr に 1 行 JSON（`code` / `message`、英語）で出す。
 //!
@@ -10,7 +10,7 @@
 //!   `tools/call`、modern 経路は `server/discover` を含む。TASK-118.2・118.3・MCP-3。処理本体は lib の `server`）。
 //! - UDS: 同環境変数が設定済みなら、core（またはそれを模したハーネス）が bind 済みの UDS へ
 //!   `UdsStream::connect`（server の peer UID 検証つき。PLUG-12）で接続し、同じ JSON-RPC 処理を
-//!   その上で行う（TASK-118.4・#467。処理本体は lib の `uds`）。stdin / stdout は使わず stdout へ何も書かない。
+//!   その上で行う（TASK-118.4。処理本体は lib の `uds`）。stdin / stdout は使わず stdout へ何も書かない。
 //!   接続方向は plugin-macos / plugin-windows と同じ（core が bind、plugin が connect）。別 UID の
 //!   listener には 1 バイトも送らず `PERMISSION_DENIED`・終了コード 3 で fail-closed する。
 //!
@@ -19,11 +19,11 @@
 //! （空・相対・`..` 含み）は 2（`INVALID_ARGUMENT`）、UDS への接続失敗は 3（plugin-macos / -windows と同じ値で、
 //! core 側 proxy が同じ規則で扱えるようにする）。引数・環境変数の値・socket パスは出力へ埋め込まない。
 //! peer 認証の拒否イベントは、socket パスを除いた構造化 1 行（`PathlessPeerAuthObserver`）にして
-//! 接続失敗の診断の直前に stderr へ出す（SEC-4。永続的な監査ログへの配線は core 側との結線で未実装（結線は別 issue で行う。#1869 で設計した plugin-backend-wiring.md 4.9 では入口の対象外で、追跡 issue は未起票。起票の要否は #3417 のコメントでユーザーに諮った）。REPAIR-3）。
+//! 接続失敗の診断の直前に stderr へ出す（SEC-4。永続的な監査ログへの配線は core 側との結線と合わせて未実装。REPAIR-3）。
 //! `list_containers` の状態ルート解決では core が `XDG_RUNTIME_DIR` を読む。
 //!
 //! 未実装（REPAIR-3。TASK-118 の後続 sub で扱う）: `start_container` の本番起動（supervisor 起動の
-//! adapter。#1718 待ちで、現状は `UNIMPLEMENTED` を `isError` で返す）、core 側 proxy との結線・UDS 上のフレーミングの確定（別 issue で行う。#1869 で設計した plugin-backend-wiring.md 4.9 では入口の対象外で、追跡 issue は未起票。起票の要否は #3417 のコメントでユーザーに諮った。現状は改行区切りの暫定契約）。
+//! adapter。#1718 待ちで、現状は `UNIMPLEMENTED` を `isError` で返す）、core 側 proxy との結線・UDS 上のフレーミングの確定（別 issue で行う。未起票・要否は #3417。設計は plugin-backend-wiring.md 4.9 で入口は対象外。現状は改行区切りの暫定契約）。
 
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;

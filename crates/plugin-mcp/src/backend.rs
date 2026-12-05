@@ -1,9 +1,9 @@
-//! `tools/call` の 2 ツール（`list_containers`・`start_container`）が呼ぶバックエンド（MCP-2。TASK-118.3・#466・MS-4）。
+//! `tools/call` の 2 ツール（`list_containers`・`start_container`）が呼ぶバックエンド（MCP-2。TASK-118.3・MS-4）。
 //!
 //! [`crate::server::handle_message_with`] が `tools/call` を検証した後、ツールの意味の単位でこの
 //! [`ToolBackend`] へ委ねる。プロトコル処理（JSON-RPC・引数検証・応答形状）と実行層の呼び出しを分け、
 //! プロトコル側はフェイクで具体値検証でき、実行層側は差し替えられる。将来 UDS 経由で core 側へ委ねる
-//! バックエンド（TASK-118.4・#467）や supervisor 起動の adapter（#1718）を差し込む枠でもある。
+//! バックエンド（TASK-118.4）や supervisor 起動の adapter（#1718）を差し込む枠でもある。
 //! エラーは core の [`TraitError`] / [`ErrorCode`]（ERR-1）で返し、ERR-5 の表への写像は呼び出し側が持つ。
 //!
 //! # 本番実装 [`CoreBackend`]
@@ -11,7 +11,6 @@
 //! - `list_containers`: CLI の `list` と同じく core の `FileStateStore`（OCI-5・TASK-31）を呼び出しごとに開き、
 //!   `StateStore::list` をページングして ID・状態・PID だけを返す。bundle・annotations は任意の UTF-8 を含み得る
 //!   ため返さない（SEC-1）。件数・ページ数に上限を設ける（[`MAX_LIST_RECORDS`]・[`MAX_LIST_PAGES`]。REPAIR-5）。
-//! - `start_container`: 未実装（REPAIR-3）。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
 //! - `start_container` の本番起動: リポジトリに supervisor 経由の起動経路がまだ無い（CLI の `start` も

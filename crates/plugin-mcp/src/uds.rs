@@ -1,4 +1,4 @@
-//! core が bind した UDS 上の JSON-RPC 2.0 処理（PLUG-12 準拠の接続。MCP-1・MCP-2。TASK-118.4・#467）。
+//! core が bind した UDS 上の JSON-RPC 2.0 処理（PLUG-12 準拠の接続。MCP-1・MCP-2。TASK-118.4）。
 //!
 //! 呼び出し元は bin（`src/main.rs`）のみ。`FANDHE_CONTAINER_PLUGIN_SOCKET` が設定されているとき、bin が
 //! `fandhe_container_plugin::UdsStream::connect`（server の peer UID 検証つき。別 UID の listener には
@@ -8,7 +8,7 @@
 //!
 //! フレーミング（暫定契約。REPAIR-3）: stdio と同じ「改行区切りの JSON-RPC 2.0、1 行 1 メッセージ」。
 //! `fandhe-container-plugin` の長さ接頭辞フレームに包むか、core 側 proxy をどう結線するかは
-//! 別 issue で確定する（#1869 で設計した plugin-backend-wiring.md 4.9 では入口の対象外で、追跡 issue は未起票。起票の要否は #3417 のコメントでユーザーに諮った）。確定したら本モジュールのフレーミングを差し替える。
+//! 別 issue で確定する（未起票。要否は #3417。設計は plugin-backend-wiring.md 4.9 で入口は対象外）。確定したら本モジュールのフレーミングを差し替える。
 //!
 //! 期限（REPAIR-5）: アイドル待ち（次のメッセージの先頭バイトまで）は EOF まで無期限（stdio と同じ）。
 //! 実装は `UdsStream::read_within` / `write_within`（1 回の I/O を指定時間だけ待つ。期限の掛け方は
@@ -200,10 +200,10 @@ pub fn serve_uds_with<S: PollStream>(
     let mut conn = ConnectionState::default();
     loop {
         state.deadline.set(None);
-        // 前のメッセージと同じ read で先読みした次のメッセージの先頭バイトは、その read の時点で
-        // 受信済みである。期限（先頭バイトの受信から読み切りまで。`Limits::message_timeout`）は
-        // その受信時刻を起点にし、前のメッセージの処理・応答送信に掛かった時間も含めて数える
-        // （REPAIR-5）。バッファが空なら、これから読む先頭バイトの受信時（`on_start`）が起点。
+        // 前のメッセージと同じ read で先読みした次のメッセージの先頭バイトは、その read の時点で受信済み。
+        // 期限（先頭バイトの受信から読み切りまで。`Limits::message_timeout`）はその受信時刻を起点にし、
+        // 前のメッセージの処理・応答送信の時間も含めて数える（REPAIR-5）。バッファが空なら、これから読む
+        // 先頭バイトの受信時（`on_start`）が起点。
         let buffered_at = if reader.buffer().is_empty() {
             None
         } else {

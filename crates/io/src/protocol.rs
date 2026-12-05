@@ -1,79 +1,46 @@
-//! パイプライン送信・バッチ ACK で使うフレームヘッダの newtype（TASK-11.2・IO-1・
-//! REPAIR-2・MS-1・#69。ヘッダ拡張は #67・#115・REPAIR-5・REPAIR-6）。
+//! パイプライン送信・バッチ ACK で使うフレームヘッダの newtype（TASK-11.2・IO-1・REPAIR-2・MS-1。
+//! ヘッダ拡張は REPAIR-5・REPAIR-6）。
 //!
-//! ヘッダは固定長 10 バイト（`[version: u8][kind: u8][payload_len: u32 LE]
-//! [header_crc: u32 LE]`）で、プロトコル版（[`PROTOCOL_VERSION`]）・種別
-//! （[`FrameKind`]）・ペイロード長（[`PayloadLen`]）・ヘッダ単体の CRC-32C
-//! （`header_crc`。`bytes[0..6]` を対象とする）を持つ。PoC-8
-//! （`03-poc/ai-self-repair` の BREAK-2）で `data_len` を 1 バイト少なく申告する
-//! 壊れ方が `cargo build` を素通りした反省から、構築時に上限検証済みの値しか
-//! 表現できない型として組み立てる（REPAIR-2）。
+//! ヘッダは固定長 10 バイト（`[version: u8][kind: u8][payload_len: u32 LE][header_crc: u32 LE]`）で、
+//! プロトコル版（[`PROTOCOL_VERSION`]）・種別（[`FrameKind`]）・ペイロード長（[`PayloadLen`]）・
+//! ヘッダ単体の CRC-32C（`header_crc`。`bytes[0..6]` が対象）を持つ。構築時に上限検証済みの値しか表現
+//! できない型にして、`data_len` の 1 バイト少ない申告（PoC-8〔`03-poc/ai-self-repair`〕の BREAK-2）が
+//! `cargo build` を素通りしないようにする（REPAIR-2）。
 //!
-//! `header_crc` を追加した理由（設計レビュー P1-2・2026-09-28 オーナー決定）:
-//! ヘッダ単体にチェックサムがないと、ストリーム読み（TASK-12・TASK-13）は
-//! フレーム全体のトレーラ CRC（[`FrameChecksum`]）を検証する前に `body_len()`
-//! （最大 [`MAX_PAYLOAD_LEN`] + [`CHECKSUM_LEN`]）ぶんのバッファを確保して
-//! 待つことになり、1 ビット化けた `payload_len` で巨大確保・待ち続けが起きる。
-//! `header_crc` は 10 バイトのヘッダだけで検証でき、化けたヘッダの値
-//! （`version`・`kind`・`payload_len`）を一切信用せずに早期拒否できる。
+//! - `header_crc` の理由: これがないとストリーム読み（TASK-12・TASK-13）はトレーラ CRC（[`FrameChecksum`]）の
+//!   検証前に `body_len()`（最大 [`MAX_PAYLOAD_LEN`] + [`CHECKSUM_LEN`]）ぶんを確保して待ち、1 ビット化けた
+//!   `payload_len` で巨大確保・待ち続けが起きる。10 バイトだけで検証でき、化けた値を信用せず早期拒否できる。
+//!   偶発的破損の検出であり、改ざん耐性ではない（`docs/design/io-protocol.md`「範囲外」節）。
+//! - `version` の理由: ホスト側 CLI と microVM ゲストは別ビルドになり得るため、版ずれを壊れたペイロードと
+//!   誤解釈しない。Hello 交換のネゴシエーションは MVP では行わず、フレームごとの照合で不一致を検出する
+//!   （`docs/design/io-protocol.md`「バージョン方針」）。
+//! - 範囲外: request id・ACK status・種別ごとのペイロード長制約は [`crate::payload`] が定める（v1 は TASK-12.2、
+//!   v2 の Create / WriteFile / Close / Nack は IO-1・REPAIR-2）。ペイロードは不透明なバイト列として扱う。
+//! - [`FrameHeader`] は [`crate::transport::WireFrame`] を実装しない（`WireFrame` はフレーム全体 [`Frame`] の境界）。
 //!
-//! `version` を追加した理由（設計レビュー P1-1）: ホスト側 CLI と microVM
-//! ゲストは別ビルドになり得るため、ワイヤー形式が変わった版ずれを検出できないと
-//! 壊れたペイロードとして誤解釈されうる。バージョンごとのネゴシエーション
-//! （Hello 交換）は MVP では行わず、フレームごとの `version` 照合で不一致を
-//! `Unimplemented` として検出する（`docs/design/io-protocol.md`「バージョン
-//! 方針」）。
+//! # 検証の順序（[`FrameHeader::from_bytes`]・[`Frame::decode_body`]）
 //!
-//! request id・ACK status はヘッダに含めない。それらのペイロード側レイアウトと、
-//! 種別ごとのペイロード長制約は、本モジュールでは扱わず [`crate::payload`] が定める
-//! （v1 の Write / Ack / Flush / FlushAck は TASK-12.2・#74、v2 の Create /
-//! WriteFile / Close / Nack は #3161・IO-1・REPAIR-2）。[`FrameHeader::from_bytes`] が検証するのは (a) `header_crc` が
-//! `bytes[0..6]` の再計算値と一致すること（不一致なら化けたヘッダの他フィールドを
-//! 一切信用せず即座に拒否する）、(b) `version` が [`PROTOCOL_VERSION`] と一致する
-//! こと、(c) 種別が既知の値であること、(d) ペイロード長が [`MAX_PAYLOAD_LEN`]
-//! 以下であること、の 4 点。[`Frame::decode_body`] はこれに加えて
-//! (e) [`Frame`] 全体（10 バイトヘッダ ‖ ペイロード）のトレーラ CRC
-//! （[`FrameChecksum`]）が一致することを検証する。ペイロードは不透明なバイト列
-//! として扱う。
-//!
-//! [`FrameHeader`] は [`crate::transport::WireFrame`] を実装しない。`WireFrame` は
-//! フレーム全体（ヘッダ + ペイロード + チェックサム。[`Frame`]）を表す型のための
-//! 境界であり、ヘッダ単体はその構成要素の 1 つに過ぎないため。[`Frame::decode`] は
-//! 受信バイト列の先頭 [`FRAME_HEADER_LEN`] バイトを [`FrameHeader::from_bytes`] で
-//! 検証してからペイロード長ぶんのバッファを確保する（DoS 対策。security.md）。
+//! - `header_crc` が `bytes[0..6]` の再計算値と不一致: `DataLoss`（他フィールドは信用しない）
+//! - `version` が [`PROTOCOL_VERSION`] と不一致: `Unimplemented`
+//! - 種別が未知、またはペイロード長が [`MAX_PAYLOAD_LEN`] 超: `InvalidArgument`
+//! - [`Frame::decode_body`] はさらに、本体長が `payload_len + CHECKSUM_LEN` と不一致なら `InvalidArgument`、
+//!   トレーラ CRC（[`FrameChecksum`]。ヘッダの `[version][kind][payload_len]` ‖ ペイロードが対象）が不一致なら
+//!   `DataLoss`
 //!
 //! # ストリーム読みの手順（TASK-12・TASK-13 が実装する想定。REPAIR-5・REPAIR-6）
-//! 1. 先頭 [`FRAME_HEADER_LEN`]（10 バイト）を読む
-//! 2. [`FrameHeader::from_bytes`] で検証する（`header_crc` → `version` → `kind` →
-//!    `payload_len` の順。上記 4 点）。ここで拒否されれば、化けた `payload_len`
-//!    を信用した巨大確保は一切発生しない
-//! 3. [`crate::recv_limits::ReceiveLimits::admit`]（TASK-13.4・#796）で設定上限
-//!    （[`MAX_PAYLOAD_LEN`] 以下へ個別設定できる）・現在の滞留件数を照合する。
-//!    ここで拒否されれば、設定上限を下回るがプロトコル上限以下の申告長でも、
-//!    まだ本体バッファは確保されない
-//! 4. 検証が通ってから [`FrameHeader::body_len`]（`≤ MAX_PAYLOAD_LEN +
-//!    CHECKSUM_LEN`。失敗しない）ぶんのバッファを
-//!    [`crate::recv_limits::AdmittedHeader::allocate_body`] で確保して読む
-//! 5. [`crate::recv_limits::AdmittedHeader::decode_body`]（[`Frame::decode_body`]
-//!    への薄い委譲）へ渡す（UDS 受信ループ〔`crates/io/src/server.rs`〕は所有権を
-//!    受け取る crate 内部の変種 `AdmittedHeader::decode_body_owned` へ渡し、
-//!    本体を複製しない。#820）
+//! 1. 先頭 [`FRAME_HEADER_LEN`] バイトを読み、[`FrameHeader::from_bytes`] で検証する（拒否されれば巨大確保は
+//!    発生しない）
+//! 2. [`crate::recv_limits::ReceiveLimits::admit`]（TASK-13.4）で設定上限（[`MAX_PAYLOAD_LEN`] 以下へ個別設定可）・
+//!    滞留件数を照合する（拒否されれば本体バッファは未確保）
+//! 3. [`FrameHeader::body_len`] ぶんを [`crate::recv_limits::AdmittedHeader::allocate_body`] で確保して読み、
+//!    [`crate::recv_limits::AdmittedHeader::decode_body`]（[`Frame::decode_body`] への委譲）へ渡す。UDS 受信ループ
+//!    （`crates/io/src/server.rs`）は所有権を受け取る内部変種 `AdmittedHeader::decode_body_owned` を使い、本体を
+//!    複製しない
 //!
-//! これにより「申告長に比例するアロケーションは検証後だけ」という DoS 対策
-//! （security.md）が、一括 [`Frame::decode`] だけでなくストリーム読み経路でも
-//! 成り立つ。`header_crc` はヘッダの偶発的破損の検出であり、改ざん耐性
-//! （真正性の保証）ではない（トレーラの [`FrameChecksum`] と同じ範囲外事項。
-//! `docs/design/io-protocol.md`「範囲外」節）。
-//!
-//! 申告長に比例するペイロード用バッファの確保は、デコード経路
-//! （[`Frame::decode`] / [`Frame::decode_body`]）全体を通じて `copy_validated_payload`
-//! （非公開関数）の 1 か所に集約しており（所有権を受け取る crate 内部の変種
-//! `Frame::decode_body_owned` は呼び出し元が確保済みの本体をそのまま再利用し、
-//! 新たに確保しない。#820）、そこへ到達するのは長さ検証（ヘッダ上限・
-//! 本体長一致）とチェックサム検証をすべて通過した後だけである（アロケーション前の
-//! 早期拒否をユニットテストで示す。TASK-83.2・#117）。受信側（ストリーム読み。
-//! TASK-12・TASK-13）が読み取り上限に使う本体長は [`FrameHeader::body_len`] から
-//! 得ること。
+//! 申告長に比例する確保は検証後だけ（security.md の DoS 対策）で、デコード経路の `copy_validated_payload`
+//! （非公開）の 1 か所に集約している（`Frame::decode_body_owned` は確保済みの本体を再利用する）。そこへ到達するのは
+//! 長さ検証とチェックサム検証の通過後だけで、早期拒否はユニットテストで示す（TASK-83.2）。受信側の読み取り上限には
+//! [`FrameHeader::body_len`] を使うこと。
 
 use crate::error::{IoError, IoErrorCode};
 use crate::transport::{WireFrame, sealed};
@@ -82,15 +49,14 @@ use crate::transport::{WireFrame, sealed};
 ///
 /// PoC-2（`03-poc/io-layer-redesign`）・linux-real-machine 版の `MAX_DATA_LEN` を
 /// 根拠とする。`fandhe-container-plugin` の境界機構（plugin-framed）が使う
-/// 16 MiB 上限とは別の境界のため流用しない。この値は暫定であり、#70・#71・
+/// 16 MiB 上限とは別の境界のため流用しない。この値は暫定であり、
 /// TASK-12・TASK-13 で見直してよい（REPAIR-3）。
 pub const MAX_PAYLOAD_LEN: u32 = 64 * 1024 * 1024;
 
 /// `MAX_PAYLOAD_LEN + 1` が `u32` の範囲を超えないことをコンパイル時に保証する。
 const _: () = assert!(MAX_PAYLOAD_LEN < u32::MAX);
 
-/// このビルドが送受信するワイヤー形式のバージョン（設計レビュー P1-1・
-/// 2026-09-28 オーナー決定）。
+/// このビルドが送受信するワイヤー形式のバージョン。
 ///
 /// ホスト側 CLI と microVM ゲストが別ビルドになり得るため、[`FrameHeader`] の
 /// 版ずれをフレームごとに検出する。ワイヤー形式（ヘッダ・フレーム全体の
@@ -100,8 +66,8 @@ const _: () = assert!(MAX_PAYLOAD_LEN < u32::MAX);
 /// [`IoErrorCode::Unimplemented`] として返す。
 ///
 /// v2: ファイル操作の種別 5〜8（[`FrameKind::Create`]・[`FrameKind::WriteFile`]・
-/// [`FrameKind::Close`]・[`FrameKind::Nack`]）の追加で 1 から繰り上げた
-/// （`docs/design/io-protocol.md` の F2・IO-1・REPAIR-2・#1886・#3161）。
+/// [`FrameKind::Close`]・[`FrameKind::Nack`]）を含む
+/// （`docs/design/io-protocol.md` の F2・IO-1・REPAIR-2）。
 /// ヘッダ 10 バイトとトレーラのレイアウトは v1 と同じで、v1 のヘッダは
 /// `Unimplemented` になる。
 pub const PROTOCOL_VERSION: u8 = 2;
@@ -162,7 +128,7 @@ pub enum FrameKind {
     FlushAck = 4,
     /// ゲスト相対パスのファイルを新規作成する要求（`O_EXCL` 相当。クライアント →
     /// サーバー）。ハンドルはこのフレームの request id。ファイル操作モードの接続
-    /// だけで受理する（v2。`docs/design/io-protocol.md` の F3・F4・IO-1・#3161）。
+    /// だけで受理する（v2。`docs/design/io-protocol.md` の F3・F4・IO-1）。
     Create = 5,
     /// ハンドルが指すファイルへ追記する要求（クライアント → サーバー。v2・F4）。
     WriteFile = 6,
@@ -266,8 +232,7 @@ impl TryFrom<usize> for PayloadLen {
 /// request id・ACK status は含まない（TASK-12・TASK-13 がペイロード側のレイアウトを
 /// 定める）。フィールドは非公開で、[`Self::new`] / [`Self::from_bytes`] を経由しない
 /// 限り値を作れない。`version` は常に [`PROTOCOL_VERSION`]（構築時に検証済み）
-/// であり、値として保持するのは検証結果を [`Self::from_bytes`] の呼び出し元へ
-/// 伝える必要がないため（不一致は構築失敗として扱う）。
+/// で、不一致は構築失敗として扱うため値としては保持しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameHeader {
     kind: FrameKind,
@@ -299,7 +264,7 @@ impl FrameHeader {
     }
 
     /// 検証済みの `payload_len` から、ヘッダに続く本体（ペイロード + チェックサム）の
-    /// バイト数を返す（TASK-83.2・IO-1・REPAIR-2・#117）。
+    /// バイト数を返す（TASK-83.2・IO-1・REPAIR-2）。
     ///
     /// `self` は [`Self::new`] / [`Self::from_bytes`] を経由してのみ構築できるため
     /// `payload_len` は既に [`MAX_PAYLOAD_LEN`] 以下であることが保証されており、
@@ -340,7 +305,7 @@ impl FrameHeader {
     /// 固定長配列からヘッダを復元する。
     ///
     /// 検証順序（先に検証したフィールドが壊れていれば後続フィールドの値を
-    /// 一切信用しない。設計レビュー P1-2）:
+    /// 一切信用しない）:
     /// 1. `header_crc` が `[version][kind][payload_len]` の再計算値と一致しない
     ///    場合は [`IoErrorCode::DataLoss`]（化けたヘッダの偶発的破損の検出。
     ///    改ざん耐性ではない）
@@ -384,7 +349,7 @@ impl FrameHeader {
 }
 
 /// `prefix`（`[version][kind][payload_len]`。[`HEADER_PREFIX_LEN`] バイト）に
-/// 対する CRC-32C を計算する（`header_crc` フィールドの値。設計レビュー P1-2）。
+/// 対する CRC-32C を計算する（`header_crc` フィールドの値）。
 ///
 /// `crate::checksum::crc32c` は `#[cfg(test)]` 限定のテスト用ヘルパーのため、
 /// 本番コードは [`crate::checksum::Crc32c`]（ストリーミング API）を直接使う
@@ -418,7 +383,7 @@ impl FrameChecksum {
 }
 
 /// ヘッダ・ペイロード・チェックサムから成るフレーム全体（TASK-11.3・IO-1・
-/// REPAIR-2・#70）。
+/// REPAIR-2）。
 ///
 /// # 不変条件
 /// - `header.payload_len().get() as usize == payload.len()`
@@ -466,25 +431,17 @@ impl Frame {
     /// # なぜ `header.to_bytes()`（10 バイト。`header_crc` を含む）ではなく
     /// `header.prefix_bytes()`（6 バイト）を使うか
     /// CRC-32C は線形写像であり、`M ‖ CRC(M)` を処理した後の CRC レジスタ状態は
-    /// `M` の中身によらず常に同じ定数（残差・residue）になる（Rocksoft の CRC
-    /// カタログが定義する「residue」と同じ性質。Ethernet FCS の自己検証定数と
-    /// 同種）。もし `header_crc` を含む 10 バイト全体をここで対象にすると、
-    /// `header_crc` が正しく再計算されてさえいれば `version`・`kind`・
-    /// `payload_len` にどんな値を入れても `crc.update(&header.to_bytes())` の
-    /// 寄与が常に同一の定数になってしまい、以降の `payload` が同じである限り
-    /// このトレーラは「どの自己整合ヘッダを差し替えても同じ値」になる
-    /// （実測: `FrameHeader::to_bytes()` で `version=1`・`payload_len=5` 固定・
-    /// `kind` だけを `Write`〜`FlushAck` に変えた 4 通りで、10 バイト全体を
-    /// 対象にすると全て `0x64e6a5da` に一致する一方、6 バイトの
-    /// `prefix_bytes()` を対象にすると 4 通りとも異なる値になることを確認
-    /// 済み）。これは「トレーラは種別・長さフィールドの破壊も検出する」という
-    /// 本関数冒頭の契約と、`repair2_decode_rejects_kind_swapped_to_valid_kind`
-    /// が確認する回帰点を静かに壊す（自己整合的に再構築された別種別のヘッダへの
-    /// 差し替えを検出できなくなる）。`header_crc` を対象から除いた
-    /// `prefix_bytes()`（意味あるフィールドのみ）を使うことで、この残差性質を
-    /// 回避し、ヘッダの意味あるフィールドすべてを従来どおりトレーラで検出できる
-    /// ようにしている（設計レビュー・2026-09-28 オーナー決定からの実装時逸脱。
-    /// 発見時の判断は PR 説明を参照）。
+    /// `M` の中身によらず常に同じ定数（残差・residue）になる。もし `header_crc` を
+    /// 含む 10 バイト全体をここで対象にすると、`header_crc` が正しく再計算されて
+    /// さえいれば `version`・`kind`・`payload_len` にどんな値を入れても寄与が常に
+    /// 同一の定数になり、`payload` が同じである限りトレーラは「どの自己整合ヘッダを
+    /// 差し替えても同じ値」になる（実測: `version=1`・`payload_len=5` 固定・`kind` だけを
+    /// `Write`〜`FlushAck` に変えた 4 通りで、10 バイト全体を対象にすると全て
+    /// `0x64e6a5da` に一致する一方、6 バイトの `prefix_bytes()` を対象にすると 4 通りとも
+    /// 異なる値になる）。これは「トレーラは種別・長さフィールドの破壊も検出する」という
+    /// 本関数冒頭の契約と、`repair2_decode_rejects_kind_swapped_to_valid_kind` が確認する
+    /// 回帰点を静かに壊す（自己整合的に再構築された別種別のヘッダへの差し替えを検出
+    /// できなくなる）。`header_crc` を除いた `prefix_bytes()` を使うことで、この残差性質を回避する。
     fn compute_checksum(header: &FrameHeader, payload: &[u8]) -> FrameChecksum {
         let mut crc = crate::checksum::Crc32c::new();
         crc.update(&header.prefix_bytes());
@@ -547,7 +504,7 @@ impl Frame {
     /// `body` は untrusted なトランスポート由来の入力を想定し、添字アクセスではなく
     /// `split_last_chunk` で読む。申告長に比例するアロケーション（`copy_validated_payload`）
     /// は、上記 1〜3 の検証をすべて通過した後にしか呼ばれない（DoS 対策。security.md・
-    /// TASK-83.2・#117）。
+    /// TASK-83.2）。
     ///
     /// 検証は `Self::verify_body`（非公開）に集約しており、所有権を受け取る
     /// crate 内部の変種（`Self::decode_body_owned`。UDS 受信経路向け）と同じ順序・同じエラー
@@ -561,8 +518,8 @@ impl Frame {
         })
     }
 
-    /// [`Self::decode_body`] の所有権を受け取る変種（REPAIR-2・IO-1・#820 codex
-    /// P0 指摘対応）。検証は同じ [`Self::verify_body`] で行い、通過したら `body` の
+    /// [`Self::decode_body`] の所有権を受け取る変種（REPAIR-2・IO-1）。検証は同じ
+    /// [`Self::verify_body`] で行い、通過したら `body` の
     /// 末尾 [`CHECKSUM_LEN`] バイト（チェックサム）を `truncate` で落として
     /// ペイロードとしてそのまま使う（本体はペイロード ‖ チェックサムの順のため、
     /// ペイロードは先頭にあり詰め直しは要らない）。
@@ -572,8 +529,7 @@ impl Frame {
     /// 申告長に比例する確保は呼び出し元がすでに `body` として済ませており、
     /// その上限は呼び出し元が [`crate::recv_limits::AdmittedHeader`] から得る
     /// （`crates/io/src/server.rs` の `BodyBuffer`）。これにより UDS 受信 1 フレーム
-    /// あたりの確保量は `body_len` ぶんの 1 回だけになる（以前は
-    /// [`Self::decode_body`] の複製で約 2 倍だった）。容量を詰める
+    /// あたりの確保量は `body_len` ぶんの 1 回だけになる。容量を詰める
     /// `shrink_to_fit` は再確保・複製になりうるため行わない（余りは
     /// [`CHECKSUM_LEN`] バイトだけ）。
     ///
@@ -659,7 +615,7 @@ impl Frame {
 }
 
 /// デコード経路（[`Frame::decode`] / [`Frame::decode_body`]）で、申告長に比例する
-/// ペイロード用バッファを確保する唯一の箇所（TASK-83.2・IO-1・REPAIR-2・#117）。
+/// ペイロード用バッファを確保する唯一の箇所（TASK-83.2・IO-1・REPAIR-2）。
 ///
 /// [`Frame::decode_body`] からは、長さ検証（[`FrameHeader::from_bytes`] の上限検証・
 /// 本体長一致）とチェックサム検証をすべて通過した後にのみ呼ばれる。新たに
@@ -876,12 +832,10 @@ mod tests {
 
     /// `version`・種別バイト・ペイロード長（`u32` LE）から、`header_crc` を
     /// 正しく再計算した [`FRAME_HEADER_LEN`] バイトの生ヘッダを組み立てる
-    /// （テスト専用ヘルパー）。`header_crc` を自前で計算せずに `kind_byte` /
-    /// `len` だけを差し替えるテストは、`from_bytes` の検証順序（`header_crc`
-    /// を最初に検証する。設計レビュー P1-2）により意図せず `DataLoss` に
-    /// 化けてしまうため、`version`・`kind`・`payload_len` の各検証を個別に
-    /// 確認したいテストはこのヘルパーで自己整合的なヘッダを作ってから
-    /// 対象フィールドだけを壊す。
+    /// （テスト専用ヘルパー）。`from_bytes` は `header_crc` を最初に検証するため、
+    /// `header_crc` を自前で計算せずに `kind_byte` / `len` だけを差し替えると意図せず
+    /// `DataLoss` になる。`version`・`kind`・`payload_len` の各検証を個別に確認したい
+    /// テストは、このヘルパーで自己整合的なヘッダを作ってから対象フィールドだけを壊す。
     fn raw_header(version: u8, kind_byte: u8, len: u32) -> [u8; FRAME_HEADER_LEN] {
         let [l0, l1, l2, l3] = len.to_le_bytes();
         let prefix = [version, kind_byte, l0, l1, l2, l3];
@@ -929,8 +883,8 @@ mod tests {
 
     /// IO-1・REPAIR-5: `header_crc` が `[version][kind][payload_len]` の
     /// 再計算値と一致しない場合、`version`・`kind`・`payload_len` のいずれかが
-    /// 妥当な値であっても `from_bytes` は `DataLoss` を返す（設計レビュー
-    /// P1-2: 化けたヘッダの値を一切信用しない）。
+    /// 妥当な値であっても `from_bytes` は `DataLoss` を返す（化けたヘッダの値を
+    /// 一切信用しない）。
     #[test]
     fn repair5_frame_header_from_bytes_rejects_header_crc_mismatch() {
         let mut bytes = raw_header(PROTOCOL_VERSION, FrameKind::Write.as_u8(), 3);
@@ -942,8 +896,8 @@ mod tests {
 
     /// IO-1・REPAIR-5: ヘッダの `version`・`kind`・`payload_len`・`header_crc` の
     /// 各バイトを 1 ビット反転すると、すべて `header_crc` の不一致として
-    /// `DataLoss` になる（設計レビュー P1-2: `header_crc` を最初に検証する
-    /// ため、他のフィールドの妥当性検証には到達しない）。
+    /// `DataLoss` になる（`header_crc` を最初に検証するため、他のフィールドの
+    /// 妥当性検証には到達しない）。
     #[test]
     fn repair5_frame_header_from_bytes_detects_any_single_bit_flip() {
         let base = raw_header(PROTOCOL_VERSION, FrameKind::Write.as_u8(), 0x0102_0304);
@@ -961,7 +915,7 @@ mod tests {
         }
     }
 
-    /// IO-1・REPAIR-2・#3161: v1 のヘッダ（`header_crc` は正しい）は
+    /// IO-1・REPAIR-2: v1 のヘッダ（`header_crc` は正しい）は
     /// `Unimplemented` になり、message に受信 `1` とこのビルドの `2` が含まれる。
     #[test]
     fn io1_v1_header_is_unimplemented() {
@@ -1039,10 +993,9 @@ mod tests {
     /// ペイロード長を実長 − 1 にする破壊）を模した入力を `decode_body` に渡すと
     /// `DataLoss` として拒否される。
     ///
-    /// 正しいフレーム（長さ N）を作った上で、ヘッダの申告長だけを N-1 に書き換え、
-    /// 本体（body）はオリジナルの後続 `(N-1)+CHECKSUM_LEN` バイトのまま渡す
-    /// （= 本来の payload 先頭 N-1 バイト + 本来の payload 最終バイト + checksum
-    /// 先頭 3 バイトが「ペイロード」として解釈される）ことで、
+    /// 正しいフレーム（長さ N）のヘッダの申告長だけを N-1 に書き換え、本体は後続の
+    /// `(N-1)+CHECKSUM_LEN` バイトのまま渡す（本来の payload 先頭 N-1 バイト + 最終
+    /// バイト + checksum 先頭 3 バイトが「ペイロード」として解釈される）ことで、
     /// 長さ検証は通るがチェックサムは一致しない状況を作る。
     #[test]
     fn repair2_decode_detects_break2_short_declared_len() {
@@ -1188,14 +1141,13 @@ mod tests {
         assert_eq!(max.body_len(), 67_108_868);
     }
 
-    /// TASK-83.2・REPAIR-2（受け入れ基準 2。#117）: `MAX_PAYLOAD_LEN` を超える申告長
+    /// TASK-83.2・REPAIR-2（受け入れ基準 2）: `MAX_PAYLOAD_LEN` を超える申告長
     /// （境界値と `u32::MAX`）を含むヘッダは、[`Frame::decode`] が
     /// [`FrameHeader::from_bytes`] の段階で拒否し、`copy_validated_payload`（申告長に
     /// 比例するペイロード用バッファの確保）を 1 度も呼ばない。
     ///
     /// 「アロケーション」は申告長に比例するペイロード用バッファの確保を指す
-    /// （`IoError` の message 用 `String` の確保はサイズが一定でこの検証対象では
-    /// ない。issue #117 実装計画 2 章）。
+    /// （`IoError` の message 用 `String` の確保はサイズが一定でこの検証対象ではない）。
     #[test]
     fn repair2_decode_rejects_over_max_len_before_allocation() {
         reset_allocation_recorder();
@@ -1216,7 +1168,7 @@ mod tests {
         assert_eq!(allocation_count(), 0);
     }
 
-    /// TASK-83.2・REPAIR-2（#117）: 上限内の申告長（`MAX_PAYLOAD_LEN` ちょうど）でも、
+    /// TASK-83.2・REPAIR-2: 上限内の申告長（`MAX_PAYLOAD_LEN` ちょうど）でも、
     /// 実際の本体が短ければ本体長不一致として `InvalidArgument` になり、
     /// `copy_validated_payload` を呼ばない。上限を通過しただけの巨大な申告に対して
     /// 64 MiB のバッファを確保してしまう増幅を防ぐことを確認する。
@@ -1234,7 +1186,7 @@ mod tests {
         assert_eq!(allocation_count(), 0);
     }
 
-    /// TASK-83.2・REPAIR-2（#117）: チェックサム不一致で拒否される経路でも
+    /// TASK-83.2・REPAIR-2: チェックサム不一致で拒否される経路でも
     /// `copy_validated_payload` を呼ばない（長さ検証を通過した後段の検証失敗でも
     /// アロケーションしないことの確認）。
     #[test]
@@ -1250,7 +1202,7 @@ mod tests {
         assert_eq!(allocation_count(), 0);
     }
 
-    /// TASK-83.2（陽性対照。#117）: 正常フレームのデコードでは
+    /// TASK-83.2（陽性対照）: 正常フレームのデコードでは
     /// `copy_validated_payload` がちょうど 1 回、申告どおりの長さで呼ばれる。
     /// この陽性対照がないと、記録器自体が動いていないために上記の
     /// `*_before_allocation` テストが偽の合格になる可能性を排除できない。
@@ -1300,7 +1252,7 @@ mod tests {
         owned
     }
 
-    /// REPAIR-2・IO-1・#820（codex P0 指摘対応）: 正常なフレーム（ペイロード長
+    /// REPAIR-2・IO-1: 正常なフレーム（ペイロード長
     /// 5 と 0）で、`decode_body_owned` は `decode_body` と同じ `Frame` を返す。
     #[test]
     fn repair2_io1_820_decode_body_owned_matches_borrowed_on_valid_frames() {
@@ -1313,7 +1265,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-2・IO-1・#820（codex P0 指摘対応）: 既存テストがある各異常系
+    /// REPAIR-2・IO-1: 既存テストがある各異常系
     /// （ペイロードのビット反転・種別の差し替え・チェックサム改変・BREAK-2 の
     /// 短い申告長・本体の過不足・上限ちょうどの申告に対する短い本体）で、
     /// `decode_body_owned` は `decode_body` と同じエラーコード・メッセージを返す。
@@ -1372,7 +1324,7 @@ mod tests {
         assert_eq!(err.code(), IoErrorCode::InvalidArgument);
     }
 
-    /// REPAIR-2・IO-1・#820（codex P0 指摘対応）: `decode_body_owned` の結果の
+    /// REPAIR-2・IO-1: `decode_body_owned` の結果の
     /// ペイロードは入力の `Vec` と同じ領域（ポインタ一致）・同じ容量
     /// （`body_len`）で、長さだけがペイロード長に縮む（追加の確保・複製を
     /// しない）。`copy_validated_payload` も呼ばない。

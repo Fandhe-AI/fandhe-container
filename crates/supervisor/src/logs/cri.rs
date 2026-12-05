@@ -1188,13 +1188,14 @@ impl CriFileSink {
                 return;
             }
             if let Some((file, len, id)) = slot.take() {
+                // 写しを先に消す。差し替えまでに受理された行も、書き込みは `guard` を待って新しいファイルへ行く。
+                *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 let new_state = Inner::Active {
                     writer: std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),
                     remaining: self.max_bytes.saturating_sub(len),
                     id,
                 };
                 old = Some(std::mem::replace(guard, new_state));
-                *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
             }
         });
         // 旧 writer は呼び出し元が応答の後に drop し、そこで旧 fd の flock が外れる（flush 済みで書き込みは起きない）。

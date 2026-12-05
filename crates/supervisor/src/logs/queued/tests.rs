@@ -41,7 +41,8 @@ struct Gated {
     gate: Mutex<Receiver<()>>,
     calls: Mutex<usize>,
     fail_part_at: Option<(usize, ErrorCode)>,
-    fail_flush: Option<ErrorCode>,
+    /// 回復しうる記録先では最初の 1 回だけ失敗し、失敗状態にする。
+    fail_flush: Mutex<Option<ErrorCode>>,
     /// 真なら `CriFileSink` と同じく失敗状態を自分で持ち、`reopen` で解除する（失敗中の呼び出しは即 `Err`）。
     recoverable: bool,
     failed: Mutex<Option<ErrorCode>>,
@@ -71,7 +72,7 @@ impl Gated {
             gate: Mutex::new(grx),
             calls: Mutex::new(0),
             fail_part_at,
-            fail_flush,
+            fail_flush: Mutex::new(fail_flush),
             recoverable,
             failed: Mutex::new(None),
         });
@@ -130,8 +131,16 @@ impl LogSink for Gated {
     }
 
     fn flush(&self) -> Result<(), TraitError> {
+        let code = {
+            let mut fail = self.fail_flush.lock().unwrap();
+            if self.recoverable { fail.take() } else { *fail }
+        };
+        if self.recoverable && code.is_some() {
+            *self.failed.lock().unwrap() = code;
+        }
+        // 失敗状態を立ててから知らせる（受け手が開き直しで解除できる）。
         let _ = self.events.lock().unwrap().send(Ev::Flush);
-        match self.fail_flush {
+        match code {
             Some(code) => Err(TraitError::new(code, "injected")),
             None => Ok(()),
         }
@@ -630,4 +639,80 @@ fn sup7_cri2_4946_recoverable_spawn_failure_is_visible_and_counted() {
         report(true, 3, 0, Some(ErrorCode::Internal))
     );
     assert_eq!(parts(&ev), vec![]);
+}
+
+/// SUP-7・CRI-2・REPAIR-4: 書きかけの行の後の flush の失敗でも、行の残りは開き直しの後に続きとして書かず、
+/// その行を終端で 1 回だけ数える。開き直しの後の行は行頭（通し番号 0）から書く。
+#[test]
+fn sup7_cri2_4946_flush_failure_breaks_open_line_once() {
+    let (inner, ev, release) = Gated::build(None, Some(ErrorCode::Unavailable), true);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    let ok = Ok(SinkOutcome::Accepted);
+    let out = |bytes: &[u8], index: u64, end: PartEnd| {
+        q.append_part_outcome(StreamKind::Stdout, bytes, part(index, end, t(0)))
+    };
+    assert_eq!(out(b"a0", 0, PartEnd::Continued), ok);
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    assert_eq!(recv(&ev), Ev::Flush);
+    // flush の失敗を受けた直後に開き直しが済み、行 A の残りは失敗の見えないまま積まれる。
+    reopen(&q);
+    assert_eq!(out(b"a1", 1, PartEnd::Continued), ok);
+    assert_eq!(out(b"a2", 2, PartEnd::Lf), ok);
+    assert_eq!(out(b"b", 0, PartEnd::Lf), ok);
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
+    assert_eq!(parts(&ev), vec![(b"b".to_vec(), 0)]);
+}
+
+/// SUP-7・CRI-2・REPAIR-4: flush の失敗の後、終端の来ないまま次の行頭を失敗中に捨てたら、前の行は書き手が
+/// 内容なしの終端（数えていない側）で 1 回数え、捨てた行頭は `drop_part` が 1 回数える。
+#[test]
+fn sup7_cri2_4946_flush_failure_counts_line_closed_by_dropped_head() {
+    let (inner, ev, release) = Gated::build(None, Some(ErrorCode::Unavailable), true);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    let out = |bytes: &[u8], index: u64, end: PartEnd| {
+        q.append_part_outcome(StreamKind::Stdout, bytes, part(index, end, t(0)))
+    };
+    assert_eq!(out(b"a0", 0, PartEnd::Continued), Ok(SinkOutcome::Accepted));
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    assert_eq!(recv(&ev), Ev::Flush);
+    let unavailable = Ok(SinkOutcome::Unaccepted(ErrorCode::Unavailable));
+    assert_eq!(out(b"b", 0, PartEnd::Lf), unavailable);
+    reopen(&q);
+    assert_eq!(out(b"c", 0, PartEnd::Lf), Ok(SinkOutcome::Accepted));
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 2, 0, None));
+    assert_eq!(parts(&ev), vec![(b"c".to_vec(), 0)]);
+}
+
+/// SUP-7・CRI-2・REPAIR-4: もう一方のストリームの書き込みの失敗でも、書きかけの行を終端で 1 回だけ数え、
+/// 開き直しの後に続きとして書かない。失敗した行と合わせて 2 行。
+#[test]
+fn sup7_cri2_4946_other_stream_failure_breaks_open_line_once() {
+    let (inner, ev, release) = Gated::recoverable(1);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    let ok = Ok(SinkOutcome::Accepted);
+    let out = |stream, bytes: &[u8], index: u64, end: PartEnd| {
+        q.append_part_outcome(stream, bytes, part(index, end, t(0)))
+    };
+    let (o, e) = (StreamKind::Stdout, StreamKind::Stderr);
+    assert_eq!(out(o, b"a0", 0, PartEnd::Continued), ok);
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    assert_eq!(recv(&ev), Ev::Flush);
+    assert_eq!(out(e, b"e", 0, PartEnd::Lf), ok);
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    let limit = Instant::now() + WAIT;
+    while q.failure_code().is_none() {
+        assert!(
+            Instant::now() < limit,
+            "timed out waiting for writer failure"
+        );
+        std::thread::yield_now();
+    }
+    reopen(&q);
+    assert_eq!(out(o, b"a1", 1, PartEnd::Lf), ok);
+    assert_eq!(out(o, b"b", 0, PartEnd::Lf), ok);
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 2, 0, None));
+    assert_eq!(parts(&ev), vec![(b"b".to_vec(), 0)]);
 }

@@ -6,10 +6,7 @@
 //!
 //! - 列の上限は断片の長さ + [`ITEM_OVERHEAD_BYTES`] の和で [`QUEUE_LIMIT_BYTES`]。列が空なら 1 件は必ず受ける
 //! - 行の途中で捨てたら内容なしの終端（[`PartEnd::Dropped`]）を上限を無視して 1 件積み、行の残りは終端まで捨てる
-//! - 開き直しで回復しうる記録先（`owns_failure_state` が真）は失敗状態を持たず、記録先の状態に従う。失敗中の行は
-//!   `Unaccepted`（記録先のコード）で捨て、書き手の `Err` の行は残りを終端まで捨てる。どちらも行ごとに 1 回数え、
-//!   開き直しの後の最初の行頭から書く。`reopen`・`failure_code` は記録先へそのまま委ねる。例外は書き手スレッドを
-//!   作れなかったときで、`Internal` に固定し（開き直しでは戻らない）、`failure_code` で見せて行ごとに数える
+//! - 回復しうる記録先（`owns_failure_state` が真）は失敗状態・`reopen` を記録先へ委ね、失った行は 1 回数える（設計文書 D5）
 //! - 回復しない記録先は最初の `Err` で失敗状態に固定して列を捨て、以後は同じコードの `Err` を返す（失った行は重複なく数える）
 //! - [`QueuedLogSink::close`] は受理を締め切り、受理済みの列を期限まで書き切る。[`QueuedLogSink::resume`] で受理を再開する。
 //!   `Drop` は待たずに締め切りだけ求める
@@ -486,7 +483,7 @@ fn fail(st: &mut State, code: ErrorCode, open: [bool; 2], inflight: bool) {
 fn run_writer(shared: &Shared, inner: &dyn LogSink) {
     // ストリームごとの断片の通し番号と先頭断片（捨てた断片を飛ばしても記録先へ整った `LinePart` を渡す）。
     let mut lines: [(u64, Vec<u8>); 2] = Default::default();
-    // 回復しうる記録先で、`Err` を受けて残りを終端まで捨てている行（ストリームごと）。
+    // 回復しうる記録先で、`Err`（append・flush）を受けて残りを終端まで捨てている行（ストリームごと）。
     let recoverable = inner.owns_failure_state();
     let mut broken = [false; 2];
     let ops = Ops::new(&shared.recorder);
@@ -545,7 +542,12 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             // 失敗状態は記録先が持ち、開き直しで戻る。書き手は抜けない。
             Err(_) if recoverable => {
                 if let Some((i, end)) = part_failed {
-                    break_line(&mut st, &mut broken, &mut lines, i, end);
+                    break_line(&mut st, &mut lines, i, end);
+                }
+                // append・flush のどちらの失敗でも、両ストリームの書きかけの行は失われうる。
+                // 行末まで捨て、終端（`skip_broken`）で 1 回数える。
+                for (b, line) in broken.iter_mut().zip(&lines) {
+                    *b |= line.0 > 0;
                 }
             }
             Err(e) => {
@@ -560,27 +562,16 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
     shared.progress.notify_all();
 }
 
-/// 回復しうる記録先で書き込みが `Err` の断片の行を扱う。行の終端なら 1 回数え、途中なら終端まで捨てる。
-/// `Dropped` の終端は数えない（捨てたときに数え済みか、内容を書き終えた前の行を閉じるだけ）。
-fn break_line(
-    st: &mut State,
-    broken: &mut [bool; 2],
-    lines: &mut [(u64, Vec<u8>); 2],
-    i: usize,
-    end: PartEnd,
-) {
+/// 回復しうる記録先で書き込みが `Err` の断片の行を扱う。行の終端なら 1 回数えて閉じる。途中（`Continued`）なら
+/// 書きかけのまま残し、呼び出し元が行末まで捨てる状態へ移す。`Dropped` の終端は数えない（捨てたときに数え済みか、
+/// 内容を書き終えた前の行を閉じるだけ）。
+fn break_line(st: &mut State, lines: &mut [(u64, Vec<u8>); 2], i: usize, end: PartEnd) {
     match end {
-        PartEnd::Continued => {
-            if let Some(b) = broken.get_mut(i) {
-                *b = true;
-            }
-        }
+        PartEnd::Continued => return,
         PartEnd::Dropped => {}
         _ => st.dropped_lines = st.dropped_lines.saturating_add(1),
     }
-    if end != PartEnd::Continued
-        && let Some(line) = lines.get_mut(i)
-    {
+    if let Some(line) = lines.get_mut(i) {
         *line = Default::default();
     }
 }

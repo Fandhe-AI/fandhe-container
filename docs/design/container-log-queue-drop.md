@@ -3,7 +3,7 @@
 コンテナ出力の書き込みを出力先ごとの列と書き手スレッドへ分ける件（[#4946](https://github.com/Fandhe-AI/fandhe-container/issues/4946)）で、
 列が満杯のときの動作と列の上限を決めた記録（SUP-7・CRI-2・SUP-1・SUP-2・CORE-9・REPAIR-4・REPAIR-5・TASK-164・MS-9）。
 
-- 本書の時点の main には、列つきの sink（`QueuedLogSink`）・`WriterReport`・`writer_stalled` は無い。実装は #4946 の後続の PR で入る（下の「後続の PR」）
+- `QueuedLogSink`・`WriterReport`・`writer_stalled` は main にある（[#5127](https://github.com/Fandhe-AI/fandhe-container/pull/5127)）。捕捉の経路への結線は #4946 の後続の PR で入る（下の「後続の PR」）
 - 前の案（満杯なら最大 2 秒待ってから捨てる。PR [#4951](https://github.com/Fandhe-AI/fandhe-container/pull/4951)）は閉じた。
   未解決の P0 1 件・P1 2 件が、どれも待つ仕組み（整理券・FIFO・期限・待ちの解除）から出ていたため
 
@@ -54,7 +54,7 @@
   `Err` を返すと呼び手（`TeeLogSink` の従来版 `append` など）がその出力先を以後呼ばなくなるため。捕捉は結果版を呼ぶので、
   捕捉の計上は結果版で行う
 - `flush`（TASK-164.3）が書き出すのは受理した行だけで、捨てた行は `flush` の後も書き出されない
-- 満杯以外の失敗（記録先の I/O エラー等）は従来どおり出力先の失敗として固定し、`Err` を返す（`Ok`・`Unaccepted` で隠さない）
+- 満杯以外の失敗（記録先の I/O エラー等）は `Ok` で隠さない。`Unaccepted` と固定の `Err` の使い分けは D5
 
 `StreamSummary::discarded_lines` との整合（[log-sink-unaccepted](log-sink-unaccepted.md) のオーナー判断 2026-12-05 と同じ数え方）:
 
@@ -101,6 +101,17 @@
 - 満杯のときに待つ動作（期限つきを含む）は今は入れない。必要になったら、コンテナごとの opt-in（Docker の `mode=blocking` 相当）として
   別の判断と PR で足す。全体の既定を待つ動作に変えない
 - 待たないため、持続的に遅い出力先が捕捉ともう一方の出力先を律速することは無くなる（#4958 の対象が無くなる）
+
+### D5. 記録先の失敗は記録先の失敗状態に従う（オーナー判断 2026-12-05）
+
+- 列つきの sink は記録先と別の失敗状態を持たない。二重に持つと、開き直しと書き手の突き合わせから数え漏れが出る（PR [#5130](https://github.com/Fandhe-AI/fandhe-container/pull/5130) のレビュー）
+- 開き直しで回復しうる記録先（`owns_failure_state` が真。`CriFileSink`）の失敗中は、行ごとに `dropped_lines` へ数えて
+  結果版で `Unaccepted`（記録先の失敗コード）を返す。捕捉は続け、開き直し後の最初の行頭から書き込みが戻る。
+  `TeeLogSink` の副の失敗（[cri-reopen-container-log-decisions](cri-reopen-container-log-decisions.md) の D3）・
+  [log-sink-unaccepted](log-sink-unaccepted.md) と同じ形
+- 固定の `Err`（以後呼ばない）は、回復しない記録先（`RotatingFileSink` など）の失敗だけに使う
+- 満杯と失敗で行を数える場所は 1 つにする（D2 の `dropped_lines`）。捨てた行・失敗中の行の数え漏れは従来どおり不具合
+- これは数え漏れを許す変更ではなく、D3 の「未受理として返し、捕捉は続ける」と列つきの sink の契約を揃える変更
 
 ## 後続の PR（#4946）
 

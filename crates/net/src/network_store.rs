@@ -1,9 +1,9 @@
-//! ネットワーク定義の状態ストア（`@networks`・FCNET1・ロック・権限・上限。NET-6・CORE-1・REPAIR-2・REPAIR-5・SEC-1・#3059）。
+//! ネットワーク定義の状態ストア（`@networks`・FCNET1・ロック・権限・上限。NET-6・CORE-1・REPAIR-2・REPAIR-5・SEC-1）。
 //!
-//! 役割: ユーザー定義ネットワークの定義を、常駐デーモンなしでファイルとロックだけで持つ（CORE-1・D-19）。
-//! CLI の `network create/rm/ls`（#3066）、supervisor、`NetworkPlugin` の実装のどれからも使う共有の土台で、
-//! 定義の符号化（FCNET1）は [`definition`]、置き場の検査・排他・上限は本モジュールが担う。
-//! 設計の正は `docs/design/network-wiring.md` の D10（ストア）と D15（期限）。
+//! ユーザー定義ネットワークの定義を、常駐デーモンなしでファイルとロックだけで持つ（CORE-1・D-19）。CLI の
+//! `network create/rm/ls`・supervisor・`NetworkPlugin` の実装が共有する土台で、定義の符号化（FCNET1）は
+//! [`definition`]、置き場の検査・排他・上限は本モジュールが担う。設計の正は `docs/design/network-wiring.md` の
+//! D10（ストア）と D15（期限）。
 //!
 //! # ディスク上の配置
 //! ```text
@@ -24,13 +24,12 @@
 //!     ├── members-intent/<id>    0700 のディレクトリ。0600 の FCMIN1（attach 前の意図記録）
 //!     └── pending-reclaim/       0700。`create`（FailedCreateClaim）と `attach/<endpoint>`（FailedAttachClaim）の請求書
 //! ```
-//! 記録の書き込みは `@tmp-<一意値>` に書いて fsync し、rename してから親ディレクトリを fsync する。`@` は
-//! メンバー ID にもネットワーク名にも現れないため、一時ファイルは正規の項目と衝突しない。書き込み系の操作は
-//! ネットワークの排他ロックのガードでだけ許す（共有ロックでは `FailedPrecondition`）。IPAM は独立したカウンタを
-//! 持たず、記録から `rebuild_ipam` で操作のたびに組み直す。
-//! `NetworkName` は先頭が `[a-z0-9]` のため、`@lock`・`@staging-*`・`@removing-*` はネットワーク名と衝突しない。
-//! ディレクトリには flock を掛けず、ロックは通常ファイルの `@lock` だけに掛ける（systemd-tmpfiles の
-//! aging が掛ける flock と競合した前例の回避。`docs/design/measurements/production-launcher-tmpfiles-flock.md`）。
+//! - 書き込み: `@tmp-<一意値>` に書いて fsync し、rename してから親ディレクトリを fsync する。`@` はメンバー ID にも
+//!   ネットワーク名（先頭は `[a-z0-9]`）にも現れないため、`@tmp-*`・`@lock`・`@staging-*`・`@removing-*` は正規の項目と
+//!   衝突しない。書き込み系の操作はネットワークの排他ロックのガードでだけ許す（共有ロックでは `FailedPrecondition`）。
+//! - IPAM: 独立したカウンタを持たず、記録から `rebuild_ipam` で操作のたびに組み直す。
+//! - flock: ディレクトリには掛けず、通常ファイルの `@lock` だけに掛ける（systemd-tmpfiles の aging が掛ける flock と
+//!   競合した前例の回避。`docs/design/measurements/production-launcher-tmpfiles-flock.md`）。
 //!
 //! # 検査（fail-closed）
 //! 権限ビットの完全一致（ディレクトリ 0700・ファイル 0600）、所有者（実効 uid）、symlink の拒否（`O_NOFOLLOW`）、
@@ -45,7 +44,7 @@
 //!
 //! # 未実装（REPAIR-3）
 //! 残った `realized.intent` のカーネル照合（所有トークンでの昇格または巻き戻し）は後続で、それまでは
-//! `network::recorded` が次の操作を拒否する。DNS ヘルパーの記録（`dns-helper`・`dns-helper.intent`）は #3070 で実装済み、subnet の pool 予約は D13（#3057）。
+//! `network::recorded` が次の操作を拒否する。subnet の pool 予約は D13（#3057）。
 //! `remove` は `definition`・`@lock` と空の既知ディレクトリ以外の項目があれば拒否するため、記録を誤って消さない。
 //! Linux 以外ではストアの全操作が `Unimplemented`（FCNET1 コーデックは 3 OS で動く）。
 
@@ -178,7 +177,7 @@ pub fn check_file_meta(
 }
 
 /// ソケットファイルの lstat 結果を検査する（純関数。DNS ヘルパーの制御 UDS `dns.ctl` を connect する前の検査。
-/// socket であること・所有者が実効 uid・権限 0600・ハードリンク 1。NET-5・PLUG-12・#3071）。
+/// socket であること・所有者が実効 uid・権限 0600・ハードリンク 1。NET-5・PLUG-12）。
 pub fn check_socket_meta(
     is_socket: bool,
     uid: u32,
@@ -256,7 +255,7 @@ mod tests {
         );
     }
 
-    /// NET-5・PLUG-12・#3071: socket・所有者・0600・nlink 1 だけを通す。
+    /// NET-5・PLUG-12: socket・所有者・0600・nlink 1 だけを通す。
     #[test]
     fn net5_3071_check_socket_meta() {
         assert!(check_socket_meta(true, 1000, 0o140600, 1, 1000).is_ok());

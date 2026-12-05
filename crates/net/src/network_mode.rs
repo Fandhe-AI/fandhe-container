@@ -1,8 +1,8 @@
-//! コンテナのネットワークモード選択（NET-6・TASK-143.1・#326・MS-8）。
+//! コンテナのネットワークモード選択（NET-6・TASK-143.1・MS-8）。
 //!
 //! bridge（既定の隔離接続。`network` モジュール）・host（ホストの network namespace 共有。
-//! `host` サブモジュール）・none（`lo` のみ。`none` サブモジュール。TASK-143.2・#327）を互いに排他な
-//! [`NetworkMode`] として表す。runtime / CLI / stack（TASK-146・#347）が「どのセットアップ経路へ
+//! `host` サブモジュール）・none（`lo` のみ。`none` サブモジュール。TASK-143.2）を互いに排他な
+//! [`NetworkMode`] として表す。runtime / CLI / stack（TASK-146）が「どのセットアップ経路へ
 //! 進むか」を判定する入口で、OS 非依存（3 OS でコンパイルされる）。host の検証本体は Linux のみ。
 //!
 //! 暗黙の既定値は置かない（host を既定にしない）。モード文字列は完全一致のホワイトリストで、
@@ -30,7 +30,7 @@ pub enum NetworkMode {
     Bridge,
     /// ホストの network namespace をそのまま共有する（分離を意図的に緩める。NET-6）。
     Host,
-    /// `lo` のみを持つ専用 netns。セットアップ本体は `none` サブモジュール（TASK-143.2・#327）。
+    /// `lo` のみを持つ専用 netns。セットアップ本体は `none` サブモジュール（TASK-143.2）。
     None,
 }
 

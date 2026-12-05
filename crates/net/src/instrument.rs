@@ -1,24 +1,17 @@
 //! net 操作の計装連携点（REPAIR-4・NET-11・TASK-136.2.1）。
 //!
 //! `NETLINK_ROUTE` ソケットの open / send / recv（`crate::netlink_route::NetlinkRouteSocket`）が、
-//! 1 回の操作ごとの結果（成功 / 失敗）と所要時間を記録先へ渡すための境界。集計（成功・失敗件数と
-//! レイテンシ分布）と構造化ログへの出力は core の `OpRecorder` が担うが、net は core に依存しない
-//! ため、本モジュールが net 内の型だけで完結するトレイトを定義する（`fandhe-container-io` の
-//! `instrument` モジュールと同じ形）。core の記録器への接続は、`docs/architecture.md` の「計装アダプタの配置」の原則
-//! （net の操作を本番で呼び、`OpRecorder` を持つ crate に置く newtype アダプタ）に従う。
-//! アダプタは `sample.kind().as_str()` を core の `OpName::new` へ、`sample.outcome()` / `sample.latency()` を `OpRecorder::record` へ写す。
-//!
+//! 1 回の操作ごとの結果（成功 / 失敗）と所要時間を記録先へ渡すための境界。集計と構造化ログへの出力は
+//! core の `OpRecorder` が担うが、net は core に依存しないため、net 内の型だけで完結するトレイトを定義する
+//! （`fandhe-container-io` の `instrument` モジュールと同じ形）。core への接続は `docs/architecture.md` の
+//! 「計装アダプタの配置」に従い、`OpRecorder` を持つ crate の newtype アダプタが
+//! `sample.kind().as_str()` を `OpName::new` へ、`sample.outcome()` / `sample.latency()` を `OpRecorder::record` へ写す。
 //! OS 非依存（型とトレイトのみ）で、Linux 以外でもアダプタをビルドできる。
 //!
-//! # 未実装範囲（REPAIR-3）
-//!
-//! - 後続の操作（address / route 送信ラッパー等。#301）の種別は、送信ラッパーと一緒に
-//!   [`NetOpKind`] へ追加する
-//!
-//! # 機微情報
-//!
-//! [`NetOpSample`] は種別・結果・レイテンシのみを持ち、メッセージ内容・アドレス・エラー文言は
-//! 持たせない（`.claude/rules/security.md`）。
+//! - 未実装（REPAIR-3）: 後続の操作（address / route 送信ラッパー等。#301）の種別は、送信ラッパーと一緒に
+//!   [`NetOpKind`] へ追加する。
+//! - 機微情報: [`NetOpSample`] は種別・結果・レイテンシのみを持ち、メッセージ内容・アドレス・エラー文言は
+//!   持たせない（`.claude/rules/security.md`）。
 
 use std::time::{Duration, Instant};
 
@@ -36,38 +29,38 @@ pub enum NetOpKind {
     NetlinkSend,
     /// netlink データグラム 1 件の受信（期限までの待機時間を含む。時間切れは失敗）。
     NetlinkRecv,
-    /// 要求 1 件の往復（送信 → seq 一致の応答 / ACK 待ち。TASK-136.2.2・#844）。内側の send / recv も
-    /// 従来どおり個別に記録される。
+    /// 要求 1 件の往復（送信 → seq 一致の応答 / ACK 待ち。TASK-136.2.2）。内側の send / recv も
+    /// 個別に記録される。
     NetlinkRequest,
-    /// link 作成要求 1 件（`RTM_NEWLINK`。`NetlinkRouteSocket::create_link`。TASK-136.3.2・#846）。
+    /// link 作成要求 1 件（`RTM_NEWLINK`。`NetlinkRouteSocket::create_link`。TASK-136.3.2）。
     /// 内側の request / send / recv も個別に記録される。
     LinkCreate,
-    /// link 設定要求 1 件（`RTM_SETLINK`。`NetlinkRouteSocket::set_link`。TASK-136.3.2・#846）。
+    /// link 設定要求 1 件（`RTM_SETLINK`。`NetlinkRouteSocket::set_link`。TASK-136.3.2）。
     LinkSet,
-    /// link 削除要求 1 件（`RTM_DELLINK`。`NetlinkRouteSocket::delete_link`。TASK-139.1・#314）。
+    /// link 削除要求 1 件（`RTM_DELLINK`。`NetlinkRouteSocket::delete_link`。TASK-139.1）。
     LinkDelete,
     /// nf_tables バッチ 1 件の送信と ACK / エラー判定（`NetlinkNetfilterSocket::send_batch`。
-    /// TASK-137.3・#306）。内側の send / recv も従来どおり個別に記録される。
+    /// TASK-137.3）。内側の send / recv も個別に記録される。
     NftBatch,
-    /// DNS ヘルパーの起動と準備完了待ち（`DnsHelperRefCounts::join`。TASK-144.1・#329・NET-7）。
+    /// DNS ヘルパーの起動と準備完了待ち（`DnsHelperRefCounts::join`。TASK-144.1・NET-7）。
     DnsHelperStart,
-    /// DNS ヘルパーの停止と回収（`DnsHelperRefCounts::leave` / 再参加時の停止再試行。TASK-144.1・#329・NET-7）。
+    /// DNS ヘルパーの停止と回収（`DnsHelperRefCounts::leave` / 再参加時の停止再試行。TASK-144.1・NET-7）。
     DnsHelperStop,
     /// `--add-host` の hosts ファイル追記 1 件（`add_host_dns::apply_add_hosts_with_recorder`。
-    /// 検証から追記・fsync までを含む。TASK-185.2・#345・NET-12）。
+    /// 検証から追記・fsync までを含む。TASK-185.2・NET-12）。
     AddHostsApply,
     /// host / none モードの `--dns` 反映（検証 + `resolv.conf` 原子的書き込み。`add_host_dns::resolv_conf`。
-    /// TASK-185.4・#347・NET-12）。
-    /// 軽量運用（`StaticHosts`）の `etc_hosts::apply_static_dns` でも使う（TASK-146.2・#336・NET-8）。
+    /// TASK-185.4・NET-12）。
+    /// 軽量運用（`StaticHosts`）の `etc_hosts::apply_static_dns` でも使う（TASK-146.2・NET-8）。
     DnsResolvConfWrite,
     /// 軽量運用（DNS ヘルパーなし）のサービス名 hosts 静的注入（検証 + 追記。
-    /// `etc_hosts::inject_service_hosts_with_recorder`。TASK-146.1・#334・NET-8）。
+    /// `etc_hosts::inject_service_hosts_with_recorder`。TASK-146.1・NET-8）。
     StaticHostsInject,
-    /// pasta の起動と準備完了待ち（`pasta::process::spawn_pasta_with_recorder`。NET-9・#1938）。
+    /// pasta の起動と準備完了待ち（`pasta::process::spawn_pasta_with_recorder`。NET-9）。
     PastaStart,
-    /// pasta の停止と回収（`PastaProcess::stop_with_recorder`。NET-9・#1938）。
+    /// pasta の停止と回収（`PastaProcess::stop_with_recorder`。NET-9）。
     PastaStop,
-    /// ネットワーク定義ストアの open（`NetworkStore::open`。NET-6・#3059）。
+    /// ネットワーク定義ストアの open（`NetworkStore::open`。NET-6）。
     NetworkStoreOpen,
     /// ネットワーク定義の作成（`NetworkStore::create`。ロック待ちを含む）。
     NetworkStoreCreate,
@@ -77,31 +70,31 @@ pub enum NetOpKind {
     NetworkStoreList,
     /// ネットワーク定義の削除（`NetworkStore::remove`）。
     NetworkStoreRemove,
-    /// メンバー記録・意図記録の書き込み（`NetworkLockGuard::write_member_intent` / `commit_member`。NET-1・#3067）。
+    /// メンバー記録・意図記録の書き込み（`NetworkLockGuard::write_member_intent` / `commit_member`。NET-1）。
     NetworkStoreMemberWrite,
-    /// メンバー記録・意図記録の削除（`NetworkLockGuard::remove_member` / `remove_member_intent`。NET-1・#3067）。
+    /// メンバー記録・意図記録の削除（`NetworkLockGuard::remove_member` / `remove_member_intent`。NET-1）。
     NetworkStoreMemberRemove,
-    /// `realized`・`realized.intent` の書き込み（NET-1・#3067）。
+    /// `realized`・`realized.intent` の書き込み（NET-1）。
     NetworkStoreRealizedWrite,
-    /// `realized`・`realized.intent` の削除（NET-1・#3067）。
+    /// `realized`・`realized.intent` の削除（NET-1）。
     NetworkStoreRealizedRemove,
-    /// 記録からの IPAM の組み直し（`NetworkLockGuard::rebuild_ipam`。NET-1・#3067）。
+    /// 記録からの IPAM の組み直し（`NetworkLockGuard::rebuild_ipam`。NET-1）。
     NetworkStoreIpamRebuild,
-    /// 回収待ちの請求書の書き込み・削除（`pending-reclaim/`。NET-1・REPAIR-4・#3067）。
+    /// 回収待ちの請求書の書き込み・削除（`pending-reclaim/`。NET-1・REPAIR-4）。
     NetworkStoreReclaimWrite,
-    /// DNS ヘルパーの記録（`dns-helper`・`dns-helper.intent`）の書き込み（NET-5・NET-7・REPAIR-4・#3070）。
+    /// DNS ヘルパーの記録（`dns-helper`・`dns-helper.intent`）の書き込み（NET-5・NET-7・REPAIR-4）。
     NetworkStoreDnsHelperWrite,
-    /// DNS ヘルパーの記録の削除（NET-5・NET-7・REPAIR-4・#3070）。
+    /// DNS ヘルパーの記録の削除（NET-5・NET-7・REPAIR-4）。
     NetworkStoreDnsHelperRemove,
-    /// 起動窓の意図記録の回収（`recover_dns_helper_intent`。NET-5・NET-7・REPAIR-4・#3070）。
+    /// 起動窓の意図記録の回収（`recover_dns_helper_intent`。NET-5・NET-7・REPAIR-4）。
     DnsHelperRecover,
-    /// DNS ヘルパーへの `Reload` の送信と `Loaded` の待ち（`reload_dns_helper`。制御 UDS。NET-5・REPAIR-4・#3071）。
+    /// DNS ヘルパーへの `Reload` の送信と `Loaded` の待ち（`reload_dns_helper`。制御 UDS。NET-5・REPAIR-4）。
     DnsHelperReload,
     /// 記録だけからのメンバー 1 件の切り離し全体（検証拒否・回収・記録の削除を含む。
-    /// `detach_member_recorded_with`。NET-1・NET-6・REPAIR-4・#3347）。
+    /// `detach_member_recorded_with`。NET-1・NET-6・REPAIR-4）。
     MemberDetachRecorded,
     /// ホストの再起動（boot ID の違い）をまたぐ記録だけからの切り離し全体
-    /// （`detach_member_after_reboot_with`。NET-1・NET-3・REPAIR-4・#3412）。
+    /// （`detach_member_after_reboot_with`。NET-1・NET-3・REPAIR-4）。
     MemberDetachAfterReboot,
 }
 

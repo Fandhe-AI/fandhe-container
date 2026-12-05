@@ -1,13 +1,13 @@
-//! netns holder と netns-dial helper が共有する下位処理（Linux のみ。REPAIR-1・REPAIR-5・NET-9・CRI-6・SEC-1・#4510）。
+//! netns holder と netns-dial helper が共有する下位処理（Linux のみ。REPAIR-1・REPAIR-5・NET-9・CRI-6・SEC-1）。
 //!
 //! 呼び出し元は `crate::netns_holder::holder`（NET-9）と `crate::netns_dial::helper`（CRI-6）の 2 つの helper プロセス本体と、
 //! 親側の `crate::netns_holder::channel`（supervisor）・`crate::netns_dial::channel`（plugin-cri）の期限つき受信と識別の
-//! 取得（#4533。親側は多スレッドのプロセスで動く。期限つき受信と識別の取得はスレッド数を前提にしない）。
+//! 取得（親側は多スレッドのプロセスで動く。期限つき受信と識別の取得はスレッド数を前提にしない）。
 //! 両者は `setns(CLONE_NEWUSER)` の前に単一スレッドで動くため、親の照合・期限つき受信・fd と参加後の ns の識別の
-//! 取得を別々に持つと、片方だけ直して欠陥が残る（#4498 の受信の修正が例）。本モジュールはその 4 つの本体を
+//! 取得を別々に持つと、片方だけ直して欠陥が残る。本モジュールはその 4 つの本体を
 //! 失敗の型に依存しない形で 1 か所に置き、失敗の `Fail` / `DialErrorCode` への写像は各 helper が持つ。
 //! 例外として errno から `NetErrorCode` への分類（[`classify`]）も置く。`NetErrorCode` は crate 共通の分類で、holder 本体・
-//! holder の親側 channel・dial の親側 channel の 3 か所が同じ写像を使い、複製すると片方だけ直す事故になるため（#4545）。
+//! holder の親側 channel・dial の親側 channel の 3 か所が同じ写像を使い、複製すると片方だけ直す事故になるため。
 //! dial helper 本体は `DialErrorCode` への写像を持ち続け、`classify` は使わない。
 //!
 //! 契約: `unsafe` を持たない（syscall は `crate::sys` の安全なラッパーだけ）。スレッドを作らない。stderr・stdout へ
@@ -48,7 +48,7 @@ pub(crate) fn check_parent_is_creator(fd: BorrowedFd<'_>) -> Result<(), ParentCh
     }
 }
 
-/// errno の分類（12.9。REPAIR-1・NET-9・CRI-6・#4545）。`setns` の `EPERM` は PermissionDenied、`EINVAL`（型違い・自身の
+/// errno の分類（12.9。REPAIR-1・NET-9・CRI-6）。`setns` の `EPERM` は PermissionDenied、`EINVAL`（型違い・自身の
 /// userns を含む）とソケットでない stdin は FailedPrecondition。呼び出し元は holder 本体の `sys_fail`、holder の親側
 /// channel の `sys_err`、dial の親側 channel の `sys_err`。未知の errno は Internal（fail-closed）。
 pub(crate) fn classify(e: SysError) -> NetErrorCode {
@@ -90,7 +90,7 @@ pub(crate) fn recv_before_deadline(
     recv_loop_before_deadline(fd, deadline, || sysh::recv_with_fds(fd, buf, max_fds))
 }
 
-/// 期限つき受信のループ本体（helper と親側 channel の唯一の実装。#4533）。受信そのものは `recv` が行う。
+/// 期限つき受信のループ本体（helper と親側 channel の唯一の実装）。受信そのものは `recv` が行う。
 /// fd の受信上限（dial は 1、holder の READY は 0）は呼び出し側が `recv` の中で決める（SEC-1）。
 pub(crate) fn recv_loop_before_deadline(
     fd: BorrowedFd<'_>,
@@ -154,7 +154,7 @@ pub(crate) fn self_ns_identity(ns: JoinedNs) -> Result<(u64, u64), SelfNsError> 
 
 #[cfg(test)]
 mod tests {
-    /// 12.9: errno の分類（具体値。REPAIR-1・#4545）。
+    /// 12.9: errno の分類（具体値。REPAIR-1）。
     #[test]
     fn repair1_4545_classify_maps_errno_to_codes() {
         for n in [sys::EPERM, sys::EACCES] {
@@ -176,7 +176,7 @@ mod tests {
     use std::os::fd::AsFd as _;
     use std::time::Instant;
 
-    /// REPAIR-1・SEC-1・#4510: 親の述語の表。親が 1 は常に拒否。
+    /// REPAIR-1・SEC-1: 親の述語の表。親が 1 は常に拒否。
     #[test]
     fn repair1_4510_parent_is_creator_table() {
         assert!(parent_is_creator(100, 100));
@@ -184,7 +184,7 @@ mod tests {
         assert!(!parent_is_creator(100, 101));
     }
 
-    /// SEC-1・#4510: 自プロセスが作った対の peer は自分で、親ではない。
+    /// SEC-1: 自プロセスが作った対の peer は自分で、親ではない。
     #[test]
     fn sec1_4510_check_parent_rejects_self_created_pair() {
         let (a, _b) = sysh::socketpair_seqpacket().unwrap();
@@ -194,7 +194,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・#4510: ソケットでない fd は peer cred の失敗。
+    /// SEC-1: ソケットでない fd は peer cred の失敗。
     #[test]
     fn sec1_4510_check_parent_on_non_socket_is_peer_cred_error() {
         let f = File::open("/dev/null").unwrap();
@@ -204,7 +204,7 @@ mod tests {
         ));
     }
 
-    /// REPAIR-5・#4510: データが来ないと期限で TimedOut。
+    /// REPAIR-5: データが来ないと期限で TimedOut。
     #[test]
     fn repair5_4510_recv_times_out_at_deadline() {
         let (a, _b) = sysh::socketpair_seqpacket().unwrap();
@@ -224,7 +224,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#4510: 相手が閉じると EOF が長さ 0 の Ok で返る（Exceptional でも recv する）。
+    /// REPAIR-5: 相手が閉じると EOF が長さ 0 の Ok で返る（Exceptional でも recv する）。
     #[test]
     fn repair5_4510_recv_returns_eof_as_zero_length() {
         let (a, b) = sysh::socketpair_seqpacket().unwrap();
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!((r.len, r.fds.len()), (0, 0));
     }
 
-    /// NET-9・#4510: 4 バイトと fd 2 本を受ける。
+    /// NET-9: 4 バイトと fd 2 本を受ける。
     #[test]
     fn net9_4510_recv_returns_frame_and_fds() {
         let (a, b) = sysh::socketpair_seqpacket().unwrap();
@@ -259,7 +259,7 @@ mod tests {
         assert!(!r.ctrl_truncated && !r.data_truncated);
     }
 
-    /// REPAIR-5・#4510: recv の失敗は Recv に写る。
+    /// REPAIR-5: recv の失敗は Recv に写る。
     #[test]
     fn repair5_4510_recv_on_non_socket_is_recv_error() {
         let f = File::open("/dev/null").unwrap();
@@ -276,7 +276,7 @@ mod tests {
         );
     }
 
-    /// CRI-6・#4510: fd の識別は metadata の dev・ino と一致する。
+    /// CRI-6: fd の識別は metadata の dev・ino と一致する。
     #[test]
     fn cri6_4510_fd_identity_matches_metadata() {
         let f = File::open("/dev/null").unwrap();
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(fd_identity(&f).unwrap(), (m.dev(), m.ino()));
     }
 
-    /// NET-9・#4510: 自分の ns の識別は /proc/self/ns の metadata と一致する。
+    /// NET-9: 自分の ns の識別は /proc/self/ns の metadata と一致する。
     #[test]
     fn net9_4510_self_ns_identity_matches_proc() {
         for (ns, path) in [
@@ -313,7 +313,7 @@ mod tests {
         })
     }
 
-    /// REPAIR-5・#4533: EAGAIN / EINTR は待ち直して次の recv の成功を返す。
+    /// REPAIR-5: EAGAIN / EINTR は待ち直して次の recv の成功を返す。
     #[test]
     fn repair5_4533_recv_loop_retries_eagain_and_eintr_then_succeeds() {
         let (a, _b) = ready_pair();
@@ -337,7 +337,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#4533: EAGAIN が続くと期限で TimedOut。
+    /// REPAIR-5: EAGAIN が続くと期限で TimedOut。
     #[test]
     fn repair5_4533_recv_loop_eagain_until_deadline_is_timed_out() {
         let (a, _b) = ready_pair();
@@ -360,7 +360,7 @@ mod tests {
         assert!(calls >= 1);
     }
 
-    /// REPAIR-5・#4533: その他の errno は待ち直さず Recv。
+    /// REPAIR-5: その他の errno は待ち直さず Recv。
     #[test]
     fn repair5_4533_recv_loop_other_errno_is_recv_error() {
         let (a, _b) = ready_pair();

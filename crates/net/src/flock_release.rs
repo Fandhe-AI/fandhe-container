@@ -1,4 +1,4 @@
-//! flock を持つ `File` を drop で明示 unlock してから閉じる RAII（#4514・#4492・OCI-5・CORE-2・REPAIR-5）。
+//! flock を持つ `File` を drop で明示 unlock してから閉じる RAII（OCI-5・CORE-2・REPAIR-5）。
 //!
 //! `flock` は open file description（OFD）に付くため、ロックを持つ `File` を close するだけでは、
 //! 同じ OFD を指す複製 fd（別スレッドの `Command::spawn` が fork から exec までの間に持つ fd 等）が
@@ -7,7 +7,7 @@
 //!
 //! 呼び出し元: `network_store::imp` の 2 つのガード、`network::publish` の共有ポート登録ロック、
 //! `add_host_dns::hosts_file` の hosts ファイルロック。点検表は `docs/design/flock-release-audit.md`。
-//! core・oci・cri・plugin-cri・supervisor の同名部品と同じ形を net に独立して置く（複製は残し、本体の一致は共有の試験ケース（`crates/core/tests/support/flock_release_cases.rs`・`flock_release_with_cases.rs`）の群 A（`new`・`Drop`）と群 B（`release_lock_file_with`・`release_lock_file`・`LockRelease`）で照合する。判断は #4532・#4566・#4571）。`unsafe` は使わない。
+//! core・oci・cri・plugin-cri・supervisor の同名部品と同じ形を net に独立して置く（複製は残し、本体の一致は共有の試験ケース（`crates/core/tests/support/flock_release_cases.rs`・`flock_release_with_cases.rs`）の群 A（`new`・`Drop`）と群 B（`release_lock_file_with`・`release_lock_file`・`LockRelease`）で照合する）。`unsafe` は使わない。
 //!
 //! 注意: `LOCK_UN` は OFD 単位で効くため、fork した子の body へ本型の値をムーブしてはならない
 //! （子で Drop が走ると親のロックまで外れる）。net の子は `Command::spawn` の exec 経路だけで、
@@ -46,7 +46,7 @@ pub(crate) fn release_lock_file(file: File) -> LockRelease {
 /// ロックを取得済みの `File` を包み、drop で [`release_lock_file`] を呼ぶ RAII。
 ///
 /// 取得（`try_lock` の成功）の後に [`Self::new`] で包む。取得に失敗した `File` はロックを持たないので包まない。
-/// `File` へは [`Self::as_file`]・[`Self::as_file_mut`] で触る（`Deref` は panic 経路を要するため持たない。#4571）。
+/// `File` へは [`Self::as_file`]・[`Self::as_file_mut`] で触る（`Deref` は panic 経路を要するため持たない）。
 pub(crate) struct ExplicitUnlockFile(Option<File>);
 
 impl ExplicitUnlockFile {
@@ -68,7 +68,7 @@ impl ExplicitUnlockFile {
         self.0.as_mut()
     }
 
-    /// 試験用: 同じ OFD を指す複製 fd を作る（fork した子が持つ fd の代役。#4515）。
+    /// 試験用: 同じ OFD を指す複製 fd を作る（fork した子が持つ fd の代役）。
     #[cfg(all(test, unix))]
     pub(crate) fn clone_file_for_test(&self) -> File {
         self.0
@@ -94,7 +94,7 @@ impl Drop for ExplicitUnlockFile {
     }
 }
 
-/// 共有の試験ケース（`crates/core/tests/support/flock_release*_cases.rs`。群 A・B。#4566・#4571）が使う一時ディレクトリ。
+/// 共有の試験ケース（`crates/core/tests/support/flock_release*_cases.rs`。群 A・B）が使う一時ディレクトリ。
 /// 戻り値の 1 つ目は後始末を持つ guard で、呼び出し側が試験の終わりまで生かす。
 #[cfg(all(test, unix))]
 pub(crate) fn shared_case_dir(tag: &str) -> (Box<dyn std::any::Any>, std::path::PathBuf) {

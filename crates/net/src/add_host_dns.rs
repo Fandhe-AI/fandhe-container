@@ -1,32 +1,23 @@
 //! `--add-host` / `--dns` の利用者入力（hostname・IP）を副作用の前に検証する純粋関数群
-//! （NET-12・TASK-185.1・#335・ERR-1・MS-8）。
+//! （NET-12・TASK-185.1・ERR-1・MS-8）。
 //!
-//! CLI / stack が `--add-host` / `--dns` を受け取った直後に呼ばれ、`/etc/hosts` 追記・`resolv.conf`
-//! 書き換え・DNS ヘルパー設定変更の前に不正値をコンテナ作成前に拒否する。後続の `/etc/hosts` 追記
-//! （TASK-185.2・#345）・上流転送（`dns_helper::upstream`。TASK-185.3・#346）・host/none の `--dns` 反映（TASK-185.4・#347）・
-//! 軽量運用の `--dns` 直接書き込み（TASK-146.2・#336）から再利用される。
+//! CLI / stack が受け取った直後に呼ばれ、`/etc/hosts` 追記・`resolv.conf` 書き換え・DNS ヘルパー設定変更の前に
+//! 不正値をコンテナ作成前に拒否する。再利用元は `/etc/hosts` 追記（TASK-185.2）・上流転送
+//! （`dns_helper::upstream`。TASK-185.3）・host/none の `--dns` 反映（子モジュール `resolv_conf`。TASK-185.4）・
+//! 軽量運用の `--dns` 直接書き込み（TASK-146.2）。
 //!
-//! `--add-host <hostname>:<ip>` は最初の `:` で 2 分割する（[`AddHostEntry::parse`]。残り全体を IP とするため
-//! `::1` 等の IPv6 表記をそのまま渡せる）。検証済みエントリはコンテナの hosts ファイルへ追記できる
-//! （[`apply_add_hosts`]。TASK-185.2・#345）。追記先は「管理ルート（コンテナ状態ディレクトリ）」と
-//! そこからの相対パスで指定し、ルート配下の既存の通常ファイルに限る（`/etc/hosts` のような管理外の
-//! ファイルは絶対パス・`..`・symlink・管理ルート内の bind mount 経由のいずれでも指せない）。
-//! ネットワークモード（bridge / host / none）を引数に取らないため全モードで同じ処理になる。hosts ファイルの
-//! 生成・コンテナへの bind mount は runtime / core 側の責務で、本モジュールは既存の通常ファイルへ追記するだけ
-//! （無ければ作らず `NOT_FOUND`）。
-//! 追記は Linux 限定（子モジュール `hosts_file`。他 OS は `UNIMPLEMENTED`）。管理ルートから
-//! `openat(O_NOFOLLOW)` で 1 要素ずつ辿り、最終要素は `O_PATH` で種別を確かめてから開き直した fd だけを
-//! 検証・追記に使い（パスを再解決しない）、symlink（途中ディレクトリを含む）・非通常ファイル・
-//! ハードリンク（nlink != 1）・他ユーザー所有・管理ルートと別のマウント上のファイル（fd の `mnt_id` で照合）を
-//! 拒否する。書き込み失敗時は、サイズが「書き込み前の長さ + 書けた量」と一致する場合に限り同じロック下で
-//! 書き込み前の長さへ戻す。一致しない・巻き戻しにも失敗した場合は不完全な行が残りうるため `DATA_LOSS` で
-//! 通常の失敗と区別して返す。
-//!
-//! host/none の `--dns` 反映と none の loopback 制限は子モジュール `resolv_conf`（TASK-185.4・#347）、
-//! ユーザー定義ネットワーク上の上流転送は `dns_helper::upstream`（TASK-185.3・#346）。
-//! エラーの `message` は固定の英語文字列で、
-//! 入力値を載せない（ログ・ファイルへの行注入を防ぐ）。`dns_helper::DnsName`（小文字化・末尾ドット除去）
-//! とは意味論が異なり、ここでは入力をそのまま保持し、末尾ドット（空ラベル）は拒否する。
+//! - 入力: `--add-host <hostname>:<ip>` は最初の `:` で 2 分割する（残り全体を IP とするため `::1` 等を渡せる）。
+//! - 追記（[`apply_add_hosts`]。TASK-185.2）: 追記先は管理ルート（コンテナ状態ディレクトリ）からの相対パスで、
+//!   ルート配下の既存の通常ファイルに限る（無ければ作らず `NOT_FOUND`）。ネットワークモードに依存しない。
+//!   hosts ファイルの生成・bind mount は runtime / core 側の責務。
+//! - Linux 限定（子モジュール `hosts_file`。他 OS は `UNIMPLEMENTED`）: 管理ルートから `openat(O_NOFOLLOW)` で
+//!   1 要素ずつ辿り、最終要素は `O_PATH` で種別を確かめてから開き直した fd だけを検証・追記に使う
+//!   （パスを再解決しない）。symlink（途中ディレクトリを含む）・非通常ファイル・ハードリンク（nlink != 1）・
+//!   他ユーザー所有・別マウント上のファイル（fd の `mnt_id` で照合）・絶対パス・`..` は拒否する。
+//! - 書き込み失敗: サイズが「書き込み前の長さ + 書けた量」と一致する場合に限り同じロック下で書き込み前の長さへ戻す。
+//!   一致しない・巻き戻しにも失敗した場合は不完全な行が残りうるため `DATA_LOSS` で通常の失敗と区別して返す。
+//! - エラーの `message` は固定の英語文字列で入力値を載せない（ログ・ファイルへの行注入を防ぐ）。
+//!   `dns_helper::DnsName`（小文字化・末尾ドット除去）とは異なり、入力をそのまま保持し末尾ドット（空ラベル）は拒否する。
 
 #[cfg(target_os = "linux")]
 mod hosts_file;
@@ -45,9 +36,9 @@ use crate::instrument::{NetOpKind, NetOpRecorder, NoopNetOpRecorder, record_net_
 const MAX_HOSTNAME_LEN: usize = 253;
 /// ラベルの最大バイト長（RFC 1123）。
 const MAX_LABEL_LEN: usize = 63;
-/// IPv6 の最長テキスト表記（IPv4 射影を含む）のバイト長。CLI の `--dns` 1 値の argv 上限が参照する（#1871・NET-12）。
+/// IPv6 の最長テキスト表記（IPv4 射影を含む）のバイト長。CLI の `--dns` 1 値の argv 上限が参照する（NET-12）。
 pub const MAX_IP_TEXT_LEN: usize = 45;
-/// `--add-host` 1 件の最大バイト長（hostname + `:` + IP）。分割前に検査する。CLI の argv 上限も参照する（#1871・NET-12）。
+/// `--add-host` 1 件の最大バイト長（hostname + `:` + IP）。分割前に検査する。CLI の argv 上限も参照する（NET-12）。
 pub const MAX_ADD_HOST_LEN: usize = MAX_HOSTNAME_LEN + 1 + MAX_IP_TEXT_LEN;
 /// `--add-host` の最大件数。spec（NET-12）に件数規定は無く、無制限確保を避けるための実装上限。
 pub const MAX_ADD_HOST_ENTRIES: usize = 256;
@@ -301,7 +292,7 @@ pub fn append_add_hosts(
 }
 
 /// 描画済みの hosts 行を既存の追記経路（`hosts_file::append_lines`）へ渡す（`etc_hosts` の静的注入用。
-/// TASK-146.1・#334・NET-8）。行は検証済みの型から描画したものに限る。非 Linux は `UNIMPLEMENTED`。
+/// TASK-146.1・NET-8）。行は検証済みの型から描画したものに限る。非 Linux は `UNIMPLEMENTED`。
 pub(crate) fn append_hosts_lines(
     managed_root: &Path,
     hosts_rel: &Path,

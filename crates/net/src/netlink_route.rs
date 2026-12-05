@@ -1,37 +1,31 @@
 //! `NETLINK_ROUTE` 側の入口モジュール（TASK-136・NET-11・MS-8）。
 //!
-//! ファミリ非依存の nlmsghdr / rtattr コーデック（`crate::netlink`。TASK-136.1・#298）を再公開し、
-//! Linux では `NETLINK_ROUTE` ソケットの open / bind / send / recv（`NetlinkRouteSocket`。
-//! TASK-136.2.1・#843）を提供する。各操作の成功 / 失敗と所要時間は `crate::instrument` の
-//! `NetOpRecorder` へ渡す（REPAIR-4）。
+//! ファミリ非依存の nlmsghdr / rtattr コーデック（`crate::netlink`。TASK-136.1）を再公開し、次を提供する。
+//! - Linux の `NETLINK_ROUTE` ソケットの open / bind / send / recv（`NetlinkRouteSocket`。TASK-136.2.1）。各操作の
+//!   成功 / 失敗と所要時間は `crate::instrument` の `NetOpRecorder` へ渡す（REPAIR-4）。
+//! - 要求 1 件の往復: seq 採番（`SeqAllocator`）・`NLMSG_ERROR` の復号（[`decode_nlmsgerr`]）・seq 一致の ACK / エラー判定・
+//!   全体期限つきの応答待ち（`NetlinkRouteSocket::request`。Linux のみ。TASK-136.2.2・REPAIR-5）。
+//! - bridge・veth の作成メッセージ（`RTM_NEWLINK`。[`LinkCreate`]。TASK-136.3.1）、link 作成・設定の送信ラッパー
+//!   （`create_link` / `set_link`。`RTM_SETLINK` の netns 移動・up は [`LinkSet`]。TASK-136.3.2）。
+//! - address / route 操作（`addr_route` モジュール。TASK-136.4）も本層の上に載る。
 //!
-//! さらに要求 1 件の往復として、seq 採番（`SeqAllocator`）・`NLMSG_ERROR` の復号
-//! （[`decode_nlmsgerr`]）・seq 一致の ACK / エラー判定・全体期限つきの応答待ち
-//! （`NetlinkRouteSocket::request`。Linux のみ。TASK-136.2.2・#844・REPAIR-5）を提供する。
-//! bridge・veth の作成メッセージ（`RTM_NEWLINK`。[`LinkCreate`]。TASK-136.3.1・#845）も組み立てる。
-//! link 作成・設定の送信ラッパー（`NetlinkRouteSocket::create_link` / `set_link`。`RTM_SETLINK` の
-//! netns 移動・up は [`LinkSet`]。TASK-136.3.2・#846）も提供する。address / route 操作（`addr_route` モジュール。
-//! `AddressSpec`・`RouteSpec`・`add_address`・`add_route`。TASK-136.4・#301）も本層の上に載る。
-//! 自ソケットの `nl_pid` を bind 直後に `getsockname` で取得し（`NetlinkRouteSocket::local_pid`）、
-//! `request` は応答の `nlmsg_pid` が自ソケットと一致しないメッセージを破棄する（#1313。多層防御）。
-//! 実機前提の結合テスト（`tests/link_netns_privileged.rs`・`tests/netlink_route_addr_route.rs`。
-//! TASK-136.5・#302）と既定集合からの分離方式は `AGENTS.md`「実機前提テスト」節を参照。
+//! 自ソケットの `nl_pid` を bind 直後に `getsockname` で取得し（`NetlinkRouteSocket::local_pid`）、`request` は応答の
+//! `nlmsg_pid` が自ソケットと一致しないメッセージを破棄する（多層防御）。実機前提の結合テスト
+//! （`tests/link_netns_privileged.rs`・`tests/netlink_route_addr_route.rs`。TASK-136.5）と既定集合からの分離方式は
+//! `AGENTS.md`「実機前提テスト」節を参照。
 //!
 //! # 拡張 ACK（NET-11・REPAIR-4）
 //!
-//! route ソケットは open 時に `NETLINK_EXT_ACK` と `NETLINK_CAP_ACK` を有効にする（どちらも失敗したら
-//! 無視して従来どおり errno だけで動く）。`CAP_ACK` を使う理由は、既定ではエラー応答が要求全体を写して
-//! 返すため、上限（1 MiB）近い要求が失敗すると応答が受信上限を超えて破棄され、本当の errno が
-//! `Timeout` に化けるのを避けるため。`NLMSGERR_ATTR_OFFS` は要求先頭からのオフセットで、要求は
-//! 呼び出し側が持っているので写しがなくても失う情報はない。
-//! 拡張 ACK の文字列はカーネル由来の外部入力として長さを制限し、印字可能な ASCII 以外を除いて
-//! エラーの `message` に載せる（[`decode_nlmsgerr_with_flags`]）。
+//! route ソケットは open 時に `NETLINK_EXT_ACK` と `NETLINK_CAP_ACK` を有効にする（どちらも失敗したら無視して errno
+//! だけで動く）。`CAP_ACK` を使う理由は、既定ではエラー応答が要求全体を写して返すため、上限（1 MiB）近い要求が失敗すると
+//! 応答が受信上限を超えて破棄され、本当の errno が `Timeout` に化けるのを避けるため。`NLMSGERR_ATTR_OFFS` は要求先頭からの
+//! オフセットで、要求は呼び出し側が持っているので写しがなくても失う情報はない。拡張 ACK の文字列はカーネル由来の外部入力として
+//! 長さを制限し、印字可能な ASCII 以外を除いてエラーの `message` に載せる（[`decode_nlmsgerr_with_flags`]）。
 //!
 //! # 未実装範囲（REPAIR-3。実装済みを装わない）
 //!
-//! - netfilter ソケット（`NETLINK_NETFILTER`）での拡張 ACK の有効化・解釈。拡張 ACK は route ソケットだけで
-//!   有効にする（`nftables_batch` が受け取るバイト列を変えないため）
-//! - 拡張 ACK のうち `NLMSGERR_ATTR_COOKIE`・`POLICY`・`MISS_TYPE` / `MISS_NEST` の解釈（読み飛ばす）
+//! - netfilter ソケット（`NETLINK_NETFILTER`）での拡張 ACK の有効化・解釈（`nftables_batch` が受け取るバイト列を変えないため、
+//!   拡張 ACK は route ソケットだけで有効にする）。拡張 ACK のうち `NLMSGERR_ATTR_COOKIE`・`POLICY`・`MISS_TYPE` / `MISS_NEST` の解釈（読み飛ばす）
 //! - dump 中断（`NLM_F_DUMP_INTR`）の自動再試行（検出して `FailedPrecondition` で返すのみ）、複数スレッドでの seq 別の待機者振り分け（往復は 1 件ずつ直列化する）
 //! - link の down・属性変更（削除は `delete_link` で実装済み。TASK-139.1）の送信ラッパー。address / route の未実装範囲は `addr_route` の doc を参照
 
@@ -122,7 +116,7 @@ impl NlAck {
         self.ext_offset
     }
 
-    /// 失敗時の `NetError` の `message`（英語）。拡張 ACK がなければ従来と同一の
+    /// 失敗時の `NetError` の `message`（英語）。拡張 ACK がなければ
     /// `netlink request failed: errno N`。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn failure_message(&self) -> String {
@@ -415,9 +409,9 @@ mod socket {
     ///
     /// 未 bind の状態を表現できない（[`open`](Self::open) が open と bind をまとめて行う）。
     /// `nl_pid` はカーネル採番・マルチキャスト購読なし。fd は `SOCK_CLOEXEC` で、Drop で閉じる。
-    /// 通常は [`request`](Self::request)（seq 採番・ACK / エラー判定・全体期限つきの往復。#844）を
+    /// 通常は [`request`](Self::request)（seq 採番・ACK / エラー判定・全体期限つきの往復）を
     /// 使う。生の `send` / `recv` は `NlMsgBuilder` で組んだバイト列の送受信だけを行い、seq 照合は
-    /// しない。採番された自ソケットの `nl_pid` は [`local_pid`](Self::local_pid) で取得できる（#1313）。
+    /// しない。採番された自ソケットの `nl_pid` は [`local_pid`](Self::local_pid) で取得できる。
     ///
     /// `Send + Sync` で、`&self` のまま複数スレッドから呼べる。`request` は内部で 1 件ずつに直列化
     /// する。`request` の最中に別スレッドが生の `recv` を呼ぶと応答を横取りしうるため、同じ
@@ -529,7 +523,7 @@ mod socket {
         }
 
         /// `NETLINK_NETFILTER` ソケットとして開いて bind する（nf_tables のバッチ送信用。
-        /// `crate::nftables_batch::NetlinkNetfilterSocket` だけが使う。TASK-137.3・#306）。
+        /// `crate::nftables_batch::NetlinkNetfilterSocket` だけが使う。TASK-137.3）。
         ///
         /// 型名は route だが、送受信・期限・計装の機構はプロトコルに依存しないため再利用している。
         /// `request` などの rtnetlink 固有の往復（dump / DONE の終端規則）は netfilter 側へ公開しない。
@@ -573,7 +567,7 @@ mod socket {
         }
 
         /// 別スレッドで（別 netns の中で）開いた未 bind の `NETLINK_ROUTE` ソケットから組み立てる
-        /// （TASK-139.3・#316）。netlink ソケットは作成時の netns に束縛されるため、コンテナ netns の
+        /// （TASK-139.3）。netlink ソケットは作成時の netns に束縛されるため、コンテナ netns の
         /// 中の address / route を操作するには、その netns に入った使い捨てスレッドで fd を開き、
         /// bind 以降を本関数で呼び出し側スレッドが行う（`crate::netns::create_pinned` が使う）。
         /// 挙動は [`open_with_recorder`](Self::open_with_recorder) と同じ（bind・拡張 ACK 有効化）。
@@ -627,7 +621,7 @@ mod socket {
         /// 判定: seq 一致の `NLMSG_ERROR` が errno 0 なら成功、非 0 なら errno を分類した構造化エラー
         /// （ERR-1）。`NLMSG_DONE`（dump の終端）でも成功。seq 不一致のメッセージ（以前に時間切れした
         /// 要求の遅延応答等）は破棄する。`nlmsg_pid` が自ソケットの `nl_pid` と異なるメッセージも
-        /// 破棄する（#1313）: 自分宛てでない `NLMSG_ERROR`（seq がたまたま一致するもの・なりすまし・
+        /// 破棄する: 自分宛てでない `NLMSG_ERROR`（seq がたまたま一致するもの・なりすまし・
         /// 将来のマルチキャスト通知）で要求の成否を決めさせず、また構造化エラーにして往復を
         /// 中断すると他宛てトラフィックの混入で可用性を損なうため、seq 不一致と同じく読み飛ばす。
         /// 破棄し続けても全体期限で `Timeout` になる（REPAIR-5）。`Timeout` / `DataLoss` で戻った場合、カーネル側で操作が適用
@@ -658,7 +652,7 @@ mod socket {
             self.exchange(fixed_seq, None, msg_type, flags, timeout, build)
         }
 
-        /// dump 要求（`NLM_F_DUMP` を足し、`NLMSG_DONE` で終端する往復）を送る（NET-3・#3063）。
+        /// dump 要求（`NLM_F_DUMP` を足し、`NLMSG_DONE` で終端する往復）を送る（NET-3）。
         ///
         /// [`request_with_seq`](Self::request_with_seq) は rtnetlink の GET（`msg_type & 3 == 2`）しか dump と
         /// 判定しない（[`is_dump_request`]）。nfnetlink の `GETRULE`（0x0A07）・`GETTABLE`（0x0A01）は
@@ -734,7 +728,7 @@ mod socket {
         /// （推奨 5〜10 秒）。`Timeout` / `DataLoss` ではカーネル側で作成済みか不明なため、状態を再照会すること。
         /// 同名が既にあれば `AlreadyExists`、権限不足は `PermissionDenied`。
         /// `LinkCreate::with_echo` の要求では `reply.messages()` に作成通知（`RTM_NEWLINK`）が入る（v6.2 以降。
-        /// 検証は bridge が `decode_created_link`、veth が `decode_created_veth`。Issue #1972・#3205）。
+        /// 検証は bridge が `decode_created_link`、veth が `decode_created_veth`）。
         pub fn create_link(
             &self,
             req: &LinkCreate,
@@ -758,7 +752,7 @@ mod socket {
             })
         }
 
-        /// link 削除要求（`RTM_DELLINK`）を送り ACK を待つ（TASK-139.1・#314）。
+        /// link 削除要求（`RTM_DELLINK`）を送り ACK を待つ（TASK-139.1）。
         /// `NetOpKind::LinkDelete` として記録する。対象が無ければ `NotFound`、権限不足は
         /// `PermissionDenied`。`Timeout` / `DataLoss` では削除済みか不明なので状態を再照会すること。
         pub fn delete_link(
@@ -771,14 +765,14 @@ mod socket {
             })
         }
 
-        /// 名前から ifindex を引く（`RTM_GETLINK`。TASK-139.1・#314）。無ければ `NotFound`。
+        /// 名前から ifindex を引く（`RTM_GETLINK`。TASK-139.1）。無ければ `NotFound`。
         /// 応答はカーネル由来の外部入力として検証する（`decode_ifinfomsg_index`）。
         pub fn link_index(&self, name: &IfName, timeout: Duration) -> Result<IfIndex, NetError> {
             self.link_index_alias(name, timeout).map(|(i, _)| i)
         }
 
         /// 名前から ifindex を引き、`IFLA_IFALIAS` が `token`（`RTM_SETLINK` で付けた所有トークン）と
-        /// 一致する場合のみ返す（TASK-139.1・#314）。不一致（別者が同名 link に差し替えた等）は
+        /// 一致する場合のみ返す（TASK-139.1）。不一致（別者が同名 link に差し替えた等）は
         /// `FailedPrecondition` で、呼び出し側はその link を操作・削除してはならない。
         pub fn link_index_owned(
             &self,
@@ -798,7 +792,7 @@ mod socket {
         }
 
         /// 名前から ifindex・所属先 master（`IFLA_MASTER`）の ifindex・別名（`IFLA_IFALIAS`）を引く
-        /// （TASK-139.4・#317）。master / 別名が無い link は `None`。veth を削除する直前に所有トークンと
+        /// （TASK-139.4）。master / 別名が無い link は `None`。veth を削除する直前に所有トークンと
         /// bridge への所属を照合して、同名の別 link を巻き込まないために使う。
         #[allow(clippy::type_complexity)]
         pub fn link_index_master_alias(
@@ -830,8 +824,8 @@ mod socket {
                 })
         }
 
-        /// 名前から ifindex と別名（`IFLA_IFALIAS`。無ければ `None`）を 1 回の `RTM_GETLINK` で引く
-        /// （Issue #1925）。作成直後の bridge が印の無い（別名が空の）link であることの確認に使う。
+        /// 名前から ifindex と別名（`IFLA_IFALIAS`。無ければ `None`）を 1 回の `RTM_GETLINK` で引く。
+        /// 作成直後の bridge が印の無い（別名が空の）link であることの確認に使う。
         /// 応答はカーネル由来の外部入力として検証する。無ければ `NotFound`。
         pub fn link_index_alias(
             &self,
@@ -854,7 +848,7 @@ mod socket {
         }
 
         /// 閉じた nf_tables バッチ（連結された複数メッセージ）を 1 データグラムとして送る
-        /// （TASK-137.3・#306。`NetOpKind::NetlinkSend` として記録）。
+        /// （TASK-137.3。`NetOpKind::NetlinkSend` として記録）。
         ///
         /// [`send`](Self::send) の単一メッセージ検証は通さない。`NftBatchBytes` は非公開フィールドで
         /// `NftBatch::finish` だけが作れ、BEGIN・本体・END の framing は型で保証されるため（REPAIR-2）、
@@ -1144,8 +1138,8 @@ mod socket {
                 let msg = item?;
                 let h = msg.header();
                 // 以前に時間切れした要求の遅延応答が残りうるため、不一致はエラーにせず破棄する。
-                // 宛先 `nlmsg_pid` が自ソケットでないメッセージ（他宛て・なりすまし）も同様に破棄する
-                // （#1313）。この判定が終端後の検査より前にあるため、終端後に届いた他宛てメッセージは
+                // 宛先 `nlmsg_pid` が自ソケットでないメッセージ（他宛て・なりすまし）も同様に破棄する。
+                // この判定が終端後の検査より前にあるため、終端後に届いた他宛てメッセージは
                 // `DataLoss` にならず黙って破棄される。
                 if h.seq() != seq || h.pid() != local_pid.get() {
                     continue;
@@ -1264,7 +1258,7 @@ mod socket {
     }
 
     /// `getsockname` が返した `nl_pid` を非 0 型にする。カーネルは bind 後に 0 を割り当てないため、
-    /// 0 は異常として open の失敗にする（fail-closed。#1313）。
+    /// 0 は異常として open の失敗にする（fail-closed）。
     fn nonzero_local_pid(raw: u32) -> Result<NonZeroU32, NetError> {
         NonZeroU32::new(raw).ok_or_else(|| {
             NetError::new(
@@ -1365,7 +1359,7 @@ mod socket {
             b.finish().expect("finish")
         }
 
-        /// NET-11・#1313: 実カーネルの応答ヘッダの `nlmsg_pid` は `local_pid()` と一致し、非 0 である。
+        /// NET-11: 実カーネルの応答ヘッダの `nlmsg_pid` は `local_pid()` と一致し、非 0 である。
         #[test]
         fn reply_pid_matches_local_pid() {
             let s = NetlinkRouteSocket::open().expect("open");
@@ -1998,7 +1992,7 @@ mod socket {
             b
         }
 
-        /// NET-11・#1313: pid 不一致の ACK は破棄され、続く自分宛て ACK で成功する。
+        /// NET-11: pid 不一致の ACK は破棄され、続く自分宛て ACK で成功する。
         #[test]
         fn foreign_pid_ack_is_discarded_then_own_ack_succeeds() {
             let items = vec![foreign_err_bytes(0), err_dgram(5, 0, 5)];
@@ -2006,7 +2000,7 @@ mod socket {
             assert_eq!(r.seq(), 5);
         }
 
-        /// NET-11・#1313: pid 不一致の errno はエラーとして伝播しない。
+        /// NET-11: pid 不一致の errno はエラーとして伝播しない。
         #[test]
         fn foreign_pid_error_is_not_propagated() {
             let items = vec![foreign_err_bytes(17), err_dgram(5, 0, 5)];
@@ -2014,7 +2008,7 @@ mod socket {
             assert_eq!(r.seq(), 5);
         }
 
-        /// NET-11・REPAIR-5・#1313: 他宛ての応答しか来なければ Timeout になる。
+        /// NET-11・REPAIR-5: 他宛ての応答しか来なければ Timeout になる。
         #[test]
         fn only_foreign_pid_replies_time_out() {
             let items = vec![foreign_err_bytes(0), foreign_err_bytes(0)];
@@ -2022,7 +2016,7 @@ mod socket {
             assert_eq!(e.code(), NetErrorCode::Timeout);
         }
 
-        /// NET-11・#1313: 終端と同じデータグラムの後ろにある他宛てメッセージは DataLoss にならない。
+        /// NET-11: 終端と同じデータグラムの後ろにある他宛てメッセージは DataLoss にならない。
         #[test]
         fn foreign_pid_message_after_terminal_is_ignored() {
             let mut d = err_dgram(5, 0, 5);
@@ -2031,7 +2025,7 @@ mod socket {
             assert_eq!(r.seq(), 5);
         }
 
-        /// NET-11・#1313: dump は他宛ての DONE では終端せず、自分宛ての DONE で終端する。
+        /// NET-11: dump は他宛ての DONE では終端せず、自分宛ての DONE で終端する。
         #[test]
         fn dump_ignores_foreign_pid_done() {
             let mut foreign = NlMsgBuilder::new(NLMSG_DONE, 0, 4, 0x9999);
@@ -2053,7 +2047,7 @@ mod socket {
             assert_eq!(r.messages().len(), 1);
         }
 
-        /// NET-11・#1313: pid 0 は open 失敗（Internal）、非 0 はそのまま通る。
+        /// NET-11: pid 0 は open 失敗（Internal）、非 0 はそのまま通る。
         #[test]
         fn nonzero_local_pid_rejects_zero() {
             let e = nonzero_local_pid(0).expect_err("zero");
@@ -2062,7 +2056,7 @@ mod socket {
             assert_eq!(nonzero_local_pid(7).expect("ok").get(), 7);
         }
 
-        /// NET-11・#1313: `BadLocalAddress` の写像。
+        /// NET-11: `BadLocalAddress` の写像。
         #[test]
         fn bad_local_address_maps_to_internal() {
             let e = map_sys_error("getsockname", SysError::BadLocalAddress);
@@ -2094,7 +2088,7 @@ mod socket {
             assert_eq!(r.messages().len(), 2);
         }
 
-        /// NET-3・#3063: nfnetlink の GETTABLE（0x0A01）・GETRULE（0x0A07）は `is_dump_request`（rtnetlink の
+        /// NET-3: nfnetlink の GETTABLE（0x0A01）・GETRULE（0x0A07）は `is_dump_request`（rtnetlink の
         /// GET 判定）では dump にならない。`dump_with_seq` が明示するため、NEWRULE（0x0A06）の応答の途中に errno 0 の
         /// ACK が混ざっても完了せず、DONE までの応答を集める。
         #[test]
@@ -2627,7 +2621,7 @@ mod tests {
         assert_eq!(sanitize_ext_ack_message(b"   \0x"), None);
     }
 
-    /// AC3: flags なしなら TLV が続いても解釈せず、従来の結果と同じ。
+    /// AC3: flags なしなら TLV が続いても解釈しない。
     #[test]
     fn ext_ack_ignored_without_flag() {
         let p = capped(-22, 7, &tlv(NLMSGERR_ATTR_MSG, b"x\0"));

@@ -1,7 +1,7 @@
 //! `fandhe-container-net` が返す共通の構造化エラー型（TASK-136.1・NET-11・ERR-1・MS-8）。
 //!
-//! netlink コーデック（`netlink` モジュール）と、後続のソケット送受信・link / address / route
-//! 操作（#843〜#846・#301）・nftables（#304）が返すエラーをここに集約する。
+//! netlink コーデック（`netlink` モジュール）と、ソケット送受信・link / address / route
+//! 操作・nftables が返すエラーをここに集約する。
 //! 機械可読な `code` と英語の `message` を持つ（ERR-1）。`fandhe-container-plugin` へは依存せず、
 //! 文字列表現のみ `PluginErrorCode::as_str` と揃えて独立に定義する。
 //! `message` には受信バイト列の内容を載せず、長さ・オフセット等の数値のみを載せる。唯一の例外は拡張 ACK の
@@ -14,12 +14,11 @@ use std::fmt;
 /// `NetError` の機械可読な分類（ERR-1）。
 ///
 /// `#[non_exhaustive]` のため、呼び出し側の `match` は `_` 分岐を持つこと。
-/// ソケット層（#843）で `Timeout`・`PermissionDenied`・`Unimplemented`・`ResourceExhausted`・`Internal`、
-/// request / ACK 層（#844）で `NotFound`・`AlreadyExists`・`FailedPrecondition` を追加した。文字列は `PluginErrorCode::as_str` と揃える。
+/// 文字列は `PluginErrorCode::as_str` と揃える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NetErrorCode {
-    /// エンコード側の不正入力・上限超過、およびカーネルが拒否した要求（`EINVAL`。#844）。
+    /// エンコード側の不正入力・上限超過、およびカーネルが拒否した要求（`EINVAL`）。
     InvalidArgument,
     /// デコード側で検出した不正な長さ・切り詰め（受信データの破損）。
     DataLoss,
@@ -31,11 +30,11 @@ pub enum NetErrorCode {
     Unimplemented,
     /// fd・メモリ・カーネルバッファ等の資源枯渇。
     ResourceExhausted,
-    /// 対象が存在しない（`ENOENT`・`ENODEV`。#844）。
+    /// 対象が存在しない（`ENOENT`・`ENODEV`）。
     NotFound,
-    /// 対象がすでに存在する（`EEXIST`。#844）。
+    /// 対象がすでに存在する（`EEXIST`）。
     AlreadyExists,
-    /// 現在の状態では実行できない（`EBUSY`。#844）。
+    /// 現在の状態では実行できない（`EBUSY`）。
     FailedPrecondition,
     /// 上記以外の内部エラー（分類できない errno 等）。
     Internal,

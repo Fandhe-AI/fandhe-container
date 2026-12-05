@@ -1,138 +1,89 @@
-//! ユーザー定義ネットワークの作成処理（bridge・専用 nft テーブル。TASK-139.1・#314・NET-1・MS-8）。
+//! ユーザー定義ネットワークの作成処理（bridge・専用 nft テーブル。TASK-139.1・NET-1・MS-8）。
 //!
-//! ネットワーク名から bridge 名と nft テーブル名を決定的に導出し、bridge の作成 → gateway アドレス付与 →
-//! up → 専用 nft テーブルと NAT base chain の作成までを 1 つの操作として行い、途中で失敗したら
-//! 自分が作ったリソースだけをロールバックする。`netlink_route`（bridge・address・link 削除）と
-//! `nftables_batch`（table・chain）の上に載る統合層で、PoC-15 `netsetup` の `net-create` に相当する。
-//! ネットワーク削除（`delete_network`。TASK-139.4）は [`NetworkResourceNames::derive`] で同じ名前を再導出して使う。
+//! ネットワーク名から bridge 名と nft テーブル名を決定的に導出し、bridge の作成 → gateway アドレス付与 → up →
+//! 専用 nft テーブルと NAT base chain の作成までを 1 つの操作として行い、途中で失敗したら自分が作ったリソースだけを
+//! ロールバックする。`netlink_route` と `nftables_batch` の上に載る統合層（PoC-15 `netsetup` の `net-create` 相当）。
 //!
-//! # 命名（ワイヤー契約と同じ扱い）
-//!
-//! - nft テーブル名: `fandhe_net_<name>`（`NetworkName` の文字種は `NftName` の部分集合で、単射）
-//! - bridge 名: `fcbr` + FNV-1a 64bit の下位 44bit を小文字 hex 11 桁（合計 15 バイト = `IFNAMSIZ` 未満）
-//!
-//! プレフィックス・ハッシュ関数・桁数を変えると既存ネットワークの名前が変わり、削除や再作成で
-//! 残骸を取り残すため、変更は互換性を壊す変更として扱う。`DefaultHasher` は Rust の版をまたいで
-//! 値が安定しないので使わない。
-//!
-//! # 衝突検出
-//!
-//! 作成は bridge に `NLM_F_EXCL`、table に `exclusive` を付けるため、ハッシュ衝突も前回の削除漏れ
-//! （残骸）も `AlreadyExists` として検出される。`AlreadyExists` のリソースは自分が作ったものではない
-//! ので削除しない。名前が違うのに導出名が一致するネットワーク同士は
-//! [`NetworkResourceNames::conflicts_with`] で事前に検出できる。
+//! # 命名と衝突検出
+//! - nft テーブル名は `fandhe_net_<name>`（`NetworkName` の文字種は `NftName` の部分集合で単射）、bridge 名は `fcbr` +
+//!   FNV-1a 64bit の下位 44bit を小文字 hex 11 桁（合計 15 バイト = `IFNAMSIZ` 未満）。ワイヤー契約と同じ扱いで、
+//!   プレフィックス・ハッシュ関数・桁数の変更は削除や再作成で残骸を取り残すため互換性を壊す変更（`DefaultHasher` は
+//!   版をまたいで値が安定しないので使わない）。削除（`delete_network`。TASK-139.4）は [`NetworkResourceNames::derive`] で再導出する
+//! - 作成は bridge に `NLM_F_EXCL`、table に `exclusive` を付けるため、ハッシュ衝突も削除漏れの残骸も `AlreadyExists` で
+//!   検出され、そのリソースは自分が作ったものではないので削除しない。名前が違うのに導出名が一致するネットワーク同士は
+//!   [`NetworkResourceNames::conflicts_with`] で事前に検出できる
 //!
 //! # ロールバック
+//! カーネルは作成要求（`RTM_NEWLINK`）の `IFLA_IFALIAS` を反映しないため、bridge は `NLM_F_EXCL` で作成した後、次の順で
+//! 所有トークンを刻む。
+//! 1. 作成要求の `NLM_F_ECHO` の作成通知（`RTM_NEWLINK`）から作成した link 自身の ifindex を得る（Linux v6.2 以降。
+//!    `docs/design/bridge-create-echo.md`）。通知が返らない（v6.2 より前など）ときだけ、名前から ifindex と別名を 1 回の
+//!    `RTM_GETLINK` で引く戻し経路に移り、別名が既にあれば別者が差し替えた link なので止まる（削除しない）。通知が届いたのに
+//!    内容が不正（件数・名前・別名の食い違い）なときも、戻し経路に移らず止まる（削除しない）
+//! 2. その ifindex 指定の `RTM_SETLINK` で、作成ごとに一意な所有トークンを `IFLA_IFALIAS` に付ける（名前では指定しない）
+//! 3. 名前から引き直し、ifindex が 1 と同じで別名がトークンと一致することを確認する（3 までに同名 link へ差し替えられれば
+//!    ifindex か別名が食い違って検出する）
 //!
-//! カーネルは作成要求（`RTM_NEWLINK`）の `IFLA_IFALIAS` を反映しない（torvalds/linux v7.0 の
-//! `net/core/rtnetlink.c` で `IFLA_IFALIAS` を処理するのは `do_setlink` の `netif_set_alias` だけ。
-//! Issue #1925）。そのため bridge は `NLM_F_EXCL` で作成した後、次の順で所有トークンを刻む。
+//! - 確認後の操作はトークン一致を確認してから行い、不一致（同名 link への差し替え）なら操作も削除もしない。2 が失敗・時間切れの
+//!   場合だけ、再照会して「ifindex が 1 と同じ」かつ（別名がトークン、または別名が空のまま）のときに限り、ifindex 指定で削除する
+//!   （`rollback_unstamped`）
+//! - 残余リスク: 異なる ifindex の link への差し替えは `RTM_SETLINK` が `NotFound` で印が付かないが、`CAP_NET_ADMIN` 保持者が bridge を削除して同名・同 ifindex の別 link を作ると、`RTM_SETLINK` が通りその link に
+//!   印が付き得る（戻し経路では 1 の直前の差し替えの窓もある）。同じ権限の者が相手のため権限境界は越えず、`NLM_F_EXCL` と
+//!   ifindex 指定（名前の再解決なし）で窓を最小化している
+//! - 自分が作ったと確定した bridge のみ削除する（address は bridge と一緒に消える）。bridge 作成要求が送信後の応答エラー
+//!   （`ResourceExhausted` 等）で失敗した場合と、作成結果が不明（`Timeout` / `DataLoss`）なリソースは fail-closed で削除せず、
+//!   [`RollbackReport::leftover`] に `ResourceState::Unknown` として報告する（確定的な拒否のみ空報告）。nft バッチは
+//!   all-or-nothing なので `Aborted` / `NotSent` では nft 側に何も残らない
+//! - 取り残しは `NetworkCreateError::reclaim_claim` の請求書（[`FailedCreateClaim`]）で `reclaim_failed_create`（Linux のみ）から
+//!   回収できる。請求書のトークンで証明できるのは、トークンを刻んだ後の失敗（`AddAddress` / `SetUp` / `CreateNftTable`）で残った
+//!   bridge と nft テーブルだけで、刻む前の失敗（`CreateBridge` の結果不明・`ResolveIndex`・`SetOwnerToken`）で残った bridge は
+//!   別名が空のため回収側が `Unknown` のまま触れない（手動回収。`docs/setup/network-reclaim-recovery.md`）。請求書は
+//!   [`FailedCreateClaim::to_record`] / [`FailedCreateClaim::from_record`] の固定テキスト記録で残せる
+//!   （置き場所・排他は呼び出し側。`docs/design/network-reclaim-persistence.md`）
 //!
-//! 1. 作成要求に付けた `NLM_F_ECHO` の作成通知（`RTM_NEWLINK`）から、作成した link 自身の ifindex を得る
-//!    （Linux v6.2 以降。`docs/design/bridge-create-echo.md`・Issue #1972）。通知が返らなかった場合
-//!    （v6.2 より前のカーネルなど）だけ、名前から ifindex と別名を 1 回の `RTM_GETLINK` で引く戻し経路に
-//!    移る。別名が既にあれば別者が差し替えた link なので止まる（削除しない）。通知が届いたのに内容が
-//!    不正（件数・名前・別名の食い違い）なときも、戻し経路には移らず止まる（削除しない）
-//! 2. その ifindex 指定の `RTM_SETLINK` で作成ごとに一意な所有トークンを `IFLA_IFALIAS` に付ける
-//!    （名前では指定しない。名前の差し替えを巻き込まない）
-//! 3. 名前から引き直して、ifindex が 1 と同じで別名がトークンと一致することを確認する
+//! # コンテナ接続（TASK-139.2.1）・netns 内の設定とポート公開（TASK-139.3）
+//! - `attach_container`（Linux のみ）: netns の作成と pin（`crate::netns`）→ veth ペア作成 → host 側の bridge 接続（`IFLA_MASTER`）と
+//!   up → peer 側の netns 移動 → [`StaticIpam`]（`ipam`。TASK-139.2.2）による IPv4 アドレスの払い出し（枯渇 `ResourceExhausted` 等
+//!   で失敗したら veth と netns を戻す。IPAM の状態は呼び出し側が所有し、失敗時は変更されない）。
+//! - veth は host 側 `fcvh` / peer 側 `fcvp` + [`EndpointId`] の FNV-1a 下位 44bit hex 11 桁（[`VethNames`]。互換性に関わる契約）。
+//!   所有トークンを付けられないため `NLM_F_EXCL | NLM_F_ECHO` 作成 + 作成通知からの ifindex 確保（v6.2 未満は名前での引き直し）+
+//!   ifindex 指定の削除で運用する（`attach_container_with` の doc）。取り残した veth・pin は `ContainerAttachError::reclaim_claim`
+//!   の請求書（[`FailedAttachClaim`]）で `reclaim_failed_attach`（Linux のみ）から回収できる（`delete` モジュール doc）
+//! - netns 内の設定は、route ソケット（`crate::netns` の使い捨てスレッドで開く）で `lo` を up → peer 側の ifindex を再解決（移動で
+//!   変わりうるため）→ アドレスの付与 → peer 側 up → default route（`0.0.0.0/0 via <bridge アドレス>`）の順（peer が down / 無アドレスだと
+//!   gateway 経由の route はカーネルに拒否されるため必須）。[`ContainerAttachSpec::with_port_publishes`] の指定があれば、DNAT ルール全件を
+//!   1 つの nft バッチ（all-or-nothing）で専用テーブルの `prerouting` / `output` へ投入する（[`PortPublish`]）。受け口の競合
+//!   （コンテナ間・ネットワーク間）は投入前に [`PortRegistry`] で検出して `AlreadyExists` とする
+//! - いずれかが失敗したら接続全体（IPAM の払い出し・veth・netns）を戻す。`RTM_DELROUTE` / `RTM_DELADDR` が未実装で、公開済みルールの
+//!   個別の巻き戻し（`unpublish_container_port`）は失敗経路に組み込んでいないため、netns 内の address・route は veth と netns の破棄で
+//!   消え、nft バッチは失敗時に何も適用されない（`Aborted` / `NotSent`）ことに依存する。結果が不明なバッチは `AttachResource::PortRules` と
+//!   `AttachResource::Address` を `Unknown` で報告し、IPAM のアドレスと [`PortRegistry`] の予約を保持する（残ったルールが別コンテナへ
+//!   転送しないための quarantine。解放はテーブルの削除を確認できた場合に `delete_network` が行う）
 //!
-//! 3 までに同名 link へ差し替えられれば ifindex か別名が食い違って検出する。確認後の操作はすべてトークン一致
-//! を確認してから行い、不一致（同名 link への差し替え）なら操作も削除もしない。2 の `RTM_SETLINK` が
-//! 失敗・時間切れの場合だけ、再照会して「ifindex が 1 と同じ」かつ（別名がトークン、または別名が空のまま）
-//! のときに限り、ifindex 指定で削除する（`rollback_unstamped`）。echo 経路では、印を付ける相手が作成通知の
-//! ifindex（自分が作った link）に固定されるため、作成から印付けまでに「異なる ifindex の link」へ
-//! 差し替えられても印は付かない（`RTM_SETLINK` が `NotFound`）。ただし ifindex は link の寿命を固定する
-//! ハンドルではなく、`CAP_NET_ADMIN` 保持者が bridge を削除して同名・同 ifindex の別 link を作った場合は
-//! `RTM_SETLINK` が通り、その link に印が付き得る（echo 経路にも残る残余リスク。同じ権限の者が相手のため
-//! 権限境界は越えない）。さらに戻し経路（echo が返らない古いカーネル）に限り、1 の直前に `CAP_NET_ADMIN` 保持者が自分の bridge を別名
-//! なしで差し替えた場合にその link に印を付ける窓が残る。同じ権限を持つ者が相手のため権限境界は越えず、
-//! `NLM_F_EXCL` と ifindex 指定（名前の再解決なし）で窓を最小化している。
-//! bridge 作成要求が
-//! 送信後の応答エラー（`ResourceExhausted` 等）で失敗した場合は作成済みの可能性があるため
-//! `ResourceState::Unknown` で報告する（確定的な拒否のみ空報告）。
-//! 取り残しは `NetworkCreateError::reclaim_claim` の請求書（[`FailedCreateClaim`]）で `reclaim_failed_create`
-//! （Linux のみ。#2467）から回収できる。請求書のトークンで証明できるのは、トークンを刻んだ後の失敗
-//! （`AddAddress` / `SetUp` / `CreateNftTable`）で残った bridge と nft テーブルだけで、刻む前の失敗
-//! （`CreateBridge` の結果不明・`ResolveIndex`・`SetOwnerToken`）で残った bridge は別名が空のため
-//! 回収側が `Unknown` のまま触れない（手動回収。観測の方法と手順は `docs/setup/network-reclaim-recovery.md`）。
-//! 請求書は [`FailedCreateClaim::to_record`] / [`FailedCreateClaim::from_record`] の固定テキスト記録で
-//! プロセスをまたいで残せる（置き場所・排他は呼び出し側。`docs/design/network-reclaim-persistence.md`・#2604）。
-//! 自分が作ったと確定した bridge のみ削除する（address は bridge と一緒に消える）。作成結果が
-//! 不明（`Timeout` / `DataLoss`）なリソースは fail-closed で削除せず、[`RollbackReport::leftover`]
-//! に `ResourceState::Unknown` として報告する。nft バッチは all-or-nothing なので `Aborted` /
-//! `NotSent` では nft 側に何も残らない。
-//!
-//! # コンテナ接続（TASK-139.2.1・#847）
-//!
-//! `attach_container`（Linux のみ）はコンテナ単位の接続処理で、netns の作成と pin（`crate::netns`）→ veth ペア作成 →
-//! host 側の bridge 接続（`IFLA_MASTER`）と up → peer 側の netns 移動までを行い、途中で失敗したら
-//! 自分が作った veth と netns だけを戻す。veth は host 側 `fcvh` / peer 側 `fcvp` + [`EndpointId`] の
-//! FNV-1a 下位 44bit hex 11 桁（[`VethNames`]。互換性に関わる契約）。veth には所有トークンを付けられない
-//! ため `NLM_F_EXCL | NLM_F_ECHO` 作成 + 作成通知からの ifindex 確保（v6.2 未満は名前での引き直しへ戻す。#3205）+
-//! ifindex 指定の削除で運用する（`attach_container_with` の doc）。
-//!
-//! 失敗して取り残した veth・pin は `ContainerAttachError::reclaim_claim` の請求書（[`FailedAttachClaim`]）で
-//! `reclaim_failed_attach`（Linux のみ。#2681）から回収できる（`delete` モジュール doc「attach の取り残しの回収」）。
-//!
-//! 接続の最後に [`StaticIpam`]（`ipam`。TASK-139.2.2・#848）で重複しない IPv4 アドレスを払い出す。
-//! 払い出しに失敗（枯渇 `ResourceExhausted` 等）したら veth と netns を戻す。IPAM の状態は呼び出し側が
-//! 所有し、接続失敗時は変更されない。
-//!
-//! # netns 内の設定と default route・ポート公開（TASK-139.3・#316）
-//!
-//! 払い出しの後、netns 内で開いた route ソケット（`crate::netns` の使い捨てスレッドで開く）で
-//! `lo` を up → peer 側の ifindex を再解決（移動で変わりうるため）→ 払い出しアドレスの付与 →
-//! peer 側 up → default route（`0.0.0.0/0 via <bridge アドレス>`）の順に設定する。peer が down / 無アドレス
-//! のままだと gateway 経由の route はカーネルに拒否されるため、この順序は必須。続けて
-//! [`ContainerAttachSpec::with_port_publishes`] の指定があれば、DNAT ルール全件を 1 つの nft バッチ
-//! （all-or-nothing）でネットワーク専用テーブルの `prerouting` / `output` へ投入する（[`PortPublish`]）。
-//!
-//! これらのいずれかが失敗したら接続全体（IPAM の払い出し・veth・netns）を戻す。`RTM_DELROUTE` /
-//! `RTM_DELADDR` が未実装で、公開済みルールの個別の巻き戻し（`unpublish_container_port`）は attach の失敗経路に組み込んでいないため、個別の巻き戻しができず、netns 内の address・route は
-//! veth と netns の破棄で消え、nft バッチは失敗時に何も適用されない（`Aborted` / `NotSent`）ことに
-//! 依存する。結果が不明なバッチは `AttachResource::PortRules` と `AttachResource::Address` を `Unknown` で報告し、
-//! IPAM のアドレスと [`PortRegistry`] の予約を保持する（残ったルールが別コンテナへ転送しないための quarantine。
-//! 解放はテーブルの削除を確認できた場合に `delete_network` が行う。TASK-139.4）。受け口の競合（コンテナ間・ネットワーク間）は
-//! 投入前に [`PortRegistry`] で検出して `AlreadyExists` とする。
-//!
-//! # ネットワーク削除（TASK-139.4・#317）
-//!
-//! `delete_network`（`delete` モジュール）は、渡されたコンテナの veth 削除と netns の unpin → 専用 nft
-//! テーブルの削除（bridge の所有確認が通った場合のみ）→ bridge の削除 → IPAM・ポート予約の解放を行う。接続中のコンテナを呼び出し側が渡す
-//! 設計で、渡されていない生存コンテナがあれば何も変更せず拒否する。方針・順序・残余リスクは
-//! `delete` モジュールの doc を参照。
-//!
-//! # 実機検証（TASK-139.5・#318）
-//!
-//! 作成・接続・削除の統合 API を通しで使う 3 経路疎通と所要時間計測は、実機前提テスト
-//! `tests/network_paths_privileged.rs`（`--ignored` / `--measure`。`AGENTS.md`「実機前提テスト」節）が担う。
+//! # ネットワーク削除（TASK-139.4）・実機検証（TASK-139.5）
+//! - `delete_network`（`delete` モジュール）: 渡されたコンテナの veth 削除と netns の unpin → 専用 nft テーブルの削除（bridge の所有確認が
+//!   通った場合のみ）→ bridge の削除 → IPAM・ポート予約の解放。渡されていない生存コンテナがあれば何も変更せず拒否する。方針・順序・
+//!   残余リスクは `delete` モジュールの doc を参照
+//! - 3 経路疎通と所要時間計測は実機前提テスト `tests/network_paths_privileged.rs`（`--ignored` / `--measure`。`AGENTS.md`「実機前提テスト」節）
 //!
 //! # 未実装範囲（REPAIR-3）
-//!
-//! - host の `ip_forward`（masquerade は `create_network` が `postrouting` へ投入済み。`masquerade` モジュール。
-//!   #3073・NET-1・NET-11。出口が bridge のときは除外する。saddr のみの masq は `bridge-nf-call-iptables`
-//!   有効環境で bridge 内通信まで書き換えるため）。コンテナ発の通信を host 外部へ届けるには `ip_forward` が
-//!   別途必要で、本 crate は host のグローバル設定を変更しない（D11。NET-10 の診断で案内する）。
-//!   外向きの実トラフィックの変換は実機で未検証。ネットワーク削除後も既存の conntrack の NAT エントリは
-//!   timeout まで残る
-//! - コンテナ単位のポート公開解除
-//!   （公開は attach 後にも `publish_container_ports` で追加でき、NEWRULE の echo 応答から取ったルールハンドルを
-//!   [`PublishedPort`] で返す。個別の解除は `unpublish_container_port`。#2676・#2839・NET-3・NET-4。
-//!   再起動後のハンドルは `recorded` のメンバー記録から復元する。#3068）、`RTM_DELROUTE` / `RTM_DELADDR`。担当 Issue 未確定
-//! - IPAM 状態の永続化。担当 Issue 未確定（コンテナ単体の切り離しは `detach_container` で追加済み。#3062。作成失敗の請求書の永続化は #2604 で済み。
-//!   attach の取り残しの請求書 [`FailedAttachClaim`] と所有確認つきの回収 `reclaim_failed_attach` は #2681 で追加。回収できるのは host 側 veth と、
-//!   請求書と永続の所有記録（置き場の `.owned/<endpoint>`。#2824）に一致する pin まで、と
-//!   `detach_container` の失敗の請求書（v2）が載せたテーブルハンドルとルールハンドルの DNAT ルール（所有と実体の同一性を確かめてから消す。#3285）。
-//!   再起動後のネットワーク本体は手動。
-//!   所有記録の無い pin（旧い請求書・none モード）も手動。write-ahead は #1870 の後に再検討）
-//! - netns の事前作成（`create_container_netns`・`attach_prepared_container`・`release_container_netns`。#2675）は
-//!   作成と pin だけを切り出した入口で、コンテナがその netns へ入る側（core）は未実装。未 attach の
-//!   `PreparedNetns` は呼び出し側が必ず解放する（Drop では unpin しない）
+//! - host の `ip_forward`: masquerade は `create_network` が `postrouting` へ投入済み（`masquerade` モジュール。NET-1・NET-11。出口が bridge の
+//!   ときは除外する。saddr のみの masq は `bridge-nf-call-iptables` 有効環境で bridge 内通信まで書き換えるため）。コンテナ発の通信を
+//!   host 外部へ届けるには `ip_forward` が別途必要で、本 crate は host のグローバル設定を変更しない（D11。NET-10 の診断で案内する）。
+//!   外向きの実トラフィックの変換は実機で未検証。ネットワーク削除後も既存の conntrack の NAT エントリは timeout まで残る
+//! - コンテナ単位のポート公開解除（公開は attach 後にも `publish_container_ports` で追加でき、NEWRULE の echo 応答から取ったルールハンドルを
+//!   [`PublishedPort`] で返す。個別の解除は `unpublish_container_port`。NET-3・NET-4。再起動後のハンドルは `recorded` のメンバー記録から
+//!   復元する）、`RTM_DELROUTE` / `RTM_DELADDR`。担当 Issue 未確定
+//! - IPAM 状態の永続化。担当 Issue 未確定（コンテナ単体の切り離しは `detach_container`）。回収できるのは host 側 veth と、請求書と永続の所有記録
+//!   （置き場の `.owned/<endpoint>`）に一致する pin まで、と `detach_container` の失敗の請求書（v2）が載せたテーブルハンドルとルールハンドルの
+//!   DNAT ルール（所有と実体の同一性を確かめてから消す）。再起動後のネットワーク本体と、所有記録の無い pin（旧い請求書・none モード）は
+//!   手動。write-ahead は #1870 の後に再検討
+//! - netns の事前作成（`create_container_netns`・`attach_prepared_container`・`release_container_netns`）は作成と pin だけを切り出した入口で、
+//!   コンテナがその netns へ入る側（core）は未実装。未 attach の `PreparedNetns` は呼び出し側が必ず解放する（Drop では unpin しない）
 //! - IPv6 と `NftFamily::Inet`（IPv4 のみ。静的 IPAM が IPv4 のみのため）
 
 pub mod attach_claim;
-// 試験専用の故障注入。単体試験（3 OS）と、feature 有効な Linux の結合試験だけで有効にする（NET-1・#2971）。
+// 試験専用の故障注入。単体試験（3 OS）と、feature 有効な Linux の結合試験だけで有効にする（NET-1）。
 #[cfg(any(test, all(feature = "attach-fault-test-support", target_os = "linux")))]
 mod attach_fault;
 pub mod delete;
@@ -201,7 +152,7 @@ use crate::nftables_rules::RuleCreate;
 const BRIDGE_PREFIX: &str = "fcbr";
 /// nft テーブル名のプレフィックス。
 const TABLE_PREFIX: &str = "fandhe_net_";
-/// ネットワーク名の最大長（バイト）。CLI の `--network` 1 値の argv 上限が参照する（#1871・NET-12）。
+/// ネットワーク名の最大長（バイト）。CLI の `--network` 1 値の argv 上限が参照する（NET-12）。
 pub const NAME_MAX_LEN: usize = 64;
 /// FNV-1a 64bit の offset basis。
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -379,7 +330,7 @@ impl NetworkCreateSpec {
     }
 
     /// 名前解決方式を指定する（既定は [`NameResolution::DnsHelper`]）。`StaticHosts` を選ぶと
-    /// DNS ヘルパーを起動しない軽量運用になる（NET-8・TASK-146.1・#334）。
+    /// DNS ヘルパーを起動しない軽量運用になる（NET-8・TASK-146.1）。
     pub fn with_name_resolution(mut self, resolution: NameResolution) -> Self {
         self.name_resolution = resolution;
         self
@@ -408,7 +359,7 @@ pub struct CreatedNetwork {
     pub table: NftName,
     /// bridge に付与した gateway。
     pub gateway: IpPrefix,
-    /// 名前解決方式（NET-7 の DNS ヘルパーか、NET-8 の hosts 静的注入か。TASK-146.1・#334）。
+    /// 名前解決方式（NET-7 の DNS ヘルパーか、NET-8 の hosts 静的注入か。TASK-146.1）。
     /// プロセスをまたぐ永続化は未実装（REPAIR-3）。
     pub name_resolution: NameResolution,
 }
@@ -423,7 +374,7 @@ pub enum CreateStep {
     CreateBridge,
     /// ifindex の取得と、所有トークンの読み戻し確認。
     ResolveIndex,
-    /// 所有トークンの付与（`RTM_SETLINK`。Issue #1925）。
+    /// 所有トークンの付与（`RTM_SETLINK`）。
     SetOwnerToken,
     /// gateway アドレスの付与。
     AddAddress,
@@ -474,12 +425,12 @@ pub struct NetworkCreateError {
     /// ロールバックの結果。
     pub rollback: RollbackReport,
     /// この作成が発行した所有トークンとネットワーク名（名前の導出に失敗した場合は未発行で `None`）。
-    /// 回収用の請求書（[`FailedCreateClaim`]）の元になるためだけに保持し、公開しない（#2467）。
+    /// 回収用の請求書（[`FailedCreateClaim`]）の元になるためだけに保持し、公開しない。
     /// `Err` の型を大きくしないため Box にする。
     owner_token: Option<Box<(NetworkName, String)>>,
 }
 
-/// 作成失敗で取り残した資源を回収するための請求書（NET-1・#2467）。
+/// 作成失敗で取り残した資源を回収するための請求書（NET-1）。
 ///
 /// 作成が失敗して `NetworkCreateError::rollback` の `leftover` が残ったとき、その資源が「この作成が
 /// 作ったもの」だと後から証明するための所有トークンを、ネットワーク名と取り残した資源の種類と一緒に持つ。
@@ -489,7 +440,7 @@ pub struct NetworkCreateError {
 /// plugin-cri の netsetup が作成失敗の回収待ちの記録に保持し、削除要求で回収に使う。
 ///
 /// プロセスをまたぐ永続化は [`FailedCreateClaim::to_record`] / [`FailedCreateClaim::from_record`] の固定テキスト記録で行う
-/// （置き場所・排他は呼び出し側 plugin-cri の責務。`docs/design/network-reclaim-persistence.md`・#2604）。
+/// （置き場所・排他は呼び出し側 plugin-cri の責務。`docs/design/network-reclaim-persistence.md`）。
 /// 記録は信頼しない入力として厳密に検証するが、所有の最終的な判定はカーネル側の別名・userdata と
 /// トークンの完全一致で行う。トークン内の pid は発行したプロセスのもので、再起動後の照合は
 /// 名前と接頭辞だけで成り立つため直さない。
@@ -514,7 +465,7 @@ impl FailedCreateClaim {
         }
     }
 
-    /// 永続化記録（固定のテキスト。LF・ASCII。NET-1・#2604）へ符号化する。
+    /// 永続化記録（固定のテキスト。LF・ASCII。NET-1）へ符号化する。
     pub fn to_record(&self) -> String {
         format!(
             "{RECORD_VERSION_LINE}\nnetwork={}\ntoken={}\nbridge={}\ntable={}\n",
@@ -622,7 +573,7 @@ impl FailedCreateClaim {
 const RECORD_VERSION_LINE: &str = "fandhe-net-claim v1";
 /// 請求書の記録全体の長さの上限（バイト）。
 ///
-/// attach の請求書の v2（DNAT ルールのハンドルつき。#3285）の最悪値が収まる大きさ。最悪値は、ネットワーク名 64・
+/// attach の請求書の v2（DNAT ルールのハンドルつき）の最悪値が収まる大きさ。最悪値は、ネットワーク名 64・
 /// endpoint 64・トークン 256・pin が u64 を 3 つ・テーブルハンドル u64・`rule=` 行 `MAX_PORT_PUBLISHES`（64）行
 /// （1 行は最大約 80 バイト）で約 5.6 KB（試験 `net1_3285_attach_claim_worst_case_fits`）。
 pub const CLAIM_RECORD_MAX_LEN: usize = 8192;
@@ -683,7 +634,7 @@ pub(crate) struct NftApplyFailure {
     pub(crate) outcome: NftBatchOutcome,
 }
 
-/// bridge 作成の ACK 後に、`NLM_F_ECHO` の作成通知から得られた結果（Issue #1972・NET-1）。
+/// bridge 作成の ACK 後に、`NLM_F_ECHO` の作成通知から得られた結果（NET-1）。
 ///
 /// `create_network_with` が印を付ける相手の ifindex を、名前の引き直しなしで決めるために使う。
 /// 作成手順のうち `create_bridge` と手順 2 の間の契約で、crate 外には出さない。
@@ -706,7 +657,7 @@ pub(crate) enum EchoedIndex {
     Invalid(NetError),
 }
 
-/// veth ペア作成の ACK 後に、`NLM_F_ECHO` の作成通知から得られた結果（Issue #3205・NET-1）。
+/// veth ペア作成の ACK 後に、`NLM_F_ECHO` の作成通知から得られた結果（NET-1）。
 ///
 /// `attach_with_source` が後続の操作（所有トークン・bridge 接続・up・netns への移動）の対象 ifindex を、
 /// 名前の引き直しなしで決めるために使う。`AttachOps::create_veth` と接続手順の間の契約で、crate 外には出さない。
@@ -733,8 +684,8 @@ pub(crate) enum EchoedVeth {
 /// 公開の拡張点（PLUG-1）ではない。
 pub(crate) trait NetworkOps {
     /// bridge を `NLM_F_EXCL | NLM_F_ECHO` で作る。カーネルは作成時の `IFLA_IFALIAS` を反映しないため、
-    /// 所有トークンは作成後に [`set_owner_token`](Self::set_owner_token) で付ける（Issue #1925）。
-    /// 戻り値の [`BridgeCreated`] は作成通知から得た ifindex を持つ（Issue #1972）。
+    /// 所有トークンは作成後に [`set_owner_token`](Self::set_owner_token) で付ける。
+    /// 戻り値の [`BridgeCreated`] は作成通知から得た ifindex を持つ。
     fn create_bridge(&self, name: &IfName) -> Result<BridgeCreated, NetError>;
     /// 名前から ifindex と現在の別名（`IFLA_IFALIAS`。無ければ `None`）を引く。所有の確認はしない。
     /// 作成直後の link に別名が既にあれば、差し替えられた別者の link と判断するために使う。
@@ -751,8 +702,8 @@ pub(crate) trait NetworkOps {
     /// 取得済みの ifindex で削除する。外部で bridge が消され同名の別 link ができても巻き込まない。
     fn delete_bridge(&self, index: IfIndex) -> Result<(), NetError>;
     /// 専用テーブルと NAT base chain を作る。テーブルには所有トークン（`token`）を `NFTA_TABLE_USERDATA` で
-    /// 載せ、削除時に照合できるようにする（TASK-139.4・#317）。同じバッチの末尾で `postrouting` に
-    /// masquerade（`gateway` のサブネット発で出口が `bridge` 以外）を 1 件積む（all-or-nothing。#3073・NET-1）。
+    /// 載せ、削除時に照合できるようにする（TASK-139.4）。同じバッチの末尾で `postrouting` に
+    /// masquerade（`gateway` のサブネット発で出口が `bridge` 以外）を 1 件積む（all-or-nothing。NET-1）。
     fn apply_nft(
         &self,
         table: &NftName,
@@ -863,8 +814,8 @@ fn rollback_bridge(
     }
 }
 
-/// 所有トークンの `RTM_SETLINK` が失敗・時間切れだった bridge を、自分のものと確定できる場合だけ戻す
-/// （Issue #1925）。名前から ifindex と別名を再照会し、
+/// 所有トークンの `RTM_SETLINK` が失敗・時間切れだった bridge を、自分のものと確定できる場合だけ戻す。
+/// 名前から ifindex と別名を再照会し、
 ///
 /// - `NotFound`: 残るものは無い（空報告）
 /// - ifindex が `index`（作成直後に別名なしで確認した link）と同じで、別名がトークン（反映済み）:
@@ -914,12 +865,12 @@ pub(crate) fn create_network_with(
     spec: &NetworkCreateSpec,
 ) -> Result<CreatedNetwork, NetworkCreateError> {
     // 所有トークンは名前の導出より前に発行し、DeriveNames 以外の全失敗経路で回収用の請求書
-    // （`NetworkCreateError::reclaim_claim`。#2467）へ引き継ぐ。
+    // （`NetworkCreateError::reclaim_claim`）へ引き継ぐ。
     create_network_with_token(ops, spec, ownership_token(spec.name()))
 }
 
 /// [`create_network_with`] の本体。所有トークンを呼び出し側から受ける（`network::recorded` が、カーネル操作の前に
-/// `realized.intent` へトークンを書き残すため。NET-1・#3067）。トークンは [`ownership_token`] の出力に限る。
+/// `realized.intent` へトークンを書き残すため。NET-1）。トークンは [`ownership_token`] の出力に限る。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn create_network_with_token(
     ops: &impl NetworkOps,
@@ -958,7 +909,7 @@ pub(crate) fn create_network_with_token(
     };
 
     // 2. 印を付ける相手の ifindex を決める。作成通知（NLM_F_ECHO）があればそれが作った link 自身なので、
-    // 名前では引き直さない（Issue #1972）。通知が無い場合だけ作成直後の ifindex と別名を引き、別名が空で
+    // 名前では引き直さない。通知が無い場合だけ作成直後の ifindex と別名を引き、別名が空で
     // なければ別者が差し替えた link なので、自分のものと確定できず削除しない（Unknown）。
     // NotFound は残るものが無い。通知が届いたのに不正な場合は ACK 済みで作成済みのため Unknown。
     let unknown_bridge = |report: &mut RollbackReport| {
@@ -1162,7 +1113,7 @@ impl NetworkOps for LinuxNetworkOps<'_> {
 ///
 /// 全部を 1 バッチに入れるのは all-or-nothing にするため。カーネルがルールを拒否すればテーブルごと
 /// 何も残らず、テーブルがあればルールも必ずある。削除はテーブル単位なのでルールのハンドルは取らない
-/// （echo なし）。OS 非依存にして 3 OS の単体試験でバッチの中身を照合する（NET-1・NET-11・#3073）。
+/// （echo なし）。OS 非依存にして 3 OS の単体試験でバッチの中身を照合する（NET-1・NET-11）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn fill_create_batch(
     batch: &mut NftBatch,
@@ -1229,7 +1180,7 @@ pub fn create_network(
 }
 
 // ---------------------------------------------------------------------------
-// コンテナ接続（netns 作成・veth 作成 / attach。TASK-139.2.1・#847）
+// コンテナ接続（netns 作成・veth 作成 / attach。TASK-139.2.1）
 // ---------------------------------------------------------------------------
 
 /// veth の host 側名のプレフィックス。
@@ -1237,7 +1188,7 @@ const VETH_HOST_PREFIX: &str = "fcvh";
 /// veth の peer（コンテナ）側名のプレフィックス。
 const VETH_PEER_PREFIX: &str = "fcvp";
 
-/// コンテナの netns の中での peer の名前（attach が peer を改名する先。D11・NET-1・#3061）。
+/// コンテナの netns の中での peer の名前（attach が peer を改名する先。D11・NET-1）。
 pub const CONTAINER_IFNAME: &str = "eth0";
 
 /// 検証済みのエンドポイント ID（コンテナ 1 つの接続口の識別子。REPAIR-2）。`NetworkName` と同じ文字種規則
@@ -1307,7 +1258,7 @@ pub struct ContainerAttachSpec {
     gateway: IpPrefix,
     table: NftName,
     ports: Vec<PortPublish>,
-    /// DNS ヘルパーが ID に加えて引く名前（コンテナ名。記録つき attach だけが確定記録へ載せる。NET-5・#3531）。
+    /// DNS ヘルパーが ID に加えて引く名前（コンテナ名。記録つき attach だけが確定記録へ載せる。NET-5）。
     dns_name: Option<DnsName>,
 }
 
@@ -1337,7 +1288,7 @@ impl ContainerAttachSpec {
         })
     }
 
-    /// DNS ヘルパーが ID に加えて引く名前（コンテナ名）を指定する（NET-5・#3531）。
+    /// DNS ヘルパーが ID に加えて引く名前（コンテナ名）を指定する（NET-5）。
     ///
     /// 検証は [`DnsName`] が済ませている。名前はカーネル操作には使わず、記録つき attach
     /// （`attach_container_recorded`）が確定記録 `members/<id>` の `dns-name` として残す。記録なし版の
@@ -1380,7 +1331,7 @@ impl ContainerAttachSpec {
         &self.endpoint
     }
 
-    /// netns の pin の置き場（照合の掃除が pin の不存在確認に使う。#3346）。
+    /// netns の pin の置き場（照合の掃除が pin の不存在確認に使う）。
     #[cfg(target_os = "linux")]
     pub(crate) fn netns_dir(&self) -> &Path {
         &self.netns_dir
@@ -1396,7 +1347,7 @@ impl ContainerAttachSpec {
 ///
 /// peer 側は netns へ移動済みで、netns 内で `lo` と peer が up、払い出しアドレスの付与と default route
 /// （gateway = bridge アドレス）の設定、およびポート公開指定の DNAT 投入まで済んでいる
-/// （TASK-139.3・#316）。peer は `eth0` へ改名済み（#3061）。
+/// （TASK-139.3）。peer は `eth0` へ改名済み。
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct AttachedContainer<N> {
@@ -1412,7 +1363,7 @@ pub struct AttachedContainer<N> {
     /// veth 作成時の peer 側の名前。netns 内では `container_ifname` へ改名済みでこの名前では引けない。
     /// `delete_network` の所有の照合に使う。
     pub peer_veth: IfName,
-    /// netns 内での peer の名前（[`CONTAINER_IFNAME`]。改名済み。NET-1・#3061）。
+    /// netns 内での peer の名前（[`CONTAINER_IFNAME`]。改名済み。NET-1）。
     pub container_ifname: IfName,
     /// netns の pin 先パス。
     pub netns_path: PathBuf,
@@ -1421,16 +1372,16 @@ pub struct AttachedContainer<N> {
     /// netns ハンドル（fd を保持する。解放は pin の unpin）。
     pub netns: N,
     /// attach 時のポート公開で投入した DNAT ルールのハンドル（`ContainerAttachSpec` の公開指定の順。
-    /// 個別の解除は `unpublish_container_port`。指定が無ければ空。NET-3・#2839）。
+    /// 個別の解除は `unpublish_container_port`。指定が無ければ空。NET-3）。
     pub published_ports: Vec<PublishedPort>,
     /// 接続時に固定した pin の識別子（回収用。切り離しの請求書はこれを使い、現在のパスから採り直さない。
-    /// pin が作り直された場合に新世代の pin を指さないため。NET-1・#3062）。特定できなければ `None`。
+    /// pin が作り直された場合に新世代の pin を指さないため。NET-1）。特定できなければ `None`。
     pub(crate) pin_identity: Option<attach_claim::PinIdentity>,
 }
 
 impl<N> AttachedContainer<N> {
     /// 請求書の記録の `pin=` 行の値（この接続の pin の識別子。特定できなければ `-`）。成功した接続の請求書の
-    /// 記録を試験で組むための口で、記録を信頼する根拠にはならない（回収側が所有記録と照合する。NET-1・#2681）。
+    /// 記録を試験で組むための口で、記録を信頼する根拠にはならない（回収側が所有記録と照合する。NET-1）。
     pub fn netns_pin_record_value(&self) -> String {
         attach_claim::pin_record_value(&self.netns_path)
     }
@@ -1464,7 +1415,7 @@ pub enum AttachStep {
     ConfigureLoopback,
     /// netns 内での peer 側 veth の ifindex 解決（移動で変わりうる）。
     ResolvePeer,
-    /// netns 内の peer の `eth0` への改名（D11・#3061）。
+    /// netns 内の peer の `eth0` への改名（D11）。
     RenamePeer,
     /// netns 内の peer へのアドレス付与。
     AddAddress,
@@ -1528,7 +1479,7 @@ pub struct ContainerAttachError {
     /// ロールバックの結果。
     pub rollback: AttachRollbackReport,
     /// この接続のネットワーク名・bridge の所有トークン・endpoint。回収用の請求書
-    /// （[`FailedAttachClaim`]）の元になるためだけに保持し、公開しない（#2681）。
+    /// （[`FailedAttachClaim`]）の元になるためだけに保持し、公開しない。
     /// `Err` の型を大きくしないため Box にする。
     owner: Option<Box<AttachOwner>>,
 }
@@ -1537,7 +1488,7 @@ impl ContainerAttachError {
     /// 取り残した資源（`rollback.leftover`）の回収用の請求書。取り残しが無ければ `None`。
     /// quarantine（アドレス・DNAT ルール・ポート予約）はプロセス内の保持で、カーネル側の回収対象ではない。
     ///
-    /// 請求書は DNAT ルールのハンドルを載せず、常に v1 になる（#3413）。結果不明の投入は `NftApplyFailure` が
+    /// 請求書は DNAT ルールのハンドルを載せず、常に v1 になる。結果不明の投入は `NftApplyFailure` が
     /// ハンドルを持たず、記録の無い attach の経路はテーブルハンドルも持たないため、信頼できるハンドルが無い。
     /// 残った DNAT ルールの回収は `delete_network`（テーブルごと）か手動（`docs/setup/network-reclaim-recovery.md`）。
     pub fn reclaim_claim(&self) -> Option<FailedAttachClaim> {
@@ -1598,7 +1549,7 @@ pub(crate) const GENERATION_LEN: usize = 32;
 ///
 /// 同じ endpoint を再接続しても別の値になり、host 側 veth の所有トークンと取り残しの請求書に載せて
 /// 「どの接続の資源か」を区別する（古い請求書を新しい接続の veth へ適用して正常な veth を消さないため。
-/// NET-1・#2681）。暗号論的な乱数ではない（敵対者への耐性ではなく、並行する回収との取り違えの防止が目的）。
+/// NET-1）。暗号論的な乱数ではない（敵対者への耐性ではなく、並行する回収との取り違えの防止が目的）。
 pub(crate) fn new_generation() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -1622,7 +1573,7 @@ pub(crate) fn is_valid_generation(g: &str) -> bool {
 ///
 /// 接続（`attach_container`）が刻み、削除（`delete_network`。TASK-139.4・NET-1）が形式を再検証して照合する
 /// （呼び出し側が渡す `AttachedContainer::host_token` をそのまま所有の証明に使わないため）。世代を含めるのは、
-/// 同じ endpoint の再接続で同じトークンになると、古い請求書が新しい正常な veth に一致してしまうため（#2681）。
+/// 同じ endpoint の再接続で同じトークンになると、古い請求書が新しい正常な veth に一致してしまうため。
 /// 形式は `<bridge_token>/ep/<endpoint>/g/<世代>`。
 pub(crate) fn host_owner_token(
     bridge_token: &str,
@@ -1643,7 +1594,7 @@ pub(crate) fn host_token_is_for(bridge_token: &str, endpoint: &EndpointId, token
         .is_some_and(is_valid_generation)
 }
 
-/// attach の前に作って pin した netns（#2675・NET-1・CRI-2・PLUG-1）。
+/// attach の前に作って pin した netns（NET-1・CRI-2・PLUG-1）。
 ///
 /// `create_container_netns` が作り、`attach_prepared_container` が使う。CRI の POD モードは「netns が
 /// コンテナの作成より前に存在する」ため、`attach_container` が netns の作成を内部で行う形とは別に、作成だけを
@@ -1719,7 +1670,7 @@ pub(crate) trait AttachOps {
     /// 再試行できるようにする。
     fn unpin_netns(&self, ns: Self::Netns) -> Result<(), UnpinFailure<Self::Netns>>;
     /// veth ペアを `NLM_F_EXCL | NLM_F_ECHO` で作る。戻り値の [`VethCreated`] は作成通知から得た両端の
-    /// ifindex を持つ（Issue #3205）。
+    /// ifindex を持つ。
     fn create_veth(&self, host: &IfName, peer: &IfName) -> Result<VethCreated, NetError>;
     /// 名前から ifindex を引く。
     fn link_index(&self, name: &IfName) -> Result<IfIndex, NetError>;
@@ -1741,7 +1692,7 @@ pub(crate) trait AttachOps {
     /// `ns` の中で ifindex 指定で up にする。
     fn netns_set_up(&self, ns: &Self::Netns, link: IfIndex) -> Result<(), NetError>;
     /// `ns` の中で ifindex 指定で `link` の名前を `name` へ変える。down のうちに呼ぶこと（up 中は
-    /// カーネルが `EBUSY` を返す。NET-1・#3061）。
+    /// カーネルが `EBUSY` を返す。NET-1）。
     fn netns_rename(&self, ns: &Self::Netns, link: IfIndex, name: &IfName) -> Result<(), NetError>;
     /// `ns` の中で `link` にアドレスを付与する。
     fn netns_add_address(
@@ -1760,7 +1711,7 @@ pub(crate) trait AttachOps {
     /// 接続成功時に netns 内の route ソケットを閉じる（fd を常駐させない。CORE-9）。
     fn release_netns_socket(&self, ns: &mut Self::Netns);
     /// カーネル上の全 `fandhe_net_*` テーブルの DNAT を dump して、公開済みの受け口を返す
-    /// （読み取り専用。NET-3・#3063）。`ports.reserve` の前に呼び、他の状態ルートが公開済みの受け口との
+    /// （読み取り専用。NET-3）。`ports.reserve` の前に呼び、他の状態ルートが公開済みの受け口との
     /// 衝突を検出する。`ports` が空の接続では呼ばない。
     fn published_listeners(&self) -> Result<PublishedListeners, NetError>;
     /// `table` の `prerouting` / `output` へ DNAT ルールを 1 バッチで投入する。
@@ -1849,7 +1800,7 @@ pub(crate) fn attach_container_with<O: AttachOps>(
 
 /// [`attach_container_with`] の本体。接続の世代識別子を呼び出し側から受ける（attach の試行ごとに発行するため
 /// spec には持たせない。テストでは固定値を渡す）。世代は veth の所有トークンと取り残しの請求書に載る
-/// （NET-1・#2681）。
+/// （NET-1）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn attach_container_with_generation<O: AttachOps>(
     ops: &O,
@@ -1861,12 +1812,12 @@ pub(crate) fn attach_container_with_generation<O: AttachOps>(
     attach_with_source(ops, spec, None, ipam, ports, generation).map_err(|failure| failure.0)
 }
 
-/// 事前に作って pin した netns へ接続する版の手順本体（#2675・NET-1・CRI-2）。
+/// 事前に作って pin した netns へ接続する版の手順本体（NET-1・CRI-2）。
 ///
 /// [`attach_container_with`] との違いは netns を作らず `prepared` を使うことだけで、後半（veth・アドレス・
 /// route・DNAT）は同じ。失敗時は veth・IPAM の払い出し・受け口の予約を同じ規則で戻すが、**netns は unpin せず**
 /// 呼び出し側へ返す（netns の寿命は事前に作った側が持つ。`PreparedNetns` の doc）。世代は試行ごとに呼び出し側が
-/// 発行する（[`attach_container_with_generation`] と同じ。#2681）。
+/// 発行する（[`attach_container_with_generation`] と同じ）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn attach_prepared_with<O: AttachOps>(
     ops: &O,
@@ -1880,7 +1831,7 @@ pub(crate) fn attach_prepared_with<O: AttachOps>(
 }
 
 /// [`attach_container_with`]・[`attach_prepared_with`] の共通本体。`source` が `Some` なら netns を作らず、
-/// 失敗時はその netns を unpin せずに返す。世代は veth の所有トークンと取り残しの請求書に載る（#2681）。
+/// 失敗時はその netns を unpin せずに返す。世代は veth の所有トークンと取り残しの請求書に載る。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn attach_with_source<O: AttachOps>(
     ops: &O,
@@ -2035,7 +1986,7 @@ fn attach_with_source<O: AttachOps>(
     };
 
     // 作成通知が検証できたら、名前で引き直さずその ifindex を使う（引き直しの間に同名の link へ差し替えられる
-    // 窓をなくす。Issue #3205）。通知が無ければ従来の名前引きに戻し、通知が不正なら何も操作せず Unknown で
+    // 窓をなくす）。通知が無ければ名前引きに戻し、通知が不正なら何も操作せず Unknown で
     // 報告する（名前での削除は窓を戻すため行わない）。
     let resolved = match veth_created.echo {
         EchoedVeth::Index { host, peer } => Ok((host, peer)),
@@ -2089,7 +2040,7 @@ fn attach_with_source<O: AttachOps>(
     // 公開する受け口を、ルールを入れる前に予約する。他のコンテナ・ネットワークが公開済みなら
     // 接続を失敗させる（nft は重複ルールを拒否せず、後から入れた公開が機能しないため）。予約表は
     // 状態ルートごとのため、先にカーネルの `fandhe_net_*` の DNAT を dump して他の状態ルートが公開済みの
-    // 受け口との衝突も検出する（NET-3・#3063。照会から投入までの窓は `listener_dump` の未実装範囲）。
+    // 受け口との衝突も検出する（NET-3。照会から投入までの窓は `listener_dump` の未実装範囲）。
     let reserved = if spec.ports.is_empty() {
         Ok(())
     } else {
@@ -2314,7 +2265,7 @@ impl std::error::Error for PublishPortsError {}
 /// 手順: 件数と重複の検証 → コンテナのアドレスがネットワークのサブネット内の IPv4 であることの
 /// 再確認（取り違えの多層防御）→ カーネルの `fandhe_net_*` の DNAT の dump と照合（`dump`。他の状態ルートが
 /// 公開済みの受け口との衝突は `AlreadyExists`、dump の失敗・上限超過・期限切れもここで失敗にする。
-/// NET-3・#3063）→ 受け口の予約（衝突は `AlreadyExists`。この時点では何も変えない）→
+/// NET-3）→ 受け口の予約（衝突は `AlreadyExists`。この時点では何も変えない）→
 /// DNAT の 1 バッチ投入。dump の失敗では予約に触れず、投入もしない（`rules_unknown = false`）。確定的な失敗（`Aborted` / `NotSent`）では今回の予約だけを戻し、結果不明では
 /// 予約を保持する。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2428,15 +2379,15 @@ fn publish_failed(
 /// `CAP_NET_ADMIN` が必要で、本 crate は権限を上げない。`timeout` は nft 要求の期限（REPAIR-5）。
 ///
 /// 成功すると `ports` と同じ順の [`PublishedPort`] を返す。ルールは `NLM_F_ECHO` 付きで投入し、echo 応答の
-/// ハンドルを検証して保持する（応答が欠けた・壊れた場合は結果不明として予約を保持する。NET-3・#2839）。
+/// ハンドルを検証して保持する（応答が欠けた・壊れた場合は結果不明として予約を保持する。NET-3）。
 /// 個別の解除は [`unpublish_container_port`]。
 ///
 /// 予約の前に、カーネルの全 `fandhe_net_*` テーブルの DNAT を dump して受け口の衝突を検出する
-/// （他の状態ルートが公開済みの受け口との衝突は `AlreadyExists`。NET-3・#3063。`listener_dump`）。dump と
+/// （他の状態ルートが公開済みの受け口との衝突は `AlreadyExists`。NET-3。`listener_dump`）。dump と
 /// DNAT の投入は `timeout` の 1 つの期限を共有する。
 ///
 /// # 未実装範囲（REPAIR-3）
-/// [`PublishedPort`] のプロセス再起動後の復元は、記録つきの経路（`recorded` の attach が `members/<id>` に記録する。#3068）
+/// [`PublishedPort`] のプロセス再起動後の復元は、記録つきの経路（`recorded` の attach が `members/<id>` に記録する）
 /// だけ。この関数単独の結果は記録されず、記録の無い公開は `delete_network` がテーブルごと解放する。
 /// host の `ip_forward` は別途必要（masquerade は `create_network` が投入済み）。dump から投入までの間に別の状態ルートが割り込む窓は
 /// 残る（共有ロックと事後確認は未実装。`listener_dump` の未実装範囲）。
@@ -2493,7 +2444,7 @@ impl LinuxAttachOps<'_> {
 }
 
 /// `IfIndex` を netlink の `LinkIndex` へ変換する。`LinkRef` を介さず、`netns_rename` のように index が
-/// 要る呼び出しが到達不能な分岐（panic）を持たずに済むよう切り出した（NET-1・#3258）。
+/// 要る呼び出しが到達不能な分岐（panic）を持たずに済むよう切り出した（NET-1）。
 #[cfg(target_os = "linux")]
 pub(crate) fn link_index_of(index: IfIndex) -> Result<LinkIndex, NetError> {
     let raw = i32::try_from(index.get())
@@ -2677,7 +2628,7 @@ fn send_dnat_batch(
                         NftName::new(chain)?,
                         port.dnat_rule_exprs(container)?,
                     );
-                    // echo 応答（NLM_F_ECHO）でカーネル採番のルールハンドルを受け取る（NET-3・#2839）。
+                    // echo 応答（NLM_F_ECHO）でカーネル採番のルールハンドルを受け取る（NET-3）。
                     batch.push_with(|seq| rule.build_echo(seq))?;
                 }
             }
@@ -2708,9 +2659,9 @@ fn send_dnat_batch(
 /// コンテナをネットワークへ接続する（netns の作成と pin・veth ペアの作成・host 側の bridge 接続と up・
 /// peer 側の netns 移動。PoC-15 `netsetup` の `netns-create` / `veth-attach` に相当。NET-1・TASK-139.2.1）。
 ///
-/// 続けて `ipam` から重複しないアドレスを払い出し（TASK-139.2.2・#848）、netns 内の `lo` / peer を up にして
+/// 続けて `ipam` から重複しないアドレスを払い出し（TASK-139.2.2）、netns 内の `lo` / peer を up にして
 /// アドレスと default route（gateway = bridge アドレス）を設定し、`spec` にポート公開の指定があれば
-/// `nft` で DNAT ルールを投入する（TASK-139.3・#316）。
+/// `nft` で DNAT ルールを投入する（TASK-139.3）。
 /// ポート公開の受け口は投入前に `ports`（全ネットワークで共有する [`PortRegistry`]）へ予約し、他のコンテナ・
 /// ネットワークが公開済みなら `AlreadyExists` で失敗させる（共有予約ファイル使用時は、そのサイズ上限超過の
 /// `ResourceExhausted`・破損の `Internal`・ロック待ち期限切れの `Timeout` でも失敗させる。[`PortRegistry`]）。
@@ -2723,7 +2674,7 @@ fn send_dnat_batch(
 /// # 未実装範囲（REPAIR-3）
 /// コンテナ単位のポート公開解除は含まない（モジュール doc「未実装範囲」）。
 /// ホストの外へ届けるには host の `ip_forward` が別途必要（masquerade は `create_network` が投入済み）。IPAM 状態の永続化は呼び出し側・
-/// 後続 Issue の責務。ネットワーク・コンテナ側資源の削除は `delete_network`（TASK-139.4・#317）、コンテナ 1 件だけの切り離しは `detach_container`（#3062）。
+/// 後続 Issue の責務。ネットワーク・コンテナ側資源の削除は `delete_network`（TASK-139.4）、コンテナ 1 件だけの切り離しは `detach_container`。
 #[cfg(target_os = "linux")]
 pub fn attach_container(
     route: &NetlinkRouteSocket,
@@ -2756,7 +2707,7 @@ pub struct NetnsCreateError {
     /// fail-closed のため削除していない）。
     pub leftover: Option<ResourceState>,
     /// `lo` の up に失敗し、unpin もできなかった netns（fd と pin を保持したまま）。呼び出し側が保持して
-    /// [`release_container_netns`] で再試行できるようにする（捨てるとハンドルを失い二度と回収できない。#2675）。
+    /// [`release_container_netns`] で再試行できるようにする（捨てるとハンドルを失い二度と回収できない）。
     pub retained: Option<Box<PreparedNetns<ContainerNetns>>>,
 }
 
@@ -2783,7 +2734,7 @@ pub struct ReleaseNetnsError {
     pub netns: PreparedNetns<ContainerNetns>,
 }
 
-/// コンテナ用の netns を attach より前に作って pin する（#2675・NET-1・CRI-2・PLUG-1）。
+/// コンテナ用の netns を attach より前に作って pin する（NET-1・CRI-2・PLUG-1）。
 ///
 /// `attach_container` が内部で行う「netns の作成と pin」だけを切り出した入口で、安全性の検査（置き場の所有者・
 /// 権限・symlink、`O_EXCL`、`shared` 伝播の拒否）は同じ関数を通る。`lo` は作成時点で up にする（失敗したら
@@ -2816,7 +2767,7 @@ pub fn create_container_netns(
                         leftover: None,
                         retained: None,
                     },
-                    // unpin に失敗したら netns を返して再試行できるようにする（#2675）。
+                    // unpin に失敗したら netns を返して再試行できるようにする。
                     Err(f) => NetnsCreateError {
                         error,
                         leftover: Some(ResourceState::Present),
@@ -2844,7 +2795,7 @@ pub fn create_container_netns(
     }
 }
 
-/// 作成直後の netns の中で `lo` を up にする（`create_container_netns` だけが呼ぶ。#2675・NET-2）。
+/// 作成直後の netns の中で `lo` を up にする（`create_container_netns` だけが呼ぶ。NET-2）。
 #[cfg(target_os = "linux")]
 fn netns_loopback_up(ns: &ContainerNetns, timeout: Duration) -> Result<(), NetError> {
     let route = ns.route_socket().ok_or_else(|| {
@@ -2860,7 +2811,7 @@ fn netns_loopback_up(ns: &ContainerNetns, timeout: Duration) -> Result<(), NetEr
         .map(|_| ())
 }
 
-/// 事前作成した netns へコンテナを接続する（#2675）。[`attach_container`] と同じ手順で、netns を作らない点だけが違う。
+/// 事前作成した netns へコンテナを接続する。[`attach_container`] と同じ手順で、netns を作らない点だけが違う。
 ///
 /// `prepared` のエンドポイント ID と置き場は `spec` と一致していること（不一致は `FailedPrecondition` で、何も作らず
 /// netns を返す）。失敗時は veth・IPAM の払い出し・受け口の予約を [`attach_container`] と同じ規則で戻し、
@@ -2921,7 +2872,7 @@ mod tests {
     use std::cell::RefCell;
     use std::net::{IpAddr, Ipv4Addr};
 
-    /// NET-1・#3258: `IfIndex` → `LinkIndex` の変換は正の値をそのまま写し、`i32::MAX` 超は拒否する。
+    /// NET-1: `IfIndex` → `LinkIndex` の変換は正の値をそのまま写し、`i32::MAX` 超は拒否する。
     #[cfg(target_os = "linux")]
     #[test]
     fn net1_link_index_of_converts_and_rejects() {
@@ -3071,7 +3022,7 @@ mod tests {
         /// 指定回数の verify_owned 成功後に FailedPrecondition を返す（差し替えの注入）。
         fail_verify_after: Option<u32>,
         verify_count: std::cell::Cell<u32>,
-        /// 作成通知（NLM_F_ECHO）が ifindex 7 で届く（Issue #1972）。既定は届かない（戻し経路）。
+        /// 作成通知（NLM_F_ECHO）が ifindex 7 で届く。既定は届かない（戻し経路）。
         echo_enabled: bool,
         /// 作成通知が届いたが内容が不正な模型。
         echo_invalid: Option<NetError>,
@@ -3242,7 +3193,7 @@ mod tests {
         assert_eq!(c.name_resolution, NameResolution::StaticHosts);
     }
 
-    /// NET-1・NET-11・#3073: apply_nft へ bridge と gateway が渡る。
+    /// NET-1・NET-11: apply_nft へ bridge と gateway が渡る。
     #[test]
     fn net1_create_passes_bridge_and_gateway_to_nft() {
         let f = Fake::default();
@@ -3253,7 +3204,7 @@ mod tests {
         );
     }
 
-    /// NET-1・NET-11・#3073: nft バッチはテーブル 1・チェイン 3・masquerade ルール 1 の順で、
+    /// NET-1・NET-11: nft バッチはテーブル 1・チェイン 3・masquerade ルール 1 の順で、
     /// ルールは postrouting に入り echo なし。
     #[test]
     fn net1_create_batch_ends_with_masquerade_rule() {
@@ -3386,7 +3337,7 @@ mod tests {
         assert!(!token_names_network("other:web:1:0:0", &web));
     }
 
-    /// NET-1・#2467: 作成失敗の請求書は、失敗手順と取り残しの種類に応じた値になり、
+    /// NET-1: 作成失敗の請求書は、失敗手順と取り残しの種類に応じた値になり、
     /// トークンは bridge に刻んだものと一致する。
     #[test]
     fn net1_reclaim_claim_follows_leftover() {
@@ -3439,7 +3390,7 @@ mod tests {
         assert_eq!(e.reclaim_claim(), None);
     }
 
-    /// NET-1・#2467: `from_created` は bridge・テーブルの両方を、作成結果のトークンで対象にする。
+    /// NET-1: `from_created` は bridge・テーブルの両方を、作成結果のトークンで対象にする。
     #[test]
     fn net1_claim_from_created_covers_both() {
         let c = create_network_with(&Fake::default(), &spec("web")).unwrap();
@@ -3449,7 +3400,7 @@ mod tests {
         assert!(claim.includes_bridge() && claim.includes_table());
     }
 
-    /// NET-1・#2604: 請求書は記録へ往復で一致する。
+    /// NET-1: 請求書は記録へ往復で一致する。
     #[test]
     fn net1_claim_record_roundtrip() {
         let c = create_network_with(&Fake::default(), &spec("web")).unwrap();
@@ -3462,7 +3413,7 @@ mod tests {
         assert_eq!(FailedCreateClaim::from_record(&one.to_record()), Ok(one));
     }
 
-    /// NET-1・#2604: 壊れた・不正な記録はすべて InvalidArgument で拒否する。
+    /// NET-1: 壊れた・不正な記録はすべて InvalidArgument で拒否する。
     #[test]
     fn net1_claim_record_rejects_malformed() {
         let ok =
@@ -3585,7 +3536,7 @@ mod tests {
         );
     }
 
-    /// NET-1・REPAIR-4・REPAIR-12・#3484: 作成直後の ifindex 取得の復号の DataLoss は、
+    /// NET-1・REPAIR-4・REPAIR-12: 作成直後の ifindex 取得の復号の DataLoss は、
     /// NotFound（空報告）と区別され、名前で削除せず Unknown で報告する。
     #[test]
     fn net1_3484_resolve_index_dataloss_reports_unknown() {
@@ -3601,7 +3552,7 @@ mod tests {
         assert_eq!(e.rollback.leftover, unknown_bridge("web"));
     }
 
-    /// NET-1・REPAIR-4・REPAIR-12・#3484: SETLINK 失敗後の再照会の DataLoss は削除せず Unknown。
+    /// NET-1・REPAIR-4・REPAIR-12: SETLINK 失敗後の再照会の DataLoss は削除せず Unknown。
     /// 返すエラーは最初の SETLINK のものを保つ。
     #[test]
     fn net1_3484_setlink_failure_requery_dataloss_keeps_bridge() {
@@ -3787,7 +3738,7 @@ mod tests {
         )]
     }
 
-    /// NET-1・Issue #1925: 作成直後の link に別名が既にある（差し替え）なら、印を付けず削除もしない。
+    /// NET-1: 作成直後の link に別名が既にある（差し替え）なら、印を付けず削除もしない。
     #[test]
     fn net1_pre_aliased_new_link_is_not_stamped_or_deleted() {
         let f = Fake {
@@ -3802,7 +3753,7 @@ mod tests {
         assert_eq!(e.rollback.leftover, unknown_bridge("web"));
     }
 
-    /// NET-1・Issue #1972: 作成通知（NLM_F_ECHO）の ifindex があれば、名前での引き直し（link_state）を呼ばない。
+    /// NET-1: 作成通知（NLM_F_ECHO）の ifindex があれば、名前での引き直し（link_state）を呼ばない。
     #[test]
     fn net1_echo_index_skips_name_lookup() {
         let f = Fake {
@@ -3826,7 +3777,7 @@ mod tests {
         assert_eq!(c.bridge_index.get(), 7);
     }
 
-    /// NET-1・Issue #1972: echo 経路では、作成直後に同名の別 link へ差し替えられても、その link に印を付けない
+    /// NET-1: echo 経路では、作成直後に同名の別 link へ差し替えられても、その link に印を付けない
     /// （印は作成した link の ifindex 7 に固定。7 はもう無いので NotFound で止まり、削除もしない）。
     #[test]
     fn net1_echo_swap_before_stamp_is_not_stamped() {
@@ -3848,7 +3799,7 @@ mod tests {
         assert_eq!(f.kernel.borrow().clone(), Some((9, None)));
     }
 
-    /// NET-1・Issue #1972: 戻し経路（echo なし）の残余リスクの固定。名前で引き直す前に別名なしの link へ
+    /// NET-1: 戻し経路（echo なし）の残余リスクの固定。名前で引き直す前に別名なしの link へ
     /// 差し替えられると、その link に印を付けてしまう（echo 経路ではこれが起きない）。
     #[test]
     fn net1_fallback_swap_before_lookup_stamps_foreign() {
@@ -3863,7 +3814,7 @@ mod tests {
         assert_eq!(f.calls()[..2], ["create_bridge", "link_state"]);
     }
 
-    /// NET-1・Issue #1972: echo 経路でも、印の付与が失敗して別名が空のままなら同じ ifindex で削除する。
+    /// NET-1: echo 経路でも、印の付与が失敗して別名が空のままなら同じ ifindex で削除する。
     #[test]
     fn net1_echo_setlink_failure_unstamped_same_index_deletes_by_index() {
         let f = Fake {
@@ -3889,7 +3840,7 @@ mod tests {
         assert!(e.rollback.leftover.is_empty());
     }
 
-    /// NET-1・Issue #1972: 作成通知が届いたが不正なら、ACK 済みで作成済みのため Unknown で報告し、
+    /// NET-1: 作成通知が届いたが不正なら、ACK 済みで作成済みのため Unknown で報告し、
     /// 印付けも削除も名前の引き直しもしない。
     #[test]
     fn net1_echo_invalid_is_unknown_and_not_touched() {
@@ -3905,7 +3856,7 @@ mod tests {
         assert_eq!(e.rollback.leftover, unknown_bridge("web"));
     }
 
-    /// NET-1・Issue #1925: 非 UTF-8 の別名（復号結果は置換文字入りの非空文字列）は所有者不明として扱い、
+    /// NET-1: 非 UTF-8 の別名（復号結果は置換文字入りの非空文字列）は所有者不明として扱い、
     /// 作成直後は上書きせず、印の付与後に差し替わっても削除しない（ロールバックは `_` 腕で Unknown）。
     #[test]
     fn net1_non_utf8_alias_is_unknown_owner() {
@@ -3930,7 +3881,7 @@ mod tests {
         assert!(!f.calls().contains(&"delete_bridge"));
     }
 
-    /// NET-1・Issue #1925: 作成直後の NotFound は残るものが無く空報告。
+    /// NET-1: 作成直後の NotFound は残るものが無く空報告。
     #[test]
     fn net1_new_link_not_found_reports_nothing() {
         let f = Fake {
@@ -3942,7 +3893,7 @@ mod tests {
         assert_eq!(e.rollback, RollbackReport::default());
     }
 
-    /// NET-1・Issue #1925: 印を付けた後に ifindex が差し替わったら、読み戻しで検出して削除しない。
+    /// NET-1: 印を付けた後に ifindex が差し替わったら、読み戻しで検出して削除しない。
     #[test]
     fn net1_swap_after_stamp_detected_by_readback() {
         for swapped in [
@@ -3971,7 +3922,7 @@ mod tests {
         }
     }
 
-    /// NET-1・Issue #1925: RTM_SETLINK の失敗でも印が反映済みなら、所有再確認つきで ifindex 指定で削除する。
+    /// NET-1: RTM_SETLINK の失敗でも印が反映済みなら、所有再確認つきで ifindex 指定で削除する。
     #[test]
     fn net1_setlink_failure_with_stamp_applied_deletes_by_index() {
         let f = Fake {
@@ -4000,7 +3951,7 @@ mod tests {
         assert!(e.rollback.leftover.is_empty());
     }
 
-    /// NET-1・Issue #1925: RTM_SETLINK が失敗し別名が空のまま（同じ ifindex）なら、確認済みの自分の
+    /// NET-1: RTM_SETLINK が失敗し別名が空のまま（同じ ifindex）なら、確認済みの自分の
     /// link なので ifindex 指定で削除する。
     #[test]
     fn net1_setlink_failure_unstamped_same_index_deletes_by_index() {
@@ -4026,7 +3977,7 @@ mod tests {
         );
     }
 
-    /// NET-1・Issue #1925: RTM_SETLINK の失敗後に消えていれば空報告、再照会の失敗は削除せず Unknown。
+    /// NET-1: RTM_SETLINK の失敗後に消えていれば空報告、再照会の失敗は削除せず Unknown。
     #[test]
     fn net1_setlink_failure_requery_outcomes() {
         let f = Fake {
@@ -4049,7 +4000,7 @@ mod tests {
         assert!(!f.calls().contains(&"delete_bridge"));
     }
 
-    /// NET-1・Issue #1925: 再照会で ifindex が違う・別の別名なら差し替えと判断し、削除しない。
+    /// NET-1: 再照会で ifindex が違う・別の別名なら差し替えと判断し、削除しない。
     #[test]
     fn net1_setlink_failure_replaced_link_is_not_deleted() {
         for swapped in [
@@ -4169,7 +4120,7 @@ mod attach_tests {
         fail_bridge_lookup: Option<NetErrorCode>,
         fail_netns: Option<(NetErrorCode, Option<ResourceState>)>,
         fail_veth: Option<NetErrorCode>,
-        /// veth の作成通知の模型（None は通知なし = `Absent`。Issue #3205）。
+        /// veth の作成通知の模型（None は通知なし = `Absent`）。
         veth_echo: Option<EchoedVeth>,
         fail_host_lookup: bool,
         fail_peer_lookup: bool,
@@ -4182,7 +4133,7 @@ mod attach_tests {
         fail_ns: Option<&'static str>,
         /// ポート公開の失敗（原因・バッチ結果）。
         fail_publish: Option<(NetErrorCode, NftBatchOutcome)>,
-        /// カーネルの dump が返す公開済みの受け口（NET-3・#3063）。
+        /// カーネルの dump が返す公開済みの受け口（NET-3）。
         kernel_listeners: PublishedListeners,
         /// dump の失敗（原因）。
         fail_scan: Option<NetErrorCode>,
@@ -4444,7 +4395,7 @@ mod attach_tests {
     /// テストで固定する接続の世代識別子。
     const TEST_GEN: &str = "0123456789abcdef0123456789abcdef";
 
-    /// NET-1・#2681: 世代識別子は発行ごとに別の値で、形式を満たす。
+    /// NET-1: 世代識別子は発行ごとに別の値で、形式を満たす。
     #[test]
     fn net1_generation_is_unique_per_attempt() {
         let a = new_generation();
@@ -4454,7 +4405,7 @@ mod attach_tests {
         assert_eq!(a.len(), GENERATION_LEN);
     }
 
-    /// NET-1・#2681: 同じ spec での 2 回の試行は別の世代の所有トークンを刻む（再接続が古い請求書と重ならない）。
+    /// NET-1: 同じ spec での 2 回の試行は別の世代の所有トークンを刻む（再接続が古い請求書と重ならない）。
     #[test]
     fn net1_same_spec_attempts_get_distinct_tokens() {
         let sp = spec("c1");
@@ -4638,8 +4589,8 @@ mod attach_tests {
         assert_eq!(e.code(), NetErrorCode::NotFound);
     }
 
-    /// NET-1・REPAIR-4・REPAIR-12・#3484: bridge の照会の復号の DataLoss（重複 IFLA_IFALIAS 等。
-    /// #3309）は NotFound と混同されず、そのコードのまま何も作らずに拒否される。
+    /// NET-1・REPAIR-4・REPAIR-12: bridge の照会の復号の DataLoss（重複 IFLA_IFALIAS 等）は
+    /// NotFound と混同されず、そのコードのまま何も作らずに拒否される。
     #[test]
     fn net1_3484_attach_bridge_lookup_dataloss_creates_nothing() {
         let f = Fake {
@@ -4693,7 +4644,7 @@ mod attach_tests {
         assert!(e.rollback.removed.is_empty());
     }
 
-    /// NET-1・#2681: 取り残しの種類ごとに請求書のフラグが決まる。取り残しが無ければ請求書は無い。
+    /// NET-1: 取り残しの種類ごとに請求書のフラグが決まる。取り残しが無ければ請求書は無い。
     #[test]
     fn net1_attach_error_reclaim_claim_flags() {
         let f = Fake {
@@ -4792,7 +4743,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1・Issue #3205: 作成通知から ifindex が取れたら名前で引き直さず、その値で以降を操作する。
+    /// NET-1: 作成通知から ifindex が取れたら名前で引き直さず、その値で以降を操作する。
     #[test]
     fn net1_attach_veth_echo_index_skips_lookup() {
         let f = Fake {
@@ -4823,7 +4774,7 @@ mod attach_tests {
         assert_eq!(a.host_index.get(), 31);
     }
 
-    /// NET-1・Issue #3205: 通知が返らない（v6.2 より前など）ときは従来どおり名前で引き直す。
+    /// NET-1: 通知が返らない（v6.2 より前など）ときは名前で引き直す。
     #[test]
     fn net1_attach_veth_echo_absent_falls_back() {
         let f = Fake {
@@ -4839,7 +4790,7 @@ mod attach_tests {
         assert_eq!(a.host_index.get(), 21);
     }
 
-    /// NET-1・Issue #3205: 通知が不正なら何も操作せず、veth を Unknown で報告し、名前では削除しない。
+    /// NET-1: 通知が不正なら何も操作せず、veth を Unknown で報告し、名前では削除しない。
     #[test]
     fn net1_attach_veth_echo_invalid_reports_unknown() {
         let f = Fake {
@@ -4917,7 +4868,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1・CRI-2（#2675）: 事前作成の netns への接続は netns を作らず、後半の手順は通常の接続と同じ。
+    /// NET-1・CRI-2: 事前作成の netns への接続は netns を作らず、後半の手順は通常の接続と同じ。
     #[test]
     fn net1_attach_prepared_does_not_create_netns() {
         let f = Fake::default();
@@ -4965,7 +4916,7 @@ mod attach_tests {
         );
     }
 
-    /// NET-1・CRI-2（#2675）: 事前作成の netns への接続が失敗しても、veth は戻すが netns は unpin せず返す。
+    /// NET-1・CRI-2: 事前作成の netns への接続が失敗しても、veth は戻すが netns は unpin せず返す。
     #[test]
     fn net1_attach_prepared_failure_hands_netns_back_without_unpin() {
         let cases = [
@@ -5015,7 +4966,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1・CRI-2（#2675）: エンドポイントまたは置き場が違う事前作成の netns は、何も作らず拒否して返す。
+    /// NET-1・CRI-2: エンドポイントまたは置き場が違う事前作成の netns は、何も作らず拒否して返す。
     #[test]
     fn net1_attach_prepared_mismatch_creates_nothing() {
         for p in [
@@ -5038,7 +4989,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1（#2675）: 事前検査（bridge の不一致）の失敗でも netns は返る。
+    /// NET-1: 事前検査（bridge の不一致）の失敗でも netns は返る。
     #[test]
     fn net1_attach_prepared_precheck_failure_hands_netns_back() {
         let f = Fake {
@@ -5059,7 +5010,7 @@ mod attach_tests {
         assert!(!f.calls().iter().any(|c| c.starts_with("create_")));
     }
 
-    /// NET-1（#2675）: 未 attach の事前作成 netns の解放は unpin を 1 回呼び、失敗時はハンドルを返す。
+    /// NET-1: 未 attach の事前作成 netns の解放は unpin を 1 回呼び、失敗時はハンドルを返す。
     #[test]
     fn net1_release_prepared_unpins_and_returns_handle_on_failure() {
         let f = Fake::default();
@@ -5145,7 +5096,7 @@ mod attach_tests {
         assert_eq!(calls[n - 1], "release_socket");
     }
 
-    /// NET-1・#3061: 改名が失敗したら後の段（アドレス付与・up・route）へ進まない。
+    /// NET-1: 改名が失敗したら後の段（アドレス付与・up・route）へ進まない。
     #[test]
     fn net1_attach_rename_failure_stops_before_address_and_up() {
         let f = Fake {
@@ -5316,7 +5267,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1・NET-3・REPAIR-3・#3413: attach の巻き戻しの請求書は DNAT ルールのハンドルを載せず、常に v1 で符号化する。
+    /// NET-1・NET-3・REPAIR-3: attach の巻き戻しの請求書は DNAT ルールのハンドルを載せず、常に v1 で符号化する。
     /// 結果不明のバッチ（`Unknown`）は `NftApplyFailure` がハンドルを持たず、記録の無い attach の経路は
     /// テーブルハンドルも持たないため、信頼できるハンドルが存在しない。確定的な失敗（`Aborted` / `NotSent`）は
     /// ルールが残らないので請求書自体が無い。再起動後の回収側は
@@ -5391,7 +5342,7 @@ mod attach_tests {
         assert_eq!(reg.len(), 1);
     }
 
-    /// NET-3・#3063: 別の状態ルートがカーネルに公開済みの受け口（自分の予約表には無い）を指定した接続は、
+    /// NET-3: 別の状態ルートがカーネルに公開済みの受け口（自分の予約表には無い）を指定した接続は、
     /// veth・netns・IPAM を戻して `AlreadyExists`（`PublishPorts`）で失敗し、DNAT は投入せず予約も増やさない。
     /// 公開指定が無い接続では dump を呼ばない。dump 自体の失敗も同じ巻き戻しで失敗する。
     #[test]
@@ -5466,7 +5417,7 @@ mod attach_tests {
         assert!(!none.calls().iter().any(|c| c == "scan_listeners"));
     }
 
-    /// NET-3・#3063: attach 後の公開は、dump で見つけた受け口との衝突を `AlreadyExists` で拒否し、
+    /// NET-3: attach 後の公開は、dump で見つけた受け口との衝突を `AlreadyExists` で拒否し、
     /// 投入せず予約にも触れない（`rules_unknown = false`）。dump の失敗（`Timeout`）でも同じ。
     #[test]
     fn net3_publish_rejects_kernel_conflict_before_reserving() {
@@ -5573,7 +5524,7 @@ mod attach_tests {
         )
     }
 
-    /// NET-3・NET-4・#2839: 公開の成功結果は公開指定と同じ順の `PublishedPort` で、ハンドルとネットワーク・
+    /// NET-3・NET-4: 公開の成功結果は公開指定と同じ順の `PublishedPort` で、ハンドルとネットワーク・
     /// endpoint・受け口の束縛が具体値で一致する。ハンドルの本数が食い違う応答は結果不明として予約を保持する。
     #[test]
     fn net3_publish_returns_bound_handles_and_rejects_count_mismatch() {
@@ -5610,7 +5561,7 @@ mod attach_tests {
         assert_eq!(reg.len(), 2, "reservation is kept when handles are unknown");
     }
 
-    /// NET-3・#2839: attach 時の公開でも、ハンドルが公開指定の順に `AttachedContainer::published_ports` へ残る。
+    /// NET-3: attach 時の公開でも、ハンドルが公開指定の順に `AttachedContainer::published_ports` へ残る。
     #[test]
     fn net3_attach_keeps_published_handles() {
         let fake = Fake::default();
@@ -5702,7 +5653,7 @@ mod attach_tests {
         assert_eq!(reg.len(), 0);
     }
 
-    // ---- 故障注入（attach_fault）の照合（NET-1・REPAIR-3・#2971） ----
+    // ---- 故障注入（attach_fault）の照合（NET-1・REPAIR-3） ----
 
     use super::attach_fault::{AttachFault, AttachFaultPoint, FaultyAttachOps, expected_record};
 
@@ -5716,7 +5667,7 @@ mod attach_tests {
         (AttachFaultPoint::DefaultRoute, "ns_route", true),
     ];
 
-    /// NET-1・REPAIR-3・#2971: 故障点ごとに、巻き戻しの失敗の 4 通りで残る資源・請求書の記録・IPAM の保持を
+    /// NET-1・REPAIR-3: 故障点ごとに、巻き戻しの失敗の 4 通りで残る資源・請求書の記録・IPAM の保持を
     /// 具体値で照合する。IPAM 払い出し前の段は IPAM を変えず、払い出し後の段は取り残しがあるときだけ
     /// アドレスを保持して quarantine の請求書になる。
     #[test]
@@ -5808,7 +5759,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1・#2971: 故障点以外の操作は内側へ委譲される。巻き戻しの失敗を指定しなければ、呼び出し列は
+    /// NET-1: 故障点以外の操作は内側へ委譲される。巻き戻しの失敗を指定しなければ、呼び出し列は
     /// 成功時の列を故障点の直前で切り、続けて veth 削除と unpin が並ぶだけになる。
     #[test]
     fn net1_attach_fault_delegates_everything_else() {
@@ -5833,7 +5784,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1・#2971: 巻き戻しの失敗は内側を呼ばずに返す（veth の削除も unpin も実際には行わない）。
+    /// NET-1: 巻き戻しの失敗は内側を呼ばずに返す（veth の削除も unpin も実際には行わない）。
     #[test]
     fn net1_attach_fault_rollback_failures_skip_inner() {
         let ops = FaultyAttachOps {
@@ -5850,7 +5801,7 @@ mod attach_tests {
         assert_eq!(calls.last().map(String::as_str), Some("set_master 21 7"));
     }
 
-    /// NET-1・REPAIR-3・#3040: 事前作成 netns の経路で、故障点 × 巻き戻しの veth 削除の失敗ごとに、残る資源・
+    /// NET-1・REPAIR-3: 事前作成 netns の経路で、故障点 × 巻き戻しの veth 削除の失敗ごとに、残る資源・
     /// 請求書・IPAM の保持を具体値で照合する。この経路は netns を unpin せず呼び出し側へ返すため、netns は
     /// 取り残しに数えず、請求書は常に `netns=0`・`pin=-`（pin は呼び出し側の所有で回収の対象にしない）。
     #[test]
@@ -5931,7 +5882,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1・#3040: 事前作成 netns の経路は巻き戻しで unpin を呼ばないため、unpin の注入は届かない。
+    /// NET-1: 事前作成 netns の経路は巻き戻しで unpin を呼ばないため、unpin の注入は届かない。
     /// 返された netns を呼び出し側が解放するとき（`release_prepared_with`）に初めて unpin が走り、
     /// 注入した失敗ではハンドルが返って再試行できる。
     #[test]
@@ -5991,7 +5942,7 @@ mod attach_tests {
         assert_eq!(clean.inner.calls(), ["unpin_netns"]);
     }
 
-    /// NET-1・#3040: 事前作成 netns の経路でも、故障点以外は内側へ委譲される。呼び出し列は成功時の列を故障点の
+    /// NET-1: 事前作成 netns の経路でも、故障点以外は内側へ委譲される。呼び出し列は成功時の列を故障点の
     /// 直前で切り、続けて veth 削除だけが並ぶ（unpin は続かない）。
     #[test]
     fn net1_attach_fault_prepared_delegates_everything_else() {
@@ -6030,7 +5981,7 @@ mod attach_tests {
         }
     }
 
-    /// NET-1・NET-3・#3040: IPAM 払い出し後の段（アドレス付与・default route）の失敗で、veth を戻せなければ
+    /// NET-1・NET-3: IPAM 払い出し後の段（アドレス付与・default route）の失敗で、veth を戻せなければ
     /// アドレスと受け口の予約を保持し、戻せれば両方を解放する。DNAT の投入前の失敗なので `publish` は呼ばれない。
     /// `attach_container` 経路と事前作成 netns の経路の両方で照合する。
     #[test]

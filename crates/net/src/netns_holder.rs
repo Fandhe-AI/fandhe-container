@@ -1,5 +1,5 @@
-//! rootless のユーザー定義ネットワーク（pasta 構成。NET-9）の **netns holder**（NET-9・CORE-6・SEC-5・REPAIR-5・
-//! #3197。`docs/design/rootless-network.md` 12.2・12.8・12.9・12.10）。
+//! rootless のユーザー定義ネットワーク（pasta 構成。NET-9）の **netns holder**（NET-9・CORE-6・SEC-5・REPAIR-5。
+//! `docs/design/rootless-network.md` 12.2・12.8・12.9・12.10）。
 //!
 //! pasta は PID の形（`pasta ... <PID>`）で対象の `/proc/<PID>/ns/{net,user}` を開く。コンテナの子は D8 により
 //! non-dumpable で、fd を渡す形も pasta の `isolate_fds` が閉じるため使えない。そこで supervisor が
@@ -7,16 +7,15 @@
 //! `setns(2)` で入り、capability をすべて落として dumpable のまま待機する。pasta はその holder の PID を対象にする。
 //!
 //! # 構成
-//! - `holder`（Linux のみ）: holder プロセスの本体 [`run_netns_holder_main`]。supervisor の bin の main が第 1 引数
+//! - `holder`（Linux のみ）: 本体 [`run_netns_holder_main`]。supervisor の bin の main が第 1 引数
 //!   [`NETNS_HOLDER_SUBCOMMAND`] で振り分けて呼ぶ（DNS ヘルパーの `run_dns_helper_main` と同じ形）
-//! - `channel`（Linux のみ）: supervisor 側の端 `NetnsHolderChannel`（socketpair・fd 2 本の送信・READY の待ちと
-//!   検証・STOP の送信）。launch が holder を起動するときに使う
+//! - `channel`（Linux のみ）: supervisor 側の端 `NetnsHolderChannel`（socketpair・fd 2 本の送信・READY の待ちと検証・STOP の送信）
 //! - `frame`（OS 非依存）: 両方向の固定長フレームの型付きコーデック（REPAIR-2）
 //!
 //! # holder の手順（12.2。順序は変えない）
 //! 1. `PR_SET_PDEATHSIG=SIGKILL` を設定し、stdin が `SOCK_SEQPACKET` で、その作成者（`SO_PEERCRED` の pid）が親
 //!    であることを確かめる（親が既に死んでいれば終了する）
-//! 2. stdin から [`HolderMessage::Namespaces`] と `SCM_RIGHTS` の fd ちょうど 2 本（user、net の順）を **期限つき**
+//! 2. [`HolderMessage::Namespaces`] と `SCM_RIGHTS` の fd ちょうど 2 本（user、net の順）を **期限つき**
 //!    （[`FDS_RECV_TIMEOUT`]）で受ける。スレッドは使わない（`setns(CLONE_NEWUSER)` は多スレッドで `EINVAL`）
 //! 3. 各 fd の (dev, ino) を記録し、`setns(user)` → `setns(net)` の順に参加し、`/proc/self/ns/{net,user}` の
 //!    (dev, ino) が受けた fd と一致することを確かめ、fd を閉じる
@@ -27,18 +26,16 @@
 //! 参加前後の失敗は ERR-1 の `code` を持つ [`HolderMessage::Error`] を返してから非 0 で終了する。
 //!
 //! # supervisor への契約
-//! - holder は supervisor と同じ寿命のスレッド（入口の main スレッド）から spawn すること。PDEATHSIG は spawn した
-//!   スレッドの終了でも届く（12.10）
+//! - holder は supervisor と同じ寿命のスレッド（入口の main スレッド）から spawn する（PDEATHSIG は spawn したスレッドの終了でも届く。12.10）
 //! - stdin に `NetnsHolderChannel::pair` の子の端を渡し、`env_clear`、stdout は null、stderr は supervisor のログにする
-//! - READY は [`READY_TIMEOUT`] 以内に待つ。停止は `NetnsHolderChannel::send_stop` または端を閉じて
-//!   [`STOP_GRACE`] 待ち、超えたら SIGKILL し [`REAP_TIMEOUT`] 以内に回収する（12.9）
-//! - 起動・回収・構造化ログ（`netns_holder_ready` / `netns_holder_exit`）は supervisor の責務で
-//!   （実装は `fandhe_container_supervisor::netns_holder`。#3198）、途中死の検出は supervisor の `pasta_attach` が行う。
-//!   本モジュールは所要時間（`HolderReady::elapsed`）などの材料を返すだけ
+//! - READY は [`READY_TIMEOUT`] 以内に待つ。停止は `send_stop` または端を閉じて [`STOP_GRACE`] 待ち、超えたら SIGKILL し
+//!   [`REAP_TIMEOUT`] 以内に回収する（12.9）
+//! - 起動・回収・構造化ログ（`netns_holder_ready` / `netns_holder_exit`）・途中死の検出は supervisor の責務
+//!   （`fandhe_container_supervisor::netns_holder`・`pasta_attach`）。本モジュールは `HolderReady::elapsed` などの材料を返すだけ
 //!
 //! # 範囲外
 //! fd 2 本の送出（core の同期点）と supervisor の基準 netns との照合（D8 の `Other`）は #1939、pasta の起動は
-//! #1938・#1940、実機での pasta を含む確認は #1941。nsfs であることの確認（`fstatfs`）は行わず、型の最終照合は
+//! #1938、実機での pasta を含む確認は #1941。nsfs であることの確認（`fstatfs`）は行わず、型の最終照合は
 //! `setns(2)` の `EINVAL`（12.2）と参加後の (dev, ino) 照合が担う。
 
 pub mod frame;

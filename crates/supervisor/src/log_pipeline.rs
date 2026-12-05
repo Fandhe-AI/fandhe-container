@@ -288,11 +288,8 @@ impl CaptureHub {
             .checked_add(budget)
             .unwrap_or(now)
             .max(now.checked_add(PREVIOUS_DRAIN_TIMEOUT).unwrap_or(now));
-        let mut reports = Vec::new();
-        self.sink.writers(&mut |w| {
-            reports.push(w.close(deadline));
-            export_writer_stats(w);
-        });
+        let reports = self.stop_writers(deadline);
+        self.sink.writers(&mut |w| export_writer_stats(w));
         report_writers("log_writer_finish", &reports);
         drained
     }
@@ -303,9 +300,18 @@ impl CaptureHub {
     /// 問題のあった出力先は `log_writer_relaunch` の行で出す。launch してよいかは呼び出し元が `settled` で決める。
     /// launch の成否によらず [`Self::resume_writers`] で受理を再開すること。
     pub fn close_writers(&self, deadline: Instant) -> Vec<WriterReport> {
-        let mut reports = Vec::new();
-        self.sink.writers(&mut |w| reports.push(w.close(deadline)));
+        let reports = self.stop_writers(deadline);
         report_writers("log_writer_relaunch", &reports);
+        reports
+    }
+
+    /// 全部の書き手に先に締め切りを知らせて並行に書き切らせ、同じ `deadline` まで各々を待つ
+    /// （遅い出力先が他の出力先の時間を使わないため）。
+    fn stop_writers(&self, deadline: Instant) -> Vec<WriterReport> {
+        self.sink.writers(&mut |w| w.begin_close());
+        let mut reports = Vec::new();
+        self.sink
+            .writers(&mut |w| reports.push(w.wait_closed(deadline)));
         reports
     }
 
@@ -897,5 +903,43 @@ mod tap_tests {
         assert_eq!(settled(hub.close_writers(later)), vec![("cri_log", true)]);
         hub.resume_writers();
         assert_eq!(stuck.lines(), 1);
+    }
+
+    /// SUP-3・SUP-7・#4946: 1 つ目の出力先の書き手が止まっていても、2 つ目は同じ期限の中で書き切って止まる。
+    #[test]
+    fn sup3_sup7_4946_slow_first_writer_does_not_starve_second() {
+        use crate::logs::{QueuedLogSink, cri::TeeLogSink};
+        let stuck = CountSink::new(false);
+        let cri = CountSink::new(true);
+        let hub = CaptureHub::new(Arc::new(TeeLogSink::new(
+            Arc::new(QueuedLogSink::new(stuck.clone(), "container_logs")),
+            Arc::new(QueuedLogSink::new(cri.clone(), "cri_log")),
+        )));
+        hub.attach(ContainerOutput {
+            stdout: Some(Box::new(std::io::Cursor::new(
+                b"x
+"
+                .to_vec(),
+            ))),
+            stderr: None,
+        })
+        .expect("attach");
+        hub.quiesce_within(Duration::from_secs(5));
+        let settled = |reports: Vec<crate::logs::WriterReport>| -> Vec<(&str, bool)> {
+            reports.iter().map(|r| (r.destination, r.settled)).collect()
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        assert_eq!(
+            settled(hub.close_writers(deadline)),
+            vec![("container_logs", false), ("cri_log", true)]
+        );
+        assert_eq!(cri.lines(), 1);
+        hub.resume_writers();
+        stuck.open();
+        let later = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            settled(hub.close_writers(later)),
+            vec![("container_logs", true), ("cri_log", true)]
+        );
     }
 }

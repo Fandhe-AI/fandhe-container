@@ -33,6 +33,7 @@ enum Ev {
         at: SystemTime,
     },
     Flush,
+    Reopen,
 }
 
 /// 呼ばれるたびに事象を送り、門（1 回の呼び出しに 1 件。送り手を落とせば素通し）を待つ記録先。
@@ -98,8 +99,9 @@ impl LogSink for Gated {
         }
     }
 
-    /// 開き直しは常に成功する（失敗状態の解除の試験用）。
+    /// 開き直しは事象を送って常に成功する（呼び出しの順序と失敗状態の解除の試験用）。
     fn reopen(&self, _: Instant, _: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
+        let _ = self.events.lock().unwrap().send(Ev::Reopen);
         Ok(RetiredWriter::default())
     }
 }
@@ -177,7 +179,7 @@ fn sup7_4946_full_queue_drops_without_waiting() {
         .iter()
         .filter_map(|e| match e {
             Ev::Part { at, .. } => Some(*at),
-            Ev::Flush => None,
+            Ev::Flush | Ev::Reopen => None,
         })
         .collect();
     assert_eq!(ats, vec![t(1), t(2), t(3)]);
@@ -457,7 +459,7 @@ fn written(ev: &Receiver<Ev>) -> Vec<Vec<u8>> {
     ev.try_iter()
         .filter_map(|e| match e {
             Ev::Part { bytes, .. } => Some(bytes),
-            Ev::Flush => None,
+            Ev::Flush | Ev::Reopen => None,
         })
         .collect()
 }
@@ -493,7 +495,9 @@ fn cri2_sup7_4946_reopen_clears_failure_and_skips_to_line_head() {
         std::thread::yield_now();
     }
     assert_eq!(q.failure_code(), Some(ErrorCode::Unavailable));
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
     q.reopen(Instant::now() + WAIT, &allow).unwrap();
+    assert_eq!(recv(&ev), Ev::Reopen);
     assert_eq!(q.failure_code(), None);
     let mid = q.append_part_outcome(StreamKind::Stdout, b"x", part(2, PartEnd::Continued, t(1)));
     assert_eq!(mid, FULL);
@@ -504,21 +508,68 @@ fn cri2_sup7_4946_reopen_clears_failure_and_skips_to_line_head() {
         Ok(SinkOutcome::Accepted)
     );
     assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
-    assert_eq!(written(&ev), vec![b"a".to_vec(), b"n".to_vec()]);
+    assert_eq!(written(&ev), vec![b"n".to_vec()]);
 }
 
-/// CRI-2・SUP-7: 書き手の呼び出しの間に開き直したら、その呼び出しの失敗で出力先を失敗状態にしない（その行だけ失う）。
+/// CRI-2・SUP-7・REPAIR-5: 書き手が書いている最中の開き直しは、その書き込みと重ねずに期限で `Timeout` を返す。
+/// 途中の断片の失敗は失敗状態に固定してその行を 1 回数え、開き直した後は行の残りを捨てて次の行頭から書く。
 #[test]
-fn cri2_sup7_4946_failure_before_reopen_does_not_fix_new_writer() {
+fn cri2_sup7_4946_reopen_does_not_overlap_inflight_write() {
     let (inner, ev, release) = Gated::new(Some((0, ErrorCode::Unavailable)), None);
     let q = QueuedLogSink::new(inner, "test");
-    assert_eq!(q.append(StreamKind::Stdout, b"a"), Ok(()));
+    let first = q.append_part_outcome(StreamKind::Stdout, b"a", part(0, PartEnd::Continued, t(1)));
+    assert_eq!(first, Ok(SinkOutcome::Accepted));
     assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
-    q.reopen(Instant::now() + WAIT, &allow).unwrap();
+    let soon = Instant::now() + Duration::from_millis(200);
+    let err = q.reopen(soon, &allow).map(|_| ()).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout);
+    assert!(
+        ev.try_recv().is_err(),
+        "the sink was reopened during a write"
+    );
     drop(release);
-    assert_eq!(q.append(StreamKind::Stdout, b"b"), Ok(()));
+    let deadline = Instant::now() + WAIT;
+    while q.failure_code().is_none() {
+        assert!(Instant::now() < deadline, "the writer did not fail");
+        std::thread::yield_now();
+    }
+    assert_eq!(q.failure_code(), Some(ErrorCode::Unavailable));
+    q.reopen(Instant::now() + WAIT, &allow).unwrap();
+    assert_eq!(recv(&ev), Ev::Reopen);
+    assert_eq!(q.failure_code(), None);
+    let rest = q.append_part_outcome(StreamKind::Stdout, b"b", part(1, PartEnd::Lf, t(1)));
+    assert_eq!(rest, FULL);
+    let next = q.append_part_outcome(StreamKind::Stdout, b"n", part(0, PartEnd::Lf, t(2)));
+    assert_eq!(next, Ok(SinkOutcome::Accepted));
     assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
-    assert_eq!(written(&ev), vec![b"b".to_vec()]);
+    assert_eq!(written(&ev), vec![b"n".to_vec()]);
+}
+
+/// CRI-2・SUP-7・REPAIR-5: 書き込みが途切れなくても、開き直しは今の呼び出しの後に割り込み、次の断片より先に記録先を開き直す。
+#[test]
+fn cri2_sup7_4946_reopen_is_not_starved_by_continuous_writes() {
+    let (inner, ev, release) = Gated::new(None, None);
+    let q = Arc::new(QueuedLogSink::new(inner, "test"));
+    for (b, n) in [(b"a", 1), (b"b", 2)] {
+        let r = q.append_part_outcome(StreamKind::Stdout, b, part(0, PartEnd::Lf, t(n)));
+        assert_eq!(r, Ok(SinkOutcome::Accepted));
+    }
+    assert!(matches!(recv(&ev), Ev::Part { ref bytes, .. } if bytes == b"a"));
+    let reopener = {
+        let q = Arc::clone(&q);
+        std::thread::spawn(move || q.reopen(Instant::now() + WAIT, &allow).map(|_| ()))
+    };
+    let deadline = Instant::now() + WAIT;
+    while !q.shared.lock().reopening {
+        assert!(Instant::now() < deadline, "reopen did not claim the writer");
+        std::thread::yield_now();
+    }
+    release.send(()).unwrap();
+    assert_eq!(recv(&ev), Ev::Reopen);
+    assert_eq!(reopener.join().unwrap(), Ok(()));
+    assert!(matches!(recv(&ev), Ev::Part { ref bytes, .. } if bytes == b"b"));
+    drop(release);
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 0, 0, None));
 }
 
 /// CRI-2: 失敗状態を自分で持つかは記録先の値を通す（`TeeLogSink` が副を呼び続けるため）。

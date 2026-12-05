@@ -10,7 +10,8 @@
 //! - [`QueuedLogSink::close`] は受理を締め切り、受理済みの列を期限まで書き切る。[`QueuedLogSink::resume`] で受理を再開する。
 //!   `Drop` は待たずに締め切りだけ求める
 //! - 記録先は書き手から従来版（`append_part`・`flush`）で呼ぶ。受理の結果は列へ積んだ時点で返し済みのため
-//! - `reopen`・`owns_failure_state` は記録先へ通す。`reopen` が成功したら失敗状態を解き、行の途中のストリームは次の行頭まで捨てる
+//! - `reopen`・`owns_failure_state` は記録先へ通す。`reopen` は書き手の記録先の呼び出しと重ねず（期限まで待ち、尽きたら
+//!   `Timeout`）、成功したら失敗状態を解き、行の途中のストリームは次の行頭まで捨てる
 //!
 //! 残る制約（REPAIR-3）: FS の中で止まった書き手は止められない（#4947）。
 
@@ -106,15 +107,17 @@ struct State {
     /// 書き手のスレッドが生きている（作ってから抜ける直前まで）。
     alive: bool,
     handle: Option<JoinHandle<()>>,
-    /// 記録先の `reopen` が成功した回数（開き直す前の呼び出しの失敗で、開き直した後を失敗状態にしないため）。
-    reopened: u64,
+    /// 書き手が記録先を呼んでいる（結果を状態へ反映し終えるまで）。`reopen` はこれが偽になるまで待つ。
+    calling: bool,
+    /// `reopen` が記録先を開き直している。書き手は次の呼び出しを始めない。
+    reopening: bool,
 }
 
 struct Shared {
     state: Mutex<State>,
     /// 列に積んだ・締め切った（書き手を起こす）。
     work: Condvar,
-    /// 書き手が抜けた（`close` の待ちを起こす）。
+    /// 書き手が抜けた・記録先の呼び出しを終えた・開き直しを終えた（`close`・`reopen` の待ちを起こす）。
     progress: Condvar,
     /// 書き手の記録先の呼び出しの成功・失敗とレイテンシ（REPAIR-4）。
     recorder: OpRecorder,
@@ -159,7 +162,8 @@ impl QueuedLogSink {
                     inflight: false,
                     alive: false,
                     handle: None,
-                    reopened: 0,
+                    calling: false,
+                    reopening: false,
                 }),
                 work: Condvar::new(),
                 progress: Condvar::new(),
@@ -184,8 +188,19 @@ impl QueuedLogSink {
     /// - 締め切り後・[`Self::resume`] の前の追記は捨てた行として数え、`Unaccepted(FailedPrecondition)`（従来版は `Ok`）を返す
     /// - 戻り値: 期限で抜けなければ `settled: false`（書き手は残り、後で抜ける）
     pub fn close(&self, deadline: Instant) -> WriterReport {
+        self.begin_close();
+        self.wait_closed(deadline)
+    }
+
+    /// [`Self::close`] の締め切りだけを求めて待たない。複数の出力先を同じ期限で並行に止めるときに使う。
+    pub fn begin_close(&self) {
         let mut st = self.shared.lock();
         self.request_close(&mut st);
+    }
+
+    /// [`Self::begin_close`] の後、書き手が抜けるのを `deadline` まで待つ（戻り値は [`Self::close`] と同じ）。
+    pub fn wait_closed(&self, deadline: Instant) -> WriterReport {
+        let mut st = self.shared.lock();
         while st.alive {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -424,7 +439,10 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
     let ops = Ops::new(&shared.recorder);
     let mut st = shared.lock();
     loop {
-        let epoch = st.reopened;
+        if st.reopening {
+            st = shared.work.wait(st).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
         let entry = if let Some(entry) = st.queue.pop_front() {
             st.queued_bytes = st.queued_bytes.saturating_sub(entry.cost());
             entry
@@ -450,6 +468,7 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
         let mut lost_inflight = item
             .as_ref()
             .is_some_and(|it| !matches!(it.end, PartEnd::Continued | PartEnd::Dropped));
+        st.calling = true;
         drop(st);
         let mut result = match item {
             Some(item) => ops.timed(ops.append.as_ref(), || write_item(inner, &mut lines, item)),
@@ -466,17 +485,13 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             result = ops.timed(ops.flush.as_ref(), || inner.flush());
             st = shared.lock();
         }
-        match result {
-            // 呼び出しの間に開き直した: 失ったのはその行だけで、開き直した記録先を失敗状態にしない。
-            Err(_) if st.reopened != epoch => {
-                st.dropped_lines = st.dropped_lines.saturating_add(u64::from(lost_inflight));
-            }
-            Err(e) => {
-                let open = [lines[0].0 > 0, lines[1].0 > 0];
-                fail(&mut st, e.code(), open, lost_inflight);
-            }
-            Ok(()) => {}
+        // `reopen` と重ならないため、失敗はいつも今の記録先のもの。
+        if let Err(e) = result {
+            let open = [lines[0].0 > 0, lines[1].0 > 0];
+            fail(&mut st, e.code(), open, lost_inflight);
         }
+        st.calling = false;
+        shared.progress.notify_all();
     }
     st.alive = false;
     drop(st);
@@ -619,19 +634,58 @@ impl LogSink for QueuedLogSink {
         }
     }
 
-    /// 記録先を開き直す。成功したら失敗状態を解き、行の途中だったかもしれないストリームは次の行頭まで捨てる
-    /// （失敗の間の断片は追っていないため、続きの断片を新しいファイルの行頭として書かない）。
+    /// 記録先を開き直す。書き手の呼び出しとは重ねない。
+    /// - 待ち: 先に `reopening` を立てて書き手に次の呼び出しを始めさせず（書き込みが続いても割り込める）、
+    ///   今の呼び出し・他の開き直しの終わりを `deadline` まで待つ。尽きたら開き直さず `Timeout`
+    /// - 成功: 失敗状態を解き、行の途中だったかもしれないストリームは次の行頭まで捨てる（失敗の間の断片は追っていないため）
     fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
-        let retired = self.inner.reopen(deadline, gate)?;
         let mut st = self.shared.lock();
-        st.reopened = st.reopened.wrapping_add(1);
-        if st.failed.take().is_some() {
+        let mut claimed = false;
+        loop {
+            if !claimed && !st.reopening {
+                st.reopening = true;
+                claimed = true;
+            }
+            if claimed && !st.calling {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let waited = if claimed {
+                    "log writer"
+                } else {
+                    "another reopen"
+                };
+                st.reopening &= !claimed;
+                drop(st);
+                self.shared.work.notify_all();
+                self.shared.progress.notify_all();
+                return Err(TraitError::new(
+                    ErrorCode::Timeout,
+                    format!("{waited} did not finish before the reopen deadline"),
+                ));
+            }
+            st = self
+                .shared
+                .progress
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(st);
+        let result = self.inner.reopen(deadline, gate);
+        let mut st = self.shared.lock();
+        st.reopening = false;
+        if result.is_ok() && st.failed.take().is_some() {
             st.streams = [StreamState {
                 line_open: false,
                 skipping: true,
             }; 2];
         }
-        Ok(retired)
+        drop(st);
+        self.shared.work.notify_all();
+        self.shared.progress.notify_all();
+        result
     }
 
     fn owns_failure_state(&self) -> bool {

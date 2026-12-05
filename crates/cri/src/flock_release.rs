@@ -7,8 +7,8 @@
 //!
 //! 呼び出し元は `shim_v2::bootstrap` の 3 種のロック（id・`ops.log.lock`・`daemon.log.lock`）と
 //! `runtime_service::record_store::file` の `.lock`。core の `flock_release`・oci の同名モジュールと同じ形を
-//! crate ごとに独立して置いている（複製は残し、本体の一致は共有の試験ケース（`crates/core/tests/support/flock_release_cases.rs`・`flock_release_with_cases.rs`）で照合する。判断は #4532・#4566）。点検表は
-//! `docs/design/flock-release-audit.md`（#4492・#4515・OCI-5・CORE-2・REPAIR-5）。`unsafe` は使わない。
+//! crate ごとに独立して置いている（複製は残し、本体の一致は共有の試験ケース（`crates/core/tests/support/flock_release_cases.rs`・`flock_release_with_cases.rs`）で照合する）。点検表は
+//! `docs/design/flock-release-audit.md`（OCI-5・CORE-2・REPAIR-5）。`unsafe` は使わない。
 //!
 //! 注意: `LOCK_UN` は OFD 単位で効くため、fork した子が [`ExplicitUnlockFile`] の `Drop` を実行すると親のロックまで
 //! 外れる。子の body へ本型の値をムーブしないこと。

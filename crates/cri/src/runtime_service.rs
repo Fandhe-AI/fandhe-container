@@ -1,127 +1,67 @@
-//! `RuntimeService` の CRI 実装（TASK-57.1〜57.3・TASK-58.1・#429・#430・#431・#433・CRI-1・ERR-3）。
+//! `RuntimeService` の CRI 実装（TASK-57.1〜57.3・TASK-58.1・CRI-1・ERR-3）。
 //!
-//! `fandhe-container-plugin-cri`（TASK-108）が gRPC サーバーへ載せる `RuntimeService` 実装の本体。
-//! 本ファイルの時点で実装済みなのは `RunPodSandbox`・`StopPodSandbox`・`RemovePodSandbox`・
-//! `PodSandboxStatus`・`ListPodSandbox` と、`CreateContainer`・`StartContainer`（TASK-58.1）・
-//! `StopContainer`・`RemoveContainer`（TASK-58.2・#434）・`ListContainers`・`ContainerStatus`
-//! （TASK-58.3・#435）と `Status`（#2830。待ちのない準備状態の報告。`docs/design/cri-status-rpc.md`）・`Version`・`UpdateRuntimeConfig`（#2896。同 doc）で、他の RPC は `Unimplemented` を返す。
+//! `fandhe-container-plugin-cri`（TASK-108）が gRPC サーバーへ載せる `RuntimeService` 実装の本体。実装済みなのは `RunPodSandbox`・`StopPodSandbox`・
+//! `RemovePodSandbox`・`PodSandboxStatus`・`ListPodSandbox` と、`CreateContainer`・`StartContainer`（TASK-58.1）・`StopContainer`・`RemoveContainer`（TASK-58.2）・
+//! `ListContainers`・`ContainerStatus`（TASK-58.3）と `Status`（待ちのない準備状態の報告。`docs/design/cri-status-rpc.md`）・`Version`・`UpdateRuntimeConfig`（同 doc）で、
+//! 他の RPC は `Unimplemented` を返す。
 //!
-//! **Create/Start の扱い（CRI-1・ERR-3・TASK-58.1）**: cri-api の `CreateContainerRequest` にクライアント指定の
-//! ID はなく、ID はサービスが採番する。proto は `(metadata.name, metadata.attempt)` を sandbox 内で一意と
-//! 定めるため、同一サンドボックスで同じ組の再作成を `ALREADY_EXISTS`（「同一 ID の再作成」）とする。未知の
-//! サンドボックスは `NOT_FOUND`、停止済み（notready）のサンドボックスへの作成・起動は `FAILED_PRECONDITION`。
-//! `StartContainer` は created から running へ遷移し、二重起動は `FAILED_PRECONDITION`（冪等にしない）。
-//! 実行層は既定では呼ばず、プロセスも起動しない記録上の遷移である。
-//!
-//! **Pod サンドボックスの重複（CRI-1・ERR-3・TASK-57）**: `RunPodSandboxRequest` にクライアント指定の ID は
-//! なく、ID はサービスが採番する。ERR-3 の対応表に従い、metadata の 4 項目（name・namespace・uid・attempt）が
-//! すべて一致する再作成を `ALREADY_EXISTS` とする（`attempt` などが 1 項目でも違えば別の Pod）。
-//! 記録が残る間は予約が保たれ、`StopPodSandbox` では解放されず、`RemovePodSandbox` で解放される。
-//!
-//! **実行層への接続（CRI-2・CRI-7・TASK-59.2・#438）**: [`CriRuntimeService::with_runtime`] で
-//! [`RuntimeAdapter`] と [`BundleProvider`] を注入すると、`CreateContainer` は bundle を用意して
-//! `ContainerRuntime::create`、`StartContainer` は `ContainerRuntime::start` を専用スレッド上で呼ぶ
-//! （tokio の blocking pool を使わず、期限の監視もプールの空きに依存させない。REPAIR-5）。
-//! 呼び出し中はレジストリのロックを持たず、記録の `in_flight` フラグで二重 Start・Remove・親サンドボックスの
-//! 除去を `FAILED_PRECONDITION` にする。実行層が失敗したら記録を巻き戻し（Create）・Created へ戻し（Start）、
-//! 「記録上だけ running」のフォールバックはしない（fail-closed）。注入しない場合は従来のスタブ動作のまま。
-//! 未実装（REPAIR-3）: `RunPodSandbox` は実行層に対応操作が無く記録のみ（共有 namespace は保持役〔H4〜H8〕で ipc・net を共有済み。pid の共有は #2903）。pod の netns は
-//! [`CriRuntimeService::with_pod_network`] で `PodNetworkProvider` を注入したときだけ、`namespace_options.network` が `POD`
-//! の `RunPodSandbox` が作って結線し、`StopPodSandbox`・`RemovePodSandbox` が回収し、`CreateContainer` が bundle へ
-//! netns のパスを渡す（#2675・CRI-2・NET-1）。本番（plugin-cri）は rootless で、`NetsetupPodNetwork` は rootful 前提（保持役のある構成は `UNIMPLEMENTED` で拒否）、
-//! rootless の provider は H10〔#2879〕で未実装のため注入していない（`docs/design/cri-config-acceptance.md` の順 13）。
-//! pod の namespace の保持役は [`CriRuntimeService::with_pod_holder`] で `PodNamespaceHolderProvider` を注入したときだけ、
-//! `RunPodSandbox` が write-ahead の後に起動し（失敗・期限超過で資源が無ければ登録しない）、Stop・Remove が冪等に解放する。
-//! 死んだ保持役の sandbox は Status・List で `SANDBOX_NOTREADY`、`CreateContainer` は `FAILED_PRECONDITION`（#2871・CRI-2・REPAIR-5）。
-//! bundle への配線は済み（H5〔#2876〕。provider を注入したときだけ、ipc が `POD` のコンテナは保持役の user＋ipc へ join する）。本番の provider は plugin-cri の `ProductionPodHolder`（H6〔#2877〕。Linux・非 root の本番構成で注入）。netns のパスも実装済み（H8〔#2878〕。network が `POD` で ipc も join するとき保持役の netns へ join）。未実装は pid の共有（#2903）と pod ネットワークの本番 provider（H10〔#2879〕）（REPAIR-3）。pid はメモリ上のみで記録ファイルへ書かない（R11〔#2940〕）。
-//! bundle の生成（config 変換・bundle ディレクトリの寿命・image 展開の `ImageRootfsSource`）は `crate::bundle`（#2395・#2433）で、
-//! plugin-cri への結線は #2433 で済み、core の本番 launcher との結線は TASK-114、一連の結合試験は TASK-59.4 で扱う。Start 後に中断・確定失敗した場合は、
-//! 実行層が running の可能性があるため記録を unknown にして再 Start を拒否する（fail-closed）。
-//!
-//! **Stop・Remove の接続（CRI-2・TASK-59.3・#439）**: 実行層接続時、実行層の資源を持つコンテナ
-//! （`runtime_owned`）への `StopContainer` は `ContainerRuntime::stop`、`RemoveContainer` は
-//! `delete(force)` と bundle の解放を経て記録を除去する。`StopPodSandbox` は配下の running・unknown を
-//! 猶予 0 で停止し、`RemovePodSandbox` は配下を 1 件ずつ回収してから sandbox を除去する。結果不明
-//! （期限超過・想定外の応答）は unknown で記録を保持し、Stop・Remove の再試行で回復できる。待ちは
-//! すべて期限つき（REPAIR-5）。
-//! コンテナの記録の型と上限は `container` サブモジュール。
-//!
-//! **Status/List の扱い（CRI-1・ERR-3・TASK-57.3）**: `PodSandboxStatus` は未知 ID を `NOT_FOUND`、空 ID を
-//! `INVALID_ARGUMENT` にする。`ListPodSandbox` は未知の ID や一致なしをエラーにせず空の一覧を返し、
-//! 未知の state 値と過大な `label_selector`（件数・文字列長・合計バイト数） だけを `INVALID_ARGUMENT` にする。並びは `(created_at, id)` の昇順。
-//! どちらも読み取り専用で、labels・annotations は保持した値を無改変で返す。`network`・`linux`・`info`・
-//! `containers_statuses` は空のスタブで、Container 連携（TASK-58）・net 連携（TASK-59 以降）で埋める（REPAIR-3）。
-//!
-//! **Stop/Remove の未知 ID の扱い（ERR-3）**: `StopPodSandbox` は存在しない ID を `NOT_FOUND` にする
-//! （受け入れ基準）。cri-api の proto コメントは回収済みならエラーにしない冪等性を求めるため差異があり、
-//! 受け入れ基準を優先している。`RemovePodSandbox` は proto コメントどおり未知 ID を成功（冪等）とする。
-//! どちらも空の `pod_sandbox_id` は `INVALID_ARGUMENT`。既に停止済みの Stop は成功で状態は変わらない。
-//! Stop は枠（件数・保持量）を解放せず、Remove だけが解放する。ready のままの Remove は強制削除で、
-//! 配下のコンテナ記録も連鎖して除去する（プロセスの強制終了は TASK-59 で追加する。REPAIR-3）。
-//! Stop 時は配下の running コンテナを exited へ遷移させる（TASK-58.2・#434。created は変えない）。
-//!
-//! 実行層接続時の `finished_at` は、実行層が報告した core の終了検知時刻（`ExitTime`）を優先し、`started_at`・
-//! `created_at` を下限に丸める。未記録は CRI が停止を確定した時刻を使う（`finished_at_for_exit`。
-//! CRI-1・CRI-2・CRI-5・REPAIR-3・#4056）。スタブ経路は core の値が無いため確定時刻のまま。
-//!
-//! **StopContainer/RemoveContainer の扱い（CRI-1・ERR-3・TASK-58.2・#434）**: `StopContainer` は空 ID と負の
-//! `timeout` を `INVALID_ARGUMENT`、未知 ID を `NOT_FOUND` にし、running を exited へ遷移させて
-//! `finished_at` を記録する。停止済み（exited）は冪等に成功し状態を変えない（proto コメント）。未起動
-//! （created）の Stop も冪等に成功し、状態（created・`finished_at` 0）を変えない。実行層接続時も実行層を
-//! 呼ばない（proto コメントと containerd v2.1.4 の挙動に合わせる。kubelet の `killContainer` は NotFound
-//! 以外のエラーを失敗として扱うため。ERR-3・CRI-1・#2032）。`timeout` は
-//! 猶予秒数で、スタブはプロセスを持たず待たないため検証だけして破棄する。`RemoveContainer` は空 ID を
-//! `INVALID_ARGUMENT`、未知 ID を成功（冪等。proto コメント）とし、どの状態でも記録・重複判定キー・保持量を
-//! 解放する（running の強制削除。プロセスの強制終了と、実待機の上限・REPAIR-5 のタイムアウトは TASK-59 で
-//! 追加する。REPAIR-3）。
-//!
-//! **ListContainers/ContainerStatus の扱い（CRI-1・ERR-3・TASK-58.3・#435）**: `ListContainers` は実行層接続時、
-//! 状態のフィルタが指定なし・Running・Exited のとき、running の候補を `(最後に読んだ時刻・created_at・id)` の
-//! 昇順に最大 `LIST_EXIT_OBSERVE_MAX`（64 件・暫定）まで、全体 `LIST_EXIT_OBSERVE_BUDGET`（1 秒・暫定）の予算で
-//! 1 本の worker が順に読み、停止済みなら exited に取り込んでから絞り込む（#4175・#4173 の E2。kubelet の PLEG が
-//! 一覧の状態の差で終了を検知するため）。読めない候補は記録の値のまま返し、他の候補に影響しない。先行する List の
-//! worker が残っている間は読まない（サービス単位の排他）。切り捨て・予算切れは `RESOURCE_EXHAUSTED` を 1 件だけ
-//! `cri.container_exit_observe` に記録する。記録ファイルへは書かない。`ContainerStatus` は実行層接続時に running の記録について
-//! `RuntimeAdapter::state` を期限つき（`CONTAINER_EXIT_OBSERVE_TIMEOUT` 1 秒・暫定）で 1 回読み、停止済みなら
-//! `StopContainer` と同じ代入（`apply_exit`）で exited・終了コード・finished_at を取り込む（#4174・#4173 の E1。
-//! 失敗・期限切れは記録の値で成功し `cri.container_exit_observe` に 1 件記録。記録ファイルへは書かない）。
-//! `ContainerStatus` は空 ID を `INVALID_ARGUMENT`、未知 ID（Remove 済みを含む）を `NOT_FOUND` にする。
-//! `ListContainers` は一致なし・未知 ID・`CONTAINER_UNKNOWN` を空の一覧とし、未知の state 値と過大な
-//! `label_selector` だけを `INVALID_ARGUMENT` にする。並びは `(created_at, id)` の昇順。labels・annotations は
-//! 無改変で返し、`envs` は返さない。`image_ref`・`image_id` は CreateContainer 時の解決結果（報告の無い経路は空。#2831）を返し、`image` は在庫の `repo_tags[0]`（無ければ `config.image`。#2901）、
-//! `info`・`message` は方針として常に空（内部のパス・構成・実行層の応答文字列を出さない。理由と containerd との差は
-//! `docs/design/cri-config-acceptance.md`。#2901・CRI-2・OCI-1）。
-//! `exit_code` は実行層が報告した値を反映し、`reason` は実行層の報告から導く（OOM の報告があれば `OOMKilled`、
-//! 0 は `Completed`、非 0 は `Error`、不明は空）。
-//!
-//! **スタブの明示（REPAIR-3）**: サンドボックスの状態はプロセス内メモリのレジストリにだけ持つ。
-//! 実行層（core）には未接続で、永続化もしない。TASK-59 で `StateStore` / `ContainerRuntime` へ置き換える
-//! （常駐デーモンを前提にしない CORE-1 とは、置換後の状態管理で整合させる）。
-//! リスナー（UDS・peer credential 検証。PLUG-12）や gRPC のメッセージ長上限の設定は TASK-108 の責務で、
-//! ここでは作らない。`config` のパス類は保持するだけで検証していない（実際にファイルへ触れる TASK-58 / TASK-59 で検証する）。
-//! 例外として `log_directory` と `log_path` は実行層接続時の CreateContainer で結合・検証して保持し、
-//! StartContainer が `StartRequest` で supervisor へ渡す（`resolve_log_path`。CRI-2・SUP-4・#2671）。
-//! `ReopenContainerLog` は `UNIMPLEMENTED` のまま（kubelet のログ回転は後続 issue）。
-//!
-//! **保持量の上限**: レジストリは件数（[`MAX_SANDBOXES`]）と、保持する `config` の量
-//! （1 件の符号化長 [`MAX_CONFIG_ENCODED_BYTES`]・可変長要素の件数と長さ・合計の見積もり
-//! [`MAX_RETAINED_CONFIG_BYTES`]）の両方で有限に保つ。gRPC の受信上限に頼らないのは、本トレイトを
-//! 直接呼ぶ経路にも効かせるためと、受信上限では累積を縛れないため。検証の詳細は `config_limits`
-//! サブモジュール。
-//!
-//! **記録ストア（CRI-1・OCI-7。#2932）**: sandbox・コンテナの記録 1 件分のバイト列（`record` サブモジュール）を
-//! `<状態ルート>/.cri/records/` に 1 件 1 ファイルで置く層が `record_store` サブモジュール
-//! （トレイト [`RecordStore`] とファイル実装 `FileRecordStore`〔unix のみ〕）。
-//! sandbox 記録の書く・消す時点は [`CriRuntimeService::with_record_store`] で注入すると有効になる（R4 #2933）。
-//! 起動時の sandbox の再採用は [`CriRuntimeService::readopt_sandboxes`]（R6 #2935。実装済み）。
-//! コンテナ記録の書く・消す時点は、実行層接続時（`with_runtime` も注入）の経路に限って有効になる（R5 #2934）。
-//! 起動時のコンテナの再採用と core の状態との照合は [`CriRuntimeService::readopt_containers`]（R7 #2936。実装済み）。
-//! 本番の配線（R9 #2938）は plugin-cri の `serve` で実装済み。
-//!
-//! **可観測性（REPAIR-4）**: `RunPodSandbox`・`StopPodSandbox`・`RemovePodSandbox`・`PodSandboxStatus`・`ListPodSandbox`・`CreateContainer`・`StartContainer`・`StopContainer`・`RemoveContainer`・`ListContainers`・`ContainerStatus` は全終了経路（成功・入力不正・上限超過・内部エラー）で、
-//! 結果のステータスコードと所要時間を [`CriOpRecorder`] へ 1 件渡す。記録先は
-//! [`CriRuntimeService::with_recorder`] で注入する（既定は記録しない）。`config`・labels・annotations・
-//! エラー文言は記録先へ渡さない。
+//! - **Create/Start（CRI-1・ERR-3・TASK-58.1）**: ID はサービスが採番する（cri-api にクライアント指定の ID はない）。`(metadata.name, metadata.attempt)` を
+//!   sandbox 内で一意とし、同一サンドボックスで同じ組の再作成は `ALREADY_EXISTS`。未知のサンドボックスは `NOT_FOUND`、停止済み（notready）のサンドボックスへの作成・起動は
+//!   `FAILED_PRECONDITION`。`StartContainer` は created から running へ遷移し、二重起動は `FAILED_PRECONDITION`（冪等にしない）。実行層は既定では呼ばず、プロセスも起動しない記録上の遷移である。
+//! - **Pod サンドボックスの重複（CRI-1・ERR-3・TASK-57）**: ID はサービスが採番する。metadata の 4 項目（name・namespace・uid・attempt）がすべて一致する再作成は `ALREADY_EXISTS`
+//!   （1 項目でも違えば別の Pod）。記録が残る間は予約が保たれ、`StopPodSandbox` では解放されず、`RemovePodSandbox` で解放される。
+//! - **実行層への接続（CRI-2・CRI-7・TASK-59.2）**: [`CriRuntimeService::with_runtime`] で [`RuntimeAdapter`] と [`BundleProvider`] を注入すると、`CreateContainer` は bundle を用意して
+//!   `ContainerRuntime::create`、`StartContainer` は `ContainerRuntime::start` を専用スレッド上で呼ぶ（blocking pool を使わず、期限の監視もプールの空きに依存させない。REPAIR-5）。
+//!   呼び出し中はレジストリのロックを持たず、記録の `in_flight` フラグで二重 Start・Remove・親サンドボックスの除去を `FAILED_PRECONDITION` にする。実行層が失敗したら
+//!   記録を巻き戻し（Create）・Created へ戻し（Start）、「記録上だけ running」のフォールバックはしない（fail-closed）。Start 後に中断・確定失敗した場合は、実行層が running の可能性があるため
+//!   記録を unknown にして再 Start を拒否する（fail-closed）。注入しない場合はスタブ動作のまま。bundle の生成は `crate::bundle`、core の本番 launcher との結線は TASK-114、結合試験は TASK-59.4。
+//! - **pod の結線の未実装（REPAIR-3）**: `RunPodSandbox` は実行層に対応操作が無く記録のみ。pid の共有は未実装（#2903）。pod の netns は [`CriRuntimeService::with_pod_network`] で
+//!   `PodNetworkProvider` を注入したときだけ、`namespace_options.network` が `POD` の `RunPodSandbox` が作って結線し、`StopPodSandbox`・`RemovePodSandbox` が回収し、
+//!   `CreateContainer` が bundle へ netns のパスを渡す（CRI-2・NET-1）。本番（plugin-cri）は rootless で、`NetsetupPodNetwork` は rootful 前提（保持役のある構成は `UNIMPLEMENTED` で拒否）、
+//!   rootless の provider は未実装（#2879）のため注入していない（`docs/design/cri-config-acceptance.md` の順 13）。
+//! - **pod namespace の保持役（CRI-2・REPAIR-5）**: [`CriRuntimeService::with_pod_holder`] で `PodNamespaceHolderProvider` を注入したときだけ、`RunPodSandbox` が write-ahead の後に起動し
+//!   （失敗・期限超過で資源が無ければ登録しない）、Stop・Remove が冪等に解放する。死んだ保持役の sandbox は Status・List で `SANDBOX_NOTREADY`、`CreateContainer` は `FAILED_PRECONDITION`。
+//!   provider を注入したときだけ、ipc が `POD` のコンテナは保持役の user＋ipc へ join し、network が `POD` で ipc も join するときは保持役の netns へ join する。
+//!   本番の provider は plugin-cri の `ProductionPodHolder`（Linux・非 root の本番構成で注入）。pid はメモリ上のみで記録ファイルへ書かない。
+//! - **Stop・Remove の接続（CRI-2・TASK-59.3）**: 実行層接続時、実行層の資源を持つコンテナ（`runtime_owned`）への `StopContainer` は `ContainerRuntime::stop`、`RemoveContainer` は
+//!   `delete(force)` と bundle の解放を経て記録を除去する。`StopPodSandbox` は配下の running・unknown を猶予 0 で停止し、`RemovePodSandbox` は配下を 1 件ずつ回収してから sandbox を除去する。
+//!   結果不明（期限超過・想定外の応答）は unknown で記録を保持し、Stop・Remove の再試行で回復できる。待ちはすべて期限つき（REPAIR-5）。コンテナの記録の型と上限は `container` サブモジュール。
+//! - **Status/List（CRI-1・ERR-3・TASK-57.3）**: `PodSandboxStatus` は未知 ID を `NOT_FOUND`、空 ID を `INVALID_ARGUMENT`。`ListPodSandbox` は未知の ID や一致なしをエラーにせず空の一覧を返し、
+//!   未知の state 値と過大な `label_selector`（件数・文字列長・合計バイト数）だけを `INVALID_ARGUMENT` にする。並びは `(created_at, id)` の昇順。どちらも読み取り専用で、
+//!   labels・annotations は保持した値を無改変で返す。`network`・`linux`・`info`・`containers_statuses` は空のスタブで、Container 連携（TASK-58）・net 連携（TASK-59 以降）で埋める（REPAIR-3）。
+//! - **Stop/Remove の未知 ID（ERR-3）**: `StopPodSandbox` は存在しない ID を `NOT_FOUND`（受け入れ基準。cri-api の proto コメントは回収済みならエラーにしない冪等性を求めるが、受け入れ基準を優先）。
+//!   `RemovePodSandbox` は proto コメントどおり未知 ID を成功（冪等）。どちらも空の `pod_sandbox_id` は `INVALID_ARGUMENT`。既に停止済みの Stop は成功で状態は変わらない。
+//!   Stop は枠（件数・保持量）を解放せず、Remove だけが解放する。ready のままの Remove は強制削除で、配下のコンテナ記録も連鎖して除去する（プロセスの強制終了は TASK-59 で追加する。REPAIR-3）。
+//!   Stop 時は配下の running コンテナを exited へ遷移させる（TASK-58.2。created は変えない）。実行層接続時の `finished_at` は、実行層が報告した core の終了検知時刻（`ExitTime`）を優先し、
+//!   `started_at`・`created_at` を下限に丸める。未記録は CRI が停止を確定した時刻を使う（`finished_at_for_exit`。CRI-1・CRI-2・CRI-5・REPAIR-3）。スタブ経路は確定時刻のまま。
+//! - **StopContainer/RemoveContainer（CRI-1・ERR-3・TASK-58.2）**: `StopContainer` は空 ID と負の `timeout` を `INVALID_ARGUMENT`、未知 ID を `NOT_FOUND` にし、running を exited へ遷移させて
+//!   `finished_at` を記録する。停止済み（exited）・未起動（created）は冪等に成功し状態を変えない（created は `finished_at` 0 のまま。実行層接続時も実行層を呼ばない。
+//!   proto コメントと containerd v2.1.4 の挙動に合わせる。kubelet の `killContainer` は NotFound 以外のエラーを失敗として扱うため。ERR-3・CRI-1）。`timeout` は猶予秒数で、スタブはプロセスを持たず待たないため検証だけして破棄する。
+//!   `RemoveContainer` は空 ID を `INVALID_ARGUMENT`、未知 ID を成功（冪等。proto コメント）とし、どの状態でも記録・重複判定キー・保持量を解放する
+//!   （running の強制削除。プロセスの強制終了と、実待機の上限・REPAIR-5 のタイムアウトは TASK-59 で追加する。REPAIR-3）。
+//! - **ListContainers/ContainerStatus（CRI-1・ERR-3・TASK-58.3）**: `ListContainers` は実行層接続時、状態のフィルタが指定なし・Running・Exited のとき、running の候補を
+//!   `(最後に読んだ時刻・created_at・id)` の昇順に最大 `LIST_EXIT_OBSERVE_MAX`（64 件・暫定）まで、全体 `LIST_EXIT_OBSERVE_BUDGET`（1 秒・暫定）の予算で 1 本の worker が順に読み、
+//!   停止済みなら exited に取り込んでから絞り込む（kubelet の PLEG が一覧の状態の差で終了を検知するため）。読めない候補は記録の値のまま返し、他の候補に影響しない。
+//!   先行する List の worker が残っている間は読まない（サービス単位の排他）。切り捨て・予算切れは `RESOURCE_EXHAUSTED` を 1 件だけ `cri.container_exit_observe` に記録する。記録ファイルへは書かない。
+//!   `ContainerStatus` は実行層接続時に running の記録について `RuntimeAdapter::state` を期限つき（`CONTAINER_EXIT_OBSERVE_TIMEOUT` 1 秒・暫定）で 1 回読み、停止済みなら
+//!   `StopContainer` と同じ代入（`apply_exit`）で exited・終了コード・finished_at を取り込む（失敗・期限切れは記録の値で成功し `cri.container_exit_observe` に 1 件記録。記録ファイルへは書かない）。
+//!   `ContainerStatus` は空 ID を `INVALID_ARGUMENT`、未知 ID（Remove 済みを含む）を `NOT_FOUND`。`ListContainers` は一致なし・未知 ID・`CONTAINER_UNKNOWN` を空の一覧とし、
+//!   未知の state 値と過大な `label_selector` だけを `INVALID_ARGUMENT` にする。並びは `(created_at, id)` の昇順。labels・annotations は無改変で返し、`envs` は返さない。
+//!   `image_ref`・`image_id` は CreateContainer 時の解決結果（報告の無い経路は空）、`image` は在庫の `repo_tags[0]`（無ければ `config.image`）。`info`・`message` は方針として常に空
+//!   （内部のパス・構成・実行層の応答文字列を出さない。理由と containerd との差は `docs/design/cri-config-acceptance.md`。CRI-2・OCI-1）。
+//!   `exit_code` は実行層が報告した値、`reason` は実行層の報告から導く（OOM の報告があれば `OOMKilled`、0 は `Completed`、非 0 は `Error`、不明は空）。
+//! - **スタブの明示（REPAIR-3）**: サンドボックスの状態はプロセス内メモリのレジストリにだけ持つ。実行層（core）には未接続で、永続化もしない。TASK-59 で `StateStore` / `ContainerRuntime` へ置き換える
+//!   （常駐デーモンを前提にしない CORE-1 とは、置換後の状態管理で整合させる）。リスナー（UDS・peer credential 検証。PLUG-12）や gRPC のメッセージ長上限の設定は TASK-108 の責務。
+//!   `config` のパス類は保持するだけで検証していない（実際にファイルへ触れる TASK-58 / TASK-59 で検証する）。例外として `log_directory` と `log_path` は実行層接続時の CreateContainer で
+//!   結合・検証して保持し、StartContainer が `StartRequest` で supervisor へ渡す（`resolve_log_path`。CRI-2・SUP-4）。`ReopenContainerLog` は `UNIMPLEMENTED`（kubelet のログ回転は後続 issue）。
+//! - **保持量の上限**: レジストリは件数（[`MAX_SANDBOXES`]）と、保持する `config` の量（1 件の符号化長 [`MAX_CONFIG_ENCODED_BYTES`]・可変長要素の件数と長さ・合計の見積もり
+//!   [`MAX_RETAINED_CONFIG_BYTES`]）の両方で有限に保つ。gRPC の受信上限に頼らないのは、本トレイトを直接呼ぶ経路にも効かせるためと、受信上限では累積を縛れないため。検証の詳細は `config_limits` サブモジュール。
+//! - **記録ストア（CRI-1・OCI-7）**: sandbox・コンテナの記録 1 件分のバイト列（`record` サブモジュール）を `<状態ルート>/.cri/records/` に 1 件 1 ファイルで置く層が `record_store` サブモジュール
+//!   （トレイト [`RecordStore`] とファイル実装 `FileRecordStore`〔unix のみ〕）。sandbox 記録の書く・消す時点は [`CriRuntimeService::with_record_store`] で注入すると有効になる。
+//!   コンテナ記録の書く・消す時点は、実行層接続時（`with_runtime` も注入）の経路に限って有効になる。起動時の再採用は [`CriRuntimeService::readopt_sandboxes`]（sandbox）と
+//!   [`CriRuntimeService::readopt_containers`]（コンテナ。core の状態との照合を含む）。本番の配線は plugin-cri の `serve`。
+//! - **可観測性（REPAIR-4）**: `RunPodSandbox`・`StopPodSandbox`・`RemovePodSandbox`・`PodSandboxStatus`・`ListPodSandbox`・`CreateContainer`・`StartContainer`・`StopContainer`・`RemoveContainer`・`ListContainers`・`ContainerStatus` は
+//!   全終了経路（成功・入力不正・上限超過・内部エラー）で、結果のステータスコードと所要時間を [`CriOpRecorder`] へ 1 件渡す。記録先は [`CriRuntimeService::with_recorder`] で注入する（既定は記録しない）。`config`・labels・annotations・エラー文言は記録先へ渡さない。
 
 mod config_limits;
 mod container;
@@ -267,7 +207,7 @@ impl SandboxLimits {
 
 /// サンドボックスの内部状態（CRI の `PodSandboxState` に対応）。
 ///
-/// `NotReady` への遷移は StopPodSandbox（#430）が行い、Status/List（#431）が応答へ写す。
+/// `NotReady` への遷移は StopPodSandboxが行い、Status/Listが応答へ写す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SandboxState {
     Ready,
@@ -286,9 +226,9 @@ impl SandboxState {
 
 /// レジストリに保持するサンドボックス 1 件分の記録。
 ///
-/// `config` は内容を変えずに保持する（annotations を書き換えない CRI の要件。Status/List〔#431〕と
+/// `config` は内容を変えずに保持する（annotations を書き換えない CRI の要件。Status/Listと
 /// TASK-58 が再利用する）。サイズ・件数の検証を通過したものだけが入る（`config_limits`）。
-/// `retained_bytes` はこの記録がレジストリの保持量へ計上した見積もりで、削除（#430）のときに
+/// `retained_bytes` はこの記録がレジストリの保持量へ計上した見積もりで、削除のときに
 /// `SandboxRegistry::retained_bytes` から同じ値を引く。
 #[derive(Debug, Clone)]
 struct SandboxRecord {
@@ -312,8 +252,8 @@ struct SandboxRecord {
     /// 常に `None`（保持役は再起動をまたがない）。bundle への namespace のパスはこの値からだけ作る。
     pod_holder: Option<PodHolder>,
     /// `Box` で持つのは `SandboxRecord` のスロットを `RETAINED_BYTES_PER_RECORD` の見積もりに収めるため
-    /// （素性が pid ns の分だけ大きくなった。#4816。`task_57_1_record_overhead_covers_registry_slot` が検出する）。
-    /// 記録ファイルに残す保持役の素性（診断用。R11・#2940・CRI-2・SEC-5）。spawn 成功時に `pod_holder` と同じ
+    /// （素性が pid ns の分だけ大きい。`task_57_1_record_overhead_covers_registry_slot` が検出する）。
+    /// 記録ファイルに残す保持役の素性（診断用。R11・CRI-2・SEC-5）。spawn 成功時に `pod_holder` と同じ
     /// ロック区間で設定し、`release` では消さない（最後の保持役の診断として Remove まで残す）。再採用した記録では
     /// 記録ファイルから設定する。**この値から `PodHolder`・namespace のパス・シグナルを作らない**（型が変換口を持たない）。
     recorded_holder: Option<Box<holder_identity::RecordedHolderIdentity>>,
@@ -371,14 +311,14 @@ pub struct CriRuntimeService {
     exit_observe_timeout: Duration,
     /// `ListContainers` の観測の worker が残っている間は真（サービス単位の排他。#4175・REPAIR-5）。
     list_exit_observe_busy: Arc<AtomicBool>,
-    /// pod の netns を作って結線する注入点（#2675・CRI-2・NET-1）。`None` のときは従来どおり何も呼ばない。
+    /// pod の netns を作って結線する注入点（CRI-2・NET-1）。`None` のときは何も呼ばない。
     pod_network: Option<Arc<dyn PodNetworkProvider>>,
-    /// pod の namespace の保持役を起動・解放・死活確認する注入点（#2871・CRI-2・CORE-3）。`None` のときは従来どおり何も呼ばない。
+    /// pod の namespace の保持役を起動・解放・死活確認する注入点（CRI-2・CORE-3）。`None` のときは何も呼ばない。
     pod_holder: Option<Arc<dyn PodNamespaceHolderProvider>>,
     /// `UpdateRuntimeConfig` で最後に受け入れた pod CIDR（#2896）。レジストリとは別のロックで、保持は一瞬。
     /// 読む利用者はまだ無い（REPAIR-3。結線は後続）。
     pod_cidrs: Mutex<Option<PodCidrs>>,
-    /// sandbox 記録の書き込み先（#2933・CRI-1・CRI-2）。`None` のときは何も書かない（従来どおり）。
+    /// sandbox 記録の書き込み先（CRI-1・CRI-2）。`None` のときは何も書かない。
     record_store: Option<Arc<dyn RecordStore>>,
     /// ストリーミング URL の発行口（TASK-63.1・#679・CRI-6）。`None` のとき `Exec`・`Attach`・`PortForward` は `UNIMPLEMENTED`。
     streaming: Option<Arc<StreamingUrlIssuer>>,
@@ -410,7 +350,7 @@ pub fn version_response() -> v1::VersionResponse {
 }
 
 /// pid namespace の TARGET（`namespace_options.pid = TARGET` の `target_id`）を検証し、対象の ID を返す
-/// （TARGET でなければ `None`。CRI-2・CORE-3・SEC-1・SEC-5・#4820）。
+/// （TARGET でなければ `None`。CRI-2・CORE-3・SEC-1・SEC-5）。
 ///
 /// 同じ pod の対象コンテナの記録があり、対象が自身の pid ns（実効の pid が `CONTAINER`）を持ち、pod の user namespace の
 /// 中（実効の ipc が `POD`。core の `PidOwnerMismatch` を Create で前倒しする）にあるときだけ通す。Create と Start の両方で
@@ -474,7 +414,7 @@ struct RuntimeBinding {
 /// AGENTS.md「推奨タイムアウト値」の新規応答待ちの既定（5〜10 秒）に合わせて 10 秒とする。
 const DEFAULT_RUNTIME_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `ContainerStatus` の観測（自然終了の取り込み）で実行層の状態を 1 回読む待ちの上限（暫定値。#4174・#4173 の E1）。
+/// `ContainerStatus` の観測（自然終了の取り込み）で実行層の状態を 1 回読む待ちの上限（暫定値）。
 ///
 /// kubelet の PLEG が頻繁に呼ぶ RPC のため、`StopContainer` の期限や記録の `@lock` 待ち（5 秒）より短くする。
 /// 期限切れでも RPC は記録の値（running）で成功する。根拠と見直しの条件は `docs/design/cri-record-readoption.md`。
@@ -497,7 +437,7 @@ struct ReservedContainer {
     /// 所属サンドボックスの結線済み pod netns のパス（`in_flight` 登録のときだけ。#2675）。
     provider_pod_netns: Option<std::path::PathBuf>,
     /// 所属サンドボックスの記録の保持役の pid から `PodNamespacePaths::for_holder_pid` で作った user＋ipc のパス
-    /// （`in_flight` 登録かつ保持役があるときだけ `Some`）。CRI リクエストの値からは作らない（#2876・#2776・SEC-5）。
+    /// （`in_flight` 登録かつ保持役があるときだけ `Some`）。CRI リクエストの値からは作らない（SEC-5）。
     provider_pod_namespaces: Option<crate::bundle::PodNamespacePaths>,
 }
 
@@ -568,7 +508,7 @@ fn is_definite_failure(code: CriErrorCode) -> bool {
 /// 実行層の呼び出し中に立てた `in_flight` を、確定されないまま破棄されたら巻き戻す番人（TASK-59.2）。
 ///
 /// worker（専用スレッド上のクロージャ）が所有する。RPC の future が中断・タイムアウトしても
-/// worker は走り続け（Create は dispatch 前なら `AbandonOnDrop` で、Remove は `CancelOnDrop` の旗で解放が打ち切られる。#2899・#3142）、その終了時（失敗・panic を含む）に `Drop` で巻き戻すため、実行層が処理中の間に
+/// worker は走り続け（Create は dispatch 前なら `AbandonOnDrop` で、Remove は `CancelOnDrop` の旗で解放が打ち切られる）、その終了時（失敗・panic を含む）に `Drop` で巻き戻すため、実行層が処理中の間に
 /// 記録・件数枠・bundle だけが先に解放されることはない。確定は [`InFlightGuard::commit`]。
 struct InFlightGuard {
     registry: Arc<Mutex<SandboxRegistry>>,
@@ -697,7 +637,7 @@ impl InFlightGuard {
     /// `release`（外部処理）が RPC スレッドで走って期限を無視するのを防ぐ。起動前は `prepare` も未実行で、
     /// 解放すべき bundle が無いためリークにならない（REPAIR-5・CRI-2）。
     ///
-    /// `release_timeout` は巻き戻しの `release` の上限（Drop の開始時刻からの長さ。#3142・REPAIR-5）。
+    /// `release_timeout` は巻き戻しの `release` の上限（Drop の開始時刻からの長さ。REPAIR-5）。
     /// 取り消しの旗は渡さない: 手放した Create の旗で巻き戻しが即座に止まると、bundle が必ず残るため。
     fn arm_bundles(&mut self, bundles: Arc<dyn BundleProvider>, release_timeout: Duration) {
         self.bundles = Some(bundles);
@@ -719,7 +659,7 @@ impl InFlightGuard {
     /// コンテナ記録の確定版は、`in_flight` が立っている間に書いてからメモリを確定する（put→commit）。確定後に
     /// 書くと、`in_flight` が外れた後で並行する Remove がファイルを消し、遅れた put が所有者の無い記録を作り直す。
     /// 書けなかったときはメモリを確定したまま固定文言の `INTERNAL` を返す（実行層に結果があるため巻き戻さない。
-    /// 次回起動時は古い記録と core の状態で照合され安全側に倒れる。R5 #2934）。メモリの確定自体の失敗は
+    /// 次回起動時は古い記録と core の状態で照合され安全側に倒れる。）。メモリの確定自体の失敗は
     /// `committed` が偽のまま返り、`Drop` が巻き戻す。
     fn commit(&mut self) -> Result<(), CriError> {
         let at_nanos = now_nanos()?;
@@ -852,7 +792,7 @@ impl Drop for PendingMarks {
 /// 配下のコンテナの停止・回収、pod network の回収、記録ファイルの削除を逐次に回すとき、各段の待ちの上限を
 /// `min(段の上限, 残り)` にして、合計を `runtime_timeout` 1 回分で頭打ちにする（N 件 × `runtime_timeout` に
 /// ならない。kubelet の `--runtime-request-timeout` の既定 2 分に収める）。残りが 0 なら新しい段を始めない。
-/// 単独の StopPodSandbox・RemoveContainer 等は `None` を渡し、従来どおり段ごとの上限だけを使う。
+/// 単独の StopPodSandbox・RemoveContainer 等は `None` を渡し、段ごとの上限だけを使う。
 struct OpDeadline {
     at: Instant,
 }
@@ -1070,7 +1010,7 @@ impl SetUpSettlement {
 /// 期限切れ（`run_bounded` の `Timeout`）と future の破棄（kubelet の取り消し・grpc-timeout）の両方で、
 /// 実行層への dispatch より前の worker を打ち切る。`Drop` は atomic の store だけで外部処理を持たない
 /// （RPC スレッドで走るため。`spawn_runtime_thread` の注意）。worker が dispatch 済み（先に確定済み）なら
-/// 手放しは負けて何も起きず、worker は従来どおり最後まで走る。結果を受け取れた経路は `disarm` する。
+/// 手放しは負けて何も起きず、worker は最後まで走る。結果を受け取れた経路は `disarm` する。
 struct AbandonOnDrop {
     settlement: Arc<SetUpSettlement>,
     cancel: Arc<AtomicBool>,
@@ -1464,8 +1404,7 @@ impl Drop for ExitObserveMark {
 /// 実行層の呼び出しを専用スレッドで走らせ、結果を `timeout` まで待つ（REPAIR-5）。
 ///
 /// 期限を過ぎたら `DEADLINE_EXCEEDED` を返すが、worker はここからは打ち切れない（`CreateContainer` は
-/// 呼び出し側が `AbandonOnDrop` で dispatch 前の worker を、`RemoveContainer` は `CancelOnDrop` で bundle の解放を打ち切る。
-/// #2899・#3142）。worker は自分の
+/// 呼び出し側が `AbandonOnDrop` で dispatch 前の worker を、`RemoveContainer` は `CancelOnDrop` で bundle の解放を打ち切る）。worker は自分の
 /// [`InFlightGuard`] で記録を最後まで確定・巻き戻すため、呼び出し側は結果不明として扱ってよい。
 /// worker も期限の監視も tokio の blocking pool を使わない。実行層のハングで pool が埋まっても、
 /// 期限の監視は開始され、`timeout` で応答を返す。
@@ -1520,7 +1459,7 @@ fn wants_pod_network(config: Option<&PodSandboxConfig>) -> bool {
 const PORT_FORWARD_NETWORK_MODE_UNSUPPORTED: &str =
     "port-forward for this pod network mode is not implemented";
 
-/// PortForward の転送先のネットワーク種別を sandbox の保存済み設定から決める（CRI-6・SEC-1・REPAIR-3・#3755・#4485）。
+/// PortForward の転送先のネットワーク種別を sandbox の保存済み設定から決める（CRI-6・SEC-1・REPAIR-3）。
 ///
 /// `NODE` は `Node`。未指定（`linux`・`security_context`・`namespace_options` のいずれかが無い。既定 `POD`）と
 /// `POD` だけが `Pod`。`CONTAINER`・`TARGET`・未知の値は `Pod` へ倒さず `UNIMPLEMENTED`（fail-closed。
@@ -1773,9 +1712,9 @@ const APPLIED_USER_RETAINED_BASE_BYTES: usize = 64;
 /// `ResolvedImage` 1 件の保持量の固定分の見積もり（String の管理領域・Digest の管理領域。#2831）。
 const RESOLVED_IMAGE_RETAINED_BASE_BYTES: usize = 64;
 
-/// 識別情報（`applied_user`）とイメージ解決結果（`resolved_image`）の保持量の上乗せ分の見積もり（#2771・#2831）。
+/// 識別情報（`applied_user`）とイメージ解決結果（`resolved_image`）の保持量の上乗せ分の見積もり。
 ///
-/// `attach_prepared`（CreateContainer 時の加算）と、起動時の再採用（`readopt_containers`。R7 #2936）が同じ式で
+/// `attach_prepared`（CreateContainer 時の加算）と、起動時の再採用（`readopt_containers`。）が同じ式で
 /// 保持量を数え直すための共通関数。補助グループは最大 65,536 件、image の文字列は `ResolvedImage` が上限内に保つ。
 fn identity_retained_extra(user: Option<&AppliedUser>, image: Option<&ResolvedImage>) -> usize {
     let user_extra = user.map_or(0, |u| {
@@ -1852,7 +1791,7 @@ fn attach_prepared(
     Ok(())
 }
 
-/// kubelet に伝える実行時の機能フラグ（`StatusResponse.features`。KEP-3619 等。#2771・#2830・CRI-2）。
+/// kubelet に伝える実行時の機能フラグ（`StatusResponse.features`。KEP-3619 等。CRI-2）。
 ///
 /// `supplemental_groups_policy` は、`supplemental_groups` と `supplemental_groups_policy`（Merge / Strict）の受け入れ、
 /// `ContainerStatus.user.linux` の報告、イメージ config の StopSignal の解釈が揃ったため真にする。
@@ -1871,10 +1810,10 @@ const CONDITION_RUNTIME_READY: &str = "RuntimeReady";
 /// `NetworkReady` の condition 種別（kubelet が見る固定の語彙。CRI-1）。
 const CONDITION_NETWORK_READY: &str = "NetworkReady";
 
-/// `Status` が報告する runtime handler の一覧（`SUPPORTED_RUNTIME_HANDLERS` から組み立てる。#2830・CRI-2）。
+/// `Status` が報告する runtime handler の一覧（`SUPPORTED_RUNTIME_HANDLERS` から組み立てる。CRI-2）。
 ///
 /// 既定ハンドラ（名前が空）だけを返す。各フラグは、対応する入力を bundle の変換が拒否している間は偽にする
-/// （`recursive_read_only_mounts` は `mounts.recursive_read_only`、`user_namespaces` は userns 写像〔#2240〕の拒否）。
+/// （`recursive_read_only_mounts` は `mounts.recursive_read_only`、`user_namespaces` は userns 写像の拒否）。
 /// その拒否を外す変更は、ここのフラグも真にすること（REPAIR-3）。
 pub fn runtime_handlers() -> Vec<v1::RuntimeHandler> {
     SUPPORTED_RUNTIME_HANDLERS
@@ -2007,9 +1946,9 @@ impl CriRuntimeService {
     }
 
     /// `RunPodSandbox`（`namespace_options.network` が `POD`）で pod の netns を `NetworkPlugin` 経由で
-    /// 作って結線する注入点を差す（#2675・CRI-2・NET-1・PLUG-1）。
+    /// 作って結線する注入点を差す（CRI-2・NET-1・PLUG-1）。
     ///
-    /// 呼ばなければ従来どおりネットワークに触れない。`StopPodSandbox`・`RemovePodSandbox` が `tear_down` で
+    /// 呼ばなければネットワークに触れない。`StopPodSandbox`・`RemovePodSandbox` が `tear_down` で
     /// 回収し、`CreateContainer` が結線済みの netns のパスを bundle の `linux.namespaces` へ渡す。
     /// **注意（REPAIR-3）**: core の start は network namespace の join を未実装で拒否する
     /// （`docs/design/cri-config-acceptance.md` の順 13）。core の対応まで本番では差さない。
@@ -2018,23 +1957,23 @@ impl CriRuntimeService {
         self
     }
 
-    /// pod の namespace の保持役の注入点を差す（#2871・CRI-2・CORE-3・REPAIR-5。設計は `docs/design/pod-namespace-holder.md`）。
+    /// pod の namespace の保持役の注入点を差す（CRI-2・CORE-3・REPAIR-5。設計は `docs/design/pod-namespace-holder.md`）。
     ///
-    /// 呼ばなければ従来どおり保持役に触れない。差すと、`namespace_options` によらずすべての `RunPodSandbox` が
-    /// 保持役を起動し（ipc は H5〔#2876〕で配線済み、netns は H8〔#2878〕）、Stop・Remove が解放する。
+    /// 呼ばなければ保持役に触れない。差すと、`namespace_options` によらずすべての `RunPodSandbox` が
+    /// 保持役を起動し、Stop・Remove が解放する（bundle へは ipc と netns を配線済み）。
     /// 起動の失敗・期限超過では sandbox を登録しない。保持役が死んだ sandbox は Status・List で `SANDBOX_NOTREADY`、
     /// `CreateContainer` は `FAILED_PRECONDITION` になる。`Status` RPC（Runtime/NetworkReady）には影響させない。
-    /// plugin-cri が Linux・非 root の本番構成で本番の provider を差す（H6・#2877）。bundle への配線は H5〔#2876〕で済み。
+    /// plugin-cri が Linux・非 root の本番構成で本番の provider を差す。
     pub fn with_pod_holder(mut self, provider: Arc<dyn PodNamespaceHolderProvider>) -> Self {
         self.pod_holder = Some(provider);
         self
     }
 
-    /// `Exec`・`Attach`・`PortForward` が返すストリーミング URL の発行口を差す注入点（TASK-63.1・#679・CRI-6）。
+    /// `Exec`・`Attach`・`PortForward` が返すストリーミング URL の発行口を差す注入点（TASK-63.1・CRI-6）。
     ///
-    /// 呼ばなければ従来どおり 3 RPC は `UNIMPLEMENTED`。差すと、issuer が結線済みと答える種別だけ、入力検証と
+    /// 呼ばなければ 3 RPC は `UNIMPLEMENTED`。差すと、issuer が結線済みと答える種別だけ、入力検証と
     /// 存在照合を通った要求ごとに新しい URL を返す。結線していない種別の RPC は URL を返さず `UNIMPLEMENTED`
-    /// になる（入力検証より前。REPAIR-3・#3753）。
+    /// になる（入力検証より前。REPAIR-3）。
     /// URL の先のサーバー（`crate::streaming::StreamingServer`）は呼び出し側が起動して `issuer()` を渡す。
     /// plugin-cri は #3754 で起動・注入する（結線する backend は兄弟 issue）。
     pub fn with_streaming(mut self, issuer: Arc<StreamingUrlIssuer>) -> Self {
@@ -2042,10 +1981,9 @@ impl CriRuntimeService {
         self
     }
 
-    /// sandbox 記録の書き込み先を差す注入点（#2933・CRI-1・CRI-2・REPAIR-3。設計は
-    /// `docs/design/cri-record-readoption.md`）。
+    /// sandbox 記録の書き込み先を差す注入点（CRI-1・CRI-2・REPAIR-3。設計は `docs/design/cri-record-readoption.md`）。
     ///
-    /// 呼ばなければ従来どおり何も書かない。差すと次の時点で記録を書く・消す。
+    /// 呼ばなければ何も書かない。差すと次の時点で記録を書く・消す。
     /// - `RunPodSandbox`: 副作用の前に `pending` つきで書き（write-ahead。pod network ありの経路のみ）、
     ///   成功したら確定版へ置き換える。副作用の前の書き込みが失敗したら副作用を起こさず `INTERNAL` で失敗する
     /// - `StopPodSandbox`: 回収まで済んだら状態を書く。`RemovePodSandbox`: 資源の回収と検査が済んだら記録を消す
@@ -2057,10 +1995,9 @@ impl CriRuntimeService {
     /// 後も worker の完了まで保たれる。予約の巻き戻し用の `put` が期限超過・future の破棄で手放された場合は、
     /// 遅れて書けた worker が自分で記録を消す（別 worker の削除と競合させない）。副作用の前に future が破棄
     /// されたときも、予約（件数・保持量）は put の worker が終わって記録を消すまで保たれる。
+    /// 起動時の sandbox の再採用は [`Self::readopt_sandboxes`]。
     ///
-    /// 起動時の sandbox の再採用は [`Self::readopt_sandboxes`]（R6 #2935。実装済み）。
-    ///
-    /// コンテナ記録（R5 #2934）は、実行層接続時（`with_runtime` も注入）の経路だけが書く。スタブ経路
+    /// コンテナ記録は、実行層接続時（`with_runtime` も注入）の経路だけが書く。スタブ経路
     /// （`with_runtime` 未注入）は core に所有者の無い記録で、起動時の照合の対象にならないため書かない。
     /// - `CreateContainer`: 実行層を呼ぶ前に `in_flight=create` で書き（write-ahead）、成功したら確定版へ置き換える。
     ///   書けなければ副作用を起こさず `INTERNAL`。巻き戻しは「未作成」または「削除完了と bundle の解放を確認できた」
@@ -2069,8 +2006,8 @@ impl CriRuntimeService {
     ///   書けなければメモリを確定したまま `INTERNAL`（次回起動時は core の状態で照合される）
     /// - `RemoveContainer`・`RemovePodSandbox` の配下: `delete` と bundle の解放の成功後に記録を消す
     ///
-    /// 起動時のコンテナ記録の再採用と core の状態との照合は [`Self::readopt_containers`]（R7 #2936。実装済み）。
-    /// 本番の配線は plugin-cri の `serve`（R9 #2938。実装済み）。
+    /// 起動時のコンテナ記録の再採用と core の状態との照合は [`Self::readopt_containers`]。
+    /// 本番の配線は plugin-cri の `serve`。
     pub fn with_record_store(mut self, store: Arc<dyn RecordStore>) -> Self {
         self.record_store = Some(store);
         self
@@ -2078,8 +2015,8 @@ impl CriRuntimeService {
 
     /// `CreateContainer`・`StartContainer` を実行層（`ContainerRuntime`）へ接続する（TASK-59.2・CRI-2）。
     ///
-    /// 呼ばなければ従来のスタブ動作（プロセスを起動しない記録上の遷移）のまま。接続後は両 RPC が
-    /// 実行層の呼び出しは専用スレッドで行い、完了待ちは呼び出し元の future が担う。
+    /// 呼ばなければスタブ動作（プロセスを起動しない記録上の遷移）のまま。接続後は両 RPC の
+    /// 実行層の呼び出しを専用スレッドで行い、完了待ちは呼び出し元の future が担う。
     pub fn with_runtime(
         mut self,
         adapter: RuntimeAdapter,
@@ -2089,11 +2026,11 @@ impl CriRuntimeService {
         self
     }
 
-    /// `Status` の応答を組み立てる（CRI-1・CRI-2・REPAIR-3・REPAIR-5・#2830）。
+    /// `Status` の応答を組み立てる（CRI-1・CRI-2・REPAIR-3・REPAIR-5）。
     ///
     /// kubelet が約 5 秒ごとに呼ぶため待ちを持たない: I/O・スレッド生成・実行層の呼び出し・レジストリのロック取得を
     /// 一切せず、持っている構成だけで判定する（REPAIR-5 の期限は構造上いらない）。
-    /// 死活確認は足さない（#2897。判断と再評価条件は `docs/design/cri-status-rpc.md`）。
+    /// 死活確認は足さない（判断と再評価条件は `docs/design/cri-status-rpc.md`）。
     ///
     /// - `RuntimeReady`: 実行層を注入済み（`with_runtime`）かつレジストリが poisoned でないとき真。未接続は
     ///   `RuntimeNotConnected`、poisoned は `RuntimeStateUnavailable` で偽（記録だけの構成を ready と装わない）。
@@ -2146,8 +2083,8 @@ impl CriRuntimeService {
         self
     }
 
-    /// `ContainerStatus` の観測の待ちの上限を指定する（既定 1 秒より長くはできない。試験で短縮する用。#4174・REPAIR-5）。
-    /// `ListContainers` の観測全体の予算も `min(LIST_EXIT_OBSERVE_BUDGET, この値)` になる（#4175）。
+    /// `ContainerStatus` の観測の待ちの上限を指定する（既定 1 秒より長くはできない。試験で短縮する用。REPAIR-5）。
+    /// `ListContainers` の観測全体の予算も `min(LIST_EXIT_OBSERVE_BUDGET, この値)` になる。
     pub fn with_exit_observe_timeout(mut self, timeout: Duration) -> Self {
         self.exit_observe_timeout = timeout.min(CONTAINER_EXIT_OBSERVE_TIMEOUT);
         self
@@ -2284,7 +2221,7 @@ impl CriRuntimeService {
         Ok((v1::RunPodSandboxResponse { pod_sandbox_id }, publishes))
     }
 
-    /// pod の netns を作って結線する `RunPodSandbox`（#2675・CRI-2・NET-1・PLUG-1）。
+    /// pod の netns を作って結線する `RunPodSandbox`（CRI-2・NET-1・PLUG-1）。
     ///
     /// 予約（重複・上限の確定。`network_pending` つき）→ ロックを外して worker スレッドで `set_up`
     /// （期限つき。REPAIR-5）→ 成功なら記録へ netns を入れて確定、の順。失敗した場合は `tear_down` で回収を試み、
@@ -2779,13 +2716,13 @@ impl CriRuntimeService {
         Ok(())
     }
 
-    /// sandbox の現在の記録をスナップショットして記録ストアへ書く（#2933・CRI-1・CRI-2）。
+    /// sandbox の現在の記録をスナップショットして記録ストアへ書く（CRI-1・CRI-2）。
     ///
     /// ストア未注入なら何もしない。スナップショットはロック下で取り、符号化はロックを外して行い、`put`
     /// （fsync）は専用 worker で期限つきに走らせる（[`Self::store_io_bounded`]。REPAIR-5）。失敗・期限超過は
     /// 種別によらず固定文言の `INTERNAL`。呼び出し側は `record_write` の guard を `guard` に渡すこと。
     ///
-    /// put の上限 `timeout` は呼び出し側が決める（RemovePodSandbox 経由の Stop は共有期限の残りで頭打ちにする。#3142）。
+    /// put の上限 `timeout` は呼び出し側が決める（RemovePodSandbox 経由の Stop は共有期限の残りで頭打ちにする）。
     async fn persist_sandbox_timed(
         &self,
         id: &str,
@@ -2977,7 +2914,7 @@ impl CriRuntimeService {
                     // 手放した（期限超過・future の破棄）場合と、put 自体が失敗した場合（書きかけが残りうる）は、
                     // 完了の直後にここで消す（別 worker の削除と競合させず、await の途中で中断されても
                     // 予約の解放・回復可能化が漏れない）。予約は削除に成功したときだけ戻す（失敗時は Stop・Remove で
-                    // 回収できる notready の記録として残す。#2933・CRI-2・REPAIR-3・REPAIR-5）。
+                    // 回収できる notready の記録として残す。CRI-2・REPAIR-3・REPAIR-5）。
                     // 確定版の put が失敗したら notready にする（削除はしない。資源は既にある）。
                     if let Some(rb) = rollback {
                         let failed = result.is_err();
@@ -3034,7 +2971,7 @@ impl CriRuntimeService {
     /// 無制限に積めてしまうため）。メモリの記録を notready・`network_pending=false` にしてから、ファイルを消せた
     /// worker が件数・保持量ごと除去する。削除が失敗・期限超過したときは notready の記録が残り、worker の完了まで
     /// `record_write` が重複 Run・Stop・Remove を拒否する。ストア未注入ならその場でメモリから除去する
-    /// （#2933・CRI-2・REPAIR-3・REPAIR-5）。
+    /// （CRI-2・REPAIR-3・REPAIR-5）。
     async fn release_unwritten_sandbox(
         &self,
         id: &str,
@@ -3165,7 +3102,7 @@ impl CriRuntimeService {
     /// `INTERNAL` で失敗する。ready のままでも強制削除する（コンテナの強制終了は TASK-58）。
     ///
     /// 記録ストアを注入しているときは「検査と `record_write` の設定（ロック下）→ 記録ファイルの削除
-    /// （ロック外）→ メモリの除去（ロック下）」の順で行う（#2933・CRI-1・CRI-2）。この時点で実行層・
+    /// （ロック外）→ メモリの除去（ロック下）」の順で行う（CRI-1・CRI-2）。この時点で実行層・
     /// ネットワークの資源は回収済みで、所有の証明（ファイル）を先に消しても回収不能な資源は残らない。
     /// 削除に失敗したらメモリの記録を残して `INTERNAL`（再試行でファイルを消し直せる）。
     async fn remove_sandbox(
@@ -3209,7 +3146,7 @@ impl CriRuntimeService {
         };
         // ファイルの削除とメモリの除去（再検査つき）は同じ worker が続けて行う。期限超過で先に返っても、
         // 遅れて完了した削除が「ファイルは無いのにメモリは Ready」を残さず、その間は `record_write` が
-        // CreateContainer・Stop・Remove を拒否する（#2933・CRI-2）。再検査の失敗時は worker がファイルを
+        // CreateContainer・Stop・Remove を拒否する（CRI-2）。再検査の失敗時は worker がファイルを
         // 書き直す（best effort）。
         self.unpersist_sandbox(id, &mut write_guard, true, unpersist_timeout)
             .await?;
@@ -3333,14 +3270,14 @@ impl CriRuntimeService {
             match (&sandbox.pod_holder, self.pod_holder.is_some()) {
                 (Some(h), _) => {
                     let paths = crate::bundle::PodNamespacePaths::for_holder_pid(h.pid())?;
-                    // 素性に pod の pid ns がある（provider が照合した。#4816）ときだけ pid の path を足す（#4817）。
+                    // 素性に pod の pid ns がある（provider が照合した）ときだけ pid の path を足す。
                     // 素性の無い保持役（検証が無効な構成・試験用の偽 provider）は pid を共有しない。
                     let identity = h.identity();
                     let paths = match identity.and_then(crate::adapter::HolderIdentity::pid_ns) {
                         Some(_) => paths.with_pid_namespace()?,
                         None => paths,
                     };
-                    // 素性に pod の uts がある（provider が照合した。#4611）ときだけ uts の path を足す（#4612）。
+                    // 素性に pod の uts がある（provider が照合した）ときだけ uts の path を足す。
                     // hostname が空の sandbox・素性の無い保持役は uts を共有しない。
                     Some(
                         match identity.and_then(crate::adapter::HolderIdentity::uts) {
@@ -3461,7 +3398,7 @@ impl CriRuntimeService {
                     return Err(CriError::timeout(RUNTIME_OPERATION_TIMED_OUT));
                 }
                 // パスは reserve_container がロック下で自 sandbox の記録の保持役の pid から作った値だけを渡す
-                // （リクエストの値からは作らない。#2876・#2776・SEC-5）。pid の再利用の窓は core が start で fd に固定して閉じる。
+                // （リクエストの値からは作らない。SEC-5）。pid の再利用の窓は core が start で fd に固定して閉じる。
                 let mut request = BundleRequest::new(&id, &sandbox_id, &sandbox_config, &config)
                     .with_pod_netns_path(pod_netns.as_deref())
                     .with_cancel(&cancel);
@@ -3594,12 +3531,11 @@ impl CriRuntimeService {
     /// 記録から StartContainer の入力（CRI ログの書き先・stdin の扱い・pod の `/dev/shm`）を 1 回のロックで取り出す。
     ///
     /// 書き先は保持時に検証済み（無ければ `None`）。stdin の扱いは config の `tty`・`stdin`・`stdin_once` から導く
-    /// （tty なら `Closed`。CRI-6・#4076）。記録が無い場合は `(None, Closed, None)`。
+    /// （tty なら `Closed`。CRI-6）。記録が無い場合は `(None, Closed, None)`。
     ///
     /// pod shm は、実効の ipc が `POD` で CRI mounts に `/dev/shm` が無いとき（`shares_pod_shm`）だけ、自 sandbox の
-    /// 保持役の pid と素性（READY の shm）を同じ `PodHolder` から 1 式で取って作る（別 sandbox の取り違えを作らない。
-    /// #2776）。provider を注入済みで保持役が無ければ `FAILED_PRECONDITION`（Create と同じ規則。Start と Stop の競合で
-    /// 共有なしへ縮退させない）。素性なしの保持役・provider なしの構成は共有しない（`None`）。CRI-2・CORE-3・SEC-1・#4823。
+    /// 保持役の pid と素性（READY の shm）を同じ `PodHolder` から 1 式で取って作る（別 sandbox の取り違えを作らない）。provider を注入済みで保持役が無ければ `FAILED_PRECONDITION`（Create と同じ規則。Start と Stop の競合で
+    /// 共有なしへ縮退させない）。素性なしの保持役・provider なしの構成は共有しない（`None`）。CRI-2・CORE-3・SEC-1。
     fn start_inputs(&self, id: &str) -> Result<StartInputs, CriError> {
         let registry = self
             .registry
@@ -3726,7 +3662,7 @@ impl CriRuntimeService {
     /// 実行層接続時の `StopContainer`（TASK-59.3・CRI-2）。
     ///
     /// 実行層の資源を持つ記録（`runtime_owned`）だけを `ContainerRuntime::stop` へ渡す。それ以外
-    /// （スタブ経路の記録）は従来の記録上の遷移。exited・created は冪等に成功し実行層を呼ばない
+    /// （スタブ経路の記録）は記録上の遷移。exited・created は冪等に成功し実行層を呼ばない
     /// （created の init は残り、回収は `RemoveContainer` の `delete(force)` が担う。#2032）。
     /// running と unknown（結果不明の回復）は仮登録して実行層を呼ぶ。
     async fn stop_container_runtime(
@@ -3829,7 +3765,7 @@ impl CriRuntimeService {
     /// 実行層接続時の `RemoveContainer`（TASK-59.3・CRI-2）。
     ///
     /// 実行層の資源を持つ記録は、状態を問わず（running は強制削除）`ContainerRuntime::delete(force)` と
-    /// bundle の解放を終えてから記録を除去する。それ以外は従来の記録上の除去。
+    /// bundle の解放を終えてから記録を除去する。それ以外は記録上の除去。
     async fn remove_container_runtime(
         &self,
         binding: &RuntimeBinding,
@@ -3852,8 +3788,8 @@ impl CriRuntimeService {
                 ));
             }
             // 実行層接続時に `runtime_owned=false` の記録が生じるのは、再採用した「確定 × core に無い」だけ
-            // （R7 #2936。Create の巻き戻しは記録を消すか `runtime_owned=true` にする）。core の資源が無いため
-            // `delete` は呼ばず、bundle の解放と記録ファイルの削除だけを行う（R8 #2937・OCI-7・CRI-1）。
+            // （Create の巻き戻しは記録を消すか `runtime_owned=true` にする）。core の資源が無いため
+            // `delete` は呼ばず、bundle の解放と記録ファイルの削除だけを行う（R8 OCI-7・CRI-1）。
             let call_core = record.runtime_owned;
             record.in_flight = true;
             (
@@ -3877,14 +3813,14 @@ impl CriRuntimeService {
     /// 確定失敗・解放の失敗は記録を保持して再試行できるようにし（再試行では delete が `NOT_FOUND` になる）、
     /// 結果不明は unknown で保持する（REPAIR-5）。
     ///
-    /// 待ちの上限（#3027・#3142・REPAIR-5）: `adapter.remove` の実行層側（plugin-cri は全体の期限 `PLUGIN_FORCE_DELETE_DEADLINE` で
+    /// 待ちの上限（REPAIR-5）: `adapter.remove` の実行層側（plugin-cri は全体の期限 `PLUGIN_FORCE_DELETE_DEADLINE` で
     /// 後始末を頭打ちにする。この区間は打ち切れない）と、`bundles.release_bounded` はどちらも worker 内で動く。
     /// 解放は `step` の期限と取り消しの旗（RPC の期限切れ・future の破棄で立つ）でエントリごとに打ち切り、`Timeout` は
     /// 解放の失敗と同じ分岐（exited・`runtime_owned` で保持）に入る。再試行は delete〔NOT_FOUND〕→ 続きから release へ進む。
     /// `step` は RemoveContainer では `runtime_timeout`、RemovePodSandbox では pod の合計期限の残りで頭打ちにした値。
     /// 設計と kubelet の `--runtime-request-timeout` との関係は `docs/design/container-log-removal-wait.md`。
     ///
-    /// `call_core` が偽（再採用した `runtime_owned=false` の記録。core に資源が無いと照合済み。R8 #2937）のときは
+    /// `call_core` が偽（再採用した `runtime_owned=false` の記録。core に資源が無いと照合済み。）のときは
     /// `delete` を呼ばず `mark_dispatched` もせず、bundle の解放 → 記録ファイルの削除 → 確定だけを行う。
     /// 解放も記録の削除も不在は成功の冪等な操作で、失敗時は exited で保持して再試行できる。
     async fn runtime_remove_one(
@@ -4054,11 +3990,11 @@ impl CriRuntimeService {
     ///
     /// 配下に実行中の操作があれば拒否する。配下のコンテナを 1 件ずつ回収する（実行層の資源を持つものは
     /// `delete(force)` と bundle の解放、再採用した `runtime_owned=false` のものは core を呼ばず bundle の解放と
-    /// 記録ファイルの削除だけ。R8 #2937）。全件が成功したときだけ sandbox と残りの記録を除去する。1 件でも失敗したら
+    /// 記録ファイルの削除だけ。）。全件が成功したときだけ sandbox と残りの記録を除去する。1 件でも失敗したら
     /// sandbox と未回収の記録を保持して最初のエラーを返す（成功した分は個別に解放済み）。
     ///
     /// 全体は `deadline`（RPC の入口で求めた `runtime_timeout` 1 回分）で頭打ちになる。尽きたら新しい配下を始めず
-    /// `Timeout` で戻り、sandbox は notready のまま残る（#3142・CRI-2・REPAIR-5。設計は
+    /// `Timeout` で戻り、sandbox は notready のまま残る（CRI-2・REPAIR-5。設計は
     /// `docs/design/container-log-removal-wait.md`）。
     async fn remove_sandbox_runtime(
         &self,
@@ -4203,7 +4139,7 @@ impl CriRuntimeService {
         drop_container_in(&self.registry, container_id, include_in_flight)
     }
 
-    /// `ContainerStatus` の本体（CRI-1・CRI-2・ERR-3・TASK-58.3・#435・#4174）。
+    /// `ContainerStatus` の本体（CRI-1・CRI-2・ERR-3・TASK-58.3）。
     ///
     /// 実行層接続時に記録が running なら、実行層の状態を期限つきで 1 回読み、停止済みなら exited として取り込んで
     /// から返す（自然終了の取り込み。案 A。`docs/design/cri-record-readoption.md`）。読み取りの失敗・期限切れでは
@@ -4213,7 +4149,7 @@ impl CriRuntimeService {
     /// 存在しない可能性があり、`ListContainers` も同様（仕様。Remove は `FAILED_PRECONDITION`）。
     ///
     /// 空 ID は `INVALID_ARGUMENT`、未知 ID（Remove 済みを含む）は `NOT_FOUND`（文言に入力 ID を含めない）。
-    /// `verbose` でも `info` は方針として空（内部のパス・構成を出さない。#2901・`docs/design/cri-config-acceptance.md`）。
+    /// `verbose` でも `info` は方針として空（内部のパス・構成を出さない。`docs/design/cri-config-acceptance.md`）。
     /// `envs` 等は応答に含めない。
     async fn container_status_impl(
         &self,
@@ -4240,14 +4176,14 @@ impl CriRuntimeService {
         })
     }
 
-    /// running の記録について実行層の状態を期限つきで 1 回読み、停止済みなら記録へ取り込む（#4174・E1）。
+    /// running の記録について実行層の状態を期限つきで 1 回読み、停止済みなら記録へ取り込む（E1）。
     ///
     /// 読む条件は「実行層が注入済み・記録が running・`in_flight` でない・他の観測が走っていない」。`in_flight` は
     /// 立てない（観測中の StopContainer を `FAILED_PRECONDITION` にしない）。registry のロックは実行層を呼ぶ前に外す。
     /// 取り込みは worker が所有する [`ExitObserveMark`] が比較交換で行う。読み取りの失敗・期限切れは
     /// `cri.container_exit_observe` に 1 件記録するだけで `Ok` を返し、記録の値で応答させる。未知 ID は `NOT_FOUND`。
     /// ID・パス・実行層の文言は記録しない（REPAIR-4）。候補の判定は [`exit_observe_candidate`] を `ListContainers`
-    /// （E2・#4175）と共有する。
+    /// （E2）と共有する。
     async fn observe_container_exit(&self, container_id: &str) -> Result<(), CriError> {
         let mark = {
             let mut registry = self
@@ -4336,7 +4272,7 @@ impl CriRuntimeService {
         Ok(v1::ExecResponse { url })
     }
 
-    /// `Attach` の本体（CRI-6・TASK-63.3・CRI-2・#4078 の D7）。running で、要求がコンテナの構成と
+    /// `Attach` の本体（CRI-6・TASK-63.3・CRI-2 の D7）。running で、要求がコンテナの構成と
     /// 整合するときだけ URL を発行する（fail-closed）。
     ///
     /// 照合は URL の発行前に行い、順序は 1. 未知 ID は `NOT_FOUND`、2. running でなければ
@@ -4456,13 +4392,13 @@ impl CriRuntimeService {
             .ok_or_else(|| CriError::not_found("container not found"))
     }
 
-    /// `ListContainers` の本体。フィルタは AND、並びは `(created_at, id)` の昇順（CRI-1・TASK-58.3・#435）。
+    /// `ListContainers` の本体。フィルタは AND、並びは `(created_at, id)` の昇順（CRI-1・TASK-58.3）。
     ///
     /// 一致なし・未知 ID・`CONTAINER_UNKNOWN` は空の一覧。未知の state 値と過大な `label_selector` は
     /// `INVALID_ARGUMENT`。件数はレジストリの上限（[`MAX_CONTAINERS`]）で有界。
     ///
     /// 実行層接続時、状態のフィルタが指定なし・Running・Exited なら、絞り込みの前に running の候補の自然終了を
-    /// 取り込む（#4175・#4173 の E2）。候補は状態以外の条件に合う記録で、最後に読んだ時刻が古い（未観測が先）順に
+    /// 取り込む。候補は状態以外の条件に合う記録で、最後に読んだ時刻が古い（未観測が先）順に
     /// [`LIST_EXIT_OBSERVE_MAX`] 件まで。読み取りは worker 1 本が [`LIST_EXIT_OBSERVE_BUDGET`] の予算で順に行い、
     /// 先行する List の worker が残っている間は読まない（`list_exit_observe_busy`）。読めない・期限切れの候補は
     /// 記録の値のまま返し、RPC は失敗にしない。registry のロックは実行層の呼び出し中は持たず、`in_flight` も立てない
@@ -4693,7 +4629,7 @@ fn pod_network_status(netns: &PodNetns) -> Option<v1::PodSandboxNetworkStatus> {
     })
 }
 
-/// Status の `linux` を記録した config から作る（CRI-2・#4383）。
+/// Status の `linux` を記録した config から作る（CRI-2）。
 ///
 /// containerd（v2.4.2 `toCRISandboxStatus`）と同じく `linux`・`namespaces` はいつも `Some` にし、
 /// `namespace_options` は無改変で返す（未指定は `options: None`。既定値は補わない）。kubelet の
@@ -5071,7 +5007,7 @@ impl RuntimeService for CriRuntimeService {
         Err(CriError::unimplemented("stream_containers").into())
     }
     /// コンテナの状態を返す。実行層接続時は running の記録について実行層の状態を期限つきで 1 回読み、停止済みなら
-    /// exited として取り込む（CRI-1・TASK-58.3・#435・#4174）。
+    /// exited として取り込む（CRI-1・TASK-58.3）。
     async fn container_status(
         &self,
         request: Request<v1::ContainerStatusRequest>,

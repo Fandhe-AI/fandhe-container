@@ -1,4 +1,4 @@
-//! CRI の設定から OCI bundle を作る層（CRI-1・CRI-2・ERR-3・OCI-4・SEC-1・SEC-5・REPAIR-2・REPAIR-3。#2395・TASK-60 追補）。
+//! CRI の設定から OCI bundle を作る層（CRI-1・CRI-2・ERR-3・OCI-4・SEC-1・SEC-5・REPAIR-2・REPAIR-3・TASK-60）。
 //!
 //! - [`spec`]: `PodSandboxConfig` と `ContainerConfig` から `config.json` への純粋な変換と入力検証
 //!   （[`build_runtime_config`]）。ファイルシステムに触れない。
@@ -6,12 +6,12 @@
 //!   （[`crate::adapter::BundleProvider`] の汎用実装）と、`rootfs/` の用意の注入点 [`RootfsSource`]。
 //!
 //! - [`image_rootfs`]: 本番の [`RootfsSource`] [`ImageRootfsSource`]（pull 済みイメージを bundle の `rootfs/` へ再展開し、
-//!   イメージ config の Entrypoint・Cmd・Env・WorkingDir・User を [`ImageDefaults`] で返す。#2433）。
+//!   イメージ config の Entrypoint・Cmd・Env・WorkingDir・User を [`ImageDefaults`] で返す）。
 //! - [`tree_remover`]: 範囲写像で展開した subuid 所有の木を再 exec helper の削除モードで消す注入点
-//!   （`SubordinateTreeRemover`・`needs_userns_removal`。#4800・SEC-5・OCI-7・CORE-6）。
+//!   （`SubordinateTreeRemover`・`needs_userns_removal`。SEC-5・OCI-7・CORE-6）。
 //! - [`layer_extractor`]: 範囲写像の展開（pull の `unpack/` と create の `rootfs/`）を再 exec helper の展開モードで行う注入点
-//!   （`SubordinateLayerExtractor`。#4848・SEC-5・OCI-1・CORE-6）。
-//! - [`resolv_conf`]: `dns_config` の検証と resolv.conf の内容の生成（純粋関数。#2665）。
+//!   （`SubordinateLayerExtractor`。SEC-5・OCI-1・CORE-6）。
+//! - [`resolv_conf`]: `dns_config` の検証と resolv.conf の内容の生成（純粋関数）。
 //!
 //! **未実装・簡易実装（REPAIR-3）**: タグ・digest 参照の解決（plugin-cri は `ImageService` をサーブしていない）、
 //! イメージの User の名前解決、overlay による rootfs の用意は未実装で、詳細は [`image_rootfs`] の doc。

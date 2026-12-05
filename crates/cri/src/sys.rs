@@ -1,5 +1,5 @@
 //! cri crate の唯一の `unsafe` 境界（unix 限定）。shim v2 の UDS の所有者・peer UID の照合に使う
-//! syscall の薄いラッパー（PLUG-12・SEC-1・CRI-5・#872）。
+//! syscall の薄いラッパー（PLUG-12・SEC-1・CRI-5）。
 //!
 //! # 呼び出し文脈
 //! - `shim_v2::bootstrap`: ディレクトリ・socket の所有者を実効 uid と照合する（[`effective_uid`]）
@@ -12,7 +12,7 @@
 //!
 //! # `libc` 照合について
 //! 自前宣言は試験専用モジュール `libc_abi`（`#[cfg(test)]`）で `libc` と `const` 評価により機械照合する
-//! （MVM-4・REPAIR-12。dev-dependency の `libc` は #3290 の 2026-11-13 のオーナー判断で承認済み。方式は
+//! （MVM-4・REPAIR-12。dev-dependency の `libc` はオーナー判断で承認済み。方式は
 //! `docs/design/ffi-libc-check.md`）。対象外（macOS の `acl_*` と `ACL_*` など）は `libc_abi` の doc に列挙する。
 //! `sys` に宣言を足す PR は同じ PR で照合も足す（coding-rust.md）。Linux の `peer_uid` は LP64 の
 //! x86_64 / aarch64 に限り、それ以外は `Err`（fail-closed）にする。
@@ -85,7 +85,7 @@ const ENOENT: i32 = 2;
 const EINVAL: i32 = 22;
 
 /// `open(2)` に渡す `O_NOFOLLOW | O_NONBLOCK`(最終要素が symlink なら `ELOOP`、FIFO への書き込みオープンは読み手が
-/// 無ければ `ENXIO` で待たずに失敗する。`daemon.log` を開くために使う。PLUG-12・SEC-1・REPAIR-5・#3663)。
+/// 無ければ `ENXIO` で待たずに失敗する。`daemon.log` を開くために使う。PLUG-12・SEC-1・REPAIR-5)。
 /// 値は OS・アーキで異なり、`None` の対象は呼び出し側が fail-closed にする。出典は core の `sys.rs`(`O_NOFOLLOW`・`O_NONBLOCK`
 /// の記録)と同じ一次情報:
 /// - Linux x86_64: `include/uapi/asm-generic/fcntl.h` の `O_NOFOLLOW = 0o400000`・`O_NONBLOCK = 0o4000`
@@ -243,7 +243,7 @@ pub(crate) fn has_extended_acl(path: &std::path::Path) -> Result<bool, ()> {
 
 /// 試験専用: `path` へ「everyone に write(= ディレクトリでは add_file)・delete_child を許可」の拡張 ACL を付ける
 /// （macOS 限定。`has_extended_acl` の陽性対照。CRI 層は子プロセスを起動しないため `chmod +a` を使わない。
-/// PLUG-12・SEC-1・#872）。失敗は原因の errno を返す(`acl_from_text` / `acl_set_file` のどちらで失敗したかは区別しない)。
+/// PLUG-12・SEC-1）。失敗は原因の errno を返す(`acl_from_text` / `acl_set_file` のどちらで失敗したかは区別しない)。
 ///
 /// テキスト形式は Apple Libc の `posix1e/acl_translate.c`(`acl_from_text`)の解析に合わせる:
 /// 1 行目 `!#acl 1`、以降 `<user|group>:<uuid>:<name>:<id>:<allow|deny>[,<flags>]:<perms>` を `:` 区切りで読む。
@@ -296,7 +296,7 @@ mod replace_std_tests {
 }
 
 /// 自前の FFI 宣言を `libc` と `const` 評価で機械照合する試験専用モジュール（MVM-4・REPAIR-7・REPAIR-12・
-/// PLUG-12・SEC-1・#3669）。関数は呼ばず、型・値・レイアウトの食い違いはコンパイルエラーにする。
+/// PLUG-12・SEC-1）。関数は呼ばず、型・値・レイアウトの食い違いはコンパイルエラーにする。
 /// 各ブロックの cfg は宣言側と同じにする（`libc` の Linux 専用項目を macOS で解決させない）。
 ///
 /// 対象外（理由）:

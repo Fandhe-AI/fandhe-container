@@ -1,34 +1,24 @@
-//! CRI の統一エラー型と gRPC ステータスコードの対応（ERR-3・TASK-97.1・#449）。
+//! CRI の統一エラー型と gRPC ステータスコードの対応（ERR-3・TASK-97.1）。
 //!
-//! 各 RPC ハンドラが返す失敗を [`CriError`]（区分 [`CriErrorCode`] と英語のメッセージ）に集約し、
-//! `?` で `tonic::Status` へ変換できるようにする。区分から gRPC コードへの写像はここ 1 か所に置く。
-//! ハンドラ（`runtime_service`・`image_service`）は内部を [`CriError`] で組み立て、tonic トレイトの境界で
-//! `Status` へ変換する。`adapter::trait_error_to_status` と `image_pull` の `From<PullError> for Status` も
-//! この型へ委譲する薄いラッパーである（TASK-97.2・#450 で適用済み）。
+//! 各 RPC ハンドラが返す失敗を [`CriError`]（区分 [`CriErrorCode`] と英語のメッセージ）に集約し、`?` で `tonic::Status` へ変換できるようにする。
+//! 区分から gRPC コードへの写像はここ 1 か所に置く。ハンドラ（`runtime_service`・`image_service`）は内部を [`CriError`] で組み立て、
+//! tonic トレイトの境界で `Status` へ変換する。`adapter::trait_error_to_status` と `image_pull` の `From<PullError> for Status` もこの型へ委譲する（TASK-97.2）。
+//! メッセージには要求の中身（config・labels・annotations）や資格情報を含めない。この型は受け取った文字列を素通しするだけで、要求データを自分から付け足さない。
+//! `PermissionDenied`・`ResourceExhausted` は ERR-3 の表に無い拡張で、spec への反映要否は報告事項とする。
 //!
-//! メッセージには要求の中身（config・labels・annotations）や資格情報を含めない。この型は
-//! 受け取った文字列を素通しするだけで、要求データを自分から付け足さない。
+//! ## レジストリの HTTP 状態の運び方（CRI-3・OCI-1・REPAIR-4・ERR-1）
 //!
-//! `PermissionDenied`・`ResourceExhausted` は既存の CRI 実装が返しているが ERR-3 の表に無い拡張で、
-//! spec への反映要否は報告事項とする。
+//! - gRPC コード: oci の分類（`code_for_http_status`）を `From<PullError>` の表で写す。401/403 は `PERMISSION_DENIED`、404 は `NOT_FOUND`、
+//!   408 は `DEADLINE_EXCEEDED`、429 と 5xx は `UNAVAILABLE`、その他の 4xx は `INVALID_ARGUMENT`。
+//! - HTTP 状態は message に入れず、トレーラーのメタデータ [`REGISTRY_HTTP_STATUS_METADATA_KEY`]（10 進。範囲は 100..=599）でだけ運ぶ。範囲外は付けない。
+//! - message は分類ごとの固定の英語文言（URL・応答本文・資格情報を含めない）。429 だけが専用の固定文言 `registry rate limit exceeded` を持つ
+//!   （メタデータを捨てる経路でも見分けるため）。
+//! - 付けるのはレジストリ由来の失敗（`PullError::from_oci`）だけで、ストア・展開・config 由来には付けない。
+//!   plugin 境界の `PluginError` はメタデータを運ばない（対象外）。`ErrorInfo`（details）は新規依存が要るため採らない。
+//! - 読み手は [`registry_http_status_from_metadata`] だけ（書き手 `From<CriError> for Status` と対）。操作記録（`crate::instrument::CriOpTimer`）と
+//!   実機前提試験の失敗表示が使う。区分の語彙は `crate::instrument::RegistryHttpClass`。
 //!
-//! ## レジストリの HTTP 状態の運び方（#2898・CRI-3・OCI-1・REPAIR-4・ERR-1）
-//!
-//! 1. gRPC コードは oci の分類（`code_for_http_status`）を `From<PullError>` の表で写して決まる。
-//!    401/403 は `PERMISSION_DENIED`、404 は `NOT_FOUND`、408 は `DEADLINE_EXCEEDED`、
-//!    429 と 5xx は `UNAVAILABLE`、その他の 4xx は `INVALID_ARGUMENT`。
-//! 2. HTTP 状態は message に入れず、トレーラーのメタデータ [`REGISTRY_HTTP_STATUS_METADATA_KEY`]
-//!    （10 進。範囲は 100..=599）でだけ運ぶ。範囲外は付けない。
-//! 3. message は分類ごとの固定の英語文言（URL・応答本文・資格情報を含めない）。429 だけが専用の固定文言
-//!    `registry rate limit exceeded` を持つ（メタデータを捨てる経路でも見分けるため）。
-//! 4. 付けるのはレジストリ由来の失敗（`PullError::from_oci`）だけで、ストア・展開・config 由来には付けない。
-//! 5. plugin 境界の `PluginError` はメタデータを運ばない（対象外）。`ErrorInfo`（details）は新規依存が要るため採らない。
-//! 6. 読み手は [`registry_http_status_from_metadata`] だけ（書き手 `From<CriError> for Status` と対）。
-//!    操作記録（`crate::instrument::CriOpTimer`。#2966）と実機前提試験の失敗表示が使う。区分の語彙は
-//!    `crate::instrument::RegistryHttpClass`。
-//!
-//! `PullError` の `AlreadyExists` は意図して `INTERNAL` に写す（`ALREADY_EXISTS` にしない。
-//! 理由は `From<PullError> for CriError` の doc。ERR-3・TASK-97・#2321）。
+//! `PullError` の `AlreadyExists` は意図して `INTERNAL` に写す（`ALREADY_EXISTS` にしない。理由は `From<PullError> for CriError` の doc。ERR-3・TASK-97）。
 
 use std::fmt;
 
@@ -298,15 +288,13 @@ impl From<&TraitError> for CriError {
 
 /// image pull の失敗を写す。未知の区分は fail-closed で `Internal`。
 ///
-/// `OciErrorCode::AlreadyExists` は意図して `Internal`（gRPC `INTERNAL`）に写す（ERR-3・CRI-3・TASK-97・#2321）。
-/// ERR-3 の `ALREADY_EXISTS` は Create 系の同一コンテナ・同一 Pod サンドボックス専用で、CRI の
-/// `PullImage` は冪等（取得済みでも成功）なため当たらない。`ALREADY_EXISTS` を返すと
-/// 「既にある＝成功」と取り違えられる余地も生じる。将来の発生源（レイヤー展開の IO-5 名前衝突、
-/// `image_management` のリース・manifest 衝突。TASK-183・OCI-7）はイメージ内容の不整合かランタイム内部の
-/// 整合性の問題で、`INVALID_ARGUMENT` にも `FAILED_PRECONDITION` にも当たらず、ERR-3 の
-/// 「いずれにも分類されない内部エラー」に属する。別の区分が要る発生源は、oci 側か配線する側で
-/// 区分を変換してから渡す（`registry.rs` が io の `AlreadyExists` を `FailedPrecondition` へ
-/// 変換する先例と同様）。
+/// `OciErrorCode::AlreadyExists` は意図して `Internal`（gRPC `INTERNAL`）に写す（ERR-3・CRI-3・TASK-97）。
+/// - ERR-3 の `ALREADY_EXISTS` は Create 系の同一コンテナ・同一 Pod サンドボックス専用で、CRI の `PullImage` は
+///   冪等（取得済みでも成功）なため当たらない。返すと「既にある＝成功」と取り違えられる余地も生じる。
+/// - 発生源（レイヤー展開の IO-5 名前衝突、`image_management` のリース・manifest 衝突。TASK-183・OCI-7）は
+///   イメージ内容の不整合かランタイム内部の整合性の問題で、ERR-3 の「いずれにも分類されない内部エラー」に属する。
+/// - 別の区分が要る発生源は、oci 側か配線する側で区分を変換してから渡す
+///   （`registry.rs` が io の `AlreadyExists` を `FailedPrecondition` へ変換するのと同様）。
 impl From<PullError> for CriError {
     fn from(err: PullError) -> Self {
         let code = match err.code() {

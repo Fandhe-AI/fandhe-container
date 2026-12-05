@@ -1,4 +1,4 @@
-//! CRI `PodSandboxConfig.port_mappings` の検証と、公開指定（[`PodPortPublish`]）への変換（CRI-2・NET-3・NET-4。#2676）。
+//! CRI `PodSandboxConfig.port_mappings` の検証と、公開指定（[`PodPortPublish`]）への変換（CRI-2・NET-3・NET-4）。
 //!
 //! 呼び出し元は 2 か所ある。`RuntimeService::run_pod_sandbox` は資源を作る前にここで検証し、公開する要素を
 //! [`crate::adapter::PodNetworkRequest::port_publishes`] として `PodNetworkProvider` へ渡す。
@@ -100,8 +100,8 @@ fn parse_item(m: &PortMapping) -> Result<Item, CriError> {
     if m.host_ip.is_empty() {
         return Ok(Item::Unsupported);
     }
-    // IPv4 射影形（`::ffff:a.b.c.d`）は中身の IPv4 として判定する（#4290・SEC-1）。互換形
-    // `::a.b.c.d` と他の IPv6 は `to_canonical` が戻さないので従来どおり未対応になる。
+    // IPv4 射影形（`::ffff:a.b.c.d`）は中身の IPv4 として判定する（SEC-1）。互換形
+    // `::a.b.c.d` と他の IPv6 は `to_canonical` が戻さないので未対応のまま。
     let ip: IpAddr = m.host_ip.parse().map_err(|_| invalid())?;
     let ip = ip.to_canonical();
     let IpAddr::V4(host_ip) = ip else {

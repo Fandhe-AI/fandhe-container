@@ -1,140 +1,104 @@
-//! `PullImage` の取り込み手順（TASK-61.3・#446・CRI-4・OCI-1・OCI-3・ERR-3・REPAIR-4・REPAIR-5）。
+//! `PullImage` の取り込み手順（TASK-61.3・CRI-4・OCI-1・OCI-3・ERR-3・REPAIR-4・REPAIR-5）。
 //!
-//! [`crate::image_service::CriImageService`] の `pull_image` ハンドラが、`spawn_blocking` 上で
-//! [`ImagePuller::pull`] を呼ぶ。本モジュールは `fandhe-container-oci` の pull 経路を CRI の語彙へつなぐ層で、
-//! 次の順に進める。
+//! [`crate::image_service::CriImageService`] の `pull_image` ハンドラが、`spawn_blocking` 上で [`ImagePuller::pull`] を呼ぶ。
+//! 本モジュールは `fandhe-container-oci` の pull 経路を CRI の語彙へつなぐ層で、次の順に進める。
 //!
-//! 1. 参照の検証（`ImageReference::parse`）
-//! 2. 認証（`RegistryClient::authenticate`。匿名・Basic・Bearer を oci が自動選択）
-//! 3. manifest 取得と platform 解決（`fetch_manifest`）
-//! 4. 通信前のサイズ検証（descriptor の合計が [`PullConfig::max_image_bytes`] 以下）
-//! 5. oci の `ImageStore::begin_pull_generated` で pull セッションを始める（`<cache_dir>/staging/<id>` と生存確認用の
-//!    `@pull.lock`。`cache_dir` は `ImageStore` の root と同一）
-//! 6. config と各 layer の blob を確保する。既存 blob は先にリースを登録（`lease_existing_blob`）してから、開いた
-//!    ハンドルで所有者・権限・ハードリンク数・digest を確かめて再利用する。それ以外はセッションのステージングへ
-//!    取得し（`open_staged_blob` の writer へ書いて `commit`。#2765）、`verify_staged_blob` で信頼条件と sha256 digest を検証する
-//! 7. config blob を開き（ステージングの blob は `PullSession::open_verified_staged_blob` が pull ディレクトリの
-//!    fd 起点で開いたハンドル。リース済みの既存 blob は `open_leased_blob` が検査済み root の fd 起点で開いたハンドル。#2893・#4179）、同じハンドルで信頼条件と
-//!    digest を確かめ、同じハンドルから上限つきで読んで `rootfs.diff_ids` を解析（`read_verified_config_file`）
-//! 8. 各 layer を `VerifiedLayerBlob`（検証済みハンドル。どちらも fd 起点のハンドルから `from_file`）で開き直し、セッションのステージングの `unpack/` 配下の
-//!    `rootfs/`（`unpack/` 以下はすべて pull ディレクトリの fd 起点で作る。#4180）へ `extract_image_layers_bounded_in` で展開しながら diff_id を突合（期限と取り消しをエントリ単位で確認。#2967・#2323・OCI-1・OCI-2）
-//! 9. 展開に成功したときだけ、組んだエントリ（`rootfs/` と展開設定の記録 `unpack-record`）を 1 回の `rename` で
-//!    `<cache_dir>/rootfs/sha256/<config-hex>/` へ公開する（記録の無い rootfs が残らない）。公開先 `rootfs/sha256` の
-//!    作成・命中判定・記録の読み取り・`renameat` は検査済み root の fd 起点（`PullSession::ensure_published_rootfs_dir`。
-//!    Linux x86_64 / aarch64。それ以外の unix はパス起点で入口の再検査に頼る。Windows ホストは `ImageStore::open` が設計上の恒久拒否のため到達しない〔#2428 の案 C・#4333〕。#4283）で行い、
-//!    公開の直前にパスとの同一性を照合して差し替えを成功に見せない。公開済みで、
-//!    記録（config・展開設定）と layer の表現が今回と一致するときだけ 8 を省く。layer の表現（圧縮 blob の digest・
-//!    mediaType）だけ違うときは今回の descriptor で展開を検証し直す（公開はしない）。件数の照合は命中時も行い、
-//!    設定が違えば FailedPrecondition で拒否する（既存の展開物は消さない）。所有者写像では root の期待所有者を
-//!    写像先で照合する（冪等。[`OciImagePuller::unpacked_rootfs_dir`]）
-//! 10. `PullSession::publish` で、検証済みの blob の `blobs/sha256` への公開・manifest（在庫）とタグの登録・
-//!     リース解放を排他の下で行い、`@image-inventory.json` へ永続化する（#2539・OCI-1・OCI-7）。タグ参照の
-//!     ときだけタグを付け、digest 参照にはタグを付けない。在庫のキーは選択された platform manifest の digest
-//!     （index の digest ではない）。順序は「rootfs の公開（9）→ 在庫への公開（10）」で、10 が失敗して rootfs だけが
-//!     残っても余分に残す側で無害（rootfs は config digest をキーにした冪等なキャッシュ）
+//! 1. 参照の検証（`ImageReference::parse`）→ 認証（`RegistryClient::authenticate`。匿名・Basic・Bearer を oci が自動選択）
+//! 2. manifest 取得と platform 解決（`fetch_manifest`）。通信前のサイズ検証（descriptor の合計が [`PullConfig::max_image_bytes`] 以下）
+//! 3. oci の `ImageStore::begin_pull_generated` で pull セッションを始める（`<cache_dir>/staging/<id>` と生存確認用の `@pull.lock`。
+//!    `cache_dir` は `ImageStore` の root と同一）
+//! 4. config と各 layer の blob を確保する。既存 blob は先にリースを登録（`lease_existing_blob`）してから、開いたハンドルで
+//!    所有者・権限・ハードリンク数・digest を確かめて再利用する。それ以外はステージングへ取得し（`open_staged_blob` の writer へ書いて
+//!    `commit`）、`verify_staged_blob` で信頼条件と sha256 digest を検証する
+//! 5. config blob を fd 起点のハンドル（ステージングは `PullSession::open_verified_staged_blob`、リース済みの既存は `open_leased_blob`）で開き、
+//!    同じハンドルで信頼条件と digest を確かめ、同じハンドルから上限つきで読んで `rootfs.diff_ids` を解析する（`read_verified_config_file`）
+//! 6. 各 layer を `VerifiedLayerBlob`（fd 起点のハンドルから `from_file`）で開き直し、ステージングの `unpack/` 配下の `rootfs/`
+//!    （`unpack/` 以下はすべて pull ディレクトリの fd 起点で作る）へ `extract_image_layers_bounded_in` で展開しながら diff_id を突合する
+//!    （期限と取り消しをエントリ単位で確認。OCI-1・OCI-2）
+//! 7. 展開に成功したときだけ、`rootfs/` と展開設定の記録 `unpack-record` を 1 回の `rename` で `<cache_dir>/rootfs/sha256/<config-hex>/` へ公開する
+//!    （記録の無い rootfs が残らない）。公開先の作成・命中判定・記録の読み取り・`renameat` は検査済み root の fd 起点
+//!    （`PullSession::ensure_published_rootfs_dir`。Linux x86_64 / aarch64。それ以外の unix はパス起点で入口の再検査に頼る。
+//!    Windows ホストは `ImageStore::open` が設計上の恒久拒否のため到達しない）で行い、公開の直前にパスとの同一性を照合して差し替えを成功に見せない。
+//!    公開済みで記録（config・展開設定）と layer の表現が今回と一致するときだけ 6 を省く。layer の表現（圧縮 blob の digest・mediaType）だけ
+//!    違うときは今回の descriptor で展開を検証し直す（公開はしない）。件数の照合は命中時も行い、設定が違えば FailedPrecondition で拒否する
+//!    （既存の展開物は消さない）。所有者写像では root の期待所有者を写像先で照合する（冪等。[`OciImagePuller::unpacked_rootfs_dir`]）
+//! 8. `PullSession::publish` で、検証済みの blob の `blobs/sha256` への公開・manifest（在庫）とタグの登録・リース解放を排他の下で行い、
+//!    `@image-inventory.json` へ永続化する（OCI-1・OCI-7）。タグ参照のときだけタグを付け、在庫のキーは選択された platform manifest の digest
+//!    （index の digest ではない）。順序は「rootfs の公開（7）→ 在庫への公開（8）」で、8 が失敗して rootfs だけが残っても余分に残す側で無害
+//!    （rootfs は config digest をキーにした冪等なキャッシュ）
 //!
-//! 在庫への登録は、本モジュールの [`OciImagePuller::pull`]（CRI の `PullImage` から呼ばれる唯一の pull 実装）が
-//! 担う。CLI に `pull` サブコマンドは無く、同じ root を `--image-root` に渡した CLI の `image ls` / `create --image`
-//! から見える。本番の `PullImage` へは plugin-cri の ImageService（#2592。`CriPluginBackends::image_service` が
-//! 本番の `PullConfig` と本型を組む）から届く。判断の記録は `docs/design/pull-inventory-wiring.md`。
-//!
-//! キャッシュに同じ digest の blob が既にあれば 6 の取得を省くが、再利用するのは「信頼できる」既存 blob だけ
-//! （下記「既存 blob の再利用条件」）。条件を満たさない既存 blob は、ステージングへ取得し直したファイルで置き換える
-//! （公開が既存のエントリを置き換える。symlink の先には書き込まない）。
+//! 在庫への登録は [`OciImagePuller::pull`]（CRI の `PullImage` から呼ばれる唯一の pull 実装）が担う。CLI に `pull` サブコマンドは無く、
+//! 同じ root を `--image-root` に渡した CLI の `image ls` / `create --image` から見える。本番の `PullImage` へは plugin-cri の ImageService
+//! （`CriPluginBackends::image_service` が本番の `PullConfig` と本型を組む）から届く。設計は `docs/design/pull-inventory-wiring.md`。
+//! キャッシュに同じ digest の blob が既にあれば 4 の取得を省くが、再利用するのは下記「既存 blob の再利用条件」を満たす blob だけ。
+//! 満たさない既存 blob は、ステージングへ取得し直したファイルで置き換える（公開が既存のエントリを置き換える。symlink の先には書き込まない）。
 //!
 //! # 契約
 //!
 //! - 検証前のファイルをキャッシュへ公開しない。公開先のパスは検証済み `Digest` の 16 進部のみから組み立て、
 //!   レジストリ・リクエスト由来の文字列をパス要素に使わない（パストラバーサル対策）
-//! - 失敗経路は必ず `PullSession::abort` を通してリースとステージングを片づける。本モジュールは `staging/<id>` を
-//!   自分では消さない（消すのは `abort` / `publish` / 回収 GC だけ。永続化済みのリースだけが残る孤児リースを
-//!   作らないため）。消してよいのは自分の作業領域 `unpack/` だけ（oci の `PullSession::remove_unpack_dir`。pull ディレクトリの fd 起点。#4180）
-//! - 作りかけの rootfs を公開しない。展開はステージングの中だけで行い、diff_id の不一致・上限超過・未対応の
-//!   mediaType などで失敗したらステージングごと消す（先行レイヤーの展開物も残らない）。展開後に中断した root が
-//!   持つ 0555 等のディレクトリは、oci の `remove_unpack_dir` が権限を戻して消す
-//! - 公開済み rootfs は読み取り専用の元として扱い、コンテナの rootfs として直接書き換えない。create 経路
-//!   （`crate::bundle::ImageRootfsSource`。#2433）は、この rootfs に触れず、検証済み blob から bundle の `rootfs/` へ
-//!   再展開する（複製の一形態。overlay の下位層は未実装）。公開先が信頼できない状態（symlink・他人所有など）なら
-//!   消さずに拒否する
+//! - 失敗経路は必ず `PullSession::abort` を通してリースとステージングを片づける。本モジュールは `staging/<id>` を自分では消さない
+//!   （消すのは `abort` / `publish` / 回収 GC だけ。永続化済みのリースだけが残る孤児リースを作らないため）。
+//!   消してよいのは自分の作業領域 `unpack/` だけ（oci の `PullSession::remove_unpack_dir`。pull ディレクトリの fd 起点）
+//! - 作りかけの rootfs を公開しない。展開はステージングの中だけで行い、diff_id の不一致・上限超過・未対応の mediaType などで失敗したら
+//!   ステージングごと消す（先行レイヤーの展開物も残らない）。展開後に中断した root が持つ 0555 等のディレクトリは、oci の `remove_unpack_dir` が権限を戻して消す
+//! - 公開済み rootfs は読み取り専用の元として扱い、コンテナの rootfs として直接書き換えない。create 経路（`crate::bundle::ImageRootfsSource`）は
+//!   この rootfs に触れず、検証済み blob から bundle の `rootfs/` へ再展開する（複製の一形態。overlay の下位層は未実装）。
+//!   公開先が信頼できない状態（symlink・他人所有など）なら消さずに拒否する
 //! - エラー文言は固定の英語で、イメージ名・資格情報・レジストリ応答の文言を含めない（`.claude/rules/security.md`）
 //! - 資格情報は oci の `BasicCredentials` で検証され、`Debug` は伏せられる。zeroize は未対応（oci と同様。依存を足さない）
 //!
 //! # 既存 blob の再利用条件（OCI-1・SEC）
 //!
 //! キャッシュのディレクトリを他ユーザー書き込み不可にしても、その中の既存 inode の書き換えは防げない
-//! （他ユーザー所有・group / other 書き込み可のファイルや、別の場所からハードリンクされたファイルは、
-//! 検証後にも内容を変えられる）。そのため既存 blob は、次をすべて満たすときだけ再取得を省く。
+//! （他ユーザー所有・group / other 書き込み可のファイルや、別の場所からハードリンクされたファイルは検証後にも内容を変えられる）。
+//! そのため既存 blob は、次をすべて満たすときだけ再取得を省く。
 //!
 //! - 検査済み root の fd 起点で開いた（`open_leased_blob`。途中の要素も最終要素も symlink を辿らない）通常ファイルである
-//! - 所有者が呼び出しプロセスと同じ（キャッシュのディレクトリ検証と同じ基準）
-//! - group / other の書き込み権限が無い
+//! - 所有者が呼び出しプロセスと同じ（キャッシュのディレクトリ検証と同じ基準）で、group / other の書き込み権限が無い
 //! - ハードリンク数が 1（キャッシュ外の名前から同じ inode を書き換えられない）
 //! - 内容の digest とサイズが descriptor と一致する
 //!
-//! 検査と利用の間の差し替え（TOCTOU）への対処: メタデータは開いたハンドルの fstat から読み、digest も同じ
-//! ハンドルから計算する（パスを再解決しない）。条件を満たさない・開けない・読めない場合は再利用せず、
-//! ステージングの所有者専用（0700）ディレクトリへ取得して同じ手順で検証したファイルを、oci の公開で置き換える
-//! （置き換えは名前の差し替えだけで、symlink の先・ハードリンクされた元の inode には書き込まない）。
-//! 公開するファイルは 0600 に揃えるため、次回の pull で上記の条件を満たす。
+//! 検査と利用の間の差し替え（TOCTOU）への対処: メタデータは開いたハンドルの fstat から読み、digest も同じハンドルから計算する（パスを再解決しない）。
+//! 条件を満たさない・開けない・読めない場合は再利用せず、ステージングの所有者専用（0700）ディレクトリへ取得して同じ手順で検証したファイルを
+//! oci の公開で置き換える（名前の差し替えだけで、symlink の先・ハードリンクされた元の inode には書き込まない）。公開するファイルは 0600 に揃えるため、次回の pull で上記の条件を満たす。
 //!
 //! 限界:
 //!
-//! - 本モジュールが保証するのは「この pull が確認した時点で、キャッシュのエントリが上記条件を満たす検証済みの
-//!   ファイルである」ことまで。キャッシュの blob を後から読む処理は、パスを信頼せず同じ手順（symlink を辿らずに
-//!   開く → ハンドルで条件を確認 → 同じハンドルから読む）で開き直すこと。tar 展開の実体は
-//!   `fandhe_container_oci::layer::extract` にあり（TASK-52.3・TASK-52.4・TASK-53）、本モジュールは oci の契約を満たす
-//!   入口 `VerifiedLayerBlob`（symlink を辿らずに開き、同じハンドルで信頼条件と digest を確かめた値）と
-//!   `extract_image_layers_bounded_in`（根を fd で受ける版。パス版の `extract_image_layers_bounded` は本番では使わない。
-//!   #4180・#4283）だけを使う（#2309・#2323・#2967）。パスを受け取って開き直す旧入口
-//!   （`extract_layer_blob` / `extract_layer_blobs` 系）は、最終要素の symlink を辿り所有者・権限・ハードリンク数も
-//!   確かめないため #2535 で oci から廃止した
-//! - 各 layer は `ensure_blob`・`VerifiedLayerBlob::from_file`・展開のパス 1 とパス 3 で計 4 回読まれる（oci の契約に従った
-//!   結果で、最適化していない）。開いておく fd の数は layer 数と同じで、oci の `MAX_LAYERS` が上限になる
-//! - 同一 UID の別プロセスと root による書き換えは対象外（キャッシュの所有者自身のため防げない）。所有者または
-//!   root が過去に権限を緩めていた間に他ユーザーが開いた書き込み用の記述子も、現在のメタデータからは検出できない
-//! - 既存のキャッシュディレクトリが他ユーザーから辿れる権限（0755 等）で、OS が他人のファイルへのハードリンク作成を
-//!   禁じていない場合、他ユーザーが blob へリンクを張るとリンク数が 2 になり、次の pull で取得し直しになる
-//!   （内容は書き換えられず完全性は保たれるが、再取得を強制できる。本モジュールが新規に作るディレクトリは 0700）
-//! - 非 Unix では所有者・権限を確認できないため再利用も公開もしない（キャッシュ準備の時点で `Unimplemented` で
-//!   拒否する。fail-closed）
+//! - 保証するのは「この pull が確認した時点で、キャッシュのエントリが上記条件を満たす検証済みのファイルである」ことまで。キャッシュの blob を
+//!   後から読む処理は、パスを信頼せず同じ手順（symlink を辿らずに開く → ハンドルで条件を確認 → 同じハンドルから読む）で開き直すこと。
+//!   tar 展開の実体は `fandhe_container_oci::layer::extract`（TASK-52.3・TASK-52.4・TASK-53）にあり、本モジュールは oci の契約を満たす入口
+//!   `VerifiedLayerBlob` と `extract_image_layers_bounded_in`（根を fd で受ける版。パス版の `extract_image_layers_bounded` は本番では使わない）だけを使う。
+//!   パスを受け取って開き直す入口（`extract_layer_blob` / `extract_layer_blobs` 系）は、最終要素の symlink を辿り所有者・権限・ハードリンク数も確かめないため oci から廃止済み
+//! - 各 layer は `ensure_blob`・`VerifiedLayerBlob::from_file`・展開のパス 1 とパス 3 で計 4 回読まれる（oci の契約に従った結果で、最適化していない）。
+//!   開いておく fd の数は layer 数と同じで、oci の `MAX_LAYERS` が上限になる
+//! - 同一 UID の別プロセスと root による書き換えは対象外（キャッシュの所有者自身のため防げない）。所有者または root が過去に権限を緩めていた間に
+//!   他ユーザーが開いた書き込み用の記述子も、現在のメタデータからは検出できない
+//! - 既存のキャッシュディレクトリが他ユーザーから辿れる権限（0755 等）で、OS が他人のファイルへのハードリンク作成を禁じていない場合、
+//!   他ユーザーが blob へリンクを張るとリンク数が 2 になり、次の pull で取得し直しになる（内容は書き換えられず完全性は保たれるが、再取得を強制できる。本モジュールが新規に作るディレクトリは 0700）
+//! - 非 Unix では所有者・権限を確認できないため再利用も公開もしない（キャッシュ準備の時点で `Unimplemented` で拒否する。fail-closed）
 //!
 //! # 未実装範囲（REPAIR-3）
 //!
-//! - レイヤーの展開と diff_id の突合は配線済み（#2323）。残りは次のとおり。
-//!   - 所有者・特殊ビットの選択肢は [`PullConfig::extract_options`] で受ける。本番の呼び出し元（plugin-cri の
-//!     `CriPluginBackends`。#2592）は、start と同じ権限モデルの解決（supervisor の `resolve_self_launch_privilege`）から
-//!     `extract_identity::extract_options_for` の対応表で値を選び、pull と create の両方へ 1 回の解決結果を渡す（#2792。
-//!     解決の失敗は縮退せず失敗）。対応表の値は、SingleId が `Keep` + `PreserveIfOwnerMapped`（#4805）、他は既定の `Keep` + `Strip`
-//!     （ホスト root は本番の start が無い。#2241 D1:A）。閉じ込めの祖先は、create（bundle）では 0700 の bundle ディレクトリを
-//!     渡す。pull（キャッシュ）は祖先を渡さず、毎回新規に作る 0700 の展開の根（`unpack/entry/rootfs`。公開の `renameat` 後も
-//!     0700 のまま）自身で判定する（`unpack/` を祖先にすると公開後は祖先でなくなり、キャッシュの寿命の間 0700 を保つ契約が
-//!     成り立たない。キャッシュ root・`rootfs/sha256` の権限基準〔#2547〕にも依存しない）。範囲写像（SubordinateIds）の本来の値
-//!     `ChownInUserNamespace` は tokio のマルチスレッドのプロセス内では user namespace に入れない（core の
-//!     `MultiThreaded` 拒否）ため、再 exec helper 経由で展開する（H1〜H3・#4848）。記録の符号化は済み（#4796・H2）で、
-//!     対応表の切り替え（H6・#4801）も済み。pull 時と start 時の subuid の
-//!     ずれの照合は `match_recorded_settings` で実装済み（#4799。`ownership=` 行の完全一致。`Keep` では所有者が
-//!     subuid に依らず検出対象が無い）。本番の値は H6（#4801）で `ChownInUserNamespace` に切り替え済み。
-//!     所有者の写像の変換部品 `image_ownership`（#2389）は cli crate にあり、置き場所の判断は未取得（依存辺が増えない形を採用）。
-//!     pull と create は [`crate::bundle::ImageExtractConfig`] の 1 か所から同じ値を配る（食い違うと記録の照合で
-//!     `FAILED_PRECONDITION` になる）
-//!   - 展開済み rootfs の GC と `image rm` / `image prune` への接続は TASK-183（OCI-7）の担当。それまで削除しても
-//!     `<cache_dir>/rootfs/sha256/<hex>` は残る
-//!   - pull 時と start 時の subuid / subgid のずれは、展開時の所有者写像の記録（`unpack-record`）で検出する方針
-//!     （`docs/design/pull-inventory-wiring.md`）。照合は `match_recorded_settings`（#4799）。
-//!     範囲写像の行は H6（#4801）で `ChownInUserNamespace` になり、写像が記録に入って効く（#2592・#2377・#2241・#482）
-//!   - 異常終了で残ったステージング（展開途中の rootfs を含む）の回収は、blob のステージングと同じく起動時 GC の担当（#2315）
-//!   - 展開は `extract_image_layers_bounded_in` で、期限（[`PullConfig::pull_deadline`] の絶対時刻を pull 全体で共有）と
-//!     取り消しの旗をエントリ単位で確認する。期限超過・取り消しは `Timeout`（gRPC `DEADLINE_EXCEEDED`）で止まり、
-//!     ステージング（展開途中の rootfs を含む）は `abort` が消し、在庫・リースは残らない（#2967・REPAIR-5）。
-//!     分割できない区間（1 エントリの書き込み・blob 1 本の取得と sha256 検証）は打ち切れない。設計と残余は
-//!     `docs/design/container-log-removal-wait.md`
-//! - 永続イメージストアと展開後サイズの算出は TASK-183（OCI-7。展開後サイズは #2222）の担当。本モジュールが返す
-//!   `size` は config と全 layer の**圧縮サイズの合計**で、展開後サイズではない
+//! - 所有者・特殊ビットの選択肢は [`PullConfig::extract_options`] で受ける。本番の呼び出し元（plugin-cri の `CriPluginBackends`）は、start と同じ権限モデルの解決
+//!   （supervisor の `resolve_self_launch_privilege`）から `extract_identity::extract_options_for` の対応表で値を選び、pull と create の両方へ 1 回の解決結果を渡す
+//!   （解決の失敗は縮退せず失敗）。対応表の値は、SingleId が `Keep` + `PreserveIfOwnerMapped`、他は既定の `Keep` + `Strip`（ホスト root は本番の start が無い）。
+//!   範囲写像（SubordinateIds）の値は `ChownInUserNamespace` で、tokio のマルチスレッドのプロセス内では user namespace に入れない（core の `MultiThreaded` 拒否）ため再 exec helper 経由で展開する。
+//!   pull と create は [`crate::bundle::ImageExtractConfig`] の 1 か所から同じ値を配る（食い違うと記録の照合で `FAILED_PRECONDITION` になる）
+//! - 閉じ込めの祖先: create（bundle）では 0700 の bundle ディレクトリを渡す。pull（キャッシュ）は祖先を渡さず、毎回新規に作る 0700 の展開の根
+//!   （`unpack/entry/rootfs`。公開の `renameat` 後も 0700 のまま）自身で判定する（`unpack/` を祖先にすると公開後は祖先でなくなり、キャッシュの寿命の間 0700 を保つ契約が成り立たない。
+//!   キャッシュ root・`rootfs/sha256` の権限基準〔#2547〕にも依存しない）
+//! - pull 時と start 時の subuid / subgid のずれは、展開時の所有者写像の記録（`unpack-record`）の `match_recorded_settings` で検出する（`ownership=` 行の完全一致。
+//!   `Keep` では所有者が subuid に依らず検出対象が無い。`docs/design/pull-inventory-wiring.md`）。所有者の写像の変換部品 `image_ownership` は cli crate にあり、置き場所の判断は未取得（依存辺が増えない形を採用）
+//! - 展開済み rootfs の GC と `image rm` / `image prune` への接続、永続イメージストアと展開後サイズの算出は TASK-183（OCI-7）の担当。それまで削除しても
+//!   `<cache_dir>/rootfs/sha256/<hex>` は残る。本モジュールが返す `size` は config と全 layer の**圧縮サイズの合計**で、展開後サイズではない
+//! - 異常終了で残ったステージング（展開途中の rootfs を含む）の回収は、blob のステージングと同じく起動時 GC の担当
+//! - 期限と取り消し: 展開は `extract_image_layers_bounded_in` で、期限（[`PullConfig::pull_deadline`] の絶対時刻を pull 全体で共有）と取り消しの旗をエントリ単位で確認する。
+//!   期限超過・取り消しは `Timeout`（gRPC `DEADLINE_EXCEEDED`）で止まり、ステージング（展開途中の rootfs を含む）は `abort` が消し、在庫・リースは残らない（REPAIR-5）。
+//!   分割できない区間（1 エントリの書き込み・blob 1 本の取得と sha256 検証）は打ち切れない（設計と残余は `docs/design/container-log-removal-wait.md`）。
+//!   RPC の期限切れ・future の破棄で `CriImageService::pull` の番人が立てる旗（[`ImagePuller::pull_cancellable`]）も、次の確認点（ステップ間・層ごと・展開のエントリごと）で確かめて止まる。
+//!   確認点の間は oci の各リクエスト期限で有界化される。全体 timeout は plugin-cri（TASK-108・TASK-114）の責務
 //! - `AuthConfig.identity_token`（OAuth2）・`registry_token` は未対応で `UNIMPLEMENTED`（oci の OAuth2 POST フロー待ち。OCI-3）
-//! - 実行中の blocking 処理は、RPC の期限切れ・future の破棄で `CriImageService::pull` の番人が立てる旗
-//!   （[`ImagePuller::pull_cancellable`]）と [`PullConfig::pull_deadline`] を、次の確認点（ステップ間・層ごと・
-//!   展開のエントリごと）で確かめて止まる。確認点の間は oci の各リクエスト期限で有界化される。
-//!   全体 timeout は plugin-cri（TASK-108・TASK-114）の責務（#2967）
 //! - UDS の権限・peer credential 検証（PLUG-12）は plugin-cri の責務
 
 use std::collections::BTreeMap;
@@ -542,7 +506,7 @@ pub struct PullConfig {
     /// config blob の上限。
     pub max_config_bytes: u64,
     /// pull 全体の期限（ステップ間・層ごとに確認し、超過なら `Timeout`。展開へは残り時間を同じ絶対期限として渡し、
-    /// エントリ単位で確認する。#2967・#2534・REPAIR-5）。
+    /// エントリ単位で確認する。REPAIR-5）。
     pub pull_deadline: Duration,
     /// 資格情報を送ってよい token realm の追加ホスト（既定は空。接続先と同一ホスト・oci の組み込み既知対は常に許可）。
     pub trusted_realm_hosts: Vec<RegistryHost>,
@@ -551,9 +515,8 @@ pub struct PullConfig {
     /// レイヤー展開の上限（エントリ数・展開バイト数・入力バイト数・索引件数。全レイヤーで共有して累積する）。
     pub extract_limits: ExtractLimits,
     /// レイヤー展開の所有者・特殊ビットの選択肢。既定は `chown` しない（`Keep`）・特殊ビットは落とす（`Strip`）。
-    /// 値は呼び出し元が決める。本番（plugin-cri）は start と同じ権限モデルの解決から選び（#2792）、範囲写像の行は
-    /// `ChownInUserNamespace` + `Strip`（注入点は #4848、対応表の切り替えは #4777 の H6〔#4801〕で済み。モジュール doc「未実装範囲」と
-    /// `docs/design/oci-layer-special-bits.md`。#2534・SEC-5・SEC-1）。
+    /// 値は呼び出し元が決める。本番（plugin-cri）は start と同じ権限モデルの解決から選び、範囲写像の行は
+    /// `ChownInUserNamespace` + `Strip`（モジュール doc「未実装範囲」と `docs/design/oci-layer-special-bits.md`。SEC-5・SEC-1）。
     pub extract_options: ExtractOptions,
 }
 
@@ -728,7 +691,7 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
 
     /// 範囲写像で展開した subuid 所有の `unpack/` を消す実装を注入する（再 exec helper の削除モード。#4800・SEC-5・OCI-7）。
     ///
-    /// 展開設定が `ChownInUserNamespace` のときだけ使う。それ以外は従来どおり oci の `remove_unpack_dir`。
+    /// 展開設定が `ChownInUserNamespace` のときだけ使う。それ以外は oci の `remove_unpack_dir`。
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -884,12 +847,12 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
             .layers
             .iter()
             .map(|d| {
-                // sha256 の検証が大きさに比例するため、層ごとに確かめる（#2967・#2821 と同じ考え方）。
+                // sha256 の検証が大きさに比例するため、層ごとに確かめる。
                 budget.check()?;
                 let source = paths.get(&d.digest).ok_or_else(|| {
                     PullError::new(OciErrorCode::Internal, "image layer blob path is missing")
                 })?;
-                // どちらも検査済み root / pull ディレクトリの fd 起点のハンドルから構築する（#2893・#4179）。
+                // どちらも検査済み root / pull ディレクトリの fd 起点のハンドルから構築する。
                 let file = source
                     .open(session, &d.digest)
                     .map_err(|e| PullError::from_store(&e))?;
@@ -902,8 +865,8 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
             .map_err(|e| PullError::from_extract(&e))?;
         // ステージングの中でエントリ（`rootfs/` と記録）を組み立て、1 回の rename で公開する。
         // 展開先の作業領域（`unpack/`・`entry/`・`rootfs/`）は pull ディレクトリの fd 起点で作り、展開・記録・公開元の
-        // rename・後始末も同じ fd 起点で行う（`staging/<id>` が差し替えられてもおとりへ届かない。OCI-7・SEC-1・#4180）。
-        // 差し替えは次の照合で検出して fail-closed にする（無駄な展開を避けるため作成の前にも確かめる。#2893）。
+        // rename・後始末も同じ fd 起点で行う（`staging/<id>` が差し替えられてもおとりへ届かない。OCI-7・SEC-1）。
+        // 差し替えは次の照合で検出して fail-closed にする（無駄な展開を避けるため作成の前にも確かめる）。
         session
             .check_staging_dir_current()
             .map_err(|e| PullError::from_store(&e))?;
@@ -947,7 +910,7 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
             ));
         }
         // 原子的に公開する。並行する pull が先に公開していて信頼できるなら、その展開設定が同じときだけ成功とする。
-        // 公開元は `unpack/` の fd 起点の `renameat`、宛先は開いた `rootfs/sha256`（#4180・#4283）。
+        // 公開元は `unpack/` の fd 起点の `renameat`、宛先は開いた `rootfs/sha256`。
         if unpack_dir
             .rename_child_into("entry", &rootfs_dir, digest_hex(&manifest.config.digest))
             .is_err()
@@ -1151,14 +1114,14 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
     }
 }
 
-/// 1 回の pull の期限と取り消しをまとめた予算（REPAIR-5・CRI-3・#2967）。
+/// 1 回の pull の期限と取り消しをまとめた予算（REPAIR-5・CRI-3）。
 ///
 /// `OciImagePuller::pull_inner` が作り、blob 取得・検証・展開の各確認点へ渡す。期限は pull の開始から
 /// `pull_deadline` の絶対時刻 1 つで、展開（`ExtractBudget`）へも同じ時刻を渡す（展開に別の予算を持たせない）。
 /// 取り消しの旗は `CriImageService::pull` の番人が RPC の破棄時に立てる。どちらも `Timeout` になり gRPC では
 /// `DEADLINE_EXCEEDED`。文言は固定の英語でイメージ名等を含めない（ERR-3）。
 ///
-/// 期限の判定は `now`（既定は `Instant::now`。試験は `OciImagePuller::with_clock` で擬似時計を注入。#3297）で行い、
+/// 期限の判定は `now`（既定は `Instant::now`。試験は `OciImagePuller::with_clock` で擬似時計を注入）で行い、
 /// 展開へも同じ時計を渡す。`ensure_blob` の Bearer token の失効判定（OCI-3）は pull の期限ではないので実時計のまま。
 struct PullBudget<'a> {
     deadline: Option<Instant>,
@@ -1355,7 +1318,7 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
         // 展開の作業領域は `staging/<id>` を消さずに自分の子だけ消す（`staging/<id>` を消してよいのは
         // `abort` / `publish` / 回収 GC だけ。永続化済みのリースだけが残る孤児リースを作らないため）。
         // 検証だけの経路や失敗経路に残る展開物は 0555 等を含むため、oci の削除で消す。
-        // pull ディレクトリの fd 起点で消す（差し替えられた `staging/<id>` の外を消さない。#4180）。
+        // pull ディレクトリの fd 起点で消す（差し替えられた `staging/<id>` の外を消さない）。
         let _ = self.cleanup_unpack_dir(&session);
         let composition = match prepared.and_then(|c| budget.check().map(|()| c)) {
             Ok(c) => c,
@@ -1446,7 +1409,7 @@ pub fn canonical_reference(input: &str) -> Option<String> {
 }
 
 /// `blobs` と `blobs/sha256` を、`ImageStore::open` が検査済みで保持する root の fd 起点で用意し、所有者・権限を
-/// 検証して所有者基準を返す（OCI-7・SEC-1・CRI-3・#4320）。
+/// 検証して所有者基準を返す（OCI-7・SEC-1・CRI-3）。
 ///
 /// pull の入口（`pull`）から、`begin_pull` より前に呼ばれる。作成も検証も root の fd から 1 要素ずつ
 /// （`mkdirat` → `O_NOFOLLOW` open → fstat）行うため、検証した inode とストアが以後使う inode が同じで、
@@ -1479,7 +1442,7 @@ pub(crate) fn blobs_dir(store: &ImageStore, probe_owner: u32) -> Result<TrustedD
 
 /// キャッシュ root（と無い祖先）を 1 要素ずつ作り、既存要素も検証して、パス起点の所有者基準を返す（SEC・OCI-1）。
 ///
-/// `blobs` / `blobs/sha256` は含まない（検査済み fd 起点の [`blobs_dir`] が担う。#4320）。
+/// `blobs` / `blobs/sha256` は含まない（検査済み fd 起点の [`blobs_dir`] が担う）。
 ///
 /// 副作用のない検証を作成より先に行う。まず `cache_dir` の既存部分（実在する最も深い祖先まで）を
 /// `symlink_metadata` で辿り、利用者所有の symlink と `..` を拒否する。次にその既存祖先で所有者基準を取得し、
@@ -1567,15 +1530,15 @@ fn inspect_cached_blob(
 }
 
 /// config blob を信頼条件の確認つきで 1 回だけ読み、読んだ本文そのもののハッシュを digest と照合してから
-/// rootfs 部だけ解析する（#2323・#2534・OCI-1）。
+/// rootfs 部だけ解析する（OCI-1）。
 ///
 /// 手順: 呼び出し側が fd 起点で開いたハンドルを受け → 同じハンドルで所有者・権限・ハードリンク数を確認 → 同じハンドルを先頭から上限つきで
 /// 1 回だけ読む → 長さと [`verify_bytes_digest`] で本文を照合 → `parse_image_config_rootfs`。ハッシュ計算と解析の
 /// 読み取りを分けない（別々に読むと、その間に同じ inode を書き換えられて、検証していない `rootfs.diff_ids` を
-/// 解析しうる。#2309 でレイヤーに対して塞いだのと同じ型の穴）。パスは開き直さない。上限は `max_bytes` と oci の
+/// 解析しうる）。パスは開き直さない。上限は `max_bytes` と oci の
 /// `MAX_CONFIG_BYTES` の小さい方で、`max_bytes` を大きくしても oci 側の 1 MiB で拒否される（fail-closed）。
 /// [`read_verified_config_file_inner`] の入口。`PullSession::open_verified_staged_blob` / `open_leased_blob` が
-/// fd 起点で開いたハンドルを受け、開く手順以外（信頼条件の確認・上限つきの 1 回読み・digest 照合・解析）を行う（#2893・#4179）。
+/// fd 起点で開いたハンドルを受け、開く手順以外（信頼条件の確認・上限つきの 1 回読み・digest 照合・解析）を行う。
 fn read_verified_config_file(
     file: File,
     descriptor: &Descriptor,
@@ -1727,9 +1690,9 @@ pub(crate) fn expected_root_owner_for(
 }
 
 /// 公開済みエントリの有無を確かめる。有って信頼できれば `Some`、無ければ `None`、有るのに信頼できなければ拒否する
-/// （消さない。#2323）。信頼条件はキャッシュのディレクトリと同じ（symlink でない・所有者一致・group/other 書き込みなし）。
+/// （消さない）。信頼条件はキャッシュのディレクトリと同じ（symlink でない・所有者一致・group/other 書き込みなし）。
 /// エントリ（管理プロセス所有）と中の `rootfs/`（`root_owner` 所有）の両方を、検査済み root の fd 起点で開いたハンドルの
-/// メタデータで見る（パスで辿り直さない。OCI-7・SEC-1・CRI-3・#4283）。pull の命中判定と create の入口が共有する。
+/// メタデータで見る（パスで辿り直さない。OCI-7・SEC-1・CRI-3）。pull の命中判定と create の入口が共有する。
 pub(crate) fn inspect_published_entry(
     dir: &PublishedRootfsDir,
     image_id: &Digest,
@@ -1762,7 +1725,7 @@ pub(crate) fn inspect_published_entry(
 /// 照合用の記録の読み取り上限。
 pub(crate) const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
-/// 展開記録を、公開済みエントリの fd 起点で開いたハンドルから読む（#2534・OCI-1・SEC-5・REPAIR-5・#4283）。
+/// 展開記録を、公開済みエントリの fd 起点で開いたハンドルから読む（OCI-1・SEC-5・REPAIR-5）。
 ///
 /// pull の再利用判定（`check_unpack_record`）と create の `read_layers`（`bundle/image_rootfs.rs`）が共有する入口。
 /// ハンドルは `PublishedRootfsEntry::open_file` が symlink を辿らず `O_NONBLOCK` で開いた通常ファイルのため、FIFO へ
@@ -1856,9 +1819,9 @@ fn check_unpack_record(
 }
 
 /// 記録を 0600 で `entry`（ステージングのエントリ。`unpack/entry`）直下の [`RECORD_FILE`] へ書く。公開は親ごとの rename で
-/// 行うため、単体の rename はしない。`entry` の fd 起点で作る（#4180）。
+/// 行うため、単体の rename はしない。`entry` の fd 起点で作る。
 ///
-/// 失敗したら作ったファイルを消して何も残さない（#2796・OCI-1・REPAIR-5。ENOSPC 等の途中失敗で不完全な記録を
+/// 失敗したら作ったファイルを消して何も残さない（OCI-1・REPAIR-5。ENOSPC 等の途中失敗で不完全な記録を
 /// 残さない関数単体の契約）。現行の呼び出し元ではステージングごと片付けるため公開先には届かないが、再利用に備えて保証する。
 /// 消す対象はこの関数が排他作成したファイルだけで、`unlink` は最終要素の symlink を辿らない。
 fn write_unpack_record(entry: &UnpackDir, record: &UnpackRecord) -> Result<(), PullError> {
@@ -2642,7 +2605,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 試験用ディレクトリを排他作成する（REPAIR-12・#3375・#3506）。既存の名前（前回の残骸・symlink）は消さず・辿らず、
+    /// 試験用ディレクトリを排他作成する（REPAIR-12）。既存の名前（前回の残骸・symlink）は消さず・辿らず、
     /// 別名で作る。Drop で自分が作ったパスだけを消す。呼び出し側は返り値のパスを使う。
     pub(crate) fn fresh_dir(prefix: &str, tag: &str) -> crate::test_root::TestRoot {
         crate::test_root::test_root(prefix, tag)
@@ -3115,7 +3078,7 @@ mod blob_trust_fs_tests {
         );
     }
 
-    /// OCI-1・#2534: 長さが descriptor の size と違う config は、ハッシュ以前に `DataLoss` で拒否する。
+    /// OCI-1: 長さが descriptor の size と違う config は、ハッシュ以前に `DataLoss` で拒否する。
     #[test]
     fn oci1_config_with_wrong_length_is_rejected() {
         let dir = TempDir::new("cfg-len");

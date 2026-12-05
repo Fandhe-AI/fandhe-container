@@ -32,8 +32,9 @@ use super::args::CreateOptionArgs;
 
 /// 起動オプション文書を作る(空なら `is_empty()`。その場合 CLI は文書を書かない)。
 ///
-/// `pasta` は作成時に検証した pasta の記録(NET-9)。あるときだけ `--network`・`--add-host`・`--dns` も文書へ
-/// 載せる(`pasta` は `network` がユーザー定義名のときだけ置けるため)。`pasta` が無いときは `network` 系を載せない。
+/// `pasta` は作成時に検証した pasta の記録(NET-9)。あるときは `--network`・`--add-host`・`--dns` と pasta の記録を文書へ
+/// 載せる(`pasta` は `network` がユーザー定義名のときだけ置けるため)。`pasta` が無いとき、Linux は `network`(省略時は `none`)・
+/// `add-host`・`dns` を載せ、非 Linux は network 系を載せない。
 pub(super) fn document_of(
     options: &CreateOptionArgs,
     pasta: Option<&PastaRecord>,

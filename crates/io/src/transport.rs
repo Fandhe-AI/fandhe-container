@@ -2,19 +2,16 @@
 //!
 //! ホストとゲストの間のファイル共有プロトコル（IO-1）で、TASK-12（パイプライン送信
 //! クライアント）・TASK-13（バッチ write-back サーバー）・TASK-83 が共通で使う「送受信の
-//! 抽象」をここで定める。フレームの具体形（ヘッダ newtype・チェックサム付きフレーム
-//! 全体型）は TASK-11.2（#69）・TASK-11.3（#70）が `protocol` モジュールに追加した
-//! （[`crate::protocol::Frame`]。REPAIR-2）。本モジュール自体はトランスポートの具象実装
+//! 抽象」をここで定める。フレームの具体形（[`crate::protocol::Frame`]。TASK-11.2・TASK-11.3）は
+//! `protocol` モジュールが持ち（REPAIR-2）、本モジュール自体はトランスポートの具象実装
 //! （UDS・vsock・named pipe 等）を持たない（REPAIR-3。実装済みを装わない）。
 //!
-//! OS 固有の型（`std::os::unix` 等）・`cfg(target_os = ...)` 分岐は持たない。UDS・vsock・
-//! named pipe などの具象トランスポート実装は後続タスクの担当 crate / モジュールに置く。
-//! UDS のサーバー側（Linux / macOS）は [`crate::server`] が TASK-13.2.1（#820）で、
-//! vsock（Linux）のサーバー側・クライアント側は [`crate::vsock`] が #1119 で
-//! 具象実装を追加した。
+//! OS 固有の型（`std::os::unix` 等）・`cfg(target_os = ...)` 分岐は持たない。具象実装は
+//! UDS のサーバー側（Linux / macOS）が [`crate::server`]（TASK-13.2.1）、vsock（Linux）の
+//! サーバー側・クライアント側が [`crate::vsock`] にあり、named pipe 等は後続タスクの担当。
 //!
 //! 1 本の接続を送信側・受信側へ分けて別スレッドから並行に使う API は
-//! [`SplitTransport`]（#1118・IO-1・P1-3・REPAIR-5）が定める。
+//! [`SplitTransport`]（IO-1・REPAIR-5）が定める。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +24,7 @@ use crate::error::{IoError, IoErrorCode};
 ///
 /// AGENTS.md「推奨タイムアウト値」（REPAIR-5・REPAIR-10 (c)）が個別の応答待ちに定める
 /// 既定レンジ（5〜10 秒。PoC-8 実測・CI の `FANDHE_CONTAINER_TEST_TIMEOUT_SECS: "10"`）の
-/// 上限に合わせる。結合試験ステップ全体の上限（10 分。TASK-86.2・#36）や
+/// 上限に合わせる。結合試験ステップ全体の上限（10 分。TASK-86.2）や
 /// ジョブ全体の上限とは別物であり、それらは [`FrameSender::send_frame`]・
 /// [`FrameReceiver::recv_frame`] 呼び出し 1 回分の待ち時間には使わない
 /// （長時間待機が必要な用途が生じた場合は、この定数を流用せず別の型・定数として
@@ -83,9 +80,9 @@ impl TryFrom<Duration> for IoTimeout {
 /// （REPAIR-2: 生バイト列を公開 API の関連型に指定させない）。
 ///
 /// `pub(crate)` にして crate 内の兄弟モジュールから参照できるようにしている。
-/// `protocol` モジュールのフレーム型（[`crate::protocol::Frame`]。TASK-11.2（#69）・
-/// TASK-11.3（#70））が `sealed::Sealed` を実装できる必要があるため（`protocol` は
-/// `transport` の親ではなく兄弟モジュールで、`mod` 既定の非公開のままだと参照できない）。
+/// `protocol` モジュールのフレーム型（[`crate::protocol::Frame`]。TASK-11.2・TASK-11.3）が
+/// `sealed::Sealed` を実装できる必要があるため（`protocol` は `transport` の親ではなく
+/// 兄弟モジュールで、`mod` 既定の非公開のままだと参照できない）。
 /// crate 外からは `sealed` モジュール自体が非公開のままなので封印の効果は変わらない。
 pub(crate) mod sealed {
     /// [`super::WireFrame`] の封印用トレイト。crate 外はこれを実装できない。
@@ -96,37 +93,31 @@ pub(crate) mod sealed {
 /// （REPAIR-2）。
 ///
 /// 実装できるのは本 crate 内で構築時に検証済みのフレーム型のみ（`sealed::Sealed` で
-/// 封印）。長さ上限の検証・チェックサムの検証はフレーム型の構築時（TASK-11.2・
-/// TASK-11.3）に行われ、[`FrameReceiver::recv_frame`] は検証済みの値だけを返す契約と
-/// する。本 crate では [`crate::protocol::Frame`]（TASK-11.3・#70）がこのトレイトを
-/// 実装する。
+/// 封印）。長さ上限・チェックサムの検証はフレーム型の構築時（TASK-11.2・TASK-11.3）に
+/// 行われ、[`FrameReceiver::recv_frame`] は検証済みの値だけを返す契約とする。
+/// 本 crate では [`crate::protocol::Frame`] がこのトレイトを実装する。
 pub trait WireFrame: sealed::Sealed + Send + core::fmt::Debug {}
 
 /// フレームをトランスポートへ送る側の抽象（IO-1: パイプライン送信）。
 ///
 /// # 契約
 /// - `send_frame` は相手の ACK を待たずに戻る。`Ok(())` は「トランスポートへ書き出した」
-///   ことだけを意味し、相手の受理・永続化を保証しない。
-/// - ACK の種別（通常の書き込み ACK と FLUSH ACK。IO-2）はフレーム種別
-///   （TASK-11.2・TASK-11.3）と TASK-12・TASK-13・TASK-15 が扱う。本トレイトは
-///   ACK の意味論を持たない。
+///   ことだけを意味し、相手の受理・永続化を保証しない。ACK の種別（通常の書き込み ACK と
+///   FLUSH ACK。IO-2）はフレーム種別（TASK-11.2・TASK-11.3）と TASK-12・TASK-13・TASK-15 が
+///   扱い、本トレイトは ACK の意味論を持たない。
 /// - `timeout` 以内に書き出せなければ [`IoErrorCode::Timeout`] を返す（REPAIR-5:
 ///   無期限にブロックしない）。
-/// - `&mut self` を要求し、1 つの接続を同時に使えるのは 1 スレッドのみとする
-///   （ソケットのような状態を持つトランスポートを想定）。送信側と受信側を別スレッドで
-///   並行に使いたい場合は [`SplitTransport::split`] で分割する（#1118）。
+/// - `&mut self` を要求し、1 つの接続を同時に使えるのは 1 スレッドのみとする。送信側と
+///   受信側を別スレッドで並行に使いたい場合は [`SplitTransport::split`] で分割する。
 ///
-/// # エラー後の接続再利用（P1-3・設計レビュー・2026-09-28 オーナー決定・REPAIR-5・
-/// REPAIR-6）
+/// # エラー後の接続再利用（REPAIR-5・REPAIR-6）
 /// [`Self::send_frame`] が [`IoErrorCode::Timeout`]・[`IoErrorCode::DataLoss`]・
 /// [`IoErrorCode::InvalidArgument`]・[`IoErrorCode::Unimplemented`] 等、いずれの
 /// エラーを返した後も、その接続は以後**使用不可**とする（fail-closed）。
-/// [`FrameHeader`](crate::protocol::FrameHeader) には同期マーカー（フレーム境界を
-/// 再同期するための番兵バイト列）がないため、送信の途中でエラーが起きると、
-/// 相手側が受信中のバイト列のどこまでを読んだかを送信側が知る手段がなく、
-/// 以後のバイト列がフレーム境界からずれて解釈される可能性がある。実装は
-/// エラーを返した後の呼び出しに対して実際の読み書きを一切行わず
-/// [`IoErrorCode::Unavailable`] を返さなければならず、呼び出し元は同じ接続を
+/// [`FrameHeader`](crate::protocol::FrameHeader) には同期マーカー（フレーム境界を再同期する
+/// 番兵バイト列）がなく、送信の途中でエラーが起きると相手側がどこまで読んだかを送信側が
+/// 知れず、以後のバイト列がフレーム境界からずれて解釈されうる。実装はエラー後の呼び出しで
+/// 実際の読み書きを一切行わず [`IoErrorCode::Unavailable`] を返し、呼び出し元は同じ接続を
 /// 再利用せず再接続しなければならない。
 pub trait FrameSender: Send {
     /// このトランスポートが送るフレームの型。
@@ -146,8 +137,7 @@ pub trait FrameSender: Send {
 ///   （TASK-11.2・TASK-11.3）に行われ、`recv_frame` は検証済みの値のみを返す。
 /// - `&mut self` を要求し、1 つの接続を同時に使えるのは 1 スレッドのみとする。
 ///
-/// # エラー後の接続再利用（P1-3・設計レビュー・2026-09-28 オーナー決定・REPAIR-5・
-/// REPAIR-6）
+/// # エラー後の接続再利用（REPAIR-5・REPAIR-6）
 /// [`FrameSender::send_frame`] のドキュメンテーションコメントと同じ契約が
 /// [`Self::recv_frame`] にも適用される。[`Self::recv_frame`] がいずれのエラー
 /// （[`IoErrorCode::Timeout`] を含む）を返した後も、その接続は以後使用不可と
@@ -169,7 +159,7 @@ pub trait FrameReceiver: Send {
 ///
 /// 送信スレッドと ACK 受信スレッドを並行に動かすパイプライン送信のため、
 /// [`FrameSender`]・[`FrameReceiver`] を別トレイトに分けている。1 本の接続を送信側・
-/// 受信側へ分ける API は [`SplitTransport`]（#1118）が定める。
+/// 受信側へ分ける API は [`SplitTransport`] が定める。
 ///
 /// フレーム型の一致（`FrameSender::Frame == FrameReceiver::Frame`）は、supertrait の
 /// 宣言で `FrameReceiver<Frame = <Self as FrameSender>::Frame>` という関連型の等式
@@ -184,7 +174,7 @@ pub trait FrameTransport:
 
 impl<T> FrameTransport for T where T: FrameSender + FrameReceiver<Frame = <T as FrameSender>::Frame> {}
 
-/// 両半分が共有する poison 状態（P1-3・#1118）。
+/// 両半分が共有する poison 状態。
 ///
 /// 分割後の送信側・受信側のどちらかがエラーを返したら立て、もう片側の以後の呼び出しを
 /// I/O なしで [`IoErrorCode::Unavailable`] にする（fail-closed）。具象トランスポート
@@ -210,7 +200,7 @@ impl SharedPoison {
     }
 }
 
-/// 1 本の接続を送信側・受信側へ分けられるトランスポート（IO-1・P1-3・REPAIR-5・#1118）。
+/// 1 本の接続を送信側・受信側へ分けられるトランスポート（IO-1・REPAIR-5）。
 ///
 /// パイプライン送信で送信スレッドと ACK 受信スレッドを並行に動かすために使う。
 /// OS 非依存のトレイトで、UDS サーバー側の [`crate::server::UdsConnection`]
@@ -219,9 +209,9 @@ impl SharedPoison {
 /// # 契約
 /// - [`Self::split`] は `self` を消費する。分割前の値は分割後に使えない（型で保証）。
 /// - すでに poison 済み（エラー後）の接続の `split` は [`IoErrorCode::Unavailable`] を
-///   返し、接続は閉じる（P1-3: 再利用させない）。fd の複製に失敗した場合も `Err` を
+///   返し、接続は閉じる（再利用させない）。fd の複製に失敗した場合も `Err` を
 ///   返し、接続は閉じる（呼び出し元は再接続する）。
-/// - **poison の共有（P1-3）**: 両半分は poison 状態を共有する。片側がエラーを返したら
+/// - **poison の共有**: 両半分は poison 状態を共有する。片側がエラーを返したら
 ///   もう片側の以後の呼び出しは I/O なしで `Unavailable` を返し、ブロック中の
 ///   呼び出しも接続の shutdown で速やかに `Unavailable` になる。
 /// - **期限（REPAIR-5）・受信上限**: 各呼び出しは [`IoTimeout`] で打ち切られ、受信側の
@@ -255,7 +245,7 @@ mod tests {
     /// テスト専用の mock トランスポート。送信したフレームをキューへ積み、
     /// 受信はキューから取り出す（キューが空なら Timeout を返す）。
     ///
-    /// `poisoned` は P1-3（エラー後の接続再利用禁止。REPAIR-5・REPAIR-6）の契約を
+    /// `poisoned` はエラー後の接続再利用禁止（REPAIR-5・REPAIR-6）の契約を
     /// 検証するための状態。[`FrameSender::send_frame`] / [`FrameReceiver::recv_frame`]
     /// のいずれかが一度でも `Err` を返すと `true` になり、以後は両メソッドとも
     /// キューに触れず [`IoErrorCode::Unavailable`] を返す。
@@ -386,7 +376,7 @@ mod tests {
 
     fn assert_send<T: Send>() {}
 
-    /// 共有 poison を持つ分割可能な mock（#1118）。`fail_next` が立つと次の呼び出しが
+    /// 共有 poison を持つ分割可能な mock。`fail_next` が立つと次の呼び出しが
     /// `Timeout` を返して poison を立てる。
     #[derive(Debug, Default)]
     struct MockSplit {
@@ -498,14 +488,14 @@ mod tests {
         }
     }
 
-    /// IO-1・#1118: 分割後の両半分は `Send`（別スレッドへ移せる）。
+    /// IO-1: 分割後の両半分は `Send`（別スレッドへ移せる）。
     #[test]
     fn io1_split_transport_halves_are_send() {
         assert_send::<MockSendHalf>();
         assert_send::<MockRecvHalf>();
     }
 
-    /// P1-3・#1118: 片側がエラーを返すともう片側の次の呼び出しが `Unavailable` になり、
+    /// IO-1: 片側がエラーを返すともう片側の次の呼び出しが `Unavailable` になり、
     /// キューに触れない。
     #[test]
     fn p1_3_split_poison_propagates_to_other_half() {
@@ -525,7 +515,7 @@ mod tests {
         assert!(send.queue.lock().expect("mock lock").is_empty());
     }
 
-    /// P1-3・#1118: poison 済みの接続の `split` は `Unavailable` で拒否される。
+    /// IO-1: poison 済みの接続の `split` は `Unavailable` で拒否される。
     #[test]
     fn p1_3_split_rejects_poisoned_transport() {
         let transport = MockSplit::default();
@@ -556,7 +546,7 @@ mod tests {
         assert_send::<MockTransport>();
     }
 
-    /// P1-3・REPAIR-5・REPAIR-6（設計レビュー・2026-09-28 オーナー決定）:
+    /// REPAIR-5・REPAIR-6:
     /// `recv_frame` がエラー（ここでは `Timeout`）を返した後、その接続は
     /// `send_frame`・`recv_frame` のいずれを呼んでも `Unavailable` を返し、
     /// キューの状態も変化しない（fail-closed。エラー後の接続再利用を禁じる契約の

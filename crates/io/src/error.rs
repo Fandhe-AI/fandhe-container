@@ -37,53 +37,42 @@ pub enum IoErrorCode {
     Unimplemented,
     /// 内部エラー。
     Internal,
-    /// フレームのチェックサム不一致（TASK-11.3・IO-1・REPAIR-2・#70）。
+    /// フレームのチェックサム不一致（TASK-11.3・IO-1・REPAIR-2）。
     ///
-    /// [`crate::protocol::Frame::decode_body`] がヘッダ＋ペイロードから計算した
-    /// CRC-32C と、フレーム末尾のチェックサムが一致しない場合に返す。
-    /// [`crate::protocol::FrameHeader::from_bytes`] がヘッダ単体の CRC-32C
-    /// （`header_crc`。設計レビュー・2026-09-28 オーナー決定・#67・#115）の
+    /// [`crate::protocol::Frame::decode_body`] がヘッダ＋ペイロードから計算した CRC-32C と、
+    /// フレーム末尾のチェックサムが一致しない場合に返す。
+    /// [`crate::protocol::FrameHeader::from_bytes`] がヘッダ単体の CRC-32C（`header_crc`）の
     /// 不一致を検出した場合も同じコードを返す。長さの不一致
     /// （[`IoErrorCode::InvalidArgument`]）とは別のコードとして区別する
     /// （PoC-8 BREAK-2 のような偶発的破損の検出であり、真正性〔改ざん耐性〕は
     /// 保証しない。詳細は `docs/design/io-protocol.md`）。
     ///
-    /// gRPC 正準コードの `DATA_LOSS` を借用した名称。spec
-    /// `error-format.md` の ERR-3 対応表に `DATA_LOSS` として定義済み
-    /// （2026-09-28 追加。受信データの破損検出全般を指し、I/O 共有プロトコルの
+    /// gRPC 正準コードの `DATA_LOSS` を借用した名称。spec `error-format.md` の ERR-3 対応表に
+    /// `DATA_LOSS` として定義済み（受信データの破損検出全般を指し、I/O 共有プロトコルの
     /// フレーム破損もこのコードを返す旨が明記されている）。
     DataLoss,
-    /// 呼び出し側が設定した上限に達しており、これ以上の資源確保を拒否する
-    /// （TASK-12.1・IO-1・#73）。
+    /// 呼び出し側が設定した上限に達しており、これ以上の資源確保を拒否する（TASK-12.1・IO-1）。
     ///
-    /// [`crate::client::SendQueue`] が未 ACK 件数の上限（[`crate::client::InFlightLimit`]）
-    /// に達したときに、[`crate::client::PipelineClient::send`] がトランスポートへの
-    /// 書き込み前に返す。無制限にリソースを確保し続けることを防ぐための境界であり
-    /// （security.md「不安全な設計」観点）、`InvalidArgument`（引数そのものの形式・
-    /// 範囲違反）とは区別する。
+    /// - 送信: [`crate::client::SendQueue`] が未 ACK 件数の上限（[`crate::client::InFlightLimit`]）
+    ///   に達したとき、[`crate::client::PipelineClient::send`] がトランスポートへの書き込み前に返す。
+    /// - 受信: [`crate::recv_limits::ReceiveLimits::admit`]（TASK-13.4）が、申告長または滞留件数が
+    ///   設定上限に達したフレームを本体バッファ確保前に拒否する際に返す。
     ///
-    /// 受信経路でも同じ意味で使う: [`crate::recv_limits::ReceiveLimits::admit`]
-    /// （TASK-13.4・#796）が、申告長または滞留件数が設定上限に達したフレームを
-    /// 本体バッファ確保前に拒否する際に返す。
-    ///
-    /// gRPC 正準コードの `RESOURCE_EXHAUSTED` を借用した名称であり、`DataLoss` と
-    /// 同じく ERR-1/3/5 の既定表にはない拡張コード。spec `error-format.md` への
-    /// 反映要否は spec 側への報告事項（spec-reference）。
+    /// 無制限の資源確保を防ぐ境界（security.md「不安全な設計」観点）で、`InvalidArgument`
+    /// （引数そのものの形式・範囲違反）とは区別する。gRPC 正準コード `RESOURCE_EXHAUSTED` を
+    /// 借用した名称で、`DataLoss` と同じく ERR-1/3/5 の既定表にない拡張コード。
+    /// spec `error-format.md` への反映要否は spec 側への報告事項（spec-reference）。
     ResourceExhausted,
-    /// 既存の対象と衝突しており、これ以上の作成・登録を拒否する
-    /// （TASK-19.1・IO-5・#99）。
+    /// 既存の対象と衝突しており、これ以上の作成・登録を拒否する（TASK-19.1・IO-5）。
     ///
-    /// [`crate::fs_normalize::CaseCollisionSet::try_insert`] が、既に登録済みの
-    /// パスと大文字小文字または Unicode 正規化（NFC/NFD）の違いだけで衝突する相対パスを
-    /// 拒否する際に返す（TASK-21.1）
-    /// （APFS / NTFS の大文字小文字非区別と ext4 の区別との差異により、ゲスト側で
-    /// 別ファイルとして作成するとホスト側で黙って上書きされうるため、ゲスト側で
-    /// 検出してエラーを返す）。
+    /// [`crate::fs_normalize::CaseCollisionSet::try_insert`] が、登録済みのパスと大文字小文字または
+    /// Unicode 正規化（NFC/NFD）の違いだけで衝突する相対パスを拒否する際に返す（TASK-21.1）。
+    /// APFS / NTFS の大文字小文字非区別と ext4 の区別との差異により、ゲスト側で別ファイルとして
+    /// 作成するとホスト側で黙って上書きされうるため、ゲスト側で検出する。
     ///
-    /// spec `error-format.md` の ERR-3 対応表の `ALREADY_EXISTS` と同じ名称。ただし
-    /// ERR-3 の定義は「同一 ID のコンテナ・Pod サンドボックスが既に存在する状態での
-    /// `Create` 系呼び出し」であり、I/O 共有層（IO-5）のパス衝突での使用は同表に
-    /// 明記されていない。spec 側への反映要否は spec 側への報告事項（spec-reference）。
+    /// spec `error-format.md` の ERR-3 対応表の `ALREADY_EXISTS` と同じ名称。ただし ERR-3 の
+    /// 定義は「同一 ID のコンテナ・Pod サンドボックスが既に存在する状態での `Create` 系呼び出し」で、
+    /// IO-5 のパス衝突での使用は同表に明記されていない。spec 側への反映要否は spec 側への報告事項（spec-reference）。
     AlreadyExists,
 }
 
@@ -131,13 +120,11 @@ impl fmt::Display for IoErrorCode {
     }
 }
 
-/// [`IoError`] が保持する `message` の最大バイト数（UTF-8 バイト単位。#1116・
-/// ERR-1・IO-1・REPAIR-4）。
+/// [`IoError`] が保持する `message` の最大バイト数（UTF-8 バイト単位。ERR-1・IO-1・REPAIR-4）。
 ///
 /// 相手由来の値や OS のエラー文字列を含むメッセージが、ログ・エラー応答へ無制限に
 /// 流れることを防ぐ（security.md「不安全な設計」観点）。値を 1024 とした根拠:
-/// - 大文字小文字衝突のメッセージ（`fs_normalize`）が約 615 バイトになるため、
-///   正当なメッセージを削らない余裕が要る
+/// - 大文字小文字衝突のメッセージ（`fs_normalize`）が約 615 バイトになる
 /// - 観測ログ側の [`crate::MAX_SEND_LOG_MESSAGE_BYTES`]（512）より大きく保つことで、
 ///   本上限で切られたメッセージは観測ログでも必ず `message_truncated: true` になる
 ///   （`observe.rs` の `const` アサートで固定する）
@@ -172,14 +159,12 @@ fn truncation_end(message: &str, max_bytes: usize) -> usize {
 /// 人間可読な `message`）。
 ///
 /// # 契約
-/// - `message` にペイロード内容・レジストリ資格情報等の秘密情報を含めない
-///   （security.md）。
-/// - `message` は常に [`MAX_IO_ERROR_MESSAGE_BYTES`] バイト以下で、[`IoError::new`] が
-///   超過分を UTF-8 の文字境界で切り捨てる（#1116）。保持・[`fmt::Display`]・
-///   [`fmt::Debug`]・上位 crate への伝播のすべてがこの上限で有界になる。切り捨ての
-///   有無は [`IoError::message_truncated`] で分かる。切り捨てには `...` 等の印を足さない。
-/// - 上限は保持量の境界であり、呼び出し元が `new` へ渡す前に巨大な `String` を作る
-///   こと自体は防げない（相手由来の長さの検証は受信実装の責務）。
+/// - `message` にペイロード内容・レジストリ資格情報等の秘密情報を含めない（security.md）。
+/// - `message` は常に [`MAX_IO_ERROR_MESSAGE_BYTES`] バイト以下。[`IoError::new`] が超過分を
+///   UTF-8 の文字境界で切り捨て（`...` 等の印は足さない）、有無は [`IoError::message_truncated`]
+///   で分かる。保持・[`fmt::Display`]・[`fmt::Debug`]・上位 crate への伝播はこの上限で有界になる。
+/// - 上限は保持量の境界で、`new` へ渡す前に巨大な `String` を作ること自体は防げない
+///   （相手由来の長さの検証は受信実装の責務）。
 /// - 制御文字のエスケープは本型では行わない（出力側の責務）。
 /// - `PartialEq` は切り捨てフラグも比較する（切り捨てた結果と、同じ内容を最初から
 ///   渡したものは不一致になる）。
@@ -327,7 +312,7 @@ mod tests {
         assert_eq!(err.message(), "ack not received within timeout");
     }
 
-    /// ERR-1・IO-1（#1116）: 上限ちょうどは切り捨てず、1 バイト超は上限まで切る。
+    /// ERR-1・IO-1: 上限ちょうどは切り捨てず、1 バイト超は上限まで切る。
     #[test]
     fn err1_message_limit_boundaries() {
         let exact = IoError::new(IoErrorCode::Timeout, "a".repeat(1024));
@@ -339,7 +324,7 @@ mod tests {
         assert!(over.message_truncated());
     }
 
-    /// ERR-1・REPAIR-4（#1116）: 巨大入力でも Display / Debug が有界になる。
+    /// ERR-1・REPAIR-4: 巨大入力でも Display / Debug が有界になる。
     #[test]
     fn err1_huge_message_is_bounded_in_display_and_debug() {
         let err = IoError::new(IoErrorCode::Timeout, "a".repeat(1024 * 1024));
@@ -351,7 +336,7 @@ mod tests {
         assert!(debug.contains("message_truncated: true"));
     }
 
-    /// ERR-1（#1116）: マルチバイト文字の途中では文字の手前で切る。
+    /// ERR-1: マルチバイト文字の途中では文字の手前で切る。
     #[test]
     fn err1_message_limit_respects_char_boundaries() {
         let three = IoError::new(IoErrorCode::Internal, format!("{}あ", "a".repeat(1023)));
@@ -375,7 +360,7 @@ mod tests {
         assert!(only.message_truncated());
     }
 
-    /// ERR-1（#1116）: 空文字列と短文は不変。
+    /// ERR-1: 空文字列と短文は不変。
     #[test]
     fn err1_short_and_empty_messages_are_unchanged() {
         let empty = IoError::new(IoErrorCode::Internal, "");
@@ -386,7 +371,7 @@ mod tests {
         assert!(!short.message_truncated());
     }
 
-    /// ERR-1（#1116）: 短文でも過大な capacity は解放される。
+    /// ERR-1: 短文でも過大な capacity は解放される。
     #[test]
     fn err1_short_message_releases_excess_capacity() {
         let mut big = String::with_capacity(1024 * 1024);
@@ -397,7 +382,7 @@ mod tests {
         assert!(err.message.capacity() <= MAX_IO_ERROR_MESSAGE_BYTES);
     }
 
-    /// ERR-1（#1116）: ヘルパー単体の具体値。
+    /// ERR-1: ヘルパー単体の具体値。
     #[test]
     fn err1_truncate_str_to_bytes_concrete_values() {
         assert_eq!(truncate_str_to_bytes("abc", 0), ("", true));

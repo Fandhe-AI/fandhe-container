@@ -284,6 +284,7 @@ fn cri2_4582_append_part_rejects_lf_and_oversize() {
         index: 0,
         end,
         head: &[],
+        at: std::time::SystemTime::UNIX_EPOCH,
     };
     let e = sink
         .append_part(StreamKind::Stdout, b"SECRETab\ncd", part(PartEnd::Lf))
@@ -352,4 +353,123 @@ fn cri2_sup7_4582_encode_part_records_tags() {
     assert!(tags.is_empty());
     let (tags, _, _, _) = enc(b"", PartEnd::Eof);
     assert!(tags.is_empty());
+}
+
+/// 捨てた行の終端（`Dropped`）は内容なしの `F` 1 件。内容があれば最後のチャンクが `F`（CRI-2・#4946）。
+#[test]
+fn cri2_4946_dropped_encodes_empty_f() {
+    let ts = format_timestamp(std::time::Duration::ZERO);
+    let mut out = Vec::new();
+    encode_part_records(StreamKind::Stdout, b"", PartEnd::Dropped, &ts, &mut out);
+    assert_eq!(out, b"1970-01-01T00:00:00.000000000Z stdout F \n".to_vec());
+    let mut out = Vec::new();
+    let input = body(CRI_LOG_CHUNK_BYTES + 1);
+    encode_part_records(StreamKind::Stderr, &input, PartEnd::Dropped, &ts, &mut out);
+    let (tags, lens, _, err) = restore(&out);
+    assert_eq!(
+        (tag_str(&tags), lens),
+        ("PF".to_string(), vec![CRI_LOG_CHUNK_BYTES, 1])
+    );
+    assert_eq!(err, with_lf(input));
+}
+
+/// 行頭の時刻は断片の `at`（捕捉時刻）で、書いた時刻ではない（CRI-2・#4946）。
+#[test]
+fn cri2_4946_record_time_is_part_at() {
+    let tmp = Tmp::new("at");
+    let path = tmp.log();
+    let sink = CriFileSink::open(&path).expect("open");
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_500);
+    let part = LinePart {
+        index: 0,
+        end: PartEnd::Lf,
+        head: &[],
+        at,
+    };
+    sink.append_part(StreamKind::Stdout, b"x", part)
+        .expect("append");
+    sink.flush().expect("flush");
+    assert_eq!(
+        std::fs::read(path.as_str()).expect("read"),
+        b"1970-01-01T00:00:01.500000000Z stdout F x\n".to_vec()
+    );
+}
+
+/// 送り手が行の途中で捨てたら、書いた `P` は空の `F` で閉じ、次の行は新しい行として戻る（CRI-2・#4946）。
+#[test]
+fn cri2_4946_dropped_closes_open_line() {
+    let tmp = Tmp::new("dropped");
+    let path = tmp.log();
+    let sink = CriFileSink::open(&path).expect("open");
+    let part = |index, end| LinePart {
+        index,
+        end,
+        head: &[],
+        at: std::time::UNIX_EPOCH,
+    };
+    let k = StreamKind::Stdout;
+    // 開いた行が無い行頭の `Dropped` は何も書かない。
+    sink.append_part(k, b"", part(0, PartEnd::Dropped))
+        .expect("drop0");
+    sink.append_part(k, b"abc", part(0, PartEnd::Continued))
+        .expect("p");
+    sink.append_part(k, b"", part(1, PartEnd::Dropped))
+        .expect("drop");
+    // 開いた行がある行頭の `Dropped` は閉じの `F` 1 件だけ。
+    sink.append_part(k, b"x", part(0, PartEnd::Continued))
+        .expect("x");
+    sink.append_part(k, b"", part(0, PartEnd::Dropped))
+        .expect("drop0 open");
+    sink.append_part(k, b"next", part(0, PartEnd::Lf))
+        .expect("next");
+    sink.flush().expect("flush");
+    let (tags, _, out, _) = restore(&std::fs::read(path.as_str()).expect("read"));
+    assert_eq!(tag_str(&tags), "PFPFF");
+    assert_eq!(out, b"abc\nx\nnext\n".to_vec());
+}
+
+/// 読み取りエラー・EOF で `P` のまま残った行は、同じ sink の次の行頭で空の `F` で閉じる。
+/// 別のストリームの行頭では閉じない（CRI-2・SUP-7・#4946）。
+#[test]
+fn cri2_sup7_4946_stale_open_line_closed_at_next_line_head() {
+    struct FailingRead(Cursor<Vec<u8>>);
+    impl Read for FailingRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(std::io::Error::other("fake read failure")),
+                n => Ok(n),
+            }
+        }
+    }
+    let pump_on = |r: Box<dyn Read + Send>, kind, sink: &TeeLogSink| {
+        pump(r, kind, sink, &CancelGate::default(), None);
+    };
+    let r = rig("stale", CRI_LOG_MAX_BYTES);
+    pump_on(
+        Box::new(FailingRead(Cursor::new(body(K + 10)))),
+        StreamKind::Stdout,
+        &r.tee,
+    );
+    pump_on(
+        Box::new(Cursor::new(b"err\n".to_vec())),
+        StreamKind::Stderr,
+        &r.tee,
+    );
+    // restart の後と同じく、同じ sink へ新しい捕捉を流す。
+    pump_on(
+        Box::new(Cursor::new(b"tail".to_vec())),
+        StreamKind::Stdout,
+        &r.tee,
+    );
+    pump_on(
+        Box::new(Cursor::new(b"next\n".to_vec())),
+        StreamKind::Stdout,
+        &r.tee,
+    );
+    let (tags, _, out, err) = restore(&flush_and_read(&r.tee, &r.path));
+    assert_eq!(tag_str(&tags), "PPPPFFPFF");
+    let mut want = with_lf(body(K));
+    want.extend_from_slice(b"tail\nnext\n");
+    assert_eq!(out, want);
+    assert_eq!(err, b"err\n".to_vec());
 }

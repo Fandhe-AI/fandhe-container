@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
 use super::{
-    CancelGate, LinePart, LogSink, MAX_LINE_BYTES, MemoryLogSink, PartEnd, READ_CHUNK_BYTES,
-    StreamKind, StreamSummary, pump,
+    CancelGate, LinePart, LineSplitter, LogSink, MAX_LINE_BYTES, MemoryLogSink, PartEnd,
+    READ_CHUNK_BYTES, StreamKind, StreamSummary, pump,
 };
 
 const K: usize = MAX_LINE_BYTES;
@@ -219,7 +219,12 @@ fn sup7_cri2_4580_default_append_part_unit() {
     }
     let s = OnlyAppend::default();
     let k = StreamKind::Stdout;
-    let p = |index, end, head| LinePart { index, end, head };
+    let p = |index, end, head| LinePart {
+        index,
+        end,
+        head,
+        at: std::time::SystemTime::UNIX_EPOCH,
+    };
     s.append_part(k, b"x", p(0, PartEnd::Continued, b""))
         .unwrap();
     s.append_part(k, b"x", p(2, PartEnd::Continued, b"H"))
@@ -230,6 +235,10 @@ fn sup7_cri2_4580_default_append_part_unit() {
     s.append_part(k, b"zz", p(2, PartEnd::Lf, b"HEAD")).unwrap();
     s.append_part(k, b"zz", p(1, PartEnd::Eof, b"HEAD2"))
         .unwrap();
+    // 捨てた行の終端は内容なしで、既定実装は何も書かない（CRI-2・#4946）。
+    s.append_part(k, b"", p(1, PartEnd::Dropped, b"HEAD3"))
+        .unwrap();
+    s.append_part(k, b"", p(0, PartEnd::Dropped, b"")).unwrap();
     let want: Vec<Vec<u8>> = ["b0", "b1", "HEAD", "HEAD2"]
         .iter()
         .map(|s| s.as_bytes().to_vec())
@@ -268,4 +277,114 @@ fn sup7_cri2_4580_sink_failure_mid_line_counts_once() {
     assert_eq!(sum.discarded_lines(), 2);
     assert_eq!(sum.truncated_lines(), 1);
     assert_eq!(sum.error_code(), Some(ErrorCode::Unavailable));
+}
+
+/// 断片の `at` はその断片の内容を読んだ read の時刻で、EOF の末尾も EOF を観測した時刻ではない（CRI-2・SUP-7・#4946）。
+#[test]
+fn cri2_sup7_4946_part_at_is_read_time() {
+    use std::sync::Arc;
+    use std::time::SystemTime;
+    /// 1 回目に `a\nb` を返し、2 回目は入ってから時計が進むのを待って EOF を返す（各 read の時刻を残す）。
+    struct TwoReads(Arc<Mutex<Vec<SystemTime>>>);
+    impl Read for TwoReads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut seen = self.0.lock().unwrap();
+            if seen.is_empty() {
+                buf[..3].copy_from_slice(b"a\nb");
+                seen.push(SystemTime::now());
+                return Ok(3);
+            }
+            let entered = SystemTime::now();
+            let mut now = entered;
+            while now <= entered {
+                std::thread::yield_now();
+                now = SystemTime::now();
+            }
+            seen.push(now);
+            Ok(0)
+        }
+    }
+    #[derive(Default)]
+    struct AtLog(Mutex<Vec<(PartEnd, SystemTime)>>);
+    impl LogSink for AtLog {
+        fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+            Ok(())
+        }
+        fn append_part(
+            &self,
+            _: StreamKind,
+            _: &[u8],
+            part: LinePart<'_>,
+        ) -> Result<(), TraitError> {
+            self.0.lock().unwrap().push((part.end, part.at));
+            Ok(())
+        }
+    }
+    let before = SystemTime::now();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let sink = AtLog::default();
+    run_with(Box::new(TwoReads(reads.clone())), &sink);
+    let got = sink.0.lock().unwrap().clone();
+    let reads = reads.lock().unwrap().clone();
+    assert_eq!(reads.len(), 2);
+    assert_eq!(got.len(), 2);
+    assert_eq!((got[0].0, got[1].0), (PartEnd::Lf, PartEnd::Eof));
+    assert_eq!(got[0].1, got[1].1);
+    assert!(before <= reads[0] && reads[0] <= got[0].1);
+    assert!(got[1].1 < reads[1]);
+}
+
+/// 前の read で満杯になった先頭断片の `at` は、後の read の時刻ではなく前の read の時刻（CRI-2・SUP-7・#4946）。
+#[test]
+fn cri2_sup7_4946_full_buffer_part_keeps_previous_read_time() {
+    use std::time::{Duration, SystemTime};
+    #[derive(Default)]
+    struct AtLog(Mutex<Vec<(PartEnd, usize, SystemTime)>>);
+    impl LogSink for AtLog {
+        fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+            Ok(())
+        }
+        fn append_part(
+            &self,
+            _: StreamKind,
+            bytes: &[u8],
+            part: LinePart<'_>,
+        ) -> Result<(), TraitError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((part.end, bytes.len(), part.at));
+            Ok(())
+        }
+    }
+    let sink = AtLog::default();
+    let gate = CancelGate::default();
+    let mut sp = LineSplitter {
+        kind: StreamKind::Stdout,
+        sink: &sink,
+        cancel: &gate,
+        cancelled: false,
+        sink_failed: false,
+        line_unaccepted: false,
+        buf: Vec::new(),
+        index: 0,
+        head: Vec::new(),
+        read_at: SystemTime::now(),
+        summary: StreamSummary::default(),
+    };
+    sp.feed(&body(K));
+    assert!(sink.0.lock().unwrap().is_empty());
+    // 前の read が 1 時間前だったことにする（時計の差し替えの代わり）。
+    let earlier = SystemTime::now() - Duration::from_secs(3600);
+    sp.read_at = earlier;
+    let before = SystemTime::now();
+    sp.feed(b"x\n");
+    let got = sink.0.lock().unwrap().clone();
+    assert_eq!(got.len(), 2);
+    assert_eq!(
+        (got[0].0, got[0].1, got[0].2),
+        (PartEnd::Continued, K, earlier)
+    );
+    assert_eq!((got[1].0, got[1].1), (PartEnd::Lf, 1));
+    assert!(before <= got[1].2);
 }

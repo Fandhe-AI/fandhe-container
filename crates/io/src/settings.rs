@@ -1,53 +1,39 @@
-//! バッチ write-back サーバーの `--batch-size` 相当の設定 API（TASK-13.3・
-//! IO-1・#78）。
+//! バッチ write-back サーバーの `--batch-size` 相当の設定 API（TASK-13.3・IO-1）。
 //!
 //! [`crate::batch::BatchConfig::new`] / [`crate::batch::BatchConfig::with_max_bytes`]
-//! はすでに検証済みの `usize` を受け取るが、CLI 引数・宣言的設定ファイル
-//! （TOML 等）の値は文字列として届く。文字列は `usize` では表現できない
-//! 形（負数・空文字・非数値・桁あふれ）を取りうるため、その検証は本モジュール
-//! が担う（[`parse_batch_size`]）。範囲（`1..=MAX_BATCH_SIZE`）自体の検証は
-//! 二重に持たず [`crate::batch::BatchConfig::new`] へ委譲する。
+//! は検証済みの `usize` を受け取るが、CLI 引数・宣言的設定ファイル
+//! （TOML 等）の値は文字列として届き、負数・空文字・非数値・桁あふれを
+//! 取りうる。その検証は本モジュールが担う（[`parse_batch_size`]）。範囲
+//! （`1..=MAX_BATCH_SIZE`）の検証は二重に持たず [`crate::batch::BatchConfig::new`]
+//! へ委譲する。
 //!
-//! [`WritebackSettings`] は、バッチ write-back サーバーが 1 接続を処理する
-//! ために必要な 2 つの値——[`crate::batch::BatchConfig`]（`serve_connection`
-//! 用）と [`crate::recv_limits::ReceiveLimits`]（`UdsServer::bind` 用）——を
-//! 単一の設定値から導く。[`crate::server::UdsServer::bind`] と
-//! [`crate::writeback::serve_connection`] はそれぞれ `ReceiveLimits` /
-//! `BatchConfig` を直接受け取る独立した公開関数のままである（他の
-//! トランスポート・テストダブルから汎用に呼べる必要があるため）。
+//! [`WritebackSettings`] は、1 接続の処理に要る [`crate::batch::BatchConfig`]
+//! （`serve_connection` 用）と [`crate::recv_limits::ReceiveLimits`]
+//! （`UdsServer::bind` 用）を単一の設定値から導く。[`crate::server::UdsServer::bind`]
+//! と [`crate::writeback::serve_connection`] は、他のトランスポート・テスト
+//! ダブルから汎用に呼べるよう、それぞれ `ReceiveLimits` / `BatchConfig` を
+//! 直接受け取る独立した公開関数のままである。
 //!
 //! [`WritebackSettings::batch_config`] / [`WritebackSettings::receive_limits`]
-//! を個別に呼んで別々の変数へ渡すだけでは、呼び出し側の実装ミスで異なる
-//! [`WritebackSettings`] 由来の値を渡してしまう経路を型で防げない
-//! （#78 codex レビュー指摘）。過去の実装は [`WritebackSettings::bind`] /
-//! `serve_connection` という「同じ `&WritebackSettings` から呼ぶことを推奨する」
-//! 独立メソッドの対でこれに応えようとしたが、2 つの独立したメソッドである
-//! 以上、呼び出し側は `settings_a.bind(...)` で得たサーバー・接続を
-//! `settings_b` 側の呼び出しへ渡すことができてしまい、値の対応を型で保証
-//! できていなかった（#1115 codex 再指摘）。
-//!
-//! これを閉じるため、[`WritebackSettings::bind`] は素の [`UdsServer`] では
-//! なく設定を保持し続けるラッパー [`BoundWriteback`] を返す。
-//! [`BoundWriteback::accept`] が返す [`BoundConnection`] も同じ設定を保持し、
-//! バッチ集約に使う [`crate::batch::BatchConfig`] は
-//! [`BoundConnection::serve`] の呼び出し側が値として渡すのではなく、その
-//! 接続が生まれた [`WritebackSettings`] から常に取り出される。したがって、
-//! 別の [`WritebackSettings`] 由来の `BatchConfig` を混ぜて渡す経路がそもそも
-//! 存在しない（値を渡す引数自体がない）。`UdsServer::bind` /
-//! `crate::writeback::serve_connection` を直接呼ぶ経路（[`BoundWriteback`] /
-//! [`BoundConnection`] を経由しない呼び出し）は本型の保証範囲外であり、
-//! 呼び出し側が値の対応を保つ責任を負う。
+//! を個別に呼ぶだけでは、異なる設定由来の値を渡す実装ミスを型で防げない。
+//! そのため [`WritebackSettings::bind`] は素の [`UdsServer`] ではなく設定を
+//! 保持するラッパー [`BoundWriteback`] を返し、[`BoundWriteback::accept`] が
+//! 返す [`BoundConnection`] も同じ設定を保持する。[`BoundConnection::serve`]
+//! は接続が生まれた [`WritebackSettings`] から [`crate::batch::BatchConfig`]
+//! を取り出し、値を渡す引数自体がないため別設定由来の値を混ぜられない。
+//! `UdsServer::bind` / `crate::writeback::serve_connection` を直接呼ぶ経路は
+//! 本型の保証範囲外で、呼び出し側が値の対応を保つ責任を負う。
 //!
 //! # 呼び出し文脈
-//! 実際の CLI バイナリ（`fandhe-container`）から `--batch-size` の値を受け取り
+//! CLI バイナリ（`fandhe-container`）から `--batch-size` の値を受け取り
 //! [`WritebackSettings::from_batch_size_arg`] へ渡す配線は TASK-79（`crates/cli`）
-//! の責務であり、本モジュールはその手前の「文字列 → 検証済み設定」までを
-//! 提供する（REPAIR-3: 実装済みを装わない。CLI バイナリ自体はまだない）。
-//! TOML 等の宣言的設定ファイル（CLI-4・TASK-82）からの読み込みも同様に
-//! 対象外だが、そのキー名として [`BATCH_SIZE_SETTING_KEY`] を予約する。
+//! の責務で、本モジュールは「文字列 → 検証済み設定」までを提供する
+//! （REPAIR-3: CLI バイナリ自体はまだない）。TOML 等の宣言的設定ファイル
+//! （CLI-4・TASK-82）からの読み込みも対象外で、キー名として
+//! [`BATCH_SIZE_SETTING_KEY`] を予約する。
 //!
 //! `max_bytes`（バッチの累積バイト数上限）の CLI / 設定値（`--batch-bytes` 相当）は
-//! 対象外（REPAIR-3）。一方、未フラッシュ滞留量の上限（IO-10・TASK-16.2・#91）は
+//! 対象外（REPAIR-3）。未フラッシュ滞留量の上限（IO-10・TASK-16.2）は
 //! [`WritebackSettings::with_unflushed_limit`] と [`parse_unflushed_limit`]
 //! （オプション名 [`UNFLUSHED_MAX_FRAMES_OPTION`]・[`UNFLUSHED_MAX_BYTES_OPTION`]、
 //! 設定キー [`UNFLUSHED_MAX_FRAMES_SETTING_KEY`]・[`UNFLUSHED_MAX_BYTES_SETTING_KEY`]）で
@@ -91,14 +77,13 @@ pub const UNFLUSHED_MAX_BYTES_SETTING_KEY: &str = "unflushed_max_bytes";
 pub const MAX_UNFLUSHED_ARG_LEN: usize = 20;
 
 /// [`parse_batch_size`] がパースを試みる前に検査する入力文字列長の上限
-/// （P0: 無制限確保による DoS の防止。security.md「長さ・件数を上限検証
+/// （無制限確保による DoS の防止。security.md「長さ・件数を上限検証
 /// してからアロケーションに使う」）。
 ///
-/// `u64::MAX`（20 桁）を表現できる余裕を持たせつつ、それより極端に長い
-/// 数字列（例: 1 MiB の `'0'` の連続）を `usize::from_str` へ渡す前に
-/// 弾く。バッチサイズは高々 [`crate::batch::MAX_BATCH_SIZE`]（4 桁）までしか
-/// 有効にならないが、桁あふれを検出するには一旦妥当な長さまでのパースを
-/// 許す必要があるため、10 進数の上限桁数を基準に取る。
+/// `u64::MAX`（20 桁）を表現できる余裕を持たせつつ、極端に長い数字列
+/// （例: 1 MiB の `'0'` の連続）を `usize::from_str` へ渡す前に弾く。
+/// バッチサイズは高々 [`crate::batch::MAX_BATCH_SIZE`]（4 桁）までしか有効に
+/// ならないが、桁あふれを検出するため 10 進数の上限桁数を基準に取る。
 pub const MAX_BATCH_SIZE_ARG_LEN: usize = 20;
 
 /// `--batch-size`（または同等の設定値）の文字列を検証済み [`BatchConfig`] へ
@@ -184,7 +169,7 @@ fn parse_decimal_u64(value: &str, what: &'static str) -> Result<u64, IoError> {
 
 /// 未フラッシュ滞留量の上限の文字列（`--unflushed-max-frames` /
 /// `--unflushed-max-bytes` 相当）を検証済み [`UnflushedLimit`] へ変換する
-/// （IO-10・TASK-16.2・#91）。`None` の項目は既定値のまま。
+/// （IO-10・TASK-16.2）。`None` の項目は既定値のまま。
 ///
 /// 形式は [`parse_batch_size`] と同じ 10 進 ASCII 数字のみ。範囲（`1..=MAX_UNFLUSHED_MAX_*`）
 /// の検証は [`UnflushedLimit::new`] に委譲する。エラーはすべて
@@ -218,15 +203,12 @@ impl FromStr for BatchConfig {
 ///
 /// [`crate::writeback::serve_connection`] が使う [`BatchConfig`] と、
 /// [`crate::server::UdsServer::bind`] が使う [`ReceiveLimits`] を同じ内部値
-/// から導く。両者を別々に構築して渡すと、呼び出し側の実装ミスで異なる
-/// バッチサイズを受信ゲートと集約ロジックへ与えてしまえる（REPAIR-2）ため、
-/// [`Self::bind`] → [`BoundWriteback::accept`] → [`BoundConnection::serve`]
-/// という組み合わせ入口を経由することを推奨する（この経路だけが型で
-/// 不整合を防げる。モジュール doc 参照）。`Self::serve_connection` という
-/// 独立メソッドは存在しない（#1115 codex レビュー指摘対応: 過去の設計案の
-/// 名残りで doc がこの経路を指していたが実装と食い違っていたため修正）。
-/// [`Self::batch_config`] / [`Self::receive_limits`] は、外部の
-/// `UdsServer::bind` 呼び出しと組み合わせるなど、値だけを取り出したい
+/// から導く。両者を別々に構築すると異なるバッチサイズを受信ゲートと集約
+/// ロジックへ与えてしまえる（REPAIR-2）ため、[`Self::bind`] →
+/// [`BoundWriteback::accept`] → [`BoundConnection::serve`] という組み合わせ
+/// 入口を経由することを推奨する（この経路だけが型で不整合を防げる。
+/// モジュール doc 参照）。[`Self::batch_config`] / [`Self::receive_limits`] は、
+/// 外部の `UdsServer::bind` 呼び出しと組み合わせるなど、値だけを取り出したい
 /// 呼び出し元向けに残す。
 ///
 /// 未フラッシュ滞留量の上限（[`UnflushedLimit`]。IO-10・TASK-16.2）も保持し、
@@ -286,7 +268,7 @@ impl WritebackSettings {
     }
 
     /// [`crate::server::UdsServer::bind`] を、自身の [`Self::receive_limits`]
-    /// で呼ぶ組み合わせ入口（TASK-13.3・#78・#1115 codex レビュー指摘対応）。
+    /// で呼ぶ組み合わせ入口（TASK-13.3）。
     ///
     /// 素の [`UdsServer`] ではなく、bind に使った設定を保持し続ける
     /// [`BoundWriteback`] を返す。[`BoundWriteback::accept`] が返す
@@ -315,7 +297,7 @@ impl Default for WritebackSettings {
 }
 
 /// [`WritebackSettings::bind`] が返す、bind に使った設定を保持し続ける
-/// [`UdsServer`] のラッパー（TASK-13.3・#1115 codex レビュー指摘対応）。
+/// [`UdsServer`] のラッパー（TASK-13.3）。
 ///
 /// [`Self::accept`] が返す [`BoundConnection`] も同じ [`WritebackSettings`]
 /// を引き継ぐため、[`BoundConnection::serve`] は別の `WritebackSettings` 由来の
@@ -350,10 +332,7 @@ impl<O: ServerObserver> BoundWriteback<O> {
     }
 
     /// `bind`（[`WritebackSettings::bind`]）で渡した観測フックを
-    /// 参照する（[`crate::server::UdsServer::observer`] への委譲。#1115
-    /// Bugbot レビュー指摘対応: `BoundWriteback` が `UdsServer` を包む前は
-    /// 呼び出し側が `UdsServer::observer` を直接呼べたが、ラップしたことで
-    /// 経路が失われていた）。
+    /// 参照する（[`crate::server::UdsServer::observer`] への委譲）。
     pub fn observer(&self) -> &O {
         self.server.observer()
     }
@@ -361,14 +340,13 @@ impl<O: ServerObserver> BoundWriteback<O> {
     /// `bind`（[`WritebackSettings::bind`]）で渡した観測フックを
     /// 可変参照で取り出す（[`crate::server::UdsServer::observer_mut`] への
     /// 委譲）。[`crate::observe::JsonLinesServerObserver::drain_lines`] 等、
-    /// Accept イベントをためた行として取り出す操作に使う（#1115 Bugbot
-    /// レビュー指摘対応）。
+    /// Accept イベントをためた行として取り出す操作に使う。
     pub fn observer_mut(&mut self) -> &mut O {
         self.server.observer_mut()
     }
 
     /// [`crate::server::UdsServer::accept`] を呼び、返す接続へ bind に使った
-    /// 設定を引き継がせる（TASK-13.3・#1115 codex レビュー指摘対応）。
+    /// 設定を引き継がせる（TASK-13.3）。
     /// `timeout`・`conn_observer` の意味は
     /// [`crate::server::UdsServer::accept`] と同じ。
     pub fn accept<C: ServerObserver>(
@@ -385,8 +363,7 @@ impl<O: ServerObserver> BoundWriteback<O> {
 }
 
 /// [`BoundWriteback::accept`] が返す、accept 元の [`BoundWriteback`] と同じ
-/// 設定を保持し続ける [`UdsConnection`] のラッパー（TASK-13.3・#1115 codex
-/// レビュー指摘対応）。
+/// 設定を保持し続ける [`UdsConnection`] のラッパー（TASK-13.3）。
 ///
 /// [`Self::serve`] は保持している設定から導いた [`BatchConfig`] だけを使う
 /// ため、この接続を bind した [`WritebackSettings`] とは別の設定値を渡す経路が
@@ -415,22 +392,21 @@ impl<C: ServerObserver> BoundConnection<C> {
     }
 
     /// `accept`（[`BoundWriteback::accept`]）で渡した観測フックを
-    /// 参照する（[`crate::server::UdsConnection::observer`] への委譲。#1115
-    /// Bugbot レビュー指摘対応）。
+    /// 参照する（[`crate::server::UdsConnection::observer`] への委譲）。
     pub fn observer(&self) -> &C {
         self.conn.observer()
     }
 
     /// `accept`（[`BoundWriteback::accept`]）で渡した観測フックを
     /// 可変参照で取り出す（[`crate::server::UdsConnection::observer_mut`]
-    /// への委譲。#1115 Bugbot レビュー指摘対応）。
+    /// への委譲）。
     pub fn observer_mut(&mut self) -> &mut C {
         self.conn.observer_mut()
     }
 
     /// [`crate::writeback::serve_connection`] を、自身が保持する
-    /// [`WritebackSettings::batch_config`] で呼ぶ（TASK-13.3・#78・#1115
-    /// codex レビュー指摘対応）。呼び出し側は `BatchConfig` を渡さないため、
+    /// [`WritebackSettings::batch_config`] で呼ぶ（TASK-13.3）。呼び出し側は
+    /// `BatchConfig` を渡さないため、
     /// この接続を bind した設定とは異なる `BatchConfig` を混入させる経路が
     /// ない（モジュール doc 参照）。`sink`・`timeouts` の意味は
     /// [`crate::writeback::serve_connection`] と同じ。
@@ -586,7 +562,7 @@ mod tests {
         );
     }
 
-    /// IO-1・TASK-13.3・REPAIR-2・#78 codex レビュー指摘対応:
+    /// IO-1・TASK-13.3・REPAIR-2:
     /// `WritebackSettings::bind` が `UdsServer::bind` へ渡す `ReceiveLimits` は
     /// 同じ `self` の `receive_limits()` と一致する（bind に別設定を渡す経路が
     /// 無いことを、実際に `UdsServer` を組み立てて確認する）。
@@ -596,7 +572,7 @@ mod tests {
         let settings =
             WritebackSettings::from_batch_size_arg("8").expect("8 must be a valid batch size");
 
-        // 残骸の socket の上で bind が失敗しないよう、連番・作成前削除・0700 の補助を使う（REPAIR-12・#3375）。
+        // 残骸の socket の上で bind が失敗しないよう、連番・作成前削除・0700 の補助を使う（REPAIR-12）。
         let dir = crate::test_root::test_root("fcu-settings-bind-test", "bind");
         let path = dir.join("sock");
 
@@ -608,13 +584,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// IO-1・TASK-13.3・REPAIR-2・#1115 codex レビュー指摘対応:
+    /// IO-1・TASK-13.3・REPAIR-2:
     /// [`BoundConnection::serve`] は `BatchConfig` を引数として受け取らず、
-    /// 常に自身が保持する [`WritebackSettings::batch_config`] を使う。以前は
-    /// フェイクトランスポートで「`config` をすり替えて呼べないこと」を実行時
-    /// に確認していたが、現在の設計では `serve` に `config` を渡す引数自体が
-    /// 無いため、その確認は型検査（コンパイルが通ること自体）に置き換わった
-    /// （`settings.batch_config()`・`settings.receive_limits()` の整合は
+    /// 常に自身が保持する [`WritebackSettings::batch_config`] を使う。`serve` に
+    /// `config` を渡す引数自体が無いため、確認は型検査（コンパイルが通ること
+    /// 自体）で行う（`settings.batch_config()`・`settings.receive_limits()` の整合は
     /// [`io1_writeback_settings_receive_limits_matches_batch_config`]、実際の
     /// UDS 経由の bind → accept → serve の一気通貫は
     /// `crates/io/tests/settings.rs` の `unix::run_batch_size_case` が担う）。

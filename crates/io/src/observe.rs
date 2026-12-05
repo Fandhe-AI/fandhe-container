@@ -1,36 +1,34 @@
 //! [`crate::client::PipelineClient::send`] の送信イベントを観測する仕組み
-//! （TASK-12.1・#73 codex 指摘対応。P1・REPAIR-4・REPAIR-5）。
+//! （TASK-12.1・REPAIR-4・REPAIR-5）。
 //!
 //! [`crate::client::SendMetrics`]（[`crate::client::PipelineClient::metrics`] で参照）は
 //! プロセス内の集計値を保持するだけで、外部のログ・メトリクス基盤への出力を持たない。
 //! 呼び出し元が `metrics()` を明示的に読み出さない限り、送信失敗や上限到達を観測
-//! できないという codex レビュー指摘（base 側 AGENTS.md の可観測性要件・REPAIR-4）に
-//! 対応するため、本モジュールは送信 1 回ごとのイベントを [`SendObserver`] へ同期的に
-//! 通知する仕組みと、その既定実装として送信イベントを JSON Lines（1 イベント 1 行）へ
-//! 変換して上限付きのメモリ内キューへためる [`JsonLinesSendObserver`] を提供する。
+//! できないため（可観測性要件・REPAIR-4）、本モジュールは送信 1 回ごとのイベントを
+//! [`SendObserver`] へ同期的に通知する仕組みと、その既定実装として送信イベントを
+//! JSON Lines（1 イベント 1 行）へ変換して上限付きのメモリ内キューへためる
+//! [`JsonLinesSendObserver`] を提供する。
 //! [`SendMetrics`](crate::client::SendMetrics) を置き換えるものではなく、その補完
 //! （外部出力用のフック）として使う。
 //!
-//! # `on_send` はブロックしてはならない（REPAIR-5。codex 再指摘対応）
+//! # `on_send` はブロックしてはならない（REPAIR-5）
 //!
 //! [`SendObserver::on_send`] は [`crate::client::PipelineClient::send`] という送信経路
-//! から同期で呼ばれる。旧実装の [`JsonLinesSendObserver`] は `on_send` の中で任意の
-//! `Write` へ同期的に `write_all`・`flush` していたが、満杯の pipe など書き込み先が
-//! ブロックする状況では `send` そのものが無期限に停止しかねず、
-//! [`crate::transport::IoTimeout`] でも打ち切れない（REPAIR-5 違反）。本モジュールの
+//! から同期で呼ばれる。`on_send` の中で任意の `Write` へ同期的に `write_all`・`flush`
+//! すると、満杯の pipe など書き込み先がブロックする状況で `send` そのものが無期限に
+//! 停止しかねず、[`crate::transport::IoTimeout`] でも打ち切れない（REPAIR-5 違反）。
 //! [`JsonLinesSendObserver`] は `on_send` の中では `VecDeque` へ積むだけにとどめ、
 //! 実際の書き出しは呼び出し元が任意のタイミング・スレッドで
 //! [`JsonLinesSendObserver::drain_lines`] を呼んで取り出した行を自前の `Write` 先へ
 //! 書く（送信経路の外に I/O を分離する）。
 //!
-//! # `drain_lines` は I/O をしない（codex/bugbot 再指摘対応）
+//! # `drain_lines` は I/O をしない
 //!
-//! 旧実装が持っていた `drain_into`（`Write` へ直接書き出す API）は、途中の
-//! `write_all` が部分書き込みで失敗した場合に呼び出し元が同じ行を再送すると
-//! 行が重複し、失敗した行を諦めると欠落するという再試行不能な状態を生んでいた。
-//! 本モジュールは書き出し・部分書き込み時の再試行を本型の責務から外し、
-//! [`JsonLinesSendObserver::drain_lines`] がキューを空にして完全な行（改行を含まない
-//! JSON 文字列）の `Vec` を返すところまでに留める。書き出し・再試行の実装は
+//! `Write` へ直接書き出す API は、途中の `write_all` が部分書き込みで失敗した場合に
+//! 呼び出し元が同じ行を再送すると行が重複し、失敗した行を諦めると欠落するという
+//! 再試行不能な状態を生む。そのため書き出し・部分書き込み時の再試行は本型の責務から
+//! 外し、[`JsonLinesSendObserver::drain_lines`] はキューを空にして完全な行（改行を
+//! 含まない JSON 文字列）の `Vec` を返すところまでに留める。書き出し・再試行の実装は
 //! 呼び出し元が自分の `Write` 先の性質（ファイル・ソケット等）に応じて行う。
 
 use std::collections::VecDeque;
@@ -42,14 +40,14 @@ use crate::client::{AckOutcome, SendOutcome};
 use crate::error::{IoError, IoErrorCode};
 use crate::protocol::FrameKind;
 
-/// [`crate::client::PipelineClient::send`] 1 回分の送信イベント（TASK-12.1・#73
-/// codex 指摘対応。P1・REPAIR-4・REPAIR-5 P0 再指摘対応）。
+/// [`crate::client::PipelineClient::send`] 1 回分の送信イベント（TASK-12.1・
+/// REPAIR-4・REPAIR-5）。
 ///
 /// [`crate::client::SendMetrics`] が集計している事象（結果種別・所要時間）と対応させ、
 /// 送信対象のフレーム種別・失敗時のエラー詳細も併せて持つ。将来フィールドを
 /// 追加できるよう `#[non_exhaustive]` にする（REPAIR-3）。
 ///
-/// # 借用型である理由（#73 P0 再指摘対応。REPAIR-5「不安全な設計」観点）
+/// # 借用型である理由（REPAIR-5「不安全な設計」観点）
 ///
 /// `error` の `message`（[`SendEventError::message`]）は呼び出し元
 /// （`crate::client::PipelineClient::notify`）がすでに保持している
@@ -78,8 +76,7 @@ pub struct SendEvent<'a> {
 }
 
 /// 件数・破棄数等の要約のみを出す手書きの `Debug`。`message` は
-/// [`fmt::Debug`] for [`SendEventError`] へ委譲し、全量をダンプしない
-/// （#73 P0 再指摘対応）。
+/// [`fmt::Debug`] for [`SendEventError`] へ委譲し、全量をダンプしない。
 impl fmt::Debug for SendEvent<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SendEvent")
@@ -91,9 +88,9 @@ impl fmt::Debug for SendEvent<'_> {
     }
 }
 
-/// [`SendEvent::error`] が保持する失敗詳細（TASK-12.1・#73 codex 指摘対応。P1）。
+/// [`SendEvent::error`] が保持する失敗詳細（TASK-12.1）。
 ///
-/// # 借用は呼び出し中のみ有効（#73 P0 再指摘対応。REPAIR-5）
+/// # 借用は呼び出し中のみ有効（REPAIR-5）
 ///
 /// `message` は [`crate::error::IoError::message`] を複製せず借用する。
 /// untrusted な相手側（トランスポートの先）由来の文字列を含みうる。`IoError` 由来
@@ -114,7 +111,7 @@ pub struct SendEventError<'a> {
 }
 
 /// ためた `message` を無制限に出さないよう、長さと切り詰め済みの先頭のみを出す
-/// 手書きの `Debug`（#73 P0 再指摘対応。`{:?}` 経由で全量が出力される経路を防ぐ。
+/// 手書きの `Debug`（`{:?}` 経由で全量が出力される経路を防ぐ。
 /// `truncate_message_bytes` を再利用する）。
 impl fmt::Debug for SendEventError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -129,7 +126,7 @@ impl fmt::Debug for SendEventError<'_> {
 }
 
 /// [`crate::client::PipelineClient::recv_ack`] 1 回分の ACK 受信イベント
-/// （TASK-12.2・#74 codex 指摘対応。P1・REPAIR-4）。
+/// （TASK-12.2・REPAIR-4）。
 ///
 /// [`SendEvent`] の ACK 受信版で、[`crate::client::AckMetrics`] が集計している
 /// 事象（結果種別・所要時間）と対応させる。[`SendEvent`] と同様に将来フィールドを
@@ -152,8 +149,7 @@ pub struct AckEvent<'a> {
     /// （[`AckOutcome::RejectedPoisoned`]・[`AckOutcome::RejectedNoInFlight`]・
     /// [`AckOutcome::TransportFailure`]・[`AckOutcome::RejectedInvalidPayload`]）
     /// では種別が確定していないため `None` になる。それ以外（送信順照合以降の
-    /// 分岐・成功）は必ず `Some` になる（TASK-12.2・#74 codex P1 再指摘対応。
-    /// IO-1・IO-2・REPAIR-4:
+    /// 分岐・成功）は必ず `Some` になる（TASK-12.2・IO-1・IO-2・REPAIR-4:
     /// 通常のバッファリング ACK と永続化保証の FlushAck を構造化ログ／観測
     /// イベントから区別できるようにする）。
     pub ack_kind: Option<FrameKind>,
@@ -165,7 +161,7 @@ pub struct AckEvent<'a> {
     /// 成功時は `None`。
     pub error: Option<AckEventError<'a>>,
     /// `outcome` が [`AckOutcome::Rejected`]（Nack による要求単位の拒否）のときの
-    /// code・reason（F13。#3162）。それ以外は `None`。自由文字列は持たない。
+    /// code・reason（F13）。それ以外は `None`。自由文字列は持たない。
     pub rejected: Option<RejectedRequest>,
 }
 
@@ -182,7 +178,7 @@ impl fmt::Debug for AckEvent<'_> {
     }
 }
 
-/// [`AckEvent::error`] が保持する失敗詳細（TASK-12.2・#74 codex 指摘対応。P1）。
+/// [`AckEvent::error`] が保持する失敗詳細（TASK-12.2）。
 ///
 /// 借用の契約は [`SendEventError`] と同じ（呼び出し中のみ有効。REPAIR-5）。
 #[derive(Clone, PartialEq, Eq)]
@@ -210,8 +206,7 @@ impl fmt::Debug for AckEventError<'_> {
 
 /// [`crate::client::PipelineClient::send`] の送信イベントと
 /// [`crate::client::PipelineClient::recv_ack`] の ACK 受信イベントを受け取る
-/// 観測フック（TASK-12.1・#73／TASK-12.2・#74 codex 指摘対応。P1・REPAIR-4・
-/// REPAIR-5）。
+/// 観測フック（TASK-12.1・TASK-12.2・REPAIR-4・REPAIR-5）。
 ///
 /// 呼び出しは送信・ACK 受信のたびに同期的・単一スレッドで行われる
 /// （[`crate::client::PipelineClient`] 自体が `&mut self` を要求し単一スレッド
@@ -234,20 +229,18 @@ impl fmt::Debug for AckEventError<'_> {
 /// 扱いで、`O: Debug` を実装した具象型のみが `PipelineClient` の `Debug` を使える）。
 pub trait SendObserver: Send {
     /// 1 回の送信イベントを通知する。`event` は呼び出し中のみ有効な借用
-    /// （[`SendEvent`] のドキュメント参照。#73 P0 再指摘対応）。
+    /// （[`SendEvent`] のドキュメント参照）。
     fn on_send(&mut self, event: &SendEvent<'_>);
 
-    /// 1 回の ACK 受信イベントを通知する（TASK-12.2・#74 codex 指摘対応。P1・
-    /// REPAIR-4）。`event` は呼び出し中のみ有効な借用（[`AckEvent`] のドキュメント
-    /// 参照）。
+    /// 1 回の ACK 受信イベントを通知する（TASK-12.2・REPAIR-4）。`event` は呼び出し中のみ
+    /// 有効な借用（[`AckEvent`] のドキュメント参照）。
     ///
-    /// # 既定実装を持たない理由（#74 P1 再指摘対応）
+    /// # 既定実装を持たない理由
     ///
-    /// 過去のリビジョンは本メソッドに no-op の既定実装を用意していたが、
-    /// `on_send` のみを実装した既存の観測フックへ暗黙に `PipelineClient` を
-    /// 渡すと `recv_ack` の成功・失敗イベントが無言で失われ、AGENTS.md の
+    /// no-op の既定実装を置くと、`on_send` のみを実装した観測フックへ暗黙に
+    /// `PipelineClient` を渡したとき `recv_ack` の成功・失敗イベントが無言で失われ、
     /// 可観測性要件（REPAIR-4）を満たせなくなる（ACK 観測の欠落を呼び出し元が
-    /// 検知する手段がなかった）。本 crate 内の実装（[`NoopSendObserver`]・
+    /// 検知する手段がない）。本 crate 内の実装（[`NoopSendObserver`]・
     /// [`JsonLinesSendObserver`]）はいずれも本メソッドを明示的に実装しており、
     /// コンパイル時にオーバーライド漏れを検出できる本方式のほうが安全側
     /// （fail-closed）である。観測を意図的に不要とする実装は
@@ -258,7 +251,7 @@ pub trait SendObserver: Send {
 /// 何もしない実装（観測しない場合に呼び出し元が
 /// [`crate::client::PipelineClient::new`] へ明示的に渡す。`PipelineClient::new`
 /// は観測フックを必須引数として要求するため、暗黙の既定として選ばれることはない。
-/// TASK-12.1・#73 codex 再指摘対応。P1・REPAIR-4）。
+/// TASK-12.1・REPAIR-4）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NoopSendObserver;
 
@@ -269,7 +262,7 @@ impl SendObserver for NoopSendObserver {
 }
 
 /// [`JsonLinesSendObserver::new`]（既定容量）が使う、ためられる JSON 行数の既定値
-/// （TASK-12.1・#73 codex 再指摘対応。P1・REPAIR-5）。
+/// （TASK-12.1・REPAIR-5）。
 pub const DEFAULT_SEND_LOG_CAPACITY: usize = 1024;
 
 /// [`JsonLinesSendObserver::with_capacity`] が受理する容量の最大値。無制限確保を
@@ -279,7 +272,7 @@ pub const MAX_SEND_LOG_CAPACITY: usize = 65536;
 /// [`JsonLinesSendObserver::new`] は検証付きコンストラクタ（[`JsonLinesSendObserver::with_capacity`]）
 /// を経由しないため、[`DEFAULT_SEND_LOG_CAPACITY`] 自体が
 /// [`JsonLinesSendObserver::with_capacity`] の検証範囲（`1..=MAX_SEND_LOG_CAPACITY`）に
-/// 収まることをコンパイル時に保証する（初回レビュー Low 指摘対応。REPAIR-5）。
+/// 収まることをコンパイル時に保証する（REPAIR-5）。
 const _: () = assert!(
     DEFAULT_SEND_LOG_CAPACITY > 0 && DEFAULT_SEND_LOG_CAPACITY <= MAX_SEND_LOG_CAPACITY,
     "DEFAULT_SEND_LOG_CAPACITY は with_capacity の検証範囲（1..=MAX_SEND_LOG_CAPACITY）を \
@@ -287,7 +280,7 @@ const _: () = assert!(
 );
 
 /// [`SendEventError::message`] をエンコードする際に許容する最大バイト数
-/// （codex P0 再指摘対応。security.md「不安全な設計」観点）。
+/// （security.md「不安全な設計」観点）。
 ///
 /// `capacity`（行数上限）だけでは、1 行あたりのメッセージが巨大な場合に
 /// キュー全体のメモリ使用量が無制限に膨らみうる。エンコード前にこの長さで
@@ -295,14 +288,14 @@ const _: () = assert!(
 pub const MAX_SEND_LOG_MESSAGE_BYTES: usize = 512;
 
 // `IoError` 側の上限で切られたメッセージ（文字境界調整で最大 3 バイト減る）が観測ログでも
-// 必ず `message_truncated: true` になるよう、観測ログ側の上限より大きく保つ（#1116）。
+// 必ず `message_truncated: true` になるよう、観測ログ側の上限より大きく保つ。
 const _: () = assert!(
     crate::error::MAX_IO_ERROR_MESSAGE_BYTES - 3 > MAX_SEND_LOG_MESSAGE_BYTES,
     "MAX_IO_ERROR_MESSAGE_BYTES は MAX_SEND_LOG_MESSAGE_BYTES より大きくなければならない"
 );
 
 /// [`JsonLinesSendObserver`] がためる JSON 行の合計バイト数の上限
-/// （codex P0 再指摘対応。security.md「不安全な設計」観点）。
+/// （security.md「不安全な設計」観点）。
 ///
 /// 行数上限（`capacity`）とは独立に、エンコード後の合計バイト数がこの値を
 /// 超える新規イベントは破棄する（drop-newest。[`JsonLinesSendObserver::dropped_count`]
@@ -334,8 +327,8 @@ const _: () = assert!(
      1 行の最大サイズが総バイト上限を超えてしまう"
 );
 
-/// 上限付きの JSON Lines バッファ（TASK-12.1・#73／TASK-13.2.1・#820 レビュー
-/// 指摘対応。P1・REPAIR-4・REPAIR-5）。
+/// 上限付きの JSON Lines バッファ（TASK-12.1・TASK-13.2.1・
+/// REPAIR-4・REPAIR-5）。
 ///
 /// [`JsonLinesSendObserver`] と [`JsonLinesServerObserver`] が共通で使う
 /// 「行数上限・合計バイト数上限に達したら新規イベント側を破棄する」ロジックを
@@ -355,7 +348,7 @@ const _: () = assert!(
 /// # 順序番号
 /// 各行は呼び出し元が付けた順序番号（`u64`）と組で保持する。
 /// [`JsonLinesServerObserver`] が通常枠と監査枠の 2 本の本型を到着順に
-/// マージするために使う（SEC-4・#820 codex P0 指摘対応）。
+/// マージするために使う（SEC-4）。
 /// [`JsonLinesSendObserver`] は 1 本しか持たないため常に `0` を渡し、
 /// 順序番号を使わない。
 struct BoundedJsonLines {
@@ -450,8 +443,8 @@ impl BoundedJsonLines {
     /// 行数上限に達していないか確認し、達していなければ `encode` を呼んで
     /// エンコードしたうえで、合計バイト数の上限チェックのうえキューへ積む
     /// （[`JsonLinesSendObserver`]・[`JsonLinesServerObserver`] の各 `on_*` 実装が
-    /// 共有する。TASK-12.2・#74／TASK-13.2.1・#820 codex・reviewer 指摘対応。
-    /// P1・REPAIR-4・REPAIR-5）。
+    /// 共有する。TASK-12.2・TASK-13.2.1・
+    /// REPAIR-4・REPAIR-5）。
     ///
     /// `encode` を遅延評価にするのは、行数上限に達している場合はエンコード
     /// 自体を省くため。満杯・合計バイト数超過時は新規イベントを破棄し（最古の
@@ -462,7 +455,7 @@ impl BoundedJsonLines {
     ///
     /// 戻り値は積めた場合 `true`、破棄した場合（行数上限・合計バイト数上限の
     /// いずれでも）`false`。[`JsonLinesServerObserver`] の監査枠は `false` の
-    /// ときに行を捨てず集約レコードへ合算する（SEC-4・#820 codex P0 指摘対応）。
+    /// ときに行を捨てず集約レコードへ合算する（SEC-4）。
     /// `seq` は行と組で保持する順序番号（本型の doc「順序番号」節参照）。
     fn push_encoded_line(&mut self, seq: u64, encode: impl FnOnce() -> String) -> bool {
         if self.lines.len() >= self.capacity {
@@ -470,15 +463,14 @@ impl BoundedJsonLines {
             return false;
         }
         let mut encoded = encode();
-        // 行数上限とは独立に、合計バイト数の上限も守る（codex P0 再指摘対応）。
+        // 行数上限とは独立に、合計バイト数の上限も守る。
         // 巨大な `message` が連続しても、キューの総メモリ使用量を有界に保つ。
         if self.total_bytes.saturating_add(encoded.len()) > self.max_bytes {
             self.dropped = self.dropped.saturating_add(1);
             return false;
         }
         // `format!` は償却つきで伸ばすため容量が長さを上回りうる。`total_bytes` が
-        // 数える長さと実際の確保量を一致させるため、積む前に余剰容量を返す
-        // （#820 codex P0 指摘〔確保容量が検証済みの長さを超える〕と同じ観点）。
+        // 数える長さと実際の確保量を一致させるため、積む前に余剰容量を返す。
         encoded.shrink_to_fit();
         self.total_bytes += encoded.len();
         self.lines.push_back((seq, encoded));
@@ -487,8 +479,8 @@ impl BoundedJsonLines {
 }
 
 /// [`SendEvent`] を JSON Lines（1 イベント 1 行）へ変換し、上限付きのメモリ内
-/// バッファ（`BoundedJsonLines`）へためる既定実装（TASK-12.1・#73 codex
-/// 再指摘対応。P1・REPAIR-4・REPAIR-5・ERR-1 の構造化 `code` / `message` 形式）。
+/// バッファ（`BoundedJsonLines`）へためる既定実装（TASK-12.1・
+/// REPAIR-4・REPAIR-5・ERR-1 の構造化 `code` / `message` 形式）。
 ///
 /// 出力キーは英語 snake_case 固定（`event`・`kind`・`outcome`・`reason`・`code`・
 /// `message`・`message_truncated`・`latency_us`）。`event` は常に `"io_send"`、
@@ -497,7 +489,7 @@ impl BoundedJsonLines {
 /// snake_case 名）・`code`（ERR-1 文字列）・`message`（[`MAX_SEND_LOG_MESSAGE_BYTES`]
 /// で切り詰め済み・エスケープ済みの文字列）を付与する。`message_truncated` は
 /// 切り詰めが発生した場合のみ `true` を付与し、発生しない場合はキー自体を省く。
-/// この形式は [`JsonLinesServerObserver`]（TASK-13.2.1・#820）の `io_server`
+/// この形式は [`JsonLinesServerObserver`]（TASK-13.2.1）の `io_server`
 /// イベントと共通の語彙を使う（両者のドキュメント参照）。
 ///
 /// # 依存を追加しない制約
@@ -507,14 +499,14 @@ impl BoundedJsonLines {
 /// （untrusted なトランスポート由来を含みうる）だけを `escape_json_string` で
 /// エスケープする。
 ///
-/// # `on_send` は I/O をしない（REPAIR-5。codex 再指摘対応）
-/// 旧実装は `on_send` の中で任意の `Write` へ同期的に書き込んでいたが、満杯の
+/// # `on_send` は I/O をしない（REPAIR-5）
+/// `on_send` の中で任意の `Write` へ同期的に書き込むと、満杯の
 /// pipe 等で送信経路（[`crate::client::PipelineClient::send`]）自体が無期限に
-/// ブロックしかねず、[`crate::transport::IoTimeout`] でも打ち切れなかった
+/// ブロックしかねず、[`crate::transport::IoTimeout`] でも打ち切れない
 /// （REPAIR-5 違反）。本実装は `on_send` の中では `BoundedJsonLines` へ積むだけに
 /// とどめ、実際の書き出しは呼び出し元が [`Self::drain_lines`] を呼んで取り出した
 /// 行を自分のタイミング・スレッドで書き出す（部分書き込み時の再試行も呼び出し元の
-/// 責務。codex/bugbot 再指摘対応）。
+/// 責務）。
 ///
 /// # 満杯時の扱い
 /// `BoundedJsonLines::push_encoded_line` のドキュメント参照（行数上限
@@ -660,8 +652,7 @@ fn escape_json_string(input: &str) -> String {
     escaped
 }
 
-/// `message` を [`MAX_SEND_LOG_MESSAGE_BYTES`] バイト以内へ切り詰める
-/// （codex P0 再指摘対応）。
+/// `message` を [`MAX_SEND_LOG_MESSAGE_BYTES`] バイト以内へ切り詰める。
 ///
 /// UTF-8 の文字境界を跨がないよう、上限に収まる最後の文字境界で切る（`str` の
 /// 添字アクセスで不正境界を指すと panic するため、`char_indices` で安全に判定
@@ -714,7 +705,7 @@ fn encode_send_event(event: &SendEvent<'_>) -> String {
 }
 
 /// [`AckOutcome`] の snake_case 名を返す（[`outcome_reason_str`] の ACK 版。
-/// TASK-12.2・#74 codex 指摘対応。P1・REPAIR-4）。
+/// TASK-12.2・REPAIR-4）。
 fn ack_outcome_reason_str(outcome: AckOutcome) -> &'static str {
     match outcome {
         AckOutcome::Success => "success",
@@ -731,14 +722,14 @@ fn ack_outcome_reason_str(outcome: AckOutcome) -> &'static str {
 }
 
 /// [`AckEvent`] を 1 行の JSON Lines 文字列へエンコードする（改行は含まない。
-/// [`encode_send_event`] の ACK 版。TASK-12.2・#74 codex 指摘対応。P1・REPAIR-4）。
+/// [`encode_send_event`] の ACK 版。TASK-12.2・REPAIR-4）。
 ///
 /// `event` フィールドは `io_send` と区別するため `"io_recv_ack"` を使う。
 /// フレーム種別（`kind`）は持たない（`recv_ack` はキューの先頭と対応付けるまで
 /// 送信時の種別が確定しないため。[`AckEvent`] のドキュメント参照）。
 /// `event.ack_kind` から `"ack_kind":"ACK",`／`"ack_kind":"FLUSH_ACK",` の
 /// 先頭カンマなし・末尾カンマありの断片を組み立てる（[`encode_ack_event`] 用の
-/// 共通処理。TASK-12.2・#74 codex P1 再指摘対応。IO-1・IO-2・REPAIR-4）。
+/// 共通処理。TASK-12.2・IO-1・IO-2・REPAIR-4）。
 ///
 /// `decode_ack` 前の早期拒否では種別が確定しない（[`AckEvent::ack_kind`] の
 /// ドキュメント参照）ため `None` の場合はフィールド自体を省く（空文字列を返す）。
@@ -750,7 +741,7 @@ fn ack_kind_json_fragment(ack_kind: Option<FrameKind>) -> String {
 }
 
 /// [`AckEvent`] を 1 行の JSON Lines 文字列へエンコードする（改行は含まない。
-/// [`encode_send_event`] の ACK 版。TASK-12.2・#74 codex 指摘対応。P1・REPAIR-4）。
+/// [`encode_send_event`] の ACK 版。TASK-12.2・REPAIR-4）。
 fn encode_ack_event(event: &AckEvent<'_>) -> String {
     let latency_us = event.latency.as_micros();
     let ack_kind = ack_kind_json_fragment(event.ack_kind);
@@ -811,7 +802,7 @@ fn encode_ack_event(event: &AckEvent<'_>) -> String {
 }
 
 /// [`crate::server::UdsServer`]・[`crate::server::UdsConnection`]
-/// （TASK-13.2.1・#820）が扱う 1 回の操作種別。
+/// （TASK-13.2.1）が扱う 1 回の操作種別。
 ///
 /// [`ServerEvent::op`] が示す操作で、将来 `Bind` 等を追加できるよう
 /// `#[non_exhaustive]` にする（REPAIR-3。現時点では bind は観測イベントを
@@ -826,29 +817,29 @@ pub enum ServerOp {
     /// [`crate::server::UdsConnection`] の [`crate::transport::FrameSender::send_frame`]。
     Send,
     /// [`crate::uds_client::UdsClientConnection::connect`]（クライアント側の接続。接続先の
-    /// uid の照合失敗を `RejectedPeerCredential` で通知する。IO-1・PLUG-12・SEC-4。#3165）。
+    /// uid の照合失敗を `RejectedPeerCredential` で通知する。IO-1・PLUG-12・SEC-4）。
     Connect,
 }
 
-/// [`ServerEvent::outcome`]（TASK-13.2.1・#820。P1-3 の poison 契約を
+/// [`ServerEvent::outcome`]（TASK-13.2.1。poison 契約を
 /// [`SendOutcome`] と同じ語彙で区別できるようにする）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ServerOutcome {
     /// 操作が成功した。
     Success,
-    /// [`crate::server::UdsConnection`] が P1-3 により失効済み（poison 済み）で
+    /// [`crate::server::UdsConnection`] が poison 契約により失効済み（poison 済み）で
     /// あるために拒否した（送受信自体をトランスポートへ渡さなかった早期拒否）。
     RejectedPoisoned,
     /// [`ServerOp::Accept`] が、接続元の peer credential 検証
-    /// （PLUG-12・security.md）に失敗した接続を拒否した（H1・#820
-    /// security-auditor 指摘対応。SEC-4「分離違反の試行は監査ログに記録する」）。
+    /// （PLUG-12・security.md）に失敗した接続を拒否した（SEC-4
+    /// 「分離違反の試行は監査ログに記録する」）。
     /// この拒否 1 件ごとに個別のイベントとして通知される（`crate::server`
     /// モジュール doc「peer credential の検証」節参照）ため、正常な接続が
     /// 最終的に成立しても、それまでの拒否の通知は取り消されない。通知を受けた
     /// 観測フックがそれをどう保持するかは実装による（既定実装の
     /// [`JsonLinesServerObserver`] は専用の監査枠に積み、あふれた分は集約行として
-    /// 残す。SEC-4・#820 codex P0 指摘対応）。
+    /// 残す。SEC-4）。
     RejectedPeerCredential,
     /// 上記以外の失敗（タイムアウト・プロトコル違反・`ReceiveLimits::admit` の
     /// 拒否・トランスポート層のエラー等）。
@@ -856,10 +847,10 @@ pub enum ServerOutcome {
 }
 
 /// [`crate::server::UdsServer`]・[`crate::server::UdsConnection`] の 1 回の
-/// 操作イベント（TASK-13.2.1・#820・reviewer/security-auditor 指摘対応。P1・
+/// 操作イベント（TASK-13.2.1・
 /// REPAIR-4・REPAIR-5）。
 ///
-/// [`SendEvent`]（TASK-12.1・#73）と同じ設計方針を UDS サーバー側へ適用した型で、
+/// [`SendEvent`]（TASK-12.1）と同じ設計方針を UDS サーバー側へ適用した型で、
 /// 借用・`Debug`・エラー詳細の扱いは [`SendEvent`] のドキュメントを参照
 /// （`error` は既存の [`SendEventError`] をそのまま再利用し、専用の型を新設
 /// しない）。将来フィールドを追加できるよう `#[non_exhaustive]` にする
@@ -888,13 +879,12 @@ pub struct ServerEvent<'a> {
     ///
     /// peer credential の検証失敗による再試行（[`ServerOutcome::RejectedPeerCredential`]）
     /// はこの件数には含めない。件数は [`Self::peer_credential_rejections`] で
-    /// 別に数える（H1・#820 security-auditor 指摘対応。`ConnectionAborted` は
+    /// 別に数える（`ConnectionAborted` は
     /// 相手の都合による一時的な切断であり、peer credential の不一致は
     /// SEC-4 の監査対象となる分離違反の試行であるため、混ぜずに区別する）。
     pub accept_aborted_retries: u32,
     /// [`ServerOp::Accept`] が peer credential の検証失敗
-    /// （[`ServerOutcome::RejectedPeerCredential`]）により再試行した回数（H1・
-    /// #820 security-auditor 指摘対応）。個々の拒否は
+    /// （[`ServerOutcome::RejectedPeerCredential`]）により再試行した回数。個々の拒否は
     /// [`ServerOutcome::RejectedPeerCredential`] のイベントとして 1 件ずつ
     /// 通知され、この累積件数は最終的な Accept の成功・失敗イベントにも載る。
     /// [`ServerOp::Recv`]・[`ServerOp::Send`] では常に `0`。
@@ -904,16 +894,16 @@ pub struct ServerEvent<'a> {
     /// bind 時点で取得・保存した自プロセスの実効 uid〔`crate::sys::effective_uid`〕と
     /// 不一致だった場合）。数値のみで秘密情報や
     /// untrusted な文字列を含まないため、message とは独立してそのまま観測
-    /// イベントへ載せてよい（H1・#820 security-auditor 指摘対応）。取得自体に
+    /// イベントへ載せてよい。取得自体に
     /// 失敗した場合・他の `op`/`outcome` では `None`。
     pub peer_uid: Option<u32>,
     /// vsock の [`ServerOutcome::RejectedPeerCredential`] の拒否で、接続元の CID が
     /// 取得できた場合の値（`crate::vsock` が accept した接続の CID が、bind 時に必須指定した
-    /// 期待 CID と不一致だった場合。PLUG-12 相当・SEC-4・#1119）。数値のみで untrusted な
+    /// 期待 CID と不一致だった場合。PLUG-12 相当・SEC-4）。数値のみで untrusted な
     /// 文字列を含まない。UDS・他の `op`/`outcome` では常に `None`。
     pub peer_cid: Option<u32>,
     /// 複数の操作を 1 件にまとめた集約イベントであれば、その集約値（件数・所要時間の
-    /// 合計。[`CoalescedServerEvents`] 参照。REPAIR-4・#1118）。通常の 1 操作 1 イベント
+    /// 合計。[`CoalescedServerEvents`] 参照。REPAIR-4）。通常の 1 操作 1 イベント
     /// では `None`。
     ///
     /// `Some` のとき、他のフィールドの意味は次のとおり変わる。
@@ -932,7 +922,7 @@ pub struct ServerEvent<'a> {
     pub error: Option<SendEventError<'a>>,
 }
 
-/// [`ServerEvent::coalesced`] の集約値（REPAIR-4・#1118）。
+/// [`ServerEvent::coalesced`] の集約値（REPAIR-4）。
 ///
 /// 分割後の送信側・受信側（[`crate::server::UdsSendHalf`]・
 /// [`crate::server::UdsRecvHalf`]）が共有する観測フックの保留キューがあふれた
@@ -981,53 +971,25 @@ impl fmt::Debug for ServerEvent<'_> {
     }
 }
 
-/// [`crate::server::UdsServer`]・[`crate::server::UdsConnection`] の accept・
-/// 送受信イベントを受け取る観測フック（TASK-13.2.1・#820。P1・REPAIR-4・
-/// REPAIR-5）。[`SendObserver`] の UDS サーバー版で、契約は同じ
-/// （[`SendObserver`] のドキュメント参照）。
+/// [`crate::server::UdsServer`]・[`crate::server::UdsConnection`] の accept・送受信イベントを受け取る観測フック
+/// （TASK-13.2.1・REPAIR-4・REPAIR-5）。[`SendObserver`] の UDS サーバー版で、契約は同じ。
 ///
-/// # 契約: ブロックする I/O をしてはならない（REPAIR-5）
-///
-/// `on_event` は accept・送信・受信経路（[`crate::server::UdsServer::accept`]・
-/// [`crate::transport::FrameSender::send_frame`]・
-/// [`crate::transport::FrameReceiver::recv_frame`] の [`crate::server::UdsConnection`]
-/// 実装）から同期で呼ばれる。ここでブロックする I/O を行うと、受付ループ・
-/// 送受信そのものが無期限に停止しかねず、[`crate::transport::IoTimeout`] でも
-/// 打ち切れない。実装はメモリ内へ積む・非ブロッキング操作のみに留め、実際の
-/// I/O は別経路（呼び出し元が明示的に呼ぶ drain API 等）へ分離すること
-/// （[`JsonLinesServerObserver`] を参照）。
-///
-/// # SEC-4（peer credential 拒否の監査記録）
-///
-/// [`ServerOutcome::RejectedPeerCredential`] のイベントは SEC-4「分離違反の
-/// 試行は監査ログに記録する」の対象である。本フックの実装は、このイベントを
-/// 黙って捨ててはならない（保持しきれない場合は、欠けたことが後から分かる
-/// 形で残す）。既定実装の [`JsonLinesServerObserver`] は専用の監査枠と集約行で
-/// これを満たす。永続的な監査ログへの配線は後続 sub-issue（要起票）で行う。
-///
-/// # `bind` は観測対象外
-///
-/// [`ServerOp`] は `Accept`・`Recv`・`Send` のみを持つ。
-/// [`crate::server::UdsServer::bind`] は本フックへ引き渡す前段階（構築時の
-/// 引数）であり、bind 自体の成功・失敗は観測イベントとして通知されない
-/// （bind 失敗時は観測フックの値ごと破棄される）。将来 bind を観測対象に
-/// 含める場合は `ServerOp` へバリアントを追加する（`#[non_exhaustive]`）。
-///
-/// # 全分岐で最終結果を 1 回通知する
-///
-/// [`crate::server::UdsServer::accept`]・[`crate::server::UdsConnection`] の
-/// 送受信は、成功・各種拒否（プロトコル違反・`ReceiveLimits::admit` の拒否・
-/// poison 済みでの拒否）・タイムアウトのすべての分岐で、最終結果のイベントを
-/// 1 回通知する（`crates/io/tests/server.rs` の結合試験で確認する）。送受信の
-/// 通知は 1 回の呼び出しにつき 1 回だけだが、accept は最終結果の前に peer
-/// credential 拒否 1 件ごとのイベント（[`ServerOutcome::RejectedPeerCredential`]）
-/// も通知するため、1 回の呼び出しで `1 + 拒否件数` 回呼ばれうる。
-///
-/// 例外として、分割後の送信側・受信側（[`crate::server::UdsSendHalf`]・
-/// [`crate::server::UdsRecvHalf`]）が共有する保留キューがあふれた場合は、あふれた
-/// 複数回の呼び出しの結果が `(op, kind, outcome, code)` ごとに 1 件の集約イベント
-/// （[`ServerEvent::coalesced`] が `Some`）にまとまる（#1118・REPAIR-4）。件数を
-/// 数える実装は [`CoalescedServerEvents::count`] を使う。
+/// - ブロックする I/O をしてはならない（REPAIR-5）: `on_event` は accept・送信・受信経路
+///   （[`crate::server::UdsServer::accept`]・[`crate::transport::FrameSender::send_frame`]・
+///   [`crate::transport::FrameReceiver::recv_frame`] の [`crate::server::UdsConnection`] 実装）から同期で呼ばれ、
+///   ブロックすると受付ループ・送受信が無期限に停止しかねず [`crate::transport::IoTimeout`] でも打ち切れない。
+///   メモリ内へ積む・非ブロッキング操作のみに留め、I/O は別経路（drain API 等。[`JsonLinesServerObserver`] 参照）へ分離する。
+/// - SEC-4（peer credential 拒否の監査記録）: [`ServerOutcome::RejectedPeerCredential`] は「分離違反の試行は監査ログに
+///   記録する」の対象で、黙って捨ててはならない（保持しきれない場合は欠けたことが後から分かる形で残す）。
+///   [`JsonLinesServerObserver`] は専用の監査枠と集約行でこれを満たす。永続的な監査ログへの配線は後続 sub-issue（要起票）。
+/// - `bind` は観測対象外: [`ServerOp`] は `Accept`・`Recv`・`Send`・`Connect`（クライアント側の接続）のみで、
+///   [`crate::server::UdsServer::bind`] は成功・失敗とも通知されない（bind 失敗時は観測フックの値ごと破棄される）。
+///   将来観測する場合は `ServerOp`（`#[non_exhaustive]`）へバリアントを追加する。
+/// - 全分岐で最終結果を 1 回通知する: accept・送受信は、成功・各種拒否（プロトコル違反・`ReceiveLimits::admit` の拒否・
+///   poison 済み）・タイムアウトのすべてで 1 回通知する（`crates/io/tests/server.rs` で確認）。ただし accept は peer credential
+///   拒否 1 件ごとにも通知するため `1 + 拒否件数` 回呼ばれうる。分割後の [`crate::server::UdsSendHalf`]・
+///   [`crate::server::UdsRecvHalf`] が共有する保留キューがあふれた場合は、`(op, kind, outcome, code)` ごとに 1 件の集約イベント
+///   （[`ServerEvent::coalesced`] が `Some`）にまとまる（REPAIR-4）。件数は [`CoalescedServerEvents::count`] で数える。
 pub trait ServerObserver: Send {
     /// 1 回の操作イベントを通知する。`event` は呼び出し中のみ有効な借用
     /// （[`ServerEvent`] のドキュメント参照）。
@@ -1036,7 +998,7 @@ pub trait ServerObserver: Send {
 
 /// 何もしない実装（観測しない場合に呼び出し元が [`crate::server::UdsServer::bind`]・
 /// [`crate::server::UdsServer::accept`] へ明示的に渡す。暗黙の既定として選ばれる
-/// ことはない。TASK-13.2.1・#820。[`NoopSendObserver`] の UDS サーバー版）。
+/// ことはない。TASK-13.2.1。[`NoopSendObserver`] の UDS サーバー版）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NoopServerObserver;
 
@@ -1051,9 +1013,9 @@ impl ServerObserver for NoopServerObserver {
 /// バイト数。[`SEND_LOG_LINE_FIXED_OVERHEAD_BYTES`] より、`op`（最大
 /// `"\"op\":\"accept\","` 相当）・`accept_aborted_retries`・
 /// `peer_credential_rejections`・`peer_uid`（いずれも `u32` の最大桁数
-/// `4294967295`。H1・#820 security-auditor 指摘対応で追加）ぶん余分に見積もり、
+/// `4294967295`）ぶん余分に見積もり、
 /// さらに集約イベントの `coalesced`・`count`（`u64`）・`latency_sum_us`
-/// （`Duration::MAX` のマイクロ秒）ぶん（#1118）を 128 バイト足す。
+/// （`Duration::MAX` のマイクロ秒）ぶんを 128 バイト足す。
 /// [`MAX_SERVER_LOG_LINE_BYTES`] の計算にのみ使う保守的な見積もりであり、
 /// 実際のエンコード処理はこの値を直接参照しない。
 const SERVER_LOG_LINE_FIXED_OVERHEAD_BYTES: usize = SEND_LOG_LINE_FIXED_OVERHEAD_BYTES + 416;
@@ -1070,13 +1032,13 @@ const _: () = assert!(
 );
 
 /// [`JsonLinesServerObserver`] の監査枠（[`ServerOutcome::RejectedPeerCredential`]
-/// 専用のキュー）がためられる行数の上限（SEC-4・PLUG-12。#820 codex P0 指摘
-/// 対応）。通常イベントの行数上限（[`JsonLinesServerObserver::capacity`]）とは
+/// 専用のキュー）がためられる行数の上限（SEC-4・PLUG-12）。
+/// 通常イベントの行数上限（[`JsonLinesServerObserver::capacity`]）とは
 /// 別枠で、利用者は変更できない。
 pub const SERVER_AUDIT_LOG_CAPACITY: usize = 256;
 
 /// [`JsonLinesServerObserver`] の監査枠がためられる JSON 行の合計バイト数の上限
-/// （SEC-4・#820 codex P0 指摘対応。通常枠の [`MAX_SEND_LOG_BUFFER_BYTES`] とは
+/// （SEC-4。通常枠の [`MAX_SEND_LOG_BUFFER_BYTES`] とは
 /// 別枠）。1 行の最悪長の見積もり（`MAX_SERVER_LOG_LINE_BYTES` = 3712 バイト）
 /// に近い行ばかりなら、行数上限より先にこちらに達する（約 35 行）。どちらの
 /// 上限に先に達しても、以降の拒否は集約行へ回る。
@@ -1101,7 +1063,7 @@ const _: () = assert!(
 );
 
 /// 監査枠が満杯のときに、以降の [`ServerOutcome::RejectedPeerCredential`] を
-/// 1 件にまとめて保持する集約レコード（SEC-4・#820 codex P0 指摘対応）。
+/// 1 件にまとめて保持する集約レコード（SEC-4）。
 ///
 /// 文字列ではなく数値だけを保持し、[`JsonLinesServerObserver::drain_lines`] の
 /// 時点で [`encode_coalesced_rejections`] により 1 行へエンコードする（件数が
@@ -1117,84 +1079,38 @@ struct CoalescedRejections {
     /// `None`。そのときは集約行から `last_peer_uid` キー自体を省く）。
     last_peer_uid: Option<u32>,
     /// 最後に集約した拒否の [`ServerEvent::peer_cid`]（vsock。`None` なら集約行から
-    /// `last_peer_cid` キー自体を省く。#1119）。
+    /// `last_peer_cid` キー自体を省く）。
     last_peer_cid: Option<u32>,
 }
 
-/// [`ServerEvent`] を JSON Lines（1 イベント 1 行）へ変換し、上限付きのメモリ内
-/// バッファ（`BoundedJsonLines`）へためる既定実装（TASK-13.2.1・#820。P1・
-/// REPAIR-4・REPAIR-5・SEC-4。[`JsonLinesSendObserver`] の UDS サーバー版）。
+/// [`ServerEvent`] を JSON Lines（1 イベント 1 行）へ変換し、上限付きのメモリ内バッファ（`BoundedJsonLines`）へためる
+/// 既定実装（TASK-13.2.1・REPAIR-4・REPAIR-5・SEC-4。[`JsonLinesSendObserver`] の UDS サーバー版）。
 ///
-/// 本型は有界の一時バッファであり、永続的な監査ログではない。SEC-4
-/// 「分離違反の試行は監査ログに記録する」の永続的な監査ログへの配線
-/// （[`Self::drain_lines`] で取り出した行の書き出し先）は後続 sub-issue
-/// （要起票）で行う。本型が保証するのは「peer credential 拒否は黙って失われない（drain
-/// するまで保持し、個別の行または欠けた区間を明示する集約行として
-/// [`Self::drain_lines`] に現れる）」までである（drain せずに本型を破棄した
-/// 場合にためた行が消えるのは、他のイベントと同じく呼び出し元の責務）。
+/// 有界の一時バッファで、永続的な監査ログではない（その配線は後続 sub-issue〔要起票〕）。保証するのは「peer credential 拒否は
+/// 黙って失われない（drain するまで保持し、個別の行または欠けた区間を明示する集約行として現れる）」まで。
 ///
-/// # 2 つの枠（SEC-4・#820 codex P0 指摘対応）
-/// - 通常枠: [`ServerOutcome::RejectedPeerCredential`] 以外のイベント。行数上限
-///   （[`Self::capacity`]。既定 [`DEFAULT_SEND_LOG_CAPACITY`]・最大
-///   [`MAX_SEND_LOG_CAPACITY`]）・合計バイト数上限（[`MAX_SEND_LOG_BUFFER_BYTES`]）・
-///   満杯時に新規イベント側を破棄して [`Self::dropped_count`] を増分する方針は
-///   [`JsonLinesSendObserver`] と共有する
-/// - 監査枠: [`ServerOutcome::RejectedPeerCredential`] のイベントだけを積む別枠
-///   （行数上限 [`SERVER_AUDIT_LOG_CAPACITY`]・合計バイト数上限
-///   [`MAX_SERVER_AUDIT_LOG_BUFFER_BYTES`]）。満杯になっても拒否を捨てず、
-///   以降の拒否を 1 件の集約レコードに合算する（件数・最後の接続元 uid）。
-///   集約が始まった後は、drain するまで以降の拒否をすべて集約する（欠けた区間を
-///   1 か所の連続した区間にするため）
+/// # 2 つの枠（SEC-4）
+/// - 通常枠: [`ServerOutcome::RejectedPeerCredential`] 以外。行数上限（[`Self::capacity`]。既定 [`DEFAULT_SEND_LOG_CAPACITY`]・
+///   最大 [`MAX_SEND_LOG_CAPACITY`]）・合計バイト数上限（[`MAX_SEND_LOG_BUFFER_BYTES`]）・満杯時の新規側破棄と
+///   [`Self::dropped_count`] は [`JsonLinesSendObserver`] と共有する
+/// - 監査枠: [`ServerOutcome::RejectedPeerCredential`] だけの別枠（行数上限 [`SERVER_AUDIT_LOG_CAPACITY`]・合計バイト数上限
+///   [`MAX_SERVER_AUDIT_LOG_BUFFER_BYTES`]）。満杯でも拒否を捨てず 1 件の集約レコード（件数・最後の接続元 uid / CID）へ合算し、
+///   集約が始まったら drain まで以降の拒否をすべて集約する（欠けた区間を連続した 1 か所にするため）
 ///
-/// 2 つの枠は互いに追い出し合わない（通常イベントが大量に来ても拒否イベントは
-/// 積め、拒否イベントが大量に来ても通常イベントは積める）。ためる量の上限は
-/// 通常枠 [`MAX_SEND_LOG_BUFFER_BYTES`] + 監査枠
-/// [`MAX_SERVER_AUDIT_LOG_BUFFER_BYTES`] + 集約行 1 行（数値のみ）である。
-/// `message` の切り詰め長（[`MAX_SEND_LOG_MESSAGE_BYTES`]）は両枠で共通。
+/// 2 つの枠は互いに追い出し合わない。ためる量の上限は通常枠 + 監査枠 + 集約行 1 行（数値のみ）で、`message` の切り詰め長
+/// （[`MAX_SEND_LOG_MESSAGE_BYTES`]）は共通。集約が起きると [`Self::audit_degraded`] が `true` になり drain 後も戻らず、
+/// 集約した拒否の累計は [`Self::coalesced_peer_credential_rejections`]。
 ///
-/// 集約が 1 度でも起きると [`Self::audit_degraded`] が `true` になり、drain
-/// 後も `false` に戻らない（監査記録の個別行が欠けたことを後から判別できる
-/// ようにする）。集約した拒否の累計は [`Self::coalesced_peer_credential_rejections`]
-/// で得られる。
+/// # 出力キー（この順に固定）
+/// `event`（`"io_server"`）・`op`（`accept`/`recv`/`send`/`connect`）・`kind`（`None` なら省く）・`outcome`（`ok`/`error`）・
+/// `reason`・`code`・`message`（以上は失敗系のみ。`reason` は [`ServerOutcome`] の snake_case 名）・`message_truncated`（発生時のみ）・
+/// `accept_aborted_retries`・`peer_credential_rejections`（ともに `u32`）・`peer_uid`（`u32`）・`peer_cid`（ともに `Some` の場合のみ）・
+/// `coalesced`・`count`・`latency_sum_us`（集約イベントのみ）・`latency_us`。集約イベント（[`ServerEvent::coalesced`] が `Some`。
+/// REPAIR-4）は `latency_us` が最大値、`reason`・`code` は集約した操作の値、`message` は最後の操作のもの（`count` がない行は 1 件）。
+/// 集約行（`encode_coalesced_rejections`）は `event`・`op`（`"accept"`）・`outcome`（`"error"`）・`reason`
+/// （`"peer_credential_rejections_coalesced"`）・`count`（`u64`）・`last_peer_uid`・`last_peer_cid`（取得できなければ省く）の順。
 ///
-/// # 出力キー
-/// 通常の行のキーは [`JsonLinesSendObserver`] と共通の語彙に `op`・
-/// `accept_aborted_retries`・`peer_credential_rejections`・`peer_uid` を
-/// 加えたもの: `event`（常に `"io_server"`）・
-/// `op`（`"accept"`/`"recv"`/`"send"`）・`kind`（`WRITE`/`ACK`/`FLUSH`/
-/// `FLUSH_ACK`。[`ServerEvent::kind`] が `None` の場合はキー自体を省く）・
-/// `outcome`（`"ok"`/`"error"`）・`reason`（失敗系のみ。[`ServerOutcome`] の
-/// snake_case 名。`rejected_poisoned` で P1-3 の poison 拒否・
-/// `rejected_peer_credential` で peer credential 拒否〔H1・#820
-/// security-auditor 指摘対応〕を区別できる。下記の集約行だけは
-/// `peer_credential_rejections_coalesced` を使う）・
-/// `code`（失敗系のみ・ERR-1 文字列）・`message`（失敗系のみ・切り詰め済み・
-/// エスケープ済み）・`message_truncated`（切り詰め発生時のみ `true`）・
-/// `accept_aborted_retries`（`u32`）・`peer_credential_rejections`（`u32`。H1・
-/// #820）・`peer_uid`（`u32`。[`ServerEvent::peer_uid`] が `Some` の場合のみ
-/// キーを出す。H1・#820）・`coalesced`・`count`・`latency_sum_us`（下記の集約
-/// イベントのみ）・`latency_us`。フィールドの出力順はこの記載順に固定する。
-///
-/// [`ServerEvent::coalesced`] が `Some` の集約イベント（分割後の両半分が共有する
-/// 保留キューがあふれた分を `(op, kind, outcome, code)` ごとにまとめたもの。
-/// #1118・REPAIR-4）は、通常の行と同じキーに `"coalesced":true`・`count`
-/// （集約した操作の件数。`u64`）・`latency_sum_us`（所要時間の合計）を
-/// `latency_us` の直前へ加え、`latency_us` は **最大値** を表す。`reason`・`code`
-/// は集約した操作の値そのもので、`message` は最後に集約した操作のもの。
-/// これらのキーがない行は 1 行 1 操作である（件数を数える側は、`count` があれば
-/// その値、なければ 1 として数える）。
-///
-/// 集約行は `event`（`"io_server"`）・`op`（`"accept"`）・`outcome`
-/// （`"error"`）・`reason`（`"peer_credential_rejections_coalesced"`）・
-/// `count`（集約した件数。`u64`）・`last_peer_uid`（最後に集約した拒否の
-/// 接続元 uid。取得できなかった場合はキー自体を省く）の順で出す
-/// （`encode_coalesced_rejections`）。
-///
-/// # `on_event` は I/O をしない（REPAIR-5）
-/// [`JsonLinesSendObserver`] と同じ理由（そのドキュメント参照）で、
-/// [`ServerObserver::on_event`] はメモリ内の枠へ積む（または集約レコードの
-/// 数値を更新する）だけにとどめ、実際の書き出しは呼び出し元が
-/// [`Self::drain_lines`] で取り出して行う。
+/// `on_event` は I/O をしない（REPAIR-5）: 書き出しは呼び出し元が [`Self::drain_lines`] で行う（[`JsonLinesSendObserver`] と同じ理由）。
 pub struct JsonLinesServerObserver {
     /// 通常枠（peer credential 拒否以外）。
     buf: BoundedJsonLines,
@@ -1274,7 +1190,7 @@ impl JsonLinesServerObserver {
 
     /// 監査枠があふれたために個別の行ではなく集約行へ合算した
     /// [`ServerOutcome::RejectedPeerCredential`] の件数の累計を返す（saturating。
-    /// drain しても戻らない。SEC-4・#820 codex P0 指摘対応）。
+    /// drain しても戻らない）。
     ///
     /// 合算した拒否は失われず、[`Self::drain_lines`] の集約行（`count`）として
     /// 現れる。`0` でなければ、その件数ぶんの拒否は個別の行（`message`・
@@ -1284,7 +1200,7 @@ impl JsonLinesServerObserver {
     }
 
     /// 監査枠があふれて拒否の集約が 1 度でも起きたかを返す（sticky。drain
-    /// しても `false` に戻らない。SEC-4・#820 codex P0 指摘対応）。
+    /// しても `false` に戻らない）。
     ///
     /// `true` は「監査記録の一部が個別の行ではなく集約行でしか残っていない」
     /// 監査上の劣化を示す。呼び出し元（永続的な監査ログ配線。後続
@@ -1307,7 +1223,7 @@ impl JsonLinesServerObserver {
     /// JSON 文字列）。書き出し・再試行は呼び出し元の責務
     /// （[`JsonLinesSendObserver::drain_lines`] と同じ契約）。
     ///
-    /// # 1 本の API で両枠を到着順に返す理由（SEC-4・#820 codex P0 指摘対応）
+    /// # 1 本の API で両枠を到着順に返す理由（SEC-4）
     /// 通常枠・監査枠・集約行を、イベントが `on_event` に届いた順（順序番号順）に
     /// マージして 1 本の `Vec` で返す。集約行は最初に集約した拒否が届いた位置に
     /// 置き、欠けた区間が他のイベントとの前後関係のどこから始まったかを示す。
@@ -1413,7 +1329,7 @@ impl fmt::Debug for JsonLinesServerObserver {
 }
 
 /// 監査枠があふれた区間の集約レコードを 1 行の JSON Lines 文字列へエンコード
-/// する（改行は含まない。SEC-4・#820 codex P0 指摘対応）。数値と固定語彙だけで
+/// する（改行は含まない）。数値と固定語彙だけで
 /// 組み立て、untrusted な文字列を含めない。出力長は
 /// [`MAX_SERVER_AUDIT_GAP_LINE_BYTES`] 以下（最悪ケースはテストで照合する）。
 fn encode_coalesced_rejections(gap: &CoalescedRejections) -> String {
@@ -1442,7 +1358,7 @@ fn server_op_str(op: ServerOp) -> &'static str {
 }
 
 /// [`ServerOutcome`] の snake_case 名を返す（[`outcome_reason_str`] の UDS
-/// サーバー版。TASK-13.2.1・#820）。
+/// サーバー版。TASK-13.2.1）。
 fn server_outcome_reason_str(outcome: ServerOutcome) -> &'static str {
     match outcome {
         ServerOutcome::Success => "success",
@@ -1464,7 +1380,7 @@ fn server_kind_json_fragment(kind: Option<FrameKind>) -> String {
 
 /// `event.peer_uid` から `"peer_uid":123,` の先頭カンマなし・末尾カンマありの
 /// 断片を組み立てる（[`server_kind_json_fragment`] と同じパターン。`None` の
-/// 場合はフィールド自体を省く。H1・#820 security-auditor 指摘対応）。
+/// 場合はフィールド自体を省く）。
 fn peer_uid_json_fragment(peer_uid: Option<u32>) -> String {
     match peer_uid {
         Some(uid) => format!("\"peer_uid\":{uid},"),
@@ -1473,7 +1389,7 @@ fn peer_uid_json_fragment(peer_uid: Option<u32>) -> String {
 }
 
 /// `event.peer_cid` から `"peer_cid":3,` の断片を組み立てる（[`peer_uid_json_fragment`]
-/// と同じ形式。`None` の場合はフィールド自体を省くため、UDS の出力は変わらない。#1119）。
+/// と同じ形式。`None` の場合はフィールド自体を省くため、UDS の出力は変わらない）。
 fn peer_cid_json_fragment(peer_cid: Option<u32>) -> String {
     match peer_cid {
         Some(cid) => format!("\"peer_cid\":{cid},"),
@@ -1482,7 +1398,7 @@ fn peer_cid_json_fragment(peer_cid: Option<u32>) -> String {
 }
 
 /// `event.coalesced` から `"coalesced":true,"count":N,"latency_sum_us":S,` の
-/// 末尾カンマありの断片を組み立てる（`None` の場合は何も出さない。#1118）。
+/// 末尾カンマありの断片を組み立てる（`None` の場合は何も出さない）。
 fn coalesced_json_fragment(coalesced: Option<CoalescedServerEvents>) -> String {
     match coalesced {
         Some(c) => format!(
@@ -1495,7 +1411,7 @@ fn coalesced_json_fragment(coalesced: Option<CoalescedServerEvents>) -> String {
 }
 
 /// [`ServerEvent`] を 1 行の JSON Lines 文字列へエンコードする（改行は含まない。
-/// [`encode_send_event`] の UDS サーバー版。TASK-13.2.1・#820）。出力長は
+/// [`encode_send_event`] の UDS サーバー版。TASK-13.2.1）。出力長は
 /// [`MAX_SERVER_LOG_LINE_BYTES`] 以下（固定語彙・数値と切り詰め済みの `message`
 /// だけで組み立てるため。最悪ケースはテストで照合する）。
 fn encode_server_event(event: &ServerEvent<'_>) -> String {
@@ -1568,9 +1484,8 @@ mod tests {
         }
     }
 
-    // `message` の借用をそのまま `SendEvent` へ渡す（#73 P0 再指摘対応の借用型化
-    // 以降、テストヘルパーは所有型の値を返せない。呼び出し元が所有する文字列
-    // から借用する形にする）。
+    // `message` の借用をそのまま `SendEvent` へ渡す（テストヘルパーは所有型の値を返せない。
+    // 呼び出し元が所有する文字列から借用する形にする）。
     fn failure_event(
         kind: FrameKind,
         outcome: SendOutcome,
@@ -1677,7 +1592,7 @@ mod tests {
         );
     }
 
-    /// ERR-1: DEL・C1・Cf・Zl・Zp・U+2065 は空白へ置換され、C0 は従来どおり `\u00xx`、結合文字等は素通し。
+    /// ERR-1: DEL・C1・Cf・Zl・Zp・U+2065 は空白へ置換され、C0 は `\u00xx`、結合文字等は素通し。
     #[test]
     fn err1_repair4_json_lines_observer_replaces_display_unsafe_chars() {
         let mut observer = JsonLinesSendObserver::new();
@@ -1714,7 +1629,7 @@ mod tests {
         assert_eq!(over_err.code(), IoErrorCode::InvalidArgument);
     }
 
-    /// REPAIR-5（codex 再指摘対応）: 容量に達すると新規イベントを破棄し
+    /// REPAIR-5: 容量に達すると新規イベントを破棄し
     /// `dropped_count` を増分する。ためた行は最古（先に来た）2 件のまま変わらず、
     /// 3 件目（新規側）が破棄されたことを確認する。
     #[test]
@@ -1740,7 +1655,7 @@ mod tests {
         assert!(observer.is_empty());
     }
 
-    /// REPAIR-4・REPAIR-5（codex P0 再指摘対応）: `MAX_SEND_LOG_MESSAGE_BYTES` を
+    /// REPAIR-4・REPAIR-5: `MAX_SEND_LOG_MESSAGE_BYTES` を
     /// 超える `message` は上限まで切り詰められ、`message_truncated":true` が
     /// 付与された 1 行の JSON が具体値どおりに出力される。
     #[test]
@@ -1768,7 +1683,7 @@ mod tests {
         );
     }
 
-    /// ERR-1・REPAIR-4（#1116）: `IoError` の上限で切られたメッセージは、観測ログでも
+    /// ERR-1・REPAIR-4: `IoError` の上限で切られたメッセージは、観測ログでも
     /// `message_truncated: true` になる。
     #[test]
     fn err1_io_error_truncated_message_is_also_truncated_in_send_log() {
@@ -1787,7 +1702,7 @@ mod tests {
         assert!(lines[0].contains("\"message_truncated\":true"), "{lines:?}");
     }
 
-    /// REPAIR-4・REPAIR-5（codex P0 再指摘対応）: マルチバイト文字（3 バイトの
+    /// REPAIR-4・REPAIR-5: マルチバイト文字（3 バイトの
     /// 日本語）が上限バイト数ちょうどで割れる場合でも、文字境界を跨がず不正な
     /// UTF-8 を生成せず、切り詰め後の具体値どおりの JSON になる。
     #[test]
@@ -1821,7 +1736,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5（codex P0 再指摘対応）: 行数上限とは独立に、合計バイト数が
+    /// REPAIR-5: 行数上限とは独立に、合計バイト数が
     /// `MAX_SEND_LOG_BUFFER_BYTES` を超える新規イベントは破棄され
     /// `dropped_count` が増分する。`drain_lines` 後は合計バイト数がリセットされ、
     /// 再び積めるようになる。
@@ -1866,7 +1781,7 @@ mod tests {
     }
 
     /// NoopSendObserver は何もしない（既定実装が送信経路の動作へ影響しないことの
-    /// 確認。TASK-12.1・#73 codex 指摘対応）。
+    /// 確認。TASK-12.1）。
     #[test]
     fn repair4_noop_send_observer_does_nothing() {
         let mut observer = NoopSendObserver;
@@ -1874,10 +1789,10 @@ mod tests {
         // panic せず戻ることのみを確認する（副作用を持たない契約）。
     }
 
-    /// REPAIR-5 P0 再指摘対応・#73（コミット 2・受け入れ基準の機械照合。REPAIR-12）:
+    /// REPAIR-12: `SendEventError` の手書き `Debug` は `message` を全量出力せず、長さと
     /// `SendEventError` の手書き `Debug` は `message` を全量出力せず、長さと
     /// `MAX_SEND_LOG_MESSAGE_BYTES` 以内に切り詰めた先頭のみを出す（`{:?}` 経由で
-    /// untrusted なメッセージが無制限に出力される経路をふさいだことの確認）。
+    /// untrusted なメッセージが無制限に出力される経路がないことの確認）。
     #[test]
     fn repair5_send_event_error_debug_truncates_message() {
         let huge_message = "a".repeat(MAX_SEND_LOG_MESSAGE_BYTES * 4);
@@ -1910,7 +1825,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5 P0 再指摘対応・#73（コミット 2・REPAIR-12）: `SendEvent` の手書き
+    /// REPAIR-12: `SendEvent` の手書き
     /// `Debug` も `error` フィールド経由で `SendEventError` の `Debug` へ委譲し、
     /// 同様に全量を出さない。
     #[test]
@@ -1935,7 +1850,7 @@ mod tests {
         assert!(debug_output.len() < huge_message.len());
     }
 
-    /// REPAIR-4・REPAIR-12（#73。コミット 2）: 1 行の最悪ケース（`encode_send_event`
+    /// REPAIR-4・REPAIR-12: 1 行の最悪ケース（`encode_send_event`
     /// の出力が最も長くなる組み合わせ）でも `MAX_SEND_LOG_LINE_BYTES` を超えない
     /// ことを機械照合する。
     ///
@@ -1992,7 +1907,7 @@ mod tests {
         );
     }
 
-    /// TASK-12.2・#74 codex P1 再指摘対応（IO-1・IO-2・REPAIR-4）: 成功した
+    /// TASK-12.2（IO-1・IO-2・REPAIR-4）: 成功した
     /// [`FrameKind::Ack`] の受信は `ack_kind":"ACK"` を含み、通常のバッファリング
     /// ACK であることが構造化ログから判別できる。
     #[test]
@@ -2011,7 +1926,7 @@ mod tests {
         );
     }
 
-    /// TASK-12.2・#74 codex P1 再指摘対応（IO-1・IO-2・REPAIR-4）: 成功した
+    /// TASK-12.2（IO-1・IO-2・REPAIR-4）: 成功した
     /// [`FrameKind::FlushAck`] の受信は `ack_kind":"FLUSH_ACK"` を含み、通常の
     /// ACK（IO-1）と永続化保証の FlushAck（IO-2）が構造化ログ上で区別できる。
     #[test]
@@ -2030,7 +1945,7 @@ mod tests {
         );
     }
 
-    /// TASK-12.2・#74 codex P1 再指摘対応（IO-1・IO-2・REPAIR-4）: `decode_ack`
+    /// TASK-12.2（IO-1・IO-2・REPAIR-4）: `decode_ack`
     /// 前の早期拒否（`ack_kind: None`）は種別が確定していないため `ack_kind`
     /// フィールド自体を出力しない（[`AckEvent::ack_kind`] のドキュメント参照）。
     #[test]
@@ -2060,7 +1975,7 @@ mod tests {
         );
     }
 
-    /// IO-1・REPAIR-4・F13・#3162: Nack による拒否は `nack_code`（IoErrorCode の文字列）と
+    /// IO-1・REPAIR-4・F13: Nack による拒否は `nack_code`（IoErrorCode の文字列）と
     /// `nack_reason`（数値）を出し、自由文字列を含まない。
     #[test]
     fn repair4_json_lines_encodes_rejected_ack_event() {
@@ -2092,7 +2007,7 @@ mod tests {
         );
     }
 
-    /// TASK-13.2.1・#820（REPAIR-4）: `Accept` 成功イベントは `kind` を持たず、
+    /// TASK-13.2.1（REPAIR-4）: `Accept` 成功イベントは `kind` を持たず、
     /// `accept_aborted_retries` を含む。
     #[test]
     fn repair4_encode_server_event_accept_success_omits_kind() {
@@ -2119,9 +2034,9 @@ mod tests {
         );
     }
 
-    /// TASK-13.2.1・#820（IO-1・REPAIR-4）: `Recv` の拒否（`Ack` 受信）イベントは
+    /// TASK-13.2.1（IO-1・REPAIR-4）: `Recv` の拒否（`Ack` 受信）イベントは
     /// ヘッダ検証を通過しているため `kind` を持ち、`reason` が
-    /// `rejected_invalid_frame_kind` 等ではなく `failure` になる（P1-3 の poison
+    /// `rejected_invalid_frame_kind` 等ではなく `failure` になる（poison
     /// 拒否〔`rejected_poisoned`〕とは区別される）。
     #[test]
     fn repair4_encode_server_event_recv_rejects_client_originated_ack() {
@@ -2153,7 +2068,7 @@ mod tests {
         );
     }
 
-    /// TASK-13.2.1・#820（P1-3・REPAIR-4）: poison 済み接続での `Send` 拒否は
+    /// TASK-13.2.1（REPAIR-4）: poison 済み接続での `Send` 拒否は
     /// `reason":"rejected_poisoned"` になり、他の失敗（`failure`）と区別できる。
     #[test]
     fn repair4_encode_server_event_send_rejects_poisoned_connection() {
@@ -2185,7 +2100,7 @@ mod tests {
         );
     }
 
-    /// H1・#820（PLUG-12・security.md・SEC-4）: peer credential 拒否イベントは
+    /// PLUG-12・security.md・SEC-4: peer credential 拒否イベントは
     /// `reason":"rejected_peer_credential"` になり、取得できた接続元の uid を
     /// `peer_uid` として数値のまま JSON へ含める。
     #[test]
@@ -2218,7 +2133,7 @@ mod tests {
         );
     }
 
-    /// #1119（PLUG-12 相当・SEC-4）: vsock の CID 不一致の拒否イベントは、接続元の CID を
+    /// PLUG-12 相当・SEC-4: vsock の CID 不一致の拒否イベントは、接続元の CID を
     /// `peer_cid` として数値のまま JSON へ含める（`peer_uid` は UDS 専用のため出さない）。
     #[test]
     fn plug12_1119_encode_server_event_includes_peer_cid_for_vsock_rejection() {
@@ -2247,7 +2162,7 @@ mod tests {
         );
     }
 
-    /// H1・#820: 接続元の uid の取得自体に失敗した場合（`peer_uid` は
+    /// 接続元の uid の取得自体に失敗した場合（`peer_uid` は
     /// `None`）は、`peer_uid` キー自体を省く。
     #[test]
     fn h1_encode_server_event_rejects_peer_credential_omits_peer_uid_when_unavailable() {
@@ -2272,7 +2187,7 @@ mod tests {
         assert!(!encoded.contains("\"peer_uid\""), "encoded={encoded}");
     }
 
-    /// REPAIR-5（#820 レビュー指摘）: `JsonLinesServerObserver` は容量に達すると
+    /// REPAIR-5: `JsonLinesServerObserver` は容量に達すると
     /// 新規イベントを破棄し `dropped_count` を増分する（`JsonLinesSendObserver`
     /// と同じ挙動を `BoundedJsonLines` 経由で共有していることの確認）。
     #[test]
@@ -2372,7 +2287,7 @@ mod tests {
         assert!(!observer.audit_degraded());
     }
 
-    /// SEC-4・#820（codex P0 指摘対応。(a)）: 監査枠を満杯にした後の拒否 N 件は
+    /// SEC-4: 監査枠を満杯にした後の拒否 N 件は
     /// 捨てられず、drain で集約行 1 行（`count` == N・`last_peer_uid` は最後の
     /// 値）として現れる。`audit_degraded` は drain 後も `true` のままで、
     /// drain 後の次の拒否は再び個別の行として積まれる。
@@ -2418,7 +2333,7 @@ mod tests {
         assert_eq!(observer.coalesced_peer_credential_rejections(), 5);
     }
 
-    /// SEC-4・#820（codex P0 指摘対応）: 最後に集約した拒否で接続元 uid が
+    /// SEC-4: 最後に集約した拒否で接続元 uid が
     /// 取得できなかった場合は、集約行から `last_peer_uid` キー自体を省く
     /// （個別の行の `peer_uid` と同じ表現）。
     #[test]
@@ -2438,7 +2353,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・#820（codex P0 指摘対応。(b)）: 通常イベントで通常枠を満杯に
+    /// SEC-4: 通常イベントで通常枠を満杯に
     /// しても、peer credential 拒否は追い出されず個別の行として残る。
     /// `dropped_count` は通常枠の破棄だけを数え、集約は起きない。
     #[test]
@@ -2468,7 +2383,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・#820（codex P0 指摘対応。(c)）: 拒否イベントで監査枠を満杯に
+    /// SEC-4: 拒否イベントで監査枠を満杯に
     /// しても（集約中でも）、通常イベントは通常枠へ積める。drain は到着順で、
     /// 集約行は最初に集約した拒否が届いた位置に置かれる（欠けた区間の始点が
     /// 前後の通常イベントとの関係で分かる）。
@@ -2506,8 +2421,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・#820（codex P0 指摘対応。I5 の合計バイト数版を新しい契約へ
-    /// 書き換えたもの）: 行数上限ではなく監査枠の合計バイト数上限
+    /// SEC-4: 行数上限ではなく監査枠の合計バイト数上限
     /// （[`MAX_SERVER_AUDIT_LOG_BUFFER_BYTES`]）に先に達した場合も、以降の拒否は
     /// 捨てられず集約される。個別に積めた行数は 1 行の長さから決まる具体値に
     /// 一致する。
@@ -2543,7 +2457,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・REPAIR-12・#820（codex P0 指摘対応。(d)）: 集約行の最悪長
+    /// SEC-4・REPAIR-12: 集約行の最悪長
     /// （`count` が `u64::MAX`・`last_peer_uid` が `u32::MAX`）は
     /// [`MAX_SERVER_AUDIT_GAP_LINE_BYTES`] 以下で、通常の 1 行の最悪長
     /// [`MAX_SERVER_LOG_LINE_BYTES`] 以下に収まる。
@@ -2569,7 +2483,7 @@ mod tests {
         assert!(encoded.len() <= MAX_SERVER_AUDIT_GAP_LINE_BYTES);
     }
 
-    /// REPAIR-5（#820 レビュー指摘）: `with_capacity(0)` と
+    /// REPAIR-5: `with_capacity(0)` と
     /// `MAX_SEND_LOG_CAPACITY + 1` は `InvalidArgument` で拒否される
     /// （`JsonLinesSendObserver::with_capacity` と同じ検証を共有していることの
     /// 確認）。
@@ -2584,7 +2498,7 @@ mod tests {
         assert_eq!(over_err.code(), IoErrorCode::InvalidArgument);
     }
 
-    /// REPAIR-5（#820 レビュー指摘）: `ServerEvent` の手書き `Debug` は `error`
+    /// REPAIR-5: `ServerEvent` の手書き `Debug` は `error`
     /// フィールド経由で `SendEventError` の `Debug` へ委譲し、`message` の全量を
     /// 出さない（`SendEvent` と同じ確認）。
     #[test]
@@ -2615,10 +2529,9 @@ mod tests {
         assert!(debug_output.len() < huge_message.len());
     }
 
-    /// TASK-13.2.1・#820（REPAIR-4・REPAIR-12）: 1 行の最悪ケース
+    /// TASK-13.2.1（REPAIR-4・REPAIR-12）: 1 行の最悪ケース
     /// （`encode_server_event` の出力が最も長くなる組み合わせ。`accept_aborted_retries`・
-    /// `peer_credential_rejections`・`peer_uid`〔H1・#820 security-auditor
-    /// 指摘対応で追加〕がいずれも `u32::MAX` の場合を含む）でも
+    /// `peer_credential_rejections`・`peer_uid` がいずれも `u32::MAX` の場合を含む）でも
     /// [`MAX_SERVER_LOG_LINE_BYTES`] を超えないことを機械照合する
     /// （[`repair4_repair12_encode_send_event_worst_case_line_fits_within_max_line_bytes`]
     /// のサーバー版。最悪ケースの根拠は同テストと同じ: `kind` は `FLUSH_ACK`
@@ -2631,7 +2544,7 @@ mod tests {
     /// `peer_uid` は `u32::MAX`
     /// 〔実行時は `MAX_ACCEPT_ABORT_RETRIES` で頭打ちだが、フィールドの型としての
     /// 上限を正直に見積もる〕、集約イベントの `count` は `u64::MAX`・`latency_sum` は
-    /// `Duration::MAX`〔#1118〕）。
+    /// `Duration::MAX`）。
     #[test]
     fn repair4_repair12_encode_server_event_worst_case_line_fits_within_max_line_bytes() {
         let oversized_control_chars = "\u{0001}".repeat(MAX_SEND_LOG_MESSAGE_BYTES + 1);
@@ -2678,7 +2591,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-4・#1118: 集約イベント（`coalesced` が `Some`）の成功行は `coalesced`・
+    /// REPAIR-4: 集約イベント（`coalesced` が `Some`）の成功行は `coalesced`・
     /// `count`・`latency_sum_us` を `latency_us`（最大値）の直前に持つ。
     #[test]
     fn repair4_1118_encode_server_event_coalesced_success() {
@@ -2702,7 +2615,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-4・#1118: 集約イベントの失敗行は `reason`・`code`・`message` を通常の行と
+    /// REPAIR-4: 集約イベントの失敗行は `reason`・`code`・`message` を通常の行と
     /// 同じ位置に持ち、集約の欄を `latency_us` の直前に加える（`kind` がない場合は省く）。
     #[test]
     fn repair4_1118_encode_server_event_coalesced_failure() {
@@ -2730,7 +2643,7 @@ mod tests {
         );
     }
 
-    /// TASK-13.2.1・#820: `NoopServerObserver` は何もしない（既定実装が accept・
+    /// TASK-13.2.1: `NoopServerObserver` は何もしない（既定実装が accept・
     /// 送受信経路の動作へ影響しないことの確認）。
     #[test]
     fn repair4_noop_server_observer_does_nothing() {

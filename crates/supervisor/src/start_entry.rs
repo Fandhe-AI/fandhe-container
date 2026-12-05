@@ -3233,7 +3233,7 @@ mod linux {
                 config,
                 crate::logs::CONTAINER_LOG_OPEN_LOCK_WAIT,
             )?;
-            // `@container-logs` に列と書き手を挟む（FS が止まっても捕捉は止まらない。SUP-7・#4946。CRI ログは後続）。
+            // 出力先ごとに列と書き手を挟む（FS が止まっても捕捉は止まらない。SUP-7・#4946）。
             // 書き手は最初の追記（start の後）で作られ、start の単一スレッドの区間には居ない。
             use crate::logs::QueuedLogSink;
             let sink: Arc<dyn LogSink> =
@@ -3244,9 +3244,10 @@ mod linux {
             // 権限の確認は CRI ログを開く直前に行う（ambient capability つきで利用者指定のパスを開かない。fail-closed）。
             crate::logs::cri::deny_elevated_capabilities(&read_self_status()?)?;
             let cri_sink = crate::logs::cri::CriFileSink::open(cri_path)?;
+            let cri_sink: Arc<dyn LogSink> =
+                Arc::new(QueuedLogSink::new(Arc::new(cri_sink), "cri_log"));
             Ok(Some(Arc::new(crate::logs::cri::TeeLogSink::new(
-                sink,
-                Arc::new(cri_sink),
+                sink, cri_sink,
             ))))
         }
 

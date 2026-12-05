@@ -3,8 +3,9 @@
 コンテナ出力の書き込みを出力先ごとの列と書き手スレッドへ分ける件（[#4946](https://github.com/Fandhe-AI/fandhe-container/issues/4946)）で、
 列が満杯のときの動作と列の上限を決めた記録（SUP-7・CRI-2・SUP-1・SUP-2・CORE-9・REPAIR-4・REPAIR-5・TASK-164・MS-9）。
 
-- `QueuedLogSink`・`WriterReport`・`writer_stalled` は main にある（[#5127](https://github.com/Fandhe-AI/fandhe-container/pull/5127)）。捕捉の経路への結線は #4946 の後続の PR で入る（下の「後続の PR」）
-- 前の案（満杯なら最大 2 秒待ってから捨てる。PR [#4951](https://github.com/Fandhe-AI/fandhe-container/pull/4951)）は閉じた。
+- 実装は `QueuedLogSink`・`WriterReport`・`writer_stalled`（`crates/supervisor/src/logs/queued.rs`）。捕捉の経路では主（`@container-logs`）と
+  CRI ログの両方の出力先を列で包む（下の「今の形」）
+- 満杯なら最大 2 秒待ってから捨てる案（PR [#4951](https://github.com/Fandhe-AI/fandhe-container/pull/4951)）は採らなかった。
   未解決の P0 1 件・P1 2 件が、どれも待つ仕組み（整理券・FIFO・期限・待ちの解除）から出ていたため
 
 ## 困りごと
@@ -113,11 +114,16 @@
 - 満杯と失敗で行を数える場所は 1 つにする（D2 の `dropped_lines`）。捨てた行・失敗中の行の数え漏れは従来どおり不具合
 - これは数え漏れを許す変更ではなく、D3 の「未受理として返し、捕捉は続ける」と列つきの sink の契約を揃える変更
 
-## 後続の PR（#4946）
+## 今の形（#4946）
 
-1. PR-a: 捕捉時の時刻（`LinePart.at`）・行の途中で捨てた行の終端（`PartEnd::Dropped`。CRI ログでは空の `F`）・行頭で古い行を閉じる処理
-2. PR-b: 待たない `QueuedLogSink`。満杯なら即時に捨て、D2 のとおり数えて返す。記録先の失敗の固定・close・`Drop` は #4951 のものを使う
-3. PR-c: restart の配線。捕捉の drain が終わってから書き手を止める
+- 捕捉の経路（`start_entry`）は、主の `RotatingFileSink` と CRI ログの `CriFileSink` をそれぞれ `QueuedLogSink` で包み、
+  出力先ごとに書き手スレッドを 1 本持つ。満杯なら即時に捨て、D2 のとおり数えて返す
+- 捕捉時の時刻（`LinePart.at`）を記録先へ渡す。行の途中で捨てた行は終端（`PartEnd::Dropped`。CRI ログでは空の `F`）で閉じ、
+  終端の来なかった行は次の行頭で閉じる
+- 開き直し（`reopen`）・失敗状態（`owns_failure_state`・`failure_code`）は列を通さず記録先へ素通しする（D5）。
+  書き手が記録先の失敗（追記・flush のどちらでも）を受けたら、両ストリームの書きかけの行を終端まで捨てて 1 回だけ数え、
+  開き直しの後は行頭から書く
+- restart は捕捉を畳んでから書き手を締め切り、launch の成否によらず受理を再開する
 
 ## 残る制約
 

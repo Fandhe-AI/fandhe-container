@@ -28,7 +28,8 @@ use fandhe_container_supervisor::control::target::{ControlledProcess, SignalSlot
 use fandhe_container_supervisor::log_pipeline::CaptureHub;
 use fandhe_container_supervisor::logs::cri::{CRI_LOG_MAX_BYTES, CriFileSink, TeeLogSink};
 use fandhe_container_supervisor::logs::{
-    LinePart, LogSink, MemoryLogSink, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
+    LinePart, LogSink, MAX_LINE_BYTES, MemoryLogSink, QueuedLogSink, ReopenGate, RetiredWriter,
+    SinkOutcome, StreamKind,
 };
 
 struct Fake;
@@ -584,7 +585,7 @@ impl LogSink for FailingSink {
 
 /// CRI ログへの委譲と、断片の受け渡しの回数（捕捉が行を処理し終えたことの同期点）。
 struct CountingCri {
-    inner: CriFileSink,
+    inner: Arc<dyn LogSink>,
     parts: std::sync::atomic::AtomicU64,
 }
 
@@ -616,6 +617,9 @@ impl LogSink for CountingCri {
     }
     fn failure_code(&self) -> Option<ErrorCode> {
         self.inner.failure_code()
+    }
+    fn writers(&self, visit: &mut dyn FnMut(&QueuedLogSink)) {
+        self.inner.writers(visit);
     }
 }
 
@@ -664,7 +668,7 @@ fn cri2_4652_unaccepted_lines_are_counted_and_capture_resumes_after_reopen() {
         true,
         Some(&|p| {
             let c = Arc::new(CountingCri {
-                inner: CriFileSink::open(p).unwrap(),
+                inner: Arc::new(CriFileSink::open(p).unwrap()),
                 parts: std::sync::atomic::AtomicU64::new(0),
             });
             cri.set(Arc::clone(&c)).ok().unwrap();
@@ -713,6 +717,88 @@ fn cri2_4652_unaccepted_lines_are_counted_and_capture_resumes_after_reopen() {
     assert_eq!(stdout.discarded_lines(), DROPPED);
     assert_eq!(stdout.error_code(), Some(ErrorCode::ResourceExhausted));
     assert_eq!(texts(&rig.rotated).len() as u64, fits);
+    assert_eq!(
+        texts(&rig.log),
+        (0..AFTER).map(|i| format!("after-{i}")).collect::<Vec<_>>()
+    );
+}
+
+/// CRI-2・SUP-7・REPAIR-4・#4946: 列で包んだ CRI ログが失敗している間も `TeeLogSink` は CRI 側を呼び続け、
+/// 失敗と開き直しをまたぐ行は列の `dropped_lines` にちょうど 1 回ずつ入り、開き直しの後の行は新しいファイルへ届く。
+/// 既存サイズを上限の手前まで埋め、最初の断片（`MAX_LINE_BYTES`）で `ResourceExhausted` にする。
+#[test]
+fn cri2_sup7_4946_queued_cri_counts_spanning_lines_once_and_resumes_after_reopen() {
+    const AFTER: usize = 3;
+    let cri: std::sync::OnceLock<Arc<CountingCri>> = std::sync::OnceLock::new();
+    let rig = Rig::start_with(
+        "queued",
+        true,
+        true,
+        Some(&|p| {
+            let f = std::fs::File::create(p.as_str()).unwrap();
+            f.set_len(CRI_LOG_MAX_BYTES - 64).unwrap();
+            let q = QueuedLogSink::new(Arc::new(CriFileSink::open(p).unwrap()), "cri_log");
+            let c = Arc::new(CountingCri {
+                inner: Arc::new(q),
+                parts: std::sync::atomic::AtomicU64::new(0),
+            });
+            cri.set(Arc::clone(&c)).ok().unwrap();
+            Arc::new(TeeLogSink::new(Arc::new(MemoryLogSink::default()), c))
+        }),
+    );
+    let cri = cri.get().unwrap();
+    let (out, out_rx) = std::sync::mpsc::channel();
+    let (err, err_rx) = std::sync::mpsc::channel();
+    let reader = |rx| -> Box<dyn std::io::Read + Send> {
+        Box::new(ChannelReader {
+            rx,
+            pending: Vec::new(),
+            pos: 0,
+        })
+    };
+    rig.hub
+        .attach(ContainerOutput {
+            stdout: Some(reader(out_rx)),
+            stderr: Some(reader(err_rx)),
+        })
+        .unwrap();
+    let wait = |what: &str, cond: &dyn Fn() -> bool| {
+        let limit = Instant::now() + Duration::from_secs(30);
+        while !cond() {
+            assert!(Instant::now() < limit, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // 書き手が長い行の最初の断片で失敗する（行 1）。失敗中の stderr の行は列が受けずに数える（行 2）。
+    out.send(vec![b'a'; MAX_LINE_BYTES + 8]).unwrap();
+    wait("cri failure", &|| {
+        cri.failure_code() == Some(ErrorCode::ResourceExhausted)
+    });
+    err.send(b"mid\n".to_vec()).unwrap();
+    wait("mid line", &|| {
+        cri.parts.load(std::sync::atomic::Ordering::SeqCst) >= 2
+    });
+
+    std::fs::rename(&rig.log, &rig.rotated).unwrap();
+    rig.reopen().unwrap();
+    assert_eq!(cri.failure_code(), None);
+    // 行 1 の残りは開き直しの後も書かずに捨てる（2 回目は数えない）。
+    out.send(b"tail\n".to_vec()).unwrap();
+    for i in 0..AFTER {
+        out.send(format!("after-{i}\n").into_bytes()).unwrap();
+    }
+    drop((out, err));
+    rig.hub.finish(Duration::from_secs(30)).unwrap().unwrap();
+
+    let mut reports = Vec::new();
+    rig.sink
+        .writers(&mut |w| reports.push(w.close(Instant::now())));
+    let got: Vec<_> = reports
+        .iter()
+        .map(|r| (r.destination, r.settled, r.dropped_lines, r.failed))
+        .collect();
+    assert_eq!(got, vec![("cri_log", true, 2, None)]);
     assert_eq!(
         texts(&rig.log),
         (0..AFTER).map(|i| format!("after-{i}")).collect::<Vec<_>>()

@@ -14,9 +14,11 @@ use fandhe_container_core::observability::OpName;
 
 use super::{
     APPEND_OP_NAME, Entry, FLUSH_OP_NAME, ITEM_OVERHEAD_BYTES, Item, QueuedLogSink, WriterReport,
-    lost_lines, stall_line,
+    lost_lines, push, stall_line,
 };
-use crate::logs::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, SinkOutcome, StreamKind};
+use crate::logs::{
+    LinePart, LogSink, MAX_LINE_BYTES, PartEnd, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
+};
 
 const K: usize = MAX_LINE_BYTES;
 const WAIT: Duration = Duration::from_secs(10);
@@ -39,13 +41,29 @@ struct Gated {
     gate: Mutex<Receiver<()>>,
     calls: Mutex<usize>,
     fail_part_at: Option<(usize, ErrorCode)>,
-    fail_flush: Option<ErrorCode>,
+    /// 回復しうる記録先では最初の 1 回だけ失敗し、失敗状態にする。
+    fail_flush: Mutex<Option<ErrorCode>>,
+    /// 真なら `CriFileSink` と同じく失敗状態を自分で持ち、`reopen` で解除する（失敗中の呼び出しは即 `Err`）。
+    recoverable: bool,
+    failed: Mutex<Option<ErrorCode>>,
 }
 
 impl Gated {
     fn new(
         fail_part_at: Option<(usize, ErrorCode)>,
         fail_flush: Option<ErrorCode>,
+    ) -> (Arc<Self>, Receiver<Ev>, Sender<()>) {
+        Self::build(fail_part_at, fail_flush, false)
+    }
+
+    fn recoverable(fail_part_at: usize) -> (Arc<Self>, Receiver<Ev>, Sender<()>) {
+        Self::build(Some((fail_part_at, ErrorCode::Internal)), None, true)
+    }
+
+    fn build(
+        fail_part_at: Option<(usize, ErrorCode)>,
+        fail_flush: Option<ErrorCode>,
+        recoverable: bool,
     ) -> (Arc<Self>, Receiver<Ev>, Sender<()>) {
         let (etx, erx) = mpsc::channel();
         let (gtx, grx) = mpsc::channel();
@@ -54,7 +72,9 @@ impl Gated {
             gate: Mutex::new(grx),
             calls: Mutex::new(0),
             fail_part_at,
-            fail_flush,
+            fail_flush: Mutex::new(fail_flush),
+            recoverable,
+            failed: Mutex::new(None),
         });
         (sink, erx, gtx)
     }
@@ -82,15 +102,45 @@ impl LogSink for Gated {
         let mut calls = self.calls.lock().unwrap();
         let n = *calls;
         *calls += 1;
+        let mut failed = self.failed.lock().unwrap();
+        if let Some(code) = *failed {
+            return Err(TraitError::new(code, "failed state"));
+        }
         match self.fail_part_at {
-            Some((at, code)) if at == n => Err(TraitError::new(code, "injected")),
+            Some((at, code)) if at == n => {
+                if self.recoverable {
+                    *failed = Some(code);
+                }
+                Err(TraitError::new(code, "injected"))
+            }
             _ => Ok(()),
         }
     }
 
+    fn reopen(&self, _: Instant, _: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
+        *self.failed.lock().unwrap() = None;
+        Ok(RetiredWriter::default())
+    }
+
+    fn owns_failure_state(&self) -> bool {
+        self.recoverable
+    }
+
+    fn failure_code(&self) -> Option<ErrorCode> {
+        *self.failed.lock().unwrap()
+    }
+
     fn flush(&self) -> Result<(), TraitError> {
+        let code = {
+            let mut fail = self.fail_flush.lock().unwrap();
+            if self.recoverable { fail.take() } else { *fail }
+        };
+        if self.recoverable && code.is_some() {
+            *self.failed.lock().unwrap() = code;
+        }
+        // 失敗状態を立ててから知らせる（受け手が開き直しで解除できる）。
         let _ = self.events.lock().unwrap().send(Ev::Flush);
-        match self.fail_flush {
+        match code {
             Some(code) => Err(TraitError::new(code, "injected")),
             None => Ok(()),
         }
@@ -407,6 +457,7 @@ fn item(stream: StreamKind, end: PartEnd, starts_line: bool) -> Entry {
         bytes: Vec::new(),
         end,
         starts_line,
+        counted: false,
         at: t(0),
     })
 }
@@ -466,4 +517,202 @@ fn sup3_sup7_4946_resume_reopens_acceptance() {
     );
     assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
     assert_eq!(written(&ev), vec![b"a".to_vec(), b"c".to_vec()]);
+}
+
+const INTERNAL: Result<SinkOutcome, TraitError> = Ok(SinkOutcome::Unaccepted(ErrorCode::Internal));
+
+fn reopen(q: &QueuedLogSink) {
+    let gate: ReopenGate<'_> = &|f: &mut dyn FnMut()| {
+        f();
+        true
+    };
+    assert!(q.reopen(Instant::now() + WAIT, gate).is_ok());
+}
+
+/// 本文と断片の通し番号だけを順に集める。
+fn parts(ev: &Receiver<Ev>) -> Vec<(Vec<u8>, u64)> {
+    ev.try_iter()
+        .filter_map(|e| match e {
+            Ev::Part { bytes, index, .. } => Some((bytes, index)),
+            Ev::Flush => None,
+        })
+        .collect()
+}
+
+/// SUP-7・CRI-2・REPAIR-4: 回復しうる記録先の `Err` で書き手は抜けず、失った行を 1 回ずつ数える。
+/// 行の途中の `Err` は残りを終端まで捨て、失敗中の行は `Unaccepted`、開き直しの後は次の行頭から書く。
+#[test]
+fn sup7_cri2_4946_recoverable_failure_counts_each_line_once_and_resumes_after_reopen() {
+    let (inner, ev, release) = Gated::recoverable(0);
+    let q = QueuedLogSink::new(inner, "test");
+    assert!(q.owns_failure_state());
+    let ok = Ok(SinkOutcome::Accepted);
+    let out = |bytes: &[u8], index: u64, end: PartEnd| {
+        q.append_part_outcome(StreamKind::Stdout, bytes, part(index, end, t(0)))
+    };
+    assert_eq!(out(b"a0", 0, PartEnd::Continued), ok);
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    // 書き手が "a0" の途中で止まっている間に、行 A の残りと行 B を積む。
+    assert_eq!(out(b"a1", 1, PartEnd::Continued), ok);
+    assert_eq!(out(b"a2", 2, PartEnd::Lf), ok);
+    assert_eq!(out(b"b", 0, PartEnd::Lf), ok);
+    drop(release);
+    // A（途中の失敗で残りを捨てる）と B（失敗中の呼び出し）の 2 行。書き手は抜けずに締め切りまで残る。
+    let r = q.close(Instant::now() + WAIT);
+    assert_eq!(r, report(true, 2, 0, Some(ErrorCode::Internal)));
+    q.resume();
+    assert_eq!(q.failure_code(), Some(ErrorCode::Internal));
+    assert_eq!(out(b"c", 0, PartEnd::Lf), INTERNAL);
+    assert_eq!(q.flush_outcome(), INTERNAL);
+    reopen(&q);
+    assert_eq!(q.failure_code(), None);
+    assert_eq!(out(b"d", 0, PartEnd::Lf), ok);
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 3, 0, None));
+    assert_eq!(
+        parts(&ev),
+        vec![(b"b".to_vec(), 0), (b"d".to_vec(), 0)],
+        "a1 and a2 are skipped and c is never queued"
+    );
+}
+
+/// SUP-7・CRI-2・REPAIR-4: 書き手の `Err` の後、失敗中に捨てた同じ行の残りは `drop_part` の 1 回だけで数え、
+/// 書き手は数え済みの終端で数え直さない。開き直しの後の行は前の行の続きにしない。
+#[test]
+fn sup7_cri2_4946_mid_line_drop_after_writer_error_is_counted_once() {
+    let (inner, ev, release) = Gated::recoverable(0);
+    let q = QueuedLogSink::new(inner, "test");
+    let out = |stream, bytes: &[u8], index: u64, end: PartEnd| {
+        q.append_part_outcome(stream, bytes, part(index, end, t(0)))
+    };
+    let (o, e) = (StreamKind::Stdout, StreamKind::Stderr);
+    assert_eq!(
+        out(o, b"a0", 0, PartEnd::Continued),
+        Ok(SinkOutcome::Accepted)
+    );
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    drop(release);
+    let limit = Instant::now() + WAIT;
+    while q.failure_code().is_none() {
+        assert!(
+            Instant::now() < limit,
+            "timed out waiting for writer failure"
+        );
+        std::thread::yield_now();
+    }
+    // 行 A の残り（数えるのは最初の 1 回）と、失敗中に始まって開き直しの後に終わる stderr の行 E。
+    assert_eq!(out(o, b"a1", 1, PartEnd::Continued), INTERNAL);
+    assert_eq!(out(o, b"a2", 2, PartEnd::Lf), INTERNAL);
+    assert_eq!(out(e, b"e0", 0, PartEnd::Continued), INTERNAL);
+    reopen(&q);
+    assert_eq!(out(e, b"e1", 1, PartEnd::Lf), INTERNAL);
+    assert_eq!(out(o, b"b", 0, PartEnd::Lf), Ok(SinkOutcome::Accepted));
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 2, 0, None));
+    assert_eq!(parts(&ev), vec![(b"b".to_vec(), 0)]);
+}
+
+/// SUP-7・CRI-2・REPAIR-4: 回復しうる記録先で書き手を作れなかったら `Internal` を `failure_code` で見せ、`Err` にせず
+/// 行ごとに 1 回数える。列とともに数えた書きかけの行は残りを数え直さず、開き直しでは戻らない。
+#[test]
+fn sup7_cri2_4946_recoverable_spawn_failure_is_visible_and_counted() {
+    let (inner, ev, _release) = Gated::recoverable(usize::MAX);
+    let q = QueuedLogSink::new(inner, "test");
+    {
+        // 行 A の先頭を積んだ直後に書き手を作れなかった状態を作る（作成の失敗は注入できない）。
+        let mut st = q.shared.lock();
+        push(&mut st, item(StreamKind::Stdout, PartEnd::Continued, true));
+        st.streams[0].line_open = true;
+        q.spawn_failed(&mut st);
+    }
+    assert_eq!(q.failure_code(), Some(ErrorCode::Internal));
+    let out = |stream, index: u64, end: PartEnd| {
+        q.append_part_outcome(stream, b"x", part(index, end, t(0)))
+    };
+    assert_eq!(out(StreamKind::Stdout, 1, PartEnd::Lf), INTERNAL);
+    assert_eq!(out(StreamKind::Stderr, 0, PartEnd::Lf), INTERNAL);
+    assert_eq!(q.flush_outcome(), INTERNAL);
+    reopen(&q);
+    assert_eq!(q.failure_code(), Some(ErrorCode::Internal));
+    assert_eq!(out(StreamKind::Stdout, 0, PartEnd::Lf), INTERNAL);
+    // A・stderr の行・開き直しの後の行の 3 行。
+    assert_eq!(
+        q.close(Instant::now() + WAIT),
+        report(true, 3, 0, Some(ErrorCode::Internal))
+    );
+    assert_eq!(parts(&ev), vec![]);
+}
+
+/// SUP-7・CRI-2・REPAIR-4: 書きかけの行の後の flush の失敗でも、行の残りは開き直しの後に続きとして書かず、
+/// その行を終端で 1 回だけ数える。開き直しの後の行は行頭（通し番号 0）から書く。
+#[test]
+fn sup7_cri2_4946_flush_failure_breaks_open_line_once() {
+    let (inner, ev, release) = Gated::build(None, Some(ErrorCode::Unavailable), true);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    let ok = Ok(SinkOutcome::Accepted);
+    let out = |bytes: &[u8], index: u64, end: PartEnd| {
+        q.append_part_outcome(StreamKind::Stdout, bytes, part(index, end, t(0)))
+    };
+    assert_eq!(out(b"a0", 0, PartEnd::Continued), ok);
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    assert_eq!(recv(&ev), Ev::Flush);
+    // flush の失敗を受けた直後に開き直しが済み、行 A の残りは失敗の見えないまま積まれる。
+    reopen(&q);
+    assert_eq!(out(b"a1", 1, PartEnd::Continued), ok);
+    assert_eq!(out(b"a2", 2, PartEnd::Lf), ok);
+    assert_eq!(out(b"b", 0, PartEnd::Lf), ok);
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
+    assert_eq!(parts(&ev), vec![(b"b".to_vec(), 0)]);
+}
+
+/// SUP-7・CRI-2・REPAIR-4: flush の失敗の後、終端の来ないまま次の行頭を失敗中に捨てたら、前の行は書き手が
+/// 内容なしの終端（数えていない側）で 1 回数え、捨てた行頭は `drop_part` が 1 回数える。
+#[test]
+fn sup7_cri2_4946_flush_failure_counts_line_closed_by_dropped_head() {
+    let (inner, ev, release) = Gated::build(None, Some(ErrorCode::Unavailable), true);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    let out = |bytes: &[u8], index: u64, end: PartEnd| {
+        q.append_part_outcome(StreamKind::Stdout, bytes, part(index, end, t(0)))
+    };
+    assert_eq!(out(b"a0", 0, PartEnd::Continued), Ok(SinkOutcome::Accepted));
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    assert_eq!(recv(&ev), Ev::Flush);
+    let unavailable = Ok(SinkOutcome::Unaccepted(ErrorCode::Unavailable));
+    assert_eq!(out(b"b", 0, PartEnd::Lf), unavailable);
+    reopen(&q);
+    assert_eq!(out(b"c", 0, PartEnd::Lf), Ok(SinkOutcome::Accepted));
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 2, 0, None));
+    assert_eq!(parts(&ev), vec![(b"c".to_vec(), 0)]);
+}
+
+/// SUP-7・CRI-2・REPAIR-4: もう一方のストリームの書き込みの失敗でも、書きかけの行を終端で 1 回だけ数え、
+/// 開き直しの後に続きとして書かない。失敗した行と合わせて 2 行。
+#[test]
+fn sup7_cri2_4946_other_stream_failure_breaks_open_line_once() {
+    let (inner, ev, release) = Gated::recoverable(1);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    let ok = Ok(SinkOutcome::Accepted);
+    let out = |stream, bytes: &[u8], index: u64, end: PartEnd| {
+        q.append_part_outcome(stream, bytes, part(index, end, t(0)))
+    };
+    let (o, e) = (StreamKind::Stdout, StreamKind::Stderr);
+    assert_eq!(out(o, b"a0", 0, PartEnd::Continued), ok);
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    assert_eq!(recv(&ev), Ev::Flush);
+    assert_eq!(out(e, b"e", 0, PartEnd::Lf), ok);
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    let limit = Instant::now() + WAIT;
+    while q.failure_code().is_none() {
+        assert!(
+            Instant::now() < limit,
+            "timed out waiting for writer failure"
+        );
+        std::thread::yield_now();
+    }
+    reopen(&q);
+    assert_eq!(out(o, b"a1", 1, PartEnd::Lf), ok);
+    assert_eq!(out(o, b"b", 0, PartEnd::Lf), ok);
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 2, 0, None));
+    assert_eq!(parts(&ev), vec![(b"b".to_vec(), 0)]);
 }

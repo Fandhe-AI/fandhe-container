@@ -11,13 +11,15 @@
 //! - 記録先は書き手から従来版（`append_part`・`flush`）で呼ぶ。受理の結果は列へ積んだ時点で返し済みのため
 //!
 //! 残る制約（REPAIR-3）: FS の中で止まった書き手は止められない（#4947）。包んだ記録先の `reopen`・
-//! `owns_failure_state` は外へ出さない（既定の実装のまま）。捕捉の経路への配線はまだ無い（#4946 の後続）。
+//! `owns_failure_state` は外へ出さない（既定の実装のまま）。捕捉の経路への配線と、
+//! [`QueuedLogSink::recorder`] の集計を構造化ログへ出す結線はまだ無い（#4946 の後続）。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
+use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
 use super::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, SinkOutcome, StreamKind};
@@ -27,6 +29,11 @@ pub const QUEUE_LIMIT_BYTES: usize = 4 * MAX_LINE_BYTES;
 
 /// 列の 1 件あたりに数える固定の量（バイト）。空行の連続でも件数を有界にする。
 pub const ITEM_OVERHEAD_BYTES: usize = 64;
+
+/// 書き手が記録先を呼ぶ操作の名前（[`QueuedLogSink::recorder`] の集計の鍵）。
+pub const APPEND_OP_NAME: &str = "append_part";
+/// 書き手が記録先を flush する操作の名前。
+pub const FLUSH_OP_NAME: &str = "flush";
 
 /// 書き手スレッドの名前（Linux の comm の 15 文字に収め、捕捉のスレッドと区別できる長さ）。
 const WRITER_THREAD_NAME: &str = "supervisor-logw";
@@ -105,6 +112,8 @@ struct Shared {
     work: Condvar,
     /// 書き手が抜けた（`close` の待ちを起こす）。
     progress: Condvar,
+    /// 書き手の記録先の呼び出しの成功・失敗とレイテンシ（REPAIR-4）。
+    recorder: OpRecorder,
 }
 
 impl Shared {
@@ -149,8 +158,15 @@ impl QueuedLogSink {
                 }),
                 work: Condvar::new(),
                 progress: Condvar::new(),
+                recorder: OpRecorder::new(),
             }),
         }
+    }
+
+    /// 書き手が記録先を呼んだ結果の集計（[`APPEND_OP_NAME`]・[`FLUSH_OP_NAME`]。REPAIR-4）。
+    /// 構造化ログへの出力は呼び出し元が `export_json_lines` で行う。
+    pub fn recorder(&self) -> &OpRecorder {
+        &self.shared.recorder
     }
 
     /// 受理を締め切り、受理済みの断片を `deadline` まで書き切るのを待つ。
@@ -388,6 +404,7 @@ fn fail(st: &mut State, code: ErrorCode, open: [bool; 2], inflight: bool) {
 fn run_writer(shared: &Shared, inner: &dyn LogSink) {
     // ストリームごとの断片の通し番号と先頭断片（捨てた断片を飛ばしても記録先へ整った `LinePart` を渡す）。
     let mut lines: [(u64, Vec<u8>); 2] = Default::default();
+    let ops = Ops::new(&shared.recorder);
     let mut st = shared.lock();
     loop {
         let entry = if let Some(entry) = st.queue.pop_front() {
@@ -417,8 +434,8 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             .is_some_and(|it| !matches!(it.end, PartEnd::Continued | PartEnd::Dropped));
         drop(st);
         let mut result = match item {
-            Some(item) => write_item(inner, &mut lines, item),
-            None if flush => inner.flush(),
+            Some(item) => ops.timed(ops.append.as_ref(), || write_item(inner, &mut lines, item)),
+            None if flush => ops.timed(ops.flush.as_ref(), || inner.flush()),
             None => Ok(()),
         };
         st = shared.lock();
@@ -428,7 +445,7 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             // 追記は済んでいる。flush の失敗で書き終えた行を失ったとは数えない（#4953）。
             lost_inflight = false;
             drop(st);
-            result = inner.flush();
+            result = ops.timed(ops.flush.as_ref(), || inner.flush());
             st = shared.lock();
         }
         if let Err(e) = result {
@@ -439,6 +456,34 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
     st.alive = false;
     drop(st);
     shared.progress.notify_all();
+}
+
+/// 書き手の記録先の呼び出しを計る（名前は固定の文字列で、作れなければ計らずに呼ぶ）。
+struct Ops<'a> {
+    recorder: &'a OpRecorder,
+    append: Option<OpName>,
+    flush: Option<OpName>,
+}
+
+impl<'a> Ops<'a> {
+    fn new(recorder: &'a OpRecorder) -> Self {
+        Self {
+            recorder,
+            append: OpName::new(APPEND_OP_NAME).ok(),
+            flush: OpName::new(FLUSH_OP_NAME).ok(),
+        }
+    }
+
+    fn timed(
+        &self,
+        name: Option<&OpName>,
+        f: impl FnOnce() -> Result<(), TraitError>,
+    ) -> Result<(), TraitError> {
+        match name {
+            Some(name) => self.recorder.record_op(name, f),
+            None => f(),
+        }
+    }
 }
 
 fn write_item(

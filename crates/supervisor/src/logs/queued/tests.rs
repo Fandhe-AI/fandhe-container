@@ -10,8 +10,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
+use fandhe_container_core::observability::OpName;
+
 use super::{
-    Entry, ITEM_OVERHEAD_BYTES, Item, QueuedLogSink, WriterReport, lost_lines, stall_line,
+    APPEND_OP_NAME, Entry, FLUSH_OP_NAME, ITEM_OVERHEAD_BYTES, Item, QueuedLogSink, WriterReport,
+    lost_lines, stall_line,
 };
 use crate::logs::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, SinkOutcome, StreamKind};
 
@@ -271,6 +274,33 @@ fn cri2_sup7_4946_dropped_line_head_closes_unterminated_line() {
     assert_eq!(rest.get(3), Some(&closed));
     assert_eq!(rest.get(4), Some(&Ev::Flush));
     assert_eq!(rest.len(), 5);
+}
+
+/// REPAIR-4: 書き手の記録先の呼び出しを操作ごとに成功・失敗とレイテンシで数える。
+#[test]
+fn repair4_4946_writer_records_op_stats() {
+    let stats = |q: &QueuedLogSink, name: &str| {
+        let s = q.recorder().snapshot_op(&OpName::new(name).unwrap());
+        s.map(|s| (s.success(), s.failure(), s.latency().is_some()))
+    };
+    let (inner, ev, release) = Gated::new(Some((1, ErrorCode::Unavailable)), None);
+    let q = QueuedLogSink::new(inner, "test");
+    assert_eq!(q.append(StreamKind::Stdout, b"a"), Ok(()));
+    assert!(matches!(recv(&ev), Ev::Part { .. }));
+    assert_eq!(q.append(StreamKind::Stdout, b"b"), Ok(()));
+    drop(release);
+    let r = q.close(Instant::now() + WAIT);
+    assert_eq!(r, report(true, 1, 0, Some(ErrorCode::Unavailable)));
+    assert_eq!(stats(&q, APPEND_OP_NAME), Some((1, 1, true)));
+    assert_eq!(stats(&q, FLUSH_OP_NAME), None);
+
+    let (inner, _ev, release) = Gated::new(None, None);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    assert_eq!(q.append(StreamKind::Stdout, b"a"), Ok(()));
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 0, 0, None));
+    assert_eq!(stats(&q, APPEND_OP_NAME), Some((1, 0, true)));
+    assert_eq!(stats(&q, FLUSH_OP_NAME), Some((1, 0, true)));
 }
 
 /// SUP-7・REPAIR-4: 記録先の最初の `Err` で失敗状態に固定し、列を捨てて失った行を重複なく数える。

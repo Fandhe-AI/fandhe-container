@@ -1,48 +1,26 @@
 //! OCI Runtime の `kill`（起動中コンテナのプロセスへシグナルを送る。TASK-30.1・CORE-2・OCI-6）。
 //!
-//! # 役割と呼び出し元
+//! `start`（TASK-29.3）が Running（pid あり）にしたコンテナへ、指定シグナルを 1 つ送る。`ContainerRuntime` の実装は plugin 側に
+//! 置く（PLUG-1）ため、create / start と同じく `StateStore` と送信境界 [`ProcessSignaler`] を依存注入で受ける自由関数とした。
 //!
-//! `start`（TASK-29.3）が Running（pid あり）にしたコンテナへ、指定シグナルを 1 つ送る。将来の
-//! plugin 側 `ContainerRuntime::kill` 実装・CLI が呼び出し元になる。`ContainerRuntime` の実装は
-//! plugin 側に置く（PLUG-1）ため、create / start と同じく `StateStore` と送信境界
-//! [`ProcessSignaler`] を依存注入で受ける自由関数とした。
-//!
-//! # 処理順（ERR-2・REPAIR-4）
-//!
+//! 処理順（ERR-2・REPAIR-4）:
 //! 1. 操作名 `kill` で `OpRecorder` に記録する（全終了経路）。失敗は公開境界で `OciRuntimeError` へ変換する（TASK-96.3）
 //! 2. `StateStore::get`。未 create の ID は `NotFound`（signaler は呼ばない）
-//! 3. 状態の確認。`Running`・pid あり（と将来の `Created`・pid あり）だけ送信へ進む。`Running`・pid なし
-//!    （中断された start の予約）と、それ以外（`Created`・pid なし / `Creating` / `Stopped`）は
-//!    `FailedPrecondition`
-//! 4. [`ProcessSignaler::signal`] を `call_bounded` で上限つきに呼ぶ（REPAIR-5）。kill 全体の絶対期限を
-//!    signaler 経由で `ContainerChild` まで渡し、実際の送信直前（回収状態のロック取得後）に期限を確認する。
-//!    `Timeout` 後に遅れて起動・復帰した worker は、呼ぶ直前の印・期限確認と送信直前の期限確認で送信を抑止する
+//! 3. 状態の確認。`Running`・pid あり（と将来の `Created`・pid あり）だけ送信へ進む。`Running`・pid なし（中断された start の予約）と、
+//!    それ以外（`Created`・pid なし / `Creating` / `Stopped`）は `FailedPrecondition`
+//! 4. [`ProcessSignaler::signal`] を `call_bounded` で上限つきに呼ぶ（REPAIR-5）。kill 全体の絶対期限を signaler 経由で
+//!    `ContainerChild` まで渡し、送信直前（回収状態のロック取得後）に確認する。`Timeout` 後に遅れて復帰した worker は送信しない
 //!
-//! # PID 再利用対策（SEC-1・CORE-1）
-//!
-//! `StateStore` に記録された pid へ生の `kill(2)` は送らない。記録と送信の間にプロセスが回収される
-//! と、pid が無関係のプロセスへ再利用されている可能性があるためである。送信は、起動ハンドル
-//! （`LaunchedProcess`。start が返す）を持つ [`ProcessSignaler`] の実装だけが行い、回収状態の排他の下で
-//! 未回収の自分の子にだけ送る（`ContainerChildProcess::signal` → `ContainerChild::send_signal`）。
-//!
-//! # 到達範囲（REPAIR-3）
-//!
-//! - kill は終了を待たず、状態も更新しない（`ContainerRuntime::kill` の契約）。戻り値は照合した時点の
-//!   状態。終了を検知して Stopped へ遷移させるのは起動ハンドルの所有者（supervisor。TASK-157）の責務
-//! - 本番の [`ProcessSignaler`] は本 crate に無い（supervisor が提供する。launcher と同じ扱い）
-//! - delete（`delete.rs`。状態ファイル・cgroup の削除は TASK-30.2・TASK-30.3）・stop（SIGTERM → 猶予 →
-//!   SIGKILL）は範囲外
-//!
-//! # cgroup 全体への送信（`KillTarget::AllProcesses`。CRI-5・CORE-4・TASK-62.7.2）
-//!
-//! shim v2 の `Kill(all=true)`（containerd の `WithKillAll`）用。状態に記録された cgroup 配置
-//! （`StateRecord::cgroup`）のコンテナ cgroup を fd 起点で検証つきに開き、`cgroup.kill` へ書く
-//! （`cgroups::kill_recorded_container_cgroup`）。signaler は呼ばない。受けるシグナルは SIGKILL だけ
-//! （`KillRequest::all_processes` が型で保証）。名前に instance を含み再利用されない cgroup を検証済み fd
-//! 経由で指すため、pid 再利用の対策（SEC-1・CORE-1）の対象外。`populated 0` は待たない（終了を待たない契約）。
-//! 配置の記録が無い状態では init だけへ縮退せず `FailedPrecondition`（fail-closed）。cgroup が既に無い・空なら
-//! 成功（冪等）。Linux 以外は `Unimplemented`。残余: stop の意図を立てないため、再起動ポリシーつきの
-//! コンテナは kill の後に再起動されうる（`all=false` の kill と同じ）。
+//! - PID 再利用対策（SEC-1・CORE-1）: `StateStore` の pid へ生の `kill(2)` は送らない。送信は起動ハンドルを持つ [`ProcessSignaler`] の実装だけが行う
+//! - 到達範囲（REPAIR-3）: kill は終了を待たず状態も更新しない（戻り値は照合した時点の状態）。終了検知と Stopped への遷移は
+//!   supervisor（TASK-157）の責務で、本番の [`ProcessSignaler`] も supervisor が提供する（本 crate に無い）。
+//!   delete（TASK-30.2・TASK-30.3）・stop（SIGTERM → 猶予 → SIGKILL）は範囲外
+//! - `KillTarget::AllProcesses`（CRI-5・CORE-4・TASK-62.7.2。shim v2 の `Kill(all=true)`）: 状態の cgroup 配置（`StateRecord::cgroup`）の
+//!   コンテナ cgroup を fd 起点で検証つきに開き `cgroup.kill` へ書く（`cgroups::kill_recorded_container_cgroup`）。signaler は呼ばず、
+//!   受けるシグナルは SIGKILL だけ（`KillRequest::all_processes` が型で保証）。再利用されない cgroup を検証済み fd 経由で指すため
+//!   pid 再利用の対策の対象外で、`populated 0` は待たない。配置の記録が無い状態は init だけへ縮退せず `FailedPrecondition`
+//!   （fail-closed）、cgroup が既に無い・空なら成功（冪等）、Linux 以外は `Unimplemented`。残余: stop の意図を立てないため、
+//!   再起動ポリシーつきのコンテナは kill の後に再起動されうる（`all=false` と同じ）
 //!
 //! エラーメッセージは固定文言のみで、pid・パス・errno を含めない。
 
@@ -65,6 +43,9 @@ use crate::traits::{
 pub(super) const KILL_OP_NAME: &str = "kill";
 
 /// シグナル送信の境界（PID 再利用対策。SEC-1・CORE-1）。
+///
+/// 記録と送信の間にプロセスが回収されると pid が無関係のプロセスへ再利用され得るため、送信は回収状態の排他の下で
+/// 未回収の自分の子にだけ行う（`ContainerChildProcess::signal` → `ContainerChild::send_signal`）。
 ///
 /// # 契約
 ///

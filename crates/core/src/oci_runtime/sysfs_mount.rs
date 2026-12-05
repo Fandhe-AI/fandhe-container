@@ -1,46 +1,28 @@
-//! `mounts[]` の sysfs の指定を検証済みの型へ変換する（TASK-29 追補・#2020・SEC-2・OCI-4・CORE-5）。
+//! `mounts[]` の sysfs の指定を検証済みの型へ変換する（TASK-29 追補・SEC-2・OCI-4・CORE-5）。
 //!
-//! # 役割と呼び出し元
+//! OCI の既定 config は `{"destination":"/sys","type":"sysfs"}` を含む。実行層はこれを**読み取り専用の sysfs**として `/sys` に供給する。
+//! 本モジュールは「何を受けて何を拒否するか」を純粋関数 [`SysfsMountSpec::from_mounts`] と検証済みの型 [`SysfsMountSpec`] に固定する。
+//! `start` が呼び、結果は `LaunchSpec` → 本番 launcher → pivot 前段（Linux 限定の `exec::mount_sysfs`）へ渡る。適用側は本型だけを入力にし、
+//! `OciMount` の文字列を再解釈しない。`cfg` を付けず 3 OS でビルドし、syscall・ファイルシステムへのアクセスをしない（CLI-1）。
+//! 種類の判定は `OciMountKind::of`（bind／sysfs／暗黙の供給済み／その他。分類の詳細はその doc）が共有する。`BindMountSet` は sysfs を飛ばし
+//! （位置は保つ）、Landlock のルール生成も同じ分類で `/sys` の sysfs を扱う。分類を変えるときは両者と照合試験を更新する。
 //!
-//! OCI の既定 config は `{"destination":"/sys","type":"sysfs"}` を含む。実行層は #2020 のオーナー判断
-//! （#2018 の 3。2026-10-15）により、これを**読み取り専用の sysfs**として `/sys` に供給する。本モジュールは
-//! 「何を受けて何を拒否するか」を純粋関数 [`SysfsMountSpec::from_mounts`] と検証済みの型 [`SysfsMountSpec`] に
-//! 固定する。`start` が呼び、結果は `LaunchSpec` → 本番 launcher → pivot 前段（Linux 限定の
-//! `exec::mount_sysfs`）へ渡る。適用側は本型だけを入力にし、`OciMount` の文字列を再解釈しない。
-//!
-//! `cfg` を付けず 3 OS でビルドし、syscall・ファイルシステムへのアクセスをしない（CLI-1）。
-//!
-//! # 種類の判定の共有
-//!
-//! `OciMountKind::of` が `mounts[]` の 1 件を bind／sysfs／暗黙の供給済み／その他に分類する。bind の判定（`type == "bind"`、
-//! または options に `bind` / `rbind`）を優先し、それ以外で `type == "sysfs"` のものを sysfs とする。type と宛先が暗黙の
-//! 固定集合（`/proc` の proc・`/dev` の tmpfs・`/dev/pts` の devpts・`/dev/shm` の tmpfs）に一致するものを暗黙の供給済みとする
-//! （#2347 の A-2・#4713。`/dev/mqueue`・`/sys/fs/cgroup` は供給していないため入れない）。暗黙の供給済みは start が
-//! `implicit_mounts::check_implicit_mounts` で許可表と照合し、収まるものだけを bind の検証で読み飛ばす（#4717）。
-//! `BindMountSet` は sysfs を飛ばし（位置は保つ）、Landlock のルール生成も同じ分類で `/sys` の sysfs を
-//! 扱う。分類を変えるときは両者と照合試験を更新する。
-//!
-//! # 受け入れ規則
-//!
+//! 受け入れ規則:
 //! - 宛先: 正規化後に `/sys` と完全一致のみ。それ以外は [`SysfsMountErrorKind::UnsupportedDestination`]
 //! - `source`: 無指定または `"sysfs"` のみ（カーネルは使わない値。ホストのパスとして扱わない）
-//! - options: `ro`・`nosuid`・`nodev`・`noexec` のみ（いずれも常に付くため no-op）。
-//!   `rw`・`suid`・`dev`・`exec` は [`SysfsMountErrorKind::RestrictionLifting`]、伝播系は
-//!   [`SysfsMountErrorKind::Propagation`]、それ以外（`defaults`・`rro` 等の未知）は
+//! - options: `ro`・`nosuid`・`nodev`・`noexec` のみ（いずれも常に付くため no-op。型が常に真を返し、外した値を表現できない。REPAIR-2）。
+//!   `rw`・`suid`・`dev`・`exec` は
+//!   [`SysfsMountErrorKind::RestrictionLifting`]、伝播系は [`SysfsMountErrorKind::Propagation`]、それ以外（`defaults`・`rro` 等の未知）は
 //!   [`SysfsMountErrorKind::UnsupportedOption`]
 //! - 件数: sysfs は 1 件まで（2 件目は [`SysfsMountErrorKind::DuplicateDestination`]）
-//! - 常に付ける: `ro`・`nosuid`・`nodev`・`noexec`（型が常に真を返し、外した値を表現できない。REPAIR-2）
 //!
-//! # OCI Runtime Spec・runc との差
+//! OCI Runtime Spec・runc との差（runc・moby の扱いは一次資料で確かめきれていない。差が確定したら本表を更新する。REPAIR-3）:
 //!
 //! | 項目 | 仕様・runc の読み | 本実装 |
 //! | -- | -- | -- |
 //! | 宛先 | 任意 | `/sys` のみ |
 //! | `rw`・`suid`・`dev`・`exec` | 受ける | 拒否（黙って ro に丸めない。SEC-1） |
 //! | 供給方式 | 新しい sysfs を載せる。rootless は rbind へ差し替える（runc。条件は未確認） | 事前に方式を決め、失敗しても縮退しない（`exec::mount_sysfs`） |
-//!
-//! runc・moby の扱いは一次資料で確かめきれていない部分がある（未確認の項目は上表に明記）。差が確定したら
-//! 本表を更新する（REPAIR-3）。
 
 use std::fmt;
 
@@ -59,11 +41,13 @@ pub(crate) enum OciMountKind {
     Bind,
     /// sysfs（bind ではなく `type == "sysfs"`）。
     Sysfs,
-    /// 暗黙に供給する既定のマウントの候補と type・宛先が一致するもの（[`ImplicitTarget`]。bind でも sysfs でもない）。
+    /// 暗黙に供給する既定のマウントの候補と type・宛先が一致するもの（[`ImplicitTarget`]。bind でも sysfs でもない）。type と宛先が
+    /// 暗黙の固定集合（`/proc` の proc・`/dev` の tmpfs・`/dev/pts` の devpts・`/dev/shm` の tmpfs）に一致するものを指し、
+    /// `/dev/mqueue`・`/sys/fs/cgroup` は供給していないため入れない。
     /// 個々の項目だけを見た分類で、その起動で実際に供給されるかは表さない（`--ipc=host` や `/dev/shm` の bind の指定が
     /// あると既定の `/dev/shm` の tmpfs は載らない）。後続の受理の処理は、この分類だけで読み飛ばさず、起動時の供給の条件を
-    /// 別に確かめる（#4716）。受理の可否は start が許可表（#4714）と起動の供給で決め、受けた項目だけを読み飛ばす。
-    /// 供給を示さない launcher では [`Self::Other`] と同じく拒否される（#4717・#2347 の A-2・OCI-4・TASK-29 追補・MS-2）。
+    /// 別に確かめる。受理の可否（#2347 の A-2）は start が `implicit_mounts::check_implicit_mounts` で許可表と起動の供給から決め、受けた項目だけを
+    /// bind の検証で読み飛ばす。供給を示さない launcher では [`Self::Other`] と同じく拒否される（OCI-4・TASK-29 追補・MS-2）。
     ImplicitSupplied,
     /// 上記以外（実行層は未対応）。
     Other,
@@ -402,7 +386,7 @@ mod tests {
         );
     }
 
-    /// OCI-4・#4713: type と宛先が暗黙の固定集合に一致する項目は暗黙の供給済み。宛先は正規化してから比べる（末尾の `/`・
+    /// OCI-4: type と宛先が暗黙の固定集合に一致する項目は暗黙の供給済み。宛先は正規化してから比べる（末尾の `/`・
     /// `.` の要素）。`/dev/mqueue`・`/sys/fs/cgroup`・宛先違いの tmpfs・type 違い・type なしはその他。bind が優先される。
     #[test]
     fn oci4_4713_implicit_supplied_kind() {

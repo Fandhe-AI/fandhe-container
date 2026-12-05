@@ -1,35 +1,23 @@
-//! OCI Runtime ライフサイクル（TASK-29・CORE-2・OCI-4）の置き場。
+//! OCI Runtime ライフサイクル（TASK-29・CORE-2・OCI-4）の置き場。`cfg(target_os)` を付けず 3 OS でビルドされる（CLI-1）。
 //!
-//! bundle の `config.json` を型として読み込む `config`（TASK-29.1.1）と、
-//! `mounts[].destination` の正規化・トラバーサル拒否 `mount_destination`（TASK-29.1.2）、
-//! プロセス未起動の状態初期化 `create`（TASK-29.2）が実装済み。
-//! `start`（TASK-29.3）も実装済みで、起動は依存注入する `ProcessLauncher` に委ねる。本番 launcher
-//! `ProductionLauncher`（`launcher.rs`。Linux。#1816）は実装済みで、`confirm_no_process`（#1817）は launcher 自身が
-//! 起動した範囲の確認まで実装済み（別プロセスで起動した残存の確認は未対応）。supervisor の start 経路は呼び出しスレッドでの直接 launch へ再構成済み（#1819）。restart の再 launch は supervisor が呼び出しスレッドで直接行う（#2043）。
-//! 実プロセスで通す実機前提の結合試験は `tests/production_launcher.rs`（#1818。`-- --ignored`。実機での実行結果の記録は #1621）。
-//! `kill`（TASK-30.1。送信は依存注入する `ProcessSignaler` に委ね、本番実装は supervisor〔TASK-157〕待ち）
-//! も実装済み。`delete`（TASK-30.2・TASK-30.3）は cgroup（依存注入する `ContainerCgroupRemover`。Linux の
-//! 本番実装は `cgroups::DelegatedCgroup`）と `StateStore` のレコード（状態ファイル）を削除する。OCI-7 の
-//! 参照登録・解除は `create_with_image` / `delete_releasing_image_ref`（TASK-183.8.1。依存注入する
-//! `ContainerImageRefs` 経由）が担い、本番のアダプタは cli の `StoreImageRefs`（#2315）で CLI から配線済み、plugin 経由の配線は未実装である
-//! （REPAIR-3: 実装済みを装わない）。イメージのレイヤーを rootfs へ展開する依存注入口 `ImageRootfsUnpacker`
-//! （#2342）も同様で、`create_with_image` が展開先の作成・展開・失敗時の後始末を担い、作った rootfs は状態に記録して delete が状態削除の後に消す（#2378）。本番の展開器は cli の `image_unpack`（`create --unpack`。#2377）にあり、CRI・plugin 経由の配線は未実装である（#2791）。モジュールは
-//! `cfg(target_os)` を付けず 3 OS でビルドされる（CLI-1）。
-//! create / start / kill / delete は依存注入された `OpRecorder` へ固定の操作名（`create`・`start`・`kill`・
-//! `delete`）で成功 / 失敗と所要時間を記録する（REPAIR-4・TASK-84.4。delete は TASK-30.2 で同じ
-//! `record_op` パターンにより計装）。
-//! 失敗を表すエラー型 `OciRuntimeError` と終了コード対応表 `exit_code_for`（ERR-2・TASK-96.1）は定義済み。
-//! create / start / kill / delete の失敗は `OciRuntimeError` で返し、標準エラー向け 1 行 JSON は `write_json_line` で
-//! 出せる（TASK-96.2・TASK-96.3）。実 stderr への書き出しとプロセス終了は CLI 側（TASK-79・TASK-95）の
-//! 責務で未結線である（REPAIR-3）。
-//! launcher が fork 前に cgroup 要件を検査する関数 `require_cgroup_join`（#1814・CORE-3）も置く。
-//! `mounts[]` の bind mount の指定を検証済みの型へ変換する `bind_mounts`（#1911）は型と検証で、適用の段は `exec` に実装済み
-//! （#1912〜#1914）、`start` と本番 launcher へも結線済み（#1915。検証済みの集合は `LaunchSpec::bind_mounts` で渡る）。
-//! bind 以外の種類の `mounts[]` は未対応で `start` が拒否する（REPAIR-3）。
-//! 例外は start の rootfs 固定（`RootfsDir::pin`。`exec::open_dir_beneath` を使う。検証後の差し替えの違反は
-//! `RootfsPinError` で運び、exec の経路が監査ログの層 `mount` へ記録する。start の経路は `build_spec` が launcher の拒否の記録先へ記録する。#2623・#1702）と
-//! `ContainerChildProcess` で、`launch.rs` 内に `cfg(target_os = "linux")` で局所化している。Linux 以外の
-//! start は rootfs を固定できないため、起動前に `Unimplemented` で拒否する（fail-closed）。
+//! - `config`（TASK-29.1.1）: bundle の `config.json` を型として読む。`mount_destination`（TASK-29.1.2）: `mounts[].destination` の正規化
+//! - `create`（TASK-29.2）: プロセス未起動の状態初期化。`start`（TASK-29.3）: 起動は依存注入する `ProcessLauncher` に委ねる
+//! - 本番 launcher は `ProductionLauncher`（`launcher.rs`。Linux）。`confirm_no_process` は launcher 自身が起動した範囲まで
+//!   （別プロセスで起動した残存の確認は未対応）。実機の結合試験は `tests/production_launcher.rs`（`-- --ignored`。結果の記録は #1621）
+//! - `kill`（TASK-30.1）: 送信は依存注入する `ProcessSignaler`。本番実装は supervisor（TASK-157）待ち
+//! - `delete`（TASK-30.2・TASK-30.3）: cgroup（依存注入する `ContainerCgroupRemover`。Linux は `cgroups::DelegatedCgroup`）と `StateStore` のレコードを削除する
+//! - イメージ（OCI-7・TASK-183.8.1）: 参照の登録・解除は `create_with_image` / `delete_releasing_image_ref`（`ContainerImageRefs` 経由）。
+//!   CLI は `StoreImageRefs`（#2315）・`image_unpack`（`create --unpack`）で配線済み。plugin 経由は未実装（REPAIR-3）で、
+//!   展開器 `ImageRootfsUnpacker` の CRI・plugin 経由の配線も未実装（#2791）
+//! - create / start / kill / delete は `OpRecorder` へ固定の操作名で成功 / 失敗と所要時間を記録する（REPAIR-4・TASK-84.4）。
+//!   `require_cgroup_join` は launcher が fork 前に cgroup 要件を検査する（CORE-3）
+//! - 失敗は `OciRuntimeError`・終了コード対応表 `exit_code_for`（ERR-2・TASK-96.1）で返し、標準エラー向け 1 行 JSON は
+//!   `write_json_line`（TASK-96.2・TASK-96.3）で出せる。実 stderr への書き出しとプロセス終了は CLI 側（TASK-79・TASK-95）の責務で未結線（REPAIR-3）
+//! - `bind_mounts`: `mounts[]` の bind 指定を検証済みの型へ変換する。適用は `exec`、`start` と本番 launcher へ結線済み
+//!   （`LaunchSpec::bind_mounts`）。bind 以外の種類の `mounts[]` は未対応で `start` が拒否する（REPAIR-3）
+//! - Linux 限定の例外は start の rootfs 固定（`RootfsDir::pin`。`exec::open_dir_beneath`）と `ContainerChildProcess`（`launch.rs` 内で
+//!   `cfg(target_os = "linux")` に局所化）。検証後の差し替えは `RootfsPinError` で運び、exec 経路が監査ログの層 `mount` へ、
+//!   start 経路は `build_spec` が launcher の拒否の記録先へ記録する。Linux 以外の start は rootfs を固定できず `Unimplemented` で拒否（fail-closed）
 
 mod bind_mounts;
 mod cgroup_requirement;
@@ -57,8 +45,8 @@ mod start;
 mod sysfs_mount;
 mod working_dir;
 
-/// `RootfulHostRoot`（uid 0）の恒久拒否の固定文言（#2241 の決定 D1 A・D2 A・SEC-5・#4709）。code は
-/// `PermissionDenied`。launcher・保持役・supervisor の `privilege_for_status`・共有クライアントの `privilege_gate` が
+/// `RootfulHostRoot`（uid 0）の恒久拒否の固定文言（#2241 の決定 D1 A・D2 A・SEC-5）。code は `PermissionDenied`。
+/// launcher・保持役・supervisor の `privilege_for_status`・共有クライアントの `privilege_gate` が
 /// 同じ文言を返すよう、この定義だけを使う（値を含めない）。
 pub const ROOTFUL_REFUSED_MESSAGE: &str =
     "the rootful privilege model is permanently refused by policy (SEC-5)";

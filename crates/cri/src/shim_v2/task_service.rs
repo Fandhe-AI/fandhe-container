@@ -1,96 +1,33 @@
-//! containerd Task API の Create / Start / Delete / Exec / Wait / State / Kill / Shutdown を `ContainerRuntime` へつなぐサービス（CRI-5・ERR-3・TASK-62.2・TASK-62.3.1・TASK-62.3.2・TASK-62.4・TASK-62.7.2・MS-7）。
+//! containerd Task API の Create / Start / Delete / Exec / Wait / State / Kill / Shutdown を `ContainerRuntime` へつなぐサービス
+//! （CRI-5・ERR-3・TASK-62.2・62.3.1・62.3.2・62.4・62.7.2・MS-7）。
 //!
-//! [`ServiceRegistry::dispatch`](super::service::ServiceRegistry::dispatch) から呼ばれる同期ハンドラで、
-//! 接続ごとのスレッド上で動く。コンテナの作成・起動は [`RuntimeAdapter`] 経由で行い、core の具象型には
-//! 依存しない（CRI-7・PLUG-1）。ランタイム側の失敗は `crate::error` の表（ERR-3）で gRPC コードへ写し、
-//! ttrpc の `Response.status` に載せる。
+//! [`ServiceRegistry::dispatch`](super::service::ServiceRegistry::dispatch) から呼ばれる同期ハンドラで、接続ごとのスレッド上で動く。
+//! 実行層は [`RuntimeAdapter`] 経由で呼び、core の具象型には依存しない（CRI-7・PLUG-1）。失敗は `crate::error` の表（ERR-3）で
+//! gRPC コードへ写して ttrpc の `Response.status` に載せる。未対応の欄（`rootfs`・`options`・`terminal`・stdio・`checkpoint`）は
+//! 黙って無視せず `UNIMPLEMENTED` で拒否する（fail-closed。REPAIR-3）。`rootfs`・`options` は確保を避けるため復号前に走査して拒否する。
 //!
-//! 未対応の欄は黙って無視せず `UNIMPLEMENTED` で拒否する（fail-closed。REPAIR-3）:
-//! `rootfs`・`options`・`terminal`・`stdin`/`stdout`/`stderr`・`checkpoint`/`parent_checkpoint`。
-//! `Exec`・`Start(exec_id)` と、`exec_id` つきの `State`・`Kill`・`Wait`・`Delete` は [`TaskExecLauncher`] が差し込まれた
-//! ときだけ動き、無ければ `UNIMPLEMENTED`（"exec_id is not supported"。何も登録できないため。TASK-62.4・#3681）。
-//! `rootfs` と `options`（型に持たない）は repeated / 入れ子の確保を避けるため、復号前に走査して拒否する。
+//! - Exec 系: `Exec`・`Start(exec_id)` と、`exec_id` つきの `State`・`Kill`・`Wait`・`Delete` は [`TaskExecLauncher`] が差し込まれた
+//!   ときだけ動き、無ければ `UNIMPLEMENTED`。起動は `Start(exec_id)` が行う（containerd の意味論。TASK-62.4）
+//! - Delete: state（削除前の pid・終了コード）→ `remove(force=false)`。実行中は core の `FailedPrecondition`（9）で拒否される。
+//!   `exit_status` は終了コード（不明は 255）、`exited_at` は停止済みの終了検知時刻
+//! - Wait（TASK-62.3.2）: `wait_exit` で `Stopped` を待つ。期限は `min(timeout_nano, WaitConfig::timeout)` で、超えたら
+//!   `DEADLINE_EXCEEDED`（4）、負の `timeout_nano` は runtime を呼ばずに 4。未起動の `Created` は終了扱いにしない
+//! - State / Kill / Shutdown（TASK-62.7.2）: State は Running → RUNNING、Stopped → STOPPED（`exit_status` はこのときだけ。不明は 255）で、
+//!   `bundle`・stdio・`terminal` は空。Kill の `signal` は 1..=64 以外を `INVALID_ARGUMENT`、`all = true` は cgroup 全体へ `cgroup.kill` で
+//!   送り（`KillTarget::AllProcesses`。CORE-4）SIGKILL 以外は `INVALID_ARGUMENT`、cgroup 配置の記録が無ければ `FAILED_PRECONDITION`
+//!   （init だけへ縮退しない）、停止済みは `NOT_FOUND`。Shutdown は [`ShutdownSignal`] があるとき、`now = true` かコンテナが残って
+//!   いないときだけ終了を要求し（冪等）、state の他のエラーは終了せずに返す（fail-closed）
 //!
-//! 検査の順序（Create）: 復号前の走査（rootfs → options）→ 復号 → id → bundle → terminal → stdio → checkpoint。
-//! 検査の順序（Exec）: 起動役の有無 → 復号 → id → exec_id → terminal / stdio → spec（type URL・上限・JSON・各欄）
-//! → コンテナが Running か → 登録（重複・上限）。起動は `Start(exec_id)` が行う（containerd の意味論）。
+//! exec_id つきの State / Kill / Wait / Delete（#3681・CRI-5）は `adapter` を呼ばず `created` も触らず、登録簿だけを引く（未登録は
+//! `NOT_FOUND`）。未起動の Kill と実行中の Delete は `FAILED_PRECONDITION`、終了済みの Kill は `NOT_FOUND`、`exec_id` と `all = true` の組は
+//! `UNIMPLEMENTED`。Wait は未起動なら `Started` まで期限内で待ち（CRI の ExecSync が `Start` より前に呼ぶため。早期には返さない）、
+//! 待ち中に登録が除去・再作成されたら `NOT_FOUND`。Delete はコンテナのゲートを取り `Start(exec_id)` と直列にする。
 //!
-//! Delete の検査の順序: 復号（repeated / `Any` の欄が無いので走査は不要）→ exec_id があれば exec の経路 → id（アダプタ）。
-//! 手順は state（削除前の pid・終了コードを採る）→ `remove(force=false)`。containerd の Delete に force は
-//! 無く、実行中のコンテナは core の `FailedPrecondition`（9）で拒否される。応答の `exit_status` は
-//! 終了コード（不明は 255）、`exited_at` は停止済みで core が記録した終了検知時刻（未記録は未設定。#3682）。
-//! 既知の制約: state と remove の間に状態が変わりうる（その場合の `exit_status` は不正確）。pid のある
-//! `Created` は core の契約で force=false では削除できない。plugin 越しでは最悪 2 回分の待ちになる。
-//!
-//! Wait（TASK-62.3.2）の検査の順序: 復号 → exec_id（空以外は exec の経路）→ id（アダプタの state）。
-//! `RuntimeAdapter::wait_exit`（core の `ContainerRuntime::wait_exit`）で `Stopped` を待ち、終了コードを返す。期限は
-//! `min(timeout_nano, WaitConfig::timeout)`（`timeout_nano` が 0 なら `WaitConfig` だけ）で、超えたら `DEADLINE_EXCEEDED`（4）。負の `timeout_nano` は runtime を呼ばずに 4。
-//! 未起動の `Created` は終了扱いにしない。照会のエラー（待ちの途中の削除による NOT_FOUND を含む）は再試行せず返す。
-//! サーバーは要求を接続内で並行 dispatch するため待ちは他の RPC を止めず、停止・切断の通知を受けた Wait は期限前に取り消される。
-//!
-//! Connect（TASK-62.6）: `id` をアダプタの state で確かめ、`shim_pid`（自プロセス）と `task_pid`（無ければ 0）を返す。`version` は空。
-//!
-//! State / Kill / Shutdown（TASK-62.7.2）:
-//! - State: 状態は Creating / Created → CREATED、Running → RUNNING、Stopped → STOPPED、
-//!   それ以外 → UNKNOWN。`exit_status` は STOPPED のときだけ終了コード（不明は 255）。`exited_at` は STOPPED で core が記録した終了検知時刻だけ
-//!   （他の状態・未記録は未設定。値は壁時計で、誤差は wait の刻み程度。#3682）。`bundle`・stdio・`terminal` は
-//!   shim が持たないため空・未設定（REPAIR-3）。
-//! - Kill: `signal` は 1..=64 以外を `INVALID_ARGUMENT` にする。`all = true`
-//!   （containerd の `WithKillAll`）はコンテナの cgroup 全体へ `cgroup.kill` で送り（core の `KillTarget::AllProcesses`。
-//!   CRI-5・CORE-4）、SIGKILL 以外は `INVALID_ARGUMENT`。cgroup 配置の記録が無ければ `FAILED_PRECONDITION`（init だけへ
-//!   縮退しない）。cgroup が既に無い・空なら成功。停止済みは runc shim と同じく `NOT_FOUND`（"process already finished"）。state と kill の間の競合は core の応答をそのまま返す。
-//! - Shutdown: [`ShutdownSignal`] が差し込まれているときだけ動く。`now = true` かコンテナが残っていない（state が `NOT_FOUND`）とき
-//!   終了を要求し、コンテナが残っていれば何もせず成功を返す（runc shim と同じ）。state の他のエラーは終了せずに返す（fail-closed）。冪等。
-//!
-//! exec_id つきの State / Kill / Wait / Delete（#3681・CRI-5・CRI-1。`adapter` は呼ばず、`created` も触らない）:
-//! 検査の順序は 復号 → 起動役の有無 → `all`（Kill のみ）→ id → exec_id → signal の範囲（Kill のみ）→ 登録簿
-//! （未登録は `NOT_FOUND` "exec not found"）。段階と戻り値は containerd v2.1.4 の意味論に合わせる
-//! （`cmd/containerd-shim-runc-v2/task/service.go`・`process/exec.go`・`internal/cri/server/container_execsync.go`）:
-//! - State: 未起動（Created / Starting）は CREATED・pid 0、実行中は RUNNING・pid、終了済みは STOPPED・pid・終了コード
-//!   （不明・負値は 255）。応答の `id` は exec ID（runc と同じ。`exec_id` 欄は空）。
-//! - Kill: 未起動は `FAILED_PRECONDITION`（"process not created"）、終了済みは `NOT_FOUND`（"process already finished"）、
-//!   実行中は `TaskExecProcess::signal` の結果をそのまま返す。`status()` が `Err` でも SIGKILL のときは `signal` へ進む（消滅未確認の exec への再 kill。#4148）。`exec_id` と `all = true` の組は `UNIMPLEMENTED` のまま
-//!   （runc の exec は `all` を無視するが、containerd v2.1.4 の `core/runtime/v2/process.go` は `all` を shim へ送らない。
-//!   未対応の欄を黙って無視しない〔REPAIR-3〕ため拒否を保つ。別のクライアントで必要になれば条件を外すだけで戻せる）。
-//! - Wait: containerd の CRI は `Wait` を `Start` より前に呼ぶ（ExecSync）ため、未起動は `Started` になるまで待ち、続けて終了を待つ。
-//!   期限は `min(timeout_nano, WaitConfig::timeout)` で、超えたら `DEADLINE_EXCEEDED`。待ち中に登録が除去・再作成されたら
-//!   `NOT_FOUND`（別登録へ乗り移らない）。`Started` を見つけた後はハンドルだけで待ち、Delete / purge が走っても終了コードを返す。
-//! - Delete: 未起動と終了済みは登録を除去して pid・終了コード（未起動は 0）を返す。実行中は `FAILED_PRECONDITION`
-//!   （"cannot delete a running process"）で除去しない。`status()` の失敗は除去せず返す（fail-closed）。コンテナのゲートを取り、
-//!   `Start(exec_id)` の起動と直列にする。State / Kill / Wait はゲートを取らない。
-//!
-//! exec 登録の回収（#4058・CRI-5・REPAIR-5）: 登録簿は shim の外でコンテナが消えても残りうるため、次の契機で除去する。
-//! いずれも当該コンテナのゲートを保持したまま実行層の `NOT_FOUND` を観測し、同じゲートの中で除去する
-//! （`NOT_FOUND` 以外では除去しない。fail-closed）。
-//! - T1 コンテナの Delete で state / remove が `NOT_FOUND`。T2 Exec / Start(exec_id) の Running 確認が `NOT_FOUND`。
-//! - T3 shim の Create の成功（同じ ID の旧登録を引き継がない）。
-//! - T4 Exec が全体上限（`MAX_EXECS_TOTAL`）で失敗したとき、ゲートを手放して登録のある別コンテナを `try_lock` で
-//!   1 つずつ照会し、`NOT_FOUND` のものを除去してから 1 回だけやり直す（コンテナ単位の上限では掃除しない。
-//!   照会は登録のあるコンテナ数以下で、全体上限を埋められる呼び出し元は peer UID 照合済み〔PLUG-12・#803〕のため
-//!   レート制限は設けない）。v2 と v3 は [`TaskService::with_shared_created`] で登録簿を共有する。
-//! - T5 インスタンスの照合（#4220・CRI-5・SEC-1・CORE-1）: shim の外で削除され、さらに外で同じ ID で作り直されると
-//!   `state` は `NOT_FOUND` を返さず T1〜T4 に当たらない。そこで登録時のインスタンス識別子
-//!   （[`RuntimeContainerStatus::instance`]）を持たせ、Exec・Start(exec_id)・T4 の掃除で、ゲート保持中に `state` が返した
-//!   値と照合して違う登録を除去する。Start(exec_id) は除去後に `begin_start` が `NOT_FOUND`（"exec not found"。T1 と
-//!   同じ結果）を返し、起動役を呼ばない。Exec は旧い登録を除いてから登録するため、同じ exec_id の再登録・
-//!   コンテナ単位の上限も回復する。`None` 同士は判定できないので残す（片側だけ `None` は除去する）。
-//!   exec_id つきの State / Kill / Wait / Delete は照合しない（adapter を呼ばない不変条件を保つ）ため、作り直された後の
-//!   未起動の exec は次の Exec・Start(exec_id)・T4 で除去されるまで見えたままになるが、起動はされない。
-//! - RuntimeService 側の Exec（ストリーミング）も同じ規則 `adapter::instance_matches` で、URL 発行時に記録した値を
-//!   起動時に照合する（#4286。実装は plugin-cri の `exec_launcher`）。
-//! - 残余: 識別子を報告しない実行層の実装と、識別子の記録が無い旧い状態のコンテナは T5 で保護されない。状態ルートを
-//!   消して作り直すと revision の採番が初めからになるが、shim の寿命の中では現実には起きない。
-//!
-//! 未起動（Created）の exec の Wait は、コンテナが停止しても期限まで待つ（#4058・CRI-1。早期には返さない）。
-//! 理由: (1) runc shim と同じ挙動（containerd v2.1.4 の `process/exec.go` の `Wait` は `waitBlock` を待ち、
-//! `SetExited` は起動済みプロセスにだけ呼ばれる）。(2) 実際のクライアント（CRI の ExecSync）は Start が失敗すると
-//! `Delete(exec_id)` を呼び、本 shim では登録が除去されて Wait が 1 刻み以内に `NOT_FOUND` で戻る。上記の回収でも同じ。
-//! (3) それ以外は REPAIR-5 の期限が上限。(4) 早く返すには刻みごとに `adapter.state` を照会することになり、
-//! 「exec_id つきの State / Kill / Wait / Delete は adapter を呼ばない」不変条件が崩れ、restart による一時的な
-//! Stopped を終了と誤認しうる。
-//!
-//! 期限（REPAIR-5）: Wait は上記の期限を持つ。他のメソッドは `ContainerRuntime` の契約で実装側が期限を持ち、
-//! shim は追加の期限を設けない。socket の権限・peer UID の照合は #803（TASK-62.7）の範囲。
+//! exec 登録の回収（#4058・CRI-5・REPAIR-5）: ゲート保持中に実行層の `NOT_FOUND` を観測したときだけ除去する（他では除去しない。
+//! fail-closed）。契機はコンテナの Delete・Exec / Start(exec_id) の Running 確認・shim の Create の成功・全体上限（`MAX_EXECS_TOTAL`）
+//! での掃除（呼び出し元は peer UID 照合済みのためレート制限は設けない。PLUG-12）。shim の外で削除され同じ ID で作り直された場合は、
+//! 登録時のインスタンス識別子（[`RuntimeContainerStatus::instance`]）と照合して違う登録を除去する（#4220・SEC-1・CORE-1。
+//! `None` 同士は判定できないので残す）。識別子を報告しない実行層は保護されない。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;

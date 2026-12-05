@@ -1,24 +1,19 @@
 //! shim v2 Task API の Exec 用の型・検証・登録簿（CRI-5・TASK-62.4・MS-7）。
 //!
-//! containerd の意味論では `Exec` は exec プロセスを登録するだけで、起動は続く `Start`（`exec_id` つき）が
-//! 行う。[`super::task_service::TaskService`] が `Exec` で [`parse_process_spec`] と [`ExecRegistry`] を使い、
+//! containerd の意味論では `Exec` は exec プロセスを登録するだけで、起動は続く `Start`（`exec_id` つき）が行う。
+//! [`super::task_service::TaskService`] が `Exec` で [`parse_process_spec`] と [`ExecRegistry`] を使い、
 //! `Start(exec_id)` で [`TaskExecLauncher`] を呼ぶ。
 //!
-//! 起動役 [`TaskExecLauncher`] は本モジュールでトレイトとして定義するだけで、実装は持たない。`ContainerRuntime`
-//! （core）に exec は無く、本番の入口は supervisor の `run_command_with_pidfd` にあるが cri は依存しない
-//! （PLUG-1 の境界を保つ）。本番の実装は plugin-cri の `task_exec::ShimExecLauncher`（Linux のみ。#4148）で、shim バイナリの
-//! 登録簿が v2・v3 の `TaskService` へ差し込む（#4149。TASK-62.7）。
-//! 差し込まれない既定の `TaskService` は `Exec` / `Start(exec_id)` と、`exec_id` つきの `State` / `Kill` / `Wait` /
-//! `Delete` を `UNIMPLEMENTED` で拒否する（fail-closed）。
+//! 起動役 [`TaskExecLauncher`] は本モジュールでトレイトとして定義するだけで、実装は持たない。`ContainerRuntime`（core）に
+//! exec は無く、本番の入口は supervisor の `run_command_with_pidfd` にあるが cri は依存しない（PLUG-1 の境界を保つ）。
+//! 本番の実装は plugin-cri の `task_exec::ShimExecLauncher`（Linux のみ）で、shim バイナリの登録簿が `TaskService` へ差し込む（TASK-62.7）。
+//! 差し込まれない既定の `TaskService` は `Exec` / `Start(exec_id)` と、`exec_id` つきの `State` / `Kill` / `Wait` / `Delete` を
+//! `UNIMPLEMENTED` で拒否する（fail-closed）。起動した exec は [`TaskExecProcess`] として登録簿が保持し、`exec_id` つきの
+//! `State` / `Kill` / `Wait` / `Delete` が [`ExecRegistry::snapshot`] 経由で引く。
 //!
-//! 起動した exec は [`TaskExecProcess`]（起動したそのプロセスだけを指すハンドル）として登録簿が保持し、
-//! `State` / `Kill` / `Wait` / `Delete`（`exec_id` つき。#3681）が [`ExecRegistry::snapshot`] 経由で引く。
-//!
-//! 外部入力（`Any` の JSON）は untrusted として検証する。受け付けない欄は黙って捨てず `UNIMPLEMENTED`、
-//! 未知の欄は `INVALID_ARGUMENT`。エラーは固定の英語文のみで、spec の中身や環境変数の値は返さない。
-//!
-//! 出典: type URL は containerd の `core/runtime/typeurl.go`（`typeurl.Register(&specs.Process{}, "types.containerd.io",
-//! "opencontainers/runtime-spec", major, "Process")`、major は 1）。欄は OCI runtime-spec v1.2 `config.md` の Process 節。
+//! 外部入力（`Any` の JSON）は untrusted として検証する。受け付けない欄は黙って捨てず `UNIMPLEMENTED`、未知の欄は
+//! `INVALID_ARGUMENT`。エラーは固定の英語文のみで、spec の中身や環境変数の値は返さない。
+//! 出典: type URL は containerd の `core/runtime/typeurl.go`、欄は OCI runtime-spec v1.2 `config.md` の Process 節。
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;

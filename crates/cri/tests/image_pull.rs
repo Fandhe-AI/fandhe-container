@@ -2339,7 +2339,7 @@ async fn cri2_oci7_pull_cancelled_after_publish_still_registers() {
 
 /// OCI-7・SEC-1・CRI-3（#4179）: 2 回目の pull で config と layer1 をリース済みの既存 blob として再利用した後、
 /// layer2 の取得中に `blobs/sha256` がおとりへの symlink に差し替わっても、config の読み取りは検査済み root の fd 起点で
-/// 開き直して拒否される（おとりの config は読まれない。旧実装はパスを辿っておとりを読み `DataLoss` になっていた）。
+/// 開き直して拒否される（おとりの config は読まれない。パスを辿っておとりを読めば `DataLoss` になる）。
 /// おとり・移動先の本物の blob は無傷で、ステージングは空に戻る。macOS はパス起点のため Linux だけで照合する。
 #[cfg(all(
     target_os = "linux",
@@ -2356,7 +2356,7 @@ fn oci7_sec1_pull_rejects_leased_config_after_blob_dir_swapped_to_symlink() {
     assert_eq!(first.blob_fetches.load(Ordering::SeqCst), 3);
     fs::remove_file(blob_path(&dir, SHA_LAYER2)).expect("remove layer2");
 
-    // おとり: config は同じ長さで内容だけ違う（旧実装なら digest 不一致の `DataLoss` で区別できる）。
+    // おとり: config は同じ長さで内容だけ違う（読まれれば digest 不一致の `DataLoss` で区別できる）。
     let decoy = dir.0.join("decoy-blobs");
     fs::create_dir(&decoy).expect("decoy dir");
     let mut decoy_cfg = blob_body(SHA_CONFIG);
@@ -2394,7 +2394,7 @@ fn oci7_sec1_pull_rejects_leased_config_after_blob_dir_swapped_to_symlink() {
 /// `unpack/` の作成・展開は pull ディレクトリの fd 起点で検査済みの実体へ向かい、おとりには何も書かれない。差し替えは
 /// 展開の前の照合（`check_staging_dir_current`）で固定のエラーとして拒否され、pull は失敗する。
 ///
-/// この試験は事前の照合があるため、旧実装（パス起点）でも通る。fd 起点であること自体の識別力は oci の
+/// この試験は事前の照合があるため、パス起点でも通る。fd 起点であること自体の識別力は oci の
 /// `oci7_sec1_unpack_dir_after_pull_dir_swap_extracts_into_verified_dir` が担う。Linux x86_64 / aarch64 だけで照合する。
 #[cfg(all(
     target_os = "linux",
@@ -2427,8 +2427,8 @@ fn oci7_sec1_pull_rejects_swapped_pull_dir_and_decoy_stays_empty() {
 
 /// OCI-7・SEC-1・CRI-3・#4283: 展開の途中で公開先の `rootfs` が別名へ移されておとり（`sha256/` だけを持つ）への symlink に
 /// 差し替わると、pull は公開の前の照合で固定のエラー（`Internal`）として拒否する。おとりの `sha256` は空のまま、
-/// 移動先の本物の `sha256` にも公開されず、ステージングも残らない。旧実装（パス起点の公開）は差し替え後のおとりへ
-/// 公開して成功していた。Linux x86_64 / aarch64 だけで照合する。
+/// 移動先の本物の `sha256` にも公開されず、ステージングも残らない。パス起点の公開なら差し替え後のおとりへ
+/// 公開して成功してしまう。Linux x86_64 / aarch64 だけで照合する。
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

@@ -1,61 +1,28 @@
-//! containerd shim v2 バイナリのブートストラップ手順（start / delete / serve。CRI-5・TASK-62.7.1・MS-7・#872）。
+//! containerd shim v2 バイナリのブートストラップ手順（start / delete / serve。CRI-5・TASK-62.7.1・MS-7）。
 //!
-//! containerd は `containerd-shim-<name>-v2` を exec し、次の規約で shim を起動する
-//! （containerd v2.1.4 の `core/runtime/v2/binary.go`・`pkg/shim/shim.go` で確認）。
+//! containerd は `containerd-shim-<name>-v2` を exec して起動する（containerd v2.1.4 の `core/runtime/v2/binary.go` で確認）。
+//! - `start`: argv は `-namespace <ns> -address <containerd.sock> -publish-binary <path> -id <id> [-debug] start`。stdout と
+//!   stderr は 1 本にまとめて読まれアドレス文字列になるため、成功時は stdout に改行なしの `unix://<path>` だけを書き、
+//!   stderr へは書かない。常駐する子が containerd の出力 pipe を継承すると待ちが戻らなくなるため、子の stderr は null にする
+//! - `delete`: argv は `-namespace -address -publish-binary -id <id> -bundle <path> [-debug] delete`。stdout は protobuf の `DeleteResponse`
+//! - action なし: 内部モード（デーモン本体）。`start` が起動し、listener を stdin で受け取る
 //!
-//! - `start`: argv は `-namespace <ns> -address <containerd.sock> -publish-binary <path> -id <id> [-debug] start`。
-//!   containerd は stdout と stderr を 1 本にまとめて読み、全体をアドレス文字列（ttrpc の version 2）として扱う。
-//!   このため成功時は stdout に改行なしの `unix://<path>` だけを書き、stderr へは何も書かない。
-//!   常駐する子が containerd の出力 pipe を継承すると containerd の待ちが戻らなくなるため、子の stderr は null にする
-//! - `delete`: argv は `-namespace -address -publish-binary -id <id> -bundle <path> [-debug] delete`。
-//!   stdout は protobuf の `DeleteResponse` として復号される
-//! - action なし: 本モジュール固有の内部モード（デーモン本体）。`start` が起動し、listener を stdin で受け取る
+//! 呼び出し元は plugin-cri の bin `containerd-shim-fandhe-container-v2` の薄い main（[`run_cli_with_context`]）。本番の
+//! `ContainerRuntime` は plugin-cri にしか無く、cri から plugin-cri への依存は禁止（CRI-7・PLUG-1）のため、cri は引数の解析・
+//! 手順・ttrpc サーバーだけを持つ（`docs/design/shim-v2-production-binary.md`）。非 Linux の bin は `EmptyTaskService` を登録する。
 //!
-//! 呼び出し元: `fandhe-container-plugin-cri` の bin `containerd-shim-fandhe-container-v2`（`src/bin/containerd_shim_v2.rs`。
-//! #3684・TASK-62.6）の薄い main が [`run_cli_with_context`] を呼ぶ。サービスの登録簿は呼び出し側が注入する。
-//! 本番の `ContainerRuntime`（`CoreLifecycleRuntime`）は plugin-cri にしか無く、cri から plugin-cri への依存は
-//! `tests/dependency_direction.rs` が禁じている（CRI-7・PLUG-1）。そのため bin の置き場所を plugin-cri にし、cri は
-//! 引数の解析・start / delete / serve の手順・ttrpc サーバーという共有部品だけを持つ
-//! （判断は `docs/design/shim-v2-production-binary.md`。`docs/architecture.md` は cri を「plugin バイナリから呼ばれる実装ライブラリ」としている）。
-//! 非 Linux の plugin-cri の bin は本番の runtime を結線できず Shutdown だけの `EmptyTaskService` を登録する（REPAIR-3）。
-//!
-//! 出力形式: 従来形式の `unix://<path>` を採る。JSON の BootstrapParams（version 3）は task API の版の決定（#669）に
-//! 結びつくため採らない。
-//!
-//! socket の置き場所と権限: `FANDHE_CONTAINER_SHIM_SOCKET_DIR`（containerd から継承する環境変数で、containerd と
-//! 同じ信頼度。主に試験用）か、既定の状態ルートの兄弟 `fandhe-container-shim`（rootful は `/run/fandhe-container-shim`）。
-//! 状態ルートの中には置かない（`FileStateStore::open` は `@revision` 以外のエントリがあると新規ではないと判定するため）。
-//! ディレクトリは 0700、socket は 0600。symlink・通常ファイル・緩い権限・実効 uid と異なる所有者は fail-closed で拒否する
-//! （bind・再利用・delete のいずれの前にも検査する。PLUG-12）。
-//!
-//! 排他（REPAIR-5）: 同一 id の `start` / `delete` は `<socket 名>.lock` への `flock`（期限つきの `try_lock` 再試行）で
-//! 直列化し、stale 判定・削除・bind・READY 確認をプロセス間で排他する。失敗時に消すのは自分が bind した socket だけ。
-//!
-//! peer UID（PLUG-12）: デーモンは accept 直後に `SO_PEERCRED` / `getpeereid` で接続元を照合し、
-//! 実効 uid と root（0）以外を切断する。拒否は理由（許可外 uid・uid 取得失敗）を区別して、状態ルート直下の
-//! `@audit.log`（Linux は core の `FileAuditSink` を包んだ `ControlAuditRelay` 経由。単一スレッドの間に作る）へ
-//! 監査レコードとして届ける（SEC-4）。記録先を確保できなければ起動しない（置き場所の上書きでも縮退しない。試験は
-//! `XDG_RUNTIME_DIR` で状態ルートを隔離する）。デーモンの stderr（監査の失敗通知を含む）は置き場所の `daemon.log`
-//! （0600・追記。開く時に 1 MiB 以上なら `daemon.log.1` へ回す）へ向ける。
-//! 非 Linux は記録先を持たない（plugin-cri の main と同じ。#2430）。
-//!
-//! `-publish-binary` は検証して [`ServeContext`] に保持し（#4154）、[`super::publish`] が TaskCreate・TaskStart・TaskDelete・TaskExit・TaskExecAdded・TaskExecStarted・exec の TaskExit を送る（#4155・#4156・#4281・#4317）。
-//! 呼び出し形・送る種別は `docs/design/shim-v2-production-binary.md` の「イベントの publish」を参照。
-//!
-//! 計測（REPAIR-4）: `start` / `delete` / デーモンの ttrpc は、結果と所要時間を置き場所の `ops.log`
-//! （0600・JSON Lines・1 MiB で `ops.log.1` へ回す）へ追記する。stdout / stderr は汚さない。
-//!
-//! 終了時の順序（#4222）: Shutdown の応答を流し切る → サーバー停止 → ロック・socket の片付け → publish キューの排出（有界。
-//! containerd の Shutdown 呼び出しの期限〔既定 3 秒〕を排出で食わないよう、応答の後に行う）。
+//! socket の置き場所と権限: `FANDHE_CONTAINER_SHIM_SOCKET_DIR`（containerd から継承する環境変数。主に試験用）か、既定の状態
+//! ルートの兄弟 `fandhe-container-shim`（rootful は `/run/fandhe-container-shim`）。ディレクトリは 0700、socket は 0600。
+//! symlink・通常ファイル・緩い権限・実効 uid と異なる所有者は fail-closed で拒否する（bind・再利用・delete の前に検査。PLUG-12）。
+//! 排他（REPAIR-5）: 同一 id の `start` / `delete` は `<socket 名>.lock` への `flock`（期限つきの `try_lock` 再試行）で直列化する。
+//! peer UID（PLUG-12）: accept 直後に `SO_PEERCRED` / `getpeereid` で照合し、実効 uid と root（0）以外を切断して状態ルート直下の
+//! `@audit.log` へ監査レコードとして届ける（SEC-4）。記録先を確保できなければ起動しない。
+//! 終了時の順序: Shutdown の応答を流し切る → サーバー停止 → ロック・socket の片付け → publish キューの排出（有界）。
 //!
 //! 範囲外（REPAIR-3。未実装を装わない）:
-//! - デーモンの寿命は Shutdown RPC（[`ShutdownSignal`]。TASK-62.7.2・#873）と socket の `(dev, ino, mtime)` の生存確認（1 秒間隔。
-//!   delete 経路用）の併用。Shutdown で抜けたときは応答を流し切る有界な猶予（`SHUTDOWN_RESPONSE_GRACE`）の後にサーバーを止め、
-//!   ロック保持下で自分が bind した socket と lock を片付ける（取れなければ固定語彙を `daemon.log` へ出して残す）
-//! - delete での実行層のコンテナの後始末は注入口 [`run_with_hooks`] の前段で plugin-cri が行う（入口の `-id`・`-bundle` の検証と
-//!   状態ルートの記録の照合は #4151、残ったコンテナの停止・回収と終了状態の応答は #4152。この module 自体は実行層に触れない）
-//! - stdin の options・デーモンのログ（`<bundle>/log`）・grouping
-//! - Windows。`run` は `UNIMPLEMENTED`
+//! - デーモンの寿命は Shutdown RPC（[`ShutdownSignal`]）と socket の `(dev, ino, mtime)` の生存確認（1 秒間隔。delete 経路用）の併用
+//! - delete での実行層のコンテナの後始末は注入口 [`run_with_hooks`] の前段で plugin-cri が行い、この module 自体は実行層に触れない
+//! - stdin の options・デーモンのログ（`<bundle>/log`）・grouping・Windows（`run` は `UNIMPLEMENTED`）
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

@@ -1,14 +1,8 @@
 //! sandbox・コンテナの記録（`record` サブモジュールの符号化済みバイト列）を状態ルート配下に 1 件 1 ファイルで
-//! 置く記録ストア（CRI-1・OCI-7・REPAIR-5・SEC-1。#2932。設計は `docs/design/cri-record-readoption.md`）。
+//! 置く記録ストア（CRI-1・OCI-7・REPAIR-5・SEC-1。設計は `docs/design/cri-record-readoption.md`）。
 //!
 //! 役割: plugin-cri の再起動をまたいで CRI 層の項目を残すための「バイト列の置き場」。中身（記録の解釈）は
-//! 持たず、`record` の厳密な復号に委ねる。ストアは untrusted なバイト列として扱う。
-//!
-//! 呼び出し元: R4（#2933。sandbox の書く・消す時点。`CriRuntimeService::with_record_store` で注入。実装済み）。
-//! 呼び出し元: R5（#2934。コンテナの書く・消す時点。実装済み）・R6（#2935。sandbox の起動時の列挙と再採用。
-//! `readopt`。実装済み）・R7（#2936。コンテナの再採用と core の状態との照合。実装済み）。呼び出し元になる予定:
-//! R9（#2938。plugin-cri の本番配線。実装済み）。本単位ではトレイトと
-//! ファイル実装（`FileRecordStore`。unix のみ）までを置く。
+//! 持たず、`record` の厳密な復号に委ねる。ストアは untrusted なバイト列として扱う。トレイトとファイル実装（unix のみ）を置く。
 //!
 //! 置き場: `<状態ルート>/.cri/records/{sandboxes,containers}/<id>.rec`。ファイル名は検証済みの
 //! [`RecordId`]（64 文字の小文字 16 進）だけから作り、記録の中のパスは信頼しない。
@@ -22,15 +16,13 @@
 //!   registry の `in_flight` で 1 つに保証されるため、比較交換（CAS）は持たない
 //! - **上限**: 件数・1 件の長さ・保持量（列挙で読み込む総バイト量）・走査するエントリ数に上限を置く
 //! - **期限（REPAIR-5）**: 列挙は専用スレッドで行い、1 件ごとと全体の期限を持つ。止まった読み取りは
-//!   継続せず列挙全体を `Timeout` にする（起動を fail-closed にする。containerd が 1 件を Unknown として続行する
-//!   のとの差。止まったスレッドを抱えたまま次を読めないため）
+//!   継続せず列挙全体を `Timeout` にする（起動を fail-closed にする。止まったスレッドを抱えたまま次を読めないため）
 //! - **計測（REPAIR-4）**: `put` / `remove` / `list` の全終了経路で、操作名・種別・結果区分・所要時間だけを
 //!   [`RecordStoreOpRecorder`] へ渡す（既定は [`NoopRecordStoreOpRecorder`]。バイト列・ID・パスは渡さない）
 //! - **壊れた記録**: ファイルは消さず、列挙結果に失敗として返す（手動回収は R10）
 //!
 //! 残余: 通常ファイルの確認と open の間に FIFO へ差し替えられると open がブロックし得る。置き場は 0700 で
-//! 同じ UID に限られ、全体の期限で起動を失敗させて抑える。非 unix にはファイル実装を置かない
-//! （plugin-cri の本番自体が非 unix では `Unimplemented`）。
+//! 同じ UID に限られ、全体の期限で起動を失敗させて抑える。非 unix にはファイル実装を置かない。
 
 use std::fmt;
 use std::time::Duration;

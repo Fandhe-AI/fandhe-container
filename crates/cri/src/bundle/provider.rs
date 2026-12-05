@@ -1,5 +1,5 @@
 //! bundle ディレクトリの作成・`config.json` の書き込み・解放を担う汎用の [`BundleProvider`] 実装
-//! （CRI-1・CRI-2・OCI-4・SEC-1。#2395）。
+//! （CRI-1・CRI-2・OCI-4・SEC-1）。
 //!
 //! `CriRuntimeService` の `CreateContainer`（worker スレッド上）が `prepare` を、Create の巻き戻しと
 //! `RemoveContainer` が `release` を呼ぶ。bundle は `<root>/<container_id>/` に作り、`config.json` を書く。
@@ -9,20 +9,19 @@
 //! 名前として使う。bundle ディレクトリは構築時に開いた root の fd 起点で `mkdirat`（末尾の symlink を辿らない・既存は
 //! `FAILED_PRECONDITION` で消さない）し、fd で受けた [`BundleDir`] を `RootfsSource` と `config.json` の書き込みへ渡す。
 //! 解放と `prepare` の巻き戻しも fd 起点で、`<root>/<id>` が作った実体と同じことを (dev, ino) で確かめた時だけ名前を
-//! 消す（差し替えを検出したら名前に触れず `FAILED_PRECONDITION`。おとりの木を消さない。OCI-7・SEC-1・#4321）。
+//! 消す（差し替えを検出したら名前に触れず `FAILED_PRECONDITION`。おとりの木を消さない。OCI-7・SEC-1）。
 //! symlink・通常ファイルの bundle は消さずに拒否する。I/O エラーの OS 文字列やパスはメッセージへ含めない（固定文言のみ）。
 //!
 //! 所有: 既存の bundle を理由に `prepare` が拒否した ID は「この provider が作っていない」ため記録し、直後の
 //! `release`（呼び出し元の巻き戻し）では何も消さない。`root` は構築時に所有者・祖先の書き込み権・symlink を検証し、
 //! 操作のたびに構築時の (dev, ino) と一致することを確かめる。
 //!
-//! **fd 起点にしない範囲（残余。REPAIR-3）**: fd 起点の操作は oci の `ExtractRoot` の安全な API（`unsafe` は oci の `sys` に
-//! 閉じる）を使い、本 crate に `unsafe` は足さない。Linux の x86_64 / aarch64 以外（macOS 等）はパス起点の実装で、入口の
-//! 再検査に頼る。`list_bundle_ids` の列挙と `effective_uid` の使い捨てファイルも root の fd 起点（#4378。前後の
-//! `verify_root` は検出器として残す）。パス起点に残るのは root の祖先の所有者・書き込み権の検査（`check_trusted_chain`）。
-//! 差し替えを検出した巻き戻しは、移動先に残る空の
-//! bundle ディレクトリの名前が分からないため回収しない（`config.json`・`resolv.conf` と rootfs の中身だけを消す）。
-//! `PreparedBundle` が返すパスを core がその後に使う経路は対象外（返す時点の同一性だけを確かめる）。
+//! fd 起点にしない範囲（残余。REPAIR-3）: fd 起点の操作は oci の `ExtractRoot` の安全な API（`unsafe` は oci の
+//! `sys` に閉じる）を使い、本 crate に `unsafe` は足さない。Linux の x86_64 / aarch64 以外（macOS 等）は
+//! パス起点の実装で、入口の再検査に頼る。`list_bundle_ids` の列挙と `effective_uid` の使い捨てファイルも root の fd 起点。
+//! パス起点に残るのは root の祖先の所有者・書き込み権の検査（`check_trusted_chain`）。
+//! 差し替えを検出した巻き戻しは、移動先の空の bundle ディレクトリの名前が分からないため回収しない
+//! （`config.json`・`resolv.conf` と rootfs の中身だけを消す）。`PreparedBundle` が返すパスの事後の使用は対象外。
 //! `root` を信頼できる所有者の非共有ディレクトリに置く前提で使う。
 
 use std::collections::HashSet;

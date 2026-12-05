@@ -875,7 +875,7 @@ async fn task_59_2_without_runtime_keeps_stub_behavior() {
     );
 }
 
-/// 実行層が stopped を返したら created へ戻さず exited にし、再 Start を実行層へ届けない（P1 指摘）。
+/// 実行層が stopped を返したら created へ戻さず exited にし、再 Start を実行層へ届けない。
 #[tokio::test]
 async fn task_59_2_stopped_start_response_marks_exited() {
     let h = harness();

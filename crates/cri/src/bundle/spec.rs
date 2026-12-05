@@ -1,105 +1,31 @@
 //! CRI の `PodSandboxConfig`・`ContainerConfig` から OCI `config.json` への純粋な変換と入力検証
-//! （CRI-1・CRI-2・ERR-3・OCI-4・SEC-1・SEC-5・REPAIR-2。#2395）。
+//! （CRI-1・CRI-2・ERR-3・OCI-4・SEC-1・SEC-5・REPAIR-2）。項目ごとの受け入れ順序・担当・エラーコードは
+//! `docs/design/cri-config-acceptance.md`。
 //!
 //! ファイルシステムにも core にも触れない。呼び出し元は [`super::SpecBundleProvider`]（bundle ディレクトリへ
 //! `config.json` を書く）で、出力は core の `oci_runtime::parse_config_bytes` が読む形式である。
 //!
-//! **fail-closed**: 実行層（core の create・start）が受けない項目、または黙って落とすと要求より分離が弱くなる項目
-//! （privileged・ambient capability・seccomp / AppArmor の無効化・NODE の pid / ipc 等）は、黙って落とさず
-//! `UNIMPLEMENTED` で拒否する。値域外・形式不正は `INVALID_ARGUMENT`。エラー文言は固定文言と CRI の
-//! フィールド名だけにし、値（env の秘密値・パス）を含めない。
+//! **fail-closed**: 実行層が受けない項目、または黙って落とすと要求より分離が弱くなる項目（privileged・
+//! ambient capability・seccomp / AppArmor の無効化・NODE の pid / ipc 等）は `UNIMPLEMENTED` で拒否する。
+//! 値域外・形式不正は `INVALID_ARGUMENT`。エラー文言は固定文言と CRI のフィールド名だけにし、値を含めない。
 //!
-//! **上限**: 件数・長さは core の `oci_runtime::config` の上限（`CONFIG_MAX_*`）と同じ値を本モジュールで持つ
-//! （cri は core の `traits` だけを参照する境界のため。CRI-7）。一致は試験で core の定数と照合する。
+//! **上限**: 件数・長さは core の `oci_runtime::config` の上限（`CONFIG_MAX_*`）と同値で、試験で照合する（CRI-7）。
 //!
 //! **未実装・簡易実装（REPAIR-3）**:
-//! - tty は `process.terminal` へ写す。stdin / stdin_once は config.json に出さず、記録と StartContainer で運ぶ
-//!   （#4076）。attach の整合検査は `runtime_service::attach_impl`（D7。#4078）が担い、core の terminal は
-//!   supervisor の opt-in でだけ受ける（CRI-2・CRI-6）。
-//! - namespace の共有: pid の `POD` は未実装で、コンテナごとの新しい namespace にする（共有の欠落であり、
-//!   要求より分離が弱くなる方向ではない。core の PID 1 前提の証跡と両立しないため。#2674 の後続）。ipc の `POD` は
-//!   [`PodNamespacePaths`]（pod の保持役が作った user＋ipc＋net namespace のパス）が与えられたときだけ
-//!   `linux.namespaces[].path` で join する（core が user＋ipc の組と、それに net を足す形を受ける〔#2872〕。CRI-2・CORE-3。#2674）。
-//!   [`PodNamespacePaths`] は保持役の pid から `/proc/<pid>/ns/{user,ipc,net}` だけを組み立てる（#2776・#2878）。
-//!   `CriRuntimeService` は保持役の provider を注入したときだけ自 sandbox の記録の pid から作った値を渡す（#2876）。
-//!   本番（plugin-cri）は Linux・非 root で provider を注入済み（H6・#2877）のため共有される。rootful など注入しない構成では新しい namespace になる。
-//!   `/dev/shm` は ipc を join し CRI mounts に `/dev/shm` が無いときだけ pod の tmpfs を共有する（条件は `shares_pod_shm`。
-//!   config.json には出さず、Start が `StartRequest` の pod shm として渡す。CRI-2・CORE-3・SEC-1・#4823）。それ以外は core がコンテナごとの tmpfs を載せる。`/proc/<pid>` を
-//!   Create の時点で書く方式は pid の再利用で別 pod の namespace へ入り得る（SEC-1）ため採らない。
-//!   uts は ipc を join し保持役が pod の uts を持つ（sandbox の hostname が空でない）ときだけ `/proc/<pid>/ns/uts` へ
-//!   join し、config.json に `hostname` を出さない（保持役が設定済み。network の `NODE` でも同じ。CRI-2・CORE-3・#4612）。
-//! - network namespace: `POD` / `CONTAINER` は `{"type":"network"}` を出す。`POD` で pod の netns のパスを受けたとき
-//!   （[`build_runtime_config_with_pod_netns`]。`NetworkPlugin` 経由で作って結線した netns。#2675・NET-1）は
-//!   `{"type":"network","path":…}` にする。保持役のパスがあり ipc も join するときは保持役の `/proc/<pid>/ns/net` を出す
-//!   （#2878・NET-3。core の join は #2872 で実装済み）。パス無しの network は core の start が `Unimplemented` で拒否する
-//!   （`docs/design/cri-config-acceptance.md` の順 13）。`NODE`（host）は
-//!   network namespace を出さない（ホストの netns で動く。利用者が明示した場合だけ）。crictl 疎通確認
-//!   （#442）の pod.json（`scripts/testdata/cri/pod.json`）は `namespace_options.network = NODE` を明示して揃えてある（#2592）。
-//! - user namespace: `userns_options.mode` が `NODE` でも新しい user namespace にする（分離を強める方向。
-//!   uid の写像は core の launcher が権限モデルから導く。SEC-5）。`uids` / `gids` の指定は未実装（#2240）。
-//! - イメージ config（Entrypoint・Cmd・Env・WorkingDir・User・StopSignal）の解析は [`super::ImageRootfsSource`]（#2433）が行い、
-//!   ここでは [`ImageDefaults`] で受ける。イメージの User が名前・uid のみ（`/etc/passwd` の解決が要る形）のときは、
-//!   `ImageRootfsSource` が展開後の rootfs の passwd / group を fd 起点で読んで解決する（#2606）。解決できなかった
-//!   ときは [`ImageDefaults::user_unresolved`] で受け、CRI の `run_as_user` が無ければ `UNIMPLEMENTED` で拒否する
-//!   （root へ黙ってフォールバックしない）。
-//! - `run_as_username` は形式を検証し（空でない・256 バイト以下・NUL / `:` / `/` / 改行なし・数字だけは不可）、
-//!   `ImageRootfsSource` が展開後の rootfs の passwd で解決した値を [`ImageDefaults::resolved_run_as_username`] で受ける
-//!   （#2664・CRI-2・SEC-5）。`run_as_user` との同時指定は `INVALID_ARGUMENT`、`run_as_group` は `run_as_user` か
-//!   `run_as_username` があるときだけ有効。解決結果が無ければ `UNIMPLEMENTED`（root へ黙って落とさない）。
-//! - `dns_config` は [`resolv_conf::render`] で検証して resolv.conf を作り、`/etc/resolv.conf` への ro の bind を
-//!   `mounts[]` の末尾に出す（#2665・CRI-2・NET-5）。ファイル自体は [`super::SpecBundleProvider`] が bundle に書き、
-//!   そのパスを [`BundleFiles`] で受ける（本モジュールはファイルに触れない）。ファイルのパスを渡さない入口
-//!   （[`build_runtime_config`]）に空でない `dns_config` が来たら `UNIMPLEMENTED`（黙って落とさない）。
-//!   `ro` の bind 自体は #1917 で書き込み可能な root の下でも core が受理するようになったが、plugin-cri の
-//!   bundle は `<state_root>/.cri/bundles` にあり、core の start が状態ルート配下の source を拒否するため、現状は
-//!   この bind で止まる（拒否の理由はこの 1 点）。cri は受け入れて mount を
-//!   出し、start は構造化エラーで止まる（network namespace と同じ形。`docs/design/cri-config-acceptance.md`）。
-//! - `capabilities.drop_capabilities` と `add_capabilities` は受け入れ、core の `resolve_add_drop` が「既定 − drop + add」で
-//!   解いた集合を `process.capabilities` の 3 集合（bounding / effective / permitted）へ書く（core が既定の部分集合だけを
-//!   解釈済みにして launch・exec へ適用する。#2666・#4793・CRI-2・SEC-1）。add の許可リストは OCI 既定 14 個だけで
-//!   （#4762）、既定外の名前と add の `ALL` は `PERMISSION_DENIED`、add と drop の同名は `INVALID_ARGUMENT`。名前は大文字小文字を区別せず `CAP_` 接頭辞は任意、`ALL` は全 drop、既定に無いものの
-//!   drop は no-op、未知名は `INVALID_ARGUMENT`。正規化は core の `parse_drop_list` に任せ、CLI の `create --cap-drop` と同じ規則。
-//!   containerd（`v2.4.2` で照合）とは 2 点で違う: (1) containerd は接頭辞つきの名前を drop しない（`CAP_CAP_...` になる）、
-//!   (2) containerd は未知名を無視する。どちらも本実装のほうが厳しい側（drop は狭くならない）。照合の記録は
-//!   `docs/design/cri-config-acceptance.md`「外部の事実の照合」。containerd に合わせず厳しい側を保つことは #2812 の
-//!   オーナー判断（2026-11-13・案 A）で決まった（containerd をなぞると接頭辞つきの drop が効かず分離を弱めるため）。
-//!   `add_ambient_capabilities` は `UNIMPLEMENTED`（ambient は常に空。#4762 の判断 (2)）。
-//! - `log_path`（コンテナ）と `log_directory`（サンドボックス）は [`resolve_log_path`] で検証して結合し、受け入れる
-//!   （CRI-2・SUP-4・#2671）。結合結果は config.json には出さず、StartContainer が supervisor へ渡す。
-//! - `supplemental_groups` は受け入れ、`process.user.additionalGids` へ写す（core が launch の fork の前に user namespace の
-//!   gid 写像と照合して `setgroups` で適用する。#2667・CRI-2・SEC-5・CORE-6）。各値は 0〜4294967294（負の値と
-//!   `u32::MAX` は `INVALID_ARGUMENT`）。`supplemental_groups_policy` は `Merge`（既定。イメージの `/etc/group` の所属グループ
-//!   〔[`ImageDefaults::supplementary_gids`]〕に続けて CRI の一覧を並べる）か `Strict`（CRI の一覧だけ）。実効 uid が 0 の
-//!   コンテナにはイメージ由来のグループを付けない（単一 ID 写像で使える uid が 0 だけのため。CRI の明示した一覧は付ける）。
-//!   主 gid は足さない。合計は [`MAX_ADDITIONAL_GIDS`] まで。sandbox 側の指定は検証だけして適用先が無いため出力しない。
-//! - `mounts[].propagation` は PRIVATE を `rprivate`、HOST_TO_CONTAINER を `rslave` で `config.json` の `mounts[].options` へ書く
-//!   （core が `rslave` の bind をホストの slave として載せる。BIDIRECTIONAL と未知の値は `UNIMPLEMENTED`。
-//!   `linux.rootfsPropagation` は出力しない。#2669・CRI-2・OCI-4）。
-//! - `sandbox.linux.sysctls`（pod 単位）は、IPC 系（`kernel.shmmax` 等・`fs.mqueue.*`）だけ受け入れ、各コンテナの
-//!   `config.json` の `linux.sysctl` へ写す（core が pivot 前に `rootfs/proc/sys` へ適用する。#2670・CRI-2・CORE-3）。
-//!   ipc の `POD` で [`PodNamespacePaths`] へ join するときは共有された pod の IPC namespace へ書く（各コンテナが同じ
-//!   pod の値を書く）。供給元（保持役）がまだ無い間は、pod 単位の値を各コンテナ自身の IPC namespace へ適用する近似になる
-//!   （containerd も pod の sysctls を各コンテナへ写す）。分類は core の `sysctl::SysctlKey` を使い、規則を二重に持たない:
-//!   `net.*` は保持役の `PodNamespacePaths` があり ipc と network がどちらも `POD`（保持役の netns へ join する）構成だけ
-//!   受け入れ、各コンテナが同じ pod の値を join 先の netns へ書く（network が `NODE` はホストの値を書き換えるため
-//!   `INVALID_ARGUMENT`、保持役なし等のそれ以外は `UNIMPLEMENTED`。#4406・NET-3・SEC-1。
-//!   `docs/design/cri-config-acceptance.md`）。UTS 系（`kernel.hostname`・`kernel.domainname`）は `UNIMPLEMENTED`、
-//!   文法違反・名前空間を持たないキー（`kernel.panic`・`vm.*` 等）・不正な値は `INVALID_ARGUMENT`。
-//! - `port_mappings` は検証し（`crate::port_mapping`）、公開する要素（`host_port > 0`）があるときは pod の
-//!   netns（`pod_netns`）がある構成だけ受ける（なければ `UNIMPLEMENTED`）。公開そのものは RunPodSandbox の結線
-//!   （plugin-cri の `publish_port`）が行い、config.json には何も出さない（#2676・CRI-2・NET-3）。
-//! - コンテナの `readonly_rootfs` は `root.readonly=true` へ写す（偽は出力しない。core は rootfs の mount top だけを
-//!   ro にし、`/dev/shm`・tmpfs・rw の bind は書き込める。`/etc/resolv.conf` の bind は readonly_rootfs に関わらず常に ro。
-//!   利用者の `ro` の bind は root が書き込み可能でも core が受理する〔#1917。start が検証した bind の集合と一致するものに限る〕。readonly root では `/proc` への書き込みを
-//!   Landlock が落とす差がある）。sandbox 側の `readonly_rootfs` は適用先のプロセスが無いため出力しない
-//!   （CRI-2・CORE-5・SEC-1。#2767・#2827。`docs/design/cri-config-acceptance.md`）。
-//! - 本モジュールが `UNIMPLEMENTED` で拒否する CRI 項目（cgroup_parent・
-//!   devices・capabilities の ambient・propagation の BIDIRECTIONAL 等）の受け入れ順序と担当は
-//!   `docs/design/cri-config-acceptance.md`（#2606）にまとめている。
-//! - `linux.cgroup_parent` の受け入れ方針（オーナー承認待ち。判断が出るまで `UNIMPLEMENTED`）は
-//!   `docs/design/cri-cgroup-parent.md`（#2672・CRI-2・CORE-4）にまとめている。
-//! - `devices`・`cdi_devices` の受け入れ方針（オーナー判断待ち。判断が出るまで `UNIMPLEMENTED`）は
-//!   `docs/design/cri-devices-cdi.md`（#2673・CRI-2・GPU-1）にまとめている。
+//! - tty は `process.terminal` へ写し、stdin / stdin_once は config.json に出さず記録と StartContainer で運ぶ（CRI-2・CRI-6）
+//! - pid の `POD` はコンテナごとの新しい namespace にする（#2674）。ipc の `POD` は [`PodNamespacePaths`] があるときだけ join する
+//!   （Create 時に `/proc/<pid>` を書く方式は pid の再利用で別 pod へ入り得るため採らない。SEC-1）。
+//!   `userns_options.mode` が `NODE` でも新しい user namespace にする（SEC-5）。`uids` / `gids` の指定は未実装（#2240）
+//! - パス無しの network は core の start が `Unimplemented` で拒否する。`NODE` は network namespace を出さない
+//!   （crictl 疎通確認〔#442〕の pod.json〔`scripts/testdata/cri/pod.json`〕は `NODE` を明示して揃えてある）
+//! - イメージの User が解決できなければ [`ImageDefaults::user_unresolved`] で受け、`run_as_user` が無ければ `UNIMPLEMENTED`。
+//!   `run_as_username` は形式検証後に [`ImageDefaults::resolved_run_as_username`] で受け、`run_as_user` との同時指定は `INVALID_ARGUMENT`
+//! - パスを渡さない入口（[`build_runtime_config`]）に空でない `dns_config` が来たら `UNIMPLEMENTED`（NET-5）
+//! - capabilities の add は OCI 既定 14 個だけ（既定外と `ALL` は `PERMISSION_DENIED`）。`add_ambient_capabilities` は `UNIMPLEMENTED`。
+//!   containerd より厳しい側を保つ（#2812 のオーナー判断・案 A）。propagation の BIDIRECTIONAL・未知の値は `UNIMPLEMENTED`
+//! - 実効 uid が 0 のコンテナにはイメージ由来の補助グループを付けない（CORE-6）。sysctls は IPC 系だけ受け、`net.*` は ipc と network が
+//!   どちらも `POD` の構成だけ（network が `NODE` は `INVALID_ARGUMENT`、それ以外は `UNIMPLEMENTED`。NET-3・SEC-1）
+//! - `cgroup_parent`・`devices`・`cdi_devices` はオーナー判断待ちで `UNIMPLEMENTED`（`docs/design/cri-cgroup-parent.md`・CORE-4・GPU-1）
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
@@ -433,7 +359,7 @@ struct CapabilitiesOut {
 /// 解決と拒否は core の `resolve_add_drop`（#4792）に任せ、CLI の `create --cap-add` / `--cap-drop` と同じ規則を使う。
 /// 名前は大文字小文字を区別せず、`CAP_` 接頭辞は任意。drop の `ALL` は全 drop。
 /// containerd とは異なり、接頭辞つきの名前も drop し（containerd は `CAP_CAP_...` になり drop されない）、
-/// 未知名は無視せず拒否する（どちらも厳しい側。#2812 のオーナー判断〔2026-11-13・案 A〕で維持に決定）。add と drop の同名は containerd（drop 優先）と違い
+/// 未知名は無視せず拒否する（どちらも厳しい側。#2812 のオーナー判断・案 A で維持）。add と drop の同名は containerd（drop 優先）と違い
 /// 拒否する（#4762 のオーナー判断）。エラーは core の固定の英語の文言で、指定された名前を載せない。
 /// 両方とも指定が無ければ `None`。
 fn resolve_capabilities(

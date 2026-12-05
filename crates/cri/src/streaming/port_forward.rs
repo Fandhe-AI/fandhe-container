@@ -1,20 +1,18 @@
-//! CRI `PortForward` のストリーミング処理（CRI-6・TASK-63.4・#682。判断は #678、設計記録は
-//! `docs/design/cri-streaming-server.md`）。
+//! CRI `PortForward` のストリーミング処理（CRI-6・TASK-63.4。設計記録は `docs/design/cri-streaming-server.md`）。
 //!
 //! [`super::StreamingServer`] がトークンを照合した `StreamRequest::PortForward` を受け取り、HTTP/1.1 の
 //! `Upgrade: SPDY/3.1`（`X-Stream-Protocol-Version: portforward.k8s.io`）を成立させて、Upgrade 後の IO 上で
 //! 「クライアントの error / data ストリームの対 ⇔ 転送先ポートの TCP 接続」を双方向に中継する。
-//! 呼び出し元は [`super::StreamingServer::bind_with_handler`] に渡された本ハンドラ（kubelet / kubectl の接続が
-//! 来たとき）。SPDY のフレーム処理は [`super::spdy`] を使う。
+//! 呼び出し元は [`super::StreamingServer::bind_with_handler`] に渡された本ハンドラ。SPDY のフレーム処理は [`super::spdy`] を使う。
 //!
 //! ## 転送先への接続は注入点（REPAIR-3）
 //!
 //! 転送先（サンドボックスのネットワーク名前空間内のポート）への TCP 接続は [`PortForwardDialer`] に切り出した。
-//! cri は名前空間の具象（setns・pod ネットワークの保持役）を知らない層のため、cri は接続の注入点と中継までを
-//! 持つ。本番の dialer は NODE ネットワーク（hostNetwork）の pod だけ plugin-cri が実装する（#3755）。
-//! POD ネットワークの pod は、`supports_pod_network` が真の dialer を注入した構成だけ結線する。本番は plugin-cri の `PodNetnsDialer`（保持役〔#2877〕の fd と helper 方式。#3766 の子 issue・#4484・#4486）で、Linux・非 root で保持役を注入した構成に限る。注入しない構成の POD は `UNIMPLEMENTED` のまま（REPAIR-3）。
-//! 既定でホストの `127.0.0.1` へつなぐ実装は cri には置かない（URL を知る者にホストのローカルサービスを
-//! 晒す経路になるため。NODE に限って plugin-cri だけが置く）。
+//! cri は名前空間の具象（setns・pod ネットワークの保持役）を知らない層のため、接続の注入点と中継までを持つ。
+//! 本番の dialer は NODE ネットワーク（hostNetwork）の pod だけ plugin-cri が実装する（#3755）。POD ネットワークの pod は、
+//! `supports_pod_network` が真の dialer（本番は plugin-cri の `PodNetnsDialer`。Linux・非 root で保持役を注入した構成に限る）を
+//! 注入した構成だけ結線し、注入しない構成の POD は `UNIMPLEMENTED` のまま。既定でホストの `127.0.0.1` へつなぐ実装は
+//! cri には置かない（URL を知る者にホストのローカルサービスを晒す経路になるため。NODE に限って plugin-cri だけが置く）。
 //!
 //! ## 安全側の既定（REPAIR-5）
 //!

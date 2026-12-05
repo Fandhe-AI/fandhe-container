@@ -1,83 +1,30 @@
 //! 本番の [`RootfsSource`]: pull 済みイメージを bundle の `rootfs/` へ展開し、イメージ config の既定値を返す
-//! （CRI-2・OCI-1・OCI-4・OCI-7・SEC-1・SEC-5・REPAIR-2・REPAIR-5。#2433）。
+//! （CRI-2・OCI-1・OCI-4・OCI-7・SEC-1・SEC-5・REPAIR-2・REPAIR-5）。
 //!
-//! 呼び出し元: [`super::SpecBundleProvider`] の `prepare`（`CreateContainer` の worker スレッド上）が `prepare` を、
-//! Create の巻き戻しと `RemoveContainer` が `release` を呼ぶ。返した [`ImageDefaults`] は
-//! [`super::build_runtime_config`] が `config.json` へ合成する。キャッシュを作る側は [`crate::image_pull`]
-//! （`PullImage`）で、本モジュールはそのキャッシュを**読むだけ**で書き換えない。
+//! 呼び出し元は [`super::SpecBundleProvider`] の `prepare`（`CreateContainer` の worker スレッド上）と、
+//! Create の巻き戻し・`RemoveContainer` の `release`。返した [`ImageDefaults`] は [`super::build_runtime_config`] が
+//! `config.json` へ合成する。キャッシュを作る側は [`crate::image_pull`] で、本モジュールは読むだけ。
 //!
-//! # rootfs の用意（A5・OCI-7・SEC-1）
+//! rootfs（A5・OCI-7・SEC-1）: 公開済みの展開済み rootfs は書き込みがキャッシュへ届くため直接使わず、展開記録
+//! （`unpack-record`）の置き場としてだけ読む。検証済み layer blob から bundle の `rootfs/` へ再展開する（overlay 下位層化は未実装）。
 //!
-//! `PullImage` が公開した展開済み rootfs（`<cache>/rootfs/sha256/<hex>/rootfs`）はコンテナの rootfs として直接使わない
-//! （コンテナの書き込みがキャッシュと次回以降の create に届くため）。ここでは公開済みエントリを「pull が検証を完了した」
-//! 印と展開記録（`unpack-record`）の置き場としてだけ読み、**キャッシュの検証済み layer blob から bundle の `rootfs/` へ
-//! 再展開**する（コンテナごとの私有の木ができる。複製の一形態）。pull と同じ入口（`VerifiedLayerBlob::from_file` →
-//! `extract_image_layers_confined_in`）を通すため、所有者の写像・特殊ビット・展開上限・diff_id 照合は pull と同一になる。
+//! 検証の順序（信頼境界）: 要求の長さ・NUL・`runtime_handler` をキャッシュに触れる前に検証し、
+//! パスには検証済みの 16 進部だけを使う。`verify_cache_root` で祖先・所有者・権限・symlink を検証し、
+//! 以後は `ImageStore::open` の fd 起点で読む（検査後の祖先差し替えは届かない。Linux x86_64 / aarch64。
+//! それ以外の unix はパス起点で入口の再検査に頼る）。展開記録の `settings` が今回の展開設定と食い違えば
+//! `FAILED_PRECONDITION`。config blob の sha256 は image ID と、layer の件数は `diff_ids` と照合し、
+//! 各 blob を `VerifiedLayerBlob::from_file` で検証してから展開する。bundle `rootfs/` は `BundleDir` の fd 直下に作り、
+//! 最後に根のパスが同じ実体か照合する（差し替えは `FAILED_PRECONDITION`）。
 //!
-//! 代償: create ごとに展開のコスト（時間・ディスク）がかかる。overlay の下位層にする最適化は `mount(2)` の `unsafe` を
-//! 要し、本 crate には `sys` モジュールが無いため未実装（REPAIR-3）。
-//!
-//! # 検証の順序（信頼境界）
-//!
-//! 1. 要求（`ImageSpec`）の長さ・NUL・`runtime_handler` を、キャッシュに触れる前に検証する。参照はパス要素に使わず、
-//!    `Digest::parse` で検証した 16 進部だけを使う
-//! 2. キャッシュ root を作らずに祖先・所有者・権限・symlink を検証し（`verify_cache_root`）、`ImageStore::open` で
-//!    検査済み root の fd を得る。以後の blob（`open_cached_blob`）・公開済みエントリ（`open_published_rootfs_dir`）・
-//!    展開記録の読み取りはすべてこの fd 起点で、検査後に祖先をおとりの symlink へ差し替えても届かない
-//!    （Linux x86_64 / aarch64。#4283）。公開済みエントリが信頼できなければ**消さずに**拒否する
-//! 3. 展開記録を symlink を辿らず非ブロッキングで開き、同じハンドルの fstat で信頼条件を確かめ、`settings` 部が
-//!    今回の展開設定と完全一致することを要求する（食い違えば `FAILED_PRECONDITION`。黙って別設定で展開しない）
-//! 4. config blob は上限つきで 1 回だけ読み、**読んだバイト列そのもの**の sha256 を image ID と照合してから
-//!    `rootfs.diff_ids` と `config` 節を同じ本文から解析する
-//! 5. layer は記録の `layer=` 行から得る。件数は config の `diff_ids` と一致を要求し、各 blob は 1 回だけ開いた
-//!    ハンドルの fstat のサイズで `VerifiedLayerBlob::from_file`（信頼条件・digest・サイズ照合）してから展開する
-//! 6. 展開先の bundle `rootfs/` は、`SpecBundleProvider` が fd で保持する bundle ディレクトリ（`BundleDir`）の直下に
-//!    `mkdirat` → `openat2` で作って fd で受け（親をパスで開き直さない。#4321）、展開（`extract_image_layers_confined_in`。祖先は bundle ディレクトリ）・chmod・`proc` の作成・passwd / group の読み取りを
-//!    同じ fd 起点で行う。最後に根のパスが開いた根と同じ実体であることを照合し、差し替えを成功に見せない（検出時は
-//!    `FAILED_PRECONDITION`。パス起点の削除でおとりを消さない）
-//!
-//! # fd 起点にしない範囲（残余。#4283）
-//!
-//! - Linux 以外の unix（macOS 等）は `RootHandle`・`BlobDir`・`ExtractRoot::from_path` がパス起点で、入口の再検査に頼る
-//!   （本番の macOS は cli の `non_linux_failure` がホストでの展開の前に fail-closed にする）。Windows ホストは `ImageStore::open` が設計上の恒久拒否のため到達しない（#2428 の案 C・#4333）
-//! - bundle の親ディレクトリ（`SpecBundleProvider` が作る `<bundles>/<id>`）の作成・巻き戻しと `release` は #4321 で
-//!   `BundleDir` の fd 起点にした（`release_bounded` も `bundle` 直下の `rootfs` を fd 起点で消す）。Linux 以外の unix は
-//!   `ExtractRoot` のパス起点の実装で、入口の再検査に頼る
-//!
-//! # 未実装・簡易実装（REPAIR-3）
-//!
-//! - **タグ・digest 参照の解決**: [`ImageRootfsSource::with_image_store`] で `ImageStore` を注入したときだけタグを解決し
-//!   （短縮名は `canonical_reference` で正規化して再照会する）、無ければ `sha256:<64 桁小文字 hex>` の image ID だけを受ける
-//!   （それ以外は `UNIMPLEMENTED`。注入済みで未知の参照は `NOT_FOUND`）。plugin-cri は `ImageService` と同じプロセス内の在庫を
-//!   注入する（#2592）。在庫は永続化されないため、plugin-cri の再起動でタグの対応は失われる（`PullImage` をやり直せば、
-//!   キャッシュ済みの blob を再利用できる。永続の在庫への配線は TASK-183・#2315・#2380。REPAIR-3）
-//! - **イメージの User**: 数値の `uid:gid` は rootfs を読まずに解決する。名前・uid のみ・名前つきの組は、展開後の
-//!   rootfs の `/etc/passwd`・`/etc/group` を [`fandhe_container_oci::layer::read_rootfs_file`]（fd 起点・symlink を
-//!   辿らない・1 MiB 上限）で読んで解決する（#2606・SEC-1・SEC-5。解決表は `docs/design/cri-config-acceptance.md`）。
-//!   読めない・見つからない場合は [`ImageDefaults::user_unresolved`] のまま返し、`build_runtime_config` に拒否させる
-//!   （root へ黙ってフォールバックしない）。イメージの `User` 単独（`/etc/group` の所属）
-//!   からは補助グループを作らない。Merge のときの所属グループは [`ImageDefaults::supplementary_gids`]（#2667）で別に求める。
-//!   `StopSignal` は [`ImageDefaults::stop_signal`] へ解釈する（解釈できない値は `INVALID_ARGUMENT`。#2771）
-//! - **run_as_username**（CRI）: 展開後の rootfs の `/etc/passwd` を同じ読み口で読み、名前の完全一致で `(uid, gid)` を
-//!   [`ImageDefaults::resolved_run_as_username`] へ返す（#2664・CRI-2・SEC-5）。見つからない・passwd が無い場合は
-//!   `INVALID_ARGUMENT`、安全に読めない場合は `FAILED_PRECONDITION`、読む手段が無い場合は `UNIMPLEMENTED`。
-//!   数字だけの名前は拒否する（数値は `run_as_user`。containerd は uid 扱いの既知の差）
-//! - **展開設定**: 所有者・特殊ビットの本番の値は plugin-cri が start と同じ権限モデルの解決から選ぶ（#2792）が、
-//!   `RootlessSingleId` は `Keep` + `PreserveIfOwnerMapped`、他は既定の `Keep` + `Strip`。展開後に
-//!   `open_rootfs_for_search` が rootfs を 0755 にするため、閉じ込めは 0700 の bundle ディレクトリを祖先として oci へ渡して
-//!   判定する（#4805）。pull（キャッシュ）は祖先を渡さず、展開の根自身の 0700 で判定する（`image_pull` の doc）。
-//!   `ChownInUserNamespace` は記録の符号化が済み（#4796）、subuid 所有の木の削除は注入点 `SubordinateTreeRemover` 経由で
-//!   再 exec helper の削除モードへ回す（#4800。`release_bounded`・展開失敗時の後始末。未注入ならホスト側へ縮退せず
-//!   `FAILED_PRECONDITION`）。展開も同じ設定のとき（`needs_userns_removal`）は注入点
-//!   `SubordinateLayerExtractor` 経由で再 exec helper の展開モードへ回す（#4848。extractor と remover の両方が無ければ `rootfs/` を
-//!   作る前に `FAILED_PRECONDITION`）。対応表の切り替えは #4777 の H6（#4801）、特殊ビットの保持は #4849 で済み（祖先は範囲写像の展開でも helper へ渡す）
-//!   （#2534・SEC-5。`docs/design/oci-layer-special-bits.md`）。pull と create の設定は
-//!   [`ImageExtractConfig`] で 1 か所にまとめる
-//! - 展開は `extract_image_layers_bounded_in` でエントリ単位に期限（この `prepare` の開始からの `deadline`）と取り消しの
-//!   旗（`prepare_cancellable`）を確かめ、超過・取り消しは `Timeout`（`DEADLINE_EXCEEDED`）で止めて rootfs を消す
-//!   （REPAIR-5・#2899）。分割できない区間は blob 1 本の sha256 検証・1 エントリの書き込み・失敗時の削除で、いずれも
-//!   展開の上限で有界。`Timeout` は dispatch より前（bundle 用意）でしか起きないため、確定失敗の分類に入れない
-//! - 展開済み rootfs・blob の GC は TASK-183（OCI-7）の担当
+//! 未実装・簡易実装（REPAIR-3）:
+//! - タグ参照は [`ImageRootfsSource::with_image_store`] で `ImageStore` を注入したときだけ解決する。無ければ
+//!   `sha256:<64 桁小文字 hex>` の image ID だけを受け、それ以外は `UNIMPLEMENTED`（未知は `NOT_FOUND`）
+//! - イメージの User は展開後の `/etc/passwd`・`/etc/group` を fd 起点で読んで解決し、解決できなければ
+//!   [`ImageDefaults::user_unresolved`] のまま返して拒否させる（root へ黙ってフォールバックしない）
+//! - `run_as_username` は `/etc/passwd` を同じ読み口で引き、見つからない・passwd が無い場合は `INVALID_ARGUMENT`、
+//!   安全に読めない場合は `FAILED_PRECONDITION`、読む手段が無い場合は `UNIMPLEMENTED` でその場で失敗する
+//! - subuid 所有の木の削除・展開は注入点 `SubordinateTreeRemover`・`SubordinateLayerExtractor` 経由で、未注入なら
+//!   `FAILED_PRECONDITION`。展開の期限超過・取り消しは `Timeout`（`DEADLINE_EXCEEDED`。REPAIR-5）。GC は TASK-183（OCI-7）
 
 use std::io::Read as _;
 use std::path::PathBuf;

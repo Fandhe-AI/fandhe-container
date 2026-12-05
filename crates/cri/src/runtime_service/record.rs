@@ -1,37 +1,27 @@
-//! sandbox・コンテナ記録 1 件分の符号化と厳密な復号（CRI-1・REPAIR-2・REPAIR-4・ERR-3。#2930）。
+//! sandbox・コンテナ記録 1 件分の符号化と厳密な復号（CRI-1・REPAIR-2・REPAIR-4・ERR-3）。
 //!
 //! `CriRuntimeService` の `SandboxRegistry` はプロセス内メモリにしか記録を持たないため、plugin-cri の再起動で
 //! CRI 層の項目（config・状態・時刻・`resolved_image`・`applied_user`・`stop_signal` 等）が失われる。
-//! 設計 `docs/design/cri-record-readoption.md`（#2902）の実装単位 R1 として、記録 1 件分のバイト列を作る
-//! 符号化と、壊れた入力・改ざんされた入力を untrusted として拒否する復号を提供する。ファイルの置き場・排他・
-//! fsync（R2 #2932）、registry との変換と書く / 消す時点（R4 #2933・R5 #2934）、起動時の再採用（R6 #2935・R7 #2936 は実装済みで `readopt` が呼ぶ）は範囲外で、本モジュールは純粋な関数だけを持つ（ファイル I/O なし）。
+//! 設計 `docs/design/cri-record-readoption.md` の実装単位 R1 として、記録 1 件分のバイト列を作る符号化と、
+//! 壊れた入力・改ざんされた入力を untrusted として拒否する復号を提供する。ファイルの置き場・排他・fsync は
+//! `record_store`、起動時の再採用は `readopt` の範囲で、本モジュールは純粋な関数だけを持つ（ファイル I/O なし）。
 //!
 //! # 形式
 //!
-//! sandbox 記録は v2（`network_pending=` の直後に `holder=<保持役の素性 | ->` を持つ。R11・#2940）で、符号化は常に v2。
-//! 復号は v1（`holder=` 行なし。素性は `None`）と v2 を受け、版と行の組の不一致（v1 に `holder=` がある・v2 に無い・
-//! 未知の版）は拒否する。旧バイナリが v2 を読むと `malformed` に数えられ、記録は消されずに残る（#4322 と同じ）。
-//! `holder=` は 1 行で全部か無しか（`-`）で、部分的な欠けは形式上表現できない。値の形式と検証は
-//! [`super::holder_identity::RecordedHolderIdentity`]。
-//! コンテナ記録は v2（`stop_signal=` の直後に `instance=<u64 の正準形 | ->` を持つ。#4322）で、
-//! 符号化は常に v2。復号は v1（`instance=` 行なし。インスタンスは `None`）と v2 を受け、版と行の組の不一致
-//! （v1 に `instance=` がある・v2 に無い・未知の版）は拒否する。
+//! 固定ヘッダ（版の行＋キー順固定のスカラー項目、各行は LF 終端）と、`config=<長さ>` の行に続く長さちょうどの
+//! prost 符号化した `PodSandboxConfig` / `ContainerConfig` から成る。ヘッダは ASCII のキーと、LF 以外の制御文字を
+//! 含まない UTF-8 の値。`ContainerConfig.envs` は記録に書かない（秘密値を状態ルートへ残さない。符号化で消し、復号で非空を拒否）。
+//! - sandbox 記録は v2（`network_pending=` の直後に `holder=<保持役の素性 | ->`。検証は
+//!   [`super::holder_identity::RecordedHolderIdentity`]）、コンテナ記録は v2（`stop_signal=` の直後に `instance=<u64 の正準形 | ->`）
+//! - 符号化は常に v2。復号は v1（該当行なし。値は `None`）と v2 を受け、版と行の組の不一致・未知の版は拒否する。
+//!   旧バイナリが v2 を読むと `malformed` に数えられ、記録は消されずに残る
+//! - `pod_netns`（R12 #2941）の鍵を足すときは両記録を `v3` とし、旧版の扱いはその issue で決める
 //!
-//! 「固定ヘッダ（版の行＋キー順固定のスカラー項目、各行は LF 終端）」と、`config=<長さ>` の行に続く
-//! 「長さちょうどの prost 符号化した `PodSandboxConfig` / `ContainerConfig`」から成る。ヘッダは ASCII の
-//! キーと、LF 以外の制御文字を含まない UTF-8 の値で、`log_path` など非 ASCII を許す値があるため値は ASCII に
-//! 限らない。`ContainerConfig.envs` は記録に書かない（秘密値を状態ルートへ残さない。符号化で消し、復号で非空を拒否）。
-//! 版は一覧の完全一致のみを受ける。`pod_netns`（R12 #2941）の鍵を足すときは sandbox 記録を `v3`、コンテナ記録を `v3` とし、
-//! 旧版の扱いはその issue で決める。
-//!
-//! 復号は次のどれかに反する入力を、固定文言の `INVALID_ARGUMENT` で拒否する（メッセージに入力値・長さ・鍵名を
-//! 載せない。REPAIR-4）: 版の完全一致・キー順固定・重複キーなし・未知キーなし・余分な行なし・CRLF なし・
-//! 整数の正準形・列挙値の固定語彙・記録内 ID とファイル名由来 ID（`expect_id`）の一致・長さの一致。
-//! 記録全体・行ごと・config の長さ上限は、確保（prost の復号・`Vec` の確保）の前に確認する。復号後に
+//! 復号は次のどれかに反する入力を、固定文言の `INVALID_ARGUMENT` で拒否する（メッセージに入力値・長さ・鍵名を載せない。
+//! REPAIR-4）: 版の完全一致・キー順固定・重複キーなし・未知キーなし・余分な行なし・CRLF なし・整数の正準形・
+//! 列挙値の固定語彙・記録内 ID とファイル名由来 ID（`expect_id`）の一致・長さの一致。記録全体・行ごと・config の
+//! 長さ上限（[`MAX_SANDBOX_RECORD_BYTES`] / [`MAX_CONTAINER_RECORD_BYTES`]）は確保の前に確認し、復号後に
 //! `RunPodSandbox` / `CreateContainer` と同じ上限検証（`config_limits`）を通す。
-//!
-//! 呼び出し元になる予定: R2（バイト列の読み書き。上限は [`MAX_SANDBOX_RECORD_BYTES`] /
-//! [`MAX_CONTAINER_RECORD_BYTES`]）・R4（sandbox の書く時点。実装済み）・R5（コンテナの書く時点。実装済み）・R6 / R7（起動時の再採用。実装済み）。
 
 use std::collections::HashSet;
 

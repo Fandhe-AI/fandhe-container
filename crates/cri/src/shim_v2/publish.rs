@@ -1,38 +1,28 @@
-//! shim v2 のイベント publish（TaskCreate・TaskStart・TaskDelete・TaskExit・TaskExecAdded・TaskExecStarted の 6 種）。期限つきの子プロセスで containerd の `publish` を呼ぶ（CRI-5・TASK-62.6・REPAIR-3・REPAIR-5・#4155）。
+//! shim v2 のイベント publish（TaskCreate・TaskStart・TaskDelete・TaskExit・TaskExecAdded・TaskExecStarted の 6 種）。
+//! 期限つきの子プロセスで containerd の `publish` を呼ぶ（CRI-5・TASK-62.6・REPAIR-3・REPAIR-5）。
 //!
-//! containerd（特に CRI）はコンテナの終了を `/tasks/exit` の TaskExit で知る。Create・Start・Delete の成功も
-//! `/tasks/create`・`/tasks/start`・`/tasks/delete` で送り（#4156）、exec の `Exec`・`Start(exec_id)` の成功も
-//! `/tasks/exec-added`・`/tasks/exec-started` で送り（#4281。runc shim と同じ時点・同じ欄）、exec の終了も `/tasks/exit`（`id = exec_id`）で送る（#4317）。shim は `-publish-binary`
-//! （検証済みの `PublishBinary`。#4154）を子として起動し、stdin へ `google.protobuf.Any` を渡す。
-//! 呼び出し元は [`super::task_service::TaskService`] の終了 watcher（`Start` 成功後に起こす）で、
-//! 差し込み口は `exec_publisher_for`（plugin-cri の `registry_in` が呼ぶ）。
+//! containerd（特に CRI）はコンテナの終了を `/tasks/exit` の TaskExit で知る。Create・Start・Delete と exec の `Exec`・
+//! `Start(exec_id)` の成功も対応する topic で送り（runc shim と同じ時点・同じ欄）、exec の終了は `/tasks/exit`（`id = exec_id`）で送る。
+//! shim は `-publish-binary`（検証済みの `PublishBinary`）を子として起動し、stdin へ `google.protobuf.Any` を渡す。
+//! 呼び出し元は [`super::task_service::TaskService`] の終了 watcher（`Start` 成功後に起こす）で、差し込み口は `exec_publisher_for`。
 //!
 //! 契約:
-//! - 呼び出し形: `<publish-binary> --address <address> publish --namespace <namespace> --topic /tasks/exit`。
-//!   値は検証済みの `PublishBinary`・`ShimIdentifier`・`-address` からだけ組み立て、シェルを経由しない。
-//!   子は `env_clear()`・cwd `/`・stdout / stderr は null（`daemon.log` の fd を渡さない）。
-//! - stdin: `Any` の protobuf 符号化そのもの（長さ接頭辞・改行なし）。`type_url` は `containerd.events.TaskExit`。
+//! - 呼び出し形: `<publish-binary> --address <address> publish --namespace <namespace> --topic /tasks/exit`。値は検証済みの
+//!   `PublishBinary`・`ShimIdentifier`・`-address` からだけ組み立て、シェルを経由しない。子は `env_clear()`・cwd `/`・stdout / stderr は null
+//! - stdin: `Any` の protobuf 符号化そのもの（長さ接頭辞・改行なし）。`type_url` は `containerd.events.TaskExit`
 //! - [`EventPublisher::publish`] は有界時間で戻る（キューへ入れるだけ）。子の起動・待ち・回収は worker スレッド 1 本が直列に行い、
-//!   各 publish は [`PublishConfig::timeout`] で打ち切って kill し、猶予内に回収する（REPAIR-5）。
-//! - 失敗は RPC の応答を変えず、固定語彙の構造化ログ 1 行（[`PublishFailure`]）を出す。1 回の publish が出す失敗は高々 1 件。
-//!   ログは段名・errno・終了コード・シグナル・topic だけを持ち、argv・アドレス・namespace・コンテナ ID・環境変数・イベントの本文は出さない（REPAIR-4）。
+//!   各 publish は [`PublishConfig::timeout`] で打ち切って kill し、猶予内に回収する（REPAIR-5）
+//! - 失敗は RPC の応答を変えず、固定語彙の構造化ログ 1 行（[`PublishFailure`]）を出す。ログは段名・errno・終了コード・シグナル・
+//!   topic だけを持ち、argv・アドレス・namespace・コンテナ ID・環境変数・イベントの本文は出さない（REPAIR-4）
 //!
-//! 範囲外（REPAIR-3。未実装を装わない）と残余:
-//! - 送らない種別: TaskPaused・TaskResumed・TaskCheckpointed・TaskOOM（対応する RPC・仕組みが無い）。
-//! - Create・Start・Delete・ExecAdded・ExecStarted は RPC が成功する直前に 1 回だけ [`EventPublisher::publish`] で投入する（世代の guard は使わない。完了済みの事実の記録で、
-//!   ゲート保持中の投入順が FIFO の worker で保たれる）。符号化後 [`MAX_EVENT_LEN`]（8192）を超えるイベントは子を起動せず、
-//!   `encode` の失敗が 1 件記録される（RPC の応答は変えない）。stdin は socketpair の片端で、親は非ブロッキングに期限内で書き、書き終えたら EOF を送る（#4223）。
-//! - shim の Shutdown でキューに残った未送信のイベントは、[`PublisherDrains::drain_all`] が排出する（#4222）。呼ぶのは `bootstrap` の
-//!   `run_serve` で、Shutdown の応答を流し切り・サーバーを止め・ID ロックと socket を片付けた後（runc shim と同じ順序）。
-//!   キューへ新しい投入を止め、worker が残りを送り切るのを [`PublishConfig::drain_timeout`]（既定 3 秒）まで待つ。超えたら実行中の子を
-//!   kill して回収し（最悪 `drain_timeout + REAP_GRACE` と数刻み）、残りは送らずに件数を `daemon.log` へ 1 行（[`PublishDrain`]）出す。
-//!   排出の後の投入（終了 watcher の遅れた TaskExit 等）は `enqueue` として記録して捨てる。
-//! - `Child::kill` は直接の子だけを止める。publish バイナリの孫は止めない（containerd の `publish` は fork しない）。
-//!   プロセスグループごとの kill は `sys` の新規 unsafe が要るため採らない。
-//! - D 状態で kill が効かない子は猶予の後に放置する（shim の終了までゾンビが残りうる）。
-//! - 検査から exec までの差し替え（TOCTOU）・祖先ディレクトリの検査・検査した fd での exec（`fexecve`）は見送り。
-//!   新しい unsafe が要るため。再評価条件は #4154 の設計メモと同じ。
-//! - worker は publish を直列に処理するため、詰まった 1 件は後続を最大で「期限 + 猶予」遅らせる。キューは有界で、満杯なら捨てて `enqueue` を記録する。
+//! 範囲外（REPAIR-3）と残余:
+//! - TaskPaused・TaskResumed・TaskCheckpointed・TaskOOM は送らない。符号化後 [`MAX_EVENT_LEN`]（8192）を超えるイベントは
+//!   子を起動せず `encode` の失敗を 1 件記録する
+//! - Shutdown でキューに残った未送信のイベントは [`PublisherDrains::drain_all`] が [`PublishConfig::drain_timeout`]（既定 3 秒）まで
+//!   待って排出し、超えたら実行中の子を kill して残りを捨て、件数を `daemon.log` へ 1 行（[`PublishDrain`]）出す
+//! - `Child::kill` は直接の子だけを止める（プロセスグループごとの kill は新規 unsafe が要るため採らない）。D 状態で kill が効かない子は放置する
+//! - 検査から exec までの差し替え（TOCTOU）・祖先ディレクトリの検査・`fexecve` は見送り（新しい unsafe が要るため。#4154 の設計メモ）
+//! - worker は直列のため、詰まった 1 件は後続を最大で「期限 + 猶予」遅らせる。キューは有界で、満杯なら捨てて `enqueue` を記録する
 
 use std::time::Duration;
 

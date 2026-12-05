@@ -1,27 +1,22 @@
 //! UDS 上の ttrpc サーバー（unix のみ。CRI-5・TASK-62.1・MS-7）。
 //!
-//! 呼び出し元（shim の起動経路 `bootstrap`。#872）が bind 済みの `UnixListener` を渡し、
-//! [`TtrpcServer::serve`] が accept スレッドを起こして [`ServerHandle`] を返す。
-//! 接続ごとに 1 スレッドで要求を読み、dispatch は要求ごとのスレッド（接続あたり上限つき）で並行に行う。
-//! 応答の書き込みは接続内で直列化する。待ち中の Wait が後続の RPC を塞がず、サーバー停止・接続切断は
-//! ハンドラへ取り消しとして伝わる（TASK-62.3.2・REPAIR-5）。
-//! tokio の `net` は使わず std とスレッドで作る（依存・feature を足さない。#670）。
+//! 呼び出し元（shim の起動経路 `bootstrap`）が bind 済みの `UnixListener` を渡し、[`TtrpcServer::serve`] が accept スレッドを
+//! 起こして [`ServerHandle`] を返す。接続ごとに 1 スレッドで要求を読み、dispatch は要求ごとのスレッド（接続あたり上限つき）で
+//! 並行に行い、応答の書き込みは接続内で直列化する。待ち中の Wait が後続の RPC を塞がず、サーバー停止・接続切断は
+//! ハンドラへ取り消しとして伝わる（TASK-62.3.2・REPAIR-5）。tokio の `net` は使わず std とスレッドで作る（依存・feature を足さない）。
 //!
 //! 無期限の待ちを作らない（REPAIR-5）:
 //! - 同時接続数に上限があり、超えた接続はすぐ閉じる
 //! - フレームの最初の 1 バイトはアイドルで待つが、その後の残りは `frame_read_timeout` 以内に読み切る
 //! - 書き込みには全体の絶対期限を付け、停止要求も確かめる。停止は期限つきの join
 //!
-//! 計測（REPAIR-4）: [`TtrpcServer::with_recorder`] で渡した [`CriOpRecorder`] へ、要求ごとに固定の
-//! 操作種別・結果コード・所要時間だけを渡す（要求の中身・文言は渡さない）。
+//! 計測（REPAIR-4）: [`TtrpcServer::with_recorder`] で渡した [`CriOpRecorder`] へ、要求ごとに固定の操作種別・結果コード・
+//! 所要時間だけを渡す（要求の中身・文言は渡さない）。peer UID の照合は accept 直後に行う（`ServerConfig::allowed_peer_uids`・PLUG-12）。
 //!
-//! peer UID の照合は accept 直後に行う（`ServerConfig::allowed_peer_uids`・PLUG-12）。socket の配置と権限は `bootstrap` が扱う。
-//!
-//! 監査（SEC-4・PLUG-12）: [`TtrpcServer::with_audit_sink`] で core の `AuditSink` を渡すと、peer UID の拒否
-//! （許可外 uid・uid を取得できない接続）を層 `plugin_peer` の `AuditRecord` として 1 件ずつ記録する。
-//! 理由は core の `PluginPeerRejection`（`PeerUidMismatch`・`PeerUidUnavailable`）で区別する。accept スレッドを
-//! 塞がないため、記録は有界キュー（`try_send`）経由の専用スレッドが `AuditSink::record` で行う。あふれた記録と
-//! sink の失敗は stderr へ固定語彙の 1 行で残し、接続の拒否は記録の成否に影響されない（fail-closed）。
+//! 監査（SEC-4・PLUG-12）: [`TtrpcServer::with_audit_sink`] で core の `AuditSink` を渡すと、peer UID の拒否（許可外 uid・
+//! uid を取得できない接続）を層 `plugin_peer` の `AuditRecord` として 1 件ずつ記録する。記録は accept スレッドを塞がない
+//! 有界キュー（`try_send`）経由の専用スレッドが行い、あふれた記録と sink の失敗は stderr へ固定語彙の 1 行で残す。
+//! 接続の拒否は記録の成否に影響されない（fail-closed）。
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};

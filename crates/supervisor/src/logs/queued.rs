@@ -7,12 +7,12 @@
 //! - 列の上限は断片の長さ + [`ITEM_OVERHEAD_BYTES`] の和で [`QUEUE_LIMIT_BYTES`]。列が空なら 1 件は必ず受ける
 //! - 行の途中で捨てたら内容なしの終端（[`PartEnd::Dropped`]）を上限を無視して 1 件積み、行の残りは終端まで捨てる
 //! - 記録先の最初の `Err` で失敗状態に固定して列を捨て、以後は同じコードの `Err` を返す（失った行は重複なく数える）
-//! - [`QueuedLogSink::close`] は受理を締め切り、受理済みの列を期限まで書き切る。`Drop` は待たずに締め切りだけ求める
+//! - [`QueuedLogSink::close`] は受理を締め切り、受理済みの列を期限まで書き切る。[`QueuedLogSink::resume`] で受理を再開する。
+//!   `Drop` は待たずに締め切りだけ求める
 //! - 記録先は書き手から従来版（`append_part`・`flush`）で呼ぶ。受理の結果は列へ積んだ時点で返し済みのため
 //!
 //! 残る制約（REPAIR-3）: FS の中で止まった書き手は止められない（#4947）。包んだ記録先の `reopen`・
-//! `owns_failure_state` は外へ出さない（既定の実装のまま）。捕捉の経路への配線と、
-//! [`QueuedLogSink::recorder`] の集計を構造化ログへ出す結線はまだ無い（#4946 の後続）。
+//! `owns_failure_state` は外へ出さず（既定の実装のまま）、本番で包むのは `@container-logs` だけ（CRI ログは #4946 の後続）。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -95,7 +95,7 @@ struct State {
     dropped_lines: u64,
     /// `writer_stalled` を出した（出力先ごとに最初の 1 回）。
     stall_reported: bool,
-    /// 受理を締め切った（解かない）。
+    /// 受理を締め切った（[`QueuedLogSink::resume`] で解く）。
     closed: bool,
     /// 書き手が記録先へ書いてから、まだ flush していない。
     unflushed: bool,
@@ -163,6 +163,11 @@ impl QueuedLogSink {
         }
     }
 
+    /// 報告に使う出力先の安定名。
+    pub fn destination(&self) -> &'static str {
+        self.destination
+    }
+
     /// 書き手が記録先を呼んだ結果の集計（[`APPEND_OP_NAME`]・[`FLUSH_OP_NAME`]。REPAIR-4）。
     /// 構造化ログへの出力は呼び出し元が `export_json_lines` で行う。
     pub fn recorder(&self) -> &OpRecorder {
@@ -171,11 +176,22 @@ impl QueuedLogSink {
 
     /// 受理を締め切り、受理済みの断片を `deadline` まで書き切るのを待つ。
     /// - 行の途中のストリームには内容なしの終端を積み、その行を捨てた行として数える（失敗後は積まない）
-    /// - 締め切り後の追記は `FailedPrecondition` の `Err`（捨てた行として数える）
+    /// - 締め切り後・[`Self::resume`] の前の追記は捨てた行として数え、`Unaccepted(FailedPrecondition)`（従来版は `Ok`）
     /// - 戻り値: 期限で抜けなければ `settled: false`（書き手は残り、後で抜ける）
     pub fn close(&self, deadline: Instant) -> WriterReport {
+        self.begin_close();
+        self.wait_closed(deadline)
+    }
+
+    /// [`Self::close`] の締め切りだけを求めて待たない。複数の出力先を同じ期限で並行に止めるときに使う。
+    pub fn begin_close(&self) {
         let mut st = self.shared.lock();
         self.request_close(&mut st);
+    }
+
+    /// [`Self::begin_close`] の後、書き手が抜けるのを `deadline` まで待つ（戻り値は [`Self::close`] と同じ）。
+    pub fn wait_closed(&self, deadline: Instant) -> WriterReport {
+        let mut st = self.shared.lock();
         while st.alive {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -208,6 +224,15 @@ impl QueuedLogSink {
             let _ = handle.join();
         }
         report
+    }
+
+    /// [`Self::close`] の締め切りを解き、受理を再開する（再起動の launch の後。SUP-3）。
+    /// 期限で抜けなかった書き手はそのまま待ちに戻り、抜けていれば列が残っているときだけ作り直す。
+    pub fn resume(&self) {
+        let mut st = self.shared.lock();
+        if std::mem::take(&mut st.closed) {
+            self.ensure_running(&mut st);
+        }
     }
 
     fn request_close(&self, st: &mut State) {
@@ -266,10 +291,8 @@ impl QueuedLogSink {
             }
             s.skipping = end == PartEnd::Continued;
             set_stream(&mut st, i, s);
-            return Err(TraitError::new(
-                ErrorCode::FailedPrecondition,
-                "log destination writer is closed",
-            ));
+            // 締め切りは resume で解ける。`Err` だと `TeeLogSink` が出力先を恒久失敗として以後呼ばない。
+            return Ok(SinkOutcome::Unaccepted(ErrorCode::FailedPrecondition));
         }
         if s.skipping {
             s.skipping = end == PartEnd::Continued;
@@ -592,6 +615,10 @@ impl LogSink for QueuedLogSink {
             Some(code) => Err(failed_error(code)),
             None => Ok(()),
         }
+    }
+
+    fn writers(&self, visit: &mut dyn FnMut(&QueuedLogSink)) {
+        visit(self);
     }
 }
 

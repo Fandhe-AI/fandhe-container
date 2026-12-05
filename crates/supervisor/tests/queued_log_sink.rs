@@ -2,6 +2,7 @@
 //!
 //! 公開 API だけで `LogCapture` → `TeeLogSink` → `QueuedLogSink` 2 つを通し、捕捉が止まらないこと・
 //! 両方の出力先が捨てた行だけを `discarded_lines` に 1 回ずつ数えることを具体値で見る。
+//! `CaptureHub` の締め切り（`close_writers`・`resume_writers`）も公開 API で通す（SUP-3）。
 //! 記録先は呼ばれたら事象を送って門で止まる。事象の受信で順序を決め、固定の sleep は使わない。
 
 use std::io::Read;
@@ -10,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
+use fandhe_container_supervisor::log_pipeline::CaptureHub;
 use fandhe_container_supervisor::logs::cri::TeeLogSink;
 use fandhe_container_supervisor::logs::{
-    CaptureSummary, LinePart, LogCapture, LogSink, MAX_LINE_BYTES, OutputStreams, PartEnd,
-    QueuedLogSink, ReaderBudget, StreamKind,
+    CaptureSummary, LinePart, LogCapture, LogSink, MAX_LINE_BYTES, MemoryLogSink, OutputStreams,
+    PartEnd, QueuedLogSink, ReaderBudget, StreamKind,
 };
 
 const K: usize = MAX_LINE_BYTES;
@@ -205,7 +207,7 @@ fn cri2_sup7_4946_long_line_drop_passes_one_dropped() {
     assert_eq!(got, want);
 }
 
-/// SUP-7・REPAIR-4: 記録先の失敗で出力先は失敗状態に固定され、以後の追記は同じコードの `Err`。締め切り後は `FailedPrecondition`。
+/// SUP-7・REPAIR-4: 記録先の失敗で出力先は失敗状態に固定され、以後の追記は同じコードの `Err`。締め切り後の追記は捨てた行に数える。
 #[test]
 fn sup7_4946_failure_is_fixed_and_close_cuts_off() {
     let (inner, ev, gate) = gated(Some(ErrorCode::Unavailable));
@@ -229,6 +231,70 @@ fn sup7_4946_failure_is_fixed_and_close_cuts_off() {
     let q = QueuedLogSink::new(inner, "q");
     assert_eq!(q.append(StreamKind::Stdout, b"a"), Ok(()));
     assert!(q.close(Instant::now() + WAIT).settled);
-    let err = q.append(StreamKind::Stdout, b"b").unwrap_err();
-    assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+    assert_eq!(q.append(StreamKind::Stdout, b"b"), Ok(()));
+    assert_eq!(q.close(Instant::now() + WAIT).dropped_lines, 1);
+}
+
+fn stdout_lines(sink: &MemoryLogSink) -> Vec<Vec<u8>> {
+    let lines = sink.snapshot().expect("snapshot");
+    lines.into_iter().map(|l| l.bytes).collect()
+}
+
+/// SUP-3・SUP-7・REPAIR-5: 再起動の締め切り中に届いた行で主（`@container-logs`）は恒久失敗にならず、
+/// `resume_writers` の後の行は主にも届く。締め切り中の行は副だけが受け、主は捨てた行に数える。
+#[test]
+fn sup3_sup7_4946_closed_window_keeps_primary_alive() {
+    let (inner, ev, gate) = gated(None);
+    drop(gate);
+    let primary = Arc::new(QueuedLogSink::new(inner, "primary"));
+    let secondary = Arc::new(MemoryLogSink::default());
+    let tee = Arc::new(TeeLogSink::new(primary.clone(), secondary.clone()));
+    let hub = CaptureHub::new(tee.clone());
+
+    let reports = hub.close_writers(Instant::now() + WAIT);
+    let got: Vec<_> = reports.iter().map(|r| (r.destination, r.settled)).collect();
+    assert_eq!(got, vec![("primary", true)]);
+    assert_eq!(tee.append(StreamKind::Stdout, b"in-window"), Ok(()));
+    hub.resume_writers();
+    assert_eq!(tee.append(StreamKind::Stdout, b"after"), Ok(()));
+    assert!(hub.finish(WAIT).is_none());
+
+    assert_eq!(recv(&ev), (0, PartEnd::Lf, b"after".len()));
+    assert_eq!(ev.try_iter().count(), 0);
+    let r = primary.close(Instant::now() + WAIT);
+    assert_eq!((r.settled, r.dropped_lines, r.failed), (true, 1, None));
+    assert_eq!(
+        stdout_lines(&secondary),
+        vec![b"in-window".to_vec(), b"after".to_vec()]
+    );
+}
+
+/// SUP-3・SUP-7・REPAIR-5: 1 つ目の出力先の記録先が止まっていても、2 つ目は同じ締め切りの内に列を書き切る。
+#[test]
+fn sup3_sup7_4946_slow_first_destination_does_not_starve_second() {
+    let (slow, slow_ev, slow_gate) = gated(None);
+    let (fast, fast_ev, fast_gate) = gated(None);
+    drop(fast_gate);
+    let tee = Arc::new(TeeLogSink::new(
+        Arc::new(QueuedLogSink::new(slow, "slow")),
+        Arc::new(QueuedLogSink::new(fast, "fast")),
+    ));
+    let hub = CaptureHub::new(tee.clone());
+    for _ in 0..3 {
+        assert_eq!(tee.append(StreamKind::Stdout, b"l"), Ok(()));
+    }
+    // 1 つ目は 1 行目の記録で止まっている。
+    assert_eq!(recv(&slow_ev), (0, PartEnd::Lf, 1));
+
+    let reports = hub.close_writers(Instant::now() + Duration::from_secs(3));
+    let got: Vec<_> = reports
+        .iter()
+        .map(|r| (r.destination, r.settled, r.pending_parts))
+        .collect();
+    assert_eq!(got, vec![("slow", false, 3), ("fast", true, 0)]);
+    let written: Vec<_> = fast_ev.try_iter().collect();
+    assert_eq!(written, vec![(0, PartEnd::Lf, 1); 3]);
+    drop(slow_gate);
+    hub.resume_writers();
+    assert!(hub.finish(WAIT).is_none());
 }

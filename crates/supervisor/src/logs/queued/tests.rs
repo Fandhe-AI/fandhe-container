@@ -356,10 +356,10 @@ fn sup7_4946_close_cuts_off_and_drains() {
     assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
     // 書いている "a" と、締め切りで積んだ終端。
     assert_eq!(q.close(Instant::now()), report(false, 1, 2, None));
-    let err = q
-        .append_part_outcome(StreamKind::Stderr, b"z", part(0, PartEnd::Lf, t(1)))
-        .unwrap_err();
-    assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+    assert_eq!(
+        q.append_part_outcome(StreamKind::Stderr, b"z", part(0, PartEnd::Lf, t(1))),
+        Ok(SinkOutcome::Unaccepted(ErrorCode::FailedPrecondition))
+    );
     drop(release);
     assert_eq!(q.close(Instant::now() + WAIT), report(true, 2, 0, None));
     let rest: Vec<Ev> = ev.try_iter().collect();
@@ -438,4 +438,32 @@ fn sup7_4946_stall_line_format() {
         stall_line("cri_log"),
         "{\"component\":\"supervisor.logs\",\"operation\":\"queued_append\",\"result\":\"writer_stalled\",\"destination\":\"cri_log\"}\n"
     );
+}
+
+/// 書き手の記録先の呼び出しの本文（断片）だけを順に集める。
+fn written(ev: &Receiver<Ev>) -> Vec<Vec<u8>> {
+    ev.try_iter()
+        .filter_map(|e| match e {
+            Ev::Part { bytes, .. } => Some(bytes),
+            Ev::Flush => None,
+        })
+        .collect()
+}
+
+/// SUP-3・SUP-7: close の後の追記は捨てた行に数えて受けず、resume で受理と書き手が戻る。
+#[test]
+fn sup3_sup7_4946_resume_reopens_acceptance() {
+    let (inner, ev, release) = Gated::new(None, None);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    assert_eq!(q.append(StreamKind::Stdout, b"a"), Ok(()));
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 0, 0, None));
+    assert_eq!(q.append(StreamKind::Stdout, b"b"), Ok(()));
+    q.resume();
+    assert_eq!(
+        q.append_part_outcome(StreamKind::Stdout, b"c", part(0, PartEnd::Lf, t(1))),
+        Ok(SinkOutcome::Accepted)
+    );
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
+    assert_eq!(written(&ev), vec![b"a".to_vec(), b"c".to_vec()]);
 }

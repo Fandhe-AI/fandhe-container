@@ -1,10 +1,10 @@
 //! DNS ヘルパーを親から切り離して起動し、記録（pid・開始時刻・boot id）で照合して pidfd 経由で停止する
-//! （NET-5・NET-7・REPAIR-3・REPAIR-5・SEC-1・#3070。設計は `docs/design/network-wiring.md` の D11・D14・D15）。
+//! （NET-5・NET-7・REPAIR-3・REPAIR-5・SEC-1。設計は `docs/design/network-wiring.md` の D11・D14・D15）。
 //!
 //! # 役割と呼び出し文脈
-//! CORE-1 により、ヘルパーの起動（最初の attach）と停止（最後の detach）は別のプロセスで起きる。今の
-//! `spawn_dns_helper` は `Child` を握った起動元の寿命に縛られ、`Drop` で止めるため、プロセスをまたいで停止できない
-//! （試験専用として残す）。本モジュールは CLI・supervisor・`NetworkPlugin` の実装が、ネットワークの排他ロック
+//! CORE-1 により、ヘルパーの起動（最初の attach）と停止（最後の detach）は別のプロセスで起きる。
+//! `spawn_dns_helper` は `Child` を握った起動元の寿命に縛られ `Drop` で止めるため、プロセスをまたいで停止できない
+//! （試験専用）。本モジュールは CLI・supervisor・`NetworkPlugin` の実装が、ネットワークの排他ロック
 //! （`NetworkLockGuard`）を持ったまま呼ぶ入口を持つ。
 //! - 起動 `spawn_detached_dns_helper`（Linux）: 段 1 が `setsid` して段 2（ヘルパー本体）を起動して即終了する二重 fork 相当
 //! - 停止 `stop_recorded_dns_helper`（Linux）: 記録 → pidfd 取得 → 照合 → 停止要求 → 期限 → pidfd へ SIGKILL
@@ -17,39 +17,38 @@
 //!    `/proc/self/exe --dns-helper-stage2 ...`（段 2）を起動し、待たずに終了する（段 2 は init か subreaper の子になる）
 //! 3. 段 2 は自分の識別行 `IDENT <pid> <start> <boot> <nonce>` を stdout へ送り、stdin の `ACK` を
 //!    [`DNS_HELPER_ACK_TIMEOUT`]（2 秒。D15）まで待つ。期限内に ack が無ければ bind せずに自分で終了する
-//!    （起動元が記録の前に死んでも gateway:53 を握った孤児が残らない）
-//!    段 1 の `SPAWN <pid>` 行が識別行より先に届いたときは、識別行を待つ前に、pidfd・nonce・開始時刻・boot id を
-//!    照合できた相手の同一性を意図記録へ記録する（#3414。照合できない相手は記録しない）
+//!    （起動元が記録の前に死んでも gateway:53 を握った孤児が残らない）。段 1 の `SPAWN <pid>` 行が識別行より先に
+//!    届いたときは、識別行を待つ前に、pidfd・nonce・開始時刻・boot id を照合できた相手の同一性を意図記録へ記録する
+//!    （照合できない相手は記録しない）
 //! 4. 起動元は識別行を nonce・boot id・pidfd 上の開始時刻で照合し、意図記録へ同一性（pid・開始時刻・boot id）を
-//!    原子的に追記し（#3344。手順 3 で同じ同一性を記録済みなら飛ばす）、`dns-helper` を fsync して書いてから ack を返す
+//!    原子的に追記し（手順 3 で同じ同一性を記録済みなら飛ばす）、`dns-helper` を fsync して書いてから ack を返す
 //! 5. 段 2 が bind して `READY <addr>` を返したら、意図記録を消す
 //!
 //! # 停止の手順（D11）
 //! 記録の pid で `pidfd_open` を先に行い、その後で開始時刻と boot id を照合する（照合と操作の間の pid の再利用で
 //! 別のプロセスに触れない）。一致しなければ何も送らず、記録を古いものとして消す。一致すれば、停止要求（制御 UDS の `Stop`。
-//! `control::ControlStopRequest`。#3071。要求できなければ [`RequestOutcome::Unavailable`] で猶予の待ちを飛ばす）→
+//! `control::ControlStopRequest`。要求できなければ [`RequestOutcome::Unavailable`] で猶予の待ちを飛ばす）→
 //! [`DNS_HELPER_STOP_GRACE`] の待機 → pidfd へ SIGKILL → [`DNS_HELPER_KILL_REAP_TIMEOUT`] の待機の順に進める。
-//! 試験専用 feature `dns-helper-test-support` では、後始末の 2 つの期限と起動窓の回収の期限を短縮する入口がある（#3508・#3559。製品の既定値は不変）。
-//! pid 番号へもシグナルを送らない。`pidfd_open` が使えないカーネル（Linux 5.3 未満）は記録を残して `Unimplemented`。
+//! 試験専用 feature `dns-helper-test-support` では、後始末の 2 つの期限と起動窓の回収の期限を短縮する入口がある
+//! （製品の既定値は不変）。pid 番号へもシグナルを送らない。`pidfd_open` が使えないカーネル（Linux 5.3 未満）は
+//! 記録を残して `Unimplemented`。
 //!
 //! # 未実装（REPAIR-3）
-//! - 制御 UDS（`control`。`Reload` の ack と `Stop`）は #3071 で接続済み。呼び出し元の配線（0→1 の起動・1→0 の停止の
-//!   呼び出し）は #3074・#3075、`--dns` の上流転送は #3072
-//! - 参照カウントはメンバー記録 `members/*` の件数を正とする（#3067）。配線は #3067・#3074 で、本モジュールは
-//!   遷移の判定 [`helper_transition`] だけを持つ
+//! - 呼び出し元の配線（0→1 の起動・1→0 の停止の呼び出し）は #3074・#3075、`--dns` の上流転送は #3072
+//! - 参照カウントはメンバー記録 `members/*` の件数を正とする。配線は #3074 で、本モジュールは遷移の判定
+//!   [`helper_transition`] だけを持つ
 //! - 起動窓の回収の候補 pid（`net-helpers` の cgroup の `cgroup.procs`）は #3074 の呼び出し側が渡す。cgroup の
 //!   列挙は本モジュールでは行わない。子は ack の期限（2 秒）で自分から終了するため、通常はこの経路に入る前に
 //!   消えている（入るのは、ack を受けた後で起動元が記録を確定する前に死んだ場合）
 //! - 回収前に終了したゾンビは cmdline が空で、cgroup v2 では `cgroup.procs` にも現れない。意図記録へ追記した
-//!   同一性（`SPAWN` 行の時点か識別行の照合後。#3414・#3344）があれば、回収は候補の列挙に依らずその同一性で
-//!   pidfd を取って照合し、停止または `waitid` で回収する。`SPAWN` 行を記録の対象にしたのは、識別行が届く前に起動元が
-//!   止まった窓でも帰属できるようにするため（採用。ack の期限の中の fsync の回数は成功した起動で変わらない）
-//! - 候補の走査では、nonce も同一性も一致しない終了済みの子に `waitid` しない（#3414。外した）。候補は cgroup の
-//!   任意のプロセスで、同じ呼び出し元の別の部品（pasta・netns holder 等）の子でもありうり、帰属を確かめない回収は
-//!   その部品から終了状態を奪うため。`SPAWN` 行も識別行も得られず pid が分からない窓の段 2 は、ack の期限で bind せず
-//!   終了する。呼び出し元が child subreaper ならその間は呼び出し元のゾンビとして残り（pid 1 個分でポートも fd も
-//!   持たない）、呼び出し元の終了で init へ付け替わって回収されるか、未知の子の回収を担う呼び出し元側（#3074 の配線）が
-//!   回収する
+//!   同一性（`SPAWN` 行の時点か識別行の照合後）があれば、回収は候補の列挙に依らずその同一性で pidfd を取って
+//!   照合し、停止または `waitid` で回収する。`SPAWN` 行を記録の対象にするのは、識別行が届く前に起動元が止まった窓でも
+//!   帰属できるようにするため
+//! - 候補の走査では、nonce も同一性も一致しない終了済みの子に `waitid` しない。候補は cgroup の任意のプロセスで、
+//!   同じ呼び出し元の別の部品（pasta・netns holder 等）の子でもありうり、帰属を確かめない回収はその部品から終了状態を
+//!   奪うため。`SPAWN` 行も識別行も得られず pid が分からない窓の段 2 は、ack の期限で bind せず終了する。呼び出し元が
+//!   child subreaper ならその間は呼び出し元のゾンビとして残り（pid 1 個分でポートも fd も持たない）、呼び出し元の終了で
+//!   init へ付け替わって回収されるか、未知の子の回収を担う呼び出し元側（#3074 の配線）が回収する
 //! - 呼び出し元が child subreaper のとき、切り離した孫は呼び出し元の子になる。停止後に `waitid(P_PIDFD, WNOHANG)`
 //!   で回収する。cgroup の配置（`net-helpers`）は #3074
 
@@ -147,9 +146,9 @@ pub(crate) fn recover_timeout() -> Duration {
         .unwrap_or(DNS_HELPER_RECOVER_TIMEOUT)
 }
 
-/// 試験専用（feature `dns-helper-test-support`。リリースでは compile_error。NET-5・REPAIR-5・REPAIR-12・#3559）:
+/// 試験専用（feature `dns-helper-test-support`。リリースでは compile_error。NET-5・REPAIR-5・REPAIR-12）:
 /// 起動窓の回収全体の期限（既定 30 秒）を短くする。期限切れの `Timeout` と意図記録の保持（fail-closed）を
-/// 30 秒待たずに照合するために使う（#3540 の残り）。
+/// 30 秒待たずに照合するために使う。
 /// プロセス全体に効く大域状態なので、`--recover-deadline-child` のような専用の子プロセスからだけ呼ぶこと。
 /// 0 と既定値を超える値は拒否する（期限を延ばさない）。2 回目の設定も拒否する。
 #[cfg(feature = "dns-helper-test-support")]
@@ -170,7 +169,7 @@ pub fn override_recover_timeout_for_test(timeout: Duration) -> Result<(), NetErr
 }
 
 /// 起動窓の回収（`recover_dns_helper_intent`）全体の期限。候補の走査が超えたら意図記録を残して `Timeout`。
-/// 実効値は `recover_timeout`（試験専用 feature では上書きできる。#3559）。
+/// 実効値は `recover_timeout`（試験専用 feature では上書きできる）。
 pub const DNS_HELPER_RECOVER_TIMEOUT: Duration = Duration::from_secs(30);
 /// 段 1 の終了を待つ上限。
 pub const DNS_HELPER_STAGE1_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -186,7 +185,7 @@ pub const ARG_STAGE2: &str = "--dns-helper-stage2";
 /// nonce を渡す起動引数。
 pub const ARG_NONCE: &str = "--nonce";
 /// 状態ルート（絶対パス）を渡す起動引数。ヘルパーが `NetworkStore::open` でストアを開き直し、メンバー記録を
-/// 読む（切り離し起動の 2 段でだけ受ける。#3071）。
+/// 読む（切り離し起動の 2 段でだけ受ける）。
 pub const ARG_STATE_ROOT: &str = "--state-root";
 /// ネットワーク名を渡す起動引数（`--state-root` と対）。
 pub const ARG_NETWORK: &str = "--network";
@@ -212,7 +211,7 @@ pub enum HelperTransition {
     Keep,
 }
 
-/// ネットワークのロックの下で数えたメンバー記録（`members/*`。#3067）の前後の件数から、ヘルパーの遷移を決める。
+/// ネットワークのロックの下で数えたメンバー記録（`members/*`）の前後の件数から、ヘルパーの遷移を決める。
 /// 参照カウントは件数の変更ではなく記録の件数が正で、プロセスをまたいで一致する（CORE-1・NET-7）。
 pub fn helper_transition(members_before: usize, members_after: usize) -> HelperTransition {
     match (members_before, members_after) {
@@ -232,7 +231,7 @@ pub enum RequestOutcome {
     Unavailable,
 }
 
-/// 停止要求の送り手（制御 UDS。`control::ControlStopRequest`。#3071）。pid 番号へも pidfd 経由でもシグナルを送らない（D11）。
+/// 停止要求の送り手（制御 UDS。`control::ControlStopRequest`）。pid 番号へも pidfd 経由でもシグナルを送らない（D11）。
 pub trait DnsHelperStopRequest {
     /// 記録のヘルパーへ停止を要求する。
     fn request(&self, record: &DnsHelperRecord) -> RequestOutcome;
@@ -240,7 +239,7 @@ pub trait DnsHelperStopRequest {
 
 /// 停止要求を送らない既定（制御 UDS を使わない呼び出し元・試験用）。要求を送ったふりをせず `Unavailable` を返す
 /// （REPAIR-3）ため、停止は猶予を飛ばして SIGKILL になる。制御 UDS の `Stop` を送るなら
-/// `control::ControlStopRequest`（#3071）を渡す。
+/// `control::ControlStopRequest` を渡す。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoStopRequest;
 
@@ -372,7 +371,7 @@ mod tests {
         assert_eq!(DNS_HELPER_KILL_REAP_TIMEOUT, Duration::from_secs(2));
         assert_eq!(DNS_HELPER_STAGE1_EXIT_TIMEOUT, Duration::from_secs(2));
         assert_eq!(IDENT_LINE_MAX, 128);
-        // 製品の既定値が不変であることの機械照合（#3559）。
+        // 製品の既定値が不変であることの機械照合。
         assert_eq!(DNS_HELPER_RECOVER_TIMEOUT, Duration::from_secs(30));
     }
 

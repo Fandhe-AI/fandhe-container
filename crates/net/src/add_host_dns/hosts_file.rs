@@ -1,9 +1,9 @@
-//! コンテナの hosts ファイルへの追記本体（Linux 限定。NET-12・TASK-185.2・#345）。
+//! コンテナの hosts ファイルへの追記本体（Linux 限定。NET-12・TASK-185.2）。
 //!
 //! 親モジュールの [`super::append_add_hosts`] が件数検証・行の描画を終えた後に呼ぶ。追記先は
 //! 「管理ルート（コンテナ状態ディレクトリ）」とそこからの相対パスで指定する。
 //!
-//! # 境界の守り方（rootfs・マウント境界の P0）
+//! # 境界の守り方（rootfs・マウント境界）
 //! - 管理ルートは symlink を含まない絶対パスで受け取り、正規化（`canonicalize`）せずに `/` から 1 要素ずつ
 //!   `O_DIRECTORY | O_NOFOLLOW` で辿って開く（管理ルート自身・祖先のどれかが symlink なら辿らず拒否する）。
 //!   そのディレクトリ fd を起点に相対パスの途中要素を `openat(O_DIRECTORY | O_NOFOLLOW)`
@@ -248,7 +248,7 @@ fn verify_hosts_file(file: &File) -> Result<(), NetError> {
     Ok(())
 }
 
-/// fdinfo の読み取り失敗理由を従来の message の `INTERNAL` に写す（純粋関数）。
+/// fdinfo の読み取り失敗理由を固定 message の `INTERNAL` に写す（純粋関数）。
 fn fdinfo_error(e: crate::netns::FdinfoMountIdError) -> NetError {
     use crate::netns::FdinfoMountIdError as E;
     match e {
@@ -261,12 +261,12 @@ fn fdinfo_error(e: crate::netns::FdinfoMountIdError) -> NetError {
 }
 
 /// 開いた fd が属するマウントの ID を読む（NET-12・REPAIR-1）。`crate::netns::read_fdinfo_mount_id` の
-/// 共通実装に委ね、失敗理由を `fdinfo_error` で従来の message の `INTERNAL` に写す。
+/// 共通実装に委ね、失敗理由を `fdinfo_error` で固定 message の `INTERNAL` に写す。
 fn fd_mount_id(file: &File) -> Result<u64, NetError> {
     crate::netns::read_fdinfo_mount_id(file).map_err(fdinfo_error)
 }
 
-/// 開いた hosts ファイルが管理ルートと同じマウント上にあることを確認する（rootfs / マウント境界の P0）。
+/// 開いた hosts ファイルが管理ルートと同じマウント上にあることを確認する（rootfs / マウント境界）。
 ///
 /// 管理ルート内の hosts パスや途中ディレクトリへ外部ファイルを bind mount されると、symlink を辿らずに
 /// 開いても外部ファイルの fd になる。bind mount は同一ファイルシステム内でも新しいマウントになるため、
@@ -327,7 +327,7 @@ fn write_all_counted(file: &mut File, buf: &[u8]) -> (usize, std::io::Result<()>
 /// hosts ファイルの排他ロックを期限つきで取得する（プロセス間の直列化。REPAIR-5）。
 ///
 /// `deadline` は呼び出し側が決めた全体の期限で、同一プロセス内ミューテックス待ちと共有する。
-/// 成功すると返す guard の drop で明示 unlock してから閉じる（複製 fd が残っても外れる。#4514）。
+/// 成功すると返す guard の drop で明示 unlock してから閉じる（複製 fd が残っても外れる）。
 fn lock_exclusive_bounded(file: File, deadline: Instant) -> Result<ExplicitUnlockFile, NetError> {
     loop {
         match file.try_lock() {
@@ -375,7 +375,7 @@ fn lock_guard_bounded(deadline: Instant) -> Result<std::sync::MutexGuard<'static
 /// 既存内容の末尾が改行でなければ先頭に改行を補って `O_APPEND` の 1 回の `write_all` にまとめる。
 /// 追記後に [`MAX_HOSTS_FILE_BYTES`] を超えるなら書かない。書き込み・fsync の失敗時は同じロック下で
 /// 書き込み前の長さへ戻す（[`rollback_after_failure`]）。ロックは `ExplicitUnlockFile` の Drop で明示 unlock される
-/// （他スレッドの spawn が複製 fd を持っても外れる。#4514・OCI-5・REPAIR-5）。
+/// （他スレッドの spawn が複製 fd を持っても外れる。OCI-5・REPAIR-5）。
 ///
 /// 前提: 管理ルートはローカルファイルシステム上にあること。`flock` による直列化・`O_APPEND` の追記位置・
 /// `/proc/self/fdinfo` の `mnt_id` 照合はローカル FS の意味論に依存し、NFS 等のネットワーク FS では
@@ -467,7 +467,7 @@ mod tests {
         }
     }
 
-    /// OCI-5・REPAIR-5・#4514: hosts ファイルのロックは複製 fd が残っても drop で外れる（陽性対照つき）。
+    /// OCI-5・REPAIR-5: hosts ファイルのロックは複製 fd が残っても drop で外れる（陽性対照つき）。
     #[test]
     fn oci5_repair5_4514_hosts_lock_releases_despite_duplicate_fd() {
         use std::fs::TryLockError;
@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target.path).unwrap(), "orig\n");
     }
 
-    /// NET-12・P0: 管理ルート外を指す相対パス（`..`・絶対パス・`.`・空）は拒否し、ファイルを変更しない。
+    /// NET-12: 管理ルート外を指す相対パス（`..`・絶対パス・`.`・空）は拒否し、ファイルを変更しない。
     #[test]
     fn paths_escaping_managed_root_are_rejected() {
         let outside = TmpFile::new("outside", Some("orig\n"));
@@ -626,7 +626,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "in\n");
     }
 
-    /// NET-12・P0: 管理ルート配下でも途中ディレクトリが管理外への symlink なら拒否する。
+    /// NET-12: 管理ルート配下でも途中ディレクトリが管理外への symlink なら拒否する。
     #[test]
     fn symlinked_directory_component_is_rejected() {
         let outside = TmpFile::new("symdir-out", Some("orig\n"));
@@ -650,7 +650,7 @@ mod tests {
         );
     }
 
-    /// NET-12・TASK-185.2・REPAIR-1（P0）: fdinfo の失敗理由が従来の code・message に写る。
+    /// NET-12・TASK-185.2・REPAIR-1: fdinfo の失敗理由が固定の code・message に写る。
     #[test]
     fn fdinfo_error_maps_each_reason_to_internal_with_fixed_message() {
         use crate::netns::FdinfoMountIdError as E;
@@ -671,7 +671,7 @@ mod tests {
         }
     }
 
-    /// NET-12・P2: 生のパスの `.` 要素（先頭・途中・末尾）を検出し、通常の名前は誤検出しない。
+    /// NET-12: 生のパスの `.` 要素（先頭・途中・末尾）を検出し、通常の名前は誤検出しない。
     #[test]
     fn cur_dir_segments_are_detected_anywhere() {
         for p in ["./h", "a/./h", "a/.", "/a/./b", "."] {
@@ -682,7 +682,7 @@ mod tests {
         }
     }
 
-    /// NET-12・TASK-185.2（P0）: 管理ルートと同じマウント上のファイルは通す。
+    /// NET-12・TASK-185.2: 管理ルートと同じマウント上のファイルは通す。
     #[test]
     fn same_mount_file_is_accepted() {
         let f = TmpFile::new("same-mount", Some("a\n"));
@@ -691,7 +691,7 @@ mod tests {
         assert_eq!(verify_same_mount(&root, &file), Ok(()));
     }
 
-    /// NET-12・TASK-185.2（P0）: 管理ルートと別マウント上の fd（bind mount で差し込まれた外部ファイル相当）
+    /// NET-12・TASK-185.2: 管理ルートと別マウント上の fd（bind mount で差し込まれた外部ファイル相当）
     /// は `FAILED_PRECONDITION` で拒否する。root 権限なしで「別マウントの fd」を用意するため procfs 上の
     /// ファイルを使う。
     #[test]
@@ -707,7 +707,7 @@ mod tests {
         );
     }
 
-    /// NET-12・TASK-185.2（P0）: 最終要素が管理ルート内の別ファイルへの symlink でも追従せず拒否し、
+    /// NET-12・TASK-185.2: 最終要素が管理ルート内の別ファイルへの symlink でも追従せず拒否し、
     /// どちらのファイルも変更しない（symlink を辿る経路が無いこと）。
     #[test]
     fn symlink_to_file_inside_root_is_rejected() {
@@ -719,7 +719,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "orig\n");
     }
 
-    /// NET-12・TASK-185.2（P0）: 管理ルートは正規化せず `/` から 1 要素ずつ辿る。管理ルート自身・祖先が
+    /// NET-12・TASK-185.2: 管理ルートは正規化せず `/` から 1 要素ずつ辿る。管理ルート自身・祖先が
     /// 管理外ディレクトリへの symlink なら `FAILED_PRECONDITION` で拒否し、リンク先の hosts を変更しない。
     /// 相対パス・`..` を含むパスは `INVALID_ARGUMENT`、不在は `NOT_FOUND`。
     #[test]
@@ -775,7 +775,7 @@ mod tests {
         );
     }
 
-    /// NET-12・TASK-185.2（P0）: 途中要素が通常ファイルなら辿らず `INVALID_ARGUMENT`、途中が不在なら
+    /// NET-12・TASK-185.2: 途中要素が通常ファイルなら辿らず `INVALID_ARGUMENT`、途中が不在なら
     /// `NOT_FOUND`（いずれも何も作らない）。
     #[test]
     fn non_directory_or_missing_component_is_rejected() {
@@ -792,7 +792,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "orig\n");
     }
 
-    /// NET-12・P1: 巻き戻しに失敗したら `DATA_LOSS`（復旧不能）で区別して返す。
+    /// NET-12: 巻き戻しに失敗したら `DATA_LOSS`（復旧不能）で区別して返す。
     #[test]
     fn rollback_failure_is_reported_as_data_loss() {
         let f = TmpFile::new("rollback-fail", Some("abc\n"));
@@ -803,7 +803,7 @@ mod tests {
         assert_eq!(std::fs::read(&f.path).unwrap(), b"abc\n");
     }
 
-    /// NET-12・P1: 巻き戻しに成功したら元の長さに戻り、通常の `INTERNAL` を返す。
+    /// NET-12: 巻き戻しに成功したら元の長さに戻り、通常の `INTERNAL` を返す。
     #[test]
     fn rollback_success_restores_length_and_is_internal() {
         let f = TmpFile::new("rollback-ok", Some("abc\npartial"));
@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(std::fs::read(&f.path).unwrap(), b"abc\n");
     }
 
-    /// NET-12・P2: 現在のサイズが「書き込み前の長さ + 書けた量」と一致しなければ（他者が書き足した等）
+    /// NET-12: 現在のサイズが「書き込み前の長さ + 書けた量」と一致しなければ（他者が書き足した等）
     /// 切り詰めずに `DATA_LOSS` を返し、ファイルの内容を変えない。
     #[test]
     fn rollback_with_unexpected_size_does_not_truncate() {
@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(std::fs::read(&f.path).unwrap(), b"abc\npartial+other");
     }
 
-    /// NET-12・P2: 書けた量を数えながら書き切る（全量・空バッファの具体値）。
+    /// NET-12: 書けた量を数えながら書き切る（全量・空バッファの具体値）。
     #[test]
     fn write_all_counted_reports_written_bytes() {
         let f = TmpFile::new("counted", Some("a\n"));
@@ -840,7 +840,7 @@ mod tests {
         assert_eq!((n, r.is_err()), (0, true));
     }
 
-    /// NET-12・P2: 通常ファイル以外（UNIX ソケット）は `O_PATH` の fd で種別を判定して拒否し、
+    /// NET-12: 通常ファイル以外（UNIX ソケット）は `O_PATH` の fd で種別を判定して拒否し、
     /// 読み書き用には開かない。
     #[test]
     fn non_regular_file_is_rejected_before_reopen() {

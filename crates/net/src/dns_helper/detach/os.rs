@@ -388,10 +388,10 @@ fn spawn_inner(
             ));
         }
     }
-    // 確定記録の前に、意図記録へ同一性を原子的に追記する（#3344）。回収前に段 2 が終了してゾンビになっても
+    // 確定記録の前に、意図記録へ同一性を原子的に追記する。回収前に段 2 が終了してゾンビになっても
     // （cmdline が空・cgroup.procs にも現れない）、回収はこの同一性で pidfd を取って帰属できる。
     // ack の期限（段 2 が識別行を書いた時点から数える）の中で fsync が 1 組増える。
-    // SPAWN の時点で同じ同一性を記録済みなら、二重の fsync を避けて置き換えを飛ばす（#3414）。
+    // SPAWN の時点で同じ同一性を記録済みなら、二重の fsync を避けて置き換えを飛ばす。
     let upgraded = if spawn_recorded.as_ref() == Some(&identity) {
         Ok(())
     } else {
@@ -671,7 +671,7 @@ struct SpawnAdopt {
 
 /// 照合済みの `SPAWN` 相手の同一性を意図記録へ原子的に追記し、記録した同一性を返す（無ければ `None`）。
 ///
-/// 識別行が届く前に呼び出し元が止まっても、回収が同一性で pidfd を取って帰属できる（#3414・#3344）。
+/// 識別行が届く前に呼び出し元が止まっても、回収が同一性で pidfd を取って帰属できる。
 /// ack の期限の中で fsync が 1 組動くが、識別行の時点の置き換えはこの記録と同値なら飛ばすので、
 /// 成功した起動の `NetworkStoreDnsHelperWrite` の回数は変わらない。
 fn record_spawn_identity(
@@ -817,7 +817,7 @@ pub enum IntentRecovery {
 /// 意図記録が残っているときの回収（D14 (iv)。次の特権操作の先頭で、ネットワークの排他ロックを持って呼ぶ）。
 ///
 /// `dns-helper` の記録があれば記録が正なので意図記録だけを消す。無ければ、`candidates`（`net-helpers` の cgroup に
-/// 居るプロセスの pid。列挙は呼び出し側。#3074）のうち、`/proc/<pid>/cmdline` に意図記録の nonce を持つものを、
+/// 居るプロセスの pid。列挙は呼び出し側。配線は #3074）のうち、`/proc/<pid>/cmdline` に意図記録の nonce を持つものを、
 /// pidfd 取得後に開始時刻を再確認して pidfd 経由で停止し、意図記録を消す。停止を確認できなければ意図記録を
 /// 残して `Timeout`。候補は [`MAX_RECOVERY_CANDIDATES`] 件まで調べ、残りがあれば意図記録を残して
 /// `ResourceExhausted`。消滅を確認できない失敗（権限・fd 枯渇等）も意図記録を残して失敗にする。排他ロックでなければ
@@ -1632,7 +1632,7 @@ mod ack_tests {
         child.wait().expect("wait");
     }
 
-    /// NET-5・#3344: 同一性の無い旧形式の意図記録は従来どおり（候補なしなら 0 件で消える）。
+    /// NET-5・#3344: 同一性の無い意図記録は、候補なしなら 0 件で消える。
     #[test]
     fn net5_3344_recover_without_identity_is_unchanged() {
         let (r, kept) = recover_with(None);

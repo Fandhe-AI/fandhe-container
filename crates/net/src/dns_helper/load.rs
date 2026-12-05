@@ -1,4 +1,4 @@
-//! メンバー記録（`members/<id>`）から DNS ヘルパーのレジストリへ登録する名前を導く（NET-5・SEC-1・#3071）。
+//! メンバー記録（`members/<id>`）から DNS ヘルパーのレジストリへ登録する名前を導く（NET-5・SEC-1）。
 //!
 //! 役割: ヘルパー側の制御サーバー（`control::os`）が `Reload` を受けたとき、読み込んだ [`MemberRecord`] の列を
 //! 「名前 → IPv4 アドレス」の組へ変換する純関数だけを持つ（OS 非依存）。読み込み（ファイル）と差し替え
@@ -6,7 +6,7 @@
 //!
 //! # 名前の規則（D11 の空白を埋める判断。`docs/design/network-wiring.md`）
 //! 各メンバーは最大 2 つの名前で登録される。(1) メンバー ID（コンテナ ID）を [`DnsName::new`] に通したもの、
-//! (2) 記録の `dns-name`（コンテナ名。#3531）。
+//! (2) 記録の `dns-name`（コンテナ名）。
 //! - ID が RFC 1123 のホスト名規則に合わない（`_` を含む・63 文字を超えるラベル・先頭末尾の `-` 等）ときは ID の名前を
 //!   登録せず、件数だけを数える（[`LoadedNames::skipped_invalid`]。名前そのものはログに出さない）。`dns-name` は記録の
 //!   復号時に検証済みなので、ここで無効になることはない
@@ -94,7 +94,7 @@ pub struct LoadedUpstreams {
     pub dropped_collisions: usize,
 }
 
-/// メンバー記録の `--dns`（FCMEM1 の `dns` 項目）から、コンテナのアドレスごとの上流を導く（純関数。NET-12・D11・#3072）。
+/// メンバー記録の `--dns`（FCMEM1 の `dns` 項目）から、コンテナのアドレスごとの上流を導く（純関数。NET-12・D11）。
 ///
 /// 記録は untrusted として扱い、decode 時の検証に加えて `DnsUpstreamMap::set` と同じ
 /// 検証（`validated_list`）を通す。`gateway` はヘルパー自身の待ち受けアドレスで、上流に指定されたメンバーは飛ばす。
@@ -267,7 +267,7 @@ mod tests {
         assert_eq!((l.skipped_invalid, l.dropped_collisions), (1, 0));
     }
 
-    /// NET-5・#3531: 名前なし（旧形式）のメンバーは、名前つきのメンバーと混ざっても ID だけが登録される。
+    /// NET-5・#3531: `dns-name` を持たない記録のメンバーは、名前つきのメンバーと混ざっても ID だけが登録される。
     #[test]
     fn net5_3531_names_old_format_member_id_only() {
         let l = names_from_members(&[member("old", 2), member_named("c1", 3, "web")]);

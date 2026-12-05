@@ -1,4 +1,4 @@
-//! pasta の起動・停止（`crate::pasta::process`。NET-9・REPAIR-5・#1938）が使う syscall・FFI の薄いラッパー
+//! pasta の起動・停止（`crate::pasta::process`。NET-9・REPAIR-5）が使う syscall・FFI の薄いラッパー
 //! （`crates/net` の `sys` モジュールの子。`unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節）。
 //!
 //! # 呼び出し文脈
@@ -156,7 +156,7 @@ mod tests {
     }
 }
 
-/// 自前の宣言・定数の `libc` との機械照合（#3319・#1837・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
+/// 自前の宣言・定数の `libc` との機械照合（REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 ///
 /// 照合するもの: `SIGTERM`・`ESRCH`・`EINVAL` と `kill` の関数型（自前と `libc::kill` の対）。
 ///

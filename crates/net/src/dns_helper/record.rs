@@ -1,5 +1,5 @@
 //! DNS ヘルパーの記録（`dns-helper`: FCDNSH1）と起動窓の意図記録（`dns-helper.intent`: FCDNSI1）の符号化
-//! （NET-5・NET-7・REPAIR-2・REPAIR-3・SEC-1・#3070。設計は `docs/design/network-wiring.md` の D11・D14）。
+//! （NET-5・NET-7・REPAIR-2・REPAIR-3・SEC-1。設計は `docs/design/network-wiring.md` の D11・D14）。
 //!
 //! # 役割と呼び出し文脈
 //! `network_store` の `<state_root>/@networks/<name>/` に置く 2 種類の小さな文書の形式を、「壊れた値を表現できない」
@@ -16,7 +16,7 @@
 //! listen <a.b.c.d:port>\n
 //! ```
 //! 意図記録の末尾の `pid`・`start`・`boot` の 3 行は任意で、3 行そろうか、どれも無いかのどちらか
-//! （識別行の照合後に追記する同一性。#3344）。magic は据え置く（FCDNSI1 は出荷前で、3 行なしの旧形式も読める）。
+//! （識別行の照合後に追記する同一性）。
 //! 並びは固定で、正準形だけを受ける。復号は値を読み取った後に符号化し直し、入力とバイト単位で一致しなければ
 //! `DataLoss` にする（重複・未知の kind・順序違い・欠落・先頭 0・末尾のごみを一括で拒否）。文書全体は
 //! [`RECORD_MAX_BYTES`] 以下で、解析の前にサイズで拒否する（無制限確保の防止）。
@@ -26,7 +26,7 @@
 //! 意図記録と生存プロセスを結ぶ照合用の値である（起動窓の回収で、ネットワークの cgroup 内のプロセスのうち
 //! この nonce を持つものだけを停止の対象にする）。
 //!
-//! # 意図記録の同一性（#3344）
+//! # 意図記録の同一性
 //! 回収の前に段 2 が終了して subreaper の子のゾンビになると、`/proc/<pid>/cmdline` が空で nonce では帰属できず、
 //! cgroup v2 ではゾンビが `cgroup.procs` にも現れない。そこで識別行の照合後、`dns-helper` を書く前に、意図記録へ
 //! 同一性（pid・開始時刻・boot id）を原子的に追記する。回収はこの同一性で pidfd を取って照合する。
@@ -471,7 +471,7 @@ mod tests {
         }
     }
 
-    /// NET-7・REPAIR-2・#3344: 同一性つきの意図記録は固定の正準形で往復し、旧形式（3 行なし）も読める。
+    /// NET-7・REPAIR-2・#3344: 同一性つきの意図記録は固定の正準形で往復し、3 行なしの形式も読める。
     #[test]
     fn net7_3344_intent_identity_roundtrip() {
         let with = intent()

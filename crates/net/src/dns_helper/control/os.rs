@@ -1,5 +1,5 @@
 //! 制御 UDS の Linux 実装: ヘルパー側のサーバーと、送り手（`Reload` の ack 待ち・`Stop` の要求）
-//! （NET-5・PLUG-12・REPAIR-5・SEC-1・#3071）。契約は親モジュール `control` の doc を参照。
+//! （NET-5・PLUG-12・REPAIR-5・SEC-1）。契約は親モジュール `control` の doc を参照。
 //!
 //! `unsafe` は持たない（`SO_PEERCRED` と非ブロッキング connect は `sys` の薄いラッパー経由）。
 //! bind と accept は標準ライブラリを使い、経路は検査済みのネットワークのディレクトリの fd 起点で組む。
@@ -82,7 +82,7 @@ fn map_read_error(e: ReadError) -> NetError {
 }
 
 // ---------------------------------------------------------------------------
-// 監査行の語彙（SEC-4・PLUG-12・#3534）
+// 監査行の語彙（SEC-4・PLUG-12）
 // ---------------------------------------------------------------------------
 //
 // 値は u32 の数値か固定の語だけで、外部の文字列は入れない（ログ偽装の防止）。記録先は両側とも
@@ -97,7 +97,7 @@ fn peer_cred_unavailable_line(e: &SysError) -> String {
 }
 
 /// 送り手側: 接続先の `SO_PEERCRED` の取得失敗の監査行。ヘルパー側の行と形・errno の表し方を揃え、どちら側で
-/// 失敗したかを読み手が区別できるよう `sender` を挟む（SEC-4・PLUG-12・#3551）。
+/// 失敗したかを読み手が区別できるよう `sender` を挟む（SEC-4・PLUG-12）。
 fn sender_peer_cred_unavailable_line(e: &SysError) -> String {
     format!(
         "event=dns_control_sender_peer_cred_unavailable errno={}",
@@ -217,7 +217,7 @@ fn bind_control(dir: &NetworkDir) -> Result<UnixListener, NetError> {
     Ok(listener)
 }
 
-/// メンバー記録を読み直し、名前のレジストリと `--dns` の上流の割り当てを一括に差し替える（NET-5・NET-12・#3072）。
+/// メンバー記録を読み直し、名前のレジストリと `--dns` の上流の割り当てを一括に差し替える（NET-5・NET-12）。
 ///
 /// 両方を作り、件数の上限を先に検査してから差し替える。食い違い（`DataLoss` 等）や上限超過は、どちらも前の状態を
 /// 保ったまま `Err`（片方だけが新しくなる半端な状態を作らない）。`gateway` はヘルパーの待ち受けアドレスで、
@@ -353,7 +353,7 @@ impl ControlServer {
             return;
         }
         // 相手の uid を、フレームを読む前に照合する（違えば何も読まず・書かずに切断する。PLUG-12）。
-        // 取得に失敗した接続も拒否する。痕跡は stderr（detach では捨てられる）と `dns.audit` に残す（SEC-4・#3534）。
+        // 取得に失敗した接続も拒否する。痕跡は stderr（detach では捨てられる）と `dns.audit` に残す（SEC-4）。
         let uid = match (self.peer_cred)(stream.as_fd()) {
             Ok((_, uid)) => uid,
             Err(e) => {
@@ -500,9 +500,9 @@ fn map_connect_error(e: SysError) -> NetError {
 
 /// 制御 UDS へ接続して相手を検査する（connect の前に lstat、後に peer の uid と pid を照合）。
 /// `expected_pid` は `dns-helper` の記録の pid。照合に失敗したら（`Reload`・`Stop` のどちらの経路でも）
-/// 同じネットワークの `dns.audit` に 1 行残す（SEC-4・PLUG-12・#3534。語彙は [`SenderPeerMismatch`]）。
+/// 同じネットワークの `dns.audit` に 1 行残す（SEC-4・PLUG-12。語彙は [`SenderPeerMismatch`]）。
 /// `SO_PEERCRED` の取得失敗も `event=dns_control_sender_peer_cred_unavailable` として残す（`Stop` では
-/// `Unavailable` に潰れるため。#3551）。返すエラーは `Internal` のまま。
+/// `Unavailable` に潰れるため）。返すエラーは `Internal`。
 fn connect_checked(
     guard: &NetworkLockGuard<'_>,
     expected_pid: u32,
@@ -536,7 +536,7 @@ fn connect_checked_with(
         )
     })?;
     let (pid, uid) = peer_cred(stream.as_fd()).map_err(|e| {
-        // 記録の失敗は拒否を妨げない（SEC-4・#3551）。
+        // 記録の失敗は拒否を妨げない（SEC-4）。
         let _ = guard.append_control_audit(&sender_peer_cred_unavailable_line(&e));
         err(
             NetErrorCode::Internal,
@@ -545,7 +545,7 @@ fn connect_checked_with(
     })?;
     if let Err(m) = sender_peer_check(pid, uid, expected_pid, sys::effective_uid()) {
         // Reload / Stop の両経路で痕跡を残す（`Stop` は呼び出し側でエラーが `Unavailable` に潰れる）。
-        // 記録の失敗は拒否を妨げない（SEC-4・#3534）。
+        // 記録の失敗は拒否を妨げない（SEC-4）。
         let _ = guard.append_control_audit(&m.audit_line());
         return Err(m.to_error());
     }
@@ -638,7 +638,7 @@ fn reload_inner(guard: &NetworkLockGuard<'_>) -> Result<ReloadOutcome, NetError>
 ///
 /// 要求を書けたら [`RequestOutcome::Sent`]（呼び出し側が猶予の間ヘルパーの自発的な終了を待つ）。socket の検査・接続・
 /// 相手の照合・書き込みのどれかに失敗したら [`RequestOutcome::Unavailable`]（猶予を飛ばして pidfd 経由の
-/// SIGKILL へ進む。従来の挙動）。
+/// SIGKILL へ進む）。
 #[derive(Debug)]
 pub struct ControlStopRequest<'a, 'g> {
     guard: &'a NetworkLockGuard<'g>,

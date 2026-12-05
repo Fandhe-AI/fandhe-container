@@ -1,4 +1,4 @@
-//! supervisor と netns holder の間の固定長フレーム（NET-9・REPAIR-2・#3197。`docs/design/rootless-network.md` 12.2）。
+//! supervisor と netns holder の間の固定長フレーム（NET-9・REPAIR-2。`docs/design/rootless-network.md` 12.2）。
 //!
 //! 生の `Vec<u8>` を手で組まず、型付きの [`HolderMessage`] から [`HolderFrame`]（32 バイトの newtype）を作り、
 //! 受信側は [`HolderFrame::decode`] で全項目を検証する（壊れた値を表現できない）。OS 非依存の純関数だけで、

@@ -1,5 +1,5 @@
 //! `NETLINK_ROUTE` の address / route 設定（`RTM_NEWADDR` / `RTM_NEWROUTE`）のエンコード / デコード
-//! と要求送信（TASK-136.4・#301・NET-11・MS-8）。
+//! と要求送信（TASK-136.4・NET-11・MS-8）。
 //!
 //! 上位の `NetlinkRouteSocket::request`（`netlink_route`。seq 採番・ACK 判定・期限つき往復）を呼び、
 //! 静的 IPv4 / IPv6 アドレスの付与と route（default route を含む）の追加を行う。bridge / veth の

@@ -1,16 +1,16 @@
-//! netns holder（`crate::netns_holder`。NET-9・CORE-6・SEC-5・REPAIR-5・#3197）が使う syscall・FFI の薄いラッパー
+//! netns holder（`crate::netns_holder`。NET-9・CORE-6・SEC-5・REPAIR-5）が使う syscall・FFI の薄いラッパー
 //! （`crates/net` の `sys` モジュールの子。`unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節）。
 //!
 //! # 呼び出し文脈
 //! - supervisor 側の `NetnsHolderChannel`（`socketpair`・`SCM_RIGHTS` つき `sendmsg`・`recvmsg`）
 //! - holder プロセス側の `run_netns_holder_main`（stdin のソケット種別・`SO_PEERCRED`・`recvmsg`・`setns(2)`・
 //!   `prctl(2)`・`capset(2)`）。`SO_PEERCRED`・`recvmsg` は共通部品 `crate::netns_helper` 経由で
-//!   netns-dial helper（`run_netns_dial_main`）からも呼ばれる（#4510）
+//!   netns-dial helper（`run_netns_dial_main`）からも呼ばれる
 //!
 //! # 契約
 //! - 親 `sys` と同じ（`unsafe fn` を公開しない・`SAFETY:` の明記・arch ごとの定数・戻り値 -1 は直後に errno を確保）
 //! - 受け取った fd はすべて `OwnedFd` で所有する（拒否時は drop で閉じる）。制御メッセージの形式違反・負値の fd でも、
-//!   読めた fd は閉じてから `EINVAL` を返す（#4498。位置を特定できない fd は閉じられない。`recv_with_fds` の「残余」）。受信上限は `CMSG_LEN` で切り（`cmsg_len`）、2 本分
+//!   読めた fd は閉じてから `EINVAL` を返す（位置を特定できない fd は閉じられない。`recv_with_fds` の「残余」）。受信上限は `CMSG_LEN` で切り（`cmsg_len`）、2 本分
 //!   （`MAX_FDS`）なら 3 本目以降、1 本（`recv_one_fd`）なら 2 本目以降をカーネルが閉じて `MSG_CTRUNC` を立てる
 //! - 待ちは持たない（`MSG_DONTWAIT`）。期限つきの待ちは親の `wait_readable` と `Deadline` が担う（REPAIR-5）
 //!
@@ -177,12 +177,12 @@ const CMSG_HDR_LEN: usize = 16;
 /// `CMSG_ALIGN`（`size_t` の境界へ切り上げ）。
 ///
 /// `len + 7` は検査しない。定数（小さい固定長）か、`len <= ctrl.len() <= CONTROL_CAP` を確認済みの値だけを渡す
-/// （桁あふれしない）。カーネル由来の `cmsg_len` の解析では [`checked_cmsg_align`] を使う（#4521・SEC-1）。
+/// （桁あふれしない）。カーネル由来の `cmsg_len` の解析では [`checked_cmsg_align`] を使う（SEC-1）。
 const fn cmsg_align(len: usize) -> usize {
     (len + 7) & !7
 }
 
-/// `cmsg_align` の checked 版。外部入力（カーネルの `cmsg_len`）の次オフセット計算用（#4521・SEC-1・REPAIR-5）。
+/// `cmsg_align` の checked 版。外部入力（カーネルの `cmsg_len`）の次オフセット計算用（SEC-1・REPAIR-5）。
 const fn checked_cmsg_align(len: usize) -> Option<usize> {
     match len.checked_add(7) {
         Some(v) => Some(v & !7),
@@ -208,7 +208,7 @@ const fn cmsg_len(data_len: usize) -> usize {
 const CONTROL_CAP: usize = cmsg_space(MAX_FDS * 4);
 
 // 受信の `ctl_len`（`cmsg_len(max_fds * 4)`、`max_fds <= MAX_FDS`）が制御バッファに収まることを固定する。
-// `recv_with_fds` の `control.0.get(..ctl_used)` が `None` にならない根拠（#4521）。
+// `recv_with_fds` の `control.0.get(..ctl_used)` が `None` にならない根拠。
 const _: () = assert!(cmsg_len(MAX_FDS * 4) <= CONTROL_CAP);
 
 /// `cmsghdr` の整列を満たす固定長の制御バッファ。
@@ -279,13 +279,13 @@ pub(crate) fn socket_type(fd: BorrowedFd<'_>) -> Result<i32, SysError> {
 }
 
 /// ソケットのアドレスファミリ（`SO_DOMAIN`。`AF_INET` 等）。`netns_dial::verify` が IPv4 であることの照合に使う
-/// （SEC-1・NET-3・#4478）。ソケットでなければ `Os(ENOTSOCK)`。
+/// （SEC-1・NET-3）。ソケットでなければ `Os(ENOTSOCK)`。
 pub(crate) fn socket_domain(fd: BorrowedFd<'_>) -> Result<i32, SysError> {
     getsockopt_int(fd, consts::SOL_SOCKET, consts::SO_DOMAIN)
 }
 
 /// ソケットのプロトコル（`SO_PROTOCOL`。`IPPROTO_TCP` 等）。`SOCK_STREAM` でも SCTP 等がありうるため、
-/// `netns_dial::verify` が TCP であることの照合に使う（SEC-1・NET-3・#4478）。ソケットでなければ `Os(ENOTSOCK)`。
+/// `netns_dial::verify` が TCP であることの照合に使う（SEC-1・NET-3）。ソケットでなければ `Os(ENOTSOCK)`。
 pub(crate) fn socket_protocol(fd: BorrowedFd<'_>) -> Result<i32, SysError> {
     getsockopt_int(fd, consts::SOL_SOCKET, consts::SO_PROTOCOL)
 }
@@ -325,7 +325,7 @@ pub(crate) fn peer_pid(fd: BorrowedFd<'_>) -> Result<u32, SysError> {
 }
 
 /// 接続時の相手の (pid, uid)（`SO_PEERCRED`）。pid は読み手の PID namespace へ変換された値。
-/// DNS ヘルパーの制御 UDS が、接続してきた相手の uid を照合する（PLUG-12・#3071）のにも使う。
+/// DNS ヘルパーの制御 UDS が、接続してきた相手の uid を照合する（PLUG-12）のにも使う。
 pub(crate) fn peer_cred(fd: BorrowedFd<'_>) -> Result<(u32, u32), SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
@@ -370,7 +370,7 @@ pub(crate) struct Received {
     pub fds: Vec<OwnedFd>,
 }
 
-/// 制御データの解析結果。形式違反があっても、そこまでに読めた fd 番号を失わない（#4498・SEC-1・REPAIR-5）。
+/// 制御データの解析結果。形式違反があっても、そこまでに読めた fd 番号を失わない（SEC-1・REPAIR-5）。
 #[derive(Debug, PartialEq, Eq)]
 struct ScmRights {
     /// 形式違反を見つけた時点までに読めた `SCM_RIGHTS` の fd 番号（負値も含めてそのまま）。
@@ -435,7 +435,7 @@ fn parse_scm_rights(ctrl: &[u8]) -> ScmRights {
         if bad.is_some() {
             break bad;
         }
-        // `len` は直前に `off + len <= ctrl.len()` を確かめ済みで桁あふれしないが、外部入力のため checked で進める（#4521）。
+        // `len` は直前に `off + len <= ctrl.len()` を確かめ済みで桁あふれしないが、外部入力のため checked で進める。
         match checked_cmsg_align(len).and_then(|a| off.checked_add(a)) {
             Some(next) => off = next,
             None => break Some(ScmMalformed::LengthMismatch),
@@ -460,7 +460,7 @@ fn split_valid_fds(raw: &[RawFd]) -> ValidFds {
     }
 }
 
-/// 解析結果の fd を所有し、形式違反・不正値があれば閉じてから `Os(EINVAL)` を返す（#4498・SEC-1・REPAIR-5）。
+/// 解析結果の fd を所有し、形式違反・不正値があれば閉じてから `Os(EINVAL)` を返す（SEC-1・REPAIR-5）。
 /// `SCM_RIGHTS` の受信経路で `OwnedFd::from_raw_fd` を呼ぶ唯一の箇所。`recv_with_fds` から呼ばれる。
 ///
 /// # Safety
@@ -470,7 +470,7 @@ fn split_valid_fds(raw: &[RawFd]) -> ValidFds {
 /// - 成功時も、形式違反で閉じて `EINVAL` を返す失敗時も、契約は同じ。
 /// - 負値は契約の対象外（本関数が除いて数えるだけで `from_raw_fd` へ渡さない）。
 ///
-/// private のまま置き、`unsafe fn` を `sys` の外へ公開しない（#4521・SEC-1・REPAIR-5）。
+/// private のまま置き、`unsafe fn` を `sys` の外へ公開しない（SEC-1・REPAIR-5）。
 unsafe fn adopt_scm_rights(parsed: ScmRights) -> Result<Vec<OwnedFd>, SysError> {
     let valid = split_valid_fds(&parsed.fds);
     let owned: Vec<OwnedFd> = valid
@@ -492,15 +492,15 @@ unsafe fn adopt_scm_rights(parsed: ScmRights) -> Result<Vec<OwnedFd>, SysError> 
 /// `max_fds` は受け取る fd の上限（0 から `MAX_FDS`）。制御バッファ長は `CMSG_LEN` で切るため（[`cmsg_len`]）
 /// その本数ちょうどで、超過分はカーネルが閉じて `ctrl_truncated` が立つ。待機中のメッセージが無ければ `Os(EAGAIN)`。
 ///
-/// 制御メッセージの形式違反・負値の fd は `Os(EINVAL)` だが、読めた fd は閉じてから返す（#4498・SEC-1・REPAIR-5）。
+/// 制御メッセージの形式違反・負値の fd は `Os(EINVAL)` だが、読めた fd は閉じてから返す（SEC-1・REPAIR-5）。
 ///
 /// # 前提（受信ソケット）
 /// 受信ソケットで `SCM_RIGHTS` 以外に fd を運ぶ cmsg（例: `SO_PASSPIDFD` で届く `SCM_PIDFD`）を有効にしない。
 /// `parse_scm_rights` は `SCM_RIGHTS` 以外を読み飛ばすため、その fd は所有されず閉じられないまま漏れる。
 /// 有効にする場合は `parse_scm_rights`（解析）と `adopt_scm_rights`（所有と回収）も同じ変更で直し、その fd も閉じる。
 /// `SO_PASSCRED` の `SCM_CREDENTIALS` は fd を運ばないので対象外だが、制御バッファは `cmsg_len` で切るため
-/// cmsg を足すと寸法の前提も変わる。現状 net crate はこれらのオプションを有効にしていない（SEC-1・REPAIR-5・#4531）。
-/// `SO_PASSPIDFD`・`SO_PASSRIGHTS`・`SO_PASSSEC` が `src/` に現れないことは `tests/recv_cmsg_options_absent.rs` が確かめる（#4544）。
+/// cmsg を足すと寸法の前提も変わる。現状 net crate はこれらのオプションを有効にしていない（SEC-1・REPAIR-5）。
+/// `SO_PASSPIDFD`・`SO_PASSRIGHTS`・`SO_PASSSEC` が `src/` に現れないことは `tests/recv_cmsg_options_absent.rs` が確かめる。
 ///
 /// # 残余
 /// `cmsg_len` が壊れている（16 未満・終端越え・ヘッダー切れ）と、以降の cmsg の位置と fd 番号を特定できない。
@@ -558,7 +558,7 @@ pub(crate) fn recv_with_fds(
         // `ctl_used <= ctl_len <= cmsg_len(MAX_FDS * 4) <= CONTROL_CAP`（上の const assert）のため通常は起こらない。
         return Err(SysError::Os(super::EINVAL));
     };
-    // 形式違反・負値でも、読めた fd は `adopt_scm_rights` が所有して閉じてから `EINVAL` を返す（#4498）。
+    // 形式違反・負値でも、読めた fd は `adopt_scm_rights` が所有して閉じてから `EINVAL` を返す。
     let parsed = parse_scm_rights(ctrl);
     // SAFETY: `recvmsg` は成功済み。`MSG_CMSG_CLOEXEC` つきで受けた `SCM_RIGHTS` の fd は、カーネルがこの呼び出しで受信
     // プロセスに新規に割り当てたもので、他に所有者がおらず互いに重複しない。`control` は 0 初期化済みで `ctrl` は
@@ -635,7 +635,7 @@ pub(crate) fn send_with_fds(
     usize::try_from(n).map_err(|_| last_error())
 }
 
-/// 接続済みソケットの fd を 1 本だけ送る入口（`netns-dial` helper の応答。SEC-1・NET-3・#4478）。
+/// 接続済みソケットの fd を 1 本だけ送る入口（`netns-dial` helper の応答。SEC-1・NET-3）。
 /// 契約は [`send_with_fds`] と同じ。
 pub(crate) fn send_one_fd(
     fd: BorrowedFd<'_>,
@@ -646,9 +646,9 @@ pub(crate) fn send_one_fd(
     send_with_fds(fd, data, &[one], dontwait)
 }
 
-/// fd を最大 1 本だけ受ける入口（`netns-dial` の親側。SEC-1・NET-3・#4478）。制御バッファは `CMSG_LEN(4)` で、
+/// fd を最大 1 本だけ受ける入口（`netns-dial` の親側。SEC-1・NET-3）。制御バッファは `CMSG_LEN(4)` で、
 /// 2 本目以降はカーネルが閉じて `ctrl_truncated` が立つ。本数が 1 本ちょうどか・`ctrl_truncated` が偽かの検査は
-/// `netns_dial::channel`（#4480）が行う（0 本の応答もここでは `Ok` で返る）。
+/// `netns_dial::channel` が行う（0 本の応答もここでは `Ok` で返る）。
 pub(crate) fn recv_one_fd(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<Received, SysError> {
     recv_with_fds(fd, buf, 1)
 }
@@ -725,7 +725,7 @@ pub(crate) fn get_dumpable() -> Result<i32, SysError> {
 }
 
 /// dumpable を 0（non-dumpable）にする（`PR_SET_DUMPABLE`）。`netns-dial` helper が起動直後と参加後に同じ uid からの
-/// `/proc/<pid>/{mem,fd,ns}` 経由の観測・ptrace を塞ぐために使う（SEC-1・CRI-6・#4479）。値は整数のみ渡す。
+/// `/proc/<pid>/{mem,fd,ns}` 経由の観測・ptrace を塞ぐために使う（SEC-1・CRI-6）。値は整数のみ渡す。
 pub(crate) fn set_non_dumpable() -> Result<(), SysError> {
     if !consts::SUPPORTED {
         return Err(SysError::Unsupported);
@@ -836,7 +836,7 @@ mod tests {
         assert_eq!(parse_scm_rights(&ctrl), rights(&[5], None));
     }
 
-    /// SEC-1・REPAIR-5・#4498: 形式違反でも、そこまでに読めた fd 番号と違反の種別を具体値で返す。
+    /// SEC-1・REPAIR-5: 形式違反でも、そこまでに読めた fd 番号と違反の種別を具体値で返す。
     #[test]
     fn sec1_repair5_4498_parse_reports_fds_read_before_malformed() {
         use ScmMalformed::*;
@@ -876,7 +876,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・#4498: 負値は `OwnedFd` にできる値から除かれる（`from_raw_fd` へ渡らない）。
+    /// SEC-1: 負値は `OwnedFd` にできる値から除かれる（`from_raw_fd` へ渡らない）。
     #[test]
     fn sec1_repair5_4498_split_valid_fds_drops_negative() {
         assert_eq!(
@@ -914,7 +914,7 @@ mod tests {
         recv_with_fds(a.as_fd(), &mut buf, 0).map(|r| r.len)
     }
 
-    /// SEC-1・REPAIR-5・#4498: 形式違反・不正値・非整列でも読めた fd は閉じて `EINVAL`。正常なら所有が移る。
+    /// SEC-1・REPAIR-5: 形式違反・不正値・非整列でも読めた fd は閉じて `EINVAL`。正常なら所有が移る。
     #[test]
     fn sec1_repair5_4498_adopt_closes_fds_on_malformed_or_invalid() {
         let einval = Err(SysError::Os(super::super::EINVAL));
@@ -969,13 +969,13 @@ mod tests {
         assert_eq!(cmsg_len(0), 16);
         assert_eq!(cmsg_len(4), 20);
         assert_eq!(cmsg_len(8), 24);
-        // 受信の制御長は常にバッファに収まる（`get(..ctl_used)` が `None` にならない前提。#4521）。
+        // 受信の制御長は常にバッファに収まる（`get(..ctl_used)` が `None` にならない前提）。
         for n in 0..=MAX_FDS {
             assert!(cmsg_len(n * 4) <= CONTROL_CAP, "n={n}");
         }
     }
 
-    /// SEC-1・REPAIR-5・#4521: checked 版の整列は桁あふれで `None`、通常値は `cmsg_align` と同じ。
+    /// SEC-1・REPAIR-5: checked 版の整列は桁あふれで `None`、通常値は `cmsg_align` と同じ。
     #[test]
     fn sec1_repair5_4521_checked_cmsg_align_and_huge_len() {
         assert_eq!(checked_cmsg_align(usize::MAX), None);
@@ -989,7 +989,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・REPAIR-5・#4521: 3 本送って 2 本受けると、3 本目は受信側に残らずカーネルが閉じる（相手端の EOF で観測）。
+    /// SEC-1・REPAIR-5: 3 本送って 2 本受けると、3 本目は受信側に残らずカーネルが閉じる（相手端の EOF で観測）。
     #[test]
     fn sec1_repair5_4521_recv_with_fds_closes_third_fd_on_ctrunc() {
         let (a, b) = socketpair_seqpacket().expect("pair");
@@ -1019,7 +1019,7 @@ mod tests {
         assert_eq!(peer_state(&obs2), Ok(0));
     }
 
-    /// SEC-1・NET-3・#4478: fd 1 本の送受信。1 本はそのまま受け、2 本送られたら 2 本目は閉じられて `MSG_CTRUNC`。
+    /// SEC-1・NET-3: fd 1 本の送受信。1 本はそのまま受け、2 本送られたら 2 本目は閉じられて `MSG_CTRUNC`。
     #[test]
     fn sec1_net3_4478_recv_one_fd_accepts_one_and_truncates_second() {
         let (a, b) = socketpair_seqpacket().expect("pair");
@@ -1034,7 +1034,7 @@ mod tests {
         assert_eq!((got.len, got.ctrl_truncated, got.fds.len()), (3, true, 1));
     }
 
-    /// SEC-1・NET-3・#4478: ドメインとプロトコル（TCP は (2, 6)、UDP は (2, 17)、AF_UNIX は (1, 0)）。
+    /// SEC-1・NET-3: ドメインとプロトコル（TCP は (2, 6)、UDP は (2, 17)、AF_UNIX は (1, 0)）。
     #[test]
     fn sec1_net3_4478_socket_domain_and_protocol_values() {
         let t = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1093,7 +1093,7 @@ mod tests {
     }
 }
 
-/// 自前の宣言・定数・構造体の `libc` との機械照合（#1841・#1837・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
+/// 自前の宣言・定数・構造体の `libc` との機械照合（REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 ///
 /// 照合しないもの（`libc` に対応物が無い）: `CapUserHeader`・`CapUserData`・`LINUX_CAPABILITY_VERSION_3`
 /// （大きさだけ上で固定）。`capset` は `syscall(SYS_CAPSET, ...)` 経由のため `SYS_CAPSET` を `libc::SYS_capset` と照合する。
@@ -1149,7 +1149,7 @@ mod libc_abi {
     };
 
     // `MsgHdr`: musl は `msg_iovlen`・`msg_controllen` を 32 bit と非公開のパディングで持つため、大きさ・境界・公開フィールドの
-    // 位置を比べる（core の `seccomp_notify` と同じ。#4827）。
+    // 位置を比べる（core の `seccomp_notify` と同じ）。
     #[cfg(any(target_env = "gnu", all(target_env = "musl", target_arch = "aarch64")))]
     const _: () = {
         assert!(size_of::<MsgHdr>() == size_of::<libc::msghdr>());

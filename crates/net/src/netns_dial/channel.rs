@@ -1,6 +1,6 @@
-//! `netns-dial` helper の親側の端（plugin-cri 側。Linux のみ。CRI-6・NET-3・SEC-1・REPAIR-2・REPAIR-5・#4480）。
+//! `netns-dial` helper の親側の端（plugin-cri 側。Linux のみ。CRI-6・NET-3・SEC-1・REPAIR-2・REPAIR-5）。
 //!
-//! 呼び出し元は #4484 の `PodNetnsDialer`（dial ごとに helper を spawn する側）。設計の手順 3・5 を担う。
+//! 呼び出し元は plugin-cri の `PodNetnsDialer`（dial ごとに helper を spawn する側）。設計の手順 3・5 を担う。
 //! socketpair を作り（[`NetnsDialChannel::pair`]）、子の端を helper の stdin にして spawn した後、要求 frame と
 //! user / net namespace の fd 2 本を [`NetnsDialChannel::send_request`] で送り、[`NetnsDialChannel::wait_response`]
 //! で応答を期限つきで受けて、返ってきた fd を `verify_dialed_socket` に通してから `TcpStream` にする。
@@ -14,7 +14,7 @@
 //! 4. frame の decode、`Error` に fd が添わないこと、`Connected` の fd がちょうど 1 本であること
 //! 5. `verify_dialed_socket`（種別・peer・local・`SIOCGSKNS` の netns）。失敗は fd を閉じて `Rejected`
 //!
-//! 失敗は固定語彙（[`NetnsDialFailure`]）で返し、gRPC status への写像は呼び出し側（#4484）が決める。
+//! 失敗は固定語彙（[`NetnsDialFailure`]）で返し、gRPC status への写像は呼び出し側が決める。
 //! `NetError` への変換の文は固定の英語で、port・pid・パス・errno を含めない（REPAIR-4）。
 
 use std::fs::File;
@@ -50,8 +50,7 @@ fn precondition(message: &'static str) -> NetError {
     NetError::new(NetErrorCode::FailedPrecondition, message)
 }
 
-/// fd の識別を [`NsId`] で返す。取得は `netns_helper::fd_identity` の共有実装で、ここは型と失敗の写像だけを持つ
-/// （#4533）。
+/// fd の識別を [`NsId`] で返す。取得は `netns_helper::fd_identity` の共有実装で、ここは型と失敗の写像だけを持つ。
 fn ns_id_of(f: &File) -> Result<NsId, NetError> {
     fd_identity(f)
         .map(|(dev, ino)| NsId::new(dev, ino))
@@ -59,7 +58,7 @@ fn ns_id_of(f: &File) -> Result<NsId, NetError> {
 }
 
 /// 自プロセスの ns の識別を [`NsId`] で返す。取得は `netns_helper::self_ns_identity` の共有実装で、ここは型と
-/// 失敗の写像だけを持つ（#4533）。
+/// 失敗の写像だけを持つ。
 fn own_ns_id(ns: JoinedNs) -> Result<NsId, NetError> {
     self_ns_identity(ns)
         .map(|(dev, ino)| NsId::new(dev, ino))
@@ -199,7 +198,7 @@ impl NetnsDialError {
         }
     }
 
-    /// 失敗の分類。gRPC status への写像は呼び出し側（#4484）が決める。
+    /// 失敗の分類。gRPC status への写像は呼び出し側が決める。
     pub fn failure(&self) -> NetnsDialFailure {
         self.failure
     }
@@ -302,7 +301,7 @@ impl NetnsDialChannel {
         }
         let deadline = Deadline::after(timeout);
         let mut buf = [0u8; FRAME_LEN];
-        // 期限つき受信のループは helper と共有（#4533）。fd は最大 1 本（SEC-1）のため `recv_one_fd` を渡す。
+        // 期限つき受信のループは helper と共有する。fd は最大 1 本（SEC-1）のため `recv_one_fd` を渡す。
         let got = recv_loop_before_deadline(self.fd.as_fd(), &deadline, || {
             sysh::recv_one_fd(self.fd.as_fd(), &mut buf)
         })

@@ -1,4 +1,4 @@
-//! ユーザー定義ネットワーク上の `--dns` 上流転送先マッピングと転送処理（NET-12・TASK-185.3・#346・MS-8）。
+//! ユーザー定義ネットワーク上の `--dns` 上流転送先マッピングと転送処理（NET-12・TASK-185.3・MS-8）。
 //!
 //! # 役割と関係
 //! - DNS ヘルパーのあるユーザー定義ネットワーク（NET-1・NET-5）では、コンテナの `resolv.conf` の nameserver は
@@ -6,7 +6,7 @@
 //!   コンテナ別に転送する（NET-12）。本モジュールはその「コンテナ別の転送先マッピング」（[`DnsUpstreamMap`]）、
 //!   「期限つきの転送」（`forward_query`）、両者を [`RegistryHandler`] と合成する [`ForwardingHandler`] を持つ
 //! - 上流アドレスの入力検証は `add_host_dns::parse_ip_addr`（TASK-185.1）が済ませた `IpAddr` を受け、
-//!   [`UpstreamServer::new`] が種別ポリシーを足す。`resolv.conf` への反映は TASK-185.4（#347）の責務
+//!   [`UpstreamServer::new`] が種別ポリシーを足す。`resolv.conf` への反映は TASK-185.4 の責務
 //! - 登録側は `network::attach_container` が返す `AttachedContainer.address`（IPv4）をキーに
 //!   [`DnsUpstreamMap::set`] を呼び、切断・停止で [`DnsUpstreamMap::remove`] を呼ぶ。`serve` は
 //!   `QueryHandler::respond_from` で受けた送信元 IP をキーに引く（bridge 上の直接送信なので NAT は挟まらない）
@@ -29,7 +29,7 @@
 //! - 待ちはすべて期限つき（試行 [`FORWARD_ATTEMPT_TIMEOUT`]・全体 [`FORWARD_TOTAL_DEADLINE`]。REPAIR-5）。全体期限は
 //!   glibc の resolver 既定タイムアウト（5 秒）より短く、コンテナが先に SERVFAIL を受け取れる
 //! - 送信元 IP は UDP では認証できず、同一 bridge 上のコンテナが他コンテナの IP を詐称すると、そのコンテナ専用の
-//!   上流（社内 DNS 等）をヘルパー経由で利用できてしまい、応答も詐称先へ届く（P0 の指摘）。ユーザー空間の DNS ヘルパーは
+//!   上流（社内 DNS 等）をヘルパー経由で利用できてしまい、応答も詐称先へ届く。ユーザー空間の DNS ヘルパーは
 //!   パケットの送信元 MAC を見られないため、これを自力では防げない。そこで [`ForwardingHandler::new`] は
 //!   [`SourceVerified`]（bridge 側の送信元詐称防止〔ether saddr と IPv4 saddr の対応固定。`nftables_rules` に必要な
 //!   expr が未実装〕を呼び出し側が保証する証明）を要求し、証明なしに転送を有効化できない形にする（fail-closed）。
@@ -50,7 +50,7 @@
 //!
 //! # 未実装（REPAIR-3）
 //! - ヘルパープロセスは `Reload` のたびにメンバー記録の `--dns` から上流マッピングを組み直す（`load::upstreams_from_members`・
-//!   [`DnsUpstreamMap::replace_all`]。#3072・NET-12）が、製品の待受は [`ForwardingHandler`] へ切り替えていない。
+//!   [`DnsUpstreamMap::replace_all`]。NET-12）が、製品の待受は [`ForwardingHandler`] へ切り替えていない。
 //!   [`SourceVerified`] の製品での証明（bridge 側の送信元詐称防止）が無く、切り替えると fail-open になるため、
 //!   製品は `RegistryHandler`（転送しない）のままである。切り替えは証明の実装後（追跡 issue 起票待ち）。
 //!   [`ForwardingHandler`] は同一プロセス内の登録側（テスト・将来の組み込み）からのみ到達できる
@@ -264,7 +264,7 @@ impl DnsUpstreamMap {
         self.insert_list(container, list)
     }
 
-    /// 全登録を丸ごと差し替える（メンバー記録の再読み込み用。NET-12・#3072）。件数が [`MAX_REGISTRY_ENTRIES`] を超えれば
+    /// 全登録を丸ごと差し替える（メンバー記録の再読み込み用。NET-12）。件数が [`MAX_REGISTRY_ENTRIES`] を超えれば
     /// 何も変えず `ResourceExhausted`。それ以外は 1 回の書き込みロックで入れ替え、半端な状態を見せない。
     /// 同じアドレスが重複していれば後の方が前を上書きする（呼び出し側の `load::upstreams_from_members` は重複を作らない）。
     pub fn replace_all(&self, entries: &[(Ipv4Addr, UpstreamList)]) -> Result<(), NetError> {
@@ -1243,7 +1243,7 @@ mod tests {
     }
 
     /// NET-12: 後方参照どうしの相互参照（20 のラベル `x` の後のポインタが再び 20 を指す）はループとして拒否する。
-    /// 旧実装の「ポインタ自身より前」だけの条件では通ってしまう形。
+    /// 「ポインタ自身より前」だけの条件では通ってしまう形。
     #[test]
     fn skip_name_rejects_pointer_loop() {
         let mut msg = vec![0u8; 32];

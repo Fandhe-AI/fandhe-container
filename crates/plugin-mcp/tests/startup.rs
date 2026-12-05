@@ -227,7 +227,7 @@ fn mcp3_modern_stateless_requests_over_stdio() {
     assert_eq!(lines[4]["error"]["data"]["code"], "UNIMPLEMENTED");
 }
 
-/// ERR-5・D8（#4001）: 引数の誤りは modern で `isError`、legacy（`_meta` なし）で `-32602`。
+/// ERR-5・D8: 引数の誤りは modern で `isError`、legacy（`_meta` なし）で `-32602`。
 #[test]
 fn err5_tool_argument_error_splits_by_route_over_stdio() {
     let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;

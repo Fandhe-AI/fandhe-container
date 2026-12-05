@@ -12,8 +12,8 @@
 //! 契約: `message` は分類ごとの固定英文のみ。メソッド名・ツール名・id・入力値、および
 //! `TraitError::message`（パス等を含み得る）を応答へ反射させない。
 //! `data.code` の割り当て（`-32700` / `-32600` / `-32602` -> `INVALID_ARGUMENT`、
-//! `-32601` -> `UNIMPLEMENTED`、`-32603` -> `INTERNAL`）は ERR-5 の表が定める（#2217）。
-//! `server.rs` が全てのエラー応答をこの型経由で組み立てる（TASK-120.2・#470）。
+//! `-32601` -> `UNIMPLEMENTED`、`-32603` -> `INTERNAL`）は ERR-5 の表が定める。
+//! `server.rs` が全てのエラー応答をこの型経由で組み立てる（TASK-120.2）。
 //!
 //! MCP 2026-07-28 の `-32022`（未対応の版）は入力値（`data.requested`）を持つため
 //! [`UnsupportedVersionError`] が担う（MCP-3・TASK-119.2）。`-32020`〜`-32099` は MCP の予約範囲で、
@@ -180,7 +180,7 @@ impl ProtocolError {
 }
 
 /// ツール実行時の業務エラー（ERR-5 の `isError` 行。MCP-4・TASK-120.1）。2026-07-28 の経路では
-/// 入力検証の誤り（[`ToolError::invalid_argument`]。SEP-1303・D8・#4001）も担う。
+/// 入力検証の誤り（[`ToolError::invalid_argument`]。SEP-1303・D8）も担う。
 ///
 /// 保持するのは分類のみ。`TraitError::message` はパス等を含み得るため一切出力へ流さない。
 /// `UNAVAILABLE` は ERR-5 の表に無い core の拡張分類だが、現行どおり業務結果として扱う。

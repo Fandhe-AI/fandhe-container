@@ -1,10 +1,10 @@
-//! stdio JSON-RPC 2.0 による MCP サーバーの処理（MCP-1・MCP-2。TASK-118.2・MS-4・#465）。
+//! stdio JSON-RPC 2.0 による MCP サーバーの処理（MCP-1・MCP-2。TASK-118.2・MS-4）。
 //!
 //! bin（`src/main.rs`）から stdin / stdout を渡されて呼ばれる。準拠する MCP のリビジョンは 2025-06-18
 //! （legacy。`initialize` で始まる経路）と 2026-07-28（modern。ステートレスコア）の dual-era
-//! （MCP-3・TASK-119.2・D1）。フレーミングは改行区切りの 1 行 1 メッセージで、
-//! 応答ごとに flush する。プロトコル処理は純関数 [`handle_message_on`] に切り出し、プロセスを起動せず
-//! 具体値で検証できるようにしている。JSON の符号化・入出力・期限管理はトランスポート側（[`serve`]）が持つ。
+//! （MCP-3・TASK-119.2・D1）。フレーミングは改行区切りの 1 行 1 メッセージで、応答ごとに flush する。
+//! プロトコル処理は純関数 [`handle_message_on`] に切り出し（プロセスを起動せず具体値で検証できる）、
+//! JSON の符号化・入出力・期限管理はトランスポート側（[`serve`]）が持つ。
 //!
 //! 経路の判定（MCP-3）: `params._meta` に `io.modelcontextprotocol/protocolVersion` があれば modern。
 //! 版が [`SUPPORTED_VERSIONS`] に無ければ `-32022`、`clientCapabilities` が無ければ `-32602`（版の検査が先）。
@@ -20,21 +20,21 @@
 //! 可観測性（REPAIR-4）: 要求ごとに 1 行 JSON（`event` / `op` / `result` / `code` / `latency_us`）を
 //! ログ sink（既定は stderr）へ出す。`op` は既知メソッドの固定名か `other` で、入力値は反射させない。
 //!
-//! 実装済み: `initialize`・`tools/list`・`ping`・`tools/call`（`list_containers`・`start_container`。
-//! TASK-118.3・#466）、通知の黙殺（`notifications/initialized` 等）。`tools/call` の実行は
+//! legacy: `initialize`・`tools/list`・`ping`・`tools/call`（`list_containers`・`start_container`。TASK-118.3）。
+//! `tools/call` の実行は
 //! [`crate::backend::ToolBackend`] へ委ねる。要求の形の不正と 2025-06-18 の経路の引数の誤りは
 //! `-32602`（`data.code = INVALID_ARGUMENT`）、2026-07-28 の経路の引数の誤りは `isError`（ERR-5・D8）、
 //! バックエンドの業務エラーは result の `isError: true` に固定文言の `{code, message}` を載せる。
+//! 応答は `crate::error` の `ProtocolError` / `ToolError` で組み立てる（MCP-4・ERR-5・TASK-120.2）。
+//! 通知（`notifications/initialized` 等）は黙殺する。
 //!
-//! エラー応答は `crate::error` の `ProtocolError` / `ToolError` で組み立てる（MCP-4・ERR-5・TASK-120.2）。
-//!
-//! modern の実装済み: `server/discover`・`tools/list`（`ttlMs`・`cacheScope` つき）・`tools/call`。
-//! `ping`・`initialize` は modern では `-32601`。result には `_meta` の `serverInfo` と
-//! `resultType: "complete"` を足す（`finish_modern` に集約。#717・MCP-3。legacy には付けない）。
+//! modern: `server/discover`・`tools/list`（`ttlMs`・`cacheScope` つき）・`tools/call` を持ち、
+//! `ping`・`initialize` は `-32601`。result には `_meta` の `serverInfo` と
+//! `resultType: "complete"` を足す（`finish_modern` に集約。MCP-3。legacy には付けない）。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
 //! `start_container` の本番起動は未実装（`crate::backend` の doc を参照。#1718）。
-//! UDS 経由の疎通と peer 認証（PLUG-12）は `crate::uds`（TASK-118.4・#467）が持つ。
+//! UDS 経由の疎通と peer 認証（PLUG-12）は `crate::uds`（TASK-118.4）が持つ。
 
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -572,7 +572,7 @@ fn dispatch_modern(
 }
 
 /// modern の応答の仕上げ。`result` を持つ応答（`isError: true` を含む）の `_meta` へ `serverInfo` を、
-/// 直下へ `resultType: "complete"` を足す（#717・MCP-3）。エラー応答は素通しする。
+/// 直下へ `resultType: "complete"` を足す（MCP-3）。エラー応答は素通しする。
 /// legacy は本関数を通らないので `resultType` が付かない（D3）。
 fn finish_modern(mut outcome: Outcome) -> Outcome {
     if let Some(result) = outcome
@@ -2190,7 +2190,7 @@ mod tests {
         assert!(logs.iter().all(|l| !l.contains("zzSECRETzz")));
     }
 
-    // ---- ERR-5・D8（#4001）: 引数の誤りの分類は版で分かれる ----
+    // ---- ERR-5・D8: 引数の誤りの分類は版で分かれる ----
 
     fn invalid_argument_expected(id: i64) -> Value {
         json!({"jsonrpc":"2.0","id":id,"result":{

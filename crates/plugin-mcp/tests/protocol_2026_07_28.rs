@@ -1,5 +1,5 @@
 //! MCP 2026-07-28 への追随後も MCP-1・MCP-2 の疎通が維持されることを固定する結合試験
-//! （TASK-119.5・#719。MCP-3・MCP-1・MCP-2・REPAIR-4・REPAIR-5・REPAIR-12）。
+//! （TASK-119.5。MCP-3・MCP-1・MCP-2・REPAIR-4・REPAIR-5・REPAIR-12）。
 //!
 //! 役割分担: `tests/startup.rs` は起動・引数・個別の経路の断面、`tests/integration.rs` は UDS の疎通、
 //! `src/server.rs` の単体試験は経路判定と ERR-5 を担う。本ファイルは次を足す。
@@ -204,8 +204,8 @@ fn assert_list_containers_result(result: &Value) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // Linux 以外は既定の状態ルートを解決できず fail-closed。macOS は #2431 案 A（#4665）の恒久拒否で
-        // FAILED_PRECONDITION、Windows は従来どおり UNIMPLEMENTED。
+        // Linux 以外は既定の状態ルートを解決できず fail-closed。
+        // macOS は恒久拒否で FAILED_PRECONDITION、Windows は UNIMPLEMENTED。
         assert_eq!(result["isError"], json!(true), "{result}");
         #[cfg(target_os = "macos")]
         let expected = json!({

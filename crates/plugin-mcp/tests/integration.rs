@@ -1,9 +1,9 @@
 //! バイナリ `fandhe-container-plugin-mcp` の UDS（PLUG-12 準拠）経由の起動・疎通の結合試験
-//! （TASK-118.4・#467。MCP-1・MCP-2・PLUG-12・REPAIR-5・REPAIR-12）。
+//! （TASK-118.4。MCP-1・MCP-2・PLUG-12・REPAIR-5・REPAIR-12）。
 //!
 //! 接続方向は既存契約（core = ハーネスが `UdsListener` で bind、plugin が `FANDHE_CONTAINER_PLUGIN_SOCKET`
 //! の socket へ `UdsStream::connect` で接続）。UDS 上のフレーミングは改行区切りの JSON-RPC 2.0
-//! （暫定契約。確定は別 issue で行う。#1869 で設計した plugin-backend-wiring.md 4.9 では入口の対象外で、追跡 issue は未起票。起票の要否は #3417 のコメントでユーザーに諮った）。既定集合のテストは同一 UID で `initialize` → `tools/list` →
+//! （暫定契約。確定は別 issue で行う。未起票・要否は #3417。設計は plugin-backend-wiring.md 4.9 で入口は対象外）。既定集合のテストは同一 UID で `initialize` → `tools/list` →
 //! `tools/call` の 3 要求の応答を具体値で照合する。
 //!
 //! 別 UID の listener の拒否は root なしに用意できないため `#[ignore]` の実機前提テスト（準備手順は
@@ -283,8 +283,7 @@ mod uds {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            // Linux 以外は既定の状態ルートを解決できず fail-closed。macOS は #2431 案 A（#4665）の恒久拒否で
-            // FAILED_PRECONDITION、Windows は従来どおり UNIMPLEMENTED。
+            // Linux 以外は既定の状態ルートを解決できず fail-closed。macOS は恒久拒否で FAILED_PRECONDITION、Windows は UNIMPLEMENTED。
             // 業務エラーの result は `structuredContent` を持たず、`{code, message}` を
             // `content[0].text` の JSON 文字列に載せる（server.rs の `tool_error_result`）。
             assert_eq!(call["result"]["isError"], json!(true), "{call}");
@@ -396,7 +395,7 @@ mod uds {
         assert_eq!(call["id"], json!(3));
         assert!(call.get("error").is_none(), "{call}");
         assert_eq!(call["result"]["resultType"], json!("complete"), "{call}");
-        // Linux 以外は既定の状態ルートを解決できず fail-closed（macOS は FAILED_PRECONDITION・Windows は UNIMPLEMENTED。#4665）のため isError になる。
+        // Linux 以外は既定の状態ルートを解決できず fail-closed（macOS は FAILED_PRECONDITION・Windows は UNIMPLEMENTED）のため isError になる。
         assert_eq!(
             call["result"]["isError"],
             json!(cfg!(not(target_os = "linux"))),

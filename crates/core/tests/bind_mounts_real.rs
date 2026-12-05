@@ -1,54 +1,28 @@
 //! bind mount の適用の段（`fandhe_container_core::exec::mount_binds`）を実カーネルで照合する結合試験
-//! （CORE-1・CORE-2・OCI-4・SEC-1・SEC-2・SEC-4・SEC-5・IO-8・REPAIR-12・TASK-29 追補・#1916）。
+//! （CORE-1・CORE-2・OCI-4・SEC-1・SEC-2・SEC-4・SEC-5・IO-8・REPAIR-12・TASK-29 追補）。
 //!
-//! 単体試験（`exec/bind_mounts.rs`）は新しいマウント API（`open_tree`・`mount_setattr`・`move_mount`）と
-//! mountinfo を差し替えて検証している。属性が実際に付くこと、伝播が private であること、symlink や疑似 FS で
-//! 外へ出られないこと、失敗時に巻き戻ることは、実カーネルでしか確かめられないため、本試験が実マウントで照合する。
-//! 本番 launcher（#1816）には依存せず、`tmpfs_mount.rs` と同じ入口（`isolate` → `establish` → `prepare_rootfs`）を使う。
-//! 既定の集合で走る API 試験は `tests/bind_mounts.rs`（#1911）。本試験は `bind_mounts_real`（名前の `_real` は実機前提）。
+//! 属性が付くこと、伝播が private であること、symlink や疑似 FS で外へ出られないこと、失敗時に巻き戻ることは、
+//! 単体試験（`exec/bind_mounts.rs`）の差し替えではなく実カーネルで照合する（内容は各シナリオの doc。検査後の
+//! 差し替えは `mount_binds_with_attach_hook`）。`tmpfs_mount.rs` と同じ入口（`isolate` → `establish` →
+//! `prepare_rootfs`）を使い、本番 launcher には依存しない。
 //!
-//! # プロセス構成（3 段）
-//! - T（dispatcher）: 分離しない。fixture を作り、ホストの mountinfo を事前に控え、P を起動して C の `READY` を
-//!   期限つきで待つ。READY の後にホスト側の mountinfo（子の bind が現れない）とホスト側の元（rw の書き込みが
-//!   現れる・ro に何も増えない）を照合し、`GO` を返す
-//! - P（`--isolated-parent`）: 単一スレッドのまま `isolate`（rootless は user・pid・mount・uts・ipc、root は
-//!   user を除く rootful 構成）し、C を起動して期限つきで待つ
-//! - C（`--child`）: 新しい PID namespace の PID 1。`establish` → `prepare_rootfs` → 各シナリオ → `pivot_root`
-//!   の後の観測 → `READY` を出して `GO` を待つ
+//! 3 段のプロセス: T（dispatcher・分離しない）が P（`--isolated-parent`・単一スレッドのまま `isolate`。rootless は user・
+//! pid・mount・uts・ipc、root は user を除く）を起動し、P が C（`--child`・新しい PID namespace の PID 1）を起動する。C は
+//! `establish` → `prepare_rootfs` → 各シナリオ → `pivot_root` 後の観測の後に `READY` を出し、T がホスト側の mountinfo（子の
+//! bind が現れない）と元（rw の書き込みが現れる）を照合して `GO` を返す。
 //!
-//! # 照合する内容（rootless）
-//! 失敗した後も同じ分離を使い続けるのは後始末の照合のためで、本番の契約（失敗時はプロセスを破棄）とは別。
-//! 1. 途中の件での失敗と巻き戻し（先に載せた分が mountinfo から消える・自動作成が残らない・symlink の先に何も
-//!    作られない・違反記録が 1 件残る）
-//! 2. 検査後の差し替え（`exec-test-support` の `mount_binds_with_attach_hook`。どちらの名前にもマウントが残らない）
-//! 3. 元の拒否（symlink・ソケット・FIFO・起動した利用者が読めない元）
-//! 4. 成功経路と `pivot_root` の後の観測（`nosuid`・`nodev`・private、`ro`・`noexec`、書き込みのホスト側への反映、
-//!    ファイルの bind、`rbind` と非再帰の差、`nodev`）
-//! 5. 疑似 FS（`/proc`・`/sys`・`/sys/fs/cgroup`・`/dev` の rbind）の拒否、非再帰で `/dev` を元にした拒否、
-//!    自分の `ro` を元にした rw の bind の拒否、overlay を元にした bind の拒否（#2064・#2120・#2298）
-//!
-//! root（`root=true`）では user namespace を作れず、段は rootfs に触れる前に `user_namespace_required` で拒否する
-//! （SEC-5）。この経路では「拒否されて何もマウント・作成されない」ことを照合する。
-//!
-//! # 範囲外（REPAIR-3）
-//! 状態ルートの別名・改名・付け替え（#2066・#2104・#2129）は、`BindMountSet` の保護対象の設定口が crate 内に限られ
-//! 段の公開 API から入れられないため本試験では扱わない（`production_launcher` のシナリオ E・H と人間担当の #1621）。
-//! ホスト側でロックされた `ro` のマウントを元にする確認も、ホストの構成に依存するため扱わない。
-//! `lowerdir` そのものを元にした場合の結果は assert せず、観測値を出力するだけにする（実装は付け替えた木が
-//! overlay のときだけ拒否すると読めるため、期待と食い違う可能性がある。オーナー判断待ち）。
+//! 失敗後も同じ分離を使うのは後始末の照合のためで、本番の契約（失敗時はプロセスを破棄）とは別。root
+//! （`root=true`）では user namespace を作れず、段は rootfs に触れる前に `user_namespace_required` で拒否する（SEC-5。何も
+//! マウント・作成されないことを照合する）。範囲外（REPAIR-3）は、状態ルートの別名・改名・付け替え（設定口が
+//! crate 内に限られる。`production_launcher` のシナリオ E・H と人間担当の #1621 が担う）、ホスト側でロックされた `ro` の
+//! 元、`lowerdir` そのものを元にした場合（assert せず観測値を出すだけ。オーナー判断待ち）。
 //!
 //! # 実機前提テストとしての分離
-//! 非特権 user namespace を許可するホスト（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` では不可）
-//! または root と、Linux 5.12 以降（新しいマウント API）、overlay の確認用に util-linux の `mount`・coreutils の
-//! `mknod`・`mkfifo` が要る。一時ディレクトリが overlayfs の上にあると元がすべて拒否されるため、`TMPDIR` を
-//! overlay 以外へ向ける。GitHub ホステッド runner では保証できないため `-- --ignored` 指定時のみ実行する。
-//! 前提が欠けていれば skip せず panic する。実行: `cargo test -p fandhe-container-core --test bind_mounts_real -- --ignored`。
-//! root は一般ユーザーで `--no-run` してから、生成されたバイナリを root で `--ignored` 付きで実行する
-//! （root 権限コマンドは明示指示のもとで行い、結果は #1621 へ記録する）。期限は
-//! `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（1..=600、既定 30）で変えられる（REPAIR-5）。
-//!
-//! 成功行（rootless）: `bind_mounts_real: binds applied with nosuid,nodev and private propagation; ro, noexec, nodev, rbind enforced; rejections rolled back; nothing propagated to the host (root=false)`
-//! 成功行（root）: `bind_mounts_real: bind mounts refused without a user namespace; nothing mounted or created (root=true)`
+//! 非特権 user namespace を許可するホスト（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` では不可）または root と、
+//! Linux 5.12 以降、util-linux の `mount`・coreutils の `mknod`・`mkfifo` が要る。`TMPDIR` は overlay 以外へ向ける。GitHub
+//! ホステッド runner では保証できないため `-- --ignored` 指定時のみ実行し、前提が欠けていれば skip せず panic する。
+//! 実行: `cargo test -p fandhe-container-core --test bind_mounts_real -- --ignored`。root は `--no-run` したバイナリを root
+//! で実行する（結果は #1621 へ記録）。期限は `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（1..=600、既定 30。REPAIR-5）。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -1081,7 +1055,7 @@ mod linux {
             .map(|e| e.fstype)
     }
 
-    /// 5. 疑似 FS・非再帰の submount・自分の ro を元にした rw・overlay の各拒否（#2064・#2120・#2298）。
+    /// 5. 疑似 FS・非再帰の submount・自分の ro を元にした rw・overlay の各拒否。
     fn extra_scenarios(ctx: &Ctx<'_>) {
         // 疑似 FS は宛先を作る前に拒否される。
         for source in ["/proc", "/sys"] {
@@ -1112,9 +1086,8 @@ mod linux {
         assert!(missing(&ctx.rootfs("pfs")));
 
         // `/dev` の rbind は、付け替えた木の中の疑似 FS（devtmpfs・devpts 等）で付け替えの後に拒否され、巻き戻る。
-        // GitHub ホステッド runner のように `/dev` が noexec のホストでは、noexec を指定しないと付け替えの前に
-        // `specify noexec` の前提不成立で止まり疑似 FS の拒否に届かない。どのホストでも同じ経路を観測できるよう
-        // noexec を明示する（exec 可のホストでも noexec は要求どおり載る）。
+        // `/dev` が noexec のホストでは noexec を指定しないと、付け替えの前に前提不成立で止まり疑似 FS の拒否に
+        // 届かない。どのホストでも同じ経路を観測できるよう noexec を明示する。
         let set = bind_set(&[("/dev", "/devx", &["rbind", "noexec"])]);
         let err = ctx.expect_violation(
             "/dev rbind",

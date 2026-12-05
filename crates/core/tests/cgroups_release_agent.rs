@@ -1,37 +1,27 @@
-//! cgroups v2 による `release_agent` 悪用手法の無効化確認（SEC-6・CORE-4・TASK-35・MS-2・#167）。
+//! cgroups v2 による `release_agent` 悪用手法の無効化確認（SEC-6・CORE-4・TASK-35・MS-2）。
 //!
-//! # テスト記録（TASK-35 の成果物）
-//! PoC-9 の脱出試験表 ESC-04（脱出クラス 2。期待値は「書き込み拒否、またはファイル自体が存在しない」）
-//! のうち、本実装（`fandhe_container_core::cgroups`、TASK-32）で成立し得ないことを機械照合する。
+//! PoC-9 の脱出試験表 ESC-04（期待値は「書き込み拒否、またはファイル自体が存在しない」）のうち、
+//! 本実装（`fandhe_container_core::cgroups`、TASK-32）で成立し得ないことを機械照合する。
 //!
-//! ## 構造的に無効化される根拠
-//! - `release_agent`（ルート cgroup）と `notify_on_release` は cgroup v1 のインターフェースファイルで、
-//!   cgroup v2 の cgroup ディレクトリには存在しない。v2 は「空になった」通知を `cgroup.events` の
-//!   `populated` で行い、ホスト側でプログラムを起動する仕組みを持たない（カーネル文書
-//!   `Documentation/admin-guide/cgroup-v2.rst` の `cgroup.events` と、v1 側の
-//!   `Documentation/admin-guide/cgroup-v1/cgroups.rst` の release agent の節）。
-//! - 既知の悪用例 CVE-2022-0492 は v1 の `release_agent` 書き込み経路（`kernel/cgroup/cgroup-v1.c`）の
-//!   capability 検査欠如であり、v2 専用の本実装には該当するファイル自体が無い。
-//! - 本実装は v1 / hybrid を fail-closed で拒否する（`parse_self_cgroup_v2` の hybrid 拒否と
-//!   `verify_cgroup2` の magic 検査。crate 内ユニットテスト
-//!   `core4_sec6_task32_1_parse_self_cgroup_v2_rejects_hybrid` が照合済み）。
-//! - 多層防御として SEC-1 の `CAP_SYS_ADMIN` 既定拒否がコンテナ内からの v1 階層マウントも塞ぐが、
-//!   それは本テストの範囲外（ここでは試験しない）。
+//! 構造的に無効化される根拠:
+//! - `release_agent`・`notify_on_release` は cgroup v1 のファイルで、v2 の cgroup ディレクトリには存在しない。v2
+//!   は「空になった」通知を `cgroup.events` の `populated` で行い、ホスト側でプログラムを起動しない（カーネル文書
+//!   `Documentation/admin-guide/cgroup-v2.rst`・v1 側は `Documentation/admin-guide/cgroup-v1/cgroups.rst`）。
+//!   CVE-2022-0492（v1 の `release_agent` 書き込みの capability 検査欠如。`kernel/cgroup/cgroup-v1.c`）も、v2 専用の本実装には
+//!   該当ファイルが無い
+//! - v1 / hybrid は fail-closed で拒否する（`parse_self_cgroup_v2` の hybrid 拒否と `verify_cgroup2` の magic 検査。crate
+//!   内ユニットテスト `core4_sec6_task32_1_parse_self_cgroup_v2_rejects_hybrid` が照合済み）
+//! - 多層防御の SEC-1 の `CAP_SYS_ADMIN` 既定拒否（コンテナ内からの v1 階層マウントを塞ぐ）は本テストの範囲外
 //!
-//! ## 3 層の構成
-//! 1. 静的監査（3 OS・既定のテスト集合）: `crates/core/src` の実コード行が `release_agent` /
-//!    `notify_on_release` を作成・参照しないこと。コメント行は対象外、行末コメントは除去しない（fail-closed）。
-//! 2. Linux の実ホスト確認（既定のテスト集合・特権不要）: `/sys/fs/cgroup` が cgroup2 ならルートと自
-//!    cgroup に当該ファイルが無いこと、そうでなければ `DelegatedCgroup::detect` が構造化エラーで拒否すること。
-//!    ホスト状態に応じたテスト内分岐であり skip ではない（どの分岐も必ず assert する）。v1/hybrid 拒否は
-//!    cgroup2 検証に到達した拒否のみ成功とし、非 root のルート cgroup 所属による事前の委譲拒否は
-//!    別の期待結果（前提を確認し未検証と明示）として分離する。
-//! 3. 委譲 cgroup 上の実機確認（`#[ignore]`）: 実際に作った cgroup に当該ファイルが無く、作成も拒否される
-//!    こと。委譲された cgroup v2 サブツリーが必要で GitHub ホステッド runner では保証できないため既定の
-//!    集合から分離している（CI 通過のための弱体化ではない）。
+//! 3 層の構成（詳細は各テストの doc）:
+//! 1. 静的監査（3 OS・既定の集合）: `crates/core/src` の実コード行が v1 専用ファイル名を作成・参照しないこと
+//! 2. Linux の実ホスト確認（既定の集合・特権不要）: cgroup2 ならルートと自 cgroup に当該ファイルが無いこと、
+//!    そうでなければ `DelegatedCgroup::detect` が構造化エラーで拒否すること
+//! 3. 委譲 cgroup 上の実機確認（`#[ignore]`）: 作った cgroup に当該ファイルが無く、作成も拒否されること。委譲 cgroup v2
+//!    サブツリーが要り GitHub ホステッド runner で保証できないため既定の集合から分離する
+//!    （CI 通過のための弱体化ではない）
 //!
-//! # 実機前提テストの実行方法（層 3）
-//! 自プロセスを cgroup 間で移動するため `cargo` を経由せず、ビルド済みバイナリを委譲スコープで直接実行する:
+//! 層 3 は自プロセスを cgroup 間で移動するため `cargo` を経由せず、ビルド済みを委譲スコープで直接実行する:
 //!
 //! ```text
 //! cargo test -p fandhe-container-core --test cgroups_release_agent --no-run
@@ -142,7 +132,7 @@ fn sec6_task35_scanner_detects_code_and_ignores_comments() {
     );
 }
 
-// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・#2956・REPAIR-12）。
+// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。
 #[cfg(target_os = "linux")]
 #[path = "support/precondition.rs"]
 mod precondition;
@@ -234,8 +224,11 @@ mod linux {
     }
 
     /// SEC-6・CORE-4・TASK-35: 実ホストの cgroup 階層に応じ、v2 では v1 専用ファイルの不在を、
-    /// それ以外では `detect` の fail-closed 拒否を照合する。
-    /// `detect` の拒否そのものを検証するため、前提欠如の部品（`precondition::delegated_cgroup`）には通さない（#2956）。
+    /// それ以外では `detect` の fail-closed 拒否を照合する（ホスト状態に応じた分岐で、どれも必ず assert する。
+    /// skip ではない）。
+    /// v1/hybrid 拒否は cgroup2 検証に到達した拒否のみ成功とし、非 root のルート cgroup 所属による事前の委譲拒否は
+    /// 別の期待結果（前提を確認し、v1/hybrid 拒否は未検証と明示）として分離する。
+    /// `detect` の拒否そのものを検証するため、前提欠如の部品（`precondition::delegated_cgroup`）には通さない。
     #[test]
     fn sec6_task35_host_cgroup_has_no_release_agent_or_rejected() {
         let fstype = cgroup_root_fstype(&read_limited("/proc/self/mountinfo"));

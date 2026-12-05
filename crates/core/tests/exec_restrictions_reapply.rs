@@ -1,37 +1,31 @@
-//! exec プロセスへの seccomp / Landlock 再適用の結合試験（SUP-6・TASK-163.3・#502・CORE-5・MS-9。REPAIR-12）。
+//! exec プロセスへの seccomp / Landlock 再適用の結合試験（SUP-6・TASK-163.3・CORE-5・MS-9。REPAIR-12）。
 //!
-//! 本番の `prepare_exec_restrictions` → `reapply_restrictions`（`observe_exec_restriction_reapply` 経由）を
-//! 使い捨ての子（テストバイナリ自身の再実行）の中で通し、再適用の後に
-//! 許可外 syscall（`kcmp(自 pid, 自 pid, KCMP_VM)` = `EPERM`。`unshare` は `KILL_PROCESS` で戻らない）と許可外パス（`denied/` への書き込み系 = `EACCES`）が
-//! 拒否され、許可パス（`allowed/`）と読み取りは通ることを具体値で照合する。
-//! 適用は不可逆・単一スレッド前提のため libtest ではなく `harness = false` の `main` で動かし、
-//! 親は子をタイムアウト付きで待つ（REPAIR-5）。
+//! 本番の `prepare_exec_restrictions` → `reapply_restrictions`（`observe_exec_restriction_reapply` 経由。`exec-test-support` feature の
+//! 下にあり、core の dev-dependency の自己参照で有効になる）を使い捨ての子（テストバイナリ自身の再実行）の中で
+//! 通し、再適用の後に許可外 syscall（`kcmp(自 pid, 自 pid, KCMP_VM)` = `EPERM`。`unshare` は `KILL_PROCESS` で戻らない）と
+//! 許可外パス（`denied/` への書き込み系 = `EACCES`）が拒否され、許可パス（`allowed/`）と読み取りは通ることを具体値で
+//! 照合する。適用は不可逆・単一スレッド前提のため `harness = false` の `main` で動かし、親は子をタイムアウト付きで
+//! 待つ（REPAIR-5）。
 //!
-//! このテストは `setns` を行わないため、「コンテナの rootfs」の代わりに自プロセスの `/` を照合の基準に渡し、
-//! ルールのパスは自プロセスの `/` に対して解決される。加えて、基準を `/` 以外のディレクトリにした子
-//! （`--child-root-mismatch`）で、参加後の `/` が rootfs でない場合の拒否（違反記録
-//! `exec_root_not_container_rootfs`。`NoNewPrivs`・`Seccomp` とも変化なし = 何も適用していない）を、カーネル
-//! 版数に依存せず具体値で照合する（SEC-1・SEC-4）。
-//! 加えて、launch が記録する Mount 由来のルールの識別子（`mnt_id`・`st_dev`・`st_ino`）を `MountCheck::Recorded` の経路へ渡し、
-//! 一致する記録の受理と、`mnt_id` が変わった記録（overmount 相当）の `landlock_mount_identity_mismatch` での拒否・
-//! 何も適用しないことを具体値で照合する（`--child-mount-identity-*`。SEC-1・SEC-4・CORE-5・#3201）。
+//! `setns` を行わないため、「コンテナの rootfs」の代わりに自プロセスの `/` を照合の基準に渡す。加えて、基準を `/`
+//! 以外にした子（`--child-root-mismatch`）で、参加後の `/` が rootfs でない場合の拒否（違反記録
+//! `exec_root_not_container_rootfs`。`NoNewPrivs`・`Seccomp` とも変化なし = 何も適用していない）を、カーネル版数に依存せず
+//! 具体値で照合する（SEC-1・SEC-4）。また launch が記録する Mount 由来のルールの識別子（`mnt_id`・`st_dev`・`st_ino`）を
+//! `MountCheck::Recorded` の経路へ渡す子（`--child-mount-identity-*`）で、一致する記録の受理と、`mnt_id` が変わった記録
+//! （overmount 相当）の `landlock_mount_identity_mismatch` での拒否・何も適用しないことを照合する（SEC-1・SEC-4・CORE-5）。
 //! `state.json` との往復は state_store の単体試験 `sec1_3201_state_mount_identity_roundtrip_and_legacy` が担う。
-//! 「`setns` の後に保持 fd 経由でスレッド数を読める」「実コンテナへ参加した後の `/` が rootfs と一致する」
-//! 「capability 削減・rlimit 適用」の実機確認は supervisor の `tests/exec.rs`（TASK-163.4・#503）で行う。
-//! 本テストは非特権で動かすため、観測関数は capability 削減を省き、rlimit も変えない（空集合）。省いた 2 つは
-//! 未適用に `Rlimits`・`CapabilityDrop` として残る（TASK-163 追補・#1460。本番の入口は rlimit の空集合を拒否する）。
-//! 適用前の対照（`kcmp` の成功・`Seccomp: 0`）が外側の環境（`make docker-ci` の Docker 既定 seccomp 等）で
-//! 満たせない場合は、skip せず失敗のまま、子がマーカー行（`precondition-failed ...`）と専用の終了コードで報告し、
-//! 親が `PRECONDITION FAILED (test environment ...)` の 1 行目で判別できる panic にする（#2235・ESC-06）。
-//! 観測関数は `exec-test-support` feature の下にあり、core の dev-dependency の自己参照で有効になる。
+//!
+//! `setns` の後に保持 fd 経由でスレッド数を読めること・実コンテナへ参加した後の `/` が rootfs と一致すること・
+//! capability 削減と rlimit 適用の実機確認は supervisor の `tests/exec.rs`（TASK-163.4）で行う。本テストは非特権のため
+//! 観測関数が capability 削減を省き rlimit も変えず、省いた 2 つは未適用に `Rlimits`・`CapabilityDrop` として残る。
+//! 適用前の対照（`kcmp` の成功・`Seccomp: 0`）が外側の環境で満たせない場合は skip せず、子が専用の終了コードで
+//! 報告し、親が `PRECONDITION FAILED (test environment ...)` の 1 行目で判別できる panic にする（ESC-06）。
 //!
 //! # 実行モード（ci.md「実機前提テスト」）
-//!
-//! - 既定（`cargo test`）: Landlock 検出が `Ok` のカーネルならフル照合し、`Err` のカーネルでは
-//!   fail-closed（準備が `stage = Landlock` で失敗し、seccomp も載らない）を照合する
-//! - `-- --ignored`（実機前提。Linux 6.12+・Landlock ABI 6+・Landlock が LSM として有効・root 不要）:
-//!   検出失敗を失敗として扱いフル照合を必須にする。実行:
-//!   `cargo test -p fandhe-container-core --test exec_restrictions_reapply -- --ignored`
+//! - 既定（`cargo test`）: Landlock 検出が `Ok` のカーネルならフル照合し、`Err` のカーネルでは fail-closed（準備が
+//!   `stage = Landlock` で失敗し、seccomp も載らない）を照合する
+//! - `-- --ignored`（実機前提。Linux 6.12+・Landlock ABI 6+・Landlock が LSM として有効・root 不要）: 検出失敗を失敗として
+//!   扱いフル照合を必須にする。実行: `cargo test -p fandhe-container-core --test exec_restrictions_reapply -- --ignored`
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -217,10 +211,9 @@ fn main() {
         // root（`/`）・暗黙の `/dev`・`/dev/pts`・`/dev/shm`（#1657。ホストの同名パスを起点にする）・`allowed` の 5 ルール。
         assert_eq!(report.landlock_rules(), 5, "{report:?}");
         assert!(report.seccomp_instructions() > 0, "{report:?}");
-        // SEC-1: 観測関数は `CAP_SETPCAP` を持たない非特権の子でも動くよう capability 削減を省き、rlimit も
-        // 変えない（空集合）。省いた制限は launch の段の順で未適用に残り（TASK-163 追補・#1460。空集合の rlimit を
-        // 適用済みと装わない）、exec へ進むための証跡（`ExecReady`）は作れない。本番の入口は rlimit・capability とも
-        // 適用し、rlimit の空集合を拒否する。
+        // SEC-1: 観測関数は `CAP_SETPCAP` を持たない非特権の子でも動くよう capability 削減を省き、rlimit も変えない
+        // （空集合）。省いた制限は launch の段の順で未適用に残り（TASK-163 追補）、exec へ進むための証跡
+        // （`ExecReady`）は作れない。本番の入口は rlimit・capability とも適用し、rlimit の空集合を拒否する。
         assert_eq!(report.rlimits_applied(), 0);
         assert_eq!(report.capability_bounding_dropped(), 0);
         assert_eq!(report.supplementary_groups(), None);

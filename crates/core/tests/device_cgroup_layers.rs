@@ -1,47 +1,26 @@
-//! 既定のデバイス制限を層ごとに実機照合する結合試験（SEC-1・CORE-1・CORE-4・TASK-32 追補・MS-2・#1681。関連 CORE-5・REPAIR-7・REPAIR-12）。
+//! 既定のデバイス制限を層ごとに実機照合する結合試験（SEC-1・CORE-1・CORE-4・TASK-32 追補・MS-2。関連 CORE-5・REPAIR-7・
+//! REPAIR-12）。
 //!
-//! Landlock と seccomp を**適用しない**構成で、rootful のコンテナ用 cgroup に既定のデバイス許可プログラム
-//! （`apply_default_device_policy`。#1680）を付け、デバイス cgroup の拒否（`EPERM`=1）と rootfs の自己 bind の
-//! `nodev`（`prepare_rootfs`。#1676）の拒否（`EACCES`=13）を errno で区別して照合する。Landlock も `EACCES` を返す
-//! ため、errno で層を区別できるのは Landlock を適用しない構成に限る（Landlock の層は `landlock_implicit_dev.rs`）。
+//! Landlock と seccomp を**適用しない**構成で、rootful のコンテナ用 cgroup に既定のデバイス許可プログラムを付け、
+//! デバイス cgroup の拒否（`EPERM`=1）と rootfs の自己 bind の `nodev` の拒否（`EACCES`=13）を errno で区別して照合する。
+//! Landlock も `EACCES` を返すため、層の区別は Landlock を適用しない構成に限る（Landlock の層は `landlock_implicit_dev.rs`）。
+//! 照合の期待値（許可・デバイス cgroup の層・nodev の層・継承・`BPF_PROG_QUERY`）は子と孫の関数の doc を参照する。
+//! 後始末で cgroup と一時 rootfs が消え、ホスト側 cgroup にプログラムが残らないことも照合する。
 //!
-//! # 照合する内容（子の中。期待値はすべて具体値）
-//! - 許可: `/dev/null` への書き込み・`/dev/zero` から読んだ 16 バイトがすべて 0・`/dev/urandom` から 16 バイト・
-//!   `/dev/ptmx` を `O_NOCTTY` で開いて得た pty の slave（major 136）を開ける
-//! - デバイス cgroup の層（nodev でない `/dev` の tmpfs の上）: 事前に作った c 120:0 の open が `EPERM`。c 120:1・
-//!   c 10:200 の `mknodat` が `EPERM` でノードが残らない。許可リストにある c 1:3 の `mknodat` は成功する
-//! - nodev の層（rootfs の `opt/`）: c 1:3（許可リストにある）も c 120:0（許可リストに無い）も open が `EACCES`
-//!   （`EPERM` にならない。Linux の `may_open()` は `may_open_dev()`〔`MNT_NODEV`〕を `inode_permission()` 内の
-//!   `devcgroup_inode_permission()` より先に評価するため）
-//! - 継承: コンテナ用 cgroup の下の `exec-*` 子 cgroup に入れた別プロセスでも、c 120:0 の open が `EPERM`、
-//!   `/dev/null` は開ける。`exec-*` 自身にはプログラムが付かない（祖先の実効集合で継承される）
-//! - 問い合わせ: コンテナ用 cgroup の `BPF_PROG_QUERY` でプログラム数 1・attach flags 0
-//! - 後始末: 試験の cgroup と一時 rootfs が消え、ホスト側の cgroup にプログラムが残らない
-//!
-//! # 試験用の major に 120 を使う理由
-//! 当初想定の 240 は、カーネルの動的 major 割り当て（`fs/char_dev.c` の `find_dynamic_major()` は 254 から 234 へ向けて
-//! 割り当てる）と重なり、開発ホストの `/proc/devices` にも `240 ttyDBC` が実在した。devices.txt で char 120-127 は
-//! LOCAL/EXPERIMENTAL USE で動的割り当ての範囲（234-254・384-511）の外にある。親は `/proc/devices` に 120 が無いことを
-//! 確かめ、あれば失敗する（拒否が効かなかった場合でも実在のドライバに届かない）。ドライバが無い 120:0 の open は
-//! cgroup の外では `ENXIO`（6）になり、それを対照にする。
-//!
-//! # 流れ
-//! - 親（root・委譲スコープ内。単一スレッド）: `DelegatedCgroup::prepare` → 既定のポリシーを付与 → `exec-*` 作成 →
-//!   一時 rootfs（`opt/fake-null`・`opt/fake-local` を coreutils の `mknod` で作る）→ `isolate_rootful_host_root` →
-//!   自身を `--child` で起動（新しい PID namespace の PID 1）→ タイムアウト付きで待つ → 後始末 → 照合
-//! - 子: `establish` → `prepare_rootfs` → `create_default_devices`（Landlock・seccomp・capability の削減は呼ばない）→
-//!   cgroup に入る前に c 120:0 を作る → コンテナ用 cgroup に入る → 照合 → 孫（`--grandchild`）を起動
-//! - 孫: `exec-*` に入って継承を照合する
-//!
-//! `pivot_root` はしない。nodev も `/dev` の tmpfs も rootfs のパスに依らないため、`<rootfs>/...` の絶対パスで
-//! 調べれば足り、`current_exe()` と `/sys/fs/cgroup` が子からも見えて孫を普通の `Command` で起動できる。
+//! major 120 を使うのは、char 120-127 が LOCAL/EXPERIMENTAL USE で動的割り当ての範囲（234-254・384-511）の外にあるため。親は
+//! `/proc/devices` に 120 が無いことを確かめ、あれば失敗する。ドライバが無い 120:0 の open は cgroup の外では
+//! `ENXIO`（6）で、それを対照にする。
+//! 流れ: 親（root・委譲スコープ内・単一スレッド）が cgroup・ポリシー・`exec-*`・一時 rootfs を用意し、自身を
+//! `--child` で起動（新しい PID namespace の PID 1）してタイムアウト付きで待つ。子は `pivot_root` せず（nodev も `/dev` の
+//! tmpfs も rootfs のパスに依らず、`current_exe()` と `/sys/fs/cgroup` が子からも見えて孫を普通の `Command` で起動できる）、
+//! 孫（`--grandchild`）を `exec-*` に入れて継承を照合する。
 //!
 //! # 実機前提テストとしての分離
-//! root・cgroup v2 の委譲スコープ・`bpf(2)` の cgroup-device 対応カーネルが必要で、GitHub ホステッド runner では
-//! 保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」・AGENTS.md）。非 root での
-//! `--ignored` は skip で成功にせず失敗とする。root 権限コマンドのため実行は実機担当（人間）が行い、結果は #1621 に記録する。
-//! `TMPDIR` は nodev でないマウントにする（nodev だと c 1:3 の自己検証で失敗する）。
-//! `harness = false` の単一スレッド `main` で動かす理由は `landlock_implicit_dev.rs` と同じ（`Cargo.toml` の `[[test]]`）。
+//! root・cgroup v2 の委譲スコープ・`bpf(2)` の cgroup-device 対応カーネルが必要で、GitHub ホステッド runner
+//! では保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」・AGENTS.md）。非 root での
+//! `--ignored` は skip で成功にせず失敗とする。root 権限コマンドのため実行は実機担当（人間）が行い、結果は #1621
+//! に記録する。`TMPDIR` は nodev でないマウントにする。`harness = false` の単一スレッド `main` の理由は
+//! `landlock_implicit_dev.rs` と同じ。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -79,7 +58,7 @@ fn main() {
     }
 }
 
-// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・#2956・REPAIR-12）。
+// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。
 #[cfg(all(
     target_os = "linux",
     all(
@@ -519,6 +498,15 @@ mod linux {
     // 子（PID 1）
     // ---------------------------------------------------------------------------------------
 
+    /// 子（PID 1）: `prepare_rootfs` → `create_default_devices`（Landlock・seccomp・capability の削減は呼ばない）→
+    /// cgroup に入る前に c 120:0 を作る → コンテナ用 cgroup に入る → 次を具体値で照合する。
+    /// - 許可: `/dev/null` への書き込み・`/dev/zero` の 16 バイトが全て 0・`/dev/urandom` から 16 バイト・`/dev/ptmx` を
+    ///   `O_NOCTTY` で開いた pty の slave（major 136）
+    /// - デバイス cgroup の層（nodev でない `/dev` の tmpfs の上）: c 120:0 の open が `EPERM`。c 120:1・c 10:200 の `mknodat` が
+    ///   `EPERM` でノードが残らない。許可リストの c 1:3 の `mknodat` は成功
+    /// - nodev の層（rootfs の `opt/`）: c 1:3（許可リストにある）も c 120:0 も open が `EACCES`（`EPERM` にならない。
+    ///   `may_open()` が `may_open_dev()` を `devcgroup_inode_permission()` より先に評価するため）
+    /// - 問い合わせ: コンテナ用 cgroup の `BPF_PROG_QUERY` でプログラム数 1・attach flags 0
     fn child(rootfs: &Path, procs: &str, exec_procs: &str) {
         assert_eq!(
             std::process::id(),
@@ -614,6 +602,8 @@ mod linux {
     // 孫
     // ---------------------------------------------------------------------------------------
 
+    /// 孫: `exec-*` 子 cgroup に入って継承を照合する。別プロセスでも c 120:0 の open が `EPERM`・`/dev/null` は開ける。
+    /// `exec-*` 自身にはプログラムが付かない（祖先の実効集合で継承される）。
     fn grandchild(rootfs: &Path, exec_procs: &str) {
         std::fs::write(exec_procs, "0").expect("join exec child cgroup");
         assert!(

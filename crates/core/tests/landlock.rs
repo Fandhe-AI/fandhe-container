@@ -1,30 +1,23 @@
-//! Landlock による許可外パスの遮断の結合試験（CORE-5・TASK-39.5・#185・MS-2。REPAIR-12）。
+//! Landlock による許可外パスの遮断の結合試験（CORE-5・TASK-39.5・MS-2。REPAIR-12）。
 //!
-//! 1 つの ruleset（root は READ のみ・`allowed/` だけ `rw` mount）の下で、許可パスの操作は通り、
-//! 許可外パス（`denied/`）の書き込み系操作は `EACCES` で拒否されることを具体値で照合する。
-//! 適用は本番のステージ関数（`landlock_ruleset_from_config` → `apply_landlock_stage`）を
-//! `observe_landlock_path_access` 経由で使い捨ての子（テストバイナリ自身の再実行）の中で行う。
-//! 適用は不可逆・単一スレッド前提のため libtest ではなく `harness = false` の `main` で動かし、
-//! 親は子をタイムアウト付きで待つ（REPAIR-5）。
-//! 拒否 5 件に対する監査レコード 5 件とパス一致も照合する（SEC-4・TASK-41.3・#194）。
+//! 1 つの ruleset（root は READ のみ・`allowed/` だけ `rw` mount）の下で、許可パスの操作は通り、許可外パス（`denied/`）の
+//! 書き込み系操作は `EACCES` で拒否されることを具体値で照合する。適用は本番のステージ関数
+//! （`landlock_ruleset_from_config` → `apply_landlock_stage`）を `observe_landlock_path_access` 経由で使い捨ての子
+//! （テストバイナリ自身の再実行）の中で行う。適用は不可逆・単一スレッド前提のため `harness = false` の `main` で
+//! 動かし、親は子をタイムアウト付きで待つ（REPAIR-5）。拒否 5 件に対する監査レコード 5 件とパス一致も
+//! 照合する（SEC-4・TASK-41.3）。
 //!
-//! # 既存テストとの対応（TASK-39.5 の AC1。ABI 検出と fail-closed）
-//!
-//! 既定のテスト集合で次が走る（本ファイルでは再実装しない）。
-//! - `src/landlock.rs` の単体テスト: 偽 probe による ABI 0/1/5/6/7/MAX・ENOSYS・EOPNOTSUPP 等の判定
-//! - `tests/landlock_detect.rs`・`tests/landlock_path_rules.rs`: 公開 API の検出・ルール生成
-//! - `tests/landlock_enforcement.rs`: `NO_NEW_PRIVS` 未設定の拒否と固定 ruleset の遮断
-//!
-//! `fork_exec_isolation` の `landlock-*` シナリオは起動経路と root 直下の書き込みのみを観測する。
-//! 本ファイルは「許可パスと許可外パスの区別」を観測する点が異なる。
+//! ABI 検出と fail-closed（TASK-39.5 の AC1）は既定のテスト集合の `src/landlock.rs` の単体テスト（偽 probe による
+//! ABI 0/1/5/6/7/MAX・ENOSYS・EOPNOTSUPP 等）・`tests/landlock_detect.rs`・`tests/landlock_path_rules.rs`・`tests/landlock_enforcement.rs`
+//! （`NO_NEW_PRIVS` 未設定の拒否と固定 ruleset の遮断）が担う。`fork_exec_isolation` の `landlock-*` シナリオは起動経路と root
+//! 直下の書き込みのみを観測し、本ファイルは「許可パスと許可外パスの区別」を観測する。
 //!
 //! # 実行モード（ci.md「実機前提テスト」）
-//!
-//! - 既定（`cargo test`）: 検出が `Ok` のカーネルならフル照合し、`Err` のカーネルでは
-//!   fail-closed（ruleset 未生成・適用せず・プローブ未実行）を照合する。検証せず成功する分岐はない
-//! - `-- --ignored`（実機前提。Linux 6.12+・Landlock ABI 6+・Landlock が LSM として有効・root 不要）:
-//!   検出失敗を失敗として扱いフル照合を必須にする。GitHub ホステッド runner は ABI 6 を保証できない
-//!   ため既定集合から分離している（CI 通過のための弱体化ではない）。実行:
+//! - 既定（`cargo test`）: 検出が `Ok` のカーネルならフル照合し、`Err` のカーネルでは fail-closed（ruleset 未生成・
+//!   適用せず・プローブ未実行）を照合する。検証せず成功する分岐はない
+//! - `-- --ignored`（実機前提。Linux 6.12+・Landlock ABI 6+・Landlock が LSM として有効・root 不要）: 検出失敗を
+//!   失敗として扱いフル照合を必須にする。GitHub ホステッド runner は ABI 6 を
+//!   保証できないため既定集合から分離している（CI 通過のための弱体化ではない）。実行:
 //!   `cargo test -p fandhe-container-core --test landlock -- --ignored`
 
 #[path = "support/reap.rs"]
@@ -295,7 +288,7 @@ fn main() {
         }
         let mut cmd = Command::new(&exe);
         cmd.arg(mode).arg("--probe-dir").arg(&dir);
-        // spawn・期限・出力回収を一括で期限つきにする（REPAIR-5・#3409）。
+        // spawn・期限・出力回収を一括で期限つきにする（REPAIR-5）。
         let out = match crate::reap::output_within(&mut cmd, Duration::from_secs(30)) {
             Ok(o) => o,
             Err(e) => {

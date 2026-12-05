@@ -1,39 +1,27 @@
-//! config の `linux.maskedPaths` / `readonlyPaths` が固定集合に追加されて適用されることの結合試験
-//! （SEC-2・CORE-1・CORE-5・OCI-4・TASK-29 追補・#1852）。
+//! config の `linux.maskedPaths` / `readonlyPaths` が固定集合に追加されて適用されることの結合試験（SEC-2・CORE-1・CORE-5・
+//! OCI-4・TASK-29 追補）。
 //!
-//! `harness = false` の単一スレッド `main` で動かす理由は `default_devices.rs` と同じ（`Cargo.toml` の `[[test]]`）。
-//! 非 Linux では `exec` モジュール自体がビルド対象外。
+//! `harness = false` の単一スレッド `main` で動かす理由は `default_devices.rs` と同じ。非 Linux では `exec` が対象外。
+//! 親が利用者所有の rootfs に覆うファイル・覆うディレクトリ・読み取り専用にするディレクトリを作り（config
+//! の指定は実 procfs が載る `/proc` の外）、存在しない `/absent` も指定する。`spawn_container_probe_with_config_paths`
+//! が固定集合 + config を本番と同じ順序で適用し、子（pivot 後）が観測値を pipe へ `key=value` で書き、親が
+//! `/proc/<子の PID>/mountinfo` で種別と per-mount options を照合する（子はタイムアウト付きで待つ。REPAIR-5）。
 //!
-//! # 流れ
-//! - 親: 利用者所有の rootfs に、`/data/secret.txt`（覆うファイル）・`/data/dir`（覆うディレクトリ。中にファイル）・
-//!   `/rofile/file`（読み取り専用にするディレクトリ内のファイル）・`/rodir` を作る。`/proc` は実 procfs が載るため、
-//!   config の指定は `/proc` 外のこれらに置く。存在しない `/absent` も指定し、飛ばされること（起動が止まらないこと）を
-//!   確かめる。分離 -> `spawn_container_probe_with_config_paths`（`setup` 付き。固定集合 + config を本番と同じ順序で
-//!   適用）-> 子をタイムアウト付きで待つ（REPAIR-5）。
-//! - 子（pivot 後）: 読んだ長さ・`readdir` の件数・書き込み系 `open` の errno を pipe へ `key=value` で書き、`ready` を
-//!   書いたら親が許すまで待つ。親は `/proc/<子の PID>/mountinfo` で種別と per-mount options を照合する。
-//!
-//! # 期待値
+//! # 期待値（rootless は rootful と同じ期待を要求する。弱めない）
 //! - 覆うファイル: 読むと 0 バイト。覆うディレクトリ: 空で `tmpfs`・`ro,nosuid,nodev,noexec`、作成 `open` は `EROFS`
-//! - 読み取り専用にした `/rodir`: 作成 `open` は `EROFS`、mountinfo に `ro`。`/rofile` 内のファイルは読めるが
-//!   書き込み `open` は `EROFS`
-//! - 固定集合は引き続き適用される（`/proc/sys` が `ro` のマウントポイント）。`/absent` 等はマウントポイントにならない
-//! - rootless は rootful と同じ期待を要求する（弱めない）
+//! - 読み取り専用にした `/rodir`: 作成 `open` は `EROFS`、mountinfo に `ro`。`/rofile` 内のファイルは読めるが書き込み `open`
+//!   は `EROFS`
+//! - 固定集合は引き続き適用される（`/proc/sys` が `ro` のマウントポイント）。存在しない `/absent`
+//!   は飛ばされ（起動が止まらず）マウントポイントにならない
 //!
 //! # 実機前提テストとしての分離
 //! Linux 5.12 以降で root もしくは非特権 user namespace を許可するホストが必要。`-- --ignored` 指定時のみ実行する
 //! （ci.md「実機前提テスト」。AGENTS.md）。rootful 経路（root）の実行は root 権限コマンドのため明示指示のもとで行う。
 //!
-//! # fork 子で観測する理由（#2630・CORE-5・REPAIR-3）
-//! `spawn_container_probe` 系を使い続け、exec 後のエントリポイント内の観測へは移さない。
-//! - 識別性: 観測するのは mountinfo の最上位のマウント・fstype・`ro` などのフラグ・覆ったファイルの内容・書き込み用
-//!   `open` の errno で、いずれもマウントの状態で決まる。マウントの状態は execve をまたいで変わらないため、fork 子で
-//!   観測しても exec 後の PID 1 と同じ結果になる。exec 経路は Landlock が必須で `EACCES` の発生源が増えるため、
-//!   Landlock を載せない fork 子のほうが拒否の理由を識別しやすい
-//! - 移せない事情: exec 経路の試験用入口（`spawn_container_with_stages_and_devices`）は `devices` しか渡せず、
-//!   `config_paths` / `sysfs` を受け取らない。本試験は `platform-ci` の `--ignored` 対象でもなく、移行後の観測を CI で
-//!   確かめる手段が無い
-//! - 移す条件（後続）: `config_paths` / `sysfs` を受け取る exec 経路の入口と `platform-ci` への登録を同じ変更で入れる
+//! fork 子で観測する（exec 後の観測へは移さない）のは、観測値がマウントの状態で決まり execve をまたいで
+//! 変わらないうえ、exec 経路は Landlock が必須で `EACCES` の発生源が増えるため（CORE-5・REPAIR-3）。移せない事情は、exec
+//! 経路の試験用入口が `devices` しか渡せず `config_paths` / `sysfs` を受け取らず、本試験が `platform-ci` の `--ignored`
+//! 対象でもないこと。移す条件（後続）は、これらを受け取る入口と `platform-ci` への登録を同じ変更で入れること。
 
 #[cfg(target_os = "linux")]
 #[path = "support/temp_rootfs.rs"]

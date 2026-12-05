@@ -1,36 +1,34 @@
 //! 別プロセスで起動した残存を、記録済みの cgroup から確かめて回復する結合試験
-//! （`recover_interrupted_start` + `ProductionLauncher::confirm_no_process_recorded`。
-//! CORE-2・SEC-1・OCI-6・REPAIR-12。#2011）。
+//! （`recover_interrupted_start` + `ProductionLauncher::confirm_no_process_recorded`。CORE-2・SEC-1・OCI-6・REPAIR-12）。
 //!
-//! 台帳が空の新しい `ProductionLauncher`（= クラッシュした supervisor の後に起動した別プロセスの launcher）に、
-//! 実 `FileStateStore` の Running・pid なしのレコード（cgroup の配置つき）を渡し、実 cgroup v2 上で次を具体値で照合する。
+//! 台帳が空の新しい `ProductionLauncher`（= クラッシュした supervisor の後に起動した別プロセスの launcher）に、実
+//! `FileStateStore` の Running・pid なしのレコード（cgroup の配置つき）を渡し、実 cgroup v2 上で次を具体値で照合する。
 //! - シナリオ A: 記録のコンテナ cgroup に `sleep` が居る → `Ok`・状態が Created・`populated 0`・`sleep` が回収済み
 //! - シナリオ B: 記録のコンテナ cgroup が空 → `Ok`・Created
 //! - シナリオ C: 記録のスコープが既に無い → `Ok`・Created
 //! - シナリオ D: 配置の記録が無いレコード → `FailedPrecondition`・Running のまま
-//! - 回復結果の内訳（#2245・REPAIR-4）: A は `Killed`・B は `WasEmpty`・C は `AlreadyAbsent`
-//! - シナリオ C の再開: 記録のスコープと検出スコープが違い、記録のスコープは既に無いため、`resume_recorded_scope` が
-//!   不在を確かめて配置を記録し直す（StateStore の契約 8・#4814）。配置は検出スコープと回復後の revision の組になり、
-//!   revision が 1 つ進む
-//! - シナリオ E（最後に 1 回だけ。`prepare` は自プロセスを退避リーフへ移すため）: 記録のスコープが検出スコープ
-//!   自身のコンテナ cgroup に `sleep` が居る → `Killed` で回復 → `resume_recorded_scope` が空の cgroup を消す →
-//!   `create_cgroup` が同じ `fc-<id>@<instance>` を作り直し、空で、レコードは Created・配置は不変
-//!   （delete なしの再 start。CORE-2・OCI-6）
+//! - 回復結果の内訳（REPAIR-4）: A は `Killed`・B は `WasEmpty`・C は `AlreadyAbsent`
+//! - シナリオ C の再開: 記録のスコープは既に無く検出スコープと違うため、`resume_recorded_scope` が不在を確かめて
+//!   配置を記録し直す。配置は検出スコープと回復後の revision の組になり、revision が 1 つ進む（StateStore の契約 8）
+//! - シナリオ E（最後に 1 回だけ。`prepare` は自プロセスを退避リーフへ移すため）:
+//!   記録のスコープが検出スコープ自身のコンテナ cgroup で `sleep` が居る → `Killed` → `resume_recorded_scope` が空の
+//!   cgroup を消す → `create_cgroup` が同じ `fc-<id>@<instance>` を作り直し、空で、レコードは Created・配置は不変（delete
+//!   なしの再 start。CORE-2・OCI-6）
 //!
 //! # 実機前提テストとしての分離
-//! 一時領域は `support/scratch_root.rs` の `ScratchDir` の子に作る（#3026・tmpfiles の flock 走査から守るため）。
-//! 非特権ユーザーに委譲された cgroup v2 サブツリー（と、child subreaper 化できるプロセス）が必要で、GitHub
-//! ホステッド runner では保証できないため `#[ignore]` で既定のテスト集合から分離する（AGENTS.md「実機前提テスト」・
-//! ci.md）。root 不要（root では所有者の検証が省かれるため非 root で実行する）:
+//! 一時領域は `support/scratch_root.rs` の `ScratchDir` の子に作る（tmpfiles の flock 走査から守るため）。
+//! 非特権ユーザーに委譲された cgroup v2 サブツリー（と、child subreaper 化できるプロセス）が必要で、GitHub ホステッド
+//! runner では保証できないため `#[ignore]` で既定のテスト集合から分離する（AGENTS.md「実機前提テスト」・ci.md）。
+//! root 不要（root では所有者の検証が省かれるため非 root で実行する）:
 //!
 //! ```text
 //! cargo test -p fandhe-container-core --test confirm_recorded_cgroup --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/confirm_recorded_cgroup-XXXX> --ignored
 //! ```
 //!
-//! 作成時は未実行（ホストに cgroup を作るため Agent は実行しない。結果の記録先は #1477・人間担当）。
+//! 未実行（ホストに cgroup を作るため Agent は実行しない。結果の記録先は #1477・人間担当）。
 
-// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・#2956・REPAIR-12）。
+// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。
 #[cfg(target_os = "linux")]
 #[path = "support/precondition.rs"]
 mod precondition;

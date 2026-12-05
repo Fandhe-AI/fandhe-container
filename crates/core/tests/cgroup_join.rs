@@ -1,25 +1,23 @@
 //! 起動フローへの cgroup 参加（`cgroups::CgroupJoin`・`StageKind::CgroupJoin`）の結合試験
-//! （CORE-3・TASK-32.4・#161・MS-2。REPAIR-12 の機械照合）。
+//! （CORE-3・TASK-32.4・MS-2。REPAIR-12 の機械照合）。
 //!
-//! 委譲 cgroup 上でコンテナ用子 cgroup を作り、`ContainerCgroup::join_hook` を
-//! `spawn_container_with_stages` の `CgroupJoin` 段へ登録して fork した実プロセスが、次を満たすことを
-//! 親から具体値で照合する。
+//! 委譲 cgroup 上でコンテナ用子 cgroup を作り、`ContainerCgroup::join_hook` を `spawn_container_with_stages` の `CgroupJoin`
+//! 段へ登録して fork した実プロセスが、次を満たすことを親から具体値で照合する。
 //! 1. 起動したコンテナプロセスの PID（ホスト PID namespace 上の値）が子 cgroup の `cgroup.procs` に含まれる
-//! 2. cgroup 参加が capability 削減・Landlock 等より前段で行われる（観測点の Landlock 段の時点で子の
-//!    `/proc/self/cgroup` が既に子 cgroup を指す）
+//! 2. cgroup 参加が capability 削減・Landlock 等より前段で行われる（観測点の Landlock 段の時点で子の `/proc/self/cgroup`
+//!    が既に子 cgroup を指す）
 //!
-//! # 観測点
-//! `with_landlock` を載せないため `LaunchReady` が作られず exec が拒否される（fail-closed。#1714）ため、組み込みでない Landlock 段の
-//! フックを観測点にして、親と合図ファイルで同期する。TASK-39.4 で Landlock が組み込み段になるとこの登録は
-//! `InvalidArgument` で失敗する（意図した仕掛け。そのとき観測点を `CgroupJoin` 段の実フックを包む
-//! ラッパーへ移し、`Exited(126)` の期待値も見直す）。
+//! 観測点: `with_landlock` を載せないと `LaunchReady` が作られず exec が拒否される（fail-closed）ため、組み込みでない
+//! Landlock 段のフックを観測点にして親と合図ファイルで同期する。TASK-39.4 で Landlock
+//! が組み込み段になるとこの登録は `InvalidArgument` で失敗する（意図した仕掛け。そのとき観測点を `CgroupJoin`
+//! 段の実フックを包むラッパーへ移し、`Exited(126)` の期待値も見直す）。
 //!
 //! # 実機前提テストとしての分離
-//! 非特権ユーザーに委譲された cgroup v2 サブツリー（`detect` が成功すること）と、root もしくは非特権
-//! user namespace を許可するホストが必要で、GitHub ホステッド runner では保証できないため
-//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。実行された場合はあらゆる失敗を失敗として
-//! 扱い、検証せずに成功する分岐は持たない。同一 cgroup に他プロセスがいると `prepare` が失敗するため、
-//! `cargo` を経由せず委譲スコープの中でビルド済みバイナリを直接実行する:
+//! 非特権ユーザーに委譲された cgroup v2 サブツリー（`detect` が成功すること）と、root もしくは非特権 user namespace
+//! を許可するホストが必要で、GitHub ホステッド runner では保証できないため `-- --ignored`
+//! 指定時のみ実行する（ci.md「実機前提テスト」）。実行された場合はあらゆる失敗を失敗として扱い、
+//! 検証せずに成功する分岐は持たない。同一 cgroup に他プロセスがいると `prepare` が失敗するため、`cargo`
+//! を経由せず委譲スコープの中でビルド済みバイナリを直接実行する:
 //!
 //! ```text
 //! cargo test -p fandhe-container-core --test cgroup_join --no-run
@@ -62,7 +60,7 @@ fn main() {
     }
 }
 
-// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・#2956・REPAIR-12）。
+// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。
 #[cfg(all(
     target_os = "linux",
     all(

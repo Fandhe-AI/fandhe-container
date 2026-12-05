@@ -1,42 +1,36 @@
-//! `image rm` の判定と実行（OCI-7・TASK-183.5/183.6・MS-4・#480・#481）。
+//! `image rm` の判定と実行（OCI-7・TASK-183.5/183.6・MS-4）。
 //!
-//! `image rm` は、タグの有無や指定方法（タグか digest か）に関係なく、コンテナが参照している
-//! イメージを既定で削除しない。判定の正の情報源は [`ReferenceTable`] で、`StateStore` は引かない。
-//! テーブルはコンテナの状態（実行中・停止中）を持たないため、既定経路（`plan_image_rm` /
-//! `check_image_rm`）は状態を区別せず「コンテナ参照が 1 件でもあれば拒否」とする（fail-closed）。
+//! `image rm` は、タグの有無や指定方法（タグか digest か）に関係なく、コンテナが参照しているイメージを既定で
+//! 削除しない。判定の正の情報源は [`ReferenceTable`] で、`StateStore` は引かない。テーブルはコンテナの状態
+//! （実行中・停止中）を持たないため、既定経路（`plan_image_rm` / `check_image_rm`）は状態を区別せず
+//! 「コンテナ参照が 1 件でもあれば拒否」とする（fail-closed）。
 //!
-//! `--force`（TASK-183.6・#481）は 2 段構成である。
-//! 1. 判定 [`ReferenceTable::plan_image_rm_with`]（`&self`・副作用なし）。呼び出し側（CLI / CRI）が
-//!    ストアのガード（`ImageStoreGuard`。#473）を取る前に `StateStore` から読んだ停止中コンテナの
-//!    スナップショット [`StoppedContainers`] を値で渡す。参照元のうちスナップショットに無いもの
-//!    （実行中・不明・スナップショット後に作られたもの）は、`--force` でもすべて実行中とみなして拒否する。
-//! 2. 実行 [`ReferenceTable::execute_image_rm`]（`&mut self`・ディスク操作）。ガードを保持したまま
-//!    `DerefMut` 越しに呼ぶ前提で、本モジュールは排他をかけない。
+//! `--force`（TASK-183.6）は 2 段構成。
+//! 1. 判定 [`ReferenceTable::plan_image_rm_with`]（`&self`・副作用なし）。呼び出し側（CLI / CRI）がガード
+//!    （`ImageStoreGuard`）を取る前に `StateStore` から読んだ停止中コンテナのスナップショット
+//!    [`StoppedContainers`] を値で渡す。参照元のうちスナップショットに無いもの（実行中・不明・スナップショット後に
+//!    作られたもの）は、`--force` でもすべて実行中とみなして拒否する。
+//! 2. 実行 [`ReferenceTable::execute_image_rm`]（`&mut self`・ディスク操作）。ガードを保持したまま `DerefMut`
+//!    越しに呼ぶ前提で、本モジュールは排他をかけない。
 //!
-//! 結果は 3 通りである。停止中のコンテナだけが参照するイメージに `--force` を付けるとタグだけを外す
-//! （`UntagOnly`。manifest・config・レイヤーは残し、そのコンテナの `start` に要る blob を欠かさない）。
-//! 無参照でタグも残らないイメージは `Delete` とし、在庫から manifest を外し、他の manifest と
-//! 共有せずリースも無い blob だけを消す。
+//! 結果は 3 通り。
+//! - 停止中のコンテナだけが参照するイメージに `--force`: タグだけを外す（`UntagOnly`。manifest・config・レイヤーは
+//!   残し、そのコンテナの `start` に要る blob を欠かさない）。
+//! - 無参照でタグも残らないイメージ: `Delete`。在庫から manifest を外し、他の manifest と共有せずリースも無い
+//!   blob だけを消す。manifest 本文はディスクに保存していない（config と layer の blob だけ）ため、manifest の
+//!   削除は在庫（テーブル）から外すことを指す。
 //!
-//! 競合: スナップショットの後にガードを取るまでの間に停止中のコンテナが起動しても、untag 経路は blob を
-//! 消さないのでデータを失わない。完全削除はガードの下でコンテナ参照が 0 件のときに限る。
+//! - 競合: スナップショットの後にガードを取るまでの間に停止中のコンテナが起動しても、untag 経路は blob を消さない
+//!   のでデータを失わない。完全削除はガードの下でコンテナ参照が 0 件のときに限る。
+//! - 完全削除の順序: 削除ジャーナルの永続化 → テーブル更新 → ファイル削除 → fsync → ジャーナル削除（`gc_journal`）。
+//!   途中で失敗・クラッシュしてもファイルが余分に残る側にだけ倒れ、次の `ImageStore::lock` が参照を数え直して
+//!   削除をやり直す。
+//! - 永続化: untag と manifest 除去は、blob を消す前に `@image-inventory.json` へ保存する（`inventory_persist`）。
+//!   保存に失敗したらテーブルを戻し、書いたジャーナルを片づけて、blob を 1 つも消さずにエラーを返す。
 //!
-//! 完全削除の順序は「削除ジャーナルの永続化 → テーブル更新 → ファイル削除 → fsync → ジャーナル削除」
-//! （`gc_journal`。#851）。途中で失敗・クラッシュしてもファイルが余分に残る側にだけ倒れ、次の
-//! `ImageStore::lock` が参照を数え直して削除をやり直す。
-//! manifest 本文はディスクに保存していない（config と layer の blob だけ）ため、manifest の削除は
-//! 在庫（テーブル）から外すことを指す。
-//!
-//! 永続化（#2380）: untag と manifest 除去は、blob を消す前に `@image-inventory.json` へ保存する
-//! （`inventory_persist`）。保存に失敗したらテーブルを戻し、書いたジャーナルを片づけて、blob を 1 つも
-//! 消さずにエラーを返す。
-//!
-//! 未実装（実装済みを装わない。REPAIR-3）: CLI の `image rm [--force]` 配線と `StateStore` からの
-//! スナップショット作成（#853 以降）。
-//!
-//! Docker の `rmi <tag>` はタグが複数あるイメージなら untag して成功するが、既定経路は OCI-7 に従い
-//! コンテナ参照があれば拒否する。pull リースは blob を守るもので manifest は守らないため、判定には
-//! 含めず、blob の削除時にだけ考慮する。
+//! Docker の `rmi <tag>` はタグが複数あるイメージなら untag して成功するが、既定経路は OCI-7 に従いコンテナ参照が
+//! あれば拒否する。pull リースは blob を守るもので manifest は守らないため、判定には含めず、blob の削除時にだけ
+//! 考慮する。CLI の `image rm [--force]` は `crates/cli` の `image` コマンドが `StateStore` からスナップショットを作って呼ぶ。
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -342,7 +336,7 @@ impl ReferenceTable {
     /// ストアのガードを保持したまま呼ぶ前提（排他はかけない）。拒否のときはテーブルもディスクも変えない。
     /// 完全削除は、`blobs` / `blobs/sha256` が symlink・非ディレクトリなら何も変えずに
     /// `FailedPrecondition` とする（`blobs` / `blobs/sha256` が root 配下の別マウントのときも同じ code で、
-    /// メッセージはマウント越え。#2701）。`ImageStore::lock` のガードの外の単体テーブルでは、本番ビルドは
+    /// メッセージはマウント越え）。`ImageStore::lock` のガードの外の単体テーブルでは、本番ビルドは
     /// `FailedPrecondition` で拒否する。blob のファイル削除の失敗はエラーにせず `undeleted_blobs` に載せる
     /// （テーブルは更新済みで、`Err` は「何も起きていない」と誤読させるため）。
     pub fn execute_image_rm_with(

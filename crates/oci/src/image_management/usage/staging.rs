@@ -1,11 +1,11 @@
-//! pull 中のステージング領域 `<root>/staging/<pull-id>/<hex>` の使用容量（OCI-7・TASK-183・#2222）。
+//! pull 中のステージング領域 `<root>/staging/<pull-id>/<hex>` の使用容量（OCI-7・TASK-183）。
 //!
-//! 配置は `pull` モジュール（#474）で確定済み。`ReferenceTable::disk_usage` が 1 階層だけ走査して
+//! 配置は `pull` モジュールが決める。`ReferenceTable::disk_usage` が 1 階層だけ走査して
 //! `DiskUsage::staging` に載せる（メタデータだけの走査なのでガードの内側でも軽い）。
 //!
 //! サイズの定義は blob キャッシュと同じ見かけのサイズ。書き込み途中の一時名も実使用量として含める
 //! （名前では絞らない）。キャッシュ側の `bytes` / `images.bytes` には混ぜない。
-//! 検査済み root の fd 起点で読む（#2695）。パス起点の実装（macOS・Windows 等）は従来どおり。
+//! 検査済み root の fd 起点で読む。パス起点の実装（macOS・Windows 等）も同じ集計になる。
 //! 所有者専用の領域なので、`stat` の失敗は `NotFound`（pull の完了と競合）以外は過少計上せず
 //! `Internal` で失敗させる（`scan_cache` と同じ方針）。
 
@@ -33,7 +33,7 @@ pub struct StagingUsage {
 /// `<root>/staging` を走査する。無ければ全 0、symlink・非ディレクトリは `FailedPrecondition`、
 /// エントリ数が `MAX_CACHE_SCAN_ENTRIES` を超えたら `ResourceExhausted`。
 ///
-/// 検査済み root の fd 起点で読む（#2695）。`staging` と各 `<pull-id>` は開いたディレクトリの fd から
+/// 検査済み root の fd 起点で読む。`staging` と各 `<pull-id>` は開いたディレクトリの fd から
 /// 辿り、stat と open の間に差し替えられた `<pull-id>`（symlink 等）は中へ降りず foreign に数える。
 pub(super) fn scan_staging(root: &RootHandle) -> Result<StagingUsage, OciError> {
     let dir = match root.open_subdir(STAGING_DIR_NAME) {

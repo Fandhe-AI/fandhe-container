@@ -1,50 +1,41 @@
-//! 再起動時のコンテナ参照の照合（OCI-7・TASK-183.8.2・MS-4・#854）。
+//! 再起動時のコンテナ参照の照合（OCI-7・TASK-183.8.2・MS-4）。
 //!
 //! create は「参照登録 → rootfs の使用 → 状態作成」の順に進むため、状態作成の前後でクラッシュすると
-//! `StateStore` に状態の無いコンテナ参照が参照テーブルに残り、manifest を GC から守り続け同じ ID の
-//! 再作成も塞ぐ。本ファイルの [`ImageStore::reconcile_container_refs`] は、状態の不在を確認できた
-//! 参照だけを外す。確認できない・判定不能の参照は残す（誤る方向を「余分に残す」側に限る。OCI-7）。
+//! `StateStore` に状態の無い参照が参照テーブルに残り、manifest を GC から守り続け同じ ID の再作成も塞ぐ。
+//! [`ImageStore::reconcile_container_refs`] は、状態の不在を確認できた参照だけを外す。確認できない・
+//! 判定不能の参照は残す（誤る方向を「余分に残す」側に限る。OCI-7）。
 //!
 //! # 役割と呼び出し元
 //!
-//! oci は core に依存できないため、`StateStore` を直接受けず、oci の内側で閉じた probe
-//! （[`ContainerStatePresence`] を返す呼び出し）を受ける。probe の本番実装（`StateStore::get` の結果の
-//! 写し方）と呼び出しの配線は oci と core の両方に依存する cli の担当（`crates/cli` の `ref_reconcile`。#2495）。
-//! 常駐デーモンの無い CLI（CORE-1）に「起動時に 1 回」は無いため、契機は (A) イメージつき create の
-//! core 呼び出し前（同じ参照キー 1 件）と (B) `image rm` が使用中で拒否したとき。進行中の create が無い
-//! ことは `create_gate.rs` のゲート排他（[`ImageStore::quiesce_container_creates`]）で保証し、本番では
-//! `reconcile_container_refs_quiesced` を使う。設計は `docs/design/container-ref-reconcile.md`。
+//! - oci は core に依存できないため、`StateStore` を直接受けず、oci の内側で閉じた probe（[`ContainerStatePresence`]
+//!   を返す呼び出し）を受ける。probe の本番実装と配線は cli の担当（`crates/cli` の `ref_reconcile`）。
+//! - 契機は (A) イメージつき create の core 呼び出し前（同じ参照キー 1 件）と (B) `image rm` が使用中で拒否した
+//!   とき（常駐デーモンの無い CLI〔CORE-1〕に「起動時に 1 回」は無い）。進行中の create が無いことは
+//!   `create_gate.rs` のゲート排他（[`ImageStore::quiesce_container_creates`]）で保証し、本番では
+//!   `reconcile_container_refs_quiesced` を使う。設計は `docs/design/container-ref-reconcile.md`。
+//! - 写し方: `Ok` は [`ContainerStatePresence::Present`]、`NotFound` は [`ContainerStatePresence::Absent`]、
+//!   それ以外のエラー（`Timeout`・`Internal`・`PermissionDenied`・Linux 以外の `Unimplemented` 等）は
+//!   [`ContainerStatePresence::Undetermined`]。probe の期限は `StateStore` 側が持つ（REPAIR-5）。
 //!
-//! 写し方の規約: `Ok` は [`ContainerStatePresence::Present`]、`NotFound` は
-//! [`ContainerStatePresence::Absent`]、それ以外のエラー（`Timeout`・`Internal`・`PermissionDenied`・
-//! Linux 以外の `Unimplemented` 等）は [`ContainerStatePresence::Undetermined`]。
-//! probe の期限は `StateStore` 側が持つ（REPAIR-5）。
-//!
-//! # 排他の規律と前提
+//! # 排他の規律
 //!
 //! ガードを保持したまま `StateStore` の操作を取らない（`store` の契約）ため、probe は排他の外で呼ぶ。
-//! 「排他下で参照を複製 → 排他の外で probe → 排他を取り直して、登録が複製時から変わっていない
-//! `Absent` だけを外す（compare-and-remove）」の 3 段で行い、外す処理は 1 回の排他区間でまとめる。
-//! 2 回目の排他取得が失敗したら何も外さずエラーを返す。
+//! 「排他下で参照を複製 → 排他の外で probe → 排他を取り直して、登録が複製時から変わっていない `Absent` だけを
+//! 外す（compare-and-remove）」の 3 段で、外す処理は 1 回の排他区間でまとめる。2 回目の排他取得が失敗したら
+//! 何も外さずエラーを返す。外した結果は最後に 1 回まとめてディスクへ保存し（`container_ref` の永続化の節）、
+//! 保存に失敗したら全部元へ戻してエラーを返す。
 //!
-//! # 確定・未確定の参照の扱い（#2315・#2345）
+//! # 確定・未確定の参照の扱い
 //!
-//! 参照は登録世代と確定・未確定の状態を持つ（`container_ref.rs` のモジュール doc）。比較は複製時の
-//! 世代と確定状態の一致で行うため、同じ ID が同じ manifest で登録し直されても（ABA）外さない。
-//!
+//! 比較は複製時の世代と確定状態の一致で行うため、同じ ID が同じ manifest で登録し直されても（ABA）外さない
+//! （`container_ref.rs` のモジュール doc）。
 //! - 確定済み参照が `Absent`: 状態の削除後に解除だけが落ちた残骸なので外す。
-//! - 未確定参照が `Absent`: 状態作成の前後で止まった create の残骸なので、`release_unbound_container_ref_if`
-//!   と同じ条件（未確定かつ世代一致）で外す。確定済みへ変わっていたら（`bind` が済んだ）外さない。
-//!   進行中の create が無いことは、ゲート排他（`create_gate.rs`）を取れた呼び出し元が保証する。
-//! - `Present` は確定・未確定とも残す（未確定のまま状態がある場合は `bind` 前のクラッシュで、
-//!   余分に残す側に誤るだけで GC は参照数に数える。確定へは昇格しない〔オーナー確認待ち。#2495〕。
-//!   状態の削除後は「未確定かつ `Absent`」になり回収される）。
-//!
-//! 前提: 未確定参照を外す呼び出しはゲート排他の下（`*_quiesced` 入口）に限る。
-//! 結果のログ出力も配線側の担当で、ここでは操作種別を増やさない。
-//!
-//! 外した結果は最後に 1 回まとめてディスクへ保存する（#2341。`container_ref` の永続化の節）。保存に失敗したら
-//! 全部元へ戻してエラーを返す。
+//! - 未確定参照が `Absent`: 止まった create の残骸なので、`release_unbound_container_ref_if` と同じ条件（未確定かつ
+//!   世代一致）で外す。確定済みへ変わっていたら（`bind` が済んだ）外さない。呼び出しはゲート排他の下
+//!   （`*_quiesced` 入口）に限る。
+//! - `Present` は確定・未確定とも残す。未確定のまま状態がある場合は `bind` 前のクラッシュで、GC は参照数に数える
+//!   （余分に残す側に誤るだけ）。確定へは昇格しない（オーナー確認待ち。#2495）。状態の削除後は「未確定かつ
+//!   `Absent`」になり回収される。
 
 use super::{ContainerRefEntry, ContainerRefId, ImageStore};
 use crate::error::OciError;
@@ -154,7 +145,7 @@ impl ImageStore {
     }
 }
 
-// Windows ホストは設計上 `ImageStore` を開けない（#4333・#2428 案 C。拒否は store.rs の試験が照合）ため unix に限る。
+// Windows ホストは設計上 `ImageStore` を開けない（#4333。拒否は store.rs の試験が照合）ため unix に限る。
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

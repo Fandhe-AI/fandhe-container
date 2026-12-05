@@ -1,35 +1,35 @@
-//! `image tag` の操作入口（OCI-7・TASK-183.4・MS-4・#479）。
+//! `image tag` の操作入口（OCI-7・TASK-183.4・MS-4）。
 //!
 //! タグの新規付与と付け替えを、ソース（既存タグまたは manifest digest）の解決・在庫の存在確認・
 //! タグ登録までを 1 つの排他区間で行う。`image prune` が削除を確定させた直後の manifest に、
 //! 並行した `tag` が付く競合（TOCTOU）を防ぐのが目的で、確認と登録の間に他の変更を割り込ませない。
 //!
 //! 呼び出し文脈: 正規の入口は `ImageStore::tag_image`（排他を取ってから本処理を呼ぶ）。
-//! 将来の CLI（`image tag`）と CRI の ImageService がここを通る。`ReferenceTable::tag_image` は
+//! CLI（`image tag`）と CRI の ImageService がここを通る。`ReferenceTable::tag_image` は
 //! 呼び出し側が `ImageStoreGuard` を保持している前提で、本モジュールは排他をかけない
 //! （`remove` と同じ契約）。
 //!
 //! 契約: 失敗（ソース不在・在庫に無い manifest）の経路ではテーブルを変えない。ロック待ちの期限切れは
-//! `Timeout`（REPAIR-5）、毒化したストアは `Internal`（fail-closed。#473）。
+//! `Timeout`（REPAIR-5）、毒化したストアは `Internal`（fail-closed）。
 //!
 //! 件数の上限: テーブル全体のタグ件数は [`MAX_TAG_REFS`] を超えない。検査は書き込み側
 //! （`ReferenceTable::register_tag`）で行い、新規キーだけを拒否する（`ResourceExhausted`）。
-//! 既存タグの付け替えと再付与は上限に達していても通す（#2316）。
+//! 既存タグの付け替えと再付与は上限に達していても通す。
 //!
-//! 永続化（#2380）: タグの付与・付け替えは、排他区間の root が設定されたテーブル（`ImageStore::lock` の
+//! 永続化: タグの付与・付け替えは、排他区間の root が設定されたテーブル（`ImageStore::lock` の
 //! ガード）では `@image-inventory.json` へ保存してから結果を返す。変わらない結果（`Unchanged`）とエラーでは
 //! 書かない。保存に失敗したらテーブルを戻してエラーを返す（`inventory_persist`）。
-//! CLI 配線は `fandhe-container-cli` の `image tag`（#2316）。
+//! CLI 配線は `fandhe-container-cli` の `image tag`。
 
 use super::{ImageStore, ReferenceTable, TagKey};
 use crate::error::{OciError, OciErrorCode};
 use crate::instrument::{OciOpKind, OciOpRecorder, record_oci_op};
 use crate::reference::Digest;
 
-/// テーブル全体のタグ件数の上限（#2316・OCI-7）。
+/// テーブル全体のタグ件数の上限（OCI-7）。
 ///
-/// コンテナ参照の上限 `MAX_CONTAINER_REFS`（#2352）と同じ値に揃えた。`TagKey` 1 件は検証済みの
-/// host・repository・tag の文字列で 1 KiB 未満のため、最大でも十数 MiB に収まる。永続化（#2380）の
+/// コンテナ参照の上限 `MAX_CONTAINER_REFS` と同じ値に揃えた。`TagKey` 1 件は検証済みの
+/// host・repository・tag の文字列で 1 KiB 未満のため、最大でも十数 MiB に収まる。永続化の
 /// 読み込み側も同じ定数で検査する。
 pub const MAX_TAG_REFS: usize = 16_384;
 
@@ -166,7 +166,7 @@ mod tests {
     use crate::instrument::OciOpOutcome;
     use crate::instrument::testing::Collect;
     use crate::reference::{RegistryHost, Repository, Tag};
-    // Windows ホストは設計上 `ImageStore` を開けない（#4333・#2428 案 C。拒否は store.rs の試験が照合）ため、
+    // Windows ホストは設計上 `ImageStore` を開けない（#4333。拒否は store.rs の試験が照合）ため、
     // ストアを開く試験とその補助だけを unix に限る（テーブルだけの試験は全 OS で回す）。
     #[cfg(unix)]
     use std::fs;

@@ -1,50 +1,42 @@
-//! 検査済みのイメージストア root を指すハンドル（OCI-7・SEC-1・REPAIR-3・#2638）。
+//! 検査済みのイメージストア root を指すハンドル（OCI-7・SEC-1・REPAIR-3）。
 //!
 //! # 役割と呼び出し元
 //!
-//! `ImageStore::lock` / create ゲートの入口は `reverify_root` で root の差し替えを検出して拒否する（#2547）。
-//! ただし検査から使用までの間に root が別のディレクトリへ差し替えられると、`self.root` からパスを組み
-//! 直す操作は差し替え後のディレクトリへ届く（TOCTOU）。本モジュールは、`ImageStore::open` が検査した
-//! root を開いたまま持ち、排他区間の中の永続化操作（`@lock`・`@container-refs.json`・
-//! `@image-inventory.json`・`@gc-pending.json` とその一時ファイル・`blobs/sha256/<hex>` の削除）を
-//! その fd 起点の `openat2` / `*at` に閉じ込める。差し替えが起きても書き込み・削除は検査済みの実体にだけ
-//! 届き、差し替え後のディレクトリには何も書かず何も消さない（入口の検出と区間内の閉じ込めの 2 層）。
-//! 読み取り専用の集計（`usage*`。件数・サイズ・staging・展開後サイズ）も同じ fd 起点の `open_blob_dir` /
-//! `open_subdir` / `stat` / `entries` / `open_file` で行い、検査済みの実体にだけ届く（#2695）。
-//! 呼び出し元は `store`（open・lock・create ゲート）・`container_ref_persist`・`inventory_persist`・
-//! `gc_journal`・`remove`・`prune`・`usage`。名前は定数か検証済みの hex の 1 コンポーネントに限る
-//! （外部入力からパスを組まない。`sys::at::component_cstring` が入口で再検証する）。
+//! `ImageStore::lock` / create ゲートの入口は `reverify_root` で root の差し替えを検出して拒否する。ただし検査から
+//! 使用までの間に root が別のディレクトリへ差し替えられると、`self.root` からパスを組み直す操作は差し替え後の
+//! ディレクトリへ届く（TOCTOU）。本モジュールは `ImageStore::open` が検査した root を開いたまま持ち、排他区間の中の
+//! 永続化操作（`@lock`・`@container-refs.json`・`@image-inventory.json`・`@gc-pending.json` とその一時ファイル・
+//! `blobs/sha256/<hex>` の削除）をその fd 起点の `openat2` / `*at` に閉じ込める。差し替えが起きても書き込み・削除は
+//! 検査済みの実体にだけ届き、差し替え後には何も書かず何も消さない（入口の検出と区間内の閉じ込めの 2 層）。
+//! 読み取り専用の集計（`usage*`）も同じ fd 起点で行う。
+//! - 呼び出し元: `store`（open・lock・create ゲート）・`container_ref_persist`・`inventory_persist`・`gc_journal`・
+//!   `remove`・`prune`・`usage`。
+//! - 名前は定数か検証済みの hex の 1 コンポーネントに限る（外部入力からパスを組まない。`sys::at::component_cstring`
+//!   が入口で再検証する）。
 //!
 //! # 方式と `cfg` の局所化
 //!
 //! `cfg` は本モジュールの中だけに置き、永続化モジュールには `cfg(target_os)` / `cfg(target_arch)` を書かない。
-//!
 //! - Linux の x86_64 / aarch64: root の fd を `OwnedFd` で持つ。名前の解決は
 //!   `RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV` 付きの `openat2` で行い、
 //!   最後の要素も `O_NOFOLLOW` で辿らない。`openat2`（Linux 5.6 以降）が使えない環境（`ENOSYS`・seccomp による
 //!   `EPERM`）では `ImageStore::open` が `Unimplemented` で拒否し、パス起点へは縮退しない（fail-closed）。
 //!   root 配下の別マウントは `RESOLVE_NO_XDEV` の `EXDEV` で拒否し、`FailedPrecondition` と固定メッセージ
-//!   （[`MOUNT_CROSSING_MESSAGE`]）に写す（対応外。#2701・`docs/design/image-store-root-trust.md` 3-d）。
-//! - macOS: 正規パスを持つ従来のパス起点の実装で、差し替えは入口の再検査だけで検出する。
-//!   macOS は本番経路が `ImageStore::open` に届かず（cli の `non_linux_failure`）、`openat` 系の定数・FFI・
-//!   libc 照合を足す根拠が無い。
-//! - Windows: ホストでは `ImageStore::open` が設計上の恒久拒否（#2428 の案 C・#4333）のため、この実装には到達しない。
-//!   Windows 専用の実装は持たない（#4377 で削除）。`cfg(not(unix))` に残るのは、macOS と共有するパス起点の実装を
-//!   Windows ターゲットでも型検査・構築するための shim だけ（検査なしの単体テーブルの読み取り専用 API と試験が使う）。
-//! - Linux の他アーキテクチャ: `sys::at` の定数・番号を確かめていないため、パス起点へ縮退せず
-//!   `Unimplemented` で拒否する（`layer::anchored` と同じ fail-closed。#2701）。
+//!   （[`MOUNT_CROSSING_MESSAGE`]）に写す（対応外。`docs/design/image-store-root-trust.md` 3-d）。
+//! - macOS: パス起点の実装で、差し替えは入口の再検査だけで検出する（本番経路が `ImageStore::open` に届かず、cli の
+//!   `non_linux_failure`、`openat` 系の定数・FFI・libc 照合を足す根拠が無い）。
+//! - Windows: ホストでは `ImageStore::open` が設計上の恒久拒否（#4333）のため到達せず、専用の実装は持たない。
+//!   `cfg(not(unix))` に残るのは、macOS と共有するパス起点の実装を Windows ターゲットでも型検査・構築するための
+//!   shim だけ（検査なしの単体テーブルの読み取り専用 API と試験が使う）。
+//! - Linux の他アーキテクチャ: `sys::at` の定数・番号を確かめていないため、パス起点へ縮退せず `Unimplemented` で
+//!   拒否する（`layer::anchored` と同じ fail-closed）。
 //!
-//! # 移していない操作（実装済みを装わない。REPAIR-3）
+//! # fd 起点にした pull 経路
 //!
-//! `pull` / `pull_recovery` の staging・公開・回収は `staging` 子モジュールの `StagingDir` / `PullDir` と
-//! `BlobDir` 経由で fd 起点へ移した（#2694）。Windows ホストは `ImageStore::open` で恒久拒否のため pull の経路に到達せず、Windows 専用の `PullDir` は持たない（#4181 は not planned・#4377）。根拠と追跡 issue は
-//! `docs/design/image-store-root-trust.md` の論点 3 を参照。
-//!
-//! - fetcher（`RegistryClient::fetch_blob`）の書き込み先も fd 起点である（#2765）。`PullSession::open_staged_blob`
-//!   が pull ディレクトリの fd から `<hex>.part` を開いた `StagedBlobWriter` を返し、パスは受け取らない。
-//!   検証後の読み取りも `PullSession::open_verified_staged_blob` が fd 起点で開いたハンドルを渡し、パスで返す API は無い（#2893）。
-//!   リース済みの既存 blob の読み取りも `PullSession::open_leased_blob` が `blobs/sha256` を root の fd から開き直して渡す（#4179）。
-//!   展開先 `unpack/` の作成・展開・記録・公開元・後始末も `PullDir` の fd 起点（`create_unpack_dir`・`UnpackDir`）で行う（#4180）。
+//! `pull` / `pull_recovery` の staging・公開・回収は `staging` 子モジュールの `StagingDir` / `PullDir` / `BlobDir`
+//! 経由で fd 起点。fetcher の書き込み先（`PullSession::open_staged_blob` の `StagedBlobWriter`）・検証後の読み取り
+//! （`open_verified_staged_blob`）・リース済み blob の読み取り（`open_leased_blob`）・展開先 `unpack/`
+//! （`create_unpack_dir`・`UnpackDir`）もパスを受け渡さない。根拠は `docs/design/image-store-root-trust.md` の論点 3。
 
 mod staging;
 
@@ -71,7 +63,7 @@ pub(crate) fn mount_crossing() -> OciError {
 }
 
 /// fd 起点の I/O の失敗を OCI のエラーへ写す。`EXDEV`（`CrossesDevices`）は `mount_crossing()`、
-/// それ以外は `fallback()`（各呼び出し元の従来の code・文言）。
+/// それ以外は `fallback()`（各呼び出し元の code・文言）。
 ///
 /// `EXDEV` は fd 起点の `openat2`（`RESOLVE_NO_XDEV`）以外では通常 `rename` の別デバイスでも起きるが、
 /// 本ストアの rename は同一ディレクトリ内に限るため、どちらでも「root 配下の別マウント」を意味する。
@@ -147,7 +139,7 @@ impl RootHandle {
     /// root がストアのパスから切り離されて（unlink 済みで）いないことを fd の fstat で確かめる。
     ///
     /// 開いた fd は unlink 後も inode を指し続けるため、確定（rename・成功の返却）の直前に呼び、
-    /// 到達できないディレクトリへの永続化を成功と報告しない（OCI-7・SEC-1・#2696）。Linux の
+    /// 到達できないディレクトリへの永続化を成功と報告しない（OCI-7・SEC-1）。Linux の
     /// ディレクトリは rmdir で `st_nlink` が 0 になる。移動（rename）では 0 にならず、fd 起点の実装は
     /// 設計どおり移動後も検査済みの実体に書く。unix 以外はパス起点で、消えていれば操作自体が失敗するため
     /// 何も検査しない（Windows は同等の確認を持たない）。
@@ -662,7 +654,7 @@ mod imp {
         pub(crate) fn open_file(&self, name: &str) -> Result<Option<File>, OciError> {
             let n = at::component_cstring(OsStr::new(name)).map_err(crate::layer::map_io_error)?;
             // 開く前に O_PATH の fstat で種類を確かめる。socket・デバイスを読み取りで開くと ENXIO 等で
-            // 失敗し集計全体が落ちる（従来の lstat 先行と同じく、通常ファイル以外は開かず欠損扱い）。
+            // 失敗し集計全体が落ちるため、通常ファイル以外は開かず欠損扱いにする（lstat 先行と同じ）。
             match self.stat(name) {
                 Ok(Some(m)) if m.is_file() => {}
                 Ok(_) => return Ok(None),
@@ -794,7 +786,7 @@ mod imp {
 }
 
 // ---------------------------------------------------------------------------
-// その他の unix と Windows: パス起点（従来の実装）
+// その他の unix と Windows: パス起点の実装
 // ---------------------------------------------------------------------------
 #[cfg(not(all(
     target_os = "linux",

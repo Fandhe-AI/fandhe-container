@@ -1,4 +1,4 @@
-//! イメージつき create の「進行中」を表すイメージストア単位のゲート（OCI-7・OCI-5・CORE-1・#2495）。
+//! イメージつき create の「進行中」を表すイメージストア単位のゲート（OCI-7・OCI-5・CORE-1）。
 //!
 //! # 役割と呼び出し元
 //!
@@ -173,7 +173,7 @@ impl ImageStore {
     }
 }
 
-// Windows ホストは設計上 `ImageStore` を開けない（#4333・#2428 案 C。拒否は store.rs の試験が照合）ため unix に限る。
+// Windows ホストは設計上 `ImageStore` を開けない（#4333。拒否は store.rs の試験が照合）ため unix に限る。
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

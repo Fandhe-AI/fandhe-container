@@ -3,43 +3,39 @@
 //!
 //! # 役割と呼び出し元
 //!
-//! core のライフサイクル（`create` / `delete`）は oci に依存できないため、core 側のトレイト
-//! `ContainerImageRefs` を満たすアダプタ（oci と core の両方に依存する上位 crate。後続）が
-//! 本ファイルの [`ImageStore::register_container_ref`] / [`ImageStore::release_container_ref`] を呼ぶ。
-//! 各呼び出しは内側で [`ImageStore::lock`]（期限つき。REPAIR-5）を取り、返る前に解放する。
+//! core のライフサイクルは oci に依存できないため、core 側のトレイト `ContainerImageRefs` を満たす
+//! アダプタ（上位 crate。後続）が [`ImageStore::register_container_ref`] / [`ImageStore::release_container_ref`]
+//! を呼ぶ。各呼び出しは内側で [`ImageStore::lock`]（期限つき。REPAIR-5）を取り、返る前に解放する。
 //! `StateStore` の操作や start の所有ロックをまたいで排他を持たないため、デッドロックの経路を作らない。
 //!
-//! # 未確定・確定と登録世代（#2315・core の `ContainerImageRefs` の契約）
+//! # 未確定・確定と登録世代
 //!
-//! 登録は未確定で入り、[`ImageStore::bind_container_ref`]（create の状態作成の成功直後）で確定する。
-//! 世代は新規登録ごとに採番され、外して登録し直しても過去の値を再発行しない。世代の比較と解除は
-//! [`ImageStore::release_container_ref_if`] が 1 回の排他の中で行う。
+//! - 登録は未確定で入り、[`ImageStore::bind_container_ref`]（create の状態作成の成功直後）で確定する。
+//! - 世代は新規登録ごとに採番され、外して登録し直しても再発行しない。比較と解除は
+//!   [`ImageStore::release_container_ref_if`] が 1 回の排他の中で行う。
 //!
-//! # 未確定参照の回収と #854 との分担
+//! # 未確定参照の回収
 //!
-//! 状態作成の曖昧な失敗（`Internal`・`Timeout`）で未確定のまま残った参照は、ID 指定の delete では外れず、
-//! 同じ ID の再作成を `AlreadyExists` で塞ぐ。これを外す部品が [`ImageStore::release_unbound_container_ref_if`]
-//! （未確定かつ世代一致のときだけ外す）。呼び出し元は「その ID の create が進行中でない」ことを保証できる
-//! 場合だけに限る。保証は create ゲート（`create_gate.rs`。#2495）の排他で与え、本番では
-//! `release_unbound_container_ref_quiesced` / `reconcile_container_refs_quiesced` を使う。起動点は cli の
-//! 契機 A・B（`docs/design/container-ref-reconcile.md`）で、順序は「進行中の create が無いことの保証 →
-//! `StateStore` で状態が無いことを確認 → `unbound_containers` で読んだ世代つきで回収」とする。
-//! `register` 時に未確定を置き換えない理由は、並行する同じ ID の create の未確定参照と区別できるのが
-//! 世代だけで、競合側のロールバック（ID 指定の `release`）が勝った側の参照を外しうるため。
+//! - 状態作成の曖昧な失敗（`Internal`・`Timeout`）で未確定のまま残った参照は、ID 指定の delete では外れず、
+//!   同じ ID の再作成を `AlreadyExists` で塞ぐ。[`ImageStore::release_unbound_container_ref_if`] が
+//!   未確定かつ世代一致のときだけ外す。
+//! - 呼び出し元は「その ID の create が進行中でない」ことを保証できる場合だけに限る。保証は create ゲート
+//!   （`create_gate.rs`）の排他で与え、本番では `release_unbound_container_ref_quiesced` /
+//!   `reconcile_container_refs_quiesced` を使う（起動点・順序は `docs/design/container-ref-reconcile.md`）。
+//! - `register` 時に未確定を置き換えないのは、並行する同じ ID の create の未確定参照と区別できるのが世代だけで、
+//!   競合側のロールバック（ID 指定の `release`）が勝った側の参照を外しうるため。
 //!
-//! # 永続化（#2341）
+//! # 永続化
 //!
-//! コンテナ参照のエントリと世代カウンタは、変更する入口が排他の中で `container_ref_persist` へ保存してから
-//! 結果を返す（変更 → 保存 → 失敗したら元へ戻して保存のエラーを返す）。返した世代を含む状態は
-//! 保存済みなので、ディスク上のカウンタは発行済みのどの世代よりも大きい。何も変わらない結果
-//! （`AlreadyRegistered`・`NotRegistered`・エラー）では書かない。保存の最後の親ディレクトリ `fsync` だけが
-//! 失敗した場合は、ディスクは新しい状態でメモリは戻り、呼び出し元はエラーを受け取る。次の排他取得で
-//! ディスクの内容に揃い、誤りは「余分に残す」側（未確定の参照が残る・外れているのに解除がエラー）に限り、
-//! 世代は再発行しない。永続化されるのはこれらの入口を通った変更だけで、ガードから
-//! `ReferenceTable::register_container` 等を直接呼んだ変更は保存されない（ファイルがあれば次の排他取得で
-//! 上書きされる。試験と `with_table` の種入れ用の口）。manifest・タグ・リースは別ファイル `@image-inventory.json` に永続化する（#2380。`inventory_persist`）。
-//!
-//! 排他の取得は `AcquireImageStoreLock` として記録済みなので、ここでは別の操作種別を増やさない。
+//! - 変更する入口は排他の中で `container_ref_persist` へ保存してから返す（変更 → 保存 → 失敗したら元へ戻して
+//!   保存のエラーを返す）。ディスク上の世代カウンタは発行済みのどの世代よりも大きい。何も変わらない結果
+//!   （`AlreadyRegistered`・`NotRegistered`・エラー）では書かない。
+//! - 保存の最後の親ディレクトリ `fsync` だけが失敗した場合、ディスクは新しい状態でメモリは戻り、呼び出し元は
+//!   エラーを受け取る。次の排他取得でディスクに揃い、誤りは「余分に残す」側（未確定の参照が残る・外れているのに
+//!   解除がエラー）に限り、世代は再発行しない。
+//! - ガードから `ReferenceTable::register_container` 等を直接呼んだ変更（試験と `with_table` の種入れ用）は
+//!   保存されず、ファイルがあれば次の排他取得で上書きされる。manifest・タグ・リースは別ファイル
+//!   `@image-inventory.json`（`inventory_persist`）。
 
 use super::container_ref_persist::{ContainerPortion, MAX_CONTAINER_REFS, save_container_refs};
 use super::{ContainerRefGeneration, ContainerRefId, ImageStore, ImageStoreGuard};
@@ -206,7 +202,7 @@ impl ImageStore {
     }
 }
 
-// Windows ホストは設計上 `ImageStore` を開けない（#4333・#2428 案 C。拒否は store.rs の試験が照合）ため unix に限る。
+// Windows ホストは設計上 `ImageStore` を開けない（#4333。拒否は store.rs の試験が照合）ため unix に限る。
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

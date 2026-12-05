@@ -1,40 +1,33 @@
-//! `image ls` / `system df` 相当の集計 API（OCI-7・TASK-183.3・MS-4・#478）。
+//! `image ls` / `system df` 相当の集計 API（OCI-7・TASK-183.3・MS-4）。
 //!
-//! 参照テーブル（`ReferenceTable`）が持つ manifest 構成とタグを、ローカルキャッシュ
-//! （`<root>/blobs/sha256/<hex>`。cri の `image_pull` と同じ配置）の実ファイルと突き合わせ、
-//! 一覧の行（repository・tag・digest・サイズ）と使用容量を返す。参照テーブルはサイズを持たないため、
-//! サイズはここで blob ファイルを（symlink を辿らず）stat して求める。
+//! 参照テーブル（`ReferenceTable`）が持つ manifest 構成とタグを、ローカルキャッシュ（`<root>/blobs/sha256/<hex>`。
+//! cri の `image_pull` と同じ配置）の実ファイルと突き合わせ、一覧の行（repository・tag・digest・サイズ）と使用容量を
+//! 返す。参照テーブルはサイズを持たないため、サイズはここで blob ファイルを（symlink を辿らず）stat して求める。
 //!
-//! 読み取りはすべて検査済み root の fd（`RootHandle`。#2638）起点で行う（#2695）。Linux の x86_64 / aarch64 では
-//! `openat2` で root の外・symlink・マウントへ出ず、検査後に root が差し替えられても数えるのは検査済みの実体だけ。
-//! 他の OS は従来どおりパス起点で、差し替えは入口の再検査（`ImageStore::lock`）だけで検出する。排他区間の中で
-//! 区間の root と別のディレクトリを指すパスは `InvalidArgument` で拒否する（`root_handle_for`）。
+//! - 読み取り: すべて検査済み root の fd（`RootHandle`）起点。Linux の x86_64 / aarch64 では `openat2` で root の外・
+//!   symlink・マウントへ出ず、検査後に root が差し替えられても数えるのは検査済みの実体だけ。他の OS はパス起点で、
+//!   差し替えは入口の再検査（`ImageStore::lock`）だけで検出する。排他区間の中で区間の root と別のディレクトリを
+//!   指すパスは `InvalidArgument` で拒否する（`root_handle_for`）。
+//! - 呼び出し文脈: 読み取り専用で、削除も書き込みもしない。呼び出し側が `ImageStoreGuard` を保持したまま、ガードの
+//!   `Deref` 越しに呼ぶ前提で、本モジュールは排他をかけない（`remove` と同じ契約。ガードなしでテーブルを読む経路は
+//!   公開 API に無い）。参照テーブルに未登録のもの（pull 中のステージング）は一覧に現れない（OCI-7）。
+//! - サイズの定義: キャッシュ上の blob ファイルの見かけのサイズ（圧縮済みのバイト数）。3 OS 共通の API で取れ、
+//!   フィクスチャの既知合計と一致するため、割り当てブロック数は使わない。digest 検証を兼ねない。
+//!   圧縮済みのバイト数（`ImageUsage::bytes`・`CacheUsage::bytes`）と展開後サイズ・コンテナの容量は別の項目で、
+//!   足し合わせない。
 //!
-//! 呼び出し文脈: 読み取り専用で、削除も書き込みもしない。テーブルとキャッシュの整合を取るため、
-//! 呼び出し側が `ImageStoreGuard`（#473）を保持したまま、ガードの `Deref` 越しに呼ぶ前提で、本モジュールは排他をかけない
-//! （`remove` と同じ契約。ガードなしでテーブルを読む経路は公開 API に無い）。
-//! 参照テーブルに未登録のもの（pull 中のステージング）は一覧に現れない（公開完了まで見えない。OCI-7）。
+//! 他の使用容量:
+//! - ステージング（`<root>/staging/<pull-id>/`）は `disk_usage` が `DiskUsage::staging` に載せる（`staging` サブモジュール）。
+//! - コンテナ（bundle・rootfs）は core の領域で oci は core に依存しないため、core の `measure_container_usage` の結果を
+//!   呼び出し側が [`ContainersUsage`] に写して [`DiskUsage::with_containers`] で合成する。
+//! - 展開後サイズは重いので `disk_usage` に含めず、`expanded_size_plan`（ガードの内側）と `ExpandedSizePlan::measure`
+//!   （ガードの外）の二段階 API で取り、[`DiskUsage::with_expanded`] で合成する（`expanded` サブモジュール）。
+//!   containers・展開後の計測は `ImageStoreGuard` を持ったまま行わない（他の操作が Timeout する。REPAIR-5）。
+//!   手順は「ガードの外で core を計測 → ガードの内側で `disk_usage` と plan → ガードの外で `measure`」。
 //!
-//! サイズの定義: キャッシュ上の blob ファイルの見かけのサイズ（圧縮済みのバイト数）。
-//! 3 OS 共通の API で取れ、フィクスチャの既知合計と一致するため、割り当てブロック数は使わない。
-//! 報告するサイズは digest 検証を兼ねない（内容の検証済みを装わない）。
-//!
-//! ステージング（`<root>/staging/<pull-id>/`）の使用容量は `disk_usage` が `DiskUsage::staging` に載せる
-//! （`staging` サブモジュール。#2222）。コンテナ（bundle・rootfs）は core の領域で oci は core に依存しないため、
-//! core の `measure_container_usage` の結果を呼び出し側が [`ContainersUsage`] に写して
-//! [`DiskUsage::with_containers`] で合成する。展開後サイズは重いので `disk_usage` には含めず、
-//! `expanded_size_plan`（ガードの内側）と `ExpandedSizePlan::measure`（ガードの外）の二段階 API で取り、
-//! [`DiskUsage::with_expanded`] で合成する（`expanded` サブモジュール）。containers・展開後の計測は
-//! `ImageStoreGuard` を持ったまま行わない（他の操作が Timeout する。REPAIR-5）。
-//! 手順は「ガードの外で core を計測 → ガードの内側で `disk_usage` と plan → ガードの外で `measure`」。
-//!
-//! 圧縮済みのバイト数（`ImageUsage::bytes`・`CacheUsage::bytes`）と展開後サイズ・コンテナの容量は別の項目で、足し合わせない。
-//!
-//! 未実装（実装済みを装わない。REPAIR-3）: CLI 経路（`image ls` / `system df` のサブコマンド。#2221）、
-//! 展開後サイズ・staging 走査の計装（#2223）。
-//!
-//! 計装（REPAIR-4）: `list_images_with` / `disk_usage_with` が `OciOpRecorder` へ成功・失敗と
-//! 所要時間を渡す。`list_images` / `disk_usage` は何も記録しない `NoopOciOpRecorder` 版。
+//! 未実装（REPAIR-3）: 展開後サイズ・staging 走査の計装（#2223）。計装（REPAIR-4）は `list_images_with` /
+//! `disk_usage_with` が `OciOpRecorder` へ成功・失敗と所要時間を渡す。`list_images` / `disk_usage` は何も記録しない
+//! `NoopOciOpRecorder` 版。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -260,7 +253,7 @@ impl ReferenceTable {
     /// `blobs` / `blobs/sha256` が symlink・非ディレクトリなら `system df` と同様に辿らず
     /// `FailedPrecondition`（存在しない場合は全 blob が欠損扱い）。
     ///
-    /// 排他区間の中で `root` が区間の root と別のディレクトリなら `InvalidArgument`（#2695。読み取りは検査済み
+    /// 排他区間の中で `root` が区間の root と別のディレクトリなら `InvalidArgument`（読み取りは検査済み
     /// root の fd 起点で行う）。
     pub fn list_images(&self, root: &Path) -> Result<ImageList, OciError> {
         self.list_images_with(&NoopOciOpRecorder, root)

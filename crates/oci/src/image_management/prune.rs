@@ -1,32 +1,26 @@
-//! `image prune` の本体（OCI-7・TASK-183.7・MS-4・#476）。
+//! `image prune` の本体（OCI-7・TASK-183.7・MS-4）。
 //!
 //! どのタグからも、どのコンテナ（実行中・停止中を問わない）からも参照されていないイメージ（manifest）と、
-//! それだけが使っていたレイヤー・config の blob を回収する。判定の正の情報源は [`ReferenceTable`] だけで、
-//! `StateStore` は使わない。テーブルはコンテナの状態を持たないため、コンテナ参照が 1 件でもあれば
-//! 状態を区別せず保護する（fail-closed）。停止中コンテナが参照するイメージは `start` に必要なため残る。
+//! それだけが使っていたレイヤー・config の blob を回収する。判定の正の情報源は [`ReferenceTable`] だけで
+//! `StateStore` は使わない。テーブルはコンテナの状態を持たないため、コンテナ参照が 1 件でもあれば状態を区別せず
+//! 保護する（fail-closed）。停止中コンテナが参照するイメージは `start` に必要なため残る。
 //!
-//! 呼び出し文脈: 呼び出し側が `ImageStoreGuard`（#473）を保持したまま、ガードの `DerefMut` 越しに呼ぶ。
-//! 本モジュールは排他をかけない（`remove` / `usage` と同じ契約）。判定はその排他区間の内側で数え直す。
+//! - 呼び出し文脈: 呼び出し側が `ImageStoreGuard` を保持したまま、ガードの `DerefMut` 越しに呼ぶ。本モジュールは
+//!   排他をかけず（`remove` / `usage` と同じ契約）、判定はその排他区間の内側で数え直す。
+//! - 候補（`usage` の `reclaimable_bytes` と一致する）: 削除する manifest = タグもコンテナ参照も 0 件のもの
+//!   （pull リースは blob だけを守る）。削除する blob = その構成 blob のうち、残る manifest の構成にも pull リースにも
+//!   入っていないもの。共有とリースの両方に当たる blob は `kept_shared_blobs` に分類する。
+//! - 実行順序: 削除ジャーナル（`gc_journal`）を永続化 → テーブルから manifest を外す → blob ファイルを消す →
+//!   `blobs/sha256` を fsync → ジャーナルを削除。途中で失敗・クラッシュしてもファイルが余分に残る側にだけ誤り、
+//!   次の `ImageStore::lock` が参照を数え直して削除をやり直す。失敗した blob があっても全体は失敗させず
+//!   `undeleted_blobs` に載せる。
+//! - 永続化: manifest の除去は blob を消す前に `@image-inventory.json` へ保存する（`inventory_persist`）。保存に
+//!   失敗したらテーブルを戻し、書いたジャーナルを片づけて、blob を 1 つも消さずにエラーを返す。
+//! - 検査: `blobs` / `blobs/sha256` が symlink・非ディレクトリなら何も変えず `FailedPrecondition`。blob は
+//!   `symlink_metadata` で調べ、通常ファイルだけを消す（symlink は辿らず触らない）。
 //!
-//! 候補の定義（`usage` の `reclaimable_bytes` と一致する）:
-//! 1. 削除する manifest = タグもコンテナ参照も 0 件の manifest（pull リースは blob だけを守る）。
-//! 2. 削除する blob = 上記 manifest の構成 blob のうち、残る manifest の構成にも pull リースにも入っていないもの。
-//!    共有とリースの両方に当たる blob は `kept_shared_blobs` に分類する。
-//!
-//! 実行順序: 削除ジャーナル（`gc_journal`。#851）を永続化し、テーブルから manifest を外し、blob ファイルを
-//! 消し、`blobs/sha256` を fsync してジャーナルを削除する。途中で失敗・クラッシュしてもファイルが
-//! 余分に残る側にだけ誤り、次の `ImageStore::lock` が参照を数え直して削除をやり直す。失敗した blob があっても全体は失敗させず `undeleted_blobs` に載せる。
-//! `blobs` / `blobs/sha256` が symlink・非ディレクトリなら何も変えず `FailedPrecondition`。
-//! blob は `symlink_metadata` で調べ、通常ファイルだけを消す（symlink は辿らず触らない）。
-//!
-//! 永続化（#2380）: manifest の除去は、blob を消す前に `@image-inventory.json` へ保存する
-//! （`inventory_persist`）。保存に失敗したらテーブルを戻し、書いたジャーナルを片づけて、blob を 1 つも
-//! 消さずにエラーを返す。
-//!
-//! CLI は `image prune`（#2384。実行前に契機 B の参照照合を行う）。
-//!
-//! 未実装（実装済みを装わない。REPAIR-3）: どの構成にも入っていない
-//! 未登録 blob の回収（pull の書き込み途中のファイルかもしれないため消さない）。
+//! CLI は `image prune`（実行前に契機 B の参照照合を行う。#2384）。
+//! 未実装（REPAIR-3）: どの構成にも入っていない未登録 blob の回収（pull の書き込み途中のファイルかもしれないため消さない）。
 
 use std::collections::BTreeSet;
 use std::path::Path;

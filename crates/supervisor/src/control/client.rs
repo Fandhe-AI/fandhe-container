@@ -120,6 +120,80 @@ impl super::ExitNotifier for ControlExitWatcher {
     }
 }
 
+/// 開き直しの要求の接続を外から閉じる手段（[`ControlReopenLog::reopen`] の `on_connect` が渡す。CRI-2・REPAIR-5・#4652）。
+///
+/// 要求元の RPC が取り消されたときに [`Self::shutdown`] を呼ぶと、処理スレッドが取り消しの旗を見るのを待たずに
+/// supervisor へ切断が届く（supervisor は確定の直前に切断を確かめる）。非 Linux では作られない。
+#[derive(Debug)]
+pub struct ConnectionShutdown {
+    #[cfg(unix)]
+    stream: std::os::unix::net::UnixStream,
+}
+
+impl ConnectionShutdown {
+    /// 接続の読み書きを両方向とも閉じる（失敗は無視する。既に閉じていても無害）。
+    pub fn shutdown(&self) {
+        #[cfg(unix)]
+        {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// supervisor の制御チャネルへ、稼働中コンテナの CRI ログファイルの開き直しを依頼する（plugin-cri の
+/// `ReopenContainerLog` 用。CRI-2・SUP-7・REPAIR-5・#4652）。非 Linux は常に `Unimplemented`。
+#[derive(Debug, Clone)]
+pub struct ControlReopenLog {
+    state_root: PathBuf,
+}
+
+impl ControlReopenLog {
+    /// 状態ルート（`<state_root>/<id>/supervisor.sock` の `<state_root>`）から作る。
+    pub fn new(state_root: PathBuf) -> Self {
+        Self { state_root }
+    }
+
+    /// `id` のコンテナの supervisor に CRI ログを開き直させ、`deadline` までに結果を返す。
+    ///
+    /// エラー（`code`: 文言）: 稼働中でない（スロットが空・終了済み）は `FailedPrecondition`: `container is not running`
+    /// （新しいファイルは作られない）、CRI ログのパスが無い構成は `FailedPrecondition`: `the container has no CRI log path`、
+    /// supervisor 不在・古い supervisor（kind 10 を知らず拒否）は `Unavailable`: `the supervisor control channel is
+    /// unavailable`、先行する開き直しが supervisor の枠を使用中（同時に 1 件。一時的な競合で、後で再試行できる）は
+    /// `Unavailable`: `the supervisor control channel is busy`、開き直せない（親の検査・別の書き手など。既存の書き込み先は変わらない）は `FailedPrecondition`:
+    /// `the cri log file cannot be reopened`、ログの FS が `O_TMPFILE` か `RENAME_NOREPLACE` に対応しない（#4924）は `FailedPrecondition`:
+    /// `cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem`、それ以外の失敗は `Internal`: `the cri log reopen failed`、期限切れは
+    /// `Timeout`、別 uid のソケットは `PermissionDenied`。
+    ///
+    /// `cancel` が立ったら（要求元の RPC が取り消された・期限切れで破棄された）、応答を待たずに接続を閉じて
+    /// `Unavailable`: `the control channel request was cancelled` で戻る（supervisor 不在の文言と区別する）。
+    /// supervisor は確定の直前に接続の切断を確かめ、切れていれば確定しない（確定点を通った後の取り消しは閉じられない。
+    /// docs/design/cri-log-partial-lines.md「ReopenContainerLog との関係」）。
+    ///
+    /// `on_connect` は接続を開いた直後に 1 回呼ばれ、接続を閉じる手段（[`ConnectionShutdown`]）を受け取る。要求元は
+    /// これを取り消しの後始末に登録し、取り消しの瞬間に閉じる（旗を見るまでの待ちの刻みの間に確定させない。#4652）。
+    /// 旗を立ててから閉じる（逆順だと、切断を先に見て取り消しの文言にならないことがある）。
+    pub fn reopen(
+        &self,
+        id: &ContainerId,
+        deadline: Instant,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_connect: &dyn Fn(ConnectionShutdown),
+    ) -> Result<(), TraitError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::reopen_log(&self.state_root, id, deadline, cancel, on_connect)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&self.state_root, id, deadline, cancel, on_connect);
+            Err(TraitError::new(
+                fandhe_container_core::traits::ErrorCode::Unimplemented,
+                "the supervisor control channel requires Linux",
+            ))
+        }
+    }
+}
+
 /// supervisor の制御チャネルから、稼働中コンテナの起動時 pidfd の複製を受け取る [`super::ExecPidfdSource`]
 /// （CLI の `exec` 用。SUP-6・SEC-1・CLI-1・#2626）。Linux のみ（pidfd と `SCM_RIGHTS` は Linux の機能）。
 #[cfg(target_os = "linux")]
@@ -281,8 +355,8 @@ mod linux {
         AttachMask, AttachRequestFrame, CancelRestartRequestFrame, ControlReason,
         ExecCgroupNotifyFrame, ExecHandoverRequestFrame, ExitWatchRequestFrame, FrameHeader,
         HEADER_LEN, HoldDeadline, MAX_EXEC_HOLD_SECS, MAX_EXIT_WATCH_HOLD, MAX_SIGNAL_BUDGET,
-        RESPONSE_LEN, RESPONSE_PAYLOAD_LEN, RequestKind, ResponseFrame, SignalDeadline,
-        SignalRequestFrame,
+        RESPONSE_LEN, RESPONSE_PAYLOAD_LEN, ReopenLogRequestFrame, RequestKind, ResponseFrame,
+        SignalDeadline, SignalRequestFrame,
     };
     use crate::control::server::{peer_allowed, read_exact_until};
     use crate::control::{
@@ -298,6 +372,8 @@ mod linux {
             signal: Signal,
         },
         CancelRestart,
+        /// CRI ログの開き直し（kind 10。#4652）。
+        ReopenLog,
         /// exec 用 pidfd の受け渡し（#2626）。応答に fd が添えられる。
         ExecHandover {
             pid: NonZeroU32,
@@ -325,13 +401,14 @@ mod linux {
         )
     }
 
-    /// 接続の再試行が呼び出し元の取り消しで止まったことを表す固定文言（`exit_watch` が `Cancelled` へ写す）。
-    const CONNECT_CANCELLED_MSG: &str = "the control channel connect was cancelled";
+    /// 接続・要求が呼び出し元の取り消しで止まったことを表す固定文言（`exit_watch` が `Cancelled` へ写す）。
+    /// 「supervisor がいない」（[`unavailable`] の文言）と見分けられるようにする（#4652）。
+    const CANCELLED_MSG: &str = "the control channel request was cancelled";
     /// 接続の再試行が取り消しを確かめる刻み（購読の `read_exact_sliced` と同じ 10ms）。
     const CONNECT_CANCEL_SLICE: Duration = Duration::from_millis(10);
 
-    fn cancelled_connect() -> TraitError {
-        TraitError::new(ErrorCode::Unavailable, CONNECT_CANCELLED_MSG)
+    fn cancelled_error() -> TraitError {
+        TraitError::new(ErrorCode::Unavailable, CANCELLED_MSG)
     }
 
     fn timeout() -> TraitError {
@@ -419,11 +496,67 @@ mod linux {
         cancel_outcome(reason)
     }
 
-    fn connect_until(path: &Path, deadline: Instant) -> Result<UnixStream, TraitError> {
-        connect_with_retry_window(path, deadline, CONNECT_RETRY_WINDOW, &|| false)
+    /// CRI ログの開き直しを依頼する（CRI-2・SUP-7・#4652）。結果の写し方は [`super::ControlReopenLog::reopen`] の doc。
+    /// 古い supervisor は kind 10 を `Malformed` で断る。それは「届かない」（`Unavailable`）として扱い、別の手段へは切り替えない。
+    pub(super) fn reopen_log(
+        state_root: &Path,
+        id: &ContainerId,
+        deadline: Instant,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_connect: &dyn Fn(super::ConnectionShutdown),
+    ) -> Result<(), TraitError> {
+        let usable = deadline.saturating_duration_since(Instant::now());
+        if usable <= DEADLINE_MARGIN {
+            return Err(reopen_timeout());
+        }
+        let reason = match exchange_with_fds_notify(
+            state_root,
+            Request::ReopenLog,
+            id,
+            deadline,
+            Some(cancel),
+            Some(on_connect),
+        ) {
+            Ok((reason, _fds, _stream)) => reason,
+            Err(e) if e.code() == ErrorCode::Timeout => return Err(reopen_timeout()),
+            Err(e) => return Err(e),
+        };
+        reopen_log_result(reason)
     }
 
-    /// [`connect_until`] の再試行窓を引数にした版。終了の購読は窓を 0 にする（状態が `Running` と分かっていて、
+    /// 開き直しの期限切れの固定文言（signal 配送の文言と分け、ログを見た人が原因を取り違えないようにする。REPAIR-4・#4652）。
+    /// cri の `ReopenContainerLog` が自分の期限切れで返す文言と揃える。
+    const REOPEN_TIMEOUT_MESSAGE: &str =
+        "the container log reopen did not complete within the deadline";
+
+    /// 開き直し専用の `Timeout`（`code` は `Timeout` のまま、message だけ分ける）。
+    fn reopen_timeout() -> TraitError {
+        TraitError::new(ErrorCode::Timeout, REOPEN_TIMEOUT_MESSAGE)
+    }
+
+    /// 開き直しの応答の理由コードを結果へ写す（純関数。固定文言）。
+    pub(super) fn reopen_log_result(reason: ControlReason) -> Result<(), TraitError> {
+        match reason {
+            ControlReason::Ok => Ok(()),
+            ControlReason::NoHandle
+            | ControlReason::ContainerExited
+            | ControlReason::PidMismatch => Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "container is not running",
+            )),
+            ControlReason::Malformed
+            | ControlReason::TooLarge
+            | ControlReason::UnsupportedVersion => Err(unavailable()),
+            ControlReason::Timeout => Err(reopen_timeout()),
+            // 接続の複製・ワーカー生成の失敗。汎用の文言（signal 配送）ではなく開き直しの失敗として返す。
+            ControlReason::Internal => Err(ControlReason::LogReopenFailed
+                .to_error()
+                .unwrap_or_else(unavailable)),
+            other => Err(other.to_error().unwrap_or_else(unavailable)),
+        }
+    }
+
+    /// 期限と取り消しつきの接続。再試行窓は通常 [`CONNECT_RETRY_WINDOW`]。終了の購読は窓を 0 にする（状態が `Running` と分かっていて、
     /// 再試行の待ちがそのまま起床の遅れになるため。#3683）。
     fn connect_with_retry_window(
         path: &Path,
@@ -434,7 +567,7 @@ mod linux {
         let retry_until = deadline.min(Instant::now() + retry_window);
         loop {
             if cancel() {
-                return Err(cancelled_connect());
+                return Err(cancelled_error());
             }
             let interval = match crate::sys::connect_unix_nonblocking(path) {
                 Ok(s) => return Ok(s),
@@ -466,6 +599,46 @@ mod linux {
         }
     }
 
+    /// 応答の待ちを取り消せる [`read_exact_until`]（CRI-2・REPAIR-5・#4652）。読み取りの期限を
+    /// [`CANCEL_POLL`] ごとに切って `cancel` を見て、立っていれば `Interrupted` で戻る（呼び出し元が接続を drop して閉じ、
+    /// supervisor は切断を確定の直前に見る）。
+    fn read_exact_until_cancelled(
+        stream: &mut UnixStream,
+        buf: &mut [u8],
+        deadline: Instant,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()> {
+        use std::io::Read as _;
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            stream.set_read_timeout(Some(remaining.min(CANCEL_POLL)))?;
+            let Some(rest) = buf.get_mut(filled..) else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            match stream.read(rest) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => filled = filled.saturating_add(n),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// 取り消しの旗を見る間隔（応答の待ちを切る粒度）。
+    const CANCEL_POLL: Duration = Duration::from_millis(50);
+
     fn io_error(e: &io::Error) -> TraitError {
         crate::control::os_errno::record(e);
         if e.kind() == io::ErrorKind::TimedOut {
@@ -482,22 +655,83 @@ mod linux {
         id: &ContainerId,
         deadline: Instant,
     ) -> Result<ControlReason, TraitError> {
-        exchange_with_fds(state_root, request, id, deadline).map(|(reason, _fds, _stream)| reason)
+        exchange_with_fds(state_root, request, id, deadline, None)
+            .map(|(reason, _fds, _stream)| reason)
     }
 
     /// [`exchange`] と同じだが、応答に添えられた fd と接続も受け取る（ExecHandoverRequest だけが fd つきの応答を受ける。
     /// 他の要求では `fds` は常に空で、通常の `read` 経路のまま）。受け取った fd は呼び出し側が検証し、想定外なら drop で閉じる。
+    /// `cancel` があれば、接続・Hello の待ち・送信の直前・応答の待ちで旗を見て、立ったら要求を送らずに（送った後なら接続を
+    /// 閉じて）取り消しの文言（`Unavailable`）で戻る。取り消し済みの要求を supervisor へ届けない（届くと、kubelet が失敗として
+    /// 回転済みのログを戻した後に supervisor が切り替えを確定しうる。CRI-2・#4652）。
     fn exchange_with_fds(
         state_root: &Path,
         request: Request,
         id: &ContainerId,
         deadline: Instant,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(ControlReason, Vec<OwnedFd>, UnixStream), TraitError> {
+        exchange_with_fds_notify(state_root, request, id, deadline, cancel, None)
+    }
+
+    /// [`exchange_with_fds`] に、接続を開いた直後に閉じる手段を渡す `on_connect` を足した版（開き直しの取り消し用。#4652）。
+    fn exchange_with_fds_notify(
+        state_root: &Path,
+        request: Request,
+        id: &ContainerId,
+        deadline: Instant,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_connect: Option<&dyn Fn(super::ConnectionShutdown)>,
+    ) -> Result<(ControlReason, Vec<OwnedFd>, UnixStream), TraitError> {
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+        // 取り消し済みなら状態ディレクトリに触れない（FS が応答しないと、開始前に取り消した要求でも待ち続けるため）。
+        // ディレクトリの検査の後にも期限と取り消しを確かめてから接続する（REPAIR-5・#4652）。
+        if cancelled() {
+            return Err(cancelled_error());
+        }
         let euid = effective_uid()?;
         let dir = open_state_dir(state_root, id, euid)?;
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        if Instant::now() >= deadline {
+            return Err(timeout());
+        }
         let path = path_via_fd(&dir, CONTROL_SOCKET_NAME);
-        let mut stream = connect_until(&path, deadline)?;
+        let mut stream =
+            connect_with_retry_window(&path, deadline, CONNECT_RETRY_WINDOW, &cancelled)?;
+        if let Some(notify) = on_connect {
+            // 取り消しの後始末用に接続の複製を渡す。複製できなければ（fd の枯渇など）RPC の破棄で接続を即座に閉じられず、
+            // 旗の刻み（`CANCEL_POLL`）の間に supervisor が確定しうるため、要求を送らずに失敗させる（REPAIR-5・#4652）。
+            let dup = stream.try_clone().map_err(|e| {
+                crate::control::os_errno::record(&e);
+                unavailable()
+            })?;
+            notify(super::ConnectionShutdown { stream: dup });
+        }
+        let mut result = exchange_on(&mut stream, request, euid, deadline, cancel, &cancelled);
+        // 接続後の取り消し（待ちの `Interrupted`・後始末の `shutdown` による切断）を「supervisor がいない」と区別する。
+        if result.is_err() && cancelled() {
+            result = Err(cancelled_error());
+        }
+        if on_connect.is_some() && result.is_err() {
+            // 呼び出し元が複製（`ConnectionShutdown`）を保持していると、この関数の `stream` の drop だけでは接続が
+            // 閉じず、失敗を返した後も supervisor の `requester_gone` が接続中と見て確定しうる。取り消し・期限切れを含む
+            // 失敗では共有のソケットを明示的に閉じる（CRI-2・REPAIR-5・#4652）。
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        result.map(|(reason, fds)| (reason, fds, stream))
+    }
 
+    /// [`exchange_with_fds_notify`] の接続後の本体（資格情報の確認・Hello・送信・応答の受信）。
+    fn exchange_on(
+        stream: &mut UnixStream,
+        request: Request,
+        euid: u32,
+        deadline: Instant,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(ControlReason, Vec<OwnedFd>), TraitError> {
         // listen 側の資格情報を確かめる（別 uid が同名のソケットを置いていても送らない）。
         let cred = crate::sys::peer_credentials(stream.as_fd()).map_err(|e| {
             crate::control::os_errno::record(&e);
@@ -519,7 +753,11 @@ mod linux {
         // Hello（サーバが接続元の検証を通した合図）。届かずに期限が来たら `Timeout`、Hello 前の切断は `Unavailable`
         // （期限切れと不在を区別する。SUP-6・SUP-8・REPAIR-5・#4704。理由はモジュール doc）。
         let mut head = [0u8; HEADER_LEN];
-        read_exact_until(&mut stream, &mut head, deadline).map_err(|e| io_error(&e))?;
+        match cancel {
+            Some(cancel) => read_exact_until_cancelled(stream, &mut head, deadline, cancel),
+            None => read_exact_until(stream, &mut head, deadline),
+        }
+        .map_err(|e| io_error(&e))?;
         FrameHeader::decode(&head)
             .and_then(FrameHeader::expect_hello)
             .map_err(|r| r.to_error().unwrap_or_else(unavailable))?;
@@ -540,6 +778,10 @@ mod linux {
             .and_then(|n| now_ns.checked_add(n))
             .ok_or_else(unavailable)?;
         let deadline_frame = SignalDeadline::from_nanos(abs_ns).map_err(|_| unavailable())?;
+        // 送信の直前にもう一度見る（Hello の後に取り消されていれば送らない）。
+        if cancelled() {
+            return Err(cancelled_error());
+        }
         let sent = match request {
             Request::Signal { kind, pid, signal } => stream.write_all(
                 &SignalRequestFrame {
@@ -552,6 +794,12 @@ mod linux {
             ),
             Request::CancelRestart => stream.write_all(
                 &CancelRestartRequestFrame {
+                    deadline: deadline_frame,
+                }
+                .encode(),
+            ),
+            Request::ReopenLog => stream.write_all(
+                &ReopenLogRequestFrame {
                     deadline: deadline_frame,
                 }
                 .encode(),
@@ -578,20 +826,23 @@ mod linux {
             Request::ExecHandover { .. } | Request::Attach { .. }
         ) {
             // 接続は呼び出し側へ返す（exec の間保持して作成通知に使う。閉じることが supervisor への回収の合図）。
-            let (reason, fds) = read_response_with_fds(&mut stream, deadline)?;
-            return Ok((reason, fds, stream));
+            return read_response_with_fds(stream, deadline);
         }
-        read_exact_until(&mut stream, &mut head, deadline).map_err(|e| io_error(&e))?;
+        match cancel {
+            Some(cancel) => read_exact_until_cancelled(stream, &mut head, deadline, cancel),
+            None => read_exact_until(stream, &mut head, deadline),
+        }
+        .map_err(|e| io_error(&e))?;
         FrameHeader::decode(&head)
             .and_then(FrameHeader::expect_response)
             .map_err(|r| r.to_error().unwrap_or_else(unavailable))?;
         let mut payload = [0u8; RESPONSE_PAYLOAD_LEN];
-        read_exact_until(&mut stream, &mut payload, deadline).map_err(|e| io_error(&e))?;
-        Ok((
-            ResponseFrame::decode_payload(&payload).reason,
-            Vec::new(),
-            stream,
-        ))
+        match cancel {
+            Some(cancel) => read_exact_until_cancelled(stream, &mut payload, deadline, cancel),
+            None => read_exact_until(stream, &mut payload, deadline),
+        }
+        .map_err(|e| io_error(&e))?;
+        Ok((ResponseFrame::decode_payload(&payload).reason, Vec::new()))
     }
 
     /// 応答（Response frame 9 バイト）を、添えられた fd とともに受ける。fd は応答の最初のバイトに付いて届くので、
@@ -707,8 +958,13 @@ mod linux {
         if usable <= DEADLINE_MARGIN {
             return Err(timeout());
         }
-        let (reason, fds, stream) =
-            exchange_with_fds(state_root, Request::ExecHandover { pid }, id, deadline)?;
+        let (reason, fds, stream) = exchange_with_fds(
+            state_root,
+            Request::ExecHandover { pid },
+            id,
+            deadline,
+            None,
+        )?;
         if let Some(e) = reason.to_error() {
             return Err(e);
         }
@@ -761,6 +1017,7 @@ mod linux {
             },
             id,
             deadline,
+            None,
         )?;
         match reason {
             ControlReason::Ok => {}
@@ -919,7 +1176,7 @@ mod linux {
         let mut stream =
             match connect_with_retry_window(&path, handshake_deadline, Duration::ZERO, cancel) {
                 Ok(s) => s,
-                Err(e) if e.message() == CONNECT_CANCELLED_MSG => return Cancelled,
+                Err(e) if e.message() == CANCELLED_MSG => return Cancelled,
                 Err(e) if e.code() == ErrorCode::Timeout => return Transient,
                 Err(_) => return NoSupervisor,
             };
@@ -1097,6 +1354,31 @@ mod linux {
             }
         }
 
+        /// 模擬サーバの accept（REPAIR-5）。`limit` までに接続が来ないか `stop` が真なら `None`。返す接続は blocking。
+        fn accept_within(
+            listener: &std::os::unix::net::UnixListener,
+            limit: Duration,
+            stop: &dyn Fn() -> bool,
+        ) -> Option<std::os::unix::net::UnixStream> {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + limit;
+            loop {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        s.set_nonblocking(false).unwrap();
+                        return Some(s);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline || stop() {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            }
+        }
+
         /// 排他作成・symlink 非追従・自分が作ったものだけを消す共有部品 `test_root` で状態ルートを作り、
         /// その直下に 0700 の `c/`（コンテナ ID `c` の状態ディレクトリ）を排他作成する（REPAIR-12・#3435）。
         fn state_root(tag: &str) -> crate::test_root::TestRoot {
@@ -1142,21 +1424,9 @@ mod linux {
             // 期限切れか試験側の完了通知で「接続が来なかった」（`None`）を返して終わる。
             // 最悪でも accept 10 秒 + 書き込み 5 秒 + 読み取り 5 秒 + 保持 10 秒で必ず終わる。
             let server = std::thread::spawn(move || -> Option<usize> {
-                listener.set_nonblocking(true).unwrap();
-                let accept_deadline = Instant::now() + Duration::from_secs(10);
-                let mut s = loop {
-                    match listener.accept() {
-                        Ok((s, _)) => break s,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            if Instant::now() >= accept_deadline || done_rx.try_recv().is_ok() {
-                                return None;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => panic!("accept failed: {e}"),
-                    }
-                };
-                s.set_nonblocking(false).unwrap();
+                let mut s = accept_within(&listener, Duration::from_secs(10), &|| {
+                    done_rx.try_recv().is_ok()
+                })?;
                 s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 s.write_all(&encode_hello()).unwrap();
@@ -1182,6 +1452,219 @@ mod linux {
             assert_eq!(e.message(), CANCEL_MSG);
             assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
             assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        }
+
+        /// CRI-2・REPAIR-5・#4652: 取り消し済みの開き直しは supervisor へ送らない。接続前に取り消されていれば接続せず、
+        /// Hello の待ちの間に取り消されたら、遅れて Hello が届いても要求を書かずに `Unavailable` で戻る（模擬サーバが受け取る
+        /// バイト数が 0）。
+        #[test]
+        fn cri2_4652_cancelled_reopen_is_never_sent() {
+            use crate::control::protocol::encode_hello;
+            use std::io::Read as _;
+            use std::os::unix::net::UnixListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let id = ContainerId::new("c").unwrap();
+
+            // 接続前に取り消し済み。
+            let root = state_root("reopen-precancel");
+            let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
+            let e = reopen_log(
+                &root,
+                &id,
+                Instant::now() + Duration::from_secs(2),
+                &AtomicBool::new(true),
+                &|_| panic!("no connection is made"),
+            )
+            .unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert!(
+                accept_within(&listener, Duration::ZERO, &|| false).is_none(),
+                "no connection is made"
+            );
+
+            // 取り消し済みなら状態ディレクトリにも触れない。無い状態ルートでも、ディレクトリを開く失敗
+            // （`the supervisor control channel is unavailable`）ではなく取り消しの文言で戻る。
+            let e = reopen_log(
+                Path::new("/nonexistent-fandhe-4652"),
+                &id,
+                Instant::now() + Duration::from_secs(2),
+                &AtomicBool::new(true),
+                &|_| panic!("no connection is made"),
+            )
+            .unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), CANCELLED_MSG);
+
+            // Hello の待ちの間に取り消す。模擬サーバの待ちはすべて期限つき（REPAIR-5）。
+            let root = state_root("reopen-hellocancel");
+            let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
+            let server = std::thread::spawn(move || -> Option<usize> {
+                let mut s = accept_within(&listener, Duration::from_secs(10), &|| false)?;
+                std::thread::sleep(Duration::from_millis(300));
+                s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                // クライアントが先に閉じていれば書き込みは失敗しうる（受け取ったバイト数だけを見る）。
+                let _ = s.write_all(&encode_hello());
+                let mut buf = [0u8; 64];
+                let mut total = 0usize;
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => return Some(total),
+                        Ok(n) => total += n,
+                        Err(_) => return Some(total),
+                    }
+                }
+            });
+            // `reopen` の契約どおり、旗を立ててから接続の後始末（`shutdown`）を呼ぶ。
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let conn = std::sync::Arc::new(std::sync::Mutex::new(
+                None::<crate::control::ConnectionShutdown>,
+            ));
+            let (c, conn2) = (cancel.clone(), conn.clone());
+            let setter = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                c.store(true, Ordering::Release);
+                if let Some(conn) = conn2.lock().unwrap().take() {
+                    conn.shutdown();
+                }
+            });
+            let e = reopen_log(
+                &root,
+                &id,
+                Instant::now() + Duration::from_secs(5),
+                &cancel,
+                &|s| *conn.lock().unwrap() = Some(s),
+            )
+            .unwrap_err();
+            setter.join().unwrap();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), CANCELLED_MSG);
+            assert_eq!(
+                server.join().unwrap(),
+                Some(0),
+                "the request must not be sent"
+            );
+        }
+
+        /// CRI-2・REPAIR-4・#4652: 接続の後（Hello の待ち）に旗だけが立った取り消しは、supervisor 不在
+        /// （`the supervisor control channel is unavailable`）ではなく取り消しの文言で戻る。
+        #[test]
+        fn cri2_4652_cancel_after_connect_is_reported_as_cancelled() {
+            use std::io::Read as _;
+            use std::os::unix::net::UnixListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let id = ContainerId::new("c").unwrap();
+            let root = state_root("reopen-postconnect");
+            let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
+            // 模擬サーバ: accept して Hello を返さず、切断（EOF）を期限つきで待つ（REPAIR-5）。
+            let server = std::thread::spawn(move || {
+                let mut s = accept_within(&listener, Duration::from_secs(10), &|| false)?;
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut buf = [0u8; 64];
+                s.read(&mut buf).ok()
+            });
+            let cancel = AtomicBool::new(false);
+            let e = reopen_log(
+                &root,
+                &id,
+                Instant::now() + Duration::from_secs(10),
+                &cancel,
+                &|_| cancel.store(true, Ordering::Release),
+            )
+            .unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), CANCELLED_MSG);
+            assert_eq!(server.join().unwrap(), Some(0), "the request is not sent");
+        }
+
+        /// CRI-2・REPAIR-5・#4652: 呼び出し元が接続の複製（`ConnectionShutdown`）を閉じずに保持したまま旗だけを
+        /// 立てても、送信後の応答の待ちの取り消しで共有のソケットが閉じ、supervisor は切断を観測する。
+        #[test]
+        fn cri2_4652_cancel_closes_connection_even_if_duplicate_is_held() {
+            use crate::control::protocol::encode_hello;
+            use std::io::Read as _;
+            use std::os::unix::net::UnixListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let id = ContainerId::new("c").unwrap();
+            let root = state_root("reopen-dupheld");
+            let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
+            // 模擬サーバ: Hello を返し、要求を受けた後は応答せずに切断を待つ。待ちはすべて期限つき（REPAIR-5）。
+            // 戻り値は切断（EOF）までに受けたバイト数。期限までに切断が来なければ `None`。
+            let server = std::thread::spawn(move || -> Option<usize> {
+                let mut s = accept_within(&listener, Duration::from_secs(10), &|| false)?;
+                s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.write_all(&encode_hello()).unwrap();
+                let mut buf = [0u8; 64];
+                let mut total = 0usize;
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => return Some(total),
+                        Ok(n) => total += n,
+                        Err(_) => return None,
+                    }
+                }
+            });
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let held = std::sync::Mutex::new(None::<crate::control::ConnectionShutdown>);
+            let c = cancel.clone();
+            let setter = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                c.store(true, Ordering::Release);
+            });
+            let e = reopen_log(
+                &root,
+                &id,
+                Instant::now() + Duration::from_secs(5),
+                &cancel,
+                &|s| *held.lock().unwrap() = Some(s),
+            )
+            .unwrap_err();
+            setter.join().unwrap();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), CANCELLED_MSG);
+            // 複製を閉じないまま、supervisor 側が切断を観測することを確かめる。
+            let received = server.join().unwrap();
+            assert!(
+                held.lock().unwrap().is_some(),
+                "the duplicate is still held"
+            );
+            assert_eq!(
+                received,
+                Some(crate::control::protocol::REOPEN_LOG_REQUEST_LEN),
+                "the request is sent and then the shared socket is closed"
+            );
+        }
+
+        /// CRI-2・REPAIR-4・#4652: 開き直しのサーバの `Timeout` は、signal 配送ではなく開き直し専用の文言になる。
+        #[test]
+        fn cri2_4652_reopen_log_result_maps_timeout_to_reopen_message() {
+            let e = reopen_log_result(ControlReason::Timeout).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Timeout);
+            assert_eq!(
+                e.message(),
+                "the container log reopen did not complete within the deadline"
+            );
+            assert!(reopen_log_result(ControlReason::Ok).is_ok());
+        }
+
+        /// CRI-2・REPAIR-4・#4652: サーバー側の `Internal`（接続の複製・ワーカー生成の失敗）は signal 配送ではなく
+        /// 開き直しの失敗の固定文言になる。
+        #[test]
+        fn cri2_4652_reopen_log_result_maps_internal_to_reopen_message() {
+            let e = reopen_log_result(ControlReason::Internal).unwrap_err();
+            assert_eq!(
+                (e.code(), e.message()),
+                (ErrorCode::Internal, "the cri log reopen failed")
+            );
+        }
+
+        /// CRI-2・REPAIR-5・#4652: 先行する開き直しが枠を使用中（`Busy`）なら、一時的な `Unavailable` の固定文言になる。
+        #[test]
+        fn cri2_4652_reopen_log_result_maps_busy_to_unavailable() {
+            let e = reopen_log_result(ControlReason::Busy).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), "the supervisor control channel is busy");
         }
 
         /// SUP-3・SUP-9: 応答の対応表。サーバの `Timeout` は取り消し専用の文言になる。

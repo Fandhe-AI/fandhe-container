@@ -295,7 +295,71 @@ fn attach_locked(
 
 /// サーバと監視スレッドが共有する、起動ハンドルの有無・世代の状態。
 #[derive(Clone)]
-pub struct SignalSlot(Arc<Mutex<SlotInner>>);
+pub struct SignalSlot(
+    Arc<Mutex<SlotInner>>,
+    // 開き直し（kind 10）は Linux のみ。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] Arc<ReopenState>,
+);
+
+/// CRI ログの開き直し（kind 10。#4652）の実行枠（REPAIR-5・CRI-2）。
+///
+/// 枠は同時に 1 件（`busy`）。開き直しの実体は専用スレッドで動き、止まったログファイルシステムが accept ループや他の要求を
+/// 止めない。終了遷移（[`SignalSlot::mark_exited`]）は開き直しを待たずに `Exited` にする。実行中の開き直しは、確定の関門
+/// （`ReopenPermit::commit`）がスロットのロックの下で世代の稼働中を確かめるため、終了の後は必ず拒否される
+/// （終了の観測と確定の競合をどちらへ倒すかは #4908 の 3/3 で扱う。D1）。
+///
+/// ロック順: sink の内部ロック → スロットのロック → `busy`（`ReopenState::busy`）。逆向きに取る経路は無い
+/// （`begin_reopen` はスロット → `busy`。sink には触れない）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ReopenState {
+    /// 開き直しが実行中か。
+    busy: Mutex<bool>,
+}
+
+/// 開き直しの実行枠の保持。`Drop` で枠を空ける。
+#[cfg(target_os = "linux")]
+pub(crate) struct ReopenPermit {
+    slot: SignalSlot,
+    generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ReopenPermit {
+    /// 確定の関門（[`crate::logs::ReopenGate`]）。枠を取った世代がまだ稼働中（`Active`）なら、スロットのロックを持ったまま
+    /// `f`（メモリ上の差し替えだけ。I/O をしない）を呼んで `true`。終了済み・世代交代後は `f` を呼ばず `false`。
+    pub(crate) fn commit(&self, f: &mut dyn FnMut()) -> bool {
+        self.commit_unless(&|| false, f)
+    }
+
+    /// [`Self::commit`] に、スロットのロックを取った後で `gone`（要求元の切断。待たない判定）を見る条件を足した版。
+    /// `gone` が真なら `f` を呼ばず `false`（ロックの前に見ると、見てから確定するまでの間の切断を取りこぼす。#4652）。
+    pub(crate) fn commit_unless(&self, gone: &dyn Fn() -> bool, f: &mut dyn FnMut()) -> bool {
+        let inner = self.slot.lock();
+        if !gone()
+            && matches!(
+                &inner.state,
+                SlotState::Active { generation, .. } if *generation == self.generation
+            )
+        {
+            f();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ReopenPermit {
+    fn drop(&mut self) {
+        *self
+            .slot
+            .1
+            .busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = false;
+    }
+}
 
 impl Default for SignalSlot {
     fn default() -> Self {
@@ -315,14 +379,19 @@ impl SignalSlot {
     }
 
     fn build(stop_intent: Option<StopToken>) -> Self {
-        Self(Arc::new(Mutex::new(SlotInner {
-            next_generation: 1,
-            state: SlotState::Empty,
-            stop_intent,
-            exit_watchers: Vec::new(),
-            stdin_option: None,
-            output: None,
-        })))
+        Self(
+            Arc::new(Mutex::new(SlotInner {
+                next_generation: 1,
+                state: SlotState::Empty,
+                stop_intent,
+                exit_watchers: Vec::new(),
+                stdin_option: None,
+                output: None,
+            })),
+            Arc::new(ReopenState {
+                busy: Mutex::new(false),
+            }),
+        )
     }
 
     /// コンテナ単位の `--stdin` の指定を設定する（本番の入口が `install` で設定する。SUP-7・CRI-6・#4074）。
@@ -382,6 +451,29 @@ impl SignalSlot {
                 Ok(f(io))
             }
         }
+    }
+
+    /// 開き直しの実行枠を取る（ReopenLogRequest。CRI-2・REPAIR-5・#4652）。稼働中（`Active`）でなければ断る（ハンドル無しは
+    /// `NoHandle`、終了済みは `ContainerExited`）。枠は同時に 1 件で、使用中は `Busy`。何も取り出さず、I/O もしない。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn begin_reopen(&self) -> Result<ReopenPermit, ControlReason> {
+        let inner = self.lock();
+        let generation = match &inner.state {
+            SlotState::Empty => return Err(ControlReason::NoHandle),
+            SlotState::Exited { .. } => return Err(ControlReason::ContainerExited),
+            SlotState::Active { generation, .. } => *generation,
+        };
+        let mut busy = self.1.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        if *busy {
+            return Err(ControlReason::Busy);
+        }
+        *busy = true;
+        drop(busy);
+        drop(inner);
+        Ok(ReopenPermit {
+            slot: self.clone(),
+            generation,
+        })
     }
 
     /// Attach の事前の照合（何も取り出さない）。[`Self::take_attach_input`] と同じ判定を `commit = false` で行う。
@@ -2288,5 +2380,68 @@ mod tests {
         let (g2, _r2, _) = gen_fake(200);
         let _cp2 = ControlledProcess::new(Box::new(g2), slot.clone());
         slot.check_attach(pid(200), false, true).unwrap();
+    }
+
+    /// CRI-2・REPAIR-5・#4652: 開き直しの枠は同時に 1 件で、`Drop` で空く。稼働中でなければ枠を取れない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cri2_4652_reopen_permit_is_single_and_requires_active() {
+        let slot = SignalSlot::new();
+        assert_eq!(slot.begin_reopen().err(), Some(ControlReason::NoHandle));
+        let (fake, _s, _e) = Fake::new(100);
+        let cp = ControlledProcess::new(Box::new(fake), slot.clone());
+        let permit = slot.begin_reopen().unwrap();
+        let mut committed = 0;
+        assert!(permit.commit(&mut || committed += 1));
+        assert_eq!(committed, 1);
+        assert_eq!(slot.begin_reopen().err(), Some(ControlReason::Busy));
+        drop(permit);
+        drop(slot.begin_reopen().unwrap());
+        slot.mark_exited(cp.generation);
+        assert_eq!(
+            slot.begin_reopen().err(),
+            Some(ControlReason::ContainerExited)
+        );
+    }
+
+    /// CRI-2・REPAIR-5・#4652: 要求元の切断はスロットのロックの下で見る。切れていれば `f` を呼ばず `false`、切れていなければ
+    /// 通常の確定。判定はロックを持った状態で呼ばれる（判定と確定の間に終了遷移が割り込めない）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cri2_4652_commit_unless_checks_gone_under_slot_lock() {
+        let slot = SignalSlot::new();
+        let (fake, _s, _e) = Fake::new(100);
+        let _cp = ControlledProcess::new(Box::new(fake), slot.clone());
+        let permit = slot.begin_reopen().unwrap();
+        let mut committed = 0;
+        let locked_while_checking = |gone: bool| {
+            let slot = slot.clone();
+            move || {
+                assert!(
+                    slot.0.try_lock().is_err(),
+                    "gone is checked under the slot lock"
+                );
+                gone
+            }
+        };
+        assert!(!permit.commit_unless(&locked_while_checking(true), &mut || committed += 1));
+        assert_eq!(committed, 0, "a gone requester never commits");
+        assert!(permit.commit_unless(&locked_while_checking(false), &mut || committed += 1));
+        assert_eq!(committed, 1);
+    }
+
+    /// CRI-2・REPAIR-5・#4652（P1）: 枠を持ったまま終了遷移した開き直しは、確定の関門が拒否し、確定の関数を呼ばない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cri2_4652_late_permit_is_refused_at_commit_after_exit() {
+        let slot = SignalSlot::new();
+        let (fake, _s, _e) = Fake::new(100);
+        let cp = ControlledProcess::new(Box::new(fake), slot.clone());
+        let permit = slot.begin_reopen().unwrap();
+        // 枠を持ったまま終了遷移（mark_exited は開き直しを待たない）。
+        slot.mark_exited(cp.generation);
+        let mut committed = 0;
+        assert!(!permit.commit(&mut || committed += 1));
+        assert_eq!(committed, 0, "the commit function must not run after exit");
     }
 }

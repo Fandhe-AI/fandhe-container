@@ -1,54 +1,43 @@
 //! ネットワークごとの DNS ヘルパー: プロセス起動・UDP 待受基盤・不正パケットの破棄・A レコード応答
-//! （NET-5・TASK-141.1・#321・TASK-141.2・#322・MS-8）。
+//! （NET-5・TASK-141.1・TASK-141.2・MS-8）。
 //!
 //! # 役割と関係
-//! - ネットワーク（`network::create_network` が作る bridge）の gateway の IPv4:53 に UDP で待ち受ける
-//!   ヘルパープロセスを 1 つ起動する基盤。質問セクションのパース（[`parse_question`]）、コンテナ名 → IPv4 の
-//!   レジストリ（[`DnsRegistry`]）、A 応答・REFUSED / NODATA の組み立て（[`RegistryHandler`]）を持つ
-//!   （TASK-141.2・#322）。上流 DNS への転送（コンテナ別の `--dns` マッピング）は [`upstream`]
-//!   （NET-12・TASK-185.3・#346）、参照カウントによるオンデマンド起動・終了は
-//!   [`refcount`]（NET-7・TASK-144.1・#329）が持つ。SIGTERM による正常終了は未実装（REPAIR-3）
-//! - 製品の経路は [`detach`]（#3070・NET-5・NET-7）: ヘルパーを `setsid` と二重 fork 相当で親から切り離して起動し、
-//!   `dns-helper` に pid・開始時刻・boot id を記録し（[`record`]・[`identity`]）、別プロセスから pidfd 経由で停止する
+//! - ネットワーク（`network::create_network` が作る bridge）の gateway の IPv4:53 に UDP で待ち受けるヘルパー
+//!   プロセスを 1 つ起動する基盤。質問セクションのパース（[`parse_question`]）、コンテナ名 → IPv4 のレジストリ
+//!   （[`DnsRegistry`]）、A 応答・REFUSED / NODATA の組み立て（[`RegistryHandler`]。TASK-141.2）を持つ。
+//!   上流 DNS への転送は [`upstream`]（NET-12・TASK-185.3）、参照カウントによるオンデマンド起動・終了は
+//!   [`refcount`]（NET-7・TASK-144.1）が持つ。SIGTERM による正常終了は未実装（REPAIR-3）。
+//! - 製品の経路は [`detach`]（NET-5・NET-7）: `setsid` と二重 fork 相当で親から切り離して起動し、`dns-helper` に
+//!   pid・開始時刻・boot id を記録し（[`record`]・[`identity`]）、別プロセスから pidfd 経由で停止する。
 //! - [`spawn_dns_helper`] と [`DnsHelperProcess`] は `Child` を握り `Drop` で止める**試験専用**の形（D11）。
-//!   [`refcount::ProcessLauncher`] と結合試験が使う。ヘルパー側の `main` は [`run_dns_helper_main`] を呼ぶ
-//!
-//! # netns の解釈
-//! 現行の bridge は `create_network` の呼び出し元の netns に作られる。ヘルパーは起動元の netns を継承し、
-//! その bridge の gateway アドレスに bind する（PoC-15 も同じ配置）。ルーター専用 netns を新設して
-//! ヘルパーを入れる読み方は crate 境界の設計変更になるため採らない。
-//!
-//! # レジストリの連携点
-//! コンテナ接続（`network::attach_container` の `AttachedContainer.address` が IPv4 のとき）で
-//! [`DnsRegistry::register`]、切断・停止で [`DnsRegistry::unregister`] を呼ぶ。
+//!   [`refcount::ProcessLauncher`] と結合試験が使う。ヘルパー側の `main` は [`run_dns_helper_main`] を呼ぶ。
+//! - netns: ヘルパーは起動元の netns を継承し、その netns に作られた bridge の gateway アドレスに bind する
+//!   （PoC-15 も同じ配置。ルーター専用 netns の新設は crate 境界の設計変更になるため採らない）。
+//! - レジストリ: `network::attach_container`（`AttachedContainer.address` が IPv4 のとき）で [`DnsRegistry::register`]、
+//!   切断・停止で [`DnsRegistry::unregister`] を呼ぶ。
 //!
 //! # 名前の経路と未実装（REPAIR-3）
-//! 切り離し起動（[`detach`]）したヘルパーは、制御 UDS（[`control`]。`Reload` の ack と `Stop`。#3071・D11）を持ち、
-//! `Reload` のたびにメンバー記録（`members/<id>`）を読み直して [`DnsRegistry`] を一括に差し替える
-//! （[`load`] が記録から名前を導く）。[`run_dns_helper_main`] はこの経路では [`RegistryHandler`] で答える。
-//! 単独の `--listen`（試験専用）は名前の経路を持たないので、従来どおり全クエリに NOTIMP を返す
-//! [`NotImplementedHandler`] を使う（空レジストリで実際の名前解決を妨げない）。[`RegistryHandler`] は同一プロセス内の
-//! 登録側（テスト・将来の組み込み）からも使える。TCP・AAAA・EDNS0 も未対応（上流転送は次に記す）。
-//! レジストリに無い名前は存在・不存在を断定せず REFUSED（AA=0）を返す。ただし [`upstream::ForwardingHandler`]
-//! （NET-12・TASK-185.3・#346）を組み立てた場合に限り、上流マッピング登録済みのコンテナからの管理外名は
-//! そのコンテナの `--dns` 上流へ転送する。この転送機構は製品の入口にはまだ未接続（`--dns` の上流の記録からの組み立ては #3072）で、
-//! 同一プロセス内の登録側（テスト・将来の組み込み）からのみ到達できる。転送は `serve` の受信ループではなく最大
-//! [`MAX_INFLIGHT_DEFERRED`] 件のワーカー（[`HandlerOutcome::Defer`]）で行い、上流の応答待ちで他のクエリを
-//! 待たせない。TCP 再試行（TC=1 応答）は未対応。
-//! DNS ヘルパーは plugin 側（`NetworkPlugin` の実装）が起動し、`crates/net` は core 側のライブラリである
-//! （PLUG-1。2026-10-12 のオーナー決定・`docs/design/network-wiring.md` の前提）。
+//! - 切り離し起動のヘルパーは制御 UDS（[`control`]。`Reload` の ack と `Stop`。D11）を持ち、`Reload` のたびに
+//!   メンバー記録（`members/<id>`）を読み直して [`DnsRegistry`] を一括に差し替える（[`load`] が記録から名前を導く）。
+//!   単独の `--listen`（試験専用）は名前の経路を持たず、全クエリに NOTIMP を返す [`NotImplementedHandler`] を使う。
+//! - レジストリに無い名前は存在・不存在を断定せず REFUSED（AA=0）。[`upstream::ForwardingHandler`] を組み立てた場合に限り、
+//!   上流マッピング登録済みのコンテナからの管理外名はそのコンテナの `--dns` 上流へ転送する（ワーカー
+//!   [`MAX_INFLIGHT_DEFERRED`] 件の [`HandlerOutcome::Defer`] で行い、`serve` の受信ループを待たせない）。
+//!   この転送機構は製品の入口に未接続（`--dns` の上流の記録からの組み立ては #3072）。TCP・AAAA・EDNS0・TCP 再試行（TC=1）は未対応。
+//! - DNS ヘルパーは plugin 側（`NetworkPlugin` の実装）が起動し、`crates/net` は core 側のライブラリである
+//!   （PLUG-1。`docs/design/network-wiring.md` の前提）。
 //!
-//! # 実機計測（TASK-141.3・#323）
-//! 正答率・レイテンシ・常駐 PSS の実機計測は `crates/net/tests/dns_helper_privileged.rs` の `--measure` モードと
-//! `scripts/bench/dns_helper_measure.sh` が行う。計測対象は上記の未実装（REPAIR-3）のため製品の入口
-//! [`run_dns_helper_main`] ではなく、テストバイナリが [`DnsHelperServer`] + [`RegistryHandler`] を直接組み立てた
-//! 計測専用ヘルパーである。製品の入口の数値ではないことに注意（実測・判定は TASK-142）。
+//! # 実機計測（TASK-141.3）
+//! 計測は `crates/net/tests/dns_helper_privileged.rs` の `--measure` と `scripts/bench/dns_helper_measure.sh` が行う。
+//! 対象は製品の入口 [`run_dns_helper_main`] ではなく、テストバイナリが [`DnsHelperServer`] + [`RegistryHandler`] を
+//! 直接組み立てた計測専用ヘルパーで、製品の入口の数値ではない（実測・判定は TASK-142）。
 //!
 //! # 安全性
-//! 受信バッファは固定長（513 バイト）で、512 バイト超は破棄する。外部入力の解析は `get` / `try_into` のみで
-//! 添字アクセス・`unwrap` を使わない。ヘッダー不正のパケットには応答しない。自前応答は要求長 + [`MAX_RESPONSE_GROWTH`]
-//! バイト以下に限る（増幅反射の防止）。上流転送の応答は 512 バイト以下に限る（[`upstream::SourceVerified`] で bridge の
-//! 送信元詐称防止を保証した場合だけ転送を有効にできるため、増幅の上限を緩める。TCP 再試行は未対応）。ログ・統計にはパケットの内容を載せない。待受・準備完了待ち・回収はすべて期限つき（REPAIR-5）。
+//! 受信バッファは固定長（513 バイト）で、512 バイト超は破棄する。外部入力の解析は `get` / `try_into` のみで添字アクセス・
+//! `unwrap` を使わない。ヘッダー不正のパケットには応答しない。自前応答は要求長 + [`MAX_RESPONSE_GROWTH`] バイト以下に限る
+//! （増幅反射の防止）。上流転送の応答は 512 バイト以下に限る（[`upstream::SourceVerified`] で bridge の送信元詐称防止を
+//! 保証した場合だけ転送を有効にできるため、増幅の上限を緩める）。ログ・統計にはパケットの内容を載せない。
+//! 待受・準備完了待ち・回収はすべて期限つき（REPAIR-5）。
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -559,7 +548,7 @@ impl DnsRegistry {
         Ok(RegisterOutcome::Inserted)
     }
 
-    /// 登録を `entries` で一括に差し替える（制御 UDS の `Reload` が使う。NET-5・#3071）。
+    /// 登録を `entries` で一括に差し替える（制御 UDS の `Reload` が使う。NET-5）。
     ///
     /// 書き込みロックの下で map ごと入れ替えるため、読み手は古い内容か新しい内容のどちらかだけを見る
     /// （半端な状態を見せない）。件数が [`MAX_REGISTRY_ENTRIES`] を超えるときは何も変えず
@@ -1110,7 +1099,7 @@ impl DnsHelperServer {
 /// 起動方式（`run_dns_helper_main` の引数から決まる）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelperMode {
-    /// `--listen` のみ（試験専用の従来の起動。親の `Child` として動く）。
+    /// `--listen` のみ（試験専用の起動。親の `Child` として動く）。
     Plain,
     /// 切り離し起動の段 1（`--dns-helper-detach --listen A --nonce N`）。`setsid` して段 2 を起動し即終了する。
     Detach,
@@ -1119,12 +1108,12 @@ enum HelperMode {
 }
 
 /// ヘルパープロセスの入口。受理する引数は次のとおり（それ以外は終了コード 2）。
-/// - `--listen <ipv4:port>` のみ: 従来の起動（試験専用。D11）。bind 後に stdout へ `READY <ip:port>` を 1 行だけ
+/// - `--listen <ipv4:port>` のみ: 単独の起動（試験専用。D11）。bind 後に stdout へ `READY <ip:port>` を 1 行だけ
 ///   出し、以後 stdout には書かない（親が pipe を閉じても EPIPE で落ちないため）
 /// - `--dns-helper-detach --listen A --nonce N`: 切り離し起動の段 1（Linux のみ。`detach` の doc）
 /// - `--dns-helper-stage2 --listen A --nonce N --state-root P --network NAME`: 段 2。識別行を stdout へ送り、stdin の
 ///   ack を 2 秒まで待ち、受けたらストアを開き直して制御 UDS を bind し、メンバー記録から名前を読み込み、
-///   UDP を bind して `READY`。以後 `Reload` で読み直し、`Stop` で終了する（`control`。#3071）。
+///   UDP を bind して `READY`。以後 `Reload` で読み直し、`Stop` で終了する（`control`）。
 ///   受けられなければ bind せずに終了する
 /// - 段 1 の `--state-root`（絶対パス）と `--network` は、切り離し起動の 2 段でだけ受ける（単独の `--listen` では受けない）
 ///
@@ -1274,8 +1263,8 @@ pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
         return ExitCode::from(1);
     }
     // 切り離し起動（段 2）は制御 UDS と並行して動かし、`Reload` で読み直した名前を `RegistryHandler` で答える。
-    // `--dns` の上流の割り当ても読み直すが、転送は `SourceVerified` の製品での証明が無いため有効にしない（#3072）。
-    // `Stop` で正常終了する（#3071）。SIGTERM による正常終了は未実装（REPAIR-3）。
+    // `--dns` の上流の割り当ても読み直すが、転送は `SourceVerified` の製品での証明が無いため有効にしない。
+    // `Stop` で正常終了する。SIGTERM による正常終了は未実装（REPAIR-3）。
     #[cfg(target_os = "linux")]
     if let Some(c) = control {
         return match c.serve(&mut server) {
@@ -1286,7 +1275,7 @@ pub fn run_dns_helper_main(args: impl Iterator<Item = OsString>) -> ExitCode {
             }
         };
     }
-    // 単独の `--listen`（試験専用）は名前の経路を持たないので、従来どおり全クエリに NOTIMP を返す
+    // 単独の `--listen`（試験専用）は名前の経路を持たないので、全クエリに NOTIMP を返す
     // （空レジストリで名前解決を妨げない）。親が kill するまで動き続ける。
     let stop = AtomicBool::new(false);
     match server.serve(&NotImplementedHandler, &stop) {
@@ -1923,7 +1912,7 @@ mod tests {
         assert_eq!(s.dropped(DropReason::Oversized), 1);
     }
 
-    // ---- TASK-141.2（#322）: 質問パース・レジストリ・A 応答 ----
+    // ---- TASK-141.2: 質問パース・レジストリ・A 応答 ----
 
     /// 任意の QNAME 文字列（ドット区切り）・QTYPE・QCLASS のクエリを組む。
     fn named_query(id: u16, flags: u16, name: &str, qtype: u16, qclass: u16) -> Vec<u8> {
@@ -2102,7 +2091,7 @@ mod tests {
         assert_eq!(answer(&h, &pkt).get(3), Some(&5));
     }
 
-    /// NET-5・#3071: `replace_all` は一括で差し替え、消えた名前は引けなくなる。上限超過は何も変えず拒否する。
+    /// NET-5: `replace_all` は一括で差し替え、消えた名前は引けなくなる。上限超過は何も変えず拒否する。
     #[test]
     fn net5_3071_replace_all_swaps_and_bounds() {
         let reg = DnsRegistry::new();

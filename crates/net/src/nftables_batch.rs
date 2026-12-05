@@ -1,39 +1,33 @@
 //! nfnetlink の固定ヘッダ `nfgenmsg` とバッチフレーミング（`NFNL_MSG_BATCH_BEGIN` / `END`）の
-//! バイト列コーデック（TASK-137.1・NET-11・REPAIR-2・MS-8・#304）。
+//! バイト列コーデック（TASK-137.1・NET-11・REPAIR-2・MS-8）。
 //!
-//! `nft` コマンドや汎用 crate に頼らず nf_tables のバッチメッセージを自前で組み立てる（NET-11）ための
-//! 最下層。`netlink` の `NlMsgBuilder` / `NlMsgIter` を再利用する純コーデックで、
-//! ソケット I/O・`unsafe`・OS 依存は持たない（3 OS でテストされる）。
+//! `nft` コマンドや汎用 crate に頼らず nf_tables のバッチメッセージを自前で組み立てる（NET-11）ための最下層。
+//! `netlink` の `NlMsgBuilder` / `NlMsgIter` を再利用する純コーデックで、ソケット I/O・`unsafe`・OS 依存は持たない
+//! （3 OS でテストされる）。
 //!
 //! # 呼び出し元
-//!
-//! - NEWTABLE / NEWCHAIN / DELTABLE の本体メッセージ組み立て（`table_chain`。#305・TASK-137.2）が
-//!   `NfGenMsg::put_into` と `nfnl_msg_type` を使い、`NftBatch::push_with` へ積む
-//! - `NETLINK_NETFILTER` ソケットでの送信と ACK 判定（`NetlinkNetfilterSocket::send_batch`。`ack`・`socket`。
-//!   Linux のみ。#306・TASK-137.3）が `NftBatchBytes` を送り、本体メッセージごとの ACK / エラーを判定する
+//! - NEWTABLE / NEWCHAIN / DELTABLE の本体メッセージ組み立て（`table_chain`。TASK-137.2）が `NfGenMsg::put_into` と
+//!   `nfnl_msg_type` を使い、`NftBatch::push_with` へ積む
+//! - `NETLINK_NETFILTER` ソケットでの送信と ACK 判定（`NetlinkNetfilterSocket::send_batch`。`ack`・`socket`。Linux のみ。
+//!   TASK-137.3）が `NftBatchBytes` を送り、本体メッセージごとの ACK / エラーを判定する
 //!
 //! # ワイヤーレイアウト
-//!
 //! ```text
 //! nfgenmsg (4B): nfgen_family:u8 | version:u8 | res_id:u16 (ビッグエンディアン)
 //! ```
-//!
-//! `netlink` の他フィールドはネイティブバイトオーダーだが、`res_id` だけは **ビッグエンディアン**
-//! （`__be16`）。BATCH_BEGIN / END の `res_id` は `NFNL_SUBSYS_NFTABLES` を指し、
-//! ここを誤るとカーネルが別サブシステムとして解釈する。
+//! `netlink` の他フィールドはネイティブバイトオーダーだが、`res_id` だけは **ビッグエンディアン**（`__be16`）。
+//! BATCH_BEGIN / END の `res_id` は `NFNL_SUBSYS_NFTABLES` を指し、ここを誤るとカーネルが別サブシステムとして解釈する。
 //! メッセージ type は `(subsystem << 8) | msg` で合成する（BATCH_BEGIN / END のみ生の 0x10 / 0x11）。
 //!
 //! # 信頼境界
-//!
-//! デコードは境界を `get()` で検証し panic しない。バッチへ積むメッセージは、ヘッダの妥当性・
-//! seq 一致・nf_tables サブシステムであることを検証し、違反は fail-closed で拒否する。
+//! デコードは境界を `get()` で検証し panic しない。バッチへ積むメッセージは、ヘッダの妥当性・seq 一致・
+//! nf_tables サブシステムであることを検証し、違反は fail-closed で拒否する。
 //!
 //! # 未実装範囲（REPAIR-3）
-//!
-//! ルール本体（NEWRULE）は `nftables_rules` が担当する（TASK-138.1・TASK-138.2）。NEWRULE の
-//! `NLM_F_ECHO` 応答からのルールハンドル取得と、echo の family・テーブル名・チェイン名の照合は `ack` が担う
-//! （NET-3・SEC-1・#2839・#2905。GETRULE dump は未実装）。実機前提テストは `tests/nftables_batch_privileged.rs`（TASK-137.4・#307。AGENTS.md「実機前提テスト」）。ソケット送信と ACK 判定
-//! （#306）は実装済みだが、`SO_SNDBUF` / `SO_RCVBUF` の調整・extended ACK・`NFTA_GEN_ID` は未実装（`socket` の doc）。
+//! ルール本体（NEWRULE）は `nftables_rules` が担当する（TASK-138.1・TASK-138.2）。NEWRULE の `NLM_F_ECHO` 応答からの
+//! ルールハンドル取得と、echo の family・テーブル名・チェイン名の照合は `ack` が担う（NET-3・SEC-1。GETRULE dump は
+//! 未実装。#2905）。`SO_SNDBUF` / `SO_RCVBUF` の調整・extended ACK・`NFTA_GEN_ID` も未実装（`socket` の doc）。
+//! 実機前提テストは `tests/nftables_batch_privileged.rs`（TASK-137.4。AGENTS.md「実機前提テスト」）。
 //! 定数値は Linux UAPI（`nfnetlink.h`・`netfilter.h`）に基づく。
 
 #[cfg(target_os = "linux")]
@@ -166,7 +160,7 @@ impl NfGenMsg {
 
     /// メッセージペイロード先頭から復号する。4 バイトを超える分（属性）は無視する。
     /// version は受信値を保持するだけで拒否しない。照合は呼び出し側が行う（送信側は `NftBatch::push_with`、
-    /// NEWRULE の echo は ack の `feed_rule_echo`、同期点の NEWGEN は ack の `feed_barrier`。#2970・#3039）。
+    /// NEWRULE の echo は ack の `feed_rule_echo`、同期点の NEWGEN は ack の `feed_barrier`）。
     pub fn decode(payload: &[u8]) -> Result<Self, NetError> {
         let head = payload.get(..NFGENMSG_LEN).ok_or_else(|| {
             data_loss(format!(
@@ -227,7 +221,7 @@ pub struct NftBatch {
     body_echo: Vec<Option<RuleEchoExpect>>,
 }
 
-/// echo 付き NEWRULE の要求から取った、echo 応答の照合用の期待値（NET-3・SEC-1・#2905）。
+/// echo 付き NEWRULE の要求から取った、echo 応答の照合用の期待値（NET-3・SEC-1）。
 ///
 /// 呼び出し側が別に渡す値ではなく、`NftBatch::push_with` が実際に積むバイト列から取り出す
 /// （送ったものと比べる値がずれない）。フィールドは非公開で、作れるのは `push_with` だけ。
@@ -286,7 +280,7 @@ impl NftBatchBytes {
     }
 
     /// `index` 番目の本体が echo 応答（`NLM_F_ECHO`。NEWRULE のルールハンドル取得）を要求しているか。
-    /// 範囲外は `false`（NET-3・#2839）。
+    /// 範囲外は `false`（NET-3）。
     pub fn body_echo(&self, index: usize) -> bool {
         self.body_echo.get(index).is_some_and(Option::is_some)
     }
@@ -312,7 +306,7 @@ impl NftBatch {
 
     /// 次の seq を `f` に渡して本体メッセージを組み立てさせ、検証のうえ追記する。
     /// echo 付き NEWRULE は、積むバイト列から family・テーブル名・チェイン名を取って echo 照合の期待値として
-    /// 記録する（`RuleEchoExpect`。取れない形は `InvalidArgument`。NET-3・SEC-1・#2905）。
+    /// 記録する（`RuleEchoExpect`。取れない形は `InvalidArgument`。NET-3・SEC-1）。
     /// 失敗時はバッファも seq も変えない。戻り値は割り当てた seq。
     pub fn push_with(
         &mut self,
@@ -343,7 +337,7 @@ impl NftBatch {
             return Err(invalid("message lacks NLM_F_ACK flag"));
         }
         // echo の応答は ACK 判定側が NEWRULE の形でしか解釈しない。それ以外へ付けた ECHO は応答を
-        // 受理できず結果不明になるため、積む時点で拒否する（NET-3・REPAIR-2・#2839）。
+        // 受理できず結果不明になるため、積む時点で拒否する（NET-3・REPAIR-2）。
         let echo = header.flags() & NLM_F_ECHO != 0;
         if echo && header.msg_type() != nfnl_msg_type(NFNL_SUBSYS_NFTABLES, NFT_MSG_NEWRULE) {
             return Err(invalid("NLM_F_ECHO is only supported for NEWRULE"));
@@ -361,7 +355,7 @@ impl NftBatch {
             return Err(invalid(format!("unknown nfproto family {}", nfg.family())));
         }
         // echo 付き NEWRULE は、応答の照合に使う family・テーブル名・チェイン名を、積むバイト列から
-        // 取る。取れない形（名前の欠落・重複等）は echo を照合できないため積む前に拒否する（SEC-1・#2905）。
+        // 取る。取れない形（名前の欠落・重複等）は echo を照合できないため積む前に拒否する（SEC-1）。
         let echo_expect = if echo {
             let attrs = NlMsgIter::new(&msg)
                 .next()
@@ -516,7 +510,7 @@ mod tests {
     }
 
     /// NET-3・REPAIR-2: echo 付きの NEWRULE は受理して添字ごとに記録し、NEWRULE 以外への ECHO は
-    /// `InvalidArgument` でバッファも seq も変えない（#2839）。
+    /// `InvalidArgument` でバッファも seq も変えない。
     #[test]
     fn echo_is_recorded_for_newrule_and_rejected_elsewhere() {
         use crate::nftables_rules::NFT_MSG_NEWRULE;
@@ -547,7 +541,7 @@ mod tests {
         );
     }
 
-    /// NET-3・SEC-1・#2905: echo 付き NEWRULE の期待値は積んだバイト列から取り、取れない形は
+    /// NET-3・SEC-1: echo 付き NEWRULE の期待値は積んだバイト列から取り、取れない形は
     /// `InvalidArgument` で拒否してバッファも seq も変えない。
     #[test]
     fn net3_echo_expect_is_taken_from_pushed_bytes_and_bad_shapes_rejected() {

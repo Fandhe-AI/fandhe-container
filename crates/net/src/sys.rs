@@ -1,44 +1,38 @@
 //! `NETLINK_ROUTE` / `NETLINK_NETFILTER` ソケットと、netns の作成・pin（`unshare` / bind `mount` / `umount2`。
 //! `crate::netns`。TASK-139.2.1・NET-1）に使う syscall・FFI の薄いラッパー（`crates/net` の `sys` モジュール。
 //! `unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
-//! 2026-09-27〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
-//! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
+//! [承認](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
+//! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)）。
 //!
 //! # 呼び出し文脈
-//! `crate::netlink_route::NetlinkRouteSocket`（NET-11・TASK-136.2.1・#843。nf_tables のバッチ送信 TASK-137.3・#306
-//! では protocol だけ `NETLINK_NETFILTER` に差し替えて再利用する）の `open` / `send` / `recv` が、
-//! `socket(2)`・`bind(2)`・`getsockname(2)`・`setsockopt(2)`・`sendto(2)`・`recvfrom(2)`・`poll(2)` を呼ぶために使う。
-//! メッセージの組み立て・解釈は `crate::netlink` のコーデックが担い、ここはバイト列を
-//! 運ぶだけで中身を解釈しない。
-//!
-//! `crate::add_host_dns` の hosts ファイル追記（NET-12・TASK-185.2・#345）は、管理ルートから
-//! 1 要素ずつ `openat(2)`（`O_NOFOLLOW`）で辿って開くために [`open_root_dir`]・
-//! [`open_dir_nofollow_at`]・[`open_path_nofollow_at`]・[`reopen_append`] を使う（パス再解決による
-//! TOCTOU を避ける。最終要素は `O_PATH` で開いて種別を確かめてから読み書き用に開き直す）。
+//! - `crate::netlink_route::NetlinkRouteSocket`（NET-11・TASK-136.2.1。nf_tables のバッチ送信 TASK-137.3 では protocol だけ
+//!   `NETLINK_NETFILTER` に差し替えて再利用する）の `open` / `send` / `recv` が `socket(2)`・`bind(2)`・`getsockname(2)`・
+//!   `setsockopt(2)`・`sendto(2)`・`recvfrom(2)`・`poll(2)` を呼ぶために使う。メッセージの組み立て・解釈は `crate::netlink`
+//!   のコーデックが担い、ここはバイト列を運ぶだけで中身を解釈しない。
+//! - `crate::add_host_dns` の hosts ファイル追記（NET-12・TASK-185.2）は、管理ルートから 1 要素ずつ `openat(2)`
+//!   （`O_NOFOLLOW`）で辿って開くために [`open_root_dir`]・[`open_dir_nofollow_at`]・[`open_path_nofollow_at`]・
+//!   [`reopen_append`] を使う（パス再解決による TOCTOU を避ける。最終要素は `O_PATH` で種別を確かめてから開き直す）。
 //!
 //! # 契約（事前承認の条件を満たす設計）
 //! - `unsafe fn` はこのモジュールの外へ公開しない。公開するのは安全な関数のみ
-//! - すべての `unsafe` ブロック・`unsafe extern "C"` 宣言に `// SAFETY:` で理由と
-//!   維持すべき不変条件を明記する
-//! - 定数は `cfg(target_arch = ...)` ごとに個別に定義し、値が同じでも他アーキテクチャの定義を
-//!   流用しない。対応外アーキテクチャでは各ラッパーが [`SysError::Unsupported`] を返す（fail-closed）
+//! - すべての `unsafe` ブロック・`unsafe extern "C"` 宣言に `// SAFETY:` で理由と維持すべき不変条件を明記する
+//! - 定数は `cfg(target_arch = ...)` ごとに個別に定義し、値が同じでも他アーキテクチャの定義を流用しない。対応外
+//!   アーキテクチャでは各ラッパーが [`SysError::Unsupported`] を返す（fail-closed）
 //! - 対応 arch は LP64 の x86_64・aarch64 だけで、各 `cfg` に `target_pointer_width = "64"` を含める。
-//!   x32 ABI・aarch64 ILP32 は対応外（#1700・REPAIR-2）
+//!   x32 ABI・aarch64 ILP32 は対応外（REPAIR-2）
 //! - 戻り値が `-1` のときは直後に `std::io::Error::last_os_error()` で errno を確保する
-//! - 送信・受信とも `MSG_DONTWAIT` で、待つのは期限つきの `poll(2)` だけ。残り時間は [`Deadline`]
-//!   （単調時計の開始時刻＋全体 timeout）から毎回計算し直し、無期限に待つ経路を持たない（REPAIR-5）
+//! - 送信・受信とも `MSG_DONTWAIT` で、待つのは期限つきの `poll(2)` だけ。残り時間は [`Deadline`]（単調時計の開始時刻＋
+//!   全体 timeout）から毎回計算し直し、無期限に待つ経路を持たない（REPAIR-5）
 //!
 //! # `libc` / `nix` について
-//! `sys` の本体は `libc` へ切り替えず、必要最小限の `extern "C"` 宣言を自前で持つ（`crates/core/src/sys.rs`
-//! と同じ流儀。dependency-policy）。宣言の正しさは `libc`（dev-dependencies のみ。#1318・#1837）との
-//! `const` 評価の照合で守る（子 `libc_abi`。#1841。方式は `docs/design/ffi-libc-check.md`）。`nix` は使わない。
+//! 本体は `libc` へ切り替えず、必要最小限の `extern "C"` 宣言を自前で持つ（`crates/core/src/sys.rs` と同じ流儀。
+//! dependency-policy）。宣言の正しさは `libc`（dev-dependencies のみ）との `const` 評価の照合で守る（子 `libc_abi`。
+//! 方式は `docs/design/ffi-libc-check.md`）。`nix` は使わない。
 //!
 //! # 実装メモ
-//! 受信切り詰め検出は `recvfrom(2)` に `MSG_TRUNC` を渡し、戻り値（データグラムの実長）が
-//! バッファ長を超えたことで判定する。これにより `msghdr` のレイアウト（glibc / musl 差）に
-//! 依存しない（`sendmsg` / `recvmsg` と同じ netlink データグラム意味論）。
-//! 受信前の長さ確認（[`peek_datagram_len`]）も同じ仕組みで、`MSG_PEEK | MSG_TRUNC` と長さ 0 の
-//! バッファにより、キューから取り除かずに先頭データグラムの実長だけを得る。
+//! 受信切り詰め検出は `recvfrom(2)` に `MSG_TRUNC` を渡し、戻り値（データグラムの実長）がバッファ長を超えたことで判定する
+//! （`msghdr` のレイアウト〔glibc / musl 差〕に依存しない）。受信前の長さ確認（[`peek_datagram_len`]）も同じ仕組みで、
+//! `MSG_PEEK | MSG_TRUNC` と長さ 0 のバッファにより、キューから取り除かずに先頭データグラムの実長だけを得る。
 
 #![cfg(target_os = "linux")]
 
@@ -414,7 +408,7 @@ fn kernel_addr() -> SockaddrNl {
 }
 
 /// bind 済みソケットのカーネル採番 `nl_pid`（port ID）を `getsockname(2)` で取得する
-/// （NET-11・#1313）。
+/// （NET-11）。
 ///
 /// `NetlinkRouteSocket::open_protocol` が bind 直後に呼び、応答の `nlmsg_pid` 照合に使う。
 /// 返った値が 0 かの判定は呼び出し側（socket 層）で行い、ここは値を運ぶだけ。アドレス長が
@@ -456,7 +450,7 @@ pub(crate) fn open_route_socket() -> Result<OwnedFd, SysError> {
     open_socket(consts::NETLINK_ROUTE)
 }
 
-/// `NETLINK_NETFILTER`（nf_tables のバッチ送信用。TASK-137.3・#306）の `SOCK_RAW|SOCK_CLOEXEC`
+/// `NETLINK_NETFILTER`（nf_tables のバッチ送信用。TASK-137.3）の `SOCK_RAW|SOCK_CLOEXEC`
 /// ソケットを開く（未 bind）。`SOCK_CLOEXEC` の理由は [`open_route_socket`] と同じ。
 pub(crate) fn open_netfilter_socket() -> Result<OwnedFd, SysError> {
     open_socket(consts::NETLINK_NETFILTER)
@@ -930,7 +924,7 @@ mod tests {
         enable_cap_ack(fd.as_fd()).expect("cap ack");
     }
 
-    /// NET-11・#1313: bind 後に `getsockname` で得た `nl_pid` は 0 でなく、ソケットごとに異なる。
+    /// NET-11: bind 後に `getsockname` で得た `nl_pid` は 0 でなく、ソケットごとに異なる。
     #[test]
     fn local_nl_pid_after_bind_is_nonzero_and_distinct() {
         let a = open_route_socket().expect("open a");
@@ -1151,7 +1145,7 @@ mod tests {
 }
 
 /// 自前 FFI 宣言と `libc`（dev-dependencies のみ。`=0.2.189`）の `const` 評価による機械照合
-/// （#1841・#1837・#1318・MVM-4・REPAIR-7・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
+/// （MVM-4・REPAIR-7・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 ///
 /// 宣言の誤りは分離・特権の欠陥になり得る（`CLONE_NEWNET`・`MS_BIND`・`O_NOFOLLOW` など）ため、食い違えば
 /// ビルドが失敗する（fail-closed）。関数は呼ばず型だけを比べるので `unsafe` は足さない。

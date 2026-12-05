@@ -1,56 +1,38 @@
-//! コンテナ用 network namespace の作成と pin（TASK-139.2.1・#847・NET-1・MS-8）。
+//! コンテナ用 network namespace の作成と pin（TASK-139.2.1・NET-1・MS-8）。
 //!
-//! `crate::network::attach_container` が「veth の peer 側を入れる netns」を用意するための下請けで、
-//! PoC-15 `netsetup` の `netns-create` に相当する。後続の runtime が名前（pin パス）でこの netns へ
-//! join でき、ネットワーク削除（`network::delete_network`。TASK-139.4）が同じパスから解放できるよう、netns をファイルへ
-//! bind マウントして固定（pin）する。`ip netns add` と同じ方式。
+//! `crate::network::attach_container` が veth の peer 側を入れる netns を用意するための下請け（PoC-15 `netsetup` の
+//! `netns-create` 相当）。runtime が名前（pin パス）で join でき、`network::delete_network`（TASK-139.4）が同じパスから
+//! 解放できるよう、netns をファイルへ bind マウントして固定（pin）する（`ip netns add` と同じ方式）。
 //!
 //! # 方式
-//!
-//! 呼び出しスレッドの netns は変えない。専用の使い捨て OS スレッドを 1 本起こし、そのスレッドだけが
-//! `unshare(CLONE_NEWNET)` → `/proc/thread-self/ns/net` を open → pin 先ファイルへ bind マウント、を行って
-//! 終了する。`CLONE_NEWNET` は `CLONE_NEWUSER` と違いマルチスレッドのプロセスでも合法で、影響は
-//! 呼び出したスレッドだけに閉じる。元の netns へ戻る必要が生じないので `setns` は使わない。
-//! 同じスレッドで、その netns に束縛された `NETLINK_ROUTE` ソケットの fd も開いて返す（netlink ソケットは
-//! 作成時の netns に束縛されるため、コンテナ netns の中の address / route を操作する手段はこれだけ。
-//! `setns` を使わないので `unsafe` も増えない。TASK-139.3・#316）。bind 以降は呼び出し側スレッドが行う。
-//! 結果（ns ファイルの fd とソケット fd）は `Mutex` + `Condvar` の受け渡し口で返し、待ちは期限つき（REPAIR-5）。
-//! 期限切れ後に完了したスレッドは、自分で pin のアンマウントとファイル削除を行って回収する
-//! （受け渡し口が `Abandoned` に切り替わっていることを完了時にロック下で確認する）。
+//! 呼び出しスレッドの netns は変えない。使い捨ての OS スレッドが `unshare(CLONE_NEWNET)` →
+//! `/proc/thread-self/ns/net` を open → pin 先ファイルへ bind マウントを行って終了する（`CLONE_NEWNET` はマルチ
+//! スレッドのプロセスでも合法で影響はそのスレッドだけ。`setns` は使わず `unsafe` も増えない）。同じスレッドで、その netns に
+//! 束縛された `NETLINK_ROUTE` ソケットの fd も開いて返す（netns の中の address / route を操作する唯一の手段。TASK-139.3）。
+//! 結果は `Mutex` + `Condvar` の受け渡し口で返し、待ちは期限つき（REPAIR-5）。期限切れ後に完了したスレッドは、受け渡し口が
+//! `Abandoned` であることをロック下で確認し、自分で pin のアンマウントとファイル削除を行って回収する。
 //!
 //! # 安全性の設計（P0。パストラバーサル・symlink・マウント伝播）
-//!
-//! - pin 先は「呼び出し側が渡す絶対パスのディレクトリ」直下の、検証済み `EndpointId`（`/` を含まず
-//!   `.` 始まりでない）をファイル名にした通常ファイル。`Path::join` のみで組み立てる
-//! - ディレクトリは symlink でない・group / other に書き込み不可・実効 UID の所有、のすべてを満たさない
-//!   場合は拒否する（fail-closed）。検査したディレクトリは開いた fd で固定し、pin ファイルの作成・伝播検査・
-//!   後始末は `/proc/self/fd/<dirfd>/<名前>` 経由で同じ実体に対して行う（検査後に祖先のパスが差し替えられても、
-//!   検査していない場所には作用しない）。ディレクトリより上位の経路の検証は呼び出し側の責務
-//! - pin 先ファイルは `create_new`（`O_EXCL`）で作る。既存物（他者のファイル・symlink）は上書きも
-//!   削除もしない。bind マウントの対象は、作成直後に保持した fd の `/proc/self/fd/<n>` で指定し、
-//!   作成から mount までの間のパス差し替えを塞ぐ
-//! - fd は `O_CLOEXEC`（std 既定）で、コンテナプロセスへ漏れない
-//!
-//! - 置き場ディレクトリを含むマウントの伝播が `shared` なら拒否する（fail-closed）。`shared` のまま
-//!   bind マウントすると peer の mount namespace へ pin が伝播し、unpin 後も別 namespace が保持して
-//!   netns が生き残りうるため。呼び出し側は置き場を private（または slave）なマウントにしておく
-//!   （例: `mount --bind DIR DIR && mount --make-private DIR`）。`ip netns add` のように置き場を
-//!   `MS_SHARED` の自己 bind にする処理は行わない。判定は置き場を開いた fd の mount ID（fdinfo の
-//!   `mnt_id`）で `/proc/self/mountinfo` の行を引いて行い（隠れたマウントを取り違えない。#2724）、
-//!   判定できなければ拒否する
-//! - 解除時の pin のマウント判定も、pin を開いた fd の mount ID で mountinfo の行を引いて行い、パス照合は
-//!   しない（行が引けなければ umount・unlink の前に拒否する。#2764）
-//! - 解除（`unpin`）が失敗したら `ContainerNetns` を呼び出し側へ返す（再試行可能）
-//! - 解除（`unpin_path`）は、本プロセスが作成して未解除の pin（プロセス内の所有記録 `PINS` と照合できる
-//!   もの）だけを対象にする。記録の無いファイル・マウントは形が pin と同じでも削除・アンマウントしない
-//!   （fail-closed）
-//! - 作成プロセスの終了後・再起動後の残置 pin は、置き場の `.owned/<endpoint>` に永続化した所有記録
-//!   （`owner_record`。#2824）と、attach の取り残しの請求書に控えた識別子（`unpin_path_expecting`）の
-//!   両方に一致し、さらにカーネルの実状態（nsfs の inode は umount の前、pin ファイルの inode と形は
-//!   unlink の前）も一致したときだけ解除できる。識別子を持たない `unpin_path` は再起動後の pin を扱わない
+//! - pin 先: 呼び出し側が渡す絶対パスのディレクトリ直下の、検証済み `EndpointId`（`/` を含まず `.` 始まりでない）を
+//!   ファイル名にした通常ファイル（`Path::join` のみで組み立てる）。ディレクトリより上位の経路の検証は呼び出し側の責務。
+//! - ディレクトリ: symlink でない・group / other に書き込み不可・実効 UID の所有、のすべてを満たさなければ拒否する
+//!   （fail-closed）。検査したディレクトリは開いた fd で固定し、pin ファイルの作成・伝播検査・後始末は
+//!   `/proc/self/fd/<dirfd>/<名前>` 経由で同じ実体に対して行う（検査後に祖先のパスが差し替えられても作用しない）。
+//! - pin ファイル: `create_new`（`O_EXCL`）で作り、既存物（他者のファイル・symlink）は上書きも削除もしない。bind マウントの
+//!   対象は作成直後に保持した fd の `/proc/self/fd/<n>` で指定し、作成から mount までのパス差し替えを塞ぐ。fd は `O_CLOEXEC`。
+//! - マウント伝播: 置き場を含むマウントが `shared` なら拒否する（fail-closed。pin が peer の mount namespace へ伝播し、unpin 後も
+//!   netns が生き残りうるため）。呼び出し側は置き場を private（または slave）にしておく（例: `mount --bind DIR DIR && mount
+//!   --make-private DIR`）。`ip netns add` のような `MS_SHARED` の自己 bind はしない。判定は置き場を開いた fd の mount ID
+//!   （fdinfo の `mnt_id`）で `/proc/self/mountinfo` の行を引いて行い（隠れたマウントを取り違えない）、判定できなければ拒否する。
+//! - 解除: pin のマウント判定も pin を開いた fd の mount ID で mountinfo の行を引き（パス照合はしない）、引けなければ
+//!   umount・unlink の前に拒否する。`unpin` が失敗したら `ContainerNetns` を呼び出し側へ返す（再試行可能）。
+//!   `unpin_path` は本プロセスが作成して未解除の pin（所有記録 `PINS` と照合できるもの）だけを対象にし、記録の無い
+//!   ファイル・マウントは形が同じでも削除・アンマウントしない（fail-closed）。
+//! - 再起動後の残置 pin: 置き場の `.owned/<endpoint>` の永続の所有記録（`owner_record`）と、attach の取り残しの請求書に控えた
+//!   識別子（`unpin_path_expecting`）の両方に一致し、カーネルの実状態（nsfs の inode は umount の前、pin ファイルの inode と
+//!   形は unlink の前）も一致したときだけ解除できる。識別子を持たない `unpin_path` は再起動後の pin を扱わない。
 //!
 //! # 権限
-//!
 //! `unshare(CLONE_NEWNET)` と `mount` / `umount2` に `CAP_SYS_ADMIN` が必要。本 crate は権限を上げない。
 
 #![cfg(target_os = "linux")]
@@ -227,7 +209,7 @@ const MAX_FDINFO_READ: u64 = 64 * 1024;
 /// `-` の後ろの super options は見ない（`nosuid` はマウントごとのフラグのため）。
 ///
 /// cli の `doctor` のランチャー診断が、ランチャーの実体が `nosuid` マウント上にあるか（setuid と file capability が
-/// 効かないか）を調べるために呼ぶ（SUP-14・CORE-6・#2661）。`mount_id` は開いたファイルの fd から
+/// 効かないか）を調べるために呼ぶ（SUP-14・CORE-6）。`mount_id` は開いたファイルの fd から
 /// [`file_mount_id`] で得る。パスの最長一致で選ぶと、祖先への重ねマウントや `mount --move` で隠れた古い子
 /// マウントの行を選んでしまい、行の順序も重ねた順と一致しないため、実体の mount ID で行を引く。
 /// マウントポイント等のパス欄は比べないため、非 UTF-8 の名前があっても置換せずにそのまま扱える。
@@ -263,7 +245,7 @@ pub enum MountLookupError {
 /// （OS 呼び出しを含まない純粋関数）。[`mount_option_by_id`]・[`mount_fstype_by_id`]・伝播検査
 /// （`check_propagation`）・pin のマウント判定（`pin_mount_state`）が共有する行の選び方で、パス欄を比べないため非 UTF-8 の名前も置換せずに扱える。
 /// 6 番目の欄より後に `-` 区切りが無い行・同じ ID の行が複数ある場合は `MalformedEntry`、行が無ければ
-/// `MountNotFound`（呼び出し側は fail-closed に扱う。#2724）。
+/// `MountNotFound`（呼び出し側は fail-closed に扱う）。
 fn mount_entry_by_id(mountinfo: &[u8], mount_id: u64) -> Result<Vec<&[u8]>, MountLookupError> {
     let mut found: Option<Vec<&[u8]>> = None;
     for line in mountinfo.split(|b| *b == b'\n') {
@@ -294,7 +276,7 @@ fn mount_entry_by_id(mountinfo: &[u8], mount_id: u64) -> Result<Vec<&[u8]>, Moun
 ///
 /// cli の `doctor` が `/proc/sys/net`・`/proc/net` を開いた fd の mount ID（[`file_mount_id`]）でこれを呼び、
 /// procfs 上にあることを確かめる（NET-10・TASK-148.1）。パスの最長一致では祖先への重ねマウントや
-/// `mount --move` で隠れた古い子マウントの行を選びうるため、実体の mount ID で引く（#2724）。
+/// `mount --move` で隠れた古い子マウントの行を選びうるため、実体の mount ID で引く。
 /// 行が無い・壊れている・重複・種別欄が無い／UTF-8 でない場合は `Err`（呼び出し側は fail-closed）。
 /// OS 呼び出しを含まない純粋関数。
 pub fn mount_fstype_by_id(mountinfo: &[u8], mount_id: u64) -> Result<String, MountLookupError> {
@@ -315,7 +297,7 @@ pub fn mount_fstype_by_id(mountinfo: &[u8], mount_id: u64) -> Result<String, Mou
 /// 呼び出し側（`add_host_dns::hosts_file` は理由ごとの message に写す）が理由を型で区別できるように
 /// する。io::Error の文字列から理由を読み戻さない（REPAIR-1）。
 /// `Missing`・`Duplicate`・`Invalid` の判定は core の `mountinfo_identity` の同名の型と揃える
-/// （#2974・SEC-1・NET-1・REPAIR-2。実装は共有しない。判断は `docs/design/fdinfo-mnt-id-parsing.md`・#3140 で、
+/// （SEC-1・NET-1・REPAIR-2。実装は共有しない。判断は `docs/design/fdinfo-mnt-id-parsing.md` で、
 /// 一致は共有 fixture の `repair1_net_fdinfo_mnt_id_shared_cases` が機械照合する）。
 #[derive(Debug)]
 pub(crate) enum FdinfoMountIdError {
@@ -345,7 +327,7 @@ pub(crate) fn read_fdinfo_mount_id(file: &File) -> Result<u64, FdinfoMountIdErro
 /// `r` を [`MAX_FDINFO_READ`] までだけ読む。超過は切り捨てず `TooLarge`（fail-closed。確保量は上限 + 1 で頭打ち）。
 ///
 /// core・gpu の `read_fdinfo_bounded` と同じ形に分けた純関数で、共有 fixture の照合試験
-/// （`repair1_net_fdinfo_mnt_id_shared_cases`・#3140）が `Cursor` で呼ぶ。
+/// （`repair1_net_fdinfo_mnt_id_shared_cases`）が `Cursor` で呼ぶ。
 fn read_fdinfo_bounded(r: impl std::io::Read) -> Result<Vec<u8>, FdinfoMountIdError> {
     use std::io::Read as _;
     let mut buf = Vec::new();
@@ -361,7 +343,7 @@ fn read_fdinfo_bounded(r: impl std::io::Read) -> Result<Vec<u8>, FdinfoMountIdEr
 /// 開いたファイルが属するマウントの ID（mountinfo の 1 番目の欄と同じ値）を `/proc/self/fdinfo/<fd>` の
 /// `mnt_id:` 行から読む（Linux 3.15 以降）。読めない・上限超過・行が無い・重複する・値が不正な場合はエラー。
 ///
-/// cli の `doctor` が [`mount_option_by_id`] に渡す ID を得るために呼ぶ（SUP-14・#2661）。
+/// cli の `doctor` が [`mount_option_by_id`] に渡す ID を得るために呼ぶ（SUP-14）。
 /// 実体は `read_fdinfo_mount_id` で、ここは `io::Error` に写す薄い包み。
 pub fn file_mount_id(file: &File) -> io::Result<u64> {
     read_fdinfo_mount_id(file).map_err(|e| match e {
@@ -386,7 +368,7 @@ pub fn file_mount_id(file: &File) -> io::Result<u64> {
 /// `/proc/self/fdinfo/<fd>` の本文から `mnt_id:` 行の値を取り出す（OS 呼び出しを含まない純粋関数）。
 ///
 /// 行頭が `mnt_id:` の行だけを対象にし、無ければ `Missing`、2 つ以上あれば値の正否や同値かに関わらず
-/// `Duplicate`、値が `u64` でなければ `Invalid`（core の判定と同じ。#2974・SEC-1・NET-1・REPAIR-2）。
+/// `Duplicate`、値が `u64` でなければ `Invalid`（core の判定と同じ。SEC-1・NET-1・REPAIR-2）。
 /// `pos:`・`flags:` 等の他の行は無視する。
 fn parse_fdinfo_mnt_id(text: &[u8]) -> Result<u64, FdinfoMountIdError> {
     let mut found: Option<&[u8]> = None;
@@ -410,7 +392,7 @@ fn parse_fdinfo_mnt_id(text: &[u8]) -> Result<u64, FdinfoMountIdError> {
 /// （OS 呼び出しを含まない純粋関数。単体テスト用に分離）。
 ///
 /// 行はパスの最長一致ではなく、置き場ディレクトリを開いた fd の mount ID で引く。祖先への重ねマウントや
-/// `mount --move` で隠れた古い子マウントの行を選んで shared のマウント上に pin を作る事故を防ぐ（#2724）。
+/// `mount --move` で隠れた古い子マウントの行を選んで shared のマウント上に pin を作る事故を防ぐ。
 /// 行が無い・壊れている・重複している場合は拒否する（fail-closed。`Internal`）。
 fn check_propagation(mountinfo: &[u8], mount_id: u64) -> Result<(), NetError> {
     let fields = match mount_entry_by_id(mountinfo, mount_id) {
@@ -550,7 +532,7 @@ pub(crate) fn create_pinned(
     let pin = base.join(name);
     // 本関数内の操作に使う、固定したディレクトリ経由のパス。
     let via = dir.entry(name);
-    // 永続の所有記録の置き場（#2824）。何かを作る前に開き、使えなければ何も作らずに失敗する。
+    // 永続の所有記録の置き場。何かを作る前に開き、使えなければ何も作らずに失敗する。
     let owned = OwnedDir::open(&dir, true).map_err(|e| fail(e, None))?;
     let file = OpenOptions::new()
         .write(true)
@@ -762,38 +744,33 @@ pub(crate) fn unpin(ns: ContainerNetns) -> Result<(), UnpinFailure<ContainerNetn
 
 /// pin パスだけから netns の pin を解除する（`ContainerNetns` を手放した後の再試行用）。
 ///
-/// ロールバックで `unpin` が失敗するとハンドルは破棄され、マウントとファイルだけが残る。接続失敗の
-/// 報告（`AttachRollbackReport::leftover`）に載った pin パスを、同じプロセス内でここへ渡すと、アンマウントと
-/// ファイル削除をやり直せる（所有記録は解除に成功するまで残る）。すでに消えている（`ENOENT`）場合は
-/// 成功扱い（冪等）。
+/// ロールバックで `unpin` が失敗するとマウントとファイルだけが残る。接続失敗の報告
+/// （`AttachRollbackReport::leftover`）の pin パスを同じプロセス内で渡すと、アンマウントとファイル削除をやり直せる
+/// （所有記録は解除に成功するまで残る）。すでに消えている（`ENOENT`）場合は成功扱い（冪等）。
 ///
 /// 任意ファイルの削除・他者の pin の解除を防ぐため（P0）、次のすべてを満たす pin だけを対象にする（fail-closed）。
 /// - 絶対パスで、親ディレクトリが置き場の検証（symlink でない・group / other 書き込み不可・実効 UID 所有）に通る。
-///   親ディレクトリは開いた fd で固定し、以降の操作は `/proc/self/fd/<dirfd>/<名前>` 経由で行う
-///   （検査後に親のパスが差し替えられても、検査した同じディレクトリに対してだけ作用する）
-/// - 本プロセスの `create_pinned` が作って未解除の pin であること。作成時に控えた「pin ファイルの (dev, ino)」
-///   （未マウント時）または「固定した netns の (dev, ino)」（nsfs マウント中）に現在の実体が一致すること
-///   （操作の直前に stat し直して照合）。記録が無い pin（作成プロセスの終了後・再起動後の残置）は、
-///   マウントの有無に関わらず umount・削除の前に `FailedPrecondition` で拒否する。形（mode `0o400`・
-///   サイズ 0・実効 UID 所有の通常ファイル）だけでは本モジュールが作った pin と証明できず、任意の空ファイルの
-///   削除や同一 UID の別プロセスの netns の破棄につながるため。プロセスをまたぐ清掃は
-///   `unpin_path_expecting`（請求書の識別子と、置き場の `.owned/<名前>` に永続化した所有記録の
-///   三者照合。#2824）だけが扱い、識別子を持たない本関数は扱わない（連番で世代を固定できないため）
+///   親は開いた fd で固定し、以降は `/proc/self/fd/<dirfd>/<名前>` 経由で操作する（検査後に差し替えられない）
+/// - 本プロセスの `create_pinned` が作って未解除の pin で、作成時に控えた「pin ファイルの (dev, ino)」（未マウント時）または
+///   「固定した netns の (dev, ino)」（nsfs マウント中）に、操作の直前に stat し直した現在の実体が一致する。記録が無い pin
+///   （作成プロセスの終了後・再起動後の残置）は、マウントの有無に関わらず umount・削除の前に `FailedPrecondition` で拒否する
+///   （形だけでは本モジュールが作った pin と証明できず、任意の空ファイルの削除や同一 UID の別プロセスの netns の破棄に
+///   つながるため）。プロセスをまたぐ清掃は `unpin_path_expecting`（請求書の識別子と置き場の `.owned/<名前>` の
+///   所有記録の三者照合）だけが扱い、識別子を持たない本関数は扱わない（連番で世代を固定できないため）
 /// - pin を開いた fd の mount ID が置き場と同じ（未マウント）か、その ID の mountinfo の行が `nsfs` である
 /// - アンマウント後の実体が、作成時の pin ファイル（上記 inode）かつ本モジュールが作った形
 ///   （実効 UID 所有・mode `0o400`・サイズ 0 の通常ファイル）
-/// - `create_pinned` の時間切れ後も裏で動作中のワーカーが居る pin ではない（ワーカーが完了するまで
-///   `FailedPrecondition` で拒否する。unlink が先行すると、ワーカーが unlink 済み inode へ bind マウントして
-///   名前の無い netns マウントがリークするため。完了後に再試行すれば、回収済みか解除できる）
+/// - `create_pinned` の時間切れ後も裏で動作中のワーカーが居る pin ではない（完了まで `FailedPrecondition` で拒否する。
+///   unlink が先行すると名前の無い netns マウントがリークするため。完了後に再試行すれば回収済みか解除できる）
 ///
-/// 残る隙間: 親ディレクトリ内の最終要素の差し替えは、同ディレクトリへ書ける実効 UID 本人（検証で他者の
-/// 書き込みは排除済み）にしかできず、stat から umount / unlink までの数命令の間に限られる。
+/// 残る隙間: 親ディレクトリ内の最終要素の差し替えは、同ディレクトリへ書ける実効 UID 本人にしかできず、stat から
+/// umount / unlink までの数命令の間に限られる。
 pub fn unpin_path(pin: &Path) -> Result<(), NetError> {
     unpin_path_checked(pin, None, MountPolicy::Unmount)
 }
 
 /// 現在の pin の識別子（本プロセスの作成記録）を返す。記録が無い・pin が無いときは `None`。何も変更しない。
-/// attach の取り残しの請求書が、どの接続世代の pin を指すかを固定するために使う（NET-1・#2681）。
+/// attach の取り残しの請求書が、どの接続世代の pin を指すかを固定するために使う（NET-1）。
 pub(crate) fn pin_identity(pin: &Path) -> Result<Option<PinIdentity>, NetError> {
     let m = match fs::symlink_metadata(pin) {
         Ok(m) => m,
@@ -809,13 +786,13 @@ pub(crate) fn pin_identity(pin: &Path) -> Result<Option<PinIdentity>, NetError> 
 
 /// [`unpin_path`] に加え、現在の pin が `expected`（請求書に控えた識別子）と同じ作成のものであることを、
 /// 解除の直前に所有記録と照合する。別世代の pin（同じ名前に作り直されたもの）は `FailedPrecondition` で
-/// 拒否し何も解除しない（NET-1・#2681）。pin が既に無ければ成功（冪等）。
+/// 拒否し何も解除しない（NET-1）。pin が既に無ければ成功（冪等）。
 pub(crate) fn unpin_path_expecting(pin: &Path, expected: PinIdentity) -> Result<(), NetError> {
     unpin_path_checked(pin, Some(expected), MountPolicy::Unmount)
 }
 
 /// [`unpin_path_expecting`] と同じ照合に加え、マウントが 1 つでもあれば umount せずに拒否する
-/// （ホストの再起動をまたぐ記録だけの detach 用。NET-1・SEC-1・#3412）。
+/// （ホストの再起動をまたぐ記録だけの detach 用。NET-1・SEC-1）。
 ///
 /// 前の boot の nsfs マウントは再起動で残らないので、マウントが見えるなら今の boot の別の利用者のものである。
 /// nsfs の inode 番号は boot をまたいで再利用されうるため、識別子の照合だけで umount させない。
@@ -877,7 +854,7 @@ fn unpin_in_dir(
     let euid = sys::effective_uid();
 
     // 固定済みの dirfd からの相対で pin を O_PATH|O_NOFOLLOW で開き、inode と mount ID を同じ fd から取る
-    // （パス文字列での照合をしない。#2764）。O_PATH のため FIFO・デバイスでも副作用が無い。
+    // （パス文字列での照合をしない）。O_PATH のため FIFO・デバイスでも副作用が無い。
     let c_name = CString::new(name.as_bytes())
         .map_err(|_| NetError::new(NetErrorCode::InvalidArgument, "netns pin name contains NUL"))?;
     let pin_file = match sys::open_path_nofollow_at(dir.file.as_fd(), &c_name) {
@@ -972,7 +949,7 @@ fn unpin_in_dir(
         PinMount::Nsfs => {
             // 所有を証明できない nsfs マウントは umount 前に拒否する（fail-closed）。umount すると
             // 後続の検査で拒否しても名前空間は既に切り離されており、同一 UID の別プロセスの pin を
-            // 破棄しうる。作成プロセス終了後の清掃は、永続の所有記録（`record` へ読み込み済み。#2824）との
+            // 破棄しうる。作成プロセス終了後の清掃は、永続の所有記録（`record` へ読み込み済み）との
             // 照合を通ったものだけで、ここでも umount の前に nsfs の inode を照合する。
             let Some(r) = record else {
                 return Err(not_our_pin());
@@ -1063,7 +1040,7 @@ struct PinRecord {
     file: FileId,
     ns: Option<FileId>,
     /// 作成ごとに払い出す連番（プロセス内で単調増加）。inode 番号は解除後に再利用されうるため、
-    /// 同じ名前に作り直された別世代の pin を区別する（請求書の `PinIdentity`。NET-1・#2681）。
+    /// 同じ名前に作り直された別世代の pin を区別する（請求書の `PinIdentity`。NET-1）。
     serial: u64,
 }
 
@@ -1072,7 +1049,7 @@ static PIN_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// 作成の連番を払い出す。プロセス内で単調増加し、現在時刻（UNIX epoch からの ns）を下限にするため、
 /// 再起動後の値は前のプロセスの値より大きくなる（請求書・永続の所有記録の連番が再起動をまたいで
-/// 衝突しない。#2824）。時計が戻った場合に限り衝突しうるが、照合は dev:ino の一致も要るため、
+/// 衝突しない）。時計が戻った場合に限り衝突しうるが、照合は dev:ino の一致も要るため、
 /// 実害には複数の偶然の一致が必要になる（残余リスクとして `docs/design/network-reclaim-persistence.md` に記す）。
 fn next_pin_serial() -> u64 {
     let now = std::time::SystemTime::now()
@@ -1193,12 +1170,12 @@ pub(crate) fn pin_exists_in(
 }
 /// 置き場 `dir` を [`open_pin_dir`] と同じ検査で開き、その識別子 (st_dev, st_ino) を返す。何も変更しない。
 /// attach の意図記録が接続前の置き場の同一性を控え、後の照合（`network::reconcile`）が置き場の移動・
-/// 差し替えを見分けるために使う（NET-1・SEC-1・#3346）。検査に通らない・開けない場合は `None`。
+/// 差し替えを見分けるために使う（NET-1・SEC-1）。検査に通らない・開けない場合は `None`。
 pub(crate) fn pin_dir_identity(dir: &Path) -> Option<(u64, u64)> {
     open_pin_dir(dir).ok().map(|p| p.id)
 }
 
-/// 固定設定の置き場 `dir` の直下に `id` 名の pin が無いことを確かめる（attach の取り残しの回収用。#2681）。
+/// 固定設定の置き場 `dir` の直下に `id` 名の pin が無いことを確かめる（attach の取り残しの回収用）。
 ///
 /// 置き場は作成時と同じ検査（[`open_pin_dir`]）を通して fd で固定し、固定した fd 経由で `lstat` する。
 /// 不存在（`NotFound`）だけが `Ok(true)`、存在すれば `Ok(false)`、置き場を検査できない・判定できない場合は
@@ -1244,7 +1221,7 @@ enum PinMount {
 
 /// pin を開いた fd の mount ID から pin のマウント状態を判定する（OS 呼び出しを含まない純粋関数）。
 ///
-/// `unpin_in_dir` から呼ばれる（NET-1・SEC-1・#2764）。パス照合ではなく、fd の mount ID（`pin_mnt_id`）で
+/// `unpin_in_dir` から呼ばれる（NET-1・SEC-1）。パス照合ではなく、fd の mount ID（`pin_mnt_id`）で
 /// mountinfo の行を引き、その fstype が `nsfs` かで決める。同じパスへ重ねたマウントや隠れた古いマウントが
 /// あっても、fd が実際に属するマウントだけを見る。`pin_mnt_id == dir_mnt_id`（置き場と同じマウント）なら
 /// 未マウントとして mountinfo を引かない。行が無い・壊れている・重複は `Err`（呼び出し側は umount・unlink
@@ -1397,7 +1374,7 @@ mod tests {
 
     /// NET-1・P0: 所有記録の無いファイルは、置き場検証と形の検査（実効 UID 所有・0o400・空の通常ファイル）を
     /// 通っても削除しない（作成プロセスの終了後の残置を含む。プロセスをまたぐ清掃は永続の所有記録と請求書の
-    /// 識別子を要する `unpin_path_expecting` だけが扱う。#2824）。
+    /// 識別子を要する `unpin_path_expecting` だけが扱う）。
     #[test]
     fn net1_unpin_path_rejects_pin_shaped_file_without_record() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1486,7 +1463,7 @@ mod tests {
         let _ = fs::remove_dir_all(base);
     }
 
-    /// NET-1・REPAIR-3・#2824: 再起動後（メモリの記録なし）でも、永続の所有記録と請求書の識別子が一致する
+    /// NET-1・REPAIR-3: 再起動後（メモリの記録なし）でも、永続の所有記録と請求書の識別子が一致する
     /// pin は外せる。pin ファイルと所有記録の両方が消える。
     #[test]
     fn net1_unpin_expecting_cross_process_removes_recorded_pin() {
@@ -1502,7 +1479,7 @@ mod tests {
         cleanup_scratch(&base);
     }
 
-    /// NET-1・SEC-1・#3412: 再起動後の回収用の解除は、未マウントで所有記録と識別子が一致する空の pin だけを消し、
+    /// NET-1・SEC-1: 再起動後の回収用の解除は、未マウントで所有記録と識別子が一致する空の pin だけを消し、
     /// pin ファイルと所有記録の両方が無くなる。無ければ冪等に成功する。
     #[test]
     fn net1_3412_unpin_stale_removes_unmounted_recorded_pin() {
@@ -1519,7 +1496,7 @@ mod tests {
         cleanup_scratch(&base);
     }
 
-    /// NET-1・SEC-1・#3412: 識別子が違う（別世代）・所有記録が無い pin は消さずに拒否する。
+    /// NET-1・SEC-1: 識別子が違う（別世代）・所有記録が無い pin は消さずに拒否する。
     #[test]
     fn net1_3412_unpin_stale_refuses_foreign_or_unrecorded_pin() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1547,7 +1524,7 @@ mod tests {
         cleanup_scratch(&base);
     }
 
-    /// NET-1・REPAIR-3・#2824: 所有記録が無い・壊れている・symlink・mode 違反なら、何も外さずに拒否する。
+    /// NET-1・REPAIR-3: 所有記録が無い・壊れている・symlink・mode 違反なら、何も外さずに拒否する。
     #[test]
     fn net1_unpin_expecting_cross_process_rejects_missing_or_invalid_record() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -1592,7 +1569,7 @@ mod tests {
         cleanup_scratch(&base);
     }
 
-    /// NET-1・REPAIR-3・#2824: 請求書の識別子（serial・ino・dev のどれか 1 つ）が記録と違えば拒否し、何も外さない。
+    /// NET-1・REPAIR-3: 請求書の識別子（serial・ino・dev のどれか 1 つ）が記録と違えば拒否し、何も外さない。
     #[test]
     fn net1_unpin_expecting_cross_process_rejects_identity_mismatch() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1638,7 +1615,7 @@ mod tests {
         cleanup_scratch(&base);
     }
 
-    /// NET-1・REPAIR-3・#2824（AC3）: 手動回収のあと同じ名前に作り直された新しい pin を、古い請求書では外さない。
+    /// NET-1・REPAIR-3（AC3）: 手動回収のあと同じ名前に作り直された新しい pin を、古い請求書では外さない。
     #[test]
     fn net1_unpin_expecting_rejects_recreated_pin() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1679,7 +1656,7 @@ mod tests {
         cleanup_scratch(&base);
     }
 
-    /// NET-1・REPAIR-3・#2824: 識別子を持たない `unpin_path` は、所有記録があっても再起動後の pin を外さない。
+    /// NET-1・REPAIR-3: 識別子を持たない `unpin_path` は、所有記録があっても再起動後の pin を外さない。
     #[test]
     fn net1_unpin_path_ignores_ledger_after_restart() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1694,7 +1671,7 @@ mod tests {
         cleanup_scratch(&base);
     }
 
-    /// NET-1・REPAIR-3・#2824: 作成の連番は単調増加し、現在時刻（ns）を下限にする（再起動後に衝突しない）。
+    /// NET-1・REPAIR-3: 作成の連番は単調増加し、現在時刻（ns）を下限にする（再起動後に衝突しない）。
     #[test]
     fn net1_next_pin_serial_is_monotonic_and_time_based() {
         let start = std::time::SystemTime::now()
@@ -1791,7 +1768,7 @@ mod tests {
         }
     }
 
-    /// NET-1・#2764: pin を開いた fd の mount ID でマウント状態を判定する。
+    /// NET-1: pin を開いた fd の mount ID でマウント状態を判定する。
     #[test]
     fn net1_pin_mount_state_from_mountinfo() {
         let info = b"\
@@ -1815,7 +1792,7 @@ mod tests {
         );
     }
 
-    /// NET-1・#2764: 同じパスに重ねたマウントでも fd の ID で引き、行の順序に依らない。
+    /// NET-1: 同じパスに重ねたマウントでも fd の ID で引き、行の順序に依らない。
     #[test]
     fn net1_pin_mount_state_stacked_same_path() {
         let nsfs = "52 30 0:4 net:[4026531993] /run/ns/c rw - nsfs nsfs rw\n";
@@ -1827,7 +1804,7 @@ mod tests {
         }
     }
 
-    /// NET-1・#2764: 隠れた古い nsfs マウントが同じパス文字列で残っていても取り違えない。
+    /// NET-1: 隠れた古い nsfs マウントが同じパス文字列で残っていても取り違えない。
     #[test]
     fn net1_pin_mount_state_hidden_mount() {
         let info = b"\
@@ -1841,7 +1818,7 @@ mod tests {
         assert_eq!(pin_mount_state(info, 60, 60), Ok(PinMount::None));
     }
 
-    /// NET-1・#2764: 実 fd（O_PATH）から mount ID が読め、未マウントの通常ファイルは `None` になる。
+    /// NET-1: 実 fd（O_PATH）から mount ID が読め、未マウントの通常ファイルは `None` になる。
     #[test]
     fn net1_pin_mount_state_real_fd_unmounted() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1875,7 +1852,7 @@ mod tests {
 43 41 0:42 / /run/priv/slave rw shared:7 master:3 - tmpfs tmpfs rw
 ";
 
-    /// NET-1・#2724: 置き場を含むマウントの伝播判定を mount ID で行う（shared 拒否・private / slave 許可）。
+    /// NET-1: 置き場を含むマウントの伝播判定を mount ID で行う（shared 拒否・private / slave 許可）。
     #[test]
     fn net1_propagation_check_by_mount_id() {
         let code = |id: u64| check_propagation(MOUNTINFO.as_bytes(), id).map_err(|e| e.code());
@@ -1886,7 +1863,7 @@ mod tests {
         assert_eq!(code(43), Err(NetErrorCode::FailedPrecondition));
     }
 
-    /// NET-1・#2724: 祖先への重ねマウントで隠れた子マウントの行を、パス上の位置で取り違えない。
+    /// NET-1: 祖先への重ねマウントで隠れた子マウントの行を、パス上の位置で取り違えない。
     #[test]
     fn net1_propagation_check_does_not_pick_hidden_mount() {
         // 41 は /run/netns の隠れた private な古い子、60 は後から /run に重ねた shared。
@@ -1907,7 +1884,7 @@ mod tests {
         assert_eq!(code(rev, 41), Err(NetErrorCode::FailedPrecondition));
     }
 
-    /// NET-1・#2724: 行が無い・重複・壊れている場合は拒否する（fail-closed）。
+    /// NET-1: 行が無い・重複・壊れている場合は拒否する（fail-closed）。
     #[test]
     fn net1_propagation_check_rejects_unknown_mount() {
         let dup = b"1 0 0:1 / / rw - tmpfs t rw\n1 0 0:2 / /a rw - tmpfs t rw\n";
@@ -1918,7 +1895,7 @@ mod tests {
         }
     }
 
-    /// NET-10・TASK-148.1・#2724: mount ID で行を引いた fstype（欠け・重複・不在は理由つきの Err）。
+    /// NET-10・TASK-148.1: mount ID で行を引いた fstype（欠け・重複・不在は理由つきの Err）。
     #[test]
     fn net10_mount_fstype_by_id() {
         let info = b"\
@@ -1952,7 +1929,7 @@ mod tests {
         );
     }
 
-    /// SUP-14・#2661: mount ID で行を引き、per-mount options のトークン完全一致で判定する（super options は
+    /// SUP-14: mount ID で行を引き、per-mount options のトークン完全一致で判定する（super options は
     /// 見ない・行順や重ねマウントに依らない・非 UTF-8 のパス欄も置換せずに扱う）。
     #[test]
     fn sup14_mount_option_by_id() {
@@ -1995,7 +1972,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-1・SEC-1・#3140: core の fixture（`crates/core/testdata/fdinfo_mnt_id_cases.txt`）の全事例で、解析結果が期待と一致する。UTF-8 でない本文の差だけ `net=` で上書きできる。
+    /// REPAIR-1・SEC-1: core の fixture（`crates/core/testdata/fdinfo_mnt_id_cases.txt`）の全事例で、解析結果が期待と一致する。UTF-8 でない本文の差だけ `net=` で上書きできる。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair1_net_fdinfo_mnt_id_shared_cases() {
@@ -2094,7 +2071,7 @@ mod tests {
         ));
     }
 
-    /// SUP-14・#2661: fdinfo の `mnt_id:` 行の取り出し。
+    /// SUP-14: fdinfo の `mnt_id:` 行の取り出し。
     #[test]
     fn sup14_parse_fdinfo_mnt_id() {
         assert_eq!(
@@ -2115,7 +2092,7 @@ mod tests {
         ));
     }
 
-    /// SEC-1・NET-1・REPAIR-2・#2974: core の `repair1_parse_fdinfo_mnt_id_cases` と同じ表で、
+    /// SEC-1・NET-1・REPAIR-2: core の `repair1_parse_fdinfo_mnt_id_cases` と同じ表で、
     /// 重複・欠落・不正値の拒否と正常値を具体値で照合する。
     #[test]
     fn sec1_net1_parse_fdinfo_mnt_id_rejects_duplicate_missing_invalid() {
@@ -2157,7 +2134,7 @@ mod tests {
         }
     }
 
-    /// SUP-14・#2661: 実ファイルの fd から得た mount ID が、`/proc/self/mountinfo` に 1 行だけある。
+    /// SUP-14: 実ファイルの fd から得た mount ID が、`/proc/self/mountinfo` に 1 行だけある。
     #[test]
     fn sup14_file_mount_id_is_listed_in_mountinfo() {
         let file = File::open("/proc/self/exe").expect("open exe");
@@ -2172,7 +2149,7 @@ mod tests {
         );
     }
 
-    /// NET-1・#2724: 実際に開いた置き場の fd から mount ID を引き、独立した判定と結果が一致する。
+    /// NET-1: 実際に開いた置き場の fd から mount ID を引き、独立した判定と結果が一致する。
     #[test]
     fn net1_check_dir_propagation_resolves_real_mount() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2326,7 +2303,7 @@ mod tests {
         }
     }
 
-    /// NET-1・REPAIR-3・#2824（実機前提・root）: pin を作ったプロセスが終了した後、別プロセス（本プロセス）が
+    /// NET-1・REPAIR-3（実機前提・root）: pin を作ったプロセスが終了した後、別プロセス（本プロセス）が
     /// 永続の所有記録を読み、nsfs の識別子・umount 後のファイルを照合して回収できる。別世代の識別子では
     /// 何も解除しない。実行: `cargo test -p fandhe-container-net --lib -- --ignored net1_xproc_nsfs_pin_cleanup`
     #[test]

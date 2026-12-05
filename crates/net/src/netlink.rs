@@ -1,9 +1,9 @@
 //! ファミリ非依存の netlink メッセージ（nlmsghdr）と属性（rtattr）のバイト列コーデック
-//! （TASK-136.1・NET-11・REPAIR-2・MS-8・#298）。
+//! （TASK-136.1・NET-11・REPAIR-2・MS-8）。
 //!
 //! 汎用 netlink crate や `ip` / `nft` コマンドに頼らず自前でメッセージを組み立てる（NET-11）ための
-//! 最下層。呼び出し元は `netlink_route`（`NETLINK_ROUTE`。#843〜#846・#301）と、`nftables_batch`
-//! （nfgenmsg・バッチフレーミング。#304・TASK-137.1。本エンコーダを再利用する）。
+//! 最下層。呼び出し元は `netlink_route`（`NETLINK_ROUTE`）と、`nftables_batch`
+//! （nfgenmsg・バッチフレーミング。TASK-137.1。本エンコーダを再利用する）。
 //! ソケット I/O・`unsafe`・OS 依存は持たない。
 //!
 //! # ワイヤーレイアウト
@@ -34,7 +34,7 @@ pub const ATTR_HEADER_LEN: usize = 4;
 /// メッセージ・属性の境界（`NLMSG_ALIGNTO` = `RTA_ALIGNTO`）。
 /// `libc` に `NLMSG_ALIGNTO` が無いため、同値の `NLA_ALIGNTO` と照合する（`libc_abi`。`linux/netlink.h`）。
 pub const ALIGN_TO: usize = 4;
-/// 1 メッセージの上限長。暫定値 1 MiB（spec に根拠値なし。REPAIR-3）。#843 のソケット層は受信する
+/// 1 メッセージの上限長。暫定値 1 MiB（spec に根拠値なし。REPAIR-3）。`netlink_route` のソケット層は受信する
 /// 1 データグラムの上限長にも同じ値を使う（`netlink_route::MAX_RECV_DATAGRAM_LEN`）。
 pub const MAX_MESSAGE_LEN: u32 = 1024 * 1024;
 /// `rta_len` が u16 のため、属性ペイロードの上限は 65535 - 4。
@@ -42,7 +42,7 @@ pub const MAX_ATTR_PAYLOAD_LEN: usize = 65531;
 
 /// 何もしないメッセージ。
 pub const NLMSG_NOOP: u16 = 1;
-/// エラー / ACK 応答（ペイロードは `netlink_route::decode_nlmsgerr` で解釈する。#844）。
+/// エラー / ACK 応答（ペイロードは `netlink_route::decode_nlmsgerr` で解釈する）。
 pub const NLMSG_ERROR: u16 = 2;
 /// マルチパート応答の終端。
 pub const NLMSG_DONE: u16 = 3;
@@ -842,7 +842,7 @@ mod tests {
     }
 }
 
-/// netlink 共通定数・ヘッダー長の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は `docs/design/ffi-libc-check.md`）。
+/// netlink 共通定数・ヘッダー長の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 ///
 /// 宣言と同じく Linux の試験ビルド限定（uapi の値はアーキに依らないため arch の cfg は付けない）。
 /// `libc` に無い `NLMSGERR_ATTR_*` は定義の横に出典を書いた。

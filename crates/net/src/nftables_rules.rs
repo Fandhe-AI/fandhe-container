@@ -1,25 +1,21 @@
 //! nf_tables ルールの expr 列（`NFTA_RULE_EXPRESSIONS`）のネスト属性コーデック
-//! （TASK-138.1・NET-11・REPAIR-2・MS-8・#309）。
+//! （TASK-138.1・NET-11・REPAIR-2・MS-8）。
 //!
-//! `nft` コマンドや汎用 crate に頼らず、`NFT_MSG_NEWRULE` の `NFTA_RULE_EXPRESSIONS` 以下を
-//! `NlMsgBuilder` で組み立て、`AttrIter` で復号する OS 非依存のコーデック。ソケット・`unsafe` は持たない。
-//! 任意の expr 名・データを運べる汎用層であり、型付き expr はこの層の上に `NftExpr` へ変換する形で載せる。
-//! 型付き expr は `payload`（load 形式。[`NftPayload`]・TASK-138.2）・`masq`（[`NftMasq`]・TASK-138.2）・
-//! `cmp`（[`NftCmp`]）・`immediate`（[`NftImmediate`]）・`nat`（[`NftNat`]。TASK-138.3）、
-//! NEWRULE 本体は [`RuleCreate`]（TASK-138.2）、ハンドル指定の削除は [`RuleDelete`]（TASK-138.3）。
+//! `nft` コマンドや汎用 crate に頼らず、`NFT_MSG_NEWRULE` の `NFTA_RULE_EXPRESSIONS` 以下を `NlMsgBuilder` で組み立て、
+//! `AttrIter` で復号する OS 非依存のコーデック。ソケット・`unsafe` は持たない。任意の expr 名・データを運べる汎用層で、
+//! 型付き expr はこの層の上に `NftExpr` へ変換する形で載せる。
+//! - 型付き expr: `payload`（load 形式。[`NftPayload`]・TASK-138.2）・`masq`（[`NftMasq`]・TASK-138.2）・`cmp`（[`NftCmp`]）・
+//!   `immediate`（[`NftImmediate`]）・`nat`（[`NftNat`]。TASK-138.3）。
+//! - メッセージ: NEWRULE 本体は [`RuleCreate`]（TASK-138.2）、ハンドル指定の削除は [`RuleDelete`]（TASK-138.3）。
 //!
 //! # 呼び出し元
-//!
-//! [`RuleCreate`]（NEWRULE 本体。TASK-138.2・#310）が、メッセージ組み立て中に [`NftRuleExprs::put_into`] を呼ぶ。
-//! cmp / immediate / nat / [`RuleDelete`]（TASK-138.3・#311）も同じ層に載る。masq の実機結合は
-//! `tests/nftables_masq_privileged.rs`（TASK-138.2）、DNAT と削除の実機結合は
-//! `tests/nftables_dnat_privileged.rs`（TASK-138.3）、3 経路（bridge・DNAT・masquerade）の統合は `tests/nftables_paths_privileged.rs`（TASK-138.4・#312）が担当する。
+//! [`RuleCreate`] が、メッセージ組み立て中に [`NftRuleExprs::put_into`] を呼ぶ。cmp / immediate / nat / [`RuleDelete`] も同じ層に載る。
+//! 実機結合: masq は `tests/nftables_masq_privileged.rs`（TASK-138.2）、DNAT と削除は `tests/nftables_dnat_privileged.rs`
+//! （TASK-138.3）、3 経路（bridge・DNAT・masquerade）の統合は `tests/nftables_paths_privileged.rs`（TASK-138.4）。
 //!
 //! # ワイヤーレイアウト
-//!
-//! 定数の出典は UAPI `linux/netfilter/nf_tables.h`。文字列属性は NUL 終端付き
-//! （libnftnl の `mnl_attr_put_strz` と同じ）。rtattr ヘッダはネイティブ順で、
-//! nf_tables の u32 属性値は `__be32` で載せる（`NLA_F_NET_BYTEORDER` は付けない）。
+//! 定数の出典は UAPI `linux/netfilter/nf_tables.h`。文字列属性は NUL 終端付き（libnftnl の `mnl_attr_put_strz` と同じ）。
+//! rtattr ヘッダはネイティブ順で、nf_tables の u32 属性値は `__be32` で載せる（`NLA_F_NET_BYTEORDER` は付けない）。
 //!
 //! ```text
 //! NFTA_RULE_EXPRESSIONS (nested) {
@@ -32,25 +28,22 @@
 //! ```
 //!
 //! # 信頼境界
-//!
-//! - expr 名は [`NftExprName`] で長さと文字集合（`[a-z0-9_]`）を検証する。kernel は expr 名から
-//!   モジュールを自動ロードするため、任意文字列を通さない。エラーに入力値は載せない
-//! - 属性ツリーは構築時とデコード時の両方でネスト段数（[`MAX_EXPR_NEST_DEPTH`]）と
-//!   expr 件数（[`NFT_RULE_MAXEXPRS`]）を上限検証し、再帰と確保を有界にする
-//! - 子属性列はエンコード後の合計サイズ（[`MAX_EXPR_ATTRS_ENCODED_LEN`]）を構築時に検証し、
-//!   超過は `InvalidArgument`（[`NftExprAttr::nested`]・[`NftExpr::new`]）
-//! - デコードは kernel 応答も untrusted として扱い、重複・欠落・未知属性・想定外フラグを
-//!   `DataLoss` で拒否する（fail-closed）
-//! - 1 ルールの `NFTA_RULE_EXPRESSIONS` 全体は rtattr の u16 長（65535 バイト）に収まる必要があり、
-//!   超過は `InvalidArgument`（ビルダーは巻き戻され半端な属性を残さない）
+//! - expr 名は [`NftExprName`] で長さと文字集合（`[a-z0-9_]`）を検証する。kernel は expr 名からモジュールを自動ロードするため、
+//!   任意文字列を通さない。エラーに入力値は載せない
+//! - 属性ツリーは構築時とデコード時の両方でネスト段数（[`MAX_EXPR_NEST_DEPTH`]）と expr 件数（[`NFT_RULE_MAXEXPRS`]）を
+//!   上限検証し、再帰と確保を有界にする
+//! - 子属性列はエンコード後の合計サイズ（[`MAX_EXPR_ATTRS_ENCODED_LEN`]）を構築時に検証し、超過は `InvalidArgument`
+//!   （[`NftExprAttr::nested`]・[`NftExpr::new`]）
+//! - デコードは kernel 応答も untrusted として扱い、重複・欠落・未知属性・想定外フラグを `DataLoss` で拒否する（fail-closed）
+//! - 1 ルールの `NFTA_RULE_EXPRESSIONS` 全体は rtattr の u16 長（65535 バイト）に収まる必要があり、超過は `InvalidArgument`
+//!   （ビルダーは巻き戻され半端な属性を残さない）
 //!
 //! # 未実装範囲（REPAIR-3。実装済みを装わない）
-//!
-//! - 型付き expr は payload（load 形式）・masq・cmp・immediate・nat・bitwise（mask-xor 形式のみ。[`NftBitwise`]・#3060）・meta（load 形式のみ。[`NftMeta`]・#3060）。shift 等の bitwise・meta の set 形式は未実装
-//! - GETRULE dump によるハンドルの再照会・プロセス再起動後のハンドル復元。ハンドルは NEWRULE の
-//!   `NLM_F_ECHO` 応答（`RuleCreate::build_echo`。NET-3・#2839）からだけ取れる。詳細は各サブモジュールの doc
-//! - `NLA_F_NET_BYTEORDER` 付き属性のデコード（本エンコーダが出さないため現状は拒否。
-//!   GETRULE dump 等で必要になった時点で受理を検討する）
+//! - 型付き expr は payload（load 形式）・masq・cmp・immediate・nat・bitwise（mask-xor 形式のみ。[`NftBitwise`]）・meta（load 形式のみ。
+//!   [`NftMeta`]）。shift 等の bitwise・meta の set 形式は未実装
+//! - GETRULE dump によるハンドルの再照会・プロセス再起動後のハンドル復元。ハンドルは NEWRULE の `NLM_F_ECHO` 応答
+//!   （`RuleCreate::build_echo`。NET-3）からだけ取れる。詳細は各サブモジュールの doc
+//! - `NLA_F_NET_BYTEORDER` 付き属性のデコード（本エンコーダが出さないため現状は拒否。必要になった時点で受理を検討する）
 
 mod bitwise;
 mod cmp;

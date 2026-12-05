@@ -1,10 +1,10 @@
 //! 軽量運用（DNS ヘルパーなし）のサービス名解決: コンテナ hosts ファイルへの静的注入と、
-//! 名前解決方式の選択（NET-8・TASK-146.1・#334・MS-8。入力検証は NET-12・TASK-185.1 の契約を再利用）。
+//! 名前解決方式の選択（NET-8・TASK-146.1・MS-8。入力検証は NET-12・TASK-185.1 の契約を再利用）。
 //!
 //! # 役割
-//! DNS ヘルパー（NET-5。参照カウントによるオンデマンド起動は NET-7・TASK-144）を起動せず、同じネットワークに
-//! 参加しているコンテナの「名前 → IPv4 アドレス」一覧を、コンテナ起動時にそのコンテナの hosts ファイルへ
-//! 書き込んでサービス名を解決する。方式は [`NameResolution`] で選び、ネットワーク作成時に
+//! DNS ヘルパー（NET-5。オンデマンド起動は NET-7・TASK-144）を起動せず、同じネットワークの
+//! コンテナの「名前 → IPv4 アドレス」一覧を、コンテナ起動時にそのコンテナの hosts ファイルへ書き込んで
+//! サービス名を解決する。方式は [`NameResolution`] で選び、ネットワーク作成時に
 //! `NetworkCreateSpec::with_name_resolution` で指定する（`CreatedNetwork::name_resolution` へ引き継がれる）。
 //!
 //! # 呼び出し文脈
@@ -13,19 +13,17 @@
 //! 3. `DnsHelperRefCounts::join_network`（`JoinOutcome::HelperDisabled` になりヘルパーは起動しない）
 //! 4. コンテナ起動直前に [`inject_service_hosts`]（参加者全員の名前とアドレスを渡す）
 //! 5. 同じく起動直前に `--dns` があれば [`apply_static_dns`]（runtime が用意した `resolv.conf` のパスへ
-//!    `nameserver` を直接書く。NET-8・TASK-146.2・#336。指定サーバーへの到達確認は実機前提テスト `tests/static_dns_privileged.rs`。#337・TASK-146.3）
+//!    `nameserver` を直接書く。NET-8・TASK-146.2。到達確認は実機前提テスト `tests/static_dns_privileged.rs`。TASK-146.3）
 //!
 //! hosts ファイルの生成とコンテナへの bind mount は runtime / core の責務で、本モジュールは管理ルート配下の
-//! 既存の通常ファイルへ追記するだけ。書き込みは `--add-host`（NET-12・TASK-185.2）と同じ追記経路
+//! 既存の通常ファイルへ追記するだけ。`--add-host`（NET-12・TASK-185.2）と同じ追記経路
 //! （O_NOFOLLOW・nlink・所有者・mnt_id 照合・flock・巻き戻し）を共有し、新しい書き込み経路は持たない。
-//! `--add-host` と同じファイルに追記するため、hosts の解決は最初に一致した行が勝つ点を踏まえ、
-//! 追記の順序は runtime 側が決める。
+//! hosts は最初に一致した行が勝つため、`--add-host` との追記の順序は runtime 側が決める。
 //!
 //! # 更新の範囲（参加・離脱）
-//! - 書き込みは「コンテナ起動時の 1 回」で固定する。動的更新はしない
-//! - 起動後に参加したコンテナは、起動済みコンテナの hosts に追加されない
-//! - 離脱したコンテナの行は、他コンテナの再起動まで残る
-//! - 追記専用のため、同じファイルへ再注入すると重複行が残る。新しく生成した hosts ファイルへ 1 回だけ呼ぶ
+//! - 書き込みは「コンテナ起動時の 1 回」で固定し、動的更新はしない
+//! - 起動後に参加したコンテナは起動済みコンテナの hosts に追加されず、離脱したコンテナの行は他コンテナの再起動まで残る
+//! - 追記専用のため、同じファイルへ再注入すると重複行が残る（新しく生成した hosts ファイルへ 1 回だけ呼ぶ）
 //! - 動的に追従させたい場合は DNS ヘルパー方式（NET-5・NET-7）を使う
 //!
 //! # 未実装（REPAIR-3）
@@ -243,7 +241,7 @@ pub enum StaticDnsOutcome {
 }
 
 /// 軽量運用のネットワークで、`--dns` の値をコンテナの `resolv.conf` の `nameserver` へ直接書く
-/// （NET-8・TASK-146.2・#336。入力検証は NET-12 の `parse_ip_addr` を再利用）。
+/// （NET-8・TASK-146.2。入力検証は NET-12 の `parse_ip_addr` を再利用）。
 ///
 /// コンテナ起動前に呼ぶ。`resolv_path` は runtime が状態ディレクトリ配下に用意した `resolv.conf` のパスで、
 /// `/etc/resolv.conf` への bind mount は core / oci の責務（rootfs 内のパスは組み立てない）。
@@ -609,7 +607,7 @@ mod tests {
         assert_eq!(d.entries(), 1);
     }
 
-    /// NET-8: 軽量運用では loopback も受理する（NET-8 に追加制限は無い。到達性は #337）。
+    /// NET-8: 軽量運用では loopback も受理する（NET-8 に追加制限は無い。到達性は実機前提テスト TASK-146.3）。
     #[test]
     fn net8_static_dns_accepts_loopback() {
         let d = DnsDir::new("loopback");

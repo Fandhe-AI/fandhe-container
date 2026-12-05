@@ -1,90 +1,27 @@
-//! `image ls` / `system df` / `image rm` / `image tag` / `image prune` コマンド本体（oci の管理 API への配線。#2221・#2316・CLI-1・OCI-7・TASK-183）。
+//! `image ls` / `system df` / `image rm` / `image tag` / `image prune` コマンド本体（oci の管理 API への配線。CLI-1・OCI-7・TASK-183）。
 //!
-//! `commands::run_to` が argv を解析した後に [`run_image`] / [`run_system`] を呼ぶ。実処理は
-//! `fandhe-container-oci` の `image_management`（`ImageStore`・`ReferenceTable::list_images`・`disk_usage`・
-//! `plan_image_rm_with`・`execute_image_rm`・`ImageStore::tag_image`）へ委ね、CLI は引数の解析・出力の整形・エラーの写像だけを担う。
-//! イメージの参照解釈は、digest に見える入力（`sha256:` / `sha384:` / `sha512:` で始まり `/` も `@` も含まない）を
-//! `image_refs::is_bare_digest_form` で先に判別し（`create --image` と共有。OCI-7・#2600）、それ以外を oci の
-//! `ImageReference::parse`（docker.io の正規化・`library/` と `latest` の補完を含む）に委ねる。digest に見えて
-//! `sha256:<小文字 hex 64 桁>` でない入力（大文字 hex・`sha512:`・長さ違い）はタグと誤読せず `INVALID_ARGUMENT`
-//! （`MSG_BAD_DIGEST`）で拒否する。repository 名が `sha256` のイメージは `docker.io/library/sha256:<tag>` と書く。
+//! `commands::run_to` が argv を解析した後に [`run_image`] / [`run_system`] を呼ぶ。実処理は `fandhe-container-oci` の `image_management`
+//! へ委ね、CLI は引数の解析・出力の整形・エラーの写像だけを担う。出力は stdout・タブ区切り・LF 固定で、
+//! 値は oci が検証済みの newtype（`[A-Za-z0-9._:/@-]`）と 10 進整数だけのためエスケープ不要（argv の値は埋め込まない。
+//! JSON は手組みしない。REPAIR-2）。各形式は整形関数の doc。構文は `image ls|prune` / `system df` / `image rm [--force] <ref>` /
+//! `image tag <source> <target>`（いずれも任意で `--image-root <abs>`。`--force` は rm だけ）。
 //!
-//! `name@digest` は `create --image` と違い受ける（digest 優先。#2221・#2316 以来の契約）。rm / tag は manifest digest 自体を
-//! 対象にする管理操作で、name は構文検証だけ通して捨て、digest 部は `Digest::parse` で厳格に検証するため、操作の範囲は
-//! 素の digest を渡した場合と同じで広がらない。
+//! - 参照解釈・`name@digest` の扱いと判断記録（#2659）は `parse_ref` の doc、`--image-root` の省略時の既定は `image_root_for` の
+//!   doc、エラー写像は `map_code` の doc、`image rm` の排他手順は `run_image_rm_recorded` の doc。
 //!
-//! ## `name@digest` を受け続ける判断（#2659・OCI-7・CLI-1・TASK-183。pull の配線 #2539・#2800 の後の再判断）
-//!
-//! 現時点の決定は (a) 受け続ける（挙動を変えない）。理由は次のとおり。
-//!
-//! - 配線の後も在庫は manifest ごとの repository を持たない。repository を持つのはタグ（`TagKey`）だけで、digest 指定で
-//!   pull した manifest には名前が残らない。このため「name と在庫の repository の一致を要求する」(b) は、正確には実装できない。
-//!   実装できる形は「その manifest に付いたタグの host / repository と照合する」だけで、タグの無い manifest では常に不一致になり (c) と同じになる。
-//! - (b) を正しく実装するには、在庫のスキーマへ manifest ごとの repository を記録する必要がある（oci の永続化形式の変更）。
-//! - (c)（`create --image` と同じ拒否）は既存契約（#2221・#2316）の破壊になる。
-//!
-//! (b)・(c) への切り替えはオーナーの判断待ちで、見直しの契機は「在庫が manifest ごとの repository を持ったとき」
-//! または「オーナーが (b)・(c) を選んだとき」。残余リスク: 食い違う name を黙って捨てるため、別 repository のタグごと
-//! 削除・タグ付けしうる（素の digest でも同じ範囲）。この決定は `cli1_oci7_image_rm_name_at_digest_*` などの試験で固定している。
-//!
-//! # 構文
-//!
-//! `image ls [--image-root <abs>]` / `system df [--image-root <abs>]` / `image rm [--force] [--image-root <abs>] <ref>` / `image tag [--image-root <abs>] <source> <target>` /
-//! `image prune [--image-root <abs>]`（#2384。位置引数・`--force` は受けない）。
-//! イメージストアの root は任意オプション `--image-root`（絶対パス）で受ける。省略時は `image_root` module が決める（Linux は `<状態ルート>/.cri/images`、
-//! macOS ホストは既定なしで `FAILED_PRECONDITION`、Windows ホストは `UNIMPLEMENTED`。判断は `docs/design/image-root-default.md`）。
-//! root は作らない（`ImageStore::open` が存在するディレクトリ・非 symlink・所有者・書き込み権限・祖先を検査する。#2381）。
-//!
-//! # 出力形式（stdout・タブ区切り・LF 固定）
-//!
-//! 値はすべて oci が検証済みの newtype（host・repository・tag・digest は `[A-Za-z0-9._:/@-]`）と 10 進整数だけで、
-//! タブ・改行・制御文字を含み得ないためエスケープ不要。argv の値は出力へ埋め込まない。JSON は手組みしない（REPAIR-2）。
-//!
-//! - `image ls`: 固定ヘッダ `REPOSITORY\tTAG\tDIGEST\tSIZE\tMISSING`、1 行 1 エントリ（タグ昇順 → タグなし digest 昇順は oci の順序）。
-//!   タグなしは `REPOSITORY` と `TAG` が `-`。`MISSING` は欠損 blob 数。0 件はヘッダのみ。
-//! - `system df`: 固定ヘッダ `KEY\tVALUE` に続く固定順 9 行（`images.*` 4 行・`cache.*` 5 行）。
-//! - `image prune`（#2384）: `deleted\t<manifest>`・`deleted-blob\t<digest>`・`undeleted-blob\t<digest>` を出し、末尾に必ず
-//!   `reclaimed-bytes\t<n>` を 1 行出す（0 件なら `reclaimed-bytes\t0` のみ）。`undeleted-blob` があれば `INTERNAL`（1）で失敗する。
-//!   実行前にタグ無しでコンテナ参照のある manifest の参照を契機 B（`ref_reconcile`）で照合する（ガードの外。照合に失敗しても残す側に誤る）。
-//! - `image rm`: `untagged\t<ref>`・`deleted\t<manifest>`・`deleted-blob\t<digest>` を 1 行 1 事実で出す。
-//!   blob の削除に失敗したもの（`undeleted_blobs`）があれば `undeleted-blob\t<digest>` を出したうえで `INTERNAL`（1）で失敗する
-//!   （参照テーブルは更新済みのため `Ok` で成功と見せない。REPAIR-4）。
-//! - `image tag`（#2316）: `tagged\t<tag>\t<manifest>`（新規）・`retagged\t<tag>\t<付け替え前>\t<付け替え後>`（付け替え）・
-//!   `unchanged\t<tag>\t<manifest>`（同じ付け先への再付与）を 1 行で出す。いずれも終了コード 0。`source` は既存タグまたは
-//!   manifest digest、`target` はタグ参照のみ（digest は `INVALID_ARGUMENT`）。タグ件数が oci の `MAX_TAG_REFS` を超える
-//!   新規タグは oci が `ResourceExhausted` で拒否し、`RESOURCE_EXHAUSTED`（10）と固定文言
-//!   （`MSG_TAG_LIMIT`）で返す（#2609 で core に `ErrorCode::ResourceExhausted` を追加済み）。
-//!
-//! # エラー写像（ERR-1・ERR-2）
-//!
-//! oci の `OciErrorCode` を core の `ErrorCode` へ同名で写す（`DataLoss`・`Internal` は `INTERNAL`、`ResourceExhausted` は `RESOURCE_EXHAUSTED`）。
-//! `message` は本 module の固定文言表のみで、oci の `OciError::message`（コンテナ ID を含みうる）は出力へ流さない。
-//!
-//! # `image rm` の排他手順
-//!
-//! oci の契約（ガードを保持したまま `StateStore` の操作を取らない・状態のスナップショットはガード取得前に読む）を守る。
-//! 1. ガードを取り `--force` なしで判定する。参照が無い・`UntagOnly`/`Delete` ならそのまま実行して終わる。
-//!    使用中の拒否なら、**ガードを手放して**拒否に載った参照を照合・回収し（`ref_reconcile`。create ゲートの排他の下。#2495）、
-//!    もう一度同じ判定をする（照合できなければ何も外さず拒否のまま）。
-//! 2. 使用中で `--force` なしなら拒否する。`--force` ありなら**ガードを手放して**状態ストアを読み、
-//!    停止中のコンテナの集合を作る（読めなければそのエラーで終了。fail-closed）。
-//! 3. 再びガードを取り、スナップショット付きで判定し直す。スナップショット後に起動したコンテナは実行中扱いで拒否される。
-//!
-//! # 未実装・前提（実装済みを装わない。REPAIR-3）
-//!
-//! - コンテナ参照（`@container-refs.json`）は永続化済み（#2341・#2352）で、manifest の在庫・タグ・リース（`@image-inventory.json`）も
-//!   oci 側で永続化済み（#2380。`ImageStore::lock` が排他取得のたびに読み直すので、CLI 側の配線は要らない）。在庫を埋める経路は cri の
-//!   `OciImagePuller::pull`（`PullImage`）に配線済み（#2539）。CLI に `pull` サブコマンドは無く、同じ root を `--image-root` に渡せば
-//!   その在庫が見える。本番の `PullImage` へは plugin-cri の ImageService（#2592）から届く。pull していない root の在庫は
-//!   空のため、その root では `image ls` がヘッダのみ、`system df` の images 側が 0 件（キャッシュ側は実ファイルを全件「未登録」として数える）、
-//!   `image rm` と `image tag` が `NOT_FOUND` になる（在庫が入れば `image tag` のタグはプロセスをまたいで残る）。create / delete の `--image-root`〔`image_refs`・#2315〕も同じ在庫を使う。
-//! - `--image-root` の経路では `recover_stale_pulls`（残った pull の回収 GC）を呼ばない。CLI は pull を持たず短命のため、同じ root を使う plugin-cri の起動時に回収される（#2819・OCI-7）。
-//! - `--image-root` 省略時の既定は plugin-cri のキャッシュと同じ位置（`--root` を省いたとき）。永続の置き場は未決（`docs/design/image-root-default.md`）。
-//! - macOS / Windows ではイメージキャッシュの置き場（ゲスト VM 内かホストか）が未決のため、ローカルの oci を呼ばず
-//!   他コマンドと同じ plugin 解決の失敗（`list_logs::store_open_failure`）で fail-closed に失敗する。
-//! - `system df` の containers・staging・展開後サイズは oci が未計測のため出さない（#2222）。
-//! - oci の `OciOpRecorder` は `oci_recorder::CliOciRecorder` で CLI の `OpRecorder` へ橋渡しし、`image ls` / `image rm` / `image tag` / `image prune` / `system df` の
-//!   `ImageStore` に付ける（`oci.*` の名前で記録。#2968・REPAIR-4・OCI-1）。CLI に pull は無く（plugin-cri の `PullImage`。#3255）、展開は `create --unpack` の `image_unpack` が同じアダプタを使う（#3042）。
+//! 未実装・前提（実装済みを装わない。REPAIR-3）:
+//! - 在庫・コンテナ参照は永続化済み（`ImageStore::lock` が排他取得のたびに読み直す）。在庫を埋めるのは cri の
+//!   `OciImagePuller::pull`（`PullImage`）で、CLI に `pull` は無い。pull していない root は在庫が空のため、
+//!   `image ls` はヘッダのみ・`system df` の images 側は 0 件（キャッシュ側は実ファイルを全件「未登録」と数える）、
+//!   `image rm` と `image tag` は `NOT_FOUND`（在庫が入れば `image tag` のタグはプロセスをまたいで残る）。
+//! - `--image-root` の経路では `recover_stale_pulls` を呼ばない（CLI は pull を持たず短命で、同じ root を使う plugin-cri の
+//!   起動時に回収される。OCI-7）。省略時の既定は plugin-cri のキャッシュと同じ位置で、
+//!   永続の置き場は未決（`docs/design/image-root-default.md`）。
+//! - macOS / Windows はイメージキャッシュの置き場が未決のため、ローカルの oci を呼ばず他コマンドと同じ plugin
+//!   解決の失敗（`list_logs::store_open_failure`）で fail-closed に失敗する。`system df` の containers・staging・展開後サイズは oci
+//!   が未計測のため出さない（#2222）。
+//! - oci の `OciOpRecorder` は `oci_recorder::CliOciRecorder` で CLI の `OpRecorder` へ橋渡しして各 `ImageStore` に付ける（`oci.*` の
+//!   名前で記録。REPAIR-4・OCI-1）。
 
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -156,18 +93,21 @@ pub(super) enum Stage {
     Remove,
     /// `image tag` の解決・登録（排他の取得失敗も含む）。
     Tag,
-    /// `image prune` の実行（#2384）。
+    /// `image prune` の実行。
     Prune,
-    /// create / delete のコンテナ参照の登録・解除（`image_refs::StoreImageRefs`。#2315・OCI-7）。
+    /// create / delete のコンテナ参照の登録・解除（`image_refs::StoreImageRefs`。OCI-7）。
     Refs,
-    /// create の `--image` のタグ参照の解決（`image_refs::resolve_create_image`。#2496・OCI-7・CLI-1）。
+    /// create の `--image` のタグ参照の解決（`image_refs::resolve_create_image`。OCI-7・CLI-1）。
     Resolve,
-    /// create `--unpack` のレイヤー展開（`image_unpack::StoreImageRootfsUnpacker`。#2377・OCI-7・OCI-1）。
+    /// create `--unpack` のレイヤー展開（`image_unpack::StoreImageRootfsUnpacker`。OCI-7・OCI-1）。
     Unpack,
 }
 
-/// oci の分類を core の `ErrorCode` へ写す。`OciErrorCode` も `#[non_exhaustive]` で `_` 腕が要り、
+/// oci の分類を core の `ErrorCode` へ写す（ERR-1・ERR-2）。`OciErrorCode` も `#[non_exhaustive]` で `_` 腕が要り、
 /// `DataLoss`（core に対応が無い）と未知は `Internal` に畳む。全件の対応は試験が `OciErrorCode::ALL` から照合する。
+///
+/// 同名で写し（`ResourceExhausted` は `RESOURCE_EXHAUSTED`）、`message` は本 module の固定文言表のみで、
+/// oci の `OciError::message`（コンテナ ID を含みうる）は出力へ流さない。
 pub(super) fn map_code(code: OciErrorCode) -> ErrorCode {
     match code {
         OciErrorCode::InvalidArgument => ErrorCode::InvalidArgument,
@@ -250,7 +190,8 @@ fn write_out(out: &mut dyn Write, text: &str) -> Result<(), CliExit> {
     out.write_all(text.as_bytes()).map_err(|_| stdout_failure())
 }
 
-/// `image ls` の表を作る。
+/// `image ls` の表を作る。固定ヘッダ `REPOSITORY\tTAG\tDIGEST\tSIZE\tMISSING`、1 行 1 エントリ（タグ昇順 → タグなし digest
+/// 昇順は oci の順序）。タグなしは `REPOSITORY` と `TAG` が `-`。`MISSING` は欠損 blob 数。0 件はヘッダのみ。
 fn format_image_ls(list: &ImageList) -> String {
     let mut s = String::from(IMAGE_LS_HEADER);
     for e in &list.entries {
@@ -270,7 +211,7 @@ fn format_image_ls(list: &ImageList) -> String {
     s
 }
 
-/// `system df` の表を作る（固定順 9 行）。
+/// `system df` の表を作る。固定ヘッダ `KEY\tVALUE` に続く固定順 9 行（`images.*` 4 行・`cache.*` 5 行）。
 fn format_system_df(du: &DiskUsage) -> String {
     let mut s = String::from(SYSTEM_DF_HEADER);
     let rows: [(&str, String); 9] = [
@@ -305,7 +246,9 @@ fn format_system_df(du: &DiskUsage) -> String {
     s
 }
 
-/// `image rm` の結果を 1 行 1 事実で整形する。
+/// `image rm` の結果を 1 行 1 事実で整形する。`untagged\t<ref>`・`deleted\t<manifest>`・`deleted-blob\t<digest>`。
+/// blob の削除に失敗したもの（`undeleted_blobs`）があれば `undeleted-blob\t<digest>` を出したうえで `INTERNAL`（1）
+/// で失敗する（参照テーブルは更新済みのため `Ok` で成功と見せない。REPAIR-4）。
 fn format_rm_outcome(o: &ImageRmOutcome) -> String {
     let mut s = String::new();
     for t in &o.untagged {
@@ -329,8 +272,24 @@ enum ParsedRef {
     Digest(Digest),
 }
 
-/// digest に見える入力は `Digest::parse` だけで決め（失敗は `MSG_BAD_DIGEST`。タグへ流さない）、それ以外は oci の参照解析に委ねる。
-/// `name@digest` は digest 優先（oci の正規化規則。module doc）。
+/// digest に見える入力は `Digest::parse` だけで決め（失敗は `MSG_BAD_DIGEST`。タグへ流さない）、それ以外は oci の
+/// 参照解析に委ねる。
+///
+/// - 参照解釈: digest に見える入力（`sha256:` / `sha384:` / `sha512:` で始まり `/` も `@` も含まない）を
+///   `image_refs::is_bare_digest_form` で先に判別し（`create --image` と共有。OCI-7）、それ以外を oci の
+///   `ImageReference::parse`（docker.io の正規化・`library/` と `latest` の補完を含む）に委ねる。
+///   `sha256:<小文字 hex 64 桁>` でない digest 風の入力はタグと誤読せず `INVALID_ARGUMENT`（`MSG_BAD_DIGEST`）で拒否する。repository 名が `sha256` のイメージは `docker.io/library/sha256:<tag>`
+///   と書く。
+/// - `name@digest` は `create --image` と違い受ける（digest 優先）。rm / tag は manifest digest 自体を対象にする管理操作で、name
+///   は構文検証だけ通して捨て、digest 部は `Digest::parse` で厳格に検証するため、操作の範囲は素の digest と同じで
+///   広がらない。
+/// - 判断（#2659・OCI-7・CLI-1・TASK-183）: (a) 受け続ける。在庫が repository を持つのはタグ（`TagKey`）だけで、
+///   digest 指定で pull した manifest に名前は残らないため、「name と在庫の repository の一致を要求する」(b) はタグの
+///   無い manifest で常に不一致になり (c)（`create --image` と同じ拒否）と同じになる。正確な (b) には oci の永続化形式
+///   の変更が要り、(c) は既存契約の破壊になる。切り替えはオーナーの判断待ち（契機: 在庫が manifest ごとの
+///   repository を持ったとき、またはオーナーが選んだとき）。残余リスク: 食い違う name を黙って捨てるため別
+///   repository のタグごと削除・タグ付けしうる（素の digest でも同じ範囲）。`cli1_oci7_image_rm_name_at_digest_*` などの
+///   試験で固定している。
 fn parse_ref(input: &str, stage: Stage) -> Result<ParsedRef, CliExit> {
     if is_bare_digest_form(input) {
         return Digest::parse(input).map(ParsedRef::Digest).map_err(|_| {
@@ -376,7 +335,12 @@ fn parse_tag_target(input: &str) -> Result<TagKey, CliExit> {
     }
 }
 
-/// `image tag` の結果を 1 行で整形する。未知の区分は `None`（成功を装わず呼び出し側が失敗させる）。
+/// `image tag` の結果を 1 行で整形する。`tagged\t<tag>\t<manifest>`（新規）・
+/// `retagged\t<tag>\t<付け替え前>\t<付け替え後>`（付け替え）・`unchanged\t<tag>\t<manifest>`（同じ付け先への再付与）で、
+/// いずれも終了コード 0。未知の区分は `None`（成功を装わず呼び出し側が失敗させる）。
+/// `source` は既存タグまたは manifest digest、`target` はタグ参照のみ（digest は `INVALID_ARGUMENT`）。タグ件数が oci の
+/// `MAX_TAG_REFS` を超える新規タグは oci が `ResourceExhausted` で拒否し、`RESOURCE_EXHAUSTED`（10）と固定文言（`MSG_TAG_LIMIT`）
+/// で返す。
 fn format_tag_outcome(o: &ImageTagOutcome) -> Option<String> {
     Some(match &o.change {
         ImageTagChange::Added => format!("tagged\t{}\t{}\n", o.tag, o.manifest),
@@ -418,7 +382,7 @@ fn run_image_ls_with(store: &ImageStore, out: &mut dyn Write) -> CliExit {
     )
 }
 
-/// 計装つきの `image ls`。`list_images_with` へ記録先を渡す（ストアの記録先はロック取得だけに効くため。#2968）。
+/// 計装つきの `image ls`。`list_images_with` へ記録先を渡す（ストアの記録先はロック取得だけに効くため）。
 fn run_image_ls_recorded(
     store: &ImageStore,
     recorder: &dyn OciOpRecorder,
@@ -447,7 +411,7 @@ fn run_system_df_with(store: &ImageStore, out: &mut dyn Write) -> CliExit {
     )
 }
 
-/// 計装つきの `system df`（#2968）。
+/// 計装つきの `system df`。
 fn run_system_df_recorded(
     store: &ImageStore,
     recorder: &dyn OciOpRecorder,
@@ -478,10 +442,8 @@ fn run_image_rm_with(
     run_image_rm_reclaiming(store, target, force, snapshot, &|_| {}, out)
 }
 
-/// `image rm` の実処理。`snapshot` は `--force` で使用中のときだけ、**ガードを手放した状態で**呼ばれる。
-///
-/// 1 回目の判定が使用中で拒否したら、**ガードを手放した状態で** `reclaim`（拒否に載った参照の照合と回収。契機 B・#2495）を
-/// 呼び、判定をやり直す。照合に失敗・保留しても従来どおりの拒否に進む（残す側に誤る）。
+/// `image rm` の実処理（`run_image_rm_recorded` を計装なしで呼ぶ。試験用）。`snapshot` は `--force` で使用中のときだけ、
+/// **ガードを手放した状態で**呼ばれる。排他手順は `run_image_rm_recorded` の doc。
 #[cfg(all(test, unix))]
 fn run_image_rm_reclaiming(
     store: &ImageStore,
@@ -502,7 +464,17 @@ fn run_image_rm_reclaiming(
     )
 }
 
-/// 計装つきの `image rm`（`execute_image_rm_with` へ記録先を渡す。#2968）。
+/// 計装つきの `image rm`（`execute_image_rm_with` へ記録先を渡す）。
+///
+/// oci の契約（ガードを保持したまま `StateStore` の操作を取らない・状態のスナップショットはガード取得前に読む）
+/// を守る排他手順:
+/// 1. ガードを取り `--force` なしで判定する。参照が無い・`UntagOnly`/`Delete` ならそのまま実行して終わる。
+///    使用中の拒否なら、**ガードを手放して** `reclaim`（拒否に載った参照の照合と回収。契機 B・create ゲートの
+///    排他の下）を呼び、もう一度同じ判定をする。照合に失敗・保留しても拒否に進む（残す側に誤る）。
+/// 2. 使用中で `--force` なしなら拒否する。`--force` ありなら**ガードを手放して**状態ストアを読み、
+///    停止中のコンテナの集合を作る（読めなければそのエラーで終了。fail-closed）。
+/// 3. 再びガードを取り、スナップショット付きで判定し直す。スナップショット後に起動したコンテナは
+///    実行中扱いで拒否される。
 fn run_image_rm_recorded(
     store: &ImageStore,
     recorder: &dyn OciOpRecorder,
@@ -586,7 +558,10 @@ fn run_image_rm_recorded(
     }
 }
 
-/// `image prune` の結果を 1 行 1 事実で整形する。末尾の `reclaimed-bytes` は 0 件でも必ず出す。
+/// `image prune` の結果を 1 行 1 事実で整形する。`deleted\t<manifest>`・`deleted-blob\t<digest>`・`undeleted-blob\t<digest>` の後、
+/// 末尾に必ず `reclaimed-bytes\t<n>` を 1 行出す（0 件なら `reclaimed-bytes\t0` のみ）。`undeleted-blob` があれば `INTERNAL`（1）
+/// で失敗する。実行前にタグ無しでコンテナ参照のある manifest の参照を契機 B
+/// （`ref_reconcile`）で照合する（ガードの外。照合に失敗しても残す側に誤る）。
 fn format_prune_outcome(o: &ImagePruneOutcome) -> String {
     let mut s = String::new();
     for d in &o.removed_manifests {
@@ -614,7 +589,7 @@ fn run_image_prune_with(store: &ImageStore, out: &mut dyn Write) -> CliExit {
 }
 
 /// タグが 0 件でコンテナ参照がある manifest のコンテナ参照（prune が参照ありとして残す候補）を集める。
-/// 契機 B の照合対象（`docs/design/container-ref-reconcile.md` 決定 2。#2384）。
+/// 契機 B の照合対象（`docs/design/container-ref-reconcile.md` 決定 2）。
 fn prune_reconcile_candidates(store: &ImageStore) -> Result<Vec<ContainerRefId>, CliExit> {
     // 削除ジャーナル残存の FailedPrecondition を prune 用の再試行文言へ写すため Stage::Prune で扱う（Timeout は同じ MSG_LOCKED）。
     let guard = store.lock().map_err(|e| oci_failure(&e, Stage::Prune))?;
@@ -631,8 +606,9 @@ fn prune_reconcile_candidates(store: &ImageStore) -> Result<Vec<ContainerRefId>,
 /// 計装つきの `image prune`。
 ///
 /// 1. ガードを取って照合候補（タグ無しでコンテナ参照のある manifest の参照）を集め、**ガードを手放す**。
-/// 2. 候補があれば `reclaim`（状態の無い参照の照合と回収。契機 B・#2495）を呼ぶ。ガードの外で呼ぶのは、照合が状態ストアと
-///    create ゲートの排他を使うため（ロック順序）。照合に失敗・保留しても残す側に誤るだけで prune は続く。
+/// 2. 候補があれば `reclaim`（状態の無い参照の照合と回収。契機 B）を呼ぶ。ガードの外で呼ぶのは、
+///    照合が状態ストアと create ゲートの排他を使うため（ロック順序）。
+///    照合に失敗・保留しても残す側に誤るだけで prune は続く。
 /// 3. もう一度ガードを取り、`execute_image_prune_with` を呼ぶ。計画は oci が排他区間の内側で数え直す。
 fn run_image_prune_reclaiming(
     store: &ImageStore,
@@ -677,7 +653,7 @@ fn stopped_snapshot(global: &GlobalArgs) -> Result<StoppedContainers, CliExit> {
     // 参照キーは create / delete と同じ状態ルートの scope を含める（含めないと `plan_image_rm_with` の完全一致で
     // 停止中と判定されず `image rm --force` が拒否される。OCI-7）。
     let scope = state_scope(&store).map_err(|e| CliExit::failed(e.code()))?;
-    // 旧版の scope（`--root` の字面から決めたもの）のキーで残った参照も停止中として扱う（#2499・OCI-7）。
+    // `--root` の字面から決めた scope のキーで残った参照も停止中として扱う（OCI-7）。
     let legacy = legacy_scope(global.root.clone(), &scope);
     let scopes: Vec<&str> = std::iter::once(scope.as_str())
         .chain(legacy.as_deref())
@@ -714,7 +690,7 @@ fn snapshot_from(store: &dyn StateStore, scopes: &[&str]) -> Result<StoppedConta
 /// 計測へ成功・失敗を 1 回記録して出力する（REPAIR-4）。
 ///
 /// closure には記録器の共有ハンドルを渡す。イメージストアを開く入口（`open_image_store_recorded`）へ渡すと、
-/// oci 内の操作が同じ記録器へ `oci.*` の名前で入る（`oci_recorder`。REPAIR-4・OCI-1・#2968）。
+/// oci 内の操作が同じ記録器へ `oci.*` の名前で入る（`oci_recorder`。REPAIR-4・OCI-1）。
 fn with_ops(op_name: &str, f: impl FnOnce(&Arc<OpRecorder>) -> CliExit) -> CliExit {
     let started = Instant::now();
     let recorder = Arc::new(OpRecorder::new());
@@ -747,7 +723,7 @@ fn open_image_store(root: &std::path::Path) -> Result<ImageStore, CliExit> {
     ImageStore::open(root).map_err(|e| oci_failure(&e, Stage::Open))
 }
 
-/// `open_image_store` に oci の計装（`OciOpRecorder`）を `recorder` へ橋渡しして付ける（#2968）。
+/// `open_image_store` に oci の計装（`OciOpRecorder`）を `recorder` へ橋渡しして付ける。
 fn open_image_store_recorded(
     root: &std::path::Path,
     recorder: &Arc<OpRecorder>,
@@ -756,8 +732,13 @@ fn open_image_store_recorded(
         .map(|s| s.with_recorder(Arc::new(CliOciRecorder::new(Arc::clone(recorder)))))
 }
 
-/// `--image-root` を決める。省略時は既定の位置を解決する（解決はディレクトリを作らない。#2384・`image_root` module）。
-/// 非 Linux の plugin 解決の失敗（`non_linux_failure`）より先に呼び、macOS の「既定なし」と Windows の `UNIMPLEMENTED` を観測できるようにする。
+/// `--image-root` を決める。省略時は既定の位置を解決する（解決はディレクトリを作らない。`image_root` module）。
+/// 非 Linux の plugin 解決の失敗（`non_linux_failure`）より先に呼び、macOS の「既定なし」と Windows の `UNIMPLEMENTED` を
+/// 観測できるようにする。
+///
+/// `--image-root`（絶対パス）の省略時は `image_root` module が決める（Linux は `<状態ルート>/.cri/images`、
+/// macOS ホストは既定なしで `FAILED_PRECONDITION`、Windows ホストは `UNIMPLEMENTED`。`docs/design/image-root-default.md`）。
+/// root は作らない（`ImageStore::open` が存在するディレクトリ・非 symlink・所有者・書き込み権限・祖先を検査する）。
 fn image_root_for(
     global: &GlobalArgs,
     given: Option<&std::path::PathBuf>,
@@ -895,7 +876,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// 試験用の一時ディレクトリ（drop で削除）。
-    /// 第 2 要素は排他作成した実体（Drop で後始末する。REPAIR-12・#3475）。
+    /// 第 2 要素は排他作成した実体（Drop で後始末する。REPAIR-12）。
     #[cfg(unix)]
     struct Tmp(PathBuf, #[allow(dead_code)] crate::test_root::TestRoot);
     #[cfg(unix)]
@@ -907,7 +888,7 @@ mod tests {
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
-            // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（REPAIR-12・#3475）。
+            // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（REPAIR-12）。
             let root = crate::test_root::test_root_at(p);
             let p = root.to_path_buf();
             std::fs::create_dir_all(p.join("blobs").join("sha256")).expect("mkdir");
@@ -1135,7 +1116,7 @@ mod tests {
         assert!(!tmp.has_blob('a'));
     }
 
-    /// OCI-7・#2659: `name@digest` は name が一致しても digest で解決し、素の digest と同じ出力で削除する。
+    /// OCI-7: `name@digest` は name が一致しても digest で解決し、素の digest と同じ出力で削除する。
     #[cfg(unix)]
     #[test]
     fn cli1_oci7_image_rm_name_at_digest_matching_name_deletes_by_digest() {
@@ -1154,7 +1135,8 @@ mod tests {
         assert!(!tmp.has_blob('a') && !tmp.has_blob('b'));
     }
 
-    /// OCI-7・#2659: name が食い違っても digest 優先で削除する（(a) の残余リスクを固定。切り替え時は意図した試験の変更になる）。
+    /// OCI-7: name が食い違っても digest 優先で削除する（(a) の残余リスクを固定。切り替え時は
+    /// 意図した試験の変更になる）。
     #[cfg(unix)]
     #[test]
     fn cli1_oci7_image_rm_name_at_digest_mismatched_name_is_digest_first() {
@@ -1170,7 +1152,7 @@ mod tests {
         assert!(!tmp.has_blob('a') && !tmp.has_blob('b'));
     }
 
-    /// OCI-7・#2659: 在庫に無い digest の `name@digest` は INVALID_ARGUMENT ではなく 3 / NOT_FOUND。
+    /// OCI-7: 在庫に無い digest の `name@digest` は INVALID_ARGUMENT ではなく 3 / NOT_FOUND。
     #[cfg(unix)]
     #[test]
     fn cli1_oci7_image_rm_name_at_unknown_digest_is_not_found() {
@@ -1228,8 +1210,8 @@ mod tests {
         assert!(tmp.has_blob('a') && tmp.has_blob('b'));
     }
 
-    /// OCI-7・#2495: 状態の無い参照だけが残った manifest の `image rm` は、拒否の前に照合・回収されて成功する。
-    /// 他の状態ルートの参照は回収されず、従来どおり拒否される。
+    /// OCI-7: 状態の無い参照だけが残った manifest の `image rm` は、拒否の前に照合・回収されて成功する。
+    /// 他の状態ルートの参照は回収されず、拒否される。
     #[cfg(target_os = "linux")]
     #[cfg(unix)]
     #[test]
@@ -1419,7 +1401,7 @@ mod tests {
         assert_eq!(get("oci.store.lock"), Some((2, 0)));
     }
 
-    /// REPAIR-4・OCI-7（#2223）: 記録付きストアの `image rm` が実行段の成功を `oci.image.rm` に記録する。
+    /// REPAIR-4・OCI-7: 記録付きストアの `image rm` が実行段の成功を `oci.image.rm` に記録する。
     #[cfg(unix)]
     #[test]
     fn repair4_image_rm_records_oci_image_rm() {
@@ -1552,7 +1534,7 @@ mod tests {
         );
     }
 
-    /// CLI-1・OCI-7・#2659: tag の source が `name@digest` なら name の一致・不一致によらず digest で解決する。
+    /// CLI-1・OCI-7: tag の source が `name@digest` なら name の一致・不一致によらず digest で解決する。
     #[cfg(unix)]
     #[test]
     fn cli1_oci7_image_tag_name_at_digest_source_match_and_mismatch() {
@@ -1620,7 +1602,7 @@ mod tests {
         assert_eq!(store.lock().expect("lock").tags().count(), 1);
     }
 
-    /// OCI-7・CLI-1（#2600）: digest に見える不正な入力はタグと誤読せず、rm / tag の 3 入口とも 2 / INVALID_ARGUMENT。
+    /// OCI-7・CLI-1: digest に見える不正な入力はタグと誤読せず、rm / tag の 3 入口とも 2 / INVALID_ARGUMENT。
     #[test]
     fn cli1_oci7_parse_ref_digest_like_inputs() {
         let bad_digest = [
@@ -1656,7 +1638,7 @@ mod tests {
         assert!(stderr_of(&e).contains(MSG_TAG_TARGET));
         let e = parse_tag_target(&format!("busybox@sha256:{a}")).expect_err("name@digest");
         assert!(stderr_of(&e).contains(MSG_TAG_TARGET));
-        // name@大文字 hex は従来どおり固定の汎用文言。
+        // name@大文字 hex は固定の汎用文言。
         let e = parse_target(&format!("busybox@sha256:{}", "A".repeat(64))).expect_err("bad");
         assert_eq!(e.exit_code(), 2);
         assert!(stderr_of(&e).contains("invalid argument"));
@@ -1806,7 +1788,7 @@ mod tests {
         assert_eq!(out, "reclaimed-bytes\t0\n");
     }
 
-    /// OCI-7・#2495: 候補はタグなしでコンテナ参照のある manifest の参照だけ（タグ付きの manifest は含めない）。
+    /// OCI-7: 候補はタグなしでコンテナ参照のある manifest の参照だけ（タグ付きの manifest は含めない）。
     #[cfg(unix)]
     #[test]
     fn oci7_cli1_image_prune_candidates_exclude_tagged_manifests() {
@@ -1832,7 +1814,7 @@ mod tests {
         );
     }
 
-    /// OCI-7・#2495: 照合フックはガードの外で候補を受け、外した参照の manifest がその回の prune で消える。
+    /// OCI-7: 照合フックはガードの外で候補を受け、外した参照の manifest がその回の prune で消える。
     /// 候補が無いときはフックを呼ばない。
     #[cfg(unix)]
     #[test]
@@ -1933,7 +1915,7 @@ mod tests {
         );
     }
 
-    /// OCI-7・#2384: 既定の image root は `--root` 配下の `.cri/images`（Linux）。明示指定はそのまま。
+    /// OCI-7: 既定の image root は `--root` 配下の `.cri/images`（Linux）。明示指定はそのまま。
     #[cfg(target_os = "linux")]
     #[test]
     fn oci7_cli1_image_root_for_uses_state_root_cri_images_on_linux() {

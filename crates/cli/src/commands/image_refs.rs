@@ -1,72 +1,26 @@
-//! core の `ContainerImageRefs` を oci の `ImageStore` で満たす本番アダプタ（OCI-7・TASK-183.8 追補・#2315）。
+//! core の `ContainerImageRefs` を oci の `ImageStore` で満たす本番アダプタ（OCI-7・TASK-183.8）。
 //!
-//! # 役割と呼び出し元
-//!
-//! `create_start::run_create` が `create_with_image` へ、`stop_delete::run_delete` が
-//! `delete_releasing_image_ref` へ渡す。core は oci に依存しない（`docs/architecture.md`）ため、両方に
-//! 依存できる上位の cli がトレイトの 5 メソッドを `ImageStore` の入口へ変換する。世代・確定・世代つき解除の
-//! 原子性は `ImageStore` の排他の内側にあり、ここでは ID・digest・世代・エラーの変換だけを行う。
-//!
-//! # 置き場所
-//!
-//! CRI 側の対のアダプタは plugin-cri の `image_refs` にある（#2791。キー導出は共有 fixture
-//! `crates/core/testdata/image_ref_key_cases.txt` で照合する）。
-//! 置き場所のオーナー判断は #2315 で未取得で、既存の依存辺（`cli → oci`・`cli → core`）だけで足りる cli に
-//! 暫定で置いた。判断で別 crate に決まったら、この module をそのまま移せる（外部へ公開する型は無い）。
-//!
-//! # 排他の契約
+//! `create_start::run_create` が `create_with_image` へ、`stop_delete::run_delete` が `delete_releasing_image_ref` へ渡す。
+//! core は oci に依存しない（`docs/architecture.md`）ため、両方に依存できる上位の cli がトレイトの 5 メソッドを
+//! `ImageStore` の入口へ変換する。世代・確定・世代つき解除の原子性は `ImageStore` の排他の内側にあり、
+//! ここでは ID・digest・世代・エラーの変換だけを行う。
 //!
 //! 各呼び出しは `ImageStore` の期限つきの排他（`IMAGE_STORE_LOCK_TIMEOUT`）を内側で取り、返る前に解放する。
 //! `StateStore` の操作や start の所有ロックをまたいで保持しない（REPAIR-5）。
 //!
-//! # 回収の契機と create ゲート（#854・#2495）
+//! CRI 側の対のアダプタは plugin-cri の `image_refs`（キー導出は共有 fixture `crates/core/testdata/image_ref_key_cases.txt` で
+//! 照合する）。置き場所のオーナー判断は未取得（#2315）で、依存辺（`cli → oci`・`cli → core`）
+//! だけで足りる cli に暫定で置いた。別 crate に決まったらこの module をそのまま移せる。
 //!
-//! 状態作成まで進まず未確定のまま残った参照、delete が解除できずに残した確定済み参照（記録を持たない古いコンテナを含む）の後追いの回収は、
-//! `ref_reconcile` module が担う（契機 A: イメージつき create の core 呼び出し前に同じキー 1 件、契機 B: `image rm` が
-//! 使用中で拒否したとき）。未確定参照の回収の前提「進行中の create が無いこと」は、oci の create ゲート
-//! （`ImageStore::quiesce_container_creates`）で保証する。イメージつき create は `create_with_image` の呼び出し全体を
-//! ゲートの共有（`ImageStore::enter_container_create`）で包む。plugin-cri の `CoreLifecycleRuntime::create` も同じ規約でゲートを取る（#2791）。
-//! 本アダプタをゲートなしで `create_with_image` に渡す新しい呼び出し元を作るときは、同じ規約を守る。
+//! - 後追いの回収（`ref_reconcile`）と create ゲートの規約は `StoreImageRefs` の doc、キーの畳み込みは `ref_key` の doc、
+//!   タグの解決と付け替えは `resolve_create_image` の doc、`--image` の判別規則は `classify_create_image` の doc。
 //!
-//! # 参照キーの形式と旧形式の扱い（#2500）
-//!
-//! `state_scope` と `ref_key` の畳み込みは SHA-256 にした（旧: 非暗号の FNV-1a 64 を 2 本）。旧形式のキーは移行しない。
-//! SHA-256 化（PR #2782）は在庫登録の配線（#2539・PR #2800）と plugin-cri の ImageService（#2592）より前に入っており、
-//! 本番のストアに FNV 形式のコンテナ参照が書かれる経路は無かった（在庫が空なら `register` は `NOT_FOUND` で参照ができない）。
-//! 2026-10-26 に #2539 の配線後も再確認し、移行しない方針は変えない（#2796。CRI 側の参照の登録・解除 #2791 は新形式のキーだけを書く前提）。
-//! 在庫は cri の pull が登録した root を `--image-root` で渡したときだけ CLI から見える（CLI に pull は無い）。
-//! 開発・試験環境に旧キーが残った場合、新コードから見て別の状態ルートのキーになり、delete は外さず契機 B は回収しない
-//! （守りすぎの側に倒れる）。回復は、そのストアの `@container-refs.json` を消すかストアを作り直す。
-//!
-//! # 未実装（実装済みを装わない。REPAIR-3）
-//!
-//! - レイヤーの展開（本番の展開器）は `image_unpack` にあり、`create --unpack` のときだけ付ける（#2377）。付けない
-//!   `ContainerImage` では、bundle の rootfs は展開済みの前提
-//! - manifest の在庫の永続化は #2380 で oci 側に実装済み（`ImageStore::lock` が読み直す）。在庫を埋める経路は cri の
-//!   `OciImagePuller::pull` に配線済み（#2539）で、本番の `PullImage` へも plugin-cri の ImageService（#2592）から届く。pull していない root では在庫が空で、`register` は `NOT_FOUND`
-//! - `name@digest` 形式は受けない（在庫は manifest と repository を対応づけず、name を検証できないため fail-closed。#2496）
-//!
-//! # `create --image` の判別規則と解決（#2496・OCI-7・CLI-1）
-//!
-//! [`classify_create_image`]（ストアに触れない純関数）が次の順に判定する。
-//!
-//! 1. `/` も `@` も含まず、最初の `:` より前が digest のアルゴリズム名（`sha256`・`sha384`・`sha512`）の入力は digest の指定。
-//!    `sha256:<小文字 hex 64 桁>` だけを受け、それ以外は `INVALID_ARGUMENT`（oci の `ImageReference::parse` が
-//!    `sha256:AAAA…` を repository `sha256` のタグと誤読するため、先にここで拒否する）。
-//!    この規則 1 は `image rm` / `image tag`（`image::parse_ref`）と [`is_bare_digest_form`] で共有する。`name@digest` の扱いだけは
-//!    意図して異なり、rm / tag は既存契約（#2221・#2316）の digest 優先で受ける（理由と #2659 の再判断〔受け続ける〕は `image` module doc）。
-//! 2. それ以外は oci の `ImageReference::parse`（Docker 互換の正規化。ホスト省略は `registry-1.docker.io`、単一成分は `library/`、
-//!    タグ省略は `latest`）でタグ参照にする。repository 名が `sha256` のイメージは `docker.io/library/sha256:tag` と書けばよい。
-//! 3. 解析に失敗する入力と `name@digest`・`name:tag@digest` は `INVALID_ARGUMENT`（素の digest で指定する。将来広げる余地はある）。
-//!
-//! タグは [`resolve_create_image`] が永続化済みの在庫から digest へ解決する（存在しなければ `NOT_FOUND`）。
-//!
-//! # 解決と登録のあいだの付け替え
-//!
-//! 解決はその時点のスナップショットで、create は解決した digest で参照を登録する。コンテナが保持するのはタグでなく manifest なので、
-//! 解決後にタグが別の manifest へ付け替えられても、この create の登録先は変わらない（旧 manifest は参照で保護される）。
-//! 解決後・登録前に旧 manifest が在庫から消えた場合は `register` が `NOT_FOUND`（`image not found`）で失敗し、状態も参照も残らない。
-//! 解決から登録までを 1 つの排他区間にはしない（`register` は digest を受ける契約で、排他は呼び出しごとに取る。REPAIR-5）。
+//! 未実装（実装済みを装わない。REPAIR-3）:
+//! - レイヤーの展開（本番の展開器）は `image_unpack` にあり、`create --unpack` のときだけ付ける。付けない `ContainerImage`
+//!   では、bundle の rootfs は展開済みの前提
+//! - 在庫は cri の `OciImagePuller::pull` が埋める（CLI に pull は無い）。pull していない root では在庫が空で、
+//!   `register` は `NOT_FOUND`
+//! - `name@digest` 形式は受けない（在庫は manifest と repository を対応づけず、name を検証できないため fail-closed）
 
 use fandhe_container_core::oci_runtime::{
     ContainerImageRefs, ImageManifestDigest, ImageRefGeneration, ImageRefRegistration,
@@ -87,7 +41,7 @@ use fandhe_container_core::traits::ErrorCode;
 use fandhe_container_oci::image_management::TagKey;
 use fandhe_container_oci::reference::{ImageReference, Reference};
 
-/// `create --image` の判別結果（#2496）。
+/// `create --image` の判別結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CreateImageRef {
     /// manifest digest の指定。
@@ -107,8 +61,17 @@ pub(super) fn is_bare_digest_form(input: &str) -> bool {
             .is_some_and(|(algo, _)| matches!(algo, "sha256" | "sha384" | "sha512"))
 }
 
-/// `--image` の値を digest かタグ参照かに判別する（規則は module doc。ストアにも環境にも触れない純関数）。
-/// 外部入力なので `unwrap`・添字は使わず、エラー文言は固定（入力を含めない）。
+/// `--image` の値を digest かタグ参照かに判別する（ストアにも環境にも触れない純関数）。外部入力なので `unwrap`・
+/// 添字は使わず、エラー文言は固定（入力を含めない）。
+///
+/// 1. `/` も `@` も含まず、最初の `:` より前が digest のアルゴリズム名（`sha256`・`sha384`・`sha512`）
+///    の入力は digest の指定。`sha256:<小文字 hex 64 桁>` だけを受け、それ以外は `INVALID_ARGUMENT`（oci の
+///    `ImageReference::parse` が `sha256:AAAA…` を repository `sha256` のタグと誤読するため、先にここで拒否する）。この規則 1
+///    は `image rm` / `image tag`（`image::parse_ref`）と [`is_bare_digest_form`] で共有する。`name@digest` の扱いだけは意図して
+///    異なり、rm / tag は digest 優先で受ける（理由と #2659 の再判断〔受け続ける〕は `image` module doc）。
+/// 2. それ以外は oci の `ImageReference::parse`（Docker 互換の正規化。ホスト省略は `registry-1.docker.io`、単一成分は `library/`、
+///    タグ省略は `latest`）でタグ参照にする。repository 名が `sha256` のイメージは `docker.io/library/sha256:tag` と書けばよい。
+/// 3. 解析に失敗する入力と `name@digest`・`name:tag@digest` は `INVALID_ARGUMENT`（素の digest で指定する）。
 pub(super) fn classify_create_image(input: &str) -> Result<CreateImageRef, TraitError> {
     let bad = || TraitError::new(ErrorCode::InvalidArgument, MSG_BAD_IMAGE);
     if is_bare_digest_form(input) {
@@ -125,9 +88,15 @@ pub(super) fn classify_create_image(input: &str) -> Result<CreateImageRef, Trait
     }
 }
 
-/// 判別結果を manifest digest にする。タグは排他を 1 回だけ取って永続化済みの対応表から引き、ガードを手放してから返す
-/// （create ゲートや状態ストアの操作をまたいで保持しない。走査はタグ件数の上限で抑えられる。REPAIR-5）。
-/// 付け替え競合の扱いは module doc。
+/// 判別結果を manifest digest にする。タグは排他を 1 回だけ取って永続化済みの対応表から引き、
+/// ガードを手放してから返す（create ゲートや状態ストアの操作をまたいで保持しない。走査はタグ件数の上限で
+/// 抑えられる。REPAIR-5）。存在しなければ `NOT_FOUND`。
+///
+/// 解決と登録のあいだの付け替え: 解決はその時点のスナップショットで、create は解決した digest で参照を登録する。
+/// コンテナが保持するのはタグでなく manifest なので、解決後にタグが別の manifest へ付け替えられても、
+/// この create の登録先は変わらない（解決前の manifest は参照で保護される）。解決後・登録前にその manifest が
+/// 在庫から消えた場合は `register` が `NOT_FOUND`（`image not found`）で失敗し、状態も参照も残らない。
+/// 解決から登録までを 1 つの排他区間にはしない（`register` は digest を受ける契約で、排他は呼び出しごとに取る。REPAIR-5）。
 pub(super) fn resolve_create_image(
     store: &ImageStore,
     r: CreateImageRef,
@@ -153,25 +122,25 @@ pub(super) fn resolve_create_image(
 
 /// 状態ルートの識別子（参照キーの接頭辞）を作る。
 ///
-/// イメージストアは状態ルートをまたいで共有できる（`--root` と `--image-root` は独立）。参照キーが
-/// `ContainerId` だけだと、別の状態ルートの同名コンテナの delete が他方の参照を外してしまう（OCI-7 の
-/// 使用中イメージ保護の欠落）。そこで正規化済みの状態ルートのパスの SHA-256 の先頭 32 桁（128 bit の
-/// 小文字 hex）を作り、キーを `<hex>.<id>` にする。入力は利用者が選ぶパスで、脅威は他人の scope への
-/// 第 2 原像のため 128 bit で足りる（core の `scope_of` と同じ切り詰め。#2500・REPAIR-12）。
+/// イメージストアは状態ルートをまたいで共有できる（`--root` と `--image-root` は独立）。参照キーが `ContainerId`
+/// だけだと、別の状態ルートの同名コンテナの delete が他方の参照を外してしまう（OCI-7 の使用中イメージ保護の
+/// 欠落）。そこで正規化済みの状態ルートのパスの SHA-256 の先頭 32 桁（128 bit の小文字 hex）を作り、
+/// キーを `<hex>.<id>` にする。入力は利用者が選ぶパスで、脅威は他人の scope への第 2 原像のため 128 bit で足りる
+/// （core の `scope_of` と同じ切り詰め。REPAIR-12）。
 ///
-/// 入力は「開いた状態ストアの `host_state_root()`」（`FileStateStore::open` が親の symlink を解決して固定した
-/// 正規パス）で、`--root` の表記（`//`・末尾 `/`・祖先の symlink）が create と delete で違っても同じ scope になる
-/// （#2499 P2-2）。字面だけを畳んで存在しないパスを許す経路は作らない。大文字小文字を区別しない FS の同一視は
+/// 入力は「開いた状態ストアの `host_state_root()`」（`FileStateStore::open` が親の symlink を解決して固定した正規パス）で、
+/// `--root` の表記（`//`・末尾 `/`・祖先の symlink）が create と delete で違っても同じ scope になる。
+/// 字面だけを畳んで存在しないパスを許す経路は作らない。大文字小文字を区別しない FS の同一視は
 /// 範囲外（ローカル経路は Linux のみ）。
 ///
-/// 表記ゆれで scope が割れない根拠（#2796。照合は `oci7_state_scope_is_stable_across_root_spellings` と
+/// 表記ゆれで scope が割れない根拠（照合は `oci7_state_scope_is_stable_across_root_spellings` と
 /// `oci7_state_scope_rejects_parent_dir_and_final_symlink_spellings`）:
 /// - `//`・末尾 `/`・`.` は `StateRoot::from_override` が要素を組み直して落とす
 /// - `..` は `StateRoot::from_override` が `InvalidArgument` で拒否する（scope は作られない）
 /// - 祖先の symlink は `FileStateStore::open` の `canonical_root` が解決する
 /// - 最終要素の symlink は `FileStateStore::open` が `PermissionDenied` で拒否する
 ///
-/// `legacy_scope` が字面をハッシュするのは旧 scope の読み戻し用の意図した互換処理で、ここには影響しない。
+/// `legacy_scope` が字面をハッシュするのは過去のキーの読み戻し用の意図した互換処理で、ここには影響しない。
 pub(super) fn state_scope(store: &dyn StateStore) -> Result<String, TraitError> {
     let root = store
         .host_state_root()
@@ -179,12 +148,13 @@ pub(super) fn state_scope(store: &dyn StateStore) -> Result<String, TraitError> 
     Ok(state_hash(root.as_os_str().as_encoded_bytes()))
 }
 
-/// 旧版の scope（`--root` の字面から決めた状態ルートのハッシュ）を、新しい scope と違うときだけ返す（#2499・OCI-7）。
+/// `--root` の字面から決めた状態ルートのハッシュ（過去に作られた参照キーの scope）を、現行の scope と
+/// 違うときだけ返す（OCI-7）。
 ///
-/// 旧版は `StateRoot::resolve(--root)` の字面をハッシュしていた。現行は開いたストアの `host_state_root()`
-/// （祖先の symlink を解決した正規パス）を使うため、`--root` に symlink を含む表記で作ったコンテナの参照は旧 scope の
-/// キーで残っている。旧 scope のキーは新規には作らず、delete の解除・create 前の回収・`image rm` の照合・停止中の判定だけで
-/// 読み戻す（既存の参照が回収不能になる退行を避ける互換処理）。解決できない・新 scope と同じなら `None`。
+/// 現行は開いたストアの `host_state_root()`（祖先の symlink を解決した正規パス）を使うため、`--root` に symlink を
+/// 含む表記で作ったコンテナの参照は字面の scope のキーで残っている。そのキーは新規には作らず、
+/// delete の解除・create 前の回収・`image rm` の照合・停止中の判定だけで読み戻す（既存の参照が回収不能になるのを
+/// 避ける互換処理）。解決できない・現行の scope と同じなら `None`。
 pub(super) fn legacy_scope(
     override_root: Option<std::path::PathBuf>,
     current: &str,
@@ -196,7 +166,7 @@ pub(super) fn legacy_scope(
 
 const MSG_NO_STATE_ROOT: &str = "the state store does not expose a host state root";
 
-/// create 時のイメージストア root を状態記録の annotations に残す予約キー（#2499・OCI-7・CLI-1）。
+/// create 時のイメージストア root を状態記録の annotations に残す予約キー（OCI-7・CLI-1）。
 ///
 /// 値は `ImageStore::root()`（検査済みの正規パス）。`--image-root` を省いた delete が、この記録のストアを開いて
 /// 参照を解除する。利用者の `--label` では書けない（`create_options::labels_of` が拒否する）。分離・権限の
@@ -244,6 +214,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// `ImageStore` を借りて `ContainerImageRefs` を満たすアダプタ。参照キーは状態ルートごとに分ける。
+///
+/// 未確定のまま残った参照と、delete が解除できずに残した確定済み参照（記録を持たないコンテナを含む）
+/// の後追いの回収は、`ref_reconcile` module が担う（契機 A: イメージつき create の core 呼び出し前に同じキー 1 件、
+/// 契機 B: `image rm` が使用中で拒否したとき）。未確定参照の回収の前提「進行中の create が無いこと」は、
+/// oci の create ゲート（`ImageStore::quiesce_container_creates`）で保証する。イメージつき create は `create_with_image` の
+/// 呼び出し全体をゲートの共有（`ImageStore::enter_container_create`）で包み、plugin-cri の `CoreLifecycleRuntime::create` も
+/// 同じ規約でゲートを取る。本アダプタをゲートなしで `create_with_image` に渡す新しい呼び出し元は、
+/// 同じ規約を守ること。
 pub(super) struct StoreImageRefs<'a> {
     store: &'a ImageStore,
     scope: &'a str,
@@ -266,9 +244,13 @@ const REF_KEY_MAX: usize = 255;
 /// 状態ルートの `scope` とコンテナ ID から参照キーを作る（create / delete / 停止中スナップショットで共有）。
 ///
 /// 通常は `<scope>.<id>`。接頭辞を足すと 255 バイトを超える長い ID（223 バイト以上）は
-/// `<scope>-<id の SHA-256 の 64 桁 hex>`（256 bit。ID は攻撃者が選べる入力のため衝突耐性 2^128 を取る。
-/// 非暗号の FNV からの置き換え。#2500・OCI-7）に畳む。区切りが `.` と `-` で違うため、通常形と畳んだ形は衝突しない。
-/// 結果は常に `[A-Za-z0-9._-]` かつ 255 バイト以下で、変換は失敗しない。
+/// `<scope>-<id の SHA-256 の 64 桁 hex>`（256 bit。ID は攻撃者が選べる入力のため衝突耐性 2^128 を取る。OCI-7）に畳む。
+/// 区切りが `.` と `-` で違うため、通常形と畳んだ形は衝突しない。結果は常に `[A-Za-z0-9._-]` かつ 255 バイト以下で、
+/// 変換は失敗しない。
+/// `state_scope` と `ref_key` の畳み込みは SHA-256 で、過去の非暗号形式（FNV-1a 64）のキーは移行しない（本番のストアに
+/// その形式の参照が書かれる経路は無かった。#2796）。開発・試験環境にそのキーが残った場合は別の状態ルートの
+/// キーになり、delete は外さず契機 B は回収しない（守りすぎの側に倒れる）。回復は、そのストアの
+/// `@container-refs.json` を消すかストアを作り直す。
 pub(super) fn ref_key(scope: &str, id: &str) -> String {
     let plain = format!("{scope}.{id}");
     if plain.len() <= REF_KEY_MAX {
@@ -363,7 +345,7 @@ mod tests {
         }
     }
 
-    /// OCI-7・CRI-2（#2791）: 参照キーの導出が共有 fixture（plugin-cri の同名の試験と同じ表）の期待値と一致する。
+    /// OCI-7・CRI-2: 参照キーの導出が共有 fixture（plugin-cri の同名の試験と同じ表）の期待値と一致する。
     /// plugin-cri 側のアダプタと式がずれると、CLI と CRI が互いのコンテナの参照を外せなくなる。
     #[test]
     fn oci7_cri2_2791_ref_key_matches_shared_fixture() {
@@ -393,7 +375,7 @@ mod tests {
         assert_eq!((scopes, keys, anns), (3, 3, 1));
     }
 
-    /// OCI-7・CLI-1（#2600）: digest 風入力の述語（create と rm / tag が共有）。
+    /// OCI-7・CLI-1: digest 風入力の述語（create と rm / tag が共有）。
     #[test]
     fn oci7_is_bare_digest_form() {
         for t in ["sha256:x", "sha512:x", "sha384:x", "sha256:", "sha256:AAAA"] {
@@ -620,7 +602,7 @@ mod tests {
         assert_eq!(state_scope(&a).expect("a").len(), 32);
     }
 
-    /// OCI-7・#2499（P2-2）: `//`・末尾 `/`・祖先の symlink のどの表記で開いても scope は同じになる。
+    /// OCI-7: `//`・末尾 `/`・祖先の symlink のどの表記で開いても scope は同じになる。
     #[cfg(unix)]
     #[test]
     fn oci7_state_scope_is_stable_across_root_spellings() {
@@ -657,7 +639,7 @@ mod tests {
         assert_eq!(via_link.len(), 32);
     }
 
-    /// OCI-7・#2796: `..` を含む表記と最終要素が symlink の表記は、scope ができる前に fail-closed になる。
+    /// OCI-7: `..` を含む表記と最終要素が symlink の表記は、scope ができる前に fail-closed になる。
     #[cfg(unix)]
     #[test]
     fn oci7_state_scope_rejects_parent_dir_and_final_symlink_spellings() {
@@ -682,7 +664,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::PermissionDenied);
     }
 
-    /// OCI-7・#2499: 状態ルートを示せないストアの scope は固定文言の `FAILED_PRECONDITION`。
+    /// OCI-7: 状態ルートを示せないストアの scope は固定文言の `FAILED_PRECONDITION`。
     #[test]
     fn oci7_state_scope_without_host_root_fails_closed() {
         struct NoRoot;
@@ -724,7 +706,7 @@ mod tests {
         assert_eq!(e.message(), MSG_NO_STATE_ROOT);
     }
 
-    /// OCI-7・#2499: create の要求にイメージストア root の記録が足され、既存の label は残り、同じキーは置き換わる。
+    /// OCI-7: create の要求にイメージストア root の記録が足され、既存の label は残り、同じキーは置き換わる。
     #[cfg(unix)]
     #[test]
     fn oci7_attach_image_root_adds_the_recorded_root() {
@@ -750,11 +732,11 @@ mod tests {
         );
     }
 
-    /// OCI-7・#2499: root の記録を足すと annotations の合計上限を超える場合は `INVALID_ARGUMENT` で、状態を作る前に失敗する。
+    /// OCI-7: root の記録を足すと annotations の合計上限を超える場合は `INVALID_ARGUMENT` で、状態を作る前に失敗する。
     /// 上限ちょうどまでは通る。
     ///
     /// 上限を超える長さの root を実ディレクトリで作ると macOS の PATH_MAX（1024）に当たるため、既存の
-    /// annotations で残りの予算を埋めて境界を作る（3 OS で同じ判定を照合する。#2794）。
+    /// annotations で残りの予算を埋めて境界を作る（3 OS で同じ判定を照合する）。
     #[cfg(unix)]
     #[test]
     fn oci7_attach_image_root_rejects_oversized_root() {
@@ -781,7 +763,7 @@ mod tests {
         assert_eq!(e.code(), ErrorCode::InvalidArgument);
     }
 
-    /// OCI-7・REPAIR-12（#2500）: 畳んだ参照キーは SHA-256 の具体値と一致する。
+    /// OCI-7・REPAIR-12: 畳んだ参照キーは SHA-256 の具体値と一致する。
     #[test]
     fn oci7_ref_key_sha256_known_vector() {
         assert_eq!(
@@ -794,7 +776,7 @@ mod tests {
         );
     }
 
-    /// OCI-7・REPAIR-12（#2500）: scope は状態ルートのパスの SHA-256 の先頭 32 桁。
+    /// OCI-7・REPAIR-12: scope は状態ルートのパスの SHA-256 の先頭 32 桁。
     #[cfg(unix)]
     #[test]
     fn oci7_state_scope_is_sha256_prefix() {
@@ -805,7 +787,7 @@ mod tests {
         assert_eq!(state_hash(b"/x/state"), "165fe1065cc95b4bb8e93c5a50ba3276");
     }
 
-    /// OCI-7・REPAIR-12（#2500）: キーは常に `[A-Za-z0-9._-]` かつ 255 バイト以下。
+    /// OCI-7・REPAIR-12: キーは常に `[A-Za-z0-9._-]` かつ 255 バイト以下。
     #[test]
     fn oci7_ref_key_charset_and_length() {
         for len in [1usize, 222, 223, 254, 255] {
@@ -829,7 +811,7 @@ mod tests {
         }
     }
 
-    /// OCI-7・REPAIR-12（#2500・P2-3）: 長い別 ID の release / release_if は他方の確定済み参照を外さない。
+    /// OCI-7・REPAIR-12: 長い別 ID の release / release_if は他方の確定済み参照を外さない。
     #[cfg(unix)]
     #[test]
     fn oci7_long_id_delete_does_not_release_other() {
@@ -894,7 +876,7 @@ mod tests {
         )
     }
 
-    /// OCI-7・CLI-1: digest とタグ参照の判別規則（#2496）。
+    /// OCI-7・CLI-1: digest とタグ参照の判別規則。
     #[test]
     fn oci7_classify_create_image() {
         assert_eq!(
@@ -959,7 +941,7 @@ mod tests {
         }
     }
 
-    /// OCI-7・CLI-1: 永続化済みのタグを、別に開いたストアから digest へ解決できる。無いタグは NOT_FOUND（#2496）。
+    /// OCI-7・CLI-1: 永続化済みのタグを、別に開いたストアから digest へ解決できる。無いタグは NOT_FOUND。
     #[cfg(unix)]
     #[test]
     fn oci7_resolve_tag_from_persisted_inventory() {

@@ -1,6 +1,4 @@
-//! コンテナ参照の照合と回収の起動点（OCI-7・OCI-5・CLI-1・CORE-1・#2495）。
-//!
-//! # 役割と呼び出し元
+//! コンテナ参照の照合と回収の起動点（OCI-7・OCI-5・CLI-1・CORE-1）。
 //!
 //! create / delete が残した参照（`@container-refs.json`）のうち、状態の無いものを回収する。oci の部品
 //! （`release_container_ref_if`・`release_unbound_container_ref_quiesced`・`reconcile_container_refs_quiesced`）
@@ -9,22 +7,20 @@
 //! 常駐デーモンの無い CLI（CORE-1）に「起動時に 1 回」は無いため、起動点は次の 2 つ。
 //!
 //! - 契機 A: `create --image-root --image` の core 呼び出し前（[`reclaim_stale_ref_for_create`]）。同じ参照キー 1 件
-//! - 契機 B: `image rm` が使用中で拒否したとき、および `image prune` の実行前（[`reconcile_in_use`]）。候補に載った参照のうち現在の状態ルートのもの
+//! - 契機 B: `image rm` が使用中で拒否したとき、および `image prune` の実行前（[`reconcile_in_use`]）。
+//!   候補に載った参照のうち現在の状態ルートのもの
 //!
-//! 未確定参照の回収は create ゲートの排他の下（`ImageStore::quiesce_container_creates`）に限る。排他が取れない
-//! （進行中の create がある・期限切れ）ときは回収せず、余分に残す側に誤る（OCI-7）。設計は
-//! `docs/design/container-ref-reconcile.md`。
+//! 未確定参照の回収は create ゲートの排他の下（`ImageStore::quiesce_container_creates`）に限る。
+//! 排他が取れない（進行中の create がある・期限切れ）ときは回収せず、余分に残す側に誤る（OCI-7）。
+//! 設計は `docs/design/container-ref-reconcile.md`。
 //!
-//! # 回収する条件
+//! 回収する条件: 状態が `NotFound` と確認できた参照だけを外す。状態が存在する・読めない（`Timeout`・`Internal`
+//! 等）は残す。状態が存在して未確定の参照は昇格させない（オーナー確認待ち）。状態の削除後に「未確定
+//! かつ状態なし」になり回収される。
 //!
-//! 状態が `NotFound` と確認できた参照だけを外す。状態が存在する・読めない（`Timeout`・`Internal` 等）は残す。
-//! 状態が存在して未確定の参照は昇格させない（オーナー確認待ち）。状態の削除後に「未確定かつ状態なし」になり回収される。
-//!
-//! # 制約（実装済みを装わない。REPAIR-3）
-//!
-//! - 畳んだ参照キー（223 バイト以上の ID の `<scope>-<hash>`）は元の ID を復元できないため、契機 B では回収しない
-//!   （契機 A は元の ID を知っているので回収できる。キー形式は #2500）
-//! - `image prune` は #2384 で配線済みで、実行前にタグ無し manifest のコンテナ参照を候補として同じ契機 B のヘルパーを呼ぶ
+//! 制約（実装済みを装わない。REPAIR-3）:
+//! - 畳んだ参照キー（223 バイト以上の ID の `<scope>-<hash>`）は元の ID を復元できないため、
+//!   契機 B では回収しない（契機 A は元の ID を知っているので回収できる）
 //! - 結果は stderr へ出さない（OCI create / delete 互換の無出力を保つ）。計測（REPAIR-4）へ記録する
 
 use std::collections::BTreeSet;
@@ -208,7 +204,7 @@ pub(super) fn reclaim_stale_ref_recorded(
 
 /// `image rm` の拒否に載った参照を、グローバル引数の状態ルートで照合する（契機 B の本番入口）。
 ///
-/// 状態ストアを開けない・解決できないときは何もしない（従来どおり拒否に進む）。
+/// 状態ストアを開けない・解決できないときは何もしない（拒否に進む）。
 pub(super) fn reconcile_for_image_rm(
     global: &GlobalArgs,
     images: &ImageStore,
@@ -217,7 +213,7 @@ pub(super) fn reconcile_for_image_rm(
     reconcile_for_image_gc(global, images, candidates);
 }
 
-/// `image rm` の拒否時と `image prune` の実行前に共有する契機 B の本体（#2495・#2384。計測名は `image_ref_reconcile`）。
+/// `image rm` の拒否時と `image prune` の実行前に共有する契機 B の本体（計測名は `image_ref_reconcile`）。
 pub(super) fn reconcile_for_image_gc(
     global: &GlobalArgs,
     images: &ImageStore,
@@ -229,7 +225,7 @@ pub(super) fn reconcile_for_image_gc(
         let state = open_store(global).ok()?;
         let scope = state_scope(&state).ok()?;
         let current = reconcile_in_use(images, &state, &scope, candidates);
-        // 旧版の scope のキーで残った参照も照合する（#2499・OCI-7。失敗しても現行の結果は有効）。
+        // `--root` の字面から決めた scope のキーで残った参照も照合する（OCI-7。失敗しても現行の結果は有効）。
         if let Some(legacy) = legacy_scope(global.root.clone(), &scope) {
             let _ = reconcile_in_use(images, &state, &legacy, candidates);
         }

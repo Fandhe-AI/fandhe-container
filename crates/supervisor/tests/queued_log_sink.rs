@@ -209,16 +209,18 @@ fn cri2_sup7_4946_long_line_drop_passes_one_dropped() {
 #[test]
 fn sup7_4946_failure_is_fixed_and_close_cuts_off() {
     let (inner, ev, gate) = gated(Some(ErrorCode::Unavailable));
-    drop(gate);
     let q = Arc::new(QueuedLogSink::new(inner, "q"));
     let (cap, tx) = start(q.clone());
     tx.send(b"a\nb\n".to_vec()).expect("send");
     drop(tx);
+    // 門を閉じたまま捕捉を終え、"a" と "b" の両方を受理させてから記録先を失敗させる。
     cap.drain(WAIT).expect("drain");
+    drop(gate);
     let r = q.close(Instant::now() + WAIT);
     assert_eq!((r.settled, r.failed), (true, Some(ErrorCode::Unavailable)));
-    assert!(r.dropped_lines >= 1);
+    assert_eq!(r.dropped_lines, 2);
     assert_eq!(recv(&ev), (0, PartEnd::Lf, 1));
+    assert_eq!(ev.try_iter().count(), 0);
     let err = q.append(StreamKind::Stdout, b"c").unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unavailable);
 

@@ -473,12 +473,16 @@ fn write_item(
     result
 }
 
-/// 出力先で最初に捨てたことを構造化 1 行で stderr へ出す（待たない。行の内容・パスは含めない。REPAIR-4）。
+/// 出力先で最初に捨てたことを構造化 1 行で stderr へ出す（待たない。REPAIR-4）。
 fn report_stall(destination: &'static str) {
-    let line = format!(
+    let _ = crate::stderr_sink::stderr().emit(stall_line(destination).into_bytes());
+}
+
+/// `writer_stalled` の 1 行（行の内容・パスは含めない）。
+fn stall_line(destination: &'static str) -> String {
+    format!(
         "{{\"component\":\"supervisor.logs\",\"operation\":\"queued_append\",\"result\":\"writer_stalled\",\"destination\":\"{destination}\"}}\n"
-    );
-    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+    )
 }
 
 /// 記録先と同じ入力の拒否（書き手で拒否されて出力先ごと失敗状態にしない）。

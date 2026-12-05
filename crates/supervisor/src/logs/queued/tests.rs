@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
-use super::{Entry, ITEM_OVERHEAD_BYTES, Item, QueuedLogSink, WriterReport, lost_lines};
+use super::{
+    Entry, ITEM_OVERHEAD_BYTES, Item, QueuedLogSink, WriterReport, lost_lines, stall_line,
+};
 use crate::logs::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, SinkOutcome, StreamKind};
 
 const K: usize = MAX_LINE_BYTES;
@@ -365,4 +367,13 @@ fn sup7_4946_lost_lines_counts_each_line_once() {
     .collect();
     assert_eq!(lost_lines(&q, [true, false], false), 4);
     assert_eq!(lost_lines(&VecDeque::new(), [true, true], true), 3);
+}
+
+/// SUP-7・REPAIR-4: `writer_stalled` の行は出力先の名前だけを持ち、行の内容を含めない。
+#[test]
+fn sup7_4946_stall_line_format() {
+    assert_eq!(
+        stall_line("cri_log"),
+        "{\"component\":\"supervisor.logs\",\"operation\":\"queued_append\",\"result\":\"writer_stalled\",\"destination\":\"cri_log\"}\n"
+    );
 }

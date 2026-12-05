@@ -1,84 +1,37 @@
-//! [`crate::protocol::Frame`] のペイロード内部レイアウト（request id・ACK の対応付け）
-//! を定める（TASK-12.2・IO-1・#74）。
+//! [`crate::protocol::Frame`] のペイロード内部レイアウト（request id・ACK の対応付け）を定める（TASK-12.2・IO-1）。
+//! [`crate::protocol`] はペイロードを不透明なバイト列として扱い、request id のワイヤー表現・種別ごとのペイロード長制約は
+//! 本モジュールが定める（[`crate::protocol`] モジュールドキュメント参照）。
 //!
-//! [`crate::protocol`] はペイロードを不透明なバイト列として扱い、request id の
-//! ワイヤー表現・種別ごとのペイロード長制約は TASK-12・TASK-13（またはそれらの
-//! 後続 sub-issue）が定めるとしていた（[`crate::protocol`] モジュールドキュメント
-//! 参照）。本モジュールがその定義を担う。
-//!
-//! # #74（TASK-12.2）が定めるペイロード形式
+//! # ペイロード形式（v1: TASK-12.2。v2 のファイル操作: IO-1・REPAIR-2。`docs/design/io-protocol.md` の F4・F10。整数は LE）
 //!
 //! | 種別 | ペイロード | 制約 |
 //! | ---- | ---------- | ---- |
 //! | [`crate::protocol::FrameKind::Write`] | `[request_id: u64 LE][body...]` | `body.len() ≤ `[`MAX_WRITE_BODY_LEN`] |
 //! | [`crate::protocol::FrameKind::Flush`] | `[request_id: u64 LE]` | ちょうど [`REQUEST_ID_WIRE_LEN`]（8 バイト。body は空） |
 //! | [`crate::protocol::FrameKind::Ack`] / [`crate::protocol::FrameKind::FlushAck`] | `[request_id: u64 LE]` | ちょうど [`ACK_PAYLOAD_LEN`]（8 バイト） |
-//!
-//! # v2（#3161・IO-1・REPAIR-2）が足すファイル操作のペイロード形式
-//!
-//! `docs/design/io-protocol.md` の F4・F10 で確定した形式。すべて整数は LE。
-//!
-//! | 種別 | ペイロード | 制約 |
-//! | ---- | ---------- | ---- |
 //! | [`crate::protocol::FrameKind::Create`] | `[id u64][path_len u16][path: UTF-8]` | `payload_len == `[`CREATE_FIXED_LEN`]` + path_len`、`1 ≤ path_len ≤ `[`MAX_GUEST_PATH_BYTES`] |
 //! | [`crate::protocol::FrameKind::WriteFile`] | `[id u64][handle u64][body...]` | 1 バイト以上 [`MAX_WRITE_FILE_BODY_LEN`] 以下（空の body は構造違反） |
 //! | [`crate::protocol::FrameKind::Close`] | `[id u64][handle u64]` | ちょうど [`CLOSE_PAYLOAD_LEN`]（16 バイト） |
 //! | [`crate::protocol::FrameKind::Nack`] | `[id u64][code u8][reason u16]` | ちょうど [`NACK_PAYLOAD_LEN`]（11 バイト）。code は 1〜3 のみ |
 //!
-//! ハンドルは `Create` フレームの request id そのもの（F6）なのでワイヤー上は
-//! [`WireRequestId`] で表す。復号は長さと UTF-8 だけを見る純関数で、`Create` の
-//! パスの構文（`..`・絶対パス等）は検証しない（F5。サーバーのディスパッチ時に
-//! [`crate::guest_path::GuestPath::parse`] が行う）。したがって復号済みのパスは
-//! 未検証の構文として扱うこと（ファイルシステムや `Path::join` へ渡さない）。
-//! エラー文にはペイロードの中身（パス等）を入れず、数値だけを入れる（F10）。
+//! # 契約
+//! - ハンドルは `Create` の request id そのもの（F6）で、ワイヤー上は [`WireRequestId`]。復号は長さと UTF-8 だけを見る純関数で、
+//!   `Create` のパス構文は検証しない（F5。サーバーのディスパッチ時に [`crate::guest_path::GuestPath::parse`] が行う）。
+//!   復号済みのパスは未検証の構文として扱い、ファイルシステムや `Path::join` へ渡さない。エラー文には中身（パス等）を入れず数値だけを入れる（F10）
+//! - ヘッダは変えない: TASK-12 系の受入基準は「ヘッダの ID フィールドで対応付ける」と書くが、[`crate::protocol::FrameHeader`] は固定 10 バイト
+//!   （`[version][kind][payload_len][header_crc]`）で、request id の追加はワイヤー互換を壊す変更（`PROTOCOL_VERSION` の繰り上げ）かつ
+//!   IO-1 の設計変更にあたる。そのためペイロード先頭 8 バイトの request id で受入基準を満たす（spec 側とのずれは本リポの Issue へ報告。out-of-scope-tracking）
+//! - `Ack` に status バイトを持たせない: ファイル操作モードの要求単位の失敗だけを [`crate::protocol::FrameKind::Nack`] で返す（F8）。
+//!   単一 sink モード（v1 と同じ意味論）の失敗は接続再利用禁止契約（P1-3。`crates/io/src/transport.rs`）により接続断で伝わる。
+//!   status の追加は `PROTOCOL_VERSION` を上げる変更になる（PoC-2 の `status(0=OK)` を再現しない理由）
+//! - `PROTOCOL_VERSION` は 2（種別 5〜8 の追加）。ヘッダ 10 バイトとトレーラは v1 と同じで、v1 のヘッダは
+//!   [`crate::protocol::FrameHeader::from_bytes`] が `Unimplemented` で拒否する
+//! - ワイヤーに載るのは連番（`u64`）のみ。[`crate::client::RequestId`] の発行元キュー識別子（`QueueId`）はメモリ内の区別専用
+//!   （[`crate::client`] モジュールドキュメント参照）
 //!
-//! # ヘッダを変えない理由（フレームヘッダの ID フィールドとの受入基準のずれ）
-//!
-//! TASK-12 系の受入基準は「フレームヘッダの ID フィールドで対応付ける」という
-//! 書き方をしているが、[`crate::protocol::FrameHeader`] は
-//! `[version][kind][payload_len][header_crc]` の固定 10 バイトで確定済み
-//! （2026-09-28 オーナー決定・#67・#115・#1108）であり、ヘッダに request id を
-//! 追加するのはワイヤー互換を壊す変更（`PROTOCOL_VERSION` の繰り上げが必要）かつ
-//! I/O 契約（IO-1）の設計変更にあたる。本 crate では「送信時の識別子」を
-//! ペイロード先頭 8 バイトの固定オフセットに置く request id として受入基準を
-//! 満たす（#74 実装計画・spec 側の記述とのずれは本リポの Issue へ報告する。
-//! out-of-scope-tracking）。
-//!
-//! # ACK に status バイトを持たせない理由
-//!
-//! v2 でも `Ack` 自体はこの方針を維持する。ファイル操作モードの要求単位の失敗
-//! だけを別の種別 [`crate::protocol::FrameKind::Nack`] で返す（F8）。
-//!
-//! 単一 sink モード（v1 と同じ意味論）のサーバー側の失敗は接続再利用禁止契約（P1-3。`crates/io/src/transport.rs`
-//! モジュールドキュメント）により接続断で伝わるため、ACK 自体に成功/失敗を
-//! 示す status バイトを持たせる必要がない。あとから status を追加するのは
-//! ワイヤー形式の変更にあたり `PROTOCOL_VERSION` を上げる必要がある
-//! （PoC-2 の `status(0=OK)` をあえて再現しない理由）。
-//!
-//! # `PROTOCOL_VERSION` の繰り上げ（v2）
-//!
-//! v1 ではペイロードの意味づけを本モジュールが初めて定めただけでフレーム全体の
-//! バイトレイアウトは変わらなかったため版を据え置いた。v2（#3161・F2）は
-//! 種別 5〜8 の追加でワイヤー形式が変わるため `PROTOCOL_VERSION` を 2 に上げた。
-//! ヘッダ 10 バイトとトレーラのレイアウトは同じで、v1 のヘッダは
-//! [`crate::protocol::FrameHeader::from_bytes`] が `Unimplemented` で拒否する。
-//!
-//! # 想定する呼び出し元
-//!
-//! - [`crate::client::PipelineClient::send`]（TASK-12.1・#73）が
-//!   [`encode_request`] で id を埋め込んだフレームを組み立てる
-//! - [`crate::client::PipelineClient::recv_ack`]（TASK-12.2・#74）が
-//!   [`decode_ack`] で受信 ACK を検証する
-//! - v2 の [`encode_create`] 等は `PipelineClient` の型つき API（#3162。実装済み）と
-//!   ファイル操作モードのサーバー（`file_serve`。#3163。実装済み）が使い、本モジュールは
-//!   符号化と復号だけを提供する
-//! - バッチ write-back サーバー本体（TASK-13.2・#77・#820）が [`decode_request`]・
-//!   [`encode_ack`] で同じ形式を読み書きする想定（本モジュールはクライアント・
-//!   サーバー双方から使われるため `client.rs` ではなく独立モジュールに置く）
-//!
-//! ワイヤーに載せるのは連番（`u64`）のみで、[`crate::client::RequestId`] が
-//! 内部に持つ発行元キュー識別子（`QueueId`）はメモリ内の区別にのみ使い、
-//! ワイヤー上には一切現れない（[`crate::client`] モジュールドキュメント参照）。
+//! 呼び出し元: [`crate::client::PipelineClient::send`]（[`encode_request`]。TASK-12.1）・[`crate::client::PipelineClient::recv_ack`]
+//! （[`decode_ack`]。TASK-12.2）・バッチ write-back サーバー（[`decode_request`]・[`encode_ack`]。TASK-13.2）・v2 の [`encode_create`] 等は
+//! `PipelineClient` の型つき API と `file_serve`。クライアント・サーバー双方から使うため `client.rs` ではなく独立モジュールに置く
 
 use crate::client::RequestId;
 use crate::error::{IoError, IoErrorCode};
@@ -315,7 +268,7 @@ pub fn encode_ack(kind: FrameKind, id: WireRequestId) -> Result<Frame, IoError> 
 }
 
 /// [`encode_ack`] が組み立てたフレームを復元する
-/// （[`crate::client::PipelineClient::recv_ack`] が使う。TASK-12.2・#74）。
+/// （[`crate::client::PipelineClient::recv_ack`] が使う。TASK-12.2）。
 ///
 /// `frame` は untrusted なサーバー由来の入力として扱う。`frame.kind()` が
 /// [`FrameKind::Ack`] / [`FrameKind::FlushAck`] 以外の場合、またはペイロード長が
@@ -373,7 +326,7 @@ impl AckEnvelope {
     }
 }
 // ---------------------------------------------------------------------------
-// v2 ファイル操作（#3161・IO-1・REPAIR-2）
+// v2 ファイル操作（IO-1・REPAIR-2）
 // ---------------------------------------------------------------------------
 
 fn invalid(message: impl Into<String>) -> IoError {
@@ -406,7 +359,7 @@ fn split_wire_id<'a>(payload: &'a [u8], who: &str) -> Result<(WireRequestId, &'a
 }
 
 /// [`FrameKind::Create`] フレームを組み立てる（クライアント側。`PipelineClient::create`
-/// が使う。#3162）。
+/// が使う）。
 ///
 /// `path` は構文検証済みの [`GuestPath`] なので長さは 1〜[`MAX_GUEST_PATH_BYTES`] に
 /// 収まるが、防御として `u16` への変換と上限を再確認し、違反なら
@@ -451,7 +404,7 @@ impl<'a> CreateEnvelope<'a> {
     }
 }
 
-/// [`FrameKind::Create`] フレームを復元する（サーバー側。`file_serve` が使う。#3163）。
+/// [`FrameKind::Create`] フレームを復元する（サーバー側。`file_serve` が使う）。
 ///
 /// 検証順: (1) 固定部 [`CREATE_FIXED_LEN`] バイト以上、(2) `path_len` が
 /// 1〜[`MAX_GUEST_PATH_BYTES`]、(3) 残りがちょうど `path_len` バイト（短くても
@@ -635,7 +588,7 @@ impl TryFrom<u8> for NackCode {
     }
 }
 
-/// [`FrameKind::Nack`] フレームを組み立てる（サーバー側。`file_serve` が使う。#3163）。
+/// [`FrameKind::Nack`] フレームを組み立てる（サーバー側。`file_serve` が使う）。
 /// 自由文字列を持たない（パス等をワイヤーへ返さない。F10）。
 pub fn encode_nack(
     id: WireRequestId,
@@ -675,7 +628,7 @@ impl NackEnvelope {
 }
 
 /// [`FrameKind::Nack`] フレームを復元する（クライアント側。`PipelineClient::recv_ack`
-/// が使う。#3162）。
+/// が使う）。
 /// ペイロードはちょうど [`NACK_PAYLOAD_LEN`] バイト。未知の code は
 /// [`IoErrorCode::InvalidArgument`]（プロトコル違反として接続を失効させる根拠）。
 pub fn decode_nack(frame: &Frame) -> Result<NackEnvelope, IoError> {
@@ -839,7 +792,7 @@ mod tests {
         let wire_id = WireRequestId::from(request.id());
         assert_eq!(wire_id.get(), request.id().get());
     }
-    // ----- v2 ファイル操作（#3161・IO-1・REPAIR-2） -----
+    // ----- v2 ファイル操作（IO-1・REPAIR-2） -----
 
     fn gp(path: &str) -> GuestPath {
         GuestPath::parse(path).expect("valid guest path")

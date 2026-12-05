@@ -1,60 +1,37 @@
-//! vsock トランスポート（Linux `AF_VSOCK`。IO-1・REPAIR-3/4/5・P1-3・TASK-13.4・#1119）。
+//! vsock トランスポート（Linux `AF_VSOCK`。IO-1・REPAIR-3/4/5・P1-3・TASK-13.4）。
 //!
-//! ホストと VM ゲスト（microVM の vhost-vsock・WSL2・macOS Virtualization.framework の
-//! ゲスト）の間で、I/O 共有層のフレーム（[`crate::protocol::Frame`]）を送受信する
-//! トランスポートである。UDS 版（[`crate::server`]）と同じ [`FrameSender`] /
-//! [`FrameReceiver`] / [`SplitTransport`] の契約（フレーム単位の期限・poison・受信上限・
-//! 観測フック）を満たし、ストリーム上の期限付き read / write は
-//! `crate::stream_io` を UDS と共有する。
+//! ホストと VM ゲスト（microVM の vhost-vsock・WSL2・macOS Virtualization.framework）の間でフレーム（[`crate::protocol::Frame`]）を送受信する。
+//! UDS 版（[`crate::server`]）と同じ [`FrameSender`] / [`FrameReceiver`] / [`SplitTransport`] の契約（フレーム単位の期限・poison・受信上限・観測フック）を
+//! 満たし、期限付き read / write は `crate::stream_io` を UDS と共有する。
 //!
 //! # 呼び出し文脈
-//! - ホスト側: microVM 層（`fandhe-container-plugin-microvm`。MVM 系）が [`VsockServer`] で
-//!   待ち受け、ゲストエージェントの接続を [`VsockServer::accept`] で受ける。受けた
-//!   [`VsockConnection`] を `crate::writeback::serve_connection` 等へ渡す。
-//! - ゲスト側: ゲストエージェントが [`VsockConnection::connect`] でホスト（CID 2）へ接続し、
-//!   `Ack` / `FlushAck` を受ける側として使う（クライアント側は `Write` / `Flush` を送る）。
-//!   `crate::client::PipelineClient` との結線は本タスクの範囲外。
+//! - ホスト側: microVM 層（`fandhe-container-plugin-microvm`。MVM 系）が [`VsockServer`] で待ち受け、[`VsockServer::accept`] で受けた
+//!   [`VsockConnection`] を `crate::writeback::serve_connection` 等へ渡す。受付ループ・同時接続数の上限は呼び出し側の責務
+//! - ゲスト側: [`VsockConnection::connect`] でホスト（CID 2）へ接続し、`Write` / `Flush` を送って応答系（`Ack` / `FlushAck` / `Nack`）を受ける。
+//!   connect の成否はエラーで返し（観測イベントなし）、接続後の送受信は [`ServerObserver`] へ通知する。`crate::client::PipelineClient` との結線は範囲外
 //!
 //! # 対応範囲（REPAIR-3: 実装済みを装わない）
 //! | 環境 | 状態 |
 //! | ---- | ---- |
 //! | Linux x86_64 / aarch64（ホスト側 vhost-vsock・ゲスト側） | 実装済み |
 //! | Linux のその他のアーキテクチャ | [`IoErrorCode::Unimplemented`]（定数を流用しない。fail-closed） |
-//! | macOS（`VZVirtioSocketDevice`） | 未実装。`bind` / `connect` は `Unimplemented`。Virtualization.framework が返す接続済み fd の取り込みは `objc2*` 依存の承認後に platform-macos 側で扱う（MAC 系） |
+//! | macOS（`VZVirtioSocketDevice`） | 未実装。`bind` / `connect` は `Unimplemented`。接続済み fd の取り込みは `objc2*` 依存の承認後に platform-macos 側で扱う（MAC 系） |
 //! | Windows（hvsock / `AF_HYPERV`） | 未実装。`Unimplemented`。`windows-sys` の承認後に扱う |
 //!
 //! # 接続元の検証（PLUG-12 相当・SEC-4）
-//! vsock には `SO_PEERCRED` 相当がないため、UDS の uid 照合の代わりに **接続元 CID の照合**
-//! を使う。[`VsockServer::bind`] は期待する相手 CID を [`VsockPeerPolicy`] として必須で
-//! 受け取り（暗黙の既定・全許可を作らない）、一致しない CID の接続は accept 直後に閉じる
-//! （fail-closed）。
-//!
-//! - 信頼の根拠: CID はホストの VMM（vhost-vsock）が割り当て、ゲストは自分の CID を
-//!   詐称できない。ホストから見た接続元 CID は VMM が保証する。
-//! - ポート番号は認証されない。相手プロセスの同定には使わない。
-//! - 限界 1: 同じ CID 内（同じゲストの中）の別プロセスは区別できない。ゲスト内の権限分離は
-//!   ゲスト側の責務である（UDS の「到達経路を塞ぐのは呼び出し側」と同じ整理）。
-//! - 限界 2: ホストで `vsock_loopback` がロードされていると、ホスト上の **任意 uid の
-//!   プロセスが CID 1（`VMADDR_CID_LOCAL`）経由で接続できる**。このため CID 1 / 0 / 2 も
-//!   呼び出し側が [`VsockPeerPolicy::exact_cid`] で明示したときだけ受理し、
-//!   `VMADDR_CID_ANY` を「任意の相手」として受理するポリシーは作れない。
-//!
-//! 拒否は UDS の peer credential 拒否と同じ経路で扱う: 1 件の拒否で受付ループを止めず、
-//! [`ServerOutcome::RejectedPeerCredential`] の個別イベント（`peer_cid` つき）を即時に通知し、
-//! 期限と再試行上限（`MAX_ACCEPT_ABORT_RETRIES`）の両方で有界に再試行する。
+//! `SO_PEERCRED` 相当がないため、uid の代わりに **接続元 CID の照合**を使う。[`VsockServer::bind`] は期待する相手 CID を [`VsockPeerPolicy`] として
+//! 必須で受け取り（暗黙の既定・全許可を作らない）、一致しない CID の接続は accept 直後に閉じる（fail-closed）。
+//! - 信頼の根拠: CID はホストの VMM（vhost-vsock）が割り当て、ゲストは詐称できない。ポート番号は認証されず、相手の同定には使わない
+//! - 限界 1: 同じ CID 内（同じゲストの中）の別プロセスは区別できない。ゲスト内の権限分離はゲスト側の責務
+//! - 限界 2: ホストで `vsock_loopback` がロードされていると、ホスト上の **任意 uid のプロセスが CID 1（`VMADDR_CID_LOCAL`）経由で接続できる**。
+//!   このため CID 1 / 0 / 2 も呼び出し側が [`VsockPeerPolicy::exact_cid`] で明示したときだけ受理し、`VMADDR_CID_ANY` を「任意の相手」として
+//!   受理するポリシーは作れない
+//! - 拒否の扱い: UDS の peer credential 拒否と同じ。1 件の拒否で受付ループを止めず、[`ServerOutcome::RejectedPeerCredential`]（`peer_cid` つき）を
+//!   即時に通知し、期限と再試行上限（`MAX_ACCEPT_ABORT_RETRIES`）の両方で有界に再試行する
 //!
 //! # `TcpStream` を使う理由
-//! 接続済みの vsock fd は `std::net::TcpStream::from(OwnedFd)` に包んで read / write /
-//! `SO_RCVTIMEO` / `SO_SNDTIMEO` / `shutdown` / `dup` に使う。これらの syscall はアドレス
-//! ファミリに依存せず、`TcpStream` のメソッドは `peer_addr` 以外でソケットのアドレスを
-//! 解釈しない（`peer_addr` / `local_addr` は使わず、`crate::sys` の `getpeername` を使う）。
-//! `timeval` のレイアウトを自前の FFI で持たずに済む。
-//!
-//! # 範囲外
-//! - 受付ループ・同時接続数の上限（呼び出し側の責務。`crate::server` の「範囲外」節と同じ）
-//! - クライアント側の接続試行の観測イベント（connect の成否はエラーとして返す。接続後の
-//!   送受信は [`ServerObserver`] へ通知する）
-//! - macOS・Windows のホスト側実装（上表）
+//! 接続済みの fd を `std::net::TcpStream::from(OwnedFd)` に包み read / write / `SO_RCVTIMEO` / `SO_SNDTIMEO` / `shutdown` / `dup` に使う
+//! （これらはアドレスファミリに依存せず、`peer_addr` / `local_addr` は使わず `crate::sys` の `getpeername` を使う）。`timeval` を自前の FFI で持たずに済む。
 
 use crate::error::{IoError, IoErrorCode};
 use crate::observe::{SendEventError, ServerEvent, ServerObserver, ServerOp, ServerOutcome};
@@ -141,7 +118,7 @@ impl VsockPeerPolicy {
     }
 }
 
-/// vsock の接続受け付け役（IO-1・#1119）。UDS の [`crate::server::UdsServer`] の vsock 版。
+/// vsock の接続受け付け役（IO-1）。UDS の [`crate::server::UdsServer`] の vsock 版。
 ///
 /// `O: ServerObserver` は [`Self::bind`] の必須の観測フックで、[`Self::accept`] のイベント
 /// （[`ServerOp::Accept`]。CID 不一致の拒否は `peer_cid` つき）を通知する。`limits` は
@@ -281,9 +258,9 @@ fn reject_client_originated_response_frame(kind: FrameKind) -> Result<(), IoErro
 
 /// クライアント側が受信してはならない要求系種別（`Write`・`Flush`・`Create`・
 /// `WriteFile`・`Close`）を拒否する。`Nack` は受理する。型つきの処理は
-/// `PipelineClient::recv_ack`（#3162）が行い、Create・WriteFile・Close への Nack だけを
+/// `PipelineClient::recv_ack` が行い、Create・WriteFile・Close への Nack だけを
 /// `AckReceipt::Rejected` として返し、それ以外はプロトコル違反として失効させる（fail-closed）。
-/// UDS クライアント（`crate::uds_client`）もこの判定を共有する（#3165）。
+/// UDS クライアント（`crate::uds_client`）もこの判定を共有する。
 pub(crate) fn reject_server_originated_request_frame(kind: FrameKind) -> Result<(), IoError> {
     match kind {
         FrameKind::Ack | FrameKind::FlushAck | FrameKind::Nack => Ok(()),
@@ -298,14 +275,13 @@ pub(crate) fn reject_server_originated_request_frame(kind: FrameKind) -> Result<
     }
 }
 
-/// vsock 接続 1 本（受け付けた側 / 接続した側。IO-1・#1119）。
+/// vsock 接続 1 本（受け付けた側 / 接続した側。IO-1）。
 ///
 /// [`FrameSender`]・[`FrameReceiver`] を実装し、単一スレッドで `&mut self` を使う前提。
 /// 送受信を別スレッドで並行に使う場合は [`SplitTransport::split`] で
 /// [`VsockSendHalf`]・[`VsockRecvHalf`] へ分ける。`send_frame` / `recv_frame` のいずれかが
 /// 一度でも `Err` を返すと以後 [`IoErrorCode::Unavailable`] を返し続ける（P1-3。フレーム境界を
-/// 復元できないため再利用しない）。期限の判定位置は UDS と同じ（`crate::server`
-/// の `UdsConnection` doc「期限の判定位置」節）。
+/// 復元できないため再利用しない）。期限の判定位置は UDS と同じ（`UdsConnection` doc「期限の判定位置」節）。
 pub struct VsockConnection<C: ServerObserver> {
     inner: imp::ConnectionInner,
     direction: Direction,
@@ -329,7 +305,7 @@ impl<C: ServerObserver> VsockConnection<C> {
     ///
     /// 接続後に `getpeername` の CID が `addr.cid()` と一致することを確かめる（不一致は
     /// 切断して `InvalidArgument`）。`addr.cid()` に [`VsockAddr::CID_ANY`] は使えない。
-    /// 受信してよいのは `Ack` / `FlushAck` のみ（`Write` / `Flush` を受けると
+    /// 受信してよいのは応答系（`Ack` / `FlushAck` / `Nack`）のみ（`Write` / `Flush` 等の要求系を受けると
     /// `InvalidArgument` で poison）。`limits` は受信上限で、既定値を暗黙に使わない。
     /// 応答しない CID への接続は `Timeout`、相手がいない場合は `Unavailable`。
     pub fn connect(
@@ -959,7 +935,7 @@ mod imp {
 mod direction_tests {
     use super::*;
 
-    /// IO-1・REPAIR-2・#3161: vsock のサーバー側判定は UDS と同じ（Create /
+    /// IO-1・REPAIR-2: vsock のサーバー側判定は UDS と同じ（Create /
     /// WriteFile / Close を受理し Ack / FlushAck / Nack を拒否）。
     #[test]
     fn io1_vsock_server_direction_accepts_file_requests_rejects_responses() {
@@ -973,7 +949,7 @@ mod direction_tests {
         }
     }
 
-    /// IO-1・REPAIR-2・#3161: クライアント側は Nack を受理し、Create / WriteFile /
+    /// IO-1・REPAIR-2: クライアント側は Nack を受理し、Create / WriteFile /
     /// Close / Write / Flush を InvalidArgument で拒否する。
     #[test]
     fn io1_vsock_client_direction_accepts_nack_rejects_file_requests() {

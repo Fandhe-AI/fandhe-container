@@ -1,21 +1,18 @@
-//! UDS クライアント側の接続 [`UdsClientConnection`]（IO-1・PLUG-12・REPAIR-5。TASK-13.2・#3165）。
+//! UDS クライアント側の接続 [`UdsClientConnection`]（IO-1・PLUG-12・REPAIR-5。TASK-13.2）。
 //!
 //! # 役割と呼び出し文脈
-//! `crate::server::UdsServer`（サーバー側）の対になるクライアント側の入口で、
-//! `PipelineClient`（`crate::client`）を実際の UDS の上で動かす経路になる
-//! （`docs/design/io-protocol.md`「UDS クライアントと connect」F12〜F14）。接続後の送受信は
+//! `crate::server::UdsServer` の対になるクライアント側の入口で、`PipelineClient`（`crate::client`）を
+//! UDS の上で動かす（`docs/design/io-protocol.md`「UDS クライアントと connect」F12〜F14）。接続後の送受信は
 //! [`crate::server::UdsConnection`] と同じ実装（`crate::stream_io` のフレーム単位の期限・
-//! P1-3 の poison・[`SplitTransport`] の契約）を使い、受信してよいフレーム種別だけを
-//! 応答系（`Ack`・`FlushAck`・`Nack`）に切り替える（`Write` / `Flush` 等の要求系を受けると
-//! `InvalidArgument` で poison する。確保前に拒否する）。
+//! P1-3 の poison・[`SplitTransport`] の契約）を使い、受信してよい種別だけを応答系
+//! （`Ack`・`FlushAck`・`Nack`）にする（`Write` / `Flush` 等の要求系は確保前に拒否し、
+//! `InvalidArgument` で poison する）。
 //!
 //! # 接続の手順（F12）
-//! 1. 期限（`timeout`）を 1 回だけ決め、期待 uid を 1 回だけ解決する
-//!    （[`UdsServerPolicy`]。パス検査と peer の照合に同じ値を使う）
-//! 2. **補助の検査**: 親ディレクトリ（symlink でない・ディレクトリ・group / other に
-//!    アクセスを許さない・所有者が期待 uid）とソケット自体（`lstat` でソケット・symlink でない・
-//!    所有者が期待 uid）。サーバーの bind 検査（`UdsServer::bind`）に揃えた多層防御で、
-//!    検査（lstat）と `connect` の間にはパスの差し替えの窓が残る
+//! 1. 期限（`timeout`）と期待 uid を 1 回だけ決める（[`UdsServerPolicy`]。パス検査と peer の照合に同じ値を使う）
+//! 2. **補助の検査**: 親ディレクトリ（symlink でない・ディレクトリ・group / other にアクセスを許さない・
+//!    所有者が期待 uid）とソケット自体（`lstat` でソケット・symlink でない・所有者が期待 uid）。
+//!    `UdsServer::bind` の検査に揃えた多層防御で、lstat と `connect` の間にはパス差し替えの窓が残る
 //! 3. `crate::sys::uds` の期限つき非ブロッキング `connect`（期限切れは `Timeout`）
 //! 4. **正の検証**: 接続後に `crate::sys::peer_uid` で相手の uid を照合する（SEC-4・PLUG-12）。
 //!    取得失敗・未対応も拒否（fail-closed）し、不一致なら切断して `InvalidArgument` を返し、
@@ -44,9 +41,8 @@ use crate::transport::{FrameReceiver, FrameSender, IoTimeout, SplitTransport};
 ///
 /// 値は「期待する uid を 1 つ」に限る。全許可は表現できず（`Default` も無い）、
 /// 呼び出し側は必ず `exact_uid` か `same_effective_uid` を明示する。
-///
 /// 注意: `exact_uid` に overflowuid（Linux 既定 65534）を渡すと、user namespace の写像の外にいる
-/// 相手（カーネルが overflowuid として見せる）を受理しうる。拒否するかどうかは設計にまだ無い。
+/// 相手を受理しうる。拒否するかどうかは設計にまだ無い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdsServerPolicy {
     kind: PolicyKind,
@@ -81,7 +77,7 @@ impl UdsServerPolicy {
     }
 }
 
-/// UDS クライアント側の接続 1 本（IO-1・PLUG-12・REPAIR-5。#3165）。
+/// UDS クライアント側の接続 1 本（IO-1・PLUG-12・REPAIR-5）。
 ///
 /// [`UdsConnection`] を包み、受信してよい種別を応答系に限る。送受信・poison・観測・
 /// [`SplitTransport`] の契約は [`UdsConnection`] と同じ。
@@ -415,7 +411,7 @@ mod tests {
         dir
     }
 
-    /// PLUG-12・#3165: `u32::MAX` は期待 uid にできない。
+    /// PLUG-12: `u32::MAX` は期待 uid にできない。
     #[test]
     fn plug12_uds_server_policy_rejects_invalid_uid() {
         let err = UdsServerPolicy::exact_uid(u32::MAX).expect_err("must reject");
@@ -434,7 +430,7 @@ mod tests {
         );
     }
 
-    /// PLUG-12・SEC-4・#3165: peer uid が違えば `InvalidArgument` で拒否し、観測へ 1 件通知する。
+    /// PLUG-12・SEC-4: peer uid が違えば `InvalidArgument` で拒否し、観測へ 1 件通知する。
     #[test]
     fn plug12_sec4_verify_server_peer_rejects_mismatched_uid_and_notifies() {
         let (a, _b) = UnixStream::pair().expect("pair");
@@ -457,7 +453,7 @@ mod tests {
         );
     }
 
-    /// PLUG-12・#3165: 一致すれば通知なしで受理する。
+    /// PLUG-12: 一致すれば通知なしで受理する。
     #[test]
     fn plug12_verify_server_peer_accepts_matching_uid() {
         let (a, _b) = UnixStream::pair().expect("pair");
@@ -467,7 +463,7 @@ mod tests {
         assert!(log.lock().expect("lock").is_empty());
     }
 
-    /// IO-1・PLUG-12・#3165: パス検査の各ケース。
+    /// IO-1・PLUG-12: パス検査の各ケース。
     #[test]
     fn io1_plug12_precheck_server_path_cases() {
         let me = euid();
@@ -489,7 +485,7 @@ mod tests {
         assert_eq!(events[0].outcome, ServerOutcome::RejectedPeerCredential);
         assert_eq!(events[0].code, Some(IoErrorCode::InvalidArgument));
 
-        // パスの形の不正は存在しない親・ソケットでも InvalidArgument（F12・#3165）。
+        // パスの形の不正は存在しない親・ソケットでも InvalidArgument（F12）。
         let long = dir.join("a".repeat(120));
         let err = precheck(&long, me, &mut rec).expect_err("too long");
         assert_eq!(err.code(), IoErrorCode::InvalidArgument);

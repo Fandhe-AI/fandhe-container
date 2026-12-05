@@ -1,5 +1,5 @@
 //! ゲスト相対パスの構文規則を 1 か所に集めた検証済み newtype [`GuestPath`]
-//! （IO-5・REPAIR-2・IO-1。`docs/design/io-protocol.md` の F5・#3159）。
+//! （IO-5・REPAIR-2・IO-1。`docs/design/io-protocol.md` の F5）。
 //!
 //! # 役割
 //! 「ゲスト相対パス」（`/` 区切りの UTF-8 文字列）の構文検証をこの型の
@@ -8,21 +8,20 @@
 //! ファイルシステムも使わない。
 //!
 //! # 呼び出し文脈
-//! 現状の利用者は [`crate::guest_files::GuestFileCreator::create_file`] と、それを内部入口経由で呼ぶ `file_serve`（#3163。構文違反は Nack の `PathSyntax`）。ワイヤー
-//! ペイロードの復号（`payload::decode_create`。#3161 で実装済み）は長さと UTF-8 だけを
-//! 見て、構文検証（本型の `parse`）は呼ばず呼び出し側に委ねる。同じ関数で検証するのは
-//! `PipelineClient::create`（#3162。`GuestPath` を受けるため実装済み）とサーバーの
-//! ディスパッチ時の Nack（#3163。実装済み）で、本モジュールはその土台である。
+//! 利用者は [`crate::guest_files::GuestFileCreator::create_file`] と、それを内部入口経由で呼ぶ
+//! `file_serve`（構文違反は Nack の `PathSyntax`）、`PipelineClient::create`（`GuestPath` を受ける）。
+//! ワイヤーペイロードの復号（`payload::decode_create`）は長さと UTF-8 だけを見て、構文検証
+//! （本型の `parse`）は呼ばず呼び出し側に委ねる。
 //!
 //! # 検証の層の分担
 //! 復号時は長さと UTF-8 だけ、構文は本型、IO-5 の大文字小文字衝突とホストパス長
 //! （260 文字）は `GuestFileCreator` 側が担う。
 //!
-//! 構文規則の本体は `check_rules` の 1 か所で、適用範囲は `GuestPathRules` の 3 定数
-//! で選ぶ（#3352・REPAIR-1）。`GUEST`（全規則。`GuestPath::parse`）・`STRUCTURAL`
-//! （構造規則だけ。`fs_normalize` の索引。ホストの実在名も入るため）・`HOST_NAME`
-//! （構造規則と禁止文字。`writeback` の sink 名。長さはホスト FS に任せる）。なお `fandhe-container-core` の
-//! `traits::volume_provider::GuestPath`（コンテナ内の絶対パス）とは別物である。
+//! 構文規則の本体は `check_rules` の 1 か所で、適用範囲は `GuestPathRules` の 3 定数で選ぶ（REPAIR-1）。
+//! `GUEST`（全規則。`GuestPath::parse`）・`STRUCTURAL`（構造規則だけ。`fs_normalize` の索引。
+//! ホストの実在名も入るため）・`HOST_NAME`（構造規則と禁止文字。`writeback` の sink 名。
+//! 長さはホスト FS に任せる）。`fandhe-container-core` の `traits::volume_provider::GuestPath`
+//! （コンテナ内の絶対パス）とは別物である。
 
 use std::fmt;
 
@@ -41,7 +40,7 @@ pub const MAX_GUEST_PATH_COMPONENTS: usize = 256;
 pub const MAX_GUEST_NAME_BYTES: usize = 255;
 
 /// [`GuestPath::parse`] が拒否した規則（規則ごとに 1 変種）。後続のサーバーが文字列を
-/// 照合せずに Nack の reason へ写せるよう列挙型にする（#3163）。
+/// 照合せずに Nack の reason へ写せるよう列挙型にする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GuestPathError {

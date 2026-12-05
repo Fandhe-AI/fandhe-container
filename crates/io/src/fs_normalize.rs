@@ -1,120 +1,43 @@
-//! FS 正規化層の雛形: 大文字小文字だけで衝突するゲスト相対パスの検出
-//! （TASK-19.1・IO-5・#99）。
+//! FS 正規化層の雛形: 大文字小文字だけで衝突するゲスト相対パスの検出（TASK-19.1・IO-5）。
 //!
-//! # 役割
-//! APFS（macOS）と NTFS（Windows）はデフォルトで大文字小文字を区別しないが、
-//! ゲスト（Linux・ext4）は区別する。この差異があるホスト共有環境で、ゲストが
-//! `Foo.txt` と `foo.txt` を別ファイルとして作成すると、ホスト側では同じ
-//! ファイルとして扱われ、後から作成した方が先の内容を黙って上書きする
-//! （データ損失）。本モジュールは、その組み合わせを**ゲスト側で検出**して
-//! 構造化エラーを返す純粋関数・小さな状態型を提供する。
+//! # 役割と呼び出し文脈
+//! APFS（macOS）・NTFS（Windows）は既定で大文字小文字を区別せず、ゲスト（ext4）は区別するため、`Foo.txt` と `foo.txt` を
+//! 別ファイルとして作ると後から作った方が先の内容を黙って上書きする（データ損失）。本モジュールはその組み合わせを
+//! **ゲスト側で検出**して構造化エラーを返す純粋関数・小さな状態型を提供する。呼び出し元は
+//! [`crate::guest_files::GuestFileCreator::create_file`]（TASK-19.2。ワイヤー上の作成要求は `file_serve` 経由）。
 //!
-//! # 呼び出し文脈
-//! サーバーのファイル作成経路は [`crate::guest_files::GuestFileCreator::create_file`]
-//! （TASK-19.2・#100）が [`CaseCollisionSet`] を呼び出して衝突を検査する。
-//! 現行の [`crate::payload::RequestEnvelope`] にはファイルパスを表すフィールドが
-//! まだ無く、ワイヤー上の作成要求からの呼び出しは未実装（REPAIR-3: 実装済みを
-//! 装わない。詳細は `guest_files` のモジュール doc）。
+//! # 衝突判定
+//! - 単位: パスの各プレフィックス（祖先・末端）ごと。[`CaseCollisionSet`] は木（親ノード＋畳み込み済みコンポーネント）で、
+//!   同じ親の下で畳み込み結果が同じなのに元の表記が異なるものを衝突とする（`a` と `A/b` のような深さ違いも検出）
+//! - 非衝突: 大文字小文字まで一致するファイル `a` とディレクトリ `a`（`a/b`）。ゲスト自身でも EEXIST / ENOTDIR になる種別の不一致
+//! - 大文字小文字の畳み込み（REPAIR-3）: 各文字へ lower → upper → lower（`fold_component`）。Unicode case folding の近似で、
+//!   APFS の `casefold` 表・NTFS の upcase table との厳密な一致は主張しない。見逃し（黙った上書き）より過検出（ゲストに見える
+//!   エラー）を選ぶため、`ß` は `"SS"`/`"ss"` と衝突する
+//! - NFC / NFD（TASK-21.1）: 名前は書き換えず、同じ親の下で正準等価（NFD が一致）な別表記も大文字小文字と同じく `ALREADY_EXISTS`
+//!   （ext4 は `é`（U+00E9）と `e` + U+0301 を別ファイルにできるが APFS は区別しない）。キーは `NFD → 大文字小文字の畳み込み → NFD`。
+//!   互換分解（NFKC/NFKD）は扱わず `①` と `1` は衝突しないが、畳み込みで展開される合字（`ﬁ` → `FI`）は `fi` と同一視される。
+//!   表は Unicode 17.0.0（正準分解は版が上がっても変わらない）。3 OS で同じ検出。方針は `docs/design/fs-normalization.md`（TASK-21.2）
 //!
-//! # 衝突判定の単位: パスの全祖先プレフィックス
-//! ホスト上では、パス `A/b` を作ると中間ディレクトリ `A` も実体として存在する。
-//! そのため衝突はパス全体ではなく**各プレフィックス（祖先ディレクトリ・末端）
-//! ごと**に判定する。[`CaseCollisionSet`] はゲスト相対パスを木（親ノード＋
-//! 畳み込み済みコンポーネント）として登録し、同じ親の下で畳み込み結果が同じ
-//! なのに元の表記が異なるコンポーネントを衝突とする。これにより、深さの
-//! 異なる衝突（ファイル `a` とディレクトリ `A` 配下の `A/b` など。ホスト上では
-//! 名前 `a` と `A` が同一実体になる）も検出する。
+//! # 入力が `&str` である理由と検証の位置づけ
+//! - 入力はワイヤー上のゲスト（Linux）側 `/` 区切り相対パスで、ホストのパスではない。`std::path::Path` はホストの区切り文字
+//!   （Windows は `\`）に従いゲスト表現を誤解釈するため使わない（coding-rust.md の `PathBuf` / `Path::join` 規約はホストのパス用）
+//! - `validate_guest_relative_path` は先頭 `/`・`.`・`..`・空コンポーネント・NUL を `guest_path::check_rules`（`STRUCTURAL`）で拒否する
+//!   （禁止文字と長さ上限は、ホストの実在名も索引に入れるため意図して当てない。REPAIR-1）。表記ゆれ（`a//B` と `a/b`）で
+//!   衝突検出をすり抜けさせないための入力正規化で、パストラバーサル防止ではない（rootfs への閉じ込めは `guest_files` の責務）
 //!
-//! 大文字小文字まで一致する「ファイル `a` とディレクトリ `a`（`a/b`）」の
-//! 組み合わせは衝突として扱わない。これはホストとゲストで挙動が変わらない
-//! 種別の不一致（ゲスト自身でも EEXIST / ENOTDIR 等になる）であり、IO-5 が
-//! 扱う大文字小文字非区別に起因する黙った上書きではないため。
+//! # パス長検証（TASK-20.1・IO-5・WIN-4）
+//! - [`measure_host_path_length`] / [`check_host_path_length`]: ホストの結合後フルパス（`&Path`）が `MAX_PATH`（260）を超えると
+//!   Windows ホストで失敗しうるため事前検出する（IO-5「260 文字超は警告またはエラーを明示返却」）。単位は UTF-16 コード単位
+//!   （非 UTF-8 は過小計数を避けバイト長を上界とする）。260 は許容・261 以上は超過で、終端 NUL を含む Win32 の実効 259 は
+//!   再解釈しない。長さ検証のみで閉じ込めの防御ではない。WIN-4 のフラグと Developer Mode 前提は [`check_host_path_length`] の doc（TASK-20.2）
+//! - 未実装（REPAIR-3）: `\\?\` 長パス・`LongPathsEnabled`、コンポーネント単位の 255 制限
 //!
-//! # 畳み込み方式と、これが近似であること（REPAIR-3）
-//! 大文字小文字の畳み込みは各文字へ lower → upper → lower を順に適用する方式
-//! （`fold_component` 参照）で、Unicode の case folding の近似に過ぎない。
-//! APFS の `casefold` 正規化表・NTFS の upcase table と厳密に一致することは
-//! 主張しない。方式は「衝突の見逃しより過検出を選ぶ」よう選んでいる: 見逃しは
-//! ホスト側での黙った上書き（データ損失）に直結するが、過検出はゲストに見える
-//! エラーで済むため。この方針により `ß` は `"SS"`/`"ss"` と衝突検出される
-//! （Unicode の simple case folding では非衝突だが、意図して過検出側に倒す）。
-//!
-//! # Unicode 正規化（NFC / NFD）の衝突検出（TASK-21.1・IO-5・#103）
-//! 名前は正規化せず（バイト列を書き換えない）、同じ親の下で正準等価（NFD が一致）な
-//! 別表記になる名前は、大文字小文字の衝突と同じく `ALREADY_EXISTS` で拒否する。
-//! ゲスト（ext4）は合成済み `é`（U+00E9）と `e` + U+0301 を別ファイルにできるが、
-//! APFS は書かれたとおりに保存しつつ比較では正規化の違いを区別しないため、
-//! 後から作った方が先の内容を黙って上書きするのを防ぐ（見逃しより過検出）。
-//! 衝突キーは `NFD → 大文字小文字の畳み込み → NFD`（`fold_component` 参照）で、
-//! 使う正規化は正準分解だけ。互換分解（NFKC/NFKD）は扱わない（`①` と `1` は衝突しない）。
-//! ただし大文字小文字の畳み込みで展開される合字（`ﬁ` → `FI` など）は `fi` と同一視される。
-//! 表の版は Unicode 17.0.0 で、割り当て済み文字の正準分解は版が上がっても変わらない
-//! （Unicode の正規化の安定性方針）。3 OS のすべてで同じ検出をする。
-//! 方針決定の経緯と実装の詳細は `docs/design/fs-normalization.md`（TASK-21.2・#106）。
-//!
-//! # 入力表現がゲスト相対パスの `&str` である理由
-//! 入力はワイヤープロトコル上のゲスト（Linux）側 `/` 区切り相対パス表現であり、
-//! ホスト OS のファイルシステムパスではない。`std::path::Path` はホストの
-//! パス区切り文字に従う（Windows ホストでは `\`）ため、ここで使うと
-//! ゲスト表現を誤って解釈してしまう。coding-rust.md の「パスは `PathBuf` /
-//! `Path::join` で組み立てる」はホスト上のファイルシステムパスの組み立てを
-//! 指すものであり、ワイヤー上のゲスト相対パス文字列という別の対象には
-//! 適用されない。
-//!
-//! # 検証の位置づけ（多層防御の 1 枚）
-//! `validate_guest_relative_path` は先頭 `/`・`.`・`..`・空コンポーネント・
-//! NUL を `guest_path::check_rules`（`STRUCTURAL`）で拒否する（規則の本体は
-//! `GuestPath::parse` と共有。禁止文字と長さ上限は、ホストの実在名も索引に入れるため
-//! 意図して当てない。#3352・REPAIR-1）。これはパストラバーサルを主目的として防ぐ層ではない。
-//! rootfs 配下への閉じ込めを保証する本来の検証は、サーバー側の書き込み経路
-//! （[`crate::guest_files`] のコンポーネント検証・祖先確認・`create_new`。#100）の
-//! 責務であり、本モジュールの検証はそれとは独立に、同一表記
-//! ゆれ（`a//B` と `a/b` など）で衝突検出をすり抜けさせないための入力正規化に
-//! すぎない。
-//!
-//! # スコープ外（後続タスクへの引き継ぎ・既知の限界）
-//! - サーバーのファイル作成経路への組み込み・結合試験 → #100（TASK-19.2。
-//!   `guest_files` で実装済み。ワイヤー上の作成要求は未実装）
-//! - パス長 260 超の検出: 検証関数は TASK-20.1（#102）で実装済み
-//!   （[`check_host_path_length`]）。書き込み経路へは #3160 で `GuestFileCreator` に組み込み済み
-//!   （計測は [`measure_host_path_length`]。Windows ホストはエラー、その他の OS は警告）。
-//!   WIN-4 の per-directory case-sensitive フラグとの関係は記載済み
-//!   （[`check_host_path_length`] の doc の `# WIN-4 との関係` 節。TASK-20.2・#797）
-//! - NFC / NFD の方針の文書化は `docs/design/fs-normalization.md`（TASK-21.2・#106）に作成済み。
-//!   名前の正規化（書き換え）は行わない（#103）
-//! - APFS / NTFS の実際の case folding 表との厳密な一致・非 UTF-8 ファイル名の
-//!   扱い → TASK-21 以降
-//! - Windows（Win32 API 経由）固有の名前の同一視（末尾の `.` / 空白の除去・
-//!   8.3 短縮名・`CON` 等の予約デバイス名）は大文字小文字とは別種の差異であり、
-//!   いまは検出しない（#1317 のオーナー判断・2026-10-12）。理由は、spec（IO-5・WIN-4）
-//!   が求めていないこと、WSL2 の共有で実際に起きるかが実機で未確認なこと、名前だけで
-//!   3 OS 一律に拒否すると Linux で普通の名前（`aux.c` 等）まで拒否してしまうこと。
-//!   実機の観測は #379（TASK-68.h1）に記録する。観測項目と再検討の条件は
-//!   `docs/design/fs-normalization.md` を参照
-//! - 削除・リネームは追跡しない。登録は追加のみのため、時系列上は解消済みの
-//!   衝突（`Foo` を削除してから `foo` を作る等）も衝突として報告する
-//!   （過検出側。方針どおり）
-//!
-//! # パス長検証（TASK-20.1・IO-5・WIN-4・#102）
-//! NTFS / Win32 の `MAX_PATH`（260）を超えるホストパスは Windows ホストで作成・
-//! 参照に失敗しうる。ゲスト（ext4）では作れても、ホスト共有で黙って失敗・不整合に
-//! ならないよう、[`measure_host_path_length`] / [`check_host_path_length`] で
-//! 事前に検出する（IO-5「260 文字超は警告またはエラーを明示返却」）。
-//!
-//! 衝突検出（上記）がワイヤー上のゲスト相対 `&str` を扱うのに対し、260 文字制限は
-//! **ホスト側が結合後のフルパス（共有ルート＋コンポーネント）に課す制約**なので、
-//! こちらはホストの `&Path`（`PathBuf` / `Path::join` で組み立てたもの）を受け取る。
-//! 計数単位は UTF-16 コード単位（Windows は `encode_wide`、他 OS は UTF-8 を
-//! UTF-16 換算。非 UTF-8 は過小計数を避けバイト長を上界とする）。閾値は
-//! 「260 は許容・261 以上は超過」で、終端 NUL を含む Win32 の実効 259 は
-//! 参考にとどめ再解釈しない。本関数は長さ検証のみで、rootfs への閉じ込めの防御
-//! ではない（それは `guest_files` の責務）。
-//!
-//! WIN-4 の `system.wsl_case_sensitive`（per-directory case-sensitive フラグ）は
-//! 大文字小文字の区別だけを変え、`MAX_PATH` を緩めない。詳細と、シンボリックリンク
-//! 作成時の Developer Mode 前提は [`check_host_path_length`] を参照（TASK-20.2・#797）。
-//!
-//! 未実装（REPAIR-3）: `\\?\` 長パス・`LongPathsEnabled` 対応、コンポーネント単位の 255 制限。
+//! # 既知の限界
+//! - Windows（Win32）固有の名前の同一視（末尾の `.` / 空白・8.3 短縮名・`CON` 等の予約名）は、spec（IO-5・WIN-4）が求めず、
+//!   WSL2 での発生が実機で未確認で、3 OS 一律に拒否すると `aux.c` 等まで拒否するため、いまは検出しない（オーナー判断。
+//!   観測は #379〔TASK-68.h1〕、再検討の条件は `docs/design/fs-normalization.md`）
+//! - 削除・リネームは追跡しない（登録は追加のみで、`Foo` を削除してから `foo` を作る等も衝突として報告する。過検出側）
+//! - 非 UTF-8 ファイル名・実際の case folding 表との厳密な一致 → TASK-21 以降
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -134,7 +57,7 @@ pub const MAX_COLLISION_MESSAGE_PATH_CHARS: usize = 128;
 /// 切り詰めの `...` を除く）。マルチバイト文字・エスケープ展開（`\u{..}`）を含む
 /// 最悪ケースでも、衝突メッセージ（パス 4 つ埋め込み）が
 /// [`crate::MAX_IO_ERROR_MESSAGE_BYTES`] に収まり末尾の要素名が失われないようにする
-/// （#1116・IO-5）。
+/// （IO-5）。
 pub const MAX_COLLISION_MESSAGE_PATH_BYTES: usize = 200;
 
 // 4 パス × (上限 + 引用符 2 + `...` 3) + 固定文言（約 150 バイト）が IoError の上限に
@@ -203,24 +126,20 @@ pub fn measure_host_path_length(path: &Path) -> HostPathLength {
 /// 超過時は `IoErrorCode::InvalidArgument`（メッセージに計測値と上限を含み、
 /// パスは `quote_for_message` で衛生化・切り詰めて埋め込む）。
 ///
-/// # WIN-4 との関係（TASK-20.2・#797）
-/// - `system.wsl_case_sensitive`（WIN-4。NTFS のディレクトリ単位の case-sensitive
-///   フラグ）が変えるのは大文字小文字の区別だけで、`MAX_PATH`（260）を緩めない。
-///   本関数はフラグの有無にかかわらず同じ閾値（[`MAX_HOST_PATH_CHARS`]）で検証する。
-///   WIN-4 の「パス長は 260 文字以内を推奨」は、260 は許容・261 以上は超過とする
-///   本関数の閾値に対応する。
-/// - io crate（本関数・本モジュール）はフラグの設定・読み取り・検証をしない。フラグの
-///   運用手順は `docs/setup/windows.md`（TASK-68・WIN-4）に記載している。
-/// - [`CaseCollisionSet`] もフラグを観測しないため、フラグを設定したディレクトリでは
-///   衝突検出は過検出側に倒れる（モジュール doc の「見逃しより過検出」の方針どおり）。
+/// # WIN-4 との関係（TASK-20.2）
+/// - `system.wsl_case_sensitive`（WIN-4。NTFS のディレクトリ単位の case-sensitive フラグ）が変えるのは
+///   大文字小文字の区別だけで、`MAX_PATH`（260）を緩めない。本関数はフラグの有無にかかわらず同じ閾値
+///   （[`MAX_HOST_PATH_CHARS`]）で検証する。WIN-4 の「パス長は 260 文字以内を推奨」は、260 は許容・261 以上は
+///   超過とする本関数の閾値に対応する。
+/// - io crate はフラグの設定・読み取り・検証をしない。運用手順は `docs/setup/windows.md`（TASK-68・WIN-4）。
+/// - [`CaseCollisionSet`] もフラグを観測しないため、フラグを設定したディレクトリでは衝突検出は過検出側に倒れる
+///   （モジュール doc の「見逃しより過検出」の方針どおり）。
 ///
 /// # 前提条件: シンボリックリンク（WIN-4）
-/// Windows ホストでシンボリックリンクを作成するには、Developer Mode の有効化
-/// （またはシンボリックリンク作成特権）が前提になる。本関数はシンボリックリンクを
-/// 作成せず、Developer Mode の有効状態も検査しない（前提条件の記載のみ）。また計測
-/// するのは渡されたパス自身の長さで、リンク先（target）パスの長さは計測しない。
-/// リンク先の長さの検証は書き込み経路への組み込み時の課題（REPAIR-3）であり、
-/// rootfs 外への脱出防止は本関数ではなく `guest_files` の責務である。
+/// Windows ホストでシンボリックリンクを作成するには、Developer Mode の有効化（またはシンボリックリンク作成特権）が
+/// 前提になる。本関数はシンボリックリンクを作成せず、Developer Mode の有効状態も検査しない（前提条件の記載のみ）。
+/// また計測するのは渡されたパス自身の長さで、リンク先（target）パスの長さは計測しない。リンク先の長さの検証は
+/// 書き込み経路への組み込み時の課題（REPAIR-3）であり、rootfs 外への脱出防止は本関数ではなく `guest_files` の責務である。
 pub fn check_host_path_length(path: &Path) -> Result<HostPathLength, IoError> {
     let length = measure_host_path_length(path);
     if length.exceeds_limit() {
@@ -258,29 +177,22 @@ const ROOT_NODE: NodeId = 0;
 
 /// 1 コンポーネントを大文字小文字についてだけ畳み込む（IO-5）。`fold_component` の内部段。
 ///
-/// 各文字へ `to_lowercase` → `to_uppercase` → `to_lowercase` を順に適用する。
-/// 2 段階（upper → lower）や lower のみでは見逃す衝突があるため 3 段階にしている:
-/// - lower のみ: 語末シグマ `ς`（U+03C2）・long s `ſ`（U+017F）・ドットなし i
-///   `ı`（U+0131）が自分自身に留まり、`σ`/`s`/`i` との衝突を見逃す
-/// - upper → lower: 大文字の sharp s `ẞ`（U+1E9E）は `to_uppercase` で自分自身に
-///   留まって `ß` へ畳み込まれる一方、`ß` 自身は `"SS"` 経由で `"ss"` に
-///   畳み込まれるため、`ẞ` と `ß` の衝突を見逃す
+/// 各文字へ `to_lowercase` → `to_uppercase` → `to_lowercase` を順に適用する。lower のみ・upper → lower では
+/// 見逃す衝突があるため 3 段階にしている:
+/// - lower のみ: 語末シグマ `ς`（U+03C2）・long s `ſ`（U+017F）・ドットなし i `ı`（U+0131）が自分自身に留まり、
+///   `σ`/`s`/`i` との衝突を見逃す
+/// - upper → lower: 大文字の sharp s `ẞ`（U+1E9E）は `to_uppercase` で自分自身に留まって `ß` へ畳み込まれる一方、
+///   `ß` 自身は `"SS"` 経由で `"ss"` に畳み込まれるため、`ẞ` と `ß` の衝突を見逃す
 ///
-/// lower → upper → lower は全 Unicode スカラー値について「文字を
-/// `to_lowercase` / `to_uppercase` した結果と畳み込み結果が一致する」「畳み込みが
-/// 冪等である」ことを `io5_fold_is_invariant_under_case_mapping_for_all_chars` で
-/// 網羅的に固定している（std の Unicode テーブル更新時の退行も検出する）。
-///
-/// `str::to_lowercase()`（文字列全体への一括変換）を使わない理由は、それが
-/// 語末シグマをコンテキスト依存で `ς` に変換する規則を持ち、`"ΣΣ"` と `"σσ"` が
-/// 異なる畳み込み結果になって衝突を見逃しうるため（`io5_final_sigma_folds_consistently`
-/// で固定）。文字ごとの変換はコンテキストを見ないためこの揺れが無い。
+/// 全 Unicode スカラー値について「`to_lowercase` / `to_uppercase` した結果と畳み込み結果が一致する」「畳み込みが
+/// 冪等である」ことを `io5_fold_is_invariant_under_case_mapping_for_all_chars` で網羅的に固定している
+/// （std の Unicode テーブル更新時の退行も検出する）。`str::to_lowercase()`（文字列全体への一括変換）は語末シグマを
+/// コンテキスト依存で `ς` に変換し、`"ΣΣ"` と `"σσ"` が異なる畳み込み結果になって衝突を見逃しうるため使わない
+/// （`io5_final_sigma_folds_consistently` で固定）。
 ///
 /// # 見逃しより過検出（既知のトレードオフ）
-/// `ß`（U+00DF）は `"ss"` へ畳み込まれ、`"SS"` / `"ss"` と衝突として検出される
-/// （Unicode simple case folding では非衝突）。モジュール doc の方針
-/// 「見逃しよりも過検出を選ぶ」どおりの意図した挙動であり、
-/// `io5_sharp_s_is_detected_as_collision` で固定する。
+/// `ß`（U+00DF）は `"ss"` へ畳み込まれ、`"SS"` / `"ss"` と衝突として検出される（Unicode simple case folding では
+/// 非衝突）。モジュール doc の方針どおりの意図した挙動で、`io5_sharp_s_is_detected_as_collision` で固定する。
 fn case_fold_chars(component: &str) -> String {
     component
         .chars()
@@ -293,19 +205,15 @@ fn case_fold_chars(component: &str) -> String {
 /// 1 コンポーネントを衝突判定用のキーへ畳み込む（IO-5・TASK-21.1）。
 ///
 /// `NFD → 大文字小文字の畳み込み（[`case_fold_chars`]）→ NFD` の順で適用する。
-/// Unicode の canonical caseless matching（`NFD(toCasefold(NFD(X)))`）と同じ形で、
-/// 大文字小文字の変換で合成済み文字が現れる場合や正準順序が崩れる場合にも、
-/// 正準等価な別表記（合成済み `é` と `e` + U+0301 など）が同じキーになる。
-/// 使う正規化は正準分解（`nfd()`）だけで、互換分解（NFKC/NFKD）は扱わない
-/// （`①` と `1` は衝突しない。大文字化で展開される合字 `ﬁ` は `fi` と衝突する）。
+/// Unicode の canonical caseless matching（`NFD(toCasefold(NFD(X)))`）と同じ形で、大文字小文字の変換で合成済み文字が
+/// 現れる場合や正準順序が崩れる場合にも、正準等価な別表記（合成済み `é` と `e` + U+0301 など）が同じキーになる。
+/// 使う正規化は正準分解（`nfd()`）だけで、互換分解（NFKC/NFKD）は扱わない（`①` と `1` は衝突しない。大文字化で展開される
+/// 合字 `ﬁ` は `fi` と衝突する）。
 ///
-/// 名前そのものは書き換えず、このキーは衝突判定にだけ使う（#103 の方針: 検出のみ・
-/// 過検出側に倒す）。`CaseFoldKey` と `guest_files` の衝突判定（実在項目の分類・
-/// 作成後の再検証）が共通で呼ぶため、ここを直すだけで両経路に反映される。
-/// キーの長さは入力の定数倍に収まる（NFD の展開は文字あたり有界）。
-///
-/// 末尾の NFD は、Unicode 17.0.0 の全スカラー値の実測では無くても結果が変わらなかった
-/// （`io5_trailing_nfd_difference_is_pinned`）。表の更新に備えた過検出側の安全策として残す。
+/// 名前そのものは書き換えず、このキーは衝突判定にだけ使う（検出のみ・過検出側に倒す）。`CaseFoldKey` と
+/// `guest_files` の衝突判定（実在項目の分類・作成後の再検証）が共通で呼ぶため、ここを直すだけで両経路に反映される。
+/// キーの長さは入力の定数倍に収まる（NFD の展開は文字あたり有界）。末尾の NFD は、Unicode 17.0.0 の全スカラー値の
+/// 実測では無くても結果が変わらなかった（`io5_trailing_nfd_difference_is_pinned`）が、表の更新に備えた過検出側の安全策として残す。
 pub(crate) fn fold_component(component: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let decomposed: String = component.nfd().collect();
@@ -355,12 +263,10 @@ struct NodeEntry {
 /// 畳み込まれて衝突検出をすり抜けることを防ぐため（多層防御の 1 枚であり、
 /// パストラバーサル防止の本体はサーバー側の責務。モジュール doc「検証の位置づけ」）。
 ///
-/// 禁止文字（`\`・`:`）と長さ・件数の上限（`GUEST` の規則）は意図して当てない
-/// （#3352・REPAIR-1）。`guest_files::index_existing` がホストから読んだ実在エントリ名
-/// （Linux / macOS では `:` や `\` を含みうる。多バイト名や `prefix + name` が上限を
-/// 超えうる）も本検証を通して索引に入れ、`Invalid` を無視するため、全規則を当てると
-/// 実在項目が黙って索引から落ちて衝突を見逃す（IO-5 の過検出の方針に反する）。
-/// 公開 API の `CaseCollisionSet` でこれまで受理した入力が拒否に変わることもある。
+/// 禁止文字（`\`・`:`）と長さ・件数の上限（`GUEST` の規則）は意図して当てない（REPAIR-1）。
+/// `guest_files::index_existing` がホストから読んだ実在エントリ名（Linux / macOS では `:` や `\` を含みうる。
+/// 多バイト名や `prefix + name` が上限を超えうる）も本検証を通して索引に入れ、`Invalid` を無視するため、
+/// 全規則を当てると実在項目が黙って索引から落ちて衝突を見逃す（IO-5 の過検出の方針に反する）。
 fn validate_guest_relative_path(path: &str) -> Result<Vec<&str>, IoError> {
     crate::guest_path::check_rules(path, crate::guest_path::GuestPathRules::STRUCTURAL)
         .map_err(IoError::from)?;
@@ -397,8 +303,7 @@ pub(crate) fn quote_for_message(path: &str) -> String {
     format!("{kept:?}")
 }
 
-/// 衝突の種類（Nack の reason の `CaseCollision` / `NormalizationCollision` に対応。
-/// F10・#3160）。
+/// 衝突の種類（Nack の reason の `CaseCollision` / `NormalizationCollision` に対応。F10）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CollisionKind {
     /// 大文字小文字の畳み込みだけで一致する。
@@ -433,7 +338,7 @@ pub(crate) fn collision_error(
     component: &str,
     existing_component: &str,
 ) -> IoError {
-    // 大文字小文字の畳み込みだけで一致する組は従来の文言を保つ。正規化を経て初めて
+    // 大文字小文字の畳み込みだけで一致する組は "case" のみ。正規化を経て初めて
     // 一致する組は、NFC/NFD の別表記を含むことを文言に出す（TASK-21.1）。
     let reason = match collision_kind(component, existing_component) {
         CollisionKind::Case => "case",
@@ -456,21 +361,16 @@ pub(crate) fn collision_error(
 /// 大文字小文字だけで衝突するパスを検出する状態つきの索引（TASK-19.1・IO-5）。
 ///
 /// # 契約
-/// - [`Self::try_insert`] は検証・畳み込み・照合を経て、既存のどのパスとも
-///   衝突しないパス（初出・完全一致の再登録・大文字小文字まで一致する祖先を
-///   共有するパス）を `Ok(())` で受理する。いずれかの祖先プレフィックスまたは
-///   末端が、同じ親の下の既存コンポーネントと大文字小文字の違いだけで異なる
-///   場合は [`IoErrorCode::AlreadyExists`] を返す（深さの異なる衝突を含む。
-///   モジュール doc「衝突判定の単位」参照）。
+/// - [`Self::try_insert`] は検証・畳み込み・照合を経て、既存のどのパスとも衝突しないパス（初出・完全一致の再登録・
+///   大文字小文字まで一致する祖先を共有するパス）を `Ok(())` で受理する。いずれかの祖先プレフィックスまたは末端が、
+///   同じ親の下の既存コンポーネントと大文字小文字の違いだけで異なる場合は [`IoErrorCode::AlreadyExists`] を返す
+///   （深さの異なる衝突を含む。モジュール doc「衝突判定の単位」参照）。
 /// - エラー時は索引を変更しない（衝突・形式不正のパスは登録されない）。
-/// - `Send` / `Sync` は自動導出される（内部可変性を持たないフィールドのみの
-///   ため）。複数スレッドで共有する場合は呼び出し側で同期する。
-/// - アロケーション量は挿入したパスの長さに比例する定数倍に収まり（ノードは
-///   コンポーネントごとに 1 つ、パス全文は新設ノードがあるときだけ 1 回保持）、
-///   宣言された件数から事前確保しない（coding-rust.md「長さ・件数を上限検証
-///   してからアロケーションに使う」への対応。件数・長さの上限〔バッチ上限等〕は
-///   呼び出し側の責務）。木は `HashMap` 上の平坦な表現で持ち、再帰的な構造体を
-///   作らないため、深いパスでも drop 時に再帰しない。
+/// - `Send` / `Sync` は自動導出される（内部可変性を持たないため）。複数スレッドで共有する場合は呼び出し側で同期する。
+/// - アロケーション量は挿入したパスの長さに比例する定数倍に収まり（ノードはコンポーネントごとに 1 つ、パス全文は
+///   新設ノードがあるときだけ 1 回保持）、宣言された件数から事前確保しない（coding-rust.md「長さ・件数を上限検証してから
+///   アロケーションに使う」への対応。件数・長さの上限は呼び出し側の責務）。木は `HashMap` 上の平坦な表現で持ち、
+///   再帰的な構造体を作らないため、深いパスでも drop 時に再帰しない。
 #[derive(Debug, Default)]
 pub struct CaseCollisionSet {
     /// (親ノード, 畳み込み済みコンポーネント) → ノード情報。
@@ -519,7 +419,7 @@ impl CaseCollisionSet {
     }
 
     /// [`Self::check_insertable`] の詳細版。失敗が形式不正か衝突か、衝突なら種類を
-    /// 保ったまま返す（`crate::guest_files` が Nack の reason へ写す元。#3160・IO-5。
+    /// 保ったまま返す（`crate::guest_files` が Nack の reason へ写す元。IO-5。
     /// エラー文言は公開版と同一）。
     pub(crate) fn check_insertable_detailed(&self, path: &str) -> Result<(), InsertCheckError> {
         let components = validate_guest_relative_path(path).map_err(InsertCheckError::Invalid)?;
@@ -548,20 +448,16 @@ impl CaseCollisionSet {
     /// `path` を検証・畳み込みしたうえで索引へ登録する。
     ///
     /// # 挙動
-    /// 1. `validate_guest_relative_path` で形式を検証する（不正なら
-    ///    [`IoErrorCode::InvalidArgument`]）
-    /// 2. 根から順に各コンポーネントを `CaseFoldKey`（親ノード＋畳み込み結果）
-    ///    で引く
+    /// 1. `validate_guest_relative_path` で形式を検証する（不正なら [`IoErrorCode::InvalidArgument`]）
+    /// 2. 根から順に各コンポーネントを `CaseFoldKey`（親ノード＋畳み込み結果）で引く
     /// 3. 既存ノードがあり、元の表記も完全一致するならそのノードへ降りる
     ///    （同一ディレクトリの共有・同一ファイルへの複数回書き込みは正常な処理）
-    /// 4. 既存ノードがあり、元の表記が大文字小文字の違いだけで異なるなら
-    ///    [`IoErrorCode::AlreadyExists`] を返す。`message` には両方のパスと
-    ///    衝突したコンポーネントを `quote_for_message` で衛生化して含める
+    /// 4. 既存ノードがあり、元の表記が大文字小文字の違いだけで異なるなら [`IoErrorCode::AlreadyExists`] を返す。
+    ///    `message` には両方のパスと衝突したコンポーネントを `quote_for_message` で衛生化して含める
     /// 5. 既存ノードが無ければ新設して降りる
     ///
-    /// 4 のエラーは 5 の新設より前にしか起こらない（新設したノードには子が
-    /// 無いため、以降のコンポーネントはすべて 5 になる）。したがってエラー時に
-    /// 索引は変更されない。
+    /// 4 のエラーは 5 の新設より前にしか起こらない（新設したノードには子が無いため、以降はすべて 5 になる）。
+    /// したがってエラー時に索引は変更されない。
     pub fn try_insert(&mut self, path: &str) -> Result<(), IoError> {
         let components = validate_guest_relative_path(path)?;
         let origin_index = self.origins.len();
@@ -641,7 +537,7 @@ where
 mod tests {
     use super::*;
 
-    /// IO-5・ERR-1（#1116）: マルチバイト・エスケープ展開の最悪ケースでも衝突メッセージが
+    /// IO-5・ERR-1: マルチバイト・エスケープ展開の最悪ケースでも衝突メッセージが
     /// `IoError` の上限に収まり、末尾の要素名（existing component）が失われない。
     #[test]
     fn io5_collision_error_fits_limit_for_worst_case_paths() {
@@ -659,7 +555,7 @@ mod tests {
         }
     }
 
-    /// IO-5（#1116）: 短いパスの引用は従来どおり（切り詰めなし）。
+    /// IO-5: 短いパスの引用は切り詰めない。
     #[test]
     fn io5_quote_for_message_short_path_unchanged() {
         assert_eq!(quote_for_message("a/b"), "\"a/b\"");
@@ -1125,7 +1021,7 @@ mod tests {
         assert_eq!(set.len(), 1);
     }
 
-    /// 大文字小文字だけの組は従来の文言のまま（TASK-21.1）。
+    /// 大文字小文字だけの組は `case` のみの文言になる（TASK-21.1）。
     #[test]
     fn io5_case_only_collision_keeps_legacy_message() {
         let err = collide("Foo.txt", "foo.txt").expect_err("must collide");

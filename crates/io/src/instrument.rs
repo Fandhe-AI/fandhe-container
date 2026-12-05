@@ -1,22 +1,22 @@
 //! read / write 操作の計装連携点（REPAIR-4・TASK-84.5）。
 //!
 //! core の `OpRecorder`（成功・失敗件数とレイテンシ分布の集計。TASK-84.2）へ、io の
-//! read / write 経路が計測結果を渡すための境界。依存方向は `core → io` のため、io は
-//! core の型を参照できない。そこで本モジュールが io 内の型だけで完結するトレイトを定義し、
-//! core 側の記録器への接続は、`docs/architecture.md` の「計装アダプタの配置」の原則（io の操作を本番で呼び、
-//! `OpRecorder` を持つ crate に newtype アダプタを置く）に従う。アダプタは `sample.kind().as_str()` を core の `OpName::new` へ
-//! 渡し、`sample.outcome()` / `sample.latency()` を `OpRecorder::record` へ写す。
+//! read / write 経路が計測結果を渡すための境界。依存方向は `core → io` のため io は core の型を
+//! 参照できず、io 内の型だけで完結するトレイトを定める。接続は `docs/architecture.md` の
+//! 「計装アダプタの配置」に従い、io の操作を本番で呼び `OpRecorder` を持つ crate の newtype アダプタが
+//! 担う（`sample.kind().as_str()` を core の `OpName::new` へ渡し、`sample.outcome()` /
+//! `sample.latency()` を `OpRecorder::record` へ写す）。
 //!
-//! 既存の [`crate::observe::ServerObserver`] / [`crate::observe::SendObserver`] は
-//! イベントログ用で、`&mut self`・接続単位・単一スレッド前提である。本トレイトは集計用で、
-//! 複数スレッド・複数接続から `Arc` 共有で呼ばれるため `&self` + `Send + Sync` とし、別トレイトにしている。
+//! [`crate::observe::ServerObserver`] / [`crate::observe::SendObserver`] はイベントログ用で
+//! `&mut self`・接続単位・単一スレッド前提。本トレイトは集計用で、複数スレッド・複数接続から
+//! `Arc` 共有で呼ばれるため `&self` + `Send + Sync` とし、別トレイトにしている。
 //!
 //! # 未実装範囲（REPAIR-3）
 //!
 //! - `persist`（FLUSH バリア）の計装: [`IoOpKind`] への種別追加を要するため未実装
-//! - core の `OpRecorder` との接続アダプタ: 本番で io の write 経路を呼ぶ crate が無く未配線。
-//!   機能上の依存辺（core → io 等）を入れる issue でアダプタも一緒に入れる（計装だけのために辺は足さない）
-//! - [`IoOpKind::Read`] の呼び出し元: 現状の io にはファイル読み出し経路がなく、未使用
+//! - core の `OpRecorder` との接続アダプタ: 本番で io の write 経路を呼ぶ crate が無く未配線
+//!   （機能上の依存辺を入れる issue で一緒に入れる。計装だけのために辺は足さない）
+//! - [`IoOpKind::Read`] の呼び出し元: io にファイル読み出し経路がなく未使用
 //!
 //! Write 経路（`writeback` の `BatchSink::write_batch`）は TASK-84.7 で計装済み
 //! （`serve_connection_with_recorder`。サンプル単位はバッチ 1 回の書き込み）。
@@ -40,7 +40,7 @@ pub enum IoOpKind {
     Read,
     /// 書き込み（`writeback` の `BatchSink::write_batch` 経路で計装済み。TASK-84.7）。
     Write,
-    /// ファイル操作モードの作成（`file_serve` の `GuestFileCreator::create_file_inner`。#3163）。
+    /// ファイル操作モードの作成（`file_serve` の `GuestFileCreator::create_file_inner`）。
     Create,
 }
 

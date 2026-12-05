@@ -1,170 +1,57 @@
-//! サーバー側のファイル作成入口: 大文字小文字衝突の検出をファイル作成経路へ
-//! 組み込む（TASK-19.2・IO-5・#100。検出ロジック本体は TASK-19.1・#99 の
-//! [`crate::fs_normalize`]）。
+//! サーバー側のファイル作成入口: 大文字小文字衝突の検出をファイル作成経路へ組み込む
+//! （TASK-19.2・IO-5。検出ロジック本体は TASK-19.1 の [`crate::fs_normalize`]）。
 //!
-//! # 役割
-//! ゲスト（ext4）は大文字小文字を区別するが、ホスト（APFS / NTFS）は区別しない。
-//! ゲストが `Foo.txt` と `foo.txt` を同時に作ると、ホスト側で同一ファイルになり
-//! 黙った上書き（データ損失）が起きる。[`GuestFileCreator`] は共有ルート配下への
-//! ファイル作成の前に、共有の [`CaseCollisionSet`] で衝突を検査し、衝突なら
-//! ファイルシステムに触れずに `AlreadyExists`（`case-insensitive path collision`）
-//! の構造化エラーを返す。同じインスタンス内では検査から作成までを 1 つの
-//! `Mutex` ガードで直列化するため、同時に届いた大小違いの作成要求の一方だけが
-//! 成功する。インスタンス・プロセスをまたぐ競合は作成後の再検証と取り消しで
-//! 扱う（下記「プロセス間の競合」）。
+//! # 役割と呼び出し文脈
+//! ゲスト（ext4）は大文字小文字を区別するがホスト（APFS / NTFS）は区別せず、`Foo.txt` と `foo.txt` を同時に作ると
+//! 黙った上書き（データ損失）が起きる。[`GuestFileCreator`] は作成の前に共有の [`CaseCollisionSet`] で衝突を検査し、
+//! 衝突ならファイルシステムに触れず `AlreadyExists`（`case-insensitive path collision`）を返す。検査から作成までは
+//! 1 つの `Mutex` ガードで直列化する（作成は全接続で直列）。戻り値の [`AppendFileSink`] は [`crate::writeback::serve_connection`] /
+//! [`crate::settings::BoundConnection::serve`] へ書き込み先（[`crate::writeback::BatchSink`]）として渡す（`Arc` 共有・`Send + Sync`）。
+//! ワイヤー上の `Create` は [`crate::file_serve::serve_file_connection`] が `create_file_inner` で受ける。
 //!
-//! # 呼び出し文脈
-//! サーバーの上位層（将来の要求ディスパッチャ）がゲスト相対パスを渡して
-//! [`GuestFileCreator::create_file`] を呼び、戻り値の [`AppendFileSink`] を
-//! [`crate::writeback::serve_connection`] / [`crate::settings::BoundConnection::serve`]
-//! へ書き込み先（[`crate::writeback::BatchSink`]）として渡す。`Arc` で複数接続から
-//! 共有する（`Send + Sync`）。
-//!
-//! # スタブの明示（REPAIR-3）
-//! ワイヤー形式（[`crate::payload`]）の `Write` はパスを持たない。v2 の `Create`
-//! （`encode_create` / `decode_create`。#3161）の符号化と復号は実装済みだが、これを
-//! 受けて本モジュールを呼ぶサーバーは [`crate::file_serve::serve_file_connection`]
-//! （#3163）で、内部入口 `create_file_inner` を呼ぶ。パスの構文検証は
-//! [`crate::guest_path::GuestPath`]（F5・#3159）に集約済みで、#3161 の復号は長さと
-//! UTF-8 だけを見る。ワイヤー上の作成の構文検証は、送信側（#3162 の
-//! `PipelineClient::create`。実装済み）が `GuestPath` で行い、サーバー側は
-//! `create_file_inner` が行う（構文違反は reason `PathSyntax` の Nack になる。#3163）。
-//!
-//! ホストパス長（260 UTF-16 単位。F5・IO-5・#3160）は構文検証の直後、ロックと走査の
-//! 前に純計算で検査する。Windows ホストは何も作らずに `InvalidArgument`（reason
-//! `HostPathTooLong`）で拒否し、その他の OS は作成を続けて警告（`host_path_warning`）
-//! を内部の戻り値に持つ（Linux / macOS で npm の深いパスを拒否しないため）。警告は
-//! `serve_file_connection` が件数として観測（`FileServeStats`）へ流し、拒否理由 reason は
-//! Nack と統計へ流す（#3163）。公開の [`GuestFileCreator::create_file`] は警告を捨てる。reason の値表は
-//! `crate::nack_reason`、失敗の分類は内部関数 `classify_create_failure`（F10・#3160）。
+//! # 構文検証とホストパス長（F5・F10・IO-5）
+//! - 構文: [`crate::guest_path::GuestPath`] に集約し、違反は reason `PathSyntax` の Nack（`decode_create` は長さと UTF-8 のみ）
+//! - ホストパス長 260 UTF-16 単位超（構文検証の直後・ロックと走査の前に純計算）: Windows ホストは何も作らず `InvalidArgument`
+//!   （reason `HostPathTooLong`）、その他の OS は作成を続け警告（`host_path_warning`）を内部の戻り値に持つ。警告は
+//!   `FileServeStats` の件数へ流れ、公開の `create_file` は捨てる。`\\?\` 付きの正規パスや `LongPathsEnabled` は考慮しない（REPAIR-3）
 //!
 //! # 契約と既知の限界
-//! - 閉じ込め: ゲストパスを `Path::join` へ渡さず、`GuestPath` の OS 非依存の規則で
-//!   検証したコンポーネント（`.`・`..`・空・`\`・`:`・NUL を拒否するため、どの OS でも
-//!   ホスト上でちょうど 1 個の `Normal`）だけを扱う。Linux / macOS では共有ルートのディレクトリ fd を起点に
-//!   `mkdirat` / `openat`（`O_DIRECTORY|O_NOFOLLOW`）で祖先を 1 個ずつ辿り、末端は
-//!   `O_CREAT|O_EXCL|O_NOFOLLOW` で作る（`crate::sys::mkdir_beneath`・
-//!   `crate::sys::open_dir_beneath`・`crate::sys::create_leaf_beneath`）。
-//!   パスを再解決しないため、祖先の symlink すり替え（TOCTOU）でも共有ルート外へ
-//!   は出られない。
-//! - Windows は `NtCreateFile` のルート相対ハンドル作成が未実装のため、祖先を
-//!   1 階層ずつ「作成 → reparse point を辿らず `FILE_SHARE_DELETE` なしで開いて
-//!   保持 → 通常ディレクトリか確認」で固定し、固定済みの祖先の配下へパス結合で
-//!   葉を作る（保持ハンドルが改名・削除・差し替えを OS に拒否させる。REPAIR-3）。
-//!   共有ルート自体が symlink のときは構築時に 1 回だけ正規化し、以降のパス結合は
-//!   その正規パス（保持ハンドルと同じ実体）から始めて元のルートは再解決しない。
-//! - 衝突索引は実在項目だけから作る: 作成のたびに、要求パスの祖先に沿って実在する
-//!   ディレクトリのエントリを読み直し、その場限りの [`CaseCollisionSet`] を作って
-//!   衝突を検査する（ディスクが唯一の正。インスタンスをまたいで持ち越す索引は持たない
-//!   ため、ホスト側で消した・改名した項目が後の作成を拒否し続けることはなく、失敗した
-//!   作成が索引を汚すこともない）。別プロセスが後から足した項目も検出する。走査中の
-//!   読み取り失敗や、既存項目どうしの大文字小文字衝突は作成を中止する
-//!   （fail-closed）。共有ルートに元からある `Foo` があれば `foo/bar` は衝突になる。
-//!   走査は衝突の検査だけに使い、書き込み先の解決には使わない（非 UTF-8 名は
-//!   取り込めない）。
-//! - 件数上限（[`GuestFileCreator::with_max_tracked_paths`]）は、1 回の作成で索引へ
-//!   取り込む実在項目の件数と、1 ディレクトリから読むエントリ数の上限（無制限確保の
-//!   防止）。超えると `ResourceExhausted` で中止する。衝突は上限より先に検査し、
-//!   衝突として返す。
-//! - 後始末: 作成が葉で失敗した・再検証で取り消した場合、本呼び出しが新設した
-//!   祖先ディレクトリは空であれば同一性を確かめてから取り除く（ベストエフォート。
-//!   他者が中に作った等で空でなければ残す）。Windows のフォールバックは祖先を
-//!   取り除かない（残った祖先は次回の走査で取り込まれる）。
-//! - 作成は全接続で直列化される（性能最適化は範囲外）。
-//! - 名前は正規化しないが、NFC / NFD の別表記は `fs_normalize` の衝突キーで検出して
-//!   `ALREADY_EXISTS` にする（TASK-21.1・#103。APFS では NFD の既存名に NFC で `O_EXCL`
-//!   作成すると EEXIST になり `ExistsAs` の衝突として扱う）。
-//! - ホストパス長は共有ルート（設定値 `root`）に検証済みのコンポーネントを足した計測用の
-//!   `PathBuf` で測る（I/O には使わない）。Windows の正規パス（`\\?\` 付きの `base`）や
-//!   `LongPathsEnabled` は考慮しない（REPAIR-3）。
-//! - 祖先が symlink または reparse point の場合は reason `EscapesRoot`、それ以外の
-//!   ディレクトリでない祖先は `NotADirectory` に分類する（#3352）。`EscapesRoot` は
-//!   「辿れば共有ルートの外へ出うる経路」の意で、リンク先が実際にルートの外かどうかは
-//!   見ない（辿らない）。Linux では `O_DIRECTORY|O_NOFOLLOW` が symlink にも `ENOTDIR`
-//!   を返すため、`sys` が `readlinkat` で種類を判別する。判別は分類だけで、拒否は
-//!   どちらの reason でも変わらない（fail-closed）。
+//! - 閉じ込め: `Path::join` へゲストパスを渡さず、検証済みコンポーネント（`.`・`..`・空・`\`・`:`・NUL を拒否）だけを扱う。
+//!   Linux / macOS は共有ルートの fd 起点の `mkdirat` / `openat`（`O_DIRECTORY|O_NOFOLLOW`）と末端 `O_CREAT|O_EXCL|O_NOFOLLOW`
+//!   （`crate::sys::*_beneath`）で、祖先の symlink すり替え（TOCTOU）でも共有ルート外へ出ない。Windows は保持ハンドルで
+//!   祖先を固定する（`NtCreateFile` のルート相対作成は未実装。REPAIR-3。`create_beneath` の doc）
+//! - 衝突索引: 作成のたびに実在エントリから作る（ディスクが唯一の正で、持ち越し索引は無く、別プロセスが足した項目も検出）。
+//!   走査の読み取り失敗・既存項目どうしの衝突は作成を中止する（fail-closed）。非 UTF-8 名は取り込めない
+//! - 件数上限（[`GuestFileCreator::with_max_tracked_paths`]）: 1 回の作成で取り込む実在項目数・1 ディレクトリの読み取りエントリ数。超過は `ResourceExhausted`（衝突を先に検査）
+//! - 後始末: 失敗・取り消し時、本呼び出しが新設した空の祖先は同一性確認後に取り除く（ベストエフォート。Windows は取り除かない）
+//! - 祖先が symlink / reparse point は reason `EscapesRoot`、それ以外のディレクトリでない祖先は `NotADirectory`
+//!   （リンク先がルート外かは見ず、どちらも拒否。Linux は `sys` が `readlinkat` で種類を判別）
 //!
 //! # プロセス間の競合（作成後の再検証と取り消し。Linux / macOS）
-//! `Mutex` はインスタンス内にしか効かないため、走査から作成までの間に別プロセス・
-//! 別インスタンスが大小違いの項目（`Foo` に対する `foo`）を作ると、大文字小文字を
-//! 区別するホスト（Linux・大文字小文字を区別する APFS）では両方の作成が成功し
-//! うる。そこで `O_EXCL` での作成の直後に、作成に使ったのと同じディレクトリ
-//! ハンドル（名前で開き直さない）を各階層で読み直し、次の 2 点を再検証する。
-//! - 同一性: 自分のコンポーネント名のエントリが、保持している祖先のハンドル・
-//!   葉の fd と同じ inode を指している（作成直後に改名・削除・差し替えされて
-//!   いれば、返す fd は共有パスから辿れないため取り消して `Internal`）。親と子の
-//!   デバイスが違う階層はマウントポイントとして照合しない（readdir は下層の inode を
-//!   返し、マウントポイントは改名・削除が EBUSY で拒否される）
-//! - 衝突: 自分のコンポーネントと大文字小文字だけが違うエントリが現れていない
-//!   （見つかれば、自分が作った葉と新設した空の祖先だけを取り消して
-//!   `AlreadyExists`〔`case-insensitive path collision`〕）
+//! 大文字小文字を区別するホストでは別プロセスの大小違いの項目と両方成功しうるため（`Mutex` はインスタンス内のみ）、
+//! `O_EXCL` 作成の直後に、作成に使ったディレクトリハンドル（名前で開き直さない）を各階層で読み直して再検証する。
+//! - 同一性: 自分の名前のエントリが保持ハンドルと同じ inode を指す。違えば取り消して `Internal`（親子でデバイスが違う階層は
+//!   マウントポイントとして照合しない）。`d_ino` と `st_ino` が一致する FS が前提で、一致しない FS では `Internal`（fail-closed）
+//! - 衝突: 大文字小文字だけが違うエントリが無い。あれば自分の葉と新設した空の祖先だけを取り消して `AlreadyExists`。
+//!   再検証の読み取り失敗も取り消して `Internal`（検証できないまま sink を返さない）
 //!
-//! 再検証の読み取りに失敗した場合も取り消して `Internal` を返す（検証できないまま
-//! sink を返さない）。同一性の照合は `d_ino` と `st_ino` が一致する FS（ext4・xfs・
-//! btrfs・APFS・同一 FS 上の overlayfs 等）を前提とし、一致しない FS では作成が
-//! `Internal` で失敗する（fail-closed）。
+//! 取り消しは `remove_file_if_same` の手順 1〜5（その doc が正）で他者のデータを消さない: 同一性確認 → 自分だけが入れる私有
+//! ディレクトリ（mode `0o700`・所有者が実効 uid と確認）へ `renameat` → inode 一致時だけ `unlinkat`。別実体なら `linkat` で戻して
+//! `AlreadyExists`（`concurrent writer replaced the created guest file`）、戻せなければ私有ディレクトリへ残し退避先付きの
+//! `Internal`（`... entry left at ...`。fail-closed）。
 //!
-//! 再検証・取り消しの読み直しは一覧を保持しない走査で行い、作成でエントリ数が
-//! 索引の上限を超えても検証・取り消しが止まらないようにする。
-//!
-//! 取り消しは他者のデータを消さない手順で行う（`remove_file_if_same`）:
-//! 1. 読み直した葉の `d_ino` が保持 fd の inode と一致し、デバイスも一致することを
-//!    確かめる。別の実体に差し替えられていれば触らずに、別の書き込み元との競合
-//!    として `AlreadyExists`（`concurrent writer replaced the created guest file`）を
-//!    返す
-//! 2. 葉の親に、自分だけが入れる私有ディレクトリ（`.fandhe-rollback-<pid>-<n>-<nanos>`・
-//!    mode `0o700`。開いたハンドルの所有者が自プロセスの実効 uid で、グループ・
-//!    その他の権限が無いことを確かめる）を新設し、そのハンドルへ葉を `renameat` で
-//!    移す。名前の付け替えは原子的なので、1 の直後に別の実体が葉の名前へ差し込まれて
-//!    いても、それは消えずに私有ディレクトリへ移るだけになる
-//! 3. 私有ディレクトリ内のエントリの `d_ino` が保持 fd と一致するときだけ
-//!    `unlinkat` する。私有ディレクトリへは他の uid が改名で差し込めないため、この
-//!    確認から削除までの間に別の実体へ差し替えられることはない（同じ uid・root の
-//!    プロセスを除く）
-//! 4. 一致しなければ（2 で他者の実体を移していたら）、既存の名前を上書きしない
-//!    `linkat`（`AT_SYMLINK_FOLLOW` なし）で元の名前へ戻し、私有ディレクトリ側の
-//!    名前を `unlinkat` して、競合として `AlreadyExists`（同上）を返す。元の名前が
-//!    戻す前に再利用されていた、またはハードリンクを作れない（ハードリンク非対応の
-//!    FS・ディレクトリ・Linux の `fs.protected_hardlinks` による拒否）場合は、消さずに
-//!    私有ディレクトリへ残し、共有ルートからの退避先のパスを含めて `Internal`
-//!    （`created guest file could not be rolled back ... entry left at ...`）を返す
-//!    （fail-closed。退避先の実体は私有ディレクトリにあり、所有者以外はそのままでは
-//!    読めないため、運用者が戻す）
-//! 5. 空になった私有ディレクトリを取り除く（ベストエフォート）
-//!
-//! 新設した祖先は、同一性を確かめてから `unlinkat(AT_REMOVEDIR)` で取り除く。
-//! 確認から削除までの間に差し替えられても、消えうるのは空のディレクトリだけ
-//! （空でなければ失敗し、そこで取り消しを止めて残す）。
-//!
-//! 保証の範囲:
-//! - 本方式に従う作成者（本型の別インスタンス・別プロセス）どうしでは、大小違いの
-//!   項目が両方とも残ることはない。後から作った側の再検証（作成後に開き直した
-//!   ディレクトリストリームは、それ以前から存在するエントリを必ず返す）が先の
-//!   項目を必ず見つけるため。ただし双方が互いを見つけて両方とも取り消し、両方が
-//!   `AlreadyExists` になることはある（安全側の失敗として許容する）。
-//! - 本方式に従わない書き込み元（ホストの別プロセスが直接作る等）が、こちらの
-//!   再検証の読み取りより後に大小違いの項目を作った場合は検出できない（次回の
-//!   作成時の走査で既存衝突として検出され、以降の作成は中止される）。
-//! - 名前で取り消す以上、完全に原子的な取り消しはできない（POSIX には fd を指定して
-//!   名前を消す API も、移動元の inode を条件にした改名もない）。残る窓は次のとおり:
-//!   - 1 の確認から 2 の `renameat` までに他者の実体が葉の名前へ差し込まれると、
-//!     それは私有ディレクトリへ移り、4 の `linkat` で戻すまでの間（数 µs）は元の名前
-//!     から見えなくなる。戻せない場合（上記）は私有ディレクトリに残り、報告される。
-//!     いずれの場合も他者のデータは消えない
-//!   - 3 の確認から `unlinkat` までに私有ディレクトリの中へ別の実体を差し込めるのは、
-//!     本プロセスと同じ uid または root のプロセスだけ。その場合はそれを消しうる
-//!     （検出できない）が、そうしたプロセスは元から本プロセスのファイルを直接消せる
-//!     ため、権限の昇格にはならない
-//!   - 前提となる権限: 1 の窓に差し込めるのは、共有ディレクトリへの書き込み権限を
-//!     持つ者だけ（元からそのエントリを直接移動・削除できる）。本プロセスは共有
-//!     ディレクトリへの書き込み権限（作成に必要なものと同じ）以外を要しない
-//! - プロセス間で完全な排他を取るものではない（共有ルートをまたぐロックは持たない）。
-//! - 大文字小文字を区別しないホスト（既定の APFS・NTFS）では、大小違いの作成は
-//!   `O_EXCL` / `create_new` が既存として失敗するため、この競合自体が起きない。
-//!   Windows のフォールバックは再検証を行わない（ディレクトリ単位で大文字小文字の
-//!   区別を有効にした NTFS〔`setCaseSensitiveInfo`〕では競合を検出できない。
-//!   ハンドル相対の同一性確認つき削除が未実装のため。REPAIR-3）。取り消しも行わない
-//!   ため、Windows では他者の実体を動かすことはない。
+//! 保証の範囲（手順番号は `remove_file_if_same` の doc）:
+//! - 本方式に従う作成者どうしは大小違いの項目が両方残らない（後から作った側の再検証が先の項目を必ず見つける）。双方が互いを
+//!   見つけて両方 `AlreadyExists` になることはある（安全側）。従わない書き込み元が再検証の読み取りより後に作った項目は
+//!   検出できない（次回の走査で既存衝突として検出し、以降の作成は中止）
+//! - 完全に原子的な取り消しはできない（POSIX に fd 指定で名前を消す API が無い）。残る窓は次のとおりで、他者のデータは消えない:
+//!   - 1 の確認から 2 の `renameat` までに差し込まれた実体は、4 の `linkat` で戻すまで（数 µs）元の名前から見えない
+//!   - 3 の確認から `unlinkat` までに私有ディレクトリへ差し込めるのは同じ uid または root だけで、その場合は消しうる
+//!     （検出できない）が、元から直接消せるため権限の昇格にはならない
+//!   - 1 の窓に差し込めるのは共有ディレクトリへの書き込み権限を持つ者だけ。本プロセスは作成に必要な以外の権限を要しない
+//! - 共有ルートをまたぐロックは持たない。大文字小文字を区別しないホスト（既定の APFS・NTFS）では `O_EXCL` / `create_new` が
+//!   既存として失敗するためこの競合は起きない。Windows のフォールバックは再検証も取り消しも行わず（REPAIR-3）、ディレクトリ単位で
+//!   大文字小文字を区別する NTFS〔`setCaseSensitiveInfo`〕の競合は検出できないが、他者の実体を動かすこともない
 
 use std::fs::File;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -230,14 +117,14 @@ pub(crate) struct CreatedGuestFile {
     /// 検査済みの書き込み先。
     pub(crate) sink: AppendFileSink,
     /// ホストパス長が 260 を超えたが、Windows 以外のため作成を続けたときの計測結果
-    /// （F5。`file_serve` が件数として観測へ流す。#3163）。
+    /// （F5。`file_serve` が件数として観測へ流す）。
     pub(crate) host_path_warning: Option<HostPathLength>,
 }
 
 /// 作成の失敗（内部用）。`reason` が `None` の失敗は要求単位の Nack にせず、接続全体の
 /// 失敗として扱う（F10: `Internal`・ロックの poison・再検証や取り消しの失敗。fail-closed）。
 pub(crate) struct CreateFailure {
-    /// 公開の `create_file` が返すエラー（code・文言は従来どおり）。
+    /// 公開の `create_file` が返すエラーそのもの（code・文言を変えない）。
     pub(crate) error: IoError,
     /// 発生した箇所で付ける拒否理由（エラー文言の照合では分類しない）。
     pub(crate) reason: Option<NackReason>,
@@ -252,7 +139,7 @@ impl CreateFailure {
     }
 
     /// 1 接続が持てる番兵 fd のデバイス数の上限に達した拒否（F9・F11。reason `DeviceLimit`、
-    /// code は `ResourceExhausted`）。`pre_mutation` コールバックが何も作る前に返す（#3164）。
+    /// code は `ResourceExhausted`）。`pre_mutation` コールバックが何も作る前に返す。
     #[cfg_attr(
         not(target_os = "linux"),
         allow(dead_code, reason = "番兵 fd は Linux だけ")
@@ -262,7 +149,7 @@ impl CreateFailure {
     }
 
     /// 要求単位に分類できない失敗（接続全体の失敗側）。`pre_mutation` コールバックが
-    /// 内部の失敗を返すためにも使う（#3164）。
+    /// 内部の失敗を返すためにも使う。
     pub(crate) fn unclassified(error: IoError) -> Self {
         Self {
             error,
@@ -293,7 +180,7 @@ impl CreateFailure {
 
 /// 失敗を F10 の要求単位の拒否理由へ分類する。`reason` があり、その `code()` が
 /// 実際のエラーの code と一致するときだけ `Some`（要求単位の Nack）。`None` は接続全体の
-/// 失敗（不一致は fail-closed でこちらに倒す）。#3163 の `serve_file_connection` が
+/// 失敗（不一致は fail-closed でこちらに倒す）。`serve_file_connection` が
 /// Nack と接続の失効を分けるのに使う。
 pub(crate) fn classify_create_failure(failure: &CreateFailure) -> Option<NackReason> {
     let reason = failure.reason?;
@@ -364,47 +251,42 @@ impl GuestFileCreator {
         &self.root
     }
 
-    /// ゲスト相対パス `guest_path`（`/` 区切り）のファイルを新規作成して sink を返す。
+    /// ゲスト相対パス `guest_path`（`/` 区切り）のファイルを新規作成して sink を返す（IO-5・TASK-19.2）。
     ///
-    /// 大文字小文字だけが違う既存パスと衝突する場合（作成後の再検証で別プロセスの
-    /// 項目を見つけて取り消した場合を含む）は `AlreadyExists`
-    /// （`case-insensitive path collision: ...`）、同一パスが既に存在する場合は
-    /// `AlreadyExists`（`guest file already exists: ...`）、不正なパスは
-    /// `InvalidArgument`、実在項目が件数上限を超える場合は `ResourceExhausted`、
-    /// 走査・再検証・取り消しの失敗は `Internal`
-    /// （IO-5・TASK-19.2）。
+    /// - 大文字小文字だけが違う既存パスとの衝突（作成後の再検証で別プロセスの項目を見つけて取り消した場合を含む）:
+    ///   `AlreadyExists`（`case-insensitive path collision: ...`）
+    /// - 同一パスが既存: `AlreadyExists`（`guest file already exists: ...`）。不正なパス: `InvalidArgument`
+    /// - 実在項目が件数上限超過: `ResourceExhausted`。走査・再検証・取り消しの失敗: `Internal`
     pub fn create_file(&self, guest_path: &str) -> Result<AppendFileSink, IoError> {
-        // ホストパス長の警告は公開 API では捨てる（観測への配線は file_serve が行う。#3163）。
+        // ホストパス長の警告は公開 API では捨てる（観測への配線は file_serve が行う）。
         self.create_file_inner(guest_path, &mut |_| Ok(()))
             .map(|created| created.sink)
             .map_err(|failure| failure.error)
     }
 
-    /// [`Self::create_file`] の本体。警告と拒否理由 reason を保って返す（F5・F10・
-    /// #3160）。`serve_file_connection` が呼ぶ。
+    /// [`Self::create_file`] の本体。警告と拒否理由 reason を保って返す（F5・F10）。
+    /// `serve_file_connection` が呼ぶ。
     ///
     /// `pre_mutation` は、構文検証・ホストパス長・衝突検査を通り、最初の `mkdir` またはファイル
     /// 作成を行う直前に 1 回だけ呼ぶ。引数は「存在する最も深い祖先」（新設が要らなければ葉の親）の
     /// ハンドルで、`serve_file_connection` が FLUSH 用の番兵 fd（F9。IO-2）をここで開く。
     /// 失敗したら何も作らずにその失敗を返す。設計の `mode` 引数は、ワイヤーの Create に mode が
-    /// 無いため足していない（#3164）。
+    /// 無いため足していない。
     pub(crate) fn create_file_inner(
         &self,
         guest_path: &str,
         pre_mutation: &mut dyn FnMut(&File) -> Result<(), CreateFailure>,
     ) -> Result<CreatedGuestFile, CreateFailure> {
-        // ロックと走査の前に構文検証を済ませる（OS 非依存の規則は GuestPath に集約。
-        // F5・#3159。受理した各コンポーネントはどの OS でもホスト上でちょうど 1 個の
-        // `Normal` になる）。
+        // ロックと走査の前に構文検証を済ませる（OS 非依存の規則は GuestPath に集約。F5。
+        // 受理した各コンポーネントはどの OS でもホスト上でちょうど 1 個の `Normal` になる）。
         let path = GuestPath::parse(guest_path)
             .map_err(|err| CreateFailure::with(err.into(), NackReason::PathSyntax))?;
         let guest_path = path.as_str();
         let components: Vec<&str> = path.components().collect();
 
-        // ホストパス長（F5・IO-5）。FS に触れない純計算で、ロックと走査より前に行うため、
-        // Windows で拒否したときは mkdir もファイル作成もしない。計測用の `PathBuf` は
-        // 長さを測るだけで I/O には使わない（閉じ込めはハンドル起点の `*_beneath` が担う）。
-        // 確保量は GuestPath の上限（4096 バイト・256 コンポーネント）で抑えられる。
+        // ホストパス長（F5・IO-5）。FS に触れない純計算でロックと走査より前に行うため、Windows で拒否したときは
+        // mkdir もファイル作成もしない。計測用の `PathBuf` は長さを測るだけで I/O には使わない（閉じ込めは
+        // ハンドル起点の `*_beneath` が担う）。確保量は GuestPath の上限（4096 バイト・256 コンポーネント）で抑えられる。
         let mut host_path = self.root.clone();
         host_path.extend(&components);
         let host_length = measure_host_path_length(&host_path);
@@ -501,13 +383,11 @@ impl GuestFileCreator {
         })
     }
 
-    /// `ancestors` に沿って実在するディレクトリの項目を読み、この作成限りの衝突
-    /// 索引を作る（表記どおりの実在ディレクトリだけを辿る。symlink は辿らない）。
-    /// 走査は保持したルートのハンドル起点で行い（Linux / macOS は各階層もハンドル
-    /// 相対で開く）、衝突の検査専用で作成先の解決には使わない。取り込む項目が件数
-    /// 上限を超えたら `ResourceExhausted`、読み取りの失敗は `Internal`、既存項目
-    /// どうしの大文字小文字衝突は `AlreadyExists`（IO-5 の検査を完了できないまま
-    /// 作成へ進まない。fail-closed）。
+    /// `ancestors` に沿って実在するディレクトリの項目を読み、この作成限りの衝突索引を作る
+    /// （表記どおりの実在ディレクトリだけを辿り、symlink は辿らない）。走査は保持したルートのハンドル起点
+    /// （Linux / macOS は各階層もハンドル相対）で、衝突の検査専用で作成先の解決には使わない。取り込む項目が件数
+    /// 上限を超えたら `ResourceExhausted`、読み取りの失敗は `Internal`、既存項目どうしの大文字小文字衝突は
+    /// `AlreadyExists`（IO-5 の検査を完了できないまま作成へ進まない。fail-closed）。
     fn index_existing(&self, ancestors: &[&str]) -> Result<CaseCollisionSet, CreateFailure> {
         let mut set = CaseCollisionSet::new();
         let mut cursor =
@@ -754,7 +634,7 @@ impl ScanCursor {
 }
 
 /// [`open_pinned_dir`] の結果（Windows）。reparse point の判定を非ディレクトリの判定より
-/// 先に行う（#3352。reason `EscapesRoot` と `NotADirectory` を分けるため）。
+/// 先に行う（reason `EscapesRoot` と `NotADirectory` を分けるため）。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 enum Pinned {
     /// 通常ディレクトリ（保持用のハンドル）。
@@ -846,7 +726,7 @@ enum CreateError {
     NotADirectory(IoError),
     /// 構造化済みのその他のエラー。
     Other(IoError),
-    /// `pre_mutation` コールバックの失敗（何も作っていない。そのまま返す。#3164）。
+    /// `pre_mutation` コールバックの失敗（何も作っていない。そのまま返す）。
     Callback(CreateFailure),
 }
 
@@ -1057,17 +937,15 @@ fn create_beneath(
 
 /// 作成直後の再検証（Linux / macOS。モジュール doc「プロセス間の競合」）。
 /// 各階層で、作成に使ったディレクトリハンドルを読み直し、次の 2 点を確かめる。
-/// - 同一性: 自分のコンポーネント名のエントリが、保持しているハンドル（祖先の
-///   ディレクトリ・葉のファイル）と同じ inode を指している（作成直後に改名・削除・
-///   差し替えされていれば、返す fd は共有パスから辿れないため `Internal`）。親と子の
-///   デバイスが違う階層はマウントポイント（readdir は下層の inode を返す。改名・
-///   削除は EBUSY で拒否される）のため照合しない
+/// - 同一性: 自分のコンポーネント名のエントリが、保持しているハンドル（祖先のディレクトリ・葉のファイル）と
+///   同じ inode を指している（改名・削除・差し替えされていれば、返す fd は共有パスから辿れないため `Internal`）。
+///   親と子のデバイスが違う階層はマウントポイント（readdir は下層の inode を返す。改名・削除は EBUSY で拒否される）
+///   のため照合しない
 /// - 衝突: 自分のコンポーネントと大文字小文字だけが違うエントリが無い
 ///
-/// 読み直しは一覧を保持しない走査（[`crate::sys::for_each_dir_entry`]）で行い、
-/// 作成でエントリ数が索引の上限を 1 つ超えても検証できるようにする。どちらかを
-/// 満たさない・読み取りに失敗した場合は取り消して返す（検証できないまま sink を
-/// 返さない。fail-closed）。
+/// 読み直しは一覧を保持しない走査（[`crate::sys::for_each_dir_entry`]）で行い、作成でエントリ数が索引の上限を
+/// 1 つ超えても検証できるようにする。どちらかを満たさない・読み取りに失敗した場合は取り消して返す
+/// （検証できないまま sink を返さない。fail-closed）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_created(
     created: Created,
@@ -1329,7 +1207,7 @@ fn quarantine_name() -> String {
 /// 取り消しで他者の実体を残した場所の報告文字列。私有ディレクトリ名（本モジュールが
 /// 生成した短い安全な名前で、共有ルート内で一意）は切り詰めずに先頭へ置き、親の
 /// ゲスト相対パスだけを [`quote_for_message`] で衛生化・切り詰める（深い親でも
-/// 退避先を特定できるようにする。Cursor 指摘）。
+/// 退避先を特定できるようにする）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn quarantine_location(parent_path: &str, quarantine: &str) -> String {
     let entry = format!("\"{quarantine}/{QUARANTINE_ENTRY}\"");
@@ -1344,25 +1222,21 @@ fn quarantine_location(parent_path: &str, quarantine: &str) -> String {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const QUARANTINE_ENTRY: &str = "entry";
 
-/// 作成した葉 `parent`/`name` を取り消す（他者のデータを消さない手順。モジュール
-/// doc「プロセス間の競合」）。`parent_path` は共有ルートから `parent` までのゲスト
-/// 相対パス（`a/b/` の形。報告にだけ使う）。
+/// 作成した葉 `parent`/`name` を取り消す（他者のデータを消さない手順。モジュール doc「プロセス間の競合」）。
+/// `parent_path` は共有ルートから `parent` までのゲスト相対パス（`a/b/` の形。報告にだけ使う）。
 ///
 /// 1. 読み直した `name` の inode が保持 fd `expected` と一致することを確かめる
 ///    （無ければ取り消す対象がなく成功。違えば触らずに `Conflict`）
-/// 2. `parent` 直下に自分だけが入れる私有ディレクトリ（`mkdirat` の mode `0o700`。
-///    開いたハンドルの所有者が自プロセスの実効 uid で、グループ・その他の権限が
-///    無いことを確かめる）を作り、そのハンドルへ `name` を `renameat` で移す。
-///    名前の付け替えは原子的なので、1 の直後に `name` へ他者の実体が差し込まれて
-///    いても、それは消えずに私有ディレクトリへ移るだけになる
-/// 3. 私有ディレクトリ内のエントリの inode が `expected` と一致するときだけ
-///    `unlinkat` する。私有ディレクトリへは他の uid が改名で差し込めないため、
-///    この確認から削除までの間に別の実体へ差し替えられない（同じ uid・root を除く）
-/// 4. 一致しなければ（2 で他者の実体を移していたら）、上書きしない `linkat` で元の
-///    名前へ戻し、私有ディレクトリ側の名前を `unlinkat` して `Conflict` を返す。
-///    元の名前が既に再利用されていた・ハードリンクを作れない（ハードリンク非対応の
-///    FS・ディレクトリ・`fs.protected_hardlinks` による拒否）場合は、消さずに
-///    私有ディレクトリに残し、その場所を含めて `Failed` を返す（fail-closed）
+/// 2. `parent` 直下に自分だけが入れる私有ディレクトリ（`mkdirat` の mode `0o700`。開いたハンドルの所有者が
+///    自プロセスの実効 uid で、グループ・その他の権限が無いことを確かめる）を作り、そのハンドルへ `name` を
+///    `renameat` で移す。名前の付け替えは原子的なので、1 の直後に `name` へ他者の実体が差し込まれていても、
+///    それは消えずに私有ディレクトリへ移るだけになる
+/// 3. 私有ディレクトリ内のエントリの inode が `expected` と一致するときだけ `unlinkat` する。私有ディレクトリへは
+///    他の uid が改名で差し込めないため、この確認から削除までの間に別の実体へ差し替えられない（同じ uid・root を除く）
+/// 4. 一致しなければ（2 で他者の実体を移していたら）、上書きしない `linkat` で元の名前へ戻し、私有ディレクトリ側の
+///    名前を `unlinkat` して `Conflict` を返す。元の名前が既に再利用されていた・ハードリンクを作れない
+///    （ハードリンク非対応の FS・ディレクトリ・`fs.protected_hardlinks` による拒否）場合は、消さずに私有ディレクトリに
+///    残し、その場所を含めて `Failed` を返す（fail-closed）
 /// 5. 空になった私有ディレクトリを取り除く（ベストエフォート）
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remove_file_if_same(
@@ -1495,13 +1369,11 @@ fn restore_moved(
     }
 }
 
-/// Windows 等のフォールバック。ルート直下から 1 階層ずつ、作成（`create_dir`）→
-/// 「reparse point を辿らず（`FILE_FLAG_OPEN_REPARSE_POINT`）・`FILE_SHARE_DELETE`
-/// なしで」ディレクトリを開いて保持→ reparse point / 非ディレクトリでないことを
-/// 確認、の順で祖先を固定する。保持中のハンドルは改名・削除・差し替えを OS が
-/// 拒否するため、以降のパス結合による解決は固定済みの祖先の配下に留まる
-/// （ルートハンドルと同じ方式。TOCTOU 防止。IO-5・REPAIR-3）。`NtCreateFile` の
-/// ルート相対ハンドル作成への置き換えは後続。
+/// Windows 等のフォールバック。ルート直下から 1 階層ずつ、作成（`create_dir`）→「reparse point を辿らず
+/// （`FILE_FLAG_OPEN_REPARSE_POINT`）・`FILE_SHARE_DELETE` なしで」ディレクトリを開いて保持→ reparse point /
+/// 非ディレクトリでないことを確認、の順で祖先を固定する。保持中のハンドルは改名・削除・差し替えを OS が拒否するため、
+/// 以降のパス結合による解決は固定済みの祖先の配下に留まる（ルートハンドルと同じ方式。TOCTOU 防止。IO-5・REPAIR-3）。
+/// `NtCreateFile` のルート相対ハンドル作成への置き換えは後続。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn create_beneath(
     root_dir: &File,
@@ -1591,7 +1463,7 @@ fn create_beneath(
 /// テスト専用の失敗・競合の注入口（本番ビルドには含まれない）。走査の読み取り口
 /// （[`scan_handle`] / フォールバックの `ScanCursor::read_entries`）と、作成の
 /// 直前・直後にだけ差し込む。状態はスレッドローカルで、呼び出したテストの
-/// スレッドにだけ効く（IO-5・Cursor 指摘対応: ハンドル相対の走査は実 FS の操作では
+/// スレッドにだけ効く（IO-5。ハンドル相対の走査は実 FS の操作では
 /// 決定的に失敗させられないため）。
 #[cfg(test)]
 mod fault {
@@ -1720,7 +1592,7 @@ mod tests {
     struct Tmp(PathBuf, #[allow(dead_code)] crate::test_root::TestRoot);
     impl Tmp {
         fn new() -> Self {
-            // 残骸・PID 再利用との衝突を避けるため作成前に削除する（REPAIR-12・#3435）。
+            // 残骸・PID 再利用との衝突を避けるため作成前に削除する（REPAIR-12）。
             let root = crate::test_root::test_root("fcio-gf", "t");
             Self(root.to_path_buf(), root)
         }
@@ -1944,7 +1816,7 @@ mod tests {
 
     /// 走査を完了できないときは索引不完全のまま作成せず構造化エラーで中止する
     /// （読み取り失敗は `fault` で決定的に注入する。ハンドル相対の走査は、ルートの
-    /// パスを消しても開いたハンドル経由で成功してしまうため。Cursor 指摘対応）。
+    /// パスを消しても開いたハンドル経由で成功してしまうため）。
     #[test]
     fn io5_scan_failure_aborts_create() {
         fault::reset();
@@ -1993,7 +1865,7 @@ mod tests {
 
     /// 上限 1: 実在項目が上限以内なら、既存は既存・大小違いは衝突として報告し、
     /// 新しい名前も作れる。実在項目が上限を超えたディレクトリでは
-    /// `ResourceExhausted` になる（Codex P1 指摘への対応後の契約）。
+    /// `ResourceExhausted` になる。
     #[test]
     fn io5_limit_applies_only_to_new_paths() {
         fault::reset();
@@ -2032,8 +1904,8 @@ mod tests {
     }
 
     /// 走査から作成までの間に別プロセスが大小違いの葉を作った場合、作成後の
-    /// 再検証で検出し、自分の葉だけを取り消す（Codex P1 指摘。大文字小文字を
-    /// 区別する FS でのみ両方作れるため Linux 限定）。
+    /// 再検証で検出し、自分の葉だけを取り消す（大文字小文字を区別する FS でのみ
+    /// 両方作れるため Linux 限定）。
     #[cfg(target_os = "linux")]
     #[test]
     fn io5_external_case_variant_before_create_is_rolled_back() {
@@ -2105,8 +1977,7 @@ mod tests {
     }
 
     /// 作成直後に葉が改名された場合（大小違いは無い）、返す fd は共有パスから
-    /// 辿れないため sink を返さず `Internal` にする（Codex P1 指摘。改名先の実体には
-    /// 触らない）。
+    /// 辿れないため sink を返さず `Internal` にする（改名先の実体には触らない）。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn io5_leaf_renamed_after_create_is_rejected() {
@@ -2163,8 +2034,7 @@ mod tests {
 
     /// 取り消しの同一性確認の直後に、葉の名前へ他者のファイルが差し込まれた場合、
     /// 私有ディレクトリへ移してしまったそれを上書きしない `linkat` で元の名前へ戻し、
-    /// 競合（`AlreadyExists`）として報告する（Codex P0 指摘。取り消しは再検証の
-    /// 読み取り失敗の注入で起こす）。
+    /// 競合（`AlreadyExists`）として報告する（取り消しは再検証の読み取り失敗の注入で起こす）。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn io5_rollback_race_restores_foreign_file() {
@@ -2272,8 +2142,7 @@ mod tests {
     }
 
     /// 件数上限は要求パスの祖先に沿って取り込む実在項目の合計に掛かる。上限以内なら
-    /// ネストしたパスの既存・衝突を正しく報告する（Cursor・Codex P1 指摘への対応後の
-    /// 契約）。
+    /// ネストしたパスの既存・衝突を正しく報告する。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn io5_limit_does_not_count_implicit_ancestors() {
@@ -2306,8 +2175,8 @@ mod tests {
 
     /// 親ディレクトリのエントリ数がちょうど上限のときに作成して上限を 1 つ超えても、
     /// 再検証・取り消しは一覧を保持しない走査で行うため失敗せず、衝突なら作成した
-    /// ファイルを残さない（Codex P1 指摘。非 UTF-8 名は索引に入らないが走査では
-    /// 数えられる。大小違いを作れるのは Linux のみ）。
+    /// ファイルを残さない（非 UTF-8 名は索引に入らないが走査では数えられる。
+    /// 大小違いを作れるのは Linux のみ）。
     #[cfg(target_os = "linux")]
     #[test]
     fn io5_verify_and_rollback_work_past_entry_limit() {
@@ -2336,7 +2205,7 @@ mod tests {
 
     /// 大文字小文字を区別しないホスト（既定の APFS・NTFS）で、走査の後に別の作成者が
     /// 大小違いの項目を作った場合、作成は既存として失敗するが、実在する表記を確かめて
-    /// 衝突として返し、要求の表記では登録しない（Codex P1 指摘）。
+    /// 衝突として返し、要求の表記では登録しない。
     #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn io5_case_insensitive_host_reports_late_variant_as_collision() {
@@ -2382,8 +2251,7 @@ mod tests {
     }
 
     /// API で作った `Foo` をホスト側で削除・改名した後は、表記を変えた `foo` を作れる
-    /// （衝突索引は作成のたびに実在項目から作るため、消えた項目が残らない。Codex P1
-    /// 指摘。3 OS 共通）。
+    /// （衝突索引は作成のたびに実在項目から作るため、消えた項目が残らない。3 OS 共通）。
     #[test]
     fn io5_removed_or_renamed_entry_does_not_block_later_create() {
         fault::reset();
@@ -2404,7 +2272,7 @@ mod tests {
     }
 
     /// 退避先の報告は、親のパスが長く切り詰められても一意な私有ディレクトリ名を
-    /// 欠かさない（Cursor 指摘）。
+    /// 欠かさない。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn io5_quarantine_location_keeps_unique_name() {
@@ -2423,7 +2291,7 @@ mod tests {
     }
 
     /// 祖先を新設した後に葉が他者に作られて作成が既存で失敗しても、他者の葉と、それを
-    /// 含む祖先は残す（空でない祖先は後始末で取り除かれない。Codex P1 指摘）。
+    /// 含む祖先は残す（空でない祖先は後始末で取り除かれない）。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn io5_exists_after_new_ancestors_keeps_foreign_leaf() {
@@ -2444,8 +2312,7 @@ mod tests {
     }
 
     /// Windows: 祖先が reparse point（symlink またはジャンクション）なら、走査も作成も
-    /// それを辿らない（リンク先のエントリを衝突索引へ取り込まず、作成は拒否する。
-    /// Codex P1 指摘）。
+    /// それを辿らない（リンク先のエントリを衝突索引へ取り込まず、作成は拒否する）。
     #[cfg(windows)]
     #[test]
     fn io5_windows_reparse_ancestor_is_not_scanned() {
@@ -2465,7 +2332,7 @@ mod tests {
     }
 
     /// 構築後にルートのパスを範囲外への symlink へ差し替えても、作成は保持した
-    /// ハンドルの元のディレクトリ内に留まる（IO-5・Codex P0 指摘）。
+    /// ハンドルの元のディレクトリ内に留まる（IO-5）。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn io5_swapped_root_path_does_not_escape() {
@@ -2552,7 +2419,7 @@ mod tests {
     }
 
     /// 失敗を (code, 分類した reason) に落とす。reason は発生源で付けた値で、
-    /// エラー文言を照合しない（F10・#3160）。
+    /// エラー文言を照合しない（F10）。
     fn classified(c: &GuestFileCreator, path: &str) -> (IoErrorCode, Option<NackReason>) {
         let failure = c
             .create_file_inner(path, &mut |_| Ok(()))
@@ -2695,7 +2562,7 @@ mod tests {
         );
     }
 
-    /// 祖先が symlink の場合は `EscapesRoot`（`NotADirectory` と分ける。#3352）。
+    /// 祖先が symlink の場合は `EscapesRoot`（`NotADirectory` と分ける）。
     #[cfg(unix)]
     #[test]
     fn io5_classify_symlink_ancestor_as_escapes_root() {
@@ -2712,7 +2579,7 @@ mod tests {
         assert_eq!(entries(&outside.0), 0);
     }
 
-    /// 深い位置・ルート内を指す・宛先の無い symlink もすべて `EscapesRoot`（#3352）。
+    /// 深い位置・ルート内を指す・宛先の無い symlink もすべて `EscapesRoot`。
     #[cfg(unix)]
     #[test]
     fn io5_classify_symlink_ancestor_variants_as_escapes_root() {

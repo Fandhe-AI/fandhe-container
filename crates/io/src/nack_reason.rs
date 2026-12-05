@@ -1,4 +1,4 @@
-//! ファイル操作要求の拒否理由 `reason` の値表（F10・IO-5・IO-1・REPAIR-2・#3160）。
+//! ファイル操作要求の拒否理由 `reason` の値表（F10・IO-5・IO-1・REPAIR-2）。
 //!
 //! # 役割
 //! `docs/design/io-protocol.md` F10 の `reason`（u16）を、壊れた値を表現できない型
@@ -6,10 +6,9 @@
 //! `ALREADY_EXISTS` / `RESOURCE_EXHAUSTED` の 3 分類）もここが持つ。
 //!
 //! # 呼び出し文脈
-//! - `crate::guest_files` の分類関数が `GuestFileCreator::create_file` の失敗を
-//!   この値へ写す（#3160）
-//! - Nack のワイヤー符号化・復号（`crate::payload`。#3161）は本型を再公開して使い、
-//!   `serve_file_connection` の観測（`FileServeStats`。#3163）も同じ型を使う。値表は再定義しない
+//! - `crate::guest_files` の分類関数が `GuestFileCreator::create_file` の失敗をこの値へ写す
+//! - Nack のワイヤー符号化・復号（`crate::payload`）は本型を再公開して使い、
+//!   `serve_file_connection` の観測（`FileServeStats`）も同じ型を使う。値表は再定義しない
 //!
 //! # 契約
 //! 値は追加しても版を上げない。未知の値は [`NackReason::Other`] として受理し、

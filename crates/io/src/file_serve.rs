@@ -1,69 +1,39 @@
-//! サーバーのファイル操作接続 `serve_file_connection`（IO-1・IO-5・F3・F6〜F11。#3163）。
+//! サーバーのファイル操作接続 `serve_file_connection`（IO-1・IO-5・F3・F6〜F11）。
 //!
-//! # 役割
-//! v1 の `Write` はパスを持たず、1 接続が 1 つの [`crate::writeback::BatchSink`] に固定される。
-//! 本モジュールは v2 のファイル操作要求（`Create`・`WriteFile`・`Close`。#3161 で符号化と復号を
-//! 実装済み）を受ける「ファイル操作モード」で、1 本の接続から多数のファイルを作って書く。
-//! 作成は [`crate::guest_files::GuestFileCreator`]（共有ルート配下への閉じ込めと
-//! 大文字小文字・NFC / NFD の衝突検出）へ委ね、ワイヤーのパスを `Path::join` へ渡さない。
+//! # 役割と呼び出し文脈
+//! v1 の `Write` は 1 接続が 1 つの [`crate::writeback::BatchSink`] に固定される。本モジュールは v2 の `Create`・`WriteFile`・`Close` を受け、
+//! 1 本の接続から多数のファイルを作って書く。作成は [`crate::guest_files::GuestFileCreator`] へ委ね（共有ルート配下への閉じ込めと
+//! 大文字小文字・NFC / NFD の衝突検出）、ワイヤーのパスを `Path::join` へ渡さない。[`crate::server::UdsServer`] /
+//! [`crate::vsock::VsockServer`] が accept した 1 接続を受けて呼び、受付ループ・同時接続数の上限は呼び出し側の責務。
+//! [`crate::writeback::serve_connection`] とは別の入口で、挙動は互いに影響しない（F11）。
 //!
-//! # 呼び出し文脈
-//! [`crate::server::UdsServer`] / [`crate::vsock::VsockServer`] が accept した 1 接続
-//! （`FrameSender<Frame = Frame> + FrameReceiver<Frame = Frame>`）を受けて呼ぶ。受付ループ・
-//! 同時接続数の上限は呼び出し側の責務。単一 sink モードの
-//! [`crate::writeback::serve_connection`] とは別の入口で、両者の挙動は互いに影響しない（F11）。
-//!
-//! # 受理する種別（F3）
-//! `Create`・`WriteFile`・`Close`・`Flush` だけ。`Write` と、クライアントが送るべきでない
-//! `Ack`・`FlushAck`・`Nack` は接続全体の `InvalidArgument` で終える。
-//!
-//! # ハンドルと順序（F6・F7）
-//! ハンドルは `Create` の request id そのもので、接続ごとの表（上限 [`MaxOpenFiles`]）に持つ。
-//! 失敗した `Create` の id は表に入れない。バッチは受信順に 1 件ずつ実行し、応答（`Ack` /
-//! `Nack`）も受信順に返す。
+//! # 受理する種別・ハンドル・順序（F3・F6・F7）
+//! - 受理: `Create`・`WriteFile`・`Close`・`Flush` だけ。`Write` とクライアントが送るべきでない `Ack`・`FlushAck`・`Nack` は接続全体の `InvalidArgument`
+//! - ハンドルは `Create` の request id そのもの。接続ごとの表（上限 [`MaxOpenFiles`]）に持ち、失敗した `Create` の id は入れない
+//! - バッチは受信順に 1 件ずつ同期で実行して応答（`Ack` / `Nack`）も受信順に返すため、`ReceiveLimits::admit` の `pending_frames = 0` は構造上正確
 //!
 //! # ACK の意味と失敗の分類（F8・F10）
-//! `Ack` は「バッファリング（OS の `write` 発行）時点」の保証で、永続化は保証しない。`Close` の
-//! `Ack` はハンドルの解放だけを意味する。要求単位の失敗（パス構文・衝突・祖先・未知ハンドル・
-//! 開けるファイル数の上限）は `Nack`（code と reason だけ。パス等は載せない）を返して接続を
-//! 続ける。それ以外（`WriteFile` の I/O 失敗 ENOSPC・EIO を含む。内部エラー・ロックの poison・
-//! 再検証や取り消しの失敗・送受信の失敗・プロトコル違反）は接続全体の失敗で、**そのバッチの
-//! 応答を 1 件も送らず**に終える。実行相と送信相を分けているのはこのためで、実行済みの
-//! `Create` / `WriteFile` の結果は「不定」になりうる（`write_batch` の D6 と同じ意味論）。
-//! request id は接続内で単調増加（F6）。重複・逆戻り（Close 後の同じ id の `Create` を含む）は
-//! 副作用の前にプロトコル違反（接続全体の `InvalidArgument`）で終える。Nack になった要求の id も消費する。
+//! - `Ack`: 「バッファリング（OS の `write` 発行）時点」の保証で永続化は保証しない。`Close` の `Ack` はハンドルの解放だけ
+//! - 要求単位の失敗（パス構文・衝突・祖先・未知ハンドル・開けるファイル数の上限）: `Nack`（code と reason だけ。パス等は載せない）で接続を続ける
+//! - それ以外（`WriteFile` の I/O 失敗 ENOSPC・EIO・内部エラー・ロックの poison・再検証や取り消しの失敗・送受信の失敗・プロトコル違反）:
+//!   接続全体の失敗で、**そのバッチの応答を 1 件も送らず**に終える（実行済みの結果は「不定」になりうる。`write_batch` の D6 と同じ）
+//! - request id は接続内で単調増加（F6）。重複・逆戻り（Close 後の同じ id の `Create` を含む）は副作用の前にプロトコル違反（接続全体の `InvalidArgument`）。
+//!   Nack になった要求の id も消費する
 //!
-//! # 受信上限（`pending_frames = 0` の不変条件）
-//! 実行は同期で、`Ready` になったバッチをその場で実行・応答してから次を受信する。受信層の
-//! `ReceiveLimits::admit` に渡す `pending_frames = 0` は構造上正確で、`writeback` と同じ前提。
-//!
-//! # FLUSH と自動フラッシュ（IO-2・IO-10・F9。#3164）
-//! 明示 `Flush` は、滞留分を実行して応答を送った後、**同じ接続で `Flush` より前に `Ack` を返した
-//! 要求すべて**（作成したファイルとその祖先のエントリ、`WriteFile` のデータとメタデータ。`Close`
-//! 済みも含む）を永続化し、成功したときだけ `FlushAck` を返して接続を続ける。別の接続・`Nack` した
-//! 要求・`Flush` より後の要求は範囲外。
-//!
-//! - Linux: 接続ごと・デバイス（`st_dev`）ごとの番兵 fd を、最初の `mkdir` / ファイル作成の直前に
-//!   新しく開いて表に入れ（[`crate::guest_files::GuestFileCreator`] の `pre_mutation`）、FLUSH では
-//!   デバイスごとに 1 回 `syncfs(番兵)` を発行する。番兵を書き込みより前に開くので、
-//!   それ以前に起きた書き戻しエラーの報告を取りこぼさない。デバイス数の上限は
-//!   `MAX_SENTINEL_DEVICES`（16）（超えた `Create` は何も作らず `DeviceLimit` の `Nack`）。5.8 未満の
-//!   カーネルは `Unimplemented`。
-//! - macOS / Windows: 汚れたファイル（開いているもの・保持中の `Close` 済みのもの）ごとに
-//!   `F_FULLFSYNC` / `FlushFileBuffers`、親ディレクトリのハンドルも同期する（デバイス単位の
-//!   最適化は範囲外）。
-//! - `Close` 済みで未永続化のファイルは次の永続化まで保持する（上限 [`MaxRetainedDirtyFiles`]）。
-//!   上限に達すると IO-10 と同じ自動フラッシュ（`FlushAck` なし）を行う。判定はバッチの実行後に
-//!   行うため、1 バッチ内で一時的に上限を超えうる。
-//! - 1 回の FLUSH 全体を `flush_timeout`（既定 10 秒）と `MaxConcurrentPersist` の 1 枠の中で
-//!   1 本の helper スレッドが順に実行する。発行後の失敗・期限切れ・未対応は `FlushAck` を返さず
-//!   接続全体の失敗で終える（状態を破棄。fail-closed）。
-//! - 書き込みを挟まない連続 FLUSH は同期を起動せず `FlushAck` を返す（FS 全体の同期を増幅
-//!   させない。単一 sink モードの合流と同じ）。
-//!
-//! IO-10 は `Create`・`WriteFile`・`Close` を 1 フレームずつ数える。上限（フレーム数・バイト数）に
-//! 達する前に滞留分を実行して永続化し、`FlushAck` を送らずに計数を 0 へ戻して接続を続ける。
-//! 各 sink の `persist()` は呼ばず、接続単位で 1 回にまとめる。
+//! # FLUSH と自動フラッシュ（IO-2・IO-10・F9）
+//! 明示 `Flush` は、滞留分を実行して応答を送った後、**同じ接続で `Flush` より前に `Ack` を返した要求すべて**（作成したファイルとその祖先のエントリ、
+//! `WriteFile` のデータとメタデータ。`Close` 済みも含む）を永続化し、成功したときだけ `FlushAck` を返して接続を続ける。別の接続・`Nack` した要求・
+//! `Flush` より後の要求は範囲外。
+//! - Linux: 接続ごと・デバイス（`st_dev`）ごとの番兵 fd を最初の `mkdir` / ファイル作成の直前に開き（`GuestFileCreator` の `pre_mutation`）、
+//!   FLUSH ではデバイスごとに 1 回 `syncfs(番兵)`（それ以前の書き戻しエラーを取りこぼさない）。デバイス数の上限 `MAX_SENTINEL_DEVICES`（16）を超えた
+//!   `Create` は何も作らず `DeviceLimit` の `Nack`。5.8 未満は `Unimplemented`
+//! - macOS / Windows: 汚れたファイル（開いているもの・保持中の `Close` 済みのもの）ごとに `F_FULLFSYNC` / `FlushFileBuffers`、親ディレクトリのハンドルも同期
+//! - `Close` 済みで未永続化のファイルは次の永続化まで保持する（上限 [`MaxRetainedDirtyFiles`]）。上限到達で IO-10 と同じ自動フラッシュ
+//!   （判定はバッチの実行後なので 1 バッチ内で一時的に超えうる）
+//! - FLUSH 全体は `flush_timeout`（既定 10 秒）と `MaxConcurrentPersist` の 1 枠の中で 1 本の helper スレッドが実行する。発行後の失敗・期限切れ・
+//!   未対応は `FlushAck` を返さず接続全体の失敗で終える（状態を破棄。fail-closed）。書き込みを挟まない連続 FLUSH は同期を起動せず `FlushAck`
+//! - IO-10: `Create`・`WriteFile`・`Close` を 1 フレームずつ数え、上限（フレーム数・バイト数）到達前に滞留分を実行・永続化して `FlushAck` なしで計数を 0 へ戻し、
+//!   接続を続ける。各 sink の `persist()` は呼ばず接続単位で 1 回にまとめる
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -258,7 +228,7 @@ impl NackReasonCounts {
 /// [`serve_file_connection`] の累積統計（F13 のサーバー側。REPAIR-4）。パスは載せず件数だけ持つ。
 ///
 /// FLUSH 系の統計（永続化の成否・所要時間、同期したデバイス・ファイル・ディレクトリの数、
-/// `FlushAck` と自動フラッシュの回数、保持数の最大値。#3164）も持つ。
+/// `FlushAck` と自動フラッシュの回数、保持数の最大値）も持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct FileServeStats {

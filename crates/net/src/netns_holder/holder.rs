@@ -1,9 +1,9 @@
-//! netns holder プロセスの本体（Linux のみ。NET-9・CORE-6・SEC-5・REPAIR-5・#3197）。手順と契約は親モジュール
+//! netns holder プロセスの本体（Linux のみ。NET-9・CORE-6・SEC-5・REPAIR-5）。手順と契約は親モジュール
 //! `crate::netns_holder` の `//!` を参照。supervisor の bin の main が `run_netns_holder_main` 経由で呼ぶ。
 //!
 //! 単一スレッドで同期的に動く（`setns(CLONE_NEWUSER)` が多スレッドで `EINVAL` になるため。待ちは `poll(2)` だけ）。
 //! unsafe は持たず、syscall は `crate::sys::holder` の安全なラッパーだけを使う。親の照合・期限つき受信・ns の識別の
-//! 取得は `crate::netns_helper` と共有し（netns-dial helper と同じ本体。#4510）、ここは失敗の `Fail` への写像を持つ。
+//! 取得は `crate::netns_helper` と共有し（netns-dial helper と同じ本体）、ここは失敗の `Fail` への写像を持つ。
 
 use std::ffi::OsString;
 use std::fs::File;

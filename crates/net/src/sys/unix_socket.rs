@@ -1,4 +1,4 @@
-//! DNS ヘルパーの制御 UDS（`crate::dns_helper::control`。NET-5・PLUG-12・REPAIR-5・#3071）の送り手が使う、
+//! DNS ヘルパーの制御 UDS（`crate::dns_helper::control`。NET-5・PLUG-12・REPAIR-5）の送り手が使う、
 //! 非ブロッキングの `AF_UNIX` / `SOCK_STREAM` connect の薄いラッパー（`crates/net` の `sys` モジュールの子。
 //! `unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節）。
 //!
@@ -17,7 +17,7 @@
 //! - 作る fd は `SOCK_CLOEXEC`（exec 先へ漏らさない）
 //!
 //! # `libc` 照合
-//! 定数・構造体・関数型は `libc_abi`（末尾）で `libc` と `const` 評価で照合する（#1837）。
+//! 定数・構造体・関数型は `libc_abi`（末尾）で `libc` と `const` 評価で照合する。
 
 use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -90,7 +90,7 @@ pub(crate) fn connect_unix_nonblocking(path: &Path) -> Result<OwnedFd, SysError>
         sun_path: [0u8; SUN_PATH_LEN],
     };
     // 上の長さ検査で到達しないが、到達しても `sun_path` が全 0（= 抽象ソケット扱い）のまま接続しないよう
-    // fail-closed にする（#3534・NET-5・PLUG-12）。
+    // fail-closed にする（NET-5・PLUG-12）。
     let Some(dst) = addr.sun_path.get_mut(..bytes.len()) else {
         return Err(SysError::Os(super::EINVAL));
     };
@@ -136,7 +136,7 @@ mod tests {
         p
     }
 
-    /// NET-5・#3071: listener があれば接続でき、無ければ ECONNREFUSED / ENOENT。
+    /// NET-5: listener があれば接続でき、無ければ ECONNREFUSED / ENOENT。
     #[test]
     fn net5_3071_connect_succeeds_and_fails_without_listener() {
         let p = scratch("ok");
@@ -153,7 +153,7 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
-    /// NET-5・REPAIR-5・#3071: backlog が埋まった listener への接続は止まらず EAGAIN で返る。
+    /// NET-5・REPAIR-5: backlog が埋まった listener への接続は止まらず EAGAIN で返る。
     #[test]
     fn net5_3071_connect_returns_eagain_when_backlog_is_full() {
         let p = scratch("full");
@@ -180,7 +180,7 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
-    /// NET-5・PLUG-12・#3534: `sun_path` の境界。107 バイトは長さ検査を通って接続まで進み（存在しないので ENOENT）、
+    /// NET-5・PLUG-12: `sun_path` の境界。107 バイトは長さ検査を通って接続まで進み（存在しないので ENOENT）、
     /// 108 バイトは EINVAL。
     #[test]
     fn net5_3534_connect_path_length_boundary() {
@@ -198,7 +198,7 @@ mod tests {
         ));
     }
 
-    /// NET-5・#3071: 長すぎる経路・NUL を含む経路・空は EINVAL（切り詰めて別の経路へ接続しない）。
+    /// NET-5: 長すぎる経路・NUL を含む経路・空は EINVAL（切り詰めて別の経路へ接続しない）。
     #[test]
     fn net5_3071_connect_rejects_bad_paths() {
         let long = std::path::PathBuf::from(format!("/{}", "a".repeat(SUN_PATH_LEN)));
@@ -218,7 +218,7 @@ mod tests {
     }
 }
 
-/// 自前の宣言・定数・構造体の `libc` との機械照合（#1837・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
+/// 自前の宣言・定数・構造体の `libc` との機械照合（REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 #[cfg(all(
     test,
     target_pointer_width = "64",
@@ -245,7 +245,7 @@ mod libc_abi {
         assert!(offset_of!(SockaddrUn, sun_family) == offset_of!(libc::sockaddr_un, sun_family));
         assert!(offset_of!(SockaddrUn, sun_path) == offset_of!(libc::sockaddr_un, sun_path));
         // `sun_path` の長さを `libc` の構造体の全長から先頭のオフセットを引いて求める（110 - 2 = 108。
-        // 自前のリテラルとの比較では何も照合できないため。#3534）。
+        // 自前のリテラルとの比較では何も照合できないため）。
         assert!(
             SUN_PATH_LEN
                 == size_of::<libc::sockaddr_un>() - offset_of!(libc::sockaddr_un, sun_path)

@@ -1,4 +1,4 @@
-//! `netns_dial::verify`（`crate::netns_dial::verify`。CRI-6・NET-3・SEC-1・#4478）が使う `SIOCGSKNS` の薄いラッパー
+//! `netns_dial::verify`（`crate::netns_dial::verify`。CRI-6・NET-3・SEC-1）が使う `SIOCGSKNS` の薄いラッパー
 //! （`crates/net` の `sys` モジュールの子。`unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節）。
 //!
 //! # 呼び出し文脈
@@ -78,7 +78,7 @@ mod tests {
     use std::os::fd::AsFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    /// SEC-1・NET-3・#4478: ソケットでない fd は `ENOTTY`（25）。
+    /// SEC-1・NET-3: ソケットでない fd は `ENOTTY`（25）。
     #[test]
     fn sec1_net3_4478_socket_netns_rejects_non_socket_with_enotty() {
         let f = std::fs::File::open("/dev/null").expect("open");
@@ -104,7 +104,7 @@ mod tests {
     }
 }
 
-/// 自前 FFI 宣言と `libc`（dev-dependencies のみ）の `const` 評価による機械照合（#1837・REPAIR-12。
+/// 自前 FFI 宣言と `libc`（dev-dependencies のみ）の `const` 評価による機械照合（REPAIR-12。
 /// `docs/design/ffi-libc-check.md`）。`libc::ioctl` の関数型は gnu に限る（上記）。
 #[cfg(all(
     test,

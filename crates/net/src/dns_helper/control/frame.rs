@@ -1,4 +1,4 @@
-//! DNS ヘルパーの制御 UDS で運ぶ型付きの長さ接頭辞フレーム（NET-5・REPAIR-2・PLUG-12・#3071）。
+//! DNS ヘルパーの制御 UDS で運ぶ型付きの長さ接頭辞フレーム（NET-5・REPAIR-2・PLUG-12）。
 //!
 //! 役割: 起動元（`reload_dns_helper`・`ControlStopRequest`）とヘルパー側の制御サーバーが交わす
 //! `Reload{generation}` / `Loaded{generation}` / `Stop` / `Error{code}` を、生の `Vec<u8>` を手で組まずに

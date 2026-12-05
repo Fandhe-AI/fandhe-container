@@ -1,8 +1,8 @@
-//! `RTM_NEWLINK` による bridge / veth ペアの作成メッセージ組み立て（TASK-136.3.1・#845・NET-11・MS-8）。
+//! `RTM_NEWLINK` による bridge / veth ペアの作成メッセージ組み立て（TASK-136.3.1・NET-11・MS-8）。
 //!
 //! `struct ifinfomsg` と `IFLA_*` 属性を `crate::netlink::NlMsgBuilder` で組み立てるだけの OS 非依存
 //! モジュールで、ソケットも `unsafe` も持たない。呼び出し元（`NetlinkRouteSocket::create_link` /
-//! `set_link`。Linux のみ。#846 TASK-136.3.2）は
+//! `set_link`。Linux のみ。TASK-136.3.2）は
 //! `NetlinkRouteSocket::request(req.msg_type(), req.flags(), timeout, |b| req.encode(b))` の
 //! `build` クロージャから [`LinkCreate::encode`] / [`LinkSet::encode`] を呼ぶ。
 //! `NLM_F_REQUEST | NLM_F_ACK` は `request` が付与するため `flags()` には含めない。
@@ -56,8 +56,8 @@
 //!
 //! - down 操作、MTU・MAC 等の追加属性、bridge のオプション（`IFLA_BR_*`）。
 //!   bridge への接続（`IFLA_MASTER`）は `LinkSet::set_master`（TASK-139.2.1）、`RTM_DELLINK` は
-//!   `LinkDelete` で実装済み（TASK-139.1）。改名（`IFLA_IFNAME`）は `LinkSet::rename`（RTM_SETLINK。
-//!   ifindex 指定・down のうちに netns 内のソケットから送る。#3061）
+//!   `LinkDelete`（TASK-139.1）、改名（`IFLA_IFNAME`）は `LinkSet::rename`（RTM_SETLINK。
+//!   ifindex 指定・down のうちに netns 内のソケットから送る）が担う
 //! - netns を作る・開く API（実機テストは外部コマンド `unshare(1)` と `/proc/<pid>/ns/net` を使う）
 
 use std::marker::PhantomData;
@@ -98,10 +98,10 @@ pub const IFF_UP: u32 = 0x1;
 pub const IFLA_MASTER: u16 = 10;
 /// veth の peer の ifindex を指す属性（`linux/if_link.h` の `IFLA_LINK`。u32）。veth の
 /// `ndo_get_iflink` は peer の ifindex を返すため、作成通知から peer 側の ifindex を取るのに使う
-/// （Issue #3205・NET-1）。
+/// （NET-1）。
 pub const IFLA_LINK: u16 = 5;
 /// `IFLA_LINK` が別 netns の link を指すときに付く netns ID の属性（`linux/if_link.h`）。作成通知に
-/// 付いていれば `IFLA_LINK` の ifindex は別 netns のものになるため、拒否する（Issue #3205）。
+/// 付いていれば `IFLA_LINK` の ifindex は別 netns のものになるため、拒否する。
 pub const IFLA_LINK_NETNSID: u16 = 37;
 /// リンク種別情報のネスト属性（`linux/if_link.h`）。
 pub const IFLA_LINKINFO: u16 = 18;
@@ -186,7 +186,7 @@ impl LinkCreate {
     /// 作成要求には `IFLA_IFALIAS`（所有トークン）を載せない。カーネルは作成時の
     /// `IFLA_IFALIAS` を黙って捨てる（torvalds/linux v7.0 の `net/core/rtnetlink.c` で `IFLA_IFALIAS` を
     /// 処理するのは `do_setlink` の `netif_set_alias` だけで、作成経路の `rtnl_newlink_create`・
-    /// `rtnl_create_link` は読まない。Issue #1925）。所有は作成の ACK 後に [`LinkSet::set_alias`] で付ける。
+    /// `rtnl_create_link` は読まない）。所有は作成の ACK 後に [`LinkSet::set_alias`] で付ける。
     pub fn bridge(name: IfName) -> Self {
         Self {
             kind: Kind::Bridge { name },
@@ -195,7 +195,7 @@ impl LinkCreate {
     }
 
     /// 作成要求に `NLM_F_ECHO` を付け、カーネルが返す作成通知（`RTM_NEWLINK`）を `NetlinkReply::messages`
-    /// に集める指定にする（Issue #1972・#3205・NET-1）。bridge と veth のどちらにも使える。
+    /// に集める指定にする（NET-1）。bridge と veth のどちらにも使える。
     ///
     /// 呼び出し元は通知を bridge なら [`decode_created_link`]、veth なら [`decode_created_veth`] で検証して
     /// 作成した link 自身の ifindex を得る（veth の peer は同じ通知の `IFLA_LINK` から取る）。名前での
@@ -406,7 +406,7 @@ impl<'a> LinkSet<'a> {
         Self(SetKind::SetMaster { link, master })
     }
 
-    /// リンクに `IFLA_IFALIAS`（所有トークン）を設定する要求（TASK-139.4・#317・NET-1）。カーネルは
+    /// リンクに `IFLA_IFALIAS`（所有トークン）を設定する要求（TASK-139.4・NET-1）。カーネルは
     /// 作成時の `IFLA_IFALIAS` を反映しないため（[`LinkCreate::bridge`]）、bridge・veth とも作成の ACK 後に
     /// ifindex 指定でこの要求を送って所有を刻む。トークンは 1〜255 バイトの可視 ASCII のみ（NUL・空白・
     /// 制御文字は不可）で、違反は `InvalidArgument`。
@@ -421,7 +421,7 @@ impl<'a> LinkSet<'a> {
     }
 
     /// リンクの名前を `new_name` へ変える要求（`IFLA_IFNAME`。attach で netns 内の peer を `eth0` へ
-    /// 改名する。NET-1・#3061・D11）。
+    /// 改名する。NET-1・D11）。
     ///
     /// 対象は必ず ifindex で指定する。`do_setlink` は `ifi_index > 0` のときだけ `IFLA_IFNAME` を改名に使い、
     /// `ifi_index = 0` では対象の検索に使うため、名前指定では新しい名前で引いて `NotFound` になる。
@@ -479,7 +479,7 @@ impl<'a> LinkSet<'a> {
     }
 }
 
-/// `RTM_DELLINK` によるリンク削除要求（TASK-139.1・#314。ネットワーク作成の失敗時ロールバックと、
+/// `RTM_DELLINK` によるリンク削除要求（TASK-139.1。ネットワーク作成の失敗時ロールバックと、
 /// ネットワーク削除 `network::delete_network`（TASK-139.4）が使う）。
 ///
 /// `LinkRef::Name` は `ifi_index = 0` + `IFLA_IFNAME` でカーネルが引く。bridge を削除すると
@@ -520,8 +520,8 @@ impl LinkDelete {
 /// `RTM_NEWLINK` 応答のペイロードから `IFLA_IFNAME` を取り出す（無ければ `None`）。
 ///
 /// 応答はカーネル由来の外部入力として属性走査で検証する。NUL 終端を除いた部分が UTF-8 でなければ
-/// `DataLoss`（Issue #1972）。`IFLA_IFNAME` が重複した応答も `DataLoss`（どちらの名前を信じるかが曖昧に
-/// なるため。カーネル応答は外部入力で、`decode_table_name` と同じ扱い。NET-1・#3258）。
+/// `DataLoss`。`IFLA_IFNAME` が重複した応答も `DataLoss`（どちらの名前を信じるかが曖昧に
+/// なるため。カーネル応答は外部入力で、`decode_table_name` と同じ扱い。NET-1）。
 pub fn decode_ifinfomsg_name(payload: &[u8]) -> Result<Option<String>, NetError> {
     let attrs = payload.get(IFINFOMSG_LEN..).ok_or_else(|| {
         NetError::new(
@@ -552,7 +552,7 @@ pub fn decode_ifinfomsg_name(payload: &[u8]) -> Result<Option<String>, NetError>
 }
 
 /// `NLM_F_ECHO` 付きの bridge 作成要求に対する応答メッセージ（`(nlmsg_type, payload)`）から、作成した
-/// link 自身の ifindex を取り出す（Issue #1972・NET-1）。
+/// link 自身の ifindex を取り出す（NET-1）。
 ///
 /// 呼び出し元は `NetlinkReply::messages` を写して渡す。`RTM_NEWLINK` 以外の型は無視する。判定:
 ///
@@ -570,7 +570,7 @@ pub fn decode_created_link<'a>(
 }
 
 /// `NLM_F_ECHO` 付きの veth 作成要求に対する作成通知から取り出した、ペアの両端の ifindex
-/// （Issue #3205・NET-1）。
+/// （NET-1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreatedVeth {
     host: IfIndex,
@@ -590,13 +590,13 @@ impl CreatedVeth {
 }
 
 /// `NLM_F_ECHO` 付きの veth 作成要求に対する応答メッセージから、ペアの両端の ifindex を取り出す
-/// （Issue #3205・NET-1）。
+/// （NET-1）。
 ///
 /// echo されるのは主側（`host`）の通知 1 件だけで、peer の ifindex は同じ通知の `IFLA_LINK` に載る
 /// （veth の `ndo_get_iflink` が peer の ifindex を返す）。判定は [`decode_created_link`] と同じ
 /// （0 件 → `Ok(None)`。2 件以上・破損・名前不一致・別名あり → `DataLoss`）に加えて、`IFLA_LINK` が
 /// 4 バイトの正の値で自分の ifindex と異なること、`IFLA_LINK_NETNSID`（peer が別 netns にいる印）が
-/// 無いことを要求し、満たさなければ `DataLoss`。`IFLA_LINK` が重複した応答も `DataLoss`（#3419）。
+/// 無いことを要求し、満たさなければ `DataLoss`。`IFLA_LINK` が重複した応答も `DataLoss`。
 pub fn decode_created_veth<'a>(
     messages: impl IntoIterator<Item = (u16, &'a [u8])>,
     host: &IfName,
@@ -672,9 +672,9 @@ fn decode_created_payload<'a>(
 }
 
 /// `RTM_NEWLINK` 応答のペイロードから `IFLA_LINK`（veth なら peer の ifindex）と、`IFLA_LINK_NETNSID` の
-/// 有無を取り出す。長さが 4 バイトでない `IFLA_LINK`・0 以下の値は `DataLoss`（Issue #3205）。
+/// 有無を取り出す。長さが 4 バイトでない `IFLA_LINK`・0 以下の値は `DataLoss`。
 /// `IFLA_LINK` が重複した応答も `DataLoss`（どちらを peer の ifindex と信じるかが曖昧になるため。
-/// `decode_ifinfomsg_name`・`decode_ifinfomsg_alias` と同じ扱い。NET-1・REPAIR-2・#3419）。
+/// `decode_ifinfomsg_name`・`decode_ifinfomsg_alias` と同じ扱い。NET-1・REPAIR-2）。
 /// `IFLA_LINK_NETNSID` は有無だけを見るので、重複しても意味が変わらず区別しない。
 fn decode_ifinfomsg_link(payload: &[u8]) -> Result<(Option<IfIndex>, bool), NetError> {
     let attrs = payload.get(IFINFOMSG_LEN..).ok_or_else(|| {
@@ -713,9 +713,9 @@ fn decode_ifinfomsg_link(payload: &[u8]) -> Result<(Option<IfIndex>, bool), NetE
 /// 応答はカーネル由来の外部入力として属性走査で検証する。NUL 終端を除いた UTF-8 文字列のみ返し、
 /// 不正な属性列は `DataLoss`。UTF-8 でない別名は「別名なし」と区別するため、置換文字入りの非空文字列
 /// （`from_utf8_lossy`）で返す。所有トークン（ASCII）とは一致せず、空でもないので、呼び出し側は
-/// 所有者不明として扱い、上書きも削除もしない（Issue #1925・NET-1）。
+/// 所有者不明として扱い、上書きも削除もしない（NET-1）。
 /// `IFLA_IFALIAS` が重複した応答も `DataLoss`（どの別名を所有トークンとして信じるかが曖昧になるため。
-/// カーネル応答は外部入力で、`decode_ifinfomsg_name`・`decode_table_name` と同じ扱い。NET-1・REPAIR-2・#3309）。
+/// カーネル応答は外部入力で、`decode_ifinfomsg_name`・`decode_table_name` と同じ扱い。NET-1・REPAIR-2）。
 pub fn decode_ifinfomsg_alias(payload: &[u8]) -> Result<Option<String>, NetError> {
     let attrs = payload.get(IFINFOMSG_LEN..).ok_or_else(|| {
         NetError::new(
@@ -745,9 +745,9 @@ pub fn decode_ifinfomsg_alias(payload: &[u8]) -> Result<Option<String>, NetError
 /// `RTM_NEWLINK` 応答のペイロードから `IFLA_MASTER`（所属先 bridge の ifindex）を取り出す（無ければ `None`）。
 ///
 /// 応答はカーネル由来の外部入力として属性走査で検証する。長さが 4 バイトでない属性・0 以下の値は
-/// `DataLoss`（TASK-139.4・#317）。
+/// `DataLoss`（TASK-139.4）。
 /// `IFLA_MASTER` が重複した応答も `DataLoss`（bridge への所属の照合に使う値で、どちらを信じるかが
-/// 曖昧になるため。NET-1・REPAIR-2・#3419）。重複を見つけるため属性列を最後まで走査し、後ろの属性列が
+/// 曖昧になるため。NET-1・REPAIR-2）。重複を見つけるため属性列を最後まで走査し、後ろの属性列が
 /// 壊れていた場合も `DataLoss` になる。
 pub fn decode_ifinfomsg_master(payload: &[u8]) -> Result<Option<IfIndex>, NetError> {
     let attrs = payload.get(IFINFOMSG_LEN..).ok_or_else(|| {
@@ -1597,7 +1597,7 @@ mod tests {
     }
 }
 
-/// rtnetlink の link 系定数の `libc` 照合（NET-1・MVM-4・REPAIR-12。#3102。方式は `docs/design/ffi-libc-check.md`）。
+/// rtnetlink の link 系定数の `libc` 照合（NET-1・MVM-4・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 ///
 /// 宣言と同じく Linux の試験ビルド限定。`libc` に無い `VETH_INFO_PEER`・`IFALIAS_MAX_LEN` は定義の横に
 /// 出典を書いた。

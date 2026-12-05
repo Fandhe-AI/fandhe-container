@@ -1,4 +1,4 @@
-//! host / none モードの `--dns` を `resolv.conf` へ反映する（NET-12・NET-6・TASK-185.4・#347・ERR-1・MS-8）。
+//! host / none モードの `--dns` を `resolv.conf` へ反映する（NET-12・NET-6・TASK-185.4・ERR-1・MS-8）。
 //!
 //! CLI / stack が受け取った `--dns` の生入力を、runtime がコンテナごとの状態ディレクトリ配下に用意した
 //! `resolv.conf` のパスへ書き出す入口。`/etc/resolv.conf` への bind mount は core / oci 側の責務で、
@@ -8,9 +8,9 @@
 //! - none: loopback（`127.0.0.0/8`・`::1`）以外はコンテナ作成前に `INVALID_ARGUMENT` で拒否し、ファイルに
 //!   一切触れない。loopback は書くが到達性は保証・検証しない（NET-6）。IPv4 射影 `::ffff:127.0.0.1` は
 //!   `IpAddr::is_loopback()` が false のため fail-closed で拒否する。
-//! - bridge: [`ResolvConfPlan::for_mode`] / [`apply_dns`] は `UNIMPLEMENTED` のまま（モードだけでは名前解決方式を
-//!   判定できないため。REPAIR-3）。DNS ヘルパーの上流転送は TASK-185.3（#346）。軽量運用（`StaticHosts`。NET-8）の
-//!   直接書き込みは `etc_hosts::apply_static_dns`（TASK-146.2・#336）が `ResolvConfPlan::for_static_bridge` で扱う。
+//! - bridge: [`ResolvConfPlan::for_mode`] / [`apply_dns`] は値があると `UNIMPLEMENTED`（モードだけでは名前解決方式を
+//!   判定できないため。REPAIR-3）。DNS ヘルパーの上流転送は TASK-185.3。軽量運用（`StaticHosts`。NET-8）の
+//!   直接書き込みは `etc_hosts::apply_static_dns`（TASK-146.2）が `ResolvConfPlan::for_static_bridge` で扱う。
 //!
 //! 検証は全件を終えてから書き込む all-or-nothing。ファイルへは `IpAddr` の表記のみを書き、利用者の
 //! 生文字列は到達しない（改行注入で `options` / `search` 行を差し込めない）。
@@ -114,7 +114,7 @@ impl ResolvConfPlan {
     }
 
     /// 軽量運用（DNS ヘルパーなしの bridge。`NameResolution::StaticHosts`）の計画を作る（副作用なし。
-    /// NET-8・TASK-146.2・#336）。
+    /// NET-8・TASK-146.2）。
     ///
     /// `etc_hosts::apply_static_dns` から呼ばれる。件数上限は確保の前に判定し、検証は NET-12 と同じ
     /// [`parse_ip_addr`] を全件に適用する。loopback・IPv6 も受理する（NET-8 に追加制限は無い。到達性は

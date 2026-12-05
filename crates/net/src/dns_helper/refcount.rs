@@ -1,4 +1,4 @@
-//! DNS ヘルパーの参照カウント管理とオンデマンド起動・終了（NET-7・TASK-144.1・#329・MS-8）。
+//! DNS ヘルパーの参照カウント管理とオンデマンド起動・終了（NET-7・TASK-144.1・MS-8）。
 //!
 //! # 役割と呼び出し文脈
 //! ネットワークへの参加・離脱ごとに参照カウントを増減し、0→1 でヘルパーを 1 回だけ起動、1→0 で終了して
@@ -25,14 +25,14 @@
 //! - 起動・停止の成否と所要時間は [`NetOpRecorder`] へ記録する（REPAIR-4。`NetOpKind::DnsHelperStart` / `DnsHelperStop`）
 //! - ネットワーク数・参加数は上限つき（DoS 対策）。エラー文言にネットワーク名・endpoint・アドレス・pid を含めない
 //!
-//! # 軽量運用（NET-8・TASK-146.1・#334）
+//! # 軽量運用（NET-8・TASK-146.1）
 //! `CreatedNetwork` を持つ呼び出し側は [`DnsHelperRefCounts::join_network`] を使う。名前解決方式が
 //! `StaticHosts` のネットワークではヘルパーを起動せず（[`JoinOutcome::HelperDisabled`]）、サービス名は
 //! `etc_hosts` の静的注入で解決する。
 //!
 //! # 実機結合テスト
 //! 実ネットワーク上のオンデマンド起動・終了は `crates/net/tests/dns_helper_ondemand_privileged.rs`
-//! （TASK-144.2・#330。root 前提で `-- --ignored` 指定時のみ実行）で確かめる。実機での実証は TASK-145。
+//! （TASK-144.2。root 前提で `-- --ignored` 指定時のみ実行）で確かめる。実機での実証は TASK-145。
 //!
 //! # 未実装（REPAIR-3）
 //! - プロセスをまたぐ参照カウントの永続化（CORE-1 により CLI 起動ごとに別プロセスのため、最終的にはファイルと
@@ -238,7 +238,7 @@ impl<L: DnsHelperLauncher> DnsHelperRefCounts<L> {
 
     /// `CreatedNetwork` を持つ呼び出し側の入口。ネットワークの名前解決方式が軽量運用
     /// （[`NameResolution::StaticHosts`](crate::etc_hosts::NameResolution::StaticHosts)。
-    /// NET-8・TASK-146.1・#334）なら、ロックも launcher も触らず
+    /// NET-8・TASK-146.1）なら、ロックも launcher も触らず
     /// [`JoinOutcome::HelperDisabled`] を返す（参照カウントによるオンデマンド起動を発動させない）。
     /// それ以外は gateway:53 を待受先として [`DnsHelperRefCounts::join`] へ委譲する。
     ///
@@ -528,7 +528,7 @@ mod tests {
         );
     }
 
-    /// NET-7・TASK-146.1: 既定（DnsHelper）のネットワークでは従来どおり起動する。
+    /// NET-7・TASK-146.1: 既定（DnsHelper）のネットワークではヘルパーを起動する。
     #[test]
     fn net7_dns_helper_network_starts_via_join_network() {
         let rc = DnsHelperRefCounts::new(Fake::default());

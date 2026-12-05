@@ -1,4 +1,4 @@
-//! DNS ヘルパーの切り離し起動と pidfd 経由の停止（`crate::dns_helper::detach`。NET-5・NET-7・REPAIR-5・#3070）が
+//! DNS ヘルパーの切り離し起動と pidfd 経由の停止（`crate::dns_helper::detach`。NET-5・NET-7・REPAIR-5）が
 //! 使う syscall・FFI の薄いラッパー（`crates/net` の `sys` モジュールの子。`unsafe` 事前承認の範囲。
 //! coding-rust.md「unsafe・FFI・syscall」節）。
 //!
@@ -173,7 +173,7 @@ pub(crate) fn setsid() -> Result<(), SysError> {
     if rc < 0 { Err(last_error()) } else { Ok(()) }
 }
 
-/// 自前の宣言・定数の `libc` との機械照合（#1841・#1837・REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
+/// 自前の宣言・定数の `libc` との機械照合（REPAIR-12。方式は `docs/design/ffi-libc-check.md`）。
 ///
 /// `waitid` の `infop` は自前が `*mut c_void`、`libc` が `*mut siginfo_t` で型が違うため、他の引数・戻り値を
 /// 揃えた関数型で照合する（NULL しか渡さない）。

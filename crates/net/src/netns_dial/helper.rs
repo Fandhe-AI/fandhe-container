@@ -1,6 +1,6 @@
-//! `netns-dial` helper プロセスの本体（Linux のみ。CRI-6・NET-3・SEC-1・REPAIR-5・#4479）。手順と契約は親モジュール
+//! `netns-dial` helper プロセスの本体（Linux のみ。CRI-6・NET-3・SEC-1・REPAIR-5）。手順と契約は親モジュール
 //! `crate::netns_dial` の `//!` を参照。supervisor の bin の main が第 1 引数 `netns-dial` で `run_netns_dial_main`
-//! へ振り分けて呼ぶ（振り分けは #4482）。
+//! へ振り分けて呼ぶ。
 //!
 //! 単一スレッドで同期的に動く（`setns(CLONE_NEWUSER)` が多スレッドで `EINVAL` になるため。`kernel/user_namespace.c` の
 //! `userns_install` が `thread_group_empty` を要求する）。待ちは `poll(2)` と `TcpStream::connect_timeout`（スレッドを
@@ -8,11 +8,11 @@
 //! unsafe は持たず、syscall は `crate::sys::holder` の安全なラッパーだけを使う。
 //!
 //! holder（`crate::netns_holder`）との差: (1) 診断を stderr に出さない、(2) dumpable を起動直後に 0 にし、参加後と
-//! 特権の破棄の後にも 0 であることを確かめる（窓は exec から最初の `PR_SET_DUMPABLE` までに縮む。#4558）、
+//! 特権の破棄の後にも 0 であることを確かめる（窓は exec から最初の `PR_SET_DUMPABLE` までに縮む）、
 //! (3) 副作用の前に argv を検査し、継承 fd の整理は stdin の素性確認の後に行う。親の照合・期限つき受信・ns の識別の取得の本体は
-//! `crate::netns_helper` と共有し（REPAIR-1・#4510）、ここは固定語彙 `DialErrorCode` への写像だけを持つ。
+//! `crate::netns_helper` と共有し（REPAIR-1）、ここは固定語彙 `DialErrorCode` への写像だけを持つ。
 //!
-//! # 失敗から固定語彙への対応（Agent が安全側に倒して記録した判断。オーナーの承認は得ていない）
+//! # 失敗から固定語彙への対応（安全側に倒した判断。オーナー未承認）
 //! | 段 | 失敗 | 応答 | 終了コード |
 //! | -- | ---- | ---- | ---------- |
 //! | argv | 引数が空でない | なし | 2 |
@@ -27,12 +27,12 @@
 //! | connect | `127.0.0.1` と `::1` の両方が失敗。IPv4 の理由を返す。どちらかが期限切れ、または IPv4 の後に残りが 0 なら `TimedOut`（未知は fail-closed で `Unreachable`） | `Refused` / `TimedOut` / `Unreachable` | 1 |
 //! | 応答 | `Connected` + fd 1 本を送れた | `Connected` | 0 |
 //!
-//! connect は固定の 2 宛先を順に試す（#4572。containerd の `sandbox_portforward_linux.go` が `tcp4` の後に `tcp6` を
-//! 試すのに合わせた。オーナーが決めたのは「IPv4 で失敗したら `::1` でつなぎ直す・宛先は 2 つに固定・期限は延ばさない」
-//! まで）。両方失敗したときの理由の選び方（IPv4 の理由を返し、期限切れは `TimedOut` で区別する）は Agent が安全側に
-//! 倒して記録した判断で、オーナーの承認は得ていない。要求の期限 C は `Deadline` 1 つで共有し、IPv6 には残り時間だけを渡す。
+//! connect は固定の 2 宛先を順に試す（containerd の `sandbox_portforward_linux.go` が `tcp4` の後に `tcp6` を試すのに
+//! 合わせる。オーナーが決めたのは「IPv4 で失敗したら `::1` でつなぎ直す・宛先は 2 つに固定・期限は延ばさない」まで）。
+//! 両方失敗したときの理由の選び方（IPv4 の理由を返し、期限切れは `TimedOut` で区別する）は安全側に倒した判断で、
+//! オーナー未承認。要求の期限 C は `Deadline` 1 つで共有し、IPv6 には残り時間だけを渡す。
 //!
-//! 受信の期限切れを `TimedOut` にしないのは、`TimedOut` を connect の期限切れ専用にして、親側（#4480）が
+//! 受信の期限切れを `TimedOut` にしないのは、`TimedOut` を connect の期限切れ専用にして、親側が
 //! 区別できるようにするため。
 
 use std::ffi::OsString;
@@ -207,7 +207,7 @@ const LOOPBACK_ADDRS: [std::net::IpAddr; 2] = [
     std::net::IpAddr::V6(Ipv6Addr::LOCALHOST),
 ];
 
-/// つなぎ直しの判断（純関数。接続と残り時間を注入して試験する。#4572）。
+/// つなぎ直しの判断（純関数。接続と残り時間を注入して試験する）。
 ///
 /// 1. `127.0.0.1:port` へ `remaining()` の期間で接続し、成功ならそれを返す。
 /// 2. 失敗が期限切れなら `TimedOut` を返し、IPv6 は試さない。

@@ -1,4 +1,4 @@
-//! `netns-dial` helper が返した接続済み fd の検証（CRI-6・NET-3・SEC-1・REPAIR-2・REPAIR-5・#4478。
+//! `netns-dial` helper が返した接続済み fd の検証（CRI-6・NET-3・SEC-1・REPAIR-2・REPAIR-5。
 //! 設計は `docs/design/cri-streaming-server.md`「POD ネットワークの PortForward の設計（#3766）」の手順 5）。
 //!
 //! plugin-cri は helper から `SCM_RIGHTS` で fd を 1 本受け取り、`TcpStream` にする前に
@@ -8,19 +8,19 @@
 //! # 検査（安い順。1 つでも外れたら拒否し、fd は drop で閉じる）
 //! 1. socket であること（`SO_TYPE` が `ENOTSOCK` でない）かつ `SOCK_STREAM`
 //! 2. `AF_INET` か `AF_INET6`（AF_UNIX 等を拒否）かつ `IPPROTO_TCP`（SCTP 等を拒否）。ファミリは以降の 3・4 の
-//!    アドレスの型と結びつける（#4572: helper は `127.0.0.1` を試し、失敗したら `::1` でつなぎ直す）
+//!    アドレスの型と結びつける（helper は `127.0.0.1` を試し、失敗したら `::1` でつなぎ直す）
 //! 3. peer が `127.0.0.1:<要求した port>` か `[::1]:<要求した port>`（scope 0）と完全一致。ファミリと食い違う型、
 //!    v4-mapped（`::ffff:127.0.0.1`）・IPv4 互換形・`::1` 以外の IPv6 は正規化せずに拒否する
 //! 4. local が IPv4 なら loopback（127/8）、IPv6 なら `::1` だけ
 //! 5. `SIOCGSKNS`（IPv6 でも必須）で得た netns の (dev, ino) が保持役の素性と一致。`SIOCGSKNS` が失敗したら照合を飛ばさず拒否する
-//!    （fail-closed。#4491 の判断 1〔2026-11-12〕で必須と決定。拒否されても緩めない）。非 root の plugin-cri では host netns の socket は
+//!    （fail-closed。必須と決定済みで、拒否されても緩めない）。非 root の plugin-cri では host netns の socket は
 //!    ioctl の `EPERM` で拒否され、これが主な拒否経路になる（`sys/dial.rs` の「カーネルの要求」）
 //!
 //! 判定は syscall を含まない純関数（`check_*`）に分け、具体値の試験を置く。
 //! 本モジュール全体が Linux 限定（素性の型 `NsId` が `network_mode::host` の Linux 限定の型のため）。
 //!
 //! # 呼び出し元の責務
-//! ブロッキング状態・timeout は変えない（設定は呼び出し側 #4484 が行う。REPAIR-5）。待ちは持たない。
+//! ブロッキング状態・timeout は変えない（設定は呼び出し側（plugin-cri の `PodNetnsDialer`）が行う。REPAIR-5）。待ちは持たない。
 //! 非 Linux ではモジュールごと提供しない（`netns_holder` の channel と同じ扱い）。
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};

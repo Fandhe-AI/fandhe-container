@@ -1,228 +1,78 @@
-//! UDS（Unix domain socket）のサーバー側トランスポート（TASK-13.2.1・IO-1・#820）。
+//! UDS（Unix domain socket）のサーバー側トランスポート（TASK-13.2.1・IO-1）。
 //!
-//! [`crate::transport`] が定めるトランスポート抽象（[`FrameSender`]・
-//! [`FrameReceiver`]）の、具象実装の 1 つ目（REPAIR-3: `transport` モジュールは
-//! 具象実装を持たないと明記していたが、本タスクで Linux / macOS 向けの UDS
-//! サーバー側を追加した）。[`crate::writeback::serve_connection`]
-//! （TASK-13.2.2・#822）がこの上にバッチ書き込み・ACK 返却を積んでおり、
-//! 本モジュールは「1 本の接続でフレームを送受信できること」までを提供する。
+//! [`crate::transport`] の抽象（[`FrameSender`]・[`FrameReceiver`]）の Linux / macOS 向け具象実装（REPAIR-3）で、
+//! 1 本の接続でのフレーム送受信までを提供する（バッチ書き込み・ACK 返却は [`crate::writeback::serve_connection`]。
+//! TASK-13.2.2）。[`UdsServer::accept`] は期限付きの 1 回分だけで（REPAIR-5）、受付ループと同時接続数の上限は
+//! 呼び出し側が決める。
 //!
-//! # 受付ループの組み方（呼び出し側の責務）
+//! # 観測・受信上限（REPAIR-4・REPAIR-5）
 //!
-//! std だけでは `UnixListener::accept()` を無期限に待たずに済ませられないため
-//! （REPAIR-5: 相手の応答を待つ処理には必ずタイムアウトを設ける）、
-//! [`UdsServer::accept`] は期限付きの 1 回分の受け付けまでしか提供しない。
-//! 「受け付け → 処理 → 次の受け付け」のループ自体は呼び出し側（TASK-13.2.2 の
-//! サーバー本体）が組み、同時接続数の上限などの運用方針もそちら側で決める
-//! （本 crate は 1 接続の送受信責務のみを負う）。
+//! - [`UdsServer::bind`]・[`UdsServer::accept`] は [`crate::observe::ServerObserver`]（観測しないなら
+//!   [`crate::observe::NoopServerObserver`] を明示）を必須引数で受け、全分岐で最終結果を 1 回通知する。peer credential
+//!   拒否があれば拒否ごとのイベントも出るため、1 回の accept で `on_event` は複数回呼ばれうる。
+//! - bind が受け取る検証済みの [`crate::recv_limits::ReceiveLimits`] を接続へ引き継ぎ、`recv_frame` は本体バッファ確保前の
+//!   検証にそれを使う（`default()` は暗黙に使わない）。
 //!
-//! # 観測（REPAIR-4・REPAIR-5・#820 reviewer/security-auditor 指摘対応）
+//! # peer credential の検証（PLUG-12・SEC-4・SEC-5・security.md）
 //!
-//! [`UdsServer::bind`]・[`UdsServer::accept`] は [`crate::observe::ServerObserver`]
-//! を必須引数として要求する（[`crate::client::PipelineClient::new`] が
-//! [`crate::observe::SendObserver`] を必須にするのと同じ理由。観測しない場合は
-//! 呼び出し元が [`crate::observe::NoopServerObserver`] を明示的に渡す。暗黙の
-//! 既定にはしない）。accept は [`UdsServer`] が構築時に受け取った観測フックへ、
-//! 1 接続内の送受信（[`FrameSender::send_frame`]・[`FrameReceiver::recv_frame`]）は
-//! [`UdsServer::accept`] が受け取る接続ごとの観測フックへ、それぞれ通知する。
-//! 全分岐（成功・各拒否・タイムアウト・poison 済みでの拒否）で最終結果を 1 回通知し、
-//! 通知自体は [`crate::observe::ServerObserver::on_event`] の契約どおり
-//! ブロックする I/O を行わない（[`crate::observe::ServerObserver`] のドキュメント
-//! 参照）。accept 1 回の呼び出しの中で peer credential 拒否（下記「peer
-//! credential の検証」節）が発生した場合は、その都度の拒否イベントに加えて
-//! 最終的な成功・失敗イベントも通知され、1 回の [`UdsServer::accept`] 呼び出しで
-//! 複数回 `on_event` が呼ばれることがある（H1・#820 security-auditor 指摘対応）。
+//! - 条件: accept した接続の接続時点の実効 uid（euid。`crate::sys::peer_uid`。Linux は `SO_PEERCRED`、macOS は
+//!   `getpeereid(2)`）が、bind 時に 1 回だけ取得して保存した自プロセスの実効 uid と一致する
+//!   （`imp::verify_peer_credential`）。
+//! - 不一致・取得失敗（未対応アーキテクチャを含む）: 接続を即座に閉じて拒否する（fail-closed）。エラーコードは
+//!   bind 時の所有者照合と同じ [`IoErrorCode::InvalidArgument`]。user namespace の外の uid は `overflowuid`
+//!   （Linux の既定値 `65534`）として観測され拒否されうる（想定内）。
+//! - 比較対象: uid のみ（gid・pid・user namespace は見ない）。本プロセスから見て同じ uid に写されるプロセス（rootless
+//!   コンテナ内の root 等。SEC-5）は同じ主体として受理する。ソケットのパスをコンテナへマウントしないことが前提で、
+//!   到達できる構成ではこの照合だけでは分離にならない（呼び出し側・マウント構成の責務）。
+//! - 再試行: 1 件の不正な接続で受付ループは止めない。`ConnectionAborted`（相手都合の切断）と peer credential 拒否は
+//!   件数を分けて数え（SEC-4。分離違反の試行を相手都合の切断と混同しない）、それぞれ独立に期限・
+//!   `imp::MAX_ACCEPT_ABORT_RETRIES` で有界に再試行する。件数の加算と通知は期限切れの判定より先に行う。
+//!   上限超過は相手起因の [`IoErrorCode::Unavailable`]（`Internal` ではない）。
+//! - 通知: 拒否ごとに個別イベント（[`crate::observe::ServerOutcome::RejectedPeerCredential`]。接続元 uid は
+//!   [`crate::observe::ServerEvent::peer_uid`]、累積件数は [`crate::observe::ServerEvent::peer_credential_rejections`]）を
+//!   bind のフックへ即座に出す。永続的な監査ログへの配線は後続 sub-issue（要起票）。
 //!
-//! # 受信上限（[`crate::recv_limits::ReceiveLimits`]。F・#820 codex P1 指摘対応）
+//! # ソケットファイルの権限と片付け（PLUG-12・security.md）
 //!
-//! [`UdsServer::bind`] は検証済みの [`crate::recv_limits::ReceiveLimits`] を
-//! 構築時の必須引数として受け取り、[`UdsServer::accept`] が返す
-//! [`UdsConnection`] へそのまま引き継ぐ。`recv_frame`（`imp::ConnectionInner`）は
-//! この受け取った上限を使い、`ReceiveLimits::default()` を暗黙に使うことはない。
-//! これにより、呼び出し側が [`crate::batch::BatchConfig::with_max_bytes`] 等で
-//! 既定値より小さい上限を設定した場合、その設定が実際の UDS 受信経路（本体
-//! バッファの確保前検証）へ確実に反映される。
+//! - bind 後: パスを再解決する操作（パス経由の chmod 等）も socket の fd 経由の権限変更も行わない（パスの差し替えで
+//!   別ファイルに作用しうる。Linux の `fchmod(2)` は sockfs 側の inode にしか作用せず、macOS ではエラー）。モードは
+//!   bind 時の umask に従い、本モジュールはそれに依存しない。
+//! - 別 uid の遮断は 2 段: (1) bind 前に親ディレクトリを検証（symlink でない・ディレクトリ・`mode & 0o077 == 0`・
+//!   所有者 == 自プロセスの実効 uid。`imp::validate_parent_dir`。パス名での `connect(2)` には親の search 権限が要るため
+//!   owner 以外は到達できない。検証は bind 時の 1 回で、以後 owner 専用に保つのは呼び出し側の責務）、
+//!   (2) accept 時の peer credential 検証。
+//! - 片付け: [`UdsServer`] の [`Drop`]（と bind 失敗時の後始末）が削除するのは、bind 直後に `symlink_metadata` で記録した
+//!   実体（ソケット・所有者 uid・`(dev, ino)`）と削除直前の実体がすべて一致する場合だけ（`imp::SocketFileIdentity`。
+//!   別の listener が bind し直したパスは削除しない）。記録時に自分のソケットと確認できなければ listener を閉じてエラーを
+//!   返し、パス上のファイルは削除しない。検査と削除の間の窓で差し替えられるのは親ディレクトリに書き込める同じ uid か
+//!   root だけで、新たな権限昇格の経路にはならない。
 //!
-//! # peer credential の検証（PLUG-12・security.md「UDS は所有者・権限・
-//! symlink を検証してから bind し、別 UID からの接続は peer credential 検証で
-//! 切断する」。E・#820 codex P0 指摘対応。H1〜H4・H6・#820 security-auditor
-//! 指摘対応）
+//! # 分割（split。IO-1・REPAIR-5）
 //!
-//! [`UdsServer::accept`] は、accept した接続の相手側の**接続時点の実効 uid
-//! （euid）**（`crate::sys::peer_uid`。Linux は `SO_PEERCRED` が返す
-//! `struct ucred.uid`、macOS は `getpeereid(2)` が返す euid で、どちらも
-//! 「相手プロセスの実 uid」ではなく接続時点の euid を指す。H2・#820
-//! security-auditor 指摘対応）が、[`UdsServer::bind`] の時点で 1 回だけ取得して
-//! 保存した自プロセスの実効 uid（`crate::sys::effective_uid`。accept のたびに
-//! 取り直さない。I2・#820 security-auditor 再監査指摘対応）と一致することを
-//! 確かめる（`imp::verify_peer_credential`。Linux / macOS 限定の非公開関数）。
-//! 接続元が user namespace の外側から見えている場合、namespace 外の uid は
-//! マッピングを持たないため `overflowuid`（Linux の既定値 `65534`）として
-//! 観測されることがあり、実効 uid と一致せず拒否されうる（H2・#820
-//! security-auditor 指摘対応。想定内の fail-closed 挙動であり、正しい uid
-//! マッピングを持つ呼び出し元からの接続を妨げない）。
+//! [`UdsConnection`] は [`SplitTransport`] を実装し、[`UdsSendHalf`]・[`UdsRecvHalf`] へ分けて別スレッドから並行に使える
+//! （契約は [`SplitTransport`] 参照）。
 //!
-//! 比較するのは uid のみで、gid・pid・所属する user namespace は見ない。
-//! したがって、user namespace の中にいても本プロセス側から見て同じ uid に
-//! 写されるプロセス（rootless コンテナ内の root が、本プロセスを実行している
-//! ホストの非特権 uid に写されている場合等。SEC-5）は、本プロセスと同じ主体と
-//! して受理する（I6・#820 security-auditor 再監査指摘対応）。これは、ソケットの
-//! パス（とその親ディレクトリ）をコンテナへマウントしないことを前提にした
-//! 設計であり、コンテナ内のプロセスがソケットへ到達できる構成では
-//! この照合だけでは分離にならない（到達経路を塞ぐのは呼び出し側・マウント
-//! 構成の責務）。
+//! - poison: 両半分で共有（`SharedPoison`）。I/O 前に立っていれば I/O せず `Unavailable`、I/O が `Err` なら poison を立てて
+//!   `shutdown(Both)`、I/O 後に立っていれば結果（受信済みフレームを含む）を捨てて `Unavailable`。
+//! - 観測フック: 両半分で 1 つを共有し、保留キューが満杯なら `(op, kind, outcome, code)` ごとの集約イベント
+//!   （`ServerEvent::coalesced`）へ合算する（REPAIR-4）。drop: 送信側は poison されていなければ `shutdown(Write)`、受信側は何もしない。
+//! - `O_NONBLOCK`（複製した fd と共有）: 受信側の drain モード（`ReadWait`）が nonblocking にするのは macOS で
+//!   `set_read_timeout` が `EINVAL` を返したとき（相手が送受信とも shutdown 済み）だけで、このとき送信は `Unavailable`、
+//!   `WouldBlock` の再試行も期限（REPAIR-5）で打ち切られる。`recv(MSG_DONTWAIT)` への置き換えは `unsafe` を伴うため範囲外（要起票）。
 //!
-//! 不一致・取得失敗（対応していないアーキテクチャを含む）のいずれも拒否し
-//! （fail-closed）、拒否した接続はすぐに閉じる。1 件の不正な接続で受付ループ
-//! 自体は止めない。ただし `ConnectionAborted`（相手都合の切断）と peer
-//! credential 拒否は件数を分けて数え（H1・#820 security-auditor 指摘対応。
-//! SEC-4「分離違反の試行は監査ログに記録する」の対象になる事象を、単なる
-//! 相手都合の切断と混同しないため）、それぞれ独立に期限・
-//! `imp::MAX_ACCEPT_ABORT_RETRIES` の両方で有界に再試行する
-//! （`AcceptAttempt` のドキュメンテーションコメント参照）。件数の加算と
-//! （peer credential 拒否の場合の）観測通知は、期限切れの判定より必ず先に
-//! 行う（H3・#820 security-auditor 指摘対応。期限の直前に起きた拒否も記録に
-//! 残すため）。再試行の上限を超えた場合のエラーコードは、実装バグを示す
-//! `Internal` ではなく、相手に起因する異常を示す
-//! [`IoErrorCode::Unavailable`] を返す（H4・#820 security-auditor 指摘対応）。
+//! # OS 対応・SIGPIPE・範囲外
 //!
-//! peer credential 拒否は、正常な接続が最終的に成立した場合でもそれまでの
-//! 拒否の通知が取り消されないよう、拒否 1 件ごとに個別のイベント
-//! （[`crate::observe::ServerOutcome::RejectedPeerCredential`]）として
-//! [`UdsServer::bind`] で渡した観測フックへ即座に通知する（H1・#820
-//! security-auditor 指摘対応。SEC-4）。既定実装の
-//! [`crate::observe::JsonLinesServerObserver`] は、このイベントを通常イベントと
-//! 別枠の有界な監査枠に積み、あふれた分は捨てずに集約行（件数・最後の接続元
-//! uid）として残す（拒否は黙って失われない。#820 codex P0 指摘対応）。
-//! 永続的な監査ログへの配線は後続 sub-issue（要起票）で行う。累積件数
-//! （[`crate::observe::ServerEvent::peer_credential_rejections`]）は最終的な
-//! Accept の成功・失敗イベントにも載る。取得できた場合の接続元 uid
-//! （[`crate::observe::ServerEvent::peer_uid`]。数値のみで秘密情報を含まない）
-//! も個々の拒否イベントに載る。通知自体は他の観測イベントと同じくブロックする
-//! I/O を行わない契約（モジュール doc「観測」節参照）を守る。拒否時の
-//! エラーコードは新設せず、bind 時の所有者照合（`imp::check_socket_owner`）と
-//! 同じ [`IoErrorCode::InvalidArgument`] を使う。
-//!
-//! # ソケットファイルの権限と片付け（PLUG-12・security.md。J2・J3・#820 codex
-//! P0 / P1 指摘対応）
-//!
-//! [`UdsServer::bind`] は、bind の後にソケットのパスを再解決する操作
-//! （パス経由の chmod 等）を行わない。bind 後にパスや祖先ディレクトリが
-//! 差し替えられた場合、パス経由の操作は symlink の参照先など別のファイルに
-//! サーバープロセスの権限で作用しうるため（J2）。bind した socket の fd 経由で
-//! 権限を変える方法も採らない: Linux では socket fd への `fchmod(2)` は sockfs
-//! 側の inode にしか作用せず、ファイルシステム上のソケットファイル（パスの
-//! inode）のモードは変わらない（#820 で実測: fd 側の `fstat` は `0600` に
-//! 変わるが、パスの `lstat` は umask 由来のモードのまま）。macOS では socket
-//! fd への `fchmod(2)` 自体がエラーになる。
-//!
-//! したがってソケットファイル自体のモードは bind 時の umask に従い（umask
-//! `000` なら `0777` のまま）、本モジュールはそれに依存しない。別 uid の到達を
-//! 遮断するのは次の 2 段で、ソケットファイルのモードではない:
-//!
-//! 1. bind 前に検証する親ディレクトリ（symlink でない・ディレクトリである・
-//!    `mode & 0o077 == 0`・所有者 == 自プロセスの実効 uid。
-//!    `imp::validate_parent_dir`）。パス名での `connect(2)` には親ディレクトリの
-//!    search 権限が要るため、owner 以外はソケットファイルのモードに関係なく
-//!    到達できない。この検証は bind 時点の 1 回だけで、以後も親ディレクトリを
-//!    owner 専用に保つのは所有者（呼び出し側）の責務とする。
-//! 2. accept 時の peer credential 検証（下記「peer credential の検証」節）。
-//!
-//! [`UdsServer`] の [`Drop`]（と bind 失敗時の後始末）がソケットファイルを
-//! 削除するのは、bind 直後に `symlink_metadata` で記録した実体（ソケットで
-//! あること・所有者 uid・`(dev, ino)`）と、削除直前に `symlink_metadata` で
-//! 取り直した実体がすべて一致する場合だけである（J3。`imp::SocketFileIdentity`）。
-//! bind 後に元のパスが unlink され、別の listener が同じパスへ bind した場合でも、
-//! 古い [`UdsServer`] の drop が新しいソケットを削除して接続不能にすることはない。
-//! bind 直後の記録で自分が作ったソケットだと確認できなかった場合（別物に
-//! 差し替わっていた等）は、listener を閉じてエラーを返し、パス上のファイルは
-//! 削除しない。
-//!
-//! 検査（`symlink_metadata`）と削除（`remove_file`）の間には競合の窓が残るが、
-//! この窓でパス上のファイルを差し替えられるのは親ディレクトリ（owner 専用・
-//! 自プロセスの実効 uid が所有）に書き込める主体、すなわち同じ uid か root に
-//! 限られ、それらは窓がなくても同じファイルを直接操作できるため、新たな
-//! 権限昇格の経路にはならない。
-//!
-//! # 分割（split。#1118・IO-1・P1-3・REPAIR-5）
-//!
-//! [`UdsConnection`] は [`SplitTransport`] を実装し、[`UdsSendHalf`]・[`UdsRecvHalf`] へ
-//! 分けて別スレッドから並行に使える（契約の全体は [`SplitTransport`] を参照）。
-//! 実装上の要点:
-//!
-//! - fd は `UnixStream::try_clone` で複製する。poison は `SharedPoison`（内部型）で共有する。
-//!   各呼び出しは (1) I/O の前に共有 poison を確認して立っていれば I/O せず
-//!   `Unavailable`、(2) I/O が `Err` なら poison を立てて `shutdown(Both)`（もう片側で
-//!   ブロック中の read / write を起こし、EOF / EPIPE で速やかに `Unavailable` にする）、
-//!   (3) I/O 完了後に poison を再確認し、立っていれば結果（受信済みフレームを含む）を
-//!   捨てて `Unavailable` を返す（死んだ接続のフレームを上位へ渡さない）。
-//! - 観測フックは両半分で 1 つを `Arc<Mutex<_>>` 共有する（1 接続に 1 フック）。ロックは
-//!   `on_event` の間だけ取り、I/O をまたいで保持しない。ロック保持中の通知は
-//!   有界の保留キューへ積み、保持側が解放時に排出する（欠落させない）。キューが満杯の
-//!   ときは `(op, kind, outcome, code)` ごとの集約イベント（`ServerEvent::coalesced`）へ
-//!   合算し、操作別・結果別の件数と所要時間（最大・合計）を残す（REPAIR-4）。
-//! - 送信側の drop は poison されていなければ `shutdown(Write)`（half-close）を呼ぶ。
-//!   受信側の drop は何もしない。
-//! - **`O_NONBLOCK` 共有の不変条件**: `O_NONBLOCK` は複製した fd と共有される
-//!   （open file description のフラグ）。受信側の drain モード（`ReadWait`）が
-//!   nonblocking に切り替えるのは、macOS で `set_read_timeout` が `EINVAL` を返した
-//!   とき、すなわち相手が送受信とも shutdown 済みと見なせるときだけである。この
-//!   状態の送信は `set_write_timeout` の `EINVAL` か write の EPIPE で直ちに
-//!   `Unavailable` になり、仮に `WouldBlock` で再試行しても期限（REPAIR-5）で
-//!   打ち切られる。`SO_RCVTIMEO` / `SO_SNDTIMEO` は別オプションで互いに干渉しない。
-//!   drain を `recv(MSG_DONTWAIT)` に置き換えて fd の状態を変えない方式は `unsafe` を
-//!   伴うため本件の範囲外（要起票）。
-//!
-//! # OS 対応
-//!
-//! Linux / macOS では [`UdsServer`]・[`UdsConnection`] は実際に UDS を bind・
-//! accept・送受信する。それ以外の OS（Windows）では [`UdsServer::bind`] が
-//! 常に [`IoErrorCode::Unimplemented`] を返し、内部状態は uninhabited な enum
-//! で表すため他のメソッドは呼び出し不能になる（実装済みを装わない。
-//! REPAIR-3）。Windows のトランスポート（`windows-sys` を使った AF_UNIX、または
-//! named pipe）は `windows-sys` の依存承認が必要な別タスクとする。
-//!
-//! # 範囲外（別タスク。要起票）
-//!
-//! ACK フレームの送出・ディスク書き込み・[`crate::batch::BatchBuffer`] との
-//! つなぎ込みは [`crate::writeback::serve_connection`]（TASK-13.2.2・#822）が
-//! 実装済み。本モジュールに残る範囲外は次のとおり:
-//!
-//! - UDS 接続受付ループ（accept → [`crate::writeback::serve_connection`] →
-//!   次の accept）・同時接続数の上限
-//! - [`crate::recv_limits::ReceiveLimits::admit`] の滞留件数
-//!   （`pending_frames`）は本モジュールでは常に `0` を渡す（この層は単一接続
-//!   しか見えないため）。[`crate::writeback::serve_connection`] の write-back は
-//!   同期的（発火したバッチをその場で書き込み・ACK まで終えてから次を受信する）
-//!   で、受信時点の「排出済みだが未書き込み」のキューは常に空になるため、
-//!   この `0` は現行の呼び出し方（1 バッチ完結の同期処理）の下で構造上正確
-//!   （`crates/io/src/writeback.rs` モジュール doc「受信上限」節参照）
-//! - クライアント側の UDS 接続（`connect`）は [`crate::uds_client::UdsClientConnection`]
-//!   （#3165）に実装済み。[`crate::client::PipelineClient`] の型つき API（Create / Close /
-//!   Nack の処理）との本番結合の残りは #3162
-//! - vsock（microVM）トランスポートは [`crate::vsock`]（#1119）に実装済み（本ファイルの範囲外）
-//! - `path` の直近の親ディレクトリ以外（祖先のパス要素）の symlink 検査は
-//!   行わない（`imp::validate_parent_dir`（Linux / macOS 限定の非公開関数）
-//!   のドキュメンテーションコメント参照）。祖先ディレクトリが bind 後に
-//!   symlink へ差し替えられた場合、[`UdsServer`] の [`Drop`] が呼ぶ
-//!   `imp::cleanup_socket_file`（自分が bind したソケットファイルの自動削除）
-//!   が別のディレクトリのパスを lstat しうるが、これも本タスクの範囲外とする
-//!   （security P2・#820 レビュー指摘。`cleanup_socket_file` は bind 直後に
-//!   記録したソケットの実体〔`(dev, ino)`・所有者 uid〕と一致するファイルしか
-//!   削除しないため、任意のファイルや別の主体のソケットを消す経路にはならない。
-//!   上記「ソケットファイルの権限と片付け」節参照）
-//! - macOS の ACL（Access Control List）は `st_mode` のパーミッションビット
-//!   検査の対象外であり、`imp::validate_parent_dir` の owner 専用チェックを
-//!   ACL で上書きされていても検出できない（security Low・#820 レビュー指摘。
-//!   POSIX パーミッションのみを信頼境界として扱う既定方針は他の crate と共通）
-//!
-//! # SIGPIPE の前提
-//!
-//! Rust の実行時環境（バイナリ・テストハーネス双方）は SIGPIPE を無視するよう
-//! 設定しているため、切断済みの相手への書き込みは（プロセスを終了させずに）
-//! `BrokenPipe` エラーとして観測でき、本実装はそれを
-//! [`IoErrorCode::Unavailable`] へ変換する。本 library を Rust 以外の実行時
-//! から使う場合はこの前提が崩れうるため範囲外とする。
+//! - Windows 等: [`UdsServer::bind`] は常に [`IoErrorCode::Unimplemented`]（REPAIR-3）。Windows のトランスポートは
+//!   `windows-sys` の依存承認が要る別タスク（要起票）。
+//! - SIGPIPE: Rust の実行時環境は無視するため、切断済みの相手への書き込みは [`IoErrorCode::Unavailable`] に変換する
+//!   （Rust 以外の実行時から使う場合はこの前提が崩れうるため範囲外）。
+//! - 範囲外: UDS 接続受付ループ・同時接続数の上限。`ReceiveLimits::admit` の滞留件数（`pending_frames`）は常に `0`
+//!   （単一接続しか見えず、write-back が同期的で未書き込みキューが常に空のため。`crates/io/src/writeback.rs`「受信上限」節）。
+//!   [`crate::client::PipelineClient`] の型つき API（Create / Close / Nack の処理）との本番結合の残りは #3162
+//!   （クライアント側は [`crate::uds_client::UdsClientConnection`]、vsock は [`crate::vsock`] に実装済み）。
+//! - 範囲外（検査）: 祖先のパス要素の symlink（`imp::validate_parent_dir` 参照。差し替えられても `imp::cleanup_socket_file` は
+//!   記録した実体と一致するファイルしか削除しない）。macOS の ACL は `st_mode` 検査の対象外で、owner 専用チェックを
+//!   上書きされても検出できない（POSIX パーミッションのみを信頼境界とする方針は他の crate と共通）。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -251,12 +101,10 @@ pub(crate) struct RecvAttempt {
 /// （[`crate::observe::ServerEvent::accept_aborted_retries`]・
 /// [`crate::observe::ServerEvent::peer_credential_rejections`] に必要）を
 /// 添えて呼び出し元（[`UdsServer::accept`]）へ持ち帰るための非公開型
-/// （TASK-13.2.1・#820・reviewer 指摘対応。REPAIR-4）。`imp` モジュールの外へ
-/// OS 固有型を漏らさないため、`C` は `imp::ConnectionInner` を指す型引数
-/// として使う。
+/// （REPAIR-4）。`imp` モジュールの外へ OS 固有型を漏らさないため、`C` は
+/// `imp::ConnectionInner` を指す型引数として使う。
 ///
-/// 再試行には 2 種類あり（E・#820 codex P0 指摘対応で追加）、件数は別々に
-/// 数える（H1・#820 security-auditor 指摘対応。SEC-4「分離違反の試行は
+/// 再試行には 2 種類あり、件数は別々に数える（SEC-4「分離違反の試行は
 /// 監査ログに記録する」の対象になる peer credential 拒否と、単なる相手都合の
 /// 切断を混同しないため）: 相手が accept 完了前に切断した場合
 /// （`ConnectionAborted`）は [`Self::aborted_retries`]、accept 自体は完了した
@@ -277,8 +125,7 @@ struct AcceptAttempt<C> {
 /// （ソケットであること・所有者 uid・`(dev, ino)`）であること」を
 /// `symlink_metadata` で確かめ、一致しなければ削除しない（任意のファイルや、
 /// 同じパスへ後から bind された別の listener のソケットを消す経路を作らない
-/// ため。security.md・J3・#820 codex P1 指摘対応。モジュール doc「ソケット
-/// ファイルの権限と片付け」節参照）。
+/// ため。security.md。モジュール doc「ソケットファイルの権限と片付け」節参照）。
 ///
 /// `O: ServerObserver` は [`Self::bind`] が受け取る必須の観測フックで、
 /// [`Self::accept`] のイベント（[`crate::observe::ServerOp::Accept`]）を
@@ -286,7 +133,7 @@ struct AcceptAttempt<C> {
 ///
 /// `limits`（[`crate::recv_limits::ReceiveLimits`]）は [`Self::bind`] が受け取る
 /// 必須引数で、[`Self::accept`] が返す各 [`UdsConnection`] へそのまま引き継がれる
-/// （モジュール doc「受信上限」節参照。F・#820 codex P1 指摘対応）。
+/// （モジュール doc「受信上限」節参照）。
 pub struct UdsServer<O: ServerObserver> {
     inner: imp::ServerInner,
     observer: O,
@@ -314,18 +161,16 @@ impl<O: ServerObserver> UdsServer<O> {
     /// （bind で作られるソケットファイルの所有者になる uid）と親ディレクトリの
     /// 所有者を照合し（PLUG-12・`imp::check_socket_owner`。Linux / macOS 限定の
     /// 非公開関数）、不一致ならソケットファイルを作らずに
-    /// [`IoErrorCode::InvalidArgument`] で拒否する（I1・#820 security-auditor
-    /// 再監査指摘対応）。このとき取得した実効 uid は保存し、[`Self::accept`] の
-    /// peer credential 照合の基準にする（モジュール doc「peer credential の
-    /// 検証」節参照）。
+    /// [`IoErrorCode::InvalidArgument`] で拒否する。このとき取得した実効 uid は
+    /// 保存し、[`Self::accept`] の peer credential 照合の基準にする
+    /// （モジュール doc「peer credential の検証」節参照）。
     ///
     /// bind 後に行うのは、作成したソケットファイルの実体の記録と listener の
     /// 非ブロッキング化のみで、bind 後にソケットのパスを再解決して権限を
-    /// 変える操作は行わない（J2・#820 codex P0 指摘対応。下記「ソケット
-    /// ファイルのモード」節）。実体の記録（bind 直後の `symlink_metadata` で、
-    /// ソケットであること・所有者 uid が上記の実効 uid と一致することを確かめ、
-    /// `(dev, ino)` を保存する。J3・#820 codex P1 指摘対応）に失敗した場合は、
-    /// 自分が作ったと確認できないためパス上のファイルを削除せず、listener を
+    /// 変える操作は行わない（下記「ソケットファイルのモード」節）。実体の記録
+    /// （bind 直後の `symlink_metadata` で、ソケットであること・所有者 uid が
+    /// 上記の実効 uid と一致することを確かめ、`(dev, ino)` を保存する）に失敗した
+    /// 場合は、自分が作ったと確認できないためパス上のファイルを削除せず、listener を
     /// 閉じてエラーを返す（`symlink_metadata` 自体の失敗は
     /// [`IoErrorCode::Internal`]、ソケットでない・所有者 uid が異なる場合は
     /// 所有者照合と同じ [`IoErrorCode::InvalidArgument`]）。非ブロッキング化に
@@ -333,9 +178,8 @@ impl<O: ServerObserver> UdsServer<O> {
     /// ファイルを片付けてから（`imp::cleanup_socket_file`）エラーを返す。
     ///
     /// `limits` は [`Self::accept`] が返す各接続の `recv_frame` が使う受信上限で、
-    /// 必須引数である（モジュール doc「受信上限」節参照。F・#820 codex P1
-    /// 指摘対応。既定の上限で良い場合は呼び出し元が
-    /// [`crate::recv_limits::ReceiveLimits::default`] を明示的に渡す）。
+    /// 必須引数である（モジュール doc「受信上限」節参照。既定の上限で良い場合は
+    /// 呼び出し元が [`crate::recv_limits::ReceiveLimits::default`] を明示的に渡す）。
     ///
     /// `observer` は [`Self::accept`] が通知する Accept イベントの送り先で、
     /// 必須引数である（観測しない場合は [`crate::observe::NoopServerObserver`]
@@ -343,20 +187,14 @@ impl<O: ServerObserver> UdsServer<O> {
     /// [`crate::observe::ServerOp`] に含まれないため観測イベントを発生させず、
     /// 失敗時は `observer` を保持せずそのまま破棄する（bind 失敗はこの層より
     /// 前の入力検証であり、accept・送受信のような繰り返し呼ばれる操作ではない
-    /// ため。#820 レビュー指摘）。
+    /// ため）。
     ///
-    /// # ソケットファイルのモード（J2・#820 codex P0 指摘対応）
-    /// ソケットファイル自体のモードは bind 時の umask に従い、本関数は変更
-    /// しない（umask `000` なら `0777` のまま）。以前は bind 後にパス経由で
-    /// `0600` へ chmod していたが、bind 後にパスや祖先ディレクトリを差し替え
-    /// られると symlink の参照先など別のファイルのモードを変えうるため廃止した。
-    /// socket fd 経由の `fchmod(2)` は、Linux では sockfs 側の inode にしか
-    /// 作用せずパスの inode のモードを変えず（#820 で実測）、macOS では
-    /// エラーになるため代替にならない。別 uid の到達は、bind 前に検証した
-    /// 親ディレクトリ（owner 専用・自プロセスの実効 uid が所有。パス名での
-    /// 接続には親ディレクトリの search 権限が要る）と、[`Self::accept`] の
-    /// peer credential 検証で遮断する（モジュール doc「ソケットファイルの権限と
-    /// 片付け」節参照）。
+    /// # ソケットファイルのモード
+    /// ソケットファイル自体のモードは bind 時の umask に従い、本関数は変更しない
+    /// （umask `000` なら `0777` のまま）。bind 後にパス経由・fd 経由のどちらでも
+    /// chmod しない理由と、別 uid の到達を遮断する 2 段の検証（親ディレクトリの検証と
+    /// [`Self::accept`] の peer credential 検証）はモジュール doc「ソケットファイルの
+    /// 権限と片付け」節参照。
     pub fn bind(path: &Path, limits: ReceiveLimits, observer: O) -> Result<Self, IoError> {
         Ok(Self {
             inner: imp::ServerInner::bind(path)?,
@@ -371,14 +209,14 @@ impl<O: ServerObserver> UdsServer<O> {
     /// （REPAIR-5: 無期限にブロックしない）。呼び出し側は次の接続を待つために
     /// 再度この関数を呼ぶ（受付ループはこのモジュールの外で組む）。
     ///
-    /// # 期限の判定位置（REPAIR-5・K1・K2・#820 codex P1 指摘対応）
+    /// # 期限の判定位置（REPAIR-5）
     /// 期限は listen キューから接続を取り出す前（毎回の再試行を含む）と、peer
     /// credential の照合を通過して接続を返す直前の両方で判定する。期限を過ぎて
     /// から取り出しを始めることはなく、取り出し・照合の間に期限を過ぎた接続は
     /// 閉じて（クライアント側は EOF を読む）`Timeout` を返す（成功を返した後の
     /// 接続は呼び出し元の責任になるため、期限内に返せる接続だけを返す）。
     ///
-    /// # 返す `Unavailable` の意味（I7・#820 security-auditor 再監査指摘対応）
+    /// # 返す `Unavailable` の意味
     /// 本関数が [`IoErrorCode::Unavailable`] を返すのは、1 回の呼び出しの中で
     /// `ConnectionAborted` または peer credential 拒否が再試行上限
     /// （`imp::MAX_ACCEPT_ABORT_RETRIES`）を超えた場合で、不正・無効な接続が
@@ -387,7 +225,7 @@ impl<O: ServerObserver> UdsServer<O> {
     /// 継続できる。受付ループ自体の組み方は後続 sub-issue〔要起票〕の扱い）。
     /// これに対し、
     /// [`UdsConnection`] の送受信が返す `Unavailable` は、その接続が poison 済み
-    /// （P1-3）で以後使えないことを示し、再接続が必要になる。
+    /// で以後使えないことを示し、再接続が必要になる。
     ///
     /// `conn_observer` は返す [`UdsConnection`] が送受信イベント
     /// （[`crate::observe::ServerOp::Recv`]・[`crate::observe::ServerOp::Send`]）を
@@ -413,8 +251,8 @@ impl<O: ServerObserver> UdsServer<O> {
     /// `imp::verify_peer_credential`）を渡す。照合を差し替えた
     /// `imp::ServerInner::accept_with` を渡すのは `imp` のテスト（`#[cfg(test)]`）
     /// だけで、拒否 1 件ごとの通知から最終イベントまでの配線を実際のソケットで
-    /// 確かめるために使う（I4・#820 security-auditor 再監査指摘対応。SEC-4・
-    /// PLUG-12）。本関数は非公開のため、差し替えの経路が crate 外へ漏れることはない。
+    /// 確かめるために使う（SEC-4・PLUG-12）。本関数は非公開のため、差し替えの
+    /// 経路が crate 外へ漏れることはない。
     fn accept_via<C, F>(
         &mut self,
         conn_observer: C,
@@ -430,11 +268,10 @@ impl<O: ServerObserver> UdsServer<O> {
         let started = Instant::now();
         // `observer` と `self.inner` は互いに素なフィールドの借用のため、
         // `inner_accept` へ渡すクロージャの中で `observer` を
-        // 可変借用しても衝突しない（H1・#820 security-auditor 指摘対応。
-        // peer credential 拒否の都度、`imp` 層のループから観測フックへ
-        // 個別に通知するための経路。`&mut dyn FnMut` はブロックしない・
-        // 借用は呼び出しの間だけという `ServerObserver::on_event` の契約を
-        // そのまま伝播する）。
+        // 可変借用しても衝突しない（peer credential 拒否の都度、`imp` 層の
+        // ループから観測フックへ個別に通知するための経路。`&mut dyn FnMut` は
+        // ブロックしない・借用は呼び出しの間だけという
+        // `ServerObserver::on_event` の契約をそのまま伝播する）。
         let observer = &mut self.observer;
         let attempt = inner_accept(&self.inner, &mut |event: &ServerEvent<'_>| {
             observer.on_event(event);
@@ -502,14 +339,14 @@ impl<O: ServerObserver> UdsServer<O> {
 /// [`crate::transport::FrameTransport`] にもなる）、単一スレッドで `&mut self`
 /// を使う前提とする（`transport` モジュールの契約どおり。送信側・受信側を別スレッドで
 /// 並行に使う場合は [`SplitTransport::split`] で [`UdsSendHalf`]・[`UdsRecvHalf`] へ
-/// 分ける。#1118）。
+/// 分ける）。
 ///
 /// `send_frame` / `recv_frame` のいずれかが一度でも `Err` を返すと以後
-/// [`IoErrorCode::Unavailable`] を返し続ける（P1-3・REPAIR-5・REPAIR-6。
+/// [`IoErrorCode::Unavailable`] を返し続ける（REPAIR-5・REPAIR-6。
 /// `FrameHeader` に同期マーカーがなく、送受信途中のエラー後はフレーム境界を
 /// 復元できないため接続を再利用しない）。
 ///
-/// # 期限の判定位置（REPAIR-5・K2・#820）
+/// # 期限の判定位置（REPAIR-5）
 /// `send_frame` / `recv_frame` は 1 回ごとの read / write を始める前に必ず期限を
 /// 判定し（期限後に I/O を始めない）、各 read / write の待ちも残り時間を上限に
 /// する。期限内に始めた最後の read / write が期限をわずかに（ソケットの
@@ -526,7 +363,7 @@ impl<O: ServerObserver> UdsServer<O> {
 ///
 /// `limits` は [`UdsServer::bind`] で渡された受信上限をそのまま引き継いだもので、
 /// `recv_frame` が本体バッファ確保前の受理判定（`ReceiveLimits::admit`）に使う
-/// （モジュール doc「受信上限」節参照。F・#820 codex P1 指摘対応）。
+/// （モジュール doc「受信上限」節参照）。
 pub struct UdsConnection<C: ServerObserver> {
     inner: imp::ConnectionInner,
     poisoned: bool,
@@ -538,7 +375,7 @@ pub struct UdsConnection<C: ServerObserver> {
 impl<C: ServerObserver> UdsConnection<C> {
     /// 接続済み（blocking・peer 照合済み）の `stream` から、クライアント側の
     /// [`UdsConnection`] を作る（[`crate::uds_client::UdsClientConnection::connect`] 専用。
-    /// IO-1・#3165）。受信してよい種別は応答系（`Ack`・`FlushAck`・`Nack`）のみ。
+    /// IO-1）。受信してよい種別は応答系（`Ack`・`FlushAck`・`Nack`）のみ。
     pub(crate) fn from_client_stream(
         stream: std::os::unix::net::UnixStream,
         observer: C,
@@ -567,7 +404,7 @@ impl<C: ServerObserver> UdsConnection<C> {
 }
 
 /// bind 前の親ディレクトリ検査（symlink でない・ディレクトリ・`0o077` なし・所有者一致）を
-/// クライアントの接続前検査へ共有する（サーバーの bind と同じ基準。IO-1・PLUG-12・#3165）。
+/// クライアントの接続前検査へ共有する（サーバーの bind と同じ基準。IO-1・PLUG-12）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn validate_socket_parent_dir(path: &Path, effective_uid: u32) -> Result<(), IoError> {
     imp::validate_parent_dir(path, effective_uid)
@@ -585,7 +422,7 @@ impl<C: ServerObserver> core::fmt::Debug for UdsConnection<C> {
 
 impl<C: ServerObserver> UdsConnection<C> {
     /// `send_frame` / `recv_frame` の結果を見て poison 状態を更新する
-    /// （P1-3 の契約を守る箇所をここ 1 か所に集約する）。
+    /// （poison 契約を守る箇所をここ 1 か所に集約する）。
     fn poison_on_err<T>(&mut self, result: Result<T, IoError>) -> Result<T, IoError> {
         if result.is_err() {
             self.poisoned = true;
@@ -594,15 +431,15 @@ impl<C: ServerObserver> UdsConnection<C> {
     }
 
     /// 成功イベントを観測フックへ通知する（`send_frame`・`recv_frame` の成功
-    /// 分岐で共有。TASK-13.2.1・#820。REPAIR-4）。
+    /// 分岐で共有。TASK-13.2.1・REPAIR-4）。
     fn notify_success(&mut self, op: ServerOp, kind: Option<FrameKind>, latency: Duration) {
         emit_success(&mut self.observer, op, kind, latency);
     }
 
     /// 失敗イベントを観測フックへ通知する（`send_frame`・`recv_frame` の失敗
     /// 分岐で共有。`outcome` は呼び出し元が [`ServerOutcome::RejectedPoisoned`]
-    /// （P1-3 の poison 拒否）と [`ServerOutcome::Failure`]（それ以外）を選ぶ。
-    /// TASK-13.2.1・#820。REPAIR-4）。
+    /// （poison 拒否）と [`ServerOutcome::Failure`]（それ以外）を選ぶ。
+    /// TASK-13.2.1・REPAIR-4）。
     fn notify_failure(
         &mut self,
         op: ServerOp,
@@ -665,7 +502,7 @@ pub(crate) fn emit_failure<C: ServerObserver>(
 }
 
 /// 送受信のイベントを組み立てて `observer` へ通知する共通部（accept 専用の欄は常に
-/// 0 / `None`。`coalesced` は保留キューの集約値を出すときだけ `Some`。#1118）。
+/// 0 / `None`。`coalesced` は保留キューの集約値を出すときだけ `Some`）。
 fn emit_event<C: ServerObserver>(
     observer: &mut C,
     op: ServerOp,
@@ -689,7 +526,7 @@ fn emit_event<C: ServerObserver>(
     });
 }
 
-/// poison 済み接続への呼び出しに返すエラー（P1-3）。
+/// poison 済み接続への呼び出しに返すエラー。
 pub(crate) fn unavailable_after_poison() -> IoError {
     IoError::new(
         IoErrorCode::Unavailable,
@@ -797,7 +634,7 @@ impl OwnedServerEvent {
     }
 }
 
-/// 保留キューがあふれた操作を集約するキー（REPAIR-4・#1118）。操作別・結果別の件数を
+/// 保留キューがあふれた操作を集約するキー（REPAIR-4）。操作別・結果別の件数を
 /// 復元できる粒度（`op`・`kind`・`outcome`・エラーコード）にする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CoalesceKey {
@@ -981,7 +818,7 @@ impl<C: ServerObserver> Drop for SharedObserverInner<C> {
     }
 }
 
-/// 分割後の両半分が共有する観測フック（#1118。1 接続に 1 フックの意味論を保つ）。
+/// 分割後の両半分が共有する観測フック（1 接続に 1 フックの意味論を保つ）。
 ///
 /// ロックは `on_event` / [`Self::with`] の間だけ取り、I/O をまたいで保持しない
 /// （両半分の間でデッドロックしない）。他方のスレッドが panic してロックが poison
@@ -1027,7 +864,7 @@ impl<C: ServerObserver> SharedObserver<C> {
     ///
     /// 順序は 欠落サマリ → 集約値 → キュー本体。集約値はキュー本体より時系列では
     /// 後だが、フック側の上限（`JsonLinesServerObserver` の既定 1024 行 = キュー上限）で
-    /// 捨てられないよう先に適用する（サマリ先行と同じ理由。PRRT_kwDOUq78ts6m7eEo）。
+    /// 捨てられないよう先に適用する（サマリ先行と同じ理由）。
     /// 集約値は呼び出し時点の表を丸ごと取り出して適用する（`MAX_COALESCED_KEYS` 件以下）。
     ///
     /// キュー本体は最大 `budget` 件で打ち切る（並行して通知が積まれ続けても 1 回の排出が
@@ -1186,7 +1023,7 @@ pub(crate) fn notify_failure<C: ServerObserver>(
     );
 }
 
-/// [`SplitTransport::split`] が返す送信側（#1118・IO-1・P1-3）。
+/// [`SplitTransport::split`] が返す送信側（IO-1）。
 ///
 /// [`UdsConnection`] の複製 fd を持つ。契約は [`SplitTransport`] とモジュール doc
 /// 「分割」節を参照。drop 時、poison されていなければ書き込み側を half-close する。
@@ -1196,7 +1033,7 @@ pub struct UdsSendHalf<C: ServerObserver> {
     observer: SharedObserver<C>,
 }
 
-/// [`SplitTransport::split`] が返す受信側（#1118・IO-1・P1-3）。
+/// [`SplitTransport::split`] が返す受信側（IO-1）。
 ///
 /// [`UdsConnection`] が持っていた `ReceiveLimits`（TASK-13.4）をそのまま引き継ぎ、
 /// 本体バッファ確保前の受理判定も分割前と同じ。
@@ -1456,42 +1293,39 @@ mod imp {
         /// bind 時点で 1 回だけ取得した自プロセスの実効 uid
         /// （`crate::sys::effective_uid`）。bind 前の親ディレクトリ所有者との照合
         /// （[`check_socket_owner`]）と、accept ごとの peer credential 照合
-        /// （[`verify_peer_credential`]）の比較基準を同じ値に固定する（I1・I2・
-        /// #820 security-auditor 再監査指摘対応。bind 後に `seteuid` 等で実効 uid が
-        /// 変わっても、照合の基準は bind したときの主体のまま変わらない）。
+        /// （[`verify_peer_credential`]）の比較基準を同じ値に固定する（bind 後に
+        /// `seteuid` 等で実効 uid が変わっても、照合の基準は bind したときの主体の
+        /// まま変わらない）。
         effective_uid: u32,
-        /// bind 直後に記録したソケットファイルの実体（J3・#820 codex P1 指摘
-        /// 対応）。[`Drop`] の [`cleanup_socket_file`] は、パス上のファイルが
-        /// これと一致する場合だけ削除する。
+        /// bind 直後に記録したソケットファイルの実体。[`Drop`] の
+        /// [`cleanup_socket_file`] は、パス上のファイルがこれと一致する場合だけ
+        /// 削除する。
         socket_identity: SocketFileIdentity,
     }
 
     impl ServerInner {
         pub(super) fn bind(path: &Path) -> Result<Self, IoError> {
-            // I1・#820 security-auditor 再監査指摘対応: 実効 uid と親ディレクトリの
-            // 所有者の照合は bind より前（`validate_parent_dir` の中）で行い、
-            // 不一致なら何も作らずに拒否する。以前は bind 後に照合していたため、
-            // 不一致時に作成済みのソケットファイルを `cleanup_socket_file`
-            // （stat → unlink の 2 段階）で消す必要があり、その間に親ディレクトリを
-            // symlink へ差し替えられると意図しないパスを unlink しうる TOCTOU が
-            // あった（特に root 実行時）。
+            // 実効 uid と親ディレクトリの所有者の照合は bind より前
+            // （`validate_parent_dir` の中）で行い、不一致なら何も作らずに拒否する。
+            // bind 後の照合だと、作成済みのソケットファイルを `cleanup_socket_file`
+            // （stat → unlink の 2 段階）で消す間に親ディレクトリを symlink へ
+            // 差し替えられ、意図しないパスを unlink しうる（TOCTOU。特に root 実行時）。
             let effective_uid = crate::sys::effective_uid();
             validate_parent_dir(path, effective_uid)?;
             reject_existing_path(path)?;
 
             let listener = UnixListener::bind(path).map_err(map_bind_error)?;
 
-            // J3・#820 codex P1 指摘対応: bind 直後にパス上のファイルの実体を
-            // 記録する。自分が作ったソケットだと確認できなければ、パス上の
-            // ファイルは削除せず（`cleanup_socket_file` を呼ばない）、`listener`
-            // をこのスコープの終わりで閉じてエラーを返す。
+            // bind 直後にパス上のファイルの実体を記録する。自分が作ったソケットと
+            // 確認できなければ、パス上のファイルは削除せず（`cleanup_socket_file`
+            // を呼ばない）、`listener` をこのスコープの終わりで閉じてエラーを返す。
             let socket_identity = SocketFileIdentity::capture(path, effective_uid)?;
 
             // bind 後の後始末（nonblocking 化）が失敗したら、記録した実体と
             // 一致する場合に限り作成済みのソケットファイルを片付けてからエラーを
             // 返す（後始末自体の失敗は握りつぶし、元のエラーを優先して返す。
-            // cleanup_socket_file 参照）。J2・#820 codex P0 指摘対応で、bind 後に
-            // パスを再解決して権限を変える操作（旧 `0600` への chmod）は廃止した。
+            // cleanup_socket_file 参照）。bind 後にパスを再解決して権限を変える
+            // 操作は行わない。
             if let Err(err) = finish_bind(&listener) {
                 cleanup_socket_file(path, &socket_identity);
                 return Err(err);
@@ -1513,17 +1347,15 @@ mod imp {
         /// 回数（[`crate::observe::ServerEvent::accept_aborted_retries`] の
         /// 出どころ）と peer credential 拒否により再試行した回数
         /// （[`crate::observe::ServerEvent::peer_credential_rejections`] の
-        /// 出どころ。H1・#820 security-auditor 指摘対応）を必ず添える（成功・
-        /// タイムアウト・retry 上限超過のいずれでも。TASK-13.2.1・#820・
-        /// reviewer 指摘対応。REPAIR-4）。
+        /// 出どころ）を必ず添える（成功・タイムアウト・retry 上限超過のいずれ
+        /// でも。TASK-13.2.1・REPAIR-4）。
         ///
         /// `on_event` は peer credential 拒否の都度、個別のイベントを通知する
-        /// ための呼び出し先（H1・#820 security-auditor 指摘対応。SEC-4「分離
-        /// 違反の試行は監査ログに記録する」）。`crate::observe::ServerObserver::
-        /// on_event` と同じ契約（ブロックする I/O をしない・借用は呼び出しの
-        /// 間だけ有効）を守ることは呼び出し元（[`super::UdsServer::accept`]）の
-        /// 責務であり、本関数はその契約を満たす `on_event` を受け取る前提で
-        /// 動く。
+        /// ための呼び出し先（SEC-4「分離違反の試行は監査ログに記録する」）。
+        /// `crate::observe::ServerObserver::on_event` と同じ契約（ブロックする
+        /// I/O をしない・借用は呼び出しの間だけ有効）を守ることは呼び出し元
+        /// （[`super::UdsServer::accept`]）の責務であり、本関数はその契約を満たす
+        /// `on_event` を受け取る前提で動く。
         pub(super) fn accept(
             &self,
             timeout: IoTimeout,
@@ -1533,7 +1365,7 @@ mod imp {
         }
 
         /// [`Self::accept`] の本体。peer credential の照合を `verify` として
-        /// 受け取る（I4・#820 security-auditor 再監査指摘対応。SEC-4・PLUG-12）。
+        /// 受け取る（SEC-4・PLUG-12）。
         ///
         /// 非公開（`imp` の外からは呼べない）で、本番の呼び出し元は
         /// [`Self::accept`] だけであり、そこでは常に固定の
@@ -1553,14 +1385,12 @@ mod imp {
             let mut abort_retries = 0u32;
             let mut credential_rejections = 0u32;
             loop {
-                // K2・#820 codex P1 指摘対応（REPAIR-5）: 次の accept を始める前に
-                // 期限を判定する。WouldBlock・ConnectionAborted・peer credential
-                // 拒否の各経路の `sleep` が期限をまたいだ場合に、期限後に listen
-                // キューから接続を取り出して（下の成功経路の判定で）閉じるだけに
-                // なるのを避け、その接続をキューに残したまま `Timeout` を返す。
-                // 初回は `deadline` を計算した直後のため、ごく短い timeout でない
-                // 限り通過する（通過しなくても `Timeout` を返すだけで、接続は
-                // キューに残る）。
+                // 次の accept を始める前に期限を判定する（REPAIR-5）。WouldBlock・
+                // ConnectionAborted・peer credential 拒否の各経路の `sleep` が期限を
+                // またいだ場合に、期限後に listen キューから接続を取り出して閉じる
+                // だけになるのを避け、その接続をキューに残したまま `Timeout` を返す。
+                // 初回は `deadline` を計算した直後のため通る（通らなくても `Timeout`
+                // を返すだけで、接続はキューに残る）。
                 if Instant::now() >= deadline {
                     return super::AcceptAttempt {
                         result: Err(accept_timeout_error()),
@@ -1586,18 +1416,15 @@ mod imp {
                             };
                         }
 
-                        // E・#820 codex P0 指摘対応（PLUG-12・security.md）:
-                        // 接続元の peer credential を検証し、自プロセスの実効
-                        // uid と一致しない（取得自体に失敗した場合を含む）
-                        // 接続は fail-closed で拒否する。1 件の不正な接続で
-                        // 受付ループ全体を止めないため、`ConnectionAborted` とは
-                        // 別のカウンタ・同じ上限（`MAX_ACCEPT_ABORT_RETRIES`）で
-                        // 再試行する（H1・#820 security-auditor 指摘対応。
-                        // `AcceptAttempt` のドキュメンテーションコメント参照）。
+                        // 接続元の peer credential を検証し（PLUG-12・security.md）、
+                        // 自プロセスの実効 uid と一致しない（取得自体に失敗した場合を
+                        // 含む）接続は fail-closed で拒否する。1 件の不正な接続で受付
+                        // ループ全体を止めないため、`ConnectionAborted` とは別のカウンタ・
+                        // 同じ上限（`MAX_ACCEPT_ABORT_RETRIES`）で再試行する
+                        // （`AcceptAttempt` のドキュメンテーションコメント参照）。
                         if let Err(rejection) = verify(&stream, self.effective_uid) {
                             drop(stream);
-                            // H3・#820 security-auditor 指摘対応: 件数の加算・
-                            // 拒否の通知は、期限切れの判定より必ず先に行う
+                            // 件数の加算・拒否の通知は、期限切れの判定より必ず先に行う
                             // （期限の直前に起きた拒否も記録に残すため）。
                             credential_rejections = credential_rejections.saturating_add(1);
                             on_event(&peer_credential_rejection_event(
@@ -1619,23 +1446,21 @@ mod imp {
                                     peer_credential_rejections: credential_rejections,
                                 };
                             }
-                            // H6・#820 security-auditor 指摘対応: WouldBlock・
-                            // ConnectionAborted の経路と同じ理由で、期限内で
-                            // あっても busy-loop せずに一呼吸置いてから再試行
-                            // する（相手が不正な接続を高頻度で繰り返す病的な
-                            // ケースで CPU を使い切らないため）。
+                            // WouldBlock・ConnectionAborted の経路と同じ理由で、期限内で
+                            // あっても busy-loop せずに一呼吸置いてから再試行する（相手が
+                            // 不正な接続を高頻度で繰り返す病的なケースで CPU を使い切らない
+                            // ため）。
                             std::thread::sleep(remaining.min(ACCEPT_POLL_INTERVAL));
                             continue;
                         }
 
-                        // K1・#820 codex P1 指摘対応（REPAIR-5）: 成功経路でも、
-                        // 接続を呼び出し元へ渡す直前に期限を判定する。accept・
-                        // peer credential 照合の間に期限を過ぎた場合は、接続を
-                        // 閉じて（クライアント側は EOF を読む）`Timeout` を返す
-                        // （渡した後は呼び出し元の責任になるため、期限付き受付の
-                        // 契約はここで閉じる）。拒否経路の「件数の加算と通知は
-                        // 期限判定より先」（H3）は上の分岐で済んでおり、ここでは
-                        // 件数を変えずにそのまま添える。
+                        // 成功経路でも、接続を呼び出し元へ渡す直前に期限を判定する
+                        // （REPAIR-5）。accept・peer credential 照合の間に期限を過ぎた
+                        // 場合は、接続を閉じて（クライアント側は EOF を読む）`Timeout` を
+                        // 返す（渡した後は呼び出し元の責任になるため、期限付き受付の
+                        // 契約はここで閉じる）。拒否経路の「件数の加算と通知は期限判定
+                        // より先」は上の分岐で済んでおり、ここでは件数を変えずに
+                        // そのまま添える。
                         if Instant::now() >= deadline {
                             drop(stream);
                             return super::AcceptAttempt {
@@ -1670,10 +1495,9 @@ mod imp {
                         // 自体を終わらせる理由にはならない（REPAIR-5 の趣旨:
                         // 一時的な相手都合で受付が止まらないようにする）。
                         // ただし無期限にリトライしないよう、期限と回数の両方で
-                        // 打ち切る。カウンタは saturating で数える（REPAIR-4・
-                        // #820 レビュー指摘。u32 の桁あふれで別の事象に見えて
-                        // しまわないようにする）。H3・#820 security-auditor
-                        // 指摘対応: 件数の加算は期限切れの判定より必ず先に行う。
+                        // 打ち切る。カウンタは saturating で数える（REPAIR-4。u32 の
+                        // 桁あふれで別の事象に見えてしまわないようにする）。件数の
+                        // 加算は期限切れの判定より必ず先に行う。
                         abort_retries = abort_retries.saturating_add(1);
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if let Some(err) = accept_retry_deadline_or_limit(
@@ -1689,10 +1513,9 @@ mod imp {
                                 peer_credential_rejections: credential_rejections,
                             };
                         }
-                        // WouldBlock と同じ理由で、期限内であっても busy-loop
-                        // せずに一呼吸置いてから再試行する（B4・#820 レビュー
-                        // 指摘。相手が接続の確立と切断を高頻度で繰り返す病的な
-                        // ケースで CPU を使い切らないため）。
+                        // WouldBlock と同じ理由で、期限内であっても busy-loop せずに
+                        // 一呼吸置いてから再試行する（相手が接続の確立と切断を高頻度で
+                        // 繰り返す病的なケースで CPU を使い切らないため）。
                         std::thread::sleep(remaining.min(ACCEPT_POLL_INTERVAL));
                     }
                     Err(e) => {
@@ -1716,7 +1539,7 @@ mod imp {
         }
     }
 
-    /// bind したソケットファイルの実体（J3・#820 codex P1 指摘対応。PLUG-12）。
+    /// bind したソケットファイルの実体（PLUG-12）。
     ///
     /// [`ServerInner::bind`] が bind 直後に [`Self::capture`] で記録し、
     /// [`cleanup_socket_file`] が削除直前に取り直した値と比べる。`(dev, ino)` で
@@ -1724,7 +1547,7 @@ mod imp {
     /// （bind 後に元のパスが unlink され、別の listener が同じパスへ bind した
     /// 場合、その新しいソケットは別の `(dev, ino)` を持つため削除対象にならない）。
     /// socket fd の `fstat` は sockfs 側の inode を返し、パスの inode とは一致
-    /// しないため（#820 で実測）、記録にはパスの `symlink_metadata` を使う。
+    /// しないため（実測）、記録にはパスの `symlink_metadata` を使う。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct SocketFileIdentity {
         dev: u64,
@@ -1785,8 +1608,8 @@ mod imp {
     /// bind 失敗時の後始末から呼ばれる）。削除の直前に `symlink_metadata` で
     /// 取り直した実体が、bind 直後に記録した `expected`（ソケットであること・
     /// `(dev, ino)`・所有者 uid）とすべて一致する場合だけ削除し、一致しなければ
-    /// 何もしない（J3・#820 codex P1 指摘対応。別種のファイルや、同じパスへ
-    /// 後から bind された別の listener のソケットを消さない）。
+    /// 何もしない（別種のファイルや、同じパスへ後から bind された別の
+    /// listener のソケットを消さない）。
     ///
     /// 検査と削除の間の残る競合は、親ディレクトリ（owner 専用・自プロセスの
     /// 実効 uid が所有）に書き込める主体（同じ uid か root）にしか使えない
@@ -1803,12 +1626,11 @@ mod imp {
     /// （[`ServerInner::bind`]）が、記録した実体と一致する場合に限り
     /// ソケットファイルを片付ける。所有者の照合（PLUG-12・[`check_socket_owner`]）
     /// はここではなく bind 前の [`validate_parent_dir`] と bind 直後の
-    /// [`SocketFileIdentity::capture`] で済ませている（I1・J3・#820）。
+    /// [`SocketFileIdentity::capture`] で済ませている。
     ///
-    /// ソケットファイルのパスは受け取らない（J2・#820 codex P0 指摘対応。
-    /// bind 後にパスを再解決して権限を変える操作をしないことを型で保つ。
-    /// 旧実装の `0600` への chmod を廃止した理由は [`super::UdsServer::bind`]
-    /// の「ソケットファイルのモード」節参照）。
+    /// ソケットファイルのパスは受け取らない（bind 後にパスを再解決して権限を
+    /// 変える操作をしないことを型で保つ。chmod しない理由は
+    /// [`super::UdsServer::bind`] の「ソケットファイルのモード」節参照）。
     fn finish_bind(listener: &UnixListener) -> Result<(), IoError> {
         listener.set_nonblocking(true).map_err(|e| {
             IoError::new(
@@ -1825,18 +1647,11 @@ mod imp {
     /// symlink を検証してから bind」）。
     ///
     /// [`validate_parent_dir`] から bind より前に呼ばれ、不一致ならソケット
-    /// ファイルを作る前に拒否する（I1・#820 security-auditor 再監査指摘対応。
-    /// 比べる 2 値はどちらも bind 前に確定しているため、bind 後に照合して
-    /// 作成済みのファイルを片付ける必要がない）。
-    ///
-    /// 第 1 ラウンド（#820）時点では std だけでは実効 uid を直接取得できず
-    /// （`libc`/`nix` の依存承認が必要）、bind 直後のソケットファイルの所有者
-    /// （自分が作成したので実効 uid と一致する）を代理として使っていた。
-    /// `crate::sys::effective_uid`（E・#820 codex P0 指摘対応で追加。`geteuid(2)`
-    /// を FFI で直接呼ぶ `sys` モジュール）を導入したことで、代理を使わず
-    /// 実際の実効 uid を直接比較できるようになった。uid の比較自体は純粋関数に
-    /// 切り出し、実機で別ユーザーを用意できない単体テストからも具体的な uid の
-    /// 組で検証できるようにする（#820 レビュー指摘）。
+    /// ファイルを作る前に拒否する（比べる 2 値はどちらも bind 前に確定しているため、
+    /// bind 後に照合して作成済みのファイルを片付ける必要がない）。実効 uid は
+    /// `crate::sys::effective_uid`（`geteuid(2)` を FFI で直接呼ぶ `sys` モジュール）
+    /// から得る。uid の比較自体は純粋関数に切り出し、実機で別ユーザーを用意できない
+    /// 単体テストからも具体的な uid の組で検証できるようにする。
     fn check_socket_owner(effective_uid: u32, parent_uid: u32) -> Result<(), IoError> {
         if effective_uid != parent_uid {
             return Err(IoError::new(
@@ -1850,10 +1665,9 @@ mod imp {
         Ok(())
     }
 
-    /// [`verify_peer_credential`] の拒否理由（H1・#820 security-auditor 指摘
-    /// 対応）。取得できた場合の接続元 uid（秘密情報を含まない数値）と、拒否の
-    /// 詳細（エラーコード・メッセージ）を両方保持し、呼び出し元
-    /// （[`ServerInner::accept`]）が観測イベント
+    /// [`verify_peer_credential`] の拒否理由。取得できた場合の接続元 uid
+    /// （秘密情報を含まない数値）と、拒否の詳細（エラーコード・メッセージ）を
+    /// 両方保持し、呼び出し元（[`ServerInner::accept`]）が観測イベント
     /// （[`crate::observe::ServerOutcome::RejectedPeerCredential`]）へ個別に
     /// 載せられるようにする。
     struct PeerCredentialRejection {
@@ -1865,25 +1679,23 @@ mod imp {
         error: IoError,
     }
 
-    /// 接続元（`stream`）の peer credential を検証する（E・#820 codex P0
-    /// 指摘対応。PLUG-12・security.md「別 UID からの接続は peer credential
-    /// 検証で切断する」）。
+    /// 接続元（`stream`）の peer credential を検証する（PLUG-12・security.md
+    /// 「別 UID からの接続は peer credential 検証で切断する」）。
     ///
     /// `crate::sys::peer_uid`（Linux は `SO_PEERCRED` が返す
     /// `struct ucred.uid`、macOS は `getpeereid(2)` が返す euid）で接続元の
     /// **接続時点の実効 uid（euid）**を取得し、`expected_uid`（[`ServerInner`] が
     /// bind 時点で取得・保存した自プロセスの実効 uid。accept のたびに
-    /// `geteuid(2)` を取り直さない。I2・#820 security-auditor 再監査指摘対応）と
-    /// 一致するかを
-    /// [`peer_credential_matches`]（純粋関数。単体テスト対象）で判定する（H2・
-    /// #820 security-auditor 指摘対応。「実 uid」ではなく euid である点・
-    /// user namespace の外の uid は `overflowuid` として観測されうる点は
-    /// `server.rs` モジュール doc「peer credential の検証」節参照）。
+    /// `geteuid(2)` を取り直さない）と一致するかを
+    /// [`peer_credential_matches`]（純粋関数。単体テスト対象）で判定する
+    /// （「実 uid」ではなく euid である点・user namespace の外の uid は
+    /// `overflowuid` として観測されうる点は `server.rs` モジュール doc
+    /// 「peer credential の検証」節参照）。
     /// `peer_uid` の取得自体に失敗した場合（対応していないアーキテクチャを
     /// 含む）も、判定不能を「別 UID からの接続」と同じ扱いにして拒否する
     /// （fail-closed）。拒否時のエラーコードは [`check_socket_owner`]（bind 時の
     /// 所有者照合）と同じ [`IoErrorCode::InvalidArgument`] を使い、新しいコードは
-    /// 追加しない（#820 修正計画 E）。
+    /// 追加しない。
     fn verify_peer_credential(
         stream: &UnixStream,
         expected_uid: u32,
@@ -1914,18 +1726,18 @@ mod imp {
 
     /// uid の一致判定のみを担う純粋関数（[`check_socket_owner`] と同じ方針。
     /// 実機で別ユーザーを用意できない単体テストから具体値で検証できるように
-    /// する。E・#820）。
+    /// する）。
     fn peer_credential_matches(peer_uid: u32, expected_uid: u32) -> bool {
         peer_uid == expected_uid
     }
 
-    /// [`PeerCredentialRejection`] から観測イベントを組み立てる（H1・#820
-    /// security-auditor 指摘対応。SEC-4）。純粋関数として切り出し、別 uid の
-    /// 接続を実機で作れなくても具体値でテストできるようにする
-    /// （[`peer_credential_matches`] と同じ方針）。`peer_credential_rejections`
-    /// は呼び出し元（[`ServerInner::accept`]）が管理する累積件数
-    /// （[`crate::observe::ServerEvent::peer_credential_rejections`]）をそのまま
-    /// 渡す。
+    /// [`PeerCredentialRejection`] から観測イベントを組み立てる（SEC-4）。
+    /// 純粋関数として切り出し、別 uid の接続を実機で作れなくても具体値で
+    /// テストできるようにする（[`peer_credential_matches`] と同じ方針）。
+    /// `peer_credential_rejections` は呼び出し元（[`ServerInner::accept`]）が
+    /// 管理する累積件数
+    /// （[`crate::observe::ServerEvent::peer_credential_rejections`]）を
+    /// そのまま渡す。
     fn peer_credential_rejection_event(
         rejection: &PeerCredentialRejection,
         peer_credential_rejections: u32,
@@ -1955,16 +1767,14 @@ mod imp {
     /// （security.md の UDS 観点。fail-closed）。あわせて、親ディレクトリの
     /// 所有者が `effective_uid`（bind するプロセスの実効 uid）と一致することを
     /// [`check_socket_owner`] で確かめる（PLUG-12）。いずれも bind より前に
-    /// 行い、失敗した場合は何も作らずに拒否する（I1・#820 security-auditor
-    /// 再監査指摘対応）。
+    /// 行い、失敗した場合は何も作らずに拒否する。
     ///
     /// `0o077` まで絞る理由: ソケットファイル自体のモードは bind 時の umask に
-    /// 従い、bind 後に変更しない（J2・#820 codex P0 指摘対応。
-    /// [`super::UdsServer::bind`] の「ソケットファイルのモード」節参照）。
-    /// パス名での接続には親ディレクトリの search 権限が要るため、親ディレクトリを
-    /// owner 専用にすることが、ソケットファイルのモードに関係なく owner 以外の
-    /// 到達を遮断する境界になる（accept 時の peer credential 検証と合わせた
-    /// 2 段。モジュール doc「ソケットファイルの権限と片付け」節参照）。
+    /// 従い、bind 後に変更しない（[`super::UdsServer::bind`] の「ソケットファイルの
+    /// モード」節参照）。パス名での接続には親ディレクトリの search 権限が要るため、
+    /// 親ディレクトリを owner 専用にすることが、ソケットファイルのモードに関係なく
+    /// owner 以外の到達を遮断する境界になる（accept 時の peer credential 検証と
+    /// 合わせた 2 段。モジュール doc「ソケットファイルの権限と片付け」節参照）。
     ///
     /// 直近の親ディレクトリのみを検査し、祖先のパス要素（親の親など）の
     /// symlink は検査しない（`Path::parent()` はパスを正規化しないため、
@@ -2047,13 +1857,13 @@ mod imp {
         stream: UnixStream,
         /// この側が受信してよいフレーム種別の判定（確保前に方向違いを拒否する。IO-1・
         /// REPAIR-2）。サーバー側は [`reject_client_originated_response_frame`]、クライアント側
-        /// （[`crate::uds_client::UdsClientConnection`]。#3165）は
+        /// （[`crate::uds_client::UdsClientConnection`]）は
         /// `crate::vsock::reject_server_originated_request_frame`。
         accept_kind: fn(FrameKind) -> Result<(), IoError>,
     }
 
     impl ConnectionInner {
-        /// 接続済みの `stream`（blocking）からクライアント側の接続を作る（#3165）。
+        /// 接続済みの `stream`（blocking）からクライアント側の接続を作る。
         pub(super) fn for_client(
             stream: UnixStream,
             accept_kind: fn(FrameKind) -> Result<(), IoError>,
@@ -2064,7 +1874,7 @@ mod imp {
             }
         }
 
-        /// fd を複製して分割後の受信側用の `ConnectionInner` を作る（#1118）。
+        /// fd を複製して分割後の受信側用の `ConnectionInner` を作る。
         /// `O_NONBLOCK` は複製間で共有される点は上位モジュール doc「分割」節参照。
         pub(super) fn try_clone(&self) -> Result<Self, IoError> {
             let accept_kind = self.accept_kind;
@@ -2104,7 +1914,7 @@ mod imp {
         /// で確保前の受理判定→5: 検証済みの `body_len` を上限に本体を読む→
         /// 6: `Frame::decode_body` に渡す）どおりに実装する。
         ///
-        /// # 応答フレームの拒否（IO-1・REPAIR-2・#820 レビュー指摘）
+        /// # 応答フレームの拒否（IO-1・REPAIR-2）
         /// UDS サーバー側はクライアントからの `Write` / `Flush` を受け取り
         /// `Ack` / `FlushAck` を返す側であり、クライアントから `Ack` /
         /// `FlushAck` が届くことはプロトコル違反（`Frame` 自体は妥当だが
@@ -2114,22 +1924,21 @@ mod imp {
         /// （壊れたヘッダ・確保前の長さ超過）と同じく [`FrameSender::send_frame`]
         /// / [`FrameReceiver::recv_frame`]（[`super::UdsConnection`]）の
         /// poison 契約に従い、このエラーも呼び出し元で `Unavailable` への
-        /// 固定化に使われる（P1-3）。
+        /// 固定化に使われる。
         ///
         /// `ReceiveLimits::admit` に渡す滞留件数（`pending_frames`）は常に
         /// `0` にする。この層は単一接続の送受信のみを担い、複数接続を跨いだ
         /// 実際の準備完了キューを持たないため（本ファイルのモジュール doc
-        /// 「範囲外」節・`crates/io/src/recv_limits.rs` モジュール doc
-        /// 参照）。したがってここで効くのは `ReceiveLimits` のペイロード長
-        /// 上限（`Write` は `BatchConfig` 由来の設定上限、制御フレームは
-        /// `MAX_CONTROL_PAYLOAD_LEN`）の確保前検証のみである。滞留件数上限が
-        /// 実効化されない（常に `0` を渡す）のは、[`crate::writeback::serve_connection`]
-        /// （TASK-13.2.2・#822）の write-back が同期的で、受信時点の
-        /// 「排出済みだが未書き込み」のキューが常に空であるという前提の下で
-        /// 構造上正確だからである（`crates/io/src/writeback.rs` モジュール doc
-        /// 「受信上限」節参照。非同期化する場合はこの前提を見直す必要がある）。
+        /// 「範囲外」節・`crates/io/src/recv_limits.rs` モジュール doc 参照）、
+        /// ここで効くのは `ReceiveLimits` のペイロード長上限（`Write` は
+        /// `BatchConfig` 由来の設定上限、制御フレームは `MAX_CONTROL_PAYLOAD_LEN`）の
+        /// 確保前検証のみである。`0` が構造上正確なのは、
+        /// [`crate::writeback::serve_connection`] の write-back が同期的で、受信時点の
+        /// 「排出済みだが未書き込み」のキューが常に空という前提による
+        /// （`crates/io/src/writeback.rs` モジュール doc「受信上限」節参照。非同期化する
+        /// 場合はこの前提を見直す必要がある）。
         ///
-        /// # 戻り値にフレーム種別を添える理由（観測。TASK-13.2.1・#820）
+        /// # 戻り値にフレーム種別を添える理由（観測。TASK-13.2.1）
         /// ヘッダ検証（`FrameHeader::from_bytes`）を通過した時点でフレーム種別は
         /// 確定するため、その後の拒否（応答系種別の拒否・`admit` の拒否・本体
         /// 読み込み失敗）でも種別を呼び出し元（[`super::UdsConnection::recv_frame`]）
@@ -2137,12 +1946,9 @@ mod imp {
         /// する。ヘッダ自体の読み込み・検証に失敗した場合は種別が確定しないため
         /// `None` のままにする。
         ///
-        /// # `limits` の出どころ（F・#820 codex P1 指摘対応）
         /// `limits` は [`super::UdsServer::bind`] が受け取った検証済みの
-        /// [`ReceiveLimits`] を [`super::UdsServer::accept`]・
-        /// [`super::UdsConnection`] 経由でそのまま引き継いだもの。本関数は
-        /// `ReceiveLimits::default()` を暗黙に使わない（呼び出し側が設定した
-        /// 上限が、本体バッファ確保前の受理判定に確実に反映される）。
+        /// [`ReceiveLimits`] を引き継いだもので、本関数は `ReceiveLimits::default()` を
+        /// 暗黙に使わない（モジュール doc「受信上限」節参照）。
         pub(super) fn recv_frame(
             &mut self,
             timeout: IoTimeout,
@@ -2196,7 +2002,7 @@ mod imp {
         /// Linux・macOS 共通の `EBADF` の errno 値（`EINVAL` 以外の OS エラーの例）。
         const TEST_EBADF: i32 = 9;
 
-        /// IO-1・H7・#820: macOS の本番の設定値
+        /// IO-1: macOS の本番の設定値
         /// （[`SET_TIMEOUT_EINVAL_MEANS_PEER_SHUTDOWN`]）では、`EINVAL` は読み取り
         /// 経路で drain モード、書き込み経路で `Unavailable` になる。
         #[cfg(target_os = "macos")]
@@ -2218,7 +2024,7 @@ mod imp {
             assert_eq!(err.code(), IoErrorCode::Unavailable);
         }
 
-        /// H7・#820（security-auditor 指摘対応）: Linux の本番の設定値では、
+        /// Linux の本番の設定値では、
         /// `EINVAL` を相手の切断の手がかりとして扱わず、読み取り・書き込みとも
         /// `Internal`。
         #[cfg(target_os = "linux")]
@@ -2236,7 +2042,7 @@ mod imp {
             assert_eq!(err.code(), IoErrorCode::Internal);
         }
 
-        /// IO-1・REPAIR-5・#820（PR #1113 の macOS CI 失敗の修正）: macOS の
+        /// IO-1・REPAIR-5: macOS の
         /// 意味論（`true`）では、読み取り経路の `EINVAL` は失敗にせず drain
         /// モードへ進む（受信バッファの残りを読む）。
         #[test]
@@ -2251,8 +2057,8 @@ mod imp {
             }
         }
 
-        /// H7・#820: Linux の意味論（`false`）では、読み取り経路の `EINVAL` も
-        /// 従来どおり `Internal`。
+        /// Linux の意味論（`false`）では、読み取り経路の `EINVAL` も
+        /// `Internal`。
         #[test]
         fn h7_820_read_timeout_einval_is_internal_with_linux_semantics() {
             let err = expect_read_fail(classify_read_timeout_error(
@@ -2269,7 +2075,7 @@ mod imp {
             );
         }
 
-        /// D・H7・#820: `EINVAL` 以外の OS エラー・std が合成した
+        /// `EINVAL` 以外の OS エラー・std が合成した
         /// `InvalidInput`（`raw_os_error()` を持たない。`Duration::ZERO` を渡した
         /// 場合等）は、macOS の意味論でも読み取り経路で `Internal`（実装の誤りを
         /// 相手の切断と取り違えない）。
@@ -2287,7 +2093,7 @@ mod imp {
             }
         }
 
-        /// D・H7・#820: macOS の意味論では、書き込み経路の `EINVAL` は続行せず
+        /// macOS の意味論では、書き込み経路の `EINVAL` は続行せず
         /// `Unavailable`（相手が閉じていれば書けないため）。
         #[test]
         fn d_h7_820_write_timeout_einval_is_unavailable_with_macos_semantics() {
@@ -2302,7 +2108,7 @@ mod imp {
             );
         }
 
-        /// H7・#820: Linux の意味論では、書き込み経路の `EINVAL` も `Internal`。
+        /// Linux の意味論では、書き込み経路の `EINVAL` も `Internal`。
         /// `EINVAL` 以外・std が合成した `InvalidInput` は両方の意味論で
         /// `Internal`。
         #[test]
@@ -2330,7 +2136,7 @@ mod imp {
             }
         }
 
-        /// IO-1・REPAIR-5・#820: drain モード（macOS で相手の切断後に入る経路を
+        /// IO-1・REPAIR-5: drain モード（macOS で相手の切断後に入る経路を
         /// Linux 上でも強制して確かめる）では、相手が close 前に送り切ったデータを
         /// ヘッダ・本体とも読み切り、尽きたところで `Unavailable` を返す。
         #[test]
@@ -2384,7 +2190,7 @@ mod imp {
             );
         }
 
-        /// IO-3・#825: 読み途中の EOF は正常切断と別メッセージ（不完全なフレームでの切断）。
+        /// IO-3: 読み途中の EOF は正常切断と別メッセージ（不完全なフレームでの切断）。
         #[test]
         fn io3_825_partial_header_eof_has_distinct_message() {
             use std::io::Write as _;
@@ -2402,7 +2208,7 @@ mod imp {
             );
         }
 
-        /// REPAIR-5・#820: drain モードの read はブロックしない。相手が生きていて
+        /// REPAIR-5: drain モードの read はブロックしない。相手が生きていて
         /// データがない場合も、期限（5 秒）まで待たずに即座に `Unavailable` を
         /// 返す。その後 [`ReadWait::finish`] が blocking に戻すため、以後の read は
         /// 設定したタイムアウトまで待つ（nonblocking のまま残ると即座に返る）。
@@ -2453,7 +2259,7 @@ mod imp {
             drop(writer);
         }
 
-        /// REPAIR-5・#820: drain モードでも各 read の前の期限判定は行う
+        /// REPAIR-5: drain モードでも各 read の前の期限判定は行う
         /// （期限切れなら受信バッファにデータがあっても `Timeout`）。
         #[test]
         fn repair5_820_drain_mode_still_honors_the_deadline() {
@@ -2519,7 +2325,7 @@ mod imp {
             (0..len).map(|i| (i % 251) as u8).collect()
         }
 
-        /// REPAIR-2・#820（codex P0 指摘対応）: 本体長が `BODY_READ_CHUNK` の
+        /// REPAIR-2: 本体長が `BODY_READ_CHUNK` の
         /// 3 倍 + 1 のフレームを、相手が奇数サイズで小出しに送ってきても、
         /// 各 read の後の容量は受理済みの `body_len` を超えず、読み終わりで
         /// 容量・長さとも `body_len` ちょうどになる。容量の推移は
@@ -2567,7 +2373,7 @@ mod imp {
             assert_eq!(body, source);
         }
 
-        /// REPAIR-2・REPAIR-5・#820: 読み取りの途中で `WouldBlock`・`Interrupted`・
+        /// REPAIR-2・REPAIR-5: 読み取りの途中で `WouldBlock`・`Interrupted`・
         /// `TimedOut` が挟まっても、ゼロ埋め済みの未受信領域を受信済みとして
         /// 数えず、最終的な内容が送信内容と一致する。
         #[test]
@@ -2612,7 +2418,7 @@ mod imp {
             assert_eq!(body, source);
         }
 
-        /// REPAIR-2・#820: 未完了のバッファは本体として返さない（ゼロ埋めの
+        /// REPAIR-2: 未完了のバッファは本体として返さない（ゼロ埋めの
         /// 未受信領域を本体として扱わない）。
         #[test]
         fn repair2_820_body_buffer_into_body_rejects_incomplete_buffer() {
@@ -2625,7 +2431,7 @@ mod imp {
             assert_eq!(err.code(), IoErrorCode::Internal);
         }
 
-        /// REPAIR-2・#820: 本体長 0（`admit` はペイロード長 0 を受理しうるが、
+        /// REPAIR-2: 本体長 0（`admit` はペイロード長 0 を受理しうるが、
         /// 本体にはチェックサムが付くため実際には呼ばれない想定）でも確保せず
         /// 空の本体を返す。
         #[test]
@@ -2638,7 +2444,7 @@ mod imp {
             assert_eq!(body.capacity(), 0);
         }
 
-        /// REPAIR-2・REPAIR-5・#820（codex P0 指摘対応）: 実際の UDS ソケット
+        /// REPAIR-2・REPAIR-5: 実際の UDS ソケット
         /// 越しに相手が奇数サイズで小出しに送っても、`read_body_until` が返す
         /// 本体は長さ・容量とも `body_len` ちょうどで、内容が一致する。
         #[test]
@@ -2671,7 +2477,7 @@ mod imp {
             assert_eq!(body, source);
         }
 
-        /// REPAIR-2・IO-1・#820（codex P0 指摘対応）: 受信経路の本体読み込み
+        /// REPAIR-2・IO-1: 受信経路の本体読み込み
         /// （`read_body_until`）→ 受理済みヘッダでの復号（`decode_body_owned`）を
         /// 通しても、ペイロードは読み込んだ本体と同じ領域（ポインタ一致）・同じ
         /// 容量（`body_len`）のままで、1 フレームあたりの申告長に比例する確保は
@@ -2735,14 +2541,11 @@ mod imp {
             assert!(remaining <= Duration::from_secs(5));
         }
 
-        /// #1115 codex レビュー指摘対応（macOS CI 実バグ修正）:
         /// 残り時間が [`MIN_REMAINING_TIMEOUT`] 未満（`timeval` 精度未満）なら、
         /// 期限をまだ過ぎていなくても `Timeout` を返す。`set_write_timeout` へ
         /// 渡した際に `timeval` 変換で実質ゼロへ丸まり、macOS で `EINVAL`
         /// （`is_peer_shutdown_einval` に誤って「相手の切断」と判定される）を
-        /// 引き起こす経路を、値を渡す前に断つ
-        /// （`repair5_uds_send_times_out_on_unresponsive_peer` の macOS CI 再現
-        /// 失敗の根本原因）。
+        /// 引き起こす経路を、値を渡す前に断つ。
         #[test]
         fn repair5_remaining_or_timeout_returns_timeout_below_min_granularity() {
             let deadline = Instant::now() + Duration::from_nanos(100);
@@ -2751,7 +2554,7 @@ mod imp {
             assert_eq!(err.code(), IoErrorCode::Timeout);
         }
 
-        /// PLUG-12・security.md（#820 レビュー指摘の回帰テスト）: uid が一致すれば
+        /// PLUG-12・security.md: uid が一致すれば
         /// `check_socket_owner` は受理する。他ユーザーを実機で用意できないため、
         /// uid の比較ロジックを具体値で確かめる純粋関数のテストに留める
         /// （`server.rs` モジュール doc「範囲外」節）。
@@ -2760,7 +2563,7 @@ mod imp {
             check_socket_owner(1000, 1000).expect("matching uid must be accepted");
         }
 
-        /// PLUG-12・security.md（#820 レビュー指摘の回帰テスト）: uid が不一致なら
+        /// PLUG-12・security.md: uid が不一致なら
         /// `InvalidArgument` で拒否し、両方の uid を message に含める
         /// （デバッグ容易性。秘密情報ではないため security.md の情報漏えい観点には
         /// 抵触しない）。
@@ -2773,7 +2576,7 @@ mod imp {
             assert!(err.message().contains("(uid 0)"));
         }
 
-        /// E・#820（PLUG-12・security.md）: uid が一致すれば
+        /// PLUG-12・security.md: uid が一致すれば
         /// `peer_credential_matches` は `true` を返す。別 uid の接続は root が
         /// ないと実機で用意できないため、uid の一致判定ロジックを具体値で
         /// 確かめる純粋関数のテストに留める（`server.rs` モジュール doc「peer
@@ -2783,14 +2586,14 @@ mod imp {
             assert!(peer_credential_matches(1000, 1000));
         }
 
-        /// E・#820（PLUG-12・security.md）: uid が不一致なら
+        /// PLUG-12・security.md: uid が不一致なら
         /// `peer_credential_matches` は `false` を返す。
         #[test]
         fn e_820_peer_credential_matches_rejects_mismatched_uid() {
             assert!(!peer_credential_matches(1000, 0));
         }
 
-        /// H1・H8・#820（security-auditor 指摘対応。SEC-4）: 接続元 uid が
+        /// SEC-4: 接続元 uid が
         /// 取得できた（が不一致だった）拒否では、`peer_credential_rejection_event`
         /// が組み立てるイベントに `peer_uid` を数値のまま載せる。別 uid の
         /// 接続は実機で作れないため、イベント組み立て部分を純粋関数として
@@ -2817,7 +2620,7 @@ mod imp {
             assert!(error.message.contains("1000"));
         }
 
-        /// H1・H8・#820: 接続元 uid の取得自体に失敗した拒否では `peer_uid` が
+        /// SEC-4: 接続元 uid の取得自体に失敗した拒否では `peer_uid` が
         /// `None` になる。
         #[test]
         fn h1_peer_credential_rejection_event_omits_peer_uid_when_unavailable() {
@@ -2831,7 +2634,7 @@ mod imp {
             assert_eq!(event.peer_uid, None);
         }
 
-        /// H3・H4・H8・#820（security-auditor 指摘対応）: 残り時間がゼロなら
+        /// 残り時間がゼロなら
         /// `Timeout`、上限を超えていれば実装バグ用の `Internal` ではなく
         /// 相手に起因する異常を示す `Unavailable`、どちらでもなければ再試行
         /// （`None`）を返す。
@@ -2871,7 +2674,7 @@ mod imp {
             assert!(outcome.is_none());
         }
 
-        /// I1・#820（security-auditor 再監査指摘対応。PLUG-12）: 親ディレクトリの
+        /// PLUG-12: 親ディレクトリの
         /// 所有者と実効 uid が一致しない場合、`validate_parent_dir` は bind より
         /// 前の段階で `InvalidArgument` を返し、ソケットファイルを作らない。
         /// 別ユーザー所有のディレクトリは root がないと用意できないため、実在の
@@ -2955,8 +2758,7 @@ mod imp {
         /// いない間）に設定しておく。macOS の `setsockopt(SO_RCVTIMEO)` は、相手が
         /// 切断済みのソケットに対しては `EINVAL` を返すため（本番側は
         /// `classify_read_timeout_error`・`map_write_timeout_error` で扱う
-        /// 挙動）、サーバーが拒否した接続を閉じた後に設定すると失敗する（J1・
-        /// #820 PR #1113 の macOS CI 失敗の修正）。
+        /// 挙動）、サーバーが拒否した接続を閉じた後に設定すると失敗する。
         fn connect_clients(path: &Path, count: usize) -> Vec<UnixStream> {
             (0..count)
                 .map(|_| {
@@ -2973,7 +2775,7 @@ mod imp {
             IoTimeout::new(Duration::from_secs(5)).expect("5s must be a valid IoTimeout")
         }
 
-        /// I4・#820（security-auditor 再監査指摘対応。SEC-4・PLUG-12）: peer
+        /// SEC-4・PLUG-12: peer
         /// credential 照合を差し替えて 3 回拒否させたあと、4 回目は本番の
         /// [`verify_peer_credential`]（同一 uid の接続なので受理）に通す。
         /// 拒否 1 件ごとに `RejectedPeerCredential` が通知され、件数が 1, 2, 3 と
@@ -3049,7 +2851,7 @@ mod imp {
             }
         }
 
-        /// I4・#820（security-auditor 再監査指摘対応。SEC-4・PLUG-12・H4）: 照合を
+        /// SEC-4・PLUG-12: 照合を
         /// 常に拒否へ差し替えると、`MAX_ACCEPT_ABORT_RETRIES` を超えた
         /// （`MAX_ACCEPT_ABORT_RETRIES + 1` 件目の）拒否で `Unavailable` を返す。
         /// 拒否の通知は `MAX_ACCEPT_ABORT_RETRIES + 1` 回（件数 1 から順に単調
@@ -3103,7 +2905,7 @@ mod imp {
             assert_eq!(server.observer().events, expected);
         }
 
-        /// K1・REPAIR-5・#820（codex P1 指摘対応）: accept と peer credential 照合が
+        /// REPAIR-5: accept と peer credential 照合が
         /// 成功しても、その間に期限を過ぎていれば接続を返さず `Timeout` を返す。
         /// 差し替えた照合の中で timeout（50ms）の 4 倍眠ってから本番の
         /// [`verify_peer_credential`]（同一 uid なので受理）に通す。最終イベントは
@@ -3167,7 +2969,7 @@ mod imp {
             assert_eq!(n, 0);
         }
 
-        /// I1・#820（PLUG-12）: 実効 uid が親ディレクトリの所有者と一致すれば
+        /// PLUG-12: 実効 uid が親ディレクトリの所有者と一致すれば
         /// `validate_parent_dir` は受理する（自分所有の `0700` ディレクトリ）。
         #[test]
         fn i1_validate_parent_dir_accepts_matching_owner() {
@@ -3176,7 +2978,7 @@ mod imp {
                 .expect("a 0700 directory owned by the effective uid must be accepted");
         }
 
-        /// J3・#820（codex P1 指摘対応。PLUG-12）: bind 直後のパスがソケットで
+        /// PLUG-12: bind 直後のパスがソケットで
         /// なければ（別物に差し替わっていた場合に相当）、`SocketFileIdentity::capture`
         /// は `InvalidArgument` を返し、パス上のファイルには触れない。
         #[test]
@@ -3195,7 +2997,7 @@ mod imp {
             );
         }
 
-        /// J3・#820（PLUG-12）: bind 直後のソケットの所有者 uid が bind 時点の
+        /// PLUG-12: bind 直後のソケットの所有者 uid が bind 時点の
         /// 実効 uid と異なれば、`SocketFileIdentity::capture` は `InvalidArgument`
         /// を返し、ソケットファイルは削除しない。別 uid 所有のソケットは root が
         /// ないと用意できないため、「実効 uid」側を自分の uid と異なる値にして呼ぶ。
@@ -3226,7 +3028,7 @@ mod imp {
             );
         }
 
-        /// J3・#820（PLUG-12）: bind 直後にパスが消えていれば（stat 自体の失敗）
+        /// PLUG-12: bind 直後にパスが消えていれば（stat 自体の失敗）
         /// `SocketFileIdentity::capture` は `Internal` を返す。
         #[test]
         fn j3_plug12_capture_reports_missing_path_as_internal() {
@@ -3238,7 +3040,7 @@ mod imp {
             assert_eq!(err.code(), IoErrorCode::Internal);
         }
 
-        /// J3・#820（codex P1 指摘対応。PLUG-12）: `cleanup_socket_file` は、
+        /// PLUG-12: `cleanup_socket_file` は、
         /// 記録した実体と `(dev, ino)` または所有者 uid が 1 つでも異なるソケットは
         /// 削除せず、すべて一致する場合だけ削除する。元のパスを unlink して別の
         /// listener が同じパスへ bind した状況を実際のソケットで作る。
@@ -3286,7 +3088,7 @@ mod imp {
             );
         }
 
-        /// J3・#820（PLUG-12）: 記録したソケットのパスが通常ファイルに差し替わって
+        /// PLUG-12: 記録したソケットのパスが通常ファイルに差し替わって
         /// いれば、`cleanup_socket_file` は削除しない。
         #[test]
         fn j3_plug12_cleanup_socket_file_keeps_a_replaced_regular_file() {
@@ -3326,7 +3128,7 @@ mod test_support {
 
     impl TempSocketDir {
         pub(super) fn new() -> Self {
-            // 残骸・PID 再利用との衝突を避けるため作成前に削除する（0700。REPAIR-12・#3435）。
+            // 残骸・PID 再利用との衝突を避けるため作成前に削除する（0700。REPAIR-12）。
             // 非 root の単体試験なので作成前の削除（A）でよい。名前は sun_path のため短く保つ。
             let root = crate::test_root::test_root("fcu", "s");
             Self {
@@ -3514,7 +3316,7 @@ mod shared_observer_tests {
         Some(CoalescedServerEvents::new(count, latency_sum))
     }
 
-    /// REPAIR-4・#1118（PRRT_kwDOUq78ts6m8Q4K）: 保留キューがあふれた分は
+    /// REPAIR-4: 保留キューがあふれた分は
     /// `(op, kind, outcome, code)` ごとに集約され、操作別・結果別の件数・最大レイテンシ・
     /// 合計・最後のメッセージが失われない。集約イベントはキュー本体より先に届く。
     #[test]
@@ -3665,7 +3467,7 @@ mod shared_observer_tests {
         all
     }
 
-    /// REPAIR-4・#1118: 分割後の両半分から届きうる全キー（100 種類）が集約表に収まり、
+    /// REPAIR-4: 分割後の両半分から届きうる全キー（100 種類）が集約表に収まり、
     /// 最後の砦（件数だけの欠落サマリ）に落ちない。
     #[test]
     fn repair4_all_reachable_keys_fit_in_the_coalesce_table() {
@@ -3682,7 +3484,7 @@ mod shared_observer_tests {
         assert_eq!(state.dropped, 0);
     }
 
-    /// REPAIR-4・#1118: 集約表も満杯なら fail-closed で件数だけを数え、
+    /// REPAIR-4: 集約表も満杯なら fail-closed で件数だけを数え、
     /// `ResourceExhausted` の欠落サマリで通知する（既存キーへの合算は続けられる）。
     /// 順序は 欠落サマリ → 集約イベント → キュー本体。
     #[test]
@@ -3767,7 +3569,7 @@ mod shared_observer_tests {
         );
     }
 
-    /// REPAIR-5・#1118: 1 回の排出はキュー本体を `MAX_DRAIN_PER_CALL` 件で打ち切り、
+    /// REPAIR-5: 1 回の排出はキュー本体を `MAX_DRAIN_PER_CALL` 件で打ち切り、
     /// 残りは保留のまま次の排出が引き継ぐ（並行通知で I/O 経路が戻れなくならない）。
     #[test]
     fn repair5_drain_is_bounded_per_call_and_remainder_is_kept() {
@@ -3790,7 +3592,7 @@ mod shared_observer_tests {
         assert_eq!(guard.events.len(), MAX_DRAIN_PER_CALL + 5);
     }
 
-    /// REPAIR-5・#1118: 期限を過ぎていれば保留イベントも集約値も 1 件も適用せず戻り、
+    /// REPAIR-5: 期限を過ぎていれば保留イベントも集約値も 1 件も適用せず戻り、
     /// どちらも失われず次の排出（期限なし）で適用される。
     #[test]
     fn repair5_drain_stops_at_deadline_and_keeps_events() {
@@ -3815,7 +3617,7 @@ mod shared_observer_tests {
         });
     }
 
-    /// REPAIR-4・#1118: 期限切れで表へ戻す集約値は、同じキーが新たに積まれていれば合算し、
+    /// REPAIR-4: 期限切れで表へ戻す集約値は、同じキーが新たに積まれていれば合算し、
     /// 表が満杯なら件数ぶんを欠落件数へ回す（どちらでも件数を失わない）。
     #[test]
     fn repair4_restored_coalesced_entries_are_merged_or_counted() {
@@ -3887,7 +3689,7 @@ mod shared_observer_tests {
         }
     }
 
-    /// REPAIR-4・#1118: 期限切れで排出できなかった保留イベントは、最後の参照の drop 時に
+    /// REPAIR-4: 期限切れで排出できなかった保留イベントは、最後の参照の drop 時に
     /// フックへ届く（後続の I/O がなくても欠落しない）。
     #[test]
     fn repair4_pending_events_are_drained_when_last_reference_drops() {
@@ -3903,7 +3705,7 @@ mod shared_observer_tests {
         assert_eq!(*log.lock().unwrap(), vec![(false, 1), (false, 1)]);
     }
 
-    /// REPAIR-4・#1118: drop 時も集約値を失わず、排出時と同じ順序
+    /// REPAIR-4: drop 時も集約値を失わず、排出時と同じ順序
     /// （集約イベント → キュー本体）で届く。
     #[test]
     fn repair4_coalesced_events_are_drained_when_last_reference_drops() {
@@ -3930,7 +3732,7 @@ mod shared_observer_tests {
         assert!(log.iter().skip(1).all(|e| *e == (false, 1)));
     }
 
-    /// REPAIR-4・#1118（PRRT_kwDOUq78ts6m7uwW）: 期限切れで保留のまま残ったイベントは、
+    /// REPAIR-4: 期限切れで保留のまま残ったイベントは、
     /// `with` のクロージャより前にフックへ適用される（`with_observer(|o| o.drain_lines())`
     /// で取りこぼさない）。順序は保留分 → クロージャの順。
     #[test]
@@ -3978,8 +3780,8 @@ mod shared_observer_tests {
         });
     }
 
-    /// REPAIR-4・#1118: 集約イベントも `with` のクロージャより前に適用される
-    /// （集約イベント → 保留キュー本体 → クロージャの順。集約の先行は PRRT_kwDOUq78ts6m7eEo）。
+    /// REPAIR-4: 集約イベントも `with` のクロージャより前に適用される
+    /// （集約イベント → 保留キュー本体 → クロージャの順）。
     #[test]
     fn repair4_with_applies_coalesced_events_before_closure() {
         let observer = SharedObserver::new(Recorder::default());
@@ -3995,7 +3797,7 @@ mod shared_observer_tests {
         assert!(observer.lock_pending().is_empty());
     }
 
-    /// REPAIR-4・#1118: `with` で排出済みのイベントは、最後の参照の drop 時に再適用されない
+    /// REPAIR-4: `with` で排出済みのイベントは、最後の参照の drop 時に再適用されない
     /// （保留分は `with` で 1 回、drop 時には残件のみ。欠落も二重通知もない）。
     #[test]
     fn repair4_pending_events_are_delivered_exactly_once_across_with_and_drop() {
@@ -4030,14 +3832,14 @@ mod shared_observer_tests {
         );
     }
 
-    /// REPAIR-4・#1118: 既定の `JsonLinesServerObserver` では、集約イベントは
+    /// REPAIR-4: 既定の `JsonLinesServerObserver` では、集約イベントは
     /// `coalesced`・`count`・`latency_sum_us` を持つ 1 行になり、`latency_us` は最大値、
     /// `message` は最後に集約した操作のもの。集約行はキュー本体の行より先に並ぶ。
     #[test]
     fn repair4_json_lines_observer_renders_coalesced_events() {
         // 既定の行数上限（1024 行）は MAX_PENDING_EVENTS と同じで、1 回の排出
         // （サマリ 1 + 集約 ≤ 128 + キュー 1024 件）ではフック自身の上限（新しい行を捨てて
-        // dropped_count を増やす #820 の方針）に達する。ここでは行の形を照合するため、
+        // dropped_count を増やす方針）に達する。ここでは行の形を照合するため、
         // 上限を広げてフック側の破棄が起きないようにする（dropped == 0 で確認）。
         let hook = JsonLinesServerObserver::with_capacity(MAX_SEND_LOG_CAPACITY)
             .expect("capacity within bounds");

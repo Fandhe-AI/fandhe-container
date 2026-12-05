@@ -1,72 +1,38 @@
-//! FLUSH バリアの ACK 契約を、通常 ACK と型で分離する（IO-1・IO-2・TASK-15.1・
-//! #85）。
+//! FLUSH バリアの ACK 契約を、通常 ACK と型で分離する（IO-1・IO-2・TASK-15.1）。
 //!
-//! [`crate::client::PipelineClient::recv_ack`]（TASK-12.2・#74）は当初
-//! `AckReceipt`（1 つの構造体に `ack_kind: FrameKind` フィールドを持たせ、
-//! `ack_kind()` で判別する形）を返していたが、呼び出し元が `ack_kind()` の
-//! 確認を怠ると、永続化を保証しない通常 ACK（[`FrameKind::Ack`]・IO-1）を
-//! 永続化済み（[`FrameKind::FlushAck`]・IO-2）として扱えてしまい、データ損失
-//! （ERR-3 `DATA_LOSS`）につながる余地があった（親 #84 の受入基準：同一型の
-//! 判別フィールドで区別しない API にすること）。本モジュールはこれを
-//! [`WriteAck`]・[`FlushAck`] という別々の型に分け、[`AckReceipt`] をその
-//! 直和（`enum`）にすることで、呼び出し元が種別確認を忘れても取り違えを
-//! コンパイル時に検出できるようにする。
+//! [`WriteAck`]（永続化を保証しない通常 ACK・[`FrameKind::Ack`]・IO-1）と [`FlushAck`]
+//! （永続化済み・[`FrameKind::FlushAck`]・IO-2）を別の型にし、[`AckReceipt`] をその直和にする。取り違えは
+//! データ損失（ERR-3 `DATA_LOSS`）につながるため、種別確認を忘れてもコンパイル時に検出できるようにする。
 //!
 //! # 構築経路（偽造できないことの根拠）
 //!
-//! [`WriteAck`]・[`FlushAck`]・[`AckReceipt`] のフィールドはすべて非公開で、
-//! 生成できるのは本 crate 内の `AckReceipt::from_matched` と
-//! `AckReceipt::from_nack`（いずれも `pub(crate)`。`from_nack` は v2 の
-//! ファイル操作要求への Nack 用で、[`RejectedRequest`] を作る。#3162・F12）
-//! だけである。これは [`crate::client::PipelineClient::recv_ack`] が、送信順・
-//! 種別対応を検証済みの [`crate::client::InFlightRequest`] とワイヤーから
-//! 復号した [`FrameKind`] からのみ呼び出す。相互変換（`WriteAck` ↔ `FlushAck`）
-//! は一切実装しない。したがって crate 外のコードは実際に受信した ACK を
-//! `recv_ack` に通す以外の方法で `FlushAck` を得られず、「バッファリング ACK を
-//! 永続化済みとして偽装する」経路は型として存在しない。
+//! - 各型のフィールドは非公開で、生成できるのは `pub(crate)` の `AckReceipt::from_matched` と
+//!   `AckReceipt::from_nack`（v2 のファイル操作要求への Nack 用で [`RejectedRequest`] を作る。F12）だけ。
+//!   呼ぶのは [`crate::client::PipelineClient::recv_ack`] だけで、送信順・種別対応を検証済みの
+//!   [`crate::client::InFlightRequest`] とワイヤーから復号した [`FrameKind`] を渡す。
+//! - `WriteAck` ↔ `FlushAck` の相互変換は実装しない。バッファリング ACK を永続化済みとして偽装する経路は
+//!   型として存在しない。
 //!
-//! # サーバー側の永続化（TASK-15.2.2・#824）
+//! # 実装範囲と制約（REPAIR-3）
 //!
-//! サーバー側の永続化実行体は本モジュールの `persist_file_system`
-//! （`pub(crate)`）で、[`crate::writeback::AppendFileSink`] の
-//! [`crate::writeback::BatchSink::persist`] から呼ばれる。
-//! [`crate::writeback::serve_connection`] は `Flush` 受信時に persist の成功を
-//! 確認してから [`FrameKind::FlushAck`] を送出する。Linux では
-//! `crate::sys::syncfs`（`syncfs(2)`）を、中断できない syscall をタイムアウト
-//! 付きの helper スレッドで待つ形で実行する（REPAIR-5）。
-//!
-//! # 未実装範囲（REPAIR-3）
-//!
-//! - 未フラッシュ滞留量のカウンタ [`UnflushedBacklog`]（IO-10・TASK-16.1・#90）と、
-//!   その上限 [`UnflushedLimit`]・到達時の自動フラッシュ（IO-10・TASK-16.2・#91。
-//!   発行は [`crate::writeback`] が担う）は実装済み。クライアント側での滞留量計測・
-//!   自動 Flush 送出は未実装（REPAIR-3）。
-//! - macOS / Windows の代替フラッシュ（TASK-15.3・#88）は sink が持つファイル自体
-//!   （データ＋ファイルメタデータ）を明示的な syscall（macOS は `fcntl(F_FULLFSYNC)`、
-//!   Windows は `FlushFileBuffers`）で永続化したうえで、sink が
-//!   ファイルを開いた・作ったときのディレクトリハンドル
-//!   （[`crate::writeback::AppendFileSink::open_in`]・[`crate::GuestFileCreator::create_file`]
-//!   だけが設定する。任意のパスは受け付けない）も同期し、ファイルのディレクトリ
-//!   エントリを永続化する（[`PersistSupport::SupportedFileSync`]）。親ディレクトリの
-//!   ハンドルを持たない sink（[`crate::writeback::AppendFileSink::new`]）は
-//!   エントリの永続化を保証できないため `Unimplemented` で拒否し FlushAck を返さない
-//!   （fail-closed。IO-2・IO-3）。macOS は `F_FULLFSYNC` を使うため、それを
-//!   拒否する FS（一部のネットワーク FS 等）では `fsync` へフォールバックせず
-//!   失敗として FlushAck を返さない（fail-closed）。Linux・macOS・Windows 以外の OS は
-//!   `Unimplemented` を返す。
-//! - FLUSH による増幅（#824 の A4）への対策は 2 つ: [`crate::writeback::AppendFileSink`]
-//!   は直近の成功以降に書き込みがなければ syncfs を再発行しない（書き込みを
-//!   伴わない連続 FLUSH の合流）。また、プロセス全体で同時に実行中の syncfs の
-//!   数を [`MaxConcurrentPersist`]（既定 2）までに抑え、超えた FLUSH は期限内で
-//!   枠を待つ（接続を増やしても同時負荷は上限まで）。syncfs の回数そのものは
-//!   減らさず（各 sink が自分の fd で発行する）、頻度（間隔）の制限も行わない。
-//! - Linux 5.8 未満のカーネルは `syncfs(2)` が書き戻しエラーを報告しないため、
-//!   [`persist_support`] が `/proc/sys/kernel/osrelease` で版数を確認し、5.8 未満・
-//!   判定不能なら `Unimplemented` で拒否して FlushAck を返さない（fail-closed）。
-//!   ディストロが修正を旧カーネルへバックポートしていても拒否する（安全側）。
-//!   FlushAck が返る環境かは利用者・結合試験も [`persist_support`] で同じ基準で知る。
-//! - 検証するのは順序と契約までで、電源断・SIGKILL への耐性は検証しない
-//!   （TASK-18）。
+//! - サーバー側の永続化（TASK-15.2.2）: 実行体は `persist_file_system`（`pub(crate)`）。
+//!   [`crate::writeback::serve_connection`] は `Flush` 受信時に [`crate::writeback::AppendFileSink`] の
+//!   [`crate::writeback::BatchSink::persist`] の成功を確認してから [`FrameKind::FlushAck`] を送る。Linux は
+//!   `crate::sys::syncfs` をタイムアウト付きの helper スレッドで待つ（REPAIR-5）。
+//! - 未フラッシュ滞留量: [`UnflushedBacklog`]（IO-10・TASK-16.1）、[`UnflushedLimit`] と到達時の自動フラッシュ
+//!   （IO-10・TASK-16.2。発行は [`crate::writeback`]）は実装済み。クライアント側の計測・自動 Flush 送出は未実装。
+//! - macOS / Windows（TASK-15.3）: ファイル自体を `fcntl(F_FULLFSYNC)` / `FlushFileBuffers` で永続化し、sink が
+//!   ファイルを開いた・作ったときのディレクトリハンドル（[`crate::writeback::AppendFileSink::open_in`]・
+//!   [`crate::GuestFileCreator::create_file`] だけが設定。任意のパスは受け付けない）も同期する
+//!   （[`PersistSupport::SupportedFileSync`]）。ハンドルを持たない sink（[`crate::writeback::AppendFileSink::new`]）と
+//!   Linux・macOS・Windows 以外の OS は `Unimplemented`、`F_FULLFSYNC` を拒否する FS は（`fsync` へ落とさず）失敗とし、
+//!   いずれも FlushAck を返さない（fail-closed。IO-2・IO-3）。
+//! - FLUSH の増幅対策: 直近の成功以降に書き込みがなければ syncfs を再発行せず、同時実行中の syncfs はプロセス全体で
+//!   [`MaxConcurrentPersist`]（既定 2）まで（超えた FLUSH は期限内で枠を待つ）。syncfs の回数（各 sink が自分の fd で
+//!   発行）と頻度は制限しない。
+//! - Linux 5.8 未満・判定不能: `syncfs(2)` が書き戻しエラーを報告しないため、[`persist_support`] が
+//!   `/proc/sys/kernel/osrelease` で判定して `Unimplemented`（fail-closed。バックポート済みでも拒否）。
+//! - 検証は順序と契約まで。電源断・SIGKILL への耐性は検証しない（TASK-18）。
 
 use std::fs::File;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -106,9 +72,8 @@ impl WriteAck {
 /// 別ハンドル・別プロセスからの書き込みは対象外。実証済みなのは SIGKILL 耐性
 /// までで、電源断・OS クラッシュへの耐性は未検証（IO-3）。詳細は
 /// `docs/api/io-barrier.md`（TASK-17）を参照。
-/// [`WriteAck`] とは異なる型であるため、呼び出し元が誤って通常 ACK を
-/// 永続化済みとして扱うことはコンパイル時に防がれる（本モジュールの
-/// `//!` ドキュメント「構築経路」参照）。
+/// [`WriteAck`] とは別の型のため、通常 ACK の取り違えはコンパイル時に防がれる
+/// （本モジュールの `//!` ドキュメント「構築経路」参照）。
 ///
 /// # 例（コンパイルできる: `FlushAck` を要求する箇所に `FlushAck` を渡せる）
 ///
@@ -157,7 +122,7 @@ impl FlushAck {
 }
 
 /// 種別が [`FrameKind::Flush`] であることが保証された、発行済みバリアの
-/// ハンドル（IO-2・TASK-15.1・#85）。
+/// ハンドル（IO-2・TASK-15.1）。
 ///
 /// [`crate::client::PipelineClient::flush`] が送信直後に返し、
 /// [`FlushAck::barrier`] が受信した FLUSH ACK から返す。両者を
@@ -195,12 +160,11 @@ impl TryFrom<InFlightRequest> for FlushBarrier {
 }
 
 /// [`crate::client::PipelineClient::recv_ack`] が返す、検証・対応付け済みの
-/// ACK 受領記録（IO-1・IO-2・TASK-12.2・TASK-15.1・#74・#85）。
+/// ACK 受領記録（IO-1・IO-2・TASK-12.2・TASK-15.1）。
 ///
-/// 通常 ACK（[`WriteAck`]）と FLUSH ACK（[`FlushAck`]）を同一型の判別
-/// フィールドではなく別バリアントとして表現する（本モジュールの `//!`
-/// ドキュメント参照）。`#[non_exhaustive]` により、将来 3 つ目の ACK 種別を
-/// 追加してもこの enum を外部で網羅的に `match` しているコードを壊さない。
+/// 通常 ACK（[`WriteAck`]）と FLUSH ACK（[`FlushAck`]）を同一型の判別フィールドではなく
+/// 別バリアントとして表現する（本モジュールの `//!` ドキュメント参照）。
+/// `#[non_exhaustive]` により、ACK 種別を追加しても外部の網羅的な `match` を壊さない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AckReceipt {
@@ -209,12 +173,12 @@ pub enum AckReceipt {
     /// [`FrameKind::FlushAck`]（IO-2）。
     Flush(FlushAck),
     /// v2 のファイル操作要求（Create・WriteFile・Close）へのサーバーの Nack
-    /// （F8・F12。#3162）。要求単位の拒否で、接続は失効しない。
+    /// （F8・F12）。要求単位の拒否で、接続は失効しない。
     Rejected(RejectedRequest),
 }
 
-/// サーバーが要求単位で拒否したことを表す受領記録（`FrameKind::Nack`。F8・F10・F12。
-/// IO-1・REPAIR-4・#3162）。
+/// サーバーが要求単位で拒否したことを表す受領記録（`FrameKind::Nack`。F8・F10・F12・
+/// IO-1・REPAIR-4）。
 ///
 /// Nack はその要求が効果を持たないことを表す（新設した空の祖先ディレクトリは
 /// 残りうる）。対象は Create・WriteFile・Close の要求だけで、Write・Flush への
@@ -301,7 +265,7 @@ impl AckReceipt {
 
     /// この応答が対応付けた、送信済みだった元のリクエストを返す
     /// （[`WriteAck::request`] / [`FlushAck::request`] / [`RejectedRequest::request`]
-    /// の共通アクセサ。TASK-12.2 時点の `AckReceipt::request` との互換のため残す）。
+    /// の共通アクセサ）。
     pub fn request(&self) -> InFlightRequest {
         match self {
             AckReceipt::Write(ack) => ack.request(),
@@ -370,15 +334,13 @@ impl TryFrom<AckReceipt> for RejectedRequest {
 /// 永続化 helper スレッド（＝実行中の `syncfs`）の同時存在数の絶対上限
 /// （プロセス全体）。
 ///
-/// `syncfs(2)` は中断できないため、タイムアウトしたスレッドは detach して
-/// 戻るまで残る。D state でハングし続ける場合にスレッドが際限なく増えない
-/// ようにする DoS 対策（REPAIR-5・security.md「無制限リソース確保」）。
-/// 設定できる同時実行数（[`MaxConcurrentPersist`]）はこの値以下に制限する
-/// ため、helper スレッドの数がこの値を超えることはない。
+/// `syncfs(2)` は中断できないため、タイムアウトしたスレッドは detach して戻るまで残る。
+/// D state でハングし続けてもスレッドが際限なく増えないようにする DoS 対策
+/// （REPAIR-5・security.md「無制限リソース確保」）。[`MaxConcurrentPersist`] はこの値以下に
+/// 制限するため、helper スレッドの数がこの値を超えることはない。
 pub(crate) const MAX_PERSIST_THREADS: usize = 64;
 
-/// 同時に実行中の `syncfs` の数の上限（プロセス全体。IO-2・#824 の A4・
-/// TASK-15.2.2）。
+/// 同時に実行中の `syncfs` の数の上限（プロセス全体。IO-2・TASK-15.2.2）。
 ///
 /// `syncfs(2)` はファイルシステム全体を同期するため、接続元が接続を増やして
 /// 並行に FLUSH を送っても、同時に走る `syncfs` はこの上限までに留める。
@@ -446,11 +408,10 @@ pub fn max_concurrent_persist() -> MaxConcurrentPersist {
 /// しない）。
 ///
 /// 枠（[`PersistSlot`]）は helper スレッドが所有し、`work` が戻るまで保持する。
-/// タイムアウトして detach された helper も、中断できない `syncfs` が実際に
-/// 走り続けている間は枠を占有し続ける（ハングした `syncfs` の分だけ新しい
-/// `syncfs` を起動しないため）。そのため同時実行数と helper スレッドの数は
-/// 常に一致し、上限（≤ [`MAX_PERSIST_THREADS`]）を超えてスレッドを作らない。
-/// 待機は呼び出し側のスレッドで行い、待機中は helper スレッドを作らない。
+/// タイムアウトして detach された helper も、中断できない `syncfs` が走り続ける間は
+/// 枠を占有する（ハングした `syncfs` の分だけ新しい `syncfs` を起動しない）。そのため
+/// 同時実行数と helper スレッドの数は常に一致し、上限（≤ [`MAX_PERSIST_THREADS`]）を
+/// 超えてスレッドを作らない。待機は呼び出し側のスレッドで行い、待機中は helper を作らない。
 pub(crate) struct PersistLimiter {
     running: Mutex<usize>,
     released: Condvar,
@@ -505,9 +466,8 @@ impl PersistLimiter {
     /// 当たる定義済みのコードだが、`ResourceExhausted` は ERR-3 にまだない
     /// 拡張コードである（`crate::error::IoErrorCode` 参照）。
     ///
-    /// 期限は空き枠の判定より先に確認する。枠待ちの間に期限が切れた直後に枠が
-    /// 空いても、期限切れの FLUSH に枠を渡して `syncfs` を起動しない（REPAIR-5 の
-    /// 期限内で枠待ちと実行を打ち切る。Codex #1142 指摘）。
+    /// 期限は空き枠の判定より先に確認し、期限切れの FLUSH に枠を渡して `syncfs` を
+    /// 起動しない（REPAIR-5 の期限内で枠待ちと実行を打ち切る）。
     pub(crate) fn acquire(&'static self, deadline: Instant) -> Result<PersistSlot, IoError> {
         let mut running = self.lock();
         loop {
@@ -583,7 +543,7 @@ where
 /// `work` を helper スレッドへ渡せた時点で `dispatched` を真にする（以後は
 /// `work` が実行されうるため、呼び出し側は失敗を「syscall 発行済み」として
 /// 扱う）。枠待ちの期限切れ・スレッド生成の失敗では偽のまま返る（何も発行して
-/// いない一時的な失敗。Bugbot #1142 指摘）。
+/// いない一時的な失敗）。
 ///
 /// `work` の結果（成功・エラー・panic）を返すときは、その `work` が使った枠は
 /// 解放済み（[`PersistSlot`] 参照）。タイムアウトで返るときは detach された
@@ -622,10 +582,9 @@ where
         .spawn(move || {
             // 枠は work が戻る（または panic で巻き戻る）まで保持し、結果を送る
             // 前に解放する。送信後に解放すると、結果を受け取った呼び出し側から
-            // 枠がまだ占有中に見え、直後の FLUSH が不要に枠待ちする（計数の観測と
-            // 結果の到着が前後する競合）。panic 時もブロック内の `_slot` が
-            // クロージャに捕捉された `tx` より先に巻き戻しで破棄されるため、
-            // 呼び出し側が切断（Disconnected）を観測した時点で枠は解放済み。
+            // 枠がまだ占有中に見え、直後の FLUSH が不要に枠待ちする。panic 時も
+            // `_slot` が `tx` より先に破棄されるため、呼び出し側が切断
+            // （Disconnected）を観測した時点で枠は解放済み。
             let result = {
                 let _slot = slot;
                 work()
@@ -675,7 +634,7 @@ impl PersistFailure {
 }
 
 /// 実行環境が FLUSH の永続化（FlushAck の返却）に対応しているかの判定結果
-/// （IO-2・IO-3・TASK-15.2.2・#824）。
+/// （IO-2・IO-3・TASK-15.2.2）。
 ///
 /// サーバー側の [`crate::writeback::AppendFileSink`] は [`persist_support`] が
 /// [`PersistSupport::Supported`] 以外を返す環境では `persist` を
@@ -694,7 +653,7 @@ pub enum PersistSupport {
     KernelTooOld,
     /// Linux・macOS・Windows 以外の OS。代替フラッシュが未実装。
     UnsupportedOs,
-    /// macOS / Windows（TASK-15.3・#88）。sink が持つファイルを明示的な syscall
+    /// macOS / Windows（TASK-15.3）。sink が持つファイルを明示的な syscall
     /// （macOS は `F_FULLFSYNC`、Windows は `FlushFileBuffers`）で永続化して
     /// から FlushAck を返す。
     ///
@@ -748,19 +707,18 @@ pub fn persist_support() -> PersistSupport {
 }
 
 /// `file` が属するファイルシステムを永続化し、所要時間を返す（IO-2・
-/// TASK-15.2.2・#824）。
+/// TASK-15.2.2）。
 ///
 /// [`crate::writeback::AppendFileSink`] の `persist` から、実行環境の判定
-/// （[`persist_support`]）を渡して呼ばれる。[`PersistSupport::Supported`]（Linux）なら
-/// `file` を dup した fd に対し `crate::sys::syncfs` を helper スレッドで 1 回
-/// だけ実行する。[`PersistSupport::SupportedFileSync`]（macOS / Windows）なら
-/// dup したハンドルに `F_FULLFSYNC` / `FlushFileBuffers` を同じく helper スレッドで
-/// 1 回だけ実行する。
-/// 判定と実行 OS が食い違う値（Linux 上の `SupportedFileSync` 等）が注入された
-/// 場合も syscall を発行せず拒否する。失敗しても再試行しない（errseq は 1 回しか報告しないため。
-/// 呼び出し側の sink がポイズンする）。それ以外は syscall を発行せず
-/// [`IoErrorCode::Unimplemented`]（`issued == false`。sink はポイズンしない）。
+/// （[`persist_support`]）を渡して呼ばれる。
+/// - [`PersistSupport::Supported`]（Linux）: `file` を dup した fd に対し
+///   `crate::sys::syncfs` を helper スレッドで 1 回だけ実行する。
+/// - [`PersistSupport::SupportedFileSync`]（macOS / Windows）: dup したハンドルに
+///   `F_FULLFSYNC` / `FlushFileBuffers` を同じく helper スレッドで 1 回だけ実行する。
+/// - 判定と実行 OS が食い違う値（Linux 上の `SupportedFileSync` 等）、およびそれ以外は
+///   syscall を発行せず [`IoErrorCode::Unimplemented`]（`issued == false`。sink はポイズンしない）。
 ///
+/// 失敗しても再試行しない（errseq は 1 回しか報告しないため。呼び出し側の sink がポイズンする）。
 /// `syncfs` の同時実行数は `limiter`（既定はプロセス全体の
 /// [`default_persist_limiter`]。上限は [`set_max_concurrent_persist`]）で抑え、
 /// 上限に達していれば `timeout` の範囲内で枠を待つ。期限切れは
@@ -941,7 +899,7 @@ fn sync_file_system(
     })
 }
 
-/// macOS / Windows の永続化本体（TASK-15.3・#88）: dup したハンドルに
+/// macOS / Windows の永続化本体（TASK-15.3）: dup したハンドルに
 /// [`sync_file`] を helper スレッドで 1 回だけ発行する（REPAIR-5）。limiter・
 /// タイムアウト・発行後失敗の扱いは Linux 版と同一。発行後の失敗は sink が
 /// ポイズンする（fsync 系の失敗後はページが clean 扱いになりうるため、再試行の
@@ -990,7 +948,7 @@ fn sync_file_system(
 }
 
 /// ディレクトリのハンドルを同期し、そのエントリ（新規作成ファイルの名前等）を
-/// 永続化する（TASK-15.3・#88。[`sync_handle`]）。Windows の `FlushFileBuffers` は
+/// 永続化する（TASK-15.3。[`sync_handle`]）。Windows の `FlushFileBuffers` は
 /// 書き込みアクセスが必要なため、sink へハンドルを渡す `AppendFileSink::open_in`・
 /// `GuestFileCreator` は書き込み可能なハンドルで開く。エラーには `ErrorKind` のみを
 /// 含め、パスは含めない。
@@ -1004,7 +962,7 @@ fn sync_dir(handle: &File) -> Result<(), IoError> {
     })
 }
 
-/// ファイルのデータとメタデータを永続化する（TASK-15.3・#88。[`sync_handle`]）。
+/// ファイルのデータとメタデータを永続化する（TASK-15.3。[`sync_handle`]）。
 /// エラーには `ErrorKind` のみを含め、パスや内容は含めない。
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn sync_file(file: &File) -> Result<(), IoError> {
@@ -1017,7 +975,7 @@ fn sync_file(file: &File) -> Result<(), IoError> {
 }
 
 /// OS ごとの永続化の syscall を明示的に発行する（std の `File::sync_all` の実装に
-/// 依存しない。Codex #1146 P0）。macOS は `fcntl(F_FULLFSYNC)`（[`crate::sys::full_fsync`]。
+/// 依存しない）。macOS は `fcntl(F_FULLFSYNC)`（[`crate::sys::full_fsync`]。
 /// 非対応の FS では `fsync` へフォールバックせず失敗する）、Windows は
 /// `FlushFileBuffers`（`crate::sys_windows::flush_file_buffers`）。
 #[cfg(target_os = "macos")]
@@ -1054,7 +1012,7 @@ fn release_supports_syncfs_errors(release: &str) -> bool {
 }
 
 /// バッチ write-back 経路で「受理したが FLUSH バリアで永続化されていない」
-/// 滞留量のカウンタ（IO-10・TASK-16.1・#90）。
+/// 滞留量のカウンタ（IO-10・TASK-16.1）。
 ///
 /// [`crate::writeback::serve_connection`] が `Write` を 1 件受理するたびに加算し、
 /// `Flush` の [`crate::writeback::BatchSink::persist`] が成功した時点で 0 に戻す。
@@ -1065,7 +1023,7 @@ fn release_supports_syncfs_errors(release: &str) -> bool {
 /// （値の偽装による上限判定のすり抜けを防ぐ）。
 ///
 /// 本型は計測のみを担う。上限との比較は [`UnflushedLimit`]、到達時の自動フラッシュは
-/// [`crate::writeback::serve_connection_with_limit`]（IO-10・TASK-16.2・#91）が行う。
+/// [`crate::writeback::serve_connection_with_limit`]（IO-10・TASK-16.2）が行う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct UnflushedBacklog {
@@ -1102,14 +1060,14 @@ impl UnflushedBacklog {
     }
 }
 
-/// [`UnflushedLimit`] の既定の件数上限（IO-10・TASK-16.2・#91）。
+/// [`UnflushedLimit`] の既定の件数上限（IO-10・TASK-16.2）。
 ///
 /// [`crate::batch::MAX_BATCH_SIZE`] と同じ値で、既定のままでも合法な
 /// [`crate::batch::BatchConfig`] のバッチを途中で打ち切らない。暫定値で、
 /// 実測に基づく校正は TASK-88（REPAIR-3）。
 pub const DEFAULT_UNFLUSHED_MAX_FRAMES: u64 = 4096;
 
-/// [`UnflushedLimit`] の既定のバイト上限（256 MiB。IO-10・TASK-16.2・#91）。
+/// [`UnflushedLimit`] の既定のバイト上限（256 MiB。IO-10・TASK-16.2）。
 ///
 /// [`crate::batch::MAX_BATCH_BYTES`] と同じ値で、[`crate::protocol::MAX_PAYLOAD_LEN`]
 /// 以上のため、既定では 1 フレームだけで上限を超えることがない。暫定値（校正は TASK-88）。
@@ -1124,7 +1082,7 @@ pub const MAX_UNFLUSHED_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const _: () = assert!(DEFAULT_UNFLUSHED_MAX_FRAMES <= MAX_UNFLUSHED_MAX_FRAMES);
 const _: () = assert!(DEFAULT_UNFLUSHED_MAX_BYTES <= MAX_UNFLUSHED_MAX_BYTES);
 
-/// 未フラッシュ滞留量の上限（IO-10・TASK-16.2・#91）。
+/// 未フラッシュ滞留量の上限（IO-10・TASK-16.2）。
 ///
 /// [`UnflushedBacklog`] が件数（`max_frames`）または body バイト数（`max_bytes`）の
 /// どちらかの上限に達したら、[`crate::writeback::serve_connection_with_limit`] が
@@ -1269,7 +1227,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
-    /// REPAIR-5・IO-2（#824 A4）: 枠を占有中の FLUSH は期限まで待ち、期限を
+    /// REPAIR-5・IO-2: 枠を占有中の FLUSH は期限まで待ち、期限を
     /// 過ぎたら `work` を実行せず `Timeout`（未発行）。タイムアウトして detach
     /// された helper は `work` が戻るまで枠を占有し続け、戻ったら解放する。
     #[test]
@@ -1312,7 +1270,7 @@ mod tests {
         assert_eq!(L.running(), 0);
     }
 
-    /// IO-2（#824 A4）: 枠が埋まっていても、期限内に空けば待っていた FLUSH は
+    /// IO-2: 枠が埋まっていても、期限内に空けば待っていた FLUSH は
     /// 成功する（Condvar による起床。ビジーウェイトしない）。
     #[test]
     fn io2_persist_limiter_waiter_succeeds_when_slot_frees_in_time() {
@@ -1354,7 +1312,7 @@ mod tests {
         assert_eq!(L.running(), 0);
     }
 
-    /// IO-2（#824 A4）: 多数の FLUSH を並行に出しても、同時に実行される work は
+    /// IO-2: 多数の FLUSH を並行に出しても、同時に実行される work は
     /// 上限（2）を超えない。全件が期限内に成功する。
     #[test]
     fn io2_persist_limiter_never_exceeds_limit() {
@@ -1386,7 +1344,7 @@ mod tests {
         assert_eq!(L.running(), 0);
     }
 
-    /// IO-2（#824 A4）: 上限を上げると、待機中の FLUSH が起こされて進む。
+    /// IO-2: 上限を上げると、待機中の FLUSH が起こされて進む。
     #[test]
     fn io2_persist_limiter_raising_limit_wakes_waiter() {
         static L: PersistLimiter = PersistLimiter::new(1);
@@ -1415,7 +1373,7 @@ mod tests {
             .expect("holder work must succeed");
     }
 
-    /// IO-2（#824 A4）: work が panic しても枠は巻き戻しで解放される。
+    /// IO-2: work が panic しても枠は巻き戻しで解放される。
     #[test]
     fn io2_persist_limiter_releases_slot_on_panic() {
         static L: PersistLimiter = PersistLimiter::new(1);
@@ -1452,7 +1410,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5（Codex #1142 指摘）: 期限を過ぎた後は、枠が空いていても枠を
+    /// REPAIR-5: 期限を過ぎた後は、枠が空いていても枠を
     /// 渡さない（期限切れの FLUSH のために syncfs を起動しない）。
     #[test]
     fn repair5_persist_limiter_rejects_expired_deadline_even_with_free_slot() {
@@ -1474,7 +1432,7 @@ mod tests {
         assert_eq!(L.running(), 0);
     }
 
-    /// IO-2（#824 A4）: 上限値は 1 以上 64 以下だけを受け付け、既定値は 2。
+    /// IO-2: 上限値は 1 以上 64 以下だけを受け付け、既定値は 2。
     #[test]
     fn io2_max_concurrent_persist_validates_range() {
         for bad in [0usize, MAX_PERSIST_THREADS + 1, usize::MAX] {
@@ -1599,7 +1557,7 @@ mod tests {
         );
     }
 
-    /// IO-2・IO-3（Codex #1142 指摘）: 非対応の判定（旧カーネル・非 Linux）を
+    /// IO-2・IO-3: 非対応の判定（旧カーネル・非 Linux）を
     /// 注入すると、実行ホストのカーネル版数に関係なく syscall を発行せず
     /// `Unimplemented`（`issued == false`）で拒否する。
     #[test]
@@ -1636,7 +1594,7 @@ mod tests {
         file
     }
 
-    /// IO-2（Bugbot #1142）: 枠が空かず期限を過ぎた失敗は「未発行」
+    /// IO-2: 枠が空かず期限を過ぎた失敗は「未発行」
     /// （dispatched = false）で、sink を poison させない。
     #[test]
     fn io2_run_with_deadline_not_dispatched_when_limit_reached() {

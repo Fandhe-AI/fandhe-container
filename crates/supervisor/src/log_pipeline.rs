@@ -22,7 +22,7 @@
 //! - 出力は非信頼バイト列として不透明に扱い、supervisor 自身のログへ行内容を出さない。
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fandhe_container_core::oci_runtime::ContainerOutput;
 use fandhe_container_core::traits::TraitError;
@@ -30,7 +30,9 @@ use fandhe_container_core::traits::TraitError;
 use crate::logs::tap::{
     OutputTap, TapReporter, TapStats, TapStreams, TapSubscription, default_reporter,
 };
-use crate::logs::{CaptureSummary, LogCapture, LogSink, OutputStreams, ReaderBudget};
+use crate::logs::{
+    CaptureSummary, LogCapture, LogSink, OutputStreams, QueuedLogSink, ReaderBudget, WriterReport,
+};
 
 /// `drain` の結果を構造化ログへ報告する（REPAIR-4）。
 ///
@@ -57,6 +59,43 @@ fn report_drain(event: &'static str, drained: &Result<CaptureSummary, TraitError
         );
         // 満杯・書き込み失敗でも処理は止めない（ログの欠落は許す）。
         let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+    }
+}
+
+/// 書き手の停止の結果のうち、問題のあったもの（期限で抜けない・捨てた行・残った断片・失敗）を構造化ログへ出す
+/// （REPAIR-4・SUP-7・#4946）。行の内容は出さない。`dropped_lines` は書き手の起動からの累積。
+fn report_writers(event: &'static str, reports: &[WriterReport]) {
+    for r in reports {
+        if r.settled && r.dropped_lines == 0 && r.pending_parts == 0 && r.failed.is_none() {
+            continue;
+        }
+        let code = r
+            .failed
+            .map_or_else(|| "null".to_owned(), |c| format!("\"{}\"", c.as_str()));
+        let line = format!(
+            "{{\"component\":\"supervisor\",\"event\":\"{event}\",\"destination\":\"{}\",\"settled\":{},\"code\":{code},\"dropped_lines\":{},\"pending_parts\":{}}}\n",
+            r.destination, r.settled, r.dropped_lines, r.pending_parts
+        );
+        let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+    }
+}
+
+/// 書き手が記録先を呼んだ件数と時間（`op_stats`）を、出力先の名前をつけて構造化ログへ出す（REPAIR-4）。
+fn export_writer_stats(writer: &QueuedLogSink) {
+    let mut out: Vec<u8> = Vec::new();
+    if writer.recorder().export_json_lines(Some(&mut out)).is_err() {
+        return;
+    }
+    let prefix = format!(
+        "{{\"component\":\"supervisor\",\"destination\":\"{}\",",
+        writer.destination()
+    );
+    for line in out.split_inclusive(|b| *b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"{") {
+            let mut tagged = prefix.clone().into_bytes();
+            tagged.extend_from_slice(rest);
+            let _ = crate::stderr_sink::stderr().emit(tagged);
+        }
     }
 }
 
@@ -225,23 +264,60 @@ impl CaptureHub {
 
     /// 生きている捕捉を `timeout` まで待って畳み、末尾の行を sink へ flush する。捕捉が無ければ `None`。
     ///
-    /// supervisor の全終了経路で呼ぶ（末尾の行が sink 内のバッファに残らないように）。
-    ///
-    /// `timeout` は `LogCapture::drain` の上限（`MAX_DRAIN_TIMEOUT`）に切り詰めて渡す。`StartTimeouts` の terminate は
-    /// 最大 600 秒まで許すため、そのまま渡すと drain が `InvalidArgument` で EOF を待たず捕捉を取り消し、
-    /// 正常終了でも末尾行が失われる（SUP-7・REPAIR-5）。
+    /// - 前提: supervisor の全終了経路で呼ぶ
+    /// - `timeout` は `MAX_DRAIN_TIMEOUT` に切り詰める（超えると drain が EOF を待たず末尾行を失う。SUP-7・REPAIR-5）
+    /// - drain の間も書き手を動かし、drain の後に [`QueuedLogSink::close`] で止める
+    /// - 書き手の期限は「呼んだ時点 + drain の上限」と「drain の後 `PREVIOUS_DRAIN_TIMEOUT`」の遅い方
+    /// - 問題は `log_writer_finish`、件数と時間は `op_stats` の行で出す（#4946・REPAIR-4）
     pub fn finish(&self, timeout: Duration) -> Option<Result<CaptureSummary, TraitError>> {
+        let started = Instant::now();
+        let budget = timeout.min(crate::logs::MAX_DRAIN_TIMEOUT);
         let live = self
             .live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        live.map(|(capture, tap)| {
+        let drained = live.map(|(capture, tap)| {
             tap.close_all();
-            let drained = capture.drain(timeout.min(crate::logs::MAX_DRAIN_TIMEOUT));
+            let drained = capture.drain(budget);
             report_drain("log_capture_finish_failed", &drained);
             drained
-        })
+        });
+        let now = Instant::now();
+        let deadline = started
+            .checked_add(budget)
+            .unwrap_or(now)
+            .max(now.checked_add(PREVIOUS_DRAIN_TIMEOUT).unwrap_or(now));
+        let reports = self.stop_writers(deadline);
+        self.sink.writers(&mut |w| export_writer_stats(w));
+        report_writers("log_writer_finish", &reports);
+        drained
+    }
+
+    /// 出力先ごとの書き手の受理を締め切り、`deadline` まで列を書き切らせて止める（SUP-3・CORE-1・#4946）。
+    ///
+    /// 再起動の launch の前に、捕捉を [`Self::quiesce_within`] で畳んだ後で呼ぶ（末尾の行を列へ積み終えてから止めるため）。
+    /// 問題のあった出力先は `log_writer_relaunch` の行で出す。launch してよいかは呼び出し元が `settled` で決める。
+    /// launch の成否によらず [`Self::resume_writers`] で受理を再開すること。
+    pub fn close_writers(&self, deadline: Instant) -> Vec<WriterReport> {
+        let reports = self.stop_writers(deadline);
+        report_writers("log_writer_relaunch", &reports);
+        reports
+    }
+
+    /// 全部の書き手に先に締め切りを知らせて並行に書き切らせ、同じ `deadline` まで各々を待つ
+    /// （遅い出力先が他の出力先の時間を使わないため）。
+    fn stop_writers(&self, deadline: Instant) -> Vec<WriterReport> {
+        self.sink.writers(&mut |w| w.begin_close());
+        let mut reports = Vec::new();
+        self.sink
+            .writers(&mut |w| reports.push(w.wait_closed(deadline)));
+        reports
+    }
+
+    /// [`Self::close_writers`] で締め切った書き手の受理を再開する。
+    pub fn resume_writers(&self) {
+        self.sink.writers(&mut |w| w.resume());
     }
 }
 
@@ -788,5 +864,78 @@ mod tap_tests {
         wait_until("reader gone", || budget.live() == 0);
         assert_eof(&mut s);
         assert_eq!(sink.lines(), 0);
+    }
+
+    /// SUP-7・SUP-3・#4946: finish は捕捉を畳んだ後に列を書き切って書き手を止める。出力先の中で止まった書き手は
+    /// `close_writers` が `settled: false` を返し、受理を再開して門を開けた後は `true` になって行が届く。
+    #[test]
+    fn sup7_4946_finish_and_close_writers_drive_queued_writers() {
+        use crate::logs::QueuedLogSink;
+        let inner = CountSink::new(true);
+        let hub = CaptureHub::new(Arc::new(QueuedLogSink::new(
+            inner.clone(),
+            "container_logs",
+        )));
+        hub.attach(ContainerOutput {
+            stdout: Some(Box::new(std::io::Cursor::new(b"a\nb\nc".to_vec()))),
+            stderr: None,
+        })
+        .expect("attach");
+        hub.finish(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(inner.lines(), 3);
+
+        let stuck = CountSink::new(false);
+        let hub = CaptureHub::new(Arc::new(QueuedLogSink::new(stuck.clone(), "cri_log")));
+        hub.attach(ContainerOutput {
+            stdout: Some(Box::new(std::io::Cursor::new(b"x\n".to_vec()))),
+            stderr: None,
+        })
+        .expect("attach");
+        hub.quiesce_within(Duration::from_secs(5));
+        let settled = |reports: Vec<crate::logs::WriterReport>| -> Vec<(&str, bool)> {
+            reports.iter().map(|r| (r.destination, r.settled)).collect()
+        };
+        let soon = || Instant::now() + Duration::from_millis(50);
+        assert_eq!(settled(hub.close_writers(soon())), vec![("cri_log", false)]);
+        hub.resume_writers();
+        stuck.open();
+        let later = Instant::now() + Duration::from_secs(10);
+        assert_eq!(settled(hub.close_writers(later)), vec![("cri_log", true)]);
+        hub.resume_writers();
+        assert_eq!(stuck.lines(), 1);
+    }
+
+    /// SUP-3・SUP-7・#4946: 1 つ目の出力先の書き手が止まっていても、2 つ目は同じ期限の中で書き切って止まる。
+    #[test]
+    fn sup3_sup7_4946_slow_first_writer_does_not_starve_second() {
+        use crate::logs::{QueuedLogSink, cri::TeeLogSink};
+        let stuck = CountSink::new(false);
+        let cri = CountSink::new(true);
+        let hub = CaptureHub::new(Arc::new(TeeLogSink::new(
+            Arc::new(QueuedLogSink::new(stuck.clone(), "container_logs")),
+            Arc::new(QueuedLogSink::new(cri.clone(), "cri_log")),
+        )));
+        hub.attach(ContainerOutput {
+            stdout: Some(Box::new(std::io::Cursor::new(b"x\n".to_vec()))),
+            stderr: None,
+        })
+        .expect("attach");
+        hub.quiesce_within(Duration::from_secs(5));
+        let settled = |reports: Vec<crate::logs::WriterReport>| -> Vec<(&str, bool)> {
+            reports.iter().map(|r| (r.destination, r.settled)).collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_eq!(
+            settled(hub.close_writers(deadline)),
+            vec![("container_logs", false), ("cri_log", true)]
+        );
+        assert_eq!(cri.lines(), 1);
+        hub.resume_writers();
+        stuck.open();
+        let later = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            settled(hub.close_writers(later)),
+            vec![("container_logs", true), ("cri_log", true)]
+        );
     }
 }

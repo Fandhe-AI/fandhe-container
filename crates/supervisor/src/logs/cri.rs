@@ -44,7 +44,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
 use super::{
-    LinePart, LogSink, MAX_LINE_BYTES, PartEnd, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
+    LinePart, LogSink, MAX_LINE_BYTES, PartEnd, QueuedLogSink, ReopenGate, RetiredWriter,
+    SinkOutcome, StreamKind,
 };
 
 /// 1 レコードに載せる内容の最大バイト数（containerd の `max_container_log_line_size` の既定値）。
@@ -1601,6 +1602,11 @@ impl LogSink for TeeLogSink {
     /// 失敗のときはそのまま返す。失敗状態の解除は副の sink が差し替えと同じ `Mutex` の下で行う。
     fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
         self.secondary.reopen(deadline, gate)
+    }
+
+    fn writers(&self, visit: &mut dyn FnMut(&QueuedLogSink)) {
+        self.primary.writers(visit);
+        self.secondary.writers(visit);
     }
 }
 

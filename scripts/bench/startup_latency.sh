@@ -60,8 +60,8 @@
 #   --timeout（既定 10 秒・1〜120）は start 1 呼び出しの上限でもある。本番 CLI の start の受信期限は
 #   58.9 秒（CLI_START_RECEIVE_DEADLINE_MS）で、既定の 10 秒はそれより短い。start が遅いと CLI が構造化
 #   TIMEOUT を返す前に本スクリプトが打ち切る（runtime-start-failed・exit 1。この場合は stderr に hint を出す）。
-#   CLI 自身の TIMEOUT を観測したいときは --timeout 60 以上を渡す。後始末の最悪時間は 2 x --timeout のまま
-#   有界（REPAIR-5）。
+#   CLI 自身の TIMEOUT を観測したいときは --timeout 60 以上を渡す。健全なホストの start は 1 秒未満なので
+#   既定は変えない。後始末の最悪時間は 2 x --timeout のまま有界（REPAIR-5）。
 #
 # --runtime の検査（PLUG-11 に準ずる）:
 #   symlink は解決し、解決先が通常ファイル・実行可能・所有者が実行ユーザーか root・group / other 書き込み不可で、
@@ -98,6 +98,8 @@
 #     observe_us <= n x (state 1 回の所要) + (n-1) x (STATE_POLL_INTERVAL + sleep の起動)（n = state_polls）。
 #     ポーリング間隔が値に入るのは start 成功後も created が返る例外時だけで、観測期限 --timeout 秒で
 #     打ち切る（REPAIR-5）。
+#   - 上乗せの合計の目安は CLI 1 回分 x (2 + state_polls)。create・start の CLI 側の仕事は state より多いため
+#     厳密な上限ではない。
 #   - ハーネス側の上乗せ: 呼び出しごとの timeout と収集プロセス 1〜2 個の fork、時刻取得のサブシェル。
 #   - 偏りの向き: 上乗せはすべて値を大きくする（own に不利）。一方、観測点が Running の記録の観測で
 #     execve は後にずれ込み得るため、execve までを含む保証はない（own に有利になり得る）。相殺しない。

@@ -1,0 +1,559 @@
+//! 出力先ごとの列と書き手スレッドで記録先を呼ぶ [`QueuedLogSink`]（SUP-7・CRI-2・REPAIR-4・REPAIR-5・#4946）。
+//!
+//! 捕捉スレッドは断片を列へ積むだけにし、記録先（`RotatingFileSink`・`CriFileSink`）は出力先ごとに 1 本の書き手が呼ぶ。
+//! 列が満杯なら待たずに捨てる。満杯・`Ok`・`Err` の意味の正は `AGENTS.md` の「列つきの `LogSink` の満杯」の行、
+//! 判断の記録は `docs/design/container-log-queue-drop.md`。
+//!
+//! - 列の上限は断片の長さ + [`ITEM_OVERHEAD_BYTES`] の和で [`QUEUE_LIMIT_BYTES`]。列が空なら 1 件は必ず受ける
+//! - 行の途中で捨てたら内容なしの終端（[`PartEnd::Dropped`]）を上限を無視して 1 件積み、行の残りは終端まで捨てる
+//! - 記録先の最初の `Err` で失敗状態に固定して列を捨て、以後は同じコードの `Err` を返す（失った行は重複なく数える）
+//! - [`QueuedLogSink::close`] は受理を締め切り、受理済みの列を期限まで書き切る。`Drop` は待たずに締め切りだけ求める
+//! - 記録先は書き手から従来版（`append_part`・`flush`）で呼ぶ。受理の結果は列へ積んだ時点で返し済みのため
+//!
+//! 残る制約（REPAIR-3）: FS の中で止まった書き手は止められない（#4947）。包んだ記録先の `reopen`・
+//! `owns_failure_state` は外へ出さない（既定の実装のまま）。捕捉の経路への配線はまだ無い（#4946 の後続）。
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime};
+
+use fandhe_container_core::traits::{ErrorCode, TraitError};
+
+use super::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, SinkOutcome, StreamKind};
+
+/// 出力先 1 つの列の上限（バイト。CORE-9・SUP-2 との照合は設計文書の D3）。
+pub const QUEUE_LIMIT_BYTES: usize = 4 * MAX_LINE_BYTES;
+
+/// 列の 1 件あたりに数える固定の量（バイト）。空行の連続でも件数を有界にする。
+pub const ITEM_OVERHEAD_BYTES: usize = 64;
+
+/// 書き手スレッドの名前（Linux の comm の 15 文字に収め、捕捉のスレッドと区別できる長さ）。
+const WRITER_THREAD_NAME: &str = "supervisor-logw";
+
+/// 書き手 1 つの停止の結果（REPAIR-4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WriterReport {
+    /// 出力先の安定名（例: `container_logs` / `cri_log`）。
+    pub destination: &'static str,
+    /// 書き手のスレッドが期限内に抜けたか（一度も作っていなければ真）。
+    pub settled: bool,
+    /// 捨てた行数（満杯・締め切り・記録先の失敗で失った行。行単位の累積）。
+    pub dropped_lines: u64,
+    /// 停止の時点で書き切れていなかった断片の数（書いている最中の 1 件を含む）。
+    pub pending_parts: usize,
+    /// 記録先の最初の失敗。
+    pub failed: Option<ErrorCode>,
+}
+
+enum Entry {
+    Part(Item),
+    /// ここまでに受理した断片を書いたら記録先を flush する。
+    Flush,
+}
+
+impl Entry {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Part(item) => item.bytes.len().saturating_add(ITEM_OVERHEAD_BYTES),
+            Self::Flush => ITEM_OVERHEAD_BYTES,
+        }
+    }
+}
+
+struct Item {
+    stream: StreamKind,
+    bytes: Vec<u8>,
+    end: PartEnd,
+    /// 捕捉側の `index == 0`。書き手は断片の通し番号をここで 0 に戻す。
+    starts_line: bool,
+    at: SystemTime,
+}
+
+/// 捕捉側から見たストリームごとの状態。
+#[derive(Default, Clone, Copy)]
+struct StreamState {
+    /// 今の行の断片を積んでおり、終端はまだ積んでいない。
+    line_open: bool,
+    /// 今の行を捨てている（終端まで積まない）。
+    skipping: bool,
+}
+
+struct State {
+    queue: VecDeque<Entry>,
+    queued_bytes: usize,
+    streams: [StreamState; 2],
+    failed: Option<ErrorCode>,
+    dropped_lines: u64,
+    /// `writer_stalled` を出した（出力先ごとに最初の 1 回）。
+    stall_reported: bool,
+    /// 受理を締め切った（解かない）。
+    closed: bool,
+    /// 書き手が記録先へ書いてから、まだ flush していない。
+    unflushed: bool,
+    /// 書き手が列から取り出した断片を書いている最中。
+    inflight: bool,
+    /// 書き手のスレッドが生きている（作ってから抜ける直前まで）。
+    alive: bool,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    /// 列に積んだ・締め切った（書き手を起こす）。
+    work: Condvar,
+    /// 書き手が抜けた（`close` の待ちを起こす）。
+    progress: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn slot(stream: StreamKind) -> usize {
+    match stream {
+        StreamKind::Stdout => 0,
+        StreamKind::Stderr => 1,
+    }
+}
+
+/// 記録先を出力先ごとの列と書き手スレッドで呼ぶ [`LogSink`]（契約はモジュール doc）。
+pub struct QueuedLogSink {
+    inner: Arc<dyn LogSink>,
+    destination: &'static str,
+    shared: Arc<Shared>,
+}
+
+impl QueuedLogSink {
+    /// 記録先 `inner` を包む。`destination` は報告に使う安定名。スレッドは最初の受理で作る。
+    pub fn new(inner: Arc<dyn LogSink>, destination: &'static str) -> Self {
+        Self {
+            inner,
+            destination,
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    queue: VecDeque::new(),
+                    queued_bytes: 0,
+                    streams: [StreamState::default(); 2],
+                    failed: None,
+                    dropped_lines: 0,
+                    stall_reported: false,
+                    closed: false,
+                    unflushed: false,
+                    inflight: false,
+                    alive: false,
+                    handle: None,
+                }),
+                work: Condvar::new(),
+                progress: Condvar::new(),
+            }),
+        }
+    }
+
+    /// 受理を締め切り、受理済みの断片を `deadline` まで書き切るのを待つ。
+    /// - 行の途中のストリームには内容なしの終端を積み、その行を捨てた行として数える（失敗後は積まない）
+    /// - 締め切り後の追記は `FailedPrecondition` の `Err`（捨てた行として数える）
+    /// - 戻り値: 期限で抜けなければ `settled: false`（書き手は残り、後で抜ける）
+    pub fn close(&self, deadline: Instant) -> WriterReport {
+        let mut st = self.shared.lock();
+        self.request_close(&mut st);
+        while st.alive {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            st = self
+                .shared
+                .progress
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let settled = !st.alive;
+        let handle = if settled { st.handle.take() } else { None };
+        let report = WriterReport {
+            destination: self.destination,
+            settled,
+            dropped_lines: st.dropped_lines,
+            pending_parts: st
+                .queue
+                .iter()
+                .filter(|e| matches!(e, Entry::Part(_)))
+                .count()
+                .saturating_add(usize::from(st.inflight)),
+            failed: st.failed,
+        };
+        drop(st);
+        // `alive` は抜ける直前に偽になるため join はすぐ戻る。
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        report
+    }
+
+    fn request_close(&self, st: &mut State) {
+        if !st.closed {
+            st.closed = true;
+            // 失敗済みなら開いた行は `fail` が数え、列も捨てた。
+            if st.failed.is_none() {
+                close_open_lines(st);
+            }
+            self.ensure_running(st);
+        }
+        self.shared.work.notify_all();
+    }
+
+    /// 書き手が居らず、列が空でなく、失敗していなければ書き手を作る。作れなければ `Internal` で失敗状態にする。
+    fn ensure_running(&self, st: &mut State) {
+        if st.alive || st.queue.is_empty() || st.failed.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let inner = Arc::clone(&self.inner);
+        let spawned = std::thread::Builder::new()
+            .name(WRITER_THREAD_NAME.to_string())
+            .spawn(move || run_writer(&shared, inner.as_ref()));
+        match spawned {
+            Ok(handle) => {
+                st.alive = true;
+                st.handle = Some(handle);
+            }
+            Err(_) => fail(st, ErrorCode::Internal, [false; 2], false),
+        }
+    }
+
+    /// 断片を列へ積む。満杯なら待たずに捨てて `Unaccepted(ResourceExhausted)`（契約はモジュール doc）。
+    fn enqueue(
+        &self,
+        stream: StreamKind,
+        bytes: &[u8],
+        end: PartEnd,
+        starts_line: bool,
+        at: SystemTime,
+    ) -> Result<SinkOutcome, TraitError> {
+        let i = slot(stream);
+        let mut st = self.shared.lock();
+        if let Some(code) = st.failed {
+            return Err(failed_error(code));
+        }
+        // 行の頭では前の行の状態を捨てる（終端の来なかった前の行は記録先が行頭で閉じる）。
+        let mut s = if starts_line {
+            StreamState::default()
+        } else {
+            st.streams.get(i).copied().unwrap_or_default()
+        };
+        if st.closed {
+            if !s.skipping {
+                st.dropped_lines = st.dropped_lines.saturating_add(1);
+            }
+            s.skipping = end == PartEnd::Continued;
+            set_stream(&mut st, i, s);
+            return Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "log destination writer is closed",
+            ));
+        }
+        if s.skipping {
+            s.skipping = end == PartEnd::Continued;
+            set_stream(&mut st, i, s);
+            return Ok(SinkOutcome::Unaccepted(ErrorCode::ResourceExhausted));
+        }
+        let cost = bytes.len().saturating_add(ITEM_OVERHEAD_BYTES);
+        if !st.queue.is_empty() && st.queued_bytes.saturating_add(cost) > QUEUE_LIMIT_BYTES {
+            drop_part(&mut st, i, s, stream, end, at);
+            let first = !std::mem::replace(&mut st.stall_reported, true);
+            drop(st);
+            self.shared.work.notify_one();
+            if first {
+                report_stall(self.destination);
+            }
+            return Ok(SinkOutcome::Unaccepted(ErrorCode::ResourceExhausted));
+        }
+        s.line_open = end == PartEnd::Continued;
+        set_stream(&mut st, i, s);
+        push(
+            &mut st,
+            Entry::Part(Item {
+                stream,
+                bytes: bytes.to_vec(),
+                end,
+                starts_line,
+                at,
+            }),
+        );
+        self.ensure_running(&mut st);
+        self.shared.work.notify_one();
+        match st.failed {
+            Some(code) => Err(failed_error(code)),
+            None => Ok(SinkOutcome::Accepted),
+        }
+    }
+}
+
+fn failed_error(code: ErrorCode) -> TraitError {
+    TraitError::new(code, "log destination writer is in failed state")
+}
+
+fn set_stream(st: &mut State, i: usize, s: StreamState) {
+    if let Some(slot) = st.streams.get_mut(i) {
+        *slot = s;
+    }
+}
+
+fn push(st: &mut State, entry: Entry) {
+    st.queued_bytes = st.queued_bytes.saturating_add(entry.cost());
+    st.queue.push_back(entry);
+}
+
+/// 断片を捨てて行を数える。行の途中なら終端を上限を無視して積み、行の残りを捨てる設定にする。
+fn drop_part(
+    st: &mut State,
+    i: usize,
+    mut s: StreamState,
+    stream: StreamKind,
+    end: PartEnd,
+    at: SystemTime,
+) {
+    st.dropped_lines = st.dropped_lines.saturating_add(1);
+    if s.line_open {
+        push(
+            st,
+            Entry::Part(Item {
+                stream,
+                bytes: Vec::new(),
+                end: PartEnd::Dropped,
+                starts_line: false,
+                at,
+            }),
+        );
+        s.line_open = false;
+    }
+    s.skipping = end == PartEnd::Continued;
+    set_stream(st, i, s);
+}
+
+/// 締め切りで、行の途中のストリームに終端を積み、その行を捨てた行として数える。
+fn close_open_lines(st: &mut State) {
+    for stream in [StreamKind::Stdout, StreamKind::Stderr] {
+        let i = slot(stream);
+        let s = st.streams.get(i).copied().unwrap_or_default();
+        if s.line_open {
+            drop_part(st, i, s, stream, PartEnd::Continued, SystemTime::now());
+        }
+    }
+}
+
+/// 失敗で失う行の数（重複なし）。`open` は書き手側で書きかけの行があるストリーム、`inflight` は失敗した呼び出しで
+/// 行を失ったか。`Dropped` の終端は捨てたときに数え済みの行を閉じるだけで数えない。
+fn lost_lines(queue: &VecDeque<Entry>, mut open: [bool; 2], inflight: bool) -> u64 {
+    let mut lost = u64::from(inflight);
+    for entry in queue {
+        let Entry::Part(item) = entry else { continue };
+        let Some(o) = open.get_mut(slot(item.stream)) else {
+            continue;
+        };
+        if item.starts_line && *o {
+            // 終端の来なかった前の行（読み取りエラー）。
+            lost = lost.saturating_add(1);
+            *o = false;
+        }
+        match item.end {
+            PartEnd::Continued => *o = true,
+            PartEnd::Dropped => *o = false,
+            _ => {
+                lost = lost.saturating_add(1);
+                *o = false;
+            }
+        }
+    }
+    lost.saturating_add(open.iter().map(|o| u64::from(*o)).sum::<u64>())
+}
+
+/// 失敗状態に固定し、列を捨てる。
+fn fail(st: &mut State, code: ErrorCode, open: [bool; 2], inflight: bool) {
+    if st.failed.is_some() {
+        return;
+    }
+    st.failed = Some(code);
+    let lost = lost_lines(&st.queue, open, inflight);
+    st.dropped_lines = st.dropped_lines.saturating_add(lost);
+    st.queue.clear();
+    st.queued_bytes = 0;
+}
+
+/// 書き手スレッドの本体。flush の印・列が空になったとき・抜ける前に記録先を flush する。
+/// 締め切り後に列が空になるか、失敗したら抜ける。
+fn run_writer(shared: &Shared, inner: &dyn LogSink) {
+    // ストリームごとの断片の通し番号と先頭断片（捨てた断片を飛ばしても記録先へ整った `LinePart` を渡す）。
+    let mut lines: [(u64, Vec<u8>); 2] = Default::default();
+    let mut st = shared.lock();
+    loop {
+        let entry = if let Some(entry) = st.queue.pop_front() {
+            st.queued_bytes = st.queued_bytes.saturating_sub(entry.cost());
+            entry
+        } else if st.failed.is_some() {
+            break;
+        } else if !st.closed {
+            st = shared.work.wait(st).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        } else if st.unflushed {
+            Entry::Flush
+        } else {
+            break;
+        };
+        let (item, flush) = match entry {
+            Entry::Part(item) => {
+                st.unflushed = true;
+                st.inflight = true;
+                (Some(item), false)
+            }
+            Entry::Flush => (None, std::mem::take(&mut st.unflushed)),
+        };
+        // 失敗したときに失う行があるか（数え済みの `Dropped` の終端は除く）。
+        let mut lost_inflight = item
+            .as_ref()
+            .is_some_and(|it| !matches!(it.end, PartEnd::Continued | PartEnd::Dropped));
+        drop(st);
+        let mut result = match item {
+            Some(item) => write_item(inner, &mut lines, item),
+            None if flush => inner.flush(),
+            None => Ok(()),
+        };
+        st = shared.lock();
+        st.inflight = false;
+        if result.is_ok() && st.unflushed && st.queue.is_empty() {
+            st.unflushed = false;
+            // 追記は済んでいる。flush の失敗で書き終えた行を失ったとは数えない（#4953）。
+            lost_inflight = false;
+            drop(st);
+            result = inner.flush();
+            st = shared.lock();
+        }
+        if let Err(e) = result {
+            let open = [lines[0].0 > 0, lines[1].0 > 0];
+            fail(&mut st, e.code(), open, lost_inflight);
+        }
+    }
+    st.alive = false;
+    drop(st);
+    shared.progress.notify_all();
+}
+
+fn write_item(
+    inner: &dyn LogSink,
+    lines: &mut [(u64, Vec<u8>); 2],
+    item: Item,
+) -> Result<(), TraitError> {
+    let Some((index, head)) = lines.get_mut(slot(item.stream)) else {
+        return Ok(());
+    };
+    if item.starts_line {
+        *index = 0;
+        *head = Vec::new();
+    }
+    let part = LinePart {
+        index: *index,
+        end: item.end,
+        head: if *index == 0 { &[] } else { head },
+        at: item.at,
+    };
+    let result = inner.append_part(item.stream, &item.bytes, part);
+    if item.end == PartEnd::Continued {
+        if *index == 0 {
+            *head = item.bytes;
+        }
+        *index = index.saturating_add(1);
+    } else {
+        *index = 0;
+        *head = Vec::new();
+    }
+    result
+}
+
+/// 出力先で最初に捨てたことを構造化 1 行で stderr へ出す（待たない。行の内容・パスは含めない。REPAIR-4）。
+fn report_stall(destination: &'static str) {
+    let line = format!(
+        "{{\"component\":\"supervisor.logs\",\"operation\":\"queued_append\",\"result\":\"writer_stalled\",\"destination\":\"{destination}\"}}\n"
+    );
+    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+}
+
+/// 記録先と同じ入力の拒否（書き手で拒否されて出力先ごと失敗状態にしない）。
+fn check_part(bytes: &[u8]) -> Result<(), TraitError> {
+    if bytes.len() > MAX_LINE_BYTES {
+        return Err(TraitError::new(
+            ErrorCode::InvalidArgument,
+            "log line part exceeds the maximum length",
+        ));
+    }
+    if bytes.contains(&b'\n') {
+        return Err(TraitError::new(
+            ErrorCode::InvalidArgument,
+            "log line must not contain a line feed",
+        ));
+    }
+    Ok(())
+}
+
+impl LogSink for QueuedLogSink {
+    /// 1 行を積む（[`MAX_LINE_BYTES`] で切り詰める）。満杯で捨てても `Ok`。
+    fn append(&self, stream: StreamKind, line: &[u8]) -> Result<(), TraitError> {
+        let line = line.get(..MAX_LINE_BYTES).unwrap_or(line);
+        check_part(line)?;
+        self.enqueue(stream, line, PartEnd::Lf, true, SystemTime::now())
+            .map(|_| ())
+    }
+
+    /// 満杯で捨てても `Ok`（`Err` は恒久失敗だけ）。
+    fn append_part(
+        &self,
+        stream: StreamKind,
+        bytes: &[u8],
+        part: LinePart<'_>,
+    ) -> Result<(), TraitError> {
+        self.append_part_outcome(stream, bytes, part).map(|_| ())
+    }
+
+    fn append_part_outcome(
+        &self,
+        stream: StreamKind,
+        bytes: &[u8],
+        part: LinePart<'_>,
+    ) -> Result<SinkOutcome, TraitError> {
+        check_part(bytes)?;
+        self.enqueue(stream, bytes, part.end, part.index == 0, part.at)
+    }
+
+    /// 書き手を待たず、flush の印を列へ積む（書きかけ・積んだ断片があり、直前が印でないときだけ）。
+    fn flush(&self) -> Result<(), TraitError> {
+        let mut st = self.shared.lock();
+        if let Some(code) = st.failed {
+            return Err(failed_error(code));
+        }
+        if (st.inflight || st.queue.iter().any(|e| matches!(e, Entry::Part(_))))
+            && !matches!(st.queue.back(), Some(Entry::Flush))
+        {
+            push(&mut st, Entry::Flush);
+            self.ensure_running(&mut st);
+            self.shared.work.notify_one();
+        }
+        match st.failed {
+            Some(code) => Err(failed_error(code)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for QueuedLogSink {
+    /// 締め切りだけ求めて待たない（書き手は受理済みの列を書き切って抜け、記録先を手放す）。
+    fn drop(&mut self) {
+        let mut st = self.shared.lock();
+        self.request_close(&mut st);
+    }
+}
+
+#[cfg(test)]
+mod tests;

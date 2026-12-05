@@ -1,128 +1,38 @@
-//! バッチ write-back の実行と、サーバー側 ACK 返却（TASK-13.2.2・IO-1・#822）。
+//! バッチ write-back の実行と、サーバー側 ACK 返却（TASK-13.2.2・IO-1）。
 //!
-//! [`crate::batch::BatchBuffer`]（TASK-13.1）がメモリ内で集約した
-//! [`crate::batch::Batch`] を実際にディスクへ書き込み、書き込み完了後に
-//! [`crate::protocol::FrameKind::Ack`] フレームを返すところまでをつなぐ。
-//! [`crate::server::UdsConnection`]（TASK-13.2.1・#820）のようなトランスポート
-//! 1 本（[`crate::transport::FrameSender`] + [`crate::transport::FrameReceiver`]）を
-//! 受け取り、そのトランスポート固有のコードには依存しない（generic）ため、
-//! 偽トランスポートによる単体テストと、実際の UDS を使った結合試験の両方から
-//! 検証できる。
+//! [`crate::batch::BatchBuffer`]（TASK-13.1）が集約した [`crate::batch::Batch`] をディスクへ書き込み、完了後に
+//! [`crate::protocol::FrameKind::Ack`] を返す。トランスポート 1 本（[`crate::transport::FrameSender`] +
+//! [`crate::transport::FrameReceiver`]。例: [`crate::server::UdsConnection`]・TASK-13.2.1）を受け取る generic な実装。
 //!
-//! # ACK の意味論（受入基準 2・3。IO-1 と IO-2 の区別）
-//!
-//! [`serve_connection`] が返す通常 ACK（[`FrameKind::Ack`]）は、**そのバッチの
-//! 全フレームについて [`BatchSink::write_batch`] が `Ok` を返した時点**（＝OS の
-//! ページキャッシュへの `write()` 発行が完了した時点）で送る。`fsync(2)` /
-//! `syncfs(2)` 等の永続化は待たない。プロセスが正常に動いている限りこの時点の
-//! データは他の reader から見えるが、プロセスクラッシュや電源断では失われうる。
-//! これは IO-1 が言う「バッファリング時点で ACK」の、本実装における対応物である。
-//!
-//! 永続化完了を保証するのは IO-2 の FLUSH ACK（[`FrameKind::FlushAck`]）のみで
-//! あり、`Flush` 受信時に [`BatchSink::persist`] の成功を待ってから送る
-//! （下記「FLUSH フレームの扱い」節。TASK-15.2.2・#824）。利用者向けの
-//! 契約は `docs/api/io-barrier.md`（TASK-17・#92）を参照。
-//!
-//! # 書き込み先（ワイヤーにパスがない。D1）
-//!
-//! [`crate::payload`]（TASK-12.2）が定めるワイヤー形式は `[request_id][body]`
-//! のみでパス・オフセットを持たないため、本モジュールはファイル命名規則を
-//! 独自に作らない。代わりに書き込み先を [`BatchSink`] トレイトとして抽象化し、
-//! 呼び出し側が開いた [`std::fs::File`] へ不透明な `body` を到着順に追記する
-//! だけの実装（[`AppendFileSink`]）を提供する。サーバーはワイヤーからパスを
-//! 一切受け取らず解決もしないため、パストラバーサル・symlink 経由の書き込み
-//! 経路は構造上生まれない（security.md）。
-//!
-//! `body` を不透明なバイト列として追記するのはスタブの意味論であり
-//! （REPAIR-3）、ファイル操作（パス・rename・truncate 等。TASK-14 の整合性
-//! スイートが要する）をペイロードで表す形式のうち作成・追記・Close・Nack は v2
-//! （`PROTOCOL_VERSION` 2。#3161）の符号化と復号が実装済みで、その処理は別モード
-//! （ファイル操作モード。[`crate::file_serve::serve_file_connection`]・#3163）が担う。
-//! 本関数は単一 sink モードで、v2 のファイル操作の種別を受けたら接続全体を
-//! `InvalidArgument` で終える（F3）。
-//!
-//! パスを持つ作成の入口は [`crate::guest_files::GuestFileCreator`]（TASK-19.2・
-//! IO-5・#100）で、サーバー側 API が大文字小文字衝突を検査したうえでファイルを
-//! 作り、[`AppendFileSink`] を返す。ワイヤーは引き続きパスを持たない。
-//!
-//! # FLUSH フレームの扱い（IO-2・TASK-15.2.2・#824。FlushAck は偽装しない）
-//!
-//! [`FrameKind::Flush`] を受信すると、まず [`decode_request`] で形式
-//! （request id がちょうど 8 バイト・body が空）を検証する（Codex #822
-//! レビュー指摘。`Write` と同じ検証を経ないまま `take_pending` へ進むと、
-//! request id 欠如や余分な body を持つ不正な Flush までバリアとして働き、
-//! クライアントが ACK していない保留分を誤って確定させてしまうため）。
-//! 検証を通ったら [`crate::batch::BatchBuffer::take_pending`] で件数未達の
-//! まま滞留していた分を取り出して書き込み、通常 ACK を返した後、
-//! [`BatchSink::persist`]（Linux の [`AppendFileSink`] は `syncfs(2)`）で
-//! 永続化し、**成功したときだけ** [`FrameKind::FlushAck`] を送ってループを
-//! 継続する。`persist` が失敗・タイムアウト・未対応（既定実装・Linux 5.8 未満・
-//! 非 Linux は [`crate::error::IoErrorCode::Unimplemented`]。判定は
-//! [`crate::barrier::persist_support`]）のときは FlushAck を送らず、
-//! そのエラーで処理を終える（fail-closed。プロトコルにエラーフレームはなく、
-//! クライアントは EOF を `Unavailable` として観測する）。
-//!
-//! # バッチが件数未達のまま残る場合の発火条件（D3。運用制約）
-//!
-//! ACK をバッチ書き込みの後に返すため、クライアントが `batch_size` 未満だけ
-//! 送って ACK を待つと、サーバー側に発火のきっかけがない。本実装で使える
-//! 発火条件は [`crate::batch::BatchTrigger::SizeReached`]・
-//! [`crate::batch::BatchTrigger::BytesLimitReached`]・[`FrameKind::Flush`]、および
-//! 未フラッシュ滞留量の上限到達（自動フラッシュ。下記「自動フラッシュ」節）のみ
-//! （時間ベースの追い出しは範囲外）。呼び出し側は
-//! 「クライアントの in-flight 上限 ≥ `batch_size`、または件数未達分の後に
-//! `Flush` を送ること」を運用上の前提とする（既定値 64 / 64 で整合）。
-//!
-//! # 自動フラッシュ（IO-10・TASK-16.2・#91）
-//!
-//! 未フラッシュ滞留量（[`WritebackStats::unflushed`]）が [`UnflushedLimit`]
-//! （件数またはバイト。既定 4096 件・256 MiB。暫定値で校正は TASK-88）に達したら、
-//! サーバー側が同期的に滞留分の書き込み・通常 ACK と `persist` を行い、滞留量を 0 に
-//! 戻す。Write を加えるとバイト上限を超える場合は、その Write を受理する前に既存の
-//! 滞留分を自動フラッシュする。**FlushAck は送らない**（クライアントの request id が
-//! なく、要求されていない FlushAck は ACK 順序対応付けの契約を壊すため）。したがって
-//! 自動フラッシュはクライアントへの永続化の通知ではなく、永続化の保証が必要なら従来どおり
-//! 明示 `Flush` と FlushAck を使う（IO-2）。自動フラッシュの失敗（write・persist の
-//! 失敗・タイムアウト・未対応）は明示 Flush と同じく fail-closed でそのエラーで接続を終える。
-//! 特に `persist` 非対応環境では、Flush を送らないまま上限に達した接続は
-//! [`IoErrorCode::Unimplemented`] で終わる（上限超過の防止を優先する）。
-//! 上限は [`serve_connection_with_limit`] で指定し、[`serve_connection`] は既定値を使う。
-//!
-//! # ACK していない保留分の扱い（D5。接続断・エラー時は破棄）
-//!
-//! 受信エラー（EOF を含む）・プロトコル違反・sink の失敗で処理を終えるとき、
-//! [`crate::batch::BatchBuffer`] に残った保留分は**書き込まずに破棄**する
-//! （[`WritebackStats::discarded_pending_frames`] に件数を残す）。ACK を返して
-//! いない以上クライアントはそれらを前提にできず、書いてしまうと再送時に
-//! 重複を生むため（P1-3 の fail-closed と一貫する）。
-//!
-//! # sink の失敗（D6）
-//!
-//! [`BatchSink::write_batch`] が `Err` を返すと、そのバッチのフレームには
-//! ACK を 1 件も返さずに処理を終える。バッチの途中まで書き込まれた可能性が
-//! ある（部分書き込み）ため、ACK 前の書き込みは「書かれたかどうか不定」と
-//! いう意味論になる。
-//!
-//! # 受信上限（D9。`pending_frames` に `0` を渡す根拠）
-//!
-//! 本モジュールの write-back は同期的（`Ready` になったバッチをその場で
-//! 書き込み・ACK まで終えてから次のフレームを受信する）であり、受信時点で
-//! 「排出済みだが未書き込み」のキューは常に空になる。また
-//! `BatchBuffer::len() < batch_size ≤ max_pending_frames`（`ReceiveLimits::for_batch`
-//! 由来の場合）も常に成り立つ。したがって [`crate::recv_limits::ReceiveLimits::admit`]
-//! へ渡す `pending_frames` は常に `0` で構造上正確であり（[`crate::server`]・
-//! [`crate::recv_limits`] も同じ不変条件を前提とする）、本モジュールが独自に
-//! 別の値を計算する必要はない。自動フラッシュも同期処理のためこの不変条件を保つ。write-back を非同期化する場合はこの前提を
-//! 見直す必要がある。
-//!
-//! # 呼び出し文脈
-//!
-//! [`crate::server::UdsConnection`]（TASK-13.2.1・#820）のような
-//! `FrameSender<Frame = Frame> + FrameReceiver<Frame = Frame>` を実装する
-//! 1 接続分のトランスポートを受け取り、[`serve_connection`] が受信ループを
-//! 回す。受付ループ（accept → serve_connection → 次の accept）・同時接続数の
-//! 上限・クライアント側 UDS 接続との本番結合は本モジュールの範囲外で、
-//! 別 sub-issue（要起票。`server.rs` モジュール doc 参照）が担う。
+//! - ACK（IO-1・受入基準 2・3）: 通常 ACK（[`FrameKind::Ack`]）は、バッチの全フレームで [`BatchSink::write_batch`] が
+//!   `Ok` を返した時点（OS のページキャッシュへの `write()` 完了）で送る。`fsync(2)` / `syncfs(2)` は待たず、クラッシュや
+//!   電源断では失われうる。永続化を保証するのは IO-2 の [`FrameKind::FlushAck`] のみ（契約は `docs/api/io-barrier.md`・TASK-17）。
+//! - 書き込み先（D1）: ワイヤー形式 `[request_id][body]`（[`crate::payload`]・TASK-12.2）はパスを持たないため [`BatchSink`] に
+//!   抽象化する。[`AppendFileSink`] は呼び出し側が開いた [`std::fs::File`] へ不透明な `body` を到着順に追記するだけで、サーバーは
+//!   パスを受け取らず解決もしないため、パストラバーサル・symlink 経由の書き込みは構造上生まれない（security.md・REPAIR-3）。
+//!   v2（`PROTOCOL_VERSION` 2）のファイル操作の種別は別モード（[`crate::file_serve::serve_file_connection`]）が担い、
+//!   本関数は単一 sink モードのため受けたら接続全体を `InvalidArgument` で終える（F3）。
+//! - FLUSH（IO-2・TASK-15.2.2）: [`decode_request`] で形式（request id がちょうど 8 バイト・body 空）を検証する（不正な Flush が
+//!   バリアになると、ACK していない保留分を誤って確定させるため）。通過したら [`crate::batch::BatchBuffer::take_pending`] の
+//!   滞留分を書き込み・通常 ACK し、[`BatchSink::persist`]（Linux の [`AppendFileSink`] は `syncfs(2)`）が成功したときだけ
+//!   [`FrameKind::FlushAck`] を送る。`persist` が失敗・タイムアウト・未対応（既定実装・Linux 5.8 未満・非 Linux は
+//!   [`crate::error::IoErrorCode::Unimplemented`]。判定は [`crate::barrier::persist_support`]）なら FlushAck を送らずそのエラーで
+//!   終える（fail-closed。エラーフレームはなく、クライアントは EOF を `Unavailable` として観測する）。
+//! - 発火条件（D3・運用制約）: 件数未達分は [`crate::batch::BatchTrigger::SizeReached`]・[`crate::batch::BatchTrigger::BytesLimitReached`]・
+//!   [`FrameKind::Flush`]・滞留量上限（自動フラッシュ）でのみ発火する（時間ベースの追い出しは範囲外）。呼び出し側は
+//!   「クライアントの in-flight 上限 ≥ `batch_size`、または件数未達分の後に `Flush` を送ること」を前提とする（既定 64 / 64 で整合）。
+//! - 自動フラッシュ（IO-10・TASK-16.2）: 未フラッシュ滞留量（[`WritebackStats::unflushed`]）が [`UnflushedLimit`]（件数またはバイト。
+//!   既定 4096 件・256 MiB。暫定値で校正は TASK-88）に達したら、滞留分の書き込み・通常 ACK と `persist` を同期的に行う（Write を加えると
+//!   バイト上限を超える場合は受理前に実施）。FlushAck は送らない（request id がなく、要求されていない FlushAck は ACK 順序対応付けを壊すため）。
+//!   失敗は明示 Flush と同じく fail-closed で、`persist` 非対応環境では [`IoErrorCode::Unimplemented`] で終わる。上限は
+//!   [`serve_connection_with_limit`] で指定し、[`serve_connection`] は既定値を使う。
+//! - 保留分と sink 失敗（D5・D6）: 受信エラー（EOF を含む）・プロトコル違反・sink の失敗で終えるとき、[`crate::batch::BatchBuffer`] の
+//!   保留分は書き込まず破棄する（[`WritebackStats::discarded_pending_frames`] に件数。ACK していない分を書くと再送で重複するため）。
+//!   [`BatchSink::write_batch`] が `Err` ならそのバッチには ACK を 1 件も返さない（部分書き込みがありうるため書かれたかどうかは不定）。
+//! - 受信上限（D9）: write-back は同期的で、排出済み未書き込みのキューは常に空、`BatchBuffer::len() < batch_size ≤ max_pending_frames`
+//!   （`ReceiveLimits::for_batch` 由来）も常に成り立つため、[`crate::recv_limits::ReceiveLimits::admit`] へ渡す `pending_frames` は
+//!   常に `0` で正確（[`crate::server`]・[`crate::recv_limits`] も同じ不変条件を前提とし、非同期化する場合は見直す）。
+//! - 範囲外: 受付ループ・同時接続数の上限・クライアント側 UDS との本番結合は別 sub-issue（要起票。`server.rs` モジュール doc 参照）。
 
 use std::fs::File;
 use std::io::{self, Seek as _, SeekFrom, Write as _};
@@ -181,7 +91,7 @@ pub trait BatchSink {
     fn write_batch(&mut self, batch: &Batch) -> Result<SinkWriteReport, IoError>;
 
     /// これまでに `write_batch` が `Ok` を返した書き込みをすべて永続化する
-    /// （FLUSH バリア用。IO-2・TASK-15.2.2・#824）。
+    /// （FLUSH バリア用。IO-2・TASK-15.2.2）。
     ///
     /// [`serve_connection`] が `Flush` 受信時に、滞留分の書き込みと通常 ACK の
     /// 後に呼び、`Ok` のときだけ [`FrameKind::FlushAck`] を送る。
@@ -221,50 +131,32 @@ impl SinkPersistReport {
     }
 }
 
-/// [`BatchSink`] の最小実装: 呼び出し側が開いた [`File`] へ、バッチ内の各
-/// `Write` フレームの body を到着順に `write_all` で追記する（D1）。
-///
-/// パス解決・ファイルの作成・rename・truncate は行わない（それらはワイヤーに
-/// 表現がなく、TASK-14 のファイル操作ペイロード拡張までは呼び出し側が
-/// `File` を用意する）。
+/// [`BatchSink`] の最小実装: 呼び出し側が開いた [`File`] へ、バッチ内の各 `Write` フレームの body を到着順に
+/// `write_all` で追記する（D1）。パス解決・ファイルの作成・rename・truncate は行わない（ワイヤーに表現がなく、
+/// TASK-14 のファイル操作ペイロード拡張までは呼び出し側が `File` を用意する）。
 ///
 /// # 永続化（IO-2・TASK-15.2.2）
-/// [`BatchSink::persist`] は [`crate::barrier::persist_support`] が対応と判定した
-/// 環境で永続化する（Linux 5.8 以上は `syncfs(2)`、macOS / Windows は TASK-15.3・#88 の
-/// ファイルへの `fcntl(F_FULLFSYNC)` / `FlushFileBuffers` に加え、[`AppendFileSink::open_in`] /
-/// [`crate::GuestFileCreator`] が
-/// ファイルを開いた・作ったディレクトリハンドルの同期。[`AppendFileSink::new`] で作った
-/// 親ディレクトリのない sink はエントリを保証できず `Unimplemented`。他は
-/// `Unimplemented`）。syncfs を発行した後に失敗・タイムアウトした
-/// sink はポイズンされ（カーネル版数拒否・fd 複製・枠確保・スレッド生成など
-/// 発行前の失敗はポイズンせず再試行可）、以後の `persist` は syscall を発行せず
-/// `Internal` を返す。
-/// dup した fd は open file description を共有するため、タイムアウトした
-/// helper が後から書き戻しエラー（errseq）を消費すると、再試行の `syncfs` が
-/// 永続化されていないのに 0 を返しうるため。
+/// [`BatchSink::persist`] は [`crate::barrier::persist_support`] が対応と判定した環境で永続化する（Linux 5.8 以上は
+/// `syncfs(2)`、macOS / Windows は TASK-15.3 のファイルへの `fcntl(F_FULLFSYNC)` / `FlushFileBuffers` と、
+/// [`AppendFileSink::open_in`] / [`crate::GuestFileCreator`] が開いた・作ったディレクトリハンドルの同期。
+/// [`AppendFileSink::new`] で作った親ディレクトリのない sink はエントリを保証できず `Unimplemented`。他の環境も
+/// `Unimplemented`）。syncfs 発行後に失敗・タイムアウトした sink はポイズンされ（カーネル版数拒否・fd 複製・枠確保・
+/// スレッド生成など発行前の失敗はポイズンせず再試行可）、以後の `persist` は syscall を発行せず `Internal` を返す
+/// （dup した fd は open file description を共有し、タイムアウトした helper が後から書き戻しエラー〔errseq〕を消費すると、
+/// 再試行の `syncfs` が未永続化なのに 0 を返しうるため）。
 ///
-/// # 保証範囲と単一書き込み元の前提（IO-2。Codex #1142 指摘）
-/// FlushAck が保証するのは、`write_batch` 経由で受理した書き込みの永続化だけで
-/// ある。呼び出し側が `new` に渡す前に `try_clone()` したハンドルや、同じファイルを
-/// 別に開いたハンドル・別プロセスからの書き込みは保証の対象外で、dirty 追跡にも
-/// 反映されない（直近の成功以降に `write_batch` がなければ、それらの書き込みが
-/// あっても syncfs を省略して FlushAck を返す）。本 sink を使う呼び出し側は、
-/// 対象ファイルへの書き込みをこの sink に一本化すること（`new` の「単一の
-/// `serve_connection` ループからのみ使われる前提」と同じ契約）。書き込みを伴わない
-/// FLUSH で syncfs を省略するのは、同一 UID の接続元が FS 全体の同期を繰り返し
-/// 起動できる増幅（#824 の A4・Codex #1142 の P1 指摘）への対策であり、FLUSH ごとに
-/// 無条件で syncfs を発行する方式には戻さない。書き込みを挟む FLUSH については、
-/// プロセス全体で同時に実行中の syncfs の数を [`crate::barrier::MaxConcurrentPersist`]
-/// （既定 2）までに抑え、超えた FLUSH は `with_flush_timeout` の期限内で枠を待つ
-/// （期限切れは FlushAck なしの `Timeout`・ポイズンなし）。接続を増やしても同時負荷は
-/// 上限までに留まるが、syncfs の回数そのものは減らさず（この sink は必ず自分の fd で
-/// 発行する）、頻度（間隔）の制限も行わない。
+/// # 保証範囲と単一書き込み元の前提（IO-2）
+/// FlushAck が保証するのは `write_batch` 経由で受理した書き込みの永続化だけ。`new` に渡す前に `try_clone()` した
+/// ハンドル・別に開いたハンドル・別プロセスからの書き込みは対象外で、dirty 追跡にも反映されない（直近の成功以降に
+/// `write_batch` がなければ syncfs を省略して FlushAck を返す）ため、対象ファイルへの書き込みはこの sink に一本化すること。
+/// - 書き込みを伴わない FLUSH は syncfs を省略する（同一 UID の接続元が FS 全体の同期を繰り返し起動できる増幅〔A4〕への対策）。
+/// - 書き込みを挟む FLUSH は、プロセス全体の同時 syncfs 数を [`crate::barrier::MaxConcurrentPersist`]（既定 2）までに抑え、
+///   超えた FLUSH は `with_flush_timeout` の期限内で枠を待つ（期限切れは FlushAck なしの `Timeout`・ポイズンなし）。
+///   syncfs の回数そのもの（必ず自分の fd で発行する）や頻度（間隔）は制限しない。
 ///
-/// 未対応の範囲（REPAIR-3）: タイムアウトは最大 10 秒で、未書き戻しデータが
-/// 大量にあると超えうる（その場合 FlushAck は返らない）。fd を開く前に起きた
-/// 書き戻しエラーは報告されない。Linux 5.8 未満は書き戻しエラーが報告されないため
-/// `Unimplemented` で拒否する（`barrier` モジュール参照。ポイズンしない）。
-/// 電源断への耐性は本 crate では検証しない（TASK-18）。
+/// 未対応の範囲（REPAIR-3）: タイムアウトは最大 10 秒で、未書き戻しデータが大量にあると超えうる（FlushAck は返らない）。
+/// fd を開く前の書き戻しエラーは報告されない。Linux 5.8 未満は書き戻しエラーが報告されないため `Unimplemented` で
+/// 拒否する（ポイズンしない）。電源断への耐性は本 crate では検証しない（TASK-18）。
 pub struct AppendFileSink {
     file: File,
     flush_timeout: IoTimeout,
@@ -280,7 +172,7 @@ pub struct AppendFileSink {
     /// `crate::barrier::default_persist_limiter`。単体テストだけが差し替える）。
     persist_limiter: &'static crate::barrier::PersistLimiter,
     /// 対象ファイルのディレクトリエントリを永続化するために同期する親ディレクトリ
-    /// （TASK-15.3・#88。macOS / Windows 専用。Linux は `syncfs` が FS 全体を
+    /// （TASK-15.3。macOS / Windows 専用。Linux は `syncfs` が FS 全体を
     /// 同期するため使わない）。ファイルを開いた・作ったハンドルだけが入る
     /// （[`AppendFileSink::open_in`]・`GuestFileCreator`）。`None` は未指定で、その環境
     /// ではファイルの名前が電源断で失われうるため `persist` は `Unimplemented` で拒否する。
@@ -291,42 +183,28 @@ pub struct AppendFileSink {
 }
 
 impl AppendFileSink {
-    /// 追記先の `file` から sink を作る。`file` は呼び出し側が書き込みモードで
-    /// 開いたものとする。以後の対象ファイルへの書き込みはこの sink に一本化する
-    /// こと（別ハンドルからの書き込みは FlushAck の保証対象外。構造体 doc
+    /// 追記先の `file` から sink を作る。`file` は呼び出し側が書き込みモードで開いたものとする。以後の対象ファイルへの
+    /// 書き込みはこの sink に一本化すること（別ハンドルからの書き込みは FlushAck の保証対象外。構造体 doc
     /// 「保証範囲と単一書き込み元の前提」。IO-2）。
     ///
-    /// # 末尾への位置合わせ（Codex #822 / #1125 レビュー指摘）
+    /// # 末尾への位置合わせ
+    /// `file` を `append(true)` なしの `write(true)` で開いただけでは書き込み位置が先頭になり、`write_batch` の
+    /// `write_all` が既存内容を上書きする。開き方に関わらず追記契約を満たすよう、ここで `SeekFrom::End(0)` へ
+    /// 位置合わせしてから返す（`seek` の失敗は生成時点で返す）。
     ///
-    /// `AppendFileSink` は「到着順に追記する」契約（構造体ドキュメント参照）を
-    /// 持つが、`file` を `OpenOptions::write(true)`（`append(true)` を付けずに）
-    /// で開いただけでは書き込み位置が既定でファイル先頭になり、`write_batch`
-    /// の `write_all` が既存内容を上書きしてしまう。呼び出し側がどちらの
-    /// モードで開いたかに関わらず追記契約を満たせるよう、ここで明示的に
-    /// `SeekFrom::End(0)` へ位置合わせしてから返す（`seek` の失敗を生成時点で
-    /// 呼び出し側へ返すため）。
+    /// 位置合わせは [`BatchSink::write_batch`] の先頭でもバッチごとに行う。通常モード（非 `O_APPEND`）で一度だけ
+    /// `seek` すると、バッチの合間に外部から truncate されたときカーソルが古い EOF に残り、次のバッチが
+    /// `[新 EOF, 古い EOF)` をゼロ埋めの穴にして書くため（IO-4・TASK-14.2）。回帰確認は unit test
+    /// `io4_append_file_sink_follows_external_truncate_between_batches`（3 OS）と、UDS 経由で ACK 受信後に truncate
+    /// する結合試験 `tests/writeback.rs` の `io4_io1_uds_writeback_follows_external_truncate_after_ack`（Linux / macOS）。
     ///
-    /// 位置合わせはここ一度きりではなく、[`BatchSink::write_batch`] の先頭でも
-    /// バッチごとに行う。通常モード（非 `O_APPEND`）で一度だけ `seek` すると、
-    /// バッチの合間に外部から truncate されたときカーソルが古い EOF に残り、
-    /// 次のバッチが `[新 EOF, 古い EOF)` をゼロ埋めの穴にして書き込むため
-    /// （IO-4・TASK-14.2）。回帰確認は unit test
-    /// `io4_append_file_sink_follows_external_truncate_between_batches`（3 OS）
-    /// と、UDS 経由で ACK 受信後に truncate してから次バッチを送る結合試験
-    /// `tests/writeback.rs` の `io4_io1_uds_writeback_follows_external_truncate_after_ack`
-    /// （Linux / macOS）で行う。
-    /// バッチ単位の位置合わせで保証するのは「バッチの合間（ACK 送出後の
-    /// 静止点）に行われた外部 truncate・拡張への追随」までであり、バッチの
-    /// 書き込み途中の外部 truncate や他プロセスとの競合書き込みは対象外
-    /// （通常モードでは truncate 後のカーソルが古い EOF に残り `[新 EOF, カーソル)` が
-    /// ゼロ埋めの穴になる。I7 が観測するのは縮小先がレコード境界の場合だけで、そこでは
-    /// 既存レコードは分断されないが、任意のバイト長への並行 truncate では既存レコードの
-    /// 前半だけが残りうる。また本実装は `write_all` のため、レコード全体の原子的な書き込みも
-    /// 保証しない。この期待値は回帰試験
-    /// `tests/consistency/interleave.rs` の I7〔`io4_interleave_truncate_during_single_write_batch_*`〕
-    /// が固定する。本 sink は単一の `serve_connection` ループからのみ使われる前提。
-    /// 書き込みごとのアトミックな末尾追記が必要なら呼び出し側が
-    /// `OpenOptions::append(true)` で開く）。
+    /// 保証するのは「バッチの合間（ACK 送出後の静止点）に行われた外部 truncate・拡張への追随」まで。バッチの書き込み
+    /// 途中の外部 truncate や他プロセスとの競合書き込みは対象外（通常モードでは truncate 後のカーソルが古い EOF に残り
+    /// `[新 EOF, カーソル)` がゼロ埋めの穴になる。I7 が観測するのは縮小先がレコード境界の場合だけで既存レコードは
+    /// 分断されないが、任意のバイト長への並行 truncate では既存レコードの前半だけが残りうる。`write_all` のため
+    /// レコード全体の原子的な書き込みも保証しない。期待値は `tests/consistency/interleave.rs` の I7
+    /// 〔`io4_interleave_truncate_during_single_write_batch_*`〕が固定する）。本 sink は単一の `serve_connection` ループ
+    /// からのみ使われる前提で、書き込みごとのアトミックな末尾追記が必要なら呼び出し側が `OpenOptions::append(true)` で開く。
     pub fn new(mut file: File) -> Result<Self, IoError> {
         file.seek(SeekFrom::End(0)).map_err(|err| {
             IoError::new(
@@ -346,7 +224,7 @@ impl AppendFileSink {
     }
 
     /// ディレクトリ `dir` 直下のファイル `name` を `mode` で開き、そのディレクトリの
-    /// ハンドルを親として持つ sink を作る（IO-2・IO-3・TASK-15.3・#88）。
+    /// ハンドルを親として持つ sink を作る（IO-2・IO-3・TASK-15.3）。
     ///
     /// macOS / Windows の `persist` は、ファイル自体の同期（`F_FULLFSYNC` / `FlushFileBuffers`）
     /// に加えて、ここで開いた
@@ -355,7 +233,7 @@ impl AppendFileSink {
     /// 保証する: 先に `dir` を開き、ファイルはそのハンドル相対で開く（Linux / macOS は
     /// `openat`、Windows は `NtCreateFile` の `RootDirectory`）。パスを再解決しないため、
     /// 途中で `dir` のパスが差し替えられても、同期するディレクトリはファイルを開いた
-    /// ディレクトリそのもの（Codex #1146 P0 指摘への対応。任意の親ディレクトリを後から
+    /// ディレクトリそのもの（任意の親ディレクトリを後から
     /// 登録する API は持たない）。
     ///
     /// `name` は区切り文字・`.`・`..`・`\`・`:`・NUL を含まない単一の名前に限る
@@ -412,7 +290,7 @@ impl AppendFileSink {
     /// ファイルを開いた・作ったときに使ったディレクトリハンドルを、同期する親として
     /// 登録する（crate 内専用。`open_in` と `GuestFileCreator::create_file` だけが、
     /// 自分が開いたハンドルを渡す。外部から任意のディレクトリを登録させない。IO-2・IO-3・
-    /// TASK-15.3・Codex #1146 P0）。`dirs` は末端の親から順に、ファイルとともに新設した
+    /// TASK-15.3）。`dirs` は末端の親から順に、ファイルとともに新設した
     /// 祖先を含める。空の `dirs` は `persist` が未指定と同じく拒否する。登録は未永続化
     /// 状態として扱い、次の Flush で必ず同期する。
     pub(crate) fn with_parent_dir_handles(mut self, dirs: Vec<File>) -> Self {
@@ -490,7 +368,7 @@ impl AppendFileSink {
     ///
     /// `&File` を返す `get_ref` は意図的に提供しない: 共有参照経由の書き込みは
     /// `dirty_since_persist` に反映されず、次の `persist` が syncfs を省略して
-    /// 未永続化のまま FlushAck を送りうるため（IO-2。Codex #1142 指摘）。
+    /// 未永続化のまま FlushAck を送りうるため（IO-2）。
     pub fn into_inner(self) -> File {
         self.file
     }
@@ -530,7 +408,7 @@ impl BatchSink for AppendFileSink {
 
 impl AppendFileSink {
     /// `body` を現在の EOF へ 1 件追記し、書いたバイト数を返す（ファイル操作モード
-    /// `file_serve` の WriteFile 用。#3163）。
+    /// `file_serve` の WriteFile 用）。
     ///
     /// `write_batch` と同じ契約を 1 件分で守る: 書き込み前に dirty を立て（途中失敗でも
     /// 一部が書かれうる）、毎回 EOF へ位置合わせしてから書く（外部 truncate 後の穴を
@@ -711,7 +589,7 @@ pub(crate) enum LeafOpen {
 /// この条件を通る名前はどの OS でも `Path::components()` がちょうど 1 個の `Normal` に
 /// なる。`GUEST` の長さ上限（名前 255 バイト等）は意図して当てない: sink 名はホスト側の
 /// 信頼できる設定値で、NTFS・APFS は 255 バイトを超える多バイト名を作れ、長さの判定は
-/// ホスト FS に任せる（#3352・REPAIR-1）。
+/// ホスト FS に任せる（REPAIR-1）。
 fn validate_sink_file_name(name: &str) -> Result<(), IoError> {
     let invalid = || {
         IoError::new(
@@ -849,7 +727,7 @@ pub struct WritebackStats {
 
 /// [`serve_connection`] の戻り値（D7）。
 ///
-/// ループは常にエラー（EOF を含む。P1-3 の下では EOF も
+/// ループは常にエラー（EOF を含む。EOF も
 /// [`IoErrorCode::Unavailable`] になる）で終わるため、「Ok 側を持たない
 /// `Result`」を表現する代わりに本構造体を返す（coding-rust「戻り値は
 /// 将来拡張できる構造を持つ型にする」）。`end` がループの終了原因、`stats` が
@@ -954,7 +832,7 @@ fn persist_and_reset<W: BatchSink>(
     }
 }
 
-/// 上限到達時の自動フラッシュ（IO-10・TASK-16.2・#91）。滞留バッチを書き込んで
+/// 上限到達時の自動フラッシュ（IO-10・TASK-16.2）。滞留バッチを書き込んで
 /// 通常 ACK を送り、`persist` して滞留量を 0 に戻す。FlushAck は送らない
 /// （モジュール doc「自動フラッシュ」参照）。失敗はそのまま返し呼び出し側が終了する。
 fn auto_flush<T, W>(
@@ -977,40 +855,29 @@ where
     Ok(())
 }
 
-/// 1 接続分のバッチ write-back を実行する（TASK-13.2.2・IO-1・#822）。
+/// 1 接続分のバッチ write-back を実行する（TASK-13.2.2・IO-1）。
 ///
-/// `conn` は [`FrameSender`] + [`FrameReceiver`]（[`Frame`] を扱う）を実装する
-/// トランスポート 1 本（[`crate::server::UdsConnection`] 等）。`config` は
-/// [`BatchBuffer`] の集約設定、`sink` は書き込み先（[`AppendFileSink`] 等）、
-/// `timeouts` は送受信それぞれのタイムアウト（REPAIR-5）。
+/// `conn` は [`FrameSender`] + [`FrameReceiver`]（[`Frame`] を扱う）を実装するトランスポート 1 本
+/// （[`crate::server::UdsConnection`] 等）、`config` は [`BatchBuffer`] の集約設定、`sink` は書き込み先
+/// （[`AppendFileSink`] 等）、`timeouts` は送受信それぞれのタイムアウト（REPAIR-5）。
 ///
-/// 受信した [`FrameKind::Write`] を [`BatchBuffer::push`] へ渡し、発火した
-/// バッチを `sink` へ書き込んでから到着順に ACK を送る。[`FrameKind::Flush`]
-/// は滞留分を書き込み・ACK した後 [`BatchSink::persist`] を呼び、成功したら
-/// [`FrameKind::FlushAck`] を送って継続する（失敗時は FlushAck なしで
-/// そのエラーで終える。IO-2）。[`FrameKind::Ack`] / [`FrameKind::FlushAck`]（クライアントが送る
-/// べきでない種別。UDS 経由では [`crate::server`] の受信層が先に拒否するが、
-/// generic なトランスポート向けの防御として本関数でも拒否する）は
-/// [`IoErrorCode::InvalidArgument`] で終える。
+/// - [`FrameKind::Write`]: [`BatchBuffer::push`] へ渡し、発火したバッチを `sink` へ書き込んでから到着順に ACK を送る。
+/// - [`FrameKind::Flush`]: 滞留分を書き込み・ACK した後 [`BatchSink::persist`] を呼び、成功したら
+///   [`FrameKind::FlushAck`] を送って継続する（失敗時は FlushAck なしでそのエラーで終える。IO-2）。
+/// - [`FrameKind::Ack`] / [`FrameKind::FlushAck`]（クライアントが送るべきでない種別）: [`IoErrorCode::InvalidArgument`] で終える
+///   （UDS 経由では [`crate::server`] の受信層が先に拒否するが、generic なトランスポート向けの防御として本関数でも拒否する）。
+/// - 終了: ループは常にエラーで終わる（[`WritebackReport`] 参照）。[`BatchBuffer`] の滞留フレームは書き込まずに破棄し
+///   件数を [`WritebackStats::discarded_pending_frames`] へ残す（D5）。
+/// - 滞留量（IO-10）: 受理した `Write` は [`WritebackStats::unflushed`] に加算し、`persist` 成功で 0 に戻す。
+///   既定の [`UnflushedLimit`] で自動フラッシュが働く（[`serve_connection_with_limit`] 参照）。
 ///
-/// ループは常にエラーで終わる（[`WritebackReport`] 参照）。終了時、
-/// [`BatchBuffer`] に残っていた滞留フレームは書き込まずに破棄し件数を
-/// [`WritebackStats::discarded_pending_frames`] へ残す（D5）。
-/// 受理した `Write` は [`WritebackStats::unflushed`] に加算し、`persist` 成功で 0 に戻す（IO-10）。
-/// 既定の [`UnflushedLimit`] で自動フラッシュが働く（[`serve_connection_with_limit`] 参照）。
-///
-/// `config` は [`crate::settings::WritebackSettings::batch_config`] から
-/// 渡し、対応する [`crate::server::UdsServer::bind`] には同じ
-/// [`crate::settings::WritebackSettings`] インスタンスの
-/// [`crate::settings::WritebackSettings::receive_limits`] を渡すことを推奨する
-/// （TASK-13.3・#78。両者を別々の設定値から個別に構築すると、受信ゲートと
-/// 集約ロジックのバッチサイズが食い違う経路を作れてしまう）。この対応を型で
-/// 保証したい場合は、本関数を直接呼ぶ代わりに
-/// [`crate::settings::WritebackSettings::bind`] が返す
-/// [`crate::settings::BoundWriteback`] と、その [`accept`][ba] が返す
-/// [`crate::settings::BoundConnection::serve`] を使う（REPAIR-2・#1115 codex
-/// レビュー指摘対応。`serve` は `BatchConfig` を引数に取らず、常に接続元の
-/// `WritebackSettings` から導くため、別の設定値を混ぜる経路自体が無い）。
+/// `config` は [`crate::settings::WritebackSettings::batch_config`] から渡し、対応する
+/// [`crate::server::UdsServer::bind`] には同じ [`crate::settings::WritebackSettings`] の
+/// [`crate::settings::WritebackSettings::receive_limits`] を渡すことを推奨する（TASK-13.3。個別に構築すると
+/// 受信ゲートと集約ロジックのバッチサイズが食い違う経路を作れてしまう）。型で保証したい場合は、本関数の代わりに
+/// [`crate::settings::WritebackSettings::bind`] が返す [`crate::settings::BoundWriteback`] と、その [`accept`][ba] が返す
+/// [`crate::settings::BoundConnection::serve`] を使う（REPAIR-2。`serve` は `BatchConfig` を引数に取らず、
+/// 常に接続元の `WritebackSettings` から導くため、別の設定値を混ぜる経路自体が無い）。
 ///
 /// [ba]: crate::settings::BoundWriteback::accept
 pub fn serve_connection<T, W>(
@@ -1027,7 +894,7 @@ where
 }
 
 /// [`serve_connection`] に未フラッシュ滞留量の上限 `limit` を指定する版
-/// （IO-10・TASK-16.2・#91）。
+/// （IO-10・TASK-16.2）。
 ///
 /// 滞留量が `limit` に達したら自動フラッシュを発行する（モジュール doc
 /// 「自動フラッシュ」参照）。Write ごとに、(1) 受理するとバイト上限を超えるなら
@@ -1082,15 +949,11 @@ where
     /// （D5。マクロではなくローカル関数だと `stats`/`buffer` の可変借用が絡むため、
     /// 呼び出し側で都度 1 行にまとめる代わりにこの内部ヘルパーへ集約する）。
     fn finish(mut stats: WritebackStats, buffer: &BatchBuffer, end: IoError) -> WritebackReport {
-        // buffer.len() は BatchConfig の上限（バッチサイズ）に抑えられており
-        // u64 の範囲を超えることはないが、同ファイル内の他箇所（`sink` 実装
-        // 等）と流儀を揃えて `as` キャストではなく `u64::try_from` で扱う。
-        // 上限を超えることは構造上ないため通常は到達しないが、万一変換に
-        // 失敗した場合は 0 件（＝破棄なし）ではなく `u64::MAX` を用いる
-        // （このファイルの他のカウンタが `saturating_add` で飽和側へ倒す
-        // のと同じ「失敗を過小報告しない」方針。discarded_pending_frames は
-        // 可観測性用カウンタだが、変換失敗を理由にループ終了処理自体は
-        // 失敗させない）。
+        // buffer.len() はバッチサイズの上限に抑えられ u64 を超えないが、同ファイル内の
+        // 他箇所と流儀を揃えて `as` ではなく `u64::try_from` で扱う。万一変換に失敗した
+        // 場合は 0 件（＝破棄なし）ではなく `u64::MAX` を用いる（他のカウンタが
+        // `saturating_add` で飽和側へ倒すのと同じ「失敗を過小報告しない」方針。
+        // 変換失敗を理由にループ終了処理自体は失敗させない）。
         stats.discarded_pending_frames = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
         WritebackReport { stats, end }
     }
@@ -1156,7 +1019,7 @@ where
                 }
             }
             FrameKind::Flush => {
-                // Codex #822 レビュー指摘: Write と同様、`decode_request` で
+                // Write と同様、`decode_request` で
                 // 形式（request id ちょうど 8 バイト・body 空）を検証してから
                 // 滞留分（`buffer.take_pending()`）へ触れる。request id が
                 // 欠けている・余分な body を持つ不正な Flush をバリアとして
@@ -1195,7 +1058,7 @@ where
                 );
                 return finish(stats, &buffer, err);
             }
-            // ファイル操作の種別はファイル操作モード（#3163）専用で、単一 sink モード
+            // ファイル操作の種別はファイル操作モード専用で、単一 sink モード
             // には合わない（F3）。接続全体の InvalidArgument として終える。
             FrameKind::Create | FrameKind::WriteFile | FrameKind::Close => {
                 let err = IoError::new(
@@ -1249,7 +1112,7 @@ mod tests {
 
     /// テスト専用の偽トランスポート: `VecDeque` から受信し、送信内容は
     /// `Vec<Frame>` に記録する。受信キューが尽きたら [`IoErrorCode::Unavailable`]
-    /// を返す（EOF 相当。P1-3 と同じ意味論。一度 `exhausted` になったら以後も
+    /// を返す（EOF 相当。一度 `exhausted` になったら以後も
     /// `Unavailable` を返し続け、poison 済み接続の再利用禁止と同じ形にする）。
     struct FakeTransport {
         incoming: VecDeque<Frame>,
@@ -1340,7 +1203,7 @@ mod tests {
                 bytes_written += envelope.body().len() as u64;
             }
             // `SinkWriteReport::new` を使う（crate 外実装が使う唯一の構築経路
-            // であることの回帰確認を兼ねる。Bugbot #822 レビュー指摘）。
+            // であることの回帰確認を兼ねる）。
             Ok(SinkWriteReport::new(frames_written, bytes_written))
         }
     }
@@ -1401,7 +1264,7 @@ mod tests {
         assert!(conn.sent.iter().all(|frame| frame.kind() == FrameKind::Ack));
     }
 
-    /// IO-1・REPAIR-2（Codex #822 レビュー指摘）: request id を持たない
+    /// IO-1・REPAIR-2: request id を持たない
     /// （空ペイロードの）Flush は `decode_request` に拒否され
     /// `InvalidArgument` で終わる。滞留していた Write はバリアとして
     /// 書き込まれず（`sink.calls == 0`）、ACK も送らず破棄される
@@ -1423,7 +1286,7 @@ mod tests {
         assert_eq!(report.end.code(), IoErrorCode::InvalidArgument);
     }
 
-    /// IO-1・REPAIR-2・#3161（F3）: 単一 sink モードにファイル操作の種別
+    /// IO-1・REPAIR-2（F3）: 単一 sink モードにファイル操作の種別
     /// （Create・WriteFile・Close）が届いたら、応答 0 件で接続全体が
     /// `InvalidArgument` として終わる。
     #[test]
@@ -1447,7 +1310,7 @@ mod tests {
         }
     }
 
-    /// IO-1・REPAIR-2（Codex #822 レビュー指摘）: request id に続けて余分な
+    /// IO-1・REPAIR-2: request id に続けて余分な
     /// body を持つ Flush も同様に `InvalidArgument` で拒否される。
     #[test]
     fn io1_writeback_rejects_flush_with_extra_body_without_touching_pending() {
@@ -1620,7 +1483,7 @@ mod tests {
 
     /// [`AppendFileSink`] は body を到着順に追記し、`into_inner` で
     /// 内部の `File` を取り出せる（`&File` を返す `get_ref` は dirty 追跡を
-    /// 迂回するため提供しない。IO-2・TASK-15.2.2・#824）。
+    /// 迂回するため提供しない。IO-2・TASK-15.2.2）。
     #[test]
     fn append_file_sink_appends_bodies_in_order() {
         let dir = std::env::temp_dir().join(format!(
@@ -1664,7 +1527,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Codex #822 レビュー指摘: `file` を `truncate(false)`（かつ `append(true)`
+    /// `file` を `truncate(false)`（かつ `append(true)`
     /// を付けない）`write(true)` で開いた既存ファイルへ `AppendFileSink::new`
     /// を渡しても、`write_batch` は先頭から上書きせず既存内容の末尾へ追記する
     /// （追記契約〔構造体ドキュメント〕の回帰確認）。
@@ -1709,7 +1572,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// IO-4・TASK-14.2（Codex #1125 レビュー指摘）: 通常モード（非 `O_APPEND`）
+    /// IO-4・TASK-14.2: 通常モード（非 `O_APPEND`）
     /// で開いた sink へ 1 バッチ書いた後、別ハンドルで `set_len(0)` してから
     /// 次のバッチを書く。`write_batch` がバッチごとに現在の EOF へ位置合わせ
     /// するため、次のバッチは新しい EOF（先頭）に着地し、truncate 前の
@@ -2057,7 +1920,7 @@ mod tests {
     }
 
     /// `dir/fandhe-io-<tag>-<pid>-<n>` を `CreateNew` で作り、直後に unlink する。既存のパス
-    /// （通常ファイル・symlink）は切り詰めず辿らず、連番を進める（REPAIR-12・#3479）。
+    /// （通常ファイル・symlink）は切り詰めず辿らず、連番を進める（REPAIR-12）。
     fn temp_append_sink_in(dir: &std::path::Path, tag: &str) -> (String, AppendFileSink) {
         for n in 0..1000u32 {
             let name = format!("fandhe-io-{tag}-{}-{n}", std::process::id());
@@ -2073,7 +1936,7 @@ mod tests {
         panic!("too many stale test files");
     }
 
-    /// 残骸を先に置いても切り詰めず、連番を進めて排他作成すること（IO-2・REPAIR-12・#3479）。
+    /// 残骸を先に置いても切り詰めず、連番を進めて排他作成すること（IO-2・REPAIR-12）。
     #[test]
     fn io2_repair12_temp_append_sink_skips_stale_residue() {
         let parent = crate::test_temp_file::TempDir::new("fcio-wb-residue");
@@ -2089,7 +1952,7 @@ mod tests {
     /// 合流する（elapsed が 0）。書き込み後は再び dirty になる。期待値は
     /// production と同じ判定（`persist_support`）で分け、非対応環境（5.8 未満・
     /// 非 Linux）では `Unimplemented` で拒否され dirty・非ポイズンのままである
-    /// ことを照合する（任意のエラーで早期 return しない。Codex #1142 指摘）。
+    /// ことを照合する（任意のエラーで早期 return しない）。
     #[test]
     fn io2_append_file_sink_coalesces_persist_without_writes() {
         let mut sink = temp_append_sink("coalesce");
@@ -2109,7 +1972,7 @@ mod tests {
         }
     }
 
-    /// IO-2・IO-3（Codex #1142 指摘）: 旧カーネル・非 Linux の判定を注入すると、
+    /// IO-2・IO-3: 旧カーネル・非 Linux の判定を注入すると、
     /// 実行ホストに関係なく `Unimplemented` で拒否され、sink はポイズンされず
     /// dirty のまま（errseq を消費していないため、対応環境なら再試行できる）。
     #[test]
@@ -2126,7 +1989,7 @@ mod tests {
         }
     }
 
-    /// IO-2・IO-3（Codex #1146 P0）: macOS / Windows 方式の判定
+    /// IO-2・IO-3: macOS / Windows 方式の判定
     /// （`SupportedFileSync`）では、親ディレクトリが未指定の sink は新規作成
     /// ファイルのエントリを永続化できないため、実行 OS に関係なく syscall を
     /// 発行せず `Unimplemented` で拒否し、ポイズンも dirty 解除もしない。
@@ -2145,7 +2008,7 @@ mod tests {
         assert!(!sink.persist_poisoned);
     }
 
-    /// IO-2・IO-3（Codex #1146 P0）: 空のハンドル列を登録した sink も未指定と同じく
+    /// IO-2・IO-3: 空のハンドル列を登録した sink も未指定と同じく
     /// `SupportedFileSync` で `Unimplemented` となり、ポイズンも dirty 解除もしない。
     #[test]
     fn io2_file_sync_with_empty_parent_dirs_is_rejected() {
@@ -2170,13 +2033,13 @@ mod tests {
     );
     impl TempDirGuard {
         fn new(tag: &str) -> Self {
-            // 残骸・PID 再利用との衝突を避けるため作成前に削除する（REPAIR-12・#3435）。
+            // 残骸・PID 再利用との衝突を避けるため作成前に削除する（REPAIR-12）。
             let root = crate::test_root::test_root("fcio-open-in", tag);
             Self(root.to_path_buf(), root)
         }
     }
 
-    /// IO-2・IO-3・TASK-15.3（Codex #1146 P0）: `open_in` はファイルを開いたディレクトリの
+    /// IO-2・IO-3・TASK-15.3: `open_in` はファイルを開いたディレクトリの
     /// ハンドルを 1 つだけ親として登録し、未同期・dirty の状態で返す。mode ごとに作成・
     /// 既存のみ・追記・切り詰めを使い分け、ファイルは `dir` 直下にだけ作る。
     #[test]
@@ -2284,7 +2147,7 @@ mod tests {
         assert!(!t.0.join("absent").exists());
     }
 
-    /// IO-2・IO-3・TASK-15.3（Codex #1146 P0）: `open_in` が登録するのはファイルを開いた
+    /// IO-2・IO-3・TASK-15.3: `open_in` が登録するのはファイルを開いた
     /// ディレクトリの実体で、開いた後に `dir` のパスが別のディレクトリへ差し替えられても
     /// 変わらない（パスを再解決しない）。差し替え後のパスに同名のファイルがあっても、sink の
     /// 書き込みは元のディレクトリのファイルに入る。
@@ -2320,7 +2183,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("f")).expect("decoy"), b"decoy");
     }
 
-    /// IO-2・IO-3（Codex #1146 P0）: persist 済みの sink にハンドルを登録し直すと
+    /// IO-2・IO-3: persist 済みの sink にハンドルを登録し直すと
     /// 未永続化状態へ戻り、次の persist が登録したディレクトリを必ず同期する。
     #[test]
     fn io2_parent_dir_handles_after_persist_marks_dirty() {
@@ -2344,7 +2207,7 @@ mod tests {
         assert_eq!(sink.parent_dirs.as_ref().map(Vec::len), Some(1));
     }
 
-    /// IO-2（#824 A4）・REPAIR-5: syncfs の同時実行数の枠が埋まったまま FLUSH の
+    /// IO-2（A4）・REPAIR-5: syncfs の同時実行数の枠が埋まったまま FLUSH の
     /// 期限を過ぎると、FlushAck を返さず `Timeout` で確定する（Write の ACK は届く）。
     /// syncfs は未発行のため sink はポイズンされず dirty のままで、枠が空けば次の
     /// persist は成功する。
@@ -2418,8 +2281,8 @@ mod tests {
     /// sink はポイズンされて以後の persist は syscall なしで `Internal`。
     ///
     /// `serve_connection` 経由の期待値は production と同じ判定（`persist_support`）
-    /// で分ける（非対応環境では syscall を発行せず `Unimplemented`。Codex #1142
-    /// 指摘）。実 syscall の失敗とポイズンは、判定を `Supported` に注入して
+    /// で分ける（非対応環境では syscall を発行せず `Unimplemented`）。
+    /// 実 syscall の失敗とポイズンは、判定を `Supported` に注入して
     /// どのカーネル版数でも照合する（EBADF はカーネル版数に依存しない）。
     #[cfg(all(
         target_os = "linux",

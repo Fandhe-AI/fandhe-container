@@ -1,5 +1,5 @@
 //! 実機前提試験（`cri_exec_real.rs`・`cri_attach_real.rs`）が失敗の後に残す sandbox・コンテナの記録を回収する共有部品
-//! （CRI-1・CRI-6・REPAIR-4・REPAIR-5・REPAIR-12・#4142）。
+//! （CRI-1・CRI-6・REPAIR-4・REPAIR-5・REPAIR-12）。
 //!
 //! 背景: 2 試験は本物の既定の状態ルートを共有する。後始末が成功経路の末尾にしか無いと、途中の panic や watchdog で
 //! sandbox とコンテナの記録が残り、次の実行の `RunPodSandbox` が同じ metadata で `ALREADY_EXISTS` になる。
@@ -14,16 +14,7 @@
 //! 呼び出し元: 取り込み側の試験が `#[path]` で共有する。`Drop` では `.await` できないため RPC を呼ぶガードは作らず、
 //! 本体を [`guarded`]（`tokio::spawn` で panic を捕まえ、期限切れは abort）で走らせた後に試験自身が [`reclaim`] を呼ぶ。
 //!
-//! 所有者 label（#4285）: 実行ごとのトークンでは過去の実行の残骸を回収できない。そこで試験名を値にした安定な 2 つ目の
-//! label（[`OWNER_KEY`]）を足す。値は許可リスト [`OWNERS`] に固定し、先頭の回収（[`reclaim_by_selector`] を許可リストの値ごとに
-//! 呼ぶ）はこの label を持つ記録だけを消す。CRI の `label_selector` は完全一致のため、許可リストの値ごとに一覧を取る。
-//! label の無い記録・許可リスト外の値の記録には触れない（手動回収。`docs/setup/cri-record-recovery.md`）。
-//!
-//! plugin 自体が死んだ場合（#4285）: 本部品は接続済みの client だけを使う。接続できないとき [`reclaim`] は `unverified` を
-//! 返すので、呼び出し側が [`plugin_unreachable`] で判定し、同じ状態ルートで plugin を起動し直してから回収し直す
-//! （`container_grpc.rs`・`cri_exec_real.rs` の段 4）。外側の回収で起動し直す手順は [`reclaim_restarting`] に寄せた（#4326）。
-//! 判断（[`needs_restart`]）と回収の 2 回は本部品が持ち、旧 plugin の kill と回収・spawn・接続は試験ごとに複製した
-//! ハーネスを使うクロージャで注入する（`container_grpc.rs`・`cri_exec_real.rs`・`cri_attach_real.rs` が利用）。
+//! 所有者 label（[`OWNER_KEY`]）と、plugin が死んだ場合の起動し直し（[`reclaim_restarting`]）は各項目の doc。
 //!
 //! 取り込みの注意: `#[path]` で複数の試験バイナリへ取り込まれるため、本部品の自己照合の `#[test]` は取り込み側ごとに重ねて走る。
 
@@ -43,7 +34,12 @@ use tonic::transport::Channel;
 /// 試験が作った記録に付けるラベルのキー。値は [`run_token`]。
 pub const LABEL_KEY: &str = "io.fandhe-container.test.run";
 #[allow(dead_code)] // 取り込む試験ごとに使う項目が異なるため
-/// 安定した所有者 label のキー（#4285）。値は [`OWNERS`] のいずれか。
+/// 安定した所有者 label のキー。値は [`OWNERS`] のいずれか。
+///
+/// 実行ごとのトークンでは過去の実行の残骸を回収できないため、試験名を値にした安定な 2 つ目の label として足す。値は許可リスト
+/// [`OWNERS`] に固定し、先頭の回収（[`reclaim_by_selector`] を許可リストの値ごとに呼ぶ）はこの label を持つ記録だけを消す。
+/// CRI の `label_selector` は完全一致のため、許可リストの値ごとに一覧を取る。label の無い記録・許可リスト外の値の記録には
+/// 触れない（手動回収。`docs/setup/cri-record-recovery.md`）。
 pub const OWNER_KEY: &str = "io.fandhe-container.test.owner";
 #[allow(dead_code)] // 取り込む試験ごとに使う項目が異なるため
 /// 所有者 label の許可リスト（試験名。先頭の回収の対象はこの値の記録だけ）。
@@ -195,7 +191,7 @@ pub const ATTEMPT2_MIN_BUDGET: Duration = Duration::from_secs(90);
 
 #[allow(dead_code)] // 取り込む試験ごとに使う項目が異なるため
 /// 試行 2 の予算。回収の予約を食い込む固定の下限は置かず、`scenario_budget` から `startup` を引いた残りが
-/// `ATTEMPT2_MIN_BUDGET` に満たなければ `None`（試行 2 を始めず、回収を先に走らせて期限超過で失敗させる。#4326）。
+/// `ATTEMPT2_MIN_BUDGET` に満たなければ `None`（試行 2 を始めず、回収を先に走らせて期限超過で失敗させる）。
 pub fn attempt2_budget(
     elapsed: Duration,
     watchdog: Duration,
@@ -262,7 +258,7 @@ fn push_unique(v: &mut Vec<String>, id: String) {
 }
 
 #[allow(dead_code)] // 取り込む試験ごとに使う項目が異なるため
-/// 起動し直しが要るか（#4285）。一覧を確認できず（`unverified`）、何も回収できなかったとき真。
+/// 起動し直しが要るか。一覧を確認できず（`unverified`）、何も回収できなかったとき真。
 pub fn plugin_unreachable(r: &ReclaimReport) -> bool {
     !r.unverified.is_empty()
         && r.reclaimed_containers.is_empty()
@@ -270,7 +266,7 @@ pub fn plugin_unreachable(r: &ReclaimReport) -> bool {
 }
 
 #[allow(dead_code)] // 取り込む試験ごとに使う項目が異なるため
-/// 起動し直しが要るか（#4326）。plugin の子プロセスが終了済み、または [`plugin_unreachable`] のとき真。
+/// 起動し直しが要るか。plugin の子プロセスが終了済み、または [`plugin_unreachable`] のとき真。
 pub fn needs_restart(plugin_exited: bool, r: &ReclaimReport) -> bool {
     plugin_exited || plugin_unreachable(r)
 }
@@ -303,7 +299,12 @@ impl RestartReclaim {
 }
 
 #[allow(dead_code)] // 取り込む試験ごとに使う項目が異なるため
-/// 回収し、plugin が死んでいたら `restart` で起動し直して回収し直す（#4326・CRI-1・CRI-6・REPAIR-12）。
+/// 回収し、plugin が死んでいたら `restart` で起動し直して回収し直す（CRI-1・CRI-6・REPAIR-12）。
+///
+/// 本部品は接続済みの client だけを使う。接続できないとき [`reclaim`] は `unverified` を返すので、呼び出し側が
+/// [`plugin_unreachable`] で判定し、同じ状態ルートで plugin を起動し直してから回収し直す。判断（[`needs_restart`]）と回収の 2 回は
+/// 本部品が持ち、旧 plugin の kill と回収・spawn・接続は試験ごとに複製したハーネスを使うクロージャで注入する
+/// （`container_grpc.rs`・`cri_exec_real.rs`・`cri_attach_real.rs` が利用）。
 /// `restart` は旧 plugin の kill と回収（`.cri/@instance.lock` の解放）→ spawn → 接続を行い、新しい client を返す
 /// （新しい guard の保管も呼び出し側が行う）。起動し直しは高々 1 回。台帳は 1 回目の回収で空になるので、
 /// 起動し直した後はトークン label の一覧で記録を見つける。

@@ -1,48 +1,13 @@
 //! POD ネットワークの pod 向け `PortForwardDialer` の本番実装 `PodNetnsDialer`（Linux のみ。CRI-6・NET-3・SEC-1・REPAIR-5・
-//! TASK-63.4・#4484。設計は `docs/design/cri-streaming-server.md`「POD ネットワークの PortForward の設計（#3766）」）。
+//! TASK-63.4。設計は `docs/design/cri-streaming-server.md`「POD ネットワークの PortForward の設計」）。
 //!
 //! 呼び出し元: cri の `PortForwardHandler` が `spawn_blocking` 上で `dial` を呼ぶ。`streaming::ProductionPortForward::pod_network` が
-//! 保持役がある構成（Linux・非 root）だけで結線し（#4486。`supports_pod_network` は真）、保持役が無い構成は結線されず POD の PortForward は
-//! RPC 時に `UNIMPLEMENTED` のまま。実 helper を通す実機の段 F は `tests/cri_exec_real.rs` で照合済み（#4487）。
-//! NODE の target は `NodeLoopbackDialer` へ委ねる。
+//! 保持役がある構成（Linux・非 root）だけで結線し（`supports_pod_network` は真）、保持役が無い構成は結線されず POD の PortForward は
+//! RPC 時に `UNIMPLEMENTED` のまま。NODE の target は `NodeLoopbackDialer` へ委ねる。
 //!
-//! # 手順（POD。順序は変えない）
-//! 1. 入力検査（port 0・timeout 0 は `INVALID_ARGUMENT`）。保持一覧を掃除し、満杯なら `RESOURCE_EXHAUSTED`（ns も開かない）。
-//! 2. 予算の検査。入口の締切から「後始末の予約 + connect の余裕」を引いて足りなければ、helper を起動せず `TIMEOUT`。
-//! 3. 保持役の user / net namespace の fd を、**自 sandbox の ID だけ**で開く（`PodNamespaceSource`。要求・URL・記録の pid は
-//!    使わない。#2776）。無い・死んでいる・記録と合わない場合は `UNAVAILABLE` で、host の loopback へは縮退しない。
-//! 4. 保持役の net / user が plugin-cri 自身のものでないことを、helper の起動**前**に確かめる（PR #4497 の security-auditor の
-//!    指摘への対応。net 側の `NetnsDialFds::new` と `wait_response` にも同じ検査があるが、spawn 前に断る別の層）。
-//! 5. `netns-dial` helper を呼び出しスレッドで起動し（PDEATHSIG が起動スレッドに結びつくため。別スレッドへ渡さない）、
-//!    要求と fd 2 本を送り、応答を期限つきで受けて検証する（検証は `NetnsDialChannel::wait_response`）。
-//! 6. channel を閉じて helper を `SIGKILL` つきで回収する（成功時も失敗時も）。回収できない helper は保持一覧に入れる。
-//!
-//! # 期限（REPAIR-5。すべて入口の締切 `now + timeout` から導く。cri の外側の `timeout` を内側の合計が超えない）
-//! 締切の末尾に `KILL_REAP_RESERVE`（helper の自然終了待ち + SIGKILL 後の回収待ち）を確保し、応答待ちはその手前までとする。
-//! helper の connect 期限はさらに `CONNECT_MARGIN` 手前に置く（helper 側の `TimedOut` が親側の待ちより先に届くように）。
-//! 定数はすべて暫定値のまま承認された（#4116 の項目 11・2026-11-12）。
-//!
-//! # 後始末と上限（REPAIR-5）
-//! helper は `DialHelper` の RAII ガードで必ず回収を試みる。`SIGKILL` の後も回収できない helper は `retained` に保持し、
-//! `MAX_RETAINED_DIAL_HELPERS` 件に達したら新しい dial を `RESOURCE_EXHAUSTED` で断る。
-//! 保持一覧は dial の入口・各 dial の出口（`DialHelper::finish`）・一覧へ入れる直前（`retain`）・dialer の drop で、
-//! 非ブロッキングの `try_wait` により掃除する（回収済みの子は数え直しで外れる。#4525）。
-//!
-//! # 観測（CRI-6・REPAIR-4・REPAIR-5・#4546。`cri.port_forward.*` の操作名と reason は今の名前で確定。#4116 の項目 3・2026-11-12）
-//! 回収できず保持した・保持数が上限を超えた・満杯で拒否した、の 3 つを [`PodDialTelemetry`] が共有 `OpRecorder` の件数と、
-//! 累計が 2 のべき乗の時だけの構造化行で出す。記録は保持一覧の lock の外で行い（`retain` はガードを落としてから記録する）、
-//! `OpRecorder::record` と `LineSink::submit`（`try_send`）だけを使う。行に pid・port・パス・errno は入れない。
-//!
-//! # 残余
-//! - 保持数の上限は dial の入口で検査するため、並行する dial が同時に回収に失敗すると一時的に上限を超えうる。入れる側は
-//!   断ると `Child` を落として追えない zombie を作るため断らない。超過は 8 + (`max_inflight_dials` − 1) で有界
-//!   （既定 32 なら 39、許容範囲の最大 256 なら 263。#4525）。この超過は許容と判断済みで、入口の検査に並行数を含めない（#4116 の項目 11・2026-11-12）。
-//! - 掃除は dial の入口・出口と drop だけで、定期の掃除は採らない（常駐スレッドを増やさない。CORE-7〜9）。dial が来ない間は、
-//!   `SIGKILL` の後に遅れて終了した子が zombie のまま残りうる（件数は上記の上限内。pid の枠とわずかなカーネルメモリを占め、
-//!   次の dial か plugin-cri の終了で解消する）。drop の時点でまだ終了していない子は回収されない（#4525）。
-//! - StopPodSandbox と並行した dial は、fd を開いた後に保持役が解放されても helper が既に開いた fd の ns へ入る窓が残る
-//!   （最大でも dial の期限で有界）。
-//! - エラーは固定の英文で、port・pid・パス・errno を含めない（REPAIR-4）。
+//! - 手順（順序は変えない）: `PodNetnsDialer::dial_pod` の doc
+//! - 期限（REPAIR-5）: `DialTimings` の doc
+//! - 後始末・上限・観測・残余: `PodNetnsDialer` の doc
 
 use std::net::TcpStream;
 use std::num::NonZeroU16;
@@ -68,15 +33,15 @@ use super::NodeLoopbackDialer;
 use crate::pod_holder::{PodNamespaceFds, ProductionPodHolder, open_supervisor_beside};
 use crate::telemetry::LineSink;
 
-/// 回収できず保持する helper の上限（暫定値のまま承認。#4116 の項目 11）。
+/// 回収できず保持する helper の上限（暫定値）。
 pub const MAX_RETAINED_DIAL_HELPERS: usize = 8;
-/// 応答（または channel の EOF）の後に helper が自分で終わるのを待つ時間（暫定値のまま承認。#4116 の項目 11）。
+/// 応答（または channel の EOF）の後に helper が自分で終わるのを待つ時間（暫定値）。
 pub const HELPER_EXIT_WAIT: Duration = Duration::from_millis(200);
-/// `SIGKILL` の後に回収を待つ時間（暫定値のまま承認。#4116 の項目 11）。
+/// `SIGKILL` の後に回収を待つ時間（暫定値）。
 pub const HELPER_REAP_WAIT: Duration = Duration::from_millis(800);
 /// 締切の末尾に確保する後始末の予約（[`HELPER_EXIT_WAIT`] + [`HELPER_REAP_WAIT`]）。
 pub const KILL_REAP_RESERVE: Duration = Duration::from_millis(1000);
-/// helper の connect 期限を応答待ちより手前に置く余裕（暫定値のまま承認。#4116 の項目 11）。
+/// helper の connect 期限を応答待ちより手前に置く余裕（暫定値）。
 pub const CONNECT_MARGIN: Duration = Duration::from_millis(500);
 const REAP_POLL: Duration = Duration::from_millis(10);
 
@@ -143,6 +108,9 @@ impl NetnsDialSpawner for SupervisorNetnsDialSpawner {
     }
 }
 
+/// dial の期限（REPAIR-5）。すべて入口の締切 `now + timeout` から導き、cri の外側の `timeout` を内側の合計が超えない。
+/// 締切の末尾に `KILL_REAP_RESERVE`（helper の自然終了待ち + SIGKILL 後の回収待ち）を確保し、応答待ちはその手前までとする。
+/// helper の connect 期限はさらに `CONNECT_MARGIN` 手前に置く（helper 側の `TimedOut` が親側の待ちより先に届くように）。定数は暫定値。
 #[derive(Debug, Clone, Copy)]
 struct DialTimings {
     exit_wait: Duration,
@@ -164,11 +132,11 @@ impl DialTimings {
     }
 }
 
-/// 回収できず保持した helper の操作名（確定。#4116 の項目 3）。
+/// 回収できず保持した helper の操作名（確定）。
 pub const OP_PF_HELPER_RETAINED: &str = "cri.port_forward.helper_retained";
-/// 保持数が [`MAX_RETAINED_DIAL_HELPERS`] を超えた操作名（確定。#4116 の項目 3）。
+/// 保持数が [`MAX_RETAINED_DIAL_HELPERS`] を超えた操作名（確定）。
 pub const OP_PF_RETAINED_OVER_LIMIT: &str = "cri.port_forward.retained_over_limit";
-/// 満杯で dial を断った操作名（確定。#4116 の項目 3）。
+/// 満杯で dial を断った操作名（確定）。
 pub const OP_PF_RETAINED_FULL: &str = "cri.port_forward.retained_full";
 /// 異常行の `event` 名。
 pub const PF_EVENT_NAME: &str = "cri_port_forward_helper";
@@ -179,7 +147,7 @@ pub const REASON_RETAINED_OVER_LIMIT: &str = "retained_over_limit";
 /// 満杯で拒否した理由。
 pub const REASON_RETAINED_FULL: &str = "retained_full";
 
-/// 回収できない helper の保持・上限超過・満杯の拒否を telemetry へ出す口（CRI-6・REPAIR-4・REPAIR-5・#4546）。
+/// 回収できない helper の保持・上限超過・満杯の拒否を telemetry へ出す口（CRI-6・REPAIR-4・REPAIR-5）。
 ///
 /// 呼び出し元は [`PodNetnsDialer`] の `retain` と `dial_pod` の入口だけ。`main.rs` が共有 `OpRecorder` と
 /// `telemetry::stderr_sink()` で組み立てて `ProductionPortForward::pod_network` へ渡す。件数は `OpRecorder`、
@@ -253,6 +221,23 @@ impl PodDialTelemetry {
 }
 
 /// POD ネットワークの pod の PortForward 用 dialer。
+///
+/// 後始末・上限・観測（CRI-6・REPAIR-4・REPAIR-5）: helper は `DialHelper` の RAII ガードで必ず回収を試みる。`SIGKILL` の後も回収できない
+/// helper は `retained` に保持し、`MAX_RETAINED_DIAL_HELPERS` 件に達したら新しい dial を `RESOURCE_EXHAUSTED` で断る。保持一覧は dial の入口・
+/// 出口（`DialHelper::finish`）・一覧へ入れる直前（`retain`）・dialer の drop で、非ブロッキングの `try_wait` により掃除する。
+/// 回収できず保持した・上限を超えた・満杯で拒否した、の 3 つは [`PodDialTelemetry`] が共有 `OpRecorder` の件数（`cri.port_forward.*`）と、
+/// 累計が 2 のべき乗の時だけの構造化行で出す。記録は保持一覧の lock の外で行い、行に pid・port・パス・errno は入れない。
+///
+/// 残余:
+/// - 保持数の上限は dial の入口で検査するため、並行する dial が同時に回収に失敗すると一時的に上限を超えうる。入れる側は
+///   断ると `Child` を落として追えない zombie を作るため断らない。超過は 8 + (`max_inflight_dials` − 1) で有界
+///   （既定 32 なら 39、許容範囲の最大 256 なら 263）。この超過は許容と判断済みで、入口の検査に並行数を含めない。
+/// - 掃除は dial の入口・出口と drop だけで、定期の掃除は採らない（常駐スレッドを増やさない。CORE-7〜9）。dial が来ない間は、
+///   `SIGKILL` の後に遅れて終了した子が zombie のまま残りうる（件数は上限内。次の dial か plugin-cri の終了で解消する）。
+///   drop の時点でまだ終了していない子は回収されない。
+/// - StopPodSandbox と並行した dial は、fd を開いた後に保持役が解放されても helper が既に開いた fd の ns へ入る窓が残る
+///   （最大でも dial の期限で有界）。
+/// - エラーは固定の英文で、port・pid・パス・errno を含めない（REPAIR-4）。
 pub struct PodNetnsDialer {
     node: NodeLoopbackDialer,
     source: Arc<dyn PodNamespaceSource>,
@@ -324,13 +309,13 @@ impl PodNetnsDialer {
     }
 
     /// 回収できなかった helper を保持一覧へ入れる。入れる前に掃除して数え直す。
-    /// 上限を超えても断らない（`Child` を落とすと追えない zombie が残るため。超過は並行 dial 数で有界。#4525）。
+    /// 上限を超えても断らない（`Child` を落とすと追えない zombie が残るため。超過は並行 dial 数で有界）。
     fn retain(&self, child: Child) {
         let mut r = self.lock_retained();
         Self::sweep_locked(&mut r);
         r.push(child);
         let len = r.len();
-        // 記録は lock の外で行う（I/O は無いが、保持一覧の lock を長く持たない。#4546）。
+        // 記録は lock の外で行う（I/O は無いが、保持一覧の lock を長く持たない）。
         drop(r);
         if let Some(t) = &self.telemetry {
             t.helper_retained();
@@ -340,6 +325,16 @@ impl PodNetnsDialer {
         }
     }
 
+    /// POD の target へ dial する。手順は次の順で、順序は変えない。
+    /// 1. 入力検査（port 0・timeout 0 は `INVALID_ARGUMENT`）。保持一覧を掃除し、満杯なら `RESOURCE_EXHAUSTED`（ns も開かない）。
+    /// 2. 予算の検査。入口の締切から「後始末の予約 + connect の余裕」を引いて足りなければ、helper を起動せず `TIMEOUT`。
+    /// 3. 保持役の user / net namespace の fd を、**自 sandbox の ID だけ**で開く（`PodNamespaceSource`。要求・URL・記録の pid は
+    ///    使わない）。無い・死んでいる・記録と合わない場合は `UNAVAILABLE` で、host の loopback へは縮退しない。
+    /// 4. 保持役の net / user が plugin-cri 自身のものでないことを、helper の起動**前**に確かめる（net 側の `NetnsDialFds::new` と
+    ///    `wait_response` にも同じ検査があるが、spawn 前に断る別の層）。
+    /// 5. `netns-dial` helper を呼び出しスレッドで起動し（PDEATHSIG が起動スレッドに結びつくため。別スレッドへ渡さない）、
+    ///    要求と fd 2 本を送り、応答を期限つきで受けて検証する（検証は `NetnsDialChannel::wait_response`）。
+    /// 6. channel を閉じて helper を `SIGKILL` つきで回収する（成功時も失敗時も）。回収できない helper は保持一覧に入れる。
     fn dial_pod(
         &self,
         target: &PortForwardTarget,
@@ -512,7 +507,7 @@ fn wait_exit(child: &mut Child, within: Duration) -> bool {
 impl Drop for PodNetnsDialer {
     fn drop(&mut self) {
         // 保持中の helper へ SIGKILL を送るだけで待たない（プロセス終了時の後始末）。
-        // 既に終了した子は非ブロッキングで回収する（待たない。#4525）。
+        // 既に終了した子は非ブロッキングで回収する（待たない）。
         let mut r = self.lock_retained();
         for c in r.iter_mut() {
             let _ = c.kill();

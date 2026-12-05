@@ -1,47 +1,26 @@
-//! plugin-cri のストリーミングサーバー（`Exec`・`Attach`・`PortForward` の URL の先）の起動と注入（#3754・CRI-6・REPAIR-5・REPAIR-3）。
+//! plugin-cri のストリーミングサーバー（`Exec`・`Attach`・`PortForward` の URL の先）の起動と注入（CRI-6・REPAIR-5・REPAIR-3）。
 //!
 //! 呼び出し元: `main.rs` の `serve`。runtime の構築直後（UDS の bind より前）に [`bind_production_streaming`] で loopback の
 //! `fandhe_container_cri::streaming::StreamingServer` を起動し、その `issuer()` を `CriRuntimeService::with_streaming` へ渡す。
-//! 停止は [`stop_streaming_on`] で包んだ shutdown future が担い、SIGTERM・SIGINT（#3226）の受信と同時に TCP の待ち受けを閉じる。
 //!
 //! # 現状（REPAIR-3）
-//! 結線済みは Attach（Linux は完全版〔`supervisor_attach::SupervisorAttachBackend`。kind 9 の tap と fd の受け取り。#4077〕で、
-//! stdin・tty・resize を扱い、RPC 時の整合検査は cri の `attach_impl`〔D7。#4078〕。実機の通しは `tests/cri_attach_real.rs`（#4079）。非 Linux は
-//! 読み取り専用の [`log_attach::LogFollowAttachBackend`]〔回転ログの follow。#3763〕で、stdin・tty は RPC 時に `INVALID_ARGUMENT`）と、PortForward の NODE ネットワーク（hostNetwork）の pod
-//! （#3755。[`NodeLoopbackDialer`]）。POD ネットワークの pod は、Linux・非 root で保持役を注入した構成だけ結線済み
-//! （`ProductionPortForward::pod_network` の `PodNetnsDialer`。保持役の fd と `netns-dial` helper で pod の netns 内へ接続。#4484・#4486。
-//! 実 helper を通す実機の段は `tests/cri_exec_real.rs` の段 F で照合済み。#4487）。保持役が無い構成（rootful・注入なし・別 provider）は [`ProductionPortForward::node_only`] で、
-//! RPC 時（cri）に `UNIMPLEMENTED` のまま（host loopback へは縮退しない）。
-//! Exec は Linux で結線済み（`exec_launcher::SupervisorExecLauncher`。
-//! supervisor の `stream-exec` helper 経由。stdin・stdout・stderr と、tty（stdin・stdout・resize。stderr は RPC 時に `INVALID_ARGUMENT`。#4417）を扱い、相対 `argv[0]` は RPC 時に `INVALID_ARGUMENT`。#3761）で、
-//! 非 Linux は「exec streaming is not wired」の `UNIMPLEMENTED`。`wiring` は bind 時に 1 回だけ取られるため、
-//! ハンドラは必ず bind より前に足す（[`bind_production_streaming`] が順序を固定する）。
-//!
-//! 接続の受理・拒否・期限切れは `connection_observer::TelemetryConnectionObserver` が telemetry へ出す（#4163・REPAIR-4）。
+//! - Attach: Linux は `supervisor_attach::SupervisorAttachBackend`（stdin・tty・resize を扱う）。非 Linux は読み取り専用の
+//!   [`log_attach::LogFollowAttachBackend`]（stdin・tty は RPC 時に `INVALID_ARGUMENT`）。RPC 時の整合検査は cri の `attach_impl`（D7）。
+//! - PortForward: NODE ネットワークの pod は [`NodeLoopbackDialer`]。POD ネットワークの pod は Linux・非 root で保持役を
+//!   注入した構成だけ（`ProductionPortForward::pod_network`）。保持役が無い構成は [`ProductionPortForward::node_only`] で、
+//!   RPC 時（cri）に `UNIMPLEMENTED` のまま（host loopback へは縮退しない）。
+//! - Exec: Linux は `exec_launcher::SupervisorExecLauncher`（相対 `argv[0]`・tty の stderr は RPC 時に `INVALID_ARGUMENT`）。
+//!   非 Linux は「exec streaming is not wired」の `UNIMPLEMENTED`。
+//! - 順序: `wiring` は bind 時に 1 回だけ取られるため、ハンドラは必ず bind より前に足す（[`bind_production_streaming`] が固定する）。
 //!
 //! # 安全側の既定
-//! 待ち受けは `127.0.0.1:0`・外部公開なし・トークンは単回使用で TTL 60 秒（`StreamingConfig::default()`）。
-//! 外部公開は起動引数 `--streaming-bind` / `--streaming-allow-external` / `--streaming-advertise` を明示したときだけ開く
-//! （[`production_streaming_config_with`]。#4110）。TLS と認証は無く、URL の 256 ビットのトークンが唯一の認可なので、
-//! 外部公開するなら前段の守り（ネットワーク制限・リバースプロキシ）が前提になる。開いたときは起動時に
-//! [`EXTERNAL_EXPOSURE_WARNING`] を 1 行出す。
+//! 待ち受けは `127.0.0.1:0`・外部公開なし・トークンは単回使用で TTL 60 秒（`StreamingConfig::default()`）。外部公開は起動引数
+//! `--streaming-bind` / `--streaming-allow-external` / `--streaming-advertise` を明示したときだけ開き（[`production_streaming_config_with`]）、
+//! 起動時に [`EXTERNAL_EXPOSURE_WARNING`] を 1 行出す。TLS と認証は無く、URL の 256 ビットのトークンが唯一の認可なので、
+//! 外部公開するなら前段の守り（ネットワーク制限・リバースプロキシ）が前提になる。bind の失敗は fail-closed（`bind_production_streaming`）。
 //!
-//! # 起動失敗
-//! bind の失敗は fail-closed（起動しない）。縮退して動き続けると外から「未結線」と区別できないため。
-//! エラーは固定文言とコードだけで、アドレスや OS のエラー文字列は出さない（REPAIR-4）。
-//!
-//! # 停止（REPAIR-5・#4164）
-//! 停止は「期限つきドレイン、exec を止める、残りを強制クローズ」の順で行う（方針と理由は設計書の「停止時のセッションの扱い」）。
-//! [`stop_streaming_on`] が返す shutdown future は、シグナルの受信で TCP の待ち受けを閉じて**すぐに**完了する
-//! （gRPC の listener を閉じる契約〔#3226〕を遅らせないため、待ちは入れない）。停止処理はシグナル受信時に別タスクとして起動し、`serve_with_audit` の戻りを待たない
-//! （RPC が残って gRPC の猶予を使い切る間も期限どおり動く）。[`StreamingStop::finish`] はその結果を受け取る。基準はシグナルの受信時刻 T の絶対時刻で、(1) T..T+[`STREAMING_DRAIN_WAIT`] は
-//! セッションが自分で終わるのを待つ（全部閉じたら早く抜ける）、(2) 期限で `on_stop`（exec の追跡中 helper の kill と
-//! 以後の launch の拒否）を呼び、(3) [`STREAMING_CLOSE_WAIT`] まで exec が閉じるのを待ち、(4) 残りを abort する。
-//! (1)+(3) は `PLUGIN_SHUTDOWN_GRACE` 以内に収め、`shutdown::SHUTDOWN_TOTAL_BOUND` を延ばさない（値は試験で固定。#4340 で op-stats の最後の書き出しが別に足された）。
-//! 期限を過ぎて残った件数は [`StreamingStopReport::line`] の構造化ログ 1 行に出す。
-//! PortForward の実行中の blocking の dial（最長 `dial_timeout` 10 秒）は abort できず、プロセス終了時の
-//! `rt.shutdown_timeout` が打ち切る（待ちは増えない）。
-//! 設計は `docs/design/cri-streaming-server.md`。
+//! # 停止（REPAIR-5）
+//! SIGTERM・SIGINT の受信と同時に TCP の待ち受けを閉じ、期限つきで止める。詳細は [`stop_streaming_on`] の doc。
 
 pub mod connection_observer;
 pub mod log_attach;
@@ -96,7 +75,7 @@ pub fn production_streaming_config() -> StreamingConfig {
     StreamingConfig::default()
 }
 
-/// 起動引数（`--streaming-*`。#4110）を重ねた本番の設定。全未指定なら [`production_streaming_config`] と同値。
+/// 起動引数（`--streaming-*`）を重ねた本番の設定。全未指定なら [`production_streaming_config`] と同値。
 ///
 /// 検証は `startup::parse_args` が `validate()` で済ませるが、`bind_production_streaming` の bind も同じ検証を通る（多層防御）。
 pub fn production_streaming_config_with(opts: &StreamingOptions) -> StreamingConfig {
@@ -114,7 +93,7 @@ pub fn production_streaming_config_with(opts: &StreamingOptions) -> StreamingCon
 /// 外部公開の opt-in 時に起動時に 1 回だけ出す警告行（固定文言。アドレス・ポートは含めない。REPAIR-4）。
 pub const EXTERNAL_EXPOSURE_WARNING: &str = "{\"level\":\"warn\",\"event\":\"cri_streaming_external_exposure\",\"message\":\"cri streaming server listens on a non-loopback address without TLS or authentication; restrict access with network controls or a reverse proxy\"}";
 
-/// 実際の待ち受けアドレスが非 loopback で opt-in 済みのときだけ警告行を返す（#4110・CRI-6）。
+/// 実際の待ち受けアドレスが非 loopback で opt-in 済みのときだけ警告行を返す（CRI-6）。
 pub fn external_exposure_warning(
     config: &StreamingConfig,
     local: SocketAddr,
@@ -122,7 +101,7 @@ pub fn external_exposure_warning(
     (config.allow_external && !local.ip().is_loopback()).then_some(EXTERNAL_EXPOSURE_WARNING)
 }
 
-/// 本番の Attach の backend と、それが対話（stdin・tty・resize）できるかの宣言（#4078）。
+/// 本番の Attach の backend と、それが対話（stdin・tty・resize）できるかの宣言。
 ///
 /// backend と読み取り専用の印の取り違え（対話できない backend を対話として宣言する等）を型で表せなくするため、
 /// 構築口を backend の型で絞る。`main.rs` が Linux では `ProductionAttach::interactive`、非 Linux では
@@ -151,7 +130,7 @@ impl ProductionAttach {
     }
 }
 
-/// 本番の PortForward の dialer と、POD ネットワークに対応するかの宣言（#4486・CRI-6・NET-3・SEC-1）。
+/// 本番の PortForward の dialer と、POD ネットワークに対応するかの宣言（CRI-6・NET-3・SEC-1）。
 ///
 /// 保持役（`PodNamespaceSource`）が無いと POD 対応の dialer を作れないよう、構築口を絞る。`main.rs` が
 /// `CriPluginBackends::pod_namespace_source` の有無で選ぶ。`node_only` の構成では POD の PortForward は RPC 時（cri）に
@@ -171,7 +150,7 @@ impl ProductionPortForward {
     /// POD ネットワークにも対応する（Linux のみ。[`PodNetnsDialer`]。`supports_pod_network` は真）。
     /// `source` は cri へ渡す保持役 provider と同じ表を指すこと（`CriPluginBackends::pod_namespace_source` が保証する）。
     #[cfg(target_os = "linux")]
-    /// `telemetry` は回収できない helper の保持・上限超過・満杯の拒否の観測（#4546。省けない）。
+    /// `telemetry` は回収できない helper の保持・上限超過・満杯の拒否の観測（省けない）。
     pub fn pod_network(source: Arc<dyn PodNamespaceSource>, telemetry: PodDialTelemetry) -> Self {
         Self {
             dialer: Arc::new(PodNetnsDialer::new(source, telemetry)),
@@ -179,8 +158,8 @@ impl ProductionPortForward {
     }
 }
 
-/// 本番の `StreamDispatcher`。Attach（Linux は対話可能な完全版、非 Linux は読み取り専用。#3763・#4078）・PortForward（NODE ネットワークの pod と、保持役がある Linux 構成の POD ネットワーク。#3755・#4486）・
-/// Exec（`exec` が `Some` のとき。stdin・stdout・stderr と tty、絶対パスの `argv[0]` のみ。#3761・#4417）を結線する。
+/// 本番の `StreamDispatcher`。Attach（Linux は対話可能な完全版、非 Linux は読み取り専用）・PortForward（NODE ネットワークの pod と、
+/// 保持役がある Linux 構成の POD ネットワーク）・Exec（`exec` が `Some` のとき。stdin・stdout・stderr と tty、絶対パスの `argv[0]` のみ）を結線する。
 ///
 /// 期限は本番の設定（[`production_streaming_config`]）の
 /// `session_limits()`。ハンドラの構築失敗（設定検証。既定では起きない）は `Internal` の固定文言に写す。
@@ -206,8 +185,8 @@ pub fn production_stream_dispatcher(
     let mut dispatcher = StreamDispatcher::new()
         .with_attach(Arc::new(attach_handler))
         .with_port_forward(Arc::new(port_forward));
-    // Exec は起動役（Linux の supervisor helper 経由。#3761）がある構成だけ結線する。相対 argv[0] は宣言せず
-    // RPC 時に `INVALID_ARGUMENT` で断る（PATH 解決の判断が済むまで。#2439・REPAIR-3）。tty は #4417 で宣言する。
+    // Exec は起動役（Linux の supervisor helper 経由）がある構成だけ結線する。相対 argv[0] は宣言せず
+    // RPC 時に `INVALID_ARGUMENT` で断る（PATH 解決の判断が済むまで。#2439・REPAIR-3）。tty は宣言する。
     if let Some(launcher) = exec {
         let config = ExecStreamConfig {
             limits: production_streaming_config().session_limits(),
@@ -225,8 +204,10 @@ pub fn production_stream_dispatcher(
 
 /// dispatcher を組んでから `StreamingServer` を起動する。`tokio` の実行時の中で呼ぶ。
 ///
-/// `observer` は接続の受理・拒否・期限切れの観測口（本番は [`connection_observer::TelemetryConnectionObserver`]。#4163・REPAIR-4）。
-/// `exec` が `None`（非 Linux）なら Exec は未結線で `UNIMPLEMENTED` のまま。失敗は `Unavailable`（bind・アドレス取得）と `Internal`（設定検証。本番の既定では起きない）の固定文言に写す。
+/// `observer` は接続の受理・拒否・期限切れの観測口（本番は [`connection_observer::TelemetryConnectionObserver`]。REPAIR-4）。
+/// `exec` が `None`（非 Linux）なら Exec は未結線で `UNIMPLEMENTED` のまま。失敗は `Unavailable`（bind・アドレス取得）と `Internal`
+/// （設定検証。本番の既定では起きない）の固定文言に写す。bind の失敗は fail-closed（縮退すると外から「未結線」と区別できない）で、
+/// エラーは固定文言とコードだけ（アドレスや OS のエラー文字列は出さない。REPAIR-4）。
 pub async fn bind_production_streaming(
     config: StreamingConfig,
     attach: ProductionAttach,
@@ -248,12 +229,11 @@ pub async fn bind_production_streaming(
 }
 
 /// ドレインの待ち時間（シグナルの受信から）。kubelet の idle 4 時間・作成 30 秒より十分短く、cri の
-/// `SessionLimits::default().drain_timeout`（終了後の流し切りの予算）と同じ 5 秒。暫定値のまま承認（#4116 の項目 9・2026-11-12。
-/// #4164・REPAIR-5）。
+/// `SessionLimits::default().drain_timeout`（終了後の流し切りの予算）と同じ 5 秒。暫定値（REPAIR-5）。
 pub const STREAMING_DRAIN_WAIT: Duration = Duration::from_secs(5);
 
 /// `on_stop`（helper の kill）の後に、exec が終了を観測して閉じるのを待つ時間。`RUNTIME_SHUTDOWN_WAIT` と同じ 1 秒。
-/// 暫定値のまま承認（#4116 の項目 9・2026-11-12。#4164・REPAIR-5）。
+/// 暫定値（REPAIR-5）。
 pub const STREAMING_CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// 強制クローズ（abort）の後に、タスクの破棄で枠が返るのを確かめる上限。
@@ -281,9 +261,9 @@ type StopTask = Arc<Mutex<Option<tokio::task::JoinHandle<StreamingStopReport>>>>
 ///
 /// 呼び出し元は `main.rs` の `serve`。ドレイン・`on_stop`・強制クローズはシグナルの受信時に shutdown future が
 /// 別タスクとして起動し、`serve_with_audit`（gRPC の終了待ち）の戻りを待たずに、シグナルの受信時刻 T からの
-/// 絶対時刻で進む（RPC が残って gRPC の猶予を使い切る間も期限どおりに動く。#4164・REPAIR-5）。`finish` はそのタスクの終了を待って
+/// 絶対時刻で進む（RPC が残って gRPC の猶予を使い切る間も期限どおりに動く。REPAIR-5）。`finish` はそのタスクの終了を待って
 /// 結果を返す。`finish` を呼ばずに drop されたとき（serve のエラー・future の取消）も、`on_stop` を 1 回呼び、
-/// 全セッションを abort する（helper を残さない。REPAIR-5・#3761）。
+/// 全セッションを abort する（helper を残さない。REPAIR-5）。
 pub struct StreamingStop<G: FnOnce() + Send + 'static> {
     sessions: StreamingSessions,
     on_stop: Arc<Mutex<Option<G>>>,
@@ -427,6 +407,10 @@ impl StreamingStopReport {
 /// シグナル受信時刻 T を基準に停止処理のタスクを `tokio::spawn` して直ちに完了する。タスクは `serve_with_audit` の戻りと無関係に
 /// 期限（T+`limits.drain` で `on_stop`、T+`limits.drain`+`limits.close` で強制クローズ）どおりに進む。
 /// 第 2 要素は serve が戻った後に [`StreamingStop::finish`] する。`tokio` の実行時の中で polling されること。
+///
+/// 停止は期限つきドレイン、exec の追跡中 helper の kill、残りの強制クローズの順（設計は `docs/design/cri-streaming-server.md`）。
+/// ドレインと閉鎖の待ちの合計は `PLUGIN_SHUTDOWN_GRACE` 以内で `shutdown::SHUTDOWN_TOTAL_BOUND` を延ばさない。PortForward の
+/// blocking の dial（最長 `dial_timeout` 10 秒）は abort できず、プロセス終了時の `rt.shutdown_timeout` が打ち切る。
 pub fn stop_streaming_on<F: Future<Output = ()>, G: FnOnce() + Send + 'static>(
     server: StreamingServer,
     limits: StreamingStopLimits,
@@ -509,7 +493,7 @@ mod tests {
         assert_eq!(c.max_connections, 64);
     }
 
-    /// CRI-6・#4110: 全未指定の起動引数は既定の設定と同値で、loopback・外部公開なし。
+    /// CRI-6: 全未指定の起動引数は既定の設定と同値で、loopback・外部公開なし。
     #[test]
     fn cri6_4110_default_options_equal_default_config() {
         let c = production_streaming_config_with(&StreamingOptions::default());
@@ -519,7 +503,7 @@ mod tests {
         assert_eq!(c.token_ttl, Duration::from_secs(60));
     }
 
-    /// CRI-6・#4110: opt-in でワイルドカードに bind し、広告アドレスの URL を発行する。
+    /// CRI-6: opt-in でワイルドカードに bind し、広告アドレスの URL を発行する。
     #[tokio::test]
     async fn cri6_4110_opt_in_binds_wildcard_and_advertises() {
         let opts = StreamingOptions {
@@ -554,7 +538,7 @@ mod tests {
         );
     }
 
-    /// CRI-6・#4110・REPAIR-4: 警告は opt-in かつ非 loopback の待ち受けのときだけ。文言は固定でアドレスを含まない。
+    /// CRI-6・REPAIR-4: 警告は opt-in かつ非 loopback の待ち受けのときだけ。文言は固定でアドレスを含まない。
     #[test]
     fn cri6_4110_external_exposure_warning_only_when_opted_in() {
         let lo = SocketAddr::new(LOOPBACK, 4000);
@@ -571,7 +555,7 @@ mod tests {
         assert!(!EXTERNAL_EXPOSURE_WARNING.contains("192.0.2"));
     }
 
-    /// 完全版の backend を `interactive` で渡すと、対話（stdin・tty）を宣言する結線になる（#4078）。
+    /// 完全版の backend を `interactive` で渡すと、対話（stdin・tty）を宣言する結線になる。
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cri6_4078_supervisor_attach_backend_declares_interactive_wiring() {
@@ -605,7 +589,7 @@ mod tests {
         assert_eq!(addr.ip(), LOOPBACK);
         assert_ne!(addr.port(), 0);
         let issuer = server.issuer();
-        // 結線済みは Attach（読み取り専用。stdin・tty を宣言しない。#3763）と PortForward（NODE のみ。#3755）。
+        // 結線済みは Attach（読み取り専用。stdin・tty を宣言しない）と PortForward（NODE のみ）。
         assert_eq!(
             issuer.wiring(),
             StreamWiring::only(StreamKind::Attach).with(StreamKind::PortForward)
@@ -619,7 +603,7 @@ mod tests {
         connect(addr).await.expect("connect to loopback listener");
     }
 
-    /// exec 起動役を渡さない構成（非 Linux 相当）では Exec は未結線の `UNIMPLEMENTED` のまま（#3761）。Attach・PortForward は結線済み。
+    /// exec 起動役を渡さない構成（非 Linux 相当）では Exec は未結線の `UNIMPLEMENTED` のまま。Attach・PortForward は結線済み。
     #[tokio::test]
     async fn cri6_repair3_3754_injected_service_without_exec_launcher_keeps_exec_unimplemented() {
         let server = bind_production_streaming(
@@ -643,7 +627,7 @@ mod tests {
             .expect_err("exec");
         assert_eq!(e.code(), Code::Unimplemented);
         assert_eq!(e.message(), "exec streaming is not wired");
-        // Attach は結線済み（#3763）。未知の ID は存在照合の `NOT_FOUND` になる。
+        // Attach は結線済み。未知の ID は存在照合の `NOT_FOUND` になる。
         let e = svc
             .attach(Request::new(cri::AttachRequest {
                 container_id: "nope".into(),
@@ -664,7 +648,7 @@ mod tests {
         assert_eq!(e.message(), "pod sandbox not found");
     }
 
-    /// CRI-6・REPAIR-3・SEC-1・#3755: 本番の結線で NODE の sandbox は URL を返し、POD の sandbox は `UNIMPLEMENTED`。
+    /// CRI-6・REPAIR-3・SEC-1: 本番の結線で NODE の sandbox は URL を返し、POD の sandbox は `UNIMPLEMENTED`。
     #[tokio::test]
     async fn cri6_3755_production_port_forward_node_ok_pod_unimplemented() {
         let server = bind_production_streaming(
@@ -740,7 +724,7 @@ mod tests {
         );
     }
 
-    /// 偽の保持役 provider（#4486 の試験用。spawn は pid を返すだけ）。
+    /// 偽の保持役 provider（試験用。spawn は pid を返すだけ）。
     #[cfg(target_os = "linux")]
     struct FakeProvider;
 
@@ -828,7 +812,7 @@ mod tests {
         .pod_sandbox_id
     }
 
-    /// `pod_network` に渡す観測（#4546。試験では出力先を捨てる）。
+    /// `pod_network` に渡す観測（試験では出力先を捨てる）。
     #[cfg(target_os = "linux")]
     fn test_pod_telemetry() -> PodDialTelemetry {
         PodDialTelemetry::new(
@@ -838,7 +822,7 @@ mod tests {
         .expect("telemetry")
     }
 
-    /// CRI-6・NET-3・PLUG-1・#4486: 保持役がある構成（`pod_network`）では POD の sandbox も NODE も URL を返す。
+    /// CRI-6・NET-3・PLUG-1: 保持役がある構成（`pod_network`）では POD の sandbox も NODE も URL を返す。
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cri6_4486_production_port_forward_pod_with_holder_returns_url() {
@@ -872,7 +856,7 @@ mod tests {
         }
     }
 
-    /// CRI-6・#4485・#4486: `pod_network` の構成でも、記録に保持役が無い POD の sandbox は `FAILED_PRECONDITION`。
+    /// CRI-6: `pod_network` の構成でも、記録に保持役が無い POD の sandbox は `FAILED_PRECONDITION`。
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cri6_4486_pod_network_without_holder_record_is_failed_precondition() {
@@ -899,7 +883,7 @@ mod tests {
         assert_eq!(e.message(), "sandbox holder is unavailable");
     }
 
-    /// CRI-6・#4486: `supports_pod_network` は構築口に従う（`node_only` は偽、`pod_network` は真）。
+    /// CRI-6: `supports_pod_network` は構築口に従う（`node_only` は偽、`pod_network` は真）。
     #[cfg(target_os = "linux")]
     #[test]
     fn cri6_4486_supports_pod_network_follows_constructor() {
@@ -915,7 +899,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#3761・#4164: `finish` されないまま `StreamingStop` が drop されても `on_stop` が 1 回呼ばれる。
+    /// REPAIR-5: `finish` されないまま `StreamingStop` が drop されても `on_stop` が 1 回呼ばれる。
     /// shutdown future だけが先に drop されても、`StreamingStop` が生きている間は呼ばれない。
     #[tokio::test]
     async fn repair5_3761_on_stop_runs_when_stop_is_dropped() {
@@ -948,7 +932,7 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
-    /// REPAIR-5・#3754・#4164: shutdown future の完了ですぐに待ち受けが閉じる（待ちを足さない）。
+    /// REPAIR-5: shutdown future の完了ですぐに待ち受けが閉じる（待ちを足さない）。
     #[tokio::test]
     async fn repair5_3754_streaming_listener_closes_on_shutdown() {
         let server = bind_production_streaming(
@@ -1037,7 +1021,7 @@ mod tests {
         }
     }
 
-    /// CRI-6・REPAIR-5・#4164: 3 件を開いたまま停止しても、期限（ドレイン + 余裕）のうちに終わり、全部閉じられる。
+    /// CRI-6・REPAIR-5: 3 件を開いたまま停止しても、期限（ドレイン + 余裕）のうちに終わり、全部閉じられる。
     /// `on_stop` はちょうど 1 回で、強制クローズより前（3 件が開いたまま）に呼ばれる。
     #[tokio::test]
     async fn cri6_repair5_4164_stop_with_three_open_sessions_finishes_within_bound() {
@@ -1098,7 +1082,7 @@ mod tests {
         }
     }
 
-    /// CRI-6・REPAIR-5・#4164: ドレインの期限内に自然に終わったセッションの応答は欠けない（残りだけが強制クローズ）。
+    /// CRI-6・REPAIR-5: ドレインの期限内に自然に終わったセッションの応答は欠けない（残りだけが強制クローズ）。
     #[tokio::test]
     async fn cri6_repair5_4164_drain_delivers_response_finished_within_deadline() {
         use std::io::{Read, Write};
@@ -1151,7 +1135,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5・#4164: 期限は絶対時刻なので、serve が期限より後に戻ったときは追加の待ちが無い。
+    /// REPAIR-5: 期限は絶対時刻なので、serve が期限より後に戻ったときは追加の待ちが無い。
     #[tokio::test]
     async fn repair5_4164_finish_after_deadline_does_not_wait_again() {
         let server = bind_production_streaming(
@@ -1186,7 +1170,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#4164: シグナルが記録されないまま `finish` したとき（serve が先にエラーで戻った等）は待たずに止める。
+    /// REPAIR-5: シグナルが記録されないまま `finish` したとき（serve が先にエラーで戻った等）は待たずに止める。
     #[tokio::test]
     async fn repair5_4164_finish_without_signal_stops_immediately() {
         let server = bind_production_streaming(
@@ -1228,7 +1212,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5・#4164: `finish` を呼ばないまま（serve が RPC の残りで戻らない状況）でも、期限どおりに
+    /// REPAIR-5: `finish` を呼ばないまま（serve が RPC の残りで戻らない状況）でも、期限どおりに
     /// `on_stop` が呼ばれ、全セッションが強制クローズされる。時間は具体値で確認する。
     #[tokio::test]
     async fn repair5_4164_stop_runs_on_deadline_without_finish() {
@@ -1260,7 +1244,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(sessions.open(), 2);
         // 強制クローズの期限（700ms）の後。finish は呼んでいない。固定の sleep の直後に照合すると、負荷で停止処理の
-        // 実行が遅れたときに落ちるため、on_stop の呼び出しと全セッションの終了を上限つきで待つ（#4788）。
+        // 実行が遅れたときに落ちるため、on_stop の呼び出しと全セッションの終了を上限つきで待つ。
         wait_until(|| calls.load(Ordering::SeqCst) == 1 && sessions.open() == 0).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(sessions.open(), 0);
@@ -1274,7 +1258,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-4・#4164: 停止の 1 行の形（info / warn。トークン・ID・アドレスを含まない）。
+    /// REPAIR-4: 停止の 1 行の形（info / warn。トークン・ID・アドレスを含まない）。
     #[test]
     fn repair4_4164_stop_report_line_is_fixed_shape() {
         let clean = StreamingStopReport {
@@ -1303,7 +1287,8 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#4164: ドレインと閉鎖の待ちの合計は gRPC の猶予以内で、streaming は停止の上限を延ばさない（全体の上限は #4340 で op-stats の最後の書き出し 1 秒が別に足されて 14.7 秒）。
+    /// REPAIR-5: ドレインと閉鎖の待ちの合計は gRPC の猶予以内で、streaming は停止の上限を延ばさない
+    /// （全体の上限は op-stats の最後の書き出し 1 秒が別に足されて 14.7 秒）。
     #[test]
     fn repair5_4164_stop_waits_fit_within_grpc_grace_and_total_bound() {
         assert_eq!(STREAMING_DRAIN_WAIT, Duration::from_secs(5));
@@ -1348,7 +1333,7 @@ mod tests {
         assert_eq!(e.message(), MSG_STREAMING_START_FAILED);
     }
 
-    /// CRI-6・CRI-2・#4078: 完全版（`interactive`）の本番構成では、stdin を開いたコンテナへの stdin つき `Attach` が URL を返し、
+    /// CRI-6・CRI-2: 完全版（`interactive`）の本番構成では、stdin を開いたコンテナへの stdin つき `Attach` が URL を返し、
     /// stdin なしで作ったコンテナへの stdin の要求は `FAILED_PRECONDITION`（D7）。
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -1441,7 +1426,7 @@ mod tests {
         );
     }
 
-    /// CRI-6・#3763: 本番構成（`bind_production_streaming` + `with_streaming`）の `Attach` RPC が URL を返す。
+    /// CRI-6: 本番構成（`bind_production_streaming` + `with_streaming`）の `Attach` RPC が URL を返す。
     /// stdin・tty つきは URL を返さず `INVALID_ARGUMENT`。
     #[tokio::test]
     async fn cri6_3763_production_attach_returns_url() {
@@ -1556,7 +1541,7 @@ mod tests {
         }
     }
 
-    /// CRI-6・SEC-1・#3761: 本番構成の `Exec` RPC が URL を返す。tty は stderr なしなら URL を返し（#4417）、相対 `argv[0]` は URL を返さず `INVALID_ARGUMENT`
+    /// CRI-6・SEC-1: 本番構成の `Exec` RPC が URL を返す。tty は stderr なしなら URL を返し、相対 `argv[0]` は URL を返さず `INVALID_ARGUMENT`
     /// （固定文）。不在のコンテナは `NOT_FOUND`。
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -1634,7 +1619,7 @@ mod tests {
             url.starts_with(&format!("{}/exec/", issuer.base_url())),
             "{url}"
         );
-        // tty は URL を返す（#4417）。stderr との併用だけ Attach と同じ検査で断る。
+        // tty は URL を返す。stderr との併用だけ Attach と同じ検査で断る。
         let url = exec("/bin/true", true, &container)
             .await
             .expect("tty exec url")
@@ -1664,7 +1649,7 @@ mod tests {
         assert_eq!(e.code(), Code::NotFound);
     }
 
-    // ---- #4163: 接続イベントの telemetry への結線 ----
+    // ---- 接続イベントの telemetry への結線 ----
 
     use std::io::{Read as _, Write as _};
     use std::sync::Mutex;
@@ -1708,7 +1693,7 @@ mod tests {
         }
     }
 
-    /// 本番の bind 経由で接続が観測され、出力にトークン・コンテナ ID・入力の内容・パスが含まれない（CRI-6・REPAIR-4・#4163）。
+    /// 本番の bind 経由で接続が観測され、出力にトークン・コンテナ ID・入力の内容・パスが含まれない（CRI-6・REPAIR-4）。
     #[tokio::test]
     async fn cri6_repair4_4163_no_token_or_ids_in_output() {
         let rec = Arc::new(OpRecorder::new());
@@ -1772,7 +1757,7 @@ mod tests {
         assert!(all.contains("cri.streaming.connection"), "{all}");
     }
 
-    /// 本番の bind で上限超過の拒否が件数と固定語彙の行で観測される（CRI-6・REPAIR-4・#4163）。
+    /// 本番の bind で上限超過の拒否が件数と固定語彙の行で観測される（CRI-6・REPAIR-4）。
     #[tokio::test]
     async fn cri6_repair4_4163_production_bind_observes_rejection() {
         let rec = Arc::new(OpRecorder::new());
@@ -1808,7 +1793,7 @@ mod tests {
         );
     }
 
-    /// 出力先が止まっていても accept・応答は待たされない（REPAIR-5・#4163）。
+    /// 出力先が止まっていても accept・応答は待たされない（REPAIR-5）。
     #[tokio::test]
     async fn repair5_4163_stalled_sink_does_not_delay_accept() {
         struct Stall(Mutex<std::sync::mpsc::Receiver<()>>);

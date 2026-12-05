@@ -1,48 +1,11 @@
-//! stream-exec helper の fd 2（診断の受け口）を上限つきで読み、固定語彙の構造化ログへ転送する（CRI-6・SUP-6・SEC-1・
-//! REPAIR-4・REPAIR-5・#4171）。
+//! stream-exec helper の fd 2（診断の受け口）を上限つきで読み、固定語彙の構造化ログへ転送する（CRI-6・SUP-6・SEC-1・REPAIR-4・REPAIR-5）。
 //!
-//! 役割: 本番の helper 起動口（`ProductionHelperSpawner`）が helper の stderr に渡した socketpair の plugin 側の端を、
-//! helper 1 本につき 1 本の読み手スレッドで読む。helper・supervisor・core が fd 2 へ出す診断の構造化行
-//! （起動失敗の段名・errno の縮退理由など）を、後から原因を追えるように plugin-cri の構造化ログ
-//! （`telemetry::LineSink`。共有の stderr sink）へ出す。呼び出し元は `exec_launcher::SupervisorExecLauncher`
-//! の起動処理と、終了時の `wait_diagnostics_idle`（`main.rs`）。
+//! 役割: 本番の helper 起動口（`ProductionHelperSpawner`）が helper の stderr に渡した socketpair の plugin 側の端を、helper 1 本につき
+//! 1 本の読み手スレッドで読み、helper・supervisor・core の診断の構造化行を `telemetry::LineSink`（共有の stderr sink）へ出す。
+//! 呼び出し元は `exec_launcher::SupervisorExecLauncher` の起動処理と、終了時の `wait_diagnostics_idle`（`main.rs`）。
 //!
-//! # 「pipe」ではなく AF_UNIX の socketpair を使う理由
-//! core の診断出力 `emit_diagnostic_line_to` は、書き込み先が AF_UNIX の socket のときだけ `send(MSG_DONTWAIT)` し、
-//! pipe・FIFO・ファイル・端末へは書かない（`exec/diagnostic.rs` の表。#1697）。fd 2 を pipe にすると、本機能が拾いたい
-//! core・supervisor の行がすべて捨てられる。そのため issue 本文の「pipe」は socketpair（`UnixStream::pair`。CLOEXEC）で
-//! 実現した。副次効果として core は読み手が遅くても待たずに捨てる。
-//!
-//! # 上限（定数）
-//! 1 行 [`DIAG_MAX_LINE_BYTES`]（改行を含む）・解析対象 [`DIAG_MAX_LINES`] 行・総 [`DIAG_MAX_TOTAL_BYTES`]。
-//! 超えた分は読み捨て
-//! （読むのはやめない。やめると socket の送信側が埋まり helper の同期書き込みが止まるため）、捨てた行数・バイト数を数える。
-//! メモリは固定長（行バッファ 1 つ + 読み取り chunk）で入力量に比例しない。
-//!
-//! # 転送の規則（SEC-1）
-//! 出力へ写すのは、閉じた語彙（core の `ExecChildStep`・`IsolationStage`・`ErrorCode`・errno 名の表など）で引き直した
-//! `&'static str` と整数だけ。helper 由来のバイト列は出力へ写さない（ログ注入・argv・トークン・コンテナ ID・入出力の
-//! 漏えいは構造上起きない）。解釈できない行は内容を出さず件数だけ数える。失敗の欄（stage・errno・code）を持たない
-//! 語彙内の行（毎回の exec で出る `entrypoint_mode` など）は出さずに件数だけ数える。
-//! supervisor の seccomp の集計行（`component=supervisor`・`event`・`count`）も後者で、`event` は
-//! supervisor の公開語彙（`SeccompReportEvent`）で引き直し、他の欄の混入・欠落があれば解釈できない行にする（#4233）。
-//!
-//! # 停止（REPAIR-5）
-//! 読み手は `read_timeout`（[`DIAG_POLL`]）刻みで停止フラグと絶対期限を確かめる。helper の kill・セッションの drop・
-//! `shutdown_all` は `HelperGuard::kill` が停止フラグを立てる。EOF に頼らない（fork した exec の worker は書き込み端を
-//! 継承しうるため、helper を kill しても EOF にならないことがある）。停止後は [`DIAG_STOP_DRAIN`] だけ残りを読んで終える。
-//!
-//! # 残余（REPAIR-3）
-//! - 生成側は #4284 で入った。helper（supervisor の `stream_exec::helper`）が起動の失敗を
-//!   `{"component":"supervisor.stream_exec","stage":"helper_*","code":…,"errno":N|"none"}` の 1 行にして fd 2 へ出す
-//!   （語彙は `stream_exec::diag::HelperStage`。errno は OS の errno があるときだけ数値、無い段は `"none"`）。状態ストア・
-//!   launch env・監査 sink・要求の検証の失敗は core の `TraitError` が errno を持たないため `"none"` になる。子の段の
-//!   失敗は `Result` frame の `NotStarted` で返り、行は足されない。この component の行に限り、語彙外の `stage`・errno 名
-//!   （版のずれ）は `"other"` として転送し、他の component の語彙外は従来どおり解釈できない行にする（fail-closed）。
-//!   実 helper での具体値は `tests/exec_helper_failure_diag.rs` が固定する。
-//! - `count` が 10 桁を超える seccomp の集計行は、行全体を解釈できない行（unparsed）として数える。
-//! - start 経路のハブだけが出す `seccomp_notify_join_timeout` は exec 経路の fd 2 に来ないため、語彙に含めない。
-//! - 停止後の drain 上限を超えて残った診断は失う（要約の `end` は `stopped`）。
+//! 上限・転送の規則（SEC-1）・残余（REPAIR-3）は `DiagCounter`・`classify` の doc、AF_UNIX の socketpair を使う理由は `spawn_reader` の doc、
+//! 停止（REPAIR-5）と読み手の残余は `run_reader` の doc。
 
 use std::io::Read as _;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -107,7 +70,7 @@ const ERRNO_NAMES: [&str; 25] = [
     "ENAMETOOLONG",
     "EAGAIN",
     "ECONNREFUSED",
-    // helper の起動失敗の段に OS の errno が無いことを表す固定語（0 は errno として受けないため。#4284）。
+    // helper の起動失敗の段に OS の errno が無いことを表す固定語（0 は errno として受けないため）。
     "none",
     "other",
 ];
@@ -119,7 +82,7 @@ const COMPONENTS: [&str; 4] = [
     HELPER_COMPONENT,
 ];
 
-/// helper 自身の起動失敗の行の `component`（supervisor の `stream_exec::diag::DIAG_COMPONENT`。#4284）。
+/// helper 自身の起動失敗の行の `component`（supervisor の `stream_exec::diag::DIAG_COMPONENT`）。
 /// この component の行に限り、未知の `stage`・errno 名を `"other"` へ落とす（版のずれで診断を捨てないため）。
 const HELPER_COMPONENT: &str = "supervisor.stream_exec";
 const OPERATIONS: [&str; 2] = ["launch_pidfd", "entrypoint_mode"];
@@ -153,7 +116,7 @@ struct Fields {
     has_message: bool,
 }
 
-/// 語彙外の `stage`・errno 名を見たか（`component` が確定してから扱うため、ループの後で判定する。#4284）。
+/// 語彙外の `stage`・errno 名を見たか（`component` が確定してから扱うため、ループの後で判定する）。
 #[derive(Debug, Default, Clone, Copy)]
 struct Unknown {
     stage: bool,
@@ -340,6 +303,25 @@ fn parse_reason(v: &str) -> Option<&'static str> {
 }
 
 /// 1 行（改行を除く）を分類する。純関数。
+///
+/// # 転送の規則（SEC-1）
+/// 出力へ写すのは、閉じた語彙（core の `ExecChildStep`・`IsolationStage`・`ErrorCode`・errno 名の表など）で引き直した
+/// `&'static str` と整数だけ。helper 由来のバイト列は出力へ写さない（ログ注入・argv・トークン・コンテナ ID・入出力の
+/// 漏えいは構造上起きない）。解釈できない行は内容を出さず件数だけ数える。失敗の欄（stage・errno・code）を持たない
+/// 語彙内の行（毎回の exec で出る `entrypoint_mode` など）は出さずに件数だけ数える。
+/// supervisor の seccomp の集計行（`component=supervisor`・`event`・`count`）も後者で、`event` は
+/// supervisor の公開語彙（`SeccompReportEvent`）で引き直し、他の欄の混入・欠落があれば解釈できない行にする。
+///
+/// # 残余（REPAIR-3）
+/// - helper（supervisor の `stream_exec::helper`）が起動の失敗を
+///   `{"component":"supervisor.stream_exec","stage":"helper_*","code":…,"errno":N|"none"}` の 1 行にして fd 2 へ出す
+///   （語彙は `stream_exec::diag::HelperStage`。errno は OS の errno があるときだけ数値、無い段は `"none"`）。状態ストア・
+///   launch env・監査 sink・要求の検証の失敗は core の `TraitError` が errno を持たないため `"none"` になる。子の段の
+///   失敗は `Result` frame の `NotStarted` で返り、行は足されない。この component の行に限り、語彙外の `stage`・errno 名
+///   （版のずれ）は `"other"` として転送し、他の component の語彙外は従来どおり解釈できない行にする（fail-closed）。
+///   実 helper での具体値は `tests/exec_helper_failure_diag.rs` が固定する。
+/// - `count` が 10 桁を超える seccomp の集計行は、行全体を解釈できない行（unparsed）として数える。
+/// - start 経路のハブだけが出す `seccomp_notify_join_timeout` は exec 経路の fd 2 に来ないため、語彙に含めない。
 fn classify(line: &[u8]) -> Classified {
     if line.is_empty() || !line.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
         return Classified::Unparsed;
@@ -560,6 +542,14 @@ pub struct DiagStats {
 }
 
 /// 到着順に chunk を受けて行へ区切り、上限と分類を適用する状態機械（I/O を持たない）。
+///
+/// # 上限
+/// 1 行 [`DIAG_MAX_LINE_BYTES`]（改行を含む）・解析対象 [`DIAG_MAX_LINES`] 行・総 [`DIAG_MAX_TOTAL_BYTES`]。超えた分は読み捨て
+/// （読むのはやめない。やめると socket の送信側が埋まり helper の同期書き込みが止まるため）、捨てた行数・バイト数を数える。
+/// メモリは固定長（行バッファ 1 つ + 読み取り chunk）で入力量に比例しない。
+///
+/// # 転送の規則（SEC-1）
+/// 行の分類と転送の可否は `classify` が決める。解釈できない行・失敗の欄を持たない行は内容を出さず件数だけ数える。
 pub struct DiagCounter {
     line: Vec<u8>,
     skipping: bool,
@@ -737,6 +727,12 @@ impl DiagTracker {
 }
 
 /// 読み手スレッドを 1 本起動する。作れなければ `Err`（`sock` は閉じる）。
+///
+/// # 「pipe」ではなく AF_UNIX の socketpair を使う理由
+/// core の診断出力 `emit_diagnostic_line_to` は、書き込み先が AF_UNIX の socket のときだけ `send(MSG_DONTWAIT)` し、
+/// pipe・FIFO・ファイル・端末へは書かない（`exec/diagnostic.rs` の表。#1697）。fd 2 を pipe にすると、本機能が拾いたい
+/// core・supervisor の行がすべて捨てられる。そのため socketpair（`UnixStream::pair`。CLOEXEC）を使う。
+/// 副次効果として core は読み手が遅くても待たずに捨てる。
 pub fn spawn_reader(
     sock: StdUnixStream,
     stop: Arc<AtomicBool>,
@@ -756,6 +752,15 @@ pub fn spawn_reader(
         .map(|_| ())
 }
 
+/// 読み手の本体。
+///
+/// # 停止（REPAIR-5）
+/// 読み手は `read_timeout`（[`DIAG_POLL`]）刻みで停止フラグと絶対期限を確かめる。helper の kill・セッションの drop・
+/// `shutdown_all` は `HelperGuard::kill` が停止フラグを立てる。EOF に頼らない（fork した exec の worker は書き込み端を
+/// 継承しうるため、helper を kill しても EOF にならないことがある）。停止後は [`DIAG_STOP_DRAIN`] だけ残りを読んで終える。
+///
+/// # 残余（REPAIR-3）
+/// - 停止後の drain 上限を超えて残った診断は失う（要約の `end` は `stopped`）。
 fn run_reader(mut sock: StdUnixStream, stop: &AtomicBool, deadline: Instant, sink: &LineSink) {
     let mut counter = DiagCounter::new();
     let mut buf = [0u8; READ_CHUNK];

@@ -1,25 +1,10 @@
 //! containerd 経由で実コンテナを配布する shim バイナリに通す実機前提の通し試験
-//! （CRI-5・CRI-7・PLUG-1・SUP-1・CORE-3・REPAIR-5・REPAIR-12。TASK-62.6・#3684）。
+//! （CRI-5・CRI-7・PLUG-1・SUP-1・CORE-3・REPAIR-5・REPAIR-12。TASK-62.6）。
 //!
-//! `crates/cri/tests/shim_v2.rs` の containerd シナリオ（#676）は試験バイナリ自身が偽ランタイムで shim 役を兼ねる
-//! プロトコル水準の確認だった。本試験は配布する `containerd-shim-fandhe-container-v2`（本番の `TaskService` と
-//! `CoreLifecycleRuntime` を登録する）を `ctr run --runtime <絶対パス>` で containerd に exec させ、本番の rootless の
-//! `start`（supervisor を委譲 scope で起動）まで含めて実コンテナを動かす。
-//!
-//! # シナリオ
-//! - A: `ctr run --rm --null-io --config <spec> <id>` で Create → Start、`ctr tasks ls` で RUNNING の pid（State。実在する pid）を確認、
-//!   `ctr tasks kill --signal SIGKILL`（Kill）、`ctr run` の終了コードが 137（Wait。128 + SIGKILL）、`--rm` による Delete → Shutdown。
-//! - B: `ctr run -d` で起動し、`ctr tasks kill --all --signal SIGKILL`（Kill の `all=true`。#3680）で STOPPED を待ち、
-//!   `ctr tasks delete`・`ctr containers rm` で片付ける。
-//! - 共通: 後始末の後に `ctr tasks ls -q`・`ctr containers ls -q` が空、shim のデーモンと supervisor が残らず、shim の socket が残らず、
-//!   状態ルートの `<id>` が無いことを照合する。
-//!
-//! プローブ（`--container-probe`）は `READY` を出して最大 60 秒待つだけ。停止は SIGKILL で行う（PID 1 は `SIG_DFL` の SIGTERM を受けないため
-//! ハンドラが要るが、ハンドラの登録は core の試験用 feature が要るので使わない）。
-//!
-//! # `exited_at` が未設定のときの containerd の扱い（#3682 の追記の依頼）
-//! 本番の経路では supervisor の monitor が終了時刻を状態記録へ書き、State・Wait・Delete が同じ値を返す（`shim_exited_at.rs` で範囲照合済み）。
-//! 未設定時の containerd の挙動の一次情報は `docs/design/shim-v2-production-binary.md` に記録する。
+//! `crates/cri/tests/shim_v2.rs` の containerd シナリオは試験バイナリ自身が偽ランタイムで shim 役を兼ねるプロトコル水準の確認。
+//! 本試験は配布する `containerd-shim-fandhe-container-v2`（本番の `TaskService` と `CoreLifecycleRuntime` を登録する）を
+//! `ctr run --runtime <絶対パス>` で containerd に exec させ、本番の rootless の `start`（supervisor を委譲 scope で起動）まで含めて
+//! 実コンテナを動かす。シナリオ A・B と照合項目は `scenario` の doc、成功行は `LINE_A`・`LINE_B`。
 //!
 //! # 必要環境
 //! Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`（user マネージャ）・
@@ -28,21 +13,18 @@
 //! 事前に `cargo build -p fandhe-container-supervisor -p fandhe-container-plugin-cri` を行う。shim と supervisor は作業ディレクトリの
 //! `bin/` へ 0755 でコピーして使い、特権ランチャーは置かない（置くと rootful のインストールとみなされる）。
 //! 前提が欠けたら skip ではなく 1 行目 `PRECONDITION FAILED` で失敗する。rootful の containerd では Create は通るが Start が
-//! `PERMISSION_DENIED`（#2442・#2241 の決定）になるため対象外。
+//! `PERMISSION_DENIED` になるため対象外。
 //!
-//! # 実機前提テストとしての分離
-//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。未指定は案内を出して成功する。CI では `platform-ci` の ubuntu が委譲スコープで実行する（#4104。containerd は
-//! ランナーイメージの `containerd.io` の既定導入物を使い、取得も sudo もしない）。ランナー以外の実機での記録は人間担当（#3685）。
+//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。未指定は案内を出して成功する。CI では `platform-ci` の ubuntu が
+//! 委譲スコープで実行する（containerd はランナーイメージの `containerd.io` の既定導入物を使い、取得も sudo もしない）。
+//! ランナー以外の実機での記録は人間担当（#3685）。失敗は `shim_v2_containerd_real: FAILED: ...`、全体の期限切れは
+//! `WATCHDOG EXPIRED` と終了コード 124。
 //!
 //! ```text
 //! cargo build -p fandhe-container-supervisor -p fandhe-container-plugin-cri
 //! cargo test -p fandhe-container-plugin-cri --test shim_v2_containerd_real --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/shim_v2_containerd_real-XXXX> --ignored
 //! ```
-//!
-//! 成功行（固定）: `shim_v2_containerd_real: containerd drove Create -> Start -> State -> Kill -> Wait -> Delete -> Shutdown through the production shim (exit_status=137)`
-//! と `shim_v2_containerd_real: containerd killed the whole container with Kill all=true through the production shim`。
-//! 失敗は `shim_v2_containerd_real: FAILED: ...`、全体の期限切れは `WATCHDOG EXPIRED` と終了コード 124。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -66,7 +48,7 @@ mod reap;
 #[cfg(target_os = "linux")]
 #[path = "../../oci/tests/support/test_root.rs"]
 mod test_root;
-// 実行ごとに一意な ID・namespace と旧形式の残骸のおとり（#4285）。
+// 実行ごとに一意な ID・namespace と旧形式の残骸のおとり。
 #[cfg(target_os = "linux")]
 #[path = "support/shim_real_unique.rs"]
 mod shim_unique;
@@ -100,6 +82,8 @@ mod linux {
     static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
     /// コンテナ内で動くプローブ。`READY` を出して最大 60 秒待つ。
+    ///
+    /// 停止は SIGKILL で行う（PID 1 は `SIG_DFL` の SIGTERM を受けないためハンドラが要るが、登録は core の試験用 feature が要るので使わない）。
     pub fn probe() -> ! {
         let mut out = std::io::stdout();
         let _ = writeln!(out, "READY");
@@ -235,7 +219,7 @@ mod linux {
             .map_err(|e| format!("chmod {}: {e}", dest.display()))
     }
 
-    /// `--runtime` に渡す試験専用ラッパー（shell script）を `<bin>/wrap/` に作る（CRI-5・REPAIR-12・#4104）。
+    /// `--runtime` に渡す試験専用ラッパー（shell script）を `<bin>/wrap/` に作る（CRI-5・REPAIR-12）。
     ///
     /// core の `prepare_rootfs_verified` は `rootfs/proc` が既存ディレクトリであることを bind の適用前に要求し、自動作成しない。
     /// containerd は bundle と空の `rootfs` を shim の起動前に作り、shim を bundle を cwd として exec する。ラッパーは
@@ -258,7 +242,7 @@ mod linux {
         Ok(wrapper)
     }
 
-    /// 最小 rootfs と user namespace を含む spec を書く（CRI-5・#4104）。
+    /// 最小 rootfs と user namespace を含む spec を書く（CRI-5）。
     ///
     /// containerd は bundle（`<state>/.../<id>`）を Create の直前に自分で作り、`<bundle>/rootfs` を空で用意する。shim（core）は
     /// rootfs が bundle 配下であることを要求する（`rootfs must be inside the bundle`）ため、`root.path` は bundle 相対の `rootfs` にし、
@@ -422,6 +406,17 @@ mod linux {
         }
     }
 
+    /// 通しの本体（CRI-5・REPAIR-12）。成功行は `LINE_A`・`LINE_B`。
+    ///
+    /// - A: `ctr run --rm --null-io --config <spec> <id>` で Create → Start、`ctr tasks ls` で RUNNING の pid（State。実在する pid）を確認、
+    ///   `ctr tasks kill --signal SIGKILL`（Kill）、`ctr run` の終了コードが 137（Wait。128 + SIGKILL）、`--rm` による Delete → Shutdown。
+    /// - B: `ctr run -d` で起動し、`ctr tasks kill --all --signal SIGKILL`（Kill の `all=true`）で STOPPED を待ち、
+    ///   `ctr tasks delete`・`ctr containers rm` で片付ける。
+    /// - 共通: 後始末の後に `ctr tasks ls -q`・`ctr containers ls -q` が空、shim のデーモンと supervisor が残らず、shim の socket が残らず、
+    ///   状態ルートの `<id>` が無いことを照合する。
+    ///
+    /// 本番の経路では supervisor の monitor が終了時刻を状態記録へ書き、State・Wait・Delete が同じ値を返す（`shim_exited_at.rs` で範囲照合済み）。
+    /// `exited_at` が未設定のときの containerd の挙動の一次情報は `docs/design/shim-v2-production-binary.md`。
     fn scenario() -> Result<(), String> {
         // 1. 前提確認（欠けたら skip せず PRECONDITION FAILED）。
         let uid = std::fs::metadata("/proc/self")
@@ -455,7 +450,7 @@ mod linux {
         let dir: PathBuf = (*work).to_path_buf();
         let bin = dir.join("bin");
         std::fs::create_dir(&bin).map_err(|e| format!("mkdir bin: {e}"))?;
-        // umask に依らず 0755 にする（supervisor の bin の祖先検査は group / other 書き込み可を拒否する。#4499）。
+        // umask に依らず 0755 にする（supervisor の bin の祖先検査は group / other 書き込み可を拒否する）。
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .map_err(|e| format!("chmod bin: {e}"))?;
         let shim = bin.join(SHIM_NAME);

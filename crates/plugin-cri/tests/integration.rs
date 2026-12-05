@@ -1,5 +1,5 @@
 //! plugin 境界越しの CRI 統合結合テスト
-//! （TASK-114.5・#461・PLUG-1・PLUG-12・CRI-2・CRI-7・REPAIR-5・REPAIR-12）。
+//! （TASK-114.5・PLUG-1・PLUG-12・CRI-2・CRI-7・REPAIR-5・REPAIR-12）。
 //!
 //! 実バイナリ `fandhe-container-plugin-cri` を絶対パスで spawn し、core 側クライアント相当の
 //! `connect_uds_channel`（同一 UID・peer UID 検証つき）で接続する。確かめる内容は 2 つ。
@@ -10,9 +10,7 @@
 //!   1 バイトも受け取らず切断され、拒否の監査行が出て、その後も同一 UID の接続が成功すること。
 //!   別 UID のプロセスは root 権限なしに用意できないため分離している（手順は `AGENTS.md`「実機前提テスト」）。
 //!
-//! 未達（REPAIR-3）: コンテナ系 RPC の実バイナリ越しの成功は本番の `BundleProvider`（#2433）と
-//! start / stop の結線（#2434）の後に成功経路へ切り替える。それまでは `tests/container_grpc.rs` の
-//! 段 B（フェイクの実行層）が一連を照合している。切り替え時はこのファイルに Container 系の一連を足す。
+//! コンテナ系 RPC の実バイナリ越しの成功（REPAIR-3）は `tests/container_grpc.rs` が照合する（段 A・C）。
 //!
 //! ハーネス（TempDir・Server 等）は試験 crate 間でモジュールを共有できないため
 //! `tests/pod_sandbox_grpc.rs` から最小限を複製している。
@@ -22,7 +20,7 @@
 
 #![cfg(target_os = "linux")]
 
-// 残骸・PID 再利用と衝突しない排他作成の補助（REPAIR-12・#3435）。
+// 残骸・PID 再利用と衝突しない排他作成の補助（REPAIR-12）。
 #[path = "../../net/tests/support/exclusive_dir.rs"]
 mod exclusive_dir;
 
@@ -54,7 +52,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        // 残骸・PID 再利用との衝突を避ける排他作成（既存のパスは消さず連番を進める。REPAIR-12・#3435）。
+        // 残骸・PID 再利用との衝突を避ける排他作成（既存のパスは消さず連番を進める。REPAIR-12）。
         // 別 UID（root）の `#[ignore]` の場面を持つ試験があるため、予測できる名前を消す補助は使わない。
         Self(exclusive_dir::create(&format!("fcit-{tag}")).expect("create temp dir"))
     }
@@ -79,7 +77,7 @@ struct Server {
 }
 
 /// サーバーが監査を書く `@audit.log` の場所（`StateRoot::resolve(None)` と同じ規則。root は `/run/fandhe-container`、
-/// それ以外は `$XDG_RUNTIME_DIR/fandhe-container`。#2484）。
+/// それ以外は `$XDG_RUNTIME_DIR/fandhe-container`）。
 fn audit_log_path(xdg: &Path, euid: u32) -> PathBuf {
     if euid == 0 {
         PathBuf::from("/run/fandhe-container/@audit.log")
@@ -95,7 +93,7 @@ impl Server {
             .arg(sock)
             .env_clear()
             .env("XDG_RUNTIME_DIR", xdg)
-            // 既定の集合では本番の保持役（AppArmor の緩和と supervisor の bin が要る）を注入しない。実機前提の試験は注入する（H6・#2877）。
+            // 既定の集合では本番の保持役（AppArmor の緩和と supervisor の bin が要る）を注入しない。実機前提の試験は注入する（H6）。
             .env("FANDHE_CONTAINER_TEST_POD_HOLDER", "off")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -316,7 +314,7 @@ async fn task114_5_legit_core_client_lifecycle_over_plug12_uds() {
             .filter(|l| l.contains("\"event\":\"plugin_peer_auth\""))
             .collect();
         assert!(denied.is_empty(), "unexpected peer auth lines: {denied:?}");
-        // 永続化側（@audit.log）にも、この socket への plugin_peer の記録は無い（#2484）。
+        // 永続化側（@audit.log）にも、この socket への plugin_peer の記録は無い。
         // 本番バイナリが監査の記録経路（relay）を起動前に作れた上で、一連が成功していることも兼ねて確かめる。
         let log =
             std::fs::read_to_string(audit_log_path(&xdg.0, dir.owner_uid())).unwrap_or_default();
@@ -433,7 +431,7 @@ async fn task114_5_plug12_rejects_other_uid_connection_to_cri_plugin() {
             "peer_uid must differ from the expected uid: {line}"
         );
 
-        // 永続的な監査ログ（@audit.log）にも同じ拒否が 1 件届く（SEC-4・PLUG-12・#2484）。
+        // 永続的な監査ログ（@audit.log）にも同じ拒否が 1 件届く（SEC-4・PLUG-12）。
         let log_path = audit_log_path(&xdg.0, uid);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let persisted = loop {

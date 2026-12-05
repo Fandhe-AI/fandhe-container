@@ -1,5 +1,5 @@
 //! 実 helper のコードで起動失敗を注入し、fd 2 の転送と秘密の非出力を照合する結合試験
-//! （CRI-6・SUP-6・SEC-1・REPAIR-4・REPAIR-12・#4172。前提は #4171 の fd 2 の socketpair と読み手）。
+//! （CRI-6・SUP-6・SEC-1・REPAIR-4・REPAIR-12。fd 2 の socketpair と読み手を前提にする）。
 //!
 //! 役割と呼び出し文脈: supervisor の bin の `main` は第 1 引数が `stream-exec` なら
 //! `run_stream_exec_main` へ振り分ける。本試験の `main`（`harness = false`）は同じ分岐を持ち、自分自身を helper として
@@ -17,15 +17,12 @@
 //! - C: 不正な引数（予約済みの stdio ビット）の helper。段名 `helper_args`・errno `none`。
 //! - D: 記録の無いコンテナ ID。段名 `helper_state_get`・`NOT_FOUND`・errno `none`。
 //!
-//! 生成側は #4284 で入った（`supervisor::stream_exec::diag`）。errno は OS の errno があるときだけ数値で、状態ストア等の
-//! 失敗は core の `TraitError` が errno を持たないため `none` になる（残余。`docs/design/cri-streaming-server.md`）。
-//! `require_stdio_kinds`・mask の不一致の場面は kind 6 の成功（稼働中の supervisor）が前提のため、ここでは起こせない
-//! （supervisor の `stream_exec_helper` が偽の取得元で段名を具体値で固定する）。
+//! errno は OS の errno があるときだけ数値で、状態ストア等の失敗は core の `TraitError` が errno を持たないため `none` になる
+//! （残余。`docs/design/cri-streaming-server.md`）。`require_stdio_kinds`・mask の不一致の場面は kind 6 の成功（稼働中の
+//! supervisor）が前提のため、ここでは起こせない（supervisor の `stream_exec_helper` が偽の取得元で段名を具体値で固定する）。
 //!
 //! 秘密の非出力（SEC-1）: 既知のコンテナ ID・argv・トークン風の引数・状態ルートの名前が、sink の全バイト列に
-//! 部分文字列として現れないことを両場面で照合する。
-//!
-//! 待ちはすべて上限つき（REPAIR-5）。Linux 以外は not applicable の 1 行を出して成功する。
+//! 部分文字列として現れないことを両場面で照合する。待ちはすべて上限つき（REPAIR-5）。Linux 以外は not applicable の 1 行を出して成功する。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

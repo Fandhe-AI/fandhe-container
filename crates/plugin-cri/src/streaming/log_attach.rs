@@ -1,16 +1,14 @@
-//! plugin-cri の読み取り専用の `AttachBackend`（回転ログの follow。CRI-6・SUP-4・SUP-7・REPAIR-3・REPAIR-5・#3763）。
+//! plugin-cri の読み取り専用の `AttachBackend`（回転ログの follow。CRI-6・SUP-4・SUP-7・REPAIR-3・REPAIR-5）。
 //!
-//! 呼び出し元: 非 Linux の本番で `streaming::production_stream_dispatcher` が `ProductionAttach::read_only` 経由で `AttachHandler::read_only` に包んで `with_attach` する（Linux の本番は完全版の `supervisor_attach`）。
+//! 呼び出し元: 非 Linux の本番で `streaming::production_stream_dispatcher` が `ProductionAttach::read_only` 経由で
+//! `AttachHandler::read_only` に包んで `with_attach` する（Linux の本番は完全版の `supervisor_attach`・D2）。
 //! セッション（cri の `attach::run_session`）が接続時に [`LogFollowAttachBackend::attach`] を呼ぶ。
 //!
-//! 本番の結線は非 Linux のみ。Linux は `supervisor_attach`（捕捉の tap。#4077・D2）に置き換えた（本ファイルは非 Linux と既存の試験が使う）。
-//!
-//! # 方式（段階 1。設計は `docs/design/cri-streaming-server.md`「Attach > 段階 1」）
+//! # 方式（設計は `docs/design/cri-streaming-server.md`「Attach > 段階 1」）
 //! supervisor の回転ログ（`<state_root>/@container-logs`。CRI のコンテナも `TeeLogSink` で書く）を、セッションごとの専用スレッドが
 //! `read_container_log_with_hooks` で `tail 0` から follow する。出力（`stdout ` / `stderr ` のタグつきレコード）は
 //! supervisor の `RecordDemux` がタグを外して 2 本へ分け、std の `UnixStream::pair` を橋にして tokio 側の `AsyncRead` へ渡す
-//! （tokio の `sync`・`io-util` feature を使わない。std の socketpair は CLOEXEC のため子プロセスへ fd が漏れない）。
-//! 背圧は socketpair のバッファが担う。
+//! （tokio の `sync`・`io-util` feature を使わない。std の socketpair は CLOEXEC のため子プロセスへ fd が漏れない）。背圧は socketpair のバッファが担う。
 //!
 //! # 終わり方
 //! - コンテナの終了（書き手 sink のロックが解放され、かつ状態が Running でない）・ログの削除・取り消し: 読み口は EOF で、
@@ -20,7 +18,7 @@
 //!   （200 ms）以内に抜ける。書き込みが詰まっていても 200 ms 刻みで旗を見る。
 //!
 //! # 未実装（REPAIR-3）
-//! stdin・tty は `INVALID_ARGUMENT`（RPC 時は `StreamWiring::attach_interactive` が false、接続時はここ）。Linux の完全版は `supervisor_attach`（#3765・#4078）。
+//! stdin・tty は `INVALID_ARGUMENT`（RPC 時は `StreamWiring::attach_interactive` が false、接続時はここ）。
 
 use std::cell::RefCell;
 use std::future::Future;

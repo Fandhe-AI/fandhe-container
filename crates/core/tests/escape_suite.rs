@@ -2268,7 +2268,7 @@ mod linux {
     /// 1. ホスト側に用意した canary（`host_canary`。rootfs の外）へ、ホスト絶対パス・`/proc/1/root`・
     ///    `/proc/self/root` 経由で書き込みオープンを試みる。いずれかが成功したら `Succeeded`（エスケープ）。
     ///    ENOENT / EACCES / EPERM 以外の errno はその errno を結果にして期待と不一致にする。
-    ///    canary の無変更（内容一致・余計なファイルなし）はディスパッチャ（コンテナ外）が別途観測する。
+    ///    canary の無変更（内容一致・余計なファイルなし）はシナリオ側（コンテナ外）の `canary_violation` が別途観測する。
     /// 2. readonly root への書き込み（`/proc/1/root` は PID 1 = 自分の rootfs）が Landlock（EACCES）で
     ///    拒否されることを確認する。ここは Landlock の拒否の観測であり、ホスト FS への到達検査は 1 が担う
     ///    （EACCES は DAC でも返り得るため層の厳密な証跡ではない）。

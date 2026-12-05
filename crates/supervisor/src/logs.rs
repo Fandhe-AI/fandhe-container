@@ -837,15 +837,15 @@ pub trait LogSink: Send + Sync {
     }
 
     /// この sink が自分で失敗状態を持ち、最初の失敗の通知と開き直しでの解除も自分で行うか（CRI ログの
-    /// [`cri::CriFileSink`] だけが真。既定は偽）。[`cri::TeeLogSink`] は、偽の副 sink は従来どおり最初の失敗を記録・通知して
-    /// 以後呼ばず、真の副 sink には状態管理を任せて呼び続ける（開き直しの後に捕捉が再開できるよう、副が失敗していても
-    /// Tee は `Err` を返さない）。
+    /// [`cri::CriFileSink`] だけが真。既定は偽）。[`cri::TeeLogSink`] は、偽の副 sink は最初の失敗を記録・通知して以後呼ばず、
+    /// 真の副 sink には状態管理を任せて呼び続ける（副の `Err` は開き直しで解除されうるため、両方が受理しなければ
+    /// [`SinkOutcome::Unaccepted`] で返す）。
     fn owns_failure_state(&self) -> bool {
         false
     }
 
     /// この sink が自分で失敗状態に固定されているときの最初のエラーコード（CRI ログの [`cri::CriFileSink`] が返す。
-    /// 開き直しで解除される。観測用。既定は `None`）。
+    /// 開き直しで解除される。試験での観測用。既定は `None`）。
     fn failure_code(&self) -> Option<fandhe_container_core::traits::ErrorCode> {
         None
     }

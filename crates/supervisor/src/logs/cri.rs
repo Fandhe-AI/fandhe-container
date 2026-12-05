@@ -43,7 +43,9 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
-use super::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, ReopenGate, RetiredWriter, StreamKind};
+use super::{
+    LinePart, LogSink, MAX_LINE_BYTES, PartEnd, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
+};
 
 /// 1 レコードに載せる内容の最大バイト数（containerd の `max_container_log_line_size` の既定値）。
 pub const CRI_LOG_CHUNK_BYTES: usize = 16 * 1024;
@@ -1363,13 +1365,10 @@ impl LogSink for CriFileSink {
 /// 失敗の後に呼ばず、その失敗を構造化ログ 1 行で stderr へ通知する（REPAIR-4）。
 ///
 /// 副（CRI ログ）の扱いは [`LogSink::owns_failure_state`] で分ける（#4652）。
-/// - 偽（通常の sink）: 最初の失敗を Tee が記録・通知し（1 行）、以後呼ばない。両方が失敗したら `Err`（従来どおり）。
-/// - 真（[`CriFileSink`]）: 失敗状態の保持・最初の失敗の通知・`reopen` での解除は副の sink 自身が同じ `Mutex` の下で行い、
-///   Tee は副を呼び続ける。開き直し（`ReopenContainerLog`）で復旧できるため、両方が失敗していても `Err` を返さない
-///   （返すと `LineSplitter` がそのストリームを恒久的に読み捨て、開き直しの後も捕捉が再開しない）。失敗は副の通知と
-///   [`Self::failed_codes`] で観測する。
-///
-/// 観測は [`Self::failed_codes`]。
+/// - 偽（通常の sink）: 最初の失敗を Tee が記録・通知し（1 行）、以後呼ばない。両方が失敗したら `Err`。
+/// - 真（[`CriFileSink`]）: 失敗状態の保持・通知・`reopen` での解除は副自身が行い、Tee は副を呼び続ける。両方が受理しなかった
+///   行は [`SinkOutcome::Unaccepted`]（副のコード）で返す。捕捉は止まらず `discarded_lines`・`error_code` に載り、開き直しの後に
+///   CRI ログへの追記が再開する（判断は docs/design/cri-reopen-container-log-decisions.md の D3）。
 pub struct TeeLogSink {
     primary: Arc<dyn LogSink>,
     secondary: Arc<dyn LogSink>,
@@ -1390,9 +1389,10 @@ impl TeeLogSink {
         }
     }
 
-    /// 出力先ごと（主・副の順）の最初の失敗のエラーコード。失敗していなければ `None`
+    /// 出力先ごと（主・副の順）の最初の失敗のエラーコード（試験用）。失敗していなければ `None`
     /// （副が [`LogSink::owns_failure_state`] なら副自身の [`LogSink::failure_code`]、そうでなければ Tee の記録）。
-    pub fn failed_codes(&self) -> [Option<ErrorCode>; 2] {
+    #[cfg(test)]
+    pub(crate) fn failed_codes(&self) -> [Option<ErrorCode>; 2] {
         [
             *self
                 .primary_failed
@@ -1409,10 +1409,17 @@ impl TeeLogSink {
         ]
     }
 
-    /// 両方へ `op` を適用する（主は失敗後に呼ばない）。両方が（以前から、または今回）失敗したときだけ `Err`。
-    fn each(&self, op: impl Fn(&dyn LogSink) -> Result<(), TraitError>) -> Result<(), TraitError> {
+    /// 両方へ `op` を適用する（主と、状態を持たない副は失敗後に呼ばない）。
+    /// - 戻り値: どちらかが受理すれば `Accepted`。どちらも受理せず、副が状態を持つ（[`LogSink::owns_failure_state`]）か
+    ///   どちらかが `Unaccepted` なら `Unaccepted`（捕捉を続ける。副が状態を持てば副のコード）
+    /// - エラー: 副が状態を持たず、両方が（以前から、または今回）`Err` のときだけ
+    fn each(
+        &self,
+        op: impl Fn(&dyn LogSink) -> Result<SinkOutcome, TraitError>,
+    ) -> Result<SinkOutcome, TraitError> {
+        let mut accepted = false;
+        let mut unaccepted = None;
         let mut last_err = None;
-        let mut alive = 0usize;
         let already = *self
             .primary_failed
             .lock()
@@ -1421,28 +1428,26 @@ impl TeeLogSink {
             last_err = Some(TraitError::new(code, "log destination is in failed state"));
         } else {
             match op(self.primary.as_ref()) {
-                Ok(()) => alive += 1,
+                Ok(SinkOutcome::Accepted) => accepted = true,
+                Ok(SinkOutcome::Unaccepted(code)) => unaccepted = Some(code),
                 Err(e) => {
-                    let first = {
-                        let mut g = self
-                            .primary_failed
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        let first = g.is_none();
-                        g.get_or_insert(e.code());
-                        first
-                    };
-                    if first {
-                        report_destination_failure(0, e.code());
-                    }
+                    record_failure(&self.primary_failed, 0, e.code());
                     last_err = Some(e);
                 }
             }
         }
         if self.secondary.owns_failure_state() {
-            // 副が自分で状態を持つ: 常に呼ぶ。失敗でも `Err` にしない（開き直しの後に捕捉が再開できるように）。
-            let _ = op(self.secondary.as_ref());
-            return Ok(());
+            // 副が自分で状態を持つ: 常に呼ぶ。副の `Err` は開き直しで解除されうるため未受理として返す。
+            let code = match op(self.secondary.as_ref()) {
+                Ok(SinkOutcome::Accepted) => return Ok(SinkOutcome::Accepted),
+                Ok(SinkOutcome::Unaccepted(code)) => code,
+                Err(e) => e.code(),
+            };
+            return Ok(if accepted {
+                SinkOutcome::Accepted
+            } else {
+                SinkOutcome::Unaccepted(code)
+            });
         }
         let already = *self
             .secondary_failed
@@ -1452,28 +1457,47 @@ impl TeeLogSink {
             last_err = Some(TraitError::new(code, "log destination is in failed state"));
         } else {
             match op(self.secondary.as_ref()) {
-                Ok(()) => alive += 1,
+                Ok(SinkOutcome::Accepted) => accepted = true,
+                Ok(SinkOutcome::Unaccepted(code)) => unaccepted = Some(code),
                 Err(e) => {
-                    let first = {
-                        let mut g = self
-                            .secondary_failed
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        let first = g.is_none();
-                        g.get_or_insert(e.code());
-                        first
-                    };
-                    if first {
-                        report_destination_failure(1, e.code());
-                    }
+                    record_failure(&self.secondary_failed, 1, e.code());
                     last_err = Some(e);
                 }
             }
         }
-        match (alive, last_err) {
-            (0, Some(e)) => Err(e),
-            _ => Ok(()),
+        if accepted {
+            return Ok(SinkOutcome::Accepted);
         }
+        if let Some(code) = unaccepted {
+            return Ok(SinkOutcome::Unaccepted(code));
+        }
+        Err(last_err.unwrap_or_else(|| {
+            TraitError::new(ErrorCode::Internal, "no log destination accepted the write")
+        }))
+    }
+}
+
+/// 出力先 `index` の最初の失敗を `slot` に記録し、最初の 1 回だけ通知する（REPAIR-4）。
+fn record_failure(slot: &Mutex<Option<ErrorCode>>, index: usize, code: ErrorCode) {
+    let first = {
+        let mut g = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = g.is_none();
+        g.get_or_insert(code);
+        first
+    };
+    if first {
+        report_destination_failure(index, code);
+    }
+}
+
+/// 結果版の結果を従来版へ写す（`Unaccepted` は同じコードの `Err`。受理していない行を `Ok` にしない）。
+fn outcome_to_legacy(r: Result<SinkOutcome, TraitError>) -> Result<(), TraitError> {
+    match r? {
+        SinkOutcome::Accepted => Ok(()),
+        SinkOutcome::Unaccepted(code) => Err(TraitError::new(
+            code,
+            "no log destination accepted the write",
+        )),
     }
 }
 
@@ -1500,22 +1524,35 @@ fn report_destination_failure(index: usize, code: ErrorCode) {
 
 impl LogSink for TeeLogSink {
     fn append(&self, stream: StreamKind, line: &[u8]) -> Result<(), TraitError> {
-        self.each(|s| s.append(stream, line))
+        outcome_to_legacy(self.each(|s| s.append(stream, line).map(|()| SinkOutcome::Accepted)))
     }
 
-    /// 断片を両方の出力先へ渡す。上書きしないと既定実装が先頭断片を `append` へ渡し、CRI ログも切り詰めになる（#4582）。
-    /// 主（`RotatingFileSink`）は既定の `append_part` のまま行の終端まで遅延するため、`@container-logs` は切り詰めのまま。
     fn append_part(
         &self,
         stream: StreamKind,
         bytes: &[u8],
         part: LinePart<'_>,
     ) -> Result<(), TraitError> {
-        self.each(|s| s.append_part(stream, bytes, part))
+        outcome_to_legacy(self.append_part_outcome(stream, bytes, part))
     }
 
     fn flush(&self) -> Result<(), TraitError> {
-        self.each(|s| s.flush())
+        outcome_to_legacy(self.flush_outcome())
+    }
+
+    /// 断片を両方の出力先へ渡す。上書きしないと既定実装が先頭断片を `append` へ渡し、CRI ログも切り詰めになる（#4582）。
+    /// 主（`RotatingFileSink`）は既定の `append_part` のまま行の終端まで遅延するため、`@container-logs` は切り詰めのまま。
+    fn append_part_outcome(
+        &self,
+        stream: StreamKind,
+        bytes: &[u8],
+        part: LinePart<'_>,
+    ) -> Result<SinkOutcome, TraitError> {
+        self.each(|s| s.append_part_outcome(stream, bytes, part))
+    }
+
+    fn flush_outcome(&self) -> Result<SinkOutcome, TraitError> {
+        self.each(|s| s.flush_outcome())
     }
 
     /// CRI ログ（副）だけを開き直す（`@container-logs` は従来どおり。CRI-2・#4652）。副が `Unimplemented`（CRI ログが無い）や
@@ -1774,8 +1811,8 @@ mod tests {
         assert_eq!(tee.failed_codes(), [None, Some(ErrorCode::Internal)]);
     }
 
-    /// CRI-2・SUP-7・#4652（P1）: 副が自分で状態を持つ（`CriFileSink`）とき、主と副の両方が失敗しても Tee は `Err` を返さず
-    /// （`LineSplitter` が恒久停止しない）、開き直しの後に実際の捕捉（`LogCapture`）が新しいファイルへ再開する。
+    /// CRI-2・SUP-7・#4652: 副が自分で状態を持つ（`CriFileSink`）とき、主と副の両方が受理しなかった行は未受理
+    /// （`discarded_lines`・`error_code`）に載り、捕捉は止まらず、開き直しの後に新しいファイルへ再開する。
     #[cfg(target_os = "linux")]
     #[test]
     fn cri2_4652_capture_resumes_after_both_outputs_failed_and_reopen() {
@@ -1836,10 +1873,109 @@ mod tests {
         let sum = cap.drain(Duration::from_secs(5)).expect("drain");
         let stdout = sum.stdout().expect("stdout summary");
         assert_eq!(stdout.lines(), 3);
-        assert_eq!(stdout.error_code(), None, "capture never stopped");
+        assert_eq!(stdout.discarded_lines(), 1, "only y reached no destination");
+        assert_eq!(stdout.error_code(), Some(ErrorCode::ResourceExhausted));
         let old = std::fs::read_to_string(&rotated).expect("old");
         assert_eq!(old.lines().count(), 1);
         assert!(old.ends_with(" stdout F x\n"), "{old}");
+    }
+
+    /// CRI-2・REPAIR-4・#4652: 主が失敗し、自分で失敗状態を持つ副も受理しない間の N 行は `Unaccepted`（副のコード）として
+    /// 捕捉に数えられ（`discarded_lines == N`）、捕捉は止まらず、副の開き直しの後の行は副へ届く（3 OS で動く模擬の副）。
+    #[test]
+    fn cri2_4652_tee_returns_unaccepted_when_no_destination_accepts() {
+        use crate::logs::{LogCapture, OutputStreams, ReaderBudget};
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        /// `broken` の間は `Unavailable` で受理せず、`reopen` で解除される副。
+        struct Owned {
+            broken: AtomicBool,
+            calls: AtomicU64,
+            got: Mutex<Vec<String>>,
+        }
+        impl LogSink for Owned {
+            fn append(&self, _s: StreamKind, line: &[u8]) -> Result<(), TraitError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.broken.load(Ordering::SeqCst) {
+                    return Err(TraitError::new(ErrorCode::Unavailable, "broken"));
+                }
+                self.got
+                    .lock()
+                    .expect("lock")
+                    .push(String::from_utf8_lossy(line).into_owned());
+                Ok(())
+            }
+            fn reopen(
+                &self,
+                _deadline: Instant,
+                gate: ReopenGate<'_>,
+            ) -> Result<RetiredWriter, TraitError> {
+                gate(&mut || self.broken.store(false, Ordering::SeqCst));
+                Ok(RetiredWriter::default())
+            }
+            fn owns_failure_state(&self) -> bool {
+                true
+            }
+        }
+
+        // 直接の呼び出し: どちらかが受理すれば Accepted、どちらも受理しなければ副のコードの Unaccepted。
+        let primary = Arc::new(Recorder(Mutex::new(Vec::new()), true));
+        let owned = Arc::new(Owned {
+            broken: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            got: Mutex::new(Vec::new()),
+        });
+        let tee = Arc::new(TeeLogSink::new(primary, owned.clone()));
+        let whole = LinePart {
+            index: 0,
+            end: PartEnd::Lf,
+            head: &[],
+        };
+        assert_eq!(
+            tee.append_part_outcome(StreamKind::Stdout, b"a", whole)
+                .expect("ok"),
+            SinkOutcome::Accepted
+        );
+        owned.broken.store(true, Ordering::SeqCst);
+        assert_eq!(
+            tee.append_part_outcome(StreamKind::Stdout, b"b", whole)
+                .expect("ok"),
+            SinkOutcome::Unaccepted(ErrorCode::Unavailable)
+        );
+        let e = tee
+            .append(StreamKind::Stdout, b"c")
+            .expect_err("legacy entry");
+        assert_eq!(e.code(), ErrorCode::Unavailable);
+
+        // 捕捉を通す: N 行は数えられ、開き直しの後の行は副へ届く。
+        const N: u64 = 4;
+        let (out_r, mut out_w) = std::io::pipe().expect("pipe");
+        let cap = LogCapture::start(
+            OutputStreams::new(&ReaderBudget::with_max_limit(), Some(Box::new(out_r)), None),
+            tee.clone(),
+        )
+        .expect("start");
+        for i in 0..N {
+            out_w
+                .write_all(format!("lost-{i}\n").as_bytes())
+                .expect("write");
+        }
+        // 捕捉が N 行を副へ渡し終えてから開き直す（直接の呼び出しの 3 回を含む）。
+        let until = Instant::now() + SYNC_WAIT;
+        while owned.calls.load(Ordering::SeqCst) < 3 + N {
+            assert!(Instant::now() < until, "sync point not reached: {N} lines");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        reopen_now(tee.as_ref()).expect("reopen");
+        out_w.write_all(b"after\n").expect("write");
+        drop(out_w);
+        let sum = cap.drain(Duration::from_secs(5)).expect("drain");
+        let stdout = sum.stdout().expect("stdout summary");
+        assert_eq!(stdout.lines(), N + 1);
+        assert_eq!(stdout.discarded_lines(), N);
+        assert_eq!(stdout.error_code(), Some(ErrorCode::Unavailable));
+        assert_eq!(owned.got.lock().expect("lock").clone(), ["a", "after"]);
     }
 
     #[cfg(unix)]

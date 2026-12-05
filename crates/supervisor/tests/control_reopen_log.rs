@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fandhe_container_core::oci_runtime::{LaunchedProcess, ProcessExit};
+use fandhe_container_core::oci_runtime::{ContainerOutput, LaunchedProcess, ProcessExit};
 use fandhe_container_core::traits::{ContainerId, ContainerLogPath, ErrorCode, TraitError};
 use fandhe_container_supervisor::control::ControlReopenLog;
 use fandhe_container_supervisor::control::listener::{ControlListener, effective_uid};
@@ -26,9 +26,9 @@ use fandhe_container_supervisor::control::protocol::{
 use fandhe_container_supervisor::control::server::{ControlServer, ServeConfig};
 use fandhe_container_supervisor::control::target::{ControlledProcess, SignalSlot};
 use fandhe_container_supervisor::log_pipeline::CaptureHub;
-use fandhe_container_supervisor::logs::cri::{CriFileSink, TeeLogSink};
+use fandhe_container_supervisor::logs::cri::{CRI_LOG_MAX_BYTES, CriFileSink, TeeLogSink};
 use fandhe_container_supervisor::logs::{
-    LogSink, MemoryLogSink, ReopenGate, RetiredWriter, StreamKind,
+    LinePart, LogSink, MemoryLogSink, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
 };
 
 struct Fake;
@@ -83,10 +83,14 @@ struct Rig {
     log: PathBuf,
     rotated: PathBuf,
     sink: Arc<dyn LogSink>,
+    hub: Arc<CaptureHub>,
     process: Option<ControlledProcess>,
     _server: ControlServer,
     _listener: ControlListener,
 }
+
+/// CRI ログのパスから sink を作る関数（`Rig::start_with` の注入口）。
+type SinkFactory<'a> = &'a dyn Fn(&ContainerLogPath) -> Arc<dyn LogSink>;
 
 impl Rig {
     /// `cri`: CRI ログ付き（Tee）か。`running`: 稼働中のハンドルを持たせるか。
@@ -94,8 +98,13 @@ impl Rig {
         Self::start_with(tag, cri, running, None)
     }
 
-    /// `custom`: 指定すると CRI ログの代わりにこの sink を使う（止まる sink の注入用）。
-    fn start_with(tag: &str, cri: bool, running: bool, custom: Option<Arc<dyn LogSink>>) -> Self {
+    /// `custom`: 指定すると CRI ログのパスからこの関数で作った sink を使う（止まる sink・包んだ sink の注入用）。
+    fn start_with(
+        tag: &str,
+        cri: bool,
+        running: bool,
+        custom: Option<SinkFactory<'_>>,
+    ) -> Self {
         use std::os::unix::fs::DirBuilderExt as _;
         let root = TempRoot::new(tag);
         let state = root.0.join("state");
@@ -115,10 +124,10 @@ impl Rig {
             .unwrap();
         let log = logs.join("0.log");
         let rotated = logs.join("0.log.1");
+        let path = ContainerLogPath::new(log.to_str().unwrap().to_owned()).unwrap();
         let sink: Arc<dyn LogSink> = if let Some(c) = custom {
-            c
+            c(&path)
         } else if cri {
-            let path = ContainerLogPath::new(log.to_str().unwrap().to_owned()).unwrap();
             Arc::new(TeeLogSink::new(
                 Arc::new(MemoryLogSink::default()),
                 Arc::new(CriFileSink::open(&path).unwrap()),
@@ -143,6 +152,7 @@ impl Rig {
             log,
             rotated,
             sink,
+            hub,
             process,
             _server: server,
             _listener: listener,
@@ -420,7 +430,12 @@ fn repair5_4652_stalled_reopen_does_not_block_other_requests() {
         release: std::sync::Mutex::new(release_rx),
         seen: Arc::clone(&seen),
     });
-    let rig = Rig::start_with("stall", false, true, Some(stalled));
+    let rig = Rig::start_with(
+        "stall",
+        false,
+        true,
+        Some(&|_| stalled.clone() as Arc<dyn LogSink>),
+    );
     let sock = rig.state().join(rig.id.as_str()).join("supervisor.sock");
     let state = rig.state();
     let id = rig.id.clone();
@@ -480,7 +495,12 @@ fn cri2_4652_cancelled_reopen_closes_and_gate_refuses() {
         release: std::sync::Mutex::new(release_rx),
         seen: Arc::clone(&seen),
     });
-    let rig = Rig::start_with("cancel", false, true, Some(stalled));
+    let rig = Rig::start_with(
+        "cancel",
+        false,
+        true,
+        Some(&|_| stalled.clone() as Arc<dyn LogSink>),
+    );
     let state = rig.state();
     let id = rig.id.clone();
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -524,7 +544,12 @@ fn cri2_4652_connection_shutdown_alone_makes_gate_refuse() {
         release: std::sync::Mutex::new(release_rx),
         seen: Arc::clone(&seen),
     });
-    let rig = Rig::start_with("shutdown", false, true, Some(stalled));
+    let rig = Rig::start_with(
+        "shutdown",
+        false,
+        true,
+        Some(&|_| stalled.clone() as Arc<dyn LogSink>),
+    );
     let state = rig.state();
     let id = rig.id.clone();
     let conn = Arc::new(std::sync::Mutex::new(None::<ConnectionShutdown>));
@@ -551,4 +576,150 @@ fn cri2_4652_connection_shutdown_alone_makes_gate_refuse() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(*seen.lock().unwrap(), Some((false, false)));
+}
+
+/// 常に失敗する主（@container-logs の故障の模擬）。
+struct FailingSink;
+
+impl LogSink for FailingSink {
+    fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+        Err(TraitError::new(ErrorCode::Internal, "injected failure"))
+    }
+}
+
+/// CRI ログへの委譲と、断片の受け渡しの回数（捕捉が行を処理し終えたことの同期点）。
+struct CountingCri {
+    inner: CriFileSink,
+    parts: std::sync::atomic::AtomicU64,
+}
+
+impl LogSink for CountingCri {
+    fn append(&self, stream: StreamKind, line: &[u8]) -> Result<(), TraitError> {
+        self.inner.append(stream, line)
+    }
+    fn append_part_outcome(
+        &self,
+        stream: StreamKind,
+        bytes: &[u8],
+        part: LinePart<'_>,
+    ) -> Result<SinkOutcome, TraitError> {
+        let r = self.inner.append_part_outcome(stream, bytes, part);
+        self.parts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        r
+    }
+    fn flush(&self) -> Result<(), TraitError> {
+        self.inner.flush()
+    }
+    fn flush_outcome(&self) -> Result<SinkOutcome, TraitError> {
+        self.inner.flush_outcome()
+    }
+    fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
+        self.inner.reopen(deadline, gate)
+    }
+    fn owns_failure_state(&self) -> bool {
+        self.inner.owns_failure_state()
+    }
+    fn failure_code(&self) -> Option<ErrorCode> {
+        self.inner.failure_code()
+    }
+}
+
+/// 送った塊をそのまま返すストリーム（送り手を落とすと EOF）。
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos == self.pending.len() {
+            match self.rx.recv() {
+                Ok(v) => {
+                    self.pending = v;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let rest = self.pending.get(self.pos..).unwrap_or_default();
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// CRI-2・SUP-7・REPAIR-4・#4652: 主（@container-logs）と副（CRI ログ）がどちらも受理しない間も捕捉は止まらず、
+/// 受理されなかった行は `discarded_lines` と `error_code` に載り、開き直しの後の行は新しい CRI ログへ届く。
+/// 副の失敗は総量の上限（`CRI_LOG_MAX_BYTES`）で起こす（全部か無しかの書き込みのため、受理される行数は割り算で決まる）。
+#[test]
+fn cri2_4652_unaccepted_lines_are_counted_and_capture_resumes_after_reopen() {
+    const LINE: usize = 8000;
+    const DROPPED: u64 = 5;
+    const AFTER: usize = 3;
+    // `<ts 30> stdout F <本文>\n`
+    let record = (30 + " stdout F ".len() + LINE + 1) as u64;
+    let fits = CRI_LOG_MAX_BYTES / record;
+
+    let cri: std::sync::OnceLock<Arc<CountingCri>> = std::sync::OnceLock::new();
+    let rig = Rig::start_with(
+        "unacc",
+        true,
+        true,
+        Some(&|p| {
+            let c = Arc::new(CountingCri {
+                inner: CriFileSink::open(p).unwrap(),
+                parts: std::sync::atomic::AtomicU64::new(0),
+            });
+            cri.set(Arc::clone(&c)).ok().unwrap();
+            Arc::new(TeeLogSink::new(Arc::new(FailingSink), c))
+        }),
+    );
+    let cri = cri.get().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    rig.hub
+        .attach(ContainerOutput {
+            stdout: Some(Box::new(ChannelReader {
+                rx,
+                pending: Vec::new(),
+                pos: 0,
+            })),
+            stderr: None,
+        })
+        .unwrap();
+
+    // 上限まで受理される行と、どの出力先も受理しない DROPPED 行。
+    let mut line = vec![b'a'; LINE];
+    line.push(b'\n');
+    let before = fits + DROPPED;
+    for _ in 0..before {
+        tx.send(line.clone()).unwrap();
+    }
+    let wait = |n: u64| {
+        let limit = Instant::now() + Duration::from_secs(60);
+        while cri.parts.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(Instant::now() < limit, "capture did not reach {n} parts");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(before);
+    assert_eq!(cri.failure_code(), Some(ErrorCode::ResourceExhausted));
+
+    std::fs::rename(&rig.log, &rig.rotated).unwrap();
+    rig.reopen().unwrap();
+    for i in 0..AFTER {
+        tx.send(format!("after-{i}\n").into_bytes()).unwrap();
+    }
+    drop(tx);
+    let summary = rig.hub.finish(Duration::from_secs(30)).unwrap().unwrap();
+    let stdout = summary.stdout().unwrap();
+    assert_eq!(stdout.lines(), before + AFTER as u64);
+    assert_eq!(stdout.discarded_lines(), DROPPED);
+    assert_eq!(stdout.error_code(), Some(ErrorCode::ResourceExhausted));
+    assert_eq!(texts(&rig.rotated).len() as u64, fits);
+    assert_eq!(
+        texts(&rig.log),
+        (0..AFTER).map(|i| format!("after-{i}")).collect::<Vec<_>>()
+    );
 }

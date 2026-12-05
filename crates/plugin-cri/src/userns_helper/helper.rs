@@ -1,4 +1,4 @@
-//! userns helper 本体（再 exec された単一スレッドのプロセス。Linux のみ。SEC-5・OCI-1・CORE-6・REPAIR-5。#4795）。
+//! userns helper 本体（再 exec された単一スレッドのプロセス。Linux のみ。SEC-5・OCI-1・CORE-6・REPAIR-5）。
 //!
 //! 呼び出し元は `main.rs` の先頭の振り分け（第 1 引数が [`super::USERNS_HELPER_ARG`]）。tokio・thread・`LineSink` を作らない。
 //! 契約の全体は `docs/design/userns-extract-helper.md`。手順の順序（変えない）:
@@ -8,22 +8,12 @@
 //! 3. fd 3 以上を閉じる（`close_range`。失敗は `ENOSYS` を含め応答なしで終了コード 1）
 //! 4. fd 0（制御 socket）と fd 1（対象ディレクトリ）を dup して所有する
 //! 5. 権限モデルを `start` と同じ解決で得て、範囲写像の rootless でなければ `NoSubordinateIds`
-//! 6. `Threads: 1` を確かめ（解決が一時スレッドを使う場合に備え、解決の後・参加の直前）、core の公開 API で user namespace へ参加
+//! 6. `Threads: 1` を確かめ（解決が一時スレッドを使う場合に備え、解決の後・参加の直前）、core の公開 API で user namespace
+//!    へ参加
 //! 7. 参加後に non-dumpable を再確認
-//! 8. 要求 frame を読む（期限 [`REQUEST_READ_TIMEOUT`]。header を検査して決まった長さだけを固定長バッファへ読む）。要求を参加の後に読むのは、holder が呼び出し時点のメモリを複製するため、
-//!    dumpable な holder が要求の bytes を持たないようにする（展開モードの fd・options も同じ窓に入れない）
-//!    展開モード（#4847）は要求 frame（固定部 + レイヤーの記述）を読んだ後、blob の fd を `SCM_RIGHTS` で 1 通受ける（参加の後なので、
-//!    dumpable な holder の複製に fd・要求の bytes は入らない。受信も [`REQUEST_READ_TIMEOUT`] の期限）。fd の数・token が
-//!    要求と一致しなければ `InvalidRequest`。各 fd は `VerifiedLayerBlob::from_file`（信頼条件と digest・サイズの再検証）を通し、
-//!    fd 1 を `/proc/self/fd/N` として開いた `ExtractRoot` へ、oci の `extract_image_layers_confined_in` で展開する。
-//!    要求の祖先の旗が立っているときは、blob の通の後に別の通（[`EXTRACT_ANCESTOR_FD_TOKEN`]）で閉じ込めの祖先の fd を 1 本受け、
-//!    ディレクトリであることを確かめて `ExtractRoot` として oci へ渡す（`PreserveIfChowned` の閉じ込めを 0700 の祖先で判定。#4849）。
-//!    所有者の方針は `ChownInUserNamespace` で、写像は参加に使ったもの（要求では受けない）。`--no-join`（試験専用）だけは写像が
-//!    無いので `Keep`。期限は要求を受けた時点から `work_ms`。操作記録（`OciOpRecorder`）は捨てる（観測は親の呼び出し単位）。
-//!    削除モード（H3。#4800）は fd 1（親ディレクトリ）の複製を `/proc/self/fd/N` として oci の `ExtractRoot` で開き、直下の
-//!    固定名（[`RemoveTarget::child_name`]）の木を `remove_child_tree_bounded`（symlink を辿らない・マウントをまたがない・
-//!    深さの上限）で消す。パス・名前は要求で受けない。helper 自身は期限を持たず、親の期限切れの kill で止まる（削除は冪等で、
-//!    再実行が続きから消す）
+//! 8. 要求 frame を読む（期限 [`REQUEST_READ_TIMEOUT`]。header を検査して決まった長さだけを固定長バッファへ読む）。
+//!    要求を参加の後に読むのは、holder が呼び出し時点のメモリを複製するため、dumpable な holder が要求の bytes・fd
+//!    を持たないようにするため。展開モードの fd 受け渡しと閉じ込めは `extract`、削除モード（H3）は `remove_child_tree` の doc
 //! 9. モード実行と応答 frame の書き込み。成功は終了コード 0、応答できた失敗は 1
 //!
 //! 応答の文言は固定語彙で、パス・errno・uid を含めない（REPAIR-4）。stderr は親が null にする。
@@ -163,7 +153,15 @@ fn run(sock: &UnixStream, target: OwnedFd, join: bool) -> Result<Report, HelperE
     }
 }
 
-/// 展開モード（#4847）。blob の fd を受け、検証して、fd 1 の `ExtractRoot` へ展開する。失敗は固定語彙の分類だけで返す。
+/// 展開モード。blob の fd を受け、検証して、fd 1 の `ExtractRoot` へ展開する。失敗は固定語彙の分類だけで返す。
+///
+/// 要求 frame の後に blob の fd を `SCM_RIGHTS` で 1 通受ける（受信も同じ期限）。fd の数・token が要求と一致しなければ
+/// `InvalidRequest`。各 fd は `VerifiedLayerBlob::from_file`（信頼条件と digest・サイズの再検証）を通し、fd 1 を `/proc/self/fd/N`
+/// として開いた `ExtractRoot` へ oci の `extract_image_layers_confined_in` で展開する。要求の祖先の旗が立っているときは、blob
+/// の通の後に別の通（[`EXTRACT_ANCESTOR_FD_TOKEN`]）で閉じ込めの祖先の fd を 1 本受け、ディレクトリであることを確かめて
+/// `ExtractRoot` として oci へ渡す（`PreserveIfChowned` の閉じ込めを 0700 の祖先で判定）。所有者の方針は `ChownInUserNamespace` で、
+/// 写像は参加に使ったもの（要求では受けない。`--no-join`〔試験専用〕だけは写像が無いので `Keep`）。
+/// 期限は要求を受けた時点から `work_ms`。操作記録（`OciOpRecorder`）は捨てる（観測は親の呼び出し単位）。
 fn extract(
     sock: &UnixStream,
     target: &File,
@@ -171,7 +169,7 @@ fn extract(
     maps: Option<&JoinedMaps>,
     received_at: Instant,
 ) -> Result<ExtractReport, HelperErrorCode> {
-    // 参加した写像が親の期待（展開設定の写像）と一致しなければ、書き込みの前に拒否する（SEC-5・#4848。helper は起動ごとに
+    // 参加した写像が親の期待（展開設定の写像）と一致しなければ、書き込みの前に拒否する（SEC-5。helper は起動ごとに
     // subuid / subgid を解決し直すため、親が記録した写像とずれうる。root は自 UID に写るので所有者の検査では見つからない）。
     if let Some((uid, gid)) = maps {
         let (want_uid, want_gid) = req.expected_map_fingerprints();
@@ -199,7 +197,7 @@ fn extract(
         }
         got.fds
     };
-    // 閉じ込めの祖先（要求の旗が立っているときだけ。blob の通の後に別の通で 1 本。#4849・SEC-5・SEC-1）。token・本数が
+    // 閉じ込めの祖先（要求の旗が立っているときだけ。blob の通の後に別の通で 1 本。SEC-5・SEC-1）。token・本数が
     // 旗と食い違えば拒否し、ディレクトリでなければ使わない。受けた fd は drop で閉じる。
     let ancestor = if req.has_ancestor() {
         let got = fd_passing::recv_fds(sock.as_fd(), 1).map_err(|e| match e.kind() {
@@ -287,6 +285,11 @@ fn extract(
 
 /// fd 1（親ディレクトリ）の直下の固定名の木を消す。名前空間の中の能力は写像内の所有者の inode にしか効かず、oci の削除は
 /// symlink を辿らず（リンク自体を unlink する）、マウントをまたがない（`FailedPrecondition` → `RemoveRefused`）。不在は成功（冪等）。
+///
+/// 削除モード（H3）: fd 1（親ディレクトリ）の複製を `/proc/self/fd/N` として oci の `ExtractRoot` で開き、
+/// 直下の固定名（[`RemoveTarget::child_name`]）の木を `remove_child_tree_bounded`（symlink
+/// を辿らない・マウントをまたがない・深さの上限）で消す。パス・名前は要求で受けない。helper 自身は期限を持たず、
+/// 親の期限切れの kill で止まる（削除は冪等で、再実行が続きから消す）。
 fn remove_child_tree(parent: &File, target: RemoveTarget) -> Result<(), HelperErrorCode> {
     // 複製した所有 fd の `/proc/self/fd/N` を magic link として開く（パスで探し直さず、渡された実体だけを根にする）。
     let link = format!("/proc/self/fd/{}", parent.as_raw_fd());
@@ -406,7 +409,7 @@ fn map_rows(text: &str) -> u32 {
 mod tests {
     use super::*;
 
-    /// SEC-5・#4795: `Threads:` の抽出（他の項目に惑わされない）。
+    /// SEC-5: `Threads:` の抽出（他の項目に惑わされない）。
     #[test]
     fn sec5_4795_threads_is_parsed_from_status() {
         assert_eq!(threads_of("Name:\tx\nThreads:\t1\nVmRSS: 3 kB\n"), Some(1));
@@ -415,7 +418,7 @@ mod tests {
         assert_eq!(threads_of("Threads:\tmany\n"), None);
     }
 
-    /// SEC-5・#4795: 写像の行数は空行を数えない。
+    /// SEC-5: 写像の行数は空行を数えない。
     #[test]
     fn sec5_4795_map_rows_ignores_blank_lines() {
         assert_eq!(map_rows(""), 0);
@@ -426,7 +429,7 @@ mod tests {
         assert_eq!(map_rows("0 1 1\n\n"), 1);
     }
 
-    /// SEC-5・#4795: 引数の検査。隠し引数の後ろの余分な引数（パスの入力）は拒否する。
+    /// SEC-5: 引数の検査。隠し引数の後ろの余分な引数（パスの入力）は拒否する。
     #[test]
     fn sec5_4795_extra_arguments_are_rejected() {
         let a = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
@@ -492,7 +495,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// SEC-5・REPAIR-12・#4848: uid の写像だけ期待とずれたら、展開前に `IdMapMismatch`（FailedPrecondition）で拒否し展開先を変えない。
+    /// SEC-5・REPAIR-12: uid の写像だけ期待とずれたら、展開前に `IdMapMismatch`（FailedPrecondition）で拒否し展開先を変えない。
     #[test]
     fn sec5_4848_uid_map_only_mismatch_is_rejected_before_write() {
         assert_rejected_before_write(
@@ -501,7 +504,7 @@ mod tests {
         );
     }
 
-    /// SEC-5・REPAIR-12・#4848: gid の写像だけずれた場合も同様に拒否する（gid の照合漏れの検出）。
+    /// SEC-5・REPAIR-12: gid の写像だけずれた場合も同様に拒否する（gid の照合漏れの検出）。
     #[test]
     fn sec5_4848_gid_map_only_mismatch_is_rejected_before_write() {
         assert_rejected_before_write(
@@ -510,7 +513,7 @@ mod tests {
         );
     }
 
-    /// SEC-5・REPAIR-12・#4848: 指紋未指定（全 0）は参加した写像と一致しないので拒否する（fail-closed）。
+    /// SEC-5・REPAIR-12: 指紋未指定（全 0）は参加した写像と一致しないので拒否する（fail-closed）。
     #[test]
     fn sec5_4848_unset_fingerprints_are_rejected_before_write() {
         assert_rejected_before_write(&maps(100_000, 200_000), None);

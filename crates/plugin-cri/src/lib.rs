@@ -1,29 +1,28 @@
 //! fandhe-container-plugin-cri: CRI サーバー plugin バイナリ（`fandhe-container-cri` の実装を別プロセス化）。
 //!
-//! バイナリの入口（起動引数の解析と終了コードの規則。[`startup`]）と、実装の組み立て口（[`adapter`]。TASK-114.2・#458）、
-//! `--socket <PATH>` の UDS 上で `RuntimeService` を gRPC サーブする `server`（unix のみ。TASK-114.3.1・#849・PLUG-1・PLUG-2）がある。
-//! core との接続の向きは `docs/design/plugin-backend-wiring.md` 4.9（#1869。2026-11-13 に #2232 で承認）に従い、plugin-cri が gRPC サーバー、
-//! core 側（kubelet / crictl 相当）が `fandhe-container-plugin` の `connect_uds_channel` で接続するクライアントである。
-//! `ImageService` は同じ UDS・同じ listener でサーブする（`PullImage` の登録先の在庫を `CreateContainer` のタグ解決と共有する。#2592・CRI-3）。
-//! 在庫はプロセス内だけで、再起動でタグの対応は失われる（キャッシュは残る）。
-//! 未実装（REPAIR-3）: 既定の socket パスの解決と lifecycle からの起動（#459。配線の設計は #1869、承認と実装 issue の起票は #2232）、
-//! 在庫の永続化（TASK-183・#2315・#2380）。start / kill / stop と cgroup remover は supervisor 経由で本番結線済み
-//! （`supervised`。Linux のみ。#2434）。本番の `BundleProvider`（#2433）も結線済みで、タグ・digest・image ID で `CreateContainer` を受ける。
-//! crictl の通し（#442）の pod.json はホストの network namespace（NODE）を指定する（core が pod の network namespace の join を受けるまで。
-//! `docs/verification/crictl-smoke.md`）。
-//! Container 系 4 RPC の UDS＋gRPC 境界越しの到達と、注入したフェイクでの一連の成功は `tests/container_grpc.rs` で照合済み（#850）。
-//! PLUG-12 の別 UID 拒否（実機前提）と正規クライアントの一連は `tests/integration.rs` で照合する（#461）。
-//! 状態ルートのインスタンス排他は [`instance_lock`]（`<状態ルート>/.cri/@instance.lock`。起動時に取りプロセスの間持つ。#2931・CRI-2・CORE-1）。
-//! SIGTERM・SIGINT による正常停止（受付の停止・実行中の RPC の期限つき待ち・socket の削除・ロックの解放）は `shutdown`・`sys` と `main.rs`（#3226・CRI-1・REPAIR-5。
-//! 停止の契約は `docs/design/cri-record-readoption.md`「停止の契約」）。SIGHUP は対象外。
-//! ストリーミングサーバー（`Exec`・`Attach`・`PortForward` の URL の先）の loopback 起動と `with_streaming` の注入、停止シグナルでの待ち受けの閉鎖は `streaming`
-//! （#3754・CRI-6・REPAIR-5。結線済みは Attach〔Linux は kind 9 の tap と fd の完全版 backend `streaming::supervisor_attach`〔#4077。stdin・tty を受ける。#4078。実機の通しは `tests/cri_attach_real.rs`（#4079）〕、非 Linux は読み取り専用の回転ログの follow の `streaming::log_attach`〔#3763〕〕・PortForward の NODE の pod・Exec〔Linux のみ。supervisor の helper 経由の `streaming::exec_launcher`。tty と相対 `argv[0]` は断る。#3761〕で、POD の PortForward は Linux・非 root で保持役を注入した構成だけ結線済み〔`streaming::ProductionPortForward::pod_network`。#4486〕、それ以外は `UNIMPLEMENTED`。REPAIR-3）。
-//! shim v2 バイナリ `containerd-shim-fandhe-container-v2`（`src/bin/containerd_shim_v2.rs`）も本 crate が持つ（#3684・CRI-5・CRI-7・TASK-62.6）。
-//! 本番の `ContainerRuntime` が本 crate にしか無く cri から本 crate への依存は禁止のため。登録簿の組み立ては [`shim`]。
-//! op-stats のスナップショットファイルを安全に開いて原子的に置き換える部品は [`snapshot_file`]（#4335・CRI-6・REPAIR-4・SEC-1。`telemetry::OpStatsFileSink`〔#4337〕が使う。`main.rs` へ `--op-stats-file` として結線済み〔#4340〕）。
-//! user namespace の中で展開・削除する再 exec helper の入口は [`userns_helper`]（隠し引数 `__extract-in-userns`。入口の振り分け・親側の起動部品・
-//! namespace への参加・結果の返却に加え、削除モード〔#4800〕と展開モード〔#4847。blob の fd を `SCM_RIGHTS` で受け渡す〕を持つ（cri の注入点
-//! `SubordinateLayerExtractor` と pull・create からの展開の呼び出しは #4848 で配線済み。対応表は #4801 で `ChownInUserNamespace` へ切り替え、#4849 で特殊ビットを `PreserveIfChowned` で保持）。SEC-5・OCI-1・CORE-6・REPAIR-5。#4795。設計は `docs/design/userns-extract-helper.md`）。
+//! - 入口: 起動引数の解析と終了コードの規則は [`startup`]、実装の組み立て口は [`adapter`]（TASK-114.2）。
+//! - サーバー: `server` が `--socket <PATH>` の UDS 上で `RuntimeService` を gRPC サーブする（unix のみ。TASK-114.3.1・PLUG-1・PLUG-2）。
+//!   接続の向きは `docs/design/plugin-backend-wiring.md` 4.9 のとおり、plugin-cri がサーバー、core 側が `connect_uds_channel` で接続する。
+//! - `ImageService` は同じ UDS・listener でサーブし、`PullImage` の在庫を `CreateContainer` のタグ解決と共有する（CRI-3）。在庫はプロセス内だけで、再起動でタグの対応は失われる（キャッシュは残る）。
+//! - 未実装（REPAIR-3）: 既定 socket パスの解決と lifecycle からの起動（#459）、在庫の永続化（TASK-183・#2315・#2380）。
+//!   start / kill / stop と cgroup remover は supervisor 経由（`supervised`。Linux のみ）で、本番の `BundleProvider` とともに結線済み。
+//!   `CreateContainer` はタグ・digest・image ID を受ける。
+//! - crictl の通しの pod.json は、core が pod の network namespace の join を受けるまでホストの namespace（NODE）を指定する
+//!   （`docs/verification/crictl-smoke.md`・#442）。
+//! - 試験: Container 系 4 RPC の UDS＋gRPC 越しの到達は `tests/container_grpc.rs`、PLUG-12 の別 UID 拒否は `tests/integration.rs`。
+//! - インスタンス排他は [`instance_lock`]（`<状態ルート>/.cri/@instance.lock`。起動時に取りプロセスの間持つ。CRI-2・CORE-1）。
+//! - SIGTERM・SIGINT の正常停止（受付停止・実行中 RPC の期限つき待ち・socket 削除・ロック解放）は `shutdown`・`sys`・`main.rs`（CRI-1・REPAIR-5）。
+//!   契約は `docs/design/cri-record-readoption.md`「停止の契約」。SIGHUP は対象外。
+//! - ストリーミング（`Exec`・`Attach`・`PortForward`）は `streaming` が loopback で起動し `with_streaming` で注入する（CRI-6・REPAIR-5）。
+//!   結線済み: Attach（Linux は `streaming::supervisor_attach`。非 Linux は読み取り専用の `streaming::log_attach`）、NODE の pod の PortForward、
+//!   Exec（Linux のみ。`streaming::exec_launcher`。tty と相対 `argv[0]` は断る）。POD の PortForward は Linux・非 root で保持役を注入した構成だけ。
+//!   それ以外は `UNIMPLEMENTED`。
+//! - shim v2 バイナリ `containerd-shim-fandhe-container-v2`（`src/bin/containerd_shim_v2.rs`）も本 crate が持つ（CRI-5・CRI-7・TASK-62.6）。
+//!   本番の `ContainerRuntime` が本 crate にしか無く cri から本 crate への依存は禁止のため。登録簿の組み立ては [`shim`]。
+//! - op-stats のスナップショットファイルを安全に開いて原子的に置き換える部品は [`snapshot_file`]（CRI-6・REPAIR-4・SEC-1。`telemetry::OpStatsFileSink` が使い、`--op-stats-file` で結線済み）。
+//! - user namespace の中で展開・削除する再 exec helper の入口は [`userns_helper`]（隠し引数 `__extract-in-userns`。blob の fd は `SCM_RIGHTS` で渡す。
+//!   SEC-5・OCI-1・CORE-6・REPAIR-5。設計は `docs/design/userns-extract-helper.md`）。
+//!
 //! PLUG-1 区分は plugin（crate-naming.md）。
 
 // `op-stats-test-support` は op-stats の書き出し周期を環境変数で短くする試験専用の入口を有効にする feature で、製品のバイナリに

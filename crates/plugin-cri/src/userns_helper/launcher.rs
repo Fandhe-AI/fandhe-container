@@ -1,7 +1,7 @@
-//! userns helper の親側の起動部品（同期のブロッキング API。Linux のみ。SEC-5・OCI-1・REPAIR-5。#4795）。
+//! userns helper の親側の起動部品（同期のブロッキング API。Linux のみ。SEC-5・OCI-1・REPAIR-5）。
 //!
-//! 呼び出し元は展開（[`UsernsHelperLauncher::run_extract_bounded`]。OCI-1・OCI-2・#4847。cri の注入点と pull・create からの
-//! 呼び出しは #4848 の `extractor`）・削除（`remover`。OCI-7）の経路で、`spawn_blocking` 等から使う。
+//! 呼び出し元は展開（[`UsernsHelperLauncher::run_extract_bounded`]。OCI-1・OCI-2。cri の注入点と pull・create からの呼び出しは `extractor`）
+//! と削除（`remover`。OCI-7）の経路で、`spawn_blocking` 等から使う。
 //! plugin-cri 自身（`/proc/self/exe`）を隠し引数 [`super::USERNS_HELPER_ARG`] で再 exec し、制御 socket の要求と応答の
 //! frame（[`super::wire`]）で単一スレッドの helper と対話する。`pre_exec` は使わない（unsafe の面を最小に保つ）。`SCM_RIGHTS` は
 //! 展開要求の blob の fd だけに使い、要求 frame の後に 1 通で送る（`sys::fd_passing`。helper は参加の後に受ける）。
@@ -17,7 +17,7 @@
 //! 結びつき、tokio の blocking thread で壊れるため）。親が死ねば socket が EOF になり、helper は次の読み書きで終わる。
 //! 同時実行数の上限は呼び出し側が持つ（1 呼び出し 1 プロセス）。
 //!
-//! # 展開の契約（#4847）
+//! # 展開の契約
 //! - blob の fd は親と helper が同じ open file description を共有する（読み取り位置も共有）。helper は検証で先頭へ seek するため、
 //!   展開が終わる（応答を受ける・失敗を返す）まで、親は同じ fd を読まない・seek しない
 //! - `Err` のとき展開先は途中まで書かれている。呼び出し側が展開先を破棄する（oci の契約と同じ）
@@ -48,7 +48,7 @@ use crate::pod_holder::kill_and_reap;
 use crate::sys::fd_passing;
 
 // 展開の要求が許すレイヤー数（`spawn` 前に `ResourceExhausted` で拒否する上限）は、`SCM_RIGHTS` で一度に送れる fd の上限以下で
-// なければならない。片方だけを増やすと、`spawn` の後に `send_fds` が `InvalidInput` を返して `Unavailable` に化けるため固定する（#4847）。
+// なければならない。片方だけを増やすと、`spawn` の後に `send_fds` が `InvalidInput` を返して `Unavailable` に化けるため固定する。
 const _: () = assert!(MAX_EXTRACT_LAYERS <= fd_passing::MAX_FDS);
 
 /// 参加（user namespace の作成・写像の書き込み・release）に見込む上限: helper の 3 段（holder・mapper・helper）の期限 +
@@ -203,12 +203,12 @@ impl UsernsHelperLauncher {
         self.run_bounded(mode, target, work_budget, None, None)
     }
 
-    /// 展開モードを 1 回実行する（#4847。OCI-1・OCI-2・SEC-5）。`blobs` はレイヤーの blob の fd（`request.layers()` と同じ順・
+    /// 展開モードを 1 回実行する（OCI-1・OCI-2・SEC-5）。`blobs` はレイヤーの blob の fd（`request.layers()` と同じ順・
     /// 同じ件数。通常ファイル）、`dest` は展開先ディレクトリの fd（helper の fd 1。パスは渡さない）。helper は参加の後に blob を
     /// 再検証して展開する。絶対期限と取り消しの旗は [`Self::run_bounded`] と同じで、どちらかが尽きたら helper を kill・回収して
     /// `Timeout` を返す。helper に渡す作業時間は `work_budget` と期限までの残りの小さい方（1 ms 以上）。
     ///
-    /// `ancestor` は特殊ビット保持の閉じ込めを判定する 0700 のディレクトリの fd（create は bundle。#4849・SEC-5・SEC-1）。
+    /// `ancestor` は特殊ビット保持の閉じ込めを判定する 0700 のディレクトリの fd（create は bundle。SEC-5・SEC-1）。
     /// `Some` なら要求の旗を立て、blob の通の後に別の通で 1 本だけ送る（旗と fd を食い違わせない）。ディレクトリでなければ
     /// spawn の前に `InvalidArgument` で拒否する。
     // 展開の入力（要求・blob・展開先・祖先）と期限（予算・絶対期限・取り消し）を 1 呼び出しで渡す入口（引数をまとめる型は
@@ -289,7 +289,7 @@ impl UsernsHelperLauncher {
     }
 
     /// [`Self::run`] に絶対期限と取り消しの旗を足した版。どちらかが尽きたら待ちを止め、helper を kill・回収して `Timeout`
-    /// を返す（呼び出し側の `ReleaseBudget` の契約。REPAIR-5・#3142）。
+    /// を返す（呼び出し側の `ReleaseBudget` の契約。REPAIR-5）。
     pub fn run_bounded(
         &self,
         mode: Mode,
@@ -411,7 +411,7 @@ fn converse(
 ) -> Result<Report, UsernsHelperError> {
     let mut child = child;
     // 要求を書けない（helper が要求を読む前に終わって相手が閉じた等）は「helper を使えない」として `Unavailable`、
-    // 要求を受けた後に応答なしで終わる（下の EOF）は応答の不整合として `Internal` に分ける（#4877）。
+    // 要求を受けた後に応答なしで終わる（下の EOF）は応答の不整合として `Internal` に分ける。
     if sock.write_all(frame).is_err() {
         return Err(fail(child, ErrorCode::Unavailable, MSG_PROTOCOL));
     }
@@ -419,7 +419,7 @@ fn converse(
     if !fds.is_empty() && fd_passing::send_fds(sock.as_fd(), EXTRACT_FD_TOKEN, fds).is_err() {
         return Err(fail(child, ErrorCode::Unavailable, MSG_PROTOCOL));
     }
-    // 閉じ込めの祖先は blob の通とは別の通で 1 本だけ送る（要求の旗と対。#4849）。
+    // 閉じ込めの祖先は blob の通とは別の通で 1 本だけ送る（要求の旗と対）。
     if let Some(a) = ancestor
         && fd_passing::send_fds(sock.as_fd(), EXTRACT_ANCESTOR_FD_TOKEN, &[a]).is_err()
     {
@@ -503,7 +503,7 @@ mod tests {
         !std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
 
-    /// REPAIR-5・#4795: 作業予算は 1〜600 秒だけ作れる。
+    /// REPAIR-5: 作業予算は 1〜600 秒だけ作れる。
     #[test]
     fn sec5_4795_work_budget_bounds() {
         assert!(WorkBudget::new(Duration::from_millis(999)).is_err());
@@ -522,7 +522,7 @@ mod tests {
         assert_eq!(JOIN_BUDGET, Duration::from_secs(25));
     }
 
-    /// REPAIR-5・#4795: 応答しない helper は期限で `Timeout`・kill・回収され、`/proc/<pid>` が残らない。
+    /// REPAIR-5: 応答しない helper は期限で `Timeout`・kill・回収され、`/proc/<pid>` が残らない。
     #[test]
     fn sec5_4795_unresponsive_helper_is_killed_and_reaped() {
         let dir = File::open("/").expect("open /");
@@ -542,7 +542,7 @@ mod tests {
         assert!(err.take_unreaped().is_none(), "child must be reaped");
     }
 
-    /// REPAIR-5・SEC-5・#4800: 削除モードの期限切れでも子は kill・回収され、`/proc/<pid>` が残らない。
+    /// REPAIR-5・SEC-5: 削除モードの期限切れでも子は kill・回収され、`/proc/<pid>` が残らない。
     #[test]
     fn sec5_4800_remove_mode_timeout_kills_and_reaps_the_helper() {
         use super::super::wire::RemoveTarget;
@@ -560,10 +560,10 @@ mod tests {
         assert!(err.take_unreaped().is_none(), "child must be reaped");
     }
 
-    /// REPAIR-5・#4795: 応答なしで終わる helper（EOF）は `Internal`（プロトコル違反）で、子は残らない。
+    /// REPAIR-5: 応答なしで終わる helper（EOF）は `Internal`（プロトコル違反）で、子は残らない。
     ///
     /// 代役は要求の先頭 1 バイトを読んでから終わる（`dd`）。読まずに終わる代役（`/bin/true`）は、親の要求の書き込みより
-    /// 先に終わると書き込みが失敗して `Unavailable` になり、結果がタイミングで変わる（#4877）。書き込み失敗の側は
+    /// 先に終わると書き込みが失敗して `Unavailable` になり、結果がタイミングで変わる。書き込み失敗の側は
     /// `sec5_4877_request_write_failure_is_unavailable_and_reaps_the_helper` が固定する。
     #[test]
     fn sec5_4795_helper_exiting_without_a_response_is_a_protocol_error() {
@@ -581,9 +581,9 @@ mod tests {
         assert!(err.take_unreaped().is_none());
     }
 
-    /// REPAIR-5・SEC-5・#4877: 要求を書けないとき（helper が要求を読む前に終わった場合に当たる）は `Unavailable` で、
+    /// REPAIR-5・SEC-5: 要求を書けないとき（helper が要求を読む前に終わった場合に当たる）は `Unavailable` で、
     /// 子は kill・回収される。書き込みの失敗は、親側の端の送信方向を閉じて決定的に起こす（相手側を閉じるだけでは、
-    /// 並行する spawn の子が fork〜exec の間に相手側の複製を持つと失敗しない。#4789）。
+    /// 並行する spawn の子が fork〜exec の間に相手側の複製を持つと失敗しない）。
     #[test]
     fn sec5_4877_request_write_failure_is_unavailable_and_reaps_the_helper() {
         let (parent_end, _child_end) = UnixStream::pair().expect("pair");
@@ -615,7 +615,7 @@ mod tests {
         assert!(pid_gone(pid), "pid {pid} must be gone");
     }
 
-    /// SEC-5・#4795: 対象 fd がディレクトリでなければ spawn の前に `InvalidArgument`。
+    /// SEC-5: 対象 fd がディレクトリでなければ spawn の前に `InvalidArgument`。
     #[test]
     fn sec5_4795_non_directory_target_is_rejected_before_spawn() {
         let file = File::open("/etc/hostname").or_else(|_| File::open("/proc/self/exe"));
@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(err.message(), "userns helper target must be a directory");
     }
 
-    /// REPAIR-5・#4795: kill 済みの子の pid は回収後に消える（残骸を残さない）。
+    /// REPAIR-5: kill 済みの子の pid は回収後に消える（残骸を残さない）。
     #[test]
     fn sec5_4795_reaped_pid_disappears() {
         let child = Command::new("/bin/sleep").arg("60").spawn().expect("spawn");
@@ -664,7 +664,7 @@ mod tests {
         .expect("request")
     }
 
-    /// REPAIR-5・SEC-5・#4847: 応答しない helper への展開要求も期限で `Timeout`・kill・回収され、`/proc/<pid>` が残らない
+    /// REPAIR-5・SEC-5: 応答しない helper への展開要求も期限で `Timeout`・kill・回収され、`/proc/<pid>` が残らない
     /// （偽 helper は blob の fd を受けないが、親の送信は成功し、待ちが期限で止まる）。
     #[test]
     fn sec5_4847_extract_timeout_kills_and_reaps_the_helper() {
@@ -692,7 +692,7 @@ mod tests {
         assert!(err.take_unreaped().is_none(), "child must be reaped");
     }
 
-    /// REPAIR-5・#4847: 取り消しの旗が立つと、作業予算よりずっと前に `Timeout` で止まり、子は回収される。
+    /// REPAIR-5: 取り消しの旗が立つと、作業予算よりずっと前に `Timeout` で止まり、子は回収される。
     #[test]
     fn sec5_4847_extract_cancel_flag_stops_early() {
         let dir = File::open("/").expect("open /");
@@ -722,7 +722,7 @@ mod tests {
         assert!(err.take_unreaped().is_none(), "child must be reaped");
     }
 
-    /// SEC-5・REPAIR-5・#4847: 件数の不一致・通常ファイルでない blob・ディレクトリでない展開先は、spawn の前に拒否する
+    /// SEC-5・REPAIR-5: 件数の不一致・通常ファイルでない blob・ディレクトリでない展開先は、spawn の前に拒否する
     /// （存在しない実行ファイルでも `Unavailable` にならない）。
     #[test]
     fn sec5_4847_extract_inputs_are_rejected_before_spawn() {
@@ -750,7 +750,7 @@ mod tests {
         let many = vec![file.as_fd(); MAX_EXTRACT_LAYERS + 1];
         let e = run(&extract_request(1), &many, dir.as_fd());
         assert_eq!(e.code(), ErrorCode::ResourceExhausted);
-        // SEC-5・SEC-1・#4849: 閉じ込めの祖先がディレクトリでなければ spawn の前に拒否する。
+        // SEC-5・SEC-1: 閉じ込めの祖先がディレクトリでなければ spawn の前に拒否する。
         let e = launcher
             .run_extract_bounded(
                 &extract_request(1),

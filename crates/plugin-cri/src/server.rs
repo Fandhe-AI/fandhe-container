@@ -1,36 +1,15 @@
-//! CRI `RuntimeService` と `ImageService` を同じ UDS 上の gRPC でサーブする（TASK-114.3.1・#849・#2592・PLUG-1・PLUG-2・PLUG-12・CRI-2・CRI-3）。
+//! CRI `RuntimeService` と `ImageService` を同じ UDS 上の gRPC でサーブする（TASK-114.3.1・PLUG-1・PLUG-2・PLUG-12・CRI-2・CRI-3）。
 //!
-//! 呼び出し元は `main.rs` の `Serve`。`adapter::CriPluginBackends::runtime_service` が組み立てた
-//! `CriRuntimeService` を `RuntimeServiceServer` で、`image_service` が組み立てた `CriImageService` を
-//! `ImageServiceServer` で包んで同じ router に載せ、`fandhe-container-plugin::grpc` の
-//! `UdsIncoming`（accept 直後・最初の read より前に peer UID を検証。別 UID は切断）と `serve_router` に載せる。
-//! 呼び出し側（kubelet / crictl 相当の core 側クライアント）は `connect_uds_channel` で接続する。
-//! peer UID の検証は listener 単位（`UdsIncoming`）で行うため、同じ listener に載せた `ImageService` も別 UID の拒否と
-//! 監査の対象になる。gRPC は TCP で待ち受けない（プロセスとしては `streaming` の loopback TCP のストリーミングサーバーを別に持つ。#3754）。socket の配置検証（所有者・0700・symlink・`sun_path` 長・既存パスの拒否）は
-//! `UdsListener::bind` に一本化し、本モジュールは再実装しない。
+//! 呼び出し元は `main.rs` の `Serve`。`adapter::CriPluginBackends` が組み立てた `CriRuntimeService`・`CriImageService` を同じ router に載せ、
+//! `fandhe-container-plugin::grpc` の `UdsIncoming`（accept 直後・最初の read より前に peer UID を検証。別 UID は切断）と `serve_router`
+//! に載せる。クライアント（core 側）は `connect_uds_channel` で接続する。peer UID の検証は listener 単位のため `ImageService`
+//! も対象になる。gRPC は TCP で待ち受けない（`streaming` の loopback TCP のサーバーは別）。socket
+//! の配置検証（所有者・0700・symlink・`sun_path` 長・既存パスの拒否）は `UdsListener::bind` に一本化し、
+//! 本モジュールは再実装しない。
 //!
-//! 契約: メッセージ上限は `GRPC_MAX_MESSAGE_BYTES` を両方向に設定し、要求の期限・同時接続数・ヘッダ上限は
-//! `GrpcServerConfig` に従う（REPAIR-5）。`UdsIncoming::new` は tokio ランタイムの内側で呼ぶ必要があるため
-//! [`serve`] は async で、組み立てを関数内で行う。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! - `ImageService` は [`serve_with_images`] / [`serve_with_audit`] に `Some` を渡したときだけ載せる（本番の `main.rs` は常に渡す。#2592）。
-//!   [`serve`] は載せない旧形で試験用。在庫はプロセス内だけで、再起動でタグの対応は失われる（`adapter` の REPAIR-3）。
-//!   PodSandbox 系は #849、Container 系 4 RPC は同じサービスで境界を越えて届き `tests/container_grpc.rs` で照合する（#850）。
-//! - peer 認証の拒否は `telemetry` が 1 秒ごとに別 task で回収して stderr へ JSON Lines で書く（SEC-4）。
-//!   `crates/core` の永続的な監査ログへは [`serve_with_audit`] に渡す `PeerAuditForwarder` が 1 件ずつ書く（#2484。Linux の
-//!   `main.rs` が配線。非 Linux は #2430 の判断待ちで stderr のみ）。[`serve`] は記録先なしの旧形で、試験用
-//! - SIGKILL・クラッシュで残った socket は次回起動の `UdsListener::bind` が自 UID の stale socket として掃除する。
-//!
-//! # 停止の契約（#3226・CRI-1・REPAIR-5）
-//!
-//! `shutdown` の完了で次の順に止まる。(1) listener を即座に閉じる（`StopOnShutdown`）。tonic は accept のループを抜けた後も
-//! 接続のドレインが終わるまで incoming を持ち続けるため、そのままでは停止中の新しい connect が応答されずに積まれる。
-//! 閉じると `UdsListener::drop` が bind 時の dev/ino と一致する socket だけを検証済みディレクトリの fd 基点で unlink する
-//! （パスの再解決をしない。PLUG-12）。(2) tonic の graceful 停止で実行中の RPC の完了を待つ。(3) `config` の shutdown 猶予を
-//! 過ぎたら接続を強制的に閉じ、`TIMEOUT` を返す（結果不明の RPC の記録は再起動時の照合表で扱う）。
-//! インスタンスロックは fd の close で外れ、ロックファイルは消さない（二重取得を防ぐ契約）。
+//! 契約: メッセージ上限は `GRPC_MAX_MESSAGE_BYTES` を両方向に設定し、要求の期限・同時接続数・ヘッダ上限は `GrpcServerConfig`
+//! に従う（REPAIR-5）。`UdsIncoming::new` は tokio ランタイムの内側で呼ぶ必要があるため [`serve`] は async。未実装（REPAIR-3）
+//! と停止の契約（CRI-1・REPAIR-5）の詳細は [`serve_with_audit`] の doc。
 
 use std::future::Future;
 use std::path::Path;
@@ -77,6 +56,22 @@ pub async fn serve_with_images<F: Future<Output = ()>>(
 /// [`serve`] に、peer 認証の拒否の永続化先（SEC-4・PLUG-12・#2484）を足した形。
 ///
 /// `audit` が `Some` なら拒否 1 件ごとに `AuditRecord`（層 `plugin_peer`）を core の監査ログへ渡す。
+///
+/// 未実装・簡易実装（REPAIR-3）:
+/// - `ImageService` は [`serve_with_images`] / `serve_with_audit` に `Some` を渡したときだけ載せる（本番の `main.rs` は常に渡す）。[`serve`]
+///   は載せない試験用。在庫はプロセス内だけで、再起動でタグの対応は失われる（`adapter` の REPAIR-3）。
+/// - peer 認証の拒否は `telemetry` が 1 秒ごとに別 task で回収して stderr へ JSON Lines で書く（SEC-4）。`crates/core`
+///   の永続的な監査ログへは `PeerAuditForwarder` が 1 件ずつ書く（Linux の `main.rs` が配線。非 Linux は #2430 の判断待ちで stderr
+///   のみ）。
+/// - SIGKILL・クラッシュで残った socket は次回起動の `UdsListener::bind` が自 UID の stale socket として掃除する。
+///
+/// 停止の契約（CRI-1・REPAIR-5）: `shutdown` の完了で次の順に止まる。(1) listener を即座に閉じる（`StopOnShutdown`。tonic
+/// は接続のドレインが終わるまで incoming を持つため、そのままでは停止中の新しい connect が積まれる）。閉じると
+/// `UdsListener::drop` が bind 時の dev/ino と一致する socket だけを検証済みディレクトリの fd 基点で unlink
+/// する（パスの再解決をしない。PLUG-12）。(2) tonic の graceful 停止で実行中の RPC の完了を待つ。
+/// (3) `config` の shutdown 猶予を過ぎたら接続を強制的に閉じ、`TIMEOUT` を返す（結果不明の RPC
+/// の記録は再起動時の照合表で扱う）。インスタンスロックは fd の close で外れ、
+/// ロックファイルは消さない（二重取得を防ぐ契約）。
 pub async fn serve_with_audit<F: Future<Output = ()>>(
     socket: &Path,
     service: CriRuntimeService,

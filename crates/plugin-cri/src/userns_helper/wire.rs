@@ -1,29 +1,19 @@
-//! userns helper の要求・応答のワイヤー形式（OS 非依存の純コード。REPAIR-2・REPAIR-5。#4795）。
+//! userns helper の要求・応答のワイヤー形式（OS 非依存の純コード。REPAIR-2・REPAIR-5）。
 //!
-//! 親（`launcher`）と helper（`helper`）が制御用 socket（helper の fd 0）で交わす固定長の frame。
-//! 生の `Vec<u8>` を手で組まず、[`encode_request`]（固定長の [`RequestFrame`]）/ [`decode_request_header`] /
-//! [`RequestHead::mode`] / [`encode_response`] / [`decode_response`] だけを経由させる。長さは確保の前に上限検査する（無制限確保の DoS を防ぐ。coding-rust.md）。
+//! 親（`launcher`）と helper（`helper`）が制御用 socket（helper の fd 0）で交わす固定長の frame。生の `Vec<u8>` を手で組まず、
+//! [`encode_request`]（固定長の [`RequestFrame`]）/ [`decode_request_header`] / [`RequestHead::mode`] / [`encode_response`] / [`decode_response`]
+//! だけを経由させる。長さは確保の前に上限検査する（無制限確保の DoS を防ぐ。coding-rust.md）。
 //!
 //! # 要求 frame（8 バイトの header ＋ 任意長の payload）
-//! `[version = 1, mode tag, 0, 0, payload_len(u32 BE)]`。payload は [`MAX_REQUEST_PAYLOAD_BYTES`] 以下。
-//! [`Mode::Inspect`]・[`Mode::StatTarget`] は payload 長 0 が必須。[`Mode::Remove`]（tag 4。H3。OCI-7・SEC-5・#4800）は
-//! 固定 4 バイト `[target tag, 0, 0, 0]`（対象は [`RemoveTarget`] の固定 2 種だけで、パス・名前は受けない）。
-//! helper は header を検査して期待の長さが決まってから、その長さだけを固定長バッファへ読む（確保しない）。
-//!
-//! # 展開要求（tag 3。OCI-1・OCI-2・SEC-5・#4847）
-//! payload は固定部 116 バイトと、レイヤー 0〜[`MAX_EXTRACT_LAYERS`] 件（0 件は layers が空の正常なイメージ。fd は送らない）の 76 バイトずつ（すべて BE）:
-//! 固定部 = `[ownership tag（1 = ChownInUserNamespace のみ）, special bits tag（1 = Strip / 2 = PreserveIfChowned）,
-//! layer_count(u16), work_ms(u32), u64 × 5（max_entries・max_total_bytes・max_input_bytes・max_tracked_paths・
-//! max_uncompressed_bytes）, 期待する uid 写像の指紋(32), gid 写像の指紋(32), `[閉じ込めの祖先の旗（0 / 1）, 0, 0, 0]`]`、レイヤー = `[media 添字（[`fandhe_container_oci::layer::LAYER_MEDIA_TYPES`] の 1 起点）, 0, 0, 0,
-//! size(u64), digest(32 バイト), diff_id(32 バイト)]`。パス・名前・id の写像そのものは受けない（写像は helper が参加に使ったものを使い、指紋が一致しなければ `IdMapMismatch`。#4848）。
-//! 長さ・件数・各値の範囲は確保・読み取りの前に検査する。blob の fd は要求 frame の後に `SCM_RIGHTS` で 1 通にまとめて送る
-//! （[`EXTRACT_FD_TOKEN`] の 1 バイトに添える。helper は参加の後に受ける）。閉じ込めの祖先の旗が 1 のときは、blob の通の後に
-//! 祖先のディレクトリ fd を 1 本だけ別の通（[`EXTRACT_ANCESTOR_FD_TOKEN`]）で送る（blob と同じ通にすると fd の上限
-//! 〔[`MAX_EXTRACT_LAYERS`]〕を超えるため。#4849・SEC-5・SEC-1）。旗が 0 のときは送らない。旗の値 2 以上・予約バイトが 0 でない frame は拒否する。
+//! `[version = 1, mode tag, 0, 0, payload_len(u32 BE)]`。payload は [`MAX_REQUEST_PAYLOAD_BYTES`] 以下。[`Mode::Inspect`]・[`Mode::StatTarget`] は payload 長 0
+//! が必須。[`Mode::Remove`]（tag 4。H3。OCI-7・SEC-5）は固定 4 バイト `[target tag, 0, 0, 0]`（対象は [`RemoveTarget`] の固定 2 種だけで、
+//! パス・名前は受けない）。helper は header を検査して期待の長さが決まってから、
+//! その長さだけを固定長バッファへ読む（確保しない）。展開要求（tag 3。OCI-1・OCI-2・SEC-5）の payload 配置・fd の受け渡しは
+//! `ExtractRequest` の doc。
 //!
 //! # 応答 frame（固定 [`RESPONSE_LEN`] バイト）
-//! `[version, status(0 = ok / 1 = error), mode tag（ok）または error tag（error）, flags, u32 BE × 7]`。
-//! 未使用のスロットが 0 でない frame は拒否する。エラーの文言は固定語彙で、パス・errno・uid を含めない（REPAIR-4）。
+//! `[version, status(0 = ok / 1 = error), mode tag（ok）または error tag（error）, flags, u32 BE × 7]`。未使用のスロットが 0 でない frame
+//! は拒否する。エラーの文言は固定語彙で、パス・errno・uid を含めない（REPAIR-4）。
 
 use std::time::Duration;
 
@@ -47,9 +37,9 @@ pub const RESPONSE_LEN: usize = 32;
 
 const TAG_INSPECT: u8 = 1;
 const TAG_STAT_TARGET: u8 = 2;
-/// Extract（#4847。OCI-1・OCI-2・SEC-5）。
+/// Extract（OCI-1・OCI-2・SEC-5）。
 const TAG_EXTRACT: u8 = 3;
-/// Remove（H3。OCI-7・SEC-5・#4800）。
+/// Remove（H3。OCI-7・SEC-5）。
 const TAG_REMOVE: u8 = 4;
 /// Remove の payload 長（`[target tag, 0, 0, 0]`）。
 const REMOVE_PAYLOAD_LEN: usize = 4;
@@ -67,7 +57,7 @@ pub const MAX_EXTRACT_PAYLOAD_BYTES: usize =
 const _: () = assert!(MAX_EXTRACT_PAYLOAD_BYTES <= MAX_REQUEST_PAYLOAD_BYTES);
 /// blob の fd を運ぶ 1 バイトの token（`SCM_RIGHTS` はデータ 1 バイト以上に添える）。
 pub const EXTRACT_FD_TOKEN: u8 = 0x58;
-/// 閉じ込めの祖先の fd を運ぶ 1 バイトの token（blob の通とは別の通。#4849）。
+/// 閉じ込めの祖先の fd を運ぶ 1 バイトの token（blob の通とは別の通）。
 pub const EXTRACT_ANCESTOR_FD_TOKEN: u8 = 0x41;
 /// 所有者の方針の tag（`OwnershipPolicy::ChownInUserNamespace` だけを受ける）。
 const OWNERSHIP_CHOWN_IN_USERNS: u8 = 1;
@@ -115,7 +105,7 @@ const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
 const FLAG_JOINED: u8 = 1;
 
-/// [`Mode::Remove`] が消す対象（固定 2 種。親ディレクトリは fd 1 で渡し、子の名前はこの tag で選ぶ。#4800）。
+/// [`Mode::Remove`] が消す対象（固定 2 種。親ディレクトリは fd 1 で渡し、子の名前はこの tag で選ぶ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RemoveTarget {
@@ -158,7 +148,7 @@ pub enum Mode {
     Inspect,
     /// 対象 fd（fd 1）の、名前空間の中から見た所有者と mode の報告。
     StatTarget,
-    /// 対象 fd（fd 1。親ディレクトリ）の直下の固定名の木を、名前空間の中で消す（#4800）。
+    /// 対象 fd（fd 1。親ディレクトリ）の直下の固定名の木を、名前空間の中で消す。
     Remove(RemoveTarget),
 }
 
@@ -190,15 +180,15 @@ pub enum HelperErrorCode {
     JoinFailed,
     /// non-dumpable でない。
     NotNonDumpable,
-    /// helper が参加した uid / gid の写像が、要求の期待（指紋）と一致しない（SEC-5。#4848）。
+    /// helper が参加した uid / gid の写像が、要求の期待（指紋）と一致しない（SEC-5）。
     IdMapMismatch,
     /// 要求の受信が期限切れ。
     RequestTimeout,
-    /// 削除の拒否（マウントをまたぐ・種別違い等の `FailedPrecondition`。symlink は辿らず unlink するだけで拒否ではない。#4800）。
+    /// 削除の拒否（マウントをまたぐ・種別違い等の `FailedPrecondition`。symlink は辿らず unlink するだけで拒否ではない）。
     RemoveRefused,
-    /// 削除の失敗（拒否以外。#4800）。
+    /// 削除の失敗（拒否以外）。
     RemoveFailed,
-    /// 展開の失敗（blob の検証・展開本体。oci の分類を運ぶ。後続の呼び出し側は `PullError::from_extract` へ渡す。#4847）。
+    /// 展開の失敗（blob の検証・展開本体。oci の分類を運ぶ。後続の呼び出し側は `PullError::from_extract` へ渡す）。
     ExtractFailed(OciErrorCode),
     /// 上記以外の内部エラー。
     Internal,
@@ -459,7 +449,20 @@ impl ExtractLayerSpec {
 /// 展開要求（展開モード。所有者の方針は `ChownInUserNamespace` 固定で、写像は helper が参加に使ったものを使う）。
 ///
 /// 制限値は 1 以上かつ oci の既定値以下に限る（親が上限を広げて helper に無制限の確保・書き込みをさせないため）。
-/// 既定値より大きい上限が要るようになったら、wire の版を上げて足す。閉じ込めの祖先は旗だけを持ち、fd は別の通で送る（#4849）。
+/// 既定値より大きい上限が要るようになったら、wire の版を上げて足す。閉じ込めの祖先は旗だけを持ち、fd は別の通で送る。
+///
+/// ワイヤー形式（tag 3。OCI-1・OCI-2・SEC-5）: payload は固定部 116 バイトと、レイヤー 0〜[`MAX_EXTRACT_LAYERS`] 件
+/// （0 件は layers が空の正常なイメージ。fd は送らない）の 76 バイトずつ（すべて BE）:
+/// 固定部 = `[ownership tag（1 = ChownInUserNamespace のみ）, special bits tag（1 = Strip / 2 = PreserveIfChowned）,
+/// layer_count(u16), work_ms(u32), u64 × 5（max_entries・max_total_bytes・max_input_bytes・max_tracked_paths・
+/// max_uncompressed_bytes）, 期待する uid 写像の指紋(32), gid 写像の指紋(32), `[閉じ込めの祖先の旗（0 / 1）, 0, 0, 0]`]`、
+/// レイヤー = `[media 添字（[`fandhe_container_oci::layer::LAYER_MEDIA_TYPES`] の 1 起点）, 0, 0, 0,
+/// size(u64), digest(32 バイト), diff_id(32 バイト)]`。パス・名前・id の写像そのものは受けない
+/// （写像は helper が参加に使ったものを使い、指紋が一致しなければ `IdMapMismatch`）。
+/// 長さ・件数・各値の範囲は確保・読み取りの前に検査する。blob の fd は要求 frame の後に `SCM_RIGHTS` で 1 通にまとめて送る
+/// （[`EXTRACT_FD_TOKEN`] の 1 バイトに添える。helper は参加の後に受ける）。閉じ込めの祖先の旗が 1 のときは、blob の通の後に
+/// 祖先のディレクトリ fd を 1 本だけ別の通（[`EXTRACT_ANCESTOR_FD_TOKEN`]）で送る（blob と同じ通にすると fd の上限
+/// 〔[`MAX_EXTRACT_LAYERS`]〕を超えるため。SEC-5・SEC-1）。旗が 0 のときは送らない。旗の値 2 以上・予約バイトが 0 でない frame は拒否する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractRequest {
     special_bits: ExtractSpecialBits,
@@ -525,7 +528,7 @@ impl ExtractRequest {
         })
     }
 
-    /// 期待する写像を指定する（親が展開設定の写像を渡す。helper は参加した写像と照合し、違えば `IdMapMismatch`。SEC-5・#4848）。
+    /// 期待する写像を指定する（親が展開設定の写像を渡す。helper は参加した写像と照合し、違えば `IdMapMismatch`。SEC-5）。
     #[must_use]
     pub fn with_expected_maps(mut self, uid: &IdMap, gid: &IdMap) -> Self {
         self.uid_map_fp = id_map_fingerprint(uid);
@@ -553,7 +556,7 @@ impl ExtractRequest {
         )
     }
 
-    /// 閉じ込めの祖先の fd を送る要求にする（`false` で送らない。#4849・SEC-5・SEC-1）。
+    /// 閉じ込めの祖先の fd を送る要求にする（`false` で送らない。SEC-5・SEC-1）。
     #[must_use]
     pub fn with_ancestor(mut self, ancestor: bool) -> Self {
         self.ancestor = ancestor;
@@ -1018,7 +1021,7 @@ mod tests {
         ]
     }
 
-    /// SEC-5・REPAIR-2・#4795: 要求 header の往復と、H1 の 2 モードの tag は 1 / 2。
+    /// SEC-5・REPAIR-2: 要求 header の往復と、H1 の 2 モードの tag は 1 / 2。
     #[test]
     fn sec5_4795_request_roundtrip_and_tags() {
         assert_eq!(
@@ -1039,7 +1042,7 @@ mod tests {
         );
     }
 
-    /// SEC-5・OCI-7・REPAIR-2・#4800: Remove の要求は固定 12 バイトで、対象は tag 1 / 2 の具体値で往復する。
+    /// SEC-5・OCI-7・REPAIR-2: Remove の要求は固定 12 バイトで、対象は tag 1 / 2 の具体値で往復する。
     #[test]
     fn sec5_4800_remove_request_roundtrip() {
         let root = encode_request(Mode::Remove(RemoveTarget::BundleRootfs));
@@ -1061,8 +1064,8 @@ mod tests {
         assert_eq!(head.payload_len(), 4);
     }
 
-    /// SEC-5・REPAIR-2・#4800: Remove の payload は厳密。長さ違い・未知の対象・予約バイト非 0 は `InvalidRequest`、
-    /// 上限 + 1 は従来どおり `RequestTooLarge`、tag 3 は長さ 0 で `InvalidRequest`（展開要求は固定部が要る）。
+    /// SEC-5・REPAIR-2: Remove の payload は厳密。長さ違い・未知の対象・予約バイト非 0 は `InvalidRequest`、
+    /// 上限 + 1 は `RequestTooLarge`、tag 3 は長さ 0 で `InvalidRequest`（展開要求は固定部が要る）。
     #[test]
     fn sec5_4800_remove_payload_is_strict() {
         for len in [0u32, 3, 5] {
@@ -1103,7 +1106,7 @@ mod tests {
         );
     }
 
-    /// SEC-5・#4800: Remove の応答 `Removed` は往復し、未使用スロットが非 0 の frame は拒否する。
+    /// SEC-5: Remove の応答 `Removed` は往復し、未使用スロットが非 0 の frame は拒否する。
     #[test]
     fn sec5_4800_removed_response_roundtrip() {
         let f = encode_response(&Ok(Report::Removed));
@@ -1118,7 +1121,7 @@ mod tests {
         assert_eq!(decode_response(&bad), None);
     }
 
-    /// REPAIR-5・#4795: 上限ちょうどは tag の検査へ進み、上限 + 1 は tag を問わず `RequestTooLarge`（確保の前）。
+    /// REPAIR-5: 上限ちょうどは tag の検査へ進み、上限 + 1 は tag を問わず `RequestTooLarge`（確保の前）。
     #[test]
     fn sec5_4795_payload_limit_is_checked_before_anything_else() {
         let max = u32::try_from(MAX_REQUEST_PAYLOAD_BYTES).unwrap();
@@ -1140,7 +1143,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-2・#4795: version・reserved・未知の tag・長さ違いは `InvalidRequest`。tag 3 は長さ 0 で `InvalidRequest`（tag 4 は payload 必須）。
+    /// REPAIR-2: version・reserved・未知の tag・長さ違いは `InvalidRequest`。tag 3 は長さ 0 で `InvalidRequest`（tag 4 は payload 必須）。
     #[test]
     fn sec5_4795_malformed_and_reserved_requests() {
         assert_eq!(
@@ -1182,7 +1185,7 @@ mod tests {
         assert_eq!(decode_request(&[]), Err(HelperErrorCode::InvalidRequest));
     }
 
-    /// REPAIR-2・#4795: 応答 frame の往復（具体値）。
+    /// REPAIR-2: 応答 frame の往復（具体値）。
     #[test]
     fn sec5_4795_response_roundtrip() {
         let inspect = Report::Inspect(InspectReport {
@@ -1225,7 +1228,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-2・#4795: 未使用スロット・未知のフラグ・版・長さの違う応答は拒否する。
+    /// REPAIR-2: 未使用スロット・未知のフラグ・版・長さの違う応答は拒否する。
     #[test]
     fn sec5_4795_malformed_responses_are_rejected() {
         let mut f = encode_response(&Ok(Report::StatTarget(StatReport {
@@ -1249,7 +1252,7 @@ mod tests {
         assert_eq!(decode_response(&[0u8; 33]), None);
     }
 
-    /// REPAIR-4・#4795: エラー語彙の名前と core の `ErrorCode` への写像を固定する。
+    /// REPAIR-4: エラー語彙の名前と core の `ErrorCode` への写像を固定する。
     #[test]
     fn sec5_4795_error_vocabulary_is_fixed() {
         let table = [
@@ -1348,7 +1351,7 @@ mod tests {
         .unwrap()
     }
 
-    /// SEC-5・OCI-1・REPAIR-2・#4847: 1 層の展開要求の bytes を具体値で固定し、往復する。
+    /// SEC-5・OCI-1・REPAIR-2: 1 層の展開要求の bytes を具体値で固定し、往復する。
     #[test]
     fn sec5_4847_extract_request_roundtrip_and_bytes() {
         let f = encode_extract_request(&req(1));
@@ -1373,7 +1376,7 @@ mod tests {
         assert_eq!(r.work_ms(), 1500);
     }
 
-    /// SEC-5・#4848: 写像の指紋は行の順序に依らず、行が違えば変わる。要求に載せて往復し、未指定（全 0）は区別できる。
+    /// SEC-5: 写像の指紋は行の順序に依らず、行が違えば変わる。要求に載せて往復し、未指定（全 0）は区別できる。
     #[test]
     fn sec5_4848_id_map_fingerprint_and_roundtrip() {
         use fandhe_container_oci::layer::extract::IdRange;
@@ -1396,7 +1399,7 @@ mod tests {
         assert_eq!(decode_request(f.as_bytes()), Ok(Request::Extract(set)));
     }
 
-    /// REPAIR-5・#4847: 件数の上限（128 は受理、129 は拒否、0 は受理）と、header の長さの検査。
+    /// REPAIR-5: 件数の上限（128 は受理、129 は拒否、0 は受理）と、header の長さの検査。
     #[test]
     fn sec5_4847_extract_layer_count_bounds() {
         assert_eq!(MAX_EXTRACT_PAYLOAD_BYTES, 116 + 128 * 76);
@@ -1450,7 +1453,7 @@ mod tests {
         );
     }
 
-    /// SEC-5・REPAIR-2・#4847: 壊れた payload（tag・予約・添字・件数不一致・制限値・work_ms）は `InvalidRequest`。
+    /// SEC-5・REPAIR-2: 壊れた payload（tag・予約・添字・件数不一致・制限値・work_ms）は `InvalidRequest`。
     #[test]
     fn sec5_4847_malformed_extract_payloads_are_rejected() {
         let good = encode_extract_request(&req(1)).as_bytes().to_vec();
@@ -1507,7 +1510,7 @@ mod tests {
         assert_eq!(decode_request(&good), Ok(Request::Extract(req(1))));
     }
 
-    /// SEC-5・SEC-1・#4849: 閉じ込めの祖先の旗は往復し、2 以上の値と予約バイトが 0 でない frame は拒否する。
+    /// SEC-5・SEC-1: 閉じ込めの祖先の旗は往復し、2 以上の値と予約バイトが 0 でない frame は拒否する。
     #[test]
     fn sec5_4849_ancestor_flag_roundtrips_and_rejects_bad_bytes() {
         let r = req(1).with_ancestor(true);
@@ -1528,7 +1531,7 @@ mod tests {
         }
     }
 
-    /// OCI-1・#4847: レイヤー 0 件の要求は往復する（fd なしで展開する正常なイメージ）。
+    /// OCI-1: レイヤー 0 件の要求は往復する（fd なしで展開する正常なイメージ）。
     #[test]
     fn oci1_4847_zero_layer_request_roundtrips() {
         let r = req(0);
@@ -1543,7 +1546,7 @@ mod tests {
         );
     }
 
-    /// OCI-1・#4847: mediaType は表の 6 種すべてが添字で往復し、表に無い値は `Unimplemented`。
+    /// OCI-1: mediaType は表の 6 種すべてが添字で往復し、表に無い値は `Unimplemented`。
     #[test]
     fn sec5_4847_every_media_type_round_trips_and_unknown_is_unimplemented() {
         assert_eq!(LAYER_MEDIA_TYPES.len(), 6);
@@ -1561,7 +1564,7 @@ mod tests {
         );
     }
 
-    /// SEC-5・#4847: 展開の結果の応答は往復し、未使用スロットが非 0 の frame は拒否する。
+    /// SEC-5: 展開の結果の応答は往復し、未使用スロットが非 0 の frame は拒否する。
     #[test]
     fn sec5_4847_extracted_response_roundtrip() {
         let r = Report::Extracted(ExtractReport {
@@ -1580,7 +1583,7 @@ mod tests {
         assert_eq!(decode_response(&bad), None);
     }
 
-    /// REPAIR-4・#4847: `ExtractFailed` は oci の全分類で往復し、スロット 0 が未知なら拒否・他の失敗でスロット 0 が非 0 なら拒否。
+    /// REPAIR-4: `ExtractFailed` は oci の全分類で往復し、スロット 0 が未知なら拒否・他の失敗でスロット 0 が非 0 なら拒否。
     #[test]
     fn sec5_4847_extract_failed_carries_the_oci_class() {
         for (code, tag) in [

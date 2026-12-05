@@ -1,93 +1,28 @@
-//! `NetworkPlugin` の実装を PoC-15 netsetup の操作単位へ対応づけ、`fandhe-container-net` の統合 API
-//! （TASK-139。`create_network`・`attach_container`・`delete_network`）へ委ねる層
-//! （TASK-114.4・#460・MS-4・PLUG-1・CRI-2・CRI-7。ネットワーク側は NET-1〜NET-4・TASK-139・MS-8）。
+//! `NetworkPlugin` の実装を PoC-15 netsetup の操作単位へ対応づけ、`fandhe-container-net` の統合 API（TASK-139）
+//! へ委ねる層（TASK-114.4・MS-4・PLUG-1・CRI-2・CRI-7。ネットワーク側は NET-1〜NET-4・TASK-139・MS-8）。
 //!
-//! 呼び出し元: [`crate::adapter::CriPluginBackends::production`] が Linux のときだけ
-//! [`NetsetupNetwork`]（`LinuxNetsetup` 付き）を `NetworkPlugin` として差す。Pod 単位の呼び出し順は
-//! [`crate::pod_network`] が `NetworkPlugin` の呼び出しへ写す。呼び出し先は `fandhe-container-net` の公開 API だけで、
-//! 本モジュールは `unsafe` を持たない。
+//! 呼び出し元: [`crate::adapter::CriPluginBackends::production`] が Linux のときだけ [`NetsetupNetwork`]（`LinuxNetsetup` 付き）を `NetworkPlugin`
+//! として差す。Pod 単位の呼び出し順は [`crate::pod_network`] が写す。呼び出し先は net の公開 API だけで `unsafe` を持たない。
 //!
 //! # 対応表（netsetup → メソッド → net の API）
-//!
 //! | netsetup | メソッド | net の API |
 //! | -------- | -------- | ---------- |
 //! | `net-create` | `create_network` | `network::create_network` と `StaticIpam::for_network` |
-//! | `netns-create` | `create_netns` | `network::create_container_netns`（netns の作成と pin。#2675） |
+//! | `netns-create` | `create_netns` | `network::create_container_netns`（netns の作成と pin） |
 //! | `veth-attach` | `attach` | `network::attach_prepared_container`（事前作成の netns へ接続） |
-//! | `publish-port` | `publish_port` | `network::publish_container_ports`（attach 済みコンテナへ DNAT を追加。#2676）。投入ルールのハンドル（echo 応答。#2839）はネットワークのハンドルに保持する |
-//! | （なし） | `unpublish_port` | `network::unpublish_container_port`（保持したハンドルで DNAT 2 件を個別に削除し、予約を戻す。#2839・NET-3） |
-//! | （なし） | `detach` | 未 attach の記録の取り消しと事前作成 netns の解放（`network::release_container_netns`）、attach の取り残しの回収（`network::reclaim_failed_attach`）。attach 済みは `network::detach_container`（そのコンテナ 1 件の公開 → veth → pin → アドレスだけを解放。#3062） |
+//! | `publish-port` | `publish_port` | `network::publish_container_ports`（DNAT を追加。ルールのハンドルはネットワークのハンドルに保持） |
+//! | （なし） | `unpublish_port` | `network::unpublish_container_port`（DNAT 2 件を個別に削除し、予約を戻す。NET-3） |
+//! | （なし） | `detach` | 未 attach は `release_container_netns`・`reclaim_failed_attach`、attach 済みは `detach_container`（公開 → veth → pin → アドレス） |
 //! | `net-delete` | `delete_network` | `network::delete_network` |
 //!
-//! # 契約との対応（`NetworkPlugin` の doc の契約番号）
+//! 契約番号ごとの判定は各 `*_impl` の doc、回収待ちの永続化と再起動後の限界は `delete_network_impl` の doc を参照。
+//! 未実装（REPAIR-3）: core の `linux.namespaces[].path` の受け入れ（呼び出し元は cri の
+//! `PodNetworkProvider`（[`crate::pod_network::NetsetupPodNetwork`]）だけで、本番へは注入しない。`docs/design/cri-config-acceptance.md` の順 13）、
+//! DNS ヘルパー（NET-5・NET-7）。状態はメモリにだけあり再起動で失われる（回収待ちの記録を除く。#1870）。
 //!
-//! - 契約 6: カーネル資源の巻き戻しは net が行う。取り残しがあれば件数を `message` に載せた `Internal` を返し、
-//!   ネットワークを回収待ちとして保持する。`delete_network` は net の `network::reclaim_failed_create`
-//!   （名前の再導出と所有トークンの一致で証明した bridge・nft テーブルだけを消す。#2467）で回収し、成功したときだけ
-//!   記録を外す
-//! - 契約 7・8・12: 本モジュールのレジストリで判定する。`attach` は契約 12 を最初に判定し、続けて
-//!   ネットワーク未作成、netns 未登録（いずれも `NotFound`）、紐付けネットワーク不一致（`FailedPrecondition`）の順
-//! - 契約 9: `delete_network` は net が残りを続行する。失敗時は再試行用のハンドルをレジストリへ戻し、
-//!   ネットワークを削除中として印を残す（完了まで `create_netns`・`attach` は `FailedPrecondition`。再試行の `delete_network` は可）。
-//!   attach の巻き戻しで取り残したコンテナに請求書（net の `FailedAttachClaim`）があれば、bridge を解放する前に
-//!   `reclaim_failed_attach`（別名と master の一致を確かめた veth と、請求書・永続の所有記録に一致する pin だけを消す）で回収し、
-//!   成功したものから記録ファイルと記録を外す（`detach` も同じ回収をする。#2681）。請求書が無い・回収に失敗した取り残しは
-//!   記録を保持して `delete_network` を拒否し、取り残しのあるネットワークへの `create_netns`・`attach` は
-//!   `FailedPrecondition`
-//!
-//! # 未実装・簡易実装（REPAIR-3）
-//!
-//! - netns の作成時点（#2675）: `create_netns` は net の `create_container_netns` で netns を作って pin し、
-//!   attach 前のハンドルをバックエンド（`LinuxNetsetup`）が保持する。`lo` は作成時点で up にする
-//!   （失敗したら net が netns を unpin して回収する）。attach の失敗では veth・アドレスを戻すが
-//!   netns は unpin せず保持し、`detach`・`delete_network` が解放する。バックエンドの `create_netns` が
-//!   成功したときだけ契約 7・8 の記録を作る。作成途中の取り残した pin は件数入りの `Internal` で報告し、
-//!   回収待ち（`unreclaimed`）の記録として保持する（`delete_network` は手動回収まで成功を返さない）
-//! - コンテナがこの netns へ入る側（core の `linux.namespaces[].path` の受け入れ）は未実装で、本層の呼び出し元は
-//!   cri の `PodNetworkProvider`（[`crate::pod_network::NetsetupPodNetwork`]）だけ。本番へは注入しない
-//!   （`docs/design/cri-config-acceptance.md` の順 13）
-//! - 作成失敗の回収（#2467）: 手動回収のまま残るのは、所有トークンを刻む前の失敗で残った bridge（請求書が無い、
-//!   または別名が空で証明できない）、他者の同名資源が残っている場合、置き場に記録できなかった・壊れた記録の場合。
-//!   いずれも記録を保持して `FailedPrecondition`（または件数入りの `Internal`）を返す。請求書は
-//!   [`ReclaimStore`]（`<状態ルート>/.cri/net/pending-reclaim/<名前>.claim`）に永続化し、plugin の再起動後に
-//!   読み込んで `delete_network` で回収する（#2604。`docs/design/network-reclaim-persistence.md`、手動の手順は
-//!   `docs/setup/network-reclaim-recovery.md`）。置き場を差さない構成（`new`・`with_recorder`）はメモリだけ
-//! - `publish_port`（#2676・NET-4）: attach 済みコンテナへ DNAT を追加する。ホスト側 bind IP（`host_ip`）は
-//!   明示した IPv4 だけ受け、未指定・IPv6 は `Unimplemented`（全アドレスへの公開を黙って作らない）。契約 11 は
-//!   全ネットワーク共通の `(host_port, protocol)` で本層が判定する（net の予約表はネットワークごとのため）。
-//!   公開 1 件の個別解除は `NetworkPlugin::unpublish_port`（#2904・NET-3・契約 13。net の
-//!   `unpublish_container_port`）で行う。CRI の経路で使うのは `set_up_sandbox` の公開途中の失敗の巻き戻しだけで、
-//!   通常の `StopPodSandbox` / `RemovePodSandbox` は pod 専用ネットワークを `delete_network` で一括解放する。
-//!   結果不明で記録した公開（ハンドルを持たない）は個別に解除できず `FailedPrecondition` で、`delete_network` が
-//!   解放する。attach 済みコンテナの `detach`（共有ネットワークを使う CLI / stack）は `network::detach_container`（#3062）。保持したハンドルは
-//!   プロセスのメモリ上だけで、再起動後は `delete_network` の一括解放に頼る（`detach` の失敗の請求書に載せたルールは再起動後も回収する。#3285）。他プロセスとの受け口の衝突は検出しない
-//! - `detach`（attach 済み。#3062）: net の `detach_container` で当該コンテナだけを解放する。カーネル操作を始めた後の失敗はハンドルを
-//!   手放して請求書（`FailedAttachClaim`）に一本化し、`unreclaimed` の回収待ちとして保持する（`attach` の取り残しと同じ経路で、
-//!   次の `detach` が回収し、quarantine は `delete_network` が解放する。回収待ちの間、そのネットワークへの新しい `attach` は
-//!   拒否される）。公開ハンドルの永続化・メンバー記録・DNS ヘルパーの参照カウントは別の担当（#3068・#3067・#3070）
-//! - 静的アドレス（`AttachRequest::address`）: net の `attach_container` は内部で動的割り当てを行い、事前予約と
-//!   併用できないため `Unimplemented`（契約 10。カーネル操作の前に判定する）
-//! - attach の取り残しの回収（#2681）: 請求書は [`ReclaimStore`] の `attach/<endpoint>.attach` に永続化し、再起動後に
-//!   読み込む。作成に成功したネットワークの記録（`CreatedNetwork`・IPAM）は永続化されていないため、再起動後は
-//!   「attach の記録だけから復元したネットワーク」となり、回収できるのは veth（所有確認つき）だけで、bridge・nft テーブルは
-//!   自動回収しない。netns の pin は、請求書の識別子と置き場の永続の所有記録（`.owned/<endpoint>`。#2824）に
-//!   一致するものだけ再起動後も解除でき、照合できない pin（旧い請求書など）は手動回収に残る。
-//!   復元したネットワークの `delete_network` は取り残しを回収し終えたら記録を外し、ネットワーク本体は手動回収と
-//!   [`MSG_RECOVERED_NETWORK_UNTRACKED`] の `FailedPrecondition` で知らせる（成功を装わない）。壊れた記録はファイルを残して
-//!   登録せず、同じコンテナの再 attach はカーネルの `AlreadyExists` で拒否される。write-ahead（作成・attach 前の記録）は
-//!   採らない（#1870 の後に再検討。`docs/design/network-reclaim-persistence.md`）
-//! - 状態（作成に成功したネットワーク・IPAM・pin・削除中の印）はプロセスのメモリにだけあり、plugin プロセスの
-//!   再起動で失われる（永続化するのは作成失敗と attach の取り残しの回収待ちの記録だけ。残りは #1870 の設計の後続）
-//! - DNS ヘルパーの起動・停止（NET-5・NET-7）は行わない
-//! - ネットワーク名は net の規則（小文字のみ、`_`・`.` を許す）に合わせて検査するため、トレイトの規則では有効な
-//!   大文字入りの名前は `InvalidArgument` になる。サブネットは IPv4 の `/1`〜`/30` のみ
-//!
-//! # 実行環境
-//!
-//! Linux のカーネル操作は `CAP_NET_ADMIN`（netlink）と `CAP_SYS_ADMIN`（netns の pin の bind mount）を要し、
-//! 本 crate は権限を上げない。権限が無ければ `PermissionDenied` をそのまま返す（fail-closed）。netns の pin の置き場は
-//! 状態ルート配下の固定の場所（`<状態ルート>/.netns`）で、要求の入力からは受けない。置き場は private な mount に
-//! しておく前提で、`shared` は net が拒否する。
+//! 実行環境: `CAP_NET_ADMIN`（netlink）と `CAP_SYS_ADMIN`（netns の pin の bind mount）を要し、権限は上げず `PermissionDenied`
+//! をそのまま返す（fail-closed）。netns の pin の置き場は固定（`<状態ルート>/.netns`）で要求の入力から受けず、private な mount
+//! 前提で `shared` は net が拒否する。
 
 mod reclaim_store;
 
@@ -889,6 +824,10 @@ fn network_mismatch() -> TraitError {
 }
 
 impl<B: NetsetupBackend> NetsetupNetwork<B> {
+    /// 契約 6: カーネル資源の巻き戻しは net が行う。取り残しは件数入りの `Internal` で返してネットワークを回収待ちとして保持し、
+    /// `delete_network` が `network::reclaim_failed_create`（名前の再導出と所有トークンの一致で証明した bridge・nft
+    /// テーブルだけを消す）で回収して、成功したときだけ記録を外す。ネットワーク名は net の規則（小文字のみ、`_`・`.`
+    /// を許す）で検査するため、大文字入りの名前は `InvalidArgument`。サブネットは IPv4 の `/1`〜`/30` のみ。
     fn create_network_impl(&self, req: &CreateNetworkRequest) -> Result<NetworkStatus, TraitError> {
         let name = to_net_name(req.name())?;
         let gateway = gateway_for(req.subnet())?;
@@ -949,6 +888,11 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
         Ok(NetworkStatus::new(req.name().clone(), req.subnet()))
     }
 
+    /// net の `create_container_netns` で netns を作って pin し、attach 前のハンドルをバックエンド（`LinuxNetsetup`）が保持する。
+    /// `lo` は作成時点で up にする（失敗したら net が netns を unpin して回収する）。バックエンドの `create_netns` が成功した
+    /// ときだけ契約 7・8 の記録を作る。作成途中の取り残した pin は件数入りの `Internal` で報告し、回収待ち（`unreclaimed`）の
+    /// 記録として保持する（`delete_network` は手動回収まで成功を返さない）。attach の失敗では veth・アドレスを戻すが
+    /// netns は unpin せず保持し、`detach`・`delete_network` が解放する。
     fn create_netns_impl(&self, req: &CreateNetnsRequest) -> Result<NetnsStatus, TraitError> {
         let endpoint = to_endpoint(req.container())?;
         let netns = derive_netns_name(req.container())?;
@@ -1040,6 +984,9 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
         }
     }
 
+    /// 契約 7・8・12: 本モジュールのレジストリで判定する。契約 12 を最初に判定し、続けてネットワーク未作成・netns 未登録
+    /// （いずれも `NotFound`）、紐付けネットワーク不一致（`FailedPrecondition`）の順。静的アドレス（`AttachRequest::address`）は `Unimplemented`（契約 10。
+    /// カーネル操作の前に判定する）。
     fn attach_impl(&self, req: &AttachRequest) -> Result<AttachResponse, TraitError> {
         let mut guard = self.lock()?;
         let reg = &mut *guard;
@@ -1127,6 +1074,11 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
         ))
     }
 
+    /// NET-4: ホスト側 bind IP は明示した IPv4 だけ受け、未指定・IPv6 は `Unimplemented`（全アドレスへの公開を黙って作らない）。
+    /// 契約 11 は全ネットワーク共通の `(host_port, protocol)` で本層が判定する（net の予約表はネットワークごとのため）。attach 済みの
+    /// コンテナへ DNAT を追加する。結果不明で記録した公開（ハンドルを持たない）は個別に解除できず `FailedPrecondition` で、
+    /// `delete_network` が解放する。保持したハンドルはメモリ上だけで、再起動後は `delete_network` の一括解放に頼る（`detach` の失敗の
+    /// 請求書に載せたルールは再起動後も回収する）。他プロセスとの受け口の衝突は検出しない。
     fn publish_port_impl(&self, req: &PublishPortRequest) -> Result<PortMapping, TraitError> {
         // 入力の検証（バックエンドを呼ぶ前）。
         let publish = port_publish_from(
@@ -1219,7 +1171,9 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
     }
 
     /// 公開 1 件の個別解除（NET-3・CRI-2・#2904）。前提の判定順は契約 13。記録を外すのはバックエンドの
-    /// 解除が成功したときだけで、確定的な失敗・結果不明のどちらでも記録を保持する（fail-closed）。
+    /// 解除が成功したときだけで、確定的な失敗・結果不明のどちらでも記録を保持する（fail-closed）。CRI の経路で使うのは
+    /// `set_up_sandbox` の公開途中の失敗の巻き戻しだけで、通常の `StopPodSandbox` / `RemovePodSandbox` は pod 専用ネットワークを
+    /// `delete_network` で一括解放する。
     fn unpublish_port_impl(
         &self,
         req: &UnpublishPortRequest,
@@ -1298,6 +1252,9 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
         }
     }
 
+    /// net の `detach_container` で当該コンテナだけを解放する。カーネル操作の開始後の失敗は請求書に一本化して `unreclaimed`
+    /// の回収待ちにする（その間そのネットワークへの新しい `attach` は拒否）。公開ハンドルの永続化・メンバー記録・DNS
+    /// ヘルパーの参照カウントは別の担当（#3068・#3067・#3070）。
     fn detach_impl(&self, req: &DetachRequest) -> Result<DetachResponse, TraitError> {
         let mut guard = self.lock()?;
         let reg = &mut *guard;
@@ -1388,6 +1345,12 @@ impl<B: NetsetupBackend> NetsetupNetwork<B> {
         Ok(DetachResponse::new())
     }
 
+    /// 契約 9: 失敗時に再試行用のハンドルを戻して削除中の印を残す（完了まで `create_netns`・`attach` は `FailedPrecondition`）。
+    /// attach の取り残しは bridge の解放前に `reclaim_failed_attach` で回収し、回収できないものは記録を保持して `delete_network`
+    /// を拒否する。回収待ちの請求書は [`ReclaimStore`]（`<状態ルート>/.cri/net/pending-reclaim/` と `attach/`）に永続化し、
+    /// 再起動後に回収する（`docs/design/network-reclaim-persistence.md`。手動回収は `docs/setup/network-reclaim-recovery.md`）。
+    /// 再起動後に復元したネットワークの bridge・nft テーブルは自動回収せず、[`MSG_RECOVERED_NETWORK_UNTRACKED`] の `FailedPrecondition`
+    /// で知らせる。write-ahead は採らない（#1870 の後に再検討）。
     fn delete_network_impl(
         &self,
         req: &DeleteNetworkRequest,

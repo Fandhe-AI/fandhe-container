@@ -1,4 +1,4 @@
-//! 本番の rootfs 展開設定（`ExtractOptions`）を、start と同じ権限モデルの解決から選ぶ（SEC-5・OCI-1・CRI-2・#2792）。
+//! 本番の rootfs 展開設定（`ExtractOptions`）を、start と同じ権限モデルの解決から選ぶ（SEC-5・OCI-1・CRI-2）。
 //!
 //! 呼び出し元は [`crate::adapter::CriPluginBackends`] で、`ImageService` の pull（`production_pull_config`）と
 //! `CreateContainer` の bundle 供給（`bundle_provider_with`）が **同じ 1 回の解決結果**を使う。pull と create で
@@ -8,9 +8,9 @@
 //! 同じ既定パス）を使い、pull / create と start の食い違いを構造で防ぐ。解決の失敗は既定値へ縮退させず、
 //! 固定文言の `CriError` で失敗させる（fail-closed）。
 //!
-//! 対応表（[`extract_options_for`]）は `RootlessSingleId` が `Keep` + `PreserveIfOwnerMapped`（#4805。bundle の閉じ込めを
+//! 対応表（[`extract_options_for`]）は `RootlessSingleId` が `Keep` + `PreserveIfOwnerMapped`（bundle の閉じ込めを
 //! 0700 の祖先で判定する入口が cri 側に結線済み）、`RootlessSubordinateIds` が `ChownInUserNamespace` +
-//! `PreserveIfChowned`（#4801・H6、#4849。写像は start と同じ解決から作る）で、他の行は `Keep` + `Strip`。
+//! `PreserveIfChowned`（写像は start と同じ解決から作る）で、他の行は `Keep` + `Strip`。
 //! 範囲写像の行の特殊ビットは、create が 0700 の bundle を祖先として helper へ渡して保持する（pull は根自身の 0700 で判定）。
 //! subuid のずれの照合は cri 側（#4799）。
 
@@ -28,7 +28,7 @@ pub enum ExtractIdentity {
     HostRoot,
     /// 非 root・範囲写像なし（1 対 1）。所有者は自 ID のままで `Keep` が正しい。特殊ビットは tar の uid / gid 0 を
     /// 展開プロセスの euid / egid（`uid` / `gid`）へ写す `PreserveIfOwnerMapped` で保持する。bundle の rootfs が 0755 でも、
-    /// cri が 0700 の bundle ディレクトリを閉じ込めの祖先として渡すため成り立つ（#4805・SEC-5・SEC-1・OCI-2）。
+    /// cri が 0700 の bundle ディレクトリを閉じ込めの祖先として渡すため成り立つ（SEC-5・SEC-1・OCI-2）。
     RootlessSingleId {
         /// 展開プロセスの実効 uid（コンテナの 0 の写像先）。
         uid: u32,
@@ -36,11 +36,10 @@ pub enum ExtractIdentity {
         gid: u32,
     },
     /// 非 root・subuid / subgid の範囲写像あり。コンテナと同じ写像の user namespace の中で `chown` する
-    /// `ChownInUserNamespace` + `PreserveIfChowned`（#4801・H6、#4849）。展開は再 exec した helper が行い（`userns_helper`。#4795・#4847・#4848）、
-    /// helper が参加した写像と `uid` / `gid` の指紋が違えば書き込みの前に拒否する。削除は `UsernsTreeRemover`（#4800）。
+    /// `ChownInUserNamespace` + `PreserveIfChowned`。展開は再 exec した helper が行い（`userns_helper`）、
+    /// helper が参加した写像と `uid` / `gid` の指紋が違えば書き込みの前に拒否する。削除は `UsernsTreeRemover`。
     /// 写像は start の launcher・helper と同じ解決（`resolve_id_maps`）から作り、要求の入力からは受けない。
-    /// 特殊ビットは `PreserveIfChowned`（#4849。create は 0700 の bundle を閉じ込めの祖先として helper へ渡す。
-    /// 2026-11-16 のオーナー判断 C の `Strip` から、選択肢 A の実装で切り替えた）。
+    /// 特殊ビットは `PreserveIfChowned`（create は 0700 の bundle を閉じ込めの祖先として helper へ渡す）。
     RootlessSubordinateIds {
         /// uid の写像（コンテナ id → ホスト id）。
         uid: IdMap,
@@ -202,7 +201,7 @@ mod tests {
         .expect("valid map")
     }
 
-    /// SEC-5・OCI-1・#2792・#4805・#4801: 対応表は `RootlessSingleId` が `PreserveIfOwnerMapped`（0 → euid / egid の 1 行）、
+    /// SEC-5・OCI-1: 対応表は `RootlessSingleId` が `PreserveIfOwnerMapped`（0 → euid / egid の 1 行）、
     /// `RootlessSubordinateIds` が `ChownInUserNamespace` + `PreserveIfChowned`（写像そのまま）で、他は既定。
     #[test]
     fn sec5_oci1_2792_extract_options_table() {

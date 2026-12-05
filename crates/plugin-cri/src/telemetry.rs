@@ -1,35 +1,15 @@
 //! 稼働中の可観測性出力（peer 認証の拒否の監査行と CRI 操作の件数・レイテンシ。SEC-4・REPAIR-4・REPAIR-5）。
 //!
-//! 呼び出し元は `server::serve`（監査の配送）と `main.rs`（操作統計の定期出力）。
-//! `fandhe-container-plugin` の `JsonLinesPeerAuthObserver` はメモリへ積むだけで出力しないため、
-//! 受付の外（別 task）で回収し、有限キュー経由で専用 thread が stderr へ JSON Lines で書く。受付処理（`on_rejection`）は
-//! 短い mutex の取得とメモリへの追記だけで、I/O をしない。
+//! 呼び出し元は `server::serve`（監査の配送）と `main.rs`（操作統計の定期出力）。`fandhe-container-plugin` の
+//! `JsonLinesPeerAuthObserver` はメモリへ積むだけで出力しないため、受付の外（別 task）で回収し、有限キュー経由で専用 thread が
+//! stderr へ JSON Lines で書く。受付処理（`on_rejection`）は短い mutex の取得とメモリへの追記だけで、I/O をしない。
+//! ストリーミングサーバーの接続の件数（`cri.streaming.*`）は共有記録器に載り、異常の構造化行（`cri_streaming_connection`。
+//! 2 のべき乗の累計でのみ出す）もこの sink へ出る（`streaming::connection_observer`。CRI-6）。
 //!
-//! # 監査の永続化（SEC-4・PLUG-12・#2484）
-//! peer 認証の拒否は stderr の JSON Lines（可観測性）に加えて、[`PeerAuditForwarder`] が型つきの
-//! `AuditRecord`（層 `plugin_peer`）を core の `AuditSink`（本番は `ControlAuditRelay` → `FileAuditSink`。
-//! `<状態ルート>/@audit.log`）へ 1 件ずつ渡す。フック（`on_rejection`）では有界キューへ `try_send` するだけで
-//! I/O をせず、書き込みは専用 OS thread が行う（`plugin-backend-wiring.md` 4.7 の「フックでは I/O をしない・
-//! 有界バッファ・書き込み失敗を黙って捨てない」と同じ趣旨。ただし 4.7 の文字列回収ではなく型つきの記録を直接渡し、
-//! JSON 行の読み直しを避ける。REPAIR-2）。
-//!
-//! ストリーミングサーバーの接続の件数（`cri.streaming.*`）は共有記録器に載り、異常の構造化行（`cri_streaming_connection`。2 のべき乗の累計でのみ出す）も
-//! この sink へ出る（`streaming::connection_observer`。#4163・CRI-6）。
-//!
-//! # スナップショットファイル sink（#4337・CRI-6・REPAIR-4・REPAIR-5・SEC-4）
-//! [`OpStatsFileSink`] は 1 周期分の操作統計（記録器ごとのブロックを CRI → ライフサイクル → oci の順（#4380）に連結。版のヘッダ行は付けない）を
-//! 専用 thread が `SnapshotTarget::replace` で原子的に置き換える。送り手はブロックせず、仕事中の周期は飛ばして数える。
-//! 失敗・飛ばしは `op_stats_file_failed` / `op_stats_file_skipped` の固定語彙の行で残す（パス・errno・コンテナ ID を含めない）。
-//! 設計の出典は `docs/design/cri-op-stats-export.md` の案 C（2026-11-09 承認・#4295）。`main.rs` へは `--op-stats-file`（#4340）で結線済みで、
-//! 指定時だけ開き、停止時は期限つきで最後の 1 回を書く。
-//!
-//! 操作統計は記録器ごとのブロックで出す。本番は CRI 記録器・ライフサイクル記録器・oci 専用記録器の 3 つで、1 周期に `op_stats_meta` 行が 3 行出る（CRI・ライフサイクル・oci の順。#2900・#4380）。
-//!
-//! # 未実装（REPAIR-3）
-//! - Prometheus / OpenMetrics 形式の公開口は未対応（形式は stderr と同じ JSON Lines のまま）。監視基盤の要件が出たら再評価する
-//!   （`docs/design/cri-op-stats-export.md` 7 章。CRI-6・REPAIR-4）
-//! - 監査の永続化経路は Linux 限定（`ControlAuditRelay` が Linux 限定、非 Linux の `FileAuditSink` は #2430 の
-//!   判断待ち）。非 Linux では `PeerAuditForwarder` を渡さず、拒否は stderr にだけ残る
+//! - 監査の永続化（SEC-4・PLUG-12）は [`PeerAuditForwarder`]、スナップショットファイル（CRI-6・REPAIR-4・REPAIR-5・SEC-4。
+//!   設計は `docs/design/cri-op-stats-export.md` の案 C）は [`OpStatsFileSink`] の doc。
+//! - 未実装（REPAIR-3）: Prometheus / OpenMetrics 形式の公開口は未対応（形式は stderr と同じ JSON Lines のまま）。
+//!   監視基盤の要件が出たら再評価する（`docs/design/cri-op-stats-export.md` 7 章。CRI-6・REPAIR-4）
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -54,7 +34,7 @@ pub const OP_STATS_EXPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 操作統計の書き出し周期。既定は [`OP_STATS_EXPORT_INTERVAL`]。試験用 feature `op-stats-test-support` が有効なときだけ、
 /// 環境変数 `FANDHE_CONTAINER_TEST_OP_STATS_INTERVAL_MS`（10 進ミリ秒。1..=60000 のみ採用し、範囲外・不正は既定）で短くできる
-/// （周期の書き出しを数秒で見る結合試験のため。#4340・CRI-6・REPAIR-5。リリースビルドでは feature が有効にならない）。
+/// （周期の書き出しを数秒で見る結合試験のため。CRI-6・REPAIR-5。リリースビルドでは feature が有効にならない）。
 /// `main.rs` の `serve` が [`op_stats_export_loop_with`] へ渡す。
 pub fn op_stats_export_interval() -> Duration {
     #[cfg(feature = "op-stats-test-support")]
@@ -80,7 +60,7 @@ fn parse_interval_ms(s: &str) -> Option<Duration> {
         .then(|| Duration::from_millis(ms))
 }
 
-/// 本番の記録器の数（共有記録器と oci 専用記録器の 2 つ）。スナップショットのサイズ上限（64 KiB × 2）の根拠（#2900・#4340）。
+/// 本番の記録器の数（共有記録器と oci 専用記録器の 2 つ）。スナップショットのサイズ上限（64 KiB × 2）の根拠。
 pub const PRODUCTION_OP_STATS_BLOCKS: usize = 2;
 
 /// 停止時の最後の書き出しの結果（[`write_final_snapshot`]）。
@@ -97,7 +77,7 @@ pub enum FinalSnapshot {
     EncodeFailed,
 }
 
-/// `--op-stats-file` の置き先を検査して開く（#4340・CRI-6・REPAIR-4・SEC-1）。`main.rs` の `serve` が、audit relay の fork・状態ルート・
+/// `--op-stats-file` の置き先を検査して開く（CRI-6・REPAIR-4・SEC-1）。`main.rs` の `serve` が、audit relay の fork・状態ルート・
 /// ロック・socket より前に呼ぶ（thread を作らず、開いた fd は `O_CLOEXEC`）。置き先ディレクトリ（symlink・他 UID 所有・
 /// group/other 書き込み可は拒否）に加え、最終名が通常ファイルか不在であることも起動時に確かめる（fail-closed）。
 /// 失敗は固定文言（パス・errno を含めない）。非 Linux は `UNIMPLEMENTED`。
@@ -150,7 +130,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// 監査キューの容量。1 回の受付で出得る拒否の最大件数（`UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1）以上にして、
-/// 1 回の受付の拒否を取りこぼさない（#2232 の申し送り）。
+/// 1 回の受付の拒否を取りこぼさない。
 pub const PEER_AUDIT_QUEUE_CAPACITY: usize = 256;
 const _: () = assert!(PEER_AUDIT_QUEUE_CAPACITY > UDS_ACCEPT_PEER_REJECTION_LIMIT as usize);
 
@@ -168,12 +148,19 @@ pub fn plugin_peer_rejection(reason: PeerAuthRejectReason) -> PluginPeerRejectio
     }
 }
 
-/// peer 認証の拒否を core の `AuditSink` へ運ぶ有界キューと専用 thread（SEC-4・PLUG-12・#2484）。
+/// peer 認証の拒否を core の `AuditSink` へ運ぶ有界キューと専用 thread（SEC-4・PLUG-12）。
 ///
 /// 呼び出し元は [`SharedPeerAuthObserver::on_rejection`]（accept の最中。`current_thread` ランタイム上）。そこでは
 /// ブロックできない（REPAIR-5）ので `try_send` だけを行い、`AuditSink::record`（`ControlAuditRelay` なら最大
 /// `RECORD_WAIT_LIMIT` 待つ）は専用 OS thread が行う。キューがあふれた記録と、sink が失敗した記録は黙って捨てず、
 /// 構造化行（固定語彙のみ）で `notices` へ残す。判定（接続の切断）は記録の成否に影響されない（fail-closed）。
+///
+/// 永続化: 拒否は stderr の JSON Lines に加えて、型つきの `AuditRecord`（層 `plugin_peer`）を core の `AuditSink`（本番は `ControlAuditRelay`
+/// → `FileAuditSink`。`<状態ルート>/@audit.log`）へ 1 件ずつ渡す。フック（`on_rejection`）では有界キューへ `try_send` するだけで I/O
+/// をしない（`plugin-backend-wiring.md` 4.7 の「フックでは I/O をしない・有界バッファ・書き込み失敗を黙って捨てない」
+/// と同じ趣旨。ただし文字列回収ではなく型つきの記録を直接渡し、JSON 行の読み直しを避ける。REPAIR-2）。永続化経路は
+/// Linux 限定（`ControlAuditRelay` が Linux 限定、非 Linux の `FileAuditSink` は #2430 の判断待ち）。非 Linux では `PeerAuditForwarder`
+/// を渡さず、拒否は stderr にだけ残る。
 pub struct PeerAuditForwarder {
     tx: std::sync::mpsc::SyncSender<AuditRecord>,
     dropped: Arc<AtomicU64>,
@@ -296,7 +283,7 @@ impl SharedPeerAuthObserver {
         )
     }
 
-    /// 拒否を core の監査ログへも渡す口を付ける（SEC-4・#2484）。
+    /// 拒否を core の監査ログへも渡す口を付ける（SEC-4）。
     #[must_use]
     pub fn with_audit(mut self, audit: Arc<PeerAuditForwarder>) -> Self {
         self.audit = Some(audit);
@@ -434,7 +421,7 @@ pub async fn audit_drain_loop(buf: Arc<Mutex<JsonLinesPeerAuthObserver>>, period
 /// 記録器の集計を `export_json_lines` の形式で行に分けて返す（行の一覧と集計対象の操作の種類数。符号化の失敗は `None`）。
 ///
 /// shim の起動時の走査（`shim::startup_sweep`）と終了時の書き出し（`shim::serve_end`）が共有する。1 回のスナップショットで
-/// 種類数と行を得るので、呼び出し側の「0 件なら出さない」の判定と出力の時点がずれない（CRI-5・REPAIR-4・#4408）。
+/// 種類数と行を得るので、呼び出し側の「0 件なら出さない」の判定と出力の時点がずれない（CRI-5・REPAIR-4）。
 #[cfg(target_os = "linux")]
 pub(crate) fn op_stats_lines(recorder: &OpRecorder) -> Option<(Vec<String>, usize)> {
     let mut buf: Vec<u8> = Vec::new();
@@ -459,7 +446,7 @@ pub fn export_op_stats_to(recorder: &OpRecorder, sink: &LineSink) -> usize {
 }
 
 /// 複数の記録器の操作統計を、記録器ごとのブロック（各ブロックは自分の `op_stats_meta` 行で終わる）として順に `sink` へ渡す。
-/// 積めた行数の合計を返す（共有記録器と oci 専用記録器を分けて持つため。REPAIR-4・#2900）。
+/// 積めた行数の合計を返す（共有記録器と oci 専用記録器を分けて持つため。REPAIR-4）。
 pub fn export_many_to(recorders: &[Arc<OpRecorder>], sink: &LineSink) -> usize {
     export_cycle(recorders, sink, None).stderr_lines
 }
@@ -519,13 +506,18 @@ struct FileSinkInner {
     notices: LineSink,
 }
 
-/// 操作統計のスナップショットファイル（`docs/design/cri-op-stats-export.md` 案 C。CRI-6・REPAIR-4・REPAIR-5・SEC-4・#4337）の
+/// 操作統計のスナップショットファイル（`docs/design/cri-op-stats-export.md` 案 C。CRI-6・REPAIR-4・REPAIR-5・SEC-4）の
 /// 書き込み口。書き込みは専用 OS thread だけが行い、送り手（`op_stats_export_loop_with` の task。current_thread ランタイム上）は
 /// ブロックしない。前の書き込みが終わっていなければその周期は飛ばして数える（同時に抱えるスナップショットは高々 1 つ）。
 ///
 /// 失敗（上限超過・書き込み失敗）と飛ばしは黙って捨てず、固定語彙の 1 行（パス・errno・コンテナ ID を含めない）を
-/// `notices`（本番は stderr の [`LineSink`]）へ残す。呼び出し元は `main.rs`（#4340）が `spawn` し、
-/// [`op_stats_export_loop_with`] へ渡す（`--op-stats-file` 指定時のみ。停止時は [`write_final_snapshot`] が最後の 1 回を書く。#4340）。
+/// `notices`（本番は stderr の [`LineSink`]）へ残す。呼び出し元は `main.rs` が `spawn` し、
+/// [`op_stats_export_loop_with`] へ渡す（`--op-stats-file` 指定時のみ。停止時は [`write_final_snapshot`] が最後の 1 回を書く）。
+///
+/// 1 周期分の操作統計（記録器ごとのブロックを CRI → ライフサイクル → oci の順に連結。版のヘッダ行は付けない）を専用
+/// thread が `SnapshotTarget::replace` で原子的に置き換える。失敗・飛ばしは `op_stats_file_failed` / `op_stats_file_skipped`
+/// の固定語彙の行で残す。本番は CRI 記録器・ライフサイクル記録器・oci 専用記録器の 3 つで、1 周期に `op_stats_meta` 行が 3
+/// 行出る（この順）。
 #[derive(Clone)]
 pub struct OpStatsFileSink {
     inner: Arc<FileSinkInner>,
@@ -631,7 +623,7 @@ impl OpStatsFileSink {
     }
 
     /// 書き込みが終わる（仕事中でなくなる）まで最大 `timeout` 待ち、終わったかを返す。
-    /// 停止時の最後の書き出し（#4340）と試験用。書き込みが止まっていても `timeout` で返る。
+    /// 停止時の最後の書き出しと試験用。書き込みが止まっていても `timeout` で返る。
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         while self.inner.busy.load(Ordering::Acquire) {
@@ -704,7 +696,7 @@ fn encode_block(recorder: &OpRecorder) -> Option<Vec<u8>> {
     Some(block)
 }
 
-/// 停止時の最後のスナップショットを `budget` 以内で 1 回書く（#4340・CRI-6・REPAIR-4・REPAIR-5）。
+/// 停止時の最後のスナップショットを `budget` 以内で 1 回書く（CRI-6・REPAIR-4・REPAIR-5）。
 /// `main.rs` が、周期の task を止めランタイムを畳んだ後（周期の送り手がいない状態）に呼ぶ。期限は `budget` 全体で 1 つ:
 /// 書き込み中の分を待つ → ファイル用だけに符号化して渡す（stderr へはブロックを出さない）→ 書き終わるのを待つ。
 /// 期限を超えたら諦めて `final_timeout` の行を残し、停止を続ける（無期限に待たない）。成否は書き込み thread の累計
@@ -758,13 +750,13 @@ pub async fn op_stats_export_loop(recorder: Arc<OpRecorder>, period: Duration) {
 }
 
 /// [`op_stats_export_loop`] の複数記録器版。1 周期に記録器の数だけブロック（`op_stats_meta` 行も同数）が出る
-/// （本番は CRI・ライフサイクル・oci 専用の順。#2900・#4380）。
+/// （本番は CRI・ライフサイクル・oci 専用の順）。
 pub async fn op_stats_export_loop_many(recorders: Vec<Arc<OpRecorder>>, period: Duration) {
     op_stats_export_loop_with(recorders, period, stderr_sink().clone(), None).await;
 }
 
 /// [`op_stats_export_loop_many`] の出力先を差し替えられる版。`file` が `Some` なら、同じ周期の内容をスナップショットファイルへも
-/// 渡す（#4337）。`None` の挙動は `op_stats_export_loop_many` と同じ。`main.rs`（#4340）は、`--op-stats-file` が
+/// 渡す。`None` の挙動は `op_stats_export_loop_many` と同じ。`main.rs` は、`--op-stats-file` が
 /// 有効なときに [`spawn_op_stats_file_sink`] した sink をここへ渡す。
 pub async fn op_stats_export_loop_with(
     recorders: Vec<Arc<OpRecorder>>,
@@ -927,7 +919,7 @@ mod tests {
         }
     }
 
-    /// SEC-4・PLUG-12・#2484: plugin 側の 4 理由が core の語彙へ写る。
+    /// SEC-4・PLUG-12: plugin 側の 4 理由が core の語彙へ写る。
     #[test]
     fn sec4_2484_reason_mapping_is_exact() {
         let cases = [
@@ -953,7 +945,7 @@ mod tests {
         }
     }
 
-    /// SEC-4・#2232 申し送り: 1 回の受付の最大件数（LIMIT + 1 = 17）を連続で積んでも全件 sink に届く。
+    /// SEC-4: 1 回の受付の最大件数（LIMIT + 1 = 17）を連続で積んでも全件 sink に届く。
     #[test]
     fn sec4_2484_max_burst_is_not_dropped() {
         let sink = VecSink::new(false);
@@ -1032,7 +1024,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・PLUG-12・#2484: thread を作れないときは `Err` を返し、黙って欠落口を返さない。
+    /// SEC-4・PLUG-12: thread を作れないときは `Err` を返し、黙って欠落口を返さない。
     #[test]
     fn sec4_2484_spawn_failure_is_returned() {
         let sink = VecSink::new(false);
@@ -1049,7 +1041,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・#2484: sink が失敗したら黙らず固定語彙の通知行を出す。
+    /// SEC-4: sink が失敗したら黙らず固定語彙の通知行を出す。
     #[test]
     fn sec4_2484_sink_failure_is_reported() {
         let sink = VecSink::new(true);
@@ -1097,7 +1089,7 @@ mod tests {
         assert!(text.contains("cri.run_pod_sandbox"), "{text}");
     }
 
-    /// REPAIR-4・#2900: 2 つの記録器は記録器ごとのブロック（データ行 + `op_stats_meta` 行）で、共有・oci の順に出る。
+    /// REPAIR-4: 2 つの記録器は記録器ごとのブロック（データ行 + `op_stats_meta` 行）で、共有・oci の順に出る。
     #[test]
     fn op_stats_many_exports_one_block_per_recorder() {
         let mk = |n: &str| {

@@ -545,6 +545,10 @@ mod linux {
             | ControlReason::TooLarge
             | ControlReason::UnsupportedVersion => Err(unavailable()),
             ControlReason::Timeout => Err(reopen_timeout()),
+            // 接続の複製・ワーカー生成の失敗。汎用の文言（signal 配送）ではなく開き直しの失敗として返す。
+            ControlReason::Internal => Err(ControlReason::LogReopenFailed
+                .to_error()
+                .unwrap_or_else(unavailable)),
             other => Err(other.to_error().unwrap_or_else(unavailable)),
         }
     }
@@ -1615,6 +1619,17 @@ mod linux {
                 "the container log reopen did not complete within the deadline"
             );
             assert!(reopen_log_result(ControlReason::Ok).is_ok());
+        }
+
+        /// CRI-2・REPAIR-4・#4652: サーバー側の `Internal`（接続の複製・ワーカー生成の失敗）は signal 配送ではなく
+        /// 開き直しの失敗の固定文言になる。
+        #[test]
+        fn cri2_4652_reopen_log_result_maps_internal_to_reopen_message() {
+            let e = reopen_log_result(ControlReason::Internal).unwrap_err();
+            assert_eq!(
+                (e.code(), e.message()),
+                (ErrorCode::Internal, "the cri log reopen failed")
+            );
         }
 
         /// CRI-2・REPAIR-5・#4652: 先行する開き直しが枠を使用中（`Busy`）なら、一時的な `Unavailable` の固定文言になる。

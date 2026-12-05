@@ -830,6 +830,26 @@ fn cri2_kill_uses_plain_signal_without_intent() {
     assert_eq!(h.sim.calls(), [(Kind::Plain, Signal::SIGTERM)]);
 }
 
+/// SUP-9・#4692: 停止の意図つきの kill は stop と同じ意図つきの signaler で送る（SIGKILL も同じ）。
+#[test]
+fn sup9_4692_kill_with_stop_intent_uses_stop_signaler() {
+    let h = harness(running("c1", 4242), LONG);
+    for sig in [Signal::SIGTERM, Signal::SIGKILL] {
+        let status =
+            h.rt.kill(
+                &KillRequest::new(cid("c1"), sig)
+                    .with_stop_intent()
+                    .expect("init"),
+            )
+            .expect("kill");
+        assert_eq!(status.state(), ContainerState::Running);
+    }
+    assert_eq!(
+        h.sim.calls(),
+        [(Kind::Stop, Signal::SIGTERM), (Kind::Stop, Signal::SIGKILL)]
+    );
+}
+
 /// kill(AllProcesses) は signaler を呼ばず、cgroup 配置の記録が無ければ FailedPrecondition（CRI-5・CORE-4）。
 #[test]
 fn cri5_kill_all_processes_without_placement_is_failed_precondition() {

@@ -16,6 +16,9 @@
 //! - G: `--share-pid`（#4815）。READY の pid ns が保持役の `pid_for_children` で pod-init の pid ns と一致し、pod-init は
 //!   PID 1・`CapEff` 0・root が空の root。pod-init を SIGKILL すると保持役は 5 秒以内に終了コード 1、stdin の EOF では
 //!   pod-init を回収して終了コード 0
+//! - H: `--hostname`（#4610。CRI-2・CORE-3・SEC-5）。READY の uts の素性が保持役の `/proc/<pid>/ns/uts` と一致し、試験プロセスの
+//!   uts と異なり、その uts の hostname が argv の値になる。`--hostname` を省くと READY の uts は無い。不正な hostname
+//!   （空・65 バイト・`pod/a`）は READY を出さず、固定文言の 1 行と終了コード 2 で拒否される
 //!
 //! 範囲外: provider の無い `POD` で pod 内の 2 コンテナが通信する試験は core の net join（H7・#2872）が要るため、
 //! H7 の後に H5（#2876）か H8（#2878）で扱う。
@@ -162,6 +165,11 @@ mod linux {
                 assert_eq!(&buf, b"ping!");
                 s.write_all(b"pong!").expect("write pong");
             }
+            Some("hostname") => {
+                // nsenter で保持役の uts に入った後に、その uts の hostname を 1 行で出す（シナリオ H。#4610）。
+                let name = std::fs::read_to_string("/proc/sys/kernel/hostname").expect("hostname");
+                println!("{}", name.trim_end());
+            }
             Some("connect") => {
                 check_ns(&args[2], &args[3]);
                 let port: u16 = args[1].parse().expect("port");
@@ -217,7 +225,7 @@ mod linux {
             }
             Err(_) => return ExitCode::from(5),
         };
-        if let Err(e) = establish_pod_namespaces(privilege, source) {
+        if let Err(e) = establish_pod_namespaces(privilege, source, None) {
             eprintln!("control establish failed: {:?} {}", e.code(), e.message());
             return ExitCode::from(4);
         }
@@ -676,8 +684,14 @@ mod linux {
 
     /// `pod-holder --share-pid` で起動して READY を読む（#4815）。
     fn start_holder_share_pid() -> Holder {
+        start_holder_with(&["--share-pid"])
+    }
+
+    /// `pod-holder <extra..>` で起動して READY を読む（#4815・#4610）。
+    fn start_holder_with(extra: &[&str]) -> Holder {
         let mut child = Command::new(BIN)
-            .args(["pod-holder", "--share-pid"])
+            .arg("pod-holder")
+            .args(extra)
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -698,7 +712,7 @@ mod linux {
                     let _ = s.read_to_string(&mut err);
                 }
                 fail(&format!(
-                    "share-pid holder did not report READY: {:?} ({}) status={status:?} stderr={err}",
+                    "holder {extra:?} did not report READY: {:?} ({}) status={status:?} stderr={err}",
                     e.code(),
                     e.message()
                 ))
@@ -797,6 +811,95 @@ mod linux {
         );
     }
 
+    /// H（#4610。CRI-2・CORE-3・SEC-5）: `--hostname` の保持役が pod の uts ns を作り、その素性を READY に載せる。
+    /// hostname は argv の値で、`--hostname` を省くと READY の uts は無い。不正な hostname は固定文言と終了コード 2。
+    fn scenario_h() {
+        const NAME: &str = "fandhe-pod-4610";
+        let mut h = start_holder_with(&["--hostname", NAME]);
+        let pid = h.pid();
+        let uts = h
+            .ready
+            .uts()
+            .unwrap_or_else(|| fail("READY must carry the pod uts ns"));
+        assert_eq!(
+            ns_stat(pid, "uts"),
+            (uts.dev, uts.ino),
+            "READY uts identity"
+        );
+        let user = h.ready.user();
+        assert_eq!(uts.dev, user.dev, "the uts ns is on nsfs");
+        let own = std::fs::metadata("/proc/self/ns/uts").expect("own uts");
+        assert_ne!(
+            (own.dev(), own.ino()),
+            (uts.dev, uts.ino),
+            "the holder must not share our uts namespace"
+        );
+        let out = Command::new(NSENTER)
+            .arg("--preserve-credentials")
+            .arg(format!("--user=/proc/{pid}/ns/user"))
+            .arg(format!("--uts=/proc/{pid}/ns/uts"))
+            .arg(exe())
+            .args(["--role", "hostname"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| fail(&format!("spawn hostname reader: {e}")));
+        assert_eq!(out.status.code(), Some(0), "hostname reader exit");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{NAME}\n"),
+            "hostname of the pod uts"
+        );
+        assert_eq!(h.stop_by_eof().code(), Some(0));
+
+        // `--hostname` を省いた保持役は uts を作らない（plugin-cri が渡すようになる U3・#4611 までの経過）。
+        let mut plain = start_holder(None);
+        assert_eq!(plain.ready.uts(), None, "no uts without --hostname");
+        assert_eq!(plain.stop_by_eof().code(), Some(0));
+
+        let len65 = format!("{}.{}", "a".repeat(32), "b".repeat(32));
+        assert_eq!(len65.len(), 65);
+        for bad in ["", len65.as_str(), "pod/a"] {
+            let mut child = Command::new(BIN)
+                .args(["pod-holder", "--hostname", bad])
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| fail(&format!("spawn: {e}")));
+            let status = match reap::wait_within(&mut child, STEP) {
+                Ok(st) => st,
+                Err(e) => {
+                    reap::reap_or_report(&mut child, reap::reap_within());
+                    fail(&e);
+                }
+            };
+            let (mut stdout, mut stderr) = (Vec::new(), String::new());
+            child
+                .stdout
+                .take()
+                .expect("stdout")
+                .read_to_end(&mut stdout)
+                .expect("read stdout");
+            child
+                .stderr
+                .take()
+                .expect("stderr")
+                .read_to_string(&mut stderr)
+                .expect("read stderr");
+            assert_eq!(status.code(), Some(2), "invalid hostname {bad:?} exits 2");
+            assert_eq!(stdout.len(), 0, "no frame for an invalid hostname {bad:?}");
+            assert_eq!(
+                stderr, "error code=INVALID_ARGUMENT message=invalid pod-holder hostname\n",
+                "fixed text for {bad:?}"
+            );
+        }
+        println!(
+            "pod_holder_bin_real: scenario H ok: --hostname makes the pod uts ns, READY carries it and invalid names are rejected (root=false)"
+        );
+    }
+
     fn run_all() -> ExitCode {
         if euid() == 0 {
             println!("pod_holder_bin_real: FAILED: must run as non-root (root=true)");
@@ -815,6 +918,7 @@ mod linux {
         scenario_e();
         scenario_f();
         scenario_g();
+        scenario_h();
         println!(
             "pod_holder_bin_real: the pod-holder mode works end to end in a rootless user namespace (root=false)"
         );

@@ -1847,7 +1847,8 @@ jobs:
             --forbid 'PRECONDITION FAILED' --forbid 'WATCHDOG EXPIRED' --forbid 'root=true' --forbid 'FAILED' --summary
 
       # pod_holder_bin_real（`crates/supervisor/tests/pod_holder_bin_real.rs`。CRI-2・CORE-1・SEC-5・REPAIR-5・REPAIR-12・#2874・#2875）:
-      # supervisor の bin の `pod-holder` モードを本物のバイナリで通す実機前提テスト（harness = false。シナリオ A〜G と最終行の 8 行。G は #4815 の pod-init）。
+      # supervisor の bin の `pod-holder` モードを本物のバイナリで通す実機前提テスト
+      # （harness = false。シナリオ A〜H と最終行の 9 行。G は #4815 の pod-init、H は #4610 の uts）。
       # 試験自身の watchdog が 240 秒のため、補助 540 秒・ステップ 10 分とし、試験の watchdog、補助、ステップ、ジョブの順を保つ。
       # 範囲写像（`FANDHE_CONTAINER_TEST_ID_HELPER=1`）を要求する。委譲スコープでは包まない。util-linux の nsenter・setpriv が要る
       # （ランナーイメージの既定）。新しいジョブ・check-run・sudo・permissions は増やさない。
@@ -1878,13 +1879,14 @@ jobs:
             "${PHB_BIN}" --ignored
           scripts/check-success-lines.sh --name pod_holder_bin_real \
             --src crates/supervisor/tests/pod_holder_bin_real.rs --log "${log}" \
-            --select '^pod_holder_bin_real: (scenario [A-G] ok:|the pod-holder mode works)' --min 8 \
+            --select '^pod_holder_bin_real: (scenario [A-H] ok:|the pod-holder mode works)' --min 9 \
             --forbid 'pod_holder_bin_real: ignored' --forbid 'not applicable' --forbid 'PRECONDITION FAILED' \
             --forbid 'WATCHDOG EXPIRED' --forbid 'root=true' --forbid 'FAILED' --summary
 
       # pod_holder_provider_real（`crates/plugin-cri/tests/pod_holder_provider_real.rs`。CRI-2・CORE-1・SEC-5・REPAIR-5・REPAIR-12・#2877・H6）:
       # plugin-cri の本番の保持役 provider（`ProductionPodHolder`）を本物の supervisor の bin の `pod-holder` モードで通す実機前提テスト
-      # （harness = false。シナリオ A〜D と最終行の 5 行）。supervisor の bin を先にビルドし（試験バイナリが `target/<profile>/` の隣から探す）、
+      # （harness = false。シナリオ A〜G と最終行の 8 行。G は #4611 の uts）。
+      # supervisor の bin を先にビルドし（試験バイナリが `target/<profile>/` の隣から探す）、
       # 試験自身の watchdog が 240 秒のため、補助 540 秒・ステップ 10 分とし、試験の watchdog、補助、ステップ、ジョブの順を保つ。
       # 上で緩和した AppArmor の sysctl を使い回す。委譲スコープでは包まない。新しいジョブ・check-run・sudo・permissions は増やさない。
       - name: pod_holder_provider_real のビルド（バイナリの特定。実行タイムアウトの時間枠を消費しないよう分離）
@@ -1914,8 +1916,8 @@ jobs:
             "${PHPR_BIN}" --ignored
           scripts/check-success-lines.sh --name pod_holder_provider_real \
             --src crates/plugin-cri/tests/pod_holder_provider_real.rs --log "${log}" \
-            --select '^pod_holder_provider_real: (scenario [A-F] ok:|the production pod holder provider works)' \
-            --min 7 \
+            --select '^pod_holder_provider_real: (scenario [A-G] ok:|the production pod holder provider works)' \
+            --min 8 \
             --forbid 'pod_holder_provider_real: ignored' --forbid 'not applicable' --forbid 'PRECONDITION FAILED' \
             --forbid 'WATCHDOG EXPIRED' --forbid 'root=true' --forbid 'FAILED' --summary
 
@@ -2001,7 +2003,8 @@ jobs:
       # の ns で `NamespaceJoin::pin` を実機照合する。同じ起動で pid の join（CRI-2・CORE-3・SEC-5・#4809。`--pid --fork` の保持役の
       # pid ns の受理・所有者違い・孫の拒否と、join の後に fork した子の pid ns の一致）と、pod の共有 `/dev/shm` の本番の複製の関数
       # （CRI-2・CORE-3・SEC-1・#4806・#4822。保持役の mnt ns の tmpfs の複製と素性違い・tmpfs 無しの保持役の拒否、
-      # pin の所有者違いの拒否）も照合する。上で緩和した sysctl を使い回し、ビルドは sec1_2536 のステップの lib を使い回す
+      # pin の所有者違いの拒否）と、uts の join（CRI-2・CORE-3・SEC-5・#4609。`--uts` の保持役の uts の受理・所有者違いの拒否と、
+      # join の後に fork した子の uts ns の一致）も照合する。上で緩和した sysctl を使い回し、ビルドは sec1_2536 のステップの lib を使い回す
       # （新しいビルドステップは足さない）。pid の試験は fork するため `--test-threads=1` で他の試験と並べない。新しいジョブ・check-run・sudo は増やさない。
       - name: net3_2872_real_holder_net_join_identity_and_ownership の実行（実機前提テスト・--ignored。NET-3・SEC-5・#2872・#2875）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
@@ -2015,6 +2018,7 @@ jobs:
               oci_runtime::namespace_join::tests::cri2_core3_4809_real_holder_pid_join_identity_and_ownership \
               oci_runtime::namespace_join::tests::cri2_core3_4806_shm_clone_via_holder_mnt_ns \
               oci_runtime::namespace_join::tests::cri2_sec1_4822_shm_clone_refuses_tmpfs_without_noexec \
+              oci_runtime::namespace_join::tests::cri2_core3_4609_real_holder_uts_join_identity_and_ownership \
               --test-threads=1
           scripts/check-success-lines.sh --name net3_2872_real_holder_net_join_identity_and_ownership \
             --src crates/core/src/oci_runtime/namespace_join.rs --log "${log}" \
@@ -2407,7 +2411,7 @@ jobs:
           }
           code='[A-Z][A-Za-z]+'
           # 二者択一（rslave-bind・p2/r3/r4 の start refused）と root 専用の行は select に入れない。
-          # --min は導出件数の見込み（A 29〔W-net を #2875、W-shm を #4822、DV の 2 行を #4888 で追加。実測は CI の --summary で確認〕・
+          # --min は導出件数の見込み（A 30〔W-net を #2875、W-shm を #4822、DV の 2 行を #4888、W-uts を #4609 で追加。実測は CI の --summary で確認〕・
           # B 9・C 2・D 2・E 1）で、select の書き損じによる取りこぼしを防ぐ。
           # 定数の出典は production_launcher.rs の const（HOSTNAME・BIND_DEST・LO_TMPFS_DEST・WANT・EXIT_CODE）と scenario_k の配列。
           # A: 位置プレースホルダの無い行（最終行・正常系・説明行）。rslave-bind は到達だけを --require で照合する
@@ -2424,7 +2428,7 @@ jobs:
             --subst WANT=4194304 --subst-re host_before='[0-9]+' --subst EXIT_CODE=7 \
             --subst name=unshare,ptrace,kexec_load \
             --subst-re host_uid='[0-9]+' --subst-re host_gids='[0-9]+,[0-9]+' \
-            --require 'production_launcher: scenario=rslave-bind host=' --min 29 --summary
+            --require 'production_launcher: scenario=rslave-bind host=' --min 30 --summary
           # B: code={:?} が 1 つの拒否系。exec-failure の case/code/phase の組は --require で値まで照合する
           ef='production_launcher: scenario=exec-failure'
           ef_tail='state=created audit=0 children=0'
@@ -2919,12 +2923,12 @@ jobs:
               "${LIG_BIN}" --ignored
           select='^local_image_gc: (image rm |image prune |after the referencing |a new container |'
           select+='a shared layer |once the last reference |system df |scenario ok)'
-          # 成功行 13 件をソースから導出して照合する。失敗の 1 行目は前提欠如が `PRECONDITION FAILED`、それ以外が `local_image_gc: FAILED`
+          # 成功行 14 件をソースから導出して照合する。失敗の 1 行目は前提欠如が `PRECONDITION FAILED`、それ以外が `local_image_gc: FAILED`
           scripts/check-success-lines.sh --name local_image_gc \
             --src crates/cli/tests/local_image_gc.rs \
             --log "${log}" \
             --select "${select}" \
-            --min 13 \
+            --min 14 \
             --forbid 'local_image_gc: skipped' --forbid 'local_image_gc: FAILED' \
             --forbid 'PRECONDITION FAILED' --forbid 'not applicable' --summary
 
@@ -3356,6 +3360,12 @@ jobs:
             --src crates/plugin-cri/tests/cri_exec_real.rs --log "${log}" \
             --select '^production_binary_exec_real: pod-pid ok: ' --min 5 \
             --forbid 'PRECONDITION FAILED' --forbid 'pod-pid FAILED' --summary
+          # 段 U（#4612・CRI-2・CORE-3・SEC-5）: pod の uts 共有（同じ pod の 2 コンテナの uts と hostname の一致・別 pod と
+          # ノードとの不一致・NODE ネットワークの pod も保持役の uts）の成功行 3 行を試験ソースから導出して照合する。
+          scripts/check-success-lines.sh --name production_binary_exec_real_pod_uts \
+            --src crates/plugin-cri/tests/cri_exec_real.rs --log "${log}" \
+            --select '^production_binary_exec_real: pod-uts ok: ' --min 3 \
+            --forbid 'PRECONDITION FAILED' --forbid 'pod-uts FAILED' --summary
           # 段 M（#4823・CRI-2・CORE-3・SEC-1・SEC-5）: pod の /dev/shm の共有（兄弟間の往復・保持役の tmpfs との一致と
           # ノード・別 pod との不一致・/dev/shm の mount を持つコンテナの非共有）の 3 行と、termination-log の bind への
           # exec の書き込みの 1 行を試験ソースから導出して照合する。pull・ステップ数・期限は変えない。
@@ -3519,6 +3529,7 @@ jobs:
           net-throughput-rtt-selftest
           dns-helper-measure-selftest
           small-files-compare-selftest
+          fio-bind-compare-selftest
           mac-small-files-selftest
       # platform-ci の x86_64 の ubuntu から移した initrd 生成スクリプトの自己テスト 2 件は、並列グループに入れず
       # 直列で実行する（platform-ci と同じく、ほかの自己テストと同時に動かさない）。上限は platform-ci と同じ 5 分。
@@ -3672,16 +3683,16 @@ jobs:
           cargo clippy -p fandhe-container-guest-init --all-targets
           --target aarch64-unknown-linux-musl -- -D warnings
       # macOS 既定方式（常駐 VM 共用。MAC-4・TASK-191・#2274）でゲスト VM 内に置く core・supervisor・cli の
-      # 配布ターゲット。型検査のみでリンクはしない（静的リンクの実ビルドは G8 #2275）。net 自身の
-      # --all-targets（libc_abi）と x86_64 musl は対象外（#3216 の判断 3）。
-      - name: core・supervisor・cli の cargo check（aarch64-unknown-linux-musl・MAC-4・#2274）
+      # 配布ターゲット。型検査のみでリンクはしない（静的リンクの実ビルドは G8 #2275）。net は core・supervisor・cli が
+      # リンクするため、libc 照合（libc_abi）も評価する（#4827）。x86_64 musl は対象外（#3216 の判断 3）。
+      - name: core・supervisor・cli・net の cargo check（aarch64-unknown-linux-musl・MAC-4・#2274）
         run: >-
           cargo check -p fandhe-container-core -p fandhe-container-supervisor -p fandhe-container-cli
-          --all-targets --all-features --target aarch64-unknown-linux-musl
-      - name: core・supervisor・cli の cargo clippy（aarch64-unknown-linux-musl・MAC-4・#2274）
+          -p fandhe-container-net --all-targets --all-features --target aarch64-unknown-linux-musl
+      - name: core・supervisor・cli・net の cargo clippy（aarch64-unknown-linux-musl・MAC-4・#2274）
         run: >-
           cargo clippy -p fandhe-container-core -p fandhe-container-supervisor -p fandhe-container-cli
-          --all-targets --all-features --target aarch64-unknown-linux-musl -- -D warnings
+          -p fandhe-container-net --all-targets --all-features --target aarch64-unknown-linux-musl -- -D warnings
       # ゲスト向けの実ビルドは試験用 feature なしの lib / bin。-p を並べると feature が統一されるため 1 件ずつ回す。
       - name: core・supervisor・cli の -p 単独 clippy（aarch64-unknown-linux-musl・MAC-4・#2274）
         run: |

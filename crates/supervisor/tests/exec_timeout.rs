@@ -35,19 +35,19 @@ mod linux {
     /// 書き込み端の保持役（自分自身の再入口）の引数。
     pub const HOLD_ARG: &str = "--hold-until-eof";
 
-    /// 保持役の本体: stdin の EOF まで読み、終わったら 0 で抜ける。読み取りが回帰して EOF 待ちに戻ったときのため、
-    /// 8 秒の独立の期限で自分から抜ける（期限のスレッドは保持役のプロセスの中だけ。試験の本体は単一スレッドのまま）。
+    /// 保持役の本体: stdin の EOF まで読み、EOF のときだけ 0 で抜ける（読み取りエラーは 3）。読み取りが回帰して EOF 待ちに
+    /// 戻ったときのため、8 秒の独立の期限で自分から 4 で抜ける（期限のスレッドは保持役のプロセスの中だけ。試験の本体は単一スレッドのまま）。
     /// 1 プロセスだけで、子を作らない（`timeout` + `sh` の 2 段だと、期限の SIGKILL で `timeout` が `sh` を回収する前に
     /// 終わり、`sh` が subreaper の試験へ付け替わって未回収になる。REPAIR-5）。
     pub fn hold_until_eof() -> ! {
         use std::io::Read as _;
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(8));
-            std::process::exit(0);
+            std::process::exit(4);
         });
-        let mut sink = [0u8; 64];
-        while matches!(std::io::stdin().read(&mut sink), Ok(n) if n > 0) {}
-        std::process::exit(0);
+        // `read_to_end` は `Interrupted` を再試行する。
+        let eof = std::io::stdin().read_to_end(&mut Vec::new());
+        std::process::exit(if eof.is_ok() { 0 } else { 3 });
     }
 
     pub fn run() {
@@ -216,13 +216,13 @@ mod linux {
             || -> Result<ExecOutcome, TraitError> {
                 Err(TraitError::new(
                     ErrorCode::PermissionDenied,
-                    "exec stage SetNs: denied\nsecond line",
+                    "exec stage set_ns: denied\nsecond line",
                 ))
             },
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::PermissionDenied);
-        assert_eq!(err.message(), "exec stage SetNs: denied second line");
+        assert_eq!(err.message(), "exec stage set_ns: denied second line");
     }
 
     /// worker が panic で終わったら、結果なしの異常終了として `Internal`（成功を装わない）。
@@ -237,7 +237,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert!(
             err.message()
-                .starts_with("exec stage Spawn: the exec worker ended abnormally"),
+                .starts_with("exec stage spawn: the exec worker ended abnormally"),
             "{}",
             err.message()
         );
@@ -326,7 +326,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert_eq!(
             err.message(),
-            "exec stage Spawn: the worker result was not received in time"
+            "exec stage spawn: the worker result was not received in time"
         );
         assert!(
             elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(5),

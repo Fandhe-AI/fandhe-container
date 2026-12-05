@@ -37,7 +37,8 @@
 //!   setuid / setgid・file capability つきで導入しない前提で、権限分離（TASK-171・SUP-14）で見直す。
 //! - macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4。`plugin_backend` module）。非 Linux では
 //!   `production_runtime` が状態ストアの代わりに plugin の発見・信頼性検証を試み、現状は必ず fail-closed で
-//!   失敗する（起動と RPC は #1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕・TASK-125）。
+//!   失敗する（macOS は起動と死活確認の後、都度起動の段階 1 の `DetachedLifecycleUnsupported` で止まる。
+//!   設計は docs/design/plugin-backend-wiring.md 4.4、配線は W8・#4705。詳細は `plugin_backend` module・TASK-125）。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -558,7 +559,7 @@ mod op_log_file {
     /// 排他作成が並行プロセスに負けた（AlreadyExists）ときは、既存対象として検証からやり直す
     /// （[`OP_LOG_OPEN_ATTEMPTS`] 回まで）。
     pub(super) fn open_op_log(path: &std::ffi::OsStr) -> Option<std::fs::File> {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::{AsFd, AsRawFd};
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let path = std::path::Path::new(path);
         let name = path.file_name()?;
@@ -579,11 +580,7 @@ mod op_log_file {
         // その場合に限り、既存対象として検証からやり直す（並行起動した CLI の計測を落とさない。REPAIR-4）。
         // やり直しは有限回で、ファイルの作成・削除を繰り返されても無期限には回らない（REPAIR-5）。
         for _ in 0..OP_LOG_OPEN_ATTEMPTS {
-            let pinned = match std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(flags.path_nofollow())
-                .open(&target)
-            {
+            let pinned = match flags.open_path_nofollow_at(dir.as_fd(), name) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     // 未存在: 排他的に作成する（既存・競合で現れた対象には O_EXCL で失敗する）。
@@ -1718,16 +1715,15 @@ mod tests {
         fn sec1_open_flags_have_fixed_values_per_arch() {
             use fandhe_container_core::open_flags::NofollowOpenFlags;
             let f = NofollowOpenFlags::current().expect("supported arch");
-            // [nonblock, directory|nofollow|nonblock, path|nofollow, file nofollow|nonblock]
+            // [nonblock, directory|nofollow|nonblock, file nofollow|nonblock]
             #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-            let want = [0o4000, 0o604_000, 0o10_400_000, 0o404_000];
+            let want = [0o4000, 0o604_000, 0o404_000];
             #[cfg(all(target_arch = "aarch64", target_pointer_width = "64"))]
-            let want = [0o4000, 0o144_000, 0o10_100_000, 0o104_000];
+            let want = [0o4000, 0o144_000, 0o104_000];
             assert_eq!(
                 [
                     f.nonblock(),
                     f.directory_nofollow_nonblock(),
-                    f.path_nofollow(),
                     f.file_nofollow_nonblock()
                 ],
                 want

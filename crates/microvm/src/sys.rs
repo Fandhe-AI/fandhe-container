@@ -2837,8 +2837,8 @@ pub(crate) fn kvm_set_identity_map_addr(vm: BorrowedFd<'_>, addr: u64) -> Result
 /// `kvm_ioeventfd`・`kvm_irq_level`・`kvm_regs`・`kvm_sregs`（`kvm_segment`・`kvm_dtable`）・`kvm_cpuid2` /
 /// `kvm_cpuid_entry2`・`kvm_msrs` / `kvm_msr_entry`・`kvm_mp_state`・`kvm_fpu`・`kvm_lapic_state`、aarch64 の
 /// `kvm_vcpu_init`・`kvm_create_device`・`kvm_device_attr`・`kvm_one_reg`。出典は
-/// `include/uapi/linux/kvm.h` と `arch/{x86,arm64}/include/uapi/asm/kvm.h`（linux-libc-dev 7.0.0 の x86 側
-/// ヘッダで値を確認。aarch64 の `asm/kvm.h` は手元に無く未確認）。サイズ・オフセットは各定義の横の
+/// `include/uapi/linux/kvm.h` と `arch/{x86,arm64}/include/uapi/asm/kvm.h`（x86 側は linux-libc-dev 7.0.0 の
+/// ヘッダで値を確認。aarch64 側は Linux v6.12 のヘッダと照合した。#4784。記録は `docs/design/ffi-libc-check.md`）。サイズ・オフセットは各定義の横の
 /// const assert で固定済み。上限・方針値（`MAX_CPUID_ENTRIES`・`MAX_MSR_ENTRIES`〔カーネル内部の値で uapi に無い〕・
 /// `GUEST_PAGE_SIZE` ほか）と FFI でない安全なラッパーも対象外。
 #[cfg(all(

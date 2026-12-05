@@ -1588,6 +1588,60 @@ pub fn spawn_dns_helper(
 mod tests {
     use super::*;
 
+    /// `Interrupted` のときだけ、`limit` の残り時間を渡して呼び直す（残りが無ければそのまま返す）。
+    /// ほかの失敗（期限切れなど）はそのまま返す。
+    fn retry_interrupted<T>(
+        limit: Duration,
+        mut f: impl FnMut(Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let start = Instant::now();
+        let mut left = limit;
+        loop {
+            let r = f(left);
+            left = limit.saturating_sub(start.elapsed());
+            match r {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted && !left.is_zero() => {}
+                r => return r,
+            }
+        }
+    }
+
+    /// 試験の受信。シグナルによる中断は、socket の受信期限の残り時間だけ待ち直す。
+    pub(super) fn recv_uninterrupted(
+        sock: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
+        let limit = sock.read_timeout()?.expect("read timeout is set");
+        let r = retry_interrupted(limit, |left| {
+            sock.set_read_timeout(Some(left))?;
+            sock.recv_from(buf)
+        });
+        sock.set_read_timeout(Some(limit))?;
+        r
+    }
+
+    /// REPAIR-5: 待ち直すのは `Interrupted` だけで、期限の残りがある間に限る。
+    #[test]
+    fn repair5_5098_retries_only_interrupted() {
+        use io::ErrorKind::{ConnectionRefused, Interrupted, TimedOut, WouldBlock};
+        let run = |limit, errors: &[io::ErrorKind]| {
+            let mut it = errors.iter();
+            let mut waits = Vec::new();
+            let r = retry_interrupted(limit, |left| {
+                waits.push(left);
+                it.next().map_or(Ok(7), |k| Err(io::Error::from(*k)))
+            });
+            assert!(waits.is_sorted_by(|a, b| a >= b), "{waits:?}");
+            (r.map_err(|e| e.kind()), waits.len())
+        };
+        let long = Duration::from_secs(600);
+        assert_eq!(run(long, &[Interrupted, Interrupted]), (Ok(7), 3));
+        for k in [WouldBlock, TimedOut, ConnectionRefused] {
+            assert_eq!(run(long, &[Interrupted, k]), (Err(k), 2));
+        }
+        assert_eq!(run(Duration::ZERO, &[Interrupted]), (Err(Interrupted), 1));
+    }
+
     /// ヘッダー 12 バイト（ID・flags・QDCOUNT）を組む。
     fn hdr(id: u16, flags: u16, qd: u16) -> Vec<u8> {
         let mut v = id.to_be_bytes().to_vec();
@@ -1807,7 +1861,7 @@ mod tests {
         std::thread::scope(|sc| {
             let th = sc.spawn(|| server.serve(&handler, &stop));
             let mut buf = [0u8; 600];
-            let r = client.recv_from(&mut buf);
+            let r = recv_uninterrupted(&client, &mut buf);
             stop.store(true, Ordering::Relaxed);
             assert!(th.join().expect("join").is_ok());
             // 2 件目は空応答（0 バイト）で返る。前回の [1,2,3] は出ない。
@@ -1845,13 +1899,13 @@ mod tests {
             big,
         ] {
             client.send_to(&pkt, target).expect("send");
-            let r = client.recv_from(&mut buf);
+            let r = recv_uninterrupted(&client, &mut buf);
             assert!(r.is_err(), "malformed packet must not be answered");
         }
         client
             .send_to(&query_pkt(0xBEEF, 0x0100), target)
             .expect("send");
-        let (n, _) = client.recv_from(&mut buf).expect("reply");
+        let (n, _) = recv_uninterrupted(&client, &mut buf).expect("reply");
         assert_eq!(
             buf.get(..n),
             Some(&[0xBE, 0xEF, 0x81, 0x04, 0, 0, 0, 0, 0, 0, 0, 0][..])
@@ -2101,7 +2155,7 @@ mod tests {
             std::thread::scope(|sc| {
                 let th = sc.spawn(|| server.serve(&handler, &stop));
                 let mut buf = [0u8; 600];
-                let r = client.recv_from(&mut buf);
+                let r = recv_uninterrupted(&client, &mut buf);
                 stop.store(true, Ordering::Relaxed);
                 assert!(th.join().expect("join").is_ok());
                 assert_eq!(r.is_ok(), sent);
@@ -2130,7 +2184,7 @@ mod tests {
             for name in ["web", "nope"] {
                 let pkt = named_query(9, 0x0100, name, 1, 1);
                 client.send_to(&pkt, target).expect("send");
-                let (n, _) = client.recv_from(&mut buf).expect("reply");
+                let (n, _) = recv_uninterrupted(&client, &mut buf).expect("reply");
                 got.push(buf.get(..n).expect("len").to_vec());
             }
             stop.store(true, Ordering::Relaxed);

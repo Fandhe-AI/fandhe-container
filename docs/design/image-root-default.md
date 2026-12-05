@@ -20,7 +20,7 @@
 - 状態ルートは `StateRoot::resolve(--root)` の結果（root は `/run/fandhe-container`、rootless は `$XDG_RUNTIME_DIR/fandhe-container`、
   `--root` を渡せばその値）。既定はその直下の `.cri/images`
 - 根拠: 在庫を埋める経路は plugin-cri の `PullImage` だけで（CLI に `pull` は無い。[pull-inventory-wiring.md](pull-inventory-wiring.md)）、
-  そのキャッシュは既定の状態ルート直下の `.cri/images`（`crates/plugin-cri/src/adapter.rs` の `IMAGES_DIR`）。これ以外を既定にすると
+  そのキャッシュは既定の状態ルート直下の `.cri/images`（core の `state_store::CRI_IMAGE_STORE_SUBDIR`）。これ以外を既定にすると
   何も入っていない空のストアを開くことになる
 - `--root` を渡すと、その状態ルートの `.cri/images` になる。plugin-cri は `--root` を受けないため、`--root` を省いたときだけ
   plugin-cri と同じストアになる
@@ -65,6 +65,7 @@ core と CLI は WSL2 ゲストの中で動く（[windows-execution-layout.md](w
 - 引数なしの `image prune` は、CRI が digest 指定で pull したタグなしのイメージも消しうる。その結果 plugin-cri の
   `@cri-image-records.json` が古いまま残る。記録と在庫の突き合わせは #4264 で追う
 - `/run` は tmpfs のため、既定のストアは再起動で消える（plugin-cri と同じ）
-- cli の `CRI_IMAGE_STORE_SUBDIR` と plugin-cri の `IMAGES_DIR` は二重定義で、試験は cli 側の値を固定するだけ
+- 相対パス `.cri/images` は core の `state_store::CRI_IMAGE_STORE_SUBDIR` の 1 か所で定義し、cli と plugin-cri が参照する
+  （#4776）。値は core の単体試験と結合試験で固定する
 - `create --image`（`--image-root` との組が必須）と `delete`（記録した root を使う）は今回変えない
 - `crates/cli/tests/local_image_gc.rs` の prune は oci の API を直接呼ぶまま（CLI 経由への切り替えは別 issue）

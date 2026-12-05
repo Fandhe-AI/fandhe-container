@@ -155,3 +155,18 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = "line-tables-only"
+
+# supervisor はコンテナごとに常駐するため、実行ファイルのうち載るページを減らす（SUP-2・#5076）。
+# 大きさの優先（`s`）は supervisor が持つメンバーだけに掛け、イメージの展開などほかの crate は既定のまま残す。
+# `panic = "abort"` は使わない（core が `catch_unwind` に頼っているため）。
+[profile.release]
+lto = "fat"
+
+[profile.release.package.fandhe-container-core]
+opt-level = "s"
+
+[profile.release.package.fandhe-container-net]
+opt-level = "s"
+
+[profile.release.package.fandhe-container-supervisor]
+opt-level = "s"

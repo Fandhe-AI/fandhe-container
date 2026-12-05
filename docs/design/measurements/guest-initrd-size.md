@@ -22,32 +22,24 @@ macOS の共用ゲスト VM（既定方式）に入れる CLI（Linux 版）と 
 
 ## 実測値
 
-未計測。ローカルで `scripts/build-guest-initrd.sh --with-runtime` を実行したところ、`aarch64-unknown-linux-musl` の実リンクが失敗した（2026-11-13、rustc stable、ホスト Linux x86_64、リンカ rust-lld）。
-
-```text
-rust-lld: error: undefined symbol: renameat2
->>> referenced by fandhe_container_core::sys::rename_noreplace_at
->>> did you mean: renameat
->>> defined in: .../aarch64-unknown-linux-musl/lib/self-contained/libc.a(renameat.lo)
-```
-
-- 原因: `crates/core/src/sys.rs` が `renameat2` を `extern "C"` で宣言して直接呼んでいるが、この toolchain 同梱の musl の `libc.a` には `renameat2` のラッパーが無い。CLI と supervisor の両方が core を経由して参照する。#2274 の `cross-target-check` は型検査だけでリンクしないため検出できなかった
-- 本 issue の範囲は梱包スクリプトで、core の `sys` は変えない（別 issue で扱う。`syscall(2)` 経由に直す等。追跡先の issue 番号は未起票で、オーナー承認後の起票を待つ）。解消後に同じコマンドで測定し、本節へ貼る
-- 測定手順（解消後）: リポ外の容量のある一時領域を `TMPDIR` に向け、`GUEST_INITRD_WITH_RUNTIME=1 scripts/build-guest-initrd.sh --output-dir <新規ディレクトリ>` を実行する。`build-info.txt` の `init_bytes`・`cli_bytes`・`supervisor_bytes`・`cpio_bytes`・`initrd_bytes`（gzip）と、`file` / `od` による ET_EXEC・静的の確認結果、rustc の版、所要時間を記録する
+`scripts/build-guest-initrd.sh --with-runtime` の出力（`build-info.txt`）。2026-12-03、rustc 1.100.0、ホスト macOS arm64、リンカ rust-lld、feature は既定。ビルドを含む所要は約 20 秒。
 
 | 項目 | bytes |
 | ---- | ----- |
-| init | 未計測 |
-| cli | 未計測 |
-| supervisor | 未計測 |
-| cpio（無圧縮） | 未計測 |
-| initrd（gzip） | 未計測 |
+| init | 775,464 |
+| cli | 7,083,776 |
+| supervisor | 6,128,328 |
+| cpio（無圧縮） | 13,988,512 |
+| initrd（gzip） | 4,963,061 |
+
+- 3 個とも静的リンクの ET_EXEC（aarch64）で、スクリプトの検査を通った
+- 2026-11-13 の計測は `undefined symbol: renameat2` でリンクに失敗していた。core が `renameat2` を `syscall(2)` で発行する形に直して解消した（#4773）
+- 測り直すとき: `TMPDIR` をリポ外の領域に向け、`GUEST_INITRD_WITH_RUNTIME=1 scripts/build-guest-initrd.sh --output-dir <新規ディレクトリ>` を実行する
 
 ## 未決事項（判断事項）
 
-- initrd に入れるか、データディスクに置くか: 実測値が得られてから判断する（上の表が埋まるまで保留）
+- initrd に入れるか、データディスクに置くか: 実測値が得られてから判断する（上の表で値は得られた。判断は未了）
 - `--with-runtime` を既定にするか: 同上。それまでは opt-in で、既存の実機手順（`/init` だけの initrd）を変えない
-- ET_DYN（static-pie）になった場合: 現行の検査は PIE を拒否する。リンクが通った後に PIE と判定された場合は、非 PIE の指定（`-C relocation-model=static`）で通るかを先に確かめる
 
 ## 対象外（追跡先）
 

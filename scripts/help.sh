@@ -125,6 +125,8 @@ cat <<'EOF'
                                         fio ベンチスクリプトの自己テスト（REPAIR-12。実 fio 不要）
   fio-baseline-ratio-selftest         scripts/with-tools.sh jq scripts/fio-baseline-ratio-selftest.sh
                                         fio ベースライン比算出スクリプトの自己テスト（REPAIR-12。実 fio 不要）
+  fio-bind-compare-selftest           scripts/with-tools.sh jq scripts/bench/fio_bind_compare_selftest.sh
+                                        fio の fandhe / Docker 比較スクリプトの自己テスト（IO-8・REPAIR-12。Linux。実 Docker・fio 不要）
   startup-latency-selftest            scripts/with-tools.sh jq scripts/bench/startup_latency_selftest.sh
                                         起動時間計測スクリプトの自己テスト（REPAIR-12。実ランタイム不要）
   net-setup-timing-selftest           scripts/with-tools.sh jq scripts/bench/net_setup_timing_selftest.sh
@@ -143,7 +145,7 @@ cat <<'EOF'
                                         監視プロセス込みアイドル常駐メモリ回帰テストの自己テスト（TASK-47・CORE-7・REPAIR-12）
   supervisor-pss-selftest             scripts/bench/supervisor_pss_selftest.sh
                                         監視プロセス常駐メモリ計測スクリプトの自己テスト（TASK-158・SUP-2・REPAIR-12）
-  concurrent-memory-selftest          scripts/bench/concurrent_50_memory_selftest.sh
+  concurrent-memory-selftest          scripts/targets/concurrent-memory-selftest.sh
                                         50 コンテナ同時起動メモリ計測スクリプトの自己テスト（CORE-9・REPAIR-12。スタブ・疑似 /proc）
   supervisor-independence-selftest    scripts/verify-supervisor-independence-selftest.sh
                                         監視プロセス独立性実証スクリプトの自己テスト（SUP-5・REPAIR-12。スタブのみ）

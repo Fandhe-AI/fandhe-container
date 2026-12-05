@@ -25,7 +25,7 @@
 //!
 //! # 未対応（REPAIR-3: 実装済みを装わない）
 //!
-//! `uid=`・`gid=`・`%` 指定・`suid` / `dev` の許可・OCI `mounts[]` からの tmpfs への変換（TASK-29 追補。#1910 の判断で bind 以外は拒否のまま、tmpfs 等を受けるかは #2347 で判断待ち。bind は `BindMountSet`）。
+//! `uid=`・`gid=`・`%` 指定・`suid` / `dev` の許可・OCI `mounts[]` からの tmpfs への変換（TASK-29 追補。#1910 の判断で bind 以外は拒否のまま。暗黙の `/dev/shm` に一致する項目は start が読み飛ばすだけで変換しない〔#2347 の A-2・#4717〕。許可表に無い tmpfs は拒否のまま。bind は `BindMountSet`）。
 
 use crate::dev_mounts::ImplicitDevMount;
 use crate::oci_runtime::{CONFIG_MAX_PATH_BYTES, MountDestination};

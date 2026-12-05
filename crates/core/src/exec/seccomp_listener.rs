@@ -329,7 +329,8 @@ impl ListenerSender {
 pub(super) fn wait_readable(fd: BorrowedFd<'_>, deadline: Instant) -> Result<bool, SysError> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let ms = i32::try_from(remaining.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX);
+        // 切り捨てると最後の 1ms 未満を timeout 0 で空回りするため、切り上げる。
+        let ms = i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
         match sys::poll_readable(fd, ms) {
             Ok(true) => return Ok(true),
             Ok(false) => {

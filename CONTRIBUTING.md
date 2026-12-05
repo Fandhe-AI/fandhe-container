@@ -34,7 +34,7 @@ PR フローとレビュー基準は TASK-99（[#654](https://github.com/Fandhe-
 - CI の全必須チェックの通過
 - メンテナ（オーナー）1 名の承認
 
-AI レビュー（`ai-review` の Codex と Cursor Bugbot）は併用します。P0 の指摘は修正するまでマージしません。P1 の指摘は修正するか、対応が不要な理由をスレッドに書いて resolve してからマージします。優先度（P0・P1・P2）の定義は [AGENTS.md](./AGENTS.md)「優先度定義」を参照してください。
+AI レビュー（`ai-review` の Codex と Cursor Bugbot）は併用します。P0 の指摘は修正するまでマージしません。P1 の指摘も修正するまでマージできません（`ai-review` の gate が落ちます）。スレッドで理由を書いて resolve しても gate は通らず、次の push で判定し直されます。指摘しないと決めたことは、その判断を [AGENTS.md](./AGENTS.md) のオーナー判断として書く PR を先にマージして伝えます。優先度（P0・P1・P2）の定義は [AGENTS.md](./AGENTS.md)「優先度定義」を参照してください。
 
 レビューで見る観点は [AGENTS.md](./AGENTS.md)「レビュー観点」の観点集が正です。AI レビューも同じ観点集を読みます。AGENTS.md への変更はマージ後の次の PR から効きます。
 

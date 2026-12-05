@@ -1,0 +1,268 @@
+//! 入口 `open_backend_runtime` から `probe_backend_runtime` の最初の `ping` が、本物の plugin プロセスとの往復で
+//! 通ることの結合試験（PLUG-11・PLUG-2・REPAIR-4・REPAIR-12・#4705）。往復の記録（`plugin.call_once`）が入口に渡した
+//! 記録器へ入ることも照合する（#4690）。
+//!
+//! runtime directory の基底を既定の macOS の `TMPDIR`（`/private/var/folders/xx/<22 文字>/T`。56 バイト）と同じ
+//! 長さにする。都度起動の socket `<基底>/fandhe-container/oneshot-<pid>-<seq>.sock` は、その回の seq（最初は 0）
+//! なら `sun_path`（macOS 104・Linux 108 バイト）に収まるため、入口も最初の往復も通らなければならない
+//! （seq を u64 の最大桁にした架空の名前で先に断らない）。
+//!
+//! 入口は `XDG_DATA_HOME`・`PATH`・`XDG_RUNTIME_DIR` を読むため、親がこの試験バイナリ自身を環境を差し替えた子として
+//! 起動し（`set_var` を使わない）、子の `RESULT` 行を照合する。plugin は本試験バイナリの複製で、`PLUGIN_SOCKET_ENV`
+//! つきで起動されると `ping` に `pong` を返して終わる。plugin は引数なしで起動されるため libtest では動かせず、
+//! 独自 `main`（`harness = false`）にする。Linux と macOS で実行し、Windows は適用外。
+
+#[cfg(not(all(feature = "plugin", any(target_os = "linux", target_os = "macos"))))]
+fn main() {
+    println!(
+        "plugin_backend_probe_real: Linux and macOS with the plugin feature only, not applicable"
+    );
+}
+
+#[cfg(all(feature = "plugin", any(target_os = "linux", target_os = "macos")))]
+fn main() {
+    if let Some(sock) = std::env::var_os(fandhe_container_plugin::PLUGIN_SOCKET_ENV) {
+        imp::plugin_child(sock.into());
+    } else if std::env::var_os(imp::CHILD_ENV).is_some() {
+        imp::open_child();
+    } else {
+        imp::run();
+    }
+}
+
+/// 子の期限つき実行（REPAIR-5）。期限切れは子を kill・回収して `Err` にする共有補助。
+#[cfg(all(feature = "plugin", any(target_os = "linux", target_os = "macos")))]
+#[path = "support/reap.rs"]
+mod reap;
+
+#[cfg(all(feature = "plugin", any(target_os = "linux", target_os = "macos")))]
+mod imp {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
+    use fandhe_container_core::observability::{OpName, OpRecorder};
+    use fandhe_container_core::plugin_backend::{
+        BACKEND_PROBE_OP_NAME, BackendKind, BackendOpenOptions, PeerAuditTarget,
+        open_backend_runtime, probe_backend_runtime,
+    };
+    use fandhe_container_core::plugin_discovery::DiscoveryOptions;
+    use fandhe_container_core::plugin_trust::verify_plugin_dir;
+    use fandhe_container_core::traits::TraitError;
+    use fandhe_container_plugin::{
+        ControlMessage, JsonLinesPeerAuthObserver, RpcTimeout, RuntimeRequest, RuntimeResponse,
+        UdsStream, decode_message, encode_message,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    /// 入口と probe を行う子として起動されたことを示す環境変数。
+    pub const CHILD_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_BACKEND_PROBE_REAL_CHILD";
+    /// 既定の macOS の `TMPDIR` の正規化した長さ（`/private/var/folders/xx/<22 文字>/T`）。
+    const DEFAULT_MACOS_TMPDIR_LEN: usize = 56;
+    /// plugin の接続と読み書きの期限。
+    const IO_WITHIN: Duration = Duration::from_secs(5);
+    /// 子 1 回の期限（plugin の起動と 1 往復を含む。通常は 1 秒未満）。
+    const CHILD_WITHIN: Duration = Duration::from_secs(60);
+    /// 開くバックエンドのファイル名。
+    const FILE: &str = "fandhe-container-plugin-macos";
+
+    /// 監査の記録先（拒否は起きない前提のため件数を出すだけ）。
+    struct CountSink(std::sync::atomic::AtomicUsize);
+
+    impl AuditSink for CountSink {
+        fn record(&self, _record: &AuditRecord) -> Result<(), TraitError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// plugin の役: 1 回の `ping` の要求に同じ id の `pong` を返して終わる（終了コード 0）。
+    pub fn plugin_child(sock: PathBuf) {
+        let mut s = UdsStream::connect(&sock, IO_WITHIN, &mut JsonLinesPeerAuthObserver::new())
+            .expect("connect");
+        let t = RpcTimeout::new(IO_WITHIN).expect("timeout");
+        let req = s.read_frame(t).expect("read request");
+        let Ok(ControlMessage::Request {
+            id,
+            body: RuntimeRequest::Ping,
+        }) = decode_message::<RuntimeRequest>(&req)
+        else {
+            panic!("expected a ping request");
+        };
+        let reply: ControlMessage<RuntimeResponse> = ControlMessage::Response {
+            id,
+            body: RuntimeResponse::Pong,
+        };
+        s.write_frame(&encode_message(&reply).expect("encode"), t)
+            .expect("write response");
+    }
+
+    /// 子の本体: 入口と probe を 1 回ずつ呼び、結果と記録器の件数を `RESULT` 行で出す。
+    pub fn open_child() {
+        let sink = CountSink(std::sync::atomic::AtomicUsize::new(0));
+        let recorder = Arc::new(OpRecorder::new());
+        let mut warnings = Vec::new();
+        let opened = open_backend_runtime(
+            BackendKind::Macos,
+            BackendOpenOptions {
+                discovery: DiscoveryOptions::new(),
+                warnings: &mut warnings,
+                sink: &sink,
+                peer_audit: PeerAuditTarget::Unavailable,
+                recorder: Arc::clone(&recorder),
+            },
+        );
+        match opened {
+            Err(e) => println!("RESULT open err {:?} {:?}", e.kind(), e.code()),
+            Ok(runtime) => {
+                println!("RESULT open ok");
+                match probe_backend_runtime(&runtime, &recorder) {
+                    Ok(()) => println!("RESULT probe ok"),
+                    Err(e) => println!("RESULT probe err {:?} {:?}", e.kind(), e.code()),
+                }
+                let stats = recorder
+                    .snapshot_op(&OpName::new(BACKEND_PROBE_OP_NAME).expect("name"))
+                    .expect("recorded");
+                println!(
+                    "RESULT probe success={} failure={}",
+                    stats.success(),
+                    stats.failure()
+                );
+                // 入口が往復の記録先に同じ記録器を渡している（#4690）。
+                let call = recorder
+                    .snapshot_op(&OpName::new("plugin.call_once").expect("name"))
+                    .expect("recorded");
+                println!(
+                    "RESULT call success={} failure={}",
+                    call.success(),
+                    call.failure()
+                );
+            }
+        }
+        println!(
+            "RESULT audit {}",
+            sink.0.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    /// 削除するディレクトリの組（drop で削除）。
+    struct Cleanup(Vec<PathBuf>);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+    }
+
+    fn mkdir(p: &Path, mode: u32) {
+        fs::create_dir(p).expect("mkdir");
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// 信頼できる起点（Linux は `$HOME`、macOS は正規化した `temp_dir()`。#1865）。
+    fn trusted_base() -> PathBuf {
+        #[cfg(target_os = "linux")]
+        let base = PathBuf::from(std::env::var_os("HOME").expect("HOME must be set"));
+        #[cfg(target_os = "macos")]
+        let base = fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp_dir");
+        if let Err(e) = verify_plugin_dir(&base) {
+            panic!(
+                "PRECONDITION FAILED: fixture base {} is not trusted: {:?}",
+                base.display(),
+                e.kind()
+            );
+        }
+        base
+    }
+
+    /// 長さがちょうど [`DEFAULT_MACOS_TMPDIR_LEN`] バイトの 0700 の runtime directory の基底を作る。
+    fn runtime_base() -> PathBuf {
+        #[cfg(target_os = "linux")]
+        let parent = trusted_base();
+        #[cfg(target_os = "macos")]
+        let parent = PathBuf::from("/private/tmp");
+        let prefix = parent.join(format!("fc-ppr-{}-", std::process::id()));
+        let len = prefix.as_os_str().len();
+        assert!(
+            len < DEFAULT_MACOS_TMPDIR_LEN,
+            "PRECONDITION FAILED: runtime base prefix is {len} bytes, need < {DEFAULT_MACOS_TMPDIR_LEN}"
+        );
+        let mut s = prefix.into_os_string();
+        s.push("r".repeat(DEFAULT_MACOS_TMPDIR_LEN - len));
+        let run = PathBuf::from(s);
+        let _ = fs::remove_dir_all(&run);
+        mkdir(&run, 0o700);
+        assert_eq!(run.as_os_str().len(), DEFAULT_MACOS_TMPDIR_LEN);
+        run
+    }
+
+    /// PLUG-11・PLUG-2・REPAIR-4・#4705: 既定の macOS の `TMPDIR` と同じ長さの runtime directory で、入口が開き
+    /// 最初の `ping` が本物の plugin との往復で `pong` になる。probe と往復（`plugin.call_once`）の記録は成功 1 件ずつ。
+    pub fn run() {
+        let root = trusted_base().join(format!("fc-ppr-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let run = runtime_base();
+        let _cleanup = Cleanup(vec![root.clone(), run.clone()]);
+        let plugins = root.join("xdg/fandhe-container/plugins");
+        for d in [
+            root.clone(),
+            root.join("xdg"),
+            root.join("xdg/fandhe-container"),
+            plugins.clone(),
+            root.join("bin"),
+        ] {
+            mkdir(&d, 0o755);
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let copy = plugins.join(FILE);
+        fs::copy(&exe, &copy).expect("copy test binary");
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let digest: String = Sha256::digest(fs::read(&copy).expect("read copy"))
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let list = plugins.join("allowed-sha256sums");
+        fs::write(&list, format!("{digest}\n")).expect("write list");
+        fs::set_permissions(&list, fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.env_clear()
+            .env(CHILD_ENV, "1")
+            .env("XDG_DATA_HOME", root.join("xdg"))
+            .env("XDG_RUNTIME_DIR", &run)
+            .env("PATH", root.join("bin"));
+        let out = crate::reap::output_within(&mut cmd, CHILD_WITHIN)
+            .unwrap_or_else(|e| panic!("child: {e}"));
+        assert!(
+            out.status.success(),
+            "child failed: {:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<String> = String::from_utf8(out.stdout)
+            .expect("utf8 stdout")
+            .lines()
+            .filter_map(|l| l.strip_prefix("RESULT ").map(str::to_owned))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "open ok".to_owned(),
+                "probe ok".to_owned(),
+                "probe success=1 failure=0".to_owned(),
+                "call success=1 failure=0".to_owned(),
+                "audit 0".to_owned(),
+            ],
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        println!(
+            "plugin_backend_probe_real: first ping over a {DEFAULT_MACOS_TMPDIR_LEN}-byte runtime base ok"
+        );
+    }
+}

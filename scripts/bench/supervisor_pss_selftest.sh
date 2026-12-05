@@ -81,6 +81,24 @@ check "pid-not-target-exe" 3 "" --proc-root "$one" --pid 301
 check "pid-missing" 3 "" --proc-root "$one" --pid 999
 check "count-1-found" 0 "apportioned_pss_kb_median=600.0" --proc-root "$one" --count 1
 
+# 1b. 読んでいる途中で State が 1 文字短くなっても Uid 行を見落とさない（#5078）。行読みする実装では、Uid の直前の行を
+# 読んだ所で中身が縮み、次の行が id: から始まる。read を包み、そこで同じ inode の中身を書き換えて再現する。
+shift_="${root}/shift"
+mkproc "$shift_" 310 "$sup" 600 900
+export SHIFT_STATUS="$shift_/310/status" SHIFT_SHORT="$root/shift-short"
+{ printf 'State:\tR (running)\n'; cat "$SHIFT_STATUS"; } >"$SHIFT_SHORT"
+{ printf 'State:\tS (sleeping)\n'; tail -n +2 "$SHIFT_SHORT"; } >"$SHIFT_STATUS"
+# shellcheck disable=SC2162,SC2317,SC2329 # export -f で計測スクリプトの中から呼ばれる
+read() {
+  builtin read "$@" || return
+  case "${line:-}" in VmRSS:*) cp "$SHIFT_SHORT" "$SHIFT_STATUS" ;; esac
+}
+export -f read
+check "status-shifts-while-reading" 0 "process pid=310 name=${sup} pss_kb=600 rss_kb=900" --proc-root "$shift_" --pid 310 --interval 0
+unset -f read
+# 書き換えが起きていなければ、上の照合は何も確かめていない。
+if cmp -s "$SHIFT_SHORT" "$SHIFT_STATUS"; then pass "status-shifts-happened"; else fail "status-shifts-happened"; fi
+
 # 2. 按分（AC2）。3 個で 300 / 600 / 900
 three="${root}/three"
 mkproc "$three" 400 "$sup" 300 1

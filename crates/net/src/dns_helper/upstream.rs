@@ -747,6 +747,7 @@ impl QueryHandler for ForwardingHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns_helper::tests::recv_uninterrupted;
     use crate::dns_helper::{
         DnsHelperServer, DnsListenAddr, DnsName, MAX_INFLIGHT_DEFERRED, MAX_RESPONSE_GROWTH,
     };
@@ -1146,7 +1147,7 @@ mod tests {
         let pkt = query(0x7777, EXTERNAL, 1, 0);
         client.send_to(&pkt, addr).unwrap();
         let mut buf = [0u8; 600];
-        let (n, _) = client.recv_from(&mut buf).unwrap();
+        let (n, _) = recv_uninterrupted(&client, &mut buf).unwrap();
         assert!(
             n > pkt.len() + MAX_RESPONSE_GROWTH && n <= MAX_DATAGRAM_LEN,
             "reply {n} bytes"
@@ -1420,7 +1421,7 @@ mod tests {
         let t = Instant::now();
         fast.send_to(&query(0x0B0B, SVC_A, 1, 0), addr).unwrap();
         let mut buf = [0u8; 600];
-        let (n, _) = fast.recv_from(&mut buf).unwrap();
+        let (n, _) = recv_uninterrupted(&fast, &mut buf).unwrap();
         assert!(
             t.elapsed() < Duration::from_millis(500),
             "registry reply took {:?}",
@@ -1433,7 +1434,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let server = join.join().unwrap();
         assert!(t.elapsed() <= FORWARD_TOTAL_DEADLINE + Duration::from_millis(500));
-        let (n, _) = slow.recv_from(&mut buf).unwrap();
+        let (n, _) = recv_uninterrupted(&slow, &mut buf).unwrap();
         assert_eq!(&buf[..2], &[0x0A, 0x0A]);
         assert_eq!(
             (buf[3] & 0x0F, n),
@@ -1459,7 +1460,7 @@ mod tests {
         let mut buf = [0u8; 600];
         let mut ids = Vec::new();
         for _ in 0..MAX_INFLIGHT_DEFERRED {
-            let (_, _) = c.recv_from(&mut buf).unwrap();
+            let (_, _) = recv_uninterrupted(&c, &mut buf).unwrap();
             assert_eq!(buf[3] & 0x0F, 2, "SERVFAIL");
             ids.push(u16::from_be_bytes([buf[0], buf[1]]));
         }

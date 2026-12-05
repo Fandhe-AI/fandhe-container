@@ -44,6 +44,7 @@
 #   STUB_FAKE_ID=1: スタブ setpriv が降格後の `id -u/-g/-G` に 99999 を返す（降格の不一致の模擬）
 #   STUB_STATUS_UID: 疑似 /proc の supervisor の status に書く Uid（既定は実行中の uid。起動後の不一致の模擬）
 #   STUB_CGROUP: 疑似 /proc の supervisor の cgroup に書くパス（既定は期待どおりの user@<uid>.service 配下のスコープ）
+#   STUB_CPU_FS=<dir>: スコープの cgroup に cpu.stat を置き（子は配下の cgroup に入れる）、終了時に消す
 #   STUB_CGROUP_LEAK=1 と STUB_CGROUP_FS: スタブ systemd-run のスコープの cgroup ディレクトリを残す（残存報告の模擬）
 #   STUB_STATE_LOG: スタブ supervisor が受けた状態ルート（利用者所有の作業ディレクトリ配下）を追記するファイル
 #   STUB_SETPRIV_LOG / STUB_FD_LOG / STUB_ENV_DUMP: スタブの setpriv が受けた降格の引数、setpriv が受けた fd 3 以上、
@@ -205,7 +206,8 @@ trial="${rest%%-*}"; idx="${rest##*-}"
 if [ -n "${STUB_DIE_I:-}" ] && [ "$idx" = "$STUB_DIE_I" ]; then echo "stub: boom" >&2; exit 7; fi
 mode="${STUB_MODE:-ok}"
 child=""
-cleanup() { [ -z "$child" ] || kill "$child" 2>/dev/null || true; exit 0; }
+cpu_dir=""
+cleanup() { [ -z "$cpu_dir" ] || rm -rf -- "$cpu_dir"; [ -z "$child" ] || kill "$child" 2>/dev/null || true; exit 0; }
 if [ "$mode" = "ignoreterm" ]; then trap '' TERM; else trap cleanup TERM INT; fi
 record_child() { # この selftest が起動した sleep の pid と起動時刻を記録する
   [ -n "${STUB_PIDFILE:-}" ] || return 0
@@ -276,6 +278,13 @@ if [ -n "${FAKE_PROC:-}" ] && [ "$mode" != "hang" ]; then
     printf 'Groups:\t%s \n' "$(id -G)"
   } >>"$FAKE_PROC/$$/status"
   printf '0::%s\n' "${STUB_CGROUP:-/user.slice/user-$su.slice/user@$su.service/app.slice/${STUB_UNIT:-none}.scope${STUB_CGROUP_SUFFIX:-}}" >"$FAKE_PROC/$$/cgroup"
+  if [ -n "${STUB_CPU_FS:-}" ] && [ -n "$child" ]; then
+    read -r cg <"$FAKE_PROC/$$/cgroup"
+    printf '%s/container\n' "$cg" >"$FAKE_PROC/$child/cgroup"
+    cpu_dir="$STUB_CPU_FS${cg#0::}"
+    mkdir -p "$cpu_dir"
+    printf 'usage_usec 5000000\nuser_usec 1\n' >"$cpu_dir/cpu.stat"
+  fi
   [ -z "$child" ] || printf '%s \n' "$child" >"$FAKE_PROC/$$/task/$$/children"
   if [ -n "${STUB_GHOST:-}" ]; then
     # 実プロセスのない pid を木へ加える（起動時刻を記録できず、トークンも持たない = 帰属を証明できない）。
@@ -388,6 +397,36 @@ expect_eq "ok-behavior" "CORE-9,SUP-1" "$(jq -r '.behavior | join(",")' "$out")"
 expect_eq "ok-no-path-leak" 0 "$(grep -c -F "$work" "$out" || true)"
 expect_eq "ok-no-residual" 0 "$(alive_stub_count)"
 
+# --- 1b. 終わったプロセスの /proc を読んでも、スクリプトごと終わらず「読めない」として呼び出し側へ返る（#5069。bash 5.2） ---
+read_proc_src="$(sed -n '/^read_proc() {/,/^}/p' "$target")"
+gone="$("$bash_bin" -c "set -euo pipefail
+${read_proc_src}
+probe() { read_proc \"\$1\" || return 1; }
+if probe \"\$1\"; then echo readable; else echo unreadable; fi" _ "$work/no-such-pid/status" 2>&1 || true)"
+expect_eq "read-proc-gone" unreadable "$gone"
+
+# --- 1c. children の無いカーネルで、status を読む途中に State が縮んでも子を見落とさない（#5078） ---
+# 行読みする実装では、Pid 行を読んだ所で中身が縮み、次の行が Pid: から始まって子が抜ける。同じ inode を書き換えて再現する。
+shift_proc="$work/shift-proc"
+mkdir -p "$shift_proc/100/task/100" "$shift_proc/101"
+printf 'State:\tS (sleeping)\nPid:\t100\nPPid:\t1\n' >"$shift_proc/100/status"
+printf 'State:\tS (sleeping)\nPid:\t101\nPPid:\t100\n' >"$shift_proc/101/status"
+printf 'State:\tR (running)\nPid:\t101\nPPid:\t100\n' >"$work/shift-short"
+ln_children_src="$(sed -n '/^ln_children() {/,/^}/p' "$target")"
+shifted="$("$bash_bin" -c "set -euo pipefail
+${read_proc_src}
+${ln_children_src}
+proc=\"\$1\" short=\"\$2\"
+read() {
+  builtin read \"\$@\" || return
+  case \"\${line:-}\" in Pid:*101) cat \"\$short\" >\"\$proc/101/status\" ;; esac
+}
+ln_children 100
+echo \"\${children[*]}\"" _ "$shift_proc" "$work/shift-short" 2>&1 || true)"
+expect_eq "ln-children-status-shifts" 101 "$shifted"
+# 書き換えが起きていなければ、上の照合は何も確かめていない。
+expect_eq "ln-children-status-shifted" "$(cat "$work/shift-short")" "$(cat "$shift_proc/101/status")"
+
 # --- 2. 出力が check-bench-regression.sh のスキーマと互換 ---
 cat >"$work/baseline.json" <<'JSON'
 {
@@ -465,6 +504,21 @@ expect_has "startup-incomplete-stderr" "$errf" "startup-incomplete: trial=1 star
 expect_has "startup-incomplete-id" "$errf" "id=fc-bench50-1-3"
 expect_has "startup-incomplete-log-tail" "$errf" "stub: boom"
 expect_eq "startup-incomplete-no-residual" 0 "$(alive_stub_count)"
+
+# --- 6b. --failure-log: 失敗した回だけ、全コンテナのログを 1 つの新規ファイルへ写す（#5063） ---
+STUB_NO_ENVIRON=1 STUB_GHOST=1 run_fake --count 2 --trials 1 --failure-log "$work/failed.log"
+expect_eq "failure-log-exit1" 1 "$rc"
+expect_eq "failure-log-has-every-container" 2 "$(grep -c '^FCSUP1 OK ' "$work/failed.log")"
+expect_has "failure-log-id" "$work/failed.log" "fc-bench50-1-2.log"
+expect_eq "failure-log-tmpdir-removed" "" "$(find "$(sed -n 's/^==> \(.*\)\/[^/]* <==$/\1/p' "$work/failed.log" | head -n 1)" 2>/dev/null)"
+echo keep >"$work/failed.log"
+STUB_NO_ENVIRON=1 STUB_GHOST=1 run_fake --count 2 --trials 1 --failure-log "$work/failed.log"
+expect_eq "failure-log-exists-exit1" 1 "$rc"
+expect_has "failure-log-exists-stderr" "$errf" "cannot write --failure-log"
+expect_eq "failure-log-exists-unchanged" keep "$(cat "$work/failed.log")"
+run_fake --count 2 --trials 1 --failure-log "$work/success.log"
+expect_eq "failure-log-success-exit0" 0 "$rc"
+expect_eq "failure-log-success-absent" absent "$([ -e "$work/success.log" ] && echo present || echo absent)"
 
 # --- 7. --min-procs 未達（子を作らない launcher）→ exit 1。期限は短く ---
 start=$SECONDS
@@ -848,6 +902,39 @@ done
 STUB_CGROUP_SUFFIX="/fc-runtime" run_fake --count 2 --trials 1
 expect_eq "scope-fc-runtime-leaf-exit0" 0 "$rc"
 
+# --- 12u2. アイドル時の CPU 使用量（--idle-window） ---
+# 計測スクリプトの `sleep 1`（計測区間）だけ、疑似の cpu.stat を CPU_STEP・デーモンの utime を 1 tick 進める。
+sleep() {
+  command sleep "$@"
+  [ "$1" = 1 ] && [ -n "${CPU_STEP:-}" ] || return 0
+  local c v
+  while IFS= read -r c; do
+    read -r _ v <"$c"
+    printf 'usage_usec %s\nuser_usec 1\n' "$((v + CPU_STEP))" >"$c"
+  done < <(find "$FANDHE_CONCURRENT_MEMORY_SELFTEST_CGROUP_FS" -name cpu.stat)
+  for c in "$FAKE_PROC"/50000[12]/stat; do
+    [ ! -f "$c" ] || sed -i "s/ 100 50 / 101 50 /; s/ 7777\$/ ${CPU_START:-7777}/" "$c"
+  done
+}
+export -f sleep
+# 子の cgroup はスコープの配下なので足さない: 5 スコープ * 10000 usec * 2 秒
+STUB_CPU_FS="$work/cgfs" CPU_STEP=10000 run_fake --count 5 --trials 1 --idle-window 2
+expect_eq "idle-own-exit0" 0 "$rc"
+expect_eq "idle-own-values" "100000,0,5" "$(jq -r '.trial_results[0].idle_cpu | [.usage_usec, .daemon_usec, .cgroup_count] | join(",")' "$out")"
+expect_eq "idle-own-window" true "$(jq '.trial_results[0].idle_cpu.window_usec | . >= 2000000 and . < 20000000' "$out")"
+# 経過時間は /proc/uptime（10 ms 刻み）から取る。壁時計（1 usec 刻み）なら端数が出る
+expect_eq "idle-own-window-uptime" 0 "$(jq '.trial_results[0].idle_cpu.window_usec % 10000' "$out")"
+expect_has "idle-own-counted" "$out" '"counted": "cpu.stat usage_usec of every cgroup'
+jq '.trial_results[0].idle_cpu' "$out" >"$work/idle.json"
+STUB_CPU_FS="$work/cgfs" CPU_STEP=-1 run_fake --count 2 --trials 1 --idle-window 1
+expect_eq "idle-own-decrease-exit1" 1 "$rc"
+expect_has "idle-own-decrease-stderr" "$errf" "reason=idle-cpu-unavailable"
+expect_eq "idle-own-decrease-stdout-empty" 0 "$(wc -c <"$out")"
+run_fake --count 2 --trials 1 --idle-window 1
+expect_eq "idle-own-unreadable-exit1" 1 "$rc"
+run_fake --count 2 --trials 1
+expect_eq "idle-own-off-by-default" null "$(jq '.trial_results[0].idle_cpu' "$out")"
+
 # --- 12v. 環境変数は許可リストだけを降格後へ渡す（root の HOME・PATH・秘密情報を持ち込まない） ---
 rm -f "$work"/envdump.*
 SECRET_SENTINEL=leak-me HOME=/nonexistent-root-home PATH="$PATH:/opt/extra-root-path" STUB_ENV_DUMP="$work/envdump" run_target --count 2 --trials 1
@@ -1098,6 +1185,7 @@ expect_eq "arg-output-ancestor-sticky-accepted" 3 "$r"
 expect_has "arg-output-ancestor-sticky-reaches-prereq" "$errf" "unsupported-os: only Linux is supported"
 expect_rc2 "arg-output-dotdot" "${base[@]}" --output "$work/oreal/../oreal/o.json"
 expect_rc2 "arg-min-procs-one" "${base[@]}" --min-procs 1
+expect_rc2 "arg-idle-window-range" "${base[@]}" --idle-window 601
 expect_rc2 "arg-bad-id-prefix" "${base[@]}" --id-prefix 'A;b'
 
 # --help は 0
@@ -1134,12 +1222,13 @@ dkstub="$work/stub-docker"
 st="$STUB_DK_DIR"
 cmd="${1:-}"
 shift || true
-mkproc() { # <pid> <comm> <ppid> <pss 表記> <rss 用の数値> <children>
+mkproc() { # <pid> <comm> <ppid> <pss 表記> <rss 用の数値> <children> <cgroup>
   mkdir -p "$FAKE_PROC/$1/task/$1"
   printf '%s\n' "$2" >"$FAKE_PROC/$1/comm"
   printf 'Name: %s\nPPid:\t%s\nVmRSS: %s kB\n' "$2" "$3" "$(($5 * 2))" >"$FAKE_PROC/$1/status"
   if [ -z "${STUB_DK_NO_SMAPS:-}" ]; then printf 'Rss: 1 kB\nPss: %s kB\n' "$4" >"$FAKE_PROC/$1/smaps_rollup"; fi
   printf '%s \n' "$6" >"$FAKE_PROC/$1/task/$1/children"
+  printf '0::%s\n' "$7" >"$FAKE_PROC/$1/cgroup"
 }
 case "$cmd" in
   image)
@@ -1208,8 +1297,8 @@ case "$cmd" in
       stxt="$sp"
       if [ -n "${STUB_DK_ZERO_PSS:-}" ]; then v=0; sp=0; vtxt=0; stxt=0; fi
       if [ -n "${STUB_DK_BAD_PSS:-}" ]; then vtxt="$STUB_DK_BAD_PSS"; fi
-      mkproc "$shim" "${STUB_DK_SHIM_COMM:-containerd-shim}" 1 "$stxt" "$sp" "$init"
-      mkproc "$init" sleep "$shim" "$vtxt" "$v" ""
+      mkproc "$shim" "${STUB_DK_SHIM_COMM:-containerd-shim}" 1 "$stxt" "$sp" "$init" /system.slice/containerd.service
+      mkproc "$init" sleep "$shim" "$vtxt" "$v" "" "/system.slice/docker-$idx.scope"
       printf '%s %s' "$shim" "$init" >"$st/c/$id/pids"
     fi
     [ "${STUB_DK_NO_CIDFILE_I:-}" = "$idx" ] || printf '%s' "$id" >"$cidfile"
@@ -1270,6 +1359,8 @@ dk_reset() {
     printf 'Name: %s\nVmRSS: %s kB\n' "$comm" "$((pss * 2))" >"$work/fake/$pid/status"
     printf 'Rss: 1 kB\nPss: %s kB\n' "$pss" >"$work/fake/$pid/smaps_rollup"
     : >"$work/fake/$pid/task/$pid/children"
+    printf '0::/system.slice/%s.service\n' "${comm/dockerd/docker}" >"$work/fake/$pid/cgroup"
+    printf '%s (%s) S 1 0 0 0 0 0 0 0 0 0 100 50 0 0 0 0 1 0 7777\n' "$pid" "$comm" >"$work/fake/$pid/stat"
   done
 }
 run_dk() { # <計測スクリプトへの引数...>
@@ -1325,6 +1416,20 @@ rc2=0
 expect_eq "dk-bench-regression-schema-compat" 0 "$rc2"
 cp "$out" "$work/dk-ok.json"
 unset STUB_DK_INIT_BY_TRIAL
+
+# --- D1b. アイドル時の CPU 使用量: shim は containerd と同じ cgroup なので 2 + コンテナ 2 = 4 cgroup。デーモンは 1 tick ずつ ---
+for c in docker.service containerd.service docker-1.scope docker-2.scope; do
+  mkdir -p "$work/cgfs/system.slice/$c"
+  printf 'usage_usec 5000000\n' >"$work/cgfs/system.slice/$c/cpu.stat"
+done
+CPU_STEP=100000 run_dk --count 2 --trials 1 --idle-window 1
+expect_eq "idle-dk-exit0" 0 "$rc"
+expect_eq "idle-dk-values" "400000,$((2 * 1000000 / $(getconf CLK_TCK))),4" "$(jq -r '.trial_results[0].idle_cpu | [.usage_usec, .daemon_usec, .cgroup_count] | join(",")' "$out")"
+CPU_STEP=100000 CPU_START=8888 run_dk --count 2 --trials 1 --idle-window 1
+expect_eq "idle-dk-daemon-restart-exit1" 1 "$rc"
+expect_has "idle-dk-daemon-restart-stderr" "$errf" "reason=idle-cpu-unavailable"
+expect_eq "idle-dk-daemon-restart-no-residual" 0 "$(dk_remaining)"
+rm -rf -- "$work/cgfs/system.slice"
 
 # --- D2. 既定 --count は 50（50/50 起動）。デーモン 2500 + 50 * (100 + 1000) ---
 run_dk --trials 1 --timeout 60
@@ -1588,6 +1693,37 @@ expect_report_rc2 "report-docker-daemon-count-zero" "$work/own-ok.json" "$work/d
 # 試行の pss_total_kb は整数（kB）に限る。1 試行目（最小値 5500）を 5500.5 にしても中央値 10500 は変わらない
 jq '.trial_results[0].pss_total_kb = 5500.5' "$work/own-ok.json" >"$work/own-frac.json"
 expect_report_rc2 "report-own-total-fraction" "$work/own-frac.json" "$work/dk-ok.json"
+# idle_cpu（CPU 使用量）の型・範囲・欠け。daemon_usec > usage_usec は刻みの差で起こりうるため受ける
+for side in own dk; do
+  jq --slurpfile i "$work/idle.json" '.trial_results[].idle_cpu = $i[0]' "$work/$side-ok.json" >"$work/$side-idle.json"
+done
+jq '.trial_results[0].idle_cpu |= (.usage_usec = 0 | .daemon_usec = 10000)' "$work/dk-idle.json" >"$work/dk-idle-tick.json"
+run_report --own-result "$work/own-idle.json" --docker-result "$work/dk-idle-tick.json"
+expect_eq "report-idle-exit0" 0 "$rc"
+expect_eq "report-idle-kept" 100000 "$(jq '.results.own.trial_results[2].idle_cpu.usage_usec' "$out")"
+while IFS='|' read -r name edit; do
+  jq ".trial_results[1] |= ($edit)" "$work/own-idle.json" >"$work/own-idle-bad.json"
+  expect_report_rc2 "report-own-idle-$name" "$work/own-idle-bad.json" "$work/dk-idle.json"
+  jq ".trial_results[1] |= ($edit)" "$work/dk-idle.json" >"$work/dk-idle-bad.json"
+  expect_report_rc2 "report-docker-idle-$name" "$work/own-idle.json" "$work/dk-idle-bad.json"
+done <<'CASES'
+window-zero|.idle_cpu.window_usec = 0
+window-negative|.idle_cpu.window_usec = -1
+window-fraction|.idle_cpu.window_usec = 1.5
+usage-negative|.idle_cpu.usage_usec = -1
+usage-fraction|.idle_cpu.usage_usec = 0.5
+usage-string|.idle_cpu.usage_usec = "1"
+usage-missing|del(.idle_cpu.usage_usec)
+daemon-negative|.idle_cpu.daemon_usec = -1
+daemon-null|.idle_cpu.daemon_usec = null
+cgroup-count-zero|.idle_cpu.cgroup_count = 0
+counted-other|.idle_cpu.counted = "other"
+null|.idle_cpu = null
+trial-missing|del(.idle_cpu)
+CASES
+expect_report_rc2 "report-idle-own-only" "$work/own-idle.json" "$work/dk-ok.json"
+expect_has "report-idle-own-only-stderr" "$errf" "idle_cpu is present in only one of own and docker"
+expect_report_rc2 "report-idle-docker-only" "$work/own-ok.json" "$work/dk-idle.json"
 cat "$work/own-ok.json" "$work/own-ok.json" >"$work/own-two.json"
 expect_report_rc2 "report-two-json-values" "$work/own-two.json" "$work/dk-ok.json"
 printf 'not json' >"$work/own-garbage.json"

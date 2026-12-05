@@ -323,6 +323,19 @@ macro_rules! libc_const_eq {
     };
 }
 
+/// ioctl の要求番号を musl の `libc` と照合する。musl の `Ioctl` は `c_int` で `_IOR` の値が負になるため、
+/// 符号なし 32 bit を経て自前の `u64` へ広げる。
+#[cfg(all(test, target_env = "musl", target_arch = "aarch64"))]
+macro_rules! libc_musl_ioctl_eq {
+    ($name:ident) => {{
+        const LIB: libc::c_int = libc::$name;
+        assert!(
+            super::$name == LIB as u32 as u64,
+            concat!("libc mismatch: ", stringify!($name))
+        );
+    }};
+}
+
 /// x86_64・aarch64 の `consts` が持つ番号以外の定数を `libc` と照合する一覧（#1848）。両 arch の
 /// `consts::libc_abi` から展開し、`super::` はその arch の `consts`、`libc::` はそのターゲットの `libc`
 /// を指す（他 arch の値は流用しない）。
@@ -341,9 +354,8 @@ macro_rules! libc_const_eq {
 /// - `LINUX_CAPABILITY_VERSION_3`（include/uapi/linux/capability.h の `_LINUX_CAPABILITY_VERSION_3`）
 ///
 /// 環境（`target_env`）で `libc` の型が変わる `Ioctl` 型（`NS_GET_*`・`TIOCGPTN`・`TIOCSPTLCK`）・
-/// `RLIMIT_*`・`PTRACE_CONT` は gnu に限って照合する。musl は `libc` の型が `c_int` で、
-/// `TIOCGPTN`（0x8004_5430）が負の値になるため、`as` の読み替えで通さず対象外とする
-/// （core は musl 向けに CI でビルドしない）。
+/// `RLIMIT_*`・`PTRACE_CONT` は、gnu と aarch64 musl の節に分けて照合する（x86_64 musl は対象外。
+/// `docs/design/ffi-libc-check.md`「musl の扱い」）。
 #[cfg(test)]
 macro_rules! libc_consts_checks {
     () => {
@@ -520,9 +532,7 @@ macro_rules! libc_consts_checks {
             libc_const_eq!(EAFNOSUPPORT, i32, c_int);
             libc_const_eq!(ECONNREFUSED, i32, c_int);
         };
-        // `libc` の型が環境で変わる定数は gnu に限る（`libc::Ioctl` = `c_ulong`、`RLIMIT_*` = `c_uint`、
-        // `PTRACE_CONT` = `c_uint`、`BINDERFS_SUPER_MAGIC` は gnu・uclibc にだけある。musl は `c_int` で
-        // `TIOCGPTN` が負になるため対象外）。
+        // `libc` の型が環境で変わる定数（gnu は `Ioctl` = `c_ulong`、`RLIMIT_*`・`PTRACE_CONT` = `c_uint`）。
         #[cfg(target_env = "gnu")]
         const _: () = {
             use libc::{c_long, c_uint, c_ulong};
@@ -555,6 +565,39 @@ macro_rules! libc_consts_checks {
             libc_const_eq!(RLIMIT_NICE, i32, c_uint);
             libc_const_eq!(RLIMIT_RTPRIO, i32, c_uint);
             libc_const_eq!(RLIMIT_RTTIME, i32, c_uint);
+        };
+        // aarch64 musl（`SIOC*` 以外は `c_int`）。`BINDERFS_SUPER_MAGIC` は musl の `libc` に無く対象外。
+        #[cfg(all(target_env = "musl", target_arch = "aarch64"))]
+        const _: () = {
+            use libc::{c_int, c_ulong};
+            libc_musl_ioctl_eq!(NS_GET_USERNS);
+            libc_const_eq!(SIOCGIFFLAGS, u64, c_ulong);
+            libc_const_eq!(SIOCSIFFLAGS, u64, c_ulong);
+            libc_musl_ioctl_eq!(NS_GET_PARENT);
+            libc_musl_ioctl_eq!(NS_GET_NSTYPE);
+            libc_musl_ioctl_eq!(NS_GET_OWNER_UID);
+            libc_musl_ioctl_eq!(TIOCGPTN);
+            libc_musl_ioctl_eq!(TIOCSPTLCK);
+            libc_musl_ioctl_eq!(TIOCSCTTY);
+            libc_musl_ioctl_eq!(TIOCGWINSZ);
+            libc_musl_ioctl_eq!(TIOCSWINSZ);
+            libc_const_eq!(PTRACE_CONT, i64, c_int);
+            libc_const_eq!(RLIMIT_CPU, i32, c_int);
+            libc_const_eq!(RLIMIT_FSIZE, i32, c_int);
+            libc_const_eq!(RLIMIT_DATA, i32, c_int);
+            libc_const_eq!(RLIMIT_STACK, i32, c_int);
+            libc_const_eq!(RLIMIT_CORE, i32, c_int);
+            libc_const_eq!(RLIMIT_RSS, i32, c_int);
+            libc_const_eq!(RLIMIT_NPROC, i32, c_int);
+            libc_const_eq!(RLIMIT_NOFILE, i32, c_int);
+            libc_const_eq!(RLIMIT_MEMLOCK, i32, c_int);
+            libc_const_eq!(RLIMIT_AS, i32, c_int);
+            libc_const_eq!(RLIMIT_LOCKS, i32, c_int);
+            libc_const_eq!(RLIMIT_SIGPENDING, i32, c_int);
+            libc_const_eq!(RLIMIT_MSGQUEUE, i32, c_int);
+            libc_const_eq!(RLIMIT_NICE, i32, c_int);
+            libc_const_eq!(RLIMIT_RTPRIO, i32, c_int);
+            libc_const_eq!(RLIMIT_RTTIME, i32, c_int);
         };
     };
 }
@@ -732,6 +775,8 @@ mod consts {
     pub const AT_EMPTY_PATH: i64 = 0x1000;
     // include/uapi/linux/fcntl.h の `AT_EXECVE_CHECK`（Linux 6.14+。全アーキテクチャ共通）。
     pub const AT_EXECVE_CHECK: i64 = 0x10000;
+    // arch/x86/entry/syscalls/syscall_64.tbl の `renameat2`。
+    pub const SYS_RENAMEAT2: ArchSysNo = ArchSysNo::new(316);
     // arch/x86/entry/syscalls/syscall_64.tbl の `memfd_create`。
     pub const SYS_MEMFD_CREATE: ArchSysNo = ArchSysNo::new(319);
     // include/uapi/linux/memfd.h の `MFD_CLOEXEC`・`MFD_ALLOW_SEALING`・`MFD_EXEC`（6.3+。全アーキテクチャ共通）。
@@ -942,7 +987,7 @@ mod consts {
     ///
     /// 値の読み出しは既存の `ArchSysNo::get` と試験専用の `SyscallNumber::raw` だけを使い、
     /// 型の保証（対応外 arch では番号を取り出せない）は変えない。名前は小文字化で `libc` の
-    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。29 件すべて照合）。
+    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。30 件すべて照合）。
     /// 対象外: 対応外 arch の `consts` と `seccomp_notify` の対応外側は `ArchSysNo::UNSUPPORTED` で
     /// 番号を持たず、照合する値が無い（#1619）。x32・ILP32 は `target_pointer_width = "64"` の cfg で
     /// 対応外（`libc` の x32 の番号は `__X32_SYSCALL_BIT` 付きで別物）。
@@ -972,6 +1017,7 @@ mod consts {
             assert!(nr(super::SYS_PIDFD_SEND_SIGNAL) == libc::SYS_pidfd_send_signal);
             assert!(nr(super::SYS_PIDFD_OPEN) == libc::SYS_pidfd_open);
             assert!(nr(super::SYS_EXECVEAT) == libc::SYS_execveat);
+            assert!(nr(super::SYS_RENAMEAT2) == libc::SYS_renameat2);
             assert!(nr(super::SYS_MEMFD_CREATE) == libc::SYS_memfd_create);
             assert!(nr(super::SYS_LANDLOCK_CREATE_RULESET) == libc::SYS_landlock_create_ruleset);
             assert!(nr(super::SYS_LANDLOCK_ADD_RULE) == libc::SYS_landlock_add_rule);
@@ -1173,6 +1219,8 @@ mod consts {
     pub const AT_EMPTY_PATH: i64 = 0x1000;
     // include/uapi/linux/fcntl.h の `AT_EXECVE_CHECK`（Linux 6.14+。全アーキテクチャ共通）。
     pub const AT_EXECVE_CHECK: i64 = 0x10000;
+    // include/uapi/asm-generic/unistd.h の `__NR_renameat2`（x86_64 の 316 を流用しない）。
+    pub const SYS_RENAMEAT2: ArchSysNo = ArchSysNo::new(276);
     // include/uapi/asm-generic/unistd.h の `__NR_memfd_create`（aarch64 は asm-generic 表を使う）。
     pub const SYS_MEMFD_CREATE: ArchSysNo = ArchSysNo::new(279);
     // include/uapi/linux/memfd.h の `MFD_CLOEXEC`・`MFD_ALLOW_SEALING`・`MFD_EXEC`（6.3+。全アーキテクチャ共通）。
@@ -1379,7 +1427,7 @@ mod consts {
     ///
     /// 値の読み出しは既存の `ArchSysNo::get` と試験専用の `SyscallNumber::raw` だけを使い、
     /// 型の保証（対応外 arch では番号を取り出せない）は変えない。名前は小文字化で `libc` の
-    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。29 件すべて照合）。
+    /// `SYS_<name>` と 1 対 1 に対応する（名前違いなし。30 件すべて照合）。
     /// 対象外: 対応外 arch の `consts` と `seccomp_notify` の対応外側は `ArchSysNo::UNSUPPORTED` で
     /// 番号を持たず、照合する値が無い（#1619）。x32・ILP32 は `target_pointer_width = "64"` の cfg で
     /// 対応外（`libc` の x32 の番号は `__X32_SYSCALL_BIT` 付きで別物）。
@@ -1409,6 +1457,7 @@ mod consts {
             assert!(nr(super::SYS_PIDFD_SEND_SIGNAL) == libc::SYS_pidfd_send_signal);
             assert!(nr(super::SYS_PIDFD_OPEN) == libc::SYS_pidfd_open);
             assert!(nr(super::SYS_EXECVEAT) == libc::SYS_execveat);
+            assert!(nr(super::SYS_RENAMEAT2) == libc::SYS_renameat2);
             assert!(nr(super::SYS_MEMFD_CREATE) == libc::SYS_memfd_create);
             assert!(nr(super::SYS_LANDLOCK_CREATE_RULESET) == libc::SYS_landlock_create_ruleset);
             assert!(nr(super::SYS_LANDLOCK_ADD_RULE) == libc::SYS_landlock_add_rule);
@@ -1549,6 +1598,7 @@ mod consts {
     pub const SYS_EXECVEAT: ArchSysNo = ArchSysNo::UNSUPPORTED;
     pub const AT_EMPTY_PATH: i64 = 0;
     pub const AT_EXECVE_CHECK: i64 = 0;
+    pub const SYS_RENAMEAT2: ArchSysNo = ArchSysNo::UNSUPPORTED;
     pub const SYS_MEMFD_CREATE: ArchSysNo = ArchSysNo::UNSUPPORTED;
     pub const MFD_CLOEXEC: u32 = 0;
     pub const MFD_ALLOW_SEALING: u32 = 0;
@@ -1912,15 +1962,6 @@ unsafe extern "C" {
     fn chmod(path: *const core::ffi::c_char, mode: u32) -> i32;
     // SAFETY（宣言そのものの妥当性）: `int unlinkat(int dirfd, const char *path, int flags)`。
     fn unlinkat(dirfd: i32, path: *const core::ffi::c_char, flags: i32) -> i32;
-    // SAFETY（宣言そのものの妥当性）: `int renameat2(int olddirfd, const char *oldpath, int newdirfd,
-    // const char *newpath, unsigned int flags)`（glibc 2.28 以降・musl 1.2.6 以降。出典: musl `WHATSNEW`）。
-    fn renameat2(
-        olddirfd: i32,
-        oldpath: *const core::ffi::c_char,
-        newdirfd: i32,
-        newpath: *const core::ffi::c_char,
-        flags: u32,
-    ) -> i32;
     // SAFETY（宣言そのものの妥当性）: `int fstatfs(int fd, struct statfs *buf)`。構造体は下の
     // [`StatFs`]（arch 別に個別定義）で、カーネルが書く 120 バイトを確保する。
     fn fstatfs(fd: i32, buf: *mut StatFs) -> i32;
@@ -4843,17 +4884,11 @@ pub(crate) fn open_path_nofollow_at(
 /// 上の 2 つの呼び出し側はどちらの原因でも同じく fail-closed に倒し、`EINVAL` では分岐しない（分岐するのは
 /// `ENOENT`・`EEXIST` だけ）。原因は errno のまま報告される。`SysError` は crate 全体で網羅 `match` されており、
 /// variant の追加は影響が広い。呼び出し側が原因ごとに扱いを変える必要が出た時点で追加する。
-/// #2165 で再確認した結果も同じで、見送った。`RENAME_NOREPLACE` は本関数内の固定値で外からフラグを渡す経路は無く、musl は
-/// リンク時の前提（下記）で、`EINVAL` の実行時の原因としては扱わない。再検討するのは、`EINVAL` で扱いを変える呼び出し側が
-/// 現れたとき、musl で本 crate をリンクする crate が加わったとき、フラグを外から渡す API を足すとき（SEC-1・OCI-4）。
+/// #2165 で再確認した結果も同じで、見送った。`RENAME_NOREPLACE` は本関数内の固定値で外からフラグを渡す経路は無い。
+/// 再検討するのは、`EINVAL` で扱いを変える呼び出し側が現れたとき、フラグを外から渡す API を足すとき（SEC-1・OCI-4）。
 ///
-/// # リンクの前提
-///
-/// `renameat2` は glibc 2.28 以降・musl 1.2.6 以降のシンボルで、それより古い libc ではリンク時にシンボル未解決
-/// エラーになる（実行時の未定義動作ではない）。`extern` 宣言の `// SAFETY` コメントと同じ前提。musl の版は
-/// musl の `WHATSNEW`（1.2.6 の新機能に「renameat2 interface」）と `src/linux/renameat2.c` を追加したコミット
-/// 05ce67fea99c（2024-05-23）で確認した。現状 musl ターゲットで本 crate をリンクする crate は無く、ビルドで検査
-/// された前提ではない。
+/// libc の `renameat2` ではなく `syscall(2)` で発行する。Rust 同梱の musl の `libc.a` にラッパーが無く、
+/// `aarch64-unknown-linux-musl` でリンクできないため（#4773・MAC-4）。
 pub(crate) fn rename_noreplace_at(
     old_dir: BorrowedFd<'_>,
     old: &CStr,
@@ -4867,17 +4902,20 @@ pub(crate) fn rename_noreplace_at(
     ensure_single_component(new)?;
     // include/uapi/linux/fs.h の `RENAME_NOREPLACE`（全アーキテクチャ共通）。
     const RENAME_NOREPLACE: u32 = 1;
+    let nr = consts::SYS_RENAMEAT2.get()?;
     // SAFETY: `old`・`new` は NUL 終端の借用で呼び出しの間生存し、上で 1 要素と検証済み（各 dirfd 直下の 1 エントリ
     // だけが対象になり、中間要素の symlink は辿られない）。`old_dir`・`new_dir` は生存中の
     // `BorrowedFd`。flags は `RENAME_NOREPLACE` のみで、改名先を置き換えない。副作用は 1 要素の改名のみで、
-    // ポインタは保持されない。
+    // ポインタは保持されない。可変長引数は register 幅（`i64` / ポインタ）で渡し、カーネルは int / unsigned int の
+    // 引数の下位 32 bit を読む。
     let rc = unsafe {
-        renameat2(
-            old_dir.as_raw_fd(),
+        ffi_syscall!(
+            nr,
+            i64::from(old_dir.as_raw_fd()),
             old.as_ptr(),
-            new_dir.as_raw_fd(),
+            i64::from(new_dir.as_raw_fd()),
             new.as_ptr(),
-            RENAME_NOREPLACE,
+            i64::from(RENAME_NOREPLACE),
         )
     };
     if rc == -1 { Err(last_error()) } else { Ok(()) }
@@ -5793,10 +5831,9 @@ const PIDFD_SIGNAL_PROCESS_GROUP: i64 = 1 << 2;
 /// `repr(transparent)` の `i64`、`libc` は `c_long`。`size_of`・`align_of` で照合)、`SockFprog.filter` の
 /// `*const`(`libc` は `*mut`。レイアウトは同じ)。
 ///
-/// `target_env = "gnu"` に限るもの: `ioctl`(musl の `request` は `int`)・`prlimit`(musl の `resource` は `int`)・
-/// `renameat2`・`StatFs.f_flags` の位置(`libc` の gnu の `statfs` の非公開 `f_spare` の先頭。出典は glibc
-/// `sysdeps/unix/sysv/linux/bits/statfs.h` で、`f_frsize` の直後 = 80)。core は musl 向けに CI でビルドしないため
-/// musl は未照合のまま残る。
+/// `target_env = "gnu"` に限るもの: `ioctl`・`prlimit` の関数型(理由は `gnu_fns` のコメント)。
+/// `StatFs.f_flags` の位置は gnu では非公開の `f_spare` の先頭(glibc `sysdeps/unix/sysv/linux/bits/statfs.h` で
+/// `f_frsize` の直後 = 80)、musl では公開フィールドと照合する。
 ///
 /// 対象外の構造体(`libc` 0.2.189 に対応物が無い。一次情報は Linux v6.12 の uapi ヘッダ):
 /// - `CapUserHeader`・`CapUserData`: include/uapi/linux/capability.h(supervisor の #1840 と同じ扱い)
@@ -6144,29 +6181,16 @@ mod libc_abi {
     #[cfg(feature = "exec-test-support")]
     const _: extern "C" fn(c_int) = super::sigterm_exit_handler;
 
-    // gnu に限るもの。musl は `ioctl` の `request` が `int`、`prlimit` の `resource` が `int` で型が違い、
-    // core は musl 向けに CI でビルドしないため未照合(読み替えで通さない)。
+    // musl は原型が glibc と違うため関数型を照合しない。LP64 では引数の受け渡しが一致する。
+    // - `ioctl`: `request` は musl が `int`、自前が `u64`。同じ整数レジスタで渡り、musl は下位 32 bit を読む(cmd は 32 bit)
+    // - `prlimit`: `resource` は musl も自前も `int` 幅。`rlimit` は `RLimit64` と同じ配置(構造体の照合)
     #[cfg(target_env = "gnu")]
     mod gnu_fns {
-        use super::{c_char, c_int, c_ulong};
+        use super::{c_int, c_ulong};
         use core::mem::size_of;
 
         const _: unsafe extern "C" fn(c_int, c_ulong, ...) -> c_int = super::super::ioctl;
         const _: unsafe extern "C" fn(c_int, c_ulong, ...) -> c_int = libc::ioctl;
-        const _: unsafe extern "C" fn(
-            c_int,
-            *const c_char,
-            c_int,
-            *const c_char,
-            libc::c_uint,
-        ) -> c_int = super::super::renameat2;
-        const _: unsafe extern "C" fn(
-            c_int,
-            *const c_char,
-            c_int,
-            *const c_char,
-            libc::c_uint,
-        ) -> c_int = libc::renameat2;
 
         // `prlimit`: 自前は `resource: i32`・`*const RLimit64`。`libc` は `__rlimit_resource_t`(`c_uint`)と
         // `rlimit`(`prlimit64` は `rlimit64`)。幅・整列は同じ(`size_of` と構造体の照合)で、型の綴りの違い。
@@ -7202,13 +7226,6 @@ pub(crate) fn directory_nofollow_nonblock_open_flags() -> Option<i32> {
     consts::SUPPORTED.then_some(consts::O_NONBLOCK | consts::O_NOFOLLOW | consts::O_DIRECTORY)
 }
 
-/// `O_PATH | O_NOFOLLOW`。最終要素を副作用なく固定するための値。
-///
-/// `crate::open_flags` が呼ぶ。対応外アーキテクチャでは `None`（fail-closed）。`unsafe` を含まない。
-pub(crate) fn path_nofollow_open_flags() -> Option<i32> {
-    consts::SUPPORTED.then_some(consts::O_PATH | consts::O_NOFOLLOW)
-}
-
 /// 自プロセスの実効 uid。
 pub(crate) fn effective_uid() -> u32 {
     // SAFETY: 引数なし・常に成功する副作用のない syscall。
@@ -7382,6 +7399,7 @@ mod tests {
             consts::SYS_PIDFD_SEND_SIGNAL,
             consts::SYS_PIDFD_OPEN,
             consts::SYS_EXECVEAT,
+            consts::SYS_RENAMEAT2,
             consts::SYS_MEMFD_CREATE,
             consts::SYS_LANDLOCK_CREATE_RULESET,
             consts::SYS_LANDLOCK_ADD_RULE,
@@ -7398,7 +7416,7 @@ mod tests {
             consts::SYS_KEXEC_LOAD,
         ];
         let errors: Vec<_> = numbers.iter().map(|n| n.get().err()).collect();
-        assert_eq!(errors, vec![Some(SysError::Unsupported); 25]);
+        assert_eq!(errors, vec![Some(SysError::Unsupported); 26]);
     }
 
     /// CORE-5・TASK-39.1: Landlock 関連定数の固定値照合（arch ごとに個別定義した値の誤り検出）。
@@ -8094,7 +8112,6 @@ mod tests {
         assert_eq!(nofollow_nonblock_open_flags(), Some(0o404_000));
         assert_eq!(nonblock_open_flag(), Some(0o4_000));
         assert_eq!(directory_nofollow_nonblock_open_flags(), Some(0o604_000));
-        assert_eq!(path_nofollow_open_flags(), Some(0o10_400_000));
         assert_eq!(
             (EPERM, ENOENT, EACCES, ENOTDIR, EINVAL, ELOOP),
             (1, 2, 13, 20, 22, 40)
@@ -9070,7 +9087,6 @@ mod tests {
         assert_eq!(nofollow_nonblock_open_flags(), Some(0o104_000));
         assert_eq!(nonblock_open_flag(), Some(0o4_000));
         assert_eq!(directory_nofollow_nonblock_open_flags(), Some(0o144_000));
-        assert_eq!(path_nofollow_open_flags(), Some(0o10_100_000));
         assert_eq!(
             (EPERM, ENOENT, EACCES, ENOTDIR, EINVAL, ELOOP),
             (1, 2, 13, 20, 22, 40)
@@ -10159,7 +10175,7 @@ mod tests {
             Err(DeviceNodeError::NotCharDevice { mode }) => mode & 0o170_000,
             other => panic!("{path}: unexpected result: {other:?}"),
         };
-        assert_eq!(kind("/"), 0o040_000);
+        assert_eq!(kind("/dev"), 0o040_000);
         let exe = std::env::current_exe().expect("current_exe");
         assert_eq!(kind(exe.to_str().expect("utf8 path")), 0o100_000);
     }
@@ -10198,14 +10214,11 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn open_o_path(path: &str) -> OwnedFd {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let flags = path_nofollow_open_flags().expect("supported arch");
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(path)
-            .expect("open O_PATH")
-            .into()
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::path::Path::new(path);
+        let dir = std::fs::File::open(path.parent().expect("parent")).expect("open parent");
+        let name = CString::new(path.file_name().expect("name").as_bytes()).expect("name");
+        open_path_nofollow_at(dir.as_fd(), &name).expect("open O_PATH")
     }
 
     /// 実機前提テストの子側であることを示す環境変数。

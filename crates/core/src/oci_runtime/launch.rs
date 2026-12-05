@@ -932,6 +932,15 @@ pub trait LaunchedProcess: Send {
         None
     }
 
+    /// [`Self::wait`] を呼ぶべきとき（終了など）に読める fd の組。空でなければ、監視はどれかが読めるまで周期的に
+    /// `wait` を呼ばなくてよい（SUP-1）。
+    ///
+    /// 既定は空。`wait` の中で進める仕事のどれかを fd で知らせられない実装も空にする。
+    #[cfg(target_os = "linux")]
+    fn wait_event_fds(&self) -> Vec<BorrowedFd<'_>> {
+        Vec::new()
+    }
+
     /// コンテナの stdout / stderr の読み取り側を 1 回だけ取り出す（TASK-164 追補・#1471・SUP-7・SUP-1）。
     ///
     /// supervisor が起動・再起動のたびに呼び、行単位捕捉へ渡す。2 回目以降と、出力を捕捉しない実装は `None`
@@ -1271,6 +1280,10 @@ impl LaunchedProcess for ContainerChildProcess {
         self.child.pidfd()
     }
 
+    fn wait_event_fds(&self) -> Vec<BorrowedFd<'_>> {
+        self.child.pidfd().into_iter().collect()
+    }
+
     fn launch_isolation(&self) -> Option<&crate::launch_isolation::LaunchIsolationRecord> {
         self.launch_isolation.as_ref()
     }
@@ -1453,6 +1466,16 @@ pub trait ProcessLauncher: Send + Sync {
     /// 既定は `None`。ラッパー実装は必ず内側へ転送すること(転送しないと start が固定せず、本番 launcher は自身の起動
     /// オプションと spec の食い違いを `FailedPrecondition` で拒否する。拒否側へ倒れるので安全だが、起動できない)。
     fn pod_shm_source(&self) -> Option<&PodShmSource> {
+        None
+    }
+
+    /// 暗黙の供給済みマウント（`/proc`・`/dev`・`/dev/pts`・`/dev/shm`）のその起動での供給（OCI-4・SEC-1・#4717）。start が
+    /// fork より前に `mounts[]` の該当項目を許可表で照合し、収まるものを読み飛ばす（何も載せない）。本番の launch の
+    /// Landlock の規則生成も、受けた項目はルールを作らず読み飛ばす（#4718）。
+    ///
+    /// 既定は `None`（何も受けず、該当項目は bind の検証が `UNIMPLEMENTED` で拒否する。fail-closed）。ラッパー実装は
+    /// 必ず内側へ転送すること（転送しないと runc 既定の config が拒否される。拒否側へ倒れるので安全だが、起動できない）。
+    fn implicit_mount_supply(&self) -> Option<super::ImplicitSupply> {
         None
     }
 

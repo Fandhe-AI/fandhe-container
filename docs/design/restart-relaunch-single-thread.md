@@ -52,8 +52,8 @@ core の本番 launcher（`ProductionLauncher`、`LaunchMode::SelfBounded`）は
   これを記録の読み直しとして扱う（`stop_delete`）。client は `ECONNREFUSED`・`ENOENT` を再試行する。
 - 再 launch 中に取り消しが期限に達したときは、取り消し専用の文言の `Timeout` を返す（#3973）。`ContainerRunning` にしないのは、
   期限切れの時点では新しいプロセスが動いているか分からないため（2026-11-05 オーナー判断）。利用者は `list` で確かめて `stop` をやり直す。
-- accept の poll 間隔（100ms）が停止の待ちに載り得る。restart レイテンシ（SUP-3 の中央値 100ms）の実測は #491（人間担当）で、
-  短縮や起床の仕組みはその結果を見て判断する。
+- 受付スレッドは停止の合図ですぐ起きるため、accept の poll 間隔は停止の待ちに載らない（#5082）。restart レイテンシ
+  （SUP-3 の中央値 100ms）の実測は #491（人間担当）。
 
 ## 判断: `legacy_tiocsti` の警告を再出力しない
 
@@ -68,5 +68,5 @@ supervisor 側は初回 start の要約 1 回だけにし、再 launch ごとの
 - `on-failure`・`always` の再起動ストーム抑制（指数バックオフ）は既存の残余のまま。
 - 実機（Linux 6.12 以上）での確認は `crates/supervisor/tests/supervisor_bin_real.rs` のシナリオ C（`--restart on-failure:1`）。
   本記録の作成時点のローカル環境には user manager が無く未実行で、CI の `platform-ci`（ubuntu）で確認する。
-- 再評価: poll 間隔が #491 の実測で問題になったとき、healthcheck の定期実行の停止が期限内に終わらず再 launch が止まる事象が実測で出たとき（#2953 で結線済み）、core が launch の単一スレッド要求を
+- 再評価: healthcheck の定期実行の停止が期限内に終わらず再 launch が止まる事象が実測で出たとき（#2953 で結線済み）、core が launch の単一スレッド要求を
   変更したとき。

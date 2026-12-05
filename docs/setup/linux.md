@@ -6,7 +6,7 @@ fandhe-container の実行ファイル（CLI・supervisor・特権ランチャ�
 - タスク: TASK-171 追補（#1721）・#2068。`start` の解決規則は TASK-79 追補（#1718）、`fandhe-container setup` はステップ `privileged-launcher-install` として rootful の手順を表示する（実行はしない。#1722）
 - 設計: [privilege-separation.md](../design/privilege-separation.md) の「インストールスクリプト」
 
-> 未検証の注記（REPAIR-3）: rootful の手順は `scripts/install-privileged-launcher.sh` の自己テスト（スタブのみ・root 不要）で確かめたもので、root での実機実行と検証は未実施である（#538・#539）。rootless の手順は CLI の結合試験（symlink 経由の `start`）に基づくが、実機での手順全体の通し確認は未実施である。rootless の範囲写像（subuid / subgid）の実機確認も未実施である（#1621）。rootless の `start` は supervisor が core の本番 launcher で起動するが（#1819）、委譲 cgroup の準備を含む実機での確認は未実施である（#2062）。rootful の `start` は CLI の実体の隣にある `fandhe-container-launcher` を選んで起動するが（#2442）、ランチャー経由の本物の systemd-run・file capability・`setsid` を通す実機での確認は未実施である（#538・#539）。root（uid 0）で対象 ID が存在し `start` が権限モデルの検査に到達した場合は、`PERMISSION_DENIED`（終了コード 6）の恒久拒否で終わる（#2241 の決定 D1 A・#4709）。LDAP / sssd の環境での所有者名の解決と、ambient capability つきの構成で `getent` の子に capability が渡らないことも実機では未確認である（手順書は [subid-nss-ambient-getent.md](../verification/subid-nss-ambient-getent.md)・#2637）。
+> 未検証の注記（REPAIR-3）: rootful の手順は `scripts/install-privileged-launcher.sh` の自己テスト（スタブのみ・root 不要）で確かめたもので、root での実機実行と検証は未実施である（#538・#539）。rootless の手順は CLI の結合試験（symlink 経由の `start`）に基づくが、実機での手順全体の通し確認は未実施である。rootless の範囲写像（subuid / subgid）の実機確認も未実施である（#1621）。rootless の `start` は supervisor が core の本番 launcher で起動するが（#1819）、委譲 cgroup の準備を含む実機での確認は未実施である（#2062）。rootful のインストールでは、非 root の呼び出し元で、CLI の実体の隣に信頼できる `fandhe-container-launcher`（root か呼び出し元の所有・group / other 書き込み不可・実行ビットつきの通常ファイル）があるときに限り、`start` がランチャーを選んで起動するが（#2442。uid 0 の呼び出し元はランチャーの選択より前に `privilege_gate` が拒否する）、ランチャー経由の本物の systemd-run・file capability・`setsid` を通す実機での確認は未実施である（#538・#539）。root（uid 0）で対象 ID が存在し `start` が権限モデルの検査に到達した場合は、`PERMISSION_DENIED`（終了コード 6）の恒久拒否で終わる（#2241 の決定 D1 A・#4709）。LDAP / sssd の環境での所有者名の解決と、ambient capability つきの構成で `getent` の子に capability が渡らないことも実機では未確認である（手順書は [subid-nss-ambient-getent.md](../verification/subid-nss-ambient-getent.md)・#2637）。
 
 ## 配置の規則
 
@@ -18,6 +18,19 @@ fandhe-container の実行ファイル（CLI・supervisor・特権ランチャ�
 
 - CLI と supervisor は起動契約（`FCSUP1`）の版が揃っている必要がある。別々の版を混ぜない
 - `PATH` 上に symlink を置いて起動してもよい。CLI は `/proc/self/exe` の解決結果（実体のパス）を見るため、symlink の置き場所ではなく実体のディレクトリの supervisor を使う。`PATH` 探索・環境変数・引数による上書きは無い
+
+## root（uid 0）のままでは start できない
+
+uid 0（real / effective / saved / fs のどれかが 0）のままの `start` は、権限モデルの検査に到達すると
+`PERMISSION_DENIED`（終了コード 6）で拒否される。未実装ではなく意図した恒久的な拒否である
+（SEC-5・CORE-6・#2241 の決定 D1 A・#4709）。
+
+- 理由: user namespace を作らずホスト root のまま動かすと、コンテナ内 root がホスト root そのものになり、
+  非特権 UID への写像（SEC-5）が効かないため
+- 代替: 非 root の利用者で起動する。既定は下の rootless。権限の昇格が要る構成では、下の rootful の手順で
+  特権ランチャー（SUP-14）を置き、CLI は非 root のまま実行する（ランチャーは uid を 0 にしない）
+- root で `fandhe-container doctor` を実行すると、user scope・ID 写像・ランチャーの検査を省いた通知
+  （`*_CHECK_SKIPPED_AS_ROOT`）だけを出す
 
 ## rootful（インストールスクリプト）
 
@@ -161,3 +174,35 @@ fandhe-container-plugin-cri --socket <PATH> \
 - ストリーミングには TLS も認証も無い。URL に含まれる使い捨てトークン（単回使用・有効期間 60 秒）が唯一の認可なので、公開するときはファイアウォール等でアクセス元を kubelet に限るなど前段の守りを必ず置く
 - 外部公開で待ち受けたときは、起動時に stderr へ警告の 1 行（`cri_streaming_external_exposure`）を出す
 - 設計は `docs/design/cri-streaming-server.md`
+
+## plugin の許可済みハッシュ一覧（PLUG-11）
+
+plugin は、自分のスコープの許可済みハッシュ一覧に sha256 が載っているときだけ起動する（設計は [plugin-hash-allowlist.md](../design/plugin-hash-allowlist.md)、2026-11-13 に #2231 で承認）。
+
+> 現状（REPAIR-3）: Linux の CLI は plugin を起動しないため、一覧を読まない。一覧の読み込みと照合は core に実装済み（#4670・#4671）で、Linux で一覧を使う最初の経路は supervisor による `fandhe-container-plugin-net` の起動である。その bin の雛形は #4673、起動前の検証と一覧の照合は #4725 で、どちらも未実装。下の手順は、それらが入ったときに使う一覧の作り方である。
+
+- 置き場所（固定。フラグ・環境変数・`--root` で変える経路は無い）:
+  - system: `/usr/libexec/fandhe-container/plugins/allowed-sha256sums`
+  - user: `$XDG_DATA_HOME/fandhe-container/plugins/allowed-sha256sums`（`XDG_DATA_HOME` が絶対パスのときだけ。無ければ `~/.local/share/fandhe-container/plugins/allowed-sha256sums`）
+- 照合はスコープごと: system の plugin は system の一覧、user の plugin は user の一覧だけで照合する。`PATH` 探索で見つかった候補は登録の前に除く
+- 形式: `sha256sum` の出力の行。ラベル（ファイル名）部分は照合に使わない
+- 一覧ファイルも plugin と同じ所有者・モード・祖先の検査を受ける
+- 載せる対象は、そのスコープに置く plugin の bin（`fandhe-container-plugin-net` を含む。#3207 の D13-1 (A)）
+
+system スコープの例（root が要る。fandhe-container は実行しない）:
+
+```bash
+sha256sum /usr/libexec/fandhe-container/plugins/fandhe-container-plugin-net \
+  | sudo tee -a /usr/libexec/fandhe-container/plugins/allowed-sha256sums
+```
+
+user スコープの例（`XDG_DATA_HOME` を使わない場合）:
+
+```bash
+sha256sum ~/.local/share/fandhe-container/plugins/fandhe-container-plugin-net \
+  >> ~/.local/share/fandhe-container/plugins/allowed-sha256sums
+```
+
+- bin を差し替えたら、一覧から古い行を消してから新しい行を足す（古い行が残ると、差し替え前の bin も通る）
+- 一覧は呼び出しごとに読み直し、キャッシュしない
+- 一覧が無ければどの plugin も拒否し、読めない・信頼できない・形式が不正なら誤りで止まる。macOS の CLI では、それぞれ `plugin hash allowlist is missing`（`FAILED_PRECONDITION`・5）と `plugin hash allowlist is untrusted or malformed`（`PERMISSION_DENIED`・6）を出す

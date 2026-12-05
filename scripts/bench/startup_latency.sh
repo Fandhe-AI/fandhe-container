@@ -290,6 +290,13 @@ target=""
 output=""
 seen_opts=" "
 
+# 計測中に壁時計が変更されたか。単調時計の経過 <mono> を、壁時計の経過の下限 <t0>-<t1>（単調時計を
+# 読む 2 点の内側）と上限 <w0>-<w1>（外側）の間に収まるかで照合する。2 つの時計を読む間に CPU を
+# 取られた時間は上下限の幅に入るので、時計の変更とは数えない。引数: <w0> <t0> <t1> <w1> <mono>
+wall_clock_changed() {
+  [ "$5" -lt $(($3 - $2 - CLOCK_TOLERANCE_US)) ] || [ "$5" -gt $(($4 - $1 + CLOCK_TOLERANCE_US)) ]
+}
+
 # 値付きオプションの重複・値欠落を検出する（exit 2）。
 take_value() {
   local opt="$1"
@@ -594,6 +601,7 @@ last_collector_pids=()
 # query_state で state の復帰直後（収集の完了待ちの前）に取った時刻。実行開始の観測点に使う。
 state_wall_us=0
 state_mono_us=0
+state_wall_end_us=0
 
 # 収集プロセス（run_rt が起動する、本スクリプトの直接の子）。ランタイムの出力をパイプで受け、
 # 先頭 LOG_MAX_KIB KiB だけをファイルへ書き、残りは EOF まで読み捨てる。書き手（ランタイムと
@@ -814,6 +822,7 @@ query_state() {
   # 観測点は state の復帰直後に取る（下の収集の完了待ちを区間に含めない）。
   state_wall_us="$(wall_us)"
   state_mono_us="$(mono_us)"
+  state_wall_end_us="$(wall_us)"
   flush_us=$((timeout_secs * 1000000))
   # 出力（stdout の JSON と、不存在判定に使う stderr）を読む前に収集の完了を待つ。上限内に
   # 終わらなければ出力が不完全になり得るので失敗として扱う（fail-closed。124 は維持する）。
@@ -1251,7 +1260,7 @@ trap 'on_signal 129' HUP
 #       （own 実装では Running の記録の観測で、execve のずれ込みは別。冒頭の CLI 経由の誤差を参照）
 #       （state 1 回分の所要時間を含み、Docker 比では own に不利な側へ偏る）。
 measure_once() {
-  local id="$1" t0 t1 ts t2 m0 m2 deadline wall_total mono_total diff
+  local id="$1" t0 t1 ts t2 w0 w2 m0 m2 deadline wall_total mono_total
   # create 前に state を照会する（計測区間外）。存在を示せば create せずに中止する
   # （既存コンテナとの衝突を分かりやすく報告するため。安全性は finish_container が
   # create 未成功の ID に破壊的操作を送らないことで担保する）。
@@ -1266,6 +1275,7 @@ measure_once() {
     err "container-id-in-use" "container $id already exists; refusing to touch it"
     return 1
   fi
+  w0="$(wall_us)"
   m0="$(mono_us)"
   t0="$(wall_us)"
   # create が途中まで進んでから失敗・タイムアウトしても特権リソースが残り得るため、
@@ -1305,6 +1315,7 @@ measure_once() {
     rt_deadline_us=""
     t2="$state_wall_us"
     m2="$state_mono_us"
+    w2="$state_wall_end_us"
     # 期限は照会完了時刻で判定する。running / stopped を観測した照会でも、完了が期限を
     # 過ぎていれば --timeout 内に観測できなかった計測として失敗にする（成功結果に混ぜない）。
     # 照会が時間切れ（124）になった場合も同じ扱いにする。
@@ -1329,13 +1340,11 @@ measure_once() {
     fi
   done
   # 壁時計の区間を単調時計と照合する。順序が逆転している、または全体の経過が単調時計と
-  # CLOCK_TOLERANCE_US を超えて食い違う場合は、計測中に時計が変更されたとみなし、この回の
+  # 食い違う場合（wall_clock_changed）は、計測中に時計が変更されたとみなし、この回の
   # 値を結果に使わずに失敗にする（中央値・ベンチ比較を壊さない）。
   wall_total=$((t2 - t0))
   mono_total=$((m2 - m0))
-  diff=$((wall_total - mono_total))
-  [ "$diff" -lt 0 ] && diff=$((-diff))
-  if [ "$t1" -lt "$t0" ] || [ "$ts" -lt "$t1" ] || [ "$t2" -lt "$ts" ] || [ "$diff" -gt "$CLOCK_TOLERANCE_US" ]; then
+  if [ "$t1" -lt "$t0" ] || [ "$ts" -lt "$t1" ] || [ "$t2" -lt "$ts" ] || wall_clock_changed "$w0" "$t0" "$t2" "$w2" "$mono_total"; then
     err "clock-changed" "wall clock changed during the measurement of $id (wall ${wall_total}us vs monotonic ${mono_total}us); result discarded"
     return 1
   fi
@@ -1351,12 +1360,14 @@ measure_once() {
 # oci モードの区間（create 直前から実行開始の観測まで）とは異なる（冒頭「モード」参照）。
 # 失敗（run の非ゼロ終了・タイムアウト・時計の変更）は非ゼロを返し、後始末は cleanup が担う。
 measure_once_docker() {
-  local id="$1" cidfile="$2" m0 m1 t0 t1 wall_total mono_total diff run_rc=0
+  local id="$1" cidfile="$2" m0 m1 t0 t1 w0 w1 wall_total mono_total run_rc=0
+  w0="$(wall_us)"
   m0="$(mono_us)"
   t0="$(wall_us)"
   dk_run "$tmpdir/run-$seq_no.log" "$cidfile" "$id" || run_rc=$?
   t1="$(wall_us)"
   m1="$(mono_us)"
+  w1="$(wall_us)"
   if [ "$run_rc" -ne 0 ]; then
     err "docker-run-failed" "docker run failed or timed out for $id (exit $run_rc)"
     show_log "$tmpdir/run-$seq_no.log"
@@ -1364,9 +1375,7 @@ measure_once_docker() {
   fi
   wall_total=$((t1 - t0))
   mono_total=$((m1 - m0))
-  diff=$((wall_total - mono_total))
-  [ "$diff" -lt 0 ] && diff=$((-diff))
-  if [ "$t1" -lt "$t0" ] || [ "$diff" -gt "$CLOCK_TOLERANCE_US" ]; then
+  if [ "$t1" -lt "$t0" ] || wall_clock_changed "$w0" "$t0" "$t1" "$w1" "$mono_total"; then
     err "clock-changed" "wall clock changed during the measurement of $id (wall ${wall_total}us vs monotonic ${mono_total}us); result discarded"
     return 1
   fi

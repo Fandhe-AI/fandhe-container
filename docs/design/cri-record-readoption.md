@@ -229,6 +229,7 @@ CORE-10 への当てはめ（CORE-10 の目標 0.136 秒、Linux の Docker 0.29
 1. 保持役を再起動をまたいで生かすか（2026-11-19 にオーナーが (b) で確定）
    - (a) supervisor と同じ `systemd-run --user --scope` で切り離して起動し、pidfd・starttime・ns の素性照合で再採用する。#2838 の「直接の子・zombie で pid 固定」と H2（#2874）の修正が要る。#2874 は open なので、採るなら H2 の前に設計を改める
    - (b) #2838 のまま。再起動後は NotReady で、kubelet が pod を作り直す
+   - (a) は採らない（2026-11-13 のオーナー判断・#4635）。pid の再利用・starttime の照合・boot id の記録が要り、攻撃面が増えるため。boot id も記録しない。再起動後の保持役の素性は診断と終了済みの確認だけに使う。(a) を採る場合は別 issue で、#2941（`network_owned`・`pod_netns` の永続）と整合させて再設計する
    - (b) で確定した。pid を共有する pod（[pod-namespace-holder.md](pod-namespace-holder.md)「pid の共有」）は、plugin-cri の停止で pod-init ごと即座に止まることも受け入れた
 2. `ContainerConfig` の `command`・`args` も記録から除くか（推奨は envs だけ除く）
 3. インスタンスロックの導入（推奨）

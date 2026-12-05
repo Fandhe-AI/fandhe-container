@@ -412,6 +412,32 @@ if run_case observed_vals 0 normal "109000 101000 102000 103000 104000 105000" -
 fi
 STUB_DELAY=""
 
+# --- 壁時計と単調時計の照合（#5105） ---
+# BASH_ENV で本体だけに DEBUG trap を入れ、CLOCK_AT で始まるコマンドの直前に CLOCK_DO を 1 回実行する。
+# 挟めたことは記録で確かめる（本体の変更で空振りしたら失敗する）。
+cat >"${root}/clock.bash" <<'CLOCK'
+if [[ "$0" == */measure-restart-latency.sh ]]; then
+  trap 'case "$BASH_COMMAND" in "$CLOCK_AT"*) trap - DEBUG; echo hit >"$CLOCK_LOG"; eval "$CLOCK_DO" ;; esac' DEBUG
+fi
+CLOCK
+clock_case() { # <名前> <期待終了コード> <CLOCK_AT> <CLOCK_DO>
+  BASH_ENV="${root}/clock.bash" CLOCK_AT="$3" CLOCK_DO="$4" CLOCK_LOG="${root}/$1.hit" \
+    run_case "$1" "$2" normal "101000" --trials 1 --warmup 0 --timeout 10 || true
+  if [ -s "${root}/$1.hit" ]; then pass "$1: injected"; else fail "$1: not injected"; fi
+}
+# 2 つの時計を読む間に CPU を取られただけなら、時計の変更とみなさない（区間の始めと終わり）。
+clock_case clock_stall_start 0 'end_cs=' 'sleep 0.1'
+# shellcheck disable=SC2016 # 本体のコマンドの文字列（展開させない）
+clock_case clock_stall_end 0 't1="$REPLY_US"' 'sleep 0.1'
+# 計測中に壁時計が本当に進む・戻るときは結果を捨てる（t0 を読んだ後の読み取りを 1 秒ずらす）。
+# shellcheck disable=SC2016 # 本体の中で展開する
+clock_step='now_us() { local t="$EPOCHREALTIME"; t="${t/[.,]/}"; REPLY_US=$((10#$t + CLOCK_STEP_US)); }'
+for step in 1000000 -1000000; do
+  CLOCK_STEP_US="$step" clock_case "clock_step_${step}" 1 'sig_rc=0' "$clock_step"
+  if grep -qF "clock changed during trial 1" "${root}/clock_step_${step}.err"; then pass "clock_step_${step}: reported"; else fail "clock_step_${step}: message missing"; fi
+  if [ -s "${root}/clock_step_${step}.out" ]; then fail "clock_step_${step}: result published"; else pass "clock_step_${step}: no result published"; fi
+done
+
 # state.json の pid が launcher の孫プロセスでも同一性確認が成立する（祖先の起動時刻と取り違えない）
 run_case deep 0 deep "101000 101000" --trials 2 --warmup 0 --timeout 10 || true
 

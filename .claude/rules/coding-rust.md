@@ -40,7 +40,12 @@
   - 条件不備はレビューで P0 として扱う
 - `sys` モジュールの外の `unsafe`（境界処理であっても）・性能目的の `unsafe` など事前承認の範囲外のものは、従来どおり 1 件ずつユーザー承認を得る（未承認は P0）。承認の記録の置き場所（当該 `// SAFETY:` コメントに承認コメントへのリンク）は AGENTS.md「`unsafe`/FFI」の行が正本
 - syscall 番号・構造体レイアウトのアーキテクチャ差（x86_64 / aarch64）は `cfg(target_arch = ...)` で扱い、定数を流用しない
-- `libc` との機械照合（#1318 の判断。`libc` は dev-dependencies のみ）が入っている crate の `sys` に新しい宣言（定数・`#[repr(C)]` 構造体・`extern "C"` 関数）を足す PR では、同じ PR で照合も足す。`libc` に対応物が無い場合（カーネル ABI の構造体を直接使う箇所など）はその理由をコメントに書く。照合を導入済みの crate（各 crate の `Cargo.toml` の dev-dependencies の `libc` と `sys` の `libc_abi` で確かめられる）では本規則が効く。未導入の crate には、その crate へ照合を入れる issue（#1837 の子。例: crates/gpu は #2989）が済んでから効く。適用済み crate の一覧の正は `docs/design/ffi-libc-check.md`「適用状況」
+- `libc` との機械照合（#1318 の判断。`libc` は dev-dependencies のみ）が入っている crate の `sys` に新しい宣言（定数・`#[repr(C)]` 構造体・`extern "C"` 関数）を足す PR では、同じ PR で照合も足す。`libc` に対応物が無い場合（カーネル ABI の構造体を直接使う箇所など）はその理由をコメントに書く。照合を導入済みの crate（各 crate の `Cargo.toml` の dev-dependencies の `libc` と `sys` の `libc_abi` で確かめられる）では本規則が効く。未導入の crate には、その crate へ照合を入れる issue（#1837 の子。例: crates/plugin-cri は #3301）が済んでから効く。適用済み crate の一覧の正は `docs/design/ffi-libc-check.md`「適用状況」
+- `sys` の外に uapi 定数を足す PR でも、同じ PR で `libc` との照合を足す（#4667・2026-11-13 のオーナー判断〔#3216 の判断事項 2〕。形は crates/net の #3102）
+  - 「`sys` の外」: その crate の `src/` のうち、`src/sys.rs`・`src/sys/` 配下以外のモジュール（例: crates/net の `netlink.rs`・`nftables_batch.rs`）
+  - 「uapi 定数」: カーネルの uapi ヘッダ（`include/uapi/`）や C ライブラリのヘッダが定める値を写した定数（メッセージ型・属性型・フラグ・ioctl 番号・構造体の長さなど）。自前の方針値・上限（`MAX_*`・バッファ長）は含まない
+  - 照合は宣言の隣の試験専用モジュール（`#[cfg(all(test, target_os = "linux"))]` など、`libc` が解決できるターゲットに限る cfg）に置く
+  - `libc` に対応物が無い場合、または crate が `libc` を dev-dependencies に持たない場合は、定義の横に出典（ヘッダのパスとカーネル版。例: 「出典: `include/uapi/<ヘッダー>`。Linux <版> の uapi で値を確認。libc <版> に無い」）を書く。照合も出典も無い uapi 定数の追加は認めない
 
 ## クロスプラットフォーム（macOS・Windows・Linux の 3 OS 一級対応）
 

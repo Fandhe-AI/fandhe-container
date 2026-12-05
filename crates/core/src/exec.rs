@@ -179,6 +179,7 @@ pub use container_env::{ContainerEnv, ExecCommand};
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use device_probe::{PtySlaveProbe, make_char_device_for_test, open_pty_slave_for_test};
+pub(crate) use devices::devpts_gid;
 pub use devices::{
     DeviceLinkOutcome, DeviceLinkStatus, DeviceNodeOutcome, DeviceNodeStatus, DeviceReport,
     DevptsDirStatus, DevptsGidSource, DevptsOutcome, create_default_devices,
@@ -1189,12 +1190,13 @@ impl ExecError {
     }
 
     /// cgroup 参加の失敗（`CgroupError`）を変換する。`code` を保持し、段は `CgroupJoin`、
-    /// message に失敗した `CgroupStep` を載せる（TASK-32.4。`stages.rs` の `CgroupJoin` 実装から呼ぶ）。
+    /// message に失敗した `CgroupStep` を `as_str` の語彙で載せる（TASK-32.4。`stages.rs` の `CgroupJoin`
+    /// 実装から呼ぶ。Debug の CamelCase を出さない。ERR-4・#4766）。
     fn from_cgroup(err: crate::cgroups::CgroupError) -> Self {
         Self::new(
             err.code,
             IsolationStage::CgroupJoin,
-            format!("{:?}: {}", err.step, err.message),
+            format!("{}: {}", err.step.as_str(), err.message),
         )
     }
 
@@ -1992,19 +1994,20 @@ pub fn plan_rootless_subordinate(
     )
 }
 
-/// 中間プロセス I が、pod の user・ipc(と任意で network)namespace へ join して残りを分離する(CRI-2・CORE-3・NET-3・SEC-1・SEC-5。
-/// #2674・#2872)。
+/// 中間プロセス I が、pod の user・ipc(と任意で network・uts・pid)namespace へ join して残りを分離する(CRI-2・CORE-3・NET-3・
+/// SEC-1・SEC-5。#2674・#2872・#4609・#4809)。
 ///
 /// 本番 launcher の中間プロセス(`launch_intermediate`)だけが、`NamespaceJoin` があるときに [`isolate`] /
 /// [`isolate_rootless_subordinate`] の代わりに呼ぶ。`plan` は通常どおり検証済みの計画(`User`・`Ipc` を含む。
 /// 権限モデルの写像と hostname を持つ)で、join では `User`・`Ipc` を作らず参加する。
 ///
 /// 処理順: 実行 ID の再検証 → `setns(user)` → `setns(ipc)` → `setns(net)`(join に net があるとき。pod の userns が所有する
-/// netns への参加で、`lo` は触らない〔保持役の責務〕) → `setns(pid)`(join に pid があるとき。以後に fork する init だけが
+/// netns への参加で、`lo` は触らない〔保持役の責務〕) → `setns(uts)`(join に uts があるとき。hostname は保持役のものを
+/// 共有し、ここでは付けない。#4609) → `setns(pid)`(join に pid があるとき。以後に fork する init だけが
 /// 入る。#4809) → `/proc/self/{uid,gid}_map` を読み直し、計画の期待する
 /// 写像と **完全一致** することを確かめる(不一致は `FailedPrecondition`。コンテナ内 root をホストの非特権 UID へ
-/// 写す SEC-5 と `process.user` の照合の前提を、参加先の userns でも保つ) → 残りの namespace(pid・mount・uts)を
-/// `unshare` → `/` を再帰 private 化 → hostname。
+/// 写す SEC-5 と `process.user` の照合の前提を、参加先の userns でも保つ) → 残りの namespace(pid・mount・uts。
+/// 参加済みの pid・uts は除く)を `unshare` → `/` を再帰 private 化 → hostname(uts に参加したときは付けない)。
 ///
 /// 前提: 単一スレッドで `fs_struct` を共有しない fork 子から呼ぶ(`setns(CLONE_NEWUSER)` の条件。満たさなければ
 /// カーネルが `EINVAL`)。mapper・holder・`newuidmap` は使わない(写像は参加先に書き込み済み)。失敗したら
@@ -2064,6 +2067,22 @@ pub(crate) fn isolate_join(
     } else {
         false
     };
+    // uts に参加したら hostname は付けない（付けると pod の他のコンテナの hostname まで書き換わる。#4609）。
+    // start の `NamespaceJoin::paths_of` が併用を `InvalidArgument` で拒否済みで、ここは多重防御。
+    let uts_joined = if let Some(uts) = join.uts_fd() {
+        if hostname.is_some() {
+            return Err(ExecError::new(
+                ErrorCode::InvalidArgument,
+                IsolationStage::SetNs,
+                "hostname cannot be combined with a uts namespace join",
+            ));
+        }
+        sys::setns_fd(uts, NsFlag::Uts)
+            .map_err(|e| ExecError::from_sys(e, IsolationStage::SetNs, "setns(uts)"))?;
+        true
+    } else {
+        false
+    };
     // pid は最後に参加する（#4809）。`setns(CLONE_NEWPID)` は呼び出し元自身を移さず、以後に fork する子（init）だけを
     // 参加先へ入れる（`unshare(CLONE_NEWPID)` と同じく `pid_for_children` が変わる）。
     let pid_joined = if let Some(pid) = join.pid_fd() {
@@ -2087,6 +2106,9 @@ pub(crate) fn isolate_join(
     }
     if pid_joined {
         rest = rest.without(Namespace::Pid);
+    }
+    if uts_joined {
+        rest = rest.without(Namespace::Uts);
     }
     if !rest.is_empty() {
         unshare_and_configure(rest, hostname, None, root_propagation)?;
@@ -4835,8 +4857,8 @@ mod tests {
         );
     }
 
-    /// CORE-3（TASK-32.4）: cgroup 参加の失敗は `code` を保ち、段は `CgroupJoin`、message に
-    /// cgroup 側の段名を含む。
+    /// CORE-3（TASK-32.4）・ERR-4（#4766）: cgroup 参加の失敗は `code` を保ち、段は `CgroupJoin`、
+    /// message に cgroup 側の段名を `CgroupStep::as_str` の語彙で含む（旧: Debug の CamelCase）。
     #[test]
     fn core3_task32_4_exec_error_from_cgroup_keeps_code_and_names_stage() {
         use crate::cgroups::{CgroupError, CgroupStep};
@@ -4847,8 +4869,19 @@ mod tests {
         ));
         assert_eq!(e.code, ErrorCode::PermissionDenied);
         assert_eq!(e.stage, IsolationStage::CgroupJoin);
-        assert_eq!(e.message, "JoinContainer: denied");
+        assert_eq!(e.message, "join_container: denied");
         assert!(e.violation.is_none());
+        let e = ExecError::from_cgroup(CgroupError::new_for_test(
+            ErrorCode::NotFound,
+            CgroupStep::VerifyIdentity,
+            "gone",
+        ));
+        assert_eq!(e.message, "verify_identity: gone");
+        for step in CgroupStep::ALL {
+            let e =
+                ExecError::from_cgroup(CgroupError::new_for_test(ErrorCode::Internal, step, "m"));
+            assert_eq!(e.message, format!("{}: m", step.as_str()), "{step:?}");
+        }
     }
 
     /// CORE-6（TASK-40.2）: rootless の失敗は `code` を保ち、段は `UserNamespaceMap`、message に

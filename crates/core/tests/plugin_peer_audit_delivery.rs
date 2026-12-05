@@ -53,7 +53,7 @@ mod imp {
     use fandhe_container_core::observability::{OpName, OpRecorder};
     use fandhe_container_core::plugin_backend::{
         AuditPeerAuthObserver, FrameExchange as _, PEER_AUDIT_UNDELIVERED_LINE, PeerAuditFlush,
-        PeerAuditTarget, SessionExchange,
+        PeerAuditTarget, SessionExchange, open_peer_audit_relay,
     };
     use fandhe_container_core::plugin_discovery::{
         DiscoveryOptions, PluginDirKind, PluginSearchDir, discover_with_options,
@@ -176,6 +176,7 @@ mod imp {
 
     pub fn run() {
         assert_eq!(UDS_ACCEPT_PEER_REJECTION_LIMIT, 16);
+        open_relay_wiring();
         let state = TempDir::new();
         let relay = relay_in(&state.0);
         let (release, lingering) = lingering_thread();
@@ -225,6 +226,38 @@ mod imp {
         drop(release);
         lingering.join().expect("join");
         println!("plugin_peer_audit_delivery: all scenarios passed");
+    }
+
+    /// cli の配線の入口 `open_peer_audit_relay`（#4705）: 使える状態ルートでは中継ができて 1 拒否が 1 行届き、
+    /// 状態ルートに使えないパス（通常のファイル）と、macOS で `--root` が無いとき（既定の状態ルートが無い。
+    /// #2431 案 A）は `Unavailable` になる。単一スレッドの今のうちに呼ぶ。
+    fn open_relay_wiring() {
+        let root = TempDir::new();
+        let target = open_peer_audit_relay(Some(root.0.clone()));
+        assert!(matches!(target, PeerAuditTarget::Relay(_)), "{target:?}");
+        let mut obs = AuditPeerAuthObserver::new(target, Arc::new(OpRecorder::new()));
+        let socket = root.0.join("plugin.sock");
+        obs.buffer_rejection(PeerAuthRejectReason::UidMismatch, &socket);
+        let one = PeerAuditFlush {
+            recorded: 1,
+            failed: 0,
+            dropped: 0,
+        };
+        assert_eq!(obs.flush(), one);
+        let lines = audit_lines(&root.0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("plugin_peer_uid_mismatch"), "{lines:?}");
+
+        let file = root.0.join("not-a-dir");
+        std::fs::write(&file, b"").expect("write a regular file");
+        let target = open_peer_audit_relay(Some(file));
+        assert!(matches!(target, PeerAuditTarget::Unavailable), "{target:?}");
+        #[cfg(target_os = "macos")]
+        {
+            let target = open_peer_audit_relay(None);
+            assert!(matches!(target, PeerAuditTarget::Unavailable), "{target:?}");
+        }
+        println!("plugin_peer_audit_delivery: open_peer_audit_relay wiring passed");
     }
 
     /// 期限切れ: 自分を子として起動し、stderr の固定の 1 行と所要時間を照合する。
@@ -391,7 +424,7 @@ mod imp {
         let (spec, sockets) = spec_with_decoys(plugins, decoys);
         let (mut obs, _) = observer(relay);
         let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut obs).expect("start");
-        let mut x = SessionExchange::new(session, obs);
+        let mut x = SessionExchange::new(session, obs, Arc::new(OpRecorder::new()));
         let before = audit_lines(state).len();
         let request = Frame::new(b"ping".to_vec()).expect("frame");
         let result = x.exchange(&request);

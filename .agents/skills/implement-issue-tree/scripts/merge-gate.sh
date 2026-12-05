@@ -1,50 +1,22 @@
 #!/usr/bin/env bash
-# merge-gate.sh — 新規マージの直前に merge-exec が行う読み取り専用の検証（G0 と再検証）を一括で実行するスクリプト
-#
+# merge-gate.sh — 新規マージの直前に merge-exec が行う読み取り専用の検証（G0 と再検証）を一括で実行する
 # 使い方（通常は run-verified.sh 経由。ホストが nonce 入りのコマンドを組み立てる）:
-#   bash merge-gate.sh --nonce N --pr NUM --base BRANCH [--repo OWNER/REPO] [--expect-sha SHA] [--external JSON]
-#
-# 役割: merge-exec のプロンプトに書いていた gh / jq の検証手順（Issue #603 第 6 弾）を持つ。マージの実行そのもの
-#       （squash merge の呼び出し）はこのスクリプトに含めない。実行は merge-exec がプロンプトのコマンド形で行い、ここは
-#       「実行してよいか」を決定的に判定して判定語を返すだけ（書き込み・mutation・マージ系のコマンドは一切実行しない）。
-#       判定の語彙は merge-exec の返却 reason と同じで、ok 以外はその語をそのまま reason にして辞退する。
-# 検証の順序（最初に落ちた段階で止まる。段階と判定語の対応は automerge-design.md の G0 の節と同じ）:
-#   view      PR の state / HEAD sha / mergeable / base / draft を 1 回取得する。取得失敗・HEAD sha の形式不正・OPEN でない・
-#             --expect-sha との不一致 → head-moved（CLOSED は pr-closed）、base 不一致または draft → wrong-target
-#   g0        ベースブランチのサーバー側強制の実測（rules/branches を全ページ取得）
-#             - required status checks が 1 件も無い（集計後の総数 0 を含む）・取得失敗 → classic-unsupported（classic branch protection は非対応）
-#             - 適用 ruleset が Repository ソースでない（Organization 継承を含む）・各 ruleset の enforcement が active でない・
-#               bypass_actors が空配列でない・取得失敗 → server-enforcement-missing
-#             - required_review_thread_resolution が強制されていない → server-enforcement-missing
-#             - --external の宣言（App の slug + context）が App ID（apps/<slug> の .id）と context の組で required に無い → 同上
-#             - HEAD の check-run 名・commit status の context に required でないもの（client-only）がある・取得失敗 → 同上
-#             - required の integration_id が数値でない・取得失敗 → issuer-unbound
-#             - integration_id と一致する App 発行の check-run が HEAD に未発行の required context がある → checks-not-green（一過性）
-#             strict_required_status_checks_policy は読まない（意図的な非要件。ruleset-policy.md）
-#   checks    gh pr checks の state が 1 件以上あり全件 SUCCESS / NEUTRAL / SKIPPED でなければ checks-not-green
-#             （総数 0・終了コード 8〔pending あり。一過性なので err 0〕を含む）。8 以外の非ゼロ終了・時間切れ・解析失敗は取得失敗（err 1）
-#   threads   未解決のレビュースレッド（GraphQL を全ページ走査）が 1 件でもあれば unresolved-threads、取得失敗は head-moved
-#   mergeable view で取得した mergeable が CONFLICTING なら not-mergeable（UNKNOWN は止めない。マージ時に GitHub が拒否する）
-#   external  --external の App ごと: cursor はレビュー 0 件または CHANGES_REQUESTED があれば external-review-missing。
-#             その他は check-run が 1 件以上なら全件が success / neutral / skipped であること（でなければ checks-not-green）、
-#             0 件ならレビューが APPROVED 1 件以上かつ他の state 0 件であること（でなければ external-review-missing）。
-#             取得失敗は external-review-missing
-# 出力: 標準出力に 1 行の封筒 {nonce, payload, sha256}（lib/signed-output.sh）。payload は整数と ASCII の固定語彙・
-#       40 桁 16 進だけで、ruleset 名・context 名・App 名・PR のタイトルや本文のような外部由来の文字列は含めない。キー:
-#       mode(=merge-gate) / inputSha256 / err(取得失敗 = 1) / verdict / stage / detail(落ちた判定の固定語) / headSha(view の取得値。
-#       view の前に落ちたときは空) / checks・notGreen・unresolved・requiredTotal・clientOnly・unbound・unissued(件数。段階に
-#       達しなければ 0)。ホストは封筒を再計算して照合し、merged: true を受理する条件に verdict == ok と headSha の一致を要求する。
-#       inputSha256 は「merge-gate・pr・repo・base・expect-sha・external（引数の文字列そのもの）を改行で連ねたもの」の SHA-256
-# 終了コード:
-#   0  封筒を出力した（判定は payload.verdict。取得失敗は payload.err = 1）
-#   2  使い方の誤り（引数不足・形式不正・未知の引数）。封筒は出力しない
-#   3  封筒を作れなかった（jq・sha256sum / shasum が無い等）
-# 時間の上限: gh 1 回ごとに MERGE_GATE_GH_TIMEOUT_SEC 秒（既定 25）、全体で MERGE_GATE_WALL_SEC 秒（既定 100）。超えた gh は
-#       kill して取得失敗として扱う（観測スクリプトと同じ手法。孫プロセスもグループごと kill する）。出力は gh 1 回あたり
-#       MERGE_GATE_MAX_OUT_BYTES（既定 16 MiB）まで。超えたら取得失敗（ページ不完全を合格に倒さない）
-# 互換: macOS（BSD userland・bash 3.2）と Linux（GNU・busybox）。gh api の成否は終了コードで判定する（gh api は HTTP エラーの
-#       本文も標準出力に出すため）。複数ページは gh api --paginate の出力（ページごとの JSON の連なり）を jq -s で合算する。
-# 副作用: gh の出力を受ける一時ファイルを TMPDIR（無ければ /tmp）に 1 つ作り、必ず消す。それ以外に書かない。
+#   bash merge-gate.sh --nonce N --pr NUM --base BRANCH [--repo OWNER/REPO] [--expect-sha SHA] [--external JSON] [--org-workflows JSON]
+# 役割: 「マージを実行してよいか」を決定的に判定して判定語を返すだけ（書き込み・mutation・マージ系は実行しない。squash merge は merge-exec が行う）。判定語は merge-exec の返却 reason と同じで、ok 以外はそのまま reason にして辞退する
+# 検証の順序（最初に落ちた段階で止まる。G0 の根拠: references/automerge-design.md）:
+#   view   PR の state / HEAD sha / mergeable / base / draft を 1 回取得。取得失敗・OPEN でない・--expect-sha 不一致 → head-moved（CLOSED は pr-closed）、base 不一致か draft → wrong-target
+#   g0     rules/branches のサーバー側強制の実測。required status checks が 0 件・取得失敗 → classic-unsupported / Repository 以外の ruleset・active でない・bypass_actors が空でない・required_review_thread_resolution が無い・--external の App ID + context が required に無い・
+#          required でない client-only の check-run / status・取得失敗 → server-enforcement-missing / integration_id が数値でない → issuer-unbound / 束縛した App の check-run が HEAD に未発行の required → checks-not-green（一過性）
+#   checks gh pr checks が 1 件以上あり全件 SUCCESS / NEUTRAL / SKIPPED でなければ checks-not-green（終了コード 8 = pending は一過性で err 0。それ以外の非 0・時間切れ・解析失敗は取得失敗 err 1）
+#   threads 未解決スレッド（GraphQL 全ページ）→ unresolved-threads、取得失敗は head-moved。mergeable: CONFLICTING → not-mergeable（UNKNOWN は止めない）
+#   external --external の App ごと。cursor はレビュー 0 件か CHANGES_REQUESTED → external-review-missing。その他は check-run 全件合格（でなければ checks-not-green）、0 件なら APPROVED 1 件以上かつ他の state 0 件（でなければ external-review-missing）。取得失敗は external-review-missing
+# --org-workflows [{path, sha}]: 宣言があるときだけ、規則が workflows だけで全 workflow が宣言と完全一致・詳細が Organization・active・bypass_actors 空の Organization ruleset を許し、宣言した workflow が HEAD で発行した成功の check-run を client-only から除く（sha の固定は ruleset の強制だけが根拠）。
+#   strict_required_status_checks_policy は読まない（意図的な非要件。ruleset-policy.md）
+# 出力: 1 行の封筒 {nonce, payload, sha256}（lib/signed-output.sh）。payload は整数・ASCII の固定語彙・40 桁 16 進だけ（ruleset 名・context 名・App 名・PR の題名や本文のような外部由来の文字列を含めない）。キー: mode(=merge-gate) / inputSha256 / err(取得失敗 = 1) / verdict / stage / detail / headSha /
+#   checks・notGreen・unresolved・requiredTotal・clientOnly・unbound・unissued（件数。段階に達しなければ 0）。ホストは封筒を再計算して照合し、merged: true の受理に verdict == ok と headSha の一致を要求する。inputSha256 は merge-gate・pr・repo・base・expect-sha・external（引数の文字列そのまま）を改行で連ね、--org-workflows が空でないときだけ末尾に改行とその文字列を足したものの SHA-256
+# 終了コード: 0 封筒を出力した（判定は payload.verdict。取得失敗は payload.err = 1）/ 2 使い方の誤り（封筒なし）/ 3 封筒を作れなかった（jq・sha256sum / shasum が無い等）
+# 時間・出力の上限: gh 1 回ごとに MERGE_GATE_GH_TIMEOUT_SEC 秒（既定 25）・全体で MERGE_GATE_WALL_SEC 秒（既定 100）。超えた gh は孫プロセスごと kill して取得失敗。出力は gh 1 回あたり MERGE_GATE_MAX_OUT_BYTES（既定 16 MiB）まで（超えたら取得失敗）
+# 互換: macOS（bash 3.2）と Linux。gh api の成否は終了コードで判定する（HTTP エラーの本文も標準出力に出るため）。副作用: gh の出力を受ける一時ファイルを TMPDIR に 1 つ作り必ず消す
 
 set -u
 LC_ALL=C
@@ -60,7 +32,7 @@ script_dir=$(cd "$(dirname "$0")" && pwd -P) || exit 2
 . "${script_dir}/lib/merge-gate-lib.sh" || exit 3
 
 usage() {
-  echo "使い方: merge-gate.sh --nonce N --pr NUM --base BRANCH [--repo O/R] [--expect-sha SHA] [--external JSON]" >&2
+  echo "使い方: merge-gate.sh --nonce N --pr NUM --base BRANCH [--repo O/R] [--expect-sha SHA] [--external JSON] [--org-workflows JSON]" >&2
   [ $# -eq 0 ] || echo "merge-gate: $1" >&2
   exit 2
 }
@@ -93,9 +65,10 @@ base=""
 repo=""
 expect_sha=""
 external=""
+org_workflows=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --nonce | --pr | --base | --repo | --expect-sha | --external)
+    --nonce | --pr | --base | --repo | --expect-sha | --external | --org-workflows)
       [ $# -ge 2 ] || usage "$1 に値が無い"
       case "$1" in
         --nonce) nonce=$2 ;;
@@ -104,6 +77,7 @@ while [ $# -gt 0 ]; do
         --repo) repo=$2 ;;
         --expect-sha) expect_sha=$2 ;;
         --external) external=$2 ;;
+        --org-workflows) org_workflows=$2 ;;
       esac
       shift 2
       ;;
@@ -134,6 +108,22 @@ if [ -n "${external}" ]; then
   ext_json=${external}
 fi
 
+# --org-workflows: [{"path": ".github/workflows/….yml", "sha": 40 桁 16 進}, …]（0〜10 件・キーはこの 2 つだけ）。組織の workflows 規則を検証して通すための宣言。
+# 受理条件はホストの parseOrgWorkflows と同じ（path は .github/workflows/ 配下・使える文字は英数字と . _ -・. と .. の成分なし・.yml / .yaml・200 文字以内。
+# sha は 40 桁の小文字 16 進）。同じ入力表での一致は merge-gate-orgwf-parity.test.mjs が固定する。形式が違えば使い方の誤り（合格にしない）。
+# 空配列は宣言なしと同じ（入力の束縛にも含めない）。
+ow_json='[]'
+if [ -n "${org_workflows}" ]; then
+  printf '%s' "${org_workflows}" | jq -e '
+    type == "array" and length <= 10 and all(.[];
+      type == "object" and (keys | sort) == ["path", "sha"]
+      and (.path | type) == "string" and (.path | length) <= 200
+      and (.path | test("\\A\\.github/workflows/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.ya?ml\\z"))
+      and (.path | test("(\\A|/)\\.{1,2}(/|\\z)") | not)
+      and (.sha | type) == "string" and (.sha | test("\\A[0-9a-f]{40}\\z")))' >/dev/null 2>&1 || usage "--org-workflows の形式が不正"
+  if [ "$(printf '%s' "${org_workflows}" | jq 'length')" -eq 0 ]; then org_workflows=""; else ow_json=${org_workflows}; fi
+fi
+
 wall=$(env_int "${MERGE_GATE_WALL_SEC:-}" 100 100 1)
 gh_timeout=$(env_int "${MERGE_GATE_GH_TIMEOUT_SEC:-}" 25 60 1)
 max_out=16777216
@@ -145,6 +135,7 @@ esac
 nl='
 '
 input_text="merge-gate${nl}${pr}${nl}${repo}${nl}${base}${nl}${expect_sha}${nl}${external}"
+[ -z "${org_workflows}" ] || input_text="${input_text}${nl}${org_workflows}"
 input_sha=$(printf '%s' "${input_text}" | so_sha256) || {
   echo "merge-gate: 入力のハッシュを計算できなかった（sha256sum / shasum が無い等）" >&2
   exit 3
@@ -296,17 +287,26 @@ stage=g0
 enc=$(jq -rn --arg b "${base}" '$b | @uri') || stop classic-unsupported g0 rules-fetch 1
 gh_api --paginate "${repo_path}/rules/branches/${enc}" || stop classic-unsupported g0 rules-fetch 1
 rules=$(printf '%s' "${OUT}" | jq -sc '[.[][]]' 2>/dev/null) || stop classic-unsupported g0 rules-fetch 1
-cls=$(mg_rules_class "${rules}") || stop classic-unsupported g0 rules-fetch 1
+cls=$(mg_rules_class "${rules}" "${ow_json}") || stop classic-unsupported g0 rules-fetch 1
 case "${cls}" in
   ok) ;;
   none) stop classic-unsupported g0 no-required-checks ;;
   *) stop server-enforcement-missing g0 source ;;
 esac
+ow_eff='[]'
 ids=$(mg_rule_ids "${rules}") || stop server-enforcement-missing g0 source
 [ -n "${ids}" ] || stop server-enforcement-missing g0 source
 for id in ${ids}; do
   gh_api "${repo_path}/rulesets/${id}" || stop server-enforcement-missing g0 ruleset-fetch 1
   mg_ruleset_ok "${OUT}" || stop server-enforcement-missing g0 bypass
+  # Organization の ruleset は、実効規則に加えて詳細の中身も宣言と照合する（宣言なしなら mg_rules_class が先に source で止めている）
+  is_org=$(mg_rule_is_org "${rules}" "${id}") || stop server-enforcement-missing g0 source
+  [ "${is_org}" = 0 ] || mg_org_ruleset_ok "${OUT}" "${ow_json}" || stop server-enforcement-missing g0 source
+  # 除外判定へ渡す集合は、実効規則と詳細の双方で確認できた workflow だけ（宣言全体ではない。組織規則が無ければ空のまま）
+  if [ "${is_org}" = 1 ]; then
+    meas=$(mg_org_measured "${rules}" "${id}" "${OUT}") || stop server-enforcement-missing g0 source
+    ow_eff=$(jq -nc --argjson a "${ow_eff}" --argjson b "${meas}" '$a + $b | unique') || stop server-enforcement-missing g0 source
+  fi
 done
 enforced=$(mg_thread_enforced "${rules}") || stop server-enforcement-missing g0 thread-resolution
 [ "${enforced}" = 1 ] || stop server-enforcement-missing g0 thread-resolution
@@ -337,6 +337,42 @@ done
 gh_api --paginate "${repo_path}/commits/${HEAD}/check-runs" || stop server-enforcement-missing g0 client-only-fetch 1
 runs_raw=${OUT}
 cr_names=$(printf '%s' "${runs_raw}" | jq -sc '[.[].check_runs[].name]' 2>/dev/null) || stop server-enforcement-missing g0 client-only-fetch 1
+# 宣言した組織の workflow が発行した成功 check-run を client-only から check-run 単位で除く（宣言なしなら何も照会しない）
+if [ "${ow_eff}" != '[]' ]; then
+  # check-run は判定に要る項目だけへ射影する（output.text 等で引数が MAX_ARG_STRLEN を超え E2BIG になるのを避ける）
+  runs_flat=$(printf '%s' "${runs_raw}" | jq -sc '[.[].check_runs[] | {name, status, conclusion, app: {id: .app.id, slug: .app.slug}, check_suite: {id: .check_suite.id}}]' 2>/dev/null) || stop server-enforcement-missing g0 client-only-fetch 1
+  suites=$(mg_orgwf_suites "${rsc}" "${runs_flat}") || stop server-enforcement-missing g0 client-only-fetch 1
+  n_suites=$(printf '%s' "${suites}" | jq 'length') || stop server-enforcement-missing g0 client-only-fetch 1
+  # 候補が多いときは照会しない（壁時計の上限を守る）。除かないので client-only として止まる
+  if [ "${n_suites}" -ge 1 ] && [ "${n_suites}" -le 10 ]; then
+    # リポジトリ自身の workflow の path（同じ path の通常の workflow の実行を組織規則の実行と取り違えないため。見分けられない path は除外しない）
+    gh_api --paginate "${repo_path}/actions/workflows" || stop server-enforcement-missing g0 client-only-fetch 1
+    local_wf=$(printf '%s' "${OUT}" | jq -sc '[.[].workflows[].path | strings]' 2>/dev/null) || stop server-enforcement-missing g0 client-only-fetch 1
+    # 上の一覧は既定ブランチ側の登録で、PR が HEAD で足した workflow は載らない。HEAD の .github/workflows 直下も加える。
+    # GitHub Actions が読むのは直下の *.yml / *.yaml だけなので、再帰取得（大規模リポで切り詰め・16 MiB 超になり除外が効かなくなる）は使わず、
+    # 非再帰のツリーをルート → .github → workflows の 3 段で下りる。段が無い（ディレクトリが無い）のは空集合、取得失敗・切り詰め・形の崩れは判定不能
+    head_wf='[]'
+    gh_api "${repo_path}/git/trees/${HEAD}" || stop server-enforcement-missing g0 client-only-fetch 1
+    sub_sha=$(mg_tree_child "${OUT}" .github 2>/dev/null) || stop server-enforcement-missing g0 client-only-fetch 1
+    if [ -n "${sub_sha}" ]; then
+      gh_api "${repo_path}/git/trees/${sub_sha}" || stop server-enforcement-missing g0 client-only-fetch 1
+      sub_sha=$(mg_tree_child "${OUT}" workflows 2>/dev/null) || stop server-enforcement-missing g0 client-only-fetch 1
+    fi
+    if [ -n "${sub_sha}" ]; then
+      gh_api "${repo_path}/git/trees/${sub_sha}" || stop server-enforcement-missing g0 client-only-fetch 1
+      head_wf=$(mg_tree_workflow_paths "${OUT}" 2>/dev/null) || stop server-enforcement-missing g0 client-only-fetch 1
+    fi
+    local_wf=$(jq -nc --argjson a "${local_wf}" --argjson b "${head_wf}" '$a + $b | unique') || stop server-enforcement-missing g0 client-only-fetch 1
+    verified='[]'
+    for sid in $(printf '%s' "${suites}" | jq -r '.[]'); do
+      case "${sid}" in '' | *[!0-9]*) stop server-enforcement-missing g0 client-only-fetch 1 ;; esac
+      gh_api "${repo_path}/actions/runs?check_suite_id=${sid}" || stop server-enforcement-missing g0 client-only-fetch 1
+      okrun=$(mg_orgwf_run_ok "${OUT}" "${ow_eff}" "${HEAD}" "${local_wf}") || stop server-enforcement-missing g0 client-only-fetch 1
+      [ "${okrun}" != 1 ] || verified=$(printf '%s' "${verified}" | jq -c --argjson s "${sid}" '. + [$s]') || stop server-enforcement-missing g0 client-only-fetch 1
+    done
+    cr_names=$(mg_cr_names_kept "${runs_flat}" "${verified}") || stop server-enforcement-missing g0 client-only-fetch 1
+  fi
+fi
 gh_api --paginate "${repo_path}/commits/${HEAD}/statuses" || stop server-enforcement-missing g0 client-only-fetch 1
 st_ctx=$(printf '%s' "${OUT}" | jq -sc '[.[][].context]' 2>/dev/null) || stop server-enforcement-missing g0 client-only-fetch 1
 N_CLIENTONLY=$(mg_client_only_count "${rsc}" "${cr_names}" "${st_ctx}") || stop server-enforcement-missing g0 client-only-fetch 1

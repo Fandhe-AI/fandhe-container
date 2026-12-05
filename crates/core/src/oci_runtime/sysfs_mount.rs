@@ -15,8 +15,8 @@
 //! `OciMountKind::of` が `mounts[]` の 1 件を bind／sysfs／暗黙の供給済み／その他に分類する。bind の判定（`type == "bind"`、
 //! または options に `bind` / `rbind`）を優先し、それ以外で `type == "sysfs"` のものを sysfs とする。type と宛先が暗黙の
 //! 固定集合（`/proc` の proc・`/dev` の tmpfs・`/dev/pts` の devpts・`/dev/shm` の tmpfs）に一致するものを暗黙の供給済みとする
-//! （#2347 の A-2・#4713。`/dev/mqueue`・`/sys/fs/cgroup` は供給していないため入れない）。暗黙の供給済みの受理・読み飛ばしは
-//! 後続（#4714〜#4717）で、今は分類だけで挙動は変えない（その他と同じく拒否される）。
+//! （#2347 の A-2・#4713。`/dev/mqueue`・`/sys/fs/cgroup` は供給していないため入れない）。暗黙の供給済みは start が
+//! `implicit_mounts::check_implicit_mounts` で許可表と照合し、収まるものだけを bind の検証で読み飛ばす（#4717）。
 //! `BindMountSet` は sysfs を飛ばし（位置は保つ）、Landlock のルール生成も同じ分類で `/sys` の sysfs を
 //! 扱う。分類を変えるときは両者と照合試験を更新する。
 //!
@@ -62,8 +62,8 @@ pub(crate) enum OciMountKind {
     /// 暗黙に供給する既定のマウントの候補と type・宛先が一致するもの（[`ImplicitTarget`]。bind でも sysfs でもない）。
     /// 個々の項目だけを見た分類で、その起動で実際に供給されるかは表さない（`--ipc=host` や `/dev/shm` の bind の指定が
     /// あると既定の `/dev/shm` の tmpfs は載らない）。後続の受理の処理は、この分類だけで読み飛ばさず、起動時の供給の条件を
-    /// 別に確かめる（#4716）。受理の可否は後続の許可表（#4714）で決め、今は [`Self::Other`] と同じく拒否される
-    /// （#4713・#2347 の A-2・OCI-4・TASK-29 追補・MS-2）。
+    /// 別に確かめる（#4716）。受理の可否は start が許可表（#4714）と起動の供給で決め、受けた項目だけを読み飛ばす。
+    /// 供給を示さない launcher では [`Self::Other`] と同じく拒否される（#4717・#2347 の A-2・OCI-4・TASK-29 追補・MS-2）。
     ImplicitSupplied,
     /// 上記以外（実行層は未対応）。
     Other,

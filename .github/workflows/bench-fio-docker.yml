@@ -1,0 +1,98 @@
+name: Bench vs Docker
+
+# fandhe と Docker を同じ runner で測り Docker 比を出す。CI の仮想機での参考値で合否は出さない。
+# - fio-bind-compare: fio 4K ランダム write の IOPS（#5056・IO-8。scripts/bench/fio_bind_compare.sh）
+# - concurrent-memory: 50 コンテナ同時起動の集約 PSS とアイドル時の CPU（#5057・#5058・CORE-9・SUP-1。
+#   scripts/bench/concurrent_50_memory.sh と concurrent_memory_vs_docker.sh。N 件そろわなければ失敗）
+# 必須チェックではない。PR・push の check-run を増やさないため workflow_dispatch だけで動かす。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fio-bind-compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      # ci.yml の実機前提テストと同じ緩和（sudo の用途はこれと fio の導入だけ）
+      - name: AppArmor の非特権 user namespace 制限を緩和（CORE-1・SEC-5）
+        timeout-minutes: 2
+        run: sudo scripts/relax-apparmor-userns.sh
+      - name: fio の導入
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends fio
+      - name: CLI と supervisor のビルド
+        timeout-minutes: 20
+        run: cargo build --release -p fandhe-container-cli -p fandhe-container-supervisor
+      - name: fio の計測と Docker 比（CI の仮想機での参考値）
+        timeout-minutes: 15
+        env:
+          WORK_DIR: ${{ runner.temp }}/fio-bind-work
+          OUT_DIR: ${{ runner.temp }}/fio-bind-out
+        run: |
+          set -euo pipefail
+          USER="$(id -un)" scripts/bench/fio_bind_compare.sh target/release "${WORK_DIR}" "${OUT_DIR}"
+          cat "${OUT_DIR}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: 結果の保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fio-bind-compare
+          path: ${{ runner.temp }}/fio-bind-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  concurrent-memory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      IMAGE: fandhe-mem-bench:local
+      WORK_DIR: ${{ github.workspace }}/target/mem-bench
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      # sudo の用途はこの緩和と、PSS を読む計測（fandhe の起動は runner へ降格する）だけ
+      - name: AppArmor の非特権 user namespace 制限を緩和（CORE-1・SEC-5）
+        timeout-minutes: 2
+        run: sudo scripts/relax-apparmor-userns.sh
+      - name: CLI と supervisor のビルド
+        timeout-minutes: 20
+        run: cargo build --release -p fandhe-container-cli -p fandhe-container-supervisor
+      - name: bundle と Docker image の用意
+        timeout-minutes: 5
+        run: scripts/bench/concurrent_memory_vs_docker.sh prepare target/release "${WORK_DIR}" "${IMAGE}"
+      - name: fandhe と Docker の集約メモリ（50 コンテナ）
+        timeout-minutes: 50
+        run: sudo scripts/bench/concurrent_memory_vs_docker.sh measure "${WORK_DIR}" "${IMAGE}" "$(id -un)"
+      - name: Docker 比（CI の仮想機での参考値）
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          scripts/bench/concurrent_memory_vs_docker.sh report "${WORK_DIR}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 結果の保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: concurrent-memory
+          path: ${{ env.WORK_DIR }}/out
+          if-no-files-found: warn
+          retention-days: 30

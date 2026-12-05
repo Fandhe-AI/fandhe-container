@@ -40,7 +40,7 @@
 //! - kill / delete / state、create と start の分離、block / net の指定、2 台以上の vCPU は `UNIMPLEMENTED`
 //!   （型つき本体と合わせて #1869 の設計）。実 Linux カーネルの起動完走は保証しない（microvm 側の未実装）。
 //! - SIGKILL では後始末が効かない。Windows には SIGTERM の経路が無い（SIGINT・SIGHUP も対象外）。
-//! - 要求本体 `Vec<String>` は暫定契約で、型つき本体への置換は #1869 の設計（承認と実装 issue の起票は #2232）で確定する。
+//! - 要求本体 `Vec<String>` は暫定契約で、型つき本体（W1 の `RuntimeRequest`・#4662）への置換は未着手。
 //! - core 側からの plugin-microvm 起動経路（`BackendKind` への追加）は #1869 の設計の 4.9 で扱う。
 //! - 非 unix ビルドでは既定パス解決・接続が `Unimplemented` となり fail-closed になる。
 //!

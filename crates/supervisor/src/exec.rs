@@ -93,7 +93,7 @@
 //!   子が失敗した手順の段 `step`（core の `ExecChildStep`。固定語彙）も持ち、worker の結果行では core の語彙で
 //!   引き直す（未知の段は壊れた行）。段が分からない場合は `None`。メッセージは子から運ばず、段から固定の英文を引く
 //!   （`ExecChildStep::message`）。fork の前の失敗（worker 側の `setns`・制限の再適用など）は `err` 行の
-//!   `TraitError`（`exec stage {:?}: <message>`）で届き、`SetupFailed` には載らない（#2822）
+//!   `TraitError`（`exec stage <段名>: <message>`）で届き、`SetupFailed` には載らない（#2822）
 //! - **rlimit は launch 時の記録を適用し、記録が無ければ拒否する**（SUP-12・SUP-6・TASK-169 追補・#1467・#1455）:
 //!   launch は `--ulimit` の指定値に、指定の無い種別は launch 時点の実効値を足した全 16 種を `state.json` へ記録する
 //!   （`StateRecord::rlimits`。トレイト契約 11。作る関数は core の `launch_rlimits_from_self`）。[`identify_pid1`] 系は
@@ -653,7 +653,7 @@ impl ExecRequest {
         let invalid = |message: &str| {
             TraitError::new(
                 ErrorCode::InvalidArgument,
-                format!("exec stage Validate: {message}"),
+                stage_message(IsolationStage::Validate, message),
             )
         };
         // 件数・1 要素・合計の上限は、集めながら確かめる（上限を超えた時点で打ち切り、無制限のイテレータからも
@@ -691,7 +691,7 @@ impl ExecRequest {
         let invalid = |message: &str| {
             TraitError::new(
                 ErrorCode::InvalidArgument,
-                format!("exec stage Validate: {message}"),
+                stage_message(IsolationStage::Validate, message),
             )
         };
         if self.env.len().saturating_add(vars.len()) > ENTRYPOINT_MAX_ENV {
@@ -1425,7 +1425,7 @@ fn run_command_with_pidfd_inner(
     if tty && stdio_has_fd(&stdio) {
         return Err(AuditedRejection::not_applicable(TraitError::new(
             ErrorCode::InvalidArgument,
-            "exec stage Spawn: a tty exec cannot take stdio fds",
+            stage_message(IsolationStage::Spawn, "a tty exec cannot take stdio fds"),
         )));
     }
     running_pid(record).map_err(AuditedRejection::not_applicable)?;
@@ -1441,9 +1441,9 @@ fn run_command_with_pidfd_inner(
             let (rx, tx) = make().map_err(|e| {
                 AuditedRejection::not_applicable(TraitError::new(
                     ErrorCode::Internal,
-                    format!(
-                        "exec stage Spawn: signal channel setup failed: {}",
-                        e.kind()
+                    stage_message(
+                        IsolationStage::Spawn,
+                        format_args!("signal channel setup failed: {}", e.kind()),
                     ),
                 ))
             })?;
@@ -1799,7 +1799,10 @@ fn poll_pty(
         _ => {
             let e = TraitError::new(
                 ErrorCode::Internal,
-                "exec stage Spawn: the pty master handover ended in an unknown state",
+                stage_message(
+                    IsolationStage::Spawn,
+                    "the pty master handover ended in an unknown state",
+                ),
             );
             let _ = hook(ExecPtyEvent::Failed(&e));
             PtyState::Failed(e)
@@ -1849,7 +1852,10 @@ fn finish_pty(
         (_, Ok(_)) => {
             let e = TraitError::new(
                 ErrorCode::Internal,
-                "exec stage Spawn: the exec worker finished without handing over the pty master",
+                stage_message(
+                    IsolationStage::Spawn,
+                    "the exec worker finished without handing over the pty master",
+                ),
             );
             // 未着も受け渡しの失敗として通知する（helper が段 `helper_pty_master` で報告する。#4446）。
             let _ = hook(ExecPtyEvent::Failed(&e));
@@ -1879,7 +1885,10 @@ fn run_in_worker_with_pty(
     let (mut reader, writer) = std::io::pipe().map_err(|e| {
         TraitError::new(
             ErrorCode::Internal,
-            format!("exec stage Spawn: pipe failed: {}", e.kind()),
+            stage_message(
+                IsolationStage::Spawn,
+                format_args!("pipe failed: {}", e.kind()),
+            ),
         )
     })?;
     let body = |proof: ExecWorkerProof,
@@ -1912,7 +1921,10 @@ fn run_in_worker_with_pty(
         (ListenerPolicy::None, true) => {
             return Err(TraitError::new(
                 ErrorCode::Internal,
-                "exec stage Spawn: a pty exec needs the seccomp listener channel",
+                stage_message(
+                    IsolationStage::Spawn,
+                    "a pty exec needs the seccomp listener channel",
+                ),
             )
             .into());
         }
@@ -2006,7 +2018,10 @@ fn run_in_worker_with_pty(
                 Err(listener_failure(
                     TraitError::new(
                         ErrorCode::Internal,
-                        "exec stage Seccomp: the seccomp listener handover ended in an unknown state",
+                        stage_message(
+                            IsolationStage::Seccomp,
+                            "the seccomp listener handover ended in an unknown state",
+                        ),
                     ),
                     reaped,
                 ))
@@ -2051,7 +2066,10 @@ fn reject_unacknowledged_exit(
         Err(failure) => Err(failure),
         Ok(_) => Err(TraitError::new(
             ErrorCode::Internal,
-            "exec stage Seccomp: the exec worker finished without handing over the seccomp listener",
+            stage_message(
+                IsolationStage::Seccomp,
+                "the exec worker finished without handing over the seccomp listener",
+            ),
         )
         .into()),
     }
@@ -2127,7 +2145,7 @@ fn respond_and_collect(
     let mut held = None;
     match policy {
         ListenerPolicy::Respond(responder) => {
-            let source = ListenerSource(received);
+            let source = ListenerSource::new(received);
             let report = responder.serve(&source, deadline.at, &mut || {
                 // worker の終了を先に見る（同じ刻みで終わった本当の結果を取り消しで上書きしない）。
                 if worker_finished(child) {
@@ -2264,7 +2282,10 @@ fn collect_worker_result(
     if exit != ChildExit::Exited(0) {
         return Err(TraitError::new(
             ErrorCode::Internal,
-            format!("exec stage Spawn: the exec worker ended abnormally ({exit:?})"),
+            stage_message(
+                IsolationStage::Spawn,
+                format_args!("the exec worker ended abnormally ({exit:?})"),
+            ),
         )
         .into());
     }
@@ -2274,7 +2295,7 @@ fn collect_worker_result(
 
 /// 回収済み worker の結果 1 行を読む（#4733・REPAIR-5）。`timeout` は待ちの上限で、pipe にすでにある分（完全な行を含む）は
 /// 期限後でも捨てずに回収して返す（SEC-4 の違反の理由を失わない）。完全な行が無いまま期限切れは `ErrorCode::Internal`・
-/// 固定文言 `exec stage Spawn: the worker result was not received in time`（コマンド自体の期限切れの
+/// 固定文言 `exec stage spawn: the worker result was not received in time`（コマンド自体の期限切れの
 /// `Timeout` とは区別する。worker は終了済みなので「結果が届かなかった」内部異常）。読み取り失敗も `Internal`。
 fn read_worker_result_line(
     reader: &mut std::io::PipeReader,
@@ -2285,13 +2306,16 @@ fn read_worker_result_line(
         |e| match e {
             ReadStop::TimedOut(_) => TraitError::new(
                 ErrorCode::Internal,
-                "exec stage Spawn: the worker result was not received in time",
+                stage_message(
+                    IsolationStage::Spawn,
+                    "the worker result was not received in time",
+                ),
             ),
             ReadStop::Io(e, _) => TraitError::new(
                 ErrorCode::Internal,
-                format!(
-                    "exec stage Spawn: reading the worker result failed: {}",
-                    e.kind()
+                stage_message(
+                    IsolationStage::Spawn,
+                    format_args!("reading the worker result failed: {}", e.kind()),
                 ),
             ),
         },
@@ -2336,7 +2360,10 @@ fn run_owning_child_cgroup(
             // `Respond` では必ず `Some`。無ければ fail-closed（listener 無しで進まない）。
             None => Err(TraitError::new(
                 ErrorCode::Internal,
-                "exec stage Seccomp: the seccomp listener channel was not provided",
+                stage_message(
+                    IsolationStage::Seccomp,
+                    "the seccomp listener channel was not provided",
+                ),
             )
             .into()),
         },
@@ -2668,8 +2695,11 @@ pub fn apply_seccomp_listener_for_test(
     } else {
         Err(TraitError::new(
             ErrorCode::Internal,
-            format!(
-                "exec stage Seccomp: {open_sockets} socket fd(s) created for the handover remained open in the worker"
+            stage_message(
+                IsolationStage::Seccomp,
+                format_args!(
+                    "{open_sockets} socket fd(s) created for the handover remained open in the worker"
+                ),
             ),
         ))
     }
@@ -2763,7 +2793,7 @@ pub fn pin_exec_bundle_with_swap_for_test(
     swap: impl FnOnce(),
 ) -> Result<(), TestWorkerError> {
     let config = load_config(&bundle.join("config.json"))
-        .map_err(|e| TraitError::new(e.code(), format!("exec stage Landlock: {e}")))?;
+        .map_err(|e| TraitError::new(e.code(), stage_message(IsolationStage::Landlock, e)))?;
     fandhe_container_core::oci_runtime::pin_bundle_rootfs_with_swap_for_test(bundle, &config, swap)
         .map(|_| ())
         .map_err(|e| TestWorkerError(from_pin_error_staged(e)))
@@ -2872,7 +2902,10 @@ fn decode_worker_result(line: &[u8]) -> Result<ExecOutcome, WorkerFailure> {
     let malformed = || {
         WorkerFailure::from(TraitError::new(
             ErrorCode::Internal,
-            "exec stage Spawn: the exec worker returned a malformed result",
+            stage_message(
+                IsolationStage::Spawn,
+                "the exec worker returned a malformed result",
+            ),
         ))
     };
     let text = String::from_utf8_lossy(line);
@@ -3042,7 +3075,10 @@ fn run_with_target(
     let child_cgroup = child_cgroup.ok_or_else(|| {
         TraitError::new(
             ErrorCode::Internal,
-            "exec stage CgroupJoin: the exec child cgroup was not created",
+            stage_message(
+                IsolationStage::CgroupJoin,
+                "the exec child cgroup was not created",
+            ),
         )
     })?;
     let result = run_in_child_cgroup(
@@ -3120,7 +3156,10 @@ fn run_in_child_cgroup(
     let supplementary_groups = report.supplementary_groups().ok_or_else(|| {
         TraitError::new(
             ErrorCode::FailedPrecondition,
-            "exec stage CapabilityDrop: the supplementary groups were not handled",
+            stage_message(
+                IsolationStage::CapabilityDrop,
+                "the supplementary groups were not handled",
+            ),
         )
     })?;
     let ready = require_exec_ready_staged(report)?;
@@ -3132,7 +3171,7 @@ fn run_in_child_cgroup(
         let sender = pty_sender.ok_or_else(|| {
             TraitError::new(
                 ErrorCode::Internal,
-                "exec stage Spawn: the pty channel was not provided",
+                stage_message(IsolationStage::Spawn, "the pty channel was not provided"),
             )
         })?;
         let (master, slave) = ready
@@ -3146,25 +3185,20 @@ fn run_in_child_cgroup(
                    msg: &'static str|
          -> Result<Option<OwnedFd>, WorkerError> {
             fd.map(|fd| {
-                fd.try_clone_to_owned()
-                    .map_err(|_| TraitError::new(ErrorCode::Internal, msg))
+                fd.try_clone_to_owned().map_err(|_| {
+                    TraitError::new(
+                        ErrorCode::Internal,
+                        stage_message(IsolationStage::Spawn, msg),
+                    )
+                })
             })
             .transpose()
             .map_err(Into::into)
         };
         ChildStdio::from_fds(
-            dup(
-                io.stdio.stdin,
-                "exec stage Spawn: failed to duplicate the exec stdin",
-            )?,
-            dup(
-                io.stdio.stdout,
-                "exec stage Spawn: failed to duplicate the exec stdout",
-            )?,
-            dup(
-                io.stdio.stderr,
-                "exec stage Spawn: failed to duplicate the exec stderr",
-            )?,
+            dup(io.stdio.stdin, "failed to duplicate the exec stdin")?,
+            dup(io.stdio.stdout, "failed to duplicate the exec stdout")?,
+            dup(io.stdio.stderr, "failed to duplicate the exec stderr")?,
         )
         .map_err(from_exec_error_staged)?
     };
@@ -3293,14 +3327,14 @@ fn wait_or_stop<T>(
 /// エラーメッセージに bundle のパスを含めない（core の `OciConfigError`・rootfs の検査は固定文言）。
 fn load_exec_bundle(bundle: &std::path::Path) -> Result<(OciConfig, RootfsDir), WorkerError> {
     let config = load_config(&bundle.join("config.json"))
-        .map_err(|e| TraitError::new(e.code(), format!("exec stage Landlock: {e}")))?;
+        .map_err(|e| TraitError::new(e.code(), stage_message(IsolationStage::Landlock, e)))?;
     let rootfs = pin_bundle_rootfs_audited(bundle, &config).map_err(from_pin_error_staged)?;
     Ok((config, rootfs))
 }
 
 /// bundle の rootfs の固定の失敗を、`code` を保ったまま `TraitError` へ写す（SEC-4・SEC-1・SUP-6・#1702）。
 ///
-/// 文言は従来どおり `exec stage Validate: <固定文言>`。検証後の差し替えによる拒否
+/// 文言は従来どおり `exec stage validate: <固定文言>`。検証後の差し替えによる拒否
 /// （[`RootfsPinError::violation`] が `Some`）だけ、[`from_exec_error`] と同じ末尾の目印
 /// （[`violation_marker`]）を付ける。worker の結果行はこの目印から `<種別>/<理由>` を運び
 /// （[`exec_worker_reason_of`]）、親プロセスが層 `mount` へ 1 件記録する。違反を伴わない失敗は目印なし
@@ -3308,7 +3342,7 @@ fn load_exec_bundle(bundle: &std::path::Path) -> Result<(OciConfig, RootfsDir), 
 ///
 /// 段（SEC-4・ERR-4・#3294）:
 /// `RootfsPinError` は段を持たない。違反を伴うとき（検証後の差し替え）だけ、利用者向けメッセージが既に明示している
-/// 呼び出し点の段 `Validate`（`exec stage Validate:`）を段として運ぶ（`from_violation_at` と同じく呼び出した段を記録する）。
+/// 呼び出し点の段 `Validate`（`exec stage validate:`）を段として運ぶ（`from_violation_at` と同じく呼び出した段を記録する）。
 /// 違反を伴わない失敗は段なし（記録しない）。`error` のバイト列は段の追加前と同一。
 fn from_pin_error_staged(err: RootfsPinError) -> WorkerError {
     let stage = err.violation().map(|_| IsolationStage::Validate);
@@ -3316,7 +3350,10 @@ fn from_pin_error_staged(err: RootfsPinError) -> WorkerError {
     WorkerError {
         error: TraitError::new(
             err.error().code(),
-            format!("exec stage Validate: {}{marker}", err.error().message()),
+            stage_message(
+                IsolationStage::Validate,
+                format_args!("{}{marker}", err.error().message()),
+            ),
         ),
         stage,
     }
@@ -3342,10 +3379,18 @@ fn from_exec_error(err: ExecError) -> TraitError {
     from_exec_error_staged(err).error
 }
 
+/// 利用者向けの段つきメッセージ `exec stage <段名>: <本文>` を組み立てる唯一の入口（ERR-4・ERR-1・SUP-6・#4678）。
+///
+/// 段名は [`IsolationStage::as_str`] の snake_case（`validate`・`spawn`・`set_ns` 等）で、監査の `stage` 欄・worker の
+/// `err` 行の段の欄と同じ語彙。Debug の綴り（`SetNs`）は出さない（#3114 の (g) のオーナー判断で出力のバイト列の変更を承認済み）。
+fn stage_message(stage: IsolationStage, detail: impl std::fmt::Display) -> String {
+    format!("exec stage {}: {detail}", stage.as_str())
+}
+
 /// [`from_exec_error`] に拒否の段を足した版（SEC-4・ERR-4・SUP-6・#3294）。
 ///
 /// 違反による拒否のときだけ `ExecError::stage` を運ぶ（違反を伴わない失敗は段なし。記録しないため）。`error` の
-/// バイト列（`exec stage {:?}: ...` の Debug 綴りと目印）は [`from_exec_error`] と同一で変えない（#3114）。
+/// バイト列（`exec stage <段名>: ...` と目印）は [`from_exec_error`] と同一で変えない（#3114）。
 fn from_exec_error_staged(err: ExecError) -> WorkerError {
     let stage = err.violation.as_ref().map(|_| err.stage);
     let violation = err
@@ -3355,7 +3400,7 @@ fn from_exec_error_staged(err: ExecError) -> WorkerError {
     WorkerError {
         error: TraitError::new(
             err.code,
-            format!("exec stage {:?}: {}{violation}", err.stage, err.message),
+            stage_message(err.stage, format_args!("{}{violation}", err.message)),
         ),
         stage,
     }
@@ -3364,6 +3409,27 @@ fn from_exec_error_staged(err: ExecError) -> WorkerError {
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
+
+    /// ERR-4・ERR-1・SUP-6・#4678: 段つきメッセージの段名は全変種で `IsolationStage::as_str` の snake_case
+    /// （Debug の綴りを出さない）。
+    #[test]
+    fn err4_4678_stage_message_uses_as_str_for_every_stage() {
+        assert_eq!(
+            super::stage_message(IsolationStage::SetNs, "denied"),
+            "exec stage set_ns: denied"
+        );
+        assert_eq!(
+            super::stage_message(IsolationStage::CgroupJoin, format_args!("{}", 3)),
+            "exec stage cgroup_join: 3"
+        );
+        for stage in IsolationStage::ALL {
+            assert_eq!(
+                super::stage_message(stage, "x"),
+                format!("exec stage {}: x", stage.as_str())
+            );
+            assert!(!stage.as_str().contains(char::is_uppercase), "{stage:?}");
+        }
+    }
 
     /// REPAIR-5・#4733: 結果行が無く書き込み端も閉じない場合、`read_worker_result_line` は期限で `Internal` を返す。
     #[test]
@@ -3377,7 +3443,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert_eq!(
             err.message(),
-            "exec stage Spawn: the worker result was not received in time"
+            "exec stage spawn: the worker result was not received in time"
         );
         assert!(
             el >= Duration::from_millis(200) && el < Duration::from_secs(2),
@@ -3756,7 +3822,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::FailedPrecondition);
         assert_eq!(
             err.message(),
-            "exec stage SetNs: the exec target is not PID 1 of a directly nested PID namespace \
+            "exec stage set_ns: the exec target is not PID 1 of a directly nested PID namespace \
              (violation: exec_target/exec_target_not_nested_pid1, SUP-6)"
         );
     }
@@ -3849,7 +3915,7 @@ mod tests {
         let err = identify_pid1(&rec).unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotFound);
         assert!(
-            err.message().starts_with("exec stage SetNs: pidfd_open"),
+            err.message().starts_with("exec stage set_ns: pidfd_open"),
             "{}",
             err.message()
         );
@@ -3902,20 +3968,20 @@ mod tests {
             ExecRequest::new("/bin/true", ["a\0b"]).unwrap_err(),
         ] {
             assert_eq!(bad.code(), ErrorCode::InvalidArgument);
-            assert!(bad.message().starts_with("exec stage Validate: "));
+            assert!(bad.message().starts_with("exec stage validate: "));
         }
         // 上限は集めながら確かめ、超えた時点で打ち切る（無限のイテレータでも確保し続けず拒否する）。
         let endless = ExecRequest::new("/bin/true", std::iter::repeat("x")).unwrap_err();
         assert_eq!(endless.code(), ErrorCode::InvalidArgument);
         assert_eq!(
             endless.message(),
-            "exec stage Validate: argv has too many elements"
+            "exec stage validate: argv has too many elements"
         );
         let huge = "x".repeat(ENTRYPOINT_MAX_STRING_BYTES);
         let oversized = ExecRequest::new("/bin/true", [huge.as_str()]).unwrap_err();
         assert_eq!(
             oversized.message(),
-            "exec stage Validate: argv exceeds the size limit"
+            "exec stage validate: argv exceeds the size limit"
         );
         let var = EnvVar::parse("K=V").unwrap();
         let many = vec![var.clone(); ENTRYPOINT_MAX_ENV];
@@ -3927,7 +3993,7 @@ mod tests {
         assert_eq!(too_many.code(), ErrorCode::InvalidArgument);
         assert_eq!(
             too_many.message(),
-            "exec stage Validate: too many env elements"
+            "exec stage validate: too many env elements"
         );
         // 対照: テストプロセス自身は環境変数を持つ。
         assert!(std::env::vars_os().next().is_some());
@@ -4350,7 +4416,7 @@ mod tests {
         assert_eq!(back.error.code(), ErrorCode::Internal);
         assert_eq!(
             back.error.message(),
-            "exec stage Spawn: the exec worker returned a malformed result"
+            "exec stage spawn: the exec worker returned a malformed result"
         );
         assert_eq!(back.violation, None);
 
@@ -4426,7 +4492,7 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::Internal, "{bad:?}");
             assert_eq!(
                 e.message(),
-                "exec stage Spawn: the exec worker returned a malformed result"
+                "exec stage spawn: the exec worker returned a malformed result"
             );
         }
     }
@@ -4515,7 +4581,7 @@ mod tests {
             assert_eq!(err.error.code(), ErrorCode::InvalidArgument, "{label}");
             assert_eq!(
                 err.error.message(),
-                "exec stage Spawn: a tty exec cannot take stdio fds",
+                "exec stage spawn: a tty exec cannot take stdio fds",
                 "{label}"
             );
         }
@@ -4611,13 +4677,13 @@ mod tests {
     fn sec4_sup6_2385_sender_closed_keeps_worker_failure_and_rejects_success() {
         let reason = ViolationReason::ExecTargetNotNestedPid1;
         let failure = WorkerFailure {
-            error: TraitError::new(ErrorCode::FailedPrecondition, "exec stage Validate: boom"),
+            error: TraitError::new(ErrorCode::FailedPrecondition, "exec stage validate: boom"),
             violation: Some(reason),
             stage: Some(IsolationStage::Validate),
         };
         let got = reject_unacknowledged_exit(Err(failure)).unwrap_err();
         assert_eq!(got.error.code(), ErrorCode::FailedPrecondition);
-        assert_eq!(got.error.message(), "exec stage Validate: boom");
+        assert_eq!(got.error.message(), "exec stage validate: boom");
         assert_eq!(got.violation, Some(reason));
         assert_eq!(got.stage, Some(IsolationStage::Validate));
 
@@ -4625,7 +4691,7 @@ mod tests {
         assert_eq!(got.error.code(), ErrorCode::Internal);
         assert_eq!(
             got.error.message(),
-            "exec stage Seccomp: the exec worker finished without handing over the seccomp listener"
+            "exec stage seccomp: the exec worker finished without handing over the seccomp listener"
         );
         assert!(got.violation.is_none());
     }
@@ -4633,10 +4699,10 @@ mod tests {
     /// SEC-4・SUP-6（#2385）: 受け渡しの拒否・期限切れは受け渡し側の code・段を保ち、回収の失敗は添えるだけで隠さない。
     #[test]
     fn sec4_sup6_2385_listener_failure_keeps_code_and_appends_reap_failure() {
-        let base = || TraitError::new(ErrorCode::Timeout, "exec stage Seccomp: not delivered");
+        let base = || TraitError::new(ErrorCode::Timeout, "exec stage seccomp: not delivered");
         let got = listener_failure(base(), Ok(ChildExit::Signaled(9)));
         assert_eq!(got.error.code(), ErrorCode::Timeout);
-        assert_eq!(got.error.message(), "exec stage Seccomp: not delivered");
+        assert_eq!(got.error.message(), "exec stage seccomp: not delivered");
         assert!(got.violation.is_none());
 
         let got = listener_failure(
@@ -4646,7 +4712,7 @@ mod tests {
         assert_eq!(got.error.code(), ErrorCode::Timeout);
         assert_eq!(
             got.error.message(),
-            "exec stage Seccomp: not delivered; cleanup also failed: reap failed"
+            "exec stage seccomp: not delivered; cleanup also failed: reap failed"
         );
     }
 
@@ -4699,7 +4765,7 @@ mod tests {
         TraitError::new(
             ErrorCode::FailedPrecondition,
             format!(
-                "exec stage SetNs: rejected (violation: {}/{}, {})",
+                "exec stage set_ns: rejected (violation: {}/{}, {})",
                 reason.kind().as_str(),
                 reason.as_str(),
                 reason.behavior_id()
@@ -4760,20 +4826,20 @@ mod tests {
         // ERR-4・#3294: 段の欄を足しても、メッセージ部分（ERR-1 の利用者向けの綴り）は従来のバイト列のまま。
         assert_eq!(
             String::from_utf8(encode_worker_result(&Err(err))).unwrap(),
-            "err INVALID_ARGUMENT prepare_rootfs rootfs_pivot/rootfs_is_host_root exec stage PrepareRootfs: \
+            "err INVALID_ARGUMENT prepare_rootfs rootfs_pivot/rootfs_is_host_root exec stage prepare_rootfs: \
              rootfs must not be the host root '/' (violation: rootfs_pivot/rootfs_is_host_root, CORE-1)\n"
         );
         // worker の経路で生じない違反（exec の子の entrypoint・launch だけの rootfs_pivot / mount_target）・
         // 種別の食い違い・未知の理由・違反なしは理由を持たない（結果行は `-` で、記録しない）。
         for message in [
-            "exec stage Spawn: x (violation: entrypoint/entrypoint_is_runtime_binary, SEC-1)",
-            "exec stage PrepareRootfs: x (violation: rootfs_pivot/rootfs_moved, SEC-1)",
-            "exec stage MountProc: x (violation: mount_target/target_moved, SEC-1)",
-            "exec stage Validate: x (violation: exec_target/rootfs_is_host_root, SEC-1)",
-            "exec stage SetNs: x (violation: rootfs_pivot/exec_target_not_nested_pid1, SUP-6)",
+            "exec stage spawn: x (violation: entrypoint/entrypoint_is_runtime_binary, SEC-1)",
+            "exec stage prepare_rootfs: x (violation: rootfs_pivot/rootfs_moved, SEC-1)",
+            "exec stage mount_proc: x (violation: mount_target/target_moved, SEC-1)",
+            "exec stage validate: x (violation: exec_target/rootfs_is_host_root, SEC-1)",
+            "exec stage set_ns: x (violation: rootfs_pivot/exec_target_not_nested_pid1, SUP-6)",
             "x (violation: exec_target/bogus, SUP-6)",
             "x (violation: exec_target_not_nested_pid1, SUP-6)",
-            "exec stage SetNs: no violation here",
+            "exec stage set_ns: no violation here",
         ] {
             let err = TraitError::new(ErrorCode::FailedPrecondition, message);
             assert_eq!(exec_worker_reason_of(&err), None, "{message}");
@@ -4790,7 +4856,7 @@ mod tests {
             worker_violation_failure(ViolationReason::ExecTargetCgroupMismatch)
                 .error
                 .message(),
-            "exec stage SetNs: the exec target does not belong to the recorded container cgroup \
+            "exec stage set_ns: the exec target does not belong to the recorded container cgroup \
              (violation: exec_target/exec_target_cgroup_mismatch, SEC-1)"
         );
     }
@@ -5031,7 +5097,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::NotFound);
         assert_eq!(
             err.message(),
-            "exec stage Landlock: failed to read config.json"
+            "exec stage landlock: failed to read config.json"
         );
     }
 
@@ -5044,7 +5110,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert!(
-            err.message().starts_with("exec stage Landlock: "),
+            err.message().starts_with("exec stage landlock: "),
             "{}",
             err.message()
         );
@@ -5078,7 +5144,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::NotFound);
         assert_eq!(
             err.message(),
-            "exec stage Validate: rootfs directory not found"
+            "exec stage validate: rootfs directory not found"
         );
 
         std::fs::create_dir(dir.join("real")).unwrap();
@@ -5087,7 +5153,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert_eq!(
             err.message(),
-            "exec stage Validate: rootfs must not contain a symlink"
+            "exec stage validate: rootfs must not contain a symlink"
         );
 
         std::fs::write(
@@ -5100,7 +5166,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert_eq!(
             err.message(),
-            "exec stage Validate: rootfs must not be the filesystem root"
+            "exec stage validate: rootfs must not be the filesystem root"
         );
     }
 
@@ -5153,7 +5219,7 @@ mod tests {
             });
             assert_eq!(err.code(), ErrorCode::PermissionDenied, "{name}");
             let want = format!(
-                "exec stage Validate: rootfs changed after validation \
+                "exec stage validate: rootfs changed after validation \
                  (violation: mount_target/{reason}, {id})"
             );
             assert_eq!(err.message(), want, "{name}");
@@ -5180,7 +5246,7 @@ mod tests {
         let err = load_exec_bundle(&dir).unwrap_err().error;
         assert_eq!(
             err.message(),
-            "exec stage Validate: rootfs directory not found"
+            "exec stage validate: rootfs directory not found"
         );
         assert_eq!(exec_worker_reason_of(&err), None);
 
@@ -5198,7 +5264,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
         assert_eq!(
             err.message(),
-            "exec stage Validate: bundle path must be a directory reachable without symlinks"
+            "exec stage validate: bundle path must be a directory reachable without symlinks"
         );
         assert_eq!(exec_worker_reason_of(&err), None);
         let sink = RecordingSink::new(false);
@@ -5214,9 +5280,9 @@ mod tests {
     fn sec4_err4_3294_err_line_without_stage_field_is_malformed() {
         for line in [
             // 旧形式・違反あり（違反の欄が段の欄に入り、未知のトークンになる）。
-            &b"err FAILED_PRECONDITION exec_target/exec_target_not_nested_pid1 exec stage SetNs: x (violation: exec_target/exec_target_not_nested_pid1, SUP-6)\n"[..],
+            &b"err FAILED_PRECONDITION exec_target/exec_target_not_nested_pid1 exec stage set_ns: x (violation: exec_target/exec_target_not_nested_pid1, SUP-6)\n"[..],
             // 旧形式・違反なし（違反の欄が欠け、メッセージ先頭の `exec` は有効な段トークンだが違反の欄が壊れている）。
-            b"err INTERNAL - exec stage Spawn: x\n",
+            b"err INTERNAL - exec stage spawn: x\n",
             b"err INTERNAL -\n",
             // 不正な段の欄: Debug 綴り・未知・違反なしで段あり・違反の欄の欠け。
             b"err INTERNAL SetNs exec_target/exec_target_not_nested_pid1 m\n",
@@ -5228,7 +5294,7 @@ mod tests {
             assert_eq!(failure.error.code(), ErrorCode::Internal, "{line:?}");
             assert_eq!(
                 failure.error.message(),
-                "exec stage Spawn: the exec worker returned a malformed result",
+                "exec stage spawn: the exec worker returned a malformed result",
                 "{line:?}"
             );
             assert_eq!(failure.violation, None, "{line:?}");

@@ -117,7 +117,8 @@ fn oci7_missing_targets_report_not_found() {
 /// 受け入れ条件 1（停止中のコンテナだけが参照するイメージに force をかけても、起動に要る構成と blob が
 /// テーブルとディスクに揃っている）と 2（無参照のイメージの削除で manifest・config・非共有レイヤーが消える）を
 /// 確かめる。実際の `start` は oci から呼べない（core に依存しない）ため、実機での
-/// `create`・`stop`・`image rm --force`・`start` の確認は TASK-184 に任せる。
+/// `create`・`stop`・`image rm --force` の確認は `crates/cli/tests/local_image_gc.rs` のシナリオ B・C（TASK-184.1・#663）にある。
+/// 停止中のコンテナ自身の再起動は `start` が `Created` しか受けないため未充足（同ファイル冒頭）。
 #[cfg(unix)]
 #[test]
 fn oci7_image_rm_force_through_store_guard() {

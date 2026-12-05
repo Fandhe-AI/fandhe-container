@@ -407,6 +407,23 @@ name = "plugin_peer_audit_delivery"
 path = "tests/plugin_peer_audit_delivery.rs"
 harness = false
 
+# 既定の macOS の TMPDIR と同じ長さ（56 バイト）の runtime directory で、入口 open_backend_runtime から
+# probe_backend_runtime の最初の ping が本物の plugin（本試験バイナリの複製）との往復で通ることの結合試験
+# （PLUG-11・PLUG-2・REPAIR-4・#4705）。plugin は引数なしで起動されるため独自 main（harness = false）。
+# root 不要で既定のテスト集合に含まれる。依存は不変。Linux と macOS で実行し、Windows は適用外。
+[[test]]
+name = "plugin_backend_probe_real"
+path = "tests/plugin_backend_probe_real.rs"
+harness = false
+
+# SessionExchange が起動 API の observer を OpRecorder へ渡し、往復 1 回につき記録 1 件（成功・失敗・期限切れ）に
+# なることの結合試験（PLUG-1・REPAIR-4・REPAIR-5・#4690）。plugin は本試験バイナリの複製で引数なしで起動されるため
+# 独自 main（harness = false）。root 不要で既定のテスト集合に含まれる。依存は不変。Linux と macOS で実行し、Windows は適用外。
+[[test]]
+name = "plugin_session_exchange_ops"
+path = "tests/plugin_session_exchange_ops.rs"
+harness = false
+
 # create の mounts[].destination 拒否が本番の記録先（@audit.log）へ届くことの結合試験（SEC-4・OCI-4・#2480）。
 # FileAuditSink は fork した子で書くため単一スレッドの独自 main（harness = false）。root 不要で既定のテスト集合に含まれる。
 [[test]]

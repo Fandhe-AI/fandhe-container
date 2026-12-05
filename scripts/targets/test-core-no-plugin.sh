@@ -14,7 +14,7 @@ tree="$(cargo tree -p fandhe-container-core --no-default-features -e normal)" ||
   echo "NG: cargo tree failed" >&2
   exit 1
 }
-if printf '%s\n' "${tree}" | grep -q 'fandhe-container-plugin'; then
+if grep -q 'fandhe-container-plugin' <<<"${tree}"; then
   echo "NG: the plugin-disabled dependency tree contains fandhe-container-plugin" >&2
   exit 1
 fi

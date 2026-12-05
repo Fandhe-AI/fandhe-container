@@ -19,7 +19,7 @@
 //!
 //! ExitWatchRequest（kind 8。終了の購読。SUP-1・CRI-1・REPAIR-5・#3683）が成功した接続も例外で、接続の複製を
 //! [`super::target::SignalSlot`] が預かり（スレッドを増やさない）、コンテナの終了・世代交代・保持期限で閉じる
-//! （= 購読者の起床）。期限切れと相手が閉じた購読は accept ループが周回ごとに整理する。
+//! （= 購読者の起床）。期限切れと相手が閉じた購読は accept ループがその出来事で起きて整理する。
 //!
 //! ExecHandoverRequest が成功した接続だけは例外で、`exec_guard` のガードスレッドが閉じずに預かり（accept ループは先へ進む）、
 //! 2 つ目の要求（ExecCgroupNotify）と切断を監視する。ガードの数と待ちには上限がある（SUP-6・REPAIR-5・#2626）。
@@ -32,14 +32,14 @@
 //! 残る問題: `sendmsg` が成功した直後にクライアントが期限切れで接続を閉じると、`stdin_once` の端は渡った後に
 //! カーネルが閉じる（コンテナは EOF を受ける）。絶対期限とクライアントの余裕で窓を小さくするが、なくせない。
 //!
-//! サーバスレッドは停止可能（`accept` の non-blocking ポーリング）。restart の再 launch の再構成（#2043）で
-//! スレッドを止める必要が出たときの口である。
+//! サーバスレッドは接続・停止の合図・預かった終了購読の出来事（終了・切断・期限）でだけ起きる（#5082）。
+//! 停止は、restart の再 launch の再構成（#2043）でスレッドを止める必要が出たときの口である。
 
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -57,8 +57,12 @@ use super::protocol::{
     ReopenLogRequestFrame, RequestHeader, ResponseFrame, SIGNAL_REQUEST_PAYLOAD_LEN,
     SignalDeadline, SignalRequestFrame, encode_hello,
 };
-use super::target::{ExitWatchHandle, SignalSlot, TakenInput, wait_reply};
+use super::target::{
+    DEFAULT_MAX_EXIT_WATCHERS, ExitWatchHandle, SignalSlot, TakenInput, wait_reply,
+};
 use crate::logs::TapStreams;
+use crate::sys::{POLL_GONE_MASK, POLL_IN, poll_revents};
+use crate::wake::Waker;
 
 /// 1 要求の種類（計測の操作名を分けるため。REPAIR-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,17 +81,31 @@ enum RequestOp {
 
 /// 終了購読の接続を、整理（[`SignalSlot::prune_exit_watchers`]）が non-blocking の 1 バイト読み取りで調べられる形にする。
 /// 購読者は Ack の後に何も送らない規約なので、読めたバイトは規約違反（落とす）、EOF は相手の切断、`WouldBlock` は生存。
-impl ExitWatchHandle for UnixStream {
+struct WatchedConnection(Arc<UnixStream>);
+
+impl ExitWatchHandle for WatchedConnection {
     fn is_dead(&mut self) -> bool {
         let mut byte = [0u8; 1];
         loop {
-            return match self.read(&mut byte) {
+            return match (&*self.0).read(&mut byte) {
                 Ok(_) => true,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => true,
             };
         }
+    }
+
+    fn connection(&self) -> Option<Arc<UnixStream>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for WatchedConnection {
+    /// 待っている accept ループを起こし、持っている参照を手放させる（それで購読者に EOF が届く）。
+    /// 書く側は閉じない（購読の `Response(Ok)` をまだ送っていないことがある）。
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Read);
     }
 }
 
@@ -100,7 +118,7 @@ pub struct ServeConfig {
     pub write_timeout: Duration,
     /// 送信期限の後に、返信を待つ猶予。
     pub reply_grace: Duration,
-    /// accept のポーリング間隔（停止要求を見る間隔でもある）。
+    /// `accept` や待ちに失敗したときの再試行の間隔（接続・停止の合図・終了購読の出来事はこの間隔を待たない）。
     pub poll_interval: Duration,
 }
 
@@ -340,7 +358,11 @@ fn handle_exit_watch(
     let Ok(held) = stream.try_clone() else {
         return respond(&mut stream, ControlReason::Internal);
     };
-    let reason = slot.watch_exit(request.pid, Box::new(held), request.hold());
+    let reason = slot.watch_exit(
+        request.pid,
+        Box::new(WatchedConnection(Arc::new(held))),
+        request.hold(),
+    );
     respond(&mut stream, reason)
 }
 
@@ -705,7 +727,7 @@ fn absolute_deadline_within(
 
 /// accept ループのスレッドとその停止の口。`Drop` で停止を要求して期限つきで join する。
 pub struct ControlServer {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Waker>,
     done: std::sync::mpsc::Receiver<()>,
     handle: Option<JoinHandle<()>>,
 }
@@ -741,7 +763,7 @@ impl ControlServer {
         guards: Option<Arc<ExecGuardPool>>,
     ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Waker::new()?);
         let (done_tx, done) = channel();
         let thread_stop = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
@@ -767,7 +789,7 @@ impl ControlServer {
 
     /// 停止を要求し、期限つきで終了を待つ。
     pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.wake();
         let Some(handle) = self.handle.take() else {
             return;
         };
@@ -788,7 +810,7 @@ impl ControlServer {
     /// 停止を要求し、`timeout` 内にスレッドが終わったことを確かめて join する（[`Self::shutdown`] と違い、
     /// 止まらなければ `false` を返して切り離さない。呼び出し側は再 launch をしない。#2043・REPAIR-5）。
     fn stop_confirmed(&mut self, timeout: Duration) -> bool {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.wake();
         let Some(handle) = self.handle.take() else {
             return true;
         };
@@ -964,16 +986,32 @@ impl super::target::RelaunchPause for PausableServer {
     }
 }
 
+/// 接続・停止の合図・終了購読の出来事のどれかまで待ち、`listener` の `revents` を返す。
+/// 購読の出来事は次の周回の整理で必ず一覧から外れるので、立ったままにならない。
+fn wait_for_event(listener: &UnixListener, slot: &SignalSlot, stop: &Waker) -> io::Result<i16> {
+    let (watched, timeout) = slot.exit_watch_events();
+    // 先頭が listener、続いて購読。残り（最低 1 つ）が停止の合図。
+    let mut fds = [stop.as_fd(); DEFAULT_MAX_EXIT_WATCHERS + 2];
+    let others = watched.iter().map(|connection| connection.as_fd());
+    for (entry, fd) in fds
+        .iter_mut()
+        .zip([listener.as_fd()].into_iter().chain(others))
+    {
+        *entry = fd;
+    }
+    poll_revents(fds, POLL_IN, timeout).map(|[revents, ..]| revents)
+}
+
 fn accept_loop(
     listener: &UnixListener,
     slot: &SignalSlot,
     expected_uid: u32,
     config: &ServeConfig,
-    stop: &AtomicBool,
+    stop: &Waker,
     observer: &Arc<ControlObserver>,
     guards: Option<&Arc<ExecGuardPool>>,
 ) {
-    while !stop.load(Ordering::SeqCst) {
+    while !stop.is_woken() {
         // 接続が続く間も期限切れ・相手が閉じた終了購読の fd が残らないよう、毎周回で整理する（#3683・REPAIR-5）。
         slot.prune_exit_watchers(Instant::now());
         match listener.accept() {
@@ -1003,7 +1041,12 @@ fn accept_loop(
                 );
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(config.poll_interval);
+                match wait_for_event(listener, slot, stop) {
+                    Ok(revents) if revents & POLL_GONE_MASK == 0 => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    // listener の異常や待てないターゲットでは、立ったままの事象で全力ループしない。
+                    _ => std::thread::sleep(config.poll_interval),
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
@@ -1053,5 +1096,30 @@ mod reopen_failure_tests {
             let e = TraitError::new(code, "the parent directory is not trusted");
             assert_eq!(reopen_failure(&e), want, "{code:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SUP-1・REPAIR-5・#5088: 接続の参照を持って待っている間に購読のハンドルを破棄すると、期限を待たずに起きる。
+    #[test]
+    fn sup1_repair5_5088_dropping_watched_connection_wakes_waiter() {
+        // 購読者の側は開いたままにする（起こすのがハンドルの破棄だけになる）。
+        let (held, _subscriber) = UnixStream::pair().unwrap();
+        let handle = WatchedConnection(Arc::new(held));
+        let connection = handle.connection().unwrap();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            // 破棄の前は何も起きていない。
+            let idle = poll_revents([connection.as_fd()], POLL_IN, Duration::ZERO).unwrap();
+            ready.send(idle).unwrap();
+            poll_revents([connection.as_fd()], POLL_IN, Duration::from_secs(30)).unwrap()
+        });
+        assert_eq!(waiting.recv().unwrap(), [0]);
+        drop(handle);
+        let [revents] = waiter.join().unwrap();
+        assert_eq!(revents & POLL_IN, POLL_IN);
     }
 }

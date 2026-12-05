@@ -277,8 +277,9 @@ pub enum DevptsGidSource<'a> {
 
 /// devpts の `gid=` の決定（純粋関数）。rootful は `Tty`（5）、rootless は gid 5 が写像されていれば
 /// `Tty`、されていなければ `Omitted`（`gid=` のキー自体を渡さない）。結果は [`sys::DevptsGid`] の 2 通りに
-/// 限られ、任意の gid を作る経路は無い（#1663 事後監査 P3）。
-fn devpts_gid(source: DevptsGidSource<'_>) -> sys::DevptsGid {
+/// 限られ、任意の gid を作る経路は無い（#1663 事後監査 P3）。start の `mounts[]` の許可表の `gid=` も、launcher が
+/// 本関数で同じ値を求めて照合する（#4717）。
+pub(crate) fn devpts_gid(source: DevptsGidSource<'_>) -> sys::DevptsGid {
     let mapped = match source {
         DevptsGidSource::Rootful => true,
         DevptsGidSource::Rootless(gid_map) => gid_map.host_id_of(DEVPTS_GID).is_some(),

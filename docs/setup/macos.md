@@ -13,19 +13,18 @@ macOS 利用者が fandhe-container を使う前に整えておく前提条件�
 | 項目 | 状態 | 備考 |
 | ---- | ---- | ---- |
 | VM の設定・起動・停止、virtiofs のデバイス構成、ゲスト内 mount の指示と報告の検証（`crates/platform-macos`） | 実装済み（実機未確認） | 実行前提は entitlement とコード署名（下記）。実機確認は #1628 |
-| macOS backend plugin（`fandhe-container-plugin-macos`）の UDS 越しの create / start / stop | 実装済み（実機未確認） | create 要求ごとに kernel・initrd のパスを受け取る |
+| macOS backend plugin（`fandhe-container-plugin-macos`）の UDS 越しの create / start / stop | 実装済み（実機未確認） | create は bundle の `config.json` と固定の設置場所の kernel・initrd から組む。bind mount は未対応（#4691） |
 | microVM（Hypervisor.framework。`crates/microvm` の `hvf`・`fandhe-container-plugin-microvm` の start / stop） | 実装済み（実機確認は合成ゲストまで） | 実行前提は `com.apple.security.hypervisor` の署名と Apple Silicon の macOS 15 以降（「microVM（Hypervisor.framework）の entitlement とコード署名」節）。合成ゲストの記録は #3803、実 Linux ゲストは #3988 |
 | ゲストカーネル・initrd のビルドスクリプト | 実装済み（macOS ホストでのビルド・リンクと VM での起動は未確認） | `make guest-kernel-build`・`make guest-initrd-build` |
 | `fandhe-container setup` の手順表示 | 実装済み | 表示のみ。検出も適用もしない |
-| CLI から plugin を起動する経路と RPC | 未実装（設計案 #1869 の承認と実装 issue の起票は #2232） | 現状、日常操作コマンドは `FAILED_PRECONDITION`（5）などで fail-closed に止まる |
-| macOS の plugin の信頼性検証（PLUG-11） | core・CLI とも実装済み（#1865・#1867。所有者・モード・祖先・symlink 実体・拡張 ACL） | 拒否は `PERMISSION_DENIED`（6）・`platform backend plugin failed trust verification`、候補なしは `FAILED_PRECONDITION`（5）・`platform backend plugin is not installed`。許可済みハッシュ一覧は未配線（設計は #1868、承認の追跡は #2231）のため、現状は全件拒否される |
+| CLI から plugin を起動する経路と RPC | 起動と死活確認まで実装済み（#4684・#4705。設計は #1869、2026-11-13 に #2232 で承認） | 検証を通った plugin を起動して `ping` を 1 往復させるが、都度起動ではコマンドをまたいでコンテナを保てないため、日常操作コマンドは `FAILED_PRECONDITION`（5）で fail-closed に止まる（#370） |
+| macOS の plugin の信頼性検証（PLUG-11） | core・CLI とも実装済み（#1865・#1867。所有者・モード・祖先・symlink 実体・拡張 ACL） | 拒否は `PERMISSION_DENIED`（6）・`platform backend plugin failed trust verification`、候補なしは `FAILED_PRECONDITION`（5）・`platform backend plugin is not installed`。許可済みハッシュ一覧は読み込み済み（#4697）で、一覧が無ければ `plugin hash allowlist is missing`（5）。検証と死活確認を通っても `platform backend plugin cannot keep containers across commands`（5）で止まる（#4705・#370） |
 | `setup` のステップの自動検出・適用 | 未実装（TASK-125） | |
 
 判断待ち:
 
 - 既定方式（常駐 VM の共用）の未決事項: #1906（`docs/design/macos-shared-vm.md`、承認待ち）
 - 状態ルートの既定: #2431（`docs/design/macos-state-root.md`。案 A 承認済み: 既定なし・`--root` 必須で `FAILED_PRECONDITION`。#4665）
-- 許可済みハッシュ一覧の置き場所と作り方: 設計は #1868（`docs/design/plugin-hash-allowlist.md`、承認待ち）、承認の追跡は #2231
 - Intel Mac への対応: ゲストカーネルは arm64 のみ（#1823 で決定済み）
 
 ## `fandhe-container setup` の表示
@@ -112,7 +111,7 @@ macOS で `fandhe-container setup` を実行すると、次の 3 ステップを
   ```
 
 - 再ビルドすると署名が外れるため、ビルドのたびに署名し直す。`CARGO_TARGET_DIR` を変えるとバイナリの場所も変わる
-- 許可済みハッシュ一覧に載せる値は署名後のバイナリの sha256 とし、再ビルドと再署名のたびに取り直す（#1539。一覧自体は未配線で、追跡は #1868・#2231）
+- 許可済みハッシュ一覧に載せる値は署名後のバイナリの sha256 とし、再ビルドと再署名のたびに取り直す（#1539。一覧の作り方は「許可済みハッシュ一覧」節）
 - 対応環境: Apple Silicon の macOS 15 以降のみ。macOS 15 未満は `UNIMPLEMENTED`（`hypervisor GIC requires macOS 15 or later`。GICv3 の `hv_gic_*` API の版による）、Intel Mac（macOS の x86_64）でも plugin-microvm は `UNIMPLEMENTED` になる
 - 実機の記録（macOS 27.2・Apple M4 Max・#3803）: ad-hoc 署名（`--sign -`）で `hv_vm_create` は成功し、entitlement が無いときの戻り値は `HV_DENIED` だった。実装は `HV_DENIED` を `PermissionDenied`（CLI では `PERMISSION_DENIED`）に写す（`crates/microvm/src/hvf_abi.rs`）
 - 実機の上限の記録（macOS 27.2・Apple M4 Max・#3997）: IPA 幅は既定 36 ビット・最大 40 ビット、`hv_vm_get_max_vcpu_count` は 64 だった。実装の上限（IPA 36 ビット・vCPU 32 台）はこの範囲に収まる。64 は照会した値で、他の機種・版の値は見ていない
@@ -123,12 +122,12 @@ macOS で `fandhe-container setup` を実行すると、次の 3 ステップを
 - カーネル: `make guest-kernel-build` で作る。出力は `target/guest-kernel/<guest/kernel/source.lock の版>/arm64/Image`（ほかに `config`・`build-info.txt`）。GPL-2.0 で、ソース提供の材料と取得物の sha256 照合は `guest/kernel/README.md` にある。tarball の署名検証は未確認。ビルド環境のユーザー名・ホスト名は中立の固定値で埋め込まれる（#4590）。それ以前にビルドした Image はログを public の issue へ貼る前に作り直す（詳細は同 README）
 - initrd: `make guest-initrd-build` で作る（`rustup target add aarch64-unknown-linux-musl` が要る）。出力は `target/guest-initrd/aarch64/initrd.cpio.gz` と `build-info.txt`（`GUEST_INITRD_WITH_RUNTIME=1` で共用 VM 向けの cli・supervisor も入る。#2275）
 - どちらの成果物もコミットしない。macOS ホストでのビルド・リンクと VM での起動は未確認である（#1628）
-- 配置は判断待ちである。製品として kernel・initrd を置く既定の場所は無い。plugin-macos は create 要求ごとにパスを受け取るが、CLI から渡す経路は未実装（設計は #1869、承認と実装 issue の起票は #2232）。共用 VM の保持役とゲスト向けバイナリの配置は #1906 の判断待ち
-- 実機前提テストでは環境変数 `FANDHE_CONTAINER_MACOS_VM_KERNEL` などで渡す（`docs/verification/real-machine-tests.md`の「ゲスト資産の用意」を参照）。試験専用で、製品の設定経路ではない
+- 配置: plugin-macos は固定の `/usr/local/libexec/fandhe-container/guest/Image`（カーネル）と `/usr/local/libexec/fandhe-container/guest/initrd.img`（initrd。`make guest-initrd-build` の `initrd.cpio.gz` を置く）を読む。差し替える設定は無い（#4691・[plugin-backend-wiring.md](../design/plugin-backend-wiring.md) 4.3「W7 の決定」）。置くには管理者の権限が要る。CLI から plugin へ往復する配線は #4705 の残り。共用 VM の保持役とゲスト向けバイナリの配置は #1906 の判断待ち
+- platform-macos の実機前提テスト（`vm_boot` など）では環境変数 `FANDHE_CONTAINER_MACOS_VM_KERNEL` などで渡す（plugin-macos E2E は上の固定の設置場所を読む。`docs/verification/real-machine-tests.md`の「ゲスト資産の用意」を参照）。試験専用で、製品の設定経路ではない
 
 ## plugin の配置と信頼性検証
 
-導入場所と信頼性検証（PLUG-11）の要件を次に示す。ただし許可済みハッシュ一覧が未配線（追跡は #2231）のため、現状はどの plugin も検証で拒否される（fail-closed）。
+導入場所と信頼性検証（PLUG-11）の要件を次に示す。許可済みハッシュ一覧（次節）に載っていない plugin は拒否される（fail-closed）。
 
 - 導入場所（ファイル名は `fandhe-container-plugin-macos`）:
   - system: `/usr/local/libexec/fandhe-container/plugins`
@@ -139,7 +138,38 @@ macOS で `fandhe-container setup` を実行すると、次の 3 ステップを
 - `/usr/local` が group 書き込み可の環境（古い Homebrew など）では、system の探索先が祖先の検査で拒否される
 - 署名後のハッシュ: plugin-macos は Virtualization.framework の entitlement のために署名が要り（上の「entitlement とコード署名」と `docs/verification/real-machine-tests.md` の `codesign` の手順を参照）、署名でバイナリが変わる。許可済みハッシュ一覧に載せる値は署名後のバイナリの sha256 とし、再ビルドと再署名のたびに取り直す（#1539）。plugin-microvm も署名が要るため同様に署名後の sha256 を使う（「microVM（Hypervisor.framework）の entitlement とコード署名」節）
 - CLI の失敗: 拒否は `PERMISSION_DENIED`（6）、候補なしは `FAILED_PRECONDITION`（5）。どちらもパス・plugin 名を出力しない固定文言（#1867）
-- 未確定・未確認: 許可済みハッシュ一覧の置き場所と指定方法は未確定（設計は #1868、承認の追跡は #2231）。plugin の起動と RPC は未実装（設計は #1869、追跡は #2232）。権限の実態は実機で未確認（#1628・#1923）
+- 未確認: 権限の実態は実機で未確認（#1628・#1923）
+
+## 許可済みハッシュ一覧（PLUG-11）
+
+plugin は、自分のスコープの許可済みハッシュ一覧に sha256 が載っているときだけ起動する（#4697。設計は [plugin-hash-allowlist.md](../design/plugin-hash-allowlist.md)、2026-11-13 に #2231 で承認）。
+
+- 置き場所（固定。フラグ・環境変数・`--root` で変える経路は無い）:
+  - system: `/usr/local/libexec/fandhe-container/plugins/allowed-sha256sums`
+  - user: `$XDG_DATA_HOME/fandhe-container/plugins/allowed-sha256sums`（`XDG_DATA_HOME` が絶対パスのときだけ。無ければ `~/Library/Application Support/fandhe-container/plugins/allowed-sha256sums`）
+- 照合はスコープごと: system の plugin は system の一覧、user の plugin は user の一覧だけで照合する。`PATH` 探索で見つかった候補は登録の前に除く
+- 形式: `shasum -a 256`（`sha256sum` 互換）の出力の行。ラベル（ファイル名）部分は照合に使わない
+- 一覧ファイルも plugin と同じ所有者・モード・祖先・拡張 ACL の検査を受ける
+- 載せる値は署名後のバイナリの sha256 とする（#1539）。再ビルド・再署名のたびに古い行を消して取り直す
+
+system スコープの例（管理者の権限が要る。fandhe-container は実行しない）:
+
+```sh
+shasum -a 256 /usr/local/libexec/fandhe-container/plugins/fandhe-container-plugin-macos \
+  | sudo tee -a /usr/local/libexec/fandhe-container/plugins/allowed-sha256sums
+```
+
+user スコープの例（`XDG_DATA_HOME` を使わない場合）:
+
+```sh
+shasum -a 256 ~/Library/Application\ Support/fandhe-container/plugins/fandhe-container-plugin-macos \
+  >> ~/Library/Application\ Support/fandhe-container/plugins/allowed-sha256sums
+```
+
+- 一覧は呼び出しごとに読み直し、キャッシュしない。書き換えは次のコマンドから効く
+- CLI の失敗（どちらもパス・plugin 名を出さない固定文言）:
+  - スコープの一覧が無い: `plugin hash allowlist is missing`（`FAILED_PRECONDITION`・5）。一覧が無ければどの plugin も拒否する
+  - 一覧が読めない・信頼できない・形式が不正: `plugin hash allowlist is untrusted or malformed`（`PERMISSION_DENIED`・6）
 
 ## 状態ルート
 
@@ -154,6 +184,5 @@ macOS には状態ルートの既定が無く（案 A 承認済み・恒久）�
 | #3988 | Apple Silicon 実機での実 Linux ゲストの割り込みと UART の確認（人間担当） | 現状 |
 | #4015 | Apple Silicon 実機での level 扱いの SPI と virtio の trigger の既定の確認（人間担当。#3908・#4014 の後） | 現状 |
 | #1867 | macOS の信頼性検証の結果を CLI に反映（反映済み） | plugin の配置と信頼性検証 |
-| #1868・#2231 | 許可済みハッシュ一覧 | plugin の配置と信頼性検証 |
-| #1869・#2232 | plugin の起動と RPC の配線 | 現状、ゲストカーネルと initrd の用意と配置 |
+| #370 | コマンドをまたいでコンテナを保つ（常駐の plugin） | 現状 |
 | #2431 | 状態ルートの既定 | 状態ルート |

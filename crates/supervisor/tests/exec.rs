@@ -954,7 +954,7 @@ mod linux {
         let err = reapply_restrictions(restrictions_for_a).expect_err("A's restrictions on B");
         assert_eq!(
             err.message(),
-            "exec stage SetNs: the user or mount namespace after joining is not the one of the prepared \
+            "exec stage set_ns: the user or mount namespace after joining is not the one of the prepared \
              exec target (violation: exec_target/exec_joined_namespace_mismatch, SEC-1)"
         );
         // 何も適用していない（seccomp・NO_NEW_PRIVS とも未適用のまま）。
@@ -1496,7 +1496,7 @@ mod linux {
         assert_eq!(code, Some(3), "joiner output: {out}");
         assert_eq!(
             out.trim_end(),
-            "error: exec stage SetNs: the root directory after joining is not the recorded container \
+            "error: exec stage set_ns: the root directory after joining is not the recorded container \
              rootfs (violation: exec_target/exec_root_not_container_rootfs, SEC-1)\n\
              audit: delivery=Recorded records=1 layer=exec_target \
              reason=exec_root_not_container_rootfs path=none"

@@ -377,7 +377,7 @@ fn drive_reporting(
             if let PtyBehavior::Reject(code) = sc.pty {
                 let e = TraitError::new(
                     code,
-                    "exec stage Exec: the received pty master was rejected",
+                    "exec stage exec: the received pty master was rejected",
                 );
                 let _ = pty_hook(ExecPtyEvent::Failed(&e));
                 return Err(AuditedRejection::not_applicable(e));

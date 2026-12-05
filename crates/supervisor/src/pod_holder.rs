@@ -7,7 +7,7 @@
 //! stdout へ書く）。特権ランチャーは `StartArgs::parse` を通った argv だけを転送するので、この分岐の入口にはならない。
 //!
 //! # 構成
-//! - `frame`（OS 非依存）: 64 バイト固定の READY / ERROR フレーム
+//! - `frame`（OS 非依存）: 固定長（[`FRAME_LEN`]）の READY / ERROR フレーム
 //! - `holder`（Linux）: 保持役の手順（段 1・段 2）。詳細はそちらの doc
 //! - `client`（Linux）: 受信側の期限つき `read_ready`
 //!
@@ -37,6 +37,10 @@ pub const POD_HOLDER_SUBCOMMAND: &str = "pod-holder";
 
 /// 保持役に pod の pid namespace と pod-init も作らせる、第 2 引数（固定。sandbox の pid が `POD` のときだけ。#4815・#4816）。
 pub const POD_HOLDER_SHARE_PID: &str = "--share-pid";
+
+/// 保持役に pod の uts namespace を作らせ、続く引数の hostname を付けさせる引数（固定。`--share-pid` の後に置く。CRI-2・CORE-3・
+/// SEC-5・#4610）。保持役は core と同じ規則で hostname を再検査し、不正なら終了コード 2 で拒否する。
+pub const POD_HOLDER_HOSTNAME: &str = "--hostname";
 
 /// 受信側が READY を待つ契約上の上限。保持役の内部の最長の待ち（`getent` の期限と範囲写像の helper の期限の和）
 /// 以上にする。下の単体試験が内部の期限との関係を照合する。

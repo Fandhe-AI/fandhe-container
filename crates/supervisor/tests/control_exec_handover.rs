@@ -302,6 +302,37 @@ fn repair5_handover_with_expired_deadline_times_out_without_connecting() {
     assert_eq!(e.code(), ErrorCode::Timeout);
 }
 
+/// SUP-6・SUP-8・REPAIR-5・#4704: 接続はできるが `Hello` を返さない相手（listen したまま accept しない。接続は
+/// backlog に載る）は、期限で `Timeout` になる（不在の `Unavailable` と揃えない。期限切れと不在を区別するため）。
+/// 不在側は `sup6_sup8_sec4_2766_absent_supervisor_is_unavailable` が照合する。期限は 300ms を注入し、待つのはその期限だけ。
+#[test]
+fn sup6_sup8_repair5_4704_silent_peer_without_hello_times_out() {
+    use std::os::unix::net::UnixListener;
+    let root = TempRoot::new("nohello");
+    let id = ContainerId::new("nohello").unwrap();
+    let dir = root.0.join("nohello");
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    }
+    let listener = UnixListener::bind(dir.join("supervisor.sock")).unwrap();
+    let started = Instant::now();
+    let e = ControlExecHandover::new(root.0.clone())
+        .obtain(
+            &id,
+            NonZeroU32::new(std::process::id()).unwrap(),
+            started + Duration::from_millis(300),
+        )
+        .unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Timeout);
+    assert_eq!(
+        e.message(),
+        "the signal delivery did not complete within the timeout"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    drop(listener);
+}
+
 /// この試験プロセスの pid を持つ exec 子 cgroup の名前（`exec-<pid>-<seq>`）。作成通知の名前は接続の所有と結びつく
 /// （通知の名前の pid が `SO_PEERCRED` の pid と一致すること。SEC-1・#3808）ため、固定の偽名は使えない。
 fn own_name(seq: u32) -> String {

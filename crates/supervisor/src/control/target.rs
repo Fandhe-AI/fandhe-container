@@ -36,15 +36,17 @@
 //!
 //! ExitWatchRequest（kind 8）の受け入れ先として、スロットは購読の接続（[`ExitWatchHandle`]）を `SlotInner` に預かる。
 //! `Active` で pid が一致し枠に空きがあるときだけ預かり、`mark_exited`（init の回収）・`clear`・世代交代の `register` で
-//! 一覧を空にする。一覧を空にすること（= 接続を閉じること）が購読者への「起きよ」で、スレッドも I/O も使わない
-//! （ロックの下で行うのは fd の close だけ）。期限切れと相手が閉じた購読は [`SignalSlot::prune_exit_watchers`]
-//! （accept ループが定期的に呼ぶ）で落とす。保持の数は [`DEFAULT_MAX_EXIT_WATCHERS`]、1 購読の長さは
+//! 一覧を空にする。一覧を空にすること（= 接続を手放すこと）が購読者への「起きよ」で、スレッドも待ちも増やさない。
+//! 期限切れと相手が閉じた購読は [`SignalSlot::prune_exit_watchers`]
+//! （accept ループがその出来事で起きて呼ぶ）で落とす。保持の数は [`DEFAULT_MAX_EXIT_WATCHERS`]、1 購読の長さは
 //! `MAX_EXIT_WATCH_HOLD` + [`EXIT_WATCH_PRUNE_GRACE`] で有界。
 //!
-//! 応答の遅れは最大で監視ループの poll 間隔（`start_entry::POLL_INTERVAL`、100ms）。`run.rs`・`restart.rs` の
-//! 公開関数のシグネチャは変えない（REPAIR-1）。全 OS でコンパイル・テストする（std のみ）。
+//! 要求は監視ループを起こす。周期で確認する構成では、応答が最大で poll 間隔（`start_entry::POLL_INTERVAL`）遅れる。
+//! `run.rs`・`restart.rs` の公開関数のシグネチャは変えない（REPAIR-1）。全 OS でコンパイル・テストする（std のみ）。
 
 use std::num::NonZeroU32;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
 };
@@ -78,10 +80,16 @@ pub const DEFAULT_MAX_EXIT_WATCHERS: usize = 8;
 /// 通常はサーバ側の期限切れ（早すぎる EOF）は起きない。
 pub const EXIT_WATCH_PRUNE_GRACE: Duration = Duration::from_secs(1);
 
-/// 預かった終了購読の接続の口。`Drop` で接続を閉じる（= 購読者の起床）実装を前提にする（本番は `UnixStream`）。
+/// 預かった終了購読の接続の口。`Drop` で接続を手放す（= 購読者の起床）実装を前提にする。
 pub trait ExitWatchHandle: Send {
     /// 相手が接続を閉じた、または規約違反のデータを送ってきたなら `true`（待たない。落としてよい購読）。
     fn is_dead(&mut self) -> bool;
+
+    /// accept ループが並べて待つ接続。`is_dead` が真になるか `Drop` されると、読める状態になること。
+    #[cfg(target_os = "linux")]
+    fn connection(&self) -> Option<Arc<UnixStream>> {
+        None
+    }
 }
 
 struct ExitWatcher {
@@ -655,9 +663,23 @@ impl SignalSlot {
             .retain_mut(|w| now < w.expires && !w.handle.is_dead());
     }
 
-    /// 預かっている終了購読の数（試験と計測用）。
+    /// 預かっている終了購読の数（試験と計測に使う）。
     pub fn exit_watcher_count(&self) -> usize {
         self.lock().exit_watchers.len()
+    }
+
+    /// 次の整理まで待つ対象: 預かっている接続と、最も早い期限までの残り（購読が無ければ `Duration::MAX`）。
+    /// 返した接続を持つ間は購読者に終了が届かないので、待ちが終わったらすぐ手放すこと。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exit_watch_events(&self) -> (Vec<Arc<UnixStream>>, Duration) {
+        let inner = self.lock();
+        let watchers = &inner.exit_watchers;
+        let timeout = match watchers.iter().map(|w| w.expires).min() {
+            Some(expires) => expires.saturating_duration_since(Instant::now()),
+            None => Duration::MAX,
+        };
+        let connections = watchers.iter().filter_map(|w| w.handle.connection());
+        (connections.collect(), timeout)
     }
 
     /// 保留中の再起動を取り消す（明示 stop の意図を立てる。CancelRestartRequest。SUP-9・SUP-3・#2440）。
@@ -729,7 +751,13 @@ impl SignalSlot {
                     deadline,
                     reply,
                 }) {
-                    Ok(()) => Ok(rx),
+                    Ok(()) => {
+                        // 監視ループは出来事が来るまで眠っているので、受け箱を見に来させる。
+                        if let Some(token) = &inner.stop_intent {
+                            token.notify();
+                        }
+                        Ok(rx)
+                    }
                     Err(TrySendError::Full(_)) => Err(ControlReason::Busy),
                     Err(TrySendError::Disconnected(_)) => Err(ControlReason::NoHandle),
                 }
@@ -906,6 +934,15 @@ impl LaunchedProcess for ControlledProcess {
     #[cfg(target_os = "linux")]
     fn launch_pidfd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.inner.launch_pidfd()
+    }
+
+    /// 受け箱への投入を監視へ知らせる先（`stop_intent`）が無ければ空（`wait` の周期でしか要求を処理できない）。
+    #[cfg(target_os = "linux")]
+    fn wait_event_fds(&self) -> Vec<std::os::fd::BorrowedFd<'_>> {
+        if self.slot.lock().stop_intent.is_none() {
+            return Vec::new();
+        }
+        self.inner.wait_event_fds()
     }
 
     fn take_output(&self) -> Option<ContainerOutput> {
@@ -1932,6 +1969,58 @@ mod tests {
         drop(cp2);
         assert_eq!(slot.exit_watcher_count(), 0);
         assert_eq!(closed.load(Ordering::SeqCst), 2);
+    }
+
+    /// SUP-1・REPAIR-5・#5088: 購読が無ければ、待つ接続も期限も無い（定期的に起きない）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sup1_repair5_5088_no_watchers_wait_without_deadline() {
+        let (connections, timeout) = SignalSlot::new().exit_watch_events();
+        assert_eq!(connections.len(), 0);
+        assert_eq!(timeout, Duration::MAX);
+    }
+
+    /// SUP-1・REPAIR-5・#5088: 購読が複数なら、全部の接続と、最も早い期限までの残りを返す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sup1_repair5_5088_watchers_wait_until_earliest_deadline() {
+        struct Connected(Arc<UnixStream>);
+        impl ExitWatchHandle for Connected {
+            fn is_dead(&mut self) -> bool {
+                false
+            }
+            fn connection(&self) -> Option<Arc<UnixStream>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        let slot = SignalSlot::new();
+        let (fake, _, _) = Fake::new(100);
+        let _cp = ControlledProcess::new(Box::new(fake), slot.clone());
+        let started = Instant::now();
+        // 最短は先頭でも末尾でもない。
+        let held = [300, 100, 200].map(|secs| {
+            let connection = Arc::new(UnixStream::pair().unwrap().0);
+            let handle = Box::new(Connected(Arc::clone(&connection)));
+            let hold = Duration::from_secs(secs);
+            assert_eq!(slot.watch_exit(pid(100), handle, hold), ControlReason::Ok);
+            connection
+        });
+
+        let (connections, timeout) = slot.exit_watch_events();
+        assert_eq!(connections.len(), held.len());
+        assert!(
+            connections
+                .iter()
+                .zip(&held)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        let earliest = Duration::from_secs(100) + EXIT_WATCH_PRUNE_GRACE;
+        assert!(timeout <= earliest, "{timeout:?}");
+        assert!(
+            timeout >= earliest.saturating_sub(started.elapsed()),
+            "{timeout:?}"
+        );
     }
 
     // ---- 世代ごとの入出力（SUP-7・SUP-3・CRI-6・#4074）----

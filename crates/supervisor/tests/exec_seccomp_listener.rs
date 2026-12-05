@@ -145,7 +145,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert_eq!(
             err.message(),
-            "exec stage Seccomp: the received fd is not a seccomp notification fd"
+            "exec stage seccomp: the received fd is not a seccomp notification fd"
         );
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(cleanups.get(), 1);
@@ -162,13 +162,13 @@ mod linux {
                 drop(sender);
                 Err(TraitError::new(
                     ErrorCode::PermissionDenied,
-                    "exec stage Validate: refused before seccomp",
+                    "exec stage validate: refused before seccomp",
                 ))
             },
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::PermissionDenied);
-        assert_eq!(err.message(), "exec stage Validate: refused before seccomp");
+        assert_eq!(err.message(), "exec stage validate: refused before seccomp");
         assert_eq!(cleanups.get(), 1);
     }
 
@@ -188,7 +188,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert_eq!(
             err.message(),
-            "exec stage Seccomp: the exec worker finished without handing over the seccomp listener"
+            "exec stage seccomp: the exec worker finished without handing over the seccomp listener"
         );
         assert_eq!(cleanups.get(), 1);
     }
@@ -212,7 +212,7 @@ mod linux {
         assert_eq!(err.code(), ErrorCode::Timeout);
         assert_eq!(
             err.message(),
-            "exec stage Seccomp: the seccomp listener was not delivered in time"
+            "exec stage seccomp: the seccomp listener was not delivered in time"
         );
         assert!(started.elapsed() < Duration::from_secs(8));
         assert_eq!(cleanups.get(), 1);

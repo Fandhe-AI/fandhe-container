@@ -9,9 +9,8 @@
 //!
 //! # 呼び出し元（REPAIR-3）
 //! `crate::pasta_attach` の `PastaAttachHook` が、core の exec 直前の同期点（#1939）から呼ぶ（#1940）。起動途中の失敗での
-//! 逆順の停止・PID 1 の回収後の pasta → holder の停止・途中死の検知もそちらが行う。pidfd による監視は採らず、本モジュールの
-//! 生存確認は未回収の `Child` の `try_wait` で行う（std の `create_pidfd` は unstable で、`sys` に `pidfd_open` も無い。
-//! unsafe を足さない）。restart で作り直す経路は、再 launch 自体は #2043 で成立したが、holder を含む構成での restart は未確認（#341・#3331）。
+//! 逆順の停止・PID 1 の回収後の pasta → holder の停止・途中死の検知もそちらが行う。
+//! restart で作り直す経路は、再 launch 自体は #2043 で成立したが、holder を含む構成での restart は未確認（#341・#3331）。
 
 //! # 起動の制約（12.10・fail-closed）
 //! - **main スレッドから呼ぶ**: holder の `PR_SET_PDEATHSIG` は spawn したスレッドの終了でも届く。start の手順 8
@@ -33,6 +32,7 @@
 //!   （`tests/netns_holder_launch_userns.rs` で照合する）
 
 use std::ffi::OsStr;
+use std::os::fd::OwnedFd;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -44,6 +44,7 @@ use fandhe_container_net::netns_holder::{
     NETNS_HOLDER_SUBCOMMAND, NetnsHolderChannel, NetnsHolderFds, READY_TIMEOUT, REAP_TIMEOUT,
     STOP_GRACE,
 };
+use fandhe_container_net::pasta::process::child_exit_fd;
 
 /// holder の stderr を材料へ載せる上限（エスケープ後。12.9）。
 pub const STDERR_CAP: usize = 4096;
@@ -430,6 +431,11 @@ impl NetnsHolderProcess {
         }
     }
 
+    /// 終了すると読める fd。取れなければ `None`（[`Self::try_exit`] を周期で呼ぶ。SUP-1）。
+    pub fn exit_fd(&mut self) -> Option<OwnedFd> {
+        child_exit_fd(self.child.as_mut()?)
+    }
+
     /// 段階を上げて止める: STOP → [`STOP_GRACE`] → SIGKILL → [`REAP_TIMEOUT`]（12.9）。
     pub fn stop(mut self) -> HolderStopOutcome {
         let started = Instant::now();
@@ -537,17 +543,14 @@ mod tests {
     #[test]
     fn repair5_4733_drain_capped_with_zero_timeout_does_not_wait() {
         use std::io::Write as _;
-        let (mut r, mut w) = std::io::pipe().unwrap();
+        let (r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"diag").unwrap();
         let _w = crate::deadline_read::close_after(w, Duration::from_secs(5));
-        let t0 = Instant::now();
+        let mut r = crate::deadline_read::CountPolls(r, Default::default());
         let got = drain_capped(&mut r, Duration::ZERO);
         assert_eq!(got, "diag");
-        assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
-        );
+        // 読めた 1 回と、読めるものが無い 1 回だけ。待てば 3 回目の `poll` が入る。
+        assert_eq!(r.1.get(), 2);
     }
 
     /// stderr の書き込み端を持つ補助（`sleep`）の寿命（秒）。試験の検証区間（`ready` と終了の観測の待ちは各 10 秒まで）を
@@ -687,7 +690,8 @@ mod tests {
         assert_eq!(exit.code, Some(3));
         assert_eq!(exit.signal, None);
         assert_eq!(exit.stderr, "diag-line\\n");
-        assert!(took < Duration::from_millis(100), "{took:?}");
+        // 誤って待てば必ず `STDERR_DRAIN_TIMEOUT` 以上かかる。それより短い遅れは機械の混雑でも起きる。
+        assert!(took < STDERR_DRAIN_TIMEOUT, "{took:?}");
         // 回収済みなので以後は `None`（二度目の回収はしない）。
         assert!(holder.try_exit().expect("poll").is_none());
     }

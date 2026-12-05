@@ -961,9 +961,15 @@ fn open_regular_file(path: &Path) -> Result<std::fs::File, CdiSpecError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let mut pin = std::fs::OpenOptions::new();
-    pin.read(true).custom_flags(O_PATH);
-    let pinned = pin.open(path).map_err(|e| map_open_error(&e))?;
+    // musl の std は `custom_flags` の `O_PATH` を落とすため、使えるなら `sys` の包みで固定する。
+    let pinned = if crate::sys::consts::SUPPORTED {
+        crate::sys::open_path(path)
+    } else {
+        let mut pin = std::fs::OpenOptions::new();
+        pin.read(true).custom_flags(O_PATH);
+        pin.open(path)
+    };
+    let pinned = pinned.map_err(|e| map_open_error(&e))?;
     let pinned_meta = pinned.metadata().map_err(|_| stat_error())?;
     if !pinned_meta.is_file() {
         return Err(not_regular_error());

@@ -432,7 +432,6 @@ fn classify_launcher(path: &Path, euid: u32) -> LauncherPresence {
     })
 }
 
-/// CLI の実体パスと同じディレクトリの固定名から supervisor の実行ファイルを決める（`PATH` 探索をしない。純関数）。
 /// 試験用の注入は拒否を足すだけにする（SEC-5・PLUG-11・#4709）。注入の本文が `privilege_gate` で拒否・失敗になるなら
 /// その本文を返して同じ拒否にする。通るなら実の status（`real`）を返し、ランチャー・user マネージャのソケットの
 /// 所有者検査に使う実効 uid を実プロセスから取る（注入で信頼の基準を変えない）。
@@ -448,6 +447,7 @@ fn injected_or_real_status(
     }
 }
 
+/// CLI の実体パスと同じディレクトリの固定名から supervisor の実行ファイルを決める（`PATH` 探索をしない。純関数）。
 fn supervisor_path_beside(cli_exe: &Path) -> Result<PathBuf, OciRuntimeError> {
     match cli_exe.parent() {
         Some(dir) if dir.is_absolute() => Ok(dir.join(SUPERVISOR_FILE_NAME)),

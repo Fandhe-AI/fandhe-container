@@ -121,6 +121,13 @@
 //!   否定: 素性が違う期待値は init が `PermissionDenied` で拒否して起動せず、user の join と pid が違う pod shm は start が
 //!   `InvalidArgument`（`pod_join_path_malformed` 1 件）で拒否し、状態は Created のまま子が残らない。成功行
 //!   `production_launcher: pod shared /dev/shm mounted (scenario=W-shm ...)`
+//! - シナリオ W-uts（pod の user・ipc・uts namespace への join。#4609・CRI-2・CORE-3・SEC-5・SEC-4）: 固有の hostname を持つ
+//!   コンテナ A を保持役の代わりにし、config の `hostname` を持たない B の `linux.namespaces` の `user`・`ipc`・`uts` に
+//!   `/proc/<A の pid>/ns/{user,ipc,uts}` を入れて start する。B のプローブの hostname が A のものと一致し、B の `ns/uts` が
+//!   A と同一で、監査に `pod_join_accepted_user_ipc_uts` が 1 件残る。否定: `hostname` との併用は `InvalidArgument`、
+//!   uts に A の ipc を指すと `InvalidArgument`（`pod_join_not_namespace_file`）、別コンテナ（別 user namespace）の uts は
+//!   `PermissionDenied`（`pod_join_uts_owner_mismatch`）で、状態は Created のまま。成功行
+//!   `production_launcher: pod shared uts namespace joined (scenario=W-uts ...)`
 //! - root で実行された場合: 主経路は非 root（SEC-5）。launch が拒否され、状態が Created に戻り、子が残らないことだけを
 //!   照合する（コンテナ内 root をホスト root へ写す起動は試さない）
 //!
@@ -1203,18 +1210,35 @@ mod linux {
     }
 
     /// `READY` までのプローブ出力を集める（期限つき）。
-    fn collect_probe(rx: &mpsc::Receiver<String>) -> Vec<String> {
+    ///
+    /// 失敗の panic は呼び出し元（シナリオ）の行を指し、子の終了状態と標準エラーを添える。
+    #[track_caller]
+    fn collect_probe(
+        reader: &Option<(mpsc::Receiver<String>, std::thread::JoinHandle<()>)>,
+        started: &fandhe_container_core::oci_runtime::StartedContainer,
+        stderr: Option<Box<dyn std::io::Read + Send>>,
+    ) -> Vec<String> {
+        let (rx, _) = reader.as_ref().expect("reader slot");
         let deadline = Instant::now() + timeout();
         let mut lines = Vec::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let line = rx
-                .recv_timeout(left)
-                .unwrap_or_else(|e| panic!("probe output ended before READY ({e}); got {lines:?}"));
-            if line == PROBE_READY {
-                return lines;
+            match rx.recv_timeout(left) {
+                Ok(line) if line == PROBE_READY => return lines,
+                Ok(line) => lines.push(line),
+                Err(e) => {
+                    let exit = started.process().wait(timeout());
+                    let mut err = Vec::new();
+                    // 生きている子の標準エラーは EOF にならないので、終了を確かめたときだけ読む。
+                    if let (Ok(Some(_)), Some(stderr)) = (&exit, stderr) {
+                        let _ = stderr.take(LINE_MAX).read_to_end(&mut err);
+                    }
+                    panic!(
+                        "probe output ended before READY ({e}); got {lines:?}; exit={exit:?} stderr={:?}",
+                        String::from_utf8_lossy(&err)
+                    );
+                }
             }
-            lines.push(line);
         }
     }
 
@@ -1444,6 +1468,7 @@ mod linux {
         scenario_w_pod_ipc_join(&env, tag);
         scenario_w_net_pod_network_join(&env, tag);
         scenario_w_shm_pod_dev_shm(&env, tag);
+        scenario_w_uts_pod_hostname(&env, tag);
         scenario_pinned_netns_join(&env, tag);
         scenario_l_working_dir(&env, tag);
         scenario_m_n_working_dir_refused(&env, tag);
@@ -1527,7 +1552,7 @@ mod linux {
             let (rx, reader) = spawn_reader(stdout);
             // 以降の検証が panic しても、起動済みプロセスの終了と回収を必ず行うため rx / reader は外へ預ける。
             reader_slot = Some((rx, reader));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
 
             assert_eq!(value_of(&lines, "PID"), "1");
             assert_eq!(value_of(&lines, "HOSTNAME"), HOSTNAME);
@@ -1761,7 +1786,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let stdout = output.stdout.expect("container stdout");
             reader_slot = Some(spawn_reader(stdout));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(value_of(&lines, "BIND_WRITE"), "ok");
             let opts = value_of(&lines, "BIND_OPTS");
             let opts: Vec<&str> = opts.split(',').collect();
@@ -1891,7 +1916,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let stdout = output.stdout.expect("container stdout");
             reader_slot = Some(spawn_reader(stdout));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(value_of(&lines, "DEV_SHM_COUNT"), "1");
             let shm_o = value_of(&lines, "DEV_SHM_OPTS");
             let shm_o: Vec<&str> = shm_o.split(',').collect();
@@ -2060,7 +2085,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let stdout = output.stdout.expect("container stdout");
             reader_slot = Some(spawn_reader(stdout));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             let optional = value_of(&lines, "RSLAVE_OPTIONAL");
             let fields: Vec<&str> = optional.split(',').collect();
             assert!(
@@ -2158,7 +2183,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let stdout = output.stdout.expect("container stdout");
             reader_slot = Some(spawn_reader(stdout));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             // ホストから見た PID 1 の IPC namespace も、コンテナ内の見え方も、起動側と同じ。
             let from_host = std::fs::read_link(format!("/proc/{pid}/ns/ipc"))
                 .expect("container ipc ns from host")
@@ -2260,7 +2285,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let stdout = output.stdout.expect("container stdout");
             reader_slot = Some(spawn_reader(stdout));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             // EROFS = 30。13（EACCES）なら Landlock だけが止めていて、VFS の読み取り専用化が効いていない。
             for key in ["RO_CREATE", "RO_WRITE", "RO_MKDIR"] {
                 assert_eq!(value_of(&lines, key), "30", "{key}: {lines:?}");
@@ -2397,7 +2422,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let stdout = output.stdout.expect("container stdout");
             reader_slot = Some(spawn_reader(stdout));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(value_of(&lines, "PID"), "1");
             assert_eq!(value_of(&lines, "NONEWPRIVS"), "1");
             assert_eq!(value_of(&lines, "SECCOMP"), "2");
@@ -2503,7 +2528,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let stdout = output.stdout.expect("container stdout");
             reader_slot = Some(spawn_reader(stdout));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(value_of(&lines, "LO_SECRET_DIR"), "tmpfs");
             assert_eq!(value_of(&lines, "LO_SECRET"), LO_SECRET_CONTENT);
             assert_eq!(value_of(&lines, "LO_SECRET_MODE"), "440");
@@ -2599,7 +2624,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let stdout = output.stdout.expect("container stdout");
             reader_slot = Some(spawn_reader(stdout));
-            lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            lines = collect_probe(&reader_slot, &started, output.stderr);
             if user != (0, 0) {
                 let host = status_field(&format!("/proc/{pid}/status"), "Uid:")
                     .unwrap_or_else(|| "missing".to_string());
@@ -3149,7 +3174,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let (rx, reader) = spawn_reader(output.stdout.expect("container stdout"));
             reader_slot = Some((rx, reader));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
 
             // コンテナ内（exec 後の PID 1）から見た値。
             assert_eq!(value_of(&lines, "PID"), "1");
@@ -3266,7 +3291,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let (rx, reader) = spawn_reader(output.stdout.expect("container stdout"));
             reader_slot = Some((rx, reader));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             for (key, want) in [
                 ("CapInh", 0),
                 ("CapAmb", 0),
@@ -3377,7 +3402,7 @@ mod linux {
             let pid = started.process().pid();
             let output = started.process().take_output().expect("container output");
             reader_slot = Some(spawn_reader(output.stdout.expect("container stdout")));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(value_of(&lines, "NETNS"), want_net, "in-container netns");
             assert_eq!(ns_link(pid, "net"), want_net, "host view of the netns");
             assert_ne!(
@@ -3476,7 +3501,7 @@ mod linux {
             .expect("fdinfo tty-index of the master");
             let (rx, reader) = spawn_reader(Box::new(std::fs::File::from(master.into_owned_fd())));
             reader_slot = Some((rx, reader));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, None);
             let want = format!("136:{index}");
             assert_eq!(
                 value_of(&lines, "TTY_FDS"),
@@ -3571,7 +3596,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let (rx, reader) = spawn_reader(output.stdout.expect("container stdout"));
             reader_slot = Some((rx, reader));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             container_netns = value_of(&lines, "NETNS").to_string();
             assert!(
                 container_netns.starts_with("net:["),
@@ -3673,7 +3698,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let (rx, reader) = spawn_reader(output.stdout.expect("container stdout"));
             reader_slot = Some((rx, reader));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(
                 value_of(&lines, "NETNS"),
                 host_netns,
@@ -3873,7 +3898,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let (rx, reader) = spawn_reader(output.stdout.expect("container stdout"));
             reader_slot = Some((rx, reader));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(
                 value_of(&lines, "NETNS"),
                 format!("net:[{hook_net}]"),
@@ -3978,7 +4003,7 @@ mod linux {
             let output = started.process().take_output().expect("container output");
             let (rx, reader) = spawn_reader(output.stdout.expect("container stdout"));
             reader_slot = Some((rx, reader));
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(
                 value_of(&lines, "SYSCTL_SHMMAX"),
                 WANT,
@@ -4058,7 +4083,7 @@ mod linux {
                 .expect("write stdin");
             stdin.flush().expect("flush stdin");
             drop(stdin);
-            let lines = collect_probe(&reader_slot.as_ref().expect("reader slot").0);
+            let lines = collect_probe(&reader_slot, &started, output.stderr);
             assert_eq!(value_of(&lines, "STDIN_KIND"), "pipe:", "{lines:?}");
             assert_eq!(value_of(&lines, "STDIN_LINE"), SENT, "{lines:?}");
             assert_eq!(value_of(&lines, "STDIN_EOF"), "bytes=0", "{lines:?}");
@@ -4080,11 +4105,15 @@ mod linux {
     ///
     /// リーダースレッドは `READY` を送った時点で終了し、ここで join する。スレッドを残すと次の launch の前提
     /// （`wait_single_thread` の `Threads: 1`）に戻れないため（REPAIR-12）。`READY` の後のプローブは出力せず待つだけ。
+    #[track_caller]
     fn wait_probe_ready(started: &fandhe_container_core::oci_runtime::StartedContainer) {
         let _ = wait_probe_lines(started);
     }
 
     /// `READY` までのプローブ出力の行を返す版（シナリオ W-shm。`wait_probe_ready` と同じく読み手を READY で畳む）。
+    ///
+    /// 呼び出し元は bundle を `READY` まで残すこと。先に消すと、子が共有ライブラリを読めずに終わる。
+    #[track_caller]
     fn wait_probe_lines(
         started: &fandhe_container_core::oci_runtime::StartedContainer,
     ) -> Vec<String> {
@@ -4107,8 +4136,16 @@ mod linux {
                 }
             }
         });
-        let lines = collect_probe(&rx);
-        handle.join().expect("join reader");
+        let reader = Some((rx, handle));
+        let lines = collect_probe(&reader, started, output.stderr);
+        if let Some((_, handle)) = reader {
+            handle.join().expect("join reader");
+        }
+        let probe = format!("/proc/{}/root/probe", started.process().pid());
+        assert!(
+            Path::new(&probe).exists(),
+            "the bundle must outlive the probe's READY: {probe} is gone"
+        );
         lines
     }
 
@@ -4269,10 +4306,13 @@ mod linux {
         id: &ContainerId,
         user_ipc_pid: impl std::fmt::Display,
         net_pid: impl std::fmt::Display,
-    ) -> Result<
-        fandhe_container_core::oci_runtime::StartedContainer,
-        fandhe_container_core::oci_runtime::OciRuntimeError,
-    > {
+    ) -> (
+        Bundle,
+        Result<
+            fandhe_container_core::oci_runtime::StartedContainer,
+            fandhe_container_core::oci_runtime::OciRuntimeError,
+        >,
+    ) {
         let bundle = Bundle::new(label);
         let ld = make_rootfs(&bundle.rootfs(), true);
         write_config(&bundle, &ld, &[], json!([]));
@@ -4287,13 +4327,14 @@ mod linux {
         );
         do_create(env, &bundle, id);
         wait_single_thread();
-        start(
+        let result = start(
             &env.store,
             &env.recorder,
             launcher,
             &StartRequest::new(id.clone()),
             &timeouts(),
-        )
+        );
+        (bundle, result)
     }
 
     /// シナリオ W-net: pod の user・ipc・network namespace への join（#2872・CORE-3・SEC-5・NET-3・SEC-4。モジュール doc）。
@@ -4327,8 +4368,8 @@ mod linux {
         let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // 正常: A の user・ipc・net に B が join する。
             let b_id = ContainerId::new(format!("plwnb{tag}")).expect("id");
-            let b = try_start_pod_member(env, &member, "wn-b", &b_id, a_pid, a_pid)
-                .unwrap_or_else(|e| panic!("start B failed: {:?} {}", e.code(), e.message()));
+            let (_b_bundle, b) = try_start_pod_member(env, &member, "wn-b", &b_id, a_pid, a_pid);
+            let b = b.unwrap_or_else(|e| panic!("start B failed: {:?} {}", e.code(), e.message()));
             let b_pid = b.process().pid();
             let b_verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 wait_probe_ready(&b);
@@ -4367,7 +4408,7 @@ mod linux {
             let h_pid = h.process().pid();
             let h_verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let id = ContainerId::new(format!("plwnr1{tag}")).expect("id");
-                let Err(err) = try_start_pod_member(env, &member, "wn-r1", &id, a_pid, h_pid)
+                let (_, Err(err)) = try_start_pod_member(env, &member, "wn-r1", &id, a_pid, h_pid)
                 else {
                     panic!("a host-owned netns must be refused");
                 };
@@ -4383,7 +4424,7 @@ mod linux {
             let c_pid = c.process().pid();
             let c_verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let id = ContainerId::new(format!("plwnr2{tag}")).expect("id");
-                let Err(err) = try_start_pod_member(env, &member, "wn-r2", &id, a_pid, c_pid)
+                let (_, Err(err)) = try_start_pod_member(env, &member, "wn-r2", &id, a_pid, c_pid)
                 else {
                     panic!("another pod's netns must be refused");
                 };
@@ -4554,6 +4595,176 @@ mod linux {
             assert_eq!(count_records(&sink, "pod_join_path_malformed"), 1);
             println!(
                 "production_launcher: pod shared /dev/shm mounted (scenario=W-shm content shared both ways, nosuid nodev noexec size=65536k, foreign identity and holder refused)"
+            );
+        }));
+        finish_started(a, verified);
+        assert!(
+            eventually(|| children_of_self().is_empty()),
+            "no child may remain after terminate"
+        );
+    }
+
+    /// 書き出した `config.json` の `hostname` を差し替える（`None` は欄ごと消す。シナリオ W-uts）。
+    fn patch_hostname(bundle: &Bundle, hostname: Option<&str>) {
+        let path = bundle.dir.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("json");
+        let object = config.as_object_mut().expect("config object");
+        match hostname {
+            Some(h) => object.insert("hostname".to_owned(), json!(h)),
+            None => object.remove("hostname"),
+        };
+        std::fs::write(&path, serde_json::to_vec(&config).expect("serialize")).expect("write");
+    }
+
+    /// W-uts: B の `linux.namespaces` に A の user・ipc と `uts_path` の uts を入れて start を試みる。`hostname` が偽なら
+    /// config の `hostname` を消す（uts の path と併用できないため）。
+    fn try_start_uts_member(
+        env: &Env,
+        launcher: &Arc<dyn ProcessLauncher>,
+        label: &str,
+        id: &ContainerId,
+        user_ipc_pid: impl std::fmt::Display,
+        uts_path: &str,
+        hostname: bool,
+    ) -> (
+        Bundle,
+        Result<
+            fandhe_container_core::oci_runtime::StartedContainer,
+            fandhe_container_core::oci_runtime::OciRuntimeError,
+        >,
+    ) {
+        let bundle = Bundle::new(label);
+        let ld = make_rootfs(&bundle.rootfs(), true);
+        write_config(&bundle, &ld, &[], json!([]));
+        if !hostname {
+            patch_hostname(&bundle, None);
+        }
+        patch_namespaces(
+            &bundle,
+            json!([
+                {"type": "pid"}, {"type": "mount"},
+                {"type": "ipc", "path": format!("/proc/{user_ipc_pid}/ns/ipc")},
+                {"type": "user", "path": format!("/proc/{user_ipc_pid}/ns/user")},
+                {"type": "uts", "path": uts_path}
+            ]),
+        );
+        do_create(env, &bundle, id);
+        wait_single_thread();
+        let result = start(
+            &env.store,
+            &env.recorder,
+            launcher,
+            &StartRequest::new(id.clone()),
+            &timeouts(),
+        );
+        (bundle, result)
+    }
+
+    /// シナリオ W-uts: pod の user・ipc・uts namespace への join（#4609・CRI-2・CORE-3・SEC-5・SEC-4。モジュール doc）。
+    ///
+    /// 保持役の代わりの A は固有の hostname を持つ。B は config の `hostname` を持たないため、join しなければ自分の uts は
+    /// ホストの複製で hostname はホストのものになる。B の hostname が A のものに一致することで join を判別する。
+    fn scenario_w_uts_pod_hostname(env: &Env, tag: u32) {
+        const POD_HOSTNAME: &str = "fandhe-pod-uts";
+        let sink = Arc::new(MemSink(std::sync::Mutex::new(Vec::new())));
+        let sink_dyn: Arc<dyn AuditSink> = sink.clone();
+        let member: Arc<dyn ProcessLauncher> = Arc::new(
+            ProductionLauncher::builder()
+                .privilege(IsolationPrivilege::RootlessSingleId)
+                .audit_sink(sink_dyn)
+                .build()
+                .expect("build launcher for the pod member"),
+        );
+        let a_bundle = Bundle::new("wu-a");
+        let ld = make_rootfs(&a_bundle.rootfs(), true);
+        write_config(&a_bundle, &ld, &[], json!([]));
+        patch_hostname(&a_bundle, Some(POD_HOSTNAME));
+        let a_id = ContainerId::new(format!("plwua{tag}")).expect("id");
+        do_create(env, &a_bundle, &a_id);
+        wait_single_thread();
+        let a = start(
+            &env.store,
+            &env.recorder,
+            &env.launcher,
+            &StartRequest::new(a_id.clone()),
+            &timeouts(),
+        )
+        .unwrap_or_else(|e| panic!("start A failed: {:?} {}", e.code(), e.message()));
+        let a_pid = a.process().pid();
+        let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let a_lines = wait_probe_lines(&a);
+            assert_eq!(value_of(&a_lines, "HOSTNAME"), POD_HOSTNAME);
+            let a_uts = format!("/proc/{a_pid}/ns/uts");
+
+            // 正常: A の user・ipc・uts に B が join し、B の hostname は A のもの。
+            let b_id = ContainerId::new(format!("plwub{tag}")).expect("id");
+            let (_b_bundle, b) =
+                try_start_uts_member(env, &member, "wu-b", &b_id, a_pid, &a_uts, false);
+            let b = b.unwrap_or_else(|e| panic!("start B failed: {:?} {}", e.code(), e.message()));
+            let b_pid = b.process().pid();
+            let b_verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let b_lines = wait_probe_lines(&b);
+                assert_eq!(value_of(&b_lines, "HOSTNAME"), POD_HOSTNAME);
+                for shared in ["user", "ipc", "uts"] {
+                    assert_eq!(
+                        ns_link(b_pid, shared),
+                        ns_link(a_pid, shared),
+                        "B must share A's {shared} namespace"
+                    );
+                }
+                for own in ["pid", "mnt"] {
+                    assert_ne!(
+                        ns_link(b_pid, own),
+                        ns_link(a_pid, own),
+                        "B must have its own {own} namespace"
+                    );
+                }
+                assert_eq!(count_records(&sink, "pod_join_accepted_user_ipc_uts"), 1);
+            }));
+            finish_started(b, b_verified);
+
+            // 否定: いずれも fork の前に拒否され、状態は Created のまま子が残らない。
+            let refuse = |label: &str, uts: &str, hostname: bool, want: ErrorCode| -> String {
+                let id = ContainerId::new(format!("pl{label}{tag}")).expect("id");
+                let (_, Err(err)) =
+                    try_start_uts_member(env, &member, label, &id, a_pid, uts, hostname)
+                else {
+                    panic!("{label}: the uts join must be refused");
+                };
+                assert_eq!(err.code(), want, "{label}: {}", err.message());
+                assert_eq!(state_of(&env.store, &id), ContainerState::Created);
+                err.message().to_owned()
+            };
+            // hostname との併用は InvalidArgument（監査なし。他の InvalidArgument と文言で区別する）。
+            assert_eq!(
+                refuse("wur1", &a_uts, true, ErrorCode::InvalidArgument),
+                "hostname cannot be combined with a uts namespace path"
+            );
+            // 種別違い（uts に A の ipc）は InvalidArgument。
+            refuse(
+                "wur2",
+                &format!("/proc/{a_pid}/ns/ipc"),
+                false,
+                ErrorCode::InvalidArgument,
+            );
+            assert_eq!(count_records(&sink, "pod_join_not_namespace_file"), 1);
+            // 別のコンテナ（別 user namespace）の uts は PermissionDenied（取り違え）。
+            let c_id = ContainerId::new(format!("plwuc{tag}")).expect("id");
+            let c = start_net_holder(env, &env.launcher, "wu-c", &c_id);
+            let c_pid = c.process().pid();
+            let c_verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                refuse(
+                    "wur3",
+                    &format!("/proc/{c_pid}/ns/uts"),
+                    false,
+                    ErrorCode::PermissionDenied,
+                );
+                assert_eq!(count_records(&sink, "pod_join_uts_owner_mismatch"), 1);
+            }));
+            finish_started(c, c_verified);
+            println!(
+                "production_launcher: pod shared uts namespace joined (scenario=W-uts user, ipc and uts shared with the holder hostname, hostname with uts, wrong type and foreign uts refused)"
             );
         }));
         finish_started(a, verified);

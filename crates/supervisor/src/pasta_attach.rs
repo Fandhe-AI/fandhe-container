@@ -30,8 +30,6 @@
 //!
 //! # 将来仕様・残余（REPAIR-3）
 //!
-//! - **pidfd での監視は採らない**: `pidfd_open` は `sys` の新しい `unsafe` になるため、生存確認は未回収の `Child` の
-//!   `try_wait`（`wait` の周期ごと。pasta の stderr を読む責務も兼ねる）で行う。検出の遅れは `POLL_INTERVAL` 程度
 //! - **restart の再 launch**: 同じ launcher とフックを通る形（起動の経路を 1 つ）だが、本番 launcher の再 launch は
 //!   #2043 で再 launch 自体は成立したが、pasta 構成での restart は未確認（#341・#3331）。本モジュールの時点では保証しない
 //! - CLI の `--network` の受け口と start での D10 の再照合は #3329 で実装済み(手順 2c で `network_definition::check_pasta_definition`)、実機の通し確認は
@@ -414,6 +412,8 @@ pub trait HelperHandle: Send {
     fn pid(&self) -> u32;
     /// 生きているか。状態を得られないときは `Err`（死んでいると誤認しない）。
     fn is_alive(&mut self) -> Result<bool, TraitError>;
+    /// [`Self::is_alive`] を呼ぶべきときに読める fd の組。取れなければ `None`（周期で呼ぶ。SUP-1）。
+    fn event_fds(&mut self) -> Option<Vec<OwnedFd>>;
     /// 止めて回収する。`detach_ok` が偽なら回収用のスレッドを作らない（単一スレッドの区間）。
     fn stop(&mut self, detach_ok: bool) -> StopReport;
 }
@@ -932,6 +932,10 @@ impl HelperHandle for HolderAdapter {
         }
     }
 
+    fn event_fds(&mut self) -> Option<Vec<OwnedFd>> {
+        Some(vec![self.proc.as_mut()?.exit_fd()?])
+    }
+
     fn stop(&mut self, _detach_ok: bool) -> StopReport {
         let Some(p) = self.proc.take() else {
             return StopReport {
@@ -980,6 +984,10 @@ impl HelperHandle for PastaAdapter {
             return Ok(false);
         };
         p.is_alive().map_err(|e| net_to_trait(&e))
+    }
+
+    fn event_fds(&mut self) -> Option<Vec<OwnedFd>> {
+        self.proc.as_mut()?.event_fds()
     }
 
     fn stop(&mut self, detach_ok: bool) -> StopReport {
@@ -1045,6 +1053,14 @@ impl Attachment {
             return Some("netns_holder");
         }
         None
+    }
+
+    /// [`Self::dead_helper`] を呼ぶべきときに読める fd。どちらかでも知らせられなければ空。
+    fn event_fds(&mut self) -> Vec<OwnedFd> {
+        match (self.pasta.event_fds(), self.holder.event_fds()) {
+            (Some(pasta), Some(holder)) => [pasta, holder].into_iter().flatten().collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// 逆順に止める: pasta → holder → `@pasta/<id>` の削除。1 回で消費する。
@@ -1361,6 +1377,12 @@ impl ProcessLauncher for PastaAttachingLauncher {
         self.inner.pid_target()
     }
 
+    /// 暗黙の供給済み項目の供給を内側へ転送する（転送しないと既定の `None` へ縮退し、start が runc の標準的な config の
+    /// `/proc`・`/dev` 系を受けずに拒否する。OCI-4・SEC-1・#4717）。
+    fn implicit_mount_supply(&self) -> Option<fandhe_container_core::oci_runtime::ImplicitSupply> {
+        self.inner.implicit_mount_supply()
+    }
+
     /// 端末つき起動の opt-in を内側へ転送する（転送しないと `false` へ縮退し、端末つきの起動が拒否される。
     /// CRI-6・SEC-1・#4070）。supervisor 自身の opt-in と master の保持は #4074。
     fn supports_terminal(&self) -> bool {
@@ -1409,6 +1431,8 @@ impl ProcessLauncher for PastaAttachingLauncher {
 pub struct PastaGuardedProcess {
     inner: Box<dyn LaunchedProcess>,
     attachment: Mutex<Option<Attachment>>,
+    /// [`Attachment::event_fds`]。空なら周期で見る。
+    helper_fds: Vec<OwnedFd>,
     /// 途中死の検出後のシグナル送信の状態（成功した送信だけを送信済みとして記録する。REPAIR-5）。
     signals: Mutex<SignalState>,
     /// 期限内に終わらなかった teardown のスレッド。回収まで追跡し、`wait` / `terminate` / drop で join する（REPAIR-1）。
@@ -1475,9 +1499,10 @@ impl PastaGuardedProcess {
         lock(&self.attachment).is_some() || lock(&self.teardown_worker).is_some()
     }
 
-    fn new(inner: Box<dyn LaunchedProcess>, attachment: Attachment, logger: Logger) -> Self {
+    fn new(inner: Box<dyn LaunchedProcess>, mut attachment: Attachment, logger: Logger) -> Self {
         Self {
             inner,
+            helper_fds: attachment.event_fds(),
             attachment: Mutex::new(Some(attachment)),
             signals: Mutex::new(SignalState::default()),
             teardown_worker: Mutex::new(None),
@@ -1710,6 +1735,15 @@ impl LaunchedProcess for PastaGuardedProcess {
 
     fn launch_pidfd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.inner.launch_pidfd()
+    }
+
+    fn wait_event_fds(&self) -> Vec<std::os::fd::BorrowedFd<'_>> {
+        let mut fds = self.inner.wait_event_fds();
+        if fds.is_empty() || self.helper_fds.is_empty() {
+            return Vec::new();
+        }
+        fds.extend(self.helper_fds.iter().map(|fd| fd.as_fd()));
+        fds
     }
 
     fn take_output(&self) -> Option<ContainerOutput> {

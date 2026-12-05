@@ -160,7 +160,7 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
 | `mounts[]` の bind mount | mount 層 | 未配線（検証済みの型への変換が先） | #1911（open）ほか |
 | `mounts[].destination` の拒否（create・start の再検証） | `audit_mount_config_error`（mount 層・`path` なし） | CLI の create は `FileAuditSink` を直接使う（#2480）。plugin-cri の create は単一スレッドの間に作った `ControlAuditRelay`（#2484 の relay を共有）を使う。start の手順 5（`prepare_cgroup` の `load_resource_limits_audited`）と手順 8（`build_spec`）は supervisor の `rejection_audit`（relay）を使う（#2594）。非 Linux は記録先が無く記録しない | #2430（非 Linux） |
 | seccomp・Landlock | `record_seccomp_denial`・`landlock_denial_record` | ERRNO 側は start の supervisor（#2025）と exec の親（#2544）で USER_NOTIF 版＋listener ループにより配送する（9 章）。既定の launcher と送り手の無い経路は ERRNO のままで通知は生じない。Landlock は配送経路が無い（本書の対象）。`KILL_PROCESS` 側は #2004 で補助の `exit_signal` レコードを本番 launcher の回収点に配線済み（正の記録はカーネルの `AUDIT_SECCOMP`） | #1835（本書）→ 実装は #2023〜#2028・#2004（9 章） |
-| plugin 信頼検証（`AuditLayer::PluginTrust`） | `verify_candidate_audited` | CLI の plugin バックエンド（macOS・Windows の本番経路）に配線済み（#2013）。記録先は `FileAuditSink::open_in_state_root`。作れないときは `SinkFailed`（黙って捨てない。拒否は覆らない）。非 Linux では `FileStateStore` が未実装で記録先を作れず `SinkFailed`。レジストリ・spawn への配線は TASK-114 | TASK-114 |
+| plugin 信頼検証（`AuditLayer::PluginTrust`） | `verify_candidate_audited` | CLI の plugin バックエンド（macOS・Windows の本番経路）に配線済み（#2013）。記録先は `FileAuditSink::open_in_state_root`。作れないときは `SinkFailed`（黙って捨てない。拒否は覆らない）。Windows ホストは `FileStateStore` が恒久拒否（#2428 の案 C・#4332）で記録先を作れず `SinkFailed`。core の入口 `plugin_backend::open_backend_runtime`（#4684）も `ScopedAllowlists::verify_audited` 経由で同じく記録する | #4684（closed） |
 | CLI・healthcheck | - | CLI は plugin 信頼検証の記録先を配線済み（#2013）。healthcheck は exec 専用 helper が `FileAuditSink` を直接使う（#2441。monitor への結線は #2953 で実装済み。`@audit.log` は 16 MiB の上限を超えると書かずに `size_limit_exceeded` で代替経路へ回す）、CLI の exec コマンドは `default_audit_sink` の sink を `run_command_with_pidfd_env` へ渡す（#2626。作れなければ exec しない） | 同じ理由の連続の抑制とローテーションは未実装 |
 | DNS ヘルパーの制御 UDS の認証・照合の失敗（ヘルパー側・送り手側・掃除経路の 7 語彙。NET-5・PLUG-12） | net の `append_control_audit`（ネットワークのディレクトリの `dns.audit`。0600・`O_APPEND`・64 KiB 上限） | core の `@audit.log` へは中継しない（#3552 の案 A・#3573。net は core に依存しない・DNS ヘルパーは rootful の bridge 専用で D13 が承認待ち。再評価条件は D13 の承認後に net の監査 sink のトレイトで中継する案 C。詳細は `network-wiring.md`） | - |
 | コンテナ ID の付与 | `AuditRecord::container_id` | mount・exec_target・entrypoint・pasta_verify（#3330）は付与済み。plugin_trust は付与しない（検証はコンテナを特定する前にバックエンドを解決するために走り、特定のコンテナに属さないため。#2013）。seccomp は #2025 で付与済み、landlock は未配線 | #1618（closed。型のみ）。seccomp は #2025（実装済み） |
@@ -204,11 +204,53 @@ Landlock には USER_NOTIF に相当するユーザー空間への通知経路�
   | `AuditCoverageDegraded` | 運ばない | launcher の launch（入口スレッド。単一スレッド）。`start_entry_audit_record_failed.rs` が照合済み。restart の再 launch は supervisor が常駐スレッドを止めて監視スレッドで直接呼ぶ（#2043。止められなければ launch しない） | `FileAuditSink`（`audit_sink`） |
 
 - **supervisor の exec コマンド（#2236 で実装）**: exec worker が回収したコマンドの終了状態を pipe の 1 行で返す際に、コマンドの PID も載せる（`ExecOutcome::command_pid`。worker は `pid_for_children` だけをコンテナの PID namespace へ移すため、worker・親と同じ PID namespace の値）。親（単一スレッドの exec 専用プロセス）が、コマンドが SIGSYS で終了した（`Signaled(31)`）ときだけ層 `exit_signal` を 1 件記録し、結果は `AuditedOutcome::exit_audit` で返す（違反の記録の `audit` とは別の欄）
-- **残余（未実装。REPAIR-3）: PID 1 以外の子孫と、exec コマンドの子孫の SIGSYS 終了は親から観測できない**。コンテナ内の子孫は同じ PID namespace の中の親が回収し、孤児は namespace 内の init（PID 1）に再親付けされる（`find_new_reaper` は同じ namespace の中で探すため、外にいる supervisor の child subreaper には届かない）。承認済みの最小権限集合（`privilege-separation.md`）の範囲に親が得る手段が無い（proc connector は `CAP_NET_ADMIN`、`PIDFD_INFO_EXIT` は Linux 6.15 以上かつ短命なプロセスの取りこぼしがあり「確実に」を満たせない、コンテナ内の init shim は PID 1 の契約を変える設計変更）。この範囲の正の記録はカーネルの `AUDIT_SECCOMP` が担う（読み手は置かない〔#2237 の D1 A〕。外部の auditd 等が読む）。#4720 で追う（#2237 の D3 A）。spec の受け入れ範囲は見直さない（D2 A）
+- **残余（未実装。REPAIR-3）: PID 1 以外の子孫と、exec コマンドの子孫の SIGSYS 終了は親から観測できない**。コンテナ内の子孫は同じ PID namespace の中の親が回収し、孤児は namespace 内の init（PID 1）に再親付けされる（`find_new_reaper` は同じ namespace の中で探すため、外にいる supervisor の child subreaper には届かない）。承認済みの最小権限集合（`privilege-separation.md`）の範囲で、取りこぼしなく、かつそのコンテナに帰属させて親が得る手段は無い。候補ごとの調査は下の「子孫の SIGSYS 終了の観測経路（#4720）」（#2237 の D3 A。2026-12-02）。この範囲の正の記録はカーネルの `AUDIT_SECCOMP` が担う（読み手は置かない〔#2237 の D1 A〕。外部の auditd 等が読む）。spec の受け入れ範囲は見直さない（D2 A）
 - **読み手と `CAP_AUDIT_READ` の判断材料**: 記録されない条件・rootless・選択肢 A/B は `audit-seccomp-reader.md`（#2237。2026-11-13 決定: D1 A・D2 A）。上の「カーネルソースでの確認は未実施」は同書 2 章で確認済み（v6.12）
 - **実機試験**: `crates/core/tests/seccomp_kill_audit.rs`（`--ignored`。root と auditd が前提。`AGENTS.md` 参照）
 
 - **ESC-06 を `Required` にできない理由と再評価の条件**（#2237 の D1 A・D2 A。2026-11-13・#2486。詳細は `audit-seccomp-reader.md` 4 章）: (1) プロセス内に読み手を置かないため `AUDIT_SECCOMP` を回収できない、(2) 補助の `exit_signal` は syscall を持たず seccomp 由来と断定できず、試験の入口では作られない、(3) 子孫と exec の子孫の SIGSYS 終了は親から観測できない（#4720）。再評価は、D1 を B に変える、opt-in のカーネル監査の段（D2 C）を採る、spec の ESC-06・SEC-4 の受け入れ範囲を見直す、のいずれかのとき。**残余（REPAIR-3）**: spec は ESC-06 の監査記録を要求したままで、試験は合否に使っていない。この差を達成とは読まない
+
+#### 子孫の SIGSYS 終了の観測経路（#4720。SEC-4・ESC-06）
+
+PID 1 以外の子孫と exec コマンドの子孫の SIGSYS 終了を、`CAP_AUDIT_READ` を付与せず（#2237 の D1 A。最小権限集合は変えない）親から観測できるかを候補ごとに調べた（2026-12-02）。判定の基準は既存の補助記録と同じく、**取りこぼしなく（「確実に」）、かつそのコンテナのプロセスだと帰属できること**である。どの候補でも syscall・arch は得られず、得られた記録もコンテナ内の `kill(SIGSYS)` と区別できない（補助記録の契約は変えない。REPAIR-3）。
+
+| 候補 | 観測できるもの | 観測できないもの | 権限の増減 | 複数スレッドの supervisor との整合 | 判定 |
+| ---- | -------------- | ---------------- | ---------- | ---------------------------------- | ---- |
+| (1) supervisor・exec worker の child subreaper | 自分の子（コンテナの init・exec コマンド）の終了状態。実装済み（9.1 の `exit_signal`） | 子孫の終了。孤児は同じ PID namespace の init へ再親付けされ、外の subreaper には届かない | なし | 実装済み（relay の 0x82 の枠と exec 専用プロセスの記録） | 子孫には届かない |
+| (2) PID namespace の init（コンテナの init） | なし（init はワークロードのプログラムで、本リポのコードではない） | 子孫の終了状態は init か子孫自身の親が回収し、本リポへ渡らない | なし | — | 届かない |
+| (3) pod の pid `POD` の pod-init（#4815） | pod の PID namespace で pod-init へ再親付けされた孤児の終了状態（pod-init は本リポのコードで、回収点を持つ） | 親が生きているうちに親に回収された子孫（通常の場合）。pid `CONTAINER` のコンテナ・CLI 経路のコンテナ・exec の子孫は対象外 | なし。ただし pod-init は capability なし・単一スレッドで、記録先への経路を持たない | 新しい経路（pod-init から plugin-cri への枠）が要る | 孤児だけで閉じない |
+| (4) cgroup v2 の `cgroup.events`・`memory.events`・`pids.events` | `cgroup.events` は `populated`・`frozen`、`memory.events` は low・high・max・oom・oom_kill・oom_group_kill の件数、`pids.events` は上限到達の件数 | プロセスごとの終了シグナル・pid | なし（委譲 cgroup の読み取りで足りる） | 読むだけで整合する | 終了シグナルを出さない |
+| (5) pidfd（Linux 6.12） | `pidfd_open` は権限検査なしで開け、poll で終了したことは分かる | 終了状態。`waitid(P_PIDFD)` は自分の子と ptrace の対象しか待てない | なし | 整合する | 終了状態が得られない |
+| (6) pidfd の `PIDFD_INFO_EXIT`（Linux 6.15 以上） | `exit_code`（シグナルを含む）と終了時の cgroup ID（帰属に使える） | pidfd を開く前に回収されたプロセスの終了状態。短命なプロセス（fork 後すぐ終了し親が回収）を取りこぼす。新しいプロセスを見つける手段も別に要る（`cgroup.procs` の走査は間に合わない） | なし。ただし下限のカーネルが 6.15 に上がる | 整合する（読む専用のスレッド） | 取りこぼしがあり「確実に」を満たせない |
+| (7) proc connector の exit イベント | ホスト全体のプロセスの終了（`exit_code`・`exit_signal`・初期 PID namespace の pid・tgid・親の pid） | 送信の失敗・受信バッファの溢れで落ちたイベント。コンテナへの帰属（イベントに cgroup が無い。fork のイベントで系譜を追うと、落ちた分で系譜が切れ、pid の再利用でホストの別プロセスを取り違える） | Linux 6.6 以上は capability 不要（6.5 以前は初期 user namespace の `CAP_NET_ADMIN`）。購読は初期 user namespace かつ初期 PID namespace のプロセスだけで、入れ子のコンテナ内では使えない | 専用の受信スレッドと relay で運べるが、記録の pid の意味（回収側の PID namespace）が変わり型の契約の変更が要る | 取りこぼしと取り違えがあり満たせない |
+| (8) コアダンプ（`core_pattern` のパイプ） | `KILL_PROCESS` はコアダンプを伴う SIGSYS で終わるため、パイプの受け手はシグナルと pid を受け取れる | 受け手の設定が無い・コアダンプが起きない条件の場合 | `core_pattern` はホスト全体で 1 つの sysctl で、書き換えはホストの設定の変更（ランタイムはホストの設定を変えない） | — | 採らない（ホストの設定の変更） |
+| (9) ptrace（`PTRACE_O_TRACEFORK` 等で全子孫に付く） | 全子孫の終了 | — | rootful では対象の uid が違うため `CAP_SYS_PTRACE` が要る（最小集合に無く、`security.md` の既定拒否の対象）。rootless の可否は未確認 | tracer はスレッド単位で、専用のスレッドが要る | 採らない（権限と、ワークロードのデバッガ・strace を壊す） |
+
+根拠（カーネルの原文。行番号ではなく関数名で示す。tag と、tag が指す commit を併記する）:
+
+- Linux v6.12（commit `adc218676eef25575469234709c2d87185ca223a`）
+  - (1)(2): `kernel/exit.c` の `find_new_reaper` は、`has_child_subreaper` のとき `real_parent` を `task_pid(reaper)->level == ns_level` の間だけ遡り、外れたら `child_reaper`（その PID namespace の init）を返す。exec コマンドは exec worker の `pid_for_children` でコンテナの PID namespace に作られるため、コマンドが先に終わると、その子は worker ではなくコンテナの init へ再親付けされる。`kernel/fork.c` の `copy_process` は `has_child_subreaper` を親から継ぐが、namespace の境界を越えない点は変わらない
+  - (4): `kernel/cgroup/cgroup.c` の `cgroup_events_show` は `populated` と `frozen` だけを出す。`mm/memcontrol.c` の `__memory_events_show`、`kernel/cgroup/pids.c` の `pids_events_show` もプロセスの終了状態を持たない
+  - (5): `kernel/pid.c` の `pidfd_open` は `find_get_pid` の後に権限検査をしない。`kernel/exit.c` の `kernel_waitid` は `P_PIDFD` を `PIDTYPE_PID` の待ちに変えるだけで、待つ対象は `do_wait_thread`（`tsk->children`）と `ptrace_do_wait`（`tsk->ptraced`）に限られる
+  - (7): `drivers/connector/cn_proc.c` の `proc_exit_connector` は `exit_code`・`exit_signal`・pid・tgid・親の pid・tgid を載せ、cgroup は載せない。呼ぶ位置は `do_exit` の `cgroup_exit` と `exit_notify` の後。`cn_proc_mcast_ctl` は `current_user_ns() != &init_user_ns` か初期 PID namespace でない要求を無視し、capability は見ない。`drivers/connector/connector.c` の `cn_bind` は `CN_IDX_PROC` の購読を `CAP_NET_ADMIN` なしで許し、受信用の socket は `netlink_kernel_create(&init_net, ...)` の 1 つだけ。`send_msg` は `GFP_NOWAIT` で送り、失敗したら送らない（同関数のコメント）。`net/netlink/af_netlink.c` の `netlink_broadcast_deliver` は受信バッファを超えると配送せず、`netlink_overrun` が `ENOBUFS` を立てて `sk_drops` を数える
+  - (8): `kernel/seccomp.c` の `__seccomp_filter` の `SECCOMP_RET_KILL_PROCESS` は `force_sig_seccomp(this_syscall, data, true)`（コアダンプを伴う SIGSYS）を呼ぶ。`fs/coredump.c` の `core_pattern` は 1 つの静的配列で、sysctl `kernel.core_pattern`（mode 0644）から書く
+  - (9): `kernel/ptrace.c` の `__ptrace_may_access` は uid・gid が一致しなければ `ptrace_has_cap`（対象の user namespace の `CAP_SYS_PTRACE`）を要る。`ptrace_attach` は既に tracer が居る対象を `EPERM` で拒否する（1 つのプロセスに tracer は 1 つ）
+- Linux v6.6（commit `ffc253263a1375a65fa6c9f62a893e9767fbebfa`）と v6.5（commit `2dde18cd1d8fac735875f2e4987f11817cc0bc2c`）
+  - (7): v6.5 の `cn_proc_mcast_ctl` は `__netlink_ns_capable(nsp, &init_user_ns, CAP_NET_ADMIN)` を要る。v6.6 で `connector.c` に `cn_bind` が入り、`CN_IDX_PROC` は非特権で購読できるようになった。以前の本節の「proc connector は `CAP_NET_ADMIN`」は v6.5 以前の記述で、v6.6 以降には当たらない（本調査で訂正）
+- Linux v6.15（commit `0ff41df1cb268fc69e703a08a57ee14ae967d0ca`）
+  - (6): `include/uapi/linux/pidfd.h` に `PIDFD_INFO_EXIT`・`PIDFD_GET_INFO`・`exit_code`・`cgroupid` がある（v6.12 の同ファイルには無い）。`fs/pidfs.c` の `pidfs_exit` は、`task_pid(tsk)->stashed` に dentry がある（既に誰かが pidfd を開いている）ときだけ `exit_code` と cgroup ID を残す。呼ぶ位置は `kernel/exit.c` の `release_task`（回収の時点）。`pidfd_info` は呼び出し元の PID namespace の階層に居ない pid を `ESRCH` で拒否する
+
+**結論**: 実装 issue は起票しない。最小権限集合を変える提案は無く、承認事項は無い。(6)・(7) は capability を足さずに子孫の終了シグナルの一部を観測できるが、(6) は短命なプロセスを、(7) は落ちたイベントを取りこぼし、(7) はホストの別プロセスを取り違えうる。取り違えは補助記録に偽の行を足すため、取りこぼしより悪い。(3) は pod の孤児だけを扱い、残りを閉じない。この範囲は「観測できない残余」として残し、正の記録はカーネルの `AUDIT_SECCOMP`（外部の読み手）に任せる。ESC-06 は D2 A のとおり `Deferred` のまま変えない。
+
+**観測できない残余（REPAIR-3。実装済みを装わない）**: PID 1 以外の子孫と exec コマンドの子孫が SIGSYS で終了しても、本リポのプロセスは補助の `exit_signal` を記録しない。記録が無いことは「SIGSYS 終了が無かった」ことを意味しない。
+
+**再評価の条件**（どれか 1 つで見直す）:
+
+- 本リポの対象カーネルの下限が 6.15 以上になり、かつ取りこぼしを閉じる手段が得られたとき。例: 子孫の作成と同時に親へ pidfd 相当を渡す仕組みや、cgroup 単位で子孫の終了状態を通知する仕組みがカーネルに入ったとき（どちらも v6.15 の原文には無い）
+- proc connector の exit イベントに cgroup ID が載り、送信の失敗と受信の溢れを受け手が検出して縮退として記録できるとき（`ENOBUFS` は溢れたことだけを伝え、何を落としたかは伝えない）
+- 補助記録に、取りこぼしを許す best-effort の層を足すことをオーナーが認めたとき（(3)・(6)・(7) が候補。取り違えを避ける帰属の手段が前提）
+- #2237 の D1 を B に変える（プロセス内に `AUDIT_SECCOMP` の読み手を置く）、または opt-in のカーネル監査の段（D2 C）を採るとき。この場合は子孫も `AUDIT_SECCOMP` の側で記録される（`audit-seccomp-reader.md` 4 章）
+- spec の ESC-06・SEC-4 の受け入れ範囲を見直すとき
 
 ### 9.2 保証範囲（ワークロードの追加フィルタ。#2404 の指摘）
 

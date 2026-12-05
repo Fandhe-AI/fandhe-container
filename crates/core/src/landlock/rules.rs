@@ -24,7 +24,9 @@
 //!   `noexec` / `nodev` が必ず効くため許容し、[`LandlockRuleset::shadowed`] に記録する（監査は TASK-41・SEC-4）
 //! - 暗黙の固定集合（`/dev`・`/dev/pts`・`/dev/shm`。オーナー判断 #1609）は `mounts[]` に関係なく常に載るため、
 //!   [`crate::dev_mounts`] の定義（実マウントの属性）から導いた権利のルールを rootfs の次に足す（#1657）。
-//!   `mounts[]` が同じマウント先を指す場合は拒否する（固定集合と一致する項目を供給済みとして受ける統合は、TASK-29 追補の #1910 の判断で見送り。受けるかは #2347 で判断待ち、docs/design/oci-mounts-implicit-entries.md）
+//!   `mounts[]` が同じマウント先を指す場合は拒否する。ただし start が許可表で受けた項目（`BindMountSet` の
+//!   `accepted_implicit`）は実際に載せる暗黙分に含まれる限りルールを作らず読み飛ばす（規則は暗黙分だけと同一。
+//!   #2347 の A-2〔2026-11-13 決定〕・#4718。docs/design/oci-mounts-implicit-entries.md）
 //! - `/sys` の sysfs（`mounts[]`。#2020）はルールを作らない（実効の権利は root と同じ。書き込みの禁止は VFS の ro が担う。
 //!   理由は `build_path_rules_with_dev` の実装コメント）
 //! - `linux.readonlyPaths` / `maskedPaths` は参照しない（VFS のマウントが担うためルールは足さない。解釈は
@@ -42,8 +44,8 @@ use std::fmt;
 use super::{LandlockAuditMode, LandlockSupport, landlock_audit_mode_for_abi};
 use crate::dev_mounts::{IMPLICIT_DEV_MOUNT_COUNT, ImplicitDevMount, ImplicitDevMounts};
 use crate::oci_runtime::{
-    BindMountSet, CONFIG_MAX_MOUNTS, CONFIG_MAX_PATH_BYTES, MountDestination, OciConfig, OciMount,
-    OciMountKind, OciRoot,
+    BindMountSet, CONFIG_MAX_MOUNTS, CONFIG_MAX_PATH_BYTES, ImplicitTarget, MountDestination,
+    OciConfig, OciMount, OciMountKind, OciRoot,
 };
 use crate::tmpfs::TMPFS_MAX_MOUNTS;
 use crate::traits::ErrorCode;
@@ -366,7 +368,8 @@ pub enum LandlockRuleErrorKind {
         granted: AccessFs,
     },
     /// `mounts[index]` が暗黙の固定集合（`/dev`・`/dev/pts`・`/dev/shm`）と同じマウント先を指している。
-    /// 後勝ちで統合すると固定集合が黙って崩れるため拒否する（統合は TASK-29 追補の #1910 の判断で見送り。受けるかは #2347 で判断待ち、docs/design/oci-mounts-implicit-entries.md）。
+    /// 後勝ちで統合すると固定集合が黙って崩れるため拒否する。start が許可表で受けた項目でも、実際に載せる暗黙分に
+    /// 無いもの（`--ipc=host` の `/dev/shm` 等）はここで拒否する（受けた項目の読み飛ばしは #2347 の A-2・#4718）。
     ImplicitMountConflict {
         /// config の `mounts` 内の位置。
         index: usize,
@@ -641,6 +644,8 @@ pub fn build_path_rules_with_dev(
 /// `binds` は start が検証し launcher が適用する bind の集合（`spec.bind_mounts()`）。書き込み可能な祖先の下の
 /// `ro` の mount は、`binds` に同じ `index` の `read_only()` の spec があり、宛先が一致し、ルール自身が `WRITE` を
 /// 持たない場合に限り許容する（#1917）。理由と残余は [`requires_read_only_mount`] の doc を参照。
+/// `binds` が start で受けた暗黙の項目（`accepted_implicit`）は、`/proc` か実際に載せる暗黙分に含まれる場合だけ
+/// ルールを作らず読み飛ばし、含まれなければ `ImplicitMountConflict` で拒否する（#2347 の A-2・#4718）。
 pub(crate) fn build_path_rules_with_user_tmpfs(
     support: &LandlockSupport,
     root: &OciRoot,
@@ -701,6 +706,25 @@ pub(crate) fn build_path_rules_with_user_tmpfs(
                 len,
                 max: CONFIG_MAX_PATH_BYTES,
             }));
+        }
+        // start が許可表で受けた暗黙の供給済み項目（`binds.accepted_implicit()`）は config の値では載せず、ランタイム自身の
+        // 暗黙のマウントが満たす。ルールも作らず先行マウントも覆わないため、規則は `mounts[]` に無い場合と同じになる
+        // （権利は広がらない。#2347 の A-2・#4718・OCI-4・CORE-5・SEC-1）。`/proc` は `exec::mount_proc` が常に載せ、
+        // ルールを持たない。`/dev` 系は実際に載せる暗黙分（`implicit`）に含まれるときだけ受け、含まれなければ
+        // （`--ipc=host` で載せない `/dev/shm` 等。start の供給と launch の tmpfs 集合の食い違い）衝突として拒否する
+        // （fail-closed。config の項目は載せないため、ルールを作ると載っていないパスへ権利を与える）。
+        if !is_user_tmpfs && binds.accepted_implicit().contains(index) {
+            let supplied = match ImplicitTarget::of(m) {
+                Some(ImplicitTarget::Proc) => true,
+                Some(ImplicitTarget::Dev(d)) => implicit_mounts.contains(&d),
+                None => false,
+            };
+            if !supplied {
+                return Err(LandlockRuleError::new(
+                    LandlockRuleErrorKind::ImplicitMountConflict { index },
+                ));
+            }
+            continue;
         }
         if implicit_mounts
             .iter()
@@ -1858,6 +1882,110 @@ mod tests {
         assert_eq!(
             rule(&rs, "/dev/fuse").origin,
             RuleOrigin::Mount { index: 0 }
+        );
+    }
+
+    /// runc の既定の暗黙の項目（`/proc`・`/dev`・`/dev/pts`〔`gid=5` なし〕・`/dev/shm`・`/sys`）。
+    fn runc_implicit_mounts() -> Value {
+        json!([
+            {"destination": "/proc", "type": "proc", "source": "proc"},
+            {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+             "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+            {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+             "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]},
+            {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+             "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
+            {"destination": "/sys", "type": "sysfs", "source": "sysfs",
+             "options": ["nosuid", "noexec", "nodev", "ro"]}
+        ])
+    }
+
+    /// start と同じく既定の起動の供給で暗黙の項目を受け、bind の集合を作る（#4717）。
+    fn accepted_binds(c: &OciConfig) -> BindMountSet {
+        let supply = crate::oci_runtime::ImplicitSupply::for_launch(
+            &crate::oci_runtime::LaunchOptions::try_default().expect("default options"),
+            false,
+        );
+        let accepted =
+            crate::oci_runtime::check_implicit_mounts(c.mounts(), Some(supply)).expect("implicit");
+        BindMountSet::from_mounts_accepting(c.mounts(), &accepted).expect("binds")
+    }
+
+    /// OCI-4・CORE-5・SEC-1（#4718・#2347 の A-2）: start が許可表で受けた暗黙の項目はルールを作らず、規則は
+    /// `mounts[]` が空のときと同一（権利は広がらない）。受けていない同じ項目は従来どおり `ImplicitMountConflict`。
+    #[test]
+    fn oci4_4718_accepted_implicit_entries_keep_implicit_only_rules() {
+        let s = evaluate_abi(6).expect("abi6");
+        for readonly in [true, false] {
+            let c = cfg(readonly, runc_implicit_mounts());
+            let binds = accepted_binds(&c);
+            let got = build_path_rules_with_user_tmpfs(
+                &s,
+                c.root(),
+                c.mounts(),
+                &[],
+                ImplicitDevMounts::All,
+                &binds,
+            )
+            .expect("accepted implicit entries");
+            let want = build_all(&cfg(readonly, json!([])));
+            assert_eq!(got, want, "readonly={readonly}");
+            assert_eq!(
+                summary(&got).iter().map(|r| r.0).collect::<Vec<_>>(),
+                ["/", "/dev", "/dev/pts", "/dev/shm"],
+                "readonly={readonly}"
+            );
+            let e = path_rules_from_config(&s, &c).expect_err("not accepted");
+            assert_eq!(
+                e.kind,
+                LandlockRuleErrorKind::ImplicitMountConflict { index: 1 }
+            );
+        }
+    }
+
+    /// OCI-4・CORE-5・SEC-1（#4718）: 受けた `/dev/shm` でも、実際に載せる暗黙分に無い（`--ipc=host` の
+    /// `WithoutShm`）なら `ImplicitMountConflict` で拒否する（fail-closed）。
+    #[test]
+    fn oci4_4718_accepted_shm_without_implicit_shm_is_rejected() {
+        let s = evaluate_abi(6).expect("abi6");
+        let c = cfg(true, runc_implicit_mounts());
+        let e = build_path_rules_with_user_tmpfs(
+            &s,
+            c.root(),
+            c.mounts(),
+            &[],
+            ImplicitDevMounts::WithoutShm,
+            &accepted_binds(&c),
+        )
+        .expect_err("shm is not mounted");
+        assert_eq!(
+            e.kind,
+            LandlockRuleErrorKind::ImplicitMountConflict { index: 3 }
+        );
+    }
+
+    /// OCI-4・CORE-5・SEC-1（#4718）: 受けた位置が暗黙の項目でない（別の config から作った集合）なら、読み飛ばさず
+    /// `ImplicitMountConflict` で拒否する（fail-closed）。
+    #[test]
+    fn oci4_4718_accepted_position_of_non_implicit_entry_is_rejected() {
+        let s = evaluate_abi(6).expect("abi6");
+        let runc = cfg(true, runc_implicit_mounts());
+        let c = cfg(
+            true,
+            json!([{"destination": "/data", "type": "bind", "source": "/srv/data"}]),
+        );
+        let e = build_path_rules_with_user_tmpfs(
+            &s,
+            c.root(),
+            c.mounts(),
+            &[],
+            ImplicitDevMounts::All,
+            &accepted_binds(&runc),
+        )
+        .expect_err("position 0 is a bind");
+        assert_eq!(
+            e.kind,
+            LandlockRuleErrorKind::ImplicitMountConflict { index: 0 }
         );
     }
 

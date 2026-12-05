@@ -3,7 +3,7 @@
 //! 子モジュール `mode` のモード選択 API（TASK-110.3・#260）。
 //!
 //! 呼び出しごとに plugin プロセスを spawn し、1 往復（要求フレーム送信 -> 応答フレーム受信）の
-//! 完了後に終了させる。呼び出し元は core 側の plugin proxy（#1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕・TASK-114 ほか。依存方向は
+//! 完了後に終了させる。呼び出し元は core の `plugin_backend`（#1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕。#4664・#4684。依存方向は
 //! `core -> plugin` のため、本モジュールは core の登録表を参照せず、検証済みの fd を持つ起動対象 [`PluginLaunchTarget`] を受け取る。#1856）。
 //!
 //! # 契約
@@ -35,7 +35,7 @@
 //!   他の socket・pipe・端末・通常ファイル・macOS）と、即時書き込みが全部は書けなかった場合は、固定長の延期表
 //!   （`drop_report`）へ積み、ホストが終了時に `take_pending_child_cleanup_failures` で取り出して出す。
 //!   即時に全部書けた記録は表へ積まない（重複させない）。SIGKILL・abort・シグナル再送出による終了と、取り出しを
-//!   呼ばないホスト（core の plugin proxy は #1869 の設計・TASK-114 で配線予定）では延期した記録は残らない（REPAIR-3）。plugin 由来の文字列は
+//!   呼ばないホスト（CLI は `main` で呼ぶ。core の plugin proxy 自身は呼ばない）では延期した記録は残らない（REPAIR-3）。plugin 由来の文字列は
 //!   載せない。`unreaped_error` で報告済みの子と、`Drop` の前に明示的な経路で手放した子（回収済み・他所で回収された
 //!   `Lost`。そこで返したグループ停止の失敗を含む）は記録しない。
 //! - 子の環境変数は `env_clear()` 後に [`PLUGIN_SOCKET_ENV`] を設定する（資格情報を継承させない）。
@@ -69,7 +69,7 @@
 //!   起動できない。#1856）。Linux は fd の実体を実行し、検証後のパス差し替えでは別の実行ファイルを
 //!   起動しない。macOS は実体のパスで起動するが、spawn 直前に `lstat` の dev / ino を保持 fd と照合し、
 //!   不一致なら spawn しない（#1866。残余は確認から exec までの窓での同じ UID / root による差し替えで、
-//!   PLUG-11 の脅威の外）。構築口は #1857、本番配線は #1869 の設計（承認と実装 issue の起票は #2232）。
+//!   PLUG-11 の脅威の外）。構築口は #1857、本番配線は core の入口 `plugin_backend::open_backend_runtime`（W4・#4684）。
 //! - 孫プロセスの回収の残る制限（#1311・#1604）。タイムアウト・後始末の kill は子のプロセスグループ全体へ
 //!   送るため孫も止まる。plugin が自発終了した場合も、`waitid(WNOWAIT)`（`sys::probe_child_exit`）で回収せずに
 //!   終了を観測し（ゾンビのまま pgid は再利用されない）、グループへ `SIGKILL` を送ってから回収する
@@ -1289,6 +1289,8 @@ fn spawn_error(e: &io::Error) -> PluginError {
 /// stderr の読み取りスレッドは戻るまでに停止させる。停止を確認できなかった場合は
 /// [`PluginStderr::reader_stopped`] が false になる。
 /// 非 unix では listener の bind が `Unimplemented` を返し、子は spawn されない。
+/// socket パス（`<socket_dir>/oneshot-<pid>-<seq>.sock`）が `sun_path` を超える等で bind できない
+/// ときは、spawn の前に `FailedPrecondition` を返す（往復のフレームの違反の `InvalidArgument` と分ける。#4705）。
 ///
 /// plugin の stderr は親へ継承させず [`OneShotOutcome::stderr`] で返す。本関数が親の stderr へ出す
 /// 構造化ログには、plugin の stderr の内容は含めず件数のみ載せる。失敗時の内容が必要な呼び出し側は
@@ -1491,6 +1493,12 @@ fn call_once_inner(
     );
     let listener = match UdsListener::bind_before(&plugin.socket_dir.join(name), deadline) {
         Ok(l) => l,
+        // socket パスの不正（`sun_path` 超え・NUL を含む等）は起動環境の問題で、往復のフレームの違反
+        // （`InvalidArgument`）と同じ code にすると呼び出し側が区別できない。`FailedPrecondition` に分ける（#4705）。
+        Err(e) if e.code() == PluginErrorCode::InvalidArgument => {
+            let e = PluginError::new(PluginErrorCode::FailedPrecondition, e.message());
+            return (Err(e), PluginStderr::empty());
+        }
         Err(e) => return (Err(e), PluginStderr::empty()),
     };
 

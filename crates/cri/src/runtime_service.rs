@@ -3335,12 +3335,16 @@ impl CriRuntimeService {
                     let paths = crate::bundle::PodNamespacePaths::for_holder_pid(h.pid())?;
                     // 素性に pod の pid ns がある（provider が照合した。#4816）ときだけ pid の path を足す（#4817）。
                     // 素性の無い保持役（検証が無効な構成・試験用の偽 provider）は pid を共有しない。
+                    let identity = h.identity();
+                    let paths = match identity.and_then(crate::adapter::HolderIdentity::pid_ns) {
+                        Some(_) => paths.with_pid_namespace()?,
+                        None => paths,
+                    };
+                    // 素性に pod の uts がある（provider が照合した。#4611）ときだけ uts の path を足す（#4612）。
+                    // hostname が空の sandbox・素性の無い保持役は uts を共有しない。
                     Some(
-                        match h
-                            .identity()
-                            .and_then(crate::adapter::HolderIdentity::pid_ns)
-                        {
-                            Some(_) => paths.with_pid_namespace()?,
+                        match identity.and_then(crate::adapter::HolderIdentity::uts) {
+                            Some(_) => paths.with_uts_namespace()?,
                             None => paths,
                         },
                     )

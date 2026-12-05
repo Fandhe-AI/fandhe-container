@@ -32,7 +32,7 @@
 //!   作成時（CLI の create）の `PermissionDenied` は D2 と両立しないため記録しない
 //! - pod の namespace への join（`linux.namespaces[].path`。層 `pod_namespace_join`。SEC-4・SEC-5・CORE-3・NET-3・#2872）は、
 //!   start の素性検査の受理と拒否を [`AuditEvent::PodNamespaceJoin`] として 1 件ずつ配送する（閉じた語彙の
-//!   [`PodNamespaceJoinOutcome`] 16 種。パス・pid・inode は持たない〔型で保証〕。作業スレッドからは `ControlAuditRelay` が運ぶ）
+//!   [`PodNamespaceJoinOutcome`] 21 種。パス・pid・inode は持たない〔型で保証〕。作業スレッドからは `ControlAuditRelay` が運ぶ）
 //! - supervisor の制御チャネルの接続元の拒否（層 `control_channel`。SEC-4・SEC-1・SUP-1・#2058）は、制御チャネルのサーバー
 //!   （`fandhe-container-supervisor` の `control/server.rs`）が `ControlObserver::record_peer_rejection`
 //!   （`control/observe.rs`）経由で [`AuditEvent::ControlPeer`] として記録する。理由は [`ControlPeerRejection`] の 2 種
@@ -74,7 +74,8 @@
 //!   （#2013）。記録先は `FileAuditSink::open_in_state_root` で作り、macOS では主経路（`file_writer` の fd 相対 open と
 //!   拡張 ACL の拒否、`file_sink` の `run_isolated` の macOS 版。#2429）が成功すれば `Recorded` になる（代替経路は
 //!   未実装で、主経路が失敗すれば `SinkFailed`。#2430）。Windows では `FileStateStore` が未実装のため記録先を作れず
-//!   `SinkFailed` になる。レジストリ・spawn への配線は #1869 の設計〔docs/design/plugin-backend-wiring.md。承認と実装 issue の起票は #2232〕
+//!   `SinkFailed` になる。発見・検証・spawn は core の入口 `plugin_backend::open_backend_runtime`（W4・#4684）が持ち、
+//!   peer 拒否の記録は `plugin_backend::peer_audit`（W5・#4689）が担う（設計は docs/design/plugin-backend-wiring.md 4.7）
 //! - レイヤーごとのペイロードを [`AuditEvent`] の enum で持ち、「syscall の無い seccomp 違反」のような
 //!   不正な組み合わせを構築できない（REPAIR-2）。値は各 newtype の構築子が検証する
 //! - 秘密情報（資格情報・環境変数・namespace 識別子）は含めない。ホスト側の実パスを載せるかは各フックで判断する
@@ -96,7 +97,7 @@
 //! - **worker の失敗**（worker の `err` 行。`exec::record_exec_worker_rejection_at`）: `err` 行の段の欄は
 //!   `IsolationStage::as_str` のトークンで、親は `IsolationStage::from_token` で引き直してそのまま記録の `stage` に載せる
 //!   （恒等の写像で、第 2 の対応表は持たない）。worker は違反を伴うときだけ `ExecError::stage` を運ぶ。bundle の rootfs の
-//!   固定の拒否〔`RootfsPinError`〕は段を持たないため、利用者向けメッセージ（`exec stage Validate:`）と同じ出所の
+//!   固定の拒否〔`RootfsPinError`〕は段を持たないため、利用者向けメッセージ（`exec stage validate:`）と同じ出所の
 //!   `Validate` を呼び出した段として運ぶ。欄の無い旧形式の行・未知のトークン・違反なしで段ありは
 //!   壊れた行として拒否し、記録しない（fail-closed）。違反ありで段なしは受理し、段を捏造せず段なしで記録する
 //!
@@ -727,12 +728,22 @@ pub enum PodNamespaceJoinOutcome {
     /// pod の `/dev/shm` の元（保持役の mount namespace）を所有するのが join する user namespace でない
     /// （呼び出し側自身・ホスト・別 pod の mount namespace。CRI-2・SEC-5・#4822）。
     PodShmOwnerMismatch,
+    /// user・ipc・uts の組を受理した（#4609）。
+    AcceptedUserIpcUts,
+    /// user・ipc・net・uts の組を受理した（#4609）。
+    AcceptedUserIpcNetUts,
+    /// user・ipc・pid・uts の組を受理した（#4609）。
+    AcceptedUserIpcPidUts,
+    /// user・ipc・net・pid・uts の組を受理した（#4609）。
+    AcceptedUserIpcNetPidUts,
+    /// uts を所有するのが join する user namespace でない（呼び出し側自身・ホスト・別 pod の uts。#4609）。
+    UtsOwnerMismatch,
 }
 
 impl PodNamespaceJoinOutcome {
     /// 中継の閉じた表（添字がワイヤー上の値。増やすときは末尾に足す。中継はこの種類を Linux だけで運ぶ）。
     #[cfg(target_os = "linux")]
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::AcceptedUserIpc,
         Self::AcceptedUserIpcNet,
         Self::PathMalformed,
@@ -749,6 +760,11 @@ impl PodNamespaceJoinOutcome {
         Self::PidOwnerMismatch,
         Self::PidNotChild,
         Self::PodShmOwnerMismatch,
+        Self::AcceptedUserIpcUts,
+        Self::AcceptedUserIpcNetUts,
+        Self::AcceptedUserIpcPidUts,
+        Self::AcceptedUserIpcNetPidUts,
+        Self::UtsOwnerMismatch,
     ];
 
     /// 監査レコードに入る静的トークン。
@@ -770,6 +786,11 @@ impl PodNamespaceJoinOutcome {
             Self::PidOwnerMismatch => "pod_join_pid_owner_mismatch",
             Self::PidNotChild => "pod_join_pid_not_child",
             Self::PodShmOwnerMismatch => "pod_join_shm_owner_mismatch",
+            Self::AcceptedUserIpcUts => "pod_join_accepted_user_ipc_uts",
+            Self::AcceptedUserIpcNetUts => "pod_join_accepted_user_ipc_net_uts",
+            Self::AcceptedUserIpcPidUts => "pod_join_accepted_user_ipc_pid_uts",
+            Self::AcceptedUserIpcNetPidUts => "pod_join_accepted_user_ipc_net_pid_uts",
+            Self::UtsOwnerMismatch => "pod_join_uts_owner_mismatch",
         }
     }
 
@@ -1346,7 +1367,7 @@ mod tests {
         assert!(r.syscall().is_none());
     }
 
-    /// SEC-4・SEC-5・NET-3・#2872・#4809: pod_namespace_join の層トークンと 16 結果のトークン(固定値・重複なし・
+    /// SEC-4・SEC-5・NET-3・#2872・#4809・#4609: pod_namespace_join の層トークンと 21 結果のトークン(固定値・重複なし・
     /// `pod_join_` 接頭辞)、レコードのアクセサ(パスを持たない)。
     #[cfg(target_os = "linux")]
     #[test]
@@ -1375,6 +1396,11 @@ mod tests {
                 "pod_join_pid_owner_mismatch",
                 "pod_join_pid_not_child",
                 "pod_join_shm_owner_mismatch",
+                "pod_join_accepted_user_ipc_uts",
+                "pod_join_accepted_user_ipc_net_uts",
+                "pod_join_accepted_user_ipc_pid_uts",
+                "pod_join_accepted_user_ipc_net_pid_uts",
+                "pod_join_uts_owner_mismatch",
             ]
         );
         let r = AuditRecord::new(

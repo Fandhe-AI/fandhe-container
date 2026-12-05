@@ -9,7 +9,7 @@
 | 1 | イメージ User の名前解決 | cri＋oci の fd 起点の読み取り（本変更で実装済み） | cri・oci | #2606 |
 | 2 | run_as_username | cri（`RootfsSource::prepare` へ解決要求 `UserResolveRequest` を渡す口の変更。順 1 の読み口を再利用。本変更で実装済み） | cri | #2664 |
 | 3 | dns_config | cri（bundle に resolv.conf を生成して `/etc/resolv.conf` へ ro で bind。変換の段は本変更で実装済み。start は core の制約〔状態ルート配下の source の拒否〕で現状は拒否される。`ro` の bind 自体は #1917 で受理済み。下記「dns_config の受け入れ方式」） | cri（end-to-end は core の解消待ち） | #2665 |
-| 4 | capabilities（drop を先行。add は既定 14 個の範囲で受理。ambient はオーナー判断。SEC-1） | core の `process.capabilities`（UnappliedField）の適用 → cri。drop は #2666、add は #4793 で実装済み。ambient は `UNIMPLEMENTED` のまま | core → cri | #2666・#4793 |
+| 4 | capabilities（drop は受け入れ。add は許可リスト〔OCI 既定 14 個〕で受け入れ、ambient は `UNIMPLEMENTED`。SEC-1） | core の `process.capabilities`（UnappliedField）の適用 → cri・cli。drop は #2666、add は #4762 の決定に従い core の解決（#4792）・CRI（#4793）・CLI の `--cap-add`（#4794）で実装済み。下記「capabilities の受け入れ方式」 | core → cri・cli | #2666・#4762・#4792・#4793・#4794 |
 | 5 | supplemental_groups（とイメージ User の補助グループ） | core の `additionalGids`（launcher が gid 写像と照合して `setgroups` で適用） → cri。本変更で実装済み。`ContainerStatus.user` の報告と機能フラグは #2771 で追加 | core → cri | #2667・#2771 |
 | 6 | stop_signal | core の `StopRequest` に `signal` を足し（PLUG-1 の境界変更）、cri が受け入れる。本変更で実装済み。イメージ config の `StopSignal` と ContainerStatus の報告は #2771 で追加 | core → cri | #2668・#2771 |
 | 7 | mount の propagation（HostToContainer は受け入れ済み。Bidirectional はオーナー判断待ち） | core が `rslave` の bind をホストの slave として載せる（本変更で実装済み）→ cri が HostToContainer を `rslave` へ変換（実装済み）。`rshared`（Bidirectional）は user namespace の中でコンテナからホストへ伝播できないため受けず `UNIMPLEMENTED` のまま。`linux.rootfsPropagation` は使わない。理由と緩和点は `docs/design/mount-propagation.md` | core → cri | #2669 |
@@ -17,7 +17,7 @@
 | 9 | log_path / log_directory | core / supervisor の CRI ログ形式の書き出し | core・supervisor → cri | #2671・#4652（実装済み。下の節。ReopenContainerLog は supervisor の開き直し（制御チャネルの kind 10）まで実装済みで、CRI の RPC への結線は #4908 の 2/3（それまで `UNIMPLEMENTED`。CRI-2・SUP-7）。ランチャー経由の CRI ログは未対応。総量は上限つき） |
 | 10 | cgroup_parent | core の `linux.cgroupsPath`（#2010 の方針で拒否。再判断が要る。判断材料は [cri-cgroup-parent.md](cri-cgroup-parent.md)。オーナー承認待ちで、それまで `UNIMPLEMENTED`） | core → cri | #2672 |
 | 11 | devices・CDI | core の `linux.devices`（UnappliedField）・gpu の CDI 適用（判断材料は [cri-devices-cdi.md](cri-devices-cdi.md)。gpu の TASK-127・128・129 の完了とオーナー判断まで `UNIMPLEMENTED`。一般デバイスは GPU-9 が検討中） | gpu・core → cri | #2673 |
-| 12 | pod の pid / ipc の共有（join） | core は user＋ipc の path の組だけ受理済み（#2674）。cri は変換と、保持役の pid から `for_holder_pid` で作ったパスを `CreateContainer` が bundle へ渡す配線まで実装済み（#2876。provider を注入した構成で ipc が `POD` のコンテナは保持役の user＋ipc へ join する）。本番（plugin-cri）は Linux・非 root で `ProductionPodHolder` を注入済み（H6・#2877）で、ipc が `POD` のコンテナは保持役へ join する。実 uid か実効 uid が 0 なら保持役を注入せず（`should_inject_pod_holder`・`current_euid`）、CreateContainer は保持役も provider も無い分岐で namespace のパスを渡さずに処理を続ける。`PERMISSION_DENIED` は、保持役と start に関しては次の 2 場面で返る（#4709）: (a) StartContainer が本番の supervisor 起動（`ProductionStarter`）の権限検査に到達した場合、(b) 保持役 provider を直接呼び、実 uid か実効 uid が 0 であることが `rootful_guard` で検出された場合。このほかイメージ展開の権限解決（`crates/plugin-cri/src/extract_identity.rs` の `resolve_extract_identity`）は start と同じ `resolve_self_launch_privilege` を使う。先に `current_euid` を見て、実 uid か実効 uid が 0 なら `HostRoot` として拒否しない。実 uid と実効 uid がともに非 0 で保存・fs の uid のいずれかが 0 なら、PullImage や CreateContainer の展開設定の解決でも `PERMISSION_DENIED`（固定文言 `failed to resolve the isolation privilege for image extraction`）が返る。netns のパスは #2878（H8）で実装済み（`PodNamespacePaths::net`）。構築口は #2776 で保持役の pid からの `PodNamespacePaths::for_holder_pid`（`/proc/<pid>/ns/{user,ipc,net}`）に限った。保持役の設計は [pod-namespace-holder.md](pod-namespace-holder.md)（#2838）で、実装は #2870〜#2880（保持役の配線は #2871・#2876・#2877）。pid の共有は未対応（設計は pod-namespace-holder.md の #2903 の節。判断待ちは #4607。uts の共有は #4608〜#4612） | core → cri | #2674・#2776・#2838・#2876 |
+| 12 | pod の pid / ipc の共有（join） | core は user＋ipc の path の組だけ受理済み（#2674）。cri は変換と、保持役の pid から `for_holder_pid` で作ったパスを `CreateContainer` が bundle へ渡す配線まで実装済み（#2876。provider を注入した構成で ipc が `POD` のコンテナは保持役の user＋ipc へ join する）。本番（plugin-cri）は Linux・非 root で `ProductionPodHolder` を注入済み（H6・#2877）で、ipc が `POD` のコンテナは保持役へ join する。実 uid か実効 uid が 0 なら保持役を注入せず（`should_inject_pod_holder`・`current_euid`）、CreateContainer は保持役も provider も無い分岐で namespace のパスを渡さずに処理を続ける。`PERMISSION_DENIED` は、保持役と start に関しては次の 2 場面で返る（#4709）: (a) StartContainer が本番の supervisor 起動（`ProductionStarter`）の権限検査に到達した場合、(b) 保持役 provider を直接呼び、実 uid か実効 uid が 0 であることが `rootful_guard` で検出された場合。このほかイメージ展開の権限解決（`crates/plugin-cri/src/extract_identity.rs` の `resolve_extract_identity`）は start と同じ `resolve_self_launch_privilege` を使う。先に `current_euid` を見て、実 uid か実効 uid が 0 なら `HostRoot` として拒否しない。実 uid と実効 uid がともに非 0 で保存・fs の uid のいずれかが 0 なら、PullImage や CreateContainer の展開設定の解決でも `PERMISSION_DENIED`（固定文言 `failed to resolve the isolation privilege for image extraction`）が返る。netns のパスは #2878（H8）で実装済み（`PodNamespacePaths::net`）。構築口は #2776 で保持役の pid からの `PodNamespacePaths::for_holder_pid`（`/proc/<pid>/ns/{user,ipc,net}`）に限った。保持役の設計は [pod-namespace-holder.md](pod-namespace-holder.md)（#2838）で、実装は #2870〜#2880（保持役の配線は #2871・#2876・#2877）。pid の共有は #4607 の判断（2026-11-13・closed）の後に P1〜P8・M1（pod-namespace-holder.md の「共有拡張の単位（#2903）」の表）で実装済み（設計は pod-namespace-holder.md の #2903 の節。下の「cri の出力」の pid の行）。uts の共有は #4608〜#4612 で実装済み（下の「cri の出力」の uts の行） | core → cri | #2674・#2776・#2838・#2876 |
 | 13 | pod netns の作成・結線 | net・plugin-cri・cri の結線と注入点は本変更で実装済み。core の network namespace の join（user＋ipc＋net。#2872）と、cri が保持役の netns の path を bundle に出す側・`PodNetworkRequest` の保持役の欄（`holder_namespaces`。provider は新しい netns を作らず渡された netns を結線し、返すパスは `net()` と完全一致させる）は実装済み（#2878）。provider が無い `POD` は保持役の netns（`lo` のみ）へ join し、`NetworkReady=false` は保つ。`NetsetupPodNetwork` は保持役のある構成を資源を作らずに `UNIMPLEMENTED` で拒否する。本番の provider の注入は後続（設計は [pod-namespace-holder.md](pod-namespace-holder.md)・#2838。実装は #2879） | net・core・cri | #2675・#2838 |
 | 14 | port_mappings | plugin-cri `netsetup` の `publish_port`（本変更で実装済み。provider を注入した構成の `POD` だけ。本番は順 13 と同じく未注入のため `UNIMPLEMENTED`。下記「port_mappings の受け入れ方式」） | net・plugin-cri・cri | #2676 |
 | 15 | userns の uids / gids の写像 | オーナー判断待ち | core → cri | #2240 |
@@ -253,14 +253,31 @@ kubelet の一次情報（kubernetes `v1.37.1`・`f78e722310e50bcaca9276be22276d
 
 - `ContainerStatus.stop_signal` は実際に stop で使う解決済みの値を返す（`ContainerRecord.stop_signal`。`RUNTIME_DEFAULT` は入れない）。`RUNTIME_DEFAULT` の config は SIGTERM（23）と報告され、別名の明示値（例: 15 = SIGPOLL）はそのまま返る（CRI の明示値の話。イメージ由来の値は上表のとおり正規名に寄る）。StopContainer・StopPodSandbox も同じ値を使う。置き場所と寿命は `applied_user` と同じ
 
-## capabilities の受け入れ方式（CRI-2・SEC-1。#2666・#4793）
+## capabilities の受け入れ方式（CRI-2・CLI-1・SEC-1。#2666・#4762・#4792・#4793・#4794）
 
-CRI の `LinuxContainerSecurityContext.capabilities` のうち `drop_capabilities` と `add_capabilities` を受け入れる。add の許可リストは OCI 既定 14 個だけで（#4762 の決定）、実行時の集合は core の `resolve_add_drop`（#4792）が「既定 − drop + add」で解く。結果は常に既定の部分集合。`add_ambient_capabilities` が空でなければ従来どおり `UNIMPLEMENTED`。
+CRI の `LinuxContainerSecurityContext.capabilities` のうち `drop_capabilities` と `add_capabilities` を受け入れる。CLI の `create --cap-drop` / `--cap-add` も同じ規則で受け入れる。範囲は #4762 のオーナー判断（2026-11-13・判断シート 11 の節 1）による。
 
-- core は `config.json` の `process.capabilities` を解釈する。bounding / effective / permitted の 3 集合が互いに等しく、かつ OCI 既定 14 個の部分集合（drop だけ）のときに限り解釈済みとし、launch の `CapabilityDrop` 段へ渡す。型 `ContainerCapabilities` は OCI 既定集合の部分集合しか作れないため、設定から capability を足す経路は無い
-- `inheritable` / `ambient` が空でない指定、集合ごとに違う指定、既定外を含む指定（add）は `UnappliedField::ProcessCapabilities` として create / start が `UNIMPLEMENTED` で拒否する。未知名・`CAP_` 接頭辞なし・小文字は `INVALID_ARGUMENT`
+- 許可リスト: add で受ける名前は OCI 既定 14 個だけ。`CAP_CHOWN`・`CAP_DAC_OVERRIDE`・`CAP_FSETID`・`CAP_FOWNER`・`CAP_MKNOD`・`CAP_NET_RAW`・`CAP_SETGID`・`CAP_SETUID`・`CAP_SETFCAP`・`CAP_SETPCAP`・`CAP_NET_BIND_SERVICE`・`CAP_SYS_CHROOT`・`CAP_KILL`・`CAP_AUDIT_WRITE`（core の `OCI_DEFAULT_CAPABILITIES`。ビットは `0xA80425FB`）
+- 実行時の集合: core の `resolve_add_drop`（#4792）が「既定 − drop + add」で解く。drop に `ALL` があれば全部を落としてから add を足す（例: drop `ALL`・add `NET_BIND_SERVICE` は `CAP_NET_BIND_SERVICE` 1 個）。add は drop で外した既定の要素を戻すだけで、結果は常に既定の部分集合になる
+- 名前の正規化と上限: add も drop と同じ #2812 の部品（`parse_drop_list` と単名の解釈 `parse_drop_name`）を使う。大文字小文字を区別せず、`CAP_` 接頭辞は任意。件数の上限 `MAX_DROP_NAMES`（82 件）と 1 件の長さの上限 `MAX_DROP_NAME_BYTES`（32 バイト）も drop と同じ
+- 拒否（検査の順は 名前の形式 → 既定外と add の `ALL` → 同名。文言は固定の英語で、指定された名前を載せない）
+
+  | 場合 | コード | message |
+  | ---- | ------ | ------- |
+  | 未知名・空・33 バイト以上・非 ASCII・件数超過（add・drop とも） | `INVALID_ARGUMENT` | `capability add or drop list is invalid` |
+  | add に既定外の名前（`SYS_ADMIN`・`SYS_MODULE`・`SYS_PTRACE`・`NET_ADMIN` など）か `ALL` | `PERMISSION_DENIED`（#2241 の D2 A に合わせる） | `adding capabilities outside the OCI default set is not allowed` |
+  | 同じ名前が add と drop の両方にある（drop の `ALL` は数えない） | `INVALID_ARGUMENT` | `a capability is both added and dropped; remove it from one of the lists` |
+
+- 同名を拒否する理由: #4792 の確認手順で一次情報を確かめたところ、containerd も moby も拒否せず、しかも勝つ側が逆だった（下記「add と drop の同名（containerd・moby）」）。どちらに寄せても片方の利用者の予想を黙って外すため、オーナーは拒否（`INVALID_ARGUMENT`。エラー文に直し方を書く）を選んだ（[#4762 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/4762#issuecomment-6968445219)・PR #4857）
+- ambient: `add_ambient_capabilities` は拒否を続ける（空でなければ `UNIMPLEMENTED`。message は `add_ambient_capabilities is not supported`）。ambient は常に空のまま（#4762 の判断 (2)）
+- 権限モデル: rootless（SingleId・SubordinateIds）と特権ランチャー経由とで扱いを区別しない。集合が既定を超えないため（#4762 の判断 (3)）
+- 入口の順序: CRI（#4793）と CLI の `--cap-add`（#4794）を同時に開けた。stack / compose の `cap_add`（#3611）は CLI の引数へ写す形のため、CLI の後に開ける（#4762 の判断 (4)）
+- 既定外の名前を許可リストに足すときは、名前ごとにオーナー判断を取る。許可リストを広げると、型 `ContainerCapabilities`（既定の部分集合しか作れない）と状態記録の検査の前提も変わる
+- core は `config.json` の `process.capabilities` を解釈する。bounding / effective / permitted の 3 集合が互いに等しく、かつ OCI 既定 14 個の部分集合のときに限り解釈済みとし、launch の `CapabilityDrop` 段へ渡す。型 `ContainerCapabilities` は OCI 既定集合の部分集合しか作れないため、設定から capability を足す経路は無い
+- `config.json` を直接書く経路では、`inheritable` / `ambient` が空でない指定、集合ごとに違う指定、既定外を含む指定は `UnappliedField::ProcessCapabilities` として create / start が `UNIMPLEMENTED` で拒否する。未知名・`CAP_` 接頭辞なし・小文字は `INVALID_ARGUMENT`（この経路の名前は `CAP_` つき大文字の完全一致だけを受ける。core の `Capability::from_name`・試験 `sec1_cri2_capabilities_invalid_inputs_are_rejected`。CRI と CLI の名前の正規化〔大文字小文字を区別せず接頭辞は任意〕とは別）
 - exec は launch 時の分離の記録（`state.json` の `launchIsolation.capabilities`）の集合で再適用し、launch より広い集合を与えない。記録のキーが無い旧記録は、導入前の launch が必ず OCI 既定集合で起動したため OCI 既定集合として扱う。読み込み時は `restrict` で組み直し、未知名・既定外・件数超過は破損（`Internal`）
 - cri は add か drop の指定があるときだけ「OCI 既定 − drop + add」を 3 集合へ書く。どちらも無ければ `process.capabilities` を書かない
+- CLI は `--cap-drop` / `--cap-add` を起動オプション文書（`FCOPT1` の `cap-drop`・`cap-add`）で launch へ渡し、CLI と supervisor の復号のたびに `resolve_add_drop` で組を検証し直す。launch は「`config.json` の集合 − drop + add」で解き、add は `config.json` の集合の中でだけ戻す。`config.json` がすでに既定より狭く add がそれを超える場合は、start が `PERMISSION_DENIED`（`cap-add exceeds the capabilities granted by config.json`）で拒否する（#4794）
 
 | CRI の要求 | 結果 |
 | ---------- | ---- |
@@ -277,8 +294,16 @@ CRI の `LinuxContainerSecurityContext.capabilities` のうち `drop_capabilitie
 
 既知の差:
 
-- 名前の正規化は containerd と**一部食い違う**（containerd `v2.4.2` で照合済み。下記「外部の事実の照合」）。大文字小文字を区別しない点と `ALL` は一致する。食い違いは 2 点で、(1) containerd は名前へ無条件に `CAP_` を前置するため、`CAP_MKNOD` のように接頭辞つきで渡すと `CAP_CAP_MKNOD` になり何も drop されない（エラーにもならない）が、本実装は接頭辞を受けて drop する。(2) containerd は未知の名前を拒否せず無視するが、本実装は `INVALID_ARGUMENT` にする。どちらも本実装のほうが drop する範囲は狭くならない（厳しい側）。挙動を containerd に合わせるか、接頭辞つきを拒否するかは判断事項で、コードは変えていない（追跡: 末尾の表）
+- 名前の正規化は containerd と**一部食い違う**（containerd `v2.4.2` で照合済み。下記「外部の事実の照合」）。大文字小文字を区別しない点と `ALL` は一致する。食い違いは 2 点で、(1) containerd は名前へ無条件に `CAP_` を前置するため、`CAP_MKNOD` のように接頭辞つきで渡すと `CAP_CAP_MKNOD` になり何も drop されない（エラーにもならない）が、本実装は接頭辞を受けて drop する。(2) containerd は未知の名前を拒否せず無視するが、本実装は `INVALID_ARGUMENT` にする。どちらも本実装のほうが drop する範囲は狭くならない（厳しい側）。この挙動の維持は #2812 のオーナー判断（2026-11-13・判断シート節 13・案 A）で決まった。containerd をなぞると `CAP_MKNOD` を渡しても何も drop されず、利用者が落としたつもりの capability が残って分離を弱めるため、厳しい側を保つ
 - 集合ごとに別の値を指定する細かい制御は未対応（未適用として拒否）
+
+### 既定外を入れない理由と、OCI・Docker の既定との差
+
+- 既定外を入れない理由: SEC-1 は capability を OCI 既定の最小セットに限り、`CAP_SYS_ADMIN`・`CAP_SYS_MODULE`・`CAP_SYS_PTRACE` 等を既定で拒否する。CORE-5 は許可を最小セットから明示的に開ける。既定外の add を受けると、利用者の指定 1 つで分離の前提（例: `CAP_SYS_ADMIN` が無いことに頼る `/sys` の ro。#2789）が崩れる
+- OCI runtime-spec は既定の集合を定めない。[`config.md`](https://github.com/opencontainers/runtime-spec/blob/92249139eea7161e13745abd4cb6d0ea02a3227a/config.md)（v1.3.0、commit `92249139`）の `process.capabilities` は値を capabilities(7) の名前とするだけで、例の config に `CAP_AUDIT_WRITE`・`CAP_KILL`・`CAP_NET_BIND_SERVICE` の 3 個が載る。本書の「OCI 既定 14 個」は、moby と containerd が OCI の spec を作るときに使う既定の集合を指す
+- moby（Docker）の既定: [`oci/caps/defaults.go`](https://github.com/moby/moby/blob/89c5e8fd66634b6128fc4c0e6f1236e2540e46e0/oci/caps/defaults.go)（v28.5.2、commit `89c5e8fd`）の `DefaultCapabilities` は上の 14 個と同じ。containerd の既定（[`pkg/oci/spec.go`](https://github.com/containerd/containerd/blob/061792f0ecf3684fb30a3a0eb006799b8c6638a7/pkg/oci/spec.go#L118-L135) の `defaultUnixCaps`。v2.1.0、commit `061792f0`）も同じ 14 個
+- Docker との差: 既定の集合は同じで、差は add の範囲にある。moby の [`TweakCapabilities`](https://github.com/moby/moby/blob/89c5e8fd66634b6128fc4c0e6f1236e2540e46e0/oci/caps/utils.go#L83-L126)（同じ commit）は、カーネルが知る任意の名前の add と add の `ALL`（drop にある名前を除く全部）と `--privileged`（全部）を受ける。本実装は既定外と `ALL` を `PERMISSION_DENIED` で拒否し、privileged も受けない（`UNIMPLEMENTED`）。containerd の CRI も既定外の add と add の `ALL` を受ける（下記「add と drop の同名（containerd・moby）」の `WithCapabilities`）
+- 未確認: Docker Desktop など配布物ごとの既定の上書き、containerd の設定（`base_runtime_spec` 等）で既定を変えた構成との差は確かめていない
 
 ## sysctls の受け入れ方式（CRI-2・CORE-3・SEC-1。#2670）
 
@@ -345,9 +370,13 @@ CRI の `log_path`（コンテナ）と `log_directory`（サンドボックス�
 | nsfs でない・`NS_GET_NSTYPE` が宣言と違う | `InvalidArgument` |
 | user: 自身の namespace・親が自身の namespace でない・作成者 uid が euid と違う | `PermissionDenied` |
 | ipc: 所有する user namespace が join 先と違う | `PermissionDenied` |
-| pid / mount / uts 等の path、片方だけの path | `Unimplemented` |
+| pid: 所有する user namespace が join 先と違う | `PermissionDenied`（pid の path は user と ipc の組に足す形でだけ受ける。#4809） |
+| pid: 呼び出し側自身の pid namespace・親（`NS_GET_PARENT`）が呼び出し側の pid namespace でない | `PermissionDenied`（#4809） |
+| uts: 所有する user namespace が join 先と違う | `PermissionDenied`（uts の path は user と ipc の組に足す形でだけ受ける。#4609） |
+| uts の path と `hostname` の併用 | `InvalidArgument`（#4609） |
+| mount / cgroup / time の path、片方だけの path、pid・uts（と network）単独の path | `Unimplemented` |
 
-path は 1 回だけ開いて fd に固定する（pid の再利用で別 pod へ入る TOCTOU を閉じる）。中間プロセスは `setns(user)` → `setns(ipc)` → `/proc/self/{uid,gid}_map` を権限モデルの期待値と完全一致で照合（SEC-5）→ pid・mount・uts を `unshare` する。`--ipc=host` との併用は `InvalidArgument`。
+path は 1 回だけ開いて fd に固定する（pid の再利用で別 pod へ入る TOCTOU を閉じる）。中間プロセスは `setns(user)` → `setns(ipc)` → `/proc/self/{uid,gid}_map` を権限モデルの期待値と完全一致で照合（SEC-5）→ pid・mount・uts を `unshare` する（pid の path があるときは pid を `unshare` せず、写像の照合の前に `setns(pid)`〔setns の最後〕して以後に fork する init だけを参加させる。#4809。uts の path があるときは uts を `unshare` せず `setns(uts)` する。#4609）。`--ipc=host` との併用は `InvalidArgument`。
 
 ### cri の出力
 
@@ -357,7 +386,16 @@ path は 1 回だけ開いて fd に固定する（pid の再利用で別 pod �
 | ipc `POD` | 無し | 新しい namespace |
 | ipc `CONTAINER` | 問わない | 新しい namespace |
 | ipc `POD` ＋ userns `CONTAINER` | あり | `UNIMPLEMENTED` |
-| pid（全モード） | 問わない | 新しい namespace（`NODE` は `UNIMPLEMENTED`。pid の `TARGET` は条件つきで受ける。下記「pid の TARGET の受け入れ」。pod での共有は #2903 の設計・判断待ち #4607） |
+| pid `POD`（未指定を含む）＋ ipc `POD` | あり（保持役が pod の pid ns を持つ） | pid も `path` つき（保持役の pid ns へ join。#4817） |
+| pid `POD`（未指定を含む）＋ ipc `CONTAINER` | あり（保持役が pod の pid ns を持つ） | `UNIMPLEMENTED`（core は pid の join を user＋ipc の組に足す形でしか受けないため。2026-11-19 のオーナー判断で確定・#4885） |
+| pid `POD`（未指定を含む） | 無し（保持役が pid ns を持たない。sandbox の pid が `CONTAINER` を含む） | 新しい namespace（O3。containerd は sandbox の pid ns へ入れるため差になる） |
+| pid `CONTAINER` | 問わない | 新しい namespace |
+| pid `NODE` | 問わない | `UNIMPLEMENTED` |
+| pid `TARGET` | 問わない | 条件つきで受ける（下記「pid の TARGET の受け入れ」） |
+| uts（CRI に指定なし）＋ ipc `POD` | あり（保持役が pod の uts を持つ。sandbox の hostname が空でない） | uts を `path` つき（保持役の `/proc/<pid>/ns/uts` へ join）にし、config.json の `hostname` を出さない（pod の hostname は保持役が付ける。#4612）。network が `NODE` の pod も同じ |
+| uts（CRI に指定なし）＋ ipc `POD` | あり（保持役が uts を持たない。sandbox の hostname が空、または素性の無い保持役） | 新しい namespace と sandbox の `hostname`（空なら出さない） |
+| uts（CRI に指定なし）＋ ipc `CONTAINER` | 問わない | 新しい namespace と sandbox の `hostname` |
+| uts（CRI に指定なし） | 無し | 新しい namespace と sandbox の `hostname`（従来どおり） |
 
 `/proc/<pid>` を Create の時点で書く方式は pid の再利用で別 pod の namespace に入り得るため採らない。
 
@@ -405,10 +443,11 @@ Running の検査は cri では行わない。対象が Running でないとき�
   - 保持役が無い構成（rootful 等。join しない）と、素性なしの保持役（`PodHolder::new`。照合が無効な試験用の構成）
   - CRI mounts に `/dev/shm` があるとき（bind だけを載せ、pod の tmpfs は渡さない。containerd と同じ）
   - ipc `NODE` は containerd がホストの `/dev/shm` を bind する。cri が ipc `NODE` を `UNIMPLEMENTED`（`crates/cri/src/bundle/spec.rs` の `namespaces`）にしているため到達しない。ホストの `/dev/shm` は埋めない（オーナー決定 2026-11-19。`NODE` を受けるときに一緒に決める）
+- uts（#4612・CRI-2・CORE-3・SEC-5）: network が `NODE` の pod でも保持役の uts を共有する。containerd は `NODE` の pod でホストの uts を使うため差になる。rootless では init の user namespace が持つホストの uts へ `setns` できず、ホストの uts へ入る構成を作れないため。hostname は sandbox の値で、ホストの hostname ではない。hostname が空の sandbox は保持役が uts を作らないため、pod 内でも uts を共有せずコンテナごとの uts になる（containerd は空でも共有する。kubelet は常に hostname を送るため、差が出るのは crictl 等で空にした場合だけ）
 - 共有の副作用: 64 MiB（既定サイズ）は pod の合計。1 コンテナが埋めると兄弟も書けない（containerd と同じ。pod 単位の cgroup は未対応）
 - 特権ランチャー経由の構成（supervisor が ambient capability つき）では、supervisor が `--pod-shm` を `Unimplemented` で拒否するため、ipc `POD` の CRI コンテナの Start が通らない（オーナー決定 2026-11-19。縮退させずに受け入れる）。`--cri-log-path` も同じ拒否のため kubelet 由来は今も通らず、log_path を省く利用（crictl 等）は S3 で新たに落ちる（読みだけ。実機では未確認）
 - SysV IPC と POSIX mqueue は共有される。userns が pod 単位になり、共有者は同じ userns の root になる（capability は既定の 14 個、seccomp が `setns`・`unshare` を禁じ、pid namespace は別）。
-- 残り（後続 issue）: pid の共有は #4816・#4817 で実装済み。pid の `NamespaceMode::TARGET` は条件つきで受ける（上の「pid の TARGET の受け入れ」）。core・supervisor の受け口は #4819（T1）、cri の受け入れと plugin-cri の argv の書き出しは #4820（T2）で実装済み。uts の共有は #4608〜#4612 で起票済み。ipc・network・userns の `TARGET` は `UNIMPLEMENTED` のまま（kubelet が送らない・userns は proto 上 `POD` と `NODE` だけ・network と ipc は core が単独の join を受けない。設計は [pod-namespace-holder.md](pod-namespace-holder.md) の #2903 の節）。保持役の実装は #2870・#2871・#2874・#2876・#2877、`/dev/shm` の受け渡しは #4823（S3）で実装済み（[pod-namespace-holder.md](pod-namespace-holder.md) の S3 の節）。
+- 残り（後続 issue）: pid の共有は #4816・#4817 で実装済み。pid の `NamespaceMode::TARGET` は条件つきで受ける（上の「pid の TARGET の受け入れ」）。core・supervisor の受け口は #4819（T1）、cri の受け入れと plugin-cri の argv の書き出しは #4820（T2）で実装済み。uts の共有は #4608〜#4612 で実装済み。ipc・network・userns の `TARGET` は `UNIMPLEMENTED` のまま（kubelet が送らない・userns は proto 上 `POD` と `NODE` だけ・network と ipc は core が単独の join を受けない。設計は [pod-namespace-holder.md](pod-namespace-holder.md) の #2903 の節）。保持役の実装は #2870・#2871・#2874・#2876・#2877、`/dev/shm` の受け渡しは #4823（S3）で実装済み（[pod-namespace-holder.md](pod-namespace-holder.md) の S3 の節）。
 
 ## pod netns の作成・結線（CRI-2・NET-1・PLUG-1。#2675）
 
@@ -533,7 +572,17 @@ pod の netns の結線（順 13）の最後で、`port_mappings` を `NetworkPl
 | 名前の正規化 | 同 L227-L231。`"CAP_" + strings.ToUpper(c)` を無条件に前置する | 一致（大文字化）。**食い違い（接頭辞）**: `CAP_` つきの名前は `CAP_CAP_...` になる |
 | 未知名の扱い | [`pkg/oci/spec_opts.go`](https://github.com/containerd/containerd/blob/b7a25261e029d68978bbf290df0a62fc819b3c51/pkg/oci/spec_opts.go#L1124-L1139)（`WithDroppedCapabilities`）と `removeCap`（L1083-L1092）。完全一致で取り除くだけで、名前の検証をしない。対象は bounding・effective・permitted・inheritable | **食い違い**: containerd は未知名・接頭辞つきを黙って無視する。本実装は `INVALID_ARGUMENT`（未知名）と drop（接頭辞つき）にする |
 
-食い違い（drop_capabilities の 2 点）は #2812 で追跡する。`spec.rs` のドキュメントコメントは訂正済み。挙動を containerd に合わせるかはオーナー判断待ち（コードは変えていない）。
+### add と drop の同名（containerd・moby。#4792 の確認手順）
+
+| 参照 | 挙動 | 出典 |
+| ---- | ---- | ---- |
+| containerd v2.1.0（CRI の `add_capabilities` / `drop_capabilities`） | add を足した後に drop を引く。同名は drop が勝つ | [internal/cri/opts/spec_opts.go L170-L207](https://github.com/containerd/containerd/blob/061792f0ecf3684fb30a3a0eb006799b8c6638a7/internal/cri/opts/spec_opts.go#L170-L207)（commit `061792f0`） |
+| moby v28.5.2（`docker run --cap-add` / `--cap-drop`） | drop を引いた後に add を足す。同名は add が勝つ | [oci/caps/utils.go L83-L126](https://github.com/moby/moby/blob/89c5e8fd66634b6128fc4c0e6f1236e2540e46e0/oci/caps/utils.go#L83-L126)（commit `89c5e8fd`） |
+| docker/cli v28.5.2（service 用の `EffectiveCapAddCapDrop`） | 「CapAdd takes precedence over CapDrop」。add が勝つ | [opts/capabilities.go L47-L83](https://github.com/docker/cli/blob/ecc694264de6b34e4b59d16245603382f22fa813/opts/capabilities.go#L47-L83)（commit `ecc69426`） |
+
+本実装はどちらにも寄せず `INVALID_ARGUMENT` で拒否する（上記「capabilities の受け入れ方式」の拒否の表）。許可リストが既定 14 個に限られるため、違いが出るのは「drop `CHOWN` と add `CHOWN`」のような組だけ。
+
+食い違い（drop_capabilities の 2 点）は #2812 のオーナー判断（2026-11-13・案 A）で現状維持に決まった。接頭辞つきの名前も受けて drop し、未知名は `INVALID_ARGUMENT` にする。containerd より drop する範囲が狭くならない厳しい側のため（上記「既知の差」）。
 
 ### ContainerStatus・ListContainers の image_ref・image_id（CRI-2・OCI-1。#2831）
 

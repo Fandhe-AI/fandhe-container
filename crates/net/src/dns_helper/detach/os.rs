@@ -621,24 +621,39 @@ fn read_pre_ack_lines(
     }
 }
 
+/// `SPAWN` 行の相手の `execve` が終わる（引数列が現れる）のを待つ上限。識別行の期限
+/// （[`DNS_HELPER_ACK_TIMEOUT`]）より短くし、判定できない相手でも識別行を読む時間を残す。
+const SPAWN_EXEC_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// 段 1 が報告した段 2 の pid（`SPAWN <pid>` 行）から、失敗時の回収に使う pidfd を取る。
 ///
 /// 段 2 が識別行を出す前に止まっても（SIGSTOP 等）、この pidfd で SIGKILL と `waitid` による回収ができる。
 /// 生存中なら cmdline の nonce で別のプロセスでないことを確かめる。既に終了していれば（ゾンビは cmdline が
 /// 空）、pid は回収まで再利用されないため、その pidfd を回収に使う。取れなければ `None`（呼び出し側は
 /// 意図記録を残す）。
+///
+/// `SPAWN` 行は段 2 の `execve` の途中で届きうる。その間は生存中でも cmdline が空で nonce を判定できないため、
+/// 引数列が現れるか終了するまで [`SPAWN_EXEC_TIMEOUT`] を上限に読み直す（REPAIR-5）。
 fn adopt_spawned(rest: &str, nonce: &HelperNonce) -> Option<SpawnAdopt> {
     let pid: u32 = rest.parse().ok().filter(|p| *p != 0)?;
     let pidfd = open_pidfd(pid).ok()?;
-    let exited = matches!(wait_exit(pidfd.as_fd(), Duration::ZERO), Ok(true));
-    if exited {
-        return Some(SpawnAdopt {
-            pidfd,
-            identity: None,
-        });
-    }
-    if !cmdline_has_nonce(pid, nonce).ok()? {
-        return None;
+    let exec_deadline = Deadline::after(SPAWN_EXEC_TIMEOUT);
+    let mut pause = Duration::ZERO;
+    loop {
+        let exited = matches!(wait_exit(pidfd.as_fd(), pause), Ok(true));
+        if exited {
+            return Some(SpawnAdopt {
+                pidfd,
+                identity: None,
+            });
+        }
+        match cmdline_nonce(pid, nonce).ok()? {
+            CmdlineNonce::Present => break,
+            CmdlineNonce::Empty if !exec_deadline.remaining().is_zero() => {
+                pause = Duration::from_millis(1);
+            }
+            CmdlineNonce::Empty | CmdlineNonce::Absent => return None,
+        }
     }
     // 生存中で nonce を持つときだけ同一性を読み、pidfd の指す先と照合して初めて記録の候補にする（SEC-1）。
     // 読み取りと照合の間に終了した場合は同一性なし（pidfd は回収用に返す）。
@@ -985,24 +1000,48 @@ fn stop_confirmed_candidate(
     }
 }
 
-/// `/proc/<pid>/cmdline` が `--nonce <nonce>` を持つか。プロセスが無い（消滅）・上限超過（ヘルパーの
-/// 引数列ではない）は `false`。それ以外の読み取り失敗（権限・fd 枯渇等）は確認不能として `Err`。
+/// [`cmdline_nonce`] の結果。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmdlineNonce {
+    /// `--nonce <nonce>` を持つ。
+    Present,
+    /// 引数列はあるが nonce を持たない、またはプロセスが無い。
+    Absent,
+    /// 引数列が空（終了済み・`execve` の途中・カーネルスレッド）。
+    Empty,
+}
+
+/// `/proc/<pid>/cmdline` が `--nonce <nonce>` を持つか（空は「持たない」）。
 fn cmdline_has_nonce(pid: u32, nonce: &HelperNonce) -> Result<bool, NetError> {
+    Ok(cmdline_nonce(pid, nonce)? == CmdlineNonce::Present)
+}
+
+/// `/proc/<pid>/cmdline` の引数列を nonce と照合する。プロセスが無い（消滅）・上限超過（ヘルパーの
+/// 引数列ではない）は `Absent`。それ以外の読み取り失敗（権限・fd 枯渇等）は確認不能として `Err`。
+fn cmdline_nonce(pid: u32, nonce: &HelperNonce) -> Result<CmdlineNonce, NetError> {
     let raw = match read_limited(
         PathBuf::from(format!("/proc/{pid}/cmdline")),
         CMDLINE_MAX_BYTES,
     ) {
         Ok(r) => r,
         Err(e) if matches!(e.code(), NetErrorCode::NotFound | NetErrorCode::DataLoss) => {
-            return Ok(false);
+            return Ok(CmdlineNonce::Absent);
         }
         Err(e) => return Err(e),
     };
+    if raw.is_empty() {
+        return Ok(CmdlineNonce::Empty);
+    }
     let args: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
-    Ok(args.windows(2).any(|w| {
+    let found = args.windows(2).any(|w| {
         w.first().copied() == Some(ARG_NONCE.as_bytes())
             && w.get(1).copied() == Some(nonce.as_str().as_bytes())
-    }))
+    });
+    Ok(if found {
+        CmdlineNonce::Present
+    } else {
+        CmdlineNonce::Absent
+    })
 }
 
 /// 段 1（`--dns-helper-detach`）の本体: 新しいセッションを作り、段 2 を起動して待たずに戻る。
@@ -1419,6 +1458,31 @@ mod ack_tests {
         assert!(child.try_wait().expect("try_wait").is_none());
         child.kill().expect("kill");
         child.wait().expect("wait");
+    }
+
+    /// NET-5・REPAIR-5・REPAIR-12: 起動した直後（`execve` の途中で cmdline が空の間を含む）でも、nonce を持つ相手の
+    /// 同一性を取りこぼさない。窓は短いので、起動を繰り返して踏む。
+    ///
+    /// 子の cmdline は、exec でアドレス空間が替わるまで親のものが見える。段 1 は自分も nonce を持つが試験バイナリは
+    /// 持たないため、替わってから呼ぶ。
+    #[test]
+    fn net5_spawn_adopted_while_exec_is_in_progress() {
+        let nonce = HelperNonce::generate().expect("nonce");
+        let own = std::fs::read("/proc/self/cmdline").expect("own cmdline");
+        let mut missed = 0;
+        for _ in 0..3000 {
+            let mut child = spawn_nonce_sleeper(&nonce);
+            let cmdline = format!("/proc/{}/cmdline", child.id());
+            let t = Instant::now();
+            while std::fs::read(&cmdline).expect("child cmdline") == own {
+                assert!(t.elapsed() < Duration::from_secs(5), "exec did not finish");
+            }
+            let adopt = adopt_spawned(&child.id().to_string(), &nonce);
+            missed += u32::from(adopt.and_then(|a| a.identity).is_none());
+            child.kill().expect("kill");
+            child.wait().expect("wait");
+        }
+        assert_eq!(missed, 0, "identities missed while exec was in progress");
     }
 
     /// #3414: 終了済み（ゾンビ）の相手は回収用の pidfd だけを返し、同一性は記録しない。

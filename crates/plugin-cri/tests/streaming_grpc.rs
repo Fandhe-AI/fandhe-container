@@ -466,19 +466,22 @@ async fn cri6_4110_production_binary_opt_in_binds_wildcard_and_advertises() {
     .expect("watchdog");
 }
 
-/// `127.0.0.1` を手放し `[::1]` だけで待ち受ける echo を起こして port を返す。IPv6 の loopback が無い環境では
-/// 黙って return せず前提の失敗として panic する（偽陽性にしない）。IPv4 を手放してから接続までの窓は残余。
+/// `[::1]` だけで待ち受ける echo を起こして port を返す。同じ番号の IPv4 側は接続のローカル port として echo が持ち続ける。
+/// IPv6 の loopback が無い環境では黙って return せず前提の失敗として panic する（偽陽性にしない）。
 fn spawn_ipv6_only_echo() -> u16 {
     use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     for _ in 0..20 {
-        let v4l = TcpListener::bind("127.0.0.1:0").expect("bind v4");
-        let p = v4l.local_addr().expect("addr").port();
+        let peer = TcpListener::bind("127.0.0.1:0").expect("bind v4");
+        let v4 =
+            TcpStream::connect_timeout(&peer.local_addr().expect("addr"), Duration::from_secs(5))
+                .expect("connect v4");
+        let p = v4.local_addr().expect("addr").port();
         let Ok(listener) = TcpListener::bind(("::1", p)) else {
             continue;
         };
-        drop(v4l);
         std::thread::spawn(move || {
+            let _held = (peer, v4);
             for conn in listener.incoming() {
                 let Ok(mut conn) = conn else { continue };
                 std::thread::spawn(move || {

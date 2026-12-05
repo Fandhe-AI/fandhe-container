@@ -1,13 +1,14 @@
-//! `linux.namespaces[].path` による pod の user・ipc（と任意で network）namespace への参加（join）の検証と fd 固定
-//! （CRI-2・CORE-3・SEC-1・SEC-5・NET-3・OCI-4。#2674・#2872）。
+//! `linux.namespaces[].path` による pod の user・ipc（と任意で network・pid・uts）namespace への参加（join）の検証と fd 固定
+//! （CRI-2・CORE-3・SEC-1・SEC-5・NET-3・OCI-4。#2674・#2872・#4809・#4609）。
 //!
 //! # 役割と呼び出し元
 //!
 //! `start` が config の `linux.namespaces[]` から `NamespaceJoin::paths_of` と `pin` を呼び、`user` と `ipc` の
-//! path を **組** で受ける。network と pid の path は user と ipc の組に **足す形でだけ** 受ける（net は #2872。設計 #2838 の H7。
-//! pid は #4809。設計 #2903 の P1）。検証済みの fd を [`LaunchSpec`](super::LaunchSpec) に載せ、本番 launcher が中間プロセス I
-//! の分離で `setns(2)` に使う（`exec::isolate_join`。順は user → ipc → net → pid）。mount・uts・cgroup・time の path、片方だけの
-//! path、network・pid 単独（user・ipc の組なし）の path は従来どおり `Unimplemented` で拒否する（fail-closed）。
+//! path を **組** で受ける。network・pid・uts の path は user と ipc の組に **足す形でだけ** 受ける（net は #2872。設計 #2838 の H7。
+//! pid は #4809。設計 #2903 の P1。uts は #4609。設計 #2903 の U4）。検証済みの fd を [`LaunchSpec`](super::LaunchSpec) に載せ、本番
+//! launcher が中間プロセス I の分離で `setns(2)` に使う（`exec::isolate_join`。順は user → ipc → net → uts → pid）。mount・cgroup・
+//! time の path、片方だけの path、network・pid・uts 単独（user・ipc の組なし）の path は従来どおり `Unimplemented` で拒否する
+//! （fail-closed）。uts の path と config の `hostname` の併用は `InvalidArgument`（hostname は保持役のものを共有する）。
 //!
 //! # なぜ user と ipc の組か
 //!
@@ -29,8 +30,9 @@
 //! | net: 所有者が呼び出し側自身の user namespace、またはそれより外側（ホストの netns・init userns 所有） | `Unimplemented`（#2241 の判断まで受けない） |
 //! | pid: 所有する user namespace が join する user namespace と違う | `PermissionDenied` |
 //! | pid: 呼び出し側自身の pid namespace / 親（`NS_GET_PARENT`）が呼び出し側の pid namespace でない | `PermissionDenied` |
+//! | uts: 所有する user namespace が join する user namespace と違う（呼び出し側自身・ホスト・別 pod の uts） | `PermissionDenied` |
 //!
-//! 検査は user → ipc → net → pid の順で、user の検査が先に通ること。受理と拒否は閉じた語彙
+//! 検査は user → ipc → net → pid → uts の順で、user の検査が先に通ること。受理と拒否は閉じた語彙
 //! （[`PodNamespaceJoinOutcome`](crate::audit_log::PodNamespaceJoinOutcome)）で監査に残す（SEC-4）。
 //!
 //! パスは 1 回だけ開いて fd に固定し、検査と使用は同じ fd で行う（`/proc/<pid>/ns/*` は pid が再利用されると
@@ -78,7 +80,9 @@
 //!   #4822・S2）を受けたときだけ pod で共有する（init が保持役の mount namespace の tmpfs を複製して載せる。`exec::pod_shm`）。
 //!   指定が無ければ共有されず、core がコンテナごとの tmpfs を載せる。本番の指定元（plugin-cri が保持役の pid と READY の
 //!   素性から組む配線）は S3（#4823）で未実装。SysV IPC と POSIX mqueue は ipc の join で共有される。
-//! - 周辺の未完: 保持役の素性の永続化と再起動後の再採用は #2940、rootless の本番 PodNetworkProvider（pasta）は #2879。
+//! - 保持役の素性の永続化は #2940 で実装済み（plugin-cri の sandbox 記録 v2 の `holder=` 行。診断と終了済みの確認だけに使う）。
+//!   再起動後の再採用は行わない（#4635 の判断。`docs/design/cri-record-readoption.md`「要確認事項」1）。
+//! - 周辺の未完: rootless の本番 PodNetworkProvider（pasta）は #2879。
 
 mod pid_target;
 mod pinned_net;
@@ -106,13 +110,15 @@ const PATH_MAX_BYTES: usize = 4096;
 /// config から取り出した join の path の組（I/O なし。`paths_of` の結果）。
 ///
 /// `user` と `ipc` は常にある（組）。`net` は pod の netns も共有するときだけ（#2872）、`pid` は pod の pid ns も
-/// 共有するときだけ（#4809）。
+/// 共有するときだけ（#4809）、`uts` は pod の uts ns も共有するときだけ（#4609）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct JoinPaths<'a> {
     pub(super) user: &'a Path,
     pub(super) ipc: &'a Path,
     pub(super) net: Option<&'a Path>,
     pub(super) pid: Option<&'a Path>,
+    /// pod の uts（hostname）も共有するときだけ（#4609）。config の `hostname` とは併用できない。
+    pub(super) uts: Option<&'a Path>,
 }
 
 /// `pin` の拒否。監査に残す結果は、素性検査による拒否のときだけ `Some`（開けない path・I/O の失敗・非 Linux は `None`）。
@@ -149,7 +155,7 @@ impl From<TraitError> for PinRejection {
     }
 }
 
-/// 検証済みの pod の user・ipc（と任意で net）namespace の fd の組（Linux のみ。他 OS では作れない）。
+/// 検証済みの pod の user・ipc（と任意で net・pid・uts）namespace の fd の組（Linux のみ。他 OS では作れない）。
 ///
 /// `LaunchSpec` に載り、restart の再 launch でも同じ fd を使う（clone は fd を共有する）。同一性は fd の同一性。
 #[derive(Debug, Clone)]
@@ -171,6 +177,9 @@ pub struct NamespaceJoin {
     /// pin 時に取った pid の (dev, ino)。init の establish と証跡の再検証が、参加した init の pid ns と照合する（#4812）。
     #[cfg(target_os = "linux")]
     pid_identity: Option<(u64, u64)>,
+    /// pod の uts namespace（#4609）。hostname は保持役が付けたものを共有し、コンテナ側では付けない。
+    #[cfg(target_os = "linux")]
+    uts: Option<Arc<OwnedFd>>,
     /// Linux 以外では構築できないことを型で表す。
     #[cfg(not(target_os = "linux"))]
     never: std::convert::Infallible,
@@ -189,6 +198,7 @@ impl PartialEq for NamespaceJoin {
                 && Arc::ptr_eq(&self.ipc, &other.ipc)
                 && same(&self.net, &other.net)
                 && same(&self.pid, &other.pid)
+                && same(&self.uts, &other.uts)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -203,7 +213,7 @@ impl Eq for NamespaceJoin {}
 fn unsupported_path() -> TraitError {
     TraitError::new(
         ErrorCode::Unimplemented,
-        "start does not support yet: linux.namespaces[].path (only a user and ipc pair, optionally with network and pid)",
+        "start does not support yet: linux.namespaces[].path (only a user and ipc pair, optionally with network, pid and uts)",
     )
 }
 
@@ -212,16 +222,12 @@ impl NamespaceJoin {
     /// 検査より前に呼ぶ）。
     ///
     /// path が無ければ `Ok(None)`。`user` と `ipc` の path が **両方** あり、各種別がちょうど 1 件ずつなら
-    /// `Ok(Some(..))`（`network` の path は任意で、あるときは network のエントリもちょうど 1 件）。他の種別の path・
-    /// user と ipc の片方だけの path・network 単独の path は `Unimplemented`、同じ種別の重複（path 付きと無しの混在を含む）は
+    /// `Ok(Some(..))`（`network`・`pid`・`uts` の path は任意で、あるときはその種別のエントリもちょうど 1 件）。他の種別の
+    /// path・user と ipc の片方だけの path・network / pid / uts 単独の path は `Unimplemented`、同じ種別の重複（path 付きと
+    /// 無しの混在を含む）と uts の path と `hostname` の併用（#4609。hostname は保持役のものを共有するため）は
     /// `InvalidArgument`。
     pub(super) fn paths_of(config: &OciConfig) -> Result<Option<JoinPaths<'_>>, TraitError> {
-        let (mut user, mut ipc, mut net, mut pid): (
-            Option<&Path>,
-            Option<&Path>,
-            Option<&Path>,
-            Option<&Path>,
-        ) = (None, None, None, None);
+        let [mut user, mut ipc, mut net, mut pid, mut uts]: [Option<&Path>; 5] = [None; 5];
         for ns in config.namespaces() {
             let Some(path) = ns.path() else { continue };
             let slot = match ns.kind() {
@@ -229,6 +235,7 @@ impl NamespaceJoin {
                 NamespaceKind::Ipc => &mut ipc,
                 NamespaceKind::Network => &mut net,
                 NamespaceKind::Pid => &mut pid,
+                NamespaceKind::Uts => &mut uts,
                 _ => return Err(unsupported_path()),
             };
             if slot.replace(path).is_some() {
@@ -238,7 +245,7 @@ impl NamespaceJoin {
                 ));
             }
         }
-        let (user, ipc) = match (user, ipc, net.or(pid)) {
+        let (user, ipc) = match (user, ipc, net.or(pid).or(uts)) {
             (None, None, None) => return Ok(None),
             (Some(user), Some(ipc), _) => (user, ipc),
             _ => return Err(unsupported_path()),
@@ -249,10 +256,19 @@ impl NamespaceJoin {
             || count(NamespaceKind::Ipc) != 1
             || (net.is_some() && count(NamespaceKind::Network) != 1)
             || (pid.is_some() && count(NamespaceKind::Pid) != 1)
+            || (uts.is_some() && count(NamespaceKind::Uts) != 1)
         {
             return Err(TraitError::new(
                 ErrorCode::InvalidArgument,
-                "linux.namespaces has a duplicate user, ipc, network or pid entry",
+                "linux.namespaces has a duplicate user, ipc, network, pid or uts entry",
+            ));
+        }
+        // uts に参加すると hostname は参加先（保持役）のものになる。config の hostname を付けると pod の他のコンテナの
+        // hostname まで書き換えるため受けない（#4609）。
+        if uts.is_some() && config.hostname().is_some() {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "hostname cannot be combined with a uts namespace path",
             ));
         }
         Ok(Some(JoinPaths {
@@ -260,10 +276,11 @@ impl NamespaceJoin {
             ipc,
             net,
             pid,
+            uts,
         }))
     }
 
-    /// user・ipc（と任意で net）namespace のパスを開き、素性を照合して fd に固定する（モジュール doc の表）。
+    /// user・ipc（と任意で net・pid・uts）namespace のパスを開き、素性を照合して fd に固定する（モジュール doc の表）。
     ///
     /// `pid_target`（pid の TARGET。#4819）は pid の path と排他で、固定済みの fd を `Arc` で共有して pid 欄に入れる。以降の検査
     /// （nsfs・種別・所有 userns・親の pid ns）と素性の取得は path の場合と同じ。
@@ -287,6 +304,7 @@ impl NamespaceJoin {
             ipc: ipc_path,
             net: net_path,
             pid: pid_path,
+            uts: uts_path,
         } = paths;
         let malformed = |r: Result<(), TraitError>| {
             r.map_err(|e| PinRejection {
@@ -296,12 +314,13 @@ impl NamespaceJoin {
         };
         malformed(check_path(user_path))?;
         malformed(check_path(ipc_path))?;
-        for extra in [net_path, pid_path].into_iter().flatten() {
+        for extra in [net_path, pid_path, uts_path].into_iter().flatten() {
             malformed(check_path(extra))?;
         }
         let user = open_ns(user_path)?;
         let ipc = open_ns(ipc_path)?;
         let net = net_path.map(open_ns).transpose()?;
+        let uts = uts_path.map(open_ns).transpose()?;
         // pid の参加先は path か、起動オプションの TARGET（固定済みの fd。#4819）のどちらか一方だけ。
         let pid: Option<Arc<OwnedFd>> = match (pid_path, pid_target) {
             (Some(path), None) => Some(Arc::new(open_ns(path)?)),
@@ -320,6 +339,9 @@ impl NamespaceJoin {
         }
         if let Some(pid) = &pid {
             typed.push((pid.as_ref(), NsFlag::Pid));
+        }
+        if let Some(uts) = &uts {
+            typed.push((uts, NsFlag::Uts));
         }
         for (fd, flag) in typed {
             if sys::fs_type(fd.as_fd()).map_err(inspect)? != sys::NSFS_MAGIC {
@@ -454,12 +476,33 @@ impl NamespaceJoin {
                 return Err(not_child());
             }
         }
+        // uts は pod の user namespace が所有するものに限る（#4609。SEC-5）。呼び出し側自身・ホスト・別 pod の uts を弾く。
+        if let Some(uts) = &uts {
+            let owner_mismatch = || {
+                PinRejection::new(
+                    ErrorCode::PermissionDenied,
+                    "the pod uts namespace is not owned by the pod user namespace",
+                    O::UtsOwnerMismatch,
+                )
+            };
+            let owner = sys::ns_owner_userns(uts.as_fd()).map_err(|e| match e {
+                sys::SysError::Os(errno) if errno == sys::EPERM => owner_mismatch(),
+                other => inspect(other),
+            })?;
+            if identity(owner.as_fd())? != user_id {
+                return Err(owner_mismatch());
+            }
+        }
         let pid_identity = pid.as_ref().map(|p| identity(p.as_fd())).transpose()?;
-        let outcome = match (net.is_some(), pid.is_some()) {
-            (false, false) => O::AcceptedUserIpc,
-            (true, false) => O::AcceptedUserIpcNet,
-            (false, true) => O::AcceptedUserIpcPid,
-            (true, true) => O::AcceptedUserIpcNetPid,
+        let outcome = match (net.is_some(), pid.is_some(), uts.is_some()) {
+            (false, false, false) => O::AcceptedUserIpc,
+            (true, false, false) => O::AcceptedUserIpcNet,
+            (false, true, false) => O::AcceptedUserIpcPid,
+            (true, true, false) => O::AcceptedUserIpcNetPid,
+            (false, false, true) => O::AcceptedUserIpcUts,
+            (true, false, true) => O::AcceptedUserIpcNetUts,
+            (false, true, true) => O::AcceptedUserIpcPidUts,
+            (true, true, true) => O::AcceptedUserIpcNetPidUts,
         };
         Ok((
             Self {
@@ -469,6 +512,7 @@ impl NamespaceJoin {
                 net_identity,
                 pid,
                 pid_identity,
+                uts: uts.map(Arc::new),
             },
             outcome,
         ))
@@ -493,6 +537,7 @@ impl NamespaceJoin {
             net_identity: None,
             pid: None,
             pid_identity: None,
+            uts: None,
         }
     }
 
@@ -507,6 +552,7 @@ impl NamespaceJoin {
             net_identity,
             pid: None,
             pid_identity: None,
+            uts: None,
         }
     }
 
@@ -521,6 +567,7 @@ impl NamespaceJoin {
             net_identity: None,
             pid: Some(Arc::new(pid)),
             pid_identity,
+            uts: None,
         }
     }
 
@@ -560,6 +607,12 @@ impl NamespaceJoin {
     pub(crate) fn pid_identity(&self) -> Option<crate::exec::PidNsIdentity> {
         self.pid_identity
             .map(|(dev, ino)| crate::exec::PidNsIdentity::from_parts(dev, ino))
+    }
+
+    /// 固定した uts namespace の fd（pod の hostname も共有するときだけ。`setns` 専用。#4609）。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn uts_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.uts.as_ref().map(|u| u.as_fd())
     }
 
     /// net も join するか。
@@ -650,6 +703,7 @@ mod tests {
                 ipc: Path::new(ipc),
                 net: net.map(Path::new),
                 pid: None,
+                uts: None,
             },
             None,
         )
@@ -664,6 +718,7 @@ mod tests {
                 ipc: Path::new(ipc),
                 net: net.map(Path::new),
                 pid: None,
+                uts: None,
             },
             None,
         )
@@ -676,8 +731,13 @@ mod tests {
     }
 
     fn config_with(namespaces: &str) -> OciConfig {
+        config_with_extra(namespaces, "")
+    }
+
+    /// `extra` は先頭に置く追加のトップレベル項目（`"hostname":"h",` の形。#4609）。
+    fn config_with_extra(namespaces: &str, extra: &str) -> OciConfig {
         let json = format!(
-            r#"{{"ociVersion":"1.0.2","root":{{"path":"rootfs"}},
+            r#"{{{extra}"ociVersion":"1.0.2","root":{{"path":"rootfs"}},
             "process":{{"user":{{"uid":0,"gid":0}},"args":["/bin/true"],"cwd":"/"}},
             "linux":{{"namespaces":[{namespaces}]}}}}"#
         );
@@ -711,14 +771,9 @@ mod tests {
             assert_eq!(err.code(), ErrorCode::Unimplemented);
             assert_eq!(
                 err.message(),
-                "start does not support yet: linux.namespaces[].path (only a user and ipc pair, optionally with network and pid)"
+                "start does not support yet: linux.namespaces[].path (only a user and ipc pair, optionally with network, pid and uts)"
             );
         }
-        let uts = r#"{"type":"uts","path":"/proc/1/ns/uts"}"#;
-        assert_eq!(
-            paths_of(&[U, I, uts]).unwrap_err().code(),
-            ErrorCode::Unimplemented
-        );
         for parts in [
             &[U, I, N, N][..],
             &[U, I, N, r#"{"type":"network"}"#][..],
@@ -802,13 +857,62 @@ mod tests {
             ),
             (
                 &[U, I, P, r#"{"type":"pid"}"#][..],
-                "linux.namespaces has a duplicate user, ipc, network or pid entry",
+                "linux.namespaces has a duplicate user, ipc, network, pid or uts entry",
             ),
         ] {
             let err = paths_of(parts).unwrap_err();
             assert_eq!(err.code(), ErrorCode::InvalidArgument);
             assert_eq!(err.message(), msg);
         }
+    }
+
+    const T: &str = r#"{"type":"uts","path":"/proc/1/ns/uts"}"#;
+
+    /// CRI-2・CORE-3・SEC-5・#4609: uts の path は user と ipc の組に足す形でだけ受け（net・pid の有無を問わない）、
+    /// uts 単独・片方だけとの組は `Unimplemented`、重複は `InvalidArgument`、config の `hostname` との併用は
+    /// `InvalidArgument`（hostname は保持役のものを共有する）。
+    #[test]
+    fn cri2_core3_4609_paths_of_accepts_uts_only_with_the_user_ipc_pair() {
+        let with_uts = paths_of(&[U, I, T]).unwrap().expect("uts");
+        assert_eq!(with_uts.uts, Some(Path::new("/proc/1/ns/uts")));
+        assert_eq!((with_uts.net, with_uts.pid), (None, None));
+        let all = paths_of(&[U, I, N, P, T]).unwrap().expect("all");
+        assert_eq!(all.net, Some(Path::new("/proc/1/ns/net")));
+        assert_eq!(all.pid, Some(Path::new("/proc/1/ns/pid")));
+        assert_eq!(all.uts, Some(Path::new("/proc/1/ns/uts")));
+        assert_eq!(paths_of(&[U, I]).unwrap().expect("pair").uts, None);
+        for parts in [&[T][..], &[U, T][..], &[I, T][..], &[N, T][..]] {
+            assert_eq!(
+                paths_of(parts).unwrap_err().code(),
+                ErrorCode::Unimplemented
+            );
+        }
+        for (parts, msg) in [
+            (
+                &[U, I, T, T][..],
+                "linux.namespaces has a duplicate entry with a path",
+            ),
+            (
+                &[U, I, T, r#"{"type":"uts"}"#][..],
+                "linux.namespaces has a duplicate user, ipc, network, pid or uts entry",
+            ),
+        ] {
+            let err = paths_of(parts).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidArgument);
+            assert_eq!(err.message(), msg);
+        }
+        let with_hostname = |parts: &[&str]| -> Result<Option<JoinPaths<'static>>, TraitError> {
+            let config = config_with_extra(&parts.join(","), r#""hostname":"pod-host","#);
+            NamespaceJoin::paths_of(Box::leak(Box::new(config)))
+        };
+        let err = with_hostname(&[U, I, T]).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "hostname cannot be combined with a uts namespace path"
+        );
+        // uts の path が無ければ hostname は従来どおり受ける（コンテナ自身の uts で付ける）。
+        assert_eq!(with_hostname(&[U, I]).unwrap().expect("pair").uts, None);
     }
 
     fn pin_pid(
@@ -822,6 +926,7 @@ mod tests {
                 ipc: Path::new(ipc),
                 net: None,
                 pid: Some(Path::new(pid)),
+                uts: None,
             },
             None,
         )
@@ -843,6 +948,7 @@ mod tests {
                 ipc: Path::new("/proc/self/ns/ipc"),
                 net: None,
                 pid: Some(Path::new("/proc/self/ns/pid")),
+                uts: None,
             },
             Some(&target),
         )
@@ -874,6 +980,44 @@ mod tests {
         assert_eq!(e.outcome, Some(PodNamespaceJoinOutcome::PathMalformed));
         // 正しい種別でも user の自身検査が先に効く（pid の検査に届かない）。
         let e = pin_pid(u, i, "/proc/self/ns/pid").expect_err("own");
+        assert_eq!(e.outcome, Some(PodNamespaceJoinOutcome::UserIsOwn));
+    }
+
+    fn pin_uts(
+        user: &str,
+        ipc: &str,
+        net: Option<&str>,
+        uts: &str,
+    ) -> Result<(NamespaceJoin, PodNamespaceJoinOutcome), PinRejection> {
+        NamespaceJoin::pin(
+            JoinPaths {
+                user: Path::new(user),
+                ipc: Path::new(ipc),
+                net: net.map(Path::new),
+                pid: None,
+                uts: Some(Path::new(uts)),
+            },
+            None,
+        )
+    }
+
+    /// CRI-2・SEC-5・SEC-4・#4609: uts に別種別の namespace を指すと `InvalidArgument`（監査は `NotNamespaceFile`）、
+    /// 形の不正は `PathMalformed`。種別の検査は user の自身検査より先に効く。
+    #[test]
+    fn cri2_sec5_4609_uts_path_type_and_shape_are_checked() {
+        let (u, i) = ("/proc/self/ns/user", "/proc/self/ns/ipc");
+        let e = pin_uts(u, i, None, "/proc/self/ns/ipc").expect_err("ipc as uts");
+        assert_eq!(e.error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            e.error.message(),
+            "a namespace path has an unexpected namespace type"
+        );
+        assert_eq!(e.outcome, Some(PodNamespaceJoinOutcome::NotNamespaceFile));
+        let e = pin_uts(u, i, None, "proc/self/ns/uts").expect_err("relative");
+        assert_eq!(e.error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(e.outcome, Some(PodNamespaceJoinOutcome::PathMalformed));
+        // 正しい種別でも user の自身検査が先に効く（uts の検査に届かない）。
+        let e = pin_uts(u, i, None, "/proc/self/ns/uts").expect_err("own");
         assert_eq!(e.outcome, Some(PodNamespaceJoinOutcome::UserIsOwn));
     }
 
@@ -964,6 +1108,7 @@ mod tests {
                 ipc,
                 net: Some(Path::new(net)),
                 pid: None,
+                uts: None,
             }
         }
         let with_net = |net| with(user_p, ipc_p, net);
@@ -1121,6 +1266,81 @@ mod tests {
         );
         println!(
             "cri2_core3_4812: joined pid ns init (not PID 1) established mount isolation with the pinned identity"
+        );
+    }
+
+    /// 実機(`--ignored`)。CRI-2・CORE-3・SEC-5・SEC-4・#4609: pod の userns 所有の uts は受理し（素性が一致し、結果は
+    /// `pod_join_accepted_user_ipc_uts`・net つきは `pod_join_accepted_user_ipc_net_uts`）、別の holder（別 userns）
+    /// 所有の uts と呼び出し側自身の uts は `UtsOwnerMismatch`。受理した fd で user → ipc → uts の順に `setns` した子の
+    /// `/proc/thread-self/ns/uts` の素性が対象の uts と一致する。
+    #[test]
+    #[ignore = "needs unprivileged user namespaces and unshare(1); run with --ignored (#4609)"]
+    fn cri2_core3_4609_real_holder_uts_join_identity_and_ownership() {
+        use std::os::unix::fs::MetadataExt as _;
+        let args = [
+            "--user",
+            "--map-root-user",
+            "--ipc",
+            "--net",
+            "--uts",
+            "sleep",
+            "30",
+        ];
+        let a = FakeHolder::spawn_with(&args, "uts");
+        let b = FakeHolder::spawn_with(&args, "uts");
+        let (a_user, a_ipc, a_net, a_uts) = (a.ns("user"), a.ns("ipc"), a.ns("net"), a.ns("uts"));
+        let (join, outcome) = pin_uts(&a_user, &a_ipc, None, &a_uts).expect("accepted");
+        assert_eq!(outcome, PodNamespaceJoinOutcome::AcceptedUserIpcUts);
+        let target = std::fs::metadata(&a_uts).expect("stat");
+        let want = (target.dev(), target.ino());
+        let uts_fd = join.uts_fd().expect("uts fd");
+        assert_eq!(identity(uts_fd).ok(), Some(want));
+        let (_, outcome) = pin_uts(&a_user, &a_ipc, Some(&a_net), &a_uts).expect("with net");
+        assert_eq!(outcome, PodNamespaceJoinOutcome::AcceptedUserIpcNetUts);
+
+        for foreign in [b.ns("uts"), "/proc/self/ns/uts".to_owned()] {
+            let e = pin_uts(&a_user, &a_ipc, None, &foreign).expect_err("foreign uts");
+            assert_eq!(e.error.code(), ErrorCode::PermissionDenied);
+            assert_eq!(
+                e.error.message(),
+                "the pod uts namespace is not owned by the pod user namespace"
+            );
+            assert_eq!(e.outcome, Some(PodNamespaceJoinOutcome::UtsOwnerMismatch));
+        }
+
+        // join の後の子の uts ns の素性。子は確保をしない（多スレッドの試験から fork するため）。
+        let child = crate::sys::fork_single_threaded_with(
+            || true,
+            || {
+                use crate::sys::{self, NsFlag};
+                if sys::setns_fd(join.user_fd(), NsFlag::User).is_err() {
+                    return 10;
+                }
+                if sys::setns_fd(join.ipc_fd(), NsFlag::Ipc).is_err() {
+                    return 11;
+                }
+                if sys::setns_fd(uts_fd, NsFlag::Uts).is_err() {
+                    return 12;
+                }
+                let Ok(me) = sys::open_ns_file(c"/proc/thread-self/ns/uts") else {
+                    return 13;
+                };
+                if matches!(identity(me.as_fd()), Ok(id) if id == want) {
+                    0
+                } else {
+                    14
+                }
+            },
+            19,
+        )
+        .expect("fork");
+        assert_eq!(
+            wait_exit(child),
+            0,
+            "joined child must enter the target uts ns"
+        );
+        println!(
+            "cri2_core3_4609: pod uts ns join identity, ownership and the joined child verified"
         );
     }
 
@@ -1378,6 +1598,7 @@ mod tests {
                 ipc: Path::new(&ipc_path),
                 net: None,
                 pid: None,
+                uts: None,
             };
             let own_ipc = || open_ns(std::process::id(), "ipc");
             let source = PodShmSource::new(

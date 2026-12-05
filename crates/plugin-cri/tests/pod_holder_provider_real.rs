@@ -322,6 +322,10 @@ mod linux {
         if f.identity().and_then(|i| i.pid_ns()).is_some() {
             fail("a CONTAINER sandbox must not record a pod pid namespace");
         }
+        // hostname が空の sandbox は uts を作らない（#4611）。
+        if f.identity().and_then(|i| i.uts()).is_some() {
+            fail("a sandbox without a hostname must not record a pod uts namespace");
+        }
         let kids = std::fs::read_to_string(format!("/proc/{f_pid}/task/{f_pid}/children"))
             .unwrap_or_default();
         if !kids.trim().is_empty() {
@@ -332,6 +336,36 @@ mod linux {
             .unwrap_or_else(|e| fail(&format!("release f: {e}")));
         println!(
             "pod_holder_provider_real: scenario F ok: a CONTAINER sandbox makes no pod pid ns and no pod init (root=false)"
+        );
+
+        // G（CRI-2・CORE-3・SEC-5・#4611）: 空でない hostname を渡すと、保持役が pod の uts を作り、素性の uts が
+        // `/proc/<holder>/ns/uts` の (dev, ino) と一致し、試験プロセスの uts とは異なる。pid と uts の組み合わせは
+        // U5（#4612）の範囲のため、ここは pid を `CONTAINER` にして uts だけを見る。
+        let cfg_uts = PodSandboxConfig {
+            hostname: "pod-g".to_owned(),
+            ..cfg_container.clone()
+        };
+        let g = provider
+            .spawn(&PodHolderRequest::new("sb-g", &cfg_uts, STEP))
+            .unwrap_or_else(|e| fail(&format!("spawn g: {e}")));
+        let g_pid = g.pid().get();
+        let Some(uts) = g.identity().and_then(|i| i.uts()) else {
+            fail("a sandbox with a hostname must record the pod uts namespace");
+        };
+        if (uts.dev, uts.ino) != ns_id(Some(g_pid), "uts") {
+            fail("identity uts namespace differs from /proc/<holder>/ns/uts");
+        }
+        if ns_id(Some(g_pid), "uts") == ns_id(None, "uts") {
+            fail("holder shares the uts namespace with the plugin");
+        }
+        provider
+            .release("sb-g", STEP)
+            .unwrap_or_else(|e| fail(&format!("release g: {e}")));
+        if !proc_gone(g_pid) {
+            fail("holder g was not reaped by release");
+        }
+        println!(
+            "pod_holder_provider_real: scenario G ok: a non-empty hostname makes a pod uts that matches /proc/<pid>/ns/uts (root=false)"
         );
 
         println!(

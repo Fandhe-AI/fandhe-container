@@ -1,8 +1,8 @@
-# バックエンド plugin の検証後の起動と RPC の配線の設計案
+# バックエンド plugin の検証後の起動と RPC の配線の設計
 
-非 Linux（macOS）の CLI は plugin の発見・レジストリ・信頼性検証・許可済みハッシュ照合までで止まり、全段階を通っても `BackendFailure::NotInvokable` を返す。本書は、検証済みの plugin を起動し、`ContainerRuntime` の呼び出しを長さ接頭辞フレームの RPC として転送する「配線」の設計案をまとめる。
+執筆時、非 Linux（macOS）の CLI は plugin の発見・レジストリ・信頼性検証・許可済みハッシュ照合までで止まり、全段階を通っても `BackendFailure::NotInvokable` を返していた（#4705 で macOS は core の入口 `open_backend_runtime` を通り、peer 監査の中継を配線し、死活確認（ping）を 1 往復してから `DetachedLifecycleUnsupported` で止まる形に変わった。create などの操作の往復は 4.4 の段階 2 の後）。本書は、検証済みの plugin を起動し、`ContainerRuntime` の呼び出しを長さ接頭辞フレームの RPC として転送する「配線」の設計をまとめる。
 
-> **位置づけ**: TASK-115・TASK-79 追補（#1869）の設計案。**オーナーの承認は未取得（承認待ち）**。本書の推奨は確定ではない。決定表（5 章）の状態はすべて「承認待ち」とし、承認後に 8 章の実装 issue を起票する。コードは変更しない。
+> **位置づけ**: TASK-115・TASK-79 追補（#1869）の設計。2026-11-13 にオーナーが 5 章の 13 項目をすべて推奨どおり承認した（#2232。判断シート節 2）。実装 issue は 8 章（W1〜W10 は実装済み）。
 
 - 対象ビヘイビア: PLUG-1・PLUG-2・PLUG-4・PLUG-7・PLUG-11・PLUG-12・SEC-4・REPAIR-3・REPAIR-4・REPAIR-5・CLI-1・MAC-1・CORE-1（関連: MAC-4・WIN-1・ERR-1・ERR-2・CRI-7）
 - 対象タスク: TASK-115（#384）・TASK-79（#637。TASK-79.4〔#641〕の残り）追補。関連 TASK-110（#257）・TASK-122（#275）・TASK-114（#456）。MS-3・MS-5・MS-6、Phase 7（#58）
@@ -20,13 +20,13 @@ doc は本配線を「TASK-114」と書いているが、TASK-114 の open issue
 - 起動 API（`crates/plugin/src/lifecycle.rs` の `call_once`・`ResidentPlugin`・`PluginSession`）に本番の呼び出し元は無い
 - 起動 API の期限の定数: `ONE_SHOT_TIMEOUT_DEFAULT` / `_MAX` 10 秒・`PLUGIN_EXIT_TIMEOUT` 5 秒・`PLUGIN_REAP_TIMEOUT` 2 秒・`RESIDENT_START_TIMEOUT_DEFAULT` / `_MAX` 10 秒・`UDS_RPC_TIMEOUT_DEFAULT` / `_MAX` 10 秒（`RpcTimeout` は 10 秒を超える値を作れない）
 - plugin-macos の期限: `LAUNCH_TOTAL_TIMEOUT` 7 秒・`LAUNCH_START_TIMEOUT` 3 秒・`LAUNCH_STOP_TIMEOUT` 2 秒・`CREATE_VALIDATION_TIMEOUT` 3 秒・`SHUTDOWN_BUDGET` 4 秒・`FRAME_DEADLINE` = `UDS_RPC_TIMEOUT_DEFAULT`
-- plugin-macos の暫定ワイヤー契約は `Vec<String>`（先頭要素が操作名）。create（id・kernel・initrd・cmdline・console_log・共有の組）・start・stop・ping だけを処理し、kill・delete・state は `UNIMPLEMENTED`。VM の登録は plugin プロセスのメモリ上にあり、終了時に `stop_all` で停止する。platform-macos の `Vm` は `Drop` で停止を要求する
+- plugin-macos の暫定ワイヤー契約は `Vec<String>`（先頭要素が操作名。#4691 で型つきの本体へ置き換えた）。create（id・kernel・initrd・cmdline・console_log・共有の組）・start・stop・ping だけを処理し、kill・delete・state は `UNIMPLEMENTED`。VM の登録は plugin プロセスのメモリ上にあり、終了時に `stop_all` で停止する。platform-macos の `Vm` は `Drop` で停止を要求する
 - `ControlMessage<T>` のエンベロープは未知のフィールドと配列形を拒否する。「項目を足すときは `PROTOCOL_VERSION` を上げる」と doc にあり、設計時は `PROTOCOL_VERSION = 1`（#4662 で 2 に上げた）
 - `ContainerRuntime` は同期・`&self`・`Send + Sync`・dyn 互換。要求型（`CreateRequest { id, bundle }` 等）は serde を derive していない。契約 4 は「core にはこのトレイトの実装を置かない」
 - `ResidentPlugin::call` は `&mut self`。Linux では起動したスレッドが終わると plugin が SIGKILL される（`PR_SET_PDEATHSIG`）
 - `crates/cli/src/main.rs` は終了時に `take_pending_child_cleanup_failures` をすでに呼ぶ
 - supervisor の bin と起動経路は Linux 限定（`systemd-run --user`）。CLI 全体の期限を表す定数は無い
-- 兄弟の設計（いずれも未マージ・承認待ち）: #2198（#1868）は「許可済みハッシュ一覧の読み込み API を `plugin_trust` に置き、#1869 の共通入口が呼ぶ。呼び出しごとに読み、キャッシュしない」「PATH 由来の候補を登録前に除く」を推奨。#2197（#1862）は「Windows ホストでは plugin を発見も起動もしない」を推奨。#2195（#1856）は `PluginLaunchTarget::from_verified_file` を追加する
+- 兄弟の設計（設計時は未マージ。いずれもマージ済み）: #2198（#1868。2026-11-13 に #2231 で承認）は「許可済みハッシュ一覧の読み込み API を `plugin_trust` に置き、#1869 の共通入口が呼ぶ。呼び出しごとに読み、キャッシュしない」「PATH 由来の候補を登録前に除く」。#2197（#1862。判断は #2230）は「Windows ホストでは plugin を発見も起動もしない」。#2195（#1856）は `PluginLaunchTarget::from_verified_file` を追加した
 
 ## 3. 前提と制約
 
@@ -78,6 +78,20 @@ doc は本配線を「TASK-114」と書いているが、TASK-114 の open issue
 
 kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。proxy はそのまま `Unimplemented` として返し、実装済みのふりをしない（REPAIR-3）。
 
+**W7 の決定（2026-12-01・開発者の判断。#4691。(a) は #2232 のオーナー判断 2026-11-13 で承認済み）**
+
+- 依存: plugin-macos は `serde`・`serde_json` を workspace の依存として使う。`Cargo.lock` に新しいパッケージは入らない
+- カーネルと initrd の置き場所: 既存の決まりが無いため固定の `/usr/local/libexec/fandhe-container/guest/Image` と `.../guest/initrd.img`（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）。環境変数での差し替えは設けない
+- cmdline: 固定の定数 `console=hvc0`（`GUEST_CMDLINE`）。コンソールログは置かない
+- `config.json` の `mounts[]` の扱い（`type` の値で分ける。`type` が無いものは知らない種類として扱う）:
+  - `proc`・`sysfs`・`tmpfs`・`devpts`・`mqueue`・`cgroup`（`GUEST_PROVIDED_MOUNT_TYPES`）: ゲスト側が自分で用意する種類として、ホストからは共有せずに通す。普通の OCI bundle の既定の項目のため、断ると普通の bundle が全部失敗する。Linux 側の対応物は core の `oci_runtime/implicit_mounts.rs`（core の内部で destination ごとの分類のため、core に依存しない plugin-macos からは使わない）
+  - `bind`（`type` によらず `options` に `bind`・`rbind` を持つものを含む）: 固定の文言 `bind mounts are not supported on macOS yet`（`UNIMPLEMENTED`）で断る。virtiofs で共有するだけでゲスト内にマウントしないと、create は成功するのにコンテナからは見えず別の場所に読み書きする（成功のふりになる）ため、黙って通さない
+  - それ以外の種類（`type` なしを含む）: 固定の文言 `mount type is not supported`（`UNIMPLEMENTED`。OCI に正当にある種類でも本 plugin が扱えないため）で断る
+  - `config.json` が読めない・4 MiB を超える・JSON として不正・`mounts` の件数が 1,024 件または 1 件の `options` が 64 件を超える場合は `INVALID_ARGUMENT` の固定の文言で断る。いずれも入力値（パス）を返さない
+- bind の受け入れ（後続。#5006）: virtiofs で共有したうえでゲスト側が `/mnt/fandhe/<tag>` にマウントし（既存の決まり。`console=hvc0` とコンソールログでマウントの結果を確かめる）、`/mnt/fandhe/<destination>` からコンテナ内の destination へ写す。コンソールログはそのインスタンスの状態ディレクトリの中に置く。plugin-macos はインスタンスの状態ディレクトリを持たず新しい形が要るため、W7 には入れない
+- stop: ゲストへ任意のシグナルを送る経路も猶予を変える経路も無いため、実際の動き（協調停止 = SIGTERM 相当、`PLUGIN_STOP_GRACE` 5000 ms 待って強制停止）と一致する `signal` 15・`grace_ms` 5000 だけを受け、ほかは副作用の前に固定の文言 `only SIGTERM with a 5000 ms grace period is supported`（`UNIMPLEMENTED`）で断る。`grace_ms` を待ち時間に使う案は、上限（24 時間）が 10 秒の RPC 期限を超えるため採らない
+- bundle は Windows で `/` 始まりの絶対パスを作れない（`RuntimeBundle` の検証）。状態管理の単体試験は、試験専用に bundle を一時ディレクトリ配下へ読み替えて全 OS で回す。symlink を使う検証だけ unix に限る
+
 ### 4.4 都度起動と常駐の選び方・常駐の寿命
 
 - 事実: VM は plugin プロセスのメモリ上にあり、plugin が終了すると停止する。CLI の create・start・stop・delete は別プロセスなので、CLI が plugin を持つ形では、start で起動した VM がその CLI の終了とともに止まる
@@ -102,7 +116,9 @@ kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。pr
 | plugin 側の start | `LAUNCH_TOTAL_TIMEOUT` 7 秒（< 1 往復の 10 秒） | plugin-macos |
 | plugin 側の終了 | `SHUTDOWN_BUDGET` 4 秒（< 終了待ち 5 秒） | plugin-macos |
 
-- stop: `StopRequest::grace` は 10 秒を超え得るが `RpcTimeout` は超えられない。推奨は、proxy が stop を「SIGTERM の kill RPC → 期限つきの state RPC でポーリング → 猶予が過ぎたら SIGKILL の kill RPC」に分け、どの往復も 10 秒以内に収めること。代案は DTO の stop に猶予を載せ plugin 側で待つ方式で、`grace` が 10 秒 − 余裕を超える指定を `InvalidArgument` で拒否する。どちらも承認待ち。plugin-macos の kill・state が未実装なので、段階 1 で代案の形にするかを実装 issue で決める
+- stop: `StopRequest::grace` は 10 秒を超え得るが `RpcTimeout` は超えられない。推奨は、proxy が stop を「SIGTERM の kill RPC → 期限つきの state RPC でポーリング → 猶予が過ぎたら SIGKILL の kill RPC」に分け、どの往復も 10 秒以内に収めること。代案は DTO の stop に猶予を載せ plugin 側で待つ方式で、`grace` が 10 秒 − 余裕を超える指定を `InvalidArgument` で拒否する。#2232 で推奨が承認された。plugin-macos の kill・state が未実装なので、段階 1 で代案の形にするかを実装 issue で決める
+  - 実装（W9・#4692）: 推奨の形を採った。最初の kill は `StopRequest::signal`（既定 SIGTERM）、照会の間隔は `wait_exit` の既定（100 ミリ秒）を使い回す。猶予 0 は照会しない。kill が `FailedPrecondition` なら state を 1 回読み直し、stopped なら返す。SIGKILL の後の終了は待たない（待つ期限は本書に無いため）。猶予は最初の kill の応答から数え、猶予の切れ目で照会の往復が飛んでいれば、SIGKILL はその往復の期限と後片付けの分まで遅れうる（有界）。照会の間に state が返した `Timeout` は経過時間によらず猶予切れとみなさずそのまま返す（照会自身の期限切れとは別の値で区別する）。2 回の kill はどちらも停止の意図つき（kill の DTO の `stop_intent`。省略は偽で、素の kill のワイヤー形は変わらない）で送り、plugin-cri は stop と同じ意図つきの signaler へ回す（SUP-9。外からの kill と区別し再起動の方針の対象から外す）。停止の意図は init だけが受ける。`all_processes` との組は core の構築子（`KillRequest::with_stop_intent`）と、受け側の DTO → 要求の変換（`KillRequest::try_from(&KillBody)`）が副作用の前に `InvalidArgument` で断る（cgroup 全体の kill は signaler を通らず意図を残せないため。#5010）。意図つきの kill は `stop_intent` を知らない旧い plugin では未知フィールドとして拒否される（fail-closed）。plugin-macos は最初の kill の `Unimplemented` がそのまま返る
+- wait_exit（W9・#4692）: `WaitExitRequest::timeout`（最大 24 時間）も 1 往復に載せない。proxy は `wait_exit` をトレイトの既定と同じ照会の繰り返し（stop の照会と共有する `wait_exit_polling_with`）で上書きし、state RPC を `poll_interval`（既定 100 ミリ秒）ごとに送る。どの往復の期限もセッションの値（10 秒以内）のままで、新しい数値・往復ごとの期限は足さない。往復は始めたら止められないため、期限と取り消しは往復の合間に確かめ（照会の間の待ちは 10 ミリ秒刻み）、戻りは自分の state 1 往復分（往復の期限と後片付け）まで遅れうる。セッションのロックの取得待ちも期限・取り消しに含む（他スレッドの往復が握る間は 10 ミリ秒刻みで取り直し、期限か取り消しで往復を始めずに戻る。待ったうえで取れたら送る前にもう一度確かめる。stop の照会も猶予で打ち切る）。トレイトの契約の「有界の刻み」をこの 1 往復として読む。期限が短くても最初の 1 回は照会し（ロックを待たずに取れた場合）、期限を過ぎて届いた stopped は返す。state のエラー（`Timeout`・`NotFound` を含む）は再試行せずそのまま返す。plugin-macos は最初の state の `Unimplemented` がそのまま返る（W7）。Windows ホストは入口が `UnsupportedHost` で止まるため変わらない。限界: 期限切れと state の往復の `Timeout` は同じ code（区別は message だけ）で、cri の終了 watcher のように `Timeout` を「続行」と読む呼び出し側へ proxy を繋ぐ前に区別が要る。都度起動のモードでは照会 1 回ごとに plugin の起動と記録行 1 行が伴う（stop の猶予も同じ）。長い待ちで負荷が問題になったら、常駐のモードか終了の通知への切り替えを再評価する
 - CLI 全体の期限: 「1 コマンドの期限 = 起動の期限 + 各往復の期限の和 + 終了待ち + 回収待ち」という関係だけを書く。CLI 全体の上限を新設するかは未決（7 章）
 
 ### 4.6 環境変数
@@ -115,87 +131,86 @@ kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。pr
 
 - peer 認証の拒否（当初案。実装は下の W5 の箇条書き）: core に `PeerAuthObserver` の実装 `AuditPeerAuthObserver` を置き、拒否 1 件につき 1 件記録する。フックはブロックする I/O をしない契約なので、拒否はメモリの有界バッファにため、呼び出しが戻った後に書く。socket のパスは監査の記録にだけ載せ、CLI の出力には出さない
 - CRI の gRPC 経路の peer 拒否（#2484 で配線済み。本書の承認状態とは独立）: plugin-cri が受付側なので、plugin 境界をまたがず plugin-cri のプロセス内で core の `ControlAuditRelay` → `FileAuditSink`（同じ `@audit.log`）へ書く。層は `plugin_peer`（理由は `plugin_peer_uid_mismatch` 等の閉じた語彙。パスは socket、uid・pid の値は載せない）。フックは有界キューへ `try_send` するだけで I/O をせず、専用 thread が sink へ書く（文字列の `drain_lines` ではなく型つきの `AuditRecord` を渡す点が上の形との差）。あふれ・書き込み失敗は固定語彙の行で stderr に残す。記録経路を作れなければ（Linux）起動しない。非 Linux は #2430 の判断待ちで stderr のみ。長さ接頭辞フレームの経路（core が接続する側）は上のとおり W5
-- 長さ接頭辞フレームの経路の peer 拒否（W5・#4689）: `BackendOpenOptions.peer_audit` は `PeerAuditTarget`（`Relay(Arc<ControlAuditRelay>)` か `Unavailable` の 2 値）で受け、`FileAuditSink` を直接渡せない。`FileAuditSink` は記録ごとに fork するため単一スレッドでしか書けず、多スレッドの呼び出し元からは書けないため。macOS・Linux の CLI は単一スレッドのうちに中継を作り、中継越しに `FileAuditSink`（`@audit.log`）へ書く（未実装。#4705 で入れる。中継を作る関数は core に置き、cli は呼ぶだけ）。信頼性検証の sink とは欄を分ける。フック `on_rejection` は件数上限（`UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1 = 17 件）の箱に積むだけで、超えた分は欠落として数える。呼び出しが戻った後に `record_until` でまとめて送り、期限は `RECORD_WAIT_LIMIT` の 1 回分を全件で分け合う。届かなかった分・欠落は `OpRecorder` に数え、固定の 1 行（`PEER_AUDIT_UNDELIVERED_LINE`）を stderr に出す。残る穴: Ctrl-C などのシグナルで終わると、ためた拒否は書かれない（`Drop` での flush も走らない）。送受信の途中の期限切れは中継を壊し（helper を止める）、以後その中継への記録は（同じ中継を渡した信頼性検証の分も）失敗に数える
+- 長さ接頭辞フレームの経路の peer 拒否（W5・#4689）: `BackendOpenOptions.peer_audit` は `PeerAuditTarget`（`Relay(Arc<ControlAuditRelay>)` か `Unavailable` の 2 値）で受け、`FileAuditSink` を直接渡せない。`FileAuditSink` は記録ごとに fork するため単一スレッドでしか書けず、多スレッドの呼び出し元からは書けないため。macOS・Linux の CLI は単一スレッドのうちに中継を作り、中継越しに `FileAuditSink`（`@audit.log`）へ書く（#4705 で配線済み。中継を作る関数は core の `open_peer_audit_relay` で、cli は入口の直前で呼ぶだけ。macOS では作った後の `probe` をしない。probe の書き込み確認が Linux の `O_TMPFILE` だけで macOS では常に失敗するため。書けない記録先は記録のときに失敗として数える）。信頼性検証の sink とは欄を分ける。フック `on_rejection` は件数上限（`UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1 = 17 件）の箱に積むだけで、超えた分は欠落として数える。呼び出しが戻った後に `record_until` でまとめて送り、期限は `RECORD_WAIT_LIMIT` の 1 回分を全件で分け合う。届かなかった分・欠落は `OpRecorder` に数え、固定の 1 行（`PEER_AUDIT_UNDELIVERED_LINE`）を stderr に出す。残る穴: Ctrl-C などのシグナルで終わると、ためた拒否は書かれない（`Drop` での flush も走らない）。送受信の途中の期限切れは中継を壊し（helper を止める）、以後その中継への記録は（同じ中継を渡した信頼性検証の分も）失敗に数える
 - 信頼性検証の拒否: 入口は `verify_candidate`（記録なし）ではなく `verify_candidate_audited` を使い、同じ sink へ書く
 - 起動 API の observer（`call_observed` の `PluginCallRecord` / `OneShotRecord` / `ResidentCallRecord`）: #1322 のとおり、proxy を配線する場所（4.1 の core のモジュール）で `OpRecorder` へ渡す。CLI は今の `production_runtime` が持つ `OpRecorder` を入口へ渡す
+  - W6（#4690）で配線済み: `SessionExchange` が `BackendOpenOptions.recorder` を受け、往復 1 回につき操作名（都度起動は `plugin.call_once`）の成否と所要時間を 1 件入れる（成功・失敗・期限切れのどれでも 1 件。エラーコード別の名前は作らず、内訳は `plugin_backend_call_*` が持つ）。記録の失敗は往復の結果を変えない。stderr の JSON Lines は出さなくなった。CLI の macOS の経路は入口の記録器を op ログの出力へ渡す（#4705）。`production_runtime` の記録器と 1 つにするのは、段階 1 が入口の後に `DetachedLifecycleUnsupported` で止まり `production_runtime` へ届かないため、段階 2（#370）で行う
 - `Drop` 時に延期された後始末の記録: CLI の `main.rs` が終了時に `take_pending_child_cleanup_failures` を呼ぶので追加配線は要らない。段階 2 の保持役を作るときはそのホストでも取り出しを配線する
 - sink の書き込み失敗: SEC-4 に従い黙って捨てず、`audit-delivery.md` の方針に合わせる
 
 ### 4.8 許可済みハッシュ一覧と PATH 由来の候補
 
-- #1868（PR #2198。未マージ・承認待ち）の推奨に乗せる: 入口が `plugin_trust` の一覧の読み込み API を呼び、呼び出しごとに読み、キャッシュしない（CORE-1）。一覧が無いときは全件拒否、読めない・不正なときはエラーで止める
-- PATH 由来の候補は #2198 の推奨（登録前に除外し、警告は残す）に合わせる。#2198 の推奨が変わったら本書も合わせて直す
-- #2198 の I5（cli へ一覧の読み込みを配線する）は本書の入口に依存する。推奨は「I5 は本書の入口 issue に依存させる」（1 本にまとめる案もある）
+- #1868（PR #2198。#2231 で承認）の決定に乗せる: 入口が `plugin_trust` の一覧の読み込み API を呼び、呼び出しごとに読み、キャッシュしない（CORE-1）。一覧が無いときは全件拒否、読めない・不正なときはエラーで止める
+- PATH 由来の候補は #2231 の決定 (7)（登録前に除外し、警告は残す）に合わせる
+- I5（cli へ一覧の読み込みを配線する。#4697）は本書の入口（W4・#4684）に依存させ、W8 とは別 issue にした（#2231 の決定 (11)）
 
 ### 4.9 対象の OS と plugin・TASK-114 との分担
 
 - macOS（plugin-macos）: 主な対象
 - Linux: plugin を介さず core を直接呼ぶ（今のまま）
-- Windows: #1415 の決定と #1862（PR #2197）の推奨により、ホストでは plugin を発見も起動もしない。ゲスト内の core は Linux の経路を使う。plugin-windows の doc の「core 側 proxy が spawn する（TASK-114）」は #2197 の言い方（ホストの起動役の補助）に合わせて書き換え、「proxy が spawn する」とは書かない
-- plugin-mcp: MCP クライアントが起動する前面のサーバーで core が起動するものではないため、この入口には乗せない。結線とフレーミングは別 issue で追う
+- Windows: #1415 の決定と #1862（PR #2197・#2230）の設計により、ホストでは plugin を発見も起動もしない。ゲスト内の core は Linux の経路を使う。plugin-windows の doc は「proxy が spawn する」とは書かない
+- plugin-mcp: MCP クライアントが起動する前面のサーバーで core が起動するものではないため、この入口には乗せない。結線とフレーミングは #3457 で追う
 - plugin-microvm: 将来この入口（`BackendKind` に値を足す）に乗せる候補。本書の範囲外
 - TASK-114（CRI の gRPC 経路）との分担: 共有するのは入口のうち「発見 → 検証 → 起動対象」の部分だけ（関数として切り出す）。gRPC の接続と `ContainerRuntime` の proxy は別（plugin-cri は gRPC サーバーで、本書の長さ接頭辞フレームの proxy は使わない）。その peer 拒否の監査は、受付側の plugin-cri が自プロセス内で core の監査ログへ書く形で #2484 に配線済み（4.7）
 
 ### 4.10 CLI の失敗の分類
 
-- `BackendFailure::NotInvokable` をやめ、`BackendOpenError::kind()` に対応する固定文言の値へ置き換える。案: `LaunchFailed`（`Unavailable`。spawn・接続・peer 認証の失敗）・`TimedOut`（`Timeout`）・`ProtocolViolation`（`DataLoss`。ID の不一致・不正なフレーム）・`DetachedLifecycleUnsupported`（`FailedPrecondition`。4.4 の段階 1）・`AllowlistUnavailable`（#2198 の I5 と調整）
+- `BackendFailure::NotInvokable` をやめ、`BackendOpenError::kind()` に対応する固定文言の値へ置き換える。案: `LaunchFailed`（`Unavailable`。spawn・接続・peer 認証の失敗）・`TimedOut`（`Timeout`）・`ProtocolViolation`（`DataLoss`。ID の不一致・不正なフレーム）・`DetachedLifecycleUnsupported`（`FailedPrecondition`。4.4 の段階 1）（一覧の失敗は #2231 の決定 (10) で `AllowlistMissing`・`AllowlistUntrustedOrMalformed` の 2 値。I5・#4697）
 - 方針は変えない: 文言は英語の定数だけ。パス・plugin 名・plugin 由来の文字列を出力へ出さない。`classify` で表との完全一致を確かめ、`ALL` が全値を走査する試験を残す。`PluginTrustError` を `?` で `TraitError` へ変えない
+- #4705 の実装: `ProtocolViolation` の code は `Internal`（core の `ErrorCode` に `DataLoss` が無く、4.3 の写像と同じ）。`TimedOut`・`ProtocolViolation` は入口の後の死活確認（core の `probe_backend_runtime`。ping 1 往復・期限はセッションの既定）で出る。plugin の `Error` の応答は code だけが運ばれ、`Timeout`・`DataLoss` はそれぞれの種別、ほかは `LaunchFailed`
 - 起動後の `ContainerRuntime` のエラー（4.3 の写像を通ったもの）は `OciRuntimeError` の今の経路（ERR-2 の終了コード）へそのまま流す
 
 ## 5. 決定事項の一覧
 
-| 項目 | 推奨 | 状態 |
+| 項目 | 決定 | 状態 |
 | ---- | ---- | ---- |
-| 4.1 入口の置き場所 | core の `plugin_backend`（`plugin` feature の下）に 1 本。cli は写像だけ。契約 4 の文言を直す | 承認待ち |
-| 4.2 起動対象 | 入口の 1 か所で `from_verified_file`。fd 保持・パスを開き直さない | 承認待ち |
-| 4.3 DTO の置き場所 | A: `fandhe-container-plugin` に置く（`MIT OR Apache-2.0` の確認が必要） | 承認待ち |
-| 4.3 ID 検証・エラー写像 | 不一致は `DataLoss` でセッションを閉じる。plugin の message は流さない | 承認待ち |
-| 4.3 `PROTOCOL_VERSION` | 1 から 2 へ上げる | 承認待ち |
-| 4.3 create の構成 | (a) plugin が bundle と固定の導入先から組み立てる | 承認待ち |
-| 4.4 寿命 | 段階 1 は A（start は `FailedPrecondition`）、段階 2 は B を別 issue で | 承認待ち |
-| 4.5 期限・stop | 既存定数で入れ子。stop は kill / state の往復に分ける | 承認待ち |
-| 4.6 環境変数 | 追加なしから始める（`HOME` / `TMPDIR` は実機で確認） | 承認待ち |
-| 4.7 監査 | `verify_candidate_audited`・peer 拒否 observer・`OpRecorder` を入口で配線 | 承認待ち |
-| 4.8 一覧・PATH | #2198 の推奨に乗せる。I5 は本書の入口に依存 | 承認待ち |
-| 4.9 OS 分担 | macOS のみ。Windows は #2197、mcp は対象外 | 承認待ち |
-| 4.10 失敗の分類 | `NotInvokable` を固定文言の値に分割 | 承認待ち |
+| 4.1 入口の置き場所 | core の `plugin_backend`（`plugin` feature の下）に 1 本。cli は写像だけ。契約 4 の文言を直す | 承認済み（2026-11-13・#2232） |
+| 4.2 起動対象 | 入口の 1 か所で `from_verified_file`。fd 保持・パスを開き直さない | 承認済み（2026-11-13・#2232） |
+| 4.3 DTO の置き場所 | A: `fandhe-container-plugin` に置く（`MIT OR Apache-2.0` の確認が必要） | 承認済み（2026-11-13・#2232） |
+| 4.3 ID 検証・エラー写像 | 不一致は `DataLoss` でセッションを閉じる。plugin の message は流さない | 承認済み（2026-11-13・#2232） |
+| 4.3 `PROTOCOL_VERSION` | 1 から 2 へ上げる | 承認済み（2026-11-13・#2232） |
+| 4.3 create の構成 | (a) plugin が bundle と固定の導入先から組み立てる | 決定（#2232。細目は 4.3「W7 の決定」） |
+| 4.4 寿命 | 段階 1 は A（start は `FailedPrecondition`）、段階 2 は B を別 issue で | 承認済み（2026-11-13・#2232） |
+| 4.5 期限・stop | 既存定数で入れ子。stop は kill / state の往復に分ける | 承認済み（2026-11-13・#2232） |
+| 4.6 環境変数 | 追加なしから始める（`HOME` / `TMPDIR` は実機で確認） | 承認済み（2026-11-13・#2232） |
+| 4.7 監査 | `verify_candidate_audited`・peer 拒否 observer・`OpRecorder` を入口で配線 | 承認済み（2026-11-13・#2232） |
+| 4.8 一覧・PATH | #2198 の決定（#2231）に乗せる。I5 は本書の入口に依存 | 承認済み（2026-11-13・#2232） |
+| 4.9 OS 分担 | macOS のみ。Windows は #2197（#2230）、mcp は対象外 | 承認済み（2026-11-13・#2232） |
+| 4.10 失敗の分類 | `NotInvokable` を固定文言の値に分割 | 承認済み（2026-11-13・#2232） |
 
 ## 6. spec に入れる文言の案と担当 TASK の案
 
 本リポからは spec を編集しない。spec リポ側の課題としてユーザーへ報告する。
 
 - 暫定契約として spec 側で決めてほしいもの: `FANDHE_CONTAINER_PLUGIN_SOCKET`（PLUG-7。#1319 と合わせて）、要求・応答の本体の型（4.3 の DTO）、`PROTOCOL_VERSION` 2 への変更、ID の不一致を `DATA_LOSS` として扱うこと、`PluginErrorCode` → `ErrorCode` の写像、macOS でコマンドをまたいで VM を保つ主体（MAC-4。段階 2）
-- 担当 TASK の案: (1) TASK-115 追補、(2) TASK-79 追補、(3) 新 TASK（G8 の「バックエンド plugin の proxy」。TASK-114 と並べる）。推奨は (3)。core の入口と proxy は CLI と CRI の両方が使い、TASK-114 とも TASK-115 とも範囲が違うため。ユーザーに確認する
+- 担当 TASK の案: (1) TASK-115 追補、(2) TASK-79 追補、(3) 新 TASK（G8 の「バックエンド plugin の proxy」。TASK-114 と並べる）。#2232 で (3) が承認された（spec 側の課題は spec#35）。core の入口と proxy は CLI と CRI の両方が使い、TASK-114 とも TASK-115 とも範囲が違うため
 
 ## 7. 未確認事項・再検証条件
 
 - macOS の `HOME` / `TMPDIR` の要否（#1628 の実機での実行で確認）
 - CLI 全体の期限の上限を新設するか
-- 4.3 の create の構成の組み立て方（(a)〜(c)）
 - 4.4 段階 2 の保持役（supervisor を移すか、macOS 専用の保持役を作るか）
-- 4.5 の stop の方式
 - plugin-mcp の uds が長さ接頭辞フレームを使っているか（`PROTOCOL_VERSION` 変更の影響範囲）
-- #2198・#2197 が承認で変わった場合の追従
 
-## 8. 確定後の実装 issue（起票しない）
+## 8. 実装 issue
 
-承認後に起票する。親は Phase 7（#58）。1 件は実装 2h 以下・1 PR・1 関心事。
+2026-11-13 に #2232 で起票した。1 件は実装 2h 以下・1 PR・1 関心事。W11・W12 は起票せず #1906 が吸収する。
 
-| # | タイトル案 | 依存 | 受け入れ条件の骨子 |
-| - | ---------- | ---- | ------------------ |
-| W1 | feat(plugin)!: ランタイムの要求・応答の DTO を追加し `PROTOCOL_VERSION` を 2 に上げる | 本書の承認（4.3 A・ライセンス確認） | serde の往復・未知フィールド拒否・上限の試験を具体値で。`core::plugin` 再エクスポートの試験を更新 |
-| W2 | feat(core): proxy の ID 検証と `PluginErrorCode` → `ErrorCode` の写像を追加 | W1 | 不一致は `DataLoss` でセッションを閉じる。全コードで写像を試験 |
-| W3 | feat(core): `ContainerRuntime` の proxy（`Mutex` で直列化。`PluginSession` の上）を追加し契約 4 の文言を直す | W2・#1856 | 偽の plugin で create・start・state 等を往復。plugin の message を反射しない |
-| W4 | feat(core): 発見 → 検証 → 起動の入口を `plugin` feature の下に追加 | W3・#1857・#1868 の I3 / I4 | `verify_candidate_audited` を使う。PATH 由来を除く。feature を切ると入口が無い |
-| W5 | feat(core): peer 認証の拒否を `AuditSink` へ書く observer を追加 | W4 | 拒否 1 件につき記録 1 件。書き込み失敗を黙って捨てない |
-| W6 | feat(core): 起動 API の observer を `OpRecorder` へ渡す | W4 | 操作ごとの記録の試験 |
-| W7 | feat(plugin-macos): 型つきの本体へ切り替え、create の構成を bundle と固定の導入先から組み立てる | W1・4.3 未決の決定 | `Vec<String>` の契約を消す。bundle の検証を plugin 側でも行う |
-| W8 | feat(cli): `plugin_backend` を core の入口へ置き換え、`NotInvokable` を固定文言の値へ分ける | W4・#2198 の I5 | `classify` の表の試験。パス・名前を出さない。`make check-cli-backend-deps` が通る |
-| W9 | feat(core): stop を kill・state の往復に分ける（または猶予の上限を設ける） | W3・4.5 の決定 | どの往復も 10 秒以内。具体値の試験 |
-| W10 | docs: 「TASK-114」と書かれた doc のうち本配線を指すものを本書・W1〜W9 へ書き換える | W8 | 8.1 の分類どおり。CRI の gRPC を指すものは変えない |
-| W11 | docs(platform): `macos-vm-strategy.md` の未決事項に本書の 4.4 を参照として足す | 本書の承認 | 段階 1 と段階 2 の参照 |
-| W12 | docs(core): macOS でコマンドをまたいで VM を保つ保持役の設計を決める（段階 2） | 本書の承認・#370 | CORE-1 との整合、CLI と保持役の経路、supervisor を移すか |
-| W13 | test: macOS 実機で CLI → plugin-macos の create・start を確かめる（人間担当） | W8・#1628 | 実機の結果を PR に記録。`HOME` / `TMPDIR` の要否も確認 |
+| # | issue | タイトル | 依存 | 受け入れ条件の骨子 |
+| - | ----- | -------- | ---- | ------------------ |
+| W1 | #4662 | feat(plugin)!: ランタイムの要求・応答の DTO を追加し `PROTOCOL_VERSION` を 2 に上げる | 本書の承認（4.3 A・ライセンス確認） | serde の往復・未知フィールド拒否・上限の試験を具体値で。`core::plugin` 再エクスポートの試験を更新 |
+| W2 | #4663 | feat(core): proxy の ID 検証と `PluginErrorCode` → `ErrorCode` の写像を追加 | W1 | 不一致は `DataLoss` でセッションを閉じる。全コードで写像を試験 |
+| W3 | #4664 | feat(core): `ContainerRuntime` の proxy（`Mutex` で直列化。`PluginSession` の上）を追加し契約 4 の文言を直す | W2・#1856 | 偽の plugin で create・start・state 等を往復。plugin の message を反射しない |
+| W4 | #4684 | feat(core): 発見 → 検証 → 起動の入口を `plugin` feature の下に追加 | W3・#1857・#1868 の I3 / I4 | `verify_candidate_audited` を使う。PATH 由来を除く。feature を切ると入口が無い |
+| W5 | #4689 | feat(core): peer 認証の拒否を `AuditSink` へ書く observer を追加 | W4 | 拒否 1 件につき記録 1 件。書き込み失敗を黙って捨てない |
+| W6 | #4690 | feat(core): 起動 API の observer を `OpRecorder` へ渡す | W4 | 操作ごとの記録の試験 |
+| W7 | #4691 | feat(plugin-macos): 型つきの本体へ切り替え、create の構成を bundle と固定の導入先から組み立てる | W1・4.3 未決の決定 | `Vec<String>` の契約を消す。bundle の検証を plugin 側でも行う |
+| W8 | #4705 | feat(cli): `plugin_backend` を core の入口へ置き換え、`NotInvokable` を固定文言の値へ分ける | W4・#2198 の I5 | `classify` の表の試験。パス・名前を出さない。`make check-cli-backend-deps` が通る |
+| W9 | #4692 | feat(core): stop を kill・state の往復に分ける（または猶予の上限を設ける） | W3・4.5 の決定 | どの往復も 10 秒以内。具体値の試験 |
+| W10 | #4706 | docs: 「TASK-114」と書かれた doc のうち本配線を指すものを本書・W1〜W9 へ書き換える | W8 | 8.1 の分類どおり。CRI の gRPC を指すものは変えない |
+| W11 | 起票なし | docs(platform): `macos-vm-strategy.md` の未決事項に本書の 4.4 を参照として足す | 本書の承認 | 段階 1 と段階 2 の参照 |
+| W12 | 起票なし | docs(core): macOS でコマンドをまたいで VM を保つ保持役の設計を決める（段階 2） | 本書の承認・#370 | CORE-1 との整合、CLI と保持役の経路、supervisor を移すか |
+| W13 | #4707 | test: macOS 実機で CLI → plugin-macos の create・start を確かめる（人間担当） | W8・#1628 | 実機の結果を PR に記録。`HOME` / `TMPDIR` の要否も確認 |
 
 ### 8.1 「TASK-114」表記の掃除対象（W10 の入力）
 
@@ -213,6 +228,12 @@ kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。pr
 | CRI の gRPC 経路（変えない） | `crates/cri/src/adapter.rs`・`image_pull.rs`・`lib.rs`・`runtime_service.rs`・`tests/image_pull.rs`・`tests/runtime_service_namespaces.rs`、`crates/plugin-cri/Cargo.toml`・`src/lib.rs`、`crates/plugin/src/grpc.rs` |
 | 判断が要る | `crates/core/src/traits/network_plugin.rs`（`NetworkPlugin` の proxy。本書の範囲外で別に追う）・`crates/net/src/network/delete.rs` |
 
+W10（#4706）の結果: `git grep -n 'TASK-114' -- crates benches scripts AGENTS.md CLAUDE.md docs ':!docs/spec'` は 106 行から 80 行になった。cli・plugin-macos・plugin-windows・plugin-mcp・platform-macos・`scripts/` の分は W4〜W9 の PR で先に消えていた。W10 で書き換えたのは core の `traits.rs`・`traits/container_runtime.rs`、plugin の `audit.rs`・`lib.rs`・`lifecycle*.rs`・`transport.rs`・`uds_security.rs`、`docs/` の `architecture.md`（plugin-mcp は #3457 へ）・`audit-delivery.md`・`macos-vm-strategy.md`・`real-machine-tests.md`。残した行は次のとおり。
+
+- CRI の gRPC 経路: cri・plugin-cri・`crates/plugin/src/grpc.rs`・`crates/supervisor/src/logs/cri.rs`・`AGENTS.md`・`CLAUDE.md` と CRI 系の docs
+- 判断が要る（上の表のまま）: `crates/core/src/traits/network_plugin.rs`・`crates/net/src/network/delete.rs`
+- CRI の意味か本配線の意味かを行から決められない: `crates/supervisor/src/logs/reader.rs`（非 Linux の CLI の経路）・`docs/verification/cli-cross-platform-parity.md`・`docs/architecture.md` の `plugin-*` → `core` の想定の行（TASK-114〜118）
+
 ## 9. セキュリティ上の考慮
 
 - ソフトウェアとデータの完全性: 起動するのはハッシュで照合した fd の実体だけで、検証から起動までパスを開き直さない（TOCTOU。macOS は dev / ino の確認と残る余地を書く）。一覧が無い・読めないときは全件拒否またはエラーで止める（fail-closed）。PATH 由来は登録しない
@@ -224,5 +245,5 @@ kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。pr
 ## 10. 関連文書
 
 - [`docs/architecture.md`](../architecture.md): `plugin-*` → `core` の「想定」の辺と、`core` → `plugin` の辺の行（本書では変更しない）
-- `plugin-hash-allowlist.md`（#2198。未マージ）・`windows-execution-layout.md`（#2197。未マージ）
+- [`plugin-hash-allowlist.md`](./plugin-hash-allowlist.md)（#2198・#2231）・[`windows-execution-layout.md`](./windows-execution-layout.md)（#2197・#2230）
 - [`macos-vm-strategy.md`](./macos-vm-strategy.md)・[`privilege-separation.md`](./privilege-separation.md)・[`audit-delivery.md`](./audit-delivery.md)

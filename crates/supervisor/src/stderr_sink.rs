@@ -22,12 +22,15 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
 /// キューに溜められる行数の上限（読み手が止まっても無制限に溜めない）。
 pub const QUEUE_CAPACITY: usize = 256;
+
+/// [`StderrSink::emit_deferred`] が手元に溜める行数の上限（周期が短い呼び出し元でもキューを一度に埋めない）。
+const DEFERRED_LINES: usize = 16;
 
 /// 出口への 1 回の依頼（`emit`・`emit_and_wait`・`flush`）の結果（REPAIR-4）。
 ///
@@ -95,6 +98,22 @@ struct Inner {
     carried_failed: u64,
     /// 一時停止中に溜めた行（`capacity` まで。超えた分は `QueueFull` で捨てる）。
     buffer: VecDeque<Vec<u8>>,
+    /// まだ専用スレッドへ渡していない行（[`StderrSink::emit_deferred`]）。一時停止中は常に空。
+    deferred: Vec<Vec<u8>>,
+    /// `deferred` の最初の行を溜めた時刻。
+    deferred_since: Option<Instant>,
+}
+
+impl Inner {
+    /// 溜めた行を専用スレッドへ順に渡す。キューが満杯なら捨てる。
+    fn hand_over_deferred(&mut self) {
+        self.deferred_since = None;
+        for bytes in self.deferred.drain(..) {
+            if let Phase::Running(tx) = &self.phase {
+                let _ = tx.try_send(Line { bytes, ack: None });
+            }
+        }
+    }
 }
 
 /// 専用スレッド 1 本で書き手へ書く、待たない出口。
@@ -123,6 +142,8 @@ impl StderrSink {
                 writer: None,
                 carried_failed: 0,
                 buffer: VecDeque::new(),
+                deferred: Vec::new(),
+                deferred_since: None,
             }),
         }
     }
@@ -159,6 +180,26 @@ impl StderrSink {
         }
     }
 
+    /// 急がない 1 行を溜め、最初の行から `max_delay` が過ぎた後の呼び出しでまとめて専用スレッドへ渡す（SUP-1）。
+    ///
+    /// - 周期的に出る行で、専用スレッドを 1 行ごとに起こさないために使う
+    /// - ほかの依頼（`emit`・`emit_and_wait`・`flush`・`quiesce`）は溜めた行を先に渡すため、順序は変わらない
+    /// - 期限は自身では見張らない。次の呼び出しが来るまで行は手元に残る
+    pub(crate) fn emit_deferred(&self, bytes: Vec<u8>, max_delay: Duration) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(inner.phase, Phase::Running(_)) {
+            drop(inner);
+            let _ = self.emit(bytes);
+            return;
+        }
+        inner.deferred.push(bytes);
+        let since = *inner.deferred_since.get_or_insert_with(Instant::now);
+        if inner.deferred.len() >= DEFERRED_LINES.min(self.capacity) || since.elapsed() >= max_delay
+        {
+            inner.hand_over_deferred();
+        }
+    }
+
     /// 1 行をキューへ入れ、書けたことを `deadline` まで待つ。
     ///
     /// 先に入れた行はこの行より前に書かれる（キューは FIFO）。結果は前回の待つ依頼以降の行をまとめたもの。
@@ -186,6 +227,7 @@ impl StderrSink {
 
     fn enqueue(&self, line: Line) -> Result<(), EmitOutcome> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.hand_over_deferred();
         let capacity = self.capacity;
         match &inner.phase {
             Phase::Unavailable => Err(EmitOutcome::WorkerUnavailable),
@@ -219,6 +261,7 @@ impl StderrSink {
     pub fn quiesce(&self, deadline: Duration) -> Result<(), TraitError> {
         let done = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.hand_over_deferred();
             match std::mem::replace(&mut inner.phase, Phase::Quiesced) {
                 // 送り手を閉じると、専用スレッドは溜まった行を書き切って終わる。
                 Phase::Running(tx) => drop(tx),
@@ -390,6 +433,17 @@ pub fn flush_stderr(deadline: Duration) -> EmitOutcome {
     STDERR
         .get()
         .map_or(EmitOutcome::NothingQueued, |sink| sink.flush(deadline))
+}
+
+/// 共有の出口に溜めた行（[`StderrSink::emit_deferred`]）を、書かれるのを待たずに専用スレッドへ渡す。
+///
+/// 監視ループが長い待ちに入る直前に呼ぶ（次の呼び出しがいつ来るか分からず、行が手元に残るため）。
+#[cfg(target_os = "linux")]
+pub(crate) fn hand_over_stderr() {
+    if let Some(sink) = STDERR.get() {
+        let mut inner = sink.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.hand_over_deferred();
+    }
 }
 
 /// 共有の出口の専用スレッドを止める（restart の再 launch の直前。#2043・SUP-3・CORE-1）。
@@ -616,6 +670,44 @@ mod tests {
         );
         // 通知した後は数え直す。
         assert_eq!(sink.flush(Duration::from_secs(5)), EmitOutcome::Written);
+    }
+
+    /// REPAIR-4・SUP-1（#5082）: 溜めた行は、後から来たどの依頼よりも先に、入れた順で書かれる。
+    #[test]
+    fn repair4_5082_deferred_lines_keep_order() {
+        const LATER: Duration = Duration::from_secs(3600);
+        let buf = SharedBuf::default();
+        let sink = StderrSink::spawn(buf.clone(), 8);
+        sink.emit_deferred(b"a\n".to_vec(), LATER);
+        sink.emit_deferred(b"b\n".to_vec(), LATER);
+        assert_eq!(sink.emit(b"c\n".to_vec()), EmitOutcome::Queued);
+        sink.emit_deferred(b"d\n".to_vec(), LATER);
+        assert_eq!(sink.flush(Duration::from_secs(5)), EmitOutcome::Written);
+        assert_eq!(buf.0.lock().unwrap().as_slice(), b"a\nb\nc\nd\n");
+        sink.emit_deferred(b"e\n".to_vec(), LATER);
+        sink.quiesce(Duration::from_secs(5)).expect("quiesce");
+        assert_eq!(buf.0.lock().unwrap().as_slice(), b"a\nb\nc\nd\ne\n");
+        // 一時停止中の行も失わず、再開後に書かれる。
+        sink.emit_deferred(b"f\n".to_vec(), LATER);
+        sink.resume().expect("resume");
+        assert_eq!(sink.flush(Duration::from_secs(5)), EmitOutcome::Written);
+        assert_eq!(buf.0.lock().unwrap().as_slice(), b"a\nb\nc\nd\ne\nf\n");
+    }
+
+    /// REPAIR-4・SUP-1（#5082）: 期限を過ぎた行と、溜める上限に達した行は、ほかの依頼を待たずに書かれる。
+    #[test]
+    fn repair4_5082_deferred_lines_are_written_when_due_or_full() {
+        for (capacity, lines, max_delay) in [(8, 1, Duration::ZERO), (3, 3, Duration::MAX)] {
+            let (release, arrived, writer) = stuck();
+            let sink = StderrSink::spawn(writer, capacity);
+            for _ in 0..lines {
+                sink.emit_deferred(b"x\n".to_vec(), max_delay);
+            }
+            arrived
+                .recv_timeout(Duration::from_secs(5))
+                .expect("deferred lines did not reach the writer");
+            drop(release);
+        }
     }
 
     /// 結果の区別: 届いた（または届ける行が無い）ものだけが `is_delivered`。

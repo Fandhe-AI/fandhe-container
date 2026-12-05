@@ -12,6 +12,7 @@
 //! - シナリオ 2（期限）: 記録が詰まった sink でも、応答の期限（100 ms）で `EPERM` が返り（対象が止まり続けない）、
 //!   `late` が 1 になり、ゲートを開けると記録が後から 1 件届く
 //! - シナリオ 3: 応答者（ハブ）が終了して listener が閉じた後は、拒否が `ENOSYS`(38) のまま保たれる（許可に倒れない）
+//! - シナリオ 4: 通知が来ない間の停止は、待ちの区切りを待たずに終わる（SUP-1・#5082）
 //!
 //! 前提の対照: 呼び出しスレッド自身が seccomp の下にない（`Seccomp: 0`）。外側の filter があると結果を取り違えるため、
 //! 満たさないときは skip せず、1 行目 `seccomp_notify_audit: PRECONDITION FAILED (test environment, ...)` の
@@ -82,6 +83,7 @@ mod linux {
             .expect("spawn the audit relay");
         end_to_end_record_and_eperm(&root.0, &id, Arc::new(relay));
         slow_sink_is_answered_at_the_deadline(&id);
+        quiet_listener_stops_without_a_timer(&id);
         println!("seccomp_notify_audit: all scenarios passed");
     }
 
@@ -349,5 +351,48 @@ mod linux {
         println!(
             "seccomp_notify_audit: a stuck sink was answered with EPERM at the deadline; the record arrived later (late=1)"
         );
+    }
+
+    /// listener のスレッドが待ちに入った（眠っている）か。
+    fn listener_thread_is_asleep() -> bool {
+        std::fs::read_dir("/proc/self/task")
+            .expect("read tasks")
+            .filter_map(Result::ok)
+            .filter(|t| {
+                std::fs::read_to_string(t.path().join("comm"))
+                    .is_ok_and(|comm| comm == "seccomp-notify\n")
+            })
+            .any(|t| {
+                std::fs::read_to_string(t.path().join("status"))
+                    .is_ok_and(|status| status.contains("State:\tS"))
+            })
+    }
+
+    fn quiet_listener_stops_without_a_timer(id: &ContainerId) {
+        let mut stops: Vec<Duration> = (0..9)
+            .map(|_| {
+                let hub = SeccompNotifyHub::new(
+                    Arc::new(GatedSink::default()),
+                    id.clone(),
+                    NotifyConfig::default(),
+                );
+                let mut probe = user_notif_probe_for_test().expect("probe");
+                hub.attach(probe.take_listener().expect("listener"))
+                    .expect("attach");
+                let deadline = Instant::now() + POLL_MARGIN;
+                while !listener_thread_is_asleep() {
+                    assert!(Instant::now() < deadline, "listener thread never waited");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let started = Instant::now();
+                hub.finish(Duration::from_secs(5)).expect("live");
+                started.elapsed()
+            })
+            .collect();
+        stops.sort();
+        // 100 ms ごとに停止を見る実装では、待ちに入った直後の停止は 100 ms 近くかかる。中央値で負荷の揺れを除く。
+        let median = stops.get(stops.len() / 2).expect("median");
+        assert!(*median < Duration::from_millis(50), "stop took {stops:?}");
+        println!("seccomp_notify_audit: a quiet listener stopped without waiting for a timer");
     }
 }

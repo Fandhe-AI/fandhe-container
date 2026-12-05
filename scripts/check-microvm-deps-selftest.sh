@@ -51,7 +51,7 @@ run() {
     ng "${name}: rc=${rc} want ${want_rc}: ${out}"
     return
   fi
-  if [ -n "${want_str}" ] && ! printf '%s\n' "${out}" | grep -Fq -- "${want_str}"; then
+  if [ -n "${want_str}" ] && ! grep -Fq -- "${want_str}" <<<"${out}"; then
     ng "${name}: output lacks '${want_str}': ${out}"
     return
   fi
@@ -104,7 +104,7 @@ run "11 list" 0 "vm-superio" --list
 lines="$(printf '%s\n' "${LAST_OUT}" | wc -l | tr -d ' ')"
 if [ "${lines}" -ge 10 ]; then ok "11b list has ${lines} entries"; else ng "11b list has ${lines} entries"; fi
 for c in vm-memory kvm-ioctls kvm-bindings vhost vhost-user-backend virtio-queue vmm-sys-util linux-loader event-manager vm-superio; do
-  printf '%s\n' "${LAST_OUT}" | grep -Fxq -- "${c}" || ng "11c list lacks ${c}"
+  grep -Fxq -- "${c}" <<<"${LAST_OUT}" || ng "11c list lacks ${c}"
 done
 if [ ! -s "${tmp}/args.log" ]; then ok "11d list does not call cargo"; else ng "11d cargo was called"; fi
 

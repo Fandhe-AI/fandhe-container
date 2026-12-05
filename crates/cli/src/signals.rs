@@ -26,8 +26,8 @@
 //!   `SIG_IGN` は利用者の意図（nohup）だが、`SIGCHLD` の `SIG_IGN` を exec 越しに引き継ぐかは POSIX で未規定で
 //!   起動元が依存できる慣行ではなく、本バイナリは自分の子を wait する前提で動くため、戻しても起動元の意図を
 //!   壊さない（本バイナリの中の挙動だけが変わり、起動元の設定は変えない）。
-//! - シグナルハンドラの構造体レイアウトを確認済みでない unix（Linux の glibc〔x86_64・aarch64〕と macOS
-//!   以外。例: musl の Linux、riscv64 の Linux、FreeBSD）では登録が失敗し、`main` は構造化エラー（`INTERNAL`）で
+//! - シグナルハンドラの構造体レイアウトを確認済みでない unix（Linux の glibc〔x86_64・aarch64〕と
+//!   musl〔aarch64〕、macOS 以外。例: x86_64 musl の Linux、riscv64 の Linux、FreeBSD）では登録が失敗し、`main` は構造化エラー（`INTERNAL`）で
 //!   起動を拒否する（fail-closed。転送なしで継続する方針は採らない）。対象は 3 OS 一級対応の範囲外。
 //! - `start` の結果待ち中も同じ動作で、転送して再送し、シグナル終了する。supervisor は登録表に載らず別プロセス
 //!   グループのため影響を受けず続く（#2069。詳細は `supervisor_start` の module doc）。

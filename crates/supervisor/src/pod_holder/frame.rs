@@ -1,25 +1,27 @@
-//! pod 保持役の READY / ERROR フレーム（固定 112 バイト。OS 非依存の純関数。CRI-2・SEC-5・REPAIR-2・REPAIR-5・#2874・#4808・#4815・#4821）。
+//! pod 保持役の READY / ERROR フレーム（固定 128 バイト。OS 非依存の純関数。CRI-2・CORE-3・SEC-5・REPAIR-2・REPAIR-5・#2874・#4808・#4815・#4821・#4610）。
 //!
 //! 保持役（`holder`）が stdout へ 1 回だけ書き、受信側（plugin-cri の起動処理〔H6・#2877〕と実機試験）が
 //! [`PodHolderFrame::decode`] で解釈する。生の `Vec<u8>` を手で組まず、全欄を検証した型だけを通す。
 //! 受信側は長さを [`FRAME_LEN`] に固定し、期限つきで読む（`client::read_ready`）ので、無制限確保も無期限待ちも無い。
 //!
 //! 形式（整数は LE）: magic 4・version 1・kind 1・reserved 2（0）・欄 A 8・user dev/ino 16・ipc dev/ino 16・net dev/ino 16・
-//! mnt dev/ino 16・pid ns dev/ino 16・shm dev/ino 16。READY の欄 A は pid、ERROR の欄 A はエラーコードのワイヤー値で、使わない欄は
+//! mnt dev/ino 16・pid ns dev/ino 16・shm dev/ino 16・uts dev/ino 16。READY の欄 A は pid、ERROR の欄 A はエラーコードのワイヤー値で、使わない欄は
 //! 0 にする。pid ns の欄は pod の pid ns を作ったとき（`--share-pid`。#4815）だけ値を持ち、作らないときは 0 にする。shm の欄は
 //! 保持役の mount ns の `/dev/shm` に載せた tmpfs のルートの `st_dev`・`st_ino`（#4821。nsfs ではない）で、READY では常に値を持つ。
+//! uts の欄は保持役が hostname を受けて pod の uts namespace を作ったとき（`--hostname`。#4610）だけ値を持ち、作らないときは 0 にする。
 //!
 //! version 2（#4808）で pod の mount namespace（pod-init の空の root を作る ns）の素性を、version 3（#4815）で pod の
-//! pid namespace（`pid_for_children`）の素性を、version 4（#4821）で pod の `/dev/shm` の tmpfs の素性を足した。旧い版（64・80・96 バイト）は受けない（保持役と受信側は同じ配布物に
+//! pid namespace（`pid_for_children`）の素性を、version 4（#4821）で pod の `/dev/shm` の tmpfs の素性を、version 5（#4610）で pod の uts namespace の
+//! 素性を足した。旧い版（64・80・96・112 バイト）は受けない（保持役と受信側は同じ配布物に
 //! 入るため、旧い版との往復は起きない）。
 
 use fandhe_container_core::traits::types::{ErrorCode, TraitError};
 
 /// フレームの長さ（バイト）。
-pub const FRAME_LEN: usize = 112;
+pub const FRAME_LEN: usize = 128;
 
 const MAGIC: [u8; 4] = *b"FCPH";
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const KIND_READY: u8 = 1;
 const KIND_ERROR: u8 = 2;
 
@@ -50,12 +52,14 @@ pub struct PodHolderReady {
     pid_ns: Option<NsId>,
     /// 保持役の mount ns の `/dev/shm` に載せた pod の tmpfs のルート（#4821）。
     shm: NsId,
+    /// pod の uts namespace（hostname を受けたときだけ。所有者は pod の user namespace。#4610）。作らないときは `None`。
+    uts: Option<NsId>,
 }
 
 impl PodHolderReady {
-    /// 検証つきで作る。pid は `1..=i32::MAX`、ino は非 0 で互いに異なり、dev はすべてで一致すること（nsfs は 1 つの
-    /// superblock）。`pid_ns` も持つなら同じ検査に含める。`shm` は tmpfs のため dev・ino が非 0 で、dev が nsfs と異なる
-    /// こと。満たさなければ `FailedPrecondition`。
+    /// 検証つきで作る（uts なし。uts は [`Self::with_uts`] で添える）。pid は `1..=i32::MAX`、ino は非 0 で互いに異なり、
+    /// dev はすべてで一致すること（nsfs は 1 つの superblock）。`pid_ns` も持つなら同じ検査に含める。`shm` は tmpfs のため
+    /// dev・ino が非 0 で、dev が nsfs と異なること。満たさなければ `FailedPrecondition`。
     pub fn new(
         pid: u32,
         user: NsId,
@@ -65,20 +69,7 @@ impl PodHolderReady {
         pid_ns: Option<NsId>,
         shm: NsId,
     ) -> Result<Self, TraitError> {
-        let pid_ok = (1..=i32::MAX as u32).contains(&pid);
-        let mut all = vec![user, ipc, net, mnt];
-        all.extend(pid_ns);
-        let ino_ok = all.iter().all(|n| n.ino != 0)
-            && all
-                .iter()
-                .enumerate()
-                .all(|(i, a)| all.iter().skip(i + 1).all(|b| a.ino != b.ino));
-        let dev_ok = all.iter().all(|n| n.dev == user.dev);
-        let shm_ok = shm.dev != 0 && shm.ino != 0 && shm.dev != user.dev;
-        if !(pid_ok && ino_ok && dev_ok && shm_ok) {
-            return Err(bad("pod holder READY contents are inconsistent"));
-        }
-        Ok(Self {
+        Self {
             pid,
             user,
             ipc,
@@ -86,7 +77,39 @@ impl PodHolderReady {
             mnt,
             pid_ns,
             shm,
-        })
+            uts: None,
+        }
+        .checked()
+    }
+
+    /// pod の uts namespace の素性を添える（hostname を受けて作ったとき。#4610）。ino が 0・他の ns と重なる・dev が
+    /// 他の ns と違うなら [`Self::new`] と同じ `FailedPrecondition`。
+    pub fn with_uts(self, uts: NsId) -> Result<Self, TraitError> {
+        Self {
+            uts: Some(uts),
+            ..self
+        }
+        .checked()
+    }
+
+    /// 不変条件の検査（`new`・`with_uts` の共通）。
+    fn checked(self) -> Result<Self, TraitError> {
+        let pid_ok = (1..=i32::MAX as u32).contains(&self.pid);
+        let mut all = vec![self.user, self.ipc, self.net, self.mnt];
+        all.extend(self.pid_ns);
+        all.extend(self.uts);
+        let ino_ok = all.iter().all(|n| n.ino != 0)
+            && all
+                .iter()
+                .enumerate()
+                .all(|(i, a)| all.iter().skip(i + 1).all(|b| a.ino != b.ino));
+        let dev_ok = all.iter().all(|n| n.dev == self.user.dev);
+        let shm = self.shm;
+        let shm_ok = shm.dev != 0 && shm.ino != 0 && shm.dev != self.user.dev;
+        if !(pid_ok && ino_ok && dev_ok && shm_ok) {
+            return Err(bad("pod holder READY contents are inconsistent"));
+        }
+        Ok(self)
     }
 
     /// 保持役の pid（検証済み。フィールドは非公開で、`new` を通らない値は作れない。REPAIR-2）。
@@ -122,6 +145,11 @@ impl PodHolderReady {
     /// pod の `/dev/shm` の tmpfs のルート（#4821）。
     pub fn shm(&self) -> NsId {
         self.shm
+    }
+
+    /// pod の uts namespace（hostname を受けて作ったときだけ。#4610）。
+    pub fn uts(&self) -> Option<NsId> {
+        self.uts
     }
 }
 
@@ -205,6 +233,10 @@ impl PodHolderFrame {
         }
         put(&mut f.0, 96, r.shm.dev);
         put(&mut f.0, 104, r.shm.ino);
+        if let Some(u) = r.uts {
+            put(&mut f.0, 112, u.dev);
+            put(&mut f.0, 120, u.ino);
+        }
         f
     }
 
@@ -257,21 +289,29 @@ impl PodHolderFrame {
                         ino: word(at + 8)?,
                     })
                 };
-                Ok(PodHolderMessage::Ready(PodHolderReady::new(
+                // 任意の欄（pid ns・uts）は (0, 0) を「作っていない」とする。
+                let opt = |at| -> Result<Option<NsId>, TraitError> {
+                    Ok(match ns(at)? {
+                        NsId { dev: 0, ino: 0 } => None,
+                        id => Some(id),
+                    })
+                };
+                let ready = PodHolderReady::new(
                     pid,
                     ns(16)?,
                     ns(32)?,
                     ns(48)?,
                     ns(64)?,
-                    match (word(80)?, word(88)?) {
-                        (0, 0) => None,
-                        (dev, ino) => Some(NsId { dev, ino }),
-                    },
+                    opt(80)?,
                     ns(96)?,
-                )?))
+                )?;
+                Ok(PodHolderMessage::Ready(match opt(112)? {
+                    None => ready,
+                    Some(uts) => ready.with_uts(uts)?,
+                }))
             }
             Some(KIND_ERROR) => {
-                for at in [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104] {
+                for at in [16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120] {
                     if word(at)? != 0 {
                         return Err(bad("pod holder ERROR frame has non-zero unused fields"));
                     }
@@ -302,7 +342,9 @@ mod tests {
     }
 
     fn sample() -> PodHolderReady {
-        PodHolderReady::new(4242, ns(1), ns(2), ns(3), ns(4), Some(ns(5)), shm()).unwrap()
+        PodHolderReady::new(4242, ns(1), ns(2), ns(3), ns(4), Some(ns(5)), shm())
+            .and_then(|r| r.with_uts(ns(6)))
+            .unwrap()
     }
 
     /// CRI-2・SEC-5・#2874: READY の往復とワイヤーのレイアウト（具体値）。
@@ -311,8 +353,8 @@ mod tests {
         let f = PodHolderFrame::ready(&sample());
         let b = f.as_bytes();
         assert_eq!(&b[0..4], b"FCPH");
-        assert_eq!(b.len(), 112);
-        assert_eq!((b[4], b[5], b[6], b[7]), (4, 1, 0, 0));
+        assert_eq!(b.len(), 128);
+        assert_eq!((b[4], b[5], b[6], b[7]), (5, 1, 0, 0));
         assert_eq!(u64::from_le_bytes(b[8..16].try_into().unwrap()), 4242);
         assert_eq!(
             u64::from_le_bytes(b[24..32].try_into().unwrap()),
@@ -332,13 +374,30 @@ mod tests {
         assert_eq!(u64::from_le_bytes(b[96..104].try_into().unwrap()), 48);
         assert_eq!(u64::from_le_bytes(b[104..112].try_into().unwrap()), 2);
         assert_eq!(sample().shm(), shm());
-        // pid ns を作らない保持役は欄を 0 にし、復号で `None` に戻る。
+        // uts（#4610）はオフセット 112 に dev・120 に ino。
+        assert_eq!(u64::from_le_bytes(b[112..120].try_into().unwrap()), 4);
+        assert_eq!(
+            u64::from_le_bytes(b[120..128].try_into().unwrap()),
+            0xF000_0006
+        );
+        assert_eq!(sample().uts(), Some(ns(6)));
+        // pid ns・uts を作らない保持役は欄を 0 にし、復号で `None` に戻る。
         let no_pid = PodHolderReady::new(4242, ns(1), ns(2), ns(3), ns(4), None, shm()).unwrap();
         let nb = *PodHolderFrame::ready(&no_pid).as_bytes();
         assert_eq!(&nb[80..96], &[0u8; 16]);
+        assert_eq!(&nb[112..128], &[0u8; 16]);
+        assert_eq!(no_pid.uts(), None);
         assert_eq!(
             PodHolderFrame::decode(&nb).unwrap(),
             PodHolderMessage::Ready(no_pid)
+        );
+        // pid ns なし・uts ありも往復する（#4610）。
+        let uts_only = no_pid.with_uts(ns(6)).unwrap();
+        let ub = *PodHolderFrame::ready(&uts_only).as_bytes();
+        assert_eq!(&ub[80..96], &[0u8; 16]);
+        assert_eq!(
+            PodHolderFrame::decode(&ub).unwrap(),
+            PodHolderMessage::Ready(uts_only)
         );
         assert_eq!(
             PodHolderFrame::decode(b).unwrap(),
@@ -369,7 +428,8 @@ mod tests {
     #[test]
     fn cri2_pod_holder_decode_rejects_malformed_frames() {
         let good = *PodHolderFrame::ready(&sample()).as_bytes();
-        assert!(PodHolderFrame::decode(&good[..111]).is_err());
+        assert!(PodHolderFrame::decode(&good[..127]).is_err());
+        assert!(PodHolderFrame::decode(&good[..112]).is_err());
         assert!(PodHolderFrame::decode(&good[..96]).is_err());
         assert!(PodHolderFrame::decode(&good[..80]).is_err());
         assert!(PodHolderFrame::decode(&good[..64]).is_err());
@@ -386,7 +446,8 @@ mod tests {
             (4, 1),
             (4, 2),
             (4, 3),
-            (4, 5),
+            (4, 4),
+            (4, 6),
             (5, 9),
             (6, 1),
             (7, 1),
@@ -418,8 +479,20 @@ mod tests {
         assert!(set(96, 0).is_err());
         assert!(set(104, 0).is_err());
         assert!(set(96, 4).is_err());
+        // uts の ino 0（dev あり）・他と重複・dev 不一致（#4610）。
+        assert!(set(120, 0).is_err());
+        assert!(set(120, 0xF000_0005).is_err());
+        assert!(set(112, 5).is_err());
+        assert!(set(112, 0).is_err());
+        // with_uts も同じ検査（dev 不一致・ino の重複・ino 0）。
+        let base = PodHolderReady::new(4242, ns(1), ns(2), ns(3), ns(4), None, shm()).unwrap();
+        for uts in [NsId { dev: 5, ino: 9 }, ns(2), NsId { dev: 4, ino: 0 }] {
+            let e = base.with_uts(uts).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::FailedPrecondition, "{uts:?}");
+            assert_eq!(e.message(), "pod holder READY contents are inconsistent");
+        }
         // ERROR: 使わない欄が非 0、未知コード。
-        for at in [16, 72, 88, 96, 104] {
+        for at in [16, 72, 88, 96, 104, 112, 120] {
             let mut e = *PodHolderFrame::error(ErrorCode::Timeout).as_bytes();
             e[at] = 1;
             assert!(PodHolderFrame::decode(&e).is_err(), "at {at}");

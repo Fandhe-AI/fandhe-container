@@ -1,38 +1,22 @@
-//! `depends_on` のトポロジカルソートと循環検出（STACK-2・TASK-150.1・#589）。
+//! `depends_on` のトポロジカルソートと循環検出（STACK-2・TASK-150.1）。
 //!
-//! サービス定義の map から起動順の計画（[`StartupPlan`]）を作る純関数だけを持つ。
-//! 呼び出し元は `cli::up`（TASK-155.1・#618）で、profiles で絞った map（STACK-10・TASK-187）も渡せるよう
-//! `ComposeToml` ではなく `BTreeMap<String, Service>` を受ける。循環と未定義の依存先は
-//! 計画を返さずエラーにする（起動前に止める。fail-closed）。
+//! サービス定義の map から起動順の計画（[`StartupPlan`]）を作る純関数だけを持つ。呼び出し元は `cli::up`（TASK-155.1）で、
+//! profiles で絞った map（STACK-10・TASK-187）も渡せるよう `ComposeToml` ではなく `BTreeMap<String, Service>` を受ける。
+//! 循環と未定義の依存先は計画を返さずエラーにする（起動前に止める。fail-closed）。
 //!
-//! 本モジュールは各依存先の条件を [`DependencyWait`] として計画に残すだけで、待たない。
-//! `started` の待機は `wait` サブモジュール（#590）、`healthy` のポーリング待機は
-//! `healthy_wait`（#591）にあり、state.json の読み取りは `cli::up`（TASK-155）が `HealthSource` で注入する。
-//! healthy 未達のタイムアウトは `require_healthy_dependencies`（#592）が `wait` の
-//! `WaitTimeout`（非ゼロ終了コードつき）へ写す。
-//! `wait_for_step` への healthy の統合は `cli::up` が条件ごとに絞って呼ぶ形で済み（#618）。
+//! 本モジュールは各依存先の条件を [`DependencyWait`] として計画に残すだけで、待たない。`started` の待機は `wait`
+//! サブモジュール、`healthy` のポーリング待機は `healthy_wait` にあり、state.json の読み取りは `cli::up`（TASK-155）が `HealthSource`
+//! で注入する。healthy 未達のタイムアウトは `require_healthy_dependencies` が `wait` の `WaitTimeout`（非ゼロ終了コードつき）へ写す。
 //! 未実装（実装済みを装わない。REPAIR-3）: `completed` の待機（`up` が起動前に未対応として止める）。
 //!
-//! 決定性: `BTreeMap` のキー順で DFS を始め、依存先もキー順にたどる。結果は「依存先が先、
-//! 互いに独立なものは名前順の DFS 後行順」で、同じ入力なら常に同じ出力になる。
-//! DFS は明示スタックの反復で、サービス数・依存の深さ（外部入力）で stack overflow しない
-//! （O(V+E)）。入力サイズの上限検証は parse の入口が担う。
-//!
-//! エラーの扱い（ERR-1・SEC-1・REPAIR-4）: [`DependsOnError`] の `Display` は名前を出さず、
-//! 固定の英語 `message()` だけを出す。サービス名（循環の経路・参照元・参照先）は untrusted で、
-//! 文字種をスキーマで検証しておらず ESC・改行・bidi 制御文字を含みうること、循環経路の長さに
-//! 上限がないこと、が理由。名前は各バリアントのフィールドで構造化して渡す。`profile_filter`
-//! （STACK-10・#3647）の `ServiceSelectError::DisabledDependency` と同じ方針である。
-//! `Service`（`env` に資格情報を含みうる）の内容も出さない。
-//!
-//! 無害化の責務: 名前を利用者へ表示する CLI の `up` / `down` 結線（#3639）が、フィールドから
-//! 名前を取り出し、制御文字（Cc）と表示を乱す書式文字（bidi 制御・ゼロ幅など）をエスケープし、
-//! 経路の件数・長さに上限を置いてから出す（先例は `cli/ps.rs` の `sanitize`）。
-//!
-//! `UpError::{Launch, NetworkProvision, Internal}`・`DownError::{Stop, Internal}`・
-//! `DependencyWaitError`・`HealthyWaitError` も同じ方針で、`Display` は固定文と静的な code だけを出す
-//! （#4640）。未揃いの箇所（REPAIR-3）: `UpError::Network`（`NetworkPlanError`）は `Display` に
-//! 名前を出す。
+//! - 決定性: `BTreeMap` のキー順で DFS を始め、依存先もキー順にたどる。結果は「依存先が先、互いに独立なものは名前順の
+//!   DFS 後行順」で、同じ入力なら常に同じ出力になる
+//! - DFS は明示スタックの反復で、サービス数・依存の深さ（外部入力）で stack overflow しない（O(V+E)）。
+//!   入力サイズの上限検証は parse の入口が担う
+//! - エラーの `Display`（ERR-1・SEC-1・REPAIR-4）は名前を出さず固定文だけを出す（理由と無害化の責務は [`DependsOnError`] の doc）。
+//!   `Service`（`env` に資格情報を含みうる）の内容も出さない
+//! - `UpError::{Launch, NetworkProvision, Internal}`・`DownError::{Stop, Internal}`・`DependencyWaitError`・`HealthyWaitError` も同じ方針で、`Display`
+//!   は固定文と静的な code だけを出す。未揃いの箇所（REPAIR-3）: `UpError::Network`（`NetworkPlanError`）は `Display` に名前を出す
 
 use std::collections::BTreeMap;
 use std::collections::btree_map;
@@ -124,7 +108,13 @@ impl StartupPlan {
 /// `depends_on` の計画作成エラー（STACK-2）。
 ///
 /// `Display` は untrusted な名前を出さない（端末の偽装と巨大な出力を避ける。ERR-1・SEC-1）。
-/// 名前は各バリアントのフィールドで得る。表示するときは結線側（#3639）が無害化する。
+/// 名前は各バリアントのフィールドで得る。
+///
+/// - 理由: サービス名（循環の経路・参照元・参照先）は文字種をスキーマで検証しておらず ESC・改行・bidi 制御文字を含みうる。
+///   循環経路の長さにも上限がない。`profile_filter`（STACK-10）の `ServiceSelectError::DisabledDependency` と同じ方針
+/// - 無害化の責務: 名前を利用者へ表示する CLI の `up` / `down` 結線（#3639）が、フィールドから名前を取り出し、制御文字（Cc）と
+///   表示を乱す書式文字（bidi 制御・ゼロ幅など）をエスケープし、経路の件数・長さに上限を置いてから出す
+///   （先例は `cli/ps.rs` の `sanitize`）
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DependsOnError {
@@ -249,7 +239,7 @@ pub fn plan_startup(services: &BTreeMap<String, Service>) -> Result<StartupPlan,
     Ok(StartupPlan { steps })
 }
 
-/// `up <service>...` の対象に、その `depends_on` の推移閉包を加えたサービスだけを返す（STACK-8・STACK-2・TASK-155・#4638）。
+/// `up <service>...` の対象に、その `depends_on` の推移閉包を加えたサービスだけを返す（STACK-8・STACK-2・TASK-155）。
 ///
 /// `targets` が空なら全サービスを返す（明示対象なし）。存在しない対象は呼び出し側の `select_enabled_services` が
 /// 先に拒否するが、ここでも無視せず `UnknownDependency`（参照元は空文字）で返す（fail-closed）。

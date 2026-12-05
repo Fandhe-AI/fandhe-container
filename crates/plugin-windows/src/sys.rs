@@ -1,39 +1,22 @@
-//! SIGTERM 受信フラグの登録（`unsafe` 事前承認の範囲。TASK-116.5・#396。WIN-1・PLUG-1・REPAIR-3・REPAIR-5。
-//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! SIGTERM 受信フラグの登録（`unsafe` 事前承認の範囲。TASK-116.5。WIN-1・PLUG-1・REPAIR-3・REPAIR-5。coding-rust.md「unsafe・FFI・syscall」
+//! 節・オーナー決定
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
-//! # 呼び出し文脈
-//! `main.rs` が接続前に [`install_sigterm_flag`] を 1 回呼び、得たフラグを
-//! `frame_loop::serve_until` へ渡す。SIGTERM は core 以外（運用者・OS・launchd 等）から届く経路で、
-//! フラグが立つとフレームループが次の受信境界で抜け、`release_all` で保持中の共有マウントを解除してから終了する。
-//! core 自身の終了要求は SIGTERM を使わず接続切断（EOF）で伝わる（`ResidentPlugin::shutdown`）。
-//!
-//! 製品の依存に `libc` は入れず（dev-dependencies で照合にだけ使う。#1318）、`nix` は不採用（dependency-policy）で、std にシグナル API が無いため、
-//! `crates/plugin/src/sys.rs` と同じ流儀で最小限の `extern "C"` 宣言を自前で持つ。`struct sigaction` は
-//! OS・アーキテクチャでレイアウトが異なるため使わず、番号とハンドラのアドレスだけを取る `signal(3)`
-//! （glibc・musl・macOS とも BSD セマンティクスで、ハンドラは解除されず再設定も不要）を使う。
-//!
-//! 自前宣言の正しさは dev-dependencies の `libc` との機械照合（コンパイル時 `const`）で守る
-//! （#1318・#1846・MVM-4・REPAIR-12。`imp::libc_abi`。方式は `docs/design/ffi-libc-check.md`）。
-//!
-//! # 契約
-//! - `unsafe fn` は公開しない。公開するのは安全な [`install_sigterm_flag`] のみ。
-//! - ハンドラは `static AtomicBool` への `store` だけを行う（async-signal-safe。確保・ロック・I/O をしない）。
-//! - 登録するのは `SIGTERM` の番号を確認済みの組（Linux の x86_64 / aarch64・macOS）だけ。
-//! - Linux の他アーキテクチャは番号が未確認のため登録を試みず、`UNIMPLEMENTED` を返す（呼び出し側は
-//!   fail-closed で終了する。SIGTERM の既定動作で後始末を経ずに終了する状態では起動させない）。
-//! - Linux 以外の非対応 OS（Windows・FreeBSD 等の他の unix）は何も登録せず、決して立たないフラグを `Ok` で
-//!   返す（実装済みを装わない。REPAIR-3）。Windows には SIGTERM 経路が無い。他の unix では SIGTERM が
-//!   既定動作のまま届き、後始末を経ずに即終了する。
-//! - 返したフラグを立てるのはハンドラだけ、というのは呼び出し側の規約である。戻り値は
-//!   `&'static AtomicBool` で `store` を呼べるため、型では強制していない。
-//!
-//! # 限界（残存リスク）
-//! SIGKILL は捕捉できない。要求処理中の SIGTERM は各段の境界でしか打ち切れず（実行中の `wsl.exe` 呼び出しは中断できない）、その段の残りと `release_all`（最大 `RELEASE_ALL_BUDGET` 4 秒）が SIGTERM 送信側の猶予内に終わらず
-//! SIGKILL された場合、共有マウントは残留しうる（回収は #1412）。Windows ホスト上のビルドではシグナル経路が無くフラグは立たない
-//! （コンソール制御ハンドラ等は未実装。REPAIR-3。実行場所の判断は #1415）。他の unix（FreeBSD 等）では
-//! 登録しないため、SIGTERM は既定動作で即終了し共有マウントは解除されない。SIGINT / SIGHUP は本モジュールの対象外（#396 の受入基準は SIGTERM のみ）。
+//! - 呼び出し: `main.rs` が接続前に [`install_sigterm_flag`] を 1 回呼び、得たフラグを `frame_loop::serve_until` へ渡す。SIGTERM は core
+//!   以外（運用者・OS・launchd 等）から届く経路で、フラグが立つとフレームループが次の受信境界で抜け、`release_all`
+//!   で保持中の共有マウントを解除してから終了する。core 自身の終了要求は接続切断（EOF）で伝わる
+//! - 実装: 製品の依存に `libc` は入れず（dev-dependencies で照合にだけ使う）、`nix` は不採用（dependency-policy）。std にシグナル
+//!   API が無いため `crates/plugin/src/sys.rs` と同じ流儀で最小限の `extern "C"` 宣言を自前で持つ。`struct sigaction` は使わず
+//!   `signal(3)`（BSD セマンティクスでハンドラは解除されず再設定も不要）を使う
+//! - 契約: `unsafe fn` は公開しない。公開するのは安全な [`install_sigterm_flag`] のみ。ハンドラは `static AtomicBool` への `store`
+//!   だけ（async-signal-safe。確保・ロック・I/O をしない）
+//! - 登録するのは `SIGTERM` の番号を確認済みの組（Linux の x86_64 / aarch64・macOS）だけ。他の扱いは `install_sigterm_flag` の doc
+//! - 自前宣言の正しさは dev-dependencies の `libc` との機械照合（コンパイル時 `const`）で守る（MVM-4・REPAIR-12。`imp::libc_abi`。
+//!   方式は `docs/design/ffi-libc-check.md`）
+//! - 残存リスク: SIGKILL は捕捉できない。要求処理中の SIGTERM は各段の境界でしか打ち切れず（実行中の `wsl.exe`
+//!   呼び出しは中断できない）、その段の残りと `release_all`（最大 `RELEASE_ALL_BUDGET` 4 秒）が猶予内に終わらず SIGKILL
+//!   された場合、共有マウントは残留しうる（回収は #1412）。SIGINT / SIGHUP は対象外
 
 use std::sync::atomic::AtomicBool;
 
@@ -43,14 +26,10 @@ use fandhe_container_plugin::PluginError;
 /// `&'static AtomicBool` として外へ渡すため、呼び出し側が立てないことは規約であり型では強制していない。
 static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
 
-// `SIGTERM` の番号を定義した組だけで有効にする。Linux の他アーキテクチャは [`install_sigterm_flag`] が
-// 実行時に `UNIMPLEMENTED` で拒否する。`crates/plugin/src/sys.rs` の流儀に合わせた選択で、同ファイルは
-// 未確認のアーキテクチャを `compile_error!` でなく実行時のエラー（`Unsupported`。fail-closed）で扱い、
-// `compile_error!` は構造体レイアウトの取り違えが未定義動作になる箇所に限っている。番号とハンドラの
-// アドレスしか渡さない `signal(3)` にその危険は無く、ビルドを拒否すると workspace 全体がそのターゲットで
-// ビルドできなくなる。OS だけで分岐していた従来は Linux の他アーキテクチャで定数未定義のコンパイル
-// エラーになっていた。ビルドは通すが起動は拒否するため、後始末なしで動く構成は増やさない。
-// 対応済みの組と Linux 以外の OS の挙動は変えていない。
+// `SIGTERM` の番号を定義した組だけで有効にする。Linux の他アーキテクチャは `install_sigterm_flag` が実行時に
+// `UNIMPLEMENTED` で拒否する（`crates/plugin/src/sys.rs` と同じ流儀。同ファイルは `compile_error!` を構造体レイアウトの
+// 取り違えが未定義動作になる箇所に限る）。`signal(3)` にその危険は無く、ビルドを拒否すると workspace がそのターゲットで
+// ビルドできなくなるため、ビルドは通して起動を拒否する（後始末なしで動く構成は増やさない）。
 #[cfg(any(
     target_os = "macos",
     all(
@@ -100,7 +79,7 @@ mod imp {
         prev != SIG_ERR
     }
 
-    /// 自前の FFI 宣言を dev-dependencies の `libc` と機械照合する（#1846・#1837・MVM-4・REPAIR-7・REPAIR-12。
+    /// 自前の FFI 宣言を dev-dependencies の `libc` と機械照合する（MVM-4・REPAIR-7・REPAIR-12。
     /// 方式は docs/design/ffi-libc-check.md）。いずれもコンパイル時の `const` 検査で、関数は呼ばない。
     ///
     /// 外側の `imp` の cfg が（Linux の x86_64 / aarch64・macOS）に限っているため、各ターゲットでは
@@ -136,10 +115,12 @@ mod imp {
 
 /// SIGTERM 受信フラグを登録して返す。接続前に 1 回だけ呼ぶ。
 ///
-/// 登録失敗は `INTERNAL`、Linux の未確認アーキテクチャは `UNIMPLEMENTED`（どちらも固定文言）。
-/// 共有マウントを安全に解除できない状態で動かさないため、呼び出し側は fail-closed で終了する。
-/// Linux 以外の非対応 OS（Windows・他の unix）では登録せず、決して立たないフラグを `Ok` で返す
-/// （SIGTERM での後始末は効かない。モジュール doc「契約」参照。REPAIR-3）。
+/// - 登録失敗は `INTERNAL`、Linux の未確認アーキテクチャは登録を試みず `UNIMPLEMENTED`（どちらも固定文言）。
+///   共有マウントを安全に解除できない状態で動かさないため、呼び出し側は fail-closed で終了する。
+/// - Linux 以外の非対応 OS（Windows・FreeBSD 等の他の unix）では何も登録せず、決して立たないフラグを `Ok` で返す
+///   （実装済みを装わない。REPAIR-3）。Windows には SIGTERM 経路が無く（コンソール制御ハンドラ等は未実装。実行場所の判断は #1415）、
+///   他の unix では SIGTERM が既定動作のまま届き、後始末を経ずに即終了して共有マウントは解除されない。
+/// - 返したフラグを立てるのはハンドラだけ、というのは呼び出し側の規約で、`store` を呼べる戻り値の型では強制していない。
 pub fn install_sigterm_flag() -> Result<&'static AtomicBool, PluginError> {
     register()?;
     Ok(&SIGTERM_RECEIVED)

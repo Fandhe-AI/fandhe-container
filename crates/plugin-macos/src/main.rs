@@ -1,32 +1,26 @@
-//! `fandhe-container-plugin-macos` バイナリの入口（TASK-115.1・#385、TASK-115.2・#386。MAC-1・PLUG-1）。
+//! `fandhe-container-plugin-macos` バイナリの入口（TASK-115.1・TASK-115.2。MAC-1・PLUG-1）。
 //!
-//! 呼び出し元: core の入口 `plugin_backend::open_backend_runtime`（W4・#4684。設計は docs/design/plugin-backend-wiring.md）が `PluginLaunchSpec` で検証済み fd を持つ起動対象（`PluginLaunchTarget`。#1856）経由で spawn し、
+//! 呼び出し元: core の入口 `plugin_backend::open_backend_runtime`（設計は docs/design/plugin-backend-wiring.md）が
+//! `PluginLaunchSpec` で検証済み fd を持つ起動対象（`PluginLaunchTarget`）経由で spawn し、
 //! `env_clear()` 後に `PLUGIN_SOCKET_ENV` のみ渡す（stdin / stdout は null、stderr は専用ソケット）。
-//! 役割は起動引数の解析と socket パス解決を `startup::run` へ委ね、core が bind 済みの UDS へ
-//! `UdsStream::connect`（peer credential 検証つき。PLUG-12）で接続し、`frame_loop::serve_typed_until` で要求を
-//! 順次処理して結果を終了コードへ写すこと。
+//! 起動引数の解析と socket パス解決を `startup::run` へ委ね、core が bind 済みの UDS へ接続し、
+//! `frame_loop::serve_typed_until` で要求を順次処理して結果を終了コードへ写す。
 //!
-//! 接続経路は peer 認証つき `UdsStream::connect` のみ（TASK-115.4・#388）。別 UID の listener には
-//! 1 バイトも送らず `PERMISSION_DENIED`・終了コード 3 で fail-closed する（PLUG-12）。
-//!
-//! 失敗時は stderr へ 1 行 `error: <CODE>: <message>`（機械可読な code と固定文言。REPAIR-4）を出す。
-//! 終了コード: 0 = 正常（`--help`・相手の正常切断）、2 = `InvalidArgument`（起動引数・パス）、
-//! 3 = 接続失敗、4 = フレームループの異常終了（転送エラー・プロトコル違反）、1 = その他の起動失敗。
-//! 5 = 終了時に停止できなかった VM が残った。3・4 は plugin-windows と同じ値（core 側 proxy が同じ規則で扱えるようにする）。
-//! 出力は固定文言と列挙名のみで、socket パス・引数値・環境変数値・受信データを含めない。
-//! peer 認証の拒否イベント行は socket パスを含むため転記しない（永続的な監査ログへの配線は
-//! core 側 #1869 の設計で未実装。REPAIR-3・SEC-4）。
-//! SIGTERM（core 以外の運用者・OS 等から届く。core の終了要求は接続切断）を受けると、次の受信境界で
-//! フレームループを抜け、stderr へ固定の 1 行 JSON（`plugin.shutdown`）を出して `stop_all` で VM を停止してから
-//! 終了する（TASK-115.5・#389。検知は最大 `IDLE_POLL` 1 秒＋`SHUTDOWN_BUDGET` 4 秒）。SIGKILL・猶予超過では
-//! VM が残留しうる（残余リスク。REPAIR-3）。SIGINT / SIGHUP は対象外。
-//! ヘルスチェック（`ping`）は adapter が即応答する。
-//! 要求は `adapter::MacosRuntimeAdapter`（TASK-115.3・#387）が処理し、終了時に実行中 VM を `stop_all`（総予算 `SHUTDOWN_BUDGET` 4 秒。core の 5 秒の終了猶予内に収める。REPAIR-5）で停止する。
-//! create / start / stop は 1 操作ごとに成功・失敗の累計とレイテンシを入力値抜きの 1 行 JSON（`plugin.op`。REPAIR-4）で stderr へ出す。
-//! 起動に失敗して停止を確認できない VM も `remaining` に数え、終了コード 5 で成功終了を避ける（REPAIR-3）。
-//! 停止結果は stderr へ件数のみの 1 行 JSON（`plugin.cleanup`）で出す。
-//! フレームループが異常終了した場合は、停止できない VM が残っていても終了コードは 4 のまま（5 にはしない）。
-//! 残った VM の数は `plugin.cleanup` 行の `remaining` で伝える。
+//! - 接続は peer 認証つき `UdsStream::connect`（PLUG-12）のみ（TASK-115.4）。別 UID の listener には 1 バイトも送らず
+//!   `PERMISSION_DENIED`・終了コード 3 で fail-closed する
+//! - 失敗時は stderr へ 1 行 `error: <CODE>: <message>`（機械可読な code と固定文言。REPAIR-4）。出力は固定文言と
+//!   列挙名のみで、socket パス・引数値・環境変数値・受信データを含めない（peer 認証の拒否イベント行は
+//!   socket パスを含むため転記しない。永続的な監査ログへの配線は core 側 #1869 で未実装。REPAIR-3・SEC-4）
+//! - 終了コード: 0 = 正常（`--help`・相手の正常切断）、1 = その他の起動失敗、2 = `InvalidArgument`（起動引数・パス）、
+//!   3 = 接続失敗、4 = フレームループの異常終了、5 = 終了時に停止できなかった VM が残った。3・4 は plugin-windows と同じ値
+//! - SIGTERM（core の終了要求は接続切断）を受けると、次の受信境界でループを抜け、`plugin.shutdown`（1 行 JSON）を出して
+//!   `stop_all` で VM を停止してから終了する（TASK-115.5。検知は最大 `IDLE_POLL` 1 秒＋`SHUTDOWN_BUDGET` 4 秒）。
+//!   SIGKILL・猶予超過では VM が残留しうる（残余リスク。REPAIR-3）。SIGINT / SIGHUP は対象外
+//! - 要求は `adapter::MacosRuntimeAdapter`（TASK-115.3）が処理し、終了時に実行中 VM を `stop_all`
+//!   （総予算 4 秒。core の 5 秒の終了猶予内。REPAIR-5）で停止する。`ping` は adapter が即応答し、create / start / stop は
+//!   入力値抜きの 1 行 JSON（`plugin.op`）で累計とレイテンシを stderr へ出す
+//! - 停止結果は件数のみの 1 行 JSON（`plugin.cleanup`）で stderr へ出す。停止を確認できない VM も `remaining` に数え、終了コード 5
+//!   で成功終了を避ける。フレームループの異常終了時は `remaining` があっても終了コード 4 のまま（5 にはしない）
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -71,10 +65,9 @@ fn main() -> ExitCode {
             };
         }
     };
-    // SIGTERM で起動中の VM を止めてから終了する（TASK-115.5・#389）。接続前に登録して取りこぼしを避け、
-    // 登録に失敗した場合と Linux の未確認アーキテクチャ（登録を試みず `UNIMPLEMENTED`）は、VM を
-    // 止められない状態で動かさないため fail-closed で終了する。Linux 以外の非対応 OS は何も登録せず
-    // `Ok` が返る（`sys` の doc 参照。REPAIR-3）。
+    // SIGTERM で起動中の VM を止めてから終了する（TASK-115.5）。接続前に登録して取りこぼしを避ける。登録に失敗した
+    // 場合と Linux の未確認アーキテクチャ（`UNIMPLEMENTED`）は、VM を止められない状態で動かさないため fail-closed で
+    // 終了する。Linux 以外の非対応 OS は何も登録せず `Ok` が返る（`sys` の doc 参照。REPAIR-3）。
     let stop = match install_sigterm_flag() {
         Ok(f) => f,
         Err(e) => {

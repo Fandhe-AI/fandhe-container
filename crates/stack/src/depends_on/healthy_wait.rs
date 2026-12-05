@@ -1,25 +1,23 @@
-//! `healthy` 条件の state.json ポーリング待機（STACK-2・TASK-150.3・#591）。
+//! `healthy` 条件の state.json ポーリング待機（STACK-2・TASK-150.3）。
 //!
-//! 呼び出し元は `cli::up`（TASK-155.1・#618）で、[`StartupStep`] の `healthy` 条件の依存先を
-//! 期限つきで待ち、すべて healthy になったときだけ依存元の起動を許可する。supervisor
-//! （SUP-4・TASK-161）が state.json の `health` へ書く値（`starting` / `healthy` /
+//! 呼び出し元は `cli::up`（TASK-155.1）で、[`StartupStep`] の `healthy` 条件の依存先を期限つきで待ち、すべて healthy
+//! になったときだけ依存元の起動を許可する。supervisor（SUP-4・TASK-161）が state.json の `health` へ書く値（`starting` / `healthy` /
 //! `unhealthy`。core の `HealthStatus::as_str`）を [`HealthSource`] 越しに観測する。
 //!
-//! 期限到達のエラー化（#592）: [`require_healthy_dependencies`] が `Blocked` を
-//! [`DependencyWaitError::WaitTimeout`]（code `DEPENDENCY_WAIT_TIMEOUT`・終了コード 7）へ写す。
-//! `Err` なら呼び出し元は依存元を起動しない。
+//! 期限到達のエラー化: [`require_healthy_dependencies`] が `Blocked` を [`DependencyWaitError::WaitTimeout`]（code
+//! `DEPENDENCY_WAIT_TIMEOUT`・終了コード 7）へ写す。`Err` なら呼び出し元は依存元を起動しない。
 //!
 //! 未実装（実装済みを装わない。REPAIR-3）:
-//! - 本番の [`HealthSource`]（core の `StateStore` で state.json を読む実装とサービス名から
-//!   コンテナ ID への対応づけ）は `up`（TASK-155）の配線で作る。stack は core に依存しないため、
-//!   ここでは I/O を持たない抽象だけを置く（`stack -> core` の依存追加は承認事項）。
-//! - `started`（#590）・`completed` の待機。本ゲートは `healthy` 条件だけを判定するので、
-//!   ステップ全体の起動可否は `up` が他の条件の結果と合わせて決める。
+//! - 本番の [`HealthSource`]（core の `StateStore` で state.json を読む実装とサービス名からコンテナ ID への対応づけ）は
+//!   `up`（TASK-155）の配線で作る。stack は core に依存しないため、ここでは I/O を持たない抽象だけを置く（`stack -> core`
+//!   の依存追加は承認事項）。
+//! - `completed` の待機（`started` は `wait`）。本ゲートは `healthy` 条件だけを判定するので、ステップ全体の起動可否は `up`
+//!   が他の条件の結果と合わせて決める。
 //!
-//! 有界性（REPAIR-5）: 待ちは必ず期限で終わる。間隔・期限は 0 を拒否し上限を持つ。
-//! 外部入力（health の文字列）は完全一致で解釈し、未知の値は healthy とみなさない
-//! （fail-closed）。残余: 監視権を取る前に古い世代の `healthy` を読む窓は、新しいコンテナを
-//! 作る `up` では前の世代が無いため生じない。エラーの `Display` には名前を出さず固定の英語文だけを出す（名前はフィールドに持つ。ERR-1・SEC-1）。
+//! - 有界性（REPAIR-5）: 待ちは必ず期限で終わる。間隔・期限は 0 を拒否し上限を持つ
+//! - 外部入力（health の文字列）は完全一致で解釈し、未知の値は healthy とみなさない（fail-closed）
+//! - 残余: 監視権を取る前に古い世代の `healthy` を読む窓は、新しいコンテナを作る `up` では前の世代が無いため生じない
+//! - エラーの `Display` には名前を出さず固定の英語文だけを出す（名前はフィールドに持つ。ERR-1・SEC-1）
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -371,9 +369,9 @@ impl HealthyGate {
     }
 }
 
-/// [`gate_healthy_dependencies`] の結果をエラー化して返す（STACK-2・TASK-150.4・#592）。
+/// [`gate_healthy_dependencies`] の結果をエラー化して返す（STACK-2・TASK-150.4）。
 ///
-/// 呼び出し元は `cli::up`（TASK-155.1・#618）。`Err` が返ったら依存元を起動せず、
+/// 呼び出し元は `cli::up`（TASK-155.1）。`Err` が返ったら依存元を起動せず、
 /// [`DependencyWaitError::exit_code`] の非ゼロ終了コードで止める（期限切れは 7、観測失敗は 1）。
 /// source の失敗は `DependencyWaitError::Observe` に写す（読めない状態を healthy とみなさない）。
 /// 待ちの有界性は `policy`（ステップ共通の期限）が保証する（REPAIR-5）。
@@ -397,7 +395,7 @@ pub fn require_healthy_dependencies(
 /// ステップの `healthy` 条件の依存先だけを依存先名の昇順に待つ。
 ///
 /// 期限はステップ全体で 1 つ（呼び出し時刻 + `policy.timeout`）で、合計の待ちを収める。
-/// `started` / `completed` は観測しない（#590・未実装）。
+/// `started` / `completed` は観測しない（未実装）。
 pub fn gate_healthy_dependencies(
     step: &StartupStep,
     source: &mut dyn HealthSource,

@@ -1,29 +1,26 @@
-//! `depends_on` の `started` 条件の待機（STACK-2・TASK-150.2・#590）。
+//! `depends_on` の `started` 条件の待機（STACK-2・TASK-150.2）。
 //!
-//! `plan_startup`（TASK-150.1）が作った [`StartupStep`] の待ち条件を、観測のポーリングで満たしてから
-//! 呼び出し元へ制御を返す。呼び出し元は `cli::up`（TASK-155.1・#618）で、ステップごとに
-//! [`wait_for_step`] が `Ok` を返してから依存元を起動する（待ってから起動する順序の保証はこの契約）。
+//! `plan_startup`（TASK-150.1）が作った [`StartupStep`] の待ち条件を、観測のポーリングで満たしてから呼び出し元へ制御を返す。
+//! 呼び出し元は `cli::up`（TASK-155.1）で、ステップごとに [`wait_for_step`] が `Ok`
+//! を返してから依存元を起動する（待ってから起動する順序の保証はこの契約）。
 //!
-//! `started` の意味: compose の `service_started` と PoC-17 に合わせ、「起動が試みられたことの確認のみ
-//! で liveness は問わない」。観測が [`DependencyObservation::Running`] または
-//! [`DependencyObservation::Stopped`]（開始後に終了した）なら満たし、Absent・Creating・Created
-//! では満たさずポーリングを続ける。
+//! `started` の意味: compose の `service_started` と PoC-17 に合わせ、「起動が試みられたことの確認のみで liveness は問わない」。
+//! 観測が [`DependencyObservation::Running`] または [`DependencyObservation::Stopped`]（開始後に終了した）なら満たし、
+//! Absent・Creating・Created では満たさずポーリングを続ける。
 //!
-//! 境界: stack は core に依存しない（`compose-convert -> stack` が確定済みで、core を引き込まないため。
-//! `docs/architecture.md`）。状態ストアの読み取りは [`DependencyObserver`] の背後に置き、本番の
-//! アダプタ（core の `ContainerState` から [`DependencyObservation`] への写像を含む）は TASK-155 が作る。
-//! 本モジュールにアダプタは無い（実装済みを装わない。REPAIR-3）。core の `HealthStatus` を直接使うかは
-//! #591（healthy）か TASK-155 で再検討し、そのとき [`DependencyObservation`] を拡張する。
+//! 境界: stack は core に依存しない（`compose-convert -> stack` が確定済みで、core を引き込まないため。`docs/architecture.md`）。
+//! 状態ストアの読み取りは [`DependencyObserver`] の背後に置き、本番のアダプタ（core の `ContainerState` から [`DependencyObservation`]
+//! への写像を含む）は TASK-155 が作る。本モジュールにアダプタは無い（実装済みを装わない。REPAIR-3）。core の `HealthStatus`
+//! を直接使うかは TASK-155 で再検討し、そのとき [`DependencyObservation`] を拡張する。
 //!
-//! `healthy` は `healthy_wait`（#591）が待ち、その期限切れは `require_healthy_dependencies`（#592）が
-//! 本モジュールの [`DependencyWaitError::WaitTimeout`] へ写す（別 variant は足さない。方針の型は
-//! `HealthyWaitPolicy` のまま）。終了コードは [`DependencyWaitError::exit_code`]（STACK-2）。
+//! `healthy` は `healthy_wait` が待ち、その期限切れは `require_healthy_dependencies` が本モジュールの [`DependencyWaitError::WaitTimeout`]
+//! へ写す（別 variant は足さない。方針の型は `HealthyWaitPolicy` のまま）。終了コードは [`DependencyWaitError::exit_code`]（STACK-2）。
 //!
-//! 未実装: `completed`、および `wait_for_step` への `healthy` の統合（TASK-155 の配線）。これらの条件は
-//! 黙って満たしたことにせず [`DependencyWaitError::UnsupportedCondition`] で止める。
+//! 未実装: `completed`、および `wait_for_step` への `healthy` の統合（TASK-155 の配線）。これらの条件は黙って満たしたことにせず
+//! [`DependencyWaitError::UnsupportedCondition`] で止める。
 //!
-//! エラーの `Display` には名前を出さず固定文と条件名だけを出し（名前はフィールドに持つ。ERR-1・SEC-1）、`Service`（`env` に資格情報を含みうる）の内容は出さない。
-//! 待ちには必ず期限がある（REPAIR-5）。
+//! エラーの `Display` には名前を出さず固定文と条件名だけを出し（名前はフィールドに持つ。ERR-1・SEC-1）、`Service`（`env`
+//! に資格情報を含みうる）の内容は出さない。待ちには必ず期限がある（REPAIR-5）。
 
 use std::fmt;
 use std::num::NonZeroU8;
@@ -176,7 +173,7 @@ impl Default for WaitPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DependencyWaitError {
-    /// 期限内に条件を満たさなかった。healthy の期限切れも本 variant（`require_healthy_dependencies`・#592）。
+    /// 期限内に条件を満たさなかった。healthy の期限切れも本 variant（`require_healthy_dependencies`）。
     WaitTimeout {
         service: String,
         dependency: String,

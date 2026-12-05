@@ -1,66 +1,27 @@
-//! SIGTERM 受信フラグの登録と、イメージパスの symlink 非追従での要素ごとの open
-//! （`unsafe` 事前承認の範囲。#3746・#3748。PLUG-1・REPAIR-3・REPAIR-5。
-//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! SIGTERM 受信フラグの登録と、イメージパスの symlink 非追従での要素ごとの open（`unsafe` 事前承認の範囲。
+//! PLUG-1・REPAIR-3・REPAIR-5。coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
-//! 方式は `fandhe-container-plugin-macos` の `sys.rs`（TASK-115.5・#389）を写したもの。
+//! 方式は `fandhe-container-plugin-macos` の `sys.rs`（TASK-115.5）を写したもの。
 //!
-//! # 呼び出し文脈
-//! `main.rs` が接続前に [`install_sigterm_flag`] を 1 回呼び、得たフラグを `frame_loop::serve_until` へ渡す
-//! （#3747）。フラグが立つと受付をやめ、`stop_all` で起動中の VM を止めてから終了する。
-//! `open_regular_nofollow` は `adapter::read_image_blocking`（`start` のイメージ読み込み）から呼ばれ、
-//! 祖先の symlink を `openat(O_NOFOLLOW)` の要素ごとの解決で拒否する（SEC-1。#3748）。
-//! core 自身の終了要求は SIGTERM ではなく接続切断（EOF）で伝わる。
-//!
-//! 製品の依存に `libc` は入れず（dev-dependencies で照合にだけ使う。#4726）、`nix` は不採用（dependency-policy）で、std にシグナル API が無いため、
-//! 最小限の `extern "C"` 宣言を自前で持つ。`struct sigaction` は OS・アーキテクチャでレイアウトが異なるため
-//! 使わず、番号とハンドラのアドレスだけを取る `signal(3)`（glibc・musl・macOS とも BSD セマンティクスで、
-//! ハンドラは解除されず再設定も不要）を使う。
-//!
-//! # SIGUSR2 との非衝突
-//! SIGTERM（15）と、`fandhe-container-microvm` の vCPU 実行が使う SIGUSR2（12）は、プロセス全体の別々の
-//! disposition の枠である。ここの `signal(15, ..)` は SIGUSR2 の disposition もスレッドのマスクも変えない。
-//! microvm の `install_kick_handler` は SIGUSR2 の枠だけを照会・導入し SIGTERM の枠には触れないため、
-//! 登録の順序に関わらず互いの導入が `EBUSY` 等で失敗することはない。
-//! SIGTERM は process-directed なので、vCPU スレッドが `KVM_RUN` 中に受けることもある。その場合 `KVM_RUN` は
-//! EINTR で戻り、microvm の `device.rs` が `VcpuExit::Interrupted` に分類して再実行する（`stats.interrupted` が
-//! 増えるだけ）。ハンドラは atomic store のみなので、どのスレッドで走っても安全である。
-//! 呼び出し側の規約として、本 crate を組み込むプロセスは SIGUSR2 を他の用途に使わない（`lib.rs` の注意と同じ）。
-//!
-//! # 契約
-//! - `unsafe fn` は公開しない。公開する安全な API は [`install_sigterm_flag`] と `open_regular_nofollow`
-//!   （`pub(crate)`）のみ。
-//! - ハンドラは `static AtomicBool` への `store` だけを行う（async-signal-safe。確保・ロック・I/O をしない）。
-//! - 登録するのは `SIGTERM` の番号を確認済みの組（Linux の x86_64 / aarch64・macOS）だけ。
-//! - Linux の他アーキテクチャは番号が未確認のため登録を試みず、`UNIMPLEMENTED` を返す（fail-closed）。
-//! - Linux・macOS 以外（Windows・他の unix）は何も登録せず、決して立たないフラグを `Ok` で返す
-//!   （実装済みを装わない。REPAIR-3）。Windows には SIGTERM 経路が無く（コンソール制御ハンドラ等は未実装）、
-//!   他の unix では SIGTERM が既定動作のまま届き、後始末を経ずに即終了して VM は止まらない。
-//! - 返したフラグを立てるのはハンドラだけ、というのは呼び出し側の規約である。戻り値は
-//!   `&'static AtomicBool` で `store` を呼べるため、型では強制していない。
-//! - 現状の本 crate と microvm には fork / exec の呼び出しが無く、捕捉中のハンドラの子への継承は問題にならない
-//!   （exec した子では SIG_DFL に戻る）。fork を足すときは plugin-cri の検討（#3300）を参照する。
-//!
-//! # 限界（残存リスク）
-//! SIGKILL は捕捉できない。`stop_all` が送信側の猶予内に終わらず SIGKILL された場合、VM は残留しうる
-//! （#3722 の範囲）。SIGINT / SIGHUP は対象外。
-//!
-//! # 共有ではなく写した理由（#3748）
-//! 要素ごとの `openat` の辿り方は `fandhe-container-plugin` の `open_dir_nofollow`（#1309）と同じ方式を写した。
-//! plugin 側は `pub(crate)` で、外部 plugin 作者もリンクする境界 crate（`MIT OR Apache-2.0`）にファイルシステムの
-//! 補助を公開 API として足すと面が広がる。io の `guest_files`（#3352）は共有ルートの意味づけと結びつき、
-//! core は本 crate の依存ではない（足すと PLUG-1・PLUG-4 の層構造に反する）。再評価条件: 同じ辿り方の写しが
-//! 3 つ目になったら共有の下位 crate を検討する（`docs/design/fdinfo-mnt-id-parsing.md` と同じ形）。
-//! 対象は macOS と Linux の x86_64 / aarch64 で、他の unix は `Unsupported`、Windows は対象外（未検査）。
-//!
-//! # libc との機械照合
-//! dev-dependencies の `libc`（#3290 の承認・#4726）と、`imp::libc_abi`・`nofollow::libc_abi` で `const` 評価により
-//! 照合する（方式は `docs/design/ffi-libc-check.md`。MVM-4・REPAIR-12）。あわせて番号（`SIGTERM`・`O_*`・`AT_FDCWD`・
-//! `ELOOP`・`ENOTDIR`）を具体値で固定する試験も併置して残す。出典は
-//! `O_*` / `AT_FDCWD` が Linux の `include/uapi/asm-generic/fcntl.h`・`arch/arm64/include/uapi/asm/fcntl.h`・
-//! macOS の `sys/fcntl.h`。`ELOOP` / `ENOTDIR` は Linux の `include/uapi/asm-generic/errno.h`・`errno-base.h` と macOS の `sys/errno.h`（#3841）。`SIGTERM` の出典は Linux `include/uapi/asm-generic/signal.h`
-//! （SIGTERM=15。x86_64・aarch64 とも同じ）と macOS `sys/signal.h`（同値）、`SIG_ERR` は `(sighandler_t)-1`
-//! で、手作業で突き合わせた値である。
+//! - 呼び出し: `main.rs` が接続前に [`install_sigterm_flag`] を 1 回呼び、得たフラグを `frame_loop::serve_until` へ渡す。
+//!   フラグが立つと受付をやめ、`stop_all` で起動中の VM を止めてから終了する。core 自身の終了要求は接続切断（EOF）
+//!   で伝わる
+//! - `open_regular_nofollow` は `adapter::read_image_blocking`（`start` のイメージ読み込み）から呼ばれ、祖先の symlink を `openat(O_NOFOLLOW)`
+//!   の要素ごとの解決で拒否する（SEC-1）
+//! - 実装: 製品の依存に `libc` は入れず（dev-dependencies で照合にだけ使う）、`nix` は不採用（dependency-policy）。std にシグナル
+//!   API が無いため最小限の `extern "C"` 宣言を自前で持つ。`struct sigaction` は使わず `signal(3)`（glibc・musl・macOS とも BSD
+//!   セマンティクスで、ハンドラは解除されず再設定も不要）を使う
+//! - 契約: `unsafe fn` は公開しない。公開する安全な API は [`install_sigterm_flag`] と `open_regular_nofollow`（`pub(crate)`）のみ。
+//!   ハンドラは `static AtomicBool` への `store` だけ（async-signal-safe。確保・ロック・I/O をしない）
+//! - 登録するのは `SIGTERM` の番号を確認済みの組（Linux の x86_64 / aarch64・macOS）だけ。他の扱いと SIGUSR2 との非衝突は
+//!   [`install_sigterm_flag`] の doc
+//! - 現状の本 crate と microvm には fork / exec の呼び出しが無く、捕捉中のハンドラの子への継承は問題にならない（exec
+//!   した子では SIG_DFL に戻る）。fork を足すときは plugin-cri の検討（#3300）を参照する
+//! - 残存リスク: SIGKILL は捕捉できず、`stop_all` が送信側の猶予内に終わらなければ VM が残留しうる（#3722 の範囲）。SIGINT /
+//!   SIGHUP は対象外
+//! - 自前の宣言は dev-dependencies の `libc` と `imp::libc_abi`・`nofollow::libc_abi` で `const` 評価により照合する（MVM-4・REPAIR-12。方式は
+//!   `docs/design/ffi-libc-check.md`）。番号を具体値で固定する試験も併置する
 
 use std::sync::atomic::AtomicBool;
 
@@ -85,6 +46,8 @@ mod imp {
     use super::SIGTERM_RECEIVED;
 
     // SIGTERM は Linux（x86_64 / aarch64）・macOS とも 15 だが、アーキテクチャ差の流用を避けるため個別に定義する。
+    // 出典は Linux `include/uapi/asm-generic/signal.h` と macOS `sys/signal.h`（同値）。`SIG_ERR` は `(sighandler_t)-1`。
+    // いずれも手作業で突き合わせた値。
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) const SIGTERM: i32 = 15;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -150,10 +113,18 @@ mod imp {
 
 /// SIGTERM 受信フラグを登録して返す。接続前に 1 回だけ呼ぶ。
 ///
-/// 登録失敗は `INTERNAL`、Linux の未確認アーキテクチャは `UNIMPLEMENTED`（どちらも固定文言）。
-/// VM を安全に止められない状態で動かさないため、呼び出し側は fail-closed で終了する。
-/// Linux・macOS 以外（Windows・他の unix）では登録せず、決して立たないフラグを `Ok` で返す
-/// （SIGTERM での後始末は効かない。モジュール doc「契約」参照。REPAIR-3）。
+/// - 登録失敗は `INTERNAL`、Linux の未確認アーキテクチャは登録を試みず `UNIMPLEMENTED`（どちらも固定文言）。
+///   VM を安全に止められない状態で動かさないため、呼び出し側は fail-closed で終了する。
+/// - Linux・macOS 以外（Windows・他の unix）では何も登録せず、決して立たないフラグを `Ok` で返す（実装済みを装わない。REPAIR-3）。
+///   Windows には SIGTERM 経路が無く（コンソール制御ハンドラ等は未実装）、他の unix では SIGTERM が既定動作のまま
+///   届き、後始末を経ずに即終了して VM は止まらない。
+/// - 返したフラグを立てるのはハンドラだけ、というのは呼び出し側の規約で、`store` を呼べる戻り値の型では強制していない。
+/// - SIGUSR2 と非衝突: SIGTERM（15）と、`fandhe-container-microvm` の vCPU 実行が使う SIGUSR2（12）は別々の
+///   disposition の枠で、ここの `signal(15, ..)` は SIGUSR2 の disposition もスレッドのマスクも変えない。
+///   microvm の `install_kick_handler` は SIGUSR2 の枠だけを触るため、登録の順序に関わらず互いの導入は失敗しない。
+///   SIGTERM は process-directed なので `KVM_RUN` 中の vCPU スレッドが受けることもあり、その場合は EINTR で戻り、
+///   microvm の `device.rs` が `VcpuExit::Interrupted` に分類して再実行する。ハンドラは atomic store のみなのでどのスレッドでも安全。
+///   本 crate を組み込むプロセスは SIGUSR2 を他の用途に使わない。
 pub fn install_sigterm_flag() -> Result<&'static AtomicBool, PluginError> {
     register()?;
     Ok(&SIGTERM_RECEIVED)
@@ -197,11 +168,16 @@ fn register() -> Result<(), PluginError> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// イメージパスの symlink 非追従 open（SEC-1・PLUG-1・REPAIR-3。#3748）
+// イメージパスの symlink 非追従 open（SEC-1・PLUG-1・REPAIR-3）
+// 要素ごとの `openat` の辿り方は `fandhe-container-plugin` の `open_dir_nofollow` と同じ方式を写した。plugin 側は
+// `pub(crate)` で、外部 plugin 作者もリンクする境界 crate（`MIT OR Apache-2.0`）にファイルシステムの補助を公開 API として
+// 足すと面が広がる。core は本 crate の依存ではなく、足すと PLUG-1・PLUG-4 の層構造に反する。再評価条件: 同じ辿り方の写しが
+// 3 つ目になったら共有の下位 crate を検討する（`docs/design/fdinfo-mnt-id-parsing.md` と同じ形）。
+// 対象は macOS と Linux の x86_64 / aarch64 で、他の unix は `Unsupported`、Windows は対象外（未検査）。
 // ---------------------------------------------------------------------------------------------
 
 /// [`open_regular_nofollow`] の失敗。`io::Error` を保持し、分類は呼び出し側が [`is_not_real_entry`]
-/// （ELOOP / ENOTDIR）と `io::ErrorKind`（NotFound / PermissionDenied）で行う（ERR-1・#3841）。
+/// （ELOOP / ENOTDIR）と `io::ErrorKind`（NotFound / PermissionDenied）で行う（ERR-1）。
 /// 呼び出し側（`adapter::read_image_blocking`）が固定文言へ写し、パスも OS のエラー文言も応答に載せない。
 #[cfg(unix)]
 #[derive(Debug)]
@@ -209,7 +185,7 @@ pub(crate) enum NoFollowOpenError {
     /// 絶対パスの `RootDir` + `Normal` 要素だけの形ではない（相対・最終要素なし・NUL を含む）。
     InvalidPath,
     /// 祖先の 1 要素を `O_DIRECTORY | O_NOFOLLOW` で開けなかった。祖先が symlink のとき Linux・macOS とも
-    /// `ENOTDIR` を返す（macOS は run 41746560647 で実測。#3870）。祖先が通常ファイルのときも同じ `ENOTDIR` のため、
+    /// `ENOTDIR` を返す（macOS でも実測）。祖先が通常ファイルのときも同じ `ENOTDIR` のため、
     /// errno だけでは「祖先が symlink」と「祖先がディレクトリでない」を区別できず、どちらも「祖先が実ディレクトリでは
     /// ない」（`MSG_BAD_ANCESTOR`）として拒否する。区別する分類は未実装（REPAIR-3）。それ以外の errno は内部エラー。
     Ancestor(std::io::Error),
@@ -248,7 +224,9 @@ mod nofollow {
     use super::NoFollowOpenError;
 
     // アーキテクチャ差の流用を避けるため、組ごとに個別に定義する（aarch64 に x86_64 の値を使うと
-    // `O_DIRECT` / `O_LARGEFILE` になる）。
+    // `O_DIRECT` / `O_LARGEFILE` になる）。出典は `O_*` / `AT_FDCWD` が Linux の `include/uapi/asm-generic/fcntl.h`・
+    // `arch/arm64/include/uapi/asm/fcntl.h` と macOS の `sys/fcntl.h`、`ELOOP` / `ENOTDIR` が Linux の
+    // `include/uapi/asm-generic/errno.h`・`errno-base.h` と macOS の `sys/errno.h`（手作業で突き合わせた値）。
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) const O_DIRECTORY: i32 = 0o200000;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -262,7 +240,7 @@ mod nofollow {
     #[cfg(target_os = "linux")]
     pub(super) const O_NONBLOCK: i32 = 0o4000;
     /// 最終要素が lstat の後に tty 等の文字デバイスへ差し替えられても、制御端末を持たないセッションリーダーの
-    /// plugin が制御端末を取得しないようにする（SEC-1・#3841）。x86_64 / aarch64 とも同値。
+    /// plugin が制御端末を取得しないようにする（SEC-1）。x86_64 / aarch64 とも同値。
     #[cfg(target_os = "linux")]
     pub(super) const O_NOCTTY: i32 = 0o400;
     #[cfg(target_os = "linux")]
@@ -345,7 +323,7 @@ mod nofollow {
         openat_raw(cur.as_raw_fd(), leaf, LEAF_FLAGS).map_err(NoFollowOpenError::Leaf)
     }
 
-    /// 自前の FFI 宣言を dev-dependencies の `libc` とコンパイル時に照合する（#4726・MVM-4・REPAIR-12。
+    /// 自前の FFI 宣言を dev-dependencies の `libc` とコンパイル時に照合する（MVM-4・REPAIR-12。
     /// 方式は `docs/design/ffi-libc-check.md`）。評価されるのは x86_64 Linux のネイティブと、
     /// cross-target-check の `aarch64-unknown-linux-gnu`・`aarch64-apple-darwin`。
     ///
@@ -403,7 +381,7 @@ mod nofollow {
 }
 
 /// open の失敗が「実体ではない」（`ELOOP` / `ENOTDIR`）か。`adapter::map_nofollow_error` が入力不正
-/// （`INVALID_ARGUMENT`）と内部エラー（`INTERNAL`）の分けに使う（ERR-1・SEC-1・#3841）。
+/// （`INVALID_ARGUMENT`）と内部エラー（`INTERNAL`）の分けに使う（ERR-1・SEC-1）。
 /// 定数を確認済みでない unix の組は常に `false`（fail-closed。そもそも `Unsupported` で読まない）。
 #[cfg(unix)]
 pub(crate) fn is_not_real_entry(e: &std::io::Error) -> bool {
@@ -433,11 +411,11 @@ pub(crate) fn is_not_real_entry(e: &std::io::Error) -> bool {
 /// 絶対パスを `/` から要素ごとに `openat(O_NOFOLLOW)` で辿り、最終要素を読み取りで開く。
 /// 祖先に symlink があれば [`NoFollowOpenError::Ancestor`]、最終要素が symlink なら `Leaf` で拒否する。
 /// 最終要素は `O_NONBLOCK` 付きで開くため FIFO 等で止まらず、`O_NOCTTY` 付きで制御端末も取得しない（通常ファイルの読み取りには影響しない）。
-/// ディレクトリや FIFO は開いて返す（種別の拒否は呼び出し側の fstat。#3842）。
+/// ディレクトリや FIFO は開いて返す（種別の拒否は呼び出し側の fstat）。
 /// 区切りの重複・末尾 `/`・途中の `.` は `Path::components` の正規化で受理される（安全性は `O_NOFOLLOW` が担う）。
 /// 末尾 `/` の受理が経路全体で観測されないのは、呼び出し元 `adapter::read_image_blocking` が先に生のパスを
-/// `symlink_metadata` するため、通常ファイル + 末尾 `/` はそこで `ENOTDIR` で失敗するから（#3866・SEC-1）。
-/// その失敗は adapter の `map_lstat_error` が `INVALID_ARGUMENT` / `MSG_NOT_REGULAR` に分類する（#3890）。
+/// `symlink_metadata` するため、通常ファイル + 末尾 `/` はそこで `ENOTDIR` で失敗するから（SEC-1）。
+/// その失敗は adapter の `map_lstat_error` が `INVALID_ARGUMENT` / `MSG_NOT_REGULAR` に分類する。
 /// 呼び出し元は `adapter::read_image_blocking`（`start` のイメージ読み込み）。
 #[cfg(unix)]
 pub(crate) fn open_regular_nofollow(
@@ -494,7 +472,7 @@ mod tests {
     const SIGTERM_CHILD_ENV: &str = "FANDHE_CONTAINER_PLUGIN_MICROVM_SIGTERM_CHILD";
 
     /// 子プロセスへ SIGTERM を送るとフラグが立ち、子は落ちず、2 回目でも立ったままである
-    /// （PLUG-1・REPAIR-5・#3842）。送信は `kill` コマンドで行い、unsafe の面を `signal` 1 箇所に保つ。
+    /// （PLUG-1・REPAIR-5）。送信は `kill` コマンドで行い、unsafe の面を `signal` 1 箇所に保つ。
     ///
     /// `install_sigterm_flag` はプロセス全体の SIGTERM の disposition を変えるため、試験バイナリ自身で
     /// 呼ぶと外からの SIGTERM による停止が効かなくなる。そこで自己再実行した子プロセスの中でだけ登録と
@@ -687,7 +665,7 @@ mod tests {
         assert_eq!((ELOOP, ENOTDIR), (62, 20));
     }
 
-    // `sec1_3841_is_not_real_entry_by_errno` の errno リテラルを `libc` と照合する（#4726）。
+    // `sec1_3841_is_not_real_entry_by_errno` の errno リテラルを `libc` と照合する。
     #[cfg(target_os = "linux")]
     const _: () = {
         assert!(libc::ELOOP == 40 && libc::ENAMETOOLONG == 36 && libc::ETIMEDOUT == 110);
@@ -937,8 +915,8 @@ mod tests {
         }
 
         /// `//`・途中の `//`・末尾 `/`・途中の `.` は `Path::components` が落とすため受理され、実ファイルが開く。
-        /// 末尾 `/` は POSIX では ENOTDIR だが、adapter の `symlink_metadata` が先に失敗させ（分類は `INVALID_ARGUMENT` / `MSG_NOT_REGULAR`。#3890）、
-        /// 安全性は `O_NOFOLLOW` で保たれる（#3842・SEC-1）。
+        /// 末尾 `/` は POSIX では ENOTDIR だが、adapter の `symlink_metadata` が先に失敗させ（分類は `INVALID_ARGUMENT` / `MSG_NOT_REGULAR`）、
+        /// 安全性は `O_NOFOLLOW` で保たれる（SEC-1）。
         #[test]
         fn sec1_3842_redundant_separators_are_normalized() {
             let d = Dir::new("slashes");

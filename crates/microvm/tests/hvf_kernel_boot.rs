@@ -69,9 +69,9 @@ const KERNEL_CAP: u64 = fandhe_container_microvm::boot_x86::MAX_KERNEL_IMAGE_BYT
 const INITRD_CAP: u64 = 64 << 20;
 /// シリアル出力の蓄積上限（無制限確保の防止）。
 const OUTPUT_CAP: usize = 4 << 20;
-/// `stop` の期限（`stop` 自身の上限 60 秒以内）。
 /// 入力の遅れの比較用の基準（10 ms）。
 const WFI_WAIT_MAX: Duration = Duration::from_millis(10);
+/// `stop` の期限（`stop` 自身の上限 60 秒以内）。
 const STOP_DEADLINE: Duration = Duration::from_secs(10);
 /// 外側の `recv_timeout` が内側（起動スレッドの全体）より余裕を持つための上乗せ。
 const SLACK: Duration = Duration::from_secs(15);

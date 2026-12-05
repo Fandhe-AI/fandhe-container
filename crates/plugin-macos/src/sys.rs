@@ -1,39 +1,18 @@
-//! SIGTERM 受信フラグの登録（`unsafe` 事前承認の範囲。TASK-115.5・#389。MAC-1・PLUG-1・REPAIR-3・REPAIR-5。
-//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! SIGTERM 受信フラグの登録（`unsafe` 事前承認の範囲。TASK-115.5。MAC-1・PLUG-1・REPAIR-3・REPAIR-5。
+//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
-//! # 呼び出し文脈
-//! `main.rs` が接続前に [`install_sigterm_flag`] を 1 回呼び、得たフラグを
-//! `frame_loop::serve_typed_until` へ渡す。SIGTERM は core 以外（運用者・OS・launchd 等）から届く経路で、
-//! フラグが立つとフレームループが次の受信境界で抜け、`stop_all` で起動中の VM を停止してから終了する。
-//! core 自身の終了要求は SIGTERM を使わず接続切断（EOF）で伝わる（`ResidentPlugin::shutdown`）。
-//!
-//! 製品の依存に `libc` は入れず（dev-dependencies で照合にだけ使う。#1318）、`nix` は不採用（dependency-policy）で、std にシグナル API が無いため、
-//! `crates/plugin/src/sys.rs` と同じ流儀で最小限の `extern "C"` 宣言を自前で持つ。`struct sigaction` は
-//! OS・アーキテクチャでレイアウトが異なるため使わず、番号とハンドラのアドレスだけを取る `signal(3)`
-//! （glibc・musl・macOS とも BSD セマンティクスで、ハンドラは解除されず再設定も不要）を使う。
-//!
-//! 自前宣言の正しさは dev-dependencies の `libc` との機械照合（コンパイル時 `const`）で守る
-//! （#1318・#1845・MVM-4・REPAIR-12。`imp::libc_abi` と `libc_abi`。方式は `docs/design/ffi-libc-check.md`）。
-//!
-//! # 契約
-//! - `unsafe fn` は公開しない。公開するのは安全な [`install_sigterm_flag`] のみ。
-//! - ハンドラは `static AtomicBool` への `store` だけを行う（async-signal-safe。確保・ロック・I/O をしない）。
-//! - 登録するのは `SIGTERM` の番号を確認済みの組（Linux の x86_64 / aarch64・macOS）だけ。
-//! - Linux の他アーキテクチャは番号が未確認のため登録を試みず、`UNIMPLEMENTED` を返す（呼び出し側は
-//!   fail-closed で終了する。SIGTERM の既定動作で後始末を経ずに終了する状態では起動させない）。
-//! - Linux 以外の非対応 OS（Windows・FreeBSD 等の他の unix）は何も登録せず、決して立たないフラグを `Ok` で
-//!   返す（実装済みを装わない。REPAIR-3）。Windows には SIGTERM 経路が無い。他の unix では SIGTERM が
-//!   既定動作のまま届き、後始末を経ずに即終了する。
-//! - 返したフラグを立てるのはハンドラだけ、というのは呼び出し側の規約である。戻り値は
-//!   `&'static AtomicBool` で `store` を呼べるため、型では強制していない。
-//!
-//! # 限界（残存リスク）
-//! SIGKILL は捕捉できない。SIGTERM 送信側の猶予内に `stop_all`（最大 `SHUTDOWN_BUDGET` 4 秒）が終わらず
-//! SIGKILL された場合、VM は残留しうる。SIGINT / SIGHUP は本モジュールの対象外（#389 の受入基準は SIGTERM のみ）。
-//! 何も登録しない OS（契約の項を参照）では、SIGTERM は既定動作で即終了するか（他の unix）
-//! そもそも届かず（Windows）、VM は停止されない。
+//! - 呼び出し: `main.rs` が接続前に [`install_sigterm_flag`] を 1 回呼び、得たフラグを `frame_loop::serve_typed_until` へ渡す。
+//!   SIGTERM は core 以外（運用者・OS・launchd 等）から届く。core の終了要求は SIGTERM でなく接続切断（EOF）で伝わる
+//! - 実装: 製品の依存に `libc` は入れず（dev-dependencies で照合にだけ使う）、`nix` は不採用（dependency-policy）。std にシグナル API が無いため
+//!   `crates/plugin/src/sys.rs` と同じ流儀で最小限の `extern "C"` 宣言を持つ。`struct sigaction` は使わず `signal(3)` を使う
+//!   （glibc・musl・macOS とも BSD セマンティクスで、ハンドラは解除されず再設定も不要）
+//! - 宣言の正しさは dev-dependencies の `libc` とのコンパイル時照合で守る（MVM-4・REPAIR-12。`docs/design/ffi-libc-check.md`）
+//! - 契約: `unsafe fn` は公開しない。ハンドラは `static AtomicBool` への `store` だけ（async-signal-safe。確保・ロック・I/O をしない）
+//! - 登録するのは `SIGTERM` の番号を確認済みの組（Linux の x86_64 / aarch64・macOS）だけ。他の扱いは `install_sigterm_flag` の doc（REPAIR-3）
+//! - 残存リスク: SIGKILL は捕捉できず、`stop_all`（最大 `SHUTDOWN_BUDGET` 4 秒）が猶予内に終わらなければ VM が残留しうる。
+//!   SIGINT / SIGHUP は対象外。何も登録しない OS では SIGTERM で VM は停止されない
 
 use std::sync::atomic::AtomicBool;
 
@@ -43,14 +22,10 @@ use fandhe_container_plugin::PluginError;
 /// `&'static AtomicBool` として外へ渡すため、呼び出し側が立てないことは規約であり型では強制していない。
 static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
 
-// `SIGTERM` の番号を定義した組だけで有効にする。Linux の他アーキテクチャは [`install_sigterm_flag`] が
-// 実行時に `UNIMPLEMENTED` で拒否する。`crates/plugin/src/sys.rs` の流儀に合わせた選択で、同ファイルは
-// 未確認のアーキテクチャを `compile_error!` でなく実行時のエラー（`Unsupported`。fail-closed）で扱い、
-// `compile_error!` は構造体レイアウトの取り違えが未定義動作になる箇所に限っている。番号とハンドラの
-// アドレスしか渡さない `signal(3)` にその危険は無く、ビルドを拒否すると workspace 全体がそのターゲットで
-// ビルドできなくなる。OS だけで分岐していた従来は Linux の他アーキテクチャで定数未定義のコンパイル
-// エラーになっていた。ビルドは通すが起動は拒否するため、後始末なしで動く構成は増やさない。
-// 対応済みの組と Linux 以外の OS の挙動は変えていない。
+// `SIGTERM` の番号を定義した組だけで有効にする。Linux の他アーキテクチャは `install_sigterm_flag` が実行時に
+// `UNIMPLEMENTED` で拒否する（`crates/plugin/src/sys.rs` と同じ流儀。同ファイルは `compile_error!` を構造体レイアウトの
+// 取り違えが未定義動作になる箇所に限る）。`signal(3)` にその危険は無く、ビルドを拒否すると workspace がそのターゲットで
+// ビルドできなくなるため、ビルドは通して起動を拒否する（後始末なしで動く構成は増やさない）。
 #[cfg(any(
     target_os = "macos",
     all(
@@ -100,7 +75,7 @@ mod imp {
         prev != SIG_ERR
     }
 
-    /// 自前の FFI 宣言を dev-dependencies の `libc` とコンパイル時に照合する（#1845・MVM-4・REPAIR-12。
+    /// 自前の FFI 宣言を dev-dependencies の `libc` とコンパイル時に照合する（MVM-4・REPAIR-12。
     /// 方式は `docs/design/ffi-libc-check.md`）。`const` の評価なので食い違えばビルドが落ちる。
     /// 関数は呼ばず型だけを比べる（`unsafe` は足さない）。
     ///
@@ -133,10 +108,11 @@ mod imp {
 
 /// SIGTERM 受信フラグを登録して返す。接続前に 1 回だけ呼ぶ。
 ///
-/// 登録失敗は `INTERNAL`、Linux の未確認アーキテクチャは `UNIMPLEMENTED`（どちらも固定文言）。
+/// 登録失敗は `INTERNAL`、Linux の未確認アーキテクチャは登録を試みず `UNIMPLEMENTED`（どちらも固定文言）。
 /// VM を安全に止められない状態で動かさないため、呼び出し側は fail-closed で終了する。
-/// Linux 以外の非対応 OS（Windows・他の unix）では登録せず、決して立たないフラグを `Ok` で返す
-/// （SIGTERM での後始末は効かない。モジュール doc「契約」参照。REPAIR-3）。
+/// Linux 以外の非対応 OS（Windows・他の unix）では何も登録せず、決して立たないフラグを `Ok` で返す
+/// （実装済みを装わない。REPAIR-3）。Windows には SIGTERM 経路が無く、他の unix では SIGTERM が既定動作のまま届き
+/// 後始末を経ずに即終了する。返したフラグを立てるのはハンドラだけ、というのは呼び出し側の規約で型では強制していない。
 pub fn install_sigterm_flag() -> Result<&'static AtomicBool, PluginError> {
     register()?;
     Ok(&SIGTERM_RECEIVED)
@@ -183,19 +159,16 @@ fn register() -> Result<(), PluginError> {
 ///
 /// unix では `O_NOFOLLOW | O_NONBLOCK` を付けて開く。検査から open までの間に FIFO へ差し替えられても
 /// open が書き手待ちでブロックせず、symlink へ差し替えられても末尾の symlink を辿らず `ELOOP` で失敗する。
-/// 呼び出し側は開いた fd の種別を `metadata` で必ず再検証する。`std::os::unix::fs::OpenOptionsExt` の
-/// `custom_flags` だけで済むため `unsafe` は使わない。フラグ値は OS・アーキテクチャで異なるため
-/// `cfg` で分け、値を確認済みの組（Linux x86_64 / aarch64・macOS）以外では通常の open にフォールバックする
-/// （その場合の保護は呼び出し側の事前検査と事後検証のみで、TOCTOU は塞がらない）。
+/// 呼び出し側は開いた fd の種別を `metadata` で必ず再検証する。`custom_flags` だけで済むため `unsafe` は使わない。
+/// フラグ値は OS・アーキテクチャで異なるため `cfg` で分け、値を確認済みの組（Linux x86_64 / aarch64・macOS）
+/// 以外では通常の open にフォールバックする（保護は呼び出し側の事前検査と事後検証のみで、TOCTOU は塞がらない）。
 ///
 /// パスは正規化せずそのまま `open(2)` へ渡す。通常ファイルに末尾 `/` を付けるとカーネルが `ENOTDIR` で拒否する
-/// （試験 `sec1_3866_open_nofollow_nonblock_rejects_trailing_slash_on_regular_file`）。一方 Linux では、
-/// 末尾 `/` があると `O_NOFOLLOW` があっても最終要素のディレクトリへの symlink を辿るため、
-/// 「ディレクトリへの symlink + 末尾 `/`」は open が成功しうる（`plugin-microvm` の `open_regular_nofollow` は
-/// components の正規化で `/` を落とし `ELOOP` で拒否するので、ここは既知の差）。挙動は変えない: 呼び出し元の
-/// `gpu::venus::replay::player` が先に `symlink_metadata` で通常ファイルかを確かめ（`lstat("link/")` は辿った先の
-/// ディレクトリを返すので拒否される）、open の後にも `metadata` で再検証するため、通常ファイル以外は読まない
-/// （SEC-1・#3866）。
+/// （試験 `sec1_3866_open_nofollow_nonblock_rejects_trailing_slash_on_regular_file`）。一方 Linux では末尾 `/` があると
+/// `O_NOFOLLOW` があっても最終要素のディレクトリへの symlink を辿るため、「ディレクトリへの symlink + 末尾 `/`」は
+/// open が成功しうる（`plugin-microvm` の `open_regular_nofollow` は `/` を落として `ELOOP` で拒否するので、既知の差）。
+/// 呼び出し元の `gpu::venus::replay::player` が先に `symlink_metadata` で通常ファイルかを確かめ（`lstat("link/")` は
+/// 辿った先のディレクトリを返すので拒否される）、open の後にも `metadata` で再検証するため、通常ファイル以外は読まない（SEC-1）。
 pub fn open_nofollow_nonblock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -237,7 +210,7 @@ pub const ELOOP: i32 = 40;
 #[cfg(not(target_os = "linux"))]
 pub const ELOOP: i32 = 62;
 
-/// 直下の自前定数を `libc` と照合する（#1845・MVM-4・REPAIR-12）。`imp::libc_abi` が SIGTERM・`signal` を担当する。
+/// 直下の自前定数を `libc` と照合する（MVM-4・REPAIR-12）。`imp::libc_abi` が SIGTERM・`signal` を担当する。
 ///
 /// 対象外（理由）:
 /// - `NOFOLLOW_NONBLOCK_FLAGS = None` の腕: 値を持たず、通常の open へフォールバックする。
@@ -288,13 +261,13 @@ mod tests {
     ))]
     const SIGTERM_CHILD_ENV: &str = "FANDHE_CONTAINER_PLUGIN_MACOS_SIGTERM_CHILD";
 
-    /// TASK-115.5・MAC-1・PLUG-1・REPAIR-5・REPAIR-12・#3866: 登録に成功してフラグが立つこと、
+    /// TASK-115.5・MAC-1・PLUG-1・REPAIR-5・REPAIR-12: 登録に成功してフラグが立つこと、
     /// 子は落ちず 2 回目でも立ったままであること。送信は `kill` コマンドで行い、`unsafe` の面を `signal` 1 箇所に保つ。
     ///
     /// `install_sigterm_flag` はプロセス全体の SIGTERM の disposition を変え解除しないため、試験バイナリ自身で
     /// 呼ぶと同じバイナリの他の試験や、外からの SIGTERM による停止（CI の watchdog・ステップ期限）が効かなくなる。
     /// そこで自己再実行した子プロセスの中でだけ登録と送信を行い、親は登録せず子の固定行と `1 passed` を
-    /// 期限つきで照合する（子のハングは kill して失敗にする。REPAIR-5）。plugin-microvm の同名方式（#3842）と同じ。
+    /// 期限つきで照合する（子のハングは kill して失敗にする。REPAIR-5）。plugin-microvm の同名方式と同じ。
     #[cfg(any(
         target_os = "macos",
         all(

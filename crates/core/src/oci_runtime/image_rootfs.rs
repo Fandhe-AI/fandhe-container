@@ -1,73 +1,29 @@
-//! イメージつき create でレイヤーを rootfs へ展開するための依存注入口と、展開先の作成・後始末
-//! （#2342・OCI-7・TASK-183.8 追補・TASK-29）。
+//! イメージつき create でレイヤーを rootfs へ展開するための依存注入口と、展開先の作成・後始末（OCI-7・
+//! TASK-183.8 追補・TASK-29）。
 //!
-//! # 役割と呼び出し元
+//! `create::create_with_image` が「参照登録 → config 検証 → 展開先の作成 → 展開 → bundle 検証 → 状態作成」の順で呼ぶ。
+//! 展開の実体は oci の `layer::extract` にあり、core は oci に依存しない（`docs/architecture.md`）ため、トレイト
+//! [`ImageRootfsUnpacker`] を上位 crate が `ImageStore` で満たす。展開先のパスの決定・作成・失敗時の後始末は core の責務。
 //!
-//! `create::create_with_image` が「参照登録 → config 検証 → 展開先の作成 → 展開 → bundle 検証 → 状態作成」の
-//! 順で呼ぶ。展開の実体（`fandhe-container-oci` の `layer::extract`）は oci にあり、core は oci に
-//! 依存しない（`docs/architecture.md`）ため、`ContainerImageRefs` と同様に
-//! トレイト [`ImageRootfsUnpacker`] を上位 crate が `ImageStore` で満たす。展開先のパスの決定・作成・
-//! 失敗時の後始末は core の責務で、本ファイルの `prepare_rootfs_target` と `CreatedRootfs::remove` が担う。
+//! # 展開途中の木の回収（OCI-7）
+//! 展開先は core 専有のラッパー `.fandhe-unpack-<pid>-<seq>/`（0700・実効 uid 所有）とその子 `rootfs/`
+//! （展開器に渡す実際の展開先）の 2 段。持ち主は PID ではなく木への OS ロック（`flock`）で判定し、
+//! 条件をすべて満たす持ち主のいない木だけを消す（確かめられなければ残す。誤るときは余分に残す側だけ）。
+//! 回収の契機は同じ bundle への次の create と [`reap_stale_unpacks`] / [`reap_stale_unpacks_with`] に限り、
+//! 状態ルート全体の掃引（journal・起動時の全件照合）はしない（決定 E。`docs/design/image-rootfs-lifetime.md`）。
+//! 詳細は `prepare_rootfs_target_with` と `reap_stale_unpacks` の doc。
 //!
-//! # 展開途中の木の回収（#2379・OCI-7）
+//! # 公開済みで状態の無い rootfs の回収・subuid 所有の木の削除
+//! 公開後・状態作成前のクラッシュ等で残った木は、孤児と確かめられたときだけ [`reap_published_orphan`] が消す
+//! （条件は同関数の doc）。印は v3（トークン + 作成時の (dev, ino) + 状態ルートの識別子）で、同一性が一致しない複製
+//! （`cp -a`）や v1 の印は残し、v2 の印と識別子を持たないストアの木も残す（`OrphanReap::ForeignStateRoot`）。生きている
+//! create は `CreatedRootfs` が状態作成まで木の `flock` を保持することで見分ける。
+//! rootless で userns の中の展開器が作った木は、権限が [`ImageRootfsPrivilege::SubordinateIds`] のとき
+//! 子プロセスの user namespace の中で消す（SEC-5・CORE-6）。
 //!
-//! 展開先は core 専有のラッパー `.fandhe-unpack-<pid>-<seq>/`（0700・実効 uid 所有。展開器には渡さない）と
-//! その子 `rootfs/`（展開器に渡す実際の展開先）の 2 段である（#2635）。イメージ（展開器）が所有者や mode を
-//! 変えられるのは子だけなので、rootful でイメージの `./` の項目が所有者を 0 以外へ変えても、回収が判定する
-//! ラッパーは実効 uid 所有のまま回収できる。公開は子をラッパーから最終の名前へ `renameat2` で移し、空の
-//! ラッパーを best effort で消す（消し損ねても次の回収が拾う）。ラッパーの名前が予約名なので `root.path` から
-//! 子へは到達できない。bundle の親に書ける者は rootful では bundle の設定自体を握る信頼された主体で、予約名の
-//! 位置に他人が置いたディレクトリは所有者の照合で落ちる（この前提は従来と同じ）。この変更より前の平らな構造の
-//! 木（予約名の木そのものが展開先）は従来の挙動のまま残り、rootful で所有者が変わったものは
-//! `Unverified(Owner)` で観測できる。
-//!
-//! 展開の途中でプロセスが落ちると、非公開の名前 `.fandhe-unpack-<pid>-<seq>` の木が残る（連番は
-//! プロセスごとに 0 から数えるため、PID が再利用されると次の create が `EEXIST` で止まる）。
-//! 持ち主がいるかは PID ではなく、木のディレクトリ自体への OS ロック（`flock`）で判定する。作る側は作った
-//! 直後に排他ロックを取り、`CreatedRootfs` が生きている間保持する（プロセスが落ちれば OS が外す）。
-//! 回収する側は固定した親の fd の下で予約名（`^\.fandhe-unpack-[0-9]{1,10}-[0-9]{1,20}$`）の兄弟を調べ、
-//! 次の条件をすべて満たすものだけを消す: リンクでないディレクトリ・所有者が実効 uid・mode 0700・
-//! ロックが取れる（`WouldBlock` は生きているので残す）・ロック保持中に名前から開き直した実体が同じ
-//! （dev・ino）。どれかを確かめられなければ残す（OCI-7: 誤るときは余分に残す側だけ）。件数・深さ・走査数に
-//! 上限を置き、ロックは `try_lock` だけで待たない。回収は create の時点（`prepare_rootfs_target`）と、
-//! 起動時の照合用の公開入口 [`reap_stale_unpacks`] の 2 か所で行い、生きている create を壊さない。
-//!
-//! 作る側と回収側の競合: `mkdir` からロックまでの間に回収側が空の新しい木を取ることがある。作る側は
-//! ロックの失敗か開き直しの不一致を `Internal` で返し（後始末はしない。持ち主は回収側）、再試行で成功する。
-//! 既知の残り: 本変更より前に作られたロックの無い木も「ロックが取れる」ため、名前・所有者・mode の条件を
-//! 満たせば回収対象になる（予約名のため許容）。ロックはローカルのファイルシステムが前提で、NFS 等での意味は
-//! 保証しない。mode は証拠にしない（userns の展開器はイメージの `./` の項目で展開先の root の mode を変えうる。
-//! 所有者は実効 uid、権限が `SubordinateIds` なら subuid の範囲も受ける）。確かめられず残した木の理由は
-//! [`UnverifiedReason`] で観測でき、[`reap_stale_unpacks_with`] は残した木・消せなかった木を 1 件ずつ失敗として
-//! 記録する（#2540・REPAIR-4）。Linux 以外は作成自体が `Unimplemented` で木が生じず、[`reap_stale_unpacks`] も
-//! `Unimplemented` を返す（REPAIR-3）。状態ルート全体の掃引はしない（決定 E。#2635）。回収の契機は
-//! 同じ bundle への次の `create_with_image` と、bundle を知る呼び出し元が呼ぶ [`reap_stale_unpacks`] /
-//! [`reap_stale_unpacks_with`] に限る。
-//!
-//! # 公開済みで状態の無い rootfs の回収（#2540・OCI-7）
-//!
-//! 公開（`renameat2`）の後・状態作成の前にクラッシュした木、delete が状態を消した後の rootfs 削除に失敗した木、
-//! 状態を失った木は、次の同じ bundle の create を `AlreadyExists` で塞ぎ続ける。`create_with_image` は展開先を
-//! 作る前に [`reap_published_orphan`] を呼び、孤児と確かめられたときだけ消す（条件は同関数の doc）。印は v3
-//! （トークン + 作成時の (dev, ino) + 状態ルートの識別子）で、同一性が一致しない複製（`cp -a`）や v1 の印は残す。生きている create は
-//! `CreatedRootfs` が状態作成まで木の `flock` を保持することで見分ける。
-//!
-//! 印は v3（#2635・OCI-5）で、3 行目に状態ルートの識別子（`StateStore::host_state_root` の絶対パスの SHA-256 の
-//! 先頭 128 bit。`state_root_scope`）を載せる。孤児の回収は識別子が現在のストアと一致する木だけを消す
-//! （別の状態ルート〔`--root` 違い〕のコンテナが使う公開済みの rootfs を、`StateStore::list` に見えないことを
-//! 理由に孤児と取り違えない fail-closed）。v2 の印・識別子を持たないストアの木は残す（`OrphanReap::ForeignStateRoot`）。
-//! 状態ルート全体の掃引（journal・起動時の全件照合）は決定 E として入れない（`docs/design/image-rootfs-lifetime.md`）。
-//!
-//! # subuid 所有の木の削除（#2540・SEC-5・CORE-6）
-//!
-//! rootless で userns の中の展開器が作った木はホストの実効 uid では消せない。[`ImageRootfsPrivilege::SubordinateIds`]
-//! のときは、子プロセスの user namespace の中で（固定済みの親の fd を継承して）消す。delete・create 失敗の後始末・
-//! 展開途中の回収・孤児の回収が共有する。印は最後に消すので、途中で失敗しても次の回収が木を見分けられる。
-//!
-//! 本番の展開器（manifest からレイヤーの blob・mediaType・diff_id を引いて oci へ渡すアダプタ）は cli の
-//! `image_unpack`（`create --unpack`。#2377）にある。展開の所有者は `Keep`（実効 uid）で、後始末・回収の権限は
-//! 既定の `HostEffectiveIds` と一致する。rootless の user namespace 内の展開（`SubordinateIds`）と CRI・plugin の配線は
-//! 未実装である（REPAIR-3。#482・#2792・#2791）。
+//! 本番の展開器は cli の `image_unpack`（`create --unpack`）にある。展開の所有者は `Keep`（実効 uid）で、後始末・
+//! 回収の権限は既定の `HostEffectiveIds` と一致する。rootless の userns 内の展開と CRI・plugin の配線は未実装（REPAIR-3。
+//! #482・#2792・#2791）。
 
 use std::path::{Component, Path, PathBuf};
 
@@ -80,11 +36,11 @@ use crate::traits::{ErrorCode, ImageRootfsOwnership, ImageRootfsRecord, StateSto
 /// 非公開の展開先の名前の接頭辞。`root.path` の要素としてこの接頭辞を持つ名前は、展開中の非公開の木を
 /// 通常の create が rootfs として採用することを防ぐため、`prepare_rootfs_target` と `check_rootfs` が拒否する
 /// （OCI-7: 使用中 rootfs の保持。展開中の木は名前を列挙でき、別 ID の create が指せてしまう）。
-/// 記録（`ImageRootfsRecord`）の経路検証と同じ定数を使い、単一の真実源にする（#2378）。
+/// 記録（`ImageRootfsRecord`）の経路検証と同じ定数を使い、単一の真実源にする。
 pub(super) const STAGING_PREFIX: &str = crate::traits::state_store::IMAGE_ROOTFS_STAGING_PREFIX;
 
 /// 作った rootfs の直下に置く所有トークンの印のファイル名。delete が記録のトークンと内容を照合し、
-/// 一致したときだけ消す（作成世代の識別。inode の再利用で別のディレクトリを誤認しない。OCI-7・SEC-1・#2378）。
+/// 一致したときだけ消す（作成世代の識別。inode の再利用で別のディレクトリを誤認しない。OCI-7・SEC-1）。
 #[cfg(target_os = "linux")]
 const OWNER_TOKEN_FILE: &str = ".fandhe-container-rootfs-owner";
 
@@ -96,7 +52,7 @@ const MARKER_MAX_BYTES: u64 = 128;
 #[cfg(target_os = "linux")]
 const USERNS_REMOVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// userns の中での seal / publish に与える予算（写像の書き込みの期限とは別。REPAIR-5・#2690）。
+/// userns の中での seal / publish に与える予算（写像の書き込みの期限とは別。REPAIR-5）。
 #[cfg(target_os = "linux")]
 const USERNS_FINALIZE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -106,9 +62,9 @@ const ORPHAN_SCAN_MAX_PAGES: usize = 200;
 #[cfg(target_os = "linux")]
 const ORPHAN_SCAN_PAGE_SIZE: u32 = 500;
 
-/// 公開済みの孤児の回収の操作名（REPAIR-4・#2540）。
+/// 公開済みの孤児の回収の操作名（REPAIR-4）。
 pub(super) const IMAGE_ROOTFS_ORPHAN_REAP_OP_NAME: &str = "image_rootfs_orphan_reap";
-/// 展開途中の木の回収の結果の内訳を 1 件ずつ失敗として記録する操作名（REPAIR-4・#2540）。
+/// 展開途中の木の回収の結果の内訳を 1 件ずつ失敗として記録する操作名（REPAIR-4）。
 /// `OpRecorder::snapshot` の失敗数が、残した木の件数として読める。
 pub(super) const REAP_KEPT_UNVERIFIED_OP_NAME: &str = "image_rootfs_reap_kept_unverified";
 pub(super) const REAP_FAILED_OP_NAME: &str = "image_rootfs_reap_failed";
@@ -123,16 +79,18 @@ const CLEANUP_MAX_ENTRIES: usize = 1_000_000;
 #[cfg(target_os = "linux")]
 const CLEANUP_MAX_DEPTH: usize = 256;
 
-/// core が作った rootfs の木を消すときの権限（SEC-5・CORE-6・OCI-7・#2540）。
+/// core が作った rootfs の木を消すときの権限（SEC-5・CORE-6・OCI-7）。
 ///
 /// rootless で userns の中の展開器が作った木（`OwnershipPolicy::ChownInUserNamespace`）は、subuid 所有の
 /// inode を含み、ホストの実効 uid では `chmod`・`read_dir`・`unlink` が `EPERM` / `EACCES` になる。
 /// `SubordinateIds` のときは、削除を子プロセスの user namespace（コンテナ 0 → 自 euid、1.. → subordinate 範囲。
-/// start と pull の展開が共有する `SubordinateIdSource` の写像）の中で行う。
+/// start と pull の展開が共有する `SubordinateIdSource` の写像）の中で行う。delete・create 失敗の後始末・
+/// 展開途中の回収・孤児の回収が共有する。固定済みの親の fd を継承して消し、所有トークンの印は
+/// 最後に消すので、途中で失敗しても次の回収が木を見分けられる。
 ///
 /// 呼び出し元: create は [`crate::oci_runtime::ContainerImage::with_rootfs_privilege`]（記録の
 /// `imageRootfs.ownership` にも反映）、delete は [`crate::oci_runtime::DeleteOptions`]、展開途中の回収は
-/// [`ReapOptions`] で渡す。既定は `HostEffectiveIds`（従来の挙動）。CLI / CRI / supervisor からの配線は
+/// [`ReapOptions`] で渡す。既定は `HostEffectiveIds`。CLI / CRI / supervisor からの配線は
 /// #2315・#2243 の範囲で未実装（REPAIR-3）。Linux 以外は `HostEffectiveIds` だけ（作成自体が `Unimplemented`）。
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -187,7 +145,7 @@ pub struct ImageRootfsUnpacked {
     pub layers: usize,
 }
 
-/// 持ち主のいない展開途中の木の回収結果（#2379・OCI-7）。各一覧は名前の昇順で決定的。
+/// 持ち主のいない展開途中の木の回収結果（OCI-7）。各一覧は名前の昇順で決定的。
 ///
 /// 名前だけを持ち、パスや OS のエラー文字列は含めない。呼び出し元（create の記録・起動時の照合）が
 /// 構造化ログへ出す。`kept_*` と `failed` は「消さずに残した」もので、余分に残すだけの安全側。
@@ -200,7 +158,7 @@ pub struct StagingReclamation {
     pub kept_alive: Vec<std::ffi::OsString>,
     /// 種別・所有者・同一性・ロックのいずれかを確かめられず残した木。
     pub kept_unverified: Vec<std::ffi::OsString>,
-    /// `kept_unverified` と同じ並び（名前の昇順）で、確かめられなかった理由（REPAIR-4・#2540）。
+    /// `kept_unverified` と同じ並び（名前の昇順）で、確かめられなかった理由（REPAIR-4）。
     pub kept_unverified_reasons: Vec<UnverifiedReason>,
     /// 回収を試みて削除に失敗した木（一部が消えて残っていることがある）。
     pub failed: Vec<std::ffi::OsString>,
@@ -211,7 +169,7 @@ pub struct StagingReclamation {
     pub scan_failed: bool,
 }
 
-/// 展開途中の木を「持ち主がいない」と確かめられず残した理由（REPAIR-4・#2540）。
+/// 展開途中の木を「持ち主がいない」と確かめられず残した理由（REPAIR-4）。
 ///
 /// 残した木は余分に持つだけの安全側だが、恒久に残り続けると見えないため、理由を観測できるようにする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,10 +207,9 @@ impl StagingReclamation {
     }
 }
 
-/// イメージのレイヤーを rootfs へ展開する（OCI-7・#2342）。
+/// イメージのレイヤーを rootfs へ展開する（OCI-7）。
 ///
 /// 契約:
-///
 /// - `rootfs` は core が作った、存在する空のディレクトリ（Unix は実行ユーザー所有の 0700）を指す経路。oci の
 ///   `extract_*` の「root は呼び出し側が排他的に所有する既存の空ディレクトリ」と一致する
 /// - Linux では、`rootfs` は core が保持するディレクトリ fd を指す `/proc/self/fd/N`（bundle 配下の経路ではない）で、
@@ -263,9 +220,9 @@ impl StagingReclamation {
 ///   （Linux 以外は作成の前に `Unimplemented` で拒否されるため、この経路は渡されない）
 /// - 展開中の rootfs は、Linux では最終の `root.path` とは別の非公開の名前（core 専有のラッパーディレクトリの
 ///   子）にあり、展開の成功後に core が最終の名前へ公開する（展開中に別の create が rootfs を使用中と見なして
-///   成功する競合を防ぐ。OCI-7・#2635）
-/// - 展開器は `rootfs` 自体を作り直したり別の場所へ移したりしない
-/// - 失敗時に部分的な展開物を残してよい。後始末は core が行う
+///   成功する競合を防ぐ。OCI-7）
+/// - 展開器は `rootfs` 自体を作り直したり別の場所へ移したりしない。失敗時に部分的な展開物を残してよい
+///   （後始末は core が行う）
 /// - イメージストアの排他は blob パスの解決に必要な間だけ取り、展開の全体にわたっては保持しない
 ///   （呼び出し元が参照を登録済みで、GC から blob は守られる。REPAIR-5）
 /// - 展開量・件数の上限を必ず課す（無制限の展開をしない）
@@ -286,7 +243,9 @@ pub trait ImageRootfsUnpacker {
 /// `renameat2` / `unlinkat` 等の fd 相対・リンク非追従の操作だけで行う（作成後に親を symlink へ差し替えられても
 /// bundle 外に作用しない）。展開は非公開の名前で行い、成功後に [`CreatedRootfs::publish`] で最終の名前へ
 /// 改名する。Linux 以外（macOS 等の Unix・Windows）は fd 相対の操作が未実装で、経路を再解決する
-/// 後始末は差し替えで bundle 外を消しうるため、作成の前に `Unimplemented` で拒否する（fail-closed。何も作らないので展開物は残らない。REPAIR-3）。
+/// 後始末は差し替えで bundle 外を消しうるため、作成の前に `Unimplemented` で拒否する
+/// （fail-closed。何も作らないので展開物は残らない。REPAIR-3）。作った木には排他の `flock` を取り、`CreatedRootfs`
+/// が生きている間（公開後は状態作成まで）保持するので、回収側は生きている create を孤児と区別できる。
 #[derive(Debug)]
 pub(super) struct CreatedRootfs {
     path: PathBuf,
@@ -327,7 +286,7 @@ fn refuse() -> TraitError {
     )
 }
 
-/// 絶対期限で木の削除を止めた（REPAIR-5・#4239）。木は残る。
+/// 絶対期限で木の削除を止めた（REPAIR-5）。木は残る。
 #[cfg(target_os = "linux")]
 fn deadline_exceeded() -> TraitError {
     TraitError::new(
@@ -383,7 +342,7 @@ fn split_target(bundle: &Path, root_path: &Path) -> Result<Vec<std::ffi::OsStrin
 /// `check_rootfs` と同じ規則（`..`・ファイルシステムのルート・bundle 外の絶対指定・中間要素の
 /// symlink / junction を拒否）に加え、末尾が既に存在すれば `AlreadyExists` で拒否して利用者の既存データへ
 /// 展開しない。相対部分が空（rootfs が bundle そのもの）は拒否する。作成の前に、同じ親の下の持ち主のいない
-/// 展開途中の木を回収する（結果は [`CreatedRootfs::reclamation`]。#2379・OCI-7）。
+/// 展開途中の木を回収する（結果は [`CreatedRootfs::reclamation`]。OCI-7）。
 #[cfg(test)]
 pub(super) fn prepare_rootfs_target(
     bundle: &Path,
@@ -397,6 +356,20 @@ pub(super) type ReapHook<'a> = &'a dyn Fn(&dyn Fn() -> StagingReclamation) -> St
 
 /// [`prepare_rootfs_target`] の本体。`reap_hook` は回収の実処理（走査と再帰削除）を引数に取って呼ぶ関数で、
 /// 呼び出し元が計測区間で包める（その後の作成が失敗しても、回収の結果と所要時間を記録できる。REPAIR-4）。
+///
+/// 展開先の構造（OCI-7）: 展開先は core 専有のラッパー `.fandhe-unpack-<pid>-<seq>/`（0700・実効 uid 所有。
+/// 展開器には渡さない）とその子 `rootfs/` の 2 段で、イメージ（展開器）が所有者や mode を変えられるのは子だけ。
+/// rootful でイメージの `./` の項目が所有者を 0 以外へ変えても、回収が判定するラッパーは実効 uid
+/// 所有のまま回収できる。公開は子をラッパーから最終の名前へ `renameat2` で移し、空のラッパーを best effort
+/// で消す（消し損ねても次の回収が拾う）。ラッパーの名前が予約名なので `root.path` から子へは到達できない。
+/// bundle の親に書ける者は rootful では bundle の設定自体を握る信頼された主体で、
+/// 予約名の位置に他人が置いたディレクトリは所有者の照合で落ちる。
+/// 平らな構造の木（予約名の木そのものが展開先）が残っている場合、rootful で所有者が変わったものは
+/// `Unverified(Owner)` で観測できる。
+/// 作る側は作った直後に排他ロックを取り、`CreatedRootfs` が生きている間保持する（プロセスが落ちれば OS
+/// が外す）。`mkdir` からロックまでの間に回収側が空の新しい木を取ることがあり、
+/// 作る側はロックの失敗か開き直しの不一致を `Internal` で返し（後始末はしない。持ち主は回収側）、
+/// 再試行で成功する。
 pub(super) fn prepare_rootfs_target_with(
     bundle: &Path,
     root_path: &Path,
@@ -423,13 +396,26 @@ pub(super) fn prepare_rootfs_target_with(
     })
 }
 
-/// `root.path` の親の下に残った、持ち主のいない展開途中の木（`.fandhe-unpack-*`）を回収する（#2379・OCI-7）。
+/// `root.path` の親の下に残った、持ち主のいない展開途中の木（`.fandhe-unpack-*`）を回収する（OCI-7）。
 ///
 /// 起動時の照合（#2315 の配線。`reconcile_container_refs` と並べ、`StateStore::list` で列挙した bundle ごとに
 /// 呼ぶ想定。配線は未実装で、本関数は呼ばれるまで何も回収しない。REPAIR-3）の入口。生きている create
 /// （ロックを保持中の木）は壊さず、いつ呼んでもよい。経路検査は `prepare_rootfs_target` と同じで、
 /// 回収は固定した親の fd の下だけで行う。回収の失敗はエラーにせず結果へ記録する。
 /// Linux 以外は `Unimplemented`。
+///
+/// 展開の途中でプロセスが落ちると非公開の名前 `.fandhe-unpack-<pid>-<seq>` の木が残る
+/// （連番はプロセスごとに 0 から数えるため、PID が再利用されると次の create が `EEXIST` で止まる）。
+/// 回収は固定した親の fd の下で予約名（`^\.fandhe-unpack-[0-9]{1,10}-[0-9]{1,20}$`）の兄弟を調べ、
+/// 次の条件をすべて満たすものだけを消す: リンクでないディレクトリ・所有者が実効 uid・mode 0700・
+/// ロックが取れる（`WouldBlock` は生きているので残す）・ロック保持中に名前から開き直した実体が同じ（dev・ino）。
+/// どれかを確かめられなければ残す（OCI-7: 誤るときは余分に残す側だけ）。件数・深さ・走査数に上限を置き、
+/// ロックは `try_lock` だけで待たない。
+/// 既知の残り: ロックの無い旧来の木も「ロックが取れる」ため、名前・所有者・mode
+/// の条件を満たせば回収対象になる（予約名のため許容）。ロックはローカルのファイルシステムが前提で、NFS
+/// 等での意味は保証しない。mode は証拠にしない（userns の展開器はイメージの `./` の項目で展開先の root の mode
+/// を変えうる。所有者は実効 uid、権限が `SubordinateIds` なら subuid の範囲も受ける）。確かめられず残した木の理由は
+/// [`UnverifiedReason`] で観測できる。
 pub fn reap_stale_unpacks(
     bundle: &Path,
     root_path: &Path,
@@ -442,9 +428,9 @@ pub fn reap_stale_unpacks(
     imp::reap_stale(bundle, &parents, &HOST_PRIVILEGE)
 }
 
-/// [`reap_stale_unpacks`] に、結果の記録（REPAIR-4）を足したもの。起動時の照合用の入口（#2540）。
+/// [`reap_stale_unpacks`] に、結果の記録（REPAIR-4）を足したもの。起動時の照合用の入口。
 ///
-/// 回収の結果を `recorder` へ、従来の `image_rootfs_reap`（成功 / 失敗）に加え、残した木・消せなかった木・
+/// 回収の結果を `recorder` へ、`image_rootfs_reap`（成功 / 失敗）に加え、残した木・消せなかった木・
 /// 打ち切り・走査の失敗を **1 件ずつ** 失敗として記録する（`image_rootfs_reap_kept_unverified` 等）。
 /// `options` の権限が `SubordinateIds` なら、subuid 所有の木も userns の中で回収する（SEC-5）。
 /// `OpRecorder::snapshot` の失敗数が件数として読めるので、恒久に `Unverified` のまま残る木を見落とさない。
@@ -504,7 +490,7 @@ pub(super) fn record_staging_reclamation(
     }
 }
 
-/// 公開済みで状態の無い rootfs（孤児）の回収結果（REPAIR-4・#2540）。
+/// 公開済みで状態の無い rootfs（孤児）の回収結果（REPAIR-4）。
 // Linux 以外は孤児が生じず `NotPresent` しか構築されない。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,36 +509,34 @@ pub(super) enum OrphanReap {
     /// 回収を試みて削除に失敗した（一部が消えて残っていることがある）。
     Failed,
     /// 印の状態ルートの識別子が現在のストアと一致しない（別の状態ルートの木かもしれない）、印が識別子を持たない
-    /// （v2）、またはストアが状態ルートを示せないため残した（#2635・OCI-5。fail-closed）。
+    /// （v2）、またはストアが状態ルートを示せないため残した（OCI-5。fail-closed）。
     ForeignStateRoot,
 }
 
-/// `root.path` の最終の名前に公開済みの rootfs があり、状態を持たない孤児と確かめられれば消す（#2540・OCI-7）。
+/// `root.path` の最終の名前に公開済みの rootfs があり、状態を持たない孤児と確かめられれば消す（OCI-7）。
 ///
-/// 呼び出し元は `create_with_image` の展開先の作成の前。公開後・状態作成前のクラッシュ、delete が状態を
-/// 消した後の rootfs 削除の失敗、状態の喪失で残った木が、同じ bundle の次の create を `AlreadyExists` で
-/// 塞ぎ続けないようにする。消すのは次のすべてを満たすときだけで、どれかを確かめられなければ残す（OCI-7:
+/// 呼び出し元は `create_with_image` の展開先の作成の前。公開後・状態作成前のクラッシュ、delete が状態を消した後の
+/// rootfs 削除の失敗、状態の喪失で残った木が、同じ bundle の次の create を `AlreadyExists` で塞ぎ続けないようにする。
+/// 消すのは次のすべてを満たすときだけで、どれかを確かめられなければ残す（OCI-7:
 /// 誤るときは余分に残す側だけ）。
 ///
 /// 1. bundle の所有ロックを取れる（delete・通常の create の状態作成と排他。保持中は `Held`）
 /// 2. 最終の名前がリンクでないディレクトリで、親と同じマウント
 /// 3. 木のディレクトリの `flock` が取れる（`WouldBlock` は生きている create。`Alive`）
-/// 4. 印のファイルが v3 形式で、所有者が実効 uid・mode 0400・nlink 1・通常ファイル、かつ印の (dev, ino) が
-///    木の実体と一致する（`cp -a` での複製や利用者のデータを消さない）
-/// 5. 印の状態ルートの識別子（[`state_root_scope`]）が `store` の識別子と一致する。不一致・v2 の印・`store` が
-///    状態ルートを示せない（`host_state_root` が `None`）ときは消さず `ForeignStateRoot`（別の状態ルートの
-///    コンテナが使う rootfs を、`store` に見えないことを理由に孤児と取り違えない。#2635・OCI-5）
-/// 6. `store` の全レコードに、印のトークンを持つものも、同じ bundle を指すものも無い（一覧の失敗・打ち切りは
-///    確かめられないので残す）
+/// 4. 印のファイルが v3 形式で、所有者が実効 uid・mode 0400・nlink 1・通常ファイル、かつ印の (dev, ino)
+///    が木の実体と一致する（`cp -a` での複製や利用者のデータを消さない）
+/// 5. 印の状態ルートの識別子（[`state_root_scope`]）が `store` の識別子と一致する。不一致・v2 の印・`store`
+///    が状態ルートを示せない（`host_state_root` が `None`）ときは消さず `ForeignStateRoot`
+///    （別の状態ルートのコンテナが使う rootfs を、`store` に見えないことを理由に孤児と取り違えない。OCI-5）
+/// 6. `store` の全レコードに、印のトークンを持つものも、同じ bundle を指すものも無い（一覧の失敗・
+///    打ち切りは確かめられないので残す）
 ///
-/// 最上位が subuid 所有・0700 でホストの実効 uid から開けない木（`flock` 用の open が `EACCES`）は、権限が
-/// `SubordinateIds` のときだけ、3.〜6. を userns の子の中で評価する（親は先にストアを走査して結果だけを渡し、
-/// 子はロックを保持したまま照合から削除まで行う。#2769・`docs/design/image-rootfs-lifetime.md` 決定 H）。
-/// `HostEffectiveIds` では昇格せず `Unverified` で残す。
-///
-/// 別の状態ルート（`--root` 違い）のコンテナが同じ bundle の rootfs を共有する構成は支援しない。core 製の木に
-/// ついては 5. で消さずに残す。通常の create が core 製の木を `root.path` で採用した構成は検出できない
-/// （`docs/design/image-rootfs-lifetime.md`）。Linux 以外は常に `NotPresent`（作成が `Unimplemented`）。
+/// 最上位が subuid 所有・0700 でホストの実効 uid から開けない木（`flock` 用の open が `EACCES`）は、権限が `SubordinateIds`
+/// のときだけ、3.〜6. を userns の子の中で評価する（親は先にストアを走査して結果だけを渡し、
+/// 子はロックを保持したまま照合から削除まで行う。`docs/design/image-rootfs-lifetime.md` 決定 H）。`HostEffectiveIds`
+/// では昇格せず `Unverified` で残す。別の状態ルート（`--root` 違い）のコンテナが同じ bundle の rootfs
+/// を共有する構成は支援しない（core 製の木は 5. で残す。通常の create が core 製の木を `root.path`
+/// で採用した構成は検出できない。同文書）。Linux 以外は常に `NotPresent`。
 pub(super) fn reap_published_orphan(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -578,7 +562,7 @@ pub(super) fn reap_published_orphan(
     outcome
 }
 
-/// 状態ルートの識別子（印 v3 の 3 行目。#2635・OCI-5）。
+/// 状態ルートの識別子（印 v3 の 3 行目。OCI-5）。
 ///
 /// `store.host_state_root()` の絶対パスのバイト列の SHA-256 の先頭 128 bit を小文字 16 進 32 文字にしたもの。
 /// 印はコンテナの `/` から見えるため、生のパスは書かない。(dev, ino) でなくパスにしたのは、tmpfs の状態ルートが
@@ -610,7 +594,7 @@ impl CreatedRootfs {
         &self.path
     }
 
-    /// 作成の前に同じ親の下で回収した、持ち主のいない展開途中の木の結果（#2379・OCI-7）。
+    /// 作成の前に同じ親の下で回収した、持ち主のいない展開途中の木の結果（OCI-7）。
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn reclamation(&self) -> &StagingReclamation {
         &self.reclamation
@@ -632,7 +616,7 @@ impl CreatedRootfs {
     }
 
     /// [`Self::publish`] に権限を指定したもの。子 rootfs が subuid 所有で権限が `SubordinateIds` なら、改名を
-    /// userns の中で行う（rootless の `./` が root 以外の所有のとき。OCI-7・SEC-5・#2690）。
+    /// userns の中で行う（rootless の `./` が root 以外の所有のとき。OCI-7・SEC-5）。
     pub(super) fn publish_with(
         &mut self,
         privilege: &ImageRootfsPrivilege,
@@ -653,7 +637,7 @@ impl CreatedRootfs {
         imp::path_is_unpacked(path, &self.backing)
     }
 
-    /// 公開済みの rootfs を、状態レコードへ残す記録にする（契約 13。OCI-7・#2378）。
+    /// 公開済みの rootfs を、状態レコードへ残す記録にする（契約 13。OCI-7）。
     ///
     /// 経路は bundle 相対の正規化済みのもの、同一性は作成時に固定した実体の (dev, ino)。delete が
     /// [`remove_recorded_rootfs`] で「作ったときと同じ実体」だけを消すための印になる。Linux 以外は作成自体が
@@ -664,19 +648,19 @@ impl CreatedRootfs {
         ImageRootfsRecord::new(self.relative.clone(), dev, ino)?.with_token(token)
     }
 
-    /// 展開後・公開前に、作成世代を区別する所有トークンを rootfs 直下の印のファイルへ書く（OCI-7・#2378）。
+    /// 展開後・公開前に、作成世代を区別する所有トークンを rootfs 直下の印のファイルへ書く（OCI-7）。
     ///
     /// 展開済みの木に同名のファイルがあれば（イメージ由来の偽の印を採用しない）`AlreadyExists` で拒否する。
     ///
     /// `state_root_scope` は [`state_root_scope`] の識別子（印 v3 の 3 行目。`None` なら v2 を書き、孤児の回収は
-    /// この木を残す。#2635・OCI-5）。
+    /// この木を残す。OCI-5）。
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn seal(&mut self, state_root_scope: Option<&str>) -> Result<(), TraitError> {
         self.seal_with(state_root_scope, &HOST_PRIVILEGE)
     }
 
     /// [`Self::seal`] に権限を指定したもの。子 rootfs が subuid 所有で権限が `SubordinateIds` なら、印の書き込みを
-    /// userns の中で行う（OCI-7・SEC-5・#2690）。
+    /// userns の中で行う（OCI-7・SEC-5）。
     pub(super) fn seal_with(
         &mut self,
         state_root_scope: Option<&str>,
@@ -695,13 +679,13 @@ impl CreatedRootfs {
         self.remove_with(&HOST_PRIVILEGE)
     }
 
-    /// [`Self::remove`] に、木を消す権限を指定したもの（subuid 所有の木は userns の中で消す。SEC-5・#2540）。
+    /// [`Self::remove`] に、木を消す権限を指定したもの（subuid 所有の木は userns の中で消す。SEC-5）。
     pub(super) fn remove_with(self, privilege: &ImageRootfsPrivilege) -> Result<(), TraitError> {
         imp::remove(&self.path, self.backing, privilege)
     }
 }
 
-/// 状態レコードに記録された rootfs を消す（delete が状態削除の成功後に呼ぶ。OCI-7・OCI-5・#2378）。
+/// 状態レコードに記録された rootfs を消す（delete が状態削除の成功後に呼ぶ。OCI-7・OCI-5）。
 ///
 /// 呼び出し元は `oci_runtime::delete`。`bundle` はレコードの bundle、`rec` は create が記録した経路と実体の
 /// 同一性。bundle は作成時と同じく追従して開き、記録の経路は中間要素をリンク非追従の fd 相対で辿る。
@@ -716,11 +700,11 @@ pub(super) fn remove_recorded_rootfs(
     remove_recorded_rootfs_with(bundle, rec, &HOST_PRIVILEGE)
 }
 
-/// [`remove_recorded_rootfs`] に、木を消す権限を指定したもの（SEC-5・#2540）。
+/// [`remove_recorded_rootfs`] に、木を消す権限を指定したもの（SEC-5）。
 ///
 /// 記録の `ownership` が `SubordinateIds`（subuid 所有の inode を含む）なのに `privilege` が
 /// `HostEffectiveIds` のときは、ホストの ID では消せないので木に触れず `FailedPrecondition` で拒否する
-/// （部分削除で印だけ消える順序依存を避ける）。ホスト所有の記録は、権限に依らず従来どおりホストの ID で消す。
+/// （部分削除で印だけ消える順序依存を避ける）。ホスト所有の記録は、権限に依らずホストの ID で消す。
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn remove_recorded_rootfs_with(
     bundle: &Path,
@@ -730,11 +714,12 @@ pub(super) fn remove_recorded_rootfs_with(
     imp::remove_recorded(bundle, rec, privilege, None)
 }
 
-/// [`remove_recorded_rootfs`] の権限指定つきに、絶対期限を足したもの（REPAIR-5・OCI-7・CRI-5・#4239）。
+/// [`remove_recorded_rootfs`] の権限指定つきに、絶対期限を足したもの（REPAIR-5・OCI-7・CRI-5）。
 ///
 /// 木の走査はエントリごとに `deadline` を確かめ、過ぎていれば [`ErrorCode::Timeout`] で止まる（木は残り、
-/// 最上位の所有トークンの印は最後に消すため次の回収が木を見分けられる）。`None` は期限なし（従来どおり）。userns の子で消す経路（`SubordinateIds`）も、子が同じ期限で走査を止め、親の待ちの
-/// 上限も残り時間で頭打ちにする。呼び出し元は `oci_runtime::delete`（`DeleteOptions::with_deadline`）。
+/// 最上位の所有トークンの印は最後に消すため次の回収が木を見分けられる）。`None` は期限なし。
+/// userns の子で消す経路（`SubordinateIds`）も、子が同じ期限で走査を止め、親の待ちの上限も残り時間で頭打ちにする。
+/// 呼び出し元は `oci_runtime::delete`（`DeleteOptions::with_deadline`）。
 pub(super) fn remove_recorded_rootfs_until(
     bundle: &Path,
     rec: &ImageRootfsRecord,
@@ -783,7 +768,7 @@ mod imp {
     /// 非公開の展開先の名前の連番（同一プロセス内の衝突を避ける。別プロセスとは pid で分ける）。
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    /// 展開先のラッパー（予約名のディレクトリ）の下の、展開器に渡す子の名前（#2635）。
+    /// 展開先のラッパー（予約名のディレクトリ）の下の、展開器に渡す子の名前。
     ///
     /// ラッパーは core 専有（0700・実効 uid 所有）で展開器へ渡さない。イメージが所有者や mode を変えられるのは
     /// 子だけなので、回収側が判定するラッパーの所有者は崩れない。子の名前自体は予約名ではないが、ラッパーが予約名
@@ -810,7 +795,7 @@ mod imp {
         /// `seal` が書いた所有トークン（小文字 16 進 32 文字）。
         token: Option<String>,
         /// 展開先（子）のディレクトリ自体への排他の `flock`。公開後も状態作成まで保持し、孤児の回収から
-        /// 「持ち主あり」に見せる。プロセスが落ちれば OS が外す（#2379・OCI-7）。
+        /// 「持ち主あり」に見せる。プロセスが落ちれば OS が外す（OCI-7）。
         _lock: ExplicitUnlockFile,
         /// ラッパーへの排他の `flock`。展開途中の回収から「持ち主あり」に見せる。
         _wrapper_lock: ExplicitUnlockFile,
@@ -854,13 +839,13 @@ mod imp {
     pub(super) enum FinalizeRoute<'a> {
         /// ホストの実効 uid で行う。`foreign` は子が別 uid 所有（失敗時に明示エラーへ読み替える）。
         Host { foreign: bool },
-        /// 子プロセスの user namespace の中で行う（子が subuid 所有で、権限が `SubordinateIds`。#2690）。
+        /// 子プロセスの user namespace の中で行う（子が subuid 所有で、権限が `SubordinateIds`）。
         Userns(&'a SubordinateIdSource),
     }
 
-    /// 子 rootfs の所有者と権限から、seal / publish を行う場所を決める（純関数。OCI-7・SEC-5・#2690）。
+    /// 子 rootfs の所有者と権限から、seal / publish を行う場所を決める（純関数。OCI-7・SEC-5）。
     ///
-    /// 所有者が実効 uid または不明なら従来どおりホスト（fork しない）。別 uid 所有で権限が `SubordinateIds` のときだけ
+    /// 所有者が実効 uid または不明ならホスト（fork しない）。別 uid 所有で権限が `SubordinateIds` のときだけ
     /// userns の中で行う。`HostEffectiveIds` では暗黙に userns へ昇格せず、ホストで試して明示エラーで拒否する。
     pub(super) fn finalize_route<'a>(
         child_owner: Option<u32>,
@@ -923,7 +908,7 @@ mod imp {
 
     /// fd の指す rootfs の mode を一時的に補って印を書き、成功・失敗のどちらでも元の mode へ戻す。
     ///
-    /// ホストの `seal` と、userns の子（#2690）の両方が呼ぶ。展開器は rootfs 自身の mode を変えてよい（契約は
+    /// ホストの `seal` と、userns の子の両方が呼ぶ。展開器は rootfs 自身の mode を変えてよい（契約は
     /// 禁止していない）ので、所有者の write・search 権限が無いと印を作れず従来成功した create が失敗する
     /// 退行になる。`/proc/self/fd/N` は経路を再解決しない。
     fn write_marker_widened(dir: BorrowedFd<'_>, content: &str) -> Result<(), SealFailure> {
@@ -999,10 +984,10 @@ mod imp {
         WaitOther,
     }
 
-    /// 子プロセスの user namespace（User のみ・holder / mapper 方式。#2374）の中で `child` を実行し、終了コードを返す。
+    /// 子プロセスの user namespace（User のみ・holder / mapper 方式）の中で `child` を実行し、終了コードを返す。
     ///
-    /// seal / publish（#2690）の `run_in_userns`、削除の `userns_run`、孤児の回収の
-    /// `orphan_reap_in_userns`（#2769）が共有する骨格である（REPAIR-1）: 写像の入力の解決 → 計画 →
+    /// seal / publish の `run_in_userns`、削除の `userns_run`、孤児の回収の
+    /// `orphan_reap_in_userns` が共有する骨格である（REPAIR-1）: 写像の入力の解決 → 計画 →
     /// 単一スレッドの fork → 子で `isolate_rootless_subordinate`（失敗なら `CHILD_SETUP_FAILED`）→ `child()` →
     /// 期限つきの待ち。親は期限（写像の書き込みの最大 3 × 期限 + 5 秒 + `work_budget`）を超えたら kill して回収する
     /// （REPAIR-5）。呼び出しプロセスがマルチスレッドなら fork の検査が拒否する（CRI / tokio 経路の子プロセス方式の
@@ -1016,7 +1001,7 @@ mod imp {
     }
 
     /// 親の待ちの上限（写像の書き込みの最大 3 × `helper_timeout` + 5 秒 + `work_budget`）を、絶対期限
-    /// `deadline` の残り時間で頭打ちにする純関数（`None` は従来の上限のまま。REPAIR-5・#4239）。
+    /// `deadline` の残り時間で頭打ちにする純関数（`None` は上限のまま。REPAIR-5）。
     fn userns_wait_budget(
         helper_timeout: std::time::Duration,
         work_budget: std::time::Duration,
@@ -1028,7 +1013,7 @@ mod imp {
     }
 
     /// [`spawn_in_userns`] に絶対期限を足したもの。fork の前に期限が過ぎていれば子を作らず `Timeout`、
-    /// 過ぎていなければ待ち全体（セットアップを含む）を残り時間で頭打ちにする（#4239）。
+    /// 過ぎていなければ待ち全体（セットアップを含む）を残り時間で頭打ちにする。
     fn spawn_in_userns_until(
         source: &SubordinateIdSource,
         work_budget: std::time::Duration,
@@ -1121,8 +1106,8 @@ mod imp {
         }
         let token = new_token()?;
         // v2: 1 行目 = トークン、2 行目 = 木の作成時の `<dev>:<ino>`。複製（`cp -a`）は inode が新しくなり
-        // 2 行目が一致しないので、孤児の回収が利用者の複製を消さない（#2540）。
-        // v3（#2635）: 3 行目 = 状態ルートの識別子。別の状態ルートの木を孤児の回収が消さない（OCI-5）。
+        // 2 行目が一致しないので、孤児の回収が利用者の複製を消さない。
+        // v3: 3 行目 = 状態ルートの識別子。別の状態ルートの木を孤児の回収が消さない（OCI-5）。
         // 識別子が無いストアは v2 を書き、孤児の回収はその木を残す。
         let content = match scope {
             Some(scope) => format!("{token}\n{}:{}\n{scope}\n", b.identity.0, b.identity.1),
@@ -1133,7 +1118,7 @@ mod imp {
                 write_marker_widened(b.dir.as_fd(), &content).map_err(|f| f.into_error(foreign))?;
             }
             FinalizeRoute::Userns(source) => {
-                // 子が subuid 所有（#2690）。ホストの uid では mode の補完も印の作成もできないので、userns の中で
+                // 子が subuid 所有。ホストの uid では mode の補完も印の作成もできないので、userns の中で
                 // 行う。印はコンテナ 0 = ホストの実効 uid 所有・0400 で作られ、孤児の回収の厳格照合と整合する。
                 let dir = b.dir.as_fd();
                 let run = run_in_userns(source, || match write_marker_widened(dir, &content) {
@@ -1176,8 +1161,8 @@ mod imp {
         Ok(())
     }
 
-    /// 印のファイルの内容（#2378 の v1 = トークンのみ、#2540 の v2 = トークン + 作成時の (dev, ino)、
-    /// #2635 の v3 = v2 + 状態ルートの識別子）。
+    /// 印のファイルの内容（v1 = トークンのみ、v2 = トークン + 作成時の (dev, ino)、
+    /// v3 = v2 + 状態ルートの識別子）。
     pub(super) struct Marker {
         pub(super) token: String,
         /// v2 以降が持つ、木の作成時の実体の (dev, ino)。v1 は `None`。
@@ -1236,7 +1221,7 @@ mod imp {
     /// 固定した rootfs の fd 直下の印のファイルを読む（リンク非追従・通常ファイルのみ・FIFO で止まらない）。
     ///
     /// `strict` のときは、孤児の回収の証拠として所有者が実効 uid・mode 0400・nlink 1 も要求する
-    /// （利用者が置いた別のファイルを印と見なさない。#2540）。
+    /// （利用者が置いた別のファイルを印と見なさない）。
     fn read_marker(root: BorrowedFd<'_>, strict: bool) -> Option<Marker> {
         use std::io::Read;
         // 先に `O_PATH|O_NOFOLLOW` で実体を固定し、fstat で通常ファイルと確かめてから、固定済みの fd を
@@ -1322,7 +1307,7 @@ mod imp {
         }
     }
 
-    /// 子 rootfs を最終の名前へ `RENAME_NOREPLACE` で改名する。ホストと userns の子（#2690）の両方が呼ぶ。
+    /// 子 rootfs を最終の名前へ `RENAME_NOREPLACE` で改名する。ホストと userns の子の両方が呼ぶ。
     ///
     /// 別のディレクトリの下へ移すには、移すディレクトリ自身への write 権限が要る（`..` の付け替え。同じ親の下の
     /// 改名では要らなかった）。展開器は rootfs 自身の mode を変えてよい（例: 0555）ので、write が無ければ固定した
@@ -1411,7 +1396,7 @@ mod imp {
                 Err(f) => return Err(f.into_error()),
             },
             FinalizeRoute::Userns(source) => {
-                // 子が subuid 所有（#2690）。ホストの uid では mode の補完も改名もできないので userns の中で行う。
+                // 子が subuid 所有。ホストの uid では mode の補完も改名もできないので userns の中で行う。
                 // 子が触れるのは固定済みの fd と固定の 2 つの名前だけで、経路を再解決しない。
                 let run = run_in_userns(source, || match rename_widened(b) {
                     Ok(()) => PUB_RENAMED,
@@ -1594,7 +1579,7 @@ mod imp {
     /// mode は証拠にしない: userns の中の展開器はイメージの `./` の項目で展開先の root の mode を変えうる
     /// （例: 0755）ため、0700 を要求するとクラッシュした展開の木が恒久に `Unverified` になる。消すのは
     /// マウントを跨がずリンクも辿らない再帰削除なので、他人が足したハードリンクを消しても相手のデータは
-    /// 消えない（#2540）。
+    /// 消えない。
     fn reap_one(
         cur: BorrowedFd<'_>,
         name: &OsStr,
@@ -1628,7 +1613,7 @@ mod imp {
             Ok(lock) => lock,
             // 展開途中で落ちた subuid 所有の木は mode 0700 のことがあり、ホストの実効 uid では開けない
             // （EACCES）。権限が `SubordinateIds` なら、ロック取得・同一性の再確認・削除を userns の子の中で
-            // 続けて行う（子は固定済みの親 fd を継承し、ロックは子の終了まで保持される。#2540・SEC-5）。
+            // 続けて行う（子は固定済みの親 fd を継承し、ロックは子の終了まで保持される。SEC-5）。
             Err(e)
                 if e.raw_os_error() == Some(sys::EACCES)
                     && matches!(privilege, ImageRootfsPrivilege::SubordinateIds(_)) =>
@@ -1642,7 +1627,7 @@ mod imp {
             Err(std::fs::TryLockError::WouldBlock) => return Reap::Alive,
             Err(_) => return Reap::Unverified(UnverifiedReason::LockError),
         }
-        // close だけでは複製 fd が残る間ロックが外れないため、関数を出るとき明示 unlock する（#4492）。
+        // close だけでは複製 fd が残る間ロックが外れないため、関数を出るとき明示 unlock する。
         let _lock = ExplicitUnlockFile::new(lock);
         // ロックを保持したまま名前から開き直し、検査した実体と同じことを確かめる（差し替え・別の回収側の
         // 取り直しを弾く）。ロックはこの関数を出るまで保持する。
@@ -1685,10 +1670,10 @@ mod imp {
         Gone,
         Alive,
         Unverified,
-        /// 印の状態ルートの識別子が現在のストアと一致しない・無い（#2635）。
+        /// 印の状態ルートの識別子が現在のストアと一致しない・無い。
         ForeignStateRoot,
         /// ホストの実効 uid ではツリーを開けず（EACCES。subuid 所有・0700）ロックを取れなかった。木の
-        /// (dev, ino) を持つ。権限が `SubordinateIds` なら userns の子の中で続きを行う（#2769・SEC-5）。
+        /// (dev, ino) を持つ。権限が `SubordinateIds` なら userns の子の中で続きを行う（SEC-5）。
         LockDenied((u64, u64)),
         Orphan(Orphan),
     }
@@ -1704,7 +1689,7 @@ mod imp {
     enum MarkerVerdict {
         /// 印が無い・形式や所有者・mode が合わない・木の実体と一致しない。
         Unverified,
-        /// 印の状態ルートの識別子が現在のストアと一致しない・無い（#2635）。
+        /// 印の状態ルートの識別子が現在のストアと一致しない・無い。
         ForeignStateRoot,
     }
 
@@ -1713,7 +1698,7 @@ mod imp {
     ///
     /// 印は v2 以降（同一性つき）で、木の実体 `identity` と一致するものだけを証拠にする（v1 や複製された印は
     /// 残す）。状態ルートの識別子が `expected_scope` と一致する木だけを候補にする（別の状態ルートのコンテナが
-    /// 使う rootfs は、このストアの一覧に見えないだけで孤児ではない。v2・識別子の無いストアも残す。#2635）。
+    /// 使う rootfs は、このストアの一覧に見えないだけで孤児ではない。v2・識別子の無いストアも残す）。
     /// userns の子の中でも「所有者が実効 uid」の厳格照合は同じ意味を保つ: 補助の userns はコンテナ 0 を
     /// ホストの実効 uid に写すので、ホストの実効 uid 所有の印は uid 0 に見え、`geteuid` も 0 を返す。
     /// subuid 所有の偽の印は 1 以上（写像外なら overflowuid）に見えて拒否される。
@@ -1766,7 +1751,7 @@ mod imp {
             Err(std::fs::TryLockError::WouldBlock) => return Probe::Alive,
             Err(_) => return Probe::Unverified,
         }
-        // 取得後は明示 unlock の RAII で持つ（#4492）。
+        // 取得後は明示 unlock の RAII で持つ。
         let lock = ExplicitUnlockFile::new(lock);
         match sys::open_dir_path_nofollow(Some(cur), cname) {
             Ok(again) => match fstat(again.as_fd()) {
@@ -1807,7 +1792,7 @@ mod imp {
     /// 一覧の失敗・ページ数の上限超過・bundle の同一性を確かめられない場合は `None`（不明。呼び出し側は残す）。
     ///
     /// userns の子は `store` に触れない（`@lock` を持つファイルストアや plugin 実装に子の触れる範囲を
-    /// 広げない）ため、親がこの関数で先に走査し、結果だけを子へ渡す（#2769）。
+    /// 広げない）ため、親がこの関数で先に走査し、結果だけを子へ渡す。
     fn scan_store_refs(store: &dyn StateStore, bundle: &Path) -> Option<StoreRefs> {
         let bundle_meta = std::fs::metadata(bundle).ok()?;
         let page_size = std::num::NonZeroU32::new(ORPHAN_SCAN_PAGE_SIZE)?;
@@ -1879,7 +1864,7 @@ mod imp {
     }
 
     /// ホストの実効 uid ではロックを取れない subuid 所有・0700 の公開済みの木を、userns の子の中で
-    /// 孤児と確かめて回収する（#2769・OCI-7・SEC-5）。
+    /// 孤児と確かめて回収する（OCI-7・SEC-5）。
     ///
     /// 呼び出し元は `BundleLock` を保持している。親は先に `store` を走査して結果だけを子へ渡し、参照が
     /// ある・走査できないなら fork せずに残す。子は `lock_and_recheck` でロックを取り、そのまま保持して
@@ -1929,7 +1914,7 @@ mod imp {
         root_path: &Path,
         privilege: &ImageRootfsPrivilege,
     ) -> OrphanReap {
-        // 経路の検査エラーは後続の `prepare_rootfs_target_with` が従来どおり報告する。ここでは回収しない。
+        // 経路の検査エラーは後続の `prepare_rootfs_target_with` が報告する。ここでは回収しない。
         let Ok(parts) = super::split_target(bundle, root_path) else {
             return OrphanReap::NotPresent;
         };
@@ -1960,7 +1945,7 @@ mod imp {
             Probe::Alive => return OrphanReap::Alive,
             Probe::Unverified => return OrphanReap::Unverified,
             Probe::ForeignStateRoot => return OrphanReap::ForeignStateRoot,
-            // 暗黙に昇格しない: 権限が `SubordinateIds` のときだけ userns の子で続ける（#2769）。
+            // 暗黙に昇格しない: 権限が `SubordinateIds` のときだけ userns の子で続ける。
             Probe::LockDenied(identity) => {
                 return match privilege {
                     ImageRootfsPrivilege::SubordinateIds(source) => orphan_reap_in_userns(
@@ -2028,7 +2013,7 @@ mod imp {
             STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let wrapper_name = cstr(OsStr::new(&staging))?;
-        // 展開先の名前が回収側に取られた場合の失敗（後始末はしない。持ち主は回収側。#2379）。
+        // 展開先の名前が回収側に取られた場合の失敗（後始末はしない。持ち主は回収側）。
         let reclaimed_concurrently = || {
             TraitError::new(
                 ErrorCode::Internal,
@@ -2038,12 +2023,12 @@ mod imp {
         // 1 段目: core 専有のラッパー（展開器へは渡さない。回収側が判定する名前）。
         let (wrapper, wrapper_identity) = make_private_dir(cur.as_fd(), &wrapper_name)?;
         // ラッパー自体に排他ロックを取る。取れない・取った後に名前の実体が変わっていれば、直前に回収側が
-        // 空の木を取った（持ち主はその回収側）ので、後始末せず失敗する。再試行で成功する（#2379）。
+        // 空の木を取った（持ち主はその回収側）ので、後始末せず失敗する。再試行で成功する。
         let wrapper_lock = lock_dir(wrapper.as_fd())?;
         if !same_dir(cur.as_fd(), &wrapper_name, wrapper_identity) {
             return Err(reclaimed_concurrently());
         }
-        // 2 段目: 展開器に渡す子（#2635）。ラッパーのロックを保持しているので回収側は触れない。失敗はラッパーごと
+        // 2 段目: 展開器に渡す子。ラッパーのロックを保持しているので回収側は触れない。失敗はラッパーごと
         // 消す（まだ展開物は無い。空のラッパーと子だけ）。
         let child_name = cstr(OsStr::new(STAGING_CHILD))?;
         let cleanup_wrapper = |err: TraitError| {
@@ -2160,7 +2145,7 @@ mod imp {
     }
 
     /// 試験用: 保持中の 2 本のロック（子・ラッパー）の OFD を `try_clone` で複製する。fork した子や他スレッドの
-    /// `Command::spawn` が持つ複製 fd の代役（#4492）。
+    /// `Command::spawn` が持つ複製 fd の代役。
     #[cfg(test)]
     pub(super) fn duplicate_lock_files_for_test(b: &Backing) -> (File, File) {
         (
@@ -2202,7 +2187,7 @@ mod imp {
         remove_tree_priv_until(privilege, parent, name, identity, owner, None)
     }
 
-    /// [`remove_tree_priv`] に絶対期限を足したもの（`None` は期限なし。#4239）。
+    /// [`remove_tree_priv`] に絶対期限を足したもの（`None` は期限なし）。
     fn remove_tree_priv_until(
         privilege: &ImageRootfsPrivilege,
         parent: BorrowedFd<'_>,
@@ -2211,7 +2196,7 @@ mod imp {
         owner: Owner<'_>,
         deadline: Option<Instant>,
     ) -> Result<RecordedRootfsRemoval, TraitError> {
-        // 子の fork・木への書き込みの前に確かめる（過ぎていれば何もしない。#4239）。
+        // 子の fork・木への書き込みの前に確かめる（過ぎていれば何もしない）。
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(deadline_exceeded());
         }
@@ -2232,7 +2217,7 @@ mod imp {
     const CHILD_ALIVE: i32 = 14;
     const CHILD_LOCK_ERROR: i32 = 15;
     const CHILD_IDENTITY: i32 = 16;
-    /// 絶対期限で木の走査を止めた（#4239）。
+    /// 絶対期限で木の走査を止めた。
     const CHILD_TIMEOUT: i32 = 17;
 
     /// userns の子の結果（`lock_in_child` のときだけ `Alive` / `LockError` / `Identity` が出る）。
@@ -2244,11 +2229,11 @@ mod imp {
         Identity,
     }
 
-    /// subuid 所有の木を、子プロセスの user namespace の中で消す（SEC-5・CORE-6・#2540）。
+    /// subuid 所有の木を、子プロセスの user namespace の中で消す（SEC-5・CORE-6）。
     ///
     /// 子は呼び出し元が固定済みの親の fd・(dev, ino)・所有者照合をそのまま継承し（経路を再解決しないので
     /// TOCTOU の保証はホスト側と同じ）、`isolate_rootless_subordinate`（User namespace のみ。Mount は分けず
-    /// `mnt_id` の照合を保つ。holder / mapper 方式で呼び出し側は dumpable にならない。#2374）で
+    /// `mnt_id` の照合を保つ。holder / mapper 方式で呼び出し側は dumpable にならない）で
     /// コンテナ 0 → 自 euid の ns に入ってから `remove_tree_at` を呼び、固定の終了コードで結果を返して
     /// `_exit` する。親は期限つきで待ち、超えたら kill して回収する（REPAIR-5）。
     ///
@@ -2295,7 +2280,7 @@ mod imp {
     }
 
     /// userns の子の中で、`name` の木に `flock` を取り、名前から開き直した実体の (dev, ino) が `identity` と
-    /// 一致することを確かめる（ホストの uid では開けない 0700 の木用。#2540・#2769）。
+    /// 一致することを確かめる（ホストの uid では開けない 0700 の木用）。
     ///
     /// 削除の `lock_in_child` と孤児の回収の子が共有する。ホスト側の `reap_one` / `inspect_published` の
     /// ロック処理とは別に保つ（挙動の差があるため）。
@@ -2337,7 +2322,7 @@ mod imp {
         }
     }
 
-    /// 削除側の [`spawn_in_userns`] の失敗を、従来の文言・コードの [`TraitError`] へ写す（純関数）。
+    /// 削除側の [`spawn_in_userns`] の失敗を [`TraitError`] へ写す（純関数）。
     fn removal_spawn_error(e: UsernsSpawnError) -> TraitError {
         let unavailable = |code: ErrorCode| {
             TraitError::new(
@@ -2385,7 +2370,7 @@ mod imp {
         deadline: Option<Instant>,
     ) -> Result<UsernsOutcome, TraitError> {
         // 親の待ち全体（写像ヘルパー等のセットアップを含む）も絶対期限で頭打ちにし、子の走査も同じ期限で
-        // 止まる（#4239）。
+        // 止まる。
         let code = spawn_in_userns_until(source, USERNS_REMOVE_BUDGET, deadline, || {
             // ロックは子の終了（`_exit`）まで保持する。
             let _locked;
@@ -2445,7 +2430,7 @@ mod imp {
     }
 
     /// [`remove_tree_at`] に絶対期限を足したもの。木の走査はエントリごとに期限を確かめ、過ぎたら
-    /// [`ErrorCode::Timeout`] で止まる（REPAIR-5・#4239）。
+    /// [`ErrorCode::Timeout`] で止まる（REPAIR-5）。
     fn remove_tree_at_until(
         parent: BorrowedFd<'_>,
         name: &CString,
@@ -2453,7 +2438,7 @@ mod imp {
         owner: Owner<'_>,
         deadline: Option<Instant>,
     ) -> Result<RecordedRootfsRemoval, TraitError> {
-        // 所有トークン照合の一時的な chmod など、木に手を入れる前に確かめる（#4239）。
+        // 所有トークン照合の一時的な chmod など、木に手を入れる前に確かめる。
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(deadline_exceeded());
         }
@@ -2596,7 +2581,7 @@ mod imp {
                 .map_err(|_| remove_failed())?;
         }
         // 最上位の印のファイルは最後に消す。途中で失敗・期限切れになっても印が残り、次の孤児の回収が
-        // 木を見分けられる（#2540）。
+        // 木を見分けられる。
         let mut marker_deferred = false;
         for entry in std::fs::read_dir(&proc_path).map_err(|_| remove_failed())? {
             let entry = entry.map_err(|_| remove_failed())?;
@@ -2604,7 +2589,7 @@ mod imp {
             if *seen > CLEANUP_MAX_ENTRIES {
                 return Err(remove_failed());
             }
-            // 期限を過ぎたらここで止める。木と最上位の印は残り、再実行で続きから消せる（REPAIR-5・#4239）。
+            // 期限を過ぎたらここで止める。木と最上位の印は残り、再実行で続きから消せる（REPAIR-5）。
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(deadline_exceeded());
             }
@@ -2623,7 +2608,7 @@ mod imp {
             )?;
         }
         if marker_deferred {
-            // 印は最後に消す。ここで期限が過ぎていれば印を残す（次の回収が木を見分けられる。#4239）。
+            // 印は最後に消す。ここで期限が過ぎていれば印を残す（次の回収が木を見分けられる）。
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(deadline_exceeded());
             }
@@ -2840,8 +2825,8 @@ mod imp {
             }
         }
 
-        /// REPAIR-5・OCI-7（#4239）: 親の待ちの上限は、期限なしなら従来の `3 × helper + 5 秒 + work`、
-        /// 期限ありなら残り時間で頭打ち（残りが長ければ従来の上限、過ぎていれば 0）。
+        /// REPAIR-5・OCI-7: 親の待ちの上限は、期限なしなら `3 × helper + 5 秒 + work`、
+        /// 期限ありなら残り時間で頭打ち（残りが長ければ上限のまま、過ぎていれば 0）。
         #[test]
         fn repair5_4239_userns_wait_budget_is_capped_by_deadline() {
             use std::time::Duration;
@@ -2866,7 +2851,7 @@ mod imp {
             );
         }
 
-        /// REPAIR-5（#4239）: 期限が過ぎていれば、fork の前に `Timeout`（子は作らない）。
+        /// REPAIR-5: 期限が過ぎていれば、fork の前に `Timeout`（子は作らない）。
         #[test]
         fn repair5_4239_spawn_in_userns_expired_deadline_does_not_fork() {
             let ran = std::cell::Cell::new(false);
@@ -3098,7 +3083,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> (crate::scratch_root::ScratchDir, std::path::PathBuf) {
-        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         crate::test_support::scratch_child(&format!("fandhe-image-rootfs-{name}"), "d")
     }
 
@@ -3116,7 +3101,7 @@ mod tests {
         assert!(!c.is_unpacked_at(&b.join("p/rootfs")));
     }
 
-    /// OCI-7・REPAIR-5（#4492）: `CreatedRootfs` を drop すると、複製 fd（fork した子の代役）が残っていても
+    /// OCI-7・REPAIR-5: `CreatedRootfs` を drop すると、複製 fd（fork した子の代役）が残っていても
     /// 子とラッパーの `flock` が外れる。複製が残る間は、別の OFD の `try_lock` が `WouldBlock` になる陽性対照も固定する。
     #[cfg(target_os = "linux")]
     #[test]
@@ -3336,7 +3321,7 @@ mod tests {
         c.record().expect("record")
     }
 
-    /// OCI-7（#2378）: 展開器が rootfs 自身を 0555 にしても seal は印を書け、公開後の mode は展開器が
+    /// OCI-7: 展開器が rootfs 自身を 0555 にしても seal は印を書け、公開後の mode は展開器が
     /// 残したまま（0555）で、記録から消せる（削除側が mode を補って辿る）。
     #[cfg(target_os = "linux")]
     #[test]
@@ -3361,7 +3346,7 @@ mod tests {
         assert!(!b.join("rootfs").exists());
     }
 
-    /// OCI-7（#2378）: 展開器が rootfs 自身から所有者の search 権限まで外しても（0600・0000）、削除側は
+    /// OCI-7: 展開器が rootfs 自身から所有者の search 権限まで外しても（0600・0000）、削除側は
     /// 照合の前に権限を一時的に補うので、正しい記録なら消せる（印の検索が EACCES で拒否にならない）。
     #[cfg(target_os = "linux")]
     #[test]
@@ -3385,7 +3370,7 @@ mod tests {
         }
     }
 
-    /// OCI-7・SEC-1（#2378）: 照合のために補った権限は、照合が不一致（拒否）なら元の mode へ戻す。
+    /// OCI-7・SEC-1: 照合のために補った権限は、照合が不一致（拒否）なら元の mode へ戻す。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec1_remove_recorded_rootfs_restores_mode_on_token_mismatch() {
@@ -3415,7 +3400,7 @@ mod tests {
         assert!(!root.exists());
     }
 
-    /// REPAIR-5・OCI-7（#4239）: 期限が過ぎていると木の走査はエントリごとに `Timeout` で止まり、木と最上位の
+    /// REPAIR-5・OCI-7: 期限が過ぎていると木の走査はエントリごとに `Timeout` で止まり、木と最上位の
     /// 印は残る。期限を延ばして（`None`）再実行すると続きから消せる。
     #[cfg(target_os = "linux")]
     #[test]
@@ -3439,7 +3424,7 @@ mod tests {
         assert!(!root.exists());
     }
 
-    /// OCI-7・SEC-1（#2378）: 記録した rootfs を手で消して同名のディレクトリを作り直した（印が無い・別の印）
+    /// OCI-7・SEC-1: 記録した rootfs を手で消して同名のディレクトリを作り直した（印が無い・別の印）
     /// ときは、(dev, ino) が偶然一致しても消さない。利用者の新しいデータが残る。
     #[cfg(target_os = "linux")]
     #[test]
@@ -3475,7 +3460,7 @@ mod tests {
         assert!(root.join("user-data").exists());
     }
 
-    /// OCI-7・SEC-1（#2378）: トークンの無い旧記録は、実体が一致しても消さない（fail-closed）。
+    /// OCI-7・SEC-1: トークンの無い旧記録は、実体が一致しても消さない（fail-closed）。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec1_remove_recorded_rootfs_refuses_record_without_token() {
@@ -3494,7 +3479,7 @@ mod tests {
         );
     }
 
-    /// OCI-7（#2378）: 展開済みの木に同名の印のファイルがあれば（イメージ由来の偽の印）採用せず拒否する。
+    /// OCI-7: 展開済みの木に同名の印のファイルがあれば（イメージ由来の偽の印）採用せず拒否する。
     #[cfg(target_os = "linux")]
     #[test]
     fn oci7_seal_refuses_preexisting_marker() {
@@ -3803,7 +3788,7 @@ mod tests {
         std::fs::create_dir(b.join(".fandhe-unpack-99999999999-1")).expect("too long pid");
 
         let r = reap_stale_unpacks(&b, Path::new("rootfs")).expect("reap");
-        // mode 0755 の木は回収する（mode は証拠にしない。userns の展開器が root の mode を変えうる。#2540）。
+        // mode 0755 の木は回収する（mode は証拠にしない。userns の展開器が root の mode を変えうる）。
         assert_eq!(
             r.reclaimed,
             vec![std::ffi::OsString::from(".fandhe-unpack-3-3")]
@@ -3852,7 +3837,7 @@ mod tests {
 
     /// OCI-7・#2379: 別のプロセス（ここでは別の open file description）がロックを持つ木は生きていると
     /// 見なして消さず、ロックが外れたら次の回収で消える。
-    /// 保持者は明示 unlock で外す（#4541・REPAIR-12）。close だけでは、同じ試験バイナリの他の試験の
+    /// 保持者は明示 unlock で外す（REPAIR-12）。close だけでは、同じ試験バイナリの他の試験の
     /// fork・spawn の窓に複製 fd が残ると OFD のロックが外れず、待たない回収が `kept_alive` に倒れうる。
     #[cfg(target_os = "linux")]
     #[test]

@@ -1,135 +1,28 @@
 //! OCI Runtime の `start`（`process.args` の起動と Running への遷移。TASK-29.3・CORE-2・OCI-4）。
 //!
-//! # 役割と呼び出し元
+//! create（`create.rs`）が作った「Created・pid なし」の状態を入力に、
+//! bundle の `config.json` を再検証して [`LaunchSpec`] を組み立て、[`ProcessLauncher`] に起動を委ね、
+//! [`StateStore`] を Running（pid 付き）へ更新する。`ContainerRuntime` の実装は plugin 側に置く（PLUG-1）ため、
+//! `StateStore` と launcher は依存注入する。
 //!
-//! create（`create.rs`）が作った「Created・pid なし」の状態を入力に、bundle の `config.json` を
-//! 再検証して [`LaunchSpec`] を組み立て、[`ProcessLauncher`] に起動を委ね、[`StateStore`] を
-//! Running（pid 付き）へ更新する。将来の plugin 側 `ContainerRuntime::start` 実装・CLI が呼び出し元。
-//! `ContainerRuntime` の実装は plugin 側に置く（PLUG-1）ため、`StateStore` と launcher は依存注入する。
-//!
-//! # 処理順（固定）
-//!
+//! 処理順（固定）:
 //! 1. 状態取得（不在は `NotFound`。launcher は呼ばない）
 //! 2. `Created` 以外は `FailedPrecondition`（`ContainerRuntime::start` の契約）
 //! 3. `config.json` を**一度だけ**読み込んで検証する（create 後の書き換え = TOCTOU 対策。ダイジェスト保持は
-//!    `StateRecord` の拡張〔TASK-31・TASK-157.2 の領域〕を要するため採らない）。以後の検査と
-//!    [`LaunchSpec`] はすべてこの 1 回の読み込み結果から作り、`config.json` を読み直さない（読み直すと
-//!    検査した内容と起動する内容が食い違い得る）
-//! 4. 適用できない指定の fail-closed 拒否・args / env の上限検証・rootfs の fd 固定（下記）
-//! 5. 起動権の所有ロック（bundle ディレクトリの `flock`。`BundleLock`）を取得する。別プロセスの start の
-//!    launch が進行中なら `FailedPrecondition`。ロックは launch が終わるまで保持し、プロセスが終了すれば
-//!    カーネルが解放する（中断回復が所有プロセスの終了を確かめる手段。CORE-2）。続けて起動権の予約:
-//!    `StateStore::update` を revision 照合つきで呼び、Created を Running（pid なし）へ
-//!    原子的に遷移させる。別プロセスの同時 start はここで revision 不一致（`FailedPrecondition`）に
-//!    なり launch へ進めない（CORE-2）
-//! 6. launcher 起動（上限 [`StartTimeouts::launch`]）。失敗時は予約を Created へ戻す（戻せない場合は
-//!    `Internal` で伝える）。上限を超えたら待つのをやめて `Timeout` を返し、予約は残す（launch がまだ
-//!    進行中で、プロセスが後から現れ得るため Created へ戻さない）。後から返ってきた起動済みプロセスは
-//!    後始末スレッドが [`LaunchedProcess::terminate`]（上限 [`StartTimeouts::terminate`] を強制）で
-//!    kill・回収する。launch と後始末が終わるまでプロセス内の予約（`StartReservation`）も保持し、
-//!    同一プロセス内の start・回復を拒否する（進行中の launch との二重起動防止。CORE-2）
-//! 7. Running（pid 付き）へ状態更新。ハンドルが [`LaunchedProcess::launch_isolation`] を持てば、launch 時の分離の
-//!    記録も同じ 1 回の更新で `state.json` へ書く（SUP-6・#2007）。成功したら状態と起動済みプロセスのハンドル（[`StartedContainer`]）を
-//!    返し、監視・回収の責務を呼び出し元へ引き渡す（CORE-1）。更新に失敗した場合は起動済みプロセスを上限
-//!    [`StartTimeouts::terminate`] つきで終了し、予約を Created へ戻してから、元のエラーを返す。
-//!    終了にも失敗した・上限を超えた場合は、未記録プロセスが残り得ることを示す `Internal` を返し、
-//!    元のエラーで隠さない（予約は残す。REPAIR-5）
+//!    `StateRecord` の拡張〔TASK-31・TASK-157.2 の領域〕を要するため採らない）。以後の検査と [`LaunchSpec`] は
+//!    この 1 回の読み込み結果から作り、読み直さない（読み直すと検査した内容と起動する内容が食い違い得る）
+//! 4. 適用できない指定の fail-closed 拒否・args / env の上限検証・rootfs の fd 固定（3・4 は `build_spec_with_swap`）
+//! 5. 所有ロック（bundle の `flock`。`BundleLock`）の取得と、revision 照合つきの予約（Created → Running・pid なし。
+//!    `claim_inner`）
+//! 6. launcher 起動（上限 [`StartTimeouts::launch`]）。失敗は予約を Created へ戻し、
+//!    上限超過は `Timeout` で予約を残す（`launch_inner`）
+//! 7. Running（pid 付き）へ更新し、ハンドル（[`StartedContainer`]）を返して監視・回収の責務を渡す（CORE-1。`launch_inner`）
 //!
-//! # 時間上限の強制（REPAIR-5）
-//!
-//! launcher・起動済みプロセスへの呼び出し（launch・terminate・confirm_no_process）は、上限を引数で
-//! 実装へ渡したうえで、`call_bounded` が別スレッドで呼び、上限（＋実装自身の `Timeout` 応答を受け取る
-//! 猶予 [`LAUNCHER_REPLY_GRACE`]）を過ぎたら待つのをやめる。実装が上限を守らず戻らなくても start は
-//! 有限時間で戻る。上限超過後に戻った結果は後始末スレッドが処理する（起動済みプロセスなら terminate）。
-//! 例外として、launcher が [`LaunchMode::SelfBounded`] を宣言した場合（fork する本番 launcher。単一スレッドの
-//! 呼び出しを要求する）は、launch を呼び出しスレッドで直接呼ぶ。上限は launcher 自身が `timeout` から導き、
-//! start はこの呼び出しを強制しない（`SpawnFailed`・`TimedOut` の枝には到達しない）。予約・claim・解放・Running 記録は
-//! 同じ手順で行う（#1816）。
-//!
-//! start のプロセスが手順 5〜7 の間に異常終了すると Running・pid なしの予約だけが残る。この状態は
-//! `FailedPrecondition`（`start was interrupted` を含むメッセージ）で識別でき、
-//! [`recover_interrupted_start`] で Created へ戻せる（CORE-2）。回復は、手順 5 の所有ロックを取れる
-//! （＝所有プロセスが終了済みか launch が完了済み）ことと、launch 後・pid 記録前の中断では生きた
-//! プロセスが残り得るため launcher が生存プロセス無しを確認できたことの両方を条件とする（SEC-1）。
-//!
-//! 手順 1〜7 は同一 ID につきプロセス内でも排他する（並行 start の早期拒否。CORE-2）。プロセス間では、
-//! 手順 5 の所有ロック（launch の進行中を他プロセスから観測できる）と revision 照合（`StateStore` 実装が
-//! 更新を原子的に照合する契約）で排他する。
-//!
-//! # fail-closed の拒否（SEC-1・SEC-5・CORE-5・REPAIR-3）
-//!
-//! config パーサが解釈済みとする指定のうち、start 経路が現時点で適用できないものは黙って無視せず
-//! `Unimplemented` で拒否する（指定より強い権限・弱い分離での起動を防ぐ）。後続タスクが適用を
-//! 実装した時点で該当検査を外す。
-//!
-//! - （適用済み）`process.cwd` は pivot 直後に fd 起点で適用し、`process.user` の uid・gid と
-//!   `additionalGids` は launcher が user namespace の写像と照合して適用する（OCI-1・SEC-5・CORE-6・#2667）。
-//!   `additionalGids` の写像外・単一 ID 写像での指定は launcher が fork の前に拒否する
-//! - （適用済み）`root.readonly=true` は pivot 直後に rootfs の mount top へ `MOUNT_ATTR_RDONLY` を非再帰で足して適用する
-//!   （`mount_setattr`。`nodev` 等の既存属性を落とさず rootless でも成り立つ。`/proc`・`/dev` 系・tmpfs・bind は自分の属性のまま。
-//!   Landlock の規則も同じ実効値から決まる。実効値は config の値と起動オプション `--read-only` の OR で、狭める方向のみ。CLI-1・CORE-5・SEC-1・SUP-12・#2767・#2828）
-//! - launcher が端末対応を opt-in していない（`ProcessLauncher::supports_terminal` が `false`。既定）ときの `process.terminal: true`
-//!   （opt-in した本番 launcher は init の pty を割り当てて master を返す。CRI-6・SEC-1・#4070）
-//! - `mounts` のうち bind・`/sys` の sysfs（`SysfsMountSpec`。読み取り専用で供給する。#2020）・暗黙の供給済み項目
-//!   （`/proc`・`/dev`・`/dev/pts`・`/dev/shm` のうち許可表に一致するもの。何もせず読み飛ばす。launcher が
-//!   `ProcessLauncher::implicit_mount_supply` で供給を示す場合のみ。#2347 の A-2・#4717。launch の Landlock の
-//!   規則生成も読み飛ばす。#4718）以外の種類（`/dev/mqueue`・
-//!   `/sys/fs/cgroup`・許可表に無い tmpfs 等）・許可表に反する暗黙の項目・#1910 の拒否規則に反する bind（`BindMountSet`。検証済みの bind は
-//!   launcher が pivot 前に適用する。#1915。状態ルートとの重なりは字句・`canonicalize`・mountinfo の実体照合で検査する。`ro` の bind は root が書き込み可能でも受ける〔#1917。Landlock のルール生成へ検証済みの集合を渡す〕）
-//! - `linux.namespaces[].path` の指定のうち、`user` と `ipc` を組で指す以外（pod の user・ipc namespace への join だけを
-//!   受け、組に足す形で `network` の path も受ける。`NamespaceJoin` が fork の前に fd へ固定して所有者・種別・親子を検証し、
-//!   受理と拒否を監査に残す。pid・mount・uts 等の path、片方だけの path、network 単独の path は未実装。CRI-2・CORE-3・NET-3。
-//!   #2674・#2872）
-//! - `cgroup`・`time` namespace（exec の対応は PID/Mount/UTS/IPC/User のみ）。`network` は起動オプションの network モードとの
-//!   突き合わせ（`network_mode.rs` の D7 の表。NET-6・SEC-1・#3058）で、既定の `FromConfig` ではエントリありを `Unimplemented`(pod の user・ipc の path の組に足した network の path は `PodJoined`。#2872)
-//! - `linux.namespaces` に user namespace が無い（`process.user` がホストの uid として働いてしまう。
-//!   `PermissionDenied`。SEC-5）
-//! - `linux.namespaces` に IPC namespace が無い（ホストの IPC を共有する起動を防ぐ。共有の明示許可は
-//!   launcher の起動オプション〔`LaunchOptions` の `Host`。SUP-12・#2625〕だけで、config.json からは外せないため必須。`InvalidArgument`。SEC-1）
-//! - `linux.namespaces` に PID・mount・UTS namespace が無い（CORE-1 の最小分離〔PID/mount/UTS/IPC〕を
-//!   欠く起動を防ぐ。UTS は hostname 指定の有無にかかわらず必須で、無いとホストの hostname を共有・
-//!   変更し得る。`InvalidArgument`。SEC-1）
-//!
-//! 必須とする namespace は CORE-1 の最小分離（PID・mount・UTS・IPC）と user（SEC-5）。network は
-//! `FromConfig` で指定が無ければホストの network namespace を共有する NET-6 の host モードに当たり（ネットワーク分離は
-//! `NetworkPlugin`〔NET 系〕の担当）、指定があれば作成が未実装のため上記のとおり `Unimplemented`。起動オプションの
-//! `Host` / `Loopback` / `Attachable` との突き合わせは予約・fork の前に行う（`Loopback` の netns の実体は #3064 で実装済み。
-//! `Attachable` は `Loopback` と同じ行で、exec 直前の同期点が netns と user namespace を呼び出し側へ渡す点だけが違う。NET-9・#1939）。
-//! cgroup・time も作成が未実装で、指定が無ければ OCI の規定どおりランタイムの namespace を引き継ぐ
-//! （cgroup の分離・制限は TASK-32・CORE-3 の範囲。REPAIR-3: 未実装であることを明示する）。
-//! - `linux.uidMappings` / `gidMappings` が非空（`reject_config_id_mappings`。SEC-5・CORE-6・TASK-40。
-//!   写像は launcher が権限モデルから導く。#2240 で拒否を維持と決定済み〔2026-11-13・案 A〕。
-//!   `InvalidArgument`・固定文言。`docs/design/config-id-mappings.md`）
-//! - `linux.readonlyPaths` / `maskedPaths` が暗黙の `/dev`・`/dev/pts`・`/dev/shm` と同じか祖先を指す
-//!   （`InvalidArgument`。fork・予約より前。SEC-2・CORE-5・#2015。子孫は受ける）
-//!
-//! `process.args` / `process.env` は `exec::Entrypoint::new` と同じ上限（件数 4096・1 要素 131072 バイト・
-//! 合計 1 MiB。NUL 禁止・env は `KEY=VALUE`）を `LaunchSpec` 構築前に検証し、違反は `InvalidArgument`。
-//! `exec` は Linux 限定のため、値は本ファイルに複製し Linux では一致をテストで固定する。
-//!
-//! rootfs は検査後、`/` から bundle を経て rootfs までの全要素（祖先を含む）を直前の fd を起点に
-//! symlink 非追従（`O_PATH|O_DIRECTORY|O_NOFOLLOW`）で 1 要素ずつ開いて fd で固定し、その fd を
-//! `LaunchSpec` に載せる（`exec::mount_proc` と同じ `exec::open_dir_beneath` を再利用。検査から使用まで・
-//! 祖先の差し替え = TOCTOU を閉じる。SEC-1。`RootfsDir` 参照）。固定に失敗したら `PermissionDenied`
-//! （bundle 配下の差し替え）または `InvalidArgument`（bundle 自体や祖先に symlink がある。本番 launcher の
-//! `exec::prepare_rootfs` も `/` から同条件で辿るため先に拒否する。create は受理するため「create 成功・
-//! start 拒否」になる）。fd 相対の open は Linux にしか無いため、Linux 以外では固定段（予約の前）で
-//! `Unimplemented` を返し起動しない（fail-closed。本番 launcher も Linux のみ。CLI-1）。
-//!
-//! `process.args[0]` は空でなければ受ける: 絶対パス、名前（pivot 後に `PATH` で探索。#2314）、`/` を含む相対パス（pivot 後に
-//! `process.cwd` 起点で解決。`..` は拒否。#2432）。解決は exec 側の担当。コンテナパスはホスト OS 非依存に文字列で判定する
-//! （Windows でも `/bin/echo` を受理する。3 OS 一級対応）。
-//!
-//! # 到達範囲（REPAIR-3）
-//!
-//! 本関数は launcher の実装を知らない。`process.args` 等がそのまま launcher へ渡り、launcher の返した
-//! pid で Running へ遷移するところまでが本関数の責務である。本番の [`ProcessLauncher`]
-//! （`ProductionLauncher`。Linux。#1816）は実装済みで、制限ステージ（TASK-37〜39）を通した実プロセスの
-//! 起動は `tests/production_launcher.rs`（#1818。実機前提）で通している。supervisor の start 経路は呼び出しスレッドでの
-//! 直接 launch へ再構成済み（#1819）。restart の再 launch は supervisor が呼び出しスレッドで直接行う（#2043）。
-//!
-//! エラーメッセージは固定文言と静的なフィールドパスのみで、config の値や OS 依存の I/O エラー
-//! 文字列を含めない。
+//! 排他: 同一 ID はプロセス内でも排他し、プロセス間は手順 5 の所有ロックと revision 照合で排他する（CORE-2）。
+//! 手順 5〜7 の間に異常終了して残った予約は [`recover_interrupted_start`] で Created へ戻す（所有ロックを取れ、
+//! launcher が生存プロセス無しを確認できたときだけ。SEC-1）。時間上限（REPAIR-5）は `call_bounded`、
+//! 拒否の一覧（SEC-1・SEC-5・CORE-5・REPAIR-3）は `reject_unsupported_linux`・`build_spec_with_swap` の doc を参照する。
+//! エラーメッセージは固定文言と静的なフィールドパスのみで、config の値や OS 依存の I/O エラー文字列を含めない。
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -227,6 +120,11 @@ impl std::fmt::Debug for StartedContainer {
 /// 失敗は [`OciRuntimeError`]（`op` = start・内部エラーと同一の `code`・非ゼロの
 /// [`OciRuntimeError::exit_code`]）で返す。標準エラーへの書き出しと終了は呼び出し元の責務
 /// （ERR-2・TASK-96.2）。[`recover_interrupted_start`] は ERR-2 の 4 操作外のため `TraitError` のまま。
+///
+/// 到達範囲（REPAIR-3）: 本関数は launcher の実装を知らない。`process.args` 等がそのまま launcher へ渡り、launcher の
+/// 返した pid で Running へ遷移するところまでが責務。本番の [`ProcessLauncher`]（`ProductionLauncher`。Linux）が
+/// 制限ステージ（TASK-37〜39）を通して起こす実プロセスは `tests/production_launcher.rs`（実機前提）で通している。
+/// supervisor の start 経路と restart の再 launch は、呼び出しスレッドで直接 launch する。
 pub fn start(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -268,6 +166,11 @@ pub(super) enum Unbounded {
 /// 誰にも処理されずに捨てられることはない。実行スレッドが `call` の途中で panic した場合は結果が
 /// 無いまま上限を迎え `TimedOut` になる（結果が不明なので予約は残す側に倒す）。実装が永久に戻らない
 /// 場合、実行スレッドはプロセス終了まで残る（Rust にスレッドの強制停止は無い）が、呼び出し側は上限で戻る。
+///
+/// 呼び出し対象は launch・terminate・confirm_no_process で、上限は引数で実装へも渡す。実装が上限を守らず戻らなくても
+/// start は有限時間で戻り、上限超過後に戻った結果は後始末スレッドが処理する（起動済みプロセスなら terminate）。
+/// 例外として、launcher が [`LaunchMode::SelfBounded`] を宣言した場合（fork する本番 launcher。
+/// 単一スレッドの呼び出しを要求する）は、launch を呼び出しスレッドで直接呼ぶ（`launch_inner`）。
 pub(super) fn call_bounded<T, F, L>(limit: Duration, call: F, on_late: L) -> Result<T, Unbounded>
 where
     T: Send + 'static,
@@ -381,30 +284,23 @@ impl Drop for StartReservation {
 
 /// 中断された start の起動権予約（Running・pid なし）を Created へ戻す（CORE-2）。
 ///
-/// start は launch 前に状態を Running・pid なしへ更新して起動権を予約する。プロセスが launch 中に
-/// 異常終了すると予約だけが残り、次の start は `FailedPrecondition` で拒否される。本関数はその状態を
-/// revision 照合つきで Created へ戻す。Running・pid なし以外の状態は `FailedPrecondition`、不在は
-/// `NotFound`。
+/// start は launch 前に Running・pid なしへ更新して起動権を予約する。launch 中に異常終了すると予約だけが残り、次の
+/// start は `FailedPrecondition`（`start was interrupted` を含むメッセージ）で拒否される。本関数はその状態を
+/// revision 照合つきで Created へ戻す。Running・pid なし以外の状態は `FailedPrecondition`、不在は `NotFound`。
 ///
-/// 同一プロセス内の start とは排他する。launch が上限を超えて start が `Timeout` で戻った後も、その
-/// launch が終わり遅れて返ったプロセスの後始末が済むまでは予約が解放されず、本関数は
-/// `FailedPrecondition`（`container start is already in progress`）で拒否する（CORE-2）。
-///
-/// 別プロセスの start とは、起動権の所有ロック（bundle ディレクトリの `flock`。`BundleLock`）で排他する。
-/// start は予約の前にこのロックを取り、launch（上限超過後に続く分を含む）が終わるまで保持する。
-/// ロックはそのプロセスが終了するとカーネルが解放するため、本関数は呼び出し元の事前確認に依存せず、
-/// ロックを取れた場合（＝所有プロセスが終了済みか launch が完了済み）に限って回復へ進む。取れなければ
-/// `FailedPrecondition`（`container start is in progress in another process`）。Linux 以外はロックを
-/// 取れないため `Unimplemented`（fail-closed）。
-///
-/// launch 後・pid 記録前の中断では生きたプロセスが残り得るため、Created へ戻す前に
-/// [`ProcessLauncher::confirm_no_process_recorded`] で生存プロセスが無いことを確認する。レコードに記録された
-/// cgroup の配置を渡すため、別プロセスで起動した残存も確かめられる（#2011）。確認できない場合
-/// （既定実装を含む）はそのエラーを返して予約を残す（二重起動の防止。SEC-1・CORE-2）。
-///
-/// 確認の待ちは `timeouts.confirm()` まで（REPAIR-5。呼び出し境界で強制する）。超過したら `Timeout` を
-/// 返して予約を残す。上限超過後も確認が終わるまではプロセス内の予約を保持し、同一プロセス内の回復・
-/// start を `FailedPrecondition` で拒否する（遅れた確認が後続のプロセスを終了させないため。CORE-2）。
+/// - 同一プロセス内の start との排他: launch が上限を超えて start が `Timeout` で戻った後も、
+///   遅れて返ったプロセスの後始末が済むまで予約は解放されず、
+///   `FailedPrecondition`（`container start is already in progress`）で拒否する
+/// - 別プロセスの start との排他: 起動権の所有ロック（`BundleLock`）を取れた場合（＝所有プロセスが終了済みか launch
+///   が完了済み）に限って回復へ進む。取れなければ `FailedPrecondition`（`container start is in progress in another process`）。
+///   Linux 以外はロックを取れないため `Unimplemented`（fail-closed）
+/// - 生存確認: launch 後・pid 記録前の中断では生きたプロセスが残り得るため、Created へ戻す前に
+///   [`ProcessLauncher::confirm_no_process_recorded`] で確認する（記録された cgroup の配置を渡すので、
+///   別プロセスで起動した残存も確かめられる）。
+///   確認できない場合（既定実装を含む）はそのエラーを返して予約を残す（二重起動の防止。SEC-1・CORE-2）
+/// - 時間: 確認の待ちは `timeouts.confirm()` まで（REPAIR-5。呼び出し境界で強制する）。超過したら `Timeout`
+///   を返して予約を残し、確認が終わるまでプロセス内の予約を保持して同一プロセス内の回復・start を
+///   `FailedPrecondition` で拒否する（遅れた確認が後続のプロセスを終了させないため）
 pub fn recover_interrupted_start(
     store: &dyn StateStore,
     launcher: &Arc<dyn ProcessLauncher>,
@@ -665,6 +561,14 @@ pub fn launch_claimed(
     })
 }
 
+/// [`start`] の手順 1〜5（launch の前まで）。
+///
+/// 手順 5: 起動権の所有ロック（bundle ディレクトリの `flock`。`BundleLock`）を取得する。別プロセスの start の launch
+/// が進行中なら `FailedPrecondition`。ロックは launch が終わるまで保持し、
+/// プロセスが終了すればカーネルが解放する（中断回復が所有プロセスの終了を確かめる手段。CORE-2）。
+/// 続けて起動権の予約として、`StateStore::update` を revision 照合つきで呼び、
+/// Created を Running（pid なし）へ原子的に遷移させる。別プロセスの同時 start はここで revision
+/// 不一致（`FailedPrecondition`）になり launch へ進めない（CORE-2）。
 fn claim_inner(
     store: &dyn StateStore,
     launcher: &dyn ProcessLauncher,
@@ -681,7 +585,7 @@ fn claim_inner_with_swap(
     pin_swap: Option<&mut dyn FnMut()>,
 ) -> Result<ClaimedStart, TraitError> {
     // 要求の pod shm と launcher 側の指定が食い違えば、予約・fork の前に拒否する(欄を黙って無視しない。
-    // CRI-2・CORE-3・SEC-1・#4823)。`None` は従来どおり通す。
+    // CRI-2・CORE-3・SEC-1・#4823)。`None` は通す。
     if let Some(want) = req.pod_shm()
         && launcher.pod_shm_source() != Some(want)
     {
@@ -690,9 +594,9 @@ fn claim_inner_with_swap(
             "the requested pod shm does not match the launcher's pod shm",
         ));
     }
-    // pid の TARGET も同様（launcher に固定済みの対象が無ければ拒否。逆は pod_shm と同じく通す。CRI-2・#4820）。
+    // pid の TARGET も同様（launcher に固定済みの対象が無ければ拒否。逆は pod_shm と同じく通す。CRI-2）。
     // `PinnedPidTarget` は ID を持たないため有無だけを見る。対象の同一性は supervisor の resolve が状態記録と
-    // launch pidfd で固定する（#4819）。
+    // launch pidfd で固定する。
     if req.pid_target().is_some() && launcher.pid_target().is_none() {
         return Err(TraitError::new(
             ErrorCode::FailedPrecondition,
@@ -741,6 +645,21 @@ fn claim_inner_with_swap(
     })
 }
 
+/// [`start`] の手順 6・7（launch と Running への更新。REPAIR-5・CORE-1・CORE-2）。
+///
+/// - 手順 6: launcher 起動（上限 [`StartTimeouts::launch`]）。失敗時は予約を Created へ戻す（戻せない場合は `Internal`）。
+///   上限を超えたら待つのをやめて `Timeout` を返し、予約は残す（launch がまだ進行中で、
+///   プロセスが後から現れ得るため Created へ戻さない）
+/// - 後始末: 後から返ってきた起動済みプロセスは後始末スレッドが [`LaunchedProcess::terminate`]（上限
+///   [`StartTimeouts::terminate`] を強制）で kill・回収する。launch と後始末が終わるまでプロセス内の予約
+///   （`StartReservation`）も保持し、同一プロセス内の start・回復を拒否する（進行中の launch との二重起動防止）
+/// - `SelfBounded` の launcher: 上限は launcher 自身が `timeout` から導き、start はこの呼び出しを強制しない（`SpawnFailed`・
+///   `TimedOut` の枝には到達しない）。予約・claim・解放・Running 記録は同じ手順で行う
+/// - 手順 7: Running（pid 付き）へ状態更新。ハンドルが [`LaunchedProcess::launch_isolation`] を持てば、launch
+///   時の分離の記録も同じ 1 回の更新で `state.json` へ書く（SUP-6）。更新に失敗した場合は起動済みプロセスを上限
+///   [`StartTimeouts::terminate`] つきで終了し、予約を Created へ戻してから、元のエラーを返す
+/// - 終了にも失敗した・上限を超えた場合は、未記録プロセスが残り得ることを示す `Internal` を返し、
+///   元のエラーで隠さない（予約は残す）
 fn launch_inner(
     store: &dyn StateStore,
     launcher: &Arc<dyn ProcessLauncher>,
@@ -803,9 +722,9 @@ fn launch_inner(
     };
 
     let running = ContainerStatus::running(id.clone(), Some(process.pid()));
-    // launch が確定した分離の記録は Running の記録と同じ 1 回の update で書く(exec の根拠。SUP-6・CORE-5・#2007)。
+    // launch が確定した分離の記録は Running の記録と同じ 1 回の update で書く(exec の根拠。SUP-6・CORE-5)。
     // 記録を持たない launcher(偽の実装・Linux 以外)では付けず Inherit のままにする(契約 12)。start は Created からの
-    // 初回 launch で引き継ぐ前の値は常に None のため、消去と等価。restart の再 launch は Clear を使う(#2238)。
+    // 初回 launch で引き継ぐ前の値は常に None のため、消去と等価。restart の再 launch は Clear を使う。
     // 本番 launcher は記録を作れなければ launch 自体が失敗するため、ここへ記録なしの Running は届かない。
     let mut running_update = UpdateStateRequest::new(running, claimed.revision());
     if let Some(isolation) = process.launch_isolation() {
@@ -957,6 +876,25 @@ fn build_spec(
 
 /// `build_spec`（試験用の薄い入口）の本体。start の本番経路（`claim_inner_with_swap`）が呼ぶ。
 /// `pin_swap` は rootfs の固定の直前に呼ぶ試験専用の差し込み（本番は `None`。#2623）。
+///
+/// 拒否と適用（SEC-1・SEC-5・CORE-5・REPAIR-3。`linux` の指定の拒否は `reject_unsupported_linux`）:
+/// - 適用済み: `process.cwd`（pivot 直後に fd 起点で適用）と、`process.user` の uid・gid・`additionalGids`（launcher が user namespace
+///   の写像と照合して適用。写像外・単一 ID 写像での指定は launcher が fork の前に拒否。OCI-1・SEC-5・CORE-6）
+/// - 適用済み: `root.readonly=true`（pivot 直後に rootfs の mount top へ `MOUNT_ATTR_RDONLY` を非再帰で足す。`mount_setattr`。`nodev`
+///   等の既存属性を落とさず rootless でも成り立つ。`/proc`・`/dev` 系・tmpfs・bind は自分の属性のまま。Landlock
+///   の規則も同じ実効値から決まる。実効値は config の値と起動オプション `--read-only` の OR で、狭める方向のみ。
+///   CLI-1・CORE-5・SEC-1・SUP-12）
+/// - `process.terminal: true`: launcher が端末対応を opt-in していない（`ProcessLauncher::supports_terminal` が `false`。
+///   既定）ときの指定を拒否する（opt-in した本番 launcher は init の pty を割り当てて master を返す。CRI-6・SEC-1）
+/// - `linux.namespaces`: user が無ければ `PermissionDenied`（`process.user` がホストの uid として働くため。SEC-5）。PID・mount・UTS・
+///   IPC が無ければ `InvalidArgument`（CORE-1 の最小分離を欠く起動を防ぐ。UTS は hostname 指定の有無にかかわらず必須。IPC
+///   の共有の明示許可は launcher の起動オプション〔`LaunchOptions` の `Host`。SUP-12〕だけで、config.json からは外せない。
+///   SEC-1）
+/// - `process.args[0]`: 空でなければ受ける（絶対パス・名前〔pivot 後に `PATH` で探索〕・`/` を含む相対パス〔pivot 後に
+///   `process.cwd` 起点で解決。`..` は拒否〕）。解決は exec 側の担当。コンテナパスはホスト OS 非依存に文字列で
+///   判定する（Windows でも `/bin/echo` を受理する。3 OS 一級対応）
+/// - `mounts[]`: bind（`validate_bind_mounts`）・`/sys` の sysfs（`SysfsMountSpec`。読み取り専用で供給する）・暗黙の
+///   供給済み項目だけを受け、他の種類（config.json の tmpfs を含む）は拒否する
 fn build_spec_with_swap(
     bundle: &Path,
     id: &ContainerId,
@@ -977,9 +915,9 @@ fn build_spec_with_swap(
         )
     })?;
 
-    // 絶対パス、`/` を含まない名前(pivot 後に `process.env` の `PATH` で解決する。OCI-1・#2314。`PATH` の有無は
+    // 絶対パス、`/` を含まない名前(pivot 後に `process.env` の `PATH` で解決する。OCI-1。`PATH` の有無は
     // launcher の fork 前の検証で見る)、`/` を含む相対パス(pivot と cwd の適用後に cwd 起点で解決する。OCI-1・
-    // OCI-4・#2432。`..` 等の字句検証は launcher の `Entrypoint::cwd_relative`)のいずれでもよい。ここでは空だけ拒否する。
+    // OCI-4。`..` 等の字句検証は launcher の `Entrypoint::cwd_relative`)のいずれでもよい。ここでは空だけ拒否する。
     let first_is_usable = process.args().first().is_some_and(|a| !a.is_empty());
     if !first_is_usable {
         return Err(TraitError::new(
@@ -998,9 +936,9 @@ fn build_spec_with_swap(
             "process.cwd must be a normalized absolute path without .. components",
         )
     })?;
-    // uid・gid・補助グループは launcher が写像と照合して適用する（SEC-5・#2667）。
+    // uid・gid・補助グループは launcher が写像と照合して適用する（SEC-5）。
     // 端末つき起動は launcher が opt-in(`supports_terminal`)しているときだけ受ける。既定は拒否(fail-closed。
-    // CRI-6・SEC-1・#4070)。
+    // CRI-6・SEC-1)。
     let terminal = process.terminal();
     if terminal && !launcher.supports_terminal() {
         return Err(unsupported("process.terminal"));
@@ -1018,7 +956,7 @@ fn build_spec_with_swap(
         ));
     }
     // path の形(pod の user・ipc の組と任意の net)は I/O なしの純粋関数で先に決め、network の突き合わせへ渡す(#2872)。
-    // 形の誤りは突き合わせの拒否(従来の `InvalidArgument` / `Unimplemented`)より後に返し、既存の判定順を変えない。
+    // 形の誤りは突き合わせの拒否(`InvalidArgument` / `Unimplemented`)より後に返し、判定順を保つ。
     let join_paths = NamespaceJoin::paths_of(&config);
     let pod_net_join = matches!(&join_paths, Ok(Some(p)) if p.net.is_some());
     let network = reconcile_network(&config, network_mode, pod_net_join)?;
@@ -1087,7 +1025,7 @@ fn build_spec_with_swap(
     if let Some(swap) = pin_swap {
         swap();
     }
-    // 違反の理由（`RootfsPinError::violation`）は launcher の拒否の記録先へ記録する（#2623・#1702）。
+    // 違反の理由（`RootfsPinError::violation`）は launcher の拒否の記録先へ記録する。
     let rootfs_dir = pin_rootfs_audited(bundle, &rootfs, id, launcher)?;
     // pod の user・ipc namespace への join（`linux.namespaces[].path`）。path を 1 回だけ開いて fd へ固定し、
     // 所有者・種別・親子関係を fork の前に検証する（失敗してもプロセスのいない Running を残さない。#2674）。
@@ -1129,7 +1067,7 @@ fn build_spec_with_swap(
 }
 
 /// pod の namespace join を固定し、素性検査の結果（受理と拒否）を launcher の拒否の記録先へ記録する
-/// （SEC-4・SEC-1・SEC-5・CORE-3・NET-3・#2674・#2872）。
+/// （SEC-4・SEC-1・SEC-5・CORE-3・NET-3）。
 ///
 /// 記録は層 `pod_namespace_join`・閉じた語彙の結果（[`PodNamespaceJoinOutcome`](crate::audit_log::PodNamespaceJoinOutcome)）で、
 /// パス・pid・inode は載せない（型で持たない）。受理は素性検査の受理（fork の前）に 1 件で、後段の launch の失敗は別の記録。
@@ -1234,11 +1172,20 @@ fn pin_netns_join_audited(
 
 /// rootfs を固定し、検証後の差し替えによる違反（`RootfsPinError::violation`）なら launcher の拒否の記録先
 /// （[`ProcessLauncher::rejection_audit_sink`]）へ層 `mount`・パスなし・理由コードつきの 1 件を残す
-/// （SEC-4・SEC-1・#2623・#1702）。
+/// （SEC-4・SEC-1）。
 ///
 /// 違反を伴わない失敗（I/O エラー・bundle 自体や祖先の差し替え）は記録しない。記録の成否で拒否は覆さない
 /// （bind・sysfs の拒否と同じ）。本番の supervisor では作業スレッドから呼ばれ、記録先は制御チャネルの
 /// 監査 relay（閉じた表の理由として運ぶ。`audit_log::control_relay`）。非 Linux は rootfs を固定できず違反も起きない。
+///
+/// 固定: `/` から bundle を経て rootfs までの全要素（祖先を含む）を、直前の fd を起点に symlink
+/// 非追従（`O_PATH|O_DIRECTORY|O_NOFOLLOW`）で 1 要素ずつ開いて fd で固定し、その fd を `LaunchSpec` に載せる（`exec::mount_proc`
+/// と同じ `exec::open_dir_beneath` を再利用。検査から使用まで・祖先の差し替え = TOCTOU を閉じる。SEC-1。`RootfsDir`
+/// 参照）。
+/// 失敗: `PermissionDenied`（bundle 配下の差し替え）または `InvalidArgument`（bundle 自体や祖先に symlink がある。本番 launcher
+/// の `exec::prepare_rootfs` も `/` から同条件で辿るため先に拒否する。create は受理するため「create 成功・start
+/// 拒否」になる）。fd 相対の open は Linux にしか無いため、Linux 以外では固定段（予約の前）で `Unimplemented`
+/// を返し起動しない（fail-closed。本番 launcher も Linux のみ。CLI-1）。
 fn pin_rootfs_audited(
     bundle: &Path,
     rootfs: &Path,
@@ -1259,10 +1206,10 @@ fn pin_rootfs_audited(
     })
 }
 
-/// `mounts[]` を検証済みの bind mount 集合へ変換する（TASK-29 追補・#1915・OCI-4・CORE-5・SEC-1・SEC-4）。
+/// `mounts[]` を検証済みの bind mount 集合へ変換する（TASK-29 追補・OCI-4・CORE-5・SEC-1・SEC-4）。
 ///
 /// 先に暗黙の供給済み項目（`/proc`・`/dev`・`/dev/pts`・`/dev/shm`）を launcher の供給
-/// （[`ProcessLauncher::implicit_mount_supply`]）の許可表で照合し、一致した項目は読み飛ばす（違えば拒否。#4717）。
+/// （[`ProcessLauncher::implicit_mount_supply`]）の許可表で照合し、一致した項目は読み飛ばす（違えば拒否）。
 /// 種類・オプション・元の字句（`BindMountSet::from_mounts_accepting`）、元が rootfs・bundle と同一またはその祖先で
 /// ないこと、`linux.readonlyPaths` / `maskedPaths` と宛先が重ならないことを検査する。いずれも fork の前に
 /// 終わる純粋な字句検査で、実体の照合は適用の段（`exec::mount_binds`）が担う。拒否は launcher の監査 sink
@@ -1274,6 +1221,10 @@ fn pin_rootfs_audited(
 ///
 /// 検査と適用の間の差し替え（TOCTOU）に備え、検査した状態ルートの実体（`major:minor` と FS 内パス）を
 /// 集合へ持たせる。適用の段（`exec::mount_binds`）が、固定した元と配下のマウントに対して毎回照合する（SEC-1）。
+///
+/// 暗黙の供給済み項目（A-2）を受けるのは、launcher が `ProcessLauncher::implicit_mount_supply` で供給を示す場合のみ（launch の
+/// Landlock の規則生成も読み飛ばす）。許可表に無い種類（`/dev/mqueue`・`/sys/fs/cgroup`・tmpfs 等）は拒否する。
+/// `ro` の bind は root が書き込み可能でも受ける（Landlock のルール生成へ検証済みの集合を渡す）。
 fn validate_bind_mounts(
     config: &OciConfig,
     bundle: &Path,
@@ -1291,7 +1242,7 @@ fn validate_bind_mounts(
         TraitError::new(code, message)
     };
     // 暗黙の供給済み項目（`/proc`・`/dev` 系）を bind の検証より先に許可表で照合し、受けた項目は何もせず読み飛ばす
-    // （config の値で載せ直さない。#2347 の A-2・#4717）。供給を示さない launcher では何も受けず、従来どおり拒否する。
+    // （config の値で載せ直さない）。供給を示さない launcher では何も受けず拒否する。
     let accepted = check_implicit_mounts(config.mounts(), launcher.implicit_mount_supply())
         .map_err(|err| {
             if let Some(sink) = launcher.rejection_audit_sink() {
@@ -1448,12 +1399,12 @@ fn source_reaches_protected(
         })
 }
 
-/// 保護対象（状態ルートと配下の子マウント）ごとの `ProtectedFsRoot` を作る（SEC-1・#1915）。
+/// 保護対象（状態ルートと配下の子マウント）ごとの `ProtectedFsRoot` を作る（SEC-1）。
 ///
 /// 状態ファイルのハードリンクは、適用の段が毎回走査し直す。走査は保護対象ごとに自分のマウントの木に限り、別の FS の
 /// マウントポイントへは降りない（他の FS 上のリンクのせいで無関係な FS 上のディレクトリ元を誤って拒否しない）。
 /// 子マウントは自分のマウントポイントを走査根にする。同じマウントポイントに複数のマウントが重なるなど、走査で
-/// 実体を確定できないもの（祖先の overmount で隠れた子を含む。#2823）は「リンクあり」に固定する（fail-closed）。
+/// 実体を確定できないもの（祖先の overmount で隠れた子を含む）は「リンクあり」に固定する（fail-closed）。
 fn build_protected_roots(
     state_id: &FsIdentity,
     state_real: &str,
@@ -1535,10 +1486,10 @@ fn lexical_abs(path: &Path) -> Option<String> {
 const CONSOLE_DESTINATION: &str = "/dev/console";
 
 /// 保護パス（`linux.readonlyPaths` / `maskedPaths`）が暗黙の `/dev` 系マウントと同じか祖先を指す config を、
-/// fork・予約より前に `InvalidArgument` で拒否する（SEC-2・CORE-5・OCI-4・TASK-29 追補・#2015）。
+/// fork・予約より前に `InvalidArgument` で拒否する（SEC-2・CORE-5・OCI-4・TASK-29 追補）。
 ///
 /// 同じパスか祖先を指すと、覆い・読み取り専用化で最上位のマウントが入れ替わるか覆いの下に隠れ、暗黙のマウントが
-/// 期待する fs 種別・識別子（#1609・#2071）が崩れる。本番 launcher では Landlock 段の照合（#2071）が fork 後に
+/// 期待する fs 種別・識別子が崩れる。本番 launcher では Landlock 段の照合が fork 後に
 /// `FailedPrecondition` で止めるが、拒否が遅く理由が分かりにくいうえ、exec の再適用（SUP-6）は照合しない。
 /// ここで入口に前倒しして閉じる。子孫（`/dev/null` 等）は最上位のマウントを変えないため受ける。
 /// 比較は要素単位で、字面だけが似たパス（`/devices`）は祖先ではない。`mounts[]` との衝突
@@ -1594,8 +1545,8 @@ fn is_same_or_ancestor(candidate: &str, target: &str) -> bool {
 /// `start` の fork・予約より前に呼ばれる。ID 写像は launcher が権限モデルから導く（`RootlessSingleId` は
 /// 呼び出し側の euid / egid の単一写像、`RootlessSubordinateIds` は `/etc/subuid`・`/etc/subgid` の範囲写像）ため、
 /// config 指定を受けると SEC-5（コンテナ内 root をホストの非特権 UID へ写す）の契約を迂回しうる。
-/// 拒否の維持は #2240 で決定済み（2026-11-13・案 A。SEC-5・CORE-6・TASK-40・MS-2。
-/// `docs/design/config-id-mappings.md`）。config の誤りであり脱出の試行ではないため監査には記録しない。
+/// 拒否は決定済み（SEC-5・CORE-6・TASK-40・MS-2。`docs/design/config-id-mappings.md`）。
+/// config の誤りであり脱出の試行ではないため監査には記録しない。
 fn reject_config_id_mappings(config: &OciConfig) -> Result<(), TraitError> {
     if !config.uid_mappings().is_empty() || !config.gid_mappings().is_empty() {
         return Err(TraitError::new(
@@ -1606,6 +1557,21 @@ fn reject_config_id_mappings(config: &OciConfig) -> Result<(), TraitError> {
     Ok(())
 }
 
+/// start 経路が適用できない `linux` の指定を `Unimplemented` で拒否する（SEC-1・SEC-5・CORE-5・REPAIR-3）。
+///
+/// 黙って無視せず、指定より強い権限・弱い分離での起動を防ぐ。
+/// 後続タスクが適用を実装した時点で該当検査を外す。
+/// - `linux.namespaces[].path`: `NamespaceJoin::paths_of` が形を検査する。`user` と `ipc` を組で指す形だけを受け（pod の join。
+///   `NamespaceJoin` が fork の前に fd へ固定して所有者・種別・親子を検証し、受理と拒否を監査に残す）、`network`・
+///   `pid`・`uts` の path は組に足す形だけ受ける。他の種別の path・片方だけの path・network 等の単独の path
+///   は未実装（CRI-2・CORE-3・NET-3）
+/// - `cgroup`・`time` namespace: exec の対応は PID/Mount/UTS/IPC/User のみ。指定が無ければ OCI の規定どおりランタイムの namespace
+///   を引き継ぐ（cgroup の分離・制限は TASK-32・CORE-3 の範囲）
+/// - `network`: 起動オプションの network モードとの突き合わせ（`network_mode.rs` の D7 の表。NET-6・SEC-1）で決める。既定の
+///   `FromConfig` で指定が無ければホストの network namespace を共有する NET-6 の host モード（ネットワーク分離は
+///   `NetworkPlugin`〔NET 系〕の担当）で、エントリありは `Unimplemented`（pod の user・ipc の path の組に足した network の path
+///   は `PodJoined`）。`Host` / `Loopback` / `Attachable` との突き合わせは予約・fork の前に行う。`Attachable` は `Loopback`
+///   と同じ行で、exec 直前の同期点が netns と user namespace を呼び出し側へ渡す点だけが違う（NET-9）
 fn reject_unsupported_linux(config: &OciConfig) -> Result<(), TraitError> {
     // `root.readonly=true` は受ける: launcher が pivot 直後に rootfs の mount top へ `MOUNT_ATTR_RDONLY` を足し、
     // Landlock の規則（`root_rights`）も同じ config から決まる（CORE-5・SEC-1・SUP-12・#2767）。
@@ -1622,11 +1588,12 @@ fn reject_unsupported_linux(config: &OciConfig) -> Result<(), TraitError> {
     Ok(())
 }
 
-/// `net.*` の sysctl は network namespace が無いとホストの値を書き換えるため拒否する（CRI-2・CORE-3・SEC-1・#2670）。
+/// `net.*` の sysctl は network namespace が無いとホストの値を書き換えるため拒否する（CRI-2・CORE-3・SEC-1）。
 ///
 /// 実効の network が `HostShared`（ホストの netns を共有）なら `net.*` を拒否する。`NewLoopback`（新しい netns。
-/// 実体は #3064 で実装済み）なら通す。`FromConfig` で network エントリがある構成は `reconcile_network` が先に `Unimplemented`
-/// で拒否し、pod の netns へ join する構成（`PodJoined`。#2872）は pod の netns に書く（通す）。起動オプションの network モードとの突き合わせは NET-6・#3058。
+/// 実体は launcher が作る）なら通す。`FromConfig` で network エントリがある構成は `reconcile_network` が先に `Unimplemented`
+/// で拒否し、pod の netns へ join する構成（`PodJoined`）は pod の netns に書く（通す）。
+/// 起動オプションの network モードとの突き合わせは NET-6。
 /// IPC 系は IPC namespace の必須検査（本関数の呼び出し側）と、launcher の実効の名前空間との照合
 /// （`--ipc=host` との組み合わせの拒否）が担う。
 fn reject_net_sysctls_without_network_namespace(
@@ -1666,6 +1633,9 @@ const TOTAL_MAX_BYTES: usize = 1 << 20;
 /// `exec::Entrypoint::new` 相当の上限・形式検証を `LaunchSpec` 構築前に行う（DoS 防止・REPAIR-2）。
 ///
 /// 上限の検証は要素を走査する前の件数で先に行い、以後は加算のみで確保しない。
+///
+/// 上限は `exec::Entrypoint::new` と同じ（件数 4096・1 要素 131072 バイト・合計 1 MiB。NUL 禁止・env は `KEY=VALUE`）で、
+/// 違反は `InvalidArgument`。`exec` は Linux 限定のため、値は本ファイルに複製し Linux では一致をテストで固定する。
 fn validate_entrypoint_limits(args: &[String], env: &[String]) -> Result<(), TraitError> {
     let invalid = |msg: &'static str| TraitError::new(ErrorCode::InvalidArgument, msg);
     if args.is_empty() || args.len() > ARGS_MAX || env.len() > ENV_MAX {
@@ -2166,7 +2136,7 @@ mod tests {
     /// テストごとに一意な bundle ディレクトリ（`ScratchDir` の子。終了時に親ごと削除される）。
     ///
     /// bundle は親の子にする。親は Linux で共有 flock を持つため、`BundleLock` の排他 flock を親に取ると失敗する
-    /// （pid だけの名前を先に消す旧方式の置き換え。#3434・REPAIR-12）。
+    /// （REPAIR-12）。
     struct Bundle {
         dir: PathBuf,
         _scratch: crate::scratch_root::ScratchDir,
@@ -2456,7 +2426,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5（#1816）: 既定（`CallerBounded`）は従来どおり別スレッドで呼ばれる。
+    /// REPAIR-5: 既定（`CallerBounded`）は別スレッドで呼ばれる。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair5_default_launcher_is_called_on_a_separate_thread() {
@@ -2645,7 +2615,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::FailedPrecondition);
     }
 
-    /// SEC-4・CORE-3（#2674・#2872）: pod の namespace join の検証による拒否は、launcher の拒否の記録先へ
+    /// SEC-4・CORE-3: pod の namespace join の検証による拒否は、launcher の拒否の記録先へ
     /// `pod_namespace_join` 層・閉じた語彙の結果（`pod_join_user_is_own`）・コンテナ ID つき 1 件記録され、パスは載らない。
     /// 開けない path（`FailedPrecondition`）は検証による拒否ではなく記録しない。
     #[cfg(target_os = "linux")]
@@ -2697,7 +2667,8 @@ mod tests {
     }
 
     /// NET-3・SEC-1・SEC-4（#2872）: network の path 単独、user と net だけ（ipc なし）の path は fork の前に
-    /// `Unimplemented`（ipc と組でない pod の path）。network のエントリが無いのに user・ipc の path だけの config は従来どおり。
+    /// `Unimplemented`（ipc と組でない pod の path）。network のエントリが無いのに user・ipc の path だけの config
+    /// はそのまま通る。
     #[cfg(target_os = "linux")]
     #[test]
     fn net3_2872_start_rejects_net_path_without_the_user_ipc_pair() {
@@ -2801,9 +2772,9 @@ mod tests {
         }
     }
 
-    /// CORE-5・SEC-1・SUP-12（#2767）: `root.readonly=true` は start が受け、launcher へ届く `LaunchSpec` の
+    /// CORE-5・SEC-1・SUP-12: `root.readonly=true` は start が受け、launcher へ届く `LaunchSpec` の
     /// config が同じ値を持つ（本番の launcher はここから `PrePivotSetup::root_readonly` と Landlock の規則を作る）。
-    /// 成功する start は rootfs の固定（Linux 限定）を要するため Linux 限定（#2817）。
+    /// 成功する start は rootfs の固定（Linux 限定）を要するため Linux 限定。
     #[cfg(target_os = "linux")]
     #[test]
     fn core5_sec1_start_accepts_root_readonly() {
@@ -2837,7 +2808,7 @@ mod tests {
             cfg["linux"]["gidMappings"] = gid;
             let err = start_rejected_after_rewrite(&format!("idmap-{name}"), &cfg);
             assert_eq!(err.code(), ErrorCode::InvalidArgument, "case {name}");
-            // 終了コードは InvalidArgument の値 2（ERR-2。旧 Unimplemented は 8）。
+            // 終了コードは InvalidArgument の値 2（ERR-2）。
             assert_eq!(err.exit_code().get(), 2, "case {name}");
             assert_eq!(
                 err.message(),
@@ -2853,8 +2824,8 @@ mod tests {
         reject_config_id_mappings(&parsed).expect("empty arrays are accepted");
     }
 
-    /// SEC-5・CORE-6・TASK-40（#4911）: 空配列の `uidMappings` / `gidMappings` は start の経路でも拒否されず、
-    /// launcher が 1 回呼ばれて Running になる。成功する start は rootfs の固定を要するため Linux 限定（#2817）。
+    /// SEC-5・CORE-6・TASK-40: 空配列の `uidMappings` / `gidMappings` は start の経路でも拒否されず、
+    /// launcher が 1 回呼ばれて Running になる。成功する start は rootfs の固定を要するため Linux 限定。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec5_core6_start_accepts_empty_config_id_mappings() {
@@ -3006,9 +2977,9 @@ mod tests {
         launcher
     }
 
-    /// OCI-4・SEC-1（#4717・#2347 の A-2）: 供給を示す launcher では runc の標準的な config が start の検証を通り、
+    /// OCI-4・SEC-1: 供給を示す launcher では runc の標準的な config が start の検証を通り、
     /// 暗黙の項目は bind として launcher へ渡らない（読み飛ばすだけで config の値で載せ直さない）。供給を示さない
-    /// launcher では従来どおり `Unimplemented`。
+    /// launcher では `Unimplemented`。
     #[test]
     fn oci4_sec1_4717_start_accepts_runc_standard_implicit_mounts() {
         let cfg = with_mounts(runc_implicit_mounts());
@@ -3288,7 +3259,7 @@ mod tests {
         assert!(!is_same_or_ancestor("/dev/shm/x", "/dev/shm"));
     }
 
-    /// OCI-4・SEC-1（#1915。#2063 の決定 (d)）: ホストパスの字句比較に入る拒否（bundle の祖先・保護パスとの重なり・状態ルート）。
+    /// OCI-4・SEC-1: ホストパスの字句比較に入る拒否（bundle の祖先・保護パスとの重なり・状態ルート）。
     /// ホストの絶対パスが POSIX 形式であることを前提とするため Linux 限定（Windows はドライブ接頭辞を
     /// 字句正規化できず、macOS は rootfs の固定が未実装）。OS 非依存の判定は `tests/bind_mounts.rs` で照合する。
     #[cfg(target_os = "linux")]
@@ -3801,7 +3772,7 @@ mod tests {
         assert!(none.rlimits().is_none());
     }
 
-    /// SUP-6(#2007): 記録を持たないハンドルでは、従来どおり分離の記録は付かない。
+    /// SUP-6: 記録を持たないハンドルでは、分離の記録は付かない。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup6_running_record_without_launch_isolation_is_unchanged() {
@@ -4251,7 +4222,7 @@ mod tests {
         cfg
     }
 
-    /// CRI-6・SEC-1（#4070）: launcher が端末対応を opt-in していなければ、`process.terminal: true` は従来どおり
+    /// CRI-6・SEC-1（#4070）: launcher が端末対応を opt-in していなければ、`process.terminal: true` は
     /// `Unimplemented` で断り、launcher は呼ばれない（既定は拒否）。
     #[test]
     fn cri6_4070_start_rejects_terminal_without_opt_in() {
@@ -4285,7 +4256,7 @@ mod tests {
         }
     }
 
-    /// NET-6・NET-9・SEC-1（#3058・#1939）: `Loopback` / `Attachable` / `Host` と path 付きの network エントリは予約の前に `InvalidArgument`。
+    /// NET-6・NET-9・SEC-1: `Loopback` / `Attachable` / `Host` と path 付きの network エントリは予約の前に `InvalidArgument`。
     #[test]
     fn net6_sec1_start_rejects_network_mode_conflicting_with_path() {
         use super::super::network_mode::LaunchNetworkMode;
@@ -4337,7 +4308,7 @@ mod tests {
     }
 
     /// CRI-2・CORE-3・SEC-1（#2670）: network namespace の無い `net.*` は host の値を書き換えるため `InvalidArgument`、
-    /// network namespace ありは未実装の名前空間として従来どおり `Unimplemented`。launcher は呼ばれない。
+    /// network namespace ありは未実装の名前空間として `Unimplemented`。launcher は呼ばれない。
     #[test]
     fn cri2_start_rejects_net_sysctls_without_usable_network_namespace() {
         let mut cfg = valid_config();

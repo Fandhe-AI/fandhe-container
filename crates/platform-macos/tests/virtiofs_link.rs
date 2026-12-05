@@ -1,13 +1,13 @@
-//! virtiofs の symlink・ハードリンクのゲスト観測の実機入口（MAC-1・SEC-4・TASK-65.1 追補・#1877・#1374・MS-5）。
+//! virtiofs の symlink・ハードリンクのゲスト観測の実機入口（MAC-1・SEC-4・TASK-65.1・#1374・MS-5）。
 //!
 //! `AGENTS.md`「virtiofs の symlink・ハードリンク挙動の手動確認」の手順 2・3 を、シェルもコマンドも無い
-//! initrd（#362）でも実行できる形にする。ゲスト init の観測モード（`crates/guest-init/src/link_probe.rs`）が
+//! initrd でも実行できる形にする。ゲスト init の観測モード（`crates/guest-init/src/link_probe.rs`）が
 //! 読み取り専用の共有 `ro` のリンクと、読み書きできる共有 `rw` に作ったリンクの観測結果を hvc0 へ出し、
 //! 本試験はそれをコンソールログから集めて stderr へ出す。**判定はしない**: 観測結果の解釈と #1374 への
 //! 記録は人間、拒否範囲を緩めるかはオーナーの判断（#1374 の条件 3〜5）。本試験が assert するのはプロトコルの
 //! 健全性（終端 `done` があり、契約外の行がなく、ログが打ち切られていない）だけ。
 //!
-//! 補助関数は `tests/support/virtiofs_harness.rs` に共通化（単体試験は `tests/virtiofs_harness.rs`。#3099）。
+//! 補助関数は `tests/support/virtiofs_harness.rs` に共通化（単体試験は `tests/virtiofs_harness.rs`）。
 //!
 //! 二層構成（`virtiofs_io.rs` に倣う。他 OS では `#![cfg]` により 0 件）:
 //! - 既定集合: spec の読み戻し・fixture のレイアウト・期限の境界など VM 生成前に確定する経路。
@@ -264,7 +264,7 @@ fn boot_and_observe(tag: &str) -> (Fixture, LinkLog, String) {
     )
 }
 
-/// MAC-1・SEC-4・#1877・#1374: ゲストの symlink・ハードリンクの観測を実行して全観測行を stderr に出す。
+/// MAC-1・SEC-4・#1374: ゲストの symlink・ハードリンクの観測を実行して全観測行を stderr に出す。
 ///
 /// assert するのはプロトコルの健全性（終端 done・契約外の行なし・ログの打ち切りなし）だけで、観測内容の
 /// 判定は人間が行い #1374 に記録する。

@@ -1,4 +1,4 @@
-//! WSL2 virtiofs 共有の Windows 固有検証と実機結合試験（TASK-67.6・#377 で作成。実機の実行記録は #353。WIN-1・WIN-2・MS-5・REPAIR-12）。
+//! WSL2 virtiofs 共有の Windows 固有検証と実機結合試験（TASK-67.6。実機の実行記録は #353。WIN-1・WIN-2・MS-5・REPAIR-12）。
 //!
 //! Windows でのみビルドする（他 OS は 0 件の test target。`tests/vm_boot.rs`〔platform-macos〕と同じ方式）。
 //! feature `wsl2-test-support` は使わず公開 API だけを使うため、`make test-integration` の既定集合に入る。
@@ -6,8 +6,8 @@
 //! - 既定集合（3 件）: 実 Windows のパス規約（一時ディレクトリ・`canonicalize` の `\\?\` 形式・
 //!   `USERPROFILE`）と `HostDir` / `wslconfig::default_path` の契約を具体値で固定する。windows-latest の
 //!   runner に WSL があるかどうかで結果が変わらないよう、`detect` などの WSL 呼び出しは含めない。
-//! - 実機前提（`#[ignore]` の 2 件。うち 1 件は #1412 のコンテナ ID による回収で、末尾のテスト）: 実 WSL2 ディストリに対し `detect` と
-//!   `prepare_virtiofs_launch` / `release_virtiofs_launch` を通し、`mount -t drvfs` が virtiofs で成立すること・
+//! - 実機前提（`#[ignore]` の 2 件。うち 1 件はコンテナ ID による回収で、末尾のテスト）: 実 WSL2 ディストリに対し
+//!   `detect` と `prepare_virtiofs_launch` / `release_virtiofs_launch` を通し、`mount -t drvfs` が virtiofs で成立すること・
 //!   `nosuid,nodev,ro` が受理されること・9P フォールバック時の fstype を確かめる（`src/wsl2/mount.rs` の
 //!   「実機未検証」の前提を確認する入口）。手順は AGENTS.md「実機前提テスト」節。
 //!
@@ -398,7 +398,7 @@ fn win1_win2_shared_mount_on_real_wsl2() {
     );
 }
 
-/// WIN-1・WIN-2・PLUG-7・REPAIR-5（#1412）: 実 WSL2 で、コンテナ ID を付けて準備したマウントの `PreparedLaunch` を
+/// WIN-1・WIN-2・PLUG-7・REPAIR-5: 実 WSL2 で、コンテナ ID を付けて準備したマウントの `PreparedLaunch` を
 /// 捨てても、ディストリとコンテナ ID だけで記録を引いて検証し、マウントを外せること（別のコンテナ ID の
 /// 記録には触れないことも確かめる）。
 #[test]

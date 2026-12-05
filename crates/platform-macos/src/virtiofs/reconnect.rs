@@ -2,38 +2,22 @@
 //!
 //! [`VirtiofsIoClient`] はエラー後に poison され再利用できない（TASK-65.2 の契約）。本モジュールの
 //! [`ReconnectingVirtiofsIoClient`] はその「再接続は呼び出し元の責務」を引き受け、接続断を検知したら
-//! [`ReconnectPolicy`]（既定 3 回・500ms 間隔）に従って [`VirtiofsConnector`] で接続し直す。
-//! 再接続にも失敗したら panic せず構造化エラー（[`VirtiofsIoError::ReconnectFailed`]。code は
-//! `virtiofs_io.reconnect_failed`）で返す。
+//! [`ReconnectPolicy`]（既定 3 回・500ms 間隔）に従って [`VirtiofsConnector`] で接続し直す。再接続にも失敗したら
+//! panic せず構造化エラー（[`VirtiofsIoError::ReconnectFailed`]。code は `virtiofs_io.reconnect_failed`）で返す。
 //!
-//! 呼び出し文脈: ゲスト側エージェント、または TASK-115 の `fandhe-container-plugin-macos` が
-//! 具象 connector を渡して使う。`PlatformError::VirtiofsIo` 経由で code / message が委譲される。
-//!
-//! # 契約
-//!
-//! - 失敗した操作も、最後の `FlushAck` 以降に送った未確定の `Write` も**自動では再送しない**。通常 ACK は
-//!   永続化を保証せず（IO-2。`docs/api/io-barrier.md`）、サーバーは batch_size 到達時に自動フラッシュするため
-//!   一部だけ永続化されている可能性がある（暗黙 flush で FLUSH ACK を確認できた分は件数から除く）。黙って再送すると重複書き込みや欠落を招く。
-//!   再接続に成功しても失敗した操作は [`VirtiofsIoError::ConnectionLost`] で返し、`unflushed_writes` の
-//!   件数とともに呼び出し元へ判断を委ねる。`unflushed_writes` は「永続化されたかもしれない件数の上限」であり、
-//!   どの `Write` が確定済みかは判別できない（重複排除用のコミット ID もワイヤー上に無い。未実装）。
-//!   したがって全件再発行が安全なのは各 `Write` が冪等（オフセット指定の上書き等）な場合に限る。
-//!   追記など非冪等な `Write` は、呼び出し元が読み戻し検証等で確定範囲を確認するまで再発行してはならない
-//!   （部分的に永続化済みの状態で全件再発行すると書き込みが重複する。IO-2）。
-//! - 接続断以外のエラー（タイムアウト・DataLoss・想定外 ACK）は元のエラーをそのまま返す。client が poison
-//!   されていれば次の呼び出しの冒頭で再接続する。その時点で未確定の `Write` が残っていれば、操作を実行せず
-//!   `ConnectionLost`（再接続成功）または件数付き `ReconnectFailed` で明示し、呼び出し元の判断（冪等な Write のみ再発行可）を求める。
-//! - 再接続に失敗しても未確定件数は捨てずに保持する。以後の `write` / `flush` は冒頭で再び再接続を試み、
-//!   成功すれば操作を実行せず `ConnectionLost`、失敗すれば同じ件数の `ReconnectFailed` を返す。件数が 0 に
-//!   戻るのは、FLUSH ACK を確認したときか、再接続に成功して `ConnectionLost` で件数を通知したときだけ（IO-2）。
-//! - 最悪の総待ち時間は `max_attempts × connect_timeout + (max_attempts − 1) × interval` で有界
-//!   （既定 3×5s + 2×0.5s = 16s、上限値 10×10s + 9×10s = 190s。REPAIR-5）。無限リトライはしない。
+//! - 失敗した操作も、最後の `FlushAck` 以降に送った未確定の `Write` も**自動では再送しない**。通常 ACK は永続化を保証せず
+//!   （IO-2。`docs/api/io-barrier.md`）、batch_size 到達時の自動フラッシュで一部だけ永続化されている可能性があり、
+//!   黙って再送すると重複書き込みや欠落を招く（重複排除用のコミット ID はワイヤー上に無く未実装）。再接続できても
+//!   失敗した操作は [`VirtiofsIoError::ConnectionLost`] で返し、`unflushed_writes`（永続化されたかもしれない件数の上限）とともに
+//!   呼び出し元へ判断を委ねる。全件再発行が安全なのは各 `Write` が冪等（オフセット指定の上書き等）な場合に限り、
+//!   追記など非冪等な `Write` は読み戻し検証等で確定範囲を確認するまで再発行してはならない（IO-2）。
+//! - 接続断以外のエラー（タイムアウト・DataLoss・想定外 ACK）はそのまま返す。poison 後は次の呼び出しの冒頭で
+//!   再接続し、未確定の `Write` が残っていれば操作を実行せず `ConnectionLost`（再接続成功）または件数付き `ReconnectFailed`
+//!   で明示する。未確定件数は失敗しても保持し、0 に戻るのは FLUSH ACK 確認時と `ConnectionLost` 通知時だけ（IO-2）。
+//! - 総待ち時間は有界で、無限リトライはしない（式と上限値は [`ReconnectPolicy`] の doc。REPAIR-5）。
 //! - 再接続のたびに [`VirtiofsIoClient::new`] を通すため、ReadOnly 共有の拒否（fail-closed）は毎回再検証される。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! 具象 [`VirtiofsConnector`]（ゲストの vsock 接続・ホスト側 UDS / VZ vsock の connect）は別タスク
-//! （TASK-115 ほか）。バックオフは固定間隔のみで、指数バックオフ・ジッターは将来拡張。
+//! - 未実装（REPAIR-3）: 具象 [`VirtiofsConnector`]（ゲストの vsock 接続・ホスト側 UDS / VZ vsock の connect）は別タスク
+//!   （TASK-115 ほか）。バックオフは固定間隔のみで、指数バックオフ・ジッターは将来拡張。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -77,6 +61,9 @@ pub trait VirtiofsConnector {
 }
 
 /// 再接続ポリシー。値は上限検証済みで、0 回・0 間隔や無制限リトライは表現できない。
+///
+/// 最悪の総待ち時間は `max_attempts × connect_timeout + (max_attempts − 1) × interval` で有界
+/// （既定 3×5s + 2×0.5s = 16s、上限値 10×10s + 9×10s = 190s。REPAIR-5）。無限リトライはしない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     max_attempts: u32,

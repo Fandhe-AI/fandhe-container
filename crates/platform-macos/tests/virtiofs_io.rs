@@ -9,11 +9,11 @@
 //! - 実機テスト（`#[ignore]`）: macOS 13 以上・`com.apple.security.virtualization` 付き署名・
 //!   `fandhe.virtiofs=` 指示と下記プローブ契約を実装したゲスト資産を要する。手順は AGENTS.md「実機前提テスト」節。
 //!
-//! 補助関数（Scratch・VM 起動後の done 行待ち・停止・ログの確定待ち〔#3416〕・期限）は `tests/support/virtiofs_harness.rs` に共通化し、
-//! その単体試験は `tests/virtiofs_harness.rs`（MAC-1・REPAIR-1・#3099）。
+//! 補助関数（Scratch・VM 起動後の done 行待ち・停止・ログの確定待ち・期限）は
+//! `tests/support/virtiofs_harness.rs` に共通化し、その単体試験は `tests/virtiofs_harness.rs`（MAC-1・REPAIR-1）。
 //!
 //! プローブ契約（行の形・名前空間・順序・起動条件）の SSOT は `guest_probe` モジュール。実装は
-//! `crates/guest-init`（#1876）で、`VmConfigSpec::with_guest_test(GuestTestMode::VirtiofsIo)` が付ける
+//! `crates/guest-init` で、`VmConfigSpec::with_guest_test(GuestTestMode::VirtiofsIo)` が付ける
 //! 予約キー `fandhe.guest-test=virtiofs-io` で有効になる（利用者のコマンドラインでは指定できない）。
 //! ゲスト出力は untrusted として扱い、復号・照合は `guest_probe` の関数に任せる（3 OS の単体テストで固定済み）。
 //! read / readdir はコンソール報告、write だけは共有ファイルで検証し、write 経路の故障が他の判定を巻き込まない。

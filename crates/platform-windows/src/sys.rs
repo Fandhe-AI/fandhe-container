@@ -1,25 +1,18 @@
 //! OS の FFI の薄いラッパー（`unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・
-//! オーナー決定 2026-09-27〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
+//! オーナー決定〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
-//! 提供機能:
-//! - Windows（`windows` モジュール）
-//!   - `wsl2`（TASK-67.3・WIN-1・REPAIR-5）: [`system_directory`] で `wsl.exe` のパス解決に OS が保証する
-//!     システムディレクトリを得る（環境変数 `SystemRoot` に頼らない）。[`Job`]・[`resume_suspended_threads`] で
-//!     `wsl.exe` とその子孫を Job Object にまとめ、親が先に終了しても子孫を終了させる（`wsl2::run`）。
-//!   - `wslconfig`（TASK-67.2・WIN-2）: [`copy_security`] で既存 `.wslconfig` の DACL・所有者・整合性ラベルを
-//!     一時ファイルへ写し、[`file_id`]・[`security_snapshot`] で置換直前に宛先が読み込み元と同じファイルで
-//!     アクセス制御が変わっていないかを確かめ、[`has_audit_sacl`] で監査用 SACL を（観測できる場合）調べる。
-//!     置き換わりで `kernelCommandLine` 等が他ユーザーに読まれるのを防ぐ。
-//! - unix（`unix` モジュール）: [`has_extended_acl`] で拡張 ACL（Linux の POSIX・NFSv4・richacl・CIFS / SMB3、
-//!   macOS の ACL）の有無を調べる。パーミッションだけでは再現できないため、ある場合は置換を拒否する。
-//!   `.wslconfig` は Windows のファイルで unix には実運用の用途がない（`default_path` は `UNIMPLEMENTED`）。
-//!   書き込み処理を 3 OS の CI で検証するため unix でもビルドし、再現できない属性を持つファイルの置換は
-//!   fail-closed で拒否する。
+//! - Windows: `wsl2`（TASK-67.3・WIN-1・REPAIR-5）用の [`system_directory`]（`SystemRoot` に頼らない `wsl.exe` の
+//!   パス解決）・[`Job`]・[`resume_suspended_threads`]（`wsl.exe` と子孫を Job Object にまとめる。`wsl2::run`）。
+//!   `wslconfig`（TASK-67.2・WIN-2）用の [`copy_security`]（DACL・所有者・整合性ラベルの複製）・[`file_id`]・
+//!   [`security_snapshot`]（置換直前に宛先が同じファイルでアクセス制御が不変かの確認）・[`has_audit_sacl`]。
+//!   置き換わりで `kernelCommandLine` 等が他ユーザーに読まれるのを防ぐ。
+//! - unix: [`has_extended_acl`] でパーミッションで再現できない拡張 ACL を検出し、ある場合は置換を拒否する（fail-closed）。
+//!   `.wslconfig` は Windows のファイルで unix では使わない（`default_path` は `UNIMPLEMENTED`）が、CI 検証のためビルドする。
 //!
 //! # 不変条件
 //! - `unsafe` は本モジュール内に閉じ、公開するのは安全な関数・型のみ（`unsafe fn` を外へ出さない）。
-//! - Windows の宣言・構造体レイアウト・定数は承認済みの `windows-sys`（#371・TASK-67.hdep1。`=0.61.2`、
+//! - Windows の宣言・構造体レイアウト・定数は承認済みの `windows-sys`（TASK-67.hdep1。`=0.61.2`、
 //!   Windows 限定）のものを使い、手書きしない。
 //! - unix は `libc` クレートに依存せず（dependency-policy「ユーザー承認制」）、std が既にリンクしている libc の
 //!   関数を必要最小限の `extern "C"` 宣言で使う。宣言と定数は `libc` 0.2.189 と照合済み（`libc` にない macOS の
@@ -47,7 +40,7 @@ pub(crate) use windows::{
     security_snapshot, system_directory,
 };
 
-/// Windows の FFI（`windows-sys`）。前半は `wsl2` 用（TASK-67.3・#1364 由来）、後半は `wslconfig` 用（TASK-67.2）。
+/// Windows の FFI（`windows-sys`）。前半は `wsl2` 用（TASK-67.3）、後半は `wslconfig` 用（TASK-67.2）。
 #[cfg(windows)]
 mod windows {
     use std::ffi::OsString;
@@ -811,7 +804,7 @@ mod windows {
         use std::path::{Path, PathBuf};
 
         /// 試験用ディレクトリ。`.0` は排他作成したパス、`.1` は Drop で自分が作ったパスだけを消す所有者
-        /// （共有部品 `test_root`。REPAIR-12・#3375・#3506）。
+        /// （共有部品 `test_root`。REPAIR-12）。
         struct TmpDir(PathBuf, #[allow(dead_code)] crate::test_root::TestRoot);
         impl TmpDir {
             /// `p` を第 1 候補に空のディレクトリを排他作成する。前回の残骸（古い DACL・整合性ラベル・ADS 付きの
@@ -897,7 +890,7 @@ mod windows {
             assert_eq!(parse_label_acl(&short), None);
         }
 
-        /// WIN-2（レビュー指摘 P1）: 元ファイルにラベルがなく、宛先が親ディレクトリから別のラベルを継承した場合は
+        /// WIN-2: 元ファイルにラベルがなく、宛先が親ディレクトリから別のラベルを継承した場合は
         /// 再現できないため `Err`（PermissionDenied）。
         #[test]
         fn copy_security_rejects_inherited_label_mismatch() {
@@ -961,7 +954,7 @@ mod windows {
             assert_eq!(acl_ace_types(audit.get(..12).expect("slice")), None);
         }
 
-        /// WIN-2（レビュー指摘 P1）: `FILE_STREAM_INFO` の列からストリーム名を取り出し、壊れた形式は `None`。
+        /// WIN-2: `FILE_STREAM_INFO` の列からストリーム名を取り出し、壊れた形式は `None`。
         #[test]
         fn parse_stream_names_reads_entries() {
             fn entry(next: u32, name: &str) -> Vec<u8> {
@@ -997,7 +990,7 @@ mod windows {
             assert_eq!(names(first.get(..20).expect("slice")), None);
         }
 
-        /// WIN-4・REPAIR-12(#3506): 前回の残骸（同名のディレクトリと中身）があっても `TmpDir::at` は消さず、
+        /// WIN-4・REPAIR-12: 前回の残骸（同名のディレクトリと中身）があっても `TmpDir::at` は消さず、
         /// 別名の空のディレクトリを作る。残骸は無傷で残り、drop で新しい方だけが消える。
         #[test]
         fn win4_repair12_3506_tmp_dir_leaves_stale_residue_untouched() {
@@ -1018,7 +1011,7 @@ mod windows {
             assert_eq!(std::fs::read(p.join("old").join("f")).expect("read"), b"x");
         }
 
-        /// WIN-2（レビュー指摘 P1）: 名前付きストリームの有無を検出する。
+        /// WIN-2: 名前付きストリームの有無を検出する。
         #[test]
         fn has_named_streams_detects_alternate_data_stream() {
             let d =
@@ -1327,11 +1320,11 @@ mod unix {
     mod tests {
         use super::*;
 
-        /// WIN-2（レビュー指摘 P0）: セキュリティラベルの列は、同じディレクトリに作った 2 つのファイルで一致する
+        /// WIN-2: セキュリティラベルの列は、同じディレクトリに作った 2 つのファイルで一致する
         /// （Linux は SELinux・Smack の 2 属性、macOS は空）。
         #[test]
         fn security_labels_match_for_siblings() {
-            // 既存の名前は消さず・辿らず排他作成する（REPAIR-12・#3375・#3506）。後始末は Drop。
+            // 既存の名前は消さず・辿らず排他作成する（REPAIR-12）。後始末は Drop。
             let d = crate::test_root::test_root("fc-sys-label", "t");
             std::fs::write(d.join("a"), b"x").expect("write a");
             std::fs::write(d.join("b"), b"y").expect("write b");
@@ -1349,7 +1342,7 @@ mod unix {
         /// WIN-2・TASK-67.2: ACL のない通常のファイルは `false`。
         #[test]
         fn plain_file_has_no_extended_acl() {
-            // 私有ディレクトリの下に作る。残骸の名前を消さず・辿らない（REPAIR-12・#3375・#3506）。
+            // 私有ディレクトリの下に作る。残骸の名前を消さず・辿らない（REPAIR-12）。
             let d = crate::test_root::test_root("fc-sys-noacl", "t");
             let p = d.join("f");
             std::fs::write(&p, b"x").expect("write");
@@ -1360,7 +1353,7 @@ mod unix {
         /// WIN-2・TASK-67.2: 拡張 ACL（`nobody` の読み取り）を付けたファイルは `true`。
         #[test]
         fn file_with_acl_entry_is_detected() {
-            // 私有ディレクトリの下に作る。残骸の名前を消さず・辿らない（REPAIR-12・#3375・#3506）。
+            // 私有ディレクトリの下に作る。残骸の名前を消さず・辿らない（REPAIR-12）。
             let d = crate::test_root::test_root("fc-sys-acl", "t");
             let p = d.join("f");
             std::fs::write(&p, b"x").expect("write");

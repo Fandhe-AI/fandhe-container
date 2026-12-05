@@ -1,40 +1,23 @@
 //! ゲスト内 virtiofs mount の指示・報告契約と、ホスト側の結果待機（MAC-1・TASK-65.3・MS-5）。
 //!
-//! VM 起動後、追加操作なしで各 virtiofs 共有をゲスト内の指定パスへ mount し、失敗を `Vm::launch` の
-//! エラーにするための OS 非依存層。全 OS でビルドし 3 OS CI でテストする。Virtualization.framework には触れない。
+//! VM 起動後に各 virtiofs 共有をゲスト内へ mount し、失敗を `Vm::launch` のエラーにする OS 非依存層（VZ には触れない）。
 //!
-//! # 契約（ホスト実装の SSOT。ゲスト init はこの書式に従う）
-//!
-//! - ホスト → ゲスト（指示）: カーネルコマンドライン末尾へ共有 1 件につき
-//!   `fandhe.virtiofs=<tag>:<mountpoint>:<ro|rw>` を空白区切りで 1 つ連結する（[`encode_directives`]）。
-//!   `:` は tag の文字種（`VirtiofsTag`）とも mount point の文字種（[`GuestMountPoint`]）とも重ならない。
-//!   `ro` / `rw` は共有の `ShareAccess` から導き、指示で権限が広がることはない。ゲスト側は
-//!   [`parse_directives`] で復号する。ユーザー指定のコマンドラインに `fandhe.` 始まりのトークンがあれば
-//!   [`reject_reserved_keys`] が拒否し、検証済みの型を迂回した指示の差し込みを防ぐ。
+//! 契約（ホスト実装の SSOT。ゲスト init はこの書式に従う。細目は各関数の doc）:
+//! - ホスト → ゲスト（指示）: カーネルコマンドライン末尾へ共有 1 件につき `fandhe.virtiofs=<tag>:<mountpoint>:<ro|rw>` を
+//!   空白区切りで 1 つ連結する（[`encode_directives`]。ゲスト側は [`parse_directives`] で復号）。`ro` / `rw` は共有の
+//!   `ShareAccess` から導き、指示で権限が広がることはない。`fandhe.` 始まりのトークンは [`reject_reserved_keys`] が拒否する。
 //! - ゲスト → ホスト（報告）: シリアルコンソール（hvc0）へ行頭固定の
 //!   `fandhe-guest: virtiofs-mount v1 tag=<tag> result=ok` または
-//!   `fandhe-guest: virtiofs-mount v1 tag=<tag> result=error errno=<1..=4095>` を共有ごとに 1 行出す
-//!   （[`parse_report_line`]。末尾の `\r` は許容、他の揺れは不正行）。カーネルが起動時に出す
-//!   `Kernel command line: ...` は行頭が `fandhe-guest:` でないため報告と誤認しない。
-//! - mount point は `/mnt/fandhe` 配下に限る。`/`・`/proc`・`/sys`・`/dev` 等を覆う mount を構造的に表現できない。
+//!   `fandhe-guest: virtiofs-mount v1 tag=<tag> result=error errno=<1..=4095>` を共有ごとに 1 行出す（[`parse_report_line`]）。
+//! - mount point は `/mnt/fandhe` 配下に限る（[`GuestMountPoint`]）。
 //!
-//! # 呼び出し文脈
-//!
-//! `config::VmConfigSpec::effective_cmdline` が指示を連結し、`console_log` の書き出しスレッドが
-//! [`ReportScanner`] でゲスト出力を走査して [`ReportItem`] を有界チャネルへ送り、`vm::Vm::launch` が
-//! [`GuestMountWatch::wait`] で期限付きに待つ（REPAIR-5）。
-//!
-//! # 信頼前提と限界
-//!
-//! ゲストの出力は untrusted。行バッファは固定長、チャネルは有界で `try_send` のみ（書き出しスレッドを止めない）。
-//! 侵害されたゲストは自身の mount 結果について嘘をつけるが、共有範囲・アクセス権は VZ のデバイス構成で
-//! 強制されるためホスト側の境界は弱まらない。`launch` が返った後は受信側を破棄し、以後の報告は無視する。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! 指示を読んで `mount(2)` を実行し報告を出すゲスト init は `crates/guest-init`（#1875）。initrd への梱包は #1878、
-//! 実機での確認は #1628（人間担当）で、いずれも未実施。
-//! 実機の end-to-end 検証は `tests/virtiofs_io.rs` の `#[ignore]` テスト（TASK-65.4・実機前提）。mount 後の再接続・エラー処理は TASK-65.5。
+//! - 呼び出し: `config::VmConfigSpec::effective_cmdline` が指示を連結し、`console_log` の書き出しスレッドが [`ReportScanner`] で
+//!   走査した [`ReportItem`] を有界チャネルへ送り、`vm::Vm::launch` が [`GuestMountWatch::wait`] で期限付きに待つ（REPAIR-5）。
+//! - 信頼前提: ゲストの出力は untrusted。行バッファは固定長、チャネルは有界で `try_send` のみ（書き出しスレッドを止めない）。
+//!   侵害されたゲストは自身の mount 結果について嘘をつけるが、共有範囲・アクセス権は VZ のデバイス構成で強制されるため
+//!   ホスト側の境界は弱まらない。`launch` が返った後は受信側を破棄し、以後の報告は無視する。
+//! - 未実装（REPAIR-3）: ゲスト init の initrd への梱包は #1878、実機での確認は #1628（人間担当）で、いずれも未実施。
+//!   実機の e2e 検証は `tests/virtiofs_io.rs` の `#[ignore]` テスト（TASK-65.4）。mount 後の再接続・エラー処理は TASK-65.5。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,7 +47,7 @@ pub const DIRECTIVE_KEY: &str = "fandhe.virtiofs=";
 /// 予約キーの接頭辞（ユーザー cmdline では使えない）。
 pub const RESERVED_KEY_PREFIX: &str = "fandhe.";
 
-/// ゲスト試験モードの指示トークンのキー（`=` まで。MAC-1・IO-5・TASK-65.4 追補・#1876）。
+/// ゲスト試験モードの指示トークンのキー（`=` まで。MAC-1・IO-5・TASK-65.4）。
 ///
 /// `RESERVED_KEY_PREFIX`（`fandhe.`）で始まるため、利用者指定のコマンドラインからは
 /// [`reject_reserved_keys`] により注入できない。有効にできるのはホストのコードが
@@ -82,7 +65,7 @@ pub enum GuestTestMode {
     /// 共有 `fandhe-io` の read / write / readdir のプローブ（`guest_probe` の契約。IO-5）。
     VirtiofsIo,
     /// 共有 `ro`（RO）・`rw`（RW）の symlink・ハードリンクの観測（`guest_link_probe` の契約。
-    /// MAC-1・SEC-4・TASK-65.1 追補・#1877・#1374）。判定はしない。
+    /// MAC-1・SEC-4・TASK-65.1）。判定はしない（実機での観測の解釈と拒否範囲の見直しは未対応で、追跡は #1374）。
     VirtiofsLink,
 }
 
@@ -106,6 +89,8 @@ pub const MAX_REPORT_LINE_BYTES: usize = 256;
 pub const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// ゲスト内の mount point。`GUEST_MOUNT_BASE` 配下の検証済みパスのみ（REPAIR-2）。
+///
+/// `/`・`/proc`・`/sys`・`/dev` 等を覆う mount を構造的に表現できない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestMountPoint(String);
 
@@ -183,6 +168,9 @@ pub enum DirectiveError {
 }
 
 /// guest_mount 指定のある共有を指示トークン列（空白区切り）にする。指定が無ければ空文字列。
+///
+/// `:` は tag の文字種（`VirtiofsTag`）とも mount point の文字種（[`GuestMountPoint`]）とも重ならない。
+/// `ro` / `rw` は共有の `ShareAccess` から導き、指示で権限が広がることはない。
 pub fn encode_directives(shares: &VirtiofsSharesSpec) -> String {
     let tokens: Vec<String> = shares
         .shares()
@@ -232,6 +220,8 @@ pub fn parse_directives(cmdline: &str) -> Result<Vec<GuestMountDirective>, Direc
 }
 
 /// ユーザー指定のコマンドラインに予約キー（`fandhe.` 始まり）のトークンがあれば拒否する。
+///
+/// 検証済みの型を迂回した指示の差し込みを防ぐ。
 pub fn reject_reserved_keys(cmdline: &str) -> Result<(), ConfigError> {
     let mut offset = 0usize;
     for token in cmdline.split(' ') {
@@ -272,6 +262,9 @@ pub struct ReportParseError {
 pub type ReportItem = Result<GuestMountReport, ReportParseError>;
 
 /// 1 行（改行を除く）が報告行なら復号する。接頭辞が一致しない行は `None`（カーネルログ等）。
+///
+/// 末尾の `\r` は許容し、他の揺れは不正行にする。カーネルが起動時に出す `Kernel command line: ...` は
+/// 行頭が `fandhe-guest:` でないため報告と誤認しない。
 pub fn parse_report_line(line: &[u8]) -> Option<ReportItem> {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if !line.starts_with(REPORT_PREFIX.as_bytes()) {

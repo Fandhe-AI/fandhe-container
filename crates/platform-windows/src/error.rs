@@ -6,8 +6,7 @@
 //! （kernelCommandLine やユーザー名入りパスを含みうるため）。
 //!
 //! `.wslconfig` 操作（`wslconfig` モジュール）と WSL2 操作（`wsl2` モジュール。`Wsl2Error` は本型の別名）が
-//! 共通で使う。分類拡張は `#[non_exhaustive]` のため互換（TASK-67.5・#376 で
-//! `FailedPrecondition`・`Timeout`・`DataLoss` を追加し、WSL2 側の暫定エラー型を統合した）。
+//! 共通で使う。分類拡張は `#[non_exhaustive]` のため互換（TASK-67.5）。
 
 use std::error::Error;
 use std::fmt;

@@ -1,14 +1,14 @@
-//! macOS 実機の VM 起動試験が共有する、ゲスト資産の環境変数解決と spec の組み立て（MAC-1・MAC-2・REPAIR-1・#3351）。
+//! macOS 実機の VM 起動試験が共有する、ゲスト資産の環境変数解決と spec の組み立て（MAC-1・MAC-2・REPAIR-1）。
 //!
-//! `vm_boot.rs`（MAC-1・TASK-64.6）と `vm_cold_start.rs`（MAC-2・TASK-70 準備）の実機試験が、同じ環境変数
-//! （kernel・initrd・disk・cmdline）の読み取りと同じ `VmConfigSpec` の組み立てを複製していたため 1 本にまとめる。
+//! `vm_boot.rs`（MAC-1・TASK-64.6）と `vm_cold_start.rs`（MAC-2・TASK-70 準備）の実機試験で共有する、同じ環境変数
+//! （kernel・initrd・disk・cmdline）の読み取りと `VmConfigSpec` の組み立て。
 //! `Vm::launch` の呼び出し・待ちループ・期限は各試験に残す（計測の意味が違うため共通化しない）。
 //!
-//! 取り込み側は `vm_boot.rs`・`vm_cold_start.rs` に加え、`virtiofs_io.rs`・`virtiofs_link.rs`（#3456）。
+//! 取り込み側は `vm_boot.rs`・`vm_cold_start.rs` に加え、`virtiofs_io.rs`・`virtiofs_link.rs`。
 //! kernel 未設定時の panic 文言は呼び出し側が渡す。`virtiofs_link.rs` は disk を使わない（読むだけで無視する）。
 //!
 //! virtiofs 試験の `probe_spec`（`virtiofs_io.rs`）・`link_spec`（`virtiofs_link.rs`）は `console_boot_spec` の上に
-//! 組み直さない（#3484・REPAIR-1）。`link_spec` は意図して disk を付けず、組み直すと disk 無効化の上書きを
+//! 組み直さない（REPAIR-1）。`link_spec` は意図して disk を付けず、組み直すと disk 無効化の上書きを
 //! 共有側へ足すことになり、`FANDHE_CONTAINER_MACOS_VM_DISK_IMAGE` を設定した実機で挙動が変わりうる。重複は
 //! コンソール device の組み立て十数行に留まり、virtiofs・ゲスト mount・試験モードは試験ごとに違う。
 //! 実行時の確認は macOS のネイティブでしかできない（PR の CI は型検査のみ）ため、リスクに見合わない。

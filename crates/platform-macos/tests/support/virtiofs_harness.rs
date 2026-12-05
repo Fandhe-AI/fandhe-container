@@ -1,30 +1,23 @@
-//! virtiofs 実機試験の補助関数の共通化（MAC-1・REPAIR-1・#3099・#3351）。
+//! virtiofs 実機試験の補助関数の共通化（MAC-1・REPAIR-1）。
 //!
-//! `virtiofs_io.rs`（IO-5・TASK-65.4）と `virtiofs_link.rs`（SEC-4・#1877）が複製していた
-//! コンソールログの確定待ち・期限の解決をここへ 1 本にまとめる。スクラッチ・環境変数のパス読み・
-//! 末尾切り出しは std だけの `common.rs` に置く（#3351）。片方だけ直して食い違うことを防ぐ（REPAIR-1）。
+//! `virtiofs_io.rs`（IO-5・TASK-65.4）と `virtiofs_link.rs`（SEC-4）で共有する、コンソールログの確定待ち・期限の解決を
+//! 1 本にまとめ、片方だけ直して食い違うことを防ぐ（REPAIR-1）。スクラッチ・環境変数のパス読み・末尾切り出しは
+//! std だけの `common.rs` に置く。
 //!
-//! 呼び出し元は `virtiofs_io.rs`・`virtiofs_link.rs` と、本モジュールの単体試験 `virtiofs_harness.rs` の 3 つ。
-//! いずれも `#[path = "support/common.rs"] mod common;` を先に、続けて
-//! `#[path = "support/virtiofs_harness.rs"] mod harness;` をトップレベルで取り込む
-//! （本ファイルは `super::common` を参照する）。
+//! 取り込み: `virtiofs_io.rs`・`virtiofs_link.rs` と、本モジュールの単体試験 `virtiofs_harness.rs` の 3 つが
+//! `#[path = "support/common.rs"] mod common;` を先に、続けて `#[path = "support/virtiofs_harness.rs"] mod harness;` を
+//! トップレベルで取り込む（本ファイルは `super::common` を参照する）。`console_log::TRUNCATION_MARKER` と `std::os::unix` を
+//! 使うため取り込み側は unix 限定（`#![cfg(unix)]` か `#![cfg(target_os = "macos")]`）にし、ファイル自体には
+//! cfg を付けない（`guest_markers.rs` と同じ流儀）。
 //!
-//! `console_log::TRUNCATION_MARKER` と `std::os::unix` を使うため、取り込み側は unix 限定
-//! （`#![cfg(unix)]` か `#![cfg(target_os = "macos")]`）にすること。ファイル自体には cfg を付けない
-//! （`guest_markers.rs` と同じ流儀）。
+//! VM 起動後の「done 行の期限つき待ち → 停止 → 書き出し側の確定待ち → 確定後ログの打ち切り検査」は `launch_until_done`。
+//! 純粋な部分（`wait_done_line`・`read_settled_log`）は cfg なしで置き Linux でも単体試験する。`Vm` を触る
+//! `launch_until_done` だけ関数単位で `cfg(target_os = "macos")` を付ける（本ファイルは Linux の単体試験 target からも取り込まれるため）。
 //!
-//! VM 起動後の「done 行の期限つき待ち → 停止 → 書き出し側の確定待ち → 確定後ログの打ち切り検査」
-//! （#3416）は本モジュールの `launch_until_done` に寄せた。純粋な部分（`wait_done_line`・
-//! `read_settled_log`）は cfg なしで置き Linux でも単体試験する。`Vm` を触る `launch_until_done` だけ
-//! 関数単位で `cfg(target_os = "macos")` を付ける（`Vm` は macOS 限定で、本ファイルは Linux の単体試験
-//! target からも取り込まれるため）。期限・ポーリング間隔・失敗 message の文言は寄せる前から変えていない。
-//!
-//! ゲスト資産（kernel・initrd・disk・cmdline）の環境変数の読み取りは `vm_guest.rs` の `GuestAssets` に
-//! 寄せた（#3456。help 文は引数で渡せ、`virtiofs_link` が disk を読んで使わないだけで挙動差は無い）。
-//! 各試験に残すもの: help 文の文言と probe timeout の読み取り、fixture・spec の組み立て、ログの復号
-//! （`parse_probe_log` / `parse_link_log`）、停止後の共有の検証・観測。ゲスト出力は untrusted で、
-//! 検証責務は試験固有のため。`vm_boot` の 100 ms ポーリングと `vm_cold_start` の 1 ms watcher は
-//! 計測の意味が違うため統合しない（#3400）。
+//! ゲスト資産の環境変数の読み取りは `vm_guest.rs` の `GuestAssets` が担う。各試験に残すもの: help 文の文言と probe timeout の
+//! 読み取り、fixture・spec の組み立て、ログの復号（`parse_probe_log` / `parse_link_log`）、停止後の共有の検証・観測
+//! （ゲスト出力は untrusted で、検証責務は試験固有）。`vm_boot` の 100 ms ポーリングと `vm_cold_start` の 1 ms watcher は
+//! 計測の意味が違うため統合しない。
 
 use std::path::Path;
 use std::time::{Duration, Instant};

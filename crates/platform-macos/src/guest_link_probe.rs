@@ -1,11 +1,9 @@
-//! ゲスト init の virtiofs symlink・ハードリンク観測行の契約と、ホスト側の復号器（MAC-1・SEC-4・REPAIR-3・
-//! TASK-65.1 追補・#1877・#1374）。
+//! ゲスト init の virtiofs symlink・ハードリンク観測行の契約と、ホスト側の復号器（MAC-1・SEC-4・REPAIR-3・TASK-65.1）。
 //!
 //! `crates/guest-init` の観測モード（起動条件は [`crate::guest_mount::GuestTestMode::VirtiofsLink`]）が hvc0 へ
 //! 出す行を、ホストの結合試験 `tests/virtiofs_link.rs`（macOS 実機）が解釈する。ゲスト出力は untrusted として
-//! 扱い、名前空間を持つ行で契約の形に外れるものは位置によらず不正にする（fail-closed）。OS 非依存の純 std で、
-//! 3 OS の単体テストで具体値を固定する。guest-init 側の生成と本モジュールの復号の一致は
-//! `crates/guest-init/tests/contract.rs` が照合する。
+//! 扱い、名前空間を持つ行で契約の形に外れるものは位置によらず不正にする（fail-closed）。OS 非依存の純 std。
+//! guest-init 側の生成との一致は `crates/guest-init/tests/contract.rs` が照合する。
 //!
 //! 本モジュールは**観測の良し悪しを判定しない**。行の形が契約どおりか・終端 `done` があるかだけを見る。
 //! 観測結果の解釈と #1374 の条件 1・2 の記録は人間、拒否範囲を緩めるかはオーナーの判断（条件 3〜5）。
@@ -20,11 +18,10 @@
 //!
 //! 共有範囲外を指す symlink と既存のハードリンク（`nlink > 1`）は、`VmConfigSpec::check_share_conflicts` が
 //! 起動前に拒否するため fixture に入れられず、観測できない。
-//!
-//! 接頭辞は `guest_mount::REPORT_PREFIX`・`guest_probe::PROBE_NAMESPACE` と先頭から食い違うため、mount 報告や
-//! virtiofs-io のプローブの走査に誤認されない（逆も同じ）。
 
 /// link 行の名前空間。これで始まる行は版数によらず link 行として扱う（契約外なら不正）。
+///
+/// 接頭辞は `guest_mount::REPORT_PREFIX`・`guest_probe::PROBE_NAMESPACE` と先頭から食い違い、互いの走査に誤認されない。
 pub const LINK_NAMESPACE: &str = "fandhe-guest-test: virtiofs-link ";
 /// 本モジュールが解釈する版（v1）の接頭辞。[`LINK_NAMESPACE`] で始まる。
 pub const LINK_PREFIX: &str = "fandhe-guest-test: virtiofs-link v1 ";

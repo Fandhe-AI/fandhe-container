@@ -1,10 +1,11 @@
-//! virtiofs 共有マウントの結合試験（TASK-67.4・#375。WIN-1・WIN-2・ERR-1・REPAIR-5・REPAIR-12）。
+//! virtiofs 共有マウントの結合試験（TASK-67.4。WIN-1・WIN-2・ERR-1・REPAIR-5・REPAIR-12）。
 //!
 //! 偽の `wsl.exe`（`tests/bin/fake_wsl.rs` のマウント系モード）を実際に子プロセスとして起動し、
 //! `wsl2::test_support` 経由で公開 API と同じ処理（検出 → mount → mountinfo によるマウント ID・fstype の確認 →
-//! 起動ステップ → 解除）と、別プロセスからのコンテナ ID による回収（#1412）を 3 OS で確かめる。実行器との接続（argv の受け渡し・呼び出しごとのタイムアウト・
-//! 出力の解析）を通すことが目的で、ゲスト内スクリプトの振る舞いは模擬ゲストのユニットテスト
-//! （`src/wsl2/mount.rs`）と実機確認（tests/wsl2_virtiofs.rs の #[ignore] テスト。TASK-67.6 で作成。実行記録は #353）の担当。
+//! 起動ステップ → 解除）と、別プロセスからのコンテナ ID による回収を 3 OS で確かめる。実行器との接続
+//! （argv の受け渡し・呼び出しごとのタイムアウト・出力の解析）を通すことが目的で、ゲスト内スクリプトの
+//! 振る舞いは模擬ゲストのユニットテスト（`src/wsl2/mount.rs`）と実機確認
+//! （tests/wsl2_virtiofs.rs の #[ignore] テスト。TASK-67.6。実行記録は #353）の担当。
 //! feature `wsl2-test-support` が必要（`cargo test -p fandhe-container-platform-windows --all-features`）。
 //! feature なしでは本ファイル全体を外し、0 件の test target になる（Cargo.toml のコメント参照）。
 
@@ -303,7 +304,7 @@ fn launch_shares_one_deadline_between_detect_and_prepare() {
     assert!(mounted(&exe).is_empty());
 }
 
-/// WIN-2・PLUG-7・REPAIR-12（#1412 の A1）: 準備した側の `PreparedLaunch` を捨てても（解除に失敗したまま終わった
+/// WIN-2・PLUG-7・REPAIR-12（A1）: 準備した側の `PreparedLaunch` を捨てても（解除に失敗したまま終わった
 /// プロセスの模擬）、偽 `wsl.exe` は呼び出しごとに別プロセスなので、ゲスト側の状態（マウント表と記録）だけを
 /// 引き継いだ別の呼び出しがコンテナ ID だけを手がかりにマウントを外し、記録を消す。
 #[test]
@@ -360,7 +361,7 @@ fn recover_by_container_id_from_another_process() {
     assert_eq!(again, RecoveryReport::default());
 }
 
-/// WIN-2・PLUG-7（#1412 の A2）: 別のコンテナ ID のマウントと記録には触れない。
+/// WIN-2・PLUG-7（A2）: 別のコンテナ ID のマウントと記録には触れない。
 #[test]
 fn recover_leaves_other_containers_alone() {
     let exe = fresh_fake("mount_recover_other");
@@ -411,7 +412,7 @@ fn add_marked_record(exe: &Path, marker: &str) {
     writeln!(f, "00ee\t99\t/mnt/fandhe/old\t{marker}").unwrap();
 }
 
-/// WIN-2・PLUG-7（#1412）: 旧形式 1 行の記録が混在しても、新形式の所有者の回収は成功する。壊れた記録は拒否する。
+/// WIN-2・PLUG-7: 旧形式 1 行の記録が混在しても、新形式の所有者の回収は成功する。壊れた記録は拒否する。
 #[test]
 fn recover_skips_legacy_record_but_rejects_bad_record() {
     let exe = fresh_fake("mount_recover_legacy");
@@ -443,7 +444,7 @@ fn recover_skips_legacy_record_but_rejects_bad_record() {
     assert_eq!(mounted(&exe), ["/mnt/fandhe/work"]);
 }
 
-/// REPAIR-5（#1412 の A4）: 回収は検索・mountinfo の読み取り・各 umount で 1 つの合計期限を共有する。偽 `wsl.exe`
+/// REPAIR-5（A4）: 回収は検索・mountinfo の読み取り・各 umount で 1 つの合計期限を共有する。偽 `wsl.exe`
 /// （`mount_recover_slow`）は検索と全 mountinfo の応答前に 600 ms ずつ眠るため、合計期限 1 秒では検索（600 ms 以上）の
 /// 後に残る 400 ms 未満で mountinfo を読み切れず `TIMEOUT` で止まり、何も外さない（呼び出しごとに 1 秒を持つ実装では
 /// 止まらない）。期限が十分なら同じ状態から回収できる（期限切れは記録を壊さず、やり直せる）。
@@ -479,7 +480,7 @@ fn recover_shares_one_deadline_across_calls() {
     assert!(records(&exe).is_empty());
 }
 
-/// REPAIR-5・#1412: `/run` が読み取り専用で記録を消せない場合、umount が成立しても `Ok` にせず未完了
+/// REPAIR-5: `/run` が読み取り専用で記録を消せない場合、umount が成立しても `Ok` にせず未完了
 /// （`FAILED_PRECONDITION`）で返し、記録を保持する。何度やり直しても記録が残る限り完了を装わない。
 #[test]
 fn recover_reports_incomplete_when_record_cannot_be_removed() {

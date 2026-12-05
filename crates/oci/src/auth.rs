@@ -1,28 +1,16 @@
-//! 匿名トークン取得の純粋な部分: `WWW-Authenticate` の解析・`realm` の検証・トークン応答のパース
-//! （TASK-51.2・OCI-1・MS-4）。
+//! 認証の純粋な部分: `WWW-Authenticate` の解析・`realm` の検証・トークン応答のパース・Basic 資格情報型
+//! （TASK-51.2・TASK-54.1・TASK-54.2・OCI-1・OCI-3・MS-4）。
 //!
-//! 通信は行わない。`registry` モジュールの `RegistryClient::authenticate_anonymous` が 401 チャレンジの
-//! ヘッダ値と、トークンエンドポイントの応答本文をここへ渡し、得た `RegistryAuth` を後続の manifest 取得
-//! （#402）・blob 取得（#403）が `Authorization` ヘッダに載せる。判定を純関数へ寄せているのは、ネットワーク
-//! なしで具体値のテストを書けるようにするため（REPAIR-12）。
+//! 通信は行わない。`registry` の `RegistryClient::authenticate_anonymous` などが 401 チャレンジのヘッダ値と応答本文を
+//! ここへ渡す。判定を純関数へ寄せるのは、ネットワークなしで具体値のテストを書くため（REPAIR-12）。
 //!
-//! 入力はすべて非信頼（レジストリ応答）として扱う。長さ・件数を先に上限検証し、`unwrap` や添字アクセスを
-//! 使わない（coding-rust.md）。`realm` は接続先を決めるため SSRF の入口になる。`TokenRealm` に検証を閉じ
-//! 込め、不正な値を表現できないようにする（REPAIR-2）。
-//!
-//! 実装済み: Basic 認証の資格情報型 `BasicCredentials` とチャレンジ判定（TASK-54.1・OCI-3・MS-4・#416）。
-//! 資格情報は生成時に検証し（REPAIR-2）、`Authorization` ヘッダ値は `Debug` / エラーに出さない。
-//!
-//! 実装済み: 資格情報つき Bearer トークン交換（Basic 認証付きで realm へ GET する Docker token 認証。
-//! TASK-54.2・OCI-3・MS-4・#417）。realm は非信頼 URL のため、`realm_may_receive_credentials` が許可した
-//! ホストにだけ資格情報を送る（fail-closed）。
-//!
-//! 実装済み: `registry` への統一入口 `RegistryClient::authenticate`（チャレンジに応じた Basic / Bearer の
-//! 自動選択。TASK-54.3・OCI-3・#418）。
-//!
-//! 未実装（将来仕様）: OAuth2 の POST フロー（`grant_type=password` / `refresh_token`・OCI-3）、
-//! トークンのキャッシュと失効時の再取得。
-//! 資格情報の保管（docker config・credential helper）も範囲外。
+//! - 入力はすべて非信頼（レジストリ応答）。長さ・件数を先に上限検証し、`unwrap` や添字アクセスを使わない（coding-rust.md）。
+//! - `realm` は接続先を決めるため SSRF の入口になる。`TokenRealm` に検証を閉じ込め、不正な値を表現できなくする（REPAIR-2）。
+//! - 資格情報 `BasicCredentials` は生成時に検証し（REPAIR-2）、`Authorization` ヘッダ値は `Debug` / エラーに出さない。
+//! - 資格情報つき Bearer 交換 TASK-54.2 は、`realm_may_receive_credentials` が許可したホストにだけ資格情報を送る（fail-closed）。
+//! - 統一入口 `RegistryClient::authenticate`（TASK-54.3）がチャレンジに応じて Basic / Bearer を選ぶ。
+//! - 未実装（将来仕様）: OAuth2 の POST フロー（`grant_type=password` / `refresh_token`・OCI-3）、
+//!   トークンのキャッシュと失効時の再取得。資格情報の保管（docker config・credential helper）も範囲外。
 
 use crate::error::{OciError, OciErrorCode};
 use crate::reference::RegistryHost;

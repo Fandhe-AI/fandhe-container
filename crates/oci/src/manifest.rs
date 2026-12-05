@@ -1,25 +1,17 @@
-//! マニフェストと image index のパース・platform 選択（TASK-51.3・OCI-1・MS-4・#402）。
+//! マニフェストと image index のパース・platform 選択（TASK-51.3・OCI-1・MS-4）。
 //!
-//! `RegistryClient::fetch_manifest`（`registry`）が受信した本文と `Content-Type` を `parse_manifest` へ渡し、
-//! 検証済みの値型へ変換する。結果の config / layer の descriptor 一覧は blob 取得（#403）・digest 検証（#405）・
-//! rootfs 展開（TASK-52）の入力になる。
+//! `RegistryClient::fetch_manifest` が受信した本文と `Content-Type` を `parse_manifest` で検証済みの値型へ変換する。
+//! config / layer の descriptor 一覧は blob 取得・digest 検証・rootfs 展開（TASK-52）の入力になる。
 //!
-//! 対応する `mediaType` は OCI image manifest / image index と Docker schema 2 の manifest / manifest list の
-//! 4 種のみ。これ以外（Docker schema 1 を含む）は `Unimplemented` で拒否する（互換範囲の最終確定は spec で検討中）。
-//!
-//! pull で受けるレイヤーの `mediaType` は gzip の 2 種（`application/vnd.oci.image.layer.v1.tar+gzip`・
-//! `application/vnd.docker.image.rootfs.diff.tar.gzip`）のみ。それ以外（zstd は #2029 で保留中、非圧縮 tar・
-//! nondistributable・foreign を含む）は blob を取得する前に `ensure_supported_layer_media_types` が
-//! `Unimplemented` で拒否する（#2037・OCI-1・ERR-1）。この集合は展開側と同じ表
-//! （`crate::layer::LAYER_MEDIA_TYPES`）から導出する（#2311）。非圧縮 tar を pull で受けるかは暫定で
-//! 「受けない」（現状維持）とし、オーナー確認待ち。
-//!
-//! 本文はレジストリが返す非信頼入力として扱う。`unwrap` / `expect` / 添字アクセスを使わず、不正な JSON・
-//! 必須項目の欠落・不正な digest は `DataLoss` に分類する。message は固定文で、本文の断片は載せない
-//! （例外: 未対応のレイヤーの `mediaType` だけは、長さを制限し文字を置き換えて載せる）。
-//!
-//! 未実装（実装済みを装わない。REPAIR-3）: digest の突合（本文のハッシュと参照 digest・`Docker-Content-Digest`。
-//! #405）。ここで返す値は未検証であり、digest で取得した場合の本文ハッシュ一致検証は呼び出し側が #405 で行う。
+//! - 対応する `mediaType` は OCI image manifest / image index と Docker schema 2 の manifest / manifest list の
+//!   4 種のみ。これ以外（Docker schema 1 を含む）は `Unimplemented` で拒否する（互換範囲の最終確定は spec で検討中）。
+//! - pull で受けるレイヤーは gzip の 2 種（`application/vnd.oci.image.layer.v1.tar+gzip`・
+//!   `application/vnd.docker.image.rootfs.diff.tar.gzip`）のみ。それ以外（zstd は #2029 で保留中）は blob 取得前に
+//!   `ensure_supported_layer_media_types` が `Unimplemented` で拒否する（ERR-1）。非圧縮 tar を受けるかは暫定で
+//!   「受けない」とし、オーナー確認待ち。集合は `crate::layer::LAYER_MEDIA_TYPES` から導出する（#2311）。
+//! - 本文は非信頼入力。`unwrap` / `expect` / 添字アクセスを使わず、不正な JSON・必須項目の欠落・不正な digest は
+//!   `DataLoss`。message は固定文で本文の断片は載せない（例外: 未対応のレイヤーの `mediaType` は長さを制限して載せる）。
+//! - 未実装（REPAIR-3）: 本文のハッシュと参照 digest・`Docker-Content-Digest` の突合（#405）。返す値は未検証。
 
 use crate::error::{OciError, OciErrorCode};
 use crate::reference::Digest;

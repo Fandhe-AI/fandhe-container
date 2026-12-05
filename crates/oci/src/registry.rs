@@ -1,23 +1,19 @@
 //! レジストリクライアント基盤: 接続先 URL の組み立てと HTTP `Agent` の構築（TASK-51.1・OCI-1）。
 //!
-//! #402（manifest 取得）・#403（blob のストリーミング取得）が共通で使う土台。通信する公開メソッドは
-//! 匿名トークン取得の `RegistryClient::authenticate_anonymous`（TASK-51.2・#401）と manifest 取得の
-//! `RegistryClient::fetch_manifest`（TASK-51.3・#402）と、blob のストリーミング取得
-//! `RegistryClient::fetch_blob`（TASK-51.4・#403）。blob は `fetch_blob` では digest 未検証（`layer::verify_blob_digest` で別途検証する。#405。REPAIR-3）。
-//! Basic 認証の検証 `RegistryClient::authenticate_basic`（TASK-54.1・OCI-3・#416）と、資格情報つき Bearer
-//! トークン交換 `RegistryClient::authenticate_bearer`（TASK-54.2・OCI-3・#417）と、チャレンジに応じて
-//! Basic / Bearer を自動選択する統一入口 `RegistryClient::authenticate`（TASK-54.3・OCI-3・#418）も持つ。
-//! 新規利用は `authenticate` を推奨する。OAuth2 の POST フロー（`refresh_token`）は未実装。
+//! 通信する公開メソッド: 匿名トークン取得 `RegistryClient::authenticate_anonymous`（TASK-51.2）、
+//! manifest 取得 `fetch_manifest`（TASK-51.3）、blob のストリーミング取得 `fetch_blob`（TASK-51.4）、
+//! Basic 認証の検証 `authenticate_basic`（TASK-54.1）、Bearer トークン交換 `authenticate_bearer`（TASK-54.2）、
+//! 自動選択の統一入口 `authenticate`（TASK-54.3・OCI-3。新規利用はこれを推奨）。
+//! blob は `fetch_blob` では digest 未検証（`layer::verify_blob_digest` で別途検証する。REPAIR-3）。OAuth2 の POST フローは未実装。
 //!
 //! 安全側の既定値:
 //! - 平文 HTTP の経路を持たない（`https_only`。scheme は `https` 固定）
-//! - HTTP の 4xx / 5xx を ureq のエラーにしない（`http_status_as_error(false)`。401 チャレンジを #401 が扱うため）
+//! - HTTP の 4xx / 5xx を ureq のエラーにしない（`http_status_as_error(false)`。401 チャレンジを認証の入口が扱うため）
 //! - リダイレクト先へ `Authorization` を送らない（`RedirectAuthHeaders::Never`）。回数・ヘッダサイズに上限
 //! - DNS 解決・connect・リクエスト送信・応答ヘッダ待ちのタイムアウトは `Duration` 必須で、未設定にできない（REPAIR-5）
 //!
 //! 本文受信（`recv_body`）と全体（`global`）のタイムアウトは Agent 既定では無制限のまま。トークン取得は
-//! リクエスト単位で全体期限（`token_request_timeout`）と本文上限を設ける。blob の長時間転送は
-//! `blob_request_timeout`（全体期限）と `max_blob_bytes`（許容サイズ）で縛る。
+//! `token_request_timeout` と本文上限、blob の長時間転送は `blob_request_timeout` と `max_blob_bytes` で縛る。
 //! CA ファイルを指定する経路は範囲外（OS のストアと `SSL_CERT_FILE` / `SSL_CERT_DIR` のみ）。
 
 use crate::auth::{

@@ -1,66 +1,24 @@
 //! 展開先 `root` のディレクトリ fd 起点の操作（レイヤー展開の変更操作の閉じ込め。OCI-1・OCI-2・SEC-5・#2437）。
 //!
 //! # 役割
-//! `layer::extract` の `Extractor` は、各コンポーネントを `lstat` で確かめながら `root` 内の物理位置（symlink を
-//! 含まないコンポーネント列）を解決する。ただし確認から使用までの間に祖先が symlink へ差し替えられると、
-//! 文字列パスに対する変更操作は `root` の外へ出うる（TOCTOU）。本モジュールは変更操作（作成・削除・symlink・
-//! hardlink・`chown`・mode 変更）を、`root` を開いた fd を起点に行う口に束ねる。
+//! 確認（`lstat`）から使用までの間に祖先が symlink へ差し替えられると、パスへの変更操作は `root` の外へ出うる
+//! （TOCTOU）。作成・削除・symlink・hardlink・`chown`・mode 変更を、`root` を開いた fd 起点の口に束ねる。
 //!
 //! # 方式（Linux の x86_64 / aarch64）
-//! - `root` は展開の開始時に 1 回だけ `openat2` で開き（`O_NOFOLLOW`）、以後パスで開き直さない。
-//! - 親ディレクトリは、解決済みのコンポーネント列を `root` の fd からの相対パスとして
-//!   `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)` で開き直す。
-//!   コンポーネント列には symlink も `..` も含まれないはずなので、`RESOLVE_NO_SYMLINKS` は差し替えの検出器に
-//!   なる。確認の後に祖先が symlink へ差し替えられていれば `ELOOP`、マウントをまたげば `EXDEV`、非ディレクトリへ
-//!   差し替えられていれば `ENOTDIR` で失敗し、`FailedPrecondition`（`path_changed`）で fail-closed にする。
-//!   `RESOLVE_IN_ROOT` は二重の保険（仮に `..` や絶対パスが混じっても `root` の外へ出ない）である。
-//! - 最終コンポーネントへの操作は親 fd に対する `*at(2)` で、追従しない形（`O_EXCL`・`O_NOFOLLOW`・
-//!   `AT_SYMLINK_NOFOLLOW`・`linkat` の flags 0）で行う。
-//! - 古いカーネル（`openat2` は Linux 5.6 以降）や seccomp で `openat2` が使えない場合は、パス起点へ縮退せず
-//!   `Unimplemented` で展開の開始前に拒否する（fail-closed）。`Strip` ポリシーでも同じ。
-//!
-//! - 木ごとの削除は子を 1 コンポーネントずつ `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV` で
-//!   開いて下降する。所有者に `r` が無い（0000 等）ディレクトリは `O_PATH` の fd と `/proc/self/fd` 経由で権限を
-//!   戻して開き直す（`/proc` が必要。#2598）。公開の `remove_extracted_tree` も `remove_path_tree` でこの経路を使う
-//!   （`path` の親だけは信頼済みの接頭辞としてパスで開く）。マウントをまたぐ木は `FailedPrecondition` で拒否する
-//!   （非特権では作れないため試験で確かめていない）。
+//! - `root` は展開の開始時に 1 回だけ `openat2`（`O_NOFOLLOW`）で開き、以後パスで開き直さない。
+//! - 親は解決済みの列を `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`
+//!   で開き直す。差し替えは `ELOOP`・`EXDEV`・`ENOTDIR` になり、`FailedPrecondition` で fail-closed にする。
+//! - 最終コンポーネントは親 fd への `*at(2)` で、追従しない形（`O_EXCL`・`O_NOFOLLOW`・`AT_SYMLINK_NOFOLLOW`）で操作する。
+//! - `openat2` が使えない場合（Linux 5.6 未満・seccomp）はパス起点へ縮退せず、開始前に `Unimplemented`（`Strip` でも）。
+//! - 木ごとの削除は子を 1 つずつ `RESOLVE_NO_SYMLINKS` 系で開いて下降する。所有者に `r` が無いディレクトリは
+//!   `O_PATH` と `/proc/self/fd` 経由で開き直す（`/proc` が必要）。マウントをまたぐ木は `FailedPrecondition`。
+//! - bundle の `rootfs/` と親（`open_existing_dir`・`create_child_private_dir` 等）、fd で受ける展開の根と閉じ込めの祖先
+//!   （[`ExtractRoot`]。`AnchoredRoot::is_beneath` が (dev, ino) で判定）も同じ型で fd 起点にする。
 //!
 //! # 他の OS・アーキテクチャ
-//! macOS・Windows・Linux の他アーキテクチャは従来どおりパス起点の `std::fs` で動く（特殊ビットの保持は
-//! Linux 限定で `UnsupportedHost` に落ちるため、SEC-5 の TOCTOU は Linux 固有）。Linux の x86_64 / aarch64 以外は
-//! 定数と syscall 番号を確かめていないため、`open` が `Unimplemented` で拒否する。
-//!
-//! create 経路の bundle `rootfs/` も同じ入口で扱う（#4283）: `ExtractRoot::create_private_dir` が親だけをパスで開いて
-//! `mkdirat` → `openat2` で 0700 の根を作り、展開後の chmod（`set_mode`）・`proc` の作成（`ensure_child_dir`）・
-//! passwd / group の読み取り（`read_rootfs_file_in`）も同じ fd 起点で行う。`matches_path` は最後に根のパスが同じ実体か
-//! を照合する検出器。Linux 以外の unix はパス起点で、入口の再検査に頼る（本番の macOS は cli の `non_linux_failure` が
-//! ホストでの展開の前に fail-closed にする）。
-//!
-//! bundle の親（cri の `SpecBundleProvider` の `<root>/<id>`）も同じ型で fd 起点にする（#4321）: `open_existing_dir` が
-//! root を `RESOLVE_NO_SYMLINKS` で開いて固定し、`create_child_private_dir`・`open_child_dir`・`create_new_file`・
-//! `remove_child_tree(_bounded)` が子の作成・排他書き込み・木ごとの削除を fd 起点で行う（削除は symlink を辿らず unlink する
-//! だけ）。`child_matches` は子の名前が開いた別の fd と同じ実体かを照合する検出器で、差し替えを検出したら呼び出し側は名前に
-//! 触れない。Linux 以外の unix・Windows はパス起点（`child_matches` は常に真）。
-//!
-//! `child_names` は root の fd を `.` で開き直した独立の description で子の名前を列挙する（#4378。cri の
-//! `list_bundle_ids` が root の差し替え後におとりの中身を読まないため）。
-//!
-//! 展開の根を fd で受ける入口（#4180）: パスを受ける `extract_image_layers_bounded` とは別に、開いた fd を
-//! [`ExtractRoot`] で受ける `extract_image_layers_bounded_in` がある。cri の pull が `staging/<id>/unpack/entry/rootfs` を
-//! pull ディレクトリの fd 起点で作って渡す。この場合、変更操作は渡された fd を起点にし（`AnchoredRoot` を開き直さない）、
-//! 親ディレクトリの確認（`lstat`）は `/proc/self/fd/<fd>` 配下のパスで行う（開く時に dev / ino が fd と一致することを
-//! 確かめ、一致しない・`/proc` が無いときはパス起点へ縮退せず `Unimplemented`）。これにより確認も変更も同じ実体を見る。
-//!
-//! 閉じ込めの祖先（#4804・SEC-5・SEC-1）: `PreserveIfOwnerMapped` の閉じ込めを `root` 自身ではなく 0700 の祖先で判定する
-//! ため、祖先も [`ExtractRoot`] で受ける。「`root` が祖先の配下か」は `AnchoredRoot::is_beneath` が `root` の fd から
-//! `..` を `openat2` で辿り (dev, ino) を比べて判定する（パス文字列・`/proc` の readlink を使わない）。
-//!
-//! 展開と `remove_extracted_tree` を（パスを受ける入口で）fd 起点にしない理由（#2598）: macOS・Windows の本番経路は cli の
-//! `non_linux_failure` が先に fail-closed にし、ホストでの展開に届かない（実行はゲストの Linux 側）。macOS の
-//! `openat` 系・Windows のハンドル起点操作には新しい FFI 宣言と libc 照合・オーナー判断が要る。Linux の他
-//! アーキテクチャでは展開が `Unimplemented` のため展開物が存在せず、`remove_extracted_tree` は空の木を消すだけ
-//! なのでパス起点のままにする。残余はパス起点の TOCTOU（確認から使用までの間の祖先の差し替え）と、木の中に
-//! 残ったマウントの中身まで消しうること（REPAIR-3。`docs/design/oci-layer-special-bits.md` の「未実装」）。
+//! macOS・Windows・Linux の他アーキテクチャはパス起点の `std::fs`（特殊ビットの保持は Linux 限定のため SEC-5 の
+//! TOCTOU は Linux 固有）。Linux の他アーキテクチャは `open` が `Unimplemented` で拒否する。
+//! 残余はパス起点の TOCTOU と、木の中のマウントの中身まで消しうること（REPAIR-3。#2598）。
 //!
 //! # 呼び出し文脈
 //! `extract_stack` / `extract_zero_layers` が `AnchoredRoot::open` で作り、`Extractor` が保持する。syscall は

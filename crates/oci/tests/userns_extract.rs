@@ -1,27 +1,23 @@
 //! rootless の user namespace の中でのレイヤー展開（`OwnershipPolicy::ChownInUserNamespace`）の実機前提試験
-//! （OCI-2・SEC-5・#2382）。
+//! （OCI-2・SEC-5）。
 //!
-//! `harness = false`（単一スレッドの独自 `main`）。`-- --ignored` を付けたときだけ実行し、付けなければ
-//! 何もせず成功する（既定のテスト集合に実機前提を混ぜない。AGENTS.md「実機前提テスト」）。
+//! `harness = false`（単一スレッドの独自 `main`）。`-- --ignored` を付けたときだけ実行し、付けなければ何もせず
+//! 成功する（既定のテスト集合に実機前提を混ぜない。AGENTS.md「実機前提テスト」）。
 //!
 //! 構成: 外側（初期 user namespace・非 root）が `unshare --user --map-root-user` で自分自身を `--case <名前>` つきで
-//! 再起動する。子は単一スレッドの新しいプロセスで、ホストの euid / egid が namespace の中の 0 に写っている
-//! （単一行の写像）。子が公開 API で展開し、外側がホストから見た所有者・mode を確かめる。
-//! 前提: 非特権 user namespace を作れること・util-linux の `unshare`・非 root での実行。満たさなければ
-//! 成功を装わず失敗する。
+//! 再起動する。子はホストの euid / egid が namespace の中の 0 に写る（単一行の写像）新しいプロセスで、
+//! 公開 API で展開する。外側がホストから見た所有者・mode を確かめる。
+//! 前提: 非特権 user namespace を作れること・util-linux の `unshare`・非 root。満たさなければ失敗する。
 //!
-//! 範囲写像のケース（`subordinate_*`。#2642）: `newuidmap` / `newgidmap` による範囲写像（コンテナ 0 → 起動ユーザー、
+//! 範囲写像のケース（`subordinate_*`）: `newuidmap` / `newgidmap` の範囲写像（コンテナ 0 → 起動ユーザー、
 //! 1.. → subuid / subgid）の中での展開を確かめる。子は `unshare` を介さず、core の本番と同じ公開経路
-//! （`SubordinateIdSource::resolve_id_maps` → `plan_rootless_subordinate` → `isolate_rootless_subordinate`。
-//! start と pull の展開が共有する解決部品〔#2389〕）で user namespace へ入る（dev-dependency の core を使う）。
-//! `ChownInUserNamespace` に渡す写像も同じ解決結果から作るため、`/proc/self/{uid,gid}_map` との一致照合が通る。
-//! 外側はホストから見た所有者（subuid / subgid 範囲への写像）を具体値で照合し、最後に namespace の中で木を消す
-//! （subuid 所有のディレクトリはホストの euid では消せない）。
-//! 追加の前提: `uidmap`（setuid の `newuidmap` / `newgidmap`）・自分の subuid / subgid の行・環境変数 `USER`。
-//! 欠けていれば skip せず失敗する（opt-in にしない。`rootless_image_rootfs_remove` と同じ扱い）。
+//! （`SubordinateIdSource::resolve_id_maps` → `plan_rootless_subordinate` → `isolate_rootless_subordinate`）で
+//! user namespace へ入る（dev-dependency の core）。写像も同じ解決結果から作るため `/proc/self/{uid,gid}_map` との照合が通る。
+//! 外側は subuid / subgid 範囲への写像を具体値で照合し、最後に namespace の中で木を消す（ホストの euid では消せない）。
+//! 追加の前提は `uidmap`・自分の subuid / subgid の行・環境変数 `USER` で、欠けていれば skip せず失敗する。
 //!
-//! 未検証の範囲: 本番の展開器が user namespace へ入って `ImageRootfsUnpacker::unpack` から展開する配線は
-//! 本試験の対象外（配線先は #482・#2792。cli の本番の展開器〔#2377〕は `Keep` の展開で、範囲写像は未配線）。root で走る分岐は CI では回さない（#1621）。
+//! 未検証の範囲: 本番の展開器が user namespace へ入って展開する配線は対象外（配線先は #482・#2792。cli の本番の
+//! 展開器は `Keep` の展開で範囲写像は未配線）。root で走る分岐は CI では回さない（#1621）。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

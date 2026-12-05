@@ -1,38 +1,22 @@
-//! 取得済み blob の sha256 digest 検証（TASK-52.1・OCI-1・MS-4・#405）。
+//! 取得済み blob の sha256 digest 検証・gzip 展開・`mediaType` による入口の選択（TASK-52.1・TASK-52.2・OCI-1・MS-4）。
 //!
-//! `RegistryClient::fetch_blob`（TASK-51.4）が保存した blob はサイズ検証のみで、本文のハッシュは
-//! descriptor の digest と未突合である。このモジュールはファイルを固定長バッファで読んで sha256 を計算し、
-//! 参照 digest と完全一致しなければ `DataLoss` で拒否する（fail-closed。ソフトウェアとデータの完全性）。
+//! `fetch_blob`（TASK-51.4）が保存した blob はサイズ検証のみで、本文のハッシュは descriptor の digest と未突合である。
+//! ファイルを固定長バッファで読んで sha256 を計算し、参照 digest と一致しなければ `DataLoss` で拒否する（fail-closed）。
 //!
-//! 呼び出し契約: layer 展開（TASK-52.x）やキャッシュ公開の前に、呼び出し側が本検証を通すこと。
-//! イメージの展開へ渡す blob は、検証済みを型で表す `VerifiedLayerBlob`（下記）で作る（#2309）。
-//! 検証対象は呼び出し側が管理するステージング領域のファイル（pull では `PullSession` の `<root>/staging/<pull-id>/`。#474）とし、パスはエラー文言に載せない。
-//! 未実装（後続 issue）: `fetch_blob` 内への組み込み（`fetch_blob` の戻り値はパスを持たない。確定後に `PullSession::verify_staged_blob` で検証する。#2765）、manifest 本文の digest 突合。tar 展開は子モジュール `extract` に実装済みで、キャッシュ格納と展開の配線は cri の `image_pull` が担う（#2323）。
-//!
-//! 開いたハンドルでの検証（OCI-1・#446）: 呼び出し側が blob の所有者・権限・ハードリンク数を確認してから
-//! 内容を検証する場合（`fandhe-container-cri` の `PullImage` のキャッシュ再利用・公開）は、
-//! `open_blob_nofollow` で最終要素の symlink を辿らずに開き、そのハンドルのメタデータを確認したうえで
-//! `verify_blob_file_digest` に同じハンドルを渡す。パスを再解決しないため、確認と読み取りの間に
-//! 別のファイルへ差し替えられない。個別の関数（`open_blob_nofollow`・`verify_blob_file_digest`）は信頼条件を判定しない。
-//! 信頼条件・digest・サイズを同じハンドルで確かめる入口が `VerifiedLayerBlob::open` で、イメージ展開
-//! （`extract::extract_image_layers`）はこの値だけを受ける（#2309）。パスを受ける `verify_blob_digest(_with)`・
-//! `open_gzip_layer`・`decompress_layer_to_writer(_with)` は、呼び出し側が排他的に所有する
-//! 0700 のステージングにある blob に限る部品で、キャッシュの再利用と展開には使わない。
-//!
-//! gzip 展開（TASK-52.2・OCI-1・#407）: digest 検証済みの圧縮 blob を `GzipLayerReader` で逐次展開し、
-//! 後続の tar 展開（TASK-52.3）へ tar バイトストリームとして渡す。展開後サイズの上限は必須引数で、
-//! 超過した最初の読み取りで中断する（decompression bomb 対策。メモリ使用量は展開サイズに依存しない）。
-//! 呼び出し契約: 展開の前に `verify_blob_digest`（ステージングのパス）か `VerifiedLayerBlob::open` を通すこと。digest は圧縮 blob に対する値であり、
-//! 展開後 tar の diff_id（config の `rootfs.diff_ids`）との突合は `extract::extract_image_layers` が行う
-//! （#2017・OCI-1）。gzip トレーラ（CRC32・ISIZE）は EOF まで読み切ったときにだけ検証されるため、
-//! tar 側は EOF まで読むこと。
-//!
-//! レイヤーの `mediaType` による入口の選択（#2017・OCI-1）: `LayerMediaType::parse` が gzip / 非圧縮 tar を
-//! 区別し、非圧縮は `PlainLayerReader`（gzip と同じ展開後サイズ上限つき）で開く。zstd など未対応の
-//! `mediaType` は推測で開かず `Unimplemented` で拒否する（zstd 対応の要否は #2029 で判断）。
-//!
-//! tar 展開（TASK-52.3・OCI-1・#409）は子モジュール `extract` が担う（呼び出し契約と未実装項目はそちらを参照）。
-//! 複数レイヤーの重ね合わせ展開（TASK-52.4・#410）も同モジュールの `extract_layers`（ストリーム版）/ `extract_image_layers`（検証済みハンドル版。パスを開き直す旧入口は #2535 で廃止）。
+//! - 呼び出し契約: layer 展開（TASK-52）やキャッシュ公開の前に本検証を通す。検証対象は呼び出し側が管理するステージング領域の
+//!   ファイル（pull では `PullSession` の `<root>/staging/<pull-id>/`）で、パスはエラー文言に載せない。
+//! - 開いたハンドルでの検証（OCI-1）: `open_blob_nofollow` で最終要素の symlink を辿らずに開き、そのハンドルの
+//!   メタデータ（所有者・権限・ハードリンク数）を確認して、同じハンドルを `verify_blob_file_digest` に渡す。
+//!   この 2 関数は信頼条件を判定しない。信頼条件・digest・サイズを同じハンドルで確かめる入口が `VerifiedLayerBlob::open`
+//!   で、`extract::extract_image_layers` はこの値だけを受ける。
+//! - パスを受ける `verify_blob_digest(_with)`・`open_gzip_layer`・`decompress_layer_to_writer(_with)` は、呼び出し側が
+//!   排他的に所有する 0700 のステージングの blob に限る部品で、キャッシュの再利用と展開には使わない。
+//! - gzip 展開: `GzipLayerReader` で逐次展開する。展開後サイズの上限は必須で、超過した最初の読み取りで中断する
+//!   （decompression bomb 対策）。gzip トレーラ（CRC32・ISIZE）は EOF まで読み切ったときだけ検証されるため、tar 側は EOF まで読む。
+//! - `mediaType` による入口の選択: `LayerMediaType::parse` が gzip / 非圧縮 tar を区別する。zstd など未対応の
+//!   `mediaType` は推測で開かず `Unimplemented` で拒否する（要否は #2029）。
+//! - 未実装: `fetch_blob` 内への digest 検証の組み込み（確定後に `PullSession::verify_staged_blob` で検証する）と、manifest 本文の突合。
+//!   tar 展開と複数レイヤーの重ね合わせ（TASK-52.4）は子モジュール `extract` が担う。
 
 mod anchored;
 pub mod extract;

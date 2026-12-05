@@ -19,6 +19,9 @@
 //!   失敗処理を繰り返さない）。読み取りは EOF まで続けて破棄する（読みを止めるとパイプが詰まり、コンテナ側の write が
 //!   ブロックするため）。失敗コードを [`StreamSummary::error_code`] に、sink へ届かなかった行数（失敗した行を含む）を
 //!   [`StreamSummary::discarded_lines`] に残す。
+//! - 結果版（[`LogSink::append_part_outcome`]・[`LogSink::flush_outcome`]）の [`SinkOutcome::Unaccepted`] は、
+//!   その呼び出しを受理しなかったが捕捉は止めないことを表す。コードを `error_code` に載せ、未受理の断片を含む行を
+//!   終端で 1 回だけ `discarded_lines` に数え、以後も sink を呼ぶ（判断は docs/design/log-sink-unaccepted.md）。
 //! - [`LogCapture::drain`] は期限付き（REPAIR-5）。期限切れ（孫プロセスがパイプを保持し続ける場合等）では
 //!   ブロック中の `Read` を外から中断する汎用手段がないため、リーダースレッドは切り離される。
 //!   `drain` は `Err` を返す全経路（期限切れ・溢れる timeout・リーダーの異常終了）で、返る前に捕捉を取り消す。
@@ -741,6 +744,16 @@ pub struct LinePart<'a> {
     pub head: &'a [u8],
 }
 
+/// sink の結果版メソッドの結果（SUP-7・CRI-2・REPAIR-4）。`Err`（以後呼ばない）と別に「受理しなかった」を返す。
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkOutcome {
+    /// 受理した。
+    Accepted,
+    /// この呼び出しの内容を受理しなかったが、以後も呼んでよい（復旧し得る sink 用）。コードは失敗の種別。
+    Unaccepted(ErrorCode),
+}
+
 /// 捕捉した行の記録先の拡張点。ファイル・ローテーション実装は [`rotating::RotatingFileSink`]（SUP-7・TASK-164.2）。
 pub trait LogSink: Send + Sync {
     /// 1 行（LF 抜き・[`MAX_LINE_BYTES`] 以下）を追記する。失敗は構造化エラーで返す（panic しない）。
@@ -774,10 +787,32 @@ pub trait LogSink: Send + Sync {
 
     /// `append` が `Ok` を返した行を記録先へ書き出す（TASK-164.3・SUP-7）。既定は何もしない（バッファを持たない sink 用）。
     ///
-    /// リーダーが read のたびと終了前に呼ぶ（[`LogCapture::cancel`] も取消し後に 1 回呼ぶ）。有限時間で戻ること。`Err` を返すと `append` と同様、
+    /// リーダーが read のたびと終了前に [`Self::flush_outcome`] 経由で呼ぶ（[`LogCapture::cancel`] も取消し後に 1 回呼ぶ）。有限時間で戻ること。`Err` を返すと `append` と同様、
     /// そのストリームでは以後 sink を呼ばない。
     fn flush(&self) -> Result<(), TraitError> {
         Ok(())
+    }
+
+    /// [`Self::append_part`] の結果版。捕捉リーダーはこちらを呼ぶ。既定は `Ok` を [`SinkOutcome::Accepted`] に写す。
+    ///
+    /// 受理できないが復旧し得る sink は上書きして [`SinkOutcome::Unaccepted`] を返す（以後も呼ばれる）。
+    /// 上書きする sink は従来版と挙動を揃え、内側の sink を包む sink は内側の結果版を呼ぶ（未受理を `Accepted` にしない）。
+    /// `Err` の扱いと有限時間で戻ることは [`Self::append`] と同じ。
+    fn append_part_outcome(
+        &self,
+        stream: StreamKind,
+        bytes: &[u8],
+        part: LinePart<'_>,
+    ) -> Result<SinkOutcome, TraitError> {
+        self.append_part(stream, bytes, part)
+            .map(|()| SinkOutcome::Accepted)
+    }
+
+    /// [`Self::flush`] の結果版。捕捉リーダーはこちらを呼ぶ。既定は `Ok` を [`SinkOutcome::Accepted`] に写す。
+    ///
+    /// [`SinkOutcome::Unaccepted`] はコードを `error_code` に載せるだけで、受理済みの行は数え直さない。
+    fn flush_outcome(&self) -> Result<SinkOutcome, TraitError> {
+        self.flush().map(|()| SinkOutcome::Accepted)
     }
 }
 
@@ -919,12 +954,13 @@ impl StreamSummary {
     pub fn truncated_lines(&self) -> u64 {
         self.truncated_lines
     }
-    /// sink へ届かなかった行数。sink の追記失敗によるもの（失敗した行と、以後に読み捨てた行）と、
-    /// 読み取りエラーで未完了のまま破棄した末尾行を数える。[`Self::lines`] の内数。
+    /// sink へ届かなかった行数。sink の追記失敗によるもの（失敗した行と、以後に読み捨てた行）、
+    /// [`SinkOutcome::Unaccepted`] の断片を含む行（1 行 1 回）と、読み取りエラーで未完了のまま破棄した末尾行を数える。
+    /// [`Self::lines`] の内数。
     pub fn discarded_lines(&self) -> u64 {
         self.discarded_lines
     }
-    /// 読み取りまたは sink 追記で最初に起きた失敗のコード。
+    /// 読み取り・sink の追記と flush の失敗、または [`SinkOutcome::Unaccepted`] のうち最初のもののコード。
     pub fn error_code(&self) -> Option<ErrorCode> {
         self.error_code
     }
@@ -1235,7 +1271,7 @@ impl LogCapture {
     /// [`CANCEL_SETTLE_TIMEOUT`] まで待つ。待ち切れなかった場合は `Timeout`（取消し自体は成立しており、
     /// 実行中だった追記〔ストリームあたり高々 1 件〕だけが後から完了し得る）。ストリームは取り戻せない。
     ///
-    /// 契約（SUP-7）: 実行中の追記が終わった（`Ok` を返す）場合、返る前に [`LogSink::flush`] を呼び、受理済みの行を
+    /// 契約（SUP-7）: 実行中の追記が終わった（`Ok` を返す）場合、返る前に [`LogSink::flush_outcome`] を呼び、受理済みの行を
     /// 書き出す（リーダーは取消し後に flush しないため、ここで行わないと sink 内バッファの行が見えないまま失われる）。
     /// この時点でリーダーによる sink 呼び出しは無いので競合しない。flush の失敗はその `Err` を返す。
     /// flush は別スレッドで実行し、さらに [`CANCEL_SETTLE_TIMEOUT`] まで待つ（超過は `Timeout`。最大でも合計 2 倍の猶予で戻る。
@@ -1291,6 +1327,8 @@ struct LineSplitter<'a> {
     cancelled: bool,
     /// sink の追記が失敗した（以後は sink を呼ばず、読み捨てる）。
     sink_failed: bool,
+    /// 現在の行の断片のどれかが未受理（[`SinkOutcome::Unaccepted`]）だった（終端で 1 回だけ数える）。
+    line_unaccepted: bool,
     buf: Vec<u8>,
     /// 現在の行の断片の通し番号（次に渡す断片の `index`）。
     index: u64,
@@ -1344,6 +1382,7 @@ impl LineSplitter<'_> {
         self.buf.clear();
         self.head = Vec::new();
         self.index = 0;
+        self.line_unaccepted = false;
     }
 
     /// sink のバッファを書き出す。取消し・失敗の扱いは [`Self::emit`] と同じ（取消し後・失敗後は呼ばない）。
@@ -1352,17 +1391,23 @@ impl LineSplitter<'_> {
         if self.cancelled || self.sink_failed {
             return;
         }
-        match self.cancel.run_unless_cancelled(|| self.sink.flush()) {
+        match self
+            .cancel
+            .run_unless_cancelled(|| self.sink.flush_outcome())
+        {
             None => self.cancelled = true,
             Some(Err(e)) => {
                 self.summary.error_code.get_or_insert(e.code());
                 self.sink_failed = true;
             }
-            Some(Ok(())) => {}
+            Some(Ok(SinkOutcome::Unaccepted(code))) => {
+                self.summary.error_code.get_or_insert(code);
+            }
+            Some(Ok(SinkOutcome::Accepted)) => {}
         }
     }
 
-    /// 作業バッファを 1 断片として [`LogSink::append_part`] へ渡す。取消し・失敗の扱いは従来の 1 行追記と同じ。
+    /// 作業バッファを 1 断片として [`LogSink::append_part_outcome`] へ渡す。取消し・失敗の扱いは従来の 1 行追記と同じ。
     /// 終端（`Lf`・`Eof`）で行を集計し、状態を初期化する（`Continued` は先頭断片を保持して次へ進む）。
     fn emit_part(&mut self, end: PartEnd) {
         if !self.sink_failed {
@@ -1374,17 +1419,25 @@ impl LineSplitter<'_> {
             // 取消しの確認と「実行中」の計上を不可分にする（要求後に新しい追記を始めない）。
             let Some(appended) = self
                 .cancel
-                .run_unless_cancelled(|| self.sink.append_part(self.kind, &self.buf, part))
+                .run_unless_cancelled(|| self.sink.append_part_outcome(self.kind, &self.buf, part))
             else {
                 self.cancelled = true;
                 self.buf.clear();
                 self.head = Vec::new();
                 return;
             };
-            if let Err(e) = appended {
-                // 読み取りは続ける（パイプを詰まらせない）が、以後このストリームでは sink を呼ばない。
-                self.summary.error_code.get_or_insert(e.code());
-                self.sink_failed = true;
+            match appended {
+                Ok(SinkOutcome::Accepted) => {}
+                // 捕捉は止めず、行の終端で 1 回だけ数える。
+                Ok(SinkOutcome::Unaccepted(code)) => {
+                    self.summary.error_code.get_or_insert(code);
+                    self.line_unaccepted = true;
+                }
+                Err(e) => {
+                    // 読み取りは続ける（パイプを詰まらせない）が、以後このストリームでは sink を呼ばない。
+                    self.summary.error_code.get_or_insert(e.code());
+                    self.sink_failed = true;
+                }
             }
         }
         if end == PartEnd::Continued {
@@ -1398,7 +1451,7 @@ impl LineSplitter<'_> {
             self.index = self.index.saturating_add(1);
             return;
         }
-        if self.sink_failed {
+        if self.sink_failed || self.line_unaccepted {
             self.summary.discarded_lines = self.summary.discarded_lines.saturating_add(1);
         }
         self.summary.lines = self.summary.lines.saturating_add(1);
@@ -1408,10 +1461,11 @@ impl LineSplitter<'_> {
         self.buf.clear();
         self.head = Vec::new();
         self.index = 0;
+        self.line_unaccepted = false;
     }
 }
 
-/// `sink.flush()` を別スレッドで実行し、`until` まで結果を待つ。超過は `Timeout`、スレッド起動失敗は `Internal`。
+/// `sink.flush_outcome()` を別スレッドで実行し、`until` まで結果を待つ。超過は `Timeout`、スレッド起動失敗は `Internal`。
 /// 超過した flush はスレッド側で完了し得る（呼び出しスレッドは止まらない。REPAIR-5）。
 /// 戻らない flush が溜まらないよう、`budget` の flush 枠（[`MAX_LIVE_FLUSHERS`]）を確保できなければ
 /// スレッドを起動せず `Unavailable` を返す。枠はスレッド終了時に戻る。
@@ -1433,7 +1487,14 @@ fn flush_bounded(
         .spawn(move || {
             let _flush_slot = flush_slot;
             // 受信側が待ち切れず破棄済みなら送信失敗は無視してよい。
-            let _ = tx.send(sink.flush());
+            // 取消し後の flush は捕捉を続けないため、未受理は失敗として返す。
+            let r = sink.flush_outcome().and_then(|o| match o {
+                SinkOutcome::Accepted => Ok(()),
+                SinkOutcome::Unaccepted(code) => {
+                    Err(TraitError::new(code, "log sink did not accept flush"))
+                }
+            });
+            let _ = tx.send(r);
         });
     if spawned.is_err() {
         return Err(TraitError::new(
@@ -1484,6 +1545,7 @@ fn pump(
         cancel,
         cancelled: false,
         sink_failed: false,
+        line_unaccepted: false,
         buf: Vec::new(),
         index: 0,
         head: Vec::new(),
@@ -2970,5 +3032,173 @@ mod tests {
         assert_eq!(sum.error_code(), Some(ErrorCode::Internal));
         assert_eq!(sum.lines(), 2);
         assert_eq!(sum.discarded_lines(), 1);
+    }
+
+    /// 最初の `unaccept_appends` 回の断片と `unaccept_flushes` 回の flush を未受理で返し、以後は受理する sink。
+    /// 受理した断片を `<index>:<長さ>` で記録する。`append` は捕捉から呼ばれない前提なので失敗にする。
+    #[derive(Default)]
+    struct RecoveringSink {
+        unaccept_appends: usize,
+        unaccept_flushes: usize,
+        appends: AtomicUsize,
+        flushes: AtomicUsize,
+        accepted: Mutex<Vec<String>>,
+    }
+    impl LogSink for RecoveringSink {
+        fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+            Err(TraitError::new(
+                ErrorCode::Internal,
+                "append must not be called",
+            ))
+        }
+        fn append_part_outcome(
+            &self,
+            _: StreamKind,
+            bytes: &[u8],
+            part: LinePart<'_>,
+        ) -> Result<SinkOutcome, TraitError> {
+            if self.appends.fetch_add(1, Ordering::SeqCst) < self.unaccept_appends {
+                return Ok(SinkOutcome::Unaccepted(ErrorCode::Unavailable));
+            }
+            let rec = format!("{}:{}", part.index, bytes.len());
+            self.accepted.lock().unwrap().push(rec);
+            Ok(SinkOutcome::Accepted)
+        }
+        fn flush_outcome(&self) -> Result<SinkOutcome, TraitError> {
+            if self.flushes.fetch_add(1, Ordering::SeqCst) < self.unaccept_flushes {
+                return Ok(SinkOutcome::Unaccepted(ErrorCode::ResourceExhausted));
+            }
+            Ok(SinkOutcome::Accepted)
+        }
+    }
+
+    fn pump_recovering(chunks: &[&[u8]], sink: &RecoveringSink) -> StreamSummary {
+        let gate = CancelGate::default();
+        let stream = chunked(chunks).unwrap();
+        pump(stream, StreamKind::Stdout, sink, &gate, None)
+    }
+
+    /// SUP-7・REPAIR-4: 未受理の行は discarded_lines に数え、捕捉は止めない（復帰後の行が届く）。
+    #[test]
+    fn sup7_4957_unaccepted_lines_are_counted_and_capture_continues() {
+        let sink = RecoveringSink {
+            unaccept_appends: 2,
+            ..RecoveringSink::default()
+        };
+        let sum = pump_recovering(&[b"a\nb\n", b"cc\nddd\n"], &sink);
+        assert_eq!(sink.appends.load(Ordering::SeqCst), 4);
+        assert_eq!(*sink.accepted.lock().unwrap(), ["0:2", "0:3"]);
+        assert_eq!(sum.lines(), 4);
+        assert_eq!(sum.discarded_lines(), 2);
+        assert_eq!(sum.error_code(), Some(ErrorCode::Unavailable));
+    }
+
+    /// SUP-7・CRI-2: 行の途中の断片が 2 つ未受理でも、その行は終端で 1 回だけ数える。
+    #[test]
+    fn sup7_4957_unaccepted_fragments_count_the_line_once() {
+        let sink = RecoveringSink {
+            unaccept_appends: 2,
+            ..RecoveringSink::default()
+        };
+        let mut long = vec![b'x'; MAX_LINE_BYTES * 2 + 1];
+        long.extend_from_slice(b"\nz\n");
+        let gate = CancelGate::default();
+        let stream = stepped(&long, READ_CHUNK_BYTES).unwrap();
+        let sum = pump(stream, StreamKind::Stdout, &sink, &gate, None);
+        assert_eq!(sink.appends.load(Ordering::SeqCst), 4);
+        assert_eq!(*sink.accepted.lock().unwrap(), ["2:1", "0:1"]);
+        assert_eq!(sum.lines(), 2);
+        assert_eq!(sum.truncated_lines(), 1);
+        assert_eq!(sum.discarded_lines(), 1);
+        assert_eq!(sum.error_code(), Some(ErrorCode::Unavailable));
+    }
+
+    /// SUP-7・REPAIR-4: flush の未受理はコードだけを残し、受理済みの行は数え直さず、以後も sink を呼ぶ。
+    #[test]
+    fn sup7_4957_unaccepted_flush_keeps_capture_running() {
+        let sink = RecoveringSink {
+            unaccept_flushes: 1,
+            ..RecoveringSink::default()
+        };
+        let sum = pump_recovering(&[b"a\n", b"bb\n"], &sink);
+        assert_eq!(*sink.accepted.lock().unwrap(), ["0:1", "0:2"]);
+        assert_eq!(sink.flushes.load(Ordering::SeqCst), 3);
+        assert_eq!(sum.lines(), 2);
+        assert_eq!(sum.discarded_lines(), 0);
+        assert_eq!(sum.error_code(), Some(ErrorCode::ResourceExhausted));
+    }
+
+    /// SUP-7・CRI-2: 同じ行で未受理の後に Err が来ても、その行は 1 回だけ数え、以後は sink を呼ばない。
+    #[test]
+    fn sup7_4957_unaccepted_then_err_counts_the_line_once() {
+        struct UnacceptThenErr(AtomicUsize);
+        impl LogSink for UnacceptThenErr {
+            fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+                Err(TraitError::new(
+                    ErrorCode::Internal,
+                    "append must not be called",
+                ))
+            }
+            fn append_part_outcome(
+                &self,
+                _: StreamKind,
+                _: &[u8],
+                _: LinePart<'_>,
+            ) -> Result<SinkOutcome, TraitError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(SinkOutcome::Unaccepted(ErrorCode::Unavailable));
+                }
+                Err(TraitError::new(ErrorCode::Internal, "fake sink failure"))
+            }
+        }
+        let sink = UnacceptThenErr(AtomicUsize::new(0));
+        let mut data = vec![b'x'; MAX_LINE_BYTES + 1];
+        data.extend_from_slice(
+            b"
+z
+",
+        );
+        let gate = CancelGate::default();
+        let stream = stepped(&data, READ_CHUNK_BYTES).unwrap();
+        let sum = pump(stream, StreamKind::Stdout, &sink, &gate, None);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 2);
+        assert_eq!(sum.lines(), 2);
+        assert_eq!(sum.discarded_lines(), 2);
+        assert_eq!(sum.error_code(), Some(ErrorCode::Unavailable));
+    }
+
+    /// SUP-7・REPAIR-4: 取消し後の flush（捕捉を続けない）では、未受理を同じコードの Err として返す。
+    #[test]
+    fn sup7_4957_bounded_flush_maps_unaccepted_to_err() {
+        let sink: Arc<dyn LogSink> = Arc::new(RecoveringSink {
+            unaccept_flushes: 1,
+            ..RecoveringSink::default()
+        });
+        let budget = ReaderBudget::with_max_limit();
+        let until = Instant::now() + Duration::from_secs(10);
+        let err = flush_bounded(&sink, &budget, until).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ResourceExhausted);
+        assert!(flush_bounded(&sink, &budget, until).is_ok());
+    }
+
+    /// SUP-7: 既定の結果版は従来の append_part / flush の Ok を Accepted に、Err をそのまま写す。
+    #[test]
+    fn sup7_4957_default_outcome_maps_ok_and_err() {
+        let ok = CallLog::default();
+        let p = LinePart {
+            index: 0,
+            end: PartEnd::Lf,
+            head: &[],
+        };
+        assert_eq!(
+            ok.append_part_outcome(StreamKind::Stdout, b"a", p).unwrap(),
+            SinkOutcome::Accepted
+        );
+        assert_eq!(ok.flush_outcome().unwrap(), SinkOutcome::Accepted);
+        let bad = CallLog {
+            flush_err: true,
+            ..CallLog::default()
+        };
+        assert_eq!(bad.flush_outcome().unwrap_err().code(), ErrorCode::Internal);
     }
 }

@@ -19,8 +19,10 @@
 //! 未実装・簡易実装（REPAIR-3）:
 //! - タグ参照は [`ImageRootfsSource::with_image_store`] で `ImageStore` を注入したときだけ解決する。無ければ
 //!   `sha256:<64 桁小文字 hex>` の image ID だけを受け、それ以外は `UNIMPLEMENTED`（未知は `NOT_FOUND`）
-//! - User・`run_as_username` は展開後の `/etc/passwd`・`/etc/group` を fd 起点で読んで解決し、解決できなければ
+//! - イメージの User は展開後の `/etc/passwd`・`/etc/group` を fd 起点で読んで解決し、解決できなければ
 //!   [`ImageDefaults::user_unresolved`] のまま返して拒否させる（root へ黙ってフォールバックしない）
+//! - `run_as_username` は `/etc/passwd` を同じ読み口で引き、見つからない・passwd が無い場合は `INVALID_ARGUMENT`、
+//!   安全に読めない場合は `FAILED_PRECONDITION`、読む手段が無い場合は `UNIMPLEMENTED` でその場で失敗する
 //! - subuid 所有の木の削除・展開は注入点 `SubordinateTreeRemover`・`SubordinateLayerExtractor` 経由で、未注入なら
 //!   `FAILED_PRECONDITION`。展開の期限超過・取り消しは `Timeout`（`DEADLINE_EXCEEDED`。REPAIR-5）。GC は TASK-183（OCI-7）
 

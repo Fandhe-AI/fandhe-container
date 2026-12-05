@@ -1,5 +1,5 @@
 //! 公開の前にカーネルの `fandhe_net_*` テーブルの DNAT を dump して受け口の衝突を検出する
-//! （NET-3・NET-1・#3063。設計は `docs/design/network-wiring.md` の D11「ポート予約」の行）。
+//! （NET-3・NET-1。設計は `docs/design/network-wiring.md` の D11「ポート予約」の行）。
 //!
 //! # 役割と呼び出し元
 //!
@@ -54,7 +54,7 @@
 //!   `--root` が割り込むと二重に投入できる窓（TOCTOU）が残る。専用グループの用意と特権ランチャーの
 //!   構成が前提で、担当は #3191
 //! - 照合の対象は ipv4 family の `fandhe_net_*` テーブルのみ（本 crate が作るテーブルはすべて ipv4）
-//! - 再起動後のハンドルは dump から復元しない（メンバー記録に永続化した値を使う。#3068）。記録の無いルールは本物の衝突として扱う
+//! - 再起動後のハンドルは dump から復元しない（メンバー記録に永続化した値を使う）。記録の無いルールは本物の衝突として扱う
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
@@ -339,7 +339,7 @@ fn proven_immediate(before_nat: &[NftExpr], reg: NftRegister) -> Result<Ipv4Addr
 /// 書き込んだ式が `immediate` であると式の並びから証明できた場合に限りその値を転送先とする。証明できない
 /// 並び（途中の上書き・別レジスタの参照・nat が複数・未知の式）は `FailedPrecondition` で fail-closed にする。
 /// 掃除（アドレスの解放）が「そのアドレス宛ての DNAT が残っていない」ことを直接確かめるために使う
-/// （受け口と本数だけでは別メンバーの DNAT と区別できない。NET-1・NET-3・SEC-1・#3346）。
+/// （受け口と本数だけでは別メンバーの DNAT と区別できない。NET-1・NET-3・SEC-1）。
 // reconcile（Linux 限定）のみが使う。他 OS の非 test ビルドでは未使用。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn recognize_dnat_target(exprs: &NftRuleExprs) -> Result<Option<Ipv4Addr>, NetError> {

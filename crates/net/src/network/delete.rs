@@ -1,8 +1,8 @@
-//! ネットワーク削除処理（bridge・veth・netns・専用 nft テーブルの一括解放。TASK-139.4・#317・NET-1・MS-8）。
+//! ネットワーク削除処理（bridge・veth・netns・専用 nft テーブルの一括解放。TASK-139.4・NET-1・MS-8）。
 //!
 //! 親モジュール `network` の `create_network` と `attach_container` が作った資源を、名前を再導出して
-//! 解放する統合層で、PoC-15 `netsetup` の `net-delete` に相当する。将来 `NetworkPlugin` 境界（TASK-114）の
-//! `TearDownPod` 相当から呼ばれる想定で、現状の呼び出し元は結合テストのみ。
+//! 解放する統合層で、PoC-15 `netsetup` の `net-delete` に相当する。呼び出し元は plugin-cri の `netsetup`
+//! （`NetworkPlugin` 境界の `delete_network`。TASK-114）と結合テスト。
 //!
 //! # 参加中のコンテナの扱い
 //!
@@ -26,13 +26,14 @@
 //!
 //! # 順序
 //!
-//! 入力検証 → 渡されていない endpoint の preflight（veth と pin の確認。ここまで何も変更しない）→ コンテナごとの veth の所有確認と削除・netns の unpin →
-//! bridge の所有確認 → 専用 nft テーブルの所有確認と削除（配下の chain と DNAT ルールも消える）→ bridge の削除 →
-//! 予約の解放。
+//! 入力検証 → 渡されていない endpoint の preflight（veth と pin の確認。ここまで何も変更しない）→
+//! コンテナごとの veth の所有確認と削除・netns の unpin → bridge の所有確認 → 専用 nft テーブルの所有確認と削除
+//! （配下の chain と DNAT ルールも消える）→ bridge の削除 → 予約の解放。
 //! 各段を可能な限り試し（best-effort）、取り残しを [`NetworkDeleteReport::leftover`] にまとめて `Err` で
 //! 返す。最初のエラーは後続の失敗で上書きしない（ERR-1）。各段は「すでに無い」（`NotFound`）を完了扱いにする。
-//! veth の削除に失敗したコンテナは unpin せず、unpin に失敗したコンテナと同様に netns ハンドルごと [`NetworkDeleteError::retry`] で返すので、取り残しを
-//! 片付けてから（`retry` を `containers` に渡して）再実行すれば成功に収束する。
+//! veth の削除に失敗したコンテナは unpin せず、unpin に失敗したコンテナと同様に netns ハンドルごと
+//! [`NetworkDeleteError::retry`] で返すので、取り残しを片付けてから（`retry` を `containers` に渡して）
+//! 再実行すれば成功に収束する。
 //!
 //! IPAM のアドレスとポート予約は、専用テーブルが消えたと確認できた場合にだけ解放する（残った DNAT ルールが
 //! 再払い出し先へ転送しないための quarantine を維持する）。アドレスはさらに、その endpoint の veth と netns が
@@ -43,74 +44,65 @@
 //! テーブル名はネットワーク名からの導出で、名前だけでは所有を証明できない。そのため作成時にテーブルへ
 //! 所有トークン（bridge と共通。`NFTA_TABLE_USERDATA`）を載せ、削除前に `NFT_MSG_GETTABLE` で照会して
 //! トークンの一致を確認する。削除は照会で得たハンドル（`NFTA_TABLE_HANDLE`。カーネルが採番し再利用しない）
-//! 指定で行い、確認後に同名の別テーブルへ差し替えられても巻き込まない。トークンやハンドルが無い（旧版で
-//! 作ったテーブル等）・不一致・照会できない場合はテーブルに触れず `Unknown` で報告して予約を保持し、
-//! 手動での確認・解放に委ねる（fail-closed）。照会でテーブルが無いと確認できれば、前回の削除で解放済みとして
-//! 成功扱いにする（冪等）。bridge の所有確認（`IFLA_IFALIAS`）はテーブルとは独立で、bridge の削除にだけ使う。
+//! 指定で行い、確認後に同名の別テーブルへ差し替えられても巻き込まない。トークンやハンドルが無い・不一致・
+//! 照会できない場合はテーブルに触れず `Unknown` で報告して予約を保持し、手動での確認・解放に委ねる
+//! （fail-closed）。照会でテーブルが無いと確認できれば、前回の削除で解放済みとして成功扱いにする（冪等）。
+//! bridge の所有確認（`IFLA_IFALIAS`）はテーブルとは独立で、bridge の削除にだけ使う。
 //! bridge はテーブルの削除を確認してから消す（テーブルの削除に失敗したら bridge を残す）。
 //!
-//! # 作成失敗の回収（#2467）
+//! # 作成失敗の回収
 //!
-//! 作成（`create_network`）が資源を残して失敗したとき（`NetworkCreateError::rollback` の `leftover`）、
-//! `NetworkCreateError::reclaim_claim` の請求書（[`FailedCreateClaim`]）で `reclaim_failed_create`
-//! （Linux のみ）を呼ぶと、取り残した資源を所有の証明つきで回収できる。名前は請求書のネットワーク名から
-//! 再導出し、請求書のトークンがそのネットワークの発行形式でなければ ops を呼ぶ前に `Validate` で拒否する。
-//! nft テーブル → bridge の順に、請求書に載った資源だけを独立に照会する（載っていない資源、たとえば他者の
-//! 同名テーブルとの衝突で作れなかったテーブルは照会もしない）。`delete_network` が bridge の削除を
-//! テーブルの後まで待つのは veth の所有の証明（bridge への所属）を残すためだが、作成失敗には veth が無く、
-//! テーブルの所有は自分の userdata で独立に証明できるため、ここでは待たない。「すでに無い」は成功扱い。
-//! 確認から削除までの窓は `rollback_bridge` の doc と同じ残余リスクで、ここでは繰り返さない。
+//! `NetworkCreateError::reclaim_claim` の請求書（[`FailedCreateClaim`]）で `reclaim_failed_create`（Linux のみ）を
+//! 呼ぶと、作成が取り残した資源を所有の証明つきで回収できる。名前は請求書のネットワーク名から再導出し、請求書の
+//! トークンがそのネットワークの発行形式でなければ ops を呼ぶ前に `Validate` で拒否する。nft テーブル → bridge の順に、
+//! 請求書に載った資源だけを独立に照会する。bridge をテーブルの後まで待たないのは、作成失敗には veth が無く、
+//! テーブルの所有は自分の userdata で独立に証明できるため。「すでに無い」は成功扱いで、確認から削除までの窓は
+//! `rollback_bridge` の doc と同じ残余リスク。残余リスク（REPAIR-3）: 所有トークンを刻む前に失敗した
+//! bridge（`CreateBridge` の結果不明・`ResolveIndex`・`SetOwnerToken` の失敗）や他者の同名資源は別名が空・不一致で
+//! 証明できず、回収は成功しない（手動回収）。請求書の永続化は呼び出し側 plugin-cri の責務。
 //!
-//! 残余リスク（REPAIR-3）: 所有トークンを刻む前に失敗した bridge（`CreateBridge` の結果不明・`ResolveIndex`・
-//! `SetOwnerToken` の失敗）は別名が空のため証明できず、回収は成功しない（手動回収）。他者の同名資源が
-//! 残っている場合も同様。請求書の永続化は呼び出し側 plugin-cri の責務（#2604）。
+//! # attach の取り残しの回収
 //!
-//! # attach の取り残しの回収（#2681）
+//! `ContainerAttachError::reclaim_claim` の請求書（[`FailedAttachClaim`]）で `reclaim_failed_attach`（Linux のみ）を
+//! 呼ぶと、host 側 veth・netns の pin・DNAT ルールを回収できる。
 //!
-//! `attach_container` が資源を残して失敗したとき（`ContainerAttachError::rollback` の `leftover`）、
-//! `ContainerAttachError::reclaim_claim` の請求書（[`FailedAttachClaim`]）で `reclaim_failed_attach`
-//! （Linux のみ）を呼ぶと、host 側 veth と netns の pin を回収できる。veth は、別名が endpoint のトークン
-//! （`host_owner_token`）に一致し、master が所有を確かめた bridge（`owned_bridge_index`）の ifindex に一致する
-//! ときだけ、照会で得た ifindex で削除する。bridge が無い・不一致のときは veth の所属を証明できないため
-//! `Unknown` のまま触れない。netns の pin は、請求書に控えた識別子を `netns::unpin_path_expecting` で
-//! 所有記録と照合して外す。再起動後の pin も、置き場の `.owned/<endpoint>` に永続化した所有記録と請求書と
-//! カーネルの実状態の三者が一致すれば外せる（#2824）。所有記録が無い・壊れている・一致しない pin
-//! （旧い請求書・手動回収後に作り直された別世代など）は拒否されて取り残しになり、手動回収に回る。
-//! `detach_container` の失敗の請求書（v2）が DNAT ルールのハンドルを載せているときは、veth より前に、
-//! 専用テーブルの所有（`NFTA_TABLE_USERDATA` がトークンと一致）と実体の同一性（生きたテーブルのハンドルが
-//! 請求書と一致）を確かめてからハンドル指定で消す（#3285。`reclaim_port_rules`）。テーブルが無い・作り直された
-//! 場合はルールも無いので回収済み、所有を証明できない場合は消さずに `Unknown`。一括削除が ENOENT で中止されたら
-//! 1 本ずつ消し直す。残余リスク: 所有の証明と DELRULE の間にテーブルが差し替えられる窓は `unpublish` と同じ水準で残る。
-//! quarantine（アドレス・ポート予約と、ハンドルを持てなかった DNAT ルール）は
-//! プロセス内の保持で、解放は `delete_network` が行う。pin の置き場 `netns_dir` は請求書ではなく呼び出し側の
-//! 固定設定から受ける。
+//! - veth: 別名が endpoint のトークン（`host_owner_token`）に一致し、master が所有を確かめた bridge
+//!   （`owned_bridge_index`）の ifindex に一致するときだけ、照会で得た ifindex で削除する。bridge が無い・不一致の
+//!   ときは `Unknown` のまま触れない
+//! - pin: 請求書の識別子を `netns::unpin_path_expecting` で所有記録と照合して外す。再起動後も、置き場の
+//!   `.owned/<endpoint>` の所有記録・請求書・カーネルの実状態の三者が一致すれば外せる。照合できない pin は
+//!   拒否されて取り残しになり、手動回収に回る。置き場 `netns_dir` は請求書ではなく呼び出し側の固定設定から受ける
+//! - DNAT ルール: 請求書（v2）のハンドルは、veth より前に、テーブルの所有と実体の同一性を確かめてから
+//!   ハンドル指定で消す（`reclaim_port_rules`）。所有の証明と DELRULE の間にテーブルが差し替えられる窓は
+//!   `unpublish` と同じ水準で残る
+//!
+//! quarantine（アドレス・ポート予約と、ハンドルを持てなかった DNAT ルール）はプロセス内の保持で、解放は
+//! `delete_network` が行う。
 //!
 //! # veth の所有
 //!
-//! ifindex は削除後に再利用されうるため、ifindex だけでは veth の所有を証明できない。接続時に host 側
-//! veth の `IFLA_IFALIAS` へ、接続ごとの世代（再接続で変わる）を含む所有トークンを刻み（`AttachedContainer::host_token`。形式は `host_owner_token`）、削除の直前に名前から
-//! ifindex・別名・所属先 master を引き直して、ifindex が記録と一致し、別名がトークンと一致し、かつ master が
-//! このネットワークの bridge であることを確認する。いずれかを満たさない link は元の veth と証明できないため
-//! 削除せず `Unknown` で報告する。ifindex が記録と異なり別名もトークンと異なる場合は、同名の別 link への
-//! 差し替えとみなし、元の veth は消失済みとして扱う。ifindex だけが異なりトークンが一致する場合は記録と実体の
-//! 食い違いとして `Unknown` で報告する（生存 veth を消失済みとみなして unpin・アドレス解放に進まない）。
+//! ifindex は削除後に再利用されうるため、ifindex だけでは veth の所有を証明できない。接続時に host 側 veth の
+//! `IFLA_IFALIAS` へ、接続ごとの世代を含む所有トークン（`AttachedContainer::host_token`。形式は `host_owner_token`）を
+//! 刻み、削除の直前に名前から ifindex・別名・所属先 master を引き直して、ifindex が記録と一致し、別名がトークンと
+//! 一致し、かつ master がこのネットワークの bridge であることを確認する。いずれかを満たさない link は削除せず
+//! `Unknown` で報告する。ifindex が記録と異なり別名もトークンと異なる場合は、同名の別 link への差し替えとみなして
+//! 元の veth は消失済みとして扱う。ifindex だけが異なりトークンが一致する場合は記録と実体の食い違いとして
+//! `Unknown`（生存 veth を消失済みとみなして unpin・アドレス解放に進まない）。
 //!
-//! `AttachedContainer` のフィールドは公開されていて呼び出し側が書き換えうるため、照合に使うトークンは
-//! 入力検証でネットワークのトークンと endpoint から再導出した値（`host_owner_token`）と一致することを確かめる。
-//! peer 名・pin のパスも同様に再導出・記録した値と照合し、食い違えば何も変更せずに拒否する。
-//!
-//! コンテナ側の資源（veth・netns pin）が残るあいだは bridge を削除しない。bridge が消えると veth の所有の
-//! 証明（bridge への所属）を失い、再実行で残りを片付けられなくなるため（テーブルは先に削除してよい。
-//! 再実行は `NotFound` を完了扱いにする）。
+//! `AttachedContainer` のフィールドは呼び出し側が書き換えうるため、照合に使うトークンは入力検証でネットワークの
+//! トークンと endpoint から再導出した値と一致することを確かめる。peer 名・pin のパスも同様で、食い違えば何も
+//! 変更せずに拒否する。コンテナ側の資源が残るあいだは bridge を削除しない。bridge が消えると veth の所有の
+//! 証明（bridge への所属）を失い、再実行で残りを片付けられなくなるため（テーブルは先に削除してよい）。
 //!
 //! # 残余リスクと未実装（REPAIR-3）
 //!
 //! - テーブルの所有トークンは `NFTA_TABLE_USERDATA` を保持するカーネルを前提とする。保持しない
 //!   カーネルではトークンが読み戻せず、削除は拒否される（手動解放）
 //! - link の dump API が無いため、IPAM に記録されていない孤児 veth は回収しない。担当 Issue 未確定
-//! - コンテナ単体の切り離しは `detach_container`（`delete/detach.rs`。#3062）。他のコンテナを残したまま公開 → veth → pin → アドレスの順に解放する。attach の取り残しの veth は #2681、再起動後の pin は #2824 で回収できる
-//! - pin 置き場の記録は IPAM のメモリ上の状態で、永続化（IPAM 状態の永続化と同じく未実装・担当 Issue 未確定）
-//!   されるまでは、復元した払い出しの pin を照合できない（上記のとおりアドレスを保持する）
+//! - コンテナ単体の切り離しは `detach_container`（`delete/detach.rs`）。他のコンテナを残したまま
+//!   公開 → veth → pin → アドレスの順に解放する
+//! - `StaticIpam::reserve` で復元した払い出しは pin 置き場の記録を持たず、pin を照合できない（上記のとおり
+//!   アドレスを保持する）。状態ストアのメンバー記録から組み直す `reserve_pinned` は置き場の記録を戻す
 
 mod detach;
 // 実機の呼び出しは Linux 限定。他 OS では試験だけがコンパイルする。
@@ -922,11 +914,11 @@ pub(crate) fn reclaim_failed_attach_with<O: DeleteOps>(
         }
     }
 
-    // 4. netns の pin。プロセス内または永続の所有記録（#2824）と請求書の識別子に照合できる pin だけを外せる。
+    // 4. netns の pin。プロセス内または永続の所有記録と請求書の識別子に照合できる pin だけを外せる。
     //    照合できない pin は拒否されて取り残しになり、手動回収に回る（fail-closed）。
     //    解除は、請求書に控えた pin の実体の識別子（dev・ino・作成の連番）を解除の直前に所有記録と照合する
     //    `unpin_path` で行う。同じ endpoint・置き場に作り直された新しい pin は識別子が違うため、古い請求書では
-    //    外れない（veth の不在は pin の世代の証明にならない。fail-closed。#2681）。識別子を控えていない請求書は
+    //    外れない（veth の不在は pin の世代の証明にならない。fail-closed）。識別子を控えていない請求書は
     //    pin に触れない。加えて、同じ endpoint の veth がこの請求書の世代のものと確認できる（または存在しない）
     //    ときだけ pin へ進む。
     //    veth を含む請求書は、veth を消せた（消失を確認した）ときだけ。netns のみの請求書は、同じ endpoint の host veth が
@@ -938,7 +930,7 @@ pub(crate) fn reclaim_failed_attach_with<O: DeleteOps>(
         // netns のみの請求書で、請求書が含まない host veth が同じ endpoint に（世代を問わず）居ないかを確かめる。
         // 居る間は成功を返さない。返すと請求書が消費され、veth が bridge 上に追跡外で残って再 attach が
         // AlreadyExists になる（NET-1・REPAIR-3）。veth は請求書の対象外のため、ここでは消さず、手動回収または
-        // 別の請求書に委ねる。pin の識別子の有無に関わらず同じ判定を通す（#2681）。
+        // 別の請求書に委ねる。pin の識別子の有無に関わらず同じ判定を通す。
         let uncovered_veth_absent = || match ops.link_attachment(veth_names.host()) {
             Err(e) if e.code() == NetErrorCode::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -1014,7 +1006,7 @@ pub(crate) fn reclaim_failed_attach_with<O: DeleteOps>(
     }
 }
 
-/// 請求書（v2）が載せた DNAT ルールを、テーブルの所有と実体の同一性を確かめてから消す（NET-1・NET-3・SEC-1・#3285）。
+/// 請求書（v2）が載せた DNAT ルールを、テーブルの所有と実体の同一性を確かめてから消す（NET-1・NET-3・SEC-1）。
 ///
 /// - テーブルが無い: ルールも無いので、全件を回収済みにする（冪等）
 /// - 所有を証明できない（照会の失敗・userdata の不一致・ハンドル欠落・ハンドル 0）: DELRULE を送らず `Unknown` の取り残し
@@ -1419,7 +1411,7 @@ pub fn delete_network(
     )
 }
 
-/// 作成失敗で取り残した bridge・nft テーブルを、所有を証明してから回収する（NET-1・NET-4・#2467）。
+/// 作成失敗で取り残した bridge・nft テーブルを、所有を証明してから回収する（NET-1・NET-4）。
 ///
 /// `claim` は `NetworkCreateError::reclaim_claim` が返した請求書で、外部入力から作れない。bridge は
 /// `IFLA_IFALIAS`、テーブルは `NFTA_TABLE_USERDATA` が作成時のトークンと一致する場合だけ、照会で得た
@@ -1444,14 +1436,15 @@ pub fn reclaim_failed_create(
     )
 }
 
-/// attach の巻き戻しで取り残した veth・netns の pin を、所有を証明してから回収する（NET-1・#2681）。
+/// attach の巻き戻しで取り残した veth・netns の pin を、所有を証明してから回収する（NET-1）。
 ///
 /// `claim` は `ContainerAttachError::reclaim_claim` か、plugin 自身が書いた記録の復号
 /// （`FailedAttachClaim::from_record`）で得る。host 側 veth は、別名が endpoint のトークンに一致し、
 /// master が所有を確かめた bridge に一致する場合だけ、照会で得た ifindex で削除する。不一致・判定不能は
 /// 触れずに `Unknown` で報告する（fail-closed）。netns の pin は、請求書の識別子とプロセス内または永続の
-/// 所有記録（#2824）に一致するものだけを外せる（照合できない pin は `FailedPrecondition` で取り残しになる）。`netns_dir` は呼び出し側の固定設定で、
-/// 記録からは受けない。取り残しがあれば `Err` で、`report` に解放済みと取り残しを載せる。
+/// 所有記録に一致するものだけを外せる（照合できない pin は `FailedPrecondition` で取り残しになる）。
+/// `netns_dir` は呼び出し側の固定設定で、記録からは受けない。取り残しがあれば `Err` で、`report` に
+/// 解放済みと取り残しを載せる。
 /// `CAP_NET_ADMIN`（と unpin の `CAP_SYS_ADMIN`）は呼び出し側の責務。`timeout` は各カーネル要求の期限（REPAIR-5）。
 #[cfg(target_os = "linux")]
 pub fn reclaim_failed_attach(
@@ -2195,7 +2188,7 @@ mod tests {
         }
     }
 
-    /// NET-1・REPAIR-12・#3456: veth の所属照会が復号の `DataLoss`（重複 `IFLA_MASTER` 等。#3419）で
+    /// NET-1・REPAIR-12: veth の所属照会が復号の `DataLoss`（重複 `IFLA_MASTER` 等）で
     /// 失敗したら、所有を証明できないので `Unknown` で報告し、名前でも ifindex でも消さず pin も外さない。
     /// アドレスと再試行の対象は保持する（fail-closed）。
     #[test]
@@ -2413,8 +2406,8 @@ mod tests {
         assert!(!fake.calls().iter().any(|c| c.starts_with("delete_link")));
     }
 
-    /// NET-1・REPAIR-4・REPAIR-12・#3484: bridge の照会の復号の DataLoss（重複 IFLA_IFALIAS 等。
-    /// #3309）は NotFound（完了扱い）と混同せず、bridge に触れず Unknown で報告する。
+    /// NET-1・REPAIR-4・REPAIR-12: bridge の照会の復号の DataLoss（重複 IFLA_IFALIAS 等）は
+    /// NotFound（完了扱い）と混同せず、bridge に触れず Unknown で報告する。
     #[test]
     fn net1_3484_delete_bridge_lookup_dataloss_keeps_bridge() {
         let (net, mut ipam, mut ports) = setup();
@@ -3445,8 +3438,8 @@ mod tests {
         assert!(!fake.calls().iter().any(|c| c.starts_with("delete_link")));
     }
 
-    /// NET-1・#2681: 別名の不一致・master の不一致・bridge 無しは Unknown で、削除しない。
-    /// エラーコードも照合する（NET-1・REPAIR-12・#3559。#3536 の残り）。bridge の不存在（`NotFound`）は
+    /// NET-1: 別名の不一致・master の不一致・bridge 無しは Unknown で、削除しない。
+    /// エラーコードも照合する（NET-1・REPAIR-12）。bridge の不存在（`NotFound`）は
     /// そのまま運ばれ、所有の不一致は `FailedPrecondition` になる（ERR-1: 最初の原因を保つ）。
     #[test]
     fn net1_reclaim_attach_refuses_unproven_veth() {
@@ -3515,7 +3508,7 @@ mod tests {
         ]
     }
 
-    /// NET-1・REPAIR-4・REPAIR-12・#3510（#3484 の残り）: attach の回収で bridge の照会が `DataLoss` になっても、
+    /// NET-1・REPAIR-4・REPAIR-12: attach の回収で bridge の照会が `DataLoss` になっても、
     /// `NotFound`（bridge 無し）と混同せず、所有未証明の veth を `Unknown` で取り残して消さない。
     /// この経路では bridge の `NotFound` も `Unknown` になるため、区別はエラーコードの照合で固定する。
     /// attach の回収の bridge 照会は veth の所有証明の中で行うので、失敗した手順は `DeleteVeth`。

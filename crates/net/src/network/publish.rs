@@ -1,4 +1,4 @@
-//! コンテナのポート公開指定（検証済みの型）と DNAT ルールの expr 列（TASK-139.3・#316・NET-1・MS-8）。
+//! コンテナのポート公開指定（検証済みの型）と DNAT ルールの expr 列（TASK-139.3・NET-1・MS-8）。
 //!
 //! 呼び出し元は `crate::network::ContainerAttachSpec::with_port_publishes`（外部入力である CLI / TOML /
 //! CRI 由来の公開指定を型へ落とす境界）と `crate::network::attach_container`（接続の最後に
@@ -24,15 +24,16 @@
 //!   `0o077` なし・symlink 非追従）、一時ファイル＋fsync＋rename で原子的に更新する。空・不完全な内容・
 //!   同じ受け口の重複行・書き込み側が出さない値（ポート 0・公開先範囲外のアドレス・CR）は予約ゼロ件ではなく
 //!   破損として拒否する。サイズ上限（1 MiB）は読み込み・書き込みの両方で同じ検査を通し、上限を超える
-//!   予約は書き込む前に `ResourceExhausted` で拒否する（書いたファイルを次回読めなくならないため）。ロックは置き換えない `<path>.lock` に掛ける。再起動後の予約表の組み直しは `network::recorded::rebuild_port_registry_recorded`
-//!   （メンバー記録の公開の行から登録する。NET-3・REPAIR-4・#3362）。孤児エントリの回収は未実装で担当 Issue 未確定（REPAIR-3）
+//!   予約は書き込む前に `ResourceExhausted` で拒否する（書いたファイルを次回読めなくならないため）。ロックは置き換えない
+//!   `<path>.lock` に掛ける。再起動後の予約表の組み直しは `network::recorded::rebuild_port_registry_recorded`
+//!   （メンバー記録の公開の行から登録する。NET-3・REPAIR-4）。孤児エントリの回収は未実装で担当 Issue 未確定（REPAIR-3）
 //! - 状態ルートをまたぐ衝突は、公開の前にカーネルの全 `fandhe_net_*` テーブルの DNAT を dump して照合する
-//!   （`crate::network::listener_dump`。NET-3・#3063。`PortRegistry::reserve` の前に呼ぶ多層防御）。未実装範囲として、
+//!   （`crate::network::listener_dump`。NET-3。`PortRegistry::reserve` の前に呼ぶ多層防御）。未実装範囲として、
 //!   照会から投入までを排他する共有ロックと、投入後の再 dump による事後確認が残る（照会から投入までの間に別の
 //!   状態ルートが割り込むと二重に投入できる窓がある。REPAIR-3。D11 の全体はまだ満たしていない。#3191）
 //! - IPv4 のみ（静的 IPAM が IPv4 のみのため）。公開の個別解除は
-//!   `network::unpublish_container_port`（NEWRULE の echo 応答のハンドル指定。NET-3・#2839）。プロセス再起動後は
-//!   `network::recorded` がメンバー記録に永続化したハンドルから復元して個別に解除する（#3068）。記録の無い公開と
+//!   `network::unpublish_container_port`（NEWRULE の echo 応答のハンドル指定。NET-3）。プロセス再起動後は
+//!   `network::recorded` がメンバー記録に永続化したハンドルから復元して個別に解除する。記録の無い公開と
 //!   ネットワーク削除時はテーブルごと解放する（`PortRegistry::release_network`。TASK-139.4）
 
 use std::collections::HashMap;
@@ -180,14 +181,14 @@ impl PortPublish {
 /// 受け口の持ち主（ネットワークとエンドポイント）。
 type ListenerOwner = (NetworkName, EndpointId);
 
-/// 公開済みの受け口（プロトコル・host アドレス・host ポート）の予約表（NET-1・TASK-139.3・#316）。
+/// 公開済みの受け口（プロトコル・host アドレス・host ポート）の予約表（NET-1・TASK-139.3）。
 ///
 /// `attach_container` が DNAT ルールを投入する前に受け口を予約し、既に誰かが公開している受け口なら
 /// 接続を失敗させる。nft は同一ルールの重複を拒否せず、先に入ったルールが優先されて後のコンテナの公開が
 /// 機能しないため。コンテナ間・ネットワーク間の競合を検出できるよう、呼び出し側が全ネットワークで 1 つを
 /// 共有する。状態は呼び出し側が所有するメモリ上の値（常駐デーモンを持たない。CORE-1）で、それ自体は永続化しない。
 /// 再起動後は `network::recorded::rebuild_port_registry_recorded` がメンバー記録の公開の行から組み直す
-/// （組み直しが不完全な間は新規の予約を拒否する。NET-3・REPAIR-4・#3362）。
+/// （組み直しが不完全な間は新規の予約を拒否する。NET-3・REPAIR-4）。
 ///
 /// # プロセス間の共有
 ///
@@ -198,12 +199,12 @@ type ListenerOwner = (NetworkName, EndpointId);
 ///
 /// 組み直しの「不完全」の印は共有ファイルに載せず、プロセスごとに持つ。共有ファイルを使うプロセスも、最初の
 /// `reserve` の前に自分で `rebuild_port_registry_recorded` を呼ぶこと。`reserve` の製品の呼び出し元は、直前に
-/// カーネル dump の照合（`ensure_no_listener_conflict`）を通すこと（NET-3・REPAIR-4・#3433）。
+/// カーネル dump の照合（`ensure_no_listener_conflict`）を通すこと（NET-3・REPAIR-4）。
 ///
 /// 結線する側（#3074 の supervisor・#3075 の plugin-cri）は [`PortRegistry::awaiting_rebuild`] または
 /// [`PortRegistry::with_shared_file_awaiting_rebuild`] で作る。この「組み直し待ち」の予約表は、
 /// `rebuild_port_registry_recorded`（Linux 限定）を 1 回通るまで、受け口を伴う `reserve` を
-/// `FailedPrecondition` で断る（#3477。状態での拒否。型での拒否・既定の変更・共有ファイルへの印の記録は採らない。
+/// `FailedPrecondition` で断る（型での拒否・既定の変更・共有ファイルへの印の記録は採らない。
 /// 判断は `docs/design/network-wiring.md`「Issue #3477 の実装メモ」）。`new()`・`with_shared_file()` は待ち状態にしない。
 /// 非 Linux には組み直しの関数が無いため、待ち状態の予約表は受け口を伴う予約を通さない（net の DNAT 公開は Linux 限定）。
 /// 待ち状態の構築口はまだどの製品経路にも結線していない（REPAIR-3。結線は #3074・#3075）。
@@ -213,11 +214,11 @@ pub struct PortRegistry {
     /// プロセス間で共有する予約ファイル（`None` ならプロセス内のみ）。
     shared: Option<PathBuf>,
     /// 記録からの組み直しが不完全だった印。立っている間、受け口を伴う `reserve` は `FailedPrecondition` で拒否する
-    /// （予約が足りないまま新規公開を通すと二重投入になりうるため。fail-closed。NET-3・REPAIR-4・#3362）。
+    /// （予約が足りないまま新規公開を通すと二重投入になりうるため。fail-closed。NET-3・REPAIR-4）。
     /// 解放系（`release*`）は止めない。呼び出し側のメモリ上の値で、他プロセスへは伝えない。各プロセスが自分で
-    /// 組み直す契約（#3433。同じ記録から同じ判定に至る）。
+    /// 組み直す契約（同じ記録から同じ判定に至る）。
     incomplete: bool,
-    /// 組み直す前の待ち状態（#3477）。立っている間、受け口を伴う `reserve` は `FailedPrecondition`。
+    /// 組み直す前の待ち状態。立っている間、受け口を伴う `reserve` は `FailedPrecondition`。
     /// `mark_incomplete` / `clear_incomplete`（組み直しの完了時に必ず呼ばれる）で解ける。既定は `false`。
     awaiting_rebuild: bool,
 }
@@ -555,7 +556,7 @@ impl PortRegistry {
         self.awaiting_rebuild = false;
     }
 
-    /// 記録から読んだ公開 `entries` を予約として登録する（再起動後の組み直し。NET-3・REPAIR-4・#3362）。
+    /// 記録から読んだ公開 `entries` を予約として登録する（再起動後の組み直し。NET-3・REPAIR-4）。
     ///
     /// 同じ持ち主の既存の予約は `already_held`（冪等）、別の持ち主の予約は `conflicts`（登録せず元の持ち主のまま）。
     /// `entries` 内の同じ受け口も同じ規則で扱う。`entries` の件数は記録の上限（ネットワーク数 × メンバー数 ×
@@ -607,8 +608,8 @@ impl PortRegistry {
     /// 共有ファイル使用時は、予約後の内容がサイズ上限を超えるなら書き込まず `ResourceExhausted`、
     /// 破損は `Internal`、ロック待ちの期限切れは `Timeout`（いずれも予約は増えない）。`ports` が空なら常に `Ok`。
     /// 組み直しが不完全な印（[`PortRegistry::is_incomplete`]）がある間、受け口を伴う予約は `FailedPrecondition`。
-    /// 組み直し待ち（[`PortRegistry::is_awaiting_rebuild`]）の間も同じく `FailedPrecondition`（#3477）。
-    /// 製品の呼び出し元は直前にカーネル dump の照合を通すこと（受け口不明の保持の防御はそれに依る。#3433）。
+    /// 組み直し待ち（[`PortRegistry::is_awaiting_rebuild`]）の間も同じく `FailedPrecondition`。
+    /// 製品の呼び出し元は直前にカーネル dump の照合を通すこと（受け口不明の保持の防御はそれに依る）。
     pub(crate) fn reserve(
         &mut self,
         network: &NetworkName,
@@ -1047,7 +1048,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// NET-1・REPAIR-12(#3375・#3475): 前回の残骸（古い `ports.reg` と余計なディレクトリ）が同じ名前に残っていても
+    /// NET-1・REPAIR-12: 前回の残骸（古い `ports.reg` と余計なディレクトリ）が同じ名前に残っていても
     /// `test_root_at` は消さず別名の空ディレクトリを作り、共有ファイルの試験が古い予約を読まない。残骸は無傷で残る。
     #[test]
     fn net1_repair12_test_root_leaves_stale_residue_untouched() {

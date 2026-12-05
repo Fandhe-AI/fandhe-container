@@ -370,7 +370,7 @@ fn net1_3346_create_intent_unproven_is_fail_closed() {
             "bridge-fail",
             Fake::new(Br::Fail(NetErrorCode::Timeout), Tb::Absent),
         ),
-        // NET-1・REPAIR-4・#3484: 復号の DataLoss（重複 IFLA_IFALIAS 等。#3309）は
+        // NET-1・REPAIR-4: 復号の DataLoss（重複 IFLA_IFALIAS 等）は
         // 記録の破損の Err(DataLoss) ではなく Unproven に畳まれ、何も変えない。
         (
             "bridge-dataloss",

@@ -1,4 +1,4 @@
-//! host モード（ホスト netns 共有）の検証（NET-6・TASK-143.1・#326・MS-8。Linux のみ）。
+//! host モード（ホスト netns 共有）の検証（NET-6・TASK-143.1・MS-8。Linux のみ）。
 //!
 //! host モードは新しい netns を作らず、runtime が OCI `linux.namespaces` から `network` を外して
 //! 起動することでホストの netns を引き継ぐ（PoC-15 と同じ方式）。runtime（core）側の接続は本 crate の
@@ -13,10 +13,10 @@
 //!   rootless の host モード（NET-6）の本番経路は次の 2 段で、設計の出典は `docs/design/network-wiring.md` D8。
 //!   supervisor は start の入口（単一スレッド区間）で [`current_thread_netns`] により基準を取り、手順 4b で
 //!   作業スレッドが同じ netns にいることを [`HostNetns::detect`] で照合する（多重防御。基準が取れない、または
-//!   不一致なら `FailedPrecondition`。#1873）。子（PID 1）の照合は core の exec 直前の同期点（fd 方式。#3206）が
+//!   不一致なら `FailedPrecondition`）。子（PID 1）の照合は core の exec 直前の同期点（fd 方式）が
 //!   担い、(dev, ino) を core 自身が比べる。[`HostNetns::verify_ns_identity`] は fd 起点の照合用の純粋関数で、
 //!   現状の本番経路には呼び出し元が無い。rootless のユーザー定義名（pasta 構成。NET-9・TASK-147）は host モードとは
-//!   別の経路で、core の同期点（fd 2 本と呼び出し側の合図。#1939）と holder（#3197）が担う
+//!   別の経路で、core の同期点（fd 2 本と呼び出し側の合図）と holder が担う
 //!   （`docs/design/rootless-network.md`）。本モジュールの判定はそれらを置き換えない
 //! - 呼び出しスレッドが基準の netns 以外にいる場合は `FailedPrecondition`。setns による加入
 //!   （runtime 自体がホスト以外の netns で動く構成）は未実装の将来仕様（REPAIR-3）
@@ -28,16 +28,15 @@
 //!   なる。子の照合は core の同期点が担う。D8）。想定する呼び出し元は、子の procfs を読める（dumpable な）親が自分の子を
 //!   検証する場面で、実機前提の試験 `crates/net/tests/host_mode_privileged.rs` で照合している
 //! - procfs の `/proc/<pid>/task/` の 1 回の列挙は、列挙中に対象の別スレッドが終了すると生存スレッドを
-//!   1 つ取りこぼし得る（カーネルの readdir は、既に返したスレッドが `release_task` でスレッド一覧から
-//!   外れると、次の `getdents` をスレッドグループリーダーからの件数で再開するため、詰まった分だけ飛ぶ）。
+//!   1 つ取りこぼし得る（既に返したスレッドが `release_task` でスレッド一覧から外れると、カーネルの readdir は
+//!   次の `getdents` をスレッドグループリーダーからの件数で再開するため、詰まった分だけ飛ぶ）。
 //!   そのため [`HostNetns::verify_process`] は列挙を繰り返し、生の tid 集合（ns link が ENOENT の終了中
 //!   スレッドも含む）が 2 回連続で一致した時点で判定する（`scan_until_stable`）。取りこぼしの原因になった
-//!   スレッドはその列挙に含まれ、一覧から外れているため次の列挙には現れない。よって 2 回連続の一致は、
-//!   前の列挙に取りこぼしが無かったことを意味する（後の列挙が取りこぼしていても、その分は前の列挙で
-//!   照合済み）。そのため各列挙の全エントリを照合し、どの列挙でも別 netns のスレッドが 1 つでもあれば
-//!   即 `Other`。不一致の間は短い待ちを挟んで再列挙し、`MAX_PASSES` 回列挙しても一致しなければ判定不能
-//!   として `FailedPrecondition`（fail-closed。待ちを含め有界）。
-//!   残る穴は、列挙の間に同じ tid が同じプロセスの新しいスレッドへ再利用される場合（pid 空間の一巡を要する）のみ
+//!   スレッドは次の列挙には現れないので、2 回連続の一致は前の列挙に取りこぼしが無かったことを意味する。
+//!   各列挙の全エントリを照合し、どの列挙でも別 netns のスレッドが 1 つでもあれば即 `Other`。不一致の間は
+//!   短い待ちを挟んで再列挙し、`MAX_PASSES` 回列挙しても一致しなければ判定不能として `FailedPrecondition`
+//!   （fail-closed。待ちを含め有界）。残る穴は、列挙の間に同じ tid が同じプロセスの新しいスレッドへ再利用される
+//!   場合（pid 空間の一巡を要する）のみ
 //! - [`HostNetns::verify_process`] は pid 再利用による TOCTOU が残る。呼び出し側は自分の子 pid に限って使う。
 //!   `pid` は本プロセスから見える `/proc` の PID namespace での番号として解釈する
 //! - エラーメッセージは固定の英語文で、パスや inode の中身を含めない
@@ -979,8 +978,8 @@ mod tests {
     }
 
     /// NET-6: スレッドの join 直後（カーネルではまだ `do_exit` の途中で、ディレクトリが残ったまま
-    /// nsproxy が外れ得る）に自プロセスを照合しても Member のまま（CI run 37151011637 で
-    /// libtest のワーカースレッド終了と競合して NOT_FOUND になった事象の再現）。
+    /// nsproxy が外れ得る）に自プロセスを照合しても Member のまま（libtest のワーカースレッド終了と
+    /// 競合して NOT_FOUND になる事象の再現）。
     ///
     /// 競合の発生は確率的なため本テストは再現の補助で、決定的な検証は
     /// `net6_verify_process_zombie_has_no_live_threads` が担う。待ち合わせを持たず有界に終わる。

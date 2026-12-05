@@ -1,4 +1,4 @@
-//! メンバー記録（FCMEM1）と attach 前の意図記録（FCMIN1）の符号化（NET-1・NET-7・REPAIR-2・#3067）。
+//! メンバー記録（FCMEM1）と attach 前の意図記録（FCMIN1）の符号化（NET-1・NET-7・REPAIR-2）。
 //!
 //! 役割: ネットワークに接続したコンテナ 1 件ごとの記録を `<name>/members/<id>`（確定記録。attach の成功後に書く）と
 //! `<name>/members-intent/<id>`（意図記録。カーネル操作の前に書き、確定記録の後に消す）に置く形式を、
@@ -25,15 +25,16 @@
 //! `token`・`netns-dir`・`netns-dir-id` は D11 の列挙に無い補助項目で、組み直した IPAM に netns pin 置き場の記録
 //! （`NetnsDirRecord`）を戻して `delete_network` が pin を判定不能として扱う劣化を防ぐことと、後続の所有照合のために置く。
 //! `table-handle`・`publish` は公開（受け口と nft の rule handle 2 本）の記録で、再起動後に dump を使わず永続化した値から
-//! 公開の個別解除を復元する（#3068・NET-3・D11）。`table-handle` は公開を投入した nft テーブルのカーネル採番ハンドルで、解除の
+//! 公開の個別解除を復元する（NET-3・D11）。`table-handle` は公開を投入した nft テーブルのカーネル採番ハンドルで、解除の
 //! 前に生きたテーブルのハンドルと照合する（テーブルが作り直されていれば rule handle は古く、削除に使わない）。`publish` が
 //! 1 件以上あるときだけ `table-handle` を置く。`publish` の値は `tcp|udp <ipv4>:<host-port> <container-port> <prerouting> <output>`
 //! の正準形だけを受ける（解除の意図を DELRULE の前に残した公開には末尾に ` unpublishing` が付く。再起動後に ENOENT を
 //! 「既に消えた」と扱う唯一の根拠で、テーブルハンドルの照合後にだけ使う。DELRULE で 2 本が消えたことを確かめたが
 //! 予約をまだ解放していない公開〔墓標〕には末尾に ` unpublished` が付く。墓標と完全に一致する値だけが、カーネル操作なしで
-//! 予約の解放を完了できる。#3343）。不変条件: 記録に受け口の行がある間は、その予約を解放しない（解放は行を外した後）。公開の無い旧形式（#3067）はそのまま読める。
-//! `dns-name` は省略可能で、無い旧形式は名前なし（ヘルパーはメンバー ID だけを登録する）として読む。magic は FCMEM1 のまま足した
-//! ため、`dns-name` を含む記録を旧バイナリが読むと末尾の余りとして `DataLoss` になる（出荷済みの書き込み側が無い間の許容。NET-5・#3531）。`len` の規則・並び・末尾のごみは `codec` を参照（違反は `DataLoss`）。
+//! 予約の解放を完了できる）。不変条件: 記録に受け口の行がある間は、その予約を解放しない（解放は行を外した後）。
+//! 公開の無い記録もそのまま読める。`dns-name` は省略可能で、無ければ名前なし（ヘルパーはメンバー ID だけを登録する）として読む。
+//! magic は FCMEM1 のまま足したため、`dns-name` を含む記録を `dns-name` を知らないバイナリが読むと末尾の余りとして
+//! `DataLoss` になる（NET-5）。`len` の規則・並び・末尾のごみは `codec` を参照（違反は `DataLoss`）。
 
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
@@ -141,11 +142,11 @@ pub struct RecordedPublish {
     publish: PortPublish,
     prerouting: NftRuleHandle,
     output: NftRuleHandle,
-    /// 公開の状態（解除の意図の印・墓標。NET-3・#3068・#3343）。
+    /// 公開の状態（解除の意図の印・墓標。NET-3）。
     state: PublishState,
 }
 
-/// 記録した公開の状態（`publish` 行の末尾の token に対応。NET-3・#3068・#3343）。
+/// 記録した公開の状態（`publish` 行の末尾の token に対応。NET-3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublishState {
     /// 公開中（token なし）。
@@ -462,10 +463,10 @@ impl MemberRecord {
         Ok(next)
     }
 
-    /// 記録から公開の個別解除に使う [`PublishedPort`] を復元する（dump は使わない。再起動後の経路。#3068）。
+    /// 記録から公開の個別解除に使う [`PublishedPort`] を復元する（dump は使わない。再起動後の経路）。
     ///
     /// ネットワーク名と所有トークンは同じネットワークの `realized` から、テーブルハンドルは記録から取る。
-    /// 解除（`unpublish_ports_with`）が生きたテーブルのハンドルと照合する。墓標（#3343）は含めない
+    /// 解除（`unpublish_ports_with`）が生きたテーブルのハンドルと照合する。墓標は含めない
     /// （ルールは既に無く、`detach_container` へ渡すと消えたルールへ DELRULE する。墓標は `unpublished_ports`）。
     // 呼び出し元の `network::recorded` の復元口は OS 非依存の本体だが、実機の呼び出しは Linux 限定。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

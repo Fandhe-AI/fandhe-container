@@ -1,4 +1,4 @@
-//! none モード（NET-6）: `lo` だけを持つコンテナ専用 netns の作成と解放（TASK-143.2・#327）。
+//! none モード（NET-6）: `lo` だけを持つコンテナ専用 netns の作成と解放（TASK-143.2）。
 //!
 //! 後続の runtime（core）が、ここで pin した netns のパス（[`NoneModeContainer::netns_path`]）を
 //! `setns` で join してコンテナプロセスを起動する。join 自体は本 crate の責務外。
@@ -13,9 +13,9 @@
 //! 権限: `CAP_SYS_ADMIN`（unshare / mount）と、netns 内 netlink のための `CAP_NET_ADMIN` が呼び出し側に
 //! 必要。本 crate は権限を上げない。新規の `unsafe` は無く、`sys` の既存ラッパーを使う。
 //!
-//! 未実装: host モード（TASK-143.1・#326）、`--dns` の loopback 制約（NET-12・TASK-185/186）、
-//! 再起動後の残置 pin の清掃（none モードには attach の請求書が無く、永続の所有記録〔#2824〕と照合する
-//! 識別子の持ち主がいないため、再起動後の pin は手動回収。NET-1）。
+//! host モードの検証は `network_mode::host`（TASK-143.1）、`--dns` の loopback 制約は `ResolvConfPlan::for_mode`
+//! （NET-12・TASK-185/186）が担う。未実装: 再起動後の残置 pin の清掃（none モードには attach の請求書が無く、
+//! 永続の所有記録と照合する識別子の持ち主がいないため、再起動後の pin は手動回収。NET-1）。
 
 use std::fmt;
 use std::path::{Path, PathBuf};

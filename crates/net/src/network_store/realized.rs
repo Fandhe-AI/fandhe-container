@@ -1,10 +1,10 @@
-//! 作成済みネットワークの記録 `realized`（FCREA1）と操作中の意図記録 `realized.intent`（FCRIN1）（NET-1・NET-6・REPAIR-2・#3067）。
+//! 作成済みネットワークの記録 `realized`（FCREA1）と操作中の意図記録 `realized.intent`（FCRIN1）（NET-1・NET-6・REPAIR-2）。
 //!
 //! 役割: `network::create_network` が返す `CreatedNetwork`（bridge・ifindex・所有トークン・nft テーブル・gateway）を
 //! プロセスをまたいで引き継ぐための記録。`<name>/realized` はカーネル資源の作成に成功した後に書き、
 //! `<name>/realized.intent` は作成・削除のカーネル操作の前に書いて完了後に消す（D11）。残った `realized.intent` は
 //! 「操作の途中で落ちた」ことを示し、カーネル照合（所有トークンでの昇格または巻き戻し）は
-//! `network::reconcile` が行う（#3346。判定できないものは `network::recorded` が fail-closed で次の操作を拒否する）。
+//! `network::reconcile` が行う（判定できないものは `network::recorded` が fail-closed で次の操作を拒否する）。
 //! OS 非依存でファイルには触れない。
 //!
 //! # 形式
@@ -25,10 +25,10 @@
 //! あること、`gateway` が `subnet` に属すること（prefix 長一致・network / broadcast でない）を検査する。
 //! `CreatedNetwork::name_resolution` は列挙に無いため記録しない（復元時は呼び出し側が渡す）。
 //!
-//! `table-handle` は作成直後に GETTABLE で確かめた nft テーブルのカーネル採番ハンドルで必須項目（#3068・NET-3）。
+//! `table-handle` は作成直後に GETTABLE で確かめた nft テーブルのカーネル採番ハンドルで必須項目（NET-3）。
 //! 再起動後の公開の個別解除が、`members/<id>` に記録したルールハンドルを使う前に生きたテーブルのハンドルと照合する鍵で、
-//! テーブルが作り直されていれば値が変わる。書き込み側（supervisor #3074・plugin-cri #3075）が未着手で FCREA1 の出荷済みの
-//! 環境が無いため、magic は変えず必須にした（旧形式の記録は `DataLoss`）。公開の記録は `member`。
+//! テーブルが作り直されていれば値が変わる。magic は FCREA1 のままで、`table-handle` を欠く記録は `DataLoss`
+//! （書き込み側の supervisor #3074・plugin-cri #3075 は結線前）。公開の記録は `member`。
 
 use super::codec::{
     bad, finish, format_prefix, open, parse_prefix, push_field, take_field, token_is_sane,

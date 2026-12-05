@@ -1,4 +1,4 @@
-//! 残った `realized.intent` のカーネル照合と、実体の無い `members-intent/*` の掃除（NET-1・NET-7・REPAIR-3・REPAIR-4・#3346）。
+//! 残った `realized.intent` のカーネル照合と、実体の無い `members-intent/*` の掃除（NET-1・NET-7・REPAIR-3・REPAIR-4）。
 //!
 //! 役割: `network::recorded` の記録つき操作は、カーネル操作の前に意図記録（`realized.intent`・`members-intent/<id>`）を
 //! 書く（D11 の write-ahead）。操作の途中でプロセスが落ちると意図記録だけが残り、`recorded` の本体は fail-closed で
@@ -20,7 +20,7 @@
 //! | delete | あり / なし | 両方不在 | 削除は完了済み。`realized`（あれば）と意図記録を消す |
 //! | delete | あり / なし | 所有あり・証明不能なし | 所有する資源を巻き戻して削除を完了する |
 //! | create / delete | なし | 意図記録の世代が現在と違う | 据え置き（別の namespace から開いた可能性。意図記録と請求書を消さない） |
-//! | いずれも | | 1 つでも証明不能 | 据え置き（従来どおり次の操作は `FailedPrecondition`） |
+//! | いずれも | | 1 つでも証明不能 | 据え置き（次の操作は `FailedPrecondition`） |
 //!
 //! 巻き戻しに失敗したときは意図記録を消さず、次の照合が再試行する。請求書（`pending-reclaim/create`）へ移さない理由は、
 //! `@networks` 経路で請求書を消費する結線が未実装（#3075 系）で、移すと別の記録で同じく止まるだけになるため。
@@ -32,7 +32,7 @@
 //! 1. 同じ ID の確定記録があり同一性が一致する: 冗長な意図記録（`commit_member` の後に落ちた窓）。確定記録は残す
 //! 2. `pending-reclaim/attach/<endpoint>` の請求書が無い（quarantine・取り残しの追跡中は残す）
 //! 3. host 側 veth が不在と確かめられる（生きた veth・照会の失敗は残す）
-//! 4. netns の pin が不在と確かめられる（置き場は意図記録に記録した接続時のもの。無い旧形式は掃除しない）
+//! 4. netns の pin が不在と確かめられる（置き場は意図記録に記録した接続時のもの。記録が無ければ掃除しない）
 //! 5. DNAT の帳尻が合う: 専用テーブルの DNAT の受け口が、全メンバー記録の確定した公開（墓標・解除中は含めない。1 件 2 ルール）で
 //!    説明できる。加えて、どの DNAT も候補のアドレスへ転送していない（転送先を直接確かめる。受け口と本数だけでは
 //!    別メンバーの DNAT と区別できないため）。説明できない DNAT が残っていれば、`ReclaimUnsaved` の quarantine のようにそのアドレスへ
@@ -42,7 +42,7 @@
 //! - 記録の無い孤児 veth（意図記録も無いもの）の回収は link の全件 dump が前提で未実装
 //! - 公開の帳尻は受け口の一致で保守的に判定する（`DumpedRule` はルールハンドルを読まない）。記録の無い公開が
 //!   あると掃除を見送る側に倒れる
-//! - 共有ロックのガードでは何も変えない（各本体が従来どおり `FailedPrecondition` で断る）
+//! - 共有ロックのガードでは何も変えない（各本体が `FailedPrecondition` で断る）
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;

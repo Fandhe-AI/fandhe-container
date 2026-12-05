@@ -1,4 +1,4 @@
-//! attach の巻き戻しの失敗を作る故障注入（試験専用。NET-1・REPAIR-3・REPAIR-4・#2971）。
+//! attach の巻き戻しの失敗を作る故障注入（試験専用。NET-1・REPAIR-3・REPAIR-4）。
 //!
 //! 公開 API だけでは「前進の途中で失敗し、さらに巻き戻し（host 側 veth の削除・netns の unpin）も失敗して
 //! 取り残しが出る」場面を作れない。そのため `AttachOps` を包むデコレータ `FaultyAttachOps` で、前進側の
@@ -13,7 +13,7 @@
 //!   一切手を入れない。回収側の fail-closed は本番と同じ。
 //! - 結合試験の入口 `attach_container_with_fault_for_test` は `attach_container` の経路だけ。事前作成の netns の
 //!   経路（`attach_prepared_*`）は netns を unpin せず呼び出し側へ返すため、unpin の注入は届かず、請求書は常に
-//!   `netns=0` になる。この経路は単体試験（`attach_tests::net1_attach_fault_prepared_*`・#3040）で扱う。
+//!   `netns=0` になる。この経路は単体試験（`attach_tests::net1_attach_fault_prepared_*`）で扱う。
 //! - IPAM 払い出し後の段（`AddAddress`・`DefaultRoute`）は、単体試験に加えて結合試験の S5・S6 でも扱う。
 
 use std::net::Ipv4Addr;

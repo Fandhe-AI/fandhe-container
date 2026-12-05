@@ -1,9 +1,9 @@
-//! 1 ネットワーク内の静的 IPv4 アドレス払い出し（TASK-139.2.2・#848・NET-1・MS-8）。
+//! 1 ネットワーク内の静的 IPv4 アドレス払い出し（TASK-139.2.2・NET-1・MS-8）。
 //!
 //! 親モジュール `network` のコンテナ接続処理（`attach_container`）が、netns 移動の後に
 //! [`StaticIpam::allocate`] を呼んでコンテナ 1 つ分のアドレスを決める。常駐デーモンを持たない
 //! 方針（CORE-1）のため、状態は呼び出し側が所有するメモリ上の値で、永続化は状態ストアの記録
-//! （`network_store`: `members/<id>`・`members-intent/<id>`。#3067）が担い、操作のたびに記録から組み直す
+//! （`network_store`: `members/<id>`・`members-intent/<id>`）が担い、操作のたびに記録から組み直す
 //! （`network_store::rebuild_ipam`。独立したカウンタを持たない）。IPv6 は未対応（IPv4 のみ）。
 //!
 //! 接続処理は払い出しと同時に、その endpoint の netns pin 置き場（パスとディレクトリの識別子）を
@@ -11,7 +11,7 @@
 //! 渡されていない endpoint の pin の残存を、呼び出し側が渡すパスではなくこの記録の置き場で確認する
 //! （別の空ディレクトリを渡されて残存 pin を見落とし、生存 netns のアドレスを再払い出ししないため）。
 //! [`StaticIpam::reserve`] で復元した払い出しには記録が無く、削除はその pin を判定不能として
-//! アドレスを保持する（fail-closed。記録の永続化は IPAM 状態の永続化とともに未実装）。
+//! アドレスを保持する（fail-closed）。状態ストアのメンバー記録から組み直す `reserve_pinned` は置き場の記録も戻す。
 //!
 //! # 払い出し方針
 //!
@@ -241,7 +241,7 @@ impl StaticIpam {
     /// [`StaticIpam::reserve`] と同じく払い出しを戻し、成功したときだけ netns pin 置き場 `dir` を記録する。
     ///
     /// 状態ストアのメンバー記録（`network_store::member`）から IPAM を組み直す入口で、`delete_network` が
-    /// 復元した払い出しの pin も判定できるようにする（#3067・NET-1）。
+    /// 復元した払い出しの pin も判定できるようにする（NET-1）。
     pub(crate) fn reserve_pinned(
         &mut self,
         endpoint: &EndpointId,

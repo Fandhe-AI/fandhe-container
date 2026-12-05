@@ -1,12 +1,12 @@
 //! ネットワークのディレクトリに置く DNS ヘルパーの制御 UDS（`dns.ctl`）の置き場の検査・削除と、ロックを取らない
-//! メンバー記録の読み取り口（NET-5・PLUG-12・SEC-1・REPAIR-5・#3071）。
+//! メンバー記録の読み取り口（NET-5・PLUG-12・SEC-1・REPAIR-5）。
 //!
 //! # 役割と契約
 //! `dns_helper::control` が使う。形式（フレーム）は `dns_helper::control::frame`、ここは置き場の検査だけを担う。
 //! - 経路は検査済みのネットワークのディレクトリの fd 起点（`/proc/self/fd/<fd>/dns.ctl`）で組む。`sun_path` の
 //!   108 バイト制限を避け、状態ルートの途中の差し替えを受けない
 //! - 送り手は connect の前に lstat で検査する（socket・所有者・0600・nlink 1。[`check_socket_meta`]）。掃除経路も
-//!   connect の前に lstat で種別と所有者だけを検査する（権限を見ない理由は `remove_dns_control_socket_if_no_listener`。#3573）
+//!   connect の前に lstat で種別と所有者だけを検査する（権限を見ない理由は `remove_dns_control_socket_if_no_listener`）
 //! - ソケットファイルの削除は排他ロックを持つ側（停止・起動・回収・`network rm`）だけが行う。ヘルパー自身は
 //!   消さない（新しいヘルパーの socket を古いヘルパーの終了処理が誤って消さないため）。socket でないもの・
 //!   他の所有者のものは消さず `FailedPrecondition` / `PermissionDenied`
@@ -91,15 +91,16 @@ impl Dir {
     }
 
     /// 制御 UDS の認証・照合の失敗（ヘルパー側の別 uid の接続・`SO_PEERCRED` の取得失敗、送り手側の uid / pid
-    /// の不一致・`SO_PEERCRED` の取得失敗、掃除経路の生きた listener の別 uid・取得失敗。#3551）を、ネットワークのディレクトリの `dns.audit`（0600・追記・上限 [`CONTROL_AUDIT_MAX_BYTES`]）へ
-    /// 1 行の構造化記録として残す（SEC-4・PLUG-12・#3534）。detach 起動のヘルパーは stderr が捨てられ、`Stop` の
+    /// の不一致・`SO_PEERCRED` の取得失敗、掃除経路の生きた listener の別 uid・取得失敗）を、
+    /// ネットワークのディレクトリの `dns.audit`（0600・追記・上限 [`CONTROL_AUDIT_MAX_BYTES`]）へ
+    /// 1 行の構造化記録として残す（SEC-4・PLUG-12）。detach 起動のヘルパーは stderr が捨てられ、`Stop` の
     /// 失敗は `Unavailable` に潰れるため、これだけが痕跡になる。
     ///
     /// 書き手は 2 つ（ヘルパーはロックなし、送り手は排他ロックの下）なので `O_APPEND` で開き、1 行を 1 回の
     /// write で書く（行どうしが上書きされない）。上限に達したら書かない（無制限の増加を防ぐ）。記録の失敗は
     /// 拒否を妨げない（呼び出し側は結果を無視してよい）。上位の監査経路（core の `@audit.log`）へは中継しない
-    /// （#3552 のオーナー判断の案 A・#3573。net は core に依存しない。再評価条件は D13 の承認で bridge が本番に入ったとき、
-    /// net に監査 sink のトレイトを置き呼び出し側が core の `FileAuditSink` へ写す案 C）。
+    /// （オーナー判断。net は core に依存しない。再評価条件は D13 の承認で bridge が本番に入ったとき、
+    /// net に監査 sink のトレイトを置き呼び出し側が core の `FileAuditSink` へ写す案）。
     fn append_control_audit(&self, line: &str) -> Result<(), NetError> {
         use std::io::Write as _;
         let mut f = self.open_regular_append(CONTROL_AUDIT_FILE, CONTROL_AUDIT_MAX_BYTES * 2)?;
@@ -237,7 +238,7 @@ impl NetworkLockGuard<'_> {
     /// （生存）・backlog 満杯・その他（判定不能）は消さず `FailedPrecondition` を返す（fail-closed。NET-5・SEC-1・
     /// REPAIR-5）。接続は即座に閉じ、フレームは送らない（相手は読めず切断するだけ）。
     ///
-    /// connect の前に lstat で種別（socket）と所有者だけを検査する（#3573）。symlink・通常ファイル・他人所有は
+    /// connect の前に lstat で種別（socket）と所有者だけを検査する。symlink・通常ファイル・他人所有は
     /// connect も監査行の書き込みもせず拒否する（`remove_dns_control_socket` と同じ固定文言）。権限 0600・nlink は
     /// 見ない: `bind_control` は bind の後で 0600 に直すため、その間にヘルパーが死ぬと umask 由来の権限の残骸が
     /// 残り、送り手と同じ検査では消せず `spawn_inner` が失敗し続ける。事前拒否は監査しない（送り手側の
@@ -247,7 +248,7 @@ impl NetworkLockGuard<'_> {
     ///
     /// 接続できた相手は `SO_PEERCRED` の uid だけを自分の実効 uid と照合し、違う場合と取得に失敗した場合は
     /// `dns.audit` へ 1 行残す（`event=dns_control_cleanup_peer_uid_mismatch`・
-    /// `event=dns_control_cleanup_peer_cred_unavailable`。SEC-4・PLUG-12・#3551）。**照合は削除の判断を変えない**:
+    /// `event=dns_control_cleanup_peer_cred_unavailable`。SEC-4・PLUG-12）。**照合は削除の判断を変えない**:
     /// 生きた listener は相手が誰でも消さない（fail-closed）。pid は照合しない（呼び出し元の `spawn_inner` と
     /// `discard_orphan_dns_control_socket` は記録が無い状態で呼ぶため、比べる pid が無い）。uid が一致する正常系
     /// （自分のヘルパーが生きている）では何も書かない。

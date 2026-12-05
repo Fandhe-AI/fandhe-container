@@ -1,47 +1,22 @@
-//! 本番 launcher へ渡す起動オプション(SUP-12・CORE-5・SEC-1・#2625。TASK-169 追補)。
+//! 本番 launcher へ渡す起動オプション(SUP-12・CORE-5・SEC-1・TASK-169 追補)。
 //!
-//! # 役割と呼び出し文脈
+//! supervisor の `ContainerOptions`(`--ipc`・`--shm-size`・`--tmpfs`・secrets / configs・`--ulimit`・`--env`・`--cap-*`・`--read-only` 等)で
+//! 検証済みの指定を、依存の向き(supervisor → core)を守ったまま [`super::ProductionLauncherBuilder::launch_options`] へ渡す OS 非依存の型。
+//! launcher が launch のたびに(restart の再 launch を含む)同じ指定を fork 前に確定して pivot 前段へ渡す。
+//! core は supervisor の検証を信用せず [`LaunchOptions::new`] で再検証する(fail-closed)。各フィールドの契約は `with_*` の doc。
 //!
-//! supervisor の `ContainerOptions`(`--ipc`・`--shm-size`・`--tmpfs`・secrets / configs)で検証済みの指定を、
-//! 依存の向き(supervisor → core)を守ったまま [`super::ProductionLauncherBuilder::launch_options`] へ渡すための
-//! OS 非依存の型。supervisor の `ContainerOptions::launch_options` が作り、launcher が launch のたびに
-//! (restart の再 launch を含む)同じ指定を fork 前に確定して pivot 前段へ渡す。
+//! - `tmpfs`・`inject`: pivot 前段の `mount_tmpfs`(`--ipc=host` 以外では `/dev/shm` を必ず含む)・`inject_files`(secrets / configs。空なら注入しない)
+//! - `ipc`: `Host` のときだけ IPC namespace を作らず、Landlock の暗黙マウントを `WithoutShm` にする
+//! - `etc_files`: pivot 前段の `mount_etc_files`(管理ルートの `/etc/hosts`・`/etc/resolv.conf` を bind。空なら載せない。NET-12)
+//! - `stdin`: `Pipe` のときだけ launcher の spawn が pipe を作り、読み取り側を init の fd 0、書き込み側を `LaunchedProcess::take_stdin` で返す(SUP-7・CRI-6・SEC-1)
+//! - `rlimits`・`env`・`capability_drop`・`capability_add`・`root_readonly`: launch の段と分離の記録へ同じ値を渡す。
+//!   capability と read-only は許可集合を広げる経路にならない(CLI-1・SEC-1)
+//! - `network`・`netns_join`・`pod_shm`・`pid_target`: start が config と突き合わせ、fork 前に fd へ固定して検証する(NET-1・NET-6・CRI-2・CORE-3・SEC-1・SEC-5・D7・D12)
 //!
-//! | フィールド | 反映先 |
-//! | ---- | ---- |
-//! | `tmpfs` | pivot 前段の `mount_tmpfs`(`--ipc=host` 以外では `/dev/shm` を必ず含む) |
-//! | `inject` | pivot 前段の `inject_files`(secrets / configs。空なら注入しない) |
-//! | `ipc` | `Host` のときだけ IPC namespace を作らず、Landlock の暗黙マウントを `WithoutShm` にする |
-//! | `rlimits` | `--ulimit` の指定値。launcher が 16 種へ補完して `Rlimits` 段へ渡し、`state.json` にも記録する(#2713) |
-//! | `env` | `--env` の上書き。`process.env` へ `KEY` 単位で重ねて entrypoint へ渡す(#2713) |
-//! | `capability_drop` | `create --cap-drop`。config.json 由来の許可集合から除く(狭める方向のみ。launch の段と分離の記録へ同じ値を渡す。CLI-1・SEC-1・#2775) |
-//! | `capability_add` | `create --cap-add`。drop の後に config.json 由来の許可集合の中でだけ戻す(config.json の集合を超える add は launch が `PERMISSION_DENIED` で拒否。CLI-1・SEC-1・#4794) |
-//! | `network` | start が予約前に config の network エントリと突き合わせ(D7。`network_mode.rs`)、launcher が spec と照合する。`Loopback` と `Attachable` は新しい netns と `lo` の up を伴う(#3064。NET-6・SEC-1・#3058)。`Attachable` は rootless の pasta 構成向けで、`ProductionLauncherBuilder::netns_attach_hook` と対(#1939) |
-//! | `netns_join` | `JoinPinned` と対。init user namespace 所有の pin 済み netns の置き場・パス・(dev, ino)。start が 1 回だけ開いて fd に固定し、user namespace の作成前に参加する(rootful のユーザー定義ネットワーク。D12・NET-1・SEC-1・CORE-3・#3069) |
-//! | `etc_files` | pivot 前段の `mount_etc_files`(管理ルートに生成済みの `/etc/hosts`・`/etc/resolv.conf` を bind。空なら載せない。NET-12・#1872) |
-//! | `stdin` | `Pipe` のときだけ launcher の spawn が stdin 用の pipe を作り、読み取り側を init の fd 0、書き込み側を `LaunchedProcess::take_stdin` で返す。既定 `Null` は従来どおり `/dev/null`(attach の stdin 用。SUP-7・CRI-6・SEC-1・#4069) |
-//! | `pod_shm` | pod で共有する `/dev/shm` の元(保持役の mount namespace のパスと tmpfs の素性)。start が fork 前に fd へ固定して検証し(`PinnedPodShm`)、init が pivot 前に複製して載せる。既定の `/dev/shm` の tmpfs の代わりになる(CRI-2・CORE-3・SEC-1・SEC-5・#4822。本番の指定元は cri が `StartRequest::with_pod_shm` へ載せ plugin-cri が supervisor の `--pod-shm` へ写す。S3・#4823) |
-//! | `pid_target` | pid namespace の TARGET(対象コンテナの pid ns の fd と launch pidfd。supervisor が対象の状態記録と制御チャネルの launch pidfd から fork 前に解決して固定する `PinnedPidTarget`)。start が config の path なしの pid の参加先として使い(pod の user・ipc の join が前提)、launcher は launch のたびに spec の固定と素性の一致・対象の生存を確かめる(CRI-2・CORE-3・SEC-1・SEC-5・#4819。供給元の cri は #4820) |
-//! | `root_readonly` | `create --read-only`。config の `root.readonly` と OR(狭める方向のみ)。mount の RDONLY・Landlock の root 規則・分離の記録へ同じ実効値を渡す(CLI-1・SUP-12・CORE-5・SEC-1・#2828) |
-//!
-//! # 契約
-//!
-//! - core は supervisor の検証を信用せず、[`LaunchOptions::new`] で再検証する(builder の呼び出し順で迂回
-//!   させない)。矛盾する組み合わせは `InvalidArgument` の固定文言で拒否する(fail-closed)。
-//! - Landlock の暗黙マウントは受け取らず、実際に載せる tmpfs 集合から [`ImplicitDevMounts::for_tmpfs_set`] で
-//!   導く(入力を 1 つに保ち、実マウントとルールの食い違いを作らない。CORE-5)。
-//! - `Debug` は secret の内容を出さない(`InjectedContent` の `Debug` は長さだけを出す)。
-//! - IPC 共有(`Host`)は launcher の起動オプションだけで許し、`config.json` からは外せない(`start` は
-//!   IPC namespace を必須とする検査を維持する。SEC-1)。
-//!
-//! # 未実装・残余(REPAIR-3)
-//!
-//! - CLI から supervisor への受け渡しは状態ルート配下の 0600 の文書(`fandhe-container-supervisor` の
-//!   `container_options::document`・#2713)で行う。stack の `up` からの結線は TASK-155 の後続。
-//! - 範囲写像の経路では ID 写像の holder が中間プロセスのメモリを継承し dumpable になる。注入内容は
-//!   `InjectedContent::from_file` の封印 memfd ならユーザー空間のメモリに載らず holder にも継承されない(#2628)。
-//!   呼び出し元のメモリにある内容(`from_bytes`)は、launcher が範囲写像(`RootlessSubordinateIds`)との併用を
-//!   起動前に拒否する。CLI → supervisor の結線では secret を fd で渡す必要がある(未設計)。
+//! 未実装・残余(REPAIR-3): CLI から supervisor への受け渡しは状態ルート配下の 0600 の文書(`container_options::document`)で行い、
+//! stack の `up` からの結線は TASK-155 の後続。範囲写像の経路では ID 写像の holder が中間プロセスのメモリを継承し dumpable になる。
+//! 注入内容は `InjectedContent::from_file` の封印 memfd なら holder に継承されず、`from_bytes` の内容は launcher が範囲写像
+//! (`RootlessSubordinateIds`)との併用を起動前に拒否する。CLI → supervisor の結線では secret を fd で渡す必要がある(未設計)。
 
 use crate::capabilities::CapabilitySet;
 use crate::dev_mounts::ImplicitDevMounts;
@@ -64,16 +39,16 @@ pub enum LaunchIpcMode {
     Host,
 }
 
-/// init の標準入力(fd 0)の扱い(SUP-7・CRI-6・SEC-1・#4069)。
+/// init の標準入力(fd 0)の扱い(SUP-7・CRI-6・SEC-1)。
 ///
 /// 完全版 Attach の stdin を流し込む口を core に用意するための opt-in。`config.json` からは選べず、
 /// supervisor の起動オプション(`LaunchOptions`)だけが開ける。`process.terminal`(tty)との併用は launcher の
 /// `launch` が fork の前に `InvalidArgument` で拒否する(fd 0 が pty slave に置換され pipe が接続先を失うため。
-/// tty の入力は pty の master へ書く。#4070)。
+/// tty の入力は pty の master へ書く)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum LaunchStdinMode {
-    /// fd 0 を `/dev/null` にする(既定。従来どおり)。
+    /// fd 0 を `/dev/null` にする(既定)。
     #[default]
     Null,
     /// core が pipe を作り、読み取り側を fd 0、書き込み側を `LaunchedProcess::take_stdin` で 1 回だけ返す。
@@ -93,28 +68,28 @@ pub struct LaunchOptions {
     env: Vec<String>,
     /// `--cap-drop` の集合(config.json 由来の許可集合から除く。空なら何もしない)。
     capability_drop: CapabilitySet,
-    /// `--cap-add` の集合(drop の後に戻す。core の `resolve_add_drop` で既定の部分集合と検証済み。#4794)。
+    /// `--cap-add` の集合(drop の後に戻す。core の `resolve_add_drop` で既定の部分集合と検証済み)。
     capability_add: CapabilitySet,
     /// `--read-only`(true なら config の値によらず root を読み取り専用にする。false なら config に従う)。
     root_readonly: bool,
-    /// network namespace の扱い(既定 `FromConfig`。NET-6・SEC-1・#3058)。
+    /// network namespace の扱い(既定 `FromConfig`。NET-6・SEC-1)。
     network: LaunchNetworkMode,
     /// `network` が `JoinPinned` のときの参加先(それ以外では必ず `None`。モードと対で設定し、食い違いを内部に残さない。
-    /// NET-1・SEC-1・#3069)。
+    /// NET-1・SEC-1)。
     netns_join: Option<NetnsJoinTarget>,
-    /// 管理ルート(`@container-etc/<id>`)の生成物のうち rootfs へ bind する種別(空なら載せない。NET-12・#1872)。
+    /// 管理ルート(`@container-etc/<id>`)の生成物のうち rootfs へ bind する種別(空なら載せない。NET-12)。
     etc_files: EtcFileSelection,
-    /// init の stdin の扱い(既定 `Null`。SUP-7・CRI-6・#4069)。
+    /// init の stdin の扱い(既定 `Null`。SUP-7・CRI-6)。
     stdin: LaunchStdinMode,
-    /// pod で共有する `/dev/shm` の元(あれば既定の `/dev/shm` の tmpfs の代わりに複製して載せる。既定 `None`。CRI-2・#4822)。
+    /// pod で共有する `/dev/shm` の元(あれば既定の `/dev/shm` の tmpfs の代わりに複製して載せる。既定 `None`。CRI-2)。
     /// `with_pod_shm` が既定の `/dev/shm` との整合を検証済み。fd は持たない(開いて固定するのは start)。
     pod_shm: Option<PodShmSource>,
     /// pid namespace の TARGET(対象コンテナの pid ns の fd と launch pidfd。supervisor が fork の前に解決して固定する。既定 `None`。
-    /// CRI-2・CORE-3・SEC-1・SEC-5・#4819)。`start` が config の path なしの pid の参加先として使う。
+    /// CRI-2・CORE-3・SEC-1・SEC-5)。`start` が config の path なしの pid の参加先として使う。
     pid_target: Option<PinnedPidTarget>,
 }
 
-/// `env` の値(秘密を含みうる)を出さず、件数だけを出す(SEC-1)。
+/// `env` の値(秘密を含みうる)を出さず、件数だけを出す(SEC-1。`InjectedContent` の `Debug` も長さだけを出す)。
 impl std::fmt::Debug for LaunchOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LaunchOptions")
@@ -142,7 +117,8 @@ fn invalid(message: &'static str) -> TraitError {
 
 impl LaunchOptions {
     /// 検証して作る。`Host` と `/dev/shm`、`Private` と `/dev/shm` の欠落、注入ディレクトリと tmpfs の重なりは
-    /// `InvalidArgument` で拒否する。
+    /// `InvalidArgument` で拒否する(builder の呼び出し順で迂回させない)。`Host` は launcher の起動オプションだけで許し、
+    /// `config.json` からは外せない(`start` は IPC namespace を必須とする検査を維持する。SEC-1)。
     pub fn new(
         tmpfs: TmpfsMountSet,
         inject: InjectedFileSet,
@@ -194,7 +170,10 @@ impl LaunchOptions {
         })
     }
 
-    /// pod で共有する `/dev/shm` の元を持たせる(CRI-2・CORE-3・SEC-1・SEC-5・#4822)。
+    /// pod で共有する `/dev/shm` の元を持たせる(CRI-2・CORE-3・SEC-1・SEC-5)。
+    ///
+    /// 保持役の mount namespace のパスと tmpfs の素性で、start が fork 前に fd へ固定して検証し(`PinnedPodShm`)、init が pivot 前に
+    /// 複製して載せる。本番の指定元は cri が `StartRequest::with_pod_shm` へ載せ、plugin-cri が supervisor の `--pod-shm` へ写す(#4823)。
     ///
     /// 既定の `/dev/shm` の tmpfs の代わりになるため、`Private` の IPC で `/dev/shm` が既定の定義のままであることを要し
     /// (`--ipc=host`・`--shm-size`・`--tmpfs /dev/shm`・`/dev/shm` 配下の tmpfs は `InvalidArgument`。注入ディレクトリの重なりは `new` が拒否済み。黙って共有の定義を
@@ -210,7 +189,7 @@ impl LaunchOptions {
         Ok(self)
     }
 
-    /// pid namespace の TARGET(解決・固定済み)を持たせる(CRI-2・CORE-3・SEC-1・SEC-5・#4819)。
+    /// pid namespace の TARGET(解決・固定済み)を持たせる(CRI-2・CORE-3・SEC-1・SEC-5)。供給元の cri は #4820。
     ///
     /// 解決(`PinnedPidTarget::resolve`)は supervisor の `build_launcher` が fork の前に行う。`start` が config の path なしの
     /// pid の参加先として使い(pod の user・ipc の join が前提。無ければ `Unimplemented`)、launcher は launch のたびに
@@ -221,7 +200,7 @@ impl LaunchOptions {
         self
     }
 
-    /// init の stdin の扱いを持たせる(SUP-7・CRI-6・SEC-1・#4069)。`Pipe` は launch のたび(restart の再 launch を
+    /// init の stdin の扱いを持たせる(SUP-7・CRI-6・SEC-1)。`Pipe` は launch のたび(restart の再 launch を
     /// 含む)に新しい pipe を作る。
     #[must_use]
     pub fn with_stdin(mut self, stdin: LaunchStdinMode) -> Self {
@@ -229,7 +208,8 @@ impl LaunchOptions {
         self
     }
 
-    /// `--ulimit` の指定を持たせる(種別の重複は [`Rlimits`] が構築時に拒否済み。#2713)。
+    /// `--ulimit` の指定を持たせる(種別の重複は [`Rlimits`] が構築時に拒否済み)。launcher が 16 種へ補完して `Rlimits` 段へ渡し、
+    /// `state.json` にも記録する。
     #[must_use]
     pub fn with_rlimits(mut self, rlimits: Rlimits) -> Self {
         self.rlimits = rlimits;
@@ -237,22 +217,23 @@ impl LaunchOptions {
     }
 
     /// `--cap-drop` の集合を持たせる(CLI-1・SEC-1)。型が [`CapabilitySet`] なので不正な名前は表せず、
-    /// 許可集合は狭まる方向にしか変わらない(add の経路は無い)。
+    /// 許可集合は狭まる方向にしか変わらない(add の経路は無い)。launch の段と分離の記録へ同じ値を渡す。
     #[must_use]
     pub fn with_capability_drop(mut self, drop: CapabilitySet) -> Self {
         self.capability_drop = drop;
         self
     }
 
-    /// `--cap-add` の集合を持たせる(CLI-1・SEC-1・#4794)。launcher は drop の後に config.json 由来の許可集合の
-    /// 中でだけ戻し、その集合を超える要素があれば launch を拒否する(許可集合を広げる経路にはならない)。
+    /// `--cap-add` の集合を持たせる(CLI-1・SEC-1)。launcher は drop の後に config.json 由来の許可集合の
+    /// 中でだけ戻し、その集合を超える要素があれば launch が `PERMISSION_DENIED` で拒否する(許可集合を広げる経路にはならない)。
     #[must_use]
     pub fn with_capability_add(mut self, add: CapabilitySet) -> Self {
         self.capability_add = add;
         self
     }
 
-    /// `--read-only` を持たせる(CLI-1・SUP-12・#2828)。true は config の `root.readonly` と OR で効き、
+    /// `--read-only` を持たせる(CLI-1・SUP-12)。mount の RDONLY・Landlock の root 規則・分離の記録へ同じ実効値を渡す。
+    /// true は config の `root.readonly` と OR で効き、
     /// `readonly:true` の config を書き込み可能に戻す経路は無い(false は「config に従う」)。
     #[must_use]
     pub fn with_root_readonly(mut self, root_readonly: bool) -> Self {
@@ -260,8 +241,9 @@ impl LaunchOptions {
         self
     }
 
-    /// network namespace の扱いを持たせる(NET-6・SEC-1・#3058)。config との突き合わせは start が予約前に行い、
-    /// `Host` は起動オプションだけで選べる(config.json からは選べない)。
+    /// network namespace の扱いを持たせる(NET-6・SEC-1)。config との突き合わせは start が予約前に行い(D7。`network_mode.rs`)、
+    /// launcher が spec と照合する。`Host` は起動オプションだけで選べる(config.json からは選べない)。`Loopback` と `Attachable` は
+    /// 新しい netns と `lo` の up を伴い、`Attachable` は rootless の pasta 構成向けで `ProductionLauncherBuilder::netns_attach_hook` と対。
     #[must_use]
     pub fn with_network(mut self, network: LaunchNetworkMode) -> Self {
         // `JoinPinned` は参加先と対でしか成り立たない。他のモードへ戻したら参加先を消す(食い違いを残さない)。
@@ -273,9 +255,9 @@ impl LaunchOptions {
         self
     }
 
-    /// init user namespace 所有の pin 済み netns への参加を指定する(モードは `JoinPinned` になる。D12・NET-1・SEC-1・
-    /// CORE-3・#3069)。パスと (dev, ino) は [`NetnsJoinTarget`] が字句を検査済みで、core は start で再検証して 1 回だけ開き、
-    /// fd に固定する。pod の join(`linux.namespaces[].path`)とは別の入口。
+    /// init user namespace 所有の pin 済み netns への参加を指定する(モードは `JoinPinned` になる。rootful のユーザー定義
+    /// ネットワーク。D12・NET-1・SEC-1・CORE-3)。パスと (dev, ino) は [`NetnsJoinTarget`] が字句を検査済みで、core は start で
+    /// 再検証して 1 回だけ開き、fd に固定して user namespace の作成前に参加する。pod の join(`linux.namespaces[].path`)とは別の入口。
     #[must_use]
     pub fn with_netns_join(mut self, target: NetnsJoinTarget) -> Self {
         self.network = LaunchNetworkMode::JoinPinned;
@@ -283,9 +265,9 @@ impl LaunchOptions {
         self
     }
 
-    /// 管理ルートに生成済みの `/etc/hosts`・`/etc/resolv.conf` を rootfs へ bind する種別を持たせる(NET-12・#1872)。
+    /// 管理ルートに生成済みの `/etc/hosts`・`/etc/resolv.conf` を rootfs へ bind する種別を持たせる(NET-12)。
     ///
-    /// 生成は [`crate::etc_files::create_etc_files`] が行い(supervisor の start。#1873)、launcher は launch のたびに
+    /// 生成は [`crate::etc_files::create_etc_files`] が行い(supervisor の start)、launcher は launch のたびに
     /// 生成物を fd で検証してから載せる。指定した種別の宛先(`/etc/hosts`・`/etc/resolv.conf`)と、tmpfs・注入ディレクトリの
     /// 同一・祖先・子孫の重なりは `InvalidArgument` で拒否する(bind mount との重なりは launcher が fork 前に検査する)。
     pub fn with_etc_files(mut self, etc_files: EtcFileSelection) -> Result<Self, TraitError> {
@@ -299,8 +281,8 @@ impl LaunchOptions {
         Ok(self)
     }
 
-    /// `--env` の上書きを持たせる。core は supervisor の検証を信用せず、件数・長さ・形式(`KEY=VALUE`・キー非空・
-    /// NUL なし)を再検証する(fail-closed。値は文言に含めない。SEC-1・#2713)。
+    /// `--env` の上書きを持たせる。`process.env` へ `KEY` 単位で重ねて entrypoint へ渡す。core は supervisor の検証を信用せず、
+    /// 件数・長さ・形式(`KEY=VALUE`・キー非空・NUL なし)を再検証する(fail-closed。値は文言に含めない。SEC-1)。
     pub fn with_env(mut self, env: Vec<String>) -> Result<Self, TraitError> {
         if env.len() > CONFIG_MAX_ENV {
             return Err(invalid("too many environment overrides"));
@@ -317,7 +299,7 @@ impl LaunchOptions {
         Ok(self)
     }
 
-    /// 指定が無いときの値(既定の `/dev/shm` 64 MiB 1 件・注入なし・`Private`)。従来の launcher の動作と同じ。
+    /// 指定が無いときの値(既定の `/dev/shm` 64 MiB 1 件・注入なし・`Private`)。
     pub fn try_default() -> Result<Self, TraitError> {
         let mut tmpfs = TmpfsMountSet::new();
         tmpfs.ensure_default_dev_shm().map_err(|e| {
@@ -356,12 +338,12 @@ impl LaunchOptions {
         self.stdin
     }
 
-    /// pod で共有する `/dev/shm` の元(無ければ `None`。#4822)。
+    /// pod で共有する `/dev/shm` の元(無ければ `None`)。
     pub fn pod_shm(&self) -> Option<&PodShmSource> {
         self.pod_shm.as_ref()
     }
 
-    /// pid namespace の TARGET(無ければ `None`。#4819)。
+    /// pid namespace の TARGET(無ければ `None`)。
     pub fn pid_target(&self) -> Option<&PinnedPidTarget> {
         self.pid_target.as_ref()
     }
@@ -371,7 +353,7 @@ impl LaunchOptions {
         self.network
     }
 
-    /// `JoinPinned` の参加先(それ以外では `None`。#3069)。
+    /// `JoinPinned` の参加先(それ以外では `None`)。
     pub fn netns_join(&self) -> Option<&NetnsJoinTarget> {
         self.netns_join.as_ref()
     }
@@ -424,7 +406,7 @@ impl LaunchOptions {
         out
     }
 
-    /// Landlock の暗黙マウント(起動オプションの tmpfs の集合から導く。CORE-5)。
+    /// Landlock の暗黙マウント(起動オプションの tmpfs の集合から導く。入力を 1 つに保ち、実マウントとルールの食い違いを作らない。CORE-5)。
     ///
     /// `mounts[]` の bind `/dev/shm`(#4888)を伴う起動は、本番の launcher が暗黙の `/dev/shm` を除いた実効の集合から
     /// 導き直す(本メソッドは bind を知らない)。
@@ -439,7 +421,7 @@ mod tests {
     use crate::injected_files::{InjectedContent, InjectedFileMode, InjectedFileSpec};
     use crate::tmpfs::{TmpfsMountSpec, TmpfsSize};
 
-    /// NET-6(#3058): network の既定は `FromConfig`、`with_network` で往復し、`Debug` に出る。
+    /// NET-6: network の既定は `FromConfig`、`with_network` で往復し、`Debug` に出る。
     #[test]
     fn net6_network_mode_defaults_to_from_config_and_round_trips() {
         let opts = LaunchOptions::try_default().expect("default");
@@ -449,7 +431,7 @@ mod tests {
         assert!(format!("{opts:?}").contains("network: Host"));
     }
 
-    /// NET-1・SEC-1(#3069): `with_netns_join` は `JoinPinned` と参加先を同時に設定し、他のモードへ戻すと参加先も消える。
+    /// NET-1・SEC-1: `with_netns_join` は `JoinPinned` と参加先を同時に設定し、他のモードへ戻すと参加先も消える。
     #[test]
     fn net1_sec1_3069_netns_join_is_paired_with_the_mode() {
         let opts = LaunchOptions::try_default().expect("default");
@@ -469,7 +451,7 @@ mod tests {
         PodShmSource::new("/proc/1234/ns/mnt".into(), 48, 2).expect("source")
     }
 
-    /// CRI-2・CORE-3(#4822): pod の共有 `/dev/shm` の既定は `None`、`with_pod_shm` で往復し、`Debug` に出る。
+    /// CRI-2・CORE-3: pod の共有 `/dev/shm` の既定は `None`、`with_pod_shm` で往復し、`Debug` に出る。
     /// 暗黙の `/dev/shm` の規則（Landlock）は元の tmpfs 集合から導くため `All` のまま。
     #[test]
     fn cri2_4822_pod_shm_defaults_to_none_and_round_trips() {
@@ -484,7 +466,7 @@ mod tests {
         assert!(format!("{opts:?}").contains("pod_shm: Some("));
     }
 
-    /// CRI-2・CORE-3(#4819): pid namespace の TARGET の既定は `None`(`Debug` にも `pid_target: None` と出る)。
+    /// CRI-2・CORE-3: pid namespace の TARGET の既定は `None`(`Debug` にも `pid_target: None` と出る)。
     /// 設定の往復は `PinnedPidTarget` を作れる実機前提の試験(supervisor_bin_real のシナリオ I)が担う。
     #[test]
     fn cri2_4819_pid_target_defaults_to_none() {
@@ -493,7 +475,7 @@ mod tests {
         assert!(format!("{opts:?}").contains("pid_target: None"));
     }
 
-    /// CRI-2・SEC-1(#4822): pod の共有 `/dev/shm` は既定の定義のまま、`Private` の IPC でだけ受ける。`--ipc=host`・
+    /// CRI-2・SEC-1: pod の共有 `/dev/shm` は既定の定義のまま、`Private` の IPC でだけ受ける。`--ipc=host`・
     /// `--shm-size`・`--tmpfs /dev/shm` 相当・配下の tmpfs は、固定文言の `InvalidArgument`。
     #[test]
     fn cri2_4822_pod_shm_rejects_conflicting_options() {
@@ -540,7 +522,7 @@ mod tests {
         }
     }
 
-    /// SUP-7・CRI-6(#4069): stdin の既定は `Null`、`with_stdin` で往復し、`Debug` に出る。
+    /// SUP-7・CRI-6: stdin の既定は `Null`、`with_stdin` で往復し、`Debug` に出る。
     #[test]
     fn sup7_cri6_4069_stdin_defaults_to_null_and_round_trips() {
         let opts = LaunchOptions::try_default().expect("default");
@@ -573,7 +555,7 @@ mod tests {
         set
     }
 
-    /// SUP-12・CORE-5: 既定値は従来の launcher と同じ(`/dev/shm` 64 MiB 1 件・注入なし・Private・All)。
+    /// SUP-12・CORE-5: 既定値は `/dev/shm` 64 MiB 1 件・注入なし・Private・All。
     #[test]
     fn sup12_core5_launch_options_default_matches_current() {
         let o = LaunchOptions::try_default().expect("default");
@@ -586,7 +568,7 @@ mod tests {
         assert_eq!(o.implicit_dev_mounts(), ImplicitDevMounts::All);
     }
 
-    /// SUP-12・#2713: env の上書きは既存キーの位置を保ち、新しいキーは末尾へ足す。
+    /// SUP-12: env の上書きは既存キーの位置を保ち、新しいキーは末尾へ足す。
     #[test]
     fn sup12_launch_options_env_merge() {
         let o = LaunchOptions::try_default()
@@ -601,7 +583,7 @@ mod tests {
         );
     }
 
-    /// SUP-12・#2713: 不正な env の上書きは固定文言で拒否する(値を含めない)。
+    /// SUP-12: 不正な env の上書きは固定文言で拒否する(値を含めない)。
     #[test]
     fn sup12_launch_options_with_env_rejects_malformed() {
         for bad in ["NOEQ", "=v", "A=\0"] {
@@ -739,7 +721,7 @@ mod tests {
         assert!(text.contains("<redacted 14 bytes>"), "{text}");
     }
 
-    /// NET-12・A6: 既定では etc_files は空(従来の launch の挙動を変えない)。
+    /// NET-12・A6: 既定では etc_files は空(launch の挙動を変えない)。
     #[test]
     fn net12_launch_options_default_has_no_etc_files() {
         assert!(

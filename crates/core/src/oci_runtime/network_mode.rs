@@ -1,30 +1,27 @@
-//! コンテナの network namespace の扱い(起動オプション側の指定)と config.json との突き合わせ(NET-6・SEC-1。#3058)。
+//! コンテナの network namespace の扱い(起動オプション側の指定)と config.json との突き合わせ(NET-6・SEC-1)。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! `LaunchOptions` の network モード([`LaunchNetworkMode`])と `linux.namespaces` の network エントリを、
-//! `docs/design/network-wiring.md` D7 の表で突き合わせ、実効の扱い([`EffectiveNetwork`])を決める OS 非依存の
-//! 純粋関数 [`reconcile_network`] を置く。start の `build_spec` が予約(Running への更新)と fork より前に呼び、
-//! 失敗してもプロセスのいない Running を残さない。launcher は `LaunchSpec` に載った結果を自身のモードと照合する。
+//! `LaunchOptions` の network モード([`LaunchNetworkMode`])と `linux.namespaces` の network エントリを、`docs/design/network-wiring.md` D7 の表で突き合わせ、
+//! 実効の扱い([`EffectiveNetwork`])を決める OS 非依存の純粋関数 [`reconcile_network`] を置く。start の `build_spec` が予約(Running への更新)と fork
+//! より前に呼び、失敗してもプロセスのいない Running を残さない。launcher は `LaunchSpec` に載った結果を自身のモードと照合する。
 //!
 //! | モード | config の network エントリ | 結果 |
 //! | ---- | ---- | ---- |
-//! | `FromConfig` | 無し | `HostShared`(現行どおりホストの netns を共有) |
-//! | `FromConfig` | 有り(path 付きで、user と ipc の path の組がある〔pod の join。#2872〕) | `PodJoined`(pod の netns へ参加する) |
-//! | `FromConfig` | 有り(上記以外) | `Unimplemented`(現行どおり) |
+//! | `FromConfig` | 無し | `HostShared`(ホストの netns を共有) |
+//! | `FromConfig` | 有り(path 付きで、user と ipc の path の組がある〔pod の join〕) | `PodJoined`(pod の netns へ参加する) |
+//! | `FromConfig` | 有り(上記以外) | `Unimplemented` |
 //! | `Loopback` | 無し、または path 無し | `NewLoopback`(新しい netns と lo の up) |
 //! | `Loopback` | path 付き / 重複 | `InvalidArgument` |
-//! | `Attachable` | 無し、または path 無し | `NewLoopback`(`Loopback` と同じ。exec 前の同期点で netns と user namespace の fd を呼び出し側へ渡す。#1939) |
+//! | `Attachable` | 無し、または path 無し | `NewLoopback`(`Loopback` と同じ。exec 前の同期点で netns と user namespace の fd を呼び出し側へ渡す) |
 //! | `Attachable` | path 付き / 重複 | `InvalidArgument` |
 //! | `Host` | 無し、または path 無し | `HostShared`(config のエントリより起動オプションを優先。`--ipc host` と同じ) |
 //! | `Host` | path 付き / 重複 | `InvalidArgument` |
-//! | `JoinPinned` | 無し、または path 無し | `PinnedJoined`(init user namespace 所有の pin 済み netns へ、user namespace の作成前に参加する。D12・#3069) |
+//! | `JoinPinned` | 無し、または path 無し | `PinnedJoined`(init user namespace 所有の pin 済み netns へ、user namespace の作成前に参加する。D12) |
 //! | `JoinPinned` | path 付き / 重複 | `InvalidArgument` |
 //!
-//! # 実体と未実装(REPAIR-3)
-//!
-//! `NewLoopback` の実体(CLONE_NEWNET と lo の up)は #3064 で入った。rootless の中間プロセスが netns を作り、
-//! exec の前に `exec::unshare_and_configure` が `lo` を up にする。exec 直前の同期点での netns 素性の照合(D8)は core に実装済み(#3206。`exec::netns_sync`。`Host`・`Loopback`・`Attachable` の起動だけが通り、`Attachable` は fd 2 本と呼び出し側の合図を伴う〔#1939〕)。`network_mode=host` の構造化ログと net crate の `HostNetns` を使う結線は supervisor の start が担い、#1873(PR #3322)で実装済み。
+//! 実体と未実装(REPAIR-3): `NewLoopback` の実体(CLONE_NEWNET と lo の up)は、rootless の中間プロセスが netns を作り、exec の前に
+//! `exec::unshare_and_configure` が `lo` を up にする。exec 直前の同期点での netns 素性の照合(D8)は core に実装済み(`exec::netns_sync`。
+//! `Host`・`Loopback`・`Attachable` の起動だけが通り、`Attachable` は fd 2 本と呼び出し側の合図を伴う)。`network_mode=host` の構造化ログと
+//! net crate の `HostNetns` を使う結線は supervisor の start が担う。
 
 use super::config::{NamespaceKind, OciConfig};
 use crate::traits::types::{ErrorCode, TraitError};
@@ -39,15 +36,15 @@ pub enum LaunchNetworkMode {
     Loopback,
     /// ホストの network namespace を共有する(`host`)。起動オプションだけで許し、config からは選べない。
     Host,
-    /// 外から付ける netns(rootless の pasta 構成。NET-9・CORE-6・#1939)。新しい netns と `lo` の up は `Loopback` と同じ。
+    /// 外から付ける netns(rootless の pasta 構成。NET-9・CORE-6)。新しい netns と `lo` の up は `Loopback` と同じ。
     /// 違いは、exec 直前の同期点で子が netns と user namespace の fd を**この順で**呼び出し側へ渡し、呼び出し側が注入した
     /// 準備処理(`NetnsAttachHook`。holder の保持と pasta の起動は supervisor が #1940 で担う)が成功してから合図を受けて
     /// exec する点だけ。rootless の権限モデルに限り、ビルドの時点で他は拒否される(`ProductionLauncherBuilder::build`)。
     Attachable,
     /// rootful のユーザー定義ネットワークの netns(init user namespace 所有。`NetworkPlugin::create_netns` が作り置き場へ pin
-    /// したもの)へ参加する(`docs/design/network-wiring.md` D12。NET-1・SEC-1・CORE-3・#3069)。パスと (dev, ino) は
+    /// したもの)へ参加する(`docs/design/network-wiring.md` D12。NET-1・SEC-1・CORE-3)。パスと (dev, ino) は
     /// `LaunchOptions::with_netns_join` で対にして渡す。core が 1 回だけ開いて fd に固定し、user namespace を作る**前**に
-    /// `setns(CLONE_NEWNET)` する。pod の join(`FromConfig` の path 付き。#2872)とは別の入口。
+    /// `setns(CLONE_NEWNET)` する。pod の join(`FromConfig` の path 付き)とは別の入口。
     JoinPinned,
 }
 
@@ -57,13 +54,13 @@ pub enum LaunchNetworkMode {
 pub enum EffectiveNetwork {
     /// ホストの network namespace を共有する(新しい netns を作らない)。
     HostShared,
-    /// 新しい network namespace を作り lo を up する(実体は #3064 で実装済み)。
+    /// 新しい network namespace を作り lo を up する。
     NewLoopback,
     /// pod の保持役が作った network namespace へ、固定した fd で参加する(pod の user・ipc・net の join。
-    /// CORE-3・SEC-5・NET-3・#2872。設計 #2838 の H7)。netns は作らず `lo` も触らない(保持役の責務)。
+    /// CORE-3・SEC-5・NET-3。設計の H7)。netns は作らず `lo` も触らない(保持役の責務)。
     PodJoined,
     /// 起動オプションで指定した init user namespace 所有の pin 済み netns へ、固定した fd で参加する(D12。
-    /// NET-1・SEC-1・CORE-3・#3069)。netns は作らず `lo` も触らない(plugin の責務)。
+    /// NET-1・SEC-1・CORE-3)。netns は作らず `lo` も触らない(plugin の責務)。
     PinnedJoined,
 }
 
@@ -140,7 +137,7 @@ mod tests {
         reconcile_network(&config_with(ns), mode, false)
     }
 
-    /// CORE-3・SEC-5・NET-3・#2872: `FromConfig` の path 付き network は、pod の組の path があるとき(`pod_net_join`)だけ
+    /// CORE-3・SEC-5・NET-3: `FromConfig` の path 付き network は、pod の組の path があるとき(`pod_net_join`)だけ
     /// `PodJoined`。path 無し・重複は組があっても `Unimplemented` のまま。
     #[test]
     fn net3_2872_from_config_pod_net_join_accepts_only_a_path_entry() {
@@ -217,7 +214,7 @@ mod tests {
         }
     }
 
-    /// NET-9・CORE-6(#1939): `Attachable` は `Loopback` と同じ行(エントリ無し・path 無しは `NewLoopback`)。
+    /// NET-9・CORE-6: `Attachable` は `Loopback` と同じ行(エントリ無し・path 無しは `NewLoopback`)。
     #[test]
     fn net9_attachable_accepts_no_entry_and_pathless_entry() {
         for ns in [NONE, NET] {
@@ -228,7 +225,7 @@ mod tests {
         }
     }
 
-    /// NET-1・SEC-1・CORE-3(#3069): `JoinPinned` はエントリ無し・path 無しで `PinnedJoined`、path 付き・重複は
+    /// NET-1・SEC-1・CORE-3: `JoinPinned` はエントリ無し・path 無しで `PinnedJoined`、path 付き・重複は
     /// `InvalidArgument`(既存の固定文言)。
     #[test]
     fn net1_sec1_3069_join_pinned_accepts_only_pathless_entries() {

@@ -1,41 +1,20 @@
-//! init user namespace 所有の netns（置き場へ pin 済み）への参加指定の検証と fd 固定（NET-1・SEC-1・CORE-3・SEC-4。#3069）。
+//! init user namespace 所有の netns（置き場へ pin 済み）への参加指定の検証と fd 固定（NET-1・SEC-1・CORE-3・SEC-4）。
 //!
-//! # 役割と呼び出し元
+//! rootful のユーザー定義ネットワーク（bridge）は、`NetworkPlugin::create_netns` 側（init user namespace 所有）が netns を作って置き場へ pin
+//! する（`docs/design/network-wiring.md` D12）。supervisor が `LaunchOptions::with_netns_join` で置き場・pin のパス・(dev, ino) を [`NetnsJoinTarget`] として渡し、`start`
+//! が [`PinnedNetnsJoin::pin`] で 1 回だけ開いて fd に固定する。本番 launcher の中間プロセス I は、**user namespace を作る前に** その fd へ `setns(CLONE_NEWNET)`
+//! する（`exec::join_pinned_netns`）。pod の join（`NamespaceJoin`。pod の user namespace 所有の netns に限る）とは別の入口で、`linux.namespaces[].path`
+//! ではなく起動オプションから入る。
 //!
-//! rootful のユーザー定義ネットワーク（bridge）は、`NetworkPlugin::create_netns` 側（init user namespace 所有）が netns を
-//! 作って置き場へ pin する（`docs/design/network-wiring.md` D12）。supervisor が `LaunchOptions::with_netns_join` で
-//! 置き場・pin のパス・(dev, ino) を [`NetnsJoinTarget`] として渡し、`start` が [`PinnedNetnsJoin::pin`] で 1 回だけ開いて
-//! fd に固定する。本番 launcher の中間プロセス I は、**user namespace を作る前に** その fd へ `setns(CLONE_NEWNET)` する
-//! （`exec::join_pinned_netns`）。
+//! user namespace の作成前に参加する理由: カーネルは `netns_install` で、参加先の netns を所有する user namespace（init）と呼び出し側の現在の user
+//! namespace の **両方** で `CAP_SYS_ADMIN` を要求する。コンテナの user namespace を作った後では、init 所有の netns に対して子の user namespace
+//! は権限を持てず `EPERM` になる。作る前なら、ambient に `CAP_SYS_ADMIN` を持つ非 root の supervisor 由来の中間プロセスが両方を満たす。
 //!
-//! pod の join（`NamespaceJoin`。#2872。pod の user namespace 所有の netns に限る）とは別の入口で、`linux.namespaces[].path` では
-//! なく起動オプションから入る。pod join の表・文言・語彙は変えない。
+//! 受理と拒否は閉じた語彙（[`NetnsJoinOutcome`]）で監査に残す（SEC-4）。置き場の fd 起点の単一要素 `openat` により、配下性（置き場の外へ出ない）
+//! が構造的に成り立つ。
 //!
-//! # なぜ user namespace の作成前か
-//!
-//! カーネルは `netns_install` で、参加先の netns を所有する user namespace（init）と呼び出し側の現在の user namespace の
-//! **両方**で `CAP_SYS_ADMIN` を要求する。コンテナの user namespace を作った後では、init 所有の netns に対して子の
-//! user namespace は権限を持てず `EPERM` になる。作る前なら、ambient に `CAP_SYS_ADMIN` を持つ非 root の supervisor 由来の
-//! 中間プロセスが両方を満たす。
-//!
-//! # 検証（すべて fork・予約の前。メッセージは固定文言でパスを含めない）
-//!
-//! | 順 | 検査 | 不合格 |
-//! | -- | ---- | ------ |
-//! | 0 | 置き場・pin が絶対・`..` なし・4096 バイト以内・pin が置き場の直下の 1 要素 | `InvalidArgument` |
-//! | 0 | 置き場を "/" から全要素 symlink 非追従で 1 要素ずつ辿ってディレクトリとして固定し、その fd 起点で pin を `O_NOFOLLOW` / `O_NONBLOCK` で 1 回だけ開く | symlink は `InvalidArgument`、権限不足は `PermissionDenied`、不在は `FailedPrecondition`（監査しない） |
-//! | 1 | `fstatfs` が nsfs | `InvalidArgument` |
-//! | 2 | `NS_GET_NSTYPE` が net | `InvalidArgument` |
-//! | 3 | 開いた fd の (dev, ino) が指定と一致 | `PermissionDenied` |
-//! | 4 | 所有する user namespace が init（nsfs の固定 inode） | `PermissionDenied` |
-//!
-//! 受理と拒否は閉じた語彙（[`NetnsJoinOutcome`]）で監査に残す（SEC-4）。置き場の fd 起点の単一要素 `openat` により、
-//! 配下性（置き場の外へ出ない）が構造的に成り立つ。
-//!
-//! # 未実装・残余（REPAIR-3）
-//!
-//! - 供給側（`NetworkPlugin::create_netns` の結果を supervisor がこの型へ詰めて渡す配線）は #3074・#4724 の範囲。
-//! - 非 Linux では固定できず `Unimplemented`（fail-closed。CLI-1）。
+//! 未実装・残余（REPAIR-3）: 供給側（`NetworkPlugin::create_netns` の結果を supervisor がこの型へ詰めて渡す配線）は #3074・#4724 の範囲。非 Linux
+//! では固定できず `Unimplemented`（fail-closed。CLI-1）。
 
 #[cfg(target_os = "linux")]
 use std::path::Component;
@@ -98,7 +77,7 @@ fn entry_name<'a>(root: &Path, path: &'a Path) -> Result<&'a str, TraitError> {
     }
 }
 
-/// init user namespace 所有の pin 済み netns への参加指定（OS 非依存の純データ。NET-1・SEC-1・#3069）。
+/// init user namespace 所有の pin 済み netns への参加指定（OS 非依存の純データ。NET-1・SEC-1）。
 ///
 /// supervisor が `NetworkPlugin::create_netns` の結果から作り、[`LaunchOptions::with_netns_join`](
 /// crate::oci_runtime::LaunchOptions::with_netns_join) で渡す。構築時に字句を検査し（絶対・`..` なし・長さ上限・
@@ -251,7 +230,7 @@ struct Observed {
     owner: Option<(u64, u64)>,
 }
 
-/// 観測値を判定する純関数（検査の順は モジュール doc の表）。受理は `Ok`。
+/// 観測値を判定する純関数（検査の順は `PinnedNetnsJoin::pin` の doc の表）。受理は `Ok`。
 #[cfg(target_os = "linux")]
 fn classify(observed: &Observed, expected: (u64, u64)) -> Result<(), NetnsJoinOutcome> {
     use crate::sys::{self, NsFlag};
@@ -273,7 +252,16 @@ fn classify(observed: &Observed, expected: (u64, u64)) -> Result<(), NetnsJoinOu
 }
 
 impl PinnedNetnsJoin {
-    /// 置き場と pin を開いて素性を照合し、fd に固定する（モジュール doc の表）。
+    /// 置き場と pin を開いて素性を照合し、fd に固定する。すべて fork・予約の前で、メッセージは固定文言でパスを含めない。
+    ///
+    /// | 順 | 検査 | 不合格 |
+    /// | -- | ---- | ------ |
+    /// | 0 | 置き場・pin が絶対・`..` なし・4096 バイト以内・pin が置き場の直下の 1 要素 | `InvalidArgument` |
+    /// | 0 | 置き場を "/" から全要素 symlink 非追従で 1 要素ずつ辿ってディレクトリとして固定し、その fd 起点で pin を `O_NOFOLLOW` / `O_NONBLOCK` で 1 回だけ開く | symlink は `InvalidArgument`、権限不足は `PermissionDenied`、不在は `FailedPrecondition`（監査しない） |
+    /// | 1 | `fstatfs` が nsfs | `InvalidArgument` |
+    /// | 2 | `NS_GET_NSTYPE` が net | `InvalidArgument` |
+    /// | 3 | 開いた fd の (dev, ino) が指定と一致 | `PermissionDenied` |
+    /// | 4 | 所有する user namespace が init（nsfs の固定 inode） | `PermissionDenied` |
     ///
     /// 拒否は [`NetnsPinRejection`] で、素性検査による拒否には監査に残す結果が付く。
     #[cfg(target_os = "linux")]
@@ -401,7 +389,7 @@ mod tests {
         NetnsJoinTarget::new(PathBuf::from(root), PathBuf::from(path), 5, 4_026_532_008)
     }
 
-    /// NET-1・SEC-1(#3069): 字句の不正(相対・`..`・`.`・置き場の直下でない・長さ超過・NUL)は固定文言の
+    /// NET-1・SEC-1: 字句の不正(相対・`..`・`.`・置き場の直下でない・長さ超過・NUL)は固定文言の
     /// `InvalidArgument` で、文言にパスを含めない。
     #[test]
     fn net1_sec1_3069_target_rejects_malformed_paths() {
@@ -439,7 +427,7 @@ mod tests {
         }
     }
 
-    /// NET-1・SEC-1(#3069): 全分岐を具体値で照合する(受理・nsfs でない・net でない・素性違い・所有者が init でない)。
+    /// NET-1・SEC-1: 全分岐を具体値で照合する(受理・nsfs でない・net でない・素性違い・所有者が init でない)。
     #[cfg(target_os = "linux")]
     #[test]
     fn net1_sec1_3069_classify_each_branch() {
@@ -470,7 +458,7 @@ mod tests {
         assert_eq!(classify(&o, expected), Err(O::OwnerNotInit));
     }
 
-    /// NET-1・SEC-1(#3069): 複数の条件が同時に不合格のときは、先の検査の結果になる(D12 の列挙順)。
+    /// NET-1・SEC-1: 複数の条件が同時に不合格のときは、先の検査の結果になる(D12 の列挙順)。
     #[cfg(target_os = "linux")]
     #[test]
     fn net1_sec1_3069_classify_reports_the_earliest_failure() {
@@ -507,7 +495,7 @@ mod tests {
         PinnedNetnsJoin::pin(&target)
     }
 
-    /// NET-1・SEC-1(#3069): 実ファイルシステムでの拒否。通常ファイルは `NotNamespaceFile`、最終要素が symlink・置き場自体が
+    /// NET-1・SEC-1: 実ファイルシステムでの拒否。通常ファイルは `NotNamespaceFile`、最終要素が symlink・置き場自体が
     /// symlink は `PathSymlink`、不在は `FailedPrecondition` で監査しない。
     #[cfg(target_os = "linux")]
     #[test]
@@ -661,7 +649,7 @@ mod tests {
         }
     }
 
-    /// NET-1・SEC-1・CORE-3(#3069)。実機前提(非 root。非特権 user + mount + network namespace と util-linux の
+    /// NET-1・SEC-1・CORE-3。実機前提(非 root。非特権 user + mount + network namespace と util-linux の
     /// `mount` が要る)。`unshare -r -m -n` の中で実行する(docs/verification/real-machine-tests.md)。
     ///
     /// 自分の user namespace が所有する netns(init 所有でない)を bind mount で pin し、`OwnerNotInit`・
@@ -715,7 +703,7 @@ mod tests {
         println!("net1_3069_real_child_owned_netns_rejected: ok");
     }
 
-    /// NET-1・SEC-1・CORE-3(#3069)。実機前提(root。人間担当)。init user namespace 所有の netns を
+    /// NET-1・SEC-1・CORE-3。実機前提(root。人間担当)。init user namespace 所有の netns を
     /// `unshare --net=<pin>` で pin し、`Accepted` になること、`exec::join_pinned_netns` で `setns` した
     /// スレッドの netns が pin の素性と一致することを確かめる。`setns(CLONE_NEWUSER)` は単一スレッドを要し lib 試験では
     /// 使えないため、「user namespace の作成前でないと `EPERM`」の順序の実証は production_launcher の実機場面

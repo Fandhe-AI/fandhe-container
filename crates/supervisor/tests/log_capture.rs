@@ -3,11 +3,14 @@
 //! 文字列照合は構文解析ではない（tests/monitor_loop.rs と同じ手法）。
 
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_supervisor::logs::{
-    LogCapture, MemoryLogSink, OutputStreams, ReaderBudget, StreamKind,
+    LinePart, LogCapture, LogSink, MemoryLogSink, OutputStreams, ReaderBudget, SinkOutcome,
+    StreamKind,
 };
 
 /// AC1: 別スレッドが書く stdout / stderr 相当のパイプの両方を捕捉できる。
@@ -108,4 +111,101 @@ fn sup7_task164_1_line_split_across_pipe_writes_is_captured_intact() {
         .map(|l| l.bytes)
         .collect();
     assert_eq!(got, vec![b"hello".to_vec(), b"world".to_vec()]);
+}
+
+/// 最初の `unaccept_appends` 回の断片を未受理で返し、以後は受理する sink（#4957）。`unaccept_flush` が立つと
+/// flush を未受理で返す。受理した断片の中身を記録し、受理のたびに `delivered` へ知らせる。
+struct RecoveringSink {
+    unaccept_appends: usize,
+    appends: AtomicUsize,
+    unaccept_flush: AtomicBool,
+    accepted: Mutex<Vec<Vec<u8>>>,
+    delivered: Mutex<mpsc::Sender<()>>,
+}
+
+impl RecoveringSink {
+    fn new(unaccept_appends: usize) -> (Arc<Self>, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(Self {
+            unaccept_appends,
+            appends: AtomicUsize::new(0),
+            unaccept_flush: AtomicBool::new(false),
+            accepted: Mutex::new(Vec::new()),
+            delivered: Mutex::new(tx),
+        });
+        (sink, rx)
+    }
+}
+
+impl LogSink for RecoveringSink {
+    fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+        Err(TraitError::new(
+            ErrorCode::Internal,
+            "append must not be called",
+        ))
+    }
+    fn append_part_outcome(
+        &self,
+        _: StreamKind,
+        bytes: &[u8],
+        _: LinePart<'_>,
+    ) -> Result<SinkOutcome, TraitError> {
+        if self.appends.fetch_add(1, Ordering::SeqCst) < self.unaccept_appends {
+            return Ok(SinkOutcome::Unaccepted(ErrorCode::Unavailable));
+        }
+        self.accepted.lock().unwrap().push(bytes.to_vec());
+        let _ = self.delivered.lock().unwrap().send(());
+        Ok(SinkOutcome::Accepted)
+    }
+    fn flush_outcome(&self) -> Result<SinkOutcome, TraitError> {
+        if self.unaccept_flush.load(Ordering::SeqCst) {
+            return Ok(SinkOutcome::Unaccepted(ErrorCode::ResourceExhausted));
+        }
+        Ok(SinkOutcome::Accepted)
+    }
+}
+
+/// #4957・SUP-7・REPAIR-4: 実パイプの捕捉で、sink が未受理を返した行は `discarded_lines` に数え、
+/// コードを `error_code` に残し、捕捉は止めずに復帰後の行を届ける。
+#[test]
+fn sup7_4957_capture_counts_unaccepted_lines_and_delivers_after_recovery() {
+    let (out_r, mut out_w) = std::io::pipe().unwrap();
+    let (sink, _rx) = RecoveringSink::new(2);
+    let cap = LogCapture::start(
+        OutputStreams::new(&ReaderBudget::with_max_limit(), Some(Box::new(out_r)), None),
+        sink.clone(),
+    )
+    .unwrap();
+    out_w.write_all(b"a\nb\ncc\nddd\n").unwrap();
+    drop(out_w);
+    let sum = cap.drain(Duration::from_secs(10)).unwrap();
+    let out = sum.stdout().unwrap();
+    assert_eq!(out.lines(), 4);
+    assert_eq!(out.discarded_lines(), 2);
+    assert_eq!(out.error_code(), Some(ErrorCode::Unavailable));
+    assert_eq!(sink.appends.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        *sink.accepted.lock().unwrap(),
+        vec![b"cc".to_vec(), b"ddd".to_vec()]
+    );
+}
+
+/// #4957・SUP-7・REPAIR-4: 取消し（`cancel`）の後の flush は捕捉を続けないため、未受理を同じコードの `Err` で返す。
+#[test]
+fn sup7_4957_cancel_reports_unaccepted_flush_as_err() {
+    let (out_r, mut out_w) = std::io::pipe().unwrap();
+    let (sink, rx) = RecoveringSink::new(0);
+    let cap = LogCapture::start(
+        OutputStreams::new(&ReaderBudget::with_max_limit(), Some(Box::new(out_r)), None),
+        sink.clone(),
+    )
+    .unwrap();
+    out_w.write_all(b"a\n").unwrap();
+    // 行が sink に届いてから flush を未受理にする（書き手は開いたままで、リーダーは次の read で待つ）。
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    sink.unaccept_flush.store(true, Ordering::SeqCst);
+    let err = cap.cancel().unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ResourceExhausted);
+    assert_eq!(*sink.accepted.lock().unwrap(), vec![b"a".to_vec()]);
+    drop(out_w);
 }

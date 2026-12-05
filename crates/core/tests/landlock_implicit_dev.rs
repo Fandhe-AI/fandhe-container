@@ -1,30 +1,27 @@
-//! 暗黙の `/dev`・`/dev/pts`・`/dev/shm` を Landlock のルールに反映する結合試験
-//! （CORE-5・TASK-29 追補・#1657）。
+//! 暗黙の `/dev`・`/dev/pts`・`/dev/shm` を Landlock のルールに反映する結合試験（CORE-5・TASK-29 追補・#1657）。
 //!
-//! 読み取り専用の root（`root.readonly=true`）・`mounts[]` が空の config でも、Landlock 適用後に
-//! `/dev/null` への書き込みと `/dev/shm` でのファイル・ディレクトリ作成が通り、`/dev/ptmx` を `O_NOCTTY` で
-//! 開け、許可外のパス（`/etc`・`/`）への作成は従来どおり `EACCES` で拒否されることを errno で照合する。
-//! `/dev`・`/dev/shm` での文字デバイスの作成（`mknodat(2)`）は `EACCES` で拒否される。Linux の `do_mknodat()` は
-//! `security_path_mknod()`（Landlock の `MAKE_CHAR` 検査）を `vfs_mknod()` の `CAP_MKNOD` 検査（`EPERM`）より先に呼ぶため、
-//! `CAP_MKNOD` を持つ rootful でも持たない rootless（非特権 user namespace）でも同じ `EACCES` になる。`EPERM` でないことが
-//! 拒否の主体が Landlock であることの判別で、期待値は両経路で共有する。拒否 4 件に対する監査レコード 4 件とパス一致も照合する（SEC-4）。
+//! 読み取り専用の root（`root.readonly=true`）・`mounts[]` が空の config でも、Landlock 適用後に `/dev/null` への書き込みと
+//! `/dev/shm` でのファイル・ディレクトリ作成が通り、`/dev/ptmx` を `O_NOCTTY` で開け、許可外のパス（`/etc`・`/`）
+//! への作成は `EACCES` で拒否されることを errno で照合する。`/dev`・`/dev/shm` での文字デバイスの作成（`mknodat(2)`）は
+//! `EACCES` で拒否される。Linux の `do_mknodat()` は `security_path_mknod()`（Landlock の `MAKE_CHAR` 検査）を `vfs_mknod()` の
+//! `CAP_MKNOD` 検査（`EPERM`）より先に呼ぶため、`CAP_MKNOD` を持つ rootful でも持たない rootless（非特権 user namespace）
+//! でも同じ `EACCES` になる。`EPERM` でないことが拒否の主体が Landlock であることの判別で、
+//! 期待値は両経路で共有する。拒否 4 件に対する監査レコード 4 件とパス一致も照合する（SEC-4）。
 //!
 //! # 流れ
-//! - 親: `proc/`・`etc/` のみの一時 rootfs を作り、root なら rootful 分離（`plan_rootful_host_root`）、非 root なら
-//!   User namespace を足した分離（`plan`）→ 自身を `--child <rootfs> --rootful|--rootless --egid <n>` で
-//!   起動（新しい PID namespace の PID 1）→ タイムアウト付きで終了コード 0 を待つ（REPAIR-5）
-//! - 子: `establish` → `prepare_rootfs` → `create_default_devices`（rootful は mknod、rootless はホストのノードの bind。#1660）→ 既定の `/dev/shm`
-//!   （`TmpfsMountSet::ensure_default_dev_shm` → `mount_tmpfs`）→ `pivot_root` → `observe_landlock_path_access`
+//! - 親: `proc/`・`etc/` のみの一時 rootfs を作り、root なら rootful 分離（`plan_rootful_host_root`）、非 root なら User namespace
+//!   を足した分離（`plan`）→ 自身を `--child <rootfs> --rootful|--rootless --egid <n>` で起動（新しい PID namespace の PID 1）→
+//!   タイムアウト付きで終了コード 0 を待つ（REPAIR-5）
+//! - 子: `establish` → `prepare_rootfs` → `create_default_devices`（rootful は mknod、rootless はホストのノードの bind。#1660）→
+//!   既定の `/dev/shm`（`TmpfsMountSet::ensure_default_dev_shm` → `mount_tmpfs`）→ `pivot_root` → `observe_landlock_path_access`
 //!
 //! # 実機前提テストとしての分離
 //! root もしくは非特権 user namespace を許すホスト（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` 等が無い環境）と
-//! Linux 6.12+（Landlock ABI 6+）が必要で、GitHub ホステッド runner では保証できないため
-//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」・AGENTS.md）。非 root で user namespace を拒否された場合も
-//! 検証せずに成功せず失敗として扱う。root 権限コマンドのため root での実行は明示指示のもとで行い、結果を PR に記録する。
-//! pty の ioctl（`IOCTL_DEV`）の実機照合は安全なラッパーが無く本試験の範囲外で、ルールのビット照合は
-//! `landlock::rules` の単体テストが担う。
-//!
-//! `harness = false` の単一スレッド `main` で動かす理由は `landlock.rs` と同じ（`Cargo.toml` の `[[test]]`）。
+//! Linux 6.12+（Landlock ABI 6+）が必要で、GitHub ホステッド runner では保証できないため `-- --ignored` 指定時のみ実行する
+//! （ci.md「実機前提テスト」・AGENTS.md）。非 root で user namespace を拒否された場合も検証せずに
+//! 成功せず失敗として扱う。root 権限コマンドのため root での実行は明示指示のもとで行い、結果を PR に記録する。
+//! pty の ioctl（`IOCTL_DEV`）の実機照合は安全なラッパーが無く本試験の範囲外で、ルールのビット照合は `landlock::rules`
+//! の単体テストが担う。`harness = false` の単一スレッド `main` で動かす理由は `landlock.rs` と同じ。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -151,7 +148,7 @@ mod linux {
 
     fn make_rootfs() -> Rootfs {
         // 共有 /tmp 上の推測可能なパスを削除・再利用すると、競合で置かれた symlink を root が辿りうる。
-        // 一意名で排他作成し、既存パスは削除も採用もせず、配下も 1 階層ずつ作る（#2324・SEC-2・CORE-5）。
+        // 一意名で排他作成し、既存パスは削除も採用もせず、配下も 1 階層ずつ作る（SEC-2・CORE-5）。
         let base = temp_rootfs::exclusive_temp_dir("fandhe-landlock-dev", 0o755);
         for d in ["proc", "etc"] {
             temp_rootfs::create_dir_chain(&base, &[d]);
@@ -265,7 +262,7 @@ mod linux {
         };
         let devices =
             create_default_devices(&isolation, &prepared, source).expect("create default devices");
-        // 本番の順序: create_default_devices の後に既定の `/dev/shm`（#1654）。
+        // 本番の順序: create_default_devices の後に既定の `/dev/shm`。
         let mut tmpfs = TmpfsMountSet::new();
         tmpfs
             .ensure_default_dev_shm()

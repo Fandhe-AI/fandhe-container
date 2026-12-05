@@ -1,30 +1,27 @@
-//! 管理ルートの `/etc/hosts`・`/etc/resolv.conf` を rootfs へ bind する段
-//! （`fandhe_container_core::exec::mount_etc_files`）の結合試験（NET-12・NET-8・CORE-1・SEC-1・SEC-5・TASK-185 追補・#1872）。
+//! 管理ルートの `/etc/hosts`・`/etc/resolv.conf` を rootfs へ bind する段（`fandhe_container_core::exec::mount_etc_files`）
+//! の結合試験（NET-12・NET-8・CORE-1・SEC-1・SEC-5・TASK-185 追補）。
 //!
-//! `harness = false` の単一スレッド `main` で動かす理由・流れは `inject_files.rs` と同じ（`Cargo.toml` の `[[test]]`）。
-//! 非 Linux では `exec` モジュール自体がビルド対象外。
-//!
-//! # 流れ
-//! 外側の `main` が、次の 3 つのモードをそれぞれ別プロセス（`--mode <m>`）で実行する（`isolate` の後の最初の子だけが
-//! 新しい PID namespace の PID 1 になるため、モードごとに分離をやり直す）。各モードの親は、状態ルート（0700）に
-//! `create_etc_files` で hosts と resolv.conf を作り、rootfs を用意して分離し、自身を `--child` で起動する
-//! （子が PID 1）。子は `establish` → `prepare_rootfs` の後、同じ分離の中で次を具体値で照合する。
-//!
-//! - `rw`: (1) 先の `etc/resolv.conf` が symlink（`../outside/leak`。絶対パスと systemd-resolved 形の `../run/systemd/resolve/stub-resolv.conf` も同様。解決せず、`run/` も作らない）なら `InvalidArgument` で拒否し、先に成功していた
-//!   hosts の bind も外れ、symlink の先（`outside`）に何も作られないこと（逆方向の脱出と後始末）。(2) symlink を消すと
-//!   hosts（既存）と resolv.conf（無いので空ファイルを作成）が載り、`pivot_root` の後に `/etc/hosts` の内容が
-//!   `INITIAL_HOSTS` と一致し、mountinfo で `rw,nosuid,nodev,noexec`、`st_ino` が元と一致し、コンテナ内からの書き込みが
-//!   ホスト側の元ファイルへ反映されること
-//! - `ro`: (1) 実効 `root.readonly=true` で先に `etc/resolv.conf` が無いと `FailedPrecondition` で拒否し、rootfs へ何も作らず、
-//!   hosts の bind も外れること。(2) hosts だけを ro で載せ、mountinfo に `ro` が立ち、書き込みが `EROFS`（errno 30）になること
+//! `harness = false` の単一スレッド `main` で動かす理由・流れは `inject_files.rs` と同じ。非 Linux では対象外。外側の `main`
+//! が、次の 3 つのモードをそれぞれ別プロセス（`--mode <m>`）で実行する（`isolate` の後の最初の子だけが
+//! PID 1 になるため分離をやり直す）。各モードの親は、状態ルート（0700）に `create_etc_files` で hosts と resolv.conf を
+//! 作り、rootfs を用意して分離し、自身を `--child` で起動する。子（PID 1）は `establish` → `prepare_rootfs` の後、同じ
+//! 分離の中で次を具体値で照合する。
+//! - `rw`: (1) 先の `etc/resolv.conf` が symlink（`../outside/leak`。絶対パスと systemd-resolved 形の
+//!   `../run/systemd/resolve/stub-resolv.conf` も同様。解決せず、`run/` も作らない）なら `InvalidArgument` で拒否し、
+//!   先に成功していた hosts の bind も外れ、symlink の先（`outside`）に何も作られないこと。
+//!   (2) symlink を消すと hosts（既存）と resolv.conf（無いので空ファイルを作成）が載り、`pivot_root` の後に `/etc/hosts`
+//!   の内容が `INITIAL_HOSTS` と一致し、mountinfo で `rw,nosuid,nodev,noexec`、`st_ino` が元と一致し、
+//!   コンテナ内からの書き込みがホスト側の元ファイルへ反映されること
+//! - `ro`: (1) 実効 `root.readonly=true` で先に `etc/resolv.conf` が無いと `FailedPrecondition` で拒否し、rootfs へ何も作らず、hosts
+//!   の bind も外れること。(2) hosts だけを ro で載せ、mountinfo に `ro` が立ち、書き込みが `EROFS`（errno 30）になること
 //! - `etc-symlink`: rootfs の `etc` が symlink なら `InvalidArgument` で拒否し、リンク先に何も作られないこと
 //!
 //! # 実機前提テストとしての分離
 //! root もしくは非特権 user namespace を許可するホスト（Linux 5.12 以降）が必要で、GitHub ホステッド runner では
-//! 保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。CI では `platform-ci`
-//! （ubuntu-latest）が AppArmor の制限を緩和した後に rootless 経路で実行し、成功行を照合する。rootful 経路（root）は
-//! root 権限コマンドのため明示指示のもとで行う（本番の起動経路は `RootfulHostRoot` を拒否しているため、この経路は
-//! 段の単体の確認に限る。#2241・SEC-5）。
+//! 保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。CI では `platform-ci`（ubuntu-latest）が
+//! AppArmor の制限を緩和した後に rootless 経路で実行し、成功行を照合する。rootful 経路（root）は root
+//! 権限コマンドのため明示指示のもとで行い、段の単体の確認に限る（本番の起動経路は `RootfulHostRoot` を
+//! 拒否している。SEC-5）。
 
 #[path = "support/reap.rs"]
 mod reap;

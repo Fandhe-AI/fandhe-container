@@ -1,52 +1,28 @@
-//! exec の子の `execveat` 前の手順を実プロセスで照合する結合試験（SUP-6・SEC-1・REPAIR-12・TASK-163 追補・#1456）。
+//! exec の子の `execveat` 前の手順を実プロセスで照合する結合試験（SUP-6・SEC-1・REPAIR-12・TASK-163 追補）。
 //!
-//! 稼働中コンテナへの exec（`exec/exec_command.rs`）と launch（`exec/process.rs`）の子は、`execveat` の前に
-//! 同じ手順（fd の後始末 → `setsid` → エントリポイントの検査 → 標準入出力の `/dev/null` への置換）を通る。
-//! 単体テストは libtest がマルチスレッドのため dry-run（呼び出し順の記録）でしか確かめられず、通しの結合試験
-//! （supervisor の `tests/exec.rs`）は root と Landlock ABI 6 以上を要して hosted runner で実行できない。
-//! そこで本試験は、同じ手順を **fork した実プロセス** で通す観測用の入口
+//! 稼働中コンテナへの exec と launch の子は、`execveat` の前に同じ手順（fd の後始末 → `setsid` →
+//! エントリポイントの検査 → 標準入出力の `/dev/null` への置換）を通る。単体テストは libtest
+//! がマルチスレッドのため dry-run でしか確かめられず、通しの結合試験（supervisor の `tests/exec.rs`）は root と Landlock
+//! ABI 6 以上を要して hosted runner で実行できない。そこで同じ手順を **fork した実プロセス** で通す観測用の入口
 //! `fandhe_container_core::exec::observe_exec_child_setup`（`exec-test-support` feature。`execveat` は呼ばず、
-//! 子が `execveat` の直前の自分の状態を報告する）を使い、非特権で照合できる性質を具体値で確かめる。
+//! 子が直前の自分の状態を報告する）で、非特権で照合できる性質を具体値で確かめる。
+//! 各場面の期待値は各テスト関数の doc を参照する。
 //!
-//! - **セッションの切り離し（#1456）**: 子のセッション ID・プロセスグループ ID が子自身の pid と一致し、
-//!   呼び出し側のセッション ID と異なる。制御端末を持たない（`tty_nr` = 0・`/dev/tty` が `ENXIO`）。
-//!   呼び出し側が制御端末を持つ状況は util-linux の `script`（疑似端末を割り当てる）の下で本バイナリを
-//!   再実行して作り、「制御端末を持つ呼び出し側から起動しても子は持たない」ことを照合する
-//!   同じ疑似端末の下で、端末そのもの・端末を指す symlink をエントリポイントにしても、子が開かずに拒否する
-//!   （`setsid` の後に端末を `O_NOCTTY` なしで開くと制御端末として取得し直すため。終了コード 126）ことも照合する
-//! - **標準入出力**: fd 0〜2 がすべて文字デバイス 1:3（`/dev/null`）
-//! - **インタープリタ経由の拒否（#1458・SEC-4）**: `#!/proc/self/exe`・`#!/proc/<pid>/exe`・スクリプトの連鎖の
-//!   先がランタイム自身（ここでは試験バイナリ自身）に解決されるスクリプトは、子が `execveat` の前に終了コード 126 で
-//!   拒否し、報告は書かれない（symlink 経由・`/proc/thread-self/exe`・`PT_INTERP` がランタイム自身の ELF・
-//!   その ELF をインタープリタにするスクリプトも同様）。対照として、通常のシェルスクリプト（`#!/bin/sh`）は手順を通る
-//!
-//! - **封印した複製（#1531）**: 実行に使う fd は照合した本体の memfd 複製（seal 0x0F・リンク先 `/memfd:fandhe-exec-entrypoint
-//!   (deleted)`）で、照合の後に元のファイルを上書き・`rename` で差し替えても内容は変わらない（差し込み点
-//!   `observe_exec_child_setup_with`）。上限超過は違反 `entrypoint_copy_too_large`、`noexec` のマウント（`/proc`）上の
-//!   ファイルはカーネル版に依らず違反 `entrypoint_on_noexec_mount`、実行ビットのないスクリプトは Linux 6.14 以降で
-//!   `AT_EXECVE_CHECK` により違反なしで拒否する（6.14 未満は観測の入口が判定を省くため手順を通る。分岐ごとに具体値で照合）。
-//!   `noexec` の tmpfs を user namespace の中でマウントする場面は実機前提で、`-- --ignored` 指定時のみ実行する
-//! - **方式の切り替え（#1531。オーナー判断 2026-10-09）**: 封印した複製を使わない判定（現行方式）では、照合した元の
-//!   fd がそのまま実行に使われ、`noexec` のマウント上のファイルは同じ違反 `entrypoint_on_noexec_mount` で拒否される
-//!   （差し込み点 `observe_exec_child_setup_pinned`）
-//! - **持ち越した `RLIMIT_FSIZE`（#1531・SUP-12）**: 封印した複製を作り終えた後に適用され、持ち越し値より大きい本体でも
-//!   複製が完成し、適用後の soft・hard が持ち越し値と一致する。適用に失敗した子はコマンドを起動しない
-//!   （util-linux の `prlimit` で hard を下げた子を再実行して作る）
-//! - **`execve` 前の失敗の区別（#1460）**: 子が本番と同じ pipe で親へ知らせた内容から、「コマンドは起動して
-//!   いない」（終了コード 125〜127 と違反の理由）と「`execveat` の直前まで到達した」が区別される。子に残る fd が
-//!   その pipe と検査済みのエントリポイントの 2 本だけであること（継承 fd の後始末）も照合する
-//! - **環境変数（#1457）**: `execveat` に渡る環境変数が、コンテナ定義（`config.json` の `process.env`）と明示の
-//!   上書きだけで、試験プロセスの環境を含まない
-//! - **標準 fd を閉じた呼び出し側（#1299・CORE-1・TASK-27.4.1）**: fd `{0}`・`{0,1}`・`{0,1,2}` を閉じた使い捨ての
-//!   子から起動しても、実行用の fd（状態 pipe の両端・検査済みのエントリポイント）が 3 以上へ移り、標準入出力が
-//!   すべて 1:3 に置き換わる。残る fd は 3 以上の 2 本だけ（launch 経路は `with_landlock` を載せないため `LaunchReady` が作られず `execveat` の
-//!   手前で拒否されるため、fd の移動はこの観測用の入口で具体値を照合し、拒否は `fork_exec_isolation` で固定する）
-//! - **補助グループ（#1457）**: launch・exec が共有する補助グループの消去を、使い捨ての子で実 syscall により通す
-//!   （非特権では `CAP_SETGID` が無いため拒否されること、root では消去されること）
+//! - セッションの切り離し: 子は新しいセッションのリーダーで制御端末を持たない（`tty_nr` = 0・`/dev/tty` が
+//!   `ENXIO`）。端末そのもの・端末を指す symlink をエントリポイントにすると、子は開かずに
+//!   終了コード 126 で拒否する
+//! - 標準入出力: fd 0〜2 がすべて文字デバイス 1:3（`/dev/null`）。標準 fd を閉じた呼び出し側でも実行用の fd
+//!   が 3 以上へ移る（CORE-1・TASK-27.4.1）
+//! - インタープリタ経由の拒否（SEC-4）: ランタイム自身に解決されるスクリプト・ELF は、子が終了コード 126
+//!   で拒否し報告は書かれない
+//! - 封印した複製と方式の切り替え: 実行に使う fd は照合した本体の memfd 複製（seal 0x0F）。`noexec` の tmpfs を user
+//!   namespace の中でマウントする場面は実機前提で `-- --ignored` 指定時のみ実行する
+//! - 持ち越した `RLIMIT_FSIZE`（SUP-12）: 複製を作り終えた後に適用され、適用に失敗した子はコマンドを起動しない
+//! - `execve` 前の失敗の区別・環境変数・補助グループの消去（非特権では拒否）
 //!
 //! 既定の場面は root・実コンテナ・user namespace が不要で、既定のテスト集合（`cargo test --workspace`・
-//! `make test-integration`）で実行する。fork は呼び出しプロセスが単一スレッドであることを要求するため、
-//! libtest ではなく `harness = false` の単一スレッド `main` で動かす。非 Linux では対象外（OS 非該当）。
+//! `make test-integration`）で実行する。fork は単一スレッドを要求するため、`harness = false` の単一スレッド `main`
+//! で動かす。非 Linux では対象外。
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -524,12 +500,11 @@ mod linux {
             }
         );
         assert_eq!(observation.report, None);
-        // 実行ビットのないスクリプト: 複製（memfd は実行可能）に写すと実行できてしまうため、複製の前に
-        // `AT_EXECVE_CHECK`（Linux 6.14+）で拒否する。観測の入口は 6.14 未満では判定を省くため、結果はカーネル版で
-        // 分かれる。どちらの分岐も具体値で照合する（本番は 6.14 未満なら事前の判定が封印した複製を選ばず、理由
-        // `kernel_too_old` を記録して現行方式で元の fd を実行するため、実行ビットのないファイルは通常の `execveat` が
-        // 拒否する。封印した複製の手順を必須の方針で直接呼んだ場合は core の単体テスト
-        // `sec1_task163_kernel_exec_check_gates_the_copy` が照合する）。
+        // 実行ビットのないスクリプトは、複製（memfd は実行可能）に写すと実行できてしまうため、複製の前に
+        // `AT_EXECVE_CHECK`（Linux 6.14+）で拒否する。観測の入口は 6.14 未満では判定を省くため結果はカーネル版で
+        // 分かれ、どちらの分岐も具体値で照合する。本番は 6.14 未満なら理由 `kernel_too_old` を記録して現行方式で
+        // 元の fd を実行し、通常の `execveat` が拒否する（必須方針で直接呼んだ場合は単体テスト
+        // `sec1_task163_kernel_exec_check_gates_the_copy`）。
         let plain = work.join("not-executable");
         write_script(&plain, "#!/bin/sh\nexit 0\n");
         fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
@@ -1169,9 +1144,9 @@ exec "$2" "$3" "$1""#;
     /// 状態を返す pipe と検査済みのエントリポイントの 2 本だけ（pipe の番号より小さい fd も大きい fd も閉じる）。
     fn inherited_fds_are_closed_except_the_status_pipe(work: &Path) {
         // 継承される fd を、状態を返す pipe の書き込み側より小さい番号と大きい番号の両方に用意する（std の fd は
-        // close-on-exec だが、`execveat` の前の子には見えている。子はこれらを閉じてからエントリポイントを開く）。
-        // 6 本開いてから先頭の 2 本を閉じると、観測用の入口が作る pipe は空いた 2 つの番号（読み取り側が小さい方）を
-        // 取り、残りの 4 本は pipe より大きい番号になる。小さい側は pipe の読み取り側自身が担う。
+        // close-on-exec だが `execveat` の前の子には見える）。6 本開いて先頭の 2 本を閉じると、pipe は空いた 2 つの
+        // 番号（読み取り側が小さい方）を取り、残りの 4 本は pipe より大きい番号になる。小さい側は
+        // 読み取り側自身が担う。
         let mut inherited: Vec<fs::File> = (0..6)
             .map(|_| fs::File::open("/proc/self/status").expect("open"))
             .collect();
@@ -1274,7 +1249,7 @@ exec "$2" "$3" "$1""#;
         println!("{outcome}; groups after: {}", own_group_state().0);
     }
 
-    /// SUP-6・SEC-1・SEC-5・TASK-163 追補（#1457）: 補助グループの消去（launch・exec が共有する関数）を、
+    /// SUP-6・SEC-1・SEC-5・TASK-163 追補: 補助グループの消去（launch・exec が共有する関数）を、
     /// 使い捨ての子で実 syscall により通す。結果は実行環境で決まり、どの環境でも具体値で照合する:
     ///
     /// - 補助グループが無い → 何もしない（`already_empty`）
@@ -1391,6 +1366,8 @@ exec "$2" "$3" "$1""#;
     /// CORE-1・SEC-1・TASK-27.4.1（#1299）: 呼び出し側の標準 fd の一部または全部が閉じていても、`/`・エントリポイント・
     /// 状態 pipe の fd が 0〜2 に入り込まず、置換した `/dev/null` が壊れない。閉じた番号が 1 つの場合と複数の場合を、
     /// fd を閉じた使い捨ての子（`--closed-stdio-child`）で通す。
+    /// launch 経路は `with_landlock` を載せないため `LaunchReady` が作られず `execveat` の手前で拒否され fd の移動を
+    /// 観測できない。そのため移動はこの観測用の入口で具体値を照合し、拒否は `fork_exec_isolation` で固定する。
     ///
     /// シェルの `<&-` では閉じられない（Rust std が起動時に閉じた fd 0〜2 を `/dev/null` で埋め直す）ため、
     /// 起動後に子自身が閉じる。結果は閉じた stdout/stderr では届かないため、結果ファイルで受け取る。

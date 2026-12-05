@@ -1,24 +1,22 @@
-//! cgroups 設定（資源制限＋起動フローへの参加）の通し結合試験（CORE-3・TASK-32.5・#162・MS-2。
-//! REPAIR-12 の機械照合）。
+//! cgroups 設定（資源制限＋起動フローへの参加）の通し結合試験（CORE-3・TASK-32.5・MS-2。REPAIR-12 の機械照合）。
 //!
-//! 同一の子 cgroup に `memory.max`・`memory.swap.max`・`cpu.max` を設定し、`ContainerCgroup::join_hook` を
-//! `spawn_container_with_stages` の `CgroupJoin` 段へ登録して fork した実プロセスについて、親から次を
-//! 具体値で照合する。個別機能の試験は `cgroup_memory`・`cgroup_cpu_max`・`cgroup_join` が担い、本試験は
-//! 「制限を設定した cgroup へ起動フローで参加できる」組み合わせだけを見る。
+//! 同一の子 cgroup に `memory.max`・`memory.swap.max`・`cpu.max` を設定し、`ContainerCgroup::join_hook` を `spawn_container_with_stages` の
+//! `CgroupJoin` 段へ登録して fork した実プロセスについて、親から次を具体値で照合する。個別機能の試験は
+//! `cgroup_memory`・`cgroup_cpu_max`・`cgroup_join` が担い、本試験は「制限を設定した cgroup へ起動フローで参加できる」
+//! 組み合わせだけを見る。
 //! 1. 子 cgroup の `memory.max` が `67108864`、`memory.swap.max` が `0`、`cpu.max` が `50000 100000`
 //! 2. 起動したコンテナプロセスの PID が子 cgroup の `cgroup.procs` に含まれ、子の `/proc/self/cgroup` が
 //!    `0::<委譲パス>/fc-<id>` を指す
 //! 3. exec は制限証跡が無い間 `Exited(126)` で拒否される（SEC-1・CORE-5 の fail-closed の維持）
 //!
-//! # 観測点
-//! 組み込み化されうる Landlock 段には依存せず、`CgroupJoin` 段へ「実 `CgroupJoin` を適用した直後に親と
-//! 合図ファイルで同期するクロージャ」を登録して観測点にする。
+//! 観測点: 組み込み化されうる Landlock 段には依存せず、`CgroupJoin` 段へ「実 `CgroupJoin`
+//! を適用した直後に親と合図ファイルで同期するクロージャ」を登録して観測点にする。
 //!
 //! # 実機前提テストとしての分離
-//! 非特権ユーザーに委譲された cgroup v2 サブツリー（`memory`・`cpu` が委譲され swap accounting が有効）と、
-//! root もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では保証できない
-//! ため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。`prepare` が自プロセスを移動する
-//! ため 1 ファイル 1 シナリオとし、`cargo` を経由せず委譲スコープの中でビルド済みバイナリを直接実行する:
+//! 非特権ユーザーに委譲された cgroup v2 サブツリー（`memory`・`cpu` が委譲され swap accounting が有効）と、root
+//! もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では保証できないため `-- --ignored`
+//! 指定時のみ実行する（ci.md「実機前提テスト」）。`prepare` が自プロセスを移動するため 1 ファイル 1
+//! シナリオとし、`cargo` を経由せず委譲スコープの中でビルド済みバイナリを直接実行する:
 //!
 //! ```text
 //! cargo test -p fandhe-container-core --test cgroups --no-run
@@ -59,7 +57,7 @@ fn main() {
     }
 }
 
-// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・#2956・REPAIR-12）。
+// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。
 #[cfg(all(
     target_os = "linux",
     all(

@@ -1,37 +1,28 @@
-//! 基本デバイスノード作成（`fandhe_container_core::exec::create_default_devices`）の結合試験
-//! （CORE-1・CORE-6・SEC-1・SEC-5・TASK-27.6・#834・#1660・#1676）。
+//! 基本デバイスノード作成（`fandhe_container_core::exec::create_default_devices`）の結合試験（CORE-1・CORE-6・SEC-1・SEC-5・
+//! TASK-27.6）。
 //!
-//! `harness = false` の単一スレッド `main` で動かす理由・流れは `pivot_root_isolation.rs` と同じ
-//! （`Cargo.toml` の `[[test]]`）。非 Linux では `exec` モジュール自体がビルド対象外。
+//! `harness = false` の単一スレッド `main` の理由・流れは `pivot_root_isolation.rs` と同じ。
 //!
 //! # 流れ
-//! - 親（root）: `proc/` と、偽ノードとして通常ファイル `dev/null` を持つ rootfs を作る。親（非 root）: `dev` を
-//!   持たない rootfs（`proc/` のみ）を作る。分離（root は rootful、非 root は rootless）→ 自身を
-//!   `--child <rootfs>` で起動（新しい PID namespace の PID 1）→ タイムアウト付きで終了コード 0 を待つ
-//!   （REPAIR-5）。子の終了後、ホスト側の rootfs を照合する
-//! - 子（root）: `establish` → `prepare_rootfs` → `create_default_devices`（1 回。`dev` に専用の tmpfs を載せて
-//!   から 6 種と symlink 4 本を作る。#1653）→ `pivot_root` の後、`/dev` の mountinfo（tmpfs・`nosuid` あり・
-//!   `nodev` なし）、6 種の種別・`rdev`・モード、symlink 4 本の参照先を具体値で照合する。親は、ホスト側の
-//!   偽ノードが内容ごと不変で、`dev` に新エントリが増えていないことを照合する
-//! - rootfs の自己 bind の `nodev`（#1676・SEC-1・CORE-1）: 親（root）は `dev` の外にも偽のデバイスノード
-//!   `opt/fake-null`（c 1:3）・`root/fake-zero`（c 1:5）を `mknod` で置き、ホスト側で開けること（試験の前提。
-//!   ホストの一時領域が `nodev` だと空振りするため開けなければ panic）を自己検証する。子（root）は `pivot_root` の後、
-//!   この 2 個が `EACCES`（13）で開けないこと（Landlock は適用しないので `nodev` 由来）、`/dev/null` への書き込みと
-//!   `/dev/zero` の 16 バイト読みが成功すること、mountinfo の `/` に `nodev` があり `/dev` に無いことを照合する。
-//!   親は、子の終了後にホスト側の 2 個が同じ `rdev` の文字デバイスのまま残っていることを照合する
-//! - 子（非 root）: 非特権 user namespace では文字デバイスの `mknod(2)` が `EPERM` になるため、ホストの
-//!   `/dev/<名前>` を `open_tree(2)` + `move_mount(2)` で `dev` の tmpfs 上の空ファイルへ bind する
-//!   （#1660。6 種すべてが `BoundFromHost`）。`pivot_root` の後、6 種の種別・`rdev`、`/dev/null` への書き込み、
-//!   `/dev/zero` の 16 バイトの読み出し、mountinfo のマウントポイント 6 件、devpts に `gid=` が無いことを照合する。
-//!   親は、ホスト側の `dev` が空のまま残っている（空ファイルは tmpfs 上にありホスト側には現れない）ことを照合する。
-//!   rootless でも rootfs の自己 bind に `nodev` が付く（#1676。オーナー判断 2026-10-10 で常に付与）ことを、
-//!   `PivotReport::rootfs_nodev` と mountinfo の `/` の `nodev` で照合する（bind した 6 種は別マウントで使える）
+//! 親が rootfs を作り（root: `proc/` と偽ノードの通常ファイル `dev/null`、非 root: `proc/` のみ）、分離して自身を
+//! `--child <rootfs>` で起動し（新しい PID namespace の PID 1）、タイムアウト付きで終了コード 0 を待つ（REPAIR-5）。子の
+//! 終了後にホスト側を照合する（root: 偽ノードが内容ごと不変で `dev` に新エントリが無い。非 root: `dev` が
+//! 空のまま）。子は `establish` → `prepare_rootfs` → `create_default_devices` → `pivot_root` の後に次を具体値で照合する。
+//! - root: `dev` に専用の tmpfs を載せて 6 種と symlink 4 本を作る。`/dev` の mountinfo（tmpfs・`nosuid` あり・`nodev` なし）、
+//!   6 種の種別・`rdev`・モード、symlink 4 本の参照先
+//! - 非 root: 非特権 user namespace では `mknod(2)` が `EPERM` になるため、ホストの `/dev/<名前>` を `open_tree(2)` + `move_mount(2)` で
+//!   `dev` の tmpfs 上の空ファイルへ bind する（#1660。6 種すべてが `BoundFromHost`）。6 種の種別・`rdev`、`/dev/null` と
+//!   `/dev/zero` の読み書き、mountinfo のマウントポイント 6 件、devpts に `gid=` が無いこと
+//! - rootfs の自己 bind の `nodev`（SEC-1・CORE-1）: root は `dev` の外の偽ノード `opt/fake-null`（c 1:3）・`root/fake-zero`（c 1:5）が
+//!   `EACCES`（13）で開けず（Landlock は適用しないので `nodev` 由来。ホスト側で開けることを自己検証し、一時領域が
+//!   `nodev` だと空振りするため開けなければ panic）、mountinfo の `/` に `nodev` があり `/dev` に無い。親は子の終了後に
+//!   ホスト側の 2 個が同じ `rdev` の文字デバイスのまま残ることを照合する。rootless でも常に付与され
+//!   （オーナー判断 2026-10-10）、`PivotReport::rootfs_nodev` と mountinfo の `/` の `nodev` で照合する
 //!
 //! # 実機前提テストとしての分離
-//! root もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では
-//! 保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。実行時は分離の
-//! 拒否を含めあらゆる失敗を失敗として扱う。rootful 経路（root）の実行は root 権限コマンドのため
-//! 明示指示のもとで行い、結果を PR に記録する。
+//! root もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では保証できないため
+//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。実行時は分離の拒否を含めあらゆる失敗を失敗として
+//! 扱う。rootful 経路（root）の実行は root 権限コマンドのため明示指示のもとで行い、結果を PR に記録する。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -424,7 +415,7 @@ mod linux {
     }
 
     /// `/dev/null` へ書き込めて、`/dev/zero` から読んだ 16 バイトがすべて 0 であること（rootful の作成・
-    /// rootless の bind の双方で、`nodev` 相当で拒まれずにノードを実際に使えること。#1660・#1676）。
+    /// rootless の bind の双方で、`nodev` 相当で拒まれずにノードを実際に使えること）。
     fn verify_null_zero_usable() {
         use std::io::{Read as _, Write as _};
 

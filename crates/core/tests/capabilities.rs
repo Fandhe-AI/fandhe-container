@@ -1,37 +1,27 @@
-//! capability 最小化（`fandhe_container_core::capabilities` と、起動フローの組み込み段
-//! `StageKind::CapabilityDrop`）の結合試験（SEC-1・TASK-37.3・#174。REPAIR-12 の機械照合）。
+//! capability 最小化（`fandhe_container_core::capabilities` と、組み込み段 `StageKind::CapabilityDrop`）の結合試験（SEC-1・TASK-37.3。
+//! REPAIR-12 の機械照合）。
 //!
-//! `spawn_container_with_stages` が fork した実際のコンテナプロセス（新しい PID namespace の PID 1・
-//! pivot_root 後）が、OCI 既定の最小集合（moby 既定の 14 個。マスク `0x0000_0000_a804_25fb`）だけを
-//! 持つことを、プロセスの外側から親の `/proc/<pid>/status` を読んで照合する。`CAP_SYS_ADMIN` 等が
-//! 付いていないこと、bounding set（`CapBnd`）にも残っていないこと（uid 0 の execve による取り戻しの
-//! 防止）を具体値で確かめる。
+//! `spawn_container_with_stages` が fork した実コンテナプロセス（新しい PID namespace の PID 1・pivot_root 後）が、OCI
+//! 既定の最小集合（moby 既定の 14 個。マスク `0x0000_0000_a804_25fb`）だけを持つことを、親が `/proc/<pid>/status`
+//! で照合する。`CAP_SYS_ADMIN` 等が付いていないこと、bounding set（`CapBnd`）にも残っていないこと（uid 0 の execve
+//! による取り戻しの防止）を具体値で確かめる。
 //!
-//! # 構成
-//! - 常に走る部分（3 OS 共通・既定のテスト集合）: 公開 API から組み立てた OCI 既定マスクと危険な
-//!   capability の不在、`/proc/<pid>/status` パーサの自己テスト
-//! - 実機前提部分（Linux x86_64 / aarch64。`-- --ignored` 指定時のみ）: 子に実プロセスを起こして照合する。
-//!   `unshare(CLONE_NEWPID)` の後の最初の子だけが PID 1 になるため、`fork_exec_isolation` と同様に
-//!   ディスパッチャが自身を `--scenario capabilities <rootfs>` で再起動した別プロセスで行う。
+//! - 常に走る部分（3 OS 共通）: OCI 既定マスクと危険な capability の不在、`/proc/<pid>/status` パーサの自己テスト
+//! - 実機前提部分（Linux x86_64 / aarch64。`-- --ignored`）: `unshare(CLONE_NEWPID)` の後の最初の子だけが PID 1 になるため、
+//!   ディスパッチャが自身を `--scenario capabilities <rootfs>` で再起動した別プロセスで行う
 //!
-//! # 観測点
-//! `with_landlock` を載せない構成では `LaunchReady` が作られず exec が拒否される
-//! （fail-closed。#1714）ため、exec 後のプロセスは観測できない。そこで組み込みでない最後の段
-//! （`StageKind::Landlock` のフック）を、組み込みの `CapabilityDrop`・`NoNewPrivs` の後・組み込みの
-//! seccomp（#178。観測点の後に適用される）と exec の前の観測点として使う。フックは親と合図ファイルで
-//! 同期し、親は子が停止している間に `/proc/<pid>/status` を読む。TASK-39.4 で Landlock が組み込み段に
-//! なるとこの登録は `InvalidArgument` で失敗する（意図した仕掛け。そのとき観測点と `Exited(126)` の
-//! 期待値を見直す）。exec 後の capability の値（`retained_after_exec` の
-//! 上限挙動を含む）は、本番 launcher を実プロセスで通す `production_launcher` のシナリオ J が
-//! `CapInh`/`CapPrm`/`CapEff`/`CapBnd`/`CapAmb` を具体値で照合する（#2012）。本試験の観測点は exec 前の値を担う。
+//! 観測点: `with_landlock` を載せないと `LaunchReady` が作られず exec が拒否される（fail-closed）ため、
+//! 組み込みでない最後の `StageKind::Landlock` のフックを、`CapabilityDrop`・`NoNewPrivs` の後・組み込みの seccomp と exec
+//! の前の観測点に使う（親と合図ファイルで同期）。TASK-39.4 で Landlock が組み込み段になるとこの登録は
+//! `InvalidArgument` で失敗する（意図した仕掛け。そのとき観測点と `Exited(126)` の期待値を見直す）。
+//! exec 後の値（`retained_after_exec` の上限挙動を含む）は `production_launcher` のシナリオ J が
+//! `CapInh`/`CapPrm`/`CapEff`/`CapBnd`/`CapAmb` で照合する。
 //!
 //! # 実機前提テストとしての分離
-//! root もしくは非特権 user namespace を許可するホストが必要（`fork_exec_isolation` と同じ）。GitHub
-//! ホステッド runner で保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。
-//! CI の `platform-ci`（ubuntu・非 root）は `--ignored` を実行し、成功行を試験ソースから導出して照合する
-//! （#3422。root の分岐は #1621）。
-//! 実行された場合は分離の拒否・事前条件の不成立を含めあらゆる失敗を失敗として扱い、検証せずに成功する
-//! 分岐は持たない。
+//! root もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では保証できないため
+//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。CI の `platform-ci`（ubuntu・非 root）
+//! は成功行を試験ソースから導出して照合する（root の分岐は #1621）。実行された場合は分離の拒否・
+//! 事前条件の不成立を含めあらゆる失敗を失敗として扱い、検証せずに成功する分岐は持たない。
 
 use std::collections::BTreeMap;
 

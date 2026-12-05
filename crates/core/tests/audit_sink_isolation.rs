@@ -1,30 +1,23 @@
-//! `FileAuditSink` の主経路・失敗通知の子プロセス隔離の結合試験（REPAIR-5・SEC-4・TASK-163 追補・#1594）。Linux・macOS（#4689）。
+//! `FileAuditSink` の主経路・失敗通知の子プロセス隔離の結合試験（REPAIR-5・SEC-4・TASK-163）。Linux・macOS。
 //!
 //! 主経路のファイル I/O（`write_all`・`sync_data`）と失敗通知（stderr への出力）は期限を付けられないため、
 //! `FileAuditSink` は fork した使い捨ての子プロセスで実行し、親は期限まで待って SIGKILL する。本試験は
 //! 公開の差し込み入口 `FileAuditSink::isolated_for_test`（`exec-test-support` feature）で、無期限に止まる主経路・
-//! 通知先を作り、次を具体値で照合する。
+//! 通知先を作り、次を具体値で照合する（詳細は各テストの doc）。
 //!
 //! - 正常: 子が書いた結果が親から見え、`record` が `Ok`。親のスレッド数は 1 のまま
 //! - 主経路が止まる: 期限内に `record` が戻り、代替経路へ `isolation_timeout` が渡る。スレッドは残らない
-//! - 主経路の失敗種別が子の終了コード越しに代替経路へ届く（`relative_path`）
-//! - 子は呼び出し側の fd（3 以上）を受け継がない（D 状態で残った子が `flock`・pipe の書き込み端を持ち続けない）
-//! - 両経路が失敗し通知先も止まる: `record` は `INTERNAL` を期限内に返し、スレッドは残らず、続く `record` も
-//!   fork できる（以後の exec の worker 生成を妨げない）
-//! - 未回収の子が上限に達していても、両経路失敗の通知 1 行はスレッドでの出し直しで必ず出る。上限の子を
-//!   解放すると回収されて fork が再開する
-//! - 通知の子が異常終了（panic）しても、通知 1 行はスレッドでの出し直しで出る（1 行だけ）
-//! - 通知の子が書き込みに達する前に時間切れになっても（開始の印が無い）、通知 1 行はスレッドで出し直す。
-//!   書き込みを始めた後に詰まった子は出し直さない（上の「通知先も止まる」）
-//! - 通知の子が行の途中で書き込みに失敗すると、出し直しは改行を 1 つ付けてから 1 行を出す（断片と連結しない）
+//! - 主経路の失敗種別（`relative_path`）が子の終了コード越しに代替経路へ届く。
+//!   子は呼び出し側の fd（3 以上）を受け継がない
+//! - 両経路が失敗し通知先も止まる: `record` は `INTERNAL` を期限内に返し、スレッドは残らず、続く `record` も fork できる
+//! - 通知の子が未回収の上限・panic・書き込み前の時間切れ・行の途中の失敗になっても、通知 1 行は
+//!   スレッドで出し直す
 //! - 複数スレッドのプロセス: fork できないため主経路は試行せず `isolation_unavailable` で代替経路へ進む
-//! - 主経路の fork が `EAGAIN`（自プロセスの `RLIMIT_NPROC` の soft を記録の間だけ 1 に下げて実 fork を失敗させる。
-//!   Linux のみ。上限を免除される場合〔init の user namespace の root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE`〕だけ適用外）:
-//!   代替経路へ進み、その主経路の失敗種別が `isolation_fork_again`（`UNAVAILABLE`）になり、戻り値に副原因
-//!   `ErrorDetail::IsolationForkAgain` が付く。監査リレーの helper を起動時に soft 1 で動かした場合も、親が受け取る失敗に同じ
-//!   副原因が付く（#4702）
-//! - `SIGCHLD` が `SIG_IGN`（子が自動回収され `waitpid` が `ECHILD`）: 主経路の成功を失敗と取り違えず代替経路へ
-//!   二重に記録しない。失敗種別・時間切れ・通知も同じく届く（最後に実行し、終わったら `SIG_DFL` に戻す）
+//! - 主経路の fork が `EAGAIN`（自プロセスの `RLIMIT_NPROC` の soft を記録の間だけ 1 に下げる。Linux のみ。上限を免除される
+//!   init の user namespace の root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE` は適用外）: 失敗種別 `isolation_fork_again`
+//!   （`UNAVAILABLE`）になり、副原因 `ErrorDetail::IsolationForkAgain` が付く。監査リレーの helper が soft 1 で動く場合も同じ
+//! - `SIGCHLD` が `SIG_IGN`（`waitpid` が `ECHILD`）: 成功を失敗と取り違えず代替経路へ二重に記録しない
+//!   （最後に実行し `SIG_DFL` に戻す）
 //!
 //! fork は呼び出しプロセスが単一スレッドであることを要求するため、`harness = false` の単一スレッド `main` で動かす。
 
@@ -420,20 +413,19 @@ mod imp {
         wait_single_threaded();
     }
 
-    /// `record_until` が絶対期限を過ぎてから戻るまでに許す超過分（REPAIR-5・SEC-4・#4536）。
+    /// `record_until` が絶対期限を過ぎてから戻るまでに許す超過分（REPAIR-5・SEC-4）。
     ///
-    /// 根拠は 3 つ。(1) 実装側: この試験の経路（主経路が止まり、期限が尽きる）では、期限後に残る待ちは
-    /// 回収待ちが `hard`（期限）へ絞られて 0 回になり、代替経路・失敗通知・出し直しスレッドの join にも
-    /// 到達しない（`seen` が空であることで確定的に照合する）。実装が持つ有界の待ちは `POLL_INTERVAL`
-    /// （5 ms）の端数だけである。(2) 残りは実装が上限を課せないスケジューリングの遅れで、最後の `sleep` の
-    /// 起床遅れ・期限をまたぐ fork / kill / waitpid / poll / read の中断できない syscall・戻り後の
-    /// `Instant::now()` までの遅れからなる。(3) 検出したい退行は「主経路の待ちが期限へ絞られず
-    /// `GENEROUS_LIMIT`（5 秒）まで待つ」ことで、許容差がそれより十分小さいことを下の `const` で固定する。
+    /// この試験の経路（主経路が止まり、期限が尽きる）では、期限後に残る待ちは回収待ちが `hard`（期限）へ
+    /// 絞られて 0 回になり、代替経路・失敗通知・出し直しスレッドの join にも到達しない（`seen` が空であることで
+    /// 確定的に照合する）。実装が持つ有界の待ちは `POLL_INTERVAL`（5 ms）の端数だけである。
+    /// 残りは実装が上限を課せないスケジューリングの遅れ（最後の `sleep` の起床遅れ・期限をまたぐ fork / kill /
+    /// waitpid / poll / read の中断できない syscall・戻り後の `Instant::now()` までの遅れ）。
+    /// 検出したい退行は「主経路の待ちが期限へ絞られず `GENEROUS_LIMIT`（5 秒）まで待つ」ことで、
+    /// 許容差がそれより十分小さいことを下の `const` で固定する。
     ///
     /// Linux は 400 ms のまま緩めない。macOS はホステッドランナーの CPU 競合と timer coalescing で
-    /// 5 ms の sleep が数百 ms 遅れうる。main の push の CI（run 43062088322）で 300 ms の期限に対し
-    /// 721 ms（超過 421 ms）を観測したため、観測の約 3.5 倍の 1500 ms とする。値は macOS での繰り返し
-    /// 実行の分布で見直す（実行ごとに超過 ms を `record_until overshoot_ms=` の行へ出す）。
+    /// 5 ms の sleep が数百 ms 遅れうる（300 ms の期限に対し 721 ms を観測）ため、観測の約 3.5 倍の 1500 ms とする。
+    /// 超過 ms は実行ごとに `record_until overshoot_ms=` の行へ出す。
     #[cfg(target_os = "linux")]
     const UNTIL_SLACK: Duration = Duration::from_millis(400);
     #[cfg(target_os = "macos")]
@@ -577,14 +569,13 @@ mod imp {
             .unwrap()
     }
 
-    /// SEC-4・REPAIR-12・#4702: 実 fork が `EAGAIN` で失敗したとき、`FileAuditSink` は主経路の失敗種別を
+    /// SEC-4・REPAIR-12: 実 fork が `EAGAIN` で失敗したとき、`FileAuditSink` は主経路の失敗種別を
     /// `isolation_fork_again` として代替経路へ渡す（汎用の `isolation_unavailable` へ畳まない）。
     /// 子プロセスは起動せず、自プロセスの `RLIMIT_NPROC` の soft だけを 1 に下げる。上限は fork するプロセス自身の値で
-    /// 同じ uid のプロセス数と比べるため、本プロセスが居る限り次の fork とスレッドの作成は `EAGAIN` になる（他の
-    /// プロセスには効かない）。記録の直後に元の soft へ戻す（hard は変えないため非特権で戻せる）。上限の間は通知の子も
-    /// スレッドも作れず通知 1 行は出ない（通知行は単体試験で見る）。主経路が成功したら上限が効いていない。
-    /// root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE` による免除なら適用外を明示し、それ以外は失敗にする（CI は非 root・
-    /// capability なし）。
+    /// 同じ uid のプロセス数と比べるため、本プロセスが居る限り次の fork とスレッドの作成は `EAGAIN` になる。
+    /// 記録の直後に元の soft へ戻す（hard は変えないため非特権で戻せる）。上限の間は通知の子もスレッドも作れず
+    /// 通知 1 行は出ない（単体試験で見る）。主経路が成功したら上限が効いていない。
+    /// root・`CAP_SYS_ADMIN`・`CAP_SYS_RESOURCE` による免除なら適用外を明示し、それ以外は失敗にする。
     #[cfg(target_os = "linux")]
     fn fork_again_is_reported_as_isolation_fork_again() {
         // 主経路は単一スレッドのときだけ fork する（複数スレッドだと `isolation_unavailable` になり照合で落ちる）。
@@ -776,7 +767,7 @@ mod imp {
         assert!(threads() >= 2);
         let late = ControlAuditRelay::spawn(sink_for_late(&marker));
         assert_eq!(late.unwrap_err().code(), ErrorCode::FailedPrecondition);
-        // 制御チャネル・seccomp（#2025）・終了シグナル・理由なしの mount（#2481）以外の層は運ばない。
+        // 制御チャネル・seccomp・終了シグナル・理由なしの mount 以外の層は運ばない。
         let mount = AuditRecord::new(
             AuditTimestamp::from_unix_duration(Duration::new(1_700_000_000, 5)),
             AuditPid::new(4242).unwrap(),
@@ -932,10 +923,10 @@ mod imp {
         wait_single_threaded();
     }
 
-    /// SEC-4・REPAIR-5・#3300・#4689: SIGTERM・SIGINT を送ると、`spawn_ignoring_stop_signals` の helper は生き残って
-    /// 次の記録を主経路へ書き、従来の `spawn` の helper は終わって次の記録が失敗する（`/proc` の無い macOS でも見られる
+    /// SEC-4・REPAIR-5: SIGTERM・SIGINT を送ると、`spawn_ignoring_stop_signals` の helper は生き残って
+    /// 次の記録を主経路へ書き、`spawn` の helper は終わって次の記録が失敗する（`/proc` の無い macOS でも見られる
     /// 形）。`kill` が戻った時点でシグナルは生成済みで、無視でなければ helper が次の枠を読んで応える前に届く。終わった
-    /// helper は確認で回収済みの印が立ち、以後その pid へ kill しない（点検の 2-b）。
+    /// helper は確認で回収済みの印が立ち、以後その pid へ kill しない。
     fn control_relay_stop_signals_reach_only_the_plain_helper() {
         let healthy = |marker: &Path| {
             let primary: Primary = Arc::new(|path, _| {

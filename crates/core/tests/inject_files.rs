@@ -1,34 +1,30 @@
 //! secrets / configs 注入（`fandhe_container_core::exec::inject_files`）の結合試験（SUP-12・TASK-169.4.2・MS-9）。
 //!
-//! `harness = false` の単一スレッド `main` で動かす理由・流れは `tmpfs_mount.rs` と同じ（`Cargo.toml` の
-//! `[[test]]`）。非 Linux では `exec` モジュール自体がビルド対象外。
+//! `harness = false` の単一スレッド `main` で動かす理由・流れは `tmpfs_mount.rs` と同じ（`Cargo.toml` の `[[test]]`）。
 //!
 //! # 流れ
-//! - 親: `proc/`・`dev/`・`outside/` と symlink `link -> outside` を持つ rootfs を作る → 分離（root は
-//!   rootful、非 root は rootless）→ 自身を `--child <rootfs>` で起動（新しい PID namespace の PID 1）
-//!   → タイムアウト付きで終了コード 0 を待つ（REPAIR-5）→ 子の終了後（mount namespace が消えた後）に
-//!   ホスト側の rootfs を走査し、注入先が空で内容を含むファイルが 1 つも無いことを照合する → 成功行を出力する
+//! - 親: `proc/`・`dev/`・`outside/` と symlink `link -> outside` を持つ rootfs を作り、分離（root は rootful、非 root は rootless）
+//!   して自身を `--child <rootfs>` で起動し（新しい PID namespace の PID 1）、タイムアウト付きで終了コード 0 を待つ
+//!   （REPAIR-5）。子の終了後にホスト側の rootfs を走査し、注入先が空で内容を含むファイルが 1 つも無いことを
+//!   照合して成功行を出力する
 //! - 子: `establish` → `prepare_rootfs` の後、同じ分離の中で次を順に照合する
 //!   1. **失敗時の後始末**: `/rb/one`（自動作成）→ `/link/x`（symlink で拒否）の 2 ディレクトリを適用し、
-//!      `path_symlink_or_not_directory` で失敗すること、1 件目の tmpfs が mountinfo から消えていること、
-//!      自動作成した `rb` が rootfs に残らないこと、symlink の先に何も作られないことを照合する
-//!   2. **成功経路**: 2 ディレクトリ・3 ファイル（モード 0444 と 0400）を注入 → `pivot_root` の後、内容が
-//!      一致し、`stat` のモードが指定どおりで、mountinfo で当該マウントが fstype `tmpfs` かつ
-//!      `ro,nosuid,nodev,noexec` であることを具体値で照合する。さらに注入先の `stat` の `st_dev` と同じ
-//!      major:minor を持つ mountinfo の行が注入先の 1 行だけ（2 ディレクトリで別の値）であることを照合する。
-//!      read-only はマウント単位（`mount_setattr(2)` の `MOUNT_ATTR_RDONLY`。#1620）のため、同じ
-//!      superblock の別マウントが無いことが SUP-12・SEC-1 の保証（`EROFS`）の前提になる（#1693 の事後監査 P3）
-//!   3. **書き込み拒否**: 既存ファイルを書き込みで開く・新規ファイルの作成・削除・`chmod` が、いずれも
-//!      `EROFS`（errno 30）で失敗することを具体値で照合する
+//!      `path_symlink_or_not_directory` で失敗すること、1 件目の tmpfs が mountinfo から消え自動作成した `rb` も残らないこと、
+//!      symlink の先に何も作られないこと
+//!   2. **成功経路**: 2 ディレクトリ・3 ファイル（モード 0444 と 0400）を注入 → `pivot_root` の後、内容が一致し、
+//!      `stat` のモードが指定どおりで、mountinfo で当該マウントが fstype `tmpfs` かつ `ro,nosuid,nodev,noexec` であること、
+//!      注入先の `st_dev` と同じ major:minor を持つ mountinfo の行が注入先の 1 行だけであること（SUP-12・SEC-1。read-only が
+//!      マウント単位であることによる。理由は照合関数の doc）
+//!   3. **書き込み拒否**: 既存ファイルを書き込みで開く・新規ファイルの作成・削除・`chmod` が、いずれも `EROFS`
+//!      （errno 30）で失敗すること
 //!
 //! 内容はダミー値のみ。rootless でも tmpfs は user namespace 内で作れるため両経路とも成功を要求する。
 //!
 //! # 実機前提テストとしての分離
-//! root もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では
-//! 保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。CI では
-//! `platform-ci` ジョブ（ubuntu-latest）が AppArmor の制限を緩和した後に rootless 経路で実行し、
-//! 成功行 `inject_files: content, read-only and rollback verified (root=false)` を照合する。rootful 経路
-//! （root）の実行は root 権限コマンドのため明示指示のもとで行い、結果を PR に記録する。
+//! root もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では保証できないため
+//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。CI では `platform-ci` ジョブ（ubuntu-latest）が AppArmor の
+//! 制限を緩和した後に rootless 経路で実行し、成功行 `inject_files: content, read-only and rollback verified (root=false)` を
+//! 照合する。rootful 経路（root）の実行は root 権限コマンドのため明示指示のもとで行い、結果を PR に記録する。
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -54,7 +50,7 @@ fn main() {
 #[path = "support/temp_rootfs.rs"]
 mod temp_rootfs;
 
-// 予測できる名前の作成を避けるための排他作成の一時領域（#3478・#3434・REPAIR-12）。
+// 予測できる名前の作成を避けるための排他作成の一時領域（REPAIR-12）。
 #[cfg(target_os = "linux")]
 #[path = "support/scratch_root.rs"]
 mod scratch_root;
@@ -243,9 +239,9 @@ mod linux {
         format!("{major}:{minor}")
     }
 
-    /// 注入先の superblock を指すマウントが注入先の 1 枚だけであること（SUP-12・SEC-1・#1693 の事後監査 P3）。
+    /// 注入先の superblock を指すマウントが注入先の 1 枚だけであること（SUP-12・SEC-1）。
     ///
-    /// read-only は `mount_setattr(2)` の `MOUNT_ATTR_RDONLY` によるマウント単位の属性（#1620）なので、同じ
+    /// read-only は `mount_setattr(2)` の `MOUNT_ATTR_RDONLY` によるマウント単位の属性なので、同じ
     /// superblock の別マウント（bind の複製・伝播によるコピー）があれば、そちらからは書けてしまう。注入先の
     /// `stat` の `st_dev` を major:minor にし、その値を持つ mountinfo の行のマウントポイントが注入先だけで
     /// あることを具体値で照合する。tmpfs は匿名デバイスのため major は 0。

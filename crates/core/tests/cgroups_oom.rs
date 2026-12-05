@@ -1,23 +1,21 @@
-//! OOM Kill 確認の結合試験（CORE-3・TASK-33.1・#164・MS-2。REPAIR-12 の機械照合）。
+//! OOM Kill 確認の結合試験（CORE-3・TASK-33.1・MS-2。REPAIR-12 の機械照合）。
 //!
-//! `memory.max` = 64 MiB・`memory.swap.max` = 0 を設定した子 cgroup へ `ContainerCgroup::join_hook` で
-//! 参加したプロセスが 64 MiB を超えて確保しようとすると、カーネルの memcg OOM Killer に kill されることを
-//! 親から具体値で照合する。設定そのものの照合は `cgroups`（TASK-32.5）が担い、本試験は「設定した上限が
-//! 実際に効く」ことだけを見る。
+//! `memory.max` = 64 MiB・`memory.swap.max` = 0 を設定した子 cgroup へ `ContainerCgroup::join_hook` で参加したプロセスが 64 MiB
+//! を超えて確保しようとすると、カーネルの memcg OOM Killer に kill されることを親から具体値で照合する。
+//! 設定そのものの照合は `cgroups`（TASK-32.5）が担い、本試験は「設定した上限が実際に効く」ことだけを見る。
 //! 1. 子の終了状態が `ChildExit::Signaled(9)`（SIGKILL）で、シェル慣習の終了コードに直すと `137`（128 + 9）
 //! 2. 子 cgroup の `memory.events` が起動前 `oom 0`・`oom_kill 0`、終了後 `oom 1`・`oom_kill 1`
 //! 3. 設定の戻り値が `memory.max` = `67108864`・`memory.swap.max` = `0`
 //!
-//! # 観測点
-//! 確保ループは `CgroupJoin` 段へ登録するクロージャ内（fork 後の単一スレッドの子で、参加直後・exec 前）に
-//! 置くため、`unsafe` も `pre_exec` も不要。ループが上限まで完走した場合（制限が効いていない）は
-//! `ExecError` を返し、子は setup 失敗の `Exited(125)` で終わるので親の照合が失敗する（ハングしない）。
+//! 観測点: 確保ループは `CgroupJoin` 段へ登録するクロージャ内（fork 後の単一スレッドの子で、参加直後・exec 前）
+//! に置くため、`unsafe` も `pre_exec` も不要。ループが上限まで完走した場合（制限が効いていない）は `ExecError`
+//! を返し、子は setup 失敗の `Exited(125)` で終わるので親の照合が失敗する（ハングしない）。
 //!
 //! # 実機前提テストとしての分離
-//! 非特権ユーザーに委譲された cgroup v2 サブツリー（`memory` が委譲され swap accounting が有効）と、
-//! root もしくは非特権 user namespace を許可するホストが必要で、`oom_score_adj` が -1000 でないこと。
-//! GitHub ホステッド runner では保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。
-//! `prepare` が自プロセスを移動するため 1 ファイル 1 シナリオとし、`cargo` を経由せず実行する:
+//! 非特権ユーザーに委譲された cgroup v2 サブツリー（`memory` が委譲され swap accounting が有効）と、root
+//! もしくは非特権 user namespace を許可するホストが必要で、`oom_score_adj` が -1000 でないこと。GitHub ホステッド runner
+//! では保証できないため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。`prepare`
+//! が自プロセスを移動するため 1 ファイル 1 シナリオとし、`cargo` を経由せず実行する:
 //!
 //! ```text
 //! cargo test -p fandhe-container-core --test cgroups_oom --no-run
@@ -63,7 +61,7 @@ fn main() {
     }
 }
 
-// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・#2956・REPAIR-12）。
+// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。
 #[cfg(all(
     target_os = "linux",
     all(

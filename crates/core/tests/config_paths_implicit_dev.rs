@@ -1,39 +1,28 @@
-//! config の `linux.maskedPaths` / `readonlyPaths` が暗黙の `/dev`・`/dev/pts`・`/dev/shm` と同じパスを指すとき、
-//! exec 層（Landlock なし）のマウントがどうなるかを実機で観測する結合試験
-//! （SEC-2・CORE-1・CORE-5・OCI-4・TASK-29 追補・#2015。暗黙マウントは #1609、Landlock 側の照合は #2071）。
+//! config の `linux.maskedPaths` / `readonlyPaths` が暗黙の `/dev`・`/dev/pts`・`/dev/shm` と同じパスを指すとき、exec 層（Landlock
+//! なし）のマウントがどうなるかを実機で観測する結合試験（SEC-2・CORE-1・CORE-5・OCI-4・TASK-29 追補）。
 //!
 //! # 位置づけ（誤読の防止）
-//! この試験が観測するのは **exec 層だけ**（Landlock を載せない probe）のマウントの結果である。本番の start は、
-//! 同じ重なりを fork・予約より前に `InvalidArgument` で拒否する（`oci_runtime::start` の単体テスト
-//! `sec2_oci4_start_rejects_protected_paths_over_implicit_dev_mounts`）。fork 後の Landlock 段の照合（#2071）が
-//! その後ろ盾である。つまり本試験は「本番が `/dev` を覆ったまま起動する」ことを示すものではなく、拒否の根拠
-//! （重なると最上位のマウントが入れ替わる）を実機で確かめるための観測である。
+//! 観測するのは **exec 層だけ**（Landlock を載せない probe）のマウントの結果である。本番の start は同じ重なりを
+//! fork・予約より前に `InvalidArgument` で拒否し（単体テスト `sec2_oci4_start_rejects_protected_paths_over_implicit_dev_mounts`）、fork
+//! 後の Landlock 段の照合がその後ろ盾である。本試験は「本番が `/dev` を覆ったまま起動する」
+//! ことを示すものではなく、拒否の根拠（重なると最上位のマウントが入れ替わる）を実機で確かめる。
+//! `spawn_container_probe_with_tmpfs_and_config_paths` を使い続け exec 後の観測へ移さないのは、exec 経路が `LaunchReady` のために
+//! Landlock を必須とし、観測の対象そのものが変わるため（CORE-5・REPAIR-3）。`harness = false` の単一スレッド `main`
+//! の理由は `config_paths.rs` と同じ。
 //!
-//! `harness = false` の単一スレッド `main` で動かす理由は `config_paths.rs` と同じ（`Cargo.toml` の `[[test]]`）。
-//! 非 Linux では `exec` モジュール自体がビルド対象外。
-//!
-//! # 流れ
-//! シナリオごとに新しい rootfs と子を作る（1 件の失敗が他を隠さないため）。masked × {`/dev`, `/dev/pts`,
-//! `/dev/shm`}、readonly × {同}。分離 -> `spawn_container_probe_with_tmpfs_and_config_paths`（既定の `/dev/shm` つき。
-//! 本番と同じ順序で適用）-> 子をタイムアウト付きで待つ（REPAIR-5）。子（pivot 後）は観測値を `key=value` で pipe へ書き、
-//! `ready` の後に親の解放を待つ。親は `/proc/<子の PID>/mountinfo` から対象の最上位のマウント（親 ID で選ぶ）を読む。
-//!
-//! # 期待値（アサートするもの）
+//! # 流れと期待値
+//! masked × {`/dev`, `/dev/pts`, `/dev/shm`}、readonly × {同} の 6 シナリオごとに新しい rootfs と子を作り（1 件の失敗が
+//! 他を隠さないため）、タイムアウト付きで待つ（REPAIR-5）。子（pivot 後）が観測値を `key=value` で pipe へ書き、親が
+//! `/proc/<子の PID>/mountinfo` から対象の最上位のマウント（親 ID で選ぶ）を読む。
 //! - 6 件とも子は `ready` に達して終了コード 0（exec 層には重なりの拒否が無い）
-//! - masked: 対象の最上位のマウントが `tmpfs` で `ro,nosuid,nodev,noexec`。対象直下の作成 `open` は `EROFS`
-//! - readonly: 対象の最上位のマウントが `ro` で fstype は元のまま（`/dev`・`/dev/shm` は `tmpfs`、`/dev/pts` は `devpts`）
-//! - ホスト側 rootfs は不変（`proc` は空のまま）
-//!
-//! `observed:` 行は断定せず出力するだけの観測値（覆いの下の `/dev/null` が見えるか・`/dev/ptmx` が開けるか等）。
+//! - masked: 最上位のマウントが `tmpfs` で `ro,nosuid,nodev,noexec`。対象直下の作成 `open` は `EROFS`
+//! - readonly: 最上位のマウントが `ro` で fstype は元のまま（`/dev`・`/dev/shm` は `tmpfs`、`/dev/pts` は `devpts`）
+//! - ホスト側 rootfs は不変（`proc` は空のまま）。`observed:` 行は断定せず出力するだけの観測値
 //!
 //! # 実機前提テストとしての分離
-//! Linux 5.12 以降で root もしくは非特権 user namespace を許可するホストが必要。`-- --ignored` 指定時のみ実行する
-//! （ci.md「実機前提テスト」。AGENTS.md）。rootful 経路（root）の実行は root 権限コマンドのため明示指示のもとで行う。
-//!
-//! # fork 子で観測する理由（#2630・CORE-5・REPAIR-3）
-//! `spawn_container_probe_with_tmpfs_and_config_paths` を使い続け、exec 後のエントリポイント内の観測へは移さない。
-//! 目的が「Landlock を載せない exec 層のマウントの結果」の観測にあるため。exec 経路は `LaunchReady` のために Landlock が
-//! 必須で、本番は同じ重なりを start で拒否する（Landlock 段の照合は #2071）。移すと観測の対象そのものが変わる。
+//! Linux 5.12 以降で root もしくは非特権 user namespace を許可するホストが必要。`-- --ignored`
+//! 指定時のみ実行する（ci.md「実機前提テスト」。AGENTS.md）。rootful 経路（root）の実行は root
+//! 権限コマンドのため明示指示のもとで行う。非 Linux では `exec` モジュール自体がビルド対象外。
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -397,10 +386,9 @@ mod linux {
             let _ = child.kill_and_reap(Duration::from_secs(5));
             panic!("[{label}] {why}")
         };
-        // 子の `ready` までを読む。unshare(CLONE_NEWPID) 後のこのプロセスは pid namespace が
-        // 子孫用に切り替わっており、スレッド生成が EINVAL になるため別スレッドは使わない。
-        // 子が前段で失敗すれば EOF で戻る。子のハングは親の run_bounded の全体期限
-        // （プロセスグループ kill）が回収する（REPAIR-5）。
+        // 子の `ready` までを読む。unshare(CLONE_NEWPID) 後のこのプロセスは pid namespace が子孫用に切り替わり
+        // スレッド生成が EINVAL になるため別スレッドは使わない。子が前段で失敗すれば EOF で戻り、
+        // 子のハングは親の run_bounded の全体期限（プロセスグループ kill）が回収する（REPAIR-5）。
         let text = {
             let mut text = String::new();
             let mut limited = reader.take(64 * 1024);

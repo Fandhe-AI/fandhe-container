@@ -1,25 +1,24 @@
-//! cgroups v2 実効性の回帰テスト（CORE-3・TASK-36.1・#169・MS-2。REPAIR-12 の機械照合）。
+//! cgroups v2 実効性の回帰テスト（CORE-3・TASK-36.1・MS-2。REPAIR-12 の機械照合）。
 //!
-//! node4 の PoC（linux-real-machine）で実証済みの CORE-3 の確認手順を、fandhe-container 自身の実装
-//! （TASK-32・#153 の `DelegatedCgroup`・`ContainerCgroup`）に対する回帰として固定する。
-//! 1. 順序: 子 cgroup 作成 → 自プロセス退避（`prepare`）→ controller 有効化（`enable_controllers`）の
-//!    各段階の状態を具体値で照合する。退避前に `+memory` を書くと EBUSY で失敗する負の対照も実カーネルで
-//!    確認する（no-internal-process 制約。逆順のコードは `Evacuated` トークンにより型でコンパイルできない）
-//! 2. OOM Kill: `memory.max=64M`・`memory.swap.max=0` の下で `CgroupJoin` 段の直後に 300 MiB を確保した
-//!    プロセスが SIGKILL（`Signaled(9)`、シェル慣例の終了コード 137）され、`memory.events` の
-//!    `oom_kill` が 1 以上になる
+//! PoC（linux-real-machine）で実証済みの CORE-3 の確認手順を、実装（TASK-32 の `DelegatedCgroup`・`ContainerCgroup`）
+//! に対する回帰として固定する。
+//! 1. 順序: 子 cgroup 作成 → 自プロセス退避（`prepare`）→ controller 有効化（`enable_controllers`）
+//!    の各段階の状態を具体値で照合する。退避前に `+memory` を書くと EBUSY
+//!    で失敗する負の対照も実カーネルで確認する（no-internal-process 制約。逆順のコードは `Evacuated`
+//!    トークンにより型でコンパイルできない）
+//! 2. OOM Kill: `memory.max=64M`・`memory.swap.max=0` の下で `CgroupJoin` 段の直後に 300 MiB を確保したプロセスが
+//!    SIGKILL（`Signaled(9)`、シェル慣例の終了コード 137）され、`memory.events` の `oom_kill` が 1 以上になる
 //!
-//! # 観測点
-//! 負荷は entrypoint ではなく `CgroupJoin` 段のフック内（参加直後）で実行する。exec は制限の証跡が無い間
-//! `Exited(126)` で拒否されるため、entrypoint は到達しない（SEC-1・CORE-5 の fail-closed）。
-//! `oom_kill` は子の回収後・子 cgroup の削除前に読む。`kill_and_reap` のタイムアウト kill も
-//! `Signaled(9)` になるため、OOM による kill だと示す決め手は `oom_kill` の値である。
+//! 観測点: 負荷は entrypoint ではなく `CgroupJoin` 段のフック内（参加直後）で実行する。exec は制限の証跡が無い間
+//! `Exited(126)` で拒否されるため、entrypoint は到達しない（SEC-1・CORE-5 の fail-closed）。`oom_kill` は子の回収後・子 cgroup
+//! の削除前に読む。`kill_and_reap` のタイムアウト kill も `Signaled(9)` になるため、OOM による kill だと示す決め手は
+//! `oom_kill` の値である。
 //!
 //! # 実機前提テストとしての分離
-//! 非特権ユーザーに委譲された cgroup v2 サブツリー（`memory`・`cpu` が委譲され swap accounting が有効）と、
-//! root もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では保証できない
-//! ため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。`prepare` が自プロセスを移動する
-//! ため 1 プロセス 1 シナリオとし、`cargo` を経由せず委譲スコープの中でビルド済みバイナリを直接実行する:
+//! 非特権ユーザーに委譲された cgroup v2 サブツリー（`memory`・`cpu` が委譲され swap accounting が有効）と、root
+//! もしくは非特権 user namespace を許可するホストが必要で、GitHub ホステッド runner では保証できないため `-- --ignored`
+//! 指定時のみ実行する（ci.md「実機前提テスト」）。`prepare` が自プロセスを移動するため 1 プロセス 1
+//! シナリオとし、`cargo` を経由せず委譲スコープの中でビルド済みバイナリを直接実行する:
 //!
 //! ```text
 //! cargo test -p fandhe-container-core --test cgroups_regression --no-run
@@ -62,7 +61,7 @@ fn main() {
     }
 }
 
-// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・#2956・REPAIR-12）。
+// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。
 #[cfg(all(
     target_os = "linux",
     all(

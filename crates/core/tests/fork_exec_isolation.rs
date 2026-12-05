@@ -1,83 +1,31 @@
-//! fork / exec による子プロセス起動（`fandhe_container_core::exec::spawn_container` /
-//! `exec_entrypoint`）の結合試験（CORE-1・TASK-27.4.1・#831）。
+//! fork / exec による子プロセス起動（`fandhe_container_core::exec::spawn_container` / `exec_entrypoint`）の結合試験（CORE-1・
+//! TASK-27.4.1）。
 //!
-//! libtest はテストをスレッドで実行し、マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` に
-//! なり、`spawn_container` もマルチスレッドでは fork を拒否するため、`harness = false` の
-//! 単一スレッド `main` で動かす（`Cargo.toml` の `[[test]]`）。非 Linux では `exec` モジュール自体が
-//! ビルド対象外（OS 非該当であり skip ではない）。
+//! `CLONE_NEWUSER` はマルチスレッドから呼ぶと `EINVAL` になり、`spawn_container` もマルチスレッドでは fork を
+//! 拒否するため、libtest ではなく `harness = false` の単一スレッド `main` で動かす。`unshare(CLONE_NEWPID)` の後に最初に
+//! 生成した子だけが PID 1 になり、それが終わると namespace は以後 fork できない。そのため各シナリオは、自身を
+//! `--scenario <name> <rootfs>` で再起動した新しいプロセスの中で `isolate` → `spawn_container` → `wait_timeout` を行い、
+//! ディスパッチャはタイムアウト付きで終了コード 0 を待つ（REPAIR-5）。
 //!
-//! # 流れ
-//! `unshare(CLONE_NEWPID)` の後に最初に生成した子だけが PID 1 になり、それが終わると namespace は
-//! 以後 fork できない。そのため各シナリオは、自身を `--scenario <name> <rootfs>` で再起動した新しい
-//! プロセスの中で `isolate` → `spawn_container` → `wait_timeout` を行う（検証用のプロセスを spawn
-//! するなら `isolate` より前の外側のディスパッチャで行う）。
-//! - ディスパッチャ: 分離前に、手組みの静的 ELF プローブ（終了コード 42）をホスト上で直接実行して
-//!   バイト列の正しさを自己検証する（バイト列の誤りをランタイムの不具合と取り違えないため）→
-//!   シナリオごとに一時 rootfs を作り、タイムアウト付きで終了コード 0 を待つ（REPAIR-5）
-//! - 期待値はシナリオごとに異なる。`with_landlock` を載せない経路（`ok`・`missing`・`not-executable`・`stages-order`・
-//!   `rlimits-apply`・`stdio-closed-*`）は、制限適用の証跡 `LaunchReady`（#1714）が作られず `execveat` の手前で
-//!   fail-closed に拒否されるため、root（rootful）・非 root（rootless）とも `Exited(126)`・stderr に `PERMISSION_DENIED`
-//!   （SEC-1・CORE-5）。Landlock を載せる `landlock-*` 系は下記の個別の期待値を持つ。
-//!   本物の `ProductionLauncher` 経由の確認は `production_launcher`（#1818）が担う
-//! - シナリオ `ok`: プローブへ exec する構成だが、`with_landlock` を載せず `Exited(126)`・`PERMISSION_DENIED`
-//! - シナリオ `missing`: 不在のエントリポイントも同じ理由で `Exited(126)`・`PERMISSION_DENIED`
-//!   （fail-closed が不在の判定より先に効くことの照合。不在時の 127 は下記 `landlock-missing` が照合する）
-//! - シナリオ `not-executable`: 実行権限の無いファイルで `Exited(126)`、stderr に `PERMISSION_DENIED`
-//! - シナリオ `stages-order`（#832・TASK-27.4.2、#833・TASK-27.4.3。`spawn_container_with_stages`）:
-//!   逆順に登録した 2 段（cgroup 参加・Landlock）のフックと、組み込みの capability 削減・NO_NEW_PRIVS が、子の pivot 後（`/` が
-//!   新 rootfs）に固定順で実行されることをログファイルで照合する。各フックは自分の時点の
-//!   `/proc/self/status` の `NoNewPrivs` を記録し、組み込みの固定ステージが capability 削減の後・
-//!   Landlock の前に実際に適用されたこと（Landlock の時点で 1）を照合する。フックが全て成功しても
-//!   `LaunchReady` が作られない exec は拒否される（`Exited(126)`・`PERMISSION_DENIED`）
-//!   検証範囲の注意: 環境（docker 等）が既に `NoNewPrivs=1` を継承していると、`PR_SET_NO_NEW_PRIVS` の
-//!   呼び出しを省いても `nnp=1` のログが一致する。その場合の本シナリオは「固定ステージが capability 削減の後・
-//!   Landlock の前に走る順序」までを検証し、設定操作そのものは次の独立経路で検証する: 偽 syscall による
-//!   `exec/stages.rs` の順序テスト（`core1_no_new_privs_runs_after_capability_drop_and_before_landlock`・
-//!   `core1_empty_pipeline_applies_builtin_stages`）と、本物の `prctl` を別スレッドで確認する
-//!   `sys.rs` の `core1_set_no_new_privs_sets_calling_thread_flag`。継承値 0 の環境では本シナリオが設定操作も検証する
-//! - シナリオ `rlimits-apply`（SUP-12・TASK-169.1・#526。`with_rlimits`）: 組み込みの `Rlimits` 段が NOFILE
-//!   （soft 256 / hard 512。継承 hard が低ければそれ以下）と CORE（0 / 0）を子へ適用することを、Landlock スロットのフックが
-//!   記録した `/proc/self/limits` との完全一致で照合する。exec は `LaunchReady` 不在で `Exited(126)`・`PERMISSION_DENIED`
-//! - シナリオ `rlimit-fail`（同上）: `fs.nr_open` を超える NOFILE の hard 指定は root でも rootless でも `EPERM` となり、
-//!   `Exited(125)`・stderr に `at rlimits` と `PERMISSION_DENIED`、後段のフックが実行されないことを照合する
-//! - シナリオ `stage-fail`（同上）: 途中の段のフック失敗で後続段と exec に進まず `Exited(125)`
-//!   （setup 失敗）、stderr に失敗した段（`at landlock`。#173 以降 capability 削減は組み込みのためフック失敗の対象外）
-//!
-//! - シナリオ `landlock-apply-ro` / `landlock-apply-rw` / `landlock-fail`（#184・TASK-39.4・CORE-5。
-//!   `with_landlock` + `spawn_container_probe`）: 実カーネルの Landlock を fork した子で適用する。
-//!   ro は適用成功後に終端の書き込みが拒否され（`Exited(125)`・`Permission denied`）、rw は書き込みが
-//!   許可され（`Exited(0)`）、存在しない mount 先は適用失敗で起動拒否（`Exited(125)`・
-//!   `landlock_open_path_failed`）になる。いずれも Landlock の前段（cgroup 参加）は制限前に実行済み。
-//!   ABI 6 未満のホストでは検出失敗で panic する（実機前提）
-//!
-//! - シナリオ `stdio-closed-one` / `stdio-closed-many` / `stdio-closed-all`（#1299・CORE-1・TASK-27.4.1。
-//!   `exec-test-support` の `close_standard_fds_for_test`）: 分離後・起動直前に自プロセスの fd `{0}`・`{0,1}`・`{0,1,2}`
-//!   を閉じてから `spawn_container` する。閉じた親からでも exec は fail-closed（`Exited(126)`・フックのログは空）で、
-//!   `all` は stderr も閉じるため marker を空にし、panic の診断だけを退避した複製へ出す。実行用 fd が 3 以上へ移る
-//!   具体値は launch 経路では観測できず（`with_landlock` を載せないため `LaunchReady` が作られず `execveat` の手前で拒否）、`tests/exec_child_setup.rs` で照合する
-//!
-//! - シナリオ `landlock-exec`（#1714・CORE-5・SEC-1・REPAIR-12。`with_landlock` + `spawn_container_with_stages`）: 制限適用の証跡
-//!   `LaunchReady` がそろった launch 経路が実際に `execveat` まで到達する。プローブの終了コード 42 を照合する（拒否なら 126）。
-//!   root は User を除く rootful 構成で `DevptsGidSource::Rootful`（root では gid 0 の `single_id_mapping` を呼ばない。SEC-5・#1926）、
-//!   非 root は `Rootless`（単一 ID 写像）で起動する
-//! - シナリオ `landlock-missing`（#2012・CORE-6・REPAIR-12。`landlock-exec` と同じ構成で不在のエントリポイントを指す）:
-//!   `LaunchReady` がそろった経路では、不在のエントリポイントが `Exited(127)`（`EXIT_EXEC_NOT_FOUND`）・stderr の
-//!   `NOT_FOUND at exec` になる。`missing`（126）との対で、fail-closed が不在の判定より先に効くことも示す
-//!   `landlock-*` 系は実カーネルの Landlock を使うため ABI 6 以上（Linux 6.12 以上）が必要
+//! # 期待値（シナリオごと。詳細は各シナリオの分岐のコメントと `SCENARIOS`）
+//! `with_landlock` を載せない経路（`ok`・`missing`・`not-executable`・`stages-order`・`rlimits-apply`・`stdio-closed-*`）は、`LaunchReady`
+//! が作られず `execveat` の手前で fail-closed に拒否されるため、rootful・rootless とも `Exited(126)`・stderr に `PERMISSION_DENIED`
+//! （SEC-1・CORE-5）。
+//! - `stages-order`（TASK-27.4.2・TASK-27.4.3）・`rlimits-apply`（SUP-12・TASK-169.1）: 段の固定順の実行と、NOFILE（soft 256 /
+//!   hard 512。継承 hard が低ければそれ以下）・CORE（0 / 0）の適用を `/proc/self/limits` との完全一致で照合する。
+//!   `rlimit-fail`（`fs.nr_open` 超過の NOFILE hard は `EPERM`）・`stage-fail` は `Exited(125)` で、失敗した段より後は実行されない
+//! - `landlock-apply-ro` / `-rw` / `landlock-fail`（TASK-39.4・CORE-5・REPAIR-3）: ro は適用後に終端の書き込みが拒否され
+//!   （`Exited(125)`）、rw は `Exited(0)`、存在しない mount 先は `Exited(125)`・`landlock_open_path_failed`。`landlock-exec`（CORE-5・
+//!   SEC-1・REPAIR-12）は `LaunchReady` がそろった経路が `execveat` まで到達しプローブの終了コード 42（拒否なら 126）、
+//!   `landlock-missing`（CORE-6）は不在のエントリポイントで `Exited(127)`・`NOT_FOUND at exec`。`landlock-*` 系は ABI 6 以上
+//!   （Linux 6.12 以上）が必要
 //!
 //! # 実機前提テストとしての分離
-//! 実行には root もしくは非特権 user namespace を許可するホストが必要（AppArmor の
-//! `kernel.apparmor_restrict_unprivileged_userns=1` 等の環境では `PermissionDenied` になる）。
-//! GitHub ホステッド runner で保証できないため、`-- --ignored` 指定時のみ実行して既定のテスト集合
-//! から分離している（ci.md「実機前提テスト」）。実行された場合は分離の拒否を含めあらゆる失敗を
-//! 失敗として扱い、検証せずに成功終了する分岐は持たない。プローブは x86_64 / aarch64 の機械語のみ
-//! 用意しており、それ以外のアーキテクチャは `sys` が `Unsupported` を返すため not applicable を出力する。
-//!
-//! # `landlock-apply-*` を fork 子で観測する理由（#2630・CORE-5・REPAIR-3）
-//! - Landlock のドメインは execve をまたいで変わらないため、適用後の fork 子で観測した拒否は exec 後と同じ規則による
-//! - `landlock-fail` は終端より前（Landlock の適用）で失敗するので、fork 子でも exec でも結果は同じ
-//! - exec に到達することと Landlock の下での exec は `landlock-exec` / `landlock-missing` がすでに照合している
-//! - 本試験は `platform-ci`（ubuntu・非 root）で `--ignored` を実行し、成功行を試験ソースから導出して照合している（#3295。root の分岐は #1621）
+//! root もしくは非特権 user namespace を許可するホストが必要（`kernel.apparmor_restrict_unprivileged_userns=1` 等では
+//! `PermissionDenied` になる）で、GitHub ホステッド runner で保証できないため `-- --ignored` 指定時のみ実行する（ci.md
+//! 「実機前提テスト」）。実行された場合は分離の拒否を含めあらゆる失敗を失敗として扱い、検証せずに
+//! 成功終了する分岐は持たない。プローブは x86_64 / aarch64 のみで、他では not applicable を出力する。`platform-ci`
+//! （ubuntu・非 root）は `--ignored` を実行する（root の分岐は #1621）。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -422,6 +370,9 @@ mod linux {
         };
         result.unwrap_or_else(|err| panic!("isolate failed: {err}"));
 
+        // `ok` はプローブへ exec する構成だが `with_landlock` を載せない。`missing` は不在のエントリポイントで、fail-closed
+        // が不在の判定より先に効くことを照合する（不在時の 127 は `landlock-missing`）。`not-executable` は実行権限の
+        // 無いファイル。
         let path = match name {
             "ok" => format!("/{PROBE}"),
             "missing" | "landlock-missing" => "/no-such-entrypoint".to_string(),
@@ -439,9 +390,14 @@ mod linux {
         let entry = Entrypoint::new(&path, [path.as_str()], [] as [&str; 0]).expect("entrypoint");
         let child = match name {
             "stages-order" => {
-                // 逆順に登録しても固定順（cgroup_join → [組み込みの capability_drop・no_new_privs]
-                // → landlock → [組み込みの seccomp]）で実行される。capability 削減・NO_NEW_PRIVS・seccomp は組み込みのため
-                // 登録しない（登録すると InvalidArgument。#173・#833・#178）。
+                // #832・TASK-27.4.2、#833・TASK-27.4.3（`spawn_container_with_stages`）: 逆順に登録しても固定順（cgroup_join →
+                // [組み込みの capability_drop・no_new_privs] → landlock → [組み込みの seccomp]）で実行される。capability 削減・
+                // NO_NEW_PRIVS・seccomp は組み込みのため登録しない（登録すると InvalidArgument）。各フックは自分の時点の
+                // `/proc/self/status` の `NoNewPrivs` を記録し、Landlock の時点で 1（固定ステージが capability 削減の後・Landlock の
+                // 前に適用された）ことを照合する。環境（docker 等）が `NoNewPrivs=1` を継承していると
+                // 設定操作そのものは検証されず順序までの検証になる（設定操作は単体テスト
+                // `core1_no_new_privs_runs_after_capability_drop_and_before_landlock`・`core1_empty_pipeline_applies_builtin_stages` と `sys.rs` の
+                // `core1_set_no_new_privs_sets_calling_thread_flag` が担う。継承値 0 の環境では本シナリオも検証する）。
                 let stages = StagePipeline::new()
                     .with_hook(StageKind::Landlock, logging_hook(StageKind::Landlock))
                     .and_then(|p| {
@@ -493,11 +449,14 @@ mod linux {
                 spawn_container_with_stages(rootfs, &entry, stages)
             }
             "landlock-apply-ro" | "landlock-apply-rw" | "landlock-fail" => {
-                // CORE-5・TASK-39.4・#184: 実カーネルの Landlock を、fork した子の本番経路
-                // （`spawn_container_*` → pivot → 組み込みの capability 削減・NO_NEW_PRIVS → Landlock → seccomp）で適用する。
-                // exec は `LaunchReady` 不在で拒否されるため、終端は exec の代わりに pivot 後の `/` へ
-                // 記録ファイルを書くプローブ（`spawn_container_probe` のクロージャ）を使い、書き込みの成否で
-                // Landlock の適用有無を観測する。書けなければ panic で `Exited(125)`（stderr に errno の表示）になる。
+                // CORE-5・TASK-39.4: 実カーネルの Landlock を、fork した子の本番経路（`spawn_container_*` → pivot → 組み込みの
+                // capability 削減・NO_NEW_PRIVS → Landlock → seccomp）で適用する。exec は `LaunchReady` 不在で拒否されるため、
+                // 終端は pivot 後の `/` へ記録ファイルを書くプローブ（`spawn_container_probe` のクロージャ）を使い、
+                // 書き込みの成否で Landlock の適用有無を観測する。書けなければ panic で `Exited(125)`（stderr に errno の
+                // 表示）になる。Landlock のドメインは execve をまたいで変わらないため、適用後の fork 子で
+                // 観測した拒否は exec 後と同じ規則による。`landlock-fail` は終端より前（Landlock の適用）で失敗するので
+                // fork 子でも exec でも結果は同じで、exec に到達することと Landlock の下での exec は `landlock-exec` /
+                // `landlock-missing` が照合している。ABI 6 未満のホストでは検出失敗で panic する（実機前提）。
                 let (readonly, mounts) = match name {
                     "landlock-apply-ro" => (true, "[]"),
                     "landlock-apply-rw" => (false, "[]"),
@@ -529,13 +488,12 @@ mod linux {
                 })
             }
             "landlock-exec" => {
-                // CORE-5・SEC-1・REPAIR-12・#1714: `with_landlock` を載せた構成は、全段（cgroup 参加 → 組み込みの
-                // capability 削減・NO_NEW_PRIVS → 実カーネルの Landlock → 組み込みの seccomp）の成功後に
-                // `LaunchReady` がそろい、エントリポイントの検査・標準 fd の置換を経て `execveat` へ到達する。
-                // プローブ ELF の終了コード 42 は exec が実際に行われた場合にだけ得られる（拒否は 126）。
-                // 読み取り専用 rootfs でも実行権限は許可される。
-                // 標準 fd の置換は検証済みの `/dev/null`（文字デバイス 1:3）を開くため、子の pivot 前に専用の `/dev`
-                // （`create_default_devices`。rootless はホストのノードの bind）を載せ、Landlock には暗黙の `/dev`・
+                // CORE-5・SEC-1・REPAIR-12: `with_landlock` を載せた構成は、全段（cgroup 参加 → 組み込みの capability 削減・
+                // NO_NEW_PRIVS → 実カーネルの Landlock → 組み込みの seccomp）の成功後に `LaunchReady` がそろい、
+                // エントリポイントの検査・標準 fd の置換を経て `execveat` へ到達する。プローブ ELF の終了コード 42 は
+                // exec が実際に行われた場合にだけ得られる（拒否は 126）。読み取り専用 rootfs でも実行権限は
+                // 許可される。標準 fd の置換は検証済みの `/dev/null`（文字デバイス 1:3）を開くため、子の pivot 前に
+                // 専用の `/dev`（`create_default_devices`。rootless はホストのノードの bind）を載せ、Landlock には暗黙の `/dev`・
                 // `/dev/pts` の許可を足す（`/dev/shm` は載せないので `WithoutShm`）。
                 let ruleset = landlock_ruleset(true, "[]", ImplicitDevMounts::WithoutShm);
                 let stages = StagePipeline::new()
@@ -616,11 +574,11 @@ mod linux {
         }
     }
 
-    /// `stdio-closed-*` シナリオ（#1299・CORE-1・SEC-1）: 起動直前に自プロセスの標準 fd を閉じる。
+    /// `stdio-closed-*` シナリオ（CORE-1・SEC-1）: 起動直前に自プロセスの標準 fd を閉じる。
     ///
     /// 閉じた親から `spawn_container` しても、実行用の fd が 0〜2 に入り込まず fail-closed のまま
     /// （`Exited(126)`）であることを固定する。fd 移動そのものの具体値（実行用 fd が 3 以上・標準入出力が 1:3）は、
-    /// launch 経路が `with_landlock` を載せず `LaunchReady` が作られないため `prepare_exec_child` の手前で拒否されるため観測できず、
+    /// launch 経路が `with_landlock` を載せず `LaunchReady` が作られないため `prepare_exec_child` の手前で拒否され観測できず、
     /// `tests/exec_child_setup.rs` の観測用の入口で照合している。`with_landlock` を載せる構成へ
     /// 変えるなら、本シナリオの期待はプローブの `Exited(42)` になる。他のシナリオでは何もしない。
     #[cfg(feature = "exec-test-support")]

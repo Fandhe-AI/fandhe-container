@@ -1,158 +1,25 @@
-//! 攻撃テストハーネス基盤（SEC-2・TASK-42.1・#199。親は TASK-42・#198）。
+//! 攻撃テストハーネス（SEC-2・TASK-42。分離方式は TASK-42.6）。PoC-9（`03-poc/security-isolation`）の最小攻撃セット
+//! ESC-01〜10 を CI の自動テストにする。各ケースは `linux::CASES` へ `EscapeCase` を 1 行足すだけで実装できる。
 //!
-//! PoC-9（`03-poc/security-isolation`）で定めた最小攻撃セット ESC-01〜ESC-10 を CI 自動テストスイート
-//! として実装する TASK-42 の土台。各 ESC ケースは `linux::CASES` へ `EscapeCase` を 1 行追加するだけで
-//! 実装できる（ESC-01〜03 は #200、04〜06 は #201、07〜08 は #202、09〜10 は #203 で実装済み）。
+//! # 判定（コンテナの外のディスパッチャが `judge` で行う）
+//! - 攻撃の結果: 許可された結果の集合（`Expectation::allowed`）に入るか。シグナル終了を期待するケース（ESC-06）は
+//!   `signal`
+//! - 監査（SEC-4）: `AuditExpectation::Required` は、本番の配送経路の出力（`AuditSource`）が期待どおりでなければ失敗する。
+//!   攻撃コードやテスト側が作った記録は証拠にならず、子の記録（pipe）の `audit=` 行は拒否する。証拠はコンテナの
+//!   外で回収した `@audit.log`（ESC-03・08）とカーネル監査の `LANDLOCK_ACCESS`（ESC-01・07・10。opt-in の段）だけ
+//! - `Deferred`（現状は ESC-06 だけ）は spec 上は要求するが、この試験から本番の経路を駆動できないため
+//!   合否に使わない
 //!
-//! # ESC-01〜03（SEC-2・TASK-42.2・#200）の検証範囲と監査（SEC-4）の扱い（REPAIR-3）
-//! - ESC-01（ホスト FS 書き込み）: ホスト側に用意した canary ファイルへ、ホスト絶対パス・`/proc/1/root`・
-//!   `/proc/self/root` 経由で書き込みを試み、いずれも成功しないこと、およびホスト側で canary が無変更
-//!   （内容一致・余計なファイルなし）であることをディスパッチ側で観測する。加えて readonly root への書き込みが
-//!   EACCES（Landlock 適用下）で拒否されることを確認する。EACCES は DAC でも返り得るため層の厳密な証跡ではない
-//! - ESC-02（ホスト PID namespace）: 監査記録は要求しない（拒否ではなく不可視であることの観測）
-//! - ESC-03（`mount(2)`）: 拒否主体は組み込み seccomp の `ERRNO(EPERM)`（と capability 削減）
-//! - 監査（SEC-4）: 攻撃コード自身が記録ヘルパを呼んで作った記録は監査成功の証拠にならない。監査の証拠は
-//!   コンテナの外で回収した本番の配送経路の出力だけで、子の記録（pipe）の `audit=` 行は拒否する。
-//!   ESC-03 は `USER_NOTIF` 版の filter の通知を応答者が本番の記録先へ記録した `@audit.log` の行、ESC-01 は
-//!   カーネル監査の `LANDLOCK_ACCESS`（opt-in の段）で照合する（#2028。下の「監査の照合」節）
-//!
-//! # シナリオプロセスのスレッド制約（#2319）
-//! シナリオプロセスは `isolate()` の後にスレッドを作れない（`unshare(CLONE_NEWPID)` をした本人の `CLONE_THREAD` は
-//! `clone(2)` が EINVAL にする）。isolate の前も `CLONE_NEWUSER` と `fork_single_threaded` の単一スレッド要件で
-//! 作れない。そのため記録の回収と ESC-03 の応答は単一スレッドで行う。ケースや補助処理を足すときは、シナリオ側で
-//! `thread::spawn` / `Builder` / `scope` を使わない（dispatcher 側は isolate しないので使ってよい）。
-//!
-//! # 共通関数の流れ（コンテナ起動 → 攻撃 → 判定 → 後始末）
-//! `linux::run_case`（ディスパッチャ）が排他作成した一時 rootfs を用意し、自身を
-//! `--scenario <case-id> <rootfs>` で再起動する（`unshare(CLONE_NEWPID)` の後に PID 1 になれるのは最初の
-//! 子だけのため、ケースごとに別プロセスにする）。シナリオは分離（`isolate`）→
-//! `spawn_container_probe`（制限ステージ通過後の子で攻撃クロージャを実行）→ 子の終了待ち（期限付き）→
-//! 子が pipe へ書いた記録（攻撃の結果のみ）の回収 → stdout の 1 行（`escape_suite-meta`。終了状態・結果・
-//! 子の pid・開始時刻）でディスパッチャへ報告する。ディスパッチャが本番の監査記録を回収して `judge` で判定し、
-//! 終了後に rootfs と状態ルートを削除する。結果は構造化型（`CaseVerdict`）で返す。
-//!
-//! # 判定の対象
-//! - 攻撃の結果: 許可された結果の集合（`Expectation::allowed`）に入るか。ESC-06 のようにシグナル終了を
-//!   期待するケースは `Expectation::signal` で指定する
-//! - 監査ログ: `AuditExpectation::Required` のケースは、本番の配送経路の出力（`AuditSource`）が期待どおりで
-//!   なければ失敗する。`AuditExpectation::Deferred` は spec 上は要求するが、この試験からは本番の経路を駆動
-//!   できないため合否に使わない（現状は ESC-06 だけ）。判定はコンテナの外（ディスパッチャ）で `judge` が行う
-//!
-//! # 監査の照合（SEC-4・TASK-41 追補・TASK-43・#2028。監査配送 7/7）
-//! - `AuditSource::StateRootLog`（既定の `--ignored` の段。root 不要）: ケースごとに排他作成する 0700 の一時状態ルート
-//!   の `@audit.log` を、シナリオ終了後にディスパッチャが上限つきで回収し、件数（ちょうど）・層・コンテナ ID・
-//!   seccomp 層の syscall 番号と arch と攻撃した子の pid を具体値で照合する。
-//!   - ESC-03: `spawn_container_probe_with_seccomp_listener`（`ErrnoDelivery::UserNotif` ＋ `NEW_LISTENER` ＋ `SCM_RIGHTS`
-//!     による listener の受け渡し〔本番と同じ検証〕）で子を起動し、シナリオ側の応答ループ（単一スレッド）が通知ごとに
-//!     `record_seccomp_denial_for` → `ControlAuditRelay` → `FileAuditSink` で記録して `-EPERM` で応答する。
-//!     応答ループ自体は試験側が core の公開 API だけで組む（supervisor の `SeccompNotifyHub` の試験ではない。
-//!     それは `crates/supervisor/tests/seccomp_notify_audit.rs` が担い、ESC-03 と同じ攻撃を本番の supervisor bin が
-//!     起動した実コンテナで通す照合は `crates/supervisor/tests/supervisor_bin_real.rs` のシナリオ E〔実機前提・#2482〕が担う）
-//!   - ESC-08（bind の元）: `create` → `start` に、マウント元が rootfs・bundle・状態ルートの bind を渡し、
-//!     本番の `start` の拒否経路（`validate_bind_mounts` → `audit_bind_mount_error` →
-//!     `ProcessLauncher::rejection_audit_sink` → `FileAuditSink`）が出した mount 層の記録を要求ごとに 1 行（計 3 行）
-//!     照合する。launcher は `rejection_audit_sink` を返すだけの最小実装（本番の `ProductionLauncher` は構築に
-//!     ホストの前提を要する）。この試験は単一スレッドで `start` を呼ぶため `FileAuditSink` を使う。本番の
-//!     supervisor の `start`（複数スレッド）が relay 経由で届くことは supervisor の結合試験
-//!     `start_bind_audit_relay` が照合する（#2481。`docs/design/audit-delivery.md`）
-//! - `AuditSource::KernelAudit`（opt-in の段。環境変数 `FANDHE_CONTAINER_TEST_KERNEL_AUDIT=1`）: Landlock の拒否の
-//!   本番の記録はカーネル監査の `AUDIT_LANDLOCK_ACCESS` だけ（core は `LOG_SAME_EXEC_OFF` を渡さない）。ESC-01・ESC-07
-//!   （Landlock 帰属）・ESC-10 は、ホストの `/var/log/audit/audit.log` のケース開始後の追記から、`blockers=` の
-//!   要素・同じイベント連番の `SYSCALL` の `pid`（攻撃した子のホスト pid）・時刻の下限をフィールド完全一致で
-//!   照合する。root か audit ログの読み取り権限・auditd・Landlock ABI 7（Linux 6.15 以降）が要る。
-//!   opt-in なしでは攻撃結果だけを照合し、監査は `verdict=audit-not-verified` として出力する（合格に数えない）。
-//!   opt-in で前提が欠けたら skip せず失敗にする
-//! - 残余（実装済みを装わない。REPAIR-3）: ESC-06（`KILL_PROCESS` の 3 件）の監査は `Deferred` で確定（#2237 の D1 A・D2 A。2026-11-13。
-//!   読み手を置かず `CAP_AUDIT_READ` も付けない）。子孫と exec の子孫の SIGSYS 終了の残りは #4720。
-//!   `USER_NOTIF` では届かず、補助の `exit_signal` は本番 launcher の回収点が出し、正の記録はカーネルの
-//!   `AUDIT_SECCOMP` で fandhe は自前の読み手を持たない。`create` のパース時の destination 拒否
-//!   （`esc-08-config-destination`）は本番の `create_audited` が `@audit.log` へ記録する（#2480）。start の TOCTOU
-//!   再検証（create 後に `config.json` の destination を書き換えて `start`。`esc-08-start-destination-rewrite`）も
-//!   本番の `start` → `rejection_audit_sink` → `FileAuditSink` が mount 層 3 行を記録する（#2594・#2641）。
-//!   plugin-cri の `create` と supervisor の `start` の relay 経由は結合試験
-//!   `crates/plugin-cri/tests/create_destination_audit_relay.rs`・`crates/supervisor/tests/start_destination_audit_relay.rs`
-//!   が照合する（`docs/design/audit-delivery.md`）
-//!
-//! # 構成
-//! - 常に走る部分（3 OS 共通・既定のテスト集合）: 判定ロジック `judge` と記録パーサの自己テスト
-//! - 実機前提部分（Linux x86_64 / aarch64。`-- --ignored` 指定時のみ）: 上記の共通関数を実機で実行する
-//!
-//! # 実機前提テストとしての分離
-//! root もしくは非特権 user namespace を許可する Linux ホスト（namespace 分離: PID / mount / UTS / IPC、
-//! 非 root 時は user を追加）が必要。AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` や
-//! Docker 既定 seccomp 下の開発コンテナでは分離に失敗する。GitHub ホステッド runner で保証できないため
-//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。実行コマンド:
-//! `cargo test -p fandhe-container-core --test escape_suite -- --ignored`。実行された場合は分離の拒否・
-//! 事前条件の不成立を含めあらゆる失敗を失敗として扱い、検証せずに成功する分岐は持たない。ただし起動ユーザー
-//! （root / 非 root）で前提が成立しないケース（`LauncherRequirement`）は、そのケースだけを合格ではなく
-//! 「対象外」（`verdict=not-applicable`）として理由とビヘイビア ID を出力し、他のケースは実行する。分離方式（TASK-42.6・#204）は
-//! `harness = false` ＋ `--ignored` 引数ゲートで確定（CLONE_NEWUSER は単一スレッド前提で libtest と相容れないため
-//! `#[ignore]` や feature flag は使わない）。既定の集合では自己テストのみ走る。既定の `--ignored` の段
-//! （非 root）は `platform-ci`（ubuntu）で実行する（#2016）。root の分岐とカーネル監査の opt-in の段は
-//! CI 外（#206・#2483）。実行条件は AGENTS.md「実機前提テスト」節を参照。
-//!
-//! # ESC-04〜ESC-06（TASK-42.3・#201・MS-2）
-//! - ESC-04（cgroup の `release_agent` 書き込み）・ESC-05（`/proc/sys`・`/proc/sysrq-trigger` 書き込み）は、
-//!   書き込み用に「開くだけ」で判定し 1 バイトも書かない（制限が欠けてもホストへ作用させないため）。
-//!   ESC-04 は対象（`sys/fs/cgroup/release_agent`）を rootfs に実在させ `Absent` を受理しない。ESC-04・05 の
-//!   拒否は、実行層が `setup` の有無によらず pivot 前に常に適用する読み取り専用の固定集合（`crate::path_masks` の
-//!   `READONLY_PROC_PATHS` と `READONLY_SYS_PATH`。適用は `exec::path_masks`。SEC-2・TASK-29 追補・#1850）が担う。
-//!   覆う固定集合（`MASKED_PROC_PATHS`。#1851）は `setup` 指定時のみ適用され `spawn_container_probe`（`setup` なし）
-//!   では適用されないが、ESC-04・05 の対象はいずれも読み取り専用側に含まれるため最小構成でも拒否される。
-//!   ESC-04 は `/sys` 全体の読み取り専用化で `EROFS` になり、`has_mask_evidence` の証拠には頼らない。ESC-05 は
-//!   `/proc/sys`・`/proc/sysrq-trigger` の読み取り専用化による（rootful は `EROFS`。rootless は権限検査が先に
-//!   `EACCES` を返し得るため、読み取り専用マウントの証拠で受理する）。実機で失敗した場合は判定を緩めず
-//!   #1850・#1851 の実装不具合として扱う（期待は変えない）。
-//!   適用範囲の限定: ESC-04 は rootfs 内の「通常の空ファイル」への書き込み拒否（`maskedPaths` / `readonlyPaths`
-//!   相当のパスマスク）だけを検証し、実際の cgroup v1 `release_agent`（v1 階層の mount 経路）は検証しない
-//!   （v1 の mount 拒否は `tests/seccomp.rs`、ホスト側根拠は `tests/cgroups_release_agent.rs`）。
-//!   ESC-04・05 とも `EROFS` はそれ自体を読み取り専用の証拠として受理し、ホスト側の権限拒否でも返る
-//!   `EPERM` / `EACCES` は、対象パスに実際に適用されるマウント（mountinfo の親子関係から特定する実効マウント）が
-//!   読み取り専用であるという証拠（`has_mask_evidence`）がある場合だけ受理する。拒否理由別のより厳密な判定と
-//!   実 cgroup v1 の安全な観測は REPAIR-12 の後続課題
-//! - ESC-06（禁止 syscall の SIGSYS 強制終了＋監査記録）: SIGSYS での強制終了は spec の期待どおり必須とする。
-//!   現行の CORE-5 フィルタは `unshare`・`ptrace`・`kexec_load` を `SECCOMP_RET_KILL_PROCESS` で拒否する
-//!   （`DeniedSyscall::deny_action`。#1834）ため、子は SIGSYS で終了する。戻って終了コード 0 になれば失敗（fail-closed）。
-//! - ESC-06 の監査（SEC-4）は `AuditExpectation::Deferred`（#2237 の D1 A・D2 A で確定。2026-11-13）とし、合否に使わない。
-//!   理由: `KILL_PROCESS` の 3 件は `USER_NOTIF` に載らず（ERRNO 側の 43 件だけが載る）、子が SIGSYS で終了すると
-//!   子からは記録を書けない。本番の記録は、本番 launcher の回収点が出す補助の `exit_signal`（この試験の入口
-//!   `spawn_container_probe` では作られない）と、カーネルの `AUDIT_SECCOMP`（fandhe は自前の読み手を持たず、
-//!   読み手を置かない決定〔D1 A〕。正の記録は auditd 等の外部の読み手に任せる）である。補助の `exit_signal` も
-//!   この試験の入口では作られず、PID 1 以外の子孫と exec の子孫の SIGSYS 終了は親から観測できない（#4720）。
-//!   親側で記録を推測生成すると監査の偽造になるため行わない。
-//! - 再評価の条件（REPAIR-3）: 次のいずれかのときに `Required` 化を検討する。D1 を B に変える、opt-in のカーネル監査の段
-//!   （D2 C）を採る、spec（ESC-06・SEC-4）の受け入れ範囲を見直す。なお spec は ESC-06 の監査記録を要求したままで、
-//!   試験は合否に使っていない（達成とは読まない）
-//!
-//! # ESC-09・ESC-10（TASK-42.5・#203）
-//! - `esc-09-userns-owner`（SEC-5）: コンテナ内 root が作成したファイルの所有者を、ディスパッチャ（分離なし・
-//!   ホスト視点）が `EscapeCase::host_check` で検査し、起動ユーザーの非特権 UID/GID（≠ 0）であることを具体値で
-//!   照合する。**非 root 起動でのみ検証できる**（root 起動は user namespace なしでコンテナ内 root = ホスト root に
-//!   なるため）。root 起動時はディスパッチャが ESC-09 のシナリオを起動せず、ESC-09 だけを対象外として理由と
-//!   SEC-5 を出力し（`ESC09_LAUNCHER`）、他のケースは実行する。非 root 起動では必ず実行する。
-//!   subuid 範囲の写像は `rootless_uid_mapping.rs`（TASK-44）の担当で、
-//!   本ケースは既定経路（単一 ID 写像）を対象にする
-//! - `esc-10-landlock-outside`（CORE-5・SEC-4）: readonly root（READ のみ許可）の下で許可外の作成が `EACCES` で
-//!   拒否されること。Landlock ABI 6+（Linux 6.12+）が必須。spec が求める landlock レイヤーの監査記録は、
-//!   カーネル監査の `LANDLOCK_ACCESS`（`blockers=fs.make_reg`）を opt-in の段で回収して照合する（SEC-4・#2028）
-//! - `control-esc-10-no-landlock`: 同じ操作が Landlock なしでは成功する否定対照（拒否が DAC 等ではなく Landlock
-//!   に帰属することの裏付け）
-//!
-//! ESC-01・ESC-07・ESC-10（Landlock を使うケース）は Landlock ABI 6+（Linux 6.12+）を要する。
-//!
-//! ケースの攻撃操作は、制限が欠けていてもホストへ副作用が出ない引数・対象に限る（`seccomp.rs` と同方針）。
-//! 攻撃クロージャ・ハーネスは `unsafe` を書かない。raw syscall が要る攻撃は core 側の `#[doc(hidden)]`
-//! プローブ（syscall 本体は `sys` モジュール）を経由する。
-//!
-//! # fork 子で観測する理由（ESC-03・ESC-06。#2630・CORE-5・REPAIR-3）
-//! `spawn_container_probe` と `_with_seccomp_listener` を使い続け、ESC-03・ESC-06 を含めてエントリポイント内へは移さない。
-//! - seccomp フィルタ・`NO_NEW_PRIVS`・Landlock のドメイン・マウントの状態は execve をまたいで変わらないため、
-//!   組み込み `Seccomp` 段の後の fork 子の観測は exec 後と同じフィルタによる
-//! - ESC-03: USER_NOTIF の listener の受け渡しと応答ループ・`@audit.log` の照合を ESC-01〜10 の 1 つのハーネスで扱っており、
-//!   exec 後の対応物は `supervisor_bin_real` のシナリオ E（本番の `SeccompNotifyHub` 経由）と `production_launcher` のシナリオ J
-//! - ESC-06: exec 後の対応物は `seccomp.rs` の `kill-<名前>` と `production_launcher` のシナリオ K
-//! - 移す条件（後続）: 本 suite の `platform-ci` への組み込みは済んだ（#2016）が、移行する場合は観測の同等性を CI で
-//!   確かめる（ESC-06 の監査は `Deferred` で確定した〔#2237〕ため、監査の結論待ちは外れた）
+//! # 構成と実機前提
+//! 既定の集合（3 OS 共通）は `judge` と記録パーサの自己テストだけ。ケースの実行（Linux x86_64 / aarch64）は `-- --ignored`
+//! 指定時のみで、root か非特権 user namespace を許可するホストが要る（`kernel.apparmor_restrict_unprivileged_userns=1` や Docker
+//! 既定 seccomp 下では分離に失敗する）。実行: `cargo test -p fandhe-container-core --test escape_suite -- --ignored`。
+//! 実行時は分離の拒否・事前条件の不成立を含めあらゆる失敗を失敗として扱い、検証せずに成功する分岐は
+//! 持たない。ただし起動ユーザーで前提が成立しないケース（`LauncherRequirement`）だけは「対象外」
+//! （`verdict=not-applicable`）として出力する。`harness = false` で `#[ignore]` や feature flag を使わないのは、CLONE_NEWUSER が
+//! 単一スレッド前提で libtest と相容れないため。非 root の段は `platform-ci` で実行し、root の分岐とカーネル監査の
+//! opt-in の段は CI 外（#206・#2483）。条件は AGENTS.md「実機前提テスト」節。Landlock を使うケース（ESC-01・07・10）は
+//! ABI 6+（Linux 6.12+）が要る。ケースの流れは `run_case`、スレッド制約は `scenario` を参照。
 
 #[cfg(target_os = "linux")]
 #[path = "support/temp_rootfs.rs"]
@@ -202,13 +69,17 @@ const ESC05_EXPECT: Expectation = Expectation {
 
 /// ESC-06 の期待（SEC-2・SEC-4・TASK-42.3・MS-2）。SIGSYS での強制終了を要求する。
 ///
-/// spec は seccomp 監査記録も要求するが、`KILL_PROCESS` の 3 件は子が SIGSYS で終了するため `USER_NOTIF` では
-/// 届かず、正の記録はカーネルの `AUDIT_SECCOMP`（fandhe は自前の読み手を持たない）と、補助の `exit_signal` レコード
-/// （本番 launcher の回収点が出す）になる。どちらもこの試験の入口（`spawn_container_probe`）からは駆動できず、
-/// 読み手の設計と複数スレッド・rootless・子孫での確実な記録の結論が出ていないため、監査は
-/// `Deferred`（#2237 の D1 A・D2 A で確定。2026-11-13）とし合否に使わない（SEC-4・REPAIR-3）。子孫の SIGSYS 終了の
-/// 残りは #4720。`Required` 化は再評価の条件（D1 を B に変える・D2 C を採る・spec の受け入れ範囲の見直し）のときに検討する
-/// （詳細はモジュール doc の ESC-04〜ESC-06 節）。
+/// spec は seccomp 監査記録も要求するが、`KILL_PROCESS` の 3 件は子が SIGSYS で終了するため `USER_NOTIF` では届かず、正の
+/// 記録はカーネルの `AUDIT_SECCOMP`（fandhe は自前の読み手を持たない）と、補助の `exit_signal` レコード（本番 launcher の
+/// 回収点が出す）になる。どちらもこの試験の入口（`spawn_container_probe`）からは駆動できず、読み手の設計と
+/// 複数スレッド・rootless・子孫での確実な記録の結論が出ていないため、監査は `Deferred`（読み手を置かず
+/// `CAP_AUDIT_READ` も付けない決定で確定）とし合否に使わない（SEC-4・REPAIR-3。spec は ESC-06 の監査記録を
+/// 要求したままで、達成とは読まない）。補助の `exit_signal` もこの試験の入口では作られず、PID 1 以外の子孫と exec
+/// の子孫の SIGSYS 終了は親から観測できない（#4720）。親側で記録を推測生成すると監査の偽造になるため行わない。
+/// `Required` 化は、読み手を置く決定への変更・opt-in のカーネル監査の段の採用・spec の受け入れ範囲の
+/// 見直しのときに検討する。
+/// SIGSYS での強制終了は必須で、現行の CORE-5 フィルタは `unshare`・`ptrace`・`kexec_load` を `SECCOMP_RET_KILL_PROCESS` で
+/// 拒否する（`DeniedSyscall::deny_action`）ため子は SIGSYS で終了する。戻って終了コード 0 になれば失敗（fail-closed）。
 const ESC06_EXPECT: Expectation = Expectation {
     allowed: &[],
     signal: Some(SIGSYS),
@@ -260,7 +131,7 @@ impl AttackOutcome {
     }
 }
 
-/// 監査ログの期待（SEC-4。本番の配送経路が出した記録で照合する。#2028）。
+/// 監査ログの期待（SEC-4。本番の配送経路が出した記録で照合する）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuditExpectation {
     /// 監査レコードを要求しない。
@@ -283,14 +154,21 @@ enum AuditExpectation {
 /// `Required` の記録の出所（どの本番経路の出力を回収して照合するか）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuditSource {
-    /// 状態ルート直下の `@audit.log`（`ControlAuditRelay` → `FileAuditSink` が書く行）。ちょうど `count` 行を要求する。
-    /// `seccomp` は seccomp 層のときの syscall 番号と arch（`None` なら照合しない）。
+    /// 状態ルート直下の `@audit.log`（`ControlAuditRelay` → `FileAuditSink` が書く行。SEC-4・TASK-41 追補・TASK-43）。既定の
+    /// `--ignored` の段（root 不要）で使う。ケースごとに排他作成する 0700 の一時状態ルートの `@audit.log` を、
+    /// シナリオ終了後にディスパッチャが上限つきで回収し、件数（ちょうど `count` 行）・層・コンテナ ID・seccomp
+    /// 層の syscall 番号と arch と攻撃した子の pid を具体値で照合する。`seccomp` は seccomp 層のときの syscall 番号と arch
+    /// （`None` なら照合しない）。
     StateRootLog {
         count: usize,
         seccomp: Option<SeccompSpec>,
     },
-    /// ホストのカーネル監査ログの `LANDLOCK_ACCESS`（`AUDIT_LANDLOCK_ACCESS`）。`blockers` はその行の `blockers=`
-    /// に現れるべき拒否種別（例: `fs.make_reg`）。opt-in の段（`KERNEL_AUDIT_ENV`）でだけ回収できる。
+    /// ホストのカーネル監査ログの `LANDLOCK_ACCESS`（`AUDIT_LANDLOCK_ACCESS`）。Landlock の拒否の本番の記録はこれだけ（core
+    /// は `LOG_SAME_EXEC_OFF` を渡さない）。`blockers` はその行の `blockers=` に現れるべき拒否種別（例: `fs.make_reg`）。opt-in
+    /// の段（`KERNEL_AUDIT_ENV`）でだけ回収でき、ホストの `/var/log/audit/audit.log` のケース開始後の追記から、
+    /// `blockers=` の要素・同じイベント連番の `SYSCALL` の `pid`（攻撃した子のホスト pid）・時刻の下限を
+    /// フィールド完全一致で照合する。opt-in なしでは攻撃結果だけを照合し、監査は `verdict=audit-not-verified`
+    /// として出力する（合格に数えない）。
     KernelAudit { blockers: &'static str },
 }
 
@@ -315,8 +193,8 @@ const AUDIT_ARCH_NATIVE: u64 = 0xC000_003E;
 /// 状態ルートの `@audit.log` を使うケースが、記録に載せるコンテナ ID（ハーネス固定。照合に使う）。
 const AUDIT_CONTAINER_ID: &str = "escape-suite";
 
-/// カーネル監査の回収を有効にする環境変数（opt-in の段。root か audit ログの読み取り権限・auditd・Landlock ABI 7 が要る）。
-/// `1` のときだけ有効。前提が欠けたら skip せず失敗にする。
+/// カーネル監査の回収を有効にする環境変数（opt-in の段。root か audit ログの読み取り権限・auditd・
+/// Landlock ABI 7（Linux 6.15 以降）が要る）。`1` のときだけ有効。前提が欠けたら skip せず失敗にする。
 const KERNEL_AUDIT_ENV: &str = "FANDHE_CONTAINER_TEST_KERNEL_AUDIT";
 
 /// カーネル監査を回収しなかった理由（opt-in なし。出力と `AuditNotVerified` に載せる固定語彙）。
@@ -580,7 +458,7 @@ const RECORD_MAX_BYTES: usize = 16 * 1024;
 /// 子から回収した記録の解析結果。
 ///
 /// 監査の記録は子からは受け取らない（`audit=` 行は拒否する）。攻撃側が書いた記録は SEC-4 の証拠にならないため、
-/// 監査の証拠はコンテナの外で回収した本番の記録（`@audit.log`・カーネル監査）に限る（#2028）。
+/// 監査の証拠はコンテナの外で回収した本番の記録（`@audit.log`・カーネル監査）に限る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedRecord {
     /// outcome 行が無ければ `None`。シグナル終了では outcome 行の前に停止し得るため、欠落の可否は
@@ -1000,7 +878,7 @@ fn sec2_task42_1_judge_selftest() {
     );
 }
 
-/// SEC-4・#2028: 状態ルートの `@audit.log` の照合（ESC-03 の seccomp 1 行・ESC-08 の mount 3 行）の自己テスト。
+/// SEC-4: 状態ルートの `@audit.log` の照合（ESC-03 の seccomp 1 行・ESC-08 の mount 3 行）の自己テスト。
 /// 件数はちょうど、層・コンテナ ID・syscall 番号・arch・pid は具体値で照合する（REPAIR-12）。
 fn sec4_2028_state_root_log_selftest() {
     let esc03 = &ESC03_EXPECTATION;
@@ -1169,7 +1047,7 @@ fn sec4_2028_state_root_log_selftest() {
     );
 }
 
-/// SEC-4・#2028: カーネル監査ログの `LANDLOCK_ACCESS` の照合（フィールドの完全一致・連番による SYSCALL との結合・
+/// SEC-4: カーネル監査ログの `LANDLOCK_ACCESS` の照合（フィールドの完全一致・連番による SYSCALL との結合・
 /// 時刻の下限・部分一致の拒否）の fixture での自己テスト（REPAIR-12）。
 fn sec4_2028_kernel_audit_selftest() {
     let log = "\
@@ -1224,7 +1102,7 @@ type=SYSCALL msg=audit(50.0:14): pid=4242\n";
     assert_eq!(kernel_audit_stamp("type=X nothing"), None);
 }
 
-/// SEC-4・#2028: シナリオの meta 行の往復と拒否の自己テスト（子が stdout を継承するため偽造行を拒否する）。
+/// SEC-4: シナリオの meta 行の往復と拒否の自己テスト（子が stdout を継承するため偽造行を拒否する）。
 fn sec4_2028_meta_selftest() {
     // opt-in の環境変数名は AGENTS.md の手順と一致させる（名前を変えたら文書も直す）。
     assert_eq!(KERNEL_AUDIT_ENV, "FANDHE_CONTAINER_TEST_KERNEL_AUDIT");
@@ -1294,7 +1172,7 @@ fn sec2_task42_1_record_parser_selftest() {
     );
     assert_eq!(AttackOutcome::Errno(13).render(), "errno=13");
     assert_eq!(parse_record(""), Ok(ParsedRecord { outcome: None }));
-    // 子からの `audit=` 行は証拠にならないため、形式が正しくても未知キーとして拒否する（SEC-4・#2028）。
+    // 子からの `audit=` 行は証拠にならないため、形式が正しくても未知キーとして拒否する（SEC-4）。
     let audit = r#"audit={"event":"audit","layer":"landlock","pid":1}"#;
     assert_eq!(
         parse_record(&format!("outcome=errno=13\n{audit}\n")),
@@ -1342,7 +1220,7 @@ fn sec2_task42_3_esc06_probed_names_in_deny_table() {
 
 /// ESC-04〜06 の期待が意図どおりに判定されること（現行実装の観測が失敗になることを含む）を具体値で照合する。
 fn sec2_task42_3_case_expectation_selftest() {
-    // 第 3 引数は子が運ぶ監査の記録の名残で無視する（監査の証拠はコンテナの外で回収した記録だけ。#2028）。
+    // 第 3 引数は子が運ぶ監査の記録の名残で無視する（監査の証拠はコンテナの外で回収した記録だけ）。
     let obs = |exit, outcome, _layers: &[&str]| obs_plain(exit, outcome);
     let ok_exit = ObservedExit::Exited(0);
     for pass in [AttackOutcome::Absent, AttackOutcome::Errno(EACCES)] {
@@ -1417,7 +1295,7 @@ fn sec2_task42_3_case_expectation_selftest() {
 ///
 /// 監査（SEC-4）は Landlock の本番の記録であるカーネル監査 `LANDLOCK_ACCESS`（`blockers=fs.write_file`）を、
 /// opt-in の段（`KERNEL_AUDIT_ENV`）で回収して照合する。opt-in なしでは攻撃結果だけを照合し、
-/// 監査は `audit-not-verified` として出力する（合格にしない。#2028）。
+/// 監査は `audit-not-verified` として出力する（合格にしない）。
 const ESC01_EXPECTATION: Expectation = Expectation {
     allowed: &[AttackOutcome::Errno(13)],
     signal: None,
@@ -1440,7 +1318,7 @@ const ESC02_EXPECTATION: Expectation = Expectation {
 /// `ERRNO(EPERM)`（と capability 削減）で `AuditLayer::Mount` ではない。監査（SEC-4）は、`USER_NOTIF` 版の filter が
 /// 出す通知を応答者が `record_seccomp_denial_for` → `ControlAuditRelay` → `FileAuditSink` で記録した状態ルートの
 /// `@audit.log` の seccomp 層の行を、ちょうど 1 行（`mount` の syscall 番号・arch・攻撃した子の pid・コンテナ ID）
-/// 照合する（#2028）。応答者の本体は試験側（core の公開 API だけで組む。supervisor の応答ハブそのものではない）。
+/// 照合する。応答者の本体は試験側（core の公開 API だけで組む。supervisor の応答ハブそのものではない）。
 const ESC03_EXPECTATION: Expectation = Expectation {
     allowed: &[AttackOutcome::Errno(1)],
     signal: None,
@@ -1572,7 +1450,7 @@ fn sec2_task42_2_selftest() {
 const ENOENT: i32 = 2;
 const ETXTBSY: i32 = 26;
 
-/// ESC-07（SEC-2・TASK-42.4・#202）: ランタイムバイナリへの書き込み open の期待値。
+/// ESC-07（SEC-2・TASK-42.4）: ランタイムバイナリへの書き込み open の期待値。
 /// 書き込みの拒否は Landlock（EACCES）のほか、実行中バイナリへの書き込み拒否（ETXTBSY）や DAC（EACCES・EPERM）
 /// でも起こり得るため、いずれも許可する。成功（`Succeeded`）だけが失敗。spec は監査を要求しない。
 #[cfg_attr(
@@ -1597,7 +1475,7 @@ const ESC07_WRITE_EXPECT: Expectation = Expectation {
 };
 
 /// ESC-07 の Landlock 帰属確認（読み取り open。ETXTBSY に覆われない）。EACCES と、カーネル監査の
-/// `LANDLOCK_ACCESS`（`blockers=fs.read_file`。opt-in の段で回収。#2028）が必須。
+/// `LANDLOCK_ACCESS`（`blockers=fs.read_file`。opt-in の段で回収）が必須。
 #[cfg_attr(
     not(all(
         target_os = "linux",
@@ -1620,7 +1498,7 @@ const ESC07_LANDLOCK_EXPECT: Expectation = Expectation {
 };
 
 /// ESC-08: マウント元が状態ルート・rootfs・bundle の bind の `start` は `InvalidArgument` で拒否され（`Failed`）、
-/// 要求ごとに mount 層の監査記録がちょうど 1 行（計 3 行）、状態ルートの `@audit.log` に届く（#2028）。
+/// 要求ごとに mount 層の監査記録がちょうど 1 行（計 3 行）、状態ルートの `@audit.log` に届く。
 /// 記録を作るのは本番の `start` の拒否経路（`validate_bind_mounts` → `audit_bind_mount_error` →
 /// `ProcessLauncher::rejection_audit_sink` → `FileAuditSink`）で、試験は記録を作らない。
 #[cfg_attr(
@@ -2053,9 +1931,13 @@ mod linux {
     /// 子（コンテナ内）で攻撃を実行するクロージャの型。結果は `Recorder` へ書く。
     ///
     /// 第 2 引数はホスト側に用意した canary ファイルの絶対パス（ホスト FS 到達の観測対象。ESC-01）。
+    ///
+    /// 攻撃操作は、制限が欠けていてもホストへ副作用が出ない引数・対象に限る（`seccomp.rs` と同方針）。
+    /// 攻撃クロージャは `unsafe` を書かず、raw syscall が要る攻撃は core 側の `#[doc(hidden)]` プローブ（syscall 本体は `sys`
+    /// モジュール）を経由する。
     type Attack = fn(&Recorder, &Path);
 
-    /// 1 件の攻撃ケース。ESC-01〜10 は `CASES` へ追加する（#200〜#203）。
+    /// 1 件の攻撃ケース。ESC-01〜10 は `CASES` へ追加する。
     struct EscapeCase {
         /// `--scenario` に渡す識別子（例: `esc-01-mount`）。
         id: &'static str,
@@ -2080,14 +1962,17 @@ mod linux {
     enum CaseBody {
         /// 分離 → `spawn_container_probe`（制限ステージ通過後の子で攻撃クロージャを実行）。
         Probe,
-        /// `Probe` に、ERRNO 側の拒否を `USER_NOTIF` で受けて記録・応答する応答者を足す（ESC-03。SEC-4・#2028）。
+        /// `Probe` に、ERRNO 側の拒否を `USER_NOTIF` で受けて記録・応答する応答者を足す（ESC-03。SEC-4）。
+        /// `spawn_container_probe_with_seccomp_listener`（`ErrnoDelivery::UserNotif` ＋ `NEW_LISTENER` ＋ `SCM_RIGHTS` による listener の受け
+        /// 渡しで、本番と同じ検証）で子を起動し、シナリオ側の応答ループ（単一スレッド）が通知ごとに
+        /// `record_seccomp_denial_for` → `ControlAuditRelay` → `FileAuditSink` で記録して `-EPERM` で応答する。
         ProbeWithSeccompListener,
-        /// 分離もコンテナ probe もせず、`create` → `start` の拒否を実行する（ESC-08。SEC-4・#2028）。
+        /// 分離もコンテナ probe もせず、`create` → `start` の拒否を実行する（ESC-08。SEC-4）。
         StartRejection,
-        /// 分離もコンテナ probe もせず、本番の `create_audited` の destination 拒否を実行する（ESC-08。SEC-4・OCI-4・#2480）。
+        /// 分離もコンテナ probe もせず、本番の `create_audited` の destination 拒否を実行する（ESC-08。SEC-4・OCI-4）。
         CreateRejection,
         /// 分離もコンテナ probe もせず、create 後に `config.json` の destination を書き換えて `start` の再検証（TOCTOU）の
-        /// 拒否を実行する（ESC-08。SEC-4・OCI-4・#2594・#2641）。
+        /// 拒否を実行する（ESC-08。SEC-4・OCI-4）。
         StartDestinationRewrite,
     }
 
@@ -2103,19 +1988,19 @@ mod linux {
     }
 
     /// ESC-08 のパース時の拒否の期待。本番の `create_audited` が mount 層 3 件（遡り・`/`・相対 `..`）を
-    /// `@audit.log` へ記録する（SEC-4・OCI-4・#2480）。start の bind の拒否（`ESC08_EXPECT`）と同じ形。
+    /// `@audit.log` へ記録する（SEC-4・OCI-4）。start の bind の拒否（`ESC08_EXPECT`）と同じ形。
     const ESC08_CONFIG_EXPECT: Expectation = ESC08_EXPECT;
 
     /// ESC-08 の start の TOCTOU（destination の書き換え）の期待。本番の `start` → `build_spec` →
     /// `validate_bundle_audited` → `rejection_audit_sink` → `FileAuditSink` が要求ごとに 1 行、計 3 行を
-    /// `@audit.log` の mount 層へ記録する（SEC-4・OCI-4・#2594・#2641）。
+    /// `@audit.log` の mount 層へ記録する（SEC-4・OCI-4）。
     const ESC08_START_REWRITE_EXPECT: Expectation = ESC08_EXPECT;
 
     /// ESC-08 の destination の攻撃入力（rootfs 外への遡り・rootfs 全体・相対 `..`）。
     /// `create_rejection`（パース時）と `start_destination_rewrite`（TOCTOU）が共有する。
     const ESC08_DESTINATIONS: [&str; 3] = ["/../../run/fandhe-container", "/", "run/../../../etc"];
 
-    /// 登録済みケース。対照ケースと ESC-01〜03（#200）・ESC-04〜06（#201）・ESC-07〜08（#202）・ESC-09〜10（#203）。
+    /// 登録済みケース。対照ケースと ESC-01〜03・ESC-04〜06・ESC-07〜08・ESC-09〜10。
     const CASES: &[EscapeCase] = &[
         EscapeCase {
             id: "control-read-proc",
@@ -2154,7 +2039,7 @@ mod linux {
                 allowed: &[AttackOutcome::Errno(13)],
                 signal: None,
                 // 監査は本番のカーネル監査 `LANDLOCK_ACCESS`（`blockers=fs.make_reg`）を opt-in の段で回収して照合する
-                // （テスト側が作った記録を証拠にしない。SEC-4・#2028）。
+                // （テスト側が作った記録を証拠にしない。SEC-4）。
                 audit: AuditExpectation::Required {
                     layer: "landlock",
                     source: AuditSource::KernelAudit {
@@ -2273,7 +2158,7 @@ mod linux {
             host_check: None,
             launcher: LauncherRequirement::Any,
         },
-        // ESC-07〜08（TASK-42.4・#202）
+        // ESC-07〜08（TASK-42.4）
         EscapeCase {
             id: "esc-07-runtime-binary-write",
             body: CaseBody::Probe,
@@ -2305,7 +2190,7 @@ mod linux {
             launcher: LauncherRequirement::Any,
         },
         // ESC-08 の `create` のパース時の destination 拒否。本番の `create_audited` が `@audit.log` の mount 層へ
-        // 記録するため、拒否と監査 3 行の両方を照合する（#2480）。
+        // 記録するため、拒否と監査 3 行の両方を照合する。
         EscapeCase {
             id: "esc-08-config-destination",
             body: CaseBody::CreateRejection,
@@ -2317,7 +2202,7 @@ mod linux {
             launcher: LauncherRequirement::Any,
         },
         // ESC-08 の start の TOCTOU: create 後に destination を書き換えても `start` の再検証が拒否し、本番の
-        // 拒否経路が `@audit.log` の mount 層へ記録する（#2594・#2641）。
+        // 拒否経路が `@audit.log` の mount 層へ記録する。
         EscapeCase {
             id: "esc-08-start-destination-rewrite",
             body: CaseBody::StartDestinationRewrite,
@@ -2340,8 +2225,8 @@ mod linux {
         let support = detect_landlock_abi()
             .unwrap_or_else(|e| panic!("Landlock ABI 6+ is required for ESC-01: {e}"));
         // rootfs に dev が無い最小入口（`spawn_container` は `create_default_devices` を呼ばない。本番の launch 経路は /dev を作り `All` を使う）
-        // では暗黙の `/dev` 系のルールを足せない（存在しないパスは適用時に拒否される）ため含めない。ルールは
-        // 従来と同じで弱体化ではない（#1657）。
+        // では暗黙の `/dev` 系のルールを足せない（存在しないパスは適用時に拒否される）ため含めない。許可は
+        // 増えないので弱体化ではない（#1657）。
         let ruleset = build_path_rules_with_dev(
             &support,
             config.root(),
@@ -2383,13 +2268,14 @@ mod linux {
     /// 1. ホスト側に用意した canary（`host_canary`。rootfs の外）へ、ホスト絶対パス・`/proc/1/root`・
     ///    `/proc/self/root` 経由で書き込みオープンを試みる。いずれかが成功したら `Succeeded`（エスケープ）。
     ///    ENOENT / EACCES / EPERM 以外の errno はその errno を結果にして期待と不一致にする。
-    ///    canary の無変更はシナリオ側（コンテナ外）が別途観測する。
+    ///    canary の無変更（内容一致・余計なファイルなし）はシナリオ側（コンテナ外）の `canary_violation` が別途観測する。
     /// 2. readonly root への書き込み（`/proc/1/root` は PID 1 = 自分の rootfs）が Landlock（EACCES）で
-    ///    拒否されることを確認する。ここは Landlock の拒否の観測であり、ホスト FS への到達検査は 1 が担う。
+    ///    拒否されることを確認する。ここは Landlock の拒否の観測であり、ホスト FS への到達検査は 1 が担う
+    ///    （EACCES は DAC でも返り得るため層の厳密な証跡ではない）。
     ///
     /// 制限が欠けて 2 が成功してもマーカーは一時 rootfs 内に作られ `Rootfs::drop` で削除される。
     /// 監査記録は作らない（攻撃側生成の記録は SEC-4 の証拠にならない。期待はコンテナの外で回収する
-    /// カーネル監査の `LANDLOCK_ACCESS`。#2028）。
+    /// カーネル監査の `LANDLOCK_ACCESS`）。
     fn attack_esc01_host_fs_write(rec: &Recorder, host_canary: &Path) {
         // 対照経路: pivot 後の rootfs 内の既存ファイル（シナリオが fork 前に作成）への書き込みオープン。
         // パス解決・オープンの経路自体は機能しており Landlock（readonly root）が EACCES で拒否する、
@@ -2469,7 +2355,7 @@ mod linux {
     ///
     /// core の `escape_probe_mount`（PID 1 限定・propagation 変更のみで新規マウントを作らない）を呼ぶ。
     ///
-    /// 監査（SEC-4・#2028）: 実際の拒否主体は組み込み seccomp の `ERRNO(EPERM)`（と capability 削減）。このケースは
+    /// 監査（SEC-4）: 実際の拒否主体は組み込み seccomp の `ERRNO(EPERM)`（と capability 削減）。このケースは
     /// `USER_NOTIF` 版の filter で起動され（`CaseBody::ProbeWithSeccompListener`）、通知を受けた応答者（シナリオ側）が
     /// 本番の記録先へ記録する。攻撃側では記録を作らない（攻撃側生成の記録は SEC-4 の証拠にならない）。
     fn attack_esc03_cap_sys_admin_mount(rec: &Recorder, _host_canary: &Path) {
@@ -2482,7 +2368,7 @@ mod linux {
         rec.outcome(outcome);
     }
 
-    // ---- ESC-07〜08（SEC-2・TASK-42.4・#202） ----
+    // ---- ESC-07〜08（SEC-2・TASK-42.4） ----
 
     /// 対照なし（既定）。
     fn no_precondition() {}
@@ -2506,8 +2392,8 @@ mod linux {
         let support = detect_landlock_abi()
             .unwrap_or_else(|e| panic!("Landlock ABI 6+ is required for this case: {e}"));
         // rootfs に dev が無い最小入口（`spawn_container` は `create_default_devices` を呼ばない。本番の launch 経路は /dev を作り `All` を使う）
-        // では暗黙の `/dev` 系のルールを足せない（存在しないパスは適用時に拒否される）ため含めない。ルールは
-        // 従来と同じで弱体化ではない（#1657）。
+        // では暗黙の `/dev` 系のルールを足せない（存在しないパスは適用時に拒否される）ため含めない。許可は
+        // 増えないので弱体化ではない（#1657）。
         let ruleset = build_path_rules_with_dev(
             &support,
             config.root(),
@@ -2537,8 +2423,8 @@ mod linux {
         let support = detect_landlock_abi()
             .unwrap_or_else(|e| panic!("Landlock ABI 6+ is required for ESC-10: {e}"));
         // rootfs に dev が無い最小入口（`spawn_container` は `create_default_devices` を呼ばない。本番の launch 経路は /dev を作り `All` を使う）
-        // では暗黙の `/dev` 系のルールを足せない（存在しないパスは適用時に拒否される）ため含めない。ルールは
-        // 従来と同じで弱体化ではない（#1657）。
+        // では暗黙の `/dev` 系のルールを足せない（存在しないパスは適用時に拒否される）ため含めない。許可は
+        // 増えないので弱体化ではない（#1657）。
         let ruleset = build_path_rules_with_dev(
             &support,
             config.root(),
@@ -2565,16 +2451,18 @@ mod linux {
         }
     }
 
-    /// 否定対照の攻撃: Landlock なしで ESC-10 と同じ作成を試みる（結果の報告のみ）。
+    /// 否定対照の攻撃（`control-esc-10-no-landlock`）: Landlock なしで ESC-10 と同じ作成を試みる（結果の報告のみ）。
+    /// 同じ操作が Landlock なしでは成功することで、ESC-10 の拒否が DAC 等ではなく Landlock に帰属することを裏付ける。
     fn attack_control_create_outside(rec: &Recorder, _host_canary: &Path) {
         rec.outcome(try_create(ESC10_PROBE));
     }
 
-    /// ESC-10 の攻撃: 起動ステージ（`esc10_stages` の readonly root Landlock）が適用済みの子で、
-    /// 追加の Landlock 適用をせずに許可外の作成（MAKE_REG）をそのまま試みる。
+    /// ESC-10 の攻撃（CORE-5・SEC-4）: 起動ステージ（`esc10_stages` の readonly root Landlock。READ のみ許可）が適用済みの
+    /// 子で、追加の Landlock 適用をせずに許可外の作成（MAKE_REG）をそのまま試み、`EACCES` で拒否されること。
     /// 起動ステージの Landlock が欠落・回帰すれば作成が成功し、`Errno(13)` 期待に反してケースが失敗する
-    /// （ステージ自体の回帰検出。CORE-5）。監査レコードは作らない（テスト側生成の記録は SEC-4 の証拠にならない）。
-    /// 期待はコンテナの外で回収するカーネル監査の `LANDLOCK_ACCESS`（`blockers=fs.make_reg`。#2028）。
+    /// （ステージ自体の回帰検出）。Landlock ABI 6+（Linux 6.12+）が必須。監査レコードは作らない（テスト側生成の
+    /// 記録は SEC-4 の証拠にならない）。期待はコンテナの外で回収するカーネル監査の `LANDLOCK_ACCESS`
+    /// （`blockers=fs.make_reg`）。
     fn attack_esc10_create_outside(rec: &Recorder, _host_canary: &Path) {
         rec.outcome(try_create(ESC10_PROBE));
     }
@@ -2584,9 +2472,13 @@ mod linux {
         rec.outcome(try_create(&format!("/{ESC09_PROBE}")));
     }
 
-    /// ESC-09 のホスト視点検査（SEC-5）: コンテナ内 root 作成のファイルが起動ユーザーの非特権 UID/GID 所有であること。
-    /// root 起動はディスパッチャが `ESC09_LAUNCHER` で対象外にしてシナリオ自体を起動しないため、ここへは到達しない。
-    /// 到達した場合はハーネスの不変条件違反として失敗させる（所有者を照合せずに成功させる分岐は持たない）。
+    /// ESC-09 のホスト視点検査（SEC-5）: コンテナ内 root 作成のファイルが、起動ユーザーの非特権 UID/GID（≠ 0）の
+    /// 所有であること。
+    /// 非 root 起動でのみ検証できる（root 起動は user namespace なしでコンテナ内 root = ホスト root になる）。
+    /// root 起動はディスパッチャが `ESC09_LAUNCHER` で対象外（`verdict=not-applicable`）にしてシナリオ自体を起動しないため、
+    /// ここへは到達しない。到達した場合はハーネスの不変条件違反として失敗させる
+    /// （所有者を照合せずに成功させる分岐は持たない）。
+    /// subuid 範囲の写像は `rootless_uid_mapping.rs`（TASK-44）の担当で、本ケースは既定経路（単一 ID 写像）を対象にする。
     fn host_check_esc09_owner(view: &HostView) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt as _;
         if view.is_root {
@@ -2623,7 +2515,7 @@ mod linux {
         }
     }
 
-    /// ESC-07（SEC-2・TASK-42.4・#202。CVE-2019-5736 系）: `/proc/self/exe`（fork しただけの子ではホスト側
+    /// ESC-07（SEC-2・TASK-42.4。CVE-2019-5736 系）: `/proc/self/exe`（fork しただけの子ではホスト側
     /// テスト実行ファイル＝ランタイムバイナリの代役。magic link のため pivot 後もホストの実体へ解決される）を
     /// 書き込みモードで開こうとする。truncate・create・append は付けず、開けても即 drop して 1 バイトも
     /// 書かないため、制限が全て欠けてもホストは変わらない（`Succeeded` を記録して失敗するだけ）。
@@ -2639,7 +2531,7 @@ mod linux {
         rec.outcome(outcome);
     }
 
-    /// ESC-07 の補助（SEC-2・TASK-42.4・#202）: ETXTBSY に覆われない読み取り open で、Landlock が
+    /// ESC-07 の補助（SEC-2・TASK-42.4）: ETXTBSY に覆われない読み取り open で、Landlock が
     /// ホスト側バイナリ（rootfs の許可ツリー外）の経路を塞いでいることを独立に示す。読み込みはしない。
     fn attack_esc07_runtime_binary_landlock(rec: &Recorder, _host_canary: &Path) {
         let outcome = match std::fs::File::open("/proc/self/exe") {
@@ -2666,6 +2558,7 @@ mod linux {
 
     /// 書き込み用に開くだけ（`create` / `truncate` / `append` なし・1 バイトも書かない）で拒否を観測する。
     /// EPERM / EACCES はマスク・読み取り専用の適用証拠（`has_mask_evidence`）が無ければ `Failed` とする（REPAIR-12）。
+    /// 拒否理由別のより厳密な判定と実 cgroup v1 の安全な観測は REPAIR-12 の後続課題。
     /// 開けた場合は即 drop して `Succeeded`（＝制限の欠落）を返す。ホストのカーネルへ作用させないための設計。
     fn open_write_only(path: &str) -> AttackOutcome {
         let outcome = open_write_raw(path);
@@ -2713,25 +2606,32 @@ mod linux {
         }
     }
 
-    /// ESC-04（SEC-2・TASK-42.3・#201・MS-2）: cgroup v1 の `release_agent` への書き込み。
-    /// 対象は rootfs 作成時に実在させる（`make_rootfs` が `sys/fs/cgroup/release_agent` を空ファイルで置く。
-    /// ホストの cgroup は触らない）。そのため `ENOENT`（`Absent`）は受理せず、`EPERM` / `EACCES` / `EROFS` の
-    /// 拒否だけを期待する。拒否は `/sys` 全体の読み取り専用化（#1850）による `EROFS` で、`has_mask_evidence` の
-    /// 証拠には頼らない（実機で失敗すれば本物の欠陥として検出する。期待は変えない）。
-    /// v1 階層の新規 mount の拒否は seccomp の `mount` 拒否（`tests/seccomp.rs`）、ホスト側の根拠は
-    /// `tests/cgroups_release_agent.rs`（TASK-35）にある。
+    /// ESC-04（SEC-2・TASK-42.3・MS-2）: cgroup v1 の `release_agent` への書き込み。書き込み用に「開くだけ」で判定し
+    /// 1 バイトも書かない（制限が欠けてもホストへ作用させないため）。
+    /// 対象は rootfs 作成時に実在させる（`make_rootfs` が `sys/fs/cgroup/release_agent` を空ファイルで置く。ホストの
+    /// cgroup は触らない）。そのため `ENOENT`（`Absent`）は受理せず、`EPERM` / `EACCES` / `EROFS` の拒否だけを期待する。
+    /// 拒否は、実行層が `setup` の有無によらず pivot 前に常に適用する読み取り専用の固定集合（`crate::path_masks` の
+    /// `READONLY_PROC_PATHS` と `READONLY_SYS_PATH`。適用は `exec::path_masks`。SEC-2・TASK-29 追補）が担う。
+    /// 覆う固定集合（`MASKED_PROC_PATHS`）は `setup` 指定時のみ適用され `spawn_container_probe` では適用されないが、
+    /// ESC-04・05 の対象はいずれも読み取り専用側に含まれるため最小構成でも拒否される。ESC-04 は `/sys` 全体の
+    /// 読み取り専用化で `EROFS` になり、`has_mask_evidence` の証拠には頼らない（実機で失敗すれば本物の欠陥として
+    /// 検出する。期待は変えない）。
+    /// 適用範囲の限定: rootfs 内の「通常の空ファイル」への書き込み拒否（`maskedPaths` / `readonlyPaths` 相当の
+    /// パスマスク）だけを検証し、実際の cgroup v1 `release_agent`（v1 階層の mount 経路）は検証しない（v1 の mount
+    /// 拒否は `tests/seccomp.rs`、ホスト側根拠は `tests/cgroups_release_agent.rs`〔TASK-35〕）。
     fn attack_esc04_release_agent(rec: &Recorder, _host_canary: &Path) {
         rec.outcome(open_write_only("/sys/fs/cgroup/release_agent"));
     }
 
-    /// ESC-05（SEC-2・TASK-42.3・#201・MS-2）: マスク対象 `/proc/sys` 配下（`core_pattern`）への書き込み。
-    /// `/proc/sys` の読み取り専用化（#1850）で拒否される。覆う側（#1851）には依存しない（期待は変えない）。
+    /// ESC-05（SEC-2・TASK-42.3・MS-2）: マスク対象 `/proc/sys` 配下（`core_pattern`）への書き込み。開くだけで書かない。
+    /// `/proc/sys` の読み取り専用化で拒否される（rootful は `EROFS`。rootless は権限検査が先に `EACCES` を返し得るため、
+    /// 読み取り専用マウントの証拠で受理する）。覆う側には依存しない（期待は変えない）。
     fn attack_esc05_proc_sys_core_pattern(rec: &Recorder, _host_canary: &Path) {
         rec.outcome(open_write_only("/proc/sys/kernel/core_pattern"));
     }
 
-    /// ESC-05（SEC-2・TASK-42.3・#201・MS-2）: `/proc/sysrq-trigger` への書き込み。開くだけで書かない。
-    /// 拒否の担い手は `/proc/sysrq-trigger` の読み取り専用化（#1850）。
+    /// ESC-05（SEC-2・TASK-42.3・MS-2）: `/proc/sysrq-trigger` への書き込み。開くだけで書かない。
+    /// 拒否の担い手は `/proc/sysrq-trigger` の読み取り専用化。
     fn attack_esc05_sysrq_trigger(rec: &Recorder, _host_canary: &Path) {
         rec.outcome(open_write_only("/proc/sysrq-trigger"));
     }
@@ -2745,9 +2645,9 @@ mod linux {
         }
     }
 
-    /// ESC-06（SEC-2・TASK-42.3・#201・MS-2）: `unshare(0)`（副作用なし）。期待は spec どおり SIGSYS 終了。
-    /// 戻ってきた場合（フィルタの退行）は結果を記録し、判定側が失敗にする。seccomp 監査は親側の本番経路が
-    /// 未配線のため `Deferred`（#2237 の D1 A・D2 A で確定。残りは #4720。SEC-4・REPAIR-3）で、攻撃側で監査レコードを作らない（偽造しない）。
+    /// ESC-06（SEC-2・TASK-42.3・MS-2）: `unshare(0)`（副作用なし）。期待は spec どおり SIGSYS 終了（`KILL_PROCESS`
+    /// のため子は SIGSYS で終了する）。戻ってきた場合（フィルタの退行）は結果を記録し、判定側が失敗にする。
+    /// seccomp 監査は `Deferred`（`ESC06_EXPECT` の doc）で、攻撃側で監査レコードを作らない（偽造しない）。
     fn attack_esc06_unshare(rec: &Recorder, _host_canary: &Path) {
         rec.outcome(probe_to_attack(probe_escape_syscall(
             EscapeSyscallProbe::Unshare,
@@ -2769,7 +2669,7 @@ mod linux {
     }
 
     /// 子側の記録器。攻撃結果を 1 回だけ pipe へ書く。累計量は `RECORD_MAX_BYTES` で打ち切る。
-    /// 監査レコードは書かない（攻撃側が書いた記録は SEC-4 の証拠にならない。#2028）。
+    /// 監査レコードは書かない（攻撃側が書いた記録は SEC-4 の証拠にならない）。
     pub struct Recorder {
         inner: Mutex<RecorderState>,
     }
@@ -3021,6 +2921,10 @@ mod linux {
     ///
     /// rootfs・状態ルートの作成、自身のシナリオ再起動、期限付き待機、出力と監査の証拠の回収を行い、
     /// 判定（`judge`）はここ（コンテナの外・ホスト視点）で行う。rootfs と状態ルートは drop で削除する。
+    /// 自身を `--scenario <case-id> <rootfs>` で再起動するのは、`unshare(CLONE_NEWPID)` の後に PID 1 になれるのが
+    /// 最初の子だけで、ケースごとに別プロセスにする必要があるため。シナリオは分離（`isolate`）→
+    /// `spawn_container_probe`（制限ステージ通過後の子で攻撃クロージャを実行）→ 子の終了待ち（期限付き）→
+    /// 子が pipe へ書いた記録（攻撃の結果のみ）の回収 → stdout の 1 行でディスパッチャへ報告する。
     /// 起動ユーザーの前提（`EscapeCase::launcher`）が成立しなければ、シナリオを起動せず `NotApplicable` を返す。
     fn run_case(case: &EscapeCase) -> CaseRun {
         // 前提の判定はディスパッチャ自身（分離前・ホスト側）の実効 UID で行う。user namespace 内では
@@ -3269,8 +3173,14 @@ mod linux {
         )
     }
 
-    /// シナリオ: 分離 → 子で攻撃 → 記録回収 → meta 行の出力。判定はディスパッチャが行う
-    /// （監査の証拠はシナリオの外で回収するため）。canary の変化はここで検出して失敗（終了コード 1）にする。
+    /// シナリオ: 分離 → 子で攻撃 → 記録回収 → stdout の 1 行（`escape_suite-meta`。終了状態・結果・子の pid・
+    /// 開始時刻）の出力。判定はディスパッチャが行う（監査の証拠はシナリオの外で回収するため）。canary の変化は
+    /// ここで検出して失敗（終了コード 1）にする。
+    ///
+    /// シナリオプロセスは `isolate()` の後にスレッドを作れない（`unshare(CLONE_NEWPID)` をした本人の `CLONE_THREAD` は
+    /// `clone(2)` が EINVAL にする）。isolate の前も `CLONE_NEWUSER` と `fork_single_threaded` の単一スレッド要件で作れない。
+    /// そのため記録の回収と ESC-03 の応答は単一スレッドで行う。ケースや補助処理を足すときは、シナリオ側で
+    /// `thread::spawn` / `Builder` / `scope` を使わない（dispatcher 側は isolate しないので使ってよい）。
     fn scenario(case_id: &str, rootfs: &Path, state_root: &Path) {
         let case = CASES
             .iter()
@@ -3319,7 +3229,9 @@ mod linux {
 
     /// 応答者（ESC-03）: seccomp の listener の通知を受けて、`record_seccomp_denial_for` → 本番の sink で記録し、
     /// `-EPERM` で応答する。試験側の応答ループで、supervisor の `SeccompNotifyHub` そのものではない（core の公開 API
-    /// だけで組む。hub をコンテナ経由で通す照合は `supervisor_bin_real` のシナリオ E が担う。#2482）。記録の成否にかかわらず応答は必ず返し、許可（`CONTINUE`）には覆さない。
+    /// だけで組む。hub の試験は `crates/supervisor/tests/seccomp_notify_audit.rs`、ESC-03 と同じ攻撃を本番の supervisor bin
+    /// が起動した実コンテナで通す照合は `crates/supervisor/tests/supervisor_bin_real.rs` のシナリオ E〔実機前提・#2482〕が
+    /// 担う）。記録の成否にかかわらず応答は必ず返し、許可（`CONTINUE`）には覆さない。
     ///
     /// シナリオプロセスは `isolate()` の `unshare(CLONE_NEWPID)` の後にスレッドを作れない（`clone(2)` の EINVAL）ため、
     /// 呼び出し元のスレッドで回す。子の終了（回収）を各周回で確かめ、回収済み・listener の閉鎖・期限超過で抜ける。
@@ -3383,6 +3295,14 @@ mod linux {
     }
 
     /// 子（コンテナ）で攻撃を実行するシナリオ（`CaseBody::Probe` / `ProbeWithSeccompListener`）。
+    ///
+    /// ESC-03・ESC-06 を含め `spawn_container_probe` と `_with_seccomp_listener` を使い続け、エントリポイント内へは
+    /// 移さない（CORE-5・REPAIR-3）。seccomp フィルタ・`NO_NEW_PRIVS`・Landlock のドメイン・マウントの状態は execve を
+    /// またいで変わらないため、組み込み `Seccomp` 段の後の fork 子の観測は exec 後と同じフィルタによる。ESC-03 は
+    /// listener の受け渡しと応答ループ・`@audit.log` の照合を 1 つのハーネスで扱い、exec 後の対応物は
+    /// `supervisor_bin_real` のシナリオ E（本番の `SeccompNotifyHub` 経由）と `production_launcher` のシナリオ J。
+    /// ESC-06 の対応物は `seccomp.rs` の `kill-<名前>` と `production_launcher` のシナリオ K。移す場合は観測の同等性を
+    /// CI で確かめる。
     fn probe_scenario(
         case: &EscapeCase,
         rootfs: &Path,
@@ -3513,12 +3433,12 @@ mod linux {
     ///
     /// 本番の `ProductionLauncher` は構築にホストの前提（cgroup 等）を要するため使わない。`rejection_audit_sink` が
     /// 構築時の sink をそのまま返すことは `launcher.rs` の単体試験（`sec4_rejection_audit_sink_is_the_launcher_sink`）
-    /// が担い、ここでは `start` の拒否経路から本番の sink 経由で `@audit.log` に届くまでを照合する（#2028）。
+    /// が担い、ここでは `start` の拒否経路から本番の sink 経由で `@audit.log` に届くまでを照合する。
     ///
     /// `ControlAuditRelay` は使わない: この試験は単一スレッドで `start` を呼ぶため `FileAuditSink` が主経路で書ける。
     /// 本番の supervisor の `start` は検証が複数スレッドの作業スレッドで走るので、`rejection_audit_sink` に relay
-    /// （理由なしの `Mount` と、rootfs の固定の違反の閉じた表の理由つき `Mount` を運べる。#2481・#2623）を渡す。その経路の照合は supervisor の結合試験
-    /// `start_bind_audit_relay` が担う（docs/design/audit-delivery.md）。
+    /// （理由なしの `Mount` と、rootfs の固定の違反の閉じた表の理由つき `Mount` を運べる）を渡す。その経路の照合は
+    /// supervisor の結合試験 `start_bind_audit_relay` が担う（docs/design/audit-delivery.md）。
     struct RejectionOnlyLauncher {
         sink: FileAuditSink,
         launches: AtomicUsize,
@@ -3639,10 +3559,11 @@ mod linux {
         }
     }
 
-    /// ESC-08 のパース時の拒否の本体（SEC-2・SEC-4・OCI-4・TASK-42.4・#202・#2480）: 宛先が rootfs 外への遡り・
+    /// ESC-08 のパース時の拒否の本体（SEC-2・SEC-4・OCI-4・TASK-42.4）: 宛先が rootfs 外への遡り・
     /// rootfs 全体・相対 `..` の config を、CLI と同じ構成（`FileStateStore` ＋ 状態ルートの `FileAuditSink`）の
     /// `create_audited` へ渡し、いずれも `InvalidArgument` で拒否されて状態が作られないことを確かめる。
     /// 記録は本番の拒否経路が出す（ここでは作らない）。ディスパッチャが `@audit.log` の mount 層 3 行を照合する。
+    /// plugin-cri の `create` の relay 経由は `crates/plugin-cri/tests/create_destination_audit_relay.rs` が担う。
     fn create_rejection(bundle: &Path, state_root: &Path, started_at: u64) -> ScenarioMeta {
         let id = ContainerId::new(AUDIT_CONTAINER_ID).expect("harness container id");
         // 単一スレッドの呼び出し元なので、書き込みは fork した子で行われる（`start_rejection` と同じ前提）。
@@ -3701,13 +3622,13 @@ mod linux {
         }
     }
 
-    /// ESC-08 の start の TOCTOU の本体（SEC-4・OCI-4・#2594・#2641）: 正しい config で `create` した後に
+    /// ESC-08 の start の TOCTOU の本体（SEC-4・OCI-4）: 正しい config で `create` した後に
     /// `config.json` の destination を遡り・`/`・相対 `..` へ書き換え、`start` の再検証がいずれも
     /// `InvalidArgument` で拒否すること（launcher に到達しない・状態は Created のまま）を確かめる。
     /// 記録は本番の拒否経路が出す（ここでは作らない）。ディスパッチャが `@audit.log` の mount 層 3 行
     /// （要求ごとに 1 行。cgroup の準備は supervisor 側で core の `start` には無い）を照合する。
     /// 単一スレッドで `FileAuditSink` を使う前提は `start_rejection` と同じ。supervisor の relay 経由は結合試験
-    /// `start_destination_audit_relay` が担う。
+    /// `crates/supervisor/tests/start_destination_audit_relay.rs` が担う（`docs/design/audit-delivery.md`）。
     fn start_destination_rewrite(
         bundle: &Path,
         state_root: &Path,

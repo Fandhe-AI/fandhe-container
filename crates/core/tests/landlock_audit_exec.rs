@@ -1,26 +1,24 @@
-//! Landlock の拒否が exec 後もカーネル監査へ届くことの実機前提の結合試験（SEC-4・CORE-5・#2026・#2291）。
+//! Landlock の拒否が exec 後もカーネル監査へ届くことの実機前提の結合試験（SEC-4・CORE-5）。
 //!
-//! 本番の適用経路（`observe_landlock_path_access` 経由の `landlock_ruleset_from_config` → `apply_landlock_stage`。
-//! ABI 7 以上なら `landlock_restrict_self` へ `LOG_NEW_EXEC_ON` を渡す）を使い捨ての子プロセスで適用し、その子から
-//! `execve` した `/bin/sh` に許可外ディレクトリへのファイル作成を試みさせる。作成が `EACCES` で拒否されることと、
-//! ホストの audit ログ（`/var/log/audit/audit.log`）に、その拒否の `LANDLOCK_ACCESS` レコード（`blockers=fs.make_reg`・
+//! 本番の適用経路（`observe_landlock_path_access` 経由の `landlock_ruleset_from_config` → `apply_landlock_stage`。ABI 7 以上なら
+//! `landlock_restrict_self` へ `LOG_NEW_EXEC_ON` を渡す）を使い捨ての子プロセスで適用し、その子から `execve` した `/bin/sh`
+//! に許可外ディレクトリへのファイル作成を試みさせる。作成が `EACCES` で拒否されることと、ホストの audit
+//! ログ（`/var/log/audit/audit.log`）に、その拒否の `LANDLOCK_ACCESS` レコード（`blockers=fs.make_reg`・
 //! 試験専用ディレクトリの名前つき）が出ることを具体値で照合する。
 //!
 //! # 実機前提の理由
-//!
 //! - Landlock ABI 7 以上（Linux 6.15 以降）: 監査のログ制御フラグを渡せる最小の ABI
 //! - カーネル監査の記録先（auditd 等）が有効で、`/var/log/audit/audit.log` を読める権限（通常は root か audit グループ）
 //!
 //! GitHub ホステッド runner は満たせないため既定のテスト集合から分離している（CI 通過のための弱体化ではない）。
-//! 適用は不可逆・単一スレッド前提のため libtest ではなく `harness = false` の `main` で動かし、親は子と audit ログの
-//! 待ちにタイムアウトを設ける（REPAIR-5）。
+//! 適用は不可逆・単一スレッド前提のため `harness = false` の `main` で動かし、親は子と audit ログの待ちに
+//! タイムアウトを設ける（REPAIR-5）。
 //!
 //! # 実行モード
-//!
 //! - 既定（`cargo test`）: 前提を要する旨を出力して成功終了する（実機前提テストの分離。検証はしない）
 //! - `-- --ignored`: 前提（ABI 7 以上・audit ログの可読）が欠けると skip ではなく非ゼロで失敗する。実行:
-//!   `sudo cargo test -p fandhe-container-core --test landlock_audit_exec -- --ignored`
-//!   （Agent は root 権限のコマンドを実行しない。実機での実行と結果の記録は人間担当の #2306 で追跡する）
+//!   `sudo cargo test -p fandhe-container-core --test landlock_audit_exec -- --ignored`（Agent は root 権限のコマンドを実行しない。
+//!   実機での実行と結果の記録は人間担当の #2306 で追跡する）
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -87,7 +85,7 @@ fn main() {
         );
         let cfg = parse_config_bytes(json.as_bytes()).expect("valid config");
         // sh の stderr は適用前に開いた一時ファイルへ向ける（fd は Landlock の対象外）。この段は適用後の単一スレッド
-        // 前提を保つため、読み手スレッドを立てる `output_within` ではなく `run_within` を使う（REPAIR-5・#3409）。
+        // 前提を保つため、読み手スレッドを立てる `output_within` ではなく `run_within` を使う（REPAIR-5）。
         let mut err_file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -167,7 +165,7 @@ fn main() {
     let exe = std::env::current_exe().expect("current_exe");
     let mut child_cmd = Command::new(&exe);
     child_cmd.args(["--child-exec", "--probe-dir"]).arg(&dir);
-    // spawn・期限・出力回収を一括で期限つきにする。孫が pipe を持ち続けても戻る（REPAIR-5・#3409）。
+    // spawn・期限・出力回収を一括で期限つきにする。孫が pipe を持ち続けても戻る（REPAIR-5）。
     let out = match crate::reap::output_within(&mut child_cmd, Duration::from_secs(30)) {
         Ok(o) => o,
         Err(e) => {

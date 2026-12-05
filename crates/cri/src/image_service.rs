@@ -1,26 +1,20 @@
-//! `ImageService` の CRI 実装の雛形と `ListImages`・`ImageStatus`（TASK-61.1・61.2・#444・#445・CRI-4・ERR-3・REPAIR-4）。
+//! `ImageService` の CRI 実装の雛形と `ListImages`・`ImageStatus`（TASK-61.1・61.2・CRI-4・ERR-3・REPAIR-4）。
 //!
 //! `fandhe-container-plugin-cri`（TASK-108）が `ImageServiceServer` で包んで gRPC に載せる実装の本体。
 //! `crictl images` 相当の一覧を、ローカルキャッシュの抽象 [`ImageStore`] から返す。
-//!
 //! # 未実装範囲（REPAIR-3）
 //!
-//! - 実装済みなのは `ListImages`・`ImageStatus`・`PullImage`（TASK-61.3）・`RemoveImage`（#4177。在庫の記録を
-//!   外すだけで、blob・展開済み rootfs は消さない。回収は #471 系）。`StreamImages`・
-//!   `ImageFsInfo` は `Unimplemented` を返す。`PullImage` は [`ImagePuller`] を注入されたときだけ動き、
-//!   未設定なら従来どおり `Unimplemented`。取り込み手順と限界は [`crate::image_pull`] を参照。RPC が期限切れ・
-//!   取り消しで破棄されたときは番人が旗を立て、worker は次の確認点で止まる（#2967・REPAIR-5）
-//! - `PullImage` の `sandbox_config` は無視する（Pod 単位の pull 文脈は未対応）。同時 pull 数は
-//!   [`DEFAULT_MAX_CONCURRENT_PULLS`] で制限する（blocking プールの枯渇防止。REPAIR-5）
-//! - `ImageStatus` の `verbose` 拡張情報（`info`）は未実装で常に空。OCI image config 由来の情報は
-//!   TASK-183（OCI-7）で追加する。取り込み時の digest 検証（OCI-1）は PullImage の責務で、
-//!   本 RPC は読み取りのみ
-//! - [`InMemoryImageStore`] はプロセス内メモリの実装で、試験・注入用。本番の永続実装は plugin-cri の
-//!   `PersistentImageStore`（oci の ImageStore の root 直下へ記録を保存する。形式は [`encode_image_records`]。#4176）。
-//!   展開後サイズの算出は TASK-183（OCI-7）
-//! - 失敗は `CriError`（ERR-3。`crate::error`）で組み立て、トレイトの境界で `Status` へ変換する（TASK-97.2・#450）
-//! - リスナー・メッセージ長上限・UDS の権限と peer credential
-//!   検証（PLUG-12）は plugin-cri（TASK-108）の責務
+//! - 実装済みなのは `ListImages`・`ImageStatus`・`PullImage`（TASK-61.3）・`RemoveImage`（在庫の記録を外すだけで、blob・展開済み rootfs は消さない。回収は #471 系）。
+//!   `StreamImages`・`ImageFsInfo` は `Unimplemented`。`PullImage` は [`ImagePuller`] を注入されたときだけ動き、未設定なら `Unimplemented`
+//!   （取り込み手順と限界は [`crate::image_pull`]）。RPC が期限切れ・取り消しで破棄されたときは番人が旗を立て、worker は次の確認点で止まる（REPAIR-5）
+//! - `PullImage` の `sandbox_config` は無視する（Pod 単位の pull 文脈は未対応）。同時 pull 数は [`DEFAULT_MAX_CONCURRENT_PULLS`] で制限する
+//!   （blocking プールの枯渇防止。REPAIR-5）
+//! - `ImageStatus` の `verbose` 拡張情報（`info`）は未実装で常に空。OCI image config 由来の情報は TASK-183（OCI-7）で追加する。
+//!   取り込み時の digest 検証（OCI-1）は PullImage の責務で、本 RPC は読み取りのみ
+//! - [`InMemoryImageStore`] は試験・注入用のプロセス内メモリ実装。本番の永続実装は plugin-cri の `PersistentImageStore`
+//!   （oci の ImageStore の root 直下へ記録を保存する。形式は [`encode_image_records`]）。展開後サイズの算出は TASK-183（OCI-7）
+//! - 失敗は `CriError`（ERR-3。`crate::error`）で組み立て、トレイトの境界で `Status` へ変換する（TASK-97.2）
+//! - リスナー・メッセージ長上限・UDS の権限と peer credential 検証（PLUG-12）は plugin-cri（TASK-108）の責務
 //!
 //! # 機微情報
 //!
@@ -202,8 +196,8 @@ impl ImageRecord {
         &self.repo_tags
     }
 
-    /// digest 参照（`<repo>@sha256:<digest>`）の一覧（#2831。ContainerStatus の `image_ref` の元）。
-    /// 先頭は top-level digest 群（multi-arch では index digest。辞書順で containerd と同じ。#2969・#3038・CRI-2・OCI-1）、
+    /// digest 参照（`<repo>@sha256:<digest>`）の一覧（ContainerStatus の `image_ref` の元）。
+    /// 先頭は top-level digest 群（multi-arch では index digest。辞書順で containerd と同じ。CRI-2・OCI-1）、
     /// 続けて補助のプラットフォーム manifest digest（辞書順）。
     pub fn repo_digests(&self) -> &[String] {
         &self.repo_digests
@@ -241,7 +235,7 @@ impl ImageRecord {
 
     /// 同一 ID の既存レコード（`self`）へ新しい取り込み結果を統合する（タグ・digest は和集合、size は新しい値、
     /// uid・username・pinned は既存を保つ。タグと digest は containerd と同じ辞書順で、補助 digest が別の pull で
-    /// top-level になれば top へ移す。#2969・#3038）。件数が [`MAX_REFS_PER_IMAGE`] を超えるなら `TooManyRefs`。
+    /// top-level になれば top へ移す）。件数が [`MAX_REFS_PER_IMAGE`] を超えるなら `TooManyRefs`。
     fn merged_with(self, newer: ImageRecord) -> Result<Self, ImageStoreError> {
         let mut tags = self.repo_tags.clone();
         tags.extend(newer.repo_tags.iter().cloned());
@@ -317,7 +311,7 @@ pub trait ImageStore: Send + Sync {
         Err(ImageStoreError::ReadOnly)
     }
 
-    /// 参照（[`Self::get`] と同じ解決規則）に当たる 1 件を、全タグ・全 digest ごと在庫から外す（`RemoveImage`。#4177・CRI-1・CRI-2）。
+    /// 参照（[`Self::get`] と同じ解決規則）に当たる 1 件を、全タグ・全 digest ごと在庫から外す（`RemoveImage`。CRI-1・CRI-2）。
     ///
     /// 解決と削除は store 自身の排他の下で行う（照会と削除の間に割り込ませない）。blob・展開済み rootfs は消さない
     /// （回収は #471 系）。該当が無ければ [`RemoveOutcome::Absent`]（冪等）。有界時間で戻ること（REPAIR-5）。
@@ -600,7 +594,7 @@ impl CriImageService {
             armed: true,
         };
         let store = Arc::clone(&self.store);
-        // publish 確定後の登録（`into_record` と `upsert`）も worker の中で行う（#4178・OCI-7・CRI-2）。
+        // publish 確定後の登録（`into_record` と `upsert`）も worker の中で行う（OCI-7・CRI-2）。
         // RPC の future が破棄されても blocking タスクは最後まで走るため、oci の在庫に載った pull は
         // 必ず CRI の在庫へも載り、取り消しの窓（publish と upsert の間）が稼働中に開かない。
         // worker は publish の後に取り消しの旗を見ない。`upsert` が実行器のスレッドでロック待ちと
@@ -646,7 +640,7 @@ impl CriImageService {
         })
     }
 
-    /// `RemoveImage` の本体（#4177・CRI-1・CRI-2）。参照検証 → 記録ごと外す。既に無ければ成功（冪等）。
+    /// `RemoveImage` の本体（CRI-1・CRI-2）。参照検証 → 記録ごと外す。既に無ければ成功（冪等）。
     ///
     /// blob・展開済み rootfs は消さない（proto は資源の回収を非同期でよいとする。回収は #471 系）。
     /// 文言に参照を含めない。

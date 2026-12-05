@@ -1,4 +1,4 @@
-//! CRI の `ContainerConfig.stop_signal`（proto の enum `Signal`）を Linux のシグナル番号へ写す（CRI-2・CRI-7・PLUG-1。#2668）。
+//! CRI の `ContainerConfig.stop_signal`（proto の enum `Signal`）を Linux のシグナル番号へ写す（CRI-2・CRI-7・PLUG-1）。
 //!
 //! CRI の enum の値は Linux のシグナル番号ではない（例: `SIGNAL_SIGTERM = 23`、`SIGNAL_SIGKILL = 13`）。
 //! 値をそのまま番号として使うと誤ったシグナルを送るため、必ずこの表を通す。呼び出し元は `bundle::spec`
@@ -7,7 +7,7 @@
 //!
 //! イメージ config の `StopSignal` は、語彙の解釈を core の `Signal::parse_notation`（CLI の `stop --signal` と共有）へ
 //! 委ね、本モジュールは空・長さ・`RUNTIME_DEFAULT` 除外・`CriError` 写像と CRI enum への写像、および CRI の値との
-//! 解決（`RUNTIME_DEFAULT` のときだけイメージの値）を持つ（#2771・#2832・OCI-1。受ける形式は
+//! 解決（`RUNTIME_DEFAULT` のときだけイメージの値）を持つ（OCI-1。受ける形式は
 //! `docs/design/cri-config-acceptance.md`）。
 //!
 //! 番号体系は x86_64 と aarch64 で 1..=31 が一致する Linux のもの。実時間シグナルは glibc / moby の
@@ -171,7 +171,7 @@ fn image_stop_signal_invalid() -> CriError {
 }
 
 /// イメージ config の `StopSignal`（OCI image-spec。`SIGTERM`・`TERM`・`sigint`・`9`・`SIGRTMIN+3` 等）を CRI の
-/// `Signal` へ解釈する（OCI-1・CRI-2。#2771・#2832）。空は `Ok(None)`（未指定）。
+/// `Signal` へ解釈する（OCI-1・CRI-2）。空は `Ok(None)`（未指定）。
 ///
 /// 語彙の解釈は core の `Signal::parse_notation`（CLI の `stop --signal` と共有。CLI-1）へ委ね、本関数は
 /// 空の扱い・長さ上限・`RUNTIME_DEFAULT` の除外・`CriError`（固定文言。値は含めない。ERR-2）への写像だけを持つ。

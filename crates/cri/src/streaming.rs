@@ -1,5 +1,4 @@
-//! CRI のストリーミングサーバー基盤と URL 発行（CRI-6・TASK-63.1・#679。判断は #678、設計記録は
-//! `docs/design/cri-streaming-server.md`）。
+//! CRI のストリーミングサーバー基盤と URL 発行（CRI-6・TASK-63.1。設計記録は `docs/design/cri-streaming-server.md`）。
 //!
 //! `Exec`・`Attach`・`PortForward` の RPC 自体はデータを流さず、kubelet / apiserver が後から HTTP で接続する
 //! 「ストリーミングサーバーの URL」を返すだけである。本モジュールはその URL の発行（[`StreamingUrlIssuer`]）と、
@@ -9,21 +8,18 @@
 //!
 //! ## 未実装（REPAIR-3）
 //!
-//! 結線していない種別（[`StreamHandler::wiring`] が答えない種別）の URL は発行しない。`Exec`・`Attach`・
-//! `PortForward` の RPC は [`StreamingUrlIssuer::require_wired`] で `UNIMPLEMENTED` になり、URL を返してから
-//! HTTP の 501 にする形にはしない（#3753・REPAIR-3）。多層防御として、有効なトークンへの要求でハンドラが
+//! 結線していない種別（[`StreamHandler::wiring`] が答えない種別）の URL は発行しない。RPC は [`StreamingUrlIssuer::require_wired`] で
+//! `UNIMPLEMENTED` になり、URL を返してから HTTP の 501 にする形にはしない。多層防御として、有効なトークンへの要求でハンドラが
 //! 無い種別は [`NotImplementedHandler`] が `501 Not Implemented` を返す（issuer を経る通常の経路では到達しない）。
-//! Attach は #681（TASK-63.3）が SPDY/3.1 の codec（[`spdy`]）・remotecommand の交渉（[`remotecommand`]）・
-//! セッション（[`attach`]）を実装済みで、実行中コンテナの stdio を渡す本番の `attach::AttachBackend` は
-//! plugin-cri が注入した構成だけ結線する（Linux は完全版の `streaming::supervisor_attach`〔kind 9 の tap と fd。
-//! #4077・#4078〕、非 Linux は読み取り専用の `streaming::log_attach`〔回転ログの follow。#3763〕。実機の通しは
-//! plugin-cri の `tests/cri_attach_real.rs`〔#4079〕）。Exec は #680（TASK-63.2）の [`exec::ExecStreamHandler`] が
-//! 同じ SPDY codec・交渉を使って実装済みで、stdio を持つ起動役 [`exec::ExecStreamLauncher`] の本番の実装は
-//! plugin-cri の `streaming::exec_launcher`（supervisor の `stream-exec` helper 経由。#3761）にあり、Linux で
-//! 注入した構成だけ結線する（実機の通しは plugin-cri の `tests/cri_exec_real.rs`〔#3762〕）。backend・起動役を
-//! 注入しない構成（`with_streaming` の無い構成・非 Linux の Exec など）では、RPC は URL を返さず `UNIMPLEMENTED` のまま。
-//! PortForward は #682（TASK-63.4）が実装し、NODE ネットワークの pod だけ plugin-cri が
-//! 本番の dialer を注入する（#3755）。POD ネットワークの pod は、`supports_pod_network` が真の dialer を注入した構成（本番は plugin-cri の保持役のある構成の `PodNetnsDialer`。#3766・#4486）だけ結線し、それ以外は `UNIMPLEMENTED`。
+//!
+//! - Attach（TASK-63.3）: SPDY/3.1 の codec（[`spdy`]）・remotecommand の交渉（[`remotecommand`]）・セッション（[`attach`]）は実装済み。
+//!   stdio を渡す本番の `attach::AttachBackend` は plugin-cri が注入した構成だけ結線する（Linux は `streaming::supervisor_attach`〔kind 9 の tap と fd〕、
+//!   非 Linux は読み取り専用の `streaming::log_attach`〔回転ログの follow〕。実機の通しは plugin-cri の `tests/cri_attach_real.rs`）。
+//! - Exec（TASK-63.2）: [`exec::ExecStreamHandler`] が同じ codec・交渉で実装済み。stdio を持つ起動役 [`exec::ExecStreamLauncher`] の本番の実装は
+//!   plugin-cri の `streaming::exec_launcher`（supervisor の `stream-exec` helper 経由）で、Linux で注入した構成だけ結線する（実機の通しは `tests/cri_exec_real.rs`）。
+//! - PortForward（TASK-63.4）: NODE ネットワークの pod だけ plugin-cri が本番の dialer を注入する。POD ネットワークの pod は、`supports_pod_network` が真の
+//!   dialer を注入した構成（本番は plugin-cri の保持役のある構成の `PodNetnsDialer`）だけ結線し、それ以外は `UNIMPLEMENTED`（#3755）。
+//! - backend・起動役を注入しない構成（`with_streaming` の無い構成・非 Linux の Exec など）では、RPC は URL を返さず `UNIMPLEMENTED` のまま。
 //!
 //! ## 安全側の既定
 //!
@@ -121,7 +117,7 @@ impl StreamKind {
     }
 }
 
-/// 発行時に保存する要求。消費側（#680〜#682）が URL ではなくこの値から処理を組み立てる（URL 経由で改ざんされない。CRI-6）。
+/// 発行時に保存する要求。消費側（Exec・Attach・PortForward のハンドラ）が URL ではなくこの値から処理を組み立てる（URL 経由で改ざんされない。CRI-6）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamRequest {
     /// `RuntimeService.Exec` の要求。`instance` は URL 発行時に実行層が報告したコンテナの
@@ -273,10 +269,10 @@ impl StreamingConfig {
 
     /// 設定を検証する（fail-closed）。外部アドレス（`0.0.0.0`・`::` を含む）は `allow_external` が無ければ拒否する。
     ///
-    /// 広告アドレスは broadcast と IPv4 互換形 `::a.b.c.d`（`::` `::1` を除く）も拒否する（#4290）。
+    /// 広告アドレスは broadcast と IPv4 互換形 `::a.b.c.d`（`::` `::1` を除く）も拒否する。
     /// 未指定・マルチキャスト・ワイルドカードの判定は `IpAddr::to_canonical()` で IPv4 射影形
     /// （`::ffff:0.0.0.0` 等）を IPv4 として扱う（到達できない URL の発行と広告アドレス必須の検査の
-    /// すり抜けを防ぐ。CRI-6・SEC-1・#4238）。loopback の判定は正規化せず、`::ffff:127.0.0.1` は外部扱い
+    /// すり抜けを防ぐ。CRI-6・SEC-1）。loopback の判定は正規化せず、`::ffff:127.0.0.1` は外部扱い
     /// （`allow_external` 必須）のままにする。緩める方向の変更をしないためと、plugin-cri の
     /// `streaming_is_consistent` の判定と揃えるため。
     pub fn validate(&self) -> Result<(), CriError> {
@@ -460,15 +456,15 @@ impl TokenCache {
     }
 }
 
-/// 結線済みの種別の情報（CRI-6・REPAIR-3・#3753）。
+/// 結線済みの種別の情報（CRI-6・REPAIR-3）。
 ///
 /// [`StreamHandler::wiring`] が返し、[`StreamingUrlIssuer`] が起動時に 1 回だけ読む。結線していない種別の
 /// RPC は URL を返さず `UNIMPLEMENTED` にする（URL を返してから 501 にしない。実装済みを装わない）。
 /// 既定（[`Default`]）はどの種別も未結線で、宣言していない種別は出ない（fail-closed）。
 ///
-/// 種別ごとの結線の有無に加え、attach が stdin・tty を受けるか（`attach_interactive`。#3763）と、PortForward が
-/// POD ネットワークの pod にも対応するか（`port_forward_pod_network`。既定は偽で POD は `UNIMPLEMENTED`。#3755・#3766・#4486）を持つ。
-/// exec が tty・相対 `argv[0]` を受けるか（`exec_tty`・`exec_relative_command`。いずれも既定 `false`。#3761）も持ち、
+/// 種別ごとの結線の有無に加え、attach が stdin・tty を受けるか（`attach_interactive`）と、PortForward が
+/// POD ネットワークの pod にも対応するか（`port_forward_pod_network`。既定は偽で POD は `UNIMPLEMENTED`。#3755）を持つ。
+/// exec が tty・相対 `argv[0]` を受けるか（`exec_tty`・`exec_relative_command`。いずれも既定 `false`）も持ち、
 /// 受けないものは RPC 時に `INVALID_ARGUMENT` で断る（URL を返してから失敗させない。CRI-6・REPAIR-3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StreamWiring {
@@ -481,7 +477,7 @@ pub struct StreamWiring {
     port_forward_pod_network: bool,
     /// exec が tty（pty）を扱えるか。既定は `false`（fail-closed。#3761）。
     exec_tty: bool,
-    /// exec が相対パスの `argv[0]` を扱えるか。既定は `false`（fail-closed。PATH 解決の方式が決まるまで断る。#3761・#2439）。
+    /// exec が相対パスの `argv[0]` を扱えるか。既定は `false`（fail-closed。PATH 解決の方式が決まるまで断る。#3761）。
     exec_relative_command: bool,
 }
 
@@ -654,7 +650,7 @@ impl StreamingUrlIssuer {
     /// PortForward の `network` が POD で未対応なら `UNIMPLEMENTED` を返す（REPAIR-3・#3755）。
     ///
     /// `runtime_service` が sandbox の照合の後、URL の発行の前に呼ぶ。固定の英語文で、ID を含めない。
-    /// 保持役の記録の有無は、この後に `runtime_service` が検査する（#4485）。
+    /// 保持役の記録の有無は、この後に `runtime_service` が検査する。
     pub fn require_port_forward_network(
         &self,
         network: port_forward::PortForwardNetwork,
@@ -749,11 +745,11 @@ fn plain_response(status: StatusCode, message: &'static str) -> Response<StreamB
 
 /// トークンの照合に成功した要求の処理口（拡張点）。
 ///
-/// Exec（[`exec::ExecStreamHandler`]・#680）・Attach（[`attach::AttachHandler`]・#681）が実装済みで、
-/// #682（PortForward）が同じ形で実装し、`Upgrade` 後の SPDY/3.1 を扱う。
+/// Exec（[`exec::ExecStreamHandler`]）・Attach（[`attach::AttachHandler`]）が実装済みで、
+/// PortForward が同じ形で実装し、`Upgrade` 後の SPDY/3.1 を扱う。
 /// Upgrade 後の idle の期限もそちらが決める。本モジュールの接続全体の期限（`header_read_timeout * 3`）は
 /// Upgrade しない要求のためのもので、101 応答で `Upgraded` へ IO を渡した接続には及ばない
-/// （接続の future が Upgrade の引き渡しで完了するため。#679）。
+/// （接続の future が Upgrade の引き渡しで完了するため）。
 pub trait StreamHandler: Send + Sync + 'static {
     /// このハンドラが処理する（結線済みの）種別。
     ///
@@ -768,7 +764,7 @@ pub trait StreamHandler: Send + Sync + 'static {
     /// サーバー側の接続タスクは終わるため、Upgrade 後の IO を使うタスクは `permit` を move して
     /// IO の寿命まで保持すること（落とすとその時点で枠が返り、上限の契約が破れる。CRI-6・REPAIR-5）。
     /// Upgrade 後の IO を扱うタスクは [`ConnectionPermit::spawn_session`] で起動すること。`tokio::spawn` で
-    /// 起動したタスクは、停止時の強制クローズ（[`StreamingSessions::close_all`]）と残件数の対象外になる（#4164）。
+    /// 起動したタスクは、停止時の強制クローズ（[`StreamingSessions::close_all`]）と残件数の対象外になる。
     fn handle(
         &self,
         request: StreamRequest,
@@ -804,8 +800,8 @@ impl StreamHandler for NotImplementedHandler {
 
 /// 種別ごとに [`StreamHandler`] を振り分けるハンドラ（CRI-6・TASK-63.3）。
 ///
-/// `StreamingServer::bind_with_handler` は 1 つのハンドラしか受けないため、Attach（#681）・Exec（#680）・
-/// PortForward（#682）が同じサーバーに同居するための合流点になる。設定していない種別は結線済みと答えず
+/// `StreamingServer::bind_with_handler` は 1 つのハンドラしか受けないため、Attach・Exec・
+/// PortForwardが同じサーバーに同居するための合流点になる。設定していない種別は結線済みと答えず
 /// （[`StreamHandler::wiring`]）、URL は発行されない。到達した場合の `501` は多層防御（REPAIR-3）。
 #[derive(Default)]
 pub struct StreamDispatcher {
@@ -1191,7 +1187,7 @@ impl StreamingServer {
         Self::bind_with_handler(config, Arc::new(NotImplementedHandler)).await
     }
 
-    /// ハンドラを指定して起動する（#680〜#682 が使う）。設定を検証してから待ち受ける（fail-closed）。
+    /// ハンドラを指定して起動する。設定を検証してから待ち受ける（fail-closed）。
     pub async fn bind_with_handler(
         config: StreamingConfig,
         handler: Arc<dyn StreamHandler>,
@@ -1320,7 +1316,7 @@ async fn accept_loop(
                 .with_upgrades();
             // Upgrade しない要求の接続全体の期限（REPAIR-5）。hyper の `with_upgrades` 付き接続の future は、
             // 101 応答の送出後に IO を `Upgraded` へ渡した時点で完了する。よって Upgrade 後のストリームは
-            // この期限の対象外で、期限は #680〜#682 が決める（試験 `cri6_upgraded_connection_survives_overall_deadline`）。
+            // この期限の対象外で、期限は各ハンドラが決める（試験 `cri6_upgraded_connection_survives_overall_deadline`）。
             let deadline = header_read_timeout.saturating_mul(3);
             let outcome = match tokio::time::timeout(deadline, connection).await {
                 Ok(Ok(())) => ConnectionOutcome::Completed,

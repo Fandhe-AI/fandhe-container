@@ -1,14 +1,11 @@
-//! CRI 操作の計装連携点（REPAIR-4・ERR-3・TASK-57.1・#429）。
+//! CRI 操作の計装連携点（REPAIR-4・ERR-3・TASK-57.1）。
 //!
-//! `crate::runtime_service::CriRuntimeService` の RPC が、1 回の操作ごとの結果（成功 / 失敗と
-//! gRPC ステータスコード）と所要時間を記録先へ渡すための境界。集計（成功・失敗件数とレイテンシ分布）と
-//! 構造化ログへの出力は core の `OpRecorder` が担うが、cri は core へ依存しない（PLUG-1・CRI-7・CRI-8）
-//! ため、本モジュールが cri 内の型だけで完結するトレイトを定義する（`fandhe-container-net`・
-//! `fandhe-container-io` の `instrument` モジュールと同じ形）。core の記録器への接続は、core と cri の
-//! 両方に依存し CRI の RPC を本番で呼ぶ crate（`fandhe-container-plugin-cri`。TASK-108）に置く newtype アダプタが担い
-//! （`docs/architecture.md` の「計装アダプタの配置」の原則）、
-//! `sample.kind().as_str()` を core の `OpName::new` へ、`sample.outcome()` / `sample.latency()` を
-//! `OpRecorder::record` へ写す。
+//! `crate::runtime_service::CriRuntimeService` の RPC が、1 回の操作ごとの結果（成功 / 失敗と gRPC ステータスコード）と所要時間を
+//! 記録先へ渡すための境界。集計と構造化ログへの出力は core の `OpRecorder` が担うが、cri は core へ依存しない（PLUG-1・CRI-7・CRI-8）ため、
+//! 本モジュールが cri 内の型だけで完結するトレイトを定義する（`fandhe-container-net`・`fandhe-container-io` の `instrument` と同じ形）。
+//! core の記録器への接続は、core と cri の両方に依存する crate（`fandhe-container-plugin-cri`。TASK-108）の newtype アダプタが担い
+//! （`docs/architecture.md` の「計装アダプタの配置」）、`sample.kind().as_str()` を core の `OpName::new` へ、
+//! `sample.outcome()` / `sample.latency()` を `OpRecorder::record` へ写す。
 //!
 //! # 未実装範囲（REPAIR-3）
 //!
@@ -19,7 +16,7 @@
 //! # 機微情報
 //!
 //! [`CriOpSample`] は種別・結果・ステータスコード・レイテンシと、レジストリの HTTP 状態の区分
-//! （[`RegistryHttpClass`]。固定語彙の列挙で、生の HTTP 状態・URL・資格情報は持たない。#2966）のみを持つ。要求の中身（`config`・labels・
+//! （[`RegistryHttpClass`]。固定語彙の列挙で、生の HTTP 状態・URL・資格情報は持たない）のみを持つ。要求の中身（`config`・labels・
 //! annotations・サンドボックス ID）とエラー文言は持たせない（`.claude/rules/security.md`）。
 
 use std::time::{Duration, Instant};

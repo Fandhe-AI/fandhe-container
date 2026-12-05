@@ -38,7 +38,8 @@ impl TempRoot {
     }
 
     fn log(&self) -> ContainerLogPath {
-        ContainerLogPath::new(format!("{}/0.log", self.0.display())).expect("log path")
+        let p = self.0.join("0.log");
+        ContainerLogPath::new(p.to_str().expect("utf-8 path")).expect("log path")
     }
 }
 

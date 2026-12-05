@@ -1354,6 +1354,31 @@ mod linux {
             }
         }
 
+        /// 模擬サーバの accept（REPAIR-5）。`limit` までに接続が来ないか `stop` が真なら `None`。返す接続は blocking。
+        fn accept_within(
+            listener: &std::os::unix::net::UnixListener,
+            limit: Duration,
+            stop: &dyn Fn() -> bool,
+        ) -> Option<std::os::unix::net::UnixStream> {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + limit;
+            loop {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        s.set_nonblocking(false).unwrap();
+                        return Some(s);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline || stop() {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            }
+        }
+
         /// 排他作成・symlink 非追従・自分が作ったものだけを消す共有部品 `test_root` で状態ルートを作り、
         /// その直下に 0700 の `c/`（コンテナ ID `c` の状態ディレクトリ）を排他作成する（REPAIR-12・#3435）。
         fn state_root(tag: &str) -> crate::test_root::TestRoot {
@@ -1399,21 +1424,9 @@ mod linux {
             // 期限切れか試験側の完了通知で「接続が来なかった」（`None`）を返して終わる。
             // 最悪でも accept 10 秒 + 書き込み 5 秒 + 読み取り 5 秒 + 保持 10 秒で必ず終わる。
             let server = std::thread::spawn(move || -> Option<usize> {
-                listener.set_nonblocking(true).unwrap();
-                let accept_deadline = Instant::now() + Duration::from_secs(10);
-                let mut s = loop {
-                    match listener.accept() {
-                        Ok((s, _)) => break s,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            if Instant::now() >= accept_deadline || done_rx.try_recv().is_ok() {
-                                return None;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => panic!("accept failed: {e}"),
-                    }
-                };
-                s.set_nonblocking(false).unwrap();
+                let mut s = accept_within(&listener, Duration::from_secs(10), &|| {
+                    done_rx.try_recv().is_ok()
+                })?;
                 s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 s.write_all(&encode_hello()).unwrap();
@@ -1455,7 +1468,6 @@ mod linux {
             // 接続前に取り消し済み。
             let root = state_root("reopen-precancel");
             let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
-            listener.set_nonblocking(true).unwrap();
             let e = reopen_log(
                 &root,
                 &id,
@@ -1465,7 +1477,10 @@ mod linux {
             )
             .unwrap_err();
             assert_eq!(e.code(), ErrorCode::Unavailable);
-            assert!(listener.accept().is_err(), "no connection is made");
+            assert!(
+                accept_within(&listener, Duration::ZERO, &|| false).is_none(),
+                "no connection is made"
+            );
 
             // 取り消し済みなら状態ディレクトリにも触れない。無い状態ルートでも、ディレクトリを開く失敗
             // （`the supervisor control channel is unavailable`）ではなく取り消しの文言で戻る。
@@ -1484,21 +1499,7 @@ mod linux {
             let root = state_root("reopen-hellocancel");
             let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
             let server = std::thread::spawn(move || -> Option<usize> {
-                listener.set_nonblocking(true).unwrap();
-                let accept_deadline = Instant::now() + Duration::from_secs(10);
-                let mut s = loop {
-                    match listener.accept() {
-                        Ok((s, _)) => break s,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            if Instant::now() >= accept_deadline {
-                                return None;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => panic!("accept failed: {e}"),
-                    }
-                };
-                s.set_nonblocking(false).unwrap();
+                let mut s = accept_within(&listener, Duration::from_secs(10), &|| false)?;
                 std::thread::sleep(Duration::from_millis(300));
                 s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1557,7 +1558,7 @@ mod linux {
             let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
             // 模擬サーバ: accept して Hello を返さず、切断（EOF）を期限つきで待つ（REPAIR-5）。
             let server = std::thread::spawn(move || {
-                let (mut s, _) = listener.accept().unwrap();
+                let mut s = accept_within(&listener, Duration::from_secs(10), &|| false)?;
                 s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
                 let mut buf = [0u8; 64];
                 s.read(&mut buf).ok()
@@ -1590,21 +1591,7 @@ mod linux {
             // 模擬サーバ: Hello を返し、要求を受けた後は応答せずに切断を待つ。待ちはすべて期限つき（REPAIR-5）。
             // 戻り値は切断（EOF）までに受けたバイト数。期限までに切断が来なければ `None`。
             let server = std::thread::spawn(move || -> Option<usize> {
-                listener.set_nonblocking(true).unwrap();
-                let accept_deadline = Instant::now() + Duration::from_secs(10);
-                let mut s = loop {
-                    match listener.accept() {
-                        Ok((s, _)) => break s,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            if Instant::now() >= accept_deadline {
-                                return None;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => panic!("accept failed: {e}"),
-                    }
-                };
-                s.set_nonblocking(false).unwrap();
+                let mut s = accept_within(&listener, Duration::from_secs(10), &|| false)?;
                 s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 s.write_all(&encode_hello()).unwrap();

@@ -1,179 +1,28 @@
 //! OCI Runtime の `delete`（停止済みコンテナの基本リソース解放。TASK-30.2・CORE-2・OCI-6）。
 //!
-//! # 役割と呼び出し元
+//! 停止済み（または未起動）のコンテナの cgroup（CORE-3）と状態記録を削除する（TASK-30.3）。状態記録の削除は
+//! `StateStore`（OCI-5）が、cgroup の削除は依存注入された [`ContainerCgroupRemover`] が担う。`ContainerRuntime` の実装は plugin
+//! 側に置く（PLUG-1）ため、依存注入で受ける自由関数とした。cgroup 削除の本番実装は Linux 限定の
+//! `cgroups::DelegatedCgroup` で、本モジュールは Linux 固有の型に依存しない（CLI-1）。
 //!
-//! 停止済み（または未起動）のコンテナの cgroup（CORE-3）と状態記録を削除する（TASK-30.2・TASK-30.3）。
-//! 状態記録の削除は `StateStore`（ファイルベース実装では `<id>/state.json` と空の `<id>/`。OCI-5）が担い、
-//! cgroup の削除は依存注入された [`ContainerCgroupRemover`] が担う。将来の plugin 側
-//! `ContainerRuntime::delete` 実装・CLI が呼び出し元になる。`ContainerRuntime` の実装は plugin 側に置く
-//! （PLUG-1）ため、create / kill と同じく `StateStore`・`OpRecorder`・cgroup 削除を依存注入で受ける自由関数とした。
-//! cgroup 削除の本番実装は Linux 限定の `cgroups::DelegatedCgroup`（`ContainerCgroupRemover` を実装）で、
-//! 本モジュールは Linux 固有の型に依存しない（3 OS でビルドする。CLI-1）。
-//!
-//! # 処理順（ERR-2・REPAIR-4）
-//!
+//! 処理順（ERR-2・REPAIR-4。手順 4・5 の詳細は `delete_inner`、状態の判定表は `check_deletable` の doc）:
 //! 1. 操作名 `delete` で `OpRecorder` に記録する（全終了経路）
-//! 2. `StateStore::get`。未 create または削除済みの ID は `NotFound`（二重 delete の 2 回目も同じ）
-//! 3. 状態の確認（下表）。生きている可能性がある状態は fail-closed で拒否する（拒否した状態では cgroup に触れない）
-//! 4. cgroup の削除（TASK-30.3・OCI-6）。レコードに cgroup の配置（[`StateRecord::cgroup`]）が
-//!    記録されていなければ cgroup を作っていないので触れずに手順 5 へ進む。記録されていれば、
-//!    `ContainerCgroupRemover::scope`（検出の失敗はそのエラーを返し、cgroup にもレコードにも触れない）を得て、
-//!    revision を再確認してから、記録のスコープと一致すれば記録された instance で
-//!    `ContainerCgroupRemover::remove_with_recorder` を、一致しなければ記録された配置で
-//!    `ContainerCgroupRemover::remove_recorded` を呼ぶ（#2060 案 B。下の「委譲スコープの照合」）。
-//!    `Removed` / `NotPresent` は成功として次へ進み、エラーはそのまま返してレコードを削除しない
-//!    （実装は削除の直前に、直下に残った exec 用の子 cgroup を上限つきの待機で掃除してよい。#1596）
-//! 5. `StateStore::delete` を get で得た revision つきで呼ぶ（楽観的排他）。revision 不一致
-//!    （`FailedPrecondition`）なら get を 1 回だけやり直し、`NotFound` なら並行する delete が先に削除
-//!    したとみなして `NotFound`、レコードが残っていれば再試行を促す `FailedPrecondition` を返す。
-//!    成功した後、レコードに core が作った rootfs の記録（[`StateRecord::image_rootfs`]）があれば
-//!    その rootfs も消す（下の「core が作った rootfs の削除」）
+//! 2. `StateStore::get`。未 create または削除済み（二重 delete の 2 回目を含む）の ID は `NotFound`
+//! 3. 状態の確認。生きている可能性がある状態は fail-closed で拒否する（cgroup に触れない）
+//! 4. cgroup の削除（TASK-30.3・OCI-6）。エラーはそのまま返してレコードを削除しない
+//! 5. `StateStore::delete` を get で得た revision つきで呼ぶ（楽観的排他）。成功後、core が作った rootfs も消す
+//! 6. [`delete_releasing_image_ref`] だけが、手順 5 の成功後にイメージ参照（OCI-7）を外す
 //!
-//! 6. [`delete_releasing_image_ref`] だけが、手順 5 が成功した後にイメージ参照（OCI-7）を外す（下の
-//!    「イメージ参照の解除」）
-//!
-//! | state | pid | force=false | force=true |
-//! | ----- | --- | ----------- | ---------- |
-//! | `Stopped` | - | 削除 | 削除 |
-//! | `Created` | なし | 削除 | 削除 |
-//! | `Created` | あり | `FailedPrecondition` | `Unimplemented` |
-//! | `Running` | あり | `FailedPrecondition` | `Unimplemented` |
-//! | `Running` | なし（中断された start の予約） | `FailedPrecondition` | 同左 |
-//! | `Creating` | - | `FailedPrecondition` | 同左 |
-//!
-//! # イメージ参照の解除（OCI-7・TASK-183.8.1）
-//!
-//! [`delete_releasing_image_ref`] は、[`delete`] が `Ok` を返した後にだけ、
-//! [`ContainerImageRefs::registration`] で確定済みの登録世代を読み、状態が無いことを確かめてから
-//! [`ContainerImageRefs::release_if`] でその世代の参照を外す。`StateStore` の状態が残っている
-//! （または削除を確かめられない）失敗では呼ばない。
-//!
-//! ID だけで外す `release` を使わないのは、状態削除から解除までの間に同じ ID の `create_with_image` が
-//! 参照登録と状態作成を終えうるためである。世代つきなら、別の世代の参照は外れない。
-//!
-//! 削除前に世代を読んで持ち越す方式は採らない。別の delete が先にそのコンテナを消して同じ ID が再作成
-//! されると、持ち越した世代が今回削除したコンテナのものではなくなり、解除が空振りして参照が残るため
-//! （同 ID の再 create が `AlreadyExists`、イメージも使用中のまま残る）。状態の削除後に読む。
-//! 確定済みの登録は外されるまで同じ ID の他の create が登録できないので、「世代を読む → 状態が無いことを
-//! 確かめる」の順なら、読んだ世代のコンテナの状態は既に無い。読んだ後に状態があれば、並行する create が
-//! 作り直した新しいコンテナなので外さない。
-//!
-//! 参照は create が状態作成の成功直後に [`ContainerImageRefs::bind`] で確定する。照合に状態の revision は
-//! 使わない（start 等の更新で変わり、create 直後の値と一致しなくなって参照が解除されないため。#2265 の指摘）。
-//! 確定していない参照（登録後〜状態作成前に止まった create のもの）は `registration` が返さないので、
-//! その create の参照を外さない。状態作成後〜確定前に delete が状態を消した場合は、create が確定後に
-//! 状態の不在を検知して自分で外す。
-//!
-//! 登録世代の読み取りや解除の失敗は delete の成否を変えず（状態は消えており、エラーで返すと再実行が
-//! `NotFound` になるため）、結果は [`DeleteResponse::image_ref`] で呼び出し元へ返し、操作名
-//! `image_ref_release` でも `recorder` に記録する。読み取りに失敗したときは
-//! 解除しない。残った参照はデータを余分に持つ安全側で、起動時の照合（#854）が回収する。
-//! 参照を登録しない [`delete`] でイメージつきのコンテナを消すと参照が残る（同じく安全側）。
-//!
-//! # core が作った rootfs の削除（OCI-7・OCI-5・OCI-6・#2378）
-//!
-//! 展開器つきの `create_with_image` が core 自身で作って公開した rootfs は、状態レコードの
-//! [`StateRecord::image_rootfs`]（bundle 相対の経路と作成時の (dev, ino)）で所有を記録する。利用者が用意した
-//! rootfs（通常の `create`・展開器なしの `create_with_image`）は記録が無く、delete は触れない。
-//!
-//! - **状態削除の成功後に消す**: start は `BundleLock` と revision の予約より前に rootfs の fd を固定するため、
-//!   「状態削除の前に消す」順では、固定済みの start が使用中の rootfs を消された上で予約に進む窓が残る。
-//!   状態を消した後なら、そのコンテナへの start・restart・update は revision 照合で `NotFound` になる
-//! - **fail-closed**: 記録した bundle から経路を fd 相対・リンク非追従で辿り、末尾の (dev, ino) が記録と
-//!   一致するときだけ消す。symlink・ディレクトリでないもの・差し替えは `FailedPrecondition` で何も消さない。
-//!   既に無ければ成功扱い
-//! - **失敗は delete を `Err` にしない**: 状態は既に消えており、エラーを返すと再実行が `NotFound` になる
-//!   （`image_ref_release` と同じ）。結果は [`DeleteResponse::image_rootfs`]（`Kept { code }` 等。#2633）に載せ、
-//!   操作名 `image_rootfs_remove` で `recorder` にも記録し、木は残す。残った木が
-//!   あると同じ bundle の次の `create_with_image` は `AlreadyExists` になるため、手動で消す。孤児の自動回収は
-//!   本件の対象外。設計と制約は `docs/design/image-rootfs-lifetime.md`
-//! - **bundle の所有ロックを保持して消す**: 状態削除の前から rootfs の後始末の完了まで `BundleLock` を保持し、
-//!   create・start と排他する（ロックは bundle が指す実体に取り、symlink 経由の表記でも同じ実体なら排他する）。
-//!   他の保持者がいれば何も変えず `FailedPrecondition`。それでもロックを取れない理由（Linux 以外等）では、
-//!   状態は消すが rootfs は消さず、失敗として記録する
-//!
-//! # cgroup を先に消す理由（OCI-6・CORE-3）
-//!
-//! cgroup を先に消すので、削除に失敗したとき（孤児プロセスが残って空でない場合は `FailedPrecondition`）も
-//! レコードが残り、再実行できる（fail-closed）。逆順にすると、cgroup の削除に失敗した時点で再試行の
-//! 手掛かりが消え、cgroup がリークする。cgroup を消した後で手順 5 が revision 不一致になっても、再実行時の
-//! remover は `NotPresent` を返すため冪等である。
-//!
-//! # 委譲スコープの照合（OCI-6・CORE-3）
-//!
-//! remover は自分の委譲スコープの下でコンテナ用 cgroup を探すため、create と別の委譲スコープから呼ばれると
-//! 実在する cgroup を見つけられず `NotPresent` を返す。照合なしにそれを成功扱いにすると、cgroup を
-//! 残したまま再試行の手掛かりである状態記録だけを消してしまう。そこでスコープを状態に記録し
-//! （本番の経路では start で supervisor が `UpdateStateRequest::with_cgroup_scope` により追記する。#1314・
-//! TASK-32 追補。create 時の `CreateStateRequest::with_cgroup_scope` も有効）、削除側のスコープが一致したときだけ
-//! `remove_with_recorder` の `NotPresent` を「cgroup 無し」の確認として扱う。
-//!
-//! 一致しないとき（別の端末・別のスコープからの delete、systemd がスコープを回収した後の delete）は、
-//! #1314 の決定（3-ii）では `FailedPrecondition` で拒否していたが、#2060 のオーナー決定（2026-10-16・案 B）で
-//! 変更した。`ContainerCgroupRemover::remove_recorded` に記録された配置（スコープ・instance）を渡し、
-//! 実装が記録のスコープを fd 起点で検証つきに直接開いてコンテナ cgroup を消す（Linux の実装は
-//! `cgroups::RecordedCgroupScope`）。検証に失敗すれば何も消さずエラーを返し、状態記録は残す（fail-closed）。
-//! 既定実装は従来どおり `FailedPrecondition` を返す。スコープの検出自体が失敗した場合は記録の経路へ
-//! 回さず、そのエラーを返す（壊れた環境で記録の経路を使わない安全側の判断。#2133 で再検討し維持した。
-//! 理由と回避策は CLI の `stop_delete` の module doc）。
-//!
-//! # 待ちの上限（REPAIR-5・CRI-2・#3027）
-//!
-//! 成功の経路で `delete` が待つ箇所は次のとおりで、どれも定数で有界である（I/O 自体の時間は別）。数え方の規則は
-//! 「`StateStore` の呼び出し 1 回につき `STATE_LOCK_TIMEOUT`（5 秒）を 1 回」。
-//!
-//! | 段 | 待ち | 上限 |
-//! | -- | ---- | ---- |
-//! | `StateStore::get`（手順 2） | プロセス内ゲートと `@lock` の flock | 5 秒 |
-//! | `ContainerCgroupRemover::scope` | `/proc/self/cgroup` の読み取りのみ | 待ちなし |
-//! | `StateStore::get`（cgroup の配置が記録されているときの revision の再確認） | 同上 | 5 秒 |
-//! | cgroup の削除 | 残った `exec-*` の掃除全体で 1 つの期限（`EXEC_SWEEP_DELETE_TIMEOUT`）と rmdir | 5 秒 |
-//! | `StateStore::delete`（手順 5） | 同上 | 5 秒 |
-//!
-//! 合計は 3 × `STATE_LOCK_TIMEOUT` + `EXEC_SWEEP_DELETE_TIMEOUT` = 20 秒。`BundleLock` は `LOCK_NB` で待たない。
-//! revision 不一致の再試行の `get` は `Err` で終わる経路にだけ足される。呼び出し元の plugin-cri はこの値を
-//! `PLUGIN_RUNTIME_TIMEOUT` の内訳に使う（`docs/design/container-log-removal-wait.md`）。
-//!
-//! # 削除・再作成との競合（OCI-6・CORE-2）
-//!
-//! cgroup の削除は名前指定（`unlinkat`）で、`StateStore` の楽観的排他とは原子的に組み合わせられない。
-//! そこでコンテナ用 cgroup の名前に、レコードの create で割り当てた revision（instance。[`StateRecord::cgroup`]）
-//! を含める（`fc-<id>@<instance>`）。revision はストア全体で再利用されないため、同じ ID が削除・再作成されると
-//! 新しいコンテナの cgroup は別の名前になる。古いレコードを読んだ delete が消せるのは、そのレコードの
-//! instance の名前（既に消えていれば `NotPresent`）だけで、再作成後のコンテナの cgroup には届かない。
-//! 手順 4 の revision 再確認は無駄な cgroup 操作を省く早期終了で、この安全性の根拠ではない。
-//!
-//! # 安全性（SEC-1・CORE-1）
-//!
-//! - start との競合: 削除できる状態は `Stopped` と pid のない `Created` だけである。並行する start が予約した
-//!   あとで子 cgroup にプロセスが参加済みなら cgroup は空でないため削除できず（`FailedPrecondition`）、
-//!   空の段階で消された場合は子の参加（fd 経由の `cgroup.procs` 書き込み）が失敗して start は fail-closed で
-//!   終わる。生きているプロセスの cgroup を消す経路は無い
-//! - 記録された pid の生存確認（`kill(pid, 0)`・`/proc`）はしない。PID 再利用の恐れがあるため、判定の
-//!   正は `StateStore` の状態とする。kill は状態を更新しないので、kill 直後は supervisor（TASK-157）が
-//!   Stopped へ遷移させるまで Running のままで、その間の delete は `FailedPrecondition` になる（意図した挙動）
-//! - start との排他は revision 照合だけで足りる。start は launch の前に Created → Running へ予約更新するため、
-//!   競合する delete は revision 不一致で失敗する
-//! - start の所有ロック（`BundleLock`）は取らない。launch の進行中・上限超過（`Timeout`）・後始末で回収を
-//!   確認できずハンドルを未回収レジストリ（`take_unreaped_processes`）へ残した経路では、start は予約
-//!   （Running・pid なし）を Created へ戻さないため、delete は上表どおり拒否し、生きている可能性のある
-//!   プロセスの記録を消さない。予約を Created へ戻すのは、launch がプロセスを返さなかった場合・起動済み
-//!   プロセスの回収を確認できた場合・`recover_interrupted_start` が生存プロセス無しを確かめた場合だけで
-//!   ある（CORE-2・SEC-1）
-//!
-//! # 到達範囲（REPAIR-3）
-//!
-//! - 本関数が解放するのは cgroup（[`ContainerCgroupRemover`]）と `StateStore` のレコード（ファイルベース実装では
-//!   状態ファイル）、および core が作った rootfs（記録がある場合だけ。#2378）である。bundle 自体と利用者が用意した
-//!   rootfs は消さない。OCI-7 の参照解除は [`delete_releasing_image_ref`] が担う（TASK-183.8.1）。
-//!   本番のアダプタと CLI / plugin からの配線は未実装
-//! - 本番の呼び出し元（CLI / plugin / supervisor）が `DelegatedCgroup::detect` で得たスコープを渡す結線と、
-//!   本番の create がスコープを記録する結線（`oci_runtime::create` は記録しない）は未実装（create / start が
-//!   本番ではまだ cgroup を作らないため。TASK-29 / TASK-157 系）
-//! - `force`（停止してから削除。`ContainerRuntime::delete` の契約）は stop が未実装のため、生きている
-//!   可能性のある状態では `Unimplemented` で拒否する
-//!
-//! エラーメッセージは固定文言のみで、pid・パス・errno を含めない。
+//! # 待ちの上限（REPAIR-5・CRI-2）
+//! 成功の経路の待ちはすべて定数で有界（I/O 自体の時間は別）。数え方は「`StateStore` の呼び出し 1 回につき
+//! `STATE_LOCK_TIMEOUT`（5 秒）を 1 回」。
+//! - `StateStore::get`（手順 2・cgroup の配置が記録されているときの revision の再確認）と `StateStore::delete`（手順 5）:
+//!   各 5 秒（プロセス内ゲートと `@lock` の flock の待ち）
+//! - cgroup の削除: 残った `exec-*` の掃除全体で 1 つの期限（`EXEC_SWEEP_DELETE_TIMEOUT`）と rmdir で 5 秒。
+//!   `ContainerCgroupRemover::scope` は `/proc/self/cgroup` の読み取りのみで待ちなし
+//! - 合計は 3 × `STATE_LOCK_TIMEOUT` + `EXEC_SWEEP_DELETE_TIMEOUT` = 20 秒。`BundleLock` は `LOCK_NB` で待たない。revision
+//!   不一致の再試行の `get` は `Err` で終わる経路にだけ足される。plugin-cri はこの値を `PLUGIN_RUNTIME_TIMEOUT`
+//!   の内訳に使う（`docs/design/container-log-removal-wait.md`）
 
 use super::error::{LifecycleOp, OciRuntimeError};
 use super::image_refs::{ContainerImageRefs, ImageRefRelease};
@@ -192,7 +41,7 @@ use std::time::Instant;
 /// [`OpRecorder`] に記録する操作名（REPAIR-4）。
 pub(super) const DELETE_OP_NAME: &str = "delete";
 
-/// core が作った rootfs の削除の操作名（REPAIR-4。OCI-7・#2378）。
+/// core が作った rootfs の削除の操作名（REPAIR-4。OCI-7）。
 pub(super) const IMAGE_ROOTFS_REMOVE_OP_NAME: &str = "image_rootfs_remove";
 
 /// 参照解除の操作名（REPAIR-4）。
@@ -212,24 +61,22 @@ pub enum CgroupRemoval {
 
 /// コンテナ用 cgroup の削除（CORE-3・OCI-6・TASK-30.3）。[`delete`] が状態記録の削除の前に呼ぶ。
 ///
-/// 本番実装は Linux 限定の `cgroups::DelegatedCgroup`。呼び出し元（CLI / plugin / supervisor）が検出した
-/// 委譲スコープを渡す。契約:
+/// 本番実装は Linux 限定の `cgroups::DelegatedCgroup`。呼び出し元（CLI / plugin / supervisor）が検出した委譲スコープを渡す。
+/// 契約:
 ///
-/// - 対象は `id` と instance（状態記録の create で割り当てた revision）に対応する、このランタイムが CORE-3 で
-///   作ったコンテナ用子 cgroup（Linux では `fc-<id>@<instance>`）だけである。同じ ID でも instance が違う
-///   cgroup（削除・再作成後のコンテナ）には触れない
-/// - [`Self::scope`] は `remove` が探索する委譲スコープを、[`CgroupScope`] の正規形で返す。[`delete`] は
-///   これを状態に記録されたスコープと照合し、一致したときだけ `remove` を呼ぶ
-/// - 存在しなければ [`CgroupRemoval::NotPresent`] を返す（成功扱い。再実行の冪等性のため）。`NotPresent` は
-///   [`Self::scope`] の配下に無いことだけを意味する
-/// - プロセスが残っていて空でない場合は [`ErrorCode::FailedPrecondition`] を返す
+/// - 対象は `id` と instance（状態記録の create で割り当てた revision）に対応する、このランタイムが
+///   CORE-3 で作ったコンテナ用子 cgroup（Linux では `fc-<id>@<instance>`）だけである。同じ ID でも instance が違う cgroup
+///   （削除・再作成後のコンテナ）には触れない
+/// - [`Self::scope`] は `remove` が探索する委譲スコープを、[`CgroupScope`] の正規形で返す。
+///   [`delete`] はこれを状態に記録されたスコープと照合し、一致したときだけ `remove` を呼ぶ
+/// - 存在しなければ [`CgroupRemoval::NotPresent`] を返す（成功扱い。再実行の冪等性のため）。`NotPresent` は [`Self::scope`]
+///   の配下に無いことだけを意味する。プロセスが残っていて空でない場合は [`ErrorCode::FailedPrecondition`] を返す
 /// - 直下に残った exec 用の子 cgroup（`exec-*`）は、実装が上限つきの待機（`cgroup.kill` の後に空になるまで。
-///   全体で 5 秒）で止めて消してから、コンテナ cgroup を削除してよい（#1596・SUP-6）。待機の超過は
-///   [`ErrorCode::Timeout`]、掃除が完了しなければ `remove` はエラーを返し、コンテナ cgroup には触れない
-/// - **`remove` は停止済み（[`delete`] の状態判定で `Stopped` か pid なしの `Created`）のコンテナに対してだけ
-///   呼ぶ**。実装は呼び出し側の判定に頼らず、`exec-*` を止める前にコンテナ cgroup 自身にプロセスが居ないことを
-///   確かめ、居れば何も止めずに [`ErrorCode::FailedPrecondition`] を返す（稼働中の exec コマンドを止めない。
-///   OCI-6・CORE-2・SUP-6）
+///   全体で 5 秒）で止めて消してから、コンテナ cgroup を削除してよい（SUP-6）。待機の超過は [`ErrorCode::Timeout`]、
+///   掃除が完了しなければ `remove` はエラーを返し、コンテナ cgroup には触れない
+/// - **`remove` は停止済み（[`delete`] の状態判定で `Stopped` か pid なしの `Created`）のコンテナに対してだけ呼ぶ**。
+///   実装は呼び出し側の判定に頼らず、`exec-*` を止める前にコンテナ cgroup 自身にプロセスが居ないことを確かめ、
+///   居れば何も止めずに [`ErrorCode::FailedPrecondition`] を返す（稼働中の exec コマンドを止めない。OCI-6・CORE-2・SUP-6）
 /// - エラーのメッセージにパス・errno を含めない（`code` だけを機械可読な判定に使う）
 pub trait ContainerCgroupRemover: Send + Sync {
     /// `remove` が対象とする委譲スコープ（コンテナ用子 cgroup の親）を返す。
@@ -245,7 +92,7 @@ pub trait ContainerCgroupRemover: Send + Sync {
     ) -> Result<CgroupRemoval, TraitError>;
 
     /// [`Self::remove`] と同じ削除を、[`delete`] に注入された `recorder` へ観測値を記録しながら行う
-    /// （REPAIR-4・#1596。[`delete`] はこちらを呼ぶ）。
+    /// （REPAIR-4。[`delete`] はこちらを呼ぶ）。
     ///
     /// 既定実装は `recorder` を使わず [`Self::remove`] へ委ねる。削除の途中に記録すべき観測値を持つ実装
     /// （Linux の `cgroups::DelegatedCgroup` は残留 `exec-*` の掃除の成否・件数）だけが上書きする。
@@ -259,14 +106,24 @@ pub trait ContainerCgroupRemover: Send + Sync {
         self.remove(id, instance)
     }
 
-    /// 記録された配置のスコープが [`Self::scope`] と食い違うときに [`delete`] が呼ぶ（#2060 案 B・OCI-6・CORE-3）。
+    /// 記録された配置のスコープが [`Self::scope`] と食い違うときに [`delete`] が呼ぶ（OCI-6・CORE-3）。
     ///
-    /// 実装は `placement` のスコープを検証つきで直接開き（所有者・種別・名前を確かめ、ID だけからパスを
-    /// 組み立てない）、`placement.instance()` のコンテナ cgroup だけを、空であることを確かめてから消す。
-    /// 検証に 1 つでも失敗したら何も kill・削除せずエラーを返す。スコープ自体が無ければ
-    /// [`CgroupRemoval::NotPresent`]。エラーのメッセージにパス・errno を含めない。
+    /// 実装は `placement` のスコープを検証つきで直接開き（所有者・種別・名前を確かめ、
+    /// ID だけからパスを組み立てない）、`placement.instance()` のコンテナ cgroup だけを、
+    /// 空であることを確かめてから消す。検証に 1 つでも失敗したら何も kill・削除せずエラーを返す。
+    /// スコープ自体が無ければ [`CgroupRemoval::NotPresent`]。エラーのメッセージにパス・errno を含めない。
+    /// 既定実装は何もせず `FailedPrecondition` を返す。
     ///
-    /// 既定実装は何もせず、従来の挙動（`FailedPrecondition`）を返す。
+    /// 委譲スコープの照合（TASK-32 追補）: remover は自分の委譲スコープの下を探すため、
+    /// create と別のスコープから呼ばれると実在する cgroup を見つけられず `NotPresent` を返す。それを成功扱いにすると
+    /// cgroup を残したまま再試行の手掛かりである状態記録だけを消してしまうため、スコープを状態に記録し
+    /// （本番の経路では start で supervisor が `UpdateStateRequest::with_cgroup_scope` により追記する。create 時の
+    /// `CreateStateRequest::with_cgroup_scope` も有効）、削除側のスコープが一致したときだけ `remove_with_recorder` の `NotPresent`
+    /// を「cgroup 無し」の確認とする。一致しないとき（別の端末・別のスコープからの delete、systemd
+    /// がスコープを回収した後の delete）は、記録された配置（スコープ・instance）を渡してこのメソッドで消す（Linux
+    /// の実装は `cgroups::RecordedCgroupScope`）。検証に失敗すれば状態記録を残す（fail-closed）。
+    /// スコープの検出自体が失敗した場合は記録の経路へ回さずそのエラーを返す
+    /// （壊れた環境で記録の経路を使わない安全側の判断。理由と回避策は CLI の `stop_delete` の module doc）。
     fn remove_recorded(
         &self,
         id: &ContainerId,
@@ -281,9 +138,9 @@ pub trait ContainerCgroupRemover: Send + Sync {
     }
 }
 
-/// [`delete_with_options`] の設定（将来の拡張に備え非網羅。#2540）。
+/// [`delete_with_options`] の設定（将来の拡張に備え非網羅）。
 ///
-/// 既定は従来の挙動（core が作った rootfs の木をホストの実効 ID で消す）。
+/// 既定は、core が作った rootfs の木をホストの実効 ID で消す。
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct DeleteOptions {
@@ -297,7 +154,7 @@ impl DeleteOptions {
         Self::default()
     }
 
-    /// core が作った rootfs の木を消す権限を指定する（SEC-5・#2540）。
+    /// core が作った rootfs の木を消す権限を指定する（SEC-5）。
     ///
     /// 状態レコードの `imageRootfs.ownership` が `subordinate`（rootless の userns 展開で subuid 所有の
     /// inode を含む）のコンテナは、`SubordinateIds` でないと消せない。権限が無いとき、delete は状態を消した
@@ -307,18 +164,18 @@ impl DeleteOptions {
         self
     }
 
-    /// 呼び出し元の絶対期限を指定する（REPAIR-5・CRI-5・OCI-6・OCI-7・#4239）。
+    /// 呼び出し元の絶対期限を指定する（REPAIR-5・CRI-5・OCI-6・OCI-7）。
     ///
     /// 期限は次の 3 か所で効く。いずれも握り潰さない。
-    /// - 状態の検査後・cgroup に触れる前と、状態記録を消す直前（コミット前）に確かめる。過ぎていれば
-    ///   記録を残して [`ErrorCode::Timeout`] で失敗する（再実行できる）。
-    /// - 状態記録の削除は [`StateStore::delete_until`] へ期限を渡し、状態ロックの待ちと、ロックを取った後の
-    ///   確認にも使う。
-    /// - core が作った rootfs の木の削除はエントリごとに確かめ、止まったら木を残して
-    ///   [`DeleteResponse::image_rootfs`] に `Kept { code: Timeout }` を載せる（記録は既に消えているので
-    ///   delete 自体は成功。残骸は呼び出し元が警告として観測できる）。
+    /// - 状態の検査後・cgroup に触れる前と、状態記録を消す直前（コミット前）に確かめる。
+    ///   過ぎていれば記録を残して [`ErrorCode::Timeout`] で失敗する（再実行できる）。
+    /// - 状態記録の削除は [`StateStore::delete_until`] へ期限を渡し、状態ロックの待ちと、
+    ///   ロックを取った後の確認にも使う。
+    /// - core が作った rootfs の木の削除はエントリごとに確かめ、止まったら木を残して [`DeleteResponse::image_rootfs`] に
+    ///   `Kept { code: Timeout }` を載せる（記録は既に消えているので delete 自体は成功。
+    ///   残骸は呼び出し元が警告として観測できる）。
     ///
-    /// 既定は `None`（期限なし。従来どおり）。中断のあとの自動回収はこの設定の範囲外（#4152）。
+    /// 既定は `None`（期限なし）。中断のあとの自動回収はこの設定の範囲外。
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
         self
@@ -327,21 +184,24 @@ impl DeleteOptions {
 
 /// 停止済みまたは未起動のコンテナの cgroup と状態記録を削除する。
 ///
-/// 状態の確認後、`cgroups` で cgroup を削除してから状態記録を削除する（順序の根拠はモジュール doc）。
-/// cgroup の削除に失敗した場合はそのエラーを返し、状態記録は残す。レコードに cgroup スコープが
-/// 記録されていなければ cgroup には触れず、記録されたスコープと `cgroups.scope()` が一致しなければ
-/// [`ContainerCgroupRemover::remove_recorded`] で記録のスコープを検証つきで直接開いて消す（#2060 案 B。
-/// 既定実装は [`ErrorCode::FailedPrecondition`] で、cgroup にも状態記録にも触れない）。
+/// 状態の確認後、cgroup を削除してから状態記録を削除する（順序の根拠は `delete_inner` の doc）。cgroup
+/// の削除に失敗した場合はそのエラーを返し、状態記録は残す。記録されたスコープが `cgroups.scope()`
+/// と一致しないときの扱いは [`ContainerCgroupRemover::remove_recorded`] を参照する。
 ///
-/// 未 create・削除済みの ID は [`ErrorCode::NotFound`]（二重 delete は 2 回目が `NotFound`）、
-/// 生きている可能性のある状態は [`ErrorCode::FailedPrecondition`]、`force` で生きているコンテナを
-/// 削除する要求は [`ErrorCode::Unimplemented`]。成功・失敗の件数と所要時間は `recorder` へ操作名
-/// `delete` で記録する（全終了経路。REPAIR-4）。同じ `recorder` を
-/// [`ContainerCgroupRemover::remove_with_recorder`] にも渡し、cgroup 削除中の観測値（残留 `exec-*` の掃除の
-/// 件数等）を同じ記録器へ集める。
+/// 未 create・削除済みの ID は [`ErrorCode::NotFound`]、生きている可能性のある状態は [`ErrorCode::FailedPrecondition`]、`force`
+/// で生きているコンテナを削除する要求は（stop が未実装のため）[`ErrorCode::Unimplemented`]。成功・
+/// 失敗の件数と所要時間は `recorder` へ操作名 `delete` で記録し（全終了経路。REPAIR-4）、同じ `recorder` を
+/// [`ContainerCgroupRemover::remove_with_recorder`] にも渡して cgroup 削除中の観測値（残留 `exec-*` の掃除の件数等）を集める。
 ///
-/// 失敗は [`OciRuntimeError`]（op = delete・内部エラーと同一の code・非ゼロの `exit_code`）で返す。標準エラーへの
-/// 書き出しとプロセス終了は呼び出し元（CLI・plugin）の責務（ERR-2・TASK-96.3）。
+/// 失敗は [`OciRuntimeError`]（op = delete・内部エラーと同一の code・非ゼロの `exit_code`）で返す。
+/// 標準エラーへの書き出しとプロセス終了は呼び出し元（CLI・plugin）の責務（ERR-2・TASK-96.3）。
+/// エラーメッセージは固定文言のみで、pid・パス・errno を含めない。
+///
+/// 到達範囲（REPAIR-3）:
+/// - 解放するのは cgroup と `StateStore` のレコード、および core が作った rootfs（記録がある場合だけ）。bundle
+///   自体と利用者が用意した rootfs は消さない。OCI-7 の参照解除は [`delete_releasing_image_ref`] が担う（TASK-183.8.1）
+/// - 本番の呼び出し元が `DelegatedCgroup::detect` で得たスコープを渡す結線と、
+///   本番の create がスコープを記録する結線（`oci_runtime::create` は記録しない）は未実装（TASK-29 / TASK-157 系）
 pub fn delete(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -351,7 +211,18 @@ pub fn delete(
     delete_with_options(store, recorder, cgroups, req, &DeleteOptions::default())
 }
 
-/// [`delete`] に、core が作った rootfs の削除の権限（[`DeleteOptions`]）を指定したもの（#2540・SEC-5）。
+/// [`delete`] に、core が作った rootfs の削除の権限（[`DeleteOptions`]）を指定したもの（SEC-5）。
+///
+/// core が作った rootfs の削除（OCI-7・OCI-5・OCI-6）: 展開器つきの `create_with_image` が core 自身で作って公開した rootfs
+/// は、状態レコードの [`StateRecord::image_rootfs`]（bundle 相対の経路と作成時の (dev, ino)）で所有を記録する。
+/// 利用者が用意した rootfs（通常の `create`・展開器なしの `create_with_image`）は記録が無く、delete は触れない。
+/// - 状態削除の成功後に消す: start は `BundleLock` と revision の予約より前に rootfs の fd を固定するため、
+///   「状態削除の前に消す」順では、固定済みの start が使用中の rootfs を消された上で予約に進む窓が残る。
+///   状態を消した後なら、そのコンテナへの start・restart・update は revision 照合で `NotFound` になる
+/// - fail-closed: 記録した bundle から経路を fd 相対・リンク非追従で辿り、
+///   末尾の (dev, ino) が記録と一致するときだけ消す。symlink・ディレクトリでないもの・差し替えは `FailedPrecondition`
+///   で何も消さない。既に無ければ成功扱い
+/// - 失敗の扱いと所有ロックは `remove_core_created_rootfs`、設計と制約は `docs/design/image-rootfs-lifetime.md`
 pub fn delete_with_options(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -369,9 +240,17 @@ pub fn delete_with_options(
 
 /// [`delete`] に、OCI-7 のイメージ参照の解除を後置したもの（TASK-183.8.1）。
 ///
-/// [`delete`] が `Ok` を返した後にだけ `refs.release` を呼ぶ（根拠はモジュール doc「イメージ参照の解除」）。
-/// 解除の結果は [`DeleteResponse::image_ref`] へ載せ（失敗は `Kept { code }`。delete の成否は変えない）、
-/// 操作名 `image_ref_release` でも `recorder` に記録する（REPAIR-4）。
+/// [`delete`] が `Ok` を返した後にだけ、[`ContainerImageRefs::registration`] で確定済みの登録世代を読み、
+/// 状態が無いことを確かめてから [`ContainerImageRefs::release_if`] でその世代の参照を外す。`StateStore`
+/// の状態が残っている（または削除を確かめられない）失敗では呼ばない。解除の結果は [`DeleteResponse::image_ref`]
+/// へ載せ（失敗は `Kept { code }`。delete の成否は変えない）、操作名 `image_ref_release` でも `recorder` に記録する
+/// （REPAIR-4）。
+///
+/// ID だけで外す `release` を使わないのは、状態削除から解除までの間に同じ ID の `create_with_image`
+/// が参照登録と状態作成を終えうるため。世代つきなら別の世代の参照は外れない。世代は状態の削除後に読む
+/// （削除前に読んで持ち越すと、別の delete が先にそのコンテナを消して同じ ID
+/// が再作成された場合に解除が空振りして参照が残り、同 ID の再 create が `AlreadyExists` のまま、
+/// イメージも使用中のまま残る）。
 pub fn delete_releasing_image_ref(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -389,7 +268,7 @@ pub fn delete_releasing_image_ref(
     )
 }
 
-/// [`delete_releasing_image_ref`] に、[`DeleteOptions`] を指定したもの（#2540・SEC-5）。
+/// [`delete_releasing_image_ref`] に、[`DeleteOptions`] を指定したもの（SEC-5）。
 pub fn delete_releasing_image_ref_with_options(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -404,10 +283,20 @@ pub fn delete_releasing_image_ref_with_options(
 
 /// 状態削除後のイメージ参照の解除（結果は [`DeleteResponse::image_ref`] へ写す。REPAIR-4）。
 ///
-/// 先に登録世代を読み、そのあとで状態が無いことを確かめる（この順序が要点）。
-/// 確定済みの登録は、外されるまで同じ ID の他の create が登録できないので、状態が無い時点で読んだ
-/// 確定済みの世代は、削除したコンテナ（または既に消えた別のコンテナ）のものである。読んだ後に状態が
-/// 存在するなら、それは並行する create が作り直した新しいコンテナで、外さない（OCI-7）。
+/// 先に登録世代を読み、そのあとで状態が無いことを確かめる（この順序が要点）。確定済みの登録は、
+/// 外されるまで同じ ID の他の create が登録できないので、状態が無い時点で読んだ確定済みの世代は、
+/// 削除したコンテナ（または既に消えた別のコンテナ）のものである。読んだ後に状態が存在するなら、
+/// それは並行する create が作り直した新しいコンテナで、外さない（OCI-7）。
+///
+/// 参照は create が状態作成の成功直後に [`ContainerImageRefs::bind`] で確定する。照合に状態の revision は使わない（start
+/// 等の更新で変わり、create 直後の値と一致しなくなるため）。確定していない参照
+/// （登録後〜状態作成前に止まった create のもの）は `registration` が返さないので外さない。状態作成後〜確定前に
+/// delete が状態を消した場合は、create が確定後に状態の不在を検知して自分で外す。
+///
+/// 登録世代の読み取りや解除の失敗は delete の成否を変えず（状態は消えており、エラーで返すと再実行が `NotFound`
+/// になるため）、読み取りに失敗したときは解除しない。残った参照はデータを余分に持つ安全側で、
+/// 起動時の照合（#854）が回収する。参照を登録しない [`delete`] でイメージつきのコンテナを消すと参照が残る
+/// （同じく安全側）。
 fn release_image_ref(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -442,6 +331,26 @@ fn release_image_ref(
     }
 }
 
+/// [`delete`] の本体（手順 2〜5。ERR-2・REPAIR-4）。
+///
+/// - 手順 4: cgroup の配置（[`StateRecord::cgroup`]）が無ければ cgroup を作っていないので触れない。あれば
+///   `ContainerCgroupRemover::scope`（検出の失敗はそのエラーを返し、cgroup にもレコードにも触れない）を得て revision
+///   を再確認し、記録のスコープと一致すれば記録された instance で `remove_with_recorder` を、
+///   一致しなければ記録された配置で `remove_recorded` を呼ぶ。`Removed` / `NotPresent` は成功として次へ進み、
+///   エラーはそのまま返してレコードを削除しない
+/// - 手順 5: `StateStore::delete` を get で得た revision つきで呼ぶ（楽観的排他）。revision 不一致（`FailedPrecondition`）なら get
+///   を 1 回だけやり直し、`NotFound` なら並行する delete が先に削除したとみなして `NotFound`、
+///   レコードが残っていれば再試行を促す `FailedPrecondition` を返す。成功した後、core が作った rootfs
+///   の記録があればその rootfs も消す（`remove_core_created_rootfs`）
+/// - cgroup を先に消す理由（OCI-6・CORE-3）: 削除に失敗したとき（孤児プロセスが残って空でない場合は
+///   `FailedPrecondition`）もレコードが残り、再実行できる（fail-closed）。逆順だと再試行の手掛かりが消え cgroup
+///   がリークする。cgroup を消した後で手順 5 が revision 不一致になっても、再実行時の remover は `NotPresent`
+///   を返すため冪等
+/// - 削除・再作成との競合（OCI-6・CORE-2）: cgroup の削除は名前指定（`unlinkat`）で楽観的排他と原子的に
+///   組み合わせられないため、cgroup 名に create で割り当てた revision（instance）を含める（`fc-<id>@<instance>`）。
+///   revision は再利用されないので、再作成後のコンテナの cgroup は別の名前になり、古いレコードを読んだ delete が
+///   消せるのはそのレコードの instance の名前だけ。手順 4 の revision 再確認は無駄な cgroup 操作を省く早期終了で、
+///   この安全性の根拠ではない
 fn delete_inner(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -449,17 +358,16 @@ fn delete_inner(
     req: &DeleteRequest,
     options: &DeleteOptions,
 ) -> Result<DeleteResponse, TraitError> {
-    // 期限が既に過ぎていれば、何にも触れずに記録を残して失敗する（REPAIR-5・#4239）。
+    // 期限が既に過ぎていれば、何にも触れずに記録を残して失敗する（REPAIR-5）。
     ensure_before_deadline(options.deadline, "cgroup and state removal")?;
     let record = store.get(&GetStateRequest::new(req.id().clone()))?;
     check_deletable(&record, req.force())?;
-    // core が作った rootfs を持つコンテナは、状態削除から rootfs の後始末の完了まで bundle の所有ロックを保持する。
-    // 状態削除でストアのロックが外れた後に、同じ bundle を採用する create・start が成功して、旧 delete が
-    // 新しいコンテナの rootfs を消すのを防ぐ（create・start も同じロックを取る。OCI-7・#2378）。
-    // ロックは bundle が指す実体に取る（祖先が symlink でも、実体の絶対パスで同じ bundle を指す create と排他する）。
-    // 他の delete・start が保持中なら何も変えずに `FailedPrecondition` で再試行を促す。それでもロックを取れない
-    // 他の理由（Linux 以外等）では、状態は消すが rootfs は消さずに残す（排他なしで消すと、状態削除の後に
-    // 同じ実体を採用した create の rootfs を消しうるため。fail-closed）。
+    // core が作った rootfs を持つコンテナは、状態削除から rootfs の後始末の完了まで bundle の所有ロックを保持する
+    // （状態削除でストアのロックが外れた後に、同じ bundle を採用する create・start が成功して新しいコンテナの
+    // rootfs を消すのを防ぐ。create・start も同じロックを取る。OCI-7）。ロックは bundle が指す実体に取り、symlink 経由の
+    // 表記でも同じ実体なら排他する。
+    // 他の delete・start が保持中なら何も変えず `FailedPrecondition` で再試行を促す。それ以外の理由（Linux 以外等）で
+    // 取れなければ、状態は消すが rootfs は残す（排他なしで消さない。fail-closed）。
     let rootfs_lock = if record.image_rootfs().is_some() {
         match BundleLock::acquire_resolved(record.bundle()) {
             Err(e) if e.code() == ErrorCode::FailedPrecondition => return Err(e),
@@ -470,10 +378,10 @@ fn delete_inner(
     };
     // 配置の記録が無いレコードは cgroup を作っていない（`StateRecord::cgroup`）ので触れない。
     if let Some(placement) = record.cgroup() {
-        // 検出の失敗は記録の経路へ回さず fail-closed で返す（モジュール doc「委譲スコープの照合」）。
+        // 検出の失敗は記録の経路へ回さず fail-closed で返す（`ContainerCgroupRemover::remove_recorded` の doc）。
         let scope_matches = cgroups.scope()? == *placement.scope();
         // revision が変わっていれば cgroup に触れず再試行を促す早期終了。再作成後のコンテナの cgroup を
-        // 消さないことは、instance を含む名前の一意性で保証する（モジュール doc「削除・再作成との競合」）。
+        // 消さないことは、instance を含む名前の一意性で保証する（`delete_inner` の doc）。
         let current = store.get(&GetStateRequest::new(req.id().clone()))?;
         if current.revision() != record.revision() {
             return Err(TraitError::new(
@@ -482,10 +390,10 @@ fn delete_inner(
             ));
         }
         // 別の委譲スコープでの `NotPresent` は「cgroup 無し」の確認にならないので、不一致のときは
-        // 記録のスコープを検証つきで直接開く経路へ渡す（#2060 案 B）。Removed / NotPresent はどちらも
+        // 記録のスコープを検証つきで直接開く経路へ渡す。Removed / NotPresent はどちらも
         // 記録されたスコープ・instance で「cgroup が無い」状態に到達したので次へ進む。失敗はレコードを残して返す。
         // 状態の再確認（ロック待ちを伴う読み取り）のあとの、cgroup の破壊的な削除の直前にも確かめる。
-        // 入口の確認だけでは、読み取りの間に過ぎた期限を見落とす（REPAIR-5・#4239）。
+        // 入口の確認だけでは、読み取りの間に過ぎた期限を見落とす（REPAIR-5）。
         ensure_before_deadline(options.deadline, "cgroup removal")?;
         let removal = if scope_matches {
             cgroups.remove_with_recorder(req.id(), placement.instance(), recorder)?
@@ -498,7 +406,7 @@ fn delete_inner(
     }
     let delete_req = DeleteStateRequest::new(req.id().clone(), record.revision());
     // コミット（記録の削除）の前に残り時間を確かめる。切れていれば記録を残す（再実行は cgroup が
-    // 既に無くても成功する）。ロックの待ちと取得後の確認はストアが担う（#4239）。
+    // 既に無くても成功する）。ロックの待ちと取得後の確認はストアが担う。
     ensure_before_deadline(options.deadline, "state record removal")?;
     let deleted = match options.deadline {
         Some(deadline) => store.delete_until(&delete_req, deadline),
@@ -530,21 +438,21 @@ fn delete_inner(
     }
 }
 
-/// 状態削除の成功後に、core が `create_with_image` で作った rootfs を消す（OCI-7・OCI-5・#2378）。
+/// 状態削除の成功後に、core が `create_with_image` で作った rootfs を消す（OCI-7・OCI-5）。
 ///
-/// 記録（[`StateRecord::image_rootfs`]）が無いレコード（利用者が用意した rootfs）では何もせず
-/// [`CleanupOutcome::NotApplicable`] を返す。失敗は delete を `Err` にせず（状態は既に消えており、エラーを返すと再実行が `NotFound` になる。`image_ref_release`
-/// と同じ考え方）、操作名 `image_rootfs_remove` で `recorder` に記録して木を残す。残った木は手動で消す
-/// （`docs/design/image-rootfs-lifetime.md`）。
+/// 記録（[`StateRecord::image_rootfs`]）が無いレコード（利用者が用意した rootfs）では何もせず [`CleanupOutcome::NotApplicable`]
+/// を返す。失敗は delete を `Err` にせず（状態は既に消えており、エラーを返すと再実行が `NotFound` になる。
+/// `image_ref_release` と同じ考え方）、操作名 `image_rootfs_remove` で `recorder` に記録して木を残す。残った木があると
+/// 同じ bundle の次の `create_with_image` は `AlreadyExists` になるため、手動で消す（`docs/design/image-rootfs-lifetime.md`）。
 ///
-/// `lock` は [`delete_inner`] が状態削除の前に取った bundle の所有ロックの結果。ロックを保持しているときだけ
-/// 消す。取れなかった場合（Linux 以外・bundle を開けない等）は消さずに木を残し、同じ操作名で失敗として
-/// 記録する。排他なしで消すと、状態削除の後に同じ ID・同じ実体の rootfs を採用した create のコンテナの
-/// rootfs を消しうるため（OCI-7 の使用中 rootfs の保持。fail-closed）。bundle 自体が無い（`NotFound`）なら
-/// 消す物も無いので `NotPresent` として記録する。
+/// `lock` は [`delete_inner`] が状態削除の前に取った bundle の所有ロックの結果。ロックを保持しているときだけ消す。
+/// 取れなかった場合（Linux 以外・bundle を開けない等）は消さずに木を残し、同じ操作名で失敗として記録する。
+/// 排他なしで消すと、状態削除の後に同じ ID・同じ実体の rootfs を採用した create のコンテナの rootfs
+/// を消しうるため（OCI-7 の使用中 rootfs の保持。fail-closed）。bundle 自体が無い（`NotFound`）なら消す物も無いので
+/// `NotPresent` として記録する。
 ///
-/// 戻り値は [`DeleteResponse::image_rootfs`] へ載せる結果（`Removed`・`AlreadyAbsent`・`Kept { code }`。
-/// 呼び出し側の CLI・plugin が利用者へ伝える。#2633・REPAIR-4）。
+/// 戻り値は [`DeleteResponse::image_rootfs`] へ載せる結果（`Removed`・`AlreadyAbsent`・`Kept { code }`。呼び出し側の CLI・plugin
+/// が利用者へ伝える。REPAIR-4）。
 fn remove_core_created_rootfs(
     recorder: &OpRecorder,
     record: &StateRecord,
@@ -580,8 +488,7 @@ fn remove_core_created_rootfs(
     }
 }
 
-/// 状態の判定表（モジュール doc）。`ContainerState` の追加をコンパイルエラーで検出するため網羅で書く。
-/// 絶対期限が過ぎていれば [`ErrorCode::Timeout`]（記録を残したまま失敗させる。#4239）。
+/// 絶対期限が過ぎていれば [`ErrorCode::Timeout`]（記録を残したまま失敗させる）。
 fn ensure_before_deadline(deadline: Option<Instant>, stage: &str) -> Result<(), TraitError> {
     match deadline {
         Some(d) if Instant::now() >= d => Err(TraitError::new(
@@ -592,6 +499,26 @@ fn ensure_before_deadline(deadline: Option<Instant>, stage: &str) -> Result<(), 
     }
 }
 
+/// 状態の判定表。`ContainerState` の追加をコンパイルエラーで検出するため網羅で書く（SEC-1・CORE-1）。
+///
+/// | state | pid | force=false | force=true |
+/// | ----- | --- | ----------- | ---------- |
+/// | `Stopped` | - | 削除 | 削除 |
+/// | `Created` | なし | 削除 | 削除 |
+/// | `Created` | あり | `FailedPrecondition` | `Unimplemented` |
+/// | `Running` | あり | `FailedPrecondition` | `Unimplemented` |
+/// | `Running` | なし（中断された start の予約） | `FailedPrecondition` | 同左 |
+/// | `Creating` | - | `FailedPrecondition` | 同左 |
+///
+/// - start との競合: 予約のあとで子 cgroup にプロセスが参加済みなら cgroup は空でないため削除できず
+///   （`FailedPrecondition`）、空の段階で消された場合は子の参加（fd 経由の `cgroup.procs` 書き込み）が失敗して start は
+///   fail-closed で終わる
+/// - 記録された pid の生存確認（`kill(pid, 0)`・`/proc`）はしない（PID 再利用の恐れがあるため、判定の正は `StateStore`
+///   の状態）。kill 直後は supervisor（TASK-157）が Stopped へ遷移させるまで Running のままで、その間の delete は
+///   `FailedPrecondition`
+/// - 判定では start の所有ロック（`BundleLock`）を取らない。launch の進行中・上限超過（`Timeout`）・回収未確認
+///   （`take_unreaped_processes` に残した経路）では start は予約（Running・pid なし）を Created へ戻さないため、
+///   上表どおり拒否し記録を消さない（CORE-2・SEC-1）
 fn check_deletable(record: &StateRecord, force: bool) -> Result<(), TraitError> {
     let status = record.status();
     match (status.state(), status.pid()) {
@@ -817,7 +744,7 @@ mod tests {
                 recorded_result: None,
             }
         }
-        /// `remove_recorded` を上書きして `result` を返す（#2096）。
+        /// `remove_recorded` を上書きして `result` を返す。
         fn with_recorded(mut self, result: Result<CgroupRemoval, TraitError>) -> Self {
             self.recorded_result = Some(result);
             self
@@ -1088,7 +1015,7 @@ mod tests {
         assert!(store.has("c1"));
     }
 
-    /// 期限つきの削除を記録するストア（`MemStateStore` を包む。#4239）。`delete` と `delete_until` の
+    /// 期限つきの削除を記録するストア（`MemStateStore` を包む）。`delete` と `delete_until` の
     /// どちらが呼ばれ、どの期限が渡ったかを残す。
     struct UntilProbe<'a> {
         inner: &'a MemStateStore,
@@ -1174,7 +1101,7 @@ mod tests {
         )
     }
 
-    /// REPAIR-5・OCI-6・CRI-5（#4239）: 期限を渡すと `delete_until` へその値のまま渡り、`delete` は呼ばれない。
+    /// REPAIR-5・OCI-6・CRI-5: 期限を渡すと `delete_until` へその値のまま渡り、`delete` は呼ばれない。
     #[test]
     fn repair5_4239_deadline_is_passed_to_delete_until() {
         let mem = MemStateStore::with(ContainerStatus::stopped(cid("c1"), Some(0)));
@@ -1187,7 +1114,7 @@ mod tests {
         assert!(!mem.has("c1"));
     }
 
-    /// OCI-6（#4239）: 期限なし（`None`）は従来どおり `delete` を呼び、`delete_until` は呼ばない。
+    /// OCI-6: 期限なし（`None`）は `delete` を呼び、`delete_until` は呼ばない。
     #[test]
     fn oci6_4239_no_deadline_uses_plain_delete() {
         let mem = MemStateStore::with(ContainerStatus::stopped(cid("c1"), Some(0)));
@@ -1199,7 +1126,7 @@ mod tests {
         assert!(!mem.has("c1"));
     }
 
-    /// OCI-6（#4239）: `delete_until` を上書きしない既存のストアでも、期限つきの delete は従来の `delete`
+    /// OCI-6: `delete_until` を上書きしない既存のストアでも、期限つきの delete は `delete`
     /// へ委譲されて成功する（既存の実装の挙動を変えない）。
     #[test]
     fn oci6_4239_default_delete_until_delegates_to_delete() {
@@ -1210,7 +1137,7 @@ mod tests {
         assert!(!mem.has("c1"));
     }
 
-    /// REPAIR-5・CRI-5（#4239）: 開始時点で期限が過ぎていれば、cgroup にも記録にも触れず `Timeout`。
+    /// REPAIR-5・CRI-5: 開始時点で期限が過ぎていれば、cgroup にも記録にも触れず `Timeout`。
     #[test]
     fn repair5_4239_expired_deadline_touches_nothing() {
         let mem = MemStateStore::with_scope(ContainerStatus::stopped(cid("c1"), Some(0)), SCOPE);
@@ -1221,7 +1148,7 @@ mod tests {
         assert!(mem.has("c1"));
     }
 
-    /// `get` の n 回目の呼び出しの後に眠る遅い読み取りの偽物（`MemStateStore` を包む。#4239）。
+    /// `get` の n 回目の呼び出しの後に眠る遅い読み取りの偽物（`MemStateStore` を包む）。
     struct SlowGetStore<'a> {
         inner: &'a MemStateStore,
         sleep_after_get: u32,
@@ -1256,7 +1183,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5・OCI-6・CRI-5（#4239）: 最初の `get` が遅く（状態ロック待ちの再現）、cgroup の削除の直前に
+    /// REPAIR-5・OCI-6・CRI-5: 最初の `get` が遅く（状態ロック待ちの再現）、cgroup の削除の直前に
     /// 期限が過ぎていれば、cgroup に触れず記録も残して `Timeout`。2 回目の `get` が遅い場合も同じ。
     #[test]
     fn repair5_4239_deadline_passing_during_reads_does_not_remove_cgroup() {
@@ -1278,7 +1205,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5・CRI-5・OCI-6（#4239）: cgroup の削除に時間がかかって、コミット前に期限が過ぎた場合は、
+    /// REPAIR-5・CRI-5・OCI-6: cgroup の削除に時間がかかって、コミット前に期限が過ぎた場合は、
     /// 記録を消さずに `Timeout`（再実行で続きから消せる）。
     #[test]
     fn repair5_4239_deadline_passing_during_cgroup_removal_keeps_record() {
@@ -1322,7 +1249,7 @@ mod tests {
         assert_eq!(rec.revision(), StateRevision::from_raw(2));
     }
 
-    /// REPAIR-5・#3027: 成功の経路の `StateStore` の呼び出しは、cgroup の配置が記録されていれば get 2 回、無ければ 1 回で、
+    /// REPAIR-5: 成功の経路の `StateStore` の呼び出しは、cgroup の配置が記録されていれば get 2 回、無ければ 1 回で、
     /// どちらも delete は 1 回。module doc「待ちの上限」の 3 回（get 2 + delete 1）という数え方の根拠。
     #[test]
     fn repair5_3027_delete_store_calls_are_bounded() {
@@ -1451,7 +1378,7 @@ mod tests {
         assert_eq!((stats.success(), stats.failure()), (1, 1));
     }
 
-    /// REPAIR-4・#1596: delete は注入された記録器を `remove_with_recorder` へ渡し、cgroup 削除中の観測値
+    /// REPAIR-4: delete は注入された記録器を `remove_with_recorder` へ渡し、cgroup 削除中の観測値
     /// （ここでは試験用の操作名 `cgroup_sweep_probe`）が操作名 `delete` と同じ記録器に載る。
     #[test]
     fn repair4_delete_passes_its_recorder_to_cgroup_removal() {
@@ -1506,8 +1433,9 @@ mod tests {
     }
 
     /// OCI-6・CORE-3（TASK-30.3）: 記録と異なる委譲スコープからの delete は、`remove_recorded` を上書きしない
-    /// remover（既定実装。#2096 以前と同じ挙動）では `FailedPrecondition` で、cgroup の削除を呼ばず、レコードと revision を残す（別スコープでの `NotPresent` を「cgroup 無し」と
-    /// 誤認して状態記録だけを消さない）。正しいスコープでの再実行は成功する。
+    /// remover（既定実装）では `FailedPrecondition` で、cgroup の削除を呼ばず、レコードと revision を残す
+    /// （別スコープでの `NotPresent` を「cgroup 無し」と誤認して状態記録だけを消さない）。
+    /// 正しいスコープでの再実行は成功する。
     #[test]
     fn oci6_task30_3_delete_rejects_mismatched_scope_and_keeps_record() {
         let status = ContainerStatus::stopped(cid("c1"), Some(0));
@@ -1536,7 +1464,7 @@ mod tests {
         assert!(!store.has("c1"));
     }
 
-    /// OCI-6・CORE-3（#2096・#2060 案 B）: スコープが一致すれば従来の `remove_with_recorder` だけが呼ばれ、
+    /// OCI-6・CORE-3: スコープが一致すれば `remove_with_recorder` だけが呼ばれ、
     /// `remove_recorded` は呼ばれない。
     #[test]
     fn oci6_delete_matching_scope_does_not_use_recorded_path() {
@@ -1548,7 +1476,7 @@ mod tests {
         assert!(!store.has("c1"));
     }
 
-    /// OCI-6・CORE-3（#2096）: スコープが食い違い、`remove_recorded` が `Removed` / `NotPresent` を返すと、
+    /// OCI-6・CORE-3: スコープが食い違い、`remove_recorded` が `Removed` / `NotPresent` を返すと、
     /// 記録の配置（スコープ・instance）で 1 回だけ呼ばれ、状態記録が消える。`remove` は呼ばれない。
     #[test]
     fn oci6_delete_mismatched_scope_removes_via_recorded_path() {
@@ -1574,7 +1502,7 @@ mod tests {
         }
     }
 
-    /// CORE-2・OCI-6（契約 8・#4814）: 配置を記録し直した後の delete は、新しい配置（スコープ・instance）でだけ照合する。
+    /// CORE-2・OCI-6（契約 8）: 配置を記録し直した後の delete は、新しい配置（スコープ・instance）でだけ照合する。
     /// 新しいスコープから消すと `remove` に新しい instance が渡り、旧いスコープから消すと `remove_recorded` に
     /// 新しい配置が渡る。どちらの経路にも旧い配置は渡らない。
     #[cfg(unix)]
@@ -1645,7 +1573,7 @@ mod tests {
         }
     }
 
-    /// OCI-6・SEC-1（#2096）: `remove_recorded` が失敗したらその code を返し、状態記録を残す。
+    /// OCI-6・SEC-1: `remove_recorded` が失敗したらその code を返し、状態記録を残す。
     #[test]
     fn sec1_delete_recorded_path_error_keeps_record() {
         for code in [ErrorCode::FailedPrecondition, ErrorCode::PermissionDenied] {
@@ -1664,7 +1592,7 @@ mod tests {
         }
     }
 
-    /// OCI-6（#2096）: 記録の経路でも revision の再確認が効く。再作成されていれば cgroup に触れない。
+    /// OCI-6: 記録の経路でも revision の再確認が効く。再作成されていれば cgroup に触れない。
     #[test]
     fn oci6_delete_recorded_path_rechecks_revision() {
         let store = MemStateStore::with_scope(ContainerStatus::stopped(cid("c1"), Some(0)), SCOPE);

@@ -1,76 +1,32 @@
 //! OCI Runtime の `create`（コンテナ状態の初期化。TASK-29.2・CORE-2・OCI-4）。
 //!
-//! # 役割と呼び出し元
+//! bundle の `config.json` を検証し、プロセスを起動しないまま [`StateStore`] へ「created・pid なし」の状態を 1 件作る。
+//! `ContainerRuntime` の実装は plugin 側に置く（PLUG-1）ため、`StateStore` を依存注入で受け取る自由関数とした。
+//! ファイルベースの状態保存（TASK-31）の既定実装は `crate::state_store::FileStateStore`（TASK-31.1・OCI-5）。
 //!
-//! bundle の `config.json` を検証し、プロセスを一切起動しないまま [`StateStore`] へ
-//! 「created・pid なし」の状態を 1 件作る。将来の plugin 側 `ContainerRuntime::create` 実装・CLI・
-//! TASK-29.3（start）が呼び出し元になる。`ContainerRuntime` の実装は plugin 側に置く（PLUG-1）ため、
-//! 本関数はトレイト実装ではなく `StateStore` を依存注入で受け取る自由関数とした。ファイルベースの
-//! `StateStore` の既定実装は `crate::state_store::FileStateStore`（TASK-31.1・OCI-5）。
-//!
-//! # fail-closed の判断（config.rs が本タスクへ委ねた判断の結果）
+//! # fail-closed の判断
 //!
 //! 1. [`OciConfig::unapplied_fields`] が空でない config は [`ErrorCode::Unimplemented`] で拒否する。
-//!    capabilities・seccomp 等を黙って無視すると、指定より弱い分離で起動する経路になる
-//!    （SEC-1・CORE-5）。個別フィールドの許可は、それを実際に適用する後続タスクが
-//!    パーサ側で解釈済みに移すことで行う。`linux.resources` の memory / cpu / pids / blockIO（weight・throttle）
-//!    は #2019 で解釈済みに移り、cgroup v2 の範囲外の値は Linux では create の時点で `InvalidArgument` で
-//!    拒否する（`cgroups::ResourceLimitPlan`）。それ以外の resources の項目は未適用として拒否する。
-//!    `linux.cgroupsPath` は [`check_cgroups_path`] が拒否する（値は配置に使わない方針。#2010）。
-//! 2. `process` を持たない config は拒否する。start で起動できない config を created にしない。
-//! 3. `root.path` は `..` 要素と、bundle 配下の全パス要素（中間要素を含む）の symlink・Windows junction（reparse point）を拒否し、
-//!    存在するディレクトリであることを確認する。bundle 内の link 経由で bundle 外を rootfs に
-//!    できないようにするため（SEC-1）。bundle 外を指す絶対パスの `root.path` は設定作成者の
-//!    明示指定として受け入れ、末尾要素のみ検査する。
+//!    capabilities・seccomp 等を黙って無視すると指定より弱い分離で起動する経路になる（SEC-1・CORE-5）。
+//!    詳細は `reject_unapplied` の doc
+//! 2. `process` を持たない config は拒否する。start で起動できない config を created にしない
+//! 3. `root.path` は `..` 要素と、bundle 配下の全パス要素（中間要素を含む）の symlink・Windows junction
+//!    （reparse point）を拒否し、存在するディレクトリであることを確認する。bundle 内の link 経由で
+//!    bundle 外を rootfs にできないようにするため（SEC-1）。bundle 外を指す絶対パスの `root.path` は
+//!    設定作成者の明示指定として受け入れ、末尾要素のみ検査する
 //!
-//! すべての検証は [`StateStore::create`] の前に済ませるため、失敗時にストアへ何も書かれず
-//! 後始末は不要である。エラーメッセージは固定文言と静的なフィールドパスのみで、config の値や
-//! OS 依存の I/O エラー文字列を含めない。
+//! すべての検証は [`StateStore::create`] の前に済ませるため、失敗時にストアへ何も書かれず後始末は不要である。
+//! エラーメッセージは固定文言と静的なフィールドパスのみで、config の値や OS 依存の I/O エラー文字列を含めない。
+//! 展開器つきの [`create_with_image`]（OCI-7）の順序と後始末は `create_with_image_inner` の doc を参照。
 //!
-//! # イメージつき create のレイヤー展開（#2342・OCI-7）
-//!
-//! 展開器つきの [`create_with_image`] は、bundle の検証の「間」で展開する:
-//! 参照登録 → config 検証 → 既存状態の確認 → 展開先の排他作成 → 展開 → 展開先を `root.path` へ公開 → bundle 検証
-//! （`check_rootfs` を含む全検証）→ 状態作成 → 確定。
-//!
-//! - 展開の前に config を検証するのは、不正な config で大きな展開をしないため。`root.path` も config から決まる
-//! - rootfs の実在・種類の検査は展開の後の実体に対して行う（start の TOCTOU 再検証と同じ規則）
-//! - 参照の登録を展開より前に置くのは OCI-7 の順序（未登録のレイヤーを使わない）。展開中、登録した参照が
-//!   GC から blob を守るので、展開器はイメージストアの排他を展開の全体で保持しなくてよい
-//!
-//! 失敗時の後始末は、公開前と公開後で分ける。rootfs を削除するのは公開前（展開・公開の失敗）だけで、公開後
-//! （bundle 検証・`root.path` の書き換わり・状態作成の失敗）は rootfs を常に保持し、解除するのは参照だけである
-//! （状態作成の `AlreadyExists` / `InvalidArgument` では参照を解除し、`Internal`・`Timeout` 等の書き込みの
-//! 有無が曖昧な失敗では参照も残す）。公開後の rootfs は使用中かを確定できないため、状態一覧による使用中判定も
-//! 行わず消さない。公開後の失敗の後に同じ bundle で再試行すると、残った rootfs により `AlreadyExists` になる。
-//! Linux は展開先を `root.path` ではなく非公開の名前（同じ親の下）に作り、固定した親の fd からの fd 相対の操作だけで
-//! 作成・公開（`renameat2(RENAME_NOREPLACE)`）・後始末を行い、展開器へは rootfs の fd を指す `/proc/self/fd/N` を渡す
-//! （bundle 内の中間要素を差し替えられても bundle 外へ書かない・消さない。SEC-1）。展開中は `root.path` が無いので、
-//! 並行する通常の create が未完成の rootfs で成功することはなく、展開の失敗は非公開の展開先だけを消す。
-//! 公開後の失敗では rootfs を消さずに残す（create 間の排他が未実装のため。REPAIR-3）。Linux 以外は
-//! 展開先を固定できないため、展開開始前（作成の前）に `Unimplemented` で拒否し、何も作らない（fail-closed）。
-//! create の途中でプロセスが落ちて残った展開途中の木（非公開の名前）は、持ち主のいない（OS ロックが取れる）
-//! ものだけを次の create の時点と `reap_stale_unpacks` が回収する（#2379・OCI-7。`image_rootfs` のモジュール doc）。
-//! 公開済みで状態の無い rootfs（公開後・状態作成前のクラッシュ、delete の後始末の失敗、状態の喪失）は、
-//! 展開先を作る前に孤児と確かめられたときだけ回収する（印 v2・`flock`・状態の全件照合。確かめられなければ
-//! `AlreadyExists` で止まる fail-closed。利用者のデータを消さない。#2540・`image_rootfs` のモジュール doc）。
-//! 公開した rootfs を状態作成まで保持するのは、生きている create を孤児と区別するため。公開した rootfs は状態レコードに記録し
-//! （`StateRecord::image_rootfs`）、delete が状態削除の成功後に消す（所有・タイミング・失敗時の扱いは
-//! `docs/design/image-rootfs-lifetime.md`。OCI-7・OCI-5・#2378）。delete は bundle 自体は消さない。
-//! 展開器なしの [`create_with_image`] は従来どおり、bundle の rootfs が展開済みの前提で動く。
-//!
-//! # スコープ外
-//!
-//! - プロセス起動（TASK-29.3 start）・namespace 分離・mount 適用（bind は start と本番 launcher が適用する〔#1915〕。bind 以外の種類は未対応）
+//! スコープ外:
+//! - プロセス起動（TASK-29.3 start）・namespace 分離・mount 適用（bind は start と本番 launcher が適用。bind 以外は未対応）
 //! - mounts の rootfs 内 symlink 解決（mount を適用する側の担当）
-//! - 本番のレイヤー展開器（oci の展開を呼ぶアダプタ）は core に置かない（core は oci に依存しない）。cli の
-//!   `image_unpack`（`create --unpack`。#2377）にあり、CRI・plugin 経由の配線は未実装（#2791。REPAIR-3）。
-//!   [`create_with_image`] は [`ImageRootfsUnpacker`] を受けて展開の位置・展開先の作成・後始末だけを担う（下記）
-//! - OCI-7 の参照テーブル登録は [`create_with_image`] が担う（TASK-183.8.1）。bundle を直に指定する
-//!   [`create`] は参照を登録しない
-//! - ファイルベースの状態保存（TASK-31・OCI-5）
-//! - create 後に bundle の `config.json` が書き換えられる TOCTOU は、start（TASK-29.3）が
-//!   [`validate_bundle`] で再検証して対処する（ダイジェスト保持は `StateRecord` の拡張を要するため採らない）
+//! - 本番のレイヤー展開器（core は oci に依存しない。cli の `image_unpack` にあり、CRI・plugin 経由の配線は #2791。
+//!   REPAIR-3）。[`create_with_image`] は [`ImageRootfsUnpacker`] を受けて展開の位置・展開先の作成・後始末だけを担う
+//! - OCI-7 の参照テーブル登録は [`create_with_image`] が担う（TASK-183.8.1）。bundle を直に指定する [`create`] は
+//!   参照を登録しない
+//! - create 後に `config.json` が書き換えられる TOCTOU は、start が [`validate_bundle`] で再検証して対処する
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -104,7 +60,7 @@ pub(super) const IMAGE_REF_REGISTER_OP_NAME: &str = "image_ref_register";
 pub(super) const IMAGE_REF_ROLLBACK_OP_NAME: &str = "image_ref_rollback";
 pub(super) const IMAGE_REF_BIND_OP_NAME: &str = "image_ref_bind";
 
-/// レイヤー展開と、失敗時の展開途中 rootfs の削除の操作名（REPAIR-4・#2342）。
+/// レイヤー展開と、失敗時の展開途中 rootfs の削除の操作名（REPAIR-4）。
 pub(super) const IMAGE_ROOTFS_UNPACK_OP_NAME: &str = "image_rootfs_unpack";
 pub(super) const IMAGE_ROOTFS_CLEANUP_OP_NAME: &str = "image_rootfs_cleanup";
 
@@ -127,7 +83,7 @@ pub fn create(
     create_impl(store, recorder, req, None)
 }
 
-/// [`create`] に、`mounts[].destination` の拒否の監査記録を足したもの（SEC-4・OCI-4・#2480）。
+/// [`create`] に、`mounts[].destination` の拒否の監査記録を足したもの（SEC-4・OCI-4）。
 ///
 /// config のパースが `mounts[].destination` を拒否したとき（宛先の遡り・rootfs 全体・相対 `..` 等）、
 /// [`audit_mount_config_error`] で mount 層の拒否として `sink` に 1 件記録する。本番の create（CLI の
@@ -138,7 +94,7 @@ pub fn create(
 /// - 記録の `container_id` は要求された ID。拒否は `AlreadyExists` の判定より前に起きるため、
 ///   同じ ID の既存コンテナとは対応しない場合がある（start の記録と同じ意味）
 /// - destination 以外の拒否は記録しない
-/// - plugin-cri の `CoreLifecycleRuntime::create` も本関数を呼ぶ（#2594）。ただしマルチスレッドでは
+/// - plugin-cri の `CoreLifecycleRuntime::create` も本関数を呼ぶ。ただしマルチスレッドでは
 ///   `FileAuditSink` の fork 隔離が使えないため、plugin-cri は単一スレッドの間に作った `ControlAuditRelay`
 ///   を `sink` として渡す
 pub fn create_audited(
@@ -167,10 +123,10 @@ fn create_impl(
     recorder.record_op(&name, || create_inner(store, req, audit).map_err(to_err))
 }
 
-/// create の config 検証で、`mounts[].destination` の拒否を記録するための配線（#2480・SEC-4・OCI-4）。
+/// create の config 検証で、`mounts[].destination` の拒否を記録するための配線（SEC-4・OCI-4）。
 ///
 /// `create_audited` / `create_with_image_audited` に加え、start の再検証（`load_resource_limits_audited` と
-/// start の `build_spec`。TOCTOU で書き換えられた destination の拒否。#2594）が作る。
+/// start の `build_spec`。TOCTOU で書き換えられた destination の拒否）が作る。
 #[derive(Clone, Copy)]
 pub(super) struct ConfigAudit<'a> {
     pub(super) id: &'a ContainerId,
@@ -182,13 +138,13 @@ fn create_inner(
     req: &CreateRequest,
     audit: Option<ConfigAudit<'_>>,
 ) -> Result<StateRecord, TraitError> {
-    // delete が core の作った rootfs を消している間の create を排他する（検証より前に取る。OCI-7・#2378）。
+    // delete が core の作った rootfs を消している間の create を排他する（検証より前に取る。OCI-7）。
     let _guard = lock_for_create(req.bundle())?;
     validate_bundle_audited(req.bundle(), audit)?;
     create_state(store, req, None)
 }
 
-/// delete が rootfs の後始末を終えるまで保持する bundle の所有ロックを、create 側が取る（#2378・OCI-7）。
+/// delete が rootfs の後始末を終えるまで保持する bundle の所有ロックを、create 側が取る（OCI-7）。
 ///
 /// delete は core が作った rootfs の削除が済むまでこのロックを保持する。その間に同じ bundle を採用する create が
 /// 状態を作ると、新しいコンテナの rootfs を旧 delete が消すため、ロック保持中の create は `FailedPrecondition`
@@ -198,7 +154,7 @@ fn create_inner(
 /// 絶対パスで同じ bundle を指す delete と排他する）。Linux でそれでもロックを取れないときは、状態を作らずに
 /// 拒否する（fail-closed）。排他なしで進むと、delete が保持中でも create が成功し、旧 delete が新しい
 /// コンテナの rootfs を消しうるため。ただし bundle の検証で拒否される bundle（不在・config 不正等）は、
-/// 従来どおり検証のエラー（コードと文言）を返す。Linux 以外はロックが未実装（`Unimplemented`）のため排他せず
+/// 検証のエラー（コードと文言）を返す。Linux 以外はロックが未実装（`Unimplemented`）のため排他せず
 /// 進む（Linux 以外は core が rootfs を作らず、delete も rootfs を消さない）。
 fn lock_for_create(bundle: &Path) -> Result<Option<BundleLock>, TraitError> {
     match BundleLock::acquire_resolved(bundle) {
@@ -213,7 +169,7 @@ fn lock_for_create(bundle: &Path) -> Result<Option<BundleLock>, TraitError> {
 }
 
 /// 状態を作る。`image_rootfs` は core が作って公開した rootfs の記録（展開器つきの create だけが渡す。
-/// 利用者が用意した rootfs には付けず、delete は触れない。OCI-7・#2378）。
+/// 利用者が用意した rootfs には付けず、delete は触れない。OCI-7）。
 fn create_state(
     store: &dyn StateStore,
     req: &CreateRequest,
@@ -230,10 +186,9 @@ fn create_state(
 
 /// [`create`] に、OCI-7 のイメージ参照の登録を前置したもの（TASK-183.8.1・OCI-7）。
 ///
-/// 処理順は「参照登録 → rootfs の使用（bundle の検証。展開器があればレイヤー展開を挟む。モジュール doc 参照）→
-/// `StateStore` の状態作成」。
+/// 処理順は「参照登録 → rootfs の使用（bundle の検証。展開器があればレイヤー展開を挟む。詳細は
+/// `create_with_image_inner` の doc）→ `StateStore` の状態作成」。
 /// 参照を最初に登録するのは、GC（`image rm` / `image prune`）が使用中のレイヤーを消す窓を作らないため。
-/// 既存の [`create`] の挙動は変えない。
 ///
 /// - `register` が [`ImageRefRegistration::AlreadyRegistered`] を返したら [`ErrorCode::AlreadyExists`] で拒否し、
 ///   後始末はしない。自分が足した参照ではなく、並行する同じ ID の create の参照を外すと、そちらが
@@ -256,7 +211,7 @@ pub fn create_with_image(
 }
 
 /// [`create_with_image`] に、[`create_audited`] と同じ `mounts[].destination` 拒否の監査記録を足したもの
-/// （SEC-4・OCI-4・#2480）。展開器の有無にかかわらず、拒否 1 回につき 1 件記録する。
+/// （SEC-4・OCI-4）。展開器の有無にかかわらず、拒否 1 回につき 1 件記録する。
 pub fn create_with_image_audited(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -287,6 +242,25 @@ fn create_with_image_impl(
     })
 }
 
+/// イメージつき create の本体（OCI-7）。展開器があれば、bundle の検証の「間」で展開する。展開器なしは、
+/// bundle の rootfs が展開済みの前提で動く。
+///
+/// 順序: 参照登録 → config 検証 → 既存状態の確認 → 展開先の排他作成 → 展開 → 展開先を `root.path` へ公開 →
+/// bundle 検証（`check_rootfs` を含む全検証）→ 状態作成 → 確定。展開の細部は `unpack_rootfs` の doc。
+/// - 展開の前に config を検証するのは、不正な config で大きな展開をしないため（`root.path` も config から決まる）。
+///   rootfs の実在・種類の検査は展開の後の実体に対して行う（start の TOCTOU 再検証と同じ規則）
+/// - 参照の登録を展開より前に置くのは OCI-7 の順序（未登録のレイヤーを使わない）。展開中は登録した参照が GC
+///   から blob を守るので、展開器はイメージストアの排他を展開の全体で保持しなくてよい
+/// - 失敗時の後始末は公開前と公開後で分ける。rootfs を削除するのは公開前（展開・公開の失敗）だけで、公開後
+///   （bundle 検証・`root.path` の書き換わり・状態作成の失敗）は rootfs を常に保持し、解除するのは参照だけ。
+///   状態作成の `AlreadyExists` / `InvalidArgument` では参照を解除し、`Internal`・`Timeout`
+///   等の書き込みの有無が曖昧な失敗では参照も残す
+/// - 公開後の rootfs は使用中かを確定できないため、状態一覧による使用中判定も行わず消さない（create
+///   間の排他が未実装のため。REPAIR-3）。公開後の失敗の後に同じ bundle で再試行すると、残った rootfs により
+///   `AlreadyExists` になる
+/// - 公開した rootfs を状態作成まで保持するのは、生きている create を孤児と区別するため。状態レコードに記録し
+///   （`StateRecord::image_rootfs`）、delete が状態削除の成功後に消す（所有・タイミング・失敗時の扱いは
+///   `docs/design/image-rootfs-lifetime.md`。OCI-7・OCI-5）。delete は bundle 自体は消さない
 fn create_with_image_inner(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -313,7 +287,7 @@ fn create_with_image_inner(
     let mut early_guard: Option<Option<BundleLock>> = None;
     // 公開済みの rootfs は、状態を作り終えるまで保持する。木の `flock` を状態作成まで残し、公開後・状態作成前の
     // 生きている create を、孤児の回収（`reap_published_orphan`）が「持ち主あり」と見分けられるようにする
-    // （`flock` は inode に掛かり、公開の改名の後も残る。#2540・OCI-7）。
+    // （`flock` は inode に掛かり、公開の改名の後も残る。OCI-7）。
     let mut held_rootfs: Option<CreatedRootfs> = None;
     let image_rootfs = match image.unpacker() {
         None => {
@@ -336,7 +310,7 @@ fn create_with_image_inner(
             Ok(created) => match created.record() {
                 Ok(record) => {
                     held_rootfs = Some(created);
-                    // subuid 所有の木は、delete が userns の中で消すよう記録に残す（SEC-5・#2540）。
+                    // subuid 所有の木は、delete が userns の中で消すよう記録に残す（SEC-5）。
                     Some(match image.rootfs_privilege().ownership() {
                         ImageRootfsOwnership::SubordinateIds => record.with_subordinate_ownership(),
                         _ => record,
@@ -407,11 +381,21 @@ fn create_with_image_inner(
     }
 }
 
-/// 展開器ありの create の「config 検証 → 展開先の作成 → 展開 → bundle 検証」（#2342・OCI-7）。
+/// 展開器ありの create の「config 検証 → 展開先の作成 → 展開 → bundle 検証」（OCI-7）。
 ///
-/// 検証を展開の前後に分ける理由: config の検証（不正な config で展開しない・`root.path` を知る）は展開の
-/// 前に、rootfs の実在・種類の検査（`check_rootfs`）は展開の後の実体に対して行う。後者は start の TOCTOU
-/// 再検証と同じ規則を create でも成り立たせる。公開前の失敗では作った rootfs をここで消し、公開後は消さない（参照の解除は呼び出し元）。
+/// 公開前の失敗では作った rootfs をここで消し、公開後は消さない（参照の解除は呼び出し元）。
+/// - Linux: 展開先を `root.path` ではなく非公開の名前（同じ親の下）に作り、固定した親の fd からの fd
+///   相対の操作だけで作成・公開（`renameat2(RENAME_NOREPLACE)`）・後始末を行い、展開器へは rootfs の fd を指す
+///   `/proc/self/fd/N` を渡す（bundle 内の中間要素を差し替えられても bundle 外へ書かない・消さない。SEC-1）。展開中は
+///   `root.path` が無いので、並行する通常の create が未完成の rootfs で成功することはなく、
+///   展開の失敗は非公開の展開先だけを消す
+/// - Linux 以外は展開先を固定できないため、展開開始前（作成の前）に `Unimplemented` で拒否し、何も作らない
+///   （fail-closed）
+/// - 展開途中で落ちて残った木（非公開の名前）は、持ち主のいない（OS ロックが取れる）ものだけを次の create
+///   の時点と `reap_stale_unpacks` が回収する（OCI-7。同関数の doc）
+/// - 公開済みで状態の無い rootfs（公開後・状態作成前のクラッシュ、delete の後始末の失敗、状態の喪失）は、
+///   展開先を作る前に孤児と確かめられたときだけ回収する（印 v2・`flock`・状態の全件照合）。確かめられなければ
+///   `AlreadyExists` で止まり、利用者のデータを消さない（fail-closed。`reap_published_orphan` の doc）
 fn unpack_rootfs(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -430,7 +414,7 @@ fn unpack_rootfs(
     }
     // 公開済みで状態の無い rootfs（公開後・状態作成前のクラッシュ、delete の後始末の失敗、状態の喪失）が
     // あれば、孤児と確かめられたときだけ先に回収する。確かめられなければ残し、下の作成が `AlreadyExists`
-    // で拒否する（利用者のデータへ展開しない。#2540・OCI-7）。
+    // で拒否する（利用者のデータへ展開しない。OCI-7）。
     let privilege = image.rootfs_privilege();
     let _ = reap_published_orphan(
         store,
@@ -460,8 +444,8 @@ fn unpack_rootfs(
         remove_created_rootfs(recorder, created, privilege);
         return Err(e);
     }
-    // 公開前に所有トークンの印を書く（delete が作成世代を照合する。OCI-7・#2378）。失敗は公開前なので消す。
-    // 印には状態ルートの識別子も載せる（孤児の回収が別の状態ルートの木を消さないため。OCI-5・#2635）。
+    // 公開前に所有トークンの印を書く（delete が作成世代を照合する。OCI-7）。失敗は公開前なので消す。
+    // 印には状態ルートの識別子も載せる（孤児の回収が別の状態ルートの木を消さないため。OCI-5）。
     if let Err(e) = created.seal_with(state_root_scope(store).as_deref(), privilege) {
         remove_created_rootfs(recorder, created, privilege);
         return Err(e);
@@ -533,7 +517,7 @@ pub(super) fn validate_bundle(bundle: &Path) -> Result<(OciConfig, PathBuf), Tra
 }
 
 /// [`validate_bundle`] に、`mounts[].destination` 拒否の監査記録（`audit` が `Some` のときだけ）を足したもの。
-/// create の経路（#2480）と start の再検証の経路（#2594）が `Some` を渡す。
+/// create の経路と start の再検証の経路が `Some` を渡す。
 pub(super) fn validate_bundle_audited(
     bundle: &Path,
     audit: Option<ConfigAudit<'_>>,
@@ -545,10 +529,10 @@ pub(super) fn validate_bundle_audited(
 
 /// `validate_bundle` のうち rootfs の実在に依らない部分（config の読み込みと各種検証）。
 ///
-/// イメージつき create は、展開の前にこれだけを済ませる（不正な config で展開しない。#2342）。
+/// イメージつき create は、展開の前にこれだけを済ませる（不正な config で展開しない）。
 ///
 /// `audit` があれば、`mounts[].destination` の拒否をここで mount 層の監査へ記録する。`OciConfigError` の
-/// field 情報は `TraitError` へ変換すると落ちるため、変換の直前がフックできる唯一の点（#2480・SEC-4・OCI-4）。
+/// field 情報は `TraitError` へ変換すると落ちるため、変換の直前がフックできる唯一の点（SEC-4・OCI-4）。
 /// 返すエラーの内容は `audit` の有無で変わらない。
 fn validate_config(bundle: &Path, audit: Option<ConfigAudit<'_>>) -> Result<OciConfig, TraitError> {
     let config = load_config(&bundle.join(CONFIG_FILE_NAME)).map_err(|e| match audit {
@@ -589,7 +573,7 @@ fn check_resource_ranges(_config: &OciConfig) -> Result<(), TraitError> {
     Ok(())
 }
 
-/// bundle の `config.json` を検証して `linux.resources`（解釈済みの項目）を返す（#2019）。
+/// bundle の `config.json` を検証して `linux.resources`（解釈済みの項目）を返す。
 ///
 /// supervisor の start 経路（`ProductionStartDeps::prepare_cgroup`）が、cgroup の連鎖で制限ファイルへ書く値を
 /// 取り出すために呼ぶ。検証は create / start と同一（`validate_bundle`）で、`linux.resources` が無ければ
@@ -600,7 +584,7 @@ pub fn load_resource_limits(bundle: &Path) -> Result<Option<LinuxResourceLimits>
     Ok(config.linux_resources().cloned())
 }
 
-/// [`load_resource_limits`] に、`mounts[].destination` 拒否の監査記録（SEC-4・OCI-4・#2594）を足したもの。
+/// [`load_resource_limits`] に、`mounts[].destination` 拒否の監査記録（SEC-4・OCI-4）を足したもの。
 ///
 /// supervisor の start 手順 5（`prepare_cgroup`）が、create 後に書き換えられた destination（TOCTOU）を
 /// 最初に拒否する点で呼ぶ。拒否は mount 層・`path` なしで `sink` に 1 件記録する。返すエラーは
@@ -624,6 +608,11 @@ fn config_error(err: OciConfigError) -> TraitError {
 }
 
 /// 未解釈の指定（`UnappliedField`）を 1 つでも含む config を拒否する（SEC-1・CORE-5）。
+///
+/// 個別フィールドの許可は、それを実際に適用する側がパーサで解釈済みに移すことで行う。`linux.resources` の memory /
+/// cpu / pids / blockIO（weight・throttle）は解釈済みで、cgroup v2 の範囲外の値は Linux では create の時点で `InvalidArgument`
+/// で拒否する（`check_resource_ranges`）。それ以外の resources の項目は未適用として拒否する。`linux.cgroupsPath` は
+/// `check_cgroups_path` が拒否する（値は配置に使わない方針）。
 fn reject_unapplied(config: &OciConfig) -> Result<(), TraitError> {
     let fields = config.unapplied_fields();
     if fields.is_empty() {
@@ -805,7 +794,7 @@ mod tests {
     /// テストごとに一意な bundle ディレクトリ（終了時に削除）。
     ///
     /// bundle は `ScratchDir` の子にする（親は Linux で共有 flock を持ち、`BundleLock` の排他 flock が失敗するため）。
-    /// pid だけの名前を先に消す旧方式の置き換え（#3434・REPAIR-12）。
+    /// pid だけの名前を先に消す旧方式の置き換え（REPAIR-12）。
     struct Bundle {
         dir: PathBuf,
         _scratch: crate::scratch_root::ScratchDir,
@@ -847,7 +836,7 @@ mod tests {
         })
     }
 
-    /// REPAIR-12・#3434: 旧方式の pid だけの名前の残骸（FIFO の `config.json`）があっても `Bundle::new` は別名の
+    /// REPAIR-12: 旧方式の pid だけの名前の残骸（FIFO の `config.json`）があっても `Bundle::new` は別名の
     /// bundle を作り、設定の書き込みと rootfs の検査が成功する。残骸に触れず、drop は自分のパスだけを消す。
     #[cfg(unix)]
     #[test]
@@ -881,7 +870,7 @@ mod tests {
         b
     }
 
-    /// SEC-4・OCI-4（#2594）: `load_resource_limits_audited` は destination 拒否を mount 層・`path` なしで
+    /// SEC-4・OCI-4: `load_resource_limits_audited` は destination 拒否を mount 層・`path` なしで
     /// 1 件記録し、返すエラーは `load_resource_limits` と同じ。destination 以外の拒否は記録しない。
     #[test]
     fn sec4_load_resource_limits_audited_records_destination_rejection() {
@@ -943,7 +932,7 @@ mod tests {
         assert_eq!(got, record);
     }
 
-    /// SUP-12・CLI-1（#2713）: `CreateRequest::with_annotations` の label が状態記録へ具体値で残る。
+    /// SUP-12・CLI-1: `CreateRequest::with_annotations` の label が状態記録へ具体値で残る。
     #[test]
     fn sup12_create_records_annotations_from_request() {
         let b = ready_bundle("annotations");
@@ -1360,7 +1349,7 @@ mod tests {
         assert_eq!(log_of(&log), vec!["refs.register", "refs.release"]);
     }
 
-    /// OCI-7・SEC-1（#2378）: 展開器なしの create も bundle の検証より前にロックを取る。delete が保持中なら、
+    /// OCI-7・SEC-1: 展開器なしの create も bundle の検証より前にロックを取る。delete が保持中なら、
     /// rootfs が無い bundle でも検証（`NotFound`）へ進まず `FailedPrecondition` で拒否し、参照を外して状態は作らない
     /// （検証の後にロックを取ると、その隙に delete が rootfs を消して完了し、rootfs の無い状態を作れてしまう）。
     #[cfg(target_os = "linux")]
@@ -1429,7 +1418,7 @@ mod tests {
             ]
         );
     }
-    // ---- OCI-7 レイヤー展開の位置と後始末（#2342）----
+    // ---- OCI-7 レイヤー展開の位置と後始末 ----
 
     use crate::oci_runtime::{ImageRootfsUnpacked, ImageRootfsUnpacker};
 
@@ -1880,7 +1869,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn oci7_check_rootfs_rejects_staging_dir_as_bundle() {
-        // 排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // 排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         let (_scratch, base) = crate::test_support::scratch_child("fandhe-oci7-bundle", "d");
         let staging = base.join(".fandhe-unpack-1-0");
         std::fs::create_dir_all(staging.join("sub")).expect("dirs");

@@ -1,151 +1,33 @@
-//! 本番の `ProcessLauncher`(`ProductionLauncher`。TASK-29 追補・#1816。CORE-1・CORE-2・CORE-5・SEC-1・
-//! SEC-4・SEC-5・OCI-6・REPAIR-2・REPAIR-3・REPAIR-5)。
+//! 本番の `ProcessLauncher`(`ProductionLauncher`。TASK-29。CORE-1・CORE-2・CORE-5・SEC-1・SEC-4・SEC-5・OCI-6・REPAIR-2・REPAIR-3・REPAIR-5)。
 //!
-//! # 役割と呼び出し元
-//!
-//! `start` が検証して組み立てた [`LaunchSpec`] から、中間プロセス経由でコンテナの PID 1 を起動する
-//! (`exec::spawn_container_via_intermediate`)。この型は **薄い**: 起動の順序の固定(拒否の判定 → Landlock の
-//! ruleset → ステージ列 → 起動)と、`ExecError` から `TraitError` への固定文言への写像だけを持ち、分離・
-//! 回収・監査の実体は `exec` 側にある。呼び出し元は supervisor の起動入口と restart ループ(`launch` の
-//! たびに新しいステージ列を作る)。構築(`ProductionLauncherBuilder`)は supervisor が、権限モデル・監査 sink・
-//! cgroup 参加の源を渡して 1 回行う。
+//! `start` が検証した [`LaunchSpec`] から、中間プロセス経由で PID 1 を起動する(`exec::spawn_container_via_intermediate`)。
+//! この型は薄く、起動順序の固定と `ExecError` から `TraitError` への固定文言への写像だけを持つ。実体は `exec` 側。
+//! 呼び出し元は supervisor の起動入口と restart ループ(`launch` のたびに新しいステージ列を作る)。構築は supervisor が、
+//! 権限モデル・監査 sink・cgroup 参加の源を渡して 1 回行う。
 //!
 //! # 起動の順序(固定。いずれの拒否も fork より前で、副作用は無い)
 //!
-//! 1. 権限モデルの検査(`RootfulHostRoot` は方針による意図した恒久拒否で `PermissionDenied`。#2241（D1 A・D2 A）・`docs/design/rootful-host-root.md`。`RootlessSubordinateIds` の写像の解決は構築時に済み、
-//!    ホスト ID 0 を含む・helper が無い構成は構築が拒否する。CORE-6・SEC-5・#2009)
-//! 2. cgroup 要件の検査(`launch_after_cgroup_check`。要件ありで参加の源が無ければ `FailedPrecondition`。CORE-3)
+//! 1. 権限モデルの検査(`RootfulHostRoot` は方針による意図した恒久拒否で `PermissionDenied`。#2241・
+//!    `docs/design/rootful-host-root.md`。`RootlessSubordinateIds` の写像の解決は構築時に済み、ホスト ID 0 を含む・
+//!    helper が無い構成は構築が拒否する。CORE-6・SEC-5)
+//! 2. cgroup 要件の検査(要件ありで参加の源が無ければ `FailedPrecondition`。CORE-3)
 //! 3. 呼び出しプロセスが単一スレッドであることの確認(`FailedPrecondition`。CORE-1)
-//! 4. Landlock の ruleset(**必須**。ABI 6 未満は `FailedPrecondition` で起動を拒否し、縮退しない。CORE-5・#1314)
-//!    と、launch 時の分離の記録の作成(pin 済み rootfs の fstat と同じ ruleset。作れなければ `Internal` で拒否。
-//!    成功時は `LaunchedProcess::launch_isolation` で返し、start / restart が `state.json` へ書く。SUP-6・#2007)
-//! 5. ステージ列(`with_landlock` は型上 `Option` を取らず、Landlock 無しの列を作れない。参加の源があれば
-//!    起動のたびに `CgroupJoin` を作って登録する)
-//! 6. 既定 tmpfs(`/dev/shm`)の構築と、bind mount の宛先との重なりの検査(`InvalidArgument`。拒否は
-//!    監査 sink へ記録する。SEC-4・#1915)
+//! 4. Landlock の ruleset(**必須**。ABI 6 未満は `FailedPrecondition` で拒否し、縮退しない。CORE-5)と、
+//!    launch 時の分離の記録の作成(作れなければ `Internal` で拒否。成功時は `LaunchedProcess::launch_isolation` で返し、
+//!    start / restart が `state.json` へ書く。SUP-6)
+//! 5. ステージ列(`with_landlock` は型上 `Option` を取らず、Landlock 無しの列を作れない。参加の源があれば起動のたびに
+//!    `CgroupJoin` を作って登録する)
+//! 6. 既定 tmpfs(`/dev/shm`)の構築と、bind mount の宛先との重なりの検査(`InvalidArgument`。拒否は監査 sink へ記録。SEC-4)
 //! 7. 分離計画・状態 pipe・中間プロセスの起動(`exec` 側)
 //!
 //! exec は `StagePipeline::run_then` が作る `LaunchReady`(制限適用の証跡。Landlock を含む)が無ければ通らない。
 //! この型は証跡を作る手段を増やさず、既存の `run_child` の `require_restriction_evidence` に任せる(SEC-1・CORE-5)。
 //!
-//! # スレッドモデルと時間上限(REPAIR-5)
-//!
-//! [`ProcessLauncher::launch_mode`] は `SelfBounded`。fork は呼び出しプロセスが単一スレッドであることを要求する
-//! ため、start は別スレッドを作らずに呼び出しスレッドで直接 `launch` を呼ぶ。上限は `timeout` から導く単一の
-//! 期限(中間プロセスの報告・pivot 前段の状態)と、失敗後の後始末の固定上限で、戻りは `timeout` ＋後始末の
-//! 上限以内。複数スレッドの呼び出しは副作用なしで `FailedPrecondition` にする。
-//! `RootlessSubordinateIds` では中間プロセス I が `newuidmap` / `newgidmap` の応答を最大 `2 × helper_timeout + 1` 秒
-//! 待つため、launch の `timeout` がこれより短いと C が I を SIGKILL して起動は失敗する(fail-closed)。
-//! mapper の fork は stdio を flush しない版を使う(I は C のバッファの複製で、flush は二重出力と無期限の
-//! 待ちを招くため。REPAIR-5)。
-//!
-//! # 起動台帳と `confirm_no_process`(CORE-2・REPAIR-5。#1817)
-//!
-//! launch の失敗は、起動した全プロセス(中間プロセス I と PID 1)の消滅を確かめられたかを、コンテナ ID ごとの
-//! 台帳(上限 `LEDGER_MAX_ENTRIES` 件)に残す。`Clean` は消滅を確かめ済み、`Pending` は回収できなかった子の
-//! ハンドルと、報告前の PID 1 の再探索が要る起動識別子を保持する状態、`Handed` は launch 成功でハンドルの所有者が
-//! 呼び出し側に移った状態である(そのハンドルの `terminate` が成功すると、同じ launch の項目だけが `Clean` に進む)。
-//! ハンドルを drop したときも、同じ世代の項目だけを戻す(#3432)。回収済みなら `Clean`、未回収なら `Pending`(子の
-//! ハンドルを台帳へ移す)。drop はシグナルも待ちも伴わず、kill と回収は後続の `confirm_no_process` と再 launch の
-//! `admit` が期限つきで行う(`terminate` に失敗した pasta ラッパーが捨てたハンドルでも、同じ launcher の確認つき回復が
-//! `Handed` で詰まらない)。別の世代の `Handed`・`Clean`・`Pending`・`Settling` には触れず、項目が追い出されて
-//! いれば未回収の場合に限り `Pending` を入れる。生存中のハンドルを捨てると後続の確認・再 launch がその子を止める
-//! (所有者のいない子を残したまま二重に起動しないための意図した挙動)。記録済みの cgroup で確かめる経路へ回す案は、
-//! 台帳優先(#2011)と矛盾し、`recorded` が無い構成で詰まりが残るため採らなかった。`confirm_no_process` は `Clean` のときだけ `Ok` を返し、`Pending` は期限内に
-//! 再回収(I → PID 1 の順。PID 1 は I の回収後でないと C の子にならない)と再探索を試みる。台帳に無い ID は
-//! `confirm_no_process` では確かめられない(`FailedPrecondition`)が、記録された cgroup の配置を受け取る
-//! `confirm_no_process_recorded` が別プロセスの残存を確かめる(下の「別プロセスの残存」)。回収前の `Handed`・
-//! 確かめられない `Pending` は `Ok` にしない。`Pending` の ID への再 launch は(再回収を試みても確かめられなければ)
-//! fork 前に拒否する。再回収の待ちの間は `Pending` を台帳から取り出し(記録は `Settling`)、台帳の Mutex を解放する
-//! ため、他コンテナの launch は待たされない(REPAIR-5・CORE-1)。同じ ID への並行な確認・launch は拒否する。期限内に確かめられなかった事実は、launch の `TraitError` の固定の接尾辞
-//! (`UNCONFIRMED_SUFFIX`)と [`ProcessLauncher::last_launch_may_have_left_process`] で伝える。
-//!
-//! # 別プロセスの残存(CORE-2・SEC-1。#2011)
-//!
-//! クラッシュした supervisor が起動した残存は、このプロセスの台帳に無い。`recover_interrupted_start` が渡す
-//! 状態記録の cgroup の配置(`StateRecord::cgroup`)から、コンテナ cgroup `fc-<id>@<instance>` を
-//! `cgroups::ensure_no_process_in_recorded` で特定する(ID だけからパスを組み立てない。照合の規則は
-//! `RecordedCgroupScope::open` と同じ)。cgroup が無ければ(空でない cgroup は消えないので)居ない、空なら居ない、
-//! 居れば `cgroup.kill` で止めて期限内に `populated 0` を確かめて `Ok`。配置が無い・スコープを検証できない・
-//! 読めない・`cgroup.kill` が無い・期限切れは `Ok` にしない(fail-closed)。台帳にある ID は台帳で判定する。
-//!
-//! # 未実装・残余(REPAIR-3)
-//!
-//! - **端末つき起動(CRI-6・SEC-1・CORE-5・#4070)**: `ProductionLauncherBuilder::with_terminal_support` で opt-in した launcher だけが
-//!   `process.terminal: true` を受け、PID 1 が pivot 後のコンテナの devpts から pty を割り当てて slave を fd 0〜2 と制御端末にし、
-//!   master を `LaunchedProcess::take_pty_master` で返す(受信の位置は `exec::launch_intermediate` を参照)。割り当てと slave の
-//!   `/dev/console` への bind(#4071)は、bind の `open_tree`・`move_mount` が seccomp の拒否集合にあり `CAP_SYS_ADMIN` も要るため、
-//!   pivot 後・制限(ステージ列)の **前**に行う(runc と同じ位置。`process.user` が 0/0 以外なら slave の所有者を補正する)。
-//!   supervisor の opt-in・master の保持・tty の捕捉は #4074、CRI の bundle の拒否の解除は #4078 で済み（tty は `process.terminal` へ写る）。
-//! - **`process.cwd` と `process.user`(OCI-1・TASK-29・SEC-5)**: cwd は子が pivot 直後に fd 起点・symlink 非追従で
-//!   適用する(symlink を含む cwd は追従せず拒否。Docker/runc と異なる)。uid・gid は fork の前に `check_user_mapped` で
-//!   user namespace の写像と照合し(単一 ID 写像は 0/0 のみ)、capability 削減段が既存の資格情報の切り替えで適用する。
-//!   補助グループ(`additionalGids`)は uid・gid と同様に fork の前に gid の写像と照合し
-//!   (`check_additional_gids_mapped`。単一 ID 写像では指定を拒否)、同じ削減段が `setgroups(list)` で適用して読み戻す(#2667)。
-//!   名前形式の `User` の解決は未対応(exec 経路の非 root は #2770 で対応済み)
-//! - **権限モデル**: `RootlessSingleId` と `RootlessSubordinateIds`(#2009)を扱う。`RootfulHostRoot`
-//!   (SEC-5・CORE-7・CORE-9。start が user namespace を必須とするため、start を通る構成では到達しない)は、
-//!   #2241（D1 A・D2 A。`docs/design/rootful-host-root.md`）の決定どおり意図して恒久的に `PermissionDenied` で拒否する
-//!   （未実装ではない。権限昇格は特権ランチャー〔SUP-14〕で足りる）。exec の `plan_rootful_host_root`・`isolate_rootful_host_root` は
-//!   結合試験・計測用の下位 API（D3 A-1）として残り、この launcher からは呼ばれない。監査（SEC-4）には記録しない
-//! - **network のモード(NET-6・NET-9・CORE-6・#1939)**: `Host`・`Loopback`・`Attachable` は exec 直前の同期点を通す
-//!   (`exec::netns_sync`)。`Attachable`(rootless の pasta 構成)は netns と user namespace の fd を子が C へこの順で渡し、
-//!   `ProductionLauncherBuilder::netns_attach_hook` のフックが成功したときだけ C が合図を送る。フックの失敗・期限切れでは
-//!   子を exec させずに回収する。`build` が `Attachable`・フック・権限モデル(rootless のみ)の組を fork の前に検査する
-//! - **init user namespace 所有の pin 済み netns への参加(`JoinPinned`。D12・NET-1・SEC-1・CORE-3・#3069)**:
-//!   `LaunchOptions::with_netns_join` の参加先を start が置き場の fd 起点で 1 回だけ開いて固定し(`PinnedNetnsJoin`。素性・
-//!   所有者〔init〕を検証、受理と拒否は層 `netns_join` で監査)、`LaunchSpec::pinned_netns` に載る。中間プロセス I は **user
-//!   namespace を作る前に** `exec::join_pinned_netns` で `setns(CLONE_NEWNET)` する(順序が逆だと init 所有の netns に対する
-//!   `CAP_SYS_ADMIN` を持てず `EPERM`)。分離の集合に `Net` は入れない。exec 直前の同期点(D8)は pin 時の素性との一致を期待する。
-//!   `build` が `JoinPinned`・参加先・権限モデル(rootless の 2 種。ambient に `CAP_SYS_ADMIN` を持つ非 root を含む)の組を
-//!   fork の前に検査する。pod の join との併用は拒否する。供給側(`NetworkPlugin::create_netns` の結果の配線)は #3074・#4724
-//! - **範囲写像の入力元**: `/etc/subuid`・`/etc/subgid` と `newuidmap` / `newgidmap`(`SubordinateIdSource`)
-//!   だけ。config の `linux.uidMappings` / `gidMappings` は `start` が引き続き拒否する(受けないことは #2240 で
-//!   決定済み（2026-11-13・案 A）。`docs/design/config-id-mappings.md`)。supervisor が `RootlessSubordinateIds` を選ぶ経路は結線済み(#2243。subuid / subgid の設定の有無で選ぶ)
-//! - **mapper と helper の回収**: mapper は I が fork 前に設定した `LaunchTag` を継承するため、I が期限で殺されて
-//!   C へ再親付けされても `rescan` の探索対象になる。I は範囲写像の失敗時に mapper を kill せず `R` を報告し、C が
-//!   I の回収後に同じ探索で回収する。mapper が起動する `newuidmap` / `newgidmap`(helper)は exec で `comm` が
-//!   識別子でなくなるため、mapper は自分のセッションを作り、`rescan` は識別子を持つプロセスを SIGSTOP で止めて
-//!   (またはゾンビのまま回収せずに)錨とし、「親が錨」か「セッション ID が錨」の子孫を列挙して kill してから錨を
-//!   kill・回収し、再親付けされた子孫も回収する(mapper が helper を残して終了していても帰属を失わない。CORE-2)。
-//!   停止の確認・列挙に失敗した場合は錨を回収せずに `scan_incomplete` となり、台帳は Pending のまま残る
-//!   (fail-closed)。残余: 契約外の回収者(`waitpid(-1)` 等)が錨を回収した場合は帰属を失う(`ContainerChild` の
-//!   「唯一の回収者」の前提の外)
-//! - **`confirm_no_process`**: ID だけでは、この launcher 自身が起動した範囲だけを確証する(上の「起動台帳」)。
-//!   別プロセスの残存は `confirm_no_process_recorded` が記録済みの cgroup で確かめる(上の「別プロセスの残存」。
-//!   #2011)。残余は、記録が無い場合(`FailedPrecondition`)と、コンテナ内のプロセスが cgroup の外へ移った場合
-//!   (検出できない。delete と同じ限界)。成功の内訳の観測記録は未実装(REPAIR-4)
-//! - 起動台帳はプロセス内のメモリのみ(再起動をまたがない。別プロセスの残存は記録済みの cgroup で確かめる)
-//! - **ハンドル drop の引き継ぎ(#3432)の残余**: 再 launch の後に古い世代のハンドルを未回収のまま drop した子は台帳へ
-//!   戻せない。launcher がハンドルより先に drop された場合も戻せない。契約外の回収者に回収された子(`Lost`)は確かめ
-//!   ようがなく `Pending` のまま残る(fail-closed)。`Pending` は追い出されないため、生存中のハンドルを大量に捨てると
-//!   `LEDGER_MAX_ENTRIES` に達して新しい launch が拒否される
-//! - **supervisor の結線**: `launch` は単一スレッドの呼び出しスレッドで直接呼ぶ必要がある。supervisor の
-//!   `run_start` 手順 8 は、準備の作業スレッドを `join` してから入口スレッドが直接呼ぶ形に再構成済み(#1819)。
-//!   restart の再 launch は `fandhe-relaunch` スレッド等が存在する状態で呼ばれ、この launcher が拒否する
-//!   (`RelaunchFailed`・fail-closed)。呼び出しスレッドで直接行う再構成は #2043 で入った（supervisor が常駐スレッドを止めてから呼ぶ）
-//! - **pod の namespace への join(CRI-2・CORE-3・SEC-1・SEC-5。#2674)**: `LaunchSpec::namespace_join`(config の
-//!   `linux.namespaces[].path` の user と ipc の組。start が fd に固定し、親子関係・作成者 uid・種別を検証済み)があると、
-//!   中間プロセスは user namespace と ipc namespace を作らずに `setns` で参加し(`exec::isolate_join`)、参加先の
-//!   `/proc/self/{uid,gid}_map` が権限モデルの期待する写像と完全一致することを確かめてから、残り(pid・mount・uts)を
-//!   `unshare` する。`--ipc=host` との併用は `InvalidArgument`。pid の共有・`/dev/shm` の共有・片方だけの join は未対応
-//!   (pid は init が PID 1 であることを制限適用の証跡の前提にしているため。保持役〔供給元〕の設計は後続 issue)
-//! - bind mount（`LaunchSpec::bind_mounts`。#1915）は載せる。fork 前に tmpfs・注入ディレクトリとの重なりを検査して
-//!   `PrePivotSetup.binds` へ渡し、restart の再 launch でも同じ集合を使う。`ro` の bind は、Landlock のルール生成へ
-//!   `spec.bind_mounts()`（検証済みの集合）を渡すため、root が書き込み可能でも受ける（書き込みの禁止は載せた bind の VFS の
-//!   読み取り専用属性が担い、Landlock の側は `ShadowBacking::ReadOnlyBind` として記録するだけ。CORE-5・#1917・#1910 の決定 B）。
-//!   `root.readonly=true`（#2767）なら root に書き込み権が無いため記録も要らず、`ro` で適用される
-//! - `/sys` の sysfs（`LaunchSpec::sysfs_mount`。#2020）は載せる。`PrePivotSetup.sysfs` へ渡し、restart の再 launch でも
-//!   同じ指定を使う。方式（新しい sysfs か、ホストの `/sys` の読み取り専用 rbind か）は pivot 前段が user namespace から
-//!   事前に決める。本番の `start` 経路は user namespace を必須とするため、実際には rbind になる
-//! - 起動オプション(`ProductionLauncherBuilder::launch_options`。SUP-12・CORE-5・#2625・#2713)の tmpfs・注入ファイル・IPC・rlimit(16 種へ補完して `Rlimits` 段と状態記録へ)・env の上書きは載せる。`--read-only`(`root_readonly`)は config の `root.readonly` と OR を 1 回だけ取り、mount の RDONLY・Landlock の root 規則・分離の記録へ同じ実効値を渡す(#2828)。
-//!   未指定なら既定の `/dev/shm`(64 MiB)のみ・注入なし・専用 IPC namespace。`Host` は IPC namespace を作らず `/dev/shm` を載せず、
-//!   Landlock の暗黙マウントを `WithoutShm` にする(config.json からは外せない)。`reject_protected_paths_over_implicit_dev` は
-//!   常に全暗黙マウントで判定するため、`WithoutShm` でも `/dev/shm` 上の保護パス指定を拒否する(厳しい側。fail-closed)。
-//!   範囲写像の holder が継承するメモリから secret を外す方式(封印 memfd。#2628)は `InjectedContent` の doc を参照。
-//!   CLI から supervisor への受け渡しは未結線。`LaunchOptions::stdin` が `Pipe` のときだけ spawn が stdin の pipe を作り、読み取り側を init の fd 0、書き込み側を `LaunchedProcess::take_stdin` で返す(既定の `Null` は `/dev/null`。SUP-7・CRI-6・SEC-1・#4069)
-//! - pod で共有する `/dev/shm`(`LaunchOptions::with_pod_shm`。CRI-2・CORE-3・SEC-1・SEC-5・#4822)は、start が固定した `LaunchSpec::pinned_pod_shm` と自身の起動オプションの有無が食い違えば fork の前に `FailedPrecondition` で拒否し(ラッパーの転送漏れで共有が黙って外れない)、あれば子へ渡す tmpfs 集合から既定の `/dev/shm` の件だけを除く(init が保持役の tmpfs の複製を載せる。`exec::pod_shm`)。Landlock の暗黙規則・bind との重なりの検査は元の集合のまま。本番の指定元は S3(#4823)の cri・plugin-cri の配線。
-//! - bind・`/sys` の sysfs 以外の `mounts[]` の種類と config.json の `mounts[]` の tmpfs は `start` が拒否済みで、ここでは載せない
+//! 細目は次の doc に置く(未実装・残余もそこに書く。REPAIR-3)。
+//! - スレッドモデルと時間上限: `Inner::launch`。起動台帳と `confirm_no_process`: `LaunchRecord`・`Inner::confirm_no_process`
+//! - 別プロセスの残存: `Inner::confirm_no_process_recorded`。mapper と helper の回収: `LaunchOps::rescan`
+//! - 権限モデル・起動オプション・端末・netns: `ProductionLauncherBuilder` の各メソッドと `check_*` 関数
+//! - bind・`/sys`・pod の namespace join・pod の共有 `/dev/shm`・`process.cwd` と `process.user`: `Inner::launch_checked`・`check_user_mapped`
 
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
@@ -304,7 +186,12 @@ impl ProductionLauncher {
 impl ProductionLauncherBuilder {
     /// 分離の権限モデル。`RootlessSingleId` と `RootlessSubordinateIds`(要 [`Self::subordinate_ids`])を扱う。
     /// `RootfulHostRoot` は Linux の [`Self::build`] が `PermissionDenied` で意図して拒否し、launcher は得られない
-    /// (権限モデルと監査 sink の欠落の検査の後、ペアリング検査より前。モジュール doc。#2241 で決定済み)。
+    /// (権限モデルと監査 sink の欠落の検査の後、ペアリング検査より前。CORE-7・CORE-9・SEC-5)。
+    ///
+    /// 未実装ではなく、`docs/design/rootful-host-root.md` の決定(#2241。D1 A・D2 A)どおりの恒久拒否(start が user namespace を
+    /// 必須とするため、start を通る構成では到達しない。権限昇格は特権ランチャー〔SUP-14〕で足りる)。exec の
+    /// `plan_rootful_host_root`・`isolate_rootful_host_root` は結合試験・計測用の下位 API(D3 A-1)で、この launcher からは呼ばれない。
+    /// 監査(SEC-4)には記録しない。
     #[must_use]
     pub fn privilege(mut self, privilege: IsolationPrivilege) -> Self {
         self.privilege = Some(privilege);
@@ -326,8 +213,8 @@ impl ProductionLauncherBuilder {
         self
     }
 
-    /// 回収点(`ContainerChildProcess::wait` / `terminate`)が出す補助の `exit_signal` 監査(SIGSYS 終了。#2004)だけの
-    /// 記録先(任意。SEC-4・ESC-06・#2236)。未指定なら [`Self::audit_sink`] を使う。
+    /// 回収点(`ContainerChildProcess::wait` / `terminate`)が出す補助の `exit_signal` 監査(SIGSYS 終了)だけの
+    /// 記録先(任意。SEC-4・ESC-06)。未指定なら [`Self::audit_sink`] を使う。
     ///
     /// 回収点は supervisor の監視スレッドなど複数スレッドのプロセスから呼ばれ、`FileAuditSink` の fork 隔離が使えない
     /// (rootless では代替経路も失敗する)。supervisor は単一スレッドの間に作った `ControlAuditRelay` をここへ渡す。
@@ -341,11 +228,12 @@ impl ProductionLauncherBuilder {
     }
 
     /// start の設定検証(`claim_start` の bind mount の元・sysfs の拒否)が出す mount 層の拒否だけの記録先
-    /// (任意。SEC-4・#2481)。未指定なら [`Self::audit_sink`] を使う。
+    /// (任意。SEC-4)。未指定なら [`Self::audit_sink`] を使う。
     ///
     /// この検証は start の作業スレッド(入口スレッドが待つ間のため複数スレッド)で走り、`FileAuditSink` の fork 隔離が
     /// 使えない(rootless では代替経路も失敗して拒否が残らない)。supervisor は単一スレッドの間に作った
-    /// `ControlAuditRelay`(理由なしの `Mount` と、rootfs の固定の違反の閉じた表の理由つき `Mount`〔#2623〕を運べる)をここへ渡す。launch の時点の記録(監査網羅の縮退・
+    /// `ControlAuditRelay`(理由なしの `Mount` と、rootfs の固定の違反の閉じた表の理由つき `Mount` を運べる)をここへ渡す。
+    /// launch の時点の記録(監査網羅の縮退・
     /// pre-pivot の違反)は単一スレッドで出るので `audit_sink` のまま。
     #[must_use]
     pub fn rejection_audit_sink(mut self, sink: Arc<dyn AuditSink>) -> Self {
@@ -368,19 +256,31 @@ impl ProductionLauncherBuilder {
     ///
     /// 呼び出し元は supervisor の start 経路(`ContainerOptions::launch_options` の結果)。launcher は launch のたびに
     /// (restart の再 launch を含む)同じ指定を使う。未指定なら既定の `/dev/shm`(64 MiB)1 件・注入なし・
-    /// 専用の IPC namespace で、従来の動作と同じ。`LaunchIpcMode::Host` だけが IPC namespace を外す緩和で、
-    /// `config.json` からは外せない(SEC-1)。
+    /// 専用の IPC namespace。`LaunchIpcMode::Host` だけが IPC namespace を外す緩和で、`config.json` からは外せない(SEC-1)。
+    ///
+    /// - 載せるもの: tmpfs・注入ファイル・IPC・rlimit(16 種へ補完して `Rlimits` 段と状態記録へ)・env の上書き。`--read-only`
+    ///   (`root_readonly`)は config の `root.readonly` と OR を 1 回だけ取り、mount の RDONLY・Landlock の root 規則・分離の記録へ
+    ///   同じ実効値を渡す。
+    /// - `Host`: IPC namespace を作らず `/dev/shm` を載せず、Landlock の暗黙マウントを `WithoutShm` にする。
+    ///   `reject_protected_paths_over_implicit_dev` は常に全暗黙マウントで判定するため、`WithoutShm` でも `/dev/shm` 上の
+    ///   保護パス指定を拒否する(厳しい側。fail-closed)。
+    /// - 範囲写像の holder が継承するメモリから secret を外す方式(封印 memfd)は `InjectedContent` の doc を参照。
+    /// - stdin: `LaunchOptions::stdin` が `Pipe` のときだけ spawn が pipe を作り、読み取り側を init の fd 0、書き込み側を
+    ///   `LaunchedProcess::take_stdin` で返す(既定の `Null` は `/dev/null`。SUP-7・CRI-6・SEC-1)。
+    /// - CLI からの受け渡し: `--ulimit`・`--env`・`--ipc`・`--shm-size`・`--tmpfs`・`--read-only` は渡る。
+    ///   注入ファイル(secrets / configs)を渡すフラグは未提供。
     #[must_use]
     pub fn launch_options(mut self, options: LaunchOptions) -> Self {
         self.launch_options = Some(options);
         self
     }
 
-    /// ERRNO 側の拒否の届け方(SEC-4・#2025)。既定は [`crate::seccomp::ErrnoDelivery::Errno`](通知なし。listener を
+    /// ERRNO 側の拒否の届け方(SEC-4)。既定は [`crate::seccomp::ErrnoDelivery::Errno`](通知なし。listener を
     /// 受け取っても応答者がいなくてよい)。`UserNotif` は **launch で得た listener に応答する者がいる呼び出し元だけ**が
     /// 指定する(supervisor の start 経路が `LaunchedProcess::take_seccomp_listener` で受け取って応答する)。
     /// 応答者がいないまま指定すると、拒否対象の syscall が listener を閉じるまで止まる(閉じれば `ENOSYS`)。
-    /// 既存の exec 経路(`exec/reapply.rs`)と送り手の無い経路は常に ERRNO のまま(exec の本番経路は #2544 で `UserNotif` を指定し、応答するのは exec の親)。
+    /// 既存の exec 経路(`exec/reapply.rs`)と送り手の無い経路は常に ERRNO のまま(exec の本番経路は `UserNotif` を指定し、
+    /// 応答するのは exec の親)。
     #[must_use]
     pub fn seccomp_errno_delivery(mut self, delivery: crate::seccomp::ErrnoDelivery) -> Self {
         self.seccomp_delivery = delivery;
@@ -399,10 +299,14 @@ impl ProductionLauncherBuilder {
 
     /// `LaunchNetworkMode::Attachable` の起動で、exec 直前の同期点の中で呼ぶ準備処理(NET-9・CORE-6・SEC-1・REPAIR-5・#1939)。
     ///
-    /// 呼び出し元は supervisor の start 経路(holder の保持と pasta の起動を行うフックを注入する。実装は #1940)。
+    /// 呼び出し元は supervisor の start 経路(holder の保持と pasta の起動を行うフックを注入する)。
     /// `Attachable` の起動オプションと対で渡す: `Attachable` なのに無い、`Attachable` でないのにある、`Attachable` が
     /// rootless 以外の権限モデルである、のいずれも `build` が fork の前に拒否する(取り違えを黙って無視しない)。
     /// restart の再 launch でも同じフックを使う。契約は [`super::NetnsAttachHook`] を参照。
+    ///
+    /// `Host`・`Loopback`・`Attachable` は exec 直前の同期点を通す(`exec::netns_sync`)。`Attachable`(rootless の pasta 構成)は
+    /// netns と user namespace の fd を子が C へこの順で渡し、フックが成功したときだけ C が合図を送る。
+    /// フックの失敗・期限切れでは子を exec させずに回収する。
     #[must_use]
     pub fn netns_attach_hook(mut self, hook: Arc<dyn super::NetnsAttachHook>) -> Self {
         self.netns_attach_hook = Some(hook);
@@ -413,8 +317,12 @@ impl ProductionLauncherBuilder {
     ///
     /// 有効にすると、`start` が `process.terminal: true` を拒否せず、PID 1 がコンテナの devpts から pty を割り当てて
     /// slave を fd 0〜2 と制御端末にし、master を [`LaunchedProcess::take_pty_master`] で呼び出し側(supervisor)へ返す。
-    /// 既定は無効(従来どおり `Unimplemented`)。master を保持して捕捉する側(supervisor。#4074)は、これを有効にする launcher を
-    /// 組み立てるときに対で扱う責務を負う。
+    /// 既定は無効(`Unimplemented`)。master を保持して捕捉する側(supervisor)は、これを有効にする launcher を組み立てるときに
+    /// 対で扱う責務を負う。master の受信の位置は `exec::launch_intermediate` を参照。
+    ///
+    /// 割り当てと slave の `/dev/console` への bind は、bind の `open_tree`・`move_mount` が seccomp の拒否集合にあり
+    /// `CAP_SYS_ADMIN` も要るため、pivot 後・制限(ステージ列)の **前**に行う(runc と同じ位置)。
+    /// `process.user` が 0/0 以外なら slave の所有者を補正する。
     #[must_use]
     pub fn with_terminal_support(mut self) -> Self {
         #[cfg(target_os = "linux")]
@@ -446,10 +354,10 @@ impl ProductionLauncherBuilder {
 
 impl ProductionLauncherBuilder {
     /// launcher を作る。呼び出しプロセスを child subreaper にし(失敗なら `Err`)、その証跡を保持する
-    /// (再親付けされた PID 1 を pid 指定で回収するため。CORE-1・#1813)。
+    /// (再親付けされた PID 1 を pid 指定で回収するため。CORE-1)。
     ///
     /// Linux 以外は常に `Unimplemented`。Linux の検査順: 必須値(権限モデル → 監査 sink)の欠落が `InvalidArgument`、
-    /// 次に `RootfulHostRoot` が `PermissionDenied`(恒久拒否。#2241・SEC-5)、その後に注入・ペアリング・写像の検査。
+    /// 次に `RootfulHostRoot` が `PermissionDenied`(恒久拒否。SEC-5)、その後に注入・ペアリング・写像の検査。
     /// いずれも subreaper 化より前で、拒否は副作用を残さない。
     pub fn build(self) -> Result<ProductionLauncher, TraitError> {
         #[cfg(target_os = "linux")]
@@ -527,11 +435,11 @@ fn rootful_refused() -> TraitError {
 }
 
 /// `Attachable` の起動オプションと、`NetnsAttachHook` と、権限モデルの組を `build` で検査する(fork の前・副作用なし。
-/// NET-9・CORE-6・SEC-1・#1939)。
+/// NET-9・CORE-6・SEC-1)。
 ///
 /// - `Attachable` でフックが無い: `InvalidArgument`
 /// - フックがあるのに `Attachable` でない: `InvalidArgument`(取り違えを黙って無視しない)
-/// - `Attachable` が rootful: `PermissionDenied`(`build` の先頭で拒否済みのためここには到達しない多重防御。#2241)
+/// - `Attachable` が rootful: `PermissionDenied`(`build` の先頭で拒否済みのためここには到達しない多重防御)
 #[cfg(target_os = "linux")]
 fn check_attach_hook_pairing(
     privilege: IsolationPrivilege,
@@ -563,12 +471,18 @@ fn check_attach_hook_pairing(
 }
 
 /// `JoinPinned` の起動オプションと参加先と、権限モデルの組を `build` で検査する(fork の前・副作用なし。
-/// D12・NET-1・SEC-1・CORE-3・#3069)。
+/// D12・NET-1・SEC-1・CORE-3)。
 ///
 /// - `JoinPinned` で参加先が無い: `InvalidArgument`
 /// - 参加先があるのに `JoinPinned` でない: `InvalidArgument`(取り違えを黙って無視しない)
 /// - `JoinPinned` が rootless の 2 種(特権ランチャー経由で ambient に `CAP_SYS_ADMIN` を持つ非 root を含む)以外の権限モデル:
-///   `PermissionDenied`(rootful は `build` の先頭で拒否済みのため、ここには到達しない多重防御。#2241)
+///   `PermissionDenied`(rootful は `build` の先頭で拒否済みのため、ここには到達しない多重防御)
+///
+/// 参加先(`LaunchOptions::with_netns_join`)は start が置き場の fd 起点で 1 回だけ開いて固定し(`PinnedNetnsJoin`。素性・所有者
+/// 〔init〕を検証、受理と拒否は層 `netns_join` で監査)、`LaunchSpec::pinned_netns` に載る。中間プロセス I は **user namespace を
+/// 作る前に** `exec::join_pinned_netns` で `setns(CLONE_NEWNET)` する(順序が逆だと init 所有の netns に対する `CAP_SYS_ADMIN` を
+/// 持てず `EPERM`)。分離の集合に `Net` は入れない。exec 直前の同期点(D8)は pin 時の素性との一致を期待する。
+/// pod の join との併用は拒否する。供給側(`NetworkPlugin::create_netns` の結果の配線)は #3074・#4724。
 #[cfg(target_os = "linux")]
 fn check_netns_join_pairing(
     privilege: IsolationPrivilege,
@@ -599,12 +513,12 @@ fn check_netns_join_pairing(
     Ok(())
 }
 
-/// exec 直前の netns の素性の同期点の要求を、起動モードと実効の扱いの組から決める(NET-6・SEC-1・#3206。
+/// exec 直前の netns の素性の同期点の要求を、起動モードと実効の扱いの組から決める(NET-6・SEC-1。
 /// `docs/design/network-wiring.md` D8)。
 ///
 /// `Host` かつ `HostShared` は基準と同じ、`Loopback` / `Attachable` かつ `NewLoopback` は基準と異なる(`Attachable` は
-/// netns と user namespace の 2 本を渡す。NET-9・#1939)。`FromConfig`(既定・CRI の経路)は、実効が `PodJoined`
-/// (pod の netns へ join。#2872)のときだけ、pin 時に固定した netns の素性との一致を期待して通す(`pinned`。
+/// netns と user namespace の 2 本を渡す。NET-9)。`FromConfig`(既定・CRI の経路)は、実効が `PodJoined`
+/// (pod の netns へ join)のときだけ、pin 時に固定した netns の素性との一致を期待して通す(`pinned`。
 /// `setns` は固定した fd で行うため通常は一致する。D8 の多重防御)。`HostShared`・`NewLoopback` の `FromConfig` は
 /// 通さない(D7: 既定を変えても CRI の経路の挙動を変えない)。
 /// 上の組以外は start の突き合わせ(`reconcile_network`)と食い違う不整合で、fork の前に `Internal` で拒否する。
@@ -740,13 +654,16 @@ fn refuse_inject_with_subordinate(
 }
 
 /// `RootlessSubordinateIds` の写像の入力元(`/etc/subuid`・`/etc/subgid` と `newuidmap` / `newgidmap` のパス。
-/// CORE-6・SEC-5・#2009)。
+/// CORE-6・SEC-5)。
 ///
-/// 呼び出し元は supervisor(結線済み。#2243。選ぶ条件と名前の取得は supervisor の start 経路)。パスはすべて絶対パスで、`PATH` は探索しない。所有者の名前は
-/// 呼び出し側(supervisor の `id_model`)が `/etc/passwd`、無ければ NSS(`getent`)で解決して渡す(#2390。
-/// ライブラリは `$USER` を読まず NSS も使わない)。一般的な
-/// `/etc/subuid` はユーザー名で書かれるため、名前を渡さないと数値の uid の行しか一致しない。
+/// 呼び出し元は supervisor(結線済み。#2243。選ぶ条件と名前の取得は supervisor の start 経路)。パスはすべて絶対パスで、
+/// `PATH` は探索しない。所有者の名前は呼び出し側(supervisor の `id_model`)が `/etc/passwd`、無ければ NSS(`getent`)で
+/// 解決して渡す(ライブラリは `$USER` を読まず NSS も使わない)。一般的な `/etc/subuid` はユーザー名で書かれるため、
+/// 名前を渡さないと数値の uid の行しか一致しない。
 /// 範囲の読み取りと helper の検証は [`ProductionLauncherBuilder::build`] が行う。
+///
+/// 範囲写像の入力元はこの `/etc/subuid`・`/etc/subgid` と `newuidmap` / `newgidmap` だけ。config の `linux.uidMappings` /
+/// `gidMappings` は `start` が拒否する(受けないことは決定済み。`docs/design/config-id-mappings.md`)。
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct SubordinateIdSource {
@@ -982,9 +899,7 @@ impl ProcessLauncher for ProductionLauncher {
         LaunchMode::SelfBounded
     }
 
-    /// 起動オプションの network モード(start が予約前に config と突き合わせる。NET-6・SEC-1・#3058)。
-    /// launch で使う値と同じ `launch_options` から取る(未指定は `FromConfig`)。
-    /// 端末つき起動の opt-in（`with_terminal_support`。CRI-6・SEC-1・#4070）。
+    /// 端末つき起動の opt-in（`with_terminal_support`。CRI-6・SEC-1）。
     fn supports_terminal(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -996,6 +911,8 @@ impl ProcessLauncher for ProductionLauncher {
         }
     }
 
+    /// 起動オプションの network モード(start が予約前に config と突き合わせる。NET-6・SEC-1)。
+    /// launch で使う値と同じ `launch_options` から取る(未指定は `FromConfig`)。
     fn network_mode(&self) -> LaunchNetworkMode {
         #[cfg(target_os = "linux")]
         {
@@ -1093,8 +1010,8 @@ impl ProcessLauncher for ProductionLauncher {
         }
     }
 
-    /// start が設定の検証で拒否したときの記録先を貸す(SEC-4・#1915)。`rejection_audit_sink` の指定があればそれ、
-    /// 無ければ launcher の監査 sink(#2481)。
+    /// start が設定の検証で拒否したときの記録先を貸す(SEC-4)。`rejection_audit_sink` の指定があればそれ、
+    /// 無ければ launcher の監査 sink。
     fn rejection_audit_sink(&self) -> Option<&dyn AuditSink> {
         #[cfg(target_os = "linux")]
         {
@@ -1206,9 +1123,9 @@ trait LaunchOps: Send + Sync {
     /// `config` から Landlock の ruleset を作る(ABI 検出を含む。6 未満は拒否)。
     ///
     /// `user_tmpfs` は利用者指定の tmpfs(暗黙の `/dev/shm` を除く。`mounts[]` とは別枠で `RuleOrigin::UserTmpfs` になる)。
-    /// `implicit` は暗黙の `/dev` 系マウントのルールの含め方(起動オプションの tmpfs 集合から導く。SUP-12・#2625)。
+    /// `implicit` は暗黙の `/dev` 系マウントのルールの含め方(起動オプションの tmpfs 集合から導く。SUP-12)。
     /// `binds` は start が検証した bind の集合(`spec.bind_mounts()`)。書き込み可能な root の下の `ro` の bind は、
-    /// これと一致するときだけ Landlock のルール生成が受ける(CORE-5・#1917)。
+    /// これと一致するときだけ Landlock のルール生成が受ける(CORE-5)。
     fn landlock_ruleset(
         &self,
         config: &super::config::OciConfig,
@@ -1229,6 +1146,17 @@ trait LaunchOps: Send + Sync {
     fn spawn(&self, input: SpawnInput<'_>) -> Result<Spawned, Box<PreparedLaunchFailure>>;
     /// 報告前に失われた PID 1 を、起動識別子で `/proc` から探して回収する(`confirm_no_process` が、中間プロセスの
     /// 回収後に呼ぶ。fork はしない。待ちは見つけた子ごとに `reap_timeout` まで)。
+    ///
+    /// mapper は I が fork 前に設定した `LaunchTag` を継承するため、I が期限で殺されて C へ再親付けされても
+    /// 探索対象になる。I は範囲写像の失敗時に mapper を kill せず `R` を報告し、C が I の回収後に同じ探索で回収する。
+    /// mapper が起動する `newuidmap` / `newgidmap`(helper)は exec で `comm` が識別子でなくなるため、mapper は
+    /// 自分のセッションを作り、識別子を持つプロセスを SIGSTOP で止めて(またはゾンビのまま回収せずに)錨とし、
+    /// 「親が錨」か「セッション ID が錨」の子孫を列挙して kill してから錨を kill・回収し、再親付けされた子孫も
+    /// 回収する(helper を残して終了していても帰属を失わない。CORE-2)。
+    /// 停止の確認・列挙に失敗した場合は錨を回収せずに `scan_incomplete` となり、台帳は `Pending` のまま残る
+    /// (fail-closed)。
+    /// 残余: 契約外の回収者(`waitpid(-1)` 等)が錨を回収した場合は帰属を失う(`ContainerChild` の「唯一の回収者」の
+    /// 前提の外)。
     fn rescan(&self, tag: &LaunchTag, reap_timeout: Duration) -> Rescan;
     /// 記録された cgroup の配置のコンテナ cgroup に、プロセスが居ないことを確かめる(居れば止める。`deadline`
     /// まで待つ。別プロセスの残存の確認。#2011)。本番は `cgroups::ensure_no_process_in_recorded`。失敗は code のみ。
@@ -1293,7 +1221,12 @@ struct Spawned {
     pty_master: Option<crate::exec::PtyMaster>,
 }
 
-/// コンテナ ID ごとの起動結果(起動台帳の 1 件。モジュール doc「起動台帳と `confirm_no_process`」)。
+/// コンテナ ID ごとの起動結果(起動台帳の 1 件。CORE-2・REPAIR-5)。
+///
+/// launch の失敗は、起動した全プロセス(中間プロセス I と PID 1)の消滅を確かめられたかを台帳
+/// (上限 `LEDGER_MAX_ENTRIES` 件)に残す。期限内に確かめられなかった事実は、launch の `TraitError` の固定の接尾辞
+/// (`UNCONFIRMED_SUFFIX`)と
+/// `ProcessLauncher::last_launch_may_have_left_process` で伝える。
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 enum LaunchRecord {
@@ -1333,7 +1266,8 @@ enum AdmitError {
     Full,
 }
 
-/// 起動台帳。件数に上限があり、`Pending` は捨てない(捨てると残存を見失う)。
+/// 起動台帳。件数に上限があり、`Pending` は捨てない(捨てると残存を見失う)。プロセス内のメモリのみで、
+/// 再起動をまたがない(別プロセスの残存は記録済みの cgroup で確かめる)。
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 struct Ledger {
@@ -1353,6 +1287,17 @@ impl Ledger {
     /// - 項目が無い(`Handed` は満杯時に追い出される): 未回収なら `Pending` を入れる。回収済みなら何もしない
     /// - それ以外(別の世代の `Handed`・`Clean`・`Pending`・`Settling`)には触れない。再 launch が新しい項目を
     ///   作った後に古いハンドルが drop されても、新しい項目を書き換えない
+    ///
+    /// drop はシグナルも待ちも伴わず、kill と回収は後続の `confirm_no_process` と再 launch の `admit` が期限つきで行う
+    /// (`terminate` に失敗した pasta ラッパーが捨てたハンドルでも、確認つき回復が `Handed` で詰まらない)。
+    /// 生存中のハンドルを捨てると後続の確認・再 launch がその子を止める(所有者のいない子を残したまま二重に
+    /// 起動しないための意図した挙動)。記録済みの cgroup で確かめる経路へ回す案は、台帳優先(#2011)と矛盾し、
+    /// `recorded` が無い構成で詰まりが残るため採らなかった。
+    ///
+    /// 残余: 再 launch の後に古い世代のハンドルを未回収のまま drop した子と、launcher がハンドルより先に drop された
+    /// 場合の子は戻せない。契約外の回収者に回収された子(`Lost`)は確かめようがなく `Pending` のまま残る(fail-closed)。
+    /// `Pending` は追い出されないため、生存中のハンドルを大量に捨てると `LEDGER_MAX_ENTRIES` に達して新しい launch が
+    /// 拒否される。
     fn take_back_dropped(
         &mut self,
         id: &ContainerId,
@@ -1440,6 +1385,7 @@ impl Ledger {
 /// 空なら常に `Ok`。`RootlessSingleId` の写像は `setgroups` を `deny` にするため、非空の指定は適用できず
 /// 黙って落とさずに拒否する。`RootlessSubordinateIds` は全 gid が `gid_map` に含まれる場合だけ許す
 /// (写像外の gid は子の `setgroups` が `EINVAL` になり構造化されない)。メッセージは固定文言で、値を含めない(ERR-1)。
+/// 適用は `check_user_mapped` と同じ削減段が `setgroups(list)` で行い、読み戻す。
 #[cfg(target_os = "linux")]
 fn check_additional_gids_mapped(
     privilege: IsolationPrivilege,
@@ -1473,6 +1419,9 @@ fn check_additional_gids_mapped(
 /// 写像の外の id で `setresuid` すると子で `EINVAL` になり構造化されないため、ここで `FailedPrecondition` の
 /// 固定文言にする。`RootlessSingleId` は 0 だけが写る(0/0 以外は拒否)。`RootlessSubordinateIds` は
 /// `ranges`(uid の写像, gid の写像)が対象の id を含む場合だけ許す。`RootfulHostRoot` は launcher が別途拒否する。
+/// 照合した uid・gid は capability 削減段が既存の資格情報の切り替えで適用する。名前形式の `User` の解決は未対応。
+/// `process.cwd`(OCI-1・TASK-29)は子が pivot 直後に fd 起点・symlink 非追従で適用する(symlink を含む cwd は追従せず拒否。
+/// Docker/runc と異なる)。
 #[cfg(target_os = "linux")]
 fn check_user_mapped(
     privilege: IsolationPrivilege,
@@ -1558,7 +1507,7 @@ struct Inner {
     cgroup_join_source: Option<JoinSource>,
     /// cgroup 連鎖で書いた `linux.resources`(`ProductionLauncherBuilder::applied_resource_limits`)。
     applied_resources: Option<LinuxResourceLimits>,
-    /// 起動オプション(`ProductionLauncherBuilder::launch_options`。`None` は従来どおりの既定。SUP-12・#2625)。
+    /// 起動オプション(`ProductionLauncherBuilder::launch_options`。`None` は既定。SUP-12)。
     launch_options: Option<LaunchOptions>,
     /// ERRNO 側の拒否の届け方(`ProductionLauncherBuilder::seccomp_errno_delivery`。既定 `Errno`。SEC-4・#2025)。
     seccomp_delivery: crate::seccomp::ErrnoDelivery,
@@ -1633,6 +1582,18 @@ impl Inner {
         self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// 起動の入口。呼び出しスレッドで直接呼ぶ(REPAIR-5・CORE-1)。
+    ///
+    /// - スレッド: fork は呼び出しプロセスが単一スレッドであることを要求するため、start は別スレッドを作らず
+    ///   直接呼ぶ(`launch_mode` は `SelfBounded`)。複数スレッドの呼び出しは副作用なしで `FailedPrecondition`。
+    ///   supervisor は準備の作業スレッドを `join` してから入口スレッドで呼ぶ。restart の再 launch は常駐スレッドを
+    ///   止めてから呼び、残っていれば拒否する(`RelaunchFailed`・fail-closed)。
+    /// - 時間: 上限は `timeout` から導く単一の期限(中間プロセスの報告・pivot 前段の状態)と、失敗後の後始末の
+    ///   固定上限で、戻りは `timeout` ＋後始末の上限以内。
+    /// - `RootlessSubordinateIds`: 中間プロセス I が `newuidmap` / `newgidmap` の応答を最大 `2 × helper_timeout + 1` 秒待つため、
+    ///   `timeout` がこれより短いと C が I を SIGKILL して起動は失敗する(fail-closed)。
+    ///   mapper の fork は stdio を flush しない版を使う(I は C のバッファの複製で、flush は二重出力と無期限の待ちを
+    ///   招くため)。
     fn launch(
         &self,
         spec: &LaunchSpec,
@@ -1696,6 +1657,26 @@ impl Inner {
         }
     }
 
+    /// 検査済みの起動。入力の食い違いは fork の前に拒否し、期限は入口で 1 回だけ取る(REPAIR-5・SEC-4)。
+    ///
+    /// - bind mount(`LaunchSpec::bind_mounts`): fork 前に tmpfs・注入ディレクトリとの重なりを検査して `PrePivotSetup.binds` へ渡し、
+    ///   restart の再 launch でも同じ集合を使う。`ro` の bind は、Landlock のルール生成へ検証済みの集合を渡すため root が
+    ///   書き込み可能でも受ける(書き込みの禁止は載せた bind の VFS の読み取り専用属性が担い、Landlock の側は
+    ///   `ShadowBacking::ReadOnlyBind` として記録するだけ。CORE-5)。`root.readonly=true` なら記録も要らず `ro` で適用される。
+    /// - `/sys`(`LaunchSpec::sysfs_mount`): `PrePivotSetup.sysfs` へ渡し、restart の再 launch でも同じ指定を使う。方式(新しい sysfs
+    ///   か、ホストの `/sys` の読み取り専用 rbind か)は pivot 前段が user namespace から事前に決める。start 経路は user
+    ///   namespace を必須とするため、実際には rbind になる。
+    /// - pod の namespace への join(CRI-2・CORE-3・SEC-1・SEC-5): `LaunchSpec::namespace_join`(start が fd に固定し、親子関係・
+    ///   作成者 uid・種別を検証済み)があると、中間プロセスは user と ipc の namespace を作らずに `setns` で参加し
+    ///   (`exec::isolate_join`)、参加先の `/proc/self/{uid,gid}_map` が権限モデルの期待する写像と完全一致することを
+    ///   確かめてから、参加しない残り(pid・mount・uts)を `unshare` する。`--ipc=host` との併用は `InvalidArgument`。
+    ///   pid namespace へ参加する起動(`NamespaceJoin::pid_identity`)は、pin 時の素性が起動オプションの `pid_target` と
+    ///   一致し対象が生きていることを fork の前に確かめ(restart の再 launch のたびに)、素性を分離の記録(`with_pod_pid_ns`)
+    ///   へ残す。init はその素性を PID 1 の証跡の代わりに照合する。
+    /// - pod の共有 `/dev/shm`(`LaunchOptions::with_pod_shm`): start が固定した `pinned_pod_shm` と起動オプションの有無・素性が
+    ///   食い違えば `FailedPrecondition`(ラッパーの転送漏れで共有が黙って外れない)。あれば子へ渡す tmpfs 集合から既定の
+    ///   `/dev/shm` の件だけを除く(init が保持役の tmpfs の複製を載せる。`exec::pod_shm`)。Landlock の暗黙規則・bind との
+    ///   重なりの検査は元の集合のまま。本番の指定元(cri・plugin-cri)の配線は #4823。
     fn launch_checked(
         &self,
         spec: &LaunchSpec,
@@ -1770,7 +1751,7 @@ impl Inner {
             target.ensure_alive()?;
         }
         // 端末つき起動と stdin Pipe の併用は拒否する。pty 割り当て後に fd 0 が slave へ置き換わるため、取り出した書き込み端は
-        // 接続先のない pipe になり EPIPE で init に届かない。fork の前(副作用なし)に断る(CRI-6・SUP-7・SEC-1・#4069・#4070)。
+        // 接続先のない pipe になり EPIPE で init に届かない。fork の前(副作用なし)に断る(CRI-6・SUP-7・SEC-1)。
         // tty の入力は pty の master 側(`take_pty_master`)へ書く。
         if spec.terminal() && options.stdin() == LaunchStdinMode::Pipe {
             return Err(TraitError::new(
@@ -1800,7 +1781,7 @@ impl Inner {
         } else {
             options.tmpfs()
         };
-        // tmpfs と注入を fork 前に確定し、bind の宛先との重なりをここで検査する(三者の集合が揃う場所。#1654・#1915・#2625)。
+        // tmpfs と注入を fork 前に確定し、bind の宛先との重なりをここで検査する(三者の集合が揃う場所)。
         let inject = (!options.inject().is_empty()).then(|| options.inject());
         let binds = (!spec.bind_mounts().is_empty()).then(|| spec.bind_mounts());
         if let Some(binds) = binds
@@ -1820,10 +1801,10 @@ impl Inner {
             );
             return Err(TraitError::new(code, message));
         }
-        // Landlock は必須。ABI 不足・生成失敗は起動を拒否し、Landlock 無しで続けない(CORE-5・#1314)。
+        // Landlock は必須。ABI 不足・生成失敗は起動を拒否し、Landlock 無しで続けない(CORE-5)。
         // 利用者指定の tmpfs(暗黙の `/dev/shm` を除く)は `mounts[]` とは別枠で Landlock のルールにも載せる。載せないと
         // 読み取り専用 root 配下の `--tmpfs /run` が EACCES になる。`ro` の tmpfs はルール生成側が除外する
-        // (SUP-12・#2625)。
+        // (SUP-12)。
         let user_tmpfs: Vec<super::config::OciMount> = tmpfs
             .mounts()
             .iter()
@@ -1869,9 +1850,9 @@ impl Inner {
             egid,
         )?);
         // `process.capabilities` の drop を解釈した許可集合（OCI 既定の部分集合）。launch の削減段へ渡し、同じ値を
-        // 分離の記録へ添えて exec の再適用が launch より広い集合を与えないようにする(SEC-1・CRI-2・#2666)。
-        // 起動オプションの `--cap-drop` はここで重ねる(CLI-1・#2775)。狭めた同じ値を段と記録の両方へ渡す。
-        // `--cap-add` は drop の後に config.json 由来の集合の中でだけ戻す(超える要素は拒否。CLI-1・SEC-1・#4794)。
+        // 分離の記録へ添えて exec の再適用が launch より広い集合を与えないようにする(SEC-1・CRI-2)。
+        // 起動オプションの `--cap-drop` はここで重ねる(CLI-1)。狭めた同じ値を段と記録の両方へ渡す。
+        // `--cap-add` は drop の後に config.json 由来の集合の中でだけ戻す(超える要素は拒否。CLI-1・SEC-1)。
         let base = spec.config().capabilities();
         let capabilities = base
             .without(options.capability_drop())
@@ -1936,11 +1917,12 @@ impl Inner {
                 )
             })?;
         // tmpfs と注入は上で確定済み(bind の宛先との重なりも検査済み)。ここでは tmpfs の config の保護パスとの重なりだけを見る。
-        // 子の `run_pre_pivot` の検査は多重防御として残す。CORE-5・SUP-12・#1654・#1915・#2625。
+        // 子の `run_pre_pivot` の検査は多重防御として残す。CORE-5・SUP-12。
         // pod の共有 `/dev/shm` を載せる起動は、既定の `/dev/shm` の tmpfs の件だけを子の集合から除く(init が複製を載せる)。
         // 重なりの検査・Landlock の暗黙規則・利用者 tmpfs は元の集合のまま(暗黙の `/dev/shm` の規則は `All` のまま)。
         // 既定と違う定義・`--ipc=host`・配下の tmpfs は `without_default_dev_shm` が `InvalidArgument` で拒否する。
-        // 宛先 `/dev/shm` の bind との併用は上で `OverlapsTmpfs` で拒否済みで、子の `check_no_bind_at_dev_shm` が多重防御として再検査する(#4888)。
+        // 宛先 `/dev/shm` の bind との併用は上で `OverlapsTmpfs` で拒否済みで、
+        // 子の `check_no_bind_at_dev_shm` が多重防御として再検査する。
         let child_tmpfs_owned;
         let child_tmpfs = if spec.pinned_pod_shm().is_some() {
             child_tmpfs_owned = tmpfs.without_default_dev_shm()?;
@@ -2328,14 +2310,20 @@ impl Inner {
         })
     }
 
-    /// 台帳にある ID は台帳で判定し、台帳に無い ID だけ記録済みの cgroup で確かめる(#2011・CORE-2・SEC-1)。
+    /// 台帳にある ID は台帳で判定し、台帳に無い ID だけ記録済みの cgroup で確かめる(CORE-2・SEC-1)。
     ///
     /// 台帳に無い ID は、このプロセスでは launch を始めていない(回復は `StartReservation` と `BundleLock` で
     /// launch と排他される)ので、残存は別プロセス(クラッシュした supervisor)が起動したものである。`recorded` が
-    /// 無ければ従来どおり `FailedPrecondition`。cgroup の問い合わせの失敗は code だけを保った固定文言にする
+    /// 無ければ `FailedPrecondition`。cgroup の問い合わせの失敗は code だけを保った固定文言にする
     /// (パス・errno を載せない)。待ちは `timeout`(上限つき)から作る単一の期限で打ち切る(REPAIR-5)。
-    /// 成功の内訳は [`Self::confirm_no_process_recorded_detailed`] が返す(回復の構造化ログへ載せる。#2245・REPAIR-4)。
+    /// 成功の内訳は [`Self::confirm_no_process_recorded_detailed`] が返す(回復の構造化ログへ載せる。REPAIR-4)。
     /// 本メソッドは内訳を捨てるだけで、判定の経路は detailed に 1 本化している。
+    ///
+    /// `recover_interrupted_start` が渡す状態記録の cgroup の配置(`StateRecord::cgroup`)から、コンテナ cgroup `fc-<id>@<instance>` を
+    /// `cgroups::ensure_no_process_in_recorded` で特定する(ID だけからパスを組み立てない。照合の規則は
+    /// `RecordedCgroupScope::open` と同じ)。cgroup が無ければ(空でない cgroup は消えないので)居ない、空なら居ない、
+    /// 居れば `cgroup.kill` で止めて期限内に `populated 0` を確かめて `Ok`。配置が無い・スコープを検証できない・
+    /// 読めない・`cgroup.kill` が無い・期限切れは `Ok` にしない(fail-closed)。
     fn confirm_no_process_recorded(
         &self,
         id: &ContainerId,
@@ -2347,7 +2335,7 @@ impl Inner {
     }
 
     /// 台帳にある ID は台帳で判定し(`LaunchLedger`)、台帳に無い ID だけ記録済みの cgroup で確かめる
-    /// (`RecordedCgroup`。#2011・#2245)。
+    /// (`RecordedCgroup`)。
     fn confirm_no_process_recorded_detailed(
         &self,
         id: &ContainerId,
@@ -2378,6 +2366,16 @@ impl Inner {
     }
 
     /// `id` の起動が、この launcher が起動した範囲で生存プロセスを残していないことを確認する(CORE-2・REPAIR-5)。
+    ///
+    /// - `Ok`: 台帳が `Clean` のときだけ。回収前の `Handed`・確かめられない `Pending` は `Ok` にしない。
+    /// - `Pending`: 期限内に再回収(I → PID 1 の順。PID 1 は I の回収後でないと C の子にならない)と再探索を試みる。
+    ///   待ちの間は `Pending` を台帳から取り出し(記録は `Settling`)、台帳の Mutex を解放するため、
+    ///   他コンテナの launch は待たされない。
+    /// - エラー: 台帳に無い ID は `FailedPrecondition`(別プロセスの残存は `confirm_no_process_recorded` が確かめる)。
+    ///   同じ ID への並行な確認・launch は拒否する。`Pending` の ID への再 launch は、
+    ///   再回収を試みても確かめられなければ fork 前に拒否する。
+    /// - 残余: 記録が無い場合と、コンテナ内のプロセスが cgroup の外へ移った場合(検出できない。delete と同じ限界)。
+    ///   成功の内訳は `confirm_no_process_recorded_detailed` が返す(REPAIR-4)。
     fn confirm_no_process(&self, id: &ContainerId, timeout: Duration) -> Result<(), TraitError> {
         let deadline = Instant::now() + timeout.min(CONFIRM_TIMEOUT_MAX);
         // Pending を台帳から取り出して Mutex を解放してから待つ(待ちの間、他コンテナの launch を止めない)。
@@ -2467,9 +2465,9 @@ fn entrypoint_of(spec: &LaunchSpec, env: &[String]) -> Result<Entrypoint, TraitE
     let first = spec.args().first().ok_or_else(|| {
         TraitError::new(ErrorCode::InvalidArgument, "process.args must not be empty")
     })?;
-    // `/` で始まれば絶対パス。`/` を含まない名前は pivot 後に `process.env` の `PATH` で解決する(OCI-1・#2314。
+    // `/` で始まれば絶対パス。`/` を含まない名前は pivot 後に `process.env` の `PATH` で解決する(OCI-1。
     // runtime-spec は `args[0]` を `execvp` の file と同じ意味とする)。`/` を含む相対パスは `PATH` を引かず、
-    // pivot と cwd の適用後に cwd 起点で解決する(OCI-1・OCI-4・#2432。`..` は `cwd_relative` が拒否)。
+    // pivot と cwd の適用後に cwd 起点で解決する(OCI-1・OCI-4。`..` は `cwd_relative` が拒否)。
     let built = if first.starts_with('/') {
         Entrypoint::new(first, spec.args(), env)
     } else if first.contains('/') {
@@ -2495,7 +2493,7 @@ fn isolation_config_of(
         ));
     }
     // Loopback の netns は pod の join と組み合わせない。`isolate_join` が `Net` を unshare すると、pod の中で共有されない
-    // netns で黙って動くため(fail-closed。NET-6・CRI-2・SEC-1。#3064・#2675)。
+    // netns で黙って動くため(fail-closed。NET-6・CRI-2・SEC-1)。
     if spec.namespace_join().is_some() && spec.network() == EffectiveNetwork::NewLoopback {
         return Err(TraitError::new(
             ErrorCode::InvalidArgument,
@@ -2540,9 +2538,9 @@ fn isolation_config_of(
             // 固定した fd へ参加する。`Net` を集合に入れると unshare で別の netns を作ってしまう。NET-1・#3069)。
             NamespaceKind::Network if spec.network() == EffectiveNetwork::PinnedJoined => continue,
             // path 付きの network エントリで実効が `PodJoined` なら、集合には含めるが作らない(中間プロセスが
-            // `NamespaceJoin` の fd へ参加する。`User`・`Ipc` と同じ。#2872)。
+            // `NamespaceJoin` の fd へ参加する。`User`・`Ipc` と同じ)。
             // path 無しの network エントリで実効が `NewLoopback` なら、新しい netns を作る(中間プロセスが `lo` を up にする。
-            // NET-6・#3064)。
+            // NET-6)。
             NamespaceKind::Network => Namespace::Net,
             NamespaceKind::Pid => Namespace::Pid,
             NamespaceKind::Mount => Namespace::Mount,
@@ -2597,8 +2595,8 @@ impl LaunchOps for RealOps {
         let ruleset = crate::exec::landlock_ruleset_from_config_with_dev(
             config, user_tmpfs, implicit, binds,
         )?;
-        // ABI 7 未満ではカーネル監査へ拒否を残せない。縮退を構造化ログに出して続行する（SEC-4・#2026）。
-        // 縮退の拒否(厳格モード)と 3 か所への表示は `Inner::assess_audit_coverage`（#2027）。送れなくても起動の可否は変えない。
+        // ABI 7 未満ではカーネル監査へ拒否を残せない。縮退を構造化ログに出して続行する（SEC-4）。
+        // 縮退の拒否(厳格モード)と 3 か所への表示は `Inner::assess_audit_coverage`。送れなくても起動の可否は変えない。
         if let Some(line) = ruleset.audit_mode().log_line() {
             let _ = crate::exec::emit_diagnostic_line(&line);
         }
@@ -2629,9 +2627,9 @@ impl LaunchOps for RealOps {
             ))
         };
         // euid 0 の写像は計画の段階で拒否される(`HostRootIdentityMapping`。SEC-5)。
-        // 単一 ID は自 egid をコンテナ内 0 へ写す写像、範囲写像は解決済みの subuid / subgid 写像(CORE-6・#2009)。
+        // 単一 ID は自 egid をコンテナ内 0 へ写す写像、範囲写像は解決済みの subuid / subgid 写像(CORE-6)。
         // どちらも devpts の gid= の決定元になる gid 写像を併せて得る。
-        // `rslave` の bind を求める起動だけ、中間プロセス側の `/` を slave にして master 関係を残す(OCI-4・CRI-2・#2669)。
+        // `rslave` の bind を求める起動だけ、中間プロセス側の `/` を slave にして master 関係を残す(OCI-4・CRI-2)。
         let host_slave = input.spec.bind_mounts().has_host_slave();
         let single_plan;
         let single_gid;
@@ -2699,8 +2697,7 @@ impl LaunchOps for RealOps {
             },
             status: None,
             working_dir: Some(input.spec.working_dir()),
-            // config の `root.readonly` と `--read-only` の OR（launcher が 1 回だけ計算した実効値。外す・緩める入口ではない。
-            // #2767・#2828）。
+            // config の `root.readonly` と `--read-only` の OR（launcher が 1 回だけ計算した実効値。外す・緩める入口ではない）。
             root_readonly: input.root_readonly,
             // pod の pid ns へ参加する init は、pin 時の素性で PID 1 の証跡の代わりに照合する（#4812）。
             joined_pid_ns: input
@@ -2755,7 +2752,7 @@ impl LaunchOps for RealOps {
 /// 計画の拒否 `e` を、親の監査へ 1 件記録した起動失敗にする(SEC-1・SEC-4・#2130)。
 ///
 /// `spawn` の `plan()` / `plan_rootless_subordinate()` の失敗だけが使う。fork 前の拒否のため回収する子は無い
-/// (`clean`)。違反なしのエラー・`PlanRejected` 以外は記録せず `not_applicable`(従来どおり)。
+/// (`clean`)。違反なしのエラー・`PlanRejected` 以外は記録せず `not_applicable`。
 #[cfg(target_os = "linux")]
 fn plan_rejected(e: ExecError, audit: LaunchAudit<'_>) -> Box<PreparedLaunchFailure> {
     Box::new(PreparedLaunchFailure::clean(
@@ -3182,7 +3179,7 @@ mod tests {
         spec_with_root_readonly(name, false, linux_extra, mounts, args, env, user)
     }
 
-    /// `root.readonly` を選べる組み立て(#2714)。`start` は #2767 から `root.readonly=true` を受けるため、
+    /// `root.readonly` を選べる組み立て。`start` は `root.readonly=true` を受けるため、
     /// `start` を通しても同じ spec になる。Landlock のルールが読み取り専用 root でどうなるかの単体照合に使う。
     fn spec_with_root_readonly(
         name: &str,
@@ -3197,7 +3194,7 @@ mod tests {
         use super::super::launch::RootfsDir;
         use crate::traits::ContainerId;
         // pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う。fd で pin した後は関数の終わりで消える
-        // （従来も終わりで消していた）。#3434・REPAIR-12。
+        // （REPAIR-12）。
         let (_scratch, dir) =
             crate::test_support::scratch_child(&format!("fandhe-launcher-{name}"), "d");
         std::fs::create_dir_all(dir.join("rootfs")).unwrap();
@@ -3252,9 +3249,9 @@ mod tests {
         )
     }
 
-    /// OCI-1（#2314）: `entrypoint_of` は名前だけの `args[0]` を `PATH` 探索の対象にし、絶対パスは従来どおり、
+    /// OCI-1: `entrypoint_of` は名前だけの `args[0]` を `PATH` 探索の対象にし、絶対パスはそのまま、
     /// `PATH` が無い名前と `..` を含む相対パスは `InvalidArgument` で拒否し、`/` を含む相対パスは cwd 起点の
-    /// 解決の対象にする(#2432)。
+    /// 解決の対象にする。
     #[test]
     fn oci1_entrypoint_of_bare_name_search_and_rejections() {
         let ok = |args: &[&str], env: &[&str]| {
@@ -3508,7 +3505,7 @@ mod tests {
         }
     }
 
-    /// SUP-6・OCI-4(#2007・#1915): bind mount の分も同じ ruleset から記録に入る。
+    /// SUP-6・OCI-4: bind mount の分も同じ ruleset から記録に入る。
     #[test]
     fn oci4_sup6_launch_isolation_includes_bind_mounts() {
         use crate::launch_isolation::RecordedTarget;
@@ -4462,7 +4459,7 @@ mod tests {
         )
     }
 
-    /// CORE-2(#2011): 台帳に無い ID は、記録された配置が無ければ従来どおり `FailedPrecondition` で、cgroup の
+    /// CORE-2(#2011): 台帳に無い ID は、記録された配置が無ければ `FailedPrecondition` で、cgroup の
     /// 継ぎ目を呼ばない。ID だけからパスを組み立てない。
     #[test]
     fn core2_issue2011_unknown_id_without_record_is_refused() {
@@ -4642,7 +4639,7 @@ mod tests {
             .expect("second confirm sees Clean");
     }
 
-    /// #3432: 台帳に ID がある限り、記録済みの配置があっても台帳で判定する(cgroup の継ぎ目は呼ばない。#2011)。
+    /// 台帳に ID がある限り、記録済みの配置があっても台帳で判定する(cgroup の継ぎ目は呼ばない)。
     #[test]
     fn core2_issue3432_recorded_confirm_uses_ledger_after_drop() {
         let spec = spec_for("dropped-recorded", serde_json::json!({}));
@@ -4940,7 +4937,7 @@ mod tests {
         LaunchOptions::new(tmpfs, set, LaunchIpcMode::Private).expect("options")
     }
 
-    /// SUP-12・CORE-5(#2625): 起動オプション未指定は従来どおり(`/dev/shm` のみ・注入なし・IPC あり・All)。
+    /// SUP-12・CORE-5(#2625): 起動オプション未指定は既定(`/dev/shm` のみ・注入なし・IPC あり・All)。
     #[test]
     fn sup12_default_launch_keeps_current_behavior() {
         let spec = spec_for("opts-default", serde_json::json!({}));
@@ -5681,7 +5678,8 @@ mod tests {
     }
 
     /// CRI-2・CORE-3・SEC-1（#4822）: pod の共有 `/dev/shm` ありの launch は、子へ渡す tmpfs 集合から既定の `/dev/shm` だけを
-    /// 除く（他の件は残る）。Landlock の暗黙規則は元の集合から導いたまま（`/dev/shm` を含む `All`）。なしは従来どおり
+    /// 除く（他の件は残る）。Landlock の暗黙規則は元の集合から導いたまま（`/dev/shm` を含む `All`）。
+    /// なしは元の集合のまま
     /// `["/dev/shm"]`（`oci4_launch_passes_no_binds_when_mounts_are_empty`）。restart 相当の 2 回目も同じ。
     #[test]
     fn cri2_4822_pod_shm_removes_only_the_default_dev_shm_from_the_child_tmpfs() {
@@ -6098,7 +6096,7 @@ mod tests {
         assert!(!ev.lock().unwrap().iter().any(|e| e.starts_with("spawn")));
     }
 
-    /// CRI-6・SUP-7・SEC-1(#4069・#4070): 端末つき spec と stdin Pipe の併用は fork の前に `InvalidArgument` で断る。
+    /// CRI-6・SUP-7・SEC-1: 端末つき spec と stdin Pipe の併用は fork の前に `InvalidArgument` で断る。
     #[test]
     fn cri6_4069_launch_rejects_terminal_with_stdin_pipe() {
         let ev = events();
@@ -6353,7 +6351,7 @@ mod tests {
     }
 
     /// NET-12・SEC-1(#1872): `etc_files` の指定は、状態ルートが無い・生成物が無い・`/etc` の bind と重なる構成を
-    /// spawn の前に拒否し、生成済みなら通る。指定しない launch は従来どおり(A6)。
+    /// spawn の前に拒否し、生成済みなら通る。指定しない launch は変わらない(A6)。
     #[test]
     fn net12_etc_files_are_verified_before_spawn() {
         use crate::etc_files::{EtcFileKind, EtcFileSelection, create_etc_files};
@@ -6419,7 +6417,7 @@ mod tests {
         assert_eq!(spawned, 1);
         p.terminate(Duration::from_secs(5)).expect("terminate");
 
-        // 指定しない launch は状態ルートの有無に関わらず従来どおり。
+        // 指定しない launch は状態ルートの有無に関わらず変わらない。
         let spec = spec_for("etc-none", serde_json::json!({}));
         let (r, spawned) = launch(&spec, LaunchOptions::try_default().expect("default"));
         let p = r.expect("launched without etc files");
@@ -6727,7 +6725,7 @@ mod tests {
         assert_eq!(failure.rejection.error, original);
     }
 
-    /// SEC-4・#2130: 違反でないエラー(システムエラー)は記録せず `NotApplicable`(従来どおり)。
+    /// SEC-4・#2130: 違反でないエラー(システムエラー)は記録せず `NotApplicable`。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec4_2130_non_violation_plan_error_is_not_recorded() {

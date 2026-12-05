@@ -1,54 +1,14 @@
-//! WSL2 検出の結合試験（`tests/wsl2_detect.rs`。TASK-67.3・WIN-1・REPAIR-5・REPAIR-12）と virtiofs 共有
-//! マウントの結合試験（`tests/wsl2_mount.rs`。TASK-67.4・WIN-2）が `wsl.exe` の代わりに起動する偽の実行ファイル。
+//! 偽の `wsl.exe`。WSL2 検出の結合試験（`tests/wsl2_detect.rs`。TASK-67.3・WIN-1・REPAIR-5・REPAIR-12）と virtiofs
+//! 共有マウントの結合試験（`tests/wsl2_mount.rs`。TASK-67.4・WIN-2）が、代わりに起動するテスト専用の実行ファイル。
 //!
-//! これはテスト専用の道具であり、本物の `wsl.exe` の出力を保証するものではない（REPAIR-3。出力例は
-//! 解析器のユニットテストと同じく模したもので、実機との一致は #353・#1629 の実機記録で確かめる。追跡は #3137。REPAIR-3）。専用 feature
-//! `wsl2-test-support` でのみビルドされ、リリース成果物には入らない。
+//! 本物の `wsl.exe` の出力を保証しない（REPAIR-3。出力例は解析器のユニットテストと同じく模したもので、実機との
+//! 一致は #353・#1629 の実機記録で確かめる。追跡は #3137）。専用 feature `wsl2-test-support` でのみビルドされ、
+//! リリース成果物には入らない。
 //!
-//! # 振る舞いの選び方
-//!
-//! 被試験側は固定の引数（`--version` / `-l -v`）と環境変数 `WSL_UTF8=1` しか渡さないため、振る舞い
-//! （モード）は実行ファイル名 `fake_wsl-<mode>`（Windows は `.exe` 付き）から決める。結合試験は本 bin を
-//! モードごとの名前でリンク（またはコピー）して渡す。
-//!
-//! - 引数が `--version` / `-l -v` 以外、または `WSL_UTF8` が `1` でなければ終了コード 64 / 65
-//!   （被試験側が引数・環境変数を正しく渡していることの確認）
-//! - 未知のモードは終了コード 2
-//!
-//! | モード | `--version` | `-l -v` |
-//! | ---- | ---- | ---- |
-//! | `ok` | 英語のバージョン（0） | 英語の一覧（0） |
-//! | `utf16` | UTF-16LE（BOM 付き）のバージョン（0） | UTF-16LE（BOM 付き）の日本語の一覧（0） |
-//! | `nodistro` | 英語のバージョン（0） | 0 件の案内文と `WSL_E_DEFAULT_DISTRO_NOT_FOUND`（1） |
-//! | `v1only` | 英語のバージョン（0） | WSL1 のディストリのみ（0） |
-//! | `disabled` | `WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED`（1） | 同左（1） |
-//! | `denied` | `E_ACCESSDENIED`（1） | 同左（1） |
-//! | `garbage` | 未知の形式（0） | 未知の形式（0） |
-//! | `hang` | 60 秒眠る | 60 秒眠る |
-//! | `flood` | 128 KiB を出力（0） | 同左（0） |
-//!
-//! # マウント系モード（`mount_ok` / `mount_9p` / `mount_9p_unset` / `mount_9p_applied` / `mount_9p_launch` / `mount_launch` / `mount_unset` / `mount_slow` / `mount_recover` / `mount_recover_other` / `mount_recover_legacy` / `mount_recover_slow`）
-//!
-//! `--version` / `-l -v` は `ok` と同じ。`mount_slow` だけは `--version` と、共有マウントが 1 件も無い状態での
-//! `cat /proc/self/mountinfo`（準備の最初の読み取り）の応答前に [`SLOW_STEP`] だけ眠る（検出と準備が 1 つの合計期限を共有することの確認用。REPAIR-5）。加えて `--distribution Ubuntu --user root --exec <コマンド>` を受け付け、
-//! ゲストのマウント表を実行ファイルと同じ場所の `<実行ファイル名>.state`（行ごとに `ID<TAB>マウント先<TAB>
-//! オプション<TAB>fstype`）に保持して、呼び出しをまたいで状態を持つ。状態ファイルが無ければ `/`（ID 1・ext4）
-//! だけの表から始める。結合試験はモードごとに別の状態ファイルを使い、開始時に削除して初期化する。
-//! ゲスト内の所有の記録（`/run/fandhe/<nonce>` の模擬）は同じ場所の `<実行ファイル名>.records`（行ごとに
-//! `nonce<TAB>ID<TAB>マウント先<TAB>コンテナ ID`）に保持する。プロセスをまたいで残るので、別プロセスからの
-//! コンテナ ID による回収（#1412）の結合試験に使える。`mount_recover_slow` だけは、記録の検索（#1412）と
-//! すべての `cat /proc/self/mountinfo` の応答前に [`SLOW_STEP`] だけ眠る（検索・mountinfo・umount が 1 つの合計期限を
-//! 共有することの確認用。REPAIR-5）。
-//!
-//! | コマンド | 振る舞い |
-//! | ---- | ---- |
-//! | `cat /proc/self/mountinfo` | マウント表を mountinfo 形式で出力（0） |
-//! | `sh -c <検証込み mount スクリプト> sh <ホスト> <名前> <オプション> <nonce> <コンテナ ID>` | `/mnt/fandhe/<名前>` に新しい ID でマウントを積み、その ID を出力する（`mount_9p*` は fstype `9p`、他は `virtiofs`。0。9P フォールバックの結合試験が並列でも状態ファイルが衝突しないよう別名のモードを持つ）。あわせて記録（nonce・ID・マウント先・コンテナ ID）を残す |
-//! | `sh -c <ID 照合付き umount スクリプト> sh <マウント先> <ID> <nonce>` | 最上位の ID が一致すれば外す（0）。その nonce の記録も消す。不一致は 203（実機の UMOUNT_SCRIPT はパス解決先の `mnt_id` の不一致で 214 も返すが、偽 `wsl.exe` は返さない） |
-//! | `sh -c <記録の検索スクリプト> sh <コンテナ ID>` | コンテナ ID が一致する記録を `rec <nonce> <ID> <マウント先>` の行で出力する（0） |
-//!
-//! スクリプト本文はゲストのシェルで解釈せず、`mount -t drvfs` / `umount "$1"` を含むかだけを確かめる
-//! （本文の振る舞いはユニットテストの模擬ゲストと実機確認 #353 の担当）。
+//! 被試験側は固定の引数（`--version` / `-l -v`）と環境変数 `WSL_UTF8=1` しか渡さないため、振る舞い（モード）は
+//! 実行ファイル名 `fake_wsl-<mode>`（Windows は `.exe` 付き）から決める。結合試験は本 bin をモードごとの名前で
+//! リンク（またはコピー）して渡す。モードごとの応答は `main` の doc、マウント系モードのゲスト内コマンドは
+//! `guest_exec` の doc、マウント表と記録の保持は `load_state`・`load_records` の doc。
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -63,8 +23,7 @@ const NO_DISTRO: &str = "Windows Subsystem for Linux has no installed distributi
 const DISABLED: &str = "The Windows Subsystem for Linux optional component is not enabled.\r\nError code: Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED\r\n";
 const DENIED: &str = "Access is denied.\r\nError code: Wsl/Service/E_ACCESSDENIED\r\n";
 
-/// `mount_slow` モードが `--version` と最初の mountinfo の応答前に眠る時間（`tests/wsl2_mount.rs` の期限はこの値を
-/// 前提にしている）。
+/// `mount_slow`・`mount_recover_slow` モードが応答前に眠る時間（`tests/wsl2_mount.rs` の期限はこの値を前提にしている）。
 const SLOW_STEP: Duration = Duration::from_millis(600);
 
 /// 呼び出された引数の種類。
@@ -85,6 +44,9 @@ fn records_path() -> Option<std::path::PathBuf> {
     Some(std::env::current_exe().ok()?.with_extension("records"))
 }
 
+/// ゲスト内の所有の記録（`/run/fandhe/<nonce>` の模擬）を `<実行ファイル名>.records`（実行ファイルと同じ場所。
+/// 行ごとに `nonce<TAB>ID<TAB>マウント先<TAB>コンテナ ID`）から読む。プロセスをまたいで残るので、別プロセスからの
+/// コンテナ ID による回収の結合試験に使える。
 fn load_records() -> Option<Vec<RecordRow>> {
     let Ok(text) = std::fs::read_to_string(records_path()?) else {
         return Some(Vec::new());
@@ -114,6 +76,9 @@ fn state_path() -> Option<std::path::PathBuf> {
     Some(std::env::current_exe().ok()?.with_extension("state"))
 }
 
+/// ゲストのマウント表を `<実行ファイル名>.state`（実行ファイルと同じ場所。行ごとに `ID<TAB>マウント先<TAB>
+/// オプション<TAB>fstype`）から読む。無ければ `/`（ID 1・ext4）だけの表から始める。結合試験はモードごとに別の
+/// 状態ファイルを使い、開始時に削除して初期化する。
 fn load_state() -> Option<Vec<MountRow>> {
     let path = state_path()?;
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -140,7 +105,25 @@ fn save_state(rows: &[MountRow]) -> Option<()> {
     std::fs::write(state_path()?, text).ok()
 }
 
-/// マウント系モードのゲスト内コマンドを模擬する。
+/// マウント系モード（`mount_*`）のゲスト内コマンド（`--exec` の引数）を、呼び出しをまたぐ状態つきで模擬する。
+///
+/// - `cat /proc/self/mountinfo`: マウント表を mountinfo 形式で出力（0）。`mount_slow` は共有マウントが 1 件も無い
+///   状態の最初の読み取り、`mount_recover_slow` はすべての読み取りと記録の検索の応答前に `SLOW_STEP` 眠る
+///   （検出と準備、または検索・mountinfo・umount が 1 つの合計期限を共有することの確認用。REPAIR-5）。
+/// - `sh -c <検証込み mount スクリプト> sh <ホスト> <名前> <オプション> <nonce> <コンテナ ID>`: `/mnt/fandhe/<名前>` に
+///   新しい ID でマウントを積み、その ID を出力する（0）。fstype は `mount_9p*` が `9p`、他は `virtiofs`（9P
+///   フォールバックの結合試験が並列でも状態ファイルが衝突しないよう別名のモードを持つ）。記録（nonce・ID・
+///   マウント先・コンテナ ID）も残す。
+/// - `sh -c <ID 照合付き umount スクリプト> sh <マウント先> <ID> <nonce>`: 最上位の ID が一致すれば外し（0）、その
+///   nonce の記録も消す。不一致は 203（実機の UMOUNT_SCRIPT はパス解決先の `mnt_id` の不一致で 214 も返すが、
+///   偽 `wsl.exe` は返さない）。`mount_recover_ro_run` は `/run` が読み取り専用の模擬で、外せるが記録を消せず 213。
+/// - `sh -c <記録の消去スクリプト> sh <nonce>`: `mount_recover_ro_run` だけ 213（記録を消せない）。
+/// - `sh -c <記録の検索スクリプト> sh <コンテナ ID>`: コンテナ ID が一致する記録を `rec <nonce> <ID> <マウント先>` の
+///   行で出力する（0）。所有者欄が `@legacy`（旧形式 1 行の記録）・`@bad`（壊れた記録）の行は所有者に依らず
+///   それぞれ `old <nonce>`・`bad <nonce>` で報告する。
+/// - 上記以外は 64、状態・記録ファイルの読み書きに失敗したら 3。スクリプト本文はゲストのシェルで解釈せず、
+///   `mount -t drvfs` / `umount "$1"` / `fchk()` などを含むかだけを確かめる（本文の振る舞いはユニットテストの
+///   模擬ゲストと実機確認 #353 の担当）。
 fn guest_exec(mode: &str, cmd: &[&str]) -> ExitCode {
     let Some(mut rows) = load_state() else {
         return ExitCode::from(3);
@@ -273,6 +256,24 @@ fn emit(bytes: &[u8], code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// モードごとに `--version` / `-l -v` へ応答する。
+///
+/// - 引数が `--version` / `-l -v` 以外（`--exec` はマウント系モードのみ）なら終了コード 64、環境変数 `WSL_UTF8` が
+///   `1` でなければ 65（被試験側が引数・環境変数を正しく渡していることの確認）。未知のモードは 2。
+/// - マウント系モード（`mount_mode`）は `--version` / `-l -v` が `ok` と同じ（`mount_slow` だけ `--version` の
+///   応答前に `SLOW_STEP` 眠る）。
+///
+/// | モード | `--version` | `-l -v` |
+/// | ---- | ---- | ---- |
+/// | `ok` | 英語のバージョン（0） | 英語の一覧（0） |
+/// | `utf16` | UTF-16LE（BOM 付き）のバージョン（0） | UTF-16LE（BOM 付き）の日本語の一覧（0） |
+/// | `nodistro` | 英語のバージョン（0） | 0 件の案内文と `WSL_E_DEFAULT_DISTRO_NOT_FOUND`（1） |
+/// | `v1only` | 英語のバージョン（0） | WSL1 のディストリのみ（0） |
+/// | `disabled` | `WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED`（1） | 同左（1） |
+/// | `denied` | `E_ACCESSDENIED`（1） | 同左（1） |
+/// | `garbage` | 未知の形式（0） | 未知の形式（0） |
+/// | `hang` | 60 秒眠る | 60 秒眠る |
+/// | `flood` | 128 KiB を出力（0） | 同左（0） |
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let call = match args

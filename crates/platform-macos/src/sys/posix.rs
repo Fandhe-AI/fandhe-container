@@ -1,13 +1,14 @@
 //! POSIX syscall の薄いラッパー（`sys` モジュールの unix 共通部。`unsafe` 事前承認の範囲。
-//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! coding-rust.md「unsafe・FFI・syscall」節と、オーナー決定の記録
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! 呼び出し文脈: `config` のコンソールログ open が、open 済み fd の所有者を自プロセスの実効 uid と
 //! 照合する（他ユーザーが事前作成したファイルへの追記を拒否する。MAC-1・TASK-64.3）。Virtualization.framework
 //! 層（macOS 限定）と違い OS 非依存の検証ロジックから使うため、macOS 以外の unix でもビルドし、3 OS CI の
-//! Linux でも所有者検査を実行できるようにする。`libc` / `nix` は製品の依存に入れない（dependency-policy。`libc` は dev-dependencies で照合にだけ使う。#1318）ため、
-//! `crates/plugin/src/sys.rs` と同じ流儀で必要最小限の `extern "C"` 宣言を自前で持つ。`libc` との機械照合は子 `libc_abi` で行う（#1844）。
+//! Linux でも所有者検査を実行できるようにする。`libc` / `nix` は製品の依存に入れない（dependency-policy。
+//! `libc` は dev-dependencies で照合にだけ使う）ため、`crates/plugin/src/sys.rs` と同じ流儀で必要最小限の
+//! `extern "C"` 宣言を自前で持つ。`libc` との機械照合は子 `libc_abi` で行う。
 //!
 //! 不変条件: `unsafe fn` を公開しない。公開するのは安全な [`effective_uid`]（`pub(crate)`）のみ。
 

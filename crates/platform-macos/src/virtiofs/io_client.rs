@@ -1,41 +1,23 @@
 //! virtiofs 共有向けの I/O 共有プロトコル（IO-1・IO-2）クライアント接続（MAC-1・TASK-65.2）。
 //!
-//! `fandhe_container_io::PipelineClient` を virtiofs 共有（[`VirtiofsShareSpec`]）の文脈で包み、
-//! バッチ write-back（`Write` → `Ack`）と FLUSH バリア（`Flush` → `FlushAck`）を送受信する。
-//! フレーム組み立て・チェックサム・request id 採番・送信順での ACK 照合は io crate の実装をそのまま使い、
-//! 本モジュールは新しいワイヤー形式を作らない（REPAIR-2）。
+//! `fandhe_container_io::PipelineClient` を virtiofs 共有（[`VirtiofsShareSpec`]）の文脈で包み、バッチ write-back
+//! （`Write` → `Ack`）と FLUSH バリア（`Flush` → `FlushAck`）を送受信する。フレーム組み立て・チェックサム・
+//! request id 採番・送信順での ACK 照合は io crate の実装をそのまま使い、新しいワイヤー形式は作らない（REPAIR-2）。
 //!
-//! 呼び出し文脈: ゲスト側エージェント、または TASK-115 の `fandhe-container-plugin-macos` が具象トランスポート
-//! （ゲストでは `fandhe_container_io::VsockConnection` 等）を渡して使う。サーバー側は io crate の
-//! `writeback::serve_connection`（TASK-13）。
-//!
-//! # 契約
+//! 呼び出し文脈: ゲスト側エージェント、または TASK-115 の `fandhe-container-plugin-macos` が具象トランスポートを渡して
+//! 使う。サーバー側は io crate の `writeback::serve_connection`（TASK-13）。
 //!
 //! - 通常 ACK は「サーバーがバッファへ受理した」ことだけを意味し、永続化は保証しない。永続化の保証は
-//!   FLUSH ACK だけが持つ（IO-1・IO-2。`docs/api/io-barrier.md`）。
-//! - すべての ACK 待ちにタイムアウトを渡す（REPAIR-5）。`write` の暗黙 flush と `flush` の ACK 受け取り
-//!   （通常 ACK 分と最後の `FlushAck`）は区別せず `flush_ack` を使う（`ack` は予約値で現在は未使用）。
-//! - エラー後の接続は再利用しない（poison。P1-3）。再接続は `reconnect` モジュールの
-//!   `ReconnectingVirtiofsIoClient` が担う（TASK-65.5）。
+//!   FLUSH ACK だけが持つ（IO-1・IO-2。`docs/api/io-barrier.md`）。すべての ACK 待ちにタイムアウトを渡す（REPAIR-5）。
+//! - エラー後の接続は再利用しない（poison。P1-3）。再接続は `ReconnectingVirtiofsIoClient`（`reconnect`。TASK-65.5）が担う。
 //! - 共有が [`ShareAccess::ReadOnly`] の場合は構築を拒否する（fail-closed）。
-//! - virtiofs タグはワイヤーへ載せない（`writeback.rs` の D1）。タグは識別・観測用に保持するだけで、
-//!   載せるのは IO-1 契約の変更になるため行わない。v2（#3161）でファイル操作の種別が足されたが、
-//!   本クライアントは単一 sink モードの `Write` / `Flush` だけを使い続け、意味論は変わらない（F3）。
-//!
-//! # 運用ルール（D3）
-//!
-//! サーバーが ACK を返すのは batch_size 到達・バイト上限到達・`Flush` 受信・自動フラッシュのときだけ。
-//! batch_size 未満の `Write` だけを送って ACK を待つとタイムアウトまで止まる。そのため
-//! 本クライアントは in-flight 上限のうち 1 枠を `Flush` 用に予約し（上限は [`MIN_IN_FLIGHT_LIMIT`] 以上）、
-//! `Write` が残り 1 枠に達すると通常 ACK を待たず暗黙の `Flush` で確定させるため、上限とサーバーの
-//! batch_size の大小に関わらず ACK 待ちで止まらない。件数未達の残りは呼び出し側が `flush`
-//! （[`VirtiofsIoClient::write_all_and_flush`]）で確定させること。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! クライアント側の UDS `connect`・macOS ホスト側の VZ vsock トランスポート（io は `Unimplemented`）・
-//! ゲスト内 mount（TASK-65.3）・plugin-macos からの配線（TASK-115）は別タスクで、本モジュールは
-//! 汎用トランスポートを受け取る契約に留める。
+//! - virtiofs タグはワイヤーへ載せない（`writeback.rs` の D1。載せるのは IO-1 契約の変更）。単一 sink モードの `Write` / `Flush`
+//!   だけを使うため、v2 でファイル操作の種別が足されても意味論は変わらない（F3）。
+//! - 運用（D3）: in-flight 上限の 1 枠を `Flush` 用に予約し（上限は [`MIN_IN_FLIGHT_LIMIT`] 以上）、`Write` が残り 1 枠に
+//!   達すると暗黙の `Flush` で確定させる（`write` の doc）。件数未達の残りは呼び出し側が `flush`
+//!   （[`VirtiofsIoClient::write_all_and_flush`]）で確定させること。
+//! - 未実装（REPAIR-3）: クライアント側の UDS `connect`・macOS ホスト側の VZ vsock トランスポート（io は `Unimplemented`）・
+//!   ゲスト内 mount（TASK-65.3）・plugin-macos からの配線（TASK-115）は別タスク。
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -383,8 +365,9 @@ where
     /// `Write` を 1 件パイプライン送信する。
     ///
     /// キューの 1 枠は `Flush` 用に予約する。`Write` が残り 1 枠（上限 - 1 件）に達していたら、通常 ACK を
-    /// 待たずに先に暗黙の `Flush` で滞留分を確定させる（サーバーは batch_size 未満の `Write` に `Flush` 受信まで
-    /// ACK を返さないため、通常 ACK 待ちでは in-flight 上限 ≤ batch_size のときに止まる。D3）。
+    /// 待たずに先に暗黙の `Flush` で滞留分を確定させる。サーバーが ACK を返すのは batch_size 到達・バイト上限到達・
+    /// `Flush` 受信・自動フラッシュのときだけで、batch_size 未満の `Write` には `Flush` 受信まで返さないため、
+    /// 通常 ACK 待ちでは in-flight 上限 ≤ batch_size のときに止まる（D3）。
     pub fn write(&mut self, body: &[u8]) -> Result<WriteReport, VirtiofsIoError> {
         const OP: VirtiofsIoOp = VirtiofsIoOp::Write;
         self.ensure_usable(OP)?;

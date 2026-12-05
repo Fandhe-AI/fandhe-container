@@ -1,13 +1,14 @@
 //! macOS の `statfs(2)` の薄いラッパー（`sys` モジュールの macOS 部。`unsafe` 事前承認の範囲。
-//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! coding-rust.md「unsafe・FFI・syscall」節と、オーナー決定の記録
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! 呼び出し文脈: `config` の ReadWrite 共有の走査が、配下のディレクトリが共有ルートと同じマウントに
 //! 属するかを [`mount_identity`] で照合する（MAC-1・TASK-65.1）。`st_dev` だけでは同一デバイス上の
 //! 別マウント（nullfs 等）を見分けられないため、カーネルが返すマウント先（`f_mntonname`）と
-//! `f_fsid` を比較する。`libc` / `nix` は製品の依存に入れない（dependency-policy。`libc` は dev-dependencies で照合にだけ使う。#1318）ため、
-//! `posix.rs` と同じ流儀で必要最小限の `extern "C"` 宣言と構造体を自前で持つ。`libc` との機械照合は子 `libc_abi` で行う（#1844）。
+//! `f_fsid` を比較する。`libc` / `nix` は製品の依存に入れない（dependency-policy。`libc` は dev-dependencies で
+//! 照合にだけ使う）ため、`posix.rs` と同じ流儀で必要最小限の `extern "C"` 宣言と構造体を自前で持つ。
+//! `libc` との機械照合は子 `libc_abi` で行う。
 //!
 //! 不変条件: `unsafe fn` を公開しない。公開するのは安全な [`mount_identity`]（`pub(crate)`）のみ。
 
@@ -145,7 +146,7 @@ mod tests {
 
 #[cfg(test)]
 mod libc_abi {
-    //! 自前の宣言を `libc` 0.2.189 と `const` 評価で照合する（#1844・MAC-1・MVM-4・REPAIR-12）。関数は呼ばない。
+    //! 自前の宣言を `libc` 0.2.189 と `const` 評価で照合する（MAC-1・MVM-4・REPAIR-12）。関数は呼ばない。
     //! 親モジュールと同じ cfg（macOS の x86_64 / aarch64）の下にあり、ターゲットごとの `libc` の値と比べる。
     //!
     //! 対象外（理由つき）:

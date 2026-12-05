@@ -1,82 +1,28 @@
-//! virtiofs 共有マウントとコンテナ起動前の検証シーケンス（TASK-67.4・#375。WIN-1・WIN-2・ERR-1・REPAIR-2/3/4/5）。
+//! virtiofs 共有マウントとコンテナ起動前の検証シーケンス（TASK-67.4。WIN-1・WIN-2・ERR-1・REPAIR-2/3/4/5）。
 //!
 //! Windows のホストディレクトリを WSL2 ディストリ内の固定の基底（[`GUEST_MOUNT_BASE`]）配下へマウントし、
-//! マウントが virtiofs で成立していることを確認してから、呼び出し側が渡す起動ステップへ進む。
-//! 呼び出し元は `fandhe-container-plugin-windows`（TASK-116）。検証・マウントのどこかで失敗した場合は
-//! 起動ステップを呼ばずに構造化エラー（[`MountError`]。`code` / `message`〔ERR-1〕と、後始末で外せなかった
-//! マウントの所有情報）を返す（fail-closed）。
-//!
-//! 構成:
-//! - 入力の検証済み newtype（[`HostDir`]・[`MountName`]・[`DistroName`]・[`SharedMount`]・[`LaunchRequest`]）。
-//!   生の文字列を `wsl.exe` の引数へ直接連結せず、型で「壊れた値を表現できない」ようにする（REPAIR-2）。
-//! - 純粋関数（事前判定・argv 組み立て・`/proc/self/mountinfo` 解析）。全 OS でユニットテストする。
-//! - 実行部（`run::run_capture` 経由。各呼び出しには操作ごとの合計期限の残り時間を渡す。REPAIR-5）。
-//!
-//! 後始末の追跡の前提: ゲスト内の root は信頼境界の内側として扱い、root や WSL がゲスト内プロセスを強制終了した
-//! 場合の後始末は対象外とする。`/run/fandhe` の残留物（柵の claim・ロックファイル・未回収の記録）は tmpfs 上にあり
-//! WSL の再起動で消える。取り下げた mount とゲスト内で外せなかった mount は、記録の nonce を
-//! [`MountError::unreleased`]（マウント ID 未確定）で返し、既存の [`release_virtiofs_launch`] で回収する。
-//!
-//! 別プロセスからの回収（#1412・WIN-1・WIN-2・PLUG-7）: [`LaunchRequest::with_owner`] でコンテナ ID を付けて準備すると、
-//! ゲスト内の記録に ID とマウント先が残る。[`release_container_mounts`] は同じディストリとコンテナ ID だけを手がかりに、
-//! 記録を検証して（改ざんがあれば何も外さず）自分のマウントだけを外す。呼び出し側（plugin の stop・起動役の delete）
-//! への接続は未実装。`docs/design/windows-execution-layout.md` の論点 4 は #2230 で承認され（起動役の delete が回収）、
-//! 接続は #4679 で追う（REPAIR-3）。
-//!
-//! mountinfo のパス文字列による行選択の点検（#2908・SEC-1・NET-1・IO-5。core の #2853 と同じ観点）:
-//! 実行環境は、ホスト側（Windows 上の Rust。`wsl.exe ... cat /proc/self/mountinfo` の出力を解析する。fd は持てない）、
-//! ゲスト側（WSL2 ディストリ内の初期 mount namespace で root として動く `sh` スクリプト）、純粋関数（全 OS で試験）の 3 つ。
-//!
-//! | 箇所 | 判定 |
-//! | ---- | ---- |
-//! | `verify_shared`・`rollback`・`record_matches_mounts`（ホスト） | 祖先の overmount で隠れた行を「最上位」と取り違えうるため、[`find_reachable_mount`]（ID の親子関係で `/` から降りる到達判定）へ変更。隠れていれば `None` で既存の拒否・未解除報告・矛盾扱いに入る |
-//! | 事前検査の `e.mount_point == target`・`count_fresh_mounts` | 変更不要。拒否と件数報告にだけ使い、隠れた行も数える保守側 |
-//! | ID による照合（`entries.iter().any(\|e\| e.mount_id == id)`） | 変更不要。実体照合 |
-//! | `unescape_mountinfo`・`parse_mountinfo` | 変更不要。復号と解析のみ。[`MountName`] は ASCII 英数字と `.`・`_`・`-` だけで、マウント先に 8 進エスケープ対象が現れないためゲストの生の文字列とホストの復号後の文字列の判定は一致する |
-//! | ゲストの [`MOUNT_SCRIPT`] の ID 列挙（208 判定・mount 前後の差分） | 変更不要。208 は拒否側で、帰属は flock の下の ID の差分のため隠れた行で誤帰属しない |
-//! | ゲストの [`UMOUNT_SCRIPT`]・[`MOUNT_SCRIPT`] 自己後始末の最上位照合と、パス指定の `umount` | 対応済み（#2973）。mountinfo の最上位照合に加え、`umount` の直前にパスを開いた fd の `mnt_id`（`/proc/self/fdinfo/<fd>`）を記録値と照合する。不一致・読み取り不能は [`UMOUNT_SCRIPT`] で 214、自己後始末で 210（外さない。fail-closed） |
-//!
-//! 残る窓は、ゲスト内で fd を閉じてから `umount` するまでの間（fd を開いたままだと `umount` が EBUSY になるため閉じる
-//! 構成は避けられない）に、祖先（`/`・`/mnt`・`/mnt/fandhe`。root 所有で他者は書き込めないことを検査済み）へ
-//! overmount できるゲスト内 root だけが起こせる（信頼境界の内側。非特権 userns 内のマウントは初期 namespace へ伝播しない）。
-//! ゲストで動く前提は既定ディストリ（Ubuntu）の `/bin/sh`（dash）・util-linux・coreutils・fdinfo の `mnt_id:` 行
-//! （Linux 3.15 以降）で、busybox 系は未検証（REPAIR-3）。実 WSL2 での確認は人間担当の #1629 で行う。
-//!
-//! 検証の本体はマウント後の fstype 確認である。`.wslconfig` の `virtiofs=true` はファイル上の設定に過ぎず、
+//! マウントが virtiofs で成立していることを確認してから、呼び出し側が渡す起動ステップへ進む。呼び出し元は
+//! `fandhe-container-plugin-windows`（TASK-116）。検証・マウントのどこかで失敗した場合は起動ステップを呼ばずに
+//! 構造化エラー（[`MountError`]。`code` / `message`〔ERR-1〕と、後始末で外せなかったマウントの所有情報）を返す
+//! （fail-closed）。検証の本体はマウント後の fstype 確認である。`.wslconfig` の `virtiofs=true` は設定に過ぎず
 //! `wsl --shutdown` までは稼働中の VM に反映されないため、設定の確認だけでは virtiofs の成立を保証できない。
 //!
-//! 輸送方式は [`TransportPolicy`] で選ぶ（TASK-67.5・#376。WIN-2）。既定の [`TransportPolicy::PreferVirtiofs`]
-//! は virtiofs を優先し、使えない環境（設定が未有効・稼働中の VM に未反映・カーネルが非対応）では 9P で成立した
-//! 共有を受理して起動を続け、降格を [`WinWarning`]（[`PreparedLaunch::warning`]・
-//! [`WinOpRecorder::record_win_warning`]）で必ず通知する（暗黙に降格しない）。[`TransportPolicy::RequireVirtiofs`]
-//! は virtiofs 以外を `FAILED_PRECONDITION` で拒否する。許可する fstype は `virtiofs` と `9p` だけで、未知の
-//! fstype はポリシーによらず拒否する（fail-closed）。所有確認・`nosuid`/`nodev`・ro/rw の検査は 9P でも緩めない。
+//! 構成は、入力の検証済み newtype（[`HostDir`]・[`MountName`]・[`DistroName`]・[`SharedMount`]・[`LaunchRequest`]。
+//! 壊れた値を型で表現できなくする。REPAIR-2）と、純粋関数（事前判定・argv 組み立て・`/proc/self/mountinfo` 解析。
+//! 全 OS でユニットテスト）、実行部（`run::run_capture` 経由。各呼び出しに合計期限の残りを渡す。REPAIR-5）。詳細は
+//! 各項目の doc: 輸送方式（TASK-67.5）は [`TransportPolicy`]、mountinfo の行選択（SEC-1・NET-1・IO-5）は
+//! `find_reachable_mount`、後始末の前提は [`MountError`]、コンテナ ID による別プロセスからの回収（WIN-1・WIN-2・
+//! PLUG-7）は [`LaunchRequest::with_owner`]・[`release_container_mounts`]、権限は `exec_argv`、機微情報は `MountError::message`。
 //!
-//! # 未実装範囲・前提（REPAIR-3）
-//!
+//! 未実装範囲・前提（REPAIR-3）:
 //! - ゲスト内のコンテナランタイム本体の常駐起動・監視は TASK-116 の担当。本モジュールは検証済みマウントを
-//!   証明する [`PreparedLaunch`] と、それを受け取る起動ステップを注入する [`launch_with`] までを提供する。
-//! - `mount -t drvfs <Windows パス> <マウント先>` が `virtiofs=true` 有効時に virtiofs で成立するという
-//!   前提、およびマウントオプション `nosuid,nodev` の受理は実機で未検証（PoC-4 は机上調査のみ。WIN-2 の再検証
-//!   条件）。コマンドの組み立ては `mount_argv` に集約しており、実機確認は #353（TASK-22。`win1_win2_shared_mount_on_real_wsl2` の virtiofs の回）で行う。
-//! - 9P フォールバック（TASK-67.5）で、WSL2 の drvfs 共有が `/proc/self/mountinfo` 上で fstype `9p` になること、
-//!   9P 経路で `nosuid,nodev,ro` が受理されることも実機で未検証（偽 `wsl.exe` は `9p` を返す前提）。#353（TASK-22。
-//!   `win1_win2_shared_mount_on_real_wsl2` の 9p の回）で実機確認する。
-//! - 結合試験 `tests/wsl2_mount.rs`（feature `wsl2-test-support`）は、偽 `wsl.exe`（`tests/bin/fake_wsl.rs` の
-//!   マウント系モード）を子プロセスとして起動し、公開 API と同じ経路（検出 → mount → mountinfo によるマウント
-//!   ID・fstype の確認 → 起動ステップ → 解除）と argv の受け渡しを検証する。偽 `wsl.exe` はゲスト内スクリプトを
-//!   解釈しないため、スクリプトの振る舞い（ロック・claim・記録・取り下げ・タイムアウトからの回復）は模擬ゲストの
-//!   ユニットテストで検証し、本物の WSL2 ゲストでの挙動（`flock`・`/run`・`mount.drvfs`）は #353 の実機試験がこの経路を通る
-//!   （挙動そのものの観測は受け入れ条件に無く追跡は #3137。REPAIR-3）。
-//!
-//! # 権限
-//!
-//! `--user root` は WSL2 ゲスト VM 内の root であり、Windows の管理者権限は要求も取得もしない。
-//!
-//! # 機微情報
-//!
-//! エラーメッセージには英語の固定文言と数値だけを載せる。ホストパス・ユーザー名・`.wslconfig` の内容・
-//! `wsl.exe` の生出力は載せない。
+//!   証明する [`PreparedLaunch`] と、起動ステップを注入する [`launch_with`] までを提供する。
+//! - ゲストの前提は既定ディストリ（Ubuntu）の `/bin/sh`（dash）・util-linux・coreutils・fdinfo の `mnt_id:` 行
+//!   （Linux 3.15 以降）。busybox 系と、drvfs の virtiofs / 9P での成立（`mount_argv` の doc）は実機未検証で、
+//!   実 WSL2 での確認は人間担当の #1629 と #353。
+//! - 結合試験 `tests/wsl2_mount.rs`（feature `wsl2-test-support`）は偽 `wsl.exe`（`tests/bin/fake_wsl.rs`）で
+//!   公開 API と同じ経路・argv の受け渡しを検証する。スクリプトの振る舞いは模擬ゲストのユニットテストで検証し、
+//!   本物のゲストでの挙動（`flock`・`/run`・`mount.drvfs`）は #353 の実機試験が通る（観測は追跡 #3137）。
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -253,7 +199,7 @@ pub const MAX_OWNER_ID_LEN: usize = 255;
 const NO_OWNER_MARK: &str = ".";
 
 /// 検証済みのコンテナ ID（共有マウントの所有者。ゲスト内の記録に書き、後から ID だけで引くための鍵。
-/// WIN-1・WIN-2・PLUG-7・#1412）。
+/// WIN-1・WIN-2・PLUG-7）。
 ///
 /// 規則は core の `ContainerId::new` と `fandhe-container-plugin-windows` の ID 検証と同じ
 /// （`[A-Za-z0-9._-]`・1〜[`MAX_OWNER_ID_LEN`] バイト・`.` / `..` 不可）。本 crate は core に依存しない
@@ -316,10 +262,15 @@ impl SharedMount {
 /// 共有の輸送方式の選択方針（WIN-2・TASK-67.5）。
 ///
 /// WIN-2 は 9P を既定の輸送とし virtiofs を opt-in とするため、既定は virtiofs 優先・9P へのフォールバック許可。
+///
+/// 許可する fstype は `virtiofs` と `9p` だけで、未知の fstype はポリシーによらず拒否する（fail-closed）。
+/// 所有確認・`nosuid` / `nodev`・ro / rw の検査は 9P でも緩めない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum TransportPolicy {
-    /// virtiofs を優先し、使えなければ警告つきで 9P にフォールバックして起動を続ける（既定）。
+    /// virtiofs を優先し、使えない環境（設定が未有効・稼働中の VM に未反映・カーネルが非対応）では
+    /// 9P で成立した共有を受理して起動を続ける（既定）。降格は [`WinWarning`]（[`PreparedLaunch::warning`]・
+    /// [`WinOpRecorder::record_win_warning`]）で必ず通知する（暗黙に降格しない）。
     #[default]
     PreferVirtiofs,
     /// virtiofs 以外（未有効・9P で成立）を `FAILED_PRECONDITION` で拒否する（TASK-67.4 の厳格動作）。
@@ -364,7 +315,7 @@ impl LaunchRequest {
     ///
     /// 設定すると、ゲスト内の記録（`/run/fandhe/<nonce>`）にコンテナ ID とマウント先が書かれ、作成したプロセスと
     /// 別のプロセスでも [`release_container_mounts`] でコンテナ ID だけを手がかりに回収できる
-    /// （WIN-1・WIN-2・PLUG-7・#1412）。未設定の記録は ID で引けない（fail-closed。回収は
+    /// （WIN-1・WIN-2・PLUG-7）。未設定の記録は ID で引けない（fail-closed。回収は
     /// [`release_virtiofs_launch`] に [`PreparedLaunch`] を渡す経路のみ）。
     #[must_use]
     pub fn with_owner(mut self, owner: OwnerId) -> Self {
@@ -550,6 +501,8 @@ fn decide_transport(
 }
 
 /// `wsl.exe` へ渡す引数: ゲスト内 root でシェルを介さず `cmd` を直接実行する。
+///
+/// `--user root` は WSL2 ゲスト VM 内の root であり、Windows の管理者権限は要求も取得もしない。
 fn exec_argv(distro: &DistroName, cmd: &[&str]) -> Vec<String> {
     let mut v: Vec<String> = [
         "--distribution",
@@ -570,7 +523,7 @@ fn exec_argv(distro: &DistroName, cmd: &[&str]) -> Vec<String> {
 /// 無い場合は何も書かず非 0 で戻る（fail-closed）。
 ///
 /// [`UMOUNT_SCRIPT`] と [`MOUNT_SCRIPT`] の自己後始末が、パス指定の `umount` の直前に「パス解決の先のマウント」が
-/// 記録した ID と同じ実体であることを確かめるために使う（照合の実装を 1 か所にまとめる。#2973・SEC-1・WIN-1・NET-1）。
+/// 記録した ID と同じ実体であることを確かめるために使う（照合の実装を 1 か所にまとめる。SEC-1・WIN-1・NET-1）。
 /// 祖先（`/mnt`・`/mnt/fandhe`）が overmount されて対象の行が隠れていても、fd はカーネルのパス解決と同じ先を開く
 /// ので、mountinfo の文字列照合では見えない取り違えを検出できる。
 ///
@@ -594,65 +547,30 @@ macro_rules! mnt_id_sh {
 const MNT_ID_SH: &str = mnt_id_sh!();
 
 /// ゲスト内で「パス検証 → 必要ならディレクトリ作成 → 再検証 → mount → 自分のマウントの特定と記録」を
-/// 1 つの `sh` プロセスで行うスクリプト。
+/// 1 つの `sh` プロセスで行うスクリプト（位置引数は `mount_argv` の doc）。
 ///
-/// 検証とマウントを別々の `wsl.exe` 呼び出しに分けると、その隙間に別プロセスが親やマウント先を symlink へ
-/// 差し替えて検証外の場所へ root でマウントさせられる（TOCTOU）。そのため全工程を単一プロセスに拘束し、
-/// 検証から `mount` までの窓を最小にする。位置引数は `$1`=ホストディレクトリ・`$2`=マウント名・`$3`=オプション・
-/// `$4`=呼び出しごとの nonce（固定スクリプトに値を埋め込まず引数で渡すため、シェルのインジェクションは起きない。
-/// 入力は検証済み newtype と 16 進の nonce）。`$5`=所有者のコンテナ ID（[`OwnerId`]。無ければ印 `.`）。
+/// 検証と `mount` を別々の `wsl.exe` 呼び出しに分けると、その隙間に別プロセスが親やマウント先を symlink へ
+/// 差し替えられる（TOCTOU）ため、全工程を単一プロセスに拘束する。
 ///
-/// 所有の証拠: `mount` の直前と直後に同じプロセス内でマウント先のマウント ID を読み、新しく現れたものが
-/// ちょうど 1 件ならそれを自分のマウントとして標準出力へ書く（`mount` 自身の標準出力は標準エラーへ回し、
-/// 標準出力にはマウント ID の 1 行だけが載るようにする）。あわせて root 専用の記録 `/run/fandhe/<nonce>` に
-/// マウント ID（特定できなければ `none`）を一時ファイル経由の rename で書く。`mount` の終了コードによらず記録する
-/// （`mount(8)` はマウント成立後の処理でも失敗を返しうるため）。`wsl.exe` の待機がタイムアウトして標準出力を
-/// 失っても、呼び出し側は記録（[`RECORD_SCRIPT`]）で自分のマウントを特定できる。`none` なら呼び出し側は所有を
-/// 確認できないものとして扱い、外さない。記録は 3 行で、1 行目がマウント ID（または `none`）、2 行目がマウント先
-/// （`/mnt/fandhe/<名前>`）、3 行目が `$5`（コンテナ ID または印 `.`）。既存の読み手は 1 行目だけを読む。2・3 行目は
-/// [`LOOKUP_SCRIPT`] がコンテナ ID から記録を引くために使う（別プロセスからの回収。#1412）。残る窓（同一プロセス内の `mount` の前後の読み取りの間）に同じマウント先へ
-/// マウントできるのはゲスト内の root（CAP_SYS_ADMIN）に限られる。
+/// - 所有の証拠: `mount` の直前と直後に同じプロセス内でマウント先のマウント ID を読み、新しく現れたものが
+///   ちょうど 1 件ならそれを標準出力へ書く（`mount` の標準出力は標準エラーへ回す。出力は ID の 1 行だけ）。
+/// - 記録: root 専用の `/run/fandhe/<nonce>` にマウント ID（特定できなければ `none`。外さない）・マウント先
+///   （`/mnt/fandhe/<名前>`）・`$5` の 3 行を一時ファイル経由の rename で書く。`mount` の終了コードによらず書く
+///   （`mount(8)` は成立後の処理でも失敗を返しうる）。2・3 行目は [`LOOKUP_SCRIPT`] が記録を引くために使う。
+/// - 遅れての成立の防止: `mount` の直前に claim（`mkdir <nonce>.claim`。原子的）を取る。取れなければ `mount` せず 205。
+/// - マウント先ごとの排他: 既存マウントの確認から記録の確定までを `/run/fandhe/lock.<名前>` の `flock`（fd 9）で
+///   直列化する（並行する準備が互いの新マウントを差分に含めないため）。`mount` には fd 9 を渡さない（`9>&-`）。
+/// - 取り下げへの追従: 記録の後に `mkdir <nonce>.done` で完了を確定する。[`ABANDON_SCRIPT`] が先に `.done` を取った
+///   場合や記録を書けなかった場合は、自分のマウントを外して終わる（209・210）。
 ///
-/// 遅れての成立の防止: `mount` の直前に `mkdir /run/fandhe/<nonce>.claim` で実行権を確保する（`mkdir` は原子的）。
-/// 呼び出し側がタイムアウト後に [`RECORD_SCRIPT`] で同じ claim を先に取れば、本スクリプトは確保に失敗して
-/// `mount` せずに終わる（205）。これにより、待機をあきらめた後でゲスト内の処理が遅れて動き出してもマウントは
-/// 成立しない。claim を本スクリプトが先に取っていれば、記録が確定するまで呼び出し側が有界に待つ。
+/// 終了コードは `EXIT_*` の doc。それ以外は `mount` の終了コードをそのまま返す。`mount(8)` は 1〜64 のビット和
+/// （0〜127）、シグナル終了は 128+番号（192 以下）なので、固有コードは重ならない 200 番台に置く。
 ///
-/// マウント先ごとの排他: 既存マウントの確認から記録の確定までを、マウント先ごとのロックファイル
-/// `/run/fandhe/lock.<名前>` の `flock`（fd 9）で直列化する。同じマウント先への並行する準備が互いの新しい
-/// マウントを差分に含めて両方とも所有を確定できなくなるのを防ぐ。ロックは `flock -n` を 0.1 秒間隔で最大 100 回
-/// 試み（約 10 秒で打ち切り。REPAIR-5）、取れなければ 207。ロックの下でマウント先に既存のマウントがあれば 208。
-/// `flock` のロックはプロセスの終了で必ず外れる（強制終了でも残らない）。`flock` コマンドが無い環境でも 207 で
-/// 止まり、排他なしには進まない（fail-closed）。`mount` には fd 9 を渡さない（`9>&-`）。
-///
-/// 取り下げへの追従: 記録を書いた後に `mkdir /run/fandhe/<nonce>.done` で完了を確定する。呼び出し側が
-/// 待ちきれずに [`ABANDON_SCRIPT`] で先に `.done` を取った（取り下げた）場合や、記録を書けなかった場合は、
-/// 呼び出し側が所有 ID を受け取れないので、本スクリプト自身が自分のマウント（同一プロセス内で特定した ID が
-/// マウント先の最上位であるもの）を外し、記録・claim・`.done` を消して終わる（209。新しいマウントが無かった
-/// 場合も 209）。外せなかった場合や、新しいマウントが複数あって自分のものを特定できなかった場合は 210 で、記録
-/// （マウント ID または `none`）と `.done` を残して終わる。呼び出し側は未確定の記録として
-/// [`MountError::unreleased`] に載せ、後の [`release_virtiofs_launch`] が [`STATUS_SCRIPT`] で記録を読み直して
-/// 回収する（記録が無ければ 209 で外し終えたとみなす）。自分のマウントを外す前には、最上位の照合に加えて
-/// `mid`（パスを開いた fd の `mnt_id`。祖先の overmount で別のマウントへ解決されないことの確認）も ID と照合し、
-/// 一致しなければ外さず 210 とする（#2973・SEC-1）。
-///
-/// ディレクトリの作成は、並行する別の準備が先に作った場合（`EEXIST`）も成功として扱い、直後の検証で安全性を
-/// 確かめる（`/run` は tmpfs で WSL の再起動ごとに消えるため、記録ディレクトリの同時作成は起こりうる）。
-///
-/// 終了コード: 200=`/`・`/mnt`・`/run` が root 所有の他者書き込み不可な実ディレクトリでない・201=ディレクトリ作成
-/// 失敗・202=パス要素が symlink / 非 root 所有 / 他者書き込み可・205=実行権（claim）を確保できない（呼び出し側が
-/// 先に取消した等。`mount` しない）・207=マウント先のロックを取れない・208=ロックの下でマウント先が既にマウント
-/// 済み・209=記録を確定できず（取り下げを含む）自分のマウントを外した・210=同じく外せなかった。
-/// それ以外は `mount` の終了コードをそのまま返す。
-/// `mount(8)` の終了コードは 1〜64 のビットの論理和（0〜127）で、シグナル終了は 128+シグナル番号（192 以下）に
-/// なるため、スクリプト固有のコードは両者と重ならない 200 番台に置く（`mount` 後の失敗を検証失敗と誤認しない）。
-/// 検証は symlink 非追従（`-L`）と `stat` の生モード（`%f`。ロケール非依存）で行う。
-///
-/// `/` からマウント先までの全要素が「root 所有・group / other 書き込み不可・symlink でない」ことを確かめるため、
-/// 検証後に要素を差し替えられる（rename・symlink への置換）のはゲスト内の root（uid 0）に限られる。ゲスト内 root は
-/// マウントの付け外しやこのシェルへの介入も自由にできる信頼境界の内側であり、本スクリプトが防ぐ対象は非特権の
-/// プロセスによる差し替えである。ディレクトリをハンドル（fd・cwd）で固定してマウントする方式は、WSL の
-/// `mount.drvfs` ヘルパーの挙動が実機未検証のため採らない（#353 の実機記録を踏まえて再検討する。追跡は #3137。REPAIR-3）。
+/// 信頼境界: `/` からマウント先までの全要素が「root 所有・group / other 書き込み不可・symlink でない」ことを確かめる。
+/// 検証後の差し替えや、`mount` 前後の読み取りの間・外す直前の fd を閉じてからの間の overmount ができるのは
+/// ゲスト内 root（CAP_SYS_ADMIN）に限られ、信頼境界の内側（非特権 userns 内のマウントは初期 namespace へ伝播しない）。
+/// 防ぐ対象は非特権プロセスによる差し替えで、ハンドル（fd・cwd）固定でマウントする方式は `mount.drvfs` の挙動が
+/// 実機未検証のため採らない（#353 の実機記録を踏まえて再検討。追跡は #3137。REPAIR-3）。
 const MOUNT_SCRIPT: &str = concat!(
     "set -eu; B=/mnt/fandhe; R=/run/fandhe; ",
     mnt_id_sh!(),
@@ -694,15 +612,33 @@ const MOUNT_SCRIPT: &str = concat!(
     "else printf '%s\\n%s\\n%s\\n' \"$new\" \"$T\" \"$5\" > \"$R/$4.tmp\" && mv -f -- \"$R/$4.tmp\" \"$R/$4\" || :; mkdir -- \"$R/$4.done\" 2>/dev/null || :; fi; ",
     "exit \"$x\""
 );
-/// [`MOUNT_SCRIPT`] の終了コード（`/`・`/mnt`・`/run` 不正 / ディレクトリ作成失敗 / パス要素が危険 /
-/// 実行権を確保できない）。
+/// [`MOUNT_SCRIPT`] の終了コード 200: `/`・`/mnt`・`/run` が root 所有の他者書き込み不可な実ディレクトリでない。
 const EXIT_PARENT_BAD: i32 = 200;
+/// 201: ディレクトリの作成に失敗した。並行する別の準備が先に作った場合（`EEXIST`）は成功とし、
+/// 直後の検証で安全性を確かめる。
 const EXIT_MKDIR_FAILED: i32 = 201;
+/// 202: パス要素が symlink・非 root 所有・他者書き込み可のいずれか。検査は symlink 非追従（`-L`）と `stat` の生モード
+/// （`%f`。ロケール非依存）で行う。
 const EXIT_PATH_UNSAFE: i32 = 202;
+/// 205: 実行権（claim）を確保できない（呼び出し側が先に取消した等）。`mount` しない。claim を本スクリプトが先に取って
+/// いれば、記録が確定するまで呼び出し側が有界に待つ。
 const EXIT_CLAIM_FAILED: i32 = 205;
+/// 207: マウント先のロック（`/run/fandhe/lock.<名前>`）を取れない。`flock -n` を 0.1 秒間隔で最大 100 回（約 10 秒で
+/// 打ち切り。REPAIR-5）試みて取れなければこれ。`flock` コマンドが無い環境も同じ（fail-closed）。ロックは
+/// プロセスの終了で必ず外れる。
 const EXIT_LOCK_BUSY: i32 = 207;
+/// 208: ロックの下でマウント先が既にマウント済み（拒否側の判定。帰属は flock の下の ID の差分で決めるため、
+/// 隠れた行があっても誤帰属しない）。
 const EXIT_ALREADY_MOUNTED: i32 = 208;
+/// 209: 記録を確定できず（取り下げを含む）、自分のマウント（同一プロセス内で特定した ID が
+/// マウント先の最上位であるもの）を外し、記録・claim・`.done` を消して終わった。
+/// 新しいマウントが無かった場合も 209。
 const EXIT_ROLLED_BACK_IN_GUEST: i32 = 209;
+/// 210: 209 の後始末で自分のマウントを外せなかった。外す前に、最上位の照合に加え `mid`（パスを開いた fd の
+/// `mnt_id`。祖先の overmount で別のマウントへ解決されないことの確認）も ID と照合し、不一致なら外さない（SEC-1）。
+/// 新しいマウントが複数で自分のものを特定できない場合も 210。記録（マウント ID または `none`）と `.done` を残し、
+/// 呼び出し側が [`MountError::unreleased`] に載せ、後の [`release_virtiofs_launch`] が [`STATUS_SCRIPT`] で
+/// 記録を読み直して回収する（記録が無ければ 209 で外し終えたとみなす）。
 const EXIT_GUEST_ROLLBACK_FAILED: i32 = 210;
 
 /// 呼び出しごとの nonce（[`MOUNT_SCRIPT`] の記録ファイル名）。16 進のみ（パス要素・シェル引数として安全）。
@@ -719,7 +655,16 @@ fn new_nonce() -> String {
     format!("{:08x}{seq:016x}{nanos:032x}", std::process::id())
 }
 
-/// 検証込みマウントコマンドの組み立て。`-t drvfs` が virtiofs で成立するかは実機未検証（#353 の virtiofs の回で確認する。REPAIR-3）。
+/// 検証込みマウントコマンド（[`MOUNT_SCRIPT`]）の組み立て。
+///
+/// 位置引数は `$1`=ホストディレクトリ・`$2`=マウント名・`$3`=オプション（`nosuid,nodev`。読み取り専用は `,ro` つき）・
+/// `$4`=呼び出しごとの nonce・`$5`=所有者のコンテナ ID（[`OwnerId`]。無ければ印 `.`）。値は固定スクリプトに埋め込まず
+/// 引数で渡すので、シェルのインジェクションは起きない（入力は検証済み newtype と 16 進の nonce）。
+///
+/// `mount -t drvfs <Windows パス> <マウント先>` が `virtiofs=true` 有効時に virtiofs で成立すること、`nosuid,nodev` の
+/// 受理、9P 経路で drvfs 共有が mountinfo 上の fstype `9p` になり `nosuid,nodev,ro` が受理されることは実機未検証
+/// （PoC-4 は机上調査のみ。WIN-2 の再検証条件。偽 `wsl.exe` は `9p` を返す前提）。実機確認は #353（TASK-22。
+/// `win1_win2_shared_mount_on_real_wsl2` の virtiofs と 9p の回）で行う（REPAIR-3）。
 fn mount_argv(
     distro: &DistroName,
     m: &SharedMount,
@@ -847,7 +792,7 @@ fn clear_record(distro: &DistroName, nonce: &str, exec: Exec<'_>) -> bool {
 /// 決める（同じマウント先の他のエントリから親として参照されていないものがちょうど 1 件）。`umount` に成功したら
 /// [`MOUNT_SCRIPT`] の記録と claim を消す。終了コード 203=最上位を確定できない・最上位が記録したマウントでない（外さない）。
 /// 214=パスを開いた fd の `mnt_id`（`mid`。祖先の overmount で隠れた行があるとパス解決の先は別のマウントになる）が
-/// 記録値と一致しない、または読めない（外さず、記録も消さない。#2973・SEC-1・WIN-1）。
+/// 記録値と一致しない、または読めない（外さず、記録も消さない。SEC-1・WIN-1）。
 /// それ以外は `umount` の終了コード（[`MOUNT_SCRIPT`] と同じ理由で、`umount(8)` の終了コード・シグナル終了と
 /// 重ならない 200 番台に置く）。ゲストの前提は既定ディストリ（Ubuntu）の `/bin/sh`（dash）・util-linux の `flock`・
 /// `umount`・fdinfo の `mnt_id:` 行（Linux 3.15 以降。busybox 系は未検証）。残る窓（`mid` の fd を閉じてから `umount` まで）に同じマウント先へマウントできるのは
@@ -1005,11 +950,18 @@ fn find_mount<'a>(entries: &'a [MountEntry], guest_path: &str) -> Option<&'a Mou
 /// （overmount）、`guest_path` の行がその下に隠れていても、その行を「最上位」として返してしまう。本関数は
 /// `/` の最上位から `guest_path` の要素ごとの接頭辞を順に降り、親が現在のマウントである行だけを辿る。
 /// 同じマウント先に積まれたマウントは親子の連鎖で最上位まで進む。隠れた行は辿れないので `None` になる
-/// （#2908・SEC-1・NET-1。mountinfo は fd を持てないホスト側の近似で、カーネルのパス解決と同じ親子関係を模す）。
+/// （SEC-1・NET-1。mountinfo は fd を持てないホスト側の近似で、カーネルのパス解決と同じ親子関係を模す）。
 ///
 /// `None` を返す場合: `/` の最上位を確定できない・同じ親の下に同じマウント先が複数ある・`guest_path` に
 /// 到達しない（隠れている・マウント先でない）・親子関係が循環している。呼び出し側は所有を確認できない
 /// ものとして扱い、外さない（fail-closed）。`guest_path` は `/` 始まりの正規形（固定基底配下の検証済み名）を前提にする。
+///
+/// 呼び出し元: ホストの `verify_shared`・`rollback`・`record_matches_mounts`（隠れていれば `None` で既存の拒否・
+/// 未解除報告・矛盾扱いに入る）。ゲストの [`UMOUNT_SCRIPT`]・[`MOUNT_SCRIPT`] 自己後始末は、最上位照合に加え
+/// `umount` の直前にパスを開いた fd の `mnt_id`（`/proc/self/fdinfo/<fd>`）を記録値と照合する。それ以外の文字列照合
+/// （事前検査・件数報告・ID による照合・`parse_mountinfo`・[`MOUNT_SCRIPT`] の 208 判定）は、拒否側・保守側・
+/// 実体照合のため取り違えが起きない。`parse_mountinfo` の復号は、[`MountName`] が ASCII 英数字と `.`・`_`・`-` だけで
+/// マウント先に 8 進エスケープ対象が現れないため、ゲストの生の文字列とホストの復号後の文字列で判定が一致する。
 fn find_reachable_mount<'a>(entries: &'a [MountEntry], guest_path: &str) -> Option<&'a MountEntry> {
     let mut cur = find_mount(entries, "/")?;
     // 親子の連鎖を辿る総回数の上限（行数。循環した親子関係で止まらなくなるのを防ぐ。REPAIR-5）。
@@ -1240,6 +1192,10 @@ fn unreleased_launch(
 /// 未確定（`None`）のまま載せ、[`release_virtiofs_launch`] がゲスト内の記録で所有を確かめてから回収する。
 /// 記録の無い（mount したプロセスの証拠が無い）マウント（`mount ownership unconfirmed`）は自分のものと
 /// 確定できないため載せない。
+///
+/// 後始末の追跡の前提: ゲスト内の root は信頼境界の内側として扱い、root や WSL がゲスト内プロセスを強制終了した
+/// 場合の後始末は対象外とする。`/run/fandhe` の残留物（柵の claim・ロックファイル・未回収の記録）は tmpfs 上にあり
+/// WSL の再起動で消える。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountError {
     error: Wsl2Error,
@@ -1254,7 +1210,8 @@ impl MountError {
         self.error.code()
     }
 
-    /// 英語の説明（ホストパス・生出力は含まない）。
+    /// 英語の説明。英語の固定文言と数値だけを載せ、ホストパス・ユーザー名・`.wslconfig` の内容・`wsl.exe` の生出力は
+    /// 載せない。
     pub fn message(&self) -> &str {
         self.error.message()
     }
@@ -1456,31 +1413,26 @@ fn with_rollback_note(e: Wsl2Error, outcome: &RollbackOutcome) -> Wsl2Error {
     Wsl2Error::new(e.code(), message)
 }
 
-/// 1 件のマウント（mount）。[`MOUNT_SCRIPT`] が同じプロセス内で特定したマウント ID を所有の証拠として
-/// `owned` に積む。パス検証・ディレクトリ作成・mount・特定は [`MOUNT_SCRIPT`] が 1 プロセスで行う（TOCTOU 防止）。
+/// 1 件のマウント（mount）。[`MOUNT_SCRIPT`] が特定したマウント ID を所有の証拠として `owned` に積む。
 ///
-/// 所有の判定には、mount を実行したプロセス自身が作った証拠（標準出力、または `wsl.exe` の待機タイムアウト等で
-/// 標準出力を失った場合はゲスト内の記録 `/run/fandhe/<nonce>`）だけを使い、別の `wsl.exe` 呼び出しでの
-/// mountinfo の差分からは推定しない（他者のマウントを自分のものとみなさない）。
+/// 所有の判定には mount を実行したプロセス自身の証拠（標準出力、失った場合〔`wsl.exe` の待機タイムアウト等〕は
+/// ゲスト内の記録 `/run/fandhe/<nonce>`）だけを使い、別の `wsl.exe` 呼び出しの mountinfo の差分から推定しない
+/// （他者のマウントを自分のものとみなさない）。
 ///
 /// mount の結果ごとの扱い:
-/// - [`MOUNT_SCRIPT`] の検証失敗・実行権の確保失敗・マウント先のロック待ちの打ち切り・ロック下での既存マウント
-///   （200〜202・205・207・208）: `mount` を実行する前に終了しているので、そのまま返す。記録を確定できずゲスト内で
-///   自分のマウントを外した（209）・外せなかった（210）場合も、所有せずにそのまま返す。
+/// - 200〜202・205・207・208（`mount` の前に終了）・209・210（ゲスト内で外した・外せなかった）: 所有せず返す。
 /// - 成功: 証拠のマウント ID を記録する。証拠が無ければ（新しいマウントを 1 件に特定できない）記録せず、
 ///   `ownership unconfirmed` の失敗を返す（fail-closed）。
 /// - それ以外の失敗（`mount(8)` の終了コード・`wsl.exe` のタイムアウト・出力読み取り失敗・`wsl.exe` 自身の異常値）:
-///   `mount(8)` はマウント成立後の処理でも失敗を返しうるため、終了コードだけで未成立と決めない。証拠があれば
-///   `owned` に積んで元のエラーを返し、呼び出し側の [`rollback`] がマウント ID を再確認して外す。証拠が無ければ
-///   外さず、マウント先に mount 前に無かったマウントが残っていれば（または確認できなければ）
-///   `ownership unconfirmed` を付けて返す。記録・mountinfo の読み直しは [`MAX_RECOVERY_READS`] 回 ×
-///   呼び出しごとのタイムアウトで有界（REPAIR-5）。
+///   `mount(8)` は成立後の処理でも失敗を返しうるため、終了コードだけで未成立と決めない。証拠があれば `owned` に
+///   積んで元のエラーを返し、呼び出し側の [`rollback`] がマウント ID を再確認して外す。無ければ外さず、mount 前に
+///   無かったマウントが残っていれば（または確認できなければ）`ownership unconfirmed` を付けて返す。記録・mountinfo
+///   の読み直しは [`MAX_RECOVERY_READS`] 回 × 呼び出しごとのタイムアウトで有界（REPAIR-5）。
 ///
-/// タイムアウト後にゲスト内の処理が遅れて動き出しても、[`RECORD_SCRIPT`] が実行権（claim）を先に取るので
-/// マウントは成立しない。`mount` の途中で上限まで記録が確定しなければ（`mount(2)` が戻らない等）、
-/// [`ABANDON_SCRIPT`] で取り下げ、`mount` が戻った時点でゲスト内の [`MOUNT_SCRIPT`] が自分のマウントを外す。
-/// 取り下げもできなければ `ownership unconfirmed` として返す。ゲスト内のプロセス自体が外部から強制終了された
-/// 場合の後始末は対象外（実機での挙動確認は未実施で追跡は #3137。REPAIR-3）。
+/// タイムアウト後に遅れて動き出しても [`RECORD_SCRIPT`] が claim を先に取るので成立しない。記録が上限まで
+/// 確定しなければ（`mount(2)` が戻らない等）[`ABANDON_SCRIPT`] で取り下げ、`mount` が戻った時点で
+/// [`MOUNT_SCRIPT`] が自分のマウントを外す。取り下げもできなければ `ownership unconfirmed`。ゲスト内プロセスの
+/// 強制終了後の後始末は対象外（追跡は #3137。REPAIR-3）。
 fn mount_one(
     distro: &DistroName,
     m: &SharedMount,
@@ -1998,12 +1950,12 @@ fn release_recorded(
     outcome
 }
 
-// ---- コンテナ ID からの回収（別プロセスから。#1412） ----
+// ---- コンテナ ID からの回収（別プロセスから） ----
 
 /// ゲスト内で、コンテナ ID（`$1`）を所有者とする記録（`/run/fandhe/<nonce>`）だけを列挙するスクリプト。
 ///
 /// [`prepare_virtiofs_launch`] を呼んだプロセスが解除に失敗したまま終わっても、別のプロセスが同じディストリと
-/// コンテナ ID だけを手がかりに自分のマウントを見つけられるようにする（WIN-1・WIN-2・PLUG-7・#1412）。所有情報を
+/// コンテナ ID だけを手がかりに自分のマウントを見つけられるようにする（WIN-1・WIN-2・PLUG-7）。所有情報を
 /// ホスト側に置かず、ゲスト内の記録を正とする（VM の再起動で記録ごと消えるため、古い記録で別のマウントを外さない）。
 ///
 /// 読む前に `/`・`/run`・`/run/fandhe` が root 所有・他者書き込み不可・symlink でないことを [`MOUNT_SCRIPT`] と同じ
@@ -2011,7 +1963,7 @@ fn release_recorded(
 /// `lock.*`・`*.tmp`・`*.claim`・`*.done` は読まない。各エントリは symlink でない通常ファイルで root 所有・
 /// 他者書き込み不可のものだけを読む。所有者で絞る前に、全エントリについて「512 バイト未満で、空でない
 /// ちょうど 3 行（`read` がすべて成功し 4 行目が無い）」を検証し、行の欠落・余分な行・上限での切り詰め・読み取り
-/// 失敗は `bad <nonce>` で報告する（所有者が別でも形式違反は黙って落とさない。#1412）。ただし、旧形式の記録
+/// 失敗は `bad <nonce>` で報告する（所有者が別でも形式違反は黙って落とさない）。ただし、旧形式の記録
 /// （マウント ID の 10 進または `none` だけの 1 行。WSL を再起動せずに更新すると残る）は所有者を持たないため
 /// `old <nonce>` で報告して読み飛ばす（`bad` にしない。他のコンテナの回収を止めない）。形式を満たし 3 行目
 /// （所有者）が `$1` と一致するものを `rec <nonce> <マウント ID|none> <マウント先>` の 1 行で出力する。基準を満たさないエントリは読まずに
@@ -2287,12 +2239,11 @@ pub(super) fn recover_with_program(
 }
 
 /// コンテナ ID `owner` が所有する共有マウントを、作成したプロセスとは別のプロセスから検証つきで回収する
-/// （WIN-1・WIN-2・PLUG-7・REPAIR-5・#1412）。
+/// （WIN-1・WIN-2・PLUG-7・REPAIR-5）。
 ///
 /// [`LaunchRequest::with_owner`] で ID を付けて準備したマウントは、ゲスト内の記録にコンテナ ID とマウント先が
-/// 残る。[`PreparedLaunch`] を失った（作成したプロセスが解除に失敗したまま終わった等）場合でも、同じ `distro` と
-/// `owner` だけを手がかりに、記録を検証してから自分のマウントだけを外す。別のコンテナ ID のマウントと記録には
-/// 触れない。起動時の一括解除はしない。
+/// 残る。[`PreparedLaunch`] を失った場合でも、同じ `distro` と `owner` だけを手がかりに、記録を検証してから
+/// 自分のマウントだけを外す。別のコンテナ ID のマウントと記録には触れず、起動時の一括解除もしない。
 ///
 /// - 記録が 1 件も無い: `Ok`（[`RecoveryReport::found`] が 0。呼び出し側が「回収するものが無い」と判断できる）。
 /// - 記録が改ざんされている（symlink・root 以外の所有・不正なマウント先・形式違反・マウント ID の不一致）:
@@ -2303,11 +2254,9 @@ pub(super) fn recover_with_program(
 /// - 期限切れ: `TIMEOUT`。`timeout` は検索・mountinfo の読み取り・各 umount で共有する合計期限。解除段階で
 ///   期限切れになった場合も `TIMEOUT` のまま返し、未解除のマウントは [`MountError::unreleased`] に載せる。
 ///
-/// # 未実装範囲（REPAIR-3）
-///
-/// 本関数の呼び出し側（`fandhe-container-plugin-windows` の stop、または起動役の delete）への接続は未実装。
-/// 回収の主体は `docs/design/windows-execution-layout.md` の論点 4 で起動役の delete に決まり（2026-11-13 に #2230 で承認）、
-/// 接続は #4679 で追う。ID を付けずに準備したマウントは本関数では引けない。
+/// 未実装範囲（REPAIR-3）: 本関数の呼び出し側（`fandhe-container-plugin-windows` の stop、または起動役の delete）への
+/// 接続。回収の主体は `docs/design/windows-execution-layout.md` の論点 4 で起動役の delete に決まっており、接続は
+/// #4679 で追う。ID を付けずに準備したマウントは本関数では引けない。
 pub fn release_container_mounts(
     distro: &DistroName,
     owner: &OwnerId,
@@ -2754,7 +2703,7 @@ mod tests {
         assert!(UMOUNT_SCRIPT.contains(
             "command -v flock > /dev/null || exit 207; exec 9> \"/run/fandhe/lock.${1##*/}\"; "
         ));
-        // #2973: パス解決先の mnt_id の照合（mid）が両スクリプトにあり、UMOUNT_SCRIPT では 203 の後・umount の前。
+        // パス解決先の mnt_id の照合（mid）が両スクリプトにあり、UMOUNT_SCRIPT では 203 の後・umount の前。
         assert!(UMOUNT_SCRIPT.contains(mnt_id_sh!()) && MOUNT_SCRIPT.contains(mnt_id_sh!()));
         assert!(UMOUNT_SCRIPT.contains(
             "|| exit 203; [ \"$(mid \"$1\")\" = \"$2\" ] || exit 214; umount \"$1\" || exit $?; "
@@ -2990,13 +2939,13 @@ mod tests {
         /// true なら UMOUNT_SCRIPT の照合直前に同じマウント先へ他者のマウントが積まれる（照合と解除の競合の模擬）。
         stack_before_umount: bool,
         /// `Some(祖先のパス)` なら UMOUNT_SCRIPT の照合の前に、その祖先へ tmpfs が overmount される
-        /// （対象の行は mountinfo に残るが、パス解決では隠れる。#2973）。
+        /// （対象の行は mountinfo に残るが、パス解決では隠れる）。
         overmount_before_umount: Option<&'static str>,
-        /// `Some(祖先のパス)` なら MOUNT_SCRIPT の自己後始末の前に、その祖先へ tmpfs が overmount される（#2973）。
+        /// `Some(祖先のパス)` なら MOUNT_SCRIPT の自己後始末の前に、その祖先へ tmpfs が overmount される。
         overmount_before_self_umount: Option<&'static str>,
         /// 親のマウント ID の明示（マウント ID → 親）。無い行は同じマウント先の直前のマウント、無ければ `/`。
         parent_override: std::collections::HashMap<u32, u32>,
-        /// 直近の UMOUNT_SCRIPT の模擬の終了コード（203・214・0。#2973）。
+        /// 直近の UMOUNT_SCRIPT の模擬の終了コード（203・214・0）。
         last_umount_exit: Option<i32>,
         /// `Some(code)` なら mount を成立させたうえで終了コード `code` の失敗を返す（16 等の不確定な失敗の模擬）。
         landed_exit_code: Option<i32>,
@@ -3168,7 +3117,7 @@ mod tests {
                     self.push_tmpfs(anc);
                 }
                 match self.mounts.iter().rposition(|(p, _)| p == target) {
-                    // 最上位の文字列照合に加え、パス解決先の mnt_id（mid）も一致するときだけ外す（#2973）。
+                    // 最上位の文字列照合に加え、パス解決先の mnt_id（mid）も一致するときだけ外す。
                     Some(i)
                         if self.ids.get(i) == Some(&m)
                             && self.resolve_id(target) == Some(m)
@@ -3469,7 +3418,7 @@ mod tests {
                         self.last_umount_exit = Some(203);
                         return fail_cat(203);
                     }
-                    // パスを開いた fd の mnt_id（mid）の照合: 祖先の overmount で解決先が変われば外さない（#2973）。
+                    // パスを開いた fd の mnt_id（mid）の照合: 祖先の overmount で解決先が変われば外さない。
                     if self.resolve_id(target).map(|v| v.to_string()).as_deref() != Some(*id) {
                         self.last_umount_exit = Some(214);
                         return fail_cat(214);
@@ -4155,7 +4104,7 @@ mod tests {
     }
 
     /// 準備直後の `/mnt/fandhe/a`（ID 100）の祖先 `/mnt/fandhe` へ tmpfs（ID 101）を overmount した状態の模擬ゲストと
-    /// 準備結果（#2973）。
+    /// 準備結果。
     fn guest_with_hidden_mount() -> (Guest, PreparedLaunch) {
         let mut g = Guest::new("virtiofs");
         let r = req(vec![sm("C:\\a", "a", false)]);
@@ -4164,7 +4113,7 @@ mod tests {
         (g, p)
     }
 
-    /// 祖先の overmount の中に、同じパス文字列の別のマウント（ID 102、親は overmount の 101）を置く（#2973）。
+    /// 祖先の overmount の中に、同じパス文字列の別のマウント（ID 102、親は overmount の 101）を置く。
     fn add_mount_inside_overmount(g: &mut Guest) {
         g.mounts
             .push(("/mnt/fandhe/a".to_string(), "virtiofs".to_string()));
@@ -4183,7 +4132,7 @@ mod tests {
         }]
     }
 
-    /// #2973・SEC-1・WIN-1: 祖先の overmount で隠れた記録のマウントは、`verify_shared` が「最上位を確定できない」で拒否する。
+    /// SEC-1・WIN-1: 祖先の overmount で隠れた記録のマウントは、`verify_shared` が「最上位を確定できない」で拒否する。
     #[test]
     fn sec1_2973_verify_shared_rejects_hidden_mount() {
         let (mut g, _p) = guest_with_hidden_mount();
@@ -4200,7 +4149,8 @@ mod tests {
         assert!(g.umounts.is_empty());
     }
 
-    /// #2973: overmount の中に別の `/mnt/fandhe/a`（ID 102）があれば、それが到達するので「別のマウントに差し替わった」で拒否する。
+    /// overmount の中に別の `/mnt/fandhe/a`（ID 102）があれば、
+    /// それが到達するので「別のマウントに差し替わった」で拒否する。
     #[test]
     fn sec1_2973_verify_shared_rejects_mount_inside_overmount() {
         let (mut g, _p) = guest_with_hidden_mount();
@@ -4218,7 +4168,7 @@ mod tests {
         assert!(g.umounts.is_empty());
     }
 
-    /// #2973: 隠れたマウントを `release` は外さず（`UMOUNT_SCRIPT` も呼ばない）、未解除 1 件として記録を残す。
+    /// 隠れたマウントを `release` は外さず（`UMOUNT_SCRIPT` も呼ばない）、未解除 1 件として記録を残す。
     #[test]
     fn sec1_2973_release_does_not_unmount_hidden_mount() {
         let (mut g, p) = guest_with_hidden_mount();
@@ -4232,7 +4182,7 @@ mod tests {
         assert_eq!(g.clears, 0);
     }
 
-    /// #2973: overmount の中の別のマウント（ID 102）を取り違えて外さず、隠れた自分のマウント（ID 100）も外さない。
+    /// overmount の中の別のマウント（ID 102）を取り違えて外さず、隠れた自分のマウント（ID 100）も外さない。
     #[test]
     fn sec1_2973_release_does_not_unmount_mount_inside_overmount() {
         let (mut g, p) = guest_with_hidden_mount();
@@ -4243,7 +4193,7 @@ mod tests {
         assert_eq!(g.clears, 0);
     }
 
-    /// #2973・A1: ホストの照合を通った後でパス解決先が変わる（祖先の overmount）と、`UMOUNT_SCRIPT` は 214 で
+    /// A1: ホストの照合を通った後でパス解決先が変わる（祖先の overmount）と、`UMOUNT_SCRIPT` は 214 で
     /// 外さず、記録も消さない。ホストは mountinfo の読み直しで ID の残存を見て未解除（retry）にする。
     #[test]
     fn sec1_2973_umount_script_refuses_when_path_resolves_elsewhere() {
@@ -4262,7 +4212,7 @@ mod tests {
         assert_eq!(g.clears, 0);
     }
 
-    /// #2973・A1: 記録を確定できずゲスト内で自分のマウントを外す経路（MOUNT_SCRIPT の自己後始末）でも、パス解決先が
+    /// A1: 記録を確定できずゲスト内で自分のマウントを外す経路（MOUNT_SCRIPT の自己後始末）でも、パス解決先が
     /// 変わっていれば外さず 210 で終え、記録（ID）と `.done` を残す。
     #[test]
     fn sec1_2973_guest_self_cleanup_keeps_mount_when_path_resolves_elsewhere() {
@@ -4286,7 +4236,7 @@ mod tests {
         assert_eq!(g.dones.len(), 1);
     }
 
-    /// #2973・A1・A2: 実 `sh` で `mid` の断片を回す。`/` の `mnt_id` は mountinfo の `/` の ID と一致し、記録値と
+    /// A1・A2: 実 `sh` で `mid` の断片を回す。`/` の `mnt_id` は mountinfo の `/` の ID と一致し、記録値と
     /// 違う・存在しない・ディレクトリでないパスでは出力が空（不一致）になる。
     #[cfg(target_os = "linux")]
     #[test]
@@ -4348,7 +4298,7 @@ mod tests {
         assert!(UMOUNT_SCRIPT.contains("[ \"$n\" = 1 ] && [ \"$top\" = \"$2\" ] || exit 203; "));
     }
 
-    /// #2908・SEC-1・NET-1: 祖先の overmount で隠れたマウントは到達判定で `None`、文字列照合は取り違える。
+    /// SEC-1・NET-1: 祖先の overmount で隠れたマウントは到達判定で `None`、文字列照合は取り違える。
     #[test]
     fn sec1_2908_hidden_mount_is_not_reachable() {
         let base = "1 0 0:1 / / rw - ext4 x rw\n\
@@ -4356,7 +4306,7 @@ mod tests {
                     100 10 0:3 / /mnt/fandhe/a rw - virtiofs x rw\n\
                     200 10 0:4 / /mnt/fandhe rw - tmpfs x rw\n";
         let e = parse_mountinfo(base).unwrap();
-        // 文字列だけの照合は隠れた 100 を返す（旧挙動）。
+        // 文字列だけの照合は隠れた 100 を返してしまう。
         assert_eq!(
             find_mount(&e, "/mnt/fandhe/a").map(|m| m.mount_id),
             Some(100)
@@ -4371,7 +4321,7 @@ mod tests {
         );
     }
 
-    /// #2908: 到達判定の積み重ね・兄弟・`/` の扱い。
+    /// 到達判定の積み重ね・兄弟・`/` の扱い。
     #[test]
     fn sec1_2908_reachable_mount_stack_and_roots() {
         let text = "102 100 0:4 / /mnt/fandhe/a rw - tmpfs x rw\n\
@@ -4400,7 +4350,7 @@ mod tests {
         assert_eq!(find_reachable_mount(&e, "/mnt/fandhe/a"), None);
     }
 
-    /// #2908: 隠れたマウントは `record_matches_mounts` で矛盾とする（`verify_shared`・`rollback` は同じ到達判定が `None` を返して
+    /// 隠れたマウントは `record_matches_mounts` で矛盾とする（`verify_shared`・`rollback` は同じ到達判定が `None` を返して
     /// 既存の拒否・未解除報告の分岐に入る）。
     #[test]
     fn sec1_2908_hidden_mount_is_a_record_mismatch() {
@@ -5007,7 +4957,7 @@ mod tests {
             Some(vec![("/mnt/fandhe/a", Some(100), false)])
         );
     }
-    // ---- コンテナ ID からの回収（#1412。WIN-1・WIN-2・PLUG-7・REPAIR-5） ----
+    // ---- コンテナ ID からの回収（WIN-1・WIN-2・PLUG-7・REPAIR-5） ----
 
     fn owner(s: &str) -> OwnerId {
         OwnerId::parse(s).expect("valid owner id")
@@ -5057,7 +5007,7 @@ mod tests {
         }
     }
 
-    /// #1412: コンテナ ID は mount スクリプトの `$5` に渡り、未設定は印 `.`（実在の ID と衝突しない）。
+    /// コンテナ ID は mount スクリプトの `$5` に渡り、未設定は印 `.`（実在の ID と衝突しない）。
     #[test]
     fn mount_argv_passes_owner_as_fifth_positional() {
         let d = distro_name();
@@ -5138,7 +5088,7 @@ mod tests {
         }
     }
 
-    /// #1412: 実際の `sh` で LOOKUP_SCRIPT の記録の選別を回す（所有者・root 検査だけを一時ディレクトリ向けに外す）。
+    /// 実際の `sh` で LOOKUP_SCRIPT の記録の選別を回す（所有者・root 検査だけを一時ディレクトリ向けに外す）。
     /// 所有者行の欠落・余分な行・空行・512 バイト以上は、所有者が別でも `bad`、正常な記録だけが `rec` になる。
     #[cfg(target_os = "linux")]
     #[test]
@@ -5200,7 +5150,7 @@ mod tests {
         );
     }
 
-    /// #1412: 記録は 3 行になっても、1 行目だけを読む既存の読み手はマウント ID を取り出せる。
+    /// 記録は 3 行になっても、1 行目だけを読む既存の読み手はマウント ID を取り出せる。
     #[test]
     fn record_is_three_lines_and_first_line_readers_still_work() {
         let mut g = Guest::new("virtiofs");
@@ -5213,7 +5163,7 @@ mod tests {
         assert!(is_none_record(b"none\n/mnt/fandhe/a\n.\n"));
         assert!(is_none_record(b"none\n"));
         assert_eq!(parse_recorded_id(b"12 13\n/mnt/fandhe/a\n.\n"), None);
-        // 通常の解除（PreparedLaunch 経路）も 3 行の記録で従来どおり動く。
+        // 通常の解除（PreparedLaunch 経路）も 3 行の記録でも動く。
         assert_eq!(release_with_exec(&p, &mut |a, m| g.run(a, m)).failures(), 0);
         assert!(g.records.is_empty());
         // ID なしの準備は印 `.` を書く。
@@ -5259,7 +5209,7 @@ mod tests {
         assert!(g.records.is_empty() && g.claims.is_empty());
     }
 
-    /// #1412: 1 つのコンテナ ID に複数の共有マウントがあれば、全部を外す（検索 1 回・mountinfo 1 回・umount 各 1 回）。
+    /// 1 つのコンテナ ID に複数の共有マウントがあれば、全部を外す（検索 1 回・mountinfo 1 回・umount 各 1 回）。
     #[test]
     fn recover_releases_every_mount_of_the_owner() {
         let mut g = Guest::new("virtiofs");
@@ -5279,7 +5229,7 @@ mod tests {
         assert!(g.cat_calls > cats);
     }
 
-    /// #1412: 記録が 1 件も無ければ `Ok`（found 0）。mountinfo も読まず何も外さない。ID なしで準備した
+    /// 記録が 1 件も無ければ `Ok`（found 0）。mountinfo も読まず何も外さない。ID なしで準備した
     /// マウントは ID では引けず、触れない（fail-closed）。
     #[test]
     fn recover_with_no_records_does_nothing() {
@@ -5294,8 +5244,8 @@ mod tests {
         assert_eq!(g.records.len(), 1);
     }
 
-    /// #1412: 旧形式 1 行の記録（`old` の報告）は所有者を持たないので読み飛ばし、別コンテナの回収を止めない。
-    /// 壊れた記録（`bad`）は従来どおり拒否する。
+    /// 旧形式 1 行の記録（`old` の報告）は所有者を持たないので読み飛ばし、別コンテナの回収を止めない。
+    /// 壊れた記録（`bad`）は拒否する。
     #[test]
     fn recover_skips_legacy_records_but_rejects_bad_ones() {
         let mut g = Guest::new("virtiofs");
@@ -5438,7 +5388,7 @@ mod tests {
         assert!(g.records.is_empty() && g.claims.is_empty());
     }
 
-    /// WIN-2・#1412: `none` の記録は消さないので、再試行しても残置を検出して未完了のまま報告する（found=0 にならない）。
+    /// WIN-2: `none` の記録は消さないので、再試行しても残置を検出して未完了のまま報告する（found=0 にならない）。
     #[test]
     fn recover_keeps_unattributed_record_and_reports_again_on_retry() {
         let mut g = Guest::new("virtiofs");
@@ -5457,7 +5407,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5・#1412: 記録の削除に失敗（`/run` が読み取り専用等）したら `Ok(released)` にせず未完了として保持する。
+    /// REPAIR-5: 記録の削除に失敗（`/run` が読み取り専用等）したら `Ok(released)` にせず未完了として保持する。
     #[test]
     fn recover_reports_incomplete_when_stale_record_cannot_be_removed() {
         let mut g = Guest::new("virtiofs");
@@ -5476,7 +5426,7 @@ mod tests {
         assert!(g.records.is_empty());
     }
 
-    /// REPAIR-5・#1412: umount は成功したが UMOUNT_SCRIPT が記録を消せなかった（213）場合も、完了にせず保持する。
+    /// REPAIR-5: umount は成功したが UMOUNT_SCRIPT が記録を消せなかった（213）場合も、完了にせず保持する。
     #[test]
     fn recover_reports_incomplete_when_umount_script_cannot_remove_record() {
         let mut g = Guest::new("virtiofs");

@@ -1,4 +1,4 @@
-//! macOS VM の cold start 計測ハーネス（MAC-2・MAC-1・REPAIR-4・REPAIR-5・REPAIR-12。TASK-70 〔#381〕の準備・TASK-64 追補・#1879）。
+//! macOS VM の cold start 計測ハーネス（MAC-2・MAC-1・REPAIR-4・REPAIR-5・REPAIR-12・TASK-70 準備・TASK-64）。
 //!
 //! 役割: 実機 macOS で `Vm::launch`（platform-macos の公開 API）を試行ごとに新しい VM で呼び、
 //! 起動完了マーカー（ready）がコンソールログに現れるまでの時間を複数回測って JSON で出す。
@@ -12,9 +12,8 @@
 //! - 終点の分解能: watcher は名目 1 ms 間隔でログを読む。ready を観測した読み取りと直前の読み取りの時刻差を
 //!   `end_window` として試行ごとに出す（ホスト側の pipe → ファイルの遅れは含まれず、計測していない）。
 //!
-//! `make bench-macos-cold-start`（`benches/tests/macos_cold_start.rs`・TASK-113.4・PLUG-6）とは別の計測である。
-//! あちらは模擬制御コアで plugin 境界の上乗せだけを測り、実 VM を起動しない。本ハーネスは plugin
-//! （`fandhe-container-plugin-macos`）を経由する cold start も測らない（範囲外）。
+//! `make bench-macos-cold-start`（`benches/tests/macos_cold_start.rs`・TASK-113.4・PLUG-6）とは別の計測で、あちらは模擬制御コアで
+//! plugin 境界の上乗せだけを測り実 VM を起動しない。本ハーネスは plugin 経由の cold start も測らない（範囲外）。
 //!
 //! 二層構成: 純粋ロジック（引数の検証・集計・JSON 整形・マーカー走査・watcher）は全 OS の既定集合で具体値を照合する。
 //! 実 VM を起動する 1 件は macOS 限定の `#[ignore]` で分離する（実機 macOS 13 以上・

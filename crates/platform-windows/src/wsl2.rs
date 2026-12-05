@@ -1,25 +1,23 @@
-//! WSL2 の検出・バージョン確認ラッパー（TASK-67.3・#374。WIN-1・WIN-2・ERR-1・REPAIR-5）。
+//! WSL2 の検出・バージョン確認ラッパー（TASK-67.3。WIN-1・WIN-2・ERR-1・REPAIR-5）。
 //!
-//! `wsl.exe --version` と `wsl.exe -l -v` を起動し、WSL2 が使えるか・どのディストリがあるか・
-//! WSL / カーネル / Windows のバージョンを構造化した型で返す。Windows では WSL2 経由を MVP の
-//! 主経路とするため（WIN-1）、後続の virtiofs マウント・起動（TASK-67.4・#375。WIN-2）や
-//! 9P フォールバック（TASK-67.5・#376）が最初に呼ぶ前提確認がここにある。
+//! `wsl.exe --version` と `wsl.exe -l -v` を起動し、WSL2 が使えるか・どのディストリがあるか・WSL / カーネル /
+//! Windows のバージョンを構造化した型で返す。WSL2 経由が MVP の主経路（WIN-1）のため、後続の virtiofs マウント・
+//! 起動（TASK-67.4・WIN-2）や 9P フォールバック（TASK-67.5）が最初に呼ぶ前提確認になる。
 //! 実行時は `fandhe-container-plugin-windows`（TASK-116）から別プロセスとして呼ばれる。
 //!
 //! 構成:
 //! - `parse`: バイト列のデコードと出力解析（純粋関数。3 OS でユニットテストする）
-//! - `run`: タイムアウトと出力量上限つきの外部プロセス実行器（REPAIR-5。Windows では子孫を Job Object で
-//!   まとめて終了させる部分だけ `cfg(windows)` で分岐する）
+//! - `run`: タイムアウトと出力量上限つきの外部プロセス実行器（REPAIR-5。Job Object の部分だけ `cfg(windows)`）
+//! - `mount`: virtiofs 共有マウントと起動前の検証シーケンス（TASK-67.4）
 //! - 本ファイル: 公開 API・エラー型・`wsl.exe` のパス解決（`cfg(windows)` で分岐する）
 //!
-//! 安全性: シェルを介さず固定の引数配列で起動し、`PATH` 探索はしない（`GetSystemDirectoryW` が返す
-//! システムディレクトリ配下の `wsl.exe` の絶対パスのみ）。`wsl.exe` の出力は untrusted として扱い、不明な形式は fail-closed で `Err` にする。
+//! 安全性: シェルを介さず固定の引数配列で起動し、`PATH` 探索はしない（`GetSystemDirectoryW` が返すシステム
+//! ディレクトリ配下の `wsl.exe` の絶対パスのみ）。出力は untrusted として扱い、不明な形式は fail-closed で `Err`。
 //! 管理者権限を要する WSL の有効化はせず、手順の案内だけを返す。
 //!
-//! virtiofs 共有マウントと起動前の検証シーケンス（TASK-67.4・#375）は `mount` モジュール。
-//!
-//! エラー型は crate 共通の `error` モジュールの `WinError` / `WinErrorCode` に統合済み（TASK-67.5・#376。
-//! `Wsl2Error` / `Wsl2ErrorCode` は互換の別名）。実機の `wsl.exe` での確認は #353・#1629 の実機試験が `detect` を通す範囲で得られる（出力形式・終了コードの確認は受け入れ条件に無く追跡は #3137。REPAIR-3）。
+//! エラー型は crate 共通の `error` モジュールの `WinError` / `WinErrorCode`（TASK-67.5。`Wsl2Error` / `Wsl2ErrorCode`
+//! は互換の別名）。実機の `wsl.exe` の出力形式・終了コードの確認は受け入れ条件に無く、追跡は #3137（REPAIR-3。
+//! #353・#1629 の実機試験が `detect` を通す範囲で得られる）。
 
 mod mount;
 mod parse;
@@ -279,7 +277,7 @@ pub mod test_support {
     }
 
     /// `program` を `wsl.exe` とみなす [`super::release_container_mounts`]（別プロセスからの回収。結合試験
-    /// `tests/wsl2_mount.rs`。#1412・WIN-2・PLUG-7）。
+    /// `tests/wsl2_mount.rs`。WIN-2・PLUG-7）。
     pub fn release_container_mounts_with_program(
         program: &Path,
         distro: &DistroName,

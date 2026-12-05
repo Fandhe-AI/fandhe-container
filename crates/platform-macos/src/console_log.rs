@@ -1,41 +1,23 @@
 //! シリアルコンソール出力のホスト側書き出し（追記量の上限つき）（MAC-1・TASK-64.3）。
 //!
-//! 背景: `VZFileHandleSerialPortAttachment` にログファイルの fd を直接渡すと、VZ がゲストの出力を
-//! 無制限に追記し、ゲストがホストのディスクを枯渇させ得る（#1366 の security-auditor 事後レビュー P1-3）。
-//! VZ 側にも macOS にもファイル単位の追記上限を設ける手段がない（`RLIMIT_FSIZE` はプロセス全体に効き
-//! `SIGXFSZ` を伴う）ため、pipe を挟む。
+//! VZ にログの fd を直接渡すとゲストがホストのディスクを枯渇させ得る。macOS にファイル単位の追記上限は無く
+//! （`RLIMIT_FSIZE` はプロセス全体に効き `SIGXFSZ` を伴う）、pipe を挟んで上限を掛ける。
 //!
-//! 構成: `ConsoleLogSink::spawn` が pipe を作り、読み出し端と検証・open 済みのログファイルを専用スレッドへ
-//! 渡す。スレッドは `copy_capped` でゲスト出力をファイル長が上限に達するまで書き出し、超えたら区切り文
-//! [`TRUNCATION_MARKER`] を 1 回だけ書いて以降を読み捨てる。書き込み端は `config::build_vz_configuration`
-//! が `NSFileHandle` に包んで VZ へ渡す（macOS）。
+//! 構成: `ConsoleLogSink::spawn` が pipe と書き出しスレッドを作る。スレッドは `copy_capped` でファイル長が上限に
+//! 達するまで書き出し、超えたら [`TRUNCATION_MARKER`] を 1 回だけ書いて以降を読み捨てる。
+//! 書き込み端は `config::build_vz_configuration` が `NSFileHandle` に包んで VZ へ渡す。
 //!
-//! - 可観測性（REPAIR-4）: 上限到達・ログへの書き込み失敗・pipe の読み出し失敗は、書き出しスレッドが
-//!   stderr へ構造化ログ（1 行 1 JSON。`event_log_line`）として各 1 回出す。VZ へ渡した後は
-//!   [`ConsoleLogSink`] の結果を受け取れないため、これが呼び出し側（plugin プロセスの stderr を集める側）
-//!   から欠落を検知する経路になる。
-//! - 上限到達後・ログへの書き込み失敗（ディスク満杯等）後も EOF まで読み続ける（読むのを止めると pipe が
-//!   詰まり、ゲストの `console=hvc0` 出力が停滞するため）。
-//! - スレッドの寿命: EOF は書き込み端がすべて閉じたとき（VZ が設定・VM を解放し、ヘルパープロセスが複製した
-//!   fd を手放したとき）に来る。それまでスレッドは残る（VM 1 台につき 1 本）。呼び出し側は join しない
-//!   （VM が生きている間は終わらないため、join するとハングする）。結果は [`ConsoleLogSink::finish`] で
-//!   期限付きで受け取れる（VZ へ渡す前に閉じる場合のみ。REPAIR-5）。
-//! - 排他: 上限は open 時のファイル長から数えるため、書き出し中はログファイルに排他の advisory lock
-//!   （`File::try_lock`。unix では `flock(2)`）を保持する。同じログを別の VM（本 crate の別の書き出し）が
-//!   使おうとすると `SpawnError::InUse` で拒否し、複数の書き出しが上限をそれぞれ使い切ることを防ぐ。lock は
-//!   書き出しスレッドがファイルを閉じる（EOF で終了する）まで保持される。lock に従わない外部プロセスの追記は対象外。
-//! - モード: 新規作成は 0600。既存ファイルは group / other が読み書きできるモードなら `config` の open が
-//!   拒否する（出力の漏えいと、他者の追記・切り詰めで上限を維持できないことを防ぐ）。
-//!
-//! ## 回転と削除の方針（MAC-1・REPAIR-4・#2138）
-//!
-//! - 上限: 1 ファイル・1 回の起動あたり [`MAX_CONSOLE_LOG_BYTES`]（1 MiB）、世代は [`CONSOLE_LOG_GENERATIONS`]（3）。
-//!   supervisor のログ（#2067）と同じ値・同じ番号規則。起動中は回転せず上限で切る。
-//! - 回転: `open_serial_console` が書き出しの直前に、使用中 lock を先に取ってから世代を 1 つずつ送る。
-//!   現在のログが無い・空なら世代を消費しない。世代ファイルや保護入力に異常があれば何も動かさず拒否する。
-//! - 削除: VM の stop・`Vm` の drop・起動失敗では残す（診断材料）。コンテナの delete では
-//!   `VmConfigSpec::remove_console_logs` が現在のログと全世代を消す。delete からの呼び出しの配線は
-//!   plugin-macos の delete 実装（現状は `UNIMPLEMENTED`。docs/design/plugin-backend-wiring.md 4.3）待ちで、本 crate では部品の提供までである。
+//! - 可観測性（REPAIR-4）: 上限到達・書き込み失敗・pipe 読み出し失敗は stderr へ構造化ログ（1 行 1 JSON。
+//!   `event_log_line`）を各 1 回出す。VZ へ渡した後は [`ConsoleLogSink`] の結果を受け取れず、これが唯一の検知経路。
+//! - 上限到達後・書き込み失敗後も EOF まで読み続ける（止めると pipe が詰まりゲストの出力が停滞する）。
+//! - 寿命: EOF は書き込み端がすべて閉じたときに来る。スレッドは VM 1 台につき 1 本で join しない（ハングする）。
+//! - 排他: 上限を open 時のファイル長から数えるため、書き出し中は排他の advisory lock（`File::try_lock`。unix は `flock(2)`）を
+//!   保持し、同ログの別の書き出しは `SpawnError::InUse` で拒否する（lock は EOF まで。lock を無視する外部の追記は対象外）。
+//! - モード: 新規作成は 0600。既存ファイルが group / other に読み書き可なら `config` の open が拒否する。
+//! - 回転（MAC-1・REPAIR-4）: 上限は 1 ファイル・1 回の起動あたり [`MAX_CONSOLE_LOG_BYTES`]（1 MiB）、世代は
+//!   [`CONSOLE_LOG_GENERATIONS`]（3。SUP-7 と同じ）。起動中は回転せず、世代送りは `open_serial_console` が書き出しの直前に行う。
+//! - 削除: stop・`Vm` の drop・起動失敗では残す（診断材料）。delete で全世代を消す `VmConfigSpec::remove_console_logs` の
+//!   配線は plugin-macos の delete 実装（現状 `UNIMPLEMENTED`。docs/design/plugin-backend-wiring.md 4.3）待ち。
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
@@ -47,17 +29,16 @@ use crate::guest_mount::{ReportScanner, ReportSender};
 /// コンソールログ 1 ファイル・1 回の起動あたりのゲスト出力の上限（バイト。ファイル長で数える）。
 ///
 /// ファイル長がこの値に達するまでゲスト出力をそのまま書き、超える出力が来たら区切り文を 1 回だけ足して
-/// 以降を捨てる（起動中は回転しない。診断にいちばん効くブートログの先頭を失わないため。supervisor の
-/// sink が起動中も回転する点と異なる）。上限内に収まる出力は 1 バイトも失わない。
+/// 以降を捨てる（起動中は回転しない。診断にいちばん効くブートログの先頭を失わないため）。
+/// 上限内に収まる出力は 1 バイトも失わない。
 ///
-/// 起動をまたぐ総量は回転が保つ（#2138・MAC-1・REPAIR-4）。`VmConfigSpec::open_serial_console` は書き出しの
+/// 起動をまたぐ総量は回転が保つ（MAC-1・REPAIR-4）。`VmConfigSpec::open_serial_console` は書き出しの
 /// 直前に既存の現在のログを `<name>.1`・`<name>.2` へ送り（[`CONSOLE_LOG_GENERATIONS`] 世代まで）、新しい
 /// 起動は常に空の現在のログから始まる。パス 1 つあたりの総量は
 /// `CONSOLE_LOG_GENERATIONS * (MAX_CONSOLE_LOG_BYTES + TRUNCATION_MARKER.len())` で有界。
-/// 世代ファイルの長さは検査しない（旧版の 3 MiB 総量方式で書かれた大きいログも、世代が進むと古い順に消える。
-/// 上限を守るのは本 crate が書くファイルだけ）。
+/// 世代ファイルの長さは検査しない（上限を守るのは本 crate が書くファイルだけ）。
 ///
-/// 値は supervisor のログ（`SUPERVISOR_LOG_FILE_BYTES` = 1 MiB・`SUPERVISOR_LOG_GENERATIONS` = 3。#2067・SUP-7）に
+/// 値は supervisor のログ（`SUPERVISOR_LOG_FILE_BYTES` = 1 MiB・`SUPERVISOR_LOG_GENERATIONS` = 3。SUP-7）に
 /// 揃えた暫定値で、spec に規定はない。1 MiB を超える冗長なカーネル出力では ready マーカーより前で切られ得るが、
 /// ゲストのブートログ（数十〜数百 KiB）は十分に収まる。
 pub const MAX_CONSOLE_LOG_BYTES: u64 = 1024 * 1024;
@@ -330,7 +311,7 @@ fn len_u64(b: &[u8]) -> u64 {
 
 /// 排他 lock の取得を試みる。`WouldBlock` なら短い猶予の中で数回やり直し、それでも取れなければ `WouldBlock` を返す。
 ///
-/// 猶予の理由（MAC-1・REPAIR-4・#2138）: lock は open file description 単位（unix は `flock(2)`）で、fd を
+/// 猶予の理由（MAC-1・REPAIR-4）: lock は open file description 単位（unix は `flock(2)`）で、fd を
 /// `close` しても、他スレッドの `fork` / `posix_spawn` が複製した fd が `exec` で閉じられるまで description が
 /// 生き続け、lock が一瞬残る。同一プロセスで子プロセスを起動する処理と並行すると、直前に自分が解放した lock
 /// が「使用中」に見える（macOS の CI で観測）。実際に使用中の相手は猶予を超えて保持し続けるため、
@@ -836,7 +817,7 @@ mod tests {
     }
 
     /// MAC-1・TASK-64.3: 本番の上限 `MAX_CONSOLE_LOG_BYTES` を超える出力でも、ファイル長は上限＋区切り文で
-    /// 止まる（ホストのディスク枯渇の防止。#1366 の P1-3）。
+    /// 止まる（ホストのディスク枯渇の防止）。
     #[test]
     fn sink_stops_at_production_cap() {
         let t = TempFile::new("cap", b"");

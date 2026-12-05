@@ -1,32 +1,22 @@
-//! `.wslconfig`（ユーザープロファイル直下）の読み書き（TASK-67.2・#373・WIN-1・WIN-2・MS-5）。
+//! `.wslconfig`（ユーザープロファイル直下）の読み書き（TASK-67.2・WIN-1・WIN-2・MS-5）。
 //!
 //! Windows で Linux コンテナを動かす主経路は WSL2 経由（WIN-1）で、既定の 9P はネイティブ比で約 9 倍遅い
 //! ため、`.wslconfig` の `[wsl2]` セクションへ `virtiofs=true` を opt-in で追加して既定運用に含める（WIN-2）。
-//! 本モジュールはその設定ファイル操作だけを単独の関心事として担う。呼び出し元は virtiofs の共有マウントと
-//! 起動ロジック（TASK-67.4・#375）と 9P フォールバック判定（TASK-67.5・#376）で、読み取り API として
-//! [`WslConfig::virtiofs_state`] を、書き込み API として [`enable_virtiofs_at`] を使う。
+//! 読み取りは [`WslConfig::virtiofs_state`]、書き込みは [`enable_virtiofs_at`]（呼び出し元は TASK-67.4・TASK-67.5）。
 //!
 //! 検証状況: キーの配置（`[wsl2]` の `virtiofs`）は Issue・spec の記述どおりで、Windows 実機での検証は
 //! 未了（WIN-2 の再検証条件 1）。セクション名・キー名は [`WSL2_SECTION`]・[`VIRTIOFS_KEY`] に集約している。
 //!
 //! 設計方針:
-//! - 行ベースのモデルで各行の原文（インデント・コメント・改行の種類）を保持し、変更対象の行以外は
-//!   バイト単位で保つ。BOM の有無も保つ。
-//! - 純粋なテキスト処理（[`WslConfig`]）とファイル I/O（[`load`]・[`enable_virtiofs_at`]）を分け、
-//!   前者は全 OS でテストする。OS 固有なのは [`default_path`] の `%UserProfile%` 解決だけ。
-//! - `.wslconfig` は untrusted 入力として扱い、`unwrap` / 添字を使わず、読み込みは [`MAX_WSLCONFIG_BYTES`]
-//!   までに制限する。エラーの `message` に内容・パスを載せない（[`crate::error`]）。
+//! - 行ベースのモデルで各行の原文（インデント・コメント・改行の種類）と BOM の有無を保ち、変更対象の行
+//!   以外はバイト単位で保つ。
+//! - 純粋なテキスト処理（[`WslConfig`]。パース規則は `WslConfig::parse` の doc）とファイル I/O（[`load`]・
+//!   [`enable_virtiofs_at`]）を分け、前者は全 OS でテストする。OS 固有なのは [`default_path`] の `%UserProfile%` 解決だけ。
+//! - untrusted 入力として扱い、`unwrap` / 添字を使わず、読み込みは [`MAX_WSLCONFIG_BYTES`] までに制限する。
+//!   エラーの `message` に内容・パスを載せない（[`crate::error`]）。
 //! - 書き込みは同一ディレクトリの一時ファイル → fsync → rename の原子的置換。シンボリックリンクは拒否する。
 //!   既存ファイルの置換では、内容を書く前に元のアクセス制御（unix のパーミッション・Windows の DACL・
-//!   整合性ラベル・属性）を一時ファイルへ写す（Windows のセキュリティ記述子の複製は `sys` の FFI ラッパー）。
-//!   読み取り専用のファイルは書き換えない。
-//!
-//! パース規則: 入力は UTF-8（先頭 BOM は許容）。NUL と、ASCII の空白・タブ以外の空白（単独の CR・全角空白・
-//! NBSP 等）は拒否。前後の ASCII 空白・タブを除いて判定し、空行・`#` / `;`
-//! 始まりのコメント・`[name]`（閉じ括弧の後ろはコメントのみ可）・`key=value` を受理し、それ以外は
-//! `INVALID_ARGUMENT`。セクション名とキー名は ASCII 大文字小文字を区別しない。値は trim して
-//! `true` / `false`（大文字小文字不問）のみ真偽として扱い、行内コメントは解釈しない（値の一部になり
-//! [`VirtiofsState::Other`] になる）。
+//!   整合性ラベル・属性）を一時ファイルへ写す（`sys` の FFI ラッパー）。読み取り専用のファイルは書き換えない。
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -174,6 +164,12 @@ fn is_virtiofs_key(kind: &Kind) -> Option<&str> {
 impl WslConfig {
     /// テキストを解析する（純関数）。構文エラーは行番号だけを含む `INVALID_ARGUMENT`、
     /// 上限超過は `RESOURCE_EXHAUSTED`。panic しない。
+    ///
+    /// 入力は UTF-8（先頭 BOM は許容）。NUL と、ASCII の空白・タブ以外の空白（単独の CR・全角空白・NBSP 等）は
+    /// 拒否。前後の ASCII 空白・タブを除いて判定し、空行・`#` / `;` 始まりのコメント・`[name]`（閉じ括弧の後ろは
+    /// コメントのみ可）・`key=value` を受理し、それ以外は `INVALID_ARGUMENT`。セクション名とキー名は ASCII 大文字
+    /// 小文字を区別しない。値は trim して `true` / `false`（大文字小文字不問）のみ真偽として扱い、行内コメントは
+    /// 解釈しない（値の一部になり [`VirtiofsState::Other`] になる）。
     pub fn parse(text: &str) -> Result<Self, WinError> {
         if text.len() as u64 > MAX_WSLCONFIG_BYTES {
             return Err(err(
@@ -1005,7 +1001,7 @@ fn create_exclusive(path: &Path, parent: &Path, tmp: &Path, data: &[u8]) -> Resu
 /// 書き込み不要のため `AlreadyEnabled`）。読み込み後に別プロセスが作成・置換・書き換えた場合は上書きせず
 /// `INTERNAL`。`Err` のとき通常は元のファイルを変更しない。例外として unix で公開（新規作成の hard_link・
 /// 置換の rename）後の親ディレクトリ fsync に失敗した場合は、作成・置換済みのまま `Err` になりうる。
-/// TASK-67.4（#375）の起動ロジックから呼ばれる想定。計測しない呼び出し口で、成否・所要時間を記録するには
+/// TASK-67.4 の起動ロジックから呼ばれる想定。計測しない呼び出し口で、成否・所要時間を記録するには
 /// [`enable_virtiofs_at_with_recorder`] を使う。
 pub fn enable_virtiofs_at(path: &Path) -> Result<EnableOutcome, WinError> {
     enable_virtiofs_at_with_recorder(path, &NoopWinOpRecorder)
@@ -1127,7 +1123,7 @@ mod tests {
         );
     }
 
-    /// WIN-2: 改行なしの末尾空白行があってもセクションが連結されない（レビュー指摘 P1）。
+    /// WIN-2: 改行なしの末尾空白行があってもセクションが連結されない。
     #[test]
     fn appends_section_after_trailing_blank_without_eol() {
         let (e, out) = enable("[boot]\n   ");
@@ -1251,8 +1247,8 @@ mod tests {
         assert_eq!(e.code(), WinErrorCode::ResourceExhausted);
     }
 
-    /// WIN-2（security-auditor P2）: ASCII の空白・タブ以外の空白（全角空白・NBSP）と単独の CR は行番号つきの
-    /// INVALID_ARGUMENT で拒否し、ASCII の空白・タブは従来どおり前後から除く。
+    /// WIN-2: ASCII の空白・タブ以外の空白（全角空白・NBSP）と単独の CR は行番号つきの
+    /// INVALID_ARGUMENT で拒否し、ASCII の空白・タブは前後から除く。
     #[test]
     fn rejects_non_ascii_whitespace_and_lone_cr() {
         for (input, line) in [
@@ -1331,7 +1327,7 @@ mod tests {
         assert_eq!(d.entries(), vec![".wslconfig".to_string()]);
     }
 
-    /// WIN-2（レビュー指摘 P1）: 読み込み後に宛先が別ファイルへ置き換えられたら、上書きせず INTERNAL で拒否し、
+    /// WIN-2: 読み込み後に宛先が別ファイルへ置き換えられたら、上書きせず INTERNAL で拒否し、
     /// 置き換えた側の内容を残す。一時ファイルも残さない。
     #[test]
     fn replace_refuses_when_destination_was_swapped() {
@@ -1359,7 +1355,7 @@ mod tests {
         assert_eq!(d.entries(), vec![".wslconfig".to_string()]);
     }
 
-    /// WIN-2（レビュー指摘 P1）: 読み込み後に同じファイルがその場で書き換えられたら（大きさが変わる）、
+    /// WIN-2: 読み込み後に同じファイルがその場で書き換えられたら（大きさが変わる）、
     /// 上書きせず INTERNAL で拒否する。
     #[test]
     fn replace_refuses_when_destination_was_modified_in_place() {
@@ -1418,7 +1414,7 @@ mod tests {
         );
     }
 
-    /// WIN-2（レビュー指摘 P1）: 読み込み後に読み取り専用にされたら、置換直前の確認で INTERNAL で拒否し、元の
+    /// WIN-2: 読み込み後に読み取り専用にされたら、置換直前の確認で INTERNAL で拒否し、元の
     /// 内容を残す（全 OS）。
     #[test]
     fn replace_refuses_when_made_read_only_after_load() {
@@ -1450,7 +1446,7 @@ mod tests {
         set_readonly(false);
     }
 
-    /// WIN-2（レビュー指摘 P1）: 読み込み後にモード（アクセス制御）が変えられたら、置換直前の確認で INTERNAL で
+    /// WIN-2: 読み込み後にモード（アクセス制御）が変えられたら、置換直前の確認で INTERNAL で
     /// 拒否する（unix。ACL の付与は ctime を進め同様に検出されるが、付与後の複製元検査が先に拒否する）。
     #[cfg(unix)]
     #[test]
@@ -1475,7 +1471,7 @@ mod tests {
         assert_eq!(d.entries(), vec![".wslconfig".to_string()]);
     }
 
-    /// WIN-2（Bugbot 指摘）: WOF 圧縮した `.wslconfig` も論理的な内容を読み込め、更新できる（Windows）。WOF は
+    /// WIN-2: WOF 圧縮した `.wslconfig` も論理的な内容を読み込め、更新できる（Windows）。WOF は
     /// NTFS のシステムドライブで有効なため `%USERPROFILE%` 配下で `compact /exe` を使う。WOF フィルタはリパース
     /// ポイント属性と圧縮データのストリームを隠すため通常のファイルとして扱われ、置換後は非圧縮になる（圧縮は
     /// アクセス制御に影響しないため引き継がない）。
@@ -1508,7 +1504,7 @@ mod tests {
         assert_eq!(d.entries(), vec![".wslconfig".to_string()]);
     }
 
-    /// WIN-2（レビュー指摘 P1）: 名前付きストリームを持つファイルは置換せず PERMISSION_DENIED。本体と
+    /// WIN-2: 名前付きストリームを持つファイルは置換せず PERMISSION_DENIED。本体と
     /// ストリームの内容を残す（Windows）。
     #[cfg(windows)]
     #[test]
@@ -1533,7 +1529,7 @@ mod tests {
         assert_eq!(d.entries(), vec![".wslconfig".to_string()]);
     }
 
-    /// WIN-2（レビュー指摘 P1）: 読み込み後に DACL が変えられたら、置換直前の確認で INTERNAL で拒否する（Windows）。
+    /// WIN-2: 読み込み後に DACL が変えられたら、置換直前の確認で INTERNAL で拒否する（Windows）。
     #[cfg(windows)]
     #[test]
     fn replace_refuses_when_dacl_changed_after_load() {
@@ -1677,7 +1673,7 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// WIN-2・TASK-67.2（レビュー指摘 P1）: 読み取り専用のファイルは書き換えず PERMISSION_DENIED。
+    /// WIN-2・TASK-67.2: 読み取り専用のファイルは書き換えず PERMISSION_DENIED。
     /// 有効化済みなら書き込み不要のため AlreadyEnabled（全 OS）。
     #[test]
     fn read_only_file_is_not_modified() {
@@ -1710,7 +1706,7 @@ mod tests {
         set_readonly(false);
     }
 
-    /// WIN-2・TASK-67.2（レビュー指摘 P0）: パーミッションで再現できない拡張 ACL（Linux の POSIX ACL・macOS の
+    /// WIN-2・TASK-67.2: パーミッションで再現できない拡張 ACL（Linux の POSIX ACL・macOS の
     /// ACL）を持つファイルは置換せず PERMISSION_DENIED。元の内容を残し、一時ファイルも残さない。
     #[cfg(any(
         all(
@@ -1737,7 +1733,7 @@ mod tests {
         assert_eq!(d.entries(), vec![".wslconfig".to_string()]);
     }
 
-    /// WIN-2・TASK-67.2（レビュー指摘 P0）: 元ファイルに拡張 ACL がなくても、親ディレクトリの default ACL
+    /// WIN-2・TASK-67.2: 元ファイルに拡張 ACL がなくても、親ディレクトリの default ACL
     /// （macOS は継承 ACE）を一時ファイルが継承する場合は置換せず PERMISSION_DENIED。元の内容を残す。
     #[cfg(any(
         all(
@@ -1765,9 +1761,9 @@ mod tests {
         assert_eq!(d.entries(), vec![".wslconfig".to_string()]);
     }
 
-    /// WIN-2・TASK-67.2（レビュー指摘 P0）: 既存ファイルの置換後も個別設定した DACL（明示 ACE と継承保護）・
+    /// WIN-2・TASK-67.2: 既存ファイルの置換後も個別設定した DACL（明示 ACE と継承保護）・
     /// 整合性ラベル・HIDDEN / SYSTEM 属性が保たれ、親ディレクトリから継承した既定 ACL に置き換わらない（宛先が
-    /// HIDDEN・SYSTEM でも置換できる。レビュー指摘 P1）。
+    /// HIDDEN・SYSTEM でも置換できる）。
     #[cfg(windows)]
     #[test]
     fn enable_virtiofs_preserves_windows_dacl() {
@@ -1810,7 +1806,7 @@ mod tests {
         assert_eq!(entries, vec![".wslconfig".to_string(), "fresh".to_string()]);
     }
 
-    /// WIN-2（security-auditor P2）: unix の open フラグ（O_NOFOLLOW・O_NONBLOCK）の値を OS・アーキテクチャごとに
+    /// WIN-2: unix の open フラグ（O_NOFOLLOW・O_NONBLOCK）の値を OS・アーキテクチャごとに
     /// 固定する（libc 0.2.189 と同値）。
     #[cfg(any(
         target_os = "macos",
@@ -1838,7 +1834,7 @@ mod tests {
         );
     }
 
-    /// WIN-2（security-auditor P2）: 検査後に FIFO・シンボリックリンクへ差し替えられたパスを open_verified が
+    /// WIN-2: 検査後に FIFO・シンボリックリンクへ差し替えられたパスを open_verified が
     /// 開いても、FIFO で止まらず、リンクを辿らずに Err を返す（unix）。
     #[cfg(unix)]
     #[test]

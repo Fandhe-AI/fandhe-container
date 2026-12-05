@@ -10,19 +10,15 @@
 //! setter / getter は ObjC 例外を投げない（objc2 の `exception` feature は無効のため、ObjC 例外は Rust の
 //! フレームをアンワインドで通り抜け、dispatch の extern "C" 境界等で abort する。捕捉はできないので、例外を
 //! 投げ得る呼び出しは事前条件を確認してから行う。CPU 数・メモリ量は呼び出し側 `config` が VZ の許容範囲を
-//! 検証済みであること）。設定オブジェクトは
-//! VM 生成前で `VZVirtualMachine` のキュー制約は受けない。
+//! 検証済みであること）。設定オブジェクトは VM 生成前で `VZVirtualMachine` のキュー制約は受けない。
 //!
-//! キュー制約（TASK-64.4）: `VZVirtualMachine` の操作・completion handler・delegate は、その VM 専用の
-//! シリアル `DispatchQueue` 上でのみ行う。`VmHost` が VM と delegate を `QueueBound` に包んで保持し、
-//! 操作は `VmHost::run_async` / `run_timeout` のクロージャと completion handler（いずれもキュー上で実行される）
-//! にだけ `VmRef` として渡す。`VmRef` は本モジュール外で生成できないため、キュー外から VM を触る経路は型として
-//! 存在しない。VM への強参照は `QueueOwned` が持ち、最後の解放を必ずキュー上へ回す。
+//! キュー制約（TASK-64.4）: `VZVirtualMachine` の操作・completion handler・delegate は、その VM 専用のシリアル
+//! `DispatchQueue` 上でのみ行う。`VmHost` が VM と delegate を `QueueBound` に包み、操作は `run_async` / `run_timeout` のクロージャと
+//! completion handler にだけ `VmRef` として渡す。`VmRef` は本モジュール外で作れず、キュー外から VM を触る経路は無い。
 //!
-//! unix 共通の POSIX ラッパー（`geteuid` 等）は子モジュール `posix`（`src/sys/posix.rs`）に置く。macOS 以外の
-//! unix では `lib.rs` が `posix` だけを持つ `sys` を定義し、同じ `crate::sys::effective_uid` で呼べるようにする。
-//! macOS の `statfs(2)`（マウント識別子。virtiofs 共有のマウント境界検査用。TASK-65.1）は子モジュール `mount`
-//! （`src/sys/mount.rs`）に置く。
+//! unix 共通の POSIX ラッパー（`geteuid` 等）は子モジュール `posix` に置く。macOS 以外の unix では `lib.rs` が
+//! `posix` だけを持つ `sys` を定義し、同じ `crate::sys::effective_uid` で呼べる。macOS の `statfs(2)`
+//! （マウント識別子。virtiofs 共有のマウント境界検査用。TASK-65.1）は子モジュール `mount` に置く。
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -453,15 +449,12 @@ struct VmObjects {
 struct QueueBound<T>(T);
 
 // SAFETY: 中身（VZVirtualMachine・delegate）は ObjC オブジェクトで `Send` ではないが、本モジュールは
-// 中身を参照・解放するコードを VM の専用シリアルキュー上のクロージャ（`run_async` / `run_after` /
-// `run_timeout` / completion handler / `QueueOwned::drop` が投入する解放）にだけ置く。包みを別スレッドへ
-// 動かしても、中身を触る・最後の参照を解放するのは常にそのキューのスレッドである。中身へ到達する唯一の窓口
-// `VmRef` は `!Send` / `!Sync` のため、キュー上のクロージャから別スレッドへ持ち出せない。対象は
-// `VmObjects` に限る（任意の型へ広げない）。
-// 生成（`VmHost::new` の `initWithConfiguration:queue:` の呼び出し）は任意のスレッドで起き得る
-// （`fandhe-container-plugin-macos` の isolate 作業スレッドで `Vm::launch` を実行し、できた `Vm` を
-// 要求処理スレッドへ渡す経路を含む）。生成スレッドがどれであっても、生成後に中身を触る・最後の参照を
-// 解放するのはキュー上だけ、という上の不変条件は変わらない。
+// 中身を参照・解放するコードを VM の専用シリアルキュー上のクロージャ（`run_async` / `run_after` / `run_timeout` /
+// completion handler / `QueueOwned::drop` が投入する解放）にだけ置く。包みを別スレッドへ動かしても、中身を触る・
+// 最後の参照を解放するのは常にそのキューのスレッドである。唯一の窓口 `VmRef` は `!Send` / `!Sync` で、キュー外へ
+// 持ち出せない。対象は `VmObjects` に限る。生成（`VmHost::new` の `initWithConfiguration:queue:`）は任意のスレッド
+// （plugin-macos の isolate 作業スレッドで `Vm::launch` を実行し、できた `Vm` を要求処理スレッドへ渡す経路を含む）で
+// 起き得るが、生成後の不変条件は変わらない。
 unsafe impl Send for QueueBound<VmObjects> {}
 // SAFETY: 上記と同じ不変条件。共有参照越しに中身へ到達できるのもキュー上のクロージャ（`VmRef`）だけ。
 unsafe impl Sync for QueueBound<VmObjects> {}
@@ -690,9 +683,8 @@ impl VmHost {
         let queue = DispatchQueue::new(VM_QUEUE_LABEL, DispatchQueueAttr::SERIAL);
         let delegate = VmDelegate::new(handler);
         // SAFETY: 設定は検証済みで VZ が copy する。キューはシリアル。init ファミリーの戻りは +1 所有で
-        // `Retained` が管理する。生成後の操作はすべて `queue` 上で行う。
-        // この init の呼び出し自体は任意のスレッド（plugin-macos の isolate 作業スレッドを含む）で起き得るが、
-        // `initWithConfiguration:queue:` は呼び出しスレッドを問わず、以後の操作を `queue` 上に限る契約。
+        // `Retained` が管理する。生成後の操作はすべて `queue` 上で行う。`initWithConfiguration:queue:` は呼び出し
+        // スレッド（plugin-macos の isolate 作業スレッドを含む）を問わず、以後の操作を `queue` 上に限る契約で、
         // 生成した VM を触る・最後に解放するのは `queue` 上だけ（`QueueBound` の不変条件）。
         let vm = unsafe {
             VZVirtualMachine::initWithConfiguration_queue(VZVirtualMachine::alloc(), config, &queue)

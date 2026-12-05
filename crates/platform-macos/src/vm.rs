@@ -1,54 +1,23 @@
 //! `VZVirtualMachine` の start / stop ライフサイクルと状態イベント（MAC-1・TASK-64.4・MS-5）。
 //!
-//! 構成:
-//! - OS 非依存層: `VmState`・`VmEvent`・`VmError` と、状態遷移を決める純粋な `Lifecycle`・イベント配送
-//!   `EventSink`・操作の受付 / 放棄を直列化する `Core`。FFI 層は遷移を `Core` に委ねるだけにし、遷移ロジックを
-//!   Linux 上の `make test` で検証できるようにする（REPAIR-12）。
-//! - macOS 限定層: `Vm`。`config::VzVmConfiguration` から VM を生成し、`start` / `stop` を同期 API
-//!   （タイムアウト付き。REPAIR-5）として公開する。
-//!
-//! run loop 統合: `initWithConfiguration:`（キュー指定なし）はメインキューを使うため呼び出し側が run loop を
-//! 回し続ける必要があるが、本モジュールは VM ごとに専用のシリアル `DispatchQueue` を作って生成する。
-//! completion handler・delegate は GCD のワーカースレッドで届くので、呼び出し元（TASK-115 の plugin
-//! プロセス）はメイン run loop を回さずに済む。VM に関わる unsafe はすべて `sys` に閉じ込めている。
-//!
-//! タイムアウト後の回復（REPAIR-5）: 待機期限を過ぎた操作は放棄（世代を無効化）し、後続の start / stop を
-//! 受け付ける。受付時には VZ の実状態を読んで状態機械を追従させる。放棄後に届いた完了通知は、別の操作や停止
-//! 通知に追い越されていなければ状態機械にだけ適用する（呼び出し元へは返らない）。
-//!
-//! 破棄時の停止: `Vm` の `Drop` は実行中の VM に停止を要求する（ブロックしない）。失敗したら間隔を空けて
-//! 最大 `DROP_STOP_MAX_ATTEMPTS` 回まで要求し直し、それでも止まらなければ `VmEvent::StopOnDropFailed` で
-//! 記録したうえで VM オブジェクトの解放（VZ 側の後始末）に委ねる。
-//!
-//! 注意: `start` / `stop` / `state` を VM キュー上（イベント処理の中など）から呼ぶとデッドロックする。
-//! 最後の防壁としてタイムアウトが `VmError::Timeout` を返す。
-//!
-//! タイムアウト既定値（TASK-64.5・REPAIR-5）: start / stop / 状態照会ごとの既定値と許容範囲を
-//! [`OpTimeouts`] で表す。待機ロジックは OS 非依存の `await_op_result` に切り出し、期限超過で
-//! `VmError::Timeout` を返すことを Linux 上のテストで検証する。
-//!
-//! ゲスト内 virtiofs mount の待機（TASK-65.3）: `Vm::launch` は `start` 成功後、mount 指定つき共有の報告を
-//! `guest_mount` モジュールの契約で `OpTimeouts::guest_mount`（既定 60 秒）を上限に待つ。ゲスト init は
-//! `crates/guest-init`（#1875）で実装済みだが、initrd への梱包（#1878）と実機確認（#1628）までは、
-//! mount 指定つきの `launch` は報告が届かず `guest_mount.timeout` になりうる（REPAIR-3）。
-//!
-//! 起動失敗時のクリーンアップ（TASK-64.5）: 失敗した完了通知の直後に `Core::complete_and_settle` が
-//! VZ の実状態へ追従し、状態機械が `Error` のまま残らない。`Vm::launch`（macOS）は設定の構築・VM 生成・
-//! 起動のどこで失敗しても、所有する設定と VM を Rust の drop 順（VM → 設定）で解放する。解放後は VM の
-//! `Drop` が停止を要求し（起動途中なら完了後に再要求）、コンソールログの排他 lock も書き出しスレッドの
-//! 終了とともに解放される。本 crate は一時ファイルを作らず、コンソールログも stop・drop・起動失敗では診断材料として残す
-//! （上限は回転が保つ。コンテナの delete では `VmConfigSpec::remove_console_logs` が消す。#2138・MAC-1・REPAIR-4）。
-//!
-//! エラー型は `crate::error` に移動し、本モジュールから `VmError`・`VmOp` を再エクスポートする（ERR-1）。
-//!
-//! 協調停止（MAC-4・TASK-191・#2270）: `Vm::shutdown`（macOS）がゲストへ `requestStop` を要求し、
-//! [`OpTimeouts::graceful_stop`]（既定 30 秒）の間ゲストの停止を待つ。期限までに止まらない・要求できない・
-//! 要求が失敗した場合は破壊的な `stop` へ切り替える。段階の決定は OS 非依存の `run_graceful_stop` に切り出し、
-//! Linux 上のテストで検証する。結果は [`ShutdownOutcome`]（どの経路で止まったかを構造化して返す）。
-//! ゲストが要求を受けて電源断まで進む実装は `crates/guest-init`（`shutdown`）。実 VM での到達は未確認
-//! （#1628・#2282）。`Drop` は従来どおり破壊的な停止の要求だけを行い、猶予を待たない。
-//!
-//! 未実装（REPAIR-3）: pause / resume / save / restore は範囲外。plugin 境界のエラー写像は TASK-115。
+//! - OS 非依存層: `VmState`・`VmEvent`・`VmError`（`crate::error` から再エクスポート。ERR-1）と、状態遷移を決める純粋な
+//!   `Lifecycle`・`EventSink`・`Core`。遷移ロジックは FFI 層から分け、Linux 上の `make test` で検証する（REPAIR-12）。
+//! - macOS 限定層: `Vm`。`config::VzVmConfiguration` から VM を生成し、`start` / `stop` を同期 API（タイムアウト付き。
+//!   REPAIR-5）として公開する。VM に関わる unsafe はすべて `sys` に閉じ込める。
+//! - run loop: `initWithConfiguration:`（キュー指定なし）はメインキューを使うため、VM ごとに専用のシリアル `DispatchQueue` で
+//!   生成する。completion handler・delegate は GCD のワーカースレッドで届き、呼び出し元（TASK-115）はメイン run loop が不要。
+//! - タイムアウト（TASK-64.5・REPAIR-5）: 既定値と許容範囲は [`OpTimeouts`]。待機ロジックは OS 非依存の `await_op_result` で、
+//!   期限超過は `VmError::Timeout`（最後の防壁。`start` / `stop` / `state` を VM キュー上から呼ぶとデッドロックする）。
+//!   期限を過ぎた操作は放棄し、後続の start / stop の受付時に VZ の実状態へ追従する（詳細は `Lifecycle` の doc）。
+//! - 破棄時の停止: `Vm` の `Drop` は実行中の VM に停止を要求する（ブロックしない。再要求は `DROP_STOP_MAX_ATTEMPTS` 回まで）。
+//! - ゲスト内 virtiofs mount の待機（TASK-65.3）: `Vm::launch` は mount 報告を `OpTimeouts::guest_mount`（既定 60 秒）を上限に待つ。
+//!   initrd への梱包（#1878）と実機確認（#1628）が済むまで、mount 指定つき `launch` は報告が来ず `guest_mount.timeout` になりうる（REPAIR-3）。
+//! - 起動失敗時のクリーンアップ（TASK-64.5）: 失敗した完了通知の直後に `Core::complete_and_settle` が VZ の実状態へ追従する。
+//!   `Vm::launch`（macOS）はどこで失敗しても設定と VM を drop 順（VM → 設定）で解放する（コンソールログは `launch` の doc）。
+//! - 協調停止（MAC-4・TASK-191）: `Vm::shutdown`（macOS）がゲストへ `requestStop` を要求し、[`OpTimeouts::graceful_stop`]（既定 30 秒）待つ。
+//!   期限までに止まらない・要求できない・要求が失敗した場合は破壊的な `stop` へ切り替える。段階の決定は OS 非依存の
+//!   `run_graceful_stop`、結果は [`ShutdownOutcome`]。実 VM でのゲスト側（`crates/guest-init` の `shutdown`）への到達は未確認（#1628・#2282）。
+//! - 未実装（REPAIR-3）: pause / resume / save / restore は範囲外。plugin 境界のエラー写像は TASK-115。
 
 use std::io::Write;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
@@ -61,6 +30,9 @@ type ErrInfo = (String, isize);
 pub const EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// `Vm` の破棄時に停止を要求する最大回数（初回を含む）。失敗し続ける VM への要求を有界に保つ。
+///
+/// 失敗したら間隔を空けて要求し直し、止まらなければ `VmEvent::StopOnDropFailed` で記録して解放に委ねる。
+/// 破棄時は破壊的な停止の要求だけを行い、ゲストの猶予（`Vm::shutdown`）は待たない。
 pub const DROP_STOP_MAX_ATTEMPTS: u32 = 3;
 
 pub use crate::error::{VmError, VmOp};
@@ -139,7 +111,7 @@ impl OpTimeouts {
     /// `Vm::launch` が構成構築時に行う共有配下の走査（`VmConfigSpec::check_share_conflicts_within`）の
     /// 期限を指定する（`MIN_OP_TIMEOUT..=MAX_OP_TIMEOUT`。REPAIR-5・MAC-1・TASK-115.3）。
     ///
-    /// 未指定（既定）は従来どおり期限なしで、件数上限だけで止まる。相手の応答期限を持つ呼び出し元
+    /// 未指定（既定）は期限なしで、件数上限だけで止まる。相手の応答期限を持つ呼び出し元
     /// （plugin の RPC 経路）が指定する。超過は `ConfigError::SharedDirScanTimeout`。
     pub fn with_share_scan(mut self, share_scan: Duration) -> Result<OpTimeouts, VmError> {
         if !(MIN_OP_TIMEOUT..=MAX_OP_TIMEOUT).contains(&share_scan) {
@@ -1024,7 +996,8 @@ mod mac {
         /// `OpTimeouts::guest_mount` を上限に待ち、失敗・期限切れ・VM 停止は `PlatformError::GuestMount`
         /// （`guest_mount.*`）で返す。`Vm::create` を直接使う呼び出し元は mount の結果を検証されない。
         ///
-        /// コンソールログは失敗の診断材料として削除しない（起動のたびに世代へ回転し、上限を保つ。#2138）。
+        /// コンソールログは失敗の診断材料として削除しない（起動のたびに世代へ回転し、上限を保つ）。
+        /// stop・`Vm` の drop でも残し、コンテナの delete では `VmConfigSpec::remove_console_logs` が消す（MAC-1・REPAIR-4）。
         /// 本 crate は一時ファイルを作らず（kernel・initrd・ディスクイメージは呼び出し側の所有物）、`launch` が
         /// 削除するのは回転で押し出された最古の世代だけである。
         pub fn launch(spec: &VmConfigSpec, timeouts: OpTimeouts) -> Result<Vm, PlatformError> {
@@ -1095,7 +1068,7 @@ mod mac {
 
         /// ゲストへ停止を要求し（`requestStop`）、`OpTimeouts::graceful_stop` の間ゲストの電源断を待つ。
         /// 期限までに止まらない・要求できない・要求が失敗した場合は [`Vm::stop`]（破壊的な停止。
-        /// `OpTimeouts::stop` の期限つき）へ切り替える（MAC-4・TASK-191・#2270・REPAIR-5）。
+        /// `OpTimeouts::stop` の期限つき）へ切り替える（MAC-4・TASK-191・REPAIR-5）。
         ///
         /// 呼び出し元: `fandhe-container-plugin-macos` の `stop`（1 コンテナ = 1 VM）。最悪の所要は猶予 +
         /// 強制停止の期限 + 状態照会の余裕で、呼び出し元の応答期限に収まるよう `with_graceful_stop` で
@@ -2491,7 +2464,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5・MAC-1・TASK-115.3: 共有走査の期限は既定で未指定（従来どおり）で、指定は範囲内のみ受け付ける。
+    /// REPAIR-5・MAC-1・TASK-115.3: 共有走査の期限は既定で未指定で、指定は範囲内のみ受け付ける。
     #[test]
     fn share_scan_timeout_default_and_bounds() {
         assert_eq!(OpTimeouts::default().share_scan(), None);

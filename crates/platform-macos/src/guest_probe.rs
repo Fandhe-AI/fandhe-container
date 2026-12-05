@@ -1,10 +1,9 @@
-//! ゲスト init の virtiofs プローブ行の契約と、ホスト側の復号器（MAC-1・IO-5・TASK-65.4 追補・#1876）。
+//! ゲスト init の virtiofs プローブ行の契約と、ホスト側の復号器（MAC-1・IO-5・TASK-65.4）。
 //!
 //! `crates/guest-init` の試験用プローブ（起動条件は [`crate::guest_mount::GuestTestMode`]）が hvc0 へ出す行を、
 //! ホストの結合試験 `tests/virtiofs_io.rs`（macOS 実機）が解釈する。ゲスト出力は untrusted として扱い、
-//! 名前空間を持つ行で契約の形に復号できないものは位置によらず不正にする（fail-closed）。OS 非依存の純 std
-//! で、3 OS の単体テストで具体値を固定する。guest-init 側の生成と本モジュールの復号の一致は
-//! `crates/guest-init/tests/contract.rs` が往復で照合する。
+//! 名前空間を持つ行で契約の形に復号できないものは位置によらず不正にする（fail-closed）。OS 非依存の純 std。
+//! guest-init 側の生成と本モジュールの復号の一致は `crates/guest-init/tests/contract.rs` が往復で照合する。
 //!
 //! # 行の形（v1）
 //!

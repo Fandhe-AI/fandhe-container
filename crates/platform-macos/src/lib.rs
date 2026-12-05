@@ -6,10 +6,10 @@
 //! virtiofs 共有のデバイス構成（`virtiofs`。TASK-65.1）と、汎用トランスポート上の I/O 共有プロトコル
 //! クライアント（`virtiofs::VirtiofsIoClient`。TASK-65.2）も実装済み。クライアント側の UDS `connect`・
 //! macOS ホスト側の VZ vsock は未実装（REPAIR-3）。ゲスト内 mount（`guest_mount`。TASK-65.3）は
-//! ホスト側（指示の生成・報告の検証・`Vm::launch` での待機）まで実装済みで、指示を実行して報告する
-//! ゲスト init は `crates/guest-init`（#1875）で実装済みで、`virtiofs_io` 用の試験プローブ（#1876）の行の契約と復号は `guest_probe`、symlink・ハードリンクの観測モード（#1877）は `guest_link_probe`。実機での起動確認は #1628（人間担当）。
-//! 協調停止（`vm::Vm::shutdown`。ゲストへ `requestStop` を要求し、猶予内に止まらなければ強制停止へ切り替える。
-//! MAC-4・#2270。実 VM でのゲストへの到達は未確認で #1628・#2282）は実装済み。pause / resume / save / restore と
+//! ホスト側（指示の生成・報告の検証・`Vm::launch` での待機）とゲスト init（`crates/guest-init`）まで実装済み。
+//! 試験プローブの行の契約と復号は `guest_probe`（`virtiofs_io` 用）・`guest_link_probe`（symlink・ハードリンクの観測）。
+//! 実機での起動確認は #1628（人間担当）。協調停止（`vm::Vm::shutdown`。ゲストへ `requestStop` を要求し、猶予内に止まらなければ
+//! 強制停止へ切り替える。MAC-4。実 VM でのゲストへの到達は未確認で #1628・#2282）は実装済み。pause / resume / save / restore と
 //! plugin 境界のエラー写像（TASK-115）は未実装（REPAIR-3）。
 //!
 //! - プラットフォーム対応: OS 非依存の検証ロジックは全 OS でビルドし 3 OS CI でテストする。
@@ -79,7 +79,7 @@ mod tests {
         assert_eq!(platform_support(), expected);
     }
 
-    /// entitlements は XML コメントを持たず、キーは virtualization の 1 つだけ（#3803・#3989・MAC-1）。
+    /// entitlements は XML コメントを持たず、キーは virtualization の 1 つだけ（MAC-1）。
     ///
     /// コメント内の `--` は `codesign` が `AMFIUnserializeXML: syntax error` で拒否し、`plutil -lint` は通すため、
     /// 内容をここで照合する。

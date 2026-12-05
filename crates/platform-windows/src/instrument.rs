@@ -1,31 +1,24 @@
 //! platform-windows の操作の計装連携点（REPAIR-4・TASK-67.2・WIN-2）。
 //!
 //! 計装する操作は `WinOpKind` の 4 種（`.wslconfig` の読み込み・virtiofs の opt-in 書き込み・共有マウントの
-//! 準備・解除）で、各操作の `*_with_recorder` 版が 1 回ごとの結果（成功 / 失敗）と所要時間を記録先へ渡すための境界。集計（成功・失敗件数とレイテンシ分布）と構造化ログへの出力は core の
-//! `OpRecorder` が担うが、本 crate は core に依存しないため、本 crate の型だけで完結するトレイトを定義する
-//! （`fandhe-container-net` の `instrument`・`fandhe-container-io` の `instrument` と同じ形）。core の記録器への
-//! 接続は、`docs/architecture.md` の「計装アダプタの配置」の原則に従い、本番でこれらの操作を呼び
-//! `OpRecorder` を持つ crate に置く。本番の呼び出し元は `fandhe-container-plugin-windows`（TASK-116）の
-//! `wsl2::launch_cancellable_with_recorder`（共有マウントの準備と、起動失敗時のロールバック）と
-//! `wsl2::release_virtiofs_launch_with_recorder`（解除）で、現状は core に依存せず、
-//! 自前の stderr JSON 行の記録先（`adapter.rs` の `StderrJsonRecorder`）へ出している。
-//! `OpRecorder` へ接続する場合は、`sample.kind().as_str()` を core の `OpName::new` へ、`sample.outcome()` /
-//! `sample.latency()` を `OpRecorder::record` へ写す。機能上の依存辺が入る issue で一緒に置き、
-//! 計装だけのために辺は足さない。
+//! 準備・解除）。各操作の `*_with_recorder` 版が、結果（成功 / 失敗）と所要時間を記録先へ渡す境界になる。
+//! 集計と構造化ログは core の `OpRecorder` が担うが、本 crate は core に依存しないため、本 crate の型だけで
+//! 完結するトレイトを定義する（`fandhe-container-net`・`fandhe-container-io` の `instrument` と同形）。
 //!
-//! # 未実装範囲（REPAIR-3）
+//! 接続: core の記録器へは、`docs/architecture.md` の「計装アダプタの配置」に従い、本番でこれらの操作を呼び
+//! `OpRecorder` を持つ crate が接続する（本 crate はアダプタを提供せず、現状は未接続）。接続時は
+//! `sample.kind().as_str()` を `OpName::new` へ、`sample.outcome()` / `sample.latency()` を `OpRecorder::record` へ写す。
+//! 機能上の依存辺が入る issue で一緒に置き、計装だけのために辺は足さない。
+//! 本番の呼び出し元は `fandhe-container-plugin-windows`（TASK-116）の `wsl2::launch_cancellable_with_recorder` と
+//! `wsl2::release_virtiofs_launch_with_recorder` で、自前の stderr JSON 行の記録先（`adapter.rs` の `StderrJsonRecorder`）へ出す。
 //!
+//! 未実装範囲（REPAIR-3）:
 //! - `.wslconfig` の 2 操作（`wslconfig::load_with_recorder`・`wslconfig::enable_virtiofs_at_with_recorder`）と
 //!   `wsl2::release_container_mounts_with_recorder` には、本番の呼び出し元がまだ無い
-//! - core の `OpRecorder` との接続アダプタ: 本 crate からは提供しない。現状は未接続（上記）
-//! - 9P フォールバック警告（[`WinWarning`]）の構造化ログ行（`level: warn`）への書き出しは呼び出し元の担当
-//!   （plugin-windows の `StderrJsonRecorder` が stderr へ出している）。
+//! - 9P フォールバック警告（[`WinWarning`]）の構造化ログ行（`level: warn`）への書き出しは呼び出し元の担当。
 //!   本 crate は JSON を組まず、[`WinOpRecorder::record_win_warning`] でデータとして渡すだけ。TASK-67.5・WIN-2
 //!
-//! # 機微情報
-//!
-//! [`WinOpSample`] は種別・結果・レイテンシのみを持ち、設定内容・ユーザーのパス・エラー文言は持たせない
-//! （`.claude/rules/security.md`）。
+//! 機微情報の扱いは [`WinOpSample`] の doc（種別・結果・レイテンシのみを持つ）。
 
 use std::time::{Duration, Instant};
 
@@ -81,6 +74,9 @@ impl WinOpOutcome {
 }
 
 /// 1 回の操作の計測結果（固定サイズの値型。ヒープ確保なし）。
+///
+/// 種別・結果・レイテンシのみを持ち、設定内容・ユーザーのパス・エラー文言は持たせない
+/// （`.claude/rules/security.md`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WinOpSample {

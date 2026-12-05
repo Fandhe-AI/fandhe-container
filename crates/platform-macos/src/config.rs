@@ -1,36 +1,23 @@
 //! VM 設定（`VZVirtualMachineConfiguration` 相当）の検証型と構築関数（MAC-1・TASK-64.2・64.3）。
 //!
-//! 構成は 2 層に分かれる。
-//! - OS 非依存層（全 OS でビルド・3 OS CI でテスト）: カーネル / initrd パス・コマンドライン・CPU 数・
-//!   メモリ量を「壊れた値を表現できない」検証済み型にし、[`VmConfigSpec`] にまとめる。不正値は
-//!   panic ではなく [`ConfigError`] で返す。
-//! - macOS 限定層: [`VmConfigSpec`] から Virtualization.framework の設定オブジェクトを組み立てる
-//!   `build_vz_configuration`。FFI は `sys` モジュールに閉じ込める。
+//! - OS 非依存層（全 OS でビルド）: カーネル / initrd パス・コマンドライン・CPU 数・メモリ量を検証済み型にし、
+//!   [`VmConfigSpec`] にまとめる。不正値は panic ではなく [`ConfigError`] で返す。
+//! - macOS 限定層: `build_vz_configuration` が [`VmConfigSpec`] から Virtualization.framework の設定を組み立てる。
+//!   FFI は `sys` モジュールに閉じ込める。
 //!
-//! 最小デバイス構成（TASK-64.3）として virtio-blk のルートディスクと virtio-console のシリアル
-//! コンソール（ログファイル出力）を [`DeviceConfigSpec`] で表す。
+//! デバイスは virtio-blk のルートディスクと virtio-console のシリアルコンソール（ログファイル出力）を
+//! [`DeviceConfigSpec`] で表し（TASK-64.3）、virtiofs 共有は [`VmConfigSpec::shares`] で表す（TASK-65.1）。
+//! VM の生成・起動は TASK-64.4、結合試験は TASK-64.6。[`ConfigError`] は `error::PlatformError`（TASK-64.5）に包まれて返る。
 //!
-//! virtiofs 共有（TASK-65.1）は [`VmConfigSpec::shares`]（`crate::virtiofs`）で表し、
-//! `build_vz_configuration`（macOS のみ）が `VZVirtioFileSystemDeviceConfiguration` として VM 構成へ追加する。
-//!
-//! 呼び出し文脈: TASK-64.4 が構築済み設定から `VZVirtualMachine` を生成して起動し、ゲストの
-//! `console=hvc0` 出力をコンソールログから確認する（TASK-64.6 の vm_boot 結合試験）。[`ConfigError`] は
-//! `error::PlatformError`（TASK-64.5）に包まれて返る。検証後〜起動までの TOCTOU（ファイル差し替え）は残るため、
-//! 起動時の読み込み失敗は TASK-64.4/64.5 のエラー経路で扱う。kernel / initrd / ディスクイメージの配置
-//! ディレクトリは他者書き込み不可であることを前提とする（他者が差し替えられる場所に置かない）。
-//! コンソールログの open は `O_NOFOLLOW` で最終パス要素の symlink 追従を open 時点で拒否し、
-//! open 後に fd と lstat の `(dev, ino)` も照合する（事前検査〜open 間の symlink 差し替えを塞ぐ）。
-//! 新規作成は `O_CREAT | O_EXCL` で行い、既存ファイルは作成フラグなしで開く。open 後の fd が
-//! kernel / initrd / ディスクイメージと同一ファイルなら拒否し（initrd への追記は次回起動時の
-//! initramfs 注入になり得る）、リンク数が 1 でない・所有者が実効 uid でない・group / other が読み書き
-//! できるファイルも拒否する。
-//!
-//! 信頼前提（fail-closed で検査しない範囲）: 直近の親ディレクトリは symlink なら拒否し（macOS の `/tmp`
-//! 等は呼び出し側が実体パスへ正規化して渡す）、「他者書き込み可能かつ sticky bit なし」なら拒否するが、
-//! group 書き込み可は group メンバーを信頼するものとして許可する。祖先ディレクトリ要素（親より上）の
-//! 差し替えは対象外で、呼び出し側の配置ディレクトリの権限管理に委ねる。既存ログファイルは group / other
-//! が読み書きできるモードなら拒否する（モードは変更しない）。権限を狭める前から他者が開いていた fd 経由の
-//! 書き込みは対象外。
+//! 信頼前提（fail-closed。コンソールログの open 時の検査は `ConsoleLogPath` の open 系の doc）:
+//! - kernel / initrd / ディスクイメージの配置ディレクトリは他者書き込み不可とする。検証後〜起動の差し替えは残り、
+//!   起動時の読み込み失敗は TASK-64.4/64.5 のエラー経路で扱う。
+//! - コンソールログの open は `O_NOFOLLOW` と open 後の fd / lstat の `(dev, ino)` 照合で symlink 差し替えを塞ぐ。
+//! - open 後の fd が kernel / initrd / ディスクイメージと同一ファイル（initrd への追記は次回起動の initramfs 注入になり得る）、
+//!   リンク数が 1 でない・所有者が実効 uid でない・group / other が読み書きできるファイルは拒否する。
+//! - 直近の親ディレクトリは symlink なら拒否し（`/tmp` 等は呼び出し側が実体パスへ正規化）、他者書き込み可かつ
+//!   sticky bit なしも拒否する。group 書き込み可は group メンバーを信頼して許可する。
+//! - 祖先ディレクトリ（親より上）の差し替えと、権限を狭める前から他者が開いていた fd 経由の書き込みは対象外。
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -242,6 +229,9 @@ pub enum ConfigError {
     ///
     /// 他のリンクが共有範囲外にあるかを確かめられないため、ゲストがリンクを辿らずに範囲外と同じ inode を
     /// 読み書きできる経路として fail-closed で拒否する（MAC-1・TASK-65.1）。
+    ///
+    /// ReadOnly 共有でも拒否する（読み出しで範囲外 inode を露出し得るため）。ハードリンクを多用するツリーの
+    /// RO 共有ができなくなる利便性コストは受け入れる。
     SharedDirHardlinkedFile {
         path: PathBuf,
         links: u64,
@@ -923,7 +913,7 @@ impl ConsoleLogPath {
     /// ディスクイメージ）を呼び出し側が省略・差し替えできない（MAC-1・TASK-64.3）。
     ///
     /// 検査（いずれも fail-closed。拒否時は fd を drop で閉じ、何も書き込まない）:
-    /// 1. 親ディレクトリが他者書き込み可能かつ sticky bit なしなら拒否する（P2-4 の信頼前提はモジュール doc）。
+    /// 1. 親ディレクトリが他者書き込み可能かつ sticky bit なしなら拒否する（信頼前提はモジュール doc）。
     /// 2. 事前の lstat で存在すれば作成フラグなし、無ければ `O_CREAT | O_EXCL` で開く。後者は事前検査〜open
     ///    間に他者が作ったファイル（symlink・ハードリンクを含む）を開かず `AlreadyExists` で失敗する。
     ///    `O_NOFOLLOW` で最終要素が symlink なら open 自体を失敗させる。
@@ -1017,7 +1007,7 @@ impl ConsoleLogPath {
         self.0.with_file_name(name)
     }
 
-    /// 書き出しの直前に、既存の現在のログを世代へ送る（MAC-1・REPAIR-4・#2138）。
+    /// 書き出しの直前に、既存の現在のログを世代へ送る（MAC-1・REPAIR-4）。
     ///
     /// `VmConfigSpec::open_serial_console_with_reports` からだけ呼ばれる。手順（いずれも fail-closed）:
     /// 1. 現在のログが無い・空なら回転しない（世代を消費しない。supervisor のログと同じ）。ただし世代の
@@ -1124,7 +1114,7 @@ impl ConsoleLogPath {
     }
 
     /// 排他用ファイル（`lock_path`）を開いて `try_lock` し、fd を返す。呼び出し側は回転・open・書き出しの
-    /// 引き渡し（または削除）が終わるまで保持する（MAC-1・REPAIR-4・#2138）。
+    /// 引き渡し（または削除）が終わるまで保持する（MAC-1・REPAIR-4）。
     ///
     /// fail-closed: 親ディレクトリ・既存エントリを世代と同じ規則で検査し（symlink・非通常ファイル・リンク数・
     /// 所有者・モード・保護入力との同一性）、`O_NOFOLLOW` で開き、fd と lstat の `(dev, ino)` を照合する。
@@ -1758,7 +1748,7 @@ fn unescape_mountinfo(field: &str) -> Vec<u8> {
 /// （OS 呼び出しを含まない純粋関数）。`dir` 自身がマウントポイントなのは対象外。比較は要素単位
 /// （`/x/share2` を `/x/share` の配下と誤判定しない）。欄が欠けた行は読み飛ばす。
 ///
-/// 点検（#2908・SEC-1・IO-5・MAC-1。core の #2853 と同じ観点）: パス文字列で行を選ぶが、結果は「拒否」にだけ使う。
+/// 点検（SEC-1・IO-5・MAC-1）: パス文字列で行を選ぶが、結果は「拒否」にだけ使う。
 /// `dir` は実体パスへ正規化済みで、mountinfo のマウントポイントもカーネルの実体パスなので、到達できる配下の
 /// マウントは必ず前方一致に入り、見逃し（誤受理）は起きない。祖先の overmount で隠れた行や、同じパスに積まれた
 /// マウントの下の行も数えるため、結果は誤拒否側（fail-closed）に倒れる。残余は、共有の祖先が overmount されて
@@ -1916,6 +1906,10 @@ fn special_file_kind(ft: &std::fs::FileType) -> Option<SpecialFileKind> {
 /// 共有配下の走査の期限（REPAIR-5・TASK-115.3）。`budget` はエラー報告用の元の指定値。
 ///
 /// 1 回の [`VmConfigSpec::check_share_conflicts_within`] で全共有が同じ期限を共有する（共有ごとではない）。
+///
+/// 期限は呼び出しの合間にしか確かめられないため、個々の `canonicalize`・`statfs`・`read_dir` が応答しない
+/// NFS・autofs 等の配下ではブロックし得る。ネットワーク / 自動マウント系 FS 上の ReadWrite 共有を
+/// `f_fstypename` で拒否する案は未実装のフォローアップ候補。
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(unix), allow(dead_code))]
 struct ShareScanLimit {
@@ -1949,38 +1943,25 @@ fn check_scan_limit(limit: Option<ShareScanLimit>) -> Result<(), ConfigError> {
 
 /// 共有（ReadWrite・ReadOnly 共通）の配下を走査し、保護入力と同一 inode（`(dev, ino)` 一致）のエントリがあれば拒否する。
 ///
-/// パスの包含検査（[`crate::virtiofs::path_is_within`]）では、共有の外にある保護入力へのハードリンクを
-/// 共有内に置かれると検出できず、ゲストが同じ inode を書き換えられる（MAC-1・TASK-65.1。
-/// AGENTS.md の rootfs・マウント・ボリューム境界）。共有配下を symlink を辿らずに走査して照合する。
-/// 共有配下にルートと異なる `st_dev` のエントリ（マウントポイント）があれば
-/// [`ConfigError::SharedDirCrossesMount`] で拒否する（別ホスト領域の ReadWrite 公開防止）。
-/// 同一デバイス上の別マウント（Linux の bind mount・macOS の nullfs 等）は `st_dev` が同じため、
-/// Linux はマウント表（[`reject_mounts_under`]）、macOS はディレクトリごとの `statfs(2)` のマウント識別子で
-/// 検出する。検査後に新たにマウントされる TOCTOU は残る。
-/// ReadOnly 共有では `protected` を空で呼ぶ（保護入力の包含は ReadWrite 限定の検査）が、残りの共有範囲外
-/// 経路の検査は同じ厳しさで行う。`nlink > 1` のファイルは他のリンクの位置を確かめられず、範囲外 inode の
-/// 内容を読み出しで露出し得るため RO でも fail-closed で拒否する（ハードリンクを多用するツリーの RO 共有が
-/// できなくなる利便性コストは受け入れる）。MAC-1・SEC-4・TASK-65.1 追補。
-/// 共有配下の symlink はリンク先が共有範囲に収まることを [`check_symlink_within_share`] で確認し、
-/// 確認できなければ [`ConfigError::SharedDirSymlinkEscapes`] で拒否する（範囲外への読み書き経路の防止）。
-/// 保護入力以外でも、リンク数 2 以上の通常ファイルは [`ConfigError::SharedDirHardlinkedFile`]、
-/// キャラクタ / ブロックデバイス・FIFO は [`ConfigError::SharedDirSpecialFile`]（[`special_file_kind`]）、
-/// macOS の HFS+ 上の共有は [`ConfigError::SharedDirUnsupportedFilesystem`] で拒否する。
-/// 残余（#1374 で暫定判断。symlink・ハードリンクの実機確認は人間担当で未完了。REPAIR-3・REPAIR-5）:
-/// - 拒否範囲は緩めない（fail-closed）。侵害ゲストが symlink の nodeid へ直接 FUSE 要求を送る脅威は
-///   正常ゲストの観測では否定できないため、緩和は実機結果とユーザー判断を経た別 PR に限る。
-/// - 検査〜VM 使用間の差し替え（TOCTOU）は `build_vz_configuration` で VZ 呼び出し直前に検査する以上の
-///   安価な短縮策が無く、残余リスクとして受け入れる。根本対策は VZ の API 制約上、別途設計が要る。
-/// - 走査は `limit` があればエントリごと・ディレクトリごと・走査終了時に期限を確かめ、超過で
-///   [`ConfigError::SharedDirScanTimeout`] を返して打ち切る（REPAIR-5・TASK-115.3）。`limit` が `None` の
-///   呼び出しは件数上限だけで止まる。期限つきでも、個々の `canonicalize`・`statfs`・`read_dir` が応答しない
-///   NFS・autofs 等の配下でブロックした場合は取り消せず、検査が止まり得る（期限は呼び出しの合間にしか
-///   確かめられない）。ネットワーク / 自動マウント系 FS 上の ReadWrite 共有を `f_fstypename` で拒否する案は
-///   フォローアップ候補で、未実装。
+/// パスの包含検査（[`crate::virtiofs::path_is_within`]）では共有の外の保護入力へのハードリンクを検出できず、
+/// ゲストが同じ inode を書き換えられる（MAC-1・SEC-4・TASK-65.1）。そのため共有配下を symlink を辿らずに走査して照合する。
+/// - マウント境界: ルートと異なる `st_dev` のエントリは [`ConfigError::SharedDirCrossesMount`] で拒否する（別ホスト領域の
+///   ReadWrite 公開防止）。同一デバイス上の別マウントは Linux が [`reject_mounts_under`]、macOS が `statfs(2)` で検出する。
+/// - ReadOnly 共有は `protected` を空で呼ぶ（保護入力の包含は ReadWrite 限定）が、共有範囲外経路の検査は同じ厳しさで行い、
+///   `nlink > 1` のファイルも RO で拒否する。
+/// - 拒否の種別: [`ConfigError::SharedDirSymlinkEscapes`]（[`check_symlink_within_share`]）・[`ConfigError::SharedDirHardlinkedFile`]・
+///   [`ConfigError::SharedDirSpecialFile`]（[`special_file_kind`]）・[`ConfigError::SharedDirUnsupportedFilesystem`]（macOS の HFS+）。
 ///
-/// 保護入力が未作成（コンソールログ等）なら照合対象から外す。走査の I/O 失敗・件数上限超過は
-/// fail-closed で `PathIo` を返す。unix 限定（Windows には `(dev, ino)` が無く、本 crate の
-/// 実行対象は macOS のため走査しない）。`check_share_conflicts` から呼ばれる。
+/// 残余（symlink・ハードリンクの実機確認は人間担当で未完了。#1374・REPAIR-3・REPAIR-5）:
+/// - 拒否範囲は緩めない（fail-closed）。侵害ゲストが symlink の nodeid へ直接 FUSE 要求を送る脅威は正常ゲストの観測では
+///   否定できず、緩和は実機結果とユーザー判断を経た別 PR に限る。
+/// - 検査〜VM 使用間の差し替えと、検査後に新たにマウントされる TOCTOU は、VZ 呼び出し直前の検査（`build_vz_configuration`）
+///   以上の短縮策が無く、受け入れる。
+/// - `limit` があれば、エントリごと・ディレクトリごと・走査終了時に期限を確かめ、超過で [`ConfigError::SharedDirScanTimeout`]
+///   を返して打ち切る（REPAIR-5・TASK-115.3）。`None` なら件数上限だけで止まる。ブロックし得る箇所は `ShareScanLimit` の doc。
+///
+/// 保護入力が未作成（コンソールログ等）なら照合対象から外す。走査の I/O 失敗・件数上限超過は fail-closed で `PathIo` を返す。
+/// unix 限定（Windows には `(dev, ino)` が無く、本 crate の実行対象は macOS のため走査しない）。`check_share_conflicts` から呼ばれる。
 #[cfg(unix)]
 fn find_hardlink_to_protected(
     dir: &Path,
@@ -2381,7 +2362,7 @@ impl VmConfigSpec {
         KernelCommandLine::try_new(&joined)
     }
 
-    /// 試験モードが要求する共有（tag・access・ゲスト mount）が、そのとおり揃っているか（#1876・#1877）。
+    /// 試験モードが要求する共有（tag・access・ゲスト mount）が、そのとおり揃っているか。
     fn guest_test_shares_present(&self, mode: GuestTestMode) -> bool {
         let has = |tag: &str, mount: &str, read_only: bool| {
             self.shares.shares().iter().any(|s| {
@@ -2430,11 +2411,11 @@ impl VmConfigSpec {
     ///
     /// 書き出しの直前に、既存の現在のログを世代（`<name>.1`・`<name>.2`）へ送って回転する
     /// （[`crate::console_log::CONSOLE_LOG_GENERATIONS`] 世代まで。空・不存在なら何もしない。使用中・
-    /// 世代ファイルの異常は何も動かさず拒否。MAC-1・REPAIR-4・#2138）。続けてログファイルを検証つきで開き
+    /// 世代ファイルの異常は何も動かさず拒否。MAC-1・REPAIR-4）。続けてログファイルを検証つきで開き
     /// （`Self::open_serial_console_log`）、ファイル長が [`crate::console_log::MAX_CONSOLE_LOG_BYTES`] に
     /// 達するまでゲスト出力を書き出すスレッドへ渡す（超過分は区切り文 1 回と stderr の構造化ログを残して
     /// 捨てる）。戻り値は pipe の書き込み端で、生のログファイルは返さない（上限を迂回する経路を公開しない。
-    /// #1366 の P1-3・MAC-1・TASK-64.3）。書き出しの開始に失敗した場合、作成済みのログファイル（空）は残る。
+    /// MAC-1・TASK-64.3）。書き出しの開始に失敗した場合、作成済みのログファイル（空）は残る。
     #[cfg(unix)]
     pub fn open_serial_console(
         &self,
@@ -2736,7 +2717,7 @@ fn build_vz_configuration_limited(
 
     // シリアルコンソール（ここで初めてログファイルを作成・open する）。
     // 使用時点で fd を kernel / initrd / ディスクイメージと照合し、リンク数・所有者も検査する。
-    // VZ へはログファイルではなく上限つき書き出しの pipe の書き込み端を渡す（追記量の上限。P1-3）。
+    // VZ へはログファイルではなく上限つき書き出しの pipe の書き込み端を渡す（追記量の上限）。
     let mut serial = Vec::new();
     if let Some(sink) = spec.open_serial_console_with_reports(report_tx)? {
         let handle = crate::sys::new_file_handle(sink.into_write_fd());
@@ -2755,7 +2736,7 @@ mod tests {
     use super::*;
 
     /// テスト専用の一時ディレクトリ。既存の名前は消さず・辿らず排他作成（unix は 0700）し、Drop で自分が作った
-    /// パスだけを消す（共有部品 `test_root`。REPAIR-12・#3375・#3506）。`.0` は正規化済みのパス。
+    /// パスだけを消す（共有部品 `test_root`。REPAIR-12）。`.0` は正規化済みのパス。
     struct TempDir(PathBuf, #[allow(dead_code)] crate::test_root::TestRoot);
 
     impl TempDir {
@@ -3228,7 +3209,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
     }
 
-    /// MAC-1・TASK-64.3: 追加した variant の code と Display を具体値で固定する。
+    /// MAC-1・TASK-64.3: variant の code と Display を具体値で固定する。
     #[test]
     fn device_error_codes_are_stable() {
         let e = ConfigError::TooManyBlockDevices { count: 9, max: 8 };
@@ -4852,7 +4833,7 @@ broken line
         );
     }
 
-    /// MAC-1・TASK-65.3: 追加した ConfigError の code / message は具体値。
+    /// MAC-1・TASK-65.3: ConfigError の code / message は具体値。
     #[test]
     fn guest_mount_config_error_strings() {
         let cases = [
@@ -5328,7 +5309,7 @@ broken line
         assert_eq!(std::fs::read(&target).unwrap(), b"dummy");
     }
 
-    /// MAC-1・REPAIR-4・#2138: 追加した variant の code と固定文言（パスを反射しない）。
+    /// MAC-1・REPAIR-4: variant の code と固定文言（パスを反射しない）。
     #[test]
     fn rotation_error_codes_are_stable() {
         let e = ConfigError::ConsoleLogRotation {

@@ -4,14 +4,15 @@
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! # 呼び出し文脈
-//! `crate::device` の `KvmDevice` が、`/dev/kvm` を開いた fd に対して `KVM_GET_API_VERSION` と `KVM_CREATE_VM` を発行する。
+//! `crate::device` の `KvmDevice` が、`/dev/kvm` を開いた fd（system fd）に対して `KVM_GET_API_VERSION`・`KVM_CREATE_VM` と、
+//! x86_64 のみ `KVM_GET_SUPPORTED_CPUID` を発行する。
 //! open は std（`O_CLOEXEC` 付き）で行うため open の FFI は持たない。ここが持つ ioctl・ラッパー:
-//! - VM fd: `KVM_CREATE_VCPU`（TASK-74.1.2）・`KVM_CHECK_EXTENSION`・`KVM_CREATE_IRQCHIP`（x86_64 のみ）・`KVM_IRQFD`・`KVM_IOEVENTFD`・
+//! - VM fd: `KVM_CREATE_VCPU`（TASK-74.1.2）・`KVM_CHECK_EXTENSION`（system fd でも可）・`KVM_CREATE_IRQCHIP`（x86_64 のみ）・`KVM_IRQFD`・`KVM_IOEVENTFD`・
 //!   `KVM_GET_DIRTY_LOG`（`kvm_get_dirty_log`。`crate::microvm` の `RegisteredGuestRam` が `crate::dirty_log` の継ぎ目を通して呼ぶ）・
 //!   x86_64 の `KVM_SET_TSS_ADDR`・`KVM_SET_IDENTITY_MAP_ADDR`。aarch64 のみ `KVM_ARM_PREFERRED_TARGET`。
 //! - vCPU fd: `kvm_run` 領域の mmap（`KvmRunMap`。`write_from` は `device::VcpuFd::handle_exit` が応答の書き戻しに呼ぶ）・`KVM_RUN`・
 //!   aarch64 のみ `KVM_ARM_VCPU_INIT`。x86_64 のみ `KVM_{GET,SET}_{REGS,SREGS}`（`device::VcpuFd::set_boot_state` / `regs` が呼ぶ。TASK-75.3.2）・
-//!   `KVM_GET_SUPPORTED_CPUID`・`KVM_SET_CPUID2`・`KVM_{GET,SET}_MSRS`・`KVM_{GET,SET}_FPU`・`KVM_{GET,SET}_LAPIC`。
+//!   `KVM_SET_CPUID2`・`KVM_{GET,SET}_MSRS`・`KVM_{GET,SET}_FPU`・`KVM_{GET,SET}_LAPIC`。
 //! - `KVM_SET_USER_MEMORY_REGION`（自己診断用の 1 ページ。`GuestPage`・`RegisteredPage`）と、`eventfd`（`crate::irq` の `EventFd`・`IrqFd`・`IoEventFd` と
 //!   `device::VmFd` のメソッドが呼ぶ）。eventfd の読み書きは std の `File` で行い、ここには読み書きの `unsafe` を持たない。
 //! - `poll_readable`: ioeventfd の通知スレッドが eventfd を期限つきで待つための `poll(2)` のラッパー。

@@ -164,12 +164,14 @@ impl ControlReopenLog {
     /// `cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem`、それ以外の失敗は `Internal`: `the cri log reopen failed`、期限切れは
     /// `Timeout`、別 uid のソケットは `PermissionDenied`。
     ///
-    /// `cancel` が立ったら（要求元の RPC が取り消された・期限切れで破棄された）、応答を待たずに接続を閉じて戻る。
+    /// `cancel` が立ったら（要求元の RPC が取り消された・期限切れで破棄された）、応答を待たずに接続を閉じて
+    /// `Unavailable`: `the control channel request was cancelled` で戻る（supervisor 不在の文言と区別する）。
     /// supervisor は確定の直前に接続の切断を確かめ、切れていれば確定しない（確定点を通った後の取り消しは閉じられない。
     /// docs/design/cri-log-partial-lines.md「ReopenContainerLog との関係」）。
     ///
     /// `on_connect` は接続を開いた直後に 1 回呼ばれ、接続を閉じる手段（[`ConnectionShutdown`]）を受け取る。要求元は
     /// これを取り消しの後始末に登録し、取り消しの瞬間に閉じる（旗を見るまでの待ちの刻みの間に確定させない。#4652）。
+    /// 旗を立ててから閉じる（逆順だと、切断を先に見て取り消しの文言にならないことがある）。
     pub fn reopen(
         &self,
         id: &ContainerId,
@@ -399,13 +401,14 @@ mod linux {
         )
     }
 
-    /// 接続の再試行が呼び出し元の取り消しで止まったことを表す固定文言（`exit_watch` が `Cancelled` へ写す）。
-    const CONNECT_CANCELLED_MSG: &str = "the control channel connect was cancelled";
+    /// 接続・要求が呼び出し元の取り消しで止まったことを表す固定文言（`exit_watch` が `Cancelled` へ写す）。
+    /// 「supervisor がいない」（[`unavailable`] の文言）と見分けられるようにする（#4652）。
+    const CANCELLED_MSG: &str = "the control channel request was cancelled";
     /// 接続の再試行が取り消しを確かめる刻み（購読の `read_exact_sliced` と同じ 10ms）。
     const CONNECT_CANCEL_SLICE: Duration = Duration::from_millis(10);
 
-    fn cancelled_connect() -> TraitError {
-        TraitError::new(ErrorCode::Unavailable, CONNECT_CANCELLED_MSG)
+    fn cancelled_error() -> TraitError {
+        TraitError::new(ErrorCode::Unavailable, CANCELLED_MSG)
     }
 
     fn timeout() -> TraitError {
@@ -564,7 +567,7 @@ mod linux {
         let retry_until = deadline.min(Instant::now() + retry_window);
         loop {
             if cancel() {
-                return Err(cancelled_connect());
+                return Err(cancelled_error());
             }
             let interval = match crate::sys::connect_unix_nonblocking(path) {
                 Ok(s) => return Ok(s),
@@ -659,7 +662,7 @@ mod linux {
     /// [`exchange`] と同じだが、応答に添えられた fd と接続も受け取る（ExecHandoverRequest だけが fd つきの応答を受ける。
     /// 他の要求では `fds` は常に空で、通常の `read` 経路のまま）。受け取った fd は呼び出し側が検証し、想定外なら drop で閉じる。
     /// `cancel` があれば、接続・Hello の待ち・送信の直前・応答の待ちで旗を見て、立ったら要求を送らずに（送った後なら接続を
-    /// 閉じて）`Cancelled` 相当（`Unavailable`）で戻る。取り消し済みの要求を supervisor へ届けない（届くと、kubelet が失敗として
+    /// 閉じて）取り消しの文言（`Unavailable`）で戻る。取り消し済みの要求を supervisor へ届けない（届くと、kubelet が失敗として
     /// 回転済みのログを戻した後に supervisor が切り替えを確定しうる。CRI-2・#4652）。
     fn exchange_with_fds(
         state_root: &Path,
@@ -684,12 +687,12 @@ mod linux {
         // 取り消し済みなら状態ディレクトリに触れない（FS が応答しないと、開始前に取り消した要求でも待ち続けるため）。
         // ディレクトリの検査の後にも期限と取り消しを確かめてから接続する（REPAIR-5・#4652）。
         if cancelled() {
-            return Err(cancelled_connect());
+            return Err(cancelled_error());
         }
         let euid = effective_uid()?;
         let dir = open_state_dir(state_root, id, euid)?;
         if cancelled() {
-            return Err(cancelled_connect());
+            return Err(cancelled_error());
         }
         if Instant::now() >= deadline {
             return Err(timeout());
@@ -706,7 +709,11 @@ mod linux {
             })?;
             notify(super::ConnectionShutdown { stream: dup });
         }
-        let result = exchange_on(&mut stream, request, euid, deadline, cancel, &cancelled);
+        let mut result = exchange_on(&mut stream, request, euid, deadline, cancel, &cancelled);
+        // 接続後の取り消し（待ちの `Interrupted`・後始末の `shutdown` による切断）を「supervisor がいない」と区別する。
+        if result.is_err() && cancelled() {
+            result = Err(cancelled_error());
+        }
         if on_connect.is_some() && result.is_err() {
             // 呼び出し元が複製（`ConnectionShutdown`）を保持していると、この関数の `stream` の drop だけでは接続が
             // 閉じず、失敗を返した後も supervisor の `requester_gone` が接続中と見て確定しうる。取り消し・期限切れを含む
@@ -773,7 +780,7 @@ mod linux {
         let deadline_frame = SignalDeadline::from_nanos(abs_ns).map_err(|_| unavailable())?;
         // 送信の直前にもう一度見る（Hello の後に取り消されていれば送らない）。
         if cancelled() {
-            return Err(unavailable());
+            return Err(cancelled_error());
         }
         let sent = match request {
             Request::Signal { kind, pid, signal } => stream.write_all(
@@ -1169,7 +1176,7 @@ mod linux {
         let mut stream =
             match connect_with_retry_window(&path, handshake_deadline, Duration::ZERO, cancel) {
                 Ok(s) => s,
-                Err(e) if e.message() == CONNECT_CANCELLED_MSG => return Cancelled,
+                Err(e) if e.message() == CANCELLED_MSG => return Cancelled,
                 Err(e) if e.code() == ErrorCode::Timeout => return Transient,
                 Err(_) => return NoSupervisor,
             };
@@ -1471,7 +1478,7 @@ mod linux {
             )
             .unwrap_err();
             assert_eq!(e.code(), ErrorCode::Unavailable);
-            assert_eq!(e.message(), CONNECT_CANCELLED_MSG);
+            assert_eq!(e.message(), CANCELLED_MSG);
 
             // Hello の待ちの間に取り消す。模擬サーバの待ちはすべて期限つき（REPAIR-5）。
             let root = state_root("reopen-hellocancel");
@@ -1507,7 +1514,7 @@ mod linux {
                     }
                 }
             });
-            // 本番（plugin-cri の取り消し）と同じく、接続の後始末（`shutdown`）を呼んでから旗を立てる。
+            // `reopen` の契約どおり、旗を立ててから接続の後始末（`shutdown`）を呼ぶ。
             let cancel = std::sync::Arc::new(AtomicBool::new(false));
             let conn = std::sync::Arc::new(std::sync::Mutex::new(
                 None::<crate::control::ConnectionShutdown>,
@@ -1515,10 +1522,10 @@ mod linux {
             let (c, conn2) = (cancel.clone(), conn.clone());
             let setter = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(100));
+                c.store(true, Ordering::Release);
                 if let Some(conn) = conn2.lock().unwrap().take() {
                     conn.shutdown();
                 }
-                c.store(true, Ordering::Release);
             });
             let e = reopen_log(
                 &root,
@@ -1530,11 +1537,43 @@ mod linux {
             .unwrap_err();
             setter.join().unwrap();
             assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), CANCELLED_MSG);
             assert_eq!(
                 server.join().unwrap(),
                 Some(0),
                 "the request must not be sent"
             );
+        }
+
+        /// CRI-2・REPAIR-4・#4652: 接続の後（Hello の待ち）に旗だけが立った取り消しは、supervisor 不在
+        /// （`the supervisor control channel is unavailable`）ではなく取り消しの文言で戻る。
+        #[test]
+        fn cri2_4652_cancel_after_connect_is_reported_as_cancelled() {
+            use std::io::Read as _;
+            use std::os::unix::net::UnixListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let id = ContainerId::new("c").unwrap();
+            let root = state_root("reopen-postconnect");
+            let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
+            // 模擬サーバ: accept して Hello を返さず、切断（EOF）を期限つきで待つ（REPAIR-5）。
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut buf = [0u8; 64];
+                s.read(&mut buf).ok()
+            });
+            let cancel = AtomicBool::new(false);
+            let e = reopen_log(
+                &root,
+                &id,
+                Instant::now() + Duration::from_secs(10),
+                &cancel,
+                &|_| cancel.store(true, Ordering::Release),
+            )
+            .unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), CANCELLED_MSG);
+            assert_eq!(server.join().unwrap(), Some(0), "the request is not sent");
         }
 
         /// CRI-2・REPAIR-5・#4652: 呼び出し元が接続の複製（`ConnectionShutdown`）を閉じずに保持したまま旗だけを
@@ -1596,6 +1635,7 @@ mod linux {
             .unwrap_err();
             setter.join().unwrap();
             assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), CANCELLED_MSG);
             // 複製を閉じないまま、supervisor 側が切断を観測することを確かめる。
             let received = server.join().unwrap();
             assert!(

@@ -2,7 +2,7 @@
 //!
 //! コンテナ状態（[`ContainerStatus`]）の作成・更新・取得・一覧・削除を抽象化する。
 //! `ContainerRuntime`（TASK-4.1）とは異なり、実装の既定はここ core 側に置く。
-//! PLUG-1・CRI-7（オーナー決定 2026-09-26）・[crate-naming.md](../../../../docs/design/crate-naming.md)
+//! PLUG-1・CRI-7（オーナー決定）・[crate-naming.md](../../../../docs/design/crate-naming.md)
 //! 決定 6 による境界は次の通り。
 //!
 //! 1. トレイト定義は本 crate（core）に置く
@@ -12,120 +12,16 @@
 //!    proxy が UDS RPC に変換して `Box<dyn StateStore>` として呼び出し側へ渡す
 //! 4. supervisor は 2 つ目の実装を持たない（crate-naming.md 決定 6）
 //!
-//! # 契約
-//! 1. 実装は panic せず、すべての結果を `Result` で返す（coding-rust.md）
-//! 2. 相手の応答を待つ処理（plugin RPC 等）は無期限に待たず、上限時間を超えたら
-//!    [`ErrorCode::Timeout`] を返す（REPAIR-5）。既定タイムアウト値の決定は
-//!    proxy 実装（G8・TASK-107/114）の責務であり、本トレイトは契約のみを定める
-//! 3. `Send + Sync` を要求する。呼び出し側は `Arc<dyn StateStore>` として複数スレッド
-//!    から共有できることを前提にしてよい
-//! 4. 書き込みは不可分にする（読み手は旧値か新値のどちらかだけを見て、途中状態を
-//!    見ない）。実現手段（一時ファイルと rename 等）は実装側の責務とする
-//! 5. 状態ファイルのパス（OCI-5 の `/run/fandhe-container/<id>/state.json` 等）は
-//!    トレイトに出さない。実装の内部事情とし、分散ストアへ差し替えられるようにする
-//! 6. plugin の信頼境界（PLUG-11・PLUG-12）はこのトレイトの外側、境界機構
-//!    （`fandhe-container-plugin`）の責務。plugin 実装からの応答は untrusted として扱い、
-//!    proxy 実装は [`StateList::records`] の件数が要求した [`ListStateRequest::page_size`]
-//!    を超えていないか、[`StateListCursor`] の長さが [`MAX_CURSOR_LEN`] を超えていないか、
-//!    [`TraitError::message`] の長さが上限内かを検証してからアロケーションする
-//! 7. 状態レコードとエラーメッセージに秘密情報（レジストリ資格情報等）を含めない
-//!    （security.md）
-//! 8. [`StateRecord::cgroup`]（コンテナ用 cgroup の配置 [`CgroupPlacement`]。TASK-30.3・TASK-32・OCI-6・CORE-3）は、
-//!    **記録したものだけが正** である。スコープと instance の組を記録する機会は 2 つある
-//!    （#1314 の決定・案 3-ii）。本番の経路は start 時の追記で、supervisor が [`UpdateStateRequest::with_cgroup_scope`]
-//!    を使う。create 時の記録（[`CreateStateRequest::cgroup_scope`]）も契約として有効である。記録し直すのは、旧い配置の
-//!    **不在を確かめたとき** だけである（#4779 の決定・案 B。下の「記録し直し」）。
-//!    - create で指定があれば、そのスコープと **この create で割り当てた revision**（instance）の組で記録する
-//!    - `update` に `cgroup_scope` の指定が **無ければ**、配置を変えずに引き継ぐ
-//!    - `update` に指定が **あり**、既存のレコードに配置が **無ければ**、そのスコープと **追記直前のレコードの
-//!      revision**（= 照合済みの `expected_revision`）の組を記録する。標準の流れ（create の後の最初の書き込みで
-//!      追記する）では、これは create の revision と一致する
-//!    - `update` に指定があり、既存のレコードに配置が **既にあれば** `FailedPrecondition`（上書きしない。
-//!      別スコープでの delete の照合が壊れるため）。照合の順序は「不在なら `NotFound`」→「revision が合わなければ
-//!      `FailedPrecondition`」→「配置が既にあれば `FailedPrecondition`」で、失敗したときはレコードを変えない
-//!    - **記録し直し**（[`UpdateStateRequest::with_cgroup_scope_replacement`]）: 旧い配置の不在の証跡
-//!      [`CgroupPlacementAbsence`]（回復の後で空の cgroup を消した、または `AlreadyAbsent`）を添えたときだけ、
-//!      `expected_revision` での CAS で、指定のスコープと **書き込み直前のレコードの revision**（instance）の組へ
-//!      置き換える。新しい instance は旧い instance と異なる（revision は再利用されない）。照合の順序は
-//!      「不在なら `NotFound`」→「revision が合わなければ `FailedPrecondition`」→「既存の配置が証跡の配置と一致しなければ
-//!      （配置が無い場合を含む）`FailedPrecondition`」で、失敗したときはレコードを変えない。証跡は core の cgroup の経路
-//!      （`cgroups::DelegatedCgroup::resume_recorded_scope`）だけが作れ、不在を確かめられないとき（旧い配置にプロセスが
-//!      居る・回復していない）は作られず、記録し直しは起きない（呼び出し側は今と同じ `FailedPrecondition`）
-//!    - 記録し直しと削除の順序: **旧い配置の cgroup を消してから新しい配置を書く**。delete は記録し直した後の配置
-//!      （新しいスコープと instance）で照合し、旧い配置は照合にも削除にも使わない
-//!
-//!    `get` / `list` で返す。plugin 実装も同じ規則で往復させる（落とすと delete が cgroup の削除を飛ばし、
-//!    cgroup がリークする。追記を落とす実装は core の `record_scope` の事後照合が `Internal` で検出する）。
-//!    revision の再利用禁止（[`StateStore::create`]）により instance も再利用されず、instance を含む
-//!    cgroup 名（`fc-<id>@<instance>`）は同じ ID の削除・再作成をまたいでも重ならない。trait のメソッドの
-//!    signature は変えていない（`UpdateStateRequest` のビルダーを足しただけで、既存の実装・呼び出し側は
-//!    破壊されない。PLUG-1）
-//! 9. [`StateRecord::supervision`]（`supervisor_pid`・`health`・`restart_count`。supervisor〔TASK-157〕が
-//!    使う項目。SUP-1）は、`create` で [`CreateStateRequest::with_supervision`] の指定があればその値、
-//!    なければ既定値（PID なし・healthcheck 未設定・再起動 0 回）で記録する。`update` は
-//!    [`UpdateStateRequest::with_supervision`] の指定があれば置き換え、なければ既存の値を引き継ぐ
-//!    （CLI 側の status 更新で supervisor の項目を消さないため）。`get` / `list` で返す。plugin 実装も
-//!    同じく往復させる。3 項目の相互関係や `status` との制約は本トレイトでは課さない（監視ループの仕様は
-//!    supervisor 側のタスクで決める）
-//! 10. [`StateRecord::annotations`]（コンテナの label。`--label` 相当。SUP-12・TASK-169.5.1）は、`create` で
-//!     [`CreateStateRequest::with_annotations`] の指定があればその値、なければ空で記録し、`update` では
-//!     変えずに引き継ぐ（[`UpdateStateRequest`] には持たせない。supervisor の status 更新で label を消さない。
-//!     契約 8 と同じ形）。`get` / `list` で返す。plugin 実装も同じく往復させる。純粋なメタデータで、
-//!     分離・権限・cgroup 等の判断には使わない
-//! 11. [`StateRecord::rlimits`]（launch 時の rlimit の記録。`--ulimit` 相当の指定値に、指定の無い種別は
-//!     launch 時点の実効値を足した全 16 種。SUP-12・SUP-6・TASK-169 追補・#1467）は、`create` で
-//!     [`CreateStateRequest::with_rlimits`] の指定があればその値、なければ `None` で記録する。`update` は
-//!     [`UpdateStateRequest::with_rlimits`] の指定があれば置き換え（restart の再 launch で記録し直す余地）、
-//!     なければ既存の値を引き継ぐ（supervisor の status 更新で記録を消さないため。契約 9・10 と同じ形）。
-//!     `get` / `list` で返す。plugin 実装も同じく往復させる。ストアは集合の完全性を課さない
-//!     （任意の集合を往復させる）。完全性（16 種）の判定は exec 側の責務で、記録が無い・不完全なら
-//!     exec は `FailedPrecondition` で拒否する
-//! 12. [`StateRecord::launch_isolation`]（launch 時の分離の記録。コンテナの `/` の同一性と、適用した Landlock の
-//!     handled access・ルール。SUP-6・CORE-5・SEC-1・TASK-163 追補・#1468）は、`create` で
-//!     [`CreateStateRequest::with_launch_isolation`] の指定があればその値、なければ `None` で記録する。`update` は
-//!     [`UpdateStateRequest::launch_isolation_update`]（[`LaunchIsolationUpdate`] の 3 値）に従う。`Replace` は
-//!     置き換え、`Clear` は消し（`None` にする）、`Inherit`（未指定）は既存の値を引き継ぐ（supervisor の status
-//!     更新で記録を消さないため）。**restart の再 launch は mount namespace を作り直す（overlay なら `/` の inode
-//!     も変わる）ため、再 launch の担当は必ず `Replace`（記録を持つ launch）か `Clear`（記録を持たない launch。
-//!     前回の記録を残さない。#2238・CORE-2）で `update` する**（`Inherit` にすると古い記録が残り、実際の分離と
-//!     食い違う）。ストアは status や restart_count から再 launch かを推測せず、要求の指定だけに従う。
-//!     `Clear` 後の exec は記録が無いため拒否される（偽の launcher での restart に対する意図した fail-closed）。
-//!     `get` / `list` で返す。plugin 実装も同じく 3 値を往復させる。ストアは中身の正しさを判定しない
-//!     （型が検証済みの値しか作らせない）。記録が無い場合の拒否は exec 側の責務
-//! 13. [`StateRecord::image_rootfs`]（core が `create_with_image` で作って公開した rootfs の記録。bundle 相対の
-//!     経路と作成時の実体の (dev, ino)。OCI-7・OCI-5・#2378）は、`create` で
-//!     [`CreateStateRequest::with_image_rootfs`] の指定があればその値、なければ `None` で記録する。`update` は
-//!     常に既存の値を引き継ぐ（作成後は変えない。supervisor の status 更新で消さないため）。`None` は
-//!     「core が作った rootfs ではない」（利用者が用意したもの）ことを表し、`oci_runtime::delete` は rootfs に
-//!     触れない。`Some` のときだけ delete が状態削除の成功後に消す。`get` / `list` で返す。plugin 実装も同じく
-//!     往復させる。値の形式は [`ImageRootfsRecord::new`] が検証する（設計は `docs/design/image-rootfs-lifetime.md`）
-//! 14. [`StateRecord::explicit_stop`]（利用者の明示 stop を supervisor が記録したもの。SUP-9・SUP-3・SUP-8・#2440）は
-//!     **`Stopped` のレコードでだけ有効**とする。`create` では常に [`ExplicitStop::NotRecorded`]。`update` は、新しい
-//!     status が `Stopped` でなければ常に落とし（次の `Running` へ持ち越して、次のクラッシュで `unless-stopped` の
-//!     再起動を誤って抑止しないため）、`Stopped` で [`UpdateStateRequest::with_explicit_stop`] の指定が無ければ既存の値を
-//!     引き継ぐ（health 更新などで消さない）。`Stopped` 以外の status への指定付き `update` は `InvalidArgument` で
-//!     拒否する（壊れた値を表現させない）。re-adopt・再 launch の判定（`unless-stopped` は記録済みなら起こさない）が
-//!     読む。`get` / `list` で返す。plugin 実装も同じく往復させる
-//! 15. [`ContainerStatus::exited_at`]（終了検知時刻。CRI-5・OCI-5・SUP-1・#3682）は **`Stopped` の status でだけ持てる**。
-//!     `update` は渡された status をそのまま保存し、ストアは補完も引き継ぎもしない（契約 14 と違い、書き手が
-//!     status の一部として渡す）。`Stopped` のまま更新する書き手は既存の status を複製して保つ。
-//!     plugin 実装も同じく往復させる
-//! 16. [`StateRecord::instance`]（インスタンス識別子。CRI-5・SEC-1・CORE-1・#4220）は、`create` がその create で
-//!     割り当てた revision を記録する（要求からは指定できない。revision は再利用されないため、同じ ID の削除と
-//!     再作成で必ず変わる）。`update` は既存の値をそのまま引き継ぎ、要求の status に付いた値は無視する
-//!     （書き手が偽造も消去もできない）。記録の無い旧い状態は `None` として読み、後から埋めない（途中で
-//!     `None` から `Some` に変わると稼働中の exec 登録を拒否してしまうため）。`instance` が `revision` を
-//!     超える記録は破損。記録の中の [`StateRecord::status`] は instance を持たない。plugin 実装も同じく往復
-//!     させる義務があるが、現時点で plugin 越しのワイヤー符号化は未結線（REPAIR-3）
-//!
-//! メソッドは同期（`&self`、`async fn` を使わない）にし、ジェネリクスも持たない。
-//! `ContainerRuntime`（TASK-4.1）と同じく dyn 互換（object safety）を保つ。
+//! 契約 1〜7 は [`StateStore`] の doc に書く。契約 8〜16 は [`StateRecord`] の項目ごとの記録・引き継ぎの規則で、
+//! 項目の doc に書く（plugin 実装も同じ規則で `get` / `list` へ往復させる）。8: [`StateRecord::cgroup`]・
+//! 9: [`StateRecord::supervision`]・10: [`StateRecord::annotations`]・11: [`StateRecord::rlimits`]・
+//! 12: [`StateRecord::launch_isolation`]・13: [`StateRecord::image_rootfs`]・14: [`StateRecord::explicit_stop`]・
+//! 15: [`StateRecord::status`]・16: [`StateRecord::instance`]。
 //!
 //! シグネチャは人間のアーキテクチャレビュー（#19・TASK-4.h1）前の暫定版であり、
 //! 「確認済み」の確定仕様ではない。`StateRevision` による楽観的排他は特に、
-//! #19 で確定させる想定。[`StateRevision`] の店舗（ストア）全体での単調採番方式・
-//! [`ListStateRequest`] のページング契約は、PR #1076 への codex レビュー指摘
-//! （P1 ×2）を受けた暫定対応であり、同じく #19 で確定させる。
+//! #19 で確定させる想定。[`StateRevision`] のストア全体での単調採番方式・
+//! [`ListStateRequest`] のページング契約も同じく #19 で確定させる。
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -137,9 +33,27 @@ use crate::rlimits::Rlimits;
 
 /// コンテナ状態の作成・更新・取得・一覧・削除を抽象化する拡張点。
 ///
-/// dyn 互換を保つため、メソッドは同期・非ジェネリックにする（`ContainerRuntime` と同じ
-/// 方針。coding-rust.md・dependency-policy.md の依存最小方針により async ランタイムへの
-/// 依存を追加しない）。
+/// # 契約
+/// 1. 実装は panic せず、すべての結果を `Result` で返す（coding-rust.md）
+/// 2. 相手の応答を待つ処理（plugin RPC 等）は無期限に待たず、上限時間を超えたら
+///    [`ErrorCode::Timeout`] を返す（REPAIR-5）。既定タイムアウト値の決定は
+///    proxy 実装（G8・TASK-107/114）の責務であり、本トレイトは契約のみを定める
+/// 3. `Send + Sync` を要求する。呼び出し側は `Arc<dyn StateStore>` として複数スレッド
+///    から共有できることを前提にしてよい
+/// 4. 書き込みは不可分にする（読み手は旧値か新値のどちらかだけを見て、途中状態を
+///    見ない）。実現手段（一時ファイルと rename 等）は実装側の責務とする
+/// 5. 状態ファイルのパス（OCI-5 の `/run/fandhe-container/<id>/state.json` 等）は
+///    トレイトに出さない。実装の内部事情とし、分散ストアへ差し替えられるようにする
+/// 6. plugin の信頼境界（PLUG-11・PLUG-12）はこのトレイトの外側、境界機構
+///    （`fandhe-container-plugin`）の責務。plugin 実装からの応答は untrusted として扱い、
+///    proxy 実装は [`StateList::records`] の件数が要求した [`ListStateRequest::page_size`]
+///    を超えていないか、[`StateListCursor`] の長さが [`MAX_CURSOR_LEN`] を超えていないか、
+///    [`TraitError::message`] の長さが上限内かを検証してからアロケーションする
+/// 7. 状態レコードとエラーメッセージに秘密情報（レジストリ資格情報等）を含めない
+///    （security.md）
+///
+/// メソッドは同期・非ジェネリックにして dyn 互換（object safety）を保つ（`ContainerRuntime` と
+/// 同じ方針。dependency-policy.md の依存最小方針により async ランタイムへの依存を追加しない）。
 pub trait StateStore: Send + Sync {
     /// 新しいコンテナ状態を作成する（revision はストア全体で単調に採番された
     /// 未使用の値になる。新規ストアでの最初の 1 件は [`StateRevision::INITIAL`]
@@ -150,10 +64,10 @@ pub trait StateStore: Send + Sync {
     /// `ContainerRuntime::create` の二重作成検出をストア側で不可分に判定できるようにする
     /// ため。対応: OCI-5・CRI-7・ERR-2。
     ///
-    /// # revision の再利用禁止（#19 codex レビュー P1 対応）
+    /// # revision の再利用禁止
     /// 同じ [`ContainerId`] が削除後に再作成された場合でも、新しいレコードの revision は
     /// 過去にそのストアが発行したどの revision とも異なる値にする（etcd の
-    /// `mod_revision` と同じ、ストア全体で単調増加するグローバル採番。line 93 参照）。
+    /// `mod_revision` と同じ、ストア全体で単調増加するグローバル採番）。
     /// `create` の度に [`StateRevision::INITIAL`] へ巻き戻すと、削除前の旧レコードを
     /// 読んだクライアントが保持する旧 revision が、たまたま同じ値になった新レコードに
     /// 対して `update`/`delete` を誤って成功させてしまう（楽観的排他の消失。
@@ -187,8 +101,8 @@ pub trait StateStore: Send + Sync {
     /// 返すレコード数は [`ListStateRequest::page_size`] を超えない。まだ残りがある場合は
     /// [`StateList::next_cursor`] に続きを取得するためのカーソルが入り、呼び出し側は
     /// それを次回の [`ListStateRequest`] に渡す。無制限に全件確保することを禁じ、件数の
-    /// 上限をトレイト契約レベルで表現する（#19 codex レビュー P1 対応。
-    /// coding-rust.md の「長さ・件数を上限検証してからアロケーションに使う」）。
+    /// 上限をトレイト契約レベルで表現する
+    /// （coding-rust.md の「長さ・件数を上限検証してからアロケーションに使う」）。
     /// `req.cursor()` が不正・失効している場合は [`ErrorCode::InvalidArgument`] を返す。
     /// 対応: OCI-5・CRI-7。
     fn list(&self, req: &ListStateRequest) -> Result<StateList, TraitError>;
@@ -202,7 +116,7 @@ pub trait StateStore: Send + Sync {
     /// のを防ぐ）で、削除にも revision の照合を要求する。対応: OCI-5・CRI-7・ERR-2。
     fn delete(&self, req: &DeleteStateRequest) -> Result<DeleteStateResponse, TraitError>;
 
-    /// [`StateStore::delete`] に、呼び出し元の絶対期限を渡すもの（REPAIR-5・CRI-5・OCI-6・#4239）。
+    /// [`StateStore::delete`] に、呼び出し元の絶対期限を渡すもの（REPAIR-5・CRI-5・OCI-6）。
     ///
     /// 期限までに状態ロックを取れない、またはロックを取った後（記録を消す前）に期限が過ぎていた場合は、
     /// 記録を残して [`ErrorCode::Timeout`] を返す実装が望ましい（外側の待ちが先に切れたあとに記録だけが
@@ -221,7 +135,7 @@ pub trait StateStore: Send + Sync {
     /// ストアがホストのファイルシステム上に持つ状態ルート（bind mount の元として公開してはならない場所）。
     ///
     /// 既定は `None`（ホスト上の場所を示せない実装）。`mounts[]` の bind mount を持つ start は、状態ルートを
-    /// 検査できない（`None`）場合に fail-closed で拒否する（SEC-1・OCI-4・#1915）。ファイルベースの
+    /// 検査できない（`None`）場合に fail-closed で拒否する（SEC-1・OCI-4）。ファイルベースの
     /// 実装は検査済みの絶対パスを返す。
     fn host_state_root(&self) -> Option<&Path> {
         None
@@ -359,7 +273,7 @@ impl CgroupPlacement {
     }
 }
 
-/// 旧い cgroup の配置の不在の証跡（契約 8 の記録し直しの前提。CORE-2・OCI-6・SEC-1・#4814）。
+/// 旧い cgroup の配置の不在の証跡（契約 8 の記録し直しの前提。CORE-2・OCI-6・SEC-1）。
 ///
 /// core の cgroup の経路（`cgroups::DelegatedCgroup::resume_recorded_scope`）が、記録済みの配置のスコープを検証つきで
 /// 開き、コンテナ cgroup が無い（`AlreadyAbsent`）か、空であることを確かめて何も止めずに消した後にだけ作る
@@ -557,7 +471,7 @@ impl Annotations {
     }
 }
 
-/// 予約された展開先の名前の接頭辞（`oci_runtime::image_rootfs` の非公開の展開先。単一の真実源。#2378）。
+/// 予約された展開先の名前の接頭辞（`oci_runtime::image_rootfs` の非公開の展開先。単一の真実源）。
 ///
 /// 展開中の非公開の木は通常の rootfs として扱わないため、記録の経路にこの接頭辞の要素を許さない。
 pub(crate) const IMAGE_ROOTFS_STAGING_PREFIX: &str = ".fandhe-unpack-";
@@ -565,7 +479,7 @@ pub(crate) const IMAGE_ROOTFS_STAGING_PREFIX: &str = ".fandhe-unpack-";
 /// 記録する bundle 相対経路の最大バイト数（Linux の `PATH_MAX` と同程度。無制限の確保を避ける）。
 const MAX_IMAGE_ROOTFS_PATH_BYTES: usize = 4096;
 
-/// core が `create_with_image` で作って公開した rootfs の記録（契約 13。OCI-7・OCI-5・#2378）。
+/// core が `create_with_image` で作って公開した rootfs の記録（契約 13。OCI-7・OCI-5）。
 ///
 /// delete が「core が作った rootfs だけを、作ったときと同じ実体であることを確かめて」消すための印で、
 /// 利用者が用意した rootfs には付かない。経路は bundle 相対で Normal 要素だけ（`..`・絶対パス・予約名を
@@ -579,11 +493,11 @@ pub struct ImageRootfsRecord {
     /// 作成世代を区別する所有トークン（小文字 16 進 32 文字）。rootfs 内の印のファイルと照合する。
     /// `None`（旧記録）の rootfs は delete が消さない（fail-closed。inode の再利用による誤削除を防ぐ）。
     token: Option<String>,
-    /// 木の所有者の種別（既定はホストの実効 ID。subuid 所有なら delete が userns の中で消す。SEC-5・#2540）。
+    /// 木の所有者の種別（既定はホストの実効 ID。subuid 所有なら delete が userns の中で消す。SEC-5）。
     ownership: ImageRootfsOwnership,
 }
 
-/// core が作った rootfs の木の所有者の種別（OCI-7・SEC-5・#2540）。
+/// core が作った rootfs の木の所有者の種別（OCI-7・SEC-5）。
 ///
 /// rootless で userns の中の展開器が作った木は、ホストの実効 uid では `chmod`・`unlink` が `EPERM` になる
 /// subuid 所有の inode を含む。delete がどの権限経路で消すかを、記録から決めるための印。
@@ -646,7 +560,7 @@ impl ImageRootfsRecord {
         })
     }
 
-    /// 木の所有者を subuid / subgid の範囲の ID を含むものとして記録する（SEC-5・#2540）。
+    /// 木の所有者を subuid / subgid の範囲の ID を含むものとして記録する（SEC-5）。
     pub fn with_subordinate_ownership(mut self) -> Self {
         self.ownership = ImageRootfsOwnership::SubordinateIds;
         self
@@ -657,7 +571,7 @@ impl ImageRootfsRecord {
         self.ownership
     }
 
-    /// 作成世代を区別する所有トークンを付ける（OCI-7・#2378。小文字 16 進 32 文字だけを受ける）。
+    /// 作成世代を区別する所有トークンを付ける（OCI-7。小文字 16 進 32 文字だけを受ける）。
     ///
     /// (dev, ino) だけでは、rootfs を手で消して同名のディレクトリを作り直したときの inode 再利用を
     /// 区別できない。delete は rootfs 内の印のファイルの内容とこのトークンを照合し、不一致・欠落なら消さない。
@@ -702,7 +616,7 @@ impl std::fmt::Debug for ImageRootfsRecord {
 ///
 /// 真偽値やフラットな文字列ではなく、将来の拡張に備えて構造化された型にする
 /// （coding-rust.md）。supervisor が使う項目（`supervisor_pid`・`health`・`restart_count`。
-/// crate-naming.md 決定 6・TASK-157.2・SUP-1）は [`SupervisionState`] として追加済み。Pod サンドボックス状態
+/// crate-naming.md 決定 6・TASK-157.2・SUP-1）は [`SupervisionState`] に持つ。Pod サンドボックス状態
 /// （CRI 系）は未追加で、`#[non_exhaustive]` のもとで後続タスクが追加する想定（REPAIR-3）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -719,19 +633,19 @@ pub struct StateRecord {
     restart_count: u32,
     /// コンテナの label（契約 10。SUP-12・TASK-169.5.1）。
     annotations: Annotations,
-    /// launch 時の rlimit の記録（契約 11。SUP-12・SUP-6・TASK-169 追補・#1467）。
+    /// launch 時の rlimit の記録（契約 11。SUP-12・SUP-6・TASK-169 追補）。
     rlimits: Option<Rlimits>,
-    /// launch 時の分離の記録（契約 12。SUP-6・TASK-163 追補・#1468）。
+    /// launch 時の分離の記録（契約 12。SUP-6・TASK-163 追補）。
     launch_isolation: Option<LaunchIsolationRecord>,
-    /// core が作った rootfs の記録（契約 13。OCI-7・OCI-5・#2378）。
+    /// core が作った rootfs の記録（契約 13。OCI-7・OCI-5）。
     image_rootfs: Option<ImageRootfsRecord>,
-    /// 明示 stop の記録（契約 14。SUP-9・SUP-3・SUP-8・#2440）。`Stopped` のときだけ有効。
+    /// 明示 stop の記録（契約 14。SUP-9・SUP-3・SUP-8）。`Stopped` のときだけ有効。
     explicit_stop: ExplicitStop,
-    /// インスタンス識別子（契約 16。CRI-5・SEC-1・#4220）。ストアが create で割り当てる。
+    /// インスタンス識別子（契約 16。CRI-5・SEC-1）。ストアが create で割り当てる。
     instance: Option<ContainerInstance>,
 }
 
-/// 利用者の明示 stop を記録したか（契約 14。SUP-9・SUP-3・SUP-8・#2440）。
+/// 利用者の明示 stop を記録したか（契約 14。SUP-9・SUP-3・SUP-8）。
 ///
 /// supervisor の監視スレッドが、明示 stop による終了（稼働中の stop・バックオフ中の stop による再起動の取り消し）を
 /// `Stopped` のレコードへ残す。クラッシュなどの明示 stop でない終了では `NotRecorded` のまま。
@@ -747,9 +661,9 @@ pub enum ExplicitStop {
 }
 
 impl ExplicitStop {
-    /// supervisor の `inspect` 出力（`explicitStop`）の固定語彙（SUP-9・REPAIR-4・#2601）。
+    /// supervisor の `inspect` 出力（`explicitStop`）の固定語彙（SUP-9・REPAIR-4）。
     ///
-    /// `"not_recorded"` は「明示 stop ではない」とは限らない。#2568 より前の `state.json`（キー無し）・
+    /// `"not_recorded"` は「明示 stop ではない」とは限らない。この記録の導入前の `state.json`（キー無し）・
     /// クラッシュ等の明示 stop でない終了・`stopped` 以外の状態を区別しない。
     pub fn as_str(self) -> &'static str {
         match self {
@@ -801,7 +715,15 @@ impl StateRecord {
         self
     }
 
-    /// インスタンス識別子を返す（契約 16）。`None` は記録の無い旧い状態。
+    /// インスタンス識別子を返す（契約 16。CRI-5・SEC-1・CORE-1）。`None` は記録の無い旧い状態。
+    ///
+    /// `create` がその create で割り当てた revision を記録する（要求からは指定できない。revision は
+    /// 再利用されないため、同じ ID の削除と再作成で必ず変わる）。`update` は既存の値をそのまま引き継ぎ、
+    /// 要求の status に付いた値は無視する（書き手が偽造も消去もできない）。記録の無い旧い状態は `None` として
+    /// 読み、後から埋めない（途中で `None` から `Some` に変わると稼働中の exec 登録を拒否してしまうため）。
+    /// `instance` が `revision` を超える記録は破損。
+    /// 記録の中の [`StateRecord::status`] は instance を持たない。plugin 実装も同じく往復させる義務があるが、
+    /// 現時点で plugin 越しのワイヤー符号化は未結線（REPAIR-3）。
     pub fn instance(&self) -> Option<ContainerInstance> {
         self.instance
     }
@@ -813,8 +735,15 @@ impl StateRecord {
         self
     }
 
-    /// 明示 stop の記録を返す（契約 14）。re-adopt・再 launch が `unless-stopped` を起こすかの判定に使う
-    /// （supervisor の `evaluate_resume`。呼び出し側の re-adopt は #514 で実装予定）。
+    /// 明示 stop の記録を返す（契約 14。SUP-9・SUP-3・SUP-8）。re-adopt・再 launch が `unless-stopped` を
+    /// 起こすかの判定に使い、記録済みなら起こさない（supervisor の `evaluate_resume`。
+    /// 呼び出し側の re-adopt は #514 で実装予定）。
+    ///
+    /// **`Stopped` のレコードでだけ有効**とする。`create` では常に [`ExplicitStop::NotRecorded`]。`update` は、新しい
+    /// status が `Stopped` でなければ常に落とし（次の `Running` へ持ち越して、次のクラッシュで `unless-stopped` の
+    /// 再起動を誤って抑止しないため）、`Stopped` で [`UpdateStateRequest::with_explicit_stop`] の指定が無ければ既存の値を
+    /// 引き継ぐ（health 更新などで消さない）。`Stopped` 以外の status への指定付き `update` は `InvalidArgument` で
+    /// 拒否する（壊れた値を表現させない）。`get` / `list` で返す。plugin 実装も同じく往復させる。
     pub fn explicit_stop(&self) -> ExplicitStop {
         self.explicit_stop
     }
@@ -827,6 +756,12 @@ impl StateRecord {
     }
 
     /// core が作った rootfs の記録を返す（契約 13）。`None` は利用者が用意した rootfs（delete は触れない）。
+    ///
+    /// 記録は bundle 相対の経路と作成時の実体の (dev, ino)（OCI-7・OCI-5）。`create` は
+    /// [`CreateStateRequest::with_image_rootfs`] の指定があればその値、なければ `None` で記録する。`update` は常に
+    /// 既存の値を引き継ぐ（作成後は変えない。supervisor の status 更新で消さないため）。`Some` のときだけ delete が
+    /// 状態削除の成功後に消す。`get` / `list` で返す。plugin 実装も同じく往復させる。値の形式は
+    /// [`ImageRootfsRecord::new`] が検証する（設計は `docs/design/image-rootfs-lifetime.md`）。
     pub fn image_rootfs(&self) -> Option<&ImageRootfsRecord> {
         self.image_rootfs.as_ref()
     }
@@ -839,6 +774,18 @@ impl StateRecord {
     }
 
     /// launch 時の分離の記録を返す（契約 12）。`None` は記録が無いことを表し、exec は拒否する。
+    ///
+    /// 記録はコンテナの `/` の同一性と、適用した Landlock の handled access・ルール（SUP-6・CORE-5・SEC-1・TASK-163 追補）。
+    /// `create` は [`CreateStateRequest::with_launch_isolation`] の指定があればその値、なければ `None` で記録する。
+    /// `update` は [`UpdateStateRequest::launch_isolation_update`]（[`LaunchIsolationUpdate`] の 3 値）に従う。`Replace` は
+    /// 置き換え、`Clear` は消し（`None` にする）、`Inherit`（未指定）は既存の値を引き継ぐ（supervisor の status 更新で
+    /// 記録を消さないため）。**restart の再 launch は mount namespace を作り直す（overlay なら `/` の inode も変わる）ため、
+    /// 再 launch の担当は必ず `Replace`（記録を持つ launch）か `Clear`（記録を持たない launch。
+    /// 前回の記録を残さない。CORE-2）で `update` する**（`Inherit` にすると古い記録が残り、実際の分離と
+    /// 食い違う）。ストアは status や restart_count から再 launch かを推測せず、要求の指定だけに従う。
+    /// `Clear` 後の exec は記録が無いため拒否される（偽の launcher での restart に対する意図した
+    /// fail-closed）。`get` / `list` で返す。plugin 実装も同じく 3 値を往復させる。ストアは中身の正しさを
+    /// 判定しない（型が検証済みの値しか作らせない）。記録が無い場合の拒否は exec 側の責務。
     pub fn launch_isolation(&self) -> Option<&LaunchIsolationRecord> {
         self.launch_isolation.as_ref()
     }
@@ -851,6 +798,14 @@ impl StateRecord {
     }
 
     /// launch 時の rlimit の記録を返す（契約 11）。`None` は記録が無いことを表し、exec は拒否する。
+    ///
+    /// 記録は `--ulimit` 相当の指定値に、指定の無い種別は launch 時点の実効値を足した全 16 種
+    /// （SUP-12・SUP-6・TASK-169 追補）。
+    /// `create` は [`CreateStateRequest::with_rlimits`] の指定があればその値、なければ `None` で記録する。`update` は
+    /// [`UpdateStateRequest::with_rlimits`] の指定があれば置き換え（restart の再 launch で記録し直す余地）、なければ
+    /// 既存の値を引き継ぐ（supervisor の status 更新で記録を消さないため。契約 9・10 と同じ形）。`get` / `list` で返す。
+    /// plugin 実装も同じく往復させる。ストアは集合の完全性を課さない（任意の集合を往復させる）。
+    /// 完全性（16 種）の判定は exec 側の責務で、記録が無い・不完全なら exec は `FailedPrecondition` で拒否する。
     pub fn rlimits(&self) -> Option<&Rlimits> {
         self.rlimits.as_ref()
     }
@@ -863,6 +818,11 @@ impl StateRecord {
     }
 
     /// コンテナの label を返す（契約 10。SUP-12・TASK-169.5.1）。
+    ///
+    /// `create` は [`CreateStateRequest::with_annotations`] の指定があればその値、なければ空で記録し、`update` では
+    /// 変えずに引き継ぐ（[`UpdateStateRequest`] には持たせない。supervisor の status 更新で label を消さない。
+    /// 契約 8 と同じ形）。`get` / `list` で返す。plugin 実装も同じく往復させる。純粋なメタデータで、
+    /// 分離・権限・cgroup 等の判断には使わない。
     pub fn annotations(&self) -> &Annotations {
         &self.annotations
     }
@@ -890,6 +850,11 @@ impl StateRecord {
     }
 
     /// コンテナ状態を返す。
+    ///
+    /// 契約 15: [`ContainerStatus::exited_at`]（終了検知時刻。CRI-5・OCI-5・SUP-1）は **`Stopped` の status でだけ持てる**。
+    /// `update` は渡された status をそのまま保存し、ストアは補完も引き継ぎもしない（契約 14 と違い、書き手が
+    /// status の一部として渡す）。`Stopped` のまま更新する書き手は既存の status を複製して保つ。
+    /// plugin 実装も同じく往復させる。
     pub fn status(&self) -> &ContainerStatus {
         &self.status
     }
@@ -904,13 +869,26 @@ impl StateRecord {
         self.revision
     }
 
-    /// コンテナ用 cgroup の配置を返す（TASK-30.3・OCI-6）。
+    /// コンテナ用 cgroup の配置を返す（TASK-30.3・TASK-32・OCI-6・CORE-3。契約 8）。
     ///
     /// `Some` なら、このコンテナの cgroup は `<scope>/fc-<id>@<instance>` にある（または削除済み）。`None` は
     /// 「このレコードのために cgroup を作っていない」ことを表し、`oci_runtime::delete` は cgroup に
-    /// 触れない。cgroup を作る側（本番では start 時の supervisor。#1314・#1717）は、mkdir の前にスコープを
-    /// 追記し（[`UpdateStateRequest::with_cgroup_scope`]。create 時の [`CreateStateRequest::with_cgroup_scope`]
-    /// も有効）、記録された配置の名前で cgroup を作る契約である（`cgroups::DelegatedCgroup::record_scope`）。
+    /// 触れない。配置は **記録したものだけが正** で、記録する機会は 2 つある。本番の経路は start 時の追記で、
+    /// supervisor が mkdir の前に [`UpdateStateRequest::with_cgroup_scope`] で追記し、記録された配置の名前で
+    /// cgroup を作る契約（`cgroups::DelegatedCgroup::record_scope`）。create 時の記録
+    /// （[`CreateStateRequest::with_cgroup_scope`]）も有効。記録し直すのは旧い配置の **不在を確かめたとき** だけ
+    /// （[`UpdateStateRequest::with_cgroup_scope_replacement`]）。
+    /// - create で指定があれば、そのスコープと **この create で割り当てた revision**（instance）の組で記録する
+    /// - `update` に `cgroup_scope` の指定が **無ければ**、配置を変えずに引き継ぐ
+    /// - `update` に指定が **あり**、既存のレコードに配置が **無ければ**、そのスコープと **追記直前のレコードの
+    ///   revision**（= 照合済みの `expected_revision`）の組を記録する。標準の流れ（create の後の最初の書き込みで
+    ///   追記する）では、これは create の revision と一致する
+    /// - `update` に指定があり、既存のレコードに配置が **既にあれば** `FailedPrecondition`（上書きしない。
+    ///   別スコープでの delete の照合が壊れるため）。照合の順序は「不在なら `NotFound`」→「revision が合わなければ
+    ///   `FailedPrecondition`」→「配置が既にあれば `FailedPrecondition`」で、失敗したときはレコードを変えない
+    ///
+    /// `get` / `list` で返す。plugin 実装も同じ規則で往復させる（落とすと delete が cgroup の削除を飛ばし、cgroup が
+    /// リークする。追記を落とす実装は core の `record_scope` の事後照合が `Internal` で検出する）。
     pub fn cgroup(&self) -> Option<&CgroupPlacement> {
         self.cgroup.as_ref()
     }
@@ -933,7 +911,13 @@ impl StateRecord {
         self.restart_count
     }
 
-    /// 監視状態の 3 項目をまとめて返す（SUP-1・TASK-157）。
+    /// 監視状態の 3 項目をまとめて返す（SUP-1・TASK-157。契約 9）。
+    ///
+    /// `create` は [`CreateStateRequest::with_supervision`] の指定があればその値、なければ既定値（PID なし・
+    /// healthcheck 未設定・再起動 0 回）で記録する。`update` は [`UpdateStateRequest::with_supervision`] の指定があれば
+    /// 置き換え、なければ既存の値を引き継ぐ（CLI 側の status 更新で supervisor の項目を消さないため）。`get` / `list` で
+    /// 返す。plugin 実装も同じく往復させる。3 項目の相互関係や `status` との制約は本トレイトでは課さない
+    /// （監視ループの仕様は supervisor 側のタスクで決める）。
     pub fn supervision(&self) -> SupervisionState {
         SupervisionState::new(self.supervisor_pid, self.health, self.restart_count)
     }
@@ -979,7 +963,7 @@ impl CreateStateRequest {
         })
     }
 
-    /// 記録する「core が作った rootfs」を指定する（OCI-7・OCI-5・#2378。契約 13）。未指定なら記録しない。
+    /// 記録する「core が作った rootfs」を指定する（OCI-7・OCI-5。契約 13）。未指定なら記録しない。
     #[must_use]
     pub fn with_image_rootfs(mut self, image_rootfs: ImageRootfsRecord) -> Self {
         self.image_rootfs = Some(image_rootfs);
@@ -991,7 +975,7 @@ impl CreateStateRequest {
         self.image_rootfs.as_ref()
     }
 
-    /// 記録する launch 時の分離（`/` の同一性と Landlock ルール）を指定する（SUP-6・TASK-163 追補・#1468。
+    /// 記録する launch 時の分離（`/` の同一性と Landlock ルール）を指定する（SUP-6・TASK-163 追補。
     /// 契約 12）。未指定なら記録しない。
     #[must_use]
     pub fn with_launch_isolation(mut self, launch_isolation: LaunchIsolationRecord) -> Self {
@@ -1004,7 +988,7 @@ impl CreateStateRequest {
         self.launch_isolation.as_ref()
     }
 
-    /// 記録する launch 時の rlimit を指定する（SUP-12・TASK-169 追補・#1467。契約 11）。未指定なら記録しない。
+    /// 記録する launch 時の rlimit を指定する（SUP-12・TASK-169 追補。契約 11）。未指定なら記録しない。
     #[must_use]
     pub fn with_rlimits(mut self, rlimits: Rlimits) -> Self {
         self.rlimits = Some(rlimits);
@@ -1043,7 +1027,7 @@ impl CreateStateRequest {
     /// コンテナ用 cgroup を作る委譲スコープを記録する（[`StateRecord::cgroup`]）。
     ///
     /// ストアは create で割り当てた revision を instance として組にして記録する（契約 8）。本番の経路では
-    /// create では記録せず、start で [`UpdateStateRequest::with_cgroup_scope`] を使って追記する（#1314・案 3-ii）。
+    /// create では記録せず、start で [`UpdateStateRequest::with_cgroup_scope`] を使って追記する。
     #[must_use]
     pub fn with_cgroup_scope(mut self, scope: CgroupScope) -> Self {
         self.cgroup_scope = Some(scope);
@@ -1071,7 +1055,7 @@ impl CreateStateRequest {
     }
 }
 
-/// 契約 12 の `update` での launch 時の分離の記録の扱い（CORE-2・SUP-3・SUP-6・#2238）。
+/// 契約 12 の `update` での launch 時の分離の記録の扱い（CORE-2・SUP-3・SUP-6）。
 ///
 /// supervisor の restart の再 launch が「記録を持つ」「持たない」のどちらでも、前回の記録を残さずに
 /// 状態へ反映できるよう 3 値にしている。`Option` では「消す」を表現できなかった。
@@ -1130,7 +1114,7 @@ impl UpdateStateRequest {
         }
     }
 
-    /// 更新後の明示 stop の記録を指定する（契約 14。SUP-9・SUP-3・#2440）。`Stopped` への update でだけ指定できる
+    /// 更新後の明示 stop の記録を指定する（契約 14。SUP-9・SUP-3）。`Stopped` への update でだけ指定できる
     /// （それ以外の status との組は `InvalidArgument`）。未指定の update は `Stopped` なら既存の値を引き継ぎ、
     /// `Stopped` 以外なら落とす。
     #[must_use]
@@ -1144,7 +1128,7 @@ impl UpdateStateRequest {
         self.explicit_stop
     }
 
-    /// 更新後の launch 時の分離の記録を指定する（契約 12。SUP-6・TASK-163 追補・#1468）。restart の再 launch は
+    /// 更新後の launch 時の分離の記録を指定する（契約 12。SUP-6・TASK-163 追補）。restart の再 launch は
     /// mount namespace を作り直すため、再 launch の担当は必ず指定して記録し直す（[`LaunchIsolationUpdate::Replace`]）。
     /// 記録を持たない再 launch は [`Self::clear_launch_isolation`] で前の記録を消す。未指定の update は既存の値を引き継ぐ。
     #[must_use]
@@ -1153,7 +1137,7 @@ impl UpdateStateRequest {
         self
     }
 
-    /// 既存の launch 時の分離の記録を消す（契約 12。記録を持たない再 launch 用。CORE-2・#2238）。
+    /// 既存の launch 時の分離の記録を消す（契約 12。記録を持たない再 launch 用。CORE-2）。
     #[must_use]
     pub fn clear_launch_isolation(mut self) -> Self {
         self.launch_isolation = LaunchIsolationUpdate::Clear;
@@ -1165,7 +1149,7 @@ impl UpdateStateRequest {
         &self.launch_isolation
     }
 
-    /// 更新後の rlimit の記録を指定する（契約 11。SUP-12・TASK-169 追補・#1467）。
+    /// 更新後の rlimit の記録を指定する（契約 11。SUP-12・TASK-169 追補）。
     /// 未指定の update は既存の値を引き継ぐ。
     #[must_use]
     pub fn with_rlimits(mut self, rlimits: Rlimits) -> Self {
@@ -1181,7 +1165,7 @@ impl UpdateStateRequest {
     /// コンテナ用 cgroup を作る委譲スコープを **追記** する（TASK-32・OCI-6・CORE-3。契約 8）。
     ///
     /// 既存のレコードに配置が無いときだけ、このスコープと追記直前の revision（instance）の組を記録する。
-    /// 既にあれば `FailedPrecondition`。supervisor が start で `detect` の後・mkdir の前に呼ぶ（#1314・案 3-ii）。
+    /// 既にあれば `FailedPrecondition`。supervisor が start で `detect` の後・mkdir の前に呼ぶ。
     /// [`Self::with_cgroup_scope_replacement`] とは排他で、後に呼んだほうが効く。
     #[must_use]
     pub fn with_cgroup_scope(mut self, scope: CgroupScope) -> Self {
@@ -1197,10 +1181,19 @@ impl UpdateStateRequest {
         }
     }
 
-    /// 不在を確かめた旧い配置を、`scope` と書き込み直前の revision（instance）の組へ **記録し直す**（契約 8・#4814）。
+    /// 不在を確かめた旧い配置を、`scope` と書き込み直前の revision（instance）の組へ **記録し直す**（契約 8）。
     ///
-    /// 既存の配置が `absent` の配置と一致しなければ（配置が無い場合を含む）`FailedPrecondition` でレコードを変えない。
-    /// [`Self::with_cgroup_scope`] とは排他で、後に呼んだほうが効く。
+    /// 旧い配置の不在の証跡 [`CgroupPlacementAbsence`]（回復の後で空の cgroup を消した、または `AlreadyAbsent`）を
+    /// 添えたときだけ、`expected_revision` での CAS で置き換える。新しい instance は旧い instance と異なる
+    /// （revision は再利用されない）。照合の順序は「不在なら `NotFound`」→「revision が合わなければ `FailedPrecondition`」→
+    /// 「既存の配置が証跡の配置と一致しなければ（配置が無い場合を含む）`FailedPrecondition`」で、失敗したときは
+    /// レコードを変えない。証跡は core の cgroup の経路（`cgroups::DelegatedCgroup::resume_recorded_scope`）だけが作れ、
+    /// 不在を確かめられないとき（旧い配置にプロセスが居る・回復していない）は作られず、記録し直しは起きない
+    /// （呼び出し側は今と同じ `FailedPrecondition`）。
+    ///
+    /// 順序は **旧い配置の cgroup を消してから新しい配置を書く**。delete は記録し直した後の配置（新しいスコープと
+    /// instance）で照合し、旧い配置は照合にも削除にも使わない。[`Self::with_cgroup_scope`] とは排他で、
+    /// 後に呼んだほうが効く。
     #[must_use]
     pub fn with_cgroup_scope_replacement(
         mut self,
@@ -1269,9 +1262,9 @@ impl GetStateRequest {
 
 /// [`StateStore::delete`] の要求。
 ///
-/// `update` と同じ楽観的排他を課すため `expected_revision` を持つ（#19 の P1 指摘対応。
-/// revision を持たない旧仕様では、読み取り後に別の書き込みが状態を更新していても
-/// 古い判断に基づく削除が成功し、新しい状態を消してしまっていた）。
+/// `update` と同じ楽観的排他を課すため `expected_revision` を持つ
+/// （revision を照合しないと、読み取り後に別の書き込みが状態を更新していても
+/// 古い判断に基づく削除が成功し、新しい状態を消してしまう）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeleteStateRequest {
@@ -1299,7 +1292,7 @@ impl DeleteStateRequest {
     }
 }
 
-/// [`ListStateRequest::page_size`] に指定できる最大値（#19 codex レビュー P1 対応）。
+/// [`ListStateRequest::page_size`] に指定できる最大値。
 ///
 /// plugin proxy 実装はこの値を上限として要求・応答を検証し、無制限なアロケーションを
 /// 防ぐ（coding-rust.md「長さ・件数を上限検証してからアロケーションに使う」）。
@@ -1316,7 +1309,7 @@ pub const MAX_CURSOR_LEN: usize = 4_096;
 /// [`StateStore::list`] の要求。
 ///
 /// 1 ページあたりの最大件数（[`MAX_PAGE_SIZE`] 以下）を必須で持たせることで、
-/// 無制限な全件確保をトレイト契約レベルで防ぐ（#19 codex レビュー P1 対応）。
+/// 無制限な全件確保をトレイト契約レベルで防ぐ。
 /// 将来の追加フィルタは新しいフィールドの追加で拡張する（`#[non_exhaustive]`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1442,7 +1435,7 @@ mod tests {
     use std::collections::{BinaryHeap, HashMap};
     use std::sync::{Arc, Mutex};
 
-    /// inspect の語彙は固定（SUP-9・#2601）。
+    /// inspect の語彙は固定（SUP-9）。
     #[test]
     fn sup9_2601_explicit_stop_vocabulary() {
         assert_eq!(ExplicitStop::NotRecorded.as_str(), "not_recorded");
@@ -1478,7 +1471,7 @@ mod tests {
     ///
     /// `next_revision` はストア全体で単調に増加する採番カウンタで、`create`・`update`
     /// の両方がここから revision を払い出す。削除・再作成を挟んでも同じ値を再発行しない
-    /// ことで、#19 codex レビュー P1（PR #1076）の revision 再利用を防ぐ。
+    /// ことで、revision 再利用を防ぐ。
     struct StubStateStore {
         records: Mutex<HashMap<ContainerId, StateRecord>>,
         next_revision: Mutex<StateRevision>,
@@ -1577,7 +1570,7 @@ mod tests {
                 updated = updated.with_instance(i);
             }
             // 契約 8: 配置は引き継ぐ。追記の指定があれば、無いときに限り直前の revision を instance に記録する。
-            // 記録し直しは照合済みの旧い配置を、新しいスコープと直前の revision の組へ置き換える（#4814）。
+            // 記録し直しは照合済みの旧い配置を、新しいスコープと直前の revision の組へ置き換える。
             match (current.cgroup(), req.cgroup_scope(), replacement) {
                 (_, _, Some((scope, _))) => {
                     updated = updated
@@ -1628,8 +1621,8 @@ mod tests {
             // カーソルが指定された場合は対応する id の存在だけを確認する。全件を
             // Vec に集めてソートすると、要求したページ 1 件分に対してもストア全体の
             // 件数に比例したメモリを確保してしまい、StateStore の「無制限に全件確保
-            // しない」契約（本ファイル冒頭の契約コメント）と AGENTS.md のリソース上限
-            // 規約に反する（PR #1076 codex レビュー P1 対応）。
+            // しない」契約（`StateStore::list` の契約）と AGENTS.md のリソース上限
+            // 規約に反する。
             let after_id = match req.cursor() {
                 Some(cursor) => {
                     let after_id = cursor.as_str().to_string();
@@ -1875,8 +1868,8 @@ mod tests {
     }
 
     /// OCI-5: 古い revision での delete が `"FAILED_PRECONDITION"` を返し、レコードは
-    /// 削除されずに残る。正しい revision（更新後の最新値）なら削除に成功する（#19 P1 指摘:
-    /// 削除にも update と同じ楽観的排他を課す）。
+    /// 削除されずに残る。正しい revision（更新後の最新値）なら削除に成功する
+    /// （削除にも update と同じ楽観的排他を課す）。
     #[test]
     fn oci5_delete_with_stale_revision_returns_failed_precondition() {
         let store = StubStateStore::new();
@@ -2109,7 +2102,7 @@ mod tests {
         assert_eq!(updated.annotations(), &labels);
     }
 
-    /// SUP-12・TASK-169 追補・#1467: 契約 11（create で記録・指定なしの update は引き継ぎ・指定ありは置き換え）。
+    /// SUP-12・TASK-169 追補: 契約 11（create で記録・指定なしの update は引き継ぎ・指定ありは置き換え）。
     #[test]
     fn sup12_task169_rlimits_round_trip_through_trait_store() {
         use crate::rlimits::{Rlimit, RlimitKind};
@@ -2152,7 +2145,7 @@ mod tests {
         assert_eq!(replaced.rlimits(), Some(&mk(800)));
     }
 
-    /// SUP-6・TASK-163 追補・#1468: 契約 12（create で記録・指定なしの update は引き継ぎ・指定ありは置き換え）。
+    /// SUP-6・TASK-163 追補: 契約 12（create で記録・指定なしの update は引き継ぎ・指定ありは置き換え）。
     #[test]
     fn sup6_task163_1468_launch_isolation_round_trips_through_trait_store() {
         use crate::launch_isolation::{
@@ -2203,7 +2196,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(replaced.launch_isolation(), Some(&mk(11)));
-        // #2238: Clear は記録を消し、続く Inherit でも None のまま。
+        // Clear は記録を消し、続く Inherit でも None のまま。
         let cleared = store
             .update(
                 &UpdateStateRequest::new(
@@ -2390,9 +2383,8 @@ mod tests {
 
     /// OCI-5: 削除後に同じ ID を再作成しても revision は再利用されないため、削除前の
     /// revision を保持していたクライアントの `update`/`delete` は新しいレコードに対して
-    /// `"FAILED_PRECONDITION"` になる（#19 codex レビュー P1・PR #1076 対応。修正前は
-    /// `create` が常に `StateRevision::INITIAL` へ巻き戻していたため、この `update`/
-    /// `delete` が誤って成功し、`delete` の場合は新しい状態を消してしまっていた）。
+    /// `"FAILED_PRECONDITION"` になる（`create` が `StateRevision::INITIAL` へ巻き戻すと、
+    /// この `update`/`delete` が誤って成功し、`delete` の場合は新しい状態を消してしまう）。
     #[test]
     fn oci5_revision_not_reused_after_delete_and_recreate() {
         let store = StubStateStore::new();
@@ -2444,7 +2436,7 @@ mod tests {
     }
 
     /// OCI-5: `list` は `page_size` 以下の件数だけを返し、残りがあれば `next_cursor` で
-    /// 続きのページを取得できる（#19 codex レビュー P1・PR #1076 対応）。
+    /// 続きのページを取得できる。
     #[test]
     fn oci5_list_pagination_respects_page_size() {
         let store = StubStateStore::new();
@@ -2489,8 +2481,8 @@ mod tests {
     }
 
     /// OCI-5: `page_size` が `MAX_PAGE_SIZE` を超える `ListStateRequest::new` は
-    /// `"INVALID_ARGUMENT"` を返し、`MAX_PAGE_SIZE` ちょうどは受理する（#19 codex レビュー
-    /// P1・PR #1076 対応。無制限アロケーションの防止）。
+    /// `"INVALID_ARGUMENT"` を返し、`MAX_PAGE_SIZE` ちょうどは受理する
+    /// （無制限アロケーションの防止）。
     #[test]
     fn oci5_list_request_rejects_page_size_over_max() {
         let too_large = NonZeroU32::new(MAX_PAGE_SIZE + 1).expect("nonzero");

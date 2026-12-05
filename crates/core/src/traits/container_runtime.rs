@@ -2,9 +2,9 @@
 //!
 //! CRI サーバー層（`fandhe-container-cri`）・将来の containerd shim v2（CRI-5）は、
 //! この内部トレイトを呼ぶアダプタとなる想定（PoC-7 の原案）。実装は本 crate には置かず、
-//! 別プロセス plugin（`fandhe-container-plugin-cri` 等は TASK-114、バックエンド plugin は #1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕）が担い、core 側の
-//! proxy（G8・TASK-107。バックエンド plugin 向けは #1869 の設計の 4.1・4.3）が UDS＋長さ接頭辞フレームの RPC へ変換して
-//! `Box<dyn ContainerRuntime>` として呼び出し側へ渡す（PLUG-1）。
+//! 別プロセス plugin（`fandhe-container-plugin-cri` 等は TASK-114、バックエンド plugin は
+//! docs/design/plugin-backend-wiring.md の設計）が担う。core 側の proxy（G8・TASK-107）が
+//! UDS＋長さ接頭辞フレームの RPC へ変換し、`Box<dyn ContainerRuntime>` として呼び出し側へ渡す（PLUG-1）。
 //!
 //! シグネチャは人間のアーキテクチャレビュー（#19・TASK-4.h1）前の暫定版であり、
 //! 「確認済み」の確定仕様ではない。
@@ -24,23 +24,21 @@ pub use crate::oci_runtime::PodShmSource;
 /// # 契約
 /// 1. 実装は panic せず、すべての結果を `Result` で返す（coding-rust.md）。
 /// 2. 相手の応答を待つ処理（plugin RPC・子プロセスの起動確認等）は無期限に待たず、
-///    上限時間を超えたら [`ErrorCode::Timeout`] を返す（REPAIR-5）。既定タイムアウト値の
-///    決定は proxy 実装（G8・TASK-107。バックエンド plugin 向けは #1869 の設計の 4.5・W3 #4664）の責務であり、本トレイトは契約のみを定める。
+///    上限時間を超えたら [`ErrorCode::Timeout`] を返す（REPAIR-5）。既定タイムアウト値は
+///    proxy 実装（G8・TASK-107）の責務で、本トレイトは契約のみを定める。
 /// 3. `Send + Sync` を要求する。呼び出し側は `Arc<dyn ContainerRuntime>` として複数スレッド
 ///    から共有できることを前提にしてよい。
-/// 4. 本 crate（core）にはこのトレイトのバックエンドの実装を置かない。実装は plugin 側にある
-///    （PLUG-1・#1869 の設計）。plugin 境界へ転送する proxy
-///    （`plugin_backend::PluginContainerRuntime`。`plugin` feature・#4664）だけは core に置く。
-///    「実装済みを装わない」という REPAIR-3 の方針に基づく。
+/// 4. 本 crate（core）にはバックエンドの実装を置かない。実装は plugin 側にある（PLUG-1。
+///    「実装済みを装わない」REPAIR-3）。core に置くのは plugin 境界へ転送する proxy
+///    （`plugin_backend::PluginContainerRuntime`。`plugin` feature）だけ。
 ///    既定メソッド（`wait_exit`）は状態照会だけを使う期限つきの代替で、実装の代わりではない。
 /// 5. plugin の信頼境界（UDS の所有者・権限検証、別 UID からの接続切断等。PLUG-11・PLUG-12）
 ///    はこのトレイトの外側、境界機構（`fandhe-container-plugin`）の責務であり、
 ///    `ContainerRuntime` の呼び出し側はそれらが検証済みであることを前提にしてよい。
 ///
-/// メソッドは同期（`&self`、`async fn` を使わない）にし、ジェネリクスも持たない。
-/// CRI-7 の呼び出し側はトレイト境界だけを通って `Box<dyn ContainerRuntime>` を扱うため、
-/// dyn 互換（object safety）を保つ必要がある。async ランタイムへの依存を追加しない
-/// （依存最小方針。dependency-policy.md）。
+/// メソッドは同期（`&self`、`async fn` を使わない）でジェネリクスも持たない。CRI-7 の呼び出し側は
+/// トレイト境界だけで `Box<dyn ContainerRuntime>` を扱うため dyn 互換（object safety）を保つ。
+/// async ランタイムへの依存を追加しない（依存最小方針。dependency-policy.md）。
 pub trait ContainerRuntime: Send + Sync {
     /// OCI bundle からコンテナを作成する（状態は [`ContainerState::Created`] になる）。
     ///
@@ -67,7 +65,7 @@ pub trait ContainerRuntime: Send + Sync {
     ///
     /// CLI の `stop` サブコマンド（CLI-1）と CRI `StopContainer` に対応する。
     /// 猶予は呼び出し側が明示し、無期限には待たない（REPAIR-5）。
-    /// 戻り値は `Stopped` とは限らない（plugin 境界の proxy は SIGKILL の後の終了を待たない。#4692）。
+    /// 戻り値は `Stopped` とは限らない（plugin 境界の proxy は SIGKILL の後の終了を待たない）。
     fn stop(&self, req: &StopRequest) -> Result<ContainerStatus, TraitError>;
 
     /// 停止済みコンテナの資源を解放する。`force` 指定時は実行中でも停止してから削除する。
@@ -82,7 +80,7 @@ pub trait ContainerRuntime: Send + Sync {
     /// コンテナの現在状態を照会する。
     ///
     /// 前提: 対象コンテナが存在すること。存在しなければ [`ErrorCode::NotFound`] を返す。
-    /// 実装はインスタンス識別子を [`ContainerStatus::with_instance`] で報告してよい（任意。CRI-5・SEC-1・#4220）。
+    /// 実装はインスタンス識別子を [`ContainerStatus::with_instance`] で報告してよい（任意。CRI-5・SEC-1）。
     /// 報告するなら、同じ ID の削除と再作成で必ず変わり、同じインスタンスの間は変わらない値にする。
     ///
     /// 対応: CORE-2・ERR-2。
@@ -103,9 +101,9 @@ pub trait ContainerRuntime: Send + Sync {
     /// 期限を過ぎて届いた `Stopped` もそのまま返す。
     /// 終了通知を持つ実装（supervisor の終了通知など）は上書きしてイベント駆動にしてよい。
     /// 上書きする実装も、期限と取り消しを有界の刻みで守り、`Stopped` 以外を返さない契約を負う。
-    /// plugin 境界の proxy（#1869・#4664）は同じ照会の繰り返しで上書きし、`state` 1 回が 1 往復になる
-    /// （遅れは往復の期限と後片付けの分まで。有界。セッションのロックの取得待ちも期限と取り消しで打ち切る。
-    /// W9・#4692）。
+    /// plugin 境界の proxy は同じ照会の繰り返しで上書きし、`state` 1 回が 1 往復になる
+    /// （遅れは往復の期限と後片付けの分まで。有界。セッションのロックの取得待ちも
+    /// 期限と取り消しで打ち切る）。
     fn wait_exit(&self, req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
         wait_exit_by_polling(self, req)?.ok_or_else(wait_deadline_exceeded)
     }
@@ -113,10 +111,10 @@ pub trait ContainerRuntime: Send + Sync {
 
 /// [`ContainerRuntime::wait_exit`] の既定の本体（`state` の照会の繰り返し。REPAIR-3・REPAIR-5）。
 ///
-/// 既定の `wait_exit` が使う。plugin 境界の proxy の `wait_exit`・stop（W9・#4692）は、照会 1 回を差し替えた
-/// [`wait_exit_polling_with`] で同じ繰り返しを使う。契約は [`ContainerRuntime::wait_exit`] の doc のとおりだが、照会自身の期限切れは
-/// `Ok(None)` で返す（`state` が返した `Timeout` の `Err` と区別するため。#4692）。既定の `wait_exit` が
-/// `None` を `Timeout` へ写す。
+/// 既定の `wait_exit` が使う。plugin 境界の proxy の `wait_exit`・stop は、照会 1 回を差し替えた
+/// [`wait_exit_polling_with`] で同じ繰り返しを使う。契約は [`ContainerRuntime::wait_exit`] の doc のとおりだが、
+/// 照会自身の期限切れは `Ok(None)` で返す（`state` が返した `Timeout` の `Err` と区別するため）。
+/// 既定の `wait_exit` が `None` を `Timeout` へ写す。
 pub(crate) fn wait_exit_by_polling<R: ContainerRuntime + ?Sized>(
     rt: &R,
     req: &WaitExitRequest<'_>,
@@ -138,7 +136,7 @@ pub(crate) fn wait_cancelled() -> TraitError {
 }
 
 /// [`wait_exit_by_polling`] の照会 1 回を差し替えられる形（plugin 境界の proxy が、セッションのロックの
-/// 取得待ちにも期限と取り消しを効かせるために使う。W9・#4692）。
+/// 取得待ちにも期限と取り消しを効かせるために使う）。
 ///
 /// `query` は照会 1 回で、待ちの期限（絶対時刻）を受ける。照会を始める前に期限を過ぎたら照会せず
 /// `Ok(None)` を返す（本関数も `Ok(None)` で返る）。
@@ -321,7 +319,7 @@ impl CreateRequest {
     ///
     /// `bundle` が絶対パスでない場合は [`ErrorCode::InvalidArgument`] を返す。plugin
     /// プロセスは呼び出し元と作業ディレクトリが異なるため、相対パスは解決先が曖昧になる
-    /// （fail-closed）。rootfs の外を指していないか等の詳しい検証は実装側（#1869 の設計・G3）の
+    /// （fail-closed）。rootfs の外を指していないか等の詳しい検証は実装側（G3）の
     /// 責務であり、本トレイトは形式検証のみを行う。
     pub fn new(id: ContainerId, bundle: PathBuf) -> Result<Self, TraitError> {
         if !bundle.is_absolute() {
@@ -337,10 +335,10 @@ impl CreateRequest {
         })
     }
 
-    /// `state.json` へ記録する label(`--label`。検証済みの [`Annotations`]。SUP-12・CLI-1・#2713)。既定は空。
+    /// `state.json` へ記録する label(`--label`。検証済みの [`Annotations`]。SUP-12・CLI-1)。既定は空。
     ///
     /// core の `create` が [`CreateStateRequest::with_annotations`](super::state_store::CreateStateRequest::with_annotations)
-    /// へそのまま渡す。plugin 経由の backend へは proxy が create の `annotations` として運ぶ(#4664)。
+    /// へそのまま渡す。plugin 経由の backend へは proxy が create の `annotations` として運ぶ。
     #[must_use]
     pub fn with_annotations(mut self, annotations: Annotations) -> Self {
         self.annotations = annotations;
@@ -366,17 +364,18 @@ impl CreateRequest {
 /// コンテナの stdin の扱い（CRI の CreateContainer の `stdin`・`stdin_once` の 3 値表現）。
 ///
 /// OCI の config.json に対応する欄が無いため、cri が記録に保存し、StartContainer のときに
-/// [`StartRequest::with_stdin`] で core へ運ぶ（完全版 Attach の設計 D4・D5。#3765・#4073。
+/// [`StartRequest::with_stdin`] で core へ運ぶ（完全版 Attach の設計 D4・D5。
 /// CRI-6・SUP-4・SEC-1・PLUG-1）。真偽値 2 つではなく列挙にしたのは、
 /// `stdin=false, stdin_once=true` のような意味の無い組を表現できなくするため（REPAIR-2）。
 ///
 /// 現状（REPAIR-3）: core の `start` はこの値を読まない。cri が記録の config（`stdin`・`stdin_once`・`tty`）から導いて
-/// 載せ（tty のコンテナは常に `Closed`。tty の入力は pty の master が担うため。#4076）、plugin-cri が supervisor の
-/// `--stdin <open|once>` へ写し（#4076）、supervisor が保持する（#4074）。
+/// 載せ（tty のコンテナは常に `Closed`。tty の入力は pty の master が担うため）、plugin-cri が supervisor の
+/// `--stdin <open|once>` へ写し、supervisor が保持する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum StdinMode {
-    /// stdin を開かない（CRI の `stdin=false`。既定）。attach の stdin 要求は cri の RPC 時の整合検査（D7。#4078）と supervisor の kind 9 の `StdinNotOpen` で断る。
+    /// stdin を開かない（CRI の `stdin=false`。既定）。attach の stdin 要求は cri の RPC 時の整合検査（D7）と
+    /// supervisor の kind 9 の `StdinNotOpen` で断る。
     #[default]
     Closed,
     /// stdin を開いたまま保持する（`stdin=true, stdin_once=false`）。attach のたびに複製を渡す。
@@ -408,8 +407,8 @@ impl StartRequest {
         }
     }
 
-    /// stdin の扱いを付ける（CRI-6・PLUG-1・#4073）。値を読むのは supervisor 側（C4 #4074）で、
-    /// 現時点の core の `start` は参照しない（cri が記録から導いて載せ、plugin-cri が `--stdin` へ写す。#4076）。
+    /// stdin の扱いを付ける（CRI-6・PLUG-1）。値を読むのは supervisor 側で、
+    /// 現時点の core の `start` は参照しない（cri が記録から導いて載せ、plugin-cri が `--stdin` へ写す）。
     #[must_use]
     pub fn with_stdin(mut self, stdin: StdinMode) -> Self {
         self.stdin = stdin;
@@ -422,7 +421,7 @@ impl StartRequest {
     }
 
     /// CRI ログの書き先（`log_directory/log_path` を結合・検証済みの絶対パス）を付ける
-    /// （CRI-2・SUP-4・#2671）。supervisor はコンテナ出力を CRI ログ形式でこのパスへ書く。
+    /// （CRI-2・SUP-4）。supervisor はコンテナ出力を CRI ログ形式でこのパスへ書く。
     #[must_use]
     pub fn with_log_path(mut self, log_path: ContainerLogPath) -> Self {
         self.log_path = Some(log_path);
@@ -430,7 +429,7 @@ impl StartRequest {
     }
 
     /// pod で共有する `/dev/shm` の元（保持役の mount namespace と tmpfs の素性）を付ける
-    /// （CRI-2・CORE-3・SEC-1・SEC-5・#4823）。cri が保持役の pid と READY の素性から組み、plugin-cri が
+    /// （CRI-2・CORE-3・SEC-1・SEC-5）。cri が保持役の pid と READY の素性から組み、plugin-cri が
     /// supervisor の `--pod-shm` へ写す。core の `start` は launcher 側の指定と一致しなければ fork の前に
     /// `FailedPrecondition` で拒否する（欄を黙って無視しない）。
     #[must_use]
@@ -439,7 +438,7 @@ impl StartRequest {
         self
     }
 
-    /// 参加する pid namespace の TARGET（対象コンテナの ID）を付ける（CRI-2・CORE-3・SEC-1・SEC-5・#4820）。
+    /// 参加する pid namespace の TARGET（対象コンテナの ID）を付ける（CRI-2・CORE-3・SEC-1・SEC-5）。
     /// plugin-cri が supervisor の `--pid-target` へ写す。core の `start` は launcher 側に固定済みの対象が無ければ
     /// fork の前に `FailedPrecondition` で拒否する（欄を黙って無視しない）。対象の init が終了すると pid ns ごと
     /// 止まる（カーネルが ns 内を SIGKILL する。k8s と同じ）。対象の再起動には追従しない。
@@ -454,17 +453,17 @@ impl StartRequest {
         &self.id
     }
 
-    /// CRI ログの書き先を返す。`None` は CRI ログなし（従来どおり）。
+    /// CRI ログの書き先を返す。`None` は CRI ログなし。
     pub fn log_path(&self) -> Option<&ContainerLogPath> {
         self.log_path.as_ref()
     }
 
-    /// pid namespace の TARGET を返す。`None` は参加なし（従来どおり）。
+    /// pid namespace の TARGET を返す。`None` は参加なし。
     pub fn pid_target(&self) -> Option<&ContainerId> {
         self.pid_target.as_ref()
     }
 
-    /// pod で共有する `/dev/shm` の元を返す。`None` は共有なし（従来どおり）。
+    /// pod で共有する `/dev/shm` の元を返す。`None` は共有なし。
     pub fn pod_shm(&self) -> Option<&PodShmSource> {
         self.pod_shm.as_ref()
     }
@@ -473,7 +472,7 @@ impl StartRequest {
 /// [`ContainerLogPath::new`] が受理するバイト長の上限（argv の 1 要素の上限と同じ 4096）。
 pub const CONTAINER_LOG_PATH_MAX_BYTES: usize = 4096;
 
-/// CRI ログの書き先パス（検証済みの絶対 POSIX パス。CRI-2・SUP-4・#2671）。
+/// CRI ログの書き先パス（検証済みの絶対 POSIX パス。CRI-2・SUP-4）。
 ///
 /// CRI の `log_directory` と `log_path` を cri crate が結合した結果を、
 /// [`StartRequest`] 経由で plugin-cri → supervisor の argv（`--cri-log-path`）へ運ぶ。
@@ -547,7 +546,7 @@ impl StateRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KillTarget {
-    /// コンテナの init プロセスだけへ送る（`all = false`。従来の挙動）。
+    /// コンテナの init プロセスだけへ送る（`all = false`。既定）。
     Init,
     /// コンテナの cgroup 全体（子孫・`exec` で入ったプロセスを含む）へ送る（`all = true`）。
     /// 受けるシグナルは SIGKILL だけ（cgroup v2 の `cgroup.kill`。[`KillRequest::all_processes`]）。
@@ -622,7 +621,7 @@ impl KillRequest {
         self.target
     }
 
-    /// 停止の意図つきにする（plugin 境界の proxy の stop が分けて送る kill。SUP-9・#4692）。
+    /// 停止の意図つきにする（plugin 境界の proxy の stop が分けて送る kill。SUP-9）。
     /// 受け手は意図なしの kill と区別し、再起動の方針の対象から外す（plugin-cri は stop と同じ signaler）。
     ///
     /// 意図を受けられるのは init だけ。[`KillTarget::AllProcesses`] は [`ErrorCode::InvalidArgument`] で
@@ -660,7 +659,7 @@ const STOP_GRACE_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 /// 実装は [`StopRequest::signal`]（既定 SIGTERM）を停止の意図つきで 1 回送り、
 /// [`StopRequest::grace`] を過ぎても止まらなければ、シグナルが何であっても無条件に
 /// SIGKILL へ切り替える（全体の待ちは有界のまま。REPAIR-5）。CRI の `stop_signal`
-/// （CRI-2。#2668）を運ぶための欄で、番号は Linux の体系（[`Signal`] の doc 参照）。
+/// （CRI-2）を運ぶための欄で、番号は Linux の体系（[`Signal`] の doc 参照）。
 /// 対応: PLUG-1。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -862,28 +861,22 @@ impl ContainerState {
 /// （リソース使用量等）に備えて構造化された型にする（coding-rust.md）。
 ///
 /// `pid` は [`ContainerState::Created`]・[`ContainerState::Running`] のときに
-/// 意味を持ち（OCI の `created` コンテナは runtime create 完了時点で init
-/// プロセスを既に fork 済みのため、CRI / shim アダプタがその PID を state から
-/// 参照できる必要がある。Bugbot 指摘・PR #1074 discussion_r4112017709）、
-/// `exit_code` は [`ContainerState::Stopped`] のときにのみ意味を持つ。以前は
-/// 状態と無関係に `with_pid` / `with_exit_code` を呼べるビルダだったため、
-/// `Created` に終了コードを付与する等の矛盾した値を公開 API から作れて
-/// しまっていた（codex レビュー指摘・PR #1074）。状態ごとに対応する
-/// コンストラクタ（[`Self::creating`]・[`Self::created`]・[`Self::running`]・
-/// [`Self::stopped`]）に限定し、組み合わせを型で制限する。
+/// 意味を持つ（OCI の `created` コンテナは create 完了時点で init を fork 済みのため、
+/// CRI / shim アダプタが PID を state から参照できる必要がある）。
+/// `exit_code` は [`ContainerState::Stopped`] のときにのみ意味を持つ。矛盾した値を
+/// 作れないよう、状態ごとのコンストラクタ（[`Self::creating`]・[`Self::created`]・
+/// [`Self::running`]・[`Self::stopped`]）に限定し、組み合わせを型で制限する。
 ///
 /// `Stopped` の `exit_code` は `Option<i32>` にする。作成途中の失敗・シグナルに
-/// よる異常終了等、実装側が終了コードを取得できないまま「停止済み」の事実
-/// だけは確認できるケースがあり、`i32` 必須では実装が値を捏造するか
-/// 停止状態そのものを返せなくなってしまう（codex レビュー指摘・PR #1074）。
+/// よる異常終了等、終了コードを取得できないまま「停止済み」の事実だけは
+/// 確認できるケースがあり、`i32` 必須では実装が値を捏造するか停止状態を返せなくなる。
 ///
 /// `termination` は [`ContainerState::Stopped`] のときにのみ意味を持つ「特別な終了理由」で、
 /// 終了コードとは独立に報告する（OOM による kill は終了コードだけでは見分けられないため。
 /// CRI-2・CORE-4）。`None` は「特別な理由を報告していない」であり、「OOM ではない」と
 /// 「検出していない」を区別しない。報告経路は supervisor が終了検知時に cgroup v2 の
-/// `memory.events` の `oom_kill` の増分を読んで [`Self::stopped_with_reason`] で記録する設計で、
-/// 検出側の実装は本型の追加より後続の分割 issue（TASK-59 追補・CRI-2・CORE-4・SUP-1）で行う
-/// （現状は読み取りが未実装のため、既存の実装は常に `None` を返す。REPAIR-3）。
+/// `memory.events` の `oom_kill` の増分を読んで [`Self::stopped_with_reason`] で記録する設計。
+/// 検出側は未実装で、既存の実装は常に `None` を返す（REPAIR-3。TASK-59 追補・SUP-1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ContainerStatus {
@@ -896,7 +889,7 @@ pub struct ContainerStatus {
     instance: Option<ContainerInstance>,
 }
 
-/// コンテナのインスタンス識別子（同じ ID の削除と再作成で変わる不透明な値。CRI-5・SEC-1・CORE-1・#4220）。
+/// コンテナのインスタンス識別子（同じ ID の削除と再作成で変わる不透明な値。CRI-5・SEC-1・CORE-1）。
 ///
 /// 状態ストアが create で割り当てた revision（再利用されない。`StateStore::create` の契約）が由来で、
 /// [`ContainerRuntime::state`] の実装が [`ContainerStatus::with_instance`] で報告する。shim v2 の exec 登録簿が、
@@ -917,7 +910,7 @@ impl ContainerInstance {
     }
 }
 
-/// コンテナの終了を検知した時刻（UNIX epoch からのナノ秒。CRI-5・OCI-5・SUP-1・#3682）。
+/// コンテナの終了を検知した時刻（UNIX epoch からのナノ秒。CRI-5・OCI-5・SUP-1）。
 ///
 /// supervisor が終了を回収した時点の壁時計で、`state.json` の `exitedAtNanos` に永続化し、
 /// shim v2 の State・Delete・Wait の `exited_at` へ渡る。カーネル上の正確な終了時刻ではなく、
@@ -997,7 +990,7 @@ impl ContainerStatus {
         }
     }
 
-    /// インスタンス識別子を付ける（[`ContainerRuntime::state`] の実装が報告する。#4220）。
+    /// インスタンス識別子を付ける（[`ContainerRuntime::state`] の実装が報告する）。
     #[must_use]
     pub fn with_instance(mut self, instance: ContainerInstance) -> Self {
         self.instance = Some(instance);
@@ -1035,7 +1028,7 @@ impl ContainerStatus {
         Self::build(id, ContainerState::Stopped, None, exit_code)
     }
 
-    /// 終了検知時刻つきの終了済み状態を作る（CRI-5・OCI-5・SUP-1・#3682）。
+    /// 終了検知時刻つきの終了済み状態を作る（CRI-5・OCI-5・SUP-1）。
     ///
     /// `exited_at` が取れない場合は `None`（未設定のまま。値を捏造しない。REPAIR-3）。
     pub fn stopped_at(
@@ -1062,7 +1055,7 @@ impl ContainerStatus {
         status
     }
 
-    /// 終了理由と終了検知時刻つきの終了済み状態を作る（#3682）。
+    /// 終了理由と終了検知時刻つきの終了済み状態を作る。
     pub fn stopped_with_reason_at(
         id: ContainerId,
         exit_code: Option<i32>,
@@ -1106,7 +1099,7 @@ impl ContainerStatus {
     }
 
     /// インスタンス識別子を返す。`None` は「報告しない実装・記録の無い旧い状態」で、同一性を判定できない。
-    /// 報告される場合は、同じ ID の削除と再作成で必ず変わり、同じインスタンスの間は変わらない（#4220）。
+    /// 報告される場合は、同じ ID の削除と再作成で必ず変わり、同じインスタンスの間は変わらない。
     pub fn instance(&self) -> Option<ContainerInstance> {
         self.instance
     }
@@ -1127,7 +1120,7 @@ pub enum CleanupOutcome {
     Removed,
     /// 既に無かった（冪等な再実行）。
     AlreadyAbsent,
-    /// 同じ ID が再作成済みで、新しいインスタンスの資源として消さずに残した（SUP-7・REPAIR-4・#3143）。
+    /// 同じ ID が再作成済みで、新しいインスタンスの資源として消さずに残した（SUP-7・REPAIR-4）。
     ///
     /// 失敗ではないため警告しない（[`DeleteResponse::kept`] にも載せない）。ロック保持中の確認（guard）が
     /// 偽だったときだけで、ファイルが無くて 0 件だった成功は [`Self::Removed`] のまま。
@@ -1166,17 +1159,17 @@ impl CleanupTarget {
 }
 
 /// [`ContainerRuntime::delete`] の応答。delete の後始末（rootfs・ログ）の結果を載せる
-/// （OCI-7・CRI-2・SUP-7・REPAIR-4。#2633）。
+/// （OCI-7・CRI-2・SUP-7・REPAIR-4）。
 ///
 /// 各欄は既定で [`CleanupOutcome::NotApplicable`]。埋める層は欄ごとに異なる:
 /// - `image_rootfs`: core の delete（記録の無い rootfs は `NotApplicable`）
 /// - `image_ref`: イメージ参照の解除つき delete（`delete_releasing_image_ref`。OCI-7。通常の delete は `NotApplicable`）
 /// - `supervisor_log`・`container_log`: ログを消す層（`fandhe-container-plugin-cri`・CLI の `delete`）。
-///   CLI も `finish_delete` で埋める（警告の 1 行 JSON は CLI 自前の形式。#2698）
+///   CLI も `finish_delete` で埋める（警告の 1 行 JSON は CLI 自前の形式）
 ///
 /// 後始末の失敗は `Err` にせず `Kept` として載せる。
 ///
-/// RPC 境界の DTO（#1869 の設計）には `image_ref` 欄を足さない（#2791 の判断）。参照の登録・解除はイメージストアを持つ層が
+/// RPC 境界の DTO には `image_ref` 欄を足さない。参照の登録・解除はイメージストアを持つ層が
 /// `ContainerRuntime::delete` を包んで行い、それはプロセス内の CLI と plugin-cri である。CRI の経路は gRPC（cri-api）の受付側の
 /// plugin-cri がプロセス内で `CoreLifecycleRuntime` を持つため長さ接頭辞フレームの DTO をまたがず、バックエンド plugin
 /// （macOS 等）はイメージストアに触れない。将来 DTO を作っても、`Deleted` が `image_ref` を運ぶ必要は無く、値を埋めるのは
@@ -1261,7 +1254,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// SUP-9・#4692: 停止の意図は init の kill だけが受け、cgroup 全体の kill との組は作れない。
+    /// SUP-9: 停止の意図は init の kill だけが受け、cgroup 全体の kill との組は作れない。
     #[test]
     fn sup9_4692_stop_intent_rejects_all_processes() {
         let id = ContainerId::new("c1").expect("id");
@@ -1289,7 +1282,7 @@ mod tests {
         assert_eq!(err.message(), "kill all supports only SIGKILL");
     }
 
-    /// CRI-5・SEC-1・CORE-1（#4220）: インスタンス識別子は既定で `None`、`with_instance` で付く。
+    /// CRI-5・SEC-1・CORE-1: インスタンス識別子は既定で `None`、`with_instance` で付く。
     #[test]
     fn core1_4220_status_instance_builder() {
         let id = ContainerId::new("c1").expect("id");
@@ -1298,7 +1291,7 @@ mod tests {
         assert_eq!(st.instance().map(ContainerInstance::value), Some(7));
     }
 
-    /// CRI-2・SUP-4（#2671）: `ContainerLogPath` の受理と拒否。
+    /// CRI-2・SUP-4: `ContainerLogPath` の受理と拒否。
     #[test]
     fn container_log_path_validation() {
         let ok = ContainerLogPath::new("/var/log/pods/ns_p_uid/c/0.log").expect("ok");
@@ -1324,7 +1317,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・SUP-4（#2671）: `StartRequest` は既定で書き先なし、付けると返す。
+    /// CRI-2・SUP-4: `StartRequest` は既定で書き先なし、付けると返す。
     #[test]
     fn start_request_log_path_roundtrip() {
         let id = sample_id();
@@ -1334,7 +1327,7 @@ mod tests {
         assert_eq!(req.log_path(), Some(&lp));
     }
 
-    /// CRI-6・PLUG-1（#4073）: `StartRequest` の stdin は既定で `Closed`。
+    /// CRI-2・CORE-3・SEC-1・SEC-5: `StartRequest` の pod_shm は既定で `None`、`with_pod_shm` で往復する。
     #[test]
     fn cri2_4823_start_request_pod_shm_default_none_and_roundtrip() {
         assert!(StartRequest::new(sample_id()).pod_shm().is_none());
@@ -1343,7 +1336,7 @@ mod tests {
         assert_eq!(req.pod_shm(), Some(&src));
     }
 
-    /// CRI-2・CORE-3（#4820）: `StartRequest` の pid_target は既定で `None`、`with_pid_target` で往復する。
+    /// CRI-2・CORE-3: `StartRequest` の pid_target は既定で `None`、`with_pid_target` で往復する。
     #[test]
     fn cri2_4820_start_request_pid_target_default_none_and_roundtrip() {
         assert!(StartRequest::new(sample_id()).pid_target().is_none());
@@ -1352,13 +1345,14 @@ mod tests {
         assert_eq!(req.pid_target(), Some(&t));
     }
 
+    /// CRI-6・PLUG-1: `StartRequest` の stdin は既定で `Closed`。
     #[test]
     fn cri6_start_request_stdin_mode_default_closed() {
         assert_eq!(StdinMode::default(), StdinMode::Closed);
         assert_eq!(StartRequest::new(sample_id()).stdin(), StdinMode::Closed);
     }
 
-    /// CRI-6・PLUG-1（#4073）: builder で設定した値が返り、`log_path` と順序に依らず共存する。
+    /// CRI-6・PLUG-1: builder で設定した値が返り、`log_path` と順序に依らず共存する。
     #[test]
     fn cri6_start_request_with_stdin_sets_each_mode() {
         for m in [StdinMode::Closed, StdinMode::Open, StdinMode::Once] {
@@ -1439,7 +1433,7 @@ mod tests {
         );
     }
 
-    /// OCI-5・CRI-5（#3682）: `ExitTime` は 0 以下を拒否し、`stopped_at` だけが値を保持する。
+    /// OCI-5・CRI-5: `ExitTime` は 0 以下を拒否し、`stopped_at` だけが値を保持する。
     #[test]
     fn oci5_3682_exit_time_bounds_and_constructors() {
         assert_eq!(ExitTime::from_unix_nanos(0), None);
@@ -1689,7 +1683,7 @@ mod tests {
         assert_eq!(ContainerState::Stopped.as_str(), "stopped");
     }
 
-    /// codex レビュー指摘（PR #1074）: `ContainerStatus` は状態ごとのコンストラクタに
+    /// `ContainerStatus` は状態ごとのコンストラクタに
     /// 限定されており、`Creating` に `pid`・`exit_code` が付かず、`Running`/`Stopped`
     /// に `exit_code`/`pid` が付かないことを固定する。
     #[test]
@@ -1716,7 +1710,7 @@ mod tests {
         assert_eq!(stopped.exit_code(), Some(1));
     }
 
-    /// codex レビュー指摘（PR #1074・P2）: 作成途中の失敗や異常終了等で終了コードを
+    /// 作成途中の失敗や異常終了等で終了コードを
     /// 取得できないまま停止状態だけが確認できるケースを、`exit_code: None` の
     /// `Stopped` として表現できることを固定する。
     #[test]
@@ -1727,7 +1721,7 @@ mod tests {
         assert_eq!(stopped.exit_code(), None);
     }
 
-    /// Bugbot 指摘（PR #1074 discussion_r4112017709）: OCI の `created` コンテナは
+    /// OCI の `created` コンテナは
     /// runtime create 完了時点で init プロセスを既に fork 済みのため、
     /// `ContainerStatus::created` はその PID を保持でき、`state()` 経由で
     /// CRI / shim アダプタへ渡せることを固定する。

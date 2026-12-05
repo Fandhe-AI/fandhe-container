@@ -198,7 +198,7 @@ pub struct TraitError {
     detail: Option<ErrorDetail>,
 }
 
-/// [`TraitError`] の集約コードの下の、機械可読な副原因（固定の語彙。REPAIR-2・REPAIR-4・SEC-4・#4702）。
+/// [`TraitError`] の集約コードの下の、機械可読な副原因（固定の語彙。REPAIR-2・REPAIR-4・SEC-4）。
 ///
 /// 集約コード（`Internal`・`Timeout` 等）は変えずに、運用で見分けたい原因だけを型で運ぶ。呼び出し側は
 /// `message` の文言を解析せずにこれを読む。ワイヤーへ出すときは [`Self::as_str`] の固定トークンを使う。
@@ -253,7 +253,7 @@ impl TraitError {
         }
     }
 
-    /// 副原因 `detail` を付けた値を返す（集約コードと `message` は変えない。#4702）。
+    /// 副原因 `detail` を付けた値を返す（集約コードと `message` は変えない）。
     #[must_use]
     pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
         self.detail = Some(detail);
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(set.len(), 10);
     }
 
-    /// REPAIR-2・SEC-4・#4702: `new` は副原因なし、`with_detail` はコード・文言・表示を変えずに副原因だけを足す。
+    /// REPAIR-2・SEC-4: `new` は副原因なし、`with_detail` はコード・文言・表示を変えずに副原因だけを足す。
     #[test]
     fn sec4_4702_with_detail_keeps_code_and_message() {
         let base = TraitError::new(ErrorCode::Internal, "x");

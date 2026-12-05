@@ -1,90 +1,22 @@
-//! `stop` / `delete` コマンド本体（Linux は plugin を介さず core を直接呼ぶ。TASK-79.2.2・CLI-1・MS-6）。
+//! `stop` / `kill` / `delete` コマンド本体（Linux は plugin を介さず core を直接呼ぶ。TASK-79.2.2・CLI-1・MS-6）。
 //!
-//! `commands::run` が argv を解析した後に [`run_stop`] / [`run_delete`] を呼ぶ。実処理は core の
-//! `oci_runtime::kill` / `oci_runtime::delete`（OCI-6・CORE-2・TASK-30）へ委ね、ID の文字種検証も
-//! core の型（`ContainerId`）を唯一の判定とする。状態ルートの解決・状態ストアの組み立ては
-//! `create_start::production_runtime` を共用する。
+//! `commands::run` が argv を解析した後に [`run_stop`] / [`run_delete`] を呼ぶ。実処理は core の `oci_runtime::kill` /
+//! `oci_runtime::delete`（OCI-6・CORE-2・TASK-30）へ委ね、ID の文字種検証も core の型（`ContainerId`）を唯一の判定とする。
+//! 状態ルートの解決・ストアの組み立ては `create_start::production_runtime` を共用する（状態ルートが無ければ親の下に
+//! 0700 で作る。親は作らない。読み取り専用 open は足さない。理由は `list_logs` の module doc）。
 //!
-//! 設計判断（fail-closed）:
-//! - `stop` は core の `kill` に写像する。シグナルは既定 `SIGTERM`、`--signal <名前|番号>`(Docker の表記。core の
-//!   `Signal::parse_notation` で解釈。CRI と共有する語彙。不正値・範囲外は `INVALID_ARGUMENT`。CLI-1・ERR-1・#2775)で
-//!   上書きできる。core に stop（猶予 → SIGKILL）は無い(#1545)。残余(REPAIR-3): `SIGSTOP`・`SIGCONT`・`SIGCHLD`・`SIGWINCH`
-//!   など終了させないシグナルでも明示 stop の意図は記録され、後の自然終了で再起動されない。
-//! - 本番の [`ProcessSignaler`] は [`production_stop_signaler`] が返す supervisor の `ControlSignaler`
-//!   （`<state_root>/<id>/supervisor.sock` の制御チャネル。#2059）で、supervisor が保持する起動ハンドルへ
-//!   シグナルを渡す。supervisor に届かない・期限切れ・接続元の検証で拒否・pid 不一致のときは ERR-2 の構造化エラー
-//!   （UNAVAILABLE・TIMEOUT・PERMISSION_DENIED・FAILED_PRECONDITION）で失敗する。`state.json` の pid へ生の
-//!   `kill(2)` は送らない（PID 再利用で無関係なプロセスを止めない。縮退しない。SEC-1・CORE-1）。
-//! - `delete` の cgroup 削除は Linux では `DetectedCgroupRemover`（`cgroups::DelegatedCgroup` の遅延検出。
-//!   #1314 の 3-ii）が担う。cgroup 配置が記録されたレコードに出会った場合だけ検出し、検出の失敗・削除の失敗は
-//!   cgroup も状態記録も残したまま構造化エラーで失敗する（fail-closed。OCI-6・CORE-3・SEC-1）。検出したスコープと
-//!   記録のスコープが食い違う場合は、#2060 のオーナー決定（2026-10-16・案 B。#1314 の 3-ii の delete の行を変更）
-//!   により、core の `delete` が記録された配置を `remove_recorded` へ渡し、`cgroups::RecordedCgroupScope`
-//!   が記録のスコープを fd 起点で検証つきに開いてコンテナ cgroup を消す（#2096）。検証に失敗すれば何も消さず
-//!   記録を残す。非 Linux では `UnavailableCgroupRemover` が `Unimplemented` で失敗する。
-//!
-//! `delete` は core の delete が成功したとき、`DeleteResponse::image_rootfs` が `Kept { code }`（core が作ったイメージ由来
-//! rootfs を消せずに残した。OCI-7・#2633）なら、`code` / `message` の 1 行 JSON（`LogLine`。level `warn`・event `image_rootfs_removal_failed`。ERR-4・#3120）の警告を stderr に出す（終了コードは 0 のまま。
-//! bundle のパス・errno は含めない）。消せた・既に無かった・記録が無いときの stderr は空。
-//!
-//! `delete` は core の delete が成功した後に、supervisor の構造化ログ（`<root>/@supervisor-logs/<id>.log*`）を best effort で
-//! 消す（`remove_supervisor_log`。失敗は握り、成功時の stderr は空のまま。#2067・REPAIR-4・ERR-2）。
-//!
-//! 続けてコンテナログ（`<root>/@container-logs/<id>.log*`・ロックファイル）も消す（`remove_container_log`。#2446・SUP-7・CLI-1）。
-//! 消せなかった（supervisor 生存中でロックが取れない・期限切れ等）ときも delete は成功のまま（状態は削除済みで、再試行は
-//! `NOT_FOUND` になり回復できないため。残りは 1 ID あたり世代数 × 上限に収まり、次の start で世代として回る）、
-//! `code` / `message`（と、あれば `reason`）の 1 行 JSON（`LogLine`。level `warn`・event `*_removal_failed`。ERR-4・#3120）の警告を stderr に出す。消せたとき（0 件を含む）の stderr は空（ERR-2）。
-//! 削除は supervisor ログ → コンテナログの直列。どちらも `stop` 直後の閉鎖の窓（supervisor の drain とプロセス終了）を
-//! `FailedPrecondition` の間だけ待つが、待ちの期限（`CONTAINER_LOG_LOCK_WAIT` の 10 秒）は 2 つのログで共有する。
-//! 1 回の試行は 5 秒が上限で、最悪 10 + 5 + 5 = 20 秒（#2698・#2892・REPAIR-5）。
-//! 結果は `DeleteResponse` の `supervisor_log` / `container_log` 欄に載せ、警告は欄の `kept()` から出す（#2698・#2633）。
-//! 窓を超えて残ったログは、同じ ID の `create` が core を呼ぶ前に回収する（`create_start::reclaim_stale_container_log`）。
-//! ID を再利用しない場合の残りは手動で消す（`docs/setup/container-log-recovery.md`）。
-//!
-//! 状態ルートが無ければ `production_runtime` の状態ストアを開く段階で親の下に 0700 で作る（親は作らない）。
-//! list / logs と同じ判断で、読み取り専用 open は足さない（理由は `list_logs` の module doc。#1607 E2）。
+//! - stop / kill: core の `kill` へ写像し、supervisor の制御チャネル経由でシグナルを渡す。`state.json` の pid へ生の `kill(2)`
+//!   は送らない（SEC-1・CORE-1）。詳細は `run_stop`・`run_kill`・`stop_or_cancel_restart` の doc。
+//! - delete: cgroup 削除は fail-closed、イメージ参照の解除は `delete_with_recorded_image_root`、ログ削除は best effort で警告行を
+//!   stderr へ出す（終了コードは 0 のまま）。詳細は `run_delete`・`finish_delete`・`cleanup_warnings` の doc。
 //!
 //! 未実装・簡易実装（REPAIR-3）:
-//! - `delete` は core の `delete_releasing_image_ref` で OCI-7 のイメージ参照を外す（#2315）。ストアは create が状態記録の
-//!   annotations（`io.fandhe.container.image-root`）に残した root を使い、`--image-root` は任意（#2499。判断表は
-//!   [`delete_with_recorded_image_root`]）。ストアは core に入る前に開き、開けない・記録と食い違うときは状態を消さずに失敗する。
-//!   記録の root を消したり移したりしたコンテナは delete できない。元のパスにストアを戻すか、同じパスに空の 0700 ディレクトリを
-//!   作れば delete は通る（参照が無ければ解除は空振り）。逃げ道（`--force` 等）の要否は未決。解除に失敗した場合は
-//!   `DeleteResponse::image_ref` の `Kept` と stderr の警告で伝え、終了コードは 0 のまま。照合（#2495）は、記録を持たない
-//!   古いコンテナや core 到達後に失敗した解除の残りを後追いで回収する役（同じ ID の `create --image-root` の core 呼び出し前、
-//!   または `image rm` が使用中で拒否したとき。`ref_reconcile` の module doc）。
-//! - stop の失敗 JSON の `op` は `kill` になる（core に `LifecycleOp::Stop` が無いため。core 到達前の失敗も
-//!   `kill` に揃える）。猶予待ち → SIGKILL・Stopped への遷移確認は TASK-157 の範囲。
-//! - stop の SIGTERM は意図つき（StopRequest）で送る。supervisor は意図を記録してから送るので、stop による終了は
-//!   `always`・`on-failure`・`unless-stopped` でも再起動されない（SUP-9・SUP-3・#2162）。意図を記録できない supervisor
-//!   （書き先なし・古い版）にはシグナルを送らず、構造化エラーで失敗する（fail-closed）。「明示 stop 済み」は supervisor が
-//!   state.json の `Stopped` の記録へ残す（#2440・トレイト契約 14）。
-//! - 記録が `Stopped` のとき（終了を検知した後のバックオフ・再 launch 中かもしれない）は、[`stop_or_cancel_restart`] が
-//!   core の `kill`（`Stopped` を `FailedPrecondition` で拒否する）の前に、supervisor の制御チャネルへ保留中の再起動の取り消しを
-//!   依頼する（#2440・SUP-9・SUP-3）。取り消せたら成功。届く supervisor が無ければ従来どおり core の `kill` に任せて
-//!   `container is not running` で失敗する。取り消しの時点で新しいプロセスが動いていたら、期限内に記録を読み直して通常の stop を
-//!   やり直す。
-//! - stop の猶予後の SIGKILL と Stopped への遷移確認（#1545。同じ stop 用 signaler を使う。意図は一度立てば残るので 2 回目は
-//!   無害）は未実装。
-//! - `kill <id> [<signal>]`（#1902・CLI-1）はシグナルを 1 回送るだけで、終了を待たず状態も変えない（OCI Runtime の `kill` と同じ）。
-//!   core の `kill` を [`production_signaler`]（`ControlSignaler::new`・kind 2）で呼び、`stop` と違って明示 stop の意図は立てない
-//!   （`stop_or_cancel_restart` の分岐も通らない）。記録が `Stopped` なら core の規則どおり `FAILED_PRECONDITION` になる。
-//!   シグナルの語彙は `stop --signal`（Docker の語彙）と異なり spec の CLI-1 の固定表（`kill_signal` module）。
-//!   残余: moby の `kill` は SIGKILL か StopSignal と一致するとき再起動を止めるが、本実装は止めない
-//!   （`always`・`unless-stopped`・`on-failure` では `kill <id> KILL` の後に再起動されうる）。Docker 互換にするかはオーナー判断待ち。
-//! - `delete` が最初に照合する委譲スコープは CLI 自身の cgroup から検出したもの。start 時に supervisor が記録した
-//!   スコープと一致すれば従来の経路、食い違えば記録のスコープを直接開く経路（#2096）で消す。検出自体の失敗は
-//!   記録の経路へ回さず失敗させる（壊れた環境で使わない安全側の判断）。#2133 で再検討し、挙動を変えず維持した:
-//!   検出の失敗まで記録の経路へ回すには core の `delete` の契約（`scope()?`）を変える必要があり、#2060 のオーナー決定
-//!   （案 B）は「検出は成功したがスコープが食い違う」場合だけを対象にしている。技術的には `remove_recorded` は
-//!   `RecordedCgroupScope::open` が委譲（所有者・`cgroup.type`）を独立に検証し直すため、検出の失敗を回しても検証が抜ける
-//!   わけではない。なお、通常のログインセッション（SSH・TTY ログイン。`session-N.scope` が root 所有）から `delete` すると
-//!   検出が失敗し、cgroup の配置を記録したコンテナは消せない（`doctor` の `CGROUP_NOT_DELEGATED` で事前に確かめられる。#2158）。回避策は委譲されたスコープの中で実行すること
-//!   （`systemd-run --user --scope -p Delegate=yes -- fandhe-container delete <id>`。検出が成功し、スコープの不一致から
-//!   記録の経路へ入る）。検出の失敗を記録の経路へ回すかはオーナー判断待ち（core の契約の変更になる）。
-//! - macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4）。非 Linux では `production_runtime` が
-//!   `plugin_backend` を呼び、現状は必ず fail-closed で失敗する（macOS は起動と死活確認の後、都度起動の段階 1 の
-//!   `DetachedLifecycleUnsupported` で止まる。設計は docs/design/plugin-backend-wiring.md 4.4、配線は W8・#4705・TASK-125）。
+//! - stop の猶予後の SIGKILL と Stopped への遷移確認は未実装（TASK-157・#1545）。
+//! - `delete` の逃げ道（`--force` 等）の要否、`kill` の moby 互換（SIGKILL か StopSignal のとき再起動を止める）、
+//!   cgroup の検出失敗を記録の経路へ回すかは、オーナー判断待ち。
+//! - macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4）。非 Linux では `production_runtime` が `plugin_backend` を呼び、
+//!   現状は必ず fail-closed で失敗する（macOS は起動と死活確認の後、都度起動の段階 1 の `DetachedLifecycleUnsupported` で
+//!   止まる。設計は docs/design/plugin-backend-wiring.md 4.4、配線は W8・TASK-125）。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -119,8 +51,8 @@ use super::image_refs::{
 use super::kill_signal::parse_kill_signal;
 use fandhe_container_oci::image_management::{ContainerRefId, ContainerRefRelease, ImageStore};
 
-// 本番の signaler・cgroup remover は supervisor crate にある（plugin-cri の `kill`・`stop`・`delete` と共有するため
-// CLI の private 実装から移した。#2434・REPAIR-1）。`production_signaler` は `kill` コマンド（#1902）が使う。
+// 本番の signaler・cgroup remover は supervisor crate にある（plugin-cri の `kill`・`stop`・`delete` と共有。REPAIR-1）。
+// `production_signaler` は `kill` コマンドが使う。
 #[cfg(all(test, not(target_os = "linux")))]
 use fandhe_container_supervisor::cgroup_remover::UnavailableCgroupRemover;
 use fandhe_container_supervisor::cgroup_remover::production_cgroup_remover;
@@ -137,10 +69,13 @@ use fandhe_container_supervisor::supervisor_log::{
     SUPERVISOR_LOG_REMOVE_TIMEOUT, run_log_removal_bounded,
 };
 
-/// ID とシグナルを core の型で検証し、kill 要求を作る(`--signal` 未指定は `SIGTERM`)。
+/// ID とシグナルを core の型で検証し、kill 要求を作る（`--signal` 未指定は `SIGTERM`）。
 ///
-/// シグナルの解釈は core の `Signal::parse_notation`(CRI と共有する語彙)に委ね、不正値は `INVALID_ARGUMENT`
-/// (固定文言・値を含めない)。状態ルートを開く前に終わるので、非 Linux でも同じ結果になる。
+/// `--signal <名前|番号>`（Docker の表記）は core の `Signal::parse_notation`（CRI と共有する語彙）で解釈し、
+/// 不正値・範囲外は `INVALID_ARGUMENT`（CLI-1・ERR-1。固定文言・値を含めない）。状態ルートを開く前に終わるので、
+/// 非 Linux でも同じ結果になる。core に stop（猶予 → SIGKILL）は無く、`stop` は core の `kill` に写像する（#1545）。
+/// 残余（REPAIR-3）: `SIGSTOP`・`SIGCONT`・`SIGCHLD`・`SIGWINCH` など終了させないシグナルでも明示 stop の意図は記録され、
+/// 後の自然終了で再起動されない。
 fn build_stop_request(args: &StopArgs) -> Result<KillRequest, TraitError> {
     let signal = match args.signal.as_deref() {
         Some(text) => Signal::parse_notation(text)?,
@@ -152,7 +87,7 @@ fn build_stop_request(args: &StopArgs) -> Result<KillRequest, TraitError> {
     ))
 }
 
-/// ID とシグナルを検証し、`kill` の要求を作る（`<signal>` 省略は `SIGTERM`。CLI-1・#1902）。
+/// ID とシグナルを検証し、`kill` の要求を作る（`<signal>` 省略は `SIGTERM`。CLI-1）。
 ///
 /// シグナルは `kill_signal::parse_kill_signal`（spec の固定表）で解釈し、不正値は固定文言の `INVALID_ARGUMENT`。
 /// 状態ルートを開く前に終わるので、非 Linux でも同じ結果になる。
@@ -182,8 +117,17 @@ pub(super) fn stop_container(
     kill(store, recorder, signaler, req, timeout)
 }
 
-/// `stop` の本体。記録が `Stopped` なら保留中の再起動の取り消しを試し、それ以外は core の `kill`（SIGTERM）へ進む
-/// （SUP-9・SUP-3・#2440。モジュール doc 参照）。op は従来どおり `kill` で記録する（取り消しの経路も含む）。
+/// `stop` の本体。記録が `Stopped` なら保留中の再起動の取り消しを試し、それ以外は core の `kill`（SIGTERM）
+/// へ進む（SUP-9・SUP-3）。op は `kill` で記録する（取り消しの経路も含む）。
+///
+/// - SIGTERM は意図つき（StopRequest）で送る。supervisor は意図を記録してから送るので、stop による終了は `always`・
+///   `on-failure`・`unless-stopped` でも再起動されない。意図を記録できない supervisor（書き先なし・古い版）
+///   にはシグナルを送らず、構造化エラーで失敗する（fail-closed）。「明示 stop 済み」は supervisor が state.json の
+///   `Stopped` の記録へ残す（トレイト契約 14）。
+/// - 記録が `Stopped` のとき（バックオフ・再 launch 中かもしれない）は、core の `kill`（`Stopped` を `FailedPrecondition` で
+///   拒否する）の前に、supervisor の制御チャネルへ保留中の再起動の取り消しを依頼する。取り消せたら成功。
+///   届く supervisor が無ければ core の `kill` に任せて `container is not running` で失敗する。取り消しの時点で新しい
+///   プロセスが動いていたら、期限内に記録を読み直して通常の stop をやり直す。
 pub(super) fn stop_or_cancel_restart(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -210,7 +154,7 @@ pub(super) fn stop_or_cancel_restart(
             record_kill(recorder, false, started);
             Err(OciRuntimeError::from_trait_error(LifecycleOp::Kill, e))
         }
-        // 届く supervisor が無い、または新しいプロセスが動いている: 通常の stop（従来の挙動と失敗）へ。
+        // 届く supervisor が無い、または新しいプロセスが動いている: 通常の stop へ。
         Ok(CancelFlow::Fallback) => {
             stop_container(store, recorder, signaler, req, timeout).map(drop)
         }
@@ -278,7 +222,7 @@ pub(super) fn delete_container(
     delete(store, recorder, cgroups, req)
 }
 
-/// [`delete_container`] に、OCI-7 のイメージ参照の解除を後置したもの（#2315）。
+/// [`delete_container`] に、OCI-7 のイメージ参照の解除を後置したもの。
 ///
 /// 解除の失敗は戻り値に影響させず、core が操作名 `image_ref_release` で記録する。
 pub(super) fn delete_container_releasing_image_ref(
@@ -294,6 +238,14 @@ pub(super) fn delete_container_releasing_image_ref(
 }
 
 /// 本番入口の `stop`。成功時は何も出力しない（OCI の kill 互換）。
+///
+/// 本番の [`ProcessSignaler`] は [`production_stop_signaler`] が返す supervisor の `ControlSignaler`（`<state_root>/<id>/supervisor.sock` の
+/// 制御チャネル）で、supervisor が保持する起動ハンドルへシグナルを渡す。supervisor に届かない・期限切れ・接続元
+/// の検証で拒否・pid 不一致のときは ERR-2 の構造化エラー（UNAVAILABLE・TIMEOUT・PERMISSION_DENIED・FAILED_PRECONDITION）
+/// で失敗する。`state.json` の pid へ生の `kill(2)` は送らない（PID 再利用で無関係なプロセスを止めない。縮退しない。
+/// SEC-1・CORE-1）。
+/// 失敗 JSON の `op` は `kill`（core に `LifecycleOp::Stop` が無いため。core 到達前の失敗も `kill` に揃える）。
+/// 猶予後の SIGKILL と Stopped への遷移確認は未実装（TASK-157・#1545。意図は一度立てば残るので 2 回目は無害）。
 pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
     let started = Instant::now();
     let prepared = production_runtime(global, OpRecorder::new(), "kill", started, || {
@@ -321,7 +273,15 @@ pub(super) fn run_stop(global: &GlobalArgs, args: &StopArgs) -> CliExit {
     }
 }
 
-/// 本番入口の `kill`（CLI-1・#1902）。成功時は何も出力しない。意図は立てず、猶予待ちも再起動の取り消しもしない。
+/// 本番入口の `kill`（CLI-1）。成功時は何も出力しない。意図は立てず、猶予待ちも再起動の取り消しもしない。
+///
+/// シグナルを 1 回送るだけで、終了を待たず状態も変えない（OCI Runtime の `kill` と同じ）。core の `kill` を
+/// [`production_signaler`]（`ControlSignaler::new`・kind 2）で呼び、明示 stop の意図は立てず、
+/// `stop_or_cancel_restart` も通らない。
+/// 記録が `Stopped` なら `FAILED_PRECONDITION`。シグナルの語彙は spec の CLI-1 の固定表（`kill_signal` module）で、
+/// `stop --signal` の Docker の語彙と異なる。
+/// 残余: moby の `kill` は SIGKILL か StopSignal と一致するとき再起動を止めるが、本実装は止めない（`always`・
+/// `unless-stopped`・`on-failure` では `kill <id> KILL` の後に再起動されうる）。Docker 互換にするかはオーナー判断待ち。
 pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
     let started = Instant::now();
     let prepared = production_runtime(global, OpRecorder::new(), "kill", started, || {
@@ -348,6 +308,17 @@ pub(super) fn run_kill(global: &GlobalArgs, args: &KillArgs) -> CliExit {
 }
 
 /// 本番入口の `delete`。成功時は何も出力しない（OCI の delete 互換）。
+///
+/// - cgroup 削除は Linux では `DetectedCgroupRemover`（`cgroups::DelegatedCgroup` の遅延検出）が担う。cgroup 配置が記録された
+///   レコードに出会った場合だけ検出し、検出の失敗・削除の失敗は cgroup も状態記録も残して構造化エラーで
+///   失敗する（fail-closed。OCI-6・CORE-3・SEC-1）。検出したスコープと記録が食い違う場合は、core の `delete` が記録の
+///   配置を `remove_recorded` へ渡し、`cgroups::RecordedCgroupScope` が fd 起点で検証つきに開いて消す（検証に失敗すれば何も
+///   消さない）。検出自体の失敗は記録の経路へ回さない（回すには core の契約 `scope()?` の変更が要る。
+///   回すかはオーナー判断待ち）。非 Linux では `UnavailableCgroupRemover` が `Unimplemented` で失敗する。
+/// - 通常のログインセッション（`session-N.scope` が root 所有）から `delete` すると cgroup の検出が失敗し、
+///   cgroup の配置を記録したコンテナは消せない（`doctor` の `CGROUP_NOT_DELEGATED` で事前に確かめられる）。
+///   回避策は委譲されたスコープの中で実行すること（`systemd-run --user --scope -p Delegate=yes -- fandhe-container delete <id>`。
+///   検出が成功し、スコープの不一致から記録の経路へ入る）。
 pub(super) fn run_delete(global: &GlobalArgs, args: &DeleteArgs) -> CliExit {
     let started = Instant::now();
     let prepared = production_runtime(global, OpRecorder::new(), "delete", started, || {
@@ -402,20 +373,26 @@ const MSG_IMAGE_ROOT_MISMATCH: &str = "image root does not match the image root 
 const MSG_RECORDED_IMAGE_ROOT_INVALID: &str = "the recorded image root is invalid";
 
 /// create 時に記録したイメージストア root（[`IMAGE_ROOT_ANNOTATION`]）と `--image-root` から、解除に使うストアを決めて
-/// delete する（#2499・OCI-7・OCI-5・CLI-1）。
+/// delete する（OCI-7・OCI-5・CLI-1）。
 ///
 /// 判断表（`get` で読んだ記録の有無 × `explicit`）:
 /// - 記録あり・`explicit` なし: 記録の root を `ImageStore::open`（所有者・権限・祖先・symlink の検査）で開き、開いた `root()` が
 ///   記録と一致すれば解除つきで delete する。開けない・食い違う・絶対パスでないときは core に入らず失敗し、状態も参照も残す。
 /// - 記録あり・`explicit` あり: `explicit.root()` が記録と一致すれば解除つき、違えば `FAILED_PRECONDITION`（状態も参照も残す）。
-/// - 記録なし・`explicit` あり: 従来どおり `explicit` で解除つき（記録を持たない古いコンテナとの互換）。
-/// - 記録なし（`get` が NOT_FOUND）・`explicit` なし: 従来どおり通常の delete（core が同じ NOT_FOUND を返す）。
+/// - 記録なし・`explicit` あり: `explicit` で解除つき（記録を持たない古いコンテナとの互換）。
+/// - 記録なし（`get` が NOT_FOUND）・`explicit` なし: 通常の delete（core が同じ NOT_FOUND を返す）。
 /// - `get` がそれ以外で失敗: 状態も参照も残して core に入る前に失敗する（REPAIR-4）。
 ///
 /// 記録の値は信頼しない入力として扱う。`get` から core の delete までの間に別の delete と同じ ID の再 create が
 /// 割り込むと新しいコンテナの参照が残りうるが、余分に持つ安全側で、次の同じ ID の create（契機 A）が回収する。
 /// 参照の解除結果は `DeleteResponse::image_ref` に載る（失敗は `Kept` で、警告になる）。
-/// 判断で core に入る前に失敗した場合は `delete` の失敗として 1 回記録する（REPAIR-4）。`started` はその所要時間の起点。
+/// 判断で core に入る前に失敗した場合は `delete` の失敗として 1 回記録する（REPAIR-4）。
+/// `started` はその所要時間の起点。
+///
+/// `--image-root` は任意。ストアは core に入る前に開き、開けない・記録と食い違うときは状態を消さずに失敗する。
+/// 記録の root を消したり移したりしたコンテナは、元のパスにストアを戻すか同じパスに空の 0700 ディレクトリを
+/// 作れば delete できる。逃げ道（`--force` 等）の要否は未決。照合（`ref_reconcile` の module doc）は、
+/// 記録を持たない古いコンテナや core 到達後に失敗した解除の残りを後追いで回収する。
 pub(super) fn delete_with_recorded_image_root(
     store: &dyn StateStore,
     recorder: &OpRecorder,
@@ -463,8 +440,9 @@ pub(super) fn delete_with_recorded_image_root(
             };
             let result =
                 delete_container_releasing_image_ref(store, recorder, cgroups, images, &scope, req);
-            // 旧 scope のキーで残った参照も外す（旧版で作ったコンテナの互換。コンテナは消えた後なので無条件に外してよく、
-            // 旧 scope のキーは新規に作られない）。結果は応答へ反映し、失敗は `Kept` として警告と計測に渡す（REPAIR-4）。
+            // 字面由来の scope のキーで残った参照も外す（コンテナは消えた後なので無条件に外してよく、
+            // 字面由来の scope のキーは新規に作られない）。
+            // 結果は応答へ反映し、失敗は `Kept` として警告と計測に渡す（REPAIR-4）。
             match (result, legacy_scope) {
                 (Ok(resp), Some(legacy)) => {
                     let merged = merge_legacy_outcome(
@@ -480,13 +458,13 @@ pub(super) fn delete_with_recorded_image_root(
     }
 }
 
-/// 旧 scope の解除を記録する操作名（core の `image_ref_release` と同じ）。
+/// 字面由来の scope の解除を記録する操作名（core の `image_ref_release` と同じ）。
 const LEGACY_REF_RELEASE_OP_NAME: &str = "image_ref_release";
 
-/// 旧 scope の参照キー 1 件を外した結果（#2499・OCI-7・REPAIR-4）。
+/// 字面由来の scope の参照キー 1 件を外した結果（OCI-7・REPAIR-4）。
 ///
 /// core の現行 scope の解除と同じ操作名 `image_ref_release` で、成否と所要時間を `recorder` に記録する
-/// （旧 scope にだけ参照が残る場合、core の解除は `AlreadyAbsent` で終わるため、この経路の失敗は
+/// （字面由来の scope にだけ参照が残る場合、core の解除は `AlreadyAbsent` で終わるため、この経路の失敗は
 /// ここで計測しないと観測できない）。キーを作れない失敗も 1 回の失敗として記録する。
 fn release_legacy_ref(
     images: &ImageStore,
@@ -532,7 +510,7 @@ fn release_legacy_ref(
     }
 }
 
-/// 現行 scope の解除結果と旧 scope の解除結果を 1 つにまとめる。失敗（`Kept`）を最優先し、
+/// 現行 scope の解除結果と字面由来の scope の解除結果を 1 つにまとめる。失敗（`Kept`）を最優先し、
 /// 次に実際に外した（`Removed`）を採り、それ以外は現行 scope の結果を保つ。
 fn merge_legacy_outcome(current: CleanupOutcome, legacy: CleanupOutcome) -> CleanupOutcome {
     match (current, legacy) {
@@ -590,7 +568,7 @@ fn pre_core_delete_failure(
     OciRuntimeError::from_trait_error(LifecycleOp::Delete, e)
 }
 
-/// イメージ由来 rootfs を残した場合の警告（stderr に 1 行の JSON。ERR-1・ERR-4・OCI-7・#2633）。
+/// イメージ由来 rootfs を残した場合の警告（stderr に 1 行の JSON。ERR-1・ERR-4・OCI-7）。
 ///
 /// パス・errno・ID は含めず、`code` で理由を見分ける。残った木は手動で消す（`docs/design/image-rootfs-lifetime.md`）。
 fn image_rootfs_removal_warning(code: ErrorCode) -> String {
@@ -601,7 +579,7 @@ fn image_rootfs_removal_warning(code: ErrorCode) -> String {
     )
 }
 
-/// イメージ参照の解除に失敗した場合の警告（stderr に 1 行の JSON。ERR-1・OCI-7・#2499）。
+/// イメージ参照の解除に失敗した場合の警告（stderr に 1 行の JSON。ERR-1・OCI-7）。
 ///
 /// パス・ID・errno は含めない。参照が残ったイメージは使用中のままになりうる（回収は次の同じ ID の create か `image rm`）。
 fn image_ref_release_warning(code: ErrorCode) -> String {
@@ -622,14 +600,19 @@ fn log_removal_timeout_warning() -> String {
 }
 
 /// core の `delete` が成功した後の後始末（supervisor ログ → コンテナログ）を行い、結果を `DeleteResponse` の
-/// `supervisor_log` / `container_log` 欄に載せて返す（#2698・CLI-1・SUP-7・#2633）。`image_rootfs` は core の値のまま。
+/// `supervisor_log` / `container_log` 欄に載せて返す（CLI-1・SUP-7）。`image_rootfs` は core の値のまま。
 ///
-/// `run_delete` から呼ばれる。警告の出力は呼び出し元が [`cleanup_warnings`] で行う。`lock_wait` はログのロック解放を
-/// 待つ上限（本番は [`CONTAINER_LOG_LOCK_WAIT`]。試験は短い値を渡す）。この期限は supervisor ログとコンテナログで
-/// 共有し、コンテナログには supervisor ログの待ちの残りを渡す（独立に待つと最悪 30 秒になるため。#2892・REPAIR-5）。
-///
-/// CLI には `delete` 全体の期限が無く、各段は必ず 1 回試す。このため `Kept { Timeout }` は常に「試して期限切れになった」ことを
-/// 表し、plugin-cri の警告行にある `existence: unverified`（試さなかった段）に当たる区別は要らない（#3260・REPAIR-4）。
+/// - ログは best effort で消し（`<root>/@supervisor-logs/<id>.log*`・`<root>/@container-logs/<id>.log*`。REPAIR-4）、
+///   失敗しても delete は成功のまま（状態は削除済みで再試行は `NOT_FOUND` になるため）。残ったログは同じ ID の
+///   `create` が回収し（`create_start::reclaim_stale_container_log`）、ID を再利用しない場合は手動で消す
+///   （`docs/setup/container-log-recovery.md`）。
+/// - `run_delete` から呼ばれる。警告の出力は呼び出し元が [`cleanup_warnings`] で行う。`lock_wait` はログのロック解放を
+///   待つ上限（本番は [`CONTAINER_LOG_LOCK_WAIT`] = 10 秒。試験は短い値を渡す）。この期限は supervisor ログと
+///   コンテナログで共有し、コンテナログには supervisor ログの待ちの残りを渡す（独立に待つと最悪 30 秒に
+///   なるため）。1 回の試行は 5 秒が上限で、最悪 20 秒（REPAIR-5）。
+/// - CLI には `delete` 全体の期限が無く、各段は必ず 1 回試す。このため `Kept { Timeout }` は常に「試して期限切れに
+///   なった」ことを表し、plugin-cri の警告行にある `existence: unverified`（試さなかった段）に当たる区別は
+///   要らない（REPAIR-4）。
 fn finish_delete(
     store: &dyn StateStore,
     req: &DeleteRequest,
@@ -644,7 +627,13 @@ fn finish_delete(
         .with_container_log(remove_container_log(store, req, remaining))
 }
 
-/// 残った後始末の警告行（固定の順序: rootfs → supervisor ログ → コンテナログ → イメージ参照）。消せた・対象外は含まない。
+/// 残った後始末の警告行（固定の順序: rootfs → supervisor ログ → コンテナログ → イメージ参照）。
+/// 消せた・対象外は含まない。
+///
+/// `delete` の stderr（終了コードは 0 のまま。パス・errno・ID は含めない）: rootfs を残した（`image_rootfs` が `Kept { code }`。
+/// OCI-7）・イメージ参照の解除失敗（`image_ref` が `Kept`）・supervisor ログ / コンテナログの削除失敗のとき、
+/// `code` / `message`（と、あれば `reason`）の 1 行 JSON（`LogLine`。level `warn`。event は `image_rootfs_removal_failed` など
+/// `*_removal_failed`。ERR-4）を出す。消せた・既に無かったときは空（ERR-2）。
 fn cleanup_warnings(resp: &DeleteResponse) -> Vec<String> {
     resp.kept()
         .filter_map(|(target, code)| match target {
@@ -659,9 +648,9 @@ fn cleanup_warnings(resp: &DeleteResponse) -> Vec<String> {
 }
 
 /// core の `delete` が成功した後に、supervisor の構造化ログ（`<root>/@supervisor-logs/<id>.log*`）を best effort で消す
-/// （#2067・REPAIR-4）。削除は作業スレッドで 1 回あたり [`SUPERVISOR_LOG_REMOVE_TIMEOUT`] まで待つ（REPAIR-5）。
+/// （REPAIR-4）。削除は作業スレッドで 1 回あたり [`SUPERVISOR_LOG_REMOVE_TIMEOUT`] まで待つ（REPAIR-5）。
 ///
-/// `stop` 直後は supervisor が drain の間ロックを持つため、`FailedPrecondition` の間は `lock_wait` まで試し直す（#2892・SUP-7）。
+/// `stop` 直後は supervisor が drain の間ロックを持つため、`FailedPrecondition` の間は `lock_wait` まで試し直す（SUP-7）。
 /// 再作成済みの ID は guard で見送る。失敗しても delete の結果は変えない。期限切れは `Kept { Timeout }`、枠の満杯は
 /// `Kept { ResourceExhausted }`、待ち切れなければ `Kept { FailedPrecondition }`、状態ルートが無ければ `NotApplicable`。
 /// core の delete より前には消さない（delete が失敗したとき稼働中のログを消さないため）。
@@ -682,7 +671,7 @@ fn remove_supervisor_log(
         SUPERVISOR_LOG_REMOVE_TIMEOUT,
         Arc::new(move || id_is_still_deleted(&guard_root, &guard_id)),
     ) {
-        // guard が偽（同じ ID が再作成済み）の 0 件成功は `Removed` と報告しない（#3143・SUP-7）。
+        // guard が偽（同じ ID が再作成済み）の 0 件成功は `Removed` と報告しない（SUP-7）。
         Ok(removed) if removed.guard_declined() => CleanupOutcome::Superseded,
         Ok(_) => CleanupOutcome::Removed,
         Err(e) => CleanupOutcome::Kept { code: e.code() },
@@ -698,7 +687,7 @@ pub(super) fn options_removal_warning(e: &TraitError) -> String {
     )
 }
 
-/// core の `delete` が成功した後に、起動オプション文書(`<root>/@container-options/<id>`。#2713・SUP-12)を消す。
+/// core の `delete` が成功した後に、起動オプション文書(`<root>/@container-options/<id>`。SUP-12)を消す。
 ///
 /// ログの削除と同じく、失敗しても delete の結果は変えず警告を 1 行だけ出す。ID 単位のロックを取った上で、同じ ID が
 /// 再作成されていないことを確かめてから消す(並行 `create` の新しいインスタンスの文書を消さない。`id_is_still_deleted`)。
@@ -711,7 +700,7 @@ fn remove_container_options(store: &dyn StateStore, req: &DeleteRequest) {
     };
     let guard_root = root.to_path_buf();
     let guard_id = req.id().clone();
-    // 本体は plugin-cri の create / delete と共有する（#2760・REPAIR-1）。
+    // 本体は plugin-cri の create / delete と共有する（REPAIR-1）。
     let result = options_store::remove_stale_bounded(
         root,
         req.id(),
@@ -740,11 +729,11 @@ pub(super) fn etc_files_removal_warning(code: ErrorCode) -> String {
     )
 }
 
-/// core の `delete` が成功した後に、管理ルートの生成物(`<root>/@container-etc/<id>`。NET-12・#1872)を消す。
+/// core の `delete` が成功した後に、管理ルートの生成物(`<root>/@container-etc/<id>`。NET-12)を消す。
 ///
 /// 起動オプション文書の削除と同じく、失敗・期限切れでも delete の結果は変えず警告を 1 行だけ出す。再作成済みの ID は
 /// 作業スレッド内で ID ロックを取った後の再確認(`remove_etc_files_locked`)で見送り、新しいインスタンスの生成物を
-/// 消さない。呼び出し元スレッドには状態ストアの I/O を置かず、削除も再確認も期限つきに待つ(REPAIR-5・#3357)。
+/// 消さない。呼び出し元スレッドには状態ストアの I/O を置かず、削除も再確認も期限つきに待つ(REPAIR-5)。
 /// 並行の create / start が同じ ID のロックを長く持つ場合は、見送るだけでも警告が出うる。
 /// 期限切れの作業スレッドは CLI の終了で消え、残った生成物は次の start の `remove` → `create` で回収される。
 fn remove_etc_files_after_delete(store: &dyn StateStore, req: &DeleteRequest) {
@@ -758,7 +747,7 @@ fn remove_etc_files_after_delete(store: &dyn StateStore, req: &DeleteRequest) {
     let root = root.to_path_buf();
     let id = req.id().clone();
     // 不在の再確認は ID ロックの下(`remove_etc_files_locked`)の作業スレッドで行う。ここで同期のストア open を
-    // しない(止まった状態ルートで delete が戻らなくならないよう、全体を期限つきの待ちに収める。REPAIR-5・#3357)。
+    // しない(止まった状態ルートで delete が戻らなくならないよう、全体を期限つきの待ちに収める。REPAIR-5)。
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(remove_etc_files_locked(&root, &id));
@@ -785,7 +774,7 @@ pub(super) fn pasta_removal_warning(code: ErrorCode) -> String {
 }
 
 /// ID 単位のロック(`remove_etc_files_locked` と同じ `@container-options/@locks/<id>`)を保持したまま、不在の再確認から
-/// pasta の置き場所(`@pasta/<id>`)の削除までを直列化する(#1940・NET-9)。
+/// pasta の置き場所(`@pasta/<id>`)の削除までを直列化する(NET-9)。
 ///
 /// 起動前の 1 回の不在確認だけでは、worker の実行までに同じ ID が `create` / start されて新インスタンスの
 /// `@pasta/<id>/pid` とディレクトリを消し、pasta の準備完了判定を壊す競合が残る。ロックを取ってから再確認し、
@@ -809,7 +798,7 @@ fn remove_pasta_leftovers_locked(
     result
 }
 
-/// core の `delete` が成功した後に、pasta の置き場所の残骸(`<root>/@pasta/<id>`。NET-9・#1940)を消す。
+/// core の `delete` が成功した後に、pasta の置き場所の残骸(`<root>/@pasta/<id>`。NET-9)を消す。
 ///
 /// 通常は supervisor がコンテナの終了時に消す。supervisor が異常終了して残った PID ファイルだけを消し、記録の pid での
 /// プロセスの探索・kill はしない(pid の再利用で無関係なプロセスを撃たないため。12.10)。失敗・期限切れでも delete の結果は
@@ -842,7 +831,7 @@ fn remove_pasta_leftovers_after_delete(store: &dyn StateStore, req: &DeleteReque
 }
 
 /// ID 単位のロック(`create` が起動オプション文書の書き込みで取るものと同じ `@container-options/@locks/<id>`)を
-/// 保持したまま、不在確認から削除までを直列化する(#1872・NET-12)。
+/// 保持したまま、不在確認から削除までを直列化する(NET-12)。
 ///
 /// ロックなしでは「確認 → 並行 `create` の再作成と生成 → 削除」の順で新インスタンスの生成物を消す競合が残る。
 /// 生成側(`create` / start)は同じロックの下で作るため、ここで保持中は新しい生成が割り込まない。
@@ -870,9 +859,9 @@ fn remove_etc_files_locked(
 /// 管理ルートの生成物の削除で ID 単位のロックを待つ上限(`ETC_FILES_REMOVE_TIMEOUT` より短くする。REPAIR-5)。
 const ETC_FILES_LOCK_WAIT: Duration = Duration::from_secs(3);
 
-/// 削除直前に ID が再作成されていないことを再確認して `remove` を呼ぶ(options の cleanup と同じ形。#1872・NET-12)。
+/// 削除直前に ID が再作成されていないことを再確認して `remove` を呼ぶ(options の cleanup と同じ形。NET-12)。
 /// 再作成された新インスタンスの `@container-etc/<id>` を消さない。呼び出し元(`remove_etc_files_locked`)が ID ロックを
-/// 保持した状態で呼ぶ、唯一の不在確認である(#3357)。
+/// 保持した状態で呼ぶ、唯一の不在確認である。
 fn remove_etc_files_if_still_deleted(
     root: &std::path::Path,
     id: &ContainerId,
@@ -898,7 +887,7 @@ fn supervisor_log_removal_warning(code: ErrorCode) -> String {
     if code == ErrorCode::Timeout {
         return log_removal_timeout_warning();
     }
-    // 待ち切れなかった（FailedPrecondition）ときだけ reason を足す。語彙はコンテナログと同じ（#2892・REPAIR-4）。
+    // 待ち切れなかった（FailedPrecondition）ときだけ reason を足す。語彙はコンテナログと同じ（REPAIR-4）。
     let reason = fandhe_container_supervisor::logs::container_log_removal_reason(code);
     warn_line(
         EVT_SUPERVISOR_LOG_REMOVAL,
@@ -912,7 +901,7 @@ fn supervisor_log_removal_warning(code: ErrorCode) -> String {
 
 /// コンテナログ削除失敗の警告（stderr に 1 行の JSON。ERR-1）。パス・errno・ID・内容は含めない。
 /// 期限切れ（`TIMEOUT`）も同じ文言で、`code` で見分ける。待ちを使い切っても sink が閉じなかった失敗
-/// （`FAILED_PRECONDITION`）だけは `reason: "sink_open_after_wait"` を足して、他の失敗と区別する（#2760・REPAIR-4。
+/// （`FAILED_PRECONDITION`）だけは `reason: "sink_open_after_wait"` を足して、他の失敗と区別する（REPAIR-4。
 /// 閉じた語彙は supervisor の `container_log_removal_reason`）。
 fn container_log_removal_warning(code: ErrorCode) -> String {
     let reason = fandhe_container_supervisor::logs::container_log_removal_reason(code);
@@ -926,7 +915,7 @@ fn container_log_removal_warning(code: ErrorCode) -> String {
     )
 }
 
-/// core の `delete` が成功した後に、コンテナログ（`<root>/@container-logs/<id>.log*`）を消す（#2446・#2698・SUP-7・CLI-1）。
+/// core の `delete` が成功した後に、コンテナログ（`<root>/@container-logs/<id>.log*`）を消す（SUP-7・CLI-1）。
 ///
 /// supervisor は `Stopped` を記録した後で hub を drain してから sink のロックを手放すため、`stop` 直後の delete では
 /// ロックが取れない窓がある。plugin-cri と同じく `FailedPrecondition` の間は `lock_wait` まで待つ
@@ -949,14 +938,14 @@ fn remove_container_log(
         CONTAINER_LOG_REMOVE_TIMEOUT,
         Arc::new(move || id_is_still_deleted(&guard_root, &guard_id)),
     ) {
-        // guard が偽（同じ ID が再作成済み）の 0 件成功は `Removed` と報告しない（#3143・SUP-7）。
+        // guard が偽（同じ ID が再作成済み）の 0 件成功は `Removed` と報告しない（SUP-7）。
         Ok(removed) if removed.guard_declined() => CleanupOutcome::Superseded,
         Ok(_) => CleanupOutcome::Removed,
         Err(e) => CleanupOutcome::Kept { code: e.code() },
     }
 }
 
-/// 状態ストアに `id` が無い（delete 後に再作成されていない）ときだけ `true`（#2446・SUP-7。同じ ID の再作成との排他）。
+/// 状態ストアに `id` が無い（delete 後に再作成されていない）ときだけ `true`（SUP-7。同じ ID の再作成との排他）。
 ///
 /// supervisor のログ削除がロックを取った後（同じ ID の sink が開けない状態）で評価される。再作成済みなら削除を
 /// 見送り、新しいインスタンスのログを消さない。ストアを開けない・NotFound 以外の失敗は fail-closed で `false`。
@@ -985,7 +974,7 @@ pub(super) const fn warn_event(name: &'static str) -> LogEvent {
     }
 }
 
-// delete の後始末の警告の event 名（#3120・ERR-4）。plugin-cri の `container_delete_cleanup` と同名にしない:
+// delete の後始末の警告の event 名（ERR-4）。plugin-cri の `container_delete_cleanup` と同名にしない:
 // あちらの本体は `id` / `target` を持つが、cli は ID・パスを出さない方針で、同じ event で形が違う行を作らないため。
 const EVT_IMAGE_ROOTFS_REMOVAL: LogEvent = warn_event("image_rootfs_removal_failed");
 const EVT_IMAGE_REF_RELEASE: LogEvent = warn_event("image_ref_release_failed");
@@ -997,7 +986,7 @@ const EVT_PASTA_REMOVAL: LogEvent = warn_event("pasta_run_dir_removal_failed");
 
 /// 警告行（level `warn`）を LF 終端の文字列で組む。符号化に失敗したら空文字列（出さない。delete の成功は変えない）。
 ///
-/// stderr のログ行は core の `LogLine` で組む（ERR-4・#3120）。呼び出し元は本モジュールの各警告 builder と
+/// stderr のログ行は core の `LogLine` で組む（ERR-4）。呼び出し元は本モジュールの各警告 builder と
 /// `create_pasta` の PATH 警告で、出力は [`write_warning_to_stderr`] が `write_all` 1 回で行う。
 pub(super) fn warn_line(event: LogEvent, entries: &[(&'static str, LogValue<'_>)]) -> String {
     let fields = LogFields::new(entries);
@@ -1065,7 +1054,7 @@ mod tests {
     use super::*;
     use fandhe_container_supervisor::supervisor_log::LogRemoval;
 
-    /// #2894・ERR-1: 起動オプション文書の削除警告は、枠の満杯（RESOURCE_EXHAUSTED）と期限切れ（TIMEOUT）で code が分かれる。
+    /// ERR-1: 起動オプション文書の削除警告は、枠の満杯（RESOURCE_EXHAUSTED）と期限切れ（TIMEOUT）で code が分かれる。
     #[test]
     fn err1_2894_options_removal_warning_distinguishes_busy_from_timeout() {
         assert_eq!(
@@ -1096,7 +1085,7 @@ mod tests {
         );
     }
 
-    /// SUP-12(#2713): delete の後、状態の無い ID の起動オプション文書を消す。
+    /// SUP-12: delete の後、状態の無い ID の起動オプション文書を消す。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup12_delete_removes_options_document() {
@@ -1120,7 +1109,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// NET-9(#1940): delete の後に pasta の置き場所の残骸(`@pasta/<id>`)が消え、他の ID は残る。残骸が無くても成功する。
+    /// NET-9: delete の後に pasta の置き場所の残骸(`@pasta/<id>`)が消え、他の ID は残る。残骸が無くても成功する。
     #[cfg(target_os = "linux")]
     #[test]
     fn net9_delete_removes_pasta_leftovers_and_keeps_other_ids() {
@@ -1160,7 +1149,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// NET-9(#1940): pasta の残骸の削除は ID 単位のロックの下で再確認し、ロックを他者が持つ間は消さず、
+    /// NET-9: pasta の残骸の削除は ID 単位のロックの下で再確認し、ロックを他者が持つ間は消さず、
     /// 再作成済みの ID は見送る(新インスタンスの `@pasta/<id>` を巻き込まない)。
     #[cfg(target_os = "linux")]
     #[test]
@@ -1197,7 +1186,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// NET-12(#1872): delete の後に管理ルートの生成物(`@container-etc/<id>`)が消え、他の ID は残る。
+    /// NET-12: delete の後に管理ルートの生成物(`@container-etc/<id>`)が消え、他の ID は残る。
     /// 再作成済み(状態にある)ID は見送る。警告文言は固定。
     #[cfg(target_os = "linux")]
     #[test]
@@ -1274,7 +1263,7 @@ mod tests {
         assert_eq!(out, LogRemoval::Finished);
     }
 
-    /// ERR-4・#3122: delete の後始末の警告は、すべて level `warn` で `event` を持つ 1 行 1 JSON。
+    /// ERR-4: delete の後始末の警告は、すべて level `warn` で `event` を持つ 1 行 1 JSON。
     #[test]
     fn err4_3122_cleanup_warnings_are_one_json_line_each() {
         use crate::json_lines_contract::{SHARED_MAX_LOG_LINE_BYTES, check_stream};
@@ -1329,7 +1318,7 @@ mod tests {
         assert!(w.contains("\"message\":\"supervisor log removal did not finish"));
     }
 
-    /// ERR-1・#2446: コンテナログ削除失敗の警告は改行なしの 1 行 JSON で、code ごとに完全一致し、パスを含まない。
+    /// ERR-1: コンテナログ削除失敗の警告は改行なしの 1 行 JSON で、code ごとに完全一致し、パスを含まない。
     #[test]
     fn err1_container_log_removal_warning_is_single_line_json() {
         let w = container_log_removal_warning(ErrorCode::FailedPrecondition);
@@ -1338,7 +1327,7 @@ mod tests {
             "{\"level\":\"warn\",\"event\":\"container_log_removal_failed\",\"code\":\"FAILED_PRECONDITION\",\"reason\":\"sink_open_after_wait\",\"message\":\"container log removal failed; leftover logs may remain\"}\n"
         );
         let w = container_log_removal_warning(ErrorCode::Timeout);
-        // 試して期限切れになった行は常にこの形で、`existence` を持たない（#3260）。
+        // 試して期限切れになった行は常にこの形で、`existence` を持たない。
         assert_eq!(
             w,
             "{\"level\":\"warn\",\"event\":\"container_log_removal_failed\",\"code\":\"TIMEOUT\",\"message\":\"container log removal failed; leftover logs may remain\"}\n"
@@ -1346,8 +1335,8 @@ mod tests {
         assert!(!w.contains("existence") && w.matches('\n').count() == 1 && !w.contains('/'));
     }
 
-    /// ERR-1・OCI-7・#2633: rootfs の警告は code ごとに完全一致する 1 行 JSON で、`cleanup_warnings` は残した欄だけを
-    /// 固定の順序（rootfs → supervisor ログ → コンテナログ）で出す（#2698）。
+    /// ERR-1・OCI-7: rootfs の警告は code ごとに完全一致する 1 行 JSON で、`cleanup_warnings` は残した欄だけを
+    /// 固定の順序（rootfs → supervisor ログ → コンテナログ）で出す。
     #[test]
     fn err1_cleanup_warnings_cover_only_kept_targets_in_order() {
         let w = image_rootfs_removal_warning(ErrorCode::FailedPrecondition);
@@ -1379,7 +1368,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-4・OCI-7・#2499: 旧 scope の解除の失敗は応答を `Kept` にする（`AlreadyAbsent` に埋もれさせない）。
+    /// REPAIR-4・OCI-7: 字面由来の scope の解除の失敗は応答を `Kept` にする（`AlreadyAbsent` に埋もれさせない）。
     #[test]
     fn repair4_legacy_release_outcome_is_merged_into_response() {
         let kept = CleanupOutcome::Kept {
@@ -1404,7 +1393,7 @@ mod tests {
         );
     }
 
-    /// ERR-1・OCI-7・#2499: イメージ参照の解除の失敗は完全一致する 1 行 JSON の警告になり、rootfs の後ろに並ぶ。
+    /// ERR-1・OCI-7: イメージ参照の解除の失敗は完全一致する 1 行 JSON の警告になり、rootfs の後ろに並ぶ。
     #[test]
     fn err1_image_ref_release_warning_is_exact_and_last() {
         let resp = DeleteResponse::new()
@@ -1423,7 +1412,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#2698・#2892: CLI の delete の後始末は、待ち（2 つのログで共有）+ supervisor ログの最後の試行 +
+    /// REPAIR-5: CLI の delete の後始末は、待ち（2 つのログで共有）+ supervisor ログの最後の試行 +
     /// コンテナログの最後の試行で 20 秒に収まる。
     #[test]
     fn repair5_cli_delete_cleanup_budget_fits_20s() {
@@ -1458,7 +1447,7 @@ mod tests {
         }
     }
 
-    /// CLI-1・ERR-1・#2775: `--signal` は Docker 表記を解釈して kill 要求に載せ、不正値は固定文言の `INVALID_ARGUMENT`。
+    /// CLI-1・ERR-1: `--signal` は Docker 表記を解釈して kill 要求に載せ、不正値は固定文言の `INVALID_ARGUMENT`。
     #[test]
     fn cli1_build_stop_request_parses_signal() {
         for (text, want) in [("SIGKILL", 9), ("kill", 9), ("10", 10), ("RTMIN+1", 35)] {
@@ -1487,7 +1476,7 @@ mod tests {
         }
     }
 
-    /// CLI-1・#1902: `kill` の省略は SIGTERM（15）、指定は `kill_signal` の語彙で番号に解く。
+    /// CLI-1: `kill` の省略は SIGTERM（15）、指定は `kill_signal` の語彙で番号に解く。
     #[test]
     fn cli1_build_kill_request_defaults_to_sigterm() {
         for (signal, want) in [
@@ -1502,7 +1491,7 @@ mod tests {
         }
     }
 
-    /// ERR-1・ERR-2・#1902: 不正な ID・シグナルは core の型 / 固定文言の `INVALID_ARGUMENT`。
+    /// ERR-1・ERR-2: 不正な ID・シグナルは core の型 / 固定文言の `INVALID_ARGUMENT`。
     #[test]
     fn err2_build_kill_request_rejects_invalid_id_and_signal() {
         let e = build_kill_request(&kill_args("a/b", None)).expect_err("id");
@@ -1866,7 +1855,7 @@ mod tests {
             DeleteRequest::new(id(name))
         }
 
-        /// SUP-7・CLI-1・#2698: sink が窓の間だけ生きていても、delete は閉鎖を待ってログとロックを消し、欄に載せる。
+        /// SUP-7・CLI-1: sink が窓の間だけ生きていても、delete は閉鎖を待ってログとロックを消し、欄に載せる。
         #[test]
         fn sup7_cli1_delete_waits_for_sink_close_in_window() {
             let base = TmpDir::new("waitwin");
@@ -1889,7 +1878,7 @@ mod tests {
             assert!(cleanup_warnings(&resp).is_empty());
         }
 
-        /// SUP-7・REPAIR-5・#2698: sink が待ちより長く生きるときはログを残し、Kept{FailedPrecondition} と警告 1 行になる。
+        /// SUP-7・REPAIR-5: sink が待ちより長く生きるときはログを残し、Kept{FailedPrecondition} と警告 1 行になる。
         #[test]
         fn sup7_repair5_delete_keeps_logs_when_sink_outlives_wait() {
             let base = TmpDir::new("keep");
@@ -1928,7 +1917,7 @@ mod tests {
             }
         }
 
-        /// SUP-7・CLI-1・#2892: supervisor がロックを手放す（drain 後）のを待ってから消し、警告は出ない。
+        /// SUP-7・CLI-1: supervisor がロックを手放す（drain 後）のを待ってから消し、警告は出ない。
         #[test]
         fn sup7_cli1_delete_waits_for_supervisor_log_release() {
             let base = TmpDir::new("supwait");
@@ -1953,7 +1942,7 @@ mod tests {
             assert!(cleanup_warnings(&resp).is_empty());
         }
 
-        /// SUP-7・REPAIR-5・#2892: ロックが待ちより長く続くと、supervisor ログを残し FAILED_PRECONDITION の警告 1 行になる。
+        /// SUP-7・REPAIR-5: ロックが待ちより長く続くと、supervisor ログを残し FAILED_PRECONDITION の警告 1 行になる。
         #[test]
         fn sup7_repair5_delete_keeps_supervisor_log_when_lock_outlives_wait() {
             let base = TmpDir::new("supkeep");
@@ -1986,7 +1975,7 @@ mod tests {
             );
         }
 
-        /// REPAIR-5・#2892: 待ちの期限は 2 つのログで共有する。両方が塞がっていても 1 回分の待ち + 試行で終わる。
+        /// REPAIR-5: 待ちの期限は 2 つのログで共有する。両方が塞がっていても 1 回分の待ち + 試行で終わる。
         #[test]
         fn repair5_delete_shares_wait_between_both_logs() {
             let base = TmpDir::new("share");
@@ -2013,7 +2002,7 @@ mod tests {
             assert_eq!(resp.container_log(), kept);
         }
 
-        /// SUP-7・#2892: 待つ間に同じ ID が再作成されていても、新しいインスタンスの supervisor ログは消さない。
+        /// SUP-7: 待つ間に同じ ID が再作成されていても、新しいインスタンスの supervisor ログは消さない。
         #[test]
         fn sup7_delete_does_not_remove_recreated_instance_supervisor_log() {
             let base = TmpDir::new("suprecreated");
@@ -2033,7 +2022,8 @@ mod tests {
             assert!(supervisor_log_names(&base).contains(&"s4.log".to_string()));
         }
 
-        /// CLI-1・#2698: ログが無くても Removed（0 件で成功）、core の image_rootfs は保たれ、状態ルートが無いストアは NotApplicable。
+        /// CLI-1: ログが無くても Removed（0 件で成功）、core の image_rootfs は保たれ、状態ルートが無いストアは
+        /// NotApplicable。
         #[test]
         fn cli1_delete_response_carries_cleanup_outcomes() {
             let base = TmpDir::new("outcomes");
@@ -2045,7 +2035,7 @@ mod tests {
             assert_eq!(resp.container_log(), CleanupOutcome::Removed);
         }
 
-        /// SUP-7・#2698・#3143: 同じ ID が再作成済み（guard が false）ならログは消さず `Superseded` で返す（`Removed` と報告しない）。
+        /// SUP-7: 同じ ID が再作成済み（guard が false）ならログは消さず `Superseded` で返す（`Removed` と報告しない）。
         #[test]
         fn sup7_delete_does_not_remove_recreated_instance_logs() {
             let base = TmpDir::new("recreated2");
@@ -2062,7 +2052,7 @@ mod tests {
             assert!(!log_names(&base).is_empty());
         }
 
-        /// SUP-7・#2446: コンテナログ削除の確認は、同じ ID が再作成されていたら `false`（削除を見送る）、
+        /// SUP-7: コンテナログ削除の確認は、同じ ID が再作成されていたら `false`（削除を見送る）、
         /// 無ければ `true`、記録が壊れていて判定できなければ fail-closed で `false`。
         #[test]
         fn sup7_id_is_still_deleted_reflects_recreation() {
@@ -2077,7 +2067,7 @@ mod tests {
             assert!(!id_is_still_deleted(&root, &id("c1")));
         }
 
-        /// NET-12・#1872: worker の直前で再作成済みと分かれば remover を呼ばない(新インスタンスの生成物を消さない)。
+        /// NET-12: worker の直前で再作成済みと分かれば remover を呼ばない(新インスタンスの生成物を消さない)。
         #[test]
         fn net12_etc_files_removal_skipped_when_recreated_before_worker() {
             let base = TmpDir::new("etc-recreated");
@@ -2105,7 +2095,8 @@ mod tests {
             assert!(called.get());
         }
 
-        /// NET-12・REPAIR-5・#3357: 公開の入口でも、再作成済み(状態に記録がある)ID の生成物は残り、記録の無い ID の生成物は消える。
+        /// NET-12・REPAIR-5: 公開の入口でも、再作成済み(状態に記録がある)ID の生成物は残り、記録の無い ID の
+        /// 生成物は消える。
         #[test]
         fn net12_repair5_delete_keeps_etc_files_of_recreated_id() {
             use fandhe_container_core::etc_files::{
@@ -2124,7 +2115,7 @@ mod tests {
             assert!(!etc_dir(&root, &id("e2")).exists(), "deleted id is removed");
         }
 
-        /// NET-12・REPAIR-5・#3357: 生成物の削除は ID ロックの下で直列化され、他者が持つ間は消さず `TIMEOUT` で失敗し、
+        /// NET-12・REPAIR-5: 生成物の削除は ID ロックの下で直列化され、他者が持つ間は消さず `TIMEOUT` で失敗し、
         /// 解放後は消せる。
         #[test]
         fn net12_etc_files_removal_is_serialized_with_recreation() {
@@ -2208,7 +2199,7 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::NotFound);
         }
 
-        /// OCI-6・CORE-3（#2096・#2060 案 B）: 記録とスコープが異なれば、記録の配置（スコープ・instance）で
+        /// OCI-6・CORE-3（案 B）: 記録とスコープが異なれば、記録の配置（スコープ・instance）で
         /// `remove_recorded` が 1 回だけ呼ばれ、`remove*` は呼ばれずに状態記録が消える。
         #[test]
         fn oci6_delete_scope_mismatch_removes_via_recorded_scope() {
@@ -2235,7 +2226,7 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::NotFound);
         }
 
-        /// SEC-1（#2096）: 記録の経路が失敗したら同じ code（FAILED_PRECONDITION・exit 5）で失敗し、記録を残す。
+        /// SEC-1: 記録の経路が失敗したら同じ code（FAILED_PRECONDITION・exit 5）で失敗し、記録を残す。
         #[test]
         fn sec1_delete_recorded_scope_failure_keeps_record() {
             let base = TmpDir::new("del-mismatch-fail");
@@ -2393,7 +2384,7 @@ mod tests {
             stop_container(store, rec, &signaler, &req, &KillTimeout::default())
         }
 
-        /// CLI-1・#1902: kill は指定番号を 1 回だけ送り、終了を待たず状態も変えない（Running のまま・pid 不変）。
+        /// CLI-1: kill は指定番号を 1 回だけ送り、終了を待たず状態も変えない（Running のまま・pid 不変）。
         #[test]
         fn cli1_kill_signals_requested_number_once() {
             for (signal, want) in [
@@ -2423,7 +2414,7 @@ mod tests {
             }
         }
 
-        /// ERR-2・#1902: 未作成は NOT_FOUND（3）、Created は FAILED_PRECONDITION（5）で、signaler は呼ばれない。
+        /// ERR-2: 未作成は NOT_FOUND（3）、Created は FAILED_PRECONDITION（5）で、signaler は呼ばれない。
         #[test]
         fn err2_kill_unknown_and_created_do_not_signal() {
             let base = TmpDir::new("kill-pre");
@@ -2439,7 +2430,7 @@ mod tests {
             assert!(sig.0.lock().expect("lock").is_empty());
         }
 
-        /// SEC-1・ERR-2・#1902: 本番 signaler（意図なし）は supervisor が無ければ UNAVAILABLE（9）で、
+        /// SEC-1・ERR-2: 本番 signaler（意図なし）は supervisor が無ければ UNAVAILABLE（9）で、
         /// pid へ縮退せず状態は Running のまま。
         #[test]
         fn sec1_kill_with_production_signaler_without_supervisor_is_unavailable() {
@@ -2747,7 +2738,7 @@ mod tests {
             create_container_with_image(rt, &image, &req).map(|_| image)
         }
 
-        /// OCI-7・#2315: イメージつき create の後は参照が 1 件、`--image-root` つき delete の後は 0 件。
+        /// OCI-7: イメージつき create の後は参照が 1 件、`--image-root` つき delete の後は 0 件。
         #[test]
         fn oci7_create_then_delete_with_image_root_releases_reference() {
             let base = TmpDir::new("img-flow");
@@ -2798,7 +2789,7 @@ mod tests {
             container_refs(&fresh)
         }
 
-        /// OCI-7・OCI-5・CLI-1・#2499（条件 1）: create が状態記録へ残したストア root で、`--image-root` なしの delete が
+        /// OCI-7・OCI-5・CLI-1（条件 1）: create が状態記録へ残したストア root で、`--image-root` なしの delete が
         /// 参照を解除する（状態だけが消えて参照が残る経路を作らない）。
         #[test]
         fn oci7_delete_without_image_root_releases_recorded_reference() {
@@ -2870,7 +2861,7 @@ mod tests {
             }
         }
 
-        /// OCI-7・REPAIR-4・#2499: 記録の読み取りが Timeout で失敗したら、状態も参照も残して core に入る前に失敗する。
+        /// OCI-7・REPAIR-4: 記録の読み取りが Timeout で失敗したら、状態も参照も残して core に入る前に失敗する。
         #[test]
         fn oci7_delete_fails_closed_when_record_read_times_out() {
             let base = TmpDir::new("img-get-timeout");
@@ -2894,7 +2885,7 @@ mod tests {
             assert_eq!(persisted_refs(&base).len(), 1);
         }
 
-        /// OCI-7・#2499: 旧 scope のキーで残った参照も、delete が新 scope の解除に続けて外す。
+        /// OCI-7: 字面由来の scope のキーで残った参照も、delete が新 scope の解除に続けて外す。
         #[test]
         fn oci7_delete_releases_reference_under_legacy_scope() {
             let base = TmpDir::new("img-legacy-scope");
@@ -2926,7 +2917,8 @@ mod tests {
             )
             .expect("delete");
             assert_eq!(persisted_refs(&base), Vec::<String>::new());
-            // REPAIR-4: 旧 scope の解除も `image_ref_release` として計測される（現行 scope の登録が無いので core 側の記録は無く、この 1 件）。
+            // REPAIR-4: 字面由来の scope の解除も `image_ref_release` として計測される（現行 scope の登録が無いので core 側の
+            // 記録は無く、この 1 件）。
             let stats = rt
                 .recorder
                 .snapshot_op(&OpName::new("image_ref_release").expect("name"))
@@ -2934,7 +2926,7 @@ mod tests {
             assert_eq!((stats.success(), stats.failure()), (1, 0));
         }
 
-        /// OCI-7・#2499（条件 2）: 記録で解除した delete の後は、同じ ID・同じ digest の再 create が成功する。
+        /// OCI-7（条件 2）: 記録で解除した delete の後は、同じ ID・同じ digest の再 create が成功する。
         #[test]
         fn oci7_recreate_after_delete_without_image_root_succeeds() {
             let base = TmpDir::new("img-recreate");
@@ -2948,7 +2940,7 @@ mod tests {
             );
         }
 
-        /// OCI-7・#2499（条件 3）: 記録と違うストアを `--image-root` に渡した delete は `FAILED_PRECONDITION` で拒否し、
+        /// OCI-7（条件 3）: 記録と違うストアを `--image-root` に渡した delete は `FAILED_PRECONDITION` で拒否し、
         /// 状態も参照も残す。記録と同じストアなら成功する。
         #[test]
         fn oci7_delete_with_other_image_root_is_rejected() {
@@ -2977,7 +2969,7 @@ mod tests {
             assert_eq!(persisted_refs(&base), Vec::<String>::new());
         }
 
-        /// OCI-7・#2499（条件 4）: 在庫が空で `@container-refs.json` だけが残るストア（別プロセスが永続化した状態）でも、
+        /// OCI-7（条件 4）: 在庫が空で `@container-refs.json` だけが残るストア（別プロセスが永続化した状態）でも、
         /// 記録の root から開き直して参照を解除できる。
         #[test]
         fn oci7_delete_releases_reference_persisted_without_inventory() {
@@ -3005,7 +2997,7 @@ mod tests {
             );
         }
 
-        /// OCI-7・#2499: 記録を持たない（イメージ無し・古い）コンテナは従来どおり。`--image-root` なしは通常の delete で
+        /// OCI-7: 記録を持たない（イメージ無し・古い）コンテナは通常の経路になる。`--image-root` なしは通常の delete で
         /// `image_ref` は対象外、ありなら解除を試みる（登録が無ければ `AlreadyAbsent`）。
         #[test]
         fn oci7_delete_without_record_keeps_legacy_behavior() {
@@ -3020,7 +3012,7 @@ mod tests {
             assert_eq!(resp.image_ref(), CleanupOutcome::AlreadyAbsent);
         }
 
-        /// OCI-7・#2499: 記録の値は信頼しない。絶対パスでない値は `INTERNAL`、存在しない root は `NOT_FOUND` で拒否し、
+        /// OCI-7: 記録の値は信頼しない。絶対パスでない値は `INTERNAL`、存在しない root は `NOT_FOUND` で拒否し、
         /// どちらも状態を残す。
         #[test]
         fn oci7_delete_rejects_invalid_recorded_image_root() {
@@ -3050,7 +3042,7 @@ mod tests {
             }
         }
 
-        /// OCI-7・#2315: 別の状態ルートの同名コンテナの `--image-root` つき delete は、状態ルート A の参照を外さない。
+        /// OCI-7: 別の状態ルートの同名コンテナの `--image-root` つき delete は、状態ルート A の参照を外さない。
         #[test]
         fn oci7_delete_from_other_state_root_keeps_reference() {
             let base = TmpDir::new("img-other-root");
@@ -3138,8 +3130,8 @@ mod tests {
             }
         }
 
-        /// OCI-7・#2495: `--image-root` なしの delete が残した確定済み参照は、同じ ID の再 create の前に回収され、
-        /// 再 create が成功する（世代は旧 +1）。
+        /// OCI-7: `--image-root` なしの delete が残した確定済み参照は、同じ ID の再 create の前に回収され、
+        /// 再 create が成功する（世代は直前の値 +1）。
         #[test]
         fn oci7_create_reclaims_ref_left_by_delete_without_image_root() {
             let base = TmpDir::new("img-reclaim-bound");
@@ -3156,7 +3148,7 @@ mod tests {
             );
         }
 
-        /// OCI-7・#2495: register 後のクラッシュ（状態なし・未確定参照）の後でも、同じ ID の再 create が成功する。
+        /// OCI-7: register 後のクラッシュ（状態なし・未確定参照）の後でも、同じ ID の再 create が成功する。
         #[test]
         fn oci7_recreate_after_crash_after_register() {
             let base = TmpDir::new("img-crash-register");
@@ -3169,7 +3161,7 @@ mod tests {
             assert_eq!(ref_generation(&image.store, &base, "c1"), Some(old + 1));
         }
 
-        /// OCI-7・#2495: bind 失敗後（状態あり・参照は未確定）は ALREADY_EXISTS で塞がれるが、状態の削除後は回収されて
+        /// OCI-7: bind 失敗後（状態あり・参照は未確定）は ALREADY_EXISTS で塞がれるが、状態の削除後は回収されて
         /// 再 create が成功する（恒久的に塞がない）。状態が残る間は参照も触れない。
         #[test]
         fn oci7_present_unbound_does_not_block_forever() {
@@ -3188,7 +3180,7 @@ mod tests {
             assert_eq!(ref_generation(&image.store, &base, "c1"), Some(old + 1));
         }
 
-        /// OCI-7・#2495: 別プロセス相当（別インスタンス）が create ゲートの共有を保持している間は未確定参照を回収せず、
+        /// OCI-7: 別プロセス相当（別インスタンス）が create ゲートの共有を保持している間は未確定参照を回収せず、
         /// 終わった後の再試行は成功する。
         #[test]
         fn oci7_unbound_ref_kept_while_create_in_progress() {
@@ -3209,8 +3201,8 @@ mod tests {
             assert_eq!(ref_generation(&image.store, &base, "c1"), Some(old + 1));
         }
 
-        /// OCI-7・#2315: 在庫に無い manifest の create は NOT_FOUND で、状態も参照も残らない
-        /// （本番の現行値。在庫の永続化は #2380 で済みだが、在庫を埋める cri の pull は #2539 で配線済みで、本番の `PullImage` へも #2592 で届く。pull していない root では空）。
+        /// OCI-7: 在庫に無い manifest の create は NOT_FOUND で、状態も参照も残らない
+        /// （本番の現行値。在庫は cri の pull が埋めるため、pull していない root では空）。
         #[test]
         fn oci7_create_with_empty_inventory_is_not_found() {
             let base = TmpDir::new("img-empty");

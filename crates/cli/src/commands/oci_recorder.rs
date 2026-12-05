@@ -1,12 +1,13 @@
-//! oci の `OciOpRecorder` を CLI の `OpRecorder` へ橋渡しするアダプタ（REPAIR-4・OCI-1・CLI-1・#2968）。
+//! oci の `OciOpRecorder` を CLI の `OpRecorder` へ橋渡しするアダプタ（REPAIR-4・OCI-1・CLI-1）。
 //!
-//! 呼び出し元は `image.rs` の `image ls` / `image rm` / `image tag` / `image prune` / `system df` と `image_unpack.rs`。`ImageStore::with_recorder` へ
-//! 渡し、oci 内の操作（イメージストアの排他取得・一覧・df・rm・tag など）を、CLI の `with_ops` が 1 回のコマンドごとに
-//! 作る `OpRecorder` へ `oci.*` の名前で記録する。記録は `with_ops` の `export_ops` が構造化ログへ出す。
+//! 呼び出し元は `image.rs` の `image ls` / `image rm` / `image tag` / `image prune` / `system df` と `image_unpack.rs`。
+//! `ImageStore::with_recorder` へ渡し、oci 内の操作（イメージストアの排他取得・一覧・df・rm・tag など）を、
+//! CLI の `with_ops` が 1 回のコマンドごとに作る `OpRecorder` へ `oci.*` の名前で記録する。記録は `with_ops` の
+//! `export_ops` が構造化ログへ出す。
 //!
-//! 置き場所の判断（#1860）: アダプタは操作を本番で呼び `OpRecorder` を持つ crate に置く原則に従い、cli に置く。
+//! 置き場所: アダプタは操作を本番で呼び `OpRecorder` を持つ crate に置く原則に従い、cli に置く。
 //! plugin-cri の `CoreOciRecorder` と同じ写像だが、共通化すると cli と plugin-cri の間に計装だけのための依存辺が
-//! 要るため、現状は重複させて両側の試験で同じ具体値（名前 22 種・結果）を固定する。
+//! 要るため、重複させて両側の試験で同じ具体値（名前 22 種・結果）を固定する。
 //!
 //! 写像: 操作名は `OciOpKind::as_str`（固定文字列）、結果は成功 / 失敗の 2 値。エラー code は名前に混ぜず落とす
 //! （操作名の種類数が掛け算で増え、`OpRecorder` の `MAX_TRACKED_OPS` を圧迫するため。分類は CLI のエラー出力に残る）。
@@ -14,11 +15,10 @@
 //!
 //! # 配線の範囲・未実装
 //!
-//! CLI に `pull` サブコマンドは無い（pull は plugin-cri の `PullImage` だけが受け持つ。#3255 のオーナー判断）。
-//! 展開は `create --image --unpack` の経路（`image_unpack::StoreImageRootfsUnpacker`。#2377・#3042）が同じアダプタを
-//! 通して `oci.blob.verify` / `oci.layer.extract` 等を create の `Runtime` の `OpRecorder` へ記録する。
-//! 未実装: create / delete が開く `ImageStore` への `ImageStore::with_recorder`（`oci.store.lock` 等の store 階層の
-//! 計装）は未配線で、`Runtime` が `Arc<OpRecorder>` を持つため `PendingImage::bind` に足せば済む（OCI-1）。
+//! CLI に `pull` サブコマンドは無い（pull は plugin-cri の `PullImage` だけが受け持つ）。展開は `create --image --unpack`
+//! の経路（`image_unpack::StoreImageRootfsUnpacker`）が同じアダプタを通して `oci.blob.verify` / `oci.layer.extract` 等を create の
+//! `Runtime` の `OpRecorder` へ記録する。未実装: create / delete が開く `ImageStore` への `ImageStore::with_recorder`（`oci.store.lock`
+//! 等の store 階層の計装）は未配線で、`Runtime` が `Arc<OpRecorder>` を持つため `PendingImage::bind` に足せば済む（OCI-1）。
 
 use std::fmt;
 use std::sync::Arc;

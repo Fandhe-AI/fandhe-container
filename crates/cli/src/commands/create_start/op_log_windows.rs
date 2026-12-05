@@ -1,34 +1,7 @@
-//! 計測ログ（op ログ）の出力先を安全に開く Windows 実装（SEC-1・REPAIR-4・CLI-1・#4996）。
+//! 計測ログ（op ログ）の出力先を安全に開く Windows 実装（SEC-1・REPAIR-4・CLI-1）。
 //!
-//! 親の `create_start` の `export_ops` から [`open_op_log`] だけが呼ばれる。契約は Linux 版
-//! （`create_start` の `op_log_file`）に合わせ、所有者の照合を UID ではなくトークンの SID で行う:
-//! - 経路はドライブ文字の絶対パス（相対パスは作業ディレクトリと結合）に限り、UNC・デバイス名前空間・
-//!   代替データストリーム（要素に `:`）は拒否する。`..` は字句で解決する（下の reparse point の拒否により、
-//!   字句の解決と実際の解決が一致する）
-//! - ルートから 1 要素ずつ、reparse point を辿らずに（`FILE_FLAG_OPEN_REPARSE_POINT`）、削除の共有を許さずに
-//!   （`FILE_SHARE_DELETE` なし）ディレクトリのハンドルを開いて保持する。共有の検査はデータ系の権利を含む
-//!   ハンドルにだけ効くため `FILE_TRAVERSE` も要求する。保持している間、その要素は改名・削除できず、後続の要素を
-//!   パスで開いても検査済みの同じディレクトリを通る（差し替えの防止の本体は下の DACL の検査で、保持は補助）
-//! - 各ハンドルで、reparse point でないディレクトリであること、所有者が信頼できる SID（自分のトークンの
-//!   `TokenUser` / `TokenOwner`・SYSTEM・Administrators・TrustedInstaller）であること、DACL が信頼できない SID に
-//!   既存の要素を消す・差し替える・ファイルを置く・reparse point に変える権限（`DELETE`・`FILE_DELETE_CHILD`・
-//!   `FILE_ADD_FILE`・`FILE_WRITE_ATTRIBUTES`・`WRITE_DAC`・`WRITE_OWNER`・`GENERIC_ALL`・`GENERIC_WRITE`）を
-//!   許していないことを検査する。`FILE_ADD_FILE`・`FILE_WRITE_ATTRIBUTES` は空のディレクトリを junction に変える
-//!   `FSCTL_SET_REPARSE_POINT` に足りるため拒否する。サブディレクトリの追加だけ（`FILE_ADD_SUBDIRECTORY`。
-//!   `C:\` の Authenticated Users の既定）は Linux の sticky bit に相当するものとして受ける（他人が先に作った
-//!   同名の要素は、所有者の照合かディレクトリの拒否で弾く）。NULL DACL・未知の許可型の ACE は拒否する（fail-closed）
-//! - 最終要素は reparse point を辿らずに開き、ディレクトリでも reparse point でもなく、ハードリンク数 1 で、
-//!   所有者が `TokenUser` か `TokenOwner` のときだけ追記に使う。未存在なら排他作成（`CREATE_NEW`）する
-//!
-//! Linux 版との差:
-//! - ディレクトリの reparse point（symlink・junction）は所有者によらず辿らない（Linux は root 所有の symlink だけ
-//!   辿る）。Windows の標準の一時ディレクトリの経路には reparse point が無いため、辿る例外を置かない
-//! - 新しく作るファイルの DACL は明示せず、親から継承する（std の `OpenOptions` は記述子を渡せず、FFI で
-//!   `CreateFileW` を持つほどの差ではないため。中身は計測値で秘密を含まない）
-//! - 実効 UID の食い違い（setuid）の検出に相当するものは無い（Windows に setuid が無いため）
-//! - ドライブ文字が SMB の割り当てドライブのとき、所有者・DACL の SID はリモート機のものとして照合する
-//!   （SYSTEM・Administrators は同じ SID のため、リモートの管理者の所有も信頼する）。固定ドライブに限る判定は
-//!   FFI が増えるため置かない
+//! 親の `create_start` の `export_ops` から [`open_op_log`] だけが呼ばれる。契約は Linux 版（`create_start` の `op_log_file`）
+//! に合わせ、所有者の照合を UID ではなくトークンの SID で行う。検査の内容と Linux 版との差は `open_op_log` の doc。
 
 use crate::sys::{self, TokenSids};
 use std::ffi::{OsStr, OsString};
@@ -280,6 +253,35 @@ fn leaf_ok(f: &File, id: &TokenSids) -> bool {
 }
 
 /// 計測の出力先を検査してから追記用に開く。検査を通らなければ `None`（計測を出力しない。fail-closed）。
+///
+/// 所有者の照合は UID ではなくトークンの SID で行う:
+/// - 経路はドライブ文字の絶対パス（相対パスは作業ディレクトリと結合）に限り、UNC・デバイス名前空間・代替
+///   データストリーム（要素に `:`）は拒否する。`..` は字句で解決する（下の reparse point の拒否により、
+///   字句の解決と実際の解決が一致する）
+/// - ルートから 1 要素ずつ、reparse point を辿らずに（`FILE_FLAG_OPEN_REPARSE_POINT`）、削除の共有を許さずに（`FILE_SHARE_DELETE`
+///   なし）ディレクトリのハンドルを開いて保持する。共有の検査はデータ系の権利を含むハンドルにだけ効くため
+///   `FILE_TRAVERSE` も要求する。保持の間、その要素は改名・削除できず、後続の要素をパスで開いても検査済みの
+///   同じディレクトリを通る（差し替え防止の本体は下の DACL の検査で、保持は補助）
+/// - 各ハンドルで、reparse point でないディレクトリであること、所有者が信頼できる SID（自分のトークンの `TokenUser` /
+///   `TokenOwner`・SYSTEM・Administrators・TrustedInstaller）であること、DACL が信頼できない SID に既存の要素を消す・
+///   差し替える・ファイルを置く・reparse point に変える権限（`DELETE`・`FILE_DELETE_CHILD`・`FILE_ADD_FILE`・
+///   `FILE_WRITE_ATTRIBUTES`・`WRITE_DAC`・`WRITE_OWNER`・`GENERIC_ALL`・`GENERIC_WRITE`）を許していないことを検査する。
+///   `FILE_ADD_FILE`・`FILE_WRITE_ATTRIBUTES` は空のディレクトリを junction に変える `FSCTL_SET_REPARSE_POINT` に
+///   足りるため拒否する。サブディレクトリの追加だけ（`FILE_ADD_SUBDIRECTORY`。`C:\` の Authenticated Users の既定）は
+///   Linux の sticky bit に相当するものとして受ける（他人が先に作った同名の要素は、所有者の照合かディレクトリの
+///   拒否で弾く）。NULL DACL・未知の許可型の ACE は拒否する（fail-closed）
+/// - 最終要素は reparse point を辿らずに開き、ディレクトリでも reparse point でもなく、ハードリンク数 1 で、所有者が
+///   `TokenUser` か `TokenOwner` のときだけ追記に使う。未存在なら排他作成（`CREATE_NEW`）する
+///
+/// Linux 版との差:
+/// - ディレクトリの reparse point（symlink・junction）は所有者によらず辿らない（Linux は root 所有の symlink だけ辿る）。
+///   Windows の標準の一時ディレクトリの経路には reparse point が無いため、辿る例外を置かない
+/// - 新しく作るファイルの DACL は明示せず、親から継承する（std の `OpenOptions` は記述子を渡せず、
+///   FFI で `CreateFileW` を持つほどの差ではないため。中身は計測値で秘密を含まない）
+/// - 実効 UID の食い違い（setuid）の検出に相当するものは無い（Windows に setuid が無いため）
+/// - ドライブ文字が SMB の割り当てドライブのとき、所有者・DACL の SID はリモート機のものとして照合する（SYSTEM・
+///   Administrators は同じ SID のため、リモートの管理者の所有も信頼する）。固定ドライブに限る判定は FFI が
+///   増えるため置かない
 pub(in crate::commands) fn open_op_log(path: &OsStr) -> Option<File> {
     let id = sys::token_sids().ok()?;
     open_op_log_as(path, &id)

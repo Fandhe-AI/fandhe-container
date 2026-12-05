@@ -1,24 +1,16 @@
-//! `up`: プロジェクト定義（TOML）のサービスを依存順に create → start する（STACK-8・STACK-2・STACK-10・SEC-1・TASK-155・#4638）。
+//! `up`: プロジェクト定義（TOML）のサービスを依存順に create → start する（STACK-8・STACK-2・STACK-10・SEC-1・TASK-155）。
 //!
 //! # 役割と呼び出し元
 //! `commands::run` が `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [<service>...]` を
 //! 解析して [`run_up`] を呼ぶ。純ロジック（依存順の計画・待ち・`create` / `start` の argv の組み立て・プロジェクト名と
 //! コンテナ ID の規則・依存閉包）は stack crate（`fandhe_container_stack::cli::up`）にあり、本 module は stack が注入点
-//! として定義した 4 つのポートの本番アダプタを cli 側に置く（`stack -> core` の辺を張らない。#4630）。
+//! として定義した 4 つのポートの本番アダプタを cli 側に置く（`stack -> core` の辺を張らない）。
 //!
 //! | ポート | 本番アダプタ |
 //! | ------ | ------------ |
 //! | `ServiceLauncher` | [`launcher`]: bundle を用意して CLI 自身の `create --unpack` → `start` を子プロセスで期限つきに呼ぶ |
 //! | `DependencyObserver` / `HealthSource` | [`observe`]: 今回の `up` が作ったものに限り、状態ストアの記録を読む |
 //! | `NetworkProvisioner` | [`provision`]: `network ls` / `network create` と同じ経路で定義の存在確認と作成 |
-//!
-//! launcher・observer・health は [`observe::Ledger`]（サービス名 → 今回 create したコンテナ ID）を共有し、
-//! 「前回の実行の残骸を満たし扱いしない」契約（`ServiceLauncher` の (b)）を満たす。
-//!
-//! # 副作用の順序（fail-closed）
-//! 引数・TOML・プロファイル・依存閉包・全サービスの事前検査（argv の組み立て・`env_files` の fd 起点の読み取り・イメージの
-//! 解決とプロセス設定の合成）をすべて済ませてから、初めてネットワークの作成と bundle の作成・子プロセスの起動を行う
-//! ([`prepare`])。どれかが拒否されたら起動ゼロで失敗する。途中で失敗したときのロールバックはしない（`down` の責務）。
 //!
 //! # 実装済みを装わない（REPAIR-3）
 //! - `down`・`ps`・プロジェクト単位の `logs` の CLI 結線は未実装（後続 issue）。ID の導出（`ServiceContainerId::derive`）と
@@ -82,6 +74,13 @@ pub(super) fn error_code_for_exit(exit: u8) -> ErrorCode {
 }
 
 /// `up` の入口。
+///
+/// 副作用の順序（fail-closed）: 引数・TOML・プロファイル・依存閉包・全サービスの事前検査（argv の組み立て・
+/// `env_files` の fd 起点の読み取り・イメージの解決とプロセス設定の合成。[`prepare`]）をすべて済ませてから、
+/// 初めてネットワークの作成と bundle の作成・子プロセスの起動を行う。どれかが拒否されたら起動ゼロで失敗する。
+/// 途中で失敗したときのロールバックはしない（`down` の責務）。
+/// launcher・observer・health は [`observe::Ledger`]（サービス名 → 今回 create したコンテナ ID）を共有し、
+/// 前回の実行の残骸を満たし扱いしない（`ServiceLauncher` の (b)）。
 #[cfg(target_os = "linux")]
 pub(super) fn run_up(global: &GlobalArgs, args: &UpArgs, stdout: &mut dyn Write) -> CliExit {
     run::run_up(global, args, stdout)

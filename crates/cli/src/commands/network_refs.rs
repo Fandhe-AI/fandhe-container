@@ -1,32 +1,20 @@
-//! `network rm` の使用中判定: 起動オプション文書(FCOPT1)が参照するユーザー定義ネットワークの走査
-//! (#3529・NET-6・NET-9・CLI-1・ERR-1・REPAIR-5)。
+//! `network rm` の使用中判定: 起動オプション文書(FCOPT1)が参照するユーザー定義ネットワークの走査(NET-6・NET-9・CLI-1・
+//! ERR-1・REPAIR-5)。
 //!
-//! # 役割と呼び出し文脈
+//! `network::run_network_recorded` の `rm` が、定義ストアの `remove`(net。bridge のメンバー記録と孤児の記録を拒否する)の前に
+//! 呼ぶ。rootless のユーザー定義名(pasta 構成)のコンテナは `@networks/<name>/members/<id>` を持たないため、
+//! net の `remove` だけでは参照中でも定義を消せてしまう。そこで状態ストアの記録を一覧し、
+//! コンテナごとの起動オプション文書(`@container-options/<id>`)の `network` が対象名を指すかを調べる(設計は
+//! `docs/design/network-wiring.md` D10)。走査は呼び出し側が net の全体の排他ロックを保持したまま行う(create が定義の
+//! 照合から状態記録の作成までを共有ロックで持つので、判定から削除までを排他ロックの下に置くと窓が無い。
+//! ロック順は net → 状態ストア)。
 //!
-//! `network::run_network_recorded` の `rm` が、定義ストアの `remove`(net。bridge のメンバー記録と孤児の記録を拒否する)
-//! の前に呼ぶ。rootless のユーザー定義名(pasta 構成)のコンテナは `@networks/<name>/members/<id>` を持たないため、
-//! net の `remove` だけでは参照中でも定義を消せてしまう。そこで状態ストアの記録を一覧し、コンテナごとの起動オプション
-//! 文書(`@container-options/<id>`)の `network` が対象名を指すかを調べる(設計は `docs/design/network-wiring.md` D10)。
-//! 走査は呼び出し側が net の全体の排他ロックを保持したまま行う(#3550。create が定義の照合から状態記録の作成までを
-//! 共有ロックで持つので、判定から削除までを排他ロックの下に置くと窓が無い。ロック順は net → 状態ストア)。
+//! 判定表と対象外の記録は `find_references` の doc。
 //!
-//! # 判定表(1 記録ごと)
-//!
-//! | 状態記録の世代注釈 | 文書 | 判定 |
-//! | ------------------ | ---- | ---- |
-//! | なし(plugin-cri・旧形式) | 問わない | 参照なし |
-//! | あり | 一致する世代で `network` が対象名 | 参照あり |
-//! | あり | 一致する世代で別の名前・`none`・`host`・無し | 参照なし |
-//! | あり | 無い・世代不一致・読めない・権限不正・壊れている | 判定不能(fail-closed。拒否) |
-//!
-//! 状態記録の無い文書(create の途中・失敗の残骸)は一覧に出ないため対象外。一覧と読み取りの間に delete された記録
-//! (`get` が `NotFound`)は飛ばす。
-//!
-//! # 残余(REPAIR-3)
-//!
-//! create の定義照合から状態記録の作成までの間の窓は、create の共有ロックの保持(`create_network::with_named_definition_held`)
-//! と rm の排他ロックで閉じた(#3550。`network-wiring.md` D10)。start の手順 2c の照合から pasta の起動までの間も、start の最中は状態記録と
-//! 世代の一致する文書が必ずあるため、本モジュールの走査が拒否して閉じている(#3575。判定不能は fail-closed)。
+//! 残余(REPAIR-3): create の定義照合から状態記録の作成までの間の窓は、create の共有ロックの保持
+//! (`create_network::with_named_definition_held`)と rm の排他ロックで閉じている(`network-wiring.md` D10)。
+//! start の手順 2c の照合から pasta の起動までの間も、start の最中は状態記録と世代の一致する文書が必ずあるため、
+//! 本モジュールの走査が拒否して閉じている(判定不能は fail-closed)。
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -59,8 +47,20 @@ pub(super) enum RefScan {
 
 /// 状態ストアの全記録を走査し、`name` を参照するコンテナを探す(純粋な判定。文書の読み取りは差し替え可能)。
 ///
-/// 一覧の失敗とページ数の上限超過は `Err`。1 件ごとの判定不能は `RefScan::Unverifiable` に集約し、参照が 1 件でも
-/// 見つかれば `Referenced` を優先する。
+/// 一覧の失敗とページ数の上限超過は `Err`。1 件ごとの判定不能は `RefScan::Unverifiable` に集約し、
+/// 参照が 1 件でも見つかれば `Referenced` を優先する。
+///
+/// 判定表(1 記録ごと):
+///
+/// | 状態記録の世代注釈 | 文書 | 判定 |
+/// | ------------------ | ---- | ---- |
+/// | なし(plugin-cri など) | 問わない | 参照なし |
+/// | あり | 一致する世代で `network` が対象名 | 参照あり |
+/// | あり | 一致する世代で別の名前・`none`・`host`・無し | 参照なし |
+/// | あり | 無い・世代不一致・読めない・権限不正・壊れている | 判定不能(fail-closed。拒否) |
+///
+/// 状態記録の無い文書(create の途中・失敗の残骸)は一覧に出ないため対象外。一覧と読み取りの間に delete
+/// された記録(`get` が `NotFound`)は飛ばす。
 pub(super) fn find_references(
     store: &dyn StateStore,
     read_doc: &dyn Fn(&ContainerId) -> Result<Option<ContainerOptionsDocument>, TraitError>,
@@ -151,7 +151,7 @@ mod tests {
         NetworkName::new(s).expect("name")
     }
 
-    /// NET-6・NET-9・CLI-1(#3529): 文書の `network` は `NetworkChoice` で再検証して比べる(`none`・`host`・別名・無しは参照でない)。
+    /// NET-6・NET-9・CLI-1: 文書の `network` は `NetworkChoice` で再検証して比べる(`none`・`host`・別名・無しは参照でない)。
     /// 状態ストアを使う走査の通し試験は `network.rs` の `net6_net9_cli1_3529_*`。
     #[test]
     fn net6_net9_cli1_3529_doc_names_network_uses_parsed_choice() {

@@ -1,35 +1,13 @@
 //! `up` の本番 `ServiceLauncher`: bundle を用意して CLI 自身の `create --unpack` → `start` を子プロセスで呼ぶ
-//! （STACK-8・SUP-1・SEC-1・REPAIR-5・TASK-155・TASK-157・#4638）。
+//! （STACK-8・SUP-1・SEC-1・REPAIR-5・TASK-155・TASK-157）。
 //!
-//! # 役割と呼び出し元
-//! stack の `up()` が依存順に 1 サービスずつ [`ProductionServiceLauncher::launch`] を呼ぶ。サービスごとに
-//! (1) `bundle::write_bundle` で `config.json` と `env/` を置く、(2) stack の `create_argv` で `create` の argv を組む、
-//! (3) CLI 自身（`current_exe()`）を子プロセスで起動して `create` を期限つきで待つ、(4) 成功したら台帳へ記録してから
-//! `start_argv` で `start` を期限つきで待つ。ライフサイクルの実処理（状態ストアの作成・supervisor の起動）は子の
-//! `create` / `start` が既存の経路で行うため、`up` は同じ前提・同じ検査（rootless のみ・rootful は `UNIMPLEMENTED` 等）を
-//! そのまま継承する。
+//! stack の `up()` が依存順に 1 サービスずつ [`ProductionServiceLauncher::launch`] を呼ぶ。サービスごとに (1) `bundle::write_bundle`
+//! で `config.json` と `env/` を置く、(2) stack の `create_argv` で `create` の argv を組む、(3) CLI 自身（`current_exe()`）
+//! を子プロセスで起動して `create` を期限つきで待つ、(4) 成功したら台帳へ記録してから `start_argv` で `start` を
+//! 期限つきで待つ。状態ストアの作成・supervisor の起動は子の `create` / `start` が既存の経路で行うため、
+//! `up` は同じ前提・同じ検査（rootless のみ・rootful は `UNIMPLEMENTED` 等）をそのまま継承する。
 //!
-//! # 契約（`ServiceLauncher` の契約への対応）
-//! - (a) サービス名は `Preparer` が `ServiceContainerId::derive` で検証済み。子へは `--` の後ろの ID 1 要素だけを渡す。
-//! - (b) create に成功した時点で [`Ledger`](super::observe::Ledger) へ記録する（前回の残骸を返さない）。
-//! - (c) 期限（REPAIR-5）: `create` は展開の期限 + 30 秒、`start` は supervisor の受信期限 + 10 秒。超えたら子を kill して
-//!   `TIMEOUT`（7）にする。待ちは `try_wait` のポーリングで、子が出力の書き込み端を握って止まることはない（stdout は
-//!   `/dev/null`、stdin も `/dev/null`）。
-//! - (d) `Service`（`env` に資格情報を含みうる）をエラー・ログに出さない。子の stderr は継承する（子の構造化エラー 1 行が
-//!   そのまま利用者に見える。子は値を出さない）。
-//! - (e) pasta: `--pasta-path` / `--pasta-path-search` は、そのサービスが **ユーザー定義名のネットワーク** に付くときだけ
-//!   子の `create` の前置きグローバルオプションとして渡す。rootless かどうかの判定と pasta の検証は子の `create` が行う。
-//!
-//! 子の終了コードは ERR-2 の表で `ErrorCode` へ戻し、`LaunchError` に終了コードとして運ぶ（`up` の終了コードに反映される）。
-//! シグナルで終わった子は `INTERNAL`。
-//!
-//! - (f) 親の終了（#4734）: 子は Linux の `PR_SET_PDEATHSIG`（SIGKILL）を `sys::bind_child_to_parent_lifetime` で設定して起動する。
-//!   親 CLI が SIGTERM・SIGHUP・SIGKILL で終わると、待ち中の `create` / `start` の子も止まる（親がシグナルで終わる経路は
-//!   `signals` のハンドラが再送で終了させる）。停止するのは直接の子 1 段で、`start` が起動した supervisor は別
-//!   プロセスグループのため影響を受けず続く。
-//!
-//! 残余: `create` の後に `start` が失敗しても作ったコンテナは消さない（`up` はロールバックしない。`down` の責務）。
-//! 期限で kill した `create` が展開途中の rootfs を残しうる（回収手順は `docs/design/stack-up-wiring.md`）。
+//! 契約（`ServiceLauncher` の契約への対応）・子の終了コード・残余は `ProductionServiceLauncher::launch` の doc。
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -129,7 +107,7 @@ impl ProductionServiceLauncher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
-        // 親（この CLI）が SIGTERM・SIGHUP・SIGKILL 等で終わっても、待ち中の子が残らないようにする（REPAIR-5・#4734）。
+        // 親（この CLI）が SIGTERM・SIGHUP・SIGKILL 等で終わっても、待ち中の子が残らないようにする（REPAIR-5）。
         #[cfg(target_os = "linux")]
         crate::sys::bind_child_to_parent_lifetime(&mut cmd);
         let mut child = cmd
@@ -164,7 +142,7 @@ impl ProductionServiceLauncher {
 /// bundle の書き込みに許す時間（REPAIR-5）。
 const BUNDLE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// kill 後の回収を待つ上限（REPAIR-5・#4734）。割り込み不能な I/O 待ち（D 状態）の子は kill が効かず、無期限の
+/// kill 後の回収を待つ上限（REPAIR-5）。割り込み不能な I/O 待ち（D 状態）の子は kill が効かず、無期限の
 /// `wait` では TIMEOUT 経路自体が止まる。
 const REAP_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -210,6 +188,26 @@ fn from_cli(e: &CliError) -> LaunchError {
 }
 
 impl ServiceLauncher for ProductionServiceLauncher {
+    /// 1 サービスを `create` → `start` の順に子プロセスで起動する。契約（`ServiceLauncher` の契約への対応）:
+    /// - (a) サービス名は `Preparer` が `ServiceContainerId::derive` で検証済み。子へは `--` の後ろの ID 1 要素だけを渡す。
+    /// - (b) create に成功した時点で [`Ledger`](super::observe::Ledger) へ記録する（前回の残骸を返さない）。
+    /// - (c) 期限（REPAIR-5）: `create` は展開の期限 + 30 秒、`start` は supervisor の受信期限 + 10 秒。
+    ///   超えたら子を kill して `TIMEOUT`（7）にする。待ちは `try_wait` のポーリングで、子が出力の書き込み端を
+    ///   握って止まることはない（stdout は `/dev/null`、stdin も `/dev/null`）。
+    /// - (d) `Service`（`env` に資格情報を含みうる）をエラー・ログに出さない。子の stderr は継承する（子の構造化
+    ///   エラー 1 行がそのまま利用者に見える。子は値を出さない）。
+    /// - (e) pasta: `--pasta-path` / `--pasta-path-search` は、そのサービスが **ユーザー定義名のネットワーク** に付く
+    ///   ときだけ子の `create` の前置きグローバルオプションとして渡す。rootless かどうかの判定と pasta の検証は子の
+    ///   `create` が行う。
+    /// - (f) 親の終了: 子は Linux の `PR_SET_PDEATHSIG`（SIGKILL）を `sys::bind_child_to_parent_lifetime` で設定して起動する。
+    ///   親 CLI が SIGTERM・SIGHUP・SIGKILL で終わると、待ち中の `create` / `start` の子も止まる（親がシグナルで終わる経路
+    ///   は `signals` のハンドラが再送で終了させる）。停止するのは直接の子 1 段で、`start` が起動した supervisor は
+    ///   別プロセスグループのため影響を受けず続く。
+    ///
+    /// 子の終了コードは ERR-2 の表で `ErrorCode` へ戻し、`LaunchError` に終了コードとして運ぶ（`up` の終了コードに
+    /// 反映される）。シグナルで終わった子は `INTERNAL`。
+    /// 残余: `create` の後に `start` が失敗しても作ったコンテナは消さない（`up` はロールバックしない。`down` の責務）。
+    /// 期限で kill した `create` が展開途中の rootfs を残しうる（回収手順は `docs/design/stack-up-wiring.md`）。
     fn launch(&mut self, request: &LaunchRequest<'_>) -> Result<LaunchedService, LaunchError> {
         let service = request.service();
         let Some(p) = self.prepared.get(service) else {
@@ -429,7 +427,7 @@ image = "example/db:1"
         prepared(project, name)
     }
 
-    /// STACK-8・SUP-1・#4638: 依存順（db → web）に `create`・`start` を子プロセスで呼び、argv の列が具体値で一致する。
+    /// STACK-8・SUP-1: 依存順（db → web）に `create`・`start` を子プロセスで呼び、argv の列が具体値で一致する。
     /// pasta のフラグはユーザー定義ネットワークに付く web の `create` にだけ前置される。
     #[test]
     fn stack8_4638_launcher_runs_create_then_start_in_dependency_order() {
@@ -459,7 +457,7 @@ image = "example/db:1"
         );
     }
 
-    /// ERR-2・STACK-8・#4638: 子の `create` の終了コード 3（NOT_FOUND）で以降は呼ばれず、`up` の終了コードに運ばれる。
+    /// ERR-2・STACK-8: 子の `create` の終了コード 3（NOT_FOUND）で以降は呼ばれず、`up` の終了コードに運ばれる。
     #[test]
     fn err2_4638_child_exit_code_is_carried_and_stops_the_rest() {
         let o = drive(
@@ -472,7 +470,7 @@ image = "example/db:1"
         assert!(o.calls[0].contains("create"), "{:?}", o.calls);
     }
 
-    /// REPAIR-5・#4638: 期限を過ぎた子は kill され、`TIMEOUT`（7）で失敗する（ハングしない）。
+    /// REPAIR-5: 期限を過ぎた子は kill され、`TIMEOUT`（7）で失敗する（ハングしない）。
     #[test]
     fn repair5_4638_child_past_its_deadline_is_killed_with_timeout() {
         let started = Instant::now();
@@ -489,7 +487,8 @@ image = "example/db:1"
         assert_eq!(o.result, Err(("SERVICE_LAUNCH_FAILED".to_owned(), 1)));
     }
 
-    /// REPAIR-5・#4734: 親の終了に追従する設定つきでも子は起動でき、通常の終了コードを返す（設定の失敗は spawn の失敗になる）。
+    /// REPAIR-5: 親の終了に追従する設定つきでも子は起動でき、通常の終了コードを返す（設定の失敗は spawn の
+    /// 失敗になる）。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair5_4734_child_bound_to_parent_lifetime_still_runs() {

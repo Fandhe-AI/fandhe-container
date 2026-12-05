@@ -1,4 +1,4 @@
-//! `kill <id> [<signal>]` のシグナル指定の解釈（CLI-1・TASK-79 追補・#1902）。
+//! `kill <id> [<signal>]` のシグナル指定の解釈（CLI-1・TASK-79）。
 //!
 //! `commands::stop_delete::build_kill_request` が呼ぶ純粋関数だけを置く（ファイルにも環境にも触れず、3 OS で同じ結果になる）。
 //!

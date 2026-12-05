@@ -1,27 +1,28 @@
 //! `start` の実処理: supervisor の bin を起動し、結果の 1 行を期限付きで受け取る adapter
-//! （TASK-79 追補・#1718・#2434・CLI-1・CORE-1・SUP-1・REPAIR-2・REPAIR-3・REPAIR-5・ERR-1・ERR-2・MS-6）。
+//! （TASK-79 追補・CLI-1・CORE-1・SUP-1・REPAIR-2・REPAIR-3・REPAIR-5・ERR-1・ERR-2・MS-6）。
 //!
 //! `create_start::run_start` から呼ばれる薄い層である。起動の実装（契約の argv・環境・stdio・委譲 scope〔`systemd-run`〕・
 //! 受信期限 58.9 秒・報告の復号・事前検査）は `fandhe_container_supervisor::start_client` にあり、plugin-cri の `start` と
-//! 共有するため CLI の private 実装から移した（#2434・REPAIR-1）。契約・期限・待機中のシグナルの扱い・未実装の一覧は
-//! 移設先の module doc を参照する。外部から見える挙動（終了コード・文言・期限）は移設前と変えない。
+//! 共有する（REPAIR-1）。契約・期限・待機中のシグナルの扱い・未実装の一覧は、その module doc を参照する。
 //!
-//! 権限モデルの選択（#2442・SUP-14）: 非 root で実体の隣に信頼できる `fandhe-container-launcher` があれば rootful のインストールと
-//! みなしてランチャー経由で起動する（`process_group(0)` なし・pty なし）。無ければ従来の直接経路（rootless）。uid 0 はランチャーの
-//! 前提（呼び出し元は非 root）に反し、`RootfulHostRoot` は #2241 の決定どおり `PERMISSION_DENIED` で恒久拒否。規則は共有クライアント側にある。
+//! 権限モデルの選択（SUP-14）: 非 root で実体の隣に信頼できる `fandhe-container-launcher` があれば rootful のインストール
+//! とみなしてランチャー経由で起動する（`process_group(0)` なし・pty なし）。無ければ直接経路（rootless）。
+//! uid 0 はランチャーの前提（呼び出し元は非 root）に反し、`RootfulHostRoot` は `PERMISSION_DENIED` で恒久拒否。
+//! 規則は共有クライアント側にある。
 //!
-//! `--audit-policy`(SEC-4・#2761): CLI の `start --audit-policy <best-effort|strict>` を検証した値を、指定されたときだけ
-//! supervisor の argv へ渡す(未指定は supervisor の既定 best-effort)。restart の再 launch は supervisor が start で受けた値を使う。
+//! `--audit-policy`（SEC-4）: CLI の `start --audit-policy <best-effort|strict>` を検証した値を、指定されたときだけ supervisor の argv
+//! へ渡す（未指定は supervisor の既定 best-effort）。restart の再 launch は supervisor が start で受けた値を使う。
 //!
 //! CLI に残す責務:
-//! - 実行ファイルの基準: CLI 自身の実体パス（`current_exe()`）と同じディレクトリの固定名 `fandhe-container-supervisor`
-//!   （`PATH` 探索・環境変数・引数による上書きは作らない。#2068・SUP-14）。
-//! - `start` で状態を書かない（#1541）。supervisor は CLI より長く生きるため、戻りの `Child` は wait も kill もせず drop する。
-//! - 試験専用 feature `start-test-support` のときだけ、環境変数 `FANDHE_CONTAINER_TEST_SYSTEMD_RUN`（絶対パス）で
-//!   systemd-run の解決を差し替えられる（所有者の検証だけを飛ばす。他の検査は飛ばさない）。本番のビルドにはこの環境変数を
-//!   読むコードが存在せず、最適化ビルドで feature を有効にするとコンパイルが止まる（`lib.rs`）。
-//! - 試験専用 feature `start-status-test-support` のときだけ、環境変数 `FANDHE_CONTAINER_TEST_PROC_STATUS_FILE`（ファイルのパス）の
-//!   内容を `/proc/self/status` の代わりに使える（uid 0 の恒久拒否 SEC-5・#4709 の試験用。systemd-run の解決は本番と同じ）。
+//! - 実行ファイルの基準: CLI 自身の実体パス（`current_exe()`）と同じディレクトリの固定名 `fandhe-container-supervisor`（`PATH`
+//!   探索・環境変数・引数による上書きは作らない。SUP-14）。
+//! - `start` で状態を書かない。supervisor は CLI より長く生きるため、戻りの `Child` は wait も kill もせず drop する。
+//! - 試験専用 feature `start-test-support` のときだけ、環境変数 `FANDHE_CONTAINER_TEST_SYSTEMD_RUN`（絶対パス）
+//!   で systemd-run の解決を差し替えられる（所有者の検証だけを飛ばす。他の検査は飛ばさない）。
+//!   本番のビルドにはこの環境変数を読むコードが存在せず、最適化ビルドで feature を有効にするとコンパイルが
+//!   止まる（`lib.rs`）。
+//! - 試験専用 feature `start-status-test-support` のときだけ、環境変数 `FANDHE_CONTAINER_TEST_PROC_STATUS_FILE`（ファイルのパス）
+//!   の内容を `/proc/self/status` の代わりに使える（uid 0 の恒久拒否 SEC-5 の試験用。systemd-run の解決は本番と同じ）。
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -75,7 +76,7 @@ pub(super) fn start_via_supervisor(
 }
 
 /// 試験専用: `/proc/self/status` の代わりに内容を読むファイルを指す環境変数（feature `start-status-test-support` のときだけ読む。
-/// SEC-5・#4709: uid 0 の拒否を非 root の CI で実バイナリ越しに通す）。
+/// SEC-5: uid 0 の拒否を非 root の CI で実バイナリ越しに通す）。
 #[cfg(feature = "start-status-test-support")]
 const TEST_PROC_STATUS_FILE_ENV: &str = "FANDHE_CONTAINER_TEST_PROC_STATUS_FILE";
 
@@ -90,7 +91,7 @@ fn resolve_launch(cli_exe: &Path) -> Result<SupervisorLaunch, OciRuntimeError> {
     SupervisorLaunch::resolve_beside_with(cli_exe, locate)
 }
 
-/// 試験専用: 権限検査へ渡す status の本文を決める（SEC-5・#4709）。
+/// 試験専用: 権限検査へ渡す status の本文を決める（SEC-5）。
 ///
 /// 先に実プロセスの `/proc/self/status` を見る。実際の uid に 0 が含まれる・読めない・壊れているときは、その実の本文を
 /// そのまま返し、通常経路と同じ拒否（PERMISSION_DENIED / FAILED_PRECONDITION）になる。実の uid が全部非 0 のときだけ
@@ -103,7 +104,7 @@ fn status_with_injection(injected: &Path) -> Option<String> {
     })
 }
 
-/// 実の status を先に見る（SEC-5・#4709）。実の uid に 0 がある・読めない・壊れているときは実の本文（または `None`）を
+/// 実の status を先に見る（SEC-5）。実の uid に 0 がある・読めない・壊れているときは実の本文（または `None`）を
 /// そのまま返し、注入は読まない（通常経路と同じ拒否・失敗になる）。実が rootless のときだけ注入の内容を返す。
 /// 注入は拒否を足す用途に限り、実の拒否を外せない。
 #[cfg(feature = "start-status-test-support")]
@@ -154,7 +155,7 @@ mod status_injection_tests {
         )
     }
 
-    /// SEC-5・REPAIR-12・#4709: 実の uid に 0 がある・読めないときは注入を読まず実の本文（`None`）を返す。
+    /// SEC-5・REPAIR-12: 実の uid に 0 がある・読めないときは注入を読まず実の本文（`None`）を返す。
     /// 実が rootless のときだけ注入の内容を使う（注入で実の rootful の拒否を外せない）。
     #[test]
     fn sec5_4709_real_rootful_or_unreadable_status_wins_over_injection() {

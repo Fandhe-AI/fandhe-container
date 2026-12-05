@@ -4,10 +4,10 @@
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! 提供機能は [`open_file_beneath`] と [`flush_file_buffers`]。
-//! - [`flush_file_buffers`]: `crate::barrier` の Windows の代替フラッシュ（IO-2・IO-3・TASK-15.3）が、
+//! - [`flush_file_buffers`] は `crate::barrier` の Windows の代替フラッシュ（IO-2・IO-3・TASK-15.3）が、
 //!   ファイル・ディレクトリのハンドルに `FlushFileBuffers` を明示的に発行するために使う
 //!   （std の `File::sync_all` の実装に依存しない）。
-//! - [`open_file_beneath`]: `crate::writeback::AppendFileSink::open_in`（IO-2・IO-3・TASK-15.3）が、
+//! - [`open_file_beneath`] は `crate::writeback::AppendFileSink::open_in`（IO-2・IO-3・TASK-15.3）が、
 //!   書き込み先のファイルを「先に開いたディレクトリハンドル相対」で開くために `NtCreateFile`
 //!   （`OBJECT_ATTRIBUTES.RootDirectory`）を呼ぶ。パスを再解決しないため、sink が同期する親
 //!   ディレクトリハンドルがファイルを開いたディレクトリそのものであることを、識別子の比較

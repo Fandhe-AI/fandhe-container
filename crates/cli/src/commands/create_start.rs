@@ -1,44 +1,16 @@
 //! `create` / `start` コマンド本体（Linux は plugin を介さず core を直接呼ぶ。TASK-79.2.1・CLI-1・MS-6）。
 //!
 //! `commands::run` が argv を解析した後に [`run_create`] / [`run_start`] を呼ぶ。`create` の実処理は core の
-//! `oci_runtime::create`（OCI-4・TASK-29）へ委ね、入力の意味検証（ID の文字種・bundle の絶対パス）も
-//! core の型と関数を唯一の判定とする。`start` は core を呼ばず、supervisor の bin を起動して結果の 1 行を
-//! 期限付きで受け取る（`supervisor_start` module。#1718・#1314 の配置 1-A）。CLI は `start` で状態を書かない。
-//! `--bundle` 自体やその祖先が symlink でも create は受理し、渡されたパスのまま状態へ保存する
-//! （canonicalize しない）。bundle までの経路の symlink は supervisor 側の start が起動前に検査して拒否する（SEC-1）。
-//! 依存（状態ストア・計測器）は [`Runtime`] で注入できるようにし、単体テストではフェイクを差せる。
+//! `oci_runtime::create`（OCI-4・TASK-29）へ委ね、入力の意味検証（ID の文字種・bundle の絶対パス）も core の型と関数を
+//! 唯一の判定とする。`start` は core を呼ばず、supervisor の bin を起動して結果の 1 行を期限付きで受け取る
+//! （`supervisor_start` module）。CLI は `start` で状態を書かない。
+//! `--bundle` やその祖先が symlink でも create は受理し、渡されたパスのまま状態へ保存する（canonicalize しない）。
+//! bundle までの経路の symlink は supervisor 側の start が起動前に検査して拒否する（SEC-1）。
+//! 依存（状態ストア・計測器）は [`Runtime`] で注入でき、単体テストではフェイクを差せる。
 //!
-//! `create` は config の `mounts[].destination` の拒否を、状態ルートの `@audit.log` へ mount 層で記録する
-//! （core の `create_audited` / `create_with_image_audited`。SEC-4・OCI-4・#2480。Linux のみ。非 Linux は
-//! `open_store` が先に失敗するため到達しない）。
-//!
-//! `create` は core を呼ぶ前に、同じ ID の前のインスタンスが残したコンテナログを best effort で回収する
-//! （`reclaim_stale_container_log`。`delete` の待ちを超えて残った分。#2698・SUP-7・CLI-1）。本体は plugin-cri の
-//! `CreateContainer` と共有する supervisor の `logs::reclaim_stale_container_logs`（#2760）。ID を再利用しない
-//! CRI 側の残りは plugin-cri の起動時の走査で回収し、それでも残るものは手動で消す（`docs/setup/container-log-recovery.md`）。
-//!
-//! 未実装・簡易実装（REPAIR-3）:
-//! - `--image-root <abs> --image <sha256:digest|name[:tag]>` つきの `create` は core の `create_with_image` を呼び、イメージ参照（OCI-7）を
-//!   `image_refs::StoreImageRefs` で登録・確定する（#2315）。レイヤーの展開は `--unpack` のときだけ行う（opt-in。本番の展開器は
-//!   `image_unpack::StoreImageRootfsUnpacker`・#2377。付けないときは bundle の rootfs が展開済みの前提。`--unpack` で既存の rootfs が
-//!   あれば `ALREADY_EXISTS`）。rootless の user namespace 内の展開は #482・#2792、CRI・plugin 経由の配線は #2791 で未実装。
-//!   manifest の在庫は永続化済み（#2380）だが、在庫を埋める経路は cri の `OciImagePuller::pull` に配線済み（#2539）で、同じ root を
-//!   `--image-root` に渡せば `register` が成功する。本番の `PullImage` へは plugin-cri の ImageService（#2592）から届く。
-//!   pull していない root では在庫が空のため `register` は `NOT_FOUND` になる。
-//!   `--image` の判別規則（digest かタグ参照か）と解決・付け替えの扱いは `image_refs` module の doc（#2496）。
-//!   core 呼び出しの前に同じ参照キーの残骸（状態の無い参照）を回収し（契機 A）、呼び出し全体を create ゲートの共有で包む
-//!   （`ref_reconcile`・`docs/design/container-ref-reconcile.md`。#2495）。
-//! - 本番入口の `start` は、状態ストアで ID の存在を確かめた後、CLI の実体と同じディレクトリの
-//!   `fandhe-container-supervisor` を起動して結果を受け取る（`supervisor_start` module の doc に契約・期限・
-//!   未実装範囲を書く）。supervisor が core の本番 launcher（#1715・#1819）で起動し、Running の記録は supervisor が行う
-//!   （rootless のみ。実機での通し確認は未実施で #2062）。CLI は状態を書かないので、失敗しても `state.json` は変わらない
-//!   （プロセスのいない Running を CLI は残さない。#1541）。実体の隣に特権ランチャーがあれば rootful のインストールとしてランチャー経由で起動する（#2442。uid 0 の起動は `PERMISSION_DENIED`）。
-//! - 計測（REPAIR-4）のファイル出力は core の `open_flags` が対応するアーキテクチャの Linux のみ（`op_log_file`。対応外は出力しない）。本バイナリを
-//!   setuid / setgid・file capability つきで導入しない前提で、権限分離（TASK-171・SUP-14）で見直す。
-//! - macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4。`plugin_backend` module）。非 Linux では
-//!   `production_runtime` が状態ストアの代わりに plugin の発見・信頼性検証を試み、現状は必ず fail-closed で
-//!   失敗する（macOS は起動と死活確認の後、都度起動の段階 1 の `DetachedLifecycleUnsupported` で止まる。
-//!   設計は docs/design/plugin-backend-wiring.md 4.4、配線は W8・#4705。詳細は `plugin_backend` module・TASK-125）。
+//! - `create` の mount 監査と残ったコンテナログの回収は `run_create` の doc。未実装・簡易実装（REPAIR-3）はイメージつき
+//!   create（#482・#2792・#2791）が `create_container_with_image`、`start`（実機での通し確認は未実施 #2062）が `run_start`、
+//!   計測のファイル出力が `export_ops`、非 Linux（TASK-125・W8・#4705）が `production_runtime` の doc。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -75,7 +47,7 @@ use fandhe_container_supervisor::container_options::store as options_store;
 pub(super) struct Runtime {
     pub(super) store: Box<dyn StateStore>,
     pub(super) recorder: Arc<OpRecorder>,
-    /// create の `mounts[].destination` 拒否の記録先（本番は状態ルートの `@audit.log`。SEC-4・OCI-4・#2480）。
+    /// create の `mounts[].destination` 拒否の記録先（本番は状態ルートの `@audit.log`。SEC-4・OCI-4）。
     /// start / stop / delete は使わない。
     pub(super) audit: Box<dyn AuditSink>,
 }
@@ -94,21 +66,22 @@ pub(super) struct CreateImage {
     pub(super) manifest: ImageManifestDigest,
     /// 参照キーの接頭辞（状態ルートごと。`image_refs::state_scope`。別の状態ルートの同名 ID と混ざらないようにする）。
     pub(super) scope: String,
-    /// 旧版の scope（`--root` の字面から決めたもの。新 scope と同じなら `None`）。残骸の回収だけに使う（#2499・OCI-7）。
+    /// `--root` の字面から決めた別形の scope（新 scope と同じなら `None`）。その scope で登録された残骸の回収だけに
+    /// 使う（OCI-7）。
     pub(super) legacy_scope: Option<String>,
-    /// `--unpack`: 本番の展開器（`image_unpack::StoreImageRootfsUnpacker`）を付けて bundle の rootfs へ展開する（#2377）。
+    /// `--unpack`: 本番の展開器（`image_unpack::StoreImageRootfsUnpacker`）を付けて bundle の rootfs へ展開する。
     pub(super) unpack: bool,
 }
 
 /// 状態ストアを開く前の段階のイメージつき create の入力（`scope` が未確定）。
 ///
-/// 参照キーの接頭辞 `scope` は「開いた状態ストアの `host_state_root()`」から求める（`--root` の表記ゆれ・祖先の
-/// symlink を畳んだ正規パスにするため。#2499 P2-2）。ストアを開く前の `build_create` はこの型を返し、
-/// `run_create` がストアを開いた後に [`PendingImage::bind`] で [`CreateImage`] にする。
+/// 参照キーの接頭辞 `scope` は「開いた状態ストアの `host_state_root()`」から求める（`--root` の表記ゆれ・祖先の symlink
+/// を畳んだ正規パスにするため）。ストアを開く前の `build_create` はこの型を返し、`run_create` がストアを開いた後に
+/// [`PendingImage::bind`] で [`CreateImage`] にする。
 pub(super) struct PendingImage {
     pub(super) store: ImageStore,
     pub(super) manifest: ImageManifestDigest,
-    /// グローバル引数の `--root`（旧 scope の算出用）。
+    /// グローバル引数の `--root`（字面由来の scope の算出用）。
     pub(super) root_override: Option<std::path::PathBuf>,
     /// `--unpack`（`CreateImage::unpack` へ引き継ぐ）。
     pub(super) unpack: bool,
@@ -128,12 +101,20 @@ impl PendingImage {
     }
 }
 
-/// 構築済みの要求で core の `create_with_image` を呼ぶ（OCI-7・#2315）。
+/// 構築済みの要求で core の `create_with_image` を呼ぶ（OCI-7）。
 ///
-/// 参照の登録・確定・失敗時の巻き戻しは core が行う。展開器は `--unpack` のときだけ付ける（#2377。本番の展開器は
-/// `image_unpack::StoreImageRootfsUnpacker`）。付けないときは bundle の rootfs が展開済みの前提（従来の契約）。
-/// 展開器を付けると既存の rootfs は core が `ALREADY_EXISTS` で拒否する。`_pass`（create ゲートの共有）を要求し、未確定参照の回収側が
-/// 進行中の create を見分けられない呼び出しを型で防ぐ（#2495）。
+/// 参照の登録・確定・失敗時の巻き戻しは core が行う。展開器は `--unpack` のときだけ付ける（本番の展開器は
+/// `image_unpack::StoreImageRootfsUnpacker`）。付けないときは bundle の rootfs が展開済みの前提で、展開器を付けると既存の
+/// rootfs は core が `ALREADY_EXISTS` で拒否する。`_pass`（create ゲートの共有）を要求し、未確定参照の回収側が進行中の
+/// create を見分けられない呼び出しを型で防ぐ。
+///
+/// `--image-root <abs> --image <sha256:digest|name[:tag]>` つきの `create` は core の `create_with_image` でイメージ参照（OCI-7）
+/// を `image_refs::StoreImageRefs` に登録・確定する。レイヤーの展開は `--unpack` のときだけ行う（opt-in。
+/// 付けないときは bundle の rootfs が展開済みの前提。`--unpack` で既存の rootfs があれば `ALREADY_EXISTS`）。
+/// rootless の user namespace 内の展開は #482・#2792、CRI・plugin 経由の配線は #2791 で未実装。pull していない root では
+/// 在庫が空のため `register` は `NOT_FOUND` になる。`--image` の判別規則は `image_refs` の doc。core 呼び出しの前に同じ参照
+/// キーの残骸を回収し（契機 A）、呼び出し全体を create ゲートの共有で包む（`ref_reconcile`・
+/// `docs/design/container-ref-reconcile.md`）。
 pub(super) fn create_container_with_image(
     rt: &Runtime,
     image: &CreateImage,
@@ -157,7 +138,7 @@ pub(super) fn create_container_with_image(
     )
 }
 
-/// イメージつき create の本番の流れ（契機 A。`ref_reconcile` の doc・#2495）。
+/// イメージつき create の本番の流れ（契機 A。`ref_reconcile` の doc）。
 ///
 /// 1. 同じ参照キーの残骸（状態の無い参照）を回収する（失敗・保留でも続行。判定は core の `register` に任せる）
 /// 2. create ゲートの共有を取る（取れなければ状態を作る前に失敗。fail-closed）
@@ -168,7 +149,7 @@ pub(super) fn create_container_with_image_reclaiming(
     req: &CreateRequest,
 ) -> Result<StateRecord, OciRuntimeError> {
     // create 時のイメージストア root を状態記録へ残す。`--image-root` を省いた delete が、この記録から参照を解除する
-    // （#2499・OCI-7・CLI-1）。状態を作る前に付けるので、状態の作成と同時に原子的に永続化される。
+    // （OCI-7・CLI-1）。状態を作る前に付けるので、状態の作成と同時に原子的に永続化される。
     let started = Instant::now();
     let req = &match attach_image_root(req, &image.store) {
         Ok(r) => r,
@@ -184,7 +165,7 @@ pub(super) fn create_container_with_image_reclaiming(
         &image.scope,
         req.id(),
     );
-    // 旧版の scope（`--root` の字面から決めたもの）で残った同じ ID の残骸も回収する（#2499・OCI-7）。
+    // `--root` の字面から決めた別形の scope で残った同じ ID の残骸も回収する（OCI-7）。
     if let Some(legacy) = &image.legacy_scope {
         reclaim_stale_ref_recorded(
             &image.store,
@@ -235,7 +216,7 @@ fn build_create(
 /// ID の文字種と bundle の絶対パスを core の型で検証する（相対パスの解決・canonicalize はしない。SEC-1）。
 fn build_create_request(args: &CreateArgs) -> Result<CreateRequest, TraitError> {
     let id = ContainerId::new(args.id.as_str())?;
-    // `--label` は検証して状態記録の annotations へ直接書く(supervisor を通らない。#2713)。
+    // `--label` は検証して状態記録の annotations へ直接書く(supervisor を通らない)。
     let annotations = create_options::labels_of(&args.options)?;
     Ok(CreateRequest::new(id, args.bundle.clone())?.with_annotations(annotations))
 }
@@ -244,7 +225,7 @@ fn build_start_request(args: &StartArgs) -> Result<StartRequest, TraitError> {
     Ok(StartRequest::new(ContainerId::new(args.id.as_str())?))
 }
 
-/// `start --audit-policy` の値を core の固定語彙で検証する(未指定は `None` で、supervisor の既定が効く。SEC-4・#2761)。
+/// `start --audit-policy` の値を core の固定語彙で検証する(未指定は `None` で、supervisor の既定が効く。SEC-4)。
 /// 不正な値は `INVALID_ARGUMENT`(入力値は文言に入らない)。
 fn build_audit_policy(args: &StartArgs) -> Result<Option<AuditCoveragePolicy>, TraitError> {
     args.audit_policy
@@ -253,9 +234,14 @@ fn build_audit_policy(args: &StartArgs) -> Result<Option<AuditCoveragePolicy>, T
         .transpose()
 }
 
-/// 要求を構築し、状態ルートを解決して本番の依存を組む。要求構築が先なので、不正な入力では状態ルートを作らない。
-/// いずれかの失敗は core に到達していないため、ここで `op_name` の失敗として記録する（REPAIR-4）。
+/// 要求を構築し、状態ルートを解決して本番の依存を組む。要求構築が先なので、不正な入力では状態ルートを
+/// 作らない。いずれかの失敗は core に到達していないため、ここで `op_name` の失敗として記録する（REPAIR-4）。
 /// stop / delete（`stop_delete` module）からも呼ばれる。
+///
+/// macOS / Windows は plugin 発見機構経由（TASK-79.4・PLUG-4。TASK-125）。非 Linux では `production_runtime` が状態ストアの
+/// 代わりに plugin の発見・信頼性検証を試み、現状は必ず fail-closed で失敗する（macOS は都度起動の段階 1 の
+/// `DetachedLifecycleUnsupported` で止まる。設計は docs/design/plugin-backend-wiring.md 4.4、配線は W8・#4705。
+/// 詳細は `plugin_backend` module）。
 pub(super) fn production_runtime<R>(
     global: &GlobalArgs,
     recorder: OpRecorder,
@@ -299,7 +285,7 @@ pub(super) fn require_local_backend(global: &GlobalArgs) -> Result<(), TraitErro
 /// これは OS 別のバックエンド振り分けであり OS 固有設定（CLI-2）ではない。setup module は参照しない。
 ///
 /// 状態ルートが無ければ親の下に 0700 で作る副作用がある（core の `FileStateStore::open`）。これは
-/// create / start / stop / delete / list / logs の 6 コマンドで共通で、親は作らない（#1607 E2。理由は
+/// create / start / stop / delete / list / logs の 6 コマンドで共通で、親は作らない（理由は
 /// `list_logs` の module doc）。`list_logs` の破損診断（`find_corrupted`）からも同じ解決で再度呼ばれる。
 #[cfg(target_os = "linux")]
 pub(super) fn open_store(global: &GlobalArgs) -> Result<FileStateStore, TraitError> {
@@ -329,20 +315,19 @@ pub(super) const OP_LOG_ENV: &str = "FANDHE_CONTAINER_OP_LOG";
 
 /// 計測ログの出力先を安全に開く Linux 実装（SEC-1・REPAIR-5）。
 ///
-/// [`export_ops`] から [`open_op_log`] だけが呼ばれる。open フラグの値はアーキテクチャごとに異なるため、
-/// 値は core の `open_flags::NofollowOpenFlags` から得る（SSOT は core の `sys`）。対応外アーキテクチャでは
-/// `NofollowOpenFlags::current()` が `None` を返し、`open_op_log` は何も開かず `None` を返す（計測を出力しない
-/// fail-closed）。macOS・Windows は同じ契約の `op_log_macos`・`op_log_windows` が担う（#4996）。
+/// [`export_ops`] から [`open_op_log`] だけが呼ばれる。open フラグの値はアーキテクチャごとに異なるため core の
+/// `open_flags::NofollowOpenFlags`（SSOT は core の `sys`）から得る。対応外アーキテクチャでは `NofollowOpenFlags::current()` が
+/// `None` を返し、`open_op_log` は何も開かず `None` を返す（計測を出力しない fail-closed）。macOS・Windows は同じ契約の
+/// `op_log_macos`・`op_log_windows` が担う。
 ///
-/// 前提（SEC-1）: 本バイナリを setuid / setgid・file capability つきで導入しない。出力先は環境変数で
-/// 指定でき、検査は「実効 UID から見て差し替えられない経路か」だけを見るため、呼び出し元より高い権限で
-/// 動くと、呼び出し元が本来書けないファイルへ追記させられる。この前提が破られた実行のうち、実 / 実効の
-/// UID・GID の食い違いとして観測できるものは [`unelevated_euid`] で検出して出力を拒否する
-/// （file capability だけが付いた実行は UID・GID に現れないため検出できない）。
-/// 権限分離の方式（TASK-171・SUP-14）が決まったら、この判定と出力先の扱いを見直す。
+/// 前提（SEC-1）: 本バイナリを setuid / setgid・file capability つきで導入しない。出力先は環境変数で指定でき、
+/// 検査は「実効 UID から見て差し替えられない経路か」だけを見るため、呼び出し元より高い権限で動くと、
+/// 呼び出し元が本来書けないファイルへ追記させられる。この前提が破られた実行のうち、実 / 実効の UID・GID の
+/// 食い違いとして観測できるものは [`unelevated_euid`] で検出して出力を拒否する（file capability だけが付いた実行は
+/// UID・GID に現れないため検出できない）。権限分離の方式（TASK-171・SUP-14）が決まったら、この判定と出力先の
+/// 扱いを見直す。
 ///
-/// open フラグは core が SSOT（#1540）。fd 相対の open 処理は意味（既存ファイルの権限の扱い等）が
-/// core の監査ログと異なるため、引き続き cli 側に持つ。
+/// fd 相対の open 処理は意味（既存ファイルの権限の扱い等）が core の監査ログと異なるため、cli 側に持つ。
 #[cfg(target_os = "linux")]
 mod op_log_file {
     use fandhe_container_core::open_flags::NofollowOpenFlags;
@@ -616,7 +601,7 @@ mod op_log_file {
     const OP_LOG_OPEN_ATTEMPTS: u32 = 4;
 }
 
-// macOS・Windows の安全な open（#4996）。OS の呼び出しは各 `crate::sys` のラッパーが持つ。
+// macOS・Windows の安全な open。OS の呼び出しは各 `crate::sys` のラッパーが持つ。
 #[cfg(target_os = "macos")]
 mod op_log_macos;
 #[cfg(windows)]
@@ -650,18 +635,17 @@ const OP_LOG_WRITE_ATTEMPTS: u32 = 4;
 /// 計測スナップショット全体を 1 つのバッファへ組み立て、`w` へ **1 回の `write`** で書く（REPAIR-4）。
 ///
 /// 複数の CLI プロセスが同じ計測ログへ並行に追記しても JSON 行が混ざらないようにするための入口。
-/// core の `OpRecorder::export_json_lines` は 1 行ごとに別々の `write_all` で書く（`write_all` 自体も複数回の write に分かれうる）ため、ファイルへ
-/// 直接渡すと「A の本体 → B の本体 → 改行」の順で 1 行に 2 つの JSON が並びうる。ここではメモリ上の
-/// バッファへ書かせ、全行（LF 終端）を 1 回の write(2) にまとめる。`O_APPEND` で開いた通常ファイルへの
-/// 1 回の write(2) は、追記位置の決定と書き込みを inode ロックの下で一括して行うため、他プロセスの
-/// 追記と行の途中で混ざらない（行単位ではなく 1 回の出力全体が連続する）。プロセス間ロックは使わない
-/// ため、ロック保持者を待って CLI が結果を返せなくなる経路も増えない（REPAIR-5）。
+/// core の `OpRecorder::export_json_lines` は 1 行ごとに別々の `write_all` で書くため、ファイルへ直接渡すと 1 行に 2 つの JSON
+/// が並びうる。ここではメモリ上のバッファへ書かせ、全行（LF 終端）を 1 回の write(2) にまとめる。
+/// `O_APPEND` で開いた通常ファイルへの 1 回の write(2) は、追記位置の決定と書き込みを inode ロックの下で
+/// 一括して行うため、他プロセスの追記と行の途中で混ざらない（1 回の出力全体が連続する）。プロセス間ロックは
+/// 使わないため、ロック保持者を待って CLI が結果を返せなくなる経路も増えない（REPAIR-5）。
 ///
-/// `write_all` は使わない。部分書き込みを残りの write で継ぎ足すと、その間に他プロセスの行が
-/// 入りうるため、書けたバイト数が全体に満たなければ継ぎ足さずに失敗を返す（容量不足・
-/// `RLIMIT_FSIZE` 等。このとき末尾に不完全な行が残りうる。読み手は解析できない行を捨てること）。
-/// 1 バイトも書かれない EINTR だけは [`OP_LOG_WRITE_ATTEMPTS`] 回までやり直す。
-/// 戻り値は書いたバイト数。[`OP_LOG_MAX_BYTES`] を超える出力は 1 バイトも書かずに失敗を返す。
+/// `write_all` は使わない。部分書き込みを残りの write で継ぎ足すと、その間に他プロセスの行が入りうるため、
+/// 書けたバイト数が全体に満たなければ継ぎ足さずに失敗を返す（容量不足・`RLIMIT_FSIZE` 等。
+/// このとき末尾に不完全な行が残りうる。読み手は解析できない行を捨てること）。1 バイトも書かれない EINTR
+/// だけは [`OP_LOG_WRITE_ATTEMPTS`] 回までやり直す。戻り値は書いたバイト数。
+/// [`OP_LOG_MAX_BYTES`] を超える出力は 1 バイトも書かずに失敗を返す。
 fn write_ops_once(recorder: &OpRecorder, w: &mut dyn std::io::Write) -> std::io::Result<usize> {
     use std::io::{Error, ErrorKind};
     let mut buf: Vec<u8> = Vec::new();
@@ -695,11 +679,13 @@ fn write_ops_once(recorder: &OpRecorder, w: &mut dyn std::io::Write) -> std::io:
 
 /// 計測を `path` の通常ファイルへ追記する（best effort。失敗しても終了コード・エラー出力は変えない）。
 ///
-/// open は O_NONBLOCK で行い、通常ファイル以外は拒否して書き込まない（REPAIR-5: 読み手のいない
-/// FIFO 等で CLI が無期限にブロックしない）。書き込みは [`write_ops_once`] による 1 回の write で、
-/// 同じファイルへ並行に追記する他の CLI プロセスと JSON 行が混ざらない（REPAIR-4）。
+/// open は O_NONBLOCK で行い、通常ファイル以外は拒否して書き込まない（REPAIR-5: 読み手のいない FIFO 等で CLI が
+/// 無期限にブロックしない）。書き込みは [`write_ops_once`] による 1 回の write で、同じファイルへ並行に追記する他の
+/// CLI プロセスと JSON 行が混ざらない（REPAIR-4）。記録が 0 件の記録器は書かない（メタ行だけの組を増やさない）。
 ///
-/// 記録が 0 件の記録器は書かない（メタ行だけの組を増やさない。#4996）。
+/// 計測（REPAIR-4）のファイル出力は Linux（core の `open_flags` が対応するアーキテクチャのみ）・macOS・Windows が担い
+/// （`op_log_file` / `op_log_macos` / `op_log_windows`）、対応外は出力しない。本バイナリを setuid / setgid・file capability
+/// つきで導入しない前提で、権限分離（TASK-171・SUP-14）で見直す。
 pub(super) fn export_ops(recorder: &OpRecorder, path: Option<&std::ffi::OsStr>) {
     let Some(path) = path.filter(|p| !p.is_empty()) else {
         return;
@@ -718,7 +704,7 @@ const OPTIONS_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// ID 単位のロックの取得を待つ上限(`OPTIONS_IO_TIMEOUT` より短くし、期限切れを作業スレッド側でも検知する)。
 const OPTIONS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// 書いた起動オプション文書と、create の間保持する ID 単位のロック(#2713・SUP-12)。
+/// 書いた起動オプション文書と、create の間保持する ID 単位のロック(SUP-12)。
 struct PreparedOptions {
     lock: options_store::OptionsLock,
     root: std::path::PathBuf,
@@ -729,7 +715,7 @@ struct PreparedOptions {
 /// 起動オプション文書の I/O を期限つきの作業スレッドで行う（枠の満杯は期限内で待つ）。
 ///
 /// 同時実行枠（プロセス共有）が期限まで空かなかったときは、何も実行していないので期限切れの `TIMEOUT` ではなく
-/// `RESOURCE_EXHAUSTED` を返す（ERR-2・REPAIR-4。#2834）。期限切れ・起動失敗・panic は従来どおり `TIMEOUT`。
+/// `RESOURCE_EXHAUSTED` を返す（ERR-2・REPAIR-4）。期限切れ・起動失敗・panic は `TIMEOUT`。
 pub(super) fn run_options_io<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, TraitError> + Send + 'static,
 ) -> Result<T, TraitError> {
@@ -747,7 +733,7 @@ pub(super) fn run_options_io<T: Send + 'static>(
     }
 }
 
-/// 起動オプション文書を書く前の整理と書き込み(#2713・SUP-12)。ロックと書いた文書の識別(巻き戻し用)を返す。
+/// 起動オプション文書を書く前の整理と書き込み(SUP-12)。ロックと書いた文書の識別(巻き戻し用)を返す。
 ///
 /// ID 単位のロック(`options_store::acquire_lock`)を取り、core の create が終わるまで保持する。同じ ID の並行 `create` /
 /// `delete` が、状態の不在確認と文書の掃除・書き込みの間に割り込んで他方の文書を消すのを防ぐ。
@@ -781,7 +767,7 @@ fn prepare_options_file(
         let lock = options_store::acquire_lock(&job_root, &id, OPTIONS_LOCK_WAIT)?;
         // 同じ ID の状態が既にある(または確認できない)なら拒否する。ここで見送って core の create に任せると、
         // 確認の後に並行 delete が状態を消したとき、世代注釈つきの新しい記録に対応する文書が無い(または前の世代の
-        // 文書が残る)状態で create が成功してしまう(SUP-12・SEC-1・#2713)。
+        // 文書が残る)状態で create が成功してしまう(SUP-12・SEC-1)。
         if !super::stop_delete::id_is_still_deleted(&job_root, &id) {
             return Err(TraitError::new(
                 fandhe_container_core::traits::ErrorCode::AlreadyExists,
@@ -803,7 +789,7 @@ fn prepare_options_file(
     }))
 }
 
-/// 空でない文書に作成世代を付け、同じ値を `req` の annotations(`GENERATION_ANNOTATION`)にも足す(#2713・SEC-1)。
+/// 空でない文書に作成世代を付け、同じ値を `req` の annotations(`GENERATION_ANNOTATION`)にも足す(SEC-1)。
 ///
 /// 文書が空、または状態ルートを持たない backend(文書を書かない経路)では何も変えない。利用者の label が予約キーを
 /// 持っていても、ここで足す値が後勝ちで置き換える。
@@ -850,7 +836,7 @@ fn rollback_options(prepared: PreparedOptions, id: &ContainerId) -> Result<(), T
     })
 }
 
-/// 起動オプション文書を core の create の前に書き、create が失敗したら自分が作った inode だけを消す(#2713・SUP-12)。
+/// 起動オプション文書を core の create の前に書き、create が失敗したら自分が作った inode だけを消す(SUP-12)。
 ///
 /// 文書の準備に失敗したら core の create に入らない(オプションを黙って落とした状態を作らない。fail-closed)。
 /// core に到達しないので、この失敗は create の失敗として 1 回だけ計測する(REPAIR-4)。
@@ -863,7 +849,7 @@ fn create_with_options(
 ) -> Result<StateRecord, OciRuntimeError> {
     let started = Instant::now();
     // 文書を書くときは、作成世代を文書と状態記録の annotations の両方へ同じ値で入れる(supervisor が照合し、同じ ID の
-    // 前のコンテナの残骸を適用しない。#2713・SEC-1)。
+    // 前のコンテナの残骸を適用しない。SEC-1)。
     let (req, document) = match bind_generation(rt, req, document) {
         Ok(pair) => pair,
         Err(e) => {
@@ -898,22 +884,25 @@ fn create_with_options(
 /// 本番入口の `create`。成功時は何も出さない（OCI の create 互換）。
 ///
 /// 要求構築・状態ストア初期化の失敗も操作名 `create` の失敗として計測する（REPAIR-4）。
+/// `create` は config の `mounts[].destination` の拒否を、状態ルートの `@audit.log` へ mount 層で記録する（core の `create_audited` /
+/// `create_with_image_audited`。SEC-4・OCI-4。Linux のみ。非 Linux は `open_store` が先に失敗するため到達しない）。
+/// core を呼ぶ前に、同じ ID の前のインスタンスが残したコンテナログを best effort で回収する（`reclaim_stale_container_log`。
+/// SUP-7・CLI-1。CRI 側の残りの扱いは `docs/setup/container-log-recovery.md`）。
 pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
     let started = Instant::now();
     let recorder = OpRecorder::new();
-    // 定義照合の定義ストア操作(`network.store.open` / `network.store.get`)の記録先(REPAIR-4・NET-6・#3329)。
-    // 本体の記録器は production_runtime が所有するため別に持ち、末尾で同じ出力先へ書く。op ログには
-    // 「本体の組 → 定義照合の組」の最大 2 組(各組が自分のメタ行を持つ)が出る。照合が走らなければ 2 組目は無い。
-    // 統合しない理由と契約は docs/design/network-wiring.md(#3558)。
+    // 定義照合の定義ストア操作(`network.store.open` / `network.store.get`)の記録先(REPAIR-4・NET-6)。本体の記録器は
+    // production_runtime が所有するため別に持ち、末尾で同じ出力先へ書く。op ログには「本体の組 → 定義照合の
+    // 組」の最大 2 組(各組が自分のメタ行を持つ)が出る。統合しない理由と契約は docs/design/network-wiring.md。
     let net_recorder = Arc::new(OpRecorder::new());
     let result = production_runtime(global, recorder, "create", started, || {
-        // ネットワーク関連フラグは状態ストアを開く・イメージストアを開く・env-file を読むより前に検証する(NET-12・#1871)。
+        // ネットワーク関連フラグは状態ストアを開く・イメージストアを開く・env-file を読むより前に検証する(NET-12)。
         let named = super::create_network::check_network_options(
             &args.options.network,
             super::create_network::resolve_publish_privilege,
         )?;
-        // pasta の場所の判定・解決・検証(NET-9・#3199)。形式の不正より後、`UNIMPLEMENTED` より前。
-        // ユーザー定義名の定義は、インストールの種別の判定の後・pasta の解決の前に、何も作らずに照合する(D2・#3329)。
+        // pasta の場所の判定・解決・検証(NET-9)。形式の不正より後、`UNIMPLEMENTED` より前。
+        // ユーザー定義名の定義は、インストールの種別の判定の後・pasta の解決の前に、何も作らずに照合する(D2)。
         let pasta = super::create_pasta::resolve_for_create(global, named.as_ref(), |name| {
             super::create_network::require_named_definition(
                 global,
@@ -928,13 +917,13 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
             cfg!(target_os = "linux"),
         )?;
         let (req, image) = build_create(global, args)?;
-        // 起動オプション(ulimit・env 等)の意味検証と `--env-file` の読み取りは core に入る前に行う(#2713)。
+        // 起動オプション(ulimit・env 等)の意味検証と `--env-file` の読み取りは core に入る前に行う。
         let document = create_options::document_of(&args.options, pasta.as_ref())?;
         Ok((req, image, document, named))
     })
     .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Create, e))
     .and_then(|(rt, (req, pending, document, named))| {
-        // 参照キーの scope は開いた状態ストアから求める（表記ゆれを畳んだ正規パス。#2499）。
+        // 参照キーの scope は開いた状態ストアから求める（表記ゆれを畳んだ正規パス）。
         let image = match pending.map(|p| p.bind(rt.store.as_ref())).transpose() {
             Ok(i) => i,
             Err(e) => {
@@ -955,7 +944,7 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
                 Err(e)
             }
             // ユーザー定義名のときは、2 回目の定義照合から状態記録の作成までを全体の共有ロックの下で行い、
-            // その間の `network rm` を待たせる(D10・#3550)。ロックの中は FCOPT1 の書き込みと core の create だけ。
+            // その間の `network rm` を待たせる(D10)。ロックの中は FCOPT1 の書き込みと core の create だけ。
             Ok(()) => match (named.as_ref(), rt.store.host_state_root()) {
                 (Some(name), Some(root)) => super::create_network::with_named_definition_held(
                     root,
@@ -982,7 +971,7 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
         export_ops(&rt.recorder, std::env::var_os(OP_LOG_ENV).as_deref());
         r
     });
-    // 2 組目(定義照合)。空なら出さない。本体の組の後に 1 回の write で追記する(#3558)。
+    // 2 組目(定義照合)。空なら出さない。本体の組の後に 1 回の write で追記する。
     if !net_recorder.snapshot().is_empty() {
         export_ops(&net_recorder, std::env::var_os(OP_LOG_ENV).as_deref());
     }
@@ -992,18 +981,18 @@ pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
     }
 }
 
-/// 同じ ID の前のインスタンスが残したコンテナログを、core の create の前に回収する（#2698・SUP-7・CLI-1・REPAIR-4）。
+/// 同じ ID の前のインスタンスが残したコンテナログを、core の create の前に回収する（SUP-7・CLI-1・REPAIR-4）。
 ///
-/// `delete` はコンテナログの sink 閉鎖を最大 10 秒しか待たないため、supervisor の terminate がそれを超えるとログが残る。
-/// 残りは同じ ID の `create` で消す（そうしないと新しいインスタンスの sink が既存の `<id>.log` を世代へ退避し、
-/// 古い出力が新しい世代に混ざる）。待たずに 1 回だけ試す（create を遅らせない。上限は
-/// `CONTAINER_LOG_REMOVE_TIMEOUT`）。古い supervisor がまだ sink を持つ（ロックが取れない）ときは何も消さない。
-/// 回収が期限切れ（`Timeout`。I/O 停止等で作業スレッドが残り得る）のときは、残った作業スレッドを抱えたまま
+/// `delete` は sink 閉鎖を最大 10 秒しか待たず、supervisor の terminate がそれを超えるとログが残る。
+/// 消さないと新しいインスタンスの sink が既存の `<id>.log` を世代へ退避し、古い出力が新しい世代に混ざる。
+/// 待たずに 1 回だけ試し（上限は `CONTAINER_LOG_REMOVE_TIMEOUT`）、古い supervisor がまだ sink を持つ
+/// （ロックが取れない）ときは何も消さない。best effort で create の成否・stderr は変えない。
+/// 期限切れ（`Timeout`。I/O 停止等で作業スレッドが残り得る）のときは、残った作業スレッドを抱えたまま
 /// 後続の監査記録（`FileAuditSink` は単一スレッド前提の fork を要する。SEC-4）へ進まないよう、core を呼ばずに
 /// `TIMEOUT` で create を失敗させる（fail-closed。分離違反の監査記録を失わない）。作業スレッドは CLI の終了で消え、
-/// guard は削除直前にロック保持中で評価されるため、後から別インスタンスのログを消すことはない。
-/// guard は `stop_delete::id_is_still_deleted`（ロック保持中に状態の不在を確認）で、同じ ID が既にあるときは消さず、
-/// 続く core の create が `ALREADY_EXISTS` を返す。best effort で create の成否・stderr は変えない。
+/// guard は削除直前にロック保持中で評価されるため、後から別インスタンスのログを消さない。guard は
+/// `stop_delete::id_is_still_deleted`（ロック保持中に状態の不在を確認）で、同じ ID が既にあるときは消さず、
+/// 続く core の create が `ALREADY_EXISTS` を返す。
 /// 観測は op 名 `container_log_reclaim`（1 件以上消した Success、エラーの Failure）。0 件は記録しない。
 fn reclaim_stale_container_log(
     store: &dyn StateStore,
@@ -1017,7 +1006,7 @@ fn reclaim_stale_container_log(
     let started = Instant::now();
     let guard_root = root.to_path_buf();
     let guard_id = id.clone();
-    // 回収の本体は plugin-cri の `CreateContainer` と共有する（#2760・REPAIR-1）。ここは計上と期限切れの写像だけを持つ。
+    // 回収の本体は plugin-cri の `CreateContainer` と共有する（REPAIR-1）。ここは計上と期限切れの写像だけを持つ。
     let (outcome, timed_out) = match reclaim_stale_container_logs(root, id, move || {
         super::stop_delete::id_is_still_deleted(&guard_root, &guard_id)
     }) {
@@ -1032,7 +1021,7 @@ fn reclaim_stale_container_log(
     reclaim_timeout_result(timed_out)
 }
 
-/// 回収の期限切れを create の失敗へ写す（残った作業スレッドを抱えたまま監査記録へ進まない。SEC-4・#2698）。
+/// 回収の期限切れを create の失敗へ写す（残った作業スレッドを抱えたまま監査記録へ進まない。SEC-4）。
 fn reclaim_timeout_result(timed_out: bool) -> Result<(), OciRuntimeError> {
     if timed_out {
         return Err(OciRuntimeError::new(
@@ -1046,10 +1035,16 @@ fn reclaim_timeout_result(timed_out: bool) -> Result<(), OciRuntimeError> {
 
 /// 本番入口の `start`。成功時は何も出さない（OCI の start 互換）。
 ///
-/// 要求を構築して状態ストアで ID の存在を確かめ（不在は `NOT_FOUND`。spawn しない）、ストアを閉じてから
-/// supervisor を起動する（`supervisor_start::start_via_supervisor`）。状態の正否の判定（Created か等）は
-/// supervisor の手順に任せ、CLI は二重に持たない。core の `start` はこのプロセスで呼ばれなくなったため、
-/// 計測（REPAIR-4）は CLI が操作名 `start` の成功・失敗と経過時間を 1 回記録する。
+/// `start` は、状態ストアで ID の存在を確かめた後、CLI の実体と同じディレクトリの `fandhe-container-supervisor` を
+/// 起動して結果を受け取る（契約・期限・未実装範囲は `supervisor_start` の doc）。Running の記録は supervisor が行い
+/// （rootless のみ。実機での通し確認は未実施で #2062）、CLI は状態を書かないので失敗しても `state.json` は変わらない。
+/// 実体の隣に特権ランチャーがあれば rootful のインストールとしてランチャー経由で起動する（uid 0 の起動は
+/// `PERMISSION_DENIED`）。
+///
+/// 要求を構築して状態ストアで ID の存在を確かめ（不在は `NOT_FOUND`。spawn しない）、ストアを閉じてから supervisor を
+/// 起動する（`supervisor_start::start_via_supervisor`）。状態の正否の判定（Created か等）は supervisor の手順に任せ、
+/// CLI は二重に持たない。core の `start` はこのプロセスで呼ばれなくなったため、計測（REPAIR-4）は CLI が
+/// 操作名 `start` の成功・失敗と経過時間を 1 回記録する。
 pub(super) fn run_start(global: &GlobalArgs, args: &StartArgs) -> CliExit {
     let started = Instant::now();
     let recorder = OpRecorder::new();
@@ -1191,7 +1186,7 @@ mod tests {
         assert_eq!(req.bundle(), bundle.as_path());
     }
 
-    /// REPAIR-4・CLI-1: 計測は指定ファイルへ JSON Lines で追記され、未指定なら何も書かない（3 OS。#4996）。
+    /// REPAIR-4・CLI-1: 計測は指定ファイルへ JSON Lines で追記され、未指定なら何も書かない（3 OS）。
     #[cfg(any(
         all(
             target_os = "linux",
@@ -1224,7 +1219,7 @@ mod tests {
         assert!(lines[1].contains("\"op_stats_meta\""));
     }
 
-    /// REPAIR-4: 記録が 0 件の記録器は、出力先を指定してもファイルを作らない（メタ行だけの組を増やさない。#4996）。
+    /// REPAIR-4: 記録が 0 件の記録器は、出力先を指定してもファイルを作らない（メタ行だけの組を増やさない）。
     #[test]
     fn repair4_export_ops_skips_empty_recorder() {
         let rec = OpRecorder::new();
@@ -1825,7 +1820,7 @@ mod tests {
         }
     }
 
-    /// OCI-7・CLI-1: 非 Linux ではタグ参照でもローカルストアを開かず、plugin 解決の拒否に到達する（#2496）。
+    /// OCI-7・CLI-1: 非 Linux ではタグ参照でもローカルストアを開かず、plugin 解決の拒否に到達する。
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn oci7_build_create_non_linux_tag_ref_reaches_plugin_refusal() {
@@ -1962,7 +1957,7 @@ mod tests {
             }
         }
 
-        /// SUP-12・CLI-1・SEC-1(#2713): create は label を状態記録へ書き、起動オプション文書を 0600 で
+        /// SUP-12・CLI-1・SEC-1: create は label を状態記録へ書き、起動オプション文書を 0600 で
         /// 状態ルート配下へ書く。同じ ID の再 create は `ALREADY_EXISTS` で、既存の文書は壊れない。
         #[test]
         fn sup12_create_writes_options_document_and_labels() {
@@ -1982,7 +1977,7 @@ mod tests {
                 std::fs::metadata(&path).expect("meta").mode() & 0o777,
                 0o600
             );
-            // 文書と状態記録の annotations は同じ作成世代を持つ(supervisor が照合する。#2713・SEC-1)。
+            // 文書と状態記録の annotations は同じ作成世代を持つ(supervisor が照合する。SEC-1)。
             let written = options_store::read(&root, &id)
                 .expect("read")
                 .expect("document");
@@ -1993,9 +1988,9 @@ mod tests {
             assert_eq!(generation.len(), 32);
             assert_eq!(written.generation(), Some(generation));
             assert_eq!(written.env(), doc.env());
-            // `--cap-drop` も文書に載り、supervisor 側の復号で同じ集合になる(CLI-1・SEC-1・#2775)。
+            // `--cap-drop` も文書に載り、supervisor 側の復号で同じ集合になる(CLI-1・SEC-1)。
             assert_eq!(written.cap_drop(), ["chown", "CAP_NET_RAW"]);
-            // `--read-only` も文書に載る(CLI-1・SUP-12・#2828)。
+            // `--read-only` も文書に載る(CLI-1・SUP-12)。
             assert!(written.read_only());
             let before = std::fs::read(&path).expect("bytes");
             let e = create_with_options(&rt, &req, None, &doc).expect_err("dup");
@@ -2003,7 +1998,7 @@ mod tests {
             assert_eq!(std::fs::read(&path).expect("bytes"), before);
         }
 
-        /// SUP-12・CLI-1(#2713): core の create が失敗したら、書いた文書を残さない。
+        /// SUP-12・CLI-1: core の create が失敗したら、書いた文書を残さない。
         #[test]
         fn sup12_create_failure_rolls_back_options_document() {
             let base = TmpDir::new("optsfail");
@@ -2019,7 +2014,7 @@ mod tests {
             assert!(!path.exists(), "the document must be rolled back");
         }
 
-        /// SUP-12・REPAIR-4(#2713): 文書の準備が失敗したら core に入らず、失敗を 1 回だけ計測し、状態を作らない。
+        /// SUP-12・REPAIR-4: 文書の準備が失敗したら core に入らず、失敗を 1 回だけ計測し、状態を作らない。
         #[test]
         fn repair4_options_prepare_failure_is_recorded_once_and_creates_no_state() {
             let base = TmpDir::new("optsprep");
@@ -2045,7 +2040,7 @@ mod tests {
             );
         }
 
-        /// SUP-12(#2713): 指定が空でも、状態の無い残骸の文書は create が掃除する(前のコンテナの設定が効かない)。
+        /// SUP-12: 指定が空でも、状態の無い残骸の文書は create が掃除する(前のコンテナの設定が効かない)。
         #[test]
         fn sup12_create_clears_stale_options_document() {
             let base = TmpDir::new("optsstale");
@@ -2069,7 +2064,7 @@ mod tests {
                 image: None,
             };
             let req = build_create_request(&args).expect("req");
-            // Linux の `document_of` は既定の `network none` を必ず書く(#1873)ので、空の文書は直接作る。
+            // Linux の `document_of` は既定の `network none` を必ず書くので、空の文書は直接作る。
             let doc = ContainerOptionsDocument::default();
             assert!(doc.is_empty());
             create_with_options(&rt, &req, None, &doc).expect("create");
@@ -2120,7 +2115,7 @@ mod tests {
             root
         }
 
-        /// OCI-7・CLI-1: 存在しないタグは NOT_FOUND と固定文言で、入力もパスも含まない（#2496）。
+        /// OCI-7・CLI-1: 存在しないタグは NOT_FOUND と固定文言で、入力もパスも含まない。
         #[test]
         fn oci7_build_create_unknown_tag_is_not_found() {
             let base = TmpDir::new("tag-nf");
@@ -2136,7 +2131,7 @@ mod tests {
             assert!(!e.message().contains(root.to_string_lossy().as_ref()));
         }
 
-        /// OCI-7・CLI-1: タグを解決したあとに付け替えられても、create は解決した digest で参照を登録する（#2496）。
+        /// OCI-7・CLI-1: タグを解決したあとに付け替えられても、create は解決した digest で参照を登録する。
         #[test]
         fn oci7_create_with_tag_registers_resolved_digest_despite_retag() {
             use fandhe_container_oci::image_management::{ImageTagSource, TagKey};
@@ -2338,7 +2333,7 @@ mod tests {
         }
     }
 }
-/// 同じ ID の create 前の残りログ回収（#2698・SUP-7・CLI-1・REPAIR-4）の試験。ディレクトリ 0700 を前提にするため Linux のみ。
+/// 同じ ID の create 前の残りログ回収（SUP-7・CLI-1・REPAIR-4）の試験。ディレクトリ 0700 を前提にするため Linux のみ。
 #[cfg(all(test, target_os = "linux"))]
 mod reclaim_tests {
     use super::*;
@@ -2435,7 +2430,7 @@ mod reclaim_tests {
         assert_eq!(stats(&rec), None);
     }
 
-    /// 回収が期限切れなら create は core を呼ばず TIMEOUT で失敗する（SEC-4・SUP-7・#2698）。
+    /// 回収が期限切れなら create は core を呼ばず TIMEOUT で失敗する（SEC-4・SUP-7）。
     #[test]
     fn sup7_cli1_create_reclaim_timeout_fails_create_before_core() {
         assert!(reclaim_timeout_result(false).is_ok());

@@ -1,50 +1,14 @@
-//! `create` の `--network`・`--add-host`・`--dns` の意味検証(NET-12・NET-6・CLI-1・REPAIR-3・#1871)。
+//! `create` の `--network`・`--add-host`・`--dns`・`-p` の意味検証(NET-12・NET-6・NET-9・CLI-1・REPAIR-3)。
 //!
-//! # 役割と呼び出し文脈
+//! `create_start::run_create` が `production_runtime` へ渡す `build` クロージャの**先頭**で [`validate_network_options`] に通す。
+//! 状態ストアを開く・イメージストアを開く・`--env-file` を読むといった副作用より前に不正入力を拒否するため(D2)。
+//! 形式の判定は net の検証関数(`parse_add_hosts`・`parse_ip_addr`・`ResolvConfPlan::for_mode`・`NetworkName::new`・`NetworkChoice::parse`)
+//! を唯一の判定とし(supervisor の `FCOPT1` 再検証と共有。D1・REPAIR-1)、`NetError` の写像も supervisor の `net_error_to_trait` を
+//! 共有する。
 //!
-//! `args::parse_create` が集めた生の文字列([`CreateNetworkArgs`])を、`create_start::run_create` が
-//! `production_runtime` へ渡す `build` クロージャの**先頭**で [`validate_network_options`] に通す。
-//! `production_runtime` は `build` の後に状態ストアを開き(状態ルートが無ければ作る)、`build_create` は
-//! イメージストアを開き `--env-file` を読むため、不正入力の拒否はそれらの副作用より前でなければならない(D2)。
-//!
-//! 形式の判定は net の検証関数(`parse_add_hosts`・`parse_ip_addr`・`ResolvConfPlan::for_mode`・
-//! `NetworkName::new`)を唯一の判定とし、CLI は hostname・IP の規則を二重に書かない。
-//! `--network` の分類は net の `NetworkChoice::parse` を唯一の判定とし(supervisor の `FCOPT1` 再検証と共有。D1・REPAIR-1)、
-//! `NetError` の写像も supervisor の `net_error_to_trait` を共有する。
-//!
-//! # 判定順(`INVALID_ARGUMENT` が `UNIMPLEMENTED` に優先する)
-//!
-//! 1. `--network`: `none` / `host` はモード確定。`bridge` / `default` は `INVALID_ARGUMENT`。
-//!    `container:` 始まりは保留(`UNIMPLEMENTED`)。それ以外は `NetworkName::new` で検証し、ユーザー定義名になる。
-//! 2. `--add-host`: `parse_add_hosts` で全件検証(最初の `:` で分割。`name:::1` は (`name`, `::1`))。
-//! 3. `--dns`: 全件を `parse_ip_addr` で検証。モードが `none` / `host` のときは続けて
-//!    `ResolvConfPlan::for_mode` を呼び、none の非 loopback を拒否する。ユーザー定義名のときは supervisor の
-//!    `NetworkOptions::parse` を通し、`--dns` の制約(IPv6・loopback 系の拒否)を作成前に適用する(規則を二重に書かない。#3329)。
-//! 4. `-p` / `--publish`(#3200・NET-9・NET-3): net の `PastaPortForwards::parse_all` で全件を検証する
-//!    (IPv6・範囲・ポート 0・重複・wildcard との重なりは `INVALID_ARGUMENT`)。ユーザー定義名の `--network` と組でなければ
-//!    (指定なし・`none`・`host`・`container:`)モードによらず `INVALID_ARGUMENT`(rootless-network.md 12.15)。
-//!    組であれば権限モデルを解決し、rootful は `UNIMPLEMENTED`(D13 の判断待ち)、解決の失敗は `FAILED_PRECONDITION`。
-//!    解決は `-p` があるときだけ行い、通常の create に stat を増やさない。
-//!
-//! # ユーザー定義名の段(#3199・#3329)
-//!
-//! `--network` がユーザー定義名のとき、手順 1〜4 の後に `create_pasta`(インストールの種別の判定、定義ストアの存在・構成の
-//! 照合 [`require_named_definition`]、`--pasta-path` / `--pasta-path-search` の解決・検証。NET-9)が入る。判定の順は
-//! 「種別(rootful・非 Linux は `UNIMPLEMENTED`)→ pasta のフラグの有無 → 定義の照合(無ければ `NOT_FOUND`)→ pasta の
-//! 解決(子プロセスの起動)」で、存在しないネットワークのために子プロセスを起動しない。いずれも状態ルート・`@networks`・
-//! イメージストアの作成と `--env-file` の読み取りより前(D2)。その後の [`reject_unwired_network`] が残す拒否は
-//! `container:` と非 Linux の network 系の指定だけ。start でも同じ照合をやり直す(supervisor の手順 2c。D10)。さらに状態記録の作成の直前に、全体の共有ロックを保持した 2 回目の
-//! 照合を行い、core の create が戻るまで放さない([`with_named_definition_held`]。`network rm` の窓を閉じる。#3550)。
-//!
-//! # 未実装の将来仕様(REPAIR-3)
-//!
-//! Linux の `none` / `host` / `--add-host` / `--dns` は #1873(PR #3322。文書 `FCOPT1` への記録と既定 `none` の導入。D4)で、
-//! rootless のユーザー定義名(`pasta`・`publish` の記録を含む)は #3329 で結線済み。残る未結線の指定(`container:`、
-//! 非 Linux の network 系の指定すべて)は、検証を通っても受理して黙って捨てずに `UNIMPLEMENTED` で拒否する
-//! (`reject_unwired_network`)。rootful のユーザー定義名は D13 の判断待ちで、作成前に `UNIMPLEMENTED`
-//! (`create_pasta::decide`)。Linux 以外は MAC / WIN 系の結線の後続。`--network` を省略しても #1871 では none 扱いにしない。
-//!
-//! エラーは固定の英語文言で、入力値を含めない。
+//! - 判定順は `check_network_options` の doc、ユーザー定義名の段は `require_named_definition` の doc、未実装の将来仕様（REPAIR-3）
+//!   は `reject_unwired_network` の doc。
+//! - エラーは固定の英語文言で、入力値を含めない。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -146,10 +110,23 @@ pub(super) fn validate_network_options(
     reject_unwired_network(args, cfg!(target_os = "linux"))
 }
 
-/// 4 つのフラグの形式検証だけを行い、`--network` がユーザー定義名ならその名前を返す(`container:` は `Unimplemented` にしない)。
+/// 4 つのフラグの形式検証だけを行い、`--network` がユーザー定義名ならその名前を返す(`container:` は
+/// `Unimplemented` にしない)。
 ///
-/// `run_create` が pasta の段(`create_pasta`。#3199・#3329)を `InvalidArgument` の後・`Unimplemented` の前に挟むために
-/// 分けてある。`resolve_privilege` は `-p` がユーザー定義名と組のときだけ呼ぶ(rootful 等の `Unimplemented` はここで返る)。
+/// `run_create` が pasta の段(`create_pasta`)を `InvalidArgument` の後・`Unimplemented` の前に挟むために分けてある。
+/// `resolve_privilege` は `-p` がユーザー定義名と組のときだけ呼ぶ(rootful 等の `Unimplemented` はここで返る)。
+///
+/// 判定順(`INVALID_ARGUMENT` が `UNIMPLEMENTED` に優先する):
+///
+/// 1. `--network`: `none` / `host` はモード確定。`bridge` / `default` は `INVALID_ARGUMENT`。`container:` 始まりは保留(`UNIMPLEMENTED`)。
+///    それ以外は `NetworkName::new` で検証し、ユーザー定義名になる。省略は `none` 扱い(D4)。
+/// 2. `--add-host`: `parse_add_hosts` で全件検証(最初の `:` で分割。`name:::1` は (`name`, `::1`))。
+/// 3. `--dns`: 全件を `parse_ip_addr` で検証。モードが `none` / `host`(省略を含む)なら `ResolvConfPlan::for_mode` で none の非
+///    loopback を拒否する。ユーザー定義名なら supervisor の `NetworkOptions::parse` で IPv6・loopback 系を作成前に拒否する。
+/// 4. `-p`(NET-9・NET-3): `PastaPortForwards::parse_all` で全件検証(IPv6・範囲・ポート 0・重複・wildcard との重なりは
+///    `INVALID_ARGUMENT`)。ユーザー定義名の `--network` と組でなければモードによらず `INVALID_ARGUMENT`(rootless-network.md 12.15)。
+///    組なら権限モデルを解決し(`-p` があるときだけ)、rootful は `UNIMPLEMENTED`(D13 の判断待ち)、
+///    解決の失敗は `FAILED_PRECONDITION`。
 pub(super) fn check_network_options(
     args: &CreateNetworkArgs,
     resolve_privilege: impl FnOnce() -> Result<PublishPrivilege, TraitError>,
@@ -172,7 +149,7 @@ pub(super) fn check_network_options(
         Some(NetworkChoice::Host) => Some(NetworkMode::Host),
         // 名前つき・container: は for_mode(Bridge は UNIMPLEMENTED を返して検出を隠す)を通さない。
         Some(NetworkChoice::Named(_) | NetworkChoice::ContainerRef) => None,
-        // 省略は `none` 扱い(D4・#1873。文書へは `none` が書かれる)。`--dns` の none の制約を create の時点で適用し、
+        // 省略は `none` 扱い(D4。文書へは `none` が書かれる)。`--dns` の none の制約を create の時点で適用し、
         // supervisor の再検証との食い違いで start だけが失敗する状態を作らない。
         None => Some(NetworkMode::None),
     };
@@ -181,7 +158,7 @@ pub(super) fn check_network_options(
         ResolvConfPlan::for_mode(mode, &dns).map_err(|e| net_error_to_trait(&e))?;
     }
     // ユーザー定義名の `--dns` の制約(IPv6・loopback 系)は supervisor の `NetworkOptions::parse` が唯一の判定で、
-    // start の再検証と同じ関門を作成前に通す(副作用より前の拒否。D2・#3329)。
+    // start の再検証と同じ関門を作成前に通す(副作用より前の拒否。D2)。
     if let Some(NetworkChoice::Named(n)) = &choice {
         NetworkOptions::parse(Some(n.as_str()), &args.add_hosts, &args.dns, &args.publish)?;
     }
@@ -216,15 +193,21 @@ pub(super) fn check_network_options(
     })
 }
 
-/// ユーザー定義名の定義が定義ストアにあり、rootless(pasta)構成であることを、何も作らずに確かめる(D2・D10・#3329)。
+/// ユーザー定義名の定義が定義ストアにあり、rootless(pasta)構成であることを、何も作らずに確かめる(D2・D10)。
 ///
-/// 状態ルートは [`StateRoot::resolve`](パスを組み立てるだけで副作用なし)で求め、ストアは `open_existing` で
-/// 開くため、状態ルート・`@networks` を作らない。start も同じ照合をやり直す(supervisor の手順 2c)。
+/// 状態ルートは [`StateRoot::resolve`](パスを組み立てるだけで副作用なし)で求め、ストアは `open_existing` で開くため、
+/// 状態ルート・`@networks` を作らない。start も同じ照合をやり直す(supervisor の手順 2c)。
 ///
-/// `recorder` は本番では `run_create` が `CliNetRecorder` を渡し、定義ストアの `network.store.open` / `get` が
-/// `FANDHE_CONTAINER_OP_LOG` へ出る(start の再照合と同じ操作名。REPAIR-4・#3530)。この記録器は本体の記録器と別の
-/// 2 組目として出力される(契約は `docs/design/network-wiring.md`。#3558)。保持区間の 2 回目
-/// ([`with_named_definition_held`])も同じ記録器へ入る。
+/// `recorder` は本番では `run_create` が `CliNetRecorder` を渡し、定義ストアの `network.store.open` / `get` が `FANDHE_CONTAINER_OP_LOG`
+/// へ出る(start の再照合と同じ操作名。REPAIR-4)。本体の記録器とは別の 2 組目として出力される(契約は
+/// `docs/design/network-wiring.md`)。保持区間の 2 回目([`with_named_definition_held`])も同じ記録器へ入る。
+///
+/// ユーザー定義名の段: 手順 1〜4 の後に `create_pasta`(種別の判定、定義ストアの存在・構成の照合
+/// [`require_named_definition`]、`--pasta-path` / `--pasta-path-search` の解決。NET-9)が入る。順は
+/// 「種別(rootful・非 Linux は `UNIMPLEMENTED`)→ pasta のフラグの有無 → 定義の照合(無ければ `NOT_FOUND`)→ pasta の
+/// 解決(子プロセスの起動)」で、存在しないネットワークのために子プロセスを起動しない。
+/// いずれも状態ルート・`@networks`・イメージストアの作成と `--env-file` の読み取りより前(D2)。
+/// 状態記録の作成の直前には全体の共有ロックを保持した 2 回目の照合を行う([`with_named_definition_held`]。D10)。
 pub(super) fn require_named_definition(
     global: &GlobalArgs,
     name: &NetworkName,
@@ -257,18 +240,19 @@ fn definition_failure(c: DefinitionCheck) -> TraitError {
     }
 }
 
-/// 定義を照合し、全体の共有ロックを保持したまま `body`(FCOPT1 の書き込みと core の create)を実行する
-/// (NET-6・NET-9・CLI-1・REPAIR-5・#3550。設計は `network-wiring.md` D10)。
+/// 定義を照合し、全体の共有ロックを保持したまま `body`(FCOPT1 の書き込みと core の create)を実行する(NET-6・NET-9・
+/// CLI-1・REPAIR-5。設計は `network-wiring.md` D10)。
 ///
-/// `run_create` が `reclaim_stale_container_log` の後・`create_with_options` の直前に呼ぶ。早い段の読み取りだけの
-/// 照合(D2)は残し、これは 2 回目の照合になる。ロックは `body` が戻るまで(成功・失敗とも)放さないので、
-/// `network rm`(全体の排他ロックの下で参照を走査して削除)は create の状態記録が見えるまで待たされ、
-/// 待ちは期限(`lock_timeout`)で `TIMEOUT` になる。照合の失敗では `body` を呼ばず何も作らない。
-/// ロック順は「net の全体 → FCOPT1 の ID ロック → 状態ストアの `@lock`(葉。1 操作ごとに取って放す)」で、逆順の経路は無い(#3575。
-/// 棚卸しは `network-wiring.md` D10)。
-/// `body` の中で pasta の解決などの子プロセス起動をしないこと(ロックを長く持たない)。
-/// 注意: イメージ指定の create では `body` の core の create にイメージ rootfs の展開も含まれる。展開が長引くと、
-/// その間は無関係な `network create` / `network rm`(排他ロック)が `TIMEOUT` になりうる(fail-closed で有界)。
+/// - 前提: `run_create` が `reclaim_stale_container_log` の後・`create_with_options` の直前に呼ぶ。早い段の読み取りだけの
+///   照合(D2)は残し、これは 2 回目の照合になる。`body` の中で pasta の解決などの子プロセス起動をしないこと
+///   (ロックを長く持たない)。
+/// - ロック: `body` が戻るまで(成功・失敗とも)放さない。`network rm`(全体の排他ロックの下で参照を走査して削除)は
+///   create の状態記録が見えるまで待たされ、待ちは期限(`lock_timeout`)で `TIMEOUT` になる。順序は「net の全体 → FCOPT1
+///   の ID ロック → 状態ストアの `@lock`(葉。1 操作ごとに取って放す)」で逆順の経路は無い(棚卸しは `network-wiring.md`
+///   D10)。
+/// - 失敗: 照合の失敗では `body` を呼ばず何も作らない。
+/// - 注意: イメージ指定の create では `body` の core の create にイメージ rootfs の展開も含まれる。展開が長引くと、
+///   その間は無関係な `network create` / `network rm`(排他ロック)が `TIMEOUT` になりうる(fail-closed で有界)。
 pub(super) fn with_named_definition_held<T>(
     root: &Path,
     name: &NetworkName,
@@ -293,12 +277,16 @@ pub(super) fn with_named_definition_held<T>(
     body()
 }
 
-/// 起動経路に結線されていない指定を `Unimplemented` で拒否する(D3・#1873。形式の検証は済んでいる前提)。
+/// 起動経路に結線されていない指定を `Unimplemented` で拒否する(D3。形式の検証は済んでいる前提)。
 ///
-/// Linux は `none` / `host` と `--add-host` / `--dns`、rootless のユーザー定義名と `-p`(#3329)を受ける
-/// (supervisor の start が反映する)。残る拒否は `container:`(将来仕様)と、非 Linux の network 系の指定すべて
-/// (MAC / WIN 系の結線の後続。`linux` は試験で差し替えるための引数)。rootful のユーザー定義名と `-p` は D13 の
-/// 判断待ちで、本関数より前の段(`create_pasta::decide`・`check_network_options`)が `UNIMPLEMENTED` にする。
+/// Linux は `none` / `host` と `--add-host` / `--dns`、rootless のユーザー定義名と `-p` を受ける(supervisor の start が反映する)。
+/// 残る拒否は `container:`(将来仕様)と、非 Linux の network 系の指定すべて(MAC / WIN 系の結線の後続。
+/// `linux` は試験で差し替えるための引数)。rootful のユーザー定義名と `-p` は D13 の判断待ちで、
+/// 本関数より前の段(`create_pasta::decide`・`check_network_options`)が `UNIMPLEMENTED` にする。
+///
+/// 未実装の将来仕様(REPAIR-3): 残る未結線の指定(`container:`、非 Linux の network 系すべて)は、検証を通っても受理して
+/// 黙って捨てずに `UNIMPLEMENTED` で拒否する(`reject_unwired_network`)。rootful のユーザー定義名は D13 の判断待ちで、
+/// 作成前に `UNIMPLEMENTED`(`create_pasta::decide`)。非 Linux は MAC / WIN 系の結線の後続。
 pub(super) fn reject_unwired_network(
     args: &CreateNetworkArgs,
     linux: bool,
@@ -364,10 +352,10 @@ mod tests {
 
     const INV: Option<ErrorCode> = Some(ErrorCode::InvalidArgument);
     const UNI: Option<ErrorCode> = Some(ErrorCode::Unimplemented);
-    /// none / host / add-host / dns は Linux では受理し、非 Linux では `UNIMPLEMENTED`(#1873・D1)。
+    /// none / host / add-host / dns は Linux では受理し、非 Linux では `UNIMPLEMENTED`(D1)。
     const WIRED: Option<ErrorCode> = if cfg!(target_os = "linux") { None } else { UNI };
 
-    /// NET-12: 指定が無ければ従来どおり何も拒否しない。
+    /// NET-12: 指定が無ければ何も拒否しない。
     #[test]
     fn net12_empty_is_ok() {
         assert_eq!(code(&a(None, &[], &[])), None);
@@ -384,7 +372,7 @@ mod tests {
         assert_eq!(code(&a(Some("container:x"), &["bad"], &[])), INV);
         assert_eq!(code(&a(Some("none"), &[], &[])), WIRED);
         assert_eq!(code(&a(Some("host"), &[], &[])), WIRED);
-        // ユーザー定義名は形式の検証を通れば Linux では受理される(rootless の定義の照合は create_pasta の段。#3329)。
+        // ユーザー定義名は形式の検証を通れば Linux では受理される(rootless の定義の照合は create_pasta の段)。
         // 非 Linux は network 系の指定すべてが UNIMPLEMENTED。
         assert_eq!(code(&a(Some("web"), &[], &[])), WIRED);
         assert_eq!(
@@ -393,7 +381,7 @@ mod tests {
         );
     }
 
-    /// NET-12・D2(#3329): ユーザー定義名の `--dns` の制約(IPv6・loopback 系)は、作成前の形式検証で `INVALID_ARGUMENT`。
+    /// NET-12・D2: ユーザー定義名の `--dns` の制約(IPv6・loopback 系)は、作成前の形式検証で `INVALID_ARGUMENT`。
     #[test]
     fn net12_3329_named_dns_constraints_apply_before_side_effects() {
         for bad in ["::1", "2001:db8::1", "127.0.0.1", "127.0.0.53"] {
@@ -402,7 +390,7 @@ mod tests {
         assert_eq!(code(&a(Some("web"), &[], &["192.0.2.53"])), WIRED);
     }
 
-    /// NET-12(#3329): 名前つきなら名前そのものを返し、none / host / `container:` / 省略は `None`。
+    /// NET-12: 名前つきなら名前そのものを返し、none / host / `container:` / 省略は `None`。
     #[test]
     fn net12_3329_check_returns_the_named_network() {
         let r = |n: Option<&str>| {
@@ -415,7 +403,7 @@ mod tests {
         }
     }
 
-    /// NET-12: `--dns` の判定表(none は loopback に限る。省略時は none 扱いにしない)。
+    /// NET-12: `--dns` の判定表(none は loopback に限る。省略時は none 扱い。D4)。
     #[test]
     fn net12_dns_decision_table() {
         assert_eq!(code(&a(Some("none"), &[], &["192.0.2.1"])), INV);
@@ -462,7 +450,7 @@ mod tests {
         assert_eq!(m(NetErrorCode::Timeout), ErrorCode::Internal);
     }
 
-    /// NET-9(#3200・#3329): rootless でユーザー定義名と組の正しい `-p` は形式検証を通り、権限の解決は 1 回だけ呼ばれる。
+    /// NET-9: rootless でユーザー定義名と組の正しい `-p` は形式検証を通り、権限の解決は 1 回だけ呼ばれる。
     #[test]
     fn net9_publish_rootless_named_is_accepted_after_3329() {
         let (c, n) = run(
@@ -472,7 +460,7 @@ mod tests {
         assert_eq!((c, n), (WIRED, 1));
     }
 
-    /// NET-9・D13(#3200): rootful の `-p` は `UNIMPLEMENTED`(専用の文言)。
+    /// NET-9・D13: rootful の `-p` は `UNIMPLEMENTED`(専用の文言)。
     #[test]
     fn net9_publish_rootful_is_unimplemented() {
         let e = validate_network_options(&ap(Some("web"), &["8080:80"]), || {
@@ -491,7 +479,7 @@ mod tests {
         assert_eq!(e.code(), ErrorCode::Unimplemented);
     }
 
-    /// NET-9(#3200): ユーザー定義名と組でない `-p` は、両モードで INVALID になり権限の解決も呼ばれない。
+    /// NET-9: ユーザー定義名と組でない `-p` は、両モードで INVALID になり権限の解決も呼ばれない。
     #[test]
     fn net9_publish_without_user_defined_network_is_invalid() {
         for n in [None, Some("none"), Some("host"), Some("container:x")] {
@@ -501,7 +489,7 @@ mod tests {
         }
     }
 
-    /// NET-9(#3200): 不正な指定は権限の解決より前に INVALID(IPv6・ポート 0・範囲・未知プロトコル・重複)。
+    /// NET-9: 不正な指定は権限の解決より前に INVALID(IPv6・ポート 0・範囲・未知プロトコル・重複)。
     #[test]
     fn net9_publish_invalid_spec_before_privilege() {
         for bad in ["[::1]:80:80", "::1:80:80", "0:80", "1-2:80", "80:80/sctp"] {
@@ -517,7 +505,7 @@ mod tests {
         );
     }
 
-    /// NET-9・SUP-14(#3200): 権限モデルの解決の失敗はそのコードで伝わる。
+    /// NET-9・SUP-14: 権限モデルの解決の失敗はそのコードで伝わる。
     #[test]
     fn net9_publish_privilege_resolution_failure() {
         let r = Err(TraitError::new(ErrorCode::FailedPrecondition, "x"));
@@ -527,9 +515,9 @@ mod tests {
         );
     }
 
-    /// NET-6・NET-12(#1873・#3329): 結線の拒否の表。Linux は none / host と add-host / dns に加え、ユーザー定義名と `-p` も
-    /// ここでは拒否しない(定義の照合と rootful の拒否は create_pasta の段)。`container:` は常に拒否。
-    /// 非 Linux は network 系の指定すべてを固定文言で拒否する。
+    /// NET-6・NET-12: 結線の拒否の表。Linux は none / host と add-host / dns に加え、ユーザー定義名と `-p` もここでは
+    /// 拒否しない(定義の照合と rootful の拒否は create_pasta の段)。`container:` は常に拒否。非 Linux は network 系の
+    /// 指定すべてを固定文言で拒否する。
     #[test]
     fn net6_reject_unwired_network_table() {
         let r = |args: &CreateNetworkArgs, linux| {
@@ -581,7 +569,7 @@ mod tests {
         p
     }
 
-    /// NET-6・CLI-1(#3329): 定義の照合の写像。無ければ `NOT_FOUND`、pasta 構成でなければ `FAILED_PRECONDITION`、
+    /// NET-6・CLI-1: 定義の照合の写像。無ければ `NOT_FOUND`、pasta 構成でなければ `FAILED_PRECONDITION`、
     /// 通れば `Ok`。文言は固定で入力値(ネットワーク名)を含まず、何も作らない。
     #[cfg(target_os = "linux")]
     #[test]
@@ -625,7 +613,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// REPAIR-4・NET-6・CLI-1(#3530): create 経路の定義照合(`run_create` が `CliNetRecorder` を渡す)が、
+    /// REPAIR-4・NET-6・CLI-1: create 経路の定義照合(`run_create` が `CliNetRecorder` を渡す)が、
     /// 定義ストアの操作を `network.store.open` / `network.store.get` として記録する。名前は start の
     /// 再照合(supervisor の遅延ログ)と同じ固定文字列で、入力値(ネットワーク名)は含まない。
     #[cfg(target_os = "linux")]
@@ -684,9 +672,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// REPAIR-4・NET-6・CLI-1(#3558): 保持区間の 2 回目の照合(`with_named_definition_held`)も、定義ストアの操作を
-    /// `network.store.open` / `network.store.get` として記録する。実バイナリの成功経路と保持区間内の失敗は
-    /// `binary_entry` の #3577 の試験が照合する。ここは `body` を呼ばない失敗の場面を含めて関数単位で固定する。
+    /// REPAIR-4・NET-6・CLI-1: 保持区間の 2 回目の照合(`with_named_definition_held`)も、定義ストアの操作を `network.store.open` /
+    /// `network.store.get` として記録する。実バイナリの成功経路と保持区間内の失敗は `binary_entry` の試験が照合する。
+    /// ここは `body` を呼ばない失敗の場面を含めて関数単位で固定する。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair4_net6_3558_with_named_definition_held_records_store_ops() {

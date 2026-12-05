@@ -1,23 +1,20 @@
-//! `create` の起動オプション(`--ulimit`・`--env`・`--env-file`・`--label`・`--ipc`・`--shm-size`・`--tmpfs`・`--cap-drop`・`--cap-add`・`--read-only`)の
-//! 意味検証と、supervisor へ渡す文書・状態記録へ書く label の組み立て(SUP-12・CLI-1・SEC-1・#2713)。
-//!
-//! # 役割と呼び出し文脈
+//! `create` の起動オプション(`--ulimit`・`--env`・`--env-file`・`--label`・`--ipc`・`--shm-size`・`--tmpfs`・`--cap-drop`・`--cap-add`・
+//! `--read-only`)の意味検証と、supervisor へ渡す文書・状態記録へ書く label の組み立て(SUP-12・CLI-1・SEC-1)。
 //!
 //! `args::parse_create` が集めた生の文字列([`CreateOptionArgs`])を、`create_start::run_create` の要求構築で検証する。
-//! 形式の判定は supervisor の既存パーサ(`Ulimit`・`EnvVar`・`IpcMode`・`ShmSize`・`TmpfsOption`・`Label`)を
-//! 唯一の判定とし、CLI は二重実装しない。
+//! 形式の判定は supervisor の既存パーサ(`Ulimit`・`EnvVar`・`IpcMode`・`ShmSize`・`TmpfsOption`・`Label`)を唯一の判定とし、
+//! CLI は二重実装しない。
 //!
-//! - [`document_of`]: ulimit・env・ipc・shm-size・tmpfs・cap-drop(名前は core の `parse_drop_list` で検証。CRI と共有。
-//!   CLI-1・SEC-1・#2775)・cap-add(drop と組で core の `resolve_add_drop` で検証。既定外・`ALL` は `PERMISSION_DENIED`。
-//!   CLI-1・SEC-1・#4794)を [`ContainerOptionsDocument`] にする。`--env-file` は
-//!   **CLI が利用者の権限で**読み(非ブロッキング・上限つき。FIFO で止まらない)、`-e` との優先順位(`-e` が後勝ち)で
-//!   統合した `KEY=VALUE` 列を文書の `env` にする。特権の supervisor に利用者指定のホストのパスを読ませない
-//!   (confused deputy の回避。SEC-1)。
-//!   `--read-only`(#2828・CLI-1・SUP-12)は文書の `read-only` になる。実効値は起動時に core が config の `root.readonly` と
-//!   OR で決める(狭める方向のみ)。指定が無ければ外部 bundle の値に従い、`readonly:true` の bundle を書き込み可能に
-//!   戻す指定は無い(`--read-only=false` は使い方エラー)。CLI は外部 bundle の `config.json` を書き換えない。
-//! - [`labels_of`]: `--label` を core の `Annotations` にし、`CreateRequest::with_annotations` で状態記録へ直接書く
-//!   (supervisor を通らない)。
+//! - [`document_of`]: ulimit・env・ipc・shm-size・tmpfs・cap-drop(名前は core の `parse_drop_list` で検証。CRI と共有)・cap-add(drop と
+//!   組で core の `resolve_add_drop` で検証。既定外・`ALL` は `PERMISSION_DENIED`)を [`ContainerOptionsDocument`] にする。
+//!   `--env-file` は **CLI が利用者の権限で**読み(非ブロッキング・上限つき。FIFO で止まらない)、
+//!   `-e` が後勝ちで統合した `KEY=VALUE` 列を文書の `env` にする。特権の supervisor に利用者指定のホストのパスを
+//!   読ませない(confused deputy の回避。SEC-1)。
+//!   `--read-only` は文書の `read-only` になる。実効値は起動時に core が config の `root.readonly` と OR で決める
+//!   (狭める方向のみ)。指定が無ければ外部 bundle の値に従い、`readonly:true` の bundle を書き込み可能に戻す指定は無い
+//!   (`--read-only=false` は使い方エラー)。CLI は外部 bundle の `config.json` を書き換えない。
+//! - [`labels_of`]: `--label` を core の `Annotations` にし、`CreateRequest::with_annotations` で状態記録へ直接書く(supervisor を
+//!   通らない)。
 //!
 //! エラーは固定の英語文言の `InvalidArgument` で、値・パスを含めない。secrets / configs のフラグは未提供(後続。REPAIR-3)。
 
@@ -35,8 +32,9 @@ use super::args::CreateOptionArgs;
 
 /// 起動オプション文書を作る(空なら `is_empty()`。その場合 CLI は文書を書かない)。
 ///
-/// `pasta` は作成時に検証した pasta の記録(NET-9・#3199)。あるときだけ `--network`・`--add-host`・`--dns` も文書へ
-/// 載せる(`pasta` は `network` がユーザー定義名のときだけ置けるため)。`pasta` が無いときの挙動は従来どおり。
+/// `pasta` は作成時に検証した pasta の記録(NET-9)。あるときは `--network`・`--add-host`・`--dns` と pasta の記録を文書へ
+/// 載せる(`pasta` は `network` がユーザー定義名のときだけ置けるため)。`pasta` が無いとき、Linux は `network`(省略時は `none`)・
+/// `add-host`・`dns` を載せ、非 Linux は network 系を載せない。
 pub(super) fn document_of(
     options: &CreateOptionArgs,
     pasta: Option<&PastaRecord>,
@@ -59,7 +57,7 @@ pub(super) fn document_of(
     .and_then(|doc| doc.with_cap_add(options.cap_add.clone()))
     .and_then(|doc| doc.with_read_only(options.read_only))
     .and_then(|doc| match pasta {
-        // Linux は常に `network` を書く。`--network` の省略は `none`(SEC-1 の「既定で閉じる」。D4・#1873)。
+        // Linux は常に `network` を書く。`--network` の省略は `none`(SEC-1 の「既定で閉じる」。D4)。
         // これが既定を `none` に変える唯一の箇所。非 Linux は `create_network` が指定を `UNIMPLEMENTED` で止める。
         None if cfg!(target_os = "linux") => doc.with_network(
             Some(
@@ -82,8 +80,8 @@ pub(super) fn document_of(
             .with_pasta(Some(record.to_body())),
     })
     // `network` を書く pasta の段の後ろに `publish` を並べる(`with_publish` はユーザー定義名の `network` を要する)。
-    // 継ぎ目(NET-9・#3200・#3329): `publish` はユーザー定義名の `network` と pasta の記録と組で書く
-    // (rootless のユーザー定義名のときだけここへ届く。`none` / `host` では文書にできず `InvalidArgument`)。
+    // 継ぎ目(NET-9): `publish` はユーザー定義名の `network` と pasta の記録と組で書く(rootless のユーザー定義名のときだけ
+    // ここへ届く。`none` / `host` では文書にできず `InvalidArgument`)。
     .and_then(|doc| doc.with_publish(options.network.publish.clone()))
 }
 
@@ -109,7 +107,7 @@ fn read_env_files(paths: &[PathBuf]) -> Result<Vec<EnvFile>, TraitError> {
         ENV_FILE_READ_TIMEOUT,
     ) {
         Ok(result) => result,
-        // 同時実行枠が期限まで空かなかった（何も読んでいない）。期限切れの TIMEOUT と区別する（#2834・ERR-2）。
+        // 同時実行枠が期限まで空かなかった（何も読んでいない）。期限切れの TIMEOUT と区別する（ERR-2）。
         Err(BoundedFailure::Busy) => Err(TraitError::new(
             ErrorCode::ResourceExhausted,
             "env file workers are busy",
@@ -129,8 +127,9 @@ pub(super) fn labels_of(options: &CreateOptionArgs) -> Result<Annotations, Trait
         .map(|s| Label::parse(s))
         .collect::<Result<Vec<_>, _>>()?;
     let annotations = Labels::resolve(labels)?.annotations().clone();
-    // 予約キー(作成世代)は CLI が足す。利用者の指定を受けると、文書が無いのに世代だけが記録され start が拒否される(#2713)。
-    // イメージストア root の記録(`IMAGE_ROOT_ANNOTATION`)も同じ予約キー。偽装すると delete が別のストアを開く(#2499)。
+    // 予約キー(作成世代)は CLI が足す。利用者の指定を受けると、文書が無いのに世代だけが記録され
+    // start が拒否される。
+    // イメージストア root の記録(`IMAGE_ROOT_ANNOTATION`)も同じ予約キー。偽装すると delete が別のストアを開く。
     if annotations
         .get(fandhe_container_supervisor::container_options::store::GENERATION_ANNOTATION)
         .is_some()
@@ -169,7 +168,7 @@ mod tests {
         assert_eq!(labels_of(&args()).expect("labels"), Annotations::default());
     }
 
-    /// NET-6・NET-12・SEC-1(#1873): Linux は `--network` 省略で `none`、指定した値と add-host / dns は入力順で載る。
+    /// NET-6・NET-12・SEC-1: Linux は `--network` 省略で `none`、指定した値と add-host / dns は入力順で載る。
     #[cfg(target_os = "linux")]
     #[test]
     fn net6_document_of_writes_network_modes() {
@@ -186,7 +185,7 @@ mod tests {
         assert_eq!(document_of(&a, None).expect("doc").network(), Some("none"));
     }
 
-    /// NET-6・NET-9・NET-12(#3329): rootless のユーザー定義名は `network`・`pasta`・`publish`・`dns`・`add-host` を文書へ書き、
+    /// NET-6・NET-9・NET-12: rootless のユーザー定義名は `network`・`pasta`・`publish`・`dns`・`add-host` を文書へ書き、
     /// 復号した文書は resolv.conf を選ぶ(`--dns` が無くても。既定の nameserver は pasta の `169.254.1.1`)。
     #[cfg(target_os = "linux")]
     #[test]
@@ -233,7 +232,7 @@ mod tests {
         );
     }
 
-    /// NET-9(#3200): `network` の無い `publish` は文書にできない(継ぎ目の固定)。
+    /// NET-9: `network` の無い `publish` は文書にできない(継ぎ目の固定)。
     #[test]
     fn net9_document_of_rejects_publish_without_network() {
         let mut a = args();
@@ -249,7 +248,7 @@ mod tests {
     /// SUP-12・CLI-1: `--env-file` は `-e` より優先順位が低く、統合後の `KEY=VALUE` が文書に入る。
     #[test]
     fn sup12_create_options_env_file_then_flags() {
-        // pid だけの名前は残骸と衝突するため、連番つき・作成前削除の補助を使う（REPAIR-12・#3375）。
+        // pid だけの名前は残骸と衝突するため、連番つき・作成前削除の補助を使う（REPAIR-12）。
         let dir = crate::test_root::test_root("fcopt-envf", "env");
         let file = dir.join("a.env");
         std::fs::write(&file, "# c\nA=file\nB=file\n").expect("write");
@@ -263,7 +262,7 @@ mod tests {
         assert_eq!(doc.ulimits(), ["nofile=1024:2048"]);
     }
 
-    /// SUP-12・REPAIR-12(#3375・#3475): 前回の残骸（古い `a.env` と余計なファイル）が同名に残っていても
+    /// SUP-12・REPAIR-12: 前回の残骸（古い `a.env` と余計なファイル）が同名に残っていても
     /// `test_root_at` は消さず別名の空ディレクトリを作り、`--env-file` の試験が古い内容を読まず、
     /// 残骸は無傷で残る。
     #[test]
@@ -292,7 +291,7 @@ mod tests {
         assert!(p.join("sub").is_dir());
     }
 
-    /// CLI-1・SUP-12(#2828): `--read-only` だけでも文書は空にならず(黙って効かなくなるのを防ぐ)、`read_only()` が true になる。
+    /// CLI-1・SUP-12: `--read-only` だけでも文書は空にならず(黙って効かなくなるのを防ぐ)、`read_only()` が true になる。
     /// 指定が無ければ空のまま。
     #[test]
     fn cli1_sup12_create_options_read_only() {
@@ -304,7 +303,7 @@ mod tests {
         assert!(doc.read_only());
     }
 
-    /// CLI-1・SEC-1(#2775): `--cap-drop` は文書の cap-drop になり、未知名は固定文言の `InvalidArgument` で拒否する。
+    /// CLI-1・SEC-1: `--cap-drop` は文書の cap-drop になり、未知名は固定文言の `InvalidArgument` で拒否する。
     #[test]
     fn cli1_create_options_cap_drop() {
         let mut a = args();
@@ -318,7 +317,7 @@ mod tests {
         assert_eq!(e.message(), "a cap-drop record is invalid");
     }
 
-    /// CLI-1・SEC-1(#4794): `--cap-add` は文書の cap-add になり、既定外・`ALL` は `PermissionDenied`、未知名・
+    /// CLI-1・SEC-1: `--cap-add` は文書の cap-add になり、既定外・`ALL` は `PermissionDenied`、未知名・
     /// drop との同名は `InvalidArgument`。どれも core の固定の文言で、名前を載せない。
     #[test]
     fn cli1_sec1_4794_create_options_cap_add() {
@@ -418,7 +417,7 @@ mod tests {
         assert_eq!(l.get("flag"), Some(""));
     }
 
-    /// SUP-12・SEC-1(#2713): 作成世代の予約キーは利用者の label として受けない。
+    /// SUP-12・SEC-1: 作成世代の予約キーは利用者の label として受けない。
     #[test]
     fn sup12_create_options_rejects_reserved_generation_label() {
         let a = CreateOptionArgs {
@@ -429,7 +428,7 @@ mod tests {
         assert_eq!(e.code(), ErrorCode::InvalidArgument);
     }
 
-    /// OCI-7・SEC-1(#2499): イメージストア root の記録の予約キーも利用者の label として受けない。
+    /// OCI-7・SEC-1: イメージストア root の記録の予約キーも利用者の label として受けない。
     #[test]
     fn oci7_create_options_rejects_reserved_image_root_label() {
         let a = CreateOptionArgs {
@@ -441,7 +440,7 @@ mod tests {
         assert_eq!(e.message(), "the label key is reserved");
     }
 
-    /// NET-9・SUP-12(#3199): pasta の記録があるときだけ network 系も文書へ載り、本文は記録のとおりになる。
+    /// NET-9・SUP-12: pasta の記録があるときだけ network 系も文書へ載り、本文は記録のとおりになる。
     #[test]
     fn net9_sup12_document_of_carries_pasta_record() {
         const BODY: &str =
@@ -459,7 +458,7 @@ mod tests {
         let doc = document_of(&a, Some(&record)).expect("doc");
         assert_eq!(doc.pasta(), Some(BODY));
         assert_eq!(doc.network(), Some("web"));
-        // pasta の記録が無ければ pasta は載らない。network は Linux では常に書く(非 Linux は載せない。#1873)。
+        // pasta の記録が無ければ pasta は載らない。network は Linux では常に書く(非 Linux は載せない)。
         let doc = document_of(&a, None).expect("doc");
         assert!(doc.pasta().is_none());
         assert_eq!(

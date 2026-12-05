@@ -1,26 +1,25 @@
-//! 計測ログ（op ログ）の出力先を安全に開く macOS 実装（SEC-1・REPAIR-4・CLI-1・#4996）。
+//! 計測ログ（op ログ）の出力先を安全に開く macOS 実装（SEC-1・REPAIR-4・CLI-1）。
 //!
-//! 親の `create_start` の `export_ops` から [`open_op_log`] だけが呼ばれる。契約は Linux 版
-//! （`create_start` の `op_log_file`）と同じ:
-//! - 実 / 実効の UID・GID が一致し、setuid / setgid で起動されていない実行に限る
-//!   （`sys::op_log_macos::unelevated_euid`。前提と限界は Linux 版の module doc と同じ）
-//! - 親ディレクトリはルートから 1 要素ずつディレクトリ fd で固定しながら開き、各 fd で所有者（root か自分）と
-//!   権限（group / other 書き込み可なら sticky bit を要する）を検査する。symlink は root 所有のものだけ辿る
-//!   （macOS 標準の `/tmp`・`/var` -> `private/...` のため）
+//! 親の `create_start` の `export_ops` から [`open_op_log`] だけが呼ばれる。契約は Linux 版（`create_start` の `op_log_file`）と同じ:
+//! - 実 / 実効の UID・GID が一致し、setuid / setgid で起動されていない実行に限る（`sys::op_log_macos::unelevated_euid`。
+//!   前提と限界は Linux 版の module doc）
+//! - 親ディレクトリはルートから 1 要素ずつディレクトリ fd で固定しながら開き、各 fd で所有者（root か自分）
+//!   と権限（group / other 書き込み可なら sticky bit を要する）を検査する。symlink は root 所有のものだけ辿る（macOS
+//!   標準の `/tmp`・`/var` -> `private/...` のため）
 //! - 最終要素は symlink を辿らず、通常ファイル・ハードリンク数 1・所有者が実効 UID のときだけ追記用に開く。
 //!   未存在なら `O_EXCL`・mode 0600 で排他作成する
 //!
-//! Linux 版との差: `O_PATH` が無いため、最終要素は開く前に `fstatat`（`AT_SYMLINK_NOFOLLOW`）で種別を
-//! 確かめ（デバイス・FIFO を開く副作用を起こさない）、開いた後に fd の dev / ino が検査時と同じことを
-//! 照合する（検査と open の間の差し替えを検出する）。
+//! Linux 版との差: `O_PATH` が無いため、最終要素は開く前に `fstatat`（`AT_SYMLINK_NOFOLLOW`）で種別を確かめ（デバイス・
+//! FIFO を開く副作用を避ける）、開いた後に fd の dev / ino が検査時と同じことを照合する（検査と open の間の
+//! 差し替えを検出する）。
 //!
-//! 拡張 ACL: macOS の ACL（`chmod +a`）は mode に現れず、XNU は ACL の `delete_child` を sticky bit より先に
-//! 評価する。そこで各ディレクトリの fd から拡張 ACL を読み、差し替え系の権限（`add_file`・`add_subdirectory`・
-//! `delete`・`delete_child`・`write_security`・`chown`）を許す allow の ACE があるか、ACL を読めなければ拒否する
-//! （`sys::op_log_macos::extended_acl_grants_modify`）。Linux 版は mode だけを見るが、POSIX ACL の名前つき
-//! エントリの書き込み許可は mask として mode の group ビットに現れ、sticky bit も ACL より優先するため、
-//! 「他人に書き込みを許すなら sticky を要する」と同じ契約になる。macOS は sticky で ACL を防げないため、
-//! allow の ACE は sticky の有無によらず拒否する。ACE の対象は見ない（自分宛ての allow も拒否する。保守側）。
+//! 拡張 ACL: macOS の ACL（`chmod +a`）は mode に現れず、XNU は ACL の `delete_child` を sticky bit より先に評価する。
+//! そこで各ディレクトリの fd から拡張 ACL を読み、差し替え系の権限（`add_file`・`add_subdirectory`・`delete`・
+//! `delete_child`・`write_security`・`chown`）を許す allow の ACE があるか、ACL を読めなければ拒否する
+//! （`sys::op_log_macos::extended_acl_grants_modify`）。
+//! sticky では ACL を防げないため、allow の ACE は sticky の有無によらず拒否し、ACE の対象は見ない（自分宛ての allow
+//! も拒否する。保守側）。Linux 版は mode だけを見る（POSIX ACL の書き込み許可は mask として group ビットに現れるため、
+//! 同じ契約になる）。
 
 use crate::sys::op_log_macos::{self as sys, EntryKind};
 use std::collections::VecDeque;

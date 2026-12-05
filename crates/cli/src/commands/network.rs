@@ -1,39 +1,15 @@
-//! `network create` / `network rm` / `network ls` コマンド本体（定義ストアへの配線。#3066・NET-6・CLI-1・ERR-1）。
+//! `network create` / `network rm` / `network ls` コマンド本体（定義ストアへの配線。NET-6・CLI-1・ERR-1）。
 //!
 //! `commands::run_to` が argv を解析した後に [`run_network`] を呼ぶ。ユーザー定義ネットワークの定義の永続化・排他・上限は
-//! `fandhe-container-net` の `network_store`（`NetworkStore`・FCNET1。#3059）が担い、CLI は名前の事前検証・OS と権限モデルの
-//! 判定・エラーの写像・一覧の整形だけを行う（設計は `docs/design/network-wiring.md` の D1・D2・D10）。
+//! `fandhe-container-net` の `network_store`（`NetworkStore`・FCNET1）が担い、CLI は名前の事前検証・OS と権限モデルの判定・
+//! エラーの写像・一覧の整形だけを行う（設計は `docs/design/network-wiring.md` の D1・D2・D10）。
 //!
-//! # 判定順（副作用より前に拒否する。D1・D2）
+//! - 判定順（副作用より前に拒否する。D1・D2）と `ls` の出力は `run_network_recorded_with_timeout` の doc、エラー写像（ERR-1）
+//!   は `net_failure` の doc、`rm` の参照コンテナの拒否（D10）は `refuse_if_referenced` の doc。
 //!
-//! 1. 名前の検証（予約名・文字種・長さ。3 OS 共通。状態ルートを作る前）
-//! 2. OS の判定（Linux 以外は `UNIMPLEMENTED`。状態ルートも作らない）
-//! 3. `create` のみ権限モデル。rootless は pasta の定義、rootful は subnet の pool 予約（D13・#3207 のオーナー判断待ち）が
-//!    無いため `UNIMPLEMENTED`
-//! 4. 状態ルートを開き（`open_store`）、定義ストアを開いて操作する
-//! 5. `rm` のみ、全体の排他ロックを取り、そのロックの下で定義の存在確認（無ければ `NOT_FOUND`）→ 参照するコンテナの走査
-//!    （`network_refs`。#3529）→ 定義ストアの `remove`（#3550。create は定義の照合から状態記録の作成まで共有ロックを持つので、
-//!    その間の rm は待たされ、期限で `TIMEOUT`。REPAIR-5）
-//!
-//! # 出力形式（`ls`・stdout・タブ区切り・LF 固定。`list` に揃える）
-//!
-//! 固定ヘッダ `NAME\tMODE\tSUBNET`、1 定義 1 行（名前昇順は net の順序）。`MODE` は `pasta` / `bridge`、`SUBNET` は
-//! bridge の `a.b.c.d/nn`、pasta は `-`。0 件はヘッダのみ。値は net が検証済みの名前・固定語・prefix だけでエスケープ不要。
-//! 破損した項目があれば、読めた定義を出力したうえで固定文言で非 0 終了する（1 件の破損で他を隠さず、成功とも見せない）。
-//!
-//! # エラー写像（ERR-1）
-//!
-//! net の `NetErrorCode` を core の `ErrorCode` へ同名で写し（写像は supervisor の `net_error::net_code_to_trait` を共有）、
-//! 文言は本 module の固定表だけを使う。入力値・パス・`NetError::message` は出力へ流さない。
-//! `container_options::network::net_error_to_trait` は `AlreadyExists` などを `Internal` に潰す別の契約のため使わない。
-//!
-//! # 未実装・前提（REPAIR-3）
-//!
-//! - rootful（bridge）の `create` は subnet の pool 予約（D13）が決まるまで `UNIMPLEMENTED`。
-//! - `rm` は、net の `remove`（`definition` と `@lock` 以外の項目、つまり bridge のメンバー・孤児の記録があれば拒否）に加え、
-//!   rootless（pasta）のコンテナの起動オプション文書（FCOPT1）が対象を参照していれば、作成済み・停止中・実行中を問わず
-//!   `FAILED_PRECONDITION` で拒否する（#3529・D10）。create との窓は #3550 で閉じた（`network_refs` の doc を参照）。
-//! - `create --network <名前>` での定義の存在照合は `create_network::require_named_definition`(#3329)で、ここでは触れない。
+//! 未実装・前提（REPAIR-3）:
+//! - `create --network <名前>` での定義の存在照合は `create_network::require_named_definition` が行う。rootful（bridge）
+//!   の `create` は subnet の pool 予約（D13）が決まるまで `UNIMPLEMENTED`。
 //! - 計測（REPAIR-4）: `net_recorder::CliNetRecorder` で定義ストアの操作を `network.store.*`、コマンド全体を `network_create` /
 //!   `network_rm` / `network_ls` の名前で記録し、`FANDHE_CONTAINER_OP_LOG` へ出す。
 
@@ -142,8 +118,23 @@ fn run_network_recorded(
     )
 }
 
-/// [`run_network_recorded`] の、定義ストアのロック待ちの期限を差し替えられる本体(REPAIR-5。本番は既定の期限。
-/// 試験が「保持中の create に rm が期限で `TIMEOUT` になる」ことを短い時間で確かめる入口。#3550)。
+/// [`run_network_recorded`] の、定義ストアのロック待ちの期限を差し替えられる本体（REPAIR-5。本番は既定の期限。
+/// 試験が「保持中の create に rm が期限で `TIMEOUT` になる」ことを短い時間で確かめる入口）。
+///
+/// 判定順（副作用より前に拒否する。D1・D2）:
+/// 1. 名前の検証（予約名・文字種・長さ。3 OS 共通。状態ルートを作る前）
+/// 2. OS の判定（Linux 以外は `UNIMPLEMENTED`。状態ルートも作らない）
+/// 3. `create` のみ権限モデル。rootless は pasta の定義、rootful は subnet の pool 予約（D13・#3207 のオーナー判断待ち）
+///    が無いため `UNIMPLEMENTED`
+/// 4. 状態ルートを開き（`open_store`）、定義ストアを開いて操作する
+/// 5. `rm` のみ、全体の排他ロックを取り、そのロックの下で定義の存在確認（無ければ `NOT_FOUND`）
+///    → 参照するコンテナの走査（`network_refs`）→ 定義ストアの `remove`。create は定義の照合から状態記録の作成まで
+///    共有ロックを持つので、その間の rm は待たされ、期限で `TIMEOUT`（REPAIR-5）
+///
+/// `ls` の出力（stdout・タブ区切り・LF 固定。`list` に揃える）: 固定ヘッダ `NAME\tMODE\tSUBNET`、1 定義 1 行（名前昇順は
+/// net の順序）。`MODE` は `pasta` / `bridge`、`SUBNET` は bridge の `a.b.c.d/nn`、pasta は `-`。0 件はヘッダのみ。
+/// 値は net が検証済みの名前・固定語・prefix だけでエスケープ不要。破損した項目があれば、
+/// 読めた定義を出力したうえで固定文言で非 0 終了する（1 件の破損で他を隠さず、成功とも見せない）。
 fn run_network_recorded_with_timeout(
     global: &GlobalArgs,
     args: &NetworkArgs,
@@ -193,12 +184,12 @@ fn run_network_recorded_with_timeout(
                 Err(e) => return e,
             };
             // 参照の判定から削除までを全体の排他ロックの下で行う(create は定義の照合から状態記録の作成までを共有
-            // ロックで持つので、その間の rm はここで待たされ、期限で TIMEOUT になる。D10・#3550)。
+            // ロックで持つので、その間の rm はここで待たされ、期限で TIMEOUT になる。D10)。
             let guard = match store.lock_global_exclusive() {
                 Ok(g) => g,
                 Err(e) => return net_failure(e.code(), Op::Rm),
             };
-            // 定義が無い名前は、古いコンテナが参照していても NOT_FOUND(走査しない。#3529)。
+            // 定義が無い名前は、古いコンテナが参照していても NOT_FOUND(走査しない)。
             if let Err(e) = guard.get(&name) {
                 return net_failure(e.code(), Op::Rm);
             }
@@ -290,8 +281,13 @@ fn open_net_store(
     Ok((state, net))
 }
 
-/// `rm` の使用中判定(#3529・D10)。参照するコンテナがあれば `FAILED_PRECONDITION`、判定できなければ fail-closed。
-/// 走査は net のロックの外で、期限つきに行う。成否と所要時間は `network.refs.scan` で記録する(REPAIR-4)。
+/// `rm` の使用中判定（D10）。参照するコンテナがあれば `FAILED_PRECONDITION`、判定できなければ fail-closed。
+/// 走査は net のロックの外で、期限つきに行う。成否と所要時間は `network.refs.scan` で記録する（REPAIR-4）。
+///
+/// `rm` は、net の `remove`（`definition` と `@lock` 以外の項目、つまり bridge のメンバー・孤児の記録があれば拒否）
+/// に加え、rootless（pasta）のコンテナの起動オプション文書（FCOPT1）が対象を参照していれば、
+/// 作成済み・停止中・実行中を問わず `FAILED_PRECONDITION` で拒否する（D10）。create との窓は閉じている（`network_refs`
+/// の doc を参照）。
 fn refuse_if_referenced(
     state: FileStateStore,
     name: &NetworkName,
@@ -324,6 +320,10 @@ fn map_code(code: NetErrorCode) -> ErrorCode {
 }
 
 /// net の失敗を ERR-1 の固定文言つきの終了値へ写す。
+///
+/// エラー写像（ERR-1）: net の `NetErrorCode` を core の `ErrorCode` へ同名で写し（写像は supervisor の `net_error::net_code_to_trait`
+/// を共有）、文言は本 module の固定表だけを使う。入力値・パス・`NetError::message` は出力へ流さない。
+/// `container_options::network::net_error_to_trait` は `AlreadyExists` などを `Internal` に潰す別の契約のため使わない。
 fn net_failure(code: NetErrorCode, op: Op) -> CliExit {
     let msg = match code {
         NetErrorCode::InvalidArgument => MSG_INVALID,
@@ -653,7 +653,7 @@ mod tests {
 
         const LS_N1: &str = "NAME\tMODE\tSUBNET\nn1\tpasta\t-\n";
 
-        /// NET-6・NET-9・CLI-1(#3529・D10): pasta のコンテナが参照するネットワークは、作成済み・停止中・実行中のどれでも
+        /// NET-6・NET-9・CLI-1(D10): pasta のコンテナが参照するネットワークは、作成済み・停止中・実行中のどれでも
         /// `network rm` が FAILED_PRECONDITION(終了コード 5)で拒否し、定義を消さない。入力値・コンテナ ID は出力に出ない。
         #[test]
         fn net6_net9_cli1_3529_rm_refused_for_created_stopped_running() {
@@ -675,9 +675,9 @@ mod tests {
             }
         }
 
-        /// NET-6・NET-9・CLI-1(#3575・D10): start の予約中(Running で pid なし。手順 2c から launch の間の状態)の記録と
+        /// NET-6・NET-9・CLI-1(D10): start の予約中(Running で pid なし。手順 2c から launch の間の状態)の記録と
         /// 世代の一致する文書がある間も、`network rm` は FAILED_PRECONDITION で拒否する。2c から pasta 起動までの窓は
-        /// #3529 の参照走査で閉じていることの照合。
+        /// 参照走査で閉じていることの照合。
         #[test]
         fn net6_net9_cli1_3575_rm_refused_during_start_reservation() {
             let base = Base::new();
@@ -703,7 +703,7 @@ mod tests {
             assert_eq!(ok(&g, NetworkArgs::Ls), LS_N1);
         }
 
-        /// NET-6・CLI-1・REPAIR-5(#3575・D10 のロック順): `network rm` は net の排他ロックの下で FCOPT1 の ID ロックを
+        /// NET-6・CLI-1・REPAIR-5(D10 のロック順): `network rm` は net の排他ロックの下で FCOPT1 の ID ロックを
         /// 取らない。別の処理が ID ロックを握っていても待たずに、拒否の判定(FAILED_PRECONDITION)まで進む。
         #[test]
         fn net6_cli1_3575_rm_does_not_wait_on_id_lock() {
@@ -724,7 +724,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(4));
         }
 
-        /// NET-6・NET-9・CLI-1(#3529): 参照するコンテナを delete(記録と文書を消す)すれば、rm は成功する。
+        /// NET-6・NET-9・CLI-1: 参照するコンテナを delete(記録と文書を消す)すれば、rm は成功する。
         #[test]
         fn net6_net9_cli1_3529_rm_succeeds_after_referencing_container_deleted() {
             let base = Base::new();
@@ -748,7 +748,7 @@ mod tests {
             assert_eq!(ok(&g, NetworkArgs::Ls), "NAME\tMODE\tSUBNET\n");
         }
 
-        /// NET-6・NET-9・CLI-1(#3529): 別のネットワーク・`none`・世代注釈なしの記録・記録の無い文書は参照とみなさない。
+        /// NET-6・NET-9・CLI-1: 別のネットワーク・`none`・世代注釈なしの記録・記録の無い文書は参照とみなさない。
         #[test]
         fn net6_net9_cli1_3529_rm_ignores_unrelated_records() {
             let base = Base::new();
@@ -771,7 +771,7 @@ mod tests {
             );
         }
 
-        /// NET-6・NET-9・CLI-1(#3529): 世代つきの記録で文書が無い・世代が不一致のときは判定不能で、fail-closed に拒否する。
+        /// NET-6・NET-9・CLI-1: 世代つきの記録で文書が無い・世代が不一致のときは判定不能で、fail-closed に拒否する。
         #[test]
         fn net6_net9_cli1_3529_rm_unverifiable_when_document_missing_or_mismatched() {
             for mismatch in [false, true] {
@@ -793,7 +793,8 @@ mod tests {
             }
         }
 
-        /// NET-6・CLI-1(#3529): 定義が無い名前は、参照するコンテナが残っていても NOT_FOUND(終了コード 3)。走査の結果で変わらない。
+        /// NET-6・CLI-1: 定義が無い名前は、参照するコンテナが残っていても NOT_FOUND(終了コード 3)。
+        /// 走査の結果で変わらない。
         #[test]
         fn net6_net9_cli1_3529_rm_missing_network_is_not_found_without_scan() {
             let base = Base::new();
@@ -824,7 +825,7 @@ mod tests {
             )
         }
 
-        /// NET-6・NET-9・CLI-1・REPAIR-5(#3550): create が定義の照合から状態記録の作成までを共有ロックで持つ間に
+        /// NET-6・NET-9・CLI-1・REPAIR-5: create が定義の照合から状態記録の作成までを共有ロックで持つ間に
         /// 始まった `network rm` は待たされ、create が記録を作った後に FAILED_PRECONDITION(終了コード 5)で拒否される。
         /// 定義は消えない(窓が閉じている)。
         #[test]
@@ -871,7 +872,7 @@ mod tests {
             assert_eq!(ok(&g, NetworkArgs::Ls), LS_N1);
         }
 
-        /// NET-6・CLI-1(#3550): create が窓の中で失敗して何も作らなければ、rm は拒否しすぎず成功する。
+        /// NET-6・CLI-1: create が窓の中で失敗して何も作らなければ、rm は拒否しすぎず成功する。
         #[test]
         fn net6_cli1_3550_rm_after_failed_create_succeeds() {
             let base = Base::new();
@@ -889,7 +890,7 @@ mod tests {
             assert_eq!(ok(&g, NetworkArgs::Ls), "NAME\tMODE\tSUBNET\n");
         }
 
-        /// NET-6・REPAIR-5(#3550): create の保持が rm のロック待ちの期限を超えたら、rm は TIMEOUT で失敗し定義を消さない。
+        /// NET-6・REPAIR-5: create の保持が rm のロック待ちの期限を超えたら、rm は TIMEOUT で失敗し定義を消さない。
         #[test]
         fn net6_repair5_3550_rm_times_out_while_create_holds_lock() {
             use std::sync::mpsc;
@@ -926,7 +927,7 @@ mod tests {
             assert_eq!(ok(&g, NetworkArgs::Ls), LS_N1);
         }
 
-        /// NET-6・CLI-1・REPAIR-5(#3550): rm が排他ロックを持っている間の create の 2 回目の照合は、期限で TIMEOUT になり
+        /// NET-6・CLI-1・REPAIR-5: rm が排他ロックを持っている間の create の 2 回目の照合は、期限で TIMEOUT になり
         /// `body`(状態記録の作成)を呼ばない。定義が既に無ければ NOT_FOUND で、やはり `body` を呼ばない。
         #[test]
         fn net6_cli1_3550_create_check_times_out_or_not_found_without_body() {

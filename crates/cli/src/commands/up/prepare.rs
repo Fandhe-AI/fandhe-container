@@ -1,4 +1,4 @@
-//! `up` の事前検査: 1 サービスぶんの入力を、副作用の前にすべて検証して束ねる（STACK-8・SEC-1・OCI-1・TASK-155・#4638）。
+//! `up` の事前検査: 1 サービスぶんの入力を、副作用の前にすべて検証して束ねる（STACK-8・SEC-1・OCI-1・TASK-155）。
 //!
 //! # 役割と呼び出し元
 //! `run::run_up` が依存閉包の全サービスについて [`Preparer::prepare`] を呼ぶ。1 件でも拒否されたら起動ゼロで失敗する
@@ -67,11 +67,11 @@ pub(super) struct Prepared {
     pub(super) env_files: Vec<Vec<u8>>,
 }
 
-/// 1 サービスが持てる `env_files` の件数の上限（無制限確保の防止。SEC-1・#4734）。
+/// 1 サービスが持てる `env_files` の件数の上限（無制限確保の防止。SEC-1）。
 const ENV_FILES_PER_SERVICE_MAX: usize = 16;
-/// プロジェクト全体で `env_files` の本文として保持してよい合計バイト数（副作用より前の確保の上限。#4734）。
+/// プロジェクト全体で `env_files` の本文として保持してよい合計バイト数（副作用より前の確保の上限）。
 const ENV_FILES_PROJECT_MAX_BYTES: u64 = 8 * 1024 * 1024;
-/// プロジェクト全体の `env_files` の読み取りに許す時間（応答しない FUSE・ネットワーク FS で止まらない。REPAIR-5・#4734）。
+/// プロジェクト全体の `env_files` の読み取りに許す時間（応答しない FUSE・ネットワーク FS で止まらない。REPAIR-5）。
 const ENV_FILES_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `env_files` の読み取りの残り容量と期限（プロジェクト全体で 1 つ）。
@@ -178,7 +178,7 @@ impl Preparer<'_> {
             gid,
             env_files,
         };
-        // 4. 合成した config.json を core の検証に通す（起動後に初めて INTERNAL で見つかる事態を防ぐ。#4734）。
+        // 4. 合成した config.json を core の検証に通す（起動後に初めて INTERNAL で見つかる事態を防ぐ）。
         super::bundle::validate_config(&prepared)?;
         // 子の `create` が受ける argv を、副作用の前に同じ解析（`parse_create`）へ通す（ラベル件数など、
         // 個別の検証関数が通しても create が拒否する組を後続サービスで初めて見つけない。STACK-8・SEC-1）。
@@ -446,7 +446,7 @@ fn parse_numeric_user(user: &str) -> Result<(u32, u32), CliError> {
 mod tests {
     use super::*;
 
-    /// OCI-1・SEC-5・#4638: 数値の User だけを受け、名前・空要素・符号・溢れは `UNIMPLEMENTED`。
+    /// OCI-1・SEC-5: 数値の User だけを受け、名前・空要素・符号・溢れは `UNIMPLEMENTED`。
     #[test]
     fn oci1_4638_numeric_image_user_table() {
         assert_eq!(parse_numeric_user("").expect("empty"), (0, 0));
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(e.code(), ErrorCode::InvalidArgument);
     }
 
-    /// STACK-8・SEC-1・#4734: env_files の本文・env のキー・ulimits・shm_size を副作用の前に意味検証する。
+    /// STACK-8・SEC-1: env_files の本文・env のキー・ulimits・shm_size を副作用の前に意味検証する。
     #[test]
     fn stack8_4734_validate_options_rejects_semantic_errors() {
         let ok = service();
@@ -549,7 +549,7 @@ mod tests {
         validate_options(&ok, &[b"# c\nA=b\n".to_vec()]).expect("valid file");
     }
 
-    /// SEC-1・REPAIR-5・#4734: 件数の上限超過と、合計容量の枯渇・期限切れは読む前に拒否する。
+    /// SEC-1・REPAIR-5: 件数の上限超過と、合計容量の枯渇・期限切れは読む前に拒否する。
     #[test]
     fn sec1_4734_env_read_limits_reject_before_reading() {
         let dir = std::env::temp_dir().join(format!("fc-prep-{}", std::process::id()));

@@ -1,25 +1,13 @@
-//! マウント検証/API レイヤーの拒否を監査レコードにして記録先へ渡す共通処理（SEC-4・TASK-41.4・#195）。
+//! マウント検証/API レイヤーの拒否を監査レコードにして記録先へ渡す共通処理（SEC-4・TASK-41.4）。
 //!
-//! # 役割と呼び出し元
-//!
-//! - `exec::audit_mount_violation`（Linux のマウント検証層。`IsolationViolation` の写像）と
-//!   `oci_runtime` の `audit_mount_config_error` / `MountDestination::resolve_in_audited`
-//!   （API 層）が、拒否を返す直前に `deliver` / [`record_mount_rejection`] を呼ぶ
-//! - 時刻と PID は拒否を返した直後に同じプロセスで取得する（「拒否と同時」の意味）
-//! - OS 非依存（3 OS でコンパイルされる）
-//!
-//! # 契約
-//!
-//! - **記録の成否で拒否を覆さない**（fail-closed）。拒否エラーは [`AuditedRejection::error`] に
-//!   そのまま返り、記録の結果は [`AuditDelivery`] に載る（黙って捨てない）
-//! - 1 回の拒否につき sink へ渡すのは 1 件
-//! - マウント層の拒否ではないエラーは記録せず [`AuditDelivery::NotApplicable`] を返す
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! 本番 sink `FileAuditSink`（#1594）は実装済み。`oci_runtime::audit_mount_config_error` は CLI の create
-//! （`create_audited`。#2480）から呼ばれる。plugin-cri の create と start の TOCTOU 再検証での destination 拒否、
-//! fork 後の子プロセスへの `AuditSink` の引き回しは後続（TASK-29 / TASK-157 系）。
+//! - 呼び出し元: `exec::audit_mount_violation`（Linux のマウント検証層。`IsolationViolation` の写像）と `oci_runtime` の `audit_mount_config_error` /
+//!   `MountDestination::resolve_in_audited`（API 層）が、拒否を返す直前に `deliver` / [`record_mount_rejection`] を呼ぶ。時刻と PID
+//!   は拒否を返した直後に同じプロセスで取得する（「拒否と同時」の意味）。OS 非依存（3 OS でコンパイルされる）
+//! - **記録の成否で拒否を覆さない**（fail-closed）。拒否エラーは [`AuditedRejection::error`] にそのまま返り、記録の結果は [`AuditDelivery`]
+//!   に載る（黙って捨てない）
+//! - 1 回の拒否につき sink へ渡すのは 1 件。マウント層の拒否ではないエラーは記録せず [`AuditDelivery::NotApplicable`] を返す
+//! - 未実装（REPAIR-3）: plugin-cri の create と start の TOCTOU 再検証での destination 拒否、fork 後の子プロセスへの `AuditSink`
+//!   の引き回しは後続（TASK-29 / TASK-157 系）。`oci_runtime::audit_mount_config_error` は CLI の create（`create_audited`）から呼ばれる
 
 use std::path::Path;
 
@@ -98,7 +86,7 @@ pub(crate) fn deliver_until(
 /// [`deliver_until`] に拒否した段を足した版（SEC-4・ERR-4・#3121）。
 ///
 /// 呼び出し元: `ExecError::stage` を手元に持つ `exec` の記録点。段は `IsolationStage` からの
-/// `AuditStage`（静的語彙）だけで、`None` なら従来どおり段のキーを出さない。
+/// `AuditStage`（静的語彙）だけで、`None` なら段のキーを出さない。
 pub(crate) fn deliver_with_stage_until(
     event: AuditEvent,
     container: Option<&ContainerId>,
@@ -173,7 +161,7 @@ pub fn record_exit_signal_until(
 ///
 /// `path` は分かる場合のみ（計画段階の拒否は `None`）。
 ///
-/// 移行（#1618）: 引数 `container` を `sink` の直前に追加した。対象のコンテナ ID が無い呼び出し側は
+/// 対象のコンテナ ID が無い呼び出し側は `container` に
 /// `None` を渡す（記録の `container_id` は null になる）。
 pub fn record_mount_rejection<E>(
     error: E,
@@ -183,7 +171,7 @@ pub fn record_mount_rejection<E>(
 ) -> AuditedRejection<E> {
     let event = AuditEvent::Mount {
         path: path.map(AuditPath::new),
-        // API 層は理由の語彙を持たないため `None`（出力は従来どおり。#1701）。
+        // API 層は理由の語彙を持たないため `None`（理由なしの行になる）。
         reason: None,
     };
     let delivery = deliver(event, container, sink);

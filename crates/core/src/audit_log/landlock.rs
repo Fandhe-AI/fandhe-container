@@ -1,35 +1,24 @@
-//! Landlock レイヤーの監査フック（SEC-4・TASK-41.3・#194）。
+//! Landlock レイヤーの監査フック（SEC-4・TASK-41.3）。
 //!
-//! # 役割
+//! Landlock ルール（TASK-39・CORE-5）により `EACCES` で拒否されたアクセス試行を観測した呼び出し側が、本モジュールの関数へ errno
+//! を渡し、[`AuditRecord`]（`AuditEvent::Landlock`）を 1 件組み立てる。純粋な errno 分類とレコード構築のみで、syscall も I/O
+//! も永続化も持たない（OS 非依存。3 OS でコンパイルされる）。
 //!
-//! Landlock ルール（TASK-39・CORE-5）により `EACCES` で拒否されたアクセス試行を観測した呼び出し側が、
-//! 本モジュールの関数へ errno を渡し、[`AuditRecord`]（`AuditEvent::Landlock`）を 1 件組み立てる。
-//! 純粋な errno 分類とレコード構築のみで、syscall も I/O も永続化も持たない（OS 非依存。3 OS でコンパイルされる）。
-//!
-//! # 呼び出し元・契約
-//!
-//! - `exec::observe_landlock_path_access`（TASK-39.5）が、Landlock 適用後（`restrict_self` 成功後）の同一スレッドで
-//!   試したプローブの結果ごとに [`landlock_denial_record_now`] を呼ぶ。1 回の拒否観測につきレコードはちょうど 1 件
+//! - `exec::observe_landlock_path_access`（TASK-39.5）が、Landlock 適用後（`restrict_self` 成功後）の同一スレッドで試したプローブの結果ごとに
+//!   [`landlock_denial_record_now`] を呼ぶ。1 回の拒否観測につきレコードはちょうど 1 件
 //! - 呼び出してよいのは「Landlock ruleset の適用に成功したスレッドでの観測」に限る。未適用の拒否は Landlock 由来ではない
-//! - 渡すパスは呼び出し側のもの（本番ではコンテナ内パス）。改行・制御文字を含みうるため、出力側（#839）でエスケープする
-//! - [`AuditPath`] は上限で切り詰めるので、長いパスでも拒否試行の記録は失われない
-//!
-//! # 帰属の限界
-//!
-//! `EACCES` は DAC（通常のパーミッション）でも返る。レコードの意味は「Landlock 適用下で観測された `EACCES`」であり、
-//! Landlock 由来と証明したものではない。厳密な帰属はカーネル側の Landlock 監査（未実装）の担当。
-//!
-//! # 将来仕様（REPAIR-3: 実装済みを装わない）
-//!
-//! ワークロードの拒否は ABI 7 以上のカーネル監査（`AUDIT_LANDLOCK_ACCESS`・`AUDIT_LANDLOCK_DOMAIN`。読み手は
-//! auditd 等の外部）で記録する。`landlock_restrict_self` へのログ制御フラグの指定と、ABI 7 未満での縮退の表示は
-//! 実装済み（`crate::landlock::LandlockAuditMode`・#2026）。本モジュールのレコードはワークロードの拒否の証拠に使わない。
-//!
-//! Landlock にはユーザー空間への違反通知経路がなく、`EACCES` は呼び出したプロセス自身にしか返らない。
-//! したがってコンテナのワークロードプロセスが受けた拒否の捕捉（Linux 6.15+ の Landlock 監査ログ・auditd 連携）は
-//! 未実装（#840 は主経路失敗時のフォールバックのみ）、エントリポイントの `execveat` が `EACCES` を返した場合の配線は後続作業で、本モジュールは未対応。
-//! 本モジュールだけで SEC-4 の「100% 記録」を達成したとは扱わない。
-//! `std::fs` 操作が使う syscall はアーキ・libc 依存のため、syscall 番号は推測せず `None` を渡す運用とする。
+//! - 渡すパスは呼び出し側のもの（本番ではコンテナ内パス）。改行・制御文字を含みうるため、出力側でエスケープする。
+//!   [`AuditPath`] は上限で切り詰めるので、長いパスでも拒否試行の記録は失われない
+//! - 帰属の限界: `EACCES` は DAC（通常のパーミッション）でも返るため、レコードの意味は「Landlock 適用下で観測された `EACCES`」で、
+//!   Landlock 由来と証明したものではない。厳密な帰属はカーネル側の Landlock 監査（未実装）の担当。syscall 番号はアーキ・libc
+//!   依存のため推測せず `None` を渡す
+//! - ワークロードの拒否は ABI 7 以上のカーネル監査（`AUDIT_LANDLOCK_ACCESS`・`AUDIT_LANDLOCK_DOMAIN`。読み手は auditd 等の外部）で記録する。
+//!   `landlock_restrict_self` へのログ制御フラグの指定と ABI 7 未満での縮退の表示は実装済み（`crate::landlock::LandlockAuditMode`）。
+//!   本モジュールのレコードはワークロードの拒否の証拠に使わない
+//! - 未実装（REPAIR-3: 実装済みを装わない）: Landlock にはユーザー空間への違反通知経路がなく `EACCES`
+//!   は呼び出したプロセス自身にしか返らないため、ワークロードプロセスが受けた拒否の捕捉（Linux 6.15+ の Landlock 監査ログ・auditd
+//!   連携）と、エントリポイントの `execveat` が `EACCES` を返した場合の配線は未対応。本モジュールだけで SEC-4 の「100% 記録」
+//!   を達成したとは扱わない
 
 use std::path::Path;
 

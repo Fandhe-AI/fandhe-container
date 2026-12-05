@@ -1,59 +1,32 @@
-//! 複数スレッドのプロセスから制御チャネルの拒否と seccomp の拒否を期限付きで永続化する中継（Linux・macOS。SEC-4・REPAIR-5・SUP-1・SEC-1・#2058・#4689）。
+//! 複数スレッドのプロセスから制御チャネルと seccomp の拒否を期限付きで永続化する中継（Linux・macOS。SEC-4・REPAIR-5・SUP-1・SEC-1）。
 //!
-//! # 役割
+//! [`FileAuditSink`] は主経路を fork した使い捨ての子で実行するため、
+//! 複数スレッドのプロセスでは主経路を試行できず（`isolation_unavailable`）、`CAP_AUDIT_WRITE`
+//! の無い非特権起動では代替経路（カーネル監査）も失敗して拒否が残らない。
+//! 本中継は **スレッドを作る前の単一スレッドの時点で** 監査専用の子（helper）を fork して常駐させ、以後の `record` を socketpair
+//! 越しに渡す。helper は単一スレッドのままなので、持たせた [`FileAuditSink`] の隔離（主経路 → 代替経路 → 失敗通知）が働く。
 //!
-//! [`FileAuditSink`] は主経路のファイル I/O を fork した使い捨ての子で実行するため、呼び出しプロセスが
-//! 複数スレッドだと主経路を試行できず（`isolation_unavailable`）、`CAP_AUDIT_WRITE` の無い非特権起動では代替経路
-//! （カーネル監査）も失敗して拒否が残らない。supervisor の制御チャネルのサーバスレッドは監視スレッドと並行して
-//! 動くため常にこの状態になる。本中継は、**スレッドを作る前の単一スレッドの時点で** 監査専用の子プロセス
-//! （helper）を 1 つ fork して常駐させ、以後の `record` を socketpair 越しに helper へ渡す。helper は単一スレッドの
-//! ままなので、持たせた [`FileAuditSink`] の隔離（主経路 → 代替経路 → 失敗通知）がそのまま働く。
-//!
-//! # 契約
-//!
-//! - 構築（[`ControlAuditRelay::spawn`]）は呼び出しプロセスが単一スレッドのときだけ成功する（`FailedPrecondition`）。
-//!   制御チャネルの listener を bind する前に呼ぶこと（helper は fd 3 以上を閉じるため listener を持たない）
-//! - 段（`AuditRecord::stage`。#3121）は枠が運ばない。段つきの記録を通すと段は落ちる（現行の配線では段つきの
-//!   pre-pivot の記録は単一スレッドの launch が sink へ直接書き、中継を通らない。REPAIR-3）。落ちることは試験
-//!   `sec4_err4_3209_stage_is_dropped_by_relay_frame` が固定する（枠が段の有無でバイト同一・復号後は段なし）。
-//!   段つきを拒否せず落とすのは、記録そのものを失わないため（記録の成否で拒否は覆らない。fail-closed）
-//! - 運べるのは [`AuditEvent::PluginPeer`]（#2484。plugin-cri の peer 認証の拒否。socket のパスは mount と同じ枠で運ぶ）・
-//!   [`AuditEvent::ControlPeer`]・[`AuditEvent::Seccomp`]・[`AuditEvent::ExitSignal`]（#2236。launcher の
-//!   回収点が出す補助の `exit_signal`）・理由なしの [`AuditEvent::Mount`]（#2481。supervisor の `start` が作業スレッドで
-//!   出す bind・sysfs の拒否。パスは生バイトで運ぶ）・閉じた表（`MOUNT_REASONS`）の理由つきの `Mount`（#2623。start の
-//!   作業スレッドが出す rootfs の固定の検証後の差し替えの 2 理由）・[`AuditEvent::PastaVerify`]（#3330。
-//!   supervisor の `start` が構築済みの中継経由で期限つきに配送する pasta バイナリの再検証の拒否。理由は閉じた表
-//!   `PASTA_VERIFY_REJECTIONS` の 2 理由）・[`AuditEvent::PodNamespaceJoin`]（#2872。start の作業スレッドが出す
-//!   pod の namespace join の受理と拒否。結果は閉じた表 `PodNamespaceJoinOutcome::ALL` で、パスは持たない）・
-//!   [`AuditEvent::NetnsJoin`]（#3069。init 所有の netns への参加指定の受理と拒否。結果は閉じた表 `NetnsJoinOutcome::ALL`）・
-//!   [`AuditEvent::ExecTarget`]（#4819。start の作業スレッドが出す pid の TARGET の解決の拒否。理由は閉じた表
-//!   `ViolationReason::EXEC_TARGET_REASONS`）の記録だけ。理由つきの `Mount`・`PodNamespaceJoin`・`NetnsJoin`・`ExecTarget` は
-//!   Linux でしか起きない（exec・pod・netns が Linux 限定）ため Linux だけが運び、macOS では `InvalidArgument`（枠が届いても
-//!   壊れた枠として捨てる。#4689）（他の層と、表に無い理由の `Mount`・`PastaVerify`・`ExecTarget` は
-//!   `InvalidArgument`。理由トークンは静的文字列の開いた語彙で、復号側が閉じた表へ戻せるものだけを運ぶ。それ以外の
-//!   理由つきの記録は単一スレッドの launch が `FileAuditSink` へ直接出す）。時刻・PID・
-//!   コンテナ ID・理由トークン（seccomp は種別トークンと syscall 番号・arch）を固定の枠で送り、helper が [`AuditRecord`] を
-//!   組み直す（生のバイト列を記録として扱わない。REPAIR-2）。seccomp の記録は supervisor の seccomp 通知ループ
-//!   （`record_seccomp_denial_for` 経由。SEC-4・REPAIR-5・#2025）が書く
-//! - `record` は helper の応答を [`RECORD_WAIT_LIMIT`] まで待つ（helper の sink の最悪待ち時間と同じ）。応答が無ければ
-//!   helper を SIGKILL して以後の `record` を `Unavailable` で拒否する（ずれた応答を次の要求へ取り違えない。fail-closed）。
-//!   拒否の判定自体は呼び出し側で既に確定しており、本中継の失敗は判定を覆さない
-//! - 応答は成功・失敗・「主経路の fork が `EAGAIN` で失敗し代替経路も失敗」の 3 値。最後のものは親が `Internal` に
-//!   副原因 `ErrorDetail::IsolationForkAgain` を付けて返す（helper が通知 1 行を出せなくても種別が呼び出し元の
-//!   構造化ログに残る。SEC-4・REPAIR-2・REPAIR-4・#4702）。未知の値は従来の失敗として扱う
+//! - 構築（`ControlAuditRelay::spawn`）は呼び出しプロセスが単一スレッドのときだけ成功する（`FailedPrecondition`）。制御チャネルの listener
+//!   を bind する前に呼ぶこと（helper は fd 3 以上を閉じるため listener を持たない）
+//! - 段（`AuditRecord::stage`）は枠が運ばず、段つきの記録を通すと段は落ちる（REPAIR-3。試験 `sec4_err4_3209_stage_is_dropped_by_relay_frame`
+//!   が固定）。拒否せず落とすのは記録そのものを失わないため（fail-closed）
+//! - 運べる記録は閉じた集合: PluginPeer・ControlPeer・Seccomp・ExitSignal・Mount（理由なし、または閉じた表 `MOUNT_REASONS` の理由つき）・
+//!   PastaVerify（`PASTA_VERIFY_REJECTIONS`）・PodNamespaceJoin（`PodNamespaceJoinOutcome::ALL`）・NetnsJoin（`NetnsJoinOutcome::ALL`）・
+//!   ExecTarget（`ViolationReason::EXEC_TARGET_REASONS`）。
+//!   理由つきの `Mount`・`PodNamespaceJoin`・`NetnsJoin`・`ExecTarget` は Linux だけが運び、macOS では壊れた枠として `InvalidArgument` で捨てる。
+//!   他の層と表に無い理由も `InvalidArgument`。理由トークンは静的文字列の開いた語彙で、復号側が閉じた表へ戻せるものだけを運ぶ
+//!   （それ以外の理由つきの記録は単一スレッドの launch が `FileAuditSink` へ直接出す）。時刻・PID・コンテナ ID・理由トークン
+//!   （seccomp は種別トークンと syscall 番号・arch）を固定の枠で送り、helper が [`AuditRecord`] を組み直す（生のバイト列を記録として扱わない。REPAIR-2）
+//! - `record` は helper の応答を [`RECORD_WAIT_LIMIT`] まで待ち、無ければ helper を SIGKILL して以後の `record` を `Unavailable`
+//!   で拒否する（fail-closed）。拒否の判定自体は呼び出し側で確定しており、本中継の失敗は覆さない
+//! - helper の pid は「未回収の自分の子」と確かめられなくなったら回収済みの印を立て、以後 `waitpid` も kill もしない（pid
+//!   再利用で別の子を kill し得るため）。macOS（pidfd が無い）の kill は `waitpid(WNOHANG)` で未回収と確かめた直後の pid へ送る。
+//!   構築は SIGCHLD が自動回収（`SIG_IGN`・`SA_NOCLDWAIT`）か独自ハンドラなら `Unavailable` で拒否する（`FileAuditSink` と同じ検査。
+//!   helper が回収されるまでゾンビとして pid を保持することが前提）。構築の後に呼び出しプロセスが SIGCHLD を変えないこと
+//!   （変えると helper の終了と同時に回収され、pid が自分の別の子へ再利用され得る）
 //! - 親が終了すると socketpair が EOF になり helper も終了する。drop でも SIGKILL して回収を試みる
-//! - helper の pid は、一度「未回収の自分の子」と確かめられなくなったら（回収済み・`ECHILD`・失敗）回収済みの印を立て、
-//!   以後は `waitpid` も kill もしない（回収後に pid が再利用されると、別の子を回収・kill し得るため。SUP-1・SEC-4・#4689）
-//! - macOS（pidfd が無い）: kill は `waitpid(WNOHANG)` で未回収と確かめた直後の pid へ送る。構築は SIGCHLD が自動回収
-//!   （`SIG_IGN`・`SA_NOCLDWAIT`）か独自ハンドラなら `Unavailable` で拒否する（`FileAuditSink` と同じ検査。helper が回収されるまで
-//!   ゾンビとして pid を保持することが前提）。構築の後に呼び出しプロセスが SIGCHLD を変えないこと（変えると helper の終了と同時に
-//!   回収され、pid が自分の別の子へ再利用され得る）
-//! - [`ControlAuditRelay::spawn_ignoring_stop_signals`]（#3300。plugin-cri と supervisor が使う〔#3415〕）の helper は SIGTERM・SIGINT を無視する（グループ・cgroup 宛ての
-//!   停止で先に死なない）。終わるのは本体の終了（EOF）か SIGKILL のとき。本体が死んだ後の残存は最悪 [`RECORD_WAIT_LIMIT`]
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! helper が死んだ後の再起動はしない（以後 `Unavailable`。呼び出し側が構造化ログへ縮退する）。
+//! - 応答は成功・失敗・「主経路の fork が `EAGAIN` で失敗し代替経路も失敗」の 3 値（`ACK_OK`・`ACK_FAIL`・`ACK_FAIL_FORK_AGAIN` の doc）。
+//!   停止シグナルを無視する helper は `spawn_ignoring_stop_signals` の doc。helper が死んだ後の再起動はしない（未実装。REPAIR-3）
 
 use std::ffi::OsStr;
 use std::io::{Read, Write};
@@ -749,17 +722,18 @@ impl ControlAuditRelay {
         Self::spawn_inner(sink, false, None)
     }
 
-    /// [`ControlAuditRelay::spawn`] と同じだが、helper が SIGTERM・SIGINT を `SIG_IGN` にしてから動く（#3300）。
+    /// [`ControlAuditRelay::spawn`] と同じだが、helper が SIGTERM・SIGINT を `SIG_IGN` にしてから動く。
     ///
-    /// プロセスグループ宛ての SIGTERM や systemd の `KillMode=control-group`（cgroup 全体宛て）で helper が本体より
-    /// 先に死ぬと、本体のドレイン中の拒否が `@audit.log` に届かない（SEC-4）。本口の helper は停止シグナルでは死なず、
-    /// 本体の終了（socketpair の EOF）で `serve` から戻って終わる。本体が先に死んだ後に残る時間は、処理中の 1 件を
-    /// 書き終えるまでで最悪 [`RECORD_WAIT_LIMIT`]（REPAIR-5）。`SIGKILL` は無視できないので最終の回収は妨げない。
-    /// helper は exec しない（`SIG_IGN` はコンテナ内のコマンドへ持ち込まれない）。helper の子（`FileAuditSink` の隔離の
-    /// 子）も無視を継承するが、期限と SIGKILL で回収される。
+    /// プロセスグループ宛ての SIGTERM や systemd の `KillMode=control-group`（cgroup 全体宛て）で helper が本体より先に死ぬと、
+    /// 本体のドレイン中の拒否が `@audit.log` に届かない（SEC-4）。
+    /// 本口の helper は停止シグナルでは死なず、本体の終了（socketpair の EOF）で `serve` から戻って終わる。
+    /// 本体が先に死んだ後に残る時間は、処理中の 1 件を書き終えるまでで最悪 [`RECORD_WAIT_LIMIT`]（REPAIR-5）。`SIGKILL`
+    /// は無視できないので最終の回収は妨げない。
+    /// helper は exec しない（`SIG_IGN` はコンテナ内のコマンドへ持ち込まれない）。helper の子（`FileAuditSink` の隔離の子）
+    /// も無視を継承するが、期限と SIGKILL で回収される。
     ///
-    /// 呼び出し元: plugin-cri の `open_audit_relay_in` と supervisor の `open_control_audit_relay`（#3415）。supervisor は
-    /// 本体が停止シグナルのハンドラを持たず即座に死ぬため、守れるのは到着時に helper が書いている途中の 1 件に限る。
+    /// 呼び出し元: plugin-cri の `open_audit_relay_in` と supervisor の `open_control_audit_relay`。supervisor
+    /// は本体が停止シグナルのハンドラを持たず即座に死ぬため、守れるのは到着時に helper が書いている途中の 1 件に限る。
     pub fn spawn_ignoring_stop_signals(sink: FileAuditSink) -> Result<Self, TraitError> {
         Self::spawn_inner(sink, true, None)
     }
@@ -928,7 +902,7 @@ impl ControlAuditRelay {
     ///
     /// ロック取得も期限内で打ち切り(別の記録が helper の応答待ちで保持している間は `try_lock` を
     /// 短い間隔で試す)、取得後に残り時間を再計算する。残りが無ければ送信せず `Timeout`。
-    /// 期限なしのときは従来どおり無期限にロックを待ち、応答待ちは [`RECORD_WAIT_LIMIT`] まで。
+    /// 期限なしのときは無期限にロックを待ち、応答待ちは [`RECORD_WAIT_LIMIT`] まで。
     fn exchange_until(&self, frame: &[u8], deadline: Option<Instant>) -> Result<(), TraitError> {
         let timed_out = || {
             err(
@@ -1017,7 +991,7 @@ fn ack_for(result: &Result<(), super::AuditWriteFailure>) -> u8 {
     }
 }
 
-/// 親側: 応答の 1 バイトを結果へ写す。fork の `EAGAIN` は `Internal` に副原因を付ける（未知の値は従来の失敗）。
+/// 親側: 応答の 1 バイトを結果へ写す。fork の `EAGAIN` は `Internal` に副原因を付ける（未知の値は副原因なしの失敗）。
 fn ack_result(ack: [u8; 1]) -> Result<(), TraitError> {
     let primary = match ack {
         [ACK_OK] => return Ok(()),
@@ -1070,8 +1044,8 @@ impl Drop for ControlAuditRelay {
 mod tests {
     use super::*;
 
-    /// SEC-4・REPAIR-2・REPAIR-4・#4702: 主経路の fork の `EAGAIN` は helper の応答の別の値で往復し、親の失敗に
-    /// 副原因 `IsolationForkAgain` と文言の種別が残る。他の失敗・未知の値は副原因なしの従来の失敗、成功は成功のまま。
+    /// SEC-4・REPAIR-2・REPAIR-4: 主経路の fork の `EAGAIN` は helper の応答の別の値で往復し、親の失敗に
+    /// 副原因 `IsolationForkAgain` と文言の種別が残る。他の失敗・未知の値は副原因なしの失敗、成功は成功のまま。
     #[test]
     fn sec4_4702_fork_again_survives_relay_ack() {
         use super::super::{AuditWriteError, AuditWriteErrorKind as K, AuditWriteFailure};

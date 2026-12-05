@@ -1,43 +1,28 @@
-//! 監査レコードのローカルファイル書き込み経路（SEC-4・TASK-41.5.1・#839）。
+//! 監査レコードのローカルファイル書き込み経路（SEC-4・TASK-41.5.1）。
 //!
-//! # 役割
+//! [`AuditRecord`] を JSON Lines（1 行 1 オブジェクト・LF 終端）にエンコードし、追記専用ファイルへ書き込む「主経路」を提供する。
+//! 書き込み失敗は panic させず [`AuditWriteError`] で返し、[`AuditFallback`] を介して代替経路（TASK-41.5.2 のカーネル監査フォールバック。
+//! 実体は `kernel_audit` の `KernelAuditFallback`）へ引き渡せる。
 //!
-//! [`AuditRecord`] を JSON Lines（1 行 1 オブジェクト・LF 終端）にエンコードし、追記専用ファイルへ
-//! 書き込む「主経路」を提供する。書き込み失敗は panic させず [`AuditWriteError`] で返し、
-//! [`AuditFallback`] を介して代替経路（TASK-41.5.2・#840 のカーネル監査フォールバック）へ引き渡せる。
-//!
-//! # 呼び出し元・契約
-//!
-//! - 各レイヤーのフック（seccomp / Landlock / マウント。TASK-41.2〜41.4）が組み立てた [`AuditRecord`] を
-//!   supervisor / CLI の配線が [`write_with_fallback`] へ渡す想定（`AuditSink` への適合は `FileAuditSink`〔#1594〕で実装済み）
-//! - [`encode_json_line`] はワイヤースキーマの単一の定義点。#840。本体は非公開 DTO で、封筒（`event`）は共通ログ型 `logging::LogLine` が付ける（#3115・ERR-4）
-//! - 全キー常在の固定スキーマ。値が無いものは `null`（`reason` だけは対象外の層で省略。`container_id` は常在で、段を持つ記録だけその後ろに `stage`。#3121）。`path` は lossy UTF-8 で、制御文字・改行・NUL は
-//!   JSON エスケープされる（ログ注入対策: 生の LF は行末の 1 個だけ）
-//! - [`AuditFileWriter::open`] は symlink・FIFO・他者所有・group/other 権限付きのファイルを拒否する。
-//!   親ディレクトリも `/` から 1 要素ずつ `O_NOFOLLOW|O_DIRECTORY` で辿って fd で固定し、いずれかが
-//!   symlink・非ディレクトリ・root でも実効 uid 所有でもない・group/other 書き込み可（sticky 付きの祖先は
-//!   許容。直接の親は不可）なら拒否する。ファイルは固定した親 fd の `/proc/self/fd/N/<name>` 経由で開き、
-//!   検証後の親の差し替え（TOCTOU）を防ぐ
-//! - 書き込みは `flock`（排他）を `AUDIT_LOCK_TIMEOUT` を上限に取得してから 1 レコードずつ行う。複数の
-//!   writer（同一プロセス内・別プロセス）が同じファイルを開いても、`write_all` の複数 write の間に他者の
-//!   追記が割り込まず、行が混ざらない。ロック下で末尾が LF でなければ行頭 LF で破損行を隔離する
-//! - 同一プロセス内の書き手は、`flock` を取る前にプロセス全体で 1 本の FIFO（`TurnQueue`）に並び、
-//!   先頭の 1 者だけが `flock` をポーリングする。解放側は `flock` を手放してから次の待ち手へ順番を渡すため、
-//!   解放直後に取り直す書き手が他のスレッドを飢えさせない（#1703）。プロセス間は従来どおり `flock` の
-//!   ポーリングのみで、プロセス間の FIFO は保証しない（本番の `FileAuditSink` は 1 レコードごとに子プロセスで
-//!   書くため、プロセス内の待ち行列は事実上空である）
-//! - 部分書き込みで壊れた行は、次回書き込みの行頭に LF を付けて独立した行に隔離する（読み手は破損行を
-//!   読み飛ばす）。失敗時の重複（主経路に部分書き込み＋フォールバックにも記録）は許容し、欠落は許容しない
-//! - macOS（#2429）も同じ規則で、親は `openat` の fd 相対で辿り、最終要素は `lstat_at` で種別を見てから
-//!   `O_NOFOLLOW|O_NONBLOCK` で開く。さらに mode bits を迂回できる拡張 ACL を親の各要素とファイルで拒否する。
-//!   `probe_append`（`O_TMPFILE` が Linux 固有）は macOS では `Unsupported` のまま（REPAIR-3）
-//! - Windows は symlink・所有者の信頼境界を検査できないため `open` は `Unimplemented` 相当の
-//!   `Unsupported`（fail-closed。#2430）
-//!
-//! # 将来仕様
-//!
-//! 代替経路の実体は `kernel_audit` の `KernelAuditFallback`（主経路の失敗時にだけカーネル監査へ送る）。
-//! 常時の二重記録（tee）によるクラッシュ・改ざん時の記録保持は未実装（REPAIR-3）。
+//! - 各レイヤーのフック（TASK-41.2〜41.4）が組み立てた [`AuditRecord`] を supervisor / CLI の配線が [`write_with_fallback`] へ渡す。
+//!   [`encode_json_line`] はワイヤースキーマの単一の定義点で、本体は非公開 DTO、封筒（`event`）は共通ログ型 `logging::LogLine` が付ける（ERR-4）
+//! - 全キー常在の固定スキーマ。値が無いものは `null`（`reason` だけは対象外の層で省略。`container_id` は常在で、
+//!   段を持つ記録だけその後ろに `stage`）。`path` は lossy UTF-8 で、制御文字・改行・NUL は JSON エスケープされる（ログ注入対策: 生の
+//!   LF は行末の 1 個だけ）
+//! - [`AuditFileWriter::open`] は symlink・FIFO・他者所有・group/other 権限付きのファイルを拒否する。親ディレクトリも `/` から 1 要素ずつ
+//!   `O_NOFOLLOW|O_DIRECTORY` で辿って fd で固定し、いずれかが symlink・非ディレクトリ・root でも実効 uid 所有でもない・group/other
+//!   書き込み可（sticky 付きの祖先は許容。直接の親は不可）なら拒否する。ファイルは固定した親 fd の `/proc/self/fd/N/<name>`
+//!   経由で開き、検証後の親の差し替え（TOCTOU）を防ぐ
+//! - 書き込みは `flock`（排他）を `AUDIT_LOCK_TIMEOUT` を上限に取得してから 1 レコードずつ行う。複数の writer（同一プロセス内・
+//!   別プロセス）が同じファイルを開いても、`write_all` の複数 write の間に他者の追記が割り込まず、行が混ざらない。
+//!   同一プロセス内の順番待ちは `TurnQueue`（プロセス間の FIFO は保証しない）
+//! - 部分書き込みで壊れた行は、ロック下で末尾が LF でなければ次回書き込みの行頭に LF
+//!   を付けて独立した行に隔離する（読み手は破損行を読み飛ばす）。
+//!   失敗時の重複（主経路に部分書き込み＋フォールバックにも記録）は許容し、欠落は許容しない
+//! - macOS も同じ規則で、親は `openat` の fd 相対で辿り、最終要素は `lstat_at` で種別を見てから `O_NOFOLLOW|O_NONBLOCK` で開く。mode bits
+//!   を迂回できる拡張 ACL を親の各要素とファイルで拒否する。`probe_append`（`O_TMPFILE` が Linux 固有）は macOS では `Unsupported` のまま（REPAIR-3）
+//! - Windows は symlink・所有者の信頼境界を検査できないため `open` は `Unimplemented` 相当の `Unsupported`（fail-closed。#2430）。
+//!   常時の二重記録（tee）によるクラッシュ・改ざん時の記録保持は未実装（REPAIR-3）
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -416,7 +401,7 @@ fn encode_audit_body<F: Serialize>(body: &F) -> Result<Vec<u8>, AuditWriteError>
 /// レコードを JSON 1 行（LF 終端）へエンコードする。
 ///
 /// 非 UTF-8 のパスは lossy 変換する（`Serialize for Path` は非 UTF-8 でエラーになるため使わない）。
-/// 出力は共通ログ型 `LogLine` 経由で、移行前とバイト列が同じ（#3115・ERR-4）。
+/// 出力は共通ログ型 `LogLine` 経由（ERR-4）。
 pub fn encode_json_line(record: &AuditRecord) -> Result<Vec<u8>, AuditWriteError> {
     encode_audit_body(&audit_line_dto(record))
 }
@@ -801,7 +786,7 @@ fn open_checked(path: &Path) -> Result<AuditFileWriter, AuditWriteError> {
     // （所有者・権限検証済みで fd 固定）であること、O_NOFOLLOW|O_NONBLOCK、および open 後の
     // fstat 再検証で防ぐ。
     match std::fs::symlink_metadata(&via_fd) {
-        // symlink・ディレクトリは従来どおり Open 失敗として扱う（open(2) の ELOOP / EISDIR 相当）。
+        // symlink・ディレクトリは Open 失敗として扱う（open(2) の ELOOP / EISDIR 相当）。
         Ok(m) if m.file_type().is_symlink() || m.file_type().is_dir() => return Err(open_err()),
         Ok(m) if !m.file_type().is_file() => {
             return Err(AuditWriteError::new(AuditWriteErrorKind::NotRegularFile));
@@ -1062,7 +1047,7 @@ impl AuditWriteFailure {
     ///
     /// キーは `event`・`code`・`primary`・`primary_code`・`fallback`・`fallback_code` の固定順。
     /// 値はすべて固定トークンで、レコード内容・パス・errno を含めない（ログ注入・秘密情報の回避）。
-    /// 出力は共通ログ型 `LogLine` 経由で、移行前の `writeln!` とバイト列が同じ（#3209・ERR-4）。
+    /// 出力は共通ログ型 `LogLine` 経由（ERR-4）。
     /// 書き込みは `write_all` 1 回で、`writeln!` のように断片に分かれない。
     pub fn write_json_line(&self, out: &mut dyn Write) -> std::io::Result<()> {
         let body = AuditWriteFailureDto {
@@ -1125,7 +1110,7 @@ mod tests {
     /// SEC-4・#2027: 別の open file description が排他 `flock` を保持していれば `probe_append` は `Lock` で失敗し、
     /// 解放後は監査ログへ 1 バイトも書かずに成功する(open できるだけでは記録経路の確認にならない)。
     /// 並列の他の試験が fork した子が fd の複製を持っていても、明示解放(`LOCK_UN`)で通ることを毎回照合する
-    /// (並列の全件実行での間欠失敗の原因。REPAIR-12・#3292)。
+    /// (並列の全件実行での間欠失敗の原因。REPAIR-12)。
     #[cfg(unix)]
     #[test]
     fn sec4_2027_probe_append_fails_while_locked_elsewhere() {
@@ -1479,7 +1464,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・ERR-4・#3121: 段なしの記録は全層で `"stage"` キーを持たず、末尾は従来どおり `container_id`。
+    /// SEC-4・ERR-4・#3121: 段なしの記録は全層で `"stage"` キーを持たず、末尾は `container_id`。
     #[test]
     fn sec4_3121_records_without_stage_keep_bytes() {
         let events = [

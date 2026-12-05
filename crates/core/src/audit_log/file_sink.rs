@@ -1,116 +1,32 @@
-//! 本番用の監査記録先 [`FileAuditSink`]（SEC-4・SUP-6・TASK-41・TASK-163 追補・#1594）。
+//! 本番用の監査記録先 [`FileAuditSink`]（SEC-4・SUP-6・TASK-41・TASK-163 追補）。
 //!
-//! # 役割
+//! 主経路（ローカルファイルへの JSON Lines 追記。`AuditFileWriter`）と代替経路（カーネル監査。`KernelAuditFallback`）を `write_with_fallback`
+//! で束ね、[`AuditSink`] を実装する全レイヤー共有の本番実体。core に置くのは、利用者が supervisor に限られない（CLI の plugin
+//! 信頼検証など）ため（`StateStore` の前例。TASK-31・OCI-5）。ファイルの権限・限界・失敗通知は [`FileAuditSink`] の doc。
 //!
-//! 主経路（ローカルファイルへの JSON Lines 追記。`AuditFileWriter`）と代替経路（カーネル監査。
-//! `KernelAuditFallback`）を `write_with_fallback` で束ね、[`AuditSink`] を実装する。supervisor の
-//! `exec::run_command`（exec 対象の拒否の永続化）のほか、mount 検証/API・plugin 信頼検証・seccomp フックが
-//! 同じ [`AuditSink`] 経由で使う想定の、全レイヤー共有の本番実体。
-//!
-//! # 置き場所の判断
-//!
-//! core に置く。利用者が supervisor に限られない（CLI 側の plugin 信頼検証などからも使う）ことと、
-//! `StateStore` がトレイトもファイルベース既定実装も core に置く前例（TASK-31・OCI-5）に揃えるため。
-//! 別の記録先は [`AuditSink`] の別実装として差し替えられる。
-//!
-//! # 既定パスと所有者・権限の前提
-//!
-//! - 既定パスは `<状態ルート>/@audit.log`（[`AUDIT_LOG_FILE_NAME`]。OCI-5 の状態ルート。root 実行は
-//!   `/run/fandhe-container`、rootless は `$XDG_RUNTIME_DIR/fandhe-container`）。`@` 始まりは `ContainerId` の
-//!   許容文字に含まれないため、コンテナ ID と衝突せず `list` 等からも読み飛ばされる
-//! - 構築（本番）は [`FileAuditSink::in_state_store`] のみ。open 済みの `FileStateStore` を要求して順序を型で固定する
-//!   （`FileStateStore::open` は状態ルートに `@revision.init-*` 以外のエントリがあると既存ストアとみなして
-//!   `@revision` を初期化しないため、open より前に `@audit.log` を作ると永久に fail-closed になる）
-//! - ファイルは 0600・実効 uid 所有・ハードリンク数 1、親は 0700 の状態ルート。symlink・FIFO・他者所有・
-//!   g/o 権限付きは `AuditFileWriter::open` が拒否し、その場合は代替経路へ回る
-//! - **限界（rootless。SEC-5）**: ログの所有者は実効 uid（コンテナ内 root の写し先と同じホスト UID）で、
-//!   `CAP_AUDIT_WRITE` が無いため代替経路（カーネル監査）も使えない。同じホストユーザーの権限を得た主体は
-//!   ログを書き換え・削除できる（改ざん耐性は無い。本質的な限界）
-//!
-//! # 排他とタイムアウト（REPAIR-5）
-//!
-//! - このシンクはプロセス内 `Mutex` を持たない。排他は `AuditFileWriter::write_record` の `flock`（open file
-//!   description 単位）が担い、別プロセス・別スレッドのいずれも直列化される。同一プロセス内の書き手は
-//!   `file_writer` 側の FIFO（#1703）で順番に並ぶが、本シンクは 1 レコードごとに子プロセスで書くため事実上使われない
-//! - **主経路のファイル I/O は fork した使い捨ての子プロセスで行い、親は [`PRIMARY_WRITE_TIMEOUT`] だけ待つ**。
-//!   `write_all`・`sync_data` には期限を付けられず（ストレージ停止で戻らない）、スレッドでの隔離は時間切れ後に
-//!   スレッドが残って以後の fork（exec の worker は `Threads: 1` 必須）を妨げるため、プロセスで隔離する。
-//!   時間切れの子は SIGKILL で止め、親は `isolation_timeout` を主経路の失敗として代替経路（カーネル監査）へ進む
-//!   （代替経路はストレージに触れず、ACK は [`KERNEL_AUDIT_ACK_TIMEOUT`] が上限）。D 状態で SIGKILL が
-//!   効かない子は PID を追跡して後続の呼び出しで回収し、未回収が上限に達したら fork せず代替経路へ進む
-//!   （スレッドではないので親の `Threads` は増えない）。未回収の子の追跡の `Mutex` が poison すると、以後
-//!   プロセスが終わるまで上限到達扱いになり、主経路・通知の子を fork しない（fail-closed）。Windows は隔離を
-//!   提供せず常に代替経路へ進む（CLI-1）。macOS は pidfd が無く、SIGCHLD が自動回収のプロセスでは主経路を試さず
-//!   代替経路へ進む（#2429。pid 再利用の窓を閉じるため）
-//! - 子は `close_range(2)`（Linux 5.11 以降。exec の子と同じ前提。macOS は `proc_pidinfo` で fd を列挙して閉じ、
-//!   再列挙で残りが無いことを確かめる）で fd 3 以上を閉じてから処理する（D 状態で
-//!   残った子が呼び出し側の `flock`・pipe の書き込み端を持ち続けない）。閉じられないカーネルでは処理せずに
-//!   終わり、主経路は `isolation_fds_not_closed` で代替経路へ、通知はスレッドでの出し直しへ進む。**限界
-//!   （REPAIR-3）**: Linux 5.11 未満では主経路は常に使われない（代替経路が成功すると通知も出ないため、ファイルは
-//!   黙って使われないままになる。両経路が失敗したときの通知の `primary` が `isolation_fds_not_closed` になり、
-//!   fork 不能の `isolation_unavailable`・`isolation_fork_again` と見分けられる）
-//! - 子の結果は終了 status ではなく子が書く結果 pipe の印で受ける（`SIGCHLD` が `SIG_IGN`・`SA_NOCLDWAIT` の
-//!   プロセス（macOS は `SIG_DFL` 以外の独自ハンドラも）では子が回収され status が失われるため）。印は「開始」（通知の子が出力先へ書き込む直前に書く）と
-//!   「結果」（終了コード）の 2 種類。シグナルは fork 直後に開いた pidfd 経由で送り、`waitpid` が `ECHILD` を
-//!   返した子（回収済み）へは送らない（pid 再利用対策。CORE-1）
-//! - 子は `fork_single_threaded` で作る。呼び出しプロセスが複数スレッドだと fork できないため、その場合は
-//!   主経路を試行せず `isolation_unavailable` で代替経路へ進む（期限を保証できない I/O を呼び出しスレッドで
-//!   実行しない。fail-closed）。fork が `EAGAIN`（多くは資源上限）で失敗した場合だけ `isolation_fork_again`、
-//!   それ以外の fork 失敗は `isolation_unavailable`（#4702）。supervisor の exec は単一スレッドのプロセスから呼ぶ契約
-//! - 1 回の `record` の待ち時間の上限は [`RECORD_WAIT_LIMIT`]（主経路・代替経路・失敗通知の上限の合算。
-//!   定期 exec〔healthcheck。TASK-161〕へ配線するときは、この値を呼び出し側の期限の積み上げに含める）
-//! - 呼び出し側（supervisor）の記録点は worker を回収した後の親プロセスで、sink が詰まっても worker・
-//!   コマンドは残らない
-//!
-//! # 書くたびに開き直す理由
-//!
-//! 1. `KernelAuditFallback` は `Send` 境界のない transport を持つため、保持すると `AuditSink: Send + Sync` を
-//!    満たせない。生成関数を持ち毎回作る（送信ごとに socket を開閉する設計なのでコストは変わらない）
-//! 2. fd を持たないので、sink 生成後に fork する exec の worker（コンテナの mnt ns・cgroup に入る）へ
-//!    ホストの監査ファイルの fd が継承されない
-//! 3. 毎回、親ディレクトリ・ファイルの信頼検査をやり直すため、差し替え・ローテーションに追従しつつ検査を保てる
-//!
-//! # 両経路失敗時
-//!
-//! 固定スキーマの 1 行（`AuditWriteFailure::write_json_line`）を **本 sink が 1 回だけ** stderr へ出し、
-//! `INTERNAL` を返す。stderr への出力も fork した子プロセスで行い、[`NOTIFY_WAIT`] で打ち切る（出力先が満杯の
-//! パイプで詰まっても、スレッドを残さず以後の exec を妨げない）。子で出せたと確認できないとき（複数スレッドで
-//! fork できない・fork 失敗・未回収の子が上限・子のシグナル死・継承 fd を閉じられない・書き込み失敗・書き込みに
-//! 達する前の時間切れ）は、上限付きの短命スレッドで出し直す（未完了 [`NOTIFY_QUEUE_CAP`] 件で頭打ち）。子が
-//! 書き込みを始めた（「開始」の印がある）後に [`NOTIFY_WAIT`] を超えて詰まった場合だけは出し直さない（同じ
-//! 出力先で詰まるだけのため）。書き込みを始めた子が失敗した後の出し直しは、途中まで出た断片と完全な行が 1 行に
-//! 連結されないよう、先頭に改行を 1 つ付ける（REPAIR-4）。**fail-closed**: 出し直しのスレッドが詰まった出力先で
-//! 残ると、単一スレッドだったプロセスはそれ以後 fork できず、以後の exec の worker 生成は拒否される。完了した
-//! スレッドは join し、スレッド数が元へ戻るのを [`NOTIFY_THREAD_EXIT_WAIT`] まで待つ（join の直後は解放前の
-//! スレッドが数に残り、続く fork が `MultiThreaded` で拒否され得るため。上限を超えたら待たずに戻る）。
-//! `AuditDelivery::SinkFailed` はこの行を再構成できないため、呼び出し側は二重に出さない。
-//! 拒否の判定は覆らない（fail-closed）。主経路だけ失敗して代替経路に記録できた場合の運用通知は未実装。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! `/run` は tmpfs のため再起動を越える保持は保証しない。永続的な置き場所（`/var/log` 等）・ローテーション・
-//! 常時の二重記録（tee）は未実装。
-//!
-//! 非 Linux の記録先（SEC-4）: macOS は #2247 で `FileStateStore::open` が通り、#2429 で主経路（`file_writer.rs` の
-//! `open_checked` の fd 相対 open と拡張 ACL の拒否、および本ファイルの `run_isolated` の macOS 版）が実装済みで、
-//! 主経路が成功すれば `AuditDelivery::Recorded` になる。macOS の `run_isolated` は pidfd・`close_range` が無いため、
-//! fork の前に SIGCHLD の自動回収（`SIG_IGN`・`SA_NOCLDWAIT`）と `SIG_DFL` 以外の独自ハンドラを拒否し（pid の再利用で別プロセスへ `kill` を送らない。
-//! 拒否時は `IsolationUnavailable` で代替経路へ進む）、子は継承 fd を `proc_pidinfo` の列挙で閉じて再列挙で確かめ、
-//! スレッド数も `proc_pidinfo` で数える（複数スレッドなら fork せず `MultiThreaded`）。macOS の代替経路
-//! （`kernel_audit.rs` は `UnsupportedTransport`）は未実装のため、主経路が失敗すれば記録は `SinkFailed` のままである
-//! （拒否の判定は覆らない。独自ハンドラを緩めない判断〔Agent の判断〕と拡張 ACL の判定不能の可用性の制約は
-//! `docs/design/audit-non-linux.md` 8 章。代替経路の方式は #2430 の案 N-L で未決定）。Windows ホストは `FileStateStore::open` が
-//! 設計上の恒久拒否（`FailedPrecondition`。状態はゲスト内の Linux パスに置く。#2428 の案 C・#4332）を返し、
-//! 記録先を持たず構築入口も fail-closed になる。
-//! Windows の主経路の隔離と非 Linux の代替経路の選択肢は `docs/design/audit-non-linux.md`（#2430・オーナー承認待ち）
-//! の判断資料にあり、方式は未決定である。
-//!
-//! `@audit.log` のサイズ上限（[`AUDIT_LOG_MAX_BYTES`]。16 MiB）は #2953 で入れた。entrypoint 層の理由
-//! （`stdio_null_not_null_device` 等）はコンテナの中身で引き起こせるため、定期 exec（healthcheck。TASK-161）を配線すると、
-//! コンテナ起点で tmpfs の `/run` が単調に増え得る。追記の直前に長さを見て、超えるなら書かずに `size_limit_exceeded`
-//! （主経路の失敗種別）で代替経路へ回す。超過は記録の失敗として通知されるため 1 件ずつ見える（SEC-4・CORE-7・REPAIR-5）。
-//! 同じ理由の連続の抑制とローテーションは未実装（REPAIR-3。helper が probe ごとの別プロセスで連続を判定できないため、
-//! 上限を採った）。
+//! - 既定パスは `<状態ルート>/@audit.log`（[`AUDIT_LOG_FILE_NAME`]。OCI-5 の状態ルート。root は `/run/fandhe-container`、rootless は
+//!   `$XDG_RUNTIME_DIR/fandhe-container`）。`@` 始まりは `ContainerId` の許容文字に無く、コンテナ ID と衝突せず `list` 等からも読み飛ばされる
+//! - 構築（本番）は [`FileAuditSink::in_state_store`] のみ。open 済みの `FileStateStore` を要求して順序を型で固定する（open より前に `@audit.log`
+//!   を作ると、`FileStateStore::open` が既存ストアとみなして `@revision` を初期化せず永久に fail-closed になる）
+//! - 主経路のファイル I/O は fork した使い捨ての子で行い、親は [`PRIMARY_WRITE_TIMEOUT`] だけ待つ（REPAIR-5）。`write_all`・`sync_data`
+//!   には期限を付けられず、スレッド隔離は残ったスレッドが以後の fork（exec の worker は `Threads: 1` 必須）を妨げるため。
+//!   時間切れの子は SIGKILL し、`isolation_timeout` を主経路の失敗として代替経路へ進む。fd・結果 pipe・シグナルは `run_isolated` の doc
+//! - 呼び出しプロセスが複数スレッドなら主経路を試行せず `isolation_unavailable` で代替経路へ進む（期限を保証できない I/O
+//!   を呼び出しスレッドで実行しない。fail-closed）。fork が `EAGAIN` で失敗したときだけ `isolation_fork_again`。supervisor の exec
+//!   は単一スレッドのプロセスから呼ぶ契約。Windows は隔離を提供せず常に代替経路へ進む（CLI-1）
+//! - 限界（REPAIR-3）: Linux 5.11 未満では主経路は常に使われない（`isolation_fds_not_closed`。代替経路が成功すると通知も出ず、
+//!   ファイルは黙って使われない）。1 回の `record` の待ち時間の上限は [`RECORD_WAIT_LIMIT`]。supervisor の記録点は worker を回収した後の
+//!   親プロセスで、sink が詰まっても worker・コマンドは残らない
+//! - 未実装（REPAIR-3）: `/run` は tmpfs のため再起動を越える保持は保証しない。永続的な置き場所（`/var/log` 等）・ローテーション・
+//!   常時の二重記録（tee）・主経路だけ失敗して代替経路に記録できた場合の運用通知
+//! - 非 Linux（SEC-4。`docs/design/audit-non-linux.md`）: macOS は主経路が実装済みで成功すれば `AuditDelivery::Recorded` になるが、
+//!   代替経路は未実装（#2430。方式は未決定でオーナー承認待ち）のため主経路が失敗すれば `SinkFailed`。Windows は `FileStateStore::open` が
+//!   恒久拒否（`FailedPrecondition`。状態はゲスト内の Linux パスに置く）し、記録先を持たず構築入口も fail-closed になる。
+//!   Windows の主経路の隔離と非 Linux の代替経路の選択肢は同書の判断資料にあり、方式は未決定
+//! - `@audit.log` のサイズ上限は [`AUDIT_LOG_MAX_BYTES`]（16 MiB。SEC-4・CORE-7・REPAIR-5）。entrypoint 層の理由（`stdio_null_not_null_device` 等）
+//!   はコンテナの中身で引き起こせるため、定期 exec（healthcheck。TASK-161）を配線するとコンテナ起点で tmpfs の `/run` が単調に増え得る。
+//!   追記の直前に長さを見て、超えるなら書かずに `size_limit_exceeded` で代替経路へ回し、1 件ずつ失敗として通知する。
+//!   同じ理由の連続の抑制とローテーションは未実装（REPAIR-3。helper が probe ごとの別プロセスで連続を判定できないため、上限を採った）
 
 use std::fmt;
 use std::io::Write;
@@ -160,8 +76,8 @@ const NOTIFY_THREAD_EXIT_WAIT: Duration = Duration::from_millis(50);
 ///
 /// 内訳は、主経路（`PRIMARY_WRITE_TIMEOUT` の 8 秒＋kill 後の回収待ち 1 秒）＋代替経路の ACK
 /// （[`KERNEL_AUDIT_ACK_TIMEOUT`]）＋失敗通知（子の `NOTIFY_WAIT` の 200 ms＋kill 後の回収待ち 1 秒＋出し直し
-/// スレッドの `NOTIFY_WAIT`＋スレッド数が戻るのを待つ 50 ms）で、合計 11.45 秒。定期 exec（healthcheck。TASK-161・#492／#2441・#2953 で
-/// 配線済み）では、`run_command` の `timeout` とは別にこの値が積み上がる。
+/// スレッドの `NOTIFY_WAIT`＋スレッド数が戻るのを待つ 50 ms）で、合計 11.45 秒。定期 exec（healthcheck。TASK-161）では、`run_command` の
+/// `timeout` とは別にこの値が積み上がる。
 pub const RECORD_WAIT_LIMIT: Duration = PRIMARY_WRITE_TIMEOUT
     .saturating_add(KILL_REAP_WAIT)
     .saturating_add(KERNEL_AUDIT_ACK_TIMEOUT)
@@ -426,30 +342,23 @@ fn settle(rx: &std::fs::File, otherwise: IsolatedOutcome) -> Isolated {
 /// `child` を fork した子プロセスで実行し、`timeout` まで終了を待つ（REPAIR-5）。`child` に渡す関数を呼ぶと
 /// 結果 pipe へ「開始」の印を書く（通知の子が出力先へ書き込む直前に呼ぶ。主経路は呼ばない）。
 ///
-/// 親にはスレッドも fd も残さない。子は `_exit` するため、終了コードは 0〜255。panic は 2。
-/// fork 前に親で stdio を flush しない（出力先が詰まると期限前に停止するため。
-/// `sys::fork_single_threaded_no_flush`）。期限超過は SIGKILL して回収を [`KILL_REAP_WAIT`] まで待ち、
-/// それでも回収できなければ追跡して後続の呼び出しで回収する。未回収が [`MAX_UNREAPED`] 件に
-/// 達していれば fork せず [`IsolatedOutcome::TooManyUnreaped`]（ゾンビの無制限な蓄積を防ぐ）。
+/// 親にはスレッドも fd も残さない。子は `_exit` するため、終了コードは 0〜255。panic は 2。fork 前に親で stdio を flush
+/// しない（出力先が詰まると期限前に停止するため。`sys::fork_single_threaded_no_flush`）。期限超過は SIGKILL して回収を [`KILL_REAP_WAIT`]
+/// まで待ち、回収できなければ追跡して後続で回収する。未回収が [`MAX_UNREAPED`] 件に達していれば fork せず [`IsolatedOutcome::TooManyUnreaped`]。
 ///
-/// - **継承 fd**: 子は `child` の前に fd 3 以上を結果 pipe の書き込み側だけ残して閉じる（`close_range`。
-///   SIGKILL が効かない D 状態の子が、呼び出し側の `flock`・pipe の書き込み端を持ち続けないため）。閉じられなければ
-///   `child` を実行せず [`CLOSE_FDS_FAILED_EXIT`] で終わる
-/// - **結果の受け渡し**: 子は `child` の戻り値（fd を閉じられなければ [`CLOSE_FDS_FAILED_EXIT`]）を結果 pipe へ
-///   印付きで書いてから `_exit` する。`SIGCHLD` が
-///   `SIG_IGN`・`SA_NOCLDWAIT`（macOS は独自ハンドラも）のプロセスでは子が自動回収されて `waitpid` が `ECHILD` を返し status が失われるが、
-///   pipe の値で結果を確定する（主経路の成功を失敗と取り違えて代替経路へ二重に記録しない）
-/// - **シグナル**: fork 直後（回収前）に開いた pidfd があれば `pidfd_send_signal` で送る（回収後に pid が
-///   再利用されても別プロセスへ届かない。`exec::ContainerChild` と同じ作法）。pidfd が無ければ、直前の
-///   `waitpid(WNOHANG)` が未回収（`Ok(None)`）を返したときだけ `kill(2)` する。`waitpid` が `ECHILD`（自動回収・
-///   他の回収者）・その他の失敗を返したときは、pidfd の有無によらず送らない（追跡して後続の呼び出しで回収する）。
-///   pidfd 経由で送るのも、`pidfd_open` の後に `waitpid(WNOHANG)` が未回収（`Ok(None)`）を返した後だけ
-/// - **残余のリスク（CORE-1）**: `SIGCHLD` を無視するプロセスでは、(1) pidfd が無いとき、確認から `kill` までの
-///   間に子が終了・自動回収され pid が再利用される窓が残る。(2) fork から `pidfd_open` までの間に子が終了・
-///   自動回収され pid が再利用されると、pidfd は別プロセスを指し得る。シグナルは `Ok(None)` を確かめた後だけ
-///   送るためこの pidfd へは送らないが、想定外の `waitpid` の失敗で追跡に載ると、そのプロセスが終わるまで
-///   未回収の 1 件として数える（fail-closed の向き）。いずれも pid の一巡が要る。根本対策は
-///   `clone3(CLONE_PIDFD)` で fork と同時に pidfd を得ること（未実装）
+/// - **継承 fd**: 子は `child` の前に fd 3 以上を結果 pipe の書き込み側だけ残して閉じる（`close_range`。D 状態の子が呼び出し側の `flock`・
+///   pipe の書き込み端を持ち続けないため）。閉じられなければ `child` を実行せず [`CLOSE_FDS_FAILED_EXIT`] で終わる
+/// - **結果の受け渡し**: 子は `child` の戻り値を結果 pipe へ印付きで書いてから `_exit` する。`SIGCHLD` が `SIG_IGN`・`SA_NOCLDWAIT`（macOS
+///   は独自ハンドラも）のプロセスでは子が自動回収されて `waitpid` が `ECHILD` を返し status が失われるが、pipe
+///   の値で結果を確定する（主経路の成功を失敗と取り違えて代替経路へ二重に記録しない）
+/// - **シグナル**: fork 直後（回収前）に開いた pidfd があれば `pidfd_send_signal` で送る（pid が再利用されても別プロセスへ届かない）。
+///   `pidfd_open` の後に `waitpid(WNOHANG)` が未回収（`Ok(None)`）を返した後だけ送る。pidfd が無ければ、直前の `waitpid(WNOHANG)` が `Ok(None)`
+///   のときだけ `kill(2)` する。`ECHILD`（自動回収・他の回収者）・その他の失敗のときは pidfd の有無によらず送らず、
+///   追跡して後続で回収する
+/// - **残余のリスク（CORE-1）**: `SIGCHLD` を無視するプロセスでは、(1) pidfd が無いとき、確認から `kill` までの間に子が終了・
+///   自動回収され pid が再利用される窓が残る。(2) fork から `pidfd_open` までの間に子が終了・自動回収され pid が再利用されると、pidfd
+///   は別プロセスを指し得る。この pidfd へは送らない（`Ok(None)` を確かめた後だけ送る）が、想定外の失敗で追跡に載ると未回収の 1
+///   件として数える（fail-closed）。いずれも pid の一巡が要る。根本対策は `clone3(CLONE_PIDFD)` で fork と同時に pidfd を得ること（未実装）
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_isolated(timeout: Duration, child: impl FnOnce(&dyn Fn()) -> i32) -> Isolated {
     run_isolated_until(timeout, None, child)
@@ -864,6 +773,20 @@ fn notifier_to(
 }
 
 /// ファイル（主経路）＋カーネル監査（代替経路）の本番 [`AuditSink`]。
+///
+/// - ファイルは 0600・実効 uid 所有・ハードリンク数 1、親は 0700 の状態ルート。symlink・FIFO・他者所有・g/o 権限付きは
+///   `AuditFileWriter::open` が拒否し、代替経路へ回る
+/// - 限界（rootless。SEC-5）: ログの所有者は実効 uid（コンテナ内 root の写し先と同じホスト UID）で、`CAP_AUDIT_WRITE`
+///   が無いため代替経路（カーネル監査）も使えない。同じホストユーザーの権限を得た主体はログを書き換え・
+///   削除できる（改ざん耐性は無い。本質的な限界）
+/// - 排他は `AuditFileWriter::write_record` の `flock`（open file description 単位）が担い、別プロセス・別スレッドとも直列化される。本 sink
+///   はプロセス内 `Mutex` を持たない
+/// - 書くたびに開き直す: `KernelAuditFallback` は `Send` 境界のない transport を持ち、保持すると `AuditSink: Send + Sync`
+///   を満たせないため生成関数を持つ。fd を持たないので、sink 生成後に fork する exec の worker へホストの監査ファイルの fd
+///   が継承されず、毎回の信頼検査で差し替え・ローテーションに追従できる
+/// - 両経路失敗時は固定スキーマの 1 行（`AuditWriteFailure::write_json_line`）を **本 sink が 1 回だけ** stderr へ出し、`INTERNAL`
+///   を返す（出し方は `isolated_notifier`・`notify_retry`）。`AuditDelivery::SinkFailed` はこの行を再構成できないため、
+///   呼び出し側は二重に出さない。拒否の判定は覆らない（fail-closed）
 pub struct FileAuditSink {
     path: PathBuf,
     primary: PrimaryStep,
@@ -890,13 +813,13 @@ impl FileAuditSink {
     }
 
     /// 状態ルートを解決して状態ストアを開き、そのルート直下 `@audit.log` を主経路とする本番 sink を作る
-    /// （SEC-4・PLUG-11・#2013）。
+    /// （SEC-4・PLUG-11）。
     ///
     /// 呼び出し元: supervisor の `exec::default_audit_sink`（委譲）と、CLI の plugin バックエンド（plugin 信頼検証の
     /// 拒否の記録先）。`root_override` が `None` なら [`StateRoot::resolve`] の既定規則に従う。ストアを開く順序は
     /// [`Self::in_state_store`] の型による固定と同じ。Windows ホストでは `FileStateStore::open` が設計上の拒否（`FailedPrecondition`）を
-    /// 返す（作成の前に拒否するため副作用は無い）。macOS はストアを開け、主経路が成功すれば記録できる（#2429）。
-    /// 主経路が失敗すると代替経路が未実装のため `SinkFailed` になる（REPAIR-3・#2247。上の「未実装」節）。
+    /// 返す（作成の前に拒否するため副作用は無い）。macOS はストアを開け、主経路が成功すれば記録できる。
+    /// 主経路が失敗すると代替経路が未実装のため `SinkFailed` になる（REPAIR-3・#2247。モジュール冒頭の「未実装」）。
     pub fn open_in_state_root(root_override: Option<PathBuf>) -> Result<Self, TraitError> {
         let root = StateRoot::resolve(root_override)?;
         let store = FileStateStore::open(root)?;
@@ -1157,8 +1080,8 @@ fn sys_io_error(e: sys::SysError) -> std::io::Error {
 }
 
 /// 両経路失敗の戻り値。主経路が `isolation_fork_again` のときだけ、通知 1 行が出せない場合（`RLIMIT_NPROC` の到達で
-/// 通知の子もスレッドも作れない等）でも種別が残るよう固定の語彙の種別名を文言に足す。それ以外の種別では従来の文言の
-/// まま変えない（文言に依存する呼び出し元との互換。#4702・SEC-4・REPAIR-4）。機械で判別する呼び出し元は
+/// 通知の子もスレッドも作れない等）でも種別が残るよう固定の語彙の種別名を文言に足す。それ以外の種別では文言を
+/// 変えない（文言に依存する呼び出し元との互換。SEC-4・REPAIR-4）。機械で判別する呼び出し元は
 /// [`FileAuditSink::record_detailed`] の構造化した値を使う。
 fn both_failed_error(failure: &AuditWriteFailure) -> TraitError {
     with_primary_kind(
@@ -1309,7 +1232,7 @@ mod tests {
         } else {
             ("unsupported", "UNIMPLEMENTED")
         };
-        // fork の EAGAIN 以外の種別では、従来の文言のまま種別を足さない（#4702）。
+        // fork の EAGAIN 以外の種別では、文言へ種別を足さない。
         assert_eq!(
             e.message(),
             "audit record could not be persisted by primary or fallback path"
@@ -1450,7 +1373,7 @@ mod tests {
         "slack must stay well below the unclamped retry wait"
     );
 
-    /// REPAIR-5・SEC-4・REPAIR-12(#4549・#4536): 通知先が詰まり、代替経路も失敗しても、`record_until` は
+    /// REPAIR-5・SEC-4・REPAIR-12: 通知先が詰まり、代替経路も失敗しても、`record_until` は
     /// 渡された絶対期限 + 許容差以内に `Timeout` で戻る。
     ///
     /// 許容差の根拠: この経路で期限後に実装が持つ待ちは 0 である。主経路は存在しないパスで即失敗し、
@@ -1490,8 +1413,8 @@ mod tests {
         drop(hold_tx);
     }
 
-    /// SEC-4・REPAIR-4・#4702: 期限切れの `Timeout` も、主経路が fork の `EAGAIN` なら message に種別を残す。
-    /// 主経路の失敗前(`None`)と他の種別は従来の message のまま。
+    /// SEC-4・REPAIR-4: 期限切れの `Timeout` も、主経路が fork の `EAGAIN` なら message に種別を残す。
+    /// 主経路の失敗前(`None`)と他の種別は message に種別を足さない。
     #[test]
     fn sec4_4702_timeout_keeps_fork_again_kind() {
         let m = "the audit record was not delivered within the deadline";
@@ -1601,7 +1524,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・REPAIR-4・REPAIR-5・#1594・#1616: 子で通知を出せたと確認できない結果はすべてスレッドで出し直し、
+    /// SEC-4・REPAIR-4・REPAIR-5: 子で通知を出せたと確認できない結果はすべてスレッドで出し直し、
     /// 出せた（`Exited(0)`）・書き込みを始めた後に詰まった（開始の印がある `TimedOut`）ときだけ出し直さない。
     /// 子が書き込みを始めていれば改行を付けてから出す。
     #[test]
@@ -1679,8 +1602,8 @@ mod tests {
         );
     }
 
-    /// SEC-4・REPAIR-12・#4702: fork の失敗は `EAGAIN` だけが `isolation_fork_again` になり、他の errno・非対応は
-    /// 従来どおり `isolation_unavailable`（`UNAVAILABLE`）に写る。
+    /// SEC-4・REPAIR-12: fork の失敗は `EAGAIN` だけが `isolation_fork_again` になり、他の errno・非対応は
+    /// `isolation_unavailable`（`UNAVAILABLE`）に写る。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn sec4_4702_fork_error_outcome_splits_eagain() {

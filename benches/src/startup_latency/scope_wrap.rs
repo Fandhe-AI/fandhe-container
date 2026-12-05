@@ -1,11 +1,11 @@
-//! 起動 p95 ベンチが supervisor を包む `systemd-run` のコマンドと user マネージャ検査（TASK-190 追補・#2089・CORE-10・REPAIR-8）。
+//! 起動 p95 ベンチが supervisor を包む `systemd-run` のコマンドと user マネージャ検査（TASK-190 追補・CORE-10・REPAIR-8）。
 //!
 //! `measure` の `RealHost::spawn` から呼ばれる。CLI の `start`（`crates/cli` の `scoped_command`）と
 //! 同じ包み込み（argv は `USER_SCOPE_WRAPPER_ARGS`、環境は固定 `PATH` と検証済み `XDG_RUNTIME_DIR` のみ、cwd は `/`）を
-//! 作り、scope 取得（D-Bus の往復）の費用を本番と同じ経路で測る（#2081・#2122）。ベンチだけの差異は `--unit=<名前>` で、
+//! 作り、scope 取得（D-Bus の往復）の費用を本番と同じ経路で測る。ベンチだけの差異は `--unit=<名前>` で、
 //! 後始末が scope の cgroup を名前で探すために付ける（名前は実行ごとの nonce を含み、残った scope と衝突しない）。
 //!
-//! user マネージャの判定は supervisor の `user_scope::user_manager_env` を使う（CLI の `start`・`doctor` と共通。#2133）。
+//! user マネージャの判定は supervisor の `user_scope::user_manager_env` を使う（CLI の `start`・`doctor` と共通）。
 //! ここで写すのは固定文言をベンチの不対応報告へ変えるだけで、判定そのものの検証は supervisor 側のテストにある。
 
 use super::StartupLatencyError;
@@ -69,7 +69,7 @@ pub fn scoped_command(
     Some(cmd)
 }
 
-/// 後始末の `delete`（OCI-6・#2157）を委譲スコープの中で呼ぶ `Command` を組む。
+/// 後始末の `delete`（OCI-6）を委譲スコープの中で呼ぶ `Command` を組む。
 /// 本番の `start` と同じ包み込み（`wrapper_command`）で `<cli> --root <root> delete <id>` を実行する。包むことで CLI 自身が
 /// 委譲 cgroup の中で動き、core の `delete` が記録済みスコープを fd 起点で開く経路（`remove_recorded`）へ回れる。
 /// 計測区間の外で呼ぶ後始末専用で、起動経路の計測には使わない。

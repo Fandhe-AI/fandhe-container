@@ -1,42 +1,11 @@
 //! 小ファイル多数の files/s を「ワイヤー経路」（UDS 越しの I/O 共有層のフレーム）で測る 1 試行
-//! （TASK-189 追補・#2074・IO-1・IO-2・IO-6・REPAIR-5・REPAIR-8。設計は #1886 の F6〜F9）。
+//! （TASK-189 追補・IO-1・IO-2・IO-6・REPAIR-5・REPAIR-8）。
 //!
 //! `small_files::run_trial`（`--route wire`）から呼ばれる。サーバー側の API を直接呼ぶ経路
 //! （`small_files::run_trial_server_api`）との差は、フレームの符号化と復号・UDS の往復・
 //! ACK の待ちが区間に入ることだけで、計測する仕事（作成 → 固定長の write 1 回 → FLUSH）は同じ。
 //!
-//! # 構成
-//!
-//! - server: `UdsServer::bind` した後、スレッドで `accept` し `serve_file_connection_with_limit`
-//!   を動かす。作成口は試行ごとの作業ディレクトリ `GuestFileCreator`
-//! - client: `UdsClientConnection::connect`（接続先 uid の照合つき）の上の `PipelineClient`
-//! - ソケットは `--root` ではなく `std::env::temp_dir()` の下の専用の短いディレクトリ（0700）に置く
-//!   （`--root` が深いと `sun_path` の上限を超えるため）
-//!
-//! # 区間
-//!
-//! 最初の `create` の送信直前から最後の `FlushAck` の受信まで。client の符号化・UDS の往復・
-//! server の復号と実行と応答をすべて含む。接続・サーバーの起動・body の用意・後始末・report の
-//! 照合は区間に入れない。
-//!
-//! # デッドロックしない不変条件
-//!
-//! server は受信順に同期で実行し、バッチ（[`WIRE_SERVER_BATCH`] フレーム）が埋まるたびと
-//! `Flush` でだけ応答を送る。IO-10 と保持表の上限を io crate の最大まで広げ、K を
-//! `MAX_MAX_RETAINED_DIRTY_FILES - 1` 以下に絞っているので、`FlushAck` を伴わない自動フラッシュは
-//! 起きない（`auto_flushes == 0` を report で照合する）。client は [`WIRE_SERVER_BATCH`] フレームを
-//! 送るたびと `Flush` のたびに、その分の応答をすべて受ける。このため未読の応答は常に高々
-//! [`WIRE_SERVER_BATCH`] 件で、UDS のバッファに収まる。前提が崩れても `recv_ack` の期限で
-//! `timeout` になり、ハングしない（REPAIR-5）。
-//!
-//! # 既知の限界
-//!
-//! - 1 回の FLUSH は io crate の上限 `MAX_IO_TIMEOUT`（10 秒）で切れる。遅い媒体で K が大きいと
-//!   値を出さずに失敗する
-//! - Linux では保持する `Close` 済みファイルが K 個の fd を持つ。`RLIMIT_NOFILE` が K に足りない
-//!   と server が失敗し、値を出さずに失敗する
-//! - server スレッドは強制停止できない。client の切断後に終わらなければプロセスの終了に任せる
-//!
+//! 計測区間と既知の限界は `run_trial`、構成とデッドロックしない不変条件は `run_with_socket_dir` の doc を参照。
 //! 結果の `io2_guaranteed` は every-k で `false`（#1886 の spec 確認事項 (b) の回答待ち）。
 
 use super::{
@@ -94,6 +63,17 @@ pub fn check_environment() -> Result<(), SmallFilesError> {
 }
 
 /// 1 試行（計測区間）を実行して所要時間を返す。ソケットは `std::env::temp_dir()` の下に置く。
+///
+/// 区間: 最初の `create` の送信直前から最後の `FlushAck` の受信まで。client の符号化・UDS の往復・
+/// server の復号と実行と応答をすべて含む。接続・サーバーの起動・body の用意・後始末・report の
+/// 照合は区間に入れない。
+///
+/// 既知の限界:
+/// - 1 回の FLUSH は io crate の上限 `MAX_IO_TIMEOUT`（10 秒）で切れる。遅い媒体で K が大きいと
+///   値を出さずに失敗する
+/// - Linux では保持する `Close` 済みファイルが K 個の fd を持つ。`RLIMIT_NOFILE` が K に足りない
+///   と server が失敗し、値を出さずに失敗する
+/// - server スレッドは強制停止できない。client の切断後に終わらなければプロセスの終了に任せる
 pub fn run_trial(
     trial_root: &Path,
     plan: &Plan,
@@ -130,6 +110,20 @@ pub fn run_trial_in(
     merge_cleanup(result, cleanup)
 }
 
+/// 構成:
+/// - server: `UdsServer::bind` した後、スレッドで `accept` し `serve_file_connection_with_limit`
+///   を動かす。作成口は試行ごとの作業ディレクトリ `GuestFileCreator`
+/// - client: `UdsClientConnection::connect`（接続先 uid の照合つき）の上の `PipelineClient`
+/// - ソケットは `--root` ではなく `std::env::temp_dir()` の下の専用の短いディレクトリ（0700）に置く
+///   （`--root` が深いと `sun_path` の上限を超えるため）
+///
+/// デッドロックしない不変条件: server は受信順に同期で実行し、バッチ（[`WIRE_SERVER_BATCH`] フレーム）が
+/// 埋まるたびと `Flush` でだけ応答を送る。IO-10 と保持表の上限を io crate の最大まで広げ、K を
+/// `MAX_MAX_RETAINED_DIRTY_FILES - 1` 以下に絞っているので、`FlushAck` を伴わない自動フラッシュは
+/// 起きない（`auto_flushes == 0` を report で照合する）。client は [`WIRE_SERVER_BATCH`] フレームを
+/// 送るたびと `Flush` のたびに、その分の応答をすべて受ける。このため未読の応答は常に高々
+/// [`WIRE_SERVER_BATCH`] 件で、UDS のバッファに収まる。前提が崩れても `recv_ack` の期限で
+/// `timeout` になり、ハングしない（REPAIR-5）。
 fn run_with_socket_dir(
     sock_dir: &Path,
     trial_root: &Path,

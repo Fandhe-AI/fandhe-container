@@ -1,25 +1,20 @@
 //! `fandhe-container-benches` の `regression_placeholder` ベンチ（`harness = false`）。
 //!
-//! TASK-86.3（REPAIR-7 第 4 段階・REPAIR-8）で CI のベンチ回帰ゲートを暫定的に
-//! 稼働させるための stub。**実測は行わない**（スタブの明示は REPAIR-3）。
-//! ホステッド runner での時間計測はノイズが大きくフレーキーになるため、
-//! `benches/baseline.json` の暫定値と対になる決定的な固定値だけを結果 JSON として
-//! 書き出す。実測を伴う本物のベンチ（`plugin_boundary` 等）への置き換えは
-//! TASK-113 で行う（配置方式は `benches/benches/*.rs` の自動発見に TASK-113.1 で決定済み）。
+//! CI のベンチ回帰ゲート（REPAIR-7 第 4 段階・REPAIR-8）を暫定稼働させる stub（TASK-86.3）。
+//! **実測は行わない**（REPAIR-3）。
+//! ホステッド runner での時間計測はノイズが大きくフレーキーになるため、`benches/baseline.json` の暫定値と
+//! 対になる決定的な固定値だけを結果 JSON として書き出す。実測を伴う本物のベンチ（`plugin_boundary` 等）への
+//! 置き換えは TASK-113 で行う（配置は `benches/benches/*.rs` の自動発見。TASK-113.1）。
 //!
-//! 呼び出し元: `Makefile` の `bench-check` ターゲットと
-//! `.github/workflows/ci.yml` の `bench-regression` ジョブが
-//! `cargo bench -p fandhe-container-benches --bench regression_placeholder -- --output <path>`
-//! の形式で呼び出し、書き出した結果 JSON を
-//! `scripts/check-bench-regression.sh` へ渡す。
+//! 呼び出し元: `Makefile` の `bench-check` ターゲットと `.github/workflows/ci.yml` の `bench-regression` ジョブが
+//! `cargo bench -p fandhe-container-benches --bench regression_placeholder -- --output <path>` の形式で呼び出し、
+//! 書き出した結果 JSON を `scripts/check-bench-regression.sh` へ渡す。
 //!
 //! 引数:
 //! - `--output <path>`: 結果 JSON の書き出し先。指定時はそのパスへ書き出して終了する
 //! - 引数なし: `cargo test --all-targets` 等のテストモードで実行されたとみなし、
 //!   標準出力へ結果 JSON を出して正常終了する
-//! - 上記以外（未知の引数）: エラーとして非ゼロ終了する
-//!
-//! `cargo bench` が自動付与する `--bench` フラグは無視する（cargo の既知の呼び出し規約）。
+//! - 上記以外（未知の引数）: エラーとして非ゼロ終了する（`cargo bench` が自動付与する `--bench` は無視する）
 
 use std::env;
 use std::fs;

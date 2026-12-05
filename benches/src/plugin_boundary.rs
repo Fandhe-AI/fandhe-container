@@ -15,8 +15,8 @@
 //!
 //! Δp50（`delta_p50` モジュール。TASK-113.3）は metric `plugin_boundary_op_a_delta_p50` として出力する。
 //! macOS cold start 上乗せは `macos_cold_start` モジュール（TASK-113.4）。未対応: gRPC 経路（TASK-108。未実装）。
-//! 本モジュールの出力は `benches/baseline.json` に未登録のため `make bench-check` には接続していない
-//! （実測基準値の確定は TASK-88.h1・TASK-113.h1。比較ロジックは fixture で検証済み）。
+//! 本モジュールの出力は `make bench-check` が実行する（`BENCH_STAGED_NAMES`）が、`benches/baseline.json` には未登録のため
+//! 比較対象外（実測基準値の確定は TASK-88.h1・TASK-113.h1。比較ロジックは fixture で検証済み）。
 
 use std::fmt;
 use std::time::{Duration, Instant};

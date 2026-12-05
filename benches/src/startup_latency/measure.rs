@@ -3,25 +3,20 @@
 //! 1 試行は「core の `oci_runtime::create` → 本番の `start` と同じ包み込み（`USER_SCOPE_WRAPPER_ARGS`・`scope_wrap`）の
 //! `systemd-run` で supervisor の bin を起動 → 結果チャネルの `FCSUP1 OK` を読み終える」までで、計測区間の起動経路は
 //! CLI を経由しない（MS-2 / MS-6 の依存の向き）。CLI を呼ぶのは区間の外の後始末の `delete` だけ（下記）。
-//! scope 取得（D-Bus の往復）は本番が起動ごとに払う費用のため区間に含める（#2081・#2122・#2089）。supervisor は本番 launcher（#1819）まで到達するため、分離
-//! （user namespace・cgroup・Landlock）込みの起動を測る。分離を弱める経路は持たず、失敗は失敗として数える（REPAIR-3）。
+//! scope 取得（D-Bus の往復）は本番が起動ごとに払う費用のため区間に含める。
+//! supervisor は本番 launcher まで到達するため、分離（user namespace・cgroup・Landlock）込みの起動を測る。
+//! 分離を弱める経路は持たず、失敗は失敗として数える（REPAIR-3）。
 //!
-//! # 後始末（CLI の `delete` を委譲スコープで呼ぶ。OCI-6・#2157）
+//! # 後始末（CLI の `delete` を委譲スコープで呼ぶ。OCI-6）
 //! 試行の後始末は計測区間の外（標本の `total` は OK 行を読んだ時点で確定済み）で行い、所要時間は計測値に入らない。
 //! 状態・cgroup の削除は手書きせず、CLI の実バイナリ（`--cli-bin`）の `delete` に任せる。呼び出しは本番の `start` と
 //! 同じ包み込み（`scope_wrap::scoped_cli_delete_command`）で委譲スコープの中に入れる。包むと `delete` の委譲スコープ検出が
-//! 成功し、検出したスコープが試行のスコープと食い違うため core は記録済みスコープを fd 起点で開く `remove_recorded` へ回る
-//! （#2096）。ログインセッションから直接呼ぶと検出が失敗するので包みは必須。
+//! 成功し、検出したスコープが試行のスコープと食い違うため core は記録済みスコープを
+//! fd 起点で開く `remove_recorded` へ回る。ログインセッションから直接呼ぶと検出が失敗するので包みは必須。
+//! 正常系・異常系の扱いは `RealHost::settle` の doc を参照。
 //!
-//! - 正常系（`delete` が終了コード 0）: 記録の cgroup が消えたこと・`delete` 用スコープが空であること・プローブが 0 件で
-//!   あることだけを確かめ、状態ルート（`delete` が消さないロックファイル等を含む）を消す。
-//! - 異常系（拒否・期限超過・起動失敗）: 拒否コード（CLI の `code`。読めなければ `UNPARSED`、期限超過は `TIMEOUT`、
-//!   起動失敗は `SPAWN`）を `failures.cleanup_delete_rejected` / `cleanup_delete_codes` に残し（握りつぶさない）、metric を
-//!   空にする。そのうえで従来の強制後始末（GC 猶予 → `cgroup.kill` → `rmdir`・プローブの消滅確認・状態ルート削除）を
-//!   行い、ホストに残骸を残さない。強制後始末も失敗したら ID を `leftover_ids` に積み、以後の試行を止めて非ゼロで終わる
-//!   （fail-closed）。
-//! - 採らなかった案: ベンチ内で core の `oci_runtime::delete` を直接呼ぶ案（検出失敗を記録の経路へ回すかは
-//!   オーナー判断待ちで、ベンチ側で先取りしない）。
+//! 採らなかった案: ベンチ内で core の `oci_runtime::delete` を直接呼ぶ案（検出失敗を記録の経路へ回すかは
+//! オーナー判断待ちで、ベンチ側で先取りしない）。
 
 use super::StartupLatencyError;
 use super::args::Plan;
@@ -358,7 +353,9 @@ fn delete_unit(id_str: &str) -> String {
 /// CLI の stderr から読む最大バイト数（外部入力の上限。先頭だけを見る）。
 const DELETE_STDERR_MAX: u64 = 4096;
 
-/// CLI の `delete` が stderr へ出す 1 行 JSON（ERR-4 の共通ログ形式 `{"level":"error","event":"cli_error","code":..,"message":..}` か `{"level":"error","event":"oci_runtime_error","op":..,"code":..,"message":..}`〔切り詰め時は末尾に `"truncated":true`〕。旧形式の `{"code":"..","message":".."}` も読む）から `code` だけを
+/// CLI の `delete` が stderr へ出す 1 行 JSON（ERR-4 の共通ログ形式 `{"level":"error","event":"cli_error","code":..,"message":..}` か
+/// `{"level":"error","event":"oci_runtime_error","op":..,"code":..,"message":..}`〔切り詰め時は末尾に `"truncated":true`〕。
+/// `{"code":"..","message":".."}` だけの形式も読む）から `code` だけを
 /// 取り出し、既知のコード（`ErrorCode::as_str`）なら固定文字列で返す。読めない・未知なら `UNPARSED`。
 /// message・パス・errno は返さない（出力へ載せない。外部入力は信頼しない）。
 fn delete_error_code(bytes: &[u8]) -> &'static str {
@@ -545,7 +542,7 @@ impl Host for RealHost {
 
     fn spawn(&self, ctx: &Ctx<'_>, created: &Created<RealHandle>) -> Result<Launched, SpawnFailed> {
         let unit = scope_unit(&created.id_str);
-        // 本番の `start` と同じ包み込み（argv・環境・cwd）。scope 取得の費用も本番と同じ経路で区間に入る（#2089）。
+        // 本番の `start` と同じ包み込み（argv・環境・cwd）。scope 取得の費用も本番と同じ経路で区間に入る。
         let Some(mut cmd) = scoped_command(
             &ctx.plan.systemd_run,
             &unit,
@@ -596,6 +593,14 @@ impl Host for RealHost {
 
     /// 試行後の後始末。記録を読んで期待状態を照合し、CLI の `delete` で状態・cgroup を消す（OCI-6）。
     /// 正常系は消えたことの確認だけ、`delete` が拒否されたら拒否コードを結果に残して強制後始末へ進む。
+    ///
+    /// - 正常系（`delete` が終了コード 0）: 記録の cgroup が消えたこと・`delete` 用スコープが空であること・
+    ///   プローブが 0 件であることだけを確かめ、状態ルート（`delete` が消さないロックファイル等を含む）を消す。
+    /// - 異常系（拒否・期限超過・起動失敗）: 拒否コード（CLI の `code`。読めなければ `UNPARSED`、期限超過は `TIMEOUT`、
+    ///   起動失敗は `SPAWN`）を `failures.cleanup_delete_rejected` / `cleanup_delete_codes` に残し（握りつぶさない）、metric を
+    ///   空にする。そのうえで強制後始末（GC 猶予 → `cgroup.kill` → `rmdir`・プローブの消滅確認・状態ルート削除）を
+    ///   行い、ホストに残骸を残さない。強制後始末も失敗したら ID を `leftover_ids` に積み、
+    ///   以後の試行を止めて非ゼロで終わる（fail-closed）。
     fn settle(&self, ctx: &Ctx<'_>, created: &Created<RealHandle>, expect: Expect) -> Settled {
         let RealHandle { store, id } = &created.handle;
         let Ok(record) = store.get(&GetStateRequest::new(id.clone())) else {
@@ -940,7 +945,7 @@ fn run_trials<H: Host>(host: &H, ctx: &Ctx<'_>) -> Result<RunResult, StartupLate
 /// 事前条件: 1 プロセスにつき 1 回だけ呼ぶ（`benches/startup_latency.rs` の `main` 経由。
 /// 先頭でシグナルマスクを設定するためスレッド作成前の呼び出しが前提）。作業ディレクトリ名
 /// `fandhe-startup-latency-{pid}-{nanos}` と nonce は pid と `as_nanos()` だけで決まり、
-/// 並行に呼ぶと衝突しうる（#4049・REPAIR-4。別プロセスは pid が異なり、逐次呼びは計測 1 回を挟む）。
+/// 並行に呼ぶと衝突しうる（REPAIR-4。別プロセスは pid が異なり、逐次呼びは計測 1 回を挟む）。
 pub fn run(mut plan: Plan) -> Result<super::Execution, StartupLatencyError> {
     let euid = effective_uid().ok_or_else(|| {
         StartupLatencyError::new(

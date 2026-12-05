@@ -3,9 +3,9 @@
 //! ベンチ自身の実行ファイルを rootfs の `/probe` へコピーし、動的ローダと読み込み済みの共有ライブラリを同じ
 //! 絶対パスへ写す。ワークロードは同じ実行ファイルを `--startup-latency-probe <nonce>` で再実行したもの
 //! （固定時間眠って終了。`startup_latency::run_workload`）。方式は
-//! `crates/supervisor/tests/supervisor_bin_real.rs`（#1819）の rootfs 構築と同じで、解析部品（ELF・maps・
-//! `LD_LIBRARY_PATH`）は core の `tests/support/loader_deps.rs`、コピーは `file_copy.rs`（`create_new`）と共有する
-//! （#2963・#3041）。エラーにパスを載せない契約は、ここの包み（`io_err`）が `ErrorKind` だけを出して保つ。
+//! `crates/supervisor/tests/supervisor_bin_real.rs` の rootfs 構築と同じで、解析部品（ELF・maps・
+//! `LD_LIBRARY_PATH`）は core の `tests/support/loader_deps.rs`、コピーは `file_copy.rs`（`create_new`）と共有する。
+//! エラーにパスを載せない契約は、ここの包み（`io_err`）が `ErrorKind` だけを出して保つ。
 //! bundle は計測の前に 1 回だけ作り、全試行で再利用する（区間の外）。
 
 use super::StartupLatencyError;
@@ -13,11 +13,11 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 /// ELF の解析・maps の解釈・`LD_LIBRARY_PATH` の組み立て。core・supervisor・cli の試験と共有する
-/// （`#[path]`。置き場所の判断は同ファイルの `//!`。#2963・REPAIR-1）。
+/// （`#[path]`。置き場所の判断は同ファイルの `//!`。REPAIR-1）。
 #[path = "../../../crates/core/tests/support/loader_deps.rs"]
 mod loader_deps;
 
-/// `create_new` のコピー。core・supervisor・cli の試験と共有する（#3041・REPAIR-1）。エラー整形は呼び出し側。
+/// `create_new` のコピー。core・supervisor・cli の試験と共有する（REPAIR-1）。エラー整形は呼び出し側。
 #[path = "../../../crates/core/tests/support/file_copy.rs"]
 mod file_copy;
 
@@ -148,7 +148,7 @@ mod tests {
 
     /// 試験ごとの使い捨てディレクトリ（`src` に内容 `new` を置く）。
     ///
-    /// 名前は `tag` と pid だけで決まるため、`tag` はプロセス内で一意にする（#4049・REPAIR-4）。
+    /// 名前は `tag` と pid だけで決まるため、`tag` はプロセス内で一意にする（REPAIR-4）。
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("fc-filecopy-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -164,7 +164,7 @@ mod tests {
             .is_symlink()
     }
 
-    /// REPAIR-12・#3041: 新規作成は内容が写り mode 0755。
+    /// REPAIR-12: 新規作成は内容が写り mode 0755。
     #[test]
     fn copy_new_creates_with_0755() {
         let dir = scratch("create");
@@ -176,7 +176,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// REPAIR-12・#3041: 既存の通常ファイルは `AlreadyExists` で内容も変わらない。
+    /// REPAIR-12: 既存の通常ファイルは `AlreadyExists` で内容も変わらない。
     #[test]
     fn copy_new_refuses_existing_file() {
         let dir = scratch("exist");
@@ -188,7 +188,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// REPAIR-12・SEC-2・#3041: 宛先が symlink なら辿らず失敗し、指す先は変わらない。
+    /// REPAIR-12・SEC-2: 宛先が symlink なら辿らず失敗し、指す先は変わらない。
     #[test]
     fn copy_new_refuses_symlink_without_following_it() {
         let dir = scratch("symlink");
@@ -203,7 +203,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// REPAIR-12・SEC-2・#3041: dangling symlink でも失敗し、指す先は作られない。
+    /// REPAIR-12・SEC-2: dangling symlink でも失敗し、指す先は作られない。
     #[test]
     fn copy_new_refuses_dangling_symlink_without_creating_target() {
         let dir = scratch("dangling");
@@ -219,7 +219,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// REPAIR-12・#3041: `replace_with_copy` は symlink 自体を消して通常ファイルを作り、指す先は変えない
+    /// REPAIR-12: `replace_with_copy` は symlink 自体を消して通常ファイルを作り、指す先は変えない
     /// （`fs::copy` が symlink 越しに書いていた挙動との差を固定する）。
     #[test]
     fn replace_with_copy_replaces_symlink_not_its_target() {
@@ -237,7 +237,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// REPAIR-12・#3041: `replace_with_copy` は既存の通常ファイルを置き換える。
+    /// REPAIR-12: `replace_with_copy` は既存の通常ファイルを置き換える。
     #[test]
     fn replace_with_copy_replaces_existing_file() {
         let dir = scratch("replace-file");
@@ -248,7 +248,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
-    /// REPAIR-8・#3041: 包みはパスを載せず `io-error` と `ErrorKind` だけを出す。
+    /// REPAIR-8: 包みはパスを載せず `io-error` と `ErrorKind` だけを出す。
     #[test]
     fn copy_new_wrapper_reports_kind_without_path() {
         let dir = scratch("wrapper");

@@ -5,11 +5,6 @@
 //! `.claude/rules/coding-rust.md`）。`unsafe` は外へ公開せず、安全な関数だけを公開する。
 //! シグナルハンドラは登録しない（ブロックして `sigpending` で見るだけ）。
 //!
-//! # エラーの返し方（REPAIR-4）
-//! 関数ごとに失敗の伝わり方が違う。`pthread_sigmask` は errno を設定せず、エラー番号を戻り値で返す（POSIX.1-2008 の規定）ため
-//! `io::Error::last_os_error()` を使わず戻り値から作る（`sigmask_result`）。`sigpending`・`raise` は失敗時に
-//! 非 0（-1）を返し errno を設定する型で、本モジュールは errno を読まず成否だけを扱う。
-//!
 //! # 呼び出しの契約
 //! - ブロックは呼び出したスレッドだけに効く（以後にそのスレッドが作るスレッドへは継承される）。他のスレッドを作る前に
 //!   `block_termination_signals` を呼ぶこと。先に作られたスレッドはブロックしておらず、シグナルをそのスレッドが受けて
@@ -124,11 +119,10 @@ pub fn unblock_termination_signals_in_child(cmd: &mut std::process::Command) {
     }
     // SAFETY: `pre_exec` のクロージャは fork 後・exec 前の子で、非同期シグナル安全な呼び出しだけを行う必要がある。
     // `pthread_sigmask` は POSIX.1-2008 TC1 で async-signal-safe 関数の一覧に加わった（signal-safety(7)）。glibc・musl では
-    // `rt_sigprocmask` の薄いラッパーで、ロックもアロケーションも伴わない。
-    // ここでは `pthread_sigmask` を、あらかじめスタック上に作った `set`（クロージャへ
-    // Copy で移動済み）に対して呼ぶだけで、アロケーション・ロック・panic を伴う処理をしない。失敗時は戻り値の
-    // エラー番号（`pthread_sigmask` は errno を設定しない）を `from_raw_os_error` で `io::Error` にして返す
-    // （同関数もアロケーション・ロックを伴わない）。`spawn` が `Err` になり子は exec しない。
+    // `rt_sigprocmask` の薄いラッパーで、ロックもアロケーションも伴わない。ここでは、あらかじめスタック上に作った
+    // `set`（クロージャへ Copy で移動済み）に対して呼ぶだけで、アロケーション・ロック・panic を伴う処理をしない。
+    // 失敗時は戻り値のエラー番号を `from_raw_os_error` で `io::Error` にして返す（同関数もアロケーション・ロックを
+    // 伴わない）。`spawn` が `Err` になり子は exec しない。
     unsafe {
         cmd.pre_exec(move || {
             sigmask_result(pthread_sigmask(

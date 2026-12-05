@@ -1,11 +1,12 @@
-//! `fandhe-container-benches` の `startup_latency` ベンチ（`harness = false`。TASK-190・#1900・REPAIR-8・CORE-10）。
+//! `fandhe-container-benches` の `startup_latency` ベンチ（`harness = false`。TASK-190・REPAIR-8・CORE-10）。
 //!
 //! コンテナ起動レイテンシの p95 を、core の `create` から supervisor の bin（本番 launcher）の `FCSUP1 OK` 報告までの
 //! 区間で計測する。計測ロジックと計測定義は `fandhe_container_benches::startup_latency` と
 //! `docs/design/startup-latency-bench.md` にあり、ここは引数の振り分けと出力だけの薄い層。
 //!
 //! 実機前提（Linux 6.12 以上・非 root・非特権 user namespace・`systemd-run --user`）で、CI では実行しない
-//! （`docs/design/bench-calibration.md`「CI の扱いの決定（TASK-190）」）。回帰ゲートへは未登録（#1901）。
+//! （`docs/design/bench-calibration.md`「CI の扱いの決定（TASK-190）」）。結果は実機で `make bench-check-manual` により
+//! 基準値と比べる（基準値の実測は #230）。
 //!
 //! 呼び出し例: `cargo bench -p fandhe-container-benches --bench startup_latency -- --supervisor-bin <絶対パス>
 //! --cli-bin <絶対パス> --output <path>`（`--cli-bin` は区間の外の後始末の `delete` 用。OCI-6）。引数なし（`--bench` は無視）は何も起動しないスモークで、終了コード 0。

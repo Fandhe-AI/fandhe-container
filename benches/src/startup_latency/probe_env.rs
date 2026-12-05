@@ -6,7 +6,7 @@
 //!
 //! user マネージャの確認先は本番の `start`・`doctor`・ベンチの事前検査と同じ
 //! `fandhe_container_supervisor::user_scope::user_manager_env`（`$XDG_RUNTIME_DIR/systemd/private` の
-//! lstat。#2133・#2161・CORE-3）。実 connect は読み取り専用のスモークに入れない（#2448）。
+//! lstat。CORE-3）。実 connect は読み取り専用のスモークに入れない。
 
 use fandhe_container_core::cgroups::DelegatedCgroup;
 use fandhe_container_core::landlock::detect_landlock_abi;

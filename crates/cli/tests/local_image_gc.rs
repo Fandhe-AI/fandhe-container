@@ -1,82 +1,22 @@
-//! CLI の実バイナリで本物の running / stopped のコンテナを作り、`image rm` の既定の拒否と `--force` の境界を確かめる
-//! 実機前提の結合試験（#663・TASK-184.1・OCI-7・CLI-1・REPAIR-5・REPAIR-12。MS-6）。
+//! CLI の実バイナリで本物の running / stopped のコンテナを作り、`image rm` の既定の拒否と `--force`
+//! の境界を確かめる実機前提の結合試験（TASK-184.1・OCI-7・CLI-1・REPAIR-5・REPAIR-12・MS-6）。
 //!
-//! # 既存の試験との分担
-//! - oci の `image_management*.rs`: 公開 API だけをつないだ層。コンテナの状態は合成した集合で与える。
-//! - cli の `image.rs` 内の単体試験: `image rm` の判定を合成スナップショットで照合する。
+//! `create --image` → `start` → `stop` → `image rm [--force]` → `image ls` を実バイナリで通し、状態ストアの本物の
+//! running / stopped を参照元にして境界を観測する。oci の `image_management*.rs` は公開 API だけをつないだ層、
+//! cli の `image.rs` の単体試験は合成スナップショットで `image rm` を照合する。`CARGO_BIN_EXE_*` は cli の試験でしか
+//! 定義されないため cli に置く。シナリオ A〜H の内容は `scenario_body`（A〜F）と `shared_layer_and_df`（G・H）の doc、
+//! 別の起動モード（concurrent・crash）と失敗行の書式は `main` の doc を参照。
 //!
-//! 本試験は CLI の `create --image` → `start` → `stop` → `image rm [--force]` → `image ls` を実バイナリで通し、
-//! 状態ストアの本物の running / stopped を参照元にして境界を観測する。置き場所は issue の記載（`crates/oci/tests/`）と違い
-//! cli にある（`CARGO_BIN_EXE_*` は cli の試験でしか定義されず、oci から cli への依存は逆向きになるため）。
-//!
-//! # シナリオ
-//! - A: running のコンテナが参照するイメージへの `image rm`（`--force` なし・あり）は `FAILED_PRECONDITION`（終了コード 5）で拒否され、
-//!   タグ・コンテナ参照・blob は変わらない。
-//! - B: stopped のコンテナだけが参照するイメージへの `--force` なしの `image rm` は拒否される。`--force` ありはタグだけを外し
-//!   （`untagged` の 1 行のみ）、config / layer の blob・在庫の manifest・コンテナ参照は残る。
-//! - B2（#4700）: `--force` の後、残った digest から create した Created のコンテナは start できる（running になる）。
-//! - D（#664・TASK-184.2）: 参照するコンテナが無いイメージは `--force` なしの `image rm` で消え、manifest の在庫・config・
-//!   非共有レイヤーの blob もディスクから消える。
-//! - E（#664）: タグなしで stopped / created のコンテナだけが参照するイメージと blob は `image prune` の後も残り、
-//!   タグもコンテナ参照も無い別のイメージは prune で消える（空振りでないことの対照）。
-//! - C（補助）: タグの外れた digest から prune の前に create だけしたコンテナを、prune の後に start できる。
-//! - F（#664）: 参照するコンテナを delete すると、次の prune でタグなしのイメージが消え、タグ付きは残る。
-//!
-//! - G（#665・TASK-184.3）: 複数のイメージが共有するレイヤー S は、参照が 1 つでも残る限り `image rm` でも `image prune` でも
-//!   消えず（他のタグ付きイメージ・stopped のコンテナのどちらが守る場合も）、最後の参照が外れた prune で初めて消える。
-//! - H（#665）: `system df` の `images.bytes` / `cache.bytes` は、共有レイヤーを 1 回だけ数えた blob の見かけの大きさの和集合に
-//!   完全一致し、`blobs/sha256` の実ディスク使用量（各ファイルの `st_blocks * 512` の合計）との差が 5% 以内に収まる。
-//!   `image prune` の前後で、減る量は prune の `reclaimed_bytes` にちょうど一致する。
-//!
-//! 50 並行（#868・TASK-184.4.1）は別の起動モード `--ignored --scenario concurrent`（実体は `tests/linux/concurrent.rs`）。
-//! pull・create・start・container delete・image rm を 50 回ずつ prune と並行させ、受け入れ条件 (i)〜(iii) を照合する。
-//! (iv)〜(vi)（#869・TASK-184.4.2）は同じハーネスに足した（実体は `tests/linux/concurrent/races.rs`）。
-//! - (iv): 作成途中のコンテナ（参照は未確定で登録済み・状態作成前）の参照するイメージとレイヤーは、他の参照が無くなった窓の中で
-//!   prune が完了しても消えない。CLI の実 create の内部の窓は外から止められないため、同じ手順を oci の公開 API でなぞる模擬である。
-//! - (v): 同じ blob を共有する 3 本の pull で、先頭が公開してリースを解放しても、残りは成功し blob は欠けない。
-//! - (vi): `image tag`（実機は CLI の実バイナリ）と prune の競合は「tag 成功で中身が全部ある」か「NOT_FOUND で何も無い」の一方だけ。
-//!   偶数の回は prune が必ず先に回収する（決定的）。奇数の回の勝敗は観測値で、情報行に出すだけである（妥当性は #668）。
-//!
-//! `--ignored` なしでは、pull × prune に加えて (iv)〜(vi) も小さい件数で自己検証する（コンテナと CLI は使わない）。
-//!
-//! 削除処理中のクラッシュ復旧（#667・TASK-184.5）は別の起動モード `--ignored --scenario crash`（実体は `tests/linux/crash.rs`）。
-//! `image rm`（CLI の実バイナリ）と `image prune`（試験バイナリ自身の再入口 `--gc-crash-child prune`。CLI は #2384 で配線済みだが、本試験は oci の API を直接呼ぶまま。CLI 経由への切り替えは別 issue）の
-//! 削除の途中で SIGKILL し、別プロセスの新しい `ImageStore::lock` による回復後の状態が「削除前」か「削除後」の一方と完全に
-//! 一致すること、中間状態（ジャーナル無しで blob が一部だけ消えた）が無いこと、参照中の blob が残ることを照合する。コンテナ参照は
-//! 実機層が CLI の `create --image`、`--ignored` なしの自己検証が oci の公開 API で付ける。SIGKILL は電源断ではなく、
-//! 媒体への永続化（IO-2）は #1965 の範囲。
-//!
-//! `image prune` の CLI は #2384 で配線済みだが、E・F・G・H は oci の公開 API（`execute_image_prune`）をプロセス内で呼ぶまま。
-//! CLI 経由への切り替え（成功行・`ci.yml` の `--min`・`real-machine-tests.md` を同じ PR で更新）は別 issue で追う。
-//!
-//! # 「実ディスク使用量」の解釈（H）
-//! 見かけのサイズ同士の比較は独立した基準にならないため、基準は割り当て済みブロック数（`st_blocks * 512`）とする。
-//! blob は 4 KiB の倍数・圧縮されない決定的な擬似乱数・`sync_all` 済みにして、遅延割り当てや圧縮で値が揺れないようにする。
-//! この解釈と 5% の妥当性の確認は人間担当の #668（TASK-184.h1）で行う。
-//!
-//! # 停止済みコンテナの start（#4633 の案 A）
-//! 「`--force` 後に停止中コンテナを start できる」は「Created のコンテナの start は `--force` の後も成功する」に読み替え、
-//! B2 で固定する。core の `start` は Created だけを受け、停止済みの start は `FAILED_PRECONDITION` で拒否のまま
-//! （再起動経路は足さない。CORE-1）。Created の参照は `--force` でも使用中として拒否されるため、B2 の create は
-//! タグを外した後に digest で行う。`start` はストアの blob を読まない（#2377）ため、レイヤーの残存は blob の大きさで照合する。
-//!
-//! # 必要環境
-//! Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`（user マネージャ）。
-//! 試験全体を `systemd-run --user --scope -p Delegate=yes` で包んで実行する。事前に `cargo build -p fandhe-container-supervisor`
-//! を行う。CLI と supervisor は作業ディレクトリへ 0755 でコピーし、特権ランチャーは置かない。前提が欠けたら skip ではなく失敗する。
-//!
-//! # 実機前提テストとしての分離
-//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。未指定は案内を出して成功する。
+//! 必要環境: Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`（user
+//! マネージャ）。試験全体を `systemd-run --user --scope -p Delegate=yes` で包み、事前に `cargo build -p fandhe-container-supervisor`
+//! を行う。CLI と supervisor は作業ディレクトリへ 0755 でコピーし、特権ランチャーは置かない。前提が欠けたら skip
+//! ではなく失敗する。`-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。未指定は案内を出して成功する。
 //!
 //! ```text
 //! cargo build -p fandhe-container-supervisor
 //! cargo test -p fandhe-container-cli --test local_image_gc --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/local_image_gc-XXXX> --ignored
 //! ```
-//!
-//! 前提欠如は 1 行目が `local_image_gc: PRECONDITION FAILED (test environment, ...)`、それ以外の失敗は
-//! `local_image_gc: FAILED: ...`。CI は両方を禁止行にし、成功行を `scripts/check-success-lines.sh` が照合する。
-//! Agent はホストに transient scope と cgroup を作るため手元では実行しない。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -105,7 +45,7 @@ fn main() -> std::process::ExitCode {
     if std::env::args().any(|a| a == "--container-probe") {
         linux::probe();
     }
-    // 試験専用の再入口（削除処理中クラッシュ復旧の子。#667）。
+    // 試験専用の再入口（削除処理中クラッシュ復旧の子）。
     if std::env::args()
         .nth(1)
         .is_some_and(|a| a == "--gc-crash-child")
@@ -190,7 +130,7 @@ mod linux {
     const TAG_STOP: &str = "registry.example/fandhe/gc-stopped:v1";
     /// 無参照（参照するコンテナが無い）イメージのタグ。シナリオ D が `--force` なしの `image rm` で消す。
     const TAG_ORPHAN: &str = "registry.example/fandhe/gc-orphan:v1";
-    /// G・H（#665）の共有レイヤーを持つイメージのタグ。
+    /// G・H の共有レイヤーを持つイメージのタグ。
     const TAG_SA: &str = "registry.example/fandhe/gc-shared-a:v1";
     const TAG_SB: &str = "registry.example/fandhe/gc-shared-b:v1";
     const TAG_KEEP: &str = "registry.example/fandhe/gc-keep:v1";
@@ -260,11 +200,24 @@ mod linux {
         std::process::exit(8);
     }
 
-    /// 削除処理中クラッシュ復旧の試験の子（`image prune` の本体をプロセス内で実行する。#667・OCI-7）。
+    /// 削除処理中クラッシュ復旧の試験の子（`image prune` の本体をプロセス内で実行する。OCI-7）。
     pub fn crash_child() -> ! {
         crash::child()
     }
 
+    /// 入口。`--ignored` の有無と `--scenario` で動作が変わる。
+    ///
+    /// - `--ignored`: A〜H を実バイナリで通す。成功行を `scripts/check-success-lines.sh` が照合する。
+    /// - `--ignored --scenario concurrent`: 50 並行（TASK-184.4.1・TASK-184.4.2。`tests/linux/concurrent.rs`）。
+    /// - `--ignored --scenario crash`: 削除処理中の SIGKILL からの復旧（TASK-184.5。`tests/linux/crash.rs`）。
+    ///   電源断ではなく、媒体への永続化〔IO-2〕は対象外で、#1965 の範囲。
+    /// - `--ignored` なし: これらの照合を小さい件数で自己検証する（コンテナと CLI は使わない）。
+    ///
+    /// `image prune` の CLI は #2384 で配線済みだが、E・F・G・H と crash の子は oci の公開 API（`execute_image_prune`）を
+    /// プロセス内で呼ぶまま（CLI 経由への切り替えは別 issue。成功行・`ci.yml` の `--min`・`real-machine-tests.md` を
+    /// 同じ PR で更新する）。
+    /// 前提欠如は 1 行目が `local_image_gc: PRECONDITION FAILED (test environment, ...)`、それ以外の失敗は `local_image_gc: FAILED: ...`。
+    /// CI は両方を禁止行にする。Agent はホストに transient scope と cgroup を作るため手元では実行しない。
     pub fn main() -> ExitCode {
         super::precondition::self_check();
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -272,8 +225,8 @@ mod linux {
             println!(
                 "local_image_gc: skipped (real-host scenario; run with `-- --ignored` inside a delegated cgroup, e.g. `systemd-run --user --scope -p Delegate=yes`)"
             );
-            // 既定のテスト集合で、50 並行の pull と prune の照合そのものを小さい件数で検証する（#868）。
-            // 作業領域の親ディレクトリは最後の自己検証が消すため、削除処理中クラッシュ復旧（#667）を先に回す。
+            // 既定のテスト集合で、50 並行の pull と prune の照合そのものを小さい件数で検証する。
+            // 作業領域の親ディレクトリは最後の自己検証が消すため、削除処理中クラッシュ復旧を先に回す。
             let crash_ok = match crash::offline_self_check() {
                 Ok(()) => true,
                 Err(e) => {
@@ -464,14 +417,14 @@ mod linux {
             if let Err(e) = fs::remove_dir_all(&self.work) {
                 eprintln!("local_image_gc: cleanup remove work dir failed: {e}");
             }
-            // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避。#2887）。
+            // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）。
             super::scratch_root::remove_scratch_root();
         }
     }
 
     /// 前提の検査。欠けたら skip せず失敗にする。
     ///
-    /// 委譲 cgroup と Landlock ABI の欠如だけを `PRECONDITION FAILED` にする（`network_modes_real` と同じ分類。#2957）。
+    /// 委譲 cgroup と Landlock ABI の欠如だけを `PRECONDITION FAILED` にする（`network_modes_real` と同じ分類）。
     fn check_prerequisites() -> Result<(), super::precondition::Failure> {
         if effective_uid()? == 0 {
             return Err("must run as a non-root user: this test covers the rootless path".into());
@@ -507,14 +460,14 @@ mod linux {
         scenario_body().map_err(super::precondition::Failure::Other)
     }
 
-    /// 50 並行（#868）。前提の検査は通しシナリオと同じ。
+    /// 50 並行。前提の検査は通しシナリオと同じ。
     fn concurrent_scenario() -> Result<(), super::precondition::Failure> {
         check_prerequisites()?;
         let (env, mut cleanup) = setup_env().map_err(super::precondition::Failure::Other)?;
         concurrent::scenario_real(&env, &mut cleanup).map_err(super::precondition::Failure::Other)
     }
 
-    /// 削除処理中クラッシュ復旧（#667）。前提の検査は通しシナリオと同じ。
+    /// 削除処理中クラッシュ復旧。前提の検査は通しシナリオと同じ。
     fn crash_scenario() -> Result<(), super::precondition::Failure> {
         check_prerequisites()?;
         let (env, mut cleanup) = setup_env().map_err(super::precondition::Failure::Other)?;
@@ -525,7 +478,7 @@ mod linux {
     /// サブディレクトリの `.rs` は試験ターゲットとして自動検出されない）。
     mod concurrent;
 
-    /// 実体は `tests/linux/crash.rs`（`concurrent` の兄弟。#667）。
+    /// 実体は `tests/linux/crash.rs`（`concurrent` の兄弟）。
     mod crash;
 
     /// シナリオが共有する環境。
@@ -616,6 +569,23 @@ mod linux {
     }
 
     /// 前提の検査を終えた後の本体。ここでの失敗は回帰として扱う。
+    ///
+    /// - A: running のコンテナが参照するイメージへの `image rm` は `--force` の有無を問わず
+    ///   `FAILED_PRECONDITION`（終了コード 5）で拒否される。
+    /// - B: stopped のコンテナだけが参照するイメージは `--force` なしで拒否、
+    ///   ありはタグだけを外す（`untagged` の 1 行のみ）。
+    /// - B2: その後、残った digest から create した Created のコンテナは start できる。
+    /// - C（補助）: タグの外れた digest から prune の前に create だけしたコンテナを、prune の後に start できる。
+    /// - D（TASK-184.2）: 参照するコンテナが無いイメージは `--force` なしの `image rm` で
+    ///   manifest・config・非共有レイヤーの blob ごと消える。
+    /// - E: タグなしで stopped / created のコンテナだけが参照するイメージと blob は `image prune` の後も残り、
+    ///   タグもコンテナ参照も無い別のイメージは prune で消える（空振りでないことの対照）。
+    /// - F: 参照するコンテナを delete すると、次の prune でタグなしのイメージが消え、タグ付きは残る。
+    ///
+    /// 停止済みコンテナの start: core の `start` は Created だけを受け、停止済みの start は
+    /// `FAILED_PRECONDITION` で拒否のまま（再起動経路は足さない。CORE-1）。そのため B2 は Created の start で固定し、
+    /// Created の参照は `--force` でも使用中として拒否されるため、B2 の create はタグを外した後に digest で行う。
+    /// `start` はストアの blob を読まない（#2377）ため、レイヤーの残存は blob の大きさで照合する。
     fn scenario_body() -> Result<(), String> {
         let (env, mut cleanup) = setup_env()?;
 
@@ -692,7 +662,7 @@ mod linux {
             &format!("running image changed: {containers:?} {tags:?}"),
         )?;
 
-        // B2（#4700・OCI-7・CLI-1・CORE-1）: `--force` でタグを外した後も、残った manifest の Created のコンテナは start できる。
+        // B2（OCI-7・CLI-1・CORE-1）: `--force` でタグを外した後も、残った manifest の Created のコンテナは start できる。
         // Created の参照は `--force` でも使用中として拒否されるため、create はタグを外した後に digest で行う。
         let id_forced = format!("gcforced{pid}");
         create_container(
@@ -724,7 +694,7 @@ mod linux {
             &format!("references after deleting the forced container: {containers:?}"),
         )?;
 
-        // D（#664・受け入れ条件 1）: 参照するコンテナが無いイメージは `--force` なしで消え、
+        // D（受け入れ条件 1）: 参照するコンテナが無いイメージは `--force` なしで消え、
         // manifest・config・非共有レイヤーもディスクから消える。
         let fx_orphan = Fixture::new('3', ['5', '6', '7'], [12, 22, 32]);
         seed_inventory(&env.images, &fx_orphan, Some(TAG_ORPHAN))?;
@@ -783,7 +753,7 @@ mod linux {
         expect_blobs(&env, &fx_stop)?;
         expect_blobs(&env, &fx_run)?;
 
-        // E（#664・受け入れ条件 2）: タグの外れた digest から、prune の前に create だけして Created のまま残す。
+        // E（受け入れ条件 2）: タグの外れた digest から、prune の前に create だけして Created のまま残す。
         // 停止中コンテナ自身の再起動は観測できない（start は Created だけを受ける）ため、最も近い観測として
         // prune の後にこの Created のコンテナを start する。
         create_container(&env, &mut cleanup, &id_new, "bundle-new", &fx_stop.digest())?;
@@ -1145,7 +1115,13 @@ mod linux {
         )
     }
 
-    /// G・H（#665・TASK-184.3）。F の後の在庫（`fx_run` だけ）から始める。
+    /// G・H（TASK-184.3）。F の後の在庫（`fx_run` だけ）から始める。
+    ///
+    /// - G: 共有レイヤーは、参照が 1 つでも残る限り `image rm` でも prune でも消えず、
+    ///   最後の参照が外れた prune で消える。
+    /// - H: `system df` の `images.bytes` / `cache.bytes` は共有レイヤーを 1 回だけ数えた blob の大きさの和に一致し、
+    ///   実ディスク使用量（`st_blocks * 512` の合計。blob は 4 KiB の倍数・圧縮されない擬似乱数・`sync_all` 済み）との
+    ///   差が 5% 以内。prune の前後で減る量は `reclaimed_bytes` に一致する。5% の妥当性は人間担当の #668（TASK-184.h1）。
     fn shared_layer_and_df(
         env: &Env,
         cleanup: &mut Cleanup,

@@ -1,37 +1,27 @@
 //! `doctor` の特権ランチャー経路の前提の診断: ランチャーの信頼条件と昇格手段（file capability / setuid root）
-//! （#2599・SUP-14・CORE-6）。
+//! （SUP-14・CORE-6）。
 //!
-//! rootful のインストールでは `start` が CLI の実体の隣の固定名 `fandhe-container-launcher` を選び、systemd-run 経由で
-//! 起動する（#2442）。ランチャーが信頼条件を満たさない、または昇格手段が無いと `start` は失敗するため、本モジュールは
-//! その前提を読み取り専用で診断する。外部コマンドは実行せず、属性も変えない。
+//! rootful のインストールで `start` は CLI の実体の隣の固定名 `fandhe-container-launcher` を選び、systemd-run 経由で起動する。
+//! 信頼条件を満たさない・昇格手段が無いと `start` は失敗するため、その前提を読み取り専用で診断する。
+//! 外部コマンドは実行せず、属性も変えない。
 //!
-//! # `start` との一致
-//! ランチャーの解決と分類は `fandhe_container_supervisor::start_client::classify_launcher_beside`（`start` が呼ぶのと
-//! 同じ関数）を呼ぶ。規則（実体の隣の固定名・`PATH` 探索なし・通常ファイル・実行可能・所有者が root か euid・
-//! group/other 書き込み不可・symlink の解決）を doctor 側に複製しない。昇格手段は
-//! `fandhe_container_supervisor::launcher_probe`（`security.capability` の復号と setuid root の代替の判定）で調べる。
-//!
-//! # 構成
+//! - ランチャーの解決と分類は `start` が呼ぶのと同じ `fandhe_container_supervisor::start_client::classify_launcher_beside` を呼び、
+//!   規則（実体の隣の固定名・`PATH` 探索なし・通常ファイル・実行可能・所有者が root か euid・group/other
+//!   書き込み不可・symlink の解決）を複製しない。昇格手段は `fandhe_container_supervisor::launcher_probe`（`security.capability`
+//!   の復号と setuid root の代替の判定）で調べる。
 //! - 事実の収集（[`collect`]。Linux のみ）と評価（[`evaluate`]。純粋関数で全 OS で単体テストできる）を分ける。
-//! - 昇格手段の判定の後に、ランチャーの実体が `nosuid` のマウント上にあるかを調べる（[`apply_mount`]。#2661）。
-//!   実体を開いた fd の mount ID（`/proc/self/fdinfo/<fd>` の `mnt_id`）で mountinfo の行を引き、その per-mount
-//!   options を見る（パスの最長一致は、重ねマウント・`mount --move` で隠れた古い行を選びうるため使わない）。
-//!   `nosuid` なら setuid も file capability も効かないため、昇格手段が正しくても `nosuid_mount` の警告にする。
-//!   実体を開けない・fdinfo や mountinfo を読めない・該当の行が無いときは、`start` が通るはずの状態を Ok と
-//!   断定せず判定不能にする（fail-closed）。
-//! - 出力は `user_scope_check` と同じ JSON Lines（`severity`・`code`・`message`・`remediation`・`check`・`state`）で、
-//!   `check` は常に `launcher`。パス・uid・mode・errno・capability の生の値は載せない（REPAIR-4）。
-//! - 終了ステータス: Warning があれば 3、そうでなく判定不能があれば 4、それ以外は 0。rootless のインストール
-//!   （ランチャー無し）と rootful での省略は通知で、0 に寄与する。
+//! - 昇格手段の判定の後に、実体が `nosuid` のマウント上にあるかを調べる（[`apply_mount`]。#2661）。実体を開いた fd の
+//!   mount ID で mountinfo の行を引く（`launcher_mount_state`）。`nosuid` なら昇格手段が正しくても `nosuid_mount` の警告にする。
+//!   実体を開けない・fdinfo や mountinfo を読めない・該当の行が無いときは Ok と断定せず判定不能にする（fail-closed）。
+//! - 出力は `user_scope_check` と同じ JSON Lines で、`check` は常に `launcher`。パス・uid・mode・errno・capability
+//!   の生の値は載せない（REPAIR-4）。
+//! - 終了ステータス: Warning があれば 3、そうでなく判定不能があれば 4、それ以外は 0。rootless
+//!   のインストール（ランチャー無し）と rootful での省略は通知で、0 に寄与する。
 //!
-//! # 未実装・範囲外（REPAIR-3。実装済みを装わない）
-//! - ランチャー・supervisor の hash / 署名の照合は扱わない（`docs/design/privilege-separation.md` 12 章の未確認事項。
-//!   #2599 の受け入れ条件 3）。
-//! - LSM 下の挙動は検出しない。
-//! - `nosuid` の検出は doctor 自身の mount namespace から見た fdinfo と `/proc/self/mountinfo` だけを根拠にする。`start` が
-//!   systemd-run 経由で起動する実行環境の mount namespace とは食い違いうる。superblock の所有 user namespace が
-//!   init でないために `mnt_may_suid` が偽になる場合も検出しない。
-//! - 診断と `start` の実行の間の差し替え（TOCTOU）は防げない。昇格の可否は実行時にランチャーが検証する（fail-closed）。
+//! 未実装・範囲外（REPAIR-3）: ランチャー・supervisor の hash / 署名の照合（`docs/design/privilege-separation.md` 12
+//! 章の未確認事項。#2599）、LSM 下の挙動、superblock の所有 user namespace が init でない場合の `mnt_may_suid`、診断と `start`
+//! の実行の間の差し替え（TOCTOU。昇格の可否は実行時にランチャーが検証する）。`nosuid` の検出は doctor 自身の mount
+//! namespace の観測で、`start` の実行環境と食い違いうる。
 
 use super::DoctorSeverity;
 use super::user_scope_check::{
@@ -340,6 +330,9 @@ fn evaluate_elevation(e: Elevation) -> UserScopeReport {
 
 /// mountinfo の内容と実体の mount ID から `nosuid` 属性を判定する純粋関数（Linux のみ。#2661）。
 /// どちらかが得られていない（`None`）・該当の行が無い・壊れた行は `Unknown`（fail-closed）。
+///
+/// 実体を開いた fd の mount ID（`/proc/self/fdinfo/<fd>` の `mnt_id`）で mountinfo の行を引き、per-mount options を見る。
+/// パスの最長一致は重ねマウントや `mount --move` で隠れた古い行を選びうるため使わない。
 #[cfg(target_os = "linux")]
 fn launcher_mount_state(mountinfo: Option<&[u8]>, mount_id: Option<u64>) -> LauncherMount {
     let (Some(info), Some(id)) = (mountinfo, mount_id) else {
@@ -463,7 +456,7 @@ mod tests {
         run(PrivilegeState::Rootless, launcher)
     }
 
-    /// SUP-14・#2599: 不在は通知（0）で JSON 1 行の完全一致。
+    /// SUP-14: 不在は通知（0）で JSON 1 行の完全一致。
     #[test]
     fn sup14_absent_launcher_is_notice() {
         let (out, st) = one(LauncherState::Absent);
@@ -474,7 +467,7 @@ mod tests {
         assert_eq!(st, DoctorExitStatus::Ok);
     }
 
-    /// SUP-14・#2599: 信頼できない理由ごとに state が分かれ、終了は 3。
+    /// SUP-14: 信頼できない理由ごとに state が分かれ、終了は 3。
     #[test]
     fn sup14_untrusted_launcher_states() {
         for (kind, token) in [
@@ -497,7 +490,7 @@ mod tests {
         }
     }
 
-    /// SUP-14・#2599: 昇格手段の全状態の code / severity / state / 終了ステータス。
+    /// SUP-14: 昇格手段の全状態の code / severity / state / 終了ステータス。
     #[test]
     fn sup14_elevation_states() {
         use DoctorExitStatus as S;
@@ -672,7 +665,7 @@ mod tests {
         assert_eq!(st(Some(b""), Some(22)), LauncherMount::Unknown);
     }
 
-    /// SEC-1・CLI-1・#2909: 同じマウントポイントに重なったマウント・祖先の overmount でも ID で行を選ぶ。
+    /// SEC-1・CLI-1: 同じマウントポイントに重なったマウント・祖先の overmount でも ID で行を選ぶ。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec1_2909_launcher_mount_state_stacked_mount_point() {
@@ -697,7 +690,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sup14_launcher_mount_id_needs_openable_file() {
-        // 「存在しない」ことが前提のため、補助で作った空ディレクトリの中の作らない子を使う（REPAIR-12・#3375）。
+        // 「存在しない」ことが前提のため、補助で作った空ディレクトリの中の作らない子を使う（REPAIR-12）。
         let root = crate::test_root::test_root("fc-mi-missing", "mid");
         let missing = root.join("missing");
         assert_eq!(launcher_mount_id(&missing), None);
@@ -711,11 +704,11 @@ mod tests {
         );
     }
 
-    /// SUP-14・#2599: rootful・読めない・対象外・exe 解決不可の扱い。
+    /// SUP-14: rootful・読めない・対象外・exe 解決不可の扱い。
     #[test]
     fn sup14_skips_and_inconclusive() {
         let (out, st) = run(PrivilegeState::Rootful, LauncherState::NotChecked);
-        // #4710: 意図した恒久的な拒否を述べる固定文言（値を含まない）を行全体の完全一致で固定する。
+        // 意図した恒久的な拒否を述べる固定文言（値を含まない）を行全体の完全一致で固定する。
         assert_eq!(
             out,
             "{\"severity\":\"notice\",\"code\":\"LAUNCHER_CHECK_SKIPPED_AS_ROOT\",\"message\":\"the privileged launcher checks were skipped because this process runs as root; start as root is permanently refused by design, and elevated privileges come from the privileged launcher\",\"remediation\":[\"Re-run fandhe-container doctor as the unprivileged user that starts containers\"],\"check\":\"launcher\",\"state\":\"rootful\"}\n"

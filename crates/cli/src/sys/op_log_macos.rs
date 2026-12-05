@@ -1,18 +1,14 @@
 //! 計測ログ（op ログ。`FANDHE_CONTAINER_OP_LOG`）の出力先を、symlink を辿らずディレクトリ fd 相対で
-//! 開く macOS の薄いラッパー（SEC-1・REPAIR-4・CLI-1・#4996）。
+//! 開く macOS の薄いラッパー（SEC-1・REPAIR-4・CLI-1）。
 //!
-//! # 呼び出し文脈
-//! `commands::create_start` の macOS 版 `open_op_log` だけが呼ぶ。Linux 版は `/proc/self/fd/<fd>/<名前>`
-//! で `openat` 相当を unsafe なしに実現しているが、macOS には `/proc` が無く、`/dev/fd/N` 経由の相対解決も
-//! 効かない（#2088）ため、`openat`・`fstatat`・`readlinkat` を自前で宣言する。製品の依存に `libc` は
-//! 入れない（dependency-policy）。宣言の正しさは dev-dependencies の `libc` との機械照合（`libc_abi`）で守る。
+//! `commands::create_start` の macOS 版 `open_op_log` だけが呼ぶ。Linux 版は `/proc/self/fd/<fd>/<名前>` で
+//! `openat` 相当を unsafe なしに実現しているが、macOS には `/proc` が無く、`/dev/fd/N` 経由の相対解決も効かない
+//! ため、`openat`・`fstatat`・`readlinkat` を自前で宣言する。製品の依存に `libc` は入れない（dependency-policy）。
+//! 宣言の正しさは dev-dependencies の `libc` との機械照合（`libc_abi`）で守る。定数・`struct stat` の配置は
+//! Apple SDK の `sys/fcntl.h`・`sys/stat.h`・`sys/syslimits.h`（core の `sys/macos.rs` の `plugin_fs` と同じ値）。
+//! x86_64 の `fstatat` は 64 bit inode 版の `fstatat$INODE64` に解決する（`libc` も `not(aarch64)` で同じ `link_name`）。
 //!
-//! # 一次情報
-//! 定数・`struct stat` の配置は Apple SDK の `sys/fcntl.h`・`sys/stat.h`・`sys/syslimits.h`（core の
-//! `sys/macos.rs` の `plugin_fs` と同じ値）。x86_64 の `fstatat` は 64 bit inode 版の `fstatat$INODE64` に
-//! 解決する（`libc` も `not(aarch64)` で同じ `link_name`）。
-//!
-//! # 契約
+//! 契約:
 //! - `unsafe fn` を公開しない。公開するのは安全な `pub(crate)` 関数だけ。
 //! - x86_64・aarch64 以外は定数を確認していないため、すべて `Unsupported` を返す（fail-closed）。
 //! - 開いたファイルはすべて `O_CLOEXEC`（子プロセスへ継承しない）・`O_NONBLOCK`（読み手の無い FIFO で
@@ -202,7 +198,7 @@ pub(crate) fn open_root_dir() -> io::Result<File> {
 }
 
 /// `dir` 直下の `name` を symlink を辿らずディレクトリとして開く。symlink・非ディレクトリはどちらも
-/// `ENOTDIR`（XNU は `O_DIRECTORY` の判定を `O_NOFOLLOW` より先に行う。#3126）。
+/// `ENOTDIR`（XNU は `O_DIRECTORY` の判定を `O_NOFOLLOW` より先に行う）。
 pub(crate) fn open_dir_at(dir: &File, name: &OsStr) -> io::Result<File> {
     openat_file(
         dir.as_raw_fd(),
@@ -360,7 +356,7 @@ pub(crate) fn create_append_at(dir: &File, name: &OsStr, mode: u16) -> io::Resul
 }
 
 /// 自前の定数・`struct stat`・関数宣言を `libc` の apple ターゲットと `const` 評価で照合する
-/// （#1318・#1838・#4996。方式は `docs/design/ffi-libc-check.md`）。対象外: `SUPPORTED_ARCH`（FFI の値でない）、
+/// （方式は `docs/design/ffi-libc-check.md`）。対象外: `SUPPORTED_ARCH`（FFI の値でない）、
 /// 拡張 ACL の定数・関数（`libc` に宣言が無い。値は SDK の `sys/acl.h` と目視で照合し、挙動は単体試験の
 /// `chmod +a` の拒否で確かめる）。
 #[cfg(test)]

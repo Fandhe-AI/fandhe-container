@@ -1,38 +1,23 @@
 //! CLI の `start` が supervisor を委譲 scope で一人にして起動し、CLI が居残らないことの実機シナリオ
-//! （#2081・CORE-3・CORE-4・SUP-1・CLI-1。関連: SEC-5・REPAIR-3・REPAIR-5・REPAIR-12）。
+//! （CORE-3・CORE-4・SUP-1・CLI-1。関連: SEC-5・REPAIR-3・REPAIR-5・REPAIR-12）。Linux 限定。
 //!
 //! `harness = false` の単一 `main` で、同じ実行ファイルが 2 つの役を持つ。
-//! - 親（既定）: `-- --ignored` のときだけ実機シナリオを動かす（それ以外は案内を出して成功。既定のテスト集合に
-//!   実機前提を混ぜないため）。
+//! - 親（既定）: `-- --ignored` のときだけ実機シナリオ A・B を動かす（それ以外は案内を出して成功。
+//!   既定のテスト集合に実機前提を混ぜないため）。A・B の内容は `scenario_a`・`scenario_b` の doc を参照。
 //! - プローブ（argv が `start --root <root> <id>`）: CLI の隣に `fandhe-container-supervisor` として置かれた
-//!   この実行ファイル自身。自分の cgroup・親の cgroup・`cgroup.procs`・`DelegatedCgroup::detect` / `prepare` の結果を
-//!   `<root の親>/probe.out` へ書いてから `FCSUP1 OK <pid>` を報告して終わる。
+//!   この実行ファイル自身。自分の cgroup・親の cgroup・`cgroup.procs`・`DelegatedCgroup::detect` / `prepare` の結果を `<root の親>/probe.out`
+//!   へ書いてから `FCSUP1 OK <pid>` を報告して終わる。
 //!
-//! # 照合項目
-//! - シナリオ A（本番の経路）: 試験プロセスと同じ cgroup（端末のシェルと同居する形）から CLI の `create` と `start` を
-//!   実行し、CLI が終了コード 0 で終わり、プローブが CLI と異なる `.scope` の cgroup にいて、`cgroup.procs` が自分だけで、
-//!   親（CLI）の pid を直接の親に持ち（systemd-run が exec 方式であること）、`detect` と `prepare` が成功する
-//! - シナリオ B（試験の感度）: プローブを CLI も systemd-run も通さず試験プロセスから直接起動し（同じ cgroup に同居）、
-//!   `detect` か `prepare` が `FAILED_PRECONDITION` か `PERMISSION_DENIED` で失敗する
-//!
-//! # 必要環境
-//! 非特権ユーザー・cgroup v2・`systemd-run --user`（user マネージャ。`XDG_RUNTIME_DIR` が有効）。差し替え口
-//! （`FANDHE_CONTAINER_TEST_SYSTEMD_RUN`）は使わず、本番の解決経路（`/usr/bin/systemd-run` 等）を通す。
-//!
-//! # 実機前提テストとしての分離
-//! `make docker-ci` には user マネージャが無いため、`-- --ignored` 指定時のみ実行する
-//! （ci.md「実機前提テスト」。既定集合の試験を移したものではない。既定集合の包み込みの検証は偽の systemd-run を使う
-//! `binary_entry.rs` が行う）。実行された場合は、前提が欠けていても失敗として扱い、検証せずに成功する分岐は持たない。
+//! 必要環境: 非特権ユーザー・cgroup v2・`systemd-run --user`（user マネージャ。`XDG_RUNTIME_DIR` が有効）。
+//! 差し替え口（`FANDHE_CONTAINER_TEST_SYSTEMD_RUN`）は使わず、本番の解決経路（`/usr/bin/systemd-run` 等）を通す。`make docker-ci`
+//! には user マネージャが無いため、`-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」。
+//! 既定集合の包み込みの検証は偽の systemd-run を使う `binary_entry.rs` が行う）。実行された場合は、
+//! 前提が欠けていても失敗として扱い、検証せずに成功する分岐は持たない。成功行の書式は `main` の doc を参照。
 //!
 //! ```text
 //! cargo test -p fandhe-container-cli --test start_scope_real --no-run
 //! <target/debug/deps/start_scope_real-XXXX> --ignored
 //! ```
-//!
-//! 成功時の最終行: `start_scope_real: supervisor ran alone in a delegated user scope; cli did not linger; prepare accepted`。
-//! CI では platform-ci の ubuntu が前提確認ステップの後に、委譲スコープで包まずに直接実行する（シナリオ B の感度は
-//! 試験プロセスが非委譲 cgroup にいることに依存するため。#3105）。Agent は手元のホストに transient scope と cgroup を
-//! 作るため実行しない。実機の OS・カーネル版での記録は #2062。Linux 限定。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -48,7 +33,7 @@ fn main() -> std::process::ExitCode {
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
-// kill 後の回収を期限つきにする共有補助（#3303・REPAIR-5）。
+// kill 後の回収を期限つきにする共有補助（REPAIR-5）。
 #[cfg(target_os = "linux")]
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
@@ -67,6 +52,10 @@ mod linux {
     const WAIT: Duration = Duration::from_secs(90);
     const POLL: Duration = Duration::from_millis(20);
 
+    /// 入口。成功時の最終行は `start_scope_real: supervisor ran alone in a delegated user scope; cli did not linger; prepare accepted`。
+    /// CI では platform-ci の ubuntu が前提確認ステップの後に、委譲スコープで包まずに直接実行する
+    /// （シナリオ B の感度は試験プロセスが非委譲 cgroup にいることに依存するため）。
+    /// Agent は手元のホストに transient scope と cgroup を作るため実行しない。実機の OS・カーネル版での記録は #2062。
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().map(String::as_str) == Some("start")
@@ -203,7 +192,7 @@ mod linux {
     }
 
     fn scenarios() -> Result<(), String> {
-        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を終了時に消す（#2887）。
+        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を終了時に消す。
         let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
         let me = std::env::current_exe().map_err(|e| e.to_string())?;
         let own_cgroup = cgroup_of("self")?;
@@ -211,6 +200,10 @@ mod linux {
         scenario_b(&me)
     }
 
+    /// シナリオ A（本番の経路）: 試験プロセスと同じ cgroup（端末のシェルと同居する形）から CLI の
+    /// `create` と `start` を実行する。CLI が終了コード 0 で終わり、プローブが CLI と異なる `.scope` の cgroup にいて、
+    /// `cgroup.procs` が自分だけで、親（CLI）の pid を直接の親に持ち（systemd-run が exec 方式であること）、
+    /// `detect` と `prepare` が成功する。
     fn scenario_a(me: &Path, own_cgroup: &str) -> Result<(), String> {
         let dir = work_dir("a")?;
         let bin = dir.join("bin");
@@ -295,6 +288,8 @@ mod linux {
         Ok(())
     }
 
+    /// シナリオ B（試験の感度）: プローブを CLI も systemd-run も通さず試験プロセスから直接起動し
+    /// （同じ cgroup に同居）、`detect` か `prepare` が `FAILED_PRECONDITION` か `PERMISSION_DENIED` で失敗する。
     fn scenario_b(me: &Path) -> Result<(), String> {
         let dir = work_dir("b")?;
         let root = dir.join("state");

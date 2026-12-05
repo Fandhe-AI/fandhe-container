@@ -1,32 +1,20 @@
-//! 削除処理中の SIGKILL からの復旧の照合（#667・TASK-184.5・OCI-7・CLI-1・REPAIR-5・REPAIR-12。MS-6）。
+//! 削除処理中の SIGKILL からの復旧の照合（TASK-184.5・OCI-7・CLI-1・REPAIR-5・REPAIR-12・MS-6）。
 //!
-//! # 役割と呼び出し元
-//! `local_image_gc.rs` の `linux` モジュールの子（`#[path]` を使わず `tests/linux/crash.rs` で解決される）。入口は 3 つ。
-//! - [`scenario_real`]: `--ignored --scenario crash`。コンテナ参照を CLI の実 `create --image` で付ける実機層（CI の専用ステップ）。
-//! - [`offline_self_check`]: 既定のテスト集合で回る自己検証。コンテナ参照を oci の公開 API で付ける以外は実機層と同じ試行を回す。
+//! `local_image_gc.rs` の `linux` モジュールの子（`tests/linux/crash.rs` で解決される）。入口は 3 つ。
+//! - [`scenario_real`]: `--ignored --scenario crash`。コンテナ参照を CLI の実 `create --image` で付ける実機層
+//!   （CI の専用ステップ）。
+//! - [`offline_self_check`]: 既定のテスト集合の自己検証。コンテナ参照を oci の公開 API で付ける以外は
+//!   実機層と同じ試行を回す。
 //! - [`child`]: 試験専用の再入口 `--gc-crash-child prune <images>`。`image prune` は CLI に未配線（#2384）のため、
-//!   試験バイナリ自身を子として起動して `execute_image_prune` をプロセス内で実行する。配線後は CLI 経由へ切り替える。
+//!   試験バイナリ自身を子として起動して `execute_image_prune` をプロセス内で実行する。
+//!   配線後は CLI 経由へ切り替える。
 //!
-//! # 試行の手順（`image rm` と `image prune` の 2 種類 × トリガー × 繰り返し）
-//! 1. 用意した「削除前」のイメージルート（テンプレート）を作業用に複製する。
-//! 2. 削除の子プロセスを起動し、ディスクの状態を監視して、トリガー（ジャーナルの出現・blob の消え始め・半分・終盤）が
-//!    立った瞬間に SIGKILL する。子はロックを持ったまま死ぬ（flock は kill で外れる）。
-//! 3. 回復前にファイルだけを見て段階を分類する（ジャーナルの有無と予定した blob の残数）。ジャーナルが無いのに blob が
-//!    一部だけ消えている状態は中間状態の直接の証拠なので、その場で失敗にする。参照中の blob は全部あることも見る。
-//! 4. 新しい `ImageStore::lock`（別プロセスから見た再起動後の GC の入口。中断された削除のロールフォワードを含む）で回復し、
-//!    スナップショット（在庫の行・コンテナ参照・`blobs/sha256` の名前と大きさ）が「削除前」か「削除後」のどちらかと
-//!    完全に一致することを照合する。段階との対応（ジャーナル前は削除前、ジャーナル後と完了は削除後）、2 回目の回復が
-//!    何もしないこと、ジャーナルと一時ファイルが残らないことも見る。
-//! 5. 続けて `execute_image_prune` を 1 回回し、参照を数え直しても状態が期待どおりに収束することを見る。
+//! 試行（`image rm` と `image prune` の 2 種類 × トリガー × 繰り返し）の手順は `trial` の doc、
+//! 空振り防止は `run_all` の doc を参照。
 //!
-//! # 主張の範囲
-//! SIGKILL はプロセスの強制終了で、ページキャッシュは残る。電源断・カーネルクラッシュ後の媒体への永続化（IO-2）は
-//! 対象外で、#1965（`docs/design/io-power-loss-verification.md`）の範囲。回復処理（`recover_pending_deletion`）自体の
-//! 途中での再クラッシュも扱わない。件数と段階の分布の妥当性の判断は人間担当の #668（TASK-184.h1）。
-//!
-//! # 空振り防止
-//! prune は `mid-unlink`（予定した blob の一部だけが消えた段階）、rm はジャーナルありの段階を 1 回以上観測することを必須にする。
-//! 予定の回数で観測できなければ、上限つきで追加の試行を重ねる。分布は情報行（`info: crash ...`）で出す。
+//! 主張の範囲: SIGKILL ではページキャッシュは残る。電源断・カーネルクラッシュ後の媒体への永続化（IO-2）
+//! は対象外で、`docs/design/io-power-loss-verification.md`（#1965）の範囲。回復処理（`recover_pending_deletion`）
+//! 自体の途中での再クラッシュも扱わない。件数と段階の分布の妥当性の判断は人間担当の #668（TASK-184.h1）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -621,7 +609,20 @@ struct Rec {
     crashed: bool,
 }
 
-/// 試行 1 回。手順はモジュール doc。
+/// 試行 1 回（`image rm` と `image prune` の 2 種類 × トリガー × 繰り返しの 1 件）。
+///
+/// 1. 「削除前」のイメージルート（テンプレート）を作業用に複製する。
+/// 2. 削除の子プロセスを起動し、トリガー（ジャーナルの出現・blob の消え始め・半分・終盤）が立った瞬間に SIGKILL
+///    する。子はロックを持ったまま死ぬ（flock は kill で外れる）。
+/// 3. 回復前にファイルだけを見て段階を分類する（ジャーナルの有無と予定した blob の残数）。
+///    ジャーナルが無いのに blob が一部だけ消えている状態は中間状態の直接の証拠なので、その場で失敗にする。
+///    参照中の blob は全部あることも見る。
+/// 4. 新しい `ImageStore::lock`（再起動後の GC の入口。中断された削除のロールフォワードを含む）で回復し、
+///    スナップショット（在庫の行・コンテナ参照・`blobs/sha256` の名前と大きさ）が
+///    「削除前」か「削除後」のどちらかと完全に一致することを照合する。
+///    段階との対応（ジャーナル前は削除前、ジャーナル後と完了は削除後）、2 回目の回復が何もしないこと、
+///    ジャーナルと一時ファイルが残らないことも見る。
+/// 5. 続けて `execute_image_prune` を 1 回回し、参照を数え直しても期待どおりに収束することを見る。
 fn trial(ctx: &Ctx, op: OpKind, tpl: &Tpl, trigger: Trigger, run: usize) -> Result<Rec, String> {
     let what = format!("crash {} trigger={} run={run}", op.name(), trigger.name());
     let dir = ctx.work.join(TRIAL_DIR);
@@ -982,6 +983,11 @@ const PRUNE_TRIGGERS: [Trigger; 5] = [
     Trigger::LastBlob,
 ];
 
+/// 全試行を回す（rm → prune の順）。
+///
+/// 空振り防止: prune は `mid-unlink`（予定した blob の一部だけが消えた段階）、rm はジャーナルありの段階を 1 回以上
+/// 観測することを必須にする。予定の回数で観測できなければ、上限つきで追加の試行を重ねる。
+/// 分布は情報行（`info: crash ...`）で出す。
 fn run_all(
     ctx: &Ctx,
     rm_runs: usize,

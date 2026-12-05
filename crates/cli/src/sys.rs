@@ -1,62 +1,31 @@
 //! syscall・FFI の薄いラッパー（`crates/cli` の `sys` モジュール。`unsafe` 事前承認の範囲。
-//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定 2026-09-27
+//! coding-rust.md「unsafe・FFI・syscall」節・オーナー決定
 //! 〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
-//! # 呼び出し文脈
-//! `crate::signals` が、バイナリ `fandhe-container` の起動時に SIGINT・SIGTERM・SIGHUP のハンドラを
-//! 登録するために呼ぶ（[`install_forwarding_handler`]。#1513・PLUG-7・#1403 判断 2）。ハンドラ本体
-//! （plugin へ転送した後、既定動作へ戻った同じシグナルを自分へ再送する `forward_and_reraise`）は
-//! 本モジュールが持つ。同じ起動時に、継承した `SIGCHLD` の `SIG_IGN` を `SIG_DFL` へ戻す
-//! （[`reset_child_signal_if_ignored`]。plugin の子が自動回収されて pid が再利用され、転送が無関係な
-//! プロセスへ届く窓を閉じる。#1513・PLUG-7・PR #1572 事後監査の P2）。製品の依存に `libc` は入れない
-//! （dependency-policy）ため、`crates/plugin/src/sys.rs` と同じ流儀で必要最小限の `extern "C"` 宣言と構造体を自前で
-//! 持つ。宣言の正しさは dev-dependencies の `libc` との機械照合で守る（#1318・#1838。`layout_libc_abi`・`imp::libc_abi`・
+//! `crate::signals` が、起動時に SIGINT・SIGTERM・SIGHUP のハンドラを登録するために呼ぶ（[`install_forwarding_handler`]。
+//! PLUG-7）。ハンドラ本体（plugin へ転送した後、既定動作へ戻った同じシグナルを自分へ再送する `forward_and_reraise`）も
+//! 本モジュールが持つ。同じ起動時に、継承した `SIGCHLD` の `SIG_IGN` を `SIG_DFL` へ戻す（[`reset_child_signal_if_ignored`]。
+//! 子の自動回収で pid が再利用され、転送が無関係なプロセスへ届く窓を閉じる）。製品の依存に `libc` は入れない
+//! （dependency-policy）ため、`crates/plugin/src/sys.rs` と同じ流儀で必要最小限の `extern "C"` 宣言と構造体を自前で持ち、
+//! 宣言の正しさは dev-dependencies の `libc` との機械照合で守る（`layout_libc_abi`・`imp::libc_abi`・
 //! `tests::libc_abi_fixtures`。方式は `docs/design/ffi-libc-check.md`）。
 //!
-//! # 構造体レイアウトと定数（一次情報）
-//! - Linux（glibc の x86_64 / aarch64 と musl の aarch64 で同一）: `bits/sigaction.h` の `struct sigaction` は
-//!   `{ sa_handler(8), sa_mask(__sigset_t = unsigned long[16] = 128), sa_flags(int, 後ろに 4 パディング), sa_restorer(8) }`
-//!   で 152 バイト。`SA_RESTART` = 0x10000000・`SA_RESETHAND` = 0x80000000（`asm-generic/signal-defs.h`）。
-//! - macOS: xnu の `sys/signal.h` の `struct sigaction` は `{ __sigaction_u(8), sa_mask(sigset_t = u32), sa_flags(int) }`
-//!   で 16 バイト。`SA_RESTART` = 0x0002・`SA_RESETHAND` = 0x0004。
-//! - `SIG_IGN` = 1・`SIG_DFL` = 0（いずれの OS も）。
-//! - `sa_mask` のビット規則（転送対象 SIGHUP=1・SIGINT=2・SIGTERM=15 は両 OS で 0x4003）: glibc は
-//!   `__sigmask(sig) = 1UL << ((sig - 1) % 64)`・`__sigword(sig) = (sig - 1) / 64`（`bits/sigsetops.h`）で、
-//!   3 つとも word 0 の bit 0・1・14。xnu は `sigmask(m) = 1 << ((m) - 1)`（`bsd/sys/signal.h`）。
-//!   読み戻しは Linux の `do_sigaction`（`kernel/signal.c`）が SIGKILL・SIGSTOP だけを除き、xnu の
-//!   `sigaction`（`bsd/kern/kern_sig.c` の `ps_catchmask`）は保存した値をそのまま返す。
-//!   なお Linux のカーネルは `sa_mask` の先頭 8 バイトだけを読み書きし、glibc の読み戻しは残りの word に未初期化の値を
-//!   入れ得るため、読み戻しの照合は word 0 に限る。
-//! - `SA_NOCLDWAIT`: Linux 0x2（`asm-generic/signal-defs.h`）・macOS 0x20（xnu `bsd/sys/signal.h`）。
-//! - musl（aarch64 だけ。#5071）: 公開 `struct sigaction`（musl `include/signal.h`。handler の union・`sa_mask`・`sa_flags`・
-//!   `sa_restorer` の順）は glibc と同じ並びで、「handler・flags・restorer・mask の順」なのは libc が
-//!   カーネルへ渡す内部の `struct k_sigaction`（musl `src/internal/ksigaction.h`）である（出典: musl v1.2.5 タグ）。
-//!   aarch64 は macOS のゲストで動かす配布物の対象で、並びと定数を `libc` と照合する（`layout_libc_abi`）。
-//!   x86_64 musl は配布物が無く照合もしないため対象外（`Unsupported`）。
-//! - 上記以外の OS・アーキテクチャ・libc は構造体を持たず `Unsupported` を返す（他 OS の値を流用しない。fail-closed）。
-//!
-//! # 契約
-//! - `unsafe fn` も、任意の関数ポインタをハンドラとして受け取る API も公開しない（PR #1572 事後監査の P2）。
-//!   登録できるハンドラは本モジュール内の固定の `extern "C" fn` に限り、その本体が async-signal-safe
-//!   （割り当て・ロック・panic・添字アクセスをしない）であることを本モジュールで保証する:
-//!   - `forward_and_reraise`: `fandhe_container_plugin::forward_to_running_plugins`（同 crate の契約で
-//!     atomic の load と `kill(2)` のみ）と `raise(3)` だけを呼ぶ
-//!   - `record_for_test`（feature `signal-test-support` のときだけ存在する。結合試験の plugin 役用）:
-//!     受信番号を `AtomicI32` へ store するだけ
-//! - `forward_and_reraise` は登録したプロセス自身（`OWNER_PID`）でだけ転送する。fork した子は exec 前なら
-//!   親の登録表のコピーを持ち、`setpgid` 前の窓で端末の Ctrl-C を受け得るため、誤配送を避けて再送だけを
-//!   行う（#1605）。pid の取得は `std::process::id()`（unix では `getpid(2)` の直接呼び出しで、割り当て・ロックを
-//!   伴わず async-signal-safe。glibc 2.25 以降は pid をキャッシュせず syscall で取得するため fork 後の子でも正しい）。
-//! - ハンドラの `sa_mask` に転送対象の 3 シグナルを入れ、実行中に別の転送対象が割り込んで二重に転送・再送
-//!   しないようにする（#1605）。
-//! - 公開するのは安全な `pub(crate)` の [`install_forwarding_handler`]・[`reset_child_signal_if_ignored`] と、
-//!   feature `signal-test-support` のときだけの `install_recording_handler`・`recorded_signal`・
-//!   `ignore_child_signal_for_test`（SIGCHLD を `SIG_IGN` にする。ハンドラ関数は登録しない）のみ
+//! - 対応は Linux（glibc の x86_64 / aarch64・musl の aarch64）と macOS だけで、それ以外は `Unsupported` を返す（fail-closed）。
+//!   構造体レイアウトと定数の一次情報は `layout` の doc。
+//! - `unsafe fn` も、任意の関数ポインタをハンドラとして受け取る API も公開しない。登録できるハンドラは
+//!   本モジュール内の固定の `extern "C" fn` に限り、その本体が async-signal-safe（割り当て・ロック・panic・
+//!   添字アクセスをしない）:
+//!   - `forward_and_reraise`: `fandhe_container_plugin::forward_to_running_plugins`（atomic の load と `kill(2)` のみ）と
+//!     `raise(3)` だけを呼ぶ
+//!   - `record_for_test`（feature `signal-test-support` のときだけ。結合試験の plugin 役用）: 受信番号を `AtomicI32` へ store するだけ
+//! - 転送の条件（登録したプロセス自身だけが転送する・`sa_mask`）は `forward_and_reraise` の doc。
+//!   公開は安全な `pub(crate)` の [`install_forwarding_handler`]・[`reset_child_signal_if_ignored`] と、
+//!   feature `signal-test-support` の試験用 API のみ。
 
 #![cfg(unix)]
 
-// 計測ログ（op ログ）の出力先を fd 相対で安全に開く macOS のラッパー（SEC-1・REPAIR-4・#4996）。
+// 計測ログ（op ログ）の出力先を fd 相対で安全に開く macOS のラッパー（SEC-1・REPAIR-4）。
 #[cfg(target_os = "macos")]
 pub(crate) mod op_log_macos;
 
@@ -95,11 +64,16 @@ pub(crate) enum Disposition {
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
+/// 構造体レイアウトと定数の一次情報（各定数の doc）。対応は Linux（glibc の x86_64 / aarch64・musl の aarch64）と
+/// macOS だけで、それ以外の OS・アーキテクチャ・libc は構造体を持たず `Unsupported` を返す
+/// （他 OS の値を流用しない。fail-closed。x86_64 musl は配布物が無く照合もしないため対象外）。
+/// musl の「handler・flags・restorer・mask の順」は libc がカーネルへ渡す内部の `struct k_sigaction` で、
+/// 公開の `struct sigaction` は glibc と同じ並びである。
 mod layout {
     /// glibc・musl の `struct sigaction`（LP64 の x86_64 / aarch64 共通。152 バイト）。
     ///
     /// `handler` / `restorer` は `usize` のため x32 ABI・aarch64 ILP32 ではサイズが 152 にならず、
-    /// この定義は選ばれない（`imp` の対応外版で `Unsupported`。#1700・REPAIR-2）。
+    /// この定義は選ばれない（`imp` の対応外版で `Unsupported`。REPAIR-2）。
     #[repr(C)]
     pub(super) struct SigAction {
         pub(super) handler: usize,
@@ -138,6 +112,7 @@ mod layout {
 
     /// 読み戻し照合用: `sa_mask` の先頭 word だけ。Linux のカーネルは 8 バイト（`_NSIG` = 64 ビット）しか
     /// 読み書きせず、glibc の読み戻しは word 1 以降を未初期化にし得るため、初期化が保証された先頭だけを返す。
+    /// 読み戻しは `do_sigaction`（`kernel/signal.c`）が SIGKILL・SIGSTOP だけを除いた値を返す。
     #[cfg(test)]
     pub(super) fn mask_first_word(a: &SigAction) -> u64 {
         a.mask[0]
@@ -180,14 +155,15 @@ mod layout {
         Some(mask)
     }
 
-    /// 読み戻し照合用: `sa_mask`（1 word）。
+    /// 読み戻し照合用: `sa_mask`（1 word）。xnu の `sigaction`（`bsd/kern/kern_sig.c` の `ps_catchmask`）は
+    /// 保存した値をそのまま返す。
     #[cfg(test)]
     pub(super) fn mask_first_word(a: &SigAction) -> u64 {
         u64::from(a.mask)
     }
 }
 
-/// `FORWARDED_SIGNALS` と `layout`（定数・`SigAction`）を `libc` と照合する試験専用モジュール（#1838・#4825・MVM-4・REPAIR-7）。
+/// `FORWARDED_SIGNALS` と `layout`（定数・`SigAction`）を `libc` と照合する試験専用モジュール（MVM-4・REPAIR-7）。
 ///
 /// 方針は `imp::libc_abi` と同じ。
 #[cfg(all(
@@ -295,7 +271,7 @@ mod imp {
     }
 
     /// 転送ハンドラを登録したプロセスの pid（未登録は 0）。fork した子が親の登録表のコピーで plugin へ
-    /// 誤転送しないよう、ハンドラが自分の pid と照合する（#1605・PLUG-7）。
+    /// 誤転送しないよう、ハンドラが自分の pid と照合する（PLUG-7）。
     static OWNER_PID: AtomicU32 = AtomicU32::new(0);
 
     /// 登録したプロセス自身のときだけ転送してよいか。未登録（0）は転送しない側に倒す（fail-closed）。
@@ -304,17 +280,18 @@ mod imp {
         owner != 0 && owner == current
     }
 
-    /// 受けたシグナルを plugin へ転送し、既定動作へ戻った同じシグナルを自分へ再送する固定ハンドラ
-    /// （#1513・PLUG-7）。`SA_RESETHAND` で進入時に既定動作へ戻っており、ハンドラ中は当該シグナルが
-    /// ブロックされるため、再送は保留され、戻った時点で配送されて既定動作（終了）になる。errno は
-    /// 再送で終了するため退避しない。async-signal-safe な操作（atomic・`kill`・`raise`）だけを行う。
+    /// 受けたシグナルを plugin へ転送し、既定動作へ戻った同じシグナルを自分へ再送する固定ハンドラ（PLUG-7）。
+    /// `SA_RESETHAND` で進入時に既定動作へ戻っており、ハンドラ中は当該シグナルがブロックされるため、
+    /// 再送は保留され、戻った時点で配送されて既定動作（終了）になる。errno は再送で終了するため退避しない。
+    /// async-signal-safe な操作（atomic・`kill`・`raise`）だけを行う。
     ///
     /// 登録したプロセス自身（[`OWNER_PID`]）でだけ転送する。fork した子（exec 前）は親の登録表のコピーを
-    /// 持つため、転送せずに再送だけを行う。`sa_mask` に転送対象の 3 シグナルを入れてあるため、実行中に別の
-    /// 転送対象が割り込むことはない（保留されて復帰後に既定動作で配送される）。
+    /// 持ち、`setpgid` 前の窓で端末の Ctrl-C を受け得るため、誤配送を避けて転送せずに再送だけを行う。
+    /// pid の取得は `std::process::id()`（glibc 2.25 以降は pid をキャッシュせず syscall で取得するため、
+    /// fork 後の子でも正しい）。`sa_mask` に転送対象の 3 シグナルを入れてあるため、実行中に別の転送対象は割り込まない。
     extern "C" fn forward_and_reraise(sig: i32) {
         // `std::process::id()` は `getpid(2)` の直接呼び出しで async-signal-safe（割り当て・ロックなし）。
-        // plugin feature が無効なら転送先が無く、再送だけを行う（PLUG-3・#3204）。ハンドラの登録と継承した
+        // plugin feature が無効なら転送先が無く、再送だけを行う（PLUG-3）。ハンドラの登録と継承した
         // SIGCHLD の SIG_IGN の解除は feature に関係なく残す（子の自動回収で wait できなくなるのを防ぐ）。
         #[cfg(feature = "plugin")]
         if is_owner(OWNER_PID.load(Ordering::SeqCst), std::process::id())
@@ -352,7 +329,7 @@ mod imp {
     #[cfg(target_os = "linux")]
     const PDEATHSIG_SIGKILL: u64 = 9;
 
-    /// 親が終了したら呼び出しプロセスへ `SIGKILL` が届くようにする（`PR_SET_PDEATHSIG`。#2626・SUP-6・REPAIR-5）。
+    /// 親が終了したら呼び出しプロセスへ `SIGKILL` が届くようにする（`PR_SET_PDEATHSIG`。SUP-6・REPAIR-5）。
     ///
     /// `exec` が委譲スコープで再実行した子が、親 CLI の終了（SIGTERM・SIGHUP・SIGKILL を含む）に追従して止まるために
     /// 子の入口で 1 回呼ぶ。子の worker とコマンドは core が同じ設定を持つため、子が落ちれば連鎖して止まる。
@@ -383,7 +360,7 @@ mod imp {
     }
 
     /// 試験専用: 継承した `SIG_IGN` を上書きして記録用ハンドラを登録する（plugin 役が `SIG_IGN` を継承しても
-    /// 転送された SIGHUP を観測できるようにする。#1605）。
+    /// 転送された SIGHUP を観測できるようにする）。
     #[cfg(feature = "signal-test-support")]
     pub(crate) fn install_recording_handler_overriding_ignore(sig: i32) -> io::Result<Disposition> {
         install(sig, record_for_test, false)
@@ -421,12 +398,10 @@ mod imp {
         act.mask = mask;
         act.flags = layout::SA_RESETHAND | layout::SA_RESTART;
         // SAFETY: `act` は初期化済みで呼び出し中有効、`old` の取得は不要なため NULL。`handler` は
-        // `extern "C" fn(i32)` で、シグナルハンドラの ABI と一致する。登録したハンドラは任意の時点で
-        // 任意のスレッドに割り込んで実行されるため、async-signal-safe であることが不変条件になる。
-        // `handler` は非公開の本関数へ本モジュール内から渡す固定の関数（`forward_and_reraise`・
-        // `record_for_test`）に限られ、いずれも割り当て・ロック・panic・添字アクセスをせず、atomic・
-        // `kill`・`raise` だけを使う（モジュール冒頭の契約）。固定ハンドラを追加・変更するときは
-        // この条件を保つこと。
+        // `extern "C" fn(i32)` で、シグナルハンドラの ABI と一致する。登録したハンドラは任意のスレッドに
+        // 割り込んで実行されるため、async-signal-safe が不変条件になる。`handler` は本モジュール内の固定の
+        // 関数（`forward_and_reraise`・`record_for_test`）に限られ、いずれも割り当て・ロック・panic・添字アクセスを
+        // せず atomic・`kill`・`raise` だけを使う（モジュール冒頭の契約）。固定ハンドラの追加・変更でも保つこと。
         if unsafe { sigaction(sig, &act, std::ptr::null_mut()) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -435,14 +410,12 @@ mod imp {
 
     /// 継承した `SIGCHLD` の `SIG_IGN`・`SA_NOCLDWAIT` を `SIG_DFL` へ戻す（どちらでもなければ変更しない）。
     ///
-    /// `SIGCHLD` が `SIG_IGN` または `SA_NOCLDWAIT` だとカーネルが子を自動回収し、plugin の登録表に残った
-    /// pid が回収後に再利用され得る（`fandhe_container_plugin` の `signal_forward` の「制限」）。
-    /// Linux は execve で全シグナルの `sa_flags` を 0 にする（`flush_signal_handlers`、`kernel/signal.c`）ため
-    /// `SA_NOCLDWAIT` は継承されず、継承し得るのは `SIG_IGN` だけである。一方 macOS の xnu は `execsigs`
-    /// （`bsd/kern/kern_sig.c`）でも exec 経路（`kern_exec.c`）でも `P_NOCLDWAIT` を消さず、`sigaction` の
-    /// 読み戻しは `P_NOCLDWAIT` から `SA_NOCLDWAIT` を再構成する（同ファイル）ため、ハンドラが `SIG_DFL` でも
-    /// 自動回収が残り得る。照合しきれない OS 差は戻す側に倒す（fail-closed）ため、`SA_NOCLDWAIT` も戻す。
-    /// 出典: apple-oss-distributions/xnu タグ xnu-11215.1.10。
+    /// どちらかだとカーネルが子を自動回収し、plugin の登録表に残った pid が回収後に再利用され得る
+    /// （`fandhe_container_plugin` の `signal_forward` の「制限」）。Linux は execve で全シグナルの `sa_flags` を 0 にする
+    /// （`kernel/signal.c` の `flush_signal_handlers`）ため継承し得るのは `SIG_IGN` だけ。macOS の xnu は exec で
+    /// `P_NOCLDWAIT` を消さず（`bsd/kern/kern_sig.c` の `execsigs`・`kern_exec.c`）、`sigaction` の読み戻しはそこから
+    /// `SA_NOCLDWAIT` を再構成するため、ハンドラが `SIG_DFL` でも自動回収が残り得る。照合しきれない OS 差は
+    /// 戻す側に倒す（fail-closed）ため、`SA_NOCLDWAIT` も戻す（出典: xnu-11215.1.10）。
     pub(crate) fn reset_child_signal_if_ignored() -> io::Result<ChildSignal> {
         reset_if_ignored(layout::SIGCHLD)
     }
@@ -563,7 +536,7 @@ mod imp {
     const REAP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// 結合試験専用（feature `signal-test-support`）: fork した子で `sig` を自分へ送り、子の終了を `limit` まで
-    /// 待って、シグナル終了ならその番号（`Some`）、通常終了なら `None` を返す（#1605・PLUG-7）。
+    /// 待って、シグナル終了ならその番号（`Some`）、通常終了なら `None` を返す（PLUG-7）。
     ///
     /// fork した子は exec 前に親の転送ハンドラと登録表のコピーを持つ。その子がシグナルを受けても plugin へ
     /// 転送せず、再送だけで終了することを親役の試験で確かめるために使う。期限（REPAIR-5）を超えたら子を
@@ -635,22 +608,15 @@ mod imp {
         }
     }
 
-    /// 自前の FFI 宣言を `libc` と照合する試験専用モジュール（#1838・#1318・MVM-4・REPAIR-7・REPAIR-12）。
+    /// 自前の FFI 宣言を `libc` と照合する試験専用モジュール（MVM-4・REPAIR-7・REPAIR-12）。
     ///
-    /// 役割: 宣言の誤り（構造体のずれ・定数の取り違え・引数型の違い）をコンパイル時に検出する。`imp` の
-    /// 非公開の宣言を直接参照するため、`imp` の子として置く。値は常に `libc::X` を期待値にし、リテラルや他
-    /// ターゲットの値を流用しない。関数は呼ばない（関数ポインタ定数への代入で型だけを照合する）。新しい
-    /// `unsafe` は無い。食い違いが出たら試験を合わせず、宣言の誤りとして別 issue で直す。
-    /// 方式と標準形は `docs/design/ffi-libc-check.md`。`libc` は dev-dependencies のみ。
-    ///
-    /// 照合する宣言と対象外:
-    /// - 照合する: `SIG_IGN`・`SIG_DFL`・`sigaction`・`raise`・`fork`・`_exit`・`waitpid`・`kill` の型・
-    ///   `WNOHANG`・`SIGKILL`・`EINTR`・ハンドラ 2 種の引数型
-    /// - 対象外（FFI ではない）: `REAP_LIMIT`（`Duration`）
-    /// - 対象外（照合には `sigaddset` 等の呼び出しが要り、関数を呼ばない方針に反する）: `mask_of` のビット規則。
-    ///   読み戻し試験 `plug7_installed_handler_reads_back_with_forwarded_signal_mask` が 0x4003 で検証している
-    /// - ハンドラ（`forward_and_reraise`・`record_for_test`）は `libc` に型付きのハンドラ型が無い
-    ///   （`sighandler_t` は `size_t`）ため、引数の型 `c_int` だけを照合する
+    /// 宣言の誤り（構造体のずれ・定数の取り違え・引数型の違い）をコンパイル時に検出する。`imp` の非公開の
+    /// 宣言を直接参照するため `imp` の子として置く。期待値は常に `libc::X` で、関数は呼ばず
+    /// （関数ポインタ定数への代入で型だけを照合する）、新しい `unsafe` は無い。食い違いが出たら試験を合わせず
+    /// 宣言の誤りとして直す。方式は `docs/design/ffi-libc-check.md`。対象外: `REAP_LIMIT`（FFI ではない）、
+    /// `mask_of` のビット規則（照合に `sigaddset` 等の呼び出しが要り方針に反する。読み戻し試験
+    /// `plug7_installed_handler_reads_back_with_forwarded_signal_mask` が 0x4003 で検証する）。ハンドラは `libc` に
+    /// 型付きのハンドラ型が無いため、引数の型 `c_int` だけを照合する。
     #[cfg(test)]
     mod libc_abi {
         use super::{SIG_DFL, SIG_IGN, layout};
@@ -799,7 +765,7 @@ pub(crate) use imp::{
 pub(crate) use imp::{install_forwarding_handler, reset_child_signal_if_ignored};
 
 /// `cmd` の子が、親（呼び出しプロセス）の終了で `SIGKILL` を受けるようにする（`PR_SET_PDEATHSIG`。
-/// `up` の `create` / `start` の子が親の終了後に残らないため。REPAIR-5・#4734）。
+/// `up` の `create` / `start` の子が親の終了後に残らないため。REPAIR-5）。
 ///
 /// 子は exec の前に `prctl` を呼び、続けて実際の親が spawn 時の親のままであることを確かめる（設定前に親が
 /// 終わっていた競合では exec せず失敗させ、`spawn` が `Err` になる。fail-closed）。`PR_SET_PDEATHSIG` は
@@ -825,7 +791,7 @@ pub(crate) fn bind_child_to_parent_lifetime(cmd: &mut std::process::Command) {
 }
 
 // 対象は構造体レイアウトを確認済みの `imp`（実装側）と同じ cfg に揃える（x86_64 musl 等の fail-closed 側を
-// 実装側の試験で検証したことにしない。PR #1572 事後監査の P3）。
+// 実装側の試験で検証したことにしない）。
 #[cfg(all(
     test,
     any(
@@ -860,7 +826,7 @@ mod tests {
         assert_eq!(e.raw_os_error(), Some(EINVAL));
     }
 
-    /// PLUG-7・#1513: 登録したハンドラ値とフラグ（`SA_RESETHAND | SA_RESTART`）を OS から読み戻して照合する
+    /// PLUG-7: 登録したハンドラ値とフラグ（`SA_RESETHAND | SA_RESTART`）を OS から読み戻して照合する
     /// （構造体レイアウト・定数の取り違えを検出する）。Linux はカーネルが `SA_RESTORER` を加えて返すため、
     /// 期待するビットをマスクして照合する（macOS の差は本文のコメント）。
     #[test]
@@ -883,7 +849,7 @@ mod tests {
         assert_eq!(flags & want, want);
     }
 
-    /// PLUG-7・#1605: 登録後に読み戻した `sa_mask` に転送対象 3 シグナル（SIGHUP・SIGINT・SIGTERM）だけが
+    /// PLUG-7: 登録後に読み戻した `sa_mask` に転送対象 3 シグナル（SIGHUP・SIGINT・SIGTERM）だけが
     /// 入っている。両 OS とも 0x4003（bit 0・1・14）。
     #[test]
     fn plug7_installed_handler_reads_back_with_forwarded_signal_mask() {
@@ -900,7 +866,7 @@ mod tests {
         assert!(layout::mask_of(&[100_000]).is_none());
     }
 
-    /// PLUG-7・#1605: 登録後の所有者 pid は自プロセスで、照合は所有者のときだけ真（0 は偽）。
+    /// PLUG-7: 登録後の所有者 pid は自プロセスで、照合は所有者のときだけ真（0 は偽）。
     #[test]
     fn plug7_forwarding_is_limited_to_the_registering_process() {
         // SIGVTALRM（Linux・macOS とも 26）。他の試験が読み戻しの前提にする SIGWINCH とは分ける。
@@ -912,7 +878,7 @@ mod tests {
         assert!(!imp::is_owner_for_test(0, 5));
     }
 
-    /// PLUG-7・#1605: SIGCHLD を戻す条件は `SIG_IGN` または `SA_NOCLDWAIT`（macOS は exec で
+    /// PLUG-7: SIGCHLD を戻す条件は `SIG_IGN` または `SA_NOCLDWAIT`（macOS は exec で
     /// `P_NOCLDWAIT` が消えないため）。それ以外は変更しない。
     #[test]
     fn plug7_child_reset_reason_covers_ignore_and_nocldwait() {
@@ -934,13 +900,13 @@ mod tests {
         assert_eq!(layout::SA_NOCLDWAIT, 0x20);
     }
 
-    /// PLUG-7・#1605: 転送対象は SIGHUP・SIGINT・SIGTERM（Linux・macOS 共通の番号）。
+    /// PLUG-7: 転送対象は SIGHUP・SIGINT・SIGTERM（Linux・macOS 共通の番号）。
     #[test]
     fn plug7_forwarded_signals_are_hup_int_term() {
         assert_eq!(FORWARDED_SIGNALS, [1, 2, 15]);
     }
 
-    /// PLUG-7・#1513: `SIG_IGN` のシグナルだけを `SIG_DFL`（フラグ 0）へ戻し、それ以外は変更しない。
+    /// PLUG-7: `SIG_IGN` のシグナルだけを `SIG_DFL`（フラグ 0）へ戻し、それ以外は変更しない。
     /// SIGCHLD そのものはテストプロセスの他の試験の子の回収に影響するため、同じ処理を SIGURG で照合する。
     #[test]
     fn plug7_reset_if_ignored_restores_default_only_when_ignored() {
@@ -971,7 +937,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(layout::SIGCHLD, 20);
     }
-    /// 試験側の非公開定数を `libc` と照合する（#1838。方式は `docs/design/ffi-libc-check.md`）。`imp` 側の照合は
+    /// 試験側の非公開定数を `libc` と照合する（方式は `docs/design/ffi-libc-check.md`）。`imp` 側の照合は
     /// `imp::libc_abi`。試験関数内のローカル定数（`SIGPROF`・26）は `imp::libc_abi` で照合している。
     mod libc_abi_fixtures {
         use super::*;

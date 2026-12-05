@@ -1,44 +1,22 @@
-//! 50 並行の実行基盤と、受け入れ条件 (i)〜(vi) の照合（#868・#869・TASK-184.4.1・TASK-184.4.2・OCI-7・CLI-1・REPAIR-5・REPAIR-12。MS-6）。
+//! 50 並行の実行基盤と、受け入れ条件 (i)〜(vi) の照合（TASK-184.4.1・TASK-184.4.2・OCI-7・CLI-1・REPAIR-5・REPAIR-12・MS-6）。
 //!
-//! # 役割と呼び出し元
-//! `local_image_gc.rs` の `linux` モジュールの子（`#[path]`）。親の非公開ヘルパー（`run_cli`・`make_bundle`・`start_created`・
-//! `stop_container`・`image_rm`・`system_df` 等）をそのまま使う。入口は 2 つ。
-//! - [`scenario_real`]: `--ignored --scenario concurrent` の実機シナリオ（CLI の実バイナリ）。CI の専用ステップが実行する。
-//! - [`offline_self_check`]: 既定のテスト集合（`--ignored` なし）で回る自己検証。コンテナを使わず、pull と prune の並行だけを
-//!   小さい件数で通し、同じ照合関数を使う。実機前提の部分を手元で回せなくても、ハーネスの照合自体はここで検証できる。
+//! `local_image_gc.rs` の `linux` モジュールの子（`#[path]`）で、親の非公開ヘルパー（`run_cli` 等）を使う。入口は 2 つ。
+//! - [`scenario_real`]: `--ignored --scenario concurrent` の実機シナリオ（CLI の実バイナリ。CI の専用ステップが実行する）。
+//! - [`offline_self_check`]: 既定のテスト集合の自己検証。コンテナなしで pull と prune の並行だけを小件数で通す。
 //!
-//! # 操作の種類（拡張点）
-//! [`OpKind`] とワーカープール [`pool`] が拡張点で、(iv)〜(vi) は #869 が操作の種類（`CreatingRef`・`SharedPull`・`TagRace`）
-//! を足した。種類ごとに専用のワーカーを立て、共有の原子カウンタから回の番号を取り、合計 [`ITERATIONS`] 回を処理する。
-//! コンテナの `rm` は CreateStart の各回の `stop` → `delete` で 50 回数える。(iv)〜(vi) の 1 回分の本体は子モジュール
-//! `races`（`concurrent/races.rs`）に分ける（改修の波及を小さく保つ。REPAIR-1）。
+//! 操作の種類 [`OpKind`] とワーカープール [`pool`] が拡張点で、種類ごとのワーカーが共有カウンタから
+//! 回の番号を取り、合計 [`ITERATIONS`] 回を処理する。コンテナの `rm` は CreateStart の各回の `stop` → `delete` で 50 回数える。
 //!
-//! # 照合の概要
-//! - (i): 保護集合（参照中の manifest・config・レイヤー）を監視スレッドが [`POLL`] ごとに調べ、一度でも欠けたら失敗にする。
-//!   prune の結果に保護 blob が出ないことも見る。最後に `blobs/sha256` の集合が期待と完全一致することを見る。
-//! - (ii): 参照中のイメージ（タグ・running / stopped のコンテナが参照するもの）から 50 回 create → start できる。
-//! - (iii): prune と並行する pull 50 回が成功し、公開されたイメージの全 blob が揃い（内容の sha256 を digest と照合）、
-//!   そのタグから create → start できる。pull はリースを取ってから prune の完了を待つので、リースだけが守る blob の経路を通る。
-//! - (iv): 作成途中のコンテナ（参照テーブルへの登録は済み〔未確定〕、状態作成と確定はまだ）の参照するイメージとレイヤーは、
-//!   タグも他の参照も無くなった窓の中で prune が完了しても消えない（prune は `manifest_references` で未確定参照も数える）。
-//!   CLI の実 create の内部の窓は外から止められないため、同じ手順（ゲート共有 → 登録 → 状態作成の代役 → 確定）を oci の
-//!   公開 API でなぞる模擬である（実 CLI の create は (ii) が同じゲートと `@lock` を取り合いながら並走する）。
-//!   create ゲートを排他で握る reconcile の役者は足さない（(ii) の CLI create が共有を待って Timeout しうるため）。
-//! - (v): 同じ blob X を共有する 3 本の pull が全員リースを取った後、X を持つ種イメージを `image rm` し、先頭の pull が
-//!   公開して自分のリースを解放しても、残りの 2 本は prune の完了を待った後に成功し、X は欠けない（pull ID ごとの個別リース）。
-//!   prune が X を「リースだけが守った blob」として報告した回数を数え、1 回以上を必須にする（空振り防止）。
-//! - (vi): 無参照で公開した T に `image tag` と prune を競わせる。結果は「tag 成功で manifest・blob が全部ある」か
-//!   「NOT_FOUND でタグも manifest も blob も無い」のどちらかだけで、タグだけあって中身が無い状態は残らない。
-//!   偶数の回は prune の完了を待ってから tag するので NOT_FOUND は決定的（件数を必須にする）。奇数の回は待たずに競わせる
-//!   ため勝敗は観測値で、件数は情報行（`tag_won=`・`prune_won=`）に出すだけにして必須にしない（妥当性は #668 で判断）。
+//! - (i): 保護集合（参照中の manifest・config・レイヤー）を監視スレッドが [`POLL`] ごとに調べ、一度でも欠けたら失敗。
+//! - (ii): 参照中のイメージから 50 回 create → start できる。
+//! - (iii): prune と並行する pull 50 回が成功し、全 blob が揃い、そのタグから create → start できる。
+//! - (iv)〜(vi): 作成途中のコンテナの参照・共有 blob の 3 本の pull・`image tag` と prune の競合。
+//!   内容は `execute` の doc で、本体は子モジュール `races`（`concurrent/races.rs`。REPAIR-1）。
 //!
-//! # 方針
-//! - Timeout は再試行しない（50/50 の基準を弱めない）。失敗は 1 回の失敗として数える。
-//! - すべての待ちに期限を付ける（[`PHASE_DEADLINE`]・[`OVERLAP_WAIT`]・CLI の期限。REPAIR-5）。
-//! - `pull` と `image prune` は CLI に未配線（#2384）のため、oci の公開 API をスレッドごとの `ImageStore::open` で呼ぶ。
-//!   別インスタンスの間は `@lock` の OS ロックで排他され、プロセス間と同じ経路になる。
-//! - `create` は `--unpack` を使わない。したがって (iii) の「create・start できる」は参照の登録と起動の成功までで、
-//!   レイヤーの中身を使った証拠ではない。レイヤーが揃っていることは blob の内容の sha256 で直接照合する。
+//! 方針: Timeout は再試行しない（50/50 の基準を弱めない）。すべての待ちに期限を付ける
+//! （[`PHASE_DEADLINE`]・[`OVERLAP_WAIT`]・CLI の期限。REPAIR-5）。`pull` と `image prune` は CLI に未配線（#2384）のため
+//! oci の公開 API をスレッドごとの `ImageStore::open` で呼ぶ（別インスタンスの間は `@lock` の OS ロックで排他され、
+//! プロセス間と同じ経路になる）。`create` は `--unpack` を使わないため、レイヤーは blob の内容の sha256 で直接照合する。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -82,7 +60,7 @@ const BLOB_LEN: usize = 4 * KIB;
 const SHARED_LEN: usize = 16 * KIB;
 const TAG_PREFIX: &str = "registry.example/fandhe/";
 
-/// 操作の種類。(iv)〜(vi) は #869 が足した。
+/// 操作の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpKind {
     Pull,
@@ -597,6 +575,9 @@ fn seed(images: &Path, im: &Image, tag: Option<&str>) -> Result<(), String> {
 }
 
 /// pull 1 回。リースを取り、prune の完了を待ってから公開し、全 blob の内容を照合する。
+/// 受け入れ条件 (iii): prune と並行する pull 50 回が成功し、全 blob が揃い（sha256 を digest と照合）、
+/// そのタグから create → start できる。pull はリースを取ってから prune の完了を待つため、
+/// リースだけが守る blob の経路を通る。
 fn pull_once(
     sh: &Shared,
     w: &World,
@@ -883,6 +864,8 @@ fn prune_worker(sh: &Shared, sets: &Sets) -> Result<Vec<PruneRec>, String> {
 }
 
 /// 保護集合を [`POLL`] ごとに調べ、一度でも欠けたら記録する（受け入れ条件 (i) の「一度も」）。
+/// 保護集合は参照中の manifest・config・レイヤー。prune の結果に保護 blob が出ないことと、
+/// 最後に `blobs/sha256` の集合が期待と完全一致することは最終照合（`verify_final`）が見る。
 fn monitor(sh: &Shared) {
     let mut tick = 0usize;
     while !sh.monitor_stop.load(Ordering::SeqCst) {
@@ -1379,6 +1362,18 @@ fn verify_final(
 }
 
 /// 共通の本体。種入れ → 並行フェーズ → 最終照合。
+/// - (iv): 作成途中のコンテナ（参照テーブルへ登録済み〔未確定〕）の参照するイメージとレイヤーは、
+///   他に参照が無い窓で prune が完了しても消えない。実 create の窓は外から止められないため、
+///   oci の公開 API でなぞる模擬にする
+///   （create ゲートを排他で握る reconcile は足さない。(ii) の CLI create が Timeout しうるため）。
+/// - (v): blob X を共有する 3 本の pull の先頭が公開してリースを解放しても、
+///   残りは prune の完了を待って成功し X は欠けない。prune が X を「リースだけが守った blob」と報告した回数が
+///   1 回以上であることを必須にする（空振り防止）。
+/// - (vi): `image tag` と prune の競合は「tag 成功で manifest・blob が全部ある」か「NOT_FOUND で何も無い」の一方だけ。
+///   偶数の回は NOT_FOUND が決定的（件数を必須にする）。奇数の回は勝敗が観測値のため件数（`tag_won=`・`prune_won=`）は
+///   必須にしない（#668）。
+///
+/// (iv)〜(vi) の本体は子モジュール `races`（`concurrent/races.rs`）。
 fn execute(
     images: &Path,
     env: Option<&Env>,

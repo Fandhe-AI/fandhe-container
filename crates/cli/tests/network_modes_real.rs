@@ -1,37 +1,17 @@
-//! CLI の実バイナリだけで、`create` の `--network none|host`・`--add-host`・`--dns` が本番の rootless の `start` で
-//! 実際にコンテナへ効くこと、`delete` の後に生成物の残骸が無いことを確かめる実機前提の結合試験
-//! （#3345・NET-6・NET-12・CLI-1・SEC-1・REPAIR-5・REPAIR-12。TASK-186 追補・MS-4。結線は #1873・PR #3322）。
+//! CLI の実バイナリだけで、`create` の `--network none|host`・`--add-host`・`--dns` が本番の rootless の `start`
+//! で実際にコンテナへ効くこと、`delete` の後に生成物の残骸が無いことを確かめる実機前提の結合試験
+//! （NET-6・NET-12・CLI-1・SEC-1・REPAIR-5・REPAIR-12。TASK-186 追補・MS-4）。
 //!
-//! # 既存の試験との分担（重複させない）
-//! - core の `etc_files_mount`: launcher の `/etc/hosts`・`/etc/resolv.conf` の bind を直接照合する。
-//! - core の `lo_self_delivery`: 非特権 netns の `lo` の up 前後の自己宛て配送を照合する。
-//! - supervisor の `start_network_prepare`: start の手順 4b（生成・巻き戻し）を既定の集合で照合する。
-//! - `start_stop_delete_real`: start から delete までの通し（network 指定なし）。
+//! 重複させない: core の `etc_files_mount`（`/etc/hosts`・`/etc/resolv.conf` の bind）・`lo_self_delivery`（`lo` の自己宛て配送）、
+//! supervisor の `start_network_prepare`（start の手順 4b の生成・巻き戻し）、`start_stop_delete_real`（network 指定なしの通し）。
+//! 本試験は CLI の `create` → `start` → `logs` → `stop` → `delete` を通した観測だけを担う。
+//! シナリオは 1 既定（`--network` 省略）・2 `--network none`・3 `--network host` で、内容は `default_network`・`none_network`・
+//! `host_network` の doc、プローブは `probe`、delete 後の残骸の照合は `finish`、成功行と失敗行の書式は `main` の doc を参照。
 //!
-//! 本試験は CLI の `create` → `start` → `logs` → `stop` → `delete` を通した観測だけを担う。コンテナ内のプローブ
-//! （`--container-probe`）が netns の素性・インターフェース・`lo` の自己宛て配送・`/etc/hosts`・`/etc/resolv.conf`・
-//! 名前解決を固定語彙の行で出し、親が `logs` の完全一致とホスト側のバイト列で照合する。
-//!
-//! # シナリオ
-//! 1. 既定（`--network` 省略。Linux の create は文書に `network none` を書く）: 新しい netns に `lo` だけ。生成物は作られず、
-//!    イメージ側の `/etc/hosts` がそのまま見える。
-//! 2. `--network none --add-host ... --dns 127.0.0.53`: `lo` だけ。`--add-host` の名前が IPv4・IPv6 に解決され、
-//!    resolv.conf は `--dns` だけ。running の間の 2 回目の `start` は `FAILED_PRECONDITION` で拒否され、
-//!    生成物の inode・内容が変わらない（並行 start の負け側の巻き戻しが勝った側の生成物を消さないことの実機側の補強。
-//!    既定の集合の照合は supervisor の `start_network_prepare`。`docs/design/network-wiring.md` D14）。
-//! 3. `--network host --dns ...`: ホストの netns を共有し（`/proc/self/ns/net` が親と一致）、resolv.conf は `--dns` だけ。
-//!    supervisor のログに固定行 `network_mode` が出る。
-//!
-//! 各シナリオの delete の後に `@container-etc/<id>`・状態ディレクトリ・起動オプションの文書・ログ・プロセスの残骸が無いこと、
-//! 2 回目の delete が `NOT_FOUND` であることを確かめる。
-//!
-//! # 必要環境
-//! Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`（user マネージャ）。
-//! 試験全体を `systemd-run --user --scope -p Delegate=yes` で包んで実行する。事前に `cargo build -p fandhe-container-supervisor`
-//! を行う。CLI と supervisor は作業ディレクトリへ 0755 でコピーし、特権ランチャーは置かない。前提が欠けたら skip ではなく失敗する。
-//! host モードは runner の netns を共有するだけで、ホストのネットワーク設定を変えない。
-//!
-//! # 実機前提テストとしての分離
+//! 必要環境: Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`（user
+//! マネージャ）。試験全体を `systemd-run --user --scope -p Delegate=yes` で包み、事前に `cargo build -p fandhe-container-supervisor`
+//! を行う。CLI と supervisor は作業ディレクトリへ 0755 でコピーし、特権ランチャーは置かない。前提が欠けたら skip
+//! ではなく失敗する。host モードは runner の netns を共有するだけで、ホストのネットワーク設定を変えない。
 //! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。未指定は案内を出して成功する。
 //!
 //! ```text
@@ -39,11 +19,6 @@
 //! cargo test -p fandhe-container-cli --test network_modes_real --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/network_modes_real-XXXX> --ignored
 //! ```
-//!
-//! 前提欠如（委譲 cgroup・Landlock ABI）は 1 行目が `network_modes_real: PRECONDITION FAILED (test environment, ...)` になり、
-//! それ以外の失敗は `network_modes_real: FAILED: ...`。CI は両方を禁止行にする。使い捨ての CI runner（`platform-ci` の ubuntu）で
-//! 実行し、成功行を `scripts/check-success-lines.sh` が照合する。手元の実機での実行と記録は人間担当（#349）で、Agent はホストに
-//! transient scope と cgroup を作るため手元では実行しない。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -171,6 +146,8 @@ mod linux {
         "{\"component\":\"supervisor\",\"event\":\"network_mode\",\"network_mode\":\"host\"}";
 
     /// コンテナ内で動くプローブ。観測値を固定語彙の行で出し、SIGTERM のハンドラ（`_exit(43)`）を登録して待つ。
+    /// 観測する値は netns の素性・インターフェース・`lo`・`/etc/hosts`・`/etc/resolv.conf`・名前解決で、
+    /// 親が `logs` の完全一致とホスト側のバイト列で照合する。
     pub fn probe() -> ! {
         let mut out = std::io::stdout();
         if let Err(e) = fandhe_container_core::exec::exit_on_sigterm_for_test() {
@@ -281,6 +258,11 @@ mod linux {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// 入口。前提欠如（委譲 cgroup・Landlock ABI）は 1 行目が `network_modes_real: PRECONDITION FAILED (test environment, ...)` になり、
+    /// それ以外の失敗は `network_modes_real: FAILED: ...`。CI は両方を禁止行にし、
+    /// 成功行を `scripts/check-success-lines.sh` が照合する。
+    /// 使い捨ての CI runner（`platform-ci` の ubuntu）で実行する。手元の実機での実行と記録は人間担当（#349）で、
+    /// Agent はホストに transient scope と cgroup を作るため手元では実行しない。
     pub fn main() -> ExitCode {
         super::precondition::self_check();
         if !std::env::args().skip(1).any(|a| a == "--ignored") {
@@ -408,14 +390,14 @@ mod linux {
             if let Err(e) = fs::remove_dir_all(&self.work) {
                 eprintln!("network_modes_real: cleanup remove work dir failed: {e}");
             }
-            // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避。#2887）。
+            // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）。
             super::scratch_root::remove_scratch_root();
         }
     }
 
     /// 前提の検査。欠けたら skip せず失敗にする。
     ///
-    /// 委譲 cgroup と Landlock ABI の欠如だけを `PRECONDITION FAILED` にする（`start_stop_delete_real` と同じ分類。#2957）。
+    /// 委譲 cgroup と Landlock ABI の欠如だけを `PRECONDITION FAILED` にする（`start_stop_delete_real` と同じ分類）。
     fn check_prerequisites() -> Result<(), super::precondition::Failure> {
         if effective_uid()? == 0 {
             return Err(
@@ -568,6 +550,7 @@ mod linux {
     }
 
     /// シナリオ 1: `--network` 省略（Linux の create は文書に `network none` を書く）。
+    /// 新しい netns に `lo` だけ。生成物は作られず、イメージ側の `/etc/hosts` が見える。
     fn default_network(env: &Env, cleanup: &mut Cleanup, id_s: &str) -> Result<(), String> {
         let run = launch(env, cleanup, id_s, &[], "")?;
         let logs = &run.logs;
@@ -595,6 +578,10 @@ mod linux {
     }
 
     /// シナリオ 2: `--network none` と `--add-host`・`--dns`。running の間の 2 回目の start も確かめる。
+    /// `lo` だけ。`--add-host` の名前が IPv4・IPv6 に解決され、resolv.conf は `--dns` だけ。
+    /// running の間の 2 回目の `start` は `FAILED_PRECONDITION` で拒否され、生成物の inode・内容が変わらない
+    /// （並行 start の負け側の巻き戻しが勝った側の生成物を消さないことの実機側の補強。
+    /// `docs/design/network-wiring.md` D14）。
     fn none_network(
         env: &Env,
         cleanup: &mut Cleanup,
@@ -694,6 +681,8 @@ mod linux {
     }
 
     /// シナリオ 3: `--network host` と `--dns`。
+    /// ホストの netns を共有し（`/proc/self/ns/net` が親と一致）、resolv.conf は `--dns` だけ。
+    /// supervisor のログに固定行 `network_mode` が出る。
     fn host_network(
         env: &Env,
         cleanup: &mut Cleanup,
@@ -833,6 +822,8 @@ mod linux {
     }
 
     /// stop → Stopped(43) → プロセスの消滅 → delete → 残骸の照合 → 2 回目の delete が `NOT_FOUND`。
+    /// delete の後に `@container-etc/<id>`・状態ディレクトリ・起動オプションの文書・ログ・プロセスの残骸が無く、
+    /// 2 回目の delete が `NOT_FOUND` であること（各シナリオ共通）。
     fn finish(env: &Env, cleanup: &mut Cleanup, run: &Running) -> Result<(), String> {
         let id_s = run.id_s.as_str();
         let out = run_cli(

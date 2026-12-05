@@ -1,34 +1,18 @@
 //! CLI の実バイナリ `fandhe-container start` のやり直しで、別プロセスの supervisor が予約を回復する通し試験
-//! （#2011・CORE-2・SEC-1・OCI-6・REPAIR-12。関連: #2060・#2096・#1817）。
+//! （CORE-2・SEC-1・OCI-6・REPAIR-12）。試験の流れは `scenario` の doc、成功行と失敗行の書式は `main` の doc を参照。
 //!
-//! 「1 回目の supervisor が報告の前に落ちた」状態（Running・pid なし・cgroup 配置あり・コンテナ cgroup に孤児の
-//! `sleep`）を、試験の側で決定的に用意する（生きた supervisor をちょうどよい瞬間に SIGKILL する方法は使わない）。
-//! 2 回目の `fandhe-container start` は、新しい supervisor（専用 `bin/` へ複製した実バイナリ）が手順 3 で
-//! `recover_interrupted` を呼び、記録済みの cgroup から孤児を止めて Created へ戻し、`FAILED_PRECONDITION`
-//! （終了コード 5・`an interrupted start was recovered; delete and recreate the container`）を報告する。続く
-//! `fandhe-container delete` は終了コード 0 で、cgroup と `state.json` が消える。CLI は状態を書かないため、
-//! CLI 側に回復の処理は要らない（回復は supervisor の手順 3）。
-//!
-//! # 必要環境
-//! Linux・cgroup v2・非特権ユーザー・`systemd-run --user`（user マネージャと有効な `XDG_RUNTIME_DIR`）。事前に
-//! `cargo build -p fandhe-container-supervisor` で `target/debug` に `fandhe-container-supervisor` を作る。
-//! 試験は CLI と supervisor を専用の `bin/` へ複製して使い、`fandhe-container-launcher` が無いことを確かめる
-//! （`target/debug` の launcher が隣にあると rootful とみなされるため。#3105）。supervisor が無ければ skip ではなく失敗する。
-//! root では所有者の検証が省かれるため非 root で実行する。
-//!
-//! # 実機前提テストとしての分離
-//! 委譲 cgroup の前提欠如は 1 行目が `start_recover_real: PRECONDITION FAILED (test environment, ...)` になり、
-//! それ以外の失敗は `start_recover_real: FAILED: ...`（分類元は core の `tests/support/precondition.rs`（cli は薄いアダプタ経由）。#2957・CLI-1・REPAIR-12）。
-//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。未指定は案内を出して成功する。
+//! 必要環境: Linux・cgroup v2・非特権ユーザー・`systemd-run --user`（user マネージャと有効な `XDG_RUNTIME_DIR`）。事前に
+//! `cargo build -p fandhe-container-supervisor` で `target/debug` に `fandhe-container-supervisor` を作る。試験は CLI と supervisor を専用の
+//! `bin/` へ複製し、`fandhe-container-launcher` が無いことを確かめる（`target/debug` の launcher が隣にあると rootful
+//! とみなされるため）。supervisor が無ければ skip ではなく失敗する。root では所有者の検証が省かれるため非 root
+//! で実行する。実機前提テストのため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。
+//! 未指定は案内を出して成功する。
 //!
 //! ```text
 //! cargo build -p fandhe-container-supervisor
 //! cargo test -p fandhe-container-cli --test start_recover_real --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/start_recover_real-XXXX> --ignored
 //! ```
-//!
-//! 成功時の最終行: `start_recover_real: a second cli start recovered the interrupted reservation from the recorded cgroup; delete then removed it`。
-//! CI では platform-ci の ubuntu が委譲スコープの中で実行する（#3105）。Agent は手元のホストでは cgroup を作るため実行しない。実機の OS・カーネル版での記録は #2062。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -72,6 +56,11 @@ mod linux {
     const REAP_TIMEOUT: Duration = Duration::from_secs(10);
     const POLL: Duration = Duration::from_millis(20);
 
+    /// 入口。成功時の最終行は `start_recover_real: a second cli start recovered the interrupted reservation from the recorded cgroup;
+    /// delete then removed it`。委譲 cgroup の前提欠如は 1 行目が `start_recover_real: PRECONDITION FAILED (test environment, ...)`、
+    /// それ以外の失敗は `start_recover_real: FAILED: ...`（分類元は core の `tests/support/precondition.rs`。
+    /// cli は薄いアダプタ経由。CLI-1・REPAIR-12）。CI では platform-ci の ubuntu が委譲スコープの中で実行する。
+    /// Agent は手元のホストでは cgroup を作るため実行しない。実機の OS・カーネル版での記録は #2062。
     pub fn main() -> ExitCode {
         super::precondition::self_check();
         if !std::env::args().skip(1).any(|a| a == "--ignored") {
@@ -122,7 +111,7 @@ mod linux {
         sleeper: Option<Child>,
         dirs: Vec<PathBuf>,
         root: PathBuf,
-        /// CLI と supervisor の複製を置いた作業ディレクトリ（#3105）。
+        /// CLI と supervisor の複製を置いた作業ディレクトリ。
         work: PathBuf,
     }
 
@@ -141,8 +130,16 @@ mod linux {
         }
     }
 
+    /// 「1 回目の supervisor が報告の前に落ちた」状態（Running・pid なし・cgroup 配置あり・
+    /// コンテナ cgroup に孤児の `sleep`）を、試験の側で決定的に用意する
+    /// （生きた supervisor をちょうどよい瞬間に SIGKILL する方法は使わない）。
+    /// 2 回目の `fandhe-container start` は、新しい supervisor（専用 `bin/` へ複製した実バイナリ）が手順 3 で
+    /// `recover_interrupted` を呼び、記録済みの cgroup から孤児を止めて Created へ戻し、`FAILED_PRECONDITION`
+    /// （終了コード 5・`an interrupted start was recovered; delete and recreate the container`）を報告する。
+    /// 続く `fandhe-container delete` は終了コード 0 で、cgroup と `state.json` が消える。
+    /// CLI は状態を書かないため、CLI 側に回復の処理は要らない（回復は supervisor の手順 3）。
     fn scenario() -> Result<(), super::precondition::Failure> {
-        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を終了時に消す（#2887）。
+        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を終了時に消す。
         let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
         if effective_uid()? == 0 {
             return Err("must run as a non-root user: owner checks are skipped for root".into());
@@ -172,7 +169,7 @@ mod linux {
             .join(format!("fandhe-start-recover-{}", id.as_str()));
         let _ = fs::remove_dir_all(&root);
         // CLI と supervisor を専用ディレクトリへ複製する。`target/debug` には全体ビルドの launcher が置かれ、
-        // CLI の隣にあると rootful のインストールとみなされて start が別経路へ入るため、launcher は置かない（#3105）。
+        // CLI の隣にあると rootful のインストールとみなされて start が別経路へ入るため、launcher は置かない。
         let work = super::scratch_root::scratch_root("fandhe-start-recover-scratch", CHILD_TIMEOUT)
             .join(format!("fandhe-start-recover-bin-{}", id.as_str()));
         let mut cleanup = Cleanup {
@@ -201,7 +198,7 @@ mod linux {
             return Err("a privileged launcher must not sit next to the cli".into());
         }
         // 先にストアを開く。`open` は空のルートにだけ `@revision` を初期化するため、`bundle` を先に作ると
-        // 新規ストアとみなされず、create が「revision high-water mark is missing」で失敗する（#3105）。
+        // 新規ストアとみなされず、create が「revision high-water mark is missing」で失敗する。
         // 1 回目の supervisor が報告の前に落ちた状態を作る。
         let store = open_store(&root)?;
         fs::create_dir_all(root.join("bundle")).map_err(|e| format!("mkdir: {e}"))?;

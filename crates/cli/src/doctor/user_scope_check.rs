@@ -1,34 +1,27 @@
-//! `doctor` の CORE-3 の前提の診断: `systemd-run` の有無と信頼、systemd の user マネージャへの到達（CORE-3・CORE-4・#2133）。
+//! `doctor` の CORE-3 の前提の診断: `systemd-run` の有無と信頼、systemd の user マネージャへの到達（CORE-3・CORE-4）。
 //!
 //! `start` は supervisor を `systemd-run --user --scope` で包むため、`systemd-run` が信頼できる場所に無い、または
-//! user マネージャに届かないと失敗する。本モジュールはその事前条件を、`start` と同じ判定
-//! （`crate::user_scope` の解決器と `fandhe_container_supervisor::user_scope::user_manager_env`）で読み取り専用に調べ、
-//! 具体的な対処つきの診断にする。外部コマンドは実行せず、設定も変えない。
+//! user マネージャに届かないと失敗する。その事前条件を `start` と同じ判定（`crate::user_scope` の解決器と
+//! `fandhe_container_supervisor::user_scope::user_manager_env`）で読み取り専用に調べ、対処つきの診断にする。
+//! 外部コマンドは実行せず、設定も変えない。
 //!
-//! # 構成
 //! - 事実の収集（[`collect`]。Linux のみ）と評価（[`evaluate`]。純粋関数で全 OS で単体テストできる）を分ける。
 //! - 出力は NET-10 の診断（`super`）と同じ JSON Lines で、各行に `check` と `state` のトークンを付ける。
-//!   パス・`XDG_RUNTIME_DIR` の値・ユーザー名などホスト固有の値は出力に載せない。
+//!   パス・`XDG_RUNTIME_DIR` の値・ユーザー名などホスト固有の値は載せない。
 //! - 終了ステータス: Warning が 1 件でもあれば `Warning`（3）、そうでなく判定不能の要因があれば `Inconclusive`（4）、
 //!   それ以外は `Ok`（0）。`systemd-run` が無い・信頼できないことは `start` の前提の不成立なので Warning に入れる。
 //!   rootful で検査を省いた通知と対象外 OS は 0 に寄与する。
-//!
-//! # 実 connect と cgroup の委譲の検査（#2158）
 //! - user マネージャのソケットは lstat の検証に続けて `supervisor::user_scope::probe_user_manager_socket` で期限つきに
-//!   接続して閉じる（データは送らない）。死んだソケット（`ECONNREFUSED`）は `start` の `systemd-run` が失敗するので Warning、
-//!   backlog 満杯・試せなかった場合は判定不能の通知にする。
-//! - CLI 自身の cgroup は `delete` と同じ `DelegatedCgroup::detect()` で検査する（食い違いを構造上作らない）。
-//!   `start` は `systemd-run --user --scope` で包むため委譲されていないログインシェルからでも通り、委譲が要るのは
-//!   cgroup の配置を記録したコンテナの `delete` だけである。終了コード 0 を「`start` が通る」の意味に保つため、
-//!   `CGROUP_NOT_DELEGATED` と `CGROUP_NOT_DOMAIN`（threaded 等）は通知（0 に寄与。`start` は supervisor を新しい
-//!   委譲 scope へ移すので CLI 自身の cgroup 種別は影響しない）とし、cgroup v2 が無い `CGROUP_V2_UNAVAILABLE`（CORE-4）は
-//!   Warning とする。判定できなかった場合は `CGROUP_INCONCLUSIVE`（4）。
+//!   接続して閉じる（データは送らない）。死んだソケット（`ECONNREFUSED`）は `start` の `systemd-run` が失敗するので
+//!   Warning、backlog 満杯・試せなかった場合は判定不能の通知にする。
+//! - CLI 自身の cgroup は `delete` と同じ `DelegatedCgroup::detect()` で検査する。委譲が要るのは cgroup の配置を記録した
+//!   コンテナの `delete` だけで、`start` は supervisor を新しい委譲 scope へ移すため、`CGROUP_NOT_DELEGATED` と
+//!   `CGROUP_NOT_DOMAIN`（threaded 等）は通知（0 に寄与）、cgroup v2 が無い `CGROUP_V2_UNAVAILABLE`（CORE-4）は Warning、
+//!   判定できなければ `CGROUP_INCONCLUSIVE`（4）。
 //!
-//! # 未実装（REPAIR-3）
-//! - `start` の事前検査への connect の追加（`start` の挙動の変更になるため別判断。#2448・
-//!   `docs/design/user-manager-connect-precheck.md`・オーナー承認待ち）。
-//! - connect 先の `SO_PEERCRED` の照合（同上の判断待ち）。
-//! - `delete` が検出に失敗したときに記録の経路へ回すこと（`commands::stop_delete` の doc 参照）。
+//! 未実装（REPAIR-3）: `start` の事前検査への connect の追加と connect 先の `SO_PEERCRED` の照合（`start` の挙動の変更で
+//! オーナー承認待ち。#2448・`docs/design/user-manager-connect-precheck.md`）、`delete` が検出に失敗したときに記録の
+//! 経路へ回すこと（`commands::stop_delete` の doc 参照）。
 
 #[cfg(target_os = "linux")]
 use std::time::Instant;
@@ -761,7 +754,7 @@ mod tests {
         ));
         assert_eq!(codes(&r), ["USER_SCOPE_CHECK_SKIPPED_AS_ROOT"]);
         assert_eq!(r.diagnostics[0].severity, DoctorSeverity::Notice);
-        // #4710: 意図した恒久的な拒否を述べる固定文言（値を含まない）を完全一致で固定する。
+        // 意図した恒久的な拒否を述べる固定文言（値を含まない）を完全一致で固定する。
         assert_eq!(
             r.diagnostics[0].message,
             "the systemd-run and user manager checks were skipped because this process runs as root; start as root is permanently refused by design, and elevated privileges come from the privileged launcher"

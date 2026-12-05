@@ -1,45 +1,20 @@
-//! pid namespace の TARGET（別コンテナの pid namespace の init の直下の子として参加する）の解決と fd 固定
-//! （CRI-2・CORE-3・SEC-1・SEC-5。#4819・T1）。
+//! pid namespace の TARGET（別コンテナの pid namespace の init の直下の子として参加する）の解決と fd 固定（CRI-2・CORE-3・SEC-1・SEC-5）。
 //!
-//! # 役割と呼び出し元
+//! CRI の `NamespaceMode::TARGET`（`pid: TARGET`。対象のコンテナと pid namespace を共有する）を、core が受ける **起動オプション** として扱う。supervisor の
+//! `build_launcher`（fork の前・cgroup の準備の後）が [`PinnedPidTarget::resolve`] を呼び、対象の launch pidfd（対象の supervisor が起動時から保持するもの。
+//! 制御チャネル kind 6）から対象の pid ns の fd を固定して `LaunchOptions::with_pid_target` へ渡す。`start` が [`NamespaceJoin::pin`](super::NamespaceJoin) の pid
+//! の参加先としてこの fd を使い、以降（`setns(pid)`・`InitPidNamespace::Joined`・exec の launch pidfd 限定・kill-all）は pod の pid ns の join
+//! と同じ経路を通る。config.json は純 OCI のままで、起動オプションに TARGET があるときだけ、path なしの pid を「対象の pid ns へ参加」
+//! と読み替える（`--pod-shm` と同じ作り）。
 //!
-//! CRI の `NamespaceMode::TARGET`（`pid: TARGET`。対象のコンテナと pid namespace を共有する）を、core が受ける **起動オプション**
-//! として扱う。supervisor の `build_launcher`（fork の前・cgroup の準備の後）が [`PinnedPidTarget::resolve`] を呼び、対象の
-//! launch pidfd（対象の supervisor が起動時から保持するもの。制御チャネル kind 6）から対象の pid ns の fd を固定して
-//! `LaunchOptions::with_pid_target` へ渡す。`start` が [`NamespaceJoin::pin`](super::NamespaceJoin) の pid の参加先として
-//! この fd を使い、以降（`setns(pid)`・`InitPidNamespace::Joined`・`LaunchIsolationRecord::with_pod_pid_ns`・exec の
-//! launch pidfd 限定〔#4813〕・kill-all〔#4811〕）は pod の pid ns の join（#4809）と同じ経路を通る。
-//!
-//! config.json は純 OCI のままで、pid は path なしの entry 1 件のまま。起動オプションに TARGET があるときだけ、path なしの pid を
-//! 「対象の pid ns へ参加」と読み替える（`--pod-shm` と同じ作り）。
-//!
-//! # 解決の手順（`resolve`。メッセージは固定文言で ID・パス・pid を含めない）
-//!
-//! | 順 | 検査 | 不合格 |
-//! | -- | ---- | ------ |
-//! | 1 | 状態ストアに対象の記録がある | `NotFound` |
-//! | 2 | 状態が Running で pid があり、cgroup の配置と launch の分離の記録がある | `FailedPrecondition` |
-//! | 3 | 対象が pod の pid ns を共有していない（自分の pid ns の init であること） | `FailedPrecondition` |
-//! | 4 | 呼び出し側の注入口（制御チャネル）から launch pidfd を 1 回だけ受け取る | `Unavailable` |
-//! | 5 | `Pid1Target::open_with_launch_pidfd`（pidfd の `Pid:` と記録 pid の照合・未終了・直接入れ子の PID 1・cgroup の所属） | 下の写像（違反は監査へ） |
-//! | 6 | `Pid1Target::open_pid_namespace`（pidfd で固定した後に開き、開いた後に未終了を再確認） | 下の写像 |
-//!
-//! 分離違反（`ExecError::violation` が `Some`。pidfd の不一致・cgroup 所属の不一致・直接入れ子の PID 1 でない等）は、固定文言へ
-//! 写す前に `resolve` の `audit` へ層 `exec_target` の記録として 1 件届ける（`record_exec_target_rejection`。exec の対象の拒否と
-//! 同じ形。コンテナ ID は対象。SEC-4）。違反を伴わない失敗（対象の不在・終了・supervisor 不在・obtain 失敗）は記録しない。
-//! 記録の失敗は返すエラーを覆さない（fail-closed。失敗の診断は `audit` の実装が担う）。supervisor の `build_launcher` は start の作業スレッド
-//! （複数スレッド）で呼ぶため、`audit` には `FileAuditSink` ではなく単一スレッドの時点で構築した中継（`ControlAuditRelay`。
-//! 枠は `ExecTarget` を運べる）を渡す。
-//!
-//! 記録の pid から `pidfd_open` や `/proc` を開く縮退経路は持たない（pid の再利用。SEC-1）。pid ns の所有 user namespace が
-//! 参加する pod の user namespace と同じこと・親が呼び出し側の pid ns であることは、固定済みの fd に対して
-//! `NamespaceJoin::pin` が検査する（既存の `PidOwnerMismatch`・`PidNotChild`）。
-//!
-//! # 未実装・残余（REPAIR-3）
-//!
-//! - 対象の再起動（restart）には追従しない。restart の再 launch は同じ launcher・同じ固定を使い、対象の終了済み・素性の
-//!   食い違いは launch の前に拒否する（再解決しない）。
-//! - 非 Linux では固定できない（型は作れない）。
+//! - 分離違反（`ExecError::violation` が `Some`）は、固定文言へ写す前に `resolve` の `audit` へ層 `exec_target` の記録として 1
+//!   件届ける（`record_exec_target_rejection`。コンテナ ID は対象。SEC-4）。違反を伴わない失敗（対象の不在・終了・supervisor 不在・obtain 失敗）
+//!   は記録しない。記録の失敗は返すエラーを覆さない（fail-closed）。`build_launcher` は start の作業スレッドで呼ぶため、`audit`
+//!   には単一スレッドの時点で構築した中継（`ControlAuditRelay`）を渡す
+//! - 記録の pid から `pidfd_open` や `/proc` を開く縮退経路は持たない（pid の再利用。SEC-1）。pid ns の所有 user namespace が参加する pod の user namespace
+//!   と同じこと・親が呼び出し側の pid ns であることは、固定済みの fd に対して `NamespaceJoin::pin` が検査する（`PidOwnerMismatch`・`PidNotChild`）
+//! - 未実装・残余（REPAIR-3）: 対象の restart には追従しない（restart の再 launch は同じ固定を使い、対象の終了済み・素性の食い違いは launch
+//!   の前に拒否する。再解決しない）。非 Linux では固定できない（型は作れない）
 
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -146,10 +121,19 @@ impl PinnedPidTarget {
             .map_err(|_| TraitError::new(ErrorCode::FailedPrecondition, MSG_EXITED))
     }
 
-    /// 対象の記録と launch pidfd から pid namespace を解決して固定する（モジュール doc の手順）。
+    /// 対象の記録と launch pidfd から pid namespace を解決して固定する。メッセージは固定文言で ID・パス・pid を含めない。
+    ///
+    /// | 順 | 検査 | 不合格 |
+    /// | -- | ---- | ------ |
+    /// | 1 | 状態ストアに対象の記録がある | `NotFound` |
+    /// | 2 | 状態が Running で pid があり、cgroup の配置と launch の分離の記録がある | `FailedPrecondition` |
+    /// | 3 | 対象が pod の pid ns を共有していない（自分の pid ns の init であること） | `FailedPrecondition` |
+    /// | 4 | 呼び出し側の注入口（制御チャネル）から launch pidfd を 1 回だけ受け取る | `Unavailable` |
+    /// | 5 | `Pid1Target::open_with_launch_pidfd`（pidfd の `Pid:` と記録 pid の照合・未終了・直接入れ子の PID 1・cgroup の所属） | 下の写像（違反は監査へ） |
+    /// | 6 | `Pid1Target::open_pid_namespace`（pidfd で固定した後に開き、開いた後に未終了を再確認） | 下の写像 |
     ///
     /// `obtain` は対象の記録の pid を受け、launch pidfd の複製を返す（本番は対象の supervisor の制御チャネル。ちょうど 1 回だけ
-    /// 呼ぶ。失敗はすべて `Unavailable` に写す）。`audit` は分離違反（モジュール doc）の記録先。
+    /// 呼ぶ。失敗はすべて `Unavailable` に写す）。`audit` は分離違反（モジュール doc の最初の項目）の記録先。
     #[cfg(target_os = "linux")]
     pub fn resolve(
         store: &dyn StateStore,
@@ -363,7 +347,7 @@ mod tests {
         assert_eq!((e.code(), e.message()), (code, message));
     }
 
-    /// CRI-2・CORE-3・SEC-1・#4819: 記録なしは `NotFound`・固定文言で、`obtain` は呼ばれない。
+    /// CRI-2・CORE-3・SEC-1: 記録なしは `NotFound`・固定文言で、`obtain` は呼ばれない。
     #[test]
     fn cri2_4819_missing_record_is_not_found() {
         let calls = Cell::new(0);
@@ -376,7 +360,7 @@ mod tests {
         assert_eq!(calls.get(), 0);
     }
 
-    /// CRI-2・CORE-3・SEC-1・#4819: Created・Stopped・pid なしは「稼働中でない」。
+    /// CRI-2・CORE-3・SEC-1: Created・Stopped・pid なしは「稼働中でない」。
     #[test]
     fn cri2_4819_not_running_is_refused_before_obtain() {
         let statuses = [
@@ -397,7 +381,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・CORE-3・SEC-1・#4819: cgroup の配置か launch の分離の記録が無ければ「検証できない」。
+    /// CRI-2・CORE-3・SEC-1: cgroup の配置か launch の分離の記録が無ければ「検証できない」。
     #[test]
     fn cri2_4819_incomplete_record_is_unverified() {
         let calls = Cell::new(0);
@@ -411,7 +395,7 @@ mod tests {
         assert_eq!(calls.get(), 0);
     }
 
-    /// CRI-2・CORE-3・SEC-1・#4819: 対象が pod の pid ns を共有していれば `obtain` の前に拒否する。
+    /// CRI-2・CORE-3・SEC-1: 対象が pod の pid ns を共有していれば `obtain` の前に拒否する。
     #[test]
     fn cri2_4819_target_sharing_a_pod_pid_ns_is_refused() {
         let calls = Cell::new(0);
@@ -425,7 +409,7 @@ mod tests {
         assert_eq!(calls.get(), 0);
     }
 
-    /// CRI-2・CORE-3・SEC-1・#4819: `obtain` の失敗（supervisor 不在等）はすべて `Unavailable`・固定文言（ちょうど 1 回の呼び出し）。
+    /// CRI-2・CORE-3・SEC-1: `obtain` の失敗（supervisor 不在等）はすべて `Unavailable`・固定文言（ちょうど 1 回の呼び出し）。
     #[test]
     fn cri2_4819_obtain_failure_is_unavailable() {
         for inner in [
@@ -447,7 +431,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・CORE-3・SEC-1・#4819: 終了済みの子の pidfd は「終了済み」（zombie・回収済みの両方）。
+    /// CRI-2・CORE-3・SEC-1: 終了済みの子の pidfd は「終了済み」（zombie・回収済みの両方）。
     #[test]
     fn cri2_4819_exited_target_is_refused() {
         let mut child = Command::new("true").spawn().expect("spawn true");
@@ -474,7 +458,7 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
-    /// CRI-2・CORE-3・SEC-1・#4819: 記録の pid と違うプロセスの pidfd は「一致しない」。pidfd でない fd も同じ。
+    /// CRI-2・CORE-3・SEC-1: 記録の pid と違うプロセスの pidfd は「一致しない」。pidfd でない fd も同じ。
     #[test]
     fn cri2_4819_foreign_pidfd_is_a_mismatch() {
         let mut other = sleeper();
@@ -500,7 +484,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・CORE-3・SEC-1・#4819: 対象が自分の pid ns の init でない（呼び出し側と同じ pid ns の子）は、PID 1 の検査で拒否する。
+    /// CRI-2・CORE-3・SEC-1: 対象が自分の pid ns の init でない（呼び出し側と同じ pid ns の子）は、PID 1 の検査で拒否する。
     #[test]
     fn cri2_4819_non_init_target_is_refused() {
         let mut child = sleeper();
@@ -516,7 +500,7 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// SEC-4・CRI-2・#4819: 別プロセスの pidfd は監査に 1 件（層 `exec_target`・理由 `exec_target_pidfd_mismatch`・対象の ID）届き、
+    /// SEC-4・CRI-2: 別プロセスの pidfd は監査に 1 件（層 `exec_target`・理由 `exec_target_pidfd_mismatch`・対象の ID）届き、
     /// 返すエラーは固定文言のまま。違反の無い失敗（記録なし・obtain 失敗・`map_exec_error` を通る回収済みの対象）は何も届かない。
     #[test]
     fn sec4_4819_violation_is_audited_and_plain_failures_are_not() {

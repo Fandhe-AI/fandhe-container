@@ -1,69 +1,28 @@
-//! pod の保持役が、pod で共有する user・ipc・net・mount・uts namespace を確立する公開 API(Linux 限定。
-//! CRI-2・CORE-3・SEC-5・NET-2。#2870・#4808・#4608。設計は #2838 と `docs/design/pod-namespace-holder.md`)。
+//! pod の保持役が、pod で共有する user・ipc・net・mount・uts namespace を確立する公開 API(Linux 限定。CRI-2・CORE-3・SEC-5・NET-2)。
 //!
-//! # 役割と呼び出し元
+//! supervisor の bin の `pod-holder` モード(`docs/design/pod-namespace-holder.md`)が、exec された単一スレッドのプロセスから
+//! [`establish_pod_namespaces`] を呼ぶ。保持役のプロセス自体(READY フレーム・stdin EOF / SIGTERM での終了)は本モジュールの範囲外(REPAIR-3)。
+//! `NamespaceJoin::pin` と `exec::isolate_join` が要求する条件(user namespace の親子・作成者 uid・ipc の所有・写像の完全一致。SEC-5)を満たす
+//! namespace をここで作る。uts と hostname・pod-init の空の root([`create_pod_root`])・pod の `/dev/shm`([`mount_pod_shm`])の詳細は、各関数の doc に置く。
 //!
-//! pod の ipc 共有(#2674)は core 側の join(`NamespaceJoin`・`exec::isolate_join`)まで実装済みだが、join 先の
-//! namespace を作って持ち続ける供給元が無かった。本モジュールはその土台(H1)で、supervisor の bin の
-//! `pod-holder` モード(H2・#2874)が、exec された単一スレッドのプロセスから [`establish_pod_namespaces`] を
-//! 呼ぶ。保持役のプロセス自体(READY フレーム・stdin EOF / SIGTERM での終了)は本モジュールの範囲外で未実装
-//! (REPAIR-3)。後で `NamespaceJoin::pin` と `exec::isolate_join` が要求する条件(user namespace の親子・作成者 uid・
-//! ipc の所有・写像の完全一致。SEC-5)を満たす namespace をここで作る。
-//!
-//! # 手順(権限モデルの解決は launch と同じ `resolve_privilege` を使う)
-//!
+//! 手順(権限モデルの解決は launch と同じ `resolve_privilege` を使う):
 //! 1. 入口の検査(すべて副作用の前): hostname の再検査・単一スレッド・`RootfulHostRoot` の拒否・入力元の整合
-//! 2. user(写像つき)を作り、続けて ipc・net・mount(hostname を渡したときは uts も)を作る(mount は pod の userns が所有し、`/` は再帰 private。#4808)。`RootlessSingleId` は `exec::isolate` の `unshare(2)` 1 回、
-//!    `RootlessSubordinateIds` は `exec::isolate_rootless_subordinate`(holder・mapper 経由。呼び出しプロセスは
-//!    dumpable にならない。#2374)
+//! 2. user(写像つき)を作り、続けて ipc・net・mount(hostname を渡したときは uts も)を作る(mount は pod の userns が所有し、`/` は再帰 private)。
+//!    `RootlessSingleId` は `exec::isolate` の `unshare(2)` 1 回、`RootlessSubordinateIds` は `exec::isolate_rootless_subordinate`
+//!    (holder・mapper 経由。呼び出しプロセスは dumpable にならない)
 //! 3. `/proc/self/{uid,gid}_map` を読み戻し、計画と **完全一致** することを照合する(不一致は成功値を返さない)
-//! 4. ipc・net・mount(・uts)の所有者が新しい user namespace であることを fd で照合し(`NS_GET_USERNS`)、各
-//!    namespace の素性を報告する
+//! 4. ipc・net・mount(・uts)の所有者が新しい user namespace であることを fd で照合し(`NS_GET_USERNS`)、各 namespace の素性を報告する
 //!
-//! # uts と hostname(#4608。U1)
-//!
-//! hostname を渡すと uts namespace も作り、`sethostname` してから所有と素性を照合する。uts は ipc・net・mount と
-//! 同じ `unshare(2)` のフラグで作る(`RootlessSingleId` は user と合わせた 1 回、範囲写像は holder の user namespace
-//! へ入った後の残りの 1 回)。どちらの経路でもカーネルが新しい user namespace を所有者にするため、設計の
-//! 「net の後に `unshare(CLONE_NEWUTS)`」と所有・素性は変わらない(照合は手順 4)。hostname は呼び出し元(保持役。
-//! U2・#4610)が検証済みの値を渡すが、ここでもコンテナの hostname と同じ [`crate::exec::Hostname::new`] の規則
-//! (空・`HOST_NAME_MAX` の 64 バイト超・`[A-Za-z0-9-.]` 以外〔NUL を含む〕を拒否)で副作用の前に再検査する。
-//! `None` は uts を作らない(保持役が hostname を渡すようになる U2 までの経過。REPAIR-3)。
-//!
-//! # pod-init の空の root(#4808。O2)
-//!
-//! [`create_pod_root`] は、呼び出しプロセスの mount namespace に接続しない tmpfs(`nosuid,nodev,noexec`・空)を作り、
-//! fd で返す([`PodRoot`])。保持役は段 1 で確立した後に自分を再 exec して継承した fd を閉じるため、段 2 で
-//! capability を落とす前に呼んで持ち続ける。pod-init(P5)はこのマウントへ移って `pivot_root` する前提で、保持役
-//! 自身の root は変わらない(マウントを木に付けないため。mount namespace は確立時の private な複製のまま)。
-//!
-//! # pod の `/dev/shm`(#4821。O6 の案 A の S1)
-//!
-//! [`mount_pod_shm`] は、確立した mount namespace の `/dev/shm` に pod で共有する tmpfs(コンテナの既定と同じ 64 MiB・
-//! `nosuid,nodev,noexec`・mode 1777)を載せ、tmpfs のルートの素性を返す。保持役は段 2 で capability を落とす前に呼び、
-//! 素性を READY に載せる。コンテナの init はこの mount namespace へ入って複製を取る(S2・#4822。`exec::pod_shm`)。
-//!
-//! # 契約(呼び出し側の義務)
-//!
+//! 契約(呼び出し側の義務):
 //! - **単一スレッドから呼ぶ**(`CLONE_NEWUSER` の条件。満たさなければ副作用なしで `FailedPrecondition`)
-//! - **機密をメモリに置いたまま呼ばない**: 範囲写像の holder は呼び出し時点のメモリの COW 複製を持ち、release
-//!   まで dumpable である(#2546)。保持役は秘密を持たないこと
-//! - **失敗したプロセスは破棄する**(写像は write-once で戻せない)
-//! - 範囲写像の経路は Linux 6.9 以降が要る(`exec::isolate_rootless_subordinate` の helper の停止手段。緩めない)
-//! - **[`mount_pod_shm`] は確立済みの mount namespace の中でだけ呼ぶ**: `/` が再帰 private な、pod の userns 所有の
-//!   mount namespace でなければ、載せたマウントが他の namespace へ伝播しうる。検証に通らなかったときもマウントは
-//!   残るので、そのプロセスは破棄する（保持役は失敗で終了し、mount namespace ごと消える）
-//! - **`lo` は本 API が up にする**: netns の作成直後に `lo` を up にし、up にできなければエラー(fail-closed)。
-//!   保持役(H2)が重複して up にしたり、up でない前提で組んだりしない
-//!
-//! # 未実装・残余(REPAIR-3)
-//!
-//! - 保持役のプロセス(`pod-holder` モード。READY フレーム・終了条件・fd の整理)は #2874
-//! - 保持役から hostname を渡し READY に uts の素性を載せるのは U2(#4610)。`NamespaceJoin` の uts は U4(#4609)
-//! - `NamespaceJoin` の net 対応(user + ipc + net の join)は #2872
-//! - `RootfulHostRoot` は #2241 の決定（D1 A）で恒久拒否し `PermissionDenied`
-//!
-//! エラーは `TraitError` で返し、文言は固定の英語でパス・pid・errno・写像の値を含めない(REPAIR-4)。
+//! - **機密をメモリに置いたまま呼ばない**(範囲写像の holder は呼び出し時点のメモリの COW 複製を持ち、release まで dumpable。
+//!   保持役は秘密を持たないこと)
+//! - **失敗したプロセスは破棄する**(写像は write-once で戻せない)。範囲写像の経路は Linux 6.9 以降が要る(`exec::isolate_rootless_subordinate`
+//!   の helper の停止手段。緩めない)
+//! - **`lo` は本 API が up にする**(netns の作成直後に up にし、up にできなければエラー。fail-closed。
+//!   保持役が重複して up にしたり、up でない前提で組んだりしない)
+//! - `RootfulHostRoot` は恒久拒否し `PermissionDenied`(#2241 の決定)
+//! - エラーは `TraitError` で返し、文言は固定の英語でパス・pid・errno・写像の値を含めない(REPAIR-4)
 
 use std::os::fd::AsFd as _;
 
@@ -90,7 +49,7 @@ const MSG_PRECONDITION: &str = "a precondition for the pod holder namespaces was
 const MSG_FAILED: &str = "failed to establish the pod holder namespaces";
 const MSG_HOSTNAME: &str = "the pod holder hostname is invalid";
 
-/// nsfs 上の namespace の素性(`st_dev`・`st_ino`)。保持役の READY フレームの材料(#2874)。
+/// nsfs 上の namespace の素性(`st_dev`・`st_ino`)。保持役の READY フレームの材料。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NamespaceIdentity {
     dev: u64,
@@ -154,17 +113,17 @@ impl PodHolderNamespaces {
         self.net
     }
 
-    /// 新しい mount namespace の素性(所有者は [`Self::user`]。`/` は再帰 private。#4808)。
+    /// 新しい mount namespace の素性(所有者は [`Self::user`]。`/` は再帰 private)。
     pub fn mnt(&self) -> NamespaceIdentity {
         self.mnt
     }
 
-    /// 新しい uts namespace の素性(所有者は [`Self::user`]。hostname を渡さなかったときは `None`。#4608)。
+    /// 新しい uts namespace の素性(所有者は [`Self::user`]。hostname を渡さなかったときは `None`)。
     pub fn uts(&self) -> Option<NamespaceIdentity> {
         self.uts.as_ref().map(|(id, _)| *id)
     }
 
-    /// uts namespace に `sethostname` した検証済みの hostname(hostname を渡さなかったときは `None`。#4608)。
+    /// uts namespace に `sethostname` した検証済みの hostname(hostname を渡さなかったときは `None`)。
     pub fn hostname(&self) -> Option<&str> {
         self.uts.as_ref().map(|(_, h)| h.as_str())
     }
@@ -258,10 +217,15 @@ fn map_exec_error(e: &crate::exec::ExecError) -> TraitError {
 /// pod で共有する user(写像つき)・ipc・net・mount namespace(`hostname` を渡したときは uts も)を確立し、照合して
 /// 素性を返す。
 ///
-/// 呼び出し元は保持役(H2・#2874)。権限モデルの解決は launch と同じ(`RootlessSingleId` は `subordinate_ids` を
-/// 渡さない、`RootlessSubordinateIds` は必須。取り違えは `InvalidArgument`)。`hostname` は副作用の前に再検査し、
-/// 不正なら `InvalidArgument`(#4608)。契約(単一スレッド・機密なし・失敗時はプロセスを破棄・`lo` を up にする)は
-/// モジュール doc を参照。
+/// 呼び出し元は保持役。権限モデルの解決は launch と同じ(`RootlessSingleId` は `subordinate_ids` を
+/// 渡さない、`RootlessSubordinateIds` は必須。取り違えは `InvalidArgument`)。契約(単一スレッド・機密なし・失敗時は
+/// プロセスを破棄・`lo` を up にする)はモジュール doc を参照。
+///
+/// `hostname` を渡すと uts namespace も作り、`sethostname` してから所有と素性を照合する。uts は ipc・net・mount と同じ
+/// `unshare(2)` のフラグで作り(`RootlessSingleId` は user と合わせた 1 回、範囲写像は holder の user namespace へ入った後の
+/// 残りの 1 回)、どちらの経路でもカーネルが新しい user namespace を所有者にする。hostname は呼び出し元(保持役)が検証済みの値を
+/// 渡すが、ここでもコンテナの hostname と同じ [`crate::exec::Hostname::new`] の規則(空・`HOST_NAME_MAX` の 64 バイト超・
+/// `[A-Za-z0-9-.]` 以外〔NUL を含む〕を拒否)で副作用の前に再検査し、不正なら `InvalidArgument`。`None` は uts を作らない。
 pub fn establish_pod_namespaces(
     privilege: IsolationPrivilege,
     subordinate_ids: Option<SubordinateIdSource>,
@@ -307,7 +271,7 @@ pub fn establish_pod_namespaces(
             crate::exec::isolate_rootless_subordinate(&p).map_err(|e| map_exec_error(&e))?;
         }
     }
-    // 戻す方向にだけ動かす(dumpable の方針そのものは保持役側の判断。#2874)。
+    // 戻す方向にだけ動かす(dumpable の方針そのものは保持役側の判断)。
     if was_non_dumpable {
         sys::set_non_dumpable().map_err(|_| TraitError::new(ErrorCode::Internal, MSG_FAILED))?;
     }
@@ -368,7 +332,7 @@ const MSG_ROOT_CREATE: &str = "failed to create the pod root";
 const MSG_ROOT_ATTRS: &str = "the pod root does not have the expected mount attributes";
 const MSG_ROOT_NOT_EMPTY: &str = "the pod root is not empty";
 
-/// pod-init が動く空の root(切り離した tmpfs のマウントの fd。#4808)。drop で閉じるとカーネルがマウントを破棄する。
+/// pod-init が動く空の root(切り離した tmpfs のマウントの fd)。drop で閉じるとカーネルがマウントを破棄する。
 #[derive(Debug)]
 pub struct PodRoot {
     fd: std::os::fd::OwnedFd,
@@ -407,10 +371,12 @@ impl PodRoot {
     }
 }
 
-/// pod-init の空の root を作る(`nosuid,nodev,noexec`・mode 0o755・64 KiB の tmpfs。どこにも接続しない。#4808)。
+/// pod-init の空の root を作る(`nosuid,nodev,noexec`・mode 0o755・64 KiB の tmpfs。どこにも接続しない)。
 ///
-/// 呼び出しスレッドの mount namespace を所有する user namespace の `CAP_SYS_ADMIN` が要る(保持役は確立の後、
-/// capability を落とす前に呼ぶ)。作った直後に属性(3 つとも付く)と中身(0 件)を確かめ、合わなければ返さない
+/// pod-init はこのマウントへ移って `pivot_root` する前提で、保持役自身の root は変わらない(マウントを木に付けないため)。
+/// 保持役は段 1 で確立した後に自分を再 exec して継承した fd を閉じるため、段 2 で capability を落とす前に呼んで持ち続ける。
+/// 呼び出しスレッドの mount namespace を所有する user namespace の `CAP_SYS_ADMIN` が要る。作った直後に属性(3 つとも付く)と中身(0 件)を確かめ、
+/// 合わなければ返さない
 /// (fail-closed)。
 pub fn create_pod_root() -> Result<PodRoot, TraitError> {
     let fd = sys::new_detached_tmpfs(sys::PodRootTmpfsCreate::new()).map_err(|e| match e {
@@ -451,10 +417,10 @@ const MSG_SHM_VERIFY: &str = "the pod /dev/shm does not have the expected attrib
 /// 保持役の mount ns で pod の `/dev/shm` を載せる場所（保持役自身の mount ns の中の固定パス。外部入力ではない）。
 pub(crate) const POD_SHM_PATH: &std::ffi::CStr = c"/dev/shm";
 
-/// 保持役の mount ns に載せた pod の `/dev/shm`（tmpfs のルート）の素性（`st_dev`・`st_ino`。CRI-2・CORE-3・SEC-5・#4821）。
+/// 保持役の mount ns に載せた pod の `/dev/shm`（tmpfs のルート）の素性（`st_dev`・`st_ino`。CRI-2・CORE-3・SEC-5）。
 ///
 /// `st_dev` は tmpfs の superblock ごとに一意なので、コンテナの init が保持役の mnt ns へ入って開いた `/dev/shm` が
-/// この tmpfs かを照合できる（S2・#4822）。
+/// この tmpfs かを照合できる（S2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PodShm {
     dev: u64,
@@ -473,11 +439,15 @@ impl PodShm {
     }
 }
 
-/// 保持役の mount ns の `/dev/shm` に、pod で共有する tmpfs を載せる（CRI-2・CORE-3・SEC-5・#4821。S1）。
+/// 保持役の mount ns の `/dev/shm` に、pod で共有する tmpfs を載せる（CRI-2・CORE-3・SEC-5。S1）。
 ///
 /// 中身はコンテナの既定の `/dev/shm`（[`crate::tmpfs::TmpfsMountSpec::default_dev_shm`]。64 MiB・`nosuid,nodev,noexec`・
-/// mode 1777。#1654）と同じ定義から作る。呼び出し元は保持役の段 2 で、[`establish_pod_namespaces`] で作った mount ns
+/// mode 1777）と同じ定義から作る。呼び出し元は保持役の段 2 で、[`establish_pod_namespaces`] で作った mount ns
 /// （`/` は再帰 private のため、載せたマウントはホストへ伝播しない）の中から、pod の userns の capability を落とす前に呼ぶ。
+/// 保持役は素性を READY に載せ、コンテナの init はこの mount namespace へ入って複製を取る（`exec::pod_shm`）。確立済みの mount
+/// namespace の中でだけ呼ぶこと: `/` が再帰 private な、pod の userns 所有の mount namespace でなければ、載せたマウントが
+/// 他の namespace へ伝播しうる。検証に通らなかったときもマウントは残るので、そのプロセスは破棄する（保持役は失敗で終了し、
+/// mount namespace ごと消える）。
 ///
 /// 載せ先は `O_NOFOLLOW` で開いたディレクトリの fd のまま `move_mount` へ渡す。載せた後に同じパスを開き直し、載せた
 /// マウントのルートと同じ素性であること・属性 3 つ・mode 1777 を確かめ、合わなければ返さない（fail-closed）。
@@ -528,7 +498,7 @@ pub fn mount_pod_shm() -> Result<PodShm, TraitError> {
 const MSG_POD_INIT: &str = "failed to start the pod init";
 const MSG_POD_INIT_STOP: &str = "the pod init did not stop within the limit";
 
-/// pod の PID 1（pod-init）のハンドル（CRI-2・CORE-3・SEC-5・SEC-1・#4815。O2）。
+/// pod の PID 1（pod-init）のハンドル（CRI-2・CORE-3・SEC-5・SEC-1。O2）。
 ///
 /// 保持役が [`spawn_pod_init`] で 1 回だけ作る。pidfd で同一性を固定し、終了の観測（[`Self::has_exited`]）と停止
 /// （[`Self::kill_and_reap`]）に使う。drop では止めない（保持役の終了時は pod-init の `PR_SET_PDEATHSIG` が止める）。
@@ -633,19 +603,17 @@ pub enum PodHolderWake {
     PodInitExited,
 }
 
-/// 保持役が pod の pid namespace を作り、pod-init を PID 1 として fork する（CRI-2・CORE-3・SEC-5・SEC-1・#4815。O2）。
+/// 保持役が pod の pid namespace を作り、pod-init を PID 1 として fork する（CRI-2・CORE-3・SEC-5・SEC-1。O2）。
 ///
 /// 呼び出し元は保持役の段 2（単一スレッド・pod の userns の capability を落とす前）。手順:
 ///
 /// 1. `unshare(CLONE_NEWPID)`。呼び出し側自身は移らず、以後に fork する子が新しい pid ns に入る
 ///    （`/proc/self/ns/pid_for_children` が新しい ns を指す。#2776 のパスの供給元）
-/// 2. 1 回だけ fork する。新しい pid ns の最初のプロセスが PID 1 になる（Linux v6.12 の `kernel/pid.c` の `alloc_pid`
-///    〔228〜241 行。新しい ns の最初の割り当ては 1〕と `kernel/fork.c` の `copy_process`〔2558〜2560 行。PID 1 が
-///    `child_reaper`〕）
-/// 3. 子（pod-init）は、親の死で SIGKILL が届くようにしてから親の生存を pidfd で確かめ、自分の mount ns を作って
-///    `/` を再帰 private にし、空の root（[`PodRoot`]）を `/` の上に付けて `pivot_root(".", ".")` で移り、旧 root を
-///    切り離す。自分の mount ns を作るのは、`pivot_root` が同じ root を持つプロセスの root をすべて差し替えるため
-///    （`fs/namespace.c` の `pivot_root` の `chroot_fs_refs`。保持役の root を変えない）
+/// 2. 1 回だけ fork する。新しい pid ns の最初のプロセスが PID 1 になる（Linux v6.12 の `kernel/pid.c` の `alloc_pid` と
+///    `kernel/fork.c` の `copy_process`。PID 1 が `child_reaper`）
+/// 3. 子（pod-init）は、親の死で SIGKILL が届くようにしてから親の生存を pidfd で確かめ、自分の mount ns を作って `/` を再帰 private にし、
+///    空の root（[`PodRoot`]）を `/` の上に付けて `pivot_root(".", ".")` で移り、旧 root を切り離す。自分の mount ns を作るのは、
+///    `pivot_root` が同じ root を持つプロセスの root をすべて差し替えるため（`fs/namespace.c` の `chroot_fs_refs`。保持役の root を変えない）
 /// 4. pod-init は `SIGCHLD` を無視にして孤児を自動で回収させ（`kernel/signal.c` の `do_notify_parent`）、
 ///    capability をすべて落とし、non-dumpable であることを確かめ、fd をすべて閉じてから待つだけになる
 ///
@@ -653,9 +621,9 @@ pub enum PodHolderWake {
 /// 失敗の終了）・期限切れなら子を SIGKILL して回収してからエラーを返す（READY より前に失敗させる。fail-closed）。
 /// `pidfd_open` の失敗でも子を止めて回収する（未回収の子の pid は再利用されないため `kill` で宛先を取り違えない）。
 ///
-/// pod-init が死ぬとその pid ns では以後 fork できない（`kernel/pid_namespace.c` の `zap_pid_ns_processes` 179 行の
-/// `disable_pid_allocation` と `kernel/pid.c` の `alloc_pid` 277 行。ns の残りのプロセスも SIGKILL で止まる）。保持役は
-/// [`PodInit::has_exited`] で監視し、死んだら自分も終わる（fail-closed）。
+/// pod-init が死ぬとその pid ns では以後 fork できない（`kernel/pid_namespace.c` の `zap_pid_ns_processes` の `disable_pid_allocation` と
+/// `kernel/pid.c` の `alloc_pid`。ns の残りのプロセスも SIGKILL で止まる）。保持役は [`PodInit::has_exited`] で監視し、死んだら自分も終わる
+/// （fail-closed）。
 pub fn spawn_pod_init(root: &PodRoot) -> Result<PodInit, TraitError> {
     let fail = |code| TraitError::new(code, MSG_POD_INIT);
     if !sys::self_is_single_threaded() {

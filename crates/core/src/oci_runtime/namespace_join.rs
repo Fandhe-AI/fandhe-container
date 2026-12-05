@@ -1,88 +1,29 @@
-//! `linux.namespaces[].path` による pod の user・ipc（と任意で network・pid・uts）namespace への参加（join）の検証と fd 固定
-//! （CRI-2・CORE-3・SEC-1・SEC-5・NET-3・OCI-4。#2674・#2872・#4809・#4609）。
+//! `linux.namespaces[].path` による pod の user・ipc（と任意で network・pid・uts）namespace への参加（join）の検証と fd
+//! 固定（CRI-2・CORE-3・SEC-1・SEC-5・NET-3・OCI-4）。
 //!
-//! # 役割と呼び出し元
+//! `start` が `NamespaceJoin::paths_of` と `pin` を呼び、`user` と `ipc` の path を **組** で受ける。network・pid・uts の path は組に **足す形でだけ** 受ける。
+//! 検証済みの fd を [`LaunchSpec`](super::LaunchSpec) に載せ、本番 launcher が中間プロセス I の分離で `setns(2)` に使う（`exec::isolate_join`。順は user → ipc
+//! → net → uts → pid）。mount・cgroup・time の path、片方だけの path、network・pid・uts 単独の path は `Unimplemented`（fail-closed）。uts の path と config の
+//! `hostname` の併用は `InvalidArgument`（hostname は保持役のものを共有する）。
 //!
-//! `start` が config の `linux.namespaces[]` から `NamespaceJoin::paths_of` と `pin` を呼び、`user` と `ipc` の
-//! path を **組** で受ける。network・pid・uts の path は user と ipc の組に **足す形でだけ** 受ける（net は #2872。設計 #2838 の H7。
-//! pid は #4809。設計 #2903 の P1。uts は #4609。設計 #2903 の U4）。検証済みの fd を [`LaunchSpec`](super::LaunchSpec) に載せ、本番
-//! launcher が中間プロセス I の分離で `setns(2)` に使う（`exec::isolate_join`。順は user → ipc → net → uts → pid）。mount・cgroup・
-//! time の path、片方だけの path、network・pid・uts 単独（user・ipc の組なし）の path は従来どおり `Unimplemented` で拒否する
-//! （fail-closed）。uts の path と config の `hostname` の併用は `InvalidArgument`（hostname は保持役のものを共有する）。
-//!
-//! # なぜ user と ipc の組か
-//!
-//! カーネルの `ipcns_install` は、参加先を所有する user namespace と呼び出し側の現在の user namespace の両方で
-//! `CAP_SYS_ADMIN` を要求する。新しい user namespace を作った後では参加先は兄弟の所有になり、作る前は初期
-//! user namespace で権限が無いため、非特権ではどちらの順でも `EPERM` になる。pod の user namespace に先に参加し、
-//! その所有する ipc namespace に参加する形だけが成立する（k8s の pod 単位の userns と同じ形）。
-//!
-//! # 検証（すべて fork・予約の前。メッセージは固定文言でパスを含めない）
-//!
-//! | 検査 | 不合格 |
-//! | ---- | ------ |
-//! | パスが絶対・`..` なし・4096 バイト以内 | `InvalidArgument` |
-//! | 開けない（不在・終了済み） | `FailedPrecondition`（権限不足は `PermissionDenied`） |
-//! | `fstatfs` が nsfs でない / `NS_GET_NSTYPE` が宣言した種別と違う | `InvalidArgument` |
-//! | user: 呼び出し側自身の namespace / 親が呼び出し側の namespace でない / 作成者 uid が euid と違う | `PermissionDenied` |
-//! | ipc: 所有する user namespace が join する user namespace と違う（ホストの ipc・別所有の ipc） | `PermissionDenied` |
-//! | net: 所有する user namespace が join する user namespace と違う（別 pod の userns 所有） | `PermissionDenied` |
-//! | net: 所有者が呼び出し側自身の user namespace、またはそれより外側（ホストの netns・init userns 所有） | `Unimplemented`（#2241 の判断まで受けない） |
-//! | pid: 所有する user namespace が join する user namespace と違う | `PermissionDenied` |
-//! | pid: 呼び出し側自身の pid namespace / 親（`NS_GET_PARENT`）が呼び出し側の pid namespace でない | `PermissionDenied` |
-//! | uts: 所有する user namespace が join する user namespace と違う（呼び出し側自身・ホスト・別 pod の uts） | `PermissionDenied` |
-//!
-//! 検査は user → ipc → net → pid → uts の順で、user の検査が先に通ること。受理と拒否は閉じた語彙
-//! （[`PodNamespaceJoinOutcome`](crate::audit_log::PodNamespaceJoinOutcome)）で監査に残す（SEC-4）。
-//!
-//! パスは 1 回だけ開いて fd に固定し、検査と使用は同じ fd で行う（`/proc/<pid>/ns/*` は pid が再利用されると
-//! 別の実体を指すため、開いた後にパスで再解決しない。TOCTOU を閉じる。SEC-1）。fd を持つ間は参加先の
-//! namespace が生き続け、`delete`・プロセスの終了で解放される。
-//!
-//! # パスの形式を `/proc/<pid>/ns/*` に限らない理由（#2776。CORE-3・SEC-5）
-//!
-//! core はここで形式検査（`/proc/<pid>/ns/{user,ipc,net}` の完全一致）を足さない。
-//!
-//! 1. core は汎用の OCI runtime の入口である。OCI の `linux.namespaces[].path` は bind mount した nsfs ファイル
-//!    （`/run/user/<uid>/…`・`/run/netns/<name>` 等）も許し、netns の join（user と ipc の組に net を足す形。#2872 で実装済み）も同じ形を使う。
-//! 2. 認可の正はパスの形ではなく、1 回だけ開いて固定した fd の素性（nsfs・種別・自身でないこと・親子・作成者 uid・
-//!    ipc の所有者）である。形を限っても pid の再利用や「どの pod の pid か」は core には判断できず、core は
-//!    sandbox を知らない。それは cri の責務で、cri は保持役の pid からだけパスを作る（`PodNamespacePaths` の契約）。
-//! 3. `/proc/<pid>/ns/*` 自体が magic link で、形を限っても最終要素の magic link を辿ること（`open_ns_file`）は
-//!    無くならない。辿った先は fd で検証する。
-//! 4. `cri2_start_rejects_pod_join_to_own_namespaces` 等の試験と production_launcher のシナリオ W は、
-//!    `/proc/self/ns/*` を `pin` の素性検査まで通して `PermissionDenied` と監査記録（SEC-4）を照合している。
-//!    形式検査を足すと素性検査の前に `InvalidArgument` で止まり、この監査の網羅が失われる。
-//!
-//! # 供給元（cri・supervisor の保持役。CRI-2・CORE-3・NET-3）
-//!
-//! パスの供給元は実装済みである。namespace の確立 API（`pod_holder::establish_pod_namespaces`。#2870）、
-//! 保持役のプロセス（supervisor の bin の `pod-holder` モード。#2874）、plugin-cri の本番の保持役 provider と
-//! その注入（Linux・非 root の本番構成。#2877）が揃っている。cri は自 sandbox の記録の保持役の pid からだけ
-//! `/proc/<pid>/ns/{user,ipc,net}` を作って渡す（`PodNamespacePaths`。#2776・#2876・#2878）ため、pod 内の
-//! コンテナは user・ipc・net を共有する。provider を注入しない構成（rootful 等）ではパスを出さず、コンテナごとの
-//! 新しい namespace になる。
-//!
-//! # 未実装・残余（REPAIR-3）
-//!
-//! - init（呼び出し側）の user namespace 所有の netns（rootful・ホストの netns）への join は、この pod join では受けない
-//!   （`Unimplemented`）。rootful のユーザー定義ネットワークの init 所有 netns は、起動オプションから入る別の入口
-//!   （`pinned_net`。D12・#3069。user namespace の作成前に参加する）で受ける。`RootfulHostRoot` は #2241 で恒久拒否のまま。
-//! - pid の path は受けて `setns(pid)` まで行う（#4809）が、`setns(pid)` は以後に fork した子にだけ効き、その子は
-//!   参加先の PID 1 ではない。init の mount 分離の証跡は「joined pid ns の init」の種別で、pin 時に取った pid ns の
-//!   素性（`pid_identity`）との一致を PID 1 の代わりに求める（`exec::check_establish_preconditions`・#4812）。exec・
-//!   healthcheck の対象の固定（`Pid1Target`）は、launch の記録に残した同じ素性（`LaunchIsolationRecord::pod_pid_ns`）で
-//!   launch pidfd の経路でだけ対象を受け、記録 pid から開く縮退経路を拒否する（#4813）。reapply の pid ns の照合も記録した
-//!   素性で行う。cri は #4817 まで pid の path を出さない。
-//! - pid の参加先は path の代わりに起動オプションの `PinnedPidTarget`（pid の TARGET。`pid_target` モジュール。#4819）でも
-//!   受ける。対象の launch pidfd で固定した fd を pid 欄へ入れ、検査は path と同じ。path との併用は `InvalidArgument`。
-//! - `/dev/shm`（POSIX shm）は、起動オプションの `PodShmSource`（supervisor の argv `--pod-shm`。`pod_shm` モジュール。
-//!   #4822・S2）を受けたときだけ pod で共有する（init が保持役の mount namespace の tmpfs を複製して載せる。`exec::pod_shm`）。
-//!   指定が無ければ共有されず、core がコンテナごとの tmpfs を載せる。本番の指定元（plugin-cri が保持役の pid と READY の
-//!   素性から組む配線）は S3（#4823）で未実装。SysV IPC と POSIX mqueue は ipc の join で共有される。
-//! - 保持役の素性の永続化は #2940 で実装済み（plugin-cri の sandbox 記録 v2 の `holder=` 行。診断と終了済みの確認だけに使う）。
-//!   再起動後の再採用は行わない（#4635 の判断。`docs/design/cri-record-readoption.md`「要確認事項」1）。
-//! - 周辺の未完: rootless の本番 PodNetworkProvider（pasta）は #2879。
+//! - 検証はすべて fork・予約の前で、メッセージは固定文言でパスを含めない（表は `NamespaceJoin::pin` の doc）。パスは 1 回だけ開いて fd
+//!   に固定し、検査と使用は同じ fd で行う（`/proc/<pid>/ns/*` は pid が再利用されると別の実体を指すため、開いた後にパスで再解決しない。
+//!   SEC-1）。fd を持つ間は参加先の namespace が生き続け、`delete`・プロセスの終了で解放される
+//! - パスの形式を `/proc/<pid>/ns/*` に限らない（#2776。CORE-3・SEC-5）: core は汎用の OCI runtime の入口で、bind mount した nsfs ファイル（`/run/netns/<name>` 等）
+//!   も許す。認可の正は形ではなく固定した fd の素性で、形を限っても pid の再利用や「どの pod の pid か」は core には判断できない（cri
+//!   の責務。cri は保持役の pid からだけパスを作る〔`PodNamespacePaths` の契約〕）。`/proc/<pid>/ns/*` 自体が magic link で、形を限っても
+//!   最終要素の magic link を辿ること（`open_ns_file`）は無くならず、辿った先は fd で検証する。
+//!   形式検査を足すと、`/proc/self/ns/*` を素性検査まで通して `PermissionDenied` と監査記録（SEC-4）を照合する試験
+//!   （`cri2_start_rejects_pod_join_to_own_namespaces` 等・production_launcher のシナリオ W）の網羅が失われる
+//! - 供給元（CRI-2・CORE-3・NET-3）: cri は自 sandbox の記録の保持役の pid からだけ `/proc/<pid>/ns/{user,ipc,net}` を作って渡し、pod 内のコンテナは
+//!   user・ipc・net を共有する。provider を注入しない構成（rootful 等）ではパスを出さず、コンテナごとの新しい namespace になる
+//! - 未実装・残余（REPAIR-3）: init 所有 netns（rootful・ホスト）への join は pod join では受けず `Unimplemented`（rootful
+//!   のユーザー定義ネットワークは起動オプションの別の入口 `pinned_net` で受ける。D12。`RootfulHostRoot` は #2241 で恒久拒否のまま）。pid の path
+//!   は `setns(pid)` まで行うが参加先の PID 1 にはならない（`NamespaceJoin` の pid の doc）。cri は #4817 まで pid の path を出さない。`/dev/shm`
+//!   は起動オプションの `PodShmSource` を受けたときだけ共有し（`pod_shm` モジュール。init が保持役の mount namespace の tmpfs を複製して載せる。
+//!   指定が無ければ共有されず、core がコンテナごとの tmpfs を載せる。本番の指定元は S3・#4823 で未実装）、SysV IPC と POSIX mqueue は
+//!   ipc の join で共有される。保持役の素性の永続化（plugin-cri の sandbox 記録 v2 の `holder=` 行）は診断と終了済みの確認だけに使い、
+//!   再起動後の再採用は行わない（`docs/design/cri-record-readoption.md`「要確認事項」1）。rootless の本番 PodNetworkProvider（pasta）は #2879
 
 mod pid_target;
 mod pinned_net;
@@ -109,15 +50,15 @@ const PATH_MAX_BYTES: usize = 4096;
 
 /// config から取り出した join の path の組（I/O なし。`paths_of` の結果）。
 ///
-/// `user` と `ipc` は常にある（組）。`net` は pod の netns も共有するときだけ（#2872）、`pid` は pod の pid ns も
-/// 共有するときだけ（#4809）、`uts` は pod の uts ns も共有するときだけ（#4609）。
+/// `user` と `ipc` は常にある（組）。`net` は pod の netns も共有するときだけ、`pid` は pod の pid ns も
+/// 共有するときだけ、`uts` は pod の uts ns も共有するときだけ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct JoinPaths<'a> {
     pub(super) user: &'a Path,
     pub(super) ipc: &'a Path,
     pub(super) net: Option<&'a Path>,
     pub(super) pid: Option<&'a Path>,
-    /// pod の uts（hostname）も共有するときだけ（#4609）。config の `hostname` とは併用できない。
+    /// pod の uts（hostname）も共有するときだけ。config の `hostname` とは併用できない。
     pub(super) uts: Option<&'a Path>,
 }
 
@@ -164,20 +105,23 @@ pub struct NamespaceJoin {
     user: Arc<OwnedFd>,
     #[cfg(target_os = "linux")]
     ipc: Arc<OwnedFd>,
-    /// pod の netns（#2872）。`Some` のとき `net_identity` も `Some`。
+    /// pod の netns。`Some` のとき `net_identity` も `Some`。
     #[cfg(target_os = "linux")]
     net: Option<Arc<OwnedFd>>,
     /// pin 時に取った net の (dev, ino)。exec 直前の同期点が PID 1 の netns と照合する（D8。SEC-1）。
     #[cfg(target_os = "linux")]
     net_identity: Option<(u64, u64)>,
-    /// pod の pid namespace（#4809）。`setns` は中間プロセスで行い、以後に fork した init だけが入る。
-    /// `Some` のとき `pid_identity` も `Some`。
+    /// pod の pid namespace。`setns` は中間プロセスで行い、以後に fork した init だけが入る（参加先の PID 1 ではない）。
+    /// `Some` のとき `pid_identity` も `Some`。init の mount 分離の証跡は「joined pid ns の init」の種別で、`pid_identity` との一致を
+    /// PID 1 の代わりに求める（`exec::check_establish_preconditions`）。exec・healthcheck の対象の固定（`Pid1Target`）は、launch の記録の
+    /// 同じ素性（`LaunchIsolationRecord::pod_pid_ns`）で launch pidfd の経路でだけ対象を受け、記録 pid から開く縮退経路を拒否する。
+    /// reapply の pid ns の照合も記録した素性で行う。
     #[cfg(target_os = "linux")]
     pid: Option<Arc<OwnedFd>>,
-    /// pin 時に取った pid の (dev, ino)。init の establish と証跡の再検証が、参加した init の pid ns と照合する（#4812）。
+    /// pin 時に取った pid の (dev, ino)。init の establish と証跡の再検証が、参加した init の pid ns と照合する。
     #[cfg(target_os = "linux")]
     pid_identity: Option<(u64, u64)>,
-    /// pod の uts namespace（#4609）。hostname は保持役が付けたものを共有し、コンテナ側では付けない。
+    /// pod の uts namespace。hostname は保持役が付けたものを共有し、コンテナ側では付けない。
     #[cfg(target_os = "linux")]
     uts: Option<Arc<OwnedFd>>,
     /// Linux 以外では構築できないことを型で表す。
@@ -221,10 +165,15 @@ impl NamespaceJoin {
     /// config の `linux.namespaces[]` の path の形だけを検査する（I/O なし。start が network の突き合わせと必須 namespace の
     /// 検査より前に呼ぶ）。
     ///
+    /// 組なのは、カーネルの `ipcns_install` が参加先を所有する user namespace と呼び出し側の現在の user namespace の両方で
+    /// `CAP_SYS_ADMIN` を要求するため。新しい user namespace を作った後では参加先は兄弟の所有、作る前は初期 user namespace で権限が無く、
+    /// 非特権ではどちらの順でも `EPERM` になる。pod の user namespace に先に参加し、その所有する ipc namespace に参加する形だけが成立する
+    /// （k8s の pod 単位の userns と同じ形）。
+    ///
     /// path が無ければ `Ok(None)`。`user` と `ipc` の path が **両方** あり、各種別がちょうど 1 件ずつなら
     /// `Ok(Some(..))`（`network`・`pid`・`uts` の path は任意で、あるときはその種別のエントリもちょうど 1 件）。他の種別の
     /// path・user と ipc の片方だけの path・network / pid / uts 単独の path は `Unimplemented`、同じ種別の重複（path 付きと
-    /// 無しの混在を含む）と uts の path と `hostname` の併用（#4609。hostname は保持役のものを共有するため）は
+    /// 無しの混在を含む）と uts の path と `hostname` の併用（hostname は保持役のものを共有するため）は
     /// `InvalidArgument`。
     pub(super) fn paths_of(config: &OciConfig) -> Result<Option<JoinPaths<'_>>, TraitError> {
         let [mut user, mut ipc, mut net, mut pid, mut uts]: [Option<&Path>; 5] = [None; 5];
@@ -264,7 +213,7 @@ impl NamespaceJoin {
             ));
         }
         // uts に参加すると hostname は参加先（保持役）のものになる。config の hostname を付けると pod の他のコンテナの
-        // hostname まで書き換えるため受けない（#4609）。
+        // hostname まで書き換えるため受けない。
         if uts.is_some() && config.hostname().is_some() {
             return Err(TraitError::new(
                 ErrorCode::InvalidArgument,
@@ -280,9 +229,22 @@ impl NamespaceJoin {
         }))
     }
 
-    /// user・ipc（と任意で net・pid・uts）namespace のパスを開き、素性を照合して fd に固定する（モジュール doc の表）。
+    /// user・ipc（と任意で net・pid・uts）namespace のパスを開き、素性を照合して fd に固定する。
     ///
-    /// `pid_target`（pid の TARGET。#4819）は pid の path と排他で、固定済みの fd を `Arc` で共有して pid 欄に入れる。以降の検査
+    /// 検査は user → ipc → net → pid → uts の順で、user の検査が先に通ること。受理と拒否は閉じた語彙
+    /// （[`PodNamespaceJoinOutcome`](crate::audit_log::PodNamespaceJoinOutcome)）で監査に残す（SEC-4）。
+    ///
+    /// | 検査 | 不合格 |
+    /// | ---- | ------ |
+    /// | パスが絶対・`..` なし・4096 バイト以内 | `InvalidArgument` |
+    /// | 開けない（不在・終了済み） | `FailedPrecondition`（権限不足は `PermissionDenied`） |
+    /// | `fstatfs` が nsfs でない / `NS_GET_NSTYPE` が宣言した種別と違う | `InvalidArgument` |
+    /// | user: 呼び出し側自身の namespace / 親が呼び出し側の namespace でない / 作成者 uid が euid と違う | `PermissionDenied` |
+    /// | ipc・net・pid・uts: 所有する user namespace が join する user namespace と違う（ホスト・別所有・別 pod・呼び出し側自身） | `PermissionDenied` |
+    /// | net: 所有者が呼び出し側自身の user namespace、またはそれより外側（ホストの netns・init userns 所有） | `Unimplemented`（#2241 の判断まで受けない） |
+    /// | pid: 呼び出し側自身の pid namespace / 親（`NS_GET_PARENT`）が呼び出し側の pid namespace でない | `PermissionDenied` |
+    ///
+    /// `pid_target`（pid の TARGET）は pid の path と排他で、固定済みの fd を `Arc` で共有して pid 欄に入れる。以降の検査
     /// （nsfs・種別・所有 userns・親の pid ns）と素性の取得は path の場合と同じ。
     ///
     /// 拒否は [`PinRejection`] で、素性検査による拒否には監査に残す結果が付く。
@@ -321,7 +283,7 @@ impl NamespaceJoin {
         let ipc = open_ns(ipc_path)?;
         let net = net_path.map(open_ns).transpose()?;
         let uts = uts_path.map(open_ns).transpose()?;
-        // pid の参加先は path か、起動オプションの TARGET（固定済みの fd。#4819）のどちらか一方だけ。
+        // pid の参加先は path か、起動オプションの TARGET（固定済みの fd）のどちらか一方だけ。
         let pid: Option<Arc<OwnedFd>> = match (pid_path, pid_target) {
             (Some(path), None) => Some(Arc::new(open_ns(path)?)),
             (None, Some(target)) => Some(Arc::clone(target.ns())),
@@ -439,7 +401,7 @@ impl NamespaceJoin {
                 Some(identity(net.as_fd())?)
             }
         };
-        // pid は pod の user namespace が所有し、呼び出し側の pid namespace の直下の子であるものに限る（#4809。SEC-5）。
+        // pid は pod の user namespace が所有し、呼び出し側の pid namespace の直下の子であるものに限る（SEC-5）。
         // `setns(pid)` は以後に fork した子だけを入れるため、自身・孫以下・無関係の pid ns を親子で弾く。
         if let Some(pid) = &pid {
             let owner_mismatch = || {
@@ -476,7 +438,7 @@ impl NamespaceJoin {
                 return Err(not_child());
             }
         }
-        // uts は pod の user namespace が所有するものに限る（#4609。SEC-5）。呼び出し側自身・ホスト・別 pod の uts を弾く。
+        // uts は pod の user namespace が所有するものに限る（SEC-5）。呼び出し側自身・ホスト・別 pod の uts を弾く。
         if let Some(uts) = &uts {
             let owner_mismatch = || {
                 PinRejection::new(
@@ -556,7 +518,7 @@ impl NamespaceJoin {
         }
     }
 
-    /// 試験専用: pid の fd つき(素性は fd から取る。#4819)。
+    /// 試験専用: pid の fd つき(素性は fd から取る)。
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn for_test_with_pid(user: OwnedFd, ipc: OwnedFd, pid: OwnedFd) -> Self {
         let pid_identity = identity(pid.as_fd()).ok();
@@ -583,33 +545,33 @@ impl NamespaceJoin {
         self.ipc.as_fd()
     }
 
-    /// 固定した net namespace の fd（pod の netns も共有するときだけ。`setns` 専用。#2872）。
+    /// 固定した net namespace の fd（pod の netns も共有するときだけ。`setns` 専用）。
     #[cfg(target_os = "linux")]
     pub(crate) fn net_fd(&self) -> Option<BorrowedFd<'_>> {
         self.net.as_ref().map(|n| n.as_fd())
     }
 
-    /// pin 時に取った net namespace の素性。exec 直前の同期点が PID 1 の netns と照合する（D8。#2872）。
+    /// pin 時に取った net namespace の素性。exec 直前の同期点が PID 1 の netns と照合する（D8）。
     #[cfg(target_os = "linux")]
     pub(crate) fn net_identity(&self) -> Option<crate::exec::NetnsIdentity> {
         self.net_identity
             .map(|(dev, ino)| crate::exec::NetnsIdentity::from_parts(dev, ino))
     }
 
-    /// 固定した pid namespace の fd（pod の pid ns も共有するときだけ。`setns` 専用。#4809）。
+    /// 固定した pid namespace の fd（pod の pid ns も共有するときだけ。`setns` 専用）。
     #[cfg(target_os = "linux")]
     pub(crate) fn pid_fd(&self) -> Option<BorrowedFd<'_>> {
         self.pid.as_ref().map(|p| p.as_fd())
     }
 
-    /// pin 時に取った pid namespace の素性。init の establish と証跡の再検証が照合する（#4812）。
+    /// pin 時に取った pid namespace の素性。init の establish と証跡の再検証が照合する。
     #[cfg(target_os = "linux")]
     pub(crate) fn pid_identity(&self) -> Option<crate::exec::PidNsIdentity> {
         self.pid_identity
             .map(|(dev, ino)| crate::exec::PidNsIdentity::from_parts(dev, ino))
     }
 
-    /// 固定した uts namespace の fd（pod の hostname も共有するときだけ。`setns` 専用。#4609）。
+    /// 固定した uts namespace の fd（pod の hostname も共有するときだけ。`setns` 専用）。
     #[cfg(target_os = "linux")]
     pub(crate) fn uts_fd(&self) -> Option<BorrowedFd<'_>> {
         self.uts.as_ref().map(|u| u.as_fd())
@@ -734,7 +696,7 @@ mod tests {
         config_with_extra(namespaces, "")
     }
 
-    /// `extra` は先頭に置く追加のトップレベル項目（`"hostname":"h",` の形。#4609）。
+    /// `extra` は先頭に置く追加のトップレベル項目（`"hostname":"h",` の形）。
     fn config_with_extra(namespaces: &str, extra: &str) -> OciConfig {
         let json = format!(
             r#"{{{extra}"ociVersion":"1.0.2","root":{{"path":"rootfs"}},
@@ -755,7 +717,7 @@ mod tests {
         NamespaceJoin::paths_of(config)
     }
 
-    /// CORE-3・SEC-5・NET-3・#2872: user と ipc の組は net の有無を問わず受け、net 単独・片方だけ・他種別は
+    /// CORE-3・SEC-5・NET-3: user と ipc の組は net の有無を問わず受け、net 単独・片方だけ・他種別は
     /// `Unimplemented`、重複は `InvalidArgument`。
     #[test]
     fn net3_2872_paths_of_accepts_only_the_user_ipc_pair_with_optional_net() {
@@ -786,7 +748,7 @@ mod tests {
         }
     }
 
-    /// NET-3・SEC-1・SEC-4(#2872): net の path の形の不正・種別違い・不在は、user・ipc と同じコードで拒否し、素性検査の
+    /// NET-3・SEC-1・SEC-4: net の path の形の不正・種別違い・不在は、user・ipc と同じコードで拒否し、素性検査の
     /// 拒否には監査の結果(閉じた語彙)が付く。開けない path は結果なし。
     #[test]
     fn net3_2872_bad_net_path_is_rejected_with_the_audit_outcome() {
@@ -833,7 +795,7 @@ mod tests {
         );
     }
 
-    /// CRI-2・CORE-3・SEC-5・#4809: pid の path は user と ipc の組に足す形でだけ受け（net の有無を問わない）、
+    /// CRI-2・CORE-3・SEC-5: pid の path は user と ipc の組に足す形でだけ受け（net の有無を問わない）、
     /// pid 単独・片方だけとの組は `Unimplemented`、重複は `InvalidArgument`。
     #[test]
     fn cri2_core3_4809_paths_of_accepts_pid_only_with_the_user_ipc_pair() {
@@ -868,7 +830,7 @@ mod tests {
 
     const T: &str = r#"{"type":"uts","path":"/proc/1/ns/uts"}"#;
 
-    /// CRI-2・CORE-3・SEC-5・#4609: uts の path は user と ipc の組に足す形でだけ受け（net・pid の有無を問わない）、
+    /// CRI-2・CORE-3・SEC-5: uts の path は user と ipc の組に足す形でだけ受け（net・pid の有無を問わない）、
     /// uts 単独・片方だけとの組は `Unimplemented`、重複は `InvalidArgument`、config の `hostname` との併用は
     /// `InvalidArgument`（hostname は保持役のものを共有する）。
     #[test]
@@ -911,7 +873,7 @@ mod tests {
             err.message(),
             "hostname cannot be combined with a uts namespace path"
         );
-        // uts の path が無ければ hostname は従来どおり受ける（コンテナ自身の uts で付ける）。
+        // uts の path が無ければ hostname は受ける（コンテナ自身の uts で付ける）。
         assert_eq!(with_hostname(&[U, I]).unwrap().expect("pair").uts, None);
     }
 
@@ -932,7 +894,7 @@ mod tests {
         )
     }
 
-    /// CRI-2・CORE-3・SEC-5・#4819: pid の path と TARGET の併用は、固定文言の `InvalidArgument`（監査は出さない）。
+    /// CRI-2・CORE-3・SEC-5: pid の path と TARGET の併用は、固定文言の `InvalidArgument`（監査は出さない）。
     #[test]
     fn cri2_4819_pid_path_with_target_is_rejected() {
         let mut child = std::process::Command::new("sleep")
@@ -963,7 +925,7 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// CRI-2・SEC-5・SEC-4・#4809: pid に別種別の namespace を指すと `InvalidArgument`（監査は `NotNamespaceFile`）、
+    /// CRI-2・SEC-5・SEC-4: pid に別種別の namespace を指すと `InvalidArgument`（監査は `NotNamespaceFile`）、
     /// 形の不正は `PathMalformed`。種別の検査は user の自身検査より先に効く。
     #[test]
     fn cri2_sec5_4809_pid_path_type_and_shape_are_checked() {
@@ -1001,7 +963,7 @@ mod tests {
         )
     }
 
-    /// CRI-2・SEC-5・SEC-4・#4609: uts に別種別の namespace を指すと `InvalidArgument`（監査は `NotNamespaceFile`）、
+    /// CRI-2・SEC-5・SEC-4: uts に別種別の namespace を指すと `InvalidArgument`（監査は `NotNamespaceFile`）、
     /// 形の不正は `PathMalformed`。種別の検査は user の自身検査より先に効く。
     #[test]
     fn cri2_sec5_4609_uts_path_type_and_shape_are_checked() {
@@ -1037,7 +999,7 @@ mod tests {
         }
 
         /// pid namespace も作る保持役（`--pid --fork`。unshare 自身は外に残り、`pid_for_children` が新しい pid ns を指す。
-        /// `inner` が真なら、その中でさらに `unshare --pid --fork` して孫の pid ns を作る。#4809）。
+        /// `inner` が真なら、その中でさらに `unshare --pid --fork` して孫の pid ns を作る）。
         fn spawn_pid(inner: bool) -> Self {
             // `--kill-child`: 段の unshare が回収されたら子も SIGKILL で消える（Drop は直接の子しか待たないため）。
             let mut args = vec![
@@ -1090,7 +1052,7 @@ mod tests {
         }
     }
 
-    /// 実機(`--ignored`)。CORE-3・SEC-5・NET-3・SEC-4・#2872: pod の userns 所有の net は受理し(素性が一致し、結果は
+    /// 実機(`--ignored`)。CORE-3・SEC-5・NET-3・SEC-4: pod の userns 所有の net は受理し(素性が一致し、結果は
     /// `pod_join_accepted_user_ipc_net`)、呼び出し側所有の net は `Unimplemented`、別の holder(別 userns)所有の net は
     /// `PermissionDenied`、net に uts は `InvalidArgument`。
     #[test]
@@ -1167,7 +1129,7 @@ mod tests {
         }
     }
 
-    /// 実機(`--ignored`)。CRI-2・CORE-3・SEC-5・SEC-4・#4809: pod の userns 所有で呼び出し側の直下の子の pid ns は受理し
+    /// 実機(`--ignored`)。CRI-2・CORE-3・SEC-5・SEC-4: pod の userns 所有で呼び出し側の直下の子の pid ns は受理し
     /// （結果は `pod_join_accepted_user_ipc_pid`）、別 userns 所有は `PidOwnerMismatch`、孫の pid ns は `PidNotChild`、
     /// 呼び出し側自身の pid ns は所有者の検査で `PidOwnerMismatch`。受理した fd で user → ipc → pid の順に `setns` した後に
     /// fork した子の `/proc/thread-self/ns/pid` の素性が対象の pid ns と一致する。
@@ -1269,7 +1231,7 @@ mod tests {
         );
     }
 
-    /// 実機(`--ignored`)。CRI-2・CORE-3・SEC-5・SEC-4・#4609: pod の userns 所有の uts は受理し（素性が一致し、結果は
+    /// 実機(`--ignored`)。CRI-2・CORE-3・SEC-5・SEC-4: pod の userns 所有の uts は受理し（素性が一致し、結果は
     /// `pod_join_accepted_user_ipc_uts`・net つきは `pod_join_accepted_user_ipc_net_uts`）、別の holder（別 userns）
     /// 所有の uts と呼び出し側自身の uts は `UtsOwnerMismatch`。受理した fd で user → ipc → uts の順に `setns` した子の
     /// `/proc/thread-self/ns/uts` の素性が対象の uts と一致する。
@@ -1344,7 +1306,7 @@ mod tests {
         );
     }
 
-    /// #4812: 参加した pid ns で fork した子（参加先の PID 1 ではない）が、固定した素性で `establish` を通り、証跡の
+    /// 参加した pid ns で fork した子（参加先の PID 1 ではない）が、固定した素性で `establish` を通り、証跡の
     /// 再検証も通ること。別の素性は `unshare` の前に固定の理由で拒否される。戻り値は子の終了コード（0 が成功）。
     ///
     /// 使い捨ての子プロセスから呼ぶ（成功すると呼んだプロセスの mount ns が変わる）。glibc の `fork` は malloc の
@@ -1364,7 +1326,7 @@ mod tests {
                 {}
             _ => return 33,
         }
-        // 従来の経路（PID 1 を求める）では拒否される。
+        // PID 1 を求める経路では拒否される。
         if MountIsolation::establish_with(None, None).is_ok() {
             return 34;
         }
@@ -1425,7 +1387,7 @@ mod tests {
         holder
     }
 
-    /// 実機(`--ignored`)。CRI-2・CORE-3・SEC-5・SEC-1・CORE-5・#4806・#4822（S2）: 本番の複製の関数
+    /// 実機(`--ignored`)。CRI-2・CORE-3・SEC-5・SEC-1・CORE-5（S2）: 本番の複製の関数
     /// （`exec::pod_shm::clone_from_holder`。init の pivot 前段が呼ぶ）が、非特権の user + mount namespace で通ること。
     ///
     /// 保持役の代わりが自分の mount ns の `/dev/shm` に tmpfs（`size=64m,nosuid,nodev,noexec,mode=1777`）を載せる。
@@ -1639,7 +1601,7 @@ mod tests {
         );
     }
 
-    /// 実機(`--ignored`)。CRI-2・SEC-1・SEC-4・#4822: 素性は一致するが `noexec` の無い tmpfs を保持役が載せている場合、
+    /// 実機(`--ignored`)。CRI-2・SEC-1・SEC-4: 素性は一致するが `noexec` の無い tmpfs を保持役が載せている場合、
     /// 複製は属性の拒否の固定文言と理由語 `pod_shm_identity_mismatch` で失敗し、mnt ns は往復後も元のまま。
     #[test]
     #[ignore = "needs unprivileged user namespaces, unshare(1) and mount(8); run with --ignored (#4822)"]

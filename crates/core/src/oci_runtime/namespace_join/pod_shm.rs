@@ -1,18 +1,13 @@
-//! pod の `/dev/shm` の元（保持役の mount namespace）の指定の検証と fd 固定（CRI-2・CORE-3・SEC-1・SEC-5。#4822。S2）。
+//! pod の `/dev/shm` の元（保持役の mount namespace）の指定の検証と fd 固定（CRI-2・CORE-3・SEC-1・SEC-5。S2）。
 //!
-//! # 役割と呼び出し元
+//! pod で共有する `/dev/shm` は、保持役が自分の mount namespace の `/dev/shm` に載せた tmpfs である。コンテナの init は pivot 前に、その mount namespace の
+//! fd へ `setns` して tmpfs を `open_tree` で複製し、自分の mount namespace へ戻って載せる（`exec::pod_shm`）。本モジュールはその **fd の固定と検証**
+//! を担い、`start` が pod の user・ipc の join の固定（[`NamespaceJoin::pin`](super::NamespaceJoin)）の直後に、fork の前に 1 回だけ呼ぶ。指定は supervisor の
+//! argv（`--pod-shm <dev>:<ino>:<パス>`）から [`LaunchOptions`](crate::oci_runtime::LaunchOptions) 経由で渡り、config.json は純 OCI のまま（設計は
+//! `docs/design/pod-namespace-holder.md` の S2）。`(dev, ino)` は保持役が READY で報告した **tmpfs のルート** の素性で、init が保持役の mount namespace
+//! で開いた `/dev/shm` と照合する（namespace の素性ではない）。
 //!
-//! pod で共有する `/dev/shm` は、保持役が自分の mount namespace の `/dev/shm` に載せた tmpfs（#4821。S1）である。
-//! コンテナの init は pivot 前に、その mount namespace の fd へ `setns` して tmpfs を `open_tree` で複製し、自分の
-//! mount namespace へ戻って載せる（`exec::pod_shm`）。本モジュールはその **fd の固定と検証** を担い、`start` が
-//! pod の user・ipc の join の固定（[`NamespaceJoin::pin`](super::NamespaceJoin)）の直後に、fork の前に 1 回だけ呼ぶ。
-//!
-//! 指定の受け渡しは supervisor の argv（`--pod-shm <dev>:<ino>:<パス>`）から [`LaunchOptions`](
-//! crate::oci_runtime::LaunchOptions) 経由で、config.json は純 OCI のまま（オーナー決定 2026-11-19。設計は
-//! `docs/design/pod-namespace-holder.md` の S2）。`(dev, ino)` は保持役が READY で報告した **tmpfs のルート** の素性で、
-//! init が保持役の mount namespace で開いた `/dev/shm` と照合する（namespace の素性ではない）。
-//!
-//! # 検証（すべて fork の前。メッセージは固定文言でパスを含めない）
+//! 検証（すべて fork の前。メッセージは固定文言でパスを含めない）:
 //!
 //! | 順 | 検査 | 不合格 |
 //! | -- | ---- | ------ |
@@ -23,13 +18,11 @@
 //! | 4 | `fstatfs` が nsfs で、`NS_GET_NSTYPE` が mount | `InvalidArgument` |
 //! | 5 | 所有する user namespace が、固定済みの user の join と同じ（呼び出し側自身の mount namespace もここで落ちる） | `PermissionDenied` |
 //!
-//! 拒否は閉じた語彙（[`PodNamespaceJoinOutcome`](crate::audit_log::PodNamespaceJoinOutcome)）で監査に残す。受理の記録は user・ipc の join が残した 1 件で足りるため、
-//! 本検査では出さない。fd を持つ間は参加先の mount namespace が生き続ける。
+//! 拒否は閉じた語彙（[`PodNamespaceJoinOutcome`](crate::audit_log::PodNamespaceJoinOutcome)）で監査に残す。受理の記録は user・ipc の join が残した 1
+//! 件で足りるため、本検査では出さない。fd を持つ間は参加先の mount namespace が生き続ける。
 //!
-//! # 未実装・残余（REPAIR-3）
-//!
-//! - 本番の指定元は S3（#4823）の経路（cri が `StartRequest::with_pod_shm` へ載せ、plugin-cri が supervisor の argv へ写す）。core の `start` は指定が launcher と食い違えば fork の前に `FailedPrecondition` で拒否する。
-//! - 非 Linux では固定できず `Unimplemented`（fail-closed）。
+//! 未実装・残余（REPAIR-3）: 本番の指定元は S3（#4823）の経路（cri が `StartRequest::with_pod_shm` へ載せ、plugin-cri が supervisor の argv へ写す）。core
+//! の `start` は指定が launcher と食い違えば fork の前に `FailedPrecondition` で拒否する。非 Linux では固定できず `Unimplemented`（fail-closed）。
 
 use std::path::{Path, PathBuf};
 
@@ -281,7 +274,7 @@ mod tests {
         PodShmSource::new(PathBuf::from(path), 48, 2)
     }
 
-    /// CRI-2・CORE-3・SEC-1（#4822）: 字句は `/proc/<正準な正の整数>/ns/mnt` だけを受け、pid と素性を具体値で返す。
+    /// CRI-2・CORE-3・SEC-1: 字句は `/proc/<正準な正の整数>/ns/mnt` だけを受け、pid と素性を具体値で返す。
     #[test]
     fn cri2_4822_source_accepts_only_proc_pid_ns_mnt() {
         let ok = source("/proc/1234/ns/mnt").expect("valid");
@@ -349,7 +342,7 @@ mod tests {
             (r.error.code(), r.outcome)
         }
 
-        /// SEC-5・SEC-4（#4822）: 所有者が join する user namespace なら受理し、違う・取れない（呼び出し側の外側）なら
+        /// SEC-5・SEC-4: 所有者が join する user namespace なら受理し、違う・取れない（呼び出し側の外側）なら
         /// `PermissionDenied` と専用の結果、nsfs でない・種別が違えば `InvalidArgument` と `NotNamespaceFile`。
         #[test]
         fn sec5_4822_classify_checks_type_and_owner() {

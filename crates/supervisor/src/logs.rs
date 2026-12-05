@@ -787,6 +787,9 @@ pub trait LogSink: Send + Sync {
     /// 確定は `gate` の下で期限を再確認して書き込み先をメモリ上で差し替えるだけにする。失敗したら状態を変えず（旧 writer と
     /// 未書き込みの行を残し）自分で作ったファイルも消して `Err` を返す。`deadline`（絶対期限）まで待ってよいのは書き込みとの
     /// 直列化（ロック）だけで、超えたら `Timeout` で返す。
+    /// - 後始末（作ったファイルの削除・退避の戻し）自体も失敗しうる。`Err` は作ったファイルの不存在を保証しない
+    /// - そのとき残る状態は `left_unverified`・`left_in_place`・`stash_not_removed`・`stash_not_restored`・
+    ///   `restored_unverified` で、`operation` が `cri_reopen_discard` の構造化ログの `result` で観測する
     fn reopen(
         &self,
         _deadline: std::time::Instant,

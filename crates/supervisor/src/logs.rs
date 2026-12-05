@@ -84,6 +84,7 @@
 //! 既定の [`MemoryLogSink`] はメモリ保持のみ（上限付き）で、supervisor 終了時に失われる。永続化には [`rotating::RotatingFileSink`] を注入する。
 
 pub mod cri;
+pub mod queued;
 pub mod reader;
 pub mod rotating;
 pub mod tap;
@@ -94,6 +95,7 @@ mod sweep_tests;
 #[cfg(test)]
 mod part_tests;
 
+pub use queued::{QUEUE_LIMIT_BYTES, QueuedLogSink, WriterReport};
 pub use reader::{
     ContainerActivity, FOLLOW_OUTRAN_MESSAGE, FOLLOW_POLL_INTERVAL, FollowEnd, FollowHooks,
     FollowOptions, LogReadFailure, LogReadOptions, LogReadReport, MAX_FOLLOW_DURATION,

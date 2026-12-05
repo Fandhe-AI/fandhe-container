@@ -1,70 +1,24 @@
-//! plugin 境界の UDS 転送層（PLUG-2・TASK-107.4・#248・TASK-107.5・#249・MS-3）。
+//! plugin 境界の UDS 転送層（PLUG-2・TASK-107.4・TASK-107.5・MS-3）。
 //!
-//! core 側が plugin プロセスからの接続を待ち受ける `UdsListener`（bind / listen / accept）と、
-//! accept / connect で得た検証済み 1 接続を表す `UdsStream` を提供する。待ち受けは core 側
-//! （TASK-109・#1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕。core の `plugin_backend`）、接続（`UdsStream::connect`）は plugin プロセス側が使う。フレーム符号化（#245・#247）は本型の `Read` / `Write`
-//! の上に載る。
+//! core 側が plugin からの接続を待ち受ける `UdsListener`（core の `plugin_backend`）と、accept / connect で得た検証済み 1
+//! 接続を表す `UdsStream`（`UdsStream::connect` は plugin 側が使う）を提供する。フレーム符号化は本型の `Read` / `Write`
+//! の上に載る。契約の詳細は各関数・型の doc。
 //!
-//! # PLUG-12 の保護（本モジュールで実施する範囲）
-//!
-//! - bind 前に socket 配置ディレクトリを検証する: symlink でない・自 UID 所有・group/other の
-//!   権限が一切ない（0700 相当）。他 UID はこのディレクトリを辿れないため、socket の mode が
-//!   bind 直後の umask 次第でも他 UID が接続できる窓は生じない（0600 化は多層防御）
-//! - 配置ディレクトリへの経路は `canonicalize` 後にルートから 1 要素ずつ `openat(O_NOFOLLOW)` で
-//!   辿り（検証後に祖先が symlink へ差し替わると失敗）、bind 自体も検証済み fd 基準で行う
-//!   （Linux は `/proc/self/fd/<fd>/<name>`。祖先パスを再解決しない。macOS は bind 自体に残余あり〔`bind_target` 参照〕。bind 後の識別情報の確認は macOS も `fstatat` で fd 基準。#1307）
-//! - 配置ディレクトリは 1 度だけ開いた fd（検証対象そのもの）を保持し、bind 後の 0600 化
-//!   （`fchmodat(dirfd, name, AT_SYMLINK_NOFOLLOW)`）と Drop 時の削除（`unlinkat(dirfd, name)`）は
-//!   その fd 基準で行う。パスを再解決しないため、検証後に中間要素・`..`・symlink が差し替わっても
-//!   別ファイルの chmod・削除には到達しない。bind パスの `..` は拒否する
-//! - 接続先として公開する [`UdsListener::path`] は、検証済み配置ディレクトリの解決後パス
-//!   （`canonicalize` 結果）＋ socket 名とする。呼び出し側が渡した symlink を含む経路は保持しない
-//!   ため、bind 後にその symlink が差し替わっても、`path()` を使う client が別の接続先へ誘導されない
-//! - 公開パスと bind に使うパスの両方が `sockaddr_un.sun_path`（Linux 108・macOS 104 バイト。終端
-//!   NUL 込み）に収まることを bind 前に確認し、超える場合は socket を作らず `InvalidArgument` で
-//!   拒否する（bind できても公開パスで接続できない構成を作らない。PLUG-2）
-//! - 残余: 0700 の自 UID 所有ディレクトリ内でエントリを差し替えられるのは同一 UID のみで、
-//!   同一 UID は脅威モデル外（socket と同一性の照合は行わず、ディレクトリ fd 基準で名前を操作する）
-//! - peer 認証で拒否した接続は 1 件ごとに監査イベントとして通知する（`crate::audit`。
-//!   `accept` / `connect` は受け手 `PeerAuthObserver` を必須引数に取り、既定の出力先は持たない。
-//!   SEC-4・TASK-124.5・#1388）。永続的な監査ログへの配線は core 側（`plugin_backend::peer_audit`。W5・#4689）で済み
-//! - accept した接続の peer credential（`SO_PEERCRED` / `getpeereid`。`crate::sys`）を検証し、
-//!   自 UID 以外は切断する。公開の [`UdsListener::accept`] は `PermissionDenied` を返す。起動経路
-//!   （`accept_peer_pid`）は UID 不一致も pid 不一致と同様に切断して待ち受けを続け、合算で
-//!   [`UDS_ACCEPT_PEER_REJECTION_LIMIT`] を超えたら `PermissionDenied` で打ち切る（取得失敗は即エラー）。
-//!   この打ち切りで、同一 UID の peer が上限 + 1 回 connect すれば起動を失敗させられることは仕様上の許容
-//!   （理由は同定数の doc。#2252 P2-1）
-//!   peer 認証による拒否かどうかは、返るエラーのコードでなく observer に渡る `PeerAuthRejectReason` で判別する
-//! - 受け付けた接続には既定の read / write 期限を付ける（REPAIR-5）
-//! - client 接続（`UdsStream::connect`）は connect 自体に期限を付け、接続直後に server の peer
-//!   credential を自 UID と照合する（不一致は 1 バイトも送らず切断。listener 側 accept と対称。
-//!   同一 UID の偽 listener は脅威モデル外。socket 配置ディレクトリの検証は client では行わない）
-//!
-//! # フレーム単位の待機（REPAIR-5・TASK-107.6・#250）
-//!
-//! [`UdsStream::read_frame`] / [`UdsStream::write_frame`] は [`RpcTimeout`]（必須引数。0 と上限超過は
-//! 構築不能）を取り、syscall 1 回ごとではなく **フレーム全体の合計期限** で打ち切る（少量ずつ送り
-//! 続ける相手による引き延ばしを防ぐ）。期限切れは `Timeout`、相手切断は `Unavailable`、
-//! チェックサム不一致は `DataLoss`。受信は固定長ヘッダを検証（長さ上限）してから本体を小さな塊ずつ
-//! 確保する。途中でエラーになった接続はフレーム境界がずれうるため以後使用不可（`Unavailable`）に
-//! なる。呼び出し側は再接続する（fail-closed）。
-//!
-//! # 未実装の範囲（REPAIR-3）
-//!
-//! - 既存パスは bind 前に lstat 検証する（PLUG-12・TASK-123.2）。symlink・他 UID 所有は削除せず
-//!   `PermissionDenied`、生存中の listener や socket 以外は `AlreadyExists`（原因別の固定文言。記録の無い socket は
-//!   手で削除する。手順は `docs/setup/plugin-socket-recovery.md`。#1859）、bind ロックを取得でき管理下の
-//!   自 UID 所有 stale socket のみ削除して再 bind する（詳細は `uds_security` モジュール doc）
-//! - gRPC（TASK-108）
-//! - 要求 ID と応答 ID の対応づけ・要求→応答の 1 往復ヘルパー（本 crate では持たない。core の
-//!   `plugin_backend::RuntimeRpcSession` が受け持つ。#4663・#4664）
-//! - ACK 専用のワイヤー種別（`ControlMessage` のワイヤー形変更を伴うため行わない。本 crate での
-//!   「ACK / RPC 応答待ち」は [`UdsStream::read_frame`] を指す）
-//!
-//! # cfg 方針
-//!
-//! 実体は `cfg(unix)` の `std::os::unix::net` のみ。それ以外の OS では `bind` が
-//! `Unimplemented` を返す（Windows は WIN-1 により WSL2 内の Linux 側機構に乗る。理由は `uds_security` のモジュール doc 参照）。
+//! - 配置ディレクトリ（PLUG-12）: bind 前に検証する（symlink でない・自 UID 所有・group / other の権限なし＝0700
+//!   相当）。bind・0600 化・Drop 時の削除は検証済み fd 基準で、パスを再解決しない。同一 UID
+//!   による差し替えは脅威モデル外。
+//! - [`UdsListener::path`] は検証済みディレクトリの解決後パス＋ socket 名。公開パスと bind パスが `sun_path`（Linux
+//!   108・macOS 104 バイト）に収まらなければ `InvalidArgument`。
+//! - peer 認証（PLUG-12・SEC-4・TASK-124.5）: accept / connect が peer credential を検証し、自 UID
+//!   以外は切断する（fail-closed）。拒否は 1 件ごとに `PeerAuthObserver`（必須引数）へ監査通知する。起動経路
+//!   `accept_peer_pid` は拒否の合算が [`UDS_ACCEPT_PEER_REJECTION_LIMIT`] を超えたら `PermissionDenied`（取得失敗は即エラー）
+//!   。
+//! - 期限（REPAIR-5・TASK-107.6）: 受け付けた接続には既定の read / write 期限を付け、フレーム単位は [`RpcTimeout`]
+//!   の合計期限で打ち切る（期限切れ `Timeout`・相手切断 `Unavailable`・チェックサム不一致 `DataLoss`）。
+//!   途中でエラーになった接続は以後使用不可で、呼び出し側が再接続する。
+//! - 未実装（REPAIR-3）: gRPC は TASK-108。要求 ID と応答 ID の対応づけは core の `plugin_backend::RuntimeRpcSession`
+//!   が受け持ち、ACK 専用のワイヤー種別は行わない。非 unix の `bind` は `Unimplemented`（WIN-1）。既存パスの lstat
+//!   検証と stale 再 bind は `bind` の doc（TASK-123.2）。
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -197,6 +151,9 @@ impl UdsListener {
     ///
     /// 既存パスは unlink せず `AlreadyExists` で拒否する（fail-closed）。
     /// 配置ディレクトリ（symlink 不可・自 UID 所有・0700 相当）を検証してから bind する。
+    /// 経路は `canonicalize` 後にルートから `openat(O_NOFOLLOW)` で 1 要素ずつ辿り、bind・0600 化（`fchmodat`）・Drop 時の
+    /// 削除（`unlinkat`）は検証済み fd 基準で行う（パスを再解決しない。macOS の bind は残余あり〔`bind_target` 参照〕）。
+    /// bind パスの `..` は拒否する。
     /// 相対パスは bind 時点の絶対パスへ変換し、配置ディレクトリの symlink を解決した実体のパスを
     /// 保持する（Drop 時の cwd 変更・bind 後の symlink 差し替えの影響を避ける。[`Self::path`] 参照）。
     /// 解決後のパス（[`Self::path`]）が `sun_path` の長さ制限を超える場合は `InvalidArgument`
@@ -415,6 +372,7 @@ impl UdsStream {
     /// 存在しなければ `NotFound`、listener 不在の stale socket は `Unavailable`、権限不足は
     /// `PermissionDenied`、期限切れ（backlog 満杯を含む）は `Timeout`。接続後に server の peer UID が
     /// 自 UID でなければ切断して `PermissionDenied`、取得できない環境は `Unimplemented`（fail-closed）。
+    /// 同一 UID の偽 listener は脅威モデル外で、配置ディレクトリの検証は client では行わない。
     ///
     /// server の peer 認証で拒否した場合は、監査イベントを `observer` へ 1 件通知する（PLUG-12・SEC-4・
     /// TASK-124.5・#1388）。通知は切断後・エラー返却前に同期で行う。`observer` は必須で、既定の出力先は
@@ -717,7 +675,7 @@ mod imp {
     /// accept のポーリング間隔の初期値。待ち始めは短く刻み、空振りのたびに倍々で
     /// [`ACCEPT_POLL_INTERVAL`] まで伸ばす。子プロセス起動直後に接続が届く都度起動の経路
     /// （PLUG-6・TASK-113.4）で、固定 5 ms の sleep 粒度（macOS では更に延びる）が接続受理の
-    /// レイテンシへそのまま上乗せされるのを避けつつ、長い待ちでは従来どおりの低頻度に落ち着く。
+    /// レイテンシへそのまま上乗せされるのを避けつつ、長い待ちでは低頻度に落ち着く。
     const ACCEPT_POLL_INITIAL: Duration = Duration::from_micros(250);
 
     fn denied(m: &'static str) -> PluginError {
@@ -834,7 +792,7 @@ mod imp {
         euid: u32,
         /// テスト専用: peer 認証で拒否した接続を drop せず退避する（PLUG-12・TASK-124.6・#1389）。
         /// 拒否時に相手が先送りしたフレームが 1 バイトも読まれていないことを、退避した stream から
-        /// 受信キューを読んで照合するため。リリースビルドには存在せず、拒否した接続は従来どおり drop する。
+        /// 受信キューを読んで照合するため。リリースビルドには存在せず、拒否した接続は drop する。
         /// 続けて拒否した場合は最後の 1 件だけを保持する（前の接続は drop で切断される）。
         #[cfg(test)]
         rejected: std::sync::Mutex<Option<UnixStream>>,
@@ -2152,7 +2110,7 @@ mod tests {
     const WITHIN: Duration = Duration::from_secs(5);
 
     /// REPAIR-5: `PeerClosed` を観測済みの接続では、以後の復元失敗で成功した操作を失敗に変えない。
-    /// 未観測の接続での復元失敗（`Failed`）は従来どおり全面的に使用不可にしてエラーを返す。
+    /// 未観測の接続での復元失敗（`Failed`）は全面的に使用不可にしてエラーを返す。
     #[cfg(unix)]
     #[test]
     fn repair5_restore_failure_handling_depends_on_peer_closed_state() {

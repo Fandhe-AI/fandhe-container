@@ -1,64 +1,23 @@
-//! plugin 境界の gRPC（tonic）面の共通基盤（PLUG-2・TASK-108.1・#453）。
+//! plugin 境界の gRPC（tonic）面の共通基盤（PLUG-2・TASK-108.1・MS-3）。
 //!
-//! wire 互換性が必要な CRI 標準準拠面だけが gRPC を使う（PLUG-2）。本モジュールは、その gRPC サーバー起動と
-//! クライアント接続に共通する処理（タイムアウト・メッセージ上限・同時実行上限・エラー変換）を提供する。
-//! 呼び出し元は将来の `fandhe-container-plugin-cri`（サーバー側）と core 側 proxy（クライアント側。TASK-114）。
+//! wire 互換性が必要な CRI 標準準拠面だけが gRPC を使う（PLUG-2）。サーバー起動とクライアント接続に共通する処理
+//! （タイムアウト・メッセージ上限・同時実行上限・エラー変換）を提供する。呼び出し元は plugin-cri（サーバー側）と
+//! core 側 proxy（クライアント側。TASK-114）。非既定 feature `grpc` の背後で、core が引いても tokio / tonic は入らない（PLUG-3・PLUG-4）。
 //!
-//! 対応するビヘイビア・マイルストーンは PLUG-2・TASK-108.1・MS-3（plugin 境界機構）。
-//!
-//! 非既定 feature `grpc` の背後にあり、core が既定 feature で本 crate を引いても tokio / tonic は入らない
-//! （PLUG-3・PLUG-4）。
-//!
-//! # 責務境界
-//!
-//! - トランスポート（UDS / TCP）の選択は呼び出し側に委ねる。本モジュールは TCP を待ち受ける公開 API を
-//!   持たない（PLUG-12・既定で外部へ公開しない）。
-//! - UDS 上の tonic 統合は `UdsIncoming`（サーバー側。`UdsListener` の配置検証・0600 化を再利用し、accept 直後・
-//!   最初の read より前に peer UID を検証する）と `connect_uds_channel`（クライアント側。再接続のたびに
-//!   server の peer UID を検証する）が担う（TASK-108.2・#454・PLUG-2・PLUG-12。いずれも unix のみ。WIN-1）。
-//!   peer 認証の限界（fd の受け渡し・pid 再利用等）は `uds_security`・`sys` の「限界」節に従う。
-//! - [`serve_router`]・[`connect_channel`] 自体は認証を持たない。gRPC の内容検証（リクエストの意味検証）は
-//!   上位の責務で、入力は untrusted として扱う。
-//!
-//! # CRI proto の疎通
-//!
-//! 生成済み CRI サービス（`runtime.v1`）の UDS 経由 RPC 疎通は `tests/grpc_uds.rs` で試験する
-//! （TASK-108.3・#455・CRI-3）。
-//!
-//! # 同時接続数の上限（PLUG-12）
-//!
-//! UDS サーバーの同時接続数は既定 [`GRPC_MAX_CONNECTIONS_DEFAULT`]（64）で、
-//! [`GrpcServerConfig::with_max_connections`] で変更する。上限到達時の追加接続は拒否され
-//! （累計は [`grpc_rejected_connections`] で観測する。ログ出力はしない）、既存接続が閉じると枠が戻る。
-//! 接続あたりの並列・ストリーム数も [`GrpcServerConfig`] で制限される。
-//!
-//! # 期限（REPAIR-5）
-//!
-//! `Endpoint::timeout` / `Server::timeout` は応答ヘッダ到着までの期限で、応答本文・trailers の読み取りは
-//! 保護しない。RPC 全体（ストリーミングの 1 メッセージの読み取り・trailers の取得を含む）は
-//! [`call_with_deadline`] / [`read_stream_message`] で包み、期限切れは `Timeout` にする。
-//!
-//! # 観測性（REPAIR-4）
-//!
-//! [`serve_router`]・[`connect_channel`]・[`call_with_deadline`] は成功・失敗・期限切れの件数とレイテンシを
-//! プロセス内の集計（[`grpc_stats`]）へ記録する。[`export_stats_json_lines`] が JSON Lines で書き出す。
-//!
-//! # エラー変換
-//!
-//! | 入力 | `PluginErrorCode` |
-//! | ---- | ----------------- |
-//! | 接続失敗・`Unavailable`・`Aborted`・`Cancelled` | `Unavailable` |
-//! | `Cancelled` で message が `Timeout expired`（tonic の `Server::timeout` 超過の応答） | `Timeout` |
-//! | 期限切れ・`DeadlineExceeded` | `Timeout` |
-//! | `InvalidArgument`・`OutOfRange` | `InvalidArgument` |
-//! | `NotFound` | `NotFound` |
-//! | `AlreadyExists` | `AlreadyExists` |
-//! | `PermissionDenied`・`Unauthenticated` | `PermissionDenied` |
-//! | `FailedPrecondition` | `FailedPrecondition` |
-//! | `Unimplemented` | `Unimplemented` |
-//! | `ResourceExhausted` | `ResourceExhausted` |
-//! | `DataLoss` | `DataLoss` |
-//! | その他 | `Internal` |
+//! - 責務境界: トランスポートの選択は呼び出し側で、TCP を待ち受ける公開 API は持たない（PLUG-12）。UDS は `UdsIncoming`
+//!   （サーバー側。最初の read より前に peer UID を検証）と `connect_uds_channel`（クライアント側。再接続のたびに
+//!   server の peer UID を検証）が担う（TASK-108.2・unix のみ。WIN-1。限界は `uds_security`・`sys` の「限界」節）。
+//! - [`serve_router`]・[`connect_channel`] 自体は認証を持たない。リクエストの意味検証は上位の責務で、入力は untrusted。
+//! - 生成済み CRI サービス（`runtime.v1`）の UDS 経由 RPC 疎通は `tests/grpc_uds.rs`（TASK-108.3・CRI-3）。
+//! - 同時接続数は既定 [`GRPC_MAX_CONNECTIONS_DEFAULT`]（64）で [`GrpcServerConfig::with_max_connections`] で変更。
+//!   上限到達時の追加接続は拒否し（累計は [`grpc_rejected_connections`]。ログなし）、既存接続が閉じると枠が戻る（PLUG-12）。
+//! - `Endpoint::timeout` / `Server::timeout` は応答ヘッダ到着までの期限で本文・trailers は保護しない。RPC 全体は
+//!   [`call_with_deadline`] / [`read_stream_message`] で包み、期限切れは `Timeout`（REPAIR-5）。
+//! - 成功・失敗・期限切れの件数とレイテンシを [`grpc_stats`] へ記録し、[`export_stats_json_lines`] が書き出す（REPAIR-4）。
+//! - エラー変換（`PluginErrorCode`）: 接続失敗・`Unavailable`・`Aborted`・`Cancelled` → `Unavailable`（`Cancelled` で
+//!   message が `Timeout expired`〔tonic の `Server::timeout` 超過〕なら `Timeout`）。期限切れ・`DeadlineExceeded` → `Timeout`。
+//!   `InvalidArgument`・`OutOfRange` → `InvalidArgument`。`PermissionDenied`・`Unauthenticated` → `PermissionDenied`。
+//!   `NotFound`・`AlreadyExists`・`FailedPrecondition`・`Unimplemented`・`ResourceExhausted`・`DataLoss` は同名。その他 → `Internal`。
 
 use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
@@ -848,34 +807,27 @@ mod uds {
     use super::*;
 
     // ---------------------------------------------------------------------------------------------
-    // UDS 上の tonic 統合（TASK-108.2・#454・PLUG-2・PLUG-12）。unix のみ（WIN-1）。
+    // UDS 上の tonic 統合（TASK-108.2・PLUG-2・PLUG-12）。unix のみ（WIN-1）。
     // ---------------------------------------------------------------------------------------------
 
     /// UDS の待ち受けを tonic の incoming ストリームにする（サーバー側。PLUG-2・PLUG-12）。
     ///
-    /// 呼び出し元は `fandhe-container-plugin-cri` の `server`（#849）で、[`serve_router`] へ渡す。
-    /// 配置検証（自 UID 所有・0700 相当・symlink 不可）・0600 化・stale 掃除・`sun_path` 長検査は
-    /// `UdsListener::bind` が行い、本型は再実装しない。`UdsListener` を所有するため、drop で
-    /// socket ファイルと bind ロックが後始末される。
+    /// 呼び出し元は plugin-cri の `server` で、[`serve_router`] へ渡す。配置検証・0600 化・stale 掃除・`sun_path`
+    /// 長検査は `UdsListener::bind` が行う。`UdsListener` を所有するため、drop で socket ファイルと bind ロックが
+    /// 後始末される。`new` は tokio ランタイムの内側で呼ぶこと（reactor へ登録するため）。
     ///
-    /// accept ごとに、tonic が最初の read をする前に peer UID を `uds_security::verify_peer` で検証する。
-    /// 不一致・取得不能は切断し、監査イベントを `observer` へ 1 件通知して次の accept に進む（サーバーは
-    /// 止まらない。UID 値は返却エラーにもログにも載せない）。`observer` は受付の中で同期に呼ばれるため
-    /// ブロックしない実装であること（`PeerAuthObserver` の契約）。
-    ///
-    /// peer 拒否が続くと（別 UID の相手の接続・切断の連打）、連続 4 件目から 10ms 起点で倍々に待ち、
-    /// 上限 500ms で頭打ちにする。peer 照合に合格した接続を受理したら解除する（PLUG-12・REPAIR-5）。
-    /// 連続回数と待ちは監査イベントの `consecutive_rejections`・`backoff_ms` に載る（REPAIR-4）。
-    ///
-    /// accept の I/O エラー（fd 枯渇等）は `Err` として流し、tonic が記録して継続する。直後は 10ms の
-    /// バックオフを挟み busy loop を避ける（REPAIR-5）。
-    ///
-    /// close-on-exec（PLUG-7・SEC-1・#3262）: 待ち受け fd は `UdsListener::bind`（spawn ゲートの中）で作った fd の
-    /// `F_DUPFD_CLOEXEC` による複製で原子的。accept で得る接続は macOS では mio が `accept(2)` の後に
-    /// `fcntl` で立てるため非原子でゲート外。同じプロセスに `spawn_gate::spawn` が無い間は実害がない
-    /// （範囲と見直す条件は `spawn_gate` のモジュール doc を参照）。
-    ///
-    /// `new` は tokio ランタイムの内側で呼ぶこと（reactor へ登録するため）。
+    /// - peer 検証: accept ごとに、最初の read より前に `uds_security::verify_peer` で peer UID を検証する。
+    ///   不一致・取得不能は切断し、監査イベントを `observer` へ 1 件通知して次の accept に進む（UID 値は返却
+    ///   エラーにもログにも載せない）。`observer` は受付の中で同期に呼ばれるためブロックしない実装であること。
+    /// - バックオフ: peer 拒否が続くと連続 4 件目から 10ms 起点で倍々に待ち、上限 500ms で頭打ち。合格した接続を
+    ///   受理したら解除する（PLUG-12・REPAIR-5）。連続回数と待ちは監査イベントの `consecutive_rejections`・
+    ///   `backoff_ms` に載る（REPAIR-4）。
+    /// - accept の I/O エラー（fd 枯渇等）は `Err` として流し（tonic が記録して継続）、直後に 10ms のバックオフを
+    ///   挟み busy loop を避ける（REPAIR-5）。
+    /// - close-on-exec（PLUG-7・SEC-1）: 待ち受け fd は `UdsListener::bind`（spawn ゲートの中）で作った fd の
+    ///   `F_DUPFD_CLOEXEC` 複製で原子的。accept で得る接続は macOS では mio が `accept(2)` の後に `fcntl` で
+    ///   立てるため非原子でゲート外。同じプロセスに `spawn_gate::spawn` が無い間は実害がない（範囲と見直す条件は
+    ///   `spawn_gate` のモジュール doc）。
     pub struct UdsIncoming {
         /// 非同期 accept 用（`listener` の fd を dup したもの）。
         inner: tokio::net::UnixListener,
@@ -1046,7 +998,7 @@ mod uds {
     /// 何も送らず切断し、監査イベントを通知する。失敗の `PluginError` は `last_error` へ残し、
     /// [`connect_uds_channel`] が tonic の汎用エラーの代わりに返す（コード契約を `UdsStream::connect` と揃える）。
     ///
-    /// close-on-exec（#3262）: client の socket は macOS では mio が `socket(2)` の後に `fcntl` で立てるため
+    /// close-on-exec: client の socket は macOS では mio が `socket(2)` の後に `fcntl` で立てるため
     /// 非原子でゲート外（`spawn_gate` のモジュール doc を参照）。
     #[derive(Clone)]
     struct UdsConnector {
@@ -1233,7 +1185,7 @@ pub fn transport_error_to_plugin(e: &tonic::transport::Error) -> PluginError {
     )
 }
 
-/// tonic の `Status` を `PluginError` へ写す（上表）。message は上限長で切り詰められる。
+/// tonic の `Status` を `PluginError` へ写す（対応はモジュール冒頭のエラー変換）。message は上限長で切り詰められる。
 pub fn status_to_plugin_error(status: &tonic::Status) -> PluginError {
     use tonic::Code;
     let code = match status.code() {

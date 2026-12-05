@@ -1,40 +1,23 @@
-//! plugin の起動対象 [`PluginLaunchTarget`]（PLUG-11・PLUG-7・REPAIR-1・#1856・TASK-110 追補）。
+//! plugin の起動対象 [`PluginLaunchTarget`]（PLUG-11・PLUG-7・REPAIR-1・TASK-110 追補）。
 //!
 //! 起動 API（[`super::PluginLaunchSpec`]・[`super::call_once`]・[`super::ResidentPlugin`]・
-//! [`super::PluginSession`]）が受け取る唯一の起動対象。パスではなく、信頼性検証（所有者・モード・
-//! sha256。TASK-122・PLUG-11）を通した**開いたファイル記述子**を持つ。これにより「検証を通したものだけが
-//! 起動される」ことを型で表し、検証から起動までのパス差し替え（TOCTOU）を Linux では防ぐ（#1320 の
-//! オーナー判断 2026-10-12）。
+//! [`super::PluginSession`]）が受け取る唯一の起動対象。パスではなく、信頼性検証（所有者・モード・sha256。
+//! TASK-122・PLUG-11）を通した**開いたファイル記述子**を持ち、「検証を通したものだけが起動される」ことを型で表す。
 //!
-//! # 契約
-//!
-//! - 構築口は [`PluginLaunchTarget::from_verified_file`] のみ。本番で呼んでよいのは core の
-//!   `HashVerifiedPluginFile` からの変換 1 か所（#1857。`make check-launch-target`〔`scripts/check-plugin-launch-target-construction.sh`〕が CI で判定する）。
-//!   それ以外で呼んでよいのは試験コードだけ。検証そのものは本型では行わない（呼び出し側の責務）。
-//!   依存方向（core -> plugin）を保つため、型は本 crate に置き、core 側の型は参照しない。
-//! - Linux: 保持した fd の実体を `/proc/self/fd/<N>` 経由で実行する。実行できない場合は
-//!   `FailedPrecondition` で失敗し、パスでの起動へ縮退しない（fail-closed）。保持 fd は構築時に必ず
-//!   close-on-exec で複製し直す（呼び出し側の fd の状態に依らない）ため、exec 後の plugin には残らない。plugin が見る `argv[0]` は実体の正規パス（`exec_path`）で、
-//!   `/proc/<pid>/comm` は fd 番号になる。
-//! - Linux 以外の unix（macOS 等）: fd の実体を実行する手段が無いため、実体の正規パス（`exec_path`）で
-//!   起動する。ただし spawn の直前（都度起動・常駐の再起動のたび）に、symlink を辿らない `lstat` で
-//!   「通常ファイルであり、dev / ino が構築時に保持 fd を `fstat` した値と一致する」ことを確かめる
-//!   （#1866）。不一致・不在・非通常ファイル・symlink・stat の失敗はすべて `FailedPrecondition` で、
-//!   子は spawn しない（パス起動へ縮退しない）。
-//!   - 残余: 確認から `exec` までの短い窓に差し替えられるのは、検証済みの祖先を書き換えられる同じ UID か
-//!     root だけで、PLUG-11 の脅威の外である。fd の実体を実行する Linux にはこの窓が無い。
-//!   - 保持 fd が元の inode を生かし続けるため、差し替え先が同じ dev / ino を再利用することはない。
-//!   - 同一 inode の中身の書き換えは防がない（内容はハッシュ照合の計算時点保証の範囲）。依存する
-//!     動的ライブラリがパスで解決される点は Linux と同じで、OS 固有の差ではない。
+//! - 構築口は [`PluginLaunchTarget::from_verified_file`] のみ。本番で呼んでよいのは core の `HashVerifiedPluginFile`
+//!   からの変換 1 か所（`make check-launch-target` が CI で判定）で、他は試験コードだけ。検証は本型では行わない。
+//! - Linux: 保持 fd の実体を `/proc/self/fd/<N>` 経由で実行し、検証から起動までのパス差し替え（TOCTOU）を防ぐ。
+//!   実行できなければ `FailedPrecondition` で失敗し、パス起動へ縮退しない（fail-closed）。保持 fd は構築時に
+//!   close-on-exec で複製し直すため exec 後の plugin に残らない。`argv[0]` は実体の正規パス（`exec_path`）。
+//! - Linux 以外の unix（macOS 等）: fd の実体を実行できないため `exec_path` で起動するが、spawn の直前（都度起動・
+//!   常駐の再起動のたび）に symlink を辿らない `lstat` で「通常ファイルで、dev / ino が構築時の `fstat` と一致する」
+//!   ことを確かめる。不一致・不在・非通常ファイル・symlink・stat の失敗はすべて `FailedPrecondition` で spawn しない。
+//!   残余: 確認から `exec` までの窓での差し替えは、検証済みの祖先を書き換えられる同じ UID か root だけで PLUG-11 の脅威の外。
+//!   同一 inode の中身の書き換えは防がない（内容はハッシュ照合の計算時点保証の範囲）。
 //! - 非 unix: 起動仕様は構築できるが、listener の bind が `Unimplemented` を返し子は spawn されない。
-//! - plugin はネイティブの実行ファイルに限る。`#!` で始まるスクリプトは構築時に拒否する
-//!   （解釈系が fd を開き直す経路を作らない）。構築後に同じ inode が `#!` へ書き換えられた場合、
-//!   Linux では解釈系が閉じた fd を開けず、`Unavailable`（`plugin exited before connecting`）になる。
-//!
-//! # 本番の呼び出し元
-//!
-//! - 検証後の起動と RPC は core の入口 `plugin_backend::open_backend_runtime`（W4・#4684。設計は
-//!   docs/design/plugin-backend-wiring.md）が `HashVerifiedPluginFile::into_launch_target` 経由で使う。
+//! - ネイティブの実行ファイルに限り、`#!` スクリプトは構築時に拒否する（解釈系が fd を開き直す経路を作らない）。
+//!   構築後に `#!` へ書き換えられると Linux では `Unavailable`（`plugin exited before connecting`）になる。
+//! - 呼び出し元: core の `plugin_backend::open_backend_runtime` が `HashVerifiedPluginFile::into_launch_target` 経由で使う。
 
 use crate::error::{PluginError, PluginErrorCode};
 use std::fs::File;

@@ -1,178 +1,28 @@
-//! UDS 配置ディレクトリ（runtime directory）の解決・作成・検証（PLUG-12・TASK-123.1・#286）。
+//! UDS 配置ディレクトリ（runtime directory）の解決・作成・検証（PLUG-12・TASK-123.1）。
 //!
-//! PLUG-12 は plugin との UDS を `$XDG_RUNTIME_DIR/fandhe-container/` 相当の、0700 かつ core 実行 UID
-//! 所有のディレクトリ配下にのみ作ることを求める。本モジュールはその「解決・作成・検証」を担い、
-//! 上位（TASK-109 の plugin 発見・#1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕の core 側 `plugin_backend`）が socket の置き場所を得て
-//! [`crate::UdsListener::bind`] へ渡す入口になる。
+//! PLUG-12 は plugin との UDS を 0700 かつ core 実行 UID 所有の `$XDG_RUNTIME_DIR/fandhe-container/`
+//! 相当の配下にのみ作ることを求める。本モジュールはその解決・作成・検証を担い、core の `plugin_backend` が
+//! [`crate::UdsListener::bind`] へ渡す置き場所を返す。詳細は各関数・型の doc。
 //!
-//! # 契約
-//! - 既存ディレクトリが自 UID 所有でない・symlink・ディレクトリでない・group / other にアクセス可能
-//!   （`mode & 0o077 != 0`。`UdsListener::bind` の親ディレクトリ検証と同じ閾値）、または所有者の
-//!   rwx が揃っていない（`mode & 0o700 != 0o700`。0500・000 等）場合は、使用せず
-//!   `PermissionDenied` を返す。chmod・chown・削除での自動修復はしない（fail-closed）。
-//! - 基底ディレクトリも同様に検証する。自 UID 所有の非 symlink ディレクトリで group / other に
-//!   書き込み権が無い（`mode & 0o022 == 0`）ことを要求し、満たさなければ `PermissionDenied`。
-//!   基底は末尾 `/` を除いた正規化パスで lstat し（末尾 `/` による symlink 追従を防ぐ）、
-//!   symlink なら拒否する。さらに基底を `canonicalize` した実パスの全祖先を検証する。祖先は
-//!   実ディレクトリで、所有者が root または自 UID、group / other 書き込み不可（または sticky）で
-//!   なければならず、満たさなければ `PermissionDenied`。
-//! - 祖先・基底・runtime directory の判定は、実パスをルートから 1 要素ずつ
-//!   `openat(O_NOFOLLOW | O_DIRECTORY)` で辿って開いた fd（`crate::sys::open_dir_nofollow`。
-//!   `UdsListener::bind` の配置ディレクトリ検証と同じ仕組み）の `fstat` 結果で行う。経路上の要素が
-//!   symlink（`canonicalize` 後の差し替えを含む）なら open が失敗し、パスの再解決で検証対象と
-//!   別の場所を見ることはない（fail-closed）。基底は lstat した実体と fd の dev / ino の一致も確認する。
-//! - 作成は検証済みの基底 fd 基準の `mkdirat`（`crate::sys::mkdirat`）で行い、パスを再解決しない
-//!   （#1309）。作成後はルートから symlink 非追従で開き直して検証するため、祖先を差し替えられても
-//!   検証済みの基底の外には作られず、開き直しが失敗する。
-//! - 残余: 作成前の既存確認（lstat）はパス指定で行う。symlink・非ディレクトリを早く拒否し作成要否を
-//!   決めるだけで、この確認が欺かれても `mkdirat` は検証済み fd 基準で最終要素の symlink を辿らないため
-//!   安全性には影響しない。返した後の保護は `UdsListener::bind` が bind 時に配置ディレクトリを fd で
-//!   再検証して担う。
-//! - 作成は非再帰で、基底ディレクトリ（`XDG_RUNTIME_DIR` 自体）は作らない。
-//! - エラーメッセージは固定の英語文字列で、パス・環境変数値を含めない。
-//! - 既存 socket パス（TASK-123.2・#287）: `UdsListener::bind` が bind 前に検証済みディレクトリ fd 基準で
-//!   lstat（symlink 非追従）する。symlink と他 UID 所有のエントリは削除せず `PermissionDenied`。
-//!   生存判定は接続 probe ではなく sibling の `<socket 名>.lock` への排他 flock で行う
-//!   （listener が生存中保持し、クラッシュ時は kernel が解放する）。接続拒否の回数では削除しない
-//!   （macOS は accept queue 満杯の生存 listener にも ECONNREFUSED を返すため区別できず、probe 接続が
-//!   既存 listener の accept queue に残る副作用もある）。ロックを取れない（生存中）、socket 以外、
-//!   またはロックに記録した同一性（dev / ino / mtime）と一致しない socket（管理下か判別不能。残存ロック
-//!   ファイルの存在は根拠にしない）は削除せず `AlreadyExists`。ロックを取れて
-//!   管理下の自 UID 所有 socket だけを、再 lstat で同一性（dev / ino / mtime / uid / 種別）を確認したうえで
-//!   `unlinkat` し、再 bind を可能にする。
-//!   ロックファイルは、記録が空の場合に限り保持者が解放の直前に unlink する（記録が残る場合は残す）。
-//!   取得側は flock 取得後に名前が同じ inode を指すことを確認し、外れていれば開き直すため、unlink と
-//!   取得が競合しても同名に有効なロックを持つのは 1 者だけ（`BindLock` の doc 参照）。記録は、記録した socket がパス上から無くなったと
-//!   確認できた後にだけ消す（listener の後始末と、bind 前の検証で不在・別エントリ・削除済みを確認した時。
-//!   unlink に失敗して socket が残る場合は記録も残し、次回 bind で削除できる）。
-//!   fork した子は socket fd と一緒にロック fd も継承するため、子が持つ間は生存中として扱う
-//!   （`BindLock` の doc 参照）。
-//!   残余: bind 成功から記録書き込みまでの間に異常終了すると記録の無い socket が残り、以後は
-//!   `AlreadyExists`（手動削除が必要。fail-closed）。この残余は #1321 のオーナー判断（2026-10-12）で
-//!   受容済みで、自動回復（二相化・一時名で bind して rename）は採らない。再検討の条件は、常駐 plugin の
-//!   運用で頻度が問題になったとき。影響が残るのは固定名の常駐 socket だけで、都度起動の一意名
-//!   （`oneshot-<pid>-<連番>.sock`）は次の bind を止めない。`AlreadyExists` の文言は原因別の固定文言
-//!   （ロック保持中・競合・記録の無い socket・socket でないエントリの 4 区分。#1859）で、確認と削除の手順は
-//!   `docs/setup/plugin-socket-recovery.md`。記録した socket が外部で削除され、別経路の socket が
-//!   同じ inode 番号を再利用しても、記録には mtime（秒・ナノ秒）を含めるため一致しない（後から作られた
-//!   socket の mtime は記録時点より新しい）。誤認が残るのは、時計が巻き戻るかタイムスタンプ粒度の
-//!   範囲内で、同一 UID が削除と再作成を行い inode 番号まで一致した場合のみ（0700 ディレクトリ内の
-//!   同一 UID の操作。脅威モデル外）。
-//!   残余: 再確認から unlink までの窓で差し替えられるのは 0700 ディレクトリ内の同一 UID のみ
-//!   （脅威モデル外）。既存エントリの識別情報は Linux・macOS とも検証済みディレクトリ fd 基準で取得し、
-//!   パスを再解決しない（`fstatat` / `statx`。#1307）。
-//! - socket の 0600 化は [`crate::UdsListener::bind`] が検証済みディレクトリ fd 基準の
-//!   `fchmodat(AT_SYMLINK_NOFOLLOW)` で行う（TASK-123.3・#288）。パス指定の chmod は、bind 後の
-//!   パス・祖先の差し替えで別ファイルの mode を変えうるため使わない（`docs/design/io-protocol.md`）。
-//!   親が 0700 かつ自 UID 所有のため、bind から 0600 化までの mode 差は他 UID から到達できない。
-//! - [`RuntimeDir::socket_path`] が socket 名の検証と `sun_path` 長検証を bind 前に行う（#288）。
-//!
-//! # 都度起動の残骸の掃除（#1310・PLUG-7・PLUG-12・REPAIR-5・TASK-110.1）
-//! 都度起動（`call_once`）は呼び出しごとに `oneshot-<pid>-<連番>.sock` を bind する。core 側が SIGKILL 等で
-//! 異常終了すると socket と記録つきロックファイルが残り、名前が一意なため同名の再 bind（bind 前の stale
-//! 削除。TASK-123.2）が起きず、runtime directory に溜まり続ける。[`RuntimeDir::sweep_one_shot_leftovers`] が
-//! これを掃除する。
-//! - 呼ぶ時機: runtime directory の初期化時（[`RuntimeDir::ensure_under`]・[`RuntimeDir::from_env`]）に
-//!   best-effort で 1 回行う（失敗しても初期化は失敗させない。掃除を始められなかった・列挙が途中で
-//!   失敗した場合は、構造化ログ `plugin.sweep_one_shot` を stderr へ 1 行出す。REPAIR-4）。残骸は異常終了したプロセスからしか生じず、
-//!   プロセスごとの初期化 1 回で収束する（常駐デーモンを持たない CORE-1 では CLI 起動ごとに初期化が走る）。
-//!   各 `call_once` の前に置くと全呼び出しにディレクトリ列挙が上乗せされ、境界レイテンシ（PLUG-6）に
-//!   響くため採らない。長時間動くプロセスは公開メソッドを任意の時機に呼べる。
-//! - 候補: `oneshot-<10 進>-<10 進>.sock.lock` の名前に厳密一致するロックファイルだけ（記録の無い socket は
-//!   削除根拠が無いので候補にしない。`resident-*` など他の名前も対象外）。
-//! - 判定・削除は bind 前の stale 削除と同じ処理（`acquire_bind_lock`・`clear_stale_socket`）を使い、
-//!   新しい削除規則は持たない。ロックを取れない（使用中）・symlink・他 UID 所有・記録が無い／不一致の
-//!   ものは削除しない。socket が消えて残ったロックファイルは `BindLock` の drop が unlink する。
-//! - 上限（REPAIR-5）: 処理する候補（上記の名前一致）は [`ONE_SHOT_SWEEP_MAX_ENTRIES`] 件まで、走査する
-//!   エントリは [`ONE_SHOT_SWEEP_MAX_SCAN`] 件まで。列挙中は何も削除せず、候補名を集めてから処理する。
-//!   対象外の名前は候補の件数に数えないため、先頭に対象外ファイルが多くても後方の残骸が飢餓しない。
-//! - 再開: 上限で打ち切った場合は、次に読むはずだったエントリの位置を runtime directory 直下の走査位置
-//!   ヒント（`fcsweep-cursor`。0600・排他 flock・best-effort）へ保存し、次回の初期化はそこから走査する。
-//!   位置は件数ではなくカーネルのディレクトリ位置（`lseek` で設定できる値。`crate::sys::DirStream`）で
-//!   持つため、手前のエントリを読み直さずに続きから列挙できる。先頭に走査上限以上の対象外エントリが
-//!   あっても、回を重ねるごとに位置が進み、後方の残骸へ到達する。libc は複数エントリをまとめて読み、
-//!   カーネルの位置はまとめ読みの境界でしか得られないため、ヒントは「境界の位置」と「そこからの件数」の
-//!   組で、再開時は境界の位置から「そこからの件数」だけを読み飛ばす。読み飛ばしは 65,536 件を上限とし
-//!   （libc のまとめ読み 1 回分はこれより小さい。ヒントが壊れていても超えない）、1 回の読み取り総数は、
-//!   ディレクトリの大きさに依らず「読み飛ばし上限 + 走査上限 + 1」件以内である。ディレクトリ末尾まで
-//!   走査し終えるとヒントを削除して先頭へ戻る。削除が起きた回は、並びが詰まって位置がずれるのを避ける
-//!   ため、その回の開始位置から次回も走査し直す。
-//! - ヒントの性質: 走査範囲を変えるだけで、改ざん・破損しても削除対象は変わらない（判定・削除は検証済み
-//!   ディレクトリ fd 基準）。ディレクトリ位置の安定性はファイルシステム依存で（位置が並び順の番号に
-//!   なる実装では、手前の削除で後続がずれる）、ずれて飛ばしたエントリは、末尾到達後に先頭から始まる
-//!   次の周回で処理する（1 周で消えなくても周回を重ねて収束する）。
-//! - 前提と適用範囲: 判定は「ロックファイルの `flock` を取れる = 以前の保持者は消えた」に依る。この前提は
-//!   bind 前の stale 削除（同名を再 bind するときだけ）で使っていたもので、本掃除により runtime directory を
-//!   初期化するすべてのプロセス起動へ適用範囲が広がる。`flock` が排他にならず黙って成功する
-//!   配置先では成り立たず、生存中の listener の socket を残骸と誤認しうる。そのため掃除は毎回、
-//!   この runtime directory で `flock` が実際に排他になることを確かめてから行う（走査位置ヒントの
-//!   ロックを取り、同じファイルを別の open でロックできないことを確認する）。確認できなければ
-//!   何も削除せず `FailedPrecondition` を返す（fail-closed。初期化時は構造化ログに出す）。ヒントの
-//!   ファイルを開けない・作れない環境では確認できないため、掃除は毎回行われない（残骸は残る）。
-//!   確認できなかった経路では、確認のために作った空の `fcsweep-cursor` を残す。確かめ
-//!   られるのは同一ホスト内の排他で、複数ホストが runtime directory を共有しロックがホスト間で
-//!   伝わらない構成は検出できない（UDS はホスト内でしか接続できず、runtime directory は
-//!   `XDG_RUNTIME_DIR` 等のホスト固有の場所に置く前提）。
-//! - bind との競合: 掃除は既存のロックファイルだけを開き、作成しない。bind 側は、自分が作成した直後の
-//!   ロックファイルを掃除が先にロックしていた場合に期限つき（1 回の取得につき 100 ms）で待って取り直す
-//!   （`crate::sys::lock_file_at`）。掃除が空のロックファイルを unlink した後に bind 側が古い inode を
-//!   掴んだ場合は、`acquire_bind_lock` が名前と inode の一致を確かめて作り直す。作り直すたびに同じ
-//!   待ちが起こりうるため、bind 1 回の待ちは最悪で作り直しの上限 8 回 × 100 ms（約 0.8 秒）になる。
-//!   この待ちは `call_once` の期限とは連動しない。
-//! - 削除を拒否する socket（symlink・他 UID 所有・socket 以外・記録なし／不一致）のロックファイルは、
-//!   記録も含めて変更・unlink しない（PLUG-12 の拒否対象を保持する）。
-//! - 列挙・判定・削除はすべて検証済みディレクトリ fd 基準で行い、パスを再解決しない（列挙は
-//!   `openat(dir, ".")` で開き直した fd を読む）。列挙で得た名前は候補の手掛かりにすぎず、削除の可否は
-//!   候補ごとに fd 基準で判定し直す。
-//! - 残余: bind 成功から記録書き込みまでの間に異常終了した記録なし socket は削除しない（手動削除が必要。
-//!   fail-closed。#1321・2026-10-12 の決定で受容。手順は `docs/setup/plugin-socket-recovery.md`）。
-//!   常駐モードの `resident-*` は対象外。
-//!
-//! # `XDG_RUNTIME_DIR` 未設定時のフォールバック（TASK-123.4・#289）
-//! 未設定または空のときだけ、OS・euid ごとに単一の基底を選び、通常経路と同じ検証
-//! （[`RuntimeDir::ensure_under`] 相当）を省略なく適用する。
-//!
-//! | 条件 | 基底 |
-//! | ---- | ---- |
-//! | Linux・euid 0 | `/run`（OCI-5 の root 配置と同じツリー） |
-//! | Linux・euid != 0 | `/run/user/<euid>` |
-//! | macOS | 環境変数 `TMPDIR`（ユーザー固有の 0700 ディレクトリ） |
-//! | 上記以外の unix | なし（`FailedPrecondition`） |
-//!
-//! - 共有書き込み可能な `/tmp` へは落とさない。基底は作らず、無ければ `FailedPrecondition`。
-//! - 候補は単一で、検証失敗（`PermissionDenied` 等）時に別候補へ連鎖しない（改ざんを隠さない）。
-//! - 設定済みだが不正な値（相対パス・`..`）はフォールバックせずエラーにする。
-//! - OCI-5 の state store は別仕様で、未設定時にフォールバックしない（`crates/core`）。
-//!
-//! # peer credential 検証（TASK-124.1・#292。Linux は SO_PEERCRED。PLUG-12）
-//! `transport` の accept / connect が接続直後に `verify_peer` を呼ぶ。契約:
-//! - 順序: accept（connect）の直後、フレームの read・write より前に検証する。
-//! - fail-closed: 取得失敗も UID 不一致も `Err` を返し、呼び出し側は stream を drop して切断する。
-//! - 比較する UID は接続時点の peer の実効 uid と、listener bind 時（client は connect 時）の自 euid。
-//!   接続元が別の user namespace にあり uid が未マッピングなら overflowuid（Linux 既定 65534）として見え、
-//!   core 自身の euid が overflowuid として観測されない通常の構成では不一致で拒否される（安全側）。core の
-//!   euid 自体が 65534 として観測される構成（未マッピングの user namespace 内・nobody 実行等）では数値が
-//!   一致して受理される。照合は数値の完全一致のみで overflowuid を特別扱いしない（現状挙動。#1390）。
-//! - 限界（残存リスク。対策は未実装。詳細は `crate::sys` のモジュール doc「限界」）: (a) client 側で得られるのは
-//!   server が `listen(2)` を呼んだ時点の資格情報（Linux。`man 7 unix`。macOS は未検証）、(b) 接続済み fd を
-//!   別プロセスへ渡しても検出できない、(c) pid 照合には PID 再利用の窓が残る。
-//! - 同一 UID の別プロセスは脅威モデル外（第 1 層は 0700 の配置ディレクトリ）。
-//! - `unsafe` を含む取得処理は `crate::sys::peer_uid`（`sys` モジュール）に閉じる。
-//! - macOS は getpeereid で peer uid を取得済み（TASK-124.2・#293）。別 UID 接続拒否の結合試験は `tests/peer_auth.rs`（TASK-124.4・#295。実機前提の 2 件は人間が実行）。accept / connect で最初の読み書きより前に検証する順序は `transport::tests::plug12_order` で機械照合する（TASK-124.6・#1389）。拒否 1 件ごとの監査イベント通知は `crate::audit`（TASK-124.5・#1388・SEC-4）。永続的な監査ログへの配線は core 側（`plugin_backend::peer_audit`。W5・#4689）で済み。
-//!
-//! # Windows に固有の peer 認証を持たない理由（WIN-1・PLUG-12。TASK-124.3・#294）
-//! 「未実装の残件」ではなく、設計上この crate に Win32 向け実装を置かない判断である。
-//! - 対応関係: PLUG-12 は Windows バックエンドを WIN-1（WSL2 経由を MVP 主経路とする）により
-//!   Linux 側の機構に乗せると定める。plugin プロセスと UDS は WSL2 内の Linux 環境で動くため、
-//!   実際に実行される peer 検証は上記の Linux 経路（`verify_peer` → `crate::sys::peer_uid`）である。
-//! - 非 unix ビルドの挙動: `sys` は `cfg(unix)` 限定でコンパイルされず、配置ディレクトリ検証（`RuntimeDir` 系）と
-//!   `UdsListener::bind` は `Unimplemented` を返す（fail-closed。接続を一切作らない）。
-//!   これはデプロイ経路ではないビルドが安全側に倒れることを示すもので、エラー文言の
-//!   "not implemented for this platform" と本節の「実装不要」は矛盾しない。
-//! - 保証の範囲: Windows ホスト側の保護を主張するものではない。保護の根拠は WSL2 内で Linux の検証が動くことだけである。
-//! - 将来仕様（REPAIR-3）: WSL2 を経由しない Windows 経路（Hyper-V 直接方式など。MVP 外。`docs/architecture.md` 参照）を
-//!   採る場合は、Windows 固有の peer 認証を新規に設計する必要があり、本節の前提は成り立たない。
-//! - 関連: Windows 側の plugin 化（TASK-116 `fandhe-container-plugin-windows`）は、PLUG-12 を満たしたこの UDS を使う側である。
+//! - 検証: 自 UID 所有でない・symlink・group / other にアクセス可能（`mode & 0o077 != 0`）・所有者 rwx 不足は
+//!   `PermissionDenied`。自動修復はしない（fail-closed）。
+//! - 基底は自 UID 所有で group / other 書き込み不可、祖先は root か自 UID 所有で書き込み不可（または sticky）。
+//!   経路は `openat(O_NOFOLLOW | O_DIRECTORY)` で 1 要素ずつ開いた fd の `fstat` で判定し、作成は基底 fd 基準の `mkdirat`。
+//! - 既存 socket パス（TASK-123.2）: 生存判定は sibling `<socket 名>.lock` の排他 flock（クラッシュ時は kernel が解放）。
+//!   取れない・socket 以外・記録と不一致は `AlreadyExists`、管理下の自 UID 所有 socket だけを `unlinkat` して再 bind
+//!   する（`clear_stale_socket`）。
+//! - 残骸の掃除（PLUG-7・REPAIR-5・TASK-110.1）: [`RuntimeDir::sweep_one_shot_leftovers`] が初期化時に best-effort で 1
+//!   回行う（CORE-1 では CLI 起動ごと。各 `call_once` の前には置かない。PLUG-6）。`flock`
+//!   が排他にならない配置先では何も削除せず `FailedPrecondition`（`probe_flock`）。失敗ログは REPAIR-4。
+//! - フォールバック（TASK-123.4）: `XDG_RUNTIME_DIR` が未設定・空のときだけ OS・euid ごとの単一の基底を使い、`/tmp`
+//!   へは落とさない（`fallback_base`）。
+//! - peer 認証（TASK-124.1・TASK-124.2）: `transport` が接続直後・最初の read より前に `verify_peer` を呼ぶ。取得失敗も
+//!   UID 不一致も `Err` で、呼び出し側が切断する（fail-closed）。同一 UID の別プロセスは脅威モデル外（第 1 層は
+//!   0700）。限界は `crate::sys` の「限界」節。試験は `tests/peer_auth.rs`（TASK-124.4）・`plug12_order`（TASK-124.6）、
+//!   監査は `crate::audit`（TASK-124.5・SEC-4）。
+//! - Windows 固有の peer 認証は持たない（WIN-1・TASK-124.3）: PLUG-12 は WSL2 内の Linux 経路に乗せる設計判断で、非 unix
+//!   の `bind` は `Unimplemented`（fail-closed）。WSL2 を経由しない経路は MVP 外（REPAIR-3）。TASK-116 の plugin 化はこの UDS
+//!   を使う側。
 
 use std::path::{Component, Path, PathBuf};
 
@@ -243,7 +93,7 @@ pub struct RuntimeDir {
 impl RuntimeDir {
     /// 環境変数 `XDG_RUNTIME_DIR` と自プロセスの実効 uid から解決・作成する。
     ///
-    /// 未設定・空のときは OS・euid ごとのフォールバック基底を使う（モジュール doc 参照。TASK-123.4・#289）。
+    /// 未設定・空のときは OS・euid ごとのフォールバック基底を使う（`fallback_base` の doc 参照。TASK-123.4）。
     /// 設定済みの相対パスは `FailedPrecondition`、`..` 含みは `InvalidArgument`。
     pub fn from_env() -> Result<Self, PluginError> {
         imp::from_env()
@@ -254,6 +104,7 @@ impl RuntimeDir {
     /// テストおよびフォールバック（#289）が基底を注入する入口。基底は絶対パス・`..` なしで自 UID 所有・
     /// group/other 書き込み不可の非 symlink ディレクトリ（違反は `PermissionDenied`）で、
     /// 既に存在していなければならない（`NotFound`。基底は作成しない）。
+    /// エラーメッセージは固定の英語で、パス・環境変数値を含めない。
     pub fn ensure_under(base: &Path) -> Result<Self, PluginError> {
         imp::ensure_under(base)
     }
@@ -279,7 +130,7 @@ impl RuntimeDir {
     /// 異常終了で残った都度起動の socket とロックファイルを掃除する（#1310・PLUG-7・PLUG-12）。
     ///
     /// 初期化時に best-effort で呼ばれるほか、#1869 の設計の core 側が結果（件数）を得るために
-    /// 呼べる。判定規則・上限・残余はモジュール doc の「都度起動の残骸の掃除」参照。ディレクトリを
+    /// 呼べる。判定規則・上限・残余は `sweep_dir`・`probe_flock` の doc 参照。ディレクトリを
     /// 開けない・検証に失敗した場合（初期化後に symlink へ差し替えられた場合を含む。`PermissionDenied`）、
     /// この runtime directory で `flock` の排他を確認できない場合（`FailedPrecondition`。何も削除しない）、
     /// 列挙を始められない場合（`Internal`）に `Err`。個別エントリの失敗は [`OneShotSweep::skipped`] に数える。
@@ -332,7 +183,7 @@ fn peer_uid_matches(peer: u32, expected: u32) -> bool {
 
 /// 照合で拒否した結果（PLUG-12・SEC-4・TASK-124.5）。
 ///
-/// `error` は呼び出し側へ返すエラー（UID 値を含まない固定文言。従来と同一）、`reason` / `peer_uid` は
+/// `error` は呼び出し側へ返すエラー（UID 値を含まない固定文言）、`reason` / `peer_uid` は
 /// 監査イベント（`crate::audit::PeerAuthRejection`）の材料で、呼び出し側へは返さない。
 #[cfg(unix)]
 #[derive(Debug)]
@@ -422,7 +273,17 @@ mod imp {
     }
 
     /// `XDG_RUNTIME_DIR` 未設定・空のときの単一フォールバック基底（PLUG-12・TASK-123.4）。
-    /// 基底の存在・所有者・権限の検証は呼び出し元の `ensure_dir` が行う。
+    /// 基底の存在・所有者・権限の検証は呼び出し元の `ensure_dir` が行い、通常経路と同じ検証を省略しない。
+    ///
+    /// | 条件 | 基底 |
+    /// | ---- | ---- |
+    /// | Linux・euid 0 | `/run`（OCI-5 の root 配置と同じツリー） |
+    /// | Linux・euid != 0 | `/run/user/<euid>` |
+    /// | macOS | 環境変数 `TMPDIR`（ユーザー固有の 0700 ディレクトリ） |
+    /// | 上記以外の unix | なし（`FailedPrecondition`） |
+    ///
+    /// 共有書き込み可能な `/tmp` へは落とさない。候補は単一で、検証失敗時に別候補へ連鎖しない（改ざんを隠さない）。
+    /// 設定済みだが不正な値（相対パス・`..`）はフォールバックせずエラー。OCI-5 の state store は別仕様でフォールバックしない。
     #[allow(unused_variables)] // OS ごとに使う引数が異なる
     fn fallback_base(
         euid: u32,
@@ -907,25 +768,21 @@ mod imp {
     /// 掃除の前に、この runtime directory で `flock` が排他になることを実際に確かめる（PLUG-12）。
     ///
     /// 掃除は「ロックファイルの `flock` を取れる = 以前の保持者は消えた」を根拠に socket を削除する。
-    /// `flock` が黙って成功するだけで排他にならない配置先では、生存中の listener の socket を残骸と
-    /// 誤認するため、確認できた場合だけ掃除する（確認できなければ掃除しない。fail-closed）。走査位置
-    /// ヒントのロックを取り、同じファイルを別の open でロックできないことを確かめる。戻り値の
-    /// ハンドルは、取得できた場合の走査位置ヒントのロック（そのまま [`SweepCursor`] に使う）。
+    /// 排他にならない配置先では生存中の listener の socket を残骸と誤認するため、
+    /// 確認できた場合だけ掃除する（fail-closed）。走査位置ヒントのロックを取り、同じファイルを別の open
+    /// でロックできないことを確かめる。戻り値のハンドルは取得できた走査位置ヒントのロック（[`SweepCursor`]
+    /// に使う）。
     ///
-    /// 2 回目の open は名前を引き直すため、並行する掃除がヒントを unlink・作り直すと別の inode を
-    /// 開きうる。同じファイルで試したと言えるよう、2 回目の前後で名前が 1 回目の inode を指している
-    /// ことを確かめ、2 回目も取れた場合は両方の fd が同じ inode のときだけ「排他が効かない」と判定する。
-    /// 食い違った場合は [`FLOCK_PROBE_ATTEMPTS`] 回までやり直し、それでも確かめられなければ確認不能とする。
+    /// 2 回目の open は名前を引き直すため、並行する掃除がヒントを unlink・作り直すと別の inode を開きうる。2
+    /// 回目の前後で名前が 1 回目の inode を指すことを確かめ、2 回目も取れた場合は両方の fd が同じ inode
+    /// のときだけ「排他が効かない」と判定する。食い違えば [`FLOCK_PROBE_ATTEMPTS`] 回までやり直し、
+    /// 確かめられなければ確認不能とする。
     ///
-    /// 確かめられるのは同一ホスト内の排他だけである。複数ホストが同じ runtime directory を共有し、
-    /// ロックがホスト間で伝わらない構成は検出できない（UDS はホスト内でしか接続できず、runtime
-    /// directory は `XDG_RUNTIME_DIR` 等のホスト固有の場所に置く前提）。
-    ///
-    /// 確認にはヒントのファイルを開く・作る必要がある。開けない・作れない環境（書き込み不可・
-    /// 同名が通常ファイル以外・ロック非対応等）では確認不能になり、掃除は毎回行われない（残骸は残る。
-    /// 初期化時は構造化ログに出る）。確認不能・排他が効かないと判定した経路では、確認のために作った
-    /// 空の `fcsweep-cursor` を削除せず残す（次回も同じファイルで確認する。掃除を行えた回は、
-    /// 末尾まで走査し終えた時点で削除する）。
+    /// 確かめられるのは同一ホスト内の排他だけで、複数ホストが同じ runtime directory
+    /// を共有する構成は検出できない（ホスト固有の場所に置く前提）。ヒントを開けない・
+    /// 作れない環境は確認不能で、掃除は毎回行われない（残骸は残る）。確認不能・排他なしの経路では、
+    /// 確認のために作った空の `fcsweep-cursor` を残す（掃除を行えた回は末尾まで走査し終えた時点で削除する）
+    /// 。
     fn probe_flock(dir: &File) -> (FlockProbe, Option<crate::sys::LockHandle>) {
         use crate::sys::{LockError, LockOpen, lock_file_at, names_open_file};
         let Ok(name) = std::ffi::CString::new(SWEEP_CURSOR_NAME) else {
@@ -987,7 +844,7 @@ mod imp {
             Self::open_checked(handle, euid).ok()
         }
 
-        /// 本体。拒否の条件と順序は従来のまま、理由だけを返す（試験が空振りの理由を数えるため。#3148）。
+        /// 本体。拒否の条件と順序は変えず、理由だけを返す（試験が空振りの理由を数えるため。#3148）。
         fn open_checked(handle: crate::sys::LockHandle, euid: u32) -> Result<Self, CursorReject> {
             use std::os::unix::fs::FileExt;
             let name = std::ffi::CString::new(SWEEP_CURSOR_NAME).map_err(|_| CursorReject::Name)?;
@@ -1393,31 +1250,20 @@ mod imp {
 
     /// bind 用ロック（sibling の `<socket 名>.lock` への排他 flock。PLUG-12・TASK-123.2）。
     ///
-    /// 保持者は listener の生存期間中ロックを持ち続ける（[`crate::transport::UdsListener`] の内部が
-    /// 保持）。kernel はプロセス終了・クラッシュ時に自動解放するため、「ロックを取れる」ことが
-    /// 「以前の保持者はもういない」の証拠になる。接続 probe は使わない（macOS では accept queue 満杯の
-    /// 生存 listener にも ECONNREFUSED が返り stale と区別できず、probe 接続が相手の accept queue に
-    /// 残る副作用もあるため）。
+    /// 保持者は listener の生存期間中ロックを持ち続け、kernel がプロセス終了・
+    /// クラッシュ時に自動解放するため、
+    /// 「ロックを取れる」ことが「以前の保持者はもういない」の証拠になる。接続 probe は使わない（macOS では
+    /// accept queue 満杯の生存 listener にも ECONNREFUSED が返り stale と区別できないため）。
     ///
-    /// # ロックファイルの削除
-    /// ロックファイルは、記録が空（管理下の socket が残っていない）の場合に限り、保持者が解放の
-    /// 直前に flock を持ったまま unlink する（bind 失敗時・正常終了時。記録が残る場合＝異常終了や
-    /// socket の unlink 失敗時は残す）。socket 名ごとのロックファイルを溜めないため（都度起動モードは
-    /// 起動ごとに別名の socket を使う）。排他は次の手順で保つ:
-    /// - 取得側は flock の取得後に、ロックファイル名がいま持っている inode を指すことを確認し、
-    ///   指していなければ（保持者が unlink した古い inode を掴んだ）捨てて開き直す。
-    /// - 保持者が unlink するのは、自分の socket 操作をすべて終えた後（解放の直前）だけ。
-    ///
-    /// これにより、同じ名前に対して有効なロックを持てるのは常に 1 者になる。残ったロックファイルは
-    /// 「管理下の証拠」にはならない（証拠は下記の記録と socket の同一性の一致だけ）。
-    ///
-    /// # fork
-    /// flock は open file description に紐付くため、fork した子は listener の socket fd と一緒に
-    /// ロック fd も継承する（どちらも `O_CLOEXEC` で exec 時に閉じる）。子が両方を持つ間は socket も
-    /// 実際に接続可能なので stale ではなく、再 bind は `AlreadyExists` になる（fail-closed）。
-    /// 子側のロックだけを外すと、生存中の socket を stale と誤認して削除し得るため行わない。
-    /// 正常な解放では明示的に unlock する（unlock は open file description 単位で効くため、別スレッドの
-    /// プロセス起動で fork から exec までの間だけ子が fd の複製を持っていても、解放が遅れない）。
+    /// - ロックファイルの削除: 記録が空（管理下の socket が残っていない）の場合に限り、
+    ///   保持者が解放の直前に flock を持ったまま unlink する（記録が残る場合は残す）。取得側は flock
+    ///   の取得後にロックファイル名がいま持っている inode を指すことを確認し、指していなければ開き直す。
+    ///   これにより同じ名前に有効なロックを持てるのは常に 1 者。
+    ///   残ったロックファイルは「管理下の証拠」にならない（証拠は記録と socket の同一性の一致だけ）。
+    /// - fork: flock は open file description に紐付くため、fork した子は socket fd と一緒にロック fd
+    ///   も継承する（どちらも `O_CLOEXEC`）。子が両方を持つ間は stale ではなく、再 bind は
+    ///   `AlreadyExists`（fail-closed）。子側のロックだけを外すと生存中の socket を stale
+    ///   と誤認して削除し得るため行わない。正常な解放では明示的に unlock する。
     #[derive(Debug)]
     pub(crate) struct BindLock {
         /// flock を保持する fd（drop で解放）。
@@ -3055,7 +2901,7 @@ mod imp {
             let (probe, second) = probe_flock(&dir);
             assert_eq!((probe, second.is_some()), (FlockProbe::Exclusive, false));
             drop(handle);
-            // 確認できた一時ディレクトリでは、掃除は従来どおり残骸を消す。
+            // 確認できた一時ディレクトリでは、掃除は残骸を消す。
             let lock = t.0.join("oneshot-1-0.sock.lock");
             std::fs::write(&lock, b"").unwrap();
             let r = sweep_one_shot_limited(&t.0, crate::sys::effective_uid(), 1024, 256).unwrap();
@@ -3066,7 +2912,7 @@ mod imp {
         /// PLUG-12・REPAIR-5（#1310）: `flock` を試みる前の open の競合が上限（8 回）まで続いた打ち切りは、
         /// 「保持中」とは別の失敗（`OpenContended`）で返る。`flock` の衝突を検出した証拠にならないので
         /// 排他の確認は確認不能になり、掃除は `FailedPrecondition` で何も削除しない。bind にとっては
-        /// 従来どおり使用中（`AlreadyExists`）。
+        /// 使用中（`AlreadyExists`）。
         #[test]
         fn plug12_open_contention_is_not_evidence_of_exclusive_flock() {
             let t = Tmp::new();
@@ -3739,7 +3585,7 @@ mod tests {
     }
 
     /// PLUG-12・#1390: core の euid 自体が overflowuid（65534）として観測される構成では、peer も 65534 なら
-    /// 数値一致で受理される（現状挙動の固定。前提条件はモジュール doc 参照）。対照として 65534 対 1000 は拒否。
+    /// 数値一致で受理される（現状挙動の固定。前提条件は `crate::sys` の peer_uid の doc 参照）。対照として 65534 対 1000 は拒否。
     #[cfg(unix)]
     #[test]
     fn plug12_peer_uid_overflowuid_pair_is_accepted_as_identical() {

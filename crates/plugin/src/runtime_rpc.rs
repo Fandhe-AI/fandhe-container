@@ -1,13 +1,11 @@
-//! バックエンド plugin へ転送するランタイム操作の要求・応答 DTO（#4662・#2232 の W1・PLUG-1・PLUG-2・REPAIR-2）。
+//! バックエンド plugin へ転送するランタイム操作の要求・応答 DTO（PLUG-1・PLUG-2・REPAIR-2）。
 //!
-//! core 側 proxy（`ContainerRuntime` を plugin へ転送する側。docs/design/plugin-backend-wiring.md 4.3 の案 A）と
-//! plugin バイナリの双方が、[`ControlMessage`](crate::message::ControlMessage) の本体 `T` に
-//! [`RuntimeRequest`]・[`RuntimeResponse`] を載せて使う。版 1 の暫定本体（`Vec<String>`）を置き換えるため
-//! [`PROTOCOL_VERSION`](crate::frame::PROTOCOL_VERSION) を 2 に上げた。plugin-macos・-windows・-microvm は
-//! 切り替えまで（W7）版 2 のヘッダのまま `Vec<String>` を使う。取り違えは本体の形の違いで復号が落ちる（fail-closed）。
+//! core 側 proxy（docs/design/plugin-backend-wiring.md 4.3 の案 A）と plugin バイナリの双方が、
+//! [`ControlMessage`](crate::message::ControlMessage) の本体 `T` に [`RuntimeRequest`]・[`RuntimeResponse`] を載せて使う。版 1
+//! の暫定本体（`Vec<String>`）を置き換えるため [`PROTOCOL_VERSION`](crate::frame::PROTOCOL_VERSION) を 2 に上げた（既存 plugin
+//! は W7 の切り替えまで版 2 のヘッダで `Vec<String>` を使う。取り違えは復号が落ちる。fail-closed）。
 //!
 //! # ワイヤー形（externally tagged・snake_case・未知フィールドは拒否）
-//!
 //! ```text
 //! {"create":{"id":"web","bundle":"/b","annotations":{"k":"v"},"instance":7}}
 //! {"kill":{"id":"web","signal":9,"target":"all_processes"}}
@@ -15,28 +13,17 @@
 //! "ping"
 //! {"status":{"id":"web","state":"running","pid":42,"exit_code":null,"instance":7}}
 //! ```
-//!
 //! # 信頼境界・上限（SEC-1・REPAIR-2）
-//!
-//! - 値の範囲は newtype（[`RuntimeId`]・[`RuntimeBundle`]・[`RuntimeAnnotations`]・[`RuntimeSignal`]・
-//!   [`StopGraceMillis`]）が復号時に検証し、壊れた値を表現させない。上限は core の型
-//!   （`ContainerId`・`Annotations`・`Signal`・`StopRequest` の猶予）と同じ値を写す（core はこの crate から
-//!   参照できない向きのため値で揃える。ずれたら core の proxy の変換で `InvalidArgument` になる。#4664）
-//! - [`RuntimeRequest`]・[`RuntimeResponse`] 経由で復号した本体の struct は JSON オブジェクトだけを受ける
-//!   （serde の derive は配列形も受けるため `map_only` を通す。本体の struct を直接復号しない）
-//! - `Option` の欄も省略を許さず、値か `null` を必須にする（`instance` が欄ごと落ちた応答を黙って受けない。契約 16）。
-//!   例外は [`KillBody::stop_intent`] で、省略を偽とする（意図なしの kill のワイヤー形を変えないため。#4692）
-//! - 検証エラーの文言は固定の英語で入力値を含めない。`decode_message` は分類と位置しか外へ出さない
-//!
-//! # 範囲外（REPAIR-3）
-//!
-//! - 状態と `pid`・`exit_code` の組み合わせ（created・running だけが pid を持つ等）の検査と、core の型との
-//!   相互変換・エラーコードの写像は core の `plugin_backend` が行う（#4663・#4664）
-//! - `StartRequest` の CRI 専用の欄（stdin・log_path・pod_shm・pid_target）は運ばない（CRI は Linux 専用で
-//!   plugin 境界を通らない。CRI-5）
-//! - `StatusBody` は core の `ContainerStatus` の `termination`・`exited_at` を運ばない（設計 4.3 どおり。足すなら版 3）
-//! - stop の猶予は 24 時間まで受ける。1 往復の期限（設計 4.5・既定 10 秒）との関係は扱わない。core の
-//!   proxy は stop を送らず、kill と state の往復に分ける（W9・#4692）
+//! - 値の範囲は newtype（[`RuntimeId`]・[`RuntimeBundle`]・[`RuntimeAnnotations`]・[`RuntimeSignal`]・[`StopGraceMillis`]）
+//!   が復号時に検証する。上限は core の型（`ContainerId`・`Annotations`・`Signal`・`StopRequest` の猶予）
+//!   と同じ値を写す（ずれたら core の proxy の変換で `InvalidArgument`）。
+//! - 復号した本体の struct は JSON オブジェクトだけを受け（`map_only`）、`Option` の欄も省略を許さず値か `null`
+//!   を必須にする（契約 16）。例外は [`KillBody::stop_intent`] で省略を偽とする。
+//!   検証エラーの文言は固定の英語で入力値を含めない。
+//! - 範囲外（REPAIR-3）: 状態と `pid`・`exit_code` の組み合わせの検査・core の型との相互変換・
+//!   エラーコードの写像は core の `plugin_backend` が行う。`StartRequest` の CRI 専用の欄は運ばない（CRI-5）。
+//!   `StatusBody` は `termination`・`exited_at` を運ばない（足すなら版 3）。
+//! - stop の猶予は 24 時間まで受け、1 往復の期限（設計 4.5・既定 10 秒）との関係は扱わない。
 
 use std::collections::BTreeMap;
 use std::fmt;

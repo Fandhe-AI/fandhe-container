@@ -1,50 +1,28 @@
-//! 起動中の plugin の追跡表と、親が受けたシグナルの転送 API（#1513・PLUG-7・REPAIR-5・CORE-1。#1403 の方式 A）。
+//! 起動中の plugin の追跡表と、親が受けたシグナルの転送 API（PLUG-7・REPAIR-5・CORE-1）。
 //!
-//! # 役割
-//! `fandhe-container` バイナリ（`fandhe-container-cli`）は常駐デーモンを持たず、plugin は CLI プロセスの
-//! 子として起動される（`lifecycle` の都度起動・常駐）。端末の Ctrl-C やシステムの終了要求で親が
-//! SIGINT・SIGTERM・SIGHUP を受けたとき、起動中の plugin へ転送してから親が終了できるよう、
-//! 起動中の子の pid を固定長の登録表に記録する。シグナルハンドラの登録は CLI バイナリの責務で
-//! （#1403 判断 2）、本モジュールは「登録中の plugin へ送る」安全な API だけを提供する。
+//! CLI は常駐デーモンを持たず plugin は CLI プロセスの子として起動される（`lifecycle`）。親が SIGINT・SIGTERM・
+//! SIGHUP を受けたとき起動中の plugin へ転送してから終了できるよう、子の pid を固定長の登録表に記録する。
+//! ハンドラの登録は CLI の責務で、本モジュールは登録中の plugin へ送る安全な API だけを提供する。
 //!
-//! # 呼び出し文脈
-//! - 登録・解除: `lifecycle::spawn_registered`（spawn 成功時に登録）と `ChildGuard`（子を回収し得る
-//!   `try_wait` の直前に登録を外し、回収・破棄で解放）。呼び出し側（core の plugin proxy 等）は意識しない。
-//! - 送信: CLI のシグナルハンドラが [`forward_to_running_plugins`] を呼ぶ。
-//!
-//! # 契約
-//! - [`forward_to_running_plugins`] はシグナルハンドラから呼べる（async-signal-safe）。atomic の load・
-//!   `kill(2)`・[`ForwardReport`] の構築だけを行い、割り当て・ロック・panic・I/O をしない。
-//! - 送り先は登録中の子のグループ宛て（`kill(-pid)`）を優先し、グループが無い（子が自グループの
-//!   リーダーでなく `ESRCH`）ときだけ直接の子（`kill(pid)`）へ送る。リーダーへの二重配送はしない。送れるシグナルは [`ForwardSignal`] の 3 種のみ。
-//! - 登録表は [`PLUGIN_SIGNAL_TABLE_CAPACITY`] 件の固定長。満杯のとき plugin の spawn は子を起動せず
+//! - async-signal-safe: [`forward_to_running_plugins`] は atomic の load・`kill(2)`・[`ForwardReport`] の構築だけで、割り当て・
+//!   ロック・panic・I/O をしない。送れるシグナルは [`ForwardSignal`] の 3 種のみ。
+//! - 送り先: 登録中の子のグループ宛て（`kill(-pid)`）を優先し、グループが無い（`ESRCH`）
+//!   ときだけ直接の子（`kill(pid)`）へ送る。二重配送はしない。
+//! - 登録表は [`PLUGIN_SIGNAL_TABLE_CAPACITY`] 件の固定長。満杯なら spawn は子を起動せず
 //!   `RESOURCE_EXHAUSTED`（[`crate::PluginErrorCode::ResourceExhausted`]）で拒否する（fail-closed）。
-//! - 回収の前に登録を外す。外してから回収する窓は `waitpid(WNOHANG)` 1 回分で、その間に届いた
-//!   シグナルは転送されない（取りこぼす側に倒す。回収後に再利用された pid へ送る窓は作らない）。
-//!   登録表の待ち（シグナル送信中の走査の完了待ち）には上限がある（`REGISTRY_QUIESCE_TIMEOUT`）。
-//!
-//! # plugin 作者向けの推奨規約
-//! 継承した pipe・接続（UDS）の EOF で親の終了を検知し、自ら終了すること。plugin は untrusted で
-//! あり、この規約もシグナル転送も停止の保証ではなく補助である。停止の保証は `ChildGuard` の
-//! SIGKILL＋回収が担う。
-//!
-//! # 制限
-//! - 親が SIGKILL された場合・`panic = abort` で異常終了した場合は転送されない。Linux は
-//!   `PR_SET_PDEATHSIG`（#1514。`lifecycle::bind_to_parent_lifetime`）で plugin 本体だけを止め、孫は
-//!   残留し得る。macOS では plugin 本体も孫も残留し得る（kqueue `NOTE_EXIT` による監視は将来課題。
-//!   #1403 判断 3）。Windows は対象外。
-//! - spawn から登録（`activate`）までの間は転送対象外。
-//! - 他所での回収（継承した `SIGCHLD` の `SIG_IGN`・`SA_NOCLDWAIT`・利用側の `waitpid(-1)` 等）は契約外。
-//!   その場合カーネルや利用側が子を回収しても、登録は `ChildGuard::try_wait` が `ECHILD` を受けるまで
-//!   残り、その間に pid が再利用されると転送が無関係なプロセス（グループ）へ届き得る。`ECHILD`（および
-//!   他の `waitpid` の失敗）を受けた時点で終端として登録を外し、以後 kill もしない（`Reap::Lost`。
-//!   プロセスグループ宛ての SIGKILL も送らない）。窓を閉じるのは利用側の責務で、`SIGCHLD` を `SIG_DFL` に
-//!   保ち、plugin の子を `waitpid(-1)` で回収しないこと。
-//! - plugin は独立したプロセスグループで起動される（#1311。`lifecycle::spawn_registered`）。端末の Ctrl-C は
-//!   カーネルのグループ配送では plugin に届かず、本転送（`kill(-pid)`）だけが孫まで届く。
-//! - plugin 本体が `setsid` / `setpgid` で自分のグループを抜けた場合、グループ宛て（`kill(-pid)`）は
-//!   旧グループに残った孫にだけ届き、送信が成功するため本体への直接送信（`kill(pid)`）は行わない。
-//!   本体はシグナルを受けず、後始末（`ChildGuard::kill_and_reap` の `Child::kill`）で止めて回収する。
+//! - 回収し得る `try_wait` の直前に登録を外す。外してから回収する窓は `waitpid(WNOHANG)` 1 回分で、
+//!   その間に届いたシグナルは転送されない（取りこぼす側に倒し、再利用された pid へ送る窓は作らない）。
+//! - 転送は停止の保証ではなく補助で、保証は `ChildGuard` の SIGKILL＋回収が担う（plugin は untrusted）。
+//! - 制限: 親が SIGKILL・`panic = abort` で落ちた場合は転送されない（Linux は `PR_SET_PDEATHSIG`
+//!   で本体だけを止め孫は残留し得る。macOS は本体も孫も残り得る〔kqueue `NOTE_EXIT` の監視は将来課題。#1403〕。Windows は対象外）。spawn
+//!   から登録（`activate`）までも対象外。
+//! - 制限（他所での回収）: 継承した `SIGCHLD` の `SIG_IGN`・`SA_NOCLDWAIT`・利用側の `waitpid(-1)` 等は契約外。
+//!   `ECHILD`（他の `waitpid` の失敗も）を受けた時点で終端として登録を外し以後 kill もしない（`Reap::Lost`）が、
+//!   それまで pid 再利用で無関係なプロセスへ届き得る。窓を閉じるのは利用側の責務で、`SIGCHLD` を `SIG_DFL`
+//!   に保ち plugin の子を `waitpid(-1)` で回収しないこと。
+//! - 制限（グループ）: plugin は独立したプロセスグループで起動され、本転送（`kill(-pid)`）だけが孫まで届く。
+//!   本体が `setsid` / `setpgid` でグループを抜けた場合は本体への直接送信を行わず、
+//!   後始末（`ChildGuard::kill_and_reap` の `Child::kill`）で止めて回収する。
 
 use crate::error::{PluginError, PluginErrorCode};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};

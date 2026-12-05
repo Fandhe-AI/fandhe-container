@@ -1,38 +1,27 @@
-//! 制御面メッセージの serde_json 符号化・復号（TASK-107.3・PLUG-2・PLUG-5・REPAIR-1・MS-3・#247）。
+//! 制御面メッセージの serde_json 符号化・復号（TASK-107.3・PLUG-2・PLUG-5・REPAIR-1・MS-3）。
 //!
-//! core 側 proxy（`ContainerRuntime` 等の plugin 実装へ要求を送る側。core の `plugin_backend::runtime_proxy`・W3・#4664）と plugin
-//! バイナリ（受ける側）の双方が、[`Frame`] のペイロードへ載せる JSON を作る・読むための層。
-//! ペイロード方式は serde_json（#246 の決定。bincode は RUSTSEC-2025-0141 のため不採用）。
-//! 個々の RPC の型対応は core 側の責務で、本モジュールは汎用エンベロープ [`ControlMessage<T>`] と
-//! エラーのワイヤー表現だけを持つ。I/O は行わない（3 OS 共通の純粋関数）。
+//! core 側 proxy と plugin バイナリの双方が、[`Frame`] のペイロードへ載せる JSON を作る・読む層。
+//! ペイロード方式は serde_json（bincode は RUSTSEC-2025-0141 のため不採用）。個々の RPC の型対応は core 側の責務で、
+//! 本モジュールは汎用エンベロープ [`ControlMessage<T>`] とエラーのワイヤー表現だけを持つ。I/O は行わない（3 OS
+//! 共通の純粋関数）。
 //!
 //! # ワイヤー形（externally tagged・snake_case。操作種別は本体型 `T` 側のタグで表す）
-//!
 //! ```text
 //! {"request":{"id":7,"body":{...}}}
 //! {"response":{"id":7,"body":{...}}}
 //! {"error":{"id":7,"error":{"code":"NOT_FOUND","message":"..."}}}
 //! ```
-//!
-//! internally tagged は serde が全体を中間バッファへ溜めるため使わない（PLUG-5 の往復コスト）。
-//! 項目を足す場合は旧実装が未知フィールドとして拒否するため
+//! internally tagged は serde が全体を中間バッファへ溜めるため使わない（PLUG-5 の往復コスト）。項目を足す場合は
 //! [`PROTOCOL_VERSION`](crate::frame::PROTOCOL_VERSION) を上げる。
 //!
 //! # 信頼境界・資源上限（REPAIR-1・security.md）
-//!
-//! - 復号の入力は検証済みの [`Frame`] のみ。長さ上限・チェックサム検証を通ったペイロードしか
-//!   渡せないため、JSON 解析時の確保は上限（`MAX_PAYLOAD_LEN`）で頭打ちになる。
-//! - 符号化は上限つきシンクへ直接書き、超過時点で打ち切る（出力全体を作ってから検査しない）。
-//! - 未知フィールド・未知 variant・配列形・未知のエラー code は拒否する（fail-closed）。
-//! - ネスト深さは serde_json 既定の再帰上限に任せる。`T` に `serde_json::Value` を選ぶと JSON
-//!   サイズの数倍のメモリを使いうるため、型つき struct を推奨する（上限値の見直しは TASK-113）。
-//! - 解析エラーの `message` には入力由来の断片を載せない（固定文言・分類・位置のみ）。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! ACK 種別（ワイヤー形の変更を伴うため未定）・gRPC 境界（TASK-108）は別 sub で実装する。要求と応答の ID の
-//! 対応づけは本 crate ではなく core の `plugin_backend`（#4663）が行う。ランタイム操作の本体型は [`crate::runtime_rpc`]（#4662）。ストリームからの期限付き読み書きは `transport` の `UdsStream::read_frame` /
-//! `write_frame`（#250）を使う。
+//! - 復号の入力は検証済みの [`Frame`] のみで、JSON 解析時の確保は上限（`MAX_PAYLOAD_LEN`）で頭打ち。
+//!   符号化は上限つきシンクへ直接書き、超過時点で打ち切る。
+//! - 未知フィールド・未知 variant・配列形・未知のエラー code は拒否する（fail-closed）。解析エラーの `message`
+//!   に入力由来の断片は載せない。
+//! - `T` に `serde_json::Value` を選ぶと JSON サイズの数倍のメモリを使いうるため型つき struct
+//!   を推奨（上限値の見直しは TASK-113）。
+//! - 未実装（REPAIR-3）: ACK 種別（ワイヤー形の変更を伴うため未定）・gRPC 境界（TASK-108）。
 
 use std::fmt;
 use std::io;

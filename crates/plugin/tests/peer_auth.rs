@@ -1,27 +1,20 @@
-//! UDS の peer credential 認証の結合試験（PLUG-12。TASK-124.4・#295）。
+//! UDS の peer credential 認証の結合試験（PLUG-12。TASK-124.4）。
 //!
-//! TASK-124.6（#1389）: 拒否時に先送りフレームを読まない・送らない順序の照合は cfg(test) の入口が
-//! 必要なため、crate 内ユニットテスト（`transport::tests::plug12_order`）で行う。本ファイルは
-//! 公開 API で、accept 前に届いたフレームが accept で消費されないことだけを確認する。
+//! 公開 API（`UdsListener::accept`・`UdsStream::connect`）を通して、同一 UID は受理・別 UID
+//! は拒否されることを確認する。検証本体は `uds_security::verify_peer`（Linux は SO_PEERCRED、macOS は getpeereid。
+//! TASK-124.1・TASK-124.2）で、accept / connect の直後に呼ばれる。拒否時に先送りフレームを読まない・
+//! 送らない順序の照合（TASK-124.6）は cfg(test) の入口が必要なため `transport::tests::plug12_order` で行い、
+//! 本ファイルは accept 前に届いたフレームが accept で消費されないことだけを確認する。
 //!
-//! 公開 API（`UdsListener::accept`・`UdsStream::connect`）を通して、同一 UID は受理・別 UID は拒否
-//! されることを確認する。検証本体は `uds_security::verify_peer`（Linux は SO_PEERCRED、macOS は
-//! getpeereid。TASK-124.1・TASK-124.2）で、accept / connect の直後に呼ばれる。
-//!
-//! - 既定集合: 同一 UID の受理（`plug12_accepts_same_uid_connection`）、非 unix の fail-closed。
-//! - 取得失敗時の fail-closed は公開 API から注入できないため、crate 内ユニットテスト
-//!   `uds_security::tests::plug12_fail_closed_on_peercred_error` で照合する。
-//! - 実機前提（`#[ignore]`）: 別 UID の接続拒否。別 UID のプロセスは root 権限なしに用意できないため
-//!   既定集合から分離している（CI 通過のための弱体化ではない）。準備手順と実行コマンドは `AGENTS.md`
-//!   「実機前提テスト」節。テスト自身は sudo を呼ばず、前提不備は skip せず panic する。
-//!
-//! listener 側の拒否に別 UID の非 root は使えない（0700 の配置ディレクトリで connect 前に遮断され、
-//! peer 検証へ届かない）ため、connector は root が必要。client 側は親ディレクトリを検証しないので、
-//! 別 UID が listen 中の socket であれば root でなくてもよい。
-//!
-//! 実機前提の観測（macOS のみ・`#[ignore]`）: `plug12_macos_peer_uid_after_client_close_probe` は、
-//! client が connect 直後に close した接続の peer UID 取得結果を JSON 行で出す（accept の結果・監査 reason と getpeereid の errno。UID は含まない）（#2252 P2-2。
-//! 結果の判断は人間担当の #2405）。手順は `AGENTS.md`「実機前提テスト」節。
+//! - 既定集合: 同一 UID の受理（`plug12_accepts_same_uid_connection`）、非 unix の fail-closed。取得失敗時の fail-closed
+//!   は公開 API から注入できないため `uds_security::tests::plug12_fail_closed_on_peercred_error` で照合する。
+//! - 実機前提（`#[ignore]`）: 別 UID の接続拒否。別 UID のプロセスは root
+//!   権限なしに用意できないため既定集合から分離している。準備手順と実行コマンドは
+//!   `AGENTS.md`「実機前提テスト」節。テスト自身は sudo を呼ばず、前提不備は skip せず panic する。listener
+//!   側の拒否の connector は root が必要（0700 の配置ディレクトリで connect 前に遮断されるため）。client
+//!   側は親ディレクトリを検証しないので別 UID が listen 中の socket なら root でなくてもよい。
+//! - 実機前提の観測（macOS のみ・`#[ignore]`）: `plug12_macos_peer_uid_after_client_close_probe` は client が connect 直後に close
+//!   した接続の peer UID 取得結果を JSON 行で出す（UID は含まない。#2252 P2-1・P2-2）。結果の判断は人間担当の #2405。
 
 // 残骸・PID 再利用と衝突しない排他作成の補助（REPAIR-12・#3435）。root や別 UID の `#[ignore]` の場面を
 // 持つ試験ファイルがあるため、予測できる名前を消す補助は使わず排他作成で連番を進める。

@@ -1441,7 +1441,8 @@ impl TeeLogSink {
             let code = match op(self.secondary.as_ref()) {
                 Ok(SinkOutcome::Accepted) => return Ok(SinkOutcome::Accepted),
                 Ok(SinkOutcome::Unaccepted(code)) => code,
-                Err(e) => e.code(),
+                // 失敗状態の副は `Internal` を返すため、記録した最初の失敗のコードを優先する。
+                Err(e) => self.secondary.failure_code().unwrap_or(e.code()),
             };
             return Ok(if accepted {
                 SinkOutcome::Accepted
@@ -1896,15 +1897,18 @@ mod tests {
         }
         impl LogSink for Owned {
             fn append(&self, _s: StreamKind, line: &[u8]) -> Result<(), TraitError> {
+                // 受理・拒否が決まってから数える（試験は数で同期し、その直後に開き直すため）。
+                let result = if self.broken.load(Ordering::SeqCst) {
+                    Err(TraitError::new(ErrorCode::Unavailable, "broken"))
+                } else {
+                    self.got
+                        .lock()
+                        .expect("lock")
+                        .push(String::from_utf8_lossy(line).into_owned());
+                    Ok(())
+                };
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                if self.broken.load(Ordering::SeqCst) {
-                    return Err(TraitError::new(ErrorCode::Unavailable, "broken"));
-                }
-                self.got
-                    .lock()
-                    .expect("lock")
-                    .push(String::from_utf8_lossy(line).into_owned());
-                Ok(())
+                result
             }
             fn reopen(
                 &self,

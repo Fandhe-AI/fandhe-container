@@ -99,12 +99,7 @@ impl Rig {
     }
 
     /// `custom`: 指定すると CRI ログのパスからこの関数で作った sink を使う（止まる sink・包んだ sink の注入用）。
-    fn start_with(
-        tag: &str,
-        cri: bool,
-        running: bool,
-        custom: Option<SinkFactory<'_>>,
-    ) -> Self {
+    fn start_with(tag: &str, cri: bool, running: bool, custom: Option<SinkFactory<'_>>) -> Self {
         use std::os::unix::fs::DirBuilderExt as _;
         let root = TempRoot::new(tag);
         let state = root.0.join("state");

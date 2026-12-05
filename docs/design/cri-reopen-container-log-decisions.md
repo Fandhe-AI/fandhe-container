@@ -34,9 +34,9 @@ CRI の `ReopenContainerLog`（supervisor の制御チャネル kind 10・`CriFi
 
 ### D3. 両方の出力先が受理しなかった行は未受理として返し、捕捉は続ける
 
-- 現行: `TeeLogSink` の主は `fandhe logs` が読む `@container-logs`、副は CRI ログ（`CriFileSink`）。副が失敗状態を自分で持つ sink（`owns_failure_state` が真。`CriFileSink`）のときは、副を呼び続け、主と副のどちらも受理しなかった行を `SinkOutcome::Unaccepted`（副のコード）で返す。`LineSplitter` はその行を `discarded_lines` に 1 回だけ数え、コードを `error_code` に載せ、捕捉を止めない。開き直しの後に CRI ログへの追記が再開する。どちらかが受理すれば `Accepted`。副が通常の sink（`owns_failure_state` が偽）なら、両方が失敗したときは従来どおり `Err` を返す
+- 現行: `TeeLogSink` の主は `fandhe logs` が読む `@container-logs`、副は CRI ログ（`CriFileSink`）。副が失敗状態を自分で持つ sink（`owns_failure_state` が真。`CriFileSink`）のときは、副を呼び続け、主と副のどちらも受理しなかった行を `SinkOutcome::Unaccepted`（副が記録した最初の失敗のコード）で返す。`LineSplitter` はその行を `discarded_lines` に 1 回だけ数え、コードを `error_code` に載せ、捕捉を止めない。開き直しの後に CRI ログへの追記が再開する。どちらかが受理すれば `Accepted`。副が通常の sink（`owns_failure_state` が偽）なら、両方が失敗したときは従来どおり `Err` を返す
 - 理由: `Err` を返すと `LineSplitter` が捕捉を恒久的に止め、開き直しの後も再開しない。一方 `Ok` を返すと、どこにも保存されなかった行が `discarded_lines` に現れない。未受理の結果型（[log-sink-unaccepted.md](log-sink-unaccepted.md)）で両立させる。復旧までの出力は失われうる
-- 固定する試験: `cri2_4652_tee_returns_unaccepted_when_no_destination_accepts`・`cri2_4652_capture_resumes_after_both_outputs_failed_and_reopen`・`cri2_4652_unaccepted_lines_are_counted_and_capture_resumes_after_reopen`（`crates/supervisor/tests/control_reopen_log.rs`）
+- 固定する試験: `cri2_4652_tee_returns_unaccepted_when_no_destination_accepts`・`cri2_4652_capture_resumes_after_both_outputs_failed_and_reopen`（`crates/supervisor/src/logs/cri.rs`）、`cri2_4652_unaccepted_lines_are_counted_and_capture_resumes_after_reopen`（`crates/supervisor/tests/control_reopen_log.rs`）
 - 判断: 逆向き（[r4650772648](https://github.com/Fandhe-AI/fandhe-container/pull/4908#discussion_r4650772648)）。未受理として返す形は 2026-12-05 のオーナー判断（log-sink-unaccepted.md）
 
 ### D4. 新しいログの公開の時点

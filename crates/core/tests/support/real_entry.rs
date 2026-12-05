@@ -1,35 +1,23 @@
-//! rootless 系の結合試験（`rootless`・`rootless_file_owner`・`rootless_uid_mapping`）と `production_launcher` の
-//! rootfs 構築の共有部品（本体は `minimal_rootfs.rs`・`loader_deps.rs`。#2963）、および rootless 系が代役の init ではなく実エントリポイントを exec まで通すための共有部品（CORE-6・SEC-5・SEC-1・CORE-5・REPAIR-3・REPAIR-12。
-//! TASK-40.4 追補・#2012）。
+//! rootless 系の結合試験（`rootless`・`rootless_file_owner`・`rootless_uid_mapping`）・`production_launcher` の rootfs 構築と、
+//! 実エントリポイントを exec まで通すための共有部品（本体は `minimal_rootfs.rs`・`loader_deps.rs`。CORE-6・SEC-5・SEC-1・
+//! CORE-5・REPAIR-3・REPAIR-12・TASK-40.4）。
 //!
-//! # 背景
-//! 制限適用の証跡 `LaunchReady` が無い起動は exec の手前で fail-closed に拒否される（#1714）。そのため従来の
-//! rootless 系試験は、exec の代わりに中間プロセスやテストバイナリ自身でコンテナの振る舞いを演じていた。
-//! 本モジュールは試験バイナリ自身を rootfs の `/entry` へコピーして `--entry <mode>` で再入させる
-//! （実エントリポイント）ための部品を持つ。exec まで到達させるステージ列（`with_landlock` 入り）は本番 launcher が組む。
-//!
-//! # 本番 launcher 経由の部品（#2246）
-//! `rootless`・`rootless_file_owner`・`rootless_uid_mapping`（#2391）は本番 `ProductionLauncher` を通すため、launcher の組み立て
-//! （`rootless_launcher`）・単一スレッドへの戻りの待ち（`wait_single_thread`）・範囲写像の期待値
-//! （`helper_mappings`）・rootfs 構築（`install_entry`・`write_rootless_config`）をここに集約する。
-//! 本番 launcher 経由でも観測値は `/entry-report` のファイルで受ける（実エントリポイントの標準入出力は
-//! `/dev/null` へ置換されるため）。直接ステージ経路の部品（`entrypoint_from`・`landlock_ruleset`）は `seccomp` だけが使う。
-//!
-//! # 取り込み方
-//! 各テストのクレート直下（`#[cfg(target_os = "linux")]`）で `#[path = "support/real_entry.rs"] mod real_entry;`
-//! として取り込む。`tests/support/` には `main.rs` が無いため cargo の自動検出の対象にならない。
-//!
-//! # 契約
-//! - 実エントリポイントの標準入出力は `/dev/null` へ置換される（`StdioNulling::ALL`。本番 launcher と直接ステージ経路の両方）ため、観測値は pivot 後の
-//!   `/` 直下の報告ファイル（`/entry-report`。`key=value` 行。最終行は `done=1`）へ書き、ホスト側は
-//!   `<rootfs>/entry-report` として読む。rename は使わない（Landlock の REFER 権限に依存しないため）
+//! 制限適用の証跡 `LaunchReady` が無い起動は exec の手前で fail-closed に拒否されるため、試験バイナリ自身を rootfs の
+//! `/entry` へコピーして `--entry <mode>` で再入させる（実エントリポイント）。exec
+//! まで到達させるステージ列（`with_landlock` 入り）は本番 launcher が組む。
+//! - 本番 launcher 経由の部品: `rootless_launcher`・`wait_single_thread`（単一スレッドへの戻りの待ち）・
+//!   `helper_mappings`（範囲写像の期待値）・`install_entry`・`write_rootless_config`。直接ステージ経路の部品（`entrypoint_from`・
+//!   `landlock_ruleset`）は `seccomp` だけが使う
+//! - 取り込み方: 各テストのクレート直下（`#[cfg(target_os = "linux")]`）で `#[path = "support/real_entry.rs"] mod real_entry;`
+//! - 観測値: 実エントリポイントの標準入出力は `/dev/null` へ置換されるため、pivot 後の `/`
+//!   直下の報告ファイル（`/entry-report`。`key=value` 行。最終行は `done=1`）へ書き、ホスト側は `<rootfs>/entry-report`
+//!   として読む（rename は Landlock の REFER 権限に依存するため使わない）
 //! - Landlock の ABI 6 以上（Linux 6.12 以上）を要する。満たさない環境は検出の失敗で panic（失敗）にし、
-//!   検証せずに成功する分岐は持たない（ci.md「実機前提テスト」）
-//! - 失敗はすべて panic。待ちはすべて期限つき（REPAIR-5）で、外部入力（報告ファイル）の長さ・行数に上限を設ける
-//! - 実エントリポイントには寿命の上限を付ける（#2250・#2436・CORE-1・REPAIR-5）。`arm_entry_lifetime` が見張りスレッドを
-//!   起こし、上限（`process.env` の `ENTRY_LIFETIME_ENV`。無い・範囲外なら `ENTRY_LIFETIME_MAX_SECS`）に達したら
-//!   `EXIT_ENTRY_LIFETIME_EXPIRED` で自ら終わる。PID 1 が終わればカーネルが PID namespace ごと落とすため、ハーネスが
-//!   固まる・外から殺されてもホストに残るのは上限までになる。無期限にはしない（fail-closed）
+//!   検証せずに成功する分岐は持たない（ci.md「実機前提テスト」）。失敗はすべて panic で、
+//!   待ちはすべて期限つき（REPAIR-5）。報告ファイルの長さ・行数に上限を設ける
+//! - 寿命の上限（CORE-1・REPAIR-5）: `arm_entry_lifetime` が見張りスレッドを起こし、上限（`process.env` の `ENTRY_LIFETIME_ENV`。
+//!   無い・範囲外なら `ENTRY_LIFETIME_MAX_SECS`）に達したら `EXIT_ENTRY_LIFETIME_EXPIRED` で自ら終わる。PID 1 が終われば PID
+//!   namespace ごと落ちるため、外から殺されてもホストに残るのは上限までになる。無期限にはしない
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -49,7 +37,7 @@ use fandhe_container_core::rootless::{
 };
 use fandhe_container_core::traits::TraitError;
 
-/// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・REPAIR-12）。本モジュールを取り込む試験が
+/// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。本モジュールを取り込む試験が
 /// `real_entry::precondition` として使う（`production_launcher` の委譲 cgroup・範囲写像の検査と各 `main` の自己照合）。
 #[path = "precondition.rs"]
 pub mod precondition;
@@ -67,7 +55,7 @@ const REPORT_MAX_BYTES: u64 = 16 * 1024;
 const REPORT_MAX_LINES: usize = 128;
 
 /// rootfs 構築の共有部品（lstat を辿る mkdir・ローダと共有ライブラリのコピー）。crate をまたぐ本体は
-/// `minimal_rootfs.rs`（supervisor・cli も共有。#2963・REPAIR-1）で、ここは panic 契約の薄い包みを提供する。
+/// `minimal_rootfs.rs`（supervisor・cli も共有。REPAIR-1）で、ここは panic 契約の薄い包みを提供する。
 #[path = "minimal_rootfs.rs"]
 pub mod minimal_rootfs;
 
@@ -75,7 +63,7 @@ pub mod minimal_rootfs;
 pub use minimal_rootfs::loader_deps::elf_interp;
 
 /// `minimal_rootfs::mkdir` の panic 版。rootfs 構築の 4 本の試験（`production_launcher`・`rootless`・
-/// `rootless_file_owner`・`rootless_uid_mapping`）が共有する（#2324・SEC-2）。失敗は panic。
+/// `rootless_file_owner`・`rootless_uid_mapping`）が共有する（SEC-2）。失敗は panic。
 #[allow(dead_code)] // 取り込み元によっては使わない
 pub fn mkdir(path: &Path) {
     minimal_rootfs::mkdir(path).unwrap_or_else(|e| panic!("{e}"));
@@ -154,7 +142,7 @@ pub fn entrypoint_from(args: &[String], env: &[String]) -> Entrypoint {
 
 /// `root.readonly=false`・追加 mounts なしの config から、実カーネルの ABI を検出して Landlock ruleset を作る
 /// （fork 前に親が作る）。専用の `/dev` を pivot 前に載せるため `/dev/shm` を除く暗黙の許可を足す
-/// （`fork_exec_isolation` の `landlock-exec` と同じ。#1657）。
+/// （`fork_exec_isolation` の `landlock-exec` と同じ）。
 #[allow(dead_code)] // 直接ステージ経路を使う `seccomp` だけが使う（本番 launcher 経由の試験は使わない）
 pub fn landlock_ruleset() -> LandlockRuleset {
     let json = r#"{"ociVersion":"1.2.0","root":{"path":"rootfs","readonly":false},"mounts":[]}"#;
@@ -279,7 +267,7 @@ impl AuditSink for MemSink {
     }
 }
 
-/// rootless 系の試験が `start` へ渡す本番 `ProductionLauncher` を組む（CORE-6・SEC-5。#2246）。
+/// rootless 系の試験が `start` へ渡す本番 `ProductionLauncher` を組む（CORE-6・SEC-5）。
 /// `subordinate` が false なら `RootlessSingleId`（`0 <euid> 1`）、true なら `RootlessSubordinateIds`
 /// （`SubordinateIdSource::system(USER)`。`/etc/subuid`・`/etc/subgid` の範囲写像。`uidmap` が要る）。
 /// cgroup には参加させない（config に `linux.resources`・`cgroupsPath` が無いため `cgroup_join_source` 不要）。
@@ -330,7 +318,7 @@ pub fn wait_single_thread() {
 /// shadow-utils の subgid の第 1 欄はユーザー名か uid で、gid ではない）。
 #[allow(dead_code)] // 取り込み元によっては使わない
 pub fn helper_mappings(euid: u32, egid: u32) -> (IdMapSet, IdMapSet) {
-    // 前提（USER・helper・自ユーザーの行）の欠如は、回帰と見分けられる 1 行目で失敗させる（#2888）。
+    // 前提（USER・helper・自ユーザーの行）の欠如は、回帰と見分けられる 1 行目で失敗させる。
     precondition::require_subordinate_ids(euid);
     let name = std::env::var("USER").ok();
     let owner = SubIdOwner::new(euid, name).expect("subid owner");
@@ -346,7 +334,7 @@ pub fn helper_mappings(euid: u32, egid: u32) -> (IdMapSet, IdMapSet) {
     )
 }
 
-/// 実エントリポイントの寿命の上限（秒）を渡す `process.env` のキー（#2250・#2436・CORE-1・REPAIR-5）。
+/// 実エントリポイントの寿命の上限（秒）を渡す `process.env` のキー（CORE-1・REPAIR-5）。
 /// 値は試験自身が bundle の config に書く（`lifetime_env`）。
 #[allow(dead_code)] // production_launcher・seccomp は使わない
 pub const ENTRY_LIFETIME_ENV: &str = "FANDHE_CONTAINER_TEST_ENTRY_LIFETIME_SECS";

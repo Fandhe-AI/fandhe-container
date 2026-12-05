@@ -1,36 +1,31 @@
-//! ファイルベース `StateStore` の結合試験（TASK-31.3・OCI-5・CRI-7。TASK-157.9・SUP-1・REPAIR-5）。
+//! ファイルベース `StateStore` の結合試験（TASK-31.3・OCI-5・CRI-7・TASK-157.9・SUP-1・REPAIR-5）。
 //!
-//! 公開 API（`FileStateStore`・`StateRoot`・`StateStore`）だけを crate の外から呼び、
-//! 別プロセスとの状態共有・ファイルロックによる排他・再起動（再 open）後の永続性・破損回復を
-//! 具体値で確かめる。別プロセスはこのテストバイナリ自身を `--exact` で再実行して用意する
-//! （追加依存なし）。子プロセスの待機には上限時間を設ける（REPAIR-5）。root 不要で既定の
-//! テスト集合で動く。
-//!
-//! ストアを使う試験は Linux 限定の `linux` モジュールに置く。Windows ホストの `open` は設計上の恒久拒否
-//! （`FailedPrecondition`。#2428 の案 C・#4332。`state_store` のモジュール doc「対応プラットフォーム」）で、
-//! 何も作らない fail-closed の挙動を `oci5_4332_open_is_rejected_by_design_on_windows_host` で照合する（CLI-1）。
-//!
-//! TASK-157.9（#1069）: CLI 役（親）と supervisor 役（子プロセス）が同じ ID の `state.json` へ同時に
-//! 書いても破損・lost update がないこと、別プロセスが `@lock` を保持している間の書き込みが期限で
-//! `TIMEOUT` になることを照合する。
-//!
-//! #2001（OCI-5・REPAIR-5）: 子プロセスの stderr はファイルへ捕捉し、子が失敗・期限超過したときは
-//! 親の失敗メッセージへ含める（CI で子の panic 理由が読めず間欠失敗の原因が追えなかったため）。
-//! 複数プロセスが競う試験では、書き込みの間で短く譲る。ロック取得は 5ms 間隔の期限付きポーリングで
-//! 待ち順の公平性がなく、間を空けず取り直す側がいると他プロセスが `STATE_LOCK_TIMEOUT` まで飢えうる。
-//!
-//! #2214（OCI-5・SUP-1・REPAIR-5）: 同一 ID 試験の「親が子の途中値を観測する」重なりは、sleep の長さでなく
-//! 段階的な同期で必ず作る。子は途中の `SAME_ID_CHECKPOINT` 回で止まり、親が途中値を観測して
-//! resume マーカーを書いてから残りを再開する。
+//! 公開 API（`FileStateStore`・`StateRoot`・`StateStore`）だけを crate の外から呼び、別プロセスとの状態共有・
+//! ファイルロックによる排他・再起動（再 open）後の永続性・破損回復を具体値で確かめる。
+//! 別プロセスはこのテストバイナリ自身を `--exact` で再実行して用意する（追加依存なし）。
+//! 子プロセスの待機には上限時間を設ける（REPAIR-5）。root 不要で既定のテスト集合で動く。
+//! - ストアを使う試験は Linux 限定の `linux` モジュールに置く。Windows ホストの `open`
+//!   は設計上の恒久拒否（`FailedPrecondition`。`state_store` のモジュール doc「対応プラットフォーム」）で、
+//!   何も作らない fail-closed の挙動を `oci5_4332_open_is_rejected_by_design_on_windows_host` で照合する（CLI-1）
+//! - TASK-157.9: CLI 役（親）と supervisor 役（子プロセス）が同じ ID の `state.json` へ同時に書いても破損・lost update
+//!   がないこと、別プロセスが `@lock` を保持している間の書き込みが期限で `TIMEOUT` になることを照合する
+//! - 子プロセスの stderr はファイルへ捕捉し、子が失敗・期限超過したときは親の失敗メッセージへ含める（子の
+//!   panic 理由が読めないと間欠失敗の原因が追えないため）。
+//!   複数プロセスが競う試験では書き込みの間で短く譲る（ロック取得は 5ms
+//!   間隔の期限付きポーリングで待ち順の公平性がなく、間を空けず取り直す側がいると他プロセスが
+//!   `STATE_LOCK_TIMEOUT` まで飢えうる）
+//! - 同一 ID 試験の「親が子の途中値を観測する」重なりは、sleep の長さでなく段階的な同期で必ず作る（OCI-5・
+//!   SUP-1）。子は途中の `SAME_ID_CHECKPOINT` 回で止まり、親が途中値を観測して resume
+//!   マーカーを書いてから残りを再開する
 
 #[path = "support/reap.rs"]
 mod reap;
 
-// 試験専用の一時領域（排他作成の `ScratchDir`。#3434・REPAIR-12）。macOS / Windows の試験でも使う。
+// 試験専用の一時領域（排他作成の `ScratchDir`。REPAIR-12）。macOS / Windows の試験でも使う。
 #[path = "support/scratch_root.rs"]
 mod scratch_root;
 
-/// OCI-7・REPAIR-1（#4776）: 公開定数 `CRI_IMAGE_STORE_SUBDIR` を crate の外から使うと、状態ルート直下の
+/// OCI-7・REPAIR-1: 公開定数 `CRI_IMAGE_STORE_SUBDIR` を crate の外から使うと、状態ルート直下の
 /// `.cri/images`（plugin-cri の pull・在庫と CLI の `--image-root` の既定が共有する位置）になる。3 OS で同じ値。
 #[test]
 fn oci7_4776_cri_image_store_subdir_joins_under_state_root() {
@@ -59,14 +54,14 @@ fn oci5_open_works_on_macos() {
     );
 }
 
-/// OCI-5・SEC-4・WIN-1・CLI-1（#4332）: Windows ホストでは状態ルートを作らずに `FailedPrecondition` で
-/// 設計上の恒久拒否をする（#2428 の案 C）。
+/// OCI-5・SEC-4・WIN-1・CLI-1: Windows ホストでは状態ルートを作らずに `FailedPrecondition` で
+/// 設計上の恒久拒否をする。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn oci5_4332_open_is_rejected_by_design_on_windows_host() {
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
     use fandhe_container_core::traits::ErrorCode;
-    // 作られないことを照合するため、排他作成の `ScratchDir` の下の存在しない子を渡す（#3434・REPAIR-12）。
+    // 作られないことを照合するため、排他作成の `ScratchDir` の下の存在しない子を渡す（REPAIR-12）。
     let scratch = scratch_root::ScratchDir::new(
         "fandhe-state-it-nolinux",
         std::time::Duration::from_secs(10),
@@ -110,7 +105,7 @@ mod linux {
     const CHILDREN: u32 = 3;
     const PER_CHILD: u32 = 8;
     /// 複数プロセスが競う試験で、書き込みの間に譲る時間。ロック待ちは 5ms 間隔のポーリングで公平性がなく、
-    /// 譲らないと解放直後に自分で取り直し、他プロセスが `STATE_LOCK_TIMEOUT`（5 秒）まで待たされうる（#2001）。
+    /// 譲らないと解放直後に自分で取り直し、他プロセスが `STATE_LOCK_TIMEOUT`（5 秒）まで待たされうる。
     const WRITE_YIELD: Duration = Duration::from_millis(3);
     const CHILD_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -121,7 +116,7 @@ mod linux {
 
     /// テスト用一時ディレクトリ（drop で削除）。
     ///
-    /// 状態ルートは `ScratchDir` の子にする（親は共有 flock を持つため親を渡さない）。#3434・REPAIR-12。
+    /// 状態ルートは `ScratchDir` の子にする（親は共有 flock を持つため親を渡さない）。REPAIR-12。
     struct TmpDir(
         PathBuf,
         #[allow(dead_code)] // drop で後始末するための guard（#3434・REPAIR-12）。
@@ -155,7 +150,7 @@ mod linux {
     struct Worker {
         child: Child,
         log: PathBuf,
-        /// ログの置き場（予測できる名前の先行削除をやめた排他作成の親。drop で消える）。#3434・REPAIR-12。
+        /// ログの置き場（予測できる名前の先行削除をやめた排他作成の親。drop で消える）。REPAIR-12。
         _scratch: crate::scratch_root::ScratchDir,
     }
 
@@ -288,7 +283,7 @@ mod linux {
     }
 
     /// 子プロセスを上限時間つきで待つ。超過したら kill して失敗させる（ハング検出。REPAIR-5）。
-    /// 失敗時は子の出力（panic の理由）を親の失敗メッセージへ含める（#2001）。
+    /// 失敗時は子の出力（panic の理由）を親の失敗メッセージへ含める。
     fn wait_with_deadline(mut child: Worker) {
         let deadline = Instant::now() + CHILD_DEADLINE;
         loop {
@@ -353,7 +348,7 @@ mod linux {
     const SAMEID_READY_ENV: &str = "FANDHE_STATE_IT_SAMEID_READY";
     /// 親が開始合図を出すマーカーのパス。子はこれが現れるまで更新を始めない。
     const SAMEID_GO_ENV: &str = "FANDHE_STATE_IT_SAMEID_GO";
-    /// 親が再開合図を出すマーカーのパス。子は `SAME_ID_CHECKPOINT` 回書いた後これが現れるまで止まる（#2214）。
+    /// 親が再開合図を出すマーカーのパス。子は `SAME_ID_CHECKPOINT` 回書いた後これが現れるまで止まる。
     const SAMEID_RESUME_ENV: &str = "FANDHE_STATE_IT_SAMEID_RESUME";
     const SAMEID_CHILD_TEST: &str = "linux::child_supervisor_updates_same_id";
     const HOLD_ROOT_ENV: &str = "FANDHE_STATE_IT_HOLD_ROOT";
@@ -361,7 +356,7 @@ mod linux {
     const HOLD_CHILD_TEST: &str = "linux::child_holds_state_lock";
     /// 同一 ID への書き込み回数（親子それぞれ）。
     const SAME_ID_WRITES: u32 = 30;
-    /// 子がいったん止まる書き込み回数（#2214）。親は止まった子の途中値（この値）を必ず観測できる。
+    /// 子がいったん止まる書き込み回数。親は止まった子の途中値（この値）を必ず観測できる。
     const SAME_ID_CHECKPOINT: u32 = SAME_ID_WRITES / 2;
     const _: () = assert!(SAME_ID_CHECKPOINT > 0 && SAME_ID_CHECKPOINT < SAME_ID_WRITES);
     /// `FAILED_PRECONDITION`（後着負け）での取り直し再試行の上限（REPAIR-5: 無限ループにしない）。
@@ -425,7 +420,7 @@ mod linux {
             });
             // supervisor の監視ループ間隔を模して短く譲り、親の更新と時間的に重ねる。
             std::thread::sleep(WRITE_YIELD);
-            // 途中値で止まり、親が観測して再開合図を出すまで待つ。重なりを時間でなく合図で作る（#2214）。
+            // 途中値で止まり、親が観測して再開合図を出すまで待つ。重なりを時間でなく合図で作る。
             if i == SAME_ID_CHECKPOINT {
                 wait_for_marker(&resume, "resume marker");
             }
@@ -434,7 +429,7 @@ mod linux {
 
     /// SUP-1・OCI-5・TASK-157.9: CLI 役（親）と supervisor 役（子プロセス）が同じ ID へ同時に書いても、
     /// `@lock` で直列化され、部分書き込み・lost update・一時ファイルの残骸がない。
-    /// 重なりは合図で作る（#2214）: 子は `SAME_ID_CHECKPOINT` 回で止まり、親が途中値を観測して
+    /// 重なりは合図で作る: 子は `SAME_ID_CHECKPOINT` 回で止まり、親が途中値を観測して
     /// resume を書くと再開する。
     #[test]
     fn sup1_task157_9_cli_and_supervisor_writes_to_same_id_are_serialized() {

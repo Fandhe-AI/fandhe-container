@@ -1,43 +1,23 @@
 //! rootless の userns 展開が作る subuid 所有の rootfs の木を、core が回収・削除できることの結合試験
-//! （OCI-7・OCI-5・SEC-5・CORE-6・REPAIR-5・#2540）。
+//! （OCI-7・OCI-5・SEC-5・CORE-6・REPAIR-5）。
 //!
-//! 展開器の役の子プロセス（本試験バイナリを `--populate <dir>` で再実行）が、user namespace
-//! （コンテナ 0 → 自 euid、1.. → subuid 範囲。`SubordinateIdSource` の写像を `newuidmap` 経由で書く）の中で
-//! `chown(1, 1)`・mode 0555 の木を作る。この木はホストの実効 uid では `chmod`・`unlink` が `EPERM` になる。
-//! 続けて本番の `create_with_image` / `delete_with_options` / `reap_stale_unpacks_with` が次の経路で木を
-//! 消せることを、権限なし（`HostEffectiveIds`）で消せず・権限あり（`SubordinateIds`）で消せる対で確かめる。
+//! 展開器の役の子（本試験バイナリを `--populate <dir>` で再実行）が、user namespace（コンテナ 0 → 自 euid、1.. → subuid
+//! 範囲。`newuidmap` 経由）の中で `chown(1, 1)`・mode 0555 の木を作る。この木はホストの実効 uid では `chmod`・`unlink` が
+//! `EPERM` になる。本番の `create_with_image` / `delete_with_options` / `reap_stale_unpacks_with` が、権限なし（`HostEffectiveIds`）
+//! では消せず権限あり（`SubordinateIds`）で消せる対を確かめる。
 //!
-//! # シナリオ（成功時に `rootless_image_rootfs_remove: scenario <x> verified` を出す）
-//! - `a`: 記録が subordinate の木は、権限なしの delete が木に触れず `image_rootfs_remove` の失敗を記録して残す
-//! - `b`: 権限ありの delete が木を消す（`image_rootfs_remove` 成功 1 件）
-//! - `c`: 公開済みで状態の無い subuid 所有の木（`a` の残り）を、次の `create_with_image` が userns の中で
-//!   孤児として回収する（`image_rootfs_orphan_reap` 成功 1 件）
-//! - `d`: 展開途中の subuid 所有の木は、権限なしの回収が失敗として残し、権限ありの回収が消す
-//! - `d2`: 最上位自身が subuid 所有・mode 0700 の展開途中の木（ホストの uid ではロック用に開けない）を、
-//!   権限なしは `LockError` で残し、権限ありは userns の中でロック・同一性確認・削除まで行って回収する
-//! - `e`: 展開に失敗した create の後始末（`image_rootfs_cleanup`）が、権限ありなら subuid 所有の木を消す
-//! - `f`: core 専有のラッパー（実効 uid 所有）の下の子が subuid 所有・mode 0700 の展開途中の木（#2635）。
-//!   ラッパーの所有者が崩れないので `Unverified` にならず、権限なしは失敗として残し、権限ありは回収する。
-//!   rootful でイメージが所有者を変える場合の実機確認〔root 版〕は CI で回さない（#1621）
-//! - `g`: イメージの `./` が subuid 所有・mode 0700（rootless の展開器が最上位を chown する）で、権限なし
-//!   （`HostEffectiveIds`）の create は seal で明示エラーにして拒否する。後始末もホストでは消せず、残った
-//!   ラッパーは権限ありの回収が消す（#2690。暗黙に userns へ昇格しない）
-//! - `h`: 同じ構成で権限あり（`SubordinateIds`）の create は、印の書き込みと最終の名前への改名を userns の中で
-//!   行って成功し、最上位の mode が元（0700）に戻っている。delete が木を消す（#2690）
-//! - `i2`: 公開済みで状態の無い、最上位が subuid 所有・mode 0700 の木（公開後・状態作成前のクラッシュの跡を、
-//!   状態の削除で再現）を、確かめられない場合は残して `AlreadyExists` で拒否する（#2769。fail-closed）。
-//!   権限なし（`HostEffectiveIds`）は昇格せず残し、別の状態ルートのストアは `ForeignStateRoot` として残し、
-//!   印の無い 0700・subuid 所有のディレクトリも残す
-//! - `i`: 同じ残骸を、元のストアと権限あり（`SubordinateIds`）の次の create が userns の中で孤児と確かめて
-//!   回収し、`AlreadyExists` で止まらずに新しい木を公開する（#2769。`image_rootfs_orphan_reap` 成功 1 件）
-//! - `h2`: 同じ構成で最上位が mode 0555 のとき、mode が 0555 に戻り、ホストから読める印が実効 uid 所有・
-//!   0400・nlink 1 で残る（孤児の回収の厳格照合と整合。#2690）
-//!
-//! # 実機前提テストとしての分離
-//! `harness = false` の単一スレッド `main`（fork と `CLONE_NEWUSER` の前提）。非特権 user namespace を許可する
-//! ホストと、`uidmap`（setuid の `newuidmap` / `newgidmap`）・自分の subuid / subgid の行が要る。
-//! `-- --ignored` 指定時のみ実行し、未指定時は「ignored」を出力して成功終了する（ci.md「実機前提テスト」）。
-//! 実行された場合は前提の欠落を含むあらゆる失敗を失敗として扱う。root では実行しない。
+//! # シナリオ（成功時に `rootless_image_rootfs_remove: scenario <x> verified` を出す。各照合は `run` の各冒頭のコメント）
+//! - `a`・`b`: 記録が subordinate の木の delete（権限なしは残して `image_rootfs_remove` の失敗を記録・権限ありは消す）
+//! - `c`・`i2`・`i`: 公開済みで状態の無い木の孤児回収。確かめられないものは残して `AlreadyExists`
+//!   で拒否する（fail-closed）
+//! - `d`・`d2`・`f`: 展開途中の木の回収（`d2` は最上位自身が subuid 所有・0700 で、権限なしは `LockError`）
+//! - `e`: 展開に失敗した create の後始末（`image_rootfs_cleanup`）
+//! - `g`・`h`・`h2`: イメージの `./` が subuid 所有の create（権限なしは seal で拒否・権限ありは userns
+//!   の中で改名して成功）
+//! - 実機前提: `harness = false` の単一スレッド `main`（fork と `CLONE_NEWUSER` の前提）。非特権 user namespace
+//!   を許可するホストと、`uidmap`（setuid の `newuidmap` / `newgidmap`）・自分の subuid / subgid の行が要る。root
+//!   では実行しない。`-- --ignored` 指定時のみ実行し、未指定時は「ignored」
+//!   を出力して成功終了する（ci.md「実機前提テスト」）。前提の欠落を含むあらゆる失敗を失敗として扱う。
 
 #[path = "support/reap.rs"]
 mod reap;
@@ -47,7 +27,7 @@ fn main() {
     println!("rootless_image_rootfs_remove: Linux only, not applicable on this OS");
 }
 
-// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（#2888・REPAIR-12）。
+// 前提欠如を `PRECONDITION FAILED` の 1 行目で失敗させる共有部品（REPAIR-12）。
 #[cfg(target_os = "linux")]
 #[path = "support/precondition.rs"]
 mod precondition;
@@ -465,11 +445,11 @@ mod linux {
     }
 
     pub fn run() {
-        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を panic でも消す（#2887）。
+        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を panic でも消す。
         let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
         let euid = euid();
         assert_ne!(euid, 0, "this test must run as a non-root user");
-        // 前提（`USER`・`uidmap`・subuid / subgid の自ユーザー行）の欠如は回帰と見分けられる 1 行目で失敗させる（#2888）。
+        // 前提（`USER`・`uidmap`・subuid / subgid の自ユーザー行）の欠如は回帰と見分けられる 1 行目で失敗させる。
         crate::precondition::require_subordinate_ids(euid);
         let sub = ImageRootfsPrivilege::SubordinateIds(source());
         let host = ImageRootfsPrivilege::HostEffectiveIds;
@@ -502,7 +482,8 @@ mod linux {
         assert!(sb.rootfs().join("sub/f").is_file());
         println!("rootless_image_rootfs_remove: scenario a verified");
 
-        // c: 状態の無い subuid 所有の公開済みの木を、次の create が userns の中で孤児として回収する。
+        // c: 状態の無い subuid 所有の公開済みの木（a の残り）を、次の create が userns の中で孤児として回収する
+        // （`image_rootfs_orphan_reap` 成功 1 件）。
         let rec = OpRecorder::new();
         create(&sb, &store, &rec, &sub, false).expect("create reclaims the orphan");
         assert_eq!(counts(&rec, "image_rootfs_orphan_reap"), (1, 0));
@@ -519,7 +500,7 @@ mod linux {
         drop(store);
         drop(sb);
 
-        // d: 展開途中の subuid 所有の木。
+        // d: 展開途中の subuid 所有の木。権限なしの回収は失敗として残し、権限ありの回収が消す。
         let sb = Sandbox::new("d");
         let staging = sb.bundle().join(".fandhe-unpack-1-1");
         std::fs::create_dir(&staging).expect("staging");
@@ -542,6 +523,7 @@ mod linux {
         drop(sb);
 
         // d2: 最上位自身が subuid 所有・mode 0700 の展開途中の木（ホストの uid ではロック用に開けない）。
+        // 権限なしは `LockError` で残し、権限ありは userns の中でロック・同一性確認・削除まで行って回収する。
         // 権限なしは LockError で残し、権限ありは userns の中でロック・同一性確認・削除まで行う。
         let sb = Sandbox::new("d2");
         let staging = sb.bundle().join(".fandhe-unpack-2-1");
@@ -563,7 +545,8 @@ mod linux {
         println!("rootless_image_rootfs_remove: scenario d2 verified");
         drop(sb);
 
-        // f: core 専有のラッパー（実効 uid 所有・0700）の下の子が subuid 所有・mode 0700 の展開途中の木（#2635）。
+        // f: core 専有のラッパー（実効 uid 所有・0700）の下の子が subuid 所有・mode 0700 の展開途中の木。
+        // rootful でイメージが所有者を変える場合の実機確認〔root 版〕は CI で回さない（#1621）。
         // ラッパーの所有者は崩れないので `Unverified` にならず、権限なしは削除の失敗として残し、権限ありは
         // 通常の経路（ホストでラッパーを開いてロックし、userns の中で消す）で回収する。
         let sb = Sandbox::new("f");
@@ -593,7 +576,8 @@ mod linux {
         println!("rootless_image_rootfs_remove: scenario f verified");
         drop(sb);
 
-        // g: イメージの `./` が subuid 所有・mode 0700。権限なしは seal で明示エラーにして拒否する（#2690）。
+        // g: イメージの `./` が subuid 所有・mode 0700（rootless の展開器が最上位を chown する）。権限なしは seal で
+        // 明示エラーにして拒否する（暗黙に userns へ昇格しない）。残ったラッパーは権限ありの回収が消す。
         let sb = Sandbox::new("g");
         let store = sb.store();
         let rec = OpRecorder::new();
@@ -628,7 +612,8 @@ mod linux {
         drop(store);
         drop(sb);
 
-        // h: 同じ構成で権限あり。印の書き込みと改名が userns の中で行われて成功する（#2690）。
+        // h: 同じ構成で権限あり。印の書き込みと最終の名前への改名が userns の中で行われて成功し、最上位の mode が
+        // 元（0700）に戻っている。delete が木を消す。
         let sb = Sandbox::new("h");
         let store = sb.store();
         let rec = OpRecorder::new();
@@ -686,7 +671,11 @@ mod linux {
         drop(store);
         drop(sb);
 
-        // i2: 公開済みで状態の無い 0700・subuid 所有の木。確かめられないものは残して AlreadyExists で拒否する。
+        // i2: 公開済みで状態の無い 0700・subuid 所有の木（公開後・状態作成前のクラッシュの跡を、
+        // 状態の削除で再現）。確かめられない
+        // ものは残して AlreadyExists で拒否する（fail-closed）。
+        // 権限なしは昇格せず残し、別の状態ルートのストアは `ForeignStateRoot` として
+        // 残し、印の無い 0700・subuid 所有のディレクトリも残す。
         let sb = Sandbox::new("i");
         let store = sb.store();
         let tree = make_published_orphan(&sb, &store, &sub);
@@ -732,7 +721,8 @@ mod linux {
         drop(sb2);
         println!("rootless_image_rootfs_remove: scenario i2 verified");
 
-        // i: 同じ残骸を、元のストアと権限ありの次の create が孤児と確かめて回収し、新しい木を公開する。
+        // i: 同じ残骸を、元のストアと権限ありの次の create が孤児と確かめて回収し（`image_rootfs_orphan_reap` 成功 1 件）、
+        // `AlreadyExists` で止まらずに新しい木を公開する。
         let rec = OpRecorder::new();
         create_rooted(&sb, &store, &rec, &sub, false, Some(0o700))
             .expect("create reclaims the 0700 orphan");

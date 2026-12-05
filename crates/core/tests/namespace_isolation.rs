@@ -1,35 +1,25 @@
-//! namespace 分離の実証テスト（CORE-1・TASK-28.1・#145）。
+//! namespace 分離の実証テスト（CORE-1・TASK-28.1）。
 //!
-//! TASK-27 で実装済みの分離フロー（`fandhe_container_core::exec` の `isolate` →
-//! `MountIsolation::establish` → `prepare_rootfs` → `pivot_root`）を 1 つのコンテナプロセスで通しで実行し、
-//! 分離後のコンテナ側から (a) ホストのプロセスが見えない・(b) hostname が独自・(c) rootfs が独自、の
-//! 3 点を具体値で確認する。あわせて、コンテナの namespace がホストのものと別であることを
-//! `/proc/self/ns/*` の識別子で照合し、ホスト側から見て hostname・ファイルシステムが無傷であることを事後確認する。
-//! 個別検証の `unshare_isolation`（TASK-27.2。PID・hostname）・`pivot_root_isolation`（TASK-27.3。rootfs）とは
-//! 別に、3 点をホスト視点の照合つきで通す統合の実証として置く（既存 2 本は変更しない）。
+//! 分離フロー（TASK-27。`fandhe_container_core::exec` の `isolate` → `MountIsolation::establish` → `prepare_rootfs` → `pivot_root`）
+//! を 1 つのコンテナプロセスで通し、分離後のコンテナ側から (a) ホストのプロセスが見えない・(b) hostname が
+//! 独自・(c) rootfs が独自、の 3 点を具体値で確認し、`/proc/self/ns/*` の識別子でホストと別の namespace で
+//! あることと、ホスト側の hostname・ファイルシステムが無傷であることも照合する。
+//! `unshare_isolation`（TASK-27.2）・`pivot_root_isolation`（TASK-27.3）の統合版。
 //!
-//! # 3 段構成
+//! # 3 段構成（すべての子待機にタイムアウト。REPAIR-5）
 //! - host 段（`--ignored`。分離しない）: 一時 rootfs を作り、ホストの hostname・namespace 識別子を記録して
 //!   `--launcher` を起動する。終了後にホスト側の不変を照合する
-//! - launcher 段（`--launcher`）: 分離（User 〔非 root のみ〕/ Pid / Mount / Uts / Ipc・hostname 設定）して
-//!   `--container` を起動する。分離後の最初の子なので新しい PID namespace の PID 1 になる
+//! - launcher 段（`--launcher`）: 分離（User〔非 root のみ〕/ Pid / Mount / Uts / Ipc・hostname 設定）して
+//!   `--container` を起動する（新しい PID namespace の PID 1）
 //! - container 段（`--container`）: pivot_root 後に 3 点と namespace の独立を照合する
 //!
-//! すべての子待機にタイムアウトを設ける（REPAIR-5）。
-//!
 //! # 実機前提テストとしての分離
-//! libtest はテストをスレッドで実行し、マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` になるため
-//! `harness = false` の単一スレッド `main` で動かす（`Cargo.toml` の `[[test]]`）。実行には root もしくは
-//! 非特権 user namespace を許可するホストが必要（AppArmor の
-//! `kernel.apparmor_restrict_unprivileged_userns=1` 等の環境では `PermissionDenied` になる）。
-//! GitHub ホステッド runner で保証できないため、`-- --ignored` 指定時のみ実行して既定のテスト集合から
-//! 分離している（ci.md「実機前提テスト」）。実行された場合は分離の拒否を含めあらゆる失敗を失敗として扱い、
-//! 検証せずに成功終了する分岐は持たない。非 Linux では `exec` モジュール自体がビルド対象外
-//! （OS 非該当であり skip ではない）。
-//!
-//! # 未実装（別 Issue）
-//! 「コンテナ 0 個時点のデーモンレス確認」は #146（TASK-28.2・CORE-1）が本ファイルへ追加する予定で、
-//! 現時点では未実装。追加時は `linux::run` から呼ぶシナリオ関数として並べる。
+//! `harness = false` の単一スレッド `main`（マルチスレッドからの `CLONE_NEWUSER` は `EINVAL`。`Cargo.toml` の `[[test]]`）。
+//! root もしくは非特権 user namespace を許可するホストが必要（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1`
+//! 等では `PermissionDenied`）。GitHub ホステッド runner で保証できないため `-- --ignored` 指定時のみ実行する
+//! （ci.md「実機前提テスト」）。分離の拒否を含む失敗はすべて失敗として扱い、検証せず成功終了しない。
+//! 非 Linux では `exec` モジュール自体がビルド対象外（OS 非該当であり skip ではない）。
+//! 未実装: 「コンテナ 0 個時点のデーモンレス確認」は #146（TASK-28.2・CORE-1）が追加する（`linux::run` から呼ぶ）。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

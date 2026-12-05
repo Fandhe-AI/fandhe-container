@@ -1,18 +1,17 @@
-//! rootfs へ実行ファイル・共有ライブラリを写すファイルコピーの共有部品（#3041・REPAIR-1・REPAIR-12・SEC-2）。
+//! rootfs へ実行ファイル・共有ライブラリを写すファイルコピーの共有部品（REPAIR-1・REPAIR-12・SEC-2）。
 //!
-//! 利用元は core の `minimal_rootfs.rs`（core・supervisor・cli の実機前提試験）と
-//! `benches/src/startup_latency/bundle.rs`。どちらも `#[path]` で取り込む。以前は benches だけが `create_new` で書き、
-//! 試験側は `std::fs::copy`（宛先の symlink を辿って指す先へ書く）で、方式が 2 系統に割れていた。強い方へ統一する。
+//! 利用元は core の `minimal_rootfs.rs`（core・supervisor・cli の実機前提試験）と `benches/src/startup_latency/bundle.rs`。どちらも
+//! `#[path]` で取り込む。
 //!
 //! # 契約
 //! - 宛先は `create_new`（O_CREAT|O_EXCL）・mode 0755 で開く。既存の通常ファイル・symlink（dangling を含む）があれば
 //!   `ErrorKind::AlreadyExists` で失敗し、symlink は辿らない（指す先を作らず変更しない）
-//! - エラーは `std::io::Error` のまま返し、パスも文脈も載せない。整形は取り込み元が行う
-//!   （benches は `ErrorKind` だけを出す契約、試験側はパスつきの文言）
+//! - エラーは `std::io::Error` のまま返し、パスも文脈も載せない。整形は取り込み元が行う（benches は `ErrorKind`
+//!   だけを出す契約、試験側はパスつきの文言）
 //!
 //! # 置き場所の判断
-//! 解析専用の `loader_deps.rs` にはファイル操作を入れず別ファイルにした。std のみに依存し、
-//! `fandhe_container_*` は use しない。補助 crate は依存追加が要るため採らない（前例は `scratch_root.rs`）。
+//! 解析専用の `loader_deps.rs` にはファイル操作を入れず別ファイルにした。std のみに依存し、`fandhe_container_*` は use
+//! しない。補助 crate は依存追加が要るため採らない（前例は `scratch_root.rs`）。
 //! 単体試験は取り込み先ごとの重複実行を避け、benches の lib（`bundle.rs`）に置く。
 
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};

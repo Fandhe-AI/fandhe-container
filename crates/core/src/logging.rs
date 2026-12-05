@@ -6,9 +6,13 @@
 //!
 //! # 位置づけと呼び出し元
 //!
-//! 本モジュールは型と書き出しの仕組みだけを持つ。`audit_log` の `AuditLineDto`（#3115）・`audit_write_failure` の行（#3209）と `observability` の op_stats は移行済み。
-//! core 内の既存出力の移行は完了している。cli の stderr のエラー行・警告行は serde を持たない cli 向けの [`LogFields`] 経由で移行済み（#3120。event は `cli_error` ほか）。
-//! `legacy_tiocsti` の警告行は移行済み（#3117）。`oci_runtime::error` の OCI エラー行も移行済み（#3118。`level` = `error`・`event` = `oci_runtime_error`）。`plugin_discovery` の PATH 警告行も移行済み（#3119。level `warn`・event `plugin_path_candidate`）。`observability` の op_stats の行も移行済み（#3116）。
+//! 本モジュールは型と書き出しの仕組みだけを持つ。core 内の既存出力は、この型を使う。
+//! - `audit_log` の `AuditLineDto`・`audit_write_failure` の行、`observability` の op_stats の行
+//! - `legacy_tiocsti` の警告行
+//! - `oci_runtime::error` の OCI エラー行（`level` = `error`・`event` = `oci_runtime_error`）
+//! - `plugin_discovery` の PATH 警告行（`level` = `warn`・`event` = `plugin_path_candidate`）
+//!
+//! cli の stderr のエラー行・警告行（event は `cli_error` ほか）は、serde を持たない cli 向けの [`LogFields`] 経由で出す。
 //!
 //! # 確定した設計判断
 //!
@@ -17,22 +21,22 @@
 //!   `{"event":...,<本体>}`（監査・op_stats）と level ありの行
 //!   `{"level":...,"event":...,<本体>}`（legacy_tiocsti）の両方を同じバイト列で出せる。
 //! - **タイムスタンプは封筒に入れない**: 監査は本体に `ts_sec` / `ts_nsec` を持ち、op_stats は
-//!   持たない。共通の ts は持たせない（#3114 の判断 (a)）。
+//!   持たない。共通の ts は持たせない。
 //! - **行長の上限**: [`MAX_LOG_LINE_BYTES`]。超えた行は何も書かずにエラーにする（REPAIR-5）。
 //! - **1 行の保証**: serde_json の compact 出力は 0x20 未満の文字をすべてエスケープする。
 //!   そのうえで LF / CR のバイトが無いことを防御として確かめ、末尾に LF をちょうど 1 つ付け、
 //!   `write_all` 1 回で書く。オブジェクトでない本体は flatten が失敗し `Encode` になる。
 //! - **予約キー**: 本体は `level` / `event` を持たない契約とする。持つと重複キーになる
-//!   （検出は各 DTO の試験の責務。監査は file_writer の試験で検出済み〔#3115〕、op_stats は `observability` の試験で照合済み〔#3116〕、OCI エラー行は `oci_runtime::error` の試験で照合済み〔#3118〕、移行は完了。3 系統の横断照合は `err4_cross_check`・#3122）。
+//!   （検出は各 DTO の試験の責務。3 系統〔監査・op_stats・OCI エラー行〕の横断照合は `err4_cross_check`）。
 //! - **表示を乱す文字**（Cf・Zl・Zp 等）の置換は封筒の責務ではなく、各本体が前処理する。
 //! - 資格情報・ホストの機密値をフィールドに入れない。出力先の権限は呼び出し元が決める。
 //!
 //! # 依存方向の制約
 //!
 //! `io`（観測ログ）と `plugin` は core より下の層にあるため本型を使えない。core への辺を足す
-//! ことはオーナーの承認事項である。cli は core への既存の辺で本型を使う（#3120）。
+//! ことはオーナーの承認事項である。cli は core への既存の辺で本型を使う。
 //! io・plugin は辺を足さず、plugin 配下の共有検査器 `tests/support/json_lines_contract.rs` を
-//! 試験で取り込んで同じ形式を保つ（#3114 の判断 (f)・#3122）。
+//! 試験で取り込んで同じ形式を保つ。
 
 use std::fmt;
 use std::io::Write;
@@ -216,7 +220,7 @@ const LOG_FIELD_KEY_MAX_LEN: usize = 64;
 ///
 /// cli は `serde` を直接依存に持たないため、`#[derive(Serialize)]` の DTO を作れない。
 /// その呼び出し側が [`LogLine`] の本体を渡すための汎用の形で、cli の語彙は core へ持ち込まない。
-/// 省略できる項目は呼び出し側がスライスの長さで出し分ける（#3120・ERR-4）。
+/// 省略できる項目は呼び出し側がスライスの長さで出し分ける（ERR-4）。
 ///
 /// Serialize 時に fail-closed で検査し、違反すると [`encode_json_line`] は何も書かずに
 /// [`LogLineErrorKind::Encode`] を返す: キーは `[a-z0-9_]{1,64}`、予約キー `level` / `event` と

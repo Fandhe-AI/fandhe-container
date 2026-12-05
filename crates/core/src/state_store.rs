@@ -7,7 +7,7 @@
 //! ディレクトリを直接読み書きする。`oci_runtime::create` / `start` は `&dyn StateStore` として
 //! 本実装を受け取る想定。別実装（分散ストア等）は plugin として差し替えられる（PLUG-1）。
 //!
-//! # 配置（OCI-5。TASK-31.h1 の確定方針）
+//! # 配置（OCI-5。TASK-31.h1）
 //!
 //! ```text
 //! <root>/                 0700。root 実行は /run/fandhe-container、rootless は
@@ -28,69 +28,64 @@
 //!
 //! # 排他・不可分性・信頼境界
 //!
-//! - 5 メソッドはすべて「プロセス内 `Mutex` → `@lock` の `try_lock`（上限 [`STATE_LOCK_TIMEOUT`]、
-//!   超えたら `Timeout`。REPAIR-5）」を取ってから読み書きする
-//! - CLI と supervisor は別プロセスから同じ `state.json` を書く（常駐デーモンなし。CORE-1・
-//!   TASK-157.9・SUP-1）。排他は上記の `@lock` が担い、同じ ID への同時 `update` は直列化され、
-//!   後着は古い `expected_revision` のため `FAILED_PRECONDITION` になる（黙って上書きしない）。
+//! - 5 メソッドはすべて「プロセス内 `Mutex` → `@lock` の `try_lock`（上限 [`STATE_LOCK_TIMEOUT`]、超えたら `Timeout`。REPAIR-5）」
+//!   を取ってから読み書きする
+//! - CLI と supervisor は別プロセスから同じ `state.json` を書く（常駐デーモンなし。CORE-1・TASK-157.9・SUP-1）。
+//!   排他は上記の `@lock` が担い、同じ ID への同時 `update` は直列化され、後着は古い `expected_revision` のため
+//!   `FAILED_PRECONDITION` になる（黙って上書きしない）。
 //!   後着側は `get` で最新の revision を取り直して再試行する（再試行の方針は呼び出し側の責務）。
-//!   同じプロセスが続けて取り直すときは、解放から `LOCK_HANDOFF_GAP` を空けて別プロセスへ譲る
-//!   （待ち順の仕組みが無く飢えるため。期限は変わらない。複数の待ち手の間の FIFO は保証しない。#2229）。
-//!   ロックはストア全体で 1 つで、保持は 1 操作の間だけ。保持プロセスが死ねば OS が解放する
-//! - 既存のエントリ（`@lock`・`@revision`・`state.json`・fsync するディレクトリ）は
-//!   `O_NOFOLLOW | O_NONBLOCK` で開き（`open_nowait`）、開いた実体の種別を fstat で確かめる。
-//!   FIFO 等に置き換わっていても `open(2)` 自体が相手を待って止まらない（REPAIR-5）
+//!   同じプロセスが続けて取り直すときは、解放から `LOCK_HANDOFF_GAP`
+//!   を空けて別プロセスへ譲る（待ち順の仕組みが無く飢えるため。期限は変わらない。複数の待ち手の間の FIFO
+//!   は保証しない）。ロックはストア全体で 1 つで、保持は 1 操作の間だけ。保持プロセスが死ねば OS が解放する
+//! - 既存のエントリ（`@lock`・`@revision`・`state.json`・fsync するディレクトリ）は `O_NOFOLLOW | O_NONBLOCK`
+//!   で開き（`open_nowait`）、開いた実体の種別を fstat で確かめる。FIFO 等に置き換わっていても `open(2)`
+//!   自体が相手を待って止まらない（REPAIR-5）
 //! - revision は `@revision` のハイウォーターマークから払い出し、レコードより先に書く。
-//!   クラッシュしても欠番になるだけで再利用しない。`@revision` は新規ストアの `open` が
-//!   `@lock` より先に（hard_link で不可分に）初期化し、後から消えた場合は採番履歴を確認できないためレコードの有無によらず
+//!   クラッシュしても欠番になるだけで再利用しない。`@revision` は新規ストアの `open` が `@lock` より先に（hard_link
+//!   で不可分に）初期化し、後から消えた場合は採番履歴を確認できないためレコードの有無によらず
 //!   fail-closed（`Internal`）
-//! - 破損レコード（JSON 破損・ociVersion 不正・ID 不一致・状態と PID の矛盾等に加え、`<id>` が
-//!   ディレクトリでない・`state.json` が通常ファイルでない等のファイル種別の異常）は revision を
-//!   照合できないため通常の `delete` では消せない。管理操作 `find_corrupted` /
-//!   `purge_corrupted` で特定・回復する。破損・異常なレコードが 1 件でもあれば `list` はどのページでも
-//!   失敗する（fail-closed）
-//! - 書き込み（`write_file_replacing`。TASK-31.2・OCI-5）は同じディレクトリの一意名の一時ファイル
-//!   （`<name>.tmp-<pid>-<seq>`。`O_EXCL` で作成）へ書いて fsync してから `rename` し、ディレクトリも
-//!   fsync する。読み手は旧値か新値だけを見る（トレイト契約 4）。書き込み・fsync・rename の失敗時は
-//!   一時ファイルを消す。強制終了（SIGKILL 等）で残った一時ファイルは、`@lock` 保持下の次の書き込み・
-//!   採番（ルートの `@revision` はインスタンスごとの初回採番のみ。採番ごとの全走査を避ける）・
-//!   `remove_record` で掃除する（`sweep_temp_residue`）。全書き込みは `@lock` 保持下で行うため、
-//!   ロック中に見える一時ファイルは書き込み途中のものではなく残骸である。ロックなしで動く
-//!   `@revision` 初期化の一時ファイル（`@revision.init-` 接頭辞）は一致しないため掃除対象外。
-//!   ライフサイクル操作（create / start / delete）経由の `state.json` の内容・存在・権限の照合は
-//!   結合テスト `tests/state_store.rs`（TASK-31.3・#157）が担う
-//! - 状態ルートは信頼境界として扱う（`bundle` のすり替えは `start` の起動先のすり替えになるため。
-//!   SEC-1・PLUG-12 と同じ姿勢）。symlink・所有者不一致を拒否し、状態ルートと `<id>/` は既存の
-//!   ものも 0700 に限る（group / other の権限ビットがあれば `PermissionDenied`）。祖先は group / other
-//!   書き込み不可（sticky 付きは許可）を求める
-//! - `@lock` は start の起動権の所有ロック（`oci_runtime` の `BundleLock`。bundle ディレクトリの
-//!   `flock`。TASK-29.3・CORE-2）とは独立している。start は `BundleLock` を保持したまま `update` を
-//!   呼び、`@lock` はその内側で取って解放する。本ストアは `BundleLock` を取らないため、ロック順序の
-//!   逆転（デッドロック）は起きない
+//! - 破損レコード（JSON 破損・ociVersion 不正・ID 不一致・状態と PID の矛盾等に加え、`<id>` がディレクトリでない・
+//!   `state.json` が通常ファイルでない等のファイル種別の異常）は revision を照合できないため通常の `delete`
+//!   では消せない。管理操作 `find_corrupted` / `purge_corrupted` で特定・回復する。破損・異常なレコードが 1
+//!   件でもあれば `list` はどのページでも失敗する（fail-closed）
+//! - 書き込み（`write_file_replacing`。TASK-31.2・OCI-5）は同じディレクトリの一意名の一時ファイル（`<name>.tmp-<pid>-<seq>`。
+//!   `O_EXCL` で作成）へ書いて fsync してから `rename` し、ディレクトリも fsync する。
+//!   読み手は旧値か新値だけを見る（トレイト契約 4）。書き込み・fsync・rename の失敗時は一時ファイルを消す。
+//!   強制終了（SIGKILL 等）で残った一時ファイルは、`@lock` 保持下の次の書き込み・採番（ルートの `@revision`
+//!   はインスタンスごとの初回採番のみ。採番ごとの全走査を避ける）・`remove_record` で掃除する
+//!   （`sweep_temp_residue`）。全書き込みは `@lock` 保持下で行うため、ロック中に見える一時ファイルは書き込み途中の
+//!   ものではなく残骸である。ロックなしで動く `@revision` 初期化の一時ファイル（`@revision.init-` 接頭辞）は
+//!   一致しないため掃除対象外。ライフサイクル操作（create / start / delete）経由の `state.json` の内容・存在・
+//!   権限の照合は結合テスト `tests/state_store.rs`（TASK-31.3）が担う
+//! - 状態ルートは信頼境界として扱う（`bundle` のすり替えは `start` の起動先のすり替えになるため。SEC-1・PLUG-12
+//!   と同じ姿勢）。symlink・所有者不一致を拒否し、状態ルートと `<id>/` は既存のものも 0700 に限る（group / other
+//!   の権限ビットがあれば `PermissionDenied`）。祖先は group / other 書き込み不可（sticky 付きは許可）を求める
+//! - `@lock` は start の起動権の所有ロック（`oci_runtime` の `BundleLock`。bundle ディレクトリの `flock`。TASK-29.3・CORE-2）
+//!   とは独立している。start は `BundleLock` を保持したまま `update` を呼び、`@lock` はその内側で取って解放する。
+//!   本ストアは `BundleLock` を取らないため、ロック順序の逆転（デッドロック）は起きない
 //! - エラーメッセージは固定の英語文言のみで、パス・errno を含めない
 //!
 //! # 対応プラットフォーム（Linux・macOS。Windows は fail-closed）
 //!
 //! - Linux: 所有者 = 実効 UID・権限ビット（0700）・祖先の書き込み権限・symlink 拒否で信頼境界を検査する
-//! - macOS（#2247・OCI-5・SEC-4・CLI-1）: Linux と同じ検査に加え、状態ルート・`<id>/`・祖先に拡張 ACL が
-//!   付いていたら中身を解釈せずに拒否する（ACL は mode bits を迂回して他者に書き込みを許せるため。#1539 と
-//!   同じ方針）。実効 UID・`O_NOFOLLOW | O_NONBLOCK`・ACL の検出は `sys/macos.rs` の薄いラッパー。
-//!   制約: 既定で deny の ACL が付いた場所（ホームディレクトリ等）の下には状態ルートを置けない。既定の
-//!   状態ルート（[`StateRoot::resolve`]）は Linux のみで、macOS ホストは既定を持たない恒久の拒否
-//!   （案 A・2026-11-13 のオーナー承認。上書き指定が必須で、無ければ `FailedPrecondition`。
-//!   #2431・#4665・OCI-5・SEC-4・`docs/design/macos-state-root.md`）
-//! - Windows ホスト: [`FileStateStore::open`] は何も作らずに `FailedPrecondition` で**設計上恒久的に**拒否する
-//!   （#2428 の案 C・2026-11-09 のオーナー判断。OCI-5 (4)・WIN-1）。macOS / Windows の状態はゲスト VM 内の
-//!   Linux パスに置く構成で（core・CLI・supervisor は WSL2 ゲスト内で動く。#1415・
-//!   `docs/design/windows-execution-layout.md`）、ホストは状態を持たないため、所有者 SID・DACL の検査
-//!   （Win32 FFI・`windows-sys`）は実装しない。Windows ホストで状態を持つ構成になったら再評価する
-//!   （`docs/design/windows-state-store-acl.md`）。ホストは監査の記録先も持てない（`SinkFailed`）
-//! - Linux・macOS でも、`open(2)` フラグの値を `sys` が持たないアーキテクチャ（x86_64・aarch64 以外）では
-//!   同様に `Unimplemented`
+//! - macOS（#2247・OCI-5・SEC-4・CLI-1）: Linux と同じ検査に加え、状態ルート・`<id>/`・祖先に拡張 ACL
+//!   が付いていたら中身を解釈せずに拒否する（ACL は mode bits を迂回して他者に書き込みを許せるため）。実効 UID・
+//!   `O_NOFOLLOW | O_NONBLOCK`・ACL の検出は `sys/macos.rs` の薄いラッパー。
+//!   制約: 既定で deny の ACL が付いた場所（ホームディレクトリ等）の下には状態ルートを置けない。
+//!   既定の状態ルート（[`StateRoot::resolve`]）は Linux のみで、macOS
+//!   ホストは既定を持たない恒久の拒否（上書き指定が必須で、無ければ `FailedPrecondition`。OCI-5・SEC-4・
+//!   `docs/design/macos-state-root.md`）
+//! - Windows ホスト: [`FileStateStore::open`] は何も作らずに `FailedPrecondition` で**設計上恒久的に**拒否する（OCI-5 (4)・WIN-1）。
+//!   macOS / Windows の状態はゲスト VM 内の Linux パスに置く構成で（core・CLI・supervisor は WSL2 ゲスト内で動く。
+//!   `docs/design/windows-execution-layout.md`）、ホストは状態を持たないため、所有者 SID・DACL の検査（Win32 FFI・`windows-sys`）
+//!   は実装しない。Windows ホストで状態を持つ構成になったら再評価する（`docs/design/windows-state-store-acl.md`）。
+//!   ホストは監査の記録先も持てない（`SinkFailed`）
+//! - Linux・macOS でも、`open(2)` フラグの値を `sys` が持たないアーキテクチャ（x86_64・aarch64 以外）では同様に
+//!   `Unimplemented`
 //!
-//! macOS で `open` が通っても、監査の記録先（`FileAuditSink`）は主経路の隔離（fork）・fd 相対 open・
-//! 代替経路が Linux 専用のため、記録は `SinkFailed` のままである（REPAIR-3。`crate::audit_log::FileAuditSink`
-//! の「未実装」節）。検査は `openat` 系の fd 基点ではなくパス基点で、TOCTOU の制約は Linux と同じ
+//! macOS で `open` が通っても、監査の記録先（`FileAuditSink`）は主経路の隔離（fork）・fd 相対 open・代替経路が Linux
+//! 専用のため、記録は `SinkFailed` のままである（REPAIR-3。`crate::audit_log::FileAuditSink` の「未実装」節）。検査は `openat`
+//! 系の fd 基点ではなくパス基点で、TOCTOU の制約は Linux と同じ
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ffi::OsString;
@@ -145,7 +140,7 @@ pub const STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// ロック再試行の間隔。
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
-/// 同じプロセスが `@lock` を解放してから取り直すまでに空ける最小の間隔（#2229・SUP-1・REPAIR-5）。
+/// 同じプロセスが `@lock` を解放してから取り直すまでに空ける最小の間隔（SUP-1・REPAIR-5）。
 ///
 /// `@lock` には待ち順の仕組みが無く、別プロセス（CLI と supervisor。TASK-157.9）は
 /// [`LOCK_RETRY_INTERVAL`] ごとにしか `try_lock` を打てない。連続して操作するプロセスが解放の
@@ -158,7 +153,7 @@ const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 /// 計測は `docs/design/measurements/state-lock-contention.md`。
 const LOCK_HANDOFF_GAP: Duration = Duration::from_millis(2);
 
-/// 状態ルートごとに、プロセス内の全インスタンスで共有する取得ゲート（#2229・SUP-1）。
+/// 状態ルートごとに、プロセス内の全インスタンスで共有する取得ゲート（SUP-1）。
 ///
 /// 同じ状態ルートを開いた別インスタンス（CLI は複数回開く）の間でも、`@lock` の保持中は
 /// 次の取得を待たせ、解放から `LOCK_HANDOFF_GAP` が経つまで取得させない。`held` はファイルロックの
@@ -213,7 +208,7 @@ impl RootGate {
 ///
 /// 登録のたびに、利用中の参照がなく最後の解放から `LOCK_HANDOFF_GAP` が経ったエントリを回収する。
 /// 状態ルートを削除して別のルートを繰り返し開くプロセスでメモリが増え続けないようにするため。
-/// 解放直後のエントリは残すので、開き直した場合の引き渡し間隔は維持される（#2229）。
+/// 解放直後のエントリは残すので、開き直した場合の引き渡し間隔は維持される。
 fn root_gate(root: &Path) -> Arc<RootGate> {
     static GATES: Mutex<BTreeMap<PathBuf, Arc<RootGate>>> = Mutex::new(BTreeMap::new());
     let mut map = GATES.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,7 +258,7 @@ pub const MAX_CORRUPTED_REPORT: usize = 256;
 /// 参照する。名前のみの公開で、ロックの取得・解放・検査を迂回する API ではない。
 pub const LOCK_FILE_NAME: &str = "@lock";
 
-/// 状態ルートからイメージストア（oci の `ImageStore` の root）への相対パス（OCI-7・REPAIR-1・#4776）。
+/// 状態ルートからイメージストア（oci の `ImageStore` の root）への相対パス（OCI-7・REPAIR-1）。
 ///
 /// plugin-cri の pull・在庫（`<state_root>/.cri/images`）と、CLI の `--image-root` を省いたときの Linux の既定
 /// （`docs/design/image-root-default.md`）が同じ位置を指すための単一の出所。本ストアはこのディレクトリを作らず触れない。
@@ -320,10 +315,10 @@ impl StateRoot {
     /// `$XDG_RUNTIME_DIR/fandhe-container`）を使う。
     ///
     /// 既定の解決は Linux のみ（ゲスト VM 内の Linux パスとして同じ規則を使う。OCI-5）。
-    /// - macOS ホスト: 既定を持たない恒久の拒否（#2431 案 A・#4665。OCI-5・SEC-4）。上書き指定（`--root`）
+    /// - macOS ホスト: 既定を持たない恒久の拒否（OCI-5・SEC-4）。上書き指定（`--root`）
     ///   が無ければ、環境変数も uid も見ずに `FailedPrecondition` と固定文言で拒否する
     ///   （`/tmp` 等への推測のフォールバックはしない。ERR-2）。
-    /// - その他（Windows）: 従来どおり `Unimplemented`（fail-closed）。
+    /// - その他（Windows）: `Unimplemented`（fail-closed）。
     pub fn resolve(override_root: Option<PathBuf>) -> Result<Self, TraitError> {
         if let Some(path) = override_root {
             return Self::from_override(path);
@@ -366,7 +361,7 @@ fn resolve_default(
     }
 }
 
-/// macOS ホストで既定の状態ルートを拒否するときの固定文言（`--root` が要ると分かる形。#4665・OCI-5）。
+/// macOS ホストで既定の状態ルートを拒否するときの固定文言（`--root` が要ると分かる形。OCI-5）。
 const MSG_MACOS_HOST_DEFAULT_ROOT_REFUSED: &str = "default state root is not defined on a macOS host by design; pass --root or use the Linux guest path";
 
 /// 既定の状態ルートを解決するときのホストの種類（`cfg` の値を引数にして 3 OS で試験できるようにする）。
@@ -374,9 +369,9 @@ const MSG_MACOS_HOST_DEFAULT_ROOT_REFUSED: &str = "default state root is not def
 enum DefaultRootHost {
     /// Linux（ホストまたはゲスト内）。既定は [`resolve_default`]。
     LinuxGuest,
-    /// macOS ホスト。既定を持たない恒久の拒否（#2431 案 A・#4665）。
+    /// macOS ホスト。既定を持たない恒久の拒否。
     MacosHost,
-    /// その他（Windows）。従来どおり `Unimplemented`。
+    /// その他（Windows）。`Unimplemented`。
     OtherHost,
 }
 
@@ -464,7 +459,7 @@ pub struct FileStateStore {
     /// プロセス内の排他と、その下で読み書きするインスタンス固有の状態。プロセス間は `@lock` の
     /// ファイルロックが担う。
     process_lock: Mutex<LockedState>,
-    /// 同じ状態ルートを開いた全インスタンスで共有する取得ゲート（#2229）。
+    /// 同じ状態ルートを開いた全インスタンスで共有する取得ゲート。
     gate: Arc<RootGate>,
 }
 
@@ -480,7 +475,7 @@ struct LockedState {
 ///
 /// `@lock` は drop で明示 unlock してから閉じる。`flock` は open file description（OFD）に付くため、
 /// ロック保持中に fork した子が fd の複製を持つと、close だけでは子が exec・終了するまで解放されず、
-/// 別の取得側が `STATE_LOCK_TIMEOUT` まで待って `Timeout` になる（#3471・#3470 の判断・OCI-5・REPAIR-5）。
+/// 別の取得側が `STATE_LOCK_TIMEOUT` まで待って `Timeout` になる（OCI-5・REPAIR-5）。
 struct StoreGuard<'a> {
     process: MutexGuard<'a, LockedState>,
     gate: Arc<RootGate>,
@@ -488,7 +483,7 @@ struct StoreGuard<'a> {
     file: Option<File>,
 }
 
-/// unlock 失敗の固定ログ行（改行なし）。パス・errno・OS 由来の文字列は含めない。Linux 限定（#4493）。
+/// unlock 失敗の固定ログ行（改行なし）。パス・errno・OS 由来の文字列は含めない。Linux 限定。
 #[cfg(target_os = "linux")]
 const UNLOCK_FAILED_LINE: &str = "{\"level\":\"warn\",\"event\":\"state_lock_unlock_failed\",\"lock\":\"@lock\",\"action\":\"closed\"}";
 
@@ -497,19 +492,19 @@ const UNLOCK_FAILED_LINE: &str = "{\"level\":\"warn\",\"event\":\"state_lock_unl
 /// gate を握ったまま呼ばれるため、止まる出力先へ書かない `exec::emit_diagnostic_line_to`
 /// （AF_UNIX の socket にだけ `MSG_DONTWAIT` で 1 回送る）に限る。stderr が socket でなければ捨てられる。
 ///
-/// # 非 Linux（macOS）では記録しない（Agent の記録した判断。#4493・OCI-5・REPAIR-3・REPAIR-4・REPAIR-5）
+/// # 非 Linux（macOS）では記録しない（OCI-5・REPAIR-3・REPAIR-4・REPAIR-5）
 ///
 /// 方式は (B)「macOS では記録しないことを確定し、理由を残す」。延期の記録（件数）を core に置き終了時に
-/// 期限つきで出す (A)（plugin 側の PR #1757 相当）は採らない。理由は次のとおり。
+/// 期限つきで出す (A) は採らない。理由は次のとおり。
 ///
 /// - macOS では unlock が失敗しても close でロックがすぐ外れる。`@lock` は std の `OpenOptions` で開き
 ///   `O_CLOEXEC` が付くため exec で引き継がれず、macOS の core で exec せずに fork する 2 経路
 ///   （`audit_log/file_sink.rs` の `run_isolated_until`・`audit_log/control_relay.rs` の `spawn_inner`）は
-///   fork 直後に fd 3 以上を閉じる。fd の複製が残らず、Linux の行が説明する「遅れて外れる」事象（#3471）が
+///   fork 直後に fd 3 以上を閉じる。fd の複製が残らず、Linux の行が説明する「遅れて外れる」事象が
 ///   起きない。根拠の挙動は `oci5_repair5_3471_release_continues_close_when_unlock_fails` が固定している
 /// - Linux でも stderr が端末・pipe・通常ファイルならこの行は捨てられる（`exec/diagnostic.rs` の表）。
 ///   macOS にだけ延期記録を足すと Linux の端末より手厚くなり、扱いが揃わない
-/// - Windows は `FileStateStore::open` が恒久的に拒否する（#2428 の案 C）ため `StoreGuard` が作られない
+/// - Windows は `FileStateStore::open` が恒久的に拒否するため `StoreGuard` が作られない
 /// - (A) は終了時の期限つき出力が CLI の `main.rs` の `plugin` feature の内側にしか無く、3 OS 共通の公開 API・
 ///   CLI の終了経路への配線・drop への試験用の継ぎ目が要り、core と cli にまたがって見合わない
 ///
@@ -532,7 +527,7 @@ fn report_lock_release_to(
 impl Drop for StoreGuard<'_> {
     /// 解放の順序: `@lock` を明示 unlock して閉じる（失敗は固定ログを出して close を続ける。panic しない。
     /// macOS ではログを出さない）-> 共有ゲートを解放して時刻を記録する -> （フィールド drop で）
-    /// プロセス内 `Mutex` を解放する。次の取得側が `LOCK_HANDOFF_GAP` を空けられるようにする（#2229）。
+    /// プロセス内 `Mutex` を解放する。次の取得側が `LOCK_HANDOFF_GAP` を空けられるようにする。
     fn drop(&mut self) {
         if let Some(file) = self.file.take() {
             let outcome = release_lock_file(file);
@@ -541,7 +536,7 @@ impl Drop for StoreGuard<'_> {
                 use std::os::fd::AsFd as _;
                 let _ = report_lock_release_to(outcome, std::io::stderr().as_fd());
             }
-            // 非 Linux では記録しない判断（#4493 の方式 (B)。理由は `report_lock_release_to` の doc）。
+            // 非 Linux では記録しない判断（理由は `report_lock_release_to` の doc）。
             #[cfg(not(target_os = "linux"))]
             let _ = outcome;
         }
@@ -556,7 +551,7 @@ impl FileStateStore {
     /// `$XDG_RUNTIME_DIR` がなければ `NotFound`）。symlink・ディレクトリでないもの・
     /// 他ユーザー所有・group / other に権限ビットのある（0700 でない）ルートは `PermissionDenied`。
     /// Windows ホストでは何も作らずに `FailedPrecondition`（設計上の恒久拒否。状態はゲスト内の Linux
-    /// パスに置く。#2428 の案 C。macOS は拡張 ACL も拒否する。モジュール doc「対応プラットフォーム」）。
+    /// パスに置く。macOS は拡張 ACL も拒否する。モジュール doc「対応プラットフォーム」）。
     pub fn open(root: StateRoot) -> Result<Self, TraitError> {
         // 副作用（ルートの作成）より前に拒否する。
         ensure_supported_platform()?;
@@ -609,7 +604,7 @@ impl FileStateStore {
         })
     }
 
-    /// `open` が検査・正規化した状態ルート（`FileAuditSink::in_state_store` 専用。#1594）。
+    /// `open` が検査・正規化した状態ルート（`FileAuditSink::in_state_store` 専用）。
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
@@ -618,7 +613,7 @@ impl FileStateStore {
         self.lock_until(Instant::now() + STATE_LOCK_TIMEOUT)
     }
 
-    /// 絶対期限 `deadline` までロックを待つ（呼び出し元の期限を渡すための入口。#4239）。
+    /// 絶対期限 `deadline` までロックを待つ（呼び出し元の期限を渡すための入口）。
     fn lock_until(&self, deadline: Instant) -> Result<StoreGuard<'_>, TraitError> {
         // プロセス内ミューテックスも有限時間で打ち切る（REPAIR-5）。毒化は状態がファイル側に
         // あるため無視して続行する。
@@ -637,7 +632,7 @@ impl FileStateStore {
                 }
             }
         };
-        // 同じ状態ルートの他インスタンスとも直列化し、直前の解放から間隔を空ける（#2229）。
+        // 同じ状態ルートの他インスタンスとも直列化し、直前の解放から間隔を空ける。
         self.gate.acquire(deadline)?;
         let mut guard = StoreGuard {
             process,
@@ -765,7 +760,7 @@ impl FileStateStore {
     /// いずれも 0700・所有者検査済みの状態ルート配下のエントリに限り、再帰削除はしない。
     ///
     /// `sweep_control_socket` が真（`StateStore::delete` からのみ）のとき、`<id>/` に残った固定名
-    /// `supervisor.sock` を検証してから消す（`sweep_stale_control_socket`。#2174・OCI-6・SUP-1）。
+    /// `supervisor.sock` を検証してから消す（`sweep_stale_control_socket`。OCI-6・SUP-1）。
     /// `purge_corrupted` は生存確認の無い回復操作のため偽で、ソケットには触れない。
     fn remove_record(
         &self,
@@ -1076,7 +1071,7 @@ impl StateStore for FileStateStore {
             StateRecord::new(req.status().clone(), req.bundle().to_path_buf(), revision)?;
         // instance はこの create で割り当てた revision（トレイト契約 8。再利用されないため cgroup 名も
         // 削除・再作成をまたいで重ならない。TASK-30.3・OCI-6）。
-        // インスタンス識別子も同じ revision（トレイト契約 16。CRI-5・SEC-1・#4220）。
+        // インスタンス識別子も同じ revision（トレイト契約 16。CRI-5・SEC-1）。
         record = record.with_instance(ContainerInstance::from_raw(revision.value()));
         if let Some(scope) = req.cgroup_scope() {
             record = record.with_cgroup(CgroupPlacement::new(scope.clone(), revision));
@@ -1089,15 +1084,15 @@ impl StateStore for FileStateStore {
         if let Some(a) = req.annotations() {
             record = record.with_annotations(a.clone());
         }
-        // launch 時の rlimit は指定があればその値、なければ記録しない（トレイト契約 11。#1467）。
+        // launch 時の rlimit は指定があればその値、なければ記録しない（トレイト契約 11）。
         if let Some(r) = req.rlimits() {
             record = record.with_rlimits(r.clone());
         }
-        // launch 時の分離の記録も同じ形（トレイト契約 12。#1468）。
+        // launch 時の分離の記録も同じ形（トレイト契約 12）。
         if let Some(l) = req.launch_isolation() {
             record = record.with_launch_isolation(l.clone());
         }
-        // core が作った rootfs の記録も同じ形（トレイト契約 13。OCI-7・#2378）。
+        // core が作った rootfs の記録も同じ形（トレイト契約 13。OCI-7）。
         if let Some(r) = req.image_rootfs() {
             record = record.with_image_rootfs(r.clone());
         }
@@ -1124,7 +1119,7 @@ impl StateStore for FileStateStore {
                 "cgroup scope already recorded",
             ));
         }
-        // 記録し直しは、不在を確かめた配置が既存の配置と一致するときだけ（トレイト契約 8・#4814）。
+        // 記録し直しは、不在を確かめた配置が既存の配置と一致するときだけ（トレイト契約 8）。
         let replacement = req.cgroup_scope_replacement();
         if let Some((_, absent)) = replacement
             && existing.cgroup() != Some(absent.placement())
@@ -1146,8 +1141,8 @@ impl StateStore for FileStateStore {
         }
         // cgroup の配置は引き継ぐ（トレイト契約 8。落とすと delete が cgroup を削除しなくなる。
         // TASK-30.3・OCI-6）。配置が無く追記の指定があれば、追記直前の revision を instance として記録する
-        // （start 時の追記。TASK-32・#1314。(Some, Some) は上で拒否済み）。記録し直しは、照合済みの旧い配置を
-        // 新しいスコープと書き込み直前の revision の組へ置き換える（#4814）。
+        // （start 時の追記。TASK-32。(Some, Some) は上で拒否済み）。記録し直しは、照合済みの旧い配置を
+        // 新しいスコープと書き込み直前の revision の組へ置き換える。
         match (existing.cgroup(), req.cgroup_scope(), replacement) {
             (_, _, Some((scope, _))) => {
                 record =
@@ -1166,12 +1161,12 @@ impl StateStore for FileStateStore {
         // label は作成時の値を変えずに引き継ぐ（トレイト契約 10。supervisor の status 更新で消さない）。
         record = record.with_annotations(existing.annotations().clone());
         // rlimit の記録は指定があれば置き換え、なければ引き継ぐ（トレイト契約 11。supervisor の status 更新で
-        // 消さない。#1467）。
+        // 消さない）。
         if let Some(r) = req.rlimits().or(existing.rlimits()) {
             record = record.with_rlimits(r.clone());
         }
         // launch 時の分離の記録は Replace なら置き換え（restart の再 launch で記録し直す）、Clear なら消し、
-        // Inherit なら引き継ぐ（トレイト契約 12。#1468・#2238）。
+        // Inherit なら引き継ぐ（トレイト契約 12）。
         if let Some(l) = req
             .launch_isolation_update()
             .apply(existing.launch_isolation())
@@ -1179,11 +1174,11 @@ impl StateStore for FileStateStore {
             record = record.with_launch_isolation(l.clone());
         }
         // core が作った rootfs の記録は update で変えずに引き継ぐ（トレイト契約 13。supervisor の status 更新で
-        // 消すと delete が rootfs を消さなくなる。OCI-7・#2378）。
+        // 消すと delete が rootfs を消さなくなる。OCI-7）。
         if let Some(r) = existing.image_rootfs() {
             record = record.with_image_rootfs(r.clone());
         }
-        // 明示 stop の記録は `Stopped` のレコードでだけ有効（トレイト契約 14。SUP-9・SUP-3・#2440）。
+        // 明示 stop の記録は `Stopped` のレコードでだけ有効（トレイト契約 14。SUP-9・SUP-3）。
         // `Stopped` では指定があれば置き換え、なければ引き継ぐ。それ以外の status へは持ち越さず（次のクラッシュで
         // `unless-stopped` の再起動を誤って抑止しないため）、指定付きは拒否する。拒否は書き込みの前に行う。
         let is_stopped = req.status().state() == ContainerState::Stopped;
@@ -1270,7 +1265,7 @@ impl StateStore for FileStateStore {
 
     /// 期限つきの削除。ロックの待ちを `deadline`（既定の上限 [`STATE_LOCK_TIMEOUT`] のうち早い方）で
     /// 打ち切り、ロックを取った後・記録を消す前にも期限を確かめる。過ぎていれば記録は残して
-    /// [`ErrorCode::Timeout`] を返す（REPAIR-5・CRI-5・OCI-6・#4239）。
+    /// [`ErrorCode::Timeout`] を返す（REPAIR-5・CRI-5・OCI-6）。
     fn delete_until(
         &self,
         req: &DeleteStateRequest,
@@ -1292,7 +1287,7 @@ impl FileStateStore {
     ///
     /// `deadline` が `Some` のときは、レコードの読み取りと revision の照合のあと、破壊的な
     /// `remove_record` の直前にも期限を確かめ、過ぎていれば記録を残して `Timeout` を返す
-    /// （入口で 1 回だけ確かめない。REPAIR-5・#4239）。`before_commit` は照合の後・期限確認の前に呼ばれる
+    /// （入口で 1 回だけ確かめない。REPAIR-5）。`before_commit` は照合の後・期限確認の前に呼ばれる
     /// 試験用の差し込み点（本番は空）。
     fn delete_locked(
         &self,
@@ -1340,10 +1335,10 @@ fn ensure_supported_platform() -> Result<(), TraitError> {
 }
 
 /// Linux・macOS 以外（対応 3 OS ではこの分岐に入るのは Windows だけ）では、状態ルートを作らずに設計上
-/// 恒久的に拒否する（fail-closed。#2428 の案 C・2026-11-09 のオーナー判断。OCI-5 (4)・WIN-1）。
-/// 状態はゲスト内の Linux パスに置き、Windows ホストの起動役は状態を持たない（#1415）。「未実装」ではない
+/// 恒久的に拒否する（fail-closed。OCI-5 (4)・WIN-1）。
+/// 状態はゲスト内の Linux パスに置き、Windows ホストの起動役は状態を持たない。「未実装」ではない
 /// ため `Unimplemented` ではなく、前提（Linux ゲスト内で動く）の不成立を表す `FailedPrecondition` を返す。
-/// macOS の `resolve(None)` は #2431 案 A（#4665）で同じく `FailedPrecondition` の恒久拒否。Windows の
+/// macOS の `resolve(None)` は同じく `FailedPrecondition` の恒久拒否。Windows の
 /// `resolve(None)` は `Unimplemented` のまま。
 /// `open` の先頭（副作用の前）から呼ぶ。`docs/design/windows-state-store-acl.md`。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1355,7 +1350,7 @@ fn ensure_supported_platform() -> Result<(), TraitError> {
 }
 
 /// macOS の拡張 ACL（mode bits を迂回して他者に書き込みを許せる）が `path` に付いていたら拒否する。
-/// 中身は解釈しない（付いているだけで拒否。#1539 と同じ方針。fail-closed）。symlink は辿らない。
+/// 中身は解釈しない（付いているだけで拒否。fail-closed）。symlink は辿らない。
 /// 制約: 既定で deny の ACL が付いた場所（ホームディレクトリ等）の下には状態ルートを置けない。
 #[cfg(target_os = "macos")]
 fn reject_extended_acl(path: &Path, message: &'static str) -> Result<(), TraitError> {
@@ -1699,7 +1694,7 @@ fn sweep_temp_residue(dir: &Path, name: &str) -> Result<(), TraitError> {
 #[cfg(target_os = "linux")]
 const CONTROL_SOCKET_NAME: &std::ffi::CStr = c"supervisor.sock";
 
-/// 残った制御ソケットを消してよいかを判定する（純関数。#2174・PLUG-12）。
+/// 残った制御ソケットを消してよいかを判定する（純関数。PLUG-12）。
 ///
 /// 種別がソケット（symlink・通常ファイル・ディレクトリは対象外）で、所有者が実効 UID のときだけ真。
 #[cfg(target_os = "linux")]
@@ -1707,7 +1702,7 @@ fn is_sweepable_control_socket(is_socket: bool, uid: u32, euid: u32) -> bool {
     is_socket && uid == euid
 }
 
-/// supervisor の異常終了で `<id>/` に残った `supervisor.sock` を、検証してから消す（#2174・OCI-6・SUP-1・
+/// supervisor の異常終了で `<id>/` に残った `supervisor.sock` を、検証してから消す（OCI-6・SUP-1・
 /// PLUG-12・SEC-1）。`remove_record` が `StateStore::delete` のときだけ呼ぶ。
 ///
 /// 停止済みのコンテナだけが `delete` に到達する契約なので、残ったソケットは死んだ listener のもの。ただし
@@ -1717,7 +1712,7 @@ fn is_sweepable_control_socket(is_socket: bool, uid: u32, euid: u32) -> bool {
 /// 消えない）する。固定名 1 つだけが対象。
 ///
 /// 一致しない（通常ファイル・symlink・ディレクトリ・他 UID 所有）・不在・検査や削除の失敗は、何も消さず
-/// 静かに戻る（以後の `remove_dir` が `DirectoryNotEmpty` で `<id>/` を残す、従来どおりの挙動。fail-closed）。
+/// 静かに戻る（以後の `remove_dir` が `DirectoryNotEmpty` で `<id>/` を残す挙動。fail-closed）。
 /// 前提と影響範囲: `StateStore::delete` 自体は状態が停止済みかを検査せず、`oci_runtime::delete` の
 /// `check_deletable`（停止済みのみ到達）の契約に依存する。supervisor が `Stopped` を書いた後、後始末で
 /// 少しだけ生きている区間にソケットを消しても、失うのは制御チャネルだけで、コンテナは停止済みのため
@@ -1830,10 +1825,9 @@ fn open_nowait(path: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
 /// 無ければどちらも書かない。両方あるか両方ないかのどちらかで、片方だけ・`cgroupScope` が
 /// [`CgroupScope`] の形式を満たさない・`cgroupInstance` が `revision` より大きい（instance は配置を記録した
 /// 時点の revision で、現在の revision を超えない）場合は他の項目と同じく破損（`Internal`。回復は `purge_corrupted`）とする。
-/// どちらも持たない既存の `state.json`（導入前の版が書いたもの）は `None` として読む。導入前の版は
-/// 本番経路で cgroup を作らない（start 時の追記〔`UpdateStateRequest::with_cgroup_scope`〕の結線は #1717）ため、
-/// フィールドの無いレコードに対応する cgroup は存在せず、「cgroup を作っていない」（delete は cgroup に
-/// 触れない）と読むのが正しい。
+/// どちらも持たない既存の `state.json`（導入前の版が書いたもの）は `None`（cgroup を作っていない。delete は cgroup に
+/// 触れない）として読む。導入前の版は本番経路で cgroup を作らないため、フィールドの無いレコードに対応する
+/// cgroup は存在しない。本番経路での start 時の追記〔`UpdateStateRequest::with_cgroup_scope`〕の結線は #1717。
 ///
 /// `supervisorPid`・`health`・`restartCount`（TASK-157.2・SUP-1。supervisor が使う項目）は
 /// [`SupervisionState`] に対応する。`supervisorPid` と `health` は `None` なら書かず、`restartCount` は
@@ -1841,13 +1835,13 @@ fn open_nowait(path: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
 /// 破損（`Internal`）とする（型不一致・負値・`u32` 超過は JSON 復号の失敗として同じく破損扱い）。
 /// `annotations`（SUP-12・TASK-169.5.1。label）は空なら書かない。不正（件数・長さ超過・不正キー）は
 /// 破損（`Internal`）とし、キーの無い既存ファイルは空として読む。
-/// `rlimits`（SUP-12・SUP-6・TASK-169 追補・#1467。launch 時の rlimit の記録）は `None` なら書かない。
+/// `rlimits`（SUP-12・SUP-6・TASK-169 追補。launch 時の rlimit の記録）は `None` なら書かない。
 /// `[{"type":"RLIMIT_NOFILE","soft":512,"hard":1500},...]`（OCI `process.rlimits` と同じ名前）で、読み込み側は
 /// `RlimitKind::from_oci_name` → `Rlimit::new` → `Rlimits::new` で組み直し、未知の名前・`soft > hard`・種別の
 /// 重複・17 件以上は破損（`Internal`）とする。キーの無い既存ファイルは `None`（記録なし）として読む。16 種そろって
 /// いない集合は破損にしない（完全性の判定は exec 側。トレイト契約 11）。最悪でも 16 件 × 約 80 B（約 1.3 KiB）で、
 /// [`MAX_STATE_FILE_BYTES`] の余裕に収まる。
-/// `launchIsolation`（SUP-6・CORE-5・SEC-1・TASK-163 追補・#1468。launch 時の分離の記録）は `None` なら書かない。
+/// `launchIsolation`（SUP-6・CORE-5・SEC-1・TASK-163 追補。launch 時の分離の記録）は `None` なら書かない。
 /// `{"root":{"dev":N,"ino":N},"landlock":{"handled":N,"rules":[{"path":"/","allowed":N,"origin":"root"},
 /// {"path":"/data","allowed":N,"origin":"mount","index":3},{"path":"/dev","allowed":N,"origin":"implicit"}]}}` で、
 /// 読み込み側は件数を確保の前に [`MAX_RECORDED_RULES`] で検証し、`/` → ルート・`MountDestination::parse` →
@@ -1855,7 +1849,7 @@ fn open_nowait(path: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
 /// ビット範囲・先頭・重複を検証する。種別と由来の不一致・未知の origin・`mount` の `index` 欠落は破損（`Internal`）。
 /// キーの無い既存ファイルは `None`（記録なし）として読む。ルール数が上限に近い構成は [`MAX_STATE_FILE_BYTES`]
 /// を超えうる。その場合は書き込みが `InvalidArgument` で拒否され launch も失敗する（黙って上限を上げない）。
-/// `launchIsolation.id_mapping`（CORE-6・SEC-5・REPAIR-4・#2388。launch が使った ID 写像）は `None` なら書かない。
+/// `launchIsolation.id_mapping`（CORE-6・SEC-5・REPAIR-4。launch が使った ID 写像）は `None` なら書かない。
 /// `{"model":"single"|"subordinate","uid":[{"container_id":0,"host_id":1000,"size":1},...],"gid":[...]}` で、読み込み側は
 /// 件数を確保の前に [`MAX_RECORDED_ID_EXTENTS`] で検証し、`RecordedIdMapping::new` で組み直す（未知の model・ホスト ID 0・
 /// 重複・モデルと形の不一致は破損〔`Internal`〕）。キーの無い既存ファイルは `None`（記録なし。「single」と推測しない）。
@@ -1878,7 +1872,7 @@ struct StateDto {
     /// 特別な終了理由（`oomKilled`。CRI-2・CORE-4）。`stopped` のときだけ許し、キー欠落は `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     termination_reason: Option<String>,
-    /// 終了検知時刻（UNIX epoch からのナノ秒。CRI-5・OCI-5・SUP-1・#3682）。`stopped` のときだけ許し、
+    /// 終了検知時刻（UNIX epoch からのナノ秒。CRI-5・OCI-5・SUP-1）。`stopped` のときだけ許し、
     /// 0 以下・型違いは破損。キー欠落（導入前の版が書いたファイル・時刻を取れなかった記録）は `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exited_at_nanos: Option<i64>,
@@ -1886,7 +1880,7 @@ struct StateDto {
     cgroup_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cgroup_instance: Option<u64>,
-    /// インスタンス識別子（契約 16。CRI-5・SEC-1・#4220）。create で割り当てた revision。キー欠落（導入前の版が
+    /// インスタンス識別子（契約 16。CRI-5・SEC-1）。create で割り当てた revision。キー欠落（導入前の版が
     /// 書いたファイル）は `None` で後から埋めず、`revision` を超える値は破損。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instance: Option<u64>,
@@ -1902,10 +1896,10 @@ struct StateDto {
     rlimits: Option<Vec<RlimitDto>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_isolation: Option<LaunchIsolationDto>,
-    /// core が作った rootfs の記録（OCI-7・OCI-5・#2378）。キー欠落は `None`（利用者が用意した rootfs）。
+    /// core が作った rootfs の記録（OCI-7・OCI-5）。キー欠落は `None`（利用者が用意した rootfs）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_rootfs: Option<ImageRootfsDto>,
-    /// 明示 stop の記録（SUP-9・SUP-3・#2440。契約 14）。`stopped` のときだけ `true` を許し、キー欠落は `false`
+    /// 明示 stop の記録（SUP-9・SUP-3。契約 14）。`stopped` のときだけ `true` を許し、キー欠落は `false`
     /// （導入前の版が書いた state.json は未記録として読む）。
     #[serde(default, skip_serializing_if = "is_false")]
     explicit_stop: bool,
@@ -1925,7 +1919,7 @@ struct ImageRootfsDto {
     /// 作成世代の所有トークン。キー欠落（旧記録）は `None` で、delete は消さない（fail-closed）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<String>,
-    /// 木の所有者の種別。`"subordinate"` のみ（キー欠落はホストの ID）。不明な値は破損（SEC-5・#2540）。
+    /// 木の所有者の種別。`"subordinate"` のみ（キー欠落はホストの ID）。不明な値は破損（SEC-5）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ownership: Option<String>,
 }
@@ -1935,13 +1929,13 @@ struct ImageRootfsDto {
 struct LaunchIsolationDto {
     root: RootDto,
     landlock: LandlockDto,
-    /// launch が評価した監査の網羅（SEC-4・#2027）。無ければ `NotRecorded`（旧記録を「網羅している」と読まない）。
+    /// launch が評価した監査の網羅（SEC-4）。無ければ `NotRecorded`（旧記録を「網羅している」と読まない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit_coverage: Option<AuditCoverageDto>,
-    /// launch が使った ID 写像（CORE-6・#2388）。無ければ記録なし。
+    /// launch が使った ID 写像（CORE-6）。無ければ記録なし。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id_mapping: Option<IdMappingDto>,
-    /// launch が適用した capability の許可集合（`CAP_*` 名。SEC-1・CRI-2・#2666）。無ければ記録なし
+    /// launch が適用した capability の許可集合（`CAP_*` 名。SEC-1・CRI-2）。無ければ記録なし
     /// （導入前の launch は OCI 既定集合で起動したため、exec は OCI 既定集合として扱う）。
     /// キー欠落だけを旧記録として許し、`null` を含む配列以外は破損として拒否する（fail-closed）。
     #[serde(
@@ -1950,7 +1944,7 @@ struct LaunchIsolationDto {
         deserialize_with = "capabilities_array"
     )]
     capabilities: Option<Vec<String>>,
-    /// launch が適用した `root.readonly` の実効値（CLI-1・SUP-12・#2828）。キー欠落だけを旧記録（`None`）と
+    /// launch が適用した `root.readonly` の実効値（CLI-1・SUP-12）。キー欠落だけを旧記録（`None`）と
     /// 読み、`null` や bool 以外は破損として拒否する（fail-closed）。
     #[serde(
         default,
@@ -1958,7 +1952,7 @@ struct LaunchIsolationDto {
         deserialize_with = "root_readonly_bool"
     )]
     root_readonly: Option<bool>,
-    /// pod の pid ns へ参加して起動したときの pod の pid ns の素性（CRI-2・SEC-1・#4813）。キー欠落だけを
+    /// pod の pid ns へ参加して起動したときの pod の pid ns の素性（CRI-2・SEC-1）。キー欠落だけを
     /// 「参加なし」（旧記録を含む）と読み、`null` や数値の組以外は破損として拒否する（fail-closed）。
     #[serde(
         default,
@@ -2027,7 +2021,7 @@ struct AuditCoverageDto {
     policy: String,
     seccomp_kill: CoverageLayerDto,
     landlock: CoverageLayerDto,
-    /// 縮退の監査記録を書けなかった事実（SEC-4・REPAIR-4・#2468）。書くのは `"failed"` のときだけ。無ければ失敗なし。
+    /// 縮退の監査記録を書けなかった事実（SEC-4・REPAIR-4）。書くのは `"failed"` のときだけ。無ければ失敗なし。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     record: Option<String>,
 }
@@ -2087,7 +2081,7 @@ struct RootDto {
 struct LandlockDto {
     handled: u64,
     rules: Vec<LandlockRuleDto>,
-    /// カーネル監査の要求の記録（SEC-4・#2026）。無ければ `NotRecorded`（旧記録を「監査あり」と読まない）。
+    /// カーネル監査の要求の記録（SEC-4）。無ければ `NotRecorded`（旧記録を「監査あり」と読まない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit: Option<LandlockAuditDto>,
 }
@@ -2138,10 +2132,10 @@ struct LandlockRuleDto {
     origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index: Option<u64>,
-    /// launch 時のマウントの識別子（SEC-1・SEC-4・#3201）。Mount 由来のルール（`mount` / `tmpfs` / `implicit`）だけが
+    /// launch 時のマウントの識別子（SEC-1・SEC-4）。Mount 由来のルール（`mount` / `tmpfs` / `implicit`）だけが
     /// 持つ。キーが無ければ旧記録（exec は拒否する）。`null`・型違い・`root` の規則への付与・一部だけの付与は破損。
     /// 1 規則あたり約 70〜90 バイト増えるため、識別子つきで `MAX_STATE_FILE_BYTES` に収まる現実的な規則数は
-    /// およそ数百本まで（超える構成は従来どおり書き込みが `InvalidArgument` で失敗し、launch も失敗する）。
+    /// およそ数百本まで（超える構成は書き込みが `InvalidArgument` で失敗し、launch も失敗する）。
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -2285,7 +2279,7 @@ impl LaunchIsolationDto {
 }
 
 /// `pod_pid_ns` のキーが在るとき `{dev, ino}` の数値の組だけを受ける（`null` は拒否。`default` がキー欠落を `None` に
-/// する。#4813）。
+/// する）。
 fn pod_pid_ns_object<'de, D>(d: D) -> Result<Option<RootDto>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2310,7 +2304,7 @@ where
 }
 
 /// 記録された `CAP_*` 名を許可集合へ組み直す。件数は確保の前に既知の capability 数で検証し、未知名・
-/// OCI 既定外を含む集合は破損として拒否する（`ContainerCapabilities::restrict`。SEC-1・#2666）。
+/// OCI 既定外を含む集合は破損として拒否する（`ContainerCapabilities::restrict`。SEC-1）。
 fn capabilities_from_names(names: &[String]) -> Result<ContainerCapabilities, ()> {
     if names.len() > Capability::ALL.len() {
         return Err(());
@@ -2593,7 +2587,7 @@ impl StateDto {
 /// 保持している間は [`LOCK_RETRY_INTERVAL`]（1ms）間隔で再試行し、`deadline` を過ぎたら `Timeout` で失敗する（無期限に待たない）。
 /// std の `File::try_lock` のみを使うため追加依存なしで 3 OS で動く。ロックは `StoreGuard` の drop の明示 unlock で解放され、
 /// 保持プロセスが死んでも OS が解放する。待ち順は保証しない（公平性は解放側の
-/// `LOCK_HANDOFF_GAP` で補う。期限は変わらない。#2229）。
+/// `LOCK_HANDOFF_GAP` で補う。期限は変わらない）。
 fn lock_file_until(file: &File, deadline: Instant) -> Result<(), TraitError> {
     loop {
         match file.try_lock() {
@@ -2619,7 +2613,7 @@ fn lock_file_until(file: &File, deadline: Instant) -> Result<(), TraitError> {
 mod platform_tests {
     use super::*;
 
-    /// OCI-7・REPAIR-1（#4776）: plugin-cri と CLI が共有するイメージストアの相対パスの値を固定する。
+    /// OCI-7・REPAIR-1: plugin-cri と CLI が共有するイメージストアの相対パスの値を固定する。
     #[test]
     fn oci7_4776_cri_image_store_subdir_value_is_fixed() {
         assert_eq!(CRI_IMAGE_STORE_SUBDIR, ".cri/images");
@@ -2680,7 +2674,7 @@ mod platform_tests {
         assert_eq!(called.get(), 0);
     }
 
-    /// SUP-1・REPAIR-5・#2229: 参照が無く解放から間隔が経ったゲートだけを回収する。
+    /// SUP-1・REPAIR-5: 参照が無く解放から間隔が経ったゲートだけを回収する。
     #[test]
     fn sup1_repair5_2229_prune_idle_gates_keeps_recent_and_used() {
         let now = Instant::now();
@@ -2709,7 +2703,7 @@ mod platform_tests {
         assert_eq!(left, ["held", "keep", "recent", "used"]);
     }
 
-    /// SUP-1・REPAIR-5・#2229: 前回解放が無い・間隔が経過済みなら待たない。
+    /// SUP-1・REPAIR-5: 前回解放が無い・間隔が経過済みなら待たない。
     #[test]
     fn sup1_repair5_2229_handoff_wait_zero_when_no_gap_needed() {
         let now = Instant::now();
@@ -2719,7 +2713,7 @@ mod platform_tests {
         assert_eq!(handoff_wait(Some(old), now, deadline), Duration::ZERO);
     }
 
-    /// SUP-1・#2229: 間隔の半分しか経っていなければ残りの半分だけ待つ。
+    /// SUP-1: 間隔の半分しか経っていなければ残りの半分だけ待つ。
     #[test]
     fn sup1_repair5_2229_handoff_wait_returns_remaining_gap() {
         let now = Instant::now();
@@ -2731,7 +2725,7 @@ mod platform_tests {
         );
     }
 
-    /// REPAIR-5・#2229: 待ちは期限までの残りで頭打ちになり、期限後は 0。
+    /// REPAIR-5: 待ちは期限までの残りで頭打ちになり、期限後は 0。
     #[test]
     fn sup1_repair5_2229_handoff_wait_is_capped_by_deadline() {
         let now = Instant::now();
@@ -2740,7 +2734,7 @@ mod platform_tests {
         assert_eq!(handoff_wait(Some(now), now, now), Duration::ZERO);
     }
 
-    /// SUP-1・#2229: 同じ状態ルートを共有するゲートは、保持中は取れず、解放後も間隔が経つまで取れない。
+    /// SUP-1: 同じ状態ルートを共有するゲートは、保持中は取れず、解放後も間隔が経つまで取れない。
     #[test]
     fn sup1_2229_root_gate_enforces_gap_across_acquirers() {
         let gate = RootGate::default();
@@ -2757,7 +2751,7 @@ mod platform_tests {
         gate.release();
     }
 
-    /// SUP-1・#2229: 同じ正規ルートは同じゲートを共有し、別ルートは別ゲートになる。
+    /// SUP-1: 同じ正規ルートは同じゲートを共有し、別ルートは別ゲートになる。
     #[test]
     fn sup1_2229_root_gate_is_shared_per_root() {
         let a1 = root_gate(Path::new("/gate-test/a"));
@@ -2772,7 +2766,7 @@ mod platform_tests {
     }
 
     /// 一時領域（`ScratchDir`。drop で消える）とその下のロックファイルのパスを返す。
-    /// 呼び出し側は試験の最後まで guard を束縛する（pid だけの名前の残骸を避ける。#3373・REPAIR-12）。
+    /// 呼び出し側は試験の最後まで guard を束縛する（pid だけの名前の残骸を避ける。REPAIR-12）。
     fn scratch_lock_file(tag: &str) -> (crate::scratch_root::ScratchDir, PathBuf) {
         let scratch = crate::scratch_root::ScratchDir::new(
             &format!("fandhe-state-lockfile-{tag}"),
@@ -2823,7 +2817,7 @@ mod platform_tests {
         }
     }
 
-    /// OCI-5・REPAIR-5（#3471）: fork 子が `@lock` の fd 複製を持って待機していても、`StoreGuard` の drop の
+    /// OCI-5・REPAIR-5: fork 子が `@lock` の fd 複製を持って待機していても、`StoreGuard` の drop の
     /// 直後に別の取得が期限内に通る。陽性対照として、close だけでは子の持つ OFD のロックが残ることも固定する。
     #[cfg(unix)]
     #[test]
@@ -2866,7 +2860,7 @@ mod platform_tests {
         assert!(matches!(control, Err(std::fs::TryLockError::WouldBlock)));
     }
 
-    /// OCI-5・REPAIR-5（#3471）: unlock が失敗しても close は続き、panic せず `UnlockFailed` を返す。
+    /// OCI-5・REPAIR-5: unlock が失敗しても close は続き、panic せず `UnlockFailed` を返す。
     #[cfg(unix)]
     #[test]
     fn oci5_repair5_3471_release_continues_close_when_unlock_fails() {
@@ -2898,7 +2892,7 @@ mod platform_tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
-        // 明示 unlock で解放する（close だけでは並列の fork 子が fd の複製を持つ間は解放されない。#3292・#3420）。
+        // 明示 unlock で解放する（close だけでは並列の fork 子が fd の複製を持つ間は解放されない）。
         holder.unlock().unwrap();
         drop(holder);
         drop(waiter);
@@ -2912,14 +2906,14 @@ mod platform_tests {
         holder.try_lock().unwrap();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            // 並列の他の試験の fork 子が fd の複製を持っても `LOCK_UN` で解放される（REPAIR-12・#3292・#3420）。
+            // 並列の他の試験の fork 子が fd の複製を持っても `LOCK_UN` で解放される（REPAIR-12）。
             holder.unlock().unwrap();
             drop(holder);
         });
         let waiter = open_lock(&path);
         lock_file_until(&waiter, Instant::now() + Duration::from_secs(5)).unwrap();
         releaser.join().unwrap();
-        // こちらも明示 unlock で解放する（並列の fork 子が複製を持つ間は、close だけでは解放されない。#5074）。
+        // こちらも明示 unlock で解放する（並列の fork 子が複製を持つ間は、close だけでは解放されない）。
         waiter.unlock().unwrap();
         drop(waiter);
         // 解放済みなら即座に取れる。
@@ -3053,12 +3047,12 @@ mod platform_tests {
         );
     }
 
-    /// OCI-5・SEC-4・WIN-1・CLI-1（#4332）: Windows ホストでは状態ルートを作らずに `FailedPrecondition` で
-    /// 設計上の恒久拒否をする（#2428 の案 C）。
+    /// OCI-5・SEC-4・WIN-1・CLI-1: Windows ホストでは状態ルートを作らずに `FailedPrecondition` で
+    /// 設計上の恒久拒否をする。
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn oci5_4332_open_is_rejected_by_design_on_windows_host() {
-        // 作られないことを照合するため、排他作成の `ScratchDir` の下の存在しない子を渡す（#3434・REPAIR-12）。
+        // 作られないことを照合するため、排他作成の `ScratchDir` の下の存在しない子を渡す（REPAIR-12）。
         let scratch = crate::scratch_root::ScratchDir::new(
             "fandhe-state-store-nolinux",
             std::time::Duration::from_secs(10),
@@ -3077,7 +3071,7 @@ mod platform_tests {
     }
 }
 
-/// macOS の信頼境界の検査の試験（OCI-5・SEC-4・CLI-1。#2247）。`temp_dir` は `/var` から `/private/var` への
+/// macOS の信頼境界の検査の試験（OCI-5・SEC-4・CLI-1）。`temp_dir` は `/var` から `/private/var` への
 /// symlink の下にあるため、正規化してから使う。実行時の確認は main の macOS 実行が担う。
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
@@ -3086,7 +3080,7 @@ mod macos_tests {
 
     /// 試験ごとの専用ディレクトリ（drop で削除）。
     ///
-    /// pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+    /// pid だけの名前を先に消さず、排他作成の `ScratchDir` の子を使う（REPAIR-12）。
     struct Dir(
         PathBuf,
         #[allow(dead_code)] // drop で後始末するための guard（#3434・REPAIR-12）。
@@ -3304,7 +3298,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// OCI-5・REPAIR-5（#3471）: unlock 失敗の固定行は 1 行の JSON で、`UnlockFailed` のときだけ socket へ出る。
+    /// OCI-5・REPAIR-5: unlock 失敗の固定行は 1 行の JSON で、`UnlockFailed` のときだけ socket へ出る。
     #[test]
     fn oci5_repair5_3471_unlock_failure_line_is_fixed_json() {
         use std::os::fd::AsFd as _;
@@ -3329,7 +3323,7 @@ mod tests {
     /// テスト用一時ディレクトリ（drop で削除）。`tempfile` は依存に追加しない。
     ///
     /// 状態ルートは `ScratchDir` の子にする（親は Linux で共有 flock を持つため親を渡さない）。pid と連番の
-    /// 名前を先に消す旧方式の置き換え（#3434・REPAIR-12）。
+    /// 名前を先に消す旧方式の置き換え（REPAIR-12）。
     struct TmpDir(
         PathBuf,
         #[allow(dead_code)] // drop で後始末するための guard（#3434・REPAIR-12）。
@@ -3360,7 +3354,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-12・#3434: 旧方式の pid と連番の名前の残骸（FIFO を含む）があっても `TmpDir` は別名の状態ルートを
+    /// REPAIR-12: 旧方式の pid と連番の名前の残骸（FIFO を含む）があっても `TmpDir` は別名の状態ルートを
     /// 作って `open` に成功し、残骸に触れない。drop は自分のパスだけを消す。
     #[test]
     fn repair12_3434_tmp_dir_ignores_legacy_pid_residue() {
@@ -3596,7 +3590,7 @@ mod tests {
         assert_eq!(next.revision(), StateRevision::from_raw(3));
     }
 
-    /// CORE-2・OCI-6・PLUG-1（契約 8・#4814）: 不在を確かめた旧い配置は、`expected_revision` での CAS で新しいスコープと
+    /// CORE-2・OCI-6・PLUG-1（契約 8）: 不在を確かめた旧い配置は、`expected_revision` での CAS で新しいスコープと
     /// 書き込み直前の revision の組へ記録し直せる。証跡の配置が既存と違う・配置が無い・revision が古いときは
     /// `FailedPrecondition` で `state.json` も revision も変えない。
     #[test]
@@ -3756,7 +3750,7 @@ mod tests {
         );
     }
 
-    /// OCI-5・CRI-5・SEC-1・#4220（契約 16）: create はインスタンス識別子に割り当てた revision を記録する。
+    /// OCI-5・CRI-5・SEC-1（契約 16）: create はインスタンス識別子に割り当てた revision を記録する。
     #[test]
     fn oci5_4220_create_assigns_instance_equal_to_revision() {
         let t = TmpDir::new("inst-create");
@@ -4000,7 +3994,7 @@ mod tests {
         .unwrap()
     }
 
-    /// SUP-12・SUP-6・TASK-169 追補・#1467: rlimit の記録が `state.json` に OCI 名で書かれ、update で引き継がれ・
+    /// SUP-12・SUP-6・TASK-169 追補: rlimit の記録が `state.json` に OCI 名で書かれ、update で引き継がれ・
     /// 置き換えられ、再オープン後の get でも同じ値で読める（契約 11）。
     #[test]
     fn sup12_task169_rlimits_persist_survive_update_and_replace() {
@@ -4044,7 +4038,7 @@ mod tests {
         assert_eq!(replaced.rlimits(), Some(&next));
     }
 
-    /// 後方互換（#1467）: rlimit を記録しないレコードは `rlimits` キーを書かず、キーの無い既存 `state.json` は
+    /// 後方互換: rlimit を記録しないレコードは `rlimits` キーを書かず、キーの無い既存 `state.json` は
     /// `None` として読める。
     #[test]
     fn sup12_task169_absent_rlimits_are_omitted_and_legacy_reads_none() {
@@ -4061,7 +4055,7 @@ mod tests {
         assert!(got.rlimits().is_none());
     }
 
-    /// #1467: 不正な rlimits（未知の名前・soft > hard・重複・17 件・型違い）は破損（Internal）。
+    /// 不正な rlimits（未知の名前・soft > hard・重複・17 件・型違い）は破損（Internal）。
     #[test]
     fn sup12_task169_invalid_rlimits_are_corrupted() {
         let t = TmpDir::new("rlimbad");
@@ -4099,7 +4093,7 @@ mod tests {
         }
     }
 
-    /// #1467: 16 種そろった記録は上限内で書け、読める（不完全な集合も破損にしない）。
+    /// 16 種そろった記録は上限内で書け、読める（不完全な集合も破損にしない）。
     #[test]
     fn sup12_task169_full_sixteen_rlimits_fit_in_state_file() {
         let t = TmpDir::new("rlim16");
@@ -4149,7 +4143,7 @@ mod tests {
         )
     }
 
-    /// SEC-4・#2026: カーネル監査の要求・縮退の記録が JSON の具体値で往復し、無い旧記録は `NotRecorded`、
+    /// SEC-4: カーネル監査の要求・縮退の記録が JSON の具体値で往復し、無い旧記録は `NotRecorded`、
     /// 不正な mode・ABI は破損として拒否される。
     #[test]
     fn sec4_state_landlock_audit_roundtrip() {
@@ -4191,7 +4185,7 @@ mod tests {
         }
     }
 
-    /// SEC-4・#2027: 監査の網羅の記録が JSON の具体値で往復し、無い旧記録は `NotRecorded`、
+    /// SEC-4: 監査の網羅の記録が JSON の具体値で往復し、無い旧記録は `NotRecorded`、
     /// 矛盾する語彙は破損として拒否される。
     #[test]
     fn sec4_2027_state_audit_coverage_roundtrip() {
@@ -4237,7 +4231,7 @@ mod tests {
         }
     }
 
-    /// SEC-4・REPAIR-4・#2468: 縮退の監査記録の失敗が `"record":"failed"` で往復し、失敗なしではキーが無く、
+    /// SEC-4・REPAIR-4: 縮退の監査記録の失敗が `"record":"failed"` で往復し、失敗なしではキーが無く、
     /// 未知の語彙・縮退していない評価との矛盾は破損として拒否される。
     #[test]
     fn sec4_2468_state_audit_coverage_record_roundtrip() {
@@ -4279,7 +4273,7 @@ mod tests {
         assert!(dto.into_record().is_err());
     }
 
-    /// SEC-1・CRI-2・#2666: capability の許可集合の記録が `CAP_*` 名の具体値で往復し、キーの無い旧記録は
+    /// SEC-1・CRI-2: capability の許可集合の記録が `CAP_*` 名の具体値で往復し、キーの無い旧記録は
     /// `None`、未知名・OCI 既定外・件数超過・型不正は破損として拒否される。
     #[test]
     fn sec1_cri2_state_capabilities_roundtrip_and_rejects_corruption() {
@@ -4322,7 +4316,7 @@ mod tests {
         assert!(serde_json::from_value::<LaunchIsolationDto>(v).is_err());
     }
 
-    /// CLI-1・SUP-12・#2828: `root.readonly` の実効値の記録が bool で往復し、キーの無い旧記録は `None`、
+    /// CLI-1・SUP-12: `root.readonly` の実効値の記録が bool で往復し、キーの無い旧記録は `None`、
     /// `null`・文字列・数値は破損として拒否される。
     #[test]
     fn cli1_sup12_state_root_readonly_roundtrip_and_rejects_corruption() {
@@ -4348,7 +4342,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・SEC-1・#4813: pod の pid ns の素性が `{dev, ino}` で往復し、キーの無い旧記録は `None`、`null`・数値・欠けた
+    /// CRI-2・SEC-1: pod の pid ns の素性が `{dev, ino}` で往復し、キーの無い旧記録は `None`、`null`・数値・欠けた
     /// 組は破損として拒否される。
     #[test]
     fn cri2_4813_state_pod_pid_ns_roundtrip_and_rejects_corruption() {
@@ -4378,7 +4372,7 @@ mod tests {
         }
     }
 
-    /// CORE-6・SEC-5・#2388: ID 写像の記録が JSON の具体値で往復し、無い旧記録は記録なし、
+    /// CORE-6・SEC-5: ID 写像の記録が JSON の具体値で往復し、無い旧記録は記録なし、
     /// 不正な値（未知の model・ホスト ID 0・重複・形の不一致・件数超過）は破損として拒否される。
     #[test]
     fn core6_2388_state_id_mapping_roundtrip_and_rejects_corruption() {
@@ -4425,7 +4419,7 @@ mod tests {
         }
     }
 
-    /// SEC-1・SEC-4・#3201: Mount 由来のルールの識別子が JSON の具体値で往復し、`mount` の無い旧記録は
+    /// SEC-1・SEC-4: Mount 由来のルールの識別子が JSON の具体値で往復し、`mount` の無い旧記録は
     /// `Absent` として読め、`null`・不正な値(`mnt_id` 0)は破損として拒否される。
     #[test]
     fn sec1_3201_state_mount_identity_roundtrip_and_legacy() {
@@ -4474,7 +4468,7 @@ mod tests {
         }
     }
 
-    /// SUP-6・TASK-163 追補・#1468: launch 時の分離の記録が `state.json` に書かれ（形を具体値で照合）、update で
+    /// SUP-6・TASK-163 追補: launch 時の分離の記録が `state.json` に書かれ（形を具体値で照合）、update で
     /// 引き継がれ・置き換えられ、再オープン後の get でも同じ値で読める（契約 12）。
     #[test]
     fn sup6_task163_1468_launch_isolation_persists_survives_update_and_replaces() {
@@ -4515,7 +4509,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(replaced.launch_isolation(), Some(&iso(200)));
-        // #2238: Clear は記録を消し、state.json にキーを残さず、続く Inherit でも None のまま（再オープン後も）。
+        // Clear は記録を消し、state.json にキーを残さず、続く Inherit でも None のまま（再オープン後も）。
         let cleared = store
             .update(
                 &UpdateStateRequest::new(
@@ -4546,7 +4540,7 @@ mod tests {
         ImageRootfsRecord::new(PathBuf::from(path), dev, ino).unwrap()
     }
 
-    /// OCI-7・OCI-5・#2378: core が作った rootfs の記録が `state.json` に書かれ（形を具体値で照合）、update で
+    /// OCI-7・OCI-5: core が作った rootfs の記録が `state.json` に書かれ（形を具体値で照合）、update で
     /// 引き継がれ、再オープン後の get でも同じ値で読める（契約 13）。
     #[test]
     fn oci7_oci5_image_rootfs_persists_and_survives_update() {
@@ -4581,7 +4575,7 @@ mod tests {
         );
     }
 
-    /// OCI-5・#2378: 記録しないレコードは `imageRootfs` キーを書かず、キーの無い既存 `state.json` は `None` として読める。
+    /// OCI-5: 記録しないレコードは `imageRootfs` キーを書かず、キーの無い既存 `state.json` は `None` として読める。
     #[test]
     fn oci7_image_rootfs_token_persists_and_rejects_malformed() {
         let tok = "0123456789abcdef0123456789abcdef".to_owned();
@@ -4613,7 +4607,7 @@ mod tests {
         assert!(got.image_rootfs().is_none());
     }
 
-    /// OCI-5・SEC-1・#2378: 不正な `imageRootfs`（絶対パス・`..`・予約名・空）は破損（Internal）として読む。
+    /// OCI-5・SEC-1: 不正な `imageRootfs`（絶対パス・`..`・予約名・空）は破損（Internal）として読む。
     #[test]
     fn oci5_invalid_image_rootfs_is_corrupted() {
         let t = TmpDir::new("imgrootbad");
@@ -4639,7 +4633,7 @@ mod tests {
         }
     }
 
-    /// OCI-5・SEC-5・#2540: `imageRootfs.ownership` は `subordinate` だけを書き・読み、キー欠落はホストの ID、
+    /// OCI-5・SEC-5: `imageRootfs.ownership` は `subordinate` だけを書き・読み、キー欠落はホストの ID、
     /// 不明な値は破損として拒否する。
     #[test]
     fn sec5_image_rootfs_ownership_round_trips_and_rejects_unknown() {
@@ -4686,7 +4680,7 @@ mod tests {
         ContainerStatus::stopped(rec.id().clone(), Some(1))
     }
 
-    /// SUP-9・SUP-3・OCI-5・#2440: `explicitStop` を持たない既存の state.json は未記録として読め、未記録は書かない。
+    /// SUP-9・SUP-3・OCI-5: `explicitStop` を持たない既存の state.json は未記録として読め、未記録は書かない。
     #[test]
     fn sup9_explicit_stop_absent_key_reads_not_recorded_and_is_omitted() {
         let t = TmpDir::new("exstopnone");
@@ -4704,7 +4698,7 @@ mod tests {
         assert!(read_json(&t, "web").get("explicitStop").is_none());
     }
 
-    /// SUP-9・SUP-3・#2440: `Stopped` への指定付き update で記録され、再読み込みでも `Recorded`、
+    /// SUP-9・SUP-3: `Stopped` への指定付き update で記録され、再読み込みでも `Recorded`、
     /// 指定なしの `Stopped` への update（health 更新など）では引き継がれる（契約 14）。
     #[test]
     fn sup9_explicit_stop_persists_round_trip_and_carries_over_on_stopped() {
@@ -4731,7 +4725,7 @@ mod tests {
         assert_eq!(health.explicit_stop(), ExplicitStop::Recorded);
     }
 
-    /// SUP-9・SUP-3・#2440: `Running` への update では記録を落とす（次のクラッシュで `unless-stopped` を抑止しない）。
+    /// SUP-9・SUP-3: `Running` への update では記録を落とす（次のクラッシュで `unless-stopped` を抑止しない）。
     #[test]
     fn sup9_explicit_stop_is_dropped_when_leaving_stopped() {
         let t = TmpDir::new("exstopdrop");
@@ -4748,7 +4742,7 @@ mod tests {
         assert!(read_json(&t, "web").get("explicitStop").is_none());
     }
 
-    /// SUP-9・SUP-3・#2440: `Stopped` 以外の status への指定付き update は `InvalidArgument` で、書き込まない。
+    /// SUP-9・SUP-3: `Stopped` 以外の status への指定付き update は `InvalidArgument` で、書き込まない。
     #[test]
     fn sup9_explicit_stop_on_non_stopped_update_is_rejected() {
         let t = TmpDir::new("exstopbad");
@@ -4766,7 +4760,7 @@ mod tests {
         assert_eq!(got.revision(), rec.revision());
     }
 
-    /// SUP-9・SUP-3・OCI-5・#2440: `explicitStop: true` と `running` の組は破損（Internal）として読む。
+    /// SUP-9・SUP-3・OCI-5: `explicitStop: true` と `running` の組は破損（Internal）として読む。
     #[test]
     fn sup9_explicit_stop_with_running_status_is_corrupted() {
         let t = TmpDir::new("exstopcorrupt");
@@ -4788,7 +4782,7 @@ mod tests {
         assert_eq!(got.explicit_stop(), ExplicitStop::Recorded);
     }
 
-    /// OCI-5・SEC-1・#2378: `ImageRootfsRecord::new` は bundle の外・展開中の木を指せる値を作らせない。
+    /// OCI-5・SEC-1: `ImageRootfsRecord::new` は bundle の外・展開中の木を指せる値を作らせない。
     #[test]
     fn oci5_image_rootfs_record_rejects_unsafe_paths() {
         for bad in [
@@ -4817,7 +4811,7 @@ mod tests {
         assert_eq!(ok.identity(), (7, 9));
         assert_eq!(format!("{ok:?}"), "ImageRootfsRecord { .. }");
     }
-    /// 後方互換（#1468）: 記録しないレコードは `launchIsolation` キーを書かず、キーの無い既存 `state.json` は
+    /// 後方互換: 記録しないレコードは `launchIsolation` キーを書かず、キーの無い既存 `state.json` は
     /// `None` として読める。
     #[test]
     fn sup6_task163_1468_absent_launch_isolation_is_omitted_and_legacy_reads_none() {
@@ -4830,7 +4824,7 @@ mod tests {
         assert!(got.launch_isolation().is_none());
     }
 
-    /// #1468: 不正な launchIsolation は破損（Internal）。未知の origin・パスと origin の不一致・`..` を含む
+    /// 不正な launchIsolation は破損（Internal）。未知の origin・パスと origin の不一致・`..` を含む
     /// destination・index 欠落・ビット範囲外・handled 外の allowed・先頭が root でない・重複・件数超過。
     #[test]
     fn sup6_task163_1468_invalid_launch_isolation_is_corrupted() {
@@ -4887,7 +4881,7 @@ mod tests {
         }
     }
 
-    /// #1468: 上限（`MAX_STATE_FILE_BYTES`）を超える記録の書き込みは構造化エラーで拒否する（黙って切り詰めない）。
+    /// 上限（`MAX_STATE_FILE_BYTES`）を超える記録の書き込みは構造化エラーで拒否する（黙って切り詰めない）。
     #[test]
     fn sup6_task163_1468_oversized_launch_isolation_write_is_rejected() {
         let t = TmpDir::new("isobig");
@@ -5326,7 +5320,7 @@ mod tests {
     }
 
     /// OCI-5・TASK-31.2: 一時ファイルの残骸があっても delete で `<id>/` ごと消える。無関係な
-    /// ファイルがあれば `<id>/` は残る（従来挙動）。
+    /// ファイルがあれば `<id>/` は残る。
     #[test]
     fn oci5_delete_removes_dir_even_with_temp_residue() {
         let t = TmpDir::new("delresidue");
@@ -5385,7 +5379,7 @@ mod tests {
         }
     }
 
-    /// OCI-6・SUP-1・PLUG-12（#2174）: 異常終了で残った自 UID 所有の `supervisor.sock` があっても delete が
+    /// OCI-6・SUP-1・PLUG-12: 異常終了で残った自 UID 所有の `supervisor.sock` があっても delete が
     /// 成功し、`<id>/` ごと消える。
     #[test]
     fn oci6_delete_removes_stale_supervisor_socket_and_dir() {
@@ -5400,8 +5394,8 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    /// OCI-6・PLUG-12（#2174）: 同名でもソケット以外（通常ファイル・symlink・ディレクトリ）は消さず、
-    /// `<id>/` を残す（従来どおり。symlink の先も無傷）。
+    /// OCI-6・PLUG-12: 同名でもソケット以外（通常ファイル・symlink・ディレクトリ）は消さず、
+    /// `<id>/` を残す（symlink の先も無傷）。
     #[test]
     fn oci6_delete_keeps_non_socket_supervisor_sock() {
         let t = TmpDir::new("nonsock");
@@ -5430,7 +5424,7 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"keep");
     }
 
-    /// OCI-6・PLUG-12（#2174）: `supervisor.sock` が FIFO でも消さず、O_PATH で開くため読み手不在でもブロックしない。
+    /// OCI-6・PLUG-12: `supervisor.sock` が FIFO でも消さず、O_PATH で開くため読み手不在でもブロックしない。
     #[test]
     fn oci6_delete_keeps_fifo_supervisor_sock_without_blocking() {
         let t = TmpDir::new("fifosock");
@@ -5451,7 +5445,7 @@ mod tests {
         assert!(fs::symlink_metadata(&fifo).is_ok());
     }
 
-    /// OCI-6・SEC-1（#2174）: `purge_corrupted`（生存確認の無い回復操作）は `supervisor.sock` に触れない。
+    /// OCI-6・SEC-1: `purge_corrupted`（生存確認の無い回復操作）は `supervisor.sock` に触れない。
     #[test]
     fn oci6_purge_corrupted_does_not_touch_supervisor_socket() {
         let t = TmpDir::new("purgesock");
@@ -5464,7 +5458,7 @@ mod tests {
         assert!(dir.join("supervisor.sock").exists());
     }
 
-    /// PLUG-12・SEC-1（#2174）: 消してよいのはソケットかつ実効 UID 所有のものだけ（他 UID 所有は偽）。
+    /// PLUG-12・SEC-1: 消してよいのはソケットかつ実効 UID 所有のものだけ（他 UID 所有は偽）。
     #[test]
     fn plug12_sweepable_control_socket_requires_socket_and_own_uid() {
         assert!(is_sweepable_control_socket(true, 1000, 1000));
@@ -5967,7 +5961,7 @@ mod tests {
         assert!(started.elapsed() < STATE_LOCK_TIMEOUT + Duration::from_secs(5));
     }
 
-    /// REPAIR-5・CRI-5・OCI-6（#4239）: ロックの取得が遅い（他が保持している）ときの `delete_until` は、
+    /// REPAIR-5・CRI-5・OCI-6: ロックの取得が遅い（他が保持している）ときの `delete_until` は、
     /// 呼び出し元の絶対期限（既定の 5 秒より短い 300 ms）で `Timeout` になり、記録は残る。
     #[test]
     fn repair5_4239_delete_until_lock_wait_honors_caller_deadline() {
@@ -5994,8 +5988,8 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・CRI-5・OCI-6（#4239）: ロックを取れても（空いている）、記録を消す前に期限が過ぎて
-    /// いれば記録を消さず `Timeout`。期限内なら従来どおり消える。
+    /// REPAIR-5・CRI-5・OCI-6: ロックを取れても（空いている）、記録を消す前に期限が過ぎて
+    /// いれば記録を消さず `Timeout`。期限内なら消える。
     #[test]
     fn repair5_4239_delete_until_rechecks_deadline_after_lock() {
         let t = TmpDir::new("until-after-lock");
@@ -6022,7 +6016,7 @@ mod tests {
         assert!(!t.path().join("a").exists());
     }
 
-    /// REPAIR-5・CRI-5・OCI-6（#4239）: 入口の確認とロック取得の後、レコードの読み取り・照合が遅くて期限が
+    /// REPAIR-5・CRI-5・OCI-6: 入口の確認とロック取得の後、レコードの読み取り・照合が遅くて期限が
     /// 過ぎた場合も、破壊的な削除の直前の確認で記録を消さず `Timeout`（遅い読み取りの偽物は `before_commit`）。
     #[test]
     fn repair5_4239_delete_locked_rechecks_deadline_before_removing() {
@@ -6049,7 +6043,7 @@ mod tests {
         assert!(!t.path().join("a").exists());
     }
 
-    /// REPAIR-5・OCI-6（#4239）: 期限なしの `delete` と同じ検査（revision 不一致・不在）を `delete_until` も返す。
+    /// REPAIR-5・OCI-6: 期限なしの `delete` と同じ検査（revision 不一致・不在）を `delete_until` も返す。
     #[test]
     fn oci6_4239_delete_until_keeps_delete_contract() {
         let t = TmpDir::new("until-contract");
@@ -6090,7 +6084,7 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= STATE_LOCK_TIMEOUT, "{elapsed:?}");
         assert!(elapsed < STATE_LOCK_TIMEOUT + Duration::from_secs(5));
-        // 明示 unlock で解放する。close だけだと fork 子の fd 複製で解放が遅れ、直後の get が飢える（#3292・#3420）。
+        // 明示 unlock で解放する。close だけだと fork 子の fd 複製で解放が遅れ、直後の get が飢える。
         holder.unlock().unwrap();
         drop(holder);
         let got = store.get(&GetStateRequest::new(cid("a"))).unwrap();
@@ -6194,7 +6188,7 @@ mod tests {
         );
     }
 
-    /// OCI-5・CRI-5（#3682）: 終了検知時刻は往復で具体値が残り、キー無しは `None`、
+    /// OCI-5・CRI-5: 終了検知時刻は往復で具体値が残り、キー無しは `None`、
     /// `stopped` 以外での出現・0 以下・型違いは破損。
     #[test]
     fn oci5_3682_exited_at_nanos_roundtrip_and_strict() {

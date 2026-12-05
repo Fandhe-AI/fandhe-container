@@ -1,9 +1,9 @@
-//! 読み取り専用にするパスの暗黙の固定集合の唯一の定義（SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補・#1850）。
+//! 読み取り専用にするパスの暗黙の固定集合の唯一の定義（SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補）。
 //!
 //! # 役割
 //!
-//! オーナー判断（2026-10-12・#1315）で、OCI の `linux.readonlyPaths` 相当は `config.json` に関係なく
-//! ランタイムが常に適用する固定集合になった（`/dev` 系の先例は #1609 と [`crate::dev_mounts`]）。
+//! OCI の `linux.readonlyPaths` 相当は `config.json` に関係なくランタイムが常に適用する固定集合である
+//! （`/dev` 系の先例は [`crate::dev_mounts`]）。
 //! 対象のパスをここに 1 か所で持つ。定義と適用を分け、適用側は `crate::exec` の
 //! `run_pre_pivot` の段（`readonly_paths`）が担う。OS に依存しない純粋な定数と関数だけを置く。
 //!
@@ -21,10 +21,10 @@
 //!   （rootless の再帰 ro bind が見せるホスト側の子マウントは、コンテナ内 root がホストの非特権 UID に写る〔SEC-5〕ため
 //!   利用者がホストで読める範囲を超えず、すべて読み取り専用。範囲を広げるかはオーナー判断待ち。#2014）
 //!
-//! 覆う側（`maskedPaths` 相当）の固定集合は同じ置き場所の [`MASKED_PROC_PATHS`]（#1851）と、sysfs を供給する構成での
-//! `/sys` 配下の [`MASKED_SYS_PATHS`]・[`thermal_throttle_path`]（#2014）。
+//! 覆う側（`maskedPaths` 相当）の固定集合は同じ置き場所の [`MASKED_PROC_PATHS`] と、sysfs を供給する構成での
+//! `/sys` 配下の [`MASKED_SYS_PATHS`]・[`thermal_throttle_path`]。
 //!
-//! # config の指定（追加のみ。#1852・TASK-29 追補）
+//! # config の指定（追加のみ。TASK-29 追補）
 //!
 //! config の `linux.maskedPaths` / `linux.readonlyPaths` は検証済みの [`ProtectedPath`] として保持し、
 //! [`readonly_targets`] / [`masked_targets`] で固定集合の後ろへ足す（和集合）。固定集合を外す・緩める手段は無い。
@@ -42,10 +42,10 @@ pub const READONLY_PROC_PATHS: [&str; 5] = [
     "/proc/sysrq-trigger",
 ];
 
-/// 覆う（中身を見せない）`/proc` 配下のパス（SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補・#1851）。
+/// 覆う（中身を見せない）`/proc` 配下のパス（SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補）。
 ///
-/// OCI の `linux.maskedPaths` 相当。オーナー判断（2026-10-12・#1315）で `config.json` に関係なくランタイムが
-/// 常に適用する固定集合になった。適用は `crate::exec` の `run_pre_pivot` の `masked_paths` 段が担う。
+/// OCI の `linux.maskedPaths` 相当。`config.json` に関係なくランタイムが
+/// 常に適用する固定集合である。適用は `crate::exec` の `run_pre_pivot` の `masked_paths` 段が担う。
 ///
 /// # 出典
 ///
@@ -56,8 +56,8 @@ pub const READONLY_PROC_PATHS: [&str; 5] = [
 ///
 /// # `/sys` 配下
 ///
-/// moby の `/sys` 配下の項目は本定数に含めない。sysfs を供給する構成（`exec::mount_sysfs`。#2020）でだけ
-/// [`MASKED_SYS_PATHS`] と [`thermal_throttle_path`] を [`masked_targets`] が足す（#2014）。
+/// moby の `/sys` 配下の項目は本定数に含めない。sysfs を供給する構成（`exec::mount_sysfs`）でだけ
+/// [`MASKED_SYS_PATHS`] と [`thermal_throttle_path`] を [`masked_targets`] が足す。
 pub const MASKED_PROC_PATHS: [&str; 10] = [
     "/proc/acpi",
     "/proc/asound",
@@ -71,7 +71,7 @@ pub const MASKED_PROC_PATHS: [&str; 10] = [
     "/proc/timer_stats",
 ];
 
-/// sysfs を供給する構成で覆う `/sys` 配下の固定のパス（SEC-2・TASK-29 追補・#2014）。
+/// sysfs を供給する構成で覆う `/sys` 配下の固定のパス（SEC-2・TASK-29 追補）。
 ///
 /// # 出典
 ///
@@ -83,7 +83,7 @@ pub const MASKED_SYS_PATHS: [&str; 2] = ["/sys/devices/virtual/powercap", "/sys/
 /// `/sys/devices/system/cpu/possible` から受ける CPU 番号の件数の上限（`NR_CPUS` の最大値）。
 ///
 /// Linux v6.12 の `arch/x86/Kconfig`（X86_64 の `NR_CPUS_RANGE_END`）は 8192、`arch/arm64/Kconfig` の `NR_CPUS` は
-/// 2〜4096。より大きい値は不正として拒否し、無制限の確保・tmpfs の載せすぎを防ぐ（#2014）。
+/// 2〜4096。より大きい値は不正として拒否し、無制限の確保・tmpfs の載せすぎを防ぐ。
 pub const MAX_SYSFS_CPUS: u32 = 8192;
 
 /// `possible` の読み取りバイト数の上限（`0-8191` 級の範囲リストには十分）。
@@ -295,7 +295,7 @@ pub fn readonly_targets(extra: &[ProtectedPath]) -> Vec<ReadonlyTarget<'_>> {
 /// （CPU 番号の昇順）-> config 由来。重複は後ろを捨てる。
 ///
 /// `sys_cpus` は sysfs を供給したときだけ `Some`（`possible` から [`parse_possible_cpus`] で得た番号。`possible` が
-/// 無ければ `Some(&[])`）。`None` なら `/sys` 配下は足さない（供給しない構成では image の内容を解釈しない。#2014）。
+/// 無ければ `Some(&[])`）。`None` なら `/sys` 配下は足さない（供給しない構成では image の内容を解釈しない）。
 pub fn masked_targets<'a>(
     sys_cpus: Option<&[u32]>,
     extra: &'a [ProtectedPath],
@@ -320,7 +320,7 @@ pub fn masked_targets<'a>(
 mod tests {
     use super::*;
 
-    /// SEC-2・CORE-5（#1850）: `/proc` 配下の 5 件が moby の定義どおりの順序と値である。
+    /// SEC-2・CORE-5: `/proc` 配下の 5 件が moby の定義どおりの順序と値である。
     #[test]
     fn sec2_readonly_proc_paths_are_the_moby_five_in_order() {
         assert_eq!(
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(READONLY_SYS_PATH, "/sys");
     }
 
-    /// SEC-2（#1850）: すべて `/proc/` 始まりで、正規形（`..`・`//`・末尾 `/` なし）である。
+    /// SEC-2: すべて `/proc/` 始まりで、正規形（`..`・`//`・末尾 `/` なし）である。
     #[test]
     fn sec2_readonly_proc_paths_are_canonical_and_under_proc() {
         for p in READONLY_PROC_PATHS {
@@ -348,7 +348,7 @@ mod tests {
         }
     }
 
-    /// SEC-2（#1850）: 要素列への分解は具体値で、不正な形は `None`。
+    /// SEC-2: 要素列への分解は具体値で、不正な形は `None`。
     #[test]
     fn sec2_components_splits_and_rejects_non_canonical() {
         assert_eq!(components("/proc/sys"), Some(vec!["proc", "sys"]));
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(components("/"), None);
     }
 
-    /// SEC-2（#1851）: 覆う `/proc` 配下の 10 件が moby の定義どおりの順序と値である。
+    /// SEC-2: 覆う `/proc` 配下の 10 件が moby の定義どおりの順序と値である。
     #[test]
     fn sec2_masked_proc_paths_are_the_moby_ten_in_order() {
         assert_eq!(
@@ -380,7 +380,7 @@ mod tests {
         );
     }
 
-    /// SEC-2（#1851）: すべて `/proc/` 始まりの正規形（2 要素）で、読み取り専用の集合と互いに素である
+    /// SEC-2: すべて `/proc/` 始まりの正規形（2 要素）で、読み取り専用の集合と互いに素である
     /// （適用順「読み取り専用 -> 覆う」の前提を機械で守る）。
     #[test]
     fn sec2_masked_proc_paths_are_canonical_and_disjoint_from_readonly() {
@@ -397,7 +397,7 @@ mod tests {
         }
     }
 
-    /// SEC-2（#1851）: 種別ごとの覆い方。symlink・デバイス等は覆わない。
+    /// SEC-2: 種別ごとの覆い方。symlink・デバイス等は覆わない。
     #[test]
     fn sec2_mask_method_by_kind() {
         assert_eq!(mask_method(TargetKind::File), Some(MaskMethod::BindDevNull));
@@ -409,7 +409,7 @@ mod tests {
         ProtectedPath::parse(v, 4096).expect("valid")
     }
 
-    /// OCI-4（#1852）: 正規化と拒否の具体値。
+    /// OCI-4: 正規化と拒否の具体値。
     #[test]
     fn oci4_protected_path_normalizes_and_rejects() {
         assert_eq!(pp("/proc//kcore/").as_str(), "/proc/kcore");
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(ProtectedPath::parse(&format!("{at_limit}a"), 4096), None);
     }
 
-    /// SEC-2（#1852）: config が空でも固定集合は同じ順序で全件残る（外せない）。
+    /// SEC-2: config が空でも固定集合は同じ順序で全件残る（外せない）。
     #[test]
     fn sec2_targets_without_extra_equal_fixed_sets() {
         assert_eq!(masked_targets(None, &[]), MASKED_PROC_PATHS.to_vec());
@@ -443,7 +443,7 @@ mod tests {
         assert!(ro[..5].iter().all(|t| !t.dir_only));
     }
 
-    /// SEC-2（#1852）: config 由来は固定集合の後ろに足され、重複は 1 つにまとまる。
+    /// SEC-2: config 由来は固定集合の後ろに足され、重複は 1 つにまとまる。
     #[test]
     fn sec2_targets_append_extra_and_dedup() {
         let extra = [pp("/proc/kcore"), pp("/extra"), pp("/extra/"), pp("/sys")];
@@ -458,7 +458,7 @@ mod tests {
         assert_eq!((r[7].path, r[7].dir_only), ("/extra", false));
     }
 
-    /// SEC-2（#2014）: `/sys` 配下の固定の 2 件は moby の値と並びで、正規形である。
+    /// SEC-2: `/sys` 配下の固定の 2 件は moby の値と並びで、正規形である。
     #[test]
     fn sec2_masked_sys_paths_are_the_moby_two_in_order() {
         assert_eq!(
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(components(MASKED_SYS_PATHS[1]).map(|c| c.len()), Some(2));
     }
 
-    /// SEC-2（#2014）: `thermal_throttle` のパスは具体値。
+    /// SEC-2: `thermal_throttle` のパスは具体値。
     #[test]
     fn sec2_thermal_throttle_path_values() {
         assert_eq!(
@@ -482,7 +482,7 @@ mod tests {
         );
     }
 
-    /// SEC-2（#2014）: `possible` の展開（範囲・単一・改行）の具体値。
+    /// SEC-2: `possible` の展開（範囲・単一・改行）の具体値。
     #[test]
     fn sec2_parse_possible_cpus_expands_ranges() {
         assert_eq!(parse_possible_cpus("0", 8192), Ok(vec![0]));
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(all.last(), Some(&8191));
     }
 
-    /// SEC-2（#2014）: 書式違反は `Malformed`、上限超えは展開前に `TooMany`。
+    /// SEC-2: 書式違反は `Malformed`、上限超えは展開前に `TooMany`。
     #[test]
     fn sec2_parse_possible_cpus_rejects_bad_input() {
         for bad in [
@@ -526,7 +526,7 @@ mod tests {
         );
     }
 
-    /// SEC-2（#2014）: sysfs ありのとき `/proc` 10 件 -> `/sys` 2 件 -> thermal_throttle -> config の並び。
+    /// SEC-2: sysfs ありのとき `/proc` 10 件 -> `/sys` 2 件 -> thermal_throttle -> config の並び。
     /// config の `/sys/firmware` は重複として除かれ、sysfs なしでは末尾に残る。
     #[test]
     fn sec2_masked_targets_with_sysfs_orders_and_dedups() {

@@ -1,10 +1,10 @@
-//! 暗黙の固定集合（`/dev`・`/dev/pts`・`/dev/shm`）の唯一の定義（CORE-1・CORE-5・SEC-1・TASK-29 追補・#1657）。
+//! 暗黙の固定集合（`/dev`・`/dev/pts`・`/dev/shm`）の唯一の定義（CORE-1・CORE-5・SEC-1・TASK-29 追補）。
 //!
 //! # 役割
 //!
-//! オーナー判断（2026-10-10・#1609）で、これら 3 つは `config.json` の `mounts[]` に関係なく
-//! ランタイムが常に載せるマウントになった。マウント先・fs 種別・属性（`nosuid` / `nodev` / `noexec` /
-//! 読み取り専用）をここに 1 か所で持ち、実マウント側と Landlock 側が同じ定義を参照して食い違わないようにする。
+//! これら 3 つは `config.json` の `mounts[]` に関係なくランタイムが常に載せるマウントである。
+//! マウント先・fs 種別・属性（`nosuid` / `nodev` / `noexec` / 読み取り専用）をここに 1 か所で持ち、
+//! 実マウント側と Landlock 側が同じ定義を参照して食い違わないようにする。
 //! OS に依存しない純粋な型だけを置く（`landlock`・`exec`・`sys` は Linux 限定のため、そちらへ置くと
 //! `tmpfs` が参照できず 3 OS のビルドが壊れる）。
 //!
@@ -14,13 +14,13 @@
 //! - `crate::exec`（`devices`）: `/dev`・`/dev/pts` の事後検証で [`ImplicitDevMount::destination`] を使う。
 //!   fsmount の属性ビットは `sys` が固定で持ち、`sys` の単体テストが本定義との一致を照合する
 //! - `crate::oci_runtime::start`: `linux.readonlyPaths` / `maskedPaths` が暗黙のマウント先と同じか祖先を指す config を
-//!   fork 前に拒否する（#2015）
+//!   fork 前に拒否する
 //! - `crate::landlock`: [`ImplicitDevMounts`] に従い、実マウントの属性から導いた最小の権利でルールを足す
 //!
-//! # `/dev/shm` を載せない構成（#1672 事後監査 P2）
+//! # `/dev/shm` を載せない構成
 //!
 //! `--ipc=host` では `/dev/shm` の tmpfs を載せない（ホストの `/dev/shm` は、`mounts[]` の bind
-//! `/dev/shm` で利用者が明示したときだけ載る。許可リストの宛先で、手書き bundle〔CLI・stack〕からも通る。#4888・
+//! `/dev/shm` で利用者が明示したときだけ載る。許可リストの宛先で、手書き bundle〔CLI・stack〕からも通る。
 //! `docs/design/dev-default-mounts.md` 3.4）。`/dev/shm` を bind で受ける起動も、暗黙の tmpfs を載せないため同じ
 //! `WithoutShm` になる（launcher が実効の tmpfs 集合から選ぶ）。その構成で `/dev/shm` のルールを入れると、適用時にパスが無く
 //! 起動を拒否する。そのため [`ImplicitDevMounts::WithoutShm`] を用意し、実際に載せる tmpfs の集合から
@@ -28,21 +28,20 @@
 //! どの variant でも、適用時に各パスが期待する fs の独立したマウントであることを `crate::landlock` が確かめる
 //! （載っていなければ `landlock_implicit_mount_missing` / `_mismatch` の `FailedPrecondition` で拒否する）。
 //!
-//! # 読み取り専用の root との関係（#1672 事後監査 P2・CORE-5）
+//! # 読み取り専用の root との関係（CORE-5）
 //!
 //! `/dev` は書き込みと実行が可能な tmpfs（runc・Docker と同じ）で、Landlock でも `WRITE` を許す。そのため
-//! `root.readonly=true` で `mounts[]` が空でも、`/dev`（と `/dev/shm`）には書き込める。「読み取り専用の root で
-//! `mounts[]` が空なら書き込めるパスが無い」という #1657 以前の性質は成り立たない。
+//! `root.readonly=true` で `mounts[]` が空でも、`/dev`（と `/dev/shm`）には書き込める。
 
 /// 暗黙に載るマウント 1 件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ImplicitDevMount {
-    /// `/dev`（専用の tmpfs。#1652・#1653）。
+    /// `/dev`（専用の tmpfs）。
     Dev,
-    /// `/dev/pts`（独立した devpts。#1656）。
+    /// `/dev/pts`（独立した devpts）。
     DevPts,
-    /// `/dev/shm`（tmpfs。#1654）。
+    /// `/dev/shm`（tmpfs）。
     DevShm,
 }
 
@@ -61,20 +60,20 @@ pub struct ImplicitMountAttrs {
 }
 
 /// `/dev` の tmpfs のモード（`sys::DevTmpfsCreate` と `mounts[]` の許可表〔`oci_runtime::implicit_mounts`〕が共有する唯一の定義。
-/// OS に依存しない。#1653・#4714）。
+/// OS に依存しない）。
 pub(crate) const DEV_TMPFS_MODE: u32 = 0o755;
 /// `/dev` の tmpfs の大きさ（バイト。64 MiB。runc の `size=65536k` と同じ）。
 pub(crate) const DEV_TMPFS_SIZE_BYTES: u64 = 64 * 1024 * 1024;
-/// devpts の pty スレーブのモード（`mode=`。`sys::DevptsCreate` と許可表が共有する。#1656・#4714）。
+/// devpts の pty スレーブのモード（`mode=`。`sys::DevptsCreate` と許可表が共有する）。
 pub(crate) const DEVPTS_MODE: u32 = 0o620;
 /// devpts の `/dev/pts/ptmx` のモード（`ptmxmode=`）。
 pub(crate) const DEVPTS_PTMXMODE: u32 = 0o666;
 
-/// devpts の `gid=` の指定（#1663 事後監査 P3。SEC-1・SEC-5）。
+/// devpts の `gid=` の指定（SEC-1・SEC-5）。
 ///
 /// runc と同じ tty グループ（5）を渡すか、`gid` のキー自体を渡さない（カーネル既定。rootless で gid 5 が
 /// 写像されていないとき）かの 2 通りに型で限り、crate 内からも任意の gid を渡せないようにする。devpts の作成
-/// （`sys::DevptsCreate`）と `mounts[]` の許可表（`oci_runtime::implicit_mounts`）が共有する（OS に依存しない。#4714）。
+/// （`sys::DevptsCreate`）と `mounts[]` の許可表（`oci_runtime::implicit_mounts`）が共有する（OS に依存しない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -136,8 +135,8 @@ impl ImplicitDevMount {
 
     /// 実マウントの属性。
     ///
-    /// `/dev` は runc 方式（`nosuid` + `strictatime`）で `nodev`・`noexec` を付けない（#1652・#1653）。
-    /// `/dev/pts` は pty のスレーブを開くため `nodev` を付けない（#1656）。
+    /// `/dev` は runc 方式（`nosuid` + `strictatime`）で `nodev`・`noexec` を付けない。
+    /// `/dev/pts` は pty のスレーブを開くため `nodev` を付けない。
     pub const fn attrs(self) -> ImplicitMountAttrs {
         match self {
             Self::Dev => ImplicitMountAttrs {
@@ -164,16 +163,16 @@ impl ImplicitDevMount {
 
 /// 暗黙マウントを Landlock のルールに含めるか。
 ///
-/// `None` は rootfs にこれらのマウントが無い経路（専用の `/dev` を載せない最小入口 `spawn_container`。配線しないと #2700 で決定。本番では使われず、
-/// 本番の launcher は起動オプションの tmpfs 集合から [`ImplicitDevMounts::for_tmpfs_set`] で選ぶ。`--ipc=host` の `WithoutShm` は
-/// `LaunchOptions` 経由で結線済み。SUP-12・#2625）向けで、
+/// `None` は rootfs にこれらのマウントが無い経路（専用の `/dev` を載せない最小入口 `spawn_container`。
+/// 本番では使われず、本番の launcher は起動オプションの tmpfs 集合から [`ImplicitDevMounts::for_tmpfs_set`] で選ぶ。
+/// `--ipc=host` の `WithoutShm` は `LaunchOptions` 経由で結線済み。SUP-12）向けで、
 /// ルールが減るだけで権利は広がらない（緩む方向には働かない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ImplicitDevMounts {
     /// 3 件すべて。
     All,
-    /// `/dev` と `/dev/pts` だけ（`/dev/shm` を載せない `--ipc=host` 等の構成。#1672 事後監査 P2）。
+    /// `/dev` と `/dev/pts` だけ（`/dev/shm` を載せない `--ipc=host` 等の構成）。
     WithoutShm,
     /// 含めない。
     None,
@@ -251,7 +250,7 @@ mod tests {
         assert!(ImplicitDevMounts::None.entries().is_empty());
     }
 
-    /// SUP-12・CORE-5（#1672 事後監査 P2）: `/dev/shm` を含む集合は `All`、含まない集合（`--ipc=host`）は
+    /// SUP-12・CORE-5: `/dev/shm` を含む集合は `All`、含まない集合（`--ipc=host`）は
     /// `WithoutShm`。`/dev/shm` 配下だけの件（`/dev/shm/sub`）では `/dev/shm` 自体は載らないため `WithoutShm`。
     #[test]
     fn sup12_core5_implicit_dev_mounts_follow_the_tmpfs_set() {

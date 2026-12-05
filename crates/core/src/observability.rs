@@ -1,15 +1,14 @@
 //! 観測性（メトリクス）の集計型（REPAIR-4・TASK-84.1）。
 //!
 //! read / write / create / start 等の各操作について、成功・失敗カウントとレイテンシ分布
-//! （min・mean・p95・max。PoC-8 の `op_stats` 相当）を表す固定スキーマの値型だけを定義する。
-//! 後続の記録・出力・計装はこの型の上に積まれる。「壊れた値を表現できない型」（REPAIR-2）とし、
-//! 生成は検証つきコンストラクタのみ、フィールドは private にして構築後の矛盾を防ぐ。
+//! （min・mean・p95・max。PoC-8 の `op_stats` 相当）を表す固定スキーマの値型を定義する。
+//! 「壊れた値を表現できない型」（REPAIR-2）とし、生成は検証つきコンストラクタのみ、
+//! フィールドは private にして構築後の矛盾を防ぐ。
 //! エラーは拡張点トレイトと共通の [`TraitError`]（`ErrorCode::InvalidArgument`。ERR-1）。
 //!
 //! # 記録 API（TASK-84.2）
 //!
 //! [`OpRecorder`] が操作の開始・終了を計測し、成功 / 失敗とレイテンシをスレッドセーフに集計する。
-//! 確定した判断は次のとおり。
 //!
 //! - p95 は nearest-rank（ソートして添字 `ceil(0.95 * n) - 1`。PoC-8 と同じ）で、対象は直近
 //!   [`LATENCY_WINDOW_CAP`] 件のウィンドウに限る（長寿命の supervisor でメモリを増やさないため）。
@@ -22,7 +21,7 @@
 //! # 構造化出力（TASK-84.3）
 //!
 //! [`OpRecorder::export_json_lines`] が集計スナップショットを JSON Lines（1 行 1 JSON オブジェクト・
-//! LF 終端）で任意の [`std::io::Write`] へ書き出す。確定した判断は次のとおり。
+//! LF 終端）で任意の [`std::io::Write`] へ書き出す。
 //!
 //! - 操作 1 種類につき 1 行（名前昇順）。全キーが常在する固定スキーマで、レイテンシが未取得
 //!   （0 件）でも 4 つのレイテンシキーは省略せず `null` を出す（キー集合を全行で一定にする）
@@ -30,9 +29,8 @@
 //! - 末尾にメタ行を常に 1 行出す（空の記録器でも `ops:0` で出る）。記録落ちを観測可能にするため
 //!   `{"event":"op_stats_meta","ops":3,"dropped_records":0}`
 //! - 単位は整数マイクロ秒（`_us`。io の `latency_us` と揃える。PoC-8 の ms 小数表記は採らない）。
-//!   行は共通ログ型 [`crate::logging::LogLine`]（level なし）で組み、バイト列は移行前の手組みと
-//!   完全に同じ（TASK-98.2・#3116・ERR-4）。タイムスタンプ・pid 等の共通ヘッダは付けない
-//!   （封筒に ts を入れない判断は `logging` の module doc を参照）
+//!   行は共通ログ型 [`crate::logging::LogLine`]（level なし）で組む（TASK-98.2・ERR-4）。
+//!   タイムスタンプ・pid 等の共通ヘッダは付けない（封筒に ts を入れない判断は `logging` の module doc を参照）
 //! - 全行を先に符号化してから、1 行を 1 回の `write_all`（本体 + LF）で書く。符号化の失敗（行長上限
 //!   超過など）は 1 行も書かずに `ErrorCode::Internal` で返す（黙って捨てず、部分出力も残さない）。
 //!   固定スキーマ（[`OpName`] は 64 バイト以下・整数のみ）では実際には起きず、起きれば不変条件の破れ
@@ -47,17 +45,13 @@
 //! 依存注入された `&OpRecorder` へ `record_op` で固定の操作名（`create`・`start`・`kill`・`delete`）を
 //! 記録する（全終了経路）。`tests/oci_lifecycle.rs` が 1 つの記録器を共有した際の反映を照合する。
 //!
-//! # 未実装範囲（REPAIR-3）
-//!
-//! 以下は未実装である。
+//! # 未接続の範囲と試験（REPAIR-3）
 //!
 //! - io の read / write 向け連携点は io 側の `fandhe_container_io::instrument::IoOpRecorder`
-//!   として定義済み（TASK-84.5）。core との接続は
-//!   `docs/architecture.md` の「計装アダプタの配置」の原則に従い、機能上の依存辺（core → io 等）を
-//!   入れる issue でアダプタも一緒に入れる（計装だけのために辺は足さない）。
+//!   として定義済み（TASK-84.5）。core との接続は `docs/architecture.md` の「計装アダプタの配置」の原則に従い、
+//!   機能上の依存辺（core → io 等）を入れる issue でアダプタも一緒に入れる（計装だけのために辺は足さない）。
 //!   io 側の計装は TASK-84.7
-//! - 結合テスト: 分布（min / mean / p95 / max）・件数の照合は `tests/observability.rs`
-//!   （TASK-84.6）で実装済み
+//! - 結合テスト: 分布（min / mean / p95 / max）・件数の照合は `tests/observability.rs`（TASK-84.6）
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -1137,7 +1131,7 @@ mod tests {
         );
     }
 
-    /// 移行前の手組み実装（バイト列の不変を照合する基準。TASK-98.2・#3116）。
+    /// 移行前の手組み実装（バイト列の不変を照合する基準。TASK-98.2）。
     fn legacy_us(v: Option<Duration>) -> String {
         match v {
             Some(d) => d.as_micros().to_string(),

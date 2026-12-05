@@ -21,8 +21,8 @@
 //!
 //! # 未対応（REPAIR-3: 実装済みを装わない）
 //!
-//! CLI・stack（TOML）からの配線（launcher への配線は `oci_runtime::LaunchOptions` で済み。#2625）、uid / gid 指定、単一ファイルの bind 注入（既存ディレクトリへ
-//! 1 ファイルだけ見せる）、利用者 tmpfs の配下への注入、環境変数由来の内容。
+//! CLI・stack（TOML）からの配線（launcher への配線は `oci_runtime::LaunchOptions` で済み）、uid / gid 指定、単一ファイルの
+//! bind 注入（既存ディレクトリへ 1 ファイルだけ見せる）、利用者 tmpfs の配下への注入、環境変数由来の内容。
 
 use crate::oci_runtime::{CONFIG_MAX_PATH_BYTES, MountDestination};
 use crate::tmpfs::{TMPFS_MAX_DESTINATION_DEPTH, TmpfsMountSet};
@@ -49,7 +49,7 @@ fn invalid(msg: &'static str) -> TraitError {
 
 /// 注入するファイルの内容。`Debug` は長さだけを出し、内容を表に出さない。
 ///
-/// # 内容の置き場（#2628・CORE-6・SEC-5）
+/// # 内容の置き場（CORE-6・SEC-5）
 ///
 /// 範囲写像（`RootlessSubordinateIds`）の起動では、supervisor → 中間プロセス → ID 写像の holder の順に fork する。
 /// holder は exec せず、`unshare(CLONE_NEWUSER)` から解放まで dumpable のため、同じ uid のホスト側プロセスが
@@ -109,7 +109,7 @@ impl InjectedContent {
     /// 通常ファイル以外（FIFO・デバイス・ディレクトリ・socket）は、開いた fd の `fstat` で判定して `InvalidArgument`
     /// で拒否する（パスでなく fd で見るので差し替えの窓は無い）。FIFO などでは `sendfile` / `read` が止まりうるし、
     /// `/dev/null` のような文字デバイスは空の secret として黙って通ってしまうため。検査は memfd の作成より前に置き、
-    /// 拒否時に副作用を残さない（#2759・#2728 P2-2・CORE-6・SEC-5）。
+    /// 拒否時に副作用を残さない（CORE-6・SEC-5）。
     pub fn from_file(file: &std::fs::File) -> Result<Self, TraitError> {
         let meta = file
             .metadata()
@@ -398,7 +398,7 @@ pub(crate) fn within(child: &str, parent: &str) -> bool {
 
 /// `a` と `b` が同一または祖先・子孫の関係か（要素単位。`/a/b` と `/a/bc` は関係なし）。
 ///
-/// `oci_runtime::bind_mounts`（#1911）の交差検査と共有する（規則を 1 か所に保つ）。
+/// `oci_runtime::bind_mounts` の交差検査と共有する（規則を 1 か所に保つ）。
 pub(crate) fn overlaps(a: &str, b: &str) -> bool {
     a == b || within(a, b) || within(b, a)
 }
@@ -431,7 +431,7 @@ impl InjectedFileSet {
                 "injected files must not be placed on /proc or below",
             ));
         }
-        // `/sys` 配下は sysfs を覆い隠すため拒否する（tmpfs と同じ理由。SEC-2・#2233）。
+        // `/sys` 配下は sysfs を覆い隠すため拒否する（tmpfs と同じ理由。SEC-2）。
         if parent == "/sys" || parent.starts_with("/sys/") {
             return Err(invalid(
                 "injected files must not be placed on /sys or below",
@@ -730,7 +730,7 @@ mod tests {
     }
 
     /// 一時ファイルに `bytes` を書いて開く（試験用。OS 共通）。guard は drop で消えるので、開いた `File` より前の
-    /// 束縛にする（Windows では開いたハンドルが先に閉じる順にする）。#3434・REPAIR-12。
+    /// 束縛にする（Windows では開いたハンドルが先に閉じる順にする）。REPAIR-12。
     fn host_file(
         tag: &str,
         bytes: &[u8],
@@ -749,7 +749,7 @@ mod tests {
         (scratch, dir, file)
     }
 
-    /// CORE-6・SEC-5(#2628): `from_file` は封印 memfd（fd 3 以上・close-on-exec・固定名・封印済み・長さ一致）に置き、
+    /// CORE-6・SEC-5: `from_file` は封印 memfd（fd 3 以上・close-on-exec・固定名・封印済み・長さ一致）に置き、
     /// `write_to` で元と同じ内容が具体値で書き出される。呼び出し元のメモリ扱いではない。
     #[cfg(target_os = "linux")]
     #[test]
@@ -797,7 +797,7 @@ mod tests {
         assert_eq!(std::fs::read(&out2_path).expect("read"), SENTINEL);
     }
 
-    /// CORE-6・SEC-5(#2628): `from_file` の上限は ちょうど 512 KiB まで成功、+1 は InvalidArgument。空は成功。
+    /// CORE-6・SEC-5: `from_file` の上限は ちょうど 512 KiB まで成功、+1 は InvalidArgument。空は成功。
     #[cfg(target_os = "linux")]
     #[test]
     fn core6_sec5_injected_content_from_file_bounds() {
@@ -816,7 +816,7 @@ mod tests {
         assert!(c.is_empty());
     }
 
-    /// CORE-6・SEC-5(#2759・#2728 P2-2): `from_file` は通常ファイル以外（文字デバイス `/dev/null`・ディレクトリ・
+    /// CORE-6・SEC-5: `from_file` は通常ファイル以外（文字デバイス `/dev/null`・ディレクトリ・
     /// FIFO の読み端）を `InvalidArgument` で拒否する（空の secret として通らない・止まらない）。
     #[cfg(unix)]
     #[test]
@@ -831,7 +831,7 @@ mod tests {
         assert_eq!(err_of(InjectedContent::from_file(&fifo)), expected);
     }
 
-    /// CORE-6・SEC-5(#2628): `from_file` は現在位置が先頭でない File でも先頭から読み、同じ File を
+    /// CORE-6・SEC-5: `from_file` は現在位置が先頭でない File でも先頭から読み、同じ File を
     /// 2 回読んでも同じ内容を返す（OS 非依存の契約）。
     #[test]
     fn core6_sec5_injected_content_from_file_ignores_cursor() {
@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(file.stream_position().expect("pos"), 5);
     }
 
-    /// CORE-6・SEC-5(#2628): 比較は同一性。clone 同士は等しく、同じ内容でも別々に作った封印 memfd や
+    /// CORE-6・SEC-5: 比較は同一性。clone 同士は等しく、同じ内容でも別々に作った封印 memfd や
     /// `Bytes` とは等しくない。`Debug` は長さだけで内容を出さない。
     #[cfg(target_os = "linux")]
     #[test]

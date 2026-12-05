@@ -1,7 +1,7 @@
-//! virtio-net の受信ポーラーの OS 非依存部分（#4030・MVM-5・MVM-1・REPAIR-5）。`unsafe` なし・全 OS でビルドする。
+//! virtio-net の受信ポーラーの OS 非依存部分（MVM-5・MVM-1・REPAIR-5）。`unsafe` なし・全 OS でビルドする。
 //!
 //! 役割: ゲストの kick なしに、ホスト側 backend のフレームを受信キューへ配送して割り込みを上げる周期処理の共通部品を置く。
-//! `NetBackend::recv` は待たない API で到着通知を持たないため、周期で取り出す（Linux の `microvm-net-rx`・#3742 と同じ判断）。
+//! `NetBackend::recv` は待たない API で到着通知を持たないため、周期で取り出す（Linux の `microvm-net-rx` と同じ判断）。
 //!
 //! 呼び出し元と使い分け:
 //! - macOS（`hvf::microvm`）: [`spawn_net_rx_poller`] で専用スレッド `hvf-net-rx` を起動し、`HvfMicroVm::start` がゲートを開く前に
@@ -17,8 +17,7 @@
 //! - スレッドは終了の直前に routes（transport、ゲスト RAM のスロット、線の保持）を落としてから報告を送る。つまり停止の報告を
 //!   受けた時点で、このスレッドが持つ RAM への参照は無い。
 //!
-//! 将来仕様（REPAIR-3）: backend の到着通知（TAP の fd の poll 等）への置き換えは TASK-75・TASK-117。アイドル時の起床は
-//! 毎秒 100 回（Linux と同値）で、CORE-7 の実測で問題になったら見直す。
+//! 将来仕様（REPAIR-3）: 到着通知（fd の poll 等）への置き換えは TASK-75・TASK-117。起床は毎秒 100 回（Linux と同値）で、CORE-7 の実測次第で見直す。
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};

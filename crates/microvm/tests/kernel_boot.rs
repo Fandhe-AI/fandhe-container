@@ -1,96 +1,27 @@
-//! 実 Linux カーネルの起動完走の結合試験（MVM-1・REPAIR-5・REPAIR-12・TASK-75.5・#3771）。`--ignored` 指定時だけ走る。
-//! 入力検査・ゲスト出力の照合は `support/guest_boot.rs` と共有する（macOS の `hvf_kernel_boot.rs` と同じ。#3986・MVM-5・REPAIR-1）。
-//!
-//! これまでの実機前提試験（`microvm.rs` 等）は合成ペイロードだけを動かす。本試験は利用者が用意した x86_64 の
-//! bzImage と、#3770 の最小 initrd（`scripts/build-microvm-test-initrd.sh`）で `MicroVm::assemble` →
-//! `load_kernel` → `start` を通し、実カーネルが userspace の `/init` まで到達してゲスト起因で止まることを照合する。
-//!
-//! 必要環境: Linux x86_64・`/dev/kvm` の読み書き権限（root 不要）・bzImage・`make microvm-test-initrd-build` の出力。
-//! 環境変数: `FANDHE_CONTAINER_MICROVM_KERNEL`（必須）・`_INITRD`・`_CMDLINE`・`_BOOT_TIMEOUT_SECS`（任意。既定は定数参照）。
-//!
-//! 観測手段: ゲストの `/init` が COM1 へ書く固定文字列（`MARKER`）を `SerialConsole` から行単位でちょうど 1 回数え、
-//! 停止理由が `StopReason::GuestShutdown`（`/init` の `reboot(RESTART)` → `reboot=t` の triple fault → `KVM_EXIT_SHUTDOWN`）、
-//! 起点が vCPU 0、エラー 0 件、UART の取りこぼし 0 バイトであることを具体値で照合する。期限切れで `stop` した
-//! `Requested` は合格にしない（失敗の診断経路）。
-//!
-//! 全体期限（REPAIR-5）: `.cargo/config.toml` の watchdog は `--ignored` を素通しするため、本試験自身の
-//! ポーリング期限・`stop` の期限・外側の `recv_timeout` が唯一の層になる。前提欠如は skip せず
-//! `kernel_boot: PRECONDITION FAILED (test environment, not a regression)` で落とす。
-//! ただし `KvmDevice::open` の失敗は、環境を示すコード（`NOT_FOUND`・`PERMISSION_DENIED`・`UNIMPLEMENTED`）のときだけこの行で落とし、
-//! それ以外は `kernel_boot: open: ...` の別の 1 行目で落とす（回帰を環境の問題に見せない。`support/kvm_precondition.rs`・#3992）。
-//!
-//! 追加の構成（#3865・MVM-1・REPAIR-12。いずれも同じ実機前提の形）:
-//! - vCPU 2 台: MP テーブル（#3888。`mptable_x86`）で AP が Linux にオンラインになる。2 台構成で最後まで起動し、
-//!   BSP 起因の停止で 2 台とも回収される（`vcpu_count` = 2・起点 vCPU 0）ことに加え、`smp: Brought up 1 node, 2 CPUs` の行が
-//!   ちょうど 1 回出ることを照合する。
-//! - virtio-block 1 台（1 MiB・読み取り専用）: 起動元は initrd のまま。観測器が STATUS への書き込みで DRIVER_OK を含む
-//!   最初の値 `0x0F`・FAILED 0 件・QUEUE_READY=1 の回数 1 を、backend が `read_at` 1 回以上かつ offset 0 を読んだ回 1 回以上を照合する。
-//! - virtio-block の中身の照合（#3889・MVM-1・REPAIR-12）: `MICROVM_TEST_INITRD_VARIANT=block-read make microvm-test-initrd-build`
-//!   の initrd（`FANDHE_CONTAINER_MICROVM_BLOCK_INITRD`。既定 `target/microvm-test-initrd/x86_64-block-read/initrd.cpio`）は、
-//!   `/dev/vda` の先頭 512 バイトを読み、先頭 32 バイトが `BLOCK_SENTINEL` と一致したときだけ `BLOCK_OK_MARKER` を出す
-//!   （不一致・失敗は `BLOCK_MISMATCH_MARKER`）。backend の offset 0 に sentinel を置いた構成で一致 marker 1 回・不一致 0 回、
-//!   0 埋めの構成（陰性対照）で不一致 marker 1 回・一致 0 回を照合し、ゲストに中身が届いたことを end-to-end で示す。
-//!   カーネルには `CONFIG_DEVTMPFS=y` が要る（init が `/dev` に devtmpfs をマウントする）。
-//! - virtio-net 1 台: STATUS の DRIVER_OK `0x0F`・FAILED 0 件・QUEUE_READY=1 の回数 2（receiveq・transmitq）。既定の initrd
-//!   には interface を上げる userspace が無いので、この試験では RX・TX を照合しない。
-//! - virtio-net の TX の照合（#3894・MVM-1・REPAIR-12）: `MICROVM_TEST_INITRD_VARIANT=net-tx make microvm-test-initrd-build`
-//!   の initrd（`FANDHE_CONTAINER_MICROVM_NET_TX_INITRD`。既定 `target/microvm-test-initrd/x86_64-net-tx/initrd.cpio`）は、
-//!   AF_PACKET で `eth0` を上げて固定フレーム（`NET_TX_FRAME`・60 バイト）を 1 回送り、`sendto` が 60 を返したときだけ
-//!   `NET_TX_OK_MARKER` を出す（失敗は `NET_TX_FAILED_MARKER`）。backend が受けたフレームの中に `NET_TX_FRAME` と完全一致する
-//!   ものが 1 件以上あることを照合する（カーネルが IPv6 の RS 等を出すことがあるため、一致以外のフレームは許す）。
-//!   net 0 台の陰性対照では `SIOCGIFINDEX` が失敗し、失敗 marker が出ることを照合する。
-//!   カーネルには `CONFIG_PACKET=y` が要る。
-//! - virtio-net の RX の照合（#3919・MVM-1・REPAIR-12）: `MICROVM_TEST_INITRD_VARIANT=net-rx make microvm-test-initrd-build`
-//!   の initrd（`FANDHE_CONTAINER_MICROVM_NET_RX_INITRD`。既定 `target/microvm-test-initrd/x86_64-net-rx/initrd.cpio`）は、
-//!   AF_PACKET（protocol 0x88B6）で `eth0` を上げ、`SO_RCVTIMEO` 5 秒で `recvfrom` し、`NET_RX_FRAME`（60 バイト）と完全一致
-//!   したときだけ `NET_RX_OK_MARKER` を出す（期限切れ・失敗・不一致 16 回は `NET_RX_FAILED_MARKER`）。陽性は backend に
-//!   フレームを 1 件積んでおく構成で、ok marker 1 回・failed 0 回・`delivered == 1` を照合する。積むのは起動前だが、
-//!   受信ポーラー（`interrupt::poll_net_rx`）は DRIVER_OK と receiveq の ready が揃うまで `recv` を呼ばないので、渡るのは
-//!   DRIVER_OK の後になる（ゲストの受信バッファがまだ無ければ device が 1 件を保持して次の poll で配送する）。Linux の NAPI は
-//!   IFF_UP で有効になり、`/init` は IFF_UP より前に socket を作る。陰性対照は virtio-net はあるがフレームを積まない構成で、
-//!   failed marker 1 回・ok 0 回・`delivered == 0` を照合する（ゲストの待ちは約 5 秒 1 回）。この陰性対照だけでは
-//!   「AF_PACKET が使えず早く失敗した」場合と区別できないため、陽性と同じ実行（`--test-threads=1`）で回すこと。
-//!
-//! - 4 GiB 超の RAM（#4107・MVM-1・REPAIR-12。#3697 の 2 領域登録の通し確認）: `MICROVM_TEST_INITRD_VARIANT=meminfo
-//!   make microvm-test-initrd-build` の initrd（`FANDHE_CONTAINER_MICROVM_MEMINFO_INITRD`。既定
-//!   `target/microvm-test-initrd/x86_64-meminfo/initrd.cpio`）は、`/proc/meminfo` をシリアルへ出してから `MEMINFO_OK_MARKER` を
-//!   出す。ホスト側は `parse_mem_total_kb` で `MemTotal` を取り、`mem_size` 5 GiB の陽性で MemTotal が低位領域の上限
-//!   （`X86_LOW_RAM_LIMIT` = 3.25 GiB）を超え、かつ 5 GiB 以下であることを照合する（高位領域が見えなければ超えられない）。
-//!   対照は同じ initrd で `mem_size` 256 MiB のとき MemTotal が 256 MiB 以下であること（値が構成に応じて変わる証跡。陽性と
-//!   同じ実行〔`--test-threads=1`〕で回すこと）。カーネルには `CONFIG_PROC_FS=y` が要る。5 GiB の確保は `MAP_NORESERVE` だが、
-//!   確保に失敗（`ResourceExhausted`）したときは `PRECONDITION FAILED` で落とす（`vm.overcommit_memory=2` 等）。
-//!   実カーネルでの確認は Agent は未実施で、実機での実行と記録は #3727（人間担当）。起動可否は e820 の予約や物理アドレス幅
-//!   （#4193）の影響を受けうる。
-//!
-//! 既知のリスク（起動が止まったときの切り分け）: `crates/microvm/src` には PIT・RTC・i8042 のモデルが無く、未登録 PIO の
-//! IN は 0xFF 埋めになる。IRQ 4 も未実装（8250 はポーリングに落ちる想定）。MP テーブル（#3888）でゲストは
-//! IOAPIC モードになり、Linux の `check_timer` が PIT 無しで失敗して止まる可能性が高い。止まる場合は `_CMDLINE` で
-//! `no_timer_check`（必要なら `tsc=reliable`）を試し、原因ごとに別 issue にする。virtio の probe が失敗した場合も試験の欠陥ではなく
-//! device model 側の別 issue として扱う。
-//! aarch64 は `mod arm64`（#3897・#3898。陽性と initrd 無しの負の対照の 2 件。`console=ttyS0` で FDT の `ns16550a` を選び、
-//! marker ちょうど 1 回・UART の取りこぼし 0 を照合する。vCPU 2 台の陽性 1 件を #3899 で足し、3 件。2 台は `SMP: Total of 2 processors activated.`・`smp: Brought up 1 node, 2 CPUs`・`CPU1: Booted secondary processor 0x0000000001` を照合する）。シリアルは SPI 1（INTID 33）の level 割り込み
-//! （FDT は `interrupts = <0 1 4>`。`KVM_IRQ_LINE` で結線。#3943）で、送信は THRE 割り込みで進む（以前の割り込みなしのポーリングでは
-//! 送信が timer の周期にしか進まず、reboot 直前の marker が出切らず 0 回になりえた）。それでも marker 0 回で落ちた場合は #3781 で観測する。
-//! 陽性は `ttyS0 at MMIO 0x9000000 (irq = N, ...)` の行がちょうど 1 行で `N != 0` であることも照合する（#3958。ポーリングへの退行の検出）。
-//! aarch64 の virtio-block（#3947・MVM-1・REPAIR-12）: `MICROVM_TEST_INITRD_ARCH=aarch64 MICROVM_TEST_INITRD_VARIANT=block-read
-//! make microvm-test-initrd-build` の initrd（`FANDHE_CONTAINER_MICROVM_BLOCK_INITRD`。既定
-//! `target/microvm-test-initrd/aarch64-block-read/initrd.cpio`）で、陽性（sentinel あり）・負の対照（block デバイス無し）・
-//! 陰性対照（0 埋め）の 3 件を足す。割り込みは FDT の既定の edge-rising の SPI。カーネルは `CONFIG_VIRTIO_MMIO`（DT 経由で
-//! `_CMDLINE_DEVICES` は不要）・`CONFIG_VIRTIO_BLK`・`CONFIG_BLOCK`・`CONFIG_DEVTMPFS` が要る。
-//! aarch64 の virtio-net（#3957・MVM-1・REPAIR-12）: 既定の initrd と観測器（`VirtioWindowObserver`。x86_64 と共有）で、net 1 台の陽性
-//! （DRIVER_OK `0x0F`・FAILED 0 件・QUEUE_READY=1 の回数 2）・net 0 台の負の対照（組み立て済みの net 0 件・観測値すべて 0）・
-//! block+net の窓の区別（block は QUEUE_READY 1 回・net は 2 回）の 3 件を足す。カーネルには `CONFIG_NET`・`CONFIG_NETDEVICES`・
-//! `CONFIG_VIRTIO_NET` も要る。実機の記録は #3781（Agent は実カーネルで未確認）。
-//! 交渉結果の観測（#4234・MVM-1・MVM-5）: 観測器は `DRIVER_FEATURES`（sel 0・1）への書き込みから、FEATURES_OK（`0x0B`）を書いた
-//! 時点のドライバの features を組み立てる。DRIVER_OK `0x0F` を照合する各試験は、上位ページがちょうど `0x1`（VERSION_1 のみ）・
-//! ビット 40（`VIRTIO_F_RING_RESET`。`docs/design/microvm-virtio-ring-reset.md`）が 0・下位ページが提示集合の部分集合であることを
-//! 照合し、結果行へ `features_ok=0x0b driver_features=0x... ring_reset=0` を出す。実カーネルでの確認は Agent は未実施で、
-//! 実機での実行と記録は #3781（人間担当）。観測器の窓の集計は `support/virtio_window.rs` で macOS の `hvf_kernel_boot.rs` と共有する（#4289）。
-//! aarch64 の net-tx・net-rx（#3966・MVM-1・REPAIR-12）: 専用 initrd（`MICROVM_TEST_INITRD_ARCH=aarch64 MICROVM_TEST_INITRD_VARIANT=net-tx|net-rx`。
-//! 環境変数 `FANDHE_CONTAINER_MICROVM_NET_TX_INITRD`・`_NET_RX_INITRD`）で TX・RX の中身を照合する。TX は backend が受けた
-//! フレームに `NET_TX_FRAME` と完全一致するものがあること、RX は積んだ `NET_RX_FRAME` がちょうど 1 件配送されゲストが完全一致で
-//! 受けたことを、marker 行の回数・DRIVER_OK・QUEUE_READY とあわせて見る（陽性と負の対照が各 1 件）。カーネルには `CONFIG_PACKET` も要る。
-//! 実機での実行と記録は #3781（人間担当）。Agent は実カーネルでの起動を確かめていない。
+//! 実 Linux カーネルの起動完走の結合試験（MVM-1・REPAIR-5・REPAIR-12・TASK-75.5）。`--ignored` 指定時だけ走る。
+//! 入力検査・ゲスト出力の照合は `support/guest_boot.rs` と共有する（macOS の `hvf_kernel_boot.rs` と同じ。MVM-5・REPAIR-1）。
+//! 利用者が用意した bzImage と最小 initrd（`make microvm-test-initrd-build`）で `MicroVm::assemble` → `load_kernel` → `start` を通し、`/init`
+//! まで到達してゲスト起因で止まることを照合する。必要環境: Linux x86_64（aarch64 は `mod arm64`）・`/dev/kvm` の読み書き権限（root
+//! 不要）。
+//! 環境変数: `FANDHE_CONTAINER_MICROVM_KERNEL`（必須）・`_INITRD`・`_CMDLINE`・`_BOOT_TIMEOUT_SECS`（任意）。variant の initrd は
+//! `MICROVM_TEST_INITRD_VARIANT=block-read|net-tx|net-rx|meminfo` で作り、`_BLOCK_INITRD`・`_NET_TX_INITRD`・`_NET_RX_INITRD`・`_MEMINFO_INITRD` で渡す。
+//! 観測: ゲストの `/init` が COM1 へ書く固定文字列（`MARKER`）を `SerialConsole` から行単位でちょうど 1 回数え、停止理由が
+//! `StopReason::GuestShutdown`（`reboot(RESTART)` → `reboot=t` の triple fault → `KVM_EXIT_SHUTDOWN`）・起点 vCPU 0・エラー 0 件・UART の取りこぼし 0
+//! バイトを照合する。期限切れで `stop` した `Requested` は合格にしない。
+//! 全体期限（REPAIR-5）: `.cargo/config.toml` の watchdog は `--ignored` を素通しするため、本試験自身のポーリング期限・`stop` の期限・
+//! 外側の `recv_timeout` が唯一の層になる。前提欠如は skip せず `kernel_boot: PRECONDITION FAILED (test environment, not a regression)` で落とす。
+//! ただし `KvmDevice::open` の失敗は環境を示すコード（`NOT_FOUND`・`PERMISSION_DENIED`・`UNIMPLEMENTED`）のときだけこの行で落とし、
+//! それ以外は `kernel_boot: open: ...` の別の 1 行目で落とす（`support/kvm_precondition.rs`）。
+//! 構成（各試験の doc を参照）: vCPU 2 台（MP テーブル `mptable_x86`）・virtio-block・virtio-net・block-read / net-tx / net-rx の中身の照合（
+//! 陰性対照は陽性と同じ実行〔`--test-threads=1`〕で回す）・meminfo（5 GiB の確保失敗 `ResourceExhausted` は `PRECONDITION FAILED`）。
+//! カーネルの CONFIG: `CONFIG_DEVTMPFS=y`（block-read）・`CONFIG_PACKET=y`（net-tx・net-rx）・`CONFIG_PROC_FS=y`（meminfo）。
+//! 交渉結果の観測: DRIVER_OK `0x0F` を照合する各試験は、FEATURES_OK `0x0B` 時の features の上位ページがちょうど `0x1`・ビット 40（
+//! `VIRTIO_F_RING_RESET`。`docs/design/microvm-virtio-ring-reset.md`）が 0・下位ページが提示集合の部分集合であることを照合し、結果行へ
+//! `features_ok=0x0b driver_features=0x... ring_reset=0` を出す。
+//! 既知のリスク: x86_64 は PIT・RTC・i8042 のモデルが無く（未登録 PIO の IN は 0xFF 埋め）IRQ 4 も未実装（8250 はポーリング）で、
+//! IOAPIC モードの `check_timer` が止まる可能性が高い。止まったら `_CMDLINE` に `no_timer_check`（必要なら `tsc=reliable`）を試す。
+//! 実カーネルでの確認は Agent は未実施。実機での実行と記録は #3727（meminfo）・#3781（いずれも人間担当）。起動可否は e820
+//! の予約や物理アドレス幅（#4193）の影響を受けうる。
 #![cfg(target_os = "linux")]
 
 /// 前提欠如と回帰の振り分けの正本（環境を示すコードだけ前提欠如にする。#3992）。
@@ -1447,14 +1378,17 @@ mod x86 {
     }
 }
 
-/// aarch64 の実カーネル起動試験（#3897・MVM-1・REPAIR-5・REPAIR-12）。
+/// aarch64 の実カーネル起動試験（MVM-1・REPAIR-5・REPAIR-12）。
 ///
 /// arm64 の非圧縮 `Image` と `MICROVM_TEST_INITRD_ARCH=aarch64 make microvm-test-initrd-build` の initrd（`/init` は
 /// write の後に `reboot(RESTART)`）で `assemble` → `load_kernel` → `start` を通し、PSCI SYSTEM_RESET が
-/// `KVM_EXIT_SYSTEM_EVENT` として `StopReason::GuestShutdown` に分類されること（#3896）を照合する。
+/// `KVM_EXIT_SYSTEM_EVENT` として `StopReason::GuestShutdown` に分類されることを照合する。
 /// ホスト要件: Linux aarch64・`/dev/kvm` の読み書き（root 不要）・in-kernel vGICv3（GICv2 のみのホストは `assemble` で失敗）・
-/// `KVM_CAP_ARM_PSCI_0_2`。シリアルは MMIO の ns16550a を SPI 1 の level 割り込みで結線済み（#3898・#3943）で、停止理由・起点 vCPU・
-/// エラー件数・期限に加え、marker の回数と UART の取りこぼし 0 を照合する。範囲外: SMP（#3899）・virtio。
+/// `KVM_CAP_ARM_PSCI_0_2`。シリアルは MMIO の ns16550a を SPI 1 の level 割り込みで結線済みで、停止理由・起点 vCPU・
+/// エラー件数・期限に加え、marker の回数と UART の取りこぼし 0 を照合する。
+/// カーネルの CONFIG: virtio-block は `CONFIG_VIRTIO_MMIO`・`CONFIG_VIRTIO_BLK`・`CONFIG_BLOCK`・`CONFIG_DEVTMPFS`、
+/// virtio-net は `CONFIG_NET`・`CONFIG_NETDEVICES`・`CONFIG_VIRTIO_NET`（net-tx・net-rx は `CONFIG_PACKET` も）。
+/// variant の initrd は `MICROVM_TEST_INITRD_VARIANT` も指定して作る。陽性は `ttyS0 at MMIO 0x9000000 (irq = N, ...)` の行が 1 行で `N != 0` も照合する。
 /// x86 の同名ヘルパーと同じ契約の入力検査を複製している（x86 側の件数・挙動を変えないため）。
 /// 実機での実行と記録は #3781（人間担当）。Agent は実カーネルでの起動を確かめていない。
 #[cfg(target_arch = "aarch64")]

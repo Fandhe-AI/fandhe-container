@@ -1,8 +1,7 @@
-//! x86_64 ゲストへ渡す Intel MultiProcessor Specification 1.4 の MP テーブルの生成器（#3888・MVM-1。OS・arch 非依存・unsafe なし）。
+//! x86_64 ゲストへ渡す Intel MultiProcessor Specification 1.4 の MP テーブルの生成器（MVM-1。OS・arch 非依存・unsafe なし）。
 //!
-//! 呼び出し元は `microvm::MicroVm::load_kernel`（Linux のみ。`boot_x86::load_linux` の前に [`build_mp_table`] で組み、後に
-//! [`write_mp_table`] で書く）。MP テーブルが無いと Linux は AP（vCPU 1 以上）の LAPIC を知らず、INIT/SIPI（`smp_x86`）で起こしても
-//! オンラインにならない。ACPI の MADT は RSDP・RSDT/XSDT・FADT 等が要り範囲が大きいため採らない（ACPI は範囲外）。
+//! 呼び出し元は `microvm::MicroVm::load_kernel`（Linux のみ。`boot_x86::load_linux` の前に [`build_mp_table`] で組み、後に [`write_mp_table`] で書く）。
+//! MP テーブルが無いと Linux は AP（vCPU 1 以上）の LAPIC を知らず、INIT/SIPI（`smp_x86`）で起こしてもオンラインにならない。
 //!
 //! # 一次情報（MVM-4: Firecracker・rust-vmm のコードは参照しない）
 //! MP 仕様 1.4 の第 4 章（floating pointer と configuration table の形式・checksum）と、Linux v6.12 の
@@ -312,7 +311,6 @@ mod tests {
         u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
     }
 
-    /// MVM-1・#3888: floating pointer の signature・length・spec・physptr・checksum。
     /// MVM-1・#3888: 固定の置き場所以外の base は拒否する（floating pointer が別の設定表を指すのを防ぐ）。
     #[test]
     fn mvm1_3888_rejects_foreign_base() {
@@ -320,6 +318,7 @@ mod tests {
         assert_eq!(e.code(), MicrovmErrorCode::InvalidArgument);
     }
 
+    /// MVM-1・#3888: floating pointer の signature・length・spec・physptr・checksum。
     #[test]
     fn mvm1_3888_floating_pointer_fields() {
         let t = build_mp_table(&cfg(2, &IRQS), MP_TABLE_START).unwrap();

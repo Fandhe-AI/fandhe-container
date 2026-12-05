@@ -1,9 +1,8 @@
 //! 試験用の合成 arm64 Image（arm64 Linux boot protocol のヘッダを手で組んだもの）の正本。
 //!
 //! 役割: macOS の Hypervisor.framework の実機前提試験が、本物のカーネルを使わずに「Image ヘッダの検証を通り、
-//! エントリから実行される」ことを確かめるための入力を組み立てる。以前は `hvf_device.rs` の private 関数だった
-//! ものを、plugin-microvm の E2E からも使えるよう正本として切り出した。`bzimage.rs`（#3750）と同じ
-//! `#[path]` 共有の方式で取り込み、複製しない（REPAIR-1・REPAIR-12）。
+//! エントリから実行される」ことを確かめるための入力を組み立てる。plugin-microvm の E2E からも使う正本で、
+//! `bzimage.rs` と同じ `#[path]` 共有の方式で取り込み、複製しない（REPAIR-1・REPAIR-12）。
 //!
 //! 取り込み方:
 //! - `crates/microvm/tests/hvf_device.rs`: `#[path = "support/arm64_image.rs"] mod arm64_image;`

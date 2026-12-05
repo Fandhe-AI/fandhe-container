@@ -2,9 +2,8 @@
 //!
 //! 役割: `KvmDevice` / `MicroVm::load_kernel` / `KvmBackend` の実機前提試験が、本物のカーネルを
 //! 使わずに「ロードされ、64-bit エントリから実行される」ことを確かめるための入力を組み立てる。
-//! 以前は 3 ファイル・計 10 か所に同じヘッダの組み立てが写されており、片方だけ直すとずれた
-//! （REPAIR-1・REPAIR-12）。ここを唯一の正本とし、`crates/core/tests/support/` と同じ
-//! `#[path]` 共有の方式（#3410）で取り込む。複製しない。
+//! 同じヘッダの組み立てを複数ファイルへ写すと片方だけ直してずれるため（REPAIR-1・REPAIR-12）、ここを唯一の正本とし、
+//! `crates/core/tests/support/` と同じ `#[path]` 共有の方式で取り込む。複製しない。
 //!
 //! 取り込み方:
 //! - `crates/microvm/tests/{microvm,kvm_device,bzimage_support}.rs`: `#[path = "support/bzimage.rs"] mod bzimage;`

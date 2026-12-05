@@ -1,4 +1,4 @@
-//! `netns-dial` helper の実プロセス経路の非特権結合試験（CRI-6・NET-3・SEC-1・REPAIR-5・REPAIR-12・#4479。Linux のみ）。
+//! `netns-dial` helper の実プロセス経路の非特権結合試験（CRI-6・NET-3・SEC-1・REPAIR-5・REPAIR-12。Linux のみ）。
 //!
 //! 自身の実行ファイルを helper として再実行する（第 1 引数 `netns-dial` なら `run_netns_dial_main`）ため
 //! `harness = false`。公開入口 `run_netns_dial_main` を通し、argv の検査・stdin の素性確認・peer 検証・継承 fd の整理・
@@ -20,7 +20,7 @@ fn main() -> std::process::ExitCode {
         Some(a) if a == fandhe_container_net::netns_dial::NETNS_DIAL_SUBCOMMAND => {
             fandhe_container_net::netns_dial::run_netns_dial_main(args)
         }
-        // 試験専用の再入口（#4558）: 本番と同じ本体を実行し、終了前に 3 時点の PR_GET_DUMPABLE を stdout へ 1 行書く。
+        // 試験専用の再入口: 本番と同じ本体を実行し、終了前に 3 時点の PR_GET_DUMPABLE を stdout へ 1 行書く。
         Some(a) if a == "netns-dial-traced" => {
             fandhe_container_net::netns_dial::test_support::run_netns_dial_traced_main(args)
         }
@@ -280,9 +280,9 @@ mod linux {
             DialErrorCode::JoinFailed,
         )?;
 
-        // 起動直後の non-dumpable（#4558・SEC-1）: 同じ失敗の場面を trace 入口で実行し、参加の直前の PR_GET_DUMPABLE が
+        // 起動直後の non-dumpable（SEC-1）: 同じ失敗の場面を trace 入口で実行し、参加の直前の PR_GET_DUMPABLE が
         // 0 であること（起動直後に設定済み）を具体値で照合する。参加に届かないので after_join / after_harden は none。
-        // 旧実装（参加後にだけ設定）では before_join=1 になり、ここで落ちる。
+        // 起動直後に設定していなければ before_join=1 になり、ここで落ちる。
         traced_setns_denied(&req, &user, &net)
     }
 

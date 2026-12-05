@@ -1,32 +1,26 @@
-//! bridge の所有トークンが実カーネルで付き、読み戻せることの実機結合試験
-//! （NET-1・NET-4・NET-11・TASK-139 追補・Issue #1925・MS-8）。
+//! bridge の所有トークンが実カーネルで付き、読み戻せることの実機結合試験（NET-1・NET-4・NET-11・TASK-139 追補・MS-8）
+//! 。
 //!
-//! カーネルは作成要求（`RTM_NEWLINK`）の `IFLA_IFALIAS` を反映しないため、`create_network` は作成の ACK 後に
-//! ifindex 指定の `RTM_SETLINK` で所有トークンを付ける。単体テストは fake のカーネル模型でしか検証できない
-//! ので、本試験で実カーネルの挙動（`ip -o link show` の `alias` 表示）と突き合わせる。
+//! カーネルは作成要求（`RTM_NEWLINK`）の `IFLA_IFALIAS` を反映しないため、`create_network` は ACK 後に ifindex 指定の
+//! `RTM_SETLINK` で所有トークンを付ける。fake の模型では検証できないので、実カーネルの `ip -o link show` の `alias`
+//! 表示と突き合わせる。
 //!
-//! root と util-linux の `unshare --net`、iproute2 の `ip` が必要な実機前提テストのため `harness = false` の
-//! 独自 `main` で動かし、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する
-//! 分離であり、CI 通過のための弱体化ではない。この端末のように AppArmor が非特権 user namespace を制限する
-//! 環境では `unshare -rn` が使えず、既定のテスト集合には置けない。`AGENTS.md`「実機前提テスト」節）。
-//! 非 Linux では対象外。
-//!
-//! # 流れ
-//! - ランチャ（root）: `unshare --net -- <自身> --child` で新しい netns の子を起動して終了を待つ
-//! - 子（新 netns の中）: (0) 新しい netns であること（`lo` とフォールバックトンネルのみ）を確認して
-//!   から、(1) `create_network` の成功と、`ip -o link show` の alias が `bridge_token`・ifindex が
-//!   `bridge_index` と一致すること、(2) 別名の無い同名 bridge を先に作ると `AlreadyExists` で `leftover` が空
-//!   かつその bridge が残ること、(3) 別名を書き換えた bridge を `delete_network` が削除せず失敗すること、
-//!   (4) 別名を戻した正規の `delete_network` で bridge が消えること、(5) 作成失敗の回収（`reclaim_failed_create`。
-//!   #2467）が所有トークン一致の bridge・nft テーブルを消すこと、(6) bridge の別名が書き換えられていれば
-//!   bridge に触れず（テーブルは独立に消える）、別名を戻した再回収で収束すること、(7) 請求書を永続化記録（ファイル）
-//!   へ書いて読み戻した請求書で回収できること（#2604）、(8) 印を刻む前に失敗した bridge（別名なし）は回収が触れず、
-//!   手で消した後の再回収で収束すること（#2604）、(9) `NLM_F_ECHO` 付きの bridge 作成要求の作成通知から得た
-//!   ifindex が `ip -o link show` と一致すること（Linux v6.2 以降。それより前は通知が無く、戻し経路で
-//!   `create_network` が成功すること。Issue #1972）を確認する
-//!
-//! 待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。前提（root・
-//! `unshare`・`ip`）を満たさない場合は skip せず失敗する。
+//! - 前提: root と util-linux の `unshare --net`、iproute2 の `ip`。`harness = false` の独自 `main` で、`-- --ignored`
+//!   を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離で、CI
+//!   通過のための弱体化ではない。AppArmor が非特権 user namespace を制限する環境では `unshare -rn`
+//!   が使えず既定のテスト集合に置けない。`AGENTS.md`「実機前提テスト」節）。非 Linux は対象外。待ちは
+//!   `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、前提を満たさなければ skip せず失敗する
+//! - ランチャ（root）が `unshare --net -- <自身> --child` で新しい netns の子を起動して終了を待つ。子は次を確認する:
+//!   - (0) 新しい netns であること（`lo` とフォールバックトンネルのみ）
+//!   - (1) `create_network` 成功。alias が `bridge_token`、ifindex が `bridge_index` と一致する
+//!   - (2) 別名の無い同名 bridge が先にあると `AlreadyExists` で `leftover` が空、その bridge は残る
+//!   - (3)(4) 別名を書き換えた bridge は `delete_network` が削除せず失敗し、別名を戻すと消える
+//!   - (5)(6) 作成失敗の回収（`reclaim_failed_create`）は所有トークン一致の bridge・nft テーブルを消す。
+//!     別名が書き換えられていれば bridge に触れず（テーブルは独立に消える）、戻した再回収で収束する
+//!   - (7)(8) 請求書を永続化記録（ファイル）へ書いて読み戻して回収できる。印を刻む前に失敗した
+//!     bridge（別名なし）は回収が触れず、手で消した後の再回収で収束する
+//!   - (9) `NLM_F_ECHO` 付き bridge 作成要求の作成通知から得た ifindex が一致する（Linux v6.2 以降。
+//!     それより前は通知が無く、戻し経路で成功する）
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

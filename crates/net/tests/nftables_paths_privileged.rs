@@ -1,20 +1,11 @@
-//! bridge・DNAT・masquerade の 3 経路疎通の実機前提結合試験（NET-11・TASK-138.4・#312・MS-8）。
+//! bridge・DNAT・masquerade の 3 経路疎通の実機前提結合試験（NET-11・TASK-138.4・MS-8）。
 //!
-//! NET-11 の期待「PoC-15 と同じ 3 経路が自前の netlink / nftables 実装で成立すること」を、実カーネルで
-//! 1 本のテストにまとめて照合する。
+//! NET-11 の期待「PoC-15 と同じ 3 経路が自前の netlink / nftables 実装で成立すること」を実カーネルで照合する。
 //!
-//! - (a) 同一 bridge 上のコンテナ間: c1 -> c2
-//! - (b) ホスト -> コンテナ: router（ホスト役）の bridge アドレスから c1 へ
-//! - (c) ポート公開（DNAT。ホストの非ループバックアドレス宛て）: 主はホスト自身が外側アドレス
-//!   `10.212.2.1:18080` 宛てに送る通信を OUTPUT（`NfInetHook::LocalOut`）の nat chain で c1 へ、副は
-//!   external が同じ宛先に送る通信を PREROUTING の DNAT で c1 へ（PoC-15 は OUTPUT 経路で計測している）
-//! - 追加: c1 -> external の送信元が masquerade で外側アドレスへ変換されること
-//!
-//! root が必要な実機前提テストのため `harness = false` の独自 `main` で動かし、`-- --ignored` を付けた
-//! ときだけ実行する（未指定時は「ignored」を出力して成功終了する分離であり、CI 通過のための弱体化では
-//! ない。`AGENTS.md`「実機前提テスト」節）。非 Linux では対象外（skip ではなく OS 非該当）。
-//!
-//! # トポロジー
+//! - 経路: (a) 同一 bridge 上の c1 -> c2。(b) router（ホスト役）の bridge アドレスから c1 へ。(c) ポート公開（DNAT）:
+//!   主はホスト自身が外側アドレス `10.212.2.1:18080` 宛てに送る通信を OUTPUT（`NfInetHook::LocalOut`）の nat chain で c1 へ、
+//!   副は external が同じ宛先に送る通信を PREROUTING の DNAT で c1 へ（PoC-15 は OUTPUT 経路で計測）。追加: c1 -> external
+//!   の送信元が masquerade で変換される
 //!
 //! ```text
 //! c1 (10.212.1.2/24, gw 10.212.1.1)      c2 (10.212.1.3/24, gw 10.212.1.1)
@@ -25,61 +16,25 @@
 //! external (10.212.2.2/24)
 //! ```
 //!
-//! `sudo <exe> --ignored` のランチャ（host netns の root プロセス）はネットワーク操作をせず、
-//! `unshare --net -- <exe> --router` で新規 netns の router を起動する。router は c1 / c2 / external を
-//! `unshare --net -- <exe> --child <role>` で起動し、stdin / stdout の行プロトコル（`listen` / `recv` /
-//! `send`）で操作する。送信ごとに新しいソケットを bind して保持し、送信元ポートの重複（conntrack の
-//! 既存エントリ再利用による偽陽性・偽陰性）を送信側と router 側の両方で確かめる。
-//!
-//! # 照合の順序
-//!
-//! 1. 投入前: bridge への接続（`IFLA_MASTER`）・(a)・(b)・(c) のホスト自己宛て・masq 前の送信元
-//! 2. 1 バッチで table（output / prerouting / postrouting の 3 chain とルール）を投入する
-//! 3. 投入後: (c) 主・(c) 副・masq の変換後送信元
-//! 4. 回帰: (a)・(b) の送信元が投入前と同じであること（ルールの範囲指定が効いている証拠）
-//!
-//! masq は `ip daddr == external` に絞る。範囲を絞らないと、`bridge-nf-call-iptables` が有効な環境で
-//! bridge 内の c1 -> c2 まで書き換えて (a) を壊す。DNAT も外側アドレス・UDP・公開ポートに絞る。
-//!
-//! # bridge への接続
-//!
-//! `IFLA_MASTER`（bridge への enslave）は `netlink_route` に未実装（REPAIR-3。TASK-139 で API 化予定）の
-//! ため、本テストは公開の `NetlinkRouteSocket::request` と `NlMsgBuilder` で `RTM_SETLINK` を組んで送る。
-//! 接続は `RTM_GETLINK` 応答の `IFLA_MASTER` が bridge の ifindex と一致することで具体値照合する。
-//!
-//! # router の lo
-//!
-//! router は自分の netns の `lo` を up にする。(c) のルール投入前に、ホスト自身が外側アドレス
-//! （`HOST_OUTER`）宛てに送る UDP を自分の待受が受ける場面があるため（#1927・#2078）。
-//!
-//! 仕組みは Linux v7.0（タグの commit `028ef9c96e96197026887c0f092424679298aae8`）のソースで確かめた。
-//! 行番号は版で動くためファイル名と関数名だけを挙げる。
-//!
-//! - 経路の解決: 付けたアドレスの /32 の `RTN_LOCAL` 経路は、デバイスが down でも `fib_add_ifaddr`
-//!   （`net/ipv4/fib_frontend.c`）が local 表へ入れる。`ip_route_output_key_hash_rcu`
-//!   （`net/ipv4/route.c`）は `RTN_LOCAL` の分岐で出口を `net->loopback_dev` にする。アドレスが
-//!   `lo` 以外（本試験では `fpe0`）に付いていても、自己宛ての送信は `lo` を経由する。出口を明示した
-//!   場合（`SO_BINDTODEVICE` 等）だけ `IFF_UP` を見て `-ENETUNREACH` を返す分岐があるが、本試験は
-//!   出口を指定しないので通らない。
-//! - 破棄の場所: `lo` は `IFF_NO_QUEUE`（`drivers/net/loopback.c` の `loopback_setup`）。一度も up に
-//!   していない新規 netns の `lo` は、`dev_activate`（`net/sched/sch_generic.c`）が未実行で
-//!   qdisc が `noop_qdisc` のまま。`__dev_queue_xmit` / `__dev_xmit_skb`（`net/core/dev.c`）はそれの
-//!   `noop_enqueue` を呼び、`noop_enqueue` は `tx_dropped` を数えて skb を捨て `NET_XMIT_CN` を返す。
-//!   `dev_queue_xmit` の `IFF_UP` 検査は、noqueue の直接送信の経路にあり、down のときは到達しない。
-//! - 送信側から見える結果: `net_xmit_errno(NET_XMIT_CN)` は 0 のため `sendto` は成功を返す（仮に
-//!   `-ENOBUFS` を返す分岐を通っても、`udp_send_skb` は `IP_RECVERR` が無ければ 0 にする）。
-//!   受信側には届かず、`set_read_timeout` の受信は期限切れになる。
-//! - 関係しないもの: 捨てられるのは送信側の qdisc で、受信の入力経路の解決
-//!   （`ip_rcv_finish_core`。`fib_validate_source` つまり `rp_filter` はここ）より前である。経路表も
-//!   上のとおり正しく解決される。どちらも原因ではない。
-//!
-//! 子は自己宛て配送が無いため `lo` を触らない。`lo` の up も隔離 netns の中に閉じ host は変えない。
-//! 製品コードは `network.rs` の `configure_in_netns`（`AttachStep::ConfigureLoopback`）で `lo` を up に
-//! するため、試験側の up で足りる。
-//!
-//! ip_forward・nft ルール・bridge・veth はすべて隔離 netns の中に閉じ、host の設定は変えない。待ちは
-//! すべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。前提（root・
-//! `unshare`・カーネルモジュール）を満たさない場合は skip せず失敗する。
+//! - 前提: root。`harness = false` の独自 `main` で、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」
+//!   を出力して成功終了する分離で、CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux
+//!   は対象外。待ちは `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、
+//!   前提（root・`unshare`・カーネルモジュール）を満たさなければ skip せず失敗する。ip_forward・nft ルール・bridge・veth
+//!   は隔離 netns の中に閉じ host の設定は変えない
+//! - 構成: ランチャ（host netns の root）は `unshare --net -- <exe> --router` で新規 netns の router を起動するだけ。router は c1 /
+//!   c2 / external を `unshare --net -- <exe> --child <role>` で起動し、行プロトコルで操作する。送信ごとに新しいソケットを
+//!   bind して保持し、送信元ポートの重複（conntrack エントリ再利用による誤判定）を送信側と router
+//!   側の両方で確かめる
+//! - 順序: 投入前（`IFLA_MASTER` による bridge 接続・(a)・(b)・(c) のホスト自己宛て・masq 前の送信元）→ 1 バッチで 3
+//!   chain を投入 → 投入後（(c) 主・副・masq の変換後送信元）→ 回帰（(a)・(b) の送信元が投入前と同じ）
+//! - masq は `ip daddr == external` に絞る。絞らないと `bridge-nf-call-iptables` が有効な環境で bridge 内の c1 -> c2
+//!   まで書き換えて (a) を壊す。DNAT も外側アドレス・UDP・公開ポートに絞る
+//! - `IFLA_MASTER` は `netlink_route` に未実装（REPAIR-3。TASK-139 で API 化予定）のため、公開の `NetlinkRouteSocket::request` と
+//!   `NlMsgBuilder` で `RTM_SETLINK` を組み、`RTM_GETLINK` 応答の `IFLA_MASTER` が bridge の ifindex と一致することで照合する
+//! - router の lo: router は自分の netns の `lo` を up にする。down の `lo`（noop qdisc）は、(c)
+//!   のルール投入前にホスト自身が外側アドレス（`HOST_OUTER`）宛てに送る UDP を、RTN_LOCAL 経路（`fib_add_ifaddr`）で
+//!   `loopback_dev` へ出したうえ送信側の qdisc で捨てる（`sendto` は成功し受信が期限切れになる。Linux v7.0
+//!   のソースで確認）。製品コードは `configure_in_netns`（`AttachStep::ConfigureLoopback`）で `lo` を up にする
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
@@ -148,7 +103,7 @@ mod linux {
     const HOST_OUTER: Ipv4Addr = Ipv4Addr::new(10, 212, 2, 1);
     const EXTERNAL_ADDR: Ipv4Addr = Ipv4Addr::new(10, 212, 2, 2);
     const BRIDGE: &str = "fbr0";
-    /// router の netns のループバック。自己宛て配送の出口になる（`//!` の「router の lo」、#1927・#2078）。
+    /// router の netns のループバック。自己宛て配送の出口になる（`//!` の「router の lo」）。
     const LO: &str = "lo";
     const PC1: &str = "fpc1";
     const CC1: &str = "fcc1";
@@ -437,7 +392,7 @@ mod linux {
     }
 
     fn child_inner(role: &str) -> Result<(), NetError> {
-        // `--child` は直接起動できてしまうため、操作前に隔離を確認する（P0・fail-closed）。
+        // `--child` は直接起動できてしまうため、操作前に隔離を確認する（fail-closed）。
         ensure_isolated_netns()?;
         // external には c1 / c2 側 /24 への戻り経路（router の外側アドレス経由）を持たせる。
         // 無いと masquerade 適用前の datagram（送信元 10.212.1.x）が rp_filter で martian として
@@ -794,7 +749,7 @@ mod linux {
         let sock = NetlinkRouteSocket::open().expect("open netlink route socket");
         // 新規 netns の lo は down。自己宛て（HOST_OUTER 宛て）は RTN_LOCAL で lo が出口になり、down の
         // lo の noop qdisc（noop_enqueue）が黙って捨てる。sendto は成功し受信は期限切れになる。
-        // 根拠は `//!` の「router の lo」（Linux v7.0 で確認。#1927・#2078）。
+        // 根拠は `//!` の「router の lo」（Linux v7.0 で確認）。
         configure_router_side(&sock, LO, None);
         assert_lo_up(&sock, "after link up");
         sock.create_link(&LinkCreate::bridge(ifname(BRIDGE)), timeout())

@@ -1,45 +1,29 @@
-//! 実際の pasta を本番の API（`verify_pasta_binary`・`PastaRunDir::prepare`・`PastaPortForwards`・`spawn_pasta`・
-//! `PastaProcess::stop`）と netns holder に通す実機前提の結合試験（NET-9・SEC-5・CORE-6・REPAIR-5・REPAIR-12・
-//! NET-6・ERR-1・#1941。`docs/design/rootless-network.md` 12.11 の #1941 担当の行。TASK-147 追補）。
+//! 実際の pasta を本番の API（`verify_pasta_binary`・`PastaRunDir::prepare`・`PastaPortForwards`・`spawn_pasta`・`PastaProcess::stop`）と
+//! netns holder に通す実機前提の結合試験（NET-9・SEC-5・CORE-6・REPAIR-5・REPAIR-12・NET-6・ERR-1・TASK-147 追補。
+//! `docs/design/rootless-network.md` 12.11）。実機での実行と結果の記録は人間の担当（#341）で、CI のランナーには pasta
+//! が無いため CI では実行しない。
 //!
-//! 実機での実行と結果の記録は人間の担当（#341）。CI のランナーには pasta が無いため CI では実行しない。
-//!
-//! # 必要な環境
-//! - Linux。pasta（Ubuntu / Debian は `passt` パッケージ。#340 の確認版は `0.0~git20260120.386b5f5-1`、カーネル 7.0.0-34）。
-//!   既定の場所は `/usr/bin/pasta`、変えるときは `FANDHE_CONTAINER_TEST_PASTA=<絶対パス>`
+//! - 環境: Linux。pasta（Ubuntu / Debian は `passt`）。既定は `/usr/bin/pasta`、変更は `FANDHE_CONTAINER_TEST_PASTA=<絶対パス>`
 //! - 非特権 user namespace（`unshare --user --map-root-user --net` が通ること）と util-linux の `unshare`。
-//!   `kernel.apparmor_restrict_unprivileged_userns=1` の環境では対象を作れず、場面 S0 が理由つきで失敗する。
-//!   これを「restrict=1 のままでの後付けは、この環境では確かめられない」の記録とする
-//! - `$XDG_RUNTIME_DIR`（所有者が実行ユーザーのディレクトリ。状態ルートをその下に一時作成して終了時に消す）
-//! - root は不要（euid 0 なら失敗する）
-//!
-//! # 実行
-//! `cargo test -p fandhe-container-net --test pasta_rootless -- --ignored`。期限は
-//! `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（1〜600、既定 10 秒。REPAIR-5）。`--ignored` が無ければ ignored の行を出して
-//! exit 0 になる実機前提テストの分離であり、CI 通過のための弱体化ではない。前提が欠けても skip にせず非 0 で終わる。
-//!
-//! sysctl を緩めて実行する場合の手順（root のコマンド。人間が実行する。Agent は実行しない）:
-//! `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` → 本試験 → 値を `1` に戻す。
-//!
-//! # 場面（12.11 の行との対応）
-//! - S0 前提・AppArmor の制限値の観測・対象の作成可否
-//! - S1 #340 の形（unshare の子を対象）: `lo` + `eth0`・IPv4 既定経路・IPv6 既定経路なし・`stop` が Term
-//! - S2 本番の形（holder を対象）: ポート公開は loopback のみ・`-u none`・`-T none -U none`・
-//!   `--map-host-loopback none`・DNS 転送・`argv[0]`・実行ファイル・停止と回収。`passt` 名のリンクも S1 の形で確認
-//! - S3 同じプロトコルの `-t` を複数回渡したときの累積　S4 公開 0 件ではホスト側のポートが開かない
-//! - S5 明示した `-t` の bind 競合（二者択一の観測。どちらになるかを決めつけない）
-//! - S6 対象が消えた直後の `stop`　S7 netns-quit の観測　S8 PDEATHSIG（中間の supervisor を SIGKILL）
-//! - S9 AppArmor が enforce のとき許可外の置き場所が拒否されるか（条件つき観測）
-//! - S10 準備完了の前に pasta が死んだときのエラー　S11 `-P` の PID ファイルの書き込みの時点（観測）
-//!
-//! S6・S7 は対象（unshare の子）も SIGKILL し、netns の最後の保持者が消えた状態にする。観測は `/proc` から行い
-//! （`ip`・`ss`・`nsenter` に依存しない）、手で確かめるときの同等のコマンドは `ss -ltnup`、`pgrep -P <pid> -x pasta`。
-//! `/proc/<pasta>/fd` が読めなければ起動前後の差分に切り替えて `pasta_fd_visible=no` を出す。
-//!
-//! 実機の挙動が想定と違う場合はアサーションを緩めず、具体値つきで失敗して表に出す（修正は #341 の実測の後）。
-//! pasta が x86_64 で `pasta.avx2` へ再 exec する場合に備え、comm と exe は接頭辞 `pasta` で照合する。
-//! 出力にホスト名・IP アドレス・ユーザー名・パスは出さない。成功行は
-//! `pasta_rootless: real pasta attached to the target and the holder, published loopback only and was reaped (NET-9)`。
+//!   `kernel.apparmor_restrict_unprivileged_userns=1` の環境では対象を作れず S0 が理由つきで失敗する（restrict=1
+//!   のままでの後付けは確かめられない、の記録とする）。`$XDG_RUNTIME_DIR`（所有者が実行ユーザー。
+//!   状態ルートをその下に一時作成して終了時に消す）が要り、root は不要（euid 0 なら失敗する）
+//! - 実行: `cargo test -p fandhe-container-net --test pasta_rootless -- --ignored`。期限は `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（1〜600、既定 10
+//!   秒。REPAIR-5）。`--ignored` が無ければ ignored の行を出して exit 0 になる分離で、CI 通過のための弱体化ではない。
+//!   前提が欠ければ非 0 で終わる
+//! - sysctl を緩める手順（root のコマンド。人間が実行する）: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` →
+//!   本試験 → 値を `1` に戻す
+//! - 場面 S0〜S11（12.11 の行との対応）は各 `S<n>` の doc を参照: S0 前提・AppArmor の制限値の観測、S1 unshare
+//!   の子を対象（`lo` + `eth0`・IPv4 既定経路・IPv6 既定経路なし・`stop` が Term）、S2 本番の形（holder を対象。
+//!   ポート公開は loopback のみ・`-u none`・`-T none -U none`・`--map-host-loopback none`・DNS 転送・`argv[0]`・停止と回収）、
+//!   S3〜S11 は `-t` の累積・bind 競合・netns-quit・PDEATHSIG・AppArmor enforce・pasta の早期死亡・`-P` の PID ファイル
+//! - 観測は `/proc` から行う（`ip`・`ss`・`nsenter` に依存しない）。`/proc/<pasta>/fd`
+//!   が読めなければ起動前後の差分に切り替えて `pasta_fd_visible=no` を出す。S6・S7 は対象（unshare の子）も SIGKILL して
+//!   netns の最後の保持者を消す
+//! - 実機の挙動が想定と違う場合はアサーションを緩めず具体値つきで失敗する。pasta が x86_64 で `pasta.avx2` へ再 exec
+//!   する場合に備え comm と exe は接頭辞 `pasta` で照合する。出力にホスト名・IP
+//!   アドレス・ユーザー名・パスは出さない。成功行は
+//!   `pasta_rootless: real pasta attached to the target and the holder, published loopback only and was reaped (NET-9)`
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -1035,7 +1019,7 @@ mod linux {
 
     // ---------------------------------------------------------------- 場面
 
-    /// S1: #340 の形（unshare の子を対象）。
+    /// S1: unshare の子を対象にした形。
     fn scene_basic(ctx: Ctx<'_>, name: &'static str, binary: &PastaBinary) -> Result<(), String> {
         run_scene(name, &[], false, &mut |s| {
             expect_only_lo(s.target()?)?;

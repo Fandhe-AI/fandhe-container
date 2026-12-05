@@ -1,24 +1,20 @@
-//! bridge・veth の作成 → netns 移動 → up → address / route 設定の実機結合試験
-//! （NET-11・TASK-136.3.2・TASK-136.5・#846・#302・MS-8）。
+//! bridge・veth の作成 → netns 移動 → up → address / route 設定の実機結合試験（NET-11・TASK-136.3.2・TASK-136.5・MS-8）。
 //!
-//! root が必要な実機前提テストのため `harness = false` の独自 `main` で動かし、`-- --ignored` を
-//! 付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離であり、CI 通過のための
-//! 弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux では対象外（skip ではなく OS 非該当）。
-//!
-//! # 流れ
-//! - 親（host netns・root）: 外部コマンド `unshare --net` で新 netns の子を起動 → host の
-//!   `NetlinkRouteSocket` で veth ペアを作成 → 片端を PID 指定、もう片端を ns fd 指定で子の netns へ移動
-//!   → host から 2 端が消え、子の `/proc/<pid>/net/dev` に現れることを確認 → 子へ `go` を送る
-//! - 子（新 netns の中）: bridge を作成 → bridge と veth 両端を up → `RTM_GETLINK` で `IFF_UP` を確認
-//!   → veth a に IPv4 address・gateway route・default route を設定 → `RTM_GETADDR` / `RTM_GETROUTE`
-//!   の dump で具体値を照合（順序は up → address → route。down のリンクへの device route は `ENETDOWN` になり、
-//!   gateway route は address が作る接続 route を前提とするため。IPv6 は lo 上の `netlink_route_addr_route` が担当）
-//!
-//! 移動したデバイスは移動先で down になり host のソケットからは見えなくなるため、up は子の netns 内の
-//! ソケットから送る（`netlink_route/link.rs` のモジュール doc）。作ったものはすべて子の netns に入り、
-//! 子の終了とともに消える。親の失敗経路では host に残りうる veth を、作成直後に控えた ifindex 指定（名前と ifindex の一致を再確認した場合のみ）の
-//! `RTM_DELLINK` で後始末する（ベストエフォート。他者の同名リンクは消さない）。待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で
-//! 期限を切る（REPAIR-5）。前提（root・`unshare`）を満たさない場合は skip せず失敗する。
+//! - 前提: root。`harness = false` の独自 `main` で、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」
+//!   を出力して成功終了する分離で、CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux
+//!   は対象外（skip ではなく OS 非該当）。待ちは `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、
+//!   前提（root・`unshare`）を満たさなければ skip せず失敗する
+//! - 親（host netns・root）: `unshare --net` で新 netns の子を起動 → `NetlinkRouteSocket` で veth ペアを作成 → 片端を PID 指定、
+//!   もう片端を ns fd 指定で子の netns へ移動 → host から 2 端が消え子の `/proc/<pid>/net/dev` に現れることを確認 → 子へ
+//!   `go` を送る
+//! - 子（新 netns）: bridge を作成 → bridge と veth 両端を up → `RTM_GETLINK` で `IFF_UP` を確認 → veth a に IPv4 address・gateway
+//!   route・default route を設定 → `RTM_GETADDR` / `RTM_GETROUTE` の dump で具体値を照合する
+//! - 順序は up → address → route（down のリンクへの device route は `ENETDOWN`、gateway route は address が作る接続 route
+//!   を前提とするため）。IPv6 は lo 上の `netlink_route_addr_route` が担当
+//! - 移動したデバイスは移動先で down になり host のソケットから見えなくなるため、up は子の netns
+//!   内のソケットから送る（`netlink_route/link.rs` のモジュール doc）。作ったものは子の終了とともに消える
+//! - 親の失敗経路で host に残りうる veth は、作成直後に控えた ifindex 指定（名前と ifindex
+//!   の一致を再確認した場合のみ）の `RTM_DELLINK` で消す（ベストエフォート。他者の同名リンクは消さない）
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
@@ -233,7 +229,7 @@ mod linux {
         };
         // `--child` は親の `unshare --net` 経路を通らず直接起動できてしまう。root が host の netns で
         // 直接起動すると host に bridge 作成と link up が及ぶため、操作前に隔離を確認し、
-        // 確認できなければ拒否する（P0・fail-closed）。
+        // 確認できなければ拒否する（fail-closed）。
         ensure_isolated_netns()?;
         println!("ready");
         // パイプ越しでも確実に親へ届けるため明示的に flush する（go 待ちでブロックする前）。
@@ -535,7 +531,7 @@ mod linux {
         };
 
         // 本試験が create_link の成功応答を得て、作成直後に ifindex を控えた host 上の未移動の端だけを保持する。
-        // 後始末は名前ではなく ifindex で消すため、同名の他者のリンクは消さない（P0）。
+        // 後始末は名前ではなく ifindex で消すため、同名の他者のリンクは消さない。
         let st = HostState {
             owned: [Cell::new(None), Cell::new(None)],
             created: Cell::new(false),
@@ -551,9 +547,8 @@ mod linux {
             // （他者の同名リンクを巻き込まない。確認できなければ消さず残存を許容する）。
             confirm_unrecorded_pair(&sock, &a, &b, &st);
             // a だけ移動済みで b が host に残る経路もあるため、未移動の端ごとに試す（NotFound は想定内）。
-            // 移動要求が Timeout / DataLoss 等で応答不明でもカーネル側では移動済みの可能性がある。
-            // 控えた ifindex が今も host 上の同名リンクのものだと再確認できた場合だけ消す（P0。
-            // ifindex を他者が再利用したリンクを巻き込まない。確認できなければ消さず残存を許容する）。
+            // 応答不明の移動要求もカーネル側では移動済みの可能性があるため、控えた ifindex が今も host
+            // 上の同名リンクのものと再確認できた場合だけ消す（他者が再利用した ifindex を巻き込まない）。
             for (ifname, idx) in [&a, &b]
                 .into_iter()
                 .zip(st.owned.iter())
@@ -598,7 +593,7 @@ mod linux {
             assert_eq!(e.code(), NetErrorCode::NotFound, "{n}");
         }
         // 所有は create_link の成功応答を得た後にだけ宣言する。事前の不在確認だけでは、確認と作成の間に
-        // 別プロセスが同名を作った場合に AlreadyExists 後の後始末で他者のリンクを消してしまう（P0）。
+        // 別プロセスが同名を作った場合に AlreadyExists 後の後始末で他者のリンクを消してしまう。
         // 応答不明（Timeout / DataLoss）の場合は所有を主張せず失敗する（残存の可能性は許容し、消さない側に倒す）。
         sock.create_link(
             &LinkCreate::veth(name(a), name(b)).expect("veth request"),

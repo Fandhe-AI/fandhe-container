@@ -1,29 +1,25 @@
-//! netns-dial helper と親側の `NetnsDialChannel` が、非特権の user + network namespace の中の listener と実際に往復し、
-//! 別の namespace の socket を拒否することを照合する実機前提テスト（CRI-6・NET-3・SEC-1・REPAIR-5・REPAIR-12・#4479・#4480）。
+//! netns-dial helper と親側の `NetnsDialChannel` が、非特権の user + network namespace の中の listener と往復し、別の namespace の
+//! socket を拒否することを照合する実機前提テスト（CRI-6・NET-3・SEC-1・REPAIR-5・REPAIR-12）。
 //!
-//! # 流れ
-//! 親（`-- --ignored`）は同じ番号 P の TCP port を、自分の（init の）network namespace の `127.0.0.1` と `[::1]` で
-//! listen したまま、次の場面を順に回す。対象は `unshare --user --map-root-user --net <自身> --target <P> [v6]`
-//! （試験専用の再入口。`lo` を up にして `127.0.0.1:P`（`v6` なら `[::1]:P` だけ）で 1 接続を受け、受けた内容に
-//! `target:`（`v6` なら `target6:`）を前置して返す）か、`lo` が down の `sleep`。
-//! - 場面 L（到達不能）: `lo` が down で listener も無い対象へは `Helper(Unreachable | Refused)`。終了コード 1、stderr は空。
-//! - 場面 R（往復）: 対象 A の user / net の fd を `NetnsDialChannel` で helper へ送り、応答の fd が検証を通って
-//!   `TcpStream` になり、書いた内容に `target:` を前置した内容が返る（A の中の listener に届いた証拠）。親の P の
-//!   listener は接続を受けない。helper の終了コードは 0、stderr は空。応答の fd の peer は `127.0.0.1:P`（IPv4 を優先）。
-//! - 場面 V6（`::1` へのつなぎ直し。#4572）: `[::1]:P` だけで待ち受ける対象 C へ dial すると、helper は `127.0.0.1` で
-//!   失敗した後に `[::1]` でつなぎ直し、応答の fd が検証を通る（peer は `[::1]:P`、local は `::1`）。書いた内容に
-//!   `target6:` を前置した内容が返り、親の 2 つの listener は接続を受けない。
-//! - 場面 M（netns の不一致）: A の fd を送り、期待する netns に別の対象 B のものを渡すと、`Rejected(NetnsMismatch)`
-//!   で拒否される（非 root でも、試験の euid は A の user namespace の所有者なので `SIOCGSKNS` は成功し、識別の比較で落ちる）。
-//! - 場面 D（non-dumpable）: 試験専用の入口 `netns-dial-traced`（本番と同じ本体。#4558）で `lo` が down の対象へ dial し、
-//!   helper が終了前に stdout へ書く 1 行で、参加の直前・直後・特権の破棄の後の `PR_GET_DUMPABLE` がすべて 0 であることを
-//!   具体値で照合する（起動直後に設定した non-dumpable が `setns` と capset の `commit_creds` で戻らない証拠）。
-//!
-//! # 前提
-//! 非特権 user namespace（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` がない環境）と util-linux の
-//! `unshare` が要る。root は不要。前提を満たさない場合は skip せず失敗する。`harness = false` で `--ignored` が
-//! 渡らなくても exit 0 になるため、CI は成功行を照合して false-green を防ぐ（AGENTS.md「実機前提テスト」）。
-//! 待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。Linux のみ。
+//! - 前提: 非特権 user namespace（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` がない環境）と util-linux の `unshare`。root
+//!   は不要。Linux のみ。前提を満たさなければ skip せず失敗する。待ちは `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）
+//!   で期限を切る（REPAIR-5）。`--ignored` が渡らなくても exit 0 になるため CI は成功行を照合して false-green
+//!   を防ぐ（AGENTS.md「実機前提テスト」）
+//! - 親（`-- --ignored`）は同じ番号 P の TCP port を init の netns の `127.0.0.1` と `[::1]` で listen したまま場面を回す。対象は
+//!   `unshare --user --map-root-user --net <自身> --target <P> [v6]`（試験専用の再入口。`lo` を up にして `127.0.0.1:P`（`v6` なら
+//!   `[::1]:P` だけ）で 1 接続を受け、内容に `target:`（`v6` なら `target6:`）を前置して返す）か、`lo` が down の `sleep`
+//! - 場面 L（到達不能）: `lo` が down で listener も無い対象へは `Helper(Unreachable | Refused)`。終了コード 1、stderr は空
+//! - 場面 R（往復）: 対象 A の user / net の fd を `NetnsDialChannel` で送ると、応答の fd が検証を通って `TcpStream` になり、
+//!   書いた内容に `target:` を前置した内容が返る。親の P の listener は接続を受けない。helper は終了コード 0・stderr
+//!   空。peer は `127.0.0.1:P`（IPv4 優先）
+//! - 場面 V6: `[::1]:P` だけで待ち受ける対象 C へ dial すると、helper は `127.0.0.1` で失敗した後に `[::1]` でつなぎ直し、
+//!   応答の fd が検証を通る（peer は `[::1]:P`、local は `::1`）。`target6:` を前置した内容が返り、親の 2 つの listener
+//!   は接続を受けない
+//! - 場面 M（netns の不一致）: A の fd を送り、期待する netns に別の対象 B のものを渡すと `Rejected(NetnsMismatch)`（非 root
+//!   でも euid は A の user namespace の所有者なので `SIOCGSKNS` は成功し、識別の比較で落ちる）
+//! - 場面 D（non-dumpable）: 試験専用の入口 `netns-dial-traced`（本番と同じ本体）で `lo` が down の対象へ dial し、helper
+//!   が終了前に stdout へ書く 1 行で、参加の直前・直後・特権の破棄の後の `PR_GET_DUMPABLE` がすべて 0
+//!   であることを具体値で照合する（起動直後の non-dumpable が `setns` と capset の `commit_creds` で戻らない証拠）
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -405,7 +401,7 @@ mod linux {
         parent_quiet(listener)
     }
 
-    /// 場面 V6（#4572・CRI-6・NET-3・SEC-1）: `[::1]` だけで待ち受ける対象へ、IPv4 の失敗の後のつなぎ直しで届く。
+    /// 場面 V6（CRI-6・NET-3・SEC-1）: `[::1]` だけで待ち受ける対象へ、IPv4 の失敗の後のつなぎ直しで届く。
     fn scenario_v6(c: &Child, port: u16, listener: &ParentListeners) -> Result<(), String> {
         let d = dial(c.id(), c.id(), port)?;
         check(d.stderr.is_empty(), || {
@@ -463,7 +459,7 @@ mod linux {
         parent_quiet(listener)
     }
 
-    /// 場面 D（#4558・SEC-1）: trace 入口で `lo` が down の対象へ dial し、3 時点の dumpable がすべて 0 であることを見る。
+    /// 場面 D（SEC-1）: trace 入口で `lo` が down の対象へ dial し、3 時点の dumpable がすべて 0 であることを見る。
     fn scenario_d(sleeper: &Child, port: u16, listener: &ParentListeners) -> Result<(), String> {
         let d = dial_with(sleeper.id(), sleeper.id(), port, true)?;
         check(d.stderr.is_empty(), || {

@@ -1,16 +1,14 @@
-//! nftables masquerade（payload・masq expr と NEWRULE）の実機前提結合試験
-//! （NET-11・TASK-138.2・#310・MS-8）。
+//! nftables masquerade（payload・masq expr と NEWRULE）の実機前提結合試験（NET-11・TASK-138.2・MS-8）。
 //!
-//! コンテナ相当の netns から外部相当の netns へ、router 相当の netns を経由して UDP を送り、
-//! router の POSTROUTING（nat base chain）に投入した masquerade ルールで送信元アドレスが
-//! 変換されることを実カーネルで照合する。転送トラフィックが POSTROUTING を通ることを確かめるため
-//! 3 つの netns を使う（ローカル発信のトラフィックでは代用しない）。
+//! コンテナ相当の netns から外部相当の netns へ、router 相当の netns を経由して UDP を送り、router の POSTROUTING（nat base
+//! chain）の masquerade ルールで送信元アドレスが変換されることを実カーネルで照合する。転送トラフィックが
+//! POSTROUTING を通ることを確かめるため 3 つの netns を使う（ローカル発信では代用しない）。
 //!
-//! root が必要な実機前提テストのため `harness = false` の独自 `main` で動かし、`-- --ignored` を
-//! 付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離であり、CI 通過のための
-//! 弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux では対象外（skip ではなく OS 非該当）。
-//!
-//! # トポロジー
+//! - 前提: root。`harness = false` の独自 `main` で、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」
+//!   を出力して成功終了する分離で、CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux
+//!   は対象外。待ちは `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、
+//!   前提（root・`unshare`・カーネルモジュール）を満たさなければ skip せず失敗する。ip_forward・nft ルール・veth
+//!   は隔離 netns の中に閉じ host の設定は変えない
 //!
 //! ```text
 //! container (10.210.1.2/24, default via 10.210.1.1)
@@ -20,14 +18,12 @@
 //! external  (10.210.2.2/24, 10.210.1.0/24 via 10.210.2.1)
 //! ```
 //!
-//! router は `sudo unshare -n <exe> --ignored` で隔離 netns に入ったテストプロセス自身で、container と
-//! external は router から `unshare --net -- <exe> --child <role>` で起動する子（stdin/stdout の行
-//! プロトコルで操作）。ルールの投入前に container から UDP を 1 個送り external が見た送信元が
-//! `10.210.1.2` であること、投入後に新しい送信元ポートで送り `10.210.2.1`（router の外側アドレス）に
-//! 変換されていることを照合する（既存の conntrack エントリの再利用による偽陰性を避けるため、
-//! 宛先ポートと送信元ポートを変える）。ip_forward・nft ルール・veth はすべて隔離 netns の中に閉じ、
-//! host の設定は変えない。待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る
-//! （REPAIR-5）。前提（root・`unshare`・カーネルモジュール）を満たさない場合は skip せず失敗する。
+//! - 構成: router は `sudo unshare -n <exe> --ignored` で隔離 netns に入ったテストプロセス自身。container と external は router から
+//!   `unshare --net -- <exe> --child <role>` で起動する子（stdin/stdout の行プロトコル）
+//! - 照合: ルールの投入前に container から UDP を 1 個送り external が見た送信元が `10.210.1.2` であること、
+//!   投入後に新しい送信元ポートで送り `10.210.2.1`（router の外側アドレス）
+//!   に変換されていることを確かめる（既存の conntrack エントリの再利用による偽陰性を避けるため、
+//!   宛先ポートと送信元ポートを変える）
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
@@ -179,7 +175,7 @@ mod linux {
     }
 
     fn child_inner(role: &str) -> Result<(), NetError> {
-        // `--child` は直接起動できてしまうため、操作前に隔離を確認する（P0・fail-closed）。
+        // `--child` は直接起動できてしまうため、操作前に隔離を確認する（fail-closed）。
         ensure_isolated_netns()?;
         let (dev, addr, route_dst, route_gw) = match role {
             "container" => (

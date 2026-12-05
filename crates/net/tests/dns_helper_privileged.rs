@@ -1,36 +1,30 @@
-//! DNS ヘルパーを bridge 上のネットワーク用 netns で起動し、コンテナ netns から UDP で疎通する実機結合試験
-//! （NET-5・TASK-141.1・#321・MS-8）。
+//! DNS ヘルパーを bridge 上のネットワーク用 netns で起動し、コンテナ netns から UDP
+//! で疎通する実機結合試験（NET-5・TASK-141.1・MS-8）。
 //!
-//! root と util-linux の `unshare` / `nsenter` / `mount` が必要な実機前提テストのため `harness = false` の
-//! 独自 `main` で動かし、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了
-//! する分離であり、CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux では対象外。
+//! - 前提: root と util-linux の `unshare` / `nsenter` / `mount`。`harness = false` の独自 `main` で、`-- --ignored`
+//!   を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離で、CI
+//!   通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux は対象外。待ちは
+//!   `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒。計測モードは `--timeout` から算出）で期限を切り（REPAIR-5）、
+//!   前提を満たさなければ skip せず失敗する
+//! - ランチャ（host netns・root）: 0700 の一時ディレクトリを作り、`unshare --net --mount -- <exe> --inner`
+//!   で子を起動して終了コードを引き継ぐ
+//! - 子（新 netns・新 mount namespace）: tmpfs を載せ、`create_network` と `attach_container`（c1）の後、`spawn_dns_helper`
+//!   で自身（`--listen`）を gateway:53 で起動する。ヘルパーの netns が子と同一でランチャと別であることを
+//!   `/proc/<pid>/ns/net` の inode で照合し、`nsenter --net=<pin> <exe> --dns-client <gateway:53>`
+//!   でクエリを送る（不正パケットは無応答・続く正常クエリには応答 = ヘルパー生存の証明）。最後に回収と
+//!   `delete_network`
 //!
-//! # 流れ
-//! - ランチャ（host netns・root）: 0700 の一時ディレクトリを作り、`unshare --net --mount -- <exe> --inner` で
-//!   子を起動して終了コードを引き継ぐ
-//! - 子（新 netns・新 mount namespace。ネットワーク用 netns にあたる）: tmpfs を載せ、`create_network` と
-//!   `attach_container`（c1）を実行し、`spawn_dns_helper` で自身（`--listen` モード）を gateway:53 で起動する。
-//!   ヘルパーの netns が子と同一でランチャとは別であることを `/proc/<pid>/ns/net` の inode で照合し、
-//!   `nsenter --net=<pin> <exe> --dns-client <gateway:53>` でコンテナ netns からクエリを送る
-//!   （不正パケットは無応答・続く正常クエリには応答 = ヘルパー生存の証明）。最後に回収と `delete_network`
+//! # 実機計測モード（`--measure`。TASK-141.3・NET-5・MS-8）
 //!
-//! 待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒。計測モードは `--timeout` から算出）で期限を切る（REPAIR-5）。前提を満たさない
-//! 場合は skip せず失敗する。
-//!
-//! # 実機計測モード（`--measure`。TASK-141.3・#323・NET-5・MS-8）
-//!
-//! `scripts/bench/dns_helper_measure.sh` が専用 cgroup と同期ディレクトリを用意して本実行ファイルを
-//! `--measure --queries N --warmup W --cgroup <path> --sync-dir <dir>` で呼ぶ。
-//! - 計測対象は「本テストバイナリが組み立てた `DnsHelperServer` + `RegistryHandler`」であり、製品の入口
-//!   `run_dns_helper_main`（プロセス外から名前を登録する経路が無く NOTIMP 固定。REPAIR-3）ではない。
-//!   製品の入口の数値として読んではならない。入口へ登録フラグを足す設計は後続タスクの責務で、本モードは行わない
-//! - 系列構成は PoC-15 と同じ: コンテナ netns 2 個（c1・c2）x 登録名 3 個（svc-a・svc-b・svc-c）x N クエリ
-//! - 計測専用ヘルパー（`--dns-measure-helper`）は bind・READY より前に自身を専用 cgroup へ参加させる。
-//!   スクリプトは `cgroup.procs` から PID を 1 個だけ取って PSS を読む（PoC-15 の sudo の PID 誤計測の再発防止）
-//! - 全系列の後に `<sync-dir>/pss-ready` を作り、スクリプトが PSS を読み終えて `pss-done` を作るまで待つ
-//! - stdout は 1 クエリ 1 行の JSONL 専用（診断は stderr）。集計はスクリプト側
-//!
-//! 実機（root）での実行結果は TASK-142（人間）が記録する。
+//! `scripts/bench/dns_helper_measure.sh` が専用 cgroup と同期ディレクトリを用意し、
+//! `--measure --queries N --warmup W --cgroup <path> --sync-dir <dir>` で本実行ファイルを呼ぶ。実機の結果は TASK-142（人間）
+//! が記録する。
+//! - 計測対象は本テストバイナリが組み立てた `DnsHelperServer` + `RegistryHandler` で、製品の入口
+//!   `run_dns_helper_main`（登録経路が無く NOTIMP 固定。REPAIR-3）の数値ではない
+//! - 系列は PoC-15 と同じ: コンテナ netns 2 個（c1・c2）x 登録名 3 個（svc-a・svc-b・svc-c）x N クエリ
+//! - 計測専用ヘルパー（`--dns-measure-helper`）は bind・READY より前に専用 cgroup へ参加する。スクリプトは `cgroup.procs`
+//!   から PID を 1 個だけ取って PSS を読む。全系列の後に `<sync-dir>/pss-ready` を作り `pss-done` を待つ。stdout は 1 クエリ 1
+//!   行の JSONL 専用（診断は stderr）
 
 #[path = "support/exclusive_dir.rs"]
 mod exclusive_dir;

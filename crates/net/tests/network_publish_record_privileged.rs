@@ -1,57 +1,28 @@
-//! 公開ハンドルとテーブル handle の記録、再起動後の復元・個別解除、テーブル再作成時の拒否の実機結合試験
-//! （NET-3・SEC-1・REPAIR-12・#3068）。
+//! 公開ハンドルとテーブル handle の記録、再起動後の復元・個別解除、
+//! テーブル再作成時の拒否の実機結合試験（NET-3・SEC-1・REPAIR-12）。
 //!
-//! root と util-linux の `unshare --net`、`nft`、`ip` が必要な実機前提テストのため `harness = false` の独自 `main` で
-//! 動かし、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離であり、
-//! CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux では対象外。
-//! 実機（root）での実行は未実施（人間担当。#1626 と同じ扱い）。
-//!
-//! # 流れ（子は `unshare --net` の新しい netns の中）
+//! - 前提: root と util-linux の `unshare --net --mount`、`nft`、`ip`。`harness = false` の独自 `main` で、`-- --ignored`
+//!   を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離で、CI
+//!   通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux は対象外。待ちは
+//!   `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、前提を満たさなければ skip せず失敗する。
+//!   実機（root）での実行は未実施（人間担当。#1626 と同じ扱い）
+//! - 子は `unshare --net --mount` の新しい netns の中（pin の bind mount を mount namespace に閉じる）。`nft flush ruleset` は子の netns
+//!   の中だけに効く（起動時に親の netns と異なることを検査済み）。成功行は
+//!   `network_publish_record_privileged: ok ruleset_restore=refused reboot_live=refused reboot_detach=ok`
 //! - (1) `create_network_recorded` が記録した `realized` のテーブル handle が、実カーネルの GETTABLE の handle と一致する
 //! - (2) 公開（受け口と rule handle 2 本）つきのメンバー記録を書き、ストアを開き直して（再起動の模擬）
-//!   `restore_published_ports` が記録どおりの公開を復元する
-//! - (2b) 実際に `attach_container_recorded` で 2 件を公開したコンテナ（実カーネルが返した rule handle を記録）を、
-//!   ストアを開き直して復元し、`unpublish_port_recorded` で 1 件だけ解除する。対象の DNAT 2 本とメンバー記録の
-//!   該当の公開が消え、もう 1 件の公開（DNAT 2 本）と別メンバーの記録が残ることを具体値で照合する
-//! - (3) 同名・同 userdata でテーブルを作り直す（ルールセットの退避・復元の模擬）と handle が変わる。その新テーブルに
-//!   別のルールを 1 つ置く
-//! - (4) `attach_container_recorded` は veth を作る前に `FailedPrecondition` で断り、メンバー記録も意図記録も増えない
-//! - (5) 復元した公開の `unpublish_port_recorded` は DELRULE を送らず `StaleHandles` で断り、新テーブルの別ルールが
-//!   残り、メンバー記録は変わらない
-//! - (6) 別ネットワークで、片方のルールだけ残した公開の切り離し失敗が、テーブル handle とルール handle つきの
-//!   請求書（v2）をストアへ保存する（開き直して読み戻す）。`reclaim_failed_attach` がそのルールだけを消し、同じ
-//!   コンテナの別の公開・他コンテナの DNAT は残る（NET-1・NET-6・REPAIR-4・SEC-1・#3285）
-//! - (7) テーブルが作り直された後の回収は DELRULE を送らず、新テーブルの別ルールが残る
-//! - (8) 再起動後に記録だけから行う detach（`detach_member_recorded`。NET-1・NET-6・REPAIR-4・SEC-1・#3347）。
-//!   別プロセス（孫。detach せずに終了するため、プロセス内の pin の所有記録が消えた再起動後を模擬し、
-//!   `.owned/<endpoint>` の永続の所有記録を照合する経路を通す）が 2 件を attach（公開つき）して終わる。
-//!   ストアを開き直し、記録の pin の識別子を壊した状態では pin を外さず（veth は外れ、メンバー記録と pin が残る）、
-//!   復元すると同じ入口が収束する: host veth・pin・`.owned`・その DNAT 2 本・メンバー記録が消え、別メンバーの
-//!   veth・DNAT・記録は残る
-//!
-//! - (8) 墓標（#3343）: 共有の予約ファイルを壊して解放を失敗させ、DELRULE 成功後の墓標を永続化する。ストアを
-//!   開き直して `restore_unpublished_ports` で墓標を復元し（通常の復元には含まれない）、予約ファイルを直して
-//!   `unpublish_port_recorded` を再試行すると、DELRULE を送らず予約だけが解放される。他の公開の DNAT は変わらず、
-//!   解放された受け口は別コンテナが再び公開できる（NET-3・SEC-1・REPAIR-12）
-//!
-//! - (9) 運用者の退避・復元（`nft list ruleset` → `nft flush ruleset` → `nft -f`。nftables.service の reload 等）。
-//!   本リポの netlink による模擬ではなく nft CLI で往復し、テーブル handle が変わることと、記録からの
-//!   `unpublish_port_recorded`・`attach_container_recorded` が `FailedPrecondition` で断られ DELRULE を送らず、
-//!   他者のテーブル・テーブル内の他者のルール・残っている DNAT・メンバー記録・veth が変わらないことを照合する。
-//!   所有トークン（`NFTA_TABLE_USERDATA`）が往復で残るかは実機で観測して stderr に出す（成功判定には使わず、
-//!   残る場合は `StaleHandles`、失われる場合は `Unknown` で断られることだけを照合する。NET-3・SEC-1・
-//!   REPAIR-12・#3361）
-//!
-//! - (10) ホストの再起動をまたぐ記録だけの detach（`detach_member_recorded_after_reboot`。NET-1・NET-3・SEC-1・
-//!   REPAIR-4・#3412）。(8) が残した `memdet` の m2 を使う。(10a) `realized` を別の boot ID の世代へ書き換えただけで
-//!   資源が生きている状態では断り、veth・pin・DNAT・メンバー記録が変わらない。(10b) 再起動を模擬して
-//!   テーブル・bridge・veth を消し pin を umount して空ファイルだけ残すと、入口は pin ファイル・`.owned`・
-//!   メンバー記録を消し、他のテーブルは変わらない。続く `delete_network_recorded` が `realized` を消す
-//!
-//! 子は `unshare --net --mount` の中（netns の pin の bind mount を mount namespace に閉じる）。
-//! `nft flush ruleset` は子の新しい netns の中だけに効く（起動時に親の netns と異なることを検査済み）。
-//! 成功行は `network_publish_record_privileged: ok ruleset_restore=refused reboot_live=refused reboot_detach=ok` の 1 行。待ちは `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`
-//! （既定 10 秒）で期限を切る（REPAIR-5）。前提を満たさない場合は skip せず失敗する。
+//!   `restore_published_ports` が記録どおりに復元する。(2b) 2 件を公開したコンテナを復元し `unpublish_port_recorded` で 1
+//!   件だけ解除すると、その DNAT 2 本と記録が消え、残りの公開と別メンバーの記録は残る
+//! - (3) 同名・同 userdata でテーブルを作り直す（退避・復元の模擬）と handle が変わる。新テーブルに別ルールを 1
+//!   つ置く
+//! - (4) `attach_container_recorded` は veth を作る前に `FailedPrecondition` で断り、記録は増えない。(5) 復元した公開の
+//!   `unpublish_port_recorded` は DELRULE を送らず `StaleHandles` で断り、新テーブルの別ルールとメンバー記録が変わらない
+//! - (6) 片方のルールだけ残した公開の切り離し失敗が、テーブル handle とルール handle つきの請求書（v2）
+//!   をストアへ保存し、`reclaim_failed_attach` がそのルールだけを消す（NET-1・NET-6・REPAIR-4・SEC-1）。(7)
+//!   テーブルが作り直された後の回収は DELRULE を送らず、新テーブルの別ルールが残る
+//! - (8) 再起動後に記録だけから行う detach（`detach_member_recorded`）と墓標の復元・予約だけの解放、(9) nft CLI
+//!   の退避・復元の後の拒否、(10) ホストの再起動をまたぐ記録だけの detach（`detach_member_recorded_after_reboot`）は、
+//!   各シナリオの doc を参照
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -760,7 +731,11 @@ mod linux {
         Ok(())
     }
 
-    /// 記録だけからの detach（再起動後の入口。#3347）。孫が attach した 2 件のうち m1 を外し、m2 は残す。
+    /// 記録だけからの detach（再起動後の入口。NET-1・NET-6・REPAIR-4・SEC-1）。孫が attach した 2 件のうち m1 を外し、m2
+    /// は残す。孫は detach せずに終了し（プロセス内の pin の所有記録が消えた再起動後を模擬）、`.owned/<endpoint>`
+    /// の永続の所有記録を照合する経路を通る。ストアを開き直し、記録の pin の識別子を壊した状態では pin
+    /// を外さず（veth は外れ、メンバー記録と pin が残る）、復元すると同じ入口が収束する: host
+    /// veth・pin・`.owned`・その DNAT 2 本・メンバー記録が消え、別メンバーの veth・DNAT・記録は残る。
     fn member_detach_scenario(
         route: &NetlinkRouteSocket,
         nft: &NetlinkNetfilterSocket,
@@ -884,8 +859,8 @@ mod linux {
         Ok(())
     }
 
-    /// (10) ホストの再起動をまたぐ記録だけの detach（`detach_member_recorded_after_reboot`。NET-1・NET-3・SEC-1・
-    /// REPAIR-4・#3412）。(8) が残した `memdet` の m2 を使う。
+    /// (10) ホストの再起動をまたぐ記録だけの detach（`detach_member_recorded_after_reboot`。NET-1・NET-3・SEC-1・REPAIR-4）。
+    /// (8) が残した `memdet` の m2 を使う。
     ///
     /// (10a) `realized` を別の boot ID の世代へ書き換えただけで資源が生きている状態では、入口は断り、veth・pin・DNAT・
     /// テーブル・メンバー記録が変わらない（`reboot_live=refused`）。(10b) 再起動を模擬してテーブル・bridge・veth を
@@ -989,7 +964,11 @@ mod linux {
         }
         Ok(())
     }
-    /// 墓標の保存・復元・予約だけの解放の完了（#3343）。
+    /// 墓標の保存・復元・予約だけの解放の完了。共有の予約ファイルを壊して解放を失敗させ、DELRULE
+    /// 成功後の墓標を永続化する。ストアを開き直して `restore_unpublished_ports`
+    /// で墓標を復元し（通常の復元には含まれない）、予約ファイルを直して `unpublish_port_recorded` を再試行すると、
+    /// DELRULE を送らず予約だけが解放される。他の公開の DNAT は変わらず、
+    /// 解放された受け口は別コンテナが再び公開できる（NET-3・SEC-1・REPAIR-12）。
     fn tombstone_scenario(
         route: &NetlinkRouteSocket,
         nft: &NetlinkNetfilterSocket,
@@ -1145,8 +1124,13 @@ mod linux {
             .collect()
     }
 
-    /// (9) nft CLI によるルールセットの退避・復元の後、記録からの解除・attach が断られる（NET-3・SEC-1・REPAIR-12・
-    /// #3361）。`child()` の最後から呼ばれる。`nft flush ruleset` は子の netns の全テーブルを消すため最後に置く。
+    /// (9) 運用者の退避・復元（`nft list ruleset` → `nft flush ruleset` → `nft -f`。nftables.service の reload 等）を、netlink
+    /// の模擬ではなく nft CLI で往復する。テーブル handle が変わり、記録からの
+    /// `unpublish_port_recorded`・`attach_container_recorded` が `FailedPrecondition` で断られて DELRULE を送らず、
+    /// 他者のテーブル・テーブル内の他者のルール・残っている DNAT・メンバー記録・veth が変わらない。
+    /// 所有トークン（`NFTA_TABLE_USERDATA`）が往復で残るかは実機で観測して stderr に出す（成功判定には使わず、
+    /// 残る場合は `StaleHandles`、失われる場合は `Unknown` で断られることだけを照合する。NET-3・SEC-1・REPAIR-12）。
+    /// `child()` の最後から呼ばれ、`nft flush ruleset` は子の netns の全テーブルを消すため最後に置く。
     fn ruleset_restore_scenario(
         route: &NetlinkRouteSocket,
         nft: &NetlinkNetfilterSocket,

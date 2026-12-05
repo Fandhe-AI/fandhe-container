@@ -1,4 +1,4 @@
-//! 記録ファイル（FCVNSREC）を実ファイルに対して検証する入口（GPU-6・REPAIR-2・REPAIR-12・TASK-172.5 後続・#1885）。
+//! 記録ファイル（FCVNSREC）を実ファイルに対して検証する入口（GPU-6・REPAIR-2・REPAIR-12・TASK-172.5 後続）。
 //!
 //! 役割: bin `venus-jig --verify-record <絶対パス>` の本体。`fandhe_container_plugin_macos::gpu::venus::replay` の
 //! `read_recording_file`（通常ファイル確認・256 MiB 上限・`O_NOFOLLOW | O_NONBLOCK`）と `validate`（全レコードの

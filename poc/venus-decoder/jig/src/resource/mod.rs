@@ -1,4 +1,4 @@
-//! blob リソースの資源表（GPU-6・TASK-172.4・#1601。設計書 10.4.3）。
+//! blob リソースの資源表（GPU-6・TASK-172.4。設計書 10.4.3）。
 //!
 //! 役割: `adapter::CtrlAdapter` が `RESOURCE_CREATE_BLOB` / `CTX_ATTACH_RESOURCE` / `CTX_DETACH_RESOURCE` /
 //! `RESOURCE_UNREF` の可否を決めるための、resource_id・大きさ・所属 ctx の固定長の表。`adapter` が所有するので、
@@ -7,16 +7,15 @@
 //! 上限（件数・1 件の大きさ・合計）は確保・計上より前に検査し、加算は `checked_add` で行う。表は固定長配列で、
 //! ゲスト入力によってアロケーションは増えない。上限値は設計書 10.4.3 の案で、実機（#725）で見直す。
 //!
-//! `RESOURCE_MAP_BLOB` / `UNMAP_BLOB`（F5.2b.4a・#1643）の map 状態（host-visible 領域内の offset）も本表が持つ。実メモリ
+//! `RESOURCE_MAP_BLOB` / `UNMAP_BLOB` の map 状態（host-visible 領域内の offset）も本表が持つ。実メモリ
 //! （memfd）の確保と frontend への `SHMEM_MAP` は `session` が行い、本表は検証と重なり検査だけを担う（I/O を持たない）。
 //! 本表の上限（1 件 16 MiB・合計 64 MiB）は `CREATE_BLOB` の時点で検査済みなので、memfd の長さはその範囲に収まる。
 //!
-//! map 中の資源の解放（確定。#1645・GPU-6）:
+//! map 中の資源の解放（GPU-6）:
 //!
 //! - D1: map 中の resource への `RESOURCE_UNREF` は `ERR_INVALID_PARAMETER` で拒否する（表と合計は変えない）。実ゲストは
-//!   `UNMAP` → `UNREF` の順に出すので通常の流れは妨げない。拒否が起きるのは治具の `SHMEM_UNMAP` が失敗した後だけで、
-//!   その時点で frontend 側に map が残っているか分からないため、区間を解放して重なる map を許さない。残った資源は
-//!   セッション終了時の片づけ（`session` の `release_blobs_at_end`）が解放する。
+//!   `UNMAP` → `UNREF` の順に出すので、拒否は治具の `SHMEM_UNMAP` が失敗して frontend 側の map の有無が分からないときだけ起きる。
+//!   区間を解放して重なる map を許さないための拒否で、残った資源はセッション終了時の片づけ（`session` の `release_blobs_at_end`）が解放する。
 //! - D2: map 中の resource を持つ ctx の `CTX_DESTROY` は detach だけ行い、map は残す（map は ctx ではなくデバイスの
 //!   host-visible 領域に属する。`detach_all_from`）。
 
@@ -224,7 +223,7 @@ impl ResourceTable {
             .and_then(|e| e.mapped)
     }
 
-    /// resource を消す。attach 中・map 中は `InvalidParameter`（map 中の拒否は D1。#1645 で確定）。
+    /// resource を消す。attach 中・map 中は `InvalidParameter`（map 中の拒否は D1）。
     pub fn unref(&mut self, res_id: u32) -> Result<(), ResourceError> {
         let e = self.find_mut(res_id).ok_or(ResourceError::InvalidId)?;
         if e.attached != 0 || e.mapped.is_some() {

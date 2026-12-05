@@ -1,9 +1,9 @@
-//! vhost-user の要求・応答ペイロードの型と復号・符号化（GPU-6・MVM-4・REPAIR-2・TASK-172 F1.1・#1516）。
+//! vhost-user の要求・応答ペイロードの型と復号・符号化（GPU-6・MVM-4・REPAIR-2・TASK-172 F1.1）。
 //!
 //! 役割: [`super::Header`] の検証を通ったメッセージを、要求種別ごとの型付き値へ変換する（逆方向も）。
 //! 呼び出し元は後続の F1.2（ソケットから読んだバイト列の復号）と F1.4（応答の符号化）。
 //! ここでは値の意味（vring addr のアラインメント・index の範囲・ネゴシエーション済み feature との照合）を検査しない。
-//! それらは F1.3（#1518）/ F1.4（#1519）の責務で、本ファイルが検査するのはワイヤー上の予約ビットと個数・長さの上限だけ。
+//! それらは `virtqueue`（F1.3）と `session`（F1.4）の責務で、本ファイルが検査するのはワイヤー上の予約ビットと個数・長さの上限だけ。
 //!
 //! 長さと個数は上限を検証してから使い、固定長配列に格納する。生の `Vec<u8>` を手で組まない。
 
@@ -27,7 +27,8 @@ pub struct VringState {
     pub num: u32,
 }
 
-/// `SET_VRING_ADDR` のペイロード（40 バイト）。値の意味（アラインメント・log ビット）はここでは検査せず、`crate::virtqueue::QueueConfig::new`（F1.3・#1518）が検査する。
+/// `SET_VRING_ADDR` のペイロード（40 バイト）。値の意味（アラインメント・log ビット）はここでは検査せず、
+/// `crate::virtqueue::QueueConfig::new`（F1.3）が検査する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VringAddr {
     /// vring index。
@@ -196,7 +197,7 @@ pub struct ShmemRegion {
     pub size: u64,
 }
 
-/// `GET_SHMEM_CONFIG` の応答（`nregions` u32・padding u32・`sizes` [u64; 256] の 2056 バイト。GPU-6・TASK-172 F5.2b.2・#1641）。
+/// `GET_SHMEM_CONFIG` の応答（`nregions` u32・padding u32・`sizes` [u64; 256] の 2056 バイト。GPU-6・TASK-172 F5.2b.2）。
 ///
 /// 配置は「非 0 の領域の数 = `nregions`、`sizes[id]` = その大きさ、未使用は 0」（QEMU rst v11.1.0）。`nregions` はフィールドに持たず
 /// `sizes` の非 0 の数から毎回求めるので、両者の食い違いは型として作れない（REPAIR-2）。crosvm は `sizes` を添字つきで走査し非 0 だけを
@@ -526,7 +527,7 @@ const ACK_FAILURE: u64 = 1;
 /// REPLY_ACK 確定後に、応答本体を持たない要求へ NEED_REPLY が立っていたとき返す u64 の ack。
 ///
 /// `GET_*`（`RequestCode::has_reply_body` が真）の要求 ID では作れない。そうしないと frontend が ack の値を
-/// features 等の応答値として解釈しうる（REPAIR-2・GPU-6・TASK-172 F5.2b.1・#1639）。
+/// features 等の応答値として解釈しうる（REPAIR-2・GPU-6・TASK-172 F5.2b.1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ack {
     request: RequestCode,

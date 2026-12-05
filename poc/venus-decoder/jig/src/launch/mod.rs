@@ -1,31 +1,25 @@
-//! 試験治具の起動入口（UDS の bind・期限つき accept・ログのファイル出力。GPU-6・REPAIR-5・TASK-172 F4・#1598）。Linux 限定。
+//! 試験治具の起動入口（UDS の bind・期限つき accept・ログのファイル出力。GPU-6・REPAIR-5・TASK-172 F4）。Linux 限定。
 //!
 //! 呼び出し元は bin（`src/bin/venus-jig.rs`）と結合試験。`session::run` に渡す accept 済みの接続を作り、
 //! `log::LogSink` でログを `create_new` + `0600` のファイルへ書く。1 接続を最後まで処理して終わる PoC 用の入口で、
 //! 実機での疎通（治具 VMM = crosvm 等の vhost-user frontend との接続）は #725（人間担当）。
 //!
-//! 処理の順序: 引数解析 → パス検証 → UID 取得 → ソケットディレクトリの検証・作成 → 既存パスの検査 → ログファイル作成 →
-//! 記録ファイル作成（`--record` 指定時） → bind → 期限つき accept → `session::run_with_hooks` → 記録の書き出し →
-//! 後始末。検証で拒否した場合はログファイルも記録ファイルも作らず、既存のパスは消さない。
+//! 処理の順序: 引数解析 → パス・ソケットディレクトリ・既存パスの検証 → ログ・記録ファイル作成 → bind → 期限つき accept →
+//! `session::run_with_hooks` → 記録の書き出し → 後始末。検証で拒否した場合はログファイルも記録ファイルも作らず、既存のパスは消さない。
 //!
-//! 記録（`--record`。GPU-6・TASK-172 F6・#1602、リングの中身は #1884 の `ring_record::RecordingHooks`）: 受理した `SUBMIT_3D` の本体を `recording::SubmitRecorder` で
-//! `create_new` + `0600` のファイルへ書く。セッションが正常・エラーのどちらで終わっても `finish` と `sync_all` を行い、
-//! 集計行（`record_summary`）を残す。書き出しに失敗したら `RECORD_WRITE_FAILED`（セッションが先に失敗していればそちらを優先）。
-//! 上限による停止はセッションの失敗ではなく、終了コードは 0 のまま。記録先の親〜`/` はログと同じ規則で検査する。限界は
-//! ログと同じ（同じ UID と root による差し替え、検査と open の間の TOCTOU）。記録にはワークロード由来のデータが入りうるので、
-//! リポジトリにコミットしない。
+//! 記録（`--record`。GPU-6・TASK-172 F6。リングの中身は `ring_record::RecordingHooks`）: 受理した `SUBMIT_3D` の本体を
+//! `recording::SubmitRecorder` で `create_new` + `0600` のファイルへ書く。正常・エラーのどちらで終わっても `finish` と
+//! `sync_all` を行い、集計行（`record_summary`）を残す。書き出しに失敗したら `RECORD_WRITE_FAILED`（セッションが先に
+//! 失敗していればそちらを優先）。上限による停止はセッションの失敗ではなく、終了コードは 0 のまま。
+//! 記録にはワークロード由来のデータが入りうるので、リポジトリにコミットしない。
 //!
 //! 接続元の制限（PLUG-12）: accept 直後、セッションに渡す前に `SO_PEERCRED`（`sys::peer_uid`）で接続元 UID を取得し、
 //! 実行ユーザーの effective UID と照合する。不一致・取得失敗は接続を閉じて拒否する（fail-closed。`PEER_UID_MISMATCH` /
-//! `PEER_CRED_UNAVAILABLE`）。実行ユーザーの euid が overflowuid（既定 65534）なら、マッピング外の接続元と区別できない
-//! ので照合せずに拒否する（`PEER_UID_UNVERIFIABLE`）。加えて、ソケットディレクトリを自 UID 所有・`0700` に限り、ソケットを `0600` にして、
-//! `/` までの祖先を全て検査する。ログの置き場所（親〜`/`）も同じ規則で検査する
-//! （存在しない祖先・symlink・自 UID でも root でもない所有者・グループ／他者が書けて sticky でないディレクトリが
-//! あれば拒否。別 UID が祖先を rename や新規作成で差し替えて bind・chmod・削除・ログ作成を未検証の場所へ向けるのを
-//! 防ぐ。新規作成を許すのは検証済みの既存の親の直下にあるソケットディレクトリ 1 段だけ。祖先に symlink がある環境、
-//! 例えば `/var/run` 経由は拒否される）。限界: (1) 同じ UID の別プロセスは接続できる（UID 照合の対象外）。
-//! (2) 検査と bind の間の TOCTOU は、祖先が他 UID に差し替え不能であることと、所有者が自分で `0700` のディレクトリで
-//! あることで抑える（同じ UID と root は差し替えられる）。
+//! `PEER_CRED_UNAVAILABLE`）。euid が overflowuid（既定 65534）なら接続元と区別できないので、照合せずに拒否する
+//! （`PEER_UID_UNVERIFIABLE`）。ソケットディレクトリは自 UID 所有・`0700`、ソケットは `0600` に限る。ソケット・ログ・記録の
+//! 置き場所は `/` までの祖先を `check_ancestors` で検査する（祖先に symlink がある環境、例えば `/var/run` 経由は拒否）。
+//! 限界: (1) 同じ UID の別プロセスは接続できる。(2) 検査と bind・open の間の TOCTOU は、祖先が他 UID に差し替え不能で
+//! 所有者が自分の `0700` のディレクトリであることで抑える（同じ UID と root は差し替えられる）。
 //!
 //! accept は非ブロックの sleep ループで待つ（`sys::wait_fd` の別用途の呼び出しは承認範囲外のため。設計書 10.9）。
 //! 1 接続を受けたらただちに listener を閉じてソケットファイルを消し、2 本目の接続は受けない。
@@ -305,7 +299,7 @@ const OVERFLOW_UID: u32 = 65534;
 ///
 /// 実行ユーザーの effective UID が [`OVERFLOW_UID`] のとき（マッピング外の user namespace 内・nobody 実行等）は、
 /// マッピング外の接続元も同じ値に見えて区別できないので、照合の前に `PEER_UID_UNVERIFIABLE` で拒否する（fail-closed）。
-/// `crates/plugin` の `uds_security` は overflowuid を特別扱いしない（#1390）が、治具は事後監査（PR #1611）に従い拒否する。
+/// `crates/plugin` の `uds_security` は overflowuid を特別扱いしないが、治具は拒否する。
 fn verify_peer(peer: Result<u32, sys::SysError>, expected: u32) -> Result<(), LaunchError> {
     if expected == OVERFLOW_UID {
         return Err(LaunchError::new(LaunchErrorCode::PeerUidUnverifiable));

@@ -1,26 +1,24 @@
-//! 受理した `SUBMIT_3D` の本体を記録ファイルへ溜める記録器（GPU-6・REPAIR-2・REPAIR-12・TASK-172 F6・#1602）。
+//! 受理した `SUBMIT_3D` の本体を記録ファイルへ溜める記録器（GPU-6・REPAIR-2・REPAIR-12・TASK-172 F6）。
 //!
 //! 役割: 治具が受理してゲストへ ACK を返した提出 1 回を、`fandhe_container_plugin_macos::gpu::venus::replay::RecordingWriter`
 //! （FCVNSREC 形式。設計書 7 章）の 1 レコードにする。呼び出し元は `launch`（`--record` 指定時に `session` の提出フック経由で
-//! [`SubmitRecorder::on_submit`] を呼び、終了時に [`SubmitRecorder::finish`] する。Linux 限定）と結合試験。本モジュール自体は
-//! ファイルに触れず、3 OS でビルドされる。ファイルの作成（`create_new` + `0600`）は `launch` が担う。
+//! [`SubmitRecorder::on_submit`] を呼び、終了時に [`SubmitRecorder::finish`] する。Linux 限定）と結合試験。ファイルには
+//! 触れず 3 OS でビルドされる（ファイルの作成は `launch` が `create_new` + `0600` で行う）。
 //!
-//! なぜ治具側にラッパーがあるか: `RecordingWriter` の上限（1 レコード 16 MiB・65,536 件・全体 256 MiB）は製品 crate の定数で、
-//! 差し替えられない。製品 crate をテストのために変えないため、上限を注入できるこのラッパーで先に検査する。既定の
-//! [`RecorderLimits`] では `RecordingWriter` 側の検査と一致する。
+//! 治具側にラッパーがある理由: `RecordingWriter` の上限（1 レコード 16 MiB・65,536 件・全体 256 MiB）は製品 crate の定数で
+//! 差し替えられないため、上限を注入できるこのラッパーで先に検査する。既定の [`RecorderLimits`] は `RecordingWriter` と一致する。
 //!
-//! 挙動: 上限に達したら記録だけを止める（以降の提出は小さくても記録しない）。セッションは続き、停止は [`RecordOutcome::Stopped`]
+//! 挙動: 上限に達したら記録だけを止め（以降の提出は小さくても記録しない）、セッションは続く。停止は [`RecordOutcome::Stopped`]
 //! を 1 回だけ返す。記録の失敗を成功と装わない（[`SubmitRecorder::finish`] は書き出しの `Result` と集計を返す）。
 //!
-//! メモリ: `RecordingWriter` は本体をメモリに溜めてから `finish` で書くため、ホストのメモリは最大
-//! [`RecorderLimits::max_total_len`]（既定 256 MiB）＋ヘッダまで増えうる。治具の `SUBMIT_3D` 本体は
-//! `ctrl::MAX_SUBMIT_3D_PAYLOAD_LEN`（4064 バイト）が上限なので 1 件の上限（`payload_too_large`）には実運用で達せず、
-//! 65,536 件 × (4064 + 16) は 256 MiB を超えるため `recording_too_large` が `too_many_records` より先に効きうる。
+//! メモリ: `RecordingWriter` は本体を溜めてから `finish` で書くため、ホストのメモリは最大 [`RecorderLimits::max_total_len`]
+//! （既定 256 MiB）＋ヘッダまで増えうる。`SUBMIT_3D` 本体は `ctrl::MAX_SUBMIT_3D_PAYLOAD_LEN`（4064 バイト）が上限なので
+//! 1 件の上限（`payload_too_large`）には達せず、65,536 件 × (4064 + 16) は 256 MiB を超えるため `recording_too_large` が
+//! `too_many_records` より先に効きうる。
 //!
-//! 共有メモリ上のリングの中身は `ring_record` が差分として同じ記録器へ足す（#1884。kind 1 の 1 レコード）。
-//! 記録しないもの（REPAIR-3）: reply ストリーム、期待出力、extra 領域、間接の cs の shmem、status。
-//! 本体が空の提出（`size=0`）も 1 レコードにする。`validate` は空ペイロードを通すが、`replay` の段で拒否されうる。
-//! 書き出しに失敗したファイルはヘッダの件数と本体が合わず、`validate` が `truncated` 等で拒否する。
+//! リングの中身は `ring_record` が差分として同じ記録器へ足す（kind 1 の 1 レコード）。記録しないもの（REPAIR-3）: reply ストリーム、
+//! 期待出力、extra 領域、間接の cs の shmem、status。本体が空の提出（`size=0`）も 1 レコードにする（`validate` は通すが
+//! `replay` の段で拒否されうる）。書き出しに失敗したファイルは件数と本体が合わず、`validate` が `truncated` 等で拒否する。
 
 use std::io::Write;
 
@@ -197,7 +195,7 @@ impl<W: Write> SubmitRecorder<W> {
         self.records
     }
 
-    /// 長さ `len` の本体を追記できるかを、本体を確保する前に検査する（リングの差分を読む前の上限検査。#1884）。
+    /// 長さ `len` の本体を追記できるかを、本体を確保する前に検査する（リングの差分を読む前の上限検査）。
     /// 追記できるなら `None`。できないときは [`Self::record`] と同じ停止・読み捨ての状態遷移を行い、その結果を返す。
     pub fn precheck(&mut self, len: u64) -> Option<RecordOutcome> {
         if self.stopped.is_some() {

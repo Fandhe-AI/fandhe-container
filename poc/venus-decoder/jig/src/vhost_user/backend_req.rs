@@ -1,15 +1,14 @@
-//! backend 要求 `SHMEM_MAP` / `SHMEM_UNMAP` の codec（GPU-6・MVM-4・REPAIR-2・TASK-172 F5.2b.3・#1642）。OS 非依存。
+//! backend 要求 `SHMEM_MAP` / `SHMEM_UNMAP` の codec（GPU-6・MVM-4・REPAIR-2・TASK-172 F5.2b.3）。OS 非依存。
 //!
 //! 役割: 治具（backend）が `SET_BACKEND_REQ_FD` の UDS で frontend（crosvm 等）へ送る要求と、その応答（REPLY）を、
 //! 固定長配列と「壊れた値を表現できない型」で組み立て・検査する。呼び出し元は `crate::session` の backend 要求送信
 //! （`Session::shmem_map` / `shmem_unmap`。Linux 限定）と、偽 frontend を動かす試験。実際の送受信・期限・fd の受け渡しは
-//! `session` と `fd_passing` が担い、ここは I/O を持たない。ctrl の `MAP_BLOB` / `UNMAP_BLOB` からの呼び出しは `session`（#1643）。
+//! `session` と `fd_passing` が担い、ここは I/O を持たない。
 //!
 //! 名前空間の分離: backend 要求の ID（9 = `SHMEM_MAP`、10 = `SHMEM_UNMAP`）は frontend 要求の 9（`SET_VRING_ADDR`）・
-//! 10（`SET_VRING_BASE`）と数値が重なる。そのため既存の `RequestCode` / `Header` / `decode_reply` は使わず
-//! （`decode_reply` に渡すと `SET_VRING_ADDR` の応答として読んでしまう）、専用の [`BackendRequestCode`] と
-//! 固定長の符号化・復号を持つ。エラーも `CodecError`（`request: Option<u32>`）とは別の型にして、ログ上で
-//! 9 / 10 が frontend 要求と紛れないようにする。
+//! 10（`SET_VRING_BASE`）と数値が重なる。そのため既存の `RequestCode` / `Header` / `decode_reply` は使わず専用の
+//! [`BackendRequestCode`] と固定長の符号化・復号を持ち、エラーも `CodecError`（`request: Option<u32>`）とは別の型にして、
+//! ログ上で 9 / 10 が frontend 要求と紛れないようにする。
 //!
 //! 入力（応答）は frontend 由来の untrusted。検査順は固定: version・予約ビット（`REPLY_INVALID_FLAGS`）→ REPLY ビット
 //! （`REPLY_FLAG_MISSING`）→ NEED_REPLY が付いていない（`REPLY_INVALID_FLAGS`）→ 要求 ID 一致（`REPLY_REQUEST_MISMATCH`）→

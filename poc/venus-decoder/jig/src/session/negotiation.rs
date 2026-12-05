@@ -1,18 +1,18 @@
-//! vhost-user ネゴシエーションと ring 設定の状態遷移（GPU-6・REPAIR-5・TASK-172 F1.4・#1519）。
+//! vhost-user ネゴシエーションと ring 設定の状態遷移（GPU-6・REPAIR-5・TASK-172 F1.4）。
 //!
 //! I/O を持たない状態機械。[`super::run`] が受信・復号した要求を [`State::handle`] へ渡し、返った応答（`GET_*` のみ）を
 //! 送る。順序のゲートは「本当の依存関係」だけで判定し、一本道の順序は強制しない（QEMU と crosvm で `SET_OWNER` /
 //! `GET_PROTOCOL_FEATURES` の位置が違うため。根拠は `docs/design/venus-decoder-poc.md` 10.8）。違反は `OUT_OF_ORDER`。
 //! ring は [`Ring::Setup`]（設定中）と [`Ring::Running`]（ADDR・KICK・CALL・ENABLE がそろった）の enum で表し、
 //! 「実行中なのに設定が欠けている」状態を型として作れないようにする。
-//! 共有メモリ（host-visible。GPU-6・TASK-172 F5.2b.2・#1641）: protocol feature の SHMEM を確定した接続だけ `GET_SHMEM_CONFIG` に
+//! 共有メモリ（host-visible。GPU-6・TASK-172 F5.2b.2）: protocol feature の SHMEM を確定した接続だけ `GET_SHMEM_CONFIG` に
 //! 応じ（shmid 1 を 1 個、`device::HOST_VISIBLE_SHM_SIZE`）、BACKEND_REQ を確定した接続だけ `SET_BACKEND_REQ_FD` の UDS を 1 回保持する。
 //! 保持した fd は [`State`] の drop（セッションの終了。正常もエラーも）で閉じる。確定の食い違いは [`State::host_visible`] が理由つきで表し、
-//! 拒否はしない（寛容）。`MAP_BLOB` は未成立なら `ERR_UNSPEC` で拒否する（#1643）。
-//! backend 要求の送信（F5.2b.3・#1642）: 送ってよいかの判定は [`State::backend_channel`]、失敗後の閉鎖は
+//! 拒否はしない（寛容）。`MAP_BLOB` は未成立なら `ERR_UNSPEC` で拒否する。
+//! backend 要求の送信（F5.2b.3）: 送ってよいかの判定は [`State::backend_channel`]、失敗後の閉鎖は
 //! [`State::mark_backend_broken`]（`BackendChannel::Broken`。同期が崩れたストリームを使い続けない）。送受信は `super::backend_req`。
 //! 未実装（REPAIR-3）: `SET_CONFIG`・`VRING_NOFD`（polling）・inflight・cursorq（ring 1）の要求処理、
-//! `SET_BACKEND_REQ_FD` の fd が SOCK_STREAM かの検査（`getsockopt(SO_TYPE)` は `sys` の承認範囲外の unsafe になる。種類違いは #1642 の
+//! `SET_BACKEND_REQ_FD` の fd が SOCK_STREAM かの検査（`getsockopt(SO_TYPE)` は `sys` の承認範囲外の unsafe になる。種類違いは
 //! 期限つき送受信で `TRANSPORT` か `TIMEOUT` になる）。
 
 use std::fs::File;
@@ -107,7 +107,7 @@ impl Default for Ring {
     }
 }
 
-/// backend 要求用 UDS の状態（GPU-6・TASK-172 F5.2b.3・#1642）。
+/// backend 要求用 UDS の状態（GPU-6・TASK-172 F5.2b.3）。
 ///
 /// 期限切れ・切断・応答の形式不正の後はストリームの同期が崩れ、遅れて届く応答が次の要求の応答に見える。そこで
 /// `Broken` にして stream を閉じ、以後送らない（fail-closed）。`Broken` からは戻らない。
@@ -137,7 +137,7 @@ pub(crate) struct State {
     shmem_config_sent: bool,
 }
 
-/// host-visible 共有メモリが使える状態か（確定の食い違いの理由つき。GPU-6・TASK-172 F5.2b.2・#1641）。
+/// host-visible 共有メモリが使える状態か（確定の食い違いの理由つき。GPU-6・TASK-172 F5.2b.2）。
 ///
 /// 真偽値にしないのは、使えない理由をログで #725 の実機確認に渡し、#1643 が `MAP_BLOB` の拒否を理由別に扱えるようにするため。
 /// 判定はこの順で、毎回その時点の確定値から求める。
@@ -160,7 +160,7 @@ pub(crate) enum HostVisibleUnavailable {
     BackendReqNotNegotiated,
     /// BACKEND_REQ は確定したが `SET_BACKEND_REQ_FD` が来ていない。
     BackendChannelMissing,
-    /// backend 要求の送受信に失敗して channel を閉じた（#1642。同期が崩れたため以後送らない）。
+    /// backend 要求の送受信に失敗して channel を閉じた（同期が崩れたため以後送らない）。
     BackendChannelBroken,
 }
 
@@ -226,7 +226,7 @@ impl State {
         Self::default()
     }
 
-    /// REPLY_ACK が確定済みなら真（NEED_REPLY への応答義務がある。#1639）。
+    /// REPLY_ACK が確定済みなら真（NEED_REPLY への応答義務がある）。
     ///
     /// 呼び出し側は [`State::handle`] の**後**に判定する。NEED_REPLY つきの `SET_PROTOCOL_FEATURES` 自体にも応答するため
     /// で、失敗した `SET_PROTOCOL_FEATURES` は状態を変えないので直前の確定値で判定される。
@@ -234,7 +234,7 @@ impl State {
         self.protocol.is_some_and(|p| p & PROTOCOL_F_REPLY_ACK != 0)
     }
 
-    /// host-visible 共有メモリが使える状態か。ログ（セッション終了時）と #1643 の `MAP_BLOB` 判定の入口。
+    /// host-visible 共有メモリが使える状態か。ログ（セッション終了時）と `MAP_BLOB` 判定の入口。
     pub(crate) fn host_visible(&self) -> HostVisible {
         let negotiated = |bit: u64| self.protocol.is_some_and(|p| p & bit != 0);
         let reason = if !negotiated(PROTOCOL_F_SHMEM) {
@@ -253,7 +253,7 @@ impl State {
         HostVisible::Unavailable(reason)
     }
 
-    /// backend 要求を送ってよいときだけ UDS を返す（#1642）。順序は固定: REPLY_ACK 未確定（`REPLY_ACK_NOT_NEGOTIATED`）→
+    /// backend 要求を送ってよいときだけ UDS を返す。順序は固定: REPLY_ACK 未確定（`REPLY_ACK_NOT_NEGOTIATED`）→
     /// host-visible 未成立（`HOST_VISIBLE_UNAVAILABLE`。理由は `cause`）。`Ready` は SHMEM の確定・`GET_SHMEM_CONFIG` への
     /// 回答・ソケットの保持をまとめて満たす。
     pub(crate) fn backend_channel(
@@ -422,7 +422,7 @@ impl State {
                 {
                     return Err(ooo(code));
                 }
-                // 2 回目は拒否（fail-closed）。置き換えを許すと #1642 で送信中の要求と応答がずれうる。
+                // 2 回目は拒否（fail-closed）。置き換えを許すと送信中の要求と応答がずれうる。
                 if !matches!(self.backend_req, BackendChannel::Missing) {
                     return Err(ooo(code));
                 }

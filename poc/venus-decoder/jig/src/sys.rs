@@ -1,9 +1,9 @@
 #![cfg(target_os = "linux")]
-//! vhost-user のトランスポートが使う syscall の薄いラッパー（GPU-6・MVM-4・TASK-172 F1.2・#1517）。
+//! vhost-user のトランスポートが使う syscall の薄いラッパー（GPU-6・MVM-4・TASK-172 F1.2）。
 //!
 //! 役割: `SCM_RIGHTS` による fd の送受信（`recvmsg(2)` / `sendmsg(2)`）・期限つき待機（`ppoll(2)`）・`memfd_create(2)`・
 //! seal の確認と追加（`fcntl(2)`）・`mmap(2)` / `munmap(2)` と、マッピング領域へのコピー入出力を、安全な `pub(crate)`
-//! 関数と型だけで包む。呼び出し元は `vhost_user::fd_passing` と `vhost_user::guest_memory` で、`unsafe` はこのモジュールの外へ出さない。
+//! 関数と型だけで包む。呼び出し元は `vhost_user::fd_passing` と `vhost_user::guest_memory`。
 //!
 //! # unsafe の承認範囲（U1〜U11）
 //! 根拠は #1517 の個別承認（U9・U10 は追加承認）。#4 の `sys` モジュールの事前承認は PoC パッケージに及ぶか
@@ -21,29 +21,13 @@
 //! `syscall(2)` 経由にする。
 //!
 //! # 契約（`crates/core/src/sys.rs` と同じ流儀）
-//! - `unsafe fn` を公開しない。各 `unsafe` に `// SAFETY:` で理由と不変条件を書く
-//! - syscall を呼ぶ実装（定数・カーネル ABI の構造体・`unsafe`）は `imp`（`cfg(any(target_arch = "x86_64",
-//!   target_arch = "aarch64"))`）にだけ置く。カーネル ABI の定数は `imp::consts` に `cfg(target_arch)` ごとに個別に定義し、
-//!   値がアーキ共通（`SCM_PIDFD`・`MSG_DONTWAIT`・`POLLIN` / `POLLOUT`・`CMSG_HDR_LEN`・`CMSG_ALIGN` 等）でも他アーキの定義を
-//!   流用しない。対応外アーキの `imp` は定数を一切定義せず、すべて `SysError::Unsupported` を返す（0 などの代替定数は
-//!   ビット判定を常に偽にして fail-open になり得るため置かない）。例外は `MAX_SCM_FDS`（治具独自の上限で ABI ではない）。
-//!   aarch64 の定義はこの CI では型検査されない（治具はルート workspace 外）
-//! - 構造体はカーネル ABI（`struct user_msghdr`・`struct cmsghdr`・`struct iovec`）に合わせる。syscall を直接呼ぶので
-//!   glibc / musl の `msghdr` のパディング差に依存しない
-//! - 戻り値が -1 のときは直後に `io::Error::last_os_error()` で errno を確保する。`EINTR` / `EAGAIN` は
-//!   `Interrupted`（errno を保持）/ `WouldBlock` に写し、呼び出し側がアーキ固有の errno 定数を持たずに済むようにする
-//! - `MmapRegion::map_shared` は安全性に要る検証（backing の `st_dev`・`F_SEAL_SHRINK`・ファイル長・アクセス範囲の占有）を
-//!   map と不可分に自分で行い、呼び出し側に頼らない（呼び出し元は `vhost_user::guest_memory` だけ）
-//! - 受信した補助データの fd は、このモジュールの中で受信と同じ呼び出しのうちに所有する（`recvmsg_fds` の戻り値は
-//!   `OwnedFd` だけ）。生の fd 番号から `OwnedFd` を作る経路を外へ出さないので、safe API だけでは任意の fd を所有したり
-//!   二重に閉じたりできない。補助データの構造の判定（malformed・unexpected）は結果のフラグとして返し、拒否の判断は呼び出し側が行う
-//!
-//! 出典（確認日 2026-10-09）: Linux UAPI ヘッダ（ローカルの `linux-libc-dev`）の `asm-generic/socket.h`
-//! （SHA-256 `e833d32d3d8d03732021da6968665431d693ab4effdd4d39965ff05115a4ed21`）・`linux/socket.h`
-//! （`f4331fd201269894f63242a2521b3d5b3290ca556969011d7858908d5fe658c4`）・`asm-generic/mman-common.h`・`linux/memfd.h`、
-//! `linux/fcntl.h`（`F_ADD_SEALS` / `F_GET_SEALS` / `F_SEAL_*`）・`asm-generic/poll.h`（`POLLIN` / `POLLOUT`）、
-//! syscall 番号は x86_64 の `asm/unistd_64.h` と asm-generic の `unistd.h`、man `recvmsg(2)`・`unix(7)`・`cmsg(3)`・`mmap(2)`・
-//! `memfd_create(2)`・`fcntl(2)`・`ppoll(2)`。値だけを転記し、コードは流用していない。
+//! - `unsafe` はこのモジュールの外へ出さない（`unsafe fn` を公開しない）。各 `unsafe` に `// SAFETY:` で理由と不変条件を書く
+//! - syscall を呼ぶ実装（定数・カーネル ABI の構造体・`unsafe`）は `imp`（`x86_64` / `aarch64` のみ）にだけ置く。
+//!   対応外アーキの `imp` はすべて `SysError::Unsupported` を返す（定数の流用規則・ABI・出典は `imp` の doc）
+//! - `MmapRegion::map_shared` は安全性に要る検証（`map_shared` の doc）を map と不可分に自分で行い、呼び出し側に頼らない
+//! - 受信した補助データの fd は、受信と同じ呼び出しのうちに `OwnedFd` にして返す（`recvmsg_fds` の戻り値は `OwnedFd` だけ）。
+//!   生の fd 番号から `OwnedFd` を作る経路を外へ出さないので、safe API だけでは任意の fd を所有したり二重に閉じたりできない。
+//!   補助データの構造の判定（malformed・unexpected）はフラグで返し、拒否の判断は呼び出し側が行う
 
 use std::ffi::CStr;
 use std::fs::File;
@@ -125,6 +109,17 @@ pub(crate) struct Received {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod imp {
     //! x86_64 / aarch64 の実装。定数・カーネル ABI の構造体・syscall はここにだけ置く。
+    //! カーネル ABI の定数は `consts` に `cfg(target_arch)` ごとに個別に定義し、値がアーキ共通（`SCM_PIDFD`・`MSG_DONTWAIT`・
+    //! `POLLIN` / `POLLOUT`・`CMSG_HDR_LEN`・`CMSG_ALIGN` 等）でも他アーキの定義を流用しない。例外は `MAX_SCM_FDS`
+    //! （治具独自の上限で ABI ではない）。aarch64 の定義はこの CI では型検査されない（治具はルート workspace 外）。
+    //! 構造体はカーネル ABI（`struct user_msghdr`・`struct cmsghdr`・`struct iovec`）に合わせる。syscall を直接呼ぶので
+    //! glibc / musl の `msghdr` のパディング差に依存しない。
+    //! 出典（確認日 2026-10-09。値だけを転記し、コードは流用していない）: Linux UAPI ヘッダ（ローカルの `linux-libc-dev`）の `asm-generic/socket.h`
+    //! （SHA-256 `e833d32d3d8d03732021da6968665431d693ab4effdd4d39965ff05115a4ed21`）・`linux/socket.h`
+    //! （`f4331fd201269894f63242a2521b3d5b3290ca556969011d7858908d5fe658c4`）・`asm-generic/mman-common.h`・`linux/memfd.h`、
+    //! `linux/fcntl.h`（`F_ADD_SEALS` / `F_GET_SEALS` / `F_SEAL_*`）・`asm-generic/poll.h`（`POLLIN` / `POLLOUT`）、
+    //! syscall 番号は x86_64 の `asm/unistd_64.h` と asm-generic の `unistd.h`、man `recvmsg(2)`・`unix(7)`・`cmsg(3)`・`mmap(2)`・
+    //! `memfd_create(2)`・`fcntl(2)`・`ppoll(2)`。
 
     use std::io;
     use std::marker::PhantomData;

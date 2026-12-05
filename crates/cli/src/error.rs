@@ -1,33 +1,27 @@
 //! CLI の構造化エラー型と stderr 出力（ERR-1・TASK-95.1・MS-6）。
 //!
-//! CLI がエラー終了する際に、機械可読な `code` と人が読める `message` を持つ 1 行 JSON を
-//! core の共通ログ型 `LogLine`（ERR-4・#3120）で組んで stderr へ出し、`code` に対応する非ゼロ終了コードで終了するための型を提供する。
-//! `main.rs` → `commands::run` → `CliExit` の終了経路の下位に置く型で、コード体系と終了コードは
-//! core（`ErrorCode`・`exit_code_for`）を SSOT として再利用し、cli 独自の分類は持たない。
+//! エラー終了時に、機械可読な `code` と人が読める `message` を持つ 1 行 JSON を core の共通ログ型 `LogLine`
+//! （ERR-4・TASK-98.2）で組んで stderr へ出し、`code` に対応する非ゼロ終了コードで終了するための型を提供する。
+//! `main.rs` → `commands::run` → `CliExit` の終了経路の下位に置き、コード体系と終了コードは core（`ErrorCode`・
+//! `exit_code_for`）を SSOT として再利用する（cli 独自の分類は持たない）。
 //!
-//! `OciRuntimeError`（ERR-2。`op` 付きで OCI Runtime 操作の失敗を表す）とは役割が異なり、
-//! 本型は操作種別を持たない CLI 全般向けの形式である。行の形は OCI エラー行（`oci_runtime_error`）と
-//! 揃え、`{"level":"error","event":"cli_error","code":..,"message":..[,"truncated":true]}` とする
+//! `OciRuntimeError`（ERR-2。`op` 付きで OCI Runtime 操作の失敗を表す）とは役割が異なり、本型は操作種別を持たない
+//! CLI 全般向けの形式である。行の形は OCI エラー行（`oci_runtime_error`）と揃え、
+//! `{"level":"error","event":"cli_error","code":..,"message":..[,"truncated":true]}` とする
 //! （`truncated` は `message` を上限で切り詰めたときだけ付く）。
 //!
-//! # 現状（REPAIR-3）
+//! 各コマンドのエラーパス（`CliExit::Error`。TASK-95.2）へ配線済み（REPAIR-3）。ライフサイクル操作の失敗
+//! （`CliExit::Runtime`）は ERR-2 の `op` 付き形式を保つ。stderr のログ行を新しく足すときは `{"code"` を手で組まず、
+//! 本型（または core の `LogLine` + `LogFields`）を通す。
 //!
-//! 各コマンドのエラーパス（`CliExit::Error`）へ配線済み（TASK-95.2・#650）。ライフサイクル操作の失敗
-//! （`CliExit::Runtime`）は ERR-2 の `op` 付き形式を保つ。
-//! ERR-4（JSON Lines 統一。TASK-98.2・#3120）の出力形式へ接続済み。stderr のログ行を新しく足すときは
-//! `{"code"` を手で組まず、本型（または core の `LogLine` + `LogFields`）を通す。
-//!
-//! # 契約
-//!
+//! 契約:
 //! - `message` に資格情報・トークンを含めない（security.md）。
-//! - `message` は untrusted な値（plugin 応答・OS エラー等）が混ざり得るため、構築時に core の
-//!   `OciRuntimeError` と同じ規則でサニタイズする: Unicode 一般カテゴリ Cc（制御）・Cf（書式。
-//!   双方向制御 U+202A〜U+202E・ゼロ幅文字等）・Zl / Zp（行区切り U+2028 / U+2029）を空白へ
-//!   置換し、[`CLI_ERROR_MESSAGE_MAX_BYTES`] で打ち切る（行注入・端末制御・表示順の偽装を防ぐ）。
-//!   判定表は core が SSOT で、cli に写しを持たず、core の公開 API `sanitize_display_bounded` を直接呼ぶ。
-//! - 依存を増やさないため（cli は `serde` を直接依存に持たない）、本体は core の `LogFields`
-//!   （順序つきのキーと値）で渡し、エスケープと 1 行の保証は core の `encode_json_line` に任せる。
-//!   cli 共通の `json` モジュールは stdout のデータ出力（doctor・setup）専用である。
+//! - `message` は untrusted な値（plugin 応答・OS エラー等）が混ざり得るため、構築時に core の `OciRuntimeError` と同じ
+//!   規則でサニタイズする: Unicode 一般カテゴリ Cc（制御）・Cf（書式。双方向制御 U+202A〜U+202E・ゼロ幅文字等）・
+//!   Zl / Zp（行区切り U+2028 / U+2029）を空白へ置換し、[`CLI_ERROR_MESSAGE_MAX_BYTES`] で打ち切る
+//!   （行注入・端末制御・表示順の偽装を防ぐ）。判定表は core が SSOT で、公開 API `sanitize_display_bounded` を直接呼ぶ。
+//! - cli は `serde` を直接依存に持たないため、本体は core の `LogFields`（順序つきのキーと値）で渡し、エスケープと
+//!   1 行の保証は core の `encode_json_line` に任せる。cli 共通の `json` は stdout のデータ出力（doctor・setup）専用。
 
 use std::fmt;
 use std::io::Write;

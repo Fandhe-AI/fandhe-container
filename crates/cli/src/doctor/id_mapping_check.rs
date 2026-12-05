@@ -1,53 +1,29 @@
 //! `doctor` の rootless ID 写像の前提の診断: `/etc/subuid`・`/etc/subgid` の自分の行と `newuidmap`・`newgidmap`
-//! （CORE-6・SEC-5・#2387）。
+//! （CORE-6・SEC-5）。
 //!
-//! `start` は subuid / subgid の設定を見て、両方に自分の行があれば範囲写像（`newuidmap` / `newgidmap` を使う）、
-//! 両方に無ければ 1 対 1 写像を選び、それ以外は `FAILED_PRECONDITION` で止まる（#2243）。利用者が前提の欠けを
-//! `start` の失敗まで知れないため、本モジュールが同じ判定を読み取り専用で 1 つずつ診断する。
+//! `start` は両方に自分の行があれば範囲写像（`newuidmap` / `newgidmap`）、両方に無ければ 1 対 1 写像を選び、
+//! それ以外は `FAILED_PRECONDITION` で止まる。この判定を `start` と同じ部品（supervisor の `id_model`・core の
+//! `rootless`）で、読み取り専用に 1 つずつ診断する。CLI 側に規則を書き直さない。
 //!
-//! # `start` との一致
-//! 判定の部品は supervisor の `id_model`（passwd の読み取り・subuid / subgid の分類・モデルの選択）と core の
-//! `rootless`（所有者名の規則・範囲の写像・helper の検証）を `start` と共用し、CLI 側に規則を書き直さない。
-//! 判定の順序も `start`（`resolve_launch_privilege`）に揃える: rootful の除外 → passwd → 所有者名 → `subid:` →
-//! subuid / subgid の分類 → モデルの選択 → 範囲の検証 → helper の検証。所有者名からモデルの選択までは、`start` と
-//! 同じ共有関数 `id_model::diagnose_rootless_id_source_with` が返す型つきの拒否理由（`RefusalReason`）で分岐し、
-//! エラー文言の文字列比較はしない（#2545）。passwd と所有者名が Warning のときは後段を検査しない
-//! （`start` もそこで止まり、後段の結果は意味を持たないため）。
-//!
-//! # 構成と出力
+//! - 順序は `start`（`resolve_launch_privilege`）に揃える: rootful の除外 → passwd → 所有者名 → `subid:` →
+//!   subuid / subgid の分類 → モデルの選択 → 範囲の検証 → helper の検証。所有者名からモデルの選択までは共有関数
+//!   `id_model::diagnose_rootless_id_source_with` の型つきの拒否理由（`RefusalReason`）で分岐し、エラー文言は比較しない。
+//!   passwd と所有者名が Warning のときは後段を検査しない（`start` もそこで止まる）。
 //! - 事実の収集（[`collect`]。Linux のみ）と評価（[`evaluate`]。純粋関数で全 OS で単体テストできる）を分ける。
 //! - 出力は `user_scope_check` と同じ JSON Lines（`severity`・`code`・`message`・`remediation`・`check`・`state`）。
 //!   ユーザー名・uid・範囲の値・ファイルの内容・errno・パスなどホスト固有の値は載せない（SEC-5・REPAIR-4）。
 //! - 終了ステータス: Warning（`start` が通らない前提の不成立）が 1 件でもあれば 3、そうでなく判定不能なら 4、
 //!   それ以外は 0。1 対 1 写像になる設定（`SUBORDINATE_IDS_NOT_CONFIGURED`）と rootful で省いた通知は 0 に寄与する。
-//!
-//! # helper の個別診断・`subid:`・名前の行（#2545）
-//! - `newuidmap` と `newgidmap` は core の `verify_helper_path`（`HelperPaths::new` と同じ規則）で 1 本ずつ検証し、
-//!   欠けた側ごとに 1 件出す（state は `newuidmap_not_found` 等）。
-//! - `/etc/nsswitch.conf` の `subid:` の最初の語が `files` 以外（範囲を NSS から配る構成。shadow 4.13 の `nss.c` に合わせた
-//!   判定で、大文字小文字は区別しない。#2636）は `SUBID_NAME_SERVICE_UNSUPPORTED`、
-//!   読めない・NUL などで判定できないのは `NSSWITCH_UNUSABLE`（どちらも Warning。`start` も拒否する）。
-//! - 名前を引けず（`getent` が無い）、subuid / subgid に名前の行しか無い構成は `SUBID_OWNER_UNDETERMINED`（Warning。
-//!   `start` も拒否する）。数値 uid の行だけなら従来どおり `SUBID_OWNER_LOOKUP_UNAVAILABLE`（通知）。
-//!
-//! # helper のカーネル要件（#2715）
-//! helper 経由の範囲写像は、`start` が helper を起動する前に pidfd のプロセスグループ送信（Linux 6.9 以降）を確かめ、
-//! 使えなければ `FAILED_PRECONDITION` で拒否する（#2644）。本モジュールは同じ判定（core の
-//! `rootless::probe_group_kill_support`）を、範囲写像になる設定のときだけ `start` の前に示す。判定の根拠は probe の
-//! 結果で、カーネルの版（`/proc/sys/kernel/osrelease`）は説明を選ぶ補助に限る（6.9 未満でも probe が通れば何も出さない）。
-//! probe は自分の pidfd へシグナル 0 を送るだけで何も配送せず、doctor の読み取り専用の契約を崩さない。
-//! 版の文字列・errno はホスト固有の値として載せない。
-//!
-//! # 行わないこと（#2636）
-//! - 状態ストアの inspect の `idMapping`（`RecordedIdModel`）と、現在のホスト設定で選ばれるモデルの突き合わせは
-//!   行わない。1 つのコンテナの写像は一生変わらず利用者の取れる行動が無いうえ、doctor の読み取り専用の契約
-//!   （状態ルートを作らない・`@lock` を取らない）を崩すため。理由と見直す条件は
-//!   `docs/design/subid-owner-resolution.md` の決定 15。
-//!
-//! # 所有者名の解決（#2390）
-//! 名前は `start` と同じ `user_db::resolve_owner_name` で得る（passwd を先に読み、行が無いときだけ固定パスの
-//! `getent` を期限つきで実行する）。`getent` が無い・信頼できないときは `SUBID_OWNER_LOOKUP_UNAVAILABLE`（通知）、
-//! NSS の参照が失敗・期限切れのときは `SUBID_OWNER_LOOKUP_FAILED`（Warning。`start` も拒否する）。
+//! - helper は core の `verify_helper_path` で 1 本ずつ検証し、欠けた側ごとに 1 件出す（state は `newuidmap_not_found` 等）。
+//! - `subid:`（`/etc/nsswitch.conf`）の最初の語が `files` 以外（shadow 4.13 の `nss.c` に合わせた判定。大文字小文字は
+//!   区別しない）は `SUBID_NAME_SERVICE_UNSUPPORTED`、読めない・NUL などは `NSSWITCH_UNUSABLE`、名前を引けず名前の行しか
+//!   無いと `SUBID_OWNER_UNDETERMINED`（いずれも Warning）。
+//! - 所有者名は `start` と同じ `user_db::resolve_owner_name`。`getent` が無い・信頼できず数値 uid の行だけで照合するときは
+//!   `SUBID_OWNER_LOOKUP_UNAVAILABLE`（通知）、NSS の参照の失敗・期限切れは `SUBID_OWNER_LOOKUP_FAILED`（Warning）。
+//! - 範囲写像のときだけ、core の `rootless::probe_group_kill_support`（pidfd のプロセスグループ送信。Linux 6.9 以降）を
+//!   `start` の前に示す。根拠は probe の結果で、カーネル版は説明を選ぶ補助。版の文字列・errno は載せない。
+//! - 状態ストアの `idMapping`（`RecordedIdModel`）と現在の設定の突き合わせは行わない: 状態ルートを作らず `@lock` を
+//!   取らない読み取り専用の契約を崩すため（`docs/design/subid-owner-resolution.md` の決定 15）。
 
 use super::user_scope_check::PrivilegeState;
 use super::{DoctorExitStatus, DoctorSeverity};
@@ -68,13 +44,13 @@ pub enum OwnerState {
     PasswdUnusable,
     /// 名前が `SubIdOwner` の規則（文字種・長さ）に違反する。
     InvalidName,
-    /// 名前を引けず、subuid / subgid の名前の行が自分のものか判定できない（`start` は拒否する。#2545）。
+    /// 名前を引けず、subuid / subgid の名前の行が自分のものか判定できない（`start` は拒否する）。
     Undetermined,
     /// 検査しなかった。
     NotChecked,
 }
 
-/// `/etc/nsswitch.conf` の `subid:` の状態（#2545）。
+/// `/etc/nsswitch.conf` の `subid:` の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NsswitchState {
     /// `subid:` が無い・値が空・最初の語が `files`。
@@ -105,7 +81,7 @@ pub enum SubIdState {
 pub enum ModelState {
     /// 範囲写像（`newuidmap` / `newgidmap` を使う）。
     Subordinate,
-    /// 1 対 1 写像（設定の無いホストの従来挙動）。
+    /// 1 対 1 写像（設定の無いホスト）。
     Single,
     /// subuid だけに自分の行がある（`start` は拒否する）。
     IncompleteSubuidOnly,
@@ -141,7 +117,7 @@ pub enum HelperState {
     NotChecked,
 }
 
-/// カーネルの版が helper 経由の範囲写像の要件（Linux 6.9 以降）を満たすか（説明を選ぶ補助。#2715）。
+/// カーネルの版が helper 経由の範囲写像の要件（Linux 6.9 以降）を満たすか（説明を選ぶ補助）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelReleaseState {
     /// 6.9 以上。
@@ -154,7 +130,7 @@ pub enum KernelReleaseState {
     NotChecked,
 }
 
-/// pidfd のプロセスグループ送信の対応状況（core の `GroupKillSupport` の写し。#2715）。
+/// pidfd のプロセスグループ送信の対応状況（core の `GroupKillSupport` の写し）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupKillState {
     /// 対応（`start` は helper を起動する）。
@@ -167,7 +143,7 @@ pub enum GroupKillState {
     NotChecked,
 }
 
-/// helper 経由の範囲写像に要る最小のカーネル版（major, minor）。pidfd のプロセスグループ送信（#2644）。
+/// helper 経由の範囲写像に要る最小のカーネル版（major, minor）。pidfd のプロセスグループ送信。
 pub const HELPER_GROUP_KILL_MIN_KERNEL: (u32, u32) = (6, 9);
 
 /// `osrelease` の本文から (major, minor) を取る。解釈できなければ `None`。
@@ -527,7 +503,7 @@ pub fn evaluate(f: &IdMappingFindings) -> IdMappingReport {
             HelperState::Trusted | HelperState::NotChecked => {}
         }
     }
-    // helper 経由の範囲写像のカーネル要件。判定は `start` と同じ probe を正とし、版は説明の補助（#2715）。
+    // helper 経由の範囲写像のカーネル要件。判定は `start` と同じ probe を正とし、版は説明の補助。
     match (f.group_kill, f.kernel) {
         (GroupKillState::GroupSignalUnsupported, KernelReleaseState::BelowRequired) => {
             diagnostics.push(diag(
@@ -620,9 +596,9 @@ pub struct IdMappingSources {
     pub helpers: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// NSS（`getent`）の参照設定。本番は `UserDbLookup::system()`。
     pub lookup: fandhe_container_supervisor::user_db::UserDbLookup,
-    /// カーネルの版の位置（`/proc/sys/kernel/osrelease`。#2715）。
+    /// カーネルの版の位置（`/proc/sys/kernel/osrelease`）。
     pub kernel_release: std::path::PathBuf,
-    /// pidfd のグループ送信の検査（本番は core の `probe_group_kill_support`。試験が差し替える継ぎ目。#2715）。
+    /// pidfd のグループ送信の検査（本番は core の `probe_group_kill_support`。試験が差し替える継ぎ目）。
     pub group_kill: fn() -> fandhe_container_core::rootless::GroupKillSupport,
 }
 
@@ -782,7 +758,7 @@ pub fn collect_with(status_text: Option<&str>, sources: &IdMappingSources) -> Id
     };
     f.newuidmap = helper_state(&uid_path);
     f.newgidmap = helper_state(&gid_path);
-    // helper 経由の範囲写像のカーネル要件（#2715）。`start` と同じ probe を正とし、版は説明の補助。
+    // helper 経由の範囲写像のカーネル要件。`start` と同じ probe を正とし、版は説明の補助。
     f.kernel = kernel_release_state(
         super::read_limited(&sources.kernel_release, super::MAX_PROC_READ)
             .ok()
@@ -946,7 +922,7 @@ mod tests {
         assert_eq!(r.exit_status().code(), 0);
     }
 
-    /// CORE-6・#2545: helper の欠け・信頼不成立は欠けた側ごとに 1 件。uid のみ・gid のみ・両方・片方信頼不可の 4 通り。
+    /// CORE-6: helper の欠け・信頼不成立は欠けた側ごとに 1 件。uid のみ・gid のみ・両方・片方信頼不可の 4 通り。
     #[test]
     fn core6_helper_failures_are_diagnosed_per_helper() {
         let run = |u, g| {
@@ -999,7 +975,7 @@ mod tests {
         assert_eq!(r.diagnostics[1].check, "id_map_helpers");
     }
 
-    /// SEC-5・CORE-6・#2545: 名前を引けず名前の行しか無い・`subid:` が files 以外・nsswitch が不正は Warning(3)。
+    /// SEC-5・CORE-6: 名前を引けず名前の行しか無い・`subid:` が files 以外・nsswitch が不正は Warning(3)。
     #[test]
     fn sec5_owner_undetermined_and_subid_name_service_warn() {
         let r = evaluate(&IdMappingFindings {
@@ -1037,7 +1013,7 @@ mod tests {
     fn core6_privilege_states() {
         let r = evaluate(&IdMappingFindings::unchecked(PrivilegeState::Rootful));
         assert_eq!(codes(&r), ["ID_MAPPING_CHECK_SKIPPED_AS_ROOT"]);
-        // #4710: 意図した恒久的な拒否を述べる固定文言（値を含まない）を完全一致で固定する。
+        // 意図した恒久的な拒否を述べる固定文言（値を含まない）を完全一致で固定する。
         assert_eq!(
             r.diagnostics[0].message,
             "the subordinate id checks were skipped because this process runs as root; start as root is permanently refused by design, and elevated privileges come from the privileged launcher"
@@ -1080,7 +1056,7 @@ mod tests {
         })
     }
 
-    /// CORE-6・SEC-5(#2715): 6.9 未満で probe が拒否されるなら Warning（3）。
+    /// CORE-6・SEC-5: 6.9 未満で probe が拒否されるなら Warning（3）。
     #[test]
     fn core6_kernel_below_6_9_warns() {
         let r = kernel_case(
@@ -1095,7 +1071,7 @@ mod tests {
         assert_eq!(r.exit_status().code(), 3);
     }
 
-    /// CORE-6・SEC-5(#2715): 6.9 以上で probe が通れば何も出さず 0。
+    /// CORE-6・SEC-5: 6.9 以上で probe が通れば何も出さず 0。
     #[test]
     fn core6_kernel_at_least_6_9_is_silent() {
         let r = kernel_case(
@@ -1106,7 +1082,7 @@ mod tests {
         assert_eq!(r.exit_status().code(), 0);
     }
 
-    /// CORE-6・SEC-5(#2715): 判定は probe が正。版が足りても送れなければ別の state、版が未満でも通れば無言。
+    /// CORE-6・SEC-5: 判定は probe が正。版が足りても送れなければ別の state、版が未満でも通れば無言。
     #[test]
     fn core6_kernel_probe_is_authoritative() {
         for k in [
@@ -1141,7 +1117,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-4・SEC-5(#2715): 新しい行も既存の 6 キーだけで、版の文字列を含まない。
+    /// REPAIR-4・SEC-5: 新しい行も既存の 6 キーだけで、版の文字列を含まない。
     #[test]
     fn sec5_kernel_diagnostic_json_has_no_release_string() {
         let r = kernel_case(
@@ -1159,7 +1135,7 @@ mod tests {
         assert!(!text.contains("6.8"));
     }
 
-    /// CORE-6(#2715): osrelease の parse と閾値判定の具体値。
+    /// CORE-6: osrelease の parse と閾値判定の具体値。
     #[test]
     fn core6_parse_kernel_release_cases() {
         use KernelReleaseState::{AtLeastRequired as Ok9, BelowRequired as Low, Unknown};
@@ -1309,7 +1285,7 @@ mod tests {
             assert_eq!(r.exit_status().code(), 0);
         }
 
-        /// 実行ファイルを子プロセスに書かせて置く（#3358・REPAIR-12・CORE-6。#1686 と同じ型の問題の対策）。
+        /// 実行ファイルを子プロセスに書かせて置く（REPAIR-12・CORE-6）。
         ///
         /// 試験プロセスが書き込み用 fd を開いたまま、並列の他の試験のスレッドが fork すると、
         /// 子がその fd を exec / exit まで持ち続け、直後のスタブ getent の exec が ETXTBSY で失敗して
@@ -1404,7 +1380,7 @@ mod tests {
             UserDbLookup::custom(vec![p], Duration::from_secs(5), Some(euid), d.0.clone())
         }
 
-        /// CORE-6・SEC-5(#2390): passwd に無い名前を NSS から得て、名前で書かれた行で範囲写像になる。
+        /// CORE-6・SEC-5: passwd に無い名前を NSS から得て、名前で書かれた行で範囲写像になる。
         /// NSS の失敗は LOOKUP_FAILED、getent が無ければ LOOKUP_UNAVAILABLE。
         #[test]
         fn core6_nss_name_resolves_named_subid_lines() {
@@ -1427,7 +1403,7 @@ mod tests {
             assert_eq!(codes(&r), ["SUBID_OWNER_LOOKUP_FAILED"]);
             s.lookup = UserDbLookup::custom(Vec::new(), Duration::from_secs(5), None, d.0.clone());
             let (f, r) = run(&d, &status(1000, 1000), &s);
-            // 名前の行しか無いため、自分の行か判定できず拒否(#2545)。
+            // 名前の行しか無いため、自分の行か判定できず拒否。
             assert_eq!(f.owner, OwnerState::Undetermined);
             assert_eq!(codes(&r), ["SUBID_OWNER_UNDETERMINED"]);
         }
@@ -1449,7 +1425,7 @@ mod tests {
             assert!(codes(&r).contains(&"SUBID_OWNER_NAME_UNRESOLVED"));
         }
 
-        /// REPAIR-12・CORE-6・#3358: スタブ作成後、試験プロセスに書き込み用 fd が残らない。
+        /// REPAIR-12・CORE-6: スタブ作成後、試験プロセスに書き込み用 fd が残らない。
         #[test]
         fn core6_repair12_stub_lookup_leaves_no_writable_fd() {
             let d = Dir::new("nowfd");
@@ -1463,7 +1439,7 @@ mod tests {
             let m = std::fs::metadata(d.0.join("getent")).unwrap();
             assert_eq!(writable_fds_on(m.dev(), m.ino()), 0);
             // 書き込みの最中（子が書き込み用 fd を持つ間）も親には無い。
-            // 旧実装（親が std::fs::write）へ戻すと、この同期点の前後で親が持つ窓が戻る。
+            // 親が std::fs::write で書くと、この同期点の前後で親が書き込み用 fd を持つ窓ができる。
             let pm = d.0.join("mid-write");
             let (mut dev_ino, mut seen) = ((0u64, 0u64), usize::MAX);
             install_stub_in_child_during(&pm, b"#!/bin/sh\nexit 0\n", || {
@@ -1482,7 +1458,7 @@ mod tests {
             assert_eq!(f.owner, OwnerState::Unresolved);
         }
 
-        /// CORE-6・#2545: 範囲写像で helper が無い → NOT_FOUND、利用者所有 → UNTRUSTED。1 本ずつ診断する。
+        /// CORE-6: 範囲写像で helper が無い → NOT_FOUND、利用者所有 → UNTRUSTED。1 本ずつ診断する。
         #[test]
         fn core6_helper_not_found_and_untrusted() {
             let d = Dir::new("helpers");
@@ -1512,8 +1488,8 @@ mod tests {
             );
         }
 
-        /// SEC-5・CORE-6・#2545: 名前を引けず名前の行しか無い構成は、doctor が Warning にし start も同じ理由で拒否する。
-        /// 数値行だけなら従来どおり通知(0)。
+        /// SEC-5・CORE-6: 名前を引けず名前の行しか無い構成は、doctor が Warning にし start も同じ理由で拒否する。
+        /// 数値行だけなら通知(0)。
         #[test]
         fn sec5_owner_undetermined_and_start_agrees() {
             use fandhe_container_supervisor::id_model::resolve_rootless_id_source_with;
@@ -1549,7 +1525,7 @@ mod tests {
             assert!(codes(&r).contains(&"SUBID_OWNER_LOOKUP_UNAVAILABLE"));
         }
 
-        /// CORE-6・#2545: `subid:` が files 以外 → SUBID_NAME_SERVICE_UNSUPPORTED、読めない → NSSWITCH_UNUSABLE。
+        /// CORE-6: `subid:` が files 以外 → SUBID_NAME_SERVICE_UNSUPPORTED、読めない → NSSWITCH_UNUSABLE。
         /// start(共有関数)も同じ理由で拒否する。
         #[test]
         fn core6_subid_name_service_and_start_agrees() {
@@ -1575,13 +1551,13 @@ mod tests {
             let (f, r) = run(&d, &status(1000, 1000), &s);
             assert_eq!(f.subid_source, NsswitchState::Unusable);
             assert_eq!(codes(&r), ["NSSWITCH_UNUSABLE"]);
-            // #2636: 大文字小文字を区別しない（shadow は strncasecmp）。
+            // 大文字小文字を区別しない（shadow は strncasecmp）。
             let conf = d.write("nsswitch.conf", "SUBID: sss\n");
             s.lookup = s.lookup.clone().with_nsswitch_conf(conf);
             let (f, r) = run(&d, &status(1000, 1000), &s);
             assert_eq!(f.subid_source, NsswitchState::NameService);
             assert_eq!(codes(&r), ["SUBID_NAME_SERVICE_UNSUPPORTED"]);
-            // files なら従来どおり。
+            // files なら範囲写像のまま。
             let conf = d.write("nsswitch.conf", "subid: files\n");
             s.lookup = s.lookup.clone().with_nsswitch_conf(conf);
             let (f, _) = run(&d, &status(1000, 1000), &s);
@@ -1623,7 +1599,7 @@ mod tests {
             assert_eq!(f.privilege, PrivilegeState::Unreadable);
         }
 
-        /// CORE-6・SEC-5(#2715): 範囲写像のとき版と probe を事実に写す（6.9 未満・以上・pidfd 不可）。
+        /// CORE-6・SEC-5: 範囲写像のとき版と probe を事実に写す（6.9 未満・以上・pidfd 不可）。
         #[test]
         fn core6_collect_kernel_requirement() {
             use fandhe_container_core::rootless::GroupKillSupport as G;
@@ -1652,7 +1628,7 @@ mod tests {
             assert_eq!(f.kernel, KernelReleaseState::Unknown);
         }
 
-        /// CORE-6(#2715): 1 対 1 写像・rootful では probe を呼ばない。
+        /// CORE-6: 1 対 1 写像・rootful では probe を呼ばない。
         #[test]
         fn core6_collect_skips_kernel_check_unless_subordinate() {
             let d = Dir::new("kskip");
@@ -1666,7 +1642,7 @@ mod tests {
             assert_eq!(f.group_kill, GroupKillState::NotChecked);
         }
 
-        /// CORE-6・SEC-5(#2715): 既定の入力元の probe は実カーネルの版(6.9 以上か)と一致する。
+        /// CORE-6・SEC-5: 既定の入力元の probe は実カーネルの版(6.9 以上か)と一致する。
         #[test]
         fn core6_system_probe_matches_kernel_release() {
             use fandhe_container_core::rootless::GroupKillSupport as G;

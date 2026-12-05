@@ -1,10 +1,7 @@
-//! pull 時の展開の所有者（`OwnershipPolicy`）を、start と同じ所有者の解決から作るアダプタ
-//! （SEC-5・CORE-6・OCI-1・#2389）。
+//! pull 時の展開の所有者（`OwnershipPolicy`）を、start と同じ所有者の解決から作るアダプタ（SEC-5・CORE-6・OCI-1）。
 //!
-//! # 役割
-//! oci の `OwnershipPolicy::ChownMapped` / `ChownInUserNamespace` は「起動時の写像と同じものを渡す」契約だが、
-//! 写像を作る部品が start（supervisor → core の本番 launcher）と別々だと所有者が食い違う。本モジュールは
-//! 次の 1 本の経路だけを使い、start と展開が同じ解決部品から写像を得るようにする。
+//! oci の `OwnershipPolicy::ChownMapped` / `ChownInUserNamespace` は「起動時の写像と同じものを渡す」契約のため、
+//! start と展開が同じ解決部品から写像を得るよう、次の 1 本の経路だけを使う。
 //!
 //! 1. supervisor `id_model::resolve_rootless_id_source`: passwd（所有者名）→ subuid / subgid の分類 → モデルの選択
 //! 2. core `SubordinateIdSource::resolve_id_maps`（範囲写像のとき）/ `rootless::single_id_mapping`（1 対 1 のとき）
@@ -15,15 +12,12 @@
 //! 初期 user namespace で `CAP_CHOWN` を持つプロセス（典型はホスト root）が展開するため、`/proc/self` の euid を
 //! 使うと root になってしまう。このため uid / gid は引数で受け、`/proc/self` を読まない。
 //!
-//! # 未配線（REPAIR-3）
-//! 本番の呼び出し元はまだ無い。create 経路の本番の展開器（`image_unpack`。#2377）は所有者を `Keep` で展開し、この変換を
-//! 使わない。rootless の user namespace へ入る配線（#482・#2792）、rootful の start の判断（#2241）が済んでから配線する。今は両者が食い違わないことを
-//! `tests/image_ownership_parity.rs` が照合する。
+//! 未配線（REPAIR-3）: 本番の呼び出し元はまだ無い。create 経路の展開器（`image_unpack`。#2377）は所有者を `Keep`
+//! で展開し、この変換を使わない。rootless の user namespace へ入る配線（#482・#2792）と rootful の start の判断（#2241）
+//! が済んでから配線する。今は start との食い違いを `tests/image_ownership_parity.rs` が照合する。
 //!
-//! # plugin-cri 側の複製と一致の担保（#4798・#4777）
-//! plugin-cri は cli に依存しないため `crates/plugin-cri/src/image_ownership.rs` に同じ変換を持つ。両者は共有 fixture
-//! `crates/core/testdata/image_ownership_cases.txt` で照合し（`tests/image_ownership_fixture.rs`）、片方だけ直すと落ちる。
-//!
+//! plugin-cri は cli に依存しないため `crates/plugin-cri/src/image_ownership.rs` に同じ変換を持ち、共有 fixture
+//! `crates/core/testdata/image_ownership_cases.txt` で照合する（`tests/image_ownership_fixture.rs`）。
 //! エラー文言は固定の英語で、パス・ユーザー名・errno を含めない。
 
 use std::path::Path;

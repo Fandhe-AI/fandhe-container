@@ -1,8 +1,8 @@
-//! `create` の起動オプション I/O が、プロセス共有の作業枠の一時的な満杯を期限内で待つことの結合試験
-//! （#2834・CLI-1・REPAIR-5・ERR-2）。
+//! `create` の起動オプション I/O が、プロセス共有の作業枠の一時的な満杯を期限内で待つことの結合試験（CLI-1・
+//! REPAIR-5・ERR-2）。
 //!
-//! 枠は static のため、枠を埋める本試験は専用の試験バイナリに置き、他の試験へ漏らさない。試験関数は 1 つだけ。
-//! 以前は満杯を待たずに `TIMEOUT`（"container options file I/O did not finish within the deadline"）で失敗した。
+//! 枠は static のため、枠を埋める本試験は専用の試験バイナリに置き、他の試験へ漏らさない。試験関数は
+//! 1 つだけ。期限内に枠が空けば、`TIMEOUT` にならず成功する。
 
 #![cfg(target_os = "linux")]
 
@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-// 一時領域の親を tmpfiles の flock 走査から守る共有部品（#3026・CORE-5・REPAIR-12）。
+// 一時領域の親を tmpfiles の flock 走査から守る共有部品（CORE-5・REPAIR-12）。
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
@@ -30,7 +30,7 @@ fn argv(root: &Path, rest: &[&str]) -> Vec<OsString> {
 
 #[test]
 fn cli1_repair5_create_waits_for_a_busy_worker_slot_instead_of_timing_out() {
-    // tmpfiles の flock 走査から守る親（#3026）。bundle・状態ルートはその子に作り、関数の最後まで保持する。
+    // tmpfiles の flock 走査から守る親。bundle・状態ルートはその子に作り、関数の最後まで保持する。
     let scratch =
         scratch_root::ScratchDir::new("fc-cli-slotwait", std::time::Duration::from_secs(10));
     let tmp = scratch.path().join("t");

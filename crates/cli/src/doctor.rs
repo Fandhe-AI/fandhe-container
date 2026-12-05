@@ -1,81 +1,29 @@
-//! `doctor`: Docker 併存時のネットワーク到達性リスクの判定材料を集める読み取り専用の診断
+//! `doctor`: Docker 併存時のネットワーク到達性リスクなど、前提を診断する読み取り専用のサブコマンド
 //! （TASK-148.1・NET-10・MS-8・根拠 PoC-15 の発見事項 1）。
 //!
-//! Docker と同一ホストで自前ネットワーク（NET-1）を併存させると、`br_netfilter` がロードされ、
-//! かつ Docker が iptables の `FORWARD` チェインを `policy drop` にしている環境では、bridge 経由の
-//! 転送が Docker のチェインで落とされ外部到達性が損なわれる可能性がある。本モジュールは次の 2 つの
-//! 事実を取得し（`FORWARD` policy はホストの `ip filter FORWARD` チェインの値であり、Docker が設定した
-//! 値かどうかは照会だけでは判別できない。NET-10）、[`evaluate`] が 2 条件の組み合わせ判定・警告文・
-//! `DOCKER-USER` 案内・終了コード・JSON Lines 出力（TASK-148.2）を担う。サブコマンド `doctor` は
-//! `commands::run_to` から [`run`] を呼ぶ（#2133）。診断は stdout へ JSON Lines で書き、終了コードは [`DoctorExitStatus`] の値になる。
+//! 自前ネットワーク（NET-1）の併存下で `br_netfilter` がロードされ、かつ Docker が `FORWARD` チェインを
+//! `policy drop` にしていると、bridge 経由の転送が落ちて外部到達性が損なわれうる。この 2 事実を取得し、
+//! [`evaluate`] が組み合わせ判定・警告文・`DOCKER-USER` 案内・終了コード・JSON Lines 出力（TASK-148.2）を担う。
+//! `commands::run_to` が [`run`] を呼び、診断は stdout へ JSON Lines で書き、終了コードは [`DoctorExitStatus`] になる。
 //!
-//! # CORE-3 の前提の診断（#2133）
+//! 追加の診断（検査の詳細は各モジュールの doc。終了ステータスは各結果の合成）:
+//! - CORE-3・CORE-4: `systemd-run` の有無・信頼、user マネージャへの到達、CLI 自身の cgroup の委譲（`user_scope_check`）。
+//!   Warning（3）が 1 件でもあれば 3、なければ判定不能（4）があれば 4、それ以外は 0。
+//! - CORE-6・SEC-5: rootless の `start` が選ぶ ID 写像の前提（`/etc/subuid`・`/etc/subgid` の自分の行と
+//!   `newuidmap` / `newgidmap`。`id_mapping_check`）。
+//! - SUP-14・CORE-6: rootful の特権ランチャーの信頼条件・昇格手段・`nosuid` マウントの確認（`launcher_check`。#2661）。
+//!   hash / 署名の照合は扱わない。
+//! - CORE-5・SEC-4: Landlock ABI の下限 6（`--audit-policy strict` は監査の下限 7）に対する実行中の値（`landlock_check`）。
 //!
-//! NET-10 の診断に続けて、`start` が必要とする `systemd-run` の有無・信頼と systemd の user マネージャへの到達を
-//! 検査する（`user_scope_check`。CORE-3・CORE-4）。user マネージャのソケットへは期限つきで実際に接続して死んだソケットを見分け、
-//! CLI 自身の cgroup の委譲は `delete` と同じ `DelegatedCgroup::detect()` で検査する（#2158）。終了ステータスは 2 つの結果の合成で、Warning（3）が 1 件でもあれば 3、
-//! そうでなく判定不能（4）があれば 4、それ以外は 0。
+//! 確認方法は `BrNetfilterProbe`（`br_netfilter`）と `probe_forward_policy`（`FORWARD` policy）の doc。
 //!
-//! # ID 写像の前提の診断（#2387）
+//! 判定不能（fail-closed）: 取得できなければ独立した値で返し、「accept」と取り違えない。`NotFound` は mountinfo 上で
+//! procfs（fstype `proc`）かつディレクトリと確認できた場合に限り未ロードとし、確認できなければ `Unknown`
+//! （`confirm_procfs`）。
+//! 観測は doctor 自身の mount namespace 内で、`start` の環境と食い違いうる。
 //!
-//! rootless の `start` が `/etc/subuid`・`/etc/subgid` の設定で写像を選ぶ前提（自分の行・`newuidmap` / `newgidmap`）を、
-//! `start` と同じ部品で 1 つずつ検査する（`id_mapping_check`。CORE-6・SEC-5）。終了ステータスは 3 つの結果の合成。
-//!
-//! # 特権ランチャー経路の前提の診断（#2599）
-//!
-//! rootful のインストールで `start` が選ぶ特権ランチャー（CLI の実体の隣の固定名）の信頼条件と、昇格手段
-//! （file capability、xattr 非対応なら setuid root）を、`start` と同じ判定関数で読み取り専用に診断する
-//! （`launcher_check`。SUP-14・CORE-6）。実体が `nosuid` マウント上にあるかも、実体の fd の mount ID と `/proc/self/mountinfo` で調べる（#2661）。hash / 署名の照合は扱わない（`privilege-separation.md` 12 章の未確認事項）。
-//! 終了ステータスは 4 つの結果の合成。
-//!
-//! # Landlock ABI の診断（#2761・CORE-5・SEC-4）
-//!
-//! rootless の `start` が前提にする Landlock ABI の下限（6）と、`start --audit-policy strict` が前提にする監査の下限（7）に対して、
-//! 実行中カーネルの ABI を示す（`landlock_check`）。検出は `start` と同じ core の `detect_landlock_abi` を共用する。
-//! 出力は他の check の行に数値の `abi`・`required`・`audit_required` を足した 1 行で、未対応・無効も `state` で示す。終了ステータスは 5 つの結果の合成。
-//!
-//! # 確認方法
-//!
-//! - `br_netfilter`: `/proc/sys/net/bridge/bridge-nf-call-iptables` の存在で判定する。このディレクトリは
-//!   `br_netfilter` の初期化時に作られるため、モジュール版と組み込み版の両方で使える。
-//!   `/sys/module/br_netfilter` は組み込み版では当てにならないため判定には使わない。ファイルの値
-//!   （`0` / `1`）は bridge 通過パケットを iptables に渡すかどうかとして返し、`1` のときだけリスク条件を成立とする（`0` は不成立）。
-//! - `FORWARD` チェインの policy: nf_tables に対する `NFT_MSG_GETCHAIN` の読み取り照会
-//!   （`ip filter FORWARD`）。外部コマンド（`iptables` / `nft`）は起動しない（NET-11・フルスクラッチ方針）。
-//!   nfnetlink は `CAP_NET_ADMIN` を要するため、非特権では [`ForwardPolicyState::PermissionDenied`] になる。
-//!
-//! # 判定不能の扱い（fail-closed）
-//!
-//! 「accept」と「答えが出なかった」を取り違えないよう、取得できなかった場合は独立した値で返す。
-//! `bridge-nf-call-iptables` の `NotFound` も、`/proc/self/mountinfo` 上で `/proc/sys/net` を含むマウントが
-//! procfs（fstype `proc`）であり、かつ `/proc/sys/net` がディレクトリと確認できた場合に限り未ロードとし、
-//! procfs 未マウント・通常ディレクトリ・mountinfo を読めない等で確認できなければ `Unknown` とする。
-//!
-//! # mountinfo の行選択の点検（#2909・SEC-1・CLI-1・REPAIR-4）
-//!
-//! core の行選択を fd の mount ID 照合へ寄せた #2823 に続き、doctor が `/proc/self/mountinfo` の行を引く箇所を
-//! 点検した。重なったマウントや祖先の overmount で隠れたマウントの行を取り違える箇所は無い。
-//!
-//! | 箇所 | 行の選び方 | 判定 |
-//! | ---- | ---------- | ---- |
-//! | `confirm_procfs`（`/proc/sys/net`。`BrNetfilterProbe` の `NotFound`） | 開いた fd の `mnt_id` を `file_mount_id` で得て `mount_fstype_by_id` で引く | 取り違え無し。ID のみで選びパス欄を比べない。同じ ID の重複行は `MalformedEntry` で判定不能（#2724） |
-//! | `confirm_procfs`（`/proc/net`。`has_legacy_filter` の `NotFound`） | 同上 | 同上 |
-//! | `launcher_check::launcher_mount_state` | 実体の fd の ID を `mount_option_by_id` で引く | 取り違え無し（#2661） |
-//! | `user_scope_check`・`id_mapping_check`・`landlock_check` | mountinfo を読まない | 該当なし |
-//!
-//! - core の `read_fd_mnt_id` は `pub(crate)` で、スレッドごとに mount namespace を切り替える core のため
-//!   `/proc/thread-self` を読む。doctor は setns せず単一の mount namespace で動き、cli は既に net に依存し、
-//!   net の `file_mount_id`（`/proc/self/fdinfo`）が同じ `mnt_id` を返すため等価。core に新しい公開 API は要らない。
-//! - `unescape_mountinfo` は cli に存在せず（パス欄を解釈しない）、統合の対象は無い。
-//! - net の `parse_fdinfo_mnt_id` は #2974 で core と同じ判定（`mnt_id:` 行の重複・不正値を拒否）に揃えた。
-//! - 残余: 判定は doctor 自身の mount namespace からの観測で、`start` の実行環境と食い違いうる。
-//! - 結合試験 `binary_entry.rs` のパス最長一致は、製品側と別の方法で期待値を独立に求める試験側のオラクルで、据え置く。
-//!
-//! # 未実装範囲（REPAIR-3。実装済みを装わない）
-//!
-//! IPv6（`ip6 filter FORWARD`）、Docker の nftables ネイティブバックエンドのテーブル、iptables-legacy の
-//! policy の実取得（x_tables の getsockopt）、`DOCKER-USER` チェインの照会は未実装。legacy 環境は
-//! [`ForwardPolicyState::NotFoundInNftables`] の補助情報で示すに留める。
+//! 未実装（REPAIR-3）: IPv6、Docker の nftables ネイティブバックエンドのテーブル、iptables-legacy の policy 実取得、
+//! `DOCKER-USER` の照会（legacy は [`ForwardPolicyState::NotFoundInNftables`] で示すに留める）。
 
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -168,6 +116,9 @@ pub enum BrNetfilterState {
 }
 
 /// `br_netfilter` のロード状態を読む probe。root は既定 `/` 固定で、利用者入力のパスは受け取らない。
+///
+/// `/proc/sys/net/bridge/bridge-nf-call-iptables` の存在で判定する（`/sys/module/br_netfilter` は組み込み版で当てにならない）。
+/// ファイルの値は `1` のときだけリスク条件を成立とする。
 #[derive(Debug, Clone)]
 pub struct BrNetfilterProbe {
     root: PathBuf,
@@ -224,10 +175,14 @@ impl BrNetfilterProbe {
 /// `root` からの相対パス `dir`（`proc/` 配下のディレクトリ）が procfs 上にあることを確認する。
 /// procfs 配下のファイルの `NotFound` を「存在しない」と断定してよいかの前提（NET-10）。
 ///
-/// パスの存在だけでは procfs 上と保証できない（通常のディレクトリが残っている環境がありうる）ため、
-/// `dir` を開いた fd の mount ID（fdinfo の `mnt_id`）で `/proc/self/mountinfo` の行を引き、その fstype が
-/// `proc` であり、かつ同じ fd が指す `dir` がディレクトリであることを確かめる。パスの最長一致では祖先への
-/// 重ねマウントや `mount --move` で隠れた古い子マウントの行を選びうるため、実体の ID で引く（#2724）。
+/// mountinfo の行は fd の mount ID で引く（SEC-1・CLI-1・REPAIR-4。他の check では `launcher_check` の
+/// `launcher_mount_state` だけが mountinfo を読む）。
+/// パスの存在だけでは procfs 上と保証できないため、`dir` を開いた fd の mount ID（fdinfo の `mnt_id`）で
+/// `/proc/self/mountinfo` の行を引き、その fstype が `proc` で、同じ fd の `dir` がディレクトリと確かめる。
+/// パスの最長一致では重ねマウントや `mount --move` で隠れた古い子マウントの行を選びうるため、実体の ID で引く。
+/// core の `read_fd_mnt_id`（`/proc/thread-self`）は使わない。doctor は setns せず単一の mount namespace で動くため、
+/// net の `file_mount_id`（`/proc/self/fdinfo`）が同じ `mnt_id` を返す。結合試験 `binary_entry.rs` のパス最長一致は
+/// 製品側と別に期待値を求める試験側のオラクルで、据え置く。
 /// mountinfo を読めない・上限超過・該当マウントが無い／壊れている／重複・fstype が `proc` でない・
 /// `dir` が無い場合は確認できないとして理由を返す（呼び出し側は判定不能として扱う。fail-closed）。
 fn confirm_procfs(root: &Path, dir: &str) -> Result<(), DoctorProbeError> {
@@ -355,6 +310,9 @@ impl ForwardPolicySource for NftForwardPolicySource {
 }
 
 /// `FORWARD` policy を取得して [`ForwardPolicyState`] にまとめる。`root` は legacy 補助判定の読み取り元。
+///
+/// 確認方法: nf_tables への `NFT_MSG_GETCHAIN` 読み取り照会（`ip filter FORWARD`）。外部コマンドは起動しない（NET-11）。
+/// `CAP_NET_ADMIN` を要するため非特権では [`ForwardPolicyState::PermissionDenied`]。Docker 設定の値かは判別できない。
 pub fn probe_forward_policy(source: &dyn ForwardPolicySource, root: &Path) -> ForwardPolicyState {
     if !cfg!(target_os = "linux") {
         return ForwardPolicyState::Unsupported;
@@ -786,12 +744,11 @@ pub fn combine_exit_status(a: DoctorExitStatus, b: DoctorExitStatus) -> DoctorEx
     Ok
 }
 
-/// 本番入口: NET-10 の診断・CORE-3 の前提の診断・rootless ID 写像の前提の診断（CORE-6・#2387）を実行し、
-/// 特権ランチャー経路の前提の診断（SUP-14・#2599）を実行し、
+/// 本番入口: NET-10・CORE-3・ID 写像（CORE-6）・特権ランチャー経路（SUP-14）・Landlock の診断を実行し、
 /// JSON Lines を `stdout` へ書いて終了ステータスを返す。
 ///
-/// 読み取り専用で、設定を変更しない。出力順は NET-10 の行、CORE-3 の行、ID 写像の行、ランチャーの行、Landlock の行の順。`stdout` への書き込みに失敗したら `Fatal`。
-/// `commands::run_to` の `doctor` から呼ばれる。
+/// 読み取り専用で、設定を変更しない。出力順は NET-10・CORE-3・ID 写像・ランチャー・Landlock の行。
+/// `stdout` への書き込みに失敗したら `Fatal`。`commands::run_to` の `doctor` から呼ばれる。
 pub fn run(mut stdout: &mut dyn std::io::Write) -> DoctorExitStatus {
     #[cfg(target_os = "linux")]
     let findings = collect(&BrNetfilterProbe::default(), &NftForwardPolicySource);
@@ -1167,7 +1124,7 @@ mod tests {
         fn new() -> Self {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let p = std::env::temp_dir().join(format!("fandhe-doctor-{}-{n}", std::process::id()));
-            // 前回の残骸があれば消してから作る（REPAIR-12・#3375）。
+            // 前回の残骸があれば消してから作る（REPAIR-12）。
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).expect("mkdir");
             Self(p)
@@ -1289,7 +1246,7 @@ mod tests {
         );
     }
 
-    /// NET-10・#2724: fd の mount ID で引いた行が procfs でなければ、ディレクトリと mountinfo が
+    /// NET-10: fd の mount ID で引いた行が procfs でなければ、ディレクトリと mountinfo が
     /// 揃っていても NotLoaded と断定せず Unknown。パス上の別の行（隠れたマウント）には惑わされない。
     #[test]
     fn net10_br_netfilter_non_procfs_mount_is_unknown() {
@@ -1334,7 +1291,7 @@ mod tests {
         );
     }
 
-    /// NET-10・#2724: パス `/proc/sys/net` に tmpfs の行があっても、実際の ID の行が procfs なら取り違えない。
+    /// NET-10: パス `/proc/sys/net` に tmpfs の行があっても、実際の ID の行が procfs なら取り違えない。
     #[test]
     fn net10_br_netfilter_hidden_path_line_is_ignored() {
         let t = procfs_root();
@@ -1447,7 +1404,7 @@ mod tests {
         assert_eq!(has_legacy_filter(&exact.0), Some(false));
     }
 
-    /// SEC-1・CLI-1・#2909: `/proc/net` と同じパスの別 ID の行（重なり）があっても fd の mount ID で行を選ぶ。
+    /// SEC-1・CLI-1: `/proc/net` と同じパスの別 ID の行（重なり）があっても fd の mount ID で行を選ぶ。
     #[test]
     fn sec1_2909_legacy_filter_overmounted_proc_net_uses_fd_mount_id() {
         let nf = Mock(Err(NetErrorCode::NotFound));

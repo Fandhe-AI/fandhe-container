@@ -1,31 +1,19 @@
-//! CLI の実バイナリだけで、本番の rootless の `start` から `stop`・`delete` までを通す実機前提の通し試験
-//! （#2450・CORE-4・CORE-3・OCI-6・SUP-1・SUP-4・CLI-1・REPAIR-5・REPAIR-12。TASK-157 追補・TASK-79 追補。
-//! 関連: #2062・#1621・`docs/verification/rootless-start-cgroup.md` のシナリオ 2）。
+//! CLI の実バイナリだけで、本番の rootless の `start` から `stop`・`delete` までを通す実機前提の通し試験（CORE-4・CORE-3・
+//! OCI-6・SUP-1・SUP-4・CLI-1・REPAIR-5・REPAIR-12。TASK-157 追補・TASK-79 追補。`docs/verification/rootless-start-cgroup.md` の
+//! シナリオ 2）。
 //!
-//! `create` → `start`（CLI が `systemd-run --user --scope -p Delegate=yes` で supervisor を新 scope に包み、
-//! supervisor が core の本番 launcher を in-process で呼ぶ）→ `list` → `logs` → `stop`（制御チャネル経由の SIGTERM）→
-//! `list`（Stopped）→ `delete` → 2 回目の `delete` を、各段の終了コード・stdout・stderr・状態記録の具体値で照合し、
-//! 最後に cgroup・状態ディレクトリ・`supervisor.sock`・ログ・プロセスの残骸が無いことを確かめる。
+//! `create` → `start`（`systemd-run --user --scope -p Delegate=yes` で supervisor を新 scope に包み、core の本番 launcher を呼ぶ）→ `list`
+//! → `logs` → `stop` → `list` → `delete` → 2 回目の `delete` を、各段の終了コード・出力・状態記録の具体値で照合し、
+//! cgroup・状態ディレクトリ・`supervisor.sock`・ログ・プロセスの残骸が無いことを確かめる。分担: supervisor の bin は
+//! `crates/supervisor/tests/supervisor_bin_real.rs`、scope は `start_scope_real.rs`、cgroup 削除は `delete_cgroup_real.rs`、
+//! 中断された予約の回復は `start_recover_real.rs`。重複させない。
 //!
-//! # 既存の試験との分担（重複させない）
-//! - `crates/supervisor/tests/supervisor_bin_real.rs`: supervisor の bin を直接起動し、stop は `ControlSignaler` を直接、
-//!   delete は補助役が core を直接呼ぶ。seccomp 通知・ID 写像・NSpid・restart の fail-closed・起動失敗の後始末はそちらが担う。
-//!   本試験はそれらを照合しない
-//! - `start_scope_real.rs`（CLI が supervisor を新 scope で一人にすること）・`delete_cgroup_real.rs`（delete の cgroup 削除。
-//!   状態は試験側で合成）・`start_recover_real.rs`（中断された予約の回復）とも範囲が異なる
-//!
-//! 同じ実行ファイルが 2 役を持つ。親（既定）は `--ignored` のときだけ実機シナリオを動かす。コンテナ内のプローブ
-//! （`--container-probe`）は SIGTERM のハンドラ（`_exit(43)`）を登録して `READY_TERM` を出し、最大 60 秒待つ。
-//! PID 1 は `SIG_DFL` のシグナルを受けないため、ハンドラ無しでは SIGTERM が捨てられ寿命切れを停止と取り違える（REPAIR-3）。
-//!
-//! # 必要環境
-//! Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`（user マネージャ）。
-//! 試験全体を `systemd-run --user --scope -p Delegate=yes` で包んで実行する（CLI の `delete` は自分の cgroup から委譲を検出する）。
-//! 事前に `cargo build -p fandhe-container-supervisor` を行う。CLI と supervisor は作業ディレクトリへ 0755 でコピーして使い、
-//! 特権ランチャーは置かない（置くと CLI が rootful のインストールとみなす）。前提が欠けたら skip ではなく失敗する。
-//!
-//! # 実機前提テストとしての分離
-//! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。未指定は案内を出して成功する。
+//! 同じ実行ファイルが 2 役（親と、コンテナ内のプローブ `--container-probe`）。親は `--ignored` のときだけ実機シナリオ
+//! を動かす。必要環境: Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`。
+//! 試験全体を `systemd-run --user --scope -p Delegate=yes` で包んで実行し（CLI の `delete` は自分の cgroup
+//! から委譲を検出する）、事前に `cargo build -p fandhe-container-supervisor` を行う。CLI と supervisor は作業ディレクトリへ 0755
+//! でコピーし、特権ランチャーは置かない（置くと CLI が rootful のインストールとみなす）。前提が欠けたら skip
+//! ではなく失敗する。`-- --ignored` 指定時のみ実行し（ci.md「実機前提テスト」）、未指定は案内を出して成功する。
 //!
 //! ```text
 //! cargo build -p fandhe-container-supervisor
@@ -33,44 +21,8 @@
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/start_stop_delete_real-XXXX> --ignored
 //! ```
 //!
-//! # create の起動オプションと `start --audit-policy` の観測（#2761・SUP-12・SEC-4・CLI-1）
-//! create に `--ulimit nofile=256:512` と `--env FANDHE_OPT_PROBE=observed-2761` を付け、start に `--audit-policy best-effort` を付ける。
-//! プローブはコンテナ内の `/proc/self/limits` の `Max open files` の soft / hard と、`/proc/self/environ` の
-//! `FANDHE_OPT_PROBE` の値を `OPT_NOFILE <soft> <hard>`・`OPT_ENV <値>` として出し、親が `logs` で完全一致の行として照合する
-//! （値が supervisor の launcher まで届き、コンテナの rlimit と environ に載ったことの観測）。hard を継承値より上げる指定は
-//! `prlimit` の EPERM で起動失敗になるため、継承値より十分小さい 512 を使う。`--audit-policy` は strict を使わない
-//! （CI の runner は監査が縮退している可能性があり、拒否されうるため）。best-effort で実際の supervisor が argv を受理して
-//! 起動まで通ることを確かめる（strict の argv の組み立ては supervisor の `start_client` の単体試験が照合する）。
-//!
-//! # create の `--cap-drop` の観測（#2833・SEC-1・CLI-1）
-//! 1 つ目のコンテナの create に `--cap-drop NET_RAW` を付け、プローブが `/proc/self/status` の `CapInh`・`CapPrm`・`CapEff`・`CapBnd`・`CapAmb` を
-//! `OPT_CAP <キー> <16 桁 16 進>` として出す。親は `logs` の完全一致と、ホスト側の `/proc/<pid>/status` の数値で、
-//! `CapPrm`・`CapEff`・`CapBnd` が OCI 既定から NET_RAW（bit 13）だけ落ちた `00000000a80405fb`、`CapInh`・`CapAmb` が 0 であることを照合し、
-//! `inspect` の `capabilities.bounding` が NET_RAW を除いた 13 個であることも照合する（コンテナ内とホストの 2 つの視点）。
-//! 2 つ目のコンテナは `--cap-drop ALL` で短い一連（create → start → 観測 → stop → delete）を通し、5 集合すべてが 0・`bounding` が `[]` であることを照合する。
-//! 同じ一連を `--cap-drop ALL --cap-add NET_BIND_SERVICE` でも通し、`CapPrm`・`CapEff`・`CapBnd` が NET_BIND_SERVICE（bit 10）だけ・
-//! `bounding` が `["CAP_NET_BIND_SERVICE"]` だけであることを照合する（CLI-1・SEC-1・#4794）。
-//! `production_launcher` のシナリオ T は config の `process.capabilities` を直接書く経路で、本節は CLI の `create --cap-drop` → `start` 経路の担当（分担）。
-//!
-//! # create の `--read-only` の観測（#2828・CLI-1・SUP-12・CORE-5）
-//! 1 つ目のコンテナの create には `--read-only` も付ける（#2828・CLI-1・SUP-12・CORE-5）。プローブは rootfs 直下への新規作成の errno を
-//! `OPT_ROOT_RO <errno>` として出し、親が `logs` で `stdout OPT_ROOT_RO 30`（`EROFS`。Landlock の `EACCES` = 13 ではなく
-//! mount の RDONLY が効いたことの観測）を完全一致で照合する。あわせて `inspect` の出力に `"rootReadonly":true` が出ることも照合する。
-//!
-//! # `state` と `kill` の照合（#3097・CLI-1・SUP-11・SUP-4）
-//! 1 つ目のコンテナで create 後・start 後・stop 後の `state <id>` を 1 行 JSON の完全一致（キー順込み）で照合する。
-//! status は created / running / stopped で、`pid` は running の間だけ出て `list` の pid と一致する（created・stopped は `pid` キーを出さない）。
-//! 1 つ目のコンテナは起動オプションを持つため、CLI の create が annotations に作成世代
-//! （`io.fandhe.container.options-generation`。`bind_generation`）を足し、`state` の annotations はその 1 件になる。
-//! 世代の値は状態記録から読み、32 桁の小文字 16 進であることと 3 時点で変わらないことも確かめる。
-//! 3 つ目のコンテナ（オプション無しだが、Linux の create は既定の `network none` を文書に書くため作成世代の 1 件を持つ。#1873）では、実行中に `kill <id> TERM` を送り、終了を待って `state` が stopped
-//! になることを照合する。`start` は `--restart` を渡さず restart 方針は既定の `no` のため、意図を立てない kill の現状
-//! （#3087 の対象外の残余）に結果が左右されない。記録の `explicit_stop` が `NotRecorded` のままであることを stop との区別に使い、
-//! 終了コードは 43（寿命切れの 8 と区別できる）、停止済みへの 2 回目の kill は `FAILED_PRECONDITION`（終了コード 5）で拒否されることも照合する。
-//!
-//! 成功時の最終行: `start_stop_delete_real: cli start ran the container under the production launcher; stop recorded Stopped(43); delete left no cgroup, state dir, control socket or logs`。
-//! 前提欠如（委譲 cgroup・Landlock ABI）は 1 行目が `start_stop_delete_real: PRECONDITION FAILED (test environment, ...)` になり、それ以外の失敗は `start_stop_delete_real: FAILED: ...`（分類元は core の `tests/support/precondition.rs`（cli は薄いアダプタ経由）。#2957・CLI-1・REPAIR-12）。CI は両方を禁止行にする。
-//! 使い捨ての CI runner（`platform-ci` の ubuntu）では #2596 で実行し、成功行を照合する。手元の実機での実行と結果の記録は人間担当（#2062・#1621）で、Agent はホストに transient scope と cgroup を作るため手元では実行しない。
+//! 起動オプション・cap・read-only の観測は `scenario_body`・`check_expected_masks`・`OPT_ROOT_RO_LINE` の doc、`state` と `kill` は
+//! `expect_state` の doc、成功行と失敗行の書式は `main` の doc、プローブの寿命と SIGTERM は `probe` の doc を参照。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -187,11 +139,11 @@ mod linux {
     /// create に渡す `--env` と、コンテナ内で観測されるべき行(ダミー値。秘密情報ではない)。
     const OPT_ENV: &str = "FANDHE_OPT_PROBE=observed-2761";
     const OPT_ENV_LINE: &str = "stdout OPT_ENV observed-2761";
-    /// create に渡す `--cap-drop`（Docker 互換の接頭辞なし表記。正規化は core の `parse_drop_list` が担う。#2833・SEC-1・CLI-1）。
+    /// create に渡す `--cap-drop`（Docker 互換の接頭辞なし表記。正規化は core の `parse_drop_list` が担う。SEC-1・CLI-1）。
     const OPT_CAP_DROP: &str = "NET_RAW";
-    /// config の ID 写像の拒否の固定文言（core の `reject_config_id_mappings`。#4711・SEC-5・CORE-6）。
+    /// config の ID 写像の拒否の固定文言（core の `reject_config_id_mappings`。SEC-5・CORE-6）。
     const ID_MAPPINGS_MESSAGE: &str = "linux.uidMappings / linux.gidMappings are not accepted: ID mappings are derived from the runtime privilege model (SEC-5)";
-    /// OCI 既定 14 個のビットマスク（`CapBnd` 等。bit 番号は Linux の capability 番号。#2833・SEC-1）。
+    /// OCI 既定 14 個のビットマスク（`CapBnd` 等。bit 番号は Linux の capability 番号。SEC-1）。
     const OCI_DEFAULT_MASK: u64 = 0x0000_0000_a804_25fb;
     /// OCI 既定から NET_RAW（bit 13）だけを落としたマスク。`production_launcher` のシナリオ T（0xa00405fb）とは別の値。
     const NET_RAW_DROPPED_MASK: u64 = 0x0000_0000_a804_05fb;
@@ -201,24 +153,30 @@ mod linux {
     const NET_RAW_DROPPED_INSPECT: &str = "\"capabilities\":{\"bounding\":[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_KILL\",\"CAP_SETGID\",\"CAP_SETUID\",\"CAP_SETPCAP\",\"CAP_NET_BIND_SERVICE\",\"CAP_SYS_CHROOT\",\"CAP_MKNOD\",\"CAP_AUDIT_WRITE\",\"CAP_SETFCAP\"]}";
     /// `--cap-drop ALL` のときの `inspect` の `capabilities` の観測。
     const ALL_DROPPED_INSPECT: &str = "\"capabilities\":{\"bounding\":[]}";
-    /// `--cap-drop ALL` の後に戻す capability（#4794・SEC-1・CLI-1）。
+    /// `--cap-drop ALL` の後に戻す capability（SEC-1・CLI-1）。
     const OPT_CAP_ADD: &str = "NET_BIND_SERVICE";
     /// NET_BIND_SERVICE（bit 10）だけのマスク。
     const NET_BIND_SERVICE_MASK: u64 = 1 << 10;
     /// `--cap-drop ALL --cap-add NET_BIND_SERVICE` のときの `inspect` の `capabilities` の観測。
     const NET_BIND_SERVICE_ONLY_INSPECT: &str =
         "\"capabilities\":{\"bounding\":[\"CAP_NET_BIND_SERVICE\"]}";
-    /// `create --read-only` のコンテナ内で、rootfs 直下への新規作成が返すべき errno(`EROFS` = 30。#2828)。
+    /// `create --read-only` のコンテナ内で、rootfs 直下への新規作成が返すべき errno(`EROFS` = 30)。
     /// mount の RDONLY が Landlock の拒否(`EACCES` = 13)より先に効くため 30 になる。13 や 0 は失敗として扱う。
+    /// `--read-only`（CLI-1・SUP-12・CORE-5）: プローブが rootfs 直下への新規作成の errno を `OPT_ROOT_RO <errno>` として出し、
+    /// 親が本行と `inspect` の `"rootReadonly":true` を照合する。
     const OPT_ROOT_RO_LINE: &str = "stdout OPT_ROOT_RO 30";
     /// `/proc/<pid>/status` の `SigCgt` で SIGTERM（15）に当たるビット（1 << 14）。
     const SIGTERM_CAUGHT_BIT: u64 = 1 << 14;
-    /// `state` の `ociVersion` の期待値（リテラル）。supervisor の `OCI_STATE_VERSION` と二重に照合する（#3097）。
+    /// `state` の `ociVersion` の期待値（リテラル）。supervisor の `OCI_STATE_VERSION` と二重に照合する。
     const OCI_STATE_VERSION_LITERAL: &str = "1.3.0";
-    /// `kill` に渡すシグナル。TERM はプローブのハンドラが終了コード 43 で終わるため、init への到達が終了コードで分かる（#3097）。
+    /// `kill` に渡すシグナル。TERM はプローブのハンドラが終了コード 43 で終わるため、init への到達が終了コードで分かる。
     const KILL_SIGNAL: &str = "TERM";
 
     /// コンテナ内で動くプローブ。SIGTERM のハンドラ（`_exit(43)` のみ）を登録してから `READY_TERM` を出して待つ。
+    ///
+    /// 親は `READY_TERM` を待つ。最大 60 秒（`PROBE_LIFETIME`）で終了コード 8 になる。
+    /// PID 1 は `SIG_DFL` のシグナルを受けないため、ハンドラ無しでは SIGTERM が捨てられ、
+    /// 寿命切れを停止と取り違える（REPAIR-3）。
     pub fn probe() -> ! {
         let mut out = std::io::stdout();
         if let Err(e) = fandhe_container_core::exec::exit_on_sigterm_for_test() {
@@ -274,7 +232,7 @@ mod linux {
             .unwrap_or_else(|| "unreadable".to_string())
     }
 
-    /// `/proc/self/status` の capability 集合 `key` の値（16 桁 16 進。読めなければ `unreadable`）。読み取りには上限を付ける（#2833）。
+    /// `/proc/self/status` の capability 集合 `key` の値（16 桁 16 進。読めなければ `unreadable`）。読み取りには上限を付ける。
     fn read_cap(key: &str) -> String {
         let mut text = String::new();
         let read = fs::File::open("/proc/self/status")
@@ -304,6 +262,16 @@ mod linux {
             )
     }
 
+    /// 親の入口。`--ignored` が無ければ案内を出して成功し、あれば実機シナリオを動かして各段の成功行を出す。
+    ///
+    /// 最終行は `start_stop_delete_real: cli start ran the container under the production launcher; stop recorded Stopped(43);
+    /// delete left no cgroup, state dir, control socket or logs`（1 行）。使い捨ての CI runner（`platform-ci` の ubuntu）で
+    /// 実行し、成功行を照合する。
+    /// 前提欠如（委譲 cgroup・Landlock ABI）は 1 行目が `start_stop_delete_real: PRECONDITION FAILED (test environment, ...)`、
+    /// それ以外の失敗は `start_stop_delete_real: FAILED: ...`（分類元は core の `tests/support/precondition.rs`。
+    /// cli は薄いアダプタ経由。CLI-1・REPAIR-12）。CI は両方を禁止行にする。
+    /// 手元の実機での実行と結果の記録は人間担当（#2062・#1621）で、Agent はホストに transient scope と cgroup を
+    /// 作るため手元では実行しない。
     pub fn main() -> ExitCode {
         super::precondition::self_check();
         if !std::env::args().skip(1).any(|a| a == "--ignored") {
@@ -363,8 +331,16 @@ mod linux {
         caps.iter().fold(0u64, |m, c| m | (1u64 << c.index()))
     }
 
-    /// 期待マスクのリテラルを core の公開 API（`OCI_DEFAULT_CAPABILITIES`）から導出した値と突き合わせる（#2833・SEC-1・CLI-1）。
+    /// 期待マスクのリテラルを core の公開 API（`OCI_DEFAULT_CAPABILITIES`）から導出した値と突き合わせる（SEC-1・CLI-1）。
     /// リテラルの打ち間違いで試験が弱まるのを防ぐ二重照合。
+    ///
+    /// `--cap-drop`（SEC-1・CLI-1）: `--cap-drop NET_RAW` でプローブが `OPT_CAP <キー> <16 桁 16 進>` を出し、親は `logs` と
+    /// ホスト側の `/proc/<pid>/status` で `CapPrm`・`CapEff`・`CapBnd` が OCI 既定から NET_RAW（bit 13）だけ落ちた
+    /// `00000000a80405fb`、`CapInh`・`CapAmb` が 0、`inspect` の `capabilities.bounding` が 13 個であることを照合する。
+    /// `--cap-drop ALL` は 5 集合すべて 0・`bounding` が `[]`。`--cap-drop ALL --cap-add NET_BIND_SERVICE` は 3 集合が
+    /// NET_BIND_SERVICE（bit 10）だけ・`bounding` が `["CAP_NET_BIND_SERVICE"]` だけ。
+    /// config の `process.capabilities` を直接書く `production_launcher` のシナリオ T とは別に、CLI の
+    /// `create --cap-drop` → `start` 経路を担当する。
     fn check_expected_masks() -> Result<(), String> {
         let default = mask_of(&OCI_DEFAULT_CAPABILITIES);
         expect(
@@ -419,7 +395,7 @@ mod linux {
         Ok(())
     }
 
-    /// stopped の `inspect` の末尾が `"exitedAtNanos":<1 以上の i64 の 10 進>}` であることを照合する(#4057)。
+    /// stopped の `inspect` の末尾が `"exitedAtNanos":<1 以上の i64 の 10 進>}` であることを照合する。
     fn check_exited_at_nanos(stdout: &str) -> Result<(), String> {
         if !stdout.contains("\"status\":\"stopped\"") {
             return Err(format!("inspect did not report stopped: {stdout:?}"));
@@ -453,7 +429,7 @@ mod linux {
         )
     }
 
-    /// `state` が出すべき 1 行（末尾 LF 込み）を固定のキー順で組み立てる（#3097）。
+    /// `state` が出すべき 1 行（末尾 LF 込み）を固定のキー順で組み立てる。
     /// `pid` は `Some` のときだけ出す。値のエスケープは行わない（`check_json_plain` で不要な値に限る）。
     fn oci_state_line(
         id: &str,
@@ -489,7 +465,19 @@ mod linux {
         )
     }
 
-    /// `state <id>` を呼び、終了コード 0・stderr 空・stdout が `want` と完全一致することを照合する（#3097）。
+    /// `state <id>` を呼び、終了コード 0・stderr 空・stdout が `want` と完全一致することを照合する。
+    ///
+    /// `state` と `kill`（CLI-1・SUP-11・SUP-4）: create 後・start 後・stop 後の `state <id>` を
+    /// 1 行 JSON の完全一致（キー順込み）で照合する。
+    /// status は created / running / stopped で、`pid` は running の間だけ `list` の pid と一致して出る。
+    /// 起動オプションを持つコンテナは CLI の create が annotations に作成世代（`io.fandhe.container.options-generation`。`bind_generation`。
+    /// 32 桁の小文字 16 進で 3 時点で変わらない）を足し、Linux の create は既定の `network none` を文書に書くため、
+    /// オプション無しでも作成世代の 1 件を持つ。
+    ///
+    /// 実行中に `kill <id> TERM` を送ると終了コード 43（寿命切れの 8 と区別できる）で `state` が stopped になり、
+    /// 記録の `explicit_stop` は `NotRecorded` のまま（stop との区別）、停止済みへの 2 回目の kill は
+    /// `FAILED_PRECONDITION`（終了コード 5）で拒否される。`--restart` は渡さず方針は既定の `no`。
+    /// 意図を立てない kill の現状（#3087 の対象外の残余）に結果が左右されない。
     fn expect_state(cli: &Path, root_s: &str, id_s: &str, want: &str) -> Result<(), String> {
         let out = run_cli(cli, &["--root", root_s, "state", id_s], CLI_TIMEOUT)?;
         if out.code != Some(0) || !out.stderr.is_empty() || out.stdout != want {
@@ -501,7 +489,7 @@ mod linux {
         Ok(())
     }
 
-    /// 記録の annotations がちょうど作成世代の 1 件で、値が 32 桁の小文字 16 進であることを確かめて値を返す（#3097）。
+    /// 記録の annotations がちょうど作成世代の 1 件で、値が 32 桁の小文字 16 進であることを確かめて値を返す。
     fn options_generation(rec: &StateRecord) -> Result<String, String> {
         let ann = rec.annotations();
         expect(
@@ -628,15 +616,15 @@ mod linux {
             if let Err(e) = fs::remove_dir_all(&self.work) {
                 eprintln!("start_stop_delete_real: cleanup remove work dir failed: {e}");
             }
-            // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）。診断用に work を残す分岐では消さない（#2887）。
+            // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）。診断用に work を残す分岐では消さない。
             super::scratch_root::remove_scratch_root();
         }
     }
 
     /// 前提の検査。欠けたら skip せず失敗にする。
     ///
-    /// 委譲 cgroup と Landlock ABI の欠如だけを `PRECONDITION FAILED` にする（#2957）。root・cgroup v2 の有無・
-    /// 自 cgroup の不一致・user manager の socket は環境起因と断定できないため、従来どおり `FAILED:` のまま回帰側に倒す。
+    /// 委譲 cgroup と Landlock ABI の欠如だけを `PRECONDITION FAILED` にする。root・cgroup v2 の有無・
+    /// 自 cgroup の不一致・user manager の socket は環境起因と断定できないため、`FAILED:` のまま回帰側に倒す。
     fn check_prerequisites() -> Result<(), super::precondition::Failure> {
         if effective_uid()? == 0 {
             return Err("must run as a non-root user: owner checks are skipped for root".into());
@@ -674,6 +662,13 @@ mod linux {
     }
 
     /// 前提の検査を終えた後の本体。ここでの失敗は回帰として扱う。
+    ///
+    /// 起動オプションの観測（SUP-12・SEC-4・CLI-1）: create に `--ulimit nofile=256:512`・`--env FANDHE_OPT_PROBE=observed-2761`、
+    /// start に `--audit-policy best-effort` を付ける。プローブが `Max open files` の soft / hard と `FANDHE_OPT_PROBE` を
+    /// `OPT_NOFILE <soft> <hard>`・`OPT_ENV <値>` として出し、親が `logs` で完全一致を照合する。
+    /// hard を継承値より上げると `prlimit` の EPERM で起動失敗になるため 512 を使う。`--audit-policy` は strict を使わない
+    /// （CI の runner は監査が縮退していて拒否されうる）。best-effort で実際の supervisor が argv を受理して起動まで通る
+    /// ことを確かめる（strict の argv の組み立ては supervisor の `start_client` の単体試験が照合する）。
     fn scenario_body() -> Result<bool, String> {
         check_expected_masks()?;
         expect(
@@ -758,7 +753,7 @@ mod linux {
         expect_ok(&out, "create")?;
         cleanup.armed = true;
 
-        // 1b. state（created）。起動オプションを持つため annotations は作成世代の 1 件（#3097・CLI-1・SUP-11）
+        // 1b. state（created）。起動オプションを持つため annotations は作成世代の 1 件（CLI-1・SUP-11）
         check_json_plain(bundle_s, "bundle path")?;
         let generation = {
             let store = open_store(&root)?;
@@ -805,7 +800,7 @@ mod linux {
             options_generation(&rec)? == generation,
             "generation changed between create and start",
         )?;
-        // state（running）: pid は list の pid と一致（#3097）
+        // state（running）: pid は list の pid と一致
         expect_state(
             &cli,
             &root_s,
@@ -862,10 +857,10 @@ mod linux {
             },
         );
         logs_ok.map_err(|e| format!("{e}; last logs: {last_logs:?}"))?;
-        // create --cap-drop NET_RAW: ホスト側の /proc と inspect でも照合する（#2833・SEC-1・CLI-1）
+        // create --cap-drop NET_RAW: ホスト側の /proc と inspect でも照合する（SEC-1・CLI-1）
         check_host_caps(pid, NET_RAW_DROPPED_MASK)?;
         check_inspect_caps(&cli, &root_s, &id_s, NET_RAW_DROPPED_INSPECT)?;
-        // `--read-only` の実効値は分離の記録として `inspect` にも出る(CLI-1・SUP-12・#2828)。
+        // `--read-only` の実効値は分離の記録として `inspect` にも出る(CLI-1・SUP-12)。
         let out = run_cli(&cli, &["--root", &root_s, "inspect", &id_s], CLI_TIMEOUT)?;
         expect_ok_code(&out, "inspect")?;
         if !out.stdout.contains("\"status\":\"running\"") {
@@ -883,7 +878,7 @@ mod linux {
                 out.stdout
             ));
         }
-        // 実行中は終了検知時刻が無い(SUP-11・CLI-1・#4057)。
+        // 実行中は終了検知時刻が無い(SUP-11・CLI-1)。
         if !out.stdout.trim_end().ends_with("\"exitedAtNanos\":null}") {
             return Err(format!(
                 "inspect did not report exitedAtNanos=null while running: {:?}",
@@ -912,7 +907,7 @@ mod linux {
             run_cli(&cli, &["--root", &root_s, "list"], CLI_TIMEOUT)
                 .is_ok_and(|o| o.code == Some(0) && o.stdout == want)
         })?;
-        // stop 後の inspect は終了検知時刻を 1 以上の 10 進整数で出す(SUP-11・CLI-1・OCI-5・#4057)。
+        // stop 後の inspect は終了検知時刻を 1 以上の 10 進整数で出す(SUP-11・CLI-1・OCI-5)。
         let out = run_cli(&cli, &["--root", &root_s, "inspect", &id_s], CLI_TIMEOUT)?;
         expect_ok_code(&out, "inspect")?;
         check_exited_at_nanos(&out.stdout)?;
@@ -928,7 +923,7 @@ mod linux {
             "generation changed after stop",
         )?;
         drop(store);
-        // state（stopped）: pid キーは出ない（#3097）
+        // state（stopped）: pid キーは出ない
         expect_state(
             &cli,
             &root_s,
@@ -1018,8 +1013,8 @@ mod linux {
             ));
         }
 
-        // 13. create --cap-drop ALL の短い一連（#2833・SEC-1・CLI-1）と、`--cap-add NET_BIND_SERVICE` で 1 個だけ戻す
-        // 一連（#4794・CLI-1・SEC-1）。guard は 1 つのまま id を差し替える。
+        // 13. create --cap-drop ALL の短い一連（SEC-1・CLI-1）と、`--cap-add NET_BIND_SERVICE` で 1 個だけ戻す
+        // 一連（CLI-1・SEC-1）。guard は 1 つのまま id を差し替える。
         let cap_cases: [(&str, &[&str], u64, &str); 2] = [
             ("ALL", &["--cap-drop", "ALL"], 0, ALL_DROPPED_INSPECT),
             (
@@ -1114,7 +1109,7 @@ mod linux {
             cleanup.armed = false;
         }
 
-        // 14. kill TERM の一連（#3097・CLI-1・SUP-11・SUP-4）。オプション無しでも Linux の create は既定の `network none` を書くため、annotations は作成世代の 1 件（#1873）。
+        // 14. kill TERM の一連（CLI-1・SUP-11・SUP-4）。オプション無しでも Linux の create は既定の `network none` を書くため、annotations は作成世代の 1 件。
         // start は `--restart` を渡さず restart 方針は既定の `no`。意図を立てない kill の現状に結果が左右されない。
         let kill_id_s = format!("ssd{}kill", std::process::id());
         cleanup.id = kill_id_s.clone();
@@ -1230,7 +1225,7 @@ mod linux {
         )?;
         cleanup.armed = false;
 
-        // 15. config の ID 写像の拒否（#4711・SEC-5・CLI-1）。create は通り、start が supervisor 経由で
+        // 15. config の ID 写像の拒否（SEC-5・CLI-1）。create は通り、start が supervisor 経由で
         // `INVALID_ARGUMENT`・終了コード 2・固定文言を返し、記録は `created` のまま・プロセスも残らない。
         let map_id_s = format!("ssd{}map", std::process::id());
         cleanup.id = map_id_s.clone();
@@ -1396,7 +1391,7 @@ mod linux {
     }
 
     /// 委譲スコープ `dir` が消えるか、`cgroup.events` が `populated 0`（子孫を含めてメンバーなし）になるまで `limit` だけ
-    /// 待つ（#4711・REPAIR-5・REPAIR-12）。NotFound 以外の読み取りの失敗と期限切れは `Err`。
+    /// 待つ（REPAIR-5・REPAIR-12）。NotFound 以外の読み取りの失敗と期限切れは `Err`。
     fn wait_scope_unpopulated(dir: &Path, limit: Duration) -> Result<(), String> {
         let deadline = Instant::now() + limit;
         loop {
@@ -1418,7 +1413,7 @@ mod linux {
         }
     }
 
-    /// cgroup とその子孫の `cgroup.procs` に載る pid を集める（#4711・REPAIR-12）。cgroup（または走査中の子孫）が
+    /// cgroup とその子孫の `cgroup.procs` に載る pid を集める（REPAIR-12）。cgroup（または走査中の子孫）が
     /// 消えていれば（NotFound）メンバーは居ない（cgroup v2 はメンバーのいる cgroup を削除できない）。他の読み取り失敗は `Err`。
     fn cgroup_subtree_members(dir: &Path) -> Result<Vec<String>, String> {
         let procs = match fs::read_to_string(dir.join("cgroup.procs")) {
@@ -1582,7 +1577,7 @@ mod linux {
         })
     }
 
-    // ---- bundle の用意（rootfs の部品は core の tests/support/minimal_rootfs.rs と共有。#2963・REPAIR-1） ----
+    // ---- bundle の用意（rootfs の部品は core の tests/support/minimal_rootfs.rs と共有。REPAIR-1） ----
 
     /// bundle（`config.json` と最小 rootfs）を作る。`/probe` は本試験の実行ファイルのコピー。
     fn make_bundle(bundle: &Path) -> Result<(), String> {

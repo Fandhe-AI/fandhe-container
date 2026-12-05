@@ -1,47 +1,20 @@
-//! CLI の実バイナリ `fandhe-container delete` が、実際の委譲 cgroup 上でコンテナ cgroup と状態記録を消す
-//! 通し試験（#2061・OCI-6・CORE-3・SEC-1・REPAIR-12。関連: TASK-79 追補・#2096・#2060・#1544・#1477・#1716）。
+//! CLI の実バイナリ `fandhe-container delete` が、実際の委譲 cgroup 上でコンテナ cgroup と状態記録を消す通し試験（OCI-6・
+//! CORE-3・SEC-1・REPAIR-12。関連: TASK-79 追補・#1477）。
 //!
-//! 既存の試験が確かめていない経路を受け持つ。CLI の単体テスト（`stop_delete.rs`）はフェイクの remover と検出で、
-//! core の実機試験（`cgroup_delete*.rs`）は `oci_runtime::delete` を直接呼んで照合している。本試験は実バイナリが
-//! 自分の cgroup から `DelegatedCgroup::detect` で検出し（`DetectedCgroupRemover`）、記録のスコープと照合して
-//! `fc-<id>@<n>` を消すまでを、子プロセスとして通しで確かめる。
+//! CLI の単体テスト（`stop_delete.rs`）はフェイクの remover と検出で、core の実機試験（`cgroup_delete*.rs`）は
+//! `oci_runtime::delete` を直接呼んで照合している。本試験は実バイナリが自分の cgroup から `DelegatedCgroup::detect`
+//! で検出し（`DetectedCgroupRemover`）、記録のスコープと照合して `fc-<id>@<n>` を消すまでを、子プロセスとして通しで
+//! 確かめる。状態の準備は `Fixture::new`、照合項目 A〜D は `scenario_a`〜`scenario_d` の doc、成功行と失敗行の書式は
+//! `main` の doc を参照。
 //!
-//! # 状態の準備
-//! 本番の `start` は使わず、試験の側で状態記録（`FileStateStore`）と子 cgroup を用意する。理由は 3 つ。
-//! (1) 本番の `start` は supervisor を新しい transient scope で起動し、CLI の隣に supervisor の bin を置く必要があり、
-//! 本番の rootless `start` が委譲 cgroup の準備で拒否されないかは #2062（人間担当）の確認事項である。
-//! (2) `start` 直後のレコードは Running で、Stopped への遷移は supervisor（TASK-157）の範囲であり、`delete` は
-//! Running を `FAILED_PRECONDITION` で拒否する。(3) 本試験の対象は `delete` の経路に限る（`start` は `start_scope_real`）。
-//!
-//! # 照合項目（#2060 の決定と #2096 の検証を反映）
-//! - シナリオ A（一致）: 記録のスコープが検出スコープと同じ。終了コード 0・出力なし。`fc-<id>@<n>` と `state.json` が
-//!   消え、2 回目は終了コード 3 の `op=delete`・`code=NOT_FOUND`
-//! - シナリオ B（空でない）: 子 cgroup の `cgroup.procs` に `sleep` がいる。何も kill せず終了コード 5・
-//!   `code=FAILED_PRECONDITION`。`sleep` は生存、cgroup と状態記録は残る。`sleep` を止めた後の再試行は成功する
-//! - シナリオ C（別スコープ）: 記録のスコープが検出スコープの子 `rec-<pid>`（文字列が異なる）。#2096 の検証
-//!   （所有者 = euid・`cgroup.type`・instance の名前・子が空）を通り、`rec-<pid>` 配下の子 cgroup と状態記録が消え、
-//!   `rec-<pid>` 自身は残る
-//! - シナリオ D（スコープが既に無い）: 記録のスコープのディレクトリが無い（systemd が回収した後の状態）。
-//!   `NotPresent` として閉じ、終了コード 0 で状態記録が消える
-//!
-//! # 必要環境
-//! Linux・cgroup v2・非特権ユーザーに委譲された cgroup v2 サブツリー（`systemd-run --user`。user マネージャと有効な
-//! `XDG_RUNTIME_DIR`）。root では所有者の検証が省かれ照合の意味が変わるため、非 root で実行する。
-//!
-//! # 実機前提テストとしての分離
-//! 委譲 cgroup の前提欠如は 1 行目が `delete_cgroup_real: PRECONDITION FAILED (test environment, ...)` になり、それ以外の失敗は `delete_cgroup_real: FAILED: ...`（分類元は core の `tests/support/precondition.rs`（cli は薄いアダプタ経由）。#2957・CLI-1・REPAIR-12）。
-//! 委譲 cgroup を要するため、`-- --ignored` 指定時のみ実行する（ci.md
-//! 「実機前提テスト」。既定集合の試験を移したものではない。既定集合ではフェイクの remover を使う `stop_delete.rs` の
-//! 単体テストが照合する）。実行された場合は、前提が欠けていても失敗として扱い、検証せずに成功する分岐は持たない。
+//! 必要環境: Linux・cgroup v2・非特権ユーザーに委譲された cgroup v2 サブツリー（`systemd-run --user`。user
+//! マネージャと有効な `XDG_RUNTIME_DIR`）。root では所有者の検証が省かれ照合の意味が変わるため、非 root
+//! で実行する。実機前提テストのため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。
 //!
 //! ```text
 //! cargo test -p fandhe-container-cli --test delete_cgroup_real --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/delete_cgroup_real-XXXX> --ignored
 //! ```
-//!
-//! 成功時の最終行: `delete_cgroup_real: cli delete removed the container cgroup and state for matching, recorded and vanished scopes; refused a non-empty cgroup without killing`。
-//! CI では platform-ci の ubuntu が委譲スコープの中で実行する（#3105）。Agent は手元のホストでは cgroup を作るため実行しない。
-//! 実機の OS・カーネル版での記録は #2062。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -86,6 +59,12 @@ mod linux {
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
     const POLL: Duration = Duration::from_millis(20);
 
+    /// 入口。成功時の最終行は `delete_cgroup_real: cli delete removed the container cgroup and state for matching, recorded and
+    /// vanished scopes; refused a non-empty cgroup without killing`。CI では platform-ci の ubuntu が委譲スコープの中で実行する。
+    /// 前提の欠如は 1 行目が `delete_cgroup_real: PRECONDITION FAILED (test environment, ...)`、
+    /// それ以外の失敗は `delete_cgroup_real: FAILED: ...`（分類元は core の `tests/support/precondition.rs`。
+    /// cli は薄いアダプタ経由。CLI-1・REPAIR-12）。実行された場合は前提が欠けても失敗として扱い、
+    /// 検証せずに成功する分岐は持たない。Agent は手元のホストでは cgroup を作るため実行しない。実機の記録は #2062。
     pub fn main() -> ExitCode {
         super::precondition::self_check();
         if !std::env::args().skip(1).any(|a| a == "--ignored") {
@@ -94,7 +73,7 @@ mod linux {
             );
             return ExitCode::SUCCESS;
         }
-        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を終了時に消す（#2887）。
+        // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を終了時に消す。
         let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
         match scenarios() {
             Ok(()) => {
@@ -152,6 +131,11 @@ mod linux {
     impl Fixture {
         /// 状態ルート（0700）と Stopped の状態記録（`recorded` のスコープ・cgroup 配置つき）を作る。
         /// 返す `PathBuf` は子 cgroup `fc-<id>@<n>` のパス（作成は呼び出し側）。
+        ///
+        /// 本番の `start` は使わず、試験の側で用意する。`start` は supervisor を新しい transient scope で起動し、
+        /// CLI の隣に supervisor の bin を要する（rootless `start` が委譲 cgroup の準備で拒否されないかは
+        /// #2062〔人間担当〕の確認事項）うえ、直後は Running で Stopped への遷移は supervisor（TASK-157）の範囲であり、
+        /// `delete` は Running を `FAILED_PRECONDITION` で拒否する（`start` は `start_scope_real`）。
         fn new(tag: &str, recorded: &str, scope_dir: &Path) -> Result<(Self, PathBuf), String> {
             let pid = std::process::id();
             let id = ContainerId::new(format!("{tag}{pid}")).map_err(|e| format!("id: {e:?}"))?;
@@ -317,6 +301,8 @@ mod linux {
         Ok(())
     }
 
+    /// A（一致）: 記録のスコープが検出スコープと同じ。終了コード 0・出力なし。
+    /// `fc-<id>@<n>` と `state.json` が消え、2 回目は終了コード 3 の `op=delete`・`code=NOT_FOUND`。
     fn scenario_a(detected: &str, base: &Path) -> Result<(), String> {
         let (mut fx, cgroup) = Fixture::new("dm", detected, base)?;
         fs::create_dir(&cgroup).map_err(|e| format!("A: mkdir cgroup: {e}"))?;
@@ -336,6 +322,8 @@ mod linux {
         expect_failure(&fx.delete()?, 3, "NOT_FOUND", "A: second delete")
     }
 
+    /// B（空でない）: 子 cgroup の `cgroup.procs` に `sleep` がいる。何も kill せず終了コード 5・`code=FAILED_PRECONDITION`。
+    /// `sleep` は生存、cgroup と状態記録は残る。`sleep` を止めた後の再試行は成功する。
     fn scenario_b(detected: &str, base: &Path) -> Result<(), String> {
         let (mut fx, cgroup) = Fixture::new("db", detected, base)?;
         fs::create_dir(&cgroup).map_err(|e| format!("B: mkdir cgroup: {e}"))?;
@@ -387,6 +375,9 @@ mod linux {
         )
     }
 
+    /// C（別スコープ）: 記録のスコープが検出スコープの子 `rec-<pid>`。
+    /// 検証（所有者 = euid・`cgroup.type`・instance の名前・子が空）を通り、`rec-<pid>` 配下の子 cgroup と
+    /// 状態記録が消え、`rec-<pid>` 自身は残る。
     fn scenario_c(detected: &str, base: &Path) -> Result<(), String> {
         let scope_name = format!("rec-{}", std::process::id());
         let recorded = format!("{}/{}", detected.trim_end_matches('/'), scope_name);
@@ -412,6 +403,8 @@ mod linux {
         expect_failure(&fx.delete()?, 3, "NOT_FOUND", "C: second delete")
     }
 
+    /// D（スコープが既に無い）: 記録のスコープのディレクトリが無い（systemd が回収した後）。
+    /// `NotPresent` として閉じ、終了コード 0 で状態記録が消える。
     fn scenario_d(detected: &str) -> Result<(), String> {
         let gone = format!(
             "{}/gone-{}",

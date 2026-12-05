@@ -1,26 +1,22 @@
-//! 親が受けた SIGINT・SIGTERM・SIGHUP が起動中の plugin（都度起動・常駐の両方）へ転送され、親が
-//! シグナル終了することの結合試験（#1513・PLUG-7・REPAIR-5）。unix のみ。root・特権不要。
+//! 親が受けた SIGINT・SIGTERM・SIGHUP が起動中の plugin（都度起動・常駐の両方）へ転送され、親がシグナル終了する
+//! ことの結合試験（PLUG-7・REPAIR-5）。unix のみ。root・特権不要。
 //!
 //! 3 つの役割を同じテストバイナリで演じる（`plugin` crate の結合試験と同方式）:
-//! - ランナー（通常の `#[test]`）: 親役を起動し、親役の pid だけへシグナルを送る。plugin の停止は
-//!   端末のグループ配送ではなく転送の結果であることの証拠になる
+//! - ランナー（通常の `#[test]`）: 親役を起動し、親役の pid だけへシグナルを送る。plugin の停止は端末のグループ配送ではなく
+//!   転送の結果であることの証拠になる
 //! - 親役（`parent_entry`。`FCSF_ROLE=parent`）: ハンドラを登録し、常駐 plugin と都度起動 plugin を起動する
-//! - plugin 役（`plugin_entry`。`PLUGIN_SOCKET_ENV` 設定時）: 孫（`/bin/sleep`）を起動し、接続後に自分と
-//!   孫の pid をファイルへ書き、応答せず待つ（EOF を読まないので、停止は転送されたシグナルによる）
+//! - plugin 役（`plugin_entry`。`PLUGIN_SOCKET_ENV` 設定時）: 孫（`/bin/sleep`）を起動し、接続後に自分と孫の pid
+//!   をファイルへ書き、応答せず待つ（EOF を読まないので、停止は転送されたシグナルによる）
 //!
-//! 孫は plugin と同じプロセスグループ（#1311 で plugin は独立したグループの先頭として起動される）に属し、
-//! 既定のシグナル処理のまま待つ。`PR_SET_PDEATHSIG` は直接の子（plugin 本体）にしか効かないため、孫の
-//! 停止は転送がグループ宛て（`kill(-pid)`）で届いたことの証拠になる（#1311・#1513・PLUG-7）。
+//! 孫は plugin と同じプロセスグループ（plugin は独立したグループの先頭として起動される）に属し、
+//! 既定のシグナル処理のまま待つ。`PR_SET_PDEATHSIG` は直接の子（plugin 本体）にしか効かないため、
+//! 孫の停止は転送がグループ宛て（`kill(-pid)`）で届いた証拠になる。親が受けたシグナルでの終了検証（`run_case`）
+//! では、Linux の plugin が `PR_SET_PDEATHSIG(SIGKILL)` で親の死に追従するため、plugin の停止だけでは転送の有無を
+//! 区別できない。そこで転送の受信は、親を生かしたまま `forward_to_running_plugins` を直接呼ぶ `run_direct_case` で、
+//! plugin 役が記録したシグナル番号の具体値として検証する。待ちはすべて有限の期限付き（REPAIR-5）。
 //!
-//! 親が受けたシグナルでの終了検証（`run_case`）では、Linux の plugin が `PR_SET_PDEATHSIG(SIGKILL)` で
-//! 親の死に追従するため、plugin の停止だけでは転送の有無を区別できない。そこで転送の受信は、親を
-//! 生かしたまま `forward_to_running_plugins` を直接呼ぶ `run_direct_case` で、plugin 役が記録した
-//! シグナル番号の具体値として検証する。
-//!
-//! 待ちはすべて有限の期限付き（REPAIR-5）。
-//!
-//! plugin 役の受信記録は feature `signal-test-support` の固定の記録ハンドラを使う（`Cargo.toml` の自己参照
-//! dev-dependency で常に有効。feature が無ければコンパイルが失敗し、検証せずに成功しない）。
+//! plugin 役の受信記録は feature `signal-test-support` の固定の記録ハンドラを使う（`Cargo.toml` の自己参照 dev-dependency
+//! で常に有効。feature が無ければコンパイルが失敗し、検証せずに成功しない）。
 
 #![cfg(unix)]
 
@@ -40,7 +36,7 @@ const DIR_ENV: &str = "FCSF_DIR";
 /// 設定時、親役はシグナルを受けず、トリガーファイルの指示で転送関数を直接呼ぶ（親は生存し続ける）。
 const DIRECT_ENV: &str = "FCSF_DIRECT";
 const TRIGGER_FILE: &str = "trigger";
-/// 設定時、親役はハンドラを登録したまま、トリガー `fork` で fork した子に SIGTERM を送らせ（#1605）、
+/// 設定時、親役はハンドラを登録したまま、トリガー `fork` で fork した子に SIGTERM を送らせ、
 /// その後トリガー `direct` で転送関数を直接呼ぶ（陽性対照）。
 const FORK_ENV: &str = "FCSF_FORK";
 const FORK_TRIGGER: &str = "fork";
@@ -90,7 +86,7 @@ fn parent_entry() {
         );
     });
     if fork_mode {
-        // fork した子（exec 前）がシグナルを受けても、親の登録表のコピーで plugin へ転送しない（#1605）。
+        // fork した子（exec 前）がシグナルを受けても、親の登録表のコピーで plugin へ転送しない。
         wait_for_file(&dir, FORK_TRIGGER);
         let ended = fandhe_container_cli::signals::fork_and_raise_for_test(15).unwrap();
         let tmp = dir.join("fork-result.tmp");
@@ -152,7 +148,7 @@ fn plugin_entry() {
         .unwrap();
     // 応答も読み取りもしない。受信したシグナル番号を記録して終了する（記録はハンドラ外で行う）。
     // 親から継承した `SIG_IGN`（SIGHUP を無視して起動した親の試験）も上書きして登録する。そうしないと、
-    // 転送された SIGHUP が届いても記録されず、転送の有無を観測できない（#1605）。
+    // 転送された SIGHUP が届いても記録されず、転送の有無を観測できない。
     for sig in [1, 2, 15] {
         fandhe_container_cli::signals::install_recording_handler_overriding_ignore_for_test(sig)
             .unwrap();
@@ -187,7 +183,7 @@ fn plugin_spec(dir: &Path) -> PluginLaunchSpec {
     PluginLaunchSpec::new(crate::exe_target(), args, dir.to_path_buf()).unwrap()
 }
 
-// 残骸・PID 再利用と衝突しない排他作成（既存のパスは消さず連番を進める。REPAIR-12・#3435）。
+// 残骸・PID 再利用と衝突しない排他作成（既存のパスは消さず連番を進める。REPAIR-12）。
 #[path = "../../net/tests/support/exclusive_dir.rs"]
 mod exclusive_dir;
 
@@ -206,7 +202,7 @@ impl Drop for TempDir {
     }
 }
 
-/// PLUG-7・REPAIR-12・#3435: 前回の残骸（`fcsf-<pid>-0` と中身）があっても、`exclusive_dir` は
+/// PLUG-7・REPAIR-12: 前回の残骸（`fcsf-<pid>-0` と中身）があっても、`exclusive_dir` は
 /// 残骸を消さずに連番を進め、新しい空の 0700 のディレクトリを返す。
 #[test]
 fn plug7_repair12_exclusive_dir_skips_stale_residue() {
@@ -402,12 +398,12 @@ fn run_case(sig_name: &str, sig_num: i32) {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    // #1311: 孫も停止する。Linux の `PR_SET_PDEATHSIG` は孫に届かないため、転送がグループ宛てで
+    // 孫も停止する。Linux の `PR_SET_PDEATHSIG` は孫に届かないため、転送がグループ宛てで
     // 孫まで届いたことの確認になる。
     assert_grandchildren_stop(&pids, &format!("SIG{sig_name}"));
 }
 
-/// 孫（plugin 役が起動した `/bin/sleep`）が有限の期限内に停止することを pid で確かめる（#1311・PLUG-7）。
+/// 孫（plugin 役が起動した `/bin/sleep`）が有限の期限内に停止することを pid で確かめる（PLUG-7）。
 fn assert_grandchildren_stop(pids: &PluginPids, what: &str) {
     for gc in pids.grandchildren {
         let start = Instant::now();
@@ -427,8 +423,8 @@ fn run_direct_case(sig_num: i32) {
     run_direct_case_with(sig_num, false);
 }
 
-/// `ignore_hup` が真なら SIGHUP を `SIG_IGN` にして起動した親役（nohup 相当）で同じ検証をする（陽性対照。
-/// #1605）。孫も `SIG_IGN` を継承するため、孫の停止は照合しない。
+/// `ignore_hup` が真なら SIGHUP を `SIG_IGN` にして起動した親役（nohup 相当）で同じ検証をする（陽性対照）。
+/// 孫も `SIG_IGN` を継承するため、孫の停止は照合しない。
 fn run_direct_case_with(sig_num: i32, ignore_hup: bool) {
     let dir = TempDir::new();
     let mut cmd = if ignore_hup {
@@ -479,7 +475,7 @@ fn run_direct_case_with(sig_num: i32, ignore_hup: bool) {
     for (name, content) in &records {
         assert_eq!(content.trim(), sig_num.to_string(), "{name}");
     }
-    // #1311: 親が生存したままでも孫が止まる（PDEATHSIG ではなくグループ宛ての転送による）。
+    // 親が生存したままでも孫が止まる（PDEATHSIG ではなくグループ宛ての転送による）。
     if !ignore_hup {
         assert_grandchildren_stop(&pids, &format!("forwarded signal {sig_num}"));
     }
@@ -487,7 +483,7 @@ fn run_direct_case_with(sig_num: i32, ignore_hup: bool) {
     assert!(cleanup.parent.try_wait().unwrap().is_none());
 }
 
-/// PLUG-7・#1513・#1311: 転送された SIGINT・SIGTERM・SIGHUP の番号が、都度起動・常駐の両 plugin に届き、
+/// PLUG-7: 転送された SIGINT・SIGTERM・SIGHUP の番号が、都度起動・常駐の両 plugin に届き、
 /// グループ宛てで孫も止まる。
 #[test]
 fn plug7_forwarded_signal_number_reaches_both_plugins() {
@@ -496,25 +492,25 @@ fn plug7_forwarded_signal_number_reaches_both_plugins() {
     run_direct_case(1);
 }
 
-/// PLUG-7・#1513・#1311: SIGINT を転送し、親は SIGINT で終了する。plugin と孫が止まる。
+/// PLUG-7: SIGINT を転送し、親は SIGINT で終了する。plugin と孫が止まる。
 #[test]
 fn plug7_sigint_is_forwarded_and_parent_exits_by_signal() {
     run_case("INT", 2);
 }
 
-/// PLUG-7・#1513・#1311: SIGTERM を転送し、親は SIGTERM で終了する。plugin と孫が止まる。
+/// PLUG-7: SIGTERM を転送し、親は SIGTERM で終了する。plugin と孫が止まる。
 #[test]
 fn plug7_sigterm_is_forwarded_and_parent_exits_by_signal() {
     run_case("TERM", 15);
 }
 
-/// PLUG-7・#1513・#1311: SIGHUP を転送し、親は SIGHUP で終了する。plugin と孫が止まる。
+/// PLUG-7: SIGHUP を転送し、親は SIGHUP で終了する。plugin と孫が止まる。
 #[test]
 fn plug7_sighup_is_forwarded_and_parent_exits_by_signal() {
     run_case("HUP", 1);
 }
 
-/// PLUG-7・#1513: 起動時に SIGHUP が無視されていた（nohup 相当）場合はハンドラを上書きせず、
+/// PLUG-7: 起動時に SIGHUP が無視されていた（nohup 相当）場合はハンドラを上書きせず、
 /// SIGHUP を受けても親も plugin も終了しない（転送もしない）。
 #[test]
 fn plug7_sighup_ignored_at_startup_is_kept_and_not_forwarded() {
@@ -552,7 +548,7 @@ fn plug7_sighup_ignored_at_startup_is_kept_and_not_forwarded() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(is_alive(pids.resident) && is_alive(pids.one_shot));
-    // 転送が起きていれば plugin 役は（`SIG_IGN` を上書きした記録ハンドラで）`.sig` を書く。無いこと（#1605）。
+    // 転送が起きていれば plugin 役は（`SIG_IGN` を上書きした記録ハンドラで）`.sig` を書く。無いこと。
     assert_eq!(sig_records(&dir.0), Vec::<String>::new());
 }
 
@@ -568,7 +564,7 @@ fn sig_records(dir: &Path) -> Vec<String> {
     names
 }
 
-/// PLUG-7・#1605: 陽性対照。SIGHUP を無視して起動した構成でも、転送が起きれば plugin 役が SIGHUP（1）を
+/// PLUG-7: 陽性対照。SIGHUP を無視して起動した構成でも、転送が起きれば plugin 役が SIGHUP（1）を
 /// 記録できる。これにより `plug7_sighup_ignored_at_startup_is_kept_and_not_forwarded` の「記録なし」が
 /// 転送の不在を意味する（記録ハンドラが `SIG_IGN` に阻まれて見えないだけ、ではない）。
 #[test]
@@ -576,7 +572,7 @@ fn plug7_sighup_forward_is_observable_when_ignored_at_startup() {
     run_direct_case_with(1, true);
 }
 
-/// PLUG-7・#1605: fork した子（exec 前）がシグナルを受けても plugin へ転送せず、再送で終了する。
+/// PLUG-7: fork した子（exec 前）がシグナルを受けても plugin へ転送せず、再送で終了する。
 /// 親役は fork 子に SIGTERM を送らせ、子が SIGTERM で終了したこと・plugin に記録が無いこと・全員が生存
 /// していることを確かめる。同じ構成で親自身が転送関数を呼ぶと両 plugin に SIGTERM が届く（陽性対照）。
 #[test]
@@ -632,7 +628,7 @@ fn plug7_forked_child_before_exec_does_not_forward() {
     }
 }
 
-/// 試験用: 実行中のテストバイナリ自身を起動対象にする（構築口を呼んでよいのは試験コードだけ。#1856）。
+/// 試験用: 実行中のテストバイナリ自身を起動対象にする（構築口を呼んでよいのは試験コードだけ）。
 fn exe_target() -> fandhe_container_plugin::PluginLaunchTarget {
     let p = std::env::current_exe().unwrap();
     fandhe_container_plugin::PluginLaunchTarget::from_verified_file(

@@ -1,12 +1,12 @@
 //! Windows 向け FFI の薄いラッパー（cli の `sys`。`unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・syscall」節・
-//! オーナー決定 2026-09-27〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
+//! オーナー決定〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
-//! 計測ログ（op ログ）の出力先の検査（`commands::create_start::op_log_windows`。SEC-1・REPAIR-4・CLI-1・#4996）が、
-//! 開いたハンドルの所有者 SID・DACL・ハードリンク数と、自プロセスのトークンの SID を読むために使う。std には
+//! 計測ログ（op ログ）の出力先の検査（`commands::create_start::op_log_windows`。SEC-1・REPAIR-4・CLI-1）が、開いた
+//! ハンドルの所有者 SID・DACL・ハードリンク数と、自プロセスのトークンの SID を読むために使う。std には
 //! セキュリティ記述子を読む API が無く、ハードリンク数（`number_of_links`）は unstable のため FFI で持つ。
 //!
-//! # 不変条件
+//! 不変条件:
 //! - `unsafe` は本モジュール内に閉じ、公開するのは安全な関数のみ（`unsafe fn` を外へ出さない）。
 //! - `windows-sys` 等の依存を増やさず、必要最小限の `extern "system"` 宣言と構造体レイアウトを自前で持つ
 //!   （dependency-policy「ユーザー承認制」。`crates/io/src/sys/windows.rs`・`crates/supervisor/src/sys/windows.rs`

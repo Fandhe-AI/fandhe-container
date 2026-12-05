@@ -1,13 +1,13 @@
-//! 登録前の採否: `PATH` 由来の候補の除外とスコープ対応の照合（PLUG-11・CORE-1・#4671・I4）。
+//! 登録前の採否: `PATH` 由来の候補の除外とスコープ対応の照合（PLUG-11・CORE-1・I4）。
 //!
 //! # 役割と呼び出し元
 //!
 //! 発見（[`super::discover_with_options`]）の結果から plugin を選び、許可済みハッシュ一覧で検証する前段を
-//! 担う。呼び出し元は CLI の `plugin_backend`（一覧の読み込みの配線は I5）と、#1869 の「発見 → 検証 →
-//! 起動」の共通入口（W4・#2232）。除外とスコープ対応の照合はここだけが担い、W4 は呼ぶだけ
+//! 担う。呼び出し元は CLI の `plugin_backend`（一覧の読み込みの配線は I5）と、「発見 → 検証 → 起動」の
+//! 共通入口（W4）。除外とスコープ対応の照合はここだけが担い、W4 は呼ぶだけ
 //! （`docs/design/plugin-hash-allowlist.md` 6 章の C1）。
 //!
-//! # 決定（#2231。2026-11-13 にオーナーが同文書 4 章 (1)〜(13) を承認）
+//! # 決定（#2231。同文書 4 章 (1)〜(13) をオーナー承認済み）
 //!
 //! - (7) [`PluginDirKind::Path`] の候補は登録前に除く（[`DiscoveryReport::registry_without_path`]）。
 //!   警告は [`DiscoveryReport`] に残り、呼び出し側が [`super::write_path_warnings`] 等で出力する
@@ -68,7 +68,7 @@ impl ScopedAllowlists {
 
     /// 指定した探索先（system / user）の直下の一覧を読む。本番の入口は [`Self::load_default`] だけで、
     /// これは呼び出し側の試験が隔離した一時ディレクトリを渡すためのもの（#2231 の決定 (3)「試験は core の API に
-    /// パスを渡す」・#4697）。検証・分類・記録は [`Self::load_default`] と同じ。
+    /// パスを渡す」）。検証・分類・記録は [`Self::load_default`] と同じ。
     pub fn load_in(
         dirs: Vec<PluginSearchDir>,
         recorder: &OpRecorder,
@@ -147,7 +147,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・#4671 (7): `PATH` 由来は登録前に除かれ、同名でも shadow に出ない。警告は報告に残る。
+    /// PLUG-11 (7): `PATH` 由来は登録前に除かれ、同名でも shadow に出ない。警告は報告に残る。
     #[test]
     fn plug11_4671_path_candidates_are_dropped_before_registration() {
         let report = DiscoveryReport {
@@ -198,7 +198,7 @@ mod tests {
         struct Tmp(PathBuf);
 
         impl Tmp {
-            /// 信頼できる起点の下に作る（Linux は `$HOME`、macOS は正規化した `temp_dir()`。#1865）。
+            /// 信頼できる起点の下に作る（Linux は `$HOME`、macOS は正規化した `temp_dir()`）。
             fn new(tag: &str) -> Self {
                 #[cfg(target_os = "linux")]
                 let base = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
@@ -284,7 +284,7 @@ mod tests {
                 .map_err(|r| r.error.kind())
         }
 
-        /// PLUG-11・#4671 (2): 候補は自分のスコープの一覧だけで照合する。他スコープの一覧に載ったハッシュでは
+        /// PLUG-11 (2): 候補は自分のスコープの一覧だけで照合する。他スコープの一覧に載ったハッシュでは
         /// 通らず（user の一覧で system の候補を通せない。逆も同じ）、`PATH` 由来は system の一覧に同じ
         /// ハッシュがあっても通らない。拒否は 1 件ずつ監査に残る。
         #[test]
@@ -332,7 +332,7 @@ mod tests {
             assert_eq!(sink.records.lock().expect("records").len(), 3);
         }
 
-        /// PLUG-11・#4671 (5)(6): 無いスコープ（置き場所を解決できないスコープを含む）は空で全件拒否、
+        /// PLUG-11 (5)(6): 無いスコープ（置き場所を解決できないスコープを含む）は空で全件拒否、
         /// 信頼できない一覧は他のスコープが読めても `Err` で止まる。記録する操作名は公開一覧のものだけ（REPAIR-4）。
         #[test]
         fn plug11_4671_missing_rejects_all_and_untrusted_stops() {

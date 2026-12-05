@@ -4,8 +4,7 @@
 //!
 //! [`super::discover_candidates`] が返す候補は、system と user に同名があると両方が未解決のまま
 //! 並ぶ。本モジュールはそれを plugin 名で一意に保持し、同名重複を検出・記録する。呼び出し元は
-//! 将来の CLI 配線（TASK-79）と plugin 起動（TASK-110）、出力の受け手は信頼性検証
-//! （TASK-122・PLUG-11）である。
+//! 将来の CLI 配線（TASK-79）と plugin 起動（TASK-110）、出力の受け手は信頼性検証（TASK-122・PLUG-11）。
 //!
 //! # 契約
 //!
@@ -23,12 +22,10 @@
 //! spec（PLUG-4・PLUG-11）には system / user 間の優先順位の規定が無いため、本実装で安全側に
 //! 定めた規則である（spec 側での確定が必要。確定時は本規則を spec に合わせる）。
 //!
-//! - 優先度キーは `(origin, path)` の昇順で、**小さい方が勝つ**
-//! - origin は [`PluginDirKind`] の `Ord` に従い system が user に優先する。user ディレクトリは
-//!   非管理者が書き込めるため、user 側が system の同名 plugin を上書き（shadow）できる方向は
-//!   安全側でないため
-//! - 同一 origin で複数ディレクトリに同名がある場合は path の昇順で先のものが勝つ（決定的）
-//! - 結果は登録順に依存しない。後から優先度の高い候補が来れば入れ替え、負けた側を shadowed へ移す
+//! - 優先度キーは `(origin, path)` の昇順で、**小さい方が勝つ**。origin は [`PluginDirKind`] の `Ord` に
+//!   従い system が user に優先する（user ディレクトリは非管理者が書き込めるため、user 側が system の
+//!   同名 plugin を上書き〔shadow〕できる方向は安全側でない）。同一 origin は path の昇順で先のものが勝つ
+//! - 結果は登録順に依存しない（後から優先度の高い候補が来れば入れ替え、負けた側を shadowed へ移す）
 //! - 同一キー（同じ origin・path）の再登録は既存を保持する（先勝ち・冪等）。shadowed には積まない
 //! - 負けた候補は捨てず [`ShadowedCandidate`] として記録し、重複を観測できるようにする
 //!

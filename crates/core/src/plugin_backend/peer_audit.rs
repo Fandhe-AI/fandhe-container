@@ -1,28 +1,26 @@
-//! peer 認証の拒否を監査の中継（`ControlAuditRelay`）越しに記録先へ 1 件ずつ書く observer（W5・#4689。
+//! peer 認証の拒否を監査の中継（`ControlAuditRelay`）越しに記録先へ 1 件ずつ書く observer（W5。
 //! PLUG-12・SEC-4・REPAIR-4・REPAIR-5）。
 //!
-//! 設計は docs/design/plugin-backend-wiring.md 4.7（2026-11-13 に #2232 でオーナー承認）。呼び出し元は
+//! 設計は docs/design/plugin-backend-wiring.md 4.7。呼び出し元は
 //! [`super::SessionExchange`]（往復の後）と W4 の入口（`PluginSession::start` の受け手。都度起動の start は
 //! 受付をしないため拒否を生まない）。
 //!
 //! - 記録先は [`PeerAuditTarget`] の 2 値（中継・作れなかった）に限る。`FileAuditSink` は記録ごとに fork した子で
 //!   書くため単一スレッドの呼び出し側でしか主経路へ進めず、macOS には逃げ先が無い。中継は単一スレッドの時点で
 //!   作った helper へ socketpair 越しに渡すので、親が多スレッドでも書ける。`FileAuditSink`・`dyn AuditSink` を
-//!   受ける口は持たない（信頼性検証の記録先とは欄を分ける。#4689 の点検 2-a）
+//!   受ける口は持たない（信頼性検証の記録先とは欄を分ける）
 //! - フック（[`PeerAuthObserver::on_rejection`]）はブロックする I/O をしない契約のため、拒否は件数上限つきの箱に
 //!   型つきの [`AuditRecord`] として積むだけにする（時刻と自 pid の読み取りだけ）。容量は 1 回の受付が出しうる最大
 //!   件数（`UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1）。あふれ・記録を組み立てられない拒否は欠落として数える
 //! - [`AuditPeerAuthObserver::flush`] は呼び出しが戻った後に、期限 [`RECORD_WAIT_LIMIT`] の 1 回分を全件で分け合い
-//!   `record_until` で送る（新しい待ち時間の数値は持たない。点検 2-d）。期限切れ・失敗・欠落は数え、1 件でもあれば
+//!   `record_until` で送る（新しい待ち時間の数値は持たない）。期限切れ・失敗・欠落は数え、1 件でもあれば
 //!   固定の 1 行 [`PEER_AUDIT_UNDELIVERED_LINE`] を stderr へ出す。失敗は再送しない（書けていた場合に 1 拒否
 //!   1 件を破る。audit-delivery.md）
 //! - 成否と所要時間は [`PEER_AUDIT_OP_NAMES`] の名前で `OpRecorder` へ残す
 //!
-//! やらないこと（点検 2-c）: シグナル（Ctrl-C など）で呼び出し側のプロセスが終わると、箱に積んだまま flush されて
-//! いない拒否は書かれない（drop が走らないため）。
-//!
-//! `consecutive_rejections`・`backoff_ms` は記録に載せない。`AuditEvent::PluginPeer` が path と理由だけを
-//! 持つため（plugin-cri の経路 #2484 と同じ）で、都度起動の受付ではどちらも常に `None`。
+//! 限界: シグナル（Ctrl-C など）で呼び出し側のプロセスが終わると、箱に積んだまま flush されていない拒否は
+//! 書かれない（drop が走らないため）。`consecutive_rejections`・`backoff_ms` は記録に載せない
+//! （`AuditEvent::PluginPeer` が path と理由だけを持つため）。都度起動の受付ではどちらも常に `None`。
 
 use std::io::Write as _;
 use std::path::Path;
@@ -74,10 +72,10 @@ impl std::fmt::Debug for PeerAuditTarget {
     }
 }
 
-/// 状態ルート直下の `@audit.log` を記録先にした中継を作り、`PeerAuditTarget::Relay` を返す（4.7・#4705）。
+/// 状態ルート直下の `@audit.log` を記録先にした中継を作り、`PeerAuditTarget::Relay` を返す（4.7）。
 ///
 /// 呼び出し元: cli の `plugin_backend`（macOS。入口 [`super::open_backend_runtime`] の直前）。`state_root` が `None`
-/// なら `StateRoot::resolve` の既定規則に従う（macOS は既定が無く失敗する。#2431）。
+/// なら `StateRoot::resolve` の既定規則に従う（macOS は既定が無く失敗する）。
 ///
 /// - 呼び出しプロセスが単一スレッドのときだけ作れる（中継の fork の条件。macOS は SIGCHLD が自動回収でないことも）。
 ///   作れない・対応外のホストは [`PeerAuditTarget::Unavailable`]（拒否は失敗として数え、固定の 1 行を出す。入口は止めない）
@@ -244,7 +242,7 @@ mod tests {
             .map(|s| (s.success(), s.failure()))
     }
 
-    /// PLUG-12・SEC-4・#4689: 理由 4 種が閉じた語彙へ写り、記録の層は `plugin_peer`・パスは socket。
+    /// PLUG-12・SEC-4: 理由 4 種が閉じた語彙へ写り、記録の層は `plugin_peer`・パスは socket。
     #[test]
     fn sec4_4689_reasons_map_to_closed_vocabulary() {
         let p = Path::new("/run/user/1000/fandhe/p.sock");
@@ -276,7 +274,7 @@ mod tests {
         }
     }
 
-    /// SEC-4・REPAIR-4・#4689: 中継が無いときは記録せず、1 件ずつ固定の操作名の失敗として数える。
+    /// SEC-4・REPAIR-4: 中継が無いときは記録せず、1 件ずつ固定の操作名の失敗として数える。
     /// 容量（上限 + 1）を超えた分は欠落として数える（黙って捨てない）。2 回目の flush は空。
     #[test]
     fn sec4_4689_unavailable_target_counts_failures_and_overflow() {
@@ -304,7 +302,7 @@ mod tests {
         assert!(!PEER_AUDIT_UNDELIVERED_LINE.contains('\n'));
     }
 
-    /// SEC-4・#4689: flush されずに drop された記録も記録先へ送る（数えずに捨てない）。
+    /// SEC-4: flush されずに drop された記録も記録先へ送る（数えずに捨てない）。
     #[test]
     fn sec4_4689_drop_flushes_pending_records() {
         let recorder = Arc::new(OpRecorder::new());

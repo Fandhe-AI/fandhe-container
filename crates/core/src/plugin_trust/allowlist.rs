@@ -1,11 +1,11 @@
-//! 許可済みハッシュ一覧を検証済みの fd から読む（PLUG-11・CORE-1・SEC-1・#4670・I3）。
+//! 許可済みハッシュ一覧を検証済みの fd から読む（PLUG-11・CORE-1・SEC-1・I3）。
 //!
 //! # 役割と呼び出し元
 //!
 //! 一覧ファイル（`plugin_discovery::default_allowlist_paths` が返す各スコープの `allowed-sha256sums`）は
 //! plugin の信頼の根のため、plugin バイナリと同じ `verify_plugin_dir(dir)?.verify_file(name)` で所有者・
 //! モード・全祖先・symlink（最終要素は実体）を検証し、得た fd だけから読む（パスを開き直さない。
-//! `docs/design/plugin-hash-allowlist.md` 3.3・(4)）。呼び出し元は登録前の照合（I4・#4671）で、
+//! `docs/design/plugin-hash-allowlist.md` 3.3・(4)）。呼び出し元は登録前の照合（I4）で、
 //! 呼び出しごとに読み、キャッシュを持たない（(8)・CORE-1）。
 //!
 //! # 結果の分類（(5)(6)）
@@ -194,7 +194,7 @@ fn read_bounded<R: Read>(r: R) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 impl AllowedPluginHashes {
-    /// 検証済みの一覧ファイルの fd を先頭から読み、解析する（本番の生成経路。PLUG-11・#4670）。
+    /// 検証済みの一覧ファイルの fd を先頭から読み、解析する（本番の生成経路。PLUG-11）。
     ///
     /// パスを取らず、`file` が保持する fd だけを読む（開き直さない。(4)）。読む量は
     /// `MAX_ALLOWLIST_BYTES + 1` で止め、超えたら [`AllowlistLoadErrorKind::TooLarge`]。
@@ -227,7 +227,7 @@ const LOAD_OP_NAME: &str = "plugin_allowlist_load";
 /// 「無い」は全件拒否になるため、読めた件数と分けて数えられるようにする（所要時間は [`LOAD_OP_NAME`] 側）。
 const LOAD_MISSING_OP_NAME: &str = "plugin_allowlist_load_missing";
 
-/// [`load_allowlist`] が記録器へ書く操作名の全部（REPAIR-4・#4671）。
+/// [`load_allowlist`] が記録器へ書く操作名の全部（REPAIR-4）。
 ///
 /// 記録器を他の操作と共有する利用者が、名前の種類の上限 `observability::MAX_TRACKED_OPS` の余裕を
 /// 数えるために公開する（`oci_runtime::LIFECYCLE_OP_NAMES` と同じ形）。名前を足すときはここへも足す。
@@ -273,7 +273,7 @@ mod tests {
     use super::*;
     use crate::plugin_trust::TrustTarget;
 
-    /// REPAIR-4・#4671: 公開の操作名一覧は具体値で固定する（名前を足すと本試験の更新が要る）。
+    /// REPAIR-4: 公開の操作名一覧は具体値で固定する（名前を足すと本試験の更新が要る）。
     #[test]
     fn repair4_4671_allowlist_load_op_names_are_fixed() {
         assert_eq!(
@@ -285,7 +285,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・#4670: 読む量は上限 + 1 で止まる（終わらない入力でも返る）。
+    /// PLUG-11: 読む量は上限 + 1 で止まる（終わらない入力でも返る）。
     #[test]
     fn plug11_4670_read_stops_at_limit_plus_one() {
         assert_eq!(read_bounded(std::io::repeat(b'#')).unwrap(), None);
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(read_bounded(over.as_slice()).unwrap(), None);
     }
 
-    /// PLUG-11・#4670: 検証の拒否の分類と reason（他 UID 所有・書き込み可・open 失敗）。無いは Missing のみ。
+    /// PLUG-11: 検証の拒否の分類と reason（他 UID 所有・書き込み可・open 失敗）。無いは Missing のみ。
     #[test]
     fn plug11_4670_trust_rejections_keep_kind_and_reason() {
         let p = Path::new("/x/allowed-sha256sums");
@@ -331,7 +331,7 @@ mod tests {
         assert!(LoadedAllowlist::Missing.into_hashes().is_empty());
     }
 
-    /// PLUG-11・ERR-1・#4670: 分類ごとの ErrorCode と、TraitError の message がパスを含まない固定文言であること。
+    /// PLUG-11・ERR-1: 分類ごとの ErrorCode と、TraitError の message がパスを含まない固定文言であること。
     #[test]
     fn plug11_4670_error_code_and_trait_error_mapping() {
         use AllowlistLoadErrorKind as K;
@@ -438,7 +438,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・#4670: 検証後の fd が読めないときは空にせず ReadFailed で止まる（書き込み専用 fd で再現）。
+    /// PLUG-11: 検証後の fd が読めないときは空にせず ReadFailed で止まる（書き込み専用 fd で再現）。
     #[cfg(unix)]
     #[test]
     fn plug11_4670_unreadable_fd_is_read_failed() {

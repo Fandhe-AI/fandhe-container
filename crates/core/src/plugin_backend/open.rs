@@ -1,8 +1,7 @@
-//! 発見 → 検証 → 起動 → proxy をまとめた 1 本の入口（W4・#4684。PLUG-1・PLUG-11・PLUG-12・SEC-4・
-//! REPAIR-4・REPAIR-5）。
+//! 発見 → 検証 → 起動 → proxy をまとめた 1 本の入口（W4。PLUG-1・PLUG-11・PLUG-12・SEC-4・REPAIR-4・REPAIR-5）。
 //!
-//! 設計は docs/design/plugin-backend-wiring.md 4.1・4.2・4.5・4.6・4.8・4.9（2026-11-13 に #2232 で
-//! オーナー承認）。呼び出し元は cli の `plugin_backend`（macOS。#4705）。順序は
+//! 設計は docs/design/plugin-backend-wiring.md 4.1・4.2・4.5・4.6・4.8・4.9。呼び出し元は cli の
+//! `plugin_backend`（macOS）。順序は
 //! 発見 → `PATH` 由来の除外 → レジストリ → 許可済みハッシュ一覧の読み込み → 所有者・モード・ハッシュの検証
 //! （拒否は監査へ 1 件）→ 保持 fd からの起動対象（`HashVerifiedPluginFile::into_launch_target`。パスを
 //! 開き直さない）→ `PluginSession::start` → [`PluginContainerRuntime`]。
@@ -11,13 +10,13 @@
 //!   含めない。信頼性検証の拒否の詳細は監査の記録（`sink`）にだけ載る
 //! - 期限は新しい数値を持たない。都度起動の既定（`PluginMode::one_shot`。spawn → 応答は `OneShotTimeout`、
 //!   終了待ち / 回収は `PLUGIN_EXIT_TIMEOUT` / `PLUGIN_REAP_TIMEOUT`）の入れ子のまま
-//! - 環境変数は追加しない（#1319。`HOME` / `TMPDIR` の要否は W13 の実機確認で反映）
+//! - 環境変数は追加しない（`HOME` / `TMPDIR` の要否は W13 の実機確認で反映）
 //!
 //! 段階 1（設計 4.4 の A）のため都度起動に固定する。spawn は往復ごとで、セッションを開いたスレッドの
 //! 寿命の契約（Linux の常駐の子）はここでは効かない。常駐の保持役は段階 2（#370）。
 //!
 //! 対象のホストは macOS と Linux。Windows とその他は発見もせず [`BackendOpenErrorKind::UnsupportedHost`]
-//! を返す（4.9・#1415）。Linux は本番の呼び出し元を持たない（cli はホストごとにバックエンドを選び、Linux では
+//! を返す（4.9）。Linux は本番の呼び出し元を持たない（cli はホストごとにバックエンドを選び、Linux では
 //! 呼ばない）が、検証と起動の経路を PR の CI（ubuntu）で試験するため入口では拒否しない。
 
 use std::io::Write;
@@ -67,7 +66,7 @@ pub struct BackendOpenOptions<'a> {
     pub warnings: &'a mut dyn Write,
     /// 信頼性検証の拒否を 1 件ずつ記録する先（SEC-4。単一スレッドの入口で書く。中継を渡してもよい）。
     pub sink: &'a dyn AuditSink,
-    /// peer 認証の拒否の記録先（PLUG-12・SEC-4・#4689）。中継か「作れなかった」の 2 値で、`FileAuditSink` は
+    /// peer 認証の拒否の記録先（PLUG-12・SEC-4）。中継か「作れなかった」の 2 値で、`FileAuditSink` は
     /// 渡せない（往復の後に多スレッドの呼び出し側から書くため。[`AuditPeerAuthObserver`]）。
     pub peer_audit: PeerAuditTarget,
     /// 入口・一覧の読み込み・往復の成功 / 失敗と所要時間の記録先（REPAIR-4）。
@@ -85,7 +84,7 @@ pub enum BackendOpenErrorKind {
     NotInstalled,
     /// 許可済みハッシュ一覧が読めない・信頼できない・不正。
     AllowlistUnavailable,
-    /// 候補のスコープに許可済みハッシュ一覧が無く、ハッシュの照合で拒否した（#2231 の決定 (5)(10)・#4705）。
+    /// 候補のスコープに許可済みハッシュ一覧が無く、ハッシュの照合で拒否した（#2231 の決定 (5)(10)）。
     AllowlistMissing,
     /// 所有者・モード・祖先・ハッシュの検証で拒否した。
     Untrusted,
@@ -173,7 +172,7 @@ pub struct BackendOpenError {
 
 impl BackendOpenError {
     /// 発見の走査・レジストリの作成の失敗。コードは走査の失敗のコード（読めない探索先は `PermissionDenied`、
-    /// 上限超過は `FailedPrecondition`、その他は `Internal`）を保つ（cli の終了コードを発見の原因で分ける。#4705）。
+    /// 上限超過は `FailedPrecondition`、その他は `Internal`）を保つ（cli の終了コードを発見の原因で分ける）。
     pub fn discovery_failed(code: ErrorCode) -> Self {
         Self {
             kind: BackendOpenErrorKind::DiscoveryFailed,
@@ -239,7 +238,7 @@ pub const BACKEND_PROBE_OP_NAME: &str = "plugin_backend_probe";
 ///
 /// 一覧は呼び出しごとに読み、キャッシュしない（CORE-1・#2231 の決定 (8)）。同名候補の shadowed へは
 /// 自動フォールバックしない（レジストリの契約どおり）。start の段階 1 の扱い・stop / wait_exit を短い
-/// 往復に分ける形（#4692）は [`PluginContainerRuntime`] のまま。
+/// 往復に分ける形は [`PluginContainerRuntime`] のまま。
 pub fn open_backend_runtime(
     kind: BackendKind,
     options: BackendOpenOptions<'_>,
@@ -267,7 +266,7 @@ fn open_unrecorded(
     }
     let report = discover_default_with_options(&options.discovery)
         .map_err(|e| BackendOpenError::discovery_failed(e.code()))?;
-    // 警告の出力失敗は本来の結果を隠さないよう無視する（cli の従来の扱いと同じ）。
+    // 警告の出力失敗は本来の結果を隠さないよう無視する（cli の扱いと同じ）。
     let _ = write_path_warnings(&report, options.warnings);
     let registry = report
         .registry_without_path()
@@ -287,7 +286,7 @@ fn open_unrecorded(
         .map_err(|r| kind_for_rejection(r.error.kind(), lists.for_scope(candidate.origin())))?;
     let target = verified.into_launch_target().map_err(|_| K::LaunchFailed)?;
     // socket パスの長さは往復のたびに、その回の名前で plugin の `call_once_inner` が bind の前に確かめる
-    // （`sun_path` 超えは `FailedPrecondition` になり probe で `LaunchFailed`。#4705）。
+    // （`sun_path` 超えは `FailedPrecondition` になり probe で `LaunchFailed`）。
     let dir = RuntimeDir::from_env().map_err(|_| K::LaunchFailed)?;
     let spec = PluginLaunchSpec::new(target, Vec::new(), dir.path().to_path_buf())
         .map_err(|_| K::LaunchFailed)?;
@@ -301,7 +300,7 @@ fn open_unrecorded(
     )))
 }
 
-/// 開いたランタイムへ死活確認（`ping`）を 1 往復させ、失敗を入口の種別へ写す（4.10・#4705）。
+/// 開いたランタイムへ死活確認（`ping`）を 1 往復させ、失敗を入口の種別へ写す（4.10）。
 ///
 /// 都度起動（設計 4.4 の段階 1）では [`open_backend_runtime`] は spawn せず、plugin の起動・接続・peer 認証は
 /// 最初の往復で初めて起きる。cli はこの関数で起動できるかを確かめてから段階 1 の固定の失敗を返す。
@@ -315,7 +314,7 @@ fn open_unrecorded(
 /// 成功 / 失敗と所要時間を書き、失敗なら内訳を 1 件足す。
 ///
 /// 都度起動の socket パスがその回の名前で `sun_path` を超えるときは、plugin が bind・spawn の前に
-/// `FailedPrecondition` を返すため `LaunchFailed` になる（フレームの違反の `DataLoss` とは分かれる。#4705）。
+/// `FailedPrecondition` を返すため `LaunchFailed` になる（フレームの違反の `DataLoss` とは分かれる）。
 pub fn probe_backend_runtime<X: FrameExchange>(
     runtime: &PluginContainerRuntime<X>,
     recorder: &OpRecorder,
@@ -368,7 +367,7 @@ fn kind_for_rejection(
 mod tests {
     use super::*;
 
-    /// PLUG-11・#4684: 固定文言にパスの区切り・plugin 名・接頭辞が現れず、内訳の操作名が一覧と一致する。
+    /// PLUG-11: 固定文言にパスの区切り・plugin 名・接頭辞が現れず、内訳の操作名が一覧と一致する。
     #[test]
     fn plug11_4684_messages_are_fixed_and_op_names_are_listed() {
         for k in BackendOpenErrorKind::ALL {
@@ -389,7 +388,7 @@ mod tests {
         assert_eq!(BackendKind::Macos.plugin_name(), "macos");
     }
 
-    /// PLUG-11・REPAIR-12・#4705: 発見の失敗だけが走査のコードを保ち、他の種別のコードは種別の表のまま。
+    /// PLUG-11・REPAIR-12: 発見の失敗だけが走査のコードを保ち、他の種別のコードは種別の表のまま。
     #[test]
     fn plug11_4705_error_code_keeps_discovery_cause() {
         for kind in BackendOpenErrorKind::ALL {
@@ -411,7 +410,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・#2231 の決定 (5)(10)・#4705: 拒否の種別と一覧の有無から入口の種別への写像。`HashMismatch` だけが
+    /// PLUG-11・#2231 の決定 (5)(10): 拒否の種別と一覧の有無から入口の種別への写像。`HashMismatch` だけが
     /// 一覧の有無で分かれ、`VerificationMethodNotImplemented` は候補の拒否（`Untrusted`）に倒す。
     #[test]
     fn plug11_4705_rejection_mapping_is_exact() {
@@ -439,7 +438,7 @@ mod tests {
         }
     }
 
-    /// PLUG-1・#4684: Windows とその他のホストは発見もせず `UnsupportedHost` を返し、内訳が残る（4.9）。
+    /// PLUG-1: Windows とその他のホストは発見もせず `UnsupportedHost` を返し、内訳が残る（4.9）。
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn plug1_4684_unsupported_host_does_not_discover() {

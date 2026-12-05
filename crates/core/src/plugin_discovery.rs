@@ -2,11 +2,11 @@
 //!
 //! # 役割と呼び出し元
 //!
-//! core が plugin バイナリを発見・登録する機構（TASK-109）の最初の 1 片。既定の管理ディレクトリ
+//! core が plugin バイナリを発見・登録する機構（TASK-109）の入口。既定の管理ディレクトリ
 //! （system / user）を走査し、`fandhe-container-plugin-*` の命名規約に合うファイルを **候補**
-//! として列挙するだけを担う。TASK-109.2（#254）で `PATH` 探索の opt-in と警告ログを加えた。
-//! 後続のレジストリと同名候補の優先順位・登録（#255・TASK-109.3。[`registry`] 子モジュールで実装済み）、
-//! 信頼性検証（TASK-122・PLUG-11）が本モジュールの戻り値を入力に使う。`fandhe-container-plugin`（境界機構）には依存しない。
+//! として列挙するだけを担う（`PATH` 探索の opt-in と警告ログを含む。TASK-109.2）。
+//! レジストリ（同名候補の優先順位・登録。TASK-109.3。[`registry`] 子モジュール）と信頼性検証
+//! （TASK-122・PLUG-11）が戻り値を入力に使う。`fandhe-container-plugin`（境界機構）には依存しない。
 //!
 //! # 契約
 //!
@@ -15,38 +15,34 @@
 //!   [`crate::plugin_trust`]〔TASK-122.1〕が担う）
 //! - 走査から検証・登録までの間にファイルは差し替わり得る（TOCTOU）。登録側は検証時に
 //!   再 stat・ハッシュ照合する前提で、本モジュールの結果を信頼の根拠にしない
-//! - symlink は辿らず [`PluginFileKind::Symlink`] として記録する。実体への検証は TASK-122 の責務
-//! - ファイルの中身は読まず、実行ビットも見ない
+//! - symlink は辿らず [`PluginFileKind::Symlink`] として記録する。実体への検証は TASK-122 の責務。
+//!   ファイルの中身は読まず、実行ビットも見ない
 //! - `PATH` は既定で探索しない。環境変数 [`PATH_SEARCH_ENV`]`=1` または呼び出し側が渡す
 //!   [`PathSearchPolicy::Enabled`] の opt-in があるときだけ探索し、`PATH` 上で見つけた候補 1 件
 //!   ごとに警告ログ 1 行を出す（[`PathSearchWarning`]）。**`PATH` 由来の候補は登録しない**
-//!   （#2231 の決定 (7)・#4671。登録側は [`DiscoveryReport::registry_without_path`] でレジストリを作り、
-//!   `PluginDirKind::Path` の候補を除く。警告は報告に残る。レジストリ〔#255〕自体は origin を区別しない。
-//!   残った候補はスコープごとの一覧〔[`ScopedAllowlists`]〕で照合する。設計は
-//!   `docs/design/plugin-hash-allowlist.md`）
-//! - CLI フラグ（opt-in の CLI 側入口）の配線は CLI 実装（TASK-79）で行う。未実装（REPAIR-3）。
-//!   CLI は `PathSearchPolicy::Enabled` を [`DiscoveryOptions`] 経由で渡す想定
+//!   （#2231 の決定 (7)。登録側は [`DiscoveryReport::registry_without_path`] でレジストリを作り、
+//!   `PluginDirKind::Path` の候補を除く。警告は報告に残る。残った候補はスコープごとの一覧
+//!   〔[`ScopedAllowlists`]〕で照合する。設計は `docs/design/plugin-hash-allowlist.md`）。
+//!   CLI は macOS・Windows で `--plugin-path-search` のとき `PathSearchPolicy::Enabled` を
+//!   [`DiscoveryOptions`] 経由で渡す（TASK-79・REPAIR-3）
 //! - 探索先ディレクトリが存在しない場合はエラーにせず候補なしとする。それ以外の I/O エラーは
-//!   握りつぶさず返す（fail-closed）
-//! - system と user に同名があれば両方返す。優先順位・重複解決は [`registry`] の責務
-//! - 許可済みハッシュ一覧の既定の置き場所（[`default_allowlist_paths`]。#4669・I2）は各探索先の直下の
-//!   [`ALLOWLIST_FILE_NAME`]。固定パスのみで上書きの経路は無い（#2231 の決定 (1)・(3)）。読み込みは `plugin_trust::load_allowlist`（I3・#4670）
+//!   握りつぶさず返す（fail-closed）。system と user に同名があれば両方返し、優先順位・重複解決は
+//!   [`registry`] の責務（レジストリ自体は origin を区別しない）
+//! - 許可済みハッシュ一覧の既定の置き場所（[`default_allowlist_paths`]。I2）は各探索先の直下の
+//!   [`ALLOWLIST_FILE_NAME`]。固定パスのみで上書きの経路は無い（#2231 の決定 (1)・(3)）
 //!
 //! # 対応 OS
 //!
 //! - Linux: system は `/usr/libexec/fandhe-container/plugins`、user は XDG Base Directory の
 //!   `<XDG_DATA_HOME>/fandhe-container/plugins`、未設定なら
 //!   `<HOME>/.local/share/fandhe-container/plugins`
-//! - macOS（#1539 のオーナー判断 2026-10-12・#1863）: system は
-//!   `/usr/local/libexec/fandhe-container/plugins`、user は絶対パスの `XDG_DATA_HOME` があれば
-//!   `<XDG_DATA_HOME>/fandhe-container/plugins`、無ければ絶対パスの `HOME` から
-//!   `<HOME>/Library/Application Support/fandhe-container/plugins`。信頼性検証は実装済み
-//!   （#1865。所有者・モード・全祖先・symlink 実体・拡張 ACL。`plugin_trust`）。ただし許可済みハッシュ一覧が
-//!   未配線で空のため全件拒否となり（#2231）、探索先を返しても現状は plugin が登録されない（fail-closed）。
-//!   `/usr/local` がグループ書き込み可の環境（古い Homebrew 等）では祖先検査で `GroupOrOtherWritable` により
-//!   拒否される。実機での権限の実態は未確認で、確認先は #1628 の環境。PLUG-11 の macOS の規則は
-//!   2026-10-12 の決定（#1539）で spec に入っている
-//! - Windows（#1415・#1539）: Windows ホストでは plugin の発見も信頼性検証も行わないため空の
+//! - macOS（#1539 のオーナー判断）: system は `/usr/local/libexec/fandhe-container/plugins`、
+//!   user は絶対パスの `XDG_DATA_HOME` があれば `<XDG_DATA_HOME>/fandhe-container/plugins`、無ければ絶対パスの
+//!   `HOME` から `<HOME>/Library/Application Support/fandhe-container/plugins`。信頼性検証は実装済み
+//!   （所有者・モード・全祖先・symlink 実体・拡張 ACL。`plugin_trust`）。`/usr/local` がグループ書き込み可の環境
+//!   （古い Homebrew 等）では祖先検査で `GroupOrOtherWritable` により拒否される。実機での権限の実態は未確認で、
+//!   確認先は #1628 の環境。PLUG-11 の macOS の規則は #1539 の決定で spec に入っている
+//! - Windows（#1415）: Windows ホストでは plugin の発見も信頼性検証も行わないため空の
 //!   探索先一覧を返す（エラーにしない。PLUG-11）
 //!
 //! 走査関数自体は 3 OS で動く。
@@ -115,7 +111,7 @@ pub enum PluginDirKind {
     System,
     /// ユーザー単位の管理ディレクトリ。
     User,
-    /// `PATH` 由来（opt-in 時のみ）。警告を出すだけで登録しない（PLUG-11・#2231 の決定 (7)・#4671。
+    /// `PATH` 由来（opt-in 時のみ）。警告を出すだけで登録しない（PLUG-11・#2231 の決定 (7)。
     /// [`DiscoveryReport::registry_without_path`] が除く。モジュール doc の契約を参照）。
     Path,
 }
@@ -261,10 +257,10 @@ fn resolve_default_dirs(
     dirs
 }
 
-/// macOS の既定探索先を組み立てる純粋関数（#1539 の決定 2026-10-12・#1863・PLUG-11）。
+/// macOS の既定探索先を組み立てる純粋関数（PLUG-11。#1539 の決定）。
 ///
 /// `resolve_default_dirs`（macOS 版）から呼ばれる。試験で Linux・Windows でも具体値を照合できるよう
-/// `test` でもコンパイルする。user の基点は `XDG_DATA_HOME` を優先する（#1539 の決定）。相対パス・
+/// `test` でもコンパイルする。user の基点は `XDG_DATA_HOME` を優先する。相対パス・
 /// 空文字の環境値は採用しない（カレントディレクトリ依存の探索を作らない）。
 #[cfg(any(target_os = "macos", test))]
 fn resolve_default_dirs_macos(
@@ -298,7 +294,7 @@ fn resolve_default_dirs(
     resolve_default_dirs_macos(xdg_data_home, home)
 }
 
-/// Windows ホストでは plugin の発見も信頼性検証も行わないため空を返す（#1415・#1539 の決定。PLUG-11）。
+/// Windows ホストでは plugin の発見も信頼性検証も行わないため空を返す（PLUG-11）。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn resolve_default_dirs(
     _xdg_data_home: Option<OsString>,
@@ -317,9 +313,9 @@ pub fn default_search_dirs() -> Vec<PluginSearchDir> {
 /// 名前に `fandhe-container-plugin-` の接頭辞が無いので、同じディレクトリの走査で候補にならない。
 pub const ALLOWLIST_FILE_NAME: &str = "allowed-sha256sums";
 
-/// スコープ（system / user）1 つ分の許可済みハッシュ一覧の既定の置き場所（PLUG-11・#4669）。
+/// スコープ（system / user）1 つ分の許可済みハッシュ一覧の既定の置き場所（PLUG-11）。
 ///
-/// 一覧の読み込み（I3・#4670）は `verify_plugin_dir(dir())?.verify_file(file_name())` で検証済み fd を
+/// 一覧の読み込み（I3）は `verify_plugin_dir(dir())?.verify_file(file_name())` で検証済み fd を
 /// 得る想定で、ディレクトリとファイル名を分けて持つ。パスは [`default_allowlist_paths`] だけが作り、
 /// 呼び出し側の入力で差し替える経路を持たない（#2231 の決定 (3)）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,11 +356,11 @@ fn allowlist_paths_for(dirs: Vec<PluginSearchDir>) -> Vec<PluginAllowlistPath> {
         .collect()
 }
 
-/// 既定の許可済みハッシュ一覧の置き場所（system → user の順）を返す（PLUG-11・#4669）。
+/// 既定の許可済みハッシュ一覧の置き場所（system → user の順）を返す（PLUG-11）。
 ///
 /// [`default_search_dirs`] の各探索先の直下の [`ALLOWLIST_FILE_NAME`]。user の基準は探索先と同じく
 /// `XDG_DATA_HOME` / `HOME` だけで、一覧の場所を変えるフラグ・環境変数・`--root` は無い（#2231 の決定 (3)）。
-/// Windows・その他は探索先が空なので空を返す（#1415）。ファイルの有無は見ない。
+/// Windows・その他は探索先が空なので空を返す。ファイルの有無は見ない。
 pub fn default_allowlist_paths() -> Vec<PluginAllowlistPath> {
     allowlist_paths_for(default_search_dirs())
 }
@@ -523,7 +519,7 @@ pub struct PathSearchWarning {
 }
 
 impl PathSearchWarning {
-    /// 試験専用: 任意の名前・パスで警告を組む（ERR-4 の横断照合〔#3122〕が、敵対的なパスを
+    /// 試験専用: 任意の名前・パスで警告を組む（ERR-4 の横断照合が、敵対的なパスを
     /// 実際の書き出し口 [`Self::write_line`] へ通すため。製品の rlib には入らない）。
     #[cfg(test)]
     pub(crate) fn for_test(name: &str, path: PathBuf) -> Self {
@@ -548,7 +544,7 @@ impl PathSearchWarning {
     /// `path` は表示を乱す文字（制御・書式・行区切り）を空白へ置換し 4096 バイトで打ち切ってから
     /// エスケープするため、改行・双方向制御による行の偽造や表示順の偽装、無制限の出力を防ぐ
     /// （ERR-1・PLUG-11・SEC-4）。打ち切ったときだけ本体の末尾に `"truncated":true` が付く
-    /// （打ち切らない行にはキーを出さない。#3114 の判断 (c)・REPAIR-4）。`name` は
+    /// （打ち切らない行にはキーを出さない。REPAIR-4）。`name` は
     /// `plugin_name_from_file_name` が 64 バイト以下の `[a-z0-9-]` に限るためサニタイズしない。
     /// 行長は `path` が 4096 バイトすべて `"`・`\` でもエスケープ後に約 8 KiB で、
     /// `MAX_LOG_LINE_BYTES`（32 KiB）に収まる。符号化できなければ何も書かず `InvalidData` を返す。
@@ -623,7 +619,7 @@ impl DiscoveryReport {
 /// 管理ディレクトリに加え、opt-in 時のみ `path_value`（`PATH` 環境変数値）も走査する。
 ///
 /// `Disabled` では `path_value` を解釈も走査もしない。`Enabled` では `PATH` 由来の候補
-/// （`origin == Path`）1 件につき警告を 1 件作る。名前一致のみでは登録しない（TASK-122・#255）。
+/// （`origin == Path`）1 件につき警告を 1 件作る。名前一致のみでは登録しない（TASK-122）。
 pub fn discover_with_options(
     managed_dirs: &[PluginSearchDir],
     path_value: Option<&OsStr>,
@@ -706,7 +702,7 @@ fn discover_default_with_env(
 
 /// `PATH` 警告を 1 件 1 行で書く。呼び出し側（CLI 等）が stderr を渡す（core は直接書かない）。
 /// 警告は候補ごとに 1 行ずつ、エラー行より先に出す。opt-in 時は先行する警告行があり、エラー行は
-/// 最終行になる（呼び出し側が警告を先に書き、エラー行を最後に書く契約。ERR-1・PLUG-11・#3119）。
+/// 最終行になる（呼び出し側が警告を先に書き、エラー行を最後に書く契約。ERR-1・PLUG-11）。
 pub fn write_path_warnings(report: &DiscoveryReport, out: &mut dyn Write) -> std::io::Result<()> {
     report
         .path_warnings
@@ -964,7 +960,7 @@ mod tests {
         );
     }
 
-    /// Windows ホストでは plugin を発見しないため空（#1415・#1539。PLUG-11）。PR の CI では走らず、
+    /// Windows ホストでは plugin を発見しないため空（PLUG-11）。PR の CI では走らず、
     /// main の platform-ci と dispatch の Windows leg で走る。
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
@@ -1060,7 +1056,7 @@ mod tests {
         );
     }
 
-    /// Windows・その他は一覧の置き場所も空（#1415。PLUG-11）。main の platform-ci の Windows leg で走る。
+    /// Windows・その他は一覧の置き場所も空（PLUG-11）。main の platform-ci の Windows leg で走る。
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn plug11_4669_allowlist_paths_are_empty_on_windows() {
@@ -1188,7 +1184,7 @@ mod tests {
 
     #[test]
     fn plug11_total_candidates_are_capped() {
-        // 排他作成の `ScratchDir` の子を使う（#3434・REPAIR-12）。
+        // 排他作成の `ScratchDir` の子を使う（REPAIR-12）。
         let (_scratch, root) = crate::test_support::scratch_child("fandhe-cap", "d");
         let mut out = Vec::new();
         let dir = PluginSearchDir::new(PluginDirKind::Path, root.clone());

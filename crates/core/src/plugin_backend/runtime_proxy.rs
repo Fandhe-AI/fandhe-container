@@ -1,5 +1,5 @@
 //! `ContainerRuntime` を plugin 境界へ転送する proxy と、`PluginSession` の包み（PLUG-1・PLUG-4・
-//! REPAIR-3・REPAIR-5・ERR-1・SEC-1・#4664）。
+//! REPAIR-3・REPAIR-5・ERR-1・SEC-1）。
 //!
 //! 設計は docs/design/plugin-backend-wiring.md 4.3（案 A の DTO・ID の検証・エラーの写像）。呼び出し側
 //! （W4 の入口・CLI の非 Linux 経路）は [`PluginContainerRuntime`] を `Box<dyn ContainerRuntime>` として
@@ -27,7 +27,7 @@ use crate::traits::{
     StartRequest, StateRequest, StopRequest, TraitError, WaitExitRequest,
 };
 
-/// バックエンド plugin へ各操作を転送する `ContainerRuntime` の実装（`plugin` feature。#4664）。
+/// バックエンド plugin へ各操作を転送する `ContainerRuntime` の実装（`plugin` feature）。
 ///
 /// - 1 つのセッションを `Mutex` で包み、複数スレッドからの呼び出しを 1 往復ずつ直列にする
 /// - 応答の種別が操作と合わない・id が要求と違う・状態と pid / exit_code の組が表せない（created・running
@@ -42,9 +42,9 @@ use crate::traits::{
 ///
 /// start は往復せず固定の `FailedPrecondition` を返す（入出力・ログの受け渡しの設計が済むまで。
 /// plugin-backend-wiring.md 4.3）。create は core の `CreateRequest` が instance を持たないため
-/// `instance: null` で送る。stop は plugin の stop RPC を使わず kill・state の往復に分ける（W9・#4692）。
+/// `instance: null` で送る。stop は plugin の stop RPC を使わず kill・state の往復に分ける（W9）。
 /// wait_exit はトレイトの既定と同じ state RPC の照会の繰り返しで、セッションのロックの取得待ちにも期限と
-/// 取り消しを効かせる（W9・#4692。docs/design/plugin-backend-wiring.md 4.5）。期限
+/// 取り消しを効かせる（W9。docs/design/plugin-backend-wiring.md 4.5）。期限
 /// （[`WaitExitRequest::timeout`]）を 1 往復に載せないので、どの往復の期限もセッションの値（10 秒以内）の
 /// まま。往復は始めたら止められないため、期限と取り消しは往復の合間とロックの取得待ちの間（10 ミリ秒刻み）に
 /// 確かめ、戻りは自分の state 1 往復分（往復の期限と後片付け〔都度起動の子の終了待ち 5 秒・回収 2 秒・stderr
@@ -107,7 +107,7 @@ fn any_state(_: ContainerState) -> bool {
 }
 
 /// 受け側（core の `ContainerRuntime` を背に持つ plugin）が kill の DTO を core の要求へ写す
-/// （[`PluginContainerRuntime`] の kill の逆。PLUG-1・SUP-9・#5010）。
+/// （[`PluginContainerRuntime`] の kill の逆。PLUG-1・SUP-9）。
 ///
 /// ワイヤーでは `all_processes` と `stop_intent: true` の組も復号できるため、受け手は kill の副作用
 /// （シグナルの送信・状態の変更）より前にこの変換を通す。意図つきは [`KillRequest::with_stop_intent`] を
@@ -150,7 +150,7 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
     }
 
     /// [`Self::ping`] の `TraitError` へ写す前の形（入口の probe が `DataLoss` と plugin の `Internal` を
-    /// 分けるため。`trait_error_from_plugin` はどちらも `Internal` にする。#4705）。
+    /// 分けるため。`trait_error_from_plugin` はどちらも `Internal` にする）。
     pub(crate) fn ping_unmapped(&self) -> Result<(), PluginError> {
         let mut session = self.session.lock().map_err(|_| {
             PluginError::new(
@@ -185,7 +185,7 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
     /// 待ち（wait_exit・stop の照会）の往復のためにセッションのロックを取る。他スレッドが握っている間は
     /// 取り消しの刻み（10 ミリ秒）ごとに取り直し、取り消しなら `Unavailable`、期限を過ぎたら `None`
     /// （往復しない）を返す。取れたら送る前に取り消しを、待ったうえで取れたときは期限ももう一度確かめる
-    /// （REPAIR-5・#4692）。
+    /// （REPAIR-5）。
     fn lock_for_wait(
         &self,
         req: &WaitExitRequest<'_>,
@@ -219,7 +219,7 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
     }
 
     /// state の照会を stopped・期限・取り消しまで繰り返す（wait_exit と stop の照会が共有する。
-    /// 照会の期限切れ〔ロックの取得待ちの期限切れを含む〕は `Ok(None)`。W9・#4692）。
+    /// 照会の期限切れ〔ロックの取得待ちの期限切れを含む〕は `Ok(None)`。W9）。
     fn poll_until_stopped(
         &self,
         req: &WaitExitRequest<'_>,
@@ -318,7 +318,7 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
         self.status(RuntimeRequest::Kill(body), req.id(), any_state)
     }
 
-    /// stop を短い往復に分ける（W9・#4692。PLUG-1・REPAIR-5。docs/design/plugin-backend-wiring.md 4.5）。
+    /// stop を短い往復に分ける（W9。PLUG-1・REPAIR-5。docs/design/plugin-backend-wiring.md 4.5）。
     ///
     /// 1. [`StopRequest::signal`] の kill RPC を 1 回送る。応答が stopped ならそれを返す
     /// 2. 猶予（[`StopRequest::grace`]）を期限に、state RPC で [`WaitExitRequest`] の既定の間隔
@@ -381,7 +381,7 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
         self.status(RuntimeRequest::State(body), req.id(), any_state)
     }
 
-    /// 既定と同じ state の照会の繰り返しで、ロックの取得待ちにも期限と取り消しを効かせる（W9・#4692。
+    /// 既定と同じ state の照会の繰り返しで、ロックの取得待ちにも期限と取り消しを効かせる（W9。
     /// REPAIR-5。型の doc を参照）。
     fn wait_exit(&self, req: &WaitExitRequest<'_>) -> Result<ContainerStatus, TraitError> {
         self.poll_until_stopped(req)?
@@ -389,19 +389,19 @@ impl<X: FrameExchange + Send> ContainerRuntime for PluginContainerRuntime<X> {
     }
 }
 
-/// `PluginSession` を [`FrameExchange`] として包む（#4664）。値の drop で常駐の子を kill・回収する。
+/// `PluginSession` を [`FrameExchange`] として包む。値の drop で常駐の子を kill・回収する。
 ///
 /// 往復ごとの記録は起動 API の observer（`PluginSession::call_observed` の `PluginCallRecord`）を受け、
 /// その操作名（都度起動は `plugin.call_once`）の成否と所要時間として `recorder` へ 1 往復 1 件入れる
-/// （設計 4.7・#1322・REPAIR-4・#4690）。成功・plugin の起動や接続の失敗・期限切れのどれでも 1 件で、
+/// （設計 4.7・REPAIR-4）。成功・plugin の起動や接続の失敗・期限切れのどれでも 1 件で、
 /// エラーコード別の名前は作らない（種類数の上限 `MAX_TRACKED_OPS` を使い切らないため。失敗の内訳は
 /// [`RuntimeRpcSession`] の記録が持つ）。記録の失敗（種類数の上限など）は往復の結果を変えず、
 /// `dropped_records` に数えられるだけ。stderr へは出さない。
 /// peer 認証の拒否は受付の中では `audit` の箱に積むだけで、往復が戻った後に
-/// `flush` で記録先へ送る（PLUG-12・SEC-4・#4689。待たない・上限つき・戻った後に書く）。
+/// `flush` で記録先へ送る（PLUG-12・SEC-4。待たない・上限つき・戻った後に書く）。
 ///
 /// Linux の常駐の子はセッションを開いたスレッドの終了で SIGKILL される（`PluginSession::start` の
-/// スレッド寿命の契約。#1514・PLUG-7）。呼び出し側はそのスレッドを往復の間生かしておく。
+/// スレッド寿命の契約。PLUG-7）。呼び出し側はそのスレッドを往復の間生かしておく。
 pub struct SessionExchange {
     session: PluginSession,
     audit: AuditPeerAuthObserver,
@@ -434,7 +434,7 @@ impl SessionExchange {
 /// unix の往復の `Unimplemented`（フレームの版の不一致）と `InvalidArgument`（長さの超過・本体長の
 /// 不一致）を `DataLoss` へ読み替え、[`RuntimeRpcSession`] がフレーム層の違反として区別できるようにする。
 ///
-/// 都度起動の socket パスの不正は plugin が `FailedPrecondition` で返すため、ここでは読み替えない（#4705）。
+/// 都度起動の socket パスの不正は plugin が `FailedPrecondition` で返すため、ここでは読み替えない。
 /// 非 unix の `PluginSession` は往復自体が `Unimplemented` のため読み替えない。
 fn frame_violation_as_data_loss(error: PluginError) -> PluginError {
     let frame_violation = matches!(
@@ -451,7 +451,7 @@ fn frame_violation_as_data_loss(error: PluginError) -> PluginError {
     }
 }
 
-/// 起動 API の 1 往復の記録を操作名（`plugin.call_once` 等）の成否と所要時間として入れる（REPAIR-4・#4690）。
+/// 起動 API の 1 往復の記録を操作名（`plugin.call_once` 等）の成否と所要時間として入れる（REPAIR-4）。
 /// 操作名の検証の失敗・記録の失敗は捨てる（往復の結果を変えない。上限は `dropped_records` が数える）。
 fn record_plugin_call(recorder: &OpRecorder, record: &PluginCallRecord) {
     record_call(recorder, record.operation, record.success, record.elapsed);
@@ -587,7 +587,7 @@ mod tests {
     }
 
     /// PLUG-1・REPAIR-5: stop は kill の 1 往復で stopped を受けたらそこで返す。wait_exit は state の 1 往復で
-    /// stopped を受けたらそこで返す（#4692）。往復の順序の詳細は crates/core/tests/plugin_backend_proxy.rs。
+    /// stopped を受けたらそこで返す。往復の順序の詳細は crates/core/tests/plugin_backend_proxy.rs。
     #[test]
     fn plug1_4692_stop_and_wait_exit_return_on_first_stopped() {
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -617,7 +617,7 @@ mod tests {
         let _ = boxed;
     }
 
-    /// REPAIR-4・#4690: 往復の記録は操作名ごとに成否 1 件ずつ入る。名前の検証の失敗と種類数の上限は
+    /// REPAIR-4: 往復の記録は操作名ごとに成否 1 件ずつ入る。名前の検証の失敗と種類数の上限は
     /// 往復の結果に関わらず捨てられ、上限の分だけ `dropped_records` に数えられる。
     #[test]
     fn repair4_4690_record_call_counts_each_call_and_never_fails() {
@@ -654,7 +654,7 @@ mod tests {
         }
     }
 
-    /// PLUG-1・SUP-9・#5010: 受け側の kill の DTO → core の要求。意図は init だけで受け、
+    /// PLUG-1・SUP-9: 受け側の kill の DTO → core の要求。意図は init だけで受け、
     /// `all_processes` との組と `all_processes` の SIGKILL 以外は `InvalidArgument`。
     #[test]
     fn sup9_5010_kill_body_into_request() {

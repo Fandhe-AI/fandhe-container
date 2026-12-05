@@ -1,63 +1,24 @@
-//! UDS 上の長さ接頭辞フレームの送受信ループ（plugin 側の共通実装。#3774。PLUG-1・PLUG-12・REPAIR-1・REPAIR-5）。
-//!
-//! plugin-macos（TASK-115.2・#386・TASK-115.5・#389）と plugin-microvm（TASK-117.1・#710・#3747）で重複
-//! していた受信ループを、#3773 のオーナー判断（案 a: 既存の本 crate へ置く。
-//! <https://github.com/Fandhe-AI/fandhe-container/issues/3773#issuecomment-6595749900>）に従って移した。
-//! 切り替え済みは plugin-microvm と plugin-windows（#3776）。plugin-macos は #3775 で扱う。
-//! Windows 版だけが持っていた `handle_with_stop`・受信途中の停止・停止フラグで中断できる送信・
-//! 代替受信の短い期限は、既定を従来の挙動にした拡張として本モジュールへ取り込んだ
-//! （[`RequestHandler::handle_with_stop`] の既定実装と [`ShutdownPolicy`]。非破壊）。
+//! UDS 上の長さ接頭辞フレームの送受信ループ（plugin 側の共通実装。PLUG-1・PLUG-12・REPAIR-1・REPAIR-5）。
 //!
 //! 各 plugin の `main.rs` が `UdsStream::connect` で core の listener へ接続した後、[`serve_until`]
-//! （停止の粒度を選ぶときは [`serve_until_with`]）を呼ぶ。
-//! core は `UdsListener::bind` する側で本モジュールを使わず、plugin 側に bind / listen は持たない（PLUG-12）。
-//! 1 本の接続で要求を順次往復させる。
+//! （停止の粒度を選ぶときは [`serve_until_with`]）を呼び、1 本の接続で要求を順次往復させる。
+//! core は bind する側で本モジュールを使わず、plugin 側に bind / listen は持たない（PLUG-12）。
 //!
-//! # アイドル待ちの 2 段階受信
-//! `UdsStream::read_frame` の失敗（`Timeout` 含む）は接続を使用不可にするため、要求間隔が長い常駐モードの
-//! アイドル待ちには使えない。そこで生の `Read` で [`IDLE_POLL`] 周期のポーリングを行い、
-//! 最初の 1 バイトが届いた時点からフレーム全体の合計期限 [`FRAME_DEADLINE`] を課す（少量ずつ送る
-//! 引き延ばしへの対策。REPAIR-5）。ヘッダ検証（CRC・version・長さ上限）後に本体を小さな塊で確保し、
-//! 無制限の確保を避ける。アイドル中は相手の切断（EOF）で終了するため、孤児プロセスにならない。
-//!
-//! # エラー方針（fail-closed）
-//! 転送・フレーム不正、エンベロープ復号失敗、プロトコル違反（plugin へ届いた `Response` / `Error`）は
-//! 境界がずれうるため応答せず切断する（[`serve`] が `Err`）。妥当な要求でハンドラが失敗した場合のみ、
-//! 同じ `MessageId` の `Error` 応答を返して継続する。1 プロセス = 1 接続のため、不正フレームの影響は
-//! その接続に閉じる。
-//!
-//! # 未実装範囲（REPAIR-3）
-//! 本体型 `Vec<String>`（先頭要素が操作名）は spec 未規定の暫定契約で、plugin-windows・plugin-microvm が使う。
-//! 型つきの本体（W1 の `RuntimeRequest` / `RuntimeResponse`）は [`TypedRequestHandler`]・[`handle_typed_frame`]・
-//! [`serve_typed_until`] で扱い、plugin-macos が使う（#4691）。plugin-windows は起動役の補助への作り替え（#2230 の D2・
-//! #4672）で本経路を外れ、plugin-microvm の置換は未着手（docs/design/plugin-backend-wiring.md 4.9 で範囲外）。
-//! [`UnimplementedHandler`] は未結線時・テスト用の全操作 `UNIMPLEMENTED` ハンドラで、実運用の要求は
-//! 各 plugin の adapter が処理する。
-//!
-//! # シャットダウン（#3747。PLUG-1・REPAIR-5）
-//! 停止の粒度は [`ShutdownPolicy`] で選ぶ。検知の遅れは最大 [`IDLE_POLL`]。本モジュールは OS に依存せず
-//! cfg を持たない（SIGTERM を登録しない OS ではフラグが立たず、[`serve`] と同じく切断でだけ終わる）。
-//!
-//! - [`ShutdownPolicy::CompleteFrame`]（[`serve_until`] の既定。#3747）: 停止フラグはフレーム受信の先頭
-//!   （1 バイトも受けていない間）だけで確認し、立っていれば [`LoopExit::ShutdownRequested`] で抜ける。
-//!   受信途中のフレームは打ち切らず [`FRAME_DEADLINE`] 内で受け切って応答する（境界ずれを作らない）。
-//!   要求の処理中に届いたシグナルは、その応答の後の次の受信で検知する。
-//!   残余: フラグを見た後に届いた要求は read しないが、フラグが立つ直前の 1 回の read（最大 [`IDLE_POLL`]）の
-//!   間に届いたバイトは、そのフレームとして処理されうる。
-//! - [`ShutdownPolicy::DiscardInProgress`]（plugin-windows。TASK-116.5・#396・WIN-2）: 受信中（ヘッダ・本体の
-//!   途中を含む）も毎回の read の前に確認し、立っていれば受信途中のフレームを応答せず破棄して抜ける
-//!   （途中で止まった相手に [`FRAME_DEADLINE`] まで待たされ、終了時の後始末が猶予を超えるのを防ぐ）。
-//!   要求処理中に立った場合は [`RequestHandler::handle_with_stop`] でハンドラへ伝える。応答送信も
-//!   [`IDLE_POLL`] ごとに確認し、相手が読まず詰まっていても未送信分を破棄して抜ける。
-//!   破棄したら必ず [`LoopExit::ShutdownRequested`] で抜け、同じ接続で受信を続けない（境界ずれを作らない）。
-//!
-//! # PLUG-4 との関係
-//! core は既定 feature `plugin` で本 crate に依存するため、core の rlib は本変更で main と変わる。
-//! これは共有 crate の変更であり plugin の追加ではない（`make plug4-core-invariance` は plugin crate の
-//! 新規追加を判定対象とするため、本変更は対象外）。
-//!
-//! 対応 ID: PLUG-1・PLUG-4・PLUG-12・REPAIR-1・REPAIR-2・REPAIR-3・REPAIR-5・REPAIR-12。
-//! 単体試験の名前の元は plugin-microvm の `task117_1_*`（TASK-117.1・#710・#3747）。
+//! - アイドル待ち: `UdsStream::read_frame` の失敗は接続を使用不可にするため、生の `Read` で [`IDLE_POLL`]
+//!   周期にポーリングし、最初の 1 バイトから合計期限 [`FRAME_DEADLINE`] を課す（引き延ばし対策。REPAIR-5）。
+//!   ヘッダ検証後に本体を小さな塊で確保する。相手の切断（EOF）で終了するため孤児にならない。
+//! - エラー方針（fail-closed）: 転送・フレーム不正、エンベロープ復号失敗、プロトコル違反（plugin へ届いた
+//!   `Response` / `Error`）は境界がずれうるため応答せず切断する（[`serve`] が `Err`）。妥当な要求でハンドラが
+//!   失敗した場合のみ、同じ `MessageId` の `Error` 応答を返して継続する。
+//! - シャットダウン: 粒度は [`ShutdownPolicy`]、検知の遅れは最大 [`IDLE_POLL`]（OS 非依存・cfg なし）。
+//!   `CompleteFrame`（[`serve_until`] の既定）は停止フラグを受信の先頭だけで見て、受信途中のフレームは
+//!   [`FRAME_DEADLINE`] 内で受け切って応答する（フラグが立つ直前の 1 回の read 中に届いたバイトは処理されうる）。
+//!   `DiscardInProgress`（plugin-windows・WIN-2）は毎回の read の前と応答送信中も見て、受信途中のフレームを
+//!   応答せず破棄し [`LoopExit::ShutdownRequested`] で抜ける。処理中は [`RequestHandler::handle_with_stop`] へ伝える。
+//! - 未実装範囲（REPAIR-3）: 本体型 `Vec<String>`（先頭要素が操作名）は spec 未規定の暫定契約（plugin-windows・
+//!   plugin-microvm）。型つき本体は [`TypedRequestHandler`]・[`handle_typed_frame`]・[`serve_typed_until`]（plugin-macos）。
+//!   plugin-windows は起動役の補助への作り替えで本経路を外れた（#4672）。plugin-microvm の置換は未着手。
+//! - 対応 ID: PLUG-4・REPAIR-2・REPAIR-12・TASK-115.2・TASK-115.5・TASK-116.5・TASK-117.1。
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};

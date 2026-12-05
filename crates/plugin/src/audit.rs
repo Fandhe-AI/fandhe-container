@@ -1,45 +1,23 @@
-//! peer 認証で拒否した接続の監査イベント（PLUG-12・SEC-4・TASK-124.5・#1388・MS-3）。
+//! peer 認証で拒否した接続の監査イベント（PLUG-12・SEC-4・TASK-124.5・MS-3）。
 //!
 //! `transport` の UDS accept / connect が peer credential（Linux は `SO_PEERCRED`、macOS は
 //! `getpeereid`）の照合で接続を拒否したとき、拒否 1 件につき [`PeerAuthRejection`] を 1 件、
 //! [`PeerAuthObserver`] へ同期通知する。呼び出し側へ返すエラー（UID 値を含まない固定文言）は変えず、
 //! 運用者向けの詳細（拒否理由・期待 UID・観測 peer UID・socket パス）はこのイベントにのみ載せる。
-//!
-//! peer 認証による拒否かどうかは、返るエラーのコード（`PermissionDenied` / `Internal` / `Unimplemented`。
-//! 他の原因とも共有する）でなく、本イベントの [`PeerAuthRejectReason`] で判別する。起動経路（`lifecycle` の
-//! 都度起動 / 常駐の起動）の受付は UID・pid の不一致を切断して待ち受けを続けるため、1 回の呼び出しで
-//! 拒否 1 件につき 1 件、最大でも `UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1 件のイベントが出る（#1861）。
-//!
-//! # 方式（`crates/io` の `ServerObserver` / `JsonLinesServerObserver` に揃える。A4）
-//! 観測フック trait・`#[non_exhaustive]` イベント・有界メモリの JSON Lines バッファ（あふれは集約）・
-//! `drain_lines` を `fandhe-container-io` と同じ語彙で再現する。io crate への依存や共有 crate は
-//! 作らない（依存・crate 境界の変更になるため。共有型が必要になった場合は設計判断として別途扱う）。
+//! 拒否かどうかは返るエラーのコード（他の原因と共有する）でなく [`PeerAuthRejectReason`] で判別する。
+//! 起動経路の受付は不一致を切断して待ち受けを続けるため、1 回の呼び出しで最大
+//! `UDS_ACCEPT_PEER_REJECTION_LIMIT` + 1 件のイベントが出る。
 //!
 //! # 契約
-//! - 通知は拒否判定の後に行い、戻り値を持たないため判定・返却エラーに影響しない（fail-closed 維持）。
-//! - 拒否した stream は通知より前に drop 済み（通知が遅くても拒否済み接続を保持しない）。
-//! - フックはブロックする I/O をしない（REPAIR-5）。イベントを黙って捨てない（SEC-4）。
-//!
-//! # 観測フックは必須（既定の出力先を持たない）
-//! peer 認証を行う公開経路（`UdsListener::accept`・`UdsStream::connect`・`lifecycle` の都度起動 /
-//! 常駐の起動・呼び出し）は、すべて呼び出し側から [`PeerAuthObserver`] を受け取る。フックなしで呼べる
-//! 入口と、黙って捨てる実装は公開しない。本 crate は stderr 等への出力経路（書き込みスレッド・キュー・
-//! flush）を持たない: イベントは拒否時に同期でフックへ渡り、出力・永続化は受け取った呼び出し側が行う
-//! （`crates/io` の `UdsServer::bind` が `ServerObserver` を必須引数にするのと同じ責務分担）。
-//! io は接続を保持する型（server / connection）がフックを所有するが、本 crate は 1 回の accept /
-//! connect / 呼び出しごとに `&mut dyn PeerAuthObserver` を引数で受ける。接続前に拒否が起きる
-//! `UdsStream::connect` には所有させる型が無く、全経路を同じ形に揃えるためである。
+//! - `crates/io` の `ServerObserver` / `JsonLinesServerObserver` と同じ語彙を再現する（io へ依存しない）。
+//! - 通知は拒否判定の後で、戻り値を持たない（判定・返却エラーに影響せず fail-closed 維持）。
+//! - 拒否した stream は通知より前に drop 済み。フックはブロックする I/O をしない（REPAIR-5）。
+//!   イベントを黙って捨てない（SEC-4）。フックは必須で既定の出力先を持たず、出力は呼び出し側が行う。
 //!
 //! # 範囲と未実装（REPAIR-3）
-//! 本 crate が担うのは「拒否 1 件につきイベント 1 件を呼び出し側のフックへ渡す」ところまでで、これを
-//! TASK-124.5 の「拒否 1 件ごとに監査イベントを 1 件記録」の定義とする。永続的な SEC-4 監査ログ
-//! （`crates/core` の監査ログ）への書き込みは core 側の責務で、本 crate では実装しない。長さ接頭辞フレームの経路は core の `plugin_backend::peer_audit` の中継（W5・#4689。#1869 の設計の 4.7、2026-11-13 に #2232 で承認）が書く。
-//! CRI の gRPC 経路（plugin-cri が受付側）は #2484 で配線済み: plugin-cri が自プロセス内の core の
-//! `ControlAuditRelay` → `FileAuditSink` へ拒否 1 件ごとに 1 件を書く（層 `plugin_peer`）。この配線は
-//! 本 crate の外にある。
-//! [`JsonLinesPeerAuthObserver`] は I/O をしない一時的なメモリバッファである。フックを渡した呼び出し側が
-//! [`JsonLinesPeerAuthObserver::drain_lines`] で回収して自分の出力先へ書かないまま終了すれば、イベントは
-//! 失われる（回収と永続化は呼び出し側の契約）。
+//! 本 crate は拒否 1 件につきイベント 1 件をフックへ渡すところまで（TASK-124.5 の定義）。永続的な SEC-4
+//! 監査ログへの書き込みは core 側（`plugin_backend::peer_audit`・plugin-cri の `ControlAuditRelay`）の責務。
+//! [`JsonLinesPeerAuthObserver`] は I/O をしないメモリバッファで、`drain_lines` で回収されなければ失われる。
 
 use crate::error::PluginErrorCode;
 use serde::Serialize;

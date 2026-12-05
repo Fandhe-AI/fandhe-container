@@ -1,36 +1,23 @@
-//! plugin 境界の長さ接頭辞フレーム（TASK-107.2・PLUG-2・PLUG-5・REPAIR-1・REPAIR-2・MS-3・#245）。
+//! plugin 境界の長さ接頭辞フレーム（TASK-107.2・PLUG-2・PLUG-5・REPAIR-1・REPAIR-2・MS-3）。
 //!
-//! core と plugin プロセスが UDS 上で交わす制御面メッセージを運ぶフレームの、固定長ヘッダ・
-//! トレーラ・チェックサムを「壊れた値を表現できない」型として定義する。ペイロード（serde_json）の
-//! 解釈は `message` モジュール（TASK-107.3・#247）、UDS の読み書き・タイムアウトは #248〜#250 の責務で、本モジュールは
-//! 純粋なデータ型のみを持ち I/O を行わない。
+//! core と plugin が UDS 上で交わす制御面メッセージを運ぶフレームの固定長ヘッダ・トレーラ・チェックサムを、
+//! 壊れた値を表現できない型として定義する。I/O は行わない（ペイロードの解釈は `message`。TASK-107.3）。
 //!
 //! # ワイヤーレイアウト（version 2。整数はすべてリトルエンディアン）
-//!
 //! ```text
 //! [version: u8][payload_len: u32][header_crc: u32] | [payload: N B] | [checksum: u32]
 //!  └────────────── ヘッダ 9 バイト ─────────────┘                    └ トレーラ 4 バイト ┘
 //! ```
-//!
 //! - `header_crc`: 先頭 5 バイト（`version`・`payload_len`）の CRC-32C。ヘッダ単体で検証でき、
 //!   化けた `payload_len` を信用した巨大確保・読み待ちを防ぐ。
-//! - `checksum`（トレーラ）: 「ヘッダ先頭 5 バイト ‖ ペイロード」の CRC-32C。`header_crc` を含む
-//!   ヘッダ全体を対象にしてはならない。CRC は `M ‖ CRC(M)` を処理した後のレジスタ状態が `M` に
-//!   よらず一定（residue）になるため、自己整合に作り直したヘッダへ差し替えてもトレーラが変わらず、
-//!   長さフィールドの破壊を検出できなくなる（`docs/design/io-protocol.md` の注意と同じ）。
-//! - 種別（kind）は持たない。メッセージ種別は JSON ペイロード側のタグで表す（`message` モジュール。#247）。
-//!   ヘッダへフィールドを足す場合は [`PROTOCOL_VERSION`] を上げる（REPAIR-3）。
-//!
-//! # 受信の想定手順（2 段階デコード。実際の読み取りは #248 以降で実装。REPAIR-3）
-//!
-//! 1. ヘッダ [`FRAME_HEADER_LEN`] バイトを読み、[`FrameHeader::from_bytes`] で検証する
-//!    （header_crc → version → 長さ上限の順。先に検証した項目が壊れていれば後続を信用しない）。
-//! 2. [`FrameHeader::body_len`] バイトだけ確保して読み、[`Frame::decode_body`] で検証する。
-//!
-//! # 信頼境界
-//!
-//! CRC-32C は偶発的破損の検出用で、改ざん耐性（真正性）はない。接続の保護は
-//! UDS の所有者・peer credential 検証（PLUG-12・TASK-123・124）に委ねる。
+//! - `checksum`（トレーラ）: 「ヘッダ先頭 5 バイト ‖ ペイロード」の CRC-32C。`header_crc` を含むヘッダ全体を
+//!   対象にしてはならない（CRC は `M ‖ CRC(M)` の residue が `M` によらず一定で、自己整合に作り直した
+//!   ヘッダへ差し替えても検出できない。`docs/design/io-protocol.md` と同じ）。
+//! - 種別（kind）は持たない（JSON ペイロードのタグ）。ヘッダへ足す場合は [`PROTOCOL_VERSION`] を上げる（REPAIR-3）。
+//! - 受信は 2 段階: [`FrameHeader::from_bytes`] が [`FRAME_HEADER_LEN`] バイトを検証（header_crc → version →
+//!   長さ上限の順）→ [`FrameHeader::body_len`] だけ確保して読み [`Frame::decode_body`] で検証する。
+//! - 信頼境界: CRC-32C は偶発的破損の検出用で真正性はない。接続の保護は UDS の所有者・peer credential
+//!   検証（PLUG-12・TASK-123・124）に委ねる。
 
 use std::fmt;
 
@@ -39,8 +26,8 @@ use crate::error::{PluginError, PluginErrorCode};
 
 /// 現行のフレーム版数。版ずれはフレームごとに検出し、ネゴシエーションは行わない。
 ///
-/// 2 はペイロードの本体を型つきのランタイム DTO（[`crate::runtime_rpc`]）にした版（#4662・#2232 の W1・
-/// docs/design/plugin-backend-wiring.md 4.3）。ヘッダのレイアウトは 1 と同じで、1 の相手とはヘッダ検証で
+/// 2 はペイロードの本体を型つきのランタイム DTO（[`crate::runtime_rpc`]）にした版
+/// （docs/design/plugin-backend-wiring.md 4.3）。ヘッダのレイアウトは 1 と同じで、1 の相手とはヘッダ検証で
 /// `Unimplemented` になる（暫定の `Vec<String>` 本体を黙って誤読しない。PLUG-2・REPAIR-2）。
 /// 既存の plugin（macOS・Windows・microVM）は W7 で切り替えるまで版 2 のヘッダで `Vec<String>` を運ぶ。
 pub const PROTOCOL_VERSION: u8 = 2;

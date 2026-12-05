@@ -1,39 +1,28 @@
-//! fd の生成と子の spawn を crate 内で直列化するゲート（PLUG-7・REPAIR-5・SEC-1。#3139）。
+//! fd の生成と子の spawn を crate 内で直列化するゲート（PLUG-7・REPAIR-5・SEC-1）。
 //!
 //! # 守る窓
-//! macOS の Rust std は `UnixStream::pair`・`io::pipe`・`UnixListener::bind`（`socket`）・`accept` で
-//! close-on-exec を原子的に立てない。`socketpair(2)` / `pipe(2)` / `socket(2)` / `accept(2)` の後に、fd ごとに
-//! 別の `ioctl(FIOCLEX)` で立てる（toolchain `rustc 1.99.0 (b940084d7)` の
-//! `library/std/src/sys/net/connection/socket/unix.rs` の `Socket::new_pair` L135〜L139・`Socket::new` L95〜L98・
-//! `Socket::accept` L266〜L269、`sys/pipe/unix.rs` の `pipe` L34〜L39、`sys/fd/unix.rs` の `set_cloexec` L586〜L590）。
-//! 一方 macOS の `Command::spawn` は `posix_spawn` で `POSIX_SPAWN_CLOEXEC_DEFAULT` を付けず
-//! （`sys/process/unix/unix.rs` L730〜L759 の flags は SETPGROUP・SETSIGDEF・SETSID のみ）、fd の生成と spawn を
-//! 排他するロックも std に無い。この間に別スレッドが子を spawn すると、まだ close-on-exec の立っていない fd
-//! （plugin の stderr の書き込み端・停止用 pipe・listener・受理した接続）が無関係な子へ継承され、子が生きている間
-//! 保持され続ける（stderr の EOF が遅れ、別 plugin の listener を継承して接続を横取りしうる）。
-//! fork から exec までの一過性の保持（Linux にもある）とは別の窓である。
+//! macOS の Rust std は `UnixStream::pair`・`io::pipe`・`UnixListener::bind`・`accept` で close-on-exec を原子的に立てず、fd
+//! の生成後に別の `ioctl(FIOCLEX)` で立てる。一方 `Command::spawn` は `POSIX_SPAWN_CLOEXEC_DEFAULT` を付けず、fd の生成と
+//! spawn を排他するロックも std に無い。この間に別スレッドが子を spawn すると、close-on-exec の立っていない
+//! fd（plugin の stderr の書き込み端・停止用 pipe・listener・受理した接続）が無関係な子へ継承され、別 plugin の
+//! listener を継承して接続を横取りしうる。
 //!
 //! # 効く範囲
-//! - このゲートを通る生成（[`create_fds`]）と spawn（[`spawn`]）どうしは同時に起きない。生成どうしは並行できる。
-//!   unix の全 OS で同じ挙動にする（分岐を増やさない。REPAIR-1）。Linux の std は原子的に作るので実害はない。
-//! - 効かない範囲: 本 crate の外（core・cli 等）の `Command::spawn` との組。窓は std の内部にあり、
-//!   プロセス全体のロックが std に無いため crate 単独では塞げない。塞ぐ案の比較は #3139 を参照。
-//! - 効かない範囲（feature `grpc` と `connect_unix`。#3262）: macOS では次の fd 生成も close-on-exec が非原子で、
-//!   このゲートの外にある。tokio 1.53.3 / mio 1.2.4（`Cargo.lock` の固定版）の `accept`（`accept(2)` の後に
-//!   `fcntl(F_SETFD)`）と client connect（mio の `new_socket` が `socket(2)` の後に `fcntl`）、および
-//!   `sys::connect_unix` の macOS 分岐（`socket` の後に `fcntl`）。grpc の listener の bind は `transport` の
-//!   bind（ゲートの中）で作った fd を `F_DUPFD_CLOEXEC` で複製するので原子的で、対応済み。
-//!   載せない理由: これらを使うプロセス（plugin-cri・plugin-macos）に [`spawn`] を呼ぶ箇所が無く、載せても
-//!   排他する相手がいない。また [`create_fds`] はブロッキングな待ちを持つため、async の accept / connect の
-//!   poll の中に置くと tokio の worker を止める（REPAIR-5）。載せるには非ブロッキングの取得 API が要る。
-//!   見直す条件: 同じプロセスで grpc の accept / connect か `connect_unix` と [`spawn`] を併用する実装が
-//!   macOS に現れたとき。依存（tokio・mio）の版を更新したら該当箇所を再確認する。
-//!
-//! # 使い方の制約
-//! [`create_fds`] の中で [`spawn`] や再び [`create_fds`] を呼ばない（同じスレッドが読み取りロックを持ったまま
-//! 書き込みロックを待つとデッドロックする）。クロージャは短時間で戻る処理（1 回の syscall と設定）に限り、
-//! 期限のないブロッキング処理を入れない（REPAIR-5）。ゲートの取得待ちは呼び出し元の期限で打ち切る。ロックの poison は無視する（先行スレッドの panic で
-//! 以後の起動を恒久的に止めない）。
+//! - このゲートを通る生成（[`create_fds`]）と spawn（[`spawn`]）
+//!   どうしは同時に起きない（生成どうしは並行できる）。unix の全 OS で同じ挙動にする（REPAIR-1）。
+//! - 効かない範囲: 本 crate の外（core・cli 等）の `Command::spawn` との組。プロセス全体のロックが std に無いため
+//!   crate 単独では塞げない。
+//! - 効かない範囲（feature `grpc` と `connect_unix`）: macOS の tokio / mio の `accept` と client connect、`sys::connect_unix`
+//!   の分岐もゲートの外で非原子。grpc の listener の bind は `transport` の bind（ゲートの中）で作った fd を
+//!   `F_DUPFD_CLOEXEC` で複製するので原子的。
+//! - 載せない理由: これらを使うプロセス（plugin-cri・plugin-macos）に [`spawn`] を呼ぶ箇所が無い。また [`create_fds`]
+//!   はブロッキングな待ちを持つため async の poll の中に置くと tokio の worker を止める（REPAIR-5）。見直す条件:
+//!   同じプロセスで grpc の accept / connect か `connect_unix` と [`spawn`] を併用する実装が macOS に現れたとき。
+//! - 使い方の制約: [`create_fds`] の中で [`spawn`] や再び [`create_fds`]
+//!   を呼ばない（読み取りロックを持ったまま書き込みロックを待ちデッドロックする）。
+//!   クロージャは短時間で戻る処理（1 回の syscall と設定）に限り、
+//!   期限のないブロッキング処理を入れない（REPAIR-5）。ゲートの取得待ちは呼び出し元の期限で打ち切る。
+//!   ロックの poison は無視する。
 
 use std::io;
 use std::process::{Child, Command};

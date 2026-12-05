@@ -1,55 +1,28 @@
-//! plugin プロセスの常駐モード（PLUG-7・TASK-110.2・#259）。
+//! plugin プロセスの常駐モード（PLUG-7・TASK-110.2）。
 //!
-//! plugin プロセスを 1 回だけ起動し、確立した接続を保持したまま複数の要求を順次処理する。
-//! 呼び出し元は core の `plugin_backend`（#1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕。#4664・#4684。依存方向は `core -> plugin` のため、本モジュールは
-//! core の登録表を参照せず、検証済みの起動対象（fd）を持つ起動仕様 [`PluginLaunchSpec`] を受け取る。
-//! 起動仕様の型は都度起動モードと共用。モード選択 API は TASK-110.3 の `mode`。共用する終了待ち等の定数・型は中立な名前〔`PLUGIN_EXIT_TIMEOUT`・`PluginStderr`・`PluginTermination` など。#2608〕）。
+//! plugin を 1 回だけ起動し、確立した接続を保持したまま複数の要求を順次処理する。呼び出し元は core の
+//! `plugin_backend`（依存方向は `core -> plugin`）。検証済みの起動対象（fd）を持つ起動仕様
+//! [`PluginLaunchSpec`]（都度起動と共用。モード選択は `mode`・TASK-110.3）を受け取る。
 //!
-//! # 契約
-//!
-//! - 接続モデル: spawn 1 回 -> accept 1 回 -> listener を即 drop（socket を unlink）-> 保持した
-//!   [`UdsStream`] 上で要求 / 応答を順次往復する。接続後は socket が残らず、同一 UID の別プロセスが
-//!   割り込める入口を作らない（PLUG-12 の方針）。応答者は spawn した子の pid に限定する。
-//! - 順次性: [`ResidentPlugin::call`] は `&mut self` を取り、同時に 1 往復しか走らない（借用規則で保証）。
-//! - 期限（REPAIR-5）: 起動は [`ResidentStartTimeout`]、1 往復は呼び出しごとの [`RpcTimeout`]（送信と受信の
-//!   合計）、終了待ち・回収待ち・stderr 収集待ちは両モード共用の定数（`PLUGIN_EXIT_TIMEOUT`・`PLUGIN_REAP_TIMEOUT`・`PLUGIN_STDERR_*`）を使う。
-//! - 異常終了の検知: 往復前の終了確認と、往復失敗後の短い猶予（[`RESIDENT_EXIT_DETECT_TIMEOUT`]）つき終了
-//!   確認で、子の終了を `Unavailable` の構造化エラーへ読み替える。メッセージには自プロセスが取得した終了
-//!   コードの数値のみを含め、plugin 由来の文字列は含めない。終了コード 0 の自発終了も、常駐すべき
-//!   プロセスの終了として同様に `Unavailable` とする。
-//! - 失敗した接続は再利用しない。往復が失敗した時点で接続を閉じ、子を kill・回収してセッションを終了
-//!   状態にする。以後の [`ResidentPlugin::call`] は I/O せず `FailedPrecondition`。回収を確認できない
-//!   場合は `Internal`（pid つき）を返し、その子は以後回収しない（都度起動モードと同じ契約）。子は回収
-//!   できたがプロセスグループを停止できなかった場合は、元のエラーの code を保ち message に
-//!   `process group could not be killed` の付記（pid なし）を加えて返し、状態は
-//!   [`ResidentState::GroupKillFailed`] になる（shutdown は未回収とは別の `Internal` を返す）。
-//! - 子の環境は `env_clear()` 後に [`PLUGIN_SOCKET_ENV`] と、既定は空で `PluginLaunchSpec::with_env` が明示した組のみ（`lifecycle` の契約）。stdin / stdout は null、stderr は
-//!   セッション全期間で 1 本の読み取りスレッドが上限つきで収集し、[`ResidentPlugin::shutdown`] の結果
-//!   （失敗時も [`ResidentShutdownError`] に載せる）でのみ返す（untrusted）。[`ResidentPlugin`] の破棄（panic 等を含む）でも子の kill・回収とスレッド停止を行う。
-//! - 親の強制終了時の停止（#1514・PLUG-7・REPAIR-5・CORE-1）: Linux では plugin に `PR_SET_PDEATHSIG`
-//!   （SIGKILL）を設定する（詳細は `lifecycle` の契約）。発火条件は子を fork したスレッドの終了のため、
-//!   **Linux では [`ResidentPlugin::start`] を呼んだスレッドが終了すると plugin は SIGKILL される**。
-//!   常駐 plugin はセッションより長く生きるスレッドから起動すること。[`ResidentPlugin`] を起動スレッドの
-//!   外へ渡して起動スレッドだけを先に終わらせる使い方は契約違反とする。
-//! - 応答は untrusted。フレームの長さ上限・チェックサムは transport 側で検証済みで、内容は解釈しない。
-//!
-//! # 孫プロセス（#1311）
-//!
-//! 呼び出しタイムアウト・shutdown・`Drop` の kill は子のプロセスグループ全体へ送り、孫も止める。
-//! plugin が自発終了した場合も、`call` の生存確認・`fail_session`・`shutdown` が `waitid(WNOWAIT)` で終了を観測し、
-//! 回収の前にグループへ送って孫を止める（#1604）。グループを抜けた孫・UID を変えた孫・Windows・プローブ非対応の
-//! OS は対象外（`super` のモジュール doc を参照）。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! - core の別プロセス起動をまたいで外部管理の常駐 plugin へ再接続する経路（attach）。plugin 発見・
-//!   登録（TASK-109）と proxy（#1869 の設計）側の責務とする。PLUG-7 は「呼び出しごとに接続のみ行う」と
-//!   記すが、本実装は起動後に接続を保持する形である（spec 側の表現との差は PR で報告）。
-//! - 起動対象の信頼性検証そのもの（TASK-122・PLUG-11。core 側の責務で、本 API は検証済みの起動対象
-//!   [`super::PluginLaunchTarget`] の fd を受け取るだけ）。検証から spawn までの差し替え（TOCTOU）は、Linux は
-//!   fd の実体を実行して防ぐ。macOS は実体のパスで起動し、起動・再起動のたびに spawn 直前の `lstat`（dev / ino）で保持 fd と
-//!   照合する（#1866。残余は確認から exec までの窓での同じ UID / root による差し替えで、PLUG-11 の脅威の外）。
-//!   要求 ID と応答 ID の対応づけは本 crate では持たない（core の `plugin_backend::RuntimeRpcSession`。#4663）。
+//! - 接続: spawn 1 回 -> accept 1 回 -> listener を即 drop（socket を unlink）-> 保持した [`UdsStream`] 上で順次往復する。
+//!   接続後は socket が残らず同一 UID の別プロセスが割り込める入口を作らない（PLUG-12）。応答者は spawn
+//!   した子の pid に限定し、応答は untrusted。[`ResidentPlugin::call`] は `&mut self` で同時に 1 往復しか走らない。
+//! - 異常終了（REPAIR-5）: 往復前の終了確認と、往復失敗後の短い猶予（[`RESIDENT_EXIT_DETECT_TIMEOUT`]）つき確認で、
+//!   子の終了を `Unavailable` に読み替える（メッセージは終了コードの数値のみ。終了コード 0
+//!   の自発終了も同様）。
+//! - 失敗した接続は再利用しない。往復失敗で接続を閉じ、子を kill・回収してセッションを終了状態にし、
+//!   以後の `call` は I/O せず `FailedPrecondition`。回収を確認できなければ `Internal`（pid つき。
+//!   その子は以後回収しない）。回収できたがグループを停止できなければ元のエラーの code を保ち
+//!   `process group could not be killed`（pid なし）を付記し、状態は [`ResidentState::GroupKillFailed`]。
+//! - 子の環境は `env_clear()` 後に [`PLUGIN_SOCKET_ENV`] と `with_env` の組のみ。stderr は 1
+//!   本のスレッドが上限つきで収集し（untrusted）、[`ResidentPlugin::shutdown`]（失敗時も [`ResidentShutdownError`]）
+//!   の結果でのみ返す。
+//! - 親の強制終了: Linux は `PR_SET_PDEATHSIG`（SIGKILL）を設定する。発火条件は子を fork
+//!   したスレッドの終了のため、**[`ResidentPlugin::start`] を呼んだスレッドが終了すると plugin は SIGKILL される**。
+//!   セッションより長く生きるスレッドから起動すること（PLUG-7・REPAIR-5・CORE-1）。
+//! - 未実装（REPAIR-3）: 別プロセス起動をまたぐ外部管理の常駐 plugin への再接続（attach。TASK-109 と proxy
+//!   側の責務）。信頼性検証（TASK-122・PLUG-11）は core 側で、本 API は検証済みの [`super::PluginLaunchTarget`]
+//!   を受け取るだけ。
 
 use super::{
     ChildGuard, PLUGIN_EXIT_TIMEOUT, PLUGIN_STDERR_DRAIN_TIMEOUT, PluginLaunchSpec, PluginStderr,
@@ -728,7 +701,7 @@ mod tests {
         assert_eq!(failure.stderr(), &PluginStderr::empty());
     }
 
-    /// PLUG-7・REPAIR-5: 未回収（`Unreaped`）状態のセッションの shutdown は、従来どおり未回収として報告する
+    /// PLUG-7・REPAIR-5: 未回収（`Unreaped`）状態のセッションの shutdown は、未回収として報告する
     /// （グループ停止の失敗と取り違えない）。
     #[test]
     fn plug7_resident_shutdown_keeps_unreaped_report_distinct() {

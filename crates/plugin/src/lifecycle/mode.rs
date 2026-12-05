@@ -1,43 +1,20 @@
-//! plugin の起動モード選択 API（PLUG-7・TASK-110.3・#260）。
+//! plugin の起動モード選択 API（PLUG-7・TASK-110.3）。
 //!
-//! 都度起動（[`call_once`]。TASK-110.1）と常駐（[`ResidentPlugin`]。TASK-110.2）を、呼び出し側が
-//! 値（[`PluginMode`]）で選べる統一入口 [`PluginSession`] として束ねる。呼び出し元は core 側の
-//! plugin proxy（core の `plugin_backend`。#1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕。依存方向は `core -> plugin`）で、本モジュールは起動・接続・回収・
-//! stderr 収集を自前で行わず、各モードの実装へ委譲する。既存の [`call_once`] / [`ResidentPlugin`] は
-//! 変更せず公開のまま残す。
+//! 都度起動（[`call_once`]。TASK-110.1）と常駐（[`ResidentPlugin`]。TASK-110.2）を、呼び出し側が値（[`PluginMode`]）
+//! で選べる統一入口 [`PluginSession`] として束ねる。起動・接続・回収・stderr 収集は各モードの実装へ委譲する。
+//! 呼び出し元は core の `plugin_backend`。
 //!
-//! # 起動コストの目安（参考値）
-//!
-//! PoC-13（PLUG-7）の実測を要約した目安で、実装の保証値ではない。
-//!
-//! - 都度起動: 呼び出しごとに spawn する。spawn から READY までの中央値（5 試行）は、長さ接頭辞
-//!   フレーム方式で約 2.037 ms（macOS）・約 0.414 ms（Linux・KVM 仮想マシン）。
-//! - 常駐: 起動は 1 回で、以後の呼び出しは往復コストのみ。PoC の約 4.500 ms（macOS）・約 0.920 ms
-//!   （Linux）は接続だけの時間ではなく、呼び出し側ハーネスの起動・UDS 接続・4 RPC を含む保守的な値
-//!   である（都度起動の値と直接比較しない）。
-//! - PoC-13 は bincode ペイロードでの計測で、現行の serde_json ペイロードでの再計測は TASK-113 の
-//!   回帰ベンチで行う予定。
-//!
-//! # モードの切替
-//!
-//! セッションに可変のモード切替メソッドは持たせない（切替途中の失敗状態を型に持ち込まないため）。
-//! 切り替えるときは [`PluginSession::shutdown`] で現在のセッションを閉じてから、同じ
-//! [`PluginLaunchSpec`] に別の [`PluginMode`] で [`PluginSession::start`] する。
-//!
-//! # 契約
-//!
-//! - 期限は各モード固有の型（[`OneShotTimeout`]・[`ResidentStartTimeout`]・[`RpcTimeout`]）を
-//!   [`PluginMode`] が保持する。無期限待ちや 0 / 上限超過は構築できない（REPAIR-5）。
-//! - 子プロセスの回収・socket の後始末・stderr の扱い・環境変数の遮断は各モードの契約に従う（`PluginLaunchSpec::with_env` の組はどちらのモードでも渡る）。
-//!   [`PluginSession`] の破棄でも、常駐の子は [`ResidentPlugin`] の `Drop` で kill・回収される。
-//! - 非 unix では既存 API の挙動をそのまま伝播する（都度起動は `start` が成功し `call` が
-//!   `Unimplemented`、常駐は `start` が `Unimplemented`）。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! - 起動対象の信頼性検証（TASK-122・PLUG-11）との結線。本 API は検証せず、呼び出し側が検証済みの
-//!   fd を持つ起動対象（[`super::PluginLaunchTarget`]。#1856）から作った [`PluginLaunchSpec`] を渡す前提とする。
-//! - 外部管理の常駐 plugin への attach。
+//! - 起動コストの目安（PoC-13・PLUG-7 の実測。保証値ではない）: 都度起動の spawn から READY までの中央値（5
+//!   試行）は約 2.037 ms（macOS）・約 0.414 ms（Linux・KVM）。常駐は起動 1 回で以後は往復コストのみ（PoC の約 4.500
+//!   ms・約 0.920 ms は起動・接続・4 RPC を含み、直接比較しない）。再計測は TASK-113。
+//! - モード切替: 切替途中の失敗状態を型に持ち込まないため、セッションに切替メソッドは持たせない。
+//!   [`PluginSession::shutdown`] で閉じてから別の [`PluginMode`] で [`PluginSession::start`] する。
+//! - 期限は各モード固有の型（[`OneShotTimeout`]・[`ResidentStartTimeout`]・[`RpcTimeout`]）を [`PluginMode`] が保持し、
+//!   無期限待ちや 0 / 上限超過は構築できない（REPAIR-5）。
+//! - 回収・socket の後始末・stderr・環境変数の遮断は各モードの契約に従う。非 unix は既存 API
+//!   の挙動をそのまま伝播する（都度起動は `call` が `Unimplemented`、常駐は `start` が `Unimplemented`）。
+//! - 未実装（REPAIR-3）: 起動対象の信頼性検証（TASK-122・PLUG-11）との結線（検証済みの [`super::PluginLaunchTarget`]
+//!   から作った [`PluginLaunchSpec`] を渡す前提）と、外部管理の常駐 plugin への attach。
 
 use super::{
     OneShotTimeout, PluginLaunchSpec, PluginStderr, PluginTermination, ResidentPlugin,
@@ -273,7 +250,7 @@ impl PluginSession {
     }
 
     /// 要求を 1 往復させる。観測記録は両モードとも構造化ログ（JSON Lines）として stderr へ 1 行出す
-    /// （REPAIR-4。都度起動は従来の [`call_once`](super::call_once) と同じ挙動）。記録を自分で受け取るなら
+    /// （REPAIR-4。都度起動は [`call_once`](super::call_once) と同じ挙動）。記録を自分で受け取るなら
     /// [`call_observed`](Self::call_observed) を使う。応答は untrusted。
     ///
     /// `audit` は peer 認証で拒否した接続の監査イベントの受け手（PLUG-12・SEC-4・TASK-124.5。必須）。

@@ -1,33 +1,23 @@
 //! fandhe-container-plugin: plugin 境界機構（UDS・長さ接頭辞フレーム・gRPC・常駐/都度起動・信頼性検証）。
 //!
-//! 現状はエラー型（`error`。TASK-107.1・#244）、長さ接頭辞フレームのヘッダ・チェックサム型
-//! （`frame`。TASK-107.2・#245）、制御メッセージの serde_json 符号化・復号（`message`。
-//! TASK-107.3・#247）と UDS listener（`transport`。TASK-107.4・#248。配置検証・peer 認証・I/O 期限を含む）と UDS client 接続
-//! （`UdsStream::connect`。TASK-107.5・#249）、フレーム単位の ACK/RPC 待機タイムアウト
-//! （`RpcTimeout`・`UdsStream::read_frame` / `write_frame`。TASK-107.6・#250）と runtime directory の解決・作成・検証
-//! （`uds_security`。TASK-123.1・#286。socket 名・`sun_path` 長の bind 前検証は TASK-123.3・#288）、
-//! 既存 socket パスの lstat 検証・stale socket 再 bind（`uds_security`。TASK-123.2・#287）と
-//! 都度起動モード（`lifecycle`。TASK-110.1・#258）と
-//! OS 別 RSS サンプラー（`rss`。TASK-112.1・#265）と
-//! 起動中 plugin の登録表と親が受けたシグナルの転送 API（`signal_forward`。#1513・PLUG-7）と
-//! `ChildGuard` の `Drop` で書けなかった後始末の失敗記録の延期表と取り出し API・ブロックしないと保証できる場合だけの stderr 書き込み（`lifecycle`。#1673・REPAIR-4・REPAIR-5）と
-//! gRPC（tonic）サーバー/クライアント基盤（`grpc`。非既定 feature `grpc`。TASK-108.1・#453・PLUG-2・MS-3。UDS 統合は TASK-108.2・#454 で実装済み、CRI proto 疎通は TASK-108.3・#455 で未実装）と
-//! XDG 未設定時のフォールバック（TASK-123.4・#289）と常駐モード（`lifecycle`。TASK-110.2・#259）のみ実装済み。
-//! モード選択 API（`lifecycle`。TASK-110.3・#260）は実装済み。gRPC と
-//! PLUG-12 の peer 認証（TASK-124）は Linux の SO_PEERCRED（`uds_security::verify_peer`。TASK-124.1・#292）と
-//! macOS の `getpeereid` 経路（TASK-124.2・#293）が実装・検証済みで、
-//! 別 UID 接続拒否の結合試験（TASK-124.4・#295。実機前提の 2 件は人間が実行）と peer 認証が最初の読み書きより前であることの照合テスト（TASK-124.6・#1389）も追加済みで、
-//! 拒否した接続の監査イベント通知（`audit`。TASK-124.5・#1388・SEC-4）も実装済みで、永続的な監査ログへの配線は core 側（`plugin_backend::peer_audit`。W5・#4689）で済み（Windows は WIN-1 により固有実装を持たない旨を `uds_security` に文書化済み。TASK-124.3・#294。TASK-108 ほか。REPAIR-3）。
-//! 受付ループの peer 拒否の上限つきバックオフ（`peer_backoff`。#2438・#4684・PLUG-12・REPAIR-5）は `grpc::UdsIncoming` と
-//! `UdsListener::accept_with_backoff`（supervisor の VM 保持役）が共有する。
-//! ランタイム操作の要求・応答 DTO（`runtime_rpc`。#4662・#2232 の W1・PLUG-1・PLUG-2。版 2 の本体。core 側との写像は W2 以降）。
-//! 共通の受信ループ（`frame_loop`。#3774・#3773 の案 a・PLUG-1・REPAIR-1）は plugin-microvm・plugin-windows（#3776）が利用済み（plugin-macos は #3775 で切り替え）。
-//! 本体は G8（TASK-107 が crate 本体、TASK-108 が gRPC〔tonic〕境界、TASK-110・TASK-113・TASK-122〜124）で
-//! 実装する。plugin 発見・登録（TASK-109）の成果物は `fandhe-container-core` 側に置かれ、本 crate ではない。
-//! PLUG-1 区分は core・plugin 双方が依存する境界基盤ライブラリ（crate-naming.md 決定 4）。
+//! PLUG-1 区分は core・plugin 双方が依存する境界基盤ライブラリ（crate-naming.md 決定 4）。plugin 発見・登録
+//! （TASK-109）の成果物は `fandhe-container-core` 側にあり、本 crate ではない。モジュールと対応 ID:
+//! - `error`（TASK-107.1）・`frame`（TASK-107.2）・`message`（TASK-107.3）・`runtime_rpc`（ランタイム操作の
+//!   要求・応答 DTO。版 2 の本体。PLUG-1・PLUG-2）・`frame_loop`（共通の受信ループ。PLUG-1・REPAIR-1）。
+//! - `transport`: UDS listener（TASK-107.4。配置検証・peer 認証・I/O 期限）・client 接続 `UdsStream::connect`
+//!   （TASK-107.5）・ACK/RPC 待機タイムアウト（`RpcTimeout`・`read_frame` / `write_frame`。TASK-107.6）。
+//! - `uds_security`: runtime directory の解決・作成・検証（TASK-123.1）・bind 前検証（TASK-123.3）・lstat 検証と
+//!   stale socket 再 bind（TASK-123.2）・XDG 未設定時のフォールバック（TASK-123.4）。peer 認証（PLUG-12・TASK-124）は
+//!   Linux の `SO_PEERCRED`（`verify_peer`。TASK-124.1）と macOS の `getpeereid`（TASK-124.2）。Windows は WIN-1 により
+//!   固有実装を持たない（TASK-124.3）。結合試験は TASK-124.4・TASK-124.6。
+//! - `audit`: 拒否した接続の監査イベント（TASK-124.5・SEC-4）。永続的な監査ログへの配線は core 側（`plugin_backend::peer_audit`）。
+//! - `lifecycle`: 都度起動（TASK-110.1）・常駐（TASK-110.2）・モード選択（TASK-110.3）・`ChildGuard` の `Drop` で
+//!   書けなかった後始末の失敗記録の取り出し API（REPAIR-4・REPAIR-5）。`signal_forward`: 起動中 plugin の登録表と
+//!   シグナル転送（PLUG-7）。`rss`: OS 別 RSS サンプラー（TASK-112.1）。`peer_backoff`: 受付ループの peer 拒否の
+//!   上限つきバックオフ（PLUG-12・REPAIR-5）。`grpc`: 非既定 feature `grpc`（TASK-108.1・TASK-108.2・PLUG-2・MS-3。CRI proto 疎通の試験は TASK-108.3）。
+//! - 実装範囲（REPAIR-3）: 本体は G8（TASK-107・TASK-108・TASK-110・TASK-113・TASK-122〜124）で実装する。
 //!
-//! `unsafe` は `sys` モジュールだけに置く（coding-rust.md「unsafe・FFI・syscall」・#4 の事前承認の範囲）。
-//! crate 全体を `deny(unsafe_code)` にし、`sys` だけを許可して機械的に担保する（REPAIR-9）。
+//! `unsafe` は `sys` だけに置き、crate 全体を `deny(unsafe_code)` にして機械的に担保する（REPAIR-9。coding-rust.md）。
 
 #![deny(unsafe_code)]
 

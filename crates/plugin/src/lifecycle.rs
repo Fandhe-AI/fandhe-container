@@ -1,93 +1,28 @@
-//! plugin プロセスの都度起動モード（PLUG-7・TASK-110.1・#258）と、子モジュール `resident` の常駐モード
-//! （TASK-110.2・#259。起動仕様 [`PluginLaunchSpec`]・stderr 収集・子の回収ガードを共用する）と、
-//! 子モジュール `mode` のモード選択 API（TASK-110.3・#260）。
+//! plugin プロセスの都度起動モード（PLUG-7・TASK-110.1）と、子モジュール `resident` の常駐モード（TASK-110.2。
+//! 起動仕様 [`PluginLaunchSpec`]・stderr 収集・子の回収ガードを共用する）・`mode` のモード選択 API（TASK-110.3）。
 //!
-//! 呼び出しごとに plugin プロセスを spawn し、1 往復（要求フレーム送信 -> 応答フレーム受信）の
-//! 完了後に終了させる。呼び出し元は core の `plugin_backend`（#1869 の設計〔docs/design/plugin-backend-wiring.md。2026-11-13 に #2232 で承認〕。#4664・#4684。依存方向は
-//! `core -> plugin` のため、本モジュールは core の登録表を参照せず、検証済みの fd を持つ起動対象 [`PluginLaunchTarget`] を受け取る。#1856）。
+//! 呼び出しごとに plugin を spawn し、1 往復（要求フレーム送信 -> 応答フレーム受信）の後に終了させる。
+//! 呼び出し元は core の `plugin_backend`（docs/design/plugin-backend-wiring.md）。依存方向が `core -> plugin` のため core
+//! の登録表は参照せず、検証済みの fd を持つ起動対象 [`PluginLaunchTarget`] を受け取る。
 //!
-//! # 契約
-//!
-//! - 接続方向は「core 側が [`UdsListener`] を bind し、plugin が接続する」（`transport` 冒頭の契約）。
-//!   socket の絶対パスは環境変数 [`PLUGIN_SOCKET_ENV`] で子へ渡す（暫定契約。spec 未規定）。
-//! - spawn から応答受信までは [`OneShotTimeout`] の合計期限で打ち切る（REPAIR-5）。応答後の自発終了
-//!   待ちは別枠の [`PLUGIN_EXIT_TIMEOUT`]。猶予内に終了しなければ強制終了する。
-//! - 子プロセスの回収: [`call_once`] が `Ok` を返した時点で、直接起動した子は wait または kill で
-//!   回収済み。`Err` の場合も、返す前に必ず kill と [`PLUGIN_REAP_TIMEOUT`] までの回収を試みる。
-//!   回収を確認できなかった場合に限り、`Internal`（メッセージに `could not be reaped` と子の pid を
-//!   含む）を元のエラーに代えて返す。報告した pid の子は、この呼び出しではそれ以降回収しない
-//!   （報告後に回収すると、解放済みの pid を未回収として伝えることになるため）。子は終了済みでも
-//!   ゾンビとして残り、親プロセスの終了時に OS が引き取る。呼び出し側はその pid を未回収として扱う。
-//! - プロセスグループの停止失敗（#1311）: 直接の子は回収できたが、子のプロセスグループ宛ての kill が
-//!   失敗して孫の停止を保証できない場合、応答前の失敗経路では元のエラーの `code` と `message` を保ち、
-//!   `message` に `process group could not be killed` の付記を加えて返す（`with_group_kill_failure`。
-//!   元の失敗の分類を失わず、孫が残り得ることも黙らない）。元のエラーが無い経路（応答後・常駐の
-//!   shutdown）は未回収の子とは別の `Internal`（同じ文言を含み、解放済みの子の pid は含めない）を返す。
-//!   いずれも `could not be reaped` とは報告しない（PLUG-7・REPAIR-5）。応答後・常駐の shutdown でも、
-//!   自発終了の観測後のグループ送信が Linux で失敗した場合に同じ形で現れ得る（#1604）。macOS はゾンビだけのグループへの
-//!   `killpg` にも `EPERM` を返すため、接続後・応答前に plugin が終了した場合は孫がいなくても付記が付き得る
-//!   （`EPERM` を許容しない理由は `group_kill_tolerated` の doc）。
-//! - `Drop` 経路の記録（#1605・#1673・REPAIR-4）: `ChildGuard` の破棄時にグループ停止の失敗（`GroupKillFailed`。
-//!   孫が残り得る）または直接の子の未回収（`Unreaped`）が起きた場合、1 行の JSON
-//!   （`{"event":"plugin_child_cleanup","op":"drop","outcome":"error","reason":"group_kill_failed"|"unreaped"}`。
-//!   `unreaped` のみ保持中の `pid` を整数で付す）を 1 回だけ残す。ブロックしないことを保証できる出力先（Linux の
-//!   AF_UNIX の socket。`crate::sys` の `write_nonblocking`）へは `Drop` の中で stderr へ即時に書く。それ以外（TCP 等の
-//!   他の socket・pipe・端末・通常ファイル・macOS）と、即時書き込みが全部は書けなかった場合は、固定長の延期表
-//!   （`drop_report`）へ積み、ホストが終了時に `take_pending_child_cleanup_failures` で取り出して出す。
-//!   即時に全部書けた記録は表へ積まない（重複させない）。SIGKILL・abort・シグナル再送出による終了と、取り出しを
-//!   呼ばないホスト（CLI は `main` で呼ぶ。core の plugin proxy 自身は呼ばない）では延期した記録は残らない（REPAIR-3）。plugin 由来の文字列は
-//!   載せない。`unreaped_error` で報告済みの子と、`Drop` の前に明示的な経路で手放した子（回収済み・他所で回収された
-//!   `Lost`。そこで返したグループ停止の失敗を含む）は記録しない。
-//! - 子の環境変数は `env_clear()` 後に [`PLUGIN_SOCKET_ENV`] を設定する（資格情報を継承させない）。
-//!   追加は [`PluginLaunchSpec::with_env`] で呼び出し側が名前と値を明示した組だけで、親の環境を暗黙に
-//!   継承する指定は無い。`FANDHE_CONTAINER_PLUGIN_`・`LD_`・`DYLD_` 始まりの名前・規則外の名前・重複・
-//!   NUL を含む値・上限超過（[`PLUGIN_ENV_MAX_COUNT`] 等）は `InvalidArgument` で拒否し、spawn しない
-//!   （#1858・#1319・PLUG-7）。
-//!   stdin / stdout は null。stderr は親へ継承させず、専用の UNIX ソケット対で受けて
-//!   [`PluginStderr`] として返す（untrusted。保持は [`PLUGIN_STDERR_MAX_BYTES`] まで。超過分は
-//!   読み捨てて件数だけ数える）。親の stderr・構造化ログへ内容を転記しない（量の上限なしの出力・
-//!   ログ行の偽装を防ぐ）。子から見た stderr は端末でも pipe でもなくソケットで、書き込みは pipe と
-//!   同様に扱える（`/dev/stderr` の開き直しは Linux では失敗する）。
-//! - 親の強制終了時の停止（#1514・#1403 の方式 B・PLUG-7・REPAIR-5・CORE-1）: Linux では spawn 直前に
-//!   `prctl(PR_SET_PDEATHSIG, SIGKILL)` を子へ設定し、親が SIGKILL・abort で落ちても plugin 本体が
-//!   孤児で残らないようにする（fork から prctl までに親が先に終わった競合は `getppid` の照合で exec を
-//!   中止して拾う）。効くのは直接の子だけで、孫には届かない（未実装節の孫の項目と #1397・#1513 を参照）。
-//!   発火条件は子を fork した**スレッド**の終了で、都度起動は呼び出しスレッド上で完結するため影響しない
-//!   （常駐モードの契約は `resident` を参照）。setuid・ファイル capability つき実行ファイルでは設定が
-//!   解除される。macOS には同等の機構がなく親の強制終了で残留し得る（kqueue `NOTE_EXIT` は将来課題）。
-//!   Windows は対象外。
-//! - stderr の読み取りスレッドは呼び出しごとに 1 本で、[`call_once`] が戻るまでに停止させる
-//!   （呼び出しを繰り返してもスレッドが増え続けない）。子の回収後 [`PLUGIN_STDERR_DRAIN_TIMEOUT`]
-//!   以内に終端へ達しなければ、停止用 pipe の書き込み端を閉じて（`POLLHUP`）読み取りを打ち切る（待ちは `poll` の期限で有限。
-//!   macOS の `shutdown` と `recv` の競合に依存しない。#3003。`poll` 非対応の構成だけ従来の `shutdown`）。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! - 外部管理の常駐 plugin への再接続（attach）と、観測記録を受け取る統一 API（`mode` の冒頭を参照）。
-//! - 起動対象の信頼性検証そのもの（所有者・モード・sha256 照合。TASK-122・PLUG-11）。本 API は検証を
-//!   行わず、呼び出し側が検証済みの fd を持つ起動対象を渡すことを前提とする（起動 API はパスだけでは
-//!   起動できない。#1856）。Linux は fd の実体を実行し、検証後のパス差し替えでは別の実行ファイルを
-//!   起動しない。macOS は実体のパスで起動するが、spawn 直前に `lstat` の dev / ino を保持 fd と照合し、
-//!   不一致なら spawn しない（#1866。残余は確認から exec までの窓での同じ UID / root による差し替えで、
-//!   PLUG-11 の脅威の外）。構築口は #1857、本番配線は core の入口 `plugin_backend::open_backend_runtime`（W4・#4684）。
-//! - 孫プロセスの回収の残る制限（#1311・#1604）。タイムアウト・後始末の kill は子のプロセスグループ全体へ
-//!   送るため孫も止まる。plugin が自発終了した場合も、`waitid(WNOWAIT)`（`sys::probe_child_exit`）で回収せずに
-//!   終了を観測し（ゾンビのまま pgid は再利用されない）、グループへ `SIGKILL` を送ってから回収する
-//!   （Linux x86_64 / aarch64・macOS）。残るのは、(a) プローブ非対応の OS・アーキテクチャ（従来どおり回収後は
-//!   送らず孫が残る）、UID を変えた孫（Linux の `killpg` は部分配送でも成功し検出できない。macOS は孫が
-//!   いなくてもゾンビだけのグループへの送信が `EPERM` になり、権限外の生存者と区別できないため、有限時間の再送後も残る自発終了後の
-//!   送信では `EPERM` を失敗扱いにしない）、(b) `setsid` / `setpgid` でグループを抜けた孫（plugin 本体が抜けた場合、
-//!   グループ宛ての kill・転送は旧グループに残った孫にだけ届き、本体は `Child::kill` のフォールバックで
-//!   止めて回収する。本体が抜けた後に起動した孫は届かない）、(c) Windows
-//!   （プロセスグループ単位の kill が無く、相当する Job Object は別タスク）では孫が残る。孫が stderr の
-//!   書き込み端を保持し続けた場合、収集は [`PLUGIN_STDERR_DRAIN_TIMEOUT`] で打ち切り、
-//!   [`PluginStderr::is_complete`] が false になる。打ち切り後は読み取り側を閉じるため、孫の以後の
-//!   書き込みは `EPIPE` になる。子は親と別のプロセスグループになるため、端末由来のシグナル（Ctrl-C 等）は
-//!   カーネルからは届かない。親が受けた SIGINT・SIGTERM・SIGHUP は CLI バイナリのハンドラが
-//!   `signal_forward` 経由でグループ宛て（`kill(-pid)`）に転送し、孫まで届く（#1513）。親が SIGKILL・
-//!   abort で落ちた場合は転送されず、Linux の `PR_SET_PDEATHSIG` が止めるのは plugin 本体だけで孫は
-//!   残留し得る。macOS では plugin 本体も孫も残留し得る（kqueue `NOTE_EXIT` は将来課題）。
-//! - 要求 ID と応答 ID の対応づけ（本 crate では持たない。core の `plugin_backend::RuntimeRpcSession`。#4663）。
+//! - 接続・期限: core 側が [`UdsListener`] を bind し plugin が接続する（socket パスは [`PLUGIN_SOCKET_ENV`]。暫定契約）。
+//!   spawn から応答受信まで [`OneShotTimeout`] の合計期限、応答後の自発終了待ちは別枠の
+//!   [`PLUGIN_EXIT_TIMEOUT`]（超過は強制終了。REPAIR-5）。
+//! - 回収: [`call_once`] が `Ok` なら直接の子は回収済み。`Err` でも返す前に kill と [`PLUGIN_REAP_TIMEOUT`]
+//!   までの回収を試み、確認できなければ元のエラーに代えて `Internal`（`could not be reaped` と子の pid を含む）
+//!   を返す。報告した pid の子はそれ以降回収しない。
+//! - グループ停止失敗: 子は回収したがグループ宛て kill が失敗し孫の停止を保証できない場合、
+//!   応答前の失敗経路は元の `code`・`message` に `process group could not be killed` を付記する。
+//!   元のエラーが無い経路（応答後・常駐の shutdown）は同文言を含む別の `Internal`（pid なし）。いずれも
+//!   `could not be reaped` とは報告しない（PLUG-7・REPAIR-5）。
+//! - 子の環境は `env_clear()` 後に [`PLUGIN_SOCKET_ENV`] と [`PluginLaunchSpec::with_env`] で明示された組だけ（検証は `env`。
+//!   違反は `InvalidArgument` で spawn しない）。stderr は専用の UNIX ソケット対で受けて [`PluginStderr`] にし（untrusted）
+//!   、親の stderr・構造化ログへ内容を転記しない。
+//! - 親の強制終了: Linux は spawn 直前の `prctl(PR_SET_PDEATHSIG, SIGKILL)` で、親が SIGKILL・abort
+//!   で落ちても直接の子を止める（fork したスレッドの終了で発火。macOS は残留し得る）。
+//! - 未実装（REPAIR-3）: 外部管理の常駐 plugin への再接続（attach）。起動対象の信頼性検証（TASK-122・PLUG-11）
+//!   は行わず、検証済みの fd を渡す前提（`launch_target`）。孫の回収には限界がある（#1397。UID を変えた孫・
+//!   グループを抜けた孫・Windows）。
 
 mod drop_report;
 mod env;
@@ -430,7 +365,7 @@ impl StderrCapture {
     /// `poll` 対応の構成では、読み取りスレッドが「ソケット」と「停止用 pipe」を `poll` で待つ。停止時は
     /// pipe の書き込み端を閉じて `POLLHUP` で起こし、`shutdown` は呼ばない（macOS で `shutdown` が別スレッドの `recv` と
     /// 競合して読み取りが戻らない場面の回避。REPAIR-5・#3003）。それでも止まらなかった場合に限り、最後の
-    /// 手段として `shutdown` する。対応外の構成は従来どおり受信期限と `shutdown` で止める。
+    /// 手段として `shutdown` する。対応外の構成は受信期限と `shutdown` で止める。
     #[cfg(unix)]
     fn attach(reader: StderrReader, deadline: Instant) -> io::Result<Self> {
         let shutdown_sock = reader.try_clone()?;
@@ -734,26 +669,21 @@ impl ChildGuard {
     /// 終了を非ブロックで確認する。回収し得るため、直前に登録表から外し（進行中の転送の完了を待つ）、
     /// まだ動いていれば戻す。外した窓の間に届いたシグナルは転送されない（取りこぼす側）。進行中の転送の
     /// 完了を確認できないときは回収せず `Ok(None)`（まだ動いている扱い）を返し、次の周回に委ねる。
-    /// 将来 `suspend` を使わず pidfd 等で回収と転送の競合を除く案がある（現状は #1514 の `PR_SET_PDEATHSIG` で補完する）。
+    /// 回収と転送の競合を pidfd 等で除く案は将来課題（現状は `PR_SET_PDEATHSIG` で補完する）。
     ///
-    /// 自発終了の扱い（#1604）: 回収しない `waitid(WNOWAIT)` で終了を観測できたら、回収（`waitpid`）の前に
-    /// グループへ `SIGKILL` を 1 回送る（リーダーがゾンビのまま残るため pgid は再利用されない）。動作中は
-    /// `waitpid` を呼ばず `Ok(None)`（観測と回収の間に終了した子を、送信なしで回収する競合を作らない）。
-    /// 送信が許容外のエラーで失敗したら `group_kill_failed_after_exit` を立て、各消費者が報告する。
-    /// 観測の失敗（`ECHILD` 等）は次の `waitpid` の失敗と同じ終端として扱い、グループへ送らない。
-    /// プローブ非対応の OS は従来どおり `waitpid` だけで回収する。
-    /// 制限（残存リスク）: 「pgid は再利用されない」は契約外の回収者がいない前提である。観測（`Exited`）から
-    /// グループ送信までの間に契約外の回収者（`crate::signal_forward` の「制限」）が回収すると、グループが空で、
-    /// かつ再利用された pid が新しいグループのリーダーになった場合に限り、送信が無関係なグループへ届き得る。
-    /// この窓は本関数では検出できず、閉じるのは利用側の責務（同「制限」）。回収と送信の競合を pidfd 等で
-    /// 除くのは将来課題（PLUG-7）。
+    /// 自発終了: 回収しない `waitid(WNOWAIT)` で終了を観測できたら、回収（`waitpid`）の前にグループへ
+    /// `SIGKILL` を 1 回送る（リーダーがゾンビのまま残るため pgid は再利用されない）。動作中は `waitpid` を
+    /// 呼ばず `Ok(None)`。送信が許容外のエラーで失敗したら `group_kill_failed_after_exit` を立て、各消費者が
+    /// 報告する。観測の失敗（`ECHILD` 等）は次の `waitpid` の失敗と同じ終端で、グループへ送らない。
+    /// プローブ非対応の OS は `waitpid` だけで回収する。
+    /// 制限（PLUG-7）: 「pgid は再利用されない」は契約外の回収者がいない前提。観測から送信までの間に契約外の
+    /// 回収者（`crate::signal_forward` の「制限」）が回収し、かつ再利用された pid が新しいグループのリーダーに
+    /// なった場合に限り、送信が無関係なグループへ届き得る。本関数では検出できず、閉じるのは利用側の責務。
     ///
-    /// `waitpid` の失敗（`Err`）は終端として扱う（[`Self::mark_lost`]）。`ECHILD` は契約外の回収者
-    /// （継承した `SIGCHLD` の `SIG_IGN`・`SA_NOCLDWAIT`・ライブラリ利用側の `waitpid(-1)` 等）が子を回収
-    /// 済みであることを意味し、pid は既に再利用され得る。登録を戻すと転送が無関係なプロセス（グループ）へ
-    /// 届き得るため戻さず、以後 kill もしない（#1513・PLUG-7。core の `exec::process` の `Lost` と同じ扱い）。
-    /// `WNOHANG` の `waitpid` が返し得る他のエラー（`EINVAL` 等）は実質起きないが、状態を確認できない子へ
-    /// 送らない側（fail-closed）に倒して同じく終端にする。終端後の呼び出しは `Err` を返し続ける。
+    /// `waitpid` の失敗（`Err`）は終端（[`Self::mark_lost`]）。`ECHILD` は契約外の回収者（継承した `SIGCHLD` の
+    /// `SIG_IGN`・`SA_NOCLDWAIT`・`waitpid(-1)` 等）が回収済みで pid は再利用され得るため、登録を戻さず以後
+    /// kill もしない（PLUG-7。core の `exec::process` の `Lost` と同じ）。`EINVAL` 等も状態を確認できない子へ
+    /// 送らない側（fail-closed）の終端とし、終端後の呼び出しは `Err` を返し続ける。
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let Some(pid) = self.pid() else {
             if self.lost {
@@ -766,7 +696,7 @@ impl ChildGuard {
         // 動作中・割り込みは `waitpid` を呼ばず次の周回に委ねる（観測と回収の間に終了した子を、グループ送信
         // なしで回収してしまう競合を作らない）。観測自体の失敗（`ECHILD`＝契約外の回収者による回収、
         // `si_pid` の不整合）は終端にし、グループへ送らない（#1513 と同じ fail-closed）。プローブ非対応の
-        // OS は従来どおり `waitpid` だけで回収する。
+        // OS は `waitpid` だけで回収する。
         #[cfg(not(unix))]
         let _ = pid;
         #[cfg(unix)]
@@ -859,14 +789,14 @@ impl ChildGuard {
         };
         // 回収しない確認（`waitid(WNOWAIT)`）を送信より前に行う（#1604）。契約外の回収者（`SIGCHLD` の
         // `SIG_IGN`・`waitpid(-1)` 等）が既に回収していれば `ECHILD` で分かり、pid（= pgid）が再利用され得る
-        // ため何も送らず終端にする（従来は確認の前にグループと `Child::kill` を送っていた）。回収済みと
-        // 分かっている（`leader_reaped`）場合は確認しない。プローブ非対応の OS は従来どおり。
+        // ため何も送らず終端にする。回収済みと分かっている（`leader_reaped`）場合は確認しない。
+        // プローブ非対応の OS は確認なしで進める。
         #[cfg(unix)]
         if !self.leader_reaped {
             match crate::sys::probe_child_exit(c.id()) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
-                // 割り込みは判定不能なだけで回収済みとは限らない。従来どおり進める。
+                // 割り込みは判定不能なだけで回収済みとは限らない。そのまま進める。
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
                     let group_failed = self.group_kill_failed_after_exit;
@@ -1127,8 +1057,8 @@ thread_local! {
 /// 最初の `EPERM` で諦めると `SIGKILL` が孫に届かないままリーダーを回収し、回収後は再送できない。そのため
 /// [`kill_group_retrying_eperm`] と同じ仕組みで `EPERM` を [`GROUP_KILL_EPERM_RETRY`] まで再送してから判断する。
 /// 再送を尽くしても残る macOS の `EPERM` は、孫がいない（ゾンビだけの）グループと区別できない
-/// （`killpg` はゾンビを除いて数える）。従来この経路は何も送らず何も報告しなかったため、許容しても退行では
-/// ない（権限外の孫は元から保証対象外。区別には生存者の列挙が要り、将来課題）。ゾンビのみの場合は
+/// （`killpg` はゾンビを除いて数える）。そのため許容する（権限外の孫は元から保証対象外。区別には生存者の
+/// 列挙が要り、将来課題）。ゾンビのみの場合は
 /// 上限（200ms）まで待つことになる（macOS のみ・自発終了の観測時のみ）。Linux はゾンビのリーダーへの送信が
 /// 成功するため `EPERM` を許容しない。許容するのは [`group_kill_tolerated`] と、この macOS の `EPERM` である。
 #[cfg(unix)]
@@ -1279,30 +1209,23 @@ fn spawn_error(e: &io::Error) -> PluginError {
 /// plugin を 1 回起動して 1 往復し、終了を確認して回収する（PLUG-7・REPAIR-5）。
 ///
 /// 流れ: 一意名で listener を bind -> 子を spawn -> 接続を受け付け -> `request` 送信 -> 応答受信 ->
-/// 接続を閉じて子の終了を待つ。spawn から応答受信までが `timeout` の合計期限。接続前に子が
-/// 終了した場合は期限を待たず `Unavailable`。応答は得たが子が [`PLUGIN_EXIT_TIMEOUT`] 内に
-/// 終了しなかった場合は強制終了し、`Ok` と [`PluginTermination::Killed`] を返す。応答後に非ゼロ・
-/// シグナルで終了した場合は `Unavailable`、回収を確認できない場合は `Internal` を返す（このときだけ
-/// 子が残っている可能性がある。メッセージに子の pid を含み、その子は以後回収しない。モジュール冒頭の
-/// 契約を参照）。
+/// 接続を閉じて子の終了を待つ。spawn から応答受信までが `timeout` の合計期限。接続前に子が終了した場合は
+/// 期限を待たず `Unavailable`。応答後に子が [`PLUGIN_EXIT_TIMEOUT`] 内に終了しなければ強制終了し、`Ok` と
+/// [`PluginTermination::Killed`] を返す。応答後に非ゼロ・シグナルで終了した場合は `Unavailable`、回収を確認できない
+/// 場合は `Internal`（このときだけ子が残っている可能性がある。メッセージに子の pid を含み、その子は以後回収しない。
+/// モジュール冒頭の契約を参照）。
 ///
-/// stderr の読み取りスレッドは戻るまでに停止させる。停止を確認できなかった場合は
-/// [`PluginStderr::reader_stopped`] が false になる。
-/// 非 unix では listener の bind が `Unimplemented` を返し、子は spawn されない。
-/// socket パス（`<socket_dir>/oneshot-<pid>-<seq>.sock`）が `sun_path` を超える等で bind できない
-/// ときは、spawn の前に `FailedPrecondition` を返す（往復のフレームの違反の `InvalidArgument` と分ける。#4705）。
-///
-/// plugin の stderr は親へ継承させず [`OneShotOutcome::stderr`] で返す。本関数が親の stderr へ出す
-/// 構造化ログには、plugin の stderr の内容は含めず件数のみ載せる。失敗時の内容が必要な呼び出し側は
-/// [`call_once_observed`] の [`OneShotRecord::stderr`] を使う。
-///
-/// `audit` は受付で拒否した接続（UID・pid の不一致・取得失敗）の監査イベントの受け手で、拒否 1 件に
-/// つき 1 回、同期で呼ばれる（PLUG-12・SEC-4・TASK-124.5）。必須で、既定の出力先は無い（出力・永続化は
-/// 呼び出し側の責務。`crate::audit` のモジュール doc）。
-/// 別 UID・別 pid の接続は切断して子の接続を待ち続けるが、その拒否が合算で
-/// [`crate::transport::UDS_ACCEPT_PEER_REJECTION_LIMIT`] 件を超えると `PermissionDenied` で失敗する
-/// （UID・pid の取得失敗は即エラー。#1861）。peer 認証による拒否かどうかは、返るエラーのコードでなく
-/// `audit` に渡る `PeerAuthRejectReason` で判別する。
+/// - stderr: 読み取りスレッドは戻るまでに停止させ、停止を確認できなければ [`PluginStderr::reader_stopped`] が false。
+///   親へ継承させず [`OneShotOutcome::stderr`] で返す。本関数が親の stderr へ出す構造化ログには内容を含めず件数のみ載せる。
+///   失敗時の内容が必要なら [`call_once_observed`] の [`OneShotRecord::stderr`] を使う。
+/// - bind: 非 unix では bind が `Unimplemented` を返し子は spawn されない。socket パス
+///   （`<socket_dir>/oneshot-<pid>-<seq>.sock`）が `sun_path` を超える等で bind できなければ、spawn の前に
+///   `FailedPrecondition`（往復のフレームの違反の `InvalidArgument` と分ける）。
+/// - `audit`: 受付で拒否した接続（UID・pid の不一致・取得失敗）の監査イベントの受け手で、拒否 1 件につき 1 回、同期で
+///   呼ばれる（PLUG-12・SEC-4・TASK-124.5）。必須で既定の出力先は無い（`crate::audit`）。別 UID・別 pid の接続は切断して
+///   待ち続けるが、拒否が合算で [`crate::transport::UDS_ACCEPT_PEER_REJECTION_LIMIT`] 件を超えると `PermissionDenied`
+///   で失敗する（UID・pid の取得失敗は即エラー）。peer 認証による拒否かどうかは、返るエラーのコードでなく
+///   `audit` に渡る `PeerAuthRejectReason` で判別する。
 pub fn call_once(
     plugin: &PluginLaunchSpec,
     request: &Frame,
@@ -1404,7 +1327,7 @@ fn bind_to_parent_lifetime(cmd: &mut Command) -> Result<(), PluginError> {
     })
 }
 
-/// Linux 以外では親死亡シグナルを設定しない（従来どおり起動する）。
+/// Linux 以外では親死亡シグナルを設定しない（そのまま起動する）。
 #[cfg(not(target_os = "linux"))]
 fn bind_to_parent_lifetime(_cmd: &mut Command) -> Result<(), PluginError> {
     Ok(())
@@ -2964,7 +2887,7 @@ mod tests {
         );
         assert!(!guard.reported_unreaped);
 
-        // 未回収の子は従来どおり別のメッセージで報告する（両者を取り違えない）。
+        // 未回収の子は別のメッセージで報告する（両者を取り違えない）。
         let e =
             check_termination_after_response(&mut guard, PluginTermination::Unreaped).unwrap_err();
         assert_eq!(e.code(), PluginErrorCode::Internal);
@@ -3280,7 +3203,7 @@ mod tests {
     }
 
     /// REPAIR-5・PLUG-7・#3256: 停止フラグが未設定のまま停止用 pipe が ready になったら、`Interrupted`
-    /// （再試行されて busy loop になる）ではなく `BrokenPipe` で抜ける。フラグが立っていれば従来どおり
+    /// （再試行されて busy loop になる）ではなく `BrokenPipe` で抜ける。フラグが立っていれば
     /// `Interrupted`。
     #[cfg(all(
         unix,
@@ -3627,7 +3550,7 @@ mod tests {
     }
 
     /// #1604・#1577・PLUG-7: プローブの後に他所で回収された場合、`kill_and_reap` は冒頭のプローブで `ECHILD` を
-    /// 検出して `Lost` で終え、グループへ送らない（従来は確認の前に送っていた窓）。
+    /// 検出して `Lost` で終え、グループへ送らない。
     #[cfg(unix)]
     #[test]
     fn plug7_kill_and_reap_does_not_signal_group_when_reaped_after_probe() {

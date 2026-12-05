@@ -1,21 +1,17 @@
-//! `dev.tty.legacy_tiocsti` の観測と警告ログ（TASK-29 追補・`CORE-5`・`SEC-1`・`REPAIR-4`・#1658 の案 A・#1739）。
+//! `dev.tty.legacy_tiocsti` の観測と警告ログ（TASK-29 追補・`CORE-5`・`SEC-1`・`REPAIR-4`）。
 //!
 //! # 役割
 //!
-//! `TIOCSTI` は端末の入力キューへ 1 文字ずつ注入できる ioctl で、制御端末を共有するプロセスの間で入力を
-//! 偽装できてしまう。本リポのコンテナは、(1) `setsid` で制御端末を持たない、(2) ホストの端末 fd を渡さない、
-//! (3) コンテナ専用の独立した devpts を持つ、(4) 既定の capability に `CAP_SYS_ADMIN` を含まない、という
-//! 4 つの前提のもとで、`TIOCSTI` が届くのをコンテナ自身の pty だけに限っている。この前提が崩れたときに
-//! 運用者が危険度を見積もれるよう、起動時にカーネルの sysctl を読んで、有効なら警告を 1 行出す。
+//! `TIOCSTI` は端末の入力キューへ注入できる ioctl で、制御端末を共有するプロセスの間で入力を偽装できてしまう。
+//! 本リポのコンテナは、(1) `setsid` で制御端末を持たない、(2) ホストの端末 fd を渡さない、
+//! (3) コンテナ専用の独立した devpts を持つ、(4) 既定の capability に `CAP_SYS_ADMIN` を含まない、
+//! という前提で、届く先をコンテナ自身の pty だけに限っている。前提が崩れたときに危険度を見積もれるよう、
+//! 起動時に sysctl を読み、有効なら警告を 1 行出す。観測だけで、結果で起動の可否・seccomp・capability・
+//! Landlock を変えない（request 単位で ioctl を拒否する案は seccomp の拒否リストの契約を変えるため採らない）。
 //!
-//! #1658 のオーナー判断（2026-10-11）は「案 A（本モジュール）＋案 C（端末機能の実装時に前提を確かめ直す）」で、
-//! seccomp で ioctl を request 単位で拒否する案 B は採らない（`seccomp` の引数を読まない拒否リストの契約を
-//! 変えないため）。本モジュールは観測だけを行い、結果で起動の可否・seccomp・capability・Landlock を変えない。
-//!
-//! 案 C の再確認（exec の pty の割り当て。#3758・SUP-6・SEC-1）: `tty=true` の exec の子は制御端末を持つが、それは
-//! コンテナ自身の devpts の pty の slave で、`TIOCSTI` が届くのはその pty の入力キューだけである（ホストの端末 fd は
-//! 渡さず、`setsid` で呼び出し側の制御端末から切り離す。前提 (2)(3) は維持される）。前提 (1)（子が制御端末を持たない）は
-//! tty の exec では変わるが、seccomp での request 単位の拒否（案 B）は #1658 の判断どおり採らない。
+//! `tty=true` の exec の子（SUP-6・SEC-1）は制御端末を持つが、それはコンテナ自身の devpts の pty の slave で、
+//! `TIOCSTI` が届くのはその pty だけである（ホストの端末 fd は渡さず、`setsid` で呼び出し側の制御端末から
+//! 切り離す）。前提 (2)(3) は維持され、(1) だけが tty の exec で変わる。
 //!
 //! # 結果の区別と出力
 //!
@@ -30,19 +26,20 @@
 //! - `ReadFailed`: `NotFound` 以外の I/O 失敗
 //!
 //! procfs の内容は外部入力として扱う。読み取りは固定の上限で打ち切り、上限を超えたら解釈しない。ログの 1 行は
-//! 固定の本体を共通ログ型 [`LogLine`]（level `warn`。`ERR-4`・#3117）で組んだもので、procfs の内容・パス・
-//! errno 文字列を含めない（ログ行の偽装を防ぐ。`REPAIR-4`）。出力のバイト列は移行前の固定文字列と同一。
+//! 固定の本体を共通ログ型 [`LogLine`]（level `warn`。`ERR-4`）で組んだもので、procfs の内容・パス・
+//! errno 文字列を含めない（ログ行の偽装を防ぐ。`REPAIR-4`）。
 //!
 //! # 呼び出し元
 //!
-//! `exec::spawn_container_with_stages`（`spawn_container` を含む従来経路。結合試験専用・`exec-test-support`）と、本番 launcher の入口
-//! `exec::spawn_container_via_intermediate`（#2008）が、fork に成功した後、親の側で 1 回呼ぶ。
+//! `exec::spawn_container_with_stages`（`spawn_container` を含む。結合試験専用・`exec-test-support`）と、
+//! 本番 launcher の入口 `exec::spawn_container_via_intermediate` が、fork に成功した後、親の側で 1 回呼ぶ。
 //! 出力は core の診断ログの共通経路（`exec::emit_diagnostic_line_to`。AF_UNIX の socket 以外へは書かず、満杯でも
 //! 待たない。REPAIR-5）で、`exec::report_legacy_tiocsti_to` が行い、結果を `exec::LegacyTiocstiReport` で返す。
 //! 本モジュールは OS 非依存の観測と固定 1 行の生成だけを持ち、出力はしない。
 //! supervisor は start の成功後に同じ [`read_host`] と [`warning_line`] で自分のログ（`@supervisor-logs`）へも
-//! 1 行残す（stderr が AF_UNIX の socket でない構成では上の出力が捨てられるため。#2008）。`/proc/sys/dev/tty/legacy_tiocsti` はグローバルな値で、
-//! 親の user namespace から読んでも子と同じ値になる。非 Linux では常に `Absent` になり、呼び出し元は無い。
+//! 1 行残す（stderr が AF_UNIX の socket でない構成では上の出力が捨てられるため）。
+//! `/proc/sys/dev/tty/legacy_tiocsti` はグローバルな値で、親の user namespace から読んでも子と同じ値になる。
+//! 非 Linux では常に `Absent` になり、呼び出し元は無い。
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -168,7 +165,7 @@ fn encode_warning_line() -> Option<String> {
 
 /// `Enabled` のときの固定の 1 行（改行を含まない。改行は呼び出し元が付ける）。他の状態では `None`。
 ///
-/// 共通ログ型 [`LogLine`]（level `warn`）で初回だけ組み、以降は同じ文字列を返す（ERR-4・#3117）。
+/// 共通ログ型 [`LogLine`]（level `warn`）で初回だけ組み、以降は同じ文字列を返す（ERR-4）。
 /// 初回の確保を伴うため、fork した子の中では呼ばない（呼び出し元は fork 成功後の親の側か、
 /// supervisor の start 成功後）。
 pub fn warning_line(state: LegacyTiocsti) -> Option<&'static str> {

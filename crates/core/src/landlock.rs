@@ -1,4 +1,4 @@
-//! Landlock ABI 検出と fail-closed 判定（CORE-5・TASK-39.1・#181。Linux 限定）。
+//! Landlock ABI 検出と fail-closed 判定（CORE-5・TASK-39.1。Linux 限定）。
 //!
 //! # 役割
 //!
@@ -9,20 +9,17 @@
 //!
 //! # 呼び出し文脈・契約
 //!
-//! - ステージ列の Landlock 段（`exec/landlock.rs`・#184・TASK-39.4。適用は #183 の `apply` が担う）や
-//!   CLI / supervisor の事前チェックから呼ぶ。`ExecError` / `IsolationStage` への写像は `exec/landlock.rs`
-//!   が行い、本モジュールは `ErrorCode` までを決める
-//! - 検出した ABI は #182（TASK-39.2。`rules` 子モジュール）が handled access のマスク選択に使う
+//! - ステージ列の Landlock 段（`exec/landlock.rs`・TASK-39.4）や CLI / supervisor の事前チェックから呼ぶ。
+//!   `ExecError` / `IsolationStage` への写像は `exec/landlock.rs` が行い、本モジュールは `ErrorCode` までを決める
+//! - 検出した ABI は `rules` 子モジュール（TASK-39.2）が handled access のマスク選択に使う
 //! - syscall は `crate::sys::landlock_abi_version` のみ（読み取り専用の問い合わせ。権限を変えない）
 //! - ABI 不足は環境の前提条件違反であり、分離違反の試行ではないため SEC-4 の監査ログ対象にしない
 //!
-//! # 未実装範囲（REPAIR-3）
+//! # 構成（REPAIR-3）
 //!
-//! ステージ列への組み込み口（`StagePipeline::with_landlock`・#184）は実装済みだが、本番 launcher からの呼び出しと
-//! 制限適用の証跡（`LaunchReady`）は #1714 で配線済み。本モジュールは検出と拒否判定、純粋関数によるルール生成
-//! （`rules` 子モジュール・#182）、ruleset の適用（`apply` 子モジュール・#183。`landlock_create_ruleset` →
-//! `landlock_add_rule` → `landlock_restrict_self`）を提供する。適用関数 `apply_landlock_ruleset` は #184 の
-//! `exec/landlock.rs` が呼ぶ前提で crate 内公開に留める。
+//! 検出と拒否判定のほか、`rules` 子モジュール（純粋関数によるルール生成）と `apply` 子モジュール
+//! （`landlock_create_ruleset` → `landlock_add_rule` → `landlock_restrict_self` による適用。TASK-39.3）を提供する。
+//! 適用関数 `apply_landlock_ruleset` は crate 内公開に留め、ステージ列の Landlock 段（`with_landlock`）が呼ぶ。
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -55,13 +52,13 @@ use crate::traits::ErrorCode;
 /// 必須の最小 Landlock ABI（CORE-5: Linux 6.12+・ABI 6+）。
 pub const MIN_LANDLOCK_ABI: u32 = 6;
 
-/// カーネル監査へ拒否を残すログ制御フラグを渡せる最小の Landlock ABI（ABI 7。SEC-4・#2026）。
+/// カーネル監査へ拒否を残すログ制御フラグを渡せる最小の Landlock ABI（ABI 7。SEC-4）。
 pub const MIN_LANDLOCK_AUDIT_ABI: u32 = crate::launch_isolation::MIN_LANDLOCK_AUDIT_ABI;
 
 /// `landlock_restrict_self` へ渡す flags。既知の組み合わせだけを表す newtype（任意の値は作れない。REPAIR-2）。
 ///
 /// 渡すのは `LOG_NEW_EXEC_ON` だけで、`LOG_SAME_EXEC_OFF`・`LOG_SUBDOMAINS_OFF`（記録を抑える方向）と
-/// `TSYNC`（ABI 8）は使わない（SEC-4・#2026）。
+/// `TSYNC`（ABI 8）は使わない（SEC-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestrictSelfFlags(u32);
 
@@ -77,11 +74,12 @@ impl RestrictSelfFlags {
     }
 }
 
-/// Landlock の拒否をカーネル監査（`AUDIT_LANDLOCK_ACCESS`・`AUDIT_LANDLOCK_DOMAIN`）へ残せるか（SEC-4・CORE-5・#2026）。
+/// Landlock の拒否をカーネル監査（`AUDIT_LANDLOCK_ACCESS`・`AUDIT_LANDLOCK_DOMAIN`）へ残せるか（SEC-4・CORE-5）。
 ///
 /// カーネル監査の読み手は外部（auditd 等）で、本ランタイムは記録を要求するだけである。ワークロードの拒否の
 /// 証拠に `audit_log::landlock` のレコード（ランタイム自身のプローブの写像）を使わない。ホスト側の audit が
-/// 無効なら実際の記録は出ないため、`KernelAuditRequested` は「要求した」ことだけを表す（ホストの縮退の判定と方針は `audit_log::coverage`。#2027）。
+/// 無効なら実際の記録は出ないため、`KernelAuditRequested` は「要求した」ことだけを表す。
+/// ホストの縮退の判定と方針は `audit_log::coverage`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LandlockAuditMode {
@@ -125,7 +123,7 @@ impl LandlockAuditMode {
     }
 }
 
-/// ABI からカーネル監査のモードを決める（純粋関数。SEC-4・#2026）。
+/// ABI からカーネル監査のモードを決める（純粋関数。SEC-4）。
 pub fn landlock_audit_mode_for_abi(abi: u32) -> LandlockAuditMode {
     if abi >= MIN_LANDLOCK_AUDIT_ABI {
         LandlockAuditMode::KernelAuditRequested
@@ -159,7 +157,7 @@ impl LandlockAbi {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LandlockSupport {
-    /// カーネルが報告した ABI。#182 が handled access のマスク選択に使う。
+    /// カーネルが報告した ABI。`rules` が handled access のマスク選択に使う。
     pub abi: LandlockAbi,
     /// 要求した最小 ABI。
     pub required: LandlockAbi,
@@ -278,7 +276,7 @@ trait AbiProbe {
 }
 
 /// 結合試験専用: start が作った `spec` の config と検証済みの bind の集合（start が許可表で受けた暗黙の供給済み項目の
-/// 位置を含む）から、本番 launcher と同じ規則生成でパスルールを作る（OCI-4・CORE-5・SEC-1・#4718）。
+/// 位置を含む）から、本番 launcher と同じ規則生成でパスルールを作る（OCI-4・CORE-5・SEC-1）。
 ///
 /// `LandlockSupport` は検出を通らないと得られないため、実カーネルに依らず `abi` を検出値として評価する
 /// （[`MIN_LANDLOCK_ABI`] 未満は拒否）。利用者 tmpfs は渡さない。製品コードからは呼ばない。

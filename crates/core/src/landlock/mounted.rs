@@ -1,4 +1,4 @@
-//! pivot 前段が載せたマウントの識別子の記録と、Landlock の適用時の照合入力（#2071・CORE-5・SEC-1・SEC-4）。
+//! pivot 前段が載せたマウントの識別子の記録と、Landlock の適用時の照合入力（CORE-5・SEC-1・SEC-4）。
 //!
 //! # 役割
 //!
@@ -20,17 +20,17 @@
 //!   `mnt_id` はマウントが外れた後に再利用されうるので、`(st_dev, st_ino)` も照合して取り違えを防ぐ
 //! - 記録が引けない・観測できない・値が違うときはどれも `landlock_restrict_self` の前に拒否する（fail-closed）
 //!
-//! # 未実装範囲（REPAIR-3）
+//! # 現状の範囲（REPAIR-3）
 //!
 //! - exec の再適用（SUP-6）は、`state.json` に永続化した launch 時の識別子（`RecordedMountIdentity`）を
-//!   [`MountedTargets::from_recorded`] で組み直して [`MountCheck::Recorded`] で照合する（#3201）。識別子の無い旧記録は
-//!   exec の入口が `FailedPrecondition` で拒否するため、本モジュールの [`MountCheck::NotRecorded`] に落ちない。
+//!   [`MountedTargets::from_recorded`] で組み直して [`MountCheck::Recorded`] で照合する。識別子の無い旧記録は
+//!   exec の入口が `FailedPrecondition` で拒否するため、[`MountCheck::NotRecorded`] に落ちない。
 //!   マウント ID は restart で変わるが、restart は Running(新 pid) の更新で記録を新しい識別子へ置き換える（契約 12）
-//! - 読み取り専用の記録（`MountedTarget::read_only`。#1917）は bind の段の事後検証済みの値だけを持ち、exec の再適用も
-//!   永続化した値で照合する
-//! - 利用者の tmpfs・注入の宛先には今は Landlock のルールが無い。識別子は記録するが、照合の対象は
-//!   今あるルール（暗黙の `/dev` 系 3 本と bind）だけ
-//! - `STATX_MNT_ID_UNIQUE`（64 ビット・再利用されない ID）は使わない（#2130 の判断）。`mnt_id` の再利用による取り違えは
+//! - 読み取り専用の記録（`MountedTarget::read_only`）は bind の段の事後検証済みの値だけを持ち、exec
+//!   の再適用も永続化した値で照合する
+//! - 注入（`Inject`）・管理ルートの `/etc` ファイル（`EtcFile`）の宛先には Landlock のルールが無く、
+//!   識別子の記録だけを残す。照合の対象は暗黙の `/dev` 系 3 本・bind・利用者 tmpfs のルールだけ
+//! - `STATX_MNT_ID_UNIQUE`（64 ビット・再利用されない ID）は使わない。`mnt_id` の再利用による取り違えは
 //!   `(st_dev, st_ino)` の照合で防げており、一意性は restart をまたいで残らないため永続化した記録の強化にもならない。
 //!   使うには `statx` のラッパーを `sys` に新しい `unsafe` として足し（ユーザー承認が要る）、カーネル 6.8 未満では
 //!   fdinfo へ縮退する分岐も要る。必要になったら、その承認を得たうえで改めて採否を決める
@@ -64,7 +64,7 @@ pub(crate) enum MountedBy {
     Tmpfs,
     /// ファイル注入の段（注入ディレクトリの tmpfs）。
     Inject,
-    /// 管理ルートの `/etc/hosts`・`/etc/resolv.conf` の bind mount の段（識別子の記録のみ。Landlock のルールは作らない。NET-12・#1872）。
+    /// 管理ルートの `/etc/hosts`・`/etc/resolv.conf` の bind mount の段（識別子の記録のみ。Landlock のルールは作らない。NET-12）。
     /// ファイルの bind mount はアクセス時のパス探索がマウント点（rootfs 側の `/etc/hosts`）を経て rootfs の root ルールへ届くため、
     /// 実効の権利は root と同じで、`/sys` の sysfs（`build_path_rules_with_dev` の `/sys` の項）と同じ理由で個別のルールを要さない。
     EtcFile,
@@ -84,7 +84,7 @@ pub(crate) struct MountedTarget {
     pub(crate) destination: String,
     /// 載せた直後に観測した識別子。
     pub(crate) identity: MountIdentity,
-    /// 載せたマウントが読み取り専用か（bind は事後検証済みの値。それ以外の段は `false`。#1917・CORE-5）。
+    /// 載せたマウントが読み取り専用か（bind は事後検証済みの値。それ以外の段は `false`。CORE-5）。
     /// 検証済みの `ro` の bind に頼るルール（`requires_read_only_mount`）の適用時の照合に使う。
     pub(crate) read_only: bool,
 }
@@ -113,7 +113,7 @@ impl MountedTargets {
     }
 
     /// 分離の記録（`state.json` の `launch_isolation`）に残した launch 時の識別子から、exec の再適用が照合に使う
-    /// 記録を組み直す（SEC-1・SEC-4・#3201）。
+    /// 記録を組み直す（SEC-1・SEC-4）。
     ///
     /// [`Self::target_for`] の引き方と鏡写しにする: 暗黙の `/dev`・`/dev/pts` は専用 `/dev` の段、`/dev/shm` は
     /// **tmpfs の段**（宛先 `/dev/shm`。`DefaultDevices` にしない）、`Mount` は bind の段の同じ `index`、利用者 tmpfs は
@@ -166,7 +166,7 @@ impl MountedTargets {
     ///
     /// - `Implicit{Dev|DevPts}` は専用 `/dev` の段、`Implicit{DevShm}` は tmpfs の段で宛先が `/dev/shm` の件
     /// - `Mount{index}` は bind の段の同じ `index`
-    /// - `UserTmpfs` は tmpfs の段で宛先がルールの宛先（`destination`）と一致する件（SUP-12・#2625）
+    /// - `UserTmpfs` は tmpfs の段で宛先がルールの宛先（`destination`）と一致する件（SUP-12）
     pub(crate) fn expected_for(
         &self,
         origin: &RuleOrigin,
@@ -175,7 +175,7 @@ impl MountedTargets {
         self.target_for(origin, destination).map(|t| &t.identity)
     }
 
-    /// [`Self::expected_for`] と同じ引き方で、記録 1 件（`read_only` を含む）を返す（#1917）。
+    /// [`Self::expected_for`] と同じ引き方で、記録 1 件（`read_only` を含む）を返す。
     pub(crate) fn target_for(
         &self,
         origin: &RuleOrigin,
@@ -200,9 +200,9 @@ impl MountedTargets {
 pub(crate) enum MountCheck<'a> {
     /// launch 経路。pivot 前段が記録した識別子と照合する。ルールが Mount 由来で記録が引けなければ拒否する。
     Recorded(&'a MountedTargets),
-    /// launch 時の記録を照合に使えない経路（結合試験専用の観測関数。exec の再適用は #3201 で `Recorded` になった）。暗黙のマウントの
-    /// fs 種別・独立性の確認は従来どおり行い、識別子の照合はしない（弱めない。REPAIR-3 の例外。launch の入口
-    /// 〔`StagePipeline`〕はこの variant を構築しない）。
+    /// launch 時の記録を照合に使えない経路（結合試験専用の観測関数。exec の再適用は `Recorded`）。
+    /// 暗黙のマウントの fs 種別・独立性の確認は行い、識別子の照合はしない（弱めない。REPAIR-3 の例外。
+    /// launch の入口〔`StagePipeline`〕はこの variant を構築しない）。
     NotRecorded,
 }
 
@@ -225,7 +225,7 @@ mod tests {
         }
     }
 
-    /// CORE-5・#2071: 型付きのキーで引き、同じキーは後勝ち。`/dev/shm` は tmpfs の段の宛先で引く。
+    /// CORE-5: 型付きのキーで引き、同じキーは後勝ち。`/dev/shm` は tmpfs の段の宛先で引く。
     #[test]
     fn core5_2071_mounted_targets_lookup_is_typed_and_last_wins() {
         let mut m = MountedTargets::new();
@@ -275,7 +275,7 @@ mod tests {
         assert_eq!(m.targets().len(), 7);
     }
 
-    /// CRI-2・CORE-5・SEC-1（#4888）: `/dev/shm` を bind で受けた起動の記録は `Bind{index}` が `/dev/shm` を引き、tmpfs の段の
+    /// CRI-2・CORE-5・SEC-1: `/dev/shm` を bind で受けた起動の記録は `Bind{index}` が `/dev/shm` を引き、tmpfs の段の
     /// `/dev/shm`（暗黙分）は無い。暗黙の `DevShm` の規則は `WithoutShm` で作らないため、引きは `None` のまま（照合は規則の
     /// 由来が `Mount` のものだけ）。
     #[test]
@@ -300,7 +300,7 @@ mod tests {
         );
     }
 
-    /// CORE-5・#2071: 上限を超える件数は記録しない。
+    /// CORE-5: 上限を超える件数は記録しない。
     #[test]
     fn core5_2071_mounted_targets_rejects_over_capacity() {
         let mut m = MountedTargets::new();

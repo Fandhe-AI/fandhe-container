@@ -1,53 +1,51 @@
-//! Landlock ruleset のカーネルへの適用（CORE-5・TASK-39.3・#183。Linux 限定）。
+//! Landlock ruleset のカーネルへの適用（CORE-5・TASK-39.3。Linux 限定）。
 //!
 //! # 役割
 //!
-//! `build_path_rules`（#182・`rules` 子モジュール）が作った [`LandlockRuleset`] を、
+//! `build_path_rules`（`rules` 子モジュール）が作った [`LandlockRuleset`] を、
 //! `landlock_create_ruleset` → `landlock_add_rule(PATH_BENEATH)` → `landlock_restrict_self` の順で
 //! 呼び出しスレッドへ適用する。前提（`NO_NEW_PRIVS`・単一スレッド）が満たされなければ、
 //! ruleset を作る前に [`LandlockApplyError`] で拒否する（fail-closed。「Landlock 無しで続行」しない）。
 //!
 //! # 呼び出し文脈・契約
 //!
-//! - ステージ列の Landlock 段（`exec/landlock.rs`・#184・TASK-39.4）が pivot_root 後・exec 直前の
-//!   単一スレッドの子プロセスから [`apply_landlock_ruleset`] を呼ぶ。`ExecError` / `IsolationStage` への
-//!   写像は `exec/landlock.rs` が行い、本モジュールは `ErrorCode` までを決める
-//! - `PR_SET_NO_NEW_PRIVS` は固定ステージ `no_new_privs`（TASK-27.4.3・#833）が先に立てる。本関数は
-//!   それを再度設定せず、立っていることを自前で検証する。カーネルは呼び出し元が user namespace 内で
-//!   `CAP_SYS_ADMIN` を持つと NNP 無しでも `landlock_restrict_self` を許すため、この検証が実際の防御になる
-//!   （seccomp の適用と同じ根拠）
+//! - ステージ列の Landlock 段（`exec/landlock.rs`・TASK-39.4）が pivot_root 後・exec
+//!   直前の単一スレッドの子から [`apply_landlock_ruleset`] を呼ぶ。`ExecError` / `IsolationStage` への写像は `exec/landlock.rs`
+//!   が行い、本モジュールは `ErrorCode` までを決める
+//! - `PR_SET_NO_NEW_PRIVS` は固定ステージ `no_new_privs`（TASK-27.4.3）が先に立てる。本関数は再設定せず、
+//!   立っていることを自前で検証する。カーネルは user namespace 内の `CAP_SYS_ADMIN` があると NNP 無しでも
+//!   `landlock_restrict_self` を許すため、この検証が実際の防御になる（seccomp の適用と同じ根拠）
 //! - 適用は呼び出したスレッドにしか効かず不可逆。そのため `Threads: 1` を適用の前後で確認する
-//! - ルールのパスは pivot 後の `/` 起点で 1 要素ずつ `O_NOFOLLOW` の fd で辿って固定する（TOCTOU・
-//!   symlink 対策）。symlink・不在・開けないパスはスキップせず拒否する。exec の再適用（SUP-6・
-//!   TASK-163.3）は、`setns` 参加後に開いてコンテナの rootfs と照合済みの `/` の fd を起点として渡す
-//!   （[`apply_landlock_ruleset_with`]。照合した実体と辿る起点を同じ fd にする）。ルールのパスは
-//!   `..` を含まない正規化済みの要素列（`RulePath`）で、各要素を symlink 非追従で開くため、起点の
-//!   ディレクトリの外へは解決されない
-//! - 暗黙のマウント（`RuleOrigin::Implicit`。`/dev`・`/dev/pts`・`/dev/shm`）のルールは、ruleset が fork 前に親で
-//!   作られ子のマウントの証跡と結びつかないため、適用時に開いた fd（開き直さない）が期待する fs（tmpfs / devpts）
-//!   の独立したマウントのルート（`st_dev` が `..` と異なる）であることを確かめてから足す。パスが無ければ
-//!   `ImplicitMountMissing`、別の fs・素のディレクトリなら `ImplicitMountMismatch`（どちらも `FailedPrecondition`）で
-//!   拒否する（#1672 事後監査 P2。exec の再適用でも同じ判定を通る）
-//! - Mount 由来のルール（暗黙のマウントと bind。`RuleOrigin::Implicit` / `Mount`）は、launch 経路（[`MountCheck::Recorded`]）で
-//!   pivot 前段が載せた直後に記録したマウントの識別子（`mnt_id`・`st_dev`・`st_ino`。`mounted` 子モジュール）と、
-//!   適用時に開いた fd の識別子が一致することも要求する。記録が引けない（`MountRecordMissing`）・観測できない
-//!   （`MountIdentityUnobservable`）・`mnt_id` が違う（`MountIdentityMismatch`）・ルートでない（`MountNotRoot`）
-//!   はどれも `landlock_add_rule` の前に拒否する（#2071・CORE-5・SEC-1）。exec の再適用は launch 時の記録を持たない
-//!   ため [`MountCheck::NotRecorded`] で、この照合は行わない（REPAIR-3。後続作業）
-//! - syscall は `crate::sys` の安全なラッパーのみを使い、`unsafe` を持たない。実カーネルは
-//!   [`LandlockKernel`] の差し込み点で隔離し、単体テストは偽カーネルで呼び出し順を照合する
+//! - ルールのパスは pivot 後の `/` 起点で 1 要素ずつ `O_NOFOLLOW` の fd で辿って固定する（TOCTOU・symlink 対策）。
+//!   symlink・不在・開けないパスはスキップせず拒否する。exec の再適用（SUP-6・TASK-163.3）は、`setns`
+//!   参加後に開いてコンテナの rootfs と照合済みの `/` の fd を起点として渡す（[`apply_landlock_ruleset_with`]。
+//!   照合した実体と辿る起点を同じ fd にする）。パスは `..` を含まない正規化済みの要素列（`RulePath`）で、
+//!   各要素を symlink 非追従で開くため起点の外へは解決されない
+//! - 暗黙のマウント（`RuleOrigin::Implicit`。`/dev`・`/dev/pts`・`/dev/shm`）のルールは、ruleset が fork
+//!   前に親で作られ子のマウントの証跡と結びつかないため、適用時に開いた fd（開き直さない）が期待する fs
+//!   （tmpfs / devpts）の独立したマウントのルート（`st_dev` が `..` と異なる）であることを確かめてから足す。
+//!   パスが無ければ `ImplicitMountMissing`、別の fs・素のディレクトリなら `ImplicitMountMismatch`（どちらも
+//!   `FailedPrecondition`）で拒否する（exec の再適用でも同じ判定）
+//! - Mount 由来のルール（`RuleOrigin::Implicit` / `Mount`）は、[`MountCheck::Recorded`] で、pivot
+//!   前段が載せた直後に記録した識別子（`mnt_id`・`st_dev`・`st_ino`。`mounted` 子モジュール）と適用時に開いた fd
+//!   の識別子の一致も要求する。記録が引けない（`MountRecordMissing`）・観測できない（`MountIdentityUnobservable`）
+//!   ・`mnt_id` が違う（`MountIdentityMismatch`）・ルートでない（`MountNotRoot`）はどれも `landlock_add_rule` の前に拒否する
+//!   （CORE-5・SEC-1）。exec の再適用も `state.json` に永続化した識別子で `Recorded` として照合する。
+//!   [`MountCheck::NotRecorded`] は結合試験専用の観測関数だけが使い、この照合をしない（REPAIR-3）
+//! - syscall は `crate::sys` の安全なラッパーのみを使い、`unsafe` を持たない。実カーネルは [`LandlockKernel`]
+//!   の差し込み点で隔離し、単体テストは偽カーネルで呼び出し順を照合する
 //! - 分離違反の試行の監査ログ記録（SEC-4）は TASK-41 の範囲で、本モジュールは記録しない。ただし ABI 7 以上では
 //!   `landlock_restrict_self` にログ制御フラグ（`LOG_NEW_EXEC_ON`）を渡し、カーネル監査へ拒否を残す要求をする
-//!   （ABI 7 未満は flags 0 で縮退し、[`LandlockApplyReport::audit`] に出す。#2026）
+//!   （ABI 7 未満は flags 0 で縮退し、[`LandlockApplyReport::audit`] に出す）
 //!
-//! # 未実装範囲（REPAIR-3）
+//! # 配送と証跡（REPAIR-3）
 //!
-//! - Mount 由来のルールの識別子の照合の違反（`MountNotRoot`・`MountIdentityMismatch`・`MountNotReadOnly`）は
-//!   `exec/landlock.rs` の写像で SEC-4 の違反理由（`ViolationReason::LandlockMount*`）へ対応づけ済みで、launch 経路は
-//!   親の `AuditSink` まで配線済み（子が状態 pipe に `E landlock ...` を書き、親が層 `mount` に記録する。#2130）。
-//!   未実装なのは exec の再適用（`NotRecorded`）での識別子の照合と、その違反の配送（識別子の永続化が前提。後続 issue）
-//! - ステージ列への組み込み口（`with_landlock`・#184）は実装済み。[`LandlockApplyReport`] は制限適用の証跡では
-//!   なく、`require_restriction_evidence` の判定には使えない（証跡は `with_landlock` 経由の適用成功時に `run_then` が作る `LaunchReady`。#1714）。
+//! - Mount 由来のルールの識別子の照合の違反（`MountNotRoot`・`MountIdentityMismatch`・`MountNotReadOnly`）は `exec/landlock.rs`
+//!   の写像で SEC-4 の違反理由（`ViolationReason::LandlockMount*`）へ対応づけ、親の `AuditSink` まで届く（launch
+//!   経路は子が状態 pipe に `E landlock ...` を書き、親が層 `mount` に記録する。exec の再適用は worker
+//!   の結果行で届く）
+//! - [`LandlockApplyReport`] は制限適用の証跡ではなく、`require_restriction_evidence` の判定には使えない
+//!   （証跡は `with_landlock` 経由の適用成功時に `run_then` が作る `LaunchReady`）
 
 use std::ffi::CString;
 use std::fmt;
@@ -108,7 +106,7 @@ pub enum LandlockApplyErrorKind {
     BecameMultiThreaded,
     /// 対応外アーキテクチャ。
     UnsupportedArchitecture,
-    /// 暗黙のマウント（`/dev`・`/dev/pts`・`/dev/shm`）のパスが無い（#1672 事後監査 P2）。ランタイムが
+    /// 暗黙のマウント（`/dev`・`/dev/pts`・`/dev/shm`）のパスが無い。ランタイムが
     /// そのマウントを載せていない（例: `--ipc=host` で `/dev/shm` を載せない構成に
     /// `ImplicitDevMounts::All` の ruleset を使った）ことを表し、`Internal` と区別する。
     ImplicitMountMissing {
@@ -118,7 +116,7 @@ pub enum LandlockApplyErrorKind {
         mount: ImplicitDevMount,
     },
     /// 暗黙のマウントのパスはあるが、期待する fs（tmpfs / devpts）の独立したマウントのルートではない
-    /// （#1672 事後監査 P2。イメージ同梱の `dev` ディレクトリのままで、ランタイムがマウントしていない等）。
+    /// （イメージ同梱の `dev` ディレクトリのままで、ランタイムがマウントしていない等）。
     ImplicitMountMismatch {
         /// ルールの位置。
         index: usize,
@@ -126,23 +124,23 @@ pub enum LandlockApplyErrorKind {
         mount: ImplicitDevMount,
     },
     /// Mount 由来のルールに対応する pivot 前段のマウントの記録が無い（配線ミス。マウントを載せていないのに
-    /// ルールだけがある。#2071・CORE-5・SEC-1）。分離違反の試行ではない。
+    /// ルールだけがある。CORE-5・SEC-1）。分離違反の試行ではない。
     MountRecordMissing {
         /// ルールの位置。
         index: usize,
     },
     /// ルール対象の `mnt_id` は記録と一致するが、`(st_dev, st_ino)` が記録したルートと違う
-    /// （マウントのルートではなく、その配下を指している。#2071）。
+    /// （マウントのルートではなく、その配下を指している）。
     MountNotRoot {
         /// ルールの位置。
         index: usize,
     },
-    /// ルール対象の `mnt_id` が記録と違う（宛先に別のマウントが重なった・入れ替わった。#2071）。
+    /// ルール対象の `mnt_id` が記録と違う（宛先に別のマウントが重なった・入れ替わった）。
     MountIdentityMismatch {
         /// ルールの位置。
         index: usize,
     },
-    /// ルール対象のマウントの識別子を観測できなかった（fdinfo の読み取り・`fstat` の失敗。fail-closed。#2071）。
+    /// ルール対象のマウントの識別子を観測できなかった（fdinfo の読み取り・`fstat` の失敗。fail-closed）。
     MountIdentityUnobservable {
         /// ルールの位置。
         index: usize,
@@ -151,7 +149,7 @@ pub enum LandlockApplyErrorKind {
     },
     /// 祖先の書き込み権を VFS の読み取り専用属性で打ち消すルール（検証済みの `ro` の bind。`requires_read_only_mount`）の
     /// 対象が、実際には読み取り専用でない（`fstatfs` の `ST_RDONLY` が無い、観測できない、記録の `read_only` が偽）。
-    /// `landlock_add_rule` の前に拒否する（書き込みを禁じる層が Landlock には無いため。#1917・CORE-5・SEC-1）。
+    /// `landlock_add_rule` の前に拒否する（書き込みを禁じる層が Landlock には無いため。CORE-5・SEC-1）。
     MountNotReadOnly {
         /// ルールの位置。
         index: usize,
@@ -257,11 +255,11 @@ pub struct LandlockApplyReport {
     pub file_rules: usize,
     /// 絞った結果が空になり追加しなかったルール数（「配下を全拒否」と同じ意味）。
     pub skipped_empty: usize,
-    /// 実在（期待する fs の独立したマウントのルート）を確かめた暗黙のマウントの数（#1672 事後監査 P2）。
+    /// 実在（期待する fs の独立したマウントのルート）を確かめた暗黙のマウントの数。
     pub implicit_mounts_verified: usize,
-    /// 記録したマウントの識別子と一致を確かめた Mount 由来のルールの数（`MountCheck::Recorded` のときだけ増える。#2071）。
+    /// 記録したマウントの識別子と一致を確かめた Mount 由来のルールの数（`MountCheck::Recorded` のときだけ増える）。
     pub mounts_verified: usize,
-    /// カーネル監査へ拒否を残す要求のモード（SEC-4・#2026）。縮退していれば `Unavailable`。
+    /// カーネル監査へ拒否を残す要求のモード（SEC-4）。縮退していれば `Unavailable`。
     pub audit: LandlockAuditMode,
 }
 
@@ -272,7 +270,7 @@ pub(crate) enum PathKind {
     File,
 }
 
-/// 暗黙のマウントのルール対象 fd の観測値（[`check_implicit_mount`] の入力。#1672 事後監査 P2）。
+/// 暗黙のマウントのルール対象 fd の観測値（[`check_implicit_mount`] の入力）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MountProbe {
     /// `statfs.f_type`。
@@ -315,9 +313,9 @@ pub(crate) trait LandlockKernel {
     ) -> Result<(), SysError>;
     /// 暗黙のマウントのルール対象（`open_rule_path` が返した fd。開き直さない）を観測する。
     fn probe_mount(&self, path: &Self::PathFd) -> Result<MountProbe, SysError>;
-    /// ルール対象（`open_rule_path` が返した fd。開き直さない）のマウントの識別子を観測する（#2071）。
+    /// ルール対象（`open_rule_path` が返した fd。開き直さない）のマウントの識別子を観測する。
     fn mount_identity(&self, path: &Self::PathFd) -> Result<MountIdentity, SysError>;
-    /// ルール対象（開き直さない）のマウントのフラグを観測する（`ro` の bind に頼るルールの確認。#1917）。
+    /// ルール対象（開き直さない）のマウントのフラグを観測する（`ro` の bind に頼るルールの確認）。
     fn mount_flags(&self, path: &Self::PathFd) -> Result<sys::MountFlags, SysError>;
 }
 
@@ -329,7 +327,7 @@ struct RealKernel<'a> {
     /// 呼び出し側が検証済みのディレクトリの fd（exec 経路。`setns` 後にコンテナの rootfs と照合した `/`）。
     root: Option<BorrowedFd<'a>>,
     /// `mnt_id` を読む fdinfo の起点（保持した自プロセスの `/proc/<pid>`）。`None` は `/proc/thread-self`（launch 経路）。
-    /// exec の再適用は `setns` の後に `thread-self` が解決できないため `Some` を渡す（#3201）。
+    /// exec の再適用は `setns` の後に `thread-self` が解決できないため `Some` を渡す。
     fdinfo_dir: Option<BorrowedFd<'a>>,
 }
 
@@ -432,7 +430,7 @@ fn open_beneath(root: OwnedFd, path: &str) -> Result<(OwnedFd, PathKind), OpenEr
     Ok((cur, PathKind::Dir))
 }
 
-/// pivot 前段が載せた直後のマウント先（`root` 配下の `destination`）の識別子を記録する（#2071・CORE-5・SEC-1）。
+/// pivot 前段が載せた直後のマウント先（`root` 配下の `destination`）の識別子を記録する（CORE-5・SEC-1）。
 ///
 /// `exec/process.rs` の `RealPrePivotOps` が、各段の成功直後（`mount_tmpfs`・`inject_files`・`mount_binds`・
 /// `create_default_devices`）に呼ぶ。適用時の照合（[`check_mount_identity`]）と同じ辿り方・同じ観測
@@ -461,14 +459,14 @@ fn st_dev(fd: &OwnedFd) -> Result<u64, SysError> {
 
 impl MountIdentity {
     /// `fd`（`O_PATH` のディレクトリ・ファイル）の識別子を観測する。`mnt_id` は `/proc/thread-self/fdinfo/N`、
-    /// `(st_dev, st_ino)` は `fstat`。pivot 前段の記録と適用時の照合が同じ関数を使い、出どころを揃える
-    /// （#2071）。fdinfo は上限つきで読む。
+    /// `(st_dev, st_ino)` は `fstat`。pivot 前段の記録と適用時の照合が同じ関数を使い、出どころを揃える。
+    /// fdinfo は上限つきで読む。
     pub(crate) fn of_fd(fd: &OwnedFd) -> Result<Self, SysError> {
         Self::of_fd_with(fd, None)
     }
 
     /// [`Self::of_fd`] の、`mnt_id` を保持した procfs ディレクトリ `fdinfo_dir`（`/proc/<自分の pid>`）の
-    /// `fdinfo/N` から読む版（exec の再適用。`setns` の後に `thread-self` が解決できないため。#3201）。
+    /// `fdinfo/N` から読む版（exec の再適用。`setns` の後に `thread-self` が解決できないため）。
     pub(crate) fn of_fd_in(fdinfo_dir: BorrowedFd<'_>, fd: &OwnedFd) -> Result<Self, SysError> {
         Self::of_fd_with(fd, Some(fdinfo_dir))
     }
@@ -499,7 +497,7 @@ impl MountIdentity {
     }
 }
 
-/// Mount 由来のルール対象が、pivot 前段が載せたマウントのルートであることの判定（純粋関数。#2071・CORE-5・SEC-1）。
+/// Mount 由来のルール対象が、pivot 前段が載せたマウントのルートであることの判定（純粋関数。CORE-5・SEC-1）。
 ///
 /// `mnt_id` が違えば別のマウント（重ねられた・入れ替わった）、`mnt_id` が同じで `(st_dev, st_ino)` が違えば
 /// マウントのルートではなくその配下。どちらも拒否する。
@@ -525,7 +523,7 @@ fn check_mount_identity(
     Ok(())
 }
 
-/// 暗黙のマウントの実在の判定（純粋関数。#1672 事後監査 P2・CORE-5・SEC-1）。
+/// 暗黙のマウントの実在の判定（純粋関数。CORE-5・SEC-1）。
 ///
 /// `ImplicitDevMounts::All` 等の ruleset は fork 前に親で作るため、子で実際に `/dev`・`/dev/pts`・`/dev/shm` が
 /// 載ったことの証跡とは結びつかない。適用の時点で、ルール対象が期待する fs（`/dev`・`/dev/shm` は tmpfs、
@@ -556,10 +554,10 @@ fn check_implicit_mount(
     ))
 }
 
-/// 生成済みの ruleset を呼び出しスレッドへ適用する（CORE-5・TASK-39.3・#183。不可逆）。
+/// 生成済みの ruleset を呼び出しスレッドへ適用する（CORE-5・TASK-39.3。不可逆）。
 ///
 /// 前提検査（NNP・単一スレッド）は ruleset を作る前に行い、違反なら何も変えず、fd も作らない。
-/// 呼び出しは #184 のステージ（`exec/landlock.rs`）から単一スレッドの子プロセスで行う。
+/// 呼び出しは Landlock 段（`exec/landlock.rs`・TASK-39.4）から単一スレッドの子プロセスで行う。
 // テストビルドでは `stages.rs` が偽物へ差し替えるため、本物は結合試験用の観測関数だけが呼ぶ。
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn apply_landlock_ruleset(
@@ -569,12 +567,12 @@ pub(crate) fn apply_landlock_ruleset(
     apply_landlock_ruleset_with(ruleset, &mut ThreadCountSource::ProcSelf, None, None, check)
 }
 
-/// [`apply_landlock_ruleset`] のスレッド数取得元とルールパスの起点を差し替える版（SUP-6・TASK-163.3・#502）。
+/// [`apply_landlock_ruleset`] のスレッド数取得元とルールパスの起点を差し替える版（SUP-6・TASK-163.3）。
 ///
 /// exec の再適用が、`setns` の前に開いた status fd と、`setns` の後に開いてコンテナの rootfs と照合した
 /// `/` の fd（`root`）を渡すために使う。`root` が `None` なら呼び出しプロセスの `/` を起点にする
 /// （[`apply_landlock_ruleset`] と同じ）。`fdinfo_dir` は `mnt_id` を読む fdinfo の起点（保持した自プロセスの
-/// `/proc/<pid>`）で、`None` は `/proc/thread-self`（#3201）。前提検査（NNP・適用前後の `Threads: 1`）と、パスの辿り方
+/// `/proc/<pid>`）で、`None` は `/proc/thread-self`。前提検査（NNP・適用前後の `Threads: 1`）と、パスの辿り方
 /// （1 要素ずつ symlink 非追従・解決できないパスは拒否）は [`apply_landlock_ruleset`] と同一。
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn apply_landlock_ruleset_with(
@@ -650,7 +648,7 @@ fn apply_with<K: LandlockKernel>(
         let (fd, kind) = kernel
             .open_rule_path(&rule.path)
             .map_err(|e| match (e, implicit) {
-                // 暗黙のマウントが無いのは設定・起動順の問題で、内部エラーにしない（`--ipc=host` 等。#1672 事後監査 P2）。
+                // 暗黙のマウントが無いのは設定・起動順の問題で、内部エラーにしない（`--ipc=host` 等）。
                 (OpenError::Sys(SysError::Os(errno)), Some(mount)) if errno == sys::ENOENT => {
                     LandlockApplyError::new(
                         ErrorCode::FailedPrecondition,
@@ -697,7 +695,7 @@ fn apply_with<K: LandlockKernel>(
             report.implicit_mounts_verified += 1;
         }
         // Mount 由来のルール（暗黙の `/dev` 系と bind）は、pivot 前段が載せた直後に記録した識別子と、いま開いた fd
-        // の識別子が一致することを要求する。`add_rule` の前に拒否するため、誤った木には権利が付かない（#2071）。
+        // の識別子が一致することを要求する。`add_rule` の前に拒否するため、誤った木には権利が付かない。
         if let MountCheck::Recorded(recorded) = check
             && rule.origin.is_mount_origin()
         {
@@ -719,7 +717,7 @@ fn apply_with<K: LandlockKernel>(
             report.mounts_verified += 1;
         }
         // 祖先の書き込み権を VFS の読み取り専用属性で打ち消すルール（検証済みの `ro` の bind）は、対象のマウントが
-        // 実際に読み取り専用であることを確かめてから足す。launch の経路では記録の `read_only` も照合する（#1917）。
+        // 実際に読み取り専用であることを確かめてから足す。launch の経路では記録の `read_only` も照合する。
         if super::rules::requires_read_only_mount(ruleset.rules(), index) {
             let not_ro = || {
                 LandlockApplyError::new(
@@ -760,7 +758,7 @@ fn apply_with<K: LandlockKernel>(
     }
 
     // ABI 7 以上はログ制御フラグでカーネル監査へ拒否を残す。失敗しても flags 0 でやり直さない（記録を黙って
-    // 失わない。fail-closed。SEC-4・#2026）。
+    // 失わない。fail-closed。SEC-4）。
     let audit = ruleset.audit_mode();
     kernel
         .restrict_self(&rs, audit.restrict_self_flags())
@@ -809,7 +807,7 @@ pub struct LandlockEnforcementObservation {
 }
 
 /// 本番の適用経路（[`apply_landlock_ruleset`]）を呼び出しスレッドへ適用し、遮断を観測する
-/// （CORE-5・TASK-39.3・#183。結合試験専用）。
+/// （CORE-5・TASK-39.3。結合試験専用）。
 ///
 /// 適用は不可逆・単一スレッド前提のため、`tests/landlock_enforcement.rs`（`harness = false`）から
 /// 使い捨ての子プロセスの中で呼ぶ。`unsafe` を `sys` の外へ出さないため syscall はここで肩代わりする。
@@ -1205,7 +1203,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・#2026: ABI で `landlock_restrict_self` の flags と縮退の表示が切り替わる。
+    /// SEC-4: ABI で `landlock_restrict_self` の flags と縮退の表示が切り替わる。
     #[test]
     fn sec4_restrict_self_flags_follow_abi() {
         let rules = vec![PathRule {
@@ -1272,7 +1270,7 @@ mod tests {
         assert_eq!(e.code, ErrorCode::Internal);
     }
 
-    /// CORE-5・SEC-1（#1672 事後監査 P2）: 暗黙のマウントは、開いた fd が期待する fs（`/dev`・`/dev/shm` は tmpfs、
+    /// CORE-5・SEC-1: 暗黙のマウントは、開いた fd が期待する fs（`/dev`・`/dev/shm` は tmpfs、
     /// `/dev/pts` は devpts）の独立したマウントのルートであることを、ルールを足す前に確かめる。
     #[test]
     fn core5_sec1_apply_verifies_implicit_mounts_before_adding_rules() {
@@ -1312,14 +1310,14 @@ mod tests {
                 "threads".into(),
             ]
         );
-        // root と `mounts[]` 由来のルールは観測しない（従来どおり）。
+        // root と `mounts[]` 由来のルールは観測しない。
         let k = Fake::ok(2);
         let r = apply_with(&k, &rs(&[AccessFs::READ, AccessFs::READ])).expect("applied");
         assert_eq!(r.implicit_mounts_verified, 0);
         assert!(!k.calls().iter().any(|c| c.starts_with("probe")));
     }
 
-    /// CORE-5・SEC-1（#1672 事後監査 P2）: 暗黙のマウントが別の fs・親と同じ fs（素のディレクトリ）・
+    /// CORE-5・SEC-1: 暗黙のマウントが別の fs・親と同じ fs（素のディレクトリ）・
     /// 非ディレクトリなら、ルールを足さず `FailedPrecondition` の `landlock_implicit_mount_mismatch` で拒否する。
     #[test]
     fn core5_sec1_apply_rejects_implicit_mount_that_is_not_mounted() {
@@ -1393,9 +1391,9 @@ mod tests {
         );
     }
 
-    /// SUP-12・CORE-5（#1672 事後監査 P2）: 暗黙のマウントのパスが無い（`--ipc=host` で `/dev/shm` を載せない
+    /// SUP-12・CORE-5: 暗黙のマウントのパスが無い（`--ipc=host` で `/dev/shm` を載せない
     /// 構成に `All` を使った等）ときは `Internal` ではなく、原因の分かる `FailedPrecondition` の
-    /// `landlock_implicit_mount_missing` で拒否する。`mounts[]` 由来のパスの不在は従来どおり `Internal`。
+    /// `landlock_implicit_mount_missing` で拒否する。`mounts[]` 由来のパスの不在は `Internal`。
     #[test]
     fn sup12_core5_apply_reports_missing_implicit_mount_as_failed_precondition() {
         let mut k = Fake::ok(4);
@@ -1432,7 +1430,7 @@ mod tests {
         .expect("applied");
         assert_eq!(r.implicit_mounts_verified, 2);
         assert!(!k.calls().contains(&"open:/dev/shm".to_string()));
-        // 暗黙のマウントでも ENOENT 以外の errno は従来どおり写す。
+        // 暗黙のマウントでも ENOENT 以外の errno は通常どおり写す。
         let mut k = Fake::ok(2);
         k.open = vec![
             Ok(PathKind::Dir),
@@ -1449,7 +1447,7 @@ mod tests {
         );
     }
 
-    /// CORE-5・SEC-1（#1672 事後監査 P2）: 実カーネルの観測で、マウントでない素のディレクトリは `st_dev` が
+    /// CORE-5・SEC-1: 実カーネルの観測で、マウントでない素のディレクトリは `st_dev` が
     /// `..` と同じになり、暗黙のマウントとして通らない（イメージ同梱の `dev` に権利を付けない）。
     #[test]
     fn core5_sec1_real_probe_rejects_plain_directory() {
@@ -1569,7 +1567,7 @@ mod tests {
         super::apply_with(k, rs, MountCheck::Recorded(m))
     }
 
-    /// CORE-5・SEC-1・#2071: 識別子の判定。`mnt_id` 違いは別マウント、`mnt_id` 同一で `(dev, ino)` 違いは
+    /// CORE-5・SEC-1: 識別子の判定。`mnt_id` 違いは別マウント、`mnt_id` 同一で `(dev, ino)` 違いは
     /// マウントのルートではない。
     #[test]
     fn core5_2071_identity_match_mismatch_not_root() {
@@ -1601,7 +1599,7 @@ mod tests {
         );
     }
 
-    /// CORE-5・#2071: 記録と一致する bind は通り、`mounts_verified` が増え、`add_rule` が呼ばれる。
+    /// CORE-5: 記録と一致する bind は通り、`mounts_verified` が増え、`add_rule` が呼ばれる。
     #[test]
     fn core5_2071_recorded_bind_rule_matches() {
         let k = Fake::ok(2);
@@ -1644,7 +1642,7 @@ mod tests {
         m
     }
 
-    /// CORE-5・SEC-1・#1917: `ro` の bind に頼るルールは、開いた fd のマウントが `ST_VALID | ST_RDONLY` なら通り、
+    /// CORE-5・SEC-1: `ro` の bind に頼るルールは、開いた fd のマウントが `ST_VALID | ST_RDONLY` なら通り、
     /// `landlock_add_rule` の前に `fstatfs` で確かめる。頼らないルール（root）には問い合わせない。
     #[test]
     fn core5_1917_readonly_bind_rule_checks_flags_before_add_rule() {
@@ -1661,7 +1659,7 @@ mod tests {
         assert!(!calls.contains(&"flags:0".to_string()), "{calls:?}");
     }
 
-    /// CORE-5・SEC-1・#1917: 書き込み可能・`ST_VALID` なし・観測失敗はいずれも `MountNotReadOnly`
+    /// CORE-5・SEC-1: 書き込み可能・`ST_VALID` なし・観測失敗はいずれも `MountNotReadOnly`
     /// （`FailedPrecondition`）で、`add_rule`・`restrict_self` を呼ばない（fail-closed）。
     #[test]
     fn core5_1917_not_read_only_mount_refuses_before_add_rule() {
@@ -1685,7 +1683,7 @@ mod tests {
         }
     }
 
-    /// CORE-5・SEC-1・#1917: launch の経路（`Recorded`）では、記録の `read_only` も真であることを要求する。
+    /// CORE-5・SEC-1: launch の経路（`Recorded`）では、記録の `read_only` も真であることを要求する。
     #[test]
     fn core5_1917_recorded_read_only_flag_is_required() {
         let k = Fake::ok(2);
@@ -1700,7 +1698,7 @@ mod tests {
         assert_eq!((r.rules_added, r.mounts_verified), (2, 1));
     }
 
-    /// CORE-5・SEC-1・#2071: 識別子が違えば `restrict_self` の前に拒否する（権利は `add_rule` されない）。
+    /// CORE-5・SEC-1: 識別子が違えば `restrict_self` の前に拒否する（権利は `add_rule` されない）。
     #[test]
     fn core5_2071_recorded_bind_rule_mismatch_refuses_before_restrict() {
         let k = Fake::ok(2);
@@ -1717,7 +1715,7 @@ mod tests {
         assert!(!calls.iter().any(|c| c.starts_with("add:1")), "{calls:?}");
     }
 
-    /// CORE-5・SEC-1・#2071: 観測に失敗したら拒否する（fail-closed）。
+    /// CORE-5・SEC-1: 観測に失敗したら拒否する（fail-closed）。
     #[test]
     fn core5_2071_observation_failure_refuses() {
         let k = Fake::ok(2);
@@ -1736,7 +1734,7 @@ mod tests {
         assert!(!k.calls().contains(&"restrict".to_string()));
     }
 
-    /// CORE-5・SEC-1・#2071: 記録が無い（マウントを載せていないのにルールだけがある）なら拒否する。
+    /// CORE-5・SEC-1: 記録が無い（マウントを載せていないのにルールだけがある）なら拒否する。
     #[test]
     fn core5_2071_missing_record_refuses() {
         let k = Fake::ok(2);
@@ -1756,7 +1754,7 @@ mod tests {
         );
     }
 
-    /// CORE-5・#2071: 暗黙のマウントは fs 種別・独立性の確認（従来）に加えて識別子も照合する。
+    /// CORE-5: 暗黙のマウントは fs 種別・独立性の確認に加えて識別子も照合する。
     /// `/dev/shm` は tmpfs の段で宛先が `/dev/shm` の記録に対応し、`/dev` と `/dev/pts` は専用 `/dev` の段に対応する。
     #[test]
     fn core5_2071_implicit_rules_check_both_fs_and_identity() {
@@ -1790,7 +1788,7 @@ mod tests {
             LandlockApplyErrorKind::MountIdentityMismatch { index: 3 }
         );
 
-        // 識別子が合っていても fs 種別が違えば従来どおり拒否する。
+        // 識別子が合っていても fs 種別が違えば拒否する。
         let k = Fake::ok(4);
         *k.probes.borrow_mut() = vec![Ok(TMPFS_ROOT), Ok(TMPFS_ROOT)];
         let e = apply_recorded(&k, &set, &recorded(&all)).expect_err("wrong fs");
@@ -1800,7 +1798,7 @@ mod tests {
         ));
     }
 
-    /// CORE-5・#2071: 単一ファイルの bind はマウントのルートそのもの。一致すれば通る。
+    /// CORE-5: 単一ファイルの bind はマウントのルートそのもの。一致すれば通る。
     #[test]
     fn core5_2071_file_bind_is_accepted_as_mount_root() {
         let mut k = Fake::ok(2);
@@ -1811,7 +1809,7 @@ mod tests {
         assert_eq!((r.file_rules, r.mounts_verified), (1, 1));
     }
 
-    /// CORE-5・#2071: `NotRecorded`（exec の再適用等）は識別子を観測せず、従来どおりに動く。
+    /// CORE-5: `NotRecorded`（exec の再適用等）は識別子を観測せず、fs 種別・独立性の確認だけで動く。
     #[test]
     fn core5_2071_not_recorded_mode_keeps_current_behavior() {
         let k = Fake::ok(2);
@@ -1865,7 +1863,7 @@ mod tests {
         }
     }
 
-    /// CORE-5・SEC-1・SEC-4・REPAIR-10・REPAIR-12・#2071: 実マウント（ホストの `/proc`・`/dev/shm`）の識別子を
+    /// CORE-5・SEC-1・SEC-4・REPAIR-10・REPAIR-12: 実マウント（ホストの `/proc`・`/dev/shm`）の識別子を
     /// pivot 前段と同じ `observe_mount_beneath` で記録し、適用時に実 fd（`O_PATH`・fdinfo の `mnt_id`・`fstat`）で
     /// 照合する経路を、偽の識別子を使わずに通す。一致は通り、記録後に別のマウントが重なった状態
     /// （`/dev/shm` の識別子を記録として渡す）と、同じマウントの別 inode（ルートでない）は拒否される。

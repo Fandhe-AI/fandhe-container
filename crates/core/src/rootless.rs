@@ -7,35 +7,36 @@
 //!
 //! - [`IdMapWriter::Direct`]: `/proc/<pid>/{setgroups,uid_map,gid_map}` へ直接書く
 //!   （非特権では「自 euid/egid → 1 行の単一 ID 写像」のみ。`user_namespaces(7)`）
-//! - [`IdMapWriter::Helper`]: setuid の `newuidmap` / `newgidmap` 経由で `/etc/subuid`・
-//!   `/etc/subgid` の範囲写像を書く（シェルを介さず、固定の絶対パスのみ・PATH 探索なし）
+//! - [`IdMapWriter::Helper`]: setuid の `newuidmap` / `newgidmap` 経由で `/etc/subuid`・`/etc/subgid` の範囲写像を書く
+//!   （シェルを介さず、固定の絶対パスのみ・PATH 探索なし）
 //!
 //! # 呼び出し文脈・契約
 //!
-//! - 起動フローへの組み込みは `exec::isolate_rootless_subordinate`（TASK-40.2・#188）が担う。本番 launcher
-//!   （`oci_runtime::ProductionLauncher`）は `RootlessSubordinateIds` のとき、構築時に `SubordinateIdSource` から
-//!   [`load_subordinate_ids`]・[`rootless_mapping`]・[`HelperPaths`] を解決し、中間プロセスから呼ぶ（#2009）。
-//!   呼び出し元(中間プロセス I)は自分では [`unshare_user_namespace`] せず、使い捨ての holder(dumpable で構わない
-//!   専用プロセス)に user namespace を作らせる。fork した mapper（`run_id_map_mapper`。外側の user namespace に
-//!   残る）が holder の pid へ [`apply_id_maps`] し、I は写像後に `setns` で参加する。I が dumpable になる窓を
-//!   なくすため(`docs/design/rootless-id-map-holder.md`・#2374)。応答は型付きの固定 3 バイト
-//!   （`MapperReply`）で返す。エラーは `ExecError`（段 `UserNamespaceMap`）へ写す
-//! - 写像はカーネルが write-once（1 回しか受け付けない）。途中で失敗した対象プロセスは
-//!   破棄すること（再設定できない）
-//! - pid 再利用（TOCTOU）対策: 書き込み先は pid 番号ではなく、対象の `/proc/<pid>` ディレクトリ fd
-//!   （[`ProcHandle`]）で固定する。mapper は先に fd を開き、その**後**に mapper 自身の `parent_id()` と対象(holder)の
-//!   親(fd 経由の stat)がともに I のままであることを確認する（開いた時点で pid は生きた親を指していたと言える）。以後の書き込み・読み戻しは
-//!   fd 経由（`/proc/self/fd/N/...`）で、対象が死んで pid が再利用されても別プロセスへは届かず失敗する。
-//!   `newuidmap` / `newgidmap` へは、公開 API（[`apply_id_maps_to`]）は `fd:0`（stdin の `/proc/<pid>` fd。`fd:N`
-//!   未対応の helper では fail-closed）で、mapper は pid 文字列で渡す（shadow 4.13 は `fd:N` を受け付けないため。#2376。
-//!   `HelperTarget`）。pid 文字列では helper の書き込み先が fd で固定されないため、対象（holder）の pid が解放されるのは
-//!   helper が止まった後に限る: holder は `PDEATHSIG` を持たず、helper の stdin に渡した socket の EOF（I・mapper・
-//!   全 helper の終了）か期限まで終了しない（I が死んだ場合）。成功時は mapper が helper を回収してから応答する。失敗時は I が mapper とそのプロセスグループ（helper を含む）へ
-//!   `SIGKILL` を送り、セッションの全員の終了を確かめてから holder を回収し、確かめられなければ holder を回収しない
+//! - 起動フローへの組み込みは `exec::isolate_rootless_subordinate`（TASK-40.2。`docs/design/rootless-id-map-holder.md`）が担う。
+//!   本番 launcher（`oci_runtime::ProductionLauncher`）は `RootlessSubordinateIds` のとき、構築時に
+//!   `SubordinateIdSource` から [`load_subordinate_ids`]・[`rootless_mapping`]・[`HelperPaths`] を解決し、
+//!   中間プロセスから呼ぶ。中間プロセス I は自分では [`unshare_user_namespace`] せず、使い捨ての holder
+//!   （dumpable で構わない専用プロセス）に user namespace を作らせる。fork した mapper（`run_id_map_mapper`。
+//!   外側の user namespace に残る）が holder の pid へ [`apply_id_maps`] し、I は写像後に `setns` で参加する
+//!   （I が dumpable になる窓をなくすため）。応答は型付きの固定 3 バイト（`MapperReply`）で返す。
+//!   エラーは `ExecError`（段 `UserNamespaceMap`）へ写す
+//! - 写像はカーネルが write-once（1 回しか受け付けない）。途中で失敗した対象プロセスは破棄すること
+//!   （再設定できない）
+//! - pid 再利用（TOCTOU）対策: 書き込み先は pid 番号ではなく、対象の `/proc/<pid>` ディレクトリ fd（[`ProcHandle`]）
+//!   で固定する。mapper は先に fd を開き、その**後**に mapper 自身の `parent_id()` と対象（holder）の親
+//!   （fd 経由の stat）がともに I のままであることを確認する（開いた時点で pid は生きた親を指していたと言える）。
+//!   以後の書き込み・読み戻しは fd 経由（`/proc/self/fd/N/...`）で、対象が死んで pid が再利用されても
+//!   別プロセスへは届かず失敗する
+//! - `newuidmap` / `newgidmap` へは、公開 API（[`apply_id_maps_to`]）は `fd:0`（stdin の `/proc/<pid>` fd。
+//!   `fd:N` 未対応の helper では fail-closed）で、mapper は pid 文字列で渡す（shadow 4.13 は `fd:N` を
+//!   受け付けないため。`HelperTarget`）。pid 文字列では helper の書き込み先が fd で固定されないため、対象（holder）の
+//!   pid が解放されるのは helper が止まった後に限る: holder は `PDEATHSIG` を持たず、helper の stdin に渡した
+//!   socket の EOF（I・mapper・全 helper の終了）か期限まで終了しない（I が死んだ場合）。成功時は mapper が
+//!   helper を回収してから応答する。失敗時は I が mapper とそのプロセスグループ（helper を含む）へ `SIGKILL` を送り、
+//!   セッションの全員の終了を確かめてから holder を回収し、確かめられなければ holder を回収しない
 //!   （`exec::isolate_rootless_subordinate_with`）。I が死んだ場合は C の識別子の再探索が全候補の helper を止めて
-//!   から holder を回収する（`exec::launch_intermediate::rescan_unreported_init`）。
-//!   新規 FFI は不要（pidfd は採らない）。単独で [`apply_id_maps`] を呼ぶ場合は pid から fd を開くため、対象を reap する前
-//!   （`Child` を保持した状態）に呼ぶこと
+//!   から holder を回収する（`exec::launch_intermediate::rescan_unreported_init`）。新規 FFI は不要（pidfd は採らない）
+//! - 単独で [`apply_id_maps`] を呼ぶ場合は pid から fd を開くため、対象を reap する前（`Child` を保持した状態）に呼ぶこと
 //! - SEC-5: ホスト ID 0 を含む写像と、コンテナ内 0 を持たない写像は [`IdMapSet::new`] が拒否する
 //!
 //! # rootless 経路の操作対応表（CORE-6・SEC-5。root 権限を要する操作の回避・代替）
@@ -47,19 +48,19 @@
 //! | `setgroups` | Direct は `deny` を書く。Helper は `newgidmap` に任せる |
 //! | unshare（PID / mount / UTS / IPC）・`MS_PRIVATE`・`sethostname` | 写像後の user namespace 内 uid 0 で実行 |
 //! | 自己 bind・`/proc` マウント・`pivot_root` | user namespace が所有する mount namespace 内で実行 |
-//! | `mknod` によるデバイスノード作成 | 代替しない（`mknod` は使わず、`exec::create_default_devices` がホスト `/dev/<名前>` を fd 起点で bind して供給する。#1660） |
+//! | `mknod` によるデバイスノード作成 | 代替しない（`mknod` は使わず、`exec::create_default_devices` がホスト `/dev/<名前>` を fd 起点で bind して供給する） |
 //! | cgroup 参加 | 対象外（TASK-32・CORE-3） |
 //!
 //! # 未実装（REPAIR-3）
 //!
 //! - ユーザー名 → `/etc/subuid` 行の NSS 解決は core では行わない。名前の解決は supervisor の `id_model` が
-//!   `/etc/passwd` を先に読み、無いときだけ `getent` を期限つきで実行して行う（#2390・SEC-5・CORE-6。
-//!   `docs/design/subid-owner-resolution.md`）。core は [`SubIdOwner`] に数値 uid と検証済みユーザー名を
-//!   受け取るだけで、ライブラリコードは `$USER` を読まない
-//! - `oci_runtime` の `linux.uidMappings` / `gidMappings` の受理（start.rs は拒否のまま。#2240 で受けないと決定済み・案 A。`docs/design/config-id-mappings.md`）
+//!   `/etc/passwd` を先に読み、無いときだけ `getent` を期限つきで実行して行う（SEC-5・CORE-6。
+//!   `docs/design/subid-owner-resolution.md`）。core は [`SubIdOwner`] に数値 uid と検証済みユーザー名を受け取るだけで、
+//!   `$USER` を読まない
+//! - `oci_runtime` の `linux.uidMappings` / `gidMappings` の受理（start.rs は拒否のまま。#2240 で受けないと決定済み。
+//!   `docs/design/config-id-mappings.md`）
 //!
-//! ファイル所有者の写像（SEC-5。ns 内 0 → ホスト非特権 UID）の照合は `tests/rootless_file_owner.rs`
-//! （TASK-40.3・#189）が担う。
+//! ファイル所有者の写像（SEC-5。ns 内 0 → ホスト非特権 UID）の照合は `tests/rootless_file_owner.rs`（TASK-40.3）が担う。
 
 use std::fmt;
 use std::fs::OpenOptions;
@@ -90,7 +91,7 @@ const MAX_HELPER_STDERR_BYTES: usize = 4096;
 pub const DEFAULT_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HELPER_TIMEOUT: Duration = Duration::from_secs(60);
 /// 所有者名の最大バイト長（`LOGIN_NAME_MAX`）。sssd / LDAP の長い名前（`user@example.com` 等）を受けるため
-/// shadow 側に制限が無いことに合わせて緩める（#2390）。
+/// shadow 側に制限が無いことに合わせて緩める。
 const MAX_OWNER_NAME_LEN: usize = 256;
 
 /// 失敗した段（ERR-1 の機械可読な文脈）。
@@ -348,7 +349,7 @@ impl SubIdOwner {
     /// 所有者を作る。名前は空でなく 256 バイト以内で、`:`・空白・ASCII 制御文字を含まないものだけ許可する。
     ///
     /// 名前は分割した欄との `==` 比較にしか使わず helper にもシェルにも渡さないため、文字種は注入面にならない
-    /// （`newuidmap` 側にも文字種の制限は無い。#2390）。
+    /// （`newuidmap` 側にも文字種の制限は無い）。
     pub fn new(uid: u32, name: Option<String>) -> Result<Self, RootlessError> {
         if let Some(n) = &name {
             let ok = !n.is_empty()
@@ -445,7 +446,7 @@ pub fn load_subordinate_ids(
 }
 
 /// subuid / subgid の本文に「名前の行」があるか（第 1 欄が空でなく `u32` として解釈できない行。
-/// 空行・`#` コメントは読み飛ばす。読み方・上限は [`parse_subordinate_ids`] と同じ。CORE-6・SEC-5・#2545）。
+/// 空行・`#` コメントは読み飛ばす。読み方・上限は [`parse_subordinate_ids`] と同じ。CORE-6・SEC-5）。
 ///
 /// supervisor の `id_model` が、所有者名を引けない（`getent` が無い）ホストで、名前の行が自分のものかを
 /// 判定できないまま 1 対 1 写像へ落ちるのを拒否するために使う。行の中身（欄数・範囲）は検証しない。
@@ -575,7 +576,7 @@ impl ProcHandle {
     /// fd の指すプロセスの親 pid(`/proc/<pid>/stat` の ppid。fd 経由で読むため pid の再利用に影響されない)。
     ///
     /// mapper が「書き込み先の holder が、期待した中間プロセスの子であること」を確かめるために使う
-    /// (CORE-6・SEC-5・#2374)。読み取りは 4096 バイトで打ち切り、comm が `)` を含んでも最後の `)` より後ろ
+    /// (CORE-6・SEC-5)。読み取りは 4096 バイトで打ち切り、comm が `)` を含んでも最後の `)` より後ろ
     /// だけを解析する。形式が崩れていれば `Internal` で拒否する(fail-closed)。
     pub(crate) fn parent_pid(&self) -> Result<u32, RootlessError> {
         self.stat_field(1)
@@ -584,7 +585,7 @@ impl ProcHandle {
     /// fd の指すプロセスのセッション ID(`/proc/<pid>/stat` の session)を、kill の判断に必要な 3 つに分けて返す。
     ///
     /// 試験と試験専用の入口(`exec-test-support`)が、mapper が `setsid` 済みか・回収済みかを観測するために使う
-    /// (CORE-6・SEC-5・#2551)。本番の kill の判断には使わない(送信は pidfd のグループ送信だけ)。
+    /// (CORE-6・SEC-5)。本番の kill の判断には使わない(送信は pidfd のグループ送信だけ)。
     ///
     /// 対象が既に回収されていれば fd 経由の読み取りは `ESRCH` / `ENOENT` で失敗する(`Gone`)。それ以外の失敗・
     /// 解析の失敗は `Unreadable`。
@@ -626,7 +627,7 @@ impl ProcHandle {
     }
 }
 
-/// [`ProcHandle::session_probe`] の結果(#2551)。
+/// [`ProcHandle::session_probe`] の結果。
 #[cfg(any(test, feature = "exec-test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionProbe {
@@ -684,7 +685,7 @@ pub const SYSTEM_NEWUIDMAP: &str = "/usr/bin/newuidmap";
 pub const SYSTEM_NEWGIDMAP: &str = "/usr/bin/newgidmap";
 
 /// helper 1 本を [`HelperPaths::new`] と同じ規則で検証する（`doctor` が `newuidmap` / `newgidmap` を個別に診断する
-/// ために公開する。規則は二重に持たない。失敗の `code` が `NotFound` なら存在しない。#2545・CORE-6）。
+/// ために公開する。規則は二重に持たない。失敗の `code` が `NotFound` なら存在しない。CORE-6）。
 pub fn verify_helper_path(path: &Path) -> Result<(), RootlessError> {
     check_helper(path).map(|_| ())
 }
@@ -863,7 +864,7 @@ fn sanitize_stderr(raw: &[u8]) -> String {
     out
 }
 
-/// `newuidmap` / `newgidmap` へ渡す写像の対象（[`run_helper`] が使う。CORE-6・SEC-5・#2376）。
+/// `newuidmap` / `newgidmap` へ渡す写像の対象（[`run_helper`] が使う。CORE-6・SEC-5）。
 ///
 /// どちらの形でも、helper が書く先が別プロセスへ移らないことを保証できる経路だけが構築する。
 #[derive(Clone, Copy)]
@@ -901,7 +902,7 @@ fn run_helper(
             "helper was replaced after validation",
         ));
     }
-    // 対象の渡し方は `HelperTarget` が決める（モジュール doc の「pid 再利用（TOCTOU）対策」。CORE-6・SEC-5・#2376）。
+    // 対象の渡し方は `HelperTarget` が決める（モジュール doc の「pid 再利用（TOCTOU）対策」。CORE-6・SEC-5）。
     let (target_arg, stdin) = match target {
         HelperTarget::ProcFd(handle) => {
             let dir = handle
@@ -1006,7 +1007,7 @@ fn helper_failure(
     )
 }
 
-/// holder の期限切れ後始末を本番の namespace 構成で観測する試験専用の入口(`tests/rootless_holder_expiry.rs`。#2551)。
+/// holder の期限切れ後始末を本番の namespace 構成で観測する試験専用の入口(`tests/rootless_holder_expiry.rs`)。
 #[cfg(feature = "exec-test-support")]
 mod holder_expiry_probe;
 #[cfg(feature = "exec-test-support")]
@@ -1014,7 +1015,7 @@ mod holder_expiry_probe;
 pub use holder_expiry_probe::{HolderExpiryObservation, observe_holder_expiry};
 
 /// holder が継承するメモリに注入ファイルの secret が無いことを実プロセスのメモリ走査で観測する試験専用の入口
-/// (`tests/rootless_holder_memory.rs`。CORE-6・SEC-5・SUP-12・#2628)。
+/// (`tests/rootless_holder_memory.rs`。CORE-6・SEC-5・SUP-12)。
 #[cfg(feature = "exec-test-support")]
 mod holder_memory_probe;
 #[cfg(feature = "exec-test-support")]
@@ -1103,7 +1104,7 @@ pub fn apply_id_maps(
 ///
 /// `Helper` の書き込みは、helper へ対象を `fd:0`（stdin の `/proc/<pid>` fd）で渡す。書き込み先が fd で固定されるため、
 /// 呼び出し元が対象を回収しても別プロセスへは届かない。shadow 4.13 等の `fd:N` 未対応の `newuidmap` / `newgidmap`
-/// では helper が usage で失敗する（fail-closed。pid の数値へは退避しない。#2376）。pid の数値で渡すのは、対象が
+/// では helper が usage で失敗する（fail-closed。pid の数値へは退避しない）。pid の数値で渡すのは、対象が
 /// helper の終了まで生き続けることを保証できる内部の経路（holder と mapper。`exec::isolate_rootless_subordinate`）だけ。
 pub fn apply_id_maps_to(
     target: &ProcHandle,
@@ -1126,7 +1127,7 @@ pub fn apply_id_maps_to(
 
 /// euid / egid を注入できる本体（事前検証をテストするため分離）。`keepalive` は mapper だけが渡す
 /// （[`HelperTarget::HeldPid`]）。`None` なら helper へ `fd:0` で渡す。
-// 引数 8 個: 公開 API と mapper が共有する内部の本体で、試験が euid / egid を注入する(#2376 の最小変更)。
+// 引数 8 個: 公開 API と mapper が共有する内部の本体で、試験が euid / egid を注入する。
 #[allow(clippy::too_many_arguments)]
 fn apply_id_maps_as(
     pid: &ProcHandle,
@@ -1290,7 +1291,7 @@ pub(crate) const HOLDER_CONTROL_LEN: usize = 5;
 const CTL_TAG_MAPPER_PID: u8 = 1;
 const CTL_TAG_RELEASE: u8 = 2;
 
-/// holder が期限切れのときに止める mapper のセッションの錨にする pid(`2..=i32::MAX`。#2551)。
+/// holder が期限切れのときに止める mapper のセッションの錨にする pid(`2..=i32::MAX`)。
 ///
 /// 0(自グループ)・1(`kill(-1)` は全プロセス宛て)・`i32` を超える値(負の pid になる)を型で表現できなくする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1316,7 +1317,7 @@ impl MapperPid {
     }
 }
 
-/// 中間プロセス I が holder へ送る制御フレーム(REPAIR-2。CORE-6・SEC-5・#2551)。
+/// 中間プロセス I が holder へ送る制御フレーム(REPAIR-2。CORE-6・SEC-5)。
 ///
 /// 固定 5 バイト `[tag, pid]` で、書くのは I だけ(mapper・helper は socket の複製を持つが書かない)。順序は
 /// `MapperPid`(mapper の fork 直後・go の前)→ 応答待ち → `Release`(参加が済んだ後)。復号は完全一致のみ受け付け、
@@ -1380,7 +1381,7 @@ impl HolderExit {
 enum FrameRead {
     Full,
     /// EOF、または相手が未読のデータを残したまま閉じた(`ECONNRESET`)。どちらも相手側が全員閉じたことを表す
-    /// (holder が書いた錨の応答が未読のまま相手が終わると後者になる。#2551)。
+    /// (holder が書いた錨の応答が未読のまま相手が終わると後者になる)。
     Eof,
     TimedOut,
     Failed,
@@ -1435,7 +1436,7 @@ pub(crate) struct HolderWait<'a> {
     pub(crate) release_wait: Duration,
     /// 期限切れで kill した後、EOF を待つ上限。
     pub(crate) drain_wait: Duration,
-    /// mapper の pidfd を開く関数(本番は `sys::pidfd_open`。試験が失敗を注入する継ぎ目。#2644)。
+    /// mapper の pidfd を開く関数(本番は `sys::pidfd_open`。試験が失敗を注入する継ぎ目)。
     pub(crate) open_pidfd: &'a dyn Fn(u32) -> Result<std::os::fd::OwnedFd, SysError>,
 }
 
@@ -1443,7 +1444,7 @@ pub(crate) struct HolderWait<'a> {
 pub(crate) type PidfdKill<'a> =
     dyn FnMut(std::os::fd::BorrowedFd<'_>, u32) -> Result<(), SysError> + 'a;
 
-/// pidfd のプロセスグループ送信が使えるかの検査結果を、helper 起動の可否へ写す(#2644・CORE-6・SEC-5)。
+/// pidfd のプロセスグループ送信が使えるかの検査結果を、helper 起動の可否へ写す（CORE-6・SEC-5）。
 ///
 /// `probe` は [`sys::pidfd_group_signal_probe`] の結果。`Ok`(送れた)と `ESRCH`(対応しているが宛先グループが
 /// 無い)は対応。6.9 未満は未知のフラグとして `EINVAL`(`ENOSYS` 等を含むそれ以外もすべて)なので未対応として
@@ -1461,9 +1462,9 @@ pub(crate) fn group_kill_support(probe: Result<(), SysError>) -> Result<(), Root
     }
 }
 
-/// helper 経由の範囲写像に要る pidfd のグループ送信(Linux 6.9 以降)の対応状況(#2715・CORE-6・SEC-5)。
+/// helper 経由の範囲写像に要る pidfd のグループ送信(Linux 6.9 以降)の対応状況（CORE-6・SEC-5）。
 ///
-/// `start` の事前検査(helper 起動前の拒否。#2644)と同じ判定を、`doctor` が読み取り専用で事前に示すための型。
+/// `start` の事前検査(helper 起動前の拒否)と同じ判定を、`doctor` が読み取り専用で事前に示すための型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GroupKillSupport {
@@ -1489,7 +1490,7 @@ fn classify_group_kill<Fd>(
     }
 }
 
-/// 自プロセスの pidfd でグループ送信の対応を調べる(`start` の事前検査と同じ手順・同じ判定。#2715)。
+/// 自プロセスの pidfd でグループ送信の対応を調べる(`start` の事前検査と同じ手順・同じ判定)。
 ///
 /// `doctor` の rootless ID 写像の診断が呼ぶ。副作用は無い: 自分の pidfd へシグナル 0 を送る検査だけで何も配送せず、
 /// fd は関数内で閉じる。
@@ -1500,7 +1501,7 @@ pub fn probe_group_kill_support() -> GroupKillSupport {
 }
 
 /// `uses_held_pid_helper`(`matches!(writer, IdMapWriter::Helper(_))`)のときだけ `probe` を呼び、
-/// [`group_kill_support`] で判定する。Direct は pid を数値で持つ helper が居ないため検査しない(#2644)。
+/// [`group_kill_support`] で判定する。Direct は pid を数値で持つ helper が居ないため検査しない。
 pub(crate) fn require_group_kill_for_helper(
     uses_held_pid_helper: bool,
     probe: impl FnOnce() -> Result<(), SysError>,
@@ -1516,7 +1517,7 @@ pub(crate) fn require_group_kill_for_helper(
 struct Anchor {
     pid: u32,
     /// pid の数値に依らずグループへ送るための pidfd(必須)。開けなければ錨を作らず、I は helper を起動しない
-    /// (kill の手段が無いまま helper を走らせない。fail-closed。CORE-6・SEC-5・#2644)。
+    /// (kill の手段が無いまま helper を走らせない。fail-closed。CORE-6・SEC-5)。
     pidfd: std::os::fd::OwnedFd,
 }
 
@@ -1525,8 +1526,8 @@ struct Anchor {
 /// 開けないのは mapper が既に回収された場合で、mapper は helper を回収してから終わるか go を受けずに終わる
 /// ため helper は残らない。`/proc/<pid>` の fd と pidfd を確保した**後**に親を確かめる(読めれば、どちらの fd も
 /// 回収前の同じプロセスを指す)ため、別プロセスを錨にしない。pidfd は mapper の `struct pid` を保持し、回収後に
-/// 番号が再利用されても元のグループにだけ送れる(#2551)。pidfd を開けない環境では錨を作らず(`None`)、I へ
-/// `Failed` を返して go を送らせない。helper が起動しないので期限切れ後の残余も生じない(#2644・CORE-6・SEC-5)。
+/// 番号が再利用されても元のグループにだけ送れる。pidfd を開けない環境では錨を作らず(`None`)、I へ
+/// `Failed` を返して go を送らせない。helper が起動しないので期限切れ後の残余も生じない（CORE-6・SEC-5）。
 fn open_anchor(
     pid: MapperPid,
     w: &HolderWait<'_>,
@@ -1555,7 +1556,7 @@ fn open_anchor(
     }
 }
 
-/// holder の READY 後の待ち(#2551)。`Release`・EOF で終わる。期限が来たら mapper のセッション(helper を含む)へ
+/// holder の READY 後の待ち。`Release`・EOF で終わる。期限が来たら mapper のセッション(helper を含む)へ
 /// SIGKILL を送ってから EOF を待ち、どの待ちも有限にする(REPAIR-5)。`kill` は試験が差し替える継ぎ目。
 ///
 /// kill の安全性: 送信は錨と同時に開いた mapper の pidfd へのグループ送信(`PIDFD_SIGNAL_PROCESS_GROUP`、Linux 6.9 以降。
@@ -1563,7 +1564,7 @@ fn open_anchor(
 /// グループなので、mapper・helper が全員終了・回収された後に番号が再利用されても、無関係なグループには届かない
 /// (誰も居なければ ESRCH)。mapper が回収済みでも `setsid` の前でも同じ理由で安全に送れる。pidfd を開けない
 /// 環境は錨を作らず(I は helper を起動しない)、未対応カーネル(6.9 未満)は I が fork の前に
-/// [`group_kill_support`] で拒否する(#2644)。そのため本番では EINVAL / ENOSYS に到達しないが、到達しても
+/// [`group_kill_support`] で拒否する。そのため本番では EINVAL / ENOSYS に到達しないが、到達しても
 /// 数値 PGID の `kill` は宛先の同一性を保証できないため送らない(多層防御。fail-closed。
 /// `docs/design/rootless-id-map-holder.md`)。
 pub(crate) fn holder_await_release(
@@ -1572,7 +1573,7 @@ pub(crate) fn holder_await_release(
     kill: &mut PidfdKill<'_>,
     diag: &mut dyn std::io::Write,
 ) -> HolderExit {
-    // 診断は kill・EOF 待ちが終わるまで書き出さず、メモリに溜める(#2551・REPAIR-5)。書き先が止まっていても
+    // 診断は kill・EOF 待ちが終わるまで書き出さず、メモリに溜める（REPAIR-5）。書き先が止まっていても
     // (満杯の pipe の stderr 等)SIGKILL と待ちの期限が診断に先行し、止まらない。溜める行は有限個の短い固定文のみ。
     let mut pending: Vec<u8> = Vec::new();
     let exit = holder_await_release_inner(sock, w, kill, &mut pending);
@@ -1602,7 +1603,7 @@ fn holder_await_release_inner(
                     seen_pid = true;
                     anchor = open_anchor(p, w, diag);
                     // 錨を確保できたか(できなかったか)を I へ返す。I はこの応答を受けてから go を送る(write_all の成功
-                    // は holder が錨を開けた保証にならないため。#2551・CORE-6・SEC-5)。書けなくても待ちは続け、
+                    // は holder が錨を開けた保証にならないため。CORE-6・SEC-5)。書けなくても待ちは続け、
                     // I は応答の期限切れで失敗にする。
                     let reply = if anchor.is_some() {
                         MapperReply::Ok
@@ -1635,7 +1636,7 @@ fn holder_await_release_inner(
     };
     // 送信は pidfd 経由のグループ送信だけで行う(宛先は mapper の `struct pid` のグループで、番号の再利用に影響されない。
     // mapper が回収済み・`setsid` の前でも、元のグループ以外には届かず、誰も居なければ ESRCH)。未対応カーネルの
-    // EINVAL は I の事前検査で弾かれる(#2644)が、到達しても数値 PGID へは退避せず送らない(fail-closed)。
+    // EINVAL は I の事前検査で弾かれるが、到達しても数値 PGID へは退避せず送らない(fail-closed)。
     match kill(std::os::fd::AsFd::as_fd(&pidfd), mapper_pid) {
         Ok(()) => {}
         Err(SysError::Os(e)) if e == sys::ESRCH => {}
@@ -1667,7 +1668,7 @@ fn holder_await_release_inner(
         }
     }
 }
-/// 待たずに送れる出力先にだけ書き、それ以外は出力を捨てる診断用ライター(#2551・CORE-6・SEC-5・REPAIR-5)。
+/// 待たずに送れる出力先にだけ書き、それ以外は出力を捨てる診断用ライター（CORE-6・SEC-5・REPAIR-5）。
 ///
 /// 本番の `stderr` は呼び出し元が与えた pipe・socket・ファイルの可能性があり、読み手が止まって満杯だと `write` が
 /// 無期限にブロックする。`poll(POLLOUT, 0)` は後続の `write` が待たないことを保証しない(別プロセスが直後に空きを
@@ -1693,10 +1694,10 @@ impl<W: std::io::Write + std::os::fd::AsFd> std::io::Write for NonBlockingDiag<W
     }
 }
 
-/// user namespace を作って保持するだけの使い捨てプロセス(holder)の処理本体(fork 子が呼ぶ。#2374)。
+/// user namespace を作って保持するだけの使い捨てプロセス(holder)の処理本体(fork 子が呼ぶ)。
 ///
-/// 中間プロセス I(`exec::isolate_rootless_subordinate`)は non-dumpable のまま保つ必要があるが、
-/// `newuidmap` / `newgidmap` は写像の対象の `/proc/<pid>` の所有者が呼び出し元と一致することを要求し、
+/// 中間プロセス I(`exec::isolate_rootless_subordinate`)は non-dumpable のまま保つ必要があるが、`newuidmap` /
+/// `newgidmap` は写像の対象の `/proc/<pid>` の所有者が呼び出し元と一致することを要求し、
 /// non-dumpable な対象は root 所有に見えて拒否される。そこで写像の対象を I ではなくこのプロセスにし、
 /// ここだけを dumpable にする。I は写像の後に `setns` でこの user namespace へ参加する(CORE-6・SEC-5・SEC-1)。
 ///
@@ -1704,21 +1705,22 @@ impl<W: std::io::Write + std::os::fd::AsFd> std::io::Write for NonBlockingDiag<W
 /// → 親が `expected_parent`(I)のままか確認 → `unshare(CLONE_NEWUSER)` → dumpable にする → READY(`MapperReply::Ok`)
 /// を返す → [`HolderControl::Release`] を `release_wait` まで待って終了する(REPAIR-5。待ちは [`holder_await_release`])。
 ///
-/// `PDEATHSIG` は設定しない(#2376)。helper(`newuidmap` / `newgidmap`)は holder を pid の数値で受け取るため、I が
+/// `PDEATHSIG` は設定しない。helper(`newuidmap` / `newgidmap`)は holder を pid の数値で受け取るため、I が
 /// helper の実行中に死んでも holder は先に終了して pid を解放してはならない。`sock` の相手側は I・mapper(fork で
 /// 継承)・各 helper(stdin に複製。`HelperTarget::HeldPid`)が持ち、全員が閉じるまで EOF にならない。そのため I が
 /// 死んだ場合も、holder は mapper と全 helper の終了(EOF)か `release_wait` の期限で終わる。`release_wait`
 /// (`3 × timeout + 5s`)は mapper の go 待ち(`timeout`)と helper 2 回(各 `timeout`)の和を上回る。待ちは有限に
-/// する(REPAIR-5)ため、I が死んだうえで helper が期限を超えて止められていると、期限で holder が先に終わって pid が
-/// 再利用され得た(#2551)。これを閉じるため、I は mapper の fork 直後(go の前)に [`HolderControl::MapperPid`] を
+/// する(REPAIR-5)ため、I が死んだうえで helper が期限を超えて止められていないと、期限で holder が先に終わって pid が
+/// 再利用され得る。これを閉じるため、I は mapper の fork 直後(go の前)に [`HolderControl::MapperPid`] を
 /// 送り、holder は期限が来たとき**自分が終わる前に** mapper のセッション(helper を含む)へ SIGKILL を送って EOF を
 /// 待つ([`holder_await_release`]。待ちはどちらも有限で、生存は最長 `release_wait + drain_wait`)。同一性が確かめられ
 /// ない場合は kill しない(fail-closed)。pidfd を開けない環境・グループ送信が使えない環境〔Linux 6.9 未満〕は、
-/// helper を起動する前に I が拒否する(#2644。`exec::isolate_rootless_subordinate`)。残る窓(SIGKILL でも
+/// helper を起動する前に I が拒否する(`exec::isolate_rootless_subordinate`)。残る窓(SIGKILL でも
 /// `drain_wait` を超えて終わらない helper)は `docs/design/rootless-id-map-holder.md` に記す。
 /// I・C は helper を止めた後に holder を kill する(`exec::stop_mapper_and_helpers`・
 /// `exec::launch_intermediate::rescan_unreported_init`)。
-/// `diag`(#2546): 失敗の 1 行の書き先。本番は fork 後の子の中で作った unbuffered の `std::io::stderr()` を渡し、試験は
+///
+/// `diag`: 失敗の 1 行の書き先。本番は fork 後の子の中で作った unbuffered の `std::io::stderr()` を渡し、試験は
 /// `Vec<u8>` で照合する(`run_id_map_mapper` の `diag` と同じ契約)。
 /// 失敗は `MapperReply::Failed` で返して終了コード 1。exec せず I の `comm`(起動識別子)を引き継ぐため、I が
 /// 報告せずに死んでも C の再探索が回収できる(CORE-2)。
@@ -1768,7 +1770,7 @@ pub(crate) fn run_userns_holder(
     .code()
 }
 
-/// holder の準備結果を固定 3 バイトの応答で返し、失敗なら `diag` へ 1 行出す([`run_userns_holder`]の一部。#2546)。
+/// holder の準備結果を固定 3 バイトの応答で返し、失敗なら `diag` へ 1 行出す([`run_userns_holder`]の一部)。
 ///
 /// 応答を相手へ書けたときだけ `true`(続けて [`HolderControl::Release`] を待つ)。失敗の応答を書いた場合は `false`。
 /// `diag` の書き込みの失敗は無視し、応答は必ず試みる(`run_id_map_mapper` の `diag` と同じ契約)。
@@ -1793,10 +1795,10 @@ fn report_holder_outcome(
     }
 }
 
-/// mapper([`run_id_map_mapper`])へ渡す値の束(CORE-6・REPAIR-12。#2546)。
+/// mapper([`run_id_map_mapper`])へ渡す値の束(CORE-6・REPAIR-12)。
 ///
-/// 以前は 9 引数で `clippy::too_many_arguments` を許可していた。fork 子の単一呼び出し口であるため、値だけを
-/// 借用の束にまとめる(所有権を持つ資源の `sock`・`keepalive` と書き出し先の `diag` は別引数に残す)。
+/// fork 子の単一呼び出し口であるため、
+/// 値だけを借用の束にまとめる(所有権を持つ資源の `sock`・`keepalive` と書き出し先の `diag` は別引数に残す)。
 /// 束はスタック上の参照だけで割り当てもロックも行わないため、fork 後の単一スレッドの前提を崩さない。
 #[derive(Clone, Copy)]
 pub(crate) struct MapperRequest<'a> {
@@ -1822,14 +1824,14 @@ pub(crate) struct MapperRequest<'a> {
 /// 親が死んでも mapper 側の fd は閉じられず EOF を当てにできないため、待ちは read タイムアウトで
 /// 止める（REPAIR-5）。詳細は呼び出し側が渡す `diag` へ 1 行で出す（自由形式の文字列は応答に載せない）。
 ///
-/// `diag`（CORE-6・REPAIR-12・#2393）: 本番（`exec.rs` の mapper の fork 子）は fork 後の子の中で作った
+/// `diag`（CORE-6・REPAIR-12）: 本番（`exec.rs` の mapper の fork 子）は fork 後の子の中で作った
 /// unbuffered の `std::io::stderr()` を渡す。子は `_exit` で終わるため、`BufWriter` 等のバッファ付きは
 /// 渡さない（flush されず出力が失われる）。試験は `Vec<u8>` を渡して内容を具体値で照合する（libtest の
 /// 出力捕捉を通らず成功試験の実行中に雑音が出るのを避ける）。書き込みの失敗は無視し応答は必ず返す。
 /// 書き先は呼び出しごとの引数とし、グローバルな差し替えは採らない（fork 時に他スレッドが持つロックで
 /// 子がデッドロックするため。`eprintln!` も書き込み失敗で panic するため使わない）。
 ///
-/// `keepalive`（#2376）: holder が持つ socket の相手側の複製（`exec` の handshake が渡す）。あれば helper へ対象を pid の
+/// `keepalive`: holder が持つ socket の相手側の複製（`exec` の handshake が渡す）。あれば helper へ対象を pid の
 /// 数値で渡し、各 helper の stdin にこの複製を持たせる（[`HelperTarget::HeldPid`]。holder は全員が閉じるまで終了しない）。
 /// `None` なら `fd:0` で渡す。
 pub(crate) fn run_id_map_mapper(
@@ -1890,7 +1892,7 @@ fn mapper_outcome(
     // 先に対象の `/proc/<pid>` fd を確保し、その後で次の 2 点を確認する。(1) mapper 自身の親が呼び出し元
     // (中間プロセス I)のまま(reparent されていない)。(2) 対象(holder)の親が I である。I が生きていて
     // 対象が I の未回収の子なら pid は再利用されておらず、fd は確実に holder を指す。以後の書き込みは fd 経由の
-    // ため、確認後に対象が死んで pid が再利用されても別プロセスへは届かない(SEC-5・TASK-40.2・#2374)。
+    // ため、確認後に対象が死んで pid が再利用されても別プロセスへは届かない(SEC-5・TASK-40.2)。
     let handle = ProcHandle::open(TargetPid::new(target)?)?;
     if std::os::unix::process::parent_id() != expected_parent {
         return Err(RootlessError::new(
@@ -1923,7 +1925,7 @@ fn mapper_outcome(
 mod tests {
     use super::*;
 
-    /// SEC-5・CORE-6（#2545）: 名前の行の検出（数値行・コメント・空行は名前の行ではない）。
+    /// SEC-5・CORE-6: 名前の行の検出（数値行・コメント・空行は名前の行ではない）。
     #[test]
     fn sec5_named_rows_detection() {
         assert_eq!(subordinate_ids_have_named_rows(b"alice:1:2\n"), Ok(true));
@@ -1941,7 +1943,7 @@ mod tests {
         assert!(subordinate_ids_have_named_rows(&big).is_err());
     }
 
-    /// CORE-6（#2545）: `verify_helper_path` は `HelperPaths::new` と同じ拒否（相対パス・不在は `NotFound`）。
+    /// CORE-6: `verify_helper_path` は `HelperPaths::new` と同じ拒否（相対パス・不在は `NotFound`）。
     #[test]
     fn core6_verify_helper_path_matches_helper_paths() {
         assert!(verify_helper_path(Path::new("newuidmap")).is_err());
@@ -2090,7 +2092,7 @@ mod tests {
         assert!(SubIdOwner::new(1, Some("a:b".to_string())).is_err());
     }
 
-    /// CORE-6・SEC-5（#2390）: sssd / LDAP 形式の長い名前・`@` つきの名前を受け、規則違反は拒否する。
+    /// CORE-6・SEC-5: sssd / LDAP 形式の長い名前・`@` つきの名前を受け、規則違反は拒否する。
     #[test]
     fn core6_owner_name_accepts_directory_service_names() {
         for ok in ["alice@example.com".to_string(), "a".repeat(256)] {
@@ -2258,7 +2260,7 @@ mod tests {
         (s.clone(), s)
     }
 
-    /// CORE-6・REPAIR-12(#2546): holder の失敗は固定 3 バイトの応答になり、診断は引数の書き先へ出る。
+    /// CORE-6・REPAIR-12: holder の失敗は固定 3 バイトの応答になり、診断は引数の書き先へ出る。
     #[test]
     fn core6_holder_failure_reports_frame_and_diag() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2287,7 +2289,7 @@ mod tests {
         assert_eq!(text.lines().count(), 1);
     }
 
-    /// CORE-6・REPAIR-12(#2546): holder の成功は `MapperReply::Ok` の枠になり、診断は何も出ない。
+    /// CORE-6・REPAIR-12: holder の成功は `MapperReply::Ok` の枠になり、診断は何も出ない。
     #[test]
     fn core6_holder_success_reports_ok_frame_without_diag() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2382,7 +2384,7 @@ mod tests {
         );
     }
 
-    /// CORE-6・SEC-5（#2374）: 対象の親が期待した中間プロセスでなければ(mapper 自身の親は一致していても)
+    /// CORE-6・SEC-5: 対象の親が期待した中間プロセスでなければ(mapper 自身の親は一致していても)
     /// 書き込まず `FailedPrecondition` を返す。pid 1 の親は 0 で、実在し読めて親が一致しない対象として使う。
     #[test]
     fn core6_mapper_refuses_when_target_is_not_child_of_expected_parent() {
@@ -2421,7 +2423,7 @@ mod tests {
         );
     }
 
-    /// SEC-5（#2374）: fd 経由で読んだ親 pid は `parent_id()` と一致する(具体値)。
+    /// SEC-5: fd 経由で読んだ親 pid は `parent_id()` と一致する(具体値)。
     #[test]
     fn sec5_proc_handle_reads_parent_pid_via_fd() {
         let h = ProcHandle::open(TargetPid::new(std::process::id()).expect("pid")).expect("open");
@@ -2480,7 +2482,7 @@ mod tests {
         }
     }
 
-    /// CORE-6・REPAIR-12・REPAIR-5（#2393）: 診断の書き先が失敗しても応答フレームと終了コードは変わらない。
+    /// CORE-6・REPAIR-12・REPAIR-5: 診断の書き先が失敗しても応答フレームと終了コードは変わらない。
     #[test]
     fn core6_mapper_reply_survives_diag_write_failure() {
         let (mut parent_end, mapper_end) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2511,7 +2513,7 @@ mod tests {
         );
     }
 
-    /// SEC-5・CORE-6・REPAIR-2(#2551): holder 制御フレームの往復と、壊れた値の拒否。
+    /// SEC-5・CORE-6・REPAIR-2: holder 制御フレームの往復と、壊れた値の拒否。
     #[test]
     fn sec5_holder_control_roundtrip_and_rejects_malformed() {
         let p = MapperPid::new(12345).expect("pid");
@@ -2543,7 +2545,7 @@ mod tests {
         }
     }
 
-    /// CORE-6・SEC-5(#2551): `session_probe` は自プロセスの `/proc/self/stat` のセッション ID と一致する。
+    /// CORE-6・SEC-5: `session_probe` は自プロセスの `/proc/self/stat` のセッション ID と一致する。
     #[test]
     fn core6_proc_handle_session_probe_matches_proc_stat() {
         let h = ProcHandle::open(TargetPid::new(std::process::id()).expect("pid")).expect("open");
@@ -2596,7 +2598,7 @@ mod tests {
             .expect("send");
     }
 
-    /// SEC-5(#2551): pid の後に Release を受ければ 0 で終わり、kill しない。
+    /// SEC-5: pid の後に Release を受ければ 0 で終わり、kill しない。
     #[test]
     fn sec5_holder_release_after_mapper_pid_exits_zero_without_kill() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2620,7 +2622,7 @@ mod tests {
         child.wait().expect("wait");
     }
 
-    /// SEC-5(#2551): pid より前に相手側が全員閉じれば EOF で終わり、kill しない。
+    /// SEC-5: pid より前に相手側が全員閉じれば EOF で終わり、kill しない。
     #[test]
     fn sec5_holder_eof_before_mapper_pid_does_not_kill() {
         let (a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2640,7 +2642,7 @@ mod tests {
         assert!(kills.is_empty());
     }
 
-    /// SEC-5・REPAIR-5(#2551): pid が来ないまま期限が来ても kill せず、期限で終わる。
+    /// SEC-5・REPAIR-5: pid が来ないまま期限が来ても kill せず、期限で終わる。
     #[test]
     fn sec5_holder_expiry_without_mapper_pid_does_not_kill() {
         let (_a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2661,7 +2663,7 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(3));
     }
 
-    /// SEC-5・CORE-6(#2551): 期限切れで mapper のセッションへ kill をちょうど 1 回送り、EOF まで待つ。
+    /// SEC-5・CORE-6: 期限切れで mapper のセッションへ kill をちょうど 1 回送り、EOF まで待つ。
     #[test]
     fn sec5_holder_expiry_kills_mapper_session_then_drains() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2701,7 +2703,7 @@ mod tests {
         }
     }
 
-    /// SEC-5・REPAIR-5(#2551): 診断の書き込みは SIGKILL の送信より後になる(書き先が止まっても kill に届く)。
+    /// SEC-5・REPAIR-5: 診断の書き込みは SIGKILL の送信より後になる(書き先が止まっても kill に届く)。
     #[test]
     fn sec5_holder_diag_is_written_after_kill() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2727,7 +2729,7 @@ mod tests {
         child.wait().expect("wait");
     }
 
-    /// REPAIR-5・SEC-5(#2551): 読み手が止まって満杯の AF_UNIX socket を stderr に見立てても、`NonBlockingDiag` は
+    /// REPAIR-5・SEC-5: 読み手が止まって満杯の AF_UNIX socket を stderr に見立てても、`NonBlockingDiag` は
     /// 待たずに戻り、ブロックする素の `write` と違って holder の期限切れの経路を止めない。
     #[test]
     fn sec5_nonblocking_diag_does_not_stall_on_full_socket() {
@@ -2760,7 +2762,7 @@ mod tests {
         child.wait().expect("wait");
     }
 
-    /// REPAIR-5(#2551): pipe など待たない送信を保証できない出力先には書かず、`EAGAIN` でもエラーにせず捨てる。
+    /// REPAIR-5: pipe など待たない送信を保証できない出力先には書かず、`EAGAIN` でもエラーにせず捨てる。
     #[test]
     fn repair5_nonblocking_diag_discards_for_non_socket() {
         use std::io::Read as _;
@@ -2794,7 +2796,7 @@ mod tests {
         }
     }
 
-    /// SEC-5・CORE-6・REPAIR-5(#2551): 本番の kill で、SIGSTOP で止められた mapper のセッションも SIGKILL で終わり、
+    /// SEC-5・CORE-6・REPAIR-5: 本番の kill で、SIGSTOP で止められた mapper のセッションも SIGKILL で終わり、
     /// EOF に届く。グループ送信が未対応のカーネル(6.9 未満)では、数値 PGID へ退避せず kill しない契約を照合する。
     /// どちらの分岐でも、子は最後に停止・回収する。
     #[test]
@@ -2827,7 +2829,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5(#2551): kill の後に EOF が来なくても `drain_wait` で戻る。
+    /// REPAIR-5: kill の後に EOF が来なくても `drain_wait` で戻る。
     #[test]
     fn sec5_holder_drain_wait_is_bounded() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2847,7 +2849,7 @@ mod tests {
         child.wait().expect("wait");
     }
 
-    /// SEC-5(#2551): holder 自身・親の pid は錨にせず、期限切れでも kill しない。
+    /// SEC-5: holder 自身・親の pid は錨にせず、期限切れでも kill しない。
     #[test]
     fn sec5_holder_rejects_mapper_pid_equal_to_self_or_parent() {
         let own = std::process::id();
@@ -2874,7 +2876,7 @@ mod tests {
         }
     }
 
-    /// SEC-5(#2551): mapper が `setsid` の前(自分のグループのリーダーでない)なら、本番の pidfd のグループ送信は誰にも
+    /// SEC-5: mapper が `setsid` の前(自分のグループのリーダーでない)なら、本番の pidfd のグループ送信は誰にも
     /// 届かず(`ESRCH`)、mapper 自身も終わらない。
     #[test]
     fn sec5_holder_pidfd_group_send_before_setsid_reaches_nobody() {
@@ -2909,7 +2911,7 @@ mod tests {
         assert!(alive, "must stay alive");
     }
 
-    /// SEC-5・CORE-6(#2551): mapper が回収済みでも、期限切れの送信は pidfd 経由の 1 回だけで、錨の pidfd を渡す。
+    /// SEC-5・CORE-6: mapper が回収済みでも、期限切れの送信は pidfd 経由の 1 回だけで、錨の pidfd を渡す。
     /// (SIGCHLD=SIG_IGN の継承で mapper が自動回収され、I が Release 前に止まった場合の形。数値の pid には送らない。)
     #[test]
     fn sec5_holder_gone_mapper_still_sends_once_via_pidfd() {
@@ -2938,7 +2940,7 @@ mod tests {
         assert_eq!(r, HolderExit::ExpiredKilled { drained: false });
     }
 
-    /// SEC-5(#2551): pidfd のグループ送信が未対応(`EINVAL`)なら、数値 PGID へは退避せず kill しない(fail-closed)。
+    /// SEC-5: pidfd のグループ送信が未対応(`EINVAL`)なら、数値 PGID へは退避せず kill しない(fail-closed)。
     #[test]
     fn sec5_holder_pidfd_einval_does_not_fall_back_to_numeric_group() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2959,7 +2961,7 @@ mod tests {
         child.wait().expect("wait");
     }
 
-    /// SEC-5(#2551): 錨を確保できたら `MapperReply::Ok`、できなければ `Failed` を I へ返す。
+    /// SEC-5: 錨を確保できたら `MapperReply::Ok`、できなければ `Failed` を I へ返す。
     #[test]
     fn sec5_holder_acks_anchor_result() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().expect("pair");
@@ -2994,7 +2996,7 @@ mod tests {
         );
     }
 
-    /// CORE-6・SEC-5(#2644): mapper の pidfd を開けなければ錨を作らず、I へ `Failed` を返す(go を送らせない)。
+    /// CORE-6・SEC-5: mapper の pidfd を開けなければ錨を作らず、I へ `Failed` を返す(go を送らせない)。
     /// 期限切れでも kill はしない。
     #[test]
     fn sec5_holder_anchor_requires_pidfd() {
@@ -3033,7 +3035,7 @@ mod tests {
         child.wait().expect("wait");
     }
 
-    /// CORE-6・SEC-5(#2644): グループ送信の検査結果の写像。`Ok`・`ESRCH` は対応、それ以外は `FailedPrecondition`。
+    /// CORE-6・SEC-5: グループ送信の検査結果の写像。`Ok`・`ESRCH` は対応、それ以外は `FailedPrecondition`。
     #[test]
     fn sec5_group_kill_support_maps_results() {
         assert!(group_kill_support(Ok(())).is_ok());
@@ -3051,7 +3053,7 @@ mod tests {
         }
     }
 
-    /// CORE-6・SEC-5(#2644): 検査は helper 経路のときだけ行う(Direct では probe を呼ばない)。
+    /// CORE-6・SEC-5: 検査は helper 経路のときだけ行う(Direct では probe を呼ばない)。
     #[test]
     fn sec5_require_group_kill_only_for_helper() {
         let calls = std::cell::Cell::new(0);
@@ -3074,7 +3076,7 @@ mod tests {
         assert_eq!(calls.get(), 2);
     }
 
-    /// CORE-6・SEC-5(#2715): pidfd のグループ送信の対応状況の分類。
+    /// CORE-6・SEC-5: pidfd のグループ送信の対応状況の分類。
     #[test]
     fn sec5_classify_group_kill_maps_open_and_probe() {
         for e in [sys::EPERM, sys::ENOSYS, sys::EMFILE] {
@@ -3097,7 +3099,7 @@ mod tests {
         }
     }
 
-    /// CORE-6・SEC-5(#2715): 実カーネルの対応状況は版(6.9 以上)と一致する。
+    /// CORE-6・SEC-5: 実カーネルの対応状況は版(6.9 以上)と一致する。
     #[test]
     fn sec5_probe_group_kill_support_matches_kernel() {
         let expected = if crate::test_support::kernel_at_least(6, 9) {

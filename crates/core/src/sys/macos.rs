@@ -2,30 +2,29 @@
 //!
 //! # 役割と呼び出し元
 //! Linux 向けの `sys.rs` とは別ファイルで、`lib.rs` が `#[cfg(target_os = "macos")]` と
-//! `#[path = "sys/macos.rs"]` で排他的に `mod sys` として取り込む。Linux の宣言（glibc / musl の
-//! 型幅・syscall 番号）は macOS に漏らさない。呼び出し元は `crate::state_store`（OCI-5・SEC-4・CLI-1。
-//! #2247）・`plugin_trust`・`audit_log`（追補を参照）で、状態ルートの信頼境界の検査に必要な次の 3 点を安全な API で提供する。
+//! `#[path = "sys/macos.rs"]` で排他的に `mod sys` として取り込む。Linux の宣言（glibc / musl の型幅・syscall 番号）は
+//! macOS に漏らさない。呼び出し元は `crate::state_store`（OCI-5・SEC-4・CLI-1）・`plugin_trust`・`audit_log` で、
+//! 状態ルートの信頼境界の検査に必要な次の点を安全な API で提供する。
 //! - 実効 UID（`geteuid(2)`）
 //! - `O_NOFOLLOW | O_NONBLOCK` の値（`open_nowait` が使う）
 //! - 拡張 ACL の有無（`acl_get_link_np(3)`。symlink を辿らない）
 //! - `fsync(2)`（ディレクトリ fd への `F_FULLFSYNC` が `EINVAL` / `ENOTSUP` になる場合の代替。`sync_dir` 用）
-//! - 追補（#1864・TASK-122 追補・PLUG-11）: plugin の信頼性検証の macOS 実装（#1865）向けに、
-//!   サブモジュール `plugin_fs`（呼び出し元は `plugin_trust`〔#1865〕）が symlink 非追従の fd 相対 open・fd の実体パス取得・fd の拡張 ACL 検出を提供する
-//! - 追補（#3096・PLUG-11・SEC-1）: `plugin_fs` に `fstatat(2)` の安全なラッパーを足し、open の前に種別を確かめる
-//! - 追補（#2429・SEC-4・OCI-5）: 監査ファイルの主経路の macOS 版向けに、サブモジュール `audit_fs`
-//!   （呼び出し元は `audit_log::file_writer`。mode つきの `openat(2)`）と `process`（呼び出し元は
-//!   `audit_log::file_sink`。単一スレッド確認つき `fork(2)`・fd の列挙閉鎖・`waitpid`・`kill`・`poll`・
-//!   SIGCHLD の自動回収の検出）を足す。`process` の関数は本モジュール直下へ再公開し、Linux の `sys` と同名で呼べる
+//! - サブモジュール `plugin_fs`（TASK-122 追補・PLUG-11・SEC-1。呼び出し元は `plugin_trust`）:
+//!   symlink 非追従の fd 相対 open・fd の実体パス取得・fd の拡張 ACL 検出と、
+//!   open の前に種別を確かめる `fstatat(2)` の安全なラッパー
+//! - サブモジュール `audit_fs`（SEC-4・OCI-5。呼び出し元は `audit_log::file_writer`。mode つきの `openat(2)`）と
+//!   `process`（呼び出し元は `audit_log::file_sink`。単一スレッド確認つき `fork(2)`・fd の列挙閉鎖・`waitpid`・`kill`・
+//!   `poll`・SIGCHLD の自動回収の検出）。`process` の関数は本モジュール直下へ再公開し、Linux の `sys` と同名で呼べる
 //!
 //! # 契約
 //! - `unsafe fn` は外へ公開しない。すべての `unsafe` に `// SAFETY:` を付ける
-//! - 値・型幅は Apple の `sys/fcntl.h`（`O_NONBLOCK` = 0x0004・`O_NOFOLLOW` = 0x0100）、`sys/acl.h`
-//!   （`ACL_TYPE_EXTENDED` = 0x100・`acl_t` はポインタ・`acl_type_t` は `unsigned int`）、`geteuid(2)`
-//!   （`uid_t` = `u32`）に合わせる。Linux の値は流用しない。対応外アーキテクチャ（x86_64・aarch64 以外）
-//!   では値を持たず `None` を返す（fail-closed）
-//! - 拡張 ACL は mode bits を迂回して他者に書き込みを許せるため、中身を解釈せず「付いている」だけで
-//!   呼び出し側が拒否する（#1539 のオーナー判断と同じ方針）
-//! - `SysError::Os` は errno を保持する（Linux の `sys` と同形。#1865 が `ENOTDIR` / `ELOOP` を判別するため）
+//! - 値・型幅は Apple の `sys/fcntl.h`（`O_NONBLOCK` = 0x0004・`O_NOFOLLOW` = 0x0100）、`sys/acl.h`（`ACL_TYPE_EXTENDED` =
+//!   0x100・`acl_t` はポインタ・`acl_type_t` は `unsigned int`）、`geteuid(2)`（`uid_t` = `u32`）に合わせる。
+//!   Linux の値は流用しない。対応外アーキテクチャ（x86_64・aarch64 以外）では値を持たず `None` を返す
+//!   （fail-closed）
+//! - 拡張 ACL は mode bits を迂回して他者に書き込みを許せるため、
+//!   中身を解釈せず「付いている」だけで呼び出し側が拒否する
+//! - `SysError::Os` は errno を保持する（Linux の `sys` と同形。`plugin_trust` が `ENOTDIR` / `ELOOP` を判別するため）
 
 #![cfg(target_os = "macos")]
 
@@ -60,7 +59,7 @@ pub(crate) use process::{
 
 /// 直前の失敗の errno（取れなければ `EINVAL` に写し、成功側へは倒さない）。
 ///
-/// 前提（#4048 の点検）: 呼び出し元は「-1 / `NULL` / `SIG_ERR` を返して errno を設定する」関数の失敗の直後に限る。
+/// 前提: 呼び出し元は「-1 / `NULL` / `SIG_ERR` を返して errno を設定する」関数の失敗の直後に限る。
 /// 失敗を 0 で返す `proc_pidinfo` は `positive_or_errno` を通す。ACL の取得（`acl_get_*`）は errno の値で成功側
 /// （ACL 無し・空の ACL）へ分岐するため、呼び出しの直前に errno を 0 にして `acl_errno_*` で判定する。
 fn last_errno() -> i32 {
@@ -74,7 +73,7 @@ fn last_errno_raw() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-/// `acl_get_link_np` / `acl_get_fd_np` が `NULL` を返したときの判定（SEC-4・#4048）。
+/// `acl_get_link_np` / `acl_get_fd_np` が `NULL` を返したときの判定（SEC-4）。
 ///
 /// `ENOENT` は ACL 無し（`Ok(false)`）。errno が 0（呼び出し前に 0 にしたのに設定されなかった）は
 /// 判定不能で `Err`（古い `ENOENT` を拾って許可側へ倒れない。fail-closed）。
@@ -116,8 +115,8 @@ const ENOTSUP: i32 = 45;
 /// ディレクトリ fd や一部のファイルシステムで `F_FULLFSYNC` が非対応を返すため。これ以外は fail-closed。
 pub(crate) const FULLFSYNC_FALLBACK_ERRNOS: [i32; 2] = [EINVAL, ENOTSUP];
 
-/// ACL 判定の errno の写像の試験（SEC-4・CORE-1・#4048）。errno 0 は判定不能で許可側へ倒さないこと、
-/// 従来の `ENOENT`（ACL 無し）・`EINVAL`（空の ACL）は `Ok(false)` のままであることを具体値で照合する。
+/// ACL 判定の errno の写像の試験（SEC-4・CORE-1）。errno 0 は判定不能で許可側へ倒さないこと、
+/// `ENOENT`（ACL 無し）・`EINVAL`（空の ACL）は `Ok(false)` のままであることを具体値で照合する。
 #[cfg(test)]
 mod acl_errno_tests {
     use super::*;
@@ -137,7 +136,7 @@ mod acl_errno_tests {
     }
 }
 
-/// 自前の定数と `libc` の定数を `const` 評価で 1 件照合する試験専用マクロ（#1848・#1837・#1318・MVM-4・
+/// 自前の定数と `libc` の定数を `const` 評価で 1 件照合する試験専用マクロ（MVM-4・
 /// REPAIR-7・REPAIR-12）。Linux の `sys.rs` の同名マクロと同じ方式（macOS 側は別ファイルのため複製）。
 /// 両辺の型を引数で明記し、比較は `as i128`（64 bit 以下の整数では値を切り詰めない）で行う。
 /// 食い違いは宣言を直す別 issue とし、試験側を合わせない。関数は呼ばず `unsafe` を使わない。
@@ -156,9 +155,9 @@ macro_rules! libc_const_eq {
     };
 }
 
-/// 最上位の定数を `libc` の apple ターゲットと `const` 評価で照合する（#1848・MAC-1・PLUG-11）。
+/// 最上位の定数を `libc` の apple ターゲットと `const` 評価で照合する（MAC-1・PLUG-11）。
 /// 対象外: `ACL_TYPE_EXTENDED`・`ACL_FIRST_ENTRY` は `libc` の apple に ACL の定数が無い（出典は Apple SDK の
-/// `sys/acl.h`。SDK 27.0 の `sys/acl.h` と値が一致することを #4784 で確かめた。記録は `docs/design/ffi-libc-check.md`）。
+/// `sys/acl.h`。SDK 27.0 の `sys/acl.h` と値が一致する。記録は `docs/design/ffi-libc-check.md`）。
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod libc_abi {
     use libc::c_int;
@@ -173,11 +172,11 @@ mod libc_abi {
         assert!(super::FULLFSYNC_FALLBACK_ERRNOS[1] == libc::ENOTSUP);
     };
 
-    // 最上位の `extern "C"` 関数の型の照合（#1849・#1837）。同じ関数ポインタ型へ自前と `libc` の両方を代入する。
+    // 最上位の `extern "C"` 関数の型の照合。同じ関数ポインタ型へ自前と `libc` の両方を代入する。
     // 関数は呼ばず `unsafe` を使わない。`geteuid` の `uid_t` は apple で `u32`（自前の宣言と同じ）。
     // 対象外: `acl_get_link_np`・`acl_get_entry`・`acl_free`。`libc` 0.2.189 の apple に `acl_*` の宣言が無い
     // （一次情報は Apple SDK の `sys/acl.h` と `acl_get_file(3)`・`acl_get_entry(3)`・`acl_free(3)`）。
-    // SDK 27.0 の `sys/acl.h` と型が一致することを #4784 で確かめた（記録は `docs/design/ffi-libc-check.md`）。
+    // SDK 27.0 の `sys/acl.h` と型が一致する（記録は `docs/design/ffi-libc-check.md`）。
     const _: unsafe extern "C" fn() -> libc::uid_t = super::geteuid;
     const _: unsafe extern "C" fn() -> libc::uid_t = libc::geteuid;
     const _: unsafe extern "C" fn(c_int) -> c_int = super::fsync;
@@ -222,7 +221,7 @@ pub(crate) fn nofollow_nonblock_open_flags() -> Option<i32> {
 /// それ以外の失敗は `Err(Os)`（呼び出し側は拒否する。fail-closed）。
 pub(crate) fn has_extended_acl(path: &Path) -> Result<bool, SysError> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| SysError::InvalidInput)?;
-    // 古い errno（ENOENT・EINVAL）を拾って許可側へ倒れないよう、呼び出しの直前に 0 にする（#4048）。
+    // 古い errno（ENOENT・EINVAL）を拾って許可側へ倒れないよう、呼び出しの直前に 0 にする。
     process::clear_errno();
     // SAFETY: `c_path` は NUL 終端で、この呼び出しの間生存する。第 2 引数は定義済みの定数。
     let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
@@ -259,15 +258,15 @@ pub(crate) fn fsync_file(file: &std::fs::File) -> std::io::Result<()> {
         Err(std::io::Error::last_os_error())
     }
 }
-/// plugin の信頼性検証（PLUG-11・TASK-122 追補・#1864）向けの fd 相対 open・実体パス・fd の ACL 検出。
+/// plugin の信頼性検証（PLUG-11・TASK-122 追補）向けの fd 相対 open・実体パス・fd の ACL 検出。
 ///
-/// 呼び出し元は #1865（`plugin_trust` の macOS 実装）。`EBADF`・`EACCES` は試験でのみ参照するため
+/// 呼び出し元は `plugin_trust` の macOS 実装。`EBADF`・`EACCES` は試験でのみ参照するため
 /// その項目だけ `dead_code` を許す。Linux の `O_PATH` が macOS に無いため構造が違う。
 /// - 非追従 open は `O_NOFOLLOW` 付きで開き、最終要素が symlink なら `ELOOP` で失敗する。呼び出し側は
 ///   それを合図に `open_read_nonblock_follow_at`（カーネルが 1 回だけ辿る）へ切り替え、その戻り fd を保持 fd とする
 /// - 所有者・モード・dev/ino・種別は開いた fd への `File::metadata`（std）で取る（unsafe を足さない）
 /// - パス要素は `&CStr`（NUL を含まない）で受ける。単一要素であることの検証は呼び出し側の責務
-/// - 種別のプローブは `fstatat(2)`（`lstat_at`・`stat_follow_at`）で open の前に行う（#3096）。呼び出し側は
+/// - 種別のプローブは `fstatat(2)`（`lstat_at`・`stat_follow_at`）で open の前に行う。呼び出し側は
 ///   通常ファイル以外を open せずに拒否し、open 後の fd の種別と dev/ino を probe と照合して差し替えを検出する。
 ///   FIFO は `O_NONBLOCK`・端末は `O_NOCTTY` で、差し替えられた場合にも止めない
 pub(crate) mod plugin_fs {
@@ -360,7 +359,7 @@ pub(crate) mod plugin_fs {
     }
 
     /// 開く前に `fstatat` で得た種別。通常ファイル・ディレクトリ・symlink 以外（デバイス・FIFO・ソケット等）は
-    /// `Other` に束ね、呼び出し側は open せずに拒否する（#3096・PLUG-11・SEC-1）。
+    /// `Other` に束ね、呼び出し側は open せずに拒否する（PLUG-11・SEC-1）。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum EntryKind {
         Regular,
@@ -424,7 +423,7 @@ pub(crate) mod plugin_fs {
 
     /// `openat` の薄い包み（`O_CREAT` つき）。`mode` は新規作成時の権限で、可変長引数へ `unsigned int` として
     /// 渡す（Darwin の `mode_t` は `u16` だが、C の可変長引数の既定昇格で `int` として積まれる。`audit_fs`
-    /// だけが使う。#2429）。
+    /// だけが使う）。
     pub(super) fn openat_create_raw(
         dirfd: c_int,
         name: &CStr,
@@ -478,7 +477,7 @@ pub(crate) mod plugin_fs {
 
     /// `parent` の下の `name` を open せずに種別を得る（`AT_SYMLINK_NOFOLLOW`。最終要素の symlink は辿らず
     /// `Symlink`）。デバイス・FIFO・ソケットを開く副作用が無い。呼び出し側は probe と open の間の差し替えに
-    /// 備え、open 後の fd の種別と dev/ino を本結果と照合すること（#3096・PLUG-11・SEC-1）。
+    /// 備え、open 後の fd の種別と dev/ino を本結果と照合すること（PLUG-11・SEC-1）。
     pub(crate) fn lstat_at(parent: BorrowedFd<'_>, name: &CStr) -> Result<EntryStat, SysError> {
         fstatat_raw(parent.as_raw_fd(), name, AT_SYMLINK_NOFOLLOW)
     }
@@ -496,7 +495,7 @@ pub(crate) mod plugin_fs {
     ///
     /// symlink・非ディレクトリはどちらも `Os(ENOTDIR)`、不在は `Os(ENOENT)`（Linux と同じ）。XNU の
     /// `vn_authorize_open_existing`（bsd/vfs/vfs_subr.c）は非ディレクトリへ `O_DIRECTORY` の `ENOTDIR` を
-    /// `O_NOFOLLOW` の `ELOOP` より先に返すため、symlink で `ELOOP` にはならない（#3126）。呼び出し元
+    /// `O_NOFOLLOW` の `ELOOP` より先に返すため、symlink で `ELOOP` にはならない。呼び出し元
     /// （`plugin_trust` の `map_sys`）はどちらも `NotDirectory` に写して拒否する（fail-closed）。
     /// `O_SEARCH` は一次資料で確認できないため `O_RDONLY` で開き、読み取り権限の無いディレクトリは
     /// `Os(EACCES)` で返す（呼び出し側が拒否する。fail-closed）。
@@ -567,12 +566,12 @@ pub(crate) mod plugin_fs {
     ///
     /// 可用性の制約: `ENOENT` 以外（`ENOTSUP` など）は判定不能として `Err` を返し、呼び出し側は拒否する
     /// （fail-closed）。ACL を扱えない FS の状態ルートでは主経路が常に失敗する（macOS は代替経路が無く
-    /// `SinkFailed` になる）。詳細は `docs/design/audit-non-linux.md` 8 章（#3630・SEC-4）。
+    /// `SinkFailed` になる）。詳細は `docs/design/audit-non-linux.md` 8 章（SEC-4）。
     pub(super) fn extended_acl_of_raw(fd: c_int) -> Result<bool, SysError> {
         if !SUPPORTED_ARCH {
             return Err(SysError::Unsupported);
         }
-        // 古い errno を拾って許可側へ倒れないよう、呼び出しの直前に 0 にする（#4048）。
+        // 古い errno を拾って許可側へ倒れないよう、呼び出しの直前に 0 にする。
         super::process::clear_errno();
         // SAFETY: 引数は整数と定義済みの定数だけ。`fd` が無効でも `EBADF` が返るだけで安全。
         let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
@@ -597,15 +596,15 @@ pub(crate) mod plugin_fs {
     /// 開いた `fd` に拡張 ACL が付いているか。無し=`Ok(false)`・有り=`Ok(true)`・判定不能=`Err`（呼び出し側が拒否）。
     ///
     /// ACL を扱えない FS の状態ルートでは判定不能が常に起き、主経路が常に失敗する（可用性の制約。
-    /// [`extended_acl_of_raw`] と `docs/design/audit-non-linux.md` 8 章。#3630）。
+    /// [`extended_acl_of_raw`] と `docs/design/audit-non-linux.md` 8 章）。
     pub(crate) fn has_extended_acl_fd(fd: BorrowedFd<'_>) -> Result<bool, SysError> {
         extended_acl_of_raw(fd.as_raw_fd())
     }
 
-    /// `plugin_fs` の private な定数を `libc` の apple ターゲットと `const` 評価で照合する（#1848・PLUG-11・MAC-1）。
+    /// `plugin_fs` の private な定数を `libc` の apple ターゲットと `const` 評価で照合する（PLUG-11・MAC-1）。
     /// `MAXPATHLEN` は `libc` が `c_int`（= `PATH_MAX`）、自前は `usize` で、`as i128` の比較で値を比べる。
     /// 対象外: `ACL_TYPE_EXTENDED`・`ACL_FIRST_ENTRY`（`libc` の apple に定義が無い。出典は Apple SDK の `sys/acl.h`
-    /// で、SDK 27.0 と一致。#4784）、`SUPPORTED_ARCH`（FFI の値でない）。
+    /// で、SDK 27.0 と一致）、`SUPPORTED_ARCH`（FFI の値でない）。
     #[cfg(test)]
     mod libc_abi {
         use libc::c_int;
@@ -633,7 +632,7 @@ pub(crate) mod plugin_fs {
             libc_const_eq!(S_IFLNK, u16, libc::mode_t);
         };
 
-        // `struct stat`（64 bit inode 版）のサイズ・配置を `libc::stat` と照合する（#3096）。
+        // `struct stat`（64 bit inode 版）のサイズ・配置を `libc::stat` と照合する。
         const _: () = {
             use core::mem::{align_of, offset_of, size_of};
             assert!(size_of::<super::Stat>() == size_of::<libc::stat>());
@@ -671,18 +670,18 @@ pub(crate) mod plugin_fs {
             assert!(offset_of!(super::Stat, st_qspare) == offset_of!(libc::stat, st_qspare));
         };
 
-        // `extern "C"` 関数の型の照合（#1849・#1837）。`openat`・`fcntl` はどちらも可変長で、`libc` も可変長
+        // `extern "C"` 関数の型の照合。`openat`・`fcntl` はどちらも可変長で、`libc` も可変長
         // （Apple arm64 ABI は可変長部をスタックに積むため、可変長の食い違いは ABI の不一致になる）。
         // `fcntl$UNIX2003` 等の `link_name` の違いは 32 bit の macOS x86 だけで、本 crate の対応（64 bit の
         // x86_64・aarch64）には該当しない。対象外: `acl_get_fd_np`・`acl_get_entry`・`acl_free`
-        // （`libc` の apple に宣言が無い。理由と出典は最上位の `libc_abi` と同じで、SDK 27.0 と一致。#4784）。
+        // （`libc` の apple に宣言が無い。理由と出典は最上位の `libc_abi` と同じで、SDK 27.0 と一致）。
         const _: unsafe extern "C" fn(c_int, *const libc::c_char, c_int, ...) -> c_int =
             super::openat;
         const _: unsafe extern "C" fn(c_int, *const libc::c_char, c_int, ...) -> c_int =
             libc::openat;
         const _: unsafe extern "C" fn(c_int, c_int, ...) -> c_int = super::fcntl;
         const _: unsafe extern "C" fn(c_int, c_int, ...) -> c_int = libc::fcntl;
-        // `fstatat`（#3096）。ポインタ先は別名で、配置は上の `offset_of!` が担う。x86_64 の `fstatat$INODE64` の
+        // `fstatat`。ポインタ先は別名で、配置は上の `offset_of!` が担う。x86_64 の `fstatat$INODE64` の
         // `link_name` は型照合で検査できない（`libc` も `not(aarch64)` で同じ名前。本 crate は 2 アーキに限る）。
         const _: unsafe extern "C" fn(
             c_int,
@@ -703,8 +702,8 @@ pub(crate) mod plugin_fs {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
-        /// 試験ごとに一意な一時ディレクトリ（canonicalize 済み）。排他作成した `ScratchDir` の子で、drop で消える。
-        /// pid だけの名前を先に消す旧方式の置き換え（#3434・REPAIR-12）。
+        /// 試験ごとに一意な一時ディレクトリ（canonicalize 済み）。排他作成した `ScratchDir` の子で、drop で消える
+        /// （REPAIR-12）。
         struct Tmp(
             PathBuf,
             #[allow(dead_code)] // drop で後始末するための guard。
@@ -792,7 +791,7 @@ pub(crate) mod plugin_fs {
             symlink("d", t.0.join("l")).expect("symlink");
             let go = |n: &str| open_dir_nofollow_at(Some(dir.as_fd()), &c(n)).err();
             // XNU は O_DIRECTORY の ENOTDIR を O_NOFOLLOW の ELOOP より先に返すため、symlink も ENOTDIR
-            // （Linux と同じ。#3126）。拒否されること自体が契約で、エラー種別は区別しない。
+            // （Linux と同じ）。拒否されること自体が契約で、エラー種別は区別しない。
             assert_eq!(go("l"), Some(SysError::Os(ENOTDIR)));
             assert_eq!(go("f"), Some(SysError::Os(ENOTDIR)));
             assert_eq!(go("nope"), Some(SysError::Os(ENOENT)));
@@ -939,7 +938,7 @@ pub(crate) mod plugin_fs {
         }
     }
 }
-/// 監査ファイルの主経路（`audit_log::file_writer::open_checked` の macOS 版。SEC-4・OCI-5・#2429）向けの
+/// 監査ファイルの主経路（`audit_log::file_writer::open_checked` の macOS 版。SEC-4・OCI-5）向けの
 /// fd 相対 open。
 ///
 /// 親ディレクトリは呼び出し側が `plugin_fs::open_dir_nofollow_at` で固定した fd を渡す。最終要素は
@@ -975,7 +974,7 @@ pub(crate) mod audit_fs {
         )
     }
 
-    /// 本モジュールの定数を `libc` の apple ターゲットと `const` 評価で照合する（#1848・#2429）。
+    /// 本モジュールの定数を `libc` の apple ターゲットと `const` 評価で照合する。
     #[cfg(test)]
     mod libc_abi {
         use libc::c_int;
@@ -1032,7 +1031,7 @@ pub(crate) mod audit_fs {
     }
 }
 
-/// 監査の主経路の隔離（`audit_log::file_sink::run_isolated` の macOS 版。SEC-4・REPAIR-5・CORE-1・#2429）向けの
+/// 監査の主経路の隔離（`audit_log::file_sink::run_isolated` の macOS 版。SEC-4・REPAIR-5・CORE-1）向けの
 /// プロセス操作。Linux の `sys` と同名・同シグネチャで、`file_sink` の本体を OS 共通にする。
 ///
 /// Linux との違い:
@@ -1051,7 +1050,7 @@ pub(crate) mod process {
     use std::ffi::{c_int, c_short, c_uint, c_void};
     use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
-    /// `EAGAIN`（`sys/errno.h`。35。Linux の 11 と異なる）。fork の資源上限の判別に使う（#4702）。
+    /// `EAGAIN`（`sys/errno.h`。35。Linux の 11 と異なる）。fork の資源上限の判別に使う。
     pub(crate) const EAGAIN: i32 = 35;
     /// `EINTR`（`sys/errno.h`）。
     pub(crate) const EINTR: i32 = 4;
@@ -1069,9 +1068,9 @@ pub(crate) mod process {
     const SIGKILL: c_int = 9;
     /// `SIGCHLD`（`sys/signal.h`。Linux の 17 とは異なる）。
     const SIGCHLD: c_int = 20;
-    /// `SIGTERM`（`sys/signal.h`）。監査の中継の helper が無視する停止シグナル（#4689）。
+    /// `SIGTERM`（`sys/signal.h`）。監査の中継の helper が無視する停止シグナル。
     const SIGTERM: c_int = 15;
-    /// `SIGINT`（`sys/signal.h`）。監査の中継の helper が無視する停止シグナル（#4689）。
+    /// `SIGINT`（`sys/signal.h`）。監査の中継の helper が無視する停止シグナル。
     const SIGINT: c_int = 2;
     /// `SIG_DFL`（`sys/signal.h`）。
     #[cfg_attr(not(feature = "exec-test-support"), allow(dead_code))]
@@ -1147,7 +1146,7 @@ pub(crate) mod process {
     // SAFETY（宣言そのものの妥当性）: いずれも libSystem の関数。`pid_t` は `int`、`nfds_t` は `unsigned int`、
     // `proc_pidinfo` は `int proc_pidinfo(int, int, uint64_t, void *, int)`、`sigaction` は
     // `int sigaction(int, const struct sigaction *, struct sigaction *)`、`__error` は呼び出しスレッドの `errno`
-    // （スレッドローカル）を指す `int *__error(void)`（引数なし。#3630）、`fcntl` は可変長（Apple arm64 ABI は
+    // （スレッドローカル）を指す `int *__error(void)`（引数なし）、`fcntl` は可変長（Apple arm64 ABI は
     // 可変長部をスタックに積むため `...` 付きで宣言する）、`signal` は `sig_t signal(int, sig_t)`（ポインタ幅）。
     unsafe extern "C" {
         fn fork() -> i32;
@@ -1187,7 +1186,7 @@ pub(crate) mod process {
     }
 
     /// 呼び出しスレッドの `errno` を 0 にする。`proc_pidinfo` のように失敗を 0 で返し `errno` が
-    /// 設定されるとは限らない呼び出しの直前に使い、古い `errno` を失敗の原因として拾わないようにする（#3630）。
+    /// 設定されるとは限らない呼び出しの直前に使い、古い `errno` を失敗の原因として拾わないようにする。
     pub(super) fn clear_errno() {
         // SAFETY: `__error` は引数なしで、呼び出しスレッド自身の `errno`（スレッドローカル）への有効な
         // ポインタを返す。書き込みはそのスレッドの `errno` だけに閉じ、他スレッド・他の状態に影響しない。
@@ -1195,7 +1194,7 @@ pub(crate) mod process {
         unsafe { *__error() = 0 };
     }
 
-    /// `errno` を 0 にしてから `call` を実行し、戻りが正ならその値を返す（SEC-4・CORE-1・#3630）。
+    /// `errno` を 0 にしてから `call` を実行し、戻りが正ならその値を返す（SEC-4・CORE-1）。
     ///
     /// 0 以下は失敗で、`errno` を `SysError::Os` で返す。`errno` が 0 のまま（`proc_pidinfo` は失敗を 0 で返す）なら
     /// 以前の呼び出しの古い値を拾わず `EINVAL` にする。成功側へは倒さない（fail-closed）。
@@ -1244,7 +1243,7 @@ pub(crate) mod process {
     /// `_exit` する。呼び出し元のフレームへ戻らず、atexit・デストラクタを実行しない。
     ///
     /// 子では async-signal-safe でない処理（確保・`std` の I/O・panic フック）を行う。これはスレッド数 1 の確認を
-    /// 根拠にしており、確認を外してはならない（#3630）。
+    /// 根拠にしており、確認を外してはならない。
     pub(crate) fn fork_single_threaded_no_flush<F: FnOnce() -> i32>(
         child: F,
         panic_exit: i32,
@@ -1298,7 +1297,7 @@ pub(crate) mod process {
             let bytes = c_int::try_from(cap * entry).map_err(|_| SysError::Os(EMFILE))?;
             // Darwin の `proc_pidinfo` は失敗時に 0 を返す。開いている fd は少なくとも結果 pipe があるため、
             // 0 も失敗として扱う（空の一覧と見なすと継承 fd を閉じないまま主経路が走る。SEC-4・REPAIR-5）。
-            // 失敗の errno は呼び出し直前に 0 にして、古い値を拾わない（#3630。確保より後に行う）。
+            // 失敗の errno は呼び出し直前に 0 にして、古い値を拾わない（確保より後に行う）。
             let rc = positive_or_errno(|| {
                 // SAFETY: `buf` は `bytes` バイト分の有効な書き込み先で、カーネルは `buffersize` を超えて書かない。
                 unsafe {
@@ -1459,14 +1458,14 @@ pub(crate) mod process {
     }
 
     /// `SIGCHLD` の disposition（ハンドラのアドレスと `sa_flags`）が子の回収を奪い得るか。
-    /// `SIG_IGN`・`SA_NOCLDWAIT`・`SIG_DFL` 以外の独自ハンドラはすべて真（純粋関数。#3630）。
+    /// `SIG_IGN`・`SA_NOCLDWAIT`・`SIG_DFL` 以外の独自ハンドラはすべて真（純粋関数）。
     fn takes_over_child_reaping(handler: usize, flags: c_int) -> bool {
         handler != SIG_DFL || flags & SA_NOCLDWAIT != 0
     }
 
     /// 自プロセスの SIGTERM・SIGINT を `SIG_IGN` にする（Linux の同名関数と同じ）。監査の中継
     /// （`audit_log::ControlAuditRelay::spawn_ignoring_stop_signals`）が、単一スレッドから fork した helper の中で呼ぶ
-    /// （プロセスグループ宛ての停止で helper が本体より先に死なない。SEC-4・#3300・#4689）。
+    /// （プロセスグループ宛ての停止で helper が本体より先に死なない。SEC-4）。
     pub(crate) fn ignore_stop_signals() -> Result<(), SysError> {
         if !SUPPORTED_ARCH {
             return Err(SysError::Unsupported);
@@ -1500,7 +1499,7 @@ pub(crate) mod process {
         }
     }
 
-    /// 本モジュールの定数・構造体・関数の型を `libc` の apple ターゲットと `const` 評価で照合する（#1848・#2429）。
+    /// 本モジュールの定数・構造体・関数の型を `libc` の apple ターゲットと `const` 評価で照合する。
     #[cfg(test)]
     mod libc_abi {
         use libc::c_int;
@@ -1567,7 +1566,7 @@ pub(crate) mod process {
             );
         };
 
-        // `extern "C"` 関数の型の照合（#1849・#1837）。ポインタ先の構造体は上の `offset_of!` が担う。
+        // `extern "C"` 関数の型の照合。ポインタ先の構造体は上の `offset_of!` が担う。
         const _: unsafe extern "C" fn() -> i32 = super::fork;
         const _: unsafe extern "C" fn() -> libc::pid_t = libc::fork;
         const _: unsafe extern "C" fn(c_int) -> ! = super::_exit;
@@ -1623,16 +1622,16 @@ pub(crate) mod process {
             assert_eq!(kill_pid(u32::MAX, Signal::Kill), Err(SysError::Os(EINVAL)));
         }
 
-        /// SEC-4・CORE-1（#3630）: 古い errno を失敗の原因として拾わない（0 のままなら `EINVAL`）。
+        /// SEC-4・CORE-1: 古い errno を失敗の原因として拾わない（0 のままなら `EINVAL`）。
         #[test]
         fn sec4_3630_stale_errno_is_not_reported() {
-            // 前提: errno を ENOENT にしておく（修正前の実装ならこれを拾う）。
+            // 前提: errno を ENOENT にしておく（古い errno を拾う実装ならこれを拾う）。
             let _ = std::fs::File::open("/nonexistent-3630-probe");
             assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(ENOENT));
             assert_eq!(positive_or_errno(|| 0), Err(SysError::Os(EINVAL)));
         }
 
-        /// SEC-4・CORE-1（#3630）: 呼び出し中に設定された errno は保つ。負は `EINVAL`、正は成功。
+        /// SEC-4・CORE-1: 呼び出し中に設定された errno は保つ。負は `EINVAL`、正は成功。
         #[test]
         fn sec4_3630_errno_set_by_the_call_is_kept() {
             assert_eq!(
@@ -1646,7 +1645,7 @@ pub(crate) mod process {
             assert_eq!(positive_or_errno(|| 8), Ok(8));
         }
 
-        /// SEC-4・CORE-1（#3630）: SIGCHLD の disposition の判定（`SIG_DFL` だけが回収を奪わない）。
+        /// SEC-4・CORE-1: SIGCHLD の disposition の判定（`SIG_DFL` だけが回収を奪わない）。
         #[test]
         fn sec4_3630_sigchld_disposition_predicate() {
             assert!(!takes_over_child_reaping(SIG_DFL, 0));

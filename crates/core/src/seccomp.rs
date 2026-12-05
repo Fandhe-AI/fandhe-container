@@ -1,100 +1,93 @@
-//! 禁止 syscall の一覧とアーキテクチャ別 syscall 番号テーブル（CORE-5・TASK-38.1.1・#837・MS-2）。
+//! 禁止 syscall の一覧とアーキテクチャ別 syscall 番号テーブル（CORE-5・TASK-38.1.1・MS-2）。
 //!
 //! # 役割と呼び出し文脈
 //!
-//! コンテナ内から拒否すべき syscall（`unshare`・`mount`・`ptrace`・`kexec_load` 等）を論理名
-//! [`DeniedSyscall`] で列挙し、x86_64 / aarch64 それぞれの番号を [`ArchSyscallTable`] として
-//! 提供するデータ層である。capability 最小化（SEC-1・TASK-37）とは独立に効く多層防御の土台で、
-//! CAP を持っていても、あるいは誤って付与しても、これらの syscall による脱出経路を塞ぐ。
+//! コンテナ内から拒否すべき syscall（`unshare`・`mount`・`ptrace`・`kexec_load` 等）を論理名 [`DeniedSyscall`] で列挙し、
+//! x86_64 / aarch64 それぞれの番号を [`ArchSyscallTable`] として提供するデータ層である。capability 最小化
+//! （SEC-1・TASK-37）とは独立に効く多層防御の土台で、CAP を持っていても、あるいは誤って付与しても、
+//! これらの syscall による脱出経路を塞ぐ。
 //!
-//! 本モジュールは syscall を発行しない純粋関数・データで、[`build_deny_filter`] が
-//! テーブルから BPF プログラム（`seccomp_data.arch` 検査・x32 拒否を含む。TASK-38.1.2・#838）を構築する。
-//! 適用関数は `crate::exec` の `apply_seccomp_filter`（TASK-38.2・#177）に実装済みだが、
-//! 起動フロー（`exec/stages.rs`）の組み込み段が exec 直前に適用する（TASK-38.3・#178）。
-//! 禁止 syscall の遮断を起動したコンテナの中で確かめる結合テストは `tests/seccomp.rs`（TASK-38.4・#179）。
+//! 本モジュールは syscall を発行しない純粋関数・データで、[`build_deny_filter`] がテーブルから BPF プログラム
+//! （`seccomp_data.arch` 検査・x32 拒否を含む。TASK-38.1.2）を構築する。適用関数は `crate::exec` の `apply_seccomp_filter`
+//! （TASK-38.2）で、起動フロー（`exec/stages.rs`）の組み込み段が exec 直前に適用する（TASK-38.3）。
+//! 遮断を起動したコンテナの中で確かめる結合テストは `tests/seccomp.rs`（TASK-38.4）。
 //!
 //! # 契約
 //!
 //! - **fail-closed**: 対応外アーキでは空テーブルを返さず [`SeccompTableError::UnsupportedArch`] を返す。
-//!   呼び出し側（#838 以降）はフィルタ構築を失敗させ、`ErrorCode::Unimplemented` 相当へ写すこと
-//! - **存在しない syscall と対応外アーキの区別**: `iopl`・`ioperm` のようにそのアーキに無い syscall は
-//!   [`SyscallLookup::AbsentOnArch`] で表す。ダミー番号（0 等。0 は x86_64 の `read`・aarch64 の
-//!   `io_setup`）で埋めない
-//! - **ランタイム自身が使う syscall を含めない**: seccomp 段は `execveat` の前に適用される予定
-//!   （TASK-38.3）のため、`execve`・`execveat`・`prctl`・`capget`・`capset`・`close_range`・
-//!   `exit`・`exit_group`・`pidfd_open`・`pidfd_send_signal`・`rt_sigreturn` と、封印した複製からの
-//!   実行（TASK-163 追補・#1530・SUP-6）が使う `memfd_create`・`fcntl` は禁止対象にしない
+//!   呼び出し側はフィルタ構築を失敗させ、`ErrorCode::Unimplemented` 相当へ写すこと
+//! - **存在しない syscall と対応外アーキの区別**:
+//!   `iopl`・`ioperm` のようにそのアーキに無い syscall は [`SyscallLookup::AbsentOnArch`] で表す。ダミー番号（0 等。
+//!   0 は x86_64 の `read`・aarch64 の `io_setup`）で埋めない
+//! - **ランタイム自身が使う syscall を含めない**: seccomp 段は `execveat` の前に適用されるため、
+//!   `execve`・`execveat`・`prctl`・`capget`・`capset`・`close_range`・`exit`・`exit_group`・`pidfd_open`・`pidfd_send_signal`・
+//!   `rt_sigreturn` と、封印した複製からの実行（TASK-163 追補・SUP-6）が使う `memfd_create`・`fcntl` は禁止対象にしない
 //!   （テストで機械照合）。適用前に完了する `unshare`・`mount`・`pivot_root`・`umount2` は禁止してよい
-//! - **x32 ABI は BPF 構築側（[`build_deny_filter`]）が明示的に拒否する**: x86_64 の `AUDIT_ARCH_X86_64` は x32 ABI の
-//!   syscall でも同じ値になり、`arch` の照合だけでは x32 を区別できない。x32 の syscall 番号には
-//!   `0x4000_0000`（`__X32_SYSCALL_BIT`）が付くため、本テーブルの番号との単純比較では
-//!   `unshare` 等を遮断できない。BPF 構築は、x86_64 で
-//!   `nr & 0x4000_0000 != 0` の呼び出しを（テーブル照合の前に）無条件に拒否する（実装済み）。
+//! - **x32 ABI は BPF 構築側（[`build_deny_filter`]）が明示的に拒否する**: x86_64 の `AUDIT_ARCH_X86_64` は x32
+//!   ABI の syscall でも同じ値になり、`arch` の照合だけでは x32 を区別できない。x32 の syscall 番号には `0x4000_0000`
+//!   （`__X32_SYSCALL_BIT`）が付くため、本テーブルの番号との単純比較では `unshare` 等を遮断できない。BPF 構築は、
+//!   x86_64 で `nr & 0x4000_0000 != 0` の呼び出しを（テーブル照合の前に）無条件に拒否する。
 //!   本テーブルは x32 番号を含まず、この拒否は構築側の責務である（CORE-5）
 //! - 各アーキの番号は `mod nr` に個別定義し、値が同じでも他アーキの定数を流用しない
 //!   （`sys.rs` の `consts` と同じ流儀。アーキ差の取り違えは誤遮断・遮断漏れに直結する）
 //!
 //! # cfg の方針
 //!
-//! 値は Linux カーネル ABI の番号だが、syscall を発行しないデータであり、3 OS の CI
-//! （macOS arm64 runner が aarch64 テーブルを検証する）で固定値テストを走らせるため、
-//! `target_os` では分岐せず、`target_arch` と `target_pointer_width = "64"` で分ける（x32 ABI・aarch64 ILP32 は
-//! 対応外で `UnsupportedArch`。#1700）。適用（`prctl(PR_SET_SECCOMP)`）は
-//! Linux 限定の `exec` / `sys` 側に置く（TASK-38.2・#177）。
+//! 値は Linux カーネル ABI の番号だが、syscall を発行しないデータであり、3 OS の CI（macOS arm64 runner が
+//! aarch64 テーブルを検証する）で固定値テストを走らせるため、`target_os` では分岐せず、`target_arch` と
+//! `target_pointer_width = "64"` で分ける（x32 ABI・aarch64 ILP32 は対応外で `UnsupportedArch`）。
+//! 適用（`prctl(PR_SET_SECCOMP)`）は Linux 限定の `exec` / `sys` 側に置く（TASK-38.2）。
 //!
 //! # 範囲外
 //!
 //! 引数ベースのフィルタは `socket` の family（`AF_VSOCK` 1 件。[`DeniedSocketFamily`]）だけで、
-//! `clone`・`clone3` の `CLONE_NEW*`、`personality` 等は扱わない。moby 既定プロファイルの
-//! 許可リスト方式への発展（TASK-128・GPU-3）は扱わない。
-//! 監査ログ連携のうち拒否報告からレコードを作るフックは `audit_log`（TASK-41.2・SEC-4）にある。
-//! ただし `ERRNO(EPERM)` も `KILL_PROCESS` もユーザー空間へ報告しないため、既定（ERRNO 版）では ERRNO 側の記録は残らない。
-//! ERRNO 側 43 件（と条件付きの `socket(AF_VSOCK)`）を `SECCOMP_RET_USER_NOTIF` で返すフィルタは、crate 内の `build_deny_filter_with` /
-//! `build_filter_for_target_arch_with`（[`ErrnoDelivery::UserNotif`]）で構築する（#2023・SEC-4。
-//! 方式は `docs/design/audit-delivery.md` 4 章・#2018）。外部からは `ProductionLauncherBuilder::seccomp_errno_delivery` の
-//! opt-in だけが選べる（誤って応答者のいない構成にしないため構築関数は公開しない。#2025）。supervisor の start 経路が
-//! opt-in し、listener fd の取得・受け渡し（#2024）と listener ループ・`-EPERM` 応答（#2025）が揃っている。
-//! listener 無しで USER_NOTIF 版を載せると 43 件は `EPERM` ではなく `ENOSYS` になり
-//! （syscall は実行されず拒否は維持される）、ESC-03 の期待と食い違うため、応答者のいない構成には載せない。
-//! 応答側は `SECCOMP_USER_NOTIF_FLAG_CONTINUE` を使ってはならない（許可に化けるため。#2025 への契約）。
-//! `KILL_PROCESS` 側の正の記録はカーネルの `AUDIT_SECCOMP` が出す（`actions_logged` に `kill_process` が
-//! ある限り記録され、`FILTER_FLAG_LOG` は不要。外部の読み手が要る。`docs/design/audit-delivery.md`・#2004）。
-//! fandhe は本番 launcher の回収点で、SIGSYS 終了の補助記録（層 `exit_signal`。syscall は持たない）を出す。
-//! 本一覧は拒否リストの土台である。将来 `config.json` の `linux.seccomp` を解釈する場合は
-//! 外部入力として別途検証が必要。
+//! `clone`・`clone3` の `CLONE_NEW*`、`personality` 等は扱わない。moby 既定プロファイルの許可リスト方式への発展
+//! （TASK-128・GPU-3）も扱わない。将来 `config.json` の `linux.seccomp` を解釈する場合は外部入力として別途検証が必要
+//! （本一覧は拒否リストの土台）。
+//!
+//! 監査（TASK-41.2・SEC-4。拒否報告からレコードを作るフックは `audit_log`）: `ERRNO(EPERM)` も `KILL_PROCESS` も
+//! ユーザー空間へ報告しないため、既定（ERRNO 版）では ERRNO 側の記録は残らない。ERRNO 側 43 件
+//! （と条件付きの `socket(AF_VSOCK)`）を `SECCOMP_RET_USER_NOTIF` で返すフィルタは crate 内の
+//! `build_deny_filter_with` / `build_filter_for_target_arch_with`（[`ErrnoDelivery::UserNotif`]。
+//! `docs/design/audit-delivery.md` 4 章）で構築し、外部からは `ProductionLauncherBuilder::seccomp_errno_delivery`
+//! の opt-in だけが選べる（誤って応答者のいない構成にしないため構築関数は公開しない）。
+//! supervisor の start 経路が opt-in し、listener fd の取得・受け渡しと listener ループ・`-EPERM` 応答が揃っている。
+//! listener 無しで USER_NOTIF 版を載せると 43 件は `EPERM` ではなく `ENOSYS` になり（syscall は実行されず拒否は
+//! 維持されるが ESC-03 の期待と食い違う）、応答側は `SECCOMP_USER_NOTIF_FLAG_CONTINUE` を使ってはならない
+//! （許可に化けるため）。`KILL_PROCESS` 側の正の記録はカーネルの `AUDIT_SECCOMP` が出す
+//! （`actions_logged` に `kill_process` がある限り記録され、`FILTER_FLAG_LOG` は不要。外部の読み手が要る）。
+//! 本番 launcher の回収点は SIGSYS 終了の補助記録（層 `exit_signal`。syscall は持たない）を出す。
 
 use std::fmt;
 
-// # 拒否時の動作の方針（CORE-5・SEC-2・ESC-06・ESC-03・#1834）
+// # 拒否時の動作の方針（CORE-5・SEC-2・ESC-06・ESC-03）
 //
 // 拒否時の動作は [`DeniedSyscall::deny_action`] で syscall ごとに型として決める。
 //
-// - 強制終了（`SECCOMP_RET_KILL_PROCESS`）: `unshare`・`ptrace`・`kexec_load` の 3 件。PoC-9 の
-//   ESC-06 が「SIGSYS で強制終了」と定め、#205 のオーナー判断（2026-10-12）も同じ。
-//   `KILL_PROCESS` はハンドラの有無にかかわらず SIGSYS で終了させ、呼び出し元は捕捉できない
-//   （プロセス単位。Linux 4.14 以降。arch 不一致・x32 拒否で既に使用中）。`SECCOMP_RET_TRAP` は
-//   SIGSYS を送るだけで捕捉・無視できるため強制終了の手段にならず、`KILL_THREAD` はスレッド単位で
-//   他スレッドが残るため使わない
-// - `ERRNO(EPERM)`: 残りの 43 件（`mount`・`pivot_root`・`umount2` を含む）。ESC-03 は `mount` を
-//   EPERM で拒否と定める。他の 42 件は spec が動作を定めておらず、moby 既定プロファイル
-//   （`defaultAction` は ERRNO、KILL 系は使わない）に揃えて現状維持とする
-// - 条件付き `ERRNO(EPERM)`: `socket(2)` の family が `AF_VSOCK` のときだけ（`DeniedSocketFamily`。MAC-4・SEC-1・#2277）
+// - 強制終了（`SECCOMP_RET_KILL_PROCESS`）: `unshare`・`ptrace`・`kexec_load` の 3 件。
+//   PoC-9 の ESC-06 が「SIGSYS で強制終了」と定める。`KILL_PROCESS` はハンドラの有無にかかわらず SIGSYS で終了させ、
+//   呼び出し元は捕捉できない（プロセス単位。Linux 4.14 以降。arch 不一致・x32 拒否で既に使用中）。
+//   `SECCOMP_RET_TRAP` は SIGSYS を送るだけで捕捉・無視できるため強制終了の手段にならず、
+//   `KILL_THREAD` はスレッド単位で他スレッドが残るため使わない
+// - `ERRNO(EPERM)`: 残りの 43 件（`mount`・`pivot_root`・`umount2` を含む）。ESC-03 は `mount` を EPERM で拒否と定める。
+//   他の 42 件は spec が動作を定めておらず、moby 既定プロファイル（`defaultAction` は ERRNO、KILL 系は使わない）
+//   に揃える
+// - 条件付き `ERRNO(EPERM)`: `socket(2)` の family が `AF_VSOCK` のときだけ（`DeniedSocketFamily`。MAC-4・SEC-1）
 //
-// 互換性: コンテナ内で `unshare` を試し EPERM なら別手段へ切り替えるソフトウェア（ブラウザの
-// サンドボックスのフォールバック、bubblewrap 等）や `ptrace` を使うデバッガ（gdb・strace）は、
-// EPERM で失敗して戻る代わりにプロセスごと終了する。`kexec_load` を呼ぶ正当なコンテナ内
-// ソフトウェアは実質存在しない。
+// 互換性: コンテナ内で `unshare` を試し EPERM なら別手段へ切り替えるソフトウェア
+// （ブラウザのサンドボックスのフォールバック、bubblewrap 等）や `ptrace` を使うデバッガ（gdb・strace）は、
+// EPERM で失敗して戻る代わりにプロセスごと終了する。
+// `kexec_load` を呼ぶ正当なコンテナ内ソフトウェアは実質存在しない。
 //
-// 監査（SEC-4）: `KILL_PROCESS` では終了するプロセス自身は記録を書けないため、プロセス内の SIGSYS
-// ハンドラ経由の `SeccompDenialReport::from_sigsys` は使えない。正の記録（syscall・arch・pid）は
-// カーネルの `AUDIT_SECCOMP`、補助は本番 launcher の回収点が出す `exit_signal` レコード（#2004。
-// syscall は推測しない）。ESC-06 の `AuditExpectation::Deferred`（`escape_suite`）から `Required` への
-// 切り替えは行わない。#2237 の決定（D1 A・D2 A。2026-11-13）で `Deferred` のまま確定した。残りは #4720（#2028）。
+// 監査（SEC-4）: `KILL_PROCESS` では終了するプロセス自身は記録を書けないため、
+// プロセス内の SIGSYS ハンドラ経由の `SeccompDenialReport::from_sigsys` は使えない。正の記録（syscall・arch・pid）
+// はカーネルの `AUDIT_SECCOMP`、補助は本番 launcher の回収点が出す `exit_signal` レコード（syscall は推測しない）。
+// ESC-06 の `AuditExpectation::Deferred`（`escape_suite`）から `Required` への切り替えは行わず、
+// `Deferred` のまま確定している。残りは #4720。
 //
 // 強制終了の範囲を広げる候補（既定は変えない。判断はオーナーが行う）: `kexec_file_load`
-// （`kexec_load` と同じ脅威）・`setns`（namespace 脱出。ランタイムの exec 経路は seccomp 適用前に
-// 完了）・`process_vm_readv` / `process_vm_writev`（`ptrace` と同じ脅威）・
-// `init_module` / `finit_module` / `delete_module`・`reboot`。
+// （`kexec_load` と同じ脅威）・`setns`（namespace 脱出。ランタイムの exec 経路は seccomp 適用前に完了）
+// ・`process_vm_readv` / `process_vm_writev`（`ptrace` と同じ脅威）・`init_module` / `finit_module` / `delete_module`・`reboot`。
 
 /// 禁止 syscall の拒否時の動作（CORE-5・SEC-2・ESC-06。方針はモジュール内の「拒否時の動作の方針」）。
 ///
@@ -107,21 +100,21 @@ pub enum DenyAction {
     /// `SECCOMP_RET_KILL_PROCESS`: SIGSYS でプロセスごと強制終了する（捕捉不可・戻らない）。
     KillProcess,
     /// `SECCOMP_RET_USER_NOTIF`（Linux 5.0 以降）: 付属の listener へ転送し、listener が `-EPERM` で応答する
-    /// 前提（SEC-4。#2023・`docs/design/audit-delivery.md` 4 章）。listener が無い・fd が閉じられたときは
+    /// 前提（SEC-4。`docs/design/audit-delivery.md` 4 章）。listener が無い・fd が閉じられたときは
     /// カーネルが `ENOSYS` を返し、syscall は実行されない。優先順位は ERRNO より低く ALLOW より高い。
     UserNotif,
 }
 
-/// 拒否方針が `Errno` の syscall のフィルタ上の届け方（SEC-4・CORE-5。#2023）。真偽値にせず型で選ぶ。
+/// 拒否方針が `Errno` の syscall のフィルタ上の届け方（SEC-4・CORE-5）。真偽値にせず型で選ぶ。
 ///
 /// `KillProcess` の 3 件と arch 不一致・x32 の `KILL_PROCESS` はどちらでも変わらない。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ErrnoDelivery {
-    /// 従来どおり `ERRNO(EPERM)` を返す（本番の既定）。
+    /// `ERRNO(EPERM)` を返す（本番の既定）。
     #[default]
     Errno,
     /// ERRNO 側を `SECCOMP_RET_USER_NOTIF` に置き換える。listener に応答する者がいる本番 launcher の opt-in だけが使う
-    /// （`ProductionLauncherBuilder::seccomp_errno_delivery`。#2025）。
+    /// （`ProductionLauncherBuilder::seccomp_errno_delivery`）。
     UserNotif,
 }
 
@@ -225,16 +218,16 @@ pub enum DeniedSyscall {
     Iopl,
     /// `ioperm`: I/O ポートアクセス許可（x86 固有。aarch64 には存在しない）。
     Ioperm,
-    /// `io_uring_setup`: io_uring の作成。`IORING_OP_SOCKET` が `socket(2)` の引数ルールを迂回するため拒否（CORE-5・SEC-1・MAC-4・#4803）。
+    /// `io_uring_setup`: io_uring の作成。`IORING_OP_SOCKET` が `socket(2)` の引数ルールを迂回するため拒否（CORE-5・SEC-1・MAC-4）。
     IoUringSetup,
-    /// `io_uring_enter`: io_uring への投入（#4803）。
+    /// `io_uring_enter`: io_uring への投入。
     IoUringEnter,
-    /// `io_uring_register`: io_uring の資源登録（#4803）。
+    /// `io_uring_register`: io_uring の資源登録。
     IoUringRegister,
 }
 
 impl DeniedSyscall {
-    /// 全 variant（テーブルの網羅性検査と #838 の走査に使う）。
+    /// 全 variant（テーブルの網羅性検査と BPF 構築の走査に使う）。
     pub const ALL: [DeniedSyscall; 46] = [
         DeniedSyscall::Unshare,
         DeniedSyscall::Setns,
@@ -340,7 +333,7 @@ impl DeniedSyscall {
     }
 
     /// フィルタに載せる動作。方針（[`Self::deny_action`]）は変えず、`Errno` 側だけ `delivery` で写す
-    /// （SEC-4・#2023）。`KillProcess` はどちらでも `KillProcess`。
+    /// （SEC-4）。`KillProcess` はどちらでも `KillProcess`。
     pub const fn filter_action(self, delivery: ErrnoDelivery) -> DenyAction {
         match (self.deny_action(), delivery) {
             (DenyAction::KillProcess, _) => DenyAction::KillProcess,
@@ -403,7 +396,7 @@ impl DeniedSyscall {
     }
 }
 
-/// `socket(2)` の第 1 引数（family）で拒否する対象（引数つきルール。CORE-5・SEC-1・MAC-4・TASK-191・#2277）。
+/// `socket(2)` の第 1 引数（family）で拒否する対象（引数つきルール。CORE-5・SEC-1・MAC-4・TASK-191）。
 ///
 /// [`DeniedSyscall`]（syscall 全体の拒否）とは意味が違うため別の型にする。`build_deny_filter` が表の各エントリの
 /// 後・末尾の `ALLOW` の前に 4 命令の引数ルールとして出す。
@@ -414,7 +407,7 @@ impl DeniedSyscall {
 ///
 /// `io_uring` の `IORING_OP_SOCKET`（Linux 5.19 以降）は `socket(2)` を通らず引数ルールでは止められないため、
 /// `io_uring_setup`・`io_uring_enter`・`io_uring_register` を [`DeniedSyscall`] で丸ごと `ERRNO(EPERM)` にして
-/// この抜け道を閉じる（#4751 のオーナー判断 2026-11-13・#4803。`docs/design/macos-shared-vm.md`）。
+/// この抜け道を閉じる（`docs/design/macos-shared-vm.md`）。
 /// `socketpair(AF_VSOCK)` は vsock が非対応（`EOPNOTSUPP`）のため対象にしない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeniedSocketFamily {
@@ -460,7 +453,7 @@ impl DeniedSocketFamily {
 
 /// syscall 番号の newtype。生の整数を公開 API に出さない。
 ///
-/// 幅を `u32` にするのは、#838 の BPF 命令 `sock_filter.k`（`u32`）と `seccomp_data.nr` の
+/// 幅を `u32` にするのは、BPF 命令 `sock_filter.k`（`u32`）と `seccomp_data.nr` の
 /// 32 bit 比較に合わせるため。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyscallNr(u32);
@@ -483,7 +476,7 @@ impl SyscallNr {
 
 /// `seccomp_data.arch` と比較する `AUDIT_ARCH_*` 値の newtype（`include/uapi/linux/audit.h`）。
 ///
-/// #838 の BPF 先頭で検査し、別アーキの呼び出し（compat 等）を素通りさせないために使う。
+/// BPF 先頭で検査し、別アーキの呼び出し（compat 等）を素通りさせないために使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AuditArch(u32);
 
@@ -581,7 +574,7 @@ pub fn table_for_target_arch() -> Result<&'static ArchSyscallTable, SeccompTable
     nr::TABLE.ok_or(SeccompTableError::UnsupportedArch)
 }
 
-// ---- BPF フィルタ構築（TASK-38.1.2・#838） ----
+// ---- BPF フィルタ構築（TASK-38.1.2） ----
 //
 // 定数はカーネル UAPI ヘッダの値（libc を使わず自前定義。本モジュールは OS 非依存のため
 // `sys::EPERM` 等の Linux 限定定義は使えない）。
@@ -634,7 +627,7 @@ const AUDIT_ARCH_X86_64_VALUE: u32 = 0xC000_003E;
 
 /// classic BPF 命令 1 個（`struct sock_filter` と同一レイアウト）。
 ///
-/// `repr(C)` なのは、適用側（`exec::apply_seccomp_filter`。TASK-38.2・#177）が `sock_fprog.filter` へ `as_ptr()` を
+/// `repr(C)` なのは、適用側（`exec::apply_seccomp_filter`。TASK-38.2）が `sock_fprog.filter` へ `as_ptr()` を
 /// コピーなしで渡すため。フィールドは非公開で、任意命令はこのモジュールの構築子からしか作れない
 /// （壊れた値を表現できない型。REPAIR-2）。
 #[repr(C)]
@@ -683,8 +676,8 @@ impl BpfInstruction {
 
 /// 検証済みの seccomp BPF プログラム（1 以上 `BPF_MAXINSNS` 以下の命令列）。
 ///
-/// [`build_deny_filter`] が唯一の生成経路。適用関数は `exec::apply_seccomp_filter`（TASK-38.2・#177）で、起動フローの
-/// 組み込み段（TASK-38.3・#178）が exec 直前に適用する。遮断の結合テストは `tests/seccomp.rs`（TASK-38.4・#179）。
+/// [`build_deny_filter`] が唯一の生成経路。適用関数は `exec::apply_seccomp_filter`（TASK-38.2）で、起動フローの
+/// 組み込み段（TASK-38.3）が exec 直前に適用する。遮断の結合テストは `tests/seccomp.rs`（TASK-38.4）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeccompProgram(Vec<BpfInstruction>);
 
@@ -753,7 +746,7 @@ impl std::error::Error for SeccompBuildError {}
 
 /// 禁止 syscall テーブルから deny-list 型の seccomp BPF プログラムを構築する純粋関数（CORE-5・TASK-38.1.2）。
 ///
-/// 生成する形は次のとおり。適用は実装済み（TASK-38.2・#177）、起動フローの組み込み段（TASK-38.3・#178）が exec 直前に呼ぶ。
+/// 生成する形は次のとおり。適用は実装済み（TASK-38.2）、起動フローの組み込み段（TASK-38.3）が exec 直前に呼ぶ。
 ///
 /// 1. `seccomp_data.arch` が `table.audit_arch()` と違えば `KILL_PROCESS`（compat 経由の回避を防ぐ。
 ///    スレッド単位の `KILL` ではなくプロセス単位）
@@ -772,7 +765,7 @@ pub fn build_deny_filter(table: &ArchSyscallTable) -> Result<SeccompProgram, Sec
     build_deny_filter_with(table, ErrnoDelivery::Errno)
 }
 
-/// [`build_deny_filter`] の本体。ERRNO 側の届け方だけ `delivery` で選ぶ（SEC-4・#2023）。
+/// [`build_deny_filter`] の本体。ERRNO 側の届け方だけ `delivery` で選ぶ（SEC-4）。
 ///
 /// arch 検査・x32 拒否・`KILL_PROCESS` の 3 件・末尾の `ALLOW` と命令数は `delivery` に依らず同一で、
 /// `UserNotif` では ERRNO 側の `RET` の値だけが `SECCOMP_RET_USER_NOTIF` に変わる。
@@ -839,7 +832,7 @@ pub(crate) fn build_deny_filter_with(
         ));
     }
     // `socket(2)` の引数ルール（A には nr がロード済み）。family が AF_VSOCK の下位 32 bit と
-    // 一致するときだけ拒否し、他は末尾の ALLOW へ抜ける（MAC-4・SEC-1・CORE-5・#2277）。
+    // 一致するときだけ拒否し、他は末尾の ALLOW へ抜ける（MAC-4・SEC-1・CORE-5）。
     let vsock = DeniedSocketFamily::Vsock;
     p.push(BpfInstruction::jump(
         BPF_JMP | BPF_JEQ | BPF_K,
@@ -870,7 +863,7 @@ pub fn build_filter_for_target_arch() -> Result<SeccompProgram, SeccompBuildErro
     build_filter_for_target_arch_with(ErrnoDelivery::Errno)
 }
 
-/// [`build_filter_for_target_arch`] の届け方指定版（SEC-4・#2023）。対応外アーキは `Err(UnsupportedArch)`。
+/// [`build_filter_for_target_arch`] の届け方指定版（SEC-4）。対応外アーキは `Err(UnsupportedArch)`。
 pub(crate) fn build_filter_for_target_arch_with(
     delivery: ErrnoDelivery,
 ) -> Result<SeccompProgram, SeccompBuildError> {
@@ -1193,9 +1186,9 @@ mod tests {
     fn core5_task38_1_1_runtime_required_syscalls_not_denied() {
         // execve・execveat・prctl・capget・capset・close_range・exit・exit_group・
         // pidfd_open・pidfd_send_signal・rt_sigreturn・memfd_create・fcntl
-        // （memfd_create・fcntl は封印した複製からの実行。TASK-163 追補・#1530・SUP-6）、
-        // pread64・pwrite64（複製の読み書き。TASK-163 追補・#1531・SEC-1。複製の前の `AT_EXECVE_CHECK` は既出の
-        // execveat を使う）、fstatfs（複製の前のマウントの `noexec` の判定。#1531。x86_64 = 138・aarch64 = 44）
+        // （memfd_create・fcntl は封印した複製からの実行。TASK-163 追補・SUP-6）、
+        // pread64・pwrite64（複製の読み書き。TASK-163 追補・SEC-1。複製の前の `AT_EXECVE_CHECK` は既出の
+        // execveat を使う）、fstatfs（複製の前のマウントの `noexec` の判定。x86_64 = 138・aarch64 = 44）
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
         let required: [u32; 16] = [
             59, 322, 157, 125, 126, 436, 60, 231, 434, 424, 15, 319, 72, 17, 18, 138,
@@ -1210,7 +1203,7 @@ mod tests {
         }
     }
 
-    /// io_uring 3 件の番号を libc と照合する（CORE-5・SEC-1・MAC-4・#4803。libc は dev-dependency。Linux の gnu のみ）。
+    /// io_uring 3 件の番号を libc と照合する（CORE-5・SEC-1・MAC-4。libc は dev-dependency。Linux の gnu のみ）。
     #[cfg(all(
         target_os = "linux",
         target_env = "gnu",
@@ -1293,7 +1286,7 @@ mod tests {
     }
 }
 
-/// BPF 構築（TASK-38.1.2・#838）のテスト。両アーキのテーブルをリテラルで組み、ホストに依存せず検証する。
+/// BPF 構築（TASK-38.1.2）のテスト。両アーキのテーブルをリテラルで組み、ホストに依存せず検証する。
 #[cfg(test)]
 mod bpf_tests {
     use super::*;
@@ -1354,7 +1347,7 @@ mod bpf_tests {
         eval_args(p, nr, arch, 0)
     }
 
-    /// [`eval`] に `args[0]`（下位ワード = オフセット 16、上位 = 20）を与える版（#2277）。
+    /// [`eval`] に `args[0]`（下位ワード = オフセット 16、上位 = 20）を与える版。
     fn eval_args(p: &SeccompProgram, nr: u32, arch: u32, args0: u64) -> u32 {
         let insns = p.instructions();
         let (mut pc, mut a) = (0usize, 0u32);
@@ -1403,7 +1396,7 @@ mod bpf_tests {
         assert_eq!(t(&i[7]), (0x06, 0, 0, KILL));
         assert_eq!(t(&i[8]), (0x15, 0, 1, 308));
         assert_eq!(t(&i[9]), (0x06, 0, 0, ERRNO_EPERM));
-        // socket の引数ルール 4 命令（#2277）の後に末尾の ALLOW。
+        // socket の引数ルール 4 命令の後に末尾の ALLOW。
         assert_eq!(t(&i[98]), (0x15, 0, 3, 41));
         assert_eq!(t(&i[99]), (0x20, 0, 0, 16));
         assert_eq!(t(&i[100]), (0x15, 0, 1, 40));
@@ -1488,7 +1481,7 @@ mod bpf_tests {
         assert_eq!(DenyAction::KillProcess.ret_value(), 0x8000_0000);
     }
 
-    /// CORE-5・SEC-1・MAC-4・#4803: io_uring の 3 件は `KILL_PROCESS` にせず ERRNO 側（USER_NOTIF の opt-in でも同じ側）。
+    /// CORE-5・SEC-1・MAC-4: io_uring の 3 件は `KILL_PROCESS` にせず ERRNO 側（USER_NOTIF の opt-in でも同じ側）。
     #[test]
     fn core5_4803_io_uring_is_errno_side() {
         for d in [
@@ -1568,7 +1561,7 @@ mod bpf_tests {
     /// SEC-4: Errno 版との差は ERRNO(EPERM) の RET が USER_NOTIF になる位置だけ。
     #[test]
     fn sec4_user_notif_differs_only_in_errno_returns() {
-        // 差は表の ERRNO 43 / 41 件に vsock の引数ルール 1 件（#2277）を足した数。
+        // 差は表の ERRNO 43 / 41 件に vsock の引数ルール 1 件を足した数。
         for (t, want) in [(x86(), 44usize), (aarch(), 42usize)] {
             let e = build_deny_filter_with(t, ErrnoDelivery::Errno).unwrap();
             let u = build_deny_filter_with(t, ErrnoDelivery::UserNotif).unwrap();
@@ -1767,7 +1760,7 @@ mod bpf_tests {
         );
     }
 
-    /// SEC-2・SEC-1・CORE-5（#2789）: `exec/sysfs.rs` の rbind 最上位の ro を保つ前提の固定。
+    /// SEC-2・SEC-1・CORE-5: `exec/sysfs.rs` の rbind 最上位の ro を保つ前提の固定。
     /// 本番と同じ `build_filter_for_target_arch*` が `mount_setattr` と mount 系を `ERRNO(EPERM)`
     /// （supervisor 経路は `USER_NOTIF`。応答は `-EPERM`）にし、ランタイムの許可 syscall は通すことを具体値で照合する。
     #[cfg(all(
@@ -1813,7 +1806,7 @@ mod bpf_tests {
         assert_eq!(eval(&notif, EXECVE, audit), ALLOW);
     }
 
-    /// MAC-4・SEC-1・CORE-5・#2277: `socket(AF_VSOCK)` だけが拒否され、他の family と他の syscall は通る。
+    /// MAC-4・SEC-1・CORE-5: `socket(AF_VSOCK)` だけが拒否され、他の family と他の syscall は通る。
     #[test]
     fn core5_sec1_2277_vsock_denied_other_families_allowed() {
         const SOCKET: [(u32, u32); 2] = [(0xC000_003E, 41), (0xC000_00B7, 198)];
@@ -1844,7 +1837,7 @@ mod bpf_tests {
         }
     }
 
-    /// #2277: socket の番号は禁止表のどの番号とも衝突しない（引数ルールが表の動作を隠さない）。
+    /// socket の番号は禁止表のどの番号とも衝突しない（引数ルールが表の動作を隠さない）。
     #[test]
     fn core5_sec1_2277_socket_nr_not_in_deny_table() {
         for (audit, nrs, sock) in [
@@ -1855,7 +1848,7 @@ mod bpf_tests {
         }
     }
 
-    /// #2277: 型の写像（family・名前・方針・届け方）。
+    /// 型の写像（family・名前・方針・届け方）。
     #[test]
     fn core5_sec1_2277_denied_socket_family_mapping() {
         assert_eq!(DeniedSocketFamily::ALL, [DeniedSocketFamily::Vsock]);
@@ -1870,7 +1863,7 @@ mod bpf_tests {
         );
     }
 
-    /// #2277: ネイティブアーキの本番テーブルで AF_VSOCK が EPERM / USER_NOTIF、AF_UNIX が ALLOW。
+    /// ネイティブアーキの本番テーブルで AF_VSOCK が EPERM / USER_NOTIF、AF_UNIX が ALLOW。
     #[test]
     #[cfg(all(
         target_pointer_width = "64",

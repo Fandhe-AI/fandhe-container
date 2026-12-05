@@ -1,16 +1,13 @@
 //! `config.json` の `linux.resources` のうち、cgroup v2 で表せて setter がある項目の検証済みの型
-//! （TASK-29 追補・#2019・CORE-3・CORE-4・SEC-1・SUP-13）。
+//! （TASK-29 追補・CORE-3・CORE-4・SEC-1・SUP-13）。
 //!
-//! # 役割と呼び出し元
+//! パーサ（`config.rs`）が `linux.resources` を OCI の意味（符号の約束・swap の合計表現・デバイスごとの 4 項目）のまま正規化してここの型に
+//! 詰める。OS 非依存（3 OS でビルドする）。cgroup v2 の値への変換と範囲検査（`cpu.period` の範囲・pids の上限・blkio の重み・デバイス番号の幅）は
+//! Linux 限定の `cgroups::ResourceLimitPlan` が担い、`create` の `validate_bundle` が Linux では変換を試して範囲外を create の時点で拒否する。
+//! supervisor の start 経路は `load_resource_limits` で本型を取り出して plan を組み、`cgroups::CgroupPrepared::apply_limits` で委譲 cgroup の
+//! 制限ファイルへ書く。
 //!
-//! パーサ（`config.rs`）が `linux.resources` を OCI の意味（符号の約束・swap の合計表現・デバイスごとの
-//! 4 項目）のまま正規化してここの型に詰める。OS 非依存（3 OS でビルドする）。cgroup v2 の値への変換と
-//! 範囲検査（`cpu.period` の範囲・pids の上限・blkio の重み・デバイス番号の幅）は Linux 限定の
-//! `cgroups::ResourceLimitPlan` が担い、`create` の `validate_bundle` が Linux では変換を試して範囲外を
-//! create の時点で拒否する。supervisor の start 経路は `load_resource_limits` で本型を取り出して plan を組み、
-//! `cgroups::CgroupPrepared::apply_limits` で委譲 cgroup の制限ファイルへ書く。
-//!
-//! # 正規化の規則（OCI → cgroup v2）
+//! 正規化の規則（OCI → cgroup v2）:
 //!
 //! | OCI | 本型 | 備考 |
 //! | --- | --- | --- |
@@ -20,8 +17,6 @@
 //! | `pids.limit` | `pids_limit` | `-1` か `> 0`。上限は plan が検査 |
 //! | `blockIO.weight` | `blkio_weight` | 範囲（10..=1000）は plan が検査 |
 //! | `blockIO.throttle*Device[]` | デバイスごとにまとめた [`IoThrottle`] | rate の `0` と `u64::MAX` は拒否。同じリスト内の重複デバイスは拒否 |
-//!
-//! # 契約
 //!
 //! 未対応の既知項目は `OciConfig::unapplied_fields` に記録され、`create` / `start` が `Unimplemented` で拒否する。
 //! エラーは固定のキー名だけを持ち、入力値を含めない（ERR-1）。

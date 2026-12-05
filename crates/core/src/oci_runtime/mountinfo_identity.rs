@@ -1,35 +1,24 @@
 //! bind mount の元がファイルシステム内で保護対象（状態ストアのルート）に到達するかを、mountinfo の実体で判定する。
 //!
-//! `canonicalize` は bind mount の別名を解決しないため、`major:minor` と FS 内パスの組で照合する（SEC-1・OCI-4・#1915）。
+//! `canonicalize` は bind mount の別名を解決しないため、`major:minor` と FS 内パスの組で照合する（SEC-1・OCI-4）。
 //! 元の属するマウントは、パスの最長一致ではなく fd の `mnt_id`（fdinfo）で特定する。親への overmount で覆われた
 //! マウントがパス上は残るため、パスの最長一致は実際に参照するマウントと食い違い得る。
-//! 判定は start の段（検査）と bind mount の適用の段（`exec::mount_binds`。固定した元に対して毎回）の両方が使う。
-//! 呼び出し側は、パス解決と同じ mount namespace の mountinfo（`/proc/thread-self/mountinfo`）を渡すこと。
+//! 判定は start の段（検査）と bind mount の適用の段（`exec::mount_binds`。固定した元に対して毎回）の両方が使う。呼び出し側は、
+//! パス解決と同じ mount namespace の mountinfo（`/proc/thread-self/mountinfo`）を渡すこと。
+//! mountinfo の読み取りは [`read_mountinfo_bounded`] が上限つきで行い、解析は [`parse_mountinfo`] が行数を制限する（無制限確保による DoS の防止）。
 //!
-//! mountinfo の読み取りは [`read_mountinfo_bounded`] が上限つきで行い、解析は [`parse_mountinfo`] が行数を制限する
-//! （無制限確保による DoS を防ぐ）。
+//! 行選択の方針（SEC-1・CORE-2・NET-1）: 同じパスに別のマウントが重なる・祖先の overmount で隠れるマウントがあると、mount point や root の
+//! 文字列で行を選ぶ判定は取り違える。crates/core の判定は `mnt_id` で行を引き、配下は parent ID で降りる。文字列は引いた後の絞り込みか、
+//! 隠れた行も含める保守側にだけ使う。
+//! - `exec/sysfs::check_sysfs_tree`・`exec/path_masks::check_subtree_read_only`（部分木の事後検証）は、top の `mnt_id` から parent ID で降りる
+//!   （配下を前方一致で集めると隠れた行まで数え誤拒否するため）
+//! - `start::build_protected_roots`（状態ルートの子マウントのハードリンク走査）は、start の時点で point を fd で辿った `mnt_id` と
+//!   子の ID を照合し、見えていない子は「リンクあり」に固定して枝刈りから外す（隠れた子を見えているマウントの中身に帰属させ、
+//!   同じ FS の一部を走査し損ねうるため）
+//! - 実機試験（`sys.rs` の `is_mount_point`・`mount_options_of`、`bind_mounts` 試験の `point == merged` 等）は自作の一時マウントを引くため文字列照合のまま
 //!
-//! # mountinfo のパス文字列による行選択の点検（#2823・SEC-1・CORE-2・NET-1）
-//!
-//! 同じパスに別のマウントが重なる・祖先の overmount で隠れるマウントがあると、mount point や root の文字列で
-//! 行を選ぶ判定は取り違える（crates/net の `unpin_in_dir` は #2764 で fd の `mnt_id` 照合へ変更済み）。
-//! crates/core の箇所ごとの判定は次のとおり。
-//!
-//! | 箇所 | 判定 |
-//! | ---- | ---- |
-//! | `fs_identity`・`reaches_by`・`exposed_devs`・`mounts_under` の降り方 | 変更不要。`mnt_id` で行を引き、配下は parent ID で降りる。文字列は引いた後の絞り込みか、隠れた行も含める保守側のみ |
-//! | `exec` の `mount_is_shared_in`・`mount_is_read_only_in`、`masked_paths`・`inject`・`devices`・`tmpfs` の before / after 照合 | 変更不要。`mnt_id` のみで判定 |
-//! | `exec/bind_mounts` の `subtree_members`・`check_bind_subtree_with`・overlay 層・`fresh_state_identity` | 変更不要。ID・parent ID・dev で引く |
-//! | `exec/rootfs` の `check_no_submounts`・`bind_lineage_ok`・pivot 後の検査 | 変更不要。ID の親子関係 |
-//! | `landlock/apply`・`image_rootfs`・`start` の状態ルート / rootfs / bundle | 変更不要。fd の `mnt_id` で照合 |
-//! | `exec/sysfs::check_sysfs_tree`・`exec/path_masks::check_subtree_read_only`（部分木の事後検証） | 変更済み。配下を前方一致で集めると隠れた行まで数え誤拒否していたため、top の `mnt_id` から parent ID で降りる |
-//! | `start::build_protected_roots`（状態ルートの子マウントのハードリンク走査） | 変更済み。隠れた子を見えているマウントの中身に帰属させ、走査の枝刈りで同じ FS の一部を走査し損ねうるため、start の時点で point を fd で辿った `mnt_id` と子の ID を照合し、見えていない子は「リンクあり」に固定して枝刈りから外す |
-//! | `sys.rs` 試験の devpts 実機試験 | 変更済み。返された fd の `mnt_id` で行を引く |
-//! | `sys.rs` 試験の `is_mount_point`・`mount_options_of`、`sealed_copy` 試験の `/proc` 検索、`bind_mounts` 試験の `point == merged` | 据え置き。自作の一時マウントを引く実機前提の試験で、重なりの有無で意味が変わらない |
-//!
-//! 残余: 子マウントの可視判定は start の時点のトポロジーに基づく。restart までの間に構成が変わった場合は、従来の
-//! 走査根・枝刈りと同じく start の時点の値を使う。別 crate（platform-macos・platform-windows）の
-//! 独自のパス照合は本点検の範囲外。cli の `doctor` は #2909 で点検済み（`crates/cli/src/doctor.rs` のモジュール doc 参照）。
+//! 残余: 子マウントの可視判定は start の時点のトポロジーに基づき、restart までに構成が変わっても start の時点の値を使う。別 crate
+//! （platform-macos・platform-windows）の独自のパス照合は範囲外。cli の `doctor` は点検済み（`crates/cli/src/doctor.rs` のモジュール doc 参照）。
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -63,11 +52,11 @@ pub(crate) fn read_mountinfo_bounded(path: &str) -> Result<String, MountinfoRead
 }
 
 /// fdinfo として読むバイト数の上限（超過は拒否）。`O_PATH` の fd の fdinfo は数十バイトで、crates/net の
-/// `MAX_FDINFO_READ` と同じ値にそろえる。landlock の旧上限（4096 での黙った切り捨て）はこの拒否に統一した（#2762）。
+/// `MAX_FDINFO_READ` と同じ値にそろえる。超過は黙って切り捨てず拒否する。
 #[cfg(target_os = "linux")]
 pub(crate) const FDINFO_MAX_BYTES: u64 = 64 * 1024;
 
-/// fdinfo の `mnt_id` の読み取り・解析の失敗。呼び出し側が自分の段・エラー型へ写す（REPAIR-1・CORE-2・#2762）。
+/// fdinfo の `mnt_id` の読み取り・解析の失敗。呼び出し側が自分の段・エラー型へ写す（REPAIR-1・CORE-2）。
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(crate) enum FdinfoMountIdError {
@@ -87,7 +76,7 @@ pub(crate) enum FdinfoMountIdError {
 /// 重複行は拒否する（`setns::parse_fdinfo_pid` と同じ。カーネルは 1 行しか出さない）。
 /// 呼び出しは [`read_fd_mnt_id`] 経由が基本で、crates/core で fdinfo の `mnt_id` を解析する唯一の実装（REPAIR-1）。
 /// crates/net・crates/gpu に同じ規則の別実装がある（依存方向のため共有しない。判断は
-/// `docs/design/fdinfo-mnt-id-parsing.md`・#3140）。規則を変えるときは `testdata/fdinfo_mnt_id_cases.txt` と
+/// `docs/design/fdinfo-mnt-id-parsing.md`）。規則を変えるときは `testdata/fdinfo_mnt_id_cases.txt` と
 /// 3 か所を同じ PR で直す（一致は 3 crate の `*_fdinfo_mnt_id_shared_cases` 試験が機械照合する）。
 #[cfg(target_os = "linux")]
 pub(crate) fn parse_fdinfo_mnt_id(fdinfo: &str) -> Result<u64, FdinfoMountIdError> {
@@ -120,7 +109,7 @@ fn read_fdinfo_bounded(r: impl std::io::Read) -> Result<String, FdinfoMountIdErr
 
 /// `fd` の属するマウント ID を `/proc/thread-self/fdinfo/<fd>` から上限つきで読む。
 /// `/proc/self` ではなく `thread-self` を使う（`establish` 後の別スレッドでは `/proc/self` が別の mount namespace を
-/// 指し得るため）。exec・bind mount・landlock・image rootfs の各段が使う（REPAIR-1・CORE-2・#2762）。
+/// 指し得るため）。exec・bind mount・landlock・image rootfs の各段が使う（REPAIR-1・CORE-2）。
 #[cfg(target_os = "linux")]
 pub(crate) fn read_fd_mnt_id(fd: std::os::fd::BorrowedFd<'_>) -> Result<u64, FdinfoMountIdError> {
     use std::os::fd::AsRawFd as _;
@@ -130,7 +119,7 @@ pub(crate) fn read_fd_mnt_id(fd: std::os::fd::BorrowedFd<'_>) -> Result<u64, Fdi
 }
 
 /// [`read_fd_mnt_id`] の、保持した自プロセスの procfs ディレクトリ `proc_dir`（`/proc/<自分の pid>` を `setns` の前に
-/// 開いた fd）起点版（SEC-1・SEC-4・#3201）。
+/// 開いた fd）起点版（SEC-1・SEC-4）。
 ///
 /// exec の再適用の worker は `setns(CLONE_NEWNS)` の後、コンテナの procfs が見えるが、その PID namespace に居ないため
 /// `/proc/thread-self` が解決できない。そこで `setns` の前に開いて procfs と確かめた `proc_dir` から `fdinfo/<N>` を
@@ -184,7 +173,7 @@ const DIR_CHAIN_MAX: usize = 4096;
 
 /// 絶対パス `path` のディレクトリを `/` から 1 要素ずつ `O_NOFOLLOW` で辿り、`(st_dev, st_ino)` の鎖を返す
 /// （先頭が `path` 自身、末尾が `/`）。start の段が状態ルートの実体を固定するために使い、適用の段（restart を含む毎回）が
-/// 元との同一・祖先・子孫の照合に使う（SEC-1・SEC-4・#2066）。mountinfo の文字列に依存せず、start の後に状態ルートや
+/// 元との同一・祖先・子孫の照合に使う（SEC-1・SEC-4）。mountinfo の文字列に依存せず、start の後に状態ルートや
 /// 祖先が改名されても inode は変わらないため照合できる。
 /// symlink・ディレクトリでない要素・絶対パスでない・[`DIR_CHAIN_MAX`] 段超は `None`（呼び出し側が fail-closed にする）。
 #[cfg(target_os = "linux")]
@@ -194,7 +183,7 @@ pub(crate) fn dir_identity_chain(path: &str) -> Option<Vec<(u64, u64)>> {
 
 /// [`dir_identity_chain`] と同じ辿り方で鎖を作り、辿った末端の fd の属するマウント ID（fdinfo の `mnt_id`）も返す。
 /// overlayfs の層が別の overlay の上にあるか（入れ子。mountinfo の fstype で判定する）を適用の段が見るために使う
-/// （SEC-1・#2166）。末端の fd を固定したまま `mnt_id` を読むため、辿り直しによる差し替えの余地が無い。
+/// （SEC-1）。末端の fd を固定したまま `mnt_id` を読むため、辿り直しによる差し替えの余地が無い。
 #[cfg(target_os = "linux")]
 pub(crate) fn dir_identity_chain_with_mnt_id(path: &str) -> Option<(Vec<(u64, u64)>, u64)> {
     use std::os::fd::AsFd as _;
@@ -436,7 +425,7 @@ fn reaches_by(
 
 /// 元（マウント ID `src_mnt_id`・パス `src_real`）が公開するマウントの `major:minor` の集合を返す。
 /// 元のマウント自身に加え、`recursive`（rbind）のときは元の配下に載る子孫マウントのデバイスも含む
-/// （子マウントが別 FS のとき、その FS 上のハードリンクも一緒に公開されるため。SEC-1・#1915）。
+/// （子マウントが別 FS のとき、その FS 上のハードリンクも一緒に公開されるため。SEC-1）。
 /// 元の位置を特定できない場合は `None`（呼び出し側が fail-closed にする）。
 #[cfg(target_os = "linux")]
 pub(crate) fn exposed_devs(
@@ -469,9 +458,9 @@ pub(crate) fn exposed_devs(
 }
 
 /// `state_root`（正規化済みの絶対パス）の配下に載るマウントの実体（状態ルート自身のマウントは含まない）。
-/// 状態ルート配下の子 bind mount 経由でも状態ファイルを公開させないため、保護対象に加える（SEC-1・#1915）。
+/// 状態ルート配下の子 bind mount 経由でも状態ファイルを公開させないため、保護対象に加える（SEC-1）。
 /// 覆い隠されたマウントも保守的に含める。各要素は FS 内の実体と、ホスト側のマウントポイント（走査・枝刈りに使う）と mount ID
-/// （そのマウントが見えているかの fd 照合に使う。#2823）。
+/// （そのマウントが見えているかの fd 照合に使う）。
 pub(crate) fn mounts_under(
     mounts: &[MountRow],
     state_root: &str,
@@ -496,7 +485,7 @@ pub(crate) fn mounts_under(
 mod tests {
     use super::*;
 
-    /// SEC-1（#1915）: bind mount による状態ルートの別名を、mountinfo の実体で検出する。
+    /// SEC-1: bind mount による状態ルートの別名を、mountinfo の実体で検出する。
     #[test]
     fn sec1_source_reaches_state_through_bind_alias() {
         let info = "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
@@ -529,7 +518,7 @@ mod tests {
         );
     }
 
-    /// SEC-1（#1915）: 再帰 bind で一緒に公開される配下マウントが状態ルートの実体なら拒否する。
+    /// SEC-1: 再帰 bind で一緒に公開される配下マウントが状態ルートの実体なら拒否する。
     /// 非再帰 bind は配下のマウントを公開しないため拒否しない（誤拒否の回避。P1）。
     #[test]
     fn sec1_nested_mount_of_state_is_rejected_only_when_recursive() {
@@ -552,7 +541,7 @@ mod tests {
         );
     }
 
-    /// SEC-1（#1915）: 親への overmount で覆われた子マウントが残っていても、元は fd の mnt_id で特定する。
+    /// SEC-1: 親への overmount で覆われた子マウントが残っていても、元は fd の mnt_id で特定する。
     /// `/pub` に別のマウント（id 40）が載り、状態ルートの実体を持つ `/pub/inner`（id 30）が覆われている。
     /// 元 `/pub/x`（id 40）は覆われた行ではなく id 40 の実体で判定する（最長一致なら 30 を選んでしまう）。
     #[test]
@@ -615,7 +604,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5（#1915）: `path_mount_id` は FIFO を開かず（ブロックせず）`None` を返す。通常ファイルは特定できる。
+    /// REPAIR-5: `path_mount_id` は FIFO を開かず（ブロックせず）`None` を返す。通常ファイルは特定できる。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair5_path_mount_id_does_not_block_on_fifo() {
@@ -637,7 +626,7 @@ mod tests {
         assert!(path_mount_id(dir.to_str().expect("utf8")).is_some());
     }
 
-    /// SEC-1（#1915）: 再帰 bind の公開範囲のデバイスに子マウントも含み、rbind でなければ含まない。
+    /// SEC-1: 再帰 bind の公開範囲のデバイスに子マウントも含み、rbind でなければ含まない。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec1_exposed_devs_includes_child_mounts_only_for_rbind() {
@@ -653,7 +642,7 @@ mod tests {
         assert_eq!(sub, std::collections::HashSet::from(["8:1".to_owned()]));
     }
 
-    /// SEC-1（#1915）: 状態ルート配下のマウントの実体を列挙する（状態ルート自身は除く）。
+    /// SEC-1: 状態ルート配下のマウントの実体を列挙する（状態ルート自身は除く）。
     #[test]
     fn sec1_mounts_under_lists_child_mounts_of_state_root() {
         let info = "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
@@ -669,7 +658,7 @@ mod tests {
         assert_eq!(v[0].2, 30);
     }
 
-    /// SEC-1・CORE-2（#2823）: 祖先の overmount で隠れた子も、mount ID つきで保守的に含める（見えているかは呼び出し側が fd で判定）。
+    /// SEC-1・CORE-2: 祖先の overmount で隠れた子も、mount ID つきで保守的に含める（見えているかは呼び出し側が fd で判定）。
     #[test]
     fn sec1_2823_mounts_under_includes_hidden_children_with_ids() {
         let info = "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
@@ -688,7 +677,8 @@ mod tests {
         );
     }
 
-    /// REPAIR-1・SEC-1・#3140: 共有 fixture（`testdata/fdinfo_mnt_id_cases.txt`）の全事例で、解析結果が期待と完全一致する。net・gpu の同名の照合試験と同じ fixture を読む。
+    /// REPAIR-1・SEC-1: 共有 fixture（`testdata/fdinfo_mnt_id_cases.txt`）の全事例で、解析結果が期待と完全一致する。net・gpu の同名の照合試験と同じ
+    /// fixture を読む。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair1_fdinfo_mnt_id_shared_cases() {
@@ -756,7 +746,7 @@ mod tests {
         assert_eq!(classify(&vec![b'a'; n + 1]), "too_large");
     }
 
-    /// REPAIR-1・CORE-2（#2762）: fdinfo の `mnt_id` 解析の正常系と、欠落・重複・非数値・上限超えの拒否。
+    /// REPAIR-1・CORE-2: fdinfo の `mnt_id` 解析の正常系と、欠落・重複・非数値・上限超えの拒否。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair1_parse_fdinfo_mnt_id_cases() {
@@ -794,7 +784,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-1・REPAIR-5（#2762）: 読み取りの上限ちょうどは通り、1 バイト超えは `TooLarge`。
+    /// REPAIR-1・REPAIR-5: 読み取りの上限ちょうどは通り、1 バイト超えは `TooLarge`。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair1_read_fdinfo_bounded_limit() {
@@ -807,7 +797,7 @@ mod tests {
         ));
     }
 
-    /// REPAIR-1・CORE-2（#2762）: 実 fd の `mnt_id` が `/proc/thread-self/mountinfo` にちょうど 1 行ある。
+    /// REPAIR-1・CORE-2: 実 fd の `mnt_id` が `/proc/thread-self/mountinfo` にちょうど 1 行ある。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair1_read_fd_mnt_id_matches_mountinfo() {
@@ -822,7 +812,7 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    /// SEC-1（#2066）: 鎖は自身が先頭・`/` が末尾で、各要素は実ディレクトリの (dev, ino)。symlink・存在しない・相対は `None`。
+    /// SEC-1: 鎖は自身が先頭・`/` が末尾で、各要素は実ディレクトリの (dev, ino)。symlink・存在しない・相対は `None`。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec1_dir_identity_chain_runs_from_leaf_to_root() {
@@ -851,7 +841,7 @@ mod tests {
         assert_eq!(dir_identity_chain("relative/path"), None);
     }
 
-    /// SEC-1・#2166: 鎖と末端の `mnt_id` を一度に返す。鎖は [`dir_identity_chain`] と同じで、`mnt_id` は `path_mount_id` と一致する。
+    /// SEC-1: 鎖と末端の `mnt_id` を一度に返す。鎖は [`dir_identity_chain`] と同じで、`mnt_id` は `path_mount_id` と一致する。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec1_2166_dir_identity_chain_with_mnt_id_matches_plain_chain() {
@@ -869,7 +859,7 @@ mod tests {
         );
     }
 
-    /// SEC-1（#1915）: 全体 bind（root が `/`）が状態ルートを含むときも到達と判定する（`/` を祖先として扱う）。
+    /// SEC-1: 全体 bind（root が `/`）が状態ルートを含むときも到達と判定する（`/` を祖先として扱う）。
     #[test]
     fn sec1_whole_host_bind_reaches_state() {
         let info = "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n\

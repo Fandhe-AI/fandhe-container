@@ -1,86 +1,47 @@
-//! `mounts[]` の bind mount の指定を検証済みの型へ変換する（TASK-29 追補・#1911・CORE-2・OCI-4・CORE-5・SEC-1）。
+//! `mounts[]` の bind mount の指定を検証済みの型へ変換する（TASK-29 追補・CORE-2・OCI-4・CORE-5・SEC-1）。
 //!
-//! # 役割と呼び出し元
+//! 受け入れの可否を純粋関数 [`BindMountSet::from_mounts`] と検証済みの型 [`BindMountSpec`] に固定し、適用側は本型だけを入力にする。
+//! `cfg` を付けず 3 OS でビルドし、syscall・FS へ触れない（CLI-1）。パスは `Path` に依存せず `/` で自前分割する。
 //!
-//! Linux の fandhe のコンテナは、利用者指定の bind mount（`config.json` の `mounts[]`）を適用する（#1907 の
-//! オーナー判断）。本モジュールは「何を受けて何を拒否するか」を 1 か所の純粋関数 [`BindMountSet::from_mounts`] と
-//! 検証済みの型 [`BindMountSpec`] に固定する。適用側は #1912（sys ラッパー）・#1913（適用の段）・#1914（pivot 前段）・
-//! #1915（`start` への結線。済み）が本型だけを入力にする。`OciMount` は「未検証の指定」、[`BindMountSet`] は
-//! 「検証済みの bind」の分担で、`OciMount` 側は変更しない。
+//! - 種類: bind のみ（`type == "bind"`、または options に `bind` / `rbind`）。それ以外は `UNIMPLEMENTED`。読み飛ばす（位置は元のまま）のは
+//!   bind でない `sysfs`（`SysfsMountSpec` が受ける）と、start が許可表で受けた暗黙項目（`from_mounts_accepting`）だけ
+//! - 受けるオプション: `bind`・`rbind`・`ro`・`rw`・`nosuid`・`nodev`・`noexec`・`exec`・`private`・`rprivate`・`rslave`（CRI-2）。
+//!   拒否は `suid`・`dev`（制限を外す側）、`shared`・`rshared`・`slave`・`unbindable`・`runbindable`（`docs/design/mount-propagation.md`）、
+//!   上記以外すべて（fail-closed）。`rslave` はホストの peer group から受けるだけの slave で、ホストへは伝播しない（#2669）。
+//!   `private`・`rprivate` との併記は `ConflictingPropagation`
+//! - 常に付ける: `nosuid`・`nodev`（外せない。REPAIR-2）。伝播は private、`rslave` 指定時だけ [`BindPropagation::HostSlave`]。
+//!   `noexec` は指定時のみ、再帰は `rbind` 指定時のみ
+//! - マウント元: 字句検証（絶対・`..`/`.`/空要素/NUL/`\` なし・`/` 不可）。rootfs・bundle は [`BindMountSet::check_against_host_paths`]、
+//!   状態ルートは [`BindMountSet::check_against_protected_trees`]
+//! - 暗黙の供給済み項目は start が許可表で受けたものだけ `from_mounts_accepting` で読み飛ばす（#2347 の A-2）
+//! - マウント先: `/proc`・`/sys`・`/dev` 配下を拒否。例外は `/dev/termination-log`（ファイル）と `/dev/shm`（ディレクトリ）の完全一致だけ
+//!   （[`dev_bind_allowlist_kind`]。#4888）。先行 bind との同一・入れ子も拒否する。tmpfs・注入・保護パスとの重なりは各 `check_against_*`
+//! - 決定（#2063。SEC-1・OCI-4。具体値の試験で固定する。REPAIR-3・REPAIR-12）: (a) `bind` と `rbind` の併記は拒否
+//!   (b) マウント元の `.` 要素と `\` は拒否 (c) bind 同士の宛先の同一・入れ子は拒否
+//!   (d) 状態ルートは同一・祖先・子孫、rootfs・bundle は同一・祖先だけ拒否（子孫は受ける）
+//!   - (a) は `parse_options` の `ConflictingBindKind`、(b) は `validate_source` の `InvalidSource`、
+//!     (c) は `from_mounts` の `DuplicateDestination` / `NestedDestination`
+//!   - (d) の状態ルート側: [`BindMountSet::check_against_protected_trees`]・[`BindMountSet::check_resolved_sources_against_protected_trees`]
+//!     （`canonicalize` 後の照合）・`start` の mountinfo と inode の鎖による実体照合・適用の段の `ProtectedFsRoot::new`。
+//!     rootfs・bundle 側: [`BindMountSet::check_against_host_paths`]・`start` の `source_contains`・適用の段の `ProtectedFsRoot::contained`
+//! - runtime-spec v1.2.1 `config.md`（Mounts 節と Linux mount options 表）との差: `source` は絶対のみ（仕様は bundle 相対も可）。
+//!   `nosuid`・`nodev` は常に付与（仕様は指定時のみ）。`suid`・`dev`・`defaults`・再帰版 `rro` 等・`idmap` は拒否（仕様は受ける）。
+//!   伝播系は `rslave` だけ受ける（ホスト側が shared / slave の元に限る）。宛先 `/proc`・`/sys`・`/dev` 配下と bind 同士の入れ子は拒否
+//!   （仕様は制限なしで、Linux は列挙順に適用）。bind でない種類は `UNIMPLEMENTED`
 //!
-//! 受け入れ範囲は #1910 のオーナー決定（2026-10-12）による。`cfg` を付けず 3 OS でビルドし、syscall・
-//! ファイルシステムへのアクセスをしない（CLI-1）。パスはホスト OS の `Path` 解釈に依存せず `/` で自前分割する。
-//!
-//! # 受け入れ規則
-//!
-//! - 種類: bind のみ（`type == "bind"`、または options に `bind` / `rbind`）。それ以外は `UNIMPLEMENTED`。
-//!   ただし bind でない `type == "sysfs"` は読み飛ばし（位置は元のまま）、`SysfsMountSpec` が受ける（#2020）。暗黙の
-//!   供給済み項目（`/proc`・`/dev`・`/dev/pts`・`/dev/shm` の tmpfs）は、start が許可表で受けたものだけを
-//!   `BindMountSet::from_mounts_accepting` で読み飛ばす（#2347 の A-2・#4717。docs/design/oci-mounts-implicit-entries.md）。
-//!   `/dev/mqueue`・`/sys/fs/cgroup`・表に無い tmpfs は `UNIMPLEMENTED` のまま
-//! - 受けるオプション: `bind`・`rbind`・`ro`・`rw`・`nosuid`・`nodev`・`noexec`・`exec`・`private`・`rprivate`・`rslave`
-//!   （`rslave` はホストの peer group から受けるだけの slave。ホストへは伝播しない。#2669・CRI-2・OCI-4・SEC-1。
-//!   `private`・`rprivate` との併記は `ConflictingPropagation`）
-//! - 拒否: `suid`・`dev`（制限を外す側。SEC-1）、`shared`・`rshared`・`slave`・`unbindable`・
-//!   `runbindable`（伝播。`rshared` を受けない理由は `docs/design/mount-propagation.md`）、上記以外すべて（未知は fail-closed）
-//! - 常に付ける: `nosuid`・`nodev`（型が常に真を返し、外した値を表現できない。REPAIR-2）。伝播は private、
-//!   `rslave` 指定時だけ [`BindPropagation::HostSlave`]（適用側は `BindMountSpec::propagation` に従う契約）。`noexec` は指定時のみ
-//! - 再帰: 既定は非再帰。`rbind` 指定時のみ再帰（属性を再帰で付けるのは適用側）
-//! - マウント元: 字句検証（絶対・`..`/`.`/空要素/NUL/`\` なし・`/` 不可）。rootfs・bundle の同一・祖先は
-//!   [`BindMountSet::check_against_host_paths`]（子孫は受ける）、状態ルートの同一・祖先・子孫は
-//!   [`BindMountSet::check_against_protected_trees`]
-//! - マウント先: `/proc`・`/sys`・`/dev` とその配下を拒否する。例外は `/dev/termination-log`（ファイル）と `/dev/shm`（ディレクトリ）の完全一致だけ（[`dev_bind_allowlist_kind`]。#4888）。先行 bind との同一・入れ子を拒否。tmpfs・注入・
-//!   保護パスとの重なりは各 `check_against_*`
-//!
-//! # OCI Runtime Spec との差
-//!
-//! 一次情報は opencontainers/runtime-spec v1.2.1 の `config.md`（Mounts 節と Linux mount options 表）。
-//!
-//! | 項目 | 仕様の読み | 本実装 |
-//! | -- | -- | -- |
-//! | bind の判定 | options に `bind` / `rbind`。type は dummy | 同じ＋`type == "bind"` も bind |
-//! | 非 bind の種類 | kernel の fs 種別 | `UNIMPLEMENTED` |
-//! | `source` | 絶対、または bundle 相対 | 絶対のみ |
-//! | `nosuid`・`nodev` | 指定時のみ | 常に付与・外せない |
-//! | `suid`・`dev` | 受ける | 拒否 |
-//! | 伝播系・`unbindable` | 受ける | `rslave` のみ受ける（ホスト側が shared / slave の元に限る）。他は拒否 |
-//! | `defaults` | no-op | 拒否（許可集合外） |
-//! | 再帰版 `rro` 等・`idmap` | 受ける | 拒否 |
-//! | 宛先 `/proc`・`/sys`・`/dev` 配下 | 制限なし | 拒否（`/dev/termination-log`・`/dev/shm` の 2 つだけ受ける。#4888） |
-//! | bind 同士の入れ子 | Linux は列挙順に適用 | 拒否 |
-//!
-//! # 決定（#2063・2026-10-16 のオーナー決定。SEC-1・OCI-4）
-//!
-//! #1910 の決定外だった 4 点は #2063 で確定した。各点は単体・結合試験で具体値により固定する（REPAIR-3・REPAIR-12）。
-//!
-//! | 点 | 決定 | 判定を担う箇所 |
-//! | -- | -- | -- |
-//! | (a) | `bind` と `rbind` の併記は拒否 | `parse_options` の `ConflictingBindKind` |
-//! | (b) | マウント元の `.` 要素と `\` は両方拒否（PR #2044 の本文の「`/`」は誤記で、対象は `.` 要素と `\`） | `validate_source` の `InvalidSource` |
-//! | (c) | bind 同士の入れ子（宛先が同一・親子）は拒否。子の宛先がホストのディレクトリになり、無いディレクトリの作成がホストへ書き込む経路になるため | `from_mounts` の `DuplicateDestination` / `NestedDestination` |
-//! | (d) | 状態ルートは同一・祖先・子孫を拒否する。rootfs・bundle は同一・祖先だけを拒否し、子孫は受ける | 下記 |
-//!
-//! (d) のうち状態ルート側は [`BindMountSet::check_against_protected_trees`]・
-//! [`BindMountSet::check_resolved_sources_against_protected_trees`]（`canonicalize` 後の照合）・`start` の mountinfo と inode の鎖による
-//! 実体照合・適用の段の `ProtectedFsRoot::new` が担う。rootfs・bundle 側は
-//! [`BindMountSet::check_against_host_paths`]・`start` の `source_contains`・適用の段の `ProtectedFsRoot::contained`
-//! が担う。暫定の「子孫はすべて受ける」から、状態ルートの子孫だけが拒否に変わった。
-//!
-//! # Landlock との解釈の共有
-//!
-//! `ro`/`rw`・`noexec`/`exec` の「後の指定が勝つ」畳み込みは `landlock::rules::mount_rights` と同じ読みで、
-//! `landlock/rules.rs` の照合試験が両者の結果を突き合わせる。解釈を変えるときはもう一方と照合試験を更新する。
-//! `crate::landlock` は Linux 限定のため intra-doc リンクは張らない。
-//!
-//! # スコープ外（REPAIR-3）
-//!
-//! 本型は字句検証のみで、検証から適用までの TOCTOU を防がない。symlink を含む実体の照合・fd 起点 `O_NOFOLLOW` の
-//! 走査・種別と存在の確認・宛先ディレクトリの作成・利用者権限での到達性・rootfs 自身とその祖先の実体照合（`dev`/`ino`）・疑似 FS 上の元の拒否（`f_type`。#2098）は、
-//! 適用の段 `crate::exec::mount_binds`（#1913。実装済み。Linux 限定のため intra-doc リンクは張らない）が担う。
-//! bundle は適用の段の rootfs の鎖（inode）と mountinfo（`ProtectedFsRoot::contained`）で、状態ルートは start が固定した inode の鎖（`with_inode_chain`。#2066）と mountinfo で照合する。start の後に状態ルートが移動・改名された場合は、適用の段が固定したパスを辿り直して一致しなければ `FAILED_PRECONDITION` で拒否する（#2129）。状態ルートの (dev, path) と子マウントも適用の段が毎回作り直して照合し、overlayfs の層は付け替えた木の super_options から照合する（#2166）。残余（REPAIR-3）は、FUSE 系の別 superblock 経由の同一データ、入れ子の overlay の再帰的な照合（拒否で代える）、fstype が `overlay` の完全一致でない積層 FS（`fuse.fuse-overlayfs` 等。保護対象の下にあると層を解決できず逆方向の照合が効かない。#2536）で、詳細は `crate::exec::mount_binds` のモジュール doc。`run_pre_pivot` への組み込みは済み（#1914）、`start` と本番 launcher への結線は済み（#1915。検証は `start`、tmpfs との重なりは launcher、
-//! 監査は `ProcessLauncher::rejection_audit_sink` 経由）。`ro` と Landlock の衝突は #1917 で解消済み
-//! （launcher が `spec.bind_mounts()` を Landlock のルール生成へ渡し、検証済みの `ro` の bind だけ書き込み可能な root の下でも受ける）。状態ルートとの重なりは `start` が字句比較・`canonicalize` 比較・
-//! mountinfo によるファイルシステム内の実体照合（別の bind mount による別名）で検査する。適用の段も固定した元に対して状態ルートとの重なりを毎回再検証する（`ProtectedFsRoot`。元のマウントは fd の `mnt_id` で特定し、`rbind` のときだけ配下のマウントを照合する。保護対象と同じ FS 上のリンク数 2 以上の通常ファイルは拒否する。状態ルート配下にリンク数 2 以上の通常ファイルがあれば、同じ FS 上のディレクトリ元も拒否する）。`MountDestination::resolve_in` の文字列結合で直接 mount してはならない。
+//! 字句検証のみで、検証から適用までの TOCTOU は防がない（REPAIR-3）。symlink を含む実体の照合・fd 起点 `O_NOFOLLOW` の走査・
+//! 種別と存在の確認・宛先ディレクトリの作成・利用者権限での到達性・rootfs 自身とその祖先の実体照合（`dev`/`ino`）・
+//! 疑似 FS 上の元の拒否（`f_type`）は、適用の段 `crate::exec::mount_binds`（Linux 限定のため intra-doc リンクは張らない）が担う。
+//! `MountDestination::resolve_in` の文字列結合で直接 mount してはならない。
+//! - 状態ルート: `start` が字句比較・`canonicalize` 比較・mountinfo によるファイルシステム内の実体照合（別の bind mount による別名）で検査し、
+//!   固定した inode の鎖（`with_inode_chain`）で適用の段が毎回再検証する（詳細は `ProtectedFsRoot`）。bundle は適用の段の rootfs の鎖（inode）と
+//!   mountinfo（`ProtectedFsRoot::contained`）で照合する
+//! - 結線: `run_pre_pivot` への組み込みと `start`・本番 launcher への結線は済み。検証は `start`、tmpfs との重なりは launcher、
+//!   監査は `ProcessLauncher::rejection_audit_sink` 経由。`ro` と Landlock の衝突は、launcher が `spec.bind_mounts()` を Landlock の
+//!   ルール生成へ渡し、検証済みの `ro` の bind だけ書き込み可能な root の下でも受けることで解消済み
+//! - 残余（REPAIR-3）: FUSE 系の別 superblock 経由の同一データ、入れ子の overlay の再帰的な照合（拒否で代える）、fstype が `overlay` の
+//!   完全一致でない積層 FS（`fuse.fuse-overlayfs` 等。保護対象の下にあると層を解決できず逆方向の照合が効かない。#2536）。
+//!   詳細は `crate::exec::mount_binds` のモジュール doc
 
 use std::fmt;
 use std::path::Path;
@@ -96,10 +57,10 @@ use crate::tmpfs::TmpfsMountSet;
 use crate::traits::{ContainerId, ErrorCode};
 
 /// 暗黙・固定のマウントがある、bind を置けないコンテナ内の最上位（`/dev` 系は `crate::dev_mounts` の暗黙分と
-/// `crate::path_masks` の固定集合をすべて覆う）。例外は [`dev_bind_allowlist_kind`] の 2 宛先だけ（#4888）。
+/// `crate::path_masks` の固定集合をすべて覆う）。例外は [`dev_bind_allowlist_kind`] の 2 宛先だけ。
 const RESERVED_DESTINATIONS: [&str; 3] = ["/proc", "/sys", "/dev"];
 
-/// 予約先（`/dev` 配下）のうち bind を許可リストで受ける宛先が要求する、マウント元の種別（#4888・CRI-2・OCI-4・SEC-1・CORE-5）。
+/// 予約先（`/dev` 配下）のうち bind を許可リストで受ける宛先が要求する、マウント元の種別（CRI-2・OCI-4・SEC-1・CORE-5）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DevBindSourceKind {
@@ -109,7 +70,7 @@ pub enum DevBindSourceKind {
     Directory,
 }
 
-/// 予約先の配下でも bind を受ける宛先の許可リスト（#4888 のオーナー決定 2026-11-19。kubelet が送る 2 つだけ）。
+/// 予約先の配下でも bind を受ける宛先の許可リスト（kubelet が送る 2 つだけ。#4888）。
 ///
 /// `normalized_destination` は正規化済み（[`MountDestination::as_str`] 形式）の宛先で、完全一致だけを通す
 /// （`/dev/shm/x`・`/dev/termination-log/x`・`/dev/shmx`・`/dev/console`・`/dev/pts`・`/dev/null` 等は `None`）。
@@ -127,7 +88,7 @@ pub fn dev_bind_allowlist_kind(normalized_destination: &str) -> Option<DevBindSo
 
 /// 正規化済みの宛先が、bind を置けない予約先（`/proc`・`/sys`・`/dev` とその配下。許可リストの 2 宛先を除く）か。
 ///
-/// `from_mounts` と cri の `check_mount_set` が同じ判定を使うための公開関数（#4888・OCI-4・SEC-1）。
+/// `from_mounts` と cri の `check_mount_set` が同じ判定を使うための公開関数（OCI-4・SEC-1）。
 pub fn is_reserved_bind_destination(normalized_destination: &str) -> bool {
     dev_bind_allowlist_kind(normalized_destination).is_none()
         && RESERVED_DESTINATIONS
@@ -137,8 +98,9 @@ pub fn is_reserved_bind_destination(normalized_destination: &str) -> bool {
 
 /// 検証済みの bind mount 1 件（フィールドは非公開。REPAIR-2）。
 ///
-/// `nosuid` / `nodev` は常に付与され外せない（#1910）。伝播は [`Self::propagation`] に従い、既定は private、
-/// `rslave` 指定時だけホストからの slave（#2669）。
+/// `nosuid` / `nodev` は常に付与され外せない。伝播は [`Self::propagation`] に従い、既定は private、
+/// `rslave` 指定時だけホストからの slave。`ro`/`rw`・`noexec`/`exec` は後の指定が勝ち、`landlock::rules::mount_rights` と同じ読み
+/// （`landlock/rules.rs` の照合試験が突き合わせる。解釈を変えるときは両方を更新する）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindMountSpec {
     index: usize,
@@ -205,7 +167,7 @@ impl BindMountSpec {
         self.noexec
     }
 
-    /// 再帰 bind（`rbind`）か。
+    /// 再帰 bind（`rbind`）か。属性を再帰で付けるのは適用側。
     pub fn recursive(&self) -> bool {
         self.recursive
     }
@@ -239,11 +201,11 @@ pub enum BindMountErrorKind {
     RestrictionLifting,
     /// 伝播系（`shared` / `rshared` / `slave` / `unbindable` 等。`rslave` は受ける）。
     Propagation,
-    /// `rslave` と `private` / `rprivate` の併記（#2669。#2063 の (a) と同じ扱い）。
+    /// `rslave` と `private` / `rprivate` の併記（#2063 の (a) と同じ扱い）。
     ConflictingPropagation,
     /// 許可集合外のオプション。
     UnsupportedOption,
-    /// `bind` と `rbind` の併記（暫定）。
+    /// `bind` と `rbind` の併記（#2063 の (a)）。
     ConflictingBindKind,
     /// `/proc`・`/sys`・`/dev` とその配下への bind。
     ReservedDestination,
@@ -252,7 +214,7 @@ pub enum BindMountErrorKind {
         /// 重複先の位置。
         other: usize,
     },
-    /// 先行の bind と親子の宛先（暫定）。
+    /// 先行の bind と親子の宛先（#2063 の (c)）。
     NestedDestination {
         /// 親子関係の相手の位置。
         other: usize,
@@ -263,7 +225,7 @@ pub enum BindMountErrorKind {
     OverlapsInjected,
     /// `readonlyPaths` / `maskedPaths` と重なる。
     OverlapsProtectedPath,
-    /// 管理ルートから載せる `/etc/hosts`・`/etc/resolv.conf` と重なる(NET-12・#1872)。
+    /// 管理ルートから載せる `/etc/hosts`・`/etc/resolv.conf` と重なる(NET-12)。
     OverlapsEtcFile,
 }
 
@@ -352,11 +314,16 @@ pub struct BindMountSet {
     mounts: Vec<BindMountSpec>,
     /// start の段が検査した保護対象（状態ストアのルート）のファイルシステム内の実体。適用の段が毎回照合する（SEC-1）。
     protected: Vec<ProtectedFsRoot>,
-    /// start が許可表で受けた暗黙の供給済み項目の位置。Landlock の規則生成がこの位置の項目にルールを作らない（#4718）。
+    /// start が許可表で受けた暗黙の供給済み項目の位置。Landlock の規則生成がこの位置の項目にルールを作らない。
     implicit: AcceptedImplicitMounts,
 }
 
 /// 保護対象のファイルシステム内の実体（mountinfo の `major:minor` と FS 内パス。bind mount の別名は同じ値になる）。
+///
+/// 適用の段が固定した元に対して状態ルートとの重なりを毎回再検証する（SEC-1）。
+/// - 元のマウントは fd の `mnt_id` で特定し、`rbind` のときだけ配下のマウントを照合する。
+/// - 保護対象と同じ FS 上のリンク数 2 以上の通常ファイルは拒否する。
+/// - 状態ルートの `(dev, path)` と子マウントは毎回作り直して照合し、overlayfs の層は付け替えた木の super_options から照合する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProtectedFsRoot {
     dev: String,
@@ -365,19 +332,19 @@ pub(crate) struct ProtectedFsRoot {
     /// 真なら同じ FS 上のディレクトリ元は、配下に状態ファイルの別名を含み得るため拒否する（SEC-1）。
     has_hard_linked_files: bool,
     /// 設定されていれば、適用の段が毎回この状態ルート（ホストの正規化済みパス）配下を走査し直して
-    /// `has_hard_linked_files` を更新する（start 後に追加されたハードリンクを restart でも検出する。SEC-1・#1915）。
+    /// `has_hard_linked_files` を更新する（start 後に追加されたハードリンクを restart でも検出する。SEC-1）。
     scan_root: Option<String>,
     /// 走査で降りないホストのパス（別のファイルシステムのマウントポイント）。そのマウントは別の `ProtectedFsRoot` が
-    /// 自分のマウントポイントを `scan_root` にして走査する。これにより、他の FS 上のリンクでこの FS を拒否しない（SEC-1・#1915）。
+    /// 自分のマウントポイントを `scan_root` にして走査する。これにより、他の FS 上のリンクでこの FS を拒否しない（SEC-1）。
     scan_prune: Vec<String>,
     /// 真なら状態ルートではなく rootfs・bundle の実体。ハードリンクの検査は行わず、元（と rbind で公開される子孫マウント）が
     /// この実体と同一・祖先のときだけ拒否する（配下の別の実体を元にすることは許す。SEC-1）。
     containment_only: bool,
-    /// 状態ルート自身を先頭に `/` を末尾にした `(st_dev, st_ino)` の鎖（start の段が fd で固定した実体。SEC-1・#2066）。
+    /// 状態ルート自身を先頭に `/` を末尾にした `(st_dev, st_ino)` の鎖（start の段が fd で固定した実体。SEC-1）。
     /// 空なら固定していない。適用の段が元との同一・祖先・子孫を、mountinfo の文字列に依らず inode で照合する。
     inode_chain: Vec<(u64, u64)>,
     /// `inode_chain` を固定したときのホスト側パス（正規化済み）。適用の段が毎回これを `/` から辿り直し、固定した実体と
-    /// 一致するかを確かめる。start の後に状態ルートが移動・改名されたら一致せず fail-closed になる（SEC-1・#2129）。
+    /// 一致するかを確かめる。start の後に状態ルートが移動・改名されたら一致せず fail-closed になる（SEC-1）。
     chain_path: Option<String>,
 }
 
@@ -395,8 +362,8 @@ impl ProtectedFsRoot {
         }
     }
 
-    /// start の段が固定した状態ルートの inode の鎖（先頭が自身、末尾が `/`）を持たせる（SEC-1・#2066）。
-    /// `host_path` は鎖を固定したホスト側のパスで、適用の段の辿り直し（#2129）に使う。
+    /// start の段が固定した状態ルートの inode の鎖（先頭が自身、末尾が `/`）を持たせる（SEC-1）。
+    /// `host_path` は鎖を固定したホスト側のパスで、適用の段の辿り直しに使う。
     pub(crate) fn with_inode_chain(mut self, host_path: String, chain: Vec<(u64, u64)>) -> Self {
         self.chain_path = Some(host_path);
         self.inode_chain = chain;
@@ -466,7 +433,7 @@ impl ProtectedFsRoot {
 #[cfg(target_os = "linux")]
 const STATE_SCAN_MAX_ENTRIES: usize = 100_000;
 
-/// 状態ルート配下に、リンク数 2 以上の通常ファイルがあるかを調べる（SEC-1・#1915）。
+/// 状態ルート配下に、リンク数 2 以上の通常ファイルがあるかを調べる（SEC-1）。
 /// symlink は辿らない。読めない・項目数が `STATE_SCAN_MAX_ENTRIES` を超える場合は `None`（呼び出し側が「持つ」とみなす）。
 /// 走査から attach までの間に追加されるハードリンクは検出できない（残る競合。状態ルートへの書き込み権限が前提）。
 #[cfg(target_os = "linux")]
@@ -498,7 +465,7 @@ fn state_tree_has_hard_links(root: &std::path::Path, prune: &[String]) -> Option
 }
 
 impl BindMountSet {
-    /// start の段が検査した保護対象の実体を持たせる。適用の段が固定した元に対して毎回照合する（SEC-1・#1915）。
+    /// start の段が検査した保護対象の実体を持たせる。適用の段が固定した元に対して毎回照合する（SEC-1）。
     pub(crate) fn with_protected_roots(mut self, roots: Vec<ProtectedFsRoot>) -> Self {
         self.protected = roots;
         self
@@ -513,13 +480,18 @@ impl BindMountSet {
     /// `mounts[]` を検証して bind の集合へ変換する。1 件でも拒否されれば全体を拒否する（fail-closed）。
     ///
     /// 件数は確保前に検証する。処理順は種類 → オプション → マウント元 → マウント先 → 先行 bind との関係。
+    /// bind 同士の宛先の同一・入れ子を拒否するのは、子の宛先がホストのディレクトリになり、無いディレクトリの作成が
+    /// ホストへ書き込む経路になるため。
     /// 暗黙の供給済み項目は受けず `NotBind` で拒否する（受けるのは start の `Self::from_mounts_accepting`）。
     pub fn from_mounts(mounts: &[OciMount]) -> Result<Self, BindMountError> {
         Self::from_mounts_accepting(mounts, &AcceptedImplicitMounts::default())
     }
 
     /// [`Self::from_mounts`] に加え、start が許可表で受けた暗黙の供給済み項目（`accepted`）を読み飛ばす（位置は元の
-    /// まま。何も載せない。#4717・OCI-4・SEC-1）。
+    /// まま。何も載せない。OCI-4・SEC-1）。
+    ///
+    /// 許可表で受けるのは `/proc`・`/dev`・`/dev/pts`・`/dev/shm` の tmpfs。`/dev/mqueue`・`/sys/fs/cgroup`・表に無い tmpfs は
+    /// `UNIMPLEMENTED` のまま（docs/design/oci-mounts-implicit-entries.md）。
     pub(crate) fn from_mounts_accepting(
         mounts: &[OciMount],
         accepted: &AcceptedImplicitMounts,
@@ -535,7 +507,7 @@ impl BindMountSet {
         }
         let mut out: Vec<BindMountSpec> = Vec::with_capacity(mounts.len());
         for (index, m) in mounts.iter().enumerate() {
-            // `/sys` の sysfs は `SysfsMountSpec` が受ける（#2020）。位置（index）は元の `mounts[]` のまま保つ。
+            // `/sys` の sysfs は `SysfsMountSpec` が受ける。位置（index）は元の `mounts[]` のまま保つ。
             if OciMountKind::of(m) == OciMountKind::Sysfs || accepted.contains(index) {
                 continue;
             }
@@ -579,7 +551,7 @@ impl BindMountSet {
         })
     }
 
-    /// start が許可表で受け、ここで読み飛ばした暗黙の供給済み項目の位置（Landlock の規則生成が参照する。#4718）。
+    /// start が許可表で受け、ここで読み飛ばした暗黙の供給済み項目の位置（Landlock の規則生成が参照する）。
     #[cfg(target_os = "linux")]
     pub(crate) fn accepted_implicit(&self) -> &AcceptedImplicitMounts {
         &self.implicit
@@ -642,7 +614,7 @@ impl BindMountSet {
     }
 
     /// 管理ルートから載せる `/etc/hosts`・`/etc/resolv.conf`(`sel` の種別だけ)と同一・祖先・子孫なら拒否する
-    /// (NET-12・SEC-1・#1872。launcher が fork 前に呼ぶ)。
+    /// (NET-12・SEC-1。launcher が fork 前に呼ぶ)。
     pub fn check_against_etc_files(
         &self,
         sel: crate::etc_files::EtcFileSelection,
@@ -685,12 +657,12 @@ impl BindMountSet {
         Ok(())
     }
 
-    /// マウント元が `forbidden`（rootfs・bundle・状態ルートのホスト絶対パス。呼び出し側が渡す）と
+    /// マウント元が `forbidden`（rootfs・bundle のホスト絶対パス。呼び出し側が渡す）と
     /// 同一または祖先なら拒否する。
     ///
     /// 字句比較のみ。子孫は受ける（#2063 の決定 (d)。rootfs・bundle の配下は公開してよい）。状態ルートはこの関数に
     /// 渡さず [`Self::check_against_protected_trees`] で検査する。実体照合（rootfs・bundle の祖先を別名経由で
-    /// 公開させない）は `start` と適用の段（#1913）が担う（詳細は module doc）。
+    /// 公開させない）は `start` と適用の段が担う（詳細は `ProtectedFsRoot` と `crate::exec::mount_binds` の doc）。
     pub fn check_against_host_paths(&self, forbidden: &[&str]) -> Result<(), BindMountError> {
         for b in &self.mounts {
             if forbidden
@@ -709,7 +681,7 @@ impl BindMountSet {
     /// 元が `protected` のいずれかと同一・祖先・子孫のとき `ForbiddenSource` で拒否する（状態ルート用）。
     ///
     /// [`Self::check_against_host_paths`] は子孫を許すが、状態ルートの配下を書込み可能で公開すると
-    /// `state.json` 等を改変できるため、両方向で拒否する（SEC-1・OCI-4・#1915。#2063 の決定 (d)）。字句比較のみ。
+    /// `state.json` 等を改変できるため、両方向で拒否する（SEC-1・OCI-4。#2063 の決定 (d)）。字句比較のみ。
     pub fn check_against_protected_trees(&self, protected: &[&str]) -> Result<(), BindMountError> {
         for b in &self.mounts {
             if protected.iter().any(|f| overlaps(f, &b.source)) {
@@ -725,7 +697,7 @@ impl BindMountSet {
     /// 各指定（元と `recursive` の指定を含む）を `hits` に渡し、`true`（保護対象に到達する）なら
     /// `ForbiddenSource` で拒否する。
     ///
-    /// 到達の判定（mountinfo によるファイルシステム内の実体照合など）は呼び出し側が担う（SEC-1・#1915）。
+    /// 到達の判定（mountinfo によるファイルシステム内の実体照合など）は呼び出し側が担う（SEC-1）。
     pub fn check_sources_with<F>(&self, hits: F) -> Result<(), BindMountError>
     where
         F: Fn(&BindMountSpec) -> bool,
@@ -840,7 +812,7 @@ fn validate_source(index: usize, m: &OciMount) -> Result<String, BindMountError>
 /// bind mount の変換拒否を `Mount` 監査レコードにする（SEC-4）。
 ///
 /// `path` は位置が `mounts` で解決できるときだけコンテナ内の宛先を載せる。マウント元（ホスト側パス）は載せない。
-/// エラーは常にそのまま返る。本番では `start` が `ProcessLauncher::rejection_audit_sink` の sink を渡す（#1915）。
+/// エラーは常にそのまま返る。本番では `start` が `ProcessLauncher::rejection_audit_sink` の sink を渡す。
 pub fn audit_bind_mount_error(
     err: BindMountError,
     mounts: &[OciMount],
@@ -968,7 +940,7 @@ mod tests {
         }
     }
 
-    /// OCI-4・SEC-2（#2020）: `/sys` の sysfs は bind 側で読み飛ばされ、後続の bind の位置は元のまま残る。
+    /// OCI-4・SEC-2: `/sys` の sysfs は bind 側で読み飛ばされ、後続の bind の位置は元のまま残る。
     #[test]
     fn oci4_bind_skips_sysfs_and_keeps_indexes() {
         let s = set(json!([
@@ -986,7 +958,7 @@ mod tests {
         assert_eq!(seen, [(1, "/a".to_owned()), (3, "/b".to_owned())]);
     }
 
-    /// OCI-4・SEC-1（#4717）: 許可表で受けた暗黙の項目だけを読み飛ばし（位置は元のまま）、受けていない
+    /// OCI-4・SEC-1: 許可表で受けた暗黙の項目だけを読み飛ばし（位置は元のまま）、受けていない
     /// `from_mounts` と `/dev/mqueue` は `NotBind` のまま拒否する。
     #[test]
     fn oci4_sec1_4717_bind_set_skips_only_accepted_implicit_entries() {
@@ -1085,7 +1057,7 @@ mod tests {
         }
     }
 
-    /// OCI-4・CRI-2（#2669）: `rslave` は受け、伝播は `HostSlave`。`bind` でも `rbind` でも同じ。
+    /// OCI-4・CRI-2: `rslave` は受け、伝播は `HostSlave`。`bind` でも `rbind` でも同じ。
     #[test]
     fn oci4_bind_accepts_rslave() {
         let m = set(json!([
@@ -1117,7 +1089,7 @@ mod tests {
         assert!(!plain.has_host_slave());
     }
 
-    /// SEC-1（#2669）: `rslave` と `private` / `rprivate` の併記は拒否する。
+    /// SEC-1: `rslave` と `private` / `rprivate` の併記は拒否する。
     #[test]
     fn sec1_bind_rejects_rslave_with_private() {
         for o in ["private", "rprivate"] {
@@ -1320,7 +1292,7 @@ mod tests {
         assert_eq!(m, d);
         assert_eq!(m, "mounts[1]: unsupported mount option");
         assert!(!m.contains("x-token") && !m.contains("secret-host-dir"));
-        // 伝播の併記（#2669）も位置と固定文言だけ。
+        // 伝播の併記も位置と固定文言だけ。
         let e =
             BindMountSet::from_mounts(cfg(json!([bind(&["bind", "rslave", "rprivate"])])).mounts())
                 .expect_err("rejected");

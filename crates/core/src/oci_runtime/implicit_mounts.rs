@@ -1,25 +1,13 @@
 //! `mounts[]` の暗黙の供給済み項目（`/proc`・`/dev`・`/dev/pts`・`/dev/shm`）の options を、宛先ごとの許可表で照合する
-//! （#2347 の A-2・#4714・OCI-4・SEC-1・SEC-2・CORE-5・TASK-29 追補・MS-2）。
+//! （#2347 の A-2・OCI-4・SEC-1・SEC-2・CORE-5・TASK-29 追補・MS-2）。
 //!
-//! # 役割と呼び出し元
-//!
-//! 暗黙の供給済みの項目は、config の値で載せ直さず、本ランタイムが既に供給しているマウントで満たす。受けてよいのは、
-//! 供給済みの属性を緩めず、供給側で満たせない制限も求めない指定だけである。本モジュールはその判定を純粋関数
-//! [`check_implicit_options`] と宛先を列挙する型 [`ImplicitTarget`] に固定する。分類は
-//! `sysfs_mount::OciMountKind::of` が [`ImplicitTarget::of`] で行う。その起動の供給（devpts の `gid=` と `/dev/shm`）は
-//! [`ImplicitSupply::for_launch`] が起動オプションと gid の写像から導く（#4716）。
-//!
-//! start は fork の前、bind mount の検証（`BindMountSet::from_mounts_accepting`）より先に [`check_implicit_mounts`] を
-//! 呼び、許可表に収まる項目の位置を [`AcceptedImplicitMounts`] として bind の検証へ渡して読み飛ばさせる（何も載せない。
-//! #4717）。収まらない項目は拒否し、start が launcher の監査 sink へ記録する（SEC-4）。供給を示さない launcher
-//! （`ProcessLauncher::implicit_mount_supply` が `None`）では何も受けず、従来どおり bind の検証が `UNIMPLEMENTED` で
-//! 拒否する（fail-closed）。`/dev/mqueue`・`/sys/fs/cgroup`・表に無い tmpfs は本モジュールの対象外で、bind の検証が
-//! `UNIMPLEMENTED` で拒否する。`cfg` を付けず 3 OS でビルドし、syscall・ファイルシステムへのアクセスをしない（CLI-1）。
-//!
-//! 本番の launch では、受けた項目の位置を `BindMountSet` が持ち、Landlock の規則生成（`landlock::rules`）もルールを
-//! 作らず読み飛ばす（規則は `mounts[]` に暗黙の項目が無い場合と同一で、権利は広がらない。#4718）。
-//!
-//! # 許可表（供給側の値は `dev_mounts.rs`・`tmpfs.rs`・`sys.rs` の `DevptsCreate`・`exec::mount_proc`）
+//! 暗黙の項目は config の値で載せ直さず、本ランタイムが既に供給しているマウントで満たす。受けてよいのは、供給済みの属性を緩めず、
+//! 供給側で満たせない制限も求めない指定だけで、判定は純粋関数 [`check_implicit_options`] と宛先の型 [`ImplicitTarget`] に固定する。
+//! start は fork の前、bind の検証（`BindMountSet::from_mounts_accepting`）より先に [`check_implicit_mounts`] を呼び、収まる項目の位置を
+//! [`AcceptedImplicitMounts`] として渡して読み飛ばさせる（何も載せない。Landlock の規則生成も読み飛ばし、権利は広がらない）。
+//! 収まらない項目は拒否し、start が launcher の監査 sink へ記録する（SEC-4）。供給を示さない launcher（`ProcessLauncher::implicit_mount_supply` が
+//! `None`）と、`/dev/mqueue`・`/sys/fs/cgroup`・表に無い tmpfs は本モジュールの対象外で、bind の検証が `UNIMPLEMENTED` で拒否する（fail-closed）。
+//! その起動の供給は [`ImplicitSupply::for_launch`] が導く。`cfg` を付けず 3 OS でビルドし、syscall・FS へ触れない（CLI-1）。
 //!
 //! | 宛先 | 制限の flag（供給側） | 値つき option（受ける値） | その他 |
 //! | -- | -- | -- | -- |
@@ -28,24 +16,13 @@
 //! | `/dev/pts` | `nosuid`・`noexec` | `mode=0620`・`ptmxmode=0666`・`gid=`（供給側が 5 を渡すときの 5 だけ） | `newinstance` |
 //! | `/dev/shm` | `nosuid`・`nodev`・`noexec` | `mode=1777`・`size=`（供給する大きさと同じ値だけ） | — |
 //!
-//! - 制限の flag（`nosuid`・`nodev`・`noexec`）は、供給側が付けているときだけ受ける（付けていない制限を求める指定は
-//!   黙って満たさない起動をせず拒否する。SEC-1）。反対の flag（`suid`・`dev`・`exec`）は、供給側が制限を付けていない
-//!   ときだけ受ける（緩める指定は拒否する）
-//! - `ro` は拒否する（どれも読み書きで供給する）。`rw` は受ける
-//! - `/dev/shm` の供給を `--tmpfs /dev/shm` などで変えた起動では、config の `/dev/shm` の tmpfs の項目を拒否する
-//!   （既定の属性で照合できないため。[`DevShmSupply::Customized`]）
-//! - `--ipc=host`（`/dev/shm` の tmpfs を載せない構成）では、config の `/dev/shm` の tmpfs の項目を拒否する（載らないものを
-//!   受けたことにしない。[`ImplicitMountErrorKind::DevShmNotSupplied`]。#4716）。bind の `/dev/shm` は本表の対象外で、
-//!   `--ipc=host` でも受ける（#4888）
-//! - 数値の先頭ゼロ（2 桁以上）は拒否する（カーネルは `size=`・`gid=` を基数 0 で読み、8 進になる）
-//! - `/dev/shm` の `size=` が供給する大きさ（`--shm-size` か既定の 64 MiB）と違えば、`--shm-size` の経路を案内する固定文言
-//!   で拒否する（[`ImplicitMountErrorKind::ShmSizeMismatch`]。#4715）
-//! - `/dev/shm` に `size=` が無い指定（moby の既定）は受ける。供給する大きさは変えない（#4715 で確定。大きさは供給側のまま）
-//! - 値は数値として比べる（`mode=` は 8 進、`size=` は `k`・`m`・`g` の接尾辞か単位なしのバイト数、`gid=` は 10 進）
-//! - 表に無い option・同じ option の重複・形式不正は拒否する。件数と長さは config の解析が上限を検証済み
-//!   （`CONFIG_MAX_MOUNT_OPTIONS`）
-//!
-//! 一次資料（runc・moby・runtime-spec の既定）との対応は `docs/design/oci-mounts-implicit-entries.md`「一次資料の確認」。
+//! - 供給側の値は `dev_mounts.rs`・`tmpfs.rs`・`sys.rs` の `DevptsCreate`・`exec::mount_proc`。制限の flag は供給側が付けているときだけ受け
+//!   （付けていない制限を求める指定は拒否。SEC-1）、反対の flag（`suid`・`dev`・`exec`）は付けていないときだけ受ける。`ro` は拒否、`rw` は受ける
+//! - 値は数値として比べる（`mode=` は 8 進、`size=` は `k`・`m`・`g` か単位なしのバイト数、`gid=` は 10 進）。
+//!   数値の先頭ゼロ（2 桁以上）は、カーネルが `size=`・`gid=` を基数 0 で読み 8 進になるため拒否する。
+//!   表に無い option・重複・形式不正も拒否する（件数と長さは config の解析が `CONFIG_MAX_MOUNT_OPTIONS` で検証済み）
+//! - `/dev/shm` の tmpfs の項目は、供給を `--tmpfs /dev/shm` 等で変えた起動（[`DevShmSupply::Customized`]）と `--ipc=host` で拒否する。
+//!   一次資料との対応は `docs/design/oci-mounts-implicit-entries.md`「一次資料の確認」
 
 use std::fmt;
 
@@ -100,7 +77,7 @@ impl ImplicitTarget {
     }
 }
 
-/// 照合に使う、その起動での供給の値（launcher が [`ImplicitSupply::for_launch`] で導き、start へ渡す。#4717）。
+/// 照合に使う、その起動での供給の値（launcher が [`ImplicitSupply::for_launch`] で導き、start へ渡す）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImplicitSupply {
     /// devpts に渡す `gid=`（5 か省略の 2 択。devpts の作成と同じ型。任意の gid を表せない）。
@@ -124,7 +101,7 @@ impl ImplicitSupply {
     }
 }
 
-/// その起動の `/dev/shm` の供給（#4714・SEC-1）。
+/// その起動の `/dev/shm` の供給（SEC-1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DevShmSupply {
     /// 既定の tmpfs（`nosuid,nodev,noexec`・mode 1777）。大きさは `--shm-size` か既定の 64 MiB（バイト）。
@@ -136,12 +113,12 @@ pub(crate) enum DevShmSupply {
     /// config の `/dev/shm` の tmpfs の項目は options に関わらず拒否する（黙って満たさない起動をしない）。
     Customized,
     /// `--ipc=host` で `/dev/shm` の tmpfs を載せない。config の `/dev/shm` の tmpfs の項目は options に関わらず拒否する
-    /// （載らないものを受けたことにしない。#4716）。
+    /// （載らないものを受けたことにしない）。bind の `/dev/shm` は本表の対象外で、`--ipc=host` でも受ける（#4888）。
     NotSupplied,
 }
 
 impl DevShmSupply {
-    /// 起動オプションの IPC モードと tmpfs 集合から導く（#4716）。`--ipc=host` は [`Self::NotSupplied`]、pod の共有
+    /// 起動オプションの IPC モードと tmpfs 集合から導く。`--ipc=host` は [`Self::NotSupplied`]、pod の共有
     /// `/dev/shm` は [`Self::Customized`]。それ以外は
     /// 集合の `/dev/shm` が既定の属性（[`TmpfsMountSpec::default_dev_shm`]）と大きさ以外で同値なら [`Self::Default`]、
     /// 違う・無い・大きさが無いなら [`Self::Customized`]（照合できないものは拒否側へ倒す。SEC-1）。
@@ -149,7 +126,7 @@ impl DevShmSupply {
         if options.ipc() == LaunchIpcMode::Host {
             return Self::NotSupplied;
         }
-        // pod の共有 `/dev/shm`（#4822）は保持役の tmpfs を載せ、既定の tmpfs の属性で照合できないため拒否側へ倒す。
+        // pod の共有 `/dev/shm` は保持役の tmpfs を載せ、既定の tmpfs の属性で照合できないため拒否側へ倒す。
         if options.pod_shm().is_some() {
             return Self::Customized;
         }
@@ -195,13 +172,13 @@ pub(crate) enum ImplicitMountErrorKind {
     DuplicateOption,
     /// その宛先の供給がコマンドラインのオプションで変えられている（既定の属性で照合できない）。
     CustomizedSupply,
-    /// `/dev/shm` の `size=` が供給する大きさ（`--shm-size` か既定の 64 MiB）と違う。大きさは `--shm-size` で決める
-    /// （#4715。config の値で載せ直さない）。
+    /// `/dev/shm` の `size=` が供給する大きさ（`--shm-size` か既定の 64 MiB）と違う。大きさは `--shm-size` で決め、
+    /// config の値で載せ直さない（固定文言で `--shm-size` の経路を案内する）。`size=` が無い指定（moby の既定）は受ける。
     ShmSizeMismatch,
-    /// `--ipc=host` で `/dev/shm` の tmpfs を載せない起動に、config の `/dev/shm` の tmpfs の項目がある（#4716）。
+    /// `--ipc=host` で `/dev/shm` の tmpfs を載せない起動に、config の `/dev/shm` の tmpfs の項目がある。
     DevShmNotSupplied,
     /// config に `/dev/shm` の tmpfs の項目と bind の項目が両方ある（bind が既定の tmpfs を置き換えるため、tmpfs の
-    /// 項目を受けたことにしない。#4717）。
+    /// 項目を受けたことにしない）。
     DevShmBindConflict,
 }
 
@@ -421,7 +398,7 @@ fn parse_size(value: &str) -> Result<u64, ImplicitMountErrorKind> {
         .ok_or(ImplicitMountErrorKind::MalformedValue)
 }
 
-/// start が許可表で受けた暗黙の供給済み項目の `mounts[]` の位置（bind の検証が読み飛ばす。#4717）。
+/// start が許可表で受けた暗黙の供給済み項目の `mounts[]` の位置（bind の検証が読み飛ばす）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AcceptedImplicitMounts {
     indices: Vec<usize>,
@@ -434,7 +411,7 @@ impl AcceptedImplicitMounts {
     }
 }
 
-/// `mounts[]` の暗黙の供給済み項目を、その起動の供給 `supply` の許可表で照合する（OCI-4・SEC-1・#4717）。
+/// `mounts[]` の暗黙の供給済み項目を、その起動の供給 `supply` の許可表で照合する（OCI-4・SEC-1）。
 ///
 /// `supply` が `None`（供給を示さない launcher）なら何も受けない。`/dev/shm` の tmpfs の項目と bind の項目が併存すれば
 /// tmpfs の項目の位置で拒否する（[`ImplicitMountErrorKind::DevShmBindConflict`]）。最初の違反を返す。件数は config の
@@ -493,7 +470,7 @@ mod tests {
         })
     }
 
-    /// OCI-4・#4714: 許可表は宛先を列挙する型で、宛先と type の組から一意に決まる。列挙に無い組は `None`。
+    /// OCI-4: 許可表は宛先を列挙する型で、宛先と type の組から一意に決まる。列挙に無い組は `None`。
     #[test]
     fn oci4_4714_target_of_parts() {
         assert_eq!(ImplicitTarget::of_parts("/proc", "proc"), Some(PROC));
@@ -511,7 +488,7 @@ mod tests {
         }
     }
 
-    /// OCI-4・SEC-1・#4714: runc の `Example()`・`ToRootless()` と moby の `DefaultLinuxSpec()` の各項目の options
+    /// OCI-4・SEC-1: runc の `Example()`・`ToRootless()` と moby の `DefaultLinuxSpec()` の各項目の options
     /// （#4712 の表）は受理される。rootless（`gid=` を外した devpts・gid を渡さない供給）も受理される。
     #[test]
     fn oci4_4714_standard_configs_are_accepted() {
@@ -544,7 +521,7 @@ mod tests {
         assert_eq!(check(SHM, &["size=67108864"], ROOTFUL), Ok(()));
     }
 
-    /// SEC-1・#4714: 供給側に無い制限（`ro`・付けていない `nodev` / `noexec`）を求める指定と、供給側の制限を緩める
+    /// SEC-1: 供給側に無い制限（`ro`・付けていない `nodev` / `noexec`）を求める指定と、供給側の制限を緩める
     /// 指定（`suid`・`dev`・`exec`）は拒否する。供給側が制限を付けていない反対の flag は受ける。
     #[test]
     fn sec1_4714_restriction_flags() {
@@ -564,7 +541,7 @@ mod tests {
         assert_eq!(check(DEV, &["exec", "dev"], ROOTFUL), Ok(()));
     }
 
-    /// OCI-4・SEC-1・#4714: 値が供給側と違う・表に無い option・形式不正・重複は拒否する。devpts の `gid=5` は、
+    /// OCI-4・SEC-1: 値が供給側と違う・表に無い option・形式不正・重複は拒否する。devpts の `gid=5` は、
     /// 供給側が gid を渡さない（rootless で写像に 5 が無い）ときは満たせないため拒否する。
     #[test]
     fn oci4_4714_values_unknown_malformed_duplicate() {
@@ -662,7 +639,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・#4714: `--tmpfs /dev/shm` などで `/dev/shm` の供給の属性を変えた起動では、既定の属性で照合できないため、
+    /// SEC-1: `--tmpfs /dev/shm` などで `/dev/shm` の供給の属性を変えた起動では、既定の属性で照合できないため、
     /// config の `/dev/shm` の tmpfs の項目を options に関わらず拒否する（空の options・既定と同じ値でも）。ほかの宛先は
     /// 影響を受けない。
     #[test]
@@ -677,7 +654,7 @@ mod tests {
         assert_eq!(check(DEV, &["nosuid", "mode=755"], custom), Ok(()));
     }
 
-    /// OCI-4・SEC-1・#4716: `--ipc=host` では `/dev/shm` の tmpfs を載せないため、config の `/dev/shm` の tmpfs の項目は
+    /// OCI-4・SEC-1: `--ipc=host` では `/dev/shm` の tmpfs を載せないため、config の `/dev/shm` の tmpfs の項目は
     /// options に関わらず固定文言で拒否する（空の options・既定と同じ値でも）。ほかの宛先は影響を受けない。
     #[test]
     fn oci4_sec1_4716_ipc_host_rejects_dev_shm() {
@@ -701,7 +678,7 @@ mod tests {
         );
     }
 
-    /// OCI-4・SEC-1・#4716: 供給は起動オプションから導く。`--ipc=host` は載せない、既定と `--shm-size` は大きさつきの
+    /// OCI-4・SEC-1: 供給は起動オプションから導く。`--ipc=host` は載せない、既定と `--shm-size` は大きさつきの
     /// 既定、属性を変えた `/dev/shm` は照合できない側。
     #[test]
     fn oci4_sec1_4716_supply_for_launch() {
@@ -742,7 +719,7 @@ mod tests {
         );
     }
 
-    /// OCI-4・SEC-1・#4715: `/dev/shm` の `size=` は供給する大きさ（`--shm-size` 未指定なら既定の 64 MiB）と同じ値だけ
+    /// OCI-4・SEC-1: `/dev/shm` の `size=` は供給する大きさ（`--shm-size` 未指定なら既定の 64 MiB）と同じ値だけ
     /// 受け、違えば `--shm-size` の経路を案内する固定文言で拒否する（config の値で載せ直さない）。`--shm-size` を指定した
     /// 起動では、その値と一致すれば受け、違えば拒否する。`size=` が無ければ受ける（大きさは供給側のまま）。
     #[test]
@@ -781,7 +758,7 @@ mod tests {
         );
     }
 
-    /// ERR-1・#4714: 拒否の code と message は位置と固定の英文だけで、config の値を含めない。
+    /// ERR-1: 拒否の code と message は位置と固定の英文だけで、config の値を含めない。
     #[test]
     fn err1_4714_messages_are_fixed() {
         let cases = [
@@ -838,7 +815,7 @@ mod tests {
             .to_vec()
     }
 
-    /// OCI-4・SEC-1・#4717: 許可表に収まる暗黙の項目の位置だけを受け、sysfs・bind・その他は受けない。供給を示さない
+    /// OCI-4・SEC-1: 許可表に収まる暗黙の項目の位置だけを受け、sysfs・bind・その他は受けない。供給を示さない
     /// （`None`）なら何も受けない。最初の違反を位置つきで返す。
     #[test]
     fn oci4_sec1_4717_check_implicit_mounts() {
@@ -864,7 +841,7 @@ mod tests {
         assert_eq!((e.index(), e.kind()), (1, K::ValueMismatch));
     }
 
-    /// OCI-4・SEC-1・#4717: `/dev/shm` の tmpfs の項目と bind の項目が併存すれば、並びに関わらず tmpfs の項目の位置で
+    /// OCI-4・SEC-1: `/dev/shm` の tmpfs の項目と bind の項目が併存すれば、並びに関わらず tmpfs の項目の位置で
     /// 拒否する（bind が既定の tmpfs を置き換えるため）。bind だけなら暗黙の項目は無く、何も受けない。
     #[test]
     fn oci4_sec1_4717_dev_shm_tmpfs_and_bind_conflict() {

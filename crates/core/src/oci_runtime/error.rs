@@ -1,43 +1,23 @@
 //! OCI Runtime ライフサイクル操作の失敗を表すエラー型と終了コード対応表（ERR-2・TASK-96.1）。
 //!
-//! create / start / kill / delete の失敗を、操作種別 `op`・機械可読な `code`・人間可読な `message`
-//! の 3 点組で保持し、プロセス終了コードへ写像する。OCI Runtime Spec は「失敗時は非ゼロ終了＋
-//! エラー報告」のみを要求し具体値を規定しないため、終了コードの数値は本プロジェクトの設計決定である。
+//! create / start / kill / delete の失敗を、操作種別 `op`・機械可読な `code`・人間可読な `message` の 3 点組で保持し、
+//! プロセス終了コードへ写像する。OCI Runtime Spec は「失敗時は非ゼロ終了＋エラー報告」のみを要求し具体値を規定しないため、
+//! 終了コードの数値は本プロジェクトの設計決定である。
 //!
-//! # 未実装範囲（REPAIR-3）
-//!
-//! create / start（TASK-96.2）・kill / delete（TASK-96.3）の失敗経路への結線は済み（4 操作の公開関数の
-//! 戻り値が [`OciRuntimeError`]）。標準エラー向けの構造化 1 行は
-//! [`OciRuntimeError::write_json_line`] が任意の `Write` へ書く。行は共通ログ型
-//! [`crate::logging::LogLine`] 経由で、`level`（`error`）→ `event`（`oci_runtime_error`）→ 本体
-//! （`op` / `code` / `message`）の順（`code` は [`ErrorCode::as_str`] の文字列で ERR-1 と同一体系）。
-//! `message` を切り詰めたときだけ本体の末尾に `"truncated":true` が付き、切り詰めない行は `truncated`
-//! キーを持たない（#3114 の判断 (c)・ERR-4・ERR-1・#3118）。共通のタイムスタンプは付けない
-//! （#3114 の判断 (a)。必要な行は本体に持つ）。
-//!
-//! 実際に `stderr` へ書きプロセスを [`OciRuntimeError::exit_code`] で終了させるのは呼び出し元
-//! （CLI〔TASK-79・TASK-95〕・plugin 側 `ContainerRuntime` 実装）の責務で、CLI は現状雛形のため未結線
-//! である（REPAIR-3）。本モジュールは `stderr` へ直接書かず `std::process::exit` も呼ばない。
-//! CLI 層の終了コードも二重の表を持たず [`exit_code_for`] を再利用する。
-//!
-//! # 終了コード対応表（ERR-2）
-//!
-//! | `ErrorCode` | `code` 文字列 | 終了コード |
-//! | ----------- | ------------- | ---------- |
-//! | `Internal` | `INTERNAL` | 1 |
-//! | `InvalidArgument` | `INVALID_ARGUMENT` | 2 |
-//! | `NotFound` | `NOT_FOUND` | 3 |
-//! | `AlreadyExists` | `ALREADY_EXISTS` | 4 |
-//! | `FailedPrecondition` | `FAILED_PRECONDITION` | 5 |
-//! | `PermissionDenied` | `PERMISSION_DENIED` | 6 |
-//! | `Timeout` | `TIMEOUT` | 7 |
-//! | `Unimplemented` | `UNIMPLEMENTED` | 8 |
-//! | `Unavailable` | `UNAVAILABLE` | 9 |
-//! | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | 10 |
-//!
-//! 1 は runc 互換の汎用失敗、2 以降は分類ごとに一意とし、標準エラー出力を解析せずに分類できるようにする。
-//! 125〜127 はコンテナ子プロセス用（`exec/process.rs` の `EXIT_SETUP_FAILED`・`EXIT_EXEC_NOT_EXECUTABLE`・
-//! `EXIT_EXEC_NOT_FOUND`。runc 慣例）、128 以上はシグナル終了の慣例と衝突するため、値域は 1..=124 とする。
+//! - 結線: 4 操作の公開関数の戻り値が [`OciRuntimeError`]（TASK-96.2・TASK-96.3）。標準エラー向けの構造化 1 行は
+//!   [`OciRuntimeError::write_json_line`] が任意の `Write` へ書く
+//! - 行の形: 共通ログ型 [`crate::logging::LogLine`] 経由で、`level`（`error`）→ `event`（`oci_runtime_error`）→ 本体
+//!   （`op` / `code` / `message`）の順。`code` は [`ErrorCode::as_str`] の文字列（ERR-1 と同一体系）。
+//!   共通のタイムスタンプは付けない（必要な行は本体に持つ）
+//! - `truncated`: `message` を切り詰めたときだけ本体の末尾に `"truncated":true` が付き、切り詰めない行は `truncated` キーを持たない（ERR-4・ERR-1）
+//! - 未結線（REPAIR-3）: 実際に `stderr` へ書きプロセスを [`OciRuntimeError::exit_code`] で終了させるのは呼び出し元
+//!   （CLI〔TASK-79・TASK-95〕・plugin 側 `ContainerRuntime` 実装）の責務で、CLI は現状雛形のため未結線。本モジュールは
+//!   `stderr` へ直接書かず `std::process::exit` も呼ばない。CLI 層の終了コードも二重の表を持たず [`exit_code_for`] を再利用する
+//! - 終了コード（ERR-2）: `Internal`=1（runc 互換の汎用失敗）・`InvalidArgument`=2・`NotFound`=3・`AlreadyExists`=4・
+//!   `FailedPrecondition`=5・`PermissionDenied`=6・`Timeout`=7・`Unimplemented`=8・`Unavailable`=9・`ResourceExhausted`=10
+//!   （`code` 文字列は `INVALID_ARGUMENT` 等の `ErrorCode::as_str`）。2 以降は分類ごとに一意で、標準エラー出力を解析せずに分類できる
+//! - 値域は 1..=124: 125〜127 はコンテナ子プロセス用（`exec/process.rs` の `EXIT_SETUP_FAILED`・`EXIT_EXEC_NOT_EXECUTABLE`・
+//!   `EXIT_EXEC_NOT_FOUND`。runc 慣例）で、128 以上はシグナル終了の慣例と衝突する
 
 use std::error::Error;
 use std::fmt;
@@ -165,7 +145,7 @@ impl OciRuntimeError {
     /// 既存の [`TraitError`] の `code` / `message` を引き継いで操作種別を付与する。
     ///
     /// `TraitError` 側で既に切り詰められていた場合（[`TraitError::message_truncated`]）も、
-    /// ここでの再サニタイズの切り詰めと合わせて印を引き継ぐ（#1493 C1・#3118）。
+    /// ここでの再サニタイズの切り詰めと合わせて印を引き継ぐ。
     pub fn from_trait_error(op: LifecycleOp, err: TraitError) -> Self {
         let mut e = Self::new(op, err.code(), err.message());
         e.message_truncated |= err.message_truncated();
@@ -504,7 +484,7 @@ mod tests {
         assert_eq!(v["message"].as_str().unwrap().len(), 4096);
     }
 
-    /// ERR-4・ERR-1: 切り詰めたときだけ `truncated:true` が末尾に付き、切り詰めない行には出ない（#3118）。
+    /// ERR-4・ERR-1: 切り詰めたときだけ `truncated:true` が末尾に付き、切り詰めない行には出ない。
     #[test]
     fn err4_truncated_flag_only_when_truncated() {
         let max = OCI_ERROR_MESSAGE_MAX_BYTES;
@@ -531,7 +511,7 @@ mod tests {
         );
     }
 
-    /// ERR-4・ERR-1: `TraitError` 側の切り詰めの印を引き継ぐ。ちょうど上限なら立たない（#1493 C1・#3118）。
+    /// ERR-4・ERR-1: `TraitError` 側の切り詰めの印を引き継ぐ。ちょうど上限なら立たない。
     #[test]
     fn err4_from_trait_error_carries_truncation() {
         let max = OCI_ERROR_MESSAGE_MAX_BYTES;
@@ -547,7 +527,7 @@ mod tests {
         assert!(!e.message_truncated());
     }
 
-    /// ERR-4: 本体 DTO は予約キー `level` / `event` を持たない（重複キーの防止。#3118）。
+    /// ERR-4: 本体 DTO は予約キー `level` / `event` を持たない（重複キーの防止）。
     #[test]
     fn err4_body_has_no_reserved_keys() {
         let body = OciErrorBody {
@@ -560,7 +540,7 @@ mod tests {
         assert!(v.get("level").is_none() && v.get("event").is_none());
     }
 
-    /// ERR-4: 4096 個の `"` をエスケープしても 1 行・上限内で書ける（#3118・REPAIR-5）。
+    /// ERR-4: 4096 個の `"` をエスケープしても 1 行・上限内で書ける（REPAIR-5）。
     #[test]
     fn err4_escaped_max_message_fits_log_line_limit() {
         let e = OciRuntimeError::new(

@@ -1,40 +1,23 @@
 //! `mounts[].destination` の正規化とトラバーサル拒否（TASK-29.1.2・CORE-2・OCI-4）。
 //!
-//! # 役割と呼び出し元
-//!
-//! `config::convert_mount` が config.json の destination を [`MountDestination`] に変換する
-//! （段 A: パース時の字句正規化）。TASK-29.2（create）は rootfs の絶対パスを渡して
-//! [`MountDestination::resolve_in`] を呼ぶ想定（段 B: rootfs への結合。呼び出し側は後続 TASK で未実装）。
+//! `config::convert_mount` が config.json の destination を [`MountDestination`] に変換する（段 A: パース時の字句正規化）。
+//! TASK-29.2（create）は rootfs の絶対パスを渡して [`MountDestination::resolve_in`] を呼ぶ想定（段 B: rootfs への結合。呼び出し側は後続 TASK で未実装）。
 //! 素朴な `rootfs.join(destination)` は、絶対パスの destination で基点が置き換わりホスト側を指すため使ってはならない。
 //!
-//! # 段 A の規則（ホスト OS 非依存）
-//!
-//! JSON 由来の `String` を `/` で自前分割し、ホストの `Path::components()` を使わない
-//! （Windows と Linux で `\` や `C:` の解釈が変わるため。CLI-1・IO-5）。
-//!
-//! - 空文字・NUL・`\` を含む値は拒否する。
-//! - `..` 要素は位置を問わず拒否する（rootfs 内へ丸めず fail-closed にする）。
-//! - 連続する `/`・`.` 要素・末尾の `/` は除き、`/a/b` 形式に正規化する。
-//! - 正規化後に要素が 0 個（`/` 等）は rootfs 全体を覆うため拒否する。
+//! 段 A の規則（ホスト OS 非依存。JSON 由来の `String` を `/` で自前分割し、ホストの `Path::components()` を使わない。CLI-1・IO-5）:
+//! - 空文字・NUL・`\` を含む値と、位置を問わず `..` 要素を含む値は拒否する（rootfs 内へ丸めず fail-closed）
+//! - 連続する `/`・`.` 要素・末尾の `/` は除き `/a/b` 形式に正規化する。正規化後に要素が 0 個（`/` 等）なら rootfs 全体を覆うため拒否する
 //! - 相対パスは OCI Runtime Spec が `/` 起点として解釈することを許すため、`/` 起点に正規化して受理する。
-//!   先頭の `/` 付与で増えた正規化後の長さも `CONFIG_MAX_PATH_BYTES` 以下であることを検証する。
+//!   先頭の `/` 付与で増えた正規化後の長さも `CONFIG_MAX_PATH_BYTES` 以下であることを検証する
 //!
-//! # 監査記録（SEC-4・TASK-41.4・#195）
+//! 拒否は `Mount` 監査レコードにできる（[`MountDestination::resolve_in_audited`]・[`audit_mount_config_error`]。SEC-4・TASK-41.4・TASK-41.5.1）。
 //!
-//! 拒否を `Mount` 監査レコードにする [`MountDestination::resolve_in_audited`]・[`audit_mount_config_error`]
-//! を持つ。ファイル永続化（TASK-41.5.1・#839）は実装済み。[`audit_mount_config_error`] は create の
-//! config 検証（`create_audited` / `create_with_image_audited`。#2480）から呼ばれ、CLI の create が
-//! 状態ルートの `@audit.log` へ配線する。plugin-cri の create（`ControlAuditRelay` 経由）と start の再検証（手順 5 の supervisor・手順 8 の launcher の記録先）も配線済み（#2594）。
-//!
-//! bind mount の宛先は `BindMountSet::from_mounts`（`bind_mounts`。#1911）を経て検証する。bind の適用で
-//! [`MountDestination::resolve_in`] の文字列結合を直接 `mount(2)` に渡してはならない。
-//!
-//! # スコープ外（REPAIR-3）
-//!
-//! 字句的な正規化のみで、rootfs 内の symlink は解決しない。[`MountDestination::resolve_in`] の返り値は
-//! 「字句上 rootfs 配下」の保証であり、symlink 経由の脱出や検証からマウントまでの TOCTOU は防げない。
-//! 実マウントは rootfs の fd を起点に `O_NOFOLLOW` で 1 要素ずつ辿る方式（`exec` の `open_dir_beneath` と同じ）で
-//! 行う必要がある。bind の宛先は適用の段（`exec::mount_binds`。#1913・#1915 で結線済み）がその方式で適用する。bind 以外の種類は TASK-29 追補（#1910 の判断で拒否のまま。sysfs は #2020。暗黙の供給済み項目は start が許可表で照合して読み飛ばす〔#2347 の A-2・#4717〕。`/dev/mqueue`・`/sys/fs/cgroup`・許可表に無い tmpfs は拒否のまま）の担当とする。文字列パスで直接 `mount(2)` してはならない。
+//! スコープ外（REPAIR-3）: 字句的な正規化のみで、rootfs 内の symlink は解決しない。`resolve_in` の返り値は「字句上 rootfs 配下」の保証であり、
+//! symlink 経由の脱出や検証からマウントまでの TOCTOU は防げない。実マウントは rootfs の fd を起点に `O_NOFOLLOW` で 1 要素ずつ辿る方式
+//! （`exec` の `open_dir_beneath` と同じ）で行う必要があり、bind の宛先は `BindMountSet::from_mounts` で検証し、適用の段（`exec::mount_binds`）が
+//! その方式で適用する。bind 以外の種類は TASK-29 追補の担当で拒否のまま（sysfs は `SysfsMountSpec`、暗黙の供給済み項目は start が許可表で照合して
+//! 読み飛ばす〔#2347 の A-2〕。`/dev/mqueue`・`/sys/fs/cgroup`・許可表に無い tmpfs は拒否）。`resolve_in` の文字列結合や文字列パスで直接 `mount(2)`
+//! してはならない。
 
 use std::path::{Component, Path, PathBuf};
 
@@ -99,14 +82,12 @@ impl MountDestination {
         Ok(out)
     }
 
-    /// [`Self::resolve_in`] の拒否を監査記録する版（SEC-4・TASK-41.4・#195）。
+    /// [`Self::resolve_in`] の拒否を監査記録する版（SEC-4・TASK-41.4）。
     ///
     /// 成功時は `resolve_in` と同じ値。`mounts[].destination` 起因の拒否時は正規化済みのコンテナ内パス（ホスト側 rootfs の実パスは
     /// 載せない）を `Mount` レコードとして `sink` へ 1 件渡し、エラーはそのまま返す（fail-closed）。
-    /// bind の元の拒否の本番経路は start（`validate_bind_mounts`。#1911）。create のパース時の拒否は
-    /// [`audit_mount_config_error`] が担う（#2480）。
-    ///
-    /// 移行（#1618）: 引数 `container` を `sink` の直前に追加した。ID が無い呼び出し側は `None` を渡す。
+    /// bind の元の拒否の本番経路は start（`validate_bind_mounts`）。create のパース時の拒否は
+    /// [`audit_mount_config_error`] が担う。ID が無い呼び出し側は `container` に `None` を渡す。
     pub fn resolve_in_audited(
         &self,
         rootfs: &Path,
@@ -129,12 +110,12 @@ impl MountDestination {
 }
 
 /// config.json のパース拒否が `mounts[].destination` の検証によるものなら `Mount` レコードを
-/// 記録する（SEC-4・OCI-4・TASK-41.4・#195）。
+/// 記録する（SEC-4・OCI-4・TASK-41.4）。
 ///
 /// エラーは入力値を保持しないため `path` なしで記録する（計画段階の拒否）。他フィールドの拒否は
-/// 記録せず `NotApplicable`。エラーは常にそのまま返る。
-///
-/// 移行（#1618）: 引数 `container` を `sink` の直前に追加した。ID が無い呼び出し側は `None` を渡す。
+/// 記録せず `NotApplicable`。エラーは常にそのまま返る。ID が無い呼び出し側は `container` に `None` を渡す。
+/// create の config 検証（`create_audited` / `create_with_image_audited`）から呼ばれ、CLI の create が状態ルートの `@audit.log` へ配線する。
+/// plugin-cri の create（`ControlAuditRelay` 経由）と start の再検証（手順 5 の supervisor・手順 8 の launcher の記録先）も配線済み。
 pub fn audit_mount_config_error(
     err: OciConfigError,
     container: Option<&ContainerId>,
@@ -158,7 +139,7 @@ mod tests {
     use crate::oci_runtime::OciConfigErrorKind;
     use crate::traits::ErrorCode;
 
-    /// パスの計算だけで FS には触れない（作成も削除もしない）ため、予測できる名前のままでよい（#3434・REPAIR-12）。
+    /// パスの計算だけで FS には触れない（作成も削除もしない）ため、予測できる名前のままでよい（REPAIR-12）。
     fn rootfs(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("fandhe-mnt-ut-{name}-{}", std::process::id()))
     }

@@ -1,24 +1,20 @@
 //! create / delete が OCI-7 のイメージ参照テーブルを更新するための依存注入口（TASK-183.8.1・OCI-7・MS-4）。
 //!
-//! # 役割と呼び出し元
-//!
 //! `image rm` / `image prune` の GC が「使用中」を判定する正の情報源は、イメージストアの参照テーブル
-//! （`fandhe-container-oci` の `ReferenceTable`）であり、`StateStore` ではない（OCI-7）。コンテナの
-//! ライフサイクル側からそのテーブルを更新するための契約が [`ContainerImageRefs`] で、
-//! `create::create_with_image` が「参照登録 → rootfs の使用 → 状態作成」の順に、
+//! （`fandhe-container-oci` の `ReferenceTable`）であり、`StateStore` ではない（OCI-7）。ライフサイクル側からそのテーブルを
+//! 更新する契約が [`ContainerImageRefs`] で、`create::create_with_image` が「参照登録 → rootfs の使用 → 状態作成」の順に、
 //! `delete::delete_releasing_image_ref` が「状態削除 → 参照解除」の順に呼ぶ。
 //!
-//! # 依存の向き
-//!
-//! core は oci に依存しない（oci は core より上の層。`docs/architecture.md`）。そのため oci の型は使えず、
-//! 本ファイルのトレイトを oci 側（または両方に依存する上位 crate）が `ImageStore` で満たす。
-//! `ContainerId` と oci の `ContainerRefId` は同じ規則、[`ImageManifestDigest`] は oci の `Digest::parse` と
-//! 同じ形（`sha256:` ＋ 64 桁の小文字 hex）だけを受けるので、アダプタの変換は失敗しない。
-//! 本番のアダプタは cli の `image_refs::StoreImageRefs`（暫定の置き場所。#2315）で、CLI の `create --image-root --image` / `delete --image-root` が配線する。
-//! CRI の経路は plugin-cri の `image_refs::StoreImageRefs`（同じ式の暫定の 2 つ目のアダプタ。#2791）が `CoreLifecycleRuntime` の `create` / `delete` へ配線する。
-//! 置き場所の判断（#2315）が出たら 2 つを 1 本にする。バックエンド plugin（macOS 等）の経路は未配線（REPAIR-3）。
+//! core は oci に依存しない（oci は core より上の層。`docs/architecture.md`）ため oci の型は使えず、本ファイルのトレイトを
+//! oci 側（または両方に依存する上位 crate）が `ImageStore` で満たす。`ContainerId` と oci の `ContainerRefId` は同じ規則、
+//! [`ImageManifestDigest`] は oci の `Digest::parse` と同じ形（`sha256:` ＋ 64 桁の小文字 hex）だけを受けるので、変換は失敗しない。
 //! 上位のアダプタは [`ContainerImageRefs`] と [`ImageRootfsUnpacker`] の両方を `ImageStore` で満たし、
-//! `ContainerImage::new(..).with_unpacker(..)` で create へ渡す（展開の順序・展開先の作成・後始末は core の担当。#2342・#2315）。
+//! `ContainerImage::new(..).with_unpacker(..)` で create へ渡す（展開の順序・展開先の作成・後始末は core の担当）。
+//!
+//! 本番のアダプタは cli の `image_refs::StoreImageRefs`（暫定の置き場所。#2315）で、CLI の `create --image-root --image` /
+//! `delete --image-root` が配線する。CRI の経路は plugin-cri の `image_refs::StoreImageRefs`（同じ式の暫定の 2 つ目。#2791）が
+//! `CoreLifecycleRuntime` の `create` / `delete` へ配線する。置き場所の判断（#2315）が出たら 1 本にする。
+//! バックエンド plugin（macOS 等）の経路は未配線（REPAIR-3）。
 
 use super::image_rootfs::{HOST_PRIVILEGE, ImageRootfsPrivilege, ImageRootfsUnpacker};
 use crate::traits::{ContainerId, ErrorCode, TraitError};
@@ -108,15 +104,12 @@ impl ImageRefGeneration {
 ///   [`ImageRefRegistration::AlreadyRegistered`]
 /// - `release`: 登録が無ければ [`ImageRefRelease::NotRegistered`]。ID だけで外すので、自分が直前に
 ///   `register` した参照の巻き戻し（create の失敗経路）にだけ使う
-/// - `bind`: `id` の現在の登録を「状態作成まで済んだ参照」として確定する（create が状態作成の成功直後に
-///   呼ぶ）。未確定の登録だけが対象で、登録が無ければ [`ErrorCode::NotFound`]。確定は、登録しただけで
-///   状態作成前に止まった create の参照を、並行する別の状態の delete が誤って外さないための目印である。
-///   確定した登録の世代を返す。create は確定の後に状態の存在を確かめ、確定の前に並行する delete が状態を消していたら
-///   この世代で `release_if` して参照の取り残しを防ぐ。状態の revision は使わない（start 等の更新で変わり、delete 時の照合が外れるため。#2265 の指摘）。
-///   同じ ID の確定済みの登録は高々 1 件で（確定済みの間は `register` が `AlreadyRegistered` を返し
-///   create が拒否される）、状態が存在する間それは現在の状態に属する
-/// - `registration`: `id` の現在の登録のうち、確定済みのものの世代。登録が無い・未確定のときは `None`
-///   （delete 用。状態作成まで済んだ参照だけを返す）
+/// - `bind`: `id` の未確定の登録を「状態作成まで済んだ参照」として確定し、その世代を返す（create が状態作成の成功直後に
+///   呼ぶ）。登録が無ければ [`ErrorCode::NotFound`]。確定は、状態作成前に止まった create の参照を並行する別の状態の
+///   delete が誤って外さないための目印。create は確定の後に状態の存在を確かめ、確定の前に並行する delete が状態を
+///   消していたら、この世代で `release_if` して取り残しを防ぐ（状態の revision は start 等の更新で変わるため使わない）。
+///   同じ ID の確定済みの登録は高々 1 件で（確定済みの間は `register` が `AlreadyRegistered`）、状態が存在する間それは現在の状態に属する
+/// - `registration`: `id` の現在の登録のうち確定済みのものの世代。登録が無い・未確定なら `None`（delete 用）
 /// - `release_if`: 登録世代が `expected` のときだけ外す（比較と解除は 1 回の排他の内側）。世代が違う・
 ///   登録が無ければ何もせず [`ImageRefRelease::NotRegistered`]（delete 用。同じ ID の再作成を巻き込まない）
 /// - エラーメッセージにパス・OS のエラー文字列を含めない
@@ -151,7 +144,7 @@ pub struct ContainerImage<'a> {
     refs: &'a dyn ContainerImageRefs,
     manifest: &'a ImageManifestDigest,
     unpacker: Option<&'a dyn ImageRootfsUnpacker>,
-    /// core が作る rootfs の木を消す権限（既定はホストの実効 ID。#2540）。
+    /// core が作る rootfs の木を消す権限（既定はホストの実効 ID）。
     rootfs_privilege: &'a ImageRootfsPrivilege,
 }
 
@@ -166,7 +159,7 @@ impl<'a> ContainerImage<'a> {
         }
     }
 
-    /// 展開器が作る木の所有者（subuid 所有か）に合わせた、木を消す権限を指定する（SEC-5・#2540）。
+    /// 展開器が作る木の所有者（subuid 所有か）に合わせた、木を消す権限を指定する（SEC-5）。
     ///
     /// `SubordinateIds` を渡すと、create の失敗時の後始末と公開済みの孤児の回収が userns の中で木を消し、
     /// 状態レコードの `imageRootfs.ownership` に `subordinate` を記録する（delete は
@@ -176,8 +169,8 @@ impl<'a> ContainerImage<'a> {
         self
     }
 
-    /// レイヤーを rootfs へ展開する展開器を足す（#2342）。指定しない場合、bundle の rootfs は
-    /// 展開済みの前提で、create は従来どおり検証だけを行う。
+    /// レイヤーを rootfs へ展開する展開器を足す。指定しない場合、bundle の rootfs は
+    /// 展開済みの前提で、create は検証だけを行う。
     pub fn with_unpacker(mut self, unpacker: &'a dyn ImageRootfsUnpacker) -> Self {
         self.unpacker = Some(unpacker);
         self

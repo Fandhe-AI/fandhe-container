@@ -1,55 +1,19 @@
-//! 公開 OCI イメージの pull・digest 検証・展開・rootfs 実行を一括で自動検証するハーネス
-//! （OCI-1・MS-4。TASK-55.1・#420。親は TASK-55・#419、実際の 3 種以上の実行とレポートは TASK-55.2・#421）。
+//! 公開 OCI イメージの pull・digest 検証・展開・rootfs 実行を一括検証するハーネス（OCI-1・MS-4。TASK-55.1）。
+//! 親は TASK-55（#419）、実際の 3 種以上の実行とレポートは TASK-55.2（#421）。
 //!
-//! イメージ参照のリストを与えると、各イメージについて次を順に行い、結果を 1 イメージ 1 行の JSON
-//! （REPAIR-4。トークン・URL は出さない）と要約行で報告する。1 件でも失敗すれば非 0 で終了する（fail-closed）。
+//! 各イメージを、匿名認証 → manifest・config・全レイヤーの取得 → 全 blob の digest 検証（検証前のファイルは
+//! 展開・パースしない）→ `extract_image_layers` で展開（パス検証・hardlink 制限は oci 側に任せ緩めない）→
+//! `config.json` 生成 → `create` / `start`（本番 `ProductionLauncher`）で実行し終了コード 0 を確認、の順に処理する。
+//! 結果は 1 イメージ 1 行の JSON（REPAIR-4。トークン・URL は出さない）と要約行で報告し、1 件でも失敗すれば非 0（fail-closed）。
 //!
-//! 1. 匿名認証 → manifest 取得（image index は host の linux platform へ解決）→ config と全レイヤーの取得
-//! 2. 全 blob の digest 検証（`PullSession::verify_staged_blob` の後、`open_verified_staged_blob` が fd 起点で開いたハンドルを、レイヤーは `layer::VerifiedLayerBlob::from_file` で
-//!    信頼条件と digest を同じハンドルで確かめる。検証前のファイルは展開・パースしない）
-//! 3. レイヤーの展開（`layer::extract::extract_image_layers`。検証済みハンドルだけを受け、展開後 tar の sha256 を
-//!    image config の `rootfs.diff_ids` と突合する。whiteout 統合済み。パス検証・hardlink 制限は
-//!    oci 側に任せ、ハーネスで緩めない）→ `proc`/`dev`/`sys` の補完 → image config から `config.json` を生成
-//! 4. TASK-29 の `create` → `start`（本番 `ProductionLauncher`）で実行し、終了コード 0 を確認
+//! - 入力: `--image <ref> [--cmd <arg>...]`・`--work-dir <dir>`。無ければ環境変数 `FANDHE_CONTAINER_PULL_E2E_IMAGES`、それも無ければ既定のリスト。
+//! - 終了コード: 0 = 全件成功、1 = 1 件以上失敗または前提不足、2 = 引数エラー（`ImageReference::parse` を通らない参照は通信前に exit 2）。
 //!
-//! # 入力
-//! - `--image <ref> [--cmd <arg>...]` を繰り返す。`--cmd` はそのイメージの Cmd を置き換える（Entrypoint は残す。
-//!   Docker と同じ意味）。`--work-dir <dir>` で作業ディレクトリの親を指定する（既定は `std::env::temp_dir()`）
-//! - 環境変数 `FANDHE_CONTAINER_PULL_E2E_IMAGES`（改行区切り。1 行が `<ref>` または `<ref> -- <arg>...`）。
-//!   `--image` が 1 つも無いときだけ読む
-//! - どちらも無ければ既定のリスト（alpine〔単一レイヤー〕・debian:bookworm-slim・nginx:alpine〔複数レイヤー〕）
-//! - 件数・引数の数・1 引数の長さに上限がある。`ImageReference::parse` を通らない参照は通信前に引数エラー（exit 2）
-//! - `process.args[0]` は絶対パス、`/` を含まない名前(`docker-entrypoint.sh`・`bash` 等)、`/` を含む相対パス
-//!   (`./entrypoint.sh`・`bin/app`)のいずれか。名前は core の launch が pivot 後に `process.env` の `PATH` で、
-//!   相対パスは pivot と `process.cwd` の適用後に cwd 起点で解決する(OCI-1・OCI-4・#2314・#2432)。空と、core が
-//!   拒否する `..` 要素を含むものは `INVALID_ARGUMENT`(config 段)
-//!
-//! # 出力
-//! イメージごとに 1 行: `{"image","manifest_digest","from_index","layers","config_bytes","layer_bytes",
-//! "stripped_special_bits","durations_ms":{auth,manifest,blobs,verify,extract,run},"exit":{"kind","code"},
-//! "stage_failed","error_code","outcome"}`（失敗時は `stdout_tail`/`stderr_tail` を足す）。最終行は
-//! `pull_e2e: N/N images pulled, verified, extracted and exited 0`。失敗時は `pull_e2e: FAILED k/N images failed`。
-//! 終了コードは 0 = 全件成功、1 = 1 件以上失敗または前提不足、2 = 引数エラー。
-//!
-//! # 既定のテスト集合で動く部分（REPAIR-12）
-//! `--ignored` が無いときは通信も実行もせず、オフラインの自己検証（引数の解釈、image config からの argv / env の
-//! 算出、ローカルで作った 2 レイヤーの digest 検証 → 展開 → bundle 生成）だけを具体値で照合し、`ignored` の行を
-//! 出して成功終了する。
-//!
-//! # 必要環境（実機前提テスト。`-- --ignored` 指定時のみ実行）
-//! - Linux 6.12 以上（Landlock ABI 6 以上）・非 root・非特権 user namespace・委譲された cgroup v2 サブツリー
-//!   （`core` の `production_launcher` と同じ。実行方法は同じく `systemd-run --user --scope -p Delegate=yes`）
-//! - registry-1.docker.io への外向き HTTPS（匿名 pull。Docker Hub のレート制限で失敗しうる）
-//! - exec 可能で十分な空きのある作業ディレクトリ
-//!
-//! 前提が満たされない場合も失敗として扱い、検証せずに成功する分岐は持たない。Landlock ABI 6 以上の欠如・委譲 cgroup の欠如と、
-//! opt-in 時の範囲写像の前提欠如（`uidmap`・subuid / subgid）は、1 行目が
-//! `pull_e2e: PRECONDITION FAILED (test environment, not a <landlock|cgroup delegation|...> regression): ...` になる
-//! （Landlock は事前検出が無かったころ、全イメージの pull・展開の後に run 段の `FAILED_PRECONDITION` で落ちていた。
-//! 今は通信の前に失敗する。#3144）（分類は core の
-//! `tests/support/precondition.rs`。#3028・REPAIR-12）。非 root の要求（root での実行の拒否）は従来どおり
-//! `pull_e2e: FAILED setup: ...` のままで、前提欠如の新種別にするかはオーナー判断待ち。GitHub ホステッド runner では
-//! 保証できないため CI には組み込まない（ci.md「実機前提テスト」）。
+//! # 既定のテスト集合と必要環境（REPAIR-12）
+//! `--ignored` が無いときは通信も実行もせず、オフラインの自己検証だけを具体値で照合して成功終了する。
+//! 実機前提（`-- --ignored`）は Linux 6.12 以上（Landlock ABI 6 以上）・非 root・非特権 user namespace・
+//! 委譲された cgroup v2・registry-1.docker.io への HTTPS を要し、満たさなければ失敗する。Landlock・委譲 cgroup・
+//! 範囲写像の欠如は通信の前に `pull_e2e: PRECONDITION FAILED ...` で失敗する。CI には組み込まない（ci.md「実機前提テスト」）。
 //!
 //! ```text
 //! cargo test -p fandhe-container-oci --test pull_e2e --no-run
@@ -57,23 +21,14 @@
 //!   [--image alpine] [--image debian:bookworm-slim --cmd /bin/true] [--work-dir <dir>]
 //! ```
 //!
-//! 待ちの期限は `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 30 秒・最大 295 秒）。pull 側の期限は
-//! `RegistryClientConfig` の既定値（REPAIR-5）。
+//! 待ちの期限は `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 30 秒・最大 295 秒）。pull 側は `RegistryClientConfig`（REPAIR-5）。
 //!
 //! # 既知の制約（REPAIR-3）
-//! - image config の `WorkingDir` は `process.cwd` へ、`User` は数値形式（`uid`・`uid:gid`。gid 省略は 0）だけを
-//!   `process.user` へ写す（OCI-1・SEC-5）。名前形式（`name`・`name:group`）は rootfs の `/etc/passwd` の解決が要るため
-//!   未対応で、段 `config`・code `UNIMPLEMENTED` で失敗させる（黙って root に落とさない）。非 root の `User` は
-//!   既定の単一 ID 写像の外のため `FAILED_PRECONDITION` で失敗する。範囲写像で効かせるには
-//!   `FANDHE_CONTAINER_TEST_ID_HELPER=1`（`production_launcher` のシナリオ I と同じ opt-in）を指定する
-//! - `process.user.additionalGids`・cwd の symlink の追従・setuid ビットの保持は未実装（cwd に symlink を含む image は
-//!   start が拒否する）
-//! - gzip 以外（zstd・無圧縮）のレイヤーは `UNIMPLEMENTED` として失敗にする
-//! - stdin は `/dev/null` に置き換わるため、対話シェルを Cmd にしたイメージは EOF で終了する
-//! - 展開時にデバイス・FIFO・hardlink 制限等で失敗するイメージは、ハーネスで回避せず #421 の所見として記録する
-//! - ステージング・リース・公開の意味づけ（TASK-183・OCI-7）は対象外。pull の部品を公開 API のまま組み合わせるだけ
-//! - `oci` が `core` に dev 依存する辺（`docs/architecture.md`）。将来 `core` が `oci` に通常依存すると dev 循環に
-//!   なるため、その時はこのハーネスの置き場所を見直す
+//! - `User` は数値形式（`uid`・`uid:gid`）だけを `process.user` へ写す（OCI-1・SEC-5）。名前形式は段 `config`・
+//!   code `UNIMPLEMENTED` で失敗させる（黙って root に落とさない）。非 root は単一 ID 写像の外で `FAILED_PRECONDITION`
+//!   （範囲写像は `FANDHE_CONTAINER_TEST_ID_HELPER=1`）。
+//! - `additionalGids`・cwd の symlink の追従・setuid の保持は未実装。gzip 以外のレイヤーは `UNIMPLEMENTED`。
+//! - ステージング・リース・公開（TASK-183・OCI-7）は対象外。展開で失敗するイメージは回避せず #421 の所見として記録する。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

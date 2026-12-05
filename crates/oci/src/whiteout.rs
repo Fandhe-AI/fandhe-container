@@ -1,24 +1,19 @@
-//! OCI レイヤーの whiteout（`.wh.<name>`）の検出と、下位レイヤー実体の削除（TASK-53.1〜53.3・OCI-2・MS-4・#412〜#414）。
+//! OCI レイヤーの whiteout（`.wh.<name>`）の検出と、下位レイヤー実体の削除（TASK-53.1〜53.3・OCI-2・MS-4）。
 //!
 //! 上位レイヤーは下位のファイルを消すために、同じディレクトリへ `.wh.<name>` という空エントリを置く。
 //! 本モジュールは次の部品を `layer::extract` へ提供する。
 //!
-//! - `classify`: tar エントリの最終コンポーネントを whiteout / 不透明マーカー / 通常名へ分類する。
-//!   `extract_one_layer` のパス 1（収集・検証）とパス 3（展開。マーカーは書かずに読み飛ばす）が各エントリに対して呼ぶ。
-//!   `.wh..wh.` 予約名（AUFS メタデータ）は `Reserved` として読み飛ばしの対象にする（#2183）。種別は読み飛ばす前に
-//!   検査し、`.wh..wh.plnk` 配下への hardlink は差し替えず拒否する（#2312）。判定は `is_reserved`。
-//! - `remove_tree_nofollow`: symlink を追従せずに実体（ファイル・symlink・ディレクトリの木）を再帰削除する。
-//!   パス 2（whiteout の適用）と、パス 3 で下位レイヤー由来のノードを置き換えるとき（image-spec の
-//!   「Changeset over existing files」）に `Extractor` から呼ばれる。
-//!   Linux の x86_64 / aarch64 の展開では `Extractor` が `layer::anchored` の fd 起点の削除（同じ契約。祖先の
-//!   差し替えで `root` の外を消さない。#2437）を使う。公開の `remove_extracted_tree` も同じ（#2598）。本関数は
-//!   それ以外のホスト（macOS・Windows・Linux の他アーキテクチャ）のパス起点の削除から呼ばれる。
-//! - `remove_dir_contents_nofollow`: 不透明ディレクトリ（`.wh..wh..opq`。TASK-53.2・#413）用に、ディレクトリ自体は
-//!   残して直下の全エントリを再帰削除する。パス 2 で `Extractor::apply_markers` から呼ばれる。
+//! - `classify`: tar エントリの最終コンポーネントを whiteout / 不透明マーカー / 通常名へ分類する。パス 1（収集・検証）と
+//!   パス 3（展開。マーカーは書かずに読み飛ばす）が各エントリに対して呼ぶ。`.wh..wh.` 予約名（AUFS メタデータ）は
+//!   `Reserved`（`is_reserved` が判定）として、種別を検査したうえで読み飛ばす。
+//! - `remove_tree_nofollow`: symlink を追従せずに実体を再帰削除する。パス 2（whiteout の適用）と、パス 3 で下位レイヤー由来の
+//!   ノードを置き換えるときに呼ばれる。Linux の x86_64 / aarch64 では `layer::anchored` の fd 起点の削除（同じ契約）を使い、
+//!   本関数はそれ以外のホスト（macOS・Windows・Linux の他アーキテクチャ）のパス起点の削除から呼ばれる。
+//! - `remove_dir_contents_nofollow`: 不透明ディレクトリ（`.wh..wh..opq`。TASK-53.2）用に、ディレクトリ自体は残して
+//!   直下の全エントリを再帰削除する。パス 2 で `Extractor::apply_markers` から呼ばれる。
 //!
-//! root への閉じ込め・別表記の衝突検出（IO-5）・同一レイヤーの実体を消さないこと（パス 2 はパス 3 の前に
-//! 走るため、消すのは常に下位レイヤー由来の実体）は呼び出し側 `layer::extract` が担う。ここでの削除は
-//! 「呼ばれた時点の実体」を消す。
+//! root への閉じ込め・別表記の衝突検出（IO-5）・同一レイヤーの実体を消さないこと（パス 2 はパス 3 の前に走るため、
+//! 消すのは常に下位レイヤー由来の実体）は呼び出し側 `layer::extract` が担う。ここでの削除は「呼ばれた時点の実体」を消す。
 
 use std::fs;
 use std::path::Path;

@@ -1,22 +1,20 @@
 //! 他 uid が所有する staged blob を `PullSession::verify_staged_blob` が chmod せずに拒否することの実機前提試験
-//! （OCI-7・SEC-1・SEC-5・REPAIR-3・REPAIR-12・#2907）。
+//! （OCI-7・SEC-1・SEC-5・REPAIR-3・REPAIR-12）。
 //!
-//! 背景: 所有者違反は root / `CAP_CHOWN` が無いと実ファイルで作れず、これまでは純粋関数の判定
-//! （`layer.rs` の `oci1_sec_blob_trust_rejects_untrusted_metadata`）でしか照合していなかった。本試験は
-//! `newuidmap` の範囲写像（subuid）で非 root のまま他 uid 所有のファイルを実際に作り、本番の検証経路で照合する。
+//! 所有者違反は root / `CAP_CHOWN` が無いと実ファイルで作れない。`newuidmap` の範囲写像（subuid）で非 root のまま
+//! 他 uid 所有のファイルを作り、本番の検証経路で照合する（純粋関数の判定は `layer.rs` の
+//! `oci1_sec_blob_trust_rejects_untrusted_metadata`）。
 //!
-//! 構成: 外側（初期 user namespace・非 root・ホストの euid）がストアを開いて blob を 3 つステージし（0o666 にする。
-//! 所有者違反と group / other 書き込み違反を同時に持たせ、所有者の判定が chmod より先に効くことを示す）、
-//! 子（core の本番と同じ公開経路で範囲写像の user namespace へ入る）が指定した blob だけを
-//! コンテナ内 ID 1（= subuid）へ chown する。検証者がホストの euid のままなのは本番と同じで、ストアを
-//! namespace の中で開く構成は採らない。外側は陰性対照（実際に subuid 所有になったこと）・本照合
-//! （`FailedPrecondition`・`blob has an unexpected owner`・mode / 所有者 / 内容が不変・検証済みに登録されない）・
-//! 陽性対照（自分の blob は 0600 に狭まって検証済みになる）・再検証の取り消し（検証済みだった blob が
-//! 他 uid 所有になった後の再検証で登録が消える）を具体値で照合する。
+//! 構成: 外側（初期 user namespace・非 root・ホストの euid）がストアを開いて blob を 3 つ 0o666 でステージし
+//! （所有者違反と group / other 書き込み違反を同時に持たせ、所有者の判定が chmod より先に効くことを示す）、
+//! 子（core の本番と同じ公開経路で範囲写像の user namespace へ入る）が指定した blob だけをコンテナ内 ID 1
+//! （= subuid）へ chown する。検証者はホストの euid のままで、ストアを namespace の中で開く構成は採らない。
+//! 外側が具体値で照合するのは、陰性対照（subuid 所有になったこと）・本照合（`FailedPrecondition`・
+//! `blob has an unexpected owner`・mode / 所有者 / 内容が不変・検証済みに登録されない）・陽性対照
+//! （自分の blob は 0600 に狭まって検証済みになる）・再検証の取り消し（他 uid 所有になった後に登録が消える）。
 //!
-//! 前提: `uidmap`（setuid の `newuidmap` / `newgidmap`）・自分の subuid / subgid の行・環境変数 `USER`・非 root。
-//! 欠けていれば skip せず失敗する（opt-in にしない）。`harness = false`（単一スレッドの独自 `main`）で、
-//! `-- --ignored` を付けたときだけ実行する（AGENTS.md「実機前提テスト」）。
+//! 前提: `uidmap`（`newuidmap` / `newgidmap`）・自分の subuid / subgid の行・環境変数 `USER`・非 root。
+//! 欠けていれば skip せず失敗する。`harness = false` で、`-- --ignored` を付けたときだけ実行する（AGENTS.md「実機前提テスト」）。
 //!
 //! 未検証の範囲: root で走る分岐は CI では回さない（#1621）。`secure_staged_blob` は private のため
 //! `verify_staged_blob` 経由でしか届かない（直接の呼び出しは crate 内の単体試験が担う）。

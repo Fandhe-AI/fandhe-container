@@ -1,208 +1,29 @@
-//! レイヤー tar のルート配下への安全な展開（TASK-52.3・OCI-1・MS-4・#409）。
+//! レイヤー tar のルート配下への安全な展開（TASK-52.3・OCI-1・MS-4）。
 //!
-//! `layer` の gzip 展開（TASK-52.2。`GzipLayerReader`）が返す tar バイトストリームを、rootfs 相当の
-//! ステージング用ディレクトリへ書き出す。レイヤー tar は非信頼入力のため、このモジュールは次を担う。
+//! 非信頼の tar を、呼び出し側が排他的に所有する空の `root`（symlink 不可）へ書く。空でなければ
+//! `FailedPrecondition`。失敗時は部分展開物が残るため、`Err` なら `root` ごと破棄する。
 //!
-//! - パス検証と正規化（`..`・絶対パス・NUL・過大な長さ / 深さの拒否）。
-//! - 親ディレクトリの解決はルートに閉じ込める（symlink を辿ってもホストの絶対パスへ抜けない。chroot 意味論）。
-//! - symlink エントリはリンク先がルートより上へ出る場合に拒否し、hardlink はルート内の通常ファイルに限る。
-//! - デバイス・FIFO・sparse は拒否する（既定拒否の最小権限）。
-//! - エントリ数と累積展開バイト数に必須の上限を課し、超過したら書き込み前に中断する（DoS 対策）。
-//! - 展開先 FS が別表記（大文字小文字・Unicode 正規化）を既存の実体へ解決する名前は、
-//!   削除・権限変更・リンク作成の前に `AlreadyExists` で拒否する（IO-5。下記「別表記の衝突」）。
-//! - whiteout・不透明ディレクトリを下位レイヤーの実体へ適用し、マーカー自体は展開しない（OCI-2。下記
-//!   「レイヤーごとの 3 パス」）。
-//! - AUFS のメタデータ（`.wh..wh.` で始まり `.wh..wh..opq` 以外の名前。`.wh..wh.plnk` 等）は、種別を予約名の外と
-//!   同じ規則で検査してから、深さを問わずエントリごと読み飛ばして rootfs へ何も書かない
-//!   （#2183・#2312・OCI-2。下記「AUFS メタデータの予約名」）。
-//!
-//! tar クレートは解析（エントリ列挙）だけに使い、`unpack` / `unpack_in` は使わない（#408 の承認条件）。
-//!
-//! # 呼び出し契約
-//!
-//! - イメージの展開（`extract_image_layers`）は、`VerifiedLayerBlob`（`open_blob_nofollow` で開き、同じハンドルで
-//!   信頼条件と digest を確かめた値。#2309）だけを受ける。パスを開き直さないため、検証と展開の間にパスを別の
-//!   ファイルへ差し替えられても展開物は変わらない。パスを受けて走査のたびに開き直す旧入口（`extract_layer_blob(s)*`）は、
-//!   検証と展開の間の差し替えを防げないため #2535 で廃止した（#2309）。入口は検証済みハンドル版
-//!   （`extract_image_layers*`）と、`Read + Seek` を受けるストリーム版（`extract_layers*`・`extract_tar*`）の 2 系統である。
-//! - `root` は呼び出し側が排他的に所有する既存の空ディレクトリ（ステージング）で、`root` 自体が
-//!   symlink であってはならない。空でなければ `FailedPrecondition` で拒否する（別表記の衝突の判定が
-//!   「`root` 配下の実在項目はすべてこの展開が作った」ことに依るため）。別プロセスが同時に `root` を
-//!   書き換える競合（TOCTOU）は、Linux の x86_64 / aarch64 では変更操作を `root` のディレクトリ fd 起点に閉じて
-//!   防ぐ（下記「ディレクトリ fd 起点の解決」）。それ以外のホストでは防げない。
-//! - 失敗時は部分的な展開物が残るため、呼び出し側が `root` ごと破棄すること。
-//! - 複数レイヤーは `extract_layers` / `extract_image_layers` で下位から上位の順に同一 `root` へ重ねる
-//!   （TASK-52.4・#410）。空であることの検査は最初のレイヤーの前だけで、別表記の索引・遅延ディレクトリ mode・
-//!   4 種の上限（`max_input_bytes` を含む）は全レイヤーで共有・累積する。
-//! - 各レイヤーの tar は 2 回走査する（下記「レイヤーごとの 3 パス」）。ハンドル版（`VerifiedLayerBlob`）は各走査の前に
-//!   ハンドルの先頭へ戻し、ストリーム版（`extract_tar`・`extract_layers`）は
-//!   入力に `Seek` を求めて最初の位置へ戻す。展開後 tar の diff_id（sha256）はパス 1 の読み取りで計算し、
-//!   `extract_image_layers` では image config の `rootfs.diff_ids` と突合する（#2017・OCI-1）。パス 3 でも同じ構成で
-//!   同じハッシュを計算し、末尾でパス 1 の値と照合して、違えば `DataLoss` にする（#2309。同じ inode への上書きなど、
-//!   開き直しの間の内容の変化を検出する。全入口に効く）。不一致は末尾でしか分からないため、そのレイヤーの展開物が
-//!   `root` に残る。`Err` を受けたら `root` ごと破棄すること（変わっても、パス 3 はマーカー名を書き出さない）。
-//! - tar の終端後に入力を EOF まで読み捨てる（gzip トレーラの CRC32・ISIZE 検証のため）。読み捨てを含む
-//!   入力全体は `ExtractLimits::max_input_bytes` で上限を課す（超過は `ResourceExhausted`）。
-//!
-//! # レイヤーごとの 3 パス（OCI-1・OCI-2・TASK-53.3）
-//!
-//! image-spec は whiteout（`.wh.<name>`）と不透明ディレクトリ（`.wh..wh..opq`）を下位レイヤーのリソースにだけ
-//! 適用すると定め、同一レイヤー内の並び順は問わない。各レイヤーを次の 3 パスで処理し、並び順に依らない
-//! 結果を構成上成り立たせる（OCI-2）。
-//!
-//! 1. 収集・検証（副作用なし）: tar を走査し、全エントリのパス検証（`normalize_entry_path`）・親コンポーネントの
-//!    whiteout 名の拒否・マーカーの形（中身の無い通常ファイル）の検査・未対応の種別の拒否を済ませ、マーカーを
-//!    `Marker` として集める。件数は `ExtractLimits::max_entries` で頭打ちにする。ここで拒否したレイヤーは
-//!    rootfs を一切変更しない。入力の読み取りにはパス 3 と同じ上限を別に課す。
-//! 2. マーカーの適用: 集めたマーカーの親を、このレイヤーを展開する前のツリー（下位レイヤーまでの rootfs）で
-//!    すべて解決してから（`resolve_dir` の chroot 意味論でルート外へ出ない）、whiteout は対象を
-//!    `whiteout::remove_tree_nofollow`、不透明は中身を `whiteout::remove_dir_contents_nofollow` で消す。
-//!    解決を削除より先に済ませるので、symlink を経由する親や別表記の検査（IO-5）の結果もマーカーの並びに依らない。
-//!    親や対象が無い・親が非ディレクトリなら何もしない（下位に消す実体が無い）。マーカーは同じレイヤーが
-//!    作る実体（symlink を含む）を経由して解決しない。
-//! 3. 展開: tar をもう一度走査して通常エントリを展開し、マーカーは書かずに読み飛ばす。既存のノードとの関係は
-//!    image-spec の「Changeset over existing files」に従う。既存もエントリもディレクトリなら属性だけを置き換え、
-//!    それ以外は既存パスを再帰削除してからエントリを作る（暗黙の親ディレクトリの位置にある下位の非ディレクトリも
-//!    同様に置き換える）。ただし置き換えるのは下位レイヤー由来のノードに限り、このレイヤーが作った・経路として
-//!    通ったノード（`Extractor::layer_nodes`）との型の衝突は従来どおり `FailedPrecondition` で拒否する
-//!    （ディレクトリの位置への非ディレクトリ、非ディレクトリを親に持つパス）。
-//!
-//! 同じレイヤーの hardlink の参照先が同じレイヤーで whiteout されている場合、参照先はパス 2 で消えるため
-//! `NotFound` で拒否する（並び順に依らない）。
-//!
-//! # AUFS メタデータの予約名（#2183・OCI-2）
-//!
-//! image-spec v1.1.1 `layer.md` が定めるのは `.wh.<name>` と `.wh..wh..opq` だけで、`.wh..wh.` という予約接頭辞は無い。
-//! 一方 AUFS ストレージドライバ時代の Docker のイメージには `.wh..wh.plnk`・`.wh..wh.aufs`・`.wh..wh.orph` 等が残る。
-//! moby/go-archive（`UnpackLayer`。commit a9a82af9）はこれらを読み飛ばし、containerd も失敗させないため、
-//! 拒否すると古いイメージが展開できない。image-spec 上 `.wh.` で始まる名前は FS に実在できず whiteout 自体も隠す
-//! 決まりなので、読み飛ばしても仕様に反しない。よって本実装も読み飛ばす（`Plan::Skip`）。
-//!
-//! - 判定はパスを先頭から順に分類し、最初に通常でないと判定されたコンポーネントが決める。予約名が先なら
-//!   配下（中身のある通常ファイル・ディレクトリ・リンクを含む）をエントリごと読み飛ばす。ただし読み飛ばす前に
-//!   種別を予約名の外と同じ規則で検査し、未対応の種別（FIFO・デバイス等）は予約名の下でも `PermissionDenied` で
-//!   拒否する（パス 1 で落ちるため rootfs は変わらない。#2312）。親の位置の
-//!   `.wh.<x>`・`.wh..wh..opq` が先なら従来どおり `InvalidArgument` で拒否する（fail-closed）。
-//! - 判定は `normalize_entry_path` の後なので、`..`・絶対パス・NUL・長すぎるパスは予約名の下でも拒否する。
-//! - 読み飛ばしたエントリも `max_entries` と入力上限には数え、展開バイト数には数えない。件数は
-//!   `ExtractedLayer::ignored_reserved_entries` に返す（黙って捨てない）。
-//! - moby との差（#2312）: moby/go-archive `diff.go`（commit a9a82af9）はルート直下の `.wh..wh.plnk` で始まる
-//!   通常ファイルを dest 内の一時ディレクトリへ basename で書き出し、後に来る hardlink の参照先が
-//!   `.wh..wh.plnk` で始まると basename だけで引き当てて、hardlink ではなく独立した通常ファイルのコピーを作る
-//!   （引き当てられなければ失敗）。本実装はこの差し替えを再現せず、`.wh..wh.plnk` など予約名を含む参照先への
-//!   hardlink を、パス 1 で `Unimplemented` により拒否する（fail-closed。パス 2 より前なので rootfs は変わらない）。
-//!   理由: (1) 結果がエントリの並びで変わり、並び順に依らない 3 パス設計と相容れない。(2) rootfs 内に作業用の木が
-//!   要り、IO-5 の `NameIndex` が依る「`root` 配下の実在項目はすべてこの展開が作った名前」という不変条件の例外に
-//!   なる（root の外に置くなら別の書き込み場所と上限の計上が要る）。(3) basename だけの引き当てはパス検証の契約より
-//!   弱い。(4) image-spec に定めが無い AUFS 固有の慣例で、実イメージで必要になれば後から足せる（可逆）。
-//!   これは #2312 での安全側の判断であり、オーナー承認済みの仕様ではない。symlink 経由で予約名のディレクトリが
-//!   物理的に作られた後にそれを字面で指す hardlink も、同じく拒否する。
-//!
-//! # ディレクトリ fd 起点の解決（SEC-5・OCI-1・OCI-2・#2437）
-//! 各コンポーネントの `lstat` による確認（`resolve_dir`・別表記の検出・型の衝突の判定）は従来どおりパスで行うが、
-//! 変更操作（ディレクトリ・ファイル・symlink・hardlink の作成、削除、`chown`、mode の適用、whiteout の削除）は
-//! `layer::anchored` の `AnchoredRoot` を通し、展開の開始時に 1 回だけ開いた `root` の fd を起点に行う。親ディレクトリは
-//! 解決済みの物理コンポーネント列から `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS |
-//! RESOLVE_NO_XDEV)` で開き直すため、確認の後に祖先が symlink・非ディレクトリ・別マウントへ差し替えられると
-//! `FailedPrecondition`（`an extraction path changed during extraction`）で拒否し、`root` の外へ書き込まない。
-//! `openat2` が使えないカーネル（5.6 未満）・seccomp は、パス起点へ縮退せず展開の開始前に `Unimplemented` で
-//! 拒否する（`Strip` でも同じ）。macOS・Windows・Linux の他アーキテクチャは従来のパス起点のまま
-//! （Linux の他アーキテクチャは定数を確かめていないため `Unimplemented`）。
-//!
-//! # 別表記の衝突（IO-5）
-//! 大文字小文字非区別の FS（Windows・macOS の既定）では `f` と `F`、正規化非区別の FS（APFS）では NFC と NFD の
-//! 綴りが同じ実体を指す。綴りの比較（`PathBuf` の一致）だけで同一性を判断すると、`f` の後の hardlink
-//! `F → f` が参照元を削除し、`d/` の後の `D/` が先の遅延 mode を残す。
-//!
-//! 判定は展開先 FS の実際の挙動で行う。`NameIndex` にこの展開が作った名前（親ディレクトリと正確な綴りの組）を
-//! 記録し、`lstat` が成功するのに索引に無い綴りは「FS が別表記を既存の実体へ解決した」とみなして拒否する。
-//! `root` が空で始まるため、実在するのに索引に無い名前はそれ以外に生じない。
-//!
-//! - 綴りの畳み込み（`fandhe-container-io` の `fold_component`）で判定しないのは、大文字小文字を区別する FS では
-//!   `f` と `F` が別ファイルで正当なレイヤーだからである（区別する FS では `lstat` が `NotFound` になり通す）。
-//! - 実体の同一性（inode / file index）で判定しないのは、Windows の file index が安定版の std から取れず、
-//!   hardlink が正当に同じ inode を共有するためである。
-//! - 検査はパスの全コンポーネント（symlink を辿った先・hardlink の参照先を含む）に、変更操作の前に適用する。
-//! - 索引の件数は `ExtractLimits::max_tracked_paths` で上限を課す（超過は `ResourceExhausted`）。
-//! - 判定は FS の解決結果だけに依るため、Windows の 8.3 短縮名のような他の別名も同じ経路で拒否されるはずだが、
-//!   試験で確かめているのは大文字小文字と NFC / NFD だけである。
-//!
-//! # 所有者の適用（chown。SEC-5・OCI-1・#2225）
-//! 既定（`OwnershipPolicy::Keep`）は `chown` せず、展開物は実行ユーザー所有になる。`OwnershipPolicy::ChownMapped`
-//! （複数行の写像 `IdMap`）を `ExtractOptions` に入れた呼び出しだけが、tar の uid / gid（コンテナ内 ID）を写像で
-//! ホストの ID へ写して `chown` する。
-//!
-//! - 呼び出し側の契約: 展開するプロセスは初期 user namespace にいて `CAP_CHOWN` を持つ（典型はホスト root）。
-//!   ホストの非特権ユーザーは subuid 範囲の ID へ `chown` できず、`EPERM` は `PermissionDenied` で失敗する。
-//!   写像はコンテナを起動するときの user namespace の写像（core の `rootless_mapping`・`/etc/subuid` から作ったもの）と
-//!   同じものを渡す（cli の `image_ownership` が start と同じ解決部品から作る。#2389）。非 Linux は展開の開始前に `Unimplemented` で拒否する（黙って飛ばさない）。
-//! - 検証: 写像に無い ID は `PermissionDenied`、解析できない ID は `InvalidArgument`。パス 1 で
-//!   そのレイヤーの書き込みより前に拒否する（グローバル PAX の取り込みもパス 3 と同じ規則）。
-//! - 順序: 通常ファイルは書き込み後に `fchown` し、所有者を読み戻して一致を確かめてから（不一致は
-//!   `FailedPrecondition`）`fchmod` する（Linux は `chown` で setuid / setgid を落とすため）。ディレクトリは子の作成を
-//!   妨げないよう全レイヤーの後に深い順で `lchown` し、その直後に mode を適用する。symlink は `lchown`（追従しない）。
-//!   tar に所有者が無い暗黙のディレクトリはコンテナ内 0:0 を写した ID にする。`root` 自身も最後にコンテナ内 0:0 を
-//!   写した ID へ `chown` する（mode は 0700 のまま）。
-//! - rootless（`OwnershipPolicy::ChownInUserNamespace`。#2382）: 展開プロセスがコンテナと同じ写像の user namespace の
-//!   中にいて、tar のコンテナ内 ID をそのまま `chown` する（`ChownMapped` と順序・検証は同じで、宛先だけが恒等）。
-//!   `/proc/self/{uid,gid}_map` と effective / fs の ID を開始前に照合する（条件・根拠・制約は
-//!   `docs/design/oci-layer-special-bits.md`）。展開した木はホストから見ると subuid の所有になり、ホスト側からは
-//!   消せないことがある（後始末は namespace の中で行う。core 側の配線は未実装）。
-//! - hardlink は `chown` しない。inode を共有するため、参照先の所有者と特殊ビットを書き換えないためで、所有者は
-//!   参照先のエントリのものになる。
-//! - PAX の `uname` / `gname` は使わない（読まない）。数値の uid / gid だけを正とする。名前はイメージの
-//!   `/etc/passwd` に属し、ホストの NSS で引くと別のユーザーに写りうるため。
-//! - tar の xattr（`security.capability` 等）は扱わない。
-//!
-//! # 未実装（実装済みを装わない。REPAIR-3）
-//!
-//! - rootless の user namespace へ入って `ImageRootfsUnpacker::unpack` を呼ぶ core 側の配線と、subuid 所有の
-//!   rootfs の削除経路（#2315・#482。本モジュールの `ChownInUserNamespace` は展開器の側だけ）。
-//!   `PreserveIfOwnerMapped`（`chown` しない 1 行の写像）は従来どおり。
-//! - 0700 の祖先での閉じ込め（#4804）の cri・plugin-cri への結線は create 経路（bundle）で済み（#4805）。pull は祖先を
-//!   渡さず展開の根自身の 0700 で判定する（`docs/design/oci-layer-special-bits.md`）。祖先は `PreserveIfChowned` にも
-//!   効く（#4849。範囲写像の create が helper へ祖先の fd を渡して特殊ビットを保持する）。
-//! - macOS・Windows・Linux の他アーキテクチャでの、展開と公開の `remove_extracted_tree` のディレクトリ fd 起点の
-//!   解決（現状はパス起点で、確認から使用までの TOCTOU と、木の中に残ったマウントの中身の削除を防げない。#2598 で
-//!   広げないと決めた。特殊ビットの保持は Linux 限定のため SEC-5 の TOCTOU は Linux 固有で、macOS・Windows の本番経路は
-//!   cli が先に fail-closed にし、Linux の他アーキテクチャは展開が `Unimplemented`。広げるには macOS の `openat` 系・
-//!   Windows のハンドル起点操作の新しい FFI 宣言と libc 照合、Windows はオーナー判断が要る）。
-//! - 綴りの畳み込みによる名前衝突の検出（展開先 FS が区別する別表記は衝突として扱わない。IO-5）。HFS+ のように
-//!   保存時に名前を書き換える FS は前提外。
-//! - Windows ホストでの symlink エントリ（`Unimplemented` で拒否する）。
-//!
-//! # 通常ファイルの setuid / setgid / sticky（SEC-5・SEC-1・#1810）
-//! 既定（`SpecialBitsPolicy::Strip`）は下位 9 ビット（`FILE_MODE_MASK`）だけを適用し、落とした件数を
-//! `ExtractedLayer::files_with_stripped_special_bits` に返す（黙って落とさない）。展開物は実行ユーザー所有のため、
-//! ホスト root がほかのユーザーも辿れるステージングへ展開したときに root 所有の setuid が生じるのを防ぐ。
-//!
-//! `SpecialBitsPolicy::PreserveIfOwnerMapped` / `PreserveIfChowned` を渡した呼び出しだけが、次の条件をすべて満たすビットを tar の値のまま
-//! 適用する（それ以外は落とす。fail-closed）。条件と根拠は `docs/design/oci-layer-special-bits.md`。
-//! - ホストが Linux で、`root` が実行ユーザー所有の 0700（group / other に権限なし）であること。祖先（0700 の
-//!   ディレクトリ fd）を渡した入口では、`root` 自身の代わりに祖先が「ディレクトリ・0700・`root` と同じ所有 uid・`root` が
-//!   その配下」を満たすこと（`root` は 0755 でよい。満たさなければ `ConfinementAncestorRejected`。#4778・#4804）。
-//! - setuid: 書いたファイルの所有 uid が 0 でなく、tar の uid を写像（`IdRange`）した host uid と一致すること。
-//! - setgid: 書いたファイルの所有 uid と gid がともに 0 でなく、tar の gid を写像した host gid と一致すること
-//!   （rootful〔所有 uid 0〕は setuid / setgid を常に落とす。#2251 P2-1）。
-//! - sticky: 上記のポリシー全体の条件を満たすこと。
-//! - 判定の直前と、ビットを付けた直後に、開いた `root` の fd の `fstat` で「`root` が開始時と同じ所有者の 0700」を
-//!   確かめ直す（祖先を渡したときは祖先の `fstat`。「`root` が祖先の配下」は全レイヤー後に 1 回だけ確かめる）。変わっていたら、そのファイルを含め以後のビットはすべて落とし（`SpecialBitsDecision::
-//!   RootChangedDuringExtraction`）、保持済みのビットが 1 件でもあれば全レイヤーの展開後に `FailedPrecondition` で
-//!   展開全体を拒否する（遡って外さず fail-closed。`Err` を受けた呼び出し側が `root` ごと破棄する）。
-//! - 適用後に mode を読み戻し、ビットが残っていなければ適用したことにしない。ビットごとの件数は
-//!   `SpecialBitsOutcome::preserved_bits` / `stripped_bits` に返す（一部のビットだけが落ちても残ったビットを
-//!   「落とした」と数えない。#2251 P2-6）。
-//!
-//! `SpecialBitsPolicy::PreserveIfChowned`（`ChownMapped` と組み合わせたときだけ有効。`Keep` との組み合わせは開始前に
-//! `InvalidArgument`）は rootful で残す経路で、`chown` と読み戻しの後の所有者で判定する。条件は次のとおり。
-//! - ホストが Linux で、`root` が 0700（group / other に権限なし）であること。
-//! - setuid: 読み戻した所有 uid が 0 でなく、`uid.map_to_host(tar の uid)` と一致すること。setgid は gid で同様。
-//! - sticky: 上記のポリシー全体の条件を満たすこと。「`root` の所有 uid と一致」の共通条件は使わない
-//!   （`chown` 後の所有者は写像先のため）。
-//! - 根拠: `IdMap` はホスト ID 0 を含む写像を拒否するため、残る setuid / setgid はホスト上で非特権の subuid / subgid
-//!   にしか効かず、`root` が 0700 なのでほかのホストユーザーは辿れない。
-//!
-//! ディレクトリの mode（sticky・setgid を含む）はポリシーに関係なくそのまま適用する。
+//! - 検証: `..`・絶対パス・NUL・過大な長さ / 深さ・デバイス・FIFO・sparse を拒否し、親は chroot 意味論で
+//!   `root` に閉じ込める。symlink は `root` より上へ出れば拒否、hardlink は `root` 内の通常ファイルに限る。
+//! - 上限: エントリ数・累積展開バイト数・入力全体・名前の索引の件数は必須で、超過は書き込み前に中断する。
+//! - 入口: イメージは検証済みハンドル `VerifiedLayerBlob` だけを受ける `extract_image_layers*`。
+//!   ストリーム版は gzip 展開（TASK-52.2）などの出力の `Read + Seek` を受ける `extract_layers*`・`extract_tar*`。
+//!   複数レイヤーは同一 `root` へ重ねる。
+//! - diff_id: パス 1 で計算して `rootfs.diff_ids` と突合し、パス 3 の再計算が違えば `DataLoss`。
+//! - 別表記の衝突（IO-5）: `lstat` が成功するのに `NameIndex` に無い名前は `AlreadyExists` で拒否する。
+//! - ディレクトリ fd 起点（SEC-5）: 変更操作は `layer::anchored` の `AnchoredRoot` で行い、祖先の差し替えは
+//!   `FailedPrecondition`、`openat2` が使えない Linux は `Unimplemented`（`docs/design/oci-layer-special-bits.md`）。
+//! - 所有者・未実装（REPAIR-3）: 既定は `chown` しない（`OwnershipPolicy`）。core 側の配線は未実装（#2315・#482）。
+//! - レイヤーごとの 3 パス（OCI-2・TASK-53.3）: 1 収集・検証（副作用なし。拒否したら rootfs は不変）、
+//!   2 マーカーの適用（whiteout・不透明ディレクトリは下位レイヤーの実体にだけ効く）、
+//!   3 展開（マーカーは書かない。既存ノードは image-spec の「Changeset over existing files」に従う）。
+//! - AUFS メタデータの予約名（#2183）: `.wh..wh.` 始まりで `.wh..wh..opq` 以外の名前は、種別を検査して読み飛ばす。
+//!   未対応種別は `PermissionDenied`、予約名を含む参照先への hardlink は `Unimplemented`（fail-closed。#2312）。
+//!   moby の差し替えを再現しない理由は 3 パス設計と IO-5 の不変条件に反するため（安全側の判断で、承認済みの仕様ではない）。
+//! - 通常ファイルの setuid / setgid / sticky（SEC-5・SEC-1・#1810）: 既定の `SpecialBitsPolicy::Strip` は下位 9 ビットだけを
+//!   適用して落とした件数を返す。保持は `PreserveIfOwnerMapped` / `PreserveIfChowned` の条件を満たす場合だけで、
+//!   条件（Linux・`root` が 0700・所有 uid が 0 でない・写像先と一致）と根拠は `docs/design/oci-layer-special-bits.md`。
+//!   ディレクトリの mode はポリシーに関係なくそのまま適用する。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -342,7 +163,8 @@ pub enum SpecialBitsPolicy {
     /// 常に落とす（従来の挙動）。
     #[default]
     Strip,
-    /// 所有者が user namespace の写像に収まるファイルだけ、tar の値を適用する。条件はモジュール冒頭を参照。
+    /// 所有者が user namespace の写像に収まるファイルだけ、tar の値を適用する。
+    /// 条件はモジュール冒頭「通常ファイルの setuid / setgid / sticky」を参照。
     ///
     /// `chown` しない 1 行の写像の経路（rootless）。rootful（ホスト uid 0）は所有 uid が 0 のため setuid / setgid を
     /// 常に落とす（sticky は共通の条件のみ。#2251 P2-1）。`uid` / `gid` の ID の見え方は `IdRange` を参照。
@@ -357,7 +179,7 @@ pub enum SpecialBitsPolicy {
     /// 所有者が写像と一致するファイルだけ、tar の値を適用する（#2225・SEC-5・SEC-1）。
     ///
     /// `OwnershipPolicy::ChownMapped` と組み合わせたときだけ有効で、`Keep` との組み合わせは展開の開始前に
-    /// `InvalidArgument` で拒否する（副作用なし）。条件はモジュール冒頭「rootful で特殊ビットを残す条件」を参照。
+    /// `InvalidArgument` で拒否する（副作用なし）。条件は `docs/design/oci-layer-special-bits.md` の「rootful で特殊ビットを残す条件」を参照。
     PreserveIfChowned,
 }
 
@@ -1201,7 +1023,7 @@ fn extract_zero_layers(
 /// Linux の x86_64 / aarch64 では `path` の親を開いた fd 起点で下降し、差し替えられた symlink・マウントポイントを
 /// `FailedPrecondition` で拒否する（`path` の外を消さない。`/proc` が必要。OCI-1・SEC-5・#2598）。
 /// `file_name` を持たない `path`（`/`・`..` 終わり）は `InvalidArgument`。他のホストはパス起点のままで、確認から
-/// 使用までの TOCTOU を防げない（モジュール冒頭「未実装」）。
+/// 使用までの TOCTOU を防げない（モジュール冒頭「所有者・未実装」）。
 pub fn remove_extracted_tree(path: &Path) -> Result<(), OciError> {
     remove_path_tree(path)
 }
@@ -6489,7 +6311,7 @@ mod tests {
         assert_eq!(r.unwrap(), snap(&[("d", D755), ("d/foo", "file:new")]));
     }
 
-    /// OCI-2: 指摘されたケース。下位のディレクトリ `d` に、上位が `d`（ファイル）・旧実装の退避名と同じ
+    /// OCI-2: 下位のディレクトリ `d` に、上位が `d`（ファイル）・退避名風の
     /// `.fandhe-displaced-0`（ファイル）・`.wh.d` を置くと、並びに依らず成功し両ファイルが残る。
     #[test]
     fn oci2_former_displacement_name_does_not_collide() {

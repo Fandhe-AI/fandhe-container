@@ -1,10 +1,10 @@
-//! ポート公開 1 件の個別解除（NET-3・NET-4・CRI-2・REPAIR-2・REPAIR-5・SEC-1・#2839）。
+//! ポート公開 1 件の個別解除（NET-3・NET-4・CRI-2・REPAIR-2・REPAIR-5・SEC-1）。
 //!
 //! 公開（`publish_container_ports`・attach 時の公開）は NEWRULE を `NLM_F_ECHO` 付きで送り、echo 応答の
 //! ルールハンドルを [`PublishedPort`] に保持して返す。本モジュールはその [`PublishedPort`] を受けて、
 //! 専用 nft テーブルの DNAT ルール 2 本（`prerouting`・`output`）をハンドル指定で消し、受け口の予約を戻す。
 //! 呼び出し元は plugin-cri の `LinuxNetsetup::unpublish_port`（Linux）と試験。ネットワーク全体の解放
-//! （`delete_network`）は従来どおりテーブルごと行い、本モジュールとは独立している。
+//! （`delete_network`）はテーブルごと行い、本モジュールとは独立している。
 //!
 //! # 手順（`unpublish_ports_with`。OS 非依存。カーネル操作は呼び出し側が渡す）
 //!
@@ -12,21 +12,21 @@
 //! 2. テーブルの所有の証明: 専用テーブルの `NFTA_TABLE_USERDATA` が所有トークンと一致すること。ルールの
 //!    ハンドルはテーブルごとに採番されるため、同名で作り直された別のテーブルで古いハンドルが別のルールを
 //!    消す事故をここで防ぐ（不一致・不在・照会失敗は何も変えずに `FailedPrecondition` 等で断る）。
-//!    [`PublishedPort`] が公開時のテーブルハンドルを持つ（記録つき経路・再起動後の復元。#3068）ときは、生きた
+//!    [`PublishedPort`] が公開時のテーブルハンドルを持つ（記録つき経路・再起動後の復元）ときは、生きた
 //!    テーブルのハンドルとも照合する。userdata が同じでもルールセットの退避・復元でテーブルが作り直されると
 //!    ハンドルが変わり、記録したルールハンドルは別のルールを指しうるため、食い違えば DELRULE を送らず
 //!    `FailedPrecondition`（[`UnpublishRules::StaleHandles`]）で断る
 //! 3. `DELRULE` 2 本を 1 バッチ（all-or-nothing）で送る
 //!    DELRULE が失敗しても、未束縛の [`PublishedPort`] へ生きたテーブルのハンドルを束ねない（公開時の実体を
 //!    証明できない値を、同名で作り直されたテーブルのハンドルで埋めて請求書に載せると、回収が別の公開ルールを
-//!    消しうる。テーブルハンドルは公開時に取得した値だけが請求書に載る。#3285）
+//!    消しうる。テーブルハンドルは公開時に取得した値だけが請求書に載る）
 //! 4. 結果: 成功なら受け口の予約を戻す。`Aborted` / `NotSent` ならルールは残っている（確定）ので予約を
 //!    保持し [`PublishedPort`] を返して再試行できるようにする。結果不明（`Unknown`）も予約を保持する
 //!    （quarantine。残ったルールが同じ受け口で別のコンテナへ転送する事故を防ぐ）。ENOENT を「既に消えた」と
 //!    推測して予約を戻すことはしない
 //!
 //!    記録つきの解除（`network::recorded`）は、ルールの削除 `delete_published_rules_with` と予約の解放
-//!    `release_published_listener` を分け、記録から公開を外した後に予約を解放する（#3343）
+//!    `release_published_listener` を分け、記録から公開を外した後に予約を解放する
 //!
 //! # 契約・未実装範囲（REPAIR-3）
 //!
@@ -34,10 +34,11 @@
 //! - 所有の証明から DELRULE までの間に、同じ権限を持つ者がテーブルを差し替える窓が残る
 //!   （`delete_network` と同じ水準。nft にテーブルハンドルを条件にした削除は無い）
 //! - [`PublishedPort`] 自体はメモリ上の値で、再起動後は `network::recorded` が `members/<id>` の記録
-//!   （受け口・ルールハンドル・テーブルハンドル。#3068）から復元する。dump は使わない。記録の無い公開
+//!   （受け口・ルールハンドル・テーブルハンドル）から復元する。dump は使わない。記録の無い公開
 //!   （`table_handle` が `None`）の再起動後の解放は `delete_network` によるテーブル単位の一括解放だけ
-//! - `NetworkPlugin::unpublish_port`（#2904・PLUG-1）は追加済みで、plugin-cri の `netsetup` が本 API を呼ぶ。
-//!   呼び出し元は `set_up_sandbox` の公開途中の失敗の巻き戻し（`pod_network`）。attach 済みコンテナの `detach` は `detach_container`（#3062）が本モジュールの本体 `unpublish_ports_with` を再利用して公開を個別に解除する
+//! - `NetworkPlugin::unpublish_port`（PLUG-1）は plugin-cri の `netsetup` が本 API を呼ぶ。呼び出し元は
+//!   `set_up_sandbox` の公開途中の失敗の巻き戻し（`pod_network`）。attach 済みコンテナの `detach` は
+//!   `detach_container` が本モジュールの本体 `unpublish_ports_with` を再利用して公開を個別に解除する
 
 use std::fmt;
 

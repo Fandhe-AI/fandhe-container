@@ -1,10 +1,10 @@
-//! ネットワーク定義の符号化（FCNET1）と、予約名・上限の定数（NET-6・CORE-1・REPAIR-2・REPAIR-5・#3059）。
+//! ネットワーク定義の符号化（FCNET1）と、予約名・上限の定数（NET-6・CORE-1・REPAIR-2・REPAIR-5）。
 //!
 //! 役割: `network_store` が `<state_root>/@networks/<name>/definition` に置く 1 レコードの形式を、
 //! 「壊れた値を表現できない」型（[`NetworkDefinition`]）と正準形だけを受ける復号で固定する。
 //! OS 非依存で、ファイルには触れない（置き場の検査とロックは親モジュール側）。
-//! 呼び出し元の想定: CLI の `network create/rm/ls`（#3066）、supervisor、`NetworkPlugin` の実装、
-//! start 時の再照合（#1873）。いずれも [`NetworkDefinition::pasta`] / [`NetworkDefinition::bridge`] か
+//! 呼び出し元の想定: CLI の `network create/rm/ls`、supervisor、`NetworkPlugin` の実装、
+//! start 時の再照合。いずれも [`NetworkDefinition::pasta`] / [`NetworkDefinition::bridge`] か
 //! [`NetworkDefinition::decode`] を通る（関門は 1 つ）。
 //!
 //! # 形式（FCNET1）
@@ -18,7 +18,7 @@
 //! `len` は 10 進で先頭の 0 と `+` を拒否し、最大 4 桁。文書全体は [`DEFINITION_MAX_BYTES`] 以下で、
 //! 解析の前にサイズで拒否する（無制限確保の防止）。
 //!
-//! 未実装（REPAIR-3）: subnet の pool（`10.89.0.0/16` の /24）からの予約は D13 の判断待ち（#3057）。
+//! 未実装（REPAIR-3）: subnet の pool（`10.89.0.0/16` の /24）からの予約は D13 の判断待ち（#3207）。
 //! ここでは任意の IPv4 ネットワークアドレスを受けるだけで、pool への所属は検査しない。
 
 use std::net::{IpAddr, Ipv4Addr};

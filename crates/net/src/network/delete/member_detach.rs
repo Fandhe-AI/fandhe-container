@@ -1,10 +1,10 @@
-//! 記録だけから行う detach の回収本体（NET-1・NET-6・REPAIR-4・SEC-1・#3347）。
+//! 記録だけから行う detach の回収本体（NET-1・NET-6・REPAIR-4・SEC-1）。
 //!
 //! 役割: プロセスの再起動後は、生きた `AttachedContainer`（netns の fd・host veth の ifindex）を持てない。
 //! 呼び出し元の `network::recorded::detach_member_recorded_with` は `members/<id>` から請求書
 //! （[`FailedAttachClaim`]）を合成して本モジュールへ渡し、本モジュールは既存の `reclaim_failed_attach_with`
 //! （DNAT ルール → host veth → netns の pin の順。所有の証明はそちらの規則を流用する）で外す。
-//! 呼び出し元の想定は supervisor（#3074）と plugin-cri（#3075）。
+//! 呼び出し元の想定は supervisor（#3074）と plugin-cri（#3075。結線は後続）。
 //!
 //! # 本モジュールが足す関門（カーネル操作の前・何も変えずに断る）
 //! 回収側は pin の置き場を呼び出し側の固定設定 `netns_dir` から受ける。記録の置き場（接続時に控えた実体）と
@@ -12,7 +12,7 @@
 //! 断る。別の置き場の同名の pin を外さないため。
 //!
 //! # 残余リスク（REPAIR-3）
-//! - 記録に pin の識別子が無い旧形式は、回収側の「識別子なし」の分岐を通る（pin が無ければ回収済み、
+//! - 記録に pin の識別子が無い場合は、回収側の「識別子なし」の分岐を通る（pin が無ければ回収済み、
 //!   残っていれば `Unknown` の取り残しで手動回収）
 //! - 冪等: 各段が「既に無い」を回収済みとして扱うため、失敗後の再実行は収束する（記録は成功まで残る）
 

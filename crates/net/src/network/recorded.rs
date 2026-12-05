@@ -1,4 +1,4 @@
-//! 状態ストアの記録つきのネットワーク操作（create / attach / detach / delete。NET-1・NET-7・REPAIR-3・REPAIR-4・#3067）。
+//! 状態ストアの記録つきのネットワーク操作（create / attach / detach / delete。NET-1・NET-7・REPAIR-3・REPAIR-4）。
 //!
 //! 役割: `network_store` の記録（`realized`・`members/<id>`・各 intent・`pending-reclaim/`）の書き込み順序と、
 //! カーネル操作（`create_network`・`attach_container`・`detach_container`・`delete_network`）の合成を 1 か所に置く。
@@ -20,46 +20,40 @@
 //! - 残った `realized.intent` は未完了の操作を示す。Linux ラッパーは先頭で `network::reconcile` の照合を行い、所有トークンで
 //!   昇格・巻き戻しできたものは解消する。証明できないもの（空・他者の別名、照会の失敗、取り残しのある巻き戻し）は据え置き、
 //!   次の操作は `FailedPrecondition`（`network has an unreconciled operation`）で拒否する。OS 非依存の
-//!   `*_recorded_with` 本体は照合せず、従来どおり拒否するだけ
+//!   `*_recorded_with` 本体は照合せず、拒否するだけ
 //!
-//! # 公開の記録と再起動後の個別解除（NET-3・#3068）
+//! # 公開の記録と再起動後の個別解除（NET-3）
 //! create は成功の直後に GETTABLE で専用テーブルを照会し、`NFTA_TABLE_USERDATA` が所有トークンと一致することを
 //! 確かめたうえでテーブルのカーネル採番ハンドルを `realized` に記録する（確かめられなければ [`RecordedError::Uncommitted`]
-//! で意図記録を残す）。attach は公開の受け口と rule handle 2 本を、そのテーブルハンドルとともに `members/<id>` に記録する
-//! （返す `AttachedContainer::published_ports` にもテーブルハンドルを束縛する）。再起動後は
-//! `restore_published_ports_recorded` が dump を使わず記録から [`PublishedPort`] を復元し、
-//! `unpublish_port_recorded_with` が復元した値を記録と照合して個別に解除する。解除は rule handle を使う前に毎回
-//! 生きたテーブルのハンドルと照合し、食い違えば（テーブルが作り直されている）DELRULE を送らず
-//! [`UnpublishRules::StaleHandles`] で断る。解除の成功後は、そのメンバー記録から該当の公開を外して書き直す。
+//! で意図記録を残す）。attach は公開の受け口と rule handle 2 本を、そのテーブルハンドルとともに `members/<id>` に記録する。
+//! 再起動後は `restore_published_ports_recorded` が dump を使わず記録から [`PublishedPort`] を復元し、
+//! `unpublish_port_recorded_with` が記録と照合して個別に解除する。解除は rule handle を使う前に毎回生きたテーブルの
+//! ハンドルと照合し、食い違えば（テーブルが作り直されている）DELRULE を送らず [`UnpublishRules::StaleHandles`] で断る。
+//! 解除の成功後は、そのメンバー記録から該当の公開を外して書き直す。
 //!
-//! # 再起動後の detach（記録だけからの切り離し。NET-1・NET-6・REPAIR-4・#3347）
-//! `detach_member_recorded` は生きた `AttachedContainer` を取らず、`members/<id>` から請求書を合成して
-//! 既存の回収（`reclaim_failed_attach` と同じ規則）で DNAT ルール → host veth → netns の pin を外し、ポート予約と
-//! メンバー記録（= IPAM のアドレス）を解放する。pin の三者照合のため、メンバー記録は pin の識別子を持つ
-//! （FCMEM1 の `pin`。無い旧形式は pin が残っていれば `Unknown` の取り残しで手動回収）。所有トークン・世代・
-//! 回収待ちの請求書・置き場・解除の印を、カーネル操作の前に fail-closed で確かめる（`detach_member_recorded_with`）。
-//!
-//! # 検証で拒否した `detach_container_recorded`（#3347）
-//! 記録との照合で拒否した場合、渡された `AttachedContainer` は破棄され、netns の pin・host veth・DNAT は残る
-//! （fd が閉じるだけ）。拒否の時点では渡されたコンテナと記録が同じものと証明できず、外すと別メンバーの pin を
-//! 外しうるため、あえて外さない。見分け方と回収は `docs/setup/network-reclaim-recovery.md` を参照。
-//! メンバー記録が残る拒否は `detach_member_recorded` で回収に収束できる。
-//!
-//! # ホストの再起動をまたぐ detach（記録だけ。NET-1・NET-3・SEC-1・REPAIR-4・#3412）
-//! `detach_member_recorded` は世代（boot ID・network namespace）が違うと断る。boot ID が違う記録（前の boot の
-//! 残り）は `detach_member_recorded_after_reboot` で回収する。ルールハンドルは使わず（DELRULE を送らない）、
-//! カーネルに同名の bridge・テーブル・host veth・pin のマウントが無いことを照会で確かめてから、残った空の
-//! pin ファイルと所有記録、ポート予約（Active・解除中・墓標）、メンバー記録（= アドレス）だけを片付ける
-//! （`after_reboot`・`delete::member_after_reboot`）。同じ boot で netns だけ違う記録、カーネルに資源が残る場合、
-//! 回収待ちの請求書が残る endpoint は従来どおり手動回収（`docs/setup/network-reclaim-recovery.md`）。
+//! # 再起動後の detach（記録だけからの切り離し。NET-1・NET-3・NET-6・SEC-1・REPAIR-4）
+//! - `detach_member_recorded`: 生きた `AttachedContainer` を取らず、`members/<id>` から請求書を合成して既存の回収
+//!   （`reclaim_failed_attach` と同じ規則）で DNAT ルール → host veth → netns の pin を外し、ポート予約とメンバー記録
+//!   （= IPAM のアドレス）を解放する。pin の三者照合のため、メンバー記録は pin の識別子を持つ（FCMEM1 の `pin`。無ければ
+//!   pin が残っているとき `Unknown` の取り残しで手動回収）。所有トークン・世代・回収待ちの請求書・置き場・解除の印を、
+//!   カーネル操作の前に fail-closed で確かめる。世代（boot ID・network namespace）が違うと断る
+//! - `detach_member_recorded_after_reboot`: boot ID が違う記録（前の boot の残り）を回収する。ルールハンドルは使わず
+//!   （DELRULE を送らない）、カーネルに同名の bridge・テーブル・host veth・pin のマウントが無いことを照会で確かめてから、
+//!   残った空の pin ファイルと所有記録、ポート予約（Active・解除中・墓標）、メンバー記録だけを片付ける
+//!   （`after_reboot`・`delete::member_after_reboot`）。同じ boot で netns だけ違う記録、カーネルに資源が残る場合、
+//!   回収待ちの請求書が残る endpoint は手動回収（`docs/setup/network-reclaim-recovery.md`）
+//! - `detach_container_recorded` が記録との照合で拒否した場合、渡された `AttachedContainer` は破棄され、netns の pin・
+//!   host veth・DNAT は残る（fd が閉じるだけ）。渡されたコンテナと記録が同じものと証明できず、外すと別メンバーの pin を
+//!   外しうるため、あえて外さない。見分け方と回収は `docs/setup/network-reclaim-recovery.md`。メンバー記録が残る拒否は
+//!   `detach_member_recorded` で回収に収束できる
 //!
 //! # 未実装範囲（REPAIR-3）
 //! - 記録の無い孤児 veth（意図記録も無いもの）の回収（link の全件 dump が前提）。残った `realized.intent` /
-//!   `members-intent/*` の照合は `network::reconcile` が Linux ラッパーの先頭で行う（#3346）
+//!   `members-intent/*` の照合は `network::reconcile` が Linux ラッパーの先頭で行う
 //! - 同じ boot で network namespace だけ違う記録の detach（資源が別 namespace で生きうる。手動回収）
 //! - `@networks` の経路で保留中の請求書を回収する結線は後続（#3075 系）
 //!
-//! # 再起動後の PortRegistry の組み直し（NET-3・REPAIR-4・REPAIR-5・#3362）
+//! # 再起動後の PortRegistry の組み直し（NET-3・REPAIR-4・REPAIR-5）
 //! `rebuild_port_registry_recorded` が、全ネットワークのメンバー記録の `publish` 行（Active・解除中・墓標のすべて）と、
 //! 回収待ちの請求書の DNAT ルールの受け口を、持ち主 `(ネットワーク名, endpoint)` で `PortRegistry` へ登録する。
 //! カーネル操作は無く記録を読むだけ（nft ソケットは取らない）。想定する呼び出し順は、起動時に `reconcile` →
@@ -67,7 +61,7 @@
 //! supervisor（#3074）と plugin-cri（#3075）の起動処理（結線は後続）。
 //!
 //! - 世代（boot ID・netns）は照合しない。再起動前の記録でも、行がある間は予約を保つ（不変条件）。回収は
-//!   `detach_member_recorded`・`detach_member_recorded_after_reboot`（#3412）か手動回収
+//!   `detach_member_recorded`・`detach_member_recorded_after_reboot` か手動回収
 //!   （`docs/setup/network-reclaim-recovery.md`）が予約ごと解放する。飛ばすと
 //!   手動回収が済むまでの間に予約が抜ける
 //! - 登録しすぎは安全側（新規公開を余分に断るだけ）、足りないと二重投入になる。迷えば登録する側に倒す
@@ -75,30 +69,25 @@
 //!   あれば `PortRegistry` に「不完全」の印を立て、印がある間は受け口を伴う新規の予約を拒否する
 //!   （`FailedPrecondition`）。解放系は止めない。完全に成功した呼び出しで印を外す
 //!
-//! ## 決めた契約（NET-3・REPAIR-4・REPAIR-5・#3433。挙動は変えず、扱いを固定する）
+//! ## 決めた契約（NET-3・REPAIR-4・REPAIR-5）
 //! - 受け口を特定できない保持（`members-intent/*`・ルールの一覧が無い quarantine の請求書）は登録しない。
-//!   `PortRegistryRebuild::unknown_port_holders` に数えるだけで不完全にもしない。FCMIN1 も v1 の請求書も受け口を
-//!   持たず登録の材料が無い。残った DNAT は `fandhe_net_*` テーブルの静的なルールで、`PortRegistry::reserve` の
-//!   製品の呼び出し元（attach・attach 後の公開）はどれも直前にカーネル dump の照合
-//!   （`ensure_no_listener_conflict`）を通すため、同じ受け口の新規公開は `AlreadyExists` で断られる。不完全に
-//!   すると 1 件の取り残しで状態ルートの `-p` をすべて断つ。新しい `reserve` の呼び出し元を足すときもこの照合を必須とする
-//! - 不完全の印はプロセスごとの値で、他プロセスへ伝えない（共有ファイルにも載せない）。予約は DNAT の投入前に共有
-//!   ファイルへ書くため、共有ファイルがカーネルより遅れることは無い。印が表すのは「このプロセスが記録と照合しきれ
-//!   なかった」ことで、判定は記録だけで決まる。したがって `PortRegistry` を持つプロセスは、ストアを開いた後・最初の
-//!   `reserve` より前に、自分の予約表でそれぞれ本関数を 1 回呼ぶ。記録を直した後は各プロセスが組み直し直す
-//!   （再起動を含む）。呼び出し側（#3074・#3075）は `unknown_port_holders`・`broken`・`conflicts` を構造化ログに出す
+//!   `PortRegistryRebuild::unknown_port_holders` に数えるだけで不完全にもしない。残った DNAT は `fandhe_net_*`
+//!   テーブルの静的なルールで、`PortRegistry::reserve` の製品の呼び出し元（attach・attach 後の公開）はどれも直前に
+//!   カーネル dump の照合（`ensure_no_listener_conflict`）を通すため、同じ受け口の新規公開は `AlreadyExists` で断られる。
+//!   不完全にすると 1 件の取り残しで状態ルートの `-p` をすべて断つ。新しい `reserve` の呼び出し元を足すときもこの照合を必須とする
+//! - 不完全の印はプロセスごとの値で、他プロセスへ伝えない（共有ファイルにも載せない）。判定は記録だけで決まるため、
+//!   `PortRegistry` を持つプロセスは、ストアを開いた後・最初の `reserve` より前に、自分の予約表でそれぞれ本関数を
+//!   1 回呼ぶ。記録を直した後は各プロセスが組み直し直す（再起動を含む）。呼び出し側（#3074・#3075）は
+//!   `unknown_port_holders`・`broken`・`conflicts` を構造化ログに出す
 //! - 本関数を呼ばない限り効果は無い（`PortRegistry::new()` の既定は未印のまま）
 //!
-//! ## 組み直す前の `reserve` の扱い（NET-3・REPAIR-4・#3477。#3433 の残りの採否）
+//! ## 組み直す前の `reserve` の扱い（NET-3・REPAIR-4）
 //! - 状態での拒否は opt-in の構築口で採る。`PortRegistry::awaiting_rebuild()` /
 //!   `PortRegistry::with_shared_file_awaiting_rebuild()` で作った予約表は、本関数を 1 回通る（完全・不完全・`Err` の
 //!   いずれでも。不完全なら印が拒否を続ける）まで、受け口を伴う `reserve` を `FailedPrecondition` で断る。
 //!   結線する #3074・#3075 はこの構築口を使う（未結線。REPAIR-3）
-//! - 型での拒否（組み直し済みの証跡を引数に取る）と既定（`new()`・`with_shared_file()`）の待ち状態化は採らない。
-//!   公開関数の署名が広く変わり、plugin-cri の現行の本番経路が止まるため。再評価は #3074・#3075 の結線後
-//! - 印の共有ファイルへの記録（形式 v2）は採らない。待ち状態のプロセスは自分で組み直すまで通らないため、
-//!   他プロセスの判定を引き継ぐ必要が無い。判断と再評価の条件は `docs/design/network-wiring.md`
-//!   「Issue #3477 の実装メモ」
+//! - 型での拒否と既定（`new()`・`with_shared_file()`）の待ち状態化、印の共有ファイルへの記録（形式 v2）は採らない。
+//!   判断と再評価の条件は `docs/design/network-wiring.md`「Issue #3477 の実装メモ」
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -230,9 +219,9 @@ fn settled_realized(guard: &NetworkLockGuard<'_>) -> Result<RealizedRecord, NetE
 /// `realized` の世代（boot ID・network namespace）が現在と一致することを確かめる。
 ///
 /// nft のテーブルハンドルは再起動や namespace の再作成後に同じ数値が再利用されうるため、世代を確認できない
-/// 記録のハンドルは使わない（DELRULE 等の前に `FailedPrecondition` で断る。NET-3・SEC-1・#3068）。
+/// 記録のハンドルは使わない（DELRULE 等の前に `FailedPrecondition` で断る。NET-3・SEC-1）。
 /// `delete_recorded_with` には適用しない（再起動後の残骸の回収を妨げないため。所有はトークンで証明する）。
-/// boot ID が違う記録の detach は、ハンドルを使わない別の入口（`detach_member_after_reboot_with`。#3412）が受ける。
+/// boot ID が違う記録の detach は、ハンドルを使わない別の入口（`detach_member_after_reboot_with`）が受ける。
 fn check_generation(realized: &RealizedRecord, now: &HostGeneration) -> Result<(), NetError> {
     if realized.generation() != now {
         return Err(precondition(
@@ -588,7 +577,7 @@ where
     }
 }
 
-/// 記録だけから、メンバー 1 件を切り離す本体（OS 非依存。カーネル操作は `run` で差し替える。NET-1・NET-6・REPAIR-4・#3347）。
+/// 記録だけから、メンバー 1 件を切り離す本体（OS 非依存。カーネル操作は `run` で差し替える。NET-1・NET-6・REPAIR-4）。
 ///
 /// 再起動後は生きた `AttachedContainer` を持てない。`members/<id>` から請求書（`FailedAttachClaim`）を合成し、
 /// `run` が既存の回収（DNAT ルール → host veth → netns の pin。所有はトークン・bridge への所属・pin の三者照合で
@@ -608,7 +597,7 @@ where
 /// `run` が失敗したらメンバー記録を残して [`RecordedError::Op`] を返す（請求書は保存しない。記録自体が回収の
 /// 入力で、再実行は冪等に収束する）。成功したのに予約の解放・記録の削除に失敗したときは [`RecordedError::Uncommitted`]
 /// （記録は残るので、再実行で収束する）。
-/// 記録に pin の識別子が無い旧形式は、pin が無ければ回収済み、残っていれば `Unknown` の取り残しで手動回収になる。
+/// 記録に pin の識別子が無い場合は、pin が無ければ回収済み、残っていれば `Unknown` の取り残しで手動回収になる。
 // 実機の呼び出し（公開ラッパー）は Linux 限定。他 OS では試験だけが使う。
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn detach_member_recorded_with<E, F>(
@@ -919,12 +908,12 @@ fn check_member_owned(
     }
 }
 
-/// 記録から、メンバーの公開を [`PublishedPort`] として復元する（dump は使わない。再起動後の経路。NET-3・#3068）。
+/// 記録から、メンバーの公開を [`PublishedPort`] として復元する（dump は使わない。再起動後の経路。NET-3）。
 ///
 /// 読み取りだけなので共有ロックのガードでもよい。未完了の操作が残るネットワーク・`realized` の無いネットワーク・
 /// 記録に無いメンバーは `FailedPrecondition` / `NotFound`。公開の無いメンバーは空の列を返す。復元した値は
 /// 記録したテーブルハンドルを束縛しており、`unpublish_port_recorded_with` が解除の前に生きたテーブルと照合する。
-/// 墓標（ルールの削除を確かめ済みで予約が残る公開。#3343）は含めない（`restore_unpublished_ports_recorded`）。
+/// 墓標（ルールの削除を確かめ済みで予約が残る公開）は含めない（`restore_unpublished_ports_recorded`）。
 pub(crate) fn restore_published_ports_recorded(
     host: &HostGeneration,
     guard: &NetworkLockGuard<'_>,
@@ -969,7 +958,7 @@ fn restore_with(
     Ok(pick(rec, &realized))
 }
 
-/// 公開 1 件を記録つきで個別に解除する本体（OS 非依存。カーネル操作は呼び出し側が渡す。NET-3・SEC-1・#3068・#3343）。
+/// 公開 1 件を記録つきで個別に解除する本体（OS 非依存。カーネル操作は呼び出し側が渡す。NET-3・SEC-1）。
 ///
 /// 手順: 排他ロックと未完了の操作が無いことを確かめる → `published` が当該メンバーの記録の 1 件と完全に一致する
 /// こと（受け口・rule handle・テーブルハンドル・ネットワーク・トークン）を照合する → 生きたテーブルのハンドルと
@@ -989,7 +978,7 @@ fn restore_with(
 /// 以外で失敗すれば記録と予約を保つ。印が無い ENOENT は成功扱いにしない。記録に当該の公開が無い値は、解除済みを示す
 /// 永続記録が無いので受け付けず、DELRULE も予約の解放も行わない（予約は `delete_network` まで保持する）。
 /// `registry` が空（再起動直後で `rebuild_port_registry_recorded` を呼んでいない）なら予約の解放は 0 件で成功する
-/// （組み直した予約表なら、記録した公開の予約を 1 件解放する。#3362）。
+/// （組み直した予約表なら、記録した公開の予約を 1 件解放する）。
 // 理由: 世代・ガード・メンバー・公開・予約表に、カーネル操作の 3 本の注入（照会・一括削除・1 本削除）と記録の書き込みを
 // 足した形で、まとめる型を作ると借用の寿命が呼び出し側へ漏れるため引数で受ける。
 #[allow(clippy::too_many_arguments)]
@@ -1148,10 +1137,10 @@ impl PortRegistryRebuild {
     }
 }
 
-/// 記録から、再起動後の `PortRegistry` を組み直す（NET-3・REPAIR-4・#3362。方針はモジュール doc）。
+/// 記録から、再起動後の `PortRegistry` を組み直す（NET-3・REPAIR-4。方針はモジュール doc）。
 ///
 /// `global` は共有・排他のどちらでもよい（各ネットワークは共有ロックで順に読む）。どの失敗経路でも、`Err` を返す前に
-/// `registry` へ不完全の印を立てる。組み直し待ち（`PortRegistry::awaiting_rebuild`。#3477）の予約表は、
+/// `registry` へ不完全の印を立てる。組み直し待ち（`PortRegistry::awaiting_rebuild`）の予約表は、
 /// どの結果でも待ちが解ける（不完全なら印が拒否を続ける）。読めないネットワークがあっても、他のネットワークの登録は続ける。
 pub fn rebuild_port_registry_recorded(
     global: &GlobalLockGuard<'_>,
@@ -1372,10 +1361,10 @@ mod linux {
     /// コンテナを接続して `members/<id>` に記録する（`attach_container` の記録つき版）。
     ///
     /// IPAM は記録から組み直すため、呼び出し側は `StaticIpam` を持たない。`ports` は呼び出し側の予約表
-    /// （公開の記録は #3068）。`CAP_NET_ADMIN`・`CAP_SYS_ADMIN` は呼び出し側の責務。
+    /// （公開の記録は `members/<id>` に載る）。`CAP_NET_ADMIN`・`CAP_SYS_ADMIN` は呼び出し側の責務。
     ///
     /// 成功した attach の後で、起動済みの DNS ヘルパー（`dns-helper` の記録があるとき）へ `Reload` を送り、`Loaded` を
-    /// 2 秒まで待つ（NET-5・D11・D15・#3071）。ack が来なければ [`RecordedError::DnsNotLoaded`] で失敗にする。
+    /// 2 秒まで待つ（NET-5・D11・D15）。ack が来なければ [`RecordedError::DnsNotLoaded`] で失敗にする。
     /// この失敗ではメンバー記録を消さない（呼び出し側が返された値で `detach_container_recorded` を呼べる）。
     // 理由: 非記録版 `attach_container` と同じく、netlink の 2 本のソケット・ロードガード・要求 ID・仕様・DNS・
     // ポート予約表・期限は別の所有者のもので、まとめる型を作ると借用の寿命が呼び出し側へ漏れるため引数で受ける。
@@ -1489,7 +1478,7 @@ mod linux {
         })
     }
 
-    /// ホストの再起動（boot ID の違い）をまたいで、記録だけからメンバー 1 件を切り離す（NET-1・NET-3・SEC-1・REPAIR-4・#3412）。
+    /// ホストの再起動（boot ID の違い）をまたいで、記録だけからメンバー 1 件を切り離す（NET-1・NET-3・SEC-1・REPAIR-4）。
     ///
     /// カーネル資源は消さない（照会だけ。DELRULE も送らない）。前の boot の資源が今の boot に無いと確かめられた
     /// ときだけ、残った pin・ポート予約・メンバー記録を片付ける。boot ID が同じ記録、カーネルに資源が残る場合、
@@ -1894,7 +1883,7 @@ mod tests {
         );
     }
 
-    /// NET-5・#3071・#3531: 名前を使わない ID どうしの大文字小文字だけの衝突は従来どおり受け付ける。
+    /// NET-5: 名前を使わない ID どうしの大文字小文字だけの衝突は受け付ける。
     #[test]
     fn net5_3531_attach_allows_case_only_id_collision_without_names() {
         let t = Tmp::new("dnsname-idcase");
@@ -3737,7 +3726,7 @@ mod tests {
         PortPublish::new(PortProtocol::Tcp, Ipv4Addr::new(192, 0, 2, 10), 9090, 81).unwrap()
     }
 
-    /// 墓標のみのメンバー（ルールは回収済み）でも detach でき、請求書にルールを載せず記録を落とす（#3347・#3343）。
+    /// 墓標のみのメンバー（ルールは回収済み）でも detach でき、請求書にルールを載せず記録を落とす。
     #[test]
     fn net1_3347_detach_member_with_tombstone_only_has_no_rules() {
         let t = Tmp::new("member-detach-tomb-only");
@@ -3763,7 +3752,7 @@ mod tests {
         assert_eq!(reg.len(), 0);
     }
 
-    /// Active と墓標が混在するメンバーは、Active のルールだけを請求書に載せる（#3347・#3343）。
+    /// Active と墓標が混在するメンバーは、Active のルールだけを請求書に載せる。
     #[test]
     fn net1_3347_detach_member_with_active_and_tombstone_claims_only_active() {
         let t = Tmp::new("member-detach-mixed");
@@ -4055,7 +4044,7 @@ mod tests {
         reg.reserve(&name(), &c2(), &[web_publish()]).unwrap();
     }
 
-    /// NET-3・#3343・#3362: 墓標（ルールは消えたが予約が残る公開）も登録し、墓標の解除で予約が解放される。
+    /// NET-3: 墓標（ルールは消えたが予約が残る公開）も登録し、墓標の解除で予約が解放される。
     #[test]
     fn net3_3362_rebuild_registers_tombstone() {
         let t = Tmp::new("rebuild-tomb");
@@ -4201,7 +4190,7 @@ mod tests {
         assert!(report.is_complete() && !reg.is_incomplete());
     }
 
-    /// NET-3・NET-1・#3285・#3362: ルールの一覧を持つ回収待ちの請求書の受け口を、請求書の endpoint の持ち主で登録する。
+    /// NET-3・NET-1: ルールの一覧を持つ回収待ちの請求書の受け口を、請求書の endpoint の持ち主で登録する。
     #[test]
     fn net3_3362_rebuild_registers_claimed_rules() {
         let t = Tmp::new("rebuild-claim");

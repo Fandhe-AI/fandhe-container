@@ -1,4 +1,4 @@
-//! attach 済みコンテナ 1 件だけの切り離し（NET-1・NET-3・NET-4・REPAIR-5・SEC-1・#3062）。
+//! attach 済みコンテナ 1 件だけの切り離し（NET-1・NET-3・NET-4・REPAIR-5・SEC-1）。
 //!
 //! `delete_network` はネットワーク全体を一括で解放するが、共有ネットワークでは他のコンテナを残したまま
 //! 1 件だけを外す必要がある（CRI の `NetworkPlugin::detach` の attach 済みの分岐、stack / CLI の
@@ -22,22 +22,23 @@
 //! 返し、カーネル操作を始めた後の失敗では [`ContainerDetachError::reclaim_claim`] の請求書を返す。
 //! 請求書は `reclaim_failed_attach` で回収できる（同じ記録形式）。ハンドルは手放して請求書に一本化する
 //! （同じプロセスでの再試行も、再起動後の回収も、回収の 1 経路に収束させる）。DNAT ルールが残りうる公開は、
-//! テーブルハンドルとルールハンドルを請求書（v2）に載せる（#3285。下記の契約）。
+//! テーブルハンドルとルールハンドルを請求書（v2）に載せる（下記の契約）。
 //!
 //! # 契約・未実装範囲（REPAIR-3）
 //!
-//! - 期限（REPAIR-5・#3258）: [`detach_container`] の `timeout` は切り離し全体の 1 つの期限で、各カーネル要求は
+//! - 期限（REPAIR-5）: [`detach_container`] の `timeout` は切り離し全体の 1 つの期限で、各カーネル要求は
 //!   その残り時間で打ち切る。切れたら以降のカーネル要求（公開の解除・veth の削除）は出さず、取り残しを
 //!   `Present` で報告して fail-closed にする（アドレスと予約は保持）。判定と送信の間に切れた場合は送信側が
 //!   `Timeout` を返し、既存の経路で `Unknown` になる。pin の解除と IPAM の解放は netlink 要求ではないため対象外
-//! - DNAT ルールのハンドル（#3285・NET-1・NET-6）: 解除に失敗して残りうる（`Present`・`Unknown`）公開のうち、
+//! - DNAT ルールのハンドル（NET-1・NET-6）: 解除に失敗して残りうる（`Present`・`Unknown`）公開のうち、
 //!   テーブルハンドルを持つもの（期限切れで要求を送らなかったものを含む）を請求書へ載せる。回収側は、テーブルの
 //!   所有と実体の同一性（ハンドルの一致）を確かめてからハンドル指定で消す。`Removed`・`StaleHandles`・
-//!   公開時のテーブルハンドルを束縛していない公開（解除の失敗時に生きたテーブルのハンドルで埋めることはしない）、テーブルハンドルが公開間で食い違う場合は載せず、quarantine と手動回収に委ねる
+//!   公開時のテーブルハンドルを束縛していない公開（解除の失敗時に生きたテーブルのハンドルで埋めることはしない）、
+//!   テーブルハンドルが公開間で食い違う場合は載せず、quarantine と手動回収に委ねる
 //! - アドレスと受け口の予約は、DNAT ルールが残りうる間は解放しない（quarantine。解放は `delete_network`）。
 //!   ルールの残存が確定しているか不明かは [`NetworkDeleteReport::leftover`] の状態で区別する
-//! - メンバー記録（`members/<id>`）の削除は #3067、公開ハンドルとテーブルハンドルの記録は #3068（`network::recorded`）、
-//!   DNS ヘルパーの参照カウントは #3070。IPAM はメモリ上の状態で、永続化は #3075。公開のテーブルハンドルが生きたものと
+//! - メンバー記録（`members/<id>`）の削除と、公開ハンドル・テーブルハンドルの記録は `network::recorded` の責務で、
+//!   本関数は触れない。IPAM はメモリ上の状態で、永続化は #3075。公開のテーブルハンドルが生きたものと
 //!   食い違う（テーブルが作り直された）場合、公開の解除は DELRULE を送らず [`UnpublishRules::StaleHandles`] で断り、
 //!   本関数はその公開を `Unknown` の取り残し（quarantine）として報告する
 
@@ -403,7 +404,7 @@ pub(crate) fn detach_container_with<O: DeleteOps>(
 /// `publish_container_ports` で得たハンドル（attach 時の公開は `container.published_ports`）。他のコンテナの
 /// 資源・bridge・専用テーブルには触れない。`CAP_NET_ADMIN` と pin の解除に必要な `CAP_SYS_ADMIN` は
 /// 呼び出し側の責務で、本 crate は権限を上げない。`timeout` は切り離し全体の 1 つの期限で、各カーネル要求は
-/// その残り時間で打ち切る（REPAIR-5・#3258。モジュール doc の期限）。
+/// その残り時間で打ち切る（REPAIR-5。モジュール doc の期限）。
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn detach_container(

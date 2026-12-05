@@ -1,4 +1,4 @@
-//! ホストの再起動（boot ID の違い）をまたぐ、記録だけからの detach の本体（NET-1・NET-3・SEC-1・REPAIR-4・#3412）。
+//! ホストの再起動（boot ID の違い）をまたぐ、記録だけからの detach の本体（NET-1・NET-3・SEC-1・REPAIR-4）。
 //!
 //! 役割: 通常の `detach_member_recorded_with` は、記録の世代（boot ID と network namespace）が現在と違うと断る
 //! （nft のルールハンドルが別の boot のテーブルで再利用されうるため）。再起動後に残るメンバー記録・アドレス・

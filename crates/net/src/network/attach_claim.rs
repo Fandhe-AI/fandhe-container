@@ -1,4 +1,4 @@
-//! attach の巻き戻しで取り残した資源の回収用の請求書（NET-1・REPAIR-5・#2681）。
+//! attach の巻き戻しで取り残した資源の回収用の請求書（NET-1・REPAIR-5）。
 //!
 //! `attach_container` が失敗して `ContainerAttachError::rollback` の `leftover` が残ったとき、その資源が
 //! 「この接続が作ったもの」だと後から証明するための情報（ネットワーク名・bridge の所有トークン・endpoint）を
@@ -7,7 +7,7 @@
 //! 再起動後は `network::reclaim_failed_attach`（Linux のみ）が所有を確かめてから回収する。
 //! 置き場所・排他は呼び出し側の責務（`docs/design/network-reclaim-persistence.md`）。
 //!
-//! # 記録の版（#3285）
+//! # 記録の版
 //!
 //! - v1: 資源のフラグ（veth・netns の pin・quarantine）だけ。DNAT ルールを持たない請求書は常に v1 で符号化し、
 //!   保存済みの v1 を復号して再び符号化してもバイト単位で同じになる（内容照合の削除・比較交換を壊さない）。
@@ -16,10 +16,10 @@
 //!   公開の個別解除が失敗して DNAT ルールが残りうるときだけ載り、再起動後も `reclaim_failed_attach` が
 //!   テーブルの所有と実体の同一性を確かめてからハンドル指定で消す。旧バイナリは v2 を版の不一致として拒否する
 //!   （fail-closed。v2 から v1 への引き戻しは非対応）。
-//! - attach の巻き戻し（`from_error`）の請求書は常に v1（#3413・NET-1・NET-3）。投入が成功すれば attach は
-//!   `Ok` で、巻き戻す後段の手順が無い。結果不明の投入は `NftApplyFailure` がハンドルを持たず、記録の無い
-//!   経路はテーブルハンドルも持たない（`ClaimedRules` はテーブルハンドルが必須）。世代を証明できない
-//!   ハンドルで DELRULE を送ると別のルールを消しうるため、自動回収はせず quarantine と手動回収に倒す。
+//! - attach の巻き戻し（`from_error`）の請求書は常に v1（NET-1・NET-3）。投入が成功すれば attach は `Ok` で
+//!   巻き戻す後段が無く、結果不明の投入は `NftApplyFailure` がハンドルを持たず、記録の無い経路もテーブル
+//!   ハンドルを持たない（`ClaimedRules` はテーブルハンドルが必須）。世代を証明できないハンドルで DELRULE を
+//!   送ると別のルールを消しうるため、自動回収はせず quarantine と手動回収に倒す。
 //!
 //! 記録は信頼しない入力として扱い、最終的な所有の判定はカーネル側の別名（`host_owner_token`）と
 //! master の一致で行う。netns の pin の置き場は記録に載せず、呼び出し側の固定設定から受ける。
@@ -75,9 +75,9 @@ fn decode_table_handle(v: &str) -> Result<NftTableHandle, NetError> {
 /// netns の pin の実体の識別子（作成時の `st_dev`・`st_ino` と、プロセス内で単調増加する作成の連番）。
 ///
 /// 請求書がどの接続世代の pin を指すかを固定する。inode 番号は解除後に再利用されうるため、連番を併せて持ち、
-/// 同じ endpoint・置き場に作り直された新しい pin を古い請求書で解除しないために使う（NET-1・#2681）。
+/// 同じ endpoint・置き場に作り直された新しい pin を古い請求書で解除しないために使う（NET-1）。
 /// 連番は現在時刻（ns）を下限に単調増加するため、再起動をまたいでも別世代と衝突しない。再起動後は、
-/// 置き場の `.owned/<endpoint>` に永続化した所有記録（#2824）と照合し、一致して初めて解除される。
+/// 置き場の `.owned/<endpoint>` に永続化した所有記録と照合し、一致して初めて解除される。
 /// 所有記録の無い旧い請求書の pin は照合できず、解除自体が拒否される（手動回収）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PinIdentity {
@@ -171,12 +171,12 @@ impl FailedAttachClaim {
         })
     }
 
-    /// 単体の切り離し（`detach_container`）の取り残しから請求書を組む（NET-1・NET-3・#3062）。
+    /// 単体の切り離し（`detach_container`）の取り残しから請求書を組む（NET-1・NET-3）。
     ///
     /// 世代は veth の所有トークン `host_token` の末尾 `/g/<世代>` から取る（入力検証で `host_token_is_for` を
     /// 通した値だけを渡す）。取れない・3 つのフラグがすべて偽なら `None`（`from_record` が資源なしの記録を
     /// 拒否する規則と揃える）。`pin` は `netns` のときだけ持つ。`rules` があれば DNAT ルールが残りうるので
-    /// `quarantine` を真にする（#3285）。
+    /// `quarantine` を真にする。
     // 呼び出し元の `detach_container_with` は OS 非依存だが、実機の呼び出しは Linux 限定。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_detach(

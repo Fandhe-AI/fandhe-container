@@ -1,21 +1,18 @@
-//! ユーザー定義ネットワークの統合 API（`create_network` / `attach_container` / `delete_network`）を通しで使う
-//! 3 経路疎通の実機前提結合試験と、作成・接続・削除の所要時間計測（NET-1・NET-4・TASK-139.5・#318・MS-8）。
+//! ユーザー定義ネットワークの統合 API（`create_network` / `attach_container` / `delete_network`）だけで組んだ状態での 3
+//! 経路疎通と所要時間計測の実機前提結合試験（NET-1・NET-4・TASK-139.5・MS-8）。ルール単位の検証は
+//! `nftables_paths_privileged`（TASK-138.4）が担う。
 //!
-//! NET-1 の期待「同一 bridge 上のコンテナ間・ホスト⇔コンテナ間・ポート公開経由の 3 経路すべてで疎通する」を、
-//! link やルールを手組みせず統合 API だけで組み上げた状態で実カーネルに照合する。ルール単位の検証は
-//! `nftables_paths_privileged`（TASK-138.4）が担い、本テストは統合 API の組み合わせが成立することを確かめる。
-//!
-//! - (a) 同一 bridge 上のコンテナ間: c1 -> c2
-//! - (b) ホスト -> コンテナ: テストプロセス（ホスト役）が bridge アドレスから c1 へ
-//! - (c) ポート公開（DNAT）: ホスト自身が非ループバックの外側アドレス `10.214.1.1:18080`（UDP）へ送る通信が
-//!   OUTPUT フック（`LocalOut`）の DNAT で c1 の `9080` へ届く（PoC-15 も同じ経路で計測している）
-//!
-//! root と util-linux の `unshare` / `nsenter` / `mount` が必要な実機前提テストのため `harness = false` の
-//! 独自 `main` で動かし、`--ignored`（3 経路疎通）または `--measure`（所要時間計測）を付けたときだけ実行する
-//! （未指定時は「ignored」を出力して成功終了する分離であり、CI 通過のための弱体化ではない。`AGENTS.md`
-//! 「実機前提テスト」節）。非 Linux では対象外（skip ではなく OS 非該当）。
-//!
-//! # トポロジー
+//! - 前提: root と util-linux の `unshare` / `nsenter` / `mount`。`harness = false` の独自 `main` で、`--ignored`（3 経路疎通）
+//!   ・`--measure`・`--hold` のいずれかを付けたときだけ実行する（未指定時は「ignored」
+//!   を出力して成功終了する分離で、CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux
+//!   は対象外。待ちは `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、前提を満たさなければ skip
+//!   せず失敗する
+//! - 流れ: ランチャ（host netns・root）が 0700 の一時ディレクトリを作り `unshare --net --mount -- <exe> --inner ...`
+//!   の子を起動する。inner は `create_network` -> `attach_container` x2（c1 はポート公開つき）-> 照合 -> `delete_network`。
+//!   コンテナ側の待受・送信は `nsenter --net=<pin> -- <exe> --child <addr>` の子が行う（`setns` の直呼びは `sys` 外の unsafe
+//!   になる）
+//! - 経路: (a) c1 -> c2 (b) ホスト -> c1 (c) ホストが外側アドレス `10.214.1.1:18080`（UDP）へ送ると OUTPUT フック（`LocalOut`）の
+//!   DNAT で c1 の `9080` へ届く
 //!
 //! ```text
 //! c1 (10.214.0.2/24, 公開 udp 18080 -> 9080)   c2 (10.214.0.3/24)      netns は attach_container が作成・pin
@@ -25,62 +22,21 @@
 //!    | veth fcox0 (10.214.1.1/24) <-> fcox1       外側アドレス用。両端とも同じ netns に残して up
 //! ```
 //!
-//! # 流れ
-//!
-//! - ランチャ（host netns・root）: 0700 の一時ディレクトリを作り、`unshare --net --mount -- <exe> --inner ...` で
-//!   新しい netns・mount namespace の子を起動して終了コードを引き継ぐ。終了後に一時ディレクトリを消す
-//!   （`network_attach_privileged` のランチャを踏襲）
-//! - inner（新 netns・新 mount namespace の中）: `/` を rprivate にして tmpfs を載せ、`lo` と外側アドレスを用意する。
-//!   `create_network` -> `attach_container` x2（c1 はポート公開つき）-> 3 経路の照合 -> `delete_network` の順
-//! - コンテナ側の待受・送信は `nsenter --net=<pin> -- <exe> --child <addr>` の子プロセスが行う
-//!   （`setns` を直接呼ぶと `sys` 外の unsafe になるため使わない）。stdin / stdout の行プロトコル
-//!   （`listen` / `recv` / `send`）は `nftables_paths_privileged` を踏襲し、送信ごとに別ソケットを保持して
-//!   送信元ポートの重複（conntrack エントリ再利用による誤判定）を検査する
-//!
-//! # 対象外の経路
-//!
-//! external netns から PREROUTING を通る DNAT は検証しない（PREROUTING 側のルール単位の検証は
-//! `nftables_paths_privileged` が行う）。`--hold` / `--measure` の経路は外向き通信を扱わない。
-//!
-//! # 経路 (d)（コンテナ発の外向き通信。`--ignored` のみ。NET-1・NET-11・#3348）
+//! - 経路 (d)（`--ignored` のみ。NET-11）: c1 発の外向き通信が masquerade で送信元 `10.214.2.1` に変わり `C1_ADDR`
+//!   のままでないこと。実機での実行は #1626 で未実施
 //!
 //! ```text
 //! c1 (10.214.0.2) -> bridge -> host（隔離 netns。ip_forward=1）-- fcex0 (10.214.2.1) <-> fcex1 (10.214.2.2) -- 外部 netns
 //! ```
 //!
-//! `create_network` が投入する masquerade（#3073）により、外部 netns の受信側が見る送信元 IP が出口の
-//! `10.214.2.1` に変わり、`C1_ADDR` のままではないことを確かめる。外部 netns は `unshare --net -- <exe> --ext-child`
-//! の子で、10.214.0.0/24 への戻り経路を持たない。`ip_forward` は隔離を確かめた後の inner の netns だけで 1 にする
-//! （netns ごとの値で host へは及ばない）。経路 (a)（出口が bridge のため変換しない）が除外 `oifname != bridge` の
-//! 陰性対照になる。実機（root）での実行は #1626（人間担当）で未実施。
-//!
-//! # 所要時間計測（`--measure --trials N --warmup W`）
-//!
-//! 1 試行は `create_network` -> `attach_container`（ポート公開なし）-> `delete_network` の 3 操作で、各 API 呼び出しの
-//! 前後を `Instant` で計る。1 操作 1 行の JSONL を stdout へ出す。数値と固定文字列だけを出力し、エラー文言や
-//! アドレスは載せない。集計と TASK-140 向けの JSON 化は `scripts/bench/net_setup_timing.sh` が行う。
-//! `N` は 1..=200、`W` は 0..=20 に上限検証する（範囲外は即失敗）。
-//!
-//! 待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。前提（root・
-//! 外部コマンド）を満たさない場合は skip せず失敗する。実機（root）での実行結果は TASK-140 で人間が記録する。
-//!
-//! # トポロジーの保持（`--hold --max-secs N`。NET-2・NET-3・TASK-140 準備・#1881）
-//!
-//! TASK-140（#319）の iperf3 や 1 バイト TCP 往復（`tcp_rtt_probe`）を流す間、トポロジーを保持する入口。
-//! `create_network` -> `attach_container` x2（c1 は TCP 公開 `10.214.1.1:18080 -> 9080` と `:15201 -> 5201`、
-//! c2 は公開なし）の後、準備完了を stdout に 1 行の JSON（`event: "ready"`。`inner_pid`・`host_netns`・
-//! `mount_ns`・各コンテナの `addr`・`pin`・`netns`・`publishes`）で出し、stdin の `release` 行・EOF・`N` 秒の
-//! 期限（1..=3600。必須）のいずれかまで保持して `delete_network` と取り残し確認を行い、
-//! `event: "released"` の行を出して終了する。stdout は JSON 行専用で、診断は stderr。
-//!
-//! 隔離: 計測と同じ `unshare --net --mount` の新規 netns の中で保持する。bridge・veth・nft テーブルは新規 netns、
-//! pin は private な mount namespace の tmpfs にあるため、期限・シグナル・ランチャや親スクリプトの死亡の
-//! どれでもプロセスの終了で netns ごとカーネルが回収し、ホストの link・nft・mount に何も残らない
-//! （シグナルハンドラを持たず `sys` 外の unsafe を作らない）。pin はホストの mount namespace から見えないため、
-//! 計測プロセスは `nsenter --net=/proc/<inner_pid>/root<pin>`（出力の `netns`）で入る。
-//! 制約（出力の `method` にも書く）: コンテナ役は `nsenter` で入った任意のプロセスで製品の起動経路を通らず、
-//! masquerade 経由の外向き通信は未検証、ホスト役は実ホストでなく隔離 netns。値は暫定（`provisional`）で NET-2・NET-3 の
-//! 判定には使わない。詳細は `docs/design/net-tcp-rtt-bench.md`。
+//! - `--measure --trials N --warmup W`: 作成・接続・削除の 1 試行を `Instant` で計り、1 操作 1 行の JSONL を出す。`N` は 1..=200、
+//!   `W` は 0..=20（範囲外は即失敗）。集計は `scripts/bench/net_setup_timing.sh`、実機の結果は TASK-140（#319）で記録する
+//! - `--hold --max-secs N`（NET-2・NET-3）: iperf3 や `tcp_rtt_probe` を流す間トポロジーを保持する。準備完了を JSON 1
+//!   行（`event: "ready"`）で出し、stdin の `release` 行・EOF・`N` 秒（1..=3600。必須）のいずれかまで保持して
+//!   `event: "released"` を出す。stdout は JSON 行専用、診断は stderr。期限・シグナル・親の死亡のどれでもプロセス終了で
+//!   netns ごとカーネルが回収する（シグナルハンドラを持たず `sys` 外の unsafe を作らない）。masquerade
+//!   経由の外向き通信は未検証で、値は暫定（`provisional`）のため NET-2・NET-3 の判定には使わない。詳細は
+//!   `docs/design/net-tcp-rtt-bench.md`
 
 #[path = "support/exclusive_dir.rs"]
 mod exclusive_dir;

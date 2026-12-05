@@ -1,75 +1,29 @@
-//! コンテナ接続（netns 作成・pin、veth 作成、bridge 接続、peer の netns 移動）の実機結合試験
-//! （NET-1・TASK-139.2.1・#847・MS-8）。
-//!
-//! root と util-linux の `unshare` / `nsenter` / `mount` が必要な実機前提テストのため `harness = false` の
-//! 独自 `main` で動かし、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了
-//! する分離であり、CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux では
-//! 対象外（skip ではなく OS 非該当）。
-//!
-//! # 流れ
-//! - ランチャ（host netns・root）: 0700 の一時ディレクトリを作り、`unshare --net --mount -- <exe> --inner` で
-//!   新しい netns・mount namespace の子を起動して終了コードを引き継ぐ。終了後に一時ディレクトリを消す
-//! - 子（新 netns・新 mount namespace の中）: `/` を rprivate にし、一時ディレクトリへ tmpfs を載せる
-//!   （bind マウントと pin ファイルを host へ漏らさない）→ `create_network` で bridge を作る →
-//!   `attach_container` を実行し、(1) host 側 veth の `IFLA_MASTER` が bridge の ifindex と一致し `IFF_UP`、
-//!   (2) peer 側が子の netns から消えている、(3) pin パスの inode が保持 fd の netns と一致し子の netns と
-//!   別、(4) `nsenter --net=<pin>` 越しの `/proc/net/dev` に `eth0` が現れ、veth 作成時の peer 名は無い（改名。#3061）、を具体値で照合する。
-//!   続けて host 側 veth 名を事前に作っておき `AlreadyExists` で失敗させ、pin ファイルが消え、事前作成の
-//!   veth が残ることでロールバック（他者のリソースを消さない）を確認する
-//!
-//! ポート公開付きの接続（c3）では、`nft list table` に DNAT が 2 件入ることに続けて、公開の個別解除
-//! （`unpublish_container_port`。echo 応答のハンドル指定。NET-3・#2839）で 2 件が消え予約が空になること、
-//! 同じ受け口を再び公開できる（`publish_container_ports`）ことを具体値で照合する。
-//!
-//! 公開の個別解除の後に、コンテナ単体の切り離し（`detach_container`。NET-1・NET-3・#3062）を確かめる。c11 と c12
-//! （それぞれ TCP 公開つき）を接続して c11 だけを外し、veth が `NotFound`・pin が消え・DNAT が c12 の 2 件だけになり、
-//! c12 の veth が bridge に属して up のまま・IPAM と予約に c12 だけが残ることを具体値で照合する。続けて同じ
-//! 受け口で再び接続でき、両方を外すと元の状態に戻る。実機（root）での実行は #1626（人間担当）で未実行。
-//!
-//! `delete_network` の前に、attach の取り残しの回収（`reclaim_failed_attach`。#2681）を確かめる。c4 を接続し、
-//! 請求書の記録の復号から回収して veth が `NotFound`・pin が消えること（2 回目も成功する冪等性）と、別名のない他者の veth は
-//! 請求書に載っても消えないことを具体値で照合する。
-//!
-//! さらに、作った本人のプロセスが終わった後の回収（プロセスをまたぐ回収。NET-1・REPAIR-3・#2906）を確かめる。
-//! 子プロセス（`--attach-child`）に自前のネットワーク `atx` を作らせて endpoint c8 を接続させ、請求書の記録を
-//! 受けた直後に SIGKILL で終わらせる（デストラクタを走らせず、veth・pin・所有記録 `.owned/c8` が残る状態。実際の
-//! 巻き戻し失敗の取り残しと残る資源は近いが、attach 成功後のプロセス終了で模すだけの場面）。別プロセス（`--reclaim-child`。メモリ上の所有記録を持たない）が請求書から
-//! `reclaim_failed_attach` を呼び、veth と pin が回収されること（S1。冪等性を含む）と、同じ endpoint に作り直された
-//! 新しい pin は古い請求書では外れないこと（S2）を具体値で照合する。子モードは inner が直接起動した場合しか
-//! 動かない（親 pid・名前空間のガードで拒否する）。実機（root）での実行は #1626（人間担当）。
-//!
-//! 本物の巻き戻しの失敗による取り残しは、試験用 feature `attach-fault-test-support` の故障注入
-//! （`attach_container_with_fault_for_test`。NET-1・REPAIR-3・#2971。feature が外れていると `--ignored` は名指しで失敗する）で作る。
-//! S3: `SetUp` で失敗し veth 削除・unpin も失敗 → 別名つき・bridge 接続済みの veth と pin が残り、請求書
-//! （pin の識別子つき）から別プロセスが `XRECLAIM ok removed=2 leftover=0` で回収する（冪等）。
-//! S4: `SetOwnerToken` で失敗し veth 削除も失敗 → 別名の無い veth は所有を証明できず、回収は
-//! `XRECLAIM err step=DeleteVeth removed=0 leftover=1` で拒否して veth を残す（試験が後始末する）。
-//! IPAM 払い出し後の段（NET-1・REPAIR-3・#3040）も確かめる。
-//! S5: ポート公開（8093）つきの c13 が `DefaultRoute` で失敗し veth 削除・unpin も失敗 → veth・pin・所有記録に加え
-//! アドレスとポート予約が残り（`leftover` の末尾が `Address`・請求書は `quarantine=1`）、別プロセスの回収は
-//! カーネル側の veth と pin だけを消して quarantine（アドレス・予約）は解放しない。解放は `delete_network` が行う。
-//! S6: ポート公開（8094）つきの c14 が `AddAddress` で失敗し巻き戻しは成功 → veth・pin が消え、アドレスと予約は
-//! 即時に解放され、DNAT は投入されない。S5 の quarantine は `delete_network` の前後で保持と解放を照合する。
+//! コンテナ接続（netns 作成・pin、veth 作成、bridge 接続、peer の netns 移動）の実機結合試験（NET-1・TASK-139.2.1・MS-8）。
 //! 実機（root）での実行は #1626（人間担当）で未実行。
 //!
-//! 続けて netns の事前作成（`create_container_netns`。#2675・CRI-2）→ 接続（`attach_prepared_container`。c6）と、
-//! 作成 → 解放（`release_container_netns`。c7。pin が消える）を確かめる。
-//!
-//! 最後に `delete_network`（TASK-139.4・#317）で c1・c3・c6 を渡してネットワークを削除し、bridge・host 側 veth が
-//! `NotFound`、`nft list table` の失敗、pin ファイルの消滅、IPAM・ポート予約が空であることを具体値で照合する
-//! （渡していない c2 の事前作成 veth は IPAM に無く、削除の対象外）。続けて空の `containers` での再実行が成功する（冪等）。
-//!
-//! veth の作成通知（`NLM_F_ECHO`。Issue #3205）も確かめる。専用の名前の veth を echo 付きで作り、`decode_created_veth` の
-//! host / peer の ifindex が実カーネルの link と一致することを照合する（v6.2 以上。それより前は通知なしで、
-//! `attach_container` は名前引きの戻し経路で成功する）。成功行は `veth_echo=index` / `veth_echo=fallback` の 2 通り。
-//! 実機（root）での実行は #1626（人間担当）で未実行。
-//!
-//! 待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。前提（root・
-//! 外部コマンド）を満たさない場合は skip せず失敗する。
-//!
-//! `create_network` が `ResolveIndex` で失敗する場合は所有トークンの付与・読み戻しが実カーネルで通っていない
-//! 疑いとして名指しで失敗する。作成時の `IFLA_IFALIAS` はカーネルが反映しなかったため、作成後の
-//! `RTM_SETLINK` で付ける方式に直した（Issue #1925。実機での再確認は `bridge_owner_token_privileged`）。
+//! - 前提: root と util-linux の `unshare` / `nsenter` / `mount`。`harness = false` の独自 `main` で、`-- --ignored`
+//!   を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離で、CI
+//!   通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux は対象外。待ちは
+//!   `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、前提（root・外部コマンド）を満たさなければ
+//!   skip せず失敗する
+//! - ランチャ（host netns・root）が 0700 の一時ディレクトリを作り `unshare --net --mount -- <exe> --inner` の子を起動する。
+//!   子は `/` を rprivate にして tmpfs を載せ、`create_network` で bridge を作る
+//! - `attach_container`: host 側 veth の `IFLA_MASTER` が bridge の ifindex と一致し `IFF_UP`、peer 側が子の netns から消え、pin の inode
+//!   が保持 fd の netns と一致し子の netns と別、`nsenter --net=<pin>` 越しの `/proc/net/dev` に `eth0` が現れる。host 側 veth
+//!   名を事前に作って `AlreadyExists` で失敗させ、pin が消え事前作成の veth が残ること（他者のリソースを消さない）
+//!   も確認する
+//! - ポート公開付き（c3）: DNAT が 2 件入り、`unpublish_container_port`（NET-3）で 2 件が消えて予約が空になり、
+//!   同じ受け口を再び公開できる。`detach_container`（NET-1・NET-3）は c11 だけを外し、c12 の公開・veth・IPAM・予約が残る
+//! - `reclaim_failed_attach`: c4 を請求書の記録の復号から回収でき（2 回目も成功）、別名のない他者の veth は消えない。
+//!   プロセスをまたぐ回収（NET-1・REPAIR-3）: 子（`--attach-child`）が c8 を接続して SIGKILL で終わり、
+//!   別プロセス（`--reclaim-child`）が回収する（S1）。作り直された新しい pin は古い請求書では外れない（S2）
+//! - 巻き戻しの失敗は試験用 feature `attach-fault-test-support` の故障注入で作る。S3〜S6 は `fault_scenarios` の doc を参照
+//! - `delete_network`（TASK-139.4）: c1・c3・c6 を渡して削除し、bridge・veth が `NotFound`、pin が消え、
+//!   IPAM・予約が空になる（渡していない c2 は対象外）。空の `containers` での再実行も成功する
+//! - veth の作成通知（`NLM_F_ECHO`）: `decode_created_veth` の ifindex が実カーネルと一致する（v6.2 以上。
+//!   それより前は名前引きの戻し経路で成功）
+//! - `create_network` が `ResolveIndex` で失敗する場合は、
+//!   所有トークンの付与・読み戻しが実カーネルで通っていない疑いとして名指しで失敗する
 
 #[path = "support/exclusive_dir.rs"]
 mod exclusive_dir;
@@ -213,7 +167,7 @@ mod linux {
             .env(DIR_ENV, &dir)
             .spawn()
             .expect("spawn unshare --net --mount");
-        // inner は、プロセスをまたぐ回収の確認（#2906）で子プロセスの起動・待ち・終了の回収を数回行うため、従来の 6 倍から広げる。
+        // inner は、プロセスをまたぐ回収の確認で子プロセスの起動・待ち・終了の回収を数回行うため、期限を `timeout()` の 10 倍にする。
         let deadline = Instant::now() + timeout() * 10;
         let code = loop {
             match child.try_wait().expect("wait inner") {
@@ -680,18 +634,18 @@ mod linux {
         ))
     }
 
-    /// 故障注入（`attach_container_with_fault_for_test`）で巻き戻しも失敗させて取り残しを作り、別プロセス
-    /// （`--reclaim-child`）が請求書から回収するかを実カーネルで照合する（NET-1・REPAIR-3・#2971）。
-    /// S3/S4 の故障点は IPAM 払い出し前の段。S5/S6 は払い出し後の段で、S5 が残した quarantine（アドレス・予約）は
-    /// 戻り値の endpoint として返し、呼び出し側が `delete_network` の前後で保持と解放を照合する
-    /// （最後の「IPAM・予約が空」の照合を崩さない順序。#3040）。
-    /// - S3: `SetUp` で失敗し veth 削除・unpin も失敗 → veth（別名あり・bridge 接続済み）と pin が残り、
-    ///   請求書（pin の識別子つき）から回収されて冪等に成功する
-    /// - S4: `SetOwnerToken` で失敗し veth 削除も失敗 → 別名の無い veth が残り、所有を証明できないため回収は
-    ///   `DeleteVeth` で拒否して veth を残す（試験が自分で後始末する）
-    /// - S5: ポート公開つきで `DefaultRoute` に失敗し veth 削除・unpin も失敗 → veth・pin に加えアドレスと予約が残る。
-    ///   回収はカーネル側だけで quarantine は解放しない（c13 を返す）
-    /// - S6: ポート公開つきで `AddAddress` に失敗し巻き戻しは成功 → 資源・アドレス・予約がすべて解放される
+    /// 故障注入（`attach_container_with_fault_for_test`）で巻き戻しも失敗させて取り残しを作り、
+    /// 別プロセス（`--reclaim-child`）が請求書から回収するかを実カーネルで照合する（NET-1・REPAIR-3）。
+    /// S3/S4 の故障点は IPAM 払い出し前、S5/S6 は払い出し後。S5 の quarantine（アドレス・予約）は戻り値の endpoint
+    /// として返し、`delete_network` の前後で保持と解放を照合する。
+    /// - S3: `SetUp` で失敗し veth 削除・unpin も失敗 → veth（別名あり・bridge 接続済み）と pin が残り、請求書（pin
+    ///   の識別子つき）から冪等に回収される
+    /// - S4: `SetOwnerToken` で失敗し veth 削除も失敗 → 別名の無い veth は所有を証明できず、回収は `DeleteVeth` で拒否して
+    ///   veth を残す（試験が後始末する）
+    /// - S5: ポート公開つきの c13 が `DefaultRoute` で失敗し veth 削除・unpin も失敗 →
+    ///   veth・pin・所有記録に加えアドレスと予約が残る。回収はカーネル側だけで quarantine は解放しない
+    /// - S6: ポート公開つきの c14 が `AddAddress` で失敗し巻き戻しは成功 → 資源・アドレス・予約が即時に解放され、
+    ///   DNAT は投入されない
     #[cfg(feature = "attach-fault-test-support")]
     fn fault_scenarios(
         route: &NetlinkRouteSocket,
@@ -1469,7 +1423,7 @@ mod linux {
         link_state(&route, names5.host().as_str())
             .map_err(|_| fail("a foreign veth must not be deleted by the reclaim"))?;
 
-        // --- プロセスをまたぐ回収（NET-1・REPAIR-3・#2906）。実機（root）での実行は #1626（人間担当）で未実行 ---
+        // --- プロセスをまたぐ回収（NET-1・REPAIR-3） ---
         // S1: 別プロセスが接続して SIGKILL で終わった後に残る veth・pin・所有記録を、さらに別のプロセスが回収する。
         let line = spawn_until_line_then_kill("--attach-child", ATTACH_CHILD_PREFIX)?;
         let attach_hex = field(&line, "attach_claim")?.to_owned();

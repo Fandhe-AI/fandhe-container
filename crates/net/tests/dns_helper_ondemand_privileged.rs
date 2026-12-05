@@ -1,38 +1,28 @@
-//! DNS ヘルパーのオンデマンド起動・終了を実ネットワーク（bridge・gateway:53）上で確かめる実機結合試験
-//! （NET-7・TASK-144.2・#330・MS-8。停止後の再参加の段は #1883・#2042）。
+//! DNS ヘルパーのオンデマンド起動・終了を実ネットワーク（bridge・gateway:53）
+//! 上で確かめる実機結合試験（NET-7・TASK-144.2・MS-8）。
 //!
-//! 参照カウント本体（`dns_helper::refcount::DnsHelperRefCounts`。TASK-144.1・#329）はユニットテスト（偽ランチャ）と
-//! ループバックの `dns_helper_process` で検証済みで、本テストは「コンテナ参加で実プロセスが起動し、最後の
-//! コンテナ停止で終了して痕跡（子プロセス・待受ソケット・応答）が残らない」ことを 1 回の実行で通して確かめる。
-//! 実機での 5 回実証とレポートは TASK-145（人間担当）が本テストで行う。
+//! 参照カウント本体（`dns_helper::refcount::DnsHelperRefCounts`。TASK-144.1）は偽ランチャのユニットテストとループバックの
+//! `dns_helper_process` で検証済み。本テストは、
+//! コンテナ参加で実プロセスが起動し最後の停止で終了して痕跡（子プロセス・待受ソケット・応答）
+//! が残らないことを 1 回で通す。実機での 5 回実証は TASK-145（人間担当）が行う。
 //!
-//! root と util-linux の `unshare` / `nsenter` / `mount` が必要な実機前提テストのため `harness = false` の
-//! 独自 `main` で動かし、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了
-//! する分離であり、CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux では対象外。
-//!
-//! # ライフサイクルの対応づけ
-//! net crate にコンテナのライフサイクルは無いため、次のように対応づける。
-//! - 「コンテナ参加」= `attach_container` に続けて `DnsHelperRefCounts::join`
-//! - 「コンテナ停止」= `DnsHelperRefCounts::leave`
-//! - ネットワークの片付け = 全 leave の後に `delete_network`
-//!
-//! ヘルパーは `spawn_dns_helper` を直接呼ばず、必ず `DnsHelperRefCounts<ProcessLauncher>` 経由で起動・停止する。
-//!
-//! # 流れ
-//! - ランチャ（host netns・root）: 0700 の一時ディレクトリを作り、`unshare --net --mount -- <exe> --inner` で
-//!   子を起動して終了コードを引き継ぐ
-//! - 子（新 netns・新 mount namespace。ネットワーク用 netns にあたる）: `create_network` の後、c1 参加で
-//!   `Started`、c2 参加で `Joined`（pid 不変）、c1 離脱で `Remaining`、c2 離脱で `Stopped` を確かめる。
-//!   終了後は (1) `is_running` / `members` / `bound_addr` の状態、(2) 自分の子で `--listen` を持つプロセスが 0 件、
-//!   (3) `/proc/self/net/udp` に gateway:53 の待受が 0 件、(4) コンテナ netns からの正常クエリに応答が無いこと、を
-//!   具体値で確認する
-//! - 続けて同じ c1 が再参加し（停止でエントリは消えているので `Restarted` ではなく `Started`）、停止前と別 pid の
-//!   ヘルパーがちょうど 1 件・待受ちょうど 1 件で再起動して同じ NOTIMP の応答を返し、c1 の離脱でもう一度
-//!   `Stopped`（0 件・応答なし）になることを確かめる。#331（TASK-145）の条件 1（停止後に残らない）と
-//!   条件 2（再参加で再起動する）の証跡が、1 回の実行の成功行に出る
-//!
-//! 待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。前提を満たさない
-//! 場合は skip せず失敗する。
+//! - 前提: root と util-linux の `unshare` / `nsenter` / `mount`。`harness = false` の独自 `main` で、`-- --ignored`
+//!   を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離で、CI
+//!   通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux は対象外。待ちは
+//!   `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、前提（root・外部コマンド）を満たさなければ
+//!   skip せず失敗する
+//! - 対応づけ（net crate にコンテナのライフサイクルは無い）: 参加 = `attach_container` + `DnsHelperRefCounts::join`、停止 =
+//!   `DnsHelperRefCounts::leave`、全 leave の後に `delete_network`。ヘルパーは `spawn_dns_helper` を直接呼ばず
+//!   `DnsHelperRefCounts<ProcessLauncher>` 経由で起動・停止する
+//! - ランチャ（host netns・root）: 0700 の一時ディレクトリを作り、`unshare --net --mount -- <exe> --inner`
+//!   で子を起動して終了コードを引き継ぐ
+//! - 子（新 netns・新 mount namespace）: `create_network` の後、c1 参加で `Started`、c2 参加で `Joined`（pid 不変）、c1 離脱で
+//!   `Remaining`、c2 離脱で `Stopped`。停止後は `is_running` / `members` / `bound_addr` の状態、自分の子で `--listen`
+//!   を持つプロセスが 0 件、`/proc/self/net/udp` に gateway:53 の待受が 0 件、コンテナ netns
+//!   からの正常クエリに応答が無いことを具体値で確認する
+//! - 続けて同じ c1 が再参加し（`Restarted` ではなく `Started`）、別 pid のヘルパーがちょうど 1 件・待受ちょうど 1
+//!   件で再起動して同じ NOTIMP を返し、離脱でもう一度 `Stopped` になる。TASK-145 の条件 1（停止後に残らない）と条件
+//!   2（再参加で再起動する）の証跡になる
 
 #[path = "support/exclusive_dir.rs"]
 mod exclusive_dir;

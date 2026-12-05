@@ -1,28 +1,23 @@
-//! 軽量運用（`NameResolution::StaticHosts`）の bridge ネットワークで、`--dns` の値が `resolv.conf` の
-//! `nameserver` へ直接書かれ、コンテナからの名前解決クエリが指定サーバーへ直接到達することの実機結合試験
-//! （NET-8・NET-12・TASK-146.3・#337・TASK-185・MS-8。書き込み側は TASK-146.2・#336 の `apply_static_dns`）。
+//! 軽量運用（`NameResolution::StaticHosts`）の bridge ネットワークで、`--dns` の値が `resolv.conf` の `nameserver` へ直接書かれ、
+//! コンテナからの名前解決クエリが指定サーバーへ直接到達することの実機結合試験（NET-8・NET-12・TASK-146.3・TASK-185・MS-8。
+//! 書き込み側は TASK-146.2 の `apply_static_dns`）。
 //!
-//! root と util-linux の `setsid` / `unshare` / `nsenter` / `mount` が必要な実機前提テストのため `harness = false` の
-//! 独自 `main` で動かし、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了
-//! する分離であり、CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux では対象外。
-//!
-//! # 流れ
+//! - 前提: root と util-linux の `setsid` / `unshare` / `nsenter` / `mount`。`harness = false` の独自 `main` で、`-- --ignored`
+//!   を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離で、CI
+//!   通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux は対象外。待ちは
+//!   `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、前提（root・外部コマンド）を満たさなければ
+//!   skip せず失敗する
 //! - ランチャ（host netns・root）: 0700 の一時ディレクトリを作り、`unshare --net --mount -- <exe> --inner` で子を起動する
-//! - 子: `/` を rprivate にして tmpfs を載せ、軽量運用の `create_network` で c1 を `attach_container` する。
-//!   `join_network` が `HelperDisabled` で gateway:53 の UDP 待受が 0 件であることを確かめる。bridge に secondary
-//!   アドレス（gateway と別）を付与してそこへ偽 DNS サーバー（クエリログ付き UDP）を待ち受けさせ、`apply_static_dns` で
-//!   書いた `resolv.conf` を `nsenter --net=<c1 の pin> unshare --mount -- sh -c ...`（/etc/resolv.conf へ bind mount）経由で <exe> --probe が読む stub resolver にクエリを送らせる。
-//!   サーバー側のクエリログ（送信元 = c1 のアドレス・QNAME・QTYPE）と、gateway:53 のデコイが受信 0 件であることで
-//!   「指定サーバーへ直接届いた」ことを照合する
-//!
-//! probe は getaddrinfo を使わない（ホストの nsswitch が `resolve` / `mdns` 等を経由して `resolv.conf` を無視し、
-//! ホストの resolver へクエリが漏れ得るため）。`resolv.conf` の先頭 `nameserver` へ手組みの A クエリを直接送る。
-//!
-//! probe は生成した `resolv.conf` を c1 側の mount namespace で `/etc/resolv.conf` へ bind mount し、固定パス
-//! `/etc/resolv.conf` を読む（コンテナ内から見える配置で使えることの検証）。
-//!
-//! 待ちはすべて `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。前提（root・外部コマンド）を
-//! 満たさない場合は skip せず失敗する。
+//! - 子: `/` を rprivate にして tmpfs を載せ、軽量運用の `create_network` で c1 を `attach_container` する。`join_network` が
+//!   `HelperDisabled` で gateway:53 の UDP 待受が 0 件であることを確かめる
+//! - bridge に secondary アドレス（gateway と別）を付けて偽 DNS サーバー（クエリログ付き UDP）を待ち受けさせ、
+//!   `apply_static_dns` で書いた `resolv.conf` を `nsenter --net=<c1 の pin> unshare --mount -- sh -c ...`（/etc/resolv.conf へ bind mount）
+//!   経由で `<exe> --probe` が読む stub resolver にクエリを送らせる。サーバー側のクエリログ（送信元 = c1
+//!   のアドレス・QNAME・QTYPE）と、gateway:53 のデコイが受信 0 件であることで「指定サーバーへ直接届いた」
+//!   ことを照合する
+//! - probe は `getaddrinfo` を使わない（ホストの nsswitch が `resolve` / `mdns` 等を経由して `resolv.conf` を無視し、ホストの
+//!   resolver へ漏れ得るため）。`resolv.conf` の先頭 `nameserver` へ手組みの A クエリを直接送り、固定パス `/etc/resolv.conf`
+//!   を読む（コンテナ内から見える配置で使えることの検証）
 
 #[path = "support/exclusive_dir.rs"]
 mod exclusive_dir;
@@ -765,10 +760,9 @@ mod linux {
         let pin_arg = format!("--net={pin}");
         let qname = probe_qname();
         let want = ANSWER_IP.to_string();
-        // コンテナ側の /etc/resolv.conf として使える状態かを検証するため、c1 の netns に入ったうえで
-        // 使い捨ての mount namespace を作り、生成した resolv.conf を /etc/resolv.conf へ bind mount して
-        // から probe に固定パス /etc/resolv.conf を読ませる（mount は host へ伝播しない）。
-        // 値はシェル文字列へ連結せず位置引数（$1..$4）で渡す。
+        // コンテナ側の /etc/resolv.conf として使える状態かを検証するため、c1 の netns に入ったうえで使い捨ての mount
+        // namespace を作り、生成した resolv.conf を /etc/resolv.conf へ bind mount してから probe に固定パス /etc/resolv.conf
+        // を読ませる（mount は host へ伝播しない）。値はシェル文字列へ連結せず位置引数（$1..$4）で渡す。
         let script = "mount --make-rprivate / && mount --bind \"$1\" /etc/resolv.conf \
              && exec \"$2\" --probe /etc/resolv.conf \"$3\" \"$4\"";
         let out = run_cmd(

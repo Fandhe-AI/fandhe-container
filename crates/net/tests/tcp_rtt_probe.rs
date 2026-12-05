@@ -1,28 +1,23 @@
-//! 1 バイト TCP 往復の p50・p99 計測プログラム（NET-3・NET-2・TASK-140 準備・#1881）。
+//! 1 バイト TCP 往復の p50・p99 計測プログラム（NET-3・NET-2・TASK-140 準備）。
 //!
-//! TASK-140（#319。人間担当）の条件 3「1 バイト TCP 往復の p50・p99」を測るための、std のみの小さな計測器。
-//! `network_paths_privileged --hold`（トポロジーの保持入口）が用意した netns の中で、`nsenter --net=<pin>`
-//! 越しに本実行ファイルを起動して使う（呼び出し元は #1882 の計測スクリプトまたは人間の手動実行）。
-//! root も特権も要らず、loopback だけで 3 OS の既定のテスト集合で自己試験が走る（REPAIR-12）。
+//! TASK-140（#319。人間担当）の条件 3「1 バイト TCP 往復の p50・p99」を測る std のみの小さな計測器。
+//! `network_paths_privileged --hold` が用意した netns の中で `nsenter --net=<pin>` 越しに起動して使う。root も特権も要らず、
+//! loopback だけで 3 OS の既定のテスト集合で自己試験が走る（REPAIR-12）。
 //!
-//! # モード
-//!
-//! - `--serve <ip:port>`: bind して `{"tcp_rtt_probe":"listening","addr":"..."}` を 1 行出し、接続を 1 本だけ
-//!   期限つきで受け、受けた 1 バイトをそのまま返し続ける。EOF で `served` 行を出して終了する
-//! - `--client <ip:port> [--rounds N] [--warmup W]`: 接続して W 回のウォームアップの後 N 回を計り、
-//!   結果を 1 行 JSON（`schema` = `fandhe-container.tcp-rtt/v1`、単位 us）で出す
-//! - 先頭が上記以外（引数なし・`--no-capture`〔旧綴り `--nocapture` も同じ〕・試験名フィルタ等）: loopback の自己試験（成功行 `tcp_rtt_probe: self-test passed (NET-3)`）
-//!
-//! # 契約
-//!
-//! - 両端とも `TCP_NODELAY`。1 往復 = 1 バイト送信から同じ 1 バイトの受信まで。返ったバイトの不一致は失敗
-//! - 百分位は nearest-rank（`rank = ceil(p * n / 100)`、整数演算）
+//! - `--serve <ip:port>`: bind して `{"tcp_rtt_probe":"listening","addr":"..."}` を 1 行出し、接続を 1 本だけ期限つきで受け、受けた
+//!   1 バイトをそのまま返し続ける。EOF で `served` 行を出して終了する
+//! - `--client <ip:port> [--rounds N] [--warmup W]`: 接続して W 回のウォームアップの後 N 回を計り、結果を 1 行 JSON（`schema` =
+//!   `fandhe-container.tcp-rtt/v1`、単位 us）で出す
+//! - 先頭が上記以外（引数なし・`--no-capture`〔`--nocapture` も同じ〕・試験名フィルタ等）: loopback の自己試験（成功行
+//!   `tcp_rtt_probe: self-test passed (NET-3)`）
+//! - 契約: 両端とも `TCP_NODELAY`。1 往復 = 1 バイト送信から同じ 1 バイトの受信まで。返ったバイトの不一致は失敗。
+//!   百分位は nearest-rank（`rank = ceil(p * n / 100)`、整数演算）
 //! - `--rounds` は 1..=100000（既定 10000）、`--warmup` は 0..=10000（既定 100）。上限検証してから確保する
-//! - 接続・accept・各往復に期限（`FANDHE_CONTAINER_TEST_TIMEOUT_SECS`、既定 10 秒）を置き、
-//!   クライアントは全体も `期限 x 30` で打ち切る（REPAIR-5）
+//! - 接続・accept・各往復に `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）の期限を置き、クライアントは全体も `期限 x 30`
+//!   で打ち切る（REPAIR-5）
 //! - 失敗は stderr に `{"tcp_rtt_probe":"error","code":"...","message":"..."}`。終了コードは引数誤り 2、他 1
-//! - 値は暫定値（`provisional: true`）。計測の場所（隔離 netns・コンテナ役が製品の起動経路を通らない等）の
-//!   制約は `docs/design/net-tcp-rtt-bench.md` と保持入口の `method` を参照
+//! - 値は暫定（`provisional: true`）。計測の場所（隔離 netns・コンテナ役が製品の起動経路を通らない等）の制約は
+//!   `docs/design/net-tcp-rtt-bench.md` と保持入口の `method` を参照
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
@@ -383,7 +378,7 @@ fn is_probe_mode(args: &[String]) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // probe モードは先頭が `--serve` / `--client` のときだけ。それ以外（Cargo が足す `--no-capture`（旧綴り `--nocapture` も）・
+    // probe モードは先頭が `--serve` / `--client` のときだけ。それ以外（Cargo が足す `--no-capture`（`--nocapture` も）・
     // `--ignored`・試験名フィルタ等）は無視して自己試験を実行する（兄弟の dns_helper_process と同じ）。
     // `--list`（libtest 互換の列挙）は列挙する試験名が無いので何も出さず成功する。
     if args.iter().any(|a| a == "--list") {

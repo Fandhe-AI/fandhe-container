@@ -1,16 +1,14 @@
-//! nftables DNAT（payload・cmp・immediate・nat expr と NEWRULE / DELRULE）の実機前提結合試験
-//! （NET-11・TASK-138.3・#311・MS-8）。
+//! nftables DNAT（payload・cmp・immediate・nat expr と NEWRULE / DELRULE）の実機前提結合試験（NET-11・TASK-138.3・MS-8）。
 //!
-//! external 相当の netns から router 相当の netns の外側アドレス宛てに送った UDP が、router の
-//! PREROUTING（nat base chain）に投入した DNAT ルールで container 相当の netns へ転送されること
-//! （AC1）と、投入したルールをハンドル指定の DELRULE で削除でき、削除後は転送されなくなること（AC2）を
-//! 実カーネルで照合する。ローカル配送のトラフィックでは代用しない。
+//! external 相当の netns から router 相当の netns の外側アドレス宛てに送った UDP が、router の PREROUTING（nat base chain）の
+//! DNAT ルールで container 相当の netns へ転送されること（AC1）と、ハンドル指定の DELRULE
+//! で削除でき削除後は転送されなくなること（AC2）を実カーネルで照合する。ローカル配送では代用しない。
 //!
-//! root が必要な実機前提テストのため `harness = false` の独自 `main` で動かし、`-- --ignored` を
-//! 付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離であり、CI 通過のための
-//! 弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux では対象外（skip ではなく OS 非該当）。
-//!
-//! # トポロジー
+//! - 前提: root。`harness = false` の独自 `main` で、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」
+//!   を出力して成功終了する分離で、CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux
+//!   は対象外。待ちは `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、
+//!   前提（root・`unshare`・カーネルモジュール）を満たさなければ skip せず失敗する。ip_forward・nft ルール・veth
+//!   は隔離 netns の中に閉じ host の設定は変えない
 //!
 //! ```text
 //! container (10.211.1.2/24, default via 10.211.1.1, udp 9080 で待受)
@@ -21,32 +19,18 @@
 //! external  (10.211.2.2/24)
 //! ```
 //!
-//! `sudo <exe> --ignored` で起動したランチャ（host netns の root プロセス）は、ネットワーク操作を一切
-//! せず、自身で `unshare --net -- <exe> --router` を起動して新規 netns を作る。router はその新規 netns
-//! の中のプロセスで、container と external は router から `unshare --net -- <exe> --child <role>` で起動する子（stdin/stdout の行
-//! プロトコルで操作）。external は送信ごとに新しいソケットを bind して子の終了まで保持し、送信元ポートが
-//! 既存の保持ソケットと異なることを確かめてから送る。router も 3 回の送信元ポートが互いに異なることと、
-//! 受信側が見た送信元ポートが送信したポートと一致することを照合する。同じ送信元ポートが再利用されると
-//! 既存の conntrack エントリ（例: 3 で DNAT 済みのエントリ）が適用され、5 の判定が偽陽性・偽陰性になるため。
-//! 照合の順序は次のとおり。
-//!
-//! 1. 投入前: router 自身の待受ソケットに届く（送信元 10.211.2.2）
-//! 2. 1 バッチで table / chain / rule を投入する
-//! 3. 投入後: container の待受ソケットに届く（送信元は変換されず 10.211.2.2）
-//! 4. ハンドル指定の DELRULE で削除する
-//! 5. 削除後: 再び router 自身の待受ソケットに届く
-//! 6. 同じハンドルをもう一度削除すると ENOENT（ハンドルで個別のルールを指している証拠）
-//!
-//! ip_forward・nft ルール・veth はすべて隔離 netns の中に閉じ、host の設定は変えない。待ちはすべて
-//! `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。前提（root・`unshare`・
-//! カーネルモジュール）を満たさない場合は skip せず失敗する。
-//!
-//! # ルールハンドルの前提
-//!
-//! ルールは `RuleCreate::build_echo`（`NLM_F_ECHO`）で投入し、ACK 判定が回収した echo 応答のハンドル
-//! （`NftBatchAck::rule_handle`。NET-3・#2839）で削除する。あわせて kernel のテーブルごとの採番
-//! （`nf_tables_alloc_handle` が `++table->hgenerator`）の想定どおり、新規テーブルへ chain → rule の順で
-//! 作ったルールのハンドルが [`EXPECTED_RULE_HANDLE`] に一致することを照合する（外れたら名指しして失敗する）。
+//! - 構成: ランチャ（host netns の root）は `sudo <exe> --ignored` で `unshare --net -- <exe> --router` の新規 netns を作るだけ。
+//!   container と external は router から `unshare --net -- <exe> --child <role>` で起動する子（stdin/stdout の行プロトコル）
+//! - 送信ごとに新しいソケットを bind して子の終了まで保持し、送信元ポートが互いに異なることを確かめる。
+//!   同じ送信元ポートが再利用されると既存の conntrack エントリ（例: 3 で DNAT 済み）が適用され、5
+//!   の判定が偽陽性・偽陰性になるため
+//! - 照合: 1. 投入前は router 自身の待受に届く（送信元 10.211.2.2）。2. 1 バッチで table / chain / rule を投入。3. 投入後は
+//!   container の待受に届く（送信元は変換されず 10.211.2.2）。4. ハンドル指定の DELRULE で削除。5. 削除後は再び router
+//!   自身の待受に届く。6. 同じハンドルをもう一度削除すると ENOENT（ハンドルで個別のルールを指している証拠）
+//! - ルールハンドル: `RuleCreate::build_echo`（`NLM_F_ECHO`）で投入し、echo 応答のハンドル（`NftBatchAck::rule_handle`。NET-3）
+//!   で削除する。kernel のテーブルごとの採番（`nf_tables_alloc_handle` が `++table->hgenerator`）の想定どおり、
+//!   新規テーブルへ chain → rule の順で作ったルールのハンドルが [`EXPECTED_RULE_HANDLE`]
+//!   に一致することを照合する（外れたら名指しして失敗する）
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
@@ -282,7 +266,7 @@ mod linux {
     }
 
     fn child_inner(role: &str) -> Result<(), NetError> {
-        // `--child` は直接起動できてしまうため、操作前に隔離を確認する（P0・fail-closed）。
+        // `--child` は直接起動できてしまうため、操作前に隔離を確認する（fail-closed）。
         ensure_isolated_netns()?;
         let (dev, addr, default_gw) = match role {
             "container" => (CN, CONTAINER_ADDR, Some(ROUTER_INNER_ADDR)),
@@ -326,10 +310,9 @@ mod linux {
         } else {
             None
         };
-        // 送信に使ったソケットは子プロセス終了まで保持する。close すると次の bind(0) が同じ
-        // 送信元ポートを再利用し得て、既存 conntrack エントリが適用され配送先判定を誤らせるため。
-        // std の `UdpSocket::bind` は SO_REUSEADDR を立てないので保持中のポートは再割り当てされないが、
-        // その不変条件を送信前に明示的に検査する（偽の照合を fail-closed で弾く）。
+        // 送信用ソケットは子プロセス終了まで保持する。close すると次の bind(0) が同じ送信元ポートを再利用し得て、
+        // 既存 conntrack エントリが配送先判定を誤らせるため。保持中のポートは再割り当てされないが、
+        // その不変条件を送信前に検査する（偽の照合を fail-closed で弾く）。
         let mut held_senders: Vec<(u16, UdpSocket)> = Vec::new();
         say("configured");
         while let Some(cmd) = read_line() {

@@ -1,26 +1,23 @@
-//! 記録つき合成（`network::recorded`）の create → attach → detach → delete の通しの実機結合試験
-//! （NET-1・NET-7・REPAIR-12・#3348）。
+//! 記録つき合成（`network::recorded`）の create → attach → detach → delete の通しの実機結合試験（NET-1・NET-7・REPAIR-12）。
 //!
-//! root と util-linux の `unshare --net --mount`、`ip`、`nft` が必要な実機前提テストのため `harness = false` の
-//! 独自 `main` で動かし、`-- --ignored` を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離であり、
-//! CI 通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux では対象外。
-//! 実機（root）での実行は未実施（人間担当。#1626 に足す）。
+//! `network_publish_record_privileged` は公開ハンドルが対象で、途中でテーブルを作り直すため detach / delete まで進まない。
+//! 本試験は作り直さずに通し、各段で記録（`realized`・`members`・意図記録・`pending-reclaim`）
+//! と実体（bridge・veth・pin・テーブル handle・所有トークン）の一致を具体値で照合する。
 //!
-//! `network_publish_record_privileged`（#3068）は公開ハンドルが対象で、途中でテーブルを作り直すため detach / delete まで
-//! 進まない。本試験は作り直さずに最後まで通し、各段で記録（`realized`・`members`・意図記録・`pending-reclaim`）と
-//! 実体（bridge・veth・pin・テーブル handle・所有トークン）が一致することを具体値で照合する。
-//!
-//! # 流れ（子は `unshare --net --mount` の新しい netns・mount namespace の中）
+//! - 前提: root と util-linux の `unshare --net --mount`、`ip`、`nft`。`harness = false` の独自 `main` で、`-- --ignored`
+//!   を付けたときだけ実行する（未指定時は「ignored」を出力して成功終了する分離で、CI
+//!   通過のための弱体化ではない。`AGENTS.md`「実機前提テスト」節）。非 Linux は対象外。待ちは
+//!   `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切り（REPAIR-5）、前提を満たさなければ skip せず失敗する。
+//!   実機（root）での実行は未実施（人間担当。#1626 に足す）
+//! - 子は新しい netns・mount namespace の中。各段の照合の前にストアを開き直し、
+//!   記録がディスクで確定していることを確かめる
 //! - create: `realized` が確定し意図記録が無い。トークン・テーブル handle・userdata・gateway・subnet が実体と一致する
-//! - attach（c1 は TCP 公開つき、c2）: `members` の endpoint・address・token が結果と一致し、host 側 veth が
-//!   bridge に属して up、pin が存在し、意図記録が無い。IPAM を記録から組み直すと使用中の件数が一致する
-//! - detach c1: c1 の記録・veth・pin・DNAT が消え、c2 は残る（`detach_sibling=kept`）。detach c2 で `members` が空になる
-//! - delete: `realized` が消え、bridge とテーブルが `NotFound`、`pending-reclaim` が空
-//!
-//! 各段の照合の前にストアを開き直し、記録がディスクで確定していることを確かめる。待ちは
-//! `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。前提を満たさない場合は skip せず失敗する。
-//! `/tmp` 配下の flock が systemd-tmpfiles の aging と競合しうる点は
-//! `docs/design/measurements/production-launcher-tmpfiles-flock.md` を参照（間欠失敗したときの追跡先）。
+//! - attach（c1 は TCP 公開つき、c2）: `members` の endpoint・address・token が結果と一致し、host 側 veth が bridge に属して up、
+//!   pin が存在し、意図記録が無い。IPAM を記録から組み直すと使用中の件数が一致する
+//! - detach c1: c1 の記録・veth・pin・DNAT が消え c2 は残る（`detach_sibling=kept`）。detach c2 で `members` が空になる。delete:
+//!   `realized` が消え、bridge とテーブルが `NotFound`、`pending-reclaim` が空
+//! - `/tmp` 配下の flock が systemd-tmpfiles の aging と競合しうる点は `docs/design/measurements/production-launcher-tmpfiles-flock.md`
+//!   を参照（間欠失敗したときの追跡先）
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

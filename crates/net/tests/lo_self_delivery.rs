@@ -1,32 +1,27 @@
-//! 非特権の netns で `lo` の up 前後の自己宛て UDP 配送を照合する実機前提テスト
-//! （NET-2・NET-11・REPAIR-5・REPAIR-7・REPAIR-12・TASK-140 追補・#2077・MS-8）。
+//! 非特権の netns で `lo` の up 前後の自己宛て UDP
+//! 配送を照合する実機前提テスト（NET-2・NET-11・REPAIR-5・REPAIR-7・REPAIR-12・TASK-140 追補・MS-8）。
 //!
-//! #1927 では、新しい netns の `lo` が down のままだと、自分の非ループバックアドレス宛ての UDP が
-//! 届かず受信が期限切れになった。PR #2056 は root 前提の `nftables_paths_privileged` で `lo` を up にして
-//! 直したが、実機では未検証（root での再実行は #319）。本試験はその場面を root なしで照合する。
+//! 新しい netns の `lo` が down のままだと、自分の非ループバックアドレス宛ての UDP が届かず受信が期限切れになる。
+//! root 前提の `nftables_paths_privileged` は `lo` を up にして避けているが実機では未検証（root での再実行は #319）。
+//! 本試験はその場面を root なしで照合する。
 //!
-//! # 流れ
+//! - 前提: 非特権 user namespace（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` がない環境）と util-linux の `unshare`。root
+//!   は不要。Linux のみ。前提を満たさなければ skip せず失敗する。待ちは `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）
+//!   で期限を切る（REPAIR-5）
+//! - `harness = false` の独自 `main` のため `--ignored` が渡らなくても exit 0 になる。CI は成功行を完全一致で照合して
+//!   false-green を防ぐ（`.github/workflows/ci.yml` の `platform-ci`。AGENTS.md「実機前提テスト」節）
 //! - 親（`-- --ignored`）: 自分自身を `unshare -rn <exe> --child` で再実行し、子の成功行と終了コードを期限付きで待つ。
-//!   子が成功行を出して exit 0 のときだけ最終の成功行を出す。
-//! - 子（親が環境変数で渡した親の netns 識別子と比べる。新しい user + network namespace の中）: ガード（親と別の netns・lo とフォールバックトンネルだけ・
-//!   lo が down で `IFF_LOOPBACK`）を確かめた後、down の `lo` に `10.215.0.1/24` を付け、
-//!   (1) 送信は成功するのに受信が `WouldBlock`（EAGAIN）で期限切れになること、
-//!   (2) `lo` を up にすると `IFF_UP` が立ち、新しい送信ソケットの同じ内容が届き peer も一致することを具体値で照合する。
-//!
-//! # アドレスの選び方（カーネル経路の推定）
-//! `127.0.0.1` は `lo` の `NETDEV_UP` で初めて付く（`net/ipv4/devinet.c` の `inetdev_event`）ため、down の間は
-//! bind が `EADDRNOTAVAIL` になり #1927 の場面を作れない。そこで down のまま `lo` に付けた `10.215.0.1` を使う。
-//! `fib_add_ifaddr`（`net/ipv4/fib_frontend.c`）は `IFF_UP` の確認より前に `RTN_LOCAL` の経路を入れるため bind と
-//! 経路解決は通り、`ip_route_output_key_hash_rcu`（`net/ipv4/route.c`）は `RTN_LOCAL` を `loopback_dev` から出す。
-//! down の `lo` の qdisc は noop で破棄されるが、`net_xmit_errno` が `NET_XMIT_CN` を 0 に読み替えるため送信は成功する。
-//! この経路は PR #2056 の推定であり、本試験を CI で走らせた結果が実測になる。外れた場合は出た具体値へ assert を直す
-//! （「何かしらのエラー」へ緩めない）。
-//!
-//! `harness = false` の独自 `main` のため、`--ignored` が渡らなくても exit 0 で終わる。CI は成功行を
-//! 完全一致で照合して false-green を防ぐ（`.github/workflows/ci.yml` の `platform-ci`）。待ちはすべて
-//! `FANDHE_CONTAINER_TEST_TIMEOUT_SECS`（既定 10 秒）で期限を切る（REPAIR-5）。root は不要で、非特権 user namespace
-//! （AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1` がない環境）と util-linux の `unshare` が要る。
-//! 前提を満たさない場合は skip せず失敗する。Linux のみ。実行方法は AGENTS.md「実機前提テスト」節を参照。
+//!   子が成功行を出して exit 0 のときだけ最終の成功行を出す
+//! - 子: ガード（親が環境変数で渡した netns 識別子と別・`lo` とフォールバックトンネルだけ・`lo` が down で
+//!   `IFF_LOOPBACK`）の後、down の `lo` に `10.215.0.1/24` を付け、(1) 送信は成功するのに受信が `WouldBlock`（EAGAIN）
+//!   で期限切れになること、(2) `lo` を up にすると `IFF_UP` が立ち、新しい送信ソケットの同じ内容が届き peer
+//!   も一致することを具体値で照合する
+//! - アドレス: `127.0.0.1` は `lo` の `NETDEV_UP` で初めて付く（`net/ipv4/devinet.c` の `inetdev_event`）ため down の間は bind が
+//!   `EADDRNOTAVAIL` になる。そこで down のまま付けた `10.215.0.1` を使う。`fib_add_ifaddr`（`net/ipv4/fib_frontend.c`）は `IFF_UP`
+//!   の確認より前に `RTN_LOCAL` の経路を入れ、`ip_route_output_key_hash_rcu`（`net/ipv4/route.c`）が `loopback_dev` から出す。down の
+//!   `lo` の qdisc は noop で破棄されるが、`net_xmit_errno` が `NET_XMIT_CN` を 0 にするため送信は成功する
+//! - この経路は推定で、CI の実測が根拠になる。外れた場合は出た具体値へ assert を直す（「何かしらのエラー」
+//!   へ緩めない）
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

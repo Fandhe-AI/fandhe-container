@@ -1,10 +1,10 @@
 //! SIGKILL 耐性テスト（IO-3・TASK-18）用の、子プロセスとして起動するサーバー
-//! エントリポイント（TASK-18.1.1・#825）。
+//! エントリポイント（TASK-18.1.1）。
 //!
 //! 役割: `fandhe-container-io` の write-back サーバー（`WritebackSettings::bind` →
 //! `accept` → `serve`）を 1 接続だけ処理する実行ファイルとして包み、テスト側が
 //! 子プロセスとして起動して SIGKILL で強制終了できるようにする。
-//! 呼び出し元は `tests/crash_safety.rs`（TASK-18.1.2 = #826・TASK-18.2 = #95 が拡張）。
+//! 呼び出し元は `tests/crash_safety.rs`（TASK-18.1.2・TASK-18.2 が拡張）。
 //!
 //! これはテスト専用の起動ツールであり、本番サーバーではない（REPAIR-3）。
 //! 専用 feature `crash-test-server` でのみビルドされ、リリース成果物には入らない。
@@ -23,13 +23,13 @@
 //! - `--sink <append-file|deferred|file-ops>`（任意。既定 `append-file`）: 書き込み先の sink。
 //!   `append-file` は製品の `AppendFileSink`（通常 ACK は `write()` 完了後に返る）。
 //!   `deferred` は試験専用の `DeferredPersistSink` で、`BatchSink::persist` が呼ばれるまで
-//!   書き込みをメモリに保持しファイルへは書かない（TASK-18 追補・#1832）。これにより
+//!   書き込みをメモリに保持しファイルへは書かない（TASK-18 追補）。これにより
 //!   「ACK 済みだが未書き込み」の状態を作り、`persist` の有無で SIGKILL 後の結果が変わる
 //!   対照を成立させる。製品の ACK 順序・`serve_connection`・`AppendFileSink` は変えない
 //!   （試験専用 sink はこの bin の中だけにあり、リリース成果物には入らない）。
 //!   `file-ops` は sink を使わず、製品の `serve_file_connection`（Create・WriteFile・Close の
-//!   ファイル操作モード。#3163・#3164）を `GuestFileCreator` に対して 1 接続だけ処理する
-//!   （複数ファイル・新設ディレクトリの FLUSH 後 SIGKILL を確かめる。IO-3・#3167）。
+//!   ファイル操作モード）を `GuestFileCreator` に対して 1 接続だけ処理する
+//!   （複数ファイル・新設ディレクトリの FLUSH 後 SIGKILL を確かめる。IO-3）。
 //!   終了レポートの統計は `FileServeStats` から単一 sink モードと同じキー名で出す
 //!
 //! # 準備完了の合図

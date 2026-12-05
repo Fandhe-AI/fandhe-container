@@ -1,7 +1,7 @@
 //! バッチ write-back（[`fandhe_container_io::writeback::serve_connection`]）の
-//! UDS 経由の結合試験（TASK-13.2.2・IO-1・#822・受入基準 1）。
+//! UDS 経由の結合試験（TASK-13.2.2・IO-1・受入基準 1）。
 //!
-//! [`fandhe_container_io::UdsServer`]（TASK-13.2.1・#820）が accept した実際の
+//! [`fandhe_container_io::UdsServer`]（TASK-13.2.1）が accept した実際の
 //! UDS 接続の上で `serve_connection` を動かし、std の `UnixStream`（client 役）
 //! から送った `Write` フレームが実際にディスクへ書き込まれ、到着順に ACK が
 //! 返ることを確かめる。Linux / macOS 限定（`UdsServer` が UDS を実装する OS。
@@ -262,7 +262,7 @@ mod unix {
             // サーバーへ送っていないため、サーバー側がバッチ 1 の ACK 送出
             // 直後にバッチ 2 の書き込みへ進めるとしても受信すべきフレームが
             // 無く、スナップショット時点でバッチ 2 の書き込みが完了している
-            // ことはあり得ない（テストレースの排除。#822 レビュー指摘）。
+            // ことはあり得ない（テストレースの排除）。
             for id in 0..8u64 {
                 send_write(&mut stream, id, &id.to_le_bytes());
             }
@@ -314,7 +314,7 @@ mod unix {
         assert_eq!(report.stats.batches_written, 2);
     }
 
-    /// IO-4・IO-1・TASK-14.2（Codex #1125 / #1127 レビュー指摘）: 通常モード
+    /// IO-4・IO-1・TASK-14.2: 通常モード
     /// （`append(true)` を付けない `write(true)`）で開いた [`AppendFileSink`] へ
     /// UDS 経由で 1 バッチ（4 件）送り、その ACK をすべて受け取った後（＝
     /// バッチ書き込み完了後の静止点。D2）に別ハンドルで出力ファイルを
@@ -669,10 +669,10 @@ mod unix {
         }
     }
 
-    /// IO-2・TASK-15.2.2・#824: Write 0〜2 → Flush 3 → Write 4 → Flush 5。
+    /// IO-2・TASK-15.2.2: Write 0〜2 → Flush 3 → Write 4 → Flush 5。
     ///
     /// 期待値は production と同じ判定（`persist_support`）で分ける（実行ホストの
-    /// カーネル版数・OS に依存させない。Codex #1142 指摘）:
+    /// カーネル版数・OS に依存させない）:
     /// - 対応環境（Linux 5.8 以上）: Ack 0,1,2・FlushAck 3・Ack 4・FlushAck 5 の順に
     ///   届き、セッションは Flush の後も継続する。EOF でサーバーは `Unavailable`
     /// - 非対応環境（Linux 5.8 未満・非 Linux）: Ack 0,1,2 の後 FlushAck なしで EOF。
@@ -866,7 +866,7 @@ mod unix {
             }
             // `collect_until_eof` は EOF（`UnexpectedEof`）以外の読み取りエラー
             // （サーバーが応答せずハングした場合の読み取りタイムアウト等）を
-            // panic させる（Codex #822 レビュー指摘の区別を維持する）。
+            // panic させる。
             collect_until_eof(&mut stream)
         });
 
@@ -942,8 +942,7 @@ mod unix {
             // エラー全般を「0 バイト」に丸めると、読み取りタイムアウト
             // （サーバーが応答をハングさせるバグの兆候）まで「EOF が来た」
             // という誤った成功として扱ってしまうため、エラーは区別せず
-            // panic させる（Codex #822 レビュー指摘。Ok(0) だけを接続終了と
-            // みなす）。
+            // panic させる（Ok(0) だけを接続終了とみなす）。
             let mut buf = [0u8; 1];
             match stream.read(&mut buf) {
                 Ok(n) => n,

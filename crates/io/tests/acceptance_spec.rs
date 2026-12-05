@@ -1,31 +1,18 @@
-//! REPAIR-12（AI 自己補修方針・確定）: ビルド・回帰テストが通っていても
-//! 「タスクで要求された出力仕様を満たさない」失敗モード（PoC-12 で観測。
-//! 7B モデルがビルド・既存回帰を通したのに `flush_every=...` 等の要求出力を
-//! 実装しなかった事例）を、タスク固有の受け入れ基準を機械照合するテストで
-//! 検出する。
+//! REPAIR-12（AI 自己補修方針）: ビルド・回帰テストが通っても「タスクで要求された
+//! 出力仕様を満たさない」失敗モード（PoC-12 で 7B モデルが `flush_every=...` 等の要求出力を
+//! 実装しなかった事例）を、タスク固有の受け入れ基準を機械照合するテストで検出する。
 //!
 //! # 位置づけ
 //!
-//! - 本ファイルは TASK-91.1（#129・MS-1 Phase 2）の成果物として選定一覧・
-//!   照合ヘルパ・雛形テストを実装した後、TASK-91.2（#130・MS-1 Phase 2）で
-//!   TASK-13（IO-1）の 2 行を io の実 API（[`crate::BatchConfig`]・
-//!   [`crate::BatchBuffer`]。TASK-13.1・#76）に接続し、意図的に仕様を
-//!   満たさない観測に対して照合器が具体的な差分を返すことを固定テストとして
-//!   常設した
-//! - TASK-19.2（#100）で TASK-19（IO-5）の行を io の実 API
-//!   （[`fandhe_container_io::GuestFileCreator`]）に接続した
-//! - 残る TASK-15 / TASK-16 / TASK-17 / TASK-20 の 4 行は、対応する
-//!   io の実装（TASK-11・TASK-15〜20）が入るまで未接続のまま据え置く
-//!   （REPAIR-3: 実装済みを装わない）
-//! - 配置理由: spec（`docs/spec/05-tasks.md` の TASK-91）上の成果物パスは
-//!   `crates/core/tests/acceptance_spec.rs` だが、親 #128 の受け入れ条件が
-//!   「MS-1 時点で core は雛形のみで本タスクの照合対象（io の出力仕様）を
-//!   持たない」ことを理由に `crates/io/tests/acceptance_spec.rs` へ変更して
-//!   いる。core から io を参照するには crate 間依存の追加が必要になるため、
-//!   親 issue の決定に従い io 配下に置く（spec との差分は報告事項として
-//!   別途扱う。spec 本体は本リポから編集しない。[spec-reference]）
-//!
-//! [spec-reference]: ../../../.claude/rules/spec-reference.md
+//! - TASK-91.1・91.2: 選定一覧・照合ヘルパ・雛形テストと、TASK-13（IO-1）の 2 行を io の実 API
+//!   （[`crate::BatchConfig`]・[`crate::BatchBuffer`]）へ接続した固定テスト（意図的に仕様を
+//!   満たさない観測に対して照合器が具体的な差分を返すこと）
+//! - TASK-19.2: TASK-19（IO-5）の行を io の実 API（[`fandhe_container_io::GuestFileCreator`]）へ接続
+//! - 残る TASK-15 / TASK-16 / TASK-17 / TASK-20 の 4 行は、対応する io の実装
+//!   （TASK-11・TASK-15〜20）が入るまで未接続（REPAIR-3: 実装済みを装わない）
+//! - 配置: spec 上の成果物パスは `crates/core/tests/acceptance_spec.rs` だが、core は雛形のみで
+//!   照合対象（io の出力仕様）を持たず、core から io を参照するには crate 間依存の追加が要るため
+//!   `crates/io/tests/` に置く（spec 本体は本リポから編集しない。`.claude/rules/spec-reference.md`）
 //!
 //! # 選定した対象仕様（機械照合できる出力仕様の一覧）
 //!
@@ -55,16 +42,11 @@
 //!
 //! # スタブについて（REPAIR-3）
 //!
-//! `crates/io` の TASK-13（IO-1）は TASK-13.1（#76）で `BatchConfig` /
-//! `BatchBuffer` の公開 API が確定したため、本ファイルの TASK-13 の 2 行は
-//! [`observe_batch_firing`] で実際に `BatchBuffer::push` を呼び出し、実効値を
-//! 照合する。TASK-11・TASK-15〜20 の本体はまだ未実装のため、残り 5 行は
-//! 引き続き「照合器（マッチャ）そのものが仕様どおりに動くこと」を、仕様から
-//! 作った暫定サンプル行・イベント列に対して検証する雛形のままである。
-//! サンプル文字列（`batch_size=64` 等）・[`AckEvent`] 系列は
-//! fandhe-container の確定契約ではなく、PoC-12 の観測結果と TASK-91 計画を
-//! もとにした暫定値であり、io の実 API が確定するタイミング（TASK-11・
-//! TASK-15 の ACK フレーム型確定）で実出力に接続する。
+//! TASK-13 の 2 行は [`observe_batch_firing`] が実際に `BatchBuffer::push` を呼んで実効値を
+//! 照合する。未接続の行は、照合器（マッチャ）そのものが仕様どおり動くことを、仕様から作った
+//! 暫定サンプル行・イベント列で検証する雛形のまま。サンプル文字列（`batch_size=64` 等）・
+//! [`AckEvent`] 系列は確定契約ではなく PoC-12 の観測結果と TASK-91 計画をもとにした暫定値で、
+//! io の実 API が確定するタイミング（TASK-11・TASK-15 の ACK フレーム型確定）で実出力に接続する。
 
 #[path = "../../oci/tests/support/test_root.rs"]
 mod test_root;
@@ -85,17 +67,12 @@ enum MatchMethod {
 
 /// 対象仕様が io の実 API に接続されているかどうかを表す状態。
 ///
-/// TASK-91.2（#130）で `Wired` バリアントを追加した。TASK-13（IO-1）の
-/// 2 行は `BatchConfig` / `BatchBuffer`（TASK-13.1・#76）に接続済みのため
-/// `Wired` を持ち、TASK-11・TASK-15〜20 の本体がまだ無い残り 5 行は
-/// 引き続き `NotWired` のままとする。
+/// `Wired` は io の実 API に接続済みの行（TASK-13・TASK-19）、`NotWired` は対応する実装が
+/// まだ無い行。
 ///
-/// `text` は表の状態欄のセル全体（例:
-/// `未接続（TASK-13 で接続）`・`接続済み（TASK-13.1 公開 API）`）と
-/// 文字単位で一致させる。Codex レビュー指摘: 以前は `planned_task`
-/// （「で」より前の部分）だけを取り出して比較していたため、「TASK-13 で
-/// 接続」を「TASK-13 で接続しない」に変えても不一致を検出できなかった。
-/// 状態欄全体を保持・比較することで、欄のどの位置の改変も検出する。
+/// `text` は表の状態欄のセル全体（例: `未接続（TASK-13 で接続）`・
+/// `接続済み（TASK-13.1 公開 API）`）と文字単位で一致させる。`planned_task`（「で」より前）
+/// だけを比べると後ろの文言の改変を検出できないため、欄全体を保持・比較する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetStatus {
     /// io の実 API に未接続（表の `未接続（...）` セルに対応）。
@@ -217,14 +194,10 @@ fn parse_key_values(line: &str) -> Vec<(&str, &str)> {
 
 /// [`find_value`] の照合結果。
 ///
-/// 単純に `Option<&str>` を返すと「最初に一致した値だけを採用する」実装に
-/// なり、将来の実出力に `batch_size=64 batch_size=32` のような矛盾する
-/// 値が重複して出力されても、期待値が先に現れていれば照合を通過してしまう
-/// （Codex レビュー指摘。PoC-12 型の「ビルド・回帰は通るが仕様未達」失敗
-/// モードの一種）。対象キーの出現回数を欠落・単一・重複の 3 通りに区別し、
-/// 重複時は両方の値を保持したまま `Duplicate` として返すことで、
-/// [coding-rust] の「期待値は具体値で書く」方針に沿って重複した値の内容
-/// ごと照合失敗させられるようにする。
+/// `Option<&str>` では最初に一致した値だけを採用する実装になり、`batch_size=64 batch_size=32`
+/// のような矛盾する重複出力も期待値が先に現れていれば通過してしまう（PoC-12 型の
+/// 「ビルド・回帰は通るが仕様未達」）。対象キーの出現回数を欠落・単一・重複の 3 通りに区別し、
+/// 重複時は両方の値を保持して失敗させる（[coding-rust] の「期待値は具体値で書く」方針）。
 ///
 /// [coding-rust]: ../../../.claude/rules/coding-rust.md
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,14 +235,12 @@ fn find_value<'a>(line: &'a str, key: &str) -> FindValueOutcome<'a> {
     }
 }
 
-/// REPAIR-12 の雛形マッチャが、仕様から作った暫定サンプル行を正しく
-/// 具体値で照合できることを確認する（TASK-91.1・#129。IO-1・IO-10 に対応:
-/// `batch_size` は IO-1〔TASK-13〕の既定値反映、`flush_every` は
-/// IO-10〔TASK-16〕の上限設定を照合する）。
+/// REPAIR-12 の雛形マッチャが、仕様から作った暫定サンプル行を具体値で正しく照合できることを
+/// 確認する（TASK-91.1。IO-1・IO-10 に対応: `batch_size` は IO-1〔TASK-13〕の既定値反映、
+/// `flush_every` は IO-10〔TASK-16〕の上限設定を照合する）。
 ///
-/// サンプル行は PoC-12 の失敗事例（`batch_size` / `flush_every` の要求）を
-/// もとにした暫定値であり、確定契約ではない（本ファイルのモジュール
-/// ドキュメント「スタブについて」を参照）。
+/// サンプル行は PoC-12 の失敗事例をもとにした暫定値であり、確定契約ではない
+/// （モジュールドキュメント「スタブについて」を参照）。
 #[test]
 fn repair_12_scaffold_matcher_accepts_spec_sample() {
     let sample = "batch: n=200 batch_size=64 flush_every=Some(20) flush_acks=10";
@@ -310,11 +281,9 @@ fn repair_12_scaffold_matcher_detects_missing_field() {
     );
 }
 
-/// マッチャが、対象キーが重複して出現する出力を「最初に一致した値」で
-/// 通過させず、重複そのものを検出できることを確認する（Codex レビュー
-/// 指摘: `find_value` が最初に一致した値だけを返す実装のままだと、将来の
-/// 実出力に `batch_size=64 batch_size=32` のような矛盾する値が含まれても
-/// 期待値が先に現れていれば照合を通過してしまう）。
+/// マッチャが、対象キーが重複して出現する出力を「最初に一致した値」で通過させず、重複そのものを
+/// 検出できることを確認する（`batch_size=64 batch_size=32` のような矛盾する値が含まれても、
+/// 期待値が先に現れていれば通過する実装への回帰を防ぐ）。
 #[test]
 fn repair_12_scaffold_matcher_rejects_duplicate_key_occurrence() {
     let sample_duplicate_batch_size = "batch: n=200 batch_size=64 batch_size=32 flush_acks=10";
@@ -326,8 +295,8 @@ fn repair_12_scaffold_matcher_rejects_duplicate_key_occurrence() {
             （最初に一致した値だけを採用する実装への回帰）"
     );
 
-    // 重複していない flush_acks は従来どおり単一の値として照合できる
-    // ことも合わせて確認する（重複検出の追加で正常系を壊していないか）。
+    // 重複していない flush_acks は単一の値として照合できることも合わせて確認する
+    // （重複検出で正常系を壊していないか）。
     assert_eq!(
         find_value(sample_duplicate_batch_size, "flush_acks"),
         FindValueOutcome::Found("10")
@@ -367,22 +336,17 @@ struct BatchFiringObservation {
     buffered_before_fire: usize,
 }
 
-/// `config` で作った [`BatchBuffer`] へ 1 バイトの `Write` フレームを
-/// `max_pushes` 回まで push し、最初に発火した回の観測結果を返す
-/// （REPAIR-12・IO-1・TASK-13。TASK-91.2 で io の実 API に接続した観測関数。
-/// [`ACCEPTANCE_TARGETS`] の TASK-13 の 2 行に対応）。
+/// `config` で作った [`BatchBuffer`] へ 1 バイトの `Write` フレームを `max_pushes` 回まで push し、
+/// 最初に発火した回の観測結果を返す（REPAIR-12・IO-1・TASK-13。[`ACCEPTANCE_TARGETS`] の
+/// TASK-13 の 2 行に対応）。
 ///
-/// 1 バイトのペイロードを使うのは、累積バイト数上限
-/// （[`BatchConfig::max_bytes`]。既定 256 MiB）が本ファイルで使う
-/// `max_pushes`（300 以下）回の push では絶対に発火しないようにするため
-/// （件数上限〔[`BatchTrigger::SizeReached`]〕のみを観測対象にする）。
-/// `max_pushes` に達しても発火しなければ、すべて `None` / 0 のまま返す
-/// （無限ループ防止。security.md の「タイムアウト」の精神に倣い、外部条件で
-/// 終了しないループを作らない）。[`PushOutcome::ReadyTwice`]・`push` 自体の
-/// エラー・`#[non_exhaustive]` の将来バリアントは、それ自体が「最初の発火が
-/// 想定と異なる」ことを意味するため panic させず、観測を打ち切って
-/// 「発火なし」として返す（呼び出し側の `check_*` 関数が期待値との不一致
-/// として検出する）。
+/// 1 バイトにするのは、累積バイト数上限（[`BatchConfig::max_bytes`]。既定 256 MiB）が
+/// `max_pushes`（300 以下）回の push では発火せず、件数上限（[`BatchTrigger::SizeReached`]）
+/// だけを観測するため。`max_pushes` に達しても発火しなければ `None` / 0 のまま返す
+/// （外部条件で終了しないループを作らない。security.md の「タイムアウト」）。
+/// [`PushOutcome::ReadyTwice`]・`push` 自体のエラー・`#[non_exhaustive]` の将来バリアントは
+/// 「最初の発火が想定と異なる」ことを意味するため panic させず、観測を打ち切って
+/// 「発火なし」として返す（`check_*` 関数が期待値との不一致として検出する）。
 fn observe_batch_firing(config: BatchConfig, max_pushes: usize) -> BatchFiringObservation {
     let mut buffer = BatchBuffer::new(config);
     let mut buffered_before_fire = 0usize;
@@ -552,7 +516,7 @@ fn check_configured_batch_size(
 /// TASK-13（IO-1）の既定バッチサイズ 64 が io の実 API（[`BatchConfig::default`]・
 /// [`BatchBuffer::push`]）の実効値として現れることを機械照合する（REPAIR-12・
 /// TASK-91.2。[`ACCEPTANCE_TARGETS`] の 1 行目「バッチサイズの既定値 64 が
-/// 設定の実効値に反映されること」に対応。TASK-13.1（#76）で公開された
+/// 設定の実効値に反映されること」に対応。TASK-13.1 で公開された
 /// `BatchConfig`・`BatchBuffer` へ接続済み）。
 #[test]
 fn repair_12_io1_default_batch_size_is_64_in_effect() {
@@ -580,21 +544,17 @@ fn repair_12_io1_configured_batch_size_is_honored() {
         );
     }
 
-    // 設定可能の定義域外（0 件バッチ）は IoErrorCode::InvalidArgument で
-    // 拒否される（IO-1・REPAIR-2）。上限値（crates/io/src/batch.rs の
-    // MAX_BATCH_SIZE）は実装側の暫定値（REPAIR-3）で spec の根拠を持たない
-    // ため、ここでは照合しない。
+    // 定義域外（0 件バッチ）は IoErrorCode::InvalidArgument で拒否される（IO-1・REPAIR-2）。
+    // 上限値（crates/io/src/batch.rs の MAX_BATCH_SIZE）は実装側の暫定値（REPAIR-3）で
+    // spec の根拠を持たないため照合しない。
     let err = BatchConfig::new(0).expect_err("batch_size=0 must be rejected");
     assert_eq!(err.code(), IoErrorCode::InvalidArgument);
 }
 
-/// [`check_default_batch_size`] が「ビルドは通るが仕様未達」の失敗モード
-/// （REPAIR-12: `DEFAULT_BATCH_SIZE` 定数は 64 のまま残しつつ
-/// `impl Default for BatchConfig` だけが 32 件で発火する回帰）を、具体的な
-/// 差分（expected 64 / actual 32 等）として検出できることを確認する
-/// （TASK-91.2 の受け入れ条件「照合が仕様違反を検出できるかを確かめる」を
-/// 常設の固定テストとして担保する。`crates/io/src/batch.rs` を実際に
-/// 差し替えての手動確認は PR の Test plan に記録する）。
+/// [`check_default_batch_size`] が「ビルドは通るが仕様未達」の失敗モード（REPAIR-12:
+/// `DEFAULT_BATCH_SIZE` 定数は 64 のまま `impl Default for BatchConfig` だけが 32 件で
+/// 発火する回帰）を、具体的な差分（expected 64 / actual 32 等）として検出できることを
+/// 確認する（TASK-91.2 の受け入れ条件「照合が仕様違反を検出できるか」の固定テスト）。
 #[test]
 fn repair_12_io1_default_batch_check_detects_non_compliant_impl() {
     let non_compliant = BatchFiringObservation {
@@ -683,12 +643,10 @@ fn repair_12_io1_configured_batch_check_detects_non_compliant_impl() {
 
 /// 本ファイル自身のソース（コンパイル時に埋め込む）。
 ///
-/// [`parse_doc_table`] がこの文字列からモジュールドキュメントの表
-/// （本ファイル冒頭の `//!` コメント内）を解析し、[`ACCEPTANCE_TARGETS`]
-/// と突き合わせる（Codex レビュー指摘・4 巡目: 表と同じ内容を複製した
-/// Rust 定数同士を比較するだけでは、表だけを書き換えても検出できない。
-/// 表そのものを解析して比較する）。`include_str!` は自ファイルを対象と
-/// するため、`docs/spec` を含む外部ファイルへは一切アクセスしない。
+/// [`parse_doc_table`] がモジュールドキュメントの表（冒頭の `//!`）を解析して
+/// [`ACCEPTANCE_TARGETS`] と突き合わせる。Rust 定数同士の比較だけでは表だけの書き換えを
+/// 検出できないため。`include_str!` は自ファイルを対象とするので、`docs/spec` を含む
+/// 外部ファイルへは一切アクセスしない。
 const SOURCE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/acceptance_spec.rs"
@@ -696,13 +654,9 @@ const SOURCE: &str = include_str!(concat!(
 
 /// [`parse_doc_table`] が抽出した、モジュールドキュメントの表 1 行分。
 ///
-/// フィールドは表の列（TASK・ビヘイビア・機械照合する出力仕様・照合方法・
-/// 状態）にそれぞれ対応する。`status` は状態欄のセル全体（例:
-/// `未接続（TASK-13 で接続）`）をそのまま保持する（Codex レビュー指摘:
-/// 以前は `未接続（` 〜 `）` を剥がした上で「で」より前の `planned_task`
-/// 部分だけを取り出していたため、「で」より後ろの文言（「接続」/
-/// 「接続しない」/「文書作成後に接続」等）の改変を検出できなかった。
-/// セル全体を保持して [`AcceptanceTarget`] 側の全文と突き合わせる）。
+/// フィールドは表の列（TASK・ビヘイビア・機械照合する出力仕様・照合方法・状態）に対応する。
+/// `status` は状態欄のセル全体（例: `未接続（TASK-13 で接続）`）をそのまま保持し、
+/// [`AcceptanceTarget`] 側の全文と突き合わせる（「で」より後ろの文言の改変も検出するため）。
 struct DocTableRow<'a> {
     task: &'a str,
     behavior: &'a str,
@@ -757,12 +711,9 @@ fn parse_doc_table(source: &str) -> Result<Vec<DocTableRow<'_>>, String> {
             other => return Err(format!("未知の照合方法列: {other:?}")),
         };
 
-        // `未接続（...）` / `接続済み（...）`（TASK-91.2 で追加）のいずれかの
-        // 枠組みであることだけを構造チェックし、内部の文言（`planned_task`
-        // 部分より後ろも含む）は分解せずに `status_text` をセル全体として
-        // そのまま保持する（枠組み自体が崩れている行は表の書式異常として
-        // 拒否する。中身の文言比較は呼び出し元が `status_text` を丸ごと
-        // [`AcceptanceTarget`] と突き合わせて行う）。
+        // `未接続（...）` / `接続済み（...）` のいずれかの枠組みであることだけを構造チェックし、
+        // 内部の文言は分解せず `status_text` をセル全体として保持する（枠組みが崩れた行は書式異常
+        // として拒否。文言の比較は呼び出し元が [`AcceptanceTarget`] と丸ごと行う）。
         let recognized_framework = status_text
             .strip_prefix("未接続（")
             .and_then(|rest| rest.strip_suffix('）'))
@@ -787,30 +738,22 @@ fn parse_doc_table(source: &str) -> Result<Vec<DocTableRow<'_>>, String> {
     Ok(rows)
 }
 
-/// TASK-15（IO-2）の FLUSH ACK 永続化条件・ACK 種別区別を照合するための、
-/// 単一 io イベントの暫定表現（Codex レビュー指摘対応・2 巡目）。
+/// TASK-15（IO-2）の FLUSH ACK 永続化条件・ACK 種別区別を照合するための、単一 io イベントの
+/// 暫定表現。
 ///
-/// 1 巡目の修正（`PersistedBeforeBarrier` / `FlushAckSent` の 2 種のみ）には
-/// 残っていた 2 つの穴を、`generation`（バリアの通し番号）付きの 4 変種で
-/// 塞ぐ:
+/// 全イベントに `generation`（バリアの通し番号）を持たせた 4 変種で次の 2 点を満たす:
 ///
-/// - **世代の使い捨て漏れ**: `persisted` を単一の真偽値で持つと、1 回目の
-///   バリアの永続化完了後は真のまま戻らず、2 回目以降のバリア（新たな
-///   書き込み後の再フラッシュ）に対する FLUSH ACK を無条件で正当と判定
-///   してしまう（IO-2「各バリア以前に受理した書き込みの永続化完了」という
-///   契約は世代ごとに個別に満たす必要がある）。`generation` を全イベントに
-///   持たせ、[`flush_ack_follows_persistence`] で世代ごとに厳密照合する
-///   （`generation` が一致する `PersistedBeforeBarrier` のみを有効とし、
-///   他世代の永続化完了で代用させない）
-/// - **ACK 種別の取り違え未検出**: 通常の書き込み ACK（`WriteAckSent`。
-///   永続化完了を待たずに返してよい）と FLUSH ACK（永続化完了必須）の
-///   どちらを返すべきかという区別自体を、以前は表現できなかった。
-///   `BarrierRequested` を追加し、「バリア要求に対して FLUSH ACK ではなく
-///   通常 ACK しか返らない」「バリア要求が無いのに FLUSH ACK を返す」の
-///   双方向の取り違えを [`flush_ack_follows_persistence`] で検出する
+/// - **世代ごとの永続化**: `persisted` を単一の真偽値で持つと、1 回目のバリアの永続化完了が
+///   真のまま残り、2 回目以降のバリアへの FLUSH ACK を無条件で正当と判定してしまう
+///   （IO-2「各バリア以前に受理した書き込みの永続化完了」は世代ごとに満たす必要がある）。
+///   [`flush_ack_follows_persistence`] は `generation` が一致する `PersistedBeforeBarrier`
+///   のみを有効とし、他世代の永続化完了で代用させない
+/// - **ACK 種別の区別**: 通常の書き込み ACK（`WriteAckSent`。永続化完了を待たずに返してよい）と
+///   FLUSH ACK（永続化完了必須）を `BarrierRequested` と合わせて表現し、「バリア要求に通常 ACK
+///   しか返らない」「バリア要求が無いのに FLUSH ACK を返す」の双方向の取り違えを検出する
 ///
-/// io の実 API 接続後（TASK-11 / TASK-15）は、このイベント列を io の
-/// 実際の ACK 送出順序ログ・永続化完了通知に置き換える。
+/// io の実 API 接続後（TASK-11 / TASK-15）は、このイベント列を io の実際の ACK 送出順序ログ・
+/// 永続化完了通知に置き換える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AckEvent {
     /// クライアントが FLUSH バリアを要求した（`generation` はバリアの
@@ -823,12 +766,9 @@ enum AckEvent {
     /// 通常の書き込み ACK を送出した（IO-1・IO-2: 永続化完了を待たずに
     /// 返してよい種別。FLUSH ACK とは別種別として区別する）。
     ///
-    /// 本照合器（[`flush_ack_follows_persistence`]）は `WriteAckSent` を
-    /// 「FLUSH ACK と取り違えていないか」の判定にのみ使い、`generation` を
-    /// 含めて無条件で許容する（Codex レビュー指摘・5 巡目 P2: 通常の
-    /// 書き込み要求と、それに対応する書き込み ACK が 1 対 1 で発行されて
-    /// いるかという IO-1 自体の対応照合は、本照合器の保証範囲に含まない。
-    /// その照合は TASK-12・13 の結合試験が担う）。
+    /// 本照合器（[`flush_ack_follows_persistence`]）は FLUSH ACK との取り違え判定にのみ使い、
+    /// `generation` を含めて無条件で許容する。書き込み要求と書き込み ACK の 1 対 1 の対応
+    /// （IO-1）は保証範囲に含まず、TASK-12・13 の結合試験が担う。
     WriteAckSent { generation: u32 },
     /// FLUSH ACK をクライアントへ送出した（`generation` に対応する
     /// バリア要求への応答。永続化完了後にのみ送出してよい）。
@@ -844,11 +784,10 @@ enum AckEvent {
 /// [coding-rust]: ../../../.claude/rules/coding-rust.md
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlushAckVerdict {
-    /// 送出された FLUSH ACK はすべて仕様どおり（対応するバリア要求があり、
-    /// 同一世代の永続化完了後に送出された）。バリア要求した全世代について
-    /// 対応する FLUSH ACK が揃っている場合にのみこの verdict になる
-    /// （Codex レビュー指摘・3 巡目: 一部世代だけ判定して他世代の応答欠落を
-    /// 見逃さないよう、全世代を走査し終えてから確定する）。
+    /// 送出された FLUSH ACK はすべて仕様どおり（対応するバリア要求があり、同一世代の永続化
+    /// 完了後に送出された）。バリア要求した全世代に対応する FLUSH ACK が揃っている場合にのみ
+    /// この verdict になる（一部世代だけ判定して他世代の応答欠落を見逃さないよう、全世代を
+    /// 走査し終えてから確定する）。
     Ok,
     /// FLUSH ACK が一度も送出されなかった（判定対象がない）、または
     /// `BarrierRequested` した世代のうち少なくとも 1 つに対応する
@@ -863,25 +802,16 @@ enum FlushAckVerdict {
     /// 対応する `BarrierRequested` が無いのに FLUSH ACK を送出した
     /// （通常の書き込み ACK を返すべき場面で FLUSH ACK を返す取り違え）。
     FlushAckWithoutBarrier { generation: u32 },
-    /// 既に `BarrierRequested` 済みの世代番号に対し、再度 `BarrierRequested`
-    /// を観測した（世代番号の再利用。Codex レビュー指摘・4 巡目: 世代番号を
-    /// 使い捨てにせず再利用すると、`BarrierRequested(1) →
-    /// PersistedBeforeBarrier(1) → FlushAckSent(1) → BarrierRequested(1) →
-    /// FlushAckSent(1)` のように、1 回目のバリアで得た永続化完了フラグを
-    /// 2 回目のバリアの根拠として使い回せてしまい、IO-2 の「各バリア以前に
-    /// 受理した書き込みの永続化完了」を世代ごとに満たしていなくても `Ok`
-    /// と誤判定する。同一世代番号の 2 度目の `BarrierRequested` は、1 回目が
-    /// 未完了か完了済みかによらず違反として拒否する）。
+    /// 既に `BarrierRequested` 済みの世代番号に対し、再度 `BarrierRequested` を観測した
+    /// （世代番号の再利用）。再利用を許すと `BarrierRequested(1) → PersistedBeforeBarrier(1) →
+    /// FlushAckSent(1) → BarrierRequested(1) → FlushAckSent(1)` のように 1 回目の永続化完了
+    /// フラグを 2 回目のバリアの根拠に使い回せ、世代ごとの永続化を満たさなくても `Ok` と
+    /// 誤判定する。1 回目が未完了か完了済みかによらず違反として拒否する。
     GenerationReused { generation: u32 },
-    /// 既に `FlushAckSent` を送出済みの世代番号に対して、再度
-    /// `FlushAckSent` を観測した（Codex レビュー指摘・5 巡目 P1: 旧実装は
-    /// `FlushAckSent` の処理を `flush_ack_sent` を再び `true` にするだけの
-    /// 冪等な代入として扱っていたため、`BarrierRequested(1) →
-    /// PersistedBeforeBarrier(1) → FlushAckSent(1) → FlushAckSent(1)` が
-    /// `Ok` と誤判定されていた。1 回のバリア要求に対して複数回 FLUSH ACK を
-    /// 返す異常はクライアント側の二重処理・二重の永続化完了通知を招くため、
-    /// `GenerationReused`〔バリア要求の再利用〕とは別の専用の違反種別として
-    /// 拒否する）。
+    /// 既に `FlushAckSent` を送出済みの世代番号に対して、再度 `FlushAckSent` を観測した。
+    /// `BarrierRequested(1) → PersistedBeforeBarrier(1) → FlushAckSent(1) → FlushAckSent(1)` は
+    /// 1 回のバリア要求に複数回 FLUSH ACK を返す異常で、クライアント側の二重処理・二重の永続化
+    /// 完了通知を招くため、`GenerationReused`（バリア要求の再利用）とは別の違反種別として拒否する。
     DuplicateFlushAck { generation: u32 },
 }
 
@@ -889,9 +819,8 @@ enum FlushAckVerdict {
 ///
 /// - `requested`: この世代の `BarrierRequested` を観測済みか
 /// - `persisted_after_request`: `requested` になった後に観測した
-///   `PersistedBeforeBarrier` があるか（`requested` より前に記録された
-///   ものは数えない。Codex レビュー指摘・3 巡目: バリア要求前の永続化
-///   通知を後続のバリアの根拠として使い回す取り違えを検出するため）
+///   `PersistedBeforeBarrier` があるか（`requested` より前に記録されたものは数えない。
+///   バリア要求前の永続化通知を後続のバリアの根拠に使い回す取り違えを検出するため）
 /// - `flush_ack_sent`: この世代の `FlushAckSent` を観測済みか
 #[derive(Debug, Clone, Copy, Default)]
 struct GenerationState {
@@ -918,68 +847,32 @@ fn generation_state_mut<'a>(
         .1
 }
 
-/// `events` を先頭から走査し、`BarrierRequested` した各世代について、
-/// 同じ世代の `FlushAckSent` が「バリア要求後に記録された同世代の
-/// `PersistedBeforeBarrier`」より後に、かつちょうど 1 回だけ送出されて
-/// いることを世代ごとに個別照合する。
+/// `events` を先頭から走査し、`BarrierRequested` した各世代について、同じ世代の `FlushAckSent` が
+/// 「バリア要求後に記録された同世代の `PersistedBeforeBarrier`」より後に、かつちょうど 1 回だけ
+/// 送出されていることを世代ごとに個別照合する。
 ///
 /// # 受理する状態機械（`BarrierRequested` を観測した世代ごと）
 ///
-/// 本照合器が `Ok` と判定するのは、`events` に現れる `BarrierRequested`
-/// を伴う各世代について、以下の順序をちょうど 1 回ずつ満たす場合に限る:
-///
 /// 1. `BarrierRequested { generation }` を 1 回観測する
-/// 2. その後、同じ `generation` の `PersistedBeforeBarrier` を 1 回以上
-///    観測する
+/// 2. その後、同じ `generation` の `PersistedBeforeBarrier` を 1 回以上観測する
 /// 3. その後、同じ `generation` の `FlushAckSent` をちょうど 1 回観測する
 ///
-/// この順序に違反する系列（重複・順序逆転・未要求世代への FLUSH ACK・
-/// バリア要求前後の永続化通知の使い回し）はすべて拒否する。各違反パターンと
-/// 対応する verdict は以下のとおり:
+/// この順序に違反する系列は拒否する。違反と verdict は次のとおり:
 ///
-/// - 世代ごとに個別照合するため、他世代の永続化完了（過去に完了した
-///   世代の使い回し）では通らない（世代の使い捨て漏れの検出。
-///   [`FlushAckVerdict::PrematureFlushAck`]）
-/// - `PersistedBeforeBarrier` は同世代の `BarrierRequested` より後に
-///   記録されたものだけを「その世代の FLUSH ACK の根拠」として数える
-///   （Codex レビュー指摘・3 巡目: バリア要求より前の古い永続化通知を
-///   使い回す取り違えの検出。IO-2 はバリア要求以降の永続化完了を保証と
-///   するため、要求前の通知では保証を満たさない。
-///   [`FlushAckVerdict::PrematureFlushAck`]）
-/// - `WriteAckSent` は永続化完了の有無を問わず許容する（IO-1・IO-2 の
-///   契約差: 通常 ACK は永続化完了を待たずに返してよい。書き込み要求と
-///   書き込み ACK の対応そのものの照合は本照合器の対象外で、TASK-12・13
-///   の結合試験が担う ─ [`AckEvent::WriteAckSent`] のドキュメントを参照）
-/// - 同一の世代番号に対する 2 度目の `BarrierRequested` は
-///   [`FlushAckVerdict::GenerationReused`] として即座に拒否する（Codex
-///   レビュー指摘・4 巡目: 世代番号を使い捨てにしないと、1 回目のバリアの
-///   永続化完了フラグが 2 回目のバリアの FLUSH ACK の根拠として使い回され、
-///   IO-2 の世代ごとの永続化完了保証を満たさないまま `Ok` と誤判定する）
-/// - 既に `FlushAckSent` を送出済みの世代番号への 2 度目の `FlushAckSent`
-///   は [`FlushAckVerdict::DuplicateFlushAck`] として即座に拒否する
-///   （Codex レビュー指摘・5 巡目 P1: `BarrierRequested(1) →
-///   PersistedBeforeBarrier(1) → FlushAckSent(1) → FlushAckSent(1)` の
-///   ように、1 回の要求に対して複数回 FLUSH ACK を返す異常を見逃さない）
-/// - `BarrierRequested` した世代のうち 1 つでも `FlushAckSent` が最後まで
-///   現れなければ [`FlushAckVerdict::NoFlushAck`] を返す（Codex レビュー
-///   指摘・3 巡目: 従来は最後に処理した世代の判定結果で上書きされ、他の
-///   世代の応答欠落を見逃していた。全世代を走査し終えてから確定する）
+/// - 他世代の永続化完了の使い回し・永続化完了前の FLUSH ACK: [`FlushAckVerdict::PrematureFlushAck`]
+/// - 同世代の `BarrierRequested` より前に記録された `PersistedBeforeBarrier` は根拠に数えない
+///   （IO-2 はバリア要求以降の永続化完了を保証とするため）。この場合も同じく `PrematureFlushAck`
+/// - `WriteAckSent` は永続化完了の有無を問わず許容する（通常 ACK は永続化完了を待たずに返してよい。
+///   書き込み要求との対応照合は対象外で、TASK-12・13 の結合試験が担う。[`AckEvent::WriteAckSent`] 参照）
+/// - 同一世代番号の 2 度目の `BarrierRequested`: [`FlushAckVerdict::GenerationReused`] で即座に拒否
+/// - 送出済みの世代への 2 度目の `FlushAckSent`: [`FlushAckVerdict::DuplicateFlushAck`] で即座に拒否
+/// - `BarrierRequested` した世代のうち 1 つでも `FlushAckSent` が現れない（全世代を走査し終えて
+///   から確定する）: [`FlushAckVerdict::NoFlushAck`]
 ///
-/// # 無視する入力（違反として拒否せず、`Ok` の根拠にもしない）
-///
-/// IO-2 が制約するのは FLUSH ACK の送出条件（バリア以前の書き込みの
-/// 永続化完了後にのみ返すこと）であり、バックグラウンドの永続化完了
-/// 通知そのものの発生タイミングは制約しない。そのため以下は違反として
-/// 拒否しない（Codex レビュー指摘・5 巡目 P1 の追加確認: 状態機械の
-/// 説明を「ちょうど 1 回ずつ」と書いたことで、これらの通知が実際には
-/// 無視されている実装との乖離が生じないよう明記する）:
-///
-/// - 一度も `BarrierRequested` を観測していない世代の `PersistedBeforeBarrier`
-///   （バックグラウンドの fsync 完了。まだバリア要求が来ていないだけで
-///   不正ではない）
-/// - 同じ世代の `FlushAckSent` より後に記録された `PersistedBeforeBarrier`
-///   （次のバリアに備えた継続的な永続化。この世代の判定には影響しない）
-/// - `WriteAckSent`（`generation` を問わず何回現れても判定に影響しない）
+/// 次は違反として拒否せず、`Ok` の根拠にもしない（IO-2 が制約するのは FLUSH ACK の送出条件で、
+/// 永続化完了通知の発生タイミングではない）: 一度も `BarrierRequested` を観測していない世代の
+/// `PersistedBeforeBarrier`・同じ世代の `FlushAckSent` より後の `PersistedBeforeBarrier`・
+/// `WriteAckSent`（`generation` を問わず判定に影響しない）。
 fn flush_ack_follows_persistence(events: &[AckEvent]) -> FlushAckVerdict {
     let mut order: Vec<u32> = Vec::new();
     let mut states: Vec<(u32, GenerationState)> = Vec::new();
@@ -1055,13 +948,9 @@ fn flush_ack_follows_persistence(events: &[AckEvent]) -> FlushAckVerdict {
     }
 }
 
-/// マッチャが TASK-15（IO-2）の FLUSH ACK 永続化条件（バリア以前の
-/// 書き込みが永続化された後にのみ FLUSH ACK を返すこと）を、世代ごとの
-/// イベント順序の観測によって機械照合できることを確認する（REPAIR-12。
-/// [`ACCEPTANCE_TARGETS`] の TASK-15 行に対応。Codex レビュー指摘・2 巡目:
-/// 単一の真偽値 `persisted` は一度真になると戻らず 2 回目以降のバリアの
-/// FLUSH ACK を無条件で正当と判定してしまうため、`generation` 付きの
-/// 世代別照合に置き換えた）。
+/// マッチャが TASK-15（IO-2）の FLUSH ACK 永続化条件（バリア以前の書き込みが永続化された後にのみ
+/// FLUSH ACK を返すこと）を、世代ごとのイベント順序の観測によって機械照合できることを確認する
+/// （REPAIR-12。[`ACCEPTANCE_TARGETS`] の TASK-15 行に対応。`generation` 付きの世代別照合）。
 ///
 /// イベント列は TASK-11 / TASK-15 で ACK フレーム型が確定するまでの暫定
 /// 表現であり、確定契約ではない（本ファイルのモジュールドキュメント
@@ -1096,9 +985,8 @@ fn repair_12_scaffold_matcher_detects_premature_flush_ack() {
         "2 世代目も自身の永続化完了後であれば正当と判定できていない"
     );
 
-    // 仕様違反の再現 (1): 1 世代目の永続化完了を、2 世代目の FLUSH ACK の
-    // 根拠として使い回す回帰（世代の使い捨て漏れ。単一の真偽値
-    // `persisted` を使う旧実装はこれを検出できなかった）。
+    // 仕様違反の再現 (1): 1 世代目の永続化完了を、2 世代目の FLUSH ACK の根拠として
+    // 使い回す回帰（世代の使い捨て漏れ）。
     let stale_persistence_reused = [
         AckEvent::BarrierRequested { generation: 1 },
         AckEvent::PersistedBeforeBarrier { generation: 1 },
@@ -1139,11 +1027,8 @@ fn repair_12_scaffold_matcher_detects_premature_flush_ack() {
     );
 }
 
-/// マッチャが TASK-15（IO-1・IO-2）の「通常の書き込み ACK と FLUSH ACK の
-/// 種別の違い」を区別して照合できることを確認する（REPAIR-12。Codex
-/// レビュー指摘・2 巡目: 旧 `AckEvent` は永続化完了と FLUSH ACK の 2 種
-/// しか持たず、通常の書き込み ACK を表現できなかったため、両者を取り
-/// 違える実装があっても検出できなかった）。
+/// マッチャが TASK-15（IO-1・IO-2）の「通常の書き込み ACK と FLUSH ACK の種別の違い」を区別して
+/// 照合できることを確認する（REPAIR-12。両者を取り違える実装を検出する）。
 #[test]
 fn repair_12_scaffold_matcher_distinguishes_write_ack_from_flush_ack() {
     // 仕様どおり: 通常の書き込み ACK は永続化完了を待たずに返してよい
@@ -1189,11 +1074,9 @@ fn repair_12_scaffold_matcher_distinguishes_write_ack_from_flush_ack() {
     );
 }
 
-/// マッチャが、一部の世代だけ FLUSH ACK が揃っていても他の世代の応答
-/// 欠落を見逃さないことを確認する（REPAIR-12・IO-2。Codex レビュー指摘・
-/// 3 巡目 #1: 旧実装は最後に処理した `FlushAckSent` の判定結果で
-/// `verdict` を上書きしていたため、1 世代目が仕様どおりでも 2 世代目の
-/// バリア要求に応答が無いまま `Ok` になっていた）。
+/// マッチャが、一部の世代だけ FLUSH ACK が揃っていても他の世代の応答欠落を見逃さないことを
+/// 確認する（REPAIR-12・IO-2。1 世代目が仕様どおりでも 2 世代目のバリア要求に応答が無ければ
+/// `Ok` にならない）。
 #[test]
 fn repair_12_scaffold_matcher_detects_missing_flush_ack_for_later_barrier() {
     // 1 世代目は仕様どおり（バリア要求 → 永続化完了 → FLUSH ACK）。
@@ -1212,11 +1095,9 @@ fn repair_12_scaffold_matcher_detects_missing_flush_ack_for_later_barrier() {
     );
 }
 
-/// マッチャが、バリア要求より前に記録された永続化通知を、そのバリアの
-/// FLUSH ACK の根拠として使い回せないことを確認する（REPAIR-12・IO-2。
-/// Codex レビュー指摘・3 巡目 #2: 旧実装は `persisted_generations` に
-/// 世代番号が含まれるかしか見ておらず、`PersistedBeforeBarrier` が
-/// `BarrierRequested` より前後どちらに記録されたかを区別できなかった）。
+/// マッチャが、バリア要求より前に記録された永続化通知を、そのバリアの FLUSH ACK の根拠として
+/// 使い回せないことを確認する（REPAIR-12・IO-2。`PersistedBeforeBarrier` が `BarrierRequested`
+/// より前後どちらに記録されたかを区別する）。
 #[test]
 fn repair_12_scaffold_matcher_rejects_persistence_notification_before_barrier_request() {
     // バリア要求より前に届いた（古い）永続化通知を使い回すパターン:
@@ -1236,13 +1117,10 @@ fn repair_12_scaffold_matcher_rejects_persistence_notification_before_barrier_re
     );
 }
 
-/// マッチャが、既に `FlushAckSent` まで完了した世代番号の `BarrierRequested`
-/// 再利用を検出できることを確認する（REPAIR-12・IO-2。Codex レビュー指摘・
-/// 4 巡目: 1 回目のバリアの永続化完了フラグが世代を跨いでリセットされない
-/// ため、`BarrierRequested(1) → PersistedBeforeBarrier(1) →
-/// FlushAckSent(1) → BarrierRequested(1) → FlushAckSent(1)` が誤って `Ok`
-/// と判定されていた。後半のバリアには新たな永続化完了が無いため、この列は
-/// IO-2 の「各バリア以前に受理した書き込みの永続化完了」を満たさない）。
+/// マッチャが、既に `FlushAckSent` まで完了した世代番号の `BarrierRequested` 再利用を検出できる
+/// ことを確認する（REPAIR-12・IO-2。`BarrierRequested(1) → PersistedBeforeBarrier(1) →
+/// FlushAckSent(1) → BarrierRequested(1) → FlushAckSent(1)` は後半のバリアに新たな永続化完了が
+/// 無く、IO-2 の「各バリア以前に受理した書き込みの永続化完了」を満たさない）。
 #[test]
 fn repair_12_scaffold_matcher_rejects_generation_reuse_after_ack() {
     let generation_reused_after_ack = [
@@ -1277,13 +1155,10 @@ fn repair_12_scaffold_matcher_rejects_duplicate_barrier_request_before_ack() {
     );
 }
 
-/// マッチャが、既に `FlushAckSent` まで完了した世代番号への 2 度目の
-/// `FlushAckSent`（FLUSH ACK の重複送出）を検出できることを確認する
-/// （REPAIR-12・IO-2。Codex レビュー指摘・5 巡目 P1: `FlushAckSent` の処理が
-/// `flush_ack_sent` を再び `true` にするだけだったため、
-/// `BarrierRequested(1) → PersistedBeforeBarrier(1) → FlushAckSent(1) →
-/// FlushAckSent(1)` が `Ok` となり、1 回の要求に対する複数回の FLUSH ACK
-/// 送出という異常を見逃していた）。
+/// マッチャが、既に `FlushAckSent` まで完了した世代番号への 2 度目の `FlushAckSent`
+/// （FLUSH ACK の重複送出）を検出できることを確認する（REPAIR-12・IO-2。
+/// `BarrierRequested(1) → PersistedBeforeBarrier(1) → FlushAckSent(1) → FlushAckSent(1)` は
+/// 1 回の要求に対する複数回の FLUSH ACK 送出という異常）。
 #[test]
 fn repair_12_scaffold_matcher_rejects_duplicate_flush_ack() {
     let duplicate_flush_ack = [
@@ -1300,13 +1175,10 @@ fn repair_12_scaffold_matcher_rejects_duplicate_flush_ack() {
     );
 }
 
-/// [`flush_ack_follows_persistence`] のドキュメントコメントに明記した
-/// 状態機械（各世代について: `BarrierRequested` 1 回 →
-/// `PersistedBeforeBarrier` 1 回以上 → `FlushAckSent` 1 回、の順）を
-/// 表駆動で網羅的に確認する（REPAIR-12・IO-2。Codex レビュー指摘・5 巡目:
-/// 個別の回帰テストが増えるたびに規則の全体像が見えにくくなるのを防ぐため、
-/// 受理する系列・拒否する系列（重複・順序逆転・未要求世代への ACK・
-/// 未要求世代の永続化）を 1 箇所の表にまとめる）。
+/// [`flush_ack_follows_persistence`] のドキュメントコメントに明記した状態機械（各世代について:
+/// `BarrierRequested` 1 回 → `PersistedBeforeBarrier` 1 回以上 → `FlushAckSent` 1 回、の順）を
+/// 表駆動で網羅的に確認する（REPAIR-12・IO-2。受理する系列・拒否する系列〔重複・順序逆転・
+/// 未要求世代への ACK・未要求世代の永続化〕を 1 箇所の表にまとめる）。
 #[test]
 fn repair_12_flush_ack_state_machine_table() {
     let cases: &[(&str, &[AckEvent], FlushAckVerdict)] = &[
@@ -1477,12 +1349,9 @@ fn repair_12_flush_ack_state_machine_table() {
 /// ことを確認する。
 ///
 /// 照合対象として意味のある列（`task`・`behavior`・`spec_fact`・`method`・
-/// `status`）はすべて全体を完全一致で比較する（Codex レビュー指摘:
-/// 状態欄を `未接続（` 〜 `）` の枠組みだけ確認して中身の「で」より前の
-/// `planned_task` 部分だけを比較する実装では、「TASK-13 で接続」を
-/// 「TASK-13 で接続しない」に変えても不一致を検出できない。状態欄は
-/// セル全体の文字列を [`AcceptanceTarget::status`] 側で組み立てた全文と
-/// 完全一致で比較する）。
+/// `status`）はすべて全体を完全一致で比較する（状態欄は `planned_task`〔「で」より前〕だけでなく
+/// セル全体を [`AcceptanceTarget::status`] 側で組み立てた全文と比べる。「TASK-13 で接続」を
+/// 「TASK-13 で接続しない」に変えても検出するため）。
 ///
 /// panic させず `Result` で返すのは、本関数を [`repair_12_acceptance_targets_are_listed`]
 /// （正常系。`Ok` を期待）と
@@ -1562,8 +1431,7 @@ fn compare_targets_with_doc_table(
 /// ドキュメントの表と一致する件数・内容を持つことを機械照合する
 /// （TASK-91.1 の受け入れ条件「一覧化」を機械照合するテスト）。
 ///
-/// 単純な複製定数同士の突き合わせでは表だけの書き換えを検出できない
-/// （Codex レビュー指摘・4 巡目）ため、[`parse_doc_table`] で本ファイル
+/// 複製定数同士の突き合わせでは表だけの書き換えを検出できないため、[`parse_doc_table`] で本ファイル
 /// 自身のソースからモジュールドキュメントの表を実際に解析し、
 /// [`ACCEPTANCE_TARGETS`] の全行を `task`・`behavior`・`spec_fact`・
 /// `method`・`status`（状態欄全体）まで個別に照合する
@@ -1596,13 +1464,9 @@ fn find_doc_table_line<'a>(source: &'a str, task: &str) -> &'a str {
         .unwrap_or_else(|| panic!("表の行が見つからない（対象タスク: {task}）"))
 }
 
-/// 表の行 1 箇所（列ごとに異なる箇所）を書き換えると、
-/// [`compare_targets_with_doc_table`] が対応する列の不一致として検出できる
-/// ことを確認する回帰テスト（Codex レビュー指摘:
-/// 「TASK-13 で接続」を「TASK-13 で接続しない」に変えても検出できない
-/// 実装への回帰を防ぐ。加えて「表の各列すべてを完全一致で比較しているか
-/// 見直す」よう指摘されたため、status 列だけでなく 5 列すべてを表駆動で
-/// 検証する）。
+/// 表の行 1 箇所（列ごとに異なる箇所）を書き換えると、[`compare_targets_with_doc_table`] が
+/// 対応する列の不一致として検出できることを確認する回帰テスト（「TASK-13 で接続」を
+/// 「TASK-13 で接続しない」に変えた場合を含め、status 列だけでなく 5 列すべてを表駆動で検証する）。
 ///
 /// 各ケースは `TASK-13` の行から特定の列の文言だけを書き換え、
 /// [`compare_targets_with_doc_table`] の結果が `Err` になること、かつ
@@ -1723,7 +1587,7 @@ fn io5_repair12_test_root_leaves_stale_residue_untouched() {
 }
 
 /// TASK-19（IO-5）: 大文字小文字の違いのみで衝突する 2 ファイル作成が
-/// 構造化エラー（`code`・`message`）で返ること（TASK-19.2・#100）。
+/// 構造化エラー（`code`・`message`）で返ること（TASK-19.2）。
 #[test]
 fn repair_12_io5_case_collision_returns_structured_error() {
     // 前回の `Foo.txt` / `foo.txt` の残骸があると衝突の結果が変わるため、連番・作成前削除・Drop の補助を使う
@@ -1745,7 +1609,7 @@ fn repair_12_io5_case_collision_returns_structured_error() {
     );
 }
 
-/// REPAIR-12・ERR-1（#1116）: 公開 API 経由で `IoError` のメッセージ長が
+/// REPAIR-12・ERR-1: 公開 API 経由で `IoError` のメッセージ長が
 /// `MAX_IO_ERROR_MESSAGE_BYTES`（1024）で有界になることを具体値で照合する。
 #[test]
 fn err1_io_error_message_is_bounded_via_public_api() {

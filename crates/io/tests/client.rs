@@ -1,15 +1,14 @@
 //! `fandhe-container-io` の公開 API（[`PipelineClient`]・[`InFlightLimit`]）に対する
-//! 結合試験（TASK-12.1・IO-1・#73）。
+//! 結合試験（TASK-12.1・IO-1）。
 //!
 //! crate 内部のユニットテスト（`src/client.rs`）とは別に、crate 外から公開 API だけを
 //! 使って [`FrameSender`]・[`FrameReceiver`] を実装したモックトランスポートで一連の
 //! 送受信フローを検証する（coding-rust「テスト」: ユニットテストと結合テストを併置する）。
 //!
-//! [`RecordingSender`] は送信・受信の両方を実装する単一のモック型である
-//! （TASK-12.2・#74 codex 再指摘対応。P0）: [`PipelineClient::recv_ack`] は
-//! 送信に使うのと同じ接続オブジェクトからしか ACK を受信できなくなったため、送信
-//! だけを記録する別のモック sender と、任意の台本を返す別のモック receiver とを
-//! 組み合わせるテストの書き方はできない（型が合わない）。
+//! [`RecordingSender`] は送信・受信の両方を実装する単一のモック型である（TASK-12.2）:
+//! [`PipelineClient::recv_ack`] は送信に使うのと同じ接続オブジェクトからしか ACK を受信できないため、
+//! 送信だけを記録する別のモック sender と任意の台本を返す別のモック receiver を組み合わせる
+//! 書き方はできない（型が合わない）。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,8 +28,7 @@ fn test_timeout() -> IoTimeout {
 /// [`JsonLinesSendObserver::drain_lines`] は `send`（`io_send`）と `recv_ack`
 /// （`io_recv_ack`）のイベントを同じキューへ積む（[`SendObserver`] が両方の通知先を
 /// 兼ねるため）。ACK 系の観測を検証するテストは、`send` 呼び出しが残す `io_send`
-/// 行を除いた `io_recv_ack` 行だけを見る（TASK-12.2・#74 codex 指摘対応。P1・
-/// REPAIR-4）。
+/// 行を除いた `io_recv_ack` 行だけを見る（TASK-12.2・REPAIR-4）。
 fn drain_ack_lines(observer: &mut JsonLinesSendObserver) -> Vec<String> {
     observer
         .drain_lines()
@@ -40,7 +38,7 @@ fn drain_ack_lines(observer: &mut JsonLinesSendObserver) -> Vec<String> {
 }
 
 /// [`RecordingSender::recv_handle`] が返す、ACK 受信用の台本の追加・呼び出し回数
-/// 確認用の共有ハンドル（TASK-12.2・#74 codex 再指摘対応。P0）。
+/// 確認用の共有ハンドル（TASK-12.2）。
 ///
 /// [`PipelineClient::new`] へ [`RecordingSender`] の所有権を渡した後も、テスト側は
 /// このハンドル（`Arc` で共有した台本・呼び出し回数）を通じて「その後に受信させたい
@@ -73,13 +71,10 @@ impl RecvHandle {
 /// ACK 受信側は [`RecvHandle`] で積んだ台本を順に返し、空になったら常に
 /// [`IoErrorCode::Timeout`] を返す。
 ///
-/// # 送受信を同じ型に持たせる理由（TASK-12.2・#74 codex 再指摘対応。P0）
+/// # 送受信を同じ型に持たせる理由（TASK-12.2）
 ///
-/// 以前は送信を記録する `RecordingSender` と、任意の台本を返す独立した
-/// `ScriptedReceiver` を別の型として持ち、`recv_ack(&mut receiver, ..)` へ
-/// 任意の組み合わせを渡せた。本番コードの [`PipelineClient::recv_ack`] が
-/// 「送信に使うのと同じ接続オブジェクト」からしか受信できなくなったのに合わせ、
-/// テストのモックも 1 つの型へ統合する（型レベルで別接続を混ぜられないことを
+/// 本番コードの [`PipelineClient::recv_ack`] は「送信に使うのと同じ接続オブジェクト」からしか
+/// 受信できないため、テストのモックも 1 つの型にまとめる（型レベルで別接続を混ぜられないことを
 /// テスト自身でも表す）。
 #[derive(Debug, Default)]
 struct RecordingSender {
@@ -130,7 +125,7 @@ impl FrameReceiver for RecordingSender {
 /// IO-1・TASK-12.1: 未 ACK 件数が上限に達すると `send` は
 /// `IoErrorCode::ResourceExhausted` を返し、それ以上未 ACK 件数は増えない
 /// （`queue().len()` が上限のまま変わらないことで確認する）。上限到達後に
-/// [`PipelineClient::acknowledge`]（TASK-12.1・#73 codex 再指摘対応。P1）で
+/// [`PipelineClient::acknowledge`] で
 /// すべての枠を解放すれば `into_inner` がトランスポートを返し、送信済み
 /// バイト列を確認できる。
 #[test]
@@ -173,7 +168,7 @@ fn io1_public_api_pipeline_client_rejects_when_limit_reached() {
     assert_eq!(sent_bytes, vec![0, 1, 2]);
 }
 
-/// IO-1・TASK-12.1（#73 codex 再指摘対応。P1）: 満杯のあと
+/// IO-1・TASK-12.1: 満杯のあと
 /// [`PipelineClient::acknowledge`] で検証済み ACK の request id を渡して 1 枠
 /// 解放すると、公開 API だけで次の送信が成功し、id は単調増加を続ける。
 #[test]
@@ -208,16 +203,15 @@ fn io1_public_api_pipeline_client_releases_slot_and_keeps_order() {
     assert_eq!(remaining_ids, vec![1, 2]);
 }
 
-/// IO-1・TASK-12.1（#73 codex 再指摘対応。P1）: 未登録の id・二重に acknowledge
+/// IO-1・TASK-12.1: 未登録の id・二重に acknowledge
 /// 済みの id は `InvalidArgument` で拒否し、キューの状態を変更しない
 /// （二重解放の防止）。`RequestId` は crate 外から任意の値を作れない
 /// （フィールド非公開）ため、「このクライアントに未登録の id」は、別の
 /// `PipelineClient` で採番させた（このケースでは連番の数値が異なる）id を
 /// 使って再現する。連番の数値が偶然一致するケースは
 /// `io1_public_api_pipeline_client_acknowledge_rejects_same_numbered_id_from_another_client`
-/// が担う（codex 再指摘: 発行元キューの区別なしに数値だけで一致判定すると、
-/// このテストは連番が異なる値しか試していないため本来検出すべき誤解放を
-/// 見逃す）。
+/// が担う（発行元キューの区別なしに数値だけで一致判定すると、このテストは連番が異なる値しか
+/// 試していないため本来検出すべき誤解放を見逃す）。
 #[test]
 fn io1_public_api_pipeline_client_acknowledge_rejects_unknown_and_duplicate() {
     let limit = InFlightLimit::new(2).expect("2 must be a valid limit");
@@ -255,13 +249,12 @@ fn io1_public_api_pipeline_client_acknowledge_rejects_unknown_and_duplicate() {
     assert!(client.queue().is_empty());
 }
 
-/// IO-1・TASK-12.1（#73 codex 再指摘対応。P1）: 別の `PipelineClient` が発行した
+/// IO-1・TASK-12.1: 別の `PipelineClient` が発行した
 /// `RequestId` の連番部分がたまたま同値（両方とも 1 回目の送信で得た `id=0`）
 /// であっても、発行元キューが異なれば `acknowledge` は `InvalidArgument` で
 /// 拒否し、対応する ACK を一度も受けていない自分自身の枠を解放しない。
 /// 各 `PipelineClient` は連番を独立に `0` から採番するため、この検証がなければ
-/// 別クライアントの id を渡すだけで未 ACK 枠を誤って解放できてしまう
-/// （codex レビュー指摘の再現テスト）。
+/// 別クライアントの id を渡すだけで未 ACK 枠を誤って解放できてしまう。
 #[test]
 fn io1_public_api_pipeline_client_acknowledge_rejects_same_numbered_id_from_another_client() {
     let limit = InFlightLimit::new(2).expect("2 must be a valid limit");
@@ -323,7 +316,7 @@ fn io1_public_api_in_flight_limit_validation() {
     assert_eq!(over_err.code(), IoErrorCode::InvalidArgument);
 }
 
-/// TASK-12.1（#73 codex/bugbot 再指摘対応。P1・REPAIR-4・REPAIR-5）:
+/// TASK-12.1（REPAIR-4・REPAIR-5）:
 /// [`PipelineClient::observer_mut`] は crate 外からも観測フックへ到達でき、
 /// [`JsonLinesSendObserver`] にためた送信イベントを `drain_lines` で取り出せる。
 /// `on_send`（送信経路）自体は I/O をせず、取り出した行の書き出し（部分書き込み
@@ -355,9 +348,8 @@ fn repair5_public_api_observer_mut_drains_buffered_send_log() {
 /// 返す（トランスポート失敗・失効後の拒否を観測するために使う。`crate::client`
 /// 内のユニットテストにある同名モックと同じ役割）。`recv_call_count` は
 /// [`RecordingSender`] と同じ発想の共有ハンドルで、[`PipelineClient::new`] へ
-/// 渡した後も呼び出し回数を確認できるようにする（TASK-12.2・#74 codex 再指摘
-/// 対応。P0: `recv_ack` が送信に使うのと同じ接続からしか受信できないため、この
-/// モックも受信側を実装する）。
+/// 渡した後も呼び出し回数を確認できるようにする（TASK-12.2: `recv_ack` が送信に使うのと
+/// 同じ接続からしか受信できないため、このモックも受信側を実装する）。
 #[derive(Debug, Default)]
 struct AlwaysTimeoutSender {
     recv_call_count: Arc<AtomicUsize>,
@@ -386,7 +378,7 @@ impl FrameReceiver for AlwaysTimeoutSender {
     }
 }
 
-/// REPAIR-4・REPAIR-12（#73。Codex P1 再指摘対応・`client.rs:692`）: 観測先を
+/// REPAIR-4・REPAIR-12: 観測先を
 /// 明示せずに済ませられない `PipelineClient::new`（項目 J。観測フックが必須引数）に
 /// [`JsonLinesSendObserver`] を渡した既定の利用経路で、成功・拒否系すべての結果
 /// 種別（`Success`・`RejectedInvalidFrameKind`・`RejectedResourceExhausted`・
@@ -473,7 +465,7 @@ fn repair4_repair12_public_api_default_observer_path_covers_all_send_outcomes() 
     );
 }
 
-/// IO-1・TASK-12.2（#74。受入基準 1・親 #72 の受信順序）: 3 件送り、id `0, 1, 2` の
+/// IO-1・TASK-12.2（受入基準 1・受信順序）: 3 件送り、id `0, 1, 2` の
 /// ACK を送信順どおりに受け取ると、それぞれ対応する [`AckReceipt::request`] の
 /// id が一致し、キュー長が `2 → 1 → 0` と減る。
 #[test]
@@ -828,7 +820,7 @@ fn io1_acknowledge_rejects_id_already_released_by_recv_ack() {
     assert_eq!(err.code(), IoErrorCode::InvalidArgument);
 }
 
-/// TASK-12.2・#74 codex 指摘対応（P1・REPAIR-4）: `recv_ack` の成功・早期拒否
+/// TASK-12.2・REPAIR-4: `recv_ack` の成功・早期拒否
 /// （poisoned・no in-flight）・タイムアウト（トランスポート失敗）を
 /// [`PipelineClient::ack_metrics`] が結果別に計上し、[`JsonLinesSendObserver`]
 /// （`SendObserver::on_ack`）が `io_recv_ack` イベントとして通知することを
@@ -867,7 +859,7 @@ fn repair4_public_api_ack_metrics_and_observer_cover_success_and_early_reject_ou
             && lines[0].contains("\"outcome\":\"error\"")
             && lines[0].contains("\"reason\":\"rejected_no_in_flight\"")
             && lines[0].contains("\"latency_us\":0")
-            // TASK-12.2・#74 codex P1 再指摘対応（IO-1・IO-2・REPAIR-4）: `decode_ack`
+            // IO-1・IO-2・REPAIR-4: `decode_ack`
             // 前の早期拒否は ACK 種別が確定していないため `ack_kind` フィールド
             // 自体を持たない（`AckEvent::ack_kind` のドキュメント参照）。
             && !lines[0].contains("\"ack_kind\""),
@@ -926,7 +918,7 @@ fn repair4_public_api_ack_metrics_and_observer_cover_success_and_early_reject_ou
     );
 }
 
-/// TASK-12.2・#74 codex 指摘対応（P1・REPAIR-4）: `recv_ack` のプロトコル違反系
+/// TASK-12.2・REPAIR-4: `recv_ack` のプロトコル違反系
 /// （ペイロード形式・送信順〔out-of-order／unknown〕・種別対応）の各分岐が
 /// [`PipelineClient::ack_metrics`] へ個別に計上され、`SendObserver::on_ack` へも
 /// 対応する `reason` で通知されることを確認する。
@@ -1017,7 +1009,7 @@ fn repair4_public_api_ack_observer_covers_protocol_violation_outcomes() {
     let lines = drain_ack_lines(client.observer_mut());
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains("\"reason\":\"rejected_ack_kind_mismatch\""));
-    // TASK-12.2・#74 codex P1 再指摘対応（IO-1・IO-2・REPAIR-4）: 種別対応違反でも
+    // IO-1・IO-2・REPAIR-4: 種別対応違反でも
     // `decode_ack` は成功しているため、実際に受信した ACK 種別（`FLUSH_ACK`）が
     // `ack_kind` として観測イベントに残る（送信時に期待した種別ではなく、届いた
     // 種別を記録することで通常 ACK と FlushAck を区別できる）。

@@ -193,9 +193,8 @@ mod unix {
     /// REPAIR-5: 接続だけして何も送らない相手に対しては `recv_frame` が上限時間で
     /// `Timeout` を返す。
     ///
-    /// #1130: client は固定 sleep ではなく、server の判定完了の合図
-    /// （`release_tx`）まで接続を保持する（`repair5_uds_recv_times_out_on_trickling_peer`
-    /// と同じ形。C2・#820）。
+    /// client は固定 sleep ではなく、server の判定完了の合図（`release_tx`）まで接続を保持する
+    /// （`repair5_uds_recv_times_out_on_trickling_peer` と同じ形。C2）。
     #[test]
     fn repair5_uds_recv_times_out_on_silent_peer() {
         let dir = TempSocketDir::new();
@@ -243,12 +242,10 @@ mod unix {
     /// REPAIR-5: 1 バイトずつ間隔を空けて送ってくる相手でも、フレーム全体の期限で
     /// `Timeout` になる（1 回の read ごとの期限ではないことの確認）。
     ///
-    /// C2（#820 レビュー指摘）: client は「間隔を空けて送る」ループを終えた
-    /// あと、`recv_timeout` で server 側の判定完了（`tx.send`）を待ってから
-    /// 切断する。固定の sleep 時間で「server の期限より十分長く接続を保つ」
-    /// ことを狙うのではなく、実際に server が期限切れの判定を終えるまで
-    /// 同期することで、スケジューリングの遅れ（CI 環境の負荷等）で client が
-    /// 先に切断し `Unavailable` になってしまうレースを構造的に無くす。
+    /// C2: client は「間隔を空けて送る」ループを終えたあと、`recv_timeout` で server 側の判定完了
+    /// （`tx.send`）を待ってから切断する。固定の sleep で「server の期限より十分長く接続を保つ」
+    /// ことを狙うのではなく、server が期限切れの判定を終えるまで同期することで、スケジューリングの
+    /// 遅れ（CI 環境の負荷等）で client が先に切断し `Unavailable` になってしまうレースを構造的に無くす。
     #[test]
     fn repair5_uds_recv_times_out_on_trickling_peer() {
         let dir = TempSocketDir::new();
@@ -382,13 +379,13 @@ mod unix {
         assert_eq!(err.code(), IoErrorCode::Unavailable);
     }
 
-    /// IO-1・REPAIR-5・#820（PR #1113 の macOS CI 失敗の修正）: client が完全な
+    /// IO-1・REPAIR-5: client が完全な
     /// フレームを 2 件送り切ってから close しても、server は受信バッファに残った
     /// 2 件とも受信でき、3 回目の `recv_frame` で `Unavailable` になる。
     ///
     /// macOS では相手の close 後に `set_read_timeout` が `EINVAL` を返すため、
-    /// 以前の実装は最初の `recv_frame` で `Unavailable` を返し、相手が最後に
-    /// 送ったフレームを失っていた（本テストはその回帰を捕まえる）。2 件にするのは、
+    /// 最初の `recv_frame` で `Unavailable` を返すと、相手が最後に送ったフレームを失う（本テストは
+    /// その回帰を捕まえる）。2 件にするのは、
     /// 1 件目の受信後に blocking へ戻したソケットで 2 件目の受信が再び受信バッファの
     /// 残りを読む経路を通すため。server が読む前に client が書き切って close
     /// できるよう、ペイロードは macOS の UDS の既定の送信バッファ（数 KiB）より
@@ -457,7 +454,7 @@ mod unix {
         );
     }
 
-    /// TASK-13.4・IO-1（#796・#820 レビュー指摘の 0b・0 コミット項目）: 制御
+    /// TASK-13.4・IO-1: 制御
     /// フレーム（`Flush`）が `MAX_CONTROL_PAYLOAD_LEN` を超える長さを申告すると、
     /// `recv_frame` は本体を読む前に `ReceiveLimits::admit` により
     /// `ResourceExhausted` で拒否する。その後は P1-3 により `Unavailable` になる。
@@ -509,7 +506,7 @@ mod unix {
         let _ = client_thread.join();
     }
 
-    /// F・#820（codex P1 指摘対応）: `UdsServer::bind` に構築時に渡した
+    /// F: `UdsServer::bind` に構築時に渡した
     /// [`ReceiveLimits`] が、`ReceiveLimits::default()` ではなく実際に
     /// `recv_frame` の確保前検証へ反映される。既定値より小さい上限を設定した
     /// `Write` フレームは、本体バッファを確保する前に `ResourceExhausted` で
@@ -564,7 +561,7 @@ mod unix {
         let _ = client_thread.join();
     }
 
-    /// IO-1・REPAIR-2（#820 レビュー指摘）: サーバー側はクライアントから
+    /// IO-1・REPAIR-2: サーバー側はクライアントから
     /// `Ack` フレームを受け取ることを想定していない（サーバーが `Ack` を返す側）。
     /// `recv_frame` は本体を読む前に `InvalidArgument` で拒否し、その後は P1-3
     /// により `Unavailable` になる。
@@ -607,7 +604,7 @@ mod unix {
         let _ = client_thread.join();
     }
 
-    /// IO-1・REPAIR-2（#820 レビュー指摘）: `FlushAck` も同様に
+    /// IO-1・REPAIR-2: `FlushAck` も同様に
     /// サーバーが返す側の種別であり、クライアントから届くのはプロトコル違反
     /// として拒否する。
     #[test]
@@ -760,10 +757,9 @@ mod unix {
         assert!(!path.exists(), "no socket file must be created");
     }
 
-    /// security.md（UDS 観点。#820 レビュー指摘の回帰テスト）: 親ディレクトリが
-    /// `0o755`（group / other は書き込めないが read / search は許す）でも、
-    /// owner 以外への一切のアクセスを拒否する強化後の検証で `bind` を拒否する。
-    /// 強化前（`mode & 0o022`）はこのケースを通してしまっていた。
+    /// security.md（UDS 観点）: 親ディレクトリが `0o755`（group / other は書き込めないが read / search は
+    /// 許す）でも、owner 以外への一切のアクセスを拒否する検証で `bind` を拒否する（`mode & 0o022` だけでは
+    /// このケースを通してしまう）。
     #[test]
     fn io1_uds_bind_rejects_parent_readable_by_others() {
         let dir = TempSocketDir::with_mode(0o755);
@@ -780,7 +776,7 @@ mod unix {
         assert!(!path.exists(), "no socket file must be created");
     }
 
-    /// C1・security.md（UDS 観点。#820 レビュー指摘の回帰テスト）: 親ディレクトリ
+    /// C1・security.md（UDS 観点）: 親ディレクトリ
     /// 自体が symlink の場合、`bind` は `InvalidArgument` として拒否し、symlink
     /// 先にソケットファイルを作らない（`imp::validate_parent_dir` の
     /// `is_symlink` 検査）。
@@ -815,7 +811,7 @@ mod unix {
         );
     }
 
-    /// C1・security.md（UDS 観点。#820 レビュー指摘の回帰テスト）: bind 先の
+    /// C1・security.md（UDS 観点）: bind 先の
     /// パス自体が既存の symlink の場合も `bind` は `InvalidArgument` として
     /// 拒否し、その symlink を消さない（`imp::reject_existing_path` は
     /// `symlink_metadata` で symlink 自体を検出し、自動 unlink はしない）。
@@ -844,20 +840,17 @@ mod unix {
         );
     }
 
-    /// security.md（UDS 観点）・PLUG-12・J2・#820（codex P0 指摘対応）: bind 後、
+    /// security.md（UDS 観点）・PLUG-12・J2: bind 後、
     /// 別 uid がソケットへ到達できない前提が親ディレクトリで担保されている
     /// （親ディレクトリは symlink でないディレクトリで、モードは bind 前と同じ
     /// `0700` のまま〔group / other のビットがない〕、所有者はソケットファイルの
     /// 所有者〔bind したプロセスの実効 uid〕と同じ）。`UdsServer` を drop すると
     /// ソケットファイルが削除される。
     ///
-    /// ソケットファイル自体のモードは bind 時の umask に従い、`UdsServer` は
-    /// 変更しない（bind 後にパスを再解決する chmod を廃止した。
-    /// `UdsServer::bind` の「ソケットファイルのモード」節）ため、ここでは
-    /// ソケットファイルのモードの値を検査しない（umask 000 では `0777` になる）。
-    /// 旧テスト `io1_uds_socket_file_mode_and_cleanup` はソケットが `0600` で
-    /// あることで「owner 以外が到達できない」ことを確かめていたが、その担保が
-    /// 親ディレクトリへ移ったため、同じ目的を親ディレクトリの不変条件で確かめる。
+    /// ソケットファイル自体のモードは bind 時の umask に従い、`UdsServer` は変更しない
+    /// （`UdsServer::bind` の「ソケットファイルのモード」節）ため、ここではソケットファイルのモードの値を
+    /// 検査しない（umask 000 では `0777` になる）。「owner 以外が到達できない」ことは、ソケットファイルの
+    /// モードではなく親ディレクトリの不変条件で確かめる。
     #[test]
     fn io1_plug12_uds_parent_dir_guards_socket_access_and_cleanup() {
         let dir = TempSocketDir::new();
@@ -885,7 +878,7 @@ mod unix {
         assert!(!path.exists(), "socket file must be removed after drop");
     }
 
-    /// PLUG-12・J3・#820（codex P1 指摘対応）: bind 後に元のパスが unlink され、
+    /// PLUG-12・J3: bind 後に元のパスが unlink され、
     /// 別の listener が同じパスへ bind した場合、古い `UdsServer` の drop は
     /// 新しいソケットを削除しない（bind 直後に記録した `(dev, ino)`・所有者 uid と
     /// 一致しないため）。新しいソケットはパスに残り、接続できる。
@@ -924,15 +917,14 @@ mod unix {
             .expect("the new listener must receive the connection");
     }
 
-    /// REPAIR-5（#820 レビュー指摘）: 書き込みがブロックし続ける相手に対しては
+    /// REPAIR-5: 書き込みがブロックし続ける相手に対しては
     /// `send_frame` がフレーム全体の期限で `Timeout` を返し（送信側の
     /// `write_all_until` のタイムアウト経路）、その後は P1-3 により
     /// `Unavailable` になる。
     ///
-    /// #1130: client は固定 sleep ではなく、server の判定完了の合図
-    /// （`release_tx`）まで接続を保持する。固定 sleep だと、遅い CI（macOS 等）で
-    /// 16 MiB の準備が client の close に間に合わず、1 回目が `Timeout` でなく
-    /// `Unavailable` になっていた（REPAIR-5・TASK-13.2.1）。
+    /// client は固定 sleep ではなく、server の判定完了の合図（`release_tx`）まで接続を保持する。
+    /// 固定 sleep だと、遅い CI（macOS 等）で 16 MiB の準備が client の close に間に合わず、1 回目が
+    /// `Timeout` でなく `Unavailable` になり得る（REPAIR-5・TASK-13.2.1）。
     #[test]
     fn repair5_uds_send_times_out_on_unresponsive_peer() {
         let dir = TempSocketDir::new();
@@ -991,7 +983,7 @@ mod unix {
         let _ = client_thread.join();
     }
 
-    /// A3（#820 レビュー指摘。REPAIR-4・REPAIR-5・IO-1・P1-3）: 公開 API
+    /// A3（REPAIR-4・REPAIR-5・IO-1・P1-3）: 公開 API
     /// （[`UdsServer`]・[`UdsConnection`]・[`JsonLinesServerObserver`]）だけを
     /// 使い、Accept 成功・Recv 成功・Recv 拒否（`Ack` 受信）・poison 後の拒否・
     /// Send 成功のそれぞれが `io_server` の JSON 行として観測フックへ届くことを
@@ -1113,7 +1105,7 @@ mod unix {
         );
     }
 
-    /// A1・REPAIR-4（#820 レビュー指摘）: `UdsServer::accept` のタイムアウトも
+    /// A1・REPAIR-4: `UdsServer::accept` のタイムアウトも
     /// `ServerOp::Accept`・`ServerOutcome::Failure` として観測フックへ通知される
     /// （成功だけでなく失敗も含め、全分岐で 1 回通知する契約の確認）。
     #[test]

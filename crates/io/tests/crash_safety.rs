@@ -1,18 +1,17 @@
-//! SIGKILL 耐性テスト（IO-3・TASK-18）の結合試験とハーネス（TASK-18.1.1・#825、TASK-18.1.2・#826）。
+//! SIGKILL 耐性テスト（IO-3・TASK-18）の結合試験とハーネス（TASK-18.1.1・TASK-18.1.2）。
 //!
 //! `tests/bin/crash_test_server.rs`（専用 feature `crash-test-server` でのみビルドされる
-//! テスト用サーバー）を子プロセスとして起動し、SIGKILL で強制終了できることを確かめる（#825）。
-//! さらに #826 で、クライアント側の ACK 観測・kill 位置の制御（`unix::KillPoint`）・
-//! 有効 / 無効試行の判定（`trial` モジュール）・有効試行を集める試行ループを追加した。
+//! テスト用サーバー）を子プロセスとして起動し、SIGKILL で強制終了できることを確かめる。
+//! クライアント側の ACK 観測・kill 位置の制御（`unix::KillPoint`）・有効 / 無効試行の判定
+//! （`trial` モジュール）・有効試行を集める試行ループも持つ。
 //! 判定ロジックは OS 非依存の `trial` に置き 3 OS でユニットテストする。
 //!
-//! #95（TASK-18.2）で、kill 後に `data.bin` を読んで seq 0..n と照合する損失計測と、
-//! 対照ケースを追加した。#1832 で未フラッシュ対照を作り直した（下記）。
+//! TASK-18.2 の損失計測（kill 後に `data.bin` を読んで seq 0..n と照合）と対照ケースも持つ。
 //! - フラッシュ済み（`io3_flushed_data_survives_10_valid_sigkills`）: 有効 10/10 で損失 0 を検証する。
 //!   保証範囲は「プロセス強制終了（SIGKILL）後に、FLUSH ACK 済みデータが OS 経由の再読込で
 //!   欠落・重複なく見えること」に限る。再読込はページキャッシュ経由のため、電源断・カーネル
 //!   クラッシュ後の媒体上の永続化（IO-2 の fsync 等価の保証）はこの試験では検証しない。
-//! - 未フラッシュ対照（#1832）: 製品の `AppendFileSink` は通常 ACK を `write()` 後に返し、
+//! - 未フラッシュ対照: 製品の `AppendFileSink` は通常 ACK を `write()` 後に返し、
 //!   SIGKILL ではページキャッシュが残るため、未フラッシュでも損失 0 で対照にならない。
 //!   そこで `persist` まで書き込みをメモリに保持する試験専用 sink（`crash_test_server --sink
 //!   deferred`。製品コードには入らない）を相手役にし、2 ケースの対を作る。
@@ -21,7 +20,7 @@
 //!   は FLUSH ACK の直後に kill して損失 0 を検証する。示せる範囲は「FLUSH ACK が `persist` 成功の
 //!   後にだけ返ること」と「計測が損失を検出できること」までで、媒体への永続化（IO-2）は対象外。
 //!
-//! 複数ファイルと新設ディレクトリ（#3167・IO-3）: `io3_file_ops_flushed_files_and_new_dirs_survive_10_valid_sigkills`
+//! 複数ファイルと新設ディレクトリ（IO-3）: `io3_file_ops_flushed_files_and_new_dirs_survive_10_valid_sigkills`
 //! は、`crash_test_server --sink file-ops`（製品の `serve_file_connection`。Create・WriteFile・Close）
 //! へ本番の `UdsClientConnection` + `PipelineClient` の型つき API で 4 ファイル（新設の多段
 //! ディレクトリ配下を含む）を書き、FLUSH ACK の直後に SIGKILL して、再読込で全ファイルと
@@ -30,20 +29,20 @@
 //! このモードには未フラッシュの対照を置かない（製品の経路は `write()` の後に Ack を返し、SIGKILL
 //! ではページキャッシュが残るため損失 0 になる。`serve_file_connection` に sink を差し込む口も無い）。
 //!
-//! 件数の可視化（#1833）: 環境変数 `FANDHE_CONTAINER_CRASH_SUMMARY_DIR` に既存の実ディレクトリを
+//! 件数の可視化: 環境変数 `FANDHE_CONTAINER_CRASH_SUMMARY_DIR` に既存の実ディレクトリを
 //! 渡すと、各ケースの `crash_summary` 行を `<dir>/<case>.json` へ排他作成（0600）で書く
 //! （未設定なら書かない。空・symlink・不在は失敗）。CI の `platform-ci` はこれを
 //! `scripts/check-crash-summary.sh`（`make crash-summary-check`）で検証し `GITHUB_STEP_SUMMARY` に表を出す。
 //! 同じディレクトリでの再実行は排他作成のため失敗するので、毎回新規ディレクトリを使う。
 //!
-//! CI 回帰への組み込みは実装済み（#827）: `platform-ci`（PR は ubuntu・main は 3 OS）と `rust-ci`（`--all-features`）で
+//! CI 回帰には組み込み済み: `platform-ci`（PR は ubuntu・main は 3 OS）と `rust-ci`（`--all-features`）で
 //! 実行し、実機前提テストとしては分離しない。`platform-ci` は存在確認ステップで無言除外を検出する。
 //!
 //! 未実装（TASK-18 の人間担当）: 実測結果レポートと対照としての妥当性の判断。
 //! ここの小さい目標数の結合試験（`io3_harness_*`）は試行ループの挙動だけを確かめる（REPAIR-3）。
 //! Windows など UDS 未対応 OS では、未対応終了コード 5 を返すことだけを確かめる。
 
-// kill 後の回収を期限つきにする共有補助（#3303・REPAIR-5）。unix・other の両 mod から使う。
+// kill 後の回収を期限つきにする共有補助（REPAIR-5）。unix・other の両 mod から使う。
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 

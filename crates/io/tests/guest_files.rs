@@ -119,7 +119,7 @@ fn io5_nfc_then_nfd_create_is_rejected_without_creating_second_file() {
     assert_eq!(names, vec![std::ffi::OsString::from("caf\u{e9}.txt")]);
 }
 
-/// IO-5・TASK-19.2（Codex P1 指摘）: 同じ共有ルートに別々の
+/// IO-5・TASK-19.2: 同じ共有ルートに別々の
 /// [`GuestFileCreator`] インスタンス（プロセス間の競合を模す。`Mutex` は共有
 /// しない）から大文字小文字だけが違う作成を同時に出しても、大小違いの項目が
 /// 両方とも残ることはなく、成功した件数と残った項目の件数が一致する（作成後の

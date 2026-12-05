@@ -209,13 +209,10 @@ mod unix {
     /// `WritebackSettings::from_batch_size_arg(batch_size)` を
     /// [`WritebackSettings::bind`] → [`BoundWriteback::accept`] →
     /// [`BoundConnection::serve`] という経路で呼び、`batch_size` 件ごとに
-    /// ACK がバッチとして届くことを確認する（R1・REPAIR-2・#78・#1115 codex
-    /// レビュー指摘対応。`bind` 側の `ReceiveLimits` と `serve` 側の
-    /// `BatchConfig` を個別に取り出して別々に渡すのではなく、同じ
-    /// `settings` から生まれた `BoundWriteback` / `BoundConnection` を経由する
-    /// 実際の呼び出し経路を検証する。`BoundConnection::serve` は
-    /// `BatchConfig` を引数に取らないため、別の設定値を混ぜる経路自体が
-    /// 無い）。
+    /// ACK がバッチとして届くことを確認する（R1・REPAIR-2）。`bind` 側の `ReceiveLimits` と `serve` 側の
+    /// `BatchConfig` を個別に取り出して別々に渡すのではなく、同じ `settings` から生まれた
+    /// `BoundWriteback` / `BoundConnection` を経由する実際の呼び出し経路を検証する。
+    /// `BoundConnection::serve` は `BatchConfig` を引数に取らないため、別の設定値を混ぜる経路自体が無い。
     fn run_batch_size_case(batch_size: usize, batches: usize) {
         let dir = TempSocketDir::new();
         let socket_path = dir.socket_path();
@@ -286,15 +283,14 @@ mod unix {
         run_batch_size_case(64, 1);
     }
 
-    /// IO-1・TASK-13.3・#1115 Bugbot レビュー指摘対応: `WritebackSettings::bind`
+    /// IO-1・TASK-13.3: `WritebackSettings::bind`
     /// が返す [`fandhe_container_io::BoundWriteback`] は、渡した `observer` を
     /// ラッパーの中へ隠さず `observer()` / `observer_mut()` 経由で取り出せる。
     /// `JsonLinesServerObserver` を bind に渡した場合、`accept` が発火させる
     /// Accept イベントが `observer_mut().drain_lines()` で実際に取り出せる
     /// ことを、素の `NoopServerObserver` ではなく `JsonLinesServerObserver` を
-    /// 使った実接続で確認する（推奨経路〔bind/accept〕にこの観測フックを渡すと
-    /// Accept / 接続イベントを収集できなくなっていた、という指摘の再現条件を
-    /// そのまま実行する）。
+    /// 使った実接続で確認する（推奨経路〔bind/accept〕に観測フックを渡しても Accept / 接続イベントを
+    /// 収集できること）。
     #[test]
     fn io1_settings_bound_writeback_observer_forwards_accept_events() {
         use fandhe_container_io::JsonLinesServerObserver;

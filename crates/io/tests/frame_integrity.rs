@@ -26,9 +26,9 @@
 //! 各ケースはチェックサムを再計算していない改ざん（受信側が検出できる想定の破壊）
 //! のみを扱う。
 //!
-//! # ヘッダ CRC（`header_crc`）追加に伴う注記（#67・#115・REPAIR-5）
-//! [`FrameHeader`] は 2026-09-28 の設計レビューでヘッダ単体の CRC-32C
-//! （`header_crc`）を持つよう拡張された。`payload_len` フィールドだけを
+//! # ヘッダ CRC（`header_crc`）に関する注記（REPAIR-5）
+//! [`FrameHeader`] はヘッダ単体の CRC-32C
+//! （`header_crc`）を持つ。`payload_len` フィールドだけを
 //! 生バイトで書き換える改ざんは、`header_crc` を再計算しない限り
 //! [`FrameHeader::from_bytes`] の検証（`header_crc` を最初に検証する）で
 //! `IoErrorCode::DataLoss` として即座に拒否される。本ファイルは公開 API

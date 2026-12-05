@@ -1,66 +1,24 @@
-//! macOS / Windows のバックエンドを plugin 発見・登録機構（PLUG-4）経由で解決する入口（TASK-79.4・CLI-1・PLUG-4・PLUG-11・MS-6）。
+//! macOS / Windows のバックエンドを plugin 発見・登録機構（PLUG-4）経由で解決する入口
+//! （TASK-79.4・CLI-1・PLUG-4・PLUG-11・MS-6）。
 //!
-//! `create_start::production_runtime` が非 Linux でだけ呼ぶ。Linux は plugin を介さず core を直接呼ぶ。
-//! 本 CLI は `crates/platform-macos`・`crates/platform-windows` およびそれらの plugin crate へ直接依存せず
-//! （`make check-cli-backend-deps` が `cargo tree` で機械判定する）、core の発見
-//! （`plugin_discovery`）・レジストリ・信頼性検証（`plugin_trust`）だけを使う。
+//! `create_start::production_runtime` が非 Linux でだけ呼ぶ（Linux は plugin を介さず core を直接呼ぶ）。
+//! 本 CLI は `crates/platform-macos`・`crates/platform-windows` およびそれらの plugin crate へ直接依存せず（`make check-cli-backend-deps`
+//! が `cargo tree` で機械判定する）、core の発見・レジストリ・信頼性検証（`plugin_trust`）だけを使う。
 //!
 //! 段階: 発見 → レジストリ登録 → 期待名の plugin を引く → 信頼性検証（所有者・モード・許可済みハッシュ）。
 //! 各段階の失敗は固定文言の [`TraitError`] に落とし、パス・plugin 名・検証失敗の詳細は出力へ反射しない
 //! （インジェクション・情報漏えい回避）。未検証の候補は spawn も接続もしない（fail-closed。PLUG-11）。
+//! 失敗の分類と文言は [`BackendFailure`] の表（SSOT）に集約する。
 //!
-//! # 監査（SEC-4・PLUG-11・#2013）
-//!
-//! 信頼性検証の拒否（所有者・モード・ハッシュ・検証しないホスト）は core の `ScopedAllowlists::verify_audited` で検証し、
-//! 拒否 1 回につき層 `plugin_trust` の監査レコードを 1 件、`AuditSink` へ記録する。本番の記録先は
-//! `unavailable` が `FileAuditSink::open_in_state_root`（`<状態ルート>/@audit.log`）で作る。記録先を作れない
-//! ときは、常にその `TraitError` を返す私的な sink を渡し、`AuditDelivery::SinkFailed` として扱う（黙って捨てない。
-//! 何もしない sink は作らない）。記録の成否は CLI の終了コード・構造化エラーを変えない（fail-closed）。
-//! 記録の結果（delivery）自体は出力しない。失敗の通知は sink 側が出す: 書き込み失敗は `FileAuditSink`、
-//! 記録先の作成失敗は私的な sink が、どちらも固定スキーマ 1 行を stderr へ出す（REPAIR-4。パス・errno は含めない）。記録に `container_id` は付けない: 検証はコンテナを特定する前にバックエンドを解決するために走り
-//! （create・start・stop・delete・list・logs のどれでも）、特定のコンテナに属さないため。
-//!
-//! 現状（REPAIR-3。実装済みを装わない）:
-//! - 既定の探索先: macOS は system の `/usr/local/libexec/fandhe-container/plugins` と user の
-//!   `<XDG_DATA_HOME>/fandhe-container/plugins`（無ければ `~/Library/Application Support/fandhe-container/plugins`）の
-//!   2 か所（#1863）。Windows は空で、実環境では「候補なし」になる（#1415・#1539）。
-//! - 信頼性検証: macOS は core で実装済み（拡張 ACL を含む。#1865）で、拒否は `Untrusted` に写す。Windows はホストで
-//!   検証せず（core が `Unsupported` で拒否）、`TrustNotPerformedOnHost` に写す。この拒否も `unsupported` として記録を
-//!   試みる。macOS は `FileStateStore` 対応済み（OCI-5）で記録先を作れ、主経路（#2429）が成功すれば監査ファイルに残る
-//!   （代替経路は未実装で、主経路が失敗すれば `SinkFailed`。#2430）。Windows ホストは `FileStateStore::open` が
-//!   設計上の恒久拒否（`FailedPrecondition`。#2428 の案 C・#4332）を返し記録先を持たないため、記録は `SinkFailed` になる。
-//! - 許可済みハッシュ一覧: 候補が見つかった後で core の `ScopedAllowlists::load_default` で呼び出しごとに読み、
-//!   候補を自分のスコープの一覧だけで照合する（#4697・I5。設計は `docs/design/plugin-hash-allowlist.md`・#2231）。
-//!   スコープの一覧が無いときの拒否は `AllowlistMissing`、一覧が読めない・信頼できない・不正なら
-//!   `AllowlistUntrustedOrMalformed` に写す（#2231 の決定 (10)）。
-//!   macOS の既定の user の置き場所は祖先（ホーム）の既定の拡張 ACL で拒否されうる（扱いは #3110）。
-//! - macOS（`plugin` feature あり）は、発見・一覧・検証・監査・計測を core の入口 `open_backend_runtime` に任せ、
-//!   入口の失敗の種別を [`BackendFailure`] へ写す（#4705・plugin-backend-wiring.md 4.10）。開けたら死活確認
-//!   （`ping`）を 1 往復させ、失敗は `LaunchFailed` / `TimedOut` / `ProtocolViolation` に分ける。peer 拒否の監査は
-//!   core の `open_peer_audit_relay` が作る中継へ送る（作れなければ `Unavailable`。4.7）。死活確認が通っても
-//!   都度起動ではコマンドをまたいでコンテナを保てないため `DetachedLifecycleUnsupported` で止まる（段階 2・#370）。
-//!   Windows は従来どおりこの関数の中で発見・検証し、`TrustNotPerformedOnHost` で止まる。
-//! - CLI 経由の 3 OS 最終確認は TASK-125。RPC を配線する際は REPAIR-5 のタイムアウトを必須とする。
-//!
-//! したがって [`backend_failure`] は現状必ず失敗を返す。
-//!
-//! # 失敗の識別子（C1・TASK-79.4 追補）
-//!
-//! plugin 解決の失敗は [`BackendFailure`] の閉じた列挙と固定文言表（SSOT）に集約する。create 系は文言がそのまま
-//! stderr へ届き、`list` / `logs` は `list_logs::store_open_failure` が [`BackendFailure::classify`] で
-//! 表との完全一致を確かめたときだけ同じ定数を出す（「未導入」と「信頼性検証の拒否」を区別できる）。
-//! 発見の失敗だけは走査の 3 コードも受け、コードは元のまま出す（#4705）。
-//! 表に無い失敗（`--root` 不正・発見の I/O エラー等）は従来どおり汎用文言に落とし、core の
-//! `TraitError::message` を出力へ流さない。
-//!
-//! # 配線時に再評価する事項（#1869 の設計・TASK-122）
-//!
-//! - PATH 由来の候補の扱い（A1）: 登録前に除く（#2231 の決定 (7)・#4671）。[`backend_failure`] は
-//!   core の `DiscoveryReport::registry_without_path` でレジストリを作るため、`PluginDirKind::Path` の候補は
-//!   名前が一致しても採用されず「未導入」になる。警告は呼び出し元が先に出力する。
-//! - `PluginTrustError` の写像（C2）: その `Display` と `From<PluginTrustError> for TraitError` は拒否対象の
-//!   パスを含む。出力へ流すときは `?` で `TraitError` へ変換せず、`kind()` だけを本 module の固定文言表へ
-//!   写し、パス・plugin 名を出力へ反射しないこと（配線時のレビュー観点）。
+//! - 監査（SEC-4・PLUG-11）・記録先・探索先・macOS の入口（`plugin` feature あり）は `unavailable` の doc、
+//!   段階ごとの失敗の写像は `backend_failure` の doc。
+//! - 現状（REPAIR-3。実装済みを装わない）: CLI 経由の 3 OS 最終確認は TASK-125。RPC を配線する際は REPAIR-5 の
+//!   タイムアウトを必須とする。したがって [`backend_failure`] は現状必ず失敗を返す。
+//! - `list` / `logs` の失敗は `list_logs::store_open_failure` が [`BackendFailure::classify`] で表との完全一致を確かめたときだけ
+//!   同じ定数を出す（発見の失敗だけは走査の 3 コードも受け、コードは元のまま）。表に無い失敗は汎用文言に
+//!   落とし、core の `TraitError::message` を出力へ流さない。`PluginTrustError` の `Display` と `From<PluginTrustError> for TraitError` は
+//!   拒否対象のパスを含む（C2）ため、出力へ流すときは `?` で `TraitError` へ変換せず `kind()` だけを固定文言表へ
+//!   写す（TASK-122）。
 
 use std::io::Write;
 #[cfg(feature = "plugin")]
@@ -96,25 +54,25 @@ pub(super) enum BackendFailure {
     NotInstalled,
     TrustNotPerformedOnHost,
     Untrusted,
-    /// 候補のスコープの許可済みハッシュ一覧が無い（#2231 の決定 (5)(10)・I5）。
+    /// 候補のスコープの許可済みハッシュ一覧が無い（I5）。
     AllowlistMissing,
-    /// 許可済みハッシュ一覧が読めない・信頼できない・不正（#2231 の決定 (6)(10)・I5）。
+    /// 許可済みハッシュ一覧が読めない・信頼できない・不正（I5）。
     AllowlistUntrustedOrMalformed,
-    /// 発見の走査が失敗した（core の入口の `DiscoveryFailed`。#4705）。コードの表の `Internal` は既定で、
+    /// 発見の走査が失敗した（core の入口の `DiscoveryFailed`）。コードの表の `Internal` は既定で、
     /// 入口の経路は走査のコード（権限 6・上限 5・その他 1）を保つ（[`error_for_open`]）。
     DiscoveryFailed,
     /// 検証を通過した plugin の起動対象・セッションを作れなかった、または死活確認の往復で起動・接続・peer 認証に
-    /// 失敗した（core の入口と probe の `LaunchFailed`。#4705）。
+    /// 失敗した（core の入口と probe の `LaunchFailed`）。
     LaunchFailed,
-    /// 死活確認の往復が期限を過ぎた（core の probe の `TimedOut`。#4705・設計 4.10）。
+    /// 死活確認の往復が期限を過ぎた（core の probe の `TimedOut`。設計 4.10）。
     TimedOut,
-    /// 死活確認の応答がプロトコルに違反した（core の probe の `ProtocolViolation`。#4705・設計 4.10）。
+    /// 死活確認の応答がプロトコルに違反した（core の probe の `ProtocolViolation`。設計 4.10）。
     ProtocolViolation,
     /// 検証を通過して死活確認も通ったが、都度起動（段階 1・設計 4.4 の A）ではコマンドをまたいでコンテナを
-    /// 保てないため操作の往復はせずに止める（#4705。常駐の保持役は段階 2・#370）。
+    /// 保てないため操作の往復はせずに止める（常駐の保持役は段階 2・#370）。
     DetachedLifecycleUnsupported,
     /// 起動の配線を持たない構成（`plugin` feature 無効の macOS・Windows）で検証を通過した。
-    /// `plugin` feature 有効の macOS は core の入口を通るため返さない（#4705）。
+    /// `plugin` feature 有効の macOS は core の入口を通るため返さない。
     NotInvokable,
     NoBackend,
 }
@@ -173,7 +131,7 @@ impl BackendFailure {
     }
 
     /// 種別が受けるコードか。表のコードに加え、[`Self::DiscoveryFailed`] だけは入口が保つ走査のコード
-    /// （[`DISCOVERY_CODES`]。[`error_for_open`]）も受ける（#4705）。
+    /// （[`DISCOVERY_CODES`]。[`error_for_open`]）も受ける。
     fn accepts(self, code: ErrorCode) -> bool {
         code == self.code() || (self == Self::DiscoveryFailed && DISCOVERY_CODES.contains(&code))
     }
@@ -244,19 +202,17 @@ pub(super) fn host_backend() -> Option<BackendPlugin> {
 
 /// 発見結果を登録・検証し、現時点で到達できる段階の失敗を返す（常に失敗。モジュール doc 参照）。
 ///
-/// 対応表: 候補なし → `FailedPrecondition`、ホストが検証しない（Windows）→ `Unimplemented`、
-/// 検証・ハッシュ照合の拒否（macOS の拡張 ACL を含む）→ `PermissionDenied`、全検証通過後（起動未実装）→ `Unimplemented`。
-/// 同名候補の shadowed へは自動フォールバックしない（レジストリの契約どおり）。
-///
-/// PATH 由来の候補は登録前に除く（#2231 の決定 (7)・#4671。モジュール doc の A1）。警告は `report` に残るが、
-/// 出力は呼び出し元が本関数より先に行う。
-///
-/// 候補が見つかった後で許可済みハッシュ一覧を `load` で呼び出しごとに読み（本番は core の
-/// `ScopedAllowlists::load_default`。キャッシュしない。#2231 の決定 (8)）、候補を自分のスコープの一覧だけで照合する
-/// （(2)）。試験は `ScopedAllowlists::load_in` で隔離した一覧を渡す。一覧の読み込みの成否と所要時間は `recorder` へ
-/// 記録される（REPAIR-4。op ログの出力経路へ渡すのは呼び出し元の [`unavailable`]）。
-///
-/// 信頼性検証の拒否は `sink` へ 1 件記録する（SEC-4・#2013。モジュール doc の「監査」）。記録の成否は戻り値を変えない。
+/// - 対応表: 候補なし → `FailedPrecondition`、ホストが検証しない（Windows）→ `Unimplemented`、検証・ハッシュ照合の
+///   拒否（macOS の拡張 ACL を含む）→ `PermissionDenied`、全検証通過後（起動未実装）→ `Unimplemented`。
+///   同名候補の shadowed へは自動フォールバックしない（レジストリの契約どおり）。
+/// - PATH 由来の候補は登録前に除く（core の `DiscoveryReport::registry_without_path`。`PluginDirKind::Path` の候補は名前が
+///   一致しても「未導入」。A1）。警告は `report` に残るが、出力は呼び出し元が本関数より先に行う。
+/// - 許可済みハッシュ一覧（設計は `docs/design/plugin-hash-allowlist.md`）は候補が見つかった後で `load` により
+///   呼び出しごとに読み（本番は core の `ScopedAllowlists::load_default`。キャッシュしない）、
+///   候補を自分のスコープの一覧だけで照合する。
+///   試験は `ScopedAllowlists::load_in` で隔離した一覧を渡す。読み込みの成否と所要時間は `recorder` へ記録される（REPAIR-4。
+///   op ログの出力経路へ渡すのは呼び出し元の [`unavailable`]）。
+/// - 信頼性検証の拒否は `sink` へ 1 件記録する（SEC-4。モジュール doc の「監査」）。記録の成否は戻り値を変えない。
 pub(super) fn backend_failure(
     backend: BackendPlugin,
     report: DiscoveryReport,
@@ -284,7 +240,7 @@ pub(super) fn backend_failure(
     failure_for_verification(verified, lists.for_scope(candidate.origin())).into_error()
 }
 
-/// 一覧の読み込みの失敗（`AllowlistLoadError::code`）から分類への写像（#2231 の決定 (6)(10)）。
+/// 一覧の読み込みの失敗（`AllowlistLoadError::code`）から分類への写像。
 /// 一覧の検証も plugin と同じ判定のため、検証しないホストの `Unimplemented` は
 /// [`BackendFailure::TrustNotPerformedOnHost`] に、それ以外（所有者・モード・種別・読み取り・構文・上限超過）は
 /// [`BackendFailure::AllowlistUntrustedOrMalformed`] に写す（core の入口 `open_backend_runtime` と同じ分け方）。
@@ -295,7 +251,7 @@ fn failure_for_allowlist_error(code: ErrorCode) -> BackendFailure {
     }
 }
 
-/// 照合の結果と候補のスコープの一覧から分類への写像（#2231 の決定 (5)(10)）。
+/// 照合の結果と候補のスコープの一覧から分類への写像。
 ///
 /// 一覧が無いスコープは空の一覧（全件拒否）で照合するので、拒否は `HashMismatch` で返る。この組だけを
 /// [`BackendFailure::AllowlistMissing`] に分け、所有者・モード等の拒否は一覧の有無によらずその種別のまま
@@ -315,7 +271,7 @@ fn failure_for_verification(
     }
 }
 
-/// 信頼性検証の拒否の種別から失敗の分類への写像（PLUG-11・#1867）。`Unsupported`（検証しないホスト = Windows）だけを
+/// 信頼性検証の拒否の種別から失敗の分類への写像（PLUG-11）。`Unsupported`（検証しないホスト = Windows）だけを
 /// [`BackendFailure::TrustNotPerformedOnHost`] に、それ以外（macOS の拡張 ACL を含む全拒否）を
 /// [`BackendFailure::Untrusted`] に写す。種別は `#[non_exhaustive]` のため未知の種別も拒否（`Untrusted`）に落とす（fail-closed）。
 /// `VerificationMethodNotImplemented` は既定の方式では到達せず、方式を選べる配線（#2231・#2232）の時点で見直す。
@@ -327,7 +283,7 @@ fn failure_for_trust_kind(kind: PluginTrustErrorKind) -> BackendFailure {
 }
 
 /// 記録先を作れなかったときに渡す sink。`record` が常に作成時の失敗を返し、拒否の記録は `SinkFailed` になる
-/// （黙って捨てない。拒否は覆らない。#2013）。
+/// （黙って捨てない。拒否は覆らない）。
 ///
 /// `FileAuditSink` の失敗通知は記録先を作れたときの書き込み失敗にしか走らないため、作成失敗はここで同じ
 /// 経路（stderr への固定スキーマ 1 行。REPAIR-4）へ通知する。`rejection.delivery` は呼び出し側で捨てるので、
@@ -345,7 +301,7 @@ impl UnavailableAuditSink {
     /// 作成失敗を固定スキーマの 1 行（LF 終端）で `out` へ書く。値は固定トークンで、パス・errno・
     /// 元のメッセージを含めない（ログ注入・情報漏えいの回避）。
     fn write_json_line(&self, out: &mut dyn Write) -> std::io::Result<()> {
-        // level なし（監査系の通知。core の `audit_write_failure` と同じ流儀）。バイト列は移行前と同一（ERR-4・#3120）。
+        // level なし（監査系の通知。core の `audit_write_failure` と同じ流儀。ERR-4）。
         let entries = [
             ("code", LogValue::Str(self.0.code().as_str())),
             (
@@ -405,8 +361,23 @@ fn production_audit_sink(global: &GlobalArgs) -> Box<dyn AuditSink> {
 
 /// 非 Linux の本番経路。`--root` 検証 → 発見（`PATH` 警告は stderr へ）→ 記録先の作成 → [`backend_failure`]。
 ///
-/// 出力順: opt-in 時は `PATH` 警告行（候補ごとに 1 行）を先に stderr へ書き、エラー行は戻り値を受けた
-/// 呼び出し元（`main`）が最後に書く。したがってエラー行は stderr の最終行になる（ERR-1・PLUG-11・#3119）。
+/// - 出力順: opt-in 時は `PATH` 警告行（候補ごとに 1 行）を先に stderr へ書き、エラー行は戻り値を受けた呼び出し元
+///   （`main`）が最後に書く。したがってエラー行は stderr の最終行になる（ERR-1・PLUG-11）。
+/// - 探索先: macOS は system の `/usr/local/libexec/fandhe-container/plugins` と user の
+///   `<XDG_DATA_HOME>/fandhe-container/plugins`（無ければ `~/Library/Application Support/fandhe-container/plugins`）の
+///   2 か所、Windows は空で実環境では「候補なし」になる。macOS の既定の user の置き場所は祖先（ホーム）の既定の
+///   拡張 ACL で拒否されうる（扱いは #3110）。
+/// - 監査（SEC-4・PLUG-11）: 信頼性検証の拒否 1 回につき層 `plugin_trust` の監査レコードを 1 件 `AuditSink`（本番は
+///   `<状態ルート>/@audit.log` の `FileAuditSink`）へ記録する。記録先を作れないときは常に失敗する私的な sink を渡し
+///   `AuditDelivery::SinkFailed` として扱う（黙って捨てない）。記録の成否は CLI の終了コード・構造化エラーを変えない。
+///   失敗の通知は sink 側が固定スキーマ 1 行を stderr へ出す（REPAIR-4。パス・errno は含めない）。
+///   記録に `container_id` は付けない（検証はコンテナを特定する前にバックエンドを解決するために走るため）。
+/// - 記録先: macOS は `FileStateStore`（OCI-5）の主経路で作れる（代替経路は未実装で、主経路が失敗すれば `SinkFailed`。
+///   #2430）。Windows は `FileStateStore::open` が設計上の恒久拒否（`FailedPrecondition`）を返し記録先を持たないため
+///   `SinkFailed` になる。Windows ホストの拒否 `unsupported` も記録を試みる。
+/// - macOS（`plugin` feature あり）は発見・一覧・検証・監査・計測を core の入口 `open_backend_runtime` に任せ、
+///   失敗の種別を [`BackendFailure`] へ写す（plugin-backend-wiring.md 4.10）。Windows はこの関数の中で発見・検証し
+///   `TrustNotPerformedOnHost` で止まる。
 ///
 /// Linux では module が単体テスト時だけコンパイルされ、本番経路からは呼ばれないため dead_code を許す。
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -437,9 +408,9 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
             let _ = write_path_warnings(&report, &mut err);
             let _ = err.flush();
             let sink = production_audit_sink(global);
-            // 一覧の読み込みの記録は、他のコマンドと同じ op ログの出力経路へ渡す（REPAIR-4・#4697）。
-            // 呼び出し元には記録器を持たないコマンドもあるため、全経路が通るここで書く。ここへ来るのは
-            // Windows と plugin 無効の macOS だけ（出力先は `open_op_log` が安全に開く。#4996）。
+            // 一覧の読み込みの記録は、他のコマンドと同じ op ログの出力経路へ渡す（REPAIR-4）。
+            // 呼び出し元には記録器を持たないコマンドもあるため、全経路が通るここで書く。ここへ来るのは Windows と
+            // plugin 無効の macOS だけ（出力先は `open_op_log` が安全に開く）。
             let recorder = OpRecorder::new();
             let e = backend_failure(
                 backend,
@@ -455,22 +426,21 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
     }
 }
 
-/// macOS（`plugin` feature 有効）の本番経路: core の入口 `open_backend_runtime` で発見 → 検証 → 起動対象の作成
-/// → proxy まで進め、開けたら `probe_backend_runtime` で死活確認を 1 往復させ、結果を [`error_for_open`] で
-/// エラーへ写す（#4705・設計 4.1・4.4・4.10）。
+/// macOS（`plugin` feature 有効）の本番経路: core の入口 `open_backend_runtime` で発見 → 検証 → 起動対象の作成 → proxy まで
+/// 進め、開けたら `probe_backend_runtime` で死活確認を 1 往復させ、結果を [`error_for_open`] でエラーへ写す（設計
+/// 4.1・4.4・4.10）。
 ///
-/// 死活確認が通っても `DetachedLifecycleUnsupported`（5）で止まる。段階 1 の都度起動では plugin が往復ごとに
-/// 起動して終わり、コマンドをまたいでコンテナを保てないため（4.4 の A。保持役は段階 2・#370）。死活確認の期限は
-/// 都度起動の既定（`OneShotTimeout`）のままで、新しい数値を持たない。
-///
-/// peer 認証の拒否の記録先は、入口の直前に core の `open_peer_audit_relay` で作る中継（4.7）。作るのはこの経路に
-/// 来たときだけで、プロセスが単一スレッドのうちに限られる（macOS のこの経路は store を開く前に来るため、cli の
-/// スレッドはまだ無い）。`--root` が無い・中継を作れないときは `Unavailable`（拒否は失敗として数え、固定の 1 行を
-/// 出す。入口は止めない）。`PATH` 警告は入口が stderr へ先に書き、エラー行は呼び出し元が最後に書く（#3119）。
-/// 記録器の内容（入口と死活確認の成否と内訳・一覧の読み込み・往復・peer 監査）は op ログの出力経路へ渡す（REPAIR-4）。
-///
-/// 既知の挙動: 入口は開く前に runtime directory を解決・作成するため、`XDG_RUNTIME_DIR` が不正・基底が
-/// 信頼できないときは検証を通っても `LaunchFailed`（9）になり、作った directory は残る。
+/// - 死活確認が通っても `DetachedLifecycleUnsupported`（5）で止まる。段階 1 の都度起動では plugin が往復ごとに起動して
+///   終わり、コマンドをまたいでコンテナを保てないため（4.4 の A。保持役は段階 2・#370）。
+///   死活確認の期限は都度起動の既定（`OneShotTimeout`）のままで、新しい数値を持たない。
+/// - peer 認証の拒否の記録先は、入口の直前に core の `open_peer_audit_relay` で作る中継（4.7）。作るのはこの経路に
+///   来たときだけで、プロセスが単一スレッドのうちに限られる（macOS のこの経路は store を開く前に来るため、
+///   cli のスレッドはまだ無い）。`--root` が無い・中継を作れないときは `Unavailable`（拒否は失敗として数え、固定の
+///   1 行を出す。入口は止めない）。
+/// - `PATH` 警告は入口が stderr へ先に書き、エラー行は呼び出し元が最後に書く。記録器の内容（入口と死活確認の
+///   成否と内訳・一覧の読み込み・往復・peer 監査）は op ログの出力経路へ渡す（REPAIR-4）。
+/// - 既知の挙動: 入口は開く前に runtime directory を解決・作成するため、`XDG_RUNTIME_DIR` が不正・基底が信頼できない
+///   ときは検証を通っても `LaunchFailed`（9）になり、作った directory は残る。
 #[cfg(feature = "plugin")]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitError {
@@ -494,7 +464,7 @@ fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitE
     error
 }
 
-/// 開けたランタイムへ死活確認を 1 往復だけ送り、入口と死活確認の結果をエラーへ写す（#4705）。下位経路の型で
+/// 開けたランタイムへ死活確認を 1 往復だけ送り、入口と死活確認の結果をエラーへ写す。下位経路の型で
 /// 汎用にしてあるのは、偽の往復で配線（成功でも 5・期限切れ 7・違反 1・起動失敗 9）を固定するため。
 /// 都度起動の子は往復の中で起動・回収され、ランタイムを捨てても残らない。
 #[cfg(feature = "plugin")]
@@ -507,7 +477,7 @@ fn finish_open<X: FrameExchange>(
 }
 
 /// 入口の結果からエラーへの写像。文言は [`failure_for_open`] の固定文言表から取り、発見の失敗だけはコードを
-/// 走査の原因（権限 6・上限 5・その他 1）のまま保つ（旧経路と同じ終了コード。#4705）。
+/// 走査の原因（権限 6・上限 5・その他 1）のまま保つ。
 #[cfg(feature = "plugin")]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn error_for_open(opened: Result<(), BackendOpenError>) -> TraitError {
@@ -519,7 +489,8 @@ fn error_for_open(opened: Result<(), BackendOpenError>) -> TraitError {
     TraitError::new(code, failure.message())
 }
 
-/// core の入口と死活確認の結果から失敗の分類への写像（#4705）。入口の文言は使わず、種別だけを本 module の固定文言表へ写す
+/// core の入口と死活確認の結果から失敗の分類への写像。入口の文言は使わず、種別だけを本 module の
+/// 固定文言表へ写す
 /// （C2）。種別は `#[non_exhaustive]` ではないが、追加時は試験の全件表が落ちる。
 ///
 /// `UnsupportedHost` は macOS では起きない（入口の対象外ホスト）が、写すなら [`BackendFailure::NoBackend`]。
@@ -552,7 +523,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    /// ERR-4・#3122: 監査 sink の作成失敗通知は level なしの固定スキーマ 1 行 1 JSON。
+    /// ERR-4: 監査 sink の作成失敗通知は level なしの固定スキーマ 1 行 1 JSON。
     #[test]
     fn err4_3122_audit_sink_unavailable_line() {
         use crate::json_lines_contract::{SHARED_MAX_LOG_LINE_BYTES, check_stream};
@@ -625,7 +596,7 @@ mod tests {
         format!("fandhe-container-plugin-{name}{suffix}")
     }
 
-    /// 一覧を 1 つも読まない（system・user とも無い = 全件拒否）。ファイルシステムに触れず OS に依らない（#4697）。
+    /// 一覧を 1 つも読まない（system・user とも無い = 全件拒否）。ファイルシステムに触れず OS に依らない。
     fn no_lists(r: &OpRecorder) -> Result<ScopedAllowlists, AllowlistLoadError> {
         ScopedAllowlists::load_in(Vec::new(), r)
     }
@@ -697,8 +668,8 @@ mod tests {
         (tmp, report)
     }
 
-    /// SEC-4・PLUG-11（#2013, Linux）: 信頼性検証の拒否は層 `plugin_trust` の記録 1 件になり、理由は
-    /// `group_or_other_writable`、パスは置き場かその祖先、`container_id` は付かない。CLI の失敗は従来どおり。
+    /// SEC-4・PLUG-11（Linux）: 信頼性検証の拒否は層 `plugin_trust` の記録 1 件になり、理由は
+    /// `group_or_other_writable`、パスは置き場かその祖先、`container_id` は付かない。CLI の失敗は記録の有無に依らない。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec4_2013_untrusted_rejection_is_recorded_once() {
@@ -723,7 +694,7 @@ mod tests {
         assert_eq!(recs[0].container_id(), None);
     }
 
-    /// SEC-4（#2013, Linux）: 記録先を作れない sink（常に失敗）でも拒否は覆らず、コードと文言は記録できる sink と
+    /// SEC-4（Linux）: 記録先を作れない sink（常に失敗）でも拒否は覆らず、コードと文言は記録できる sink と
     /// 完全に同じ。候補なしの失敗は検証に至らないので記録 0 件。
     #[cfg(target_os = "linux")]
     #[test]
@@ -741,7 +712,7 @@ mod tests {
         assert!(sink.records().is_empty());
     }
 
-    /// SEC-4・REPAIR-4（#2013）: 記録先の作成失敗は、機械可読な固定スキーマ 1 行で通知される（パスを含めない）。
+    /// SEC-4・REPAIR-4: 記録先の作成失敗は、機械可読な固定スキーマ 1 行で通知される（パスを含めない）。
     #[test]
     fn sec4_2013_unavailable_audit_sink_notice_is_structured() {
         let sink = UnavailableAuditSink(TraitError::new(ErrorCode::Unimplemented, "/secret/path"));
@@ -753,7 +724,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・SEC-4（#2013）: 通知の出力先が永久に詰まっていても、`notify_bounded` は期限内に戻る。
+    /// REPAIR-5・SEC-4: 通知の出力先が永久に詰まっていても、`notify_bounded` は期限内に戻る。
     #[test]
     fn repair5_2013_blocked_notice_output_does_not_hang() {
         struct Blocked;
@@ -778,7 +749,7 @@ mod tests {
         );
     }
 
-    /// SEC-4（#2013）: 記録先を作れなかったときの sink は、`record` が保持した `TraitError` を常にそのまま返す。
+    /// SEC-4: 記録先を作れなかったときの sink は、`record` が保持した `TraitError` を常にそのまま返す。
     #[test]
     fn sec4_2013_unavailable_audit_sink_keeps_its_error() {
         let want = TraitError::new(ErrorCode::Unimplemented, "no store");
@@ -794,7 +765,7 @@ mod tests {
         assert_eq!(sink.record(&rec), Err(want));
     }
 
-    /// PLUG-11（Windows 等。Linux・macOS 以外）: ホストでは信頼性検証をしないため Unimplemented（fail-closed。#1415・#1539）。
+    /// PLUG-11（Windows 等。Linux・macOS 以外）: ホストでは信頼性検証をしないため Unimplemented（fail-closed）。
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn plug11_windows_trust_not_performed_on_host() {
@@ -804,7 +775,7 @@ mod tests {
         assert_eq!(e.code(), ErrorCode::Unimplemented);
         assert_eq!(e.message(), MSG_TRUST_NOT_PERFORMED_ON_HOST);
         assert_no_path_or_name(&e, &tmp);
-        // 拒否 `unsupported` も記録を試みる（SEC-4・#2013）。
+        // 拒否 `unsupported` も記録を試みる（SEC-4）。
         let recs = sink.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].layer(), AuditLayer::PluginTrust);
@@ -814,7 +785,7 @@ mod tests {
         );
     }
 
-    /// PLUG-11・MAC-1（macOS。#1865）: 検証は実装済みで、`temp_dir()`（`/var/...`。`/var` は symlink）配下の
+    /// PLUG-11・MAC-1（macOS）: 検証は実装済みで、`temp_dir()`（`/var/...`。`/var` は symlink）配下の
     /// 候補は祖先の symlink として拒否され、Untrusted / PermissionDenied になる。パス・名前は出力へ反射しない。
     #[cfg(target_os = "macos")]
     #[test]
@@ -834,7 +805,7 @@ mod tests {
         );
     }
 
-    /// PLUG-11・#4671: PATH opt-in の候補は警告 1 行ずつ出て、登録前に除かれる（名前が一致しても未導入。検証もしない）。
+    /// PLUG-11: PATH opt-in の候補は警告 1 行ずつ出て、登録前に除かれる（名前が一致しても未導入。検証もしない）。
     #[test]
     fn plug11_path_candidates_warn_and_are_not_adopted() {
         let tmp = Tmp::new("path");
@@ -851,7 +822,7 @@ mod tests {
             text.lines()
                 .all(|l| l.starts_with("{\"level\":\"warn\",\"event\":\"plugin_path_candidate\","))
         );
-        // A1（#2231 の決定 (7)）: 発見の報告には PATH 由来の候補が 2 件あるが、登録前に除かれる。
+        // A1: 発見の報告には PATH 由来の候補が 2 件あるが、登録前に除かれる。
         let origins: Vec<_> = report
             .candidates()
             .iter()
@@ -902,7 +873,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・#1867: 拒否の種別から分類への写像を具体値で固定する（3 OS で走る。拡張 ACL は macOS の拒否で `Untrusted`）。
+    /// PLUG-11: 拒否の種別から分類への写像を具体値で固定する（3 OS で走る。拡張 ACL は macOS の拒否で `Untrusted`）。
     #[test]
     fn plug11_trust_kind_mapping_is_exact() {
         use PluginTrustErrorKind as K;
@@ -914,7 +885,7 @@ mod tests {
             (K::NotDirectory, BackendFailure::Untrusted),
             (K::InvalidPath, BackendFailure::Untrusted),
             (K::Io, BackendFailure::Untrusted),
-            // 消えた候補は従来の `Io` と同じく拒否（#4668）。一覧が無いことは `failure_for_verification` が分ける（#4697）。
+            // 消えた候補は `Io` と同じく拒否する。一覧が無いことは `failure_for_verification` が分ける。
             (K::NotFound, BackendFailure::Untrusted),
             (K::SymlinkLoop, BackendFailure::Untrusted),
             (K::Unsupported, BackendFailure::TrustNotPerformedOnHost),
@@ -931,7 +902,7 @@ mod tests {
     }
 
     /// 固定文言は引用符・バックスラッシュ・制御文字を含まない（出力への反射・エスケープ不要）。
-    /// パス・plugin 名・行番号も含まない（C2・#4697）。
+    /// パス・plugin 名・行番号も含まない（C2）。
     #[test]
     fn fixed_messages_need_no_escaping() {
         for k in BackendFailure::ALL {
@@ -947,7 +918,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・ERR-2・#4697: 一覧用の 2 値の終了コード（無い = 5・信頼できない / 不正 = 6）。
+    /// PLUG-11・ERR-2: 一覧用の 2 値の終了コード（無い = 5・信頼できない / 不正 = 6）。
     #[test]
     fn plug11_4697_allowlist_failures_exit_codes() {
         for (k, want) in [
@@ -959,7 +930,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・#2231 の決定 (6)(10)・#4697: 一覧の読み込みの失敗のコードから分類への写像。
+    /// PLUG-11: 一覧の読み込みの失敗のコードから分類への写像。
     #[test]
     fn plug11_4697_allowlist_error_mapping_is_exact() {
         use BackendFailure as F;
@@ -980,7 +951,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・#2231 の決定 (5)(10)・#4697: 照合の結果とスコープの一覧から分類への写像。`HashMismatch` だけが
+    /// PLUG-11: 照合の結果とスコープの一覧から分類への写像。`HashMismatch` だけが
     /// 一覧の有無で分かれ、所有者・モード等の拒否は一覧が無くてもその種別のまま。
     #[test]
     fn plug11_4697_verification_mapping_is_exact() {
@@ -1013,8 +984,8 @@ mod tests {
         }
     }
 
-    /// PLUG-11・#4705: core の入口と死活確認の結果から失敗の分類への写像を全種別で固定する。死活確認まで通ったら
-    /// `DetachedLifecycleUnsupported`（設計 4.4 の A）。一覧の 2 値は I5（#4697）の分類のまま。
+    /// PLUG-11: core の入口と死活確認の結果から失敗の分類への写像を全種別で固定する。死活確認まで通ったら
+    /// `DetachedLifecycleUnsupported`（設計 4.4 の A）。一覧の 2 値は I5 の分類のまま。
     #[cfg(feature = "plugin")]
     #[test]
     fn plug11_4705_open_result_mapping_is_exact() {
@@ -1068,7 +1039,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・REPAIR-5・#4705: 開けた後の死活確認の配線を偽の往復で固定する。応答があっても 5（都度起動で
+    /// PLUG-11・REPAIR-5: 開けた後の死活確認の配線を偽の往復で固定する。応答があっても 5（都度起動で
     /// コンテナが残らないため）、期限切れ 7、違反 1、起動失敗 9。開けなければ往復しない。
     #[cfg(feature = "plugin")]
     #[test]
@@ -1189,7 +1160,7 @@ mod tests {
         }
     }
 
-    /// C1: 表の逆引きは文言の完全一致と種別が受けるコード（発見の失敗だけは走査の 3 コード。#4705）のみ。
+    /// C1: 表の逆引きは文言の完全一致と種別が受けるコード（発見の失敗だけは走査の 3 コード）のみ。
     /// 任意の文言・別コードは `None`（出力へ素通ししない）。
     #[test]
     fn c1_classify_round_trips_and_rejects_others() {
@@ -1203,12 +1174,12 @@ mod tests {
                 "platform backend plugin is not installed",
             ),
             TraitError::new(ErrorCode::FailedPrecondition, "detail"),
-            // 発見の失敗の文言でも、走査のコード（#4705）以外は逆引きしない。
+            // 発見の失敗の文言でも、走査のコード以外は逆引きしない。
             TraitError::new(
                 ErrorCode::Unavailable,
                 "platform backend plugin discovery failed",
             ),
-            // 表から消えた旧文言は逆引きされない（#1867）。
+            // 表から消えた文言は逆引きされない。
             TraitError::new(
                 ErrorCode::Unimplemented,
                 "plugin trust verification is not implemented on this platform",
@@ -1233,7 +1204,7 @@ mod tests {
     }
 
     /// 一覧と候補を置く隔離した探索先（system・user の 2 つ）。起点は信頼できる場所に置き、ホームの ACL に
-    /// 依らない（Linux は `$HOME`、macOS は正規化した `temp_dir()`。core の `plugin_allowlist_load` と同じ。#3110）。
+    /// 依らない（Linux は `$HOME`、macOS は正規化した `temp_dir()`。core の `plugin_allowlist_load` と同じ）。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     struct ScopeFixture(PathBuf);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1331,9 +1302,9 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     const STUB_SHA256: &str = "725c546b990dd1b41f3d5791b37c3c0edcb1f08cf150bdae32a73dfd166e02d7";
 
-    /// PLUG-11・ERR-2・REPAIR-4・#4697: 隔離した一覧と候補で、一覧の欠落・ハッシュの一致 / 不一致・他スコープの
+    /// PLUG-11・ERR-2・REPAIR-4: 隔離した一覧と候補で、一覧の欠落・ハッシュの一致 / 不一致・他スコープの
     /// 一覧だけにある場合が、`backend_failure` を経て CLI の終了コードと構造化エラーの 1 行になる。
-    /// 一覧は呼び出しごとに system・user の 2 つを読み、記録器へ 2 件残る（読み込みの記録。#4697 の P1）。
+    /// 一覧は呼び出しごとに system・user の 2 つを読み、記録器へ 2 件残る（読み込みの記録）。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn plug11_4697_allowlist_reaches_cli_output() {
@@ -1366,7 +1337,7 @@ mod tests {
                 MSG_UNTRUSTED,
                 1,
             ),
-            // system の一覧にだけあっても user の候補は通らない（自分のスコープの一覧だけで照合。#2231 の (2)）。
+            // system の一覧にだけあっても user の候補は通らない（自分のスコープの一覧だけで照合）。
             (
                 "system-only",
                 Some(STUB_SHA256),
@@ -1389,7 +1360,7 @@ mod tests {
         }
     }
 
-    /// PLUG-11・ERR-2・#2231 の決定 (6)(10)・#4697: 一覧の読み込みの失敗（構文エラー・group 書き込み可）は
+    /// PLUG-11・ERR-2: 一覧の読み込みの失敗（構文エラー・group 書き込み可）は
     /// 照合へ進まず（監査 0 件）、終了コード 6 と固定文言の 1 行になる。message にパスを含まない。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

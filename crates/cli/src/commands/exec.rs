@@ -1,72 +1,28 @@
-//! `exec` コマンド本体（稼働中コンテナの中でコマンドを実行する。SUP-6・SEC-4・CLI-1・#2626）。
+//! `exec` コマンド本体（稼働中コンテナの中でコマンドを実行する。SUP-6・SEC-4・CLI-1）。
 //!
-//! `commands::run` が argv を解析した後に [`run_exec`] を呼ぶ。実処理は supervisor crate の
-//! `exec::run_command_with_pidfd`（pidfd 固定・namespace / cgroup 参加・制限の再適用・1 拒否 1 件の監査記録）へ委ね、
-//! 本 module はその呼び出しに必要な 3 つを揃える配線だけを持つ。
+//! `commands::run` が argv を解析した後に [`run_exec`] を呼ぶ。実処理は supervisor crate の `exec::run_command_with_pidfd`（pidfd
+//! 固定・namespace / cgroup 参加・制限の再適用・1 拒否 1 件の監査記録）へ委ね、本 module は配線だけを持つ。
 //!
-//! # 配線（なぜこの順か）
+//! - 配線の順（なぜこの順か）・子孫の回収・単一スレッドの前提は `exec_in_container` の doc、終了コードと ERR-2 との
+//!   重なりは `child_exit_code` の doc。
+//! - 委譲スコープ: core の cgroup 参加は移動元と移動先の共通祖先への書き込み権を要し、ログインセッションの
+//!   cgroup からでは `PermissionDenied` になる。`run_exec` は要求の検査と稼働中の確認の後、自分自身を
+//!   `systemd-run --user --scope -p Delegate=yes --` で再実行し（目印の環境変数で再帰を止める）、スコープ内の実行が残りの
+//!   配線を行う。親は子の終了コードを引き継ぎ、計測（`OpRecorder`、操作名 `exec`）は実行した側が 1 回だけ
+//!   行う（REPAIR-4）。
 //!
-//! 1. 要求の構築（`ExecRequest`: 絶対パス・argv・`--env` の上限検証。状態ルートを触る前に不正入力を断る）
-//! 2. 状態ストアを開き、記録が `Running` で pid を持つことを確かめる。続けて launch 時の env 上書き（create の起動
-//!    オプション文書。supervisor の `container_options::store::launch_env_for`）を状態記録の世代と照合して読む
-//!    （SUP-12・#2713）。launch の Entrypoint と exec の env を揃えるため（healthcheck と同じ）。文書が欠けている・
-//!    世代が合わない場合は **exec しない**（`FailedPrecondition`。オプションを黙って落とさない）
-//! 3. 監査の記録先を作る（[`default_audit_sink`]。`<状態ルート>/@audit.log`）。**作れなければ exec しない**（fail-closed。
-//!    監査なしで実行する経路は無い。SEC-4）。supervisor へ接続する前に作るのは、監査できない exec のために pidfd を
-//!    複製させないため
-//! 4. supervisor の制御チャネルから起動時 pidfd の複製を受け取る（`ExecPidfdSource`。`state.json` の pid から
-//!    `pidfd_open` する縮退はしない。SEC-1）。失敗の `code` はそのまま写す: 接続できたが `Hello` を返さない
-//!    supervisor は `TIMEOUT`、接続できない・存在しない supervisor は `UNAVAILABLE`。期限切れ（REPAIR-5）と不在
-//!    （SUP-8。exec は拒否する SUP-6）を利用者が区別できるよう揃えない（#4704。supervisor の `control::client` の doc）
-//! 5. `run_command_with_pidfd_output_notify` を呼ぶ（監査 sink を必須引数として渡す。env は `config.json` の `process.env` の上に
-//!    2 で読んだ launch 時 env、その上に `--env` を重ねる）。exec 子 cgroup の排他作成の直後（worker の fork 前）に、4 の
-//!    接続で supervisor へ cgroup の名前を通知し ack を待つ。通知に失敗したら cgroup を消して exec しない（fail-closed）
-//!
-//! 委譲スコープ（#2626 の review 対応）: core の cgroup 参加は移動元と移動先の共通祖先への書き込み権を要するため、
-//! ログインセッションの cgroup からでは `PermissionDenied` になる。`run_exec` は 1 の検査と「稼働中か」の確認の後、
-//! 自分自身を `systemd-run --user --scope -p Delegate=yes --` で再実行し（目印の環境変数で再帰を止める）、
-//! スコープ内の実行が 2〜5 を行う。親は子の終了コードを引き継ぐ。計測（`OpRecorder`、操作名 `exec`）は
-//! 実行した側が 1 回だけ行う（REPAIR-4）。
-//!
-//! # 子孫の回収（SUP-6・REPAIR-5・#2626 の codex P1）
-//!
-//! `PR_SET_PDEATHSIG` は「この内側の CLI → worker → 直接のコマンド」の 1 段にしか効かず、コマンドが作った子孫へは継承
-//! されない。子孫は既にコンテナ側の cgroup（`exec-*`）へ移っており、cgroup を掃除する CLI 自身も SIGKILL され得るため、
-//! CLI の側だけでは `--timeout` を超えて残る子孫を止められない。そこで 4 で pidfd を受け取った **接続を閉じずに** 5 の
-//! 終わり（後始末の後）まで保持し、作成した cgroup の名前を通知する。生存する supervisor のガード（`control::exec_guard`）が、
-//! 接続の切断（外側・内側の CLI が SIGKILL されても、この接続は閉じる）か保持期限（`--timeout` + 猶予）で、その cgroup を
-//! `cgroup.kill` と削除で回収する。通知の ack より前に消えた窓（作成から通知までの一瞬）は、次回の exec 開始時の掃除・
-//! delete 前の掃除が回収する。supervisor 自身が消えたときは、コンテナ cgroup ごと delete 前の掃除が回収する。
-//!
-//! 5 の呼び出しプロセスは **単一スレッド** でなければならない（`setns` は多スレッドを拒否する。core の
-//! `fork_single_threaded` が実行時にも強制する）。本 module は 1〜4 でスレッドを起こさない（`plugin_backend` を通る
-//! 非 Linux の経路は別）。pidfd（`OwnedFd`）は関数を抜けると閉じ、コマンドへは渡らない（core が `execveat` の前に
-//! `close_range` で閉じる）。
-//!
-//! # 終了コード（ERR-2 との重なり）
-//!
-//! - コマンドが起動した（`ExecExit::Command`）: `Exited(n)` は `n` をそのまま、`Signaled(s)` は `128 + s`。
-//! - コマンドが起動していない（`ExecExit::SetupFailed`。`execve` 前の失敗）: 子の終了状態をそのまま返す
-//!   （通常 125 / 126 / 127）。分離違反の拒否は supervisor 側で層 `entrypoint` の監査に 1 件記録済み。
-//! - 拒否・期限超過・到達不能（`run_command_with_pidfd` の `Err`、pidfd の受け渡しの失敗等）: エラーコードを ERR-2 の
-//!   `OCI_EXIT_*`（1〜10）に写し、stderr に `{"code","message"}` の 1 行を出す。
-//!
-//! コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なる。見分けは **stderr の構造化エラー行の有無**
-//! （行があれば基盤側の失敗、無ければコマンドの終了コード。docker exec と同じ考え方）。`AuditDelivery::SinkFailed` のときの
-//! 固定スキーマ 1 行の通知は sink が 1 回だけ出す契約なので、本 module は出し直さない。
-//!
-//! # 未実装・簡易実装（REPAIR-3）
-//!
-//! - コマンドの標準入出力は `/dev/null` に固定（`exec.rs` のモジュール doc「未実装」）。cwd・ユーザーの指定も無い。
+//! 未実装・簡易実装（REPAIR-3）:
+//! - コマンドの標準入出力は `/dev/null` に固定。cwd・ユーザーの指定も無い。
 //! - supervisor 不在（孤児化・supervisor の再起動後）の exec は拒否される（起動時 pidfd を失うため。担当は #2688）。
-//! - sink が失敗通知の 1 行を出せない場合（プロセス数の上限で通知の子もスレッドも作れない等）、`SinkFailed` の種別
-//!   （`isolation_fork_again` を含む）は運用者から見えない。CLI から期限つきで出す経路は #4929（SEC-4・REPAIR-4）。
-//! - rootful の起動（`start` が `PERMISSION_DENIED`）は対象外。healthcheck の配線は #2441。
-//! - 非 Linux は plugin 経由（#1869 の設計・TASK-125）。現状は他のコマンドと同じく fail-closed で失敗する。
-//! - 2 の起動オプション文書の読み取りは期限つきの作業スレッドで包まない（5 の単一スレッドの前提を保つため。healthcheck の exec 専用
-//!   helper と同じ残余。REPAIR-5）。全体の期限は委譲スコープの親が `--timeout` と猶予（`PARENT_GRACE`）で縛る（前提と残余は呼び出し箇所のコメント）。
-//! - `--env KEY=VALUE` の値は CLI 自身の argv と委譲スコープの再実行（`systemd-run`）の argv に載り、同じホストの他プロセスから
-//!   `/proc/<pid>/cmdline` で読める。秘密は `--env` で渡さない（値を argv に載せない `--env-file` は未実装。SEC-1・#3805）。
+//! - sink が失敗通知の 1 行を出せない場合（プロセス数の上限で通知の子もスレッドも作れない等）、
+//!   `SinkFailed` の種別は運用者から見えない。CLI から期限つきで出す経路は #4929（SEC-4・REPAIR-4）。
+//! - rootful の起動（`start` が `PERMISSION_DENIED`）は対象外。healthcheck の配線は #2441。非 Linux は plugin 経由（TASK-125）で、
+//!   現状は fail-closed で失敗する。
+//! - 起動オプション文書の読み取りは期限つきの作業スレッドで包まない（単一スレッドの前提を保つため。REPAIR-5）。
+//!   全体の期限は委譲スコープの親が `--timeout` と猶予（`PARENT_GRACE`）で縛る
+//!   （前提と残余は呼び出し箇所のコメント）。
+//! - `--env KEY=VALUE` の値は CLI 自身と `systemd-run` の argv に載り、同じホストの他プロセスから `/proc/<pid>/cmdline` で
+//!   読める。秘密は `--env` で渡さない（値を argv に載せない `--env-file` は未実装。SEC-1・#3805）。
 
 #[cfg(target_os = "linux")]
 pub(super) use linux::run_exec;
@@ -134,7 +90,7 @@ mod linux {
     pub(super) struct RunContext<'a> {
         /// launch 時の env 上書き（`KEY=VALUE`。状態記録の世代と照合済みの文書から読んだもの）。
         pub(super) launch_env: &'a [String],
-        /// exec 子 cgroup の作成通知（実行役は作成の直後、worker の fork 前に 1 回呼ぶ。SUP-6・REPAIR-5・#2626）。
+        /// exec 子 cgroup の作成通知（実行役は作成の直後、worker の fork 前に 1 回呼ぶ。SUP-6・REPAIR-5）。
         pub(super) on_created: &'a OnCreated<'a>,
     }
 
@@ -152,13 +108,13 @@ mod linux {
         ) -> Result<ExecExit, AuditedRejection<TraitError>>
         + 'a;
 
-    /// 本番の記録先: `<状態ルート>/@audit.log` を主経路にする `FileAuditSink`（#1594）。
+    /// 本番の記録先: `<状態ルート>/@audit.log` を主経路にする `FileAuditSink`。
     fn production_sink(root: &Path) -> Result<Box<dyn AuditSink>, TraitError> {
         default_audit_sink(Some(root.to_path_buf())).map(|s| Box::new(s) as Box<dyn AuditSink>)
     }
 
-    /// 本番の実行役: supervisor の通しの入口（launch 時 env を重ねる版。healthcheck と同じ env の規則。#2713）。
-    /// 作成通知つきの入口を使い、標準入出力は従来どおり `/dev/null`（`ExecStdio::NONE`）のまま。
+    /// 本番の実行役: supervisor の通しの入口（launch 時 env を重ねる版。healthcheck と同じ env の規則）。
+    /// 作成通知つきの入口を使い、標準入出力は `/dev/null`（`ExecStdio::NONE`）に固定する。
     fn production_runner(
         record: &StateRecord,
         pidfd: BorrowedFd<'_>,
@@ -191,8 +147,17 @@ mod linux {
         ExecRequest::new(args.path.as_str(), argv)?.with_env(&args.env)
     }
 
-    /// 子の終了状態をプロセスの終了コードへ写す（`Exited(n)` は `n`、`Signaled(s)` は `128 + s`）。
-    /// 範囲外の値は `OCI_EXIT_INTERNAL`（1）に倒す（値を捏造しない）。
+    /// 子の終了状態をプロセスの終了コードへ写す。範囲外の値は `OCI_EXIT_INTERNAL`（1）に倒す（値を捏造しない）。
+    ///
+    /// 終了コード（ERR-2 との重なり）:
+    /// - コマンドが起動した（`ExecExit::Command`）: `Exited(n)` は `n`、`Signaled(s)` は `128 + s`。
+    /// - コマンドが起動していない（`ExecExit::SetupFailed`。`execve` 前の失敗）: 子の終了状態をそのまま返す
+    ///   （通常 125 / 126 / 127）。分離違反の拒否は supervisor 側で層 `entrypoint` の監査に 1 件記録済み。
+    /// - 拒否・期限超過・到達不能（`run_command_with_pidfd` の `Err`、pidfd の受け渡しの失敗等）: エラーコードを ERR-2 の
+    ///   `OCI_EXIT_*`（1〜10）に写し、stderr に `{"code","message"}` の 1 行を出す。
+    /// - コマンド自身の終了コード 1〜10 は `OCI_EXIT_*` と重なる。見分けは stderr の構造化エラー行の有無（あれば
+    ///   基盤側の失敗、無ければコマンドの終了コード。docker exec と同じ）。`AuditDelivery::SinkFailed` の固定スキーマ
+    ///   1 行の通知は sink が 1 回だけ出す契約なので、出し直さない。
     fn child_exit_code(exit: ChildExit) -> u8 {
         let code = match exit {
             ChildExit::Exited(n) => u8::try_from(n).ok(),
@@ -203,7 +168,35 @@ mod linux {
     }
 
     /// 配線の本体。成功は「コマンドの終了コード」（コマンドが起動していない場合の子の終了状態を含む）、
-    /// 失敗は基盤側の構造化エラー。順序と契約はモジュール doc。
+    /// 失敗は基盤側の構造化エラー。
+    ///
+    /// 配線の順（なぜこの順か）:
+    /// 1. 要求の構築（`ExecRequest`: 絶対パス・argv・`--env` の上限検証）。状態ルートを触る前に不正入力を断る
+    /// 2. 状態ストアを開き、記録が `Running` で pid を持つことを確かめ、launch 時の env 上書き（create の起動
+    ///    オプション文書。`container_options::store::launch_env_for`）を状態記録の世代と照合して読む（SUP-12。
+    ///    launch の Entrypoint と exec の env を揃える）。文書が欠けている・世代が合わない場合は
+    ///    **exec しない**（`FailedPrecondition`）
+    /// 3. 監査の記録先を作る（[`default_audit_sink`]。`<状態ルート>/@audit.log`）。**作れなければ exec しない**（fail-closed。
+    ///    SEC-4）。supervisor へ接続する前に作るのは、監査できない exec のために pidfd を複製させないため
+    /// 4. supervisor の制御チャネルから起動時 pidfd の複製を受け取る（`ExecPidfdSource`。`state.json` の pid から `pidfd_open`
+    ///    する縮退はしない。SEC-1）。失敗の `code` はそのまま写す: `Hello` を返さない supervisor は `TIMEOUT`、
+    ///    接続できない・存在しない supervisor は `UNAVAILABLE`（期限切れ〔REPAIR-5〕と不在〔SUP-8。
+    ///    exec は拒否する SUP-6〕を区別させる。`control::client` の doc）
+    /// 5. `run_command_with_pidfd_output_notify` を呼ぶ（監査 sink は必須。env は `config.json` の `process.env`、2 の launch 時 env、
+    ///    `--env` の順に重ねる）。exec 子 cgroup の排他作成の直後（worker の fork 前）に、4 の接続で cgroup の名前を
+    ///    supervisor へ通知して ack を待つ。通知に失敗したら cgroup を消して exec しない（fail-closed）
+    ///
+    /// 子孫の回収（SUP-6・REPAIR-5）: `PR_SET_PDEATHSIG` は内側の CLI → worker → 直接のコマンドの 1 段にしか効かず、
+    /// コマンドの子孫へは継承されない。そこで 4 の **接続を閉じずに** 5 の終わりまで保持し、
+    /// cgroup の名前を通知する。supervisor のガード（`control::exec_guard`）が、接続の切断（CLI が SIGKILL されても閉じる）
+    /// か保持期限（`--timeout` + 猶予）でその cgroup を `cgroup.kill` と削除で回収する。通知の ack より前に消えた窓は
+    /// 次回の exec 開始時・delete 前の掃除が、supervisor 自身が消えたときはコンテナ cgroup ごと delete 前の掃除が
+    /// 回収する。
+    ///
+    /// 5 の呼び出しプロセスは **単一スレッド** でなければならない（`setns` は多スレッドを拒否する。
+    /// core の `fork_single_threaded` が実行時にも強制する）。本 module は 1〜4 でスレッドを起こさない（`plugin_backend` を
+    /// 通る非 Linux の経路は別）。pidfd（`OwnedFd`）は関数を抜けると閉じ、コマンドへは渡らない（core が `execveat` の
+    /// 前に `close_range` で閉じる）。
     pub(super) fn exec_in_container(
         store: &dyn StateStore,
         source: &dyn ExecPidfdSource,
@@ -235,12 +228,13 @@ mod linux {
                 "the state store does not expose a host state root",
             )
         })?;
-        // launch 時の env 上書きを状態記録の世代と照合して読む（欠落・世代不一致は exec しない。SUP-12・#2713）。
-        // 期限の前提(REPAIR-5・#3805): 作業スレッドでは包まない。後段の `run_command_with_pidfd_output_notify` が単一スレッドを
-        // 要求しスレッドを残せないため。open は nofollow・nonblock、読み取りは上限つきで、止まるのは状態ルートがハングした
-        // ネットワーク FS / FUSE 上の場合に限る。その最後の歯止めは委譲スコープの親の期限（`--timeout` + `PARENT_GRACE`。
-        // 超えると `kill_and_reap` の SIGKILL で、子は PDEATHSIG で連動する）。残余: D 状態で SIGKILL が届かない場合と、
-        // 目印の環境変数を手で与えて内側を直接走らせた場合は外側の期限が効かない（同じ uid の利用者自身のプロセスで権限は増えない）。
+        // launch 時の env 上書きを状態記録の世代と照合して読む（欠落・世代不一致は exec しない。SUP-12）。
+        // 期限の前提（REPAIR-5）: 作業スレッドでは包まない（後段が単一スレッドを要求しスレッドを残せないため）。
+        // open は nofollow・nonblock、読み取りは上限つきで、
+        // 止まり得るのはハングしたネットワーク FS / FUSE 上の状態ルートだけ。
+        // 歯止めは委譲スコープの親の期限（`--timeout` + `PARENT_GRACE`。超えると `kill_and_reap` の SIGKILL で、
+        // 子は PDEATHSIG で連動する）。残余: D 状態で SIGKILL が届かない場合と、目印の環境変数を手で与えて
+        // 内側を直接走らせた場合は外側の期限が効かない（同じ uid の利用者自身のプロセスで権限は増えない）。
         let launch_env = launch_env_for(root, &record)?;
         let sink = make_sink(root)?;
 
@@ -317,7 +311,7 @@ mod linux {
     /// 差し引かれず `--timeout` を超えて実行できる（REPAIR-5）ため、絶対時刻で渡す。
     const DEADLINE_MS_ENV: &str = "FANDHE_CONTAINER_EXEC_DEADLINE_MS";
     /// 再実行した子へ渡す親 CLI の pid。子は `PR_SET_PDEATHSIG` の設定後に実際の親と照合し、設定前に親が
-    /// 終わっていた競合を検出する（#2626・SUP-6）。
+    /// 終わっていた競合を検出する（SUP-6）。
     const PARENT_PID_ENV: &str = "FANDHE_CONTAINER_EXEC_PARENT_PID";
     /// 再実行した子が stderr の最初に書く開始行に含める使い捨ての値（環境変数）。
     /// 親はこの行が現れるまでの systemd-run 自身の stderr（D-Bus 接続失敗等の非 JSON の診断）を捨てる（ERR-1・ERR-2）。
@@ -393,7 +387,7 @@ mod linux {
         remaining.map_or(requested, |r| requested.min(r))
     }
 
-    /// 委譲スコープ内の子が、親 CLI の終了に追従して止まるようにする（親の SIGTERM・SIGHUP・SIGKILL を含む。#2626・SUP-6）。
+    /// 委譲スコープ内の子が、親 CLI の終了に追従して止まるようにする（親の SIGTERM・SIGHUP・SIGKILL を含む。SUP-6）。
     /// `PR_SET_PDEATHSIG` を設定した後で実際の親が親 CLI であることを照合する（設定前に親が終わっていた競合を閉じる）。
     /// 子の worker とコマンドは core が同じ設定を持つため、子が止まれば連鎖して止まる。ただし停止するのは直接の
     /// 1 段（この子 → worker → 直接のコマンド）だけで、コマンドが作った子孫には継承されない。子孫は supervisor が
@@ -448,15 +442,6 @@ mod linux {
             .open(path);
     }
 
-    /// 呼び出しプロセスを user マネージャの委譲スコープへ移すため、自分自身を `systemd-run --user --scope` で再実行する。
-    ///
-    /// core の cgroup 参加（`exec/cgroup_join.rs`）は移動元と移動先の共通祖先の `cgroup.procs` への書き込み権を要する。
-    /// ログインセッションの cgroup からでは祖先が root 所有で `PermissionDenied` になるため、user マネージャ配下
-    /// （委譲済み）の scope で実行する。systemd-run は scope 登録後に同じプロセスでコマンドを exec する。
-    /// 再実行した子が終了コードと stderr の構造化エラー行を決め、親は終了コードだけを引き継ぐ（stdout は継承。stderr は子の開始行までの wrapper の診断を捨て、以降を流す）。
-    /// 親は全体の期限（`timeout` + 猶予）の間だけ待ち、超えたら子を止めて回収し `Timeout` を返す（REPAIR-5）。
-    /// 子が目印を作らずに終わったとき（systemd-run 自身の失敗）は固定文言の構造化エラーにする。
-    /// 前提（systemd-run・user マネージャ）が満たせないときは exec せず失敗する（fail-closed）。
     /// 子を `SIGKILL` して有限時間だけ回収を待つ。回収できたかを返す（待ち続けない。REPAIR-5）。
     fn kill_and_reap(child: &mut std::process::Child) -> bool {
         let _ = child.kill();
@@ -527,7 +512,19 @@ mod linux {
         done.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// 戻り値の後ろは「計測を子が行った」かどうか（起動前の失敗・wrapper の失敗・親の期限切れは親が計測する。REPAIR-4）。
+    /// 呼び出しプロセスを user マネージャの委譲スコープへ移すため、自分自身を `systemd-run --user --scope` で
+    /// 再実行する。
+    ///
+    /// - 理由: core の cgroup 参加（`exec/cgroup_join.rs`）は移動元と移動先の共通祖先の `cgroup.procs` への書き込み権を要し、
+    ///   ログインセッションの cgroup からでは祖先が root 所有で `PermissionDenied` になる。委譲済みの user マネージャ
+    ///   配下の scope で実行する。
+    /// - 子が終了コードと stderr の構造化エラー行を決め、親は終了コードだけを引き継ぐ（stdout は継承。
+    ///   stderr は子の開始行までの wrapper の診断を捨て、以降を流す）。
+    /// - 親は全体の期限（`timeout` + 猶予）の間だけ待ち、超えたら子を止めて回収し `Timeout` を返す（REPAIR-5）。
+    ///   子が目印を作らずに終わったとき（systemd-run 自身の失敗）は固定文言の構造化エラーにする。
+    ///   前提（systemd-run・user マネージャ）が満たせないときは exec せず失敗する（fail-closed）。
+    /// - 戻り値の後ろは「計測を子が行った」かどうか（起動前の失敗・wrapper の失敗・親の期限切れは親が計測する。
+    ///   REPAIR-4）。
     fn rerun_in_user_scope(timeout: Duration) -> (CliExit, bool) {
         let started = Instant::now();
         let start_ms = monotonic_now_ms();
@@ -581,7 +578,7 @@ mod linux {
         match child.stderr.take() {
             Some(stderr) => {
                 let (nonce, flag) = (start_nonce.clone(), std::sync::Arc::clone(&drained));
-                // 生成失敗は panic させず、起動済みの子を止めて回収してから構造化エラーにする（P0）。
+                // 生成失敗は panic させず、起動済みの子を止めて回収してから構造化エラーにする。
                 let spawned = std::thread::Builder::new()
                     .name("exec-stderr".into())
                     .spawn(move || forward_after_start(stderr, nonce, flag));
@@ -719,7 +716,7 @@ mod linux {
             };
             return rerun_in_user_scope(remaining);
         }
-        // 親 CLI の終了に追従して止まる（親へ届いた中断を無視して最長 `--timeout` 走り続けない。#2626）。
+        // 親 CLI の終了に追従して止まる（親へ届いた中断を無視して最長 `--timeout` 走り続けない）。
         if let Err(e) = bind_to_parent_lifetime() {
             return (failure(&e), false);
         }

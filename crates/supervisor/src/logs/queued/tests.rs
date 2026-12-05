@@ -16,7 +16,9 @@ use super::{
     APPEND_OP_NAME, Entry, FLUSH_OP_NAME, ITEM_OVERHEAD_BYTES, Item, QueuedLogSink, WriterReport,
     lost_lines, stall_line,
 };
-use crate::logs::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, SinkOutcome, StreamKind};
+use crate::logs::{
+    LinePart, LogSink, MAX_LINE_BYTES, PartEnd, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
+};
 
 const K: usize = MAX_LINE_BYTES;
 const WAIT: Duration = Duration::from_secs(10);
@@ -94,6 +96,11 @@ impl LogSink for Gated {
             Some(code) => Err(TraitError::new(code, "injected")),
             None => Ok(()),
         }
+    }
+
+    /// 開き直しは常に成功する（失敗状態の解除の試験用）。
+    fn reopen(&self, _: Instant, _: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
+        Ok(RetiredWriter::default())
     }
 }
 
@@ -356,10 +363,10 @@ fn sup7_4946_close_cuts_off_and_drains() {
     assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
     // 書いている "a" と、締め切りで積んだ終端。
     assert_eq!(q.close(Instant::now()), report(false, 1, 2, None));
-    let err = q
-        .append_part_outcome(StreamKind::Stderr, b"z", part(0, PartEnd::Lf, t(1)))
-        .unwrap_err();
-    assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+    assert_eq!(
+        q.append_part_outcome(StreamKind::Stderr, b"z", part(0, PartEnd::Lf, t(1))),
+        Ok(SinkOutcome::Unaccepted(ErrorCode::FailedPrecondition))
+    );
     drop(release);
     assert_eq!(q.close(Instant::now() + WAIT), report(true, 2, 0, None));
     let rest: Vec<Ev> = ev.try_iter().collect();
@@ -438,4 +445,95 @@ fn sup7_4946_stall_line_format() {
         stall_line("cri_log"),
         "{\"component\":\"supervisor.logs\",\"operation\":\"queued_append\",\"result\":\"writer_stalled\",\"destination\":\"cri_log\"}\n"
     );
+}
+
+fn allow(f: &mut dyn FnMut()) -> bool {
+    f();
+    true
+}
+
+/// 書き手の記録先の呼び出しの本文（断片）だけを順に集める。
+fn written(ev: &Receiver<Ev>) -> Vec<Vec<u8>> {
+    ev.try_iter()
+        .filter_map(|e| match e {
+            Ev::Part { bytes, .. } => Some(bytes),
+            Ev::Flush => None,
+        })
+        .collect()
+}
+
+/// SUP-3・SUP-7: close の後の追記は捨てた行に数えて拒み、resume で受理と書き手が戻る。
+#[test]
+fn sup3_sup7_4946_resume_reopens_acceptance() {
+    let (inner, ev, release) = Gated::new(None, None);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    assert_eq!(q.append(StreamKind::Stdout, b"a"), Ok(()));
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 0, 0, None));
+    assert_eq!(q.append(StreamKind::Stdout, b"b"), Ok(()));
+    q.resume();
+    assert_eq!(
+        q.append_part_outcome(StreamKind::Stdout, b"c", part(0, PartEnd::Lf, t(1))),
+        Ok(SinkOutcome::Accepted)
+    );
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
+    assert_eq!(written(&ev), vec![b"a".to_vec(), b"c".to_vec()]);
+}
+
+/// CRI-2・SUP-7: 開き直しの成功で失敗状態を解き、行の途中だったストリームは次の行頭まで捨てる。
+#[test]
+fn cri2_sup7_4946_reopen_clears_failure_and_skips_to_line_head() {
+    let (inner, ev, release) = Gated::new(Some((0, ErrorCode::Unavailable)), None);
+    drop(release);
+    let q = QueuedLogSink::new(inner, "test");
+    assert_eq!(q.append(StreamKind::Stdout, b"a"), Ok(()));
+    let deadline = Instant::now() + WAIT;
+    while q.failure_code().is_none() {
+        assert!(Instant::now() < deadline, "the writer did not fail");
+        std::thread::yield_now();
+    }
+    assert_eq!(q.failure_code(), Some(ErrorCode::Unavailable));
+    q.reopen(Instant::now() + WAIT, &allow).unwrap();
+    assert_eq!(q.failure_code(), None);
+    let mid = q.append_part_outcome(StreamKind::Stdout, b"x", part(2, PartEnd::Continued, t(1)));
+    assert_eq!(mid, FULL);
+    let end = q.append_part_outcome(StreamKind::Stdout, b"y", part(3, PartEnd::Lf, t(1)));
+    assert_eq!(end, FULL);
+    assert_eq!(
+        q.append_part_outcome(StreamKind::Stdout, b"n", part(0, PartEnd::Lf, t(2))),
+        Ok(SinkOutcome::Accepted)
+    );
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
+    assert_eq!(written(&ev), vec![b"a".to_vec(), b"n".to_vec()]);
+}
+
+/// CRI-2・SUP-7: 書き手の呼び出しの間に開き直したら、その呼び出しの失敗で出力先を失敗状態にしない（その行だけ失う）。
+#[test]
+fn cri2_sup7_4946_failure_before_reopen_does_not_fix_new_writer() {
+    let (inner, ev, release) = Gated::new(Some((0, ErrorCode::Unavailable)), None);
+    let q = QueuedLogSink::new(inner, "test");
+    assert_eq!(q.append(StreamKind::Stdout, b"a"), Ok(()));
+    assert!(matches!(recv(&ev), Ev::Part { index: 0, .. }));
+    q.reopen(Instant::now() + WAIT, &allow).unwrap();
+    drop(release);
+    assert_eq!(q.append(StreamKind::Stdout, b"b"), Ok(()));
+    assert_eq!(q.close(Instant::now() + WAIT), report(true, 1, 0, None));
+    assert_eq!(written(&ev), vec![b"b".to_vec()]);
+}
+
+/// CRI-2: 失敗状態を自分で持つかは記録先の値を通す（`TeeLogSink` が副を呼び続けるため）。
+#[test]
+fn cri2_4946_owns_failure_state_passes_through() {
+    struct Owns;
+    impl LogSink for Owns {
+        fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+            Ok(())
+        }
+        fn owns_failure_state(&self) -> bool {
+            true
+        }
+    }
+    let (inner, _ev, _release) = Gated::new(None, None);
+    assert!(!QueuedLogSink::new(inner, "test").owns_failure_state());
+    assert!(QueuedLogSink::new(Arc::new(Owns), "test").owns_failure_state());
 }

@@ -3,7 +3,7 @@
 コンテナ出力の書き込みを出力先ごとの列と書き手スレッドへ分ける件（[#4946](https://github.com/Fandhe-AI/fandhe-container/issues/4946)）で、
 列が満杯のときの動作と列の上限を決めた記録（SUP-7・CRI-2・SUP-1・SUP-2・CORE-9・REPAIR-4・REPAIR-5・TASK-164・MS-9）。
 
-- 本書の時点の main には、列つきの sink（`QueuedLogSink`）・`WriterReport`・`writer_stalled` は無い。実装は #4946 の後続の PR で入る（下の「後続の PR」）
+- 列つきの sink（`QueuedLogSink`）は supervisor の本番の捕捉（`@container-logs` と CRI ログ）と restart に結線済み（下の「後続の PR」）
 - 前の案（満杯なら最大 2 秒待ってから捨てる。PR [#4951](https://github.com/Fandhe-AI/fandhe-container/pull/4951)）は閉じた。
   未解決の P0 1 件・P1 2 件が、どれも待つ仕組み（整理券・FIFO・期限・待ちの解除）から出ていたため
 
@@ -106,10 +106,17 @@
 
 1. PR-a: 捕捉時の時刻（`LinePart.at`）・行の途中で捨てた行の終端（`PartEnd::Dropped`。CRI ログでは空の `F`）・行頭で古い行を閉じる処理
 2. PR-b: 待たない `QueuedLogSink`。満杯なら即時に捨て、D2 のとおり数えて返す。記録先の失敗の固定・close・`Drop` は #4951 のものを使う
-3. PR-c: restart の配線。捕捉の drain が終わってから書き手を止める
+3. PR-c: 本番の捕捉と restart の配線
+   - `TeeLogSink` の出力先をそれぞれ `QueuedLogSink` で包む。restart は捕捉の drain が終わってから書き手を期限つきで止め、
+     再 launch（`Threads: 1` の確かめ）の前に書き手のスレッドを終える。finish は drain の間も書き手を動かし、drain の後に止める
+   - 止めたときの `WriterReport`（締め切りで捨てた行を含む）と出力先ごとの操作の統計を構造化ログへ出す
+   - `reopen`（ReopenContainerLog）は包んだ側から記録先へ通す。開き直した後の新しいファイルの先頭には空の `F` を出さない。
+     古いファイルで開いたままの行は、新しいファイルでは続きが来ないため
 
 ## 残る制約
 
 - FS の中で止まった書き手スレッドは止められない（[#4947](https://github.com/Fandhe-AI/fandhe-container/issues/4947)）。止まっている間、その出力先の行は捨て続ける
 - 遅いが進む FS でも、出力の速さが書き込みの速さを超え続ければ、列の上限を超えた分を捨てる。遅いだけの FS で失う行は、待つ案より増える
+- 書き手を止めてから受理を再開するまでに届いた断片（drain の期限切れの後に終わる追記）は、捨てた行として数える。
+  restart の締め切りまでに書き切れなかった行も `WriterReport` で知らせる
 - 上の数字は arm64 の開発機 VM の参考値に基づく見積りで、SUP-2・CORE-9 の判定ではない

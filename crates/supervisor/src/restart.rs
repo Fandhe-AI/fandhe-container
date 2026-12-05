@@ -1543,6 +1543,55 @@ struct StderrResume {
     done: bool,
 }
 
+/// 再 launch の区間で締め切った書き手の受理を、ガードの破棄で再開する（早期 return を含む全経路。SUP-7・#4946）。
+struct WritersResume<'a>(&'a CaptureHub);
+
+impl Drop for WritersResume<'_> {
+    fn drop(&mut self) {
+        self.0.resume_writers();
+    }
+}
+
+/// 再 launch の残りのうち、書き手が列を書き切るのに使ってよい時間（残りの半分。launch へ半分を残す。REPAIR-5）。
+fn writer_settle_budget(remaining: Duration) -> Duration {
+    remaining / 2
+}
+
+/// 捕捉を畳んで末尾の行を列へ積み終えてから、出力先ごとの書き手を止める（SUP-7・#4946）。
+/// - 戻り値: 受理を再開するガード（launch の後か早期 return で破棄する）
+/// - エラー: 畳む間に期限を使い切れば `Timeout`。`single_thread` で書き手が期限までに抜けなければ `FailedPrecondition`
+fn drain_then_close_writers<'a>(
+    hub: &'a CaptureHub,
+    remaining: &dyn Fn() -> Duration,
+    single_thread: bool,
+) -> Result<WritersResume<'a>, TraitError> {
+    hub.quiesce_within(remaining());
+    if remaining().is_zero() {
+        return Err(TraitError::new(ErrorCode::Timeout, "relaunch timed out"));
+    }
+    let now = Instant::now();
+    let reports = hub.close_writers(
+        now.checked_add(writer_settle_budget(remaining()))
+            .unwrap_or(now),
+    );
+    let guard = WritersResume(hub);
+    let unsettled: Vec<&str> = reports
+        .iter()
+        .filter(|r| !r.settled)
+        .map(|r| r.destination)
+        .collect();
+    if single_thread && !unsettled.is_empty() {
+        return Err(TraitError::new(
+            ErrorCode::FailedPrecondition,
+            format!(
+                "log writer threads did not settle before relaunch: {}",
+                unsettled.join(",")
+            ),
+        ));
+    }
+    Ok(guard)
+}
+
 /// 再開に失敗した新プロセスの回収に最低限与える待ち（期限を使い切っていても回収を試みる。REPAIR-5）。
 const MIN_TERMINATE_WAIT: Duration = Duration::from_secs(1);
 
@@ -1727,10 +1776,15 @@ impl Relauncher for LauncherRelauncher {
         let deadline = Instant::now().checked_add(timeout);
         let remaining_now =
             || deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
-        if let Some(hub) = &self.capture {
-            // 旧プロセスは回収済み。読み取りスレッドを残したまま fork しない（SUP-7）。待ちは再 launch の期限の残りまで。
-            hub.quiesce_within(remaining_now());
-        }
+        // 旧プロセスは回収済み。読み取りスレッドと書き手を残したまま fork しない（SUP-7）。待ちは再 launch の期限の残りまで。
+        let _writers = match &self.capture {
+            Some(hub) => Some(drain_then_close_writers(
+                hub,
+                &remaining_now,
+                self.single_thread,
+            )?),
+            None => None,
+        };
         if let Some(hub) = &self.seccomp {
             hub.quiesce_within(remaining_now());
         }
@@ -1777,6 +1831,8 @@ impl Relauncher for LauncherRelauncher {
         // launch の戻り（成否を問わず）で stderr を再開する。以降の attach の報告は通常どおり出る。
         // 再開に失敗すると以降の報告が恒久的に記録されなくなる（REPAIR-4）ため、成功した新プロセスは回収して Err にする。
         let resumed = _resume.map(StderrResume::finish);
+        // 新しい捕捉の追記を受けられるよう、attach より前に書き手の受理を再開する。
+        drop(_writers);
         let process = match launched {
             Ok(p) => p,
             Err(e) => {
@@ -1882,6 +1938,132 @@ impl Relauncher for LauncherRelauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SUP-3・REPAIR-5・#4946: 書き手の書き切りの予算は再 launch の期限の残りの半分（launch へ半分を残す）。
+    #[test]
+    fn sup3_4946_writer_settle_budget_is_half_of_remaining() {
+        assert_eq!(
+            writer_settle_budget(Duration::from_secs(10)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            writer_settle_budget(Duration::from_millis(3001)),
+            Duration::from_micros(1_500_500)
+        );
+        assert_eq!(writer_settle_budget(Duration::ZERO), Duration::ZERO);
+    }
+
+    /// 行を受けるたびに数を知らせる記録先（書き手の進みの同期点）。
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Progress {
+        lines: Mutex<Vec<Vec<u8>>>,
+        grew: Condvar,
+    }
+
+    #[cfg(unix)]
+    impl crate::logs::LogSink for Progress {
+        fn append(&self, _: crate::logs::StreamKind, line: &[u8]) -> Result<(), TraitError> {
+            self.lines.lock().unwrap().push(line.to_vec());
+            self.grew.notify_all();
+            Ok(())
+        }
+    }
+
+    /// 捕捉を畳み始める（tap の EOF）まで出さず、その後は書き手の進みに合わせて `CHUNK` 行ずつ出す読み手。
+    #[cfg(unix)]
+    struct GatedTail {
+        gate: Option<std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>>,
+        sink: Arc<Progress>,
+        next: usize,
+        cur: std::io::Cursor<Vec<u8>>,
+    }
+
+    #[cfg(unix)]
+    const TAIL_LINES: usize = 300;
+    #[cfg(unix)]
+    const TAIL_CHUNK: usize = 50;
+
+    #[cfg(unix)]
+    fn tail_line(i: usize) -> Vec<u8> {
+        format!("{i:01000}").into_bytes()
+    }
+
+    #[cfg(unix)]
+    impl std::io::Read for GatedTail {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(gate) = self.gate.take() {
+                let mut tap = gate.recv().map_err(std::io::Error::other)?;
+                std::io::copy(&mut tap, &mut std::io::sink())?;
+            }
+            if self.cur.position() as usize == self.cur.get_ref().len() {
+                if self.next >= TAIL_LINES {
+                    return Ok(0);
+                }
+                let lines = self.sink.lines.lock().unwrap();
+                let (lines, _) = self
+                    .sink
+                    .grew
+                    .wait_timeout_while(lines, Duration::from_secs(5), |v| v.len() < self.next)
+                    .unwrap();
+                if lines.len() < self.next {
+                    return Err(std::io::Error::other("writer did not progress"));
+                }
+                drop(lines);
+                let end = (self.next + TAIL_CHUNK).min(TAIL_LINES);
+                let mut chunk = Vec::new();
+                for i in self.next..end {
+                    chunk.extend(tail_line(i));
+                    chunk.push(b'\n');
+                }
+                self.next = end;
+                self.cur = std::io::Cursor::new(chunk);
+            }
+            std::io::Read::read(&mut self.cur, buf)
+        }
+    }
+
+    /// SUP-3・SUP-7・#4946: 再 launch の前の書き手の停止は捕捉を畳み終えてからで、パイプの残りが列の上限を超えても
+    /// 末尾の行を失わない。読み手は捕捉を畳み始める（tap の閉鎖）まで出さないので、順序が逆なら行が欠ける。
+    #[cfg(unix)]
+    #[test]
+    fn sup3_sup7_4946_writers_close_after_drain_keeps_tail() {
+        use crate::logs::queued::ITEM_OVERHEAD_BYTES;
+        use crate::logs::{QUEUE_LIMIT_BYTES, QueuedLogSink, TapStreams};
+        use fandhe_container_core::oci_runtime::ContainerOutput;
+
+        let cost = tail_line(0).len() + ITEM_OVERHEAD_BYTES;
+        assert!(TAIL_CHUNK * cost < QUEUE_LIMIT_BYTES && TAIL_LINES * cost > QUEUE_LIMIT_BYTES);
+        let progress = Arc::new(Progress::default());
+        let hub = CaptureHub::new(Arc::new(QueuedLogSink::new(
+            progress.clone(),
+            "container_logs",
+        )));
+        let (tx, rx) = std::sync::mpsc::channel();
+        hub.attach(ContainerOutput {
+            stdout: Some(Box::new(GatedTail {
+                gate: Some(rx),
+                sink: progress.clone(),
+                next: 0,
+                cur: std::io::Cursor::new(Vec::new()),
+            })),
+            stderr: None,
+        })
+        .unwrap();
+        let (tap, _) = hub
+            .subscribe_output(TapStreams {
+                stdout: true,
+                stderr: false,
+            })
+            .unwrap()
+            .into_parts();
+        tx.send(tap.unwrap()).unwrap();
+
+        let guard = drain_then_close_writers(&hub, &|| Duration::from_secs(10), true).unwrap();
+        let want: Vec<Vec<u8>> = (0..TAIL_LINES).map(tail_line).collect();
+        assert_eq!(*progress.lines.lock().unwrap(), want);
+        drop(guard);
+    }
 
     /// `launch_mode` だけを答えるフェイク（転送の照合用。#1816・REPAIR-5）。
     struct SelfBoundedFake;

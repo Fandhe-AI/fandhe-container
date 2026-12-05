@@ -4,7 +4,8 @@
 //! `harness = false` の単一 `main` で、同じ実行ファイルが 3 つの役を持つ。
 //! - 親（既定）: `-- --ignored` のときだけ実機シナリオを動かす（それ以外は案内を出して成功。既定のテスト集合に
 //!   実機前提を混ぜないため）。
-//! - コンテナ内のプローブ（`--container-probe`）: 禁止 syscall（`kcmp`）を 1 回呼んで `KCMP_ERRNO=<errno>` と `READY` を出し、約 2 秒待って終了コード 7 で終わる。
+//! - コンテナ内のプローブ（`--container-probe`）: 禁止 syscall（`kcmp`）を 1 回呼んで `KCMP_ERRNO=<errno>` と `READY` を出し、約 2 秒待って
+//!   LF なしの末尾 `TAIL_NO_LF` を出し、終了コード 7 で終わる。
 //!   `--term-probe` を足すと SIGTERM のハンドラ（`_exit(43)` のみ）を登録して `READY_TERM` を出し、SIGTERM を待つ（シナリオ D。
 //!   寿命の上限 60 秒を過ぎたら終了コード 8）。PID 1 は `SIG_DFL` のシグナルをカーネルが配送しないため、ハンドラ無しでは SIGTERM が
 //!   黙って捨てられ、寿命切れの終了を「SIGTERM で止まった」と取り違える（REPAIR-3）。
@@ -19,6 +20,9 @@
 //! - シナリオ A（正常起動 → 監視 → 記録）: bin が `FCSUP1 OK <pid>` を報告し、状態が Running（pid 一致）で、ホストの
 //!   `/proc/<pid>/status` の `NSpid` 末尾が 1。プローブの終了を `monitor` が回収して状態が Stopped（終了コード 7）に
 //!   なり、bin が終了コード 0 で終わり、`/proc/<pid>` が消え、コンテナの出力（`READY`）がログ sink のファイルに残る。
+//!   出力先の書き手スレッド（`supervisor-logw`）が稼働中の supervisor に居て、LF なしの末尾 `TAIL_NO_LF` が書き手を経て
+//!   終了時の最終停止で `@container-logs` のファイルへ 1 行だけ届く（SUP-7・REPAIR-5・#4946）。`--cri-log-path` で
+//!   渡した CRI ログには、同じ出力が別の書き手を経て `F`・`F`・`P`（末尾）の 3 レコードで届く（CRI-2・REPAIR-12・#4946）
 //!   あわせて seccomp の通知経路を照合する（SEC-4・REPAIR-5・#2025）: プローブが呼んだ `kcmp` が `EPERM`（ログ sink の
 //!   `KCMP_ERRNO=1`）で返り、`<状態ルート>/@audit.log` に seccomp 層の行がちょうど 1 行（syscall 番号・arch・pid=1・コンテナ ID）
 //!   届く。成功行の前に `seccomp denial returned EPERM and left exactly 1 record in @audit.log` を出す
@@ -27,7 +31,8 @@
 //! - シナリオ C（restart の再 launch。SUP-3・CORE-1・SUP-7・SEC-4・#2043）: `--restart on-failure:1` でプローブが終了した後、
 //!   常駐スレッドを止めて監視ループのスレッドで直接再 launch する。`restart_count` が 1 に進んで新しい pid で Running に戻り、
 //!   2 回目の終了で Stopped（終了コード 7）・bin の終了コード 0 で終わる。ログ sink に `READY` が 2 回、`@audit.log` に seccomp の
-//!   行がちょうど 2 行届く
+//!   行がちょうど 2 行届く。書き手は再 launch の前に止まり（`Threads: 1` の確認を通る）、後に再開して、各起動の末尾
+//!   `TAIL_NO_LF` がちょうど 2 行届く（#4946）
 //! - シナリオ D（SIGTERM の配送 → Stopped → 停止後の delete。SUP-4・SUP-1・CORE-2・OCI-6・#2392）: Running の間の delete は
 //!   FAILED_PRECONDITION で拒否され記録が残る。プローブの SIGTERM ハンドラ登録を待ってから、CLI `stop` と同じ
 //!   `ControlSignaler::for_stop` 経由で core の `kill`（SIGTERM）を送る。monitor が Stopped を記録し、終了コードは
@@ -416,7 +421,67 @@ mod linux {
         let _ = writeln!(out, "READY");
         let _ = out.flush();
         std::thread::sleep(PROBE_LIFETIME);
+        // LF なしの末尾。EOF で終わる行として捕捉され、書き手を経て記録先へ届くかを親が照合する（#4946）。
+        let _ = write!(out, "{TAIL_NO_LF}");
+        let _ = out.flush();
         std::process::exit(PROBE_EXIT);
+    }
+
+    /// プローブが終了直前に出す LF なしの末尾（#4946・SUP-7）。
+    const TAIL_NO_LF: &str = "TAIL_NO_LF";
+
+    /// `@container-logs` のコンテナ `id` のファイルにある末尾 `TAIL_NO_LF` の行数（`RotatingFileSink` の形式 `stdout <行>`）。
+    fn tail_records(env: &Env, id: &str) -> usize {
+        let want = format!("stdout {TAIL_NO_LF}");
+        let logs = fandhe_container_supervisor::logs::container_log_dir(&env.root());
+        std::fs::read_dir(&logs)
+            .expect("log directory")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(id))
+            .map(|e| {
+                std::fs::read_to_string(e.path())
+                    .map(|t| t.lines().filter(|l| *l == want).count())
+                    .unwrap_or(0)
+            })
+            .sum()
+    }
+
+    /// CRI ログ（`<RFC3339Nano> <stream> <P|F> <内容>` の行）の時刻を除いた部分を順に返す。時刻が RFC3339Nano の
+    /// 固定長（30 バイト・末尾 `Z`）でない行は失敗させる（CRI-2・#4946）。LF なしの末尾は EOF で `P` になる。
+    fn cri_records(path: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(path).expect("read the CRI log");
+        text.lines()
+            .map(|l| {
+                let (ts, rest) = l.split_once(' ').expect("timestamp field");
+                assert!(ts.len() == 30 && ts.ends_with('Z'), "timestamp {ts:?}");
+                rest.to_string()
+            })
+            .collect()
+    }
+
+    /// supervisor（`systemd-run --scope` は exec で置き換わるため子の pid がそのまま supervisor）に出力先の書き手スレッドが
+    /// 居ることを期限つきで待つ。comm（15 文字）の完全一致で見る（捕捉のスレッド `supervisor-log-stdout` 等は
+    /// comm が `supervisor-log-` になり一致しない。#4946・SUP-7）。
+    fn wait_log_writer_thread(supervisor_pid: u32) {
+        let deadline = Instant::now() + PROBE_LIFETIME;
+        loop {
+            let found = std::fs::read_dir(format!("/proc/{supervisor_pid}/task"))
+                .map(|tasks| {
+                    tasks.flatten().any(|t| {
+                        std::fs::read_to_string(t.path().join("comm"))
+                            .is_ok_and(|c| c.trim_end() == "supervisor-logw")
+                    })
+                })
+                .unwrap_or(false);
+            if found {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no log writer thread in supervisor pid {supervisor_pid}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// euid の前提の分類（#2788・SEC-4・REPAIR-12。純関数で自己照合する）。
@@ -870,7 +935,10 @@ mod linux {
         let env = Env::new("a", true, Probe::Exit7);
         let id = format!("sba{}", std::process::id());
         env.create(&id);
-        let mut sup = spawn_supervisor(&env, &id, None);
+        // 本番の `open_log_sink` が CRI ログを `TeeLogSink` の副へつなぐことを、書き先のファイルで照合する（#4946・CRI-2）。
+        let cri_log = env.dir.join("cri").join("0.log");
+        let cri_arg = cri_log.to_str().expect("utf-8 cri log path");
+        let mut sup = spawn_supervisor_with(&env, &id, None, &["--cri-log-path", cri_arg]);
         let pid = match sup.report() {
             StartReport::Started { pid } => pid,
             other => panic!("expected OK, got {other:?}"),
@@ -885,6 +953,7 @@ mod linux {
         assert_eq!(parts.first().copied(), Some(pid.to_string().as_str()));
         assert_eq!(parts.last().copied(), Some("1"));
         verify_id_mapping(pid.get());
+        wait_log_writer_thread(sup.child.id());
 
         assert_eq!(sup.exit_code(), 0, "monitor must finish cleanly");
         let stopped = env.record(&id);
@@ -906,6 +975,21 @@ mod linux {
                     .is_ok_and(|t| t.lines().any(|l| l.contains("READY")))
             });
         assert!(captured, "READY must be captured in the log sink");
+        // 末尾は書き手を経て、終了時の最終停止で書き切られる（#4946）。
+        assert_eq!(
+            tail_records(&env, &id),
+            1,
+            "the tail without LF must reach the log file"
+        );
+        assert_eq!(
+            cri_records(&cri_log),
+            vec![
+                "stdout F KCMP_ERRNO=1".to_string(),
+                "stdout F READY".to_string(),
+                format!("stdout P {TAIL_NO_LF}"),
+            ],
+            "the CRI log must hold the same lines through its own writer"
+        );
         verify_seccomp_audit(&env, &id, "KCMP_ERRNO=1", KCMP_NR, "kcmp");
         println!("supervisor_bin_real: scenario=A ok pid={pid} nspid={nspid:?}");
     }
@@ -1057,6 +1141,12 @@ mod linux {
             })
             .sum();
         assert_eq!(ready_lines, 2, "READY must be captured once per launch");
+        // 書き手は再 launch の前に止まり、後に再開して、各起動の末尾を書く（#4946）。
+        assert_eq!(
+            tail_records(&env, &id),
+            2,
+            "the tail must be written once per launch"
+        );
         // seccomp の通知は各起動の listener で応答され、拒否が 2 行届く(SEC-4)。
         let audit = std::fs::read_to_string(env.root().join("@audit.log")).unwrap_or_default();
         let seccomp_lines = audit

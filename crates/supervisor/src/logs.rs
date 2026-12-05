@@ -856,6 +856,10 @@ pub trait LogSink: Send + Sync {
     fn failure_code(&self) -> Option<fandhe_container_core::traits::ErrorCode> {
         None
     }
+
+    /// この sink が持つ列つきの出力先（[`QueuedLogSink`]）を順に `visit` へ渡す（SUP-3・SUP-7・#4946）。
+    /// 捕捉ハブが書き手の締め切り・再開・報告に使う。包む sink は内側へ通す。既定は何も渡さない。
+    fn writers(&self, _visit: &mut dyn FnMut(&QueuedLogSink)) {}
 }
 
 /// [`LogSink::reopen`] の確定の関門（呼び出し元が持つ「まだ続けてよいか」の判定を、書き込み先の差し替えと同じ臨界区間にする）。

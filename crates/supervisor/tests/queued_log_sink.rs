@@ -205,7 +205,7 @@ fn cri2_sup7_4946_long_line_drop_passes_one_dropped() {
     assert_eq!(got, want);
 }
 
-/// SUP-7・REPAIR-4: 記録先の失敗で出力先は失敗状態に固定され、以後の追記は同じコードの `Err`。締め切り後は `FailedPrecondition`。
+/// SUP-7・REPAIR-4: 記録先の失敗で出力先は失敗状態に固定され、以後の追記は同じコードの `Err`。締め切り後の追記は捨てた行に数える。
 #[test]
 fn sup7_4946_failure_is_fixed_and_close_cuts_off() {
     let (inner, ev, gate) = gated(Some(ErrorCode::Unavailable));
@@ -229,6 +229,6 @@ fn sup7_4946_failure_is_fixed_and_close_cuts_off() {
     let q = QueuedLogSink::new(inner, "q");
     assert_eq!(q.append(StreamKind::Stdout, b"a"), Ok(()));
     assert!(q.close(Instant::now() + WAIT).settled);
-    let err = q.append(StreamKind::Stdout, b"b").unwrap_err();
-    assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+    assert_eq!(q.append(StreamKind::Stdout, b"b"), Ok(()));
+    assert_eq!(q.close(Instant::now() + WAIT).dropped_lines, 1);
 }

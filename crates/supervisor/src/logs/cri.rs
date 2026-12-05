@@ -301,6 +301,9 @@ enum Inner {
         /// writer のファイルの (dev, ino)（開いたときに読んだ値。`reopen` が内部ロックの下で I/O をせずに同じ inode かを比べる）。
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         id: FileId,
+        /// ストリームごとに、`reopen` で開いたファイルへまだ何も書いていないか（[`stream_slot`] の添字）。
+        /// 真の間は前のファイルで始まった行を閉じるだけのレコード（空の `F`）を書かない。
+        fresh: [bool; 2],
     },
     /// 失敗状態に固定された（最初のエラーコードを持つ。`reopen` が解除する）。
     // 非 unix では `open` が常に失敗し、この状態を作る経路が無い。
@@ -812,6 +815,7 @@ impl CriFileSink {
                 writer: std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),
                 remaining: max_bytes.saturating_sub(len),
                 id,
+                fresh: [false; 2],
             }),
             open_lines: Mutex::new([false; 2]),
             path,
@@ -835,16 +839,33 @@ impl CriFileSink {
     /// 符号化済みのレコード列を上限検査つきで書く（`append`・`append_part` の共通の書き込み口。CRI-2・SUP-4・#4582）。
     /// 上限（既存サイズ込み）を超える場合は 1 バイトも書かず、溜めた分だけ書き出して失敗状態に固定し `ResourceExhausted`。
     /// 書き込み失敗は `Internal` で失敗状態に固定する（再書き込みで重複を作らない）。
-    fn write_records(&self, records: &[u8]) -> Result<(), TraitError> {
+    /// - `slot`・`close_len`: ストリームの添字と、`records` の先頭のうち前の行を閉じるだけのレコードの長さ。
+    ///   開き直した後の最初の書き込みでは先頭の `close_len` を書かない（新しいファイルの先頭に空の `F` を出さない）
+    fn write_records(
+        &self,
+        records: &[u8],
+        slot: usize,
+        close_len: usize,
+    ) -> Result<(), TraitError> {
         // 非 unix では Active 腕が無く records を使わないため、未使用警告を避ける。
         #[cfg(not(unix))]
-        let _ = records;
+        let _ = (records, slot, close_len);
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *guard {
             #[cfg(unix)]
             Inner::Active {
-                writer, remaining, ..
+                writer,
+                remaining,
+                fresh,
+                ..
             } => {
+                let records = match fresh.get_mut(slot) {
+                    Some(f) if *f => records.get(close_len..).unwrap_or_default(),
+                    _ => records,
+                };
+                if records.is_empty() {
+                    return Ok(());
+                }
                 let need = u64::try_from(records.len()).unwrap_or(u64::MAX);
                 if need > *remaining {
                     // 上限に達した: 溜めた分だけ書き出して止める（回転が無いため以後は書かない。REPAIR-3）。
@@ -867,6 +888,9 @@ impl CriFileSink {
                     return Err(internal("cri log write failed"));
                 }
                 *remaining -= need;
+                if let Some(f) = fresh.get_mut(slot) {
+                    *f = false;
+                }
                 Ok(())
             }
             Inner::Failed(_) => Err(internal("cri log sink is in failed state")),
@@ -1186,6 +1210,7 @@ impl CriFileSink {
                     writer: std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),
                     remaining: self.max_bytes.saturating_sub(len),
                     id,
+                    fresh: [true; 2],
                 };
                 old = Some(std::mem::replace(guard, new_state));
             }
@@ -1243,8 +1268,9 @@ impl LogSink for CriFileSink {
     /// 捕捉リーダーが渡す断片を `P` / `F` で書く（#4582・CRI-2・SUP-7）。LF を含む入力と [`MAX_LINE_BYTES`] を超える入力は
     /// 確保の前に `InvalidArgument` で拒否する（契約違反を黙って欠落させない。文言は固定で入力を含めない。ERR-1）。
     /// 書き込みは 1 断片分（先に書く閉じの `F` を含む）の全部か無しか。
-    /// 行頭（`index == 0`）で同じストリームの前の行が `P` のままなら、空の `F` で先に閉じる（`reopen` をまたいでも保つ）。
+    /// 行頭（`index == 0`）で同じストリームの前の行が `P` のままなら、空の `F` で先に閉じる。
     /// `Dropped` は開いた行を閉じるだけで、閉じる行が無ければ何も書かない（空行を足さない）。
+    /// `reopen` の後の新しいファイルには、前のファイルで始まった行を閉じるだけの空の `F` を書かない（kubelet が空行として読むため）。
     fn append_part(
         &self,
         stream: StreamKind,
@@ -1270,6 +1296,7 @@ impl LogSink for CriFileSink {
         if close_stale {
             encode_part_records(stream, &[], PartEnd::Dropped, &at, &mut records);
         }
+        let mut close_len = records.len();
         // `close_stale` で閉じた後の `Dropped` は、二つ目の空の `F` を書かない。
         let closed_only =
             part.end == PartEnd::Dropped && bytes.is_empty() && !(was_open && !close_stale);
@@ -1277,10 +1304,18 @@ impl LogSink for CriFileSink {
         if !closed_only {
             encode_part_records(stream, bytes, part.end, &at, &mut records);
         }
+        // 内容なしで開いた行を終える断片も、前の行を閉じるだけのレコード。
+        if bytes.is_empty()
+            && was_open
+            && !close_stale
+            && matches!(part.end, PartEnd::Lf | PartEnd::Dropped)
+        {
+            close_len = records.len();
+        }
         if records.is_empty() {
             return Ok(());
         }
-        self.write_records(&records)?;
+        self.write_records(&records, slot, close_len)?;
         // `Continued`・`Eof` は内容があれば `P` を書いたので開いたまま。空なら前の状態（閉じた分を除く）のまま。
         let now_open = match part.end {
             PartEnd::Lf | PartEnd::Dropped => false,
@@ -1601,6 +1636,12 @@ impl LogSink for TeeLogSink {
     /// 失敗のときはそのまま返す。失敗状態の解除は副の sink が差し替えと同じ `Mutex` の下で行う。
     fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
         self.secondary.reopen(deadline, gate)
+    }
+
+    /// 両方の出力先の書き手を渡す（主の失敗の後も。書き手の締め切りと報告は失敗と独立）。
+    fn writers(&self, visit: &mut dyn FnMut(&super::QueuedLogSink)) {
+        self.primary.writers(visit);
+        self.secondary.writers(visit);
     }
 }
 

@@ -473,3 +473,48 @@ fn cri2_sup7_4946_stale_open_line_closed_at_next_line_head() {
     assert_eq!(out, want);
     assert_eq!(err, b"err\n".to_vec());
 }
+
+/// 開き直した後の新しいファイルには、前のファイルで始まった行を閉じるだけの空の `F` を書かない。
+/// 新しいファイルで書いた後は、従来どおり行頭で空の `F` で閉じる（CRI-2・SUP-7・#4946）。
+#[cfg(target_os = "linux")]
+#[test]
+fn cri2_sup7_4946_reopen_writes_no_empty_f_at_new_file_head() {
+    let tmp = Tmp::new("reopen-fresh");
+    let path = tmp.log();
+    let rotated = tmp.0.join("0.log.1");
+    let sink = CriFileSink::open(&path).expect("open");
+    let part = |index, end| LinePart {
+        index,
+        end,
+        head: &[],
+        at: std::time::UNIX_EPOCH,
+    };
+    let (o, e) = (StreamKind::Stdout, StreamKind::Stderr);
+    sink.append_part(o, b"abc", part(0, PartEnd::Continued))
+        .expect("o");
+    sink.append_part(e, b"x", part(0, PartEnd::Continued))
+        .expect("e");
+    std::fs::rename(path.as_str(), &rotated).expect("rename");
+    let allow = |f: &mut dyn FnMut()| {
+        f();
+        true
+    };
+    sink.reopen(
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        &allow,
+    )
+    .expect("reopen");
+    // 前の行の終端だけ（内容なし）・行頭での閉じは、新しいファイルに書かない。
+    sink.append_part(o, b"", part(1, PartEnd::Lf)).expect("end");
+    sink.append_part(e, b"n", part(0, PartEnd::Lf)).expect("n");
+    sink.append_part(o, b"q", part(0, PartEnd::Continued))
+        .expect("q");
+    sink.append_part(o, b"r", part(0, PartEnd::Lf)).expect("r");
+    sink.flush().expect("flush");
+    let (old_tags, _, old_out, old_err) = restore(&std::fs::read(&rotated).expect("old"));
+    assert_eq!(tag_str(&old_tags), "PP");
+    assert_eq!((old_out, old_err), (b"abc".to_vec(), b"x".to_vec()));
+    let (tags, _, out, err) = restore(&std::fs::read(path.as_str()).expect("new"));
+    assert_eq!(tag_str(&tags), "FPFF");
+    assert_eq!((out, err), (b"q\nr\n".to_vec(), b"n\n".to_vec()));
+}

@@ -28,7 +28,8 @@ use fandhe_container_supervisor::control::target::{ControlledProcess, SignalSlot
 use fandhe_container_supervisor::log_pipeline::CaptureHub;
 use fandhe_container_supervisor::logs::cri::{CRI_LOG_MAX_BYTES, CriFileSink, TeeLogSink};
 use fandhe_container_supervisor::logs::{
-    LinePart, LogSink, MemoryLogSink, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
+    LinePart, LogSink, MemoryLogSink, QueuedLogSink, ReopenGate, RetiredWriter, SinkOutcome,
+    StreamKind,
 };
 
 struct Fake;
@@ -717,4 +718,121 @@ fn cri2_4652_unaccepted_lines_are_counted_and_capture_resumes_after_reopen() {
         texts(&rig.log),
         (0..AFTER).map(|i| format!("after-{i}")).collect::<Vec<_>>()
     );
+}
+
+/// 止めるまで失敗する CRI ログ（記録先の I/O 失敗の模擬）。開き直しで直る。
+struct BreakableCri {
+    inner: CriFileSink,
+    broken: std::sync::atomic::AtomicBool,
+    parts: std::sync::atomic::AtomicU64,
+}
+
+impl LogSink for BreakableCri {
+    fn append(&self, stream: StreamKind, line: &[u8]) -> Result<(), TraitError> {
+        self.inner.append(stream, line)
+    }
+    fn append_part(
+        &self,
+        stream: StreamKind,
+        bytes: &[u8],
+        part: LinePart<'_>,
+    ) -> Result<(), TraitError> {
+        let r = if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(TraitError::new(ErrorCode::Internal, "injected failure"))
+        } else {
+            self.inner.append_part(stream, bytes, part)
+        };
+        self.parts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        r
+    }
+    fn flush(&self) -> Result<(), TraitError> {
+        self.inner.flush()
+    }
+    fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
+        let r = self.inner.reopen(deadline, gate)?;
+        self.broken
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(r)
+    }
+    fn owns_failure_state(&self) -> bool {
+        self.inner.owns_failure_state()
+    }
+}
+
+/// CRI-2・SUP-7・#4946: 出力先ごとの列（`QueuedLogSink`）で包んだ Tee でも、CRI ログの書き手の失敗は
+/// `ReopenContainerLog` で回復し、開き直しの後の行は新しいファイルの先頭から届く（空の `F` を出さない）。
+#[test]
+fn cri2_sup7_4946_queued_tee_recovers_after_reopen() {
+    let primary = Arc::new(MemoryLogSink::default());
+    let cri: std::sync::OnceLock<Arc<BreakableCri>> = std::sync::OnceLock::new();
+    let queued: std::sync::OnceLock<Arc<QueuedLogSink>> = std::sync::OnceLock::new();
+    let rig = Rig::start_with(
+        "queued",
+        true,
+        true,
+        Some(&|p| {
+            let c = Arc::new(BreakableCri {
+                inner: CriFileSink::open(p).unwrap(),
+                broken: std::sync::atomic::AtomicBool::new(false),
+                parts: std::sync::atomic::AtomicU64::new(0),
+            });
+            cri.set(Arc::clone(&c)).ok().unwrap();
+            let q = Arc::new(QueuedLogSink::new(c, "cri_log"));
+            queued.set(Arc::clone(&q)).ok().unwrap();
+            Arc::new(TeeLogSink::new(
+                Arc::new(QueuedLogSink::new(primary.clone(), "container_logs")),
+                q,
+            ))
+        }),
+    );
+    let (cri, queued) = (cri.get().unwrap(), queued.get().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    rig.hub
+        .attach(ContainerOutput {
+            stdout: Some(Box::new(ChannelReader {
+                rx,
+                pending: Vec::new(),
+                pos: 0,
+            })),
+            stderr: None,
+        })
+        .unwrap();
+    let wait_parts = |n: u64| {
+        let limit = Instant::now() + Duration::from_secs(30);
+        while cri.parts.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(Instant::now() < limit, "writer did not reach {n} parts");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    tx.send(b"before\n".to_vec()).unwrap();
+    wait_parts(1);
+    cri.broken.store(true, std::sync::atomic::Ordering::SeqCst);
+    tx.send(b"lost\n".to_vec()).unwrap();
+    wait_parts(2);
+    // 書き手は記録先が返った後に失敗状態にする。
+    let limit = Instant::now() + Duration::from_secs(30);
+    while queued.failure_code().is_none() {
+        assert!(Instant::now() < limit, "writer did not record the failure");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(queued.failure_code(), Some(ErrorCode::Internal));
+
+    std::fs::rename(&rig.log, &rig.rotated).unwrap();
+    rig.reopen().unwrap();
+    assert_eq!(queued.failure_code(), None);
+    tx.send(b"after\n".to_vec()).unwrap();
+    drop(tx);
+    let summary = rig.hub.finish(Duration::from_secs(30)).unwrap().unwrap();
+    let stdout = summary.stdout().unwrap();
+    assert_eq!((stdout.lines(), stdout.discarded_lines()), (3, 0));
+    assert_eq!(texts(&rig.rotated), vec!["before"]);
+    assert_eq!(texts(&rig.log), vec!["after"]);
+    let kept: Vec<Vec<u8>> = primary
+        .snapshot()
+        .unwrap()
+        .into_iter()
+        .map(|l| l.bytes)
+        .collect();
+    assert_eq!(kept, [&b"before"[..], b"lost", b"after"]);
 }

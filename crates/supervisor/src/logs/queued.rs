@@ -7,12 +7,12 @@
 //! - 列の上限は断片の長さ + [`ITEM_OVERHEAD_BYTES`] の和で [`QUEUE_LIMIT_BYTES`]。列が空なら 1 件は必ず受ける
 //! - 行の途中で捨てたら内容なしの終端（[`PartEnd::Dropped`]）を上限を無視して 1 件積み、行の残りは終端まで捨てる
 //! - 記録先の最初の `Err` で失敗状態に固定して列を捨て、以後は同じコードの `Err` を返す（失った行は重複なく数える）
-//! - [`QueuedLogSink::close`] は受理を締め切り、受理済みの列を期限まで書き切る。`Drop` は待たずに締め切りだけ求める
+//! - [`QueuedLogSink::close`] は受理を締め切り、受理済みの列を期限まで書き切る。[`QueuedLogSink::resume`] で受理を再開する。
+//!   `Drop` は待たずに締め切りだけ求める
 //! - 記録先は書き手から従来版（`append_part`・`flush`）で呼ぶ。受理の結果は列へ積んだ時点で返し済みのため
+//! - `reopen`・`owns_failure_state` は記録先へ通す。`reopen` が成功したら失敗状態を解き、行の途中のストリームは次の行頭まで捨てる
 //!
-//! 残る制約（REPAIR-3）: FS の中で止まった書き手は止められない（#4947）。包んだ記録先の `reopen`・
-//! `owns_failure_state` は外へ出さない（既定の実装のまま）。捕捉の経路への配線と、
-//! [`QueuedLogSink::recorder`] の集計を構造化ログへ出す結線はまだ無い（#4946 の後続）。
+//! 残る制約（REPAIR-3）: FS の中で止まった書き手は止められない（#4947）。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -22,7 +22,9 @@ use std::time::{Instant, SystemTime};
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 
-use super::{LinePart, LogSink, MAX_LINE_BYTES, PartEnd, SinkOutcome, StreamKind};
+use super::{
+    LinePart, LogSink, MAX_LINE_BYTES, PartEnd, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
+};
 
 /// 出力先 1 つの列の上限（バイト。CORE-9・SUP-2 との照合は設計文書の D3）。
 pub const QUEUE_LIMIT_BYTES: usize = 4 * MAX_LINE_BYTES;
@@ -95,7 +97,7 @@ struct State {
     dropped_lines: u64,
     /// `writer_stalled` を出した（出力先ごとに最初の 1 回）。
     stall_reported: bool,
-    /// 受理を締め切った（解かない）。
+    /// 受理を締め切った（[`QueuedLogSink::resume`] で解く）。
     closed: bool,
     /// 書き手が記録先へ書いてから、まだ flush していない。
     unflushed: bool,
@@ -104,6 +106,8 @@ struct State {
     /// 書き手のスレッドが生きている（作ってから抜ける直前まで）。
     alive: bool,
     handle: Option<JoinHandle<()>>,
+    /// 記録先の `reopen` が成功した回数（開き直す前の呼び出しの失敗で、開き直した後を失敗状態にしないため）。
+    reopened: u64,
 }
 
 struct Shared {
@@ -155,12 +159,18 @@ impl QueuedLogSink {
                     inflight: false,
                     alive: false,
                     handle: None,
+                    reopened: 0,
                 }),
                 work: Condvar::new(),
                 progress: Condvar::new(),
                 recorder: OpRecorder::new(),
             }),
         }
+    }
+
+    /// 報告に使う出力先の安定名。
+    pub fn destination(&self) -> &'static str {
+        self.destination
     }
 
     /// 書き手が記録先を呼んだ結果の集計（[`APPEND_OP_NAME`]・[`FLUSH_OP_NAME`]。REPAIR-4）。
@@ -171,7 +181,7 @@ impl QueuedLogSink {
 
     /// 受理を締め切り、受理済みの断片を `deadline` まで書き切るのを待つ。
     /// - 行の途中のストリームには内容なしの終端を積み、その行を捨てた行として数える（失敗後は積まない）
-    /// - 締め切り後の追記は `FailedPrecondition` の `Err`（捨てた行として数える）
+    /// - 締め切り後・[`Self::resume`] の前の追記は捨てた行として数え、`Unaccepted(FailedPrecondition)`（従来版は `Ok`）を返す
     /// - 戻り値: 期限で抜けなければ `settled: false`（書き手は残り、後で抜ける）
     pub fn close(&self, deadline: Instant) -> WriterReport {
         let mut st = self.shared.lock();
@@ -208,6 +218,15 @@ impl QueuedLogSink {
             let _ = handle.join();
         }
         report
+    }
+
+    /// [`Self::close`] の締め切りを解き、受理を再開する（再起動の launch の後。SUP-3）。
+    /// 期限で抜けなかった書き手はそのまま待ちに戻り、抜けていれば列が残っているときだけ作り直す。
+    pub fn resume(&self) {
+        let mut st = self.shared.lock();
+        if std::mem::take(&mut st.closed) {
+            self.ensure_running(&mut st);
+        }
     }
 
     fn request_close(&self, st: &mut State) {
@@ -266,10 +285,8 @@ impl QueuedLogSink {
             }
             s.skipping = end == PartEnd::Continued;
             set_stream(&mut st, i, s);
-            return Err(TraitError::new(
-                ErrorCode::FailedPrecondition,
-                "log destination writer is closed",
-            ));
+            // `Err` だと `TeeLogSink` が出力先を恒久失敗として以後呼ばなくなる。resume で受理が戻るため未受理で返す。
+            return Ok(SinkOutcome::Unaccepted(ErrorCode::FailedPrecondition));
         }
         if s.skipping {
             s.skipping = end == PartEnd::Continued;
@@ -407,6 +424,7 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
     let ops = Ops::new(&shared.recorder);
     let mut st = shared.lock();
     loop {
+        let epoch = st.reopened;
         let entry = if let Some(entry) = st.queue.pop_front() {
             st.queued_bytes = st.queued_bytes.saturating_sub(entry.cost());
             entry
@@ -448,9 +466,16 @@ fn run_writer(shared: &Shared, inner: &dyn LogSink) {
             result = ops.timed(ops.flush.as_ref(), || inner.flush());
             st = shared.lock();
         }
-        if let Err(e) = result {
-            let open = [lines[0].0 > 0, lines[1].0 > 0];
-            fail(&mut st, e.code(), open, lost_inflight);
+        match result {
+            // 呼び出しの間に開き直した: 失ったのはその行だけで、開き直した記録先を失敗状態にしない。
+            Err(_) if st.reopened != epoch => {
+                st.dropped_lines = st.dropped_lines.saturating_add(u64::from(lost_inflight));
+            }
+            Err(e) => {
+                let open = [lines[0].0 > 0, lines[1].0 > 0];
+                fail(&mut st, e.code(), open, lost_inflight);
+            }
+            Ok(()) => {}
         }
     }
     st.alive = false;
@@ -592,6 +617,33 @@ impl LogSink for QueuedLogSink {
             Some(code) => Err(failed_error(code)),
             None => Ok(()),
         }
+    }
+
+    /// 記録先を開き直す。成功したら失敗状態を解き、行の途中だったかもしれないストリームは次の行頭まで捨てる
+    /// （失敗の間の断片は追っていないため、続きの断片を新しいファイルの行頭として書かない）。
+    fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
+        let retired = self.inner.reopen(deadline, gate)?;
+        let mut st = self.shared.lock();
+        st.reopened = st.reopened.wrapping_add(1);
+        if st.failed.take().is_some() {
+            st.streams = [StreamState {
+                line_open: false,
+                skipping: true,
+            }; 2];
+        }
+        Ok(retired)
+    }
+
+    fn owns_failure_state(&self) -> bool {
+        self.inner.owns_failure_state()
+    }
+
+    fn failure_code(&self) -> Option<ErrorCode> {
+        self.shared.lock().failed
+    }
+
+    fn writers(&self, visit: &mut dyn FnMut(&QueuedLogSink)) {
+        visit(self);
     }
 }
 

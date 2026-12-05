@@ -87,8 +87,8 @@
 //! - `cgroups`: 委譲 cgroup v2 の検出・コンテナ用子 cgroup 作成・自プロセス退避の検証・controller 有効化・
 //!   `memory.max` / `memory.swap.max` / `cpu.max` 設定（Linux 限定。TASK-32.1・TASK-32.2・TASK-32.3・CORE-3）。
 //!   fork 後の子の `cgroup.procs` 参加フック `CgroupJoin`（TASK-32.4）と本番 launcher 側の受け口
-//!   （`ProductionLauncher` の `cgroup_join_source`）は実装済みで、start 経路の supervisor からの供給の結線は未実装（#1717）。
-//!   デバイス cgroup の eBPF 命令列の組み立て（#1678）まで実装済みで、ロード・アタッチは未実装
+//!   （`ProductionLauncher` の `cgroup_join_source`）は実装済みで、start 経路の supervisor が供給する（`start_entry.rs`）。
+//!   デバイス cgroup は eBPF 命令列の組み立て（`device`）とロード・アタッチ・事後検証（`device_policy`）まで実装済み
 //! - `plugin`: `plugin` feature 配下の境界基盤型の再エクスポートと、照合済み fd から起動対象を作る変換
 //!   `HashVerifiedPluginFile::into_launch_target`（PLUG-3・TASK-111.1・PLUG-11）。本番で起動対象を作るのは
 //!   `plugin_backend::open_backend_runtime` だけ（cli の macOS 経路から呼ぶ）

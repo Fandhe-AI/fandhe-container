@@ -1827,7 +1827,7 @@ fn open_nowait(path: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
 /// 時点の revision で、現在の revision を超えない）場合は他の項目と同じく破損（`Internal`。回復は `purge_corrupted`）とする。
 /// どちらも持たない既存の `state.json`（導入前の版が書いたもの）は `None`（cgroup を作っていない。delete は cgroup に
 /// 触れない）として読む。導入前の版は本番経路で cgroup を作らないため、フィールドの無いレコードに対応する
-/// cgroup は存在しない。本番経路での start 時の追記〔`UpdateStateRequest::with_cgroup_scope`〕の結線は #1717。
+/// cgroup は存在しない。本番経路では start 時に supervisor が `cgroups::start_chain` の `record_scope` で追記する。
 ///
 /// `supervisorPid`・`health`・`restartCount`（TASK-157.2・SUP-1。supervisor が使う項目）は
 /// [`SupervisionState`] に対応する。`supervisorPid` と `health` は `None` なら書かず、`restartCount` は

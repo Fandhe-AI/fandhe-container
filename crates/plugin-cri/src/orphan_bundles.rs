@@ -1,26 +1,26 @@
-//! 孤児 bundle の回収（R8 #2937。OCI-7・CRI-1・SEC-1・REPAIR-3/4/5。設計は `docs/design/cri-record-readoption.md`）。
+//! 孤児 bundle の回収（OCI-7・CRI-1・SEC-1・REPAIR-3/4/5。設計は `docs/design/cri-record-readoption.md`）。
 //!
-//! 役割: plugin-cri の再起動をまたいで `<状態ルート>/.cri/bundles/<id>` だけが残ったもの（CRI の記録ファイルが無く、
-//! core にもコンテナが無い）を消す（containerd の `cleanupOrphanedIDDirs` に相当）。`CreateContainer` の write-ahead
-//! 記録より前に bundle を作る経路や、記録の削除後・bundle の解放前のクラッシュで生じる。
+//! 役割: 再起動をまたいで `<状態ルート>/.cri/bundles/<id>` だけが残ったもの（CRI の記録ファイルが無く、core
+//! にもコンテナが無い）を消す（containerd の `cleanupOrphanedIDDirs` に相当）。`CreateContainer` の write-ahead 記録より前に bundle
+//! を作る経路や、記録の削除後・bundle の解放前のクラッシュで生じる。
 //!
-//! 呼び出し元: 本番の `serve` が受付の開始前に 1 回だけ呼ぶ（配線は R9 #2938 で実装済み。`record_readoption`。常駐ループは作らない。CORE-1）。
-//! 順序は `readopt_sandboxes` → `readopt_containers` → `release_stale_creates` → 本関数。解放に失敗した `stale_create`
-//! の記録が残っている間は、その bundle が「記録あり」として孤児扱いにならないため、この順が要る。
+//! 呼び出し元: 本番の `serve` が受付の開始前に 1 回だけ呼ぶ（`record_readoption`。常駐ループは作らない。CORE-1）。順序は
+//! `readopt_sandboxes` → `readopt_containers` → `release_stale_creates` → 本関数。解放に失敗した `stale_create`の記録が残っている間は、
+//! その bundle が「記録あり」として孤児扱いにならないため、この順が要る。
 //!
-//! 排他: `Arc<InstanceLock>` を引数に取り、期限切れの解放 worker にも複製を持たせる。値は取得関数以外から作れないため、ロックを持たない経路では型として呼べない。
-//! `CriPluginBackends::reclaim_orphan_bundles` はロックを持たない backends（注入で組んだもの）に
-//! `FAILED_PRECONDITION` を返す。残余: 照会から解放までの窓は、受付の開始前・インスタンスロックの下・状態ルートを共有する
-//! CLI は `.cri/bundles` を使わない、の 3 点で許容する。
+//! 排他: `Arc<InstanceLock>` を引数に取り（取得関数以外から作れないので、ロックを持たない経路では型として呼べない）、
+//! 期限切れの解放 worker にも複製を持たせる。`CriPluginBackends::reclaim_orphan_bundles` はロックを持たない backends に`FAILED_PRECONDITION`
+//! を返す。残余: 照会から解放までの窓は、受付の開始前・インスタンスロックの下・状態ルートを共有するCLI は
+//! `.cri/bundles` を使わない、の 3 点で許容する。
 //!
 //! 回収の条件（すべて満たしたものだけ。fail-closed）:
 //! 1. 名前がサービス採番の形（64 文字の小文字 16 進）のディレクトリ（symlink・通常ファイルは辿らず触らない）。
-//! 2. 同じ ID のコンテナ記録ファイルが無い。読めない・壊れた記録も「所有の証明」として残す（手動回収は R10 #2939）。
+//! 2. 同じ ID のコンテナ記録ファイルが無い。読めない・壊れた記録も「所有の証明」として残す（手動回収は #2939）。
 //!    記録の列挙に失敗したら何も回収しない。
 //! 3. core の照会が `NOT_FOUND` だけ。Present と Undetermined は残す。
 //!
-//! 期限（REPAIR-5）: bundle の列挙・1 件の照会・1 件の解放は期限つきで、全体の期限を超えたら残りを試みない。
-//! 期限切れの解放以降は打ち切る。結果は件数のみ（REPAIR-4。ID・パスを含まない）。
+//! 期限（REPAIR-5）: 列挙・1 件の照会・1 件の解放は期限つきで、全体の期限を超えたら残りを試みない。
+//! 結果は件数のみ（REPAIR-4）。
 
 use std::collections::HashSet;
 use std::sync::Arc;

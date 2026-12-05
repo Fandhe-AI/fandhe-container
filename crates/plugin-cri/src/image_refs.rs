@@ -1,39 +1,28 @@
-//! core の `ContainerImageRefs` を oci の `ImageStore` で満たす plugin-cri 側のアダプタ
-//! （OCI-7・CRI-2・PLUG-1・#2791。`unix` のみ）。
+//! core の `ContainerImageRefs` を oci の `ImageStore` で満たす plugin-cri 側のアダプタ（OCI-7・CRI-2・PLUG-1。`unix` のみ）。
 //!
 //! # 役割と呼び出し元
-//!
 //! [`crate::adapter::CoreLifecycleRuntime`] の `create` が `oci_runtime::create_with_image[_audited]` へ、`delete` が
-//! `delete_releasing_image_ref_with_options` へ渡す。core は oci に依存しない（`docs/architecture.md`）ため、両方に
-//! 依存する plugin-cri が、トレイトの 5 メソッドを `ImageStore` の入口へ変換する。世代・確定・世代つき解除の原子性は
-//! `ImageStore` の排他の内側にあり、ここでは ID・digest・世代・エラーの変換だけを行う。
+//! `delete_releasing_image_ref_with_options` へ渡す。core は oci に依存しない（`docs/architecture.md`）ため、plugin-cri が
+//! トレイトの 5 メソッドを `ImageStore` の入口へ変換する。世代・確定・世代つき解除の原子性は `ImageStore` の排他の内側にあり、
+//! ここでは ID・digest・世代・エラーの変換だけを行う。
 //!
 //! # 置き場所（暫定。REPAIR-3）
-//!
-//! CLI 側の対のアダプタ `fandhe-container-cli` の `commands::image_refs`（#2315）と式が同じ 2 つ目の実装である。
-//! 置き場所のオーナー判断は #2315（`docs/design/image-store-adapter-placement.md`。承認待ち）で未取得で、既存の依存辺
-//! （plugin-cri → oci・core）だけで足りる案 A を暫定で採った。判断で別 crate に決まったら `StoreImageRefs` を移して
-//! 重複をなくす。重複によるキーの食い違い（他コンテナの参照を外す・外せない）は、共有 fixture
-//! `crates/core/testdata/image_ref_key_cases.txt` を両 crate の単体試験が照合して抑える。
+//! CLI 側の対のアダプタ（`fandhe-container-cli` の `commands::image_refs`）と式が同じ 2 つ目の実装である。置き場所のオーナー判断は
+//! #2315（`docs/design/image-store-adapter-placement.md`。承認待ち）で未取得で、既存の依存辺だけで足りる案 A を暫定で採った。
+//! 別 crate に決まったら `StoreImageRefs` を移して重複をなくす。キーの食い違い（他コンテナの参照を外す・外せない）は、
+//! 共有 fixture `crates/core/testdata/image_ref_key_cases.txt` を両 crate の単体試験が照合して抑える。
 //!
 //! # 参照キーの形式
-//!
-//! 新形式（SHA-256）のキーだけを書く。旧形式（FNV）と旧 scope の読み戻しは持たない（#2796。CRI の経路は旧版で
-//! 参照を作ったことがない）。scope は開いた状態ストアの `host_state_root()` の SHA-256 の先頭 32 桁で、CLI の
-//! `state_scope` と同じ規則。
+//! 新形式（SHA-256）のキーだけを書く。scope は開いた状態ストアの `host_state_root()` の SHA-256 の先頭 32 桁で、CLI の `state_scope` と同じ規則。
 //!
 //! # config から manifest への解決
-//!
 //! 参照テーブルのキーは platform manifest の digest だが、CRI が持つのは image ID（config digest）である。
-//! [`resolve_manifest`] が在庫を 1 回だけ排他して引き、`config == image ID` の manifest を探す。
-//! 複数あれば digest の昇順で先頭を選ぶ（展開済み rootfs は image ID が鍵なので、どれを選んでも同じ。
-//! `RemoveImage` 側は同じ config を持つ全 manifest の参照を見る）。無ければ `NotFound`（fail-closed）。
+//! [`resolve_manifest`] が在庫を 1 回だけ排他して引き、`config == image ID` の manifest を digest の昇順で先頭から選ぶ
+//! （展開済み rootfs は image ID が鍵なのでどれでも同じ）。無ければ `NotFound`（fail-closed）。
 //!
 //! # 残余（REPAIR-3）
-//!
-//! register の後・bind の前にクラッシュして残った未確定の参照と、delete が解除できずに残した確定済みの参照を
-//! 後から回収する経路（CLI の `ref_reconcile` 相当）は、CRI 側には未実装（フォローアップ。#2791 の対象外）。
-//! 残った参照は `RemoveImage` を拒否し続けうる（使用中として守る側に倒れる）。
+//! register の後・bind の前のクラッシュで残った未確定の参照と、delete が解除できずに残した確定済みの参照を回収する経路
+//! （CLI の `ref_reconcile` 相当）は CRI 側に未実装（フォローアップ）。残った参照は `RemoveImage` を拒否し続けうる（使用中として守る側に倒れる）。
 
 use std::path::Path;
 

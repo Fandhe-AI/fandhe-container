@@ -1,47 +1,27 @@
 //! CRI の在庫（`ImageService` の `ListImages`・`ImageStatus`・create のタグ解決の元）を、oci の `ImageStore` の
-//! root の下へ永続化する `ImageStore` 実装 [`PersistentImageStore`]（#4176・CRI-1・CRI-2・OCI-7・REPAIR-3）。
+//! root の下へ永続化する `ImageStore` 実装 [`PersistentImageStore`]（CRI-1・CRI-2・OCI-7・REPAIR-3）。
 //!
-//! 呼び出し元は [`crate::adapter`] の `production_image_store_in`（`CriPluginBackends::production` の組み立て）。
-//! 記録の形式（符号化と復号）は cri の `image_service::{encode,decode}_image_records` が持つ。
+//! 呼び出し元は [`crate::adapter`] の `production_image_store_in`。記録の符号化と復号は cri の `image_service` が持つ。
 //!
 //! # 方針
-//!
-//! - 保存先は pull と同じ root（`<state_root>/.cri/images`）直下の `@cri-image-records.json`。oci の在庫
-//!   （`@image-inventory.json`）から導出しないのは、`repo_digests` の top-level（multi-arch の index digest）と
-//!   タグ無し pull の repo 名が oci の在庫に残らないため（`docs/design/pull-inventory-wiring.md`）
-//! - `remove`（`RemoveImage`。#4177）は、使用中のイメージを拒否する（#2791・OCI-7・CRI-2）。同じ排他区間の中で、対象の image ID
-//!   （config digest）を持つ manifest のどれかをコンテナが参照していれば `ImageStoreError::InUse` を返し、記録を外さない
-//!   （`register_container_ref` と同じ `@lock` の下なので判定と登録は原子的。タグだけの参照は数えない。確定前の参照も数える）。
-//!   これは #4264（記録と oci の在庫の突き合わせ）とは別物。blob は消さないため、判定と create の競合でもデータは失われない。
-//!   そのうえで、同じ排他区間で読み直し、cri の `InMemoryImageStore::remove`（記録ごと外す）で
-//!   組み直して同じ手順で書く。該当が無ければファイルを書かず、読み直した永続側の内容へメモリ表示だけ揃える
-//!   （冪等）。blob・展開済み rootfs には触れない（回収は #471 系）
-//! - 書き込みと起動時の読み込みは oci の `ImageStore::lock()` の排他区間の中で行う（root の再検査とプロセス間の
-//!   排他を oci と共有する）。`list` / `get` はメモリ上の表示だけを読み、I/O をしない
-//! - `upsert` は排他区間の中でファイルを読み直し、cri の `InMemoryImageStore::upsert`（統合・タグの付け替え）で
-//!   組み直してから、一時ファイル → fsync → rename → ディレクトリの fsync で原子的に書く。成功した後だけメモリ表示を
-//!   差し替える（rename 前の失敗はメモリもファイルも元のまま。rename 後のディレクトリ fsync の失敗は永続側が
-//!   新しい内容なので、メモリ表示も新しい内容へ揃えたうえで `Io` を返す）
+//! - 保存先は pull と同じ root 直下の `@cri-image-records.json`。oci の在庫から導出しないのは、`repo_digests` の top-level
+//!   （multi-arch の index digest）とタグ無し pull の repo 名が残らないため（`docs/design/pull-inventory-wiring.md`）
+//! - 書き込みと起動時の読み込みは oci の `ImageStore::lock()` の排他区間の中で行う。`list` / `get` はメモリ上の表示だけを読む
+//! - `upsert`・`remove` は排他区間で読み直し、cri の `InMemoryImageStore` で組み直して、一時ファイル → fsync → rename →
+//!   ディレクトリの fsync で原子的に書く。成功後だけメモリを差し替える
+//! - `remove` は対象の image ID を参照するコンテナがあれば `ImageStoreError::InUse` を返し記録を外さない
+//!   （`register_container_ref` と同じ `@lock` の下で原子的。タグだけの参照は数えない）。blob・rootfs には触れない（回収は #471 系）
 //!
 //! # fail-closed
-//!
 //! - root の不信・排他の失敗・読み取りの I/O 失敗は [`PersistentImageStore::open`] が `Err` で返す（起動を止める）
-//! - 記録ファイルだけが壊れている（不正・矛盾・通常ファイルでない・symlink・所有者違い・group / other の書き込み権・
-//!   上限超過）ときは「使えない」状態で開き、`list`・`get`・`upsert` は `ImageStoreError::Corrupt` を返す。空の在庫と
-//!   して扱わず、壊れたファイルを上書きしない（RuntimeService を生かして既存コンテナの stop / remove を通すため）。
-//!   直すには記録を手で直して plugin を再起動する
+//! - 記録ファイルだけが壊れている（不正・矛盾・symlink・所有者違い・group / other の書き込み権・上限超過）ときは
+//!   「使えない」状態で開き、`list`・`get`・`upsert` は `ImageStoreError::Corrupt` を返す。空の在庫扱いも上書きもしない
 //! - エラー文言にパス・OS の文字列・イメージ名を含めない
 //!
 //! # 残余（REPAIR-3）
-//!
-//! - 記録ファイルの読み書きはパス起点（oci の `RootHandle` は公開されない）。`lock()` が root を再検査し、root と
-//!   祖先は所有者専用という前提で守る。読み取りは fstat の dev / ino を lstat と照合して差し替えを検出する
-//! - `upsert` は `CriImageService::pull` の blocking worker の中で呼ばれる（#4178）。RPC の future が publish の後に
-//!   破棄されても worker は登録まで進むため、取り消しの窓（publish と upsert の間）は稼働中に開かない。
-//!   oci のロック待ち（既定 5 秒）と fsync は実行器のスレッドを止めない
-//! - プロセスが publish の後、upsert の完了前に死ぬと、oci の在庫にだけ載る。`open` は oci の在庫を読まないため
-//!   再起動では揃わず、同じ参照の次の `PullImage` で揃う
-//! - oci の在庫との突き合わせ（manifest が消えた記録を落とす）は未実装で、#4264 で追跡（#4177 の範囲外）
+//! - 読み書きはパス起点。`lock()` が root を再検査し、root と祖先は所有者専用という前提で守る（読み取りは fstat と lstat の dev / ino を照合）
+//! - publish の後・upsert の完了前にプロセスが死ぬと oci の在庫にだけ載り、同じ参照の次の `PullImage` で揃う
+//! - oci の在庫との突き合わせ（manifest が消えた記録を落とす）は未実装で、#4264 で追跡
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};

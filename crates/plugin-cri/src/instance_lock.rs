@@ -1,29 +1,28 @@
-//! 状態ルートのインスタンス排他（`<状態ルート>/.cri/@instance.lock`。CRI-2・CORE-1・REPAIR-5。#2931）。
+//! 状態ルートのインスタンス排他（`<状態ルート>/.cri/@instance.lock`。CRI-2・CORE-1・REPAIR-5）。
 //!
-//! 役割: 同じ状態ルートに plugin-cri が 2 つ同時に立ち上がらないようにする。UDS の bind は socket 単位でしか排他されず、
-//! socket パスが違えば同じ状態ルートの記録・bundle・回収を 2 プロセスが競合して書いてしまうため
-//! （再採用の前提。`docs/design/cri-record-readoption.md` の実装単位 R3）。
+//! 役割: 同じ状態ルートに plugin-cri が 2 つ同時に立ち上がらないようにする。UDS の bind は socket 単位でしか排他されず、socket
+//! パスが違えば同じ状態ルートの記録・bundle・回収を 2 プロセスが競合して書くため（`docs/design/cri-record-readoption.md` の
+//! R3）。
 //!
 //! 呼び出し元: `CriPluginBackends::production*` が、回収記録の読み込みを含む状態を変える最初の処理の前に取り、
-//! backends の生存の間（プロセスが終わるまで）持ち続ける。孤児 bundle の回収（`orphan_bundles`。R8 #2937）は `&InstanceLock` を引数に取り、保持の証明として使う。
+//! プロセスが終わるまで持つ。孤児 bundle の回収（`orphan_bundles`）は `&InstanceLock` を引数に取り、保持の証明として使う。
 //! ロック順序は インスタンスロック（最外・常時）＞ registry の `Mutex` ＞ core の `StateStore` の `@lock`。
 //!
 //! 方式:
-//! - ロックは空ファイル 1 つの `File::try_lock`（OS の排他ロック）を期限つき（[`INSTANCE_LOCK_TIMEOUT`]）で再試行して取る。
+//! - 空ファイル 1 つの `File::try_lock` を期限つき（[`INSTANCE_LOCK_TIMEOUT`]）で再試行して取る。
 //!   常駐のスレッド・プロセスは増やさない（CORE-1）。pid などは書かない。
-//! - **ロックファイルは消さない**（終了時もエラー時も）。unlink すると、並行して open した側が消えた inode をロックして
-//!   二重に取れてしまう。OS のロックは unlock か fd の close で外れるので、残ったファイルは無害で手動回収は要らない。
-//!   「後始末」として削除を足さないこと。
-//! - `.cri` は 0700・同じ所有者・symlink でないことを確かめ、違反は消さずに拒否する（fail-closed）。
-//!   ロックファイルは 0600 で、open の前後に通常ファイル・所有者・権限を照合する。
+//! - **ロックファイルは消さない**（終了時もエラー時も）。unlink すると、並行して open した側が消えた inode
+//!   をロックして二重に取れてしまう。OS のロックは unlock か fd の close で外れ、残ったファイルは無害。「後始末」
+//!   として削除を足さないこと。
+//! - `.cri` は 0700・同じ所有者・symlink でないことを確かめ、違反は消さずに拒否する（fail-closed）。ロックファイルは 0600
+//!   で、open の前後に通常ファイル・所有者・権限を照合する。
 //! - エラー文言は固定で、パス・OS のエラー文字列を含めない（REPAIR-4）。
 //!
-//! fd の継承と解放: std の `O_CLOEXEC` により exec した子（supervisor・保持役）へは渡らない。監査 relay の fork はロック取得より
-//! 前に行う。解放は drop での明示 unlock（`File::unlock`）なので、最後の `Arc<InstanceLock>` が drop される経路（正常停止・
-//! 試験・起動失敗の巻き戻し）では、exec しない fork の子や `Command::spawn` の fork〜exec の窓が複製 fd を持っていても
-//! 即座に外れ、次のインスタンスの取得は遅れない（#4516）。残余は Drop を経ない終了（SIGKILL・abort など）で、OS が
-//! プロセス終了で fd を閉じるため、複製 fd を持つ子が生きている間だけ再取得が遅れる（期限つきなので `Timeout` で終わり
-//! 無期限にはならない）。plugin-cri 自身には fork の原始が無い。
+//! fd の継承と解放: `O_CLOEXEC` により exec した子（supervisor・保持役）へは渡らない。監査 relay の fork
+//! はロック取得より前に行う。解放は drop での明示 unlock（`File::unlock`）なので、最後の `Arc<InstanceLock>` が drop
+//! される経路（正常停止・試験・起動失敗の巻き戻し）では複製 fd を持つ子がいても即座に外れる。残余は Drop
+//! を経ない終了（SIGKILL・abort など）で、複製 fd を持つ子が生きている間だけ再取得が遅れる（期限つきなので `Timeout`
+//! で終わり無期限にはならない）。
 
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;

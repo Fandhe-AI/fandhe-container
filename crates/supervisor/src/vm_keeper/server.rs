@@ -48,16 +48,13 @@ fn log(level: &'static str, message: &'static str) {
 /// 要求種別ごとの結果分類別カウント（REPAIR-4）。保持役のプロセス内だけで持ち、1 要求ごとの構造化ログに現在値を載せる。
 #[derive(Debug, Default)]
 struct OpStats {
-    /// `[種別][結果分類]` の件数。種別は `op_of` の 0〜3、結果分類は `reason_index` の 0〜5。
-    counts: [[u64; 6]; 4],
+    /// `[種別][結果分類]` の件数。種別は `op_of` の 0〜3、結果分類は `result_of` の 0〜7。
+    counts: [[u64; 8]; 4],
 }
 
 impl OpStats {
-    fn record(&mut self, op: usize, reason: Reason) -> u64 {
-        let cell = self
-            .counts
-            .get_mut(op)
-            .and_then(|row| row.get_mut(reason_index(reason)));
+    fn record(&mut self, op: usize, result: usize) -> u64 {
+        let cell = self.counts.get_mut(op).and_then(|row| row.get_mut(result));
         match cell {
             Some(c) => {
                 *c = c.saturating_add(1);
@@ -76,6 +73,15 @@ fn reason_index(reason: Reason) -> usize {
         Reason::CapacityExceeded => 3,
         Reason::ShuttingDown => 4,
         Reason::VmLost => 5,
+    }
+}
+
+/// 処理結果の分類（添字・ログ名）。応答の `Reason` に加え、sealed の拒否と所属記録の書き込み失敗を数える。
+fn result_of(result: &Result<Response, TraitError>) -> (usize, &'static str) {
+    match result {
+        Ok(r) => (reason_index(r.reason), reason_name(r.reason)),
+        Err(e) if e.code() == ErrorCode::Unavailable => (6, "sealed"),
+        Err(_) => (7, "record_failed"),
     }
 }
 
@@ -100,9 +106,8 @@ fn op_of(request: &Request) -> (usize, &'static str) {
 }
 
 /// 1 要求の結果を構造化ログ 1 行で出す（英語の固定語彙のみ。ID・パスは含めない）。
-fn log_op(op: &'static str, reason: Reason, count: u64, refcount: u16, elapsed: Duration) {
+fn log_op(op: &'static str, result: &'static str, count: u64, refcount: u16, elapsed: Duration) {
     let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    let result = reason_name(reason);
     let line = format!(
         "{{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"{op}\",\"result\":\"{result}\",\"count\":{count},\"refcount\":{refcount},\"elapsed_us\":{elapsed_us}}}\n"
     );
@@ -203,15 +208,12 @@ fn serve_one(
     let request = Request::decode(frame.payload())?;
     let (op, op_name) = op_of(&request);
     let started = Instant::now();
-    let response = apply_and_record(registry, &request, started, pid, record, generation, sealed)?;
-    let count = stats.record(op, response.reason);
-    log_op(
-        op_name,
-        response.reason,
-        count,
-        response.refcount,
-        started.elapsed(),
-    );
+    let result = apply_and_record(registry, &request, started, pid, record, generation, sealed);
+    let (index, name) = result_of(&result);
+    let count = stats.record(op, index);
+    let refcount = u16::try_from(registry.refcount()).unwrap_or(u16::MAX);
+    log_op(op_name, name, count, refcount, started.elapsed());
+    let response = result?;
     let out = Frame::new(response.encode()).map_err(from_plugin)?;
     stream.write_frame(&out, timeout).map_err(from_plugin)
 }
@@ -329,11 +331,11 @@ mod tests {
     #[test]
     fn mac4_op_stats_count_per_op_and_result() {
         let mut s = OpStats::default();
-        assert_eq!(s.record(0, Reason::Ok), 1);
-        assert_eq!(s.record(0, Reason::Ok), 2);
-        assert_eq!(s.record(0, Reason::AlreadyRegistered), 1);
-        assert_eq!(s.record(1, Reason::NotRegistered), 1);
-        assert_eq!(s.record(9, Reason::Ok), 0);
+        assert_eq!(s.record(0, reason_index(Reason::Ok)), 1);
+        assert_eq!(s.record(0, reason_index(Reason::Ok)), 2);
+        assert_eq!(s.record(0, reason_index(Reason::AlreadyRegistered)), 1);
+        assert_eq!(s.record(1, reason_index(Reason::NotRegistered)), 1);
+        assert_eq!(s.record(9, reason_index(Reason::Ok)), 0);
     }
 
     #[test]
@@ -373,8 +375,9 @@ mod tests {
             missing,
             g,
             &mut sealed,
-        )
-        .expect_err("store fails");
+        );
+        assert_eq!(result_of(&e), (7, "record_failed"));
+        let e = e.expect_err("store fails");
         assert!(!sealed);
         assert_eq!(e.code(), ErrorCode::Internal);
         assert_eq!(r.lookup(&id("a")), Membership::Unknown);
@@ -414,12 +417,16 @@ mod tests {
         let call = |r: &mut Registry, req: Request, sealed: &mut bool| {
             apply_and_record(r, &req, t0, 7, &d, g, sealed)
         };
-        let e = call(&mut r, Request::Register(id("a")), &mut sealed).expect_err("unsynced");
+        let e = call(&mut r, Request::Register(id("a")), &mut sealed);
+        assert_eq!(result_of(&e), (7, "record_failed"));
+        let e = e.expect_err("unsynced");
         assert_eq!(e.code(), ErrorCode::Internal);
         assert!(sealed);
         assert_eq!(r.lookup(&id("a")), Membership::Live);
         for req in [Request::Register(id("b")), Request::Unregister(id("a"))] {
-            let e = call(&mut r, req, &mut sealed).expect_err("sealed");
+            let e = call(&mut r, req, &mut sealed);
+            assert_eq!(result_of(&e), (6, "sealed"));
+            let e = e.expect_err("sealed");
             assert_eq!(e.code(), ErrorCode::Unavailable);
             assert_eq!(
                 e.message(),
@@ -428,7 +435,9 @@ mod tests {
         }
         assert_eq!(r.lookup(&id("a")), Membership::Live);
         assert_eq!(r.lookup(&id("b")), Membership::Unknown);
-        let st = call(&mut r, Request::State(id("a")), &mut sealed).expect("state");
+        let st = call(&mut r, Request::State(id("a")), &mut sealed);
+        assert_eq!(result_of(&st), (0, "ok"));
+        let st = st.expect("state");
         assert_eq!((st.reason, st.refcount), (Reason::Ok, 1));
         chmod(0o700);
         let reloaded = members::load(&d, Generation::random().expect("generation")).expect("load");

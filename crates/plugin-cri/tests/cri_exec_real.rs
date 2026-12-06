@@ -111,7 +111,9 @@ impl ChildGuard {
 /// plugin の stderr の末尾（最大 `STDERR_TAIL_MAX` バイト）。読み手のスレッドが pipe を読み続ける（#5223 の診断）。
 struct StderrTail {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    reader: std::thread::JoinHandle<()>,
+    /// 読み手の終了の知らせ（送り手は読み手が終わると drop され、受け手は切断を受ける）。
+    done: std::sync::mpsc::Receiver<()>,
+    finished: std::cell::Cell<bool>,
 }
 
 const STDERR_TAIL_MAX: usize = 16 * 1024;
@@ -122,7 +124,9 @@ impl StderrTail {
     fn spawn(mut pipe: std::process::ChildStderr) -> Self {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = buf.clone();
-        let reader = std::thread::spawn(move || {
+        let (tx, done) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _tx = tx;
             use std::io::Read as _;
             let mut chunk = [0u8; 4096];
             while let Ok(n) = pipe.read(&mut chunk) {
@@ -135,14 +139,29 @@ impl StderrTail {
                 b.drain(..over);
             }
         });
-        Self { buf, reader }
+        Self {
+            buf,
+            done,
+            finished: std::cell::Cell::new(false),
+        }
+    }
+
+    /// 読み手の終了を `limit` まで待つ。終わったら true。
+    fn wait_reader(&self, limit: Duration) -> bool {
+        if !self.finished.get() {
+            let r = self.done.recv_timeout(limit);
+            self.finished.set(!matches!(
+                r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+        }
+        self.finished.get()
     }
 
     /// 末尾を文字列で返す。`exited` なら読み手が EOF まで読むのを上限つきで待つ。
     fn text(&self, exited: bool) -> String {
-        let start = Instant::now();
-        while exited && !self.reader.is_finished() && start.elapsed() < STDERR_DRAIN_GRACE {
-            std::thread::sleep(Duration::from_millis(10));
+        if exited {
+            self.wait_reader(STDERR_DRAIN_GRACE);
         }
         let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
         String::from_utf8_lossy(&b).into_owned()
@@ -155,9 +174,15 @@ impl Drop for ChildGuard {
         let start = Instant::now();
         while start.elapsed() < REAP_GRACE {
             if matches!(self.0.try_wait(), Ok(Some(_))) {
-                return;
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+        // 子孫が書き込み端を持つと EOF が来ず読み手が残るため、期限つきで確かめて残ったら知らせる。
+        if !self.1.wait_reader(STDERR_DRAIN_GRACE) {
+            eprintln!(
+                "production_binary_exec_real: stderr reader still running after {STDERR_DRAIN_GRACE:?}; detached"
+            );
         }
     }
 }

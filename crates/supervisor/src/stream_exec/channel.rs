@@ -1,18 +1,16 @@
-//! stream-exec の channel の期限つき送受信（socketpair 上の frame と `SCM_RIGHTS` の fd。SUP-6・REPAIR-2・REPAIR-5・#3759）。
+//! stream-exec の channel の期限つき送受信（socketpair 上の frame と `SCM_RIGHTS` の fd。SUP-6・REPAIR-2・REPAIR-5）。
 //!
 //! [`super::wire`] の frame を、fd とともに送受信する安全な公開 API。`sys::send_with_fds`・`sys::recv_with_fds` を
-//! 呼ぶだけで `unsafe` を持たない。helper（#3760。受信は [`recv_stdio_handover`]、送信は `send_started` ほか）と
-//! plugin-cri（#3761。送信は [`send_stdio_handover`]、受信は [`recv_from_helper`]）が呼ぶ。
+//! 呼ぶだけで `unsafe` を持たない。helper 側と plugin-cri 側の別は各関数の doc。
 //!
 //! # 信頼境界
 //!
 //! channel はパスを持たない socketpair で、第三者は接続できない（`docs/design/cri-streaming-server.md` の SEC-1 の節）。
 //! `SO_PEERCRED` は socketpair の作成者の資格情報になり相手の確認にならないため照合しない。受信内容は untrusted として、
 //! ヘッダ（magic・version・kind・長さ）を payload を読む前に、fd の本数・向き・mask・pty master を受信後に検証する
-//! （`PtyMaster` は core の `PtyMaster::from_received`。文字デバイス `5:2` かつ `TIOCGPTN` の成功。#4100・SEC-1）。
-//! 拒否の全経路で、受け取った fd は drop で閉じる。
+//! （`PtyMaster` の検査は `ChannelError::NotPtyMaster`。SEC-1）。拒否の全経路で、受け取った fd は drop で閉じる。
 //!
-//! # 受信失敗後の扱い（REPAIR-5・SEC-1・#4100）
+//! # 受信失敗後の扱い（REPAIR-5・SEC-1）
 //!
 //! 受信（[`recv_stdio_handover`]・[`recv_from_helper`]）が失敗した channel からは、二度と受信しない。frame の境界も残りの fd も
 //! 保証できず、後続の frame・fd を取り違えうるため。呼び出し側は channel を閉じる。socketpair の送信方向は受信の失敗で崩れないので、
@@ -22,7 +20,7 @@
 //! # 期限（REPAIR-5）
 //!
 //! 送受信は呼び出し側の絶対期限 [`Instant`] を受け、読み書きのたびに残り時間をソケットのタイムアウトに設定し直す
-//! （期限の値は #3760・#3761 が決める。本モジュールに既定値は置かない）。
+//! （期限の値は呼び出し側が決める。本モジュールに既定値は置かない）。
 
 use std::io;
 use std::num::NonZeroU32;
@@ -56,11 +54,11 @@ pub enum ChannelError {
     FdOnContinuation,
     /// `StdioHandover` の mask が期待と違う。
     MaskMismatch,
-    /// `PtyMaster` の fd が pty master でない（`5:2` の文字デバイスでない、または `TIOCGPTN` が失敗。#4100）。
+    /// `PtyMaster` の fd が pty master でない（`5:2` の文字デバイスでない、または `TIOCGPTN` が失敗）。
     NotPtyMaster,
     /// 番号表に無い値のため符号化できない。
     Unencodable(EncodeError),
-    /// その他の入出力の失敗（OS の errno があれば保持する。診断行の errno 用。#4284）。
+    /// その他の入出力の失敗（OS の errno があれば保持する。診断行の errno 用）。
     Io {
         /// 失敗の種別。
         kind: io::ErrorKind,
@@ -86,7 +84,7 @@ impl ChannelError {
         }
     }
 
-    /// OS の errno（[`Self::Io`] のときだけ。診断行用。#4284）。
+    /// OS の errno（[`Self::Io`] のときだけ。診断行用）。
     pub fn errno(&self) -> Option<i32> {
         match self {
             Self::Io { errno, .. } => *errno,
@@ -120,20 +118,20 @@ pub struct StdioFds {
 /// helper から plugin-cri への受信結果。
 #[derive(Debug)]
 pub enum HelperMessage {
-    /// exec の開始（helper が作った exec 子 cgroup の名前。検証済み。#4221）。
+    /// exec の開始（helper が作った exec 子 cgroup の名前。検証済み）。
     Started(ExecCgroupName),
     /// pty master（`PtyMaster::from_received` で検証済み）。
     PtyMaster(PtyMaster),
     /// 終了の結果。
     Result(StreamExecOutcome),
-    /// `Signal` の結果（要求の番号と結果。検証済み。#4282）。
+    /// `Signal` の結果（要求の番号と結果。検証済み）。
     SignalAck {
         /// 要求されたシグナル。
         signal: ExecSignal,
         /// 結果。
         code: SignalAckCode,
     },
-    /// コマンドのホスト側 pid（検証済みで 0 でない。helper が fork した後に高々 1 回。#4316）。
+    /// コマンドのホスト側 pid（検証済みで 0 でない。helper が fork した後に高々 1 回）。
     Spawned {
         /// helper と同じ pid namespace から見たコマンドの pid。表示用で、シグナルの宛先にしない。
         pid: NonZeroU32,
@@ -213,7 +211,7 @@ pub fn send_stdio_handover(
     send_frame(stream, &Frame::StdioHandover(mask), &fds, deadline)
 }
 
-/// helper → plugin-cri: exec の開始と、作った exec 子 cgroup の名前を知らせる（#4221。名前は plugin-cri が消滅確認に使う）。
+/// helper → plugin-cri: exec の開始と、作った exec 子 cgroup の名前を知らせる（名前は plugin-cri が消滅確認に使う）。
 pub fn send_started(
     stream: &UnixStream,
     name: &ExecCgroupName,
@@ -241,7 +239,7 @@ pub fn send_result(
     send_frame(stream, &Frame::Result(*outcome), &[], deadline)
 }
 
-/// plugin-cri → helper: exec のコマンドへ SIGKILL 以外のシグナルを送る要求（#4282・SUP-6）。番号は許可リストの [`ExecSignal`]
+/// plugin-cri → helper: exec のコマンドへ SIGKILL 以外のシグナルを送る要求（SUP-6）。番号は許可リストの [`ExecSignal`]
 /// でしか作れない。fd は付けない。
 pub fn send_signal(
     stream: &UnixStream,
@@ -251,7 +249,7 @@ pub fn send_signal(
     send_frame(stream, &Frame::Signal(signal), &[], deadline)
 }
 
-/// helper → plugin-cri: `Signal` の結果を返す（#4282。要求の番号を折り返す）。
+/// helper → plugin-cri: `Signal` の結果を返す（要求の番号を折り返す）。
 pub fn send_signal_ack(
     stream: &UnixStream,
     signal: ExecSignal,
@@ -261,7 +259,7 @@ pub fn send_signal_ack(
     send_frame(stream, &Frame::SignalAck { signal, code }, &[], deadline)
 }
 
-/// helper → plugin-cri: コマンドのホスト側 pid を知らせる（#4316・SUP-6。fork の後に高々 1 回。fd は付けない）。
+/// helper → plugin-cri: コマンドのホスト側 pid を知らせる（SUP-6。fork の後に高々 1 回。fd は付けない）。
 pub fn send_spawned(
     stream: &UnixStream,
     pid: NonZeroU32,
@@ -361,7 +359,7 @@ pub fn recv_stdio_handover(
 /// `try_recv_signal` が 1 frame の受信に割り当てる上限（`POLLIN` を見てからの受信なので通常は即座に終わる。REPAIR-5）。
 pub const SIGNAL_RECV_BUDGET: Duration = Duration::from_millis(200);
 
-/// helper 側: plugin-cri からの `Signal` を、読めるデータがあるときだけ 1 つ受ける（#4282・SUP-6・SEC-1・REPAIR-5）。
+/// helper 側: plugin-cri からの `Signal` を、読めるデータがあるときだけ 1 つ受ける（SUP-6・SEC-1・REPAIR-5）。
 ///
 /// `poll(timeout = 0)` で `POLLIN` が立っていなければ何も読まず `Ok(None)`（待たない。判定の失敗も `Ok(None)`）。立っていれば
 /// [`SIGNAL_RECV_BUDGET`] の期限つきで 1 frame を受け、`Signal` 以外（`StdioHandover` を含む）・fd が付いた frame・許可外の番号・
@@ -387,7 +385,7 @@ pub fn try_recv_signal(stream: &UnixStream) -> Result<Option<ExecSignal>, Channe
 }
 
 /// plugin-cri 側: helper からの frame（`Started`・`PtyMaster`・`Result`・`SignalAck`・`Spawned`）を 1 つ受ける。`PtyMaster` の fd は
-/// pty master であることを確かめ、違えば fd を閉じて `NotPtyMaster` で拒否する（#4100）。失敗後は channel を再利用しない。
+/// pty master であることを確かめ、違えば fd を閉じて `NotPtyMaster` で拒否する。失敗後は channel を再利用しない。
 pub fn recv_from_helper(
     stream: &UnixStream,
     deadline: Instant,
@@ -426,14 +424,14 @@ fn gone_from(revents: io::Result<i16>) -> bool {
 }
 
 /// 要求元（plugin-cri）が channel を閉じた・異常終了した（接続が切れた）かを、読まずに 1 回だけ確かめる
-/// （`poll(timeout = 0)` で `POLLHUP`・`POLLERR`・`POLLRDHUP`・`POLLNVAL`。データ・fd は消費しない。#4166・SUP-6・REPAIR-5）。
+/// （`poll(timeout = 0)` で `POLLHUP`・`POLLERR`・`POLLRDHUP`・`POLLNVAL`。データ・fd は消費しない。SUP-6・REPAIR-5）。
 ///
 /// helper が exec の間に呼ぶ取り消し判定の実体で、真なら exec のコマンドを止めて回収してから終わる
 /// （`docs/design/cri-streaming-server.md`「要求元の異常終了の検知」の方式 A）。判定に失敗した（`EINTR` 等）・非対応の
-/// ターゲットは偽（取り消さない）で、従来の期限と `hold_grace` で終わる。
+/// ターゲットは偽（取り消さない）で、通常の期限と `hold_grace` で終わる。
 ///
 /// 要求元側の契約: 続けたい間は channel を閉じず、`shutdown` もせず、自分の端を他プロセスへ渡さない
-/// （渡すと要求元が死んでも相手が端を持ち続け、検知できない。その場合は従来の上限で終わる）。
+/// （渡すと要求元が死んでも相手が端を持ち続け、検知できない。その場合は通常の上限で終わる）。
 /// 再評価条件: 要求元が channel を意図して半閉じする設計に変わるとき（誤検知になる）。
 pub fn requester_gone(channel: &UnixStream) -> bool {
     gone_from(sys::poll_revents_now(
@@ -526,7 +524,7 @@ mod tests {
 
     #[test]
     fn sup6_helper_messages_roundtrip() {
-        // #4316: Spawned の往復（fd なし）。
+        // Spawned の往復（fd なし）。
         {
             let (a, b) = pair();
             send_spawned(&a, NonZeroU32::new(4242).unwrap(), far()).unwrap();
@@ -579,7 +577,7 @@ mod tests {
             .unwrap()
     }
 
-    /// `/dev/null` と通常ファイルは拒否し、本物の pty master は受理する（SUP-6・SEC-1・#4100）。
+    /// `/dev/null` と通常ファイルは拒否し、本物の pty master は受理する（SUP-6・SEC-1）。
     #[test]
     fn sup6_pty_master_must_be_a_pty_master() {
         let (a, b) = pair();
@@ -754,7 +752,7 @@ mod tests {
         );
     }
 
-    /// SUP-6・SEC-1・#4282: `Signal` の往復と、データが無いときの `Ok(None)`（待たない）。`SignalAck` は plugin-cri 側で受ける。
+    /// SUP-6・SEC-1: `Signal` の往復と、データが無いときの `Ok(None)`（待たない）。`SignalAck` は plugin-cri 側で受ける。
     #[test]
     fn sup6_4282_signal_roundtrip_and_ack() {
         let (plugin, helper) = pair();
@@ -775,7 +773,7 @@ mod tests {
         }
     }
 
-    /// SUP-6・SEC-1・REPAIR-2・#4282: 許可外の番号・旧い版・fd 付き・向きの違う frame は `try_recv_signal` が拒否する。
+    /// SUP-6・SEC-1・REPAIR-2: 許可外の番号・旧い版・fd 付き・向きの違う frame は `try_recv_signal` が拒否する。
     #[test]
     fn sup6_4282_try_recv_signal_rejections() {
         let hdr = |ver: u8, kind: u8, plen: u8| vec![b'F', b'C', b'S', b'X', ver, kind, 0, plen];
@@ -879,7 +877,7 @@ mod tests {
         assert_eq!(err, ChannelError::Timeout);
     }
 
-    /// SUP-6・REPAIR-4（#4284）: OS の errno は `Io` に保持され、timeout・切断・OS 由来でない失敗は errno を持たない。
+    /// SUP-6・REPAIR-4: OS の errno は `Io` に保持され、timeout・切断・OS 由来でない失敗は errno を持たない。
     #[test]
     fn sup6_4284_map_io_keeps_the_os_errno() {
         let ebadf = map_io(&io::Error::from_raw_os_error(9));
@@ -920,7 +918,7 @@ mod tests {
         let _ = File::open("/dev/null").unwrap().as_raw_fd();
     }
 
-    /// SUP-6・REPAIR-5・#4166: 要求元の消滅の判定（開いている・データだけ・半閉じ・閉じた・判定の失敗）。
+    /// SUP-6・REPAIR-5: 要求元の消滅の判定（開いている・データだけ・半閉じ・閉じた・判定の失敗）。
     #[cfg(any(
         all(target_arch = "x86_64", target_pointer_width = "64"),
         all(target_arch = "aarch64", target_pointer_width = "64")
@@ -935,13 +933,13 @@ mod tests {
         assert!(requester_gone(&helper), "half-closed peer");
         let (helper, plugin) = pair();
         drop(plugin);
-        // 並列の他の試験の fork 子は、exec まで `plugin` の複製を持つ。全部閉じた通知を待ってから見る（#5003）。
+        // 並列の他の試験の fork 子は、exec まで `plugin` の複製を持つ。全部閉じた通知を待ってから見る。
         let events = sys::POLL_IN | sys::POLL_RDHUP;
         sys::poll_revents([helper.as_fd()], events, Duration::from_secs(5)).unwrap();
         assert!(requester_gone(&helper), "closed peer");
     }
 
-    /// SUP-6・REPAIR-5・#4166: revents の各ビットと判定の失敗の写し。
+    /// SUP-6・REPAIR-5: revents の各ビットと判定の失敗の写し。
     #[test]
     fn sup6_4166_gone_from_maps_bits_and_errors() {
         assert!(!gone_from(Ok(0)));

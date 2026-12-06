@@ -1,4 +1,4 @@
-//! supervisor 自身の構造化ログ（stderr に出す固定スキーマの JSON 1 行）の保存先（TASK-79 追補・#2067・REPAIR-4・REPAIR-5）。
+//! supervisor 自身の構造化ログ（stderr に出す固定スキーマの JSON 1 行）の保存先（TASK-79・REPAIR-4・REPAIR-5）。
 //!
 //! CLI の `start` は supervisor の stderr を `Stdio::null()` にする（CLI の stderr は失敗時の 1 行 JSON の契約で、
 //! supervisor のログを混ぜない。ERR-2）。そのままでは `start_entry::log_event`・`run::StderrLogObserver`・起動の
@@ -7,38 +7,28 @@
 //! 特権ランチャー経由の起動（#1719）も最後は同じ `run_main` で開くので、保存先は同じになる。
 //!
 //! # 保存先と名前
-//! - ディレクトリ: `<state_root>/@supervisor-logs/`（unix では 0700）。`@` で始まる名前は `ContainerId` にならないため、
-//!   core の `FileStateStore` はコンテナ ID として扱わず、コンテナのログ（`<root>/@container-logs`）とも衝突しない
+//! - ディレクトリ: `<state_root>/@supervisor-logs/`（unix では 0700。`SUPERVISOR_LOG_DIR_NAME` の doc）
 //! - ファイル: [`RotatingFileSink`] の名前空間どおり `<id>.log`（現在）・`.log.1`・`.log.2`（世代）・`.log.lock`（排他）。
 //!   記録は 1 行ごとに `stderr <JSON 1 行>`（コンテナログと同じ形式と読み出し入口）
-//! - 権限・作成: ファイルは 0600 で `create_new` のみ、既存の現在ログは開かず世代へ退避する。symlink・ディレクトリ・
-//!   名前空間の別名があれば何も動かさず拒否する（SEC-1。[`RotatingFileSink::open`] の契約）
+//! - 権限・作成: ファイルは 0600 で `create_new` のみ。symlink・ディレクトリ・名前空間の別名があれば何も動かさず拒否する
+//!   （SEC-1。[`RotatingFileSink::open`] の契約）
 //!
-//! # 上限とローテーション
-//! 1 ファイル [`SUPERVISOR_LOG_FILE_BYTES`]（1 MiB）・[`SUPERVISOR_LOG_GENERATIONS`]（3 世代）で、1 ID あたり最大 3 MiB。
-//! 起動のたびに既存の現在ログを 1 世代送る（空なら世代を消費しない）。同じ ID の supervisor が生存中なら flock で
-//! 2 本目の open が `FailedPrecondition` になり、稼働中のファイルは動かない。
-//!
-//! # 書き込みが詰まる・失敗するとき（REPAIR-5）
-//! 呼び出し側は `stderr_sink` の有界キューへ `try_send` するだけで、満杯なら捨てる。ファイルへの書き込みが失敗
-//! （ENOSPC・EIO 等）すると sink は失敗状態に固定され、以後の書き込みはすぐ `Err` になる。`stderr_sink` の専用スレッドが
-//! 失敗行を数えて続けるだけで、監視・回収・restart の経路は止まらない。FS が止まって書き込みが戻らない場合に止まる
-//! のも専用スレッドだけで、呼び出し側の待ちは期限つき。
-//!
-//! # 後始末
-//! [`remove_guarded_bounded_waiting`] が delete 時に best effort で全ファイルを消す（stderr へ何も書かない。ERR-2）。消せなかった分は
-//! 1 ID あたり 3 MiB に収まり、同じ ID の次の start で世代として回される。CLI の `delete` は
-//! [`remove_guarded_bounded_waiting`] で、ロック保持中（`stop` 直後の drain 中）だけ期限つきで待つ（#2892）。
-//! plugin-cri の `RemoveContainer` も同じ関数で、コンテナログと待ちを共有する（#2964）。
-//! 起動時の走査の入口は [`sweep_stale_supervisor_logs`]（記録の無い ID の残りを回収する。plugin-cri〔#4342〕と shim の serve の起動時の走査〔#4343〕が結線済み）。
+//! # 上限・詰まり・後始末
+//! 1 ファイル [`SUPERVISOR_LOG_FILE_BYTES`]（1 MiB）・[`SUPERVISOR_LOG_GENERATIONS`]（3 世代）で、1 ID あたり最大 3 MiB
+//! （起動ごとの世代送りと排他は `open` の doc）。呼び出し側は `stderr_sink` の有界キューへ `try_send` するだけで、満杯なら捨てる。
+//! ファイルへの書き込みが失敗（ENOSPC・EIO 等）すると sink は失敗状態に固定され、以後の書き込みはすぐ `Err` になり、
+//! `stderr_sink` の専用スレッドが失敗行を数えて続けるだけで、監視・回収・restart の経路は止まらない。FS が止まって書き込みが
+//! 戻らない場合に止まるのも専用スレッドだけで、呼び出し側の待ちは期限つき（REPAIR-5）。削除は delete 時の best effort で
+//! stderr へ何も書かず（ERR-2）、消せなかった分は 3 MiB に収まり同じ ID の次の start で世代として回される。
+//! 削除は [`remove_guarded_bounded_waiting`]（CLI の `delete`・plugin-cri の `RemoveContainer`）、起動時の走査は
+//! [`sweep_stale_supervisor_logs`]（各 doc）。
 //!
 //! # 未実装・残余（REPAIR-3）
 //! 保存されるのは `stderr_sink` を通る構造化ログだけ。次は fd 2 へ直接書かれ、CLI 起動では null、ランチャー経由では
 //! 呼び出し元の fd 2 を継承する: core の `writeln!(stderr)`（`rootless`・`exec/process`）・監査 sink の stderr
 //! フォールバック・panic のメッセージ。core の `exec::diagnostic::emit_diagnostic_line`（`legacy_tiocsti` の警告）は
-//! fd 2 が AF_UNIX のソケットのときだけ書くため、保存先には届かない。
-//! `legacy_tiocsti` の警告は #2008 の決定で、start の成功後に supervisor が自分で観測し（`start_entry`）、
-//! `stderr_sink` 経由で本ログへ 1 行残す（core の fd 2 経路は AF_UNIX の socket のときだけ届き、その構成では重複する）。
+//! fd 2 が AF_UNIX のソケットのときだけ書くため、保存先には届かない。この警告は #2008 の決定で、start の成功後に supervisor が
+//! 自分で観測し（`start_entry`）、`stderr_sink` 経由で本ログへ 1 行残す（AF_UNIX の socket の構成では重複する）。
 //!
 //! 呼び出し元: `start_entry::run_main_inner`（open と差し込み）・CLI の `delete` と plugin-cri の `RemoveContainer`（[`remove_guarded_bounded_waiting`]）。
 
@@ -52,6 +42,9 @@ use crate::logs::rotating::{DEFAULT_LOG_FILE_BYTES, RemovedLogs};
 use crate::logs::{LogSink, RotatingFileSink, RotationConfig, StreamKind};
 
 /// 状態ルート直下の保存先ディレクトリ名（`ContainerId` にならない `@` 始まり）。
+///
+/// `@` で始まる名前は `ContainerId` にならないため、core の `FileStateStore` はコンテナ ID として扱わず、
+/// コンテナのログ（`<root>/@container-logs`）とも衝突しない。ディレクトリは unix では 0700 で作る。
 pub const SUPERVISOR_LOG_DIR_NAME: &str = "@supervisor-logs";
 /// 1 ファイルの上限バイト数（コンテナログの既定と同じ 1 MiB）。
 pub const SUPERVISOR_LOG_FILE_BYTES: u64 = DEFAULT_LOG_FILE_BYTES;
@@ -97,8 +90,9 @@ impl Write for SupervisorLogWriter {
 
 /// 保存先ディレクトリを（無ければ 0700 で）作り、`id` のローテーションログを開いて書き手を返す。
 ///
-/// 既存のディレクトリの検証（symlink・種別・権限）は [`RotatingFileSink::open`] が行う。同じ ID の supervisor が
-/// 生存中なら `FailedPrecondition`。スレッドは作らない（`start_entry` の手順 2 の単一スレッド前提）。
+/// 既存のディレクトリの検証（symlink・種別・権限）は [`RotatingFileSink::open`] が行う。起動のたびに既存の現在ログは
+/// 開かず 1 世代送る（空なら世代を消費しない）。同じ ID の supervisor が生存中なら flock で 2 本目の open が
+/// `FailedPrecondition` になり、稼働中のファイルは動かない。スレッドは作らない（`start_entry` の手順 2 の単一スレッド前提）。
 pub fn open(root: &Path, id: &ContainerId) -> Result<SupervisorLogWriter, TraitError> {
     let config = RotationConfig::new(SUPERVISOR_LOG_FILE_BYTES, SUPERVISOR_LOG_GENERATIONS)?;
     open_with_config(root, id, config)
@@ -152,10 +146,10 @@ pub fn remove(root: &Path, id: &ContainerId) -> Result<RemovedLogs, TraitError> 
     }
 }
 
-/// [`remove`] に、ロック取得後・削除前の確認 `guard` を足したもの（#2892・SUP-7・REPAIR-5）。
+/// [`remove`] に、ロック取得後・削除前の確認 `guard` を足したもの（SUP-7・REPAIR-5）。
 ///
-/// `guard` が `false`（同じ ID が再作成済み）なら何も消さず 0 件で成功する（`RemovedLogs::guard_declined()` が真。#3143）。確認はロック保持中に行うため、待ちの間に
-/// 再作成された別インスタンスの supervisor ログを消さない。ディレクトリが無ければ 0 件で成功する。
+/// `guard` が `false`（同じ ID が再作成済み）なら何も消さず 0 件で成功する（`RemovedLogs::guard_declined()` が真）。
+/// 確認はロック保持中に行うため、待ちの間に再作成された別インスタンスの supervisor ログを消さない。ディレクトリが無ければ 0 件で成功する。
 pub fn remove_guarded(
     root: &Path,
     id: &ContainerId,
@@ -172,17 +166,18 @@ pub fn remove_guarded(
     }
 }
 
-/// 状態ルートの `@supervisor-logs` を走査し、状態の記録が無い ID の残りログを回収する（#4339・#4296・SUP-7・CRI-2・REPAIR-5）。
+/// 状態ルートの `@supervisor-logs` を走査し、状態の記録が無い ID の残りログを回収する（SUP-7・CRI-2・REPAIR-5）。
 ///
 /// [`crate::logs::sweep_stale_container_logs`] と同じ契約で、ディレクトリと ID ごとの削除関数
 /// （[`remove_guarded_bounded`]）だけが違う（走査本体は共有。REPAIR-1）。supervisor は記録があるときだけ自分のログを開き、
 /// 生きている間は sink の flock を持つ。したがって「記録が無く、かつ flock が外れている」ID の書き手は生きていない
-/// （#4296 のオーナー判断。更新時刻などの追加条件は置かない）。`may_remove(id)` はロック保持中に評価され、`false`
+/// （更新時刻などの追加条件は置かない）。`may_remove(id)` はロック保持中に評価され、`false`
 /// （記録がある・評価できない）なら消さない。生きている sink・ID に戻せない名前も消さない。全体の期限は `budget`、
 /// ID 数の上限は [`crate::logs::MAX_SWEEP_IDS`]。作業枠はコンテナログの削除と共有する。
 ///
 /// # 呼び出し元（REPAIR-3）
-/// plugin-cri の起動時の走査（`adapter::sweep_leftover_supervisor_logs`。#4342）。shim の serve の起動時の走査（`shim::startup_sweep`。コンテナログの後・残り時間で走る。#4343）。
+/// plugin-cri の起動時の走査（`adapter::sweep_leftover_supervisor_logs`）。
+/// shim の serve の起動時の走査（`shim::startup_sweep`。コンテナログの後・残り時間で走る）。
 pub fn sweep_stale_supervisor_logs(
     root: &Path,
     may_remove: Arc<dyn Fn(&ContainerId) -> bool + Send + Sync>,
@@ -197,7 +192,7 @@ pub fn sweep_stale_supervisor_logs(
     )
 }
 
-/// [`remove_guarded`] を作業スレッドで `timeout` までだけ待って 1 回試す（#2892・REPAIR-5）。
+/// [`remove_guarded`] を作業スレッドで `timeout` までだけ待って 1 回試す（REPAIR-5）。
 ///
 /// 枠の満杯（何も実行していない）は `ResourceExhausted`、期限切れ・起動失敗・panic は `Timeout`（コンテナログの
 /// `remove_container_logs_guarded_bounded` と同じ分類）。
@@ -226,12 +221,12 @@ pub fn remove_guarded_bounded(
 }
 
 /// [`remove_guarded_bounded`] を、`FailedPrecondition`（同じ ID の supervisor がログのロックを保持中）のあいだ
-/// `lock_wait` まで試し直す版（CLI の `delete` 用。#2892・SUP-7・CLI-1・REPAIR-5）。
+/// `lock_wait` まで試し直す版（CLI の `delete` 用。SUP-7・CLI-1・REPAIR-5）。
 ///
 /// `stop` 直後は supervisor が `Stopped` の記録後も drain を続け、プロセス終了までロックを持つ。待ちは呼び出し元
 /// スレッドの sleep（[`crate::logs::CONTAINER_LOG_LOCK_POLL`] 刻み）だけで、同時実行枠は試行の間しか使わない。
 /// 試し直すのは `FailedPrecondition` だけで、他のエラーは即座に返す。`lock_wait` が 0 なら 1 回だけ試す。
-/// 最悪の所要は `lock_wait` + `attempt_timeout`。plugin-cri の `RemoveContainer` も使う（#2964）。
+/// 最悪の所要は `lock_wait` + `attempt_timeout`。plugin-cri の `RemoveContainer` も使う。
 pub fn remove_guarded_bounded_waiting(
     root: &Path,
     id: &ContainerId,
@@ -269,7 +264,7 @@ pub enum LogRemoval {
     Finished,
     /// 期限内に終わらなかった。作業スレッドは I/O で止まったまま残る。
     TimedOut,
-    /// 同時実行枠が満杯で、作業スレッドを起動しなかった（削除は試していない。期限切れではない。#2894・ERR-1）。
+    /// 同時実行枠が満杯で、作業スレッドを起動しなかった（削除は試していない。期限切れではない。ERR-1）。
     Busy,
 }
 
@@ -305,10 +300,11 @@ impl Drop for InflightSlot {
 /// `job` を作業スレッドで実行し、`timeout` までだけ待つ。呼び出し元スレッドは削除 I/O で止まらない。
 ///
 /// 期限切れのとき作業スレッドは join せず残す（止まった I/O を中断する手段は無く、待てば呼び出し元が無期限に戻らなく
-/// なるため）。残るスレッドは `MAX_INFLIGHT_LOG_REMOVALS` 個までで、枠は作業の実終了まで保持する。枠が埋まっている
-/// ときは best effort として削除を諦め、スレッドを起動せず `Busy` を返す（期限切れの `TimedOut` とは区別する。#2894・REPAIR-5）。
+/// なるため）。残るスレッドは `MAX_INFLIGHT_LOG_REMOVALS` 個までで、枠は作業の実終了まで保持する。
+/// 枠が埋まっているときは best effort として削除を諦め、スレッドを起動せず `Busy` を返す
+/// （期限切れの `TimedOut` とは区別する。REPAIR-5）。
 /// スレッドを起動できなかった場合は削除を諦めて `Finished` 扱いにする（同期実行へ退避しない。ブロックし得るため）。
-/// CLI の `delete` の警告出力の期限（`emit_warning_bounded`）も同じ仕組みを使う（#2434 で CLI から移設）。
+/// CLI の `delete` の警告出力の期限（`emit_warning_bounded`）も同じ仕組みを使う。
 pub fn run_log_removal_bounded(
     job: impl FnOnce() + Send + 'static,
     timeout: std::time::Duration,
@@ -325,7 +321,7 @@ pub fn run_log_removal_bounded(
 enum BoundedOutcome<T> {
     Done(T),
     TimedOut,
-    /// 同時実行枠が満杯でスレッドを起動しなかった（期限切れではない。#2760）。
+    /// 同時実行枠が満杯でスレッドを起動しなかった（期限切れではない）。
     Busy,
     NoResult,
 }
@@ -370,7 +366,7 @@ fn run_bounded_with_slot<T: Send + 'static>(
             }
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => BoundedOutcome::TimedOut,
-        // job の panic（結果を送らず終了）。従来どおり「終わった」扱いだが、値は無い。
+        // job の panic（結果を送らず終了）。「終わった」扱いだが、値は無い。
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             let _ = join_worker_bounded(handle, settle);
             BoundedOutcome::NoResult
@@ -386,7 +382,7 @@ const WORKER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(1)
 /// `settle` が真（起動前が単一スレッドだった）なら、join の後に `/proc/self/status` の `Threads:` が 1 に戻るのも
 /// 同じ締切までで待つ。`pthread_join` はスレッド終了の通知で戻り、カーネルのスレッド数の減算はそれより少し後に
 /// なり得る。その窓で呼び出し元が core の監査 sink（単一スレッド前提の fork）へ進むと `isolation_unavailable` に
-/// なり監査が落ちるため（SEC-4・SUP-6・REPAIR-5・#2766）。戻らなければ `false`（期限切れ扱い。fail-closed）。
+/// なり監査が落ちるため（SEC-4・SUP-6・REPAIR-5）。戻らなければ `false`（期限切れ扱い。fail-closed）。
 /// 起動前から多スレッドの呼び出し元（plugin-cri 等）は待たない。
 fn join_worker_bounded(handle: std::thread::JoinHandle<()>, settle: bool) -> bool {
     let deadline = std::time::Instant::now() + WORKER_EXIT_GRACE;
@@ -404,7 +400,7 @@ fn join_worker_bounded(handle: std::thread::JoinHandle<()>, settle: bool) -> boo
     true
 }
 
-/// [`run_bounded_classified`] が結果を得られなかった理由（#2760・REPAIR-5）。
+/// [`run_bounded_classified`] が結果を得られなかった理由（REPAIR-5）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundedFailure {
     /// 同時実行枠が満杯で、作業スレッドを起動しなかった（何も実行していない）。
@@ -413,10 +409,10 @@ pub enum BoundedFailure {
     Unfinished,
 }
 
-/// `job` を作業スレッドで実行して結果を持ち帰る期限つき実行で、枠の満杯とそれ以外の失敗を区別する（#2446・#2760）。
+/// `job` を作業スレッドで実行して結果を持ち帰る期限つき実行で、枠の満杯とそれ以外の失敗を区別する。
 /// [`run_log_removal_bounded`] の汎用版で、枠（`MAX_INFLIGHT_LOG_REMOVALS`）は supervisor ログの削除と共有する。
 /// 枠の満杯は即時に `Busy`、期限切れ・スレッド起動失敗・job の panic は `Unfinished`。枠を待つ場合は
-/// `run_bounded_waiting` を使う。両者を `None` に潰す `Option` 版は誤分類を呼ぶため削除済み（#2965）。
+/// `run_bounded_waiting` を使う。両者を `None` に潰す `Option` 版は誤分類を呼ぶため削除済み。
 ///
 /// 枠が満杯なら job は実行されず `Busy`。長寿命の plugin-cri で、止まった作業が枠を埋めたことと、この job 自身の
 /// 期限切れを同じ失敗として扱わないために使う。
@@ -434,13 +430,13 @@ pub fn run_bounded_classified<T: Send + 'static>(
 /// 枠が空くのを待つときの再試行間隔（枠の返却は作業スレッドの終了で、短い作業なら数 ms で空くため短くてよい）。
 const SLOT_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// [`run_bounded_classified`] の、枠の満杯を `timeout` の範囲で待つ版（#2834・REPAIR-5）。
+/// [`run_bounded_classified`] の、枠の満杯を `timeout` の範囲で待つ版（REPAIR-5）。
 ///
 /// 枠が満杯でも即座に `Busy` にせず、`timeout` を上限に `SLOT_WAIT_POLL` 間隔で空きを待つ。待った時間は `timeout` から
 /// 引かれるので、全体の待ちは `timeout` を超えない（期限を延ばさない）。待っても空かなければ job を実行せず `Busy`
 /// （期限切れ `Unfinished` とは区別する）。CLI の `create` が 1 プロセスの中で複数の作業を同時に走らせる場面
 /// （並列の結合試験・止まった作業が枠を占めた後）で、一時的な満杯を `TIMEOUT` に誤分類しないために使う。
-/// 常駐の plugin-cri が使う即時 `Busy` の [`run_bounded_classified`]（#2760）は変えない。
+/// 常駐の plugin-cri が使う即時 `Busy` の [`run_bounded_classified`] は変えない。
 pub fn run_bounded_waiting<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     timeout: std::time::Duration,
@@ -482,7 +478,7 @@ mod tests {
     use crate::logs::rotating::MIN_LOG_FILE_BYTES;
     use crate::stderr_sink::{EmitOutcome, StderrSink};
 
-    /// 第 2 要素は残骸を消して作った実体（Drop で後始末する。REPAIR-12・#3435）。
+    /// 第 2 要素は残骸を消して作った実体（Drop で後始末する。REPAIR-12）。
     struct TmpDir(PathBuf, #[allow(dead_code)] crate::test_root::TestRoot);
 
     impl TmpDir {
@@ -493,7 +489,7 @@ mod tests {
                 std::process::id(),
                 N.fetch_add(1, Ordering::SeqCst)
             ));
-            // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（0700。REPAIR-12・#3475）。
+            // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（0700。REPAIR-12）。
             let root = crate::test_root::test_root_at(p);
             Self(root.to_path_buf(), root)
         }
@@ -616,7 +612,7 @@ mod tests {
     }
 
     /// REPAIR-4: remove は全ファイルを消し冪等。生存中は FailedPrecondition で何も消さない。
-    /// REPAIR-5: 枠が埋まっているとスレッドを起動せず Busy を返し(期限切れの TimedOut とは別。#2894)、実終了で枠が戻る。
+    /// REPAIR-5: 枠が埋まっているとスレッドを起動せず Busy を返し(期限切れの TimedOut とは別)、実終了で枠が戻る。
     #[test]
     fn repair5_inflight_cap_gives_up_and_releases_on_finish() {
         let slots: Vec<_> = std::iter::from_fn(InflightSlot::acquire).collect();
@@ -732,7 +728,7 @@ mod tests {
         v
     }
 
-    /// SUP-7・#2446: 対象 ID の現在ログ・世代・ロックだけが消え、他の ID のログは残る。
+    /// SUP-7: 対象 ID の現在ログ・世代・ロックだけが消え、他の ID のログは残る。
     #[test]
     fn sup7_remove_container_logs_removes_only_target() {
         let t = TmpDir::new("rmc");
@@ -749,7 +745,7 @@ mod tests {
         assert_eq!(sorted_names(&dir), ["c2.log", "c2.log.lock"]);
     }
 
-    /// SUP-7・#2446: sink 生存中は `FailedPrecondition` で何も消さない。
+    /// SUP-7: sink 生存中は `FailedPrecondition` で何も消さない。
     #[test]
     fn sup7_remove_container_logs_refuses_while_sink_alive() {
         let t = TmpDir::new("rmalive");
@@ -760,7 +756,7 @@ mod tests {
         assert_eq!(sorted_names(&dir), ["c1.log", "c1.log.lock"]);
     }
 
-    /// SUP-7・#2446: 確認 `guard` が `false`（同じ ID が再作成済み）なら何も消さず、ロックファイルだけ掃除する。
+    /// SUP-7: 確認 `guard` が `false`（同じ ID が再作成済み）なら何も消さず、ロックファイルだけ掃除する。
     /// `guard` はロック保持中に評価される（評価中は別の sink が同じ ID を開けない）。
     #[test]
     fn sup7_remove_container_logs_guard_false_keeps_logs_and_holds_lock() {
@@ -784,7 +780,7 @@ mod tests {
         assert_eq!(sorted_names(&dir), ["c1.log", "c1.log.1"]);
     }
 
-    /// SUP-7・#2446: `guard` が `true` なら従来どおり消す。
+    /// SUP-7: `guard` が `true` なら消す。
     #[test]
     fn sup7_remove_container_logs_guard_true_removes() {
         let t = TmpDir::new("rmguardtrue");
@@ -801,7 +797,7 @@ mod tests {
         assert_eq!(sorted_names(&dir), Vec::<String>::new());
     }
 
-    /// SUP-7・CRI-2・#2634: sink が待ちの途中で閉じれば、試し直して消せる。
+    /// SUP-7・CRI-2: sink が待ちの途中で閉じれば、試し直して消せる。
     #[test]
     fn sup7_waiting_removes_after_sink_released() {
         let t = TmpDir::new("waitok");
@@ -824,7 +820,7 @@ mod tests {
         assert_eq!(sorted_names(&dir), Vec::<String>::new());
     }
 
-    /// REPAIR-5・#2634: sink が閉じなければ期限で `FailedPrecondition` になり、何も消さない。
+    /// REPAIR-5: sink が閉じなければ期限で `FailedPrecondition` になり、何も消さない。
     #[test]
     fn repair5_waiting_gives_up_after_deadline() {
         let t = TmpDir::new("waitdl");
@@ -849,7 +845,7 @@ mod tests {
         assert_eq!(sorted_names(&dir), ["c1.log", "c1.log.lock"]);
     }
 
-    /// SUP-7・#2634: `lock_wait` が 0 なら 1 回だけ試す。
+    /// SUP-7: `lock_wait` が 0 なら 1 回だけ試す。
     #[test]
     fn sup7_waiting_zero_wait_is_single_attempt() {
         let t = TmpDir::new("waitzero");
@@ -867,7 +863,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
-    /// SUP-7・#2634: `guard` が `false` なら 0 件で成功し、試し直さない（guard は 1 回だけ評価される）。
+    /// SUP-7: `guard` が `false` なら 0 件で成功し、試し直さない（guard は 1 回だけ評価される）。
     #[test]
     fn sup7_waiting_guard_false_does_not_retry() {
         use std::sync::atomic::AtomicUsize;
@@ -890,7 +886,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    /// SUP-7・#2446: ディレクトリが無ければ 0 件で成功し（冪等）、作らない。
+    /// SUP-7: ディレクトリが無ければ 0 件で成功し（冪等）、作らない。
     #[test]
     fn sup7_remove_container_logs_missing_dir_is_ok() {
         let t = TmpDir::new("rmmissing");
@@ -924,7 +920,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5・#2446・#2965: `run_bounded_classified` は結果を返し、止まった job は期限で `Unfinished` になる。
+    /// REPAIR-5: `run_bounded_classified` は結果を返し、止まった job は期限で `Unfinished` になる。
     /// 枠の満杯（`Busy`）は別試験の並列実行で起きうるため、再試行して結果の分類だけを確かめる。
     #[test]
     fn repair5_run_bounded_classified_returns_result_or_unfinished() {
@@ -957,7 +953,7 @@ mod tests {
         Arc::new(|| true)
     }
 
-    /// SUP-7・REPAIR-5・#2892: ロックを持ち続ける書き手がいると、待ちを使い切って `FailedPrecondition`。ログは残る。
+    /// SUP-7・REPAIR-5: ロックを持ち続ける書き手がいると、待ちを使い切って `FailedPrecondition`。ログは残る。
     #[test]
     fn sup7_repair5_waiting_keeps_logs_when_lock_held() {
         let t = TmpDir::new("waitheld");
@@ -980,7 +976,7 @@ mod tests {
         assert!(dir.join("c1.log.lock").exists());
     }
 
-    /// SUP-7・#2892: 書き手が待ちの途中で閉じれば、待ちが終わり次第すべて消える。
+    /// SUP-7: 書き手が待ちの途中で閉じれば、待ちが終わり次第すべて消える。
     #[test]
     fn sup7_waiting_removes_after_release() {
         let t = TmpDir::new("waitrel");
@@ -1005,7 +1001,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#2892: `lock_wait` が 0 なら 1 回だけ試して即座に返る。
+    /// REPAIR-5: `lock_wait` が 0 なら 1 回だけ試して即座に返る。
     #[test]
     fn repair5_waiting_zero_wait_tries_once() {
         let t = TmpDir::new("waitzero");
@@ -1023,7 +1019,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
-    /// SUP-7・#2892: guard が false（同じ ID が再作成済み）ならログ本体を消さず 0 件で成功する。
+    /// SUP-7: guard が false（同じ ID が再作成済み）ならログ本体を消さず 0 件で成功する。
     #[test]
     fn sup7_waiting_guard_false_keeps_logs() {
         let t = TmpDir::new("waitguard");

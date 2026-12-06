@@ -1,16 +1,16 @@
-//! stream-exec の channel の frame codec（固定長・big-endian。SUP-6・REPAIR-2・CRI-6・#3759）。
+//! stream-exec の channel の frame codec（固定長・big-endian。SUP-6・REPAIR-2・CRI-6）。
 //!
 //! 生の `Vec<u8>` を手で組まず、壊れた値を表現できない型（[`StdioMask`]・[`ExitSignal`]・[`StreamExecOutcome`]）から
 //! 固定長配列を作り、復号は `get`・配列パターンだけで読む（添字アクセス・`unwrap` なし）。
-//! 呼び出し元は [`super::channel`]（socketpair 上の期限つき送受信）で、その先の helper（#3760）と plugin-cri
-//! （#3761）が本モジュールの語彙を使う。**本モジュールの doc を語彙の正**とする。
+//! 呼び出し元は [`super::channel`]（socketpair 上の期限つき送受信）で、その先の helper と plugin-cri が
+//! 本モジュールの語彙を使う。**本モジュールの doc を語彙の正**とする。
 //!
 //! # ヘッダ（8 バイト）
 //!
 //! | オフセット | 長さ | 内容 |
 //! | --- | --- | --- |
 //! | 0 | 4 | magic `FCSX`（制御チャネルの `FCSC` と別。取り違えを検出する） |
-//! | 4 | 1 | version `u8` = 4（#4316 で `Spawned` を足すため 3 から 4 へ上げた。#4221 で `Started` に exec 子 cgroup の名前を載せるため 1 から 2 へ、#4282 で `Signal`・`SignalAck` を足すため 3 へ上げた。旧い相手とは混在させない） |
+//! | 4 | 1 | version `u8` = 4（旧い version の相手とは混在させず `BadVersion` で拒否する） |
 //! | 5 | 1 | kind `u8` |
 //! | 6 | 2 | payload_len `u16`（big-endian） |
 //!
@@ -31,50 +31,11 @@
 //!
 //! mask: bit0 = stdin、bit1 = stdout、bit2 = stderr。bit3〜7 は 0 でなければ拒否。fd の並びはビット昇順。
 //!
-//! # `Signal` と `SignalAck`（#4282・SUP-6・CRI-5・SEC-1）
+//! 送信順: `Started` →（tty なら `PtyMaster`）→ `Spawned`（高々 1 回）→ `SignalAck`（0 件以上）→ `Result`。`Spawned` は
+//! 常に `Result` より前に来る。`Started` より前の `Spawned`・2 回目の `Spawned` は受け側がプロトコル違反として扱う。
 //!
-//! `Signal` は exec のコマンド（本体の 1 プロセス。子孫へは送らない）へ SIGKILL 以外のシグナルを届ける要求。番号は許可リスト
-//! [`ExecSignal`]（SIGHUP 1・SIGINT 2・SIGQUIT 3・SIGUSR1 10・SIGUSR2 12・SIGTERM 15。x86_64 と aarch64 で同じ）だけで、
-//! 0 と 65 以上は `SignalOutOfRange`、1〜64 の許可外（SIGKILL は既存の cgroup ごとの停止のほうが強い・STOP 系と CONT は exec を止める・
-//! WINCH は tty 未対応・実時間シグナルは glibc の予約を含む）は `SignalNotAllowed` で frame ごと拒否する。
-//! `SignalAck` は helper がその結果を 1 つ返す（要求 1 件につき高々 1 件）。code: 1 = delivered、2 = not_started（コマンドの
-//! pidfd がまだ届いていない。猶予を過ぎた）、3 = exited（既に終わっていた）、4 = unavailable（送れなかった）。未知の code は
-//! `UnknownSignalAck` で frame ごと拒否する。
-//!
-//! # `Spawned`（#4316・SUP-6・CRI-5・CRI-6）
-//!
-//! コマンドの子を fork した後に helper が 1 回だけ送る、コマンドのホスト側 pid（helper = plugin-cri と同じ pid namespace から
-//! 見た値）。`Started` は fork の前に送るため pid を載せられず、別の frame にした。payload は pid の `u32`（big-endian）で、
-//! 0 は `InvalidPid` で frame ごと拒否する。
-//!
-//! - 送信順: `Started` →（tty なら `PtyMaster`）→ `Spawned`（高々 1 回）→ `SignalAck`（0 件以上）→ `Result`。`Spawned` は
-//!   常に `Result` より前に来る。`Started` より前の `Spawned`・2 回目の `Spawned` は受け側がプロトコル違反として扱う。
-//! - **届かないことがある**（互換の扱い）: `NotStarted`・`Failed` で終わった、worker から pidfd を中継できなかった、送信に
-//!   失敗した場合は `Spawned` が無いまま `Result` が来る。これは正当な状態で、消費側は pid を「不明」のままにして
-//!   exec と `Result` を普通に処理する。version 3 以下の相手は `BadVersion` で拒否し、exec の開始前に失敗させる（混在させない）。
-//! - 意味は「子を fork し、その pid が存在した」こと。execve の成否は `Result` で示す。
-//! - pid は表示（State・Delete の応答）だけに使い、シグナルの宛先にしない。pid は再利用されるため、SIGKILL 以外のシグナルは
-//!   pidfd を使う `Signal` frame、SIGKILL は cgroup ごとの停止で送る（SEC-1）。
-//!
-//! # `Started` の payload（65 バイト。#4221）
-//!
-//! `[name_len: u8][name: 64 バイト（NUL で埋める）]`。名前は helper が作った exec 子 cgroup の名前（`exec-<pid>-<連番>`）で、
-//! plugin-cri が kill・期限切れの後に「その cgroup が無いこと」を読み取り専用で確かめる材料になる（CRI-5・SEC-1）。
-//! `name_len` が 0 か 64 超・埋めに 0 でないバイトがある・`ExecCgroupName::new` が拒否する名前は frame 全体を拒否する。
-//!
-//! # `Result` の payload（5 バイト）
-//!
-//! `[outcome, status_kind, status_value, step, code]`
-//!
-//! | outcome | 意味 | status_kind / value | step | code |
-//! | --- | --- | --- | --- | --- |
-//! | 1 | exited | 1 / exit code | 0 | 0 |
-//! | 2 | signaled | 2 / signal（1〜64） | 0 | 0 |
-//! | 3 | not_started | 1 または 2（子の終了状態。写像に使う） | 0〜16 | 1〜10 |
-//! | 4 | failed | 0 / 0 | 0 | 1〜10 |
-//!
-//! step: 0 = なし、1〜16 = `ExecChildStep`。1〜15 は宣言順（`ControllingTty` を除く）、後から足した `ControllingTty`（#3758）は既存番号を動かさないため末尾の 16。code: 1〜10 = `ErrorCode` を宣言順に 1 から。
-//! 番号は `ALL` の添字からではなく明示の `match` で固定し、core の並び替えで動かさない。未知の番号は frame 全体を拒否する。
+//! 各 frame の payload と拒否条件は型の doc: `Signal` は `ExecSignal`、`SignalAck` は `SignalAckCode`、`Started` は
+//! `WireCgroupName`、`Result` は `StreamExecOutcome`、`Spawned` は `Kind::Spawned`。
 
 use std::num::{NonZeroU8, NonZeroU32};
 
@@ -125,13 +86,13 @@ pub enum WireError {
     UnknownCode,
     /// `Started` の名前欄が不正（長さ 0・上限超・埋めが 0 でない・名前の検証に失敗）。
     InvalidCgroupName,
-    /// `Spawned` の pid が 0（#4316）。
+    /// `Spawned` の pid が 0。
     InvalidPid,
-    /// `Signal` の番号が範囲外（0 と 65 以上。#4282）。
+    /// `Signal` の番号が範囲外（0 と 65 以上）。
     SignalOutOfRange,
-    /// `Signal` の番号が 1〜64 だが許可リストに無い（#4282）。
+    /// `Signal` の番号が 1〜64 だが許可リストに無い。
     SignalNotAllowed,
-    /// `SignalAck` の code が未知（#4282）。
+    /// `SignalAck` の code が未知。
     UnknownSignalAck,
 }
 
@@ -157,11 +118,23 @@ pub enum Kind {
     PtyMaster,
     /// helper → plugin-cri。終了の結果。
     Result,
-    /// plugin-cri → helper。exec のコマンドへ SIGKILL 以外のシグナルを送る要求（#4282）。
+    /// plugin-cri → helper。exec のコマンドへ SIGKILL 以外のシグナルを送る要求。
     Signal,
-    /// helper → plugin-cri。`Signal` の結果（#4282）。
+    /// helper → plugin-cri。`Signal` の結果。
     SignalAck,
-    /// helper → plugin-cri。コマンドのホスト側 pid（#4316）。
+    /// helper → plugin-cri。コマンドのホスト側 pid（SUP-6・CRI-5・CRI-6）。
+    ///
+    /// コマンドの子を fork した後に helper が 1 回だけ送る、コマンドのホスト側 pid（helper = plugin-cri と同じ pid
+    /// namespace から見た値）。`Started` は fork の前に送るため pid を載せられず、別の frame にした。payload は pid の
+    /// `u32`（big-endian）で、0 は `InvalidPid` で frame ごと拒否する。
+    ///
+    /// - **届かないことがある**（互換の扱い）: `NotStarted`・`Failed` で終わった、worker から pidfd を中継できなかった、
+    ///   送信に失敗した場合は `Spawned` が無いまま `Result` が来る。これは正当な状態で、消費側は pid
+    ///   を「不明」のままにして exec と `Result` を普通に処理する。version 3 以下の相手は `BadVersion` で拒否し、exec
+    ///   の開始前に失敗させる（混在させない）。
+    /// - 意味は「子を fork し、その pid が存在した」こと。execve の成否は `Result` で示す。
+    /// - pid は表示（State・Delete の応答）だけに使い、シグナルの宛先にしない。pid は再利用されるため、SIGKILL
+    ///   以外のシグナルは pidfd を使う `Signal` frame、SIGKILL は cgroup ごとの停止で送る（SEC-1）。
     Spawned,
 }
 
@@ -209,7 +182,7 @@ impl Kind {
     }
 
     /// plugin-cri が受けてよい kind（helper → plugin-cri の向き）。向きは明示の集合で持ち、kind を足したとき
-    /// 「`is_to_helper` でなければ helper 発」と黙って決まらないようにする（#4282）。
+    /// 「`is_to_helper` でなければ helper 発」と黙って決まらないようにする。
     pub fn is_from_helper(self) -> bool {
         matches!(
             self,
@@ -295,6 +268,11 @@ impl StdioMask {
 ///
 /// `ExecCgroupName`（`String` を持ち `Copy` でない）の代わりに `Frame`・`EncodedFrame` の `Copy` を保つための型。
 /// 作れるのは [`Self::from_name`]（検証済みの名前）と復号だけで、復号は `ExecCgroupName::new` を通った値だけを受ける。
+///
+/// payload（65 バイト）: `[name_len: u8][name: 64 バイト（NUL で埋める）]`。名前は helper が作った exec 子 cgroup
+/// の名前（`exec-<pid>-<連番>`）で、plugin-cri が kill・期限切れの後に「その cgroup
+/// が無いこと」を読み取り専用で確かめる材料になる（CRI-5・SEC-1）。`name_len` が 0 か 64 超・埋めに 0
+/// でないバイトがある・`ExecCgroupName::new` が拒否する名前は frame 全体を拒否する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireCgroupName {
     len: u8,
@@ -372,7 +350,7 @@ impl ExitSignal {
     }
 }
 
-/// `ExecSignal::new` の拒否の理由（#4282。固定語彙）。
+/// `ExecSignal::new` の拒否の理由（固定語彙）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalRejection {
     /// 0 または 65 以上。
@@ -381,9 +359,14 @@ pub enum SignalRejection {
     NotAllowed,
 }
 
-/// `Signal` frame で送れるシグナル番号（許可リストの newtype。許可外の値は作れない。#4282・SUP-6・SEC-1）。
+/// `Signal` frame で送れるシグナル番号（許可リストの newtype。許可外の値は作れない。SUP-6・CRI-5・SEC-1）。
 ///
 /// 許可: SIGHUP 1・SIGINT 2・SIGQUIT 3・SIGUSR1 10・SIGUSR2 12・SIGTERM 15（x86_64 と aarch64 の asm-generic で同じ番号）。
+///
+/// `Signal` は exec のコマンド（本体の 1 プロセス。子孫へは送らない）へ SIGKILL 以外のシグナルを届ける要求。
+/// 番号は許可リストだけで、0 と 65 以上は `SignalOutOfRange`、1〜64 の許可外（SIGKILL は既存の cgroup
+/// ごとの停止のほうが強い・STOP 系と CONT は exec を止める・WINCH は tty 未対応・実時間シグナルは glibc
+/// の予約を含む）は `SignalNotAllowed` で frame ごと拒否する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecSignal(NonZeroU8);
 
@@ -423,7 +406,10 @@ impl From<SignalRejection> for WireError {
     }
 }
 
-/// `SignalAck` の code（#4282）。
+/// `SignalAck` の code。
+///
+/// `SignalAck` は helper がその結果を 1 つ返す（要求 1 件につき高々 1 件）。未知の code は `UnknownSignalAck` で frame
+/// ごと拒否する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalAckCode {
     /// シグナルをコマンドへ送れた（1）。
@@ -467,6 +453,19 @@ pub enum ChildStatus {
 }
 
 /// helper が plugin-cri へ返す終了の結果（`Result` frame）。
+///
+/// payload（5 バイト）: `[outcome, status_kind, status_value, step, code]`
+///
+/// | outcome | 意味 | status_kind / value | step | code |
+/// | --- | --- | --- | --- | --- |
+/// | 1 | exited | 1 / exit code | 0 | 0 |
+/// | 2 | signaled | 2 / signal（1〜64） | 0 | 0 |
+/// | 3 | not_started | 1 または 2（子の終了状態。写像に使う） | 0〜16 | 1〜10 |
+/// | 4 | failed | 0 / 0 | 0 | 1〜10 |
+///
+/// step: 0 = なし、1〜16 = `ExecChildStep`。1〜15 は宣言順（`ControllingTty` を除く）、後から足した `ControllingTty`
+/// は既存番号を動かさないため末尾の 16。code: 1〜10 = `ErrorCode` を宣言順に 1 から。番号は `ALL`
+/// の添字からではなく明示の `match` で固定し、core の並び替えで動かさない。未知の番号は frame 全体を拒否する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamExecOutcome {
     /// コマンドが終了コードで終了した。
@@ -491,22 +490,22 @@ pub enum StreamExecOutcome {
 pub enum Frame {
     /// stdio の受け渡し（mask の fd を伴う）。
     StdioHandover(StdioMask),
-    /// exec の開始（exec 子 cgroup の名前を運ぶ。#4221）。
+    /// exec の開始（exec 子 cgroup の名前を運ぶ）。
     Started(WireCgroupName),
     /// pty master（fd 1 本を伴う）。
     PtyMaster,
     /// 終了の結果。
     Result(StreamExecOutcome),
-    /// コマンドへのシグナルの要求（plugin-cri → helper。#4282）。
+    /// コマンドへのシグナルの要求（plugin-cri → helper）。
     Signal(ExecSignal),
-    /// `Signal` の結果（helper → plugin-cri。要求の番号を折り返す。#4282）。
+    /// `Signal` の結果（helper → plugin-cri。要求の番号を折り返す）。
     SignalAck {
         /// 要求されたシグナル。
         signal: ExecSignal,
         /// 結果。
         code: SignalAckCode,
     },
-    /// コマンドのホスト側 pid（helper → plugin-cri。fork の後に高々 1 回。#4316）。
+    /// コマンドのホスト側 pid（helper → plugin-cri。fork の後に高々 1 回）。
     Spawned(NonZeroU32),
 }
 
@@ -823,7 +822,7 @@ mod tests {
         );
     }
 
-    /// SUP-6・CRI-5・REPAIR-2・#4221: `Started` は名前を固定長 65 バイトで運び、往復で値が一致する。
+    /// SUP-6・CRI-5・REPAIR-2: `Started` は名前を固定長 65 バイトで運び、往復で値が一致する。
     #[test]
     fn sup6_4221_started_roundtrip_concrete_bytes() {
         let bytes = roundtrip(started("exec-4242-0"));
@@ -847,7 +846,7 @@ mod tests {
         assert_eq!(w.to_name().unwrap().as_str(), max);
     }
 
-    /// REPAIR-2・#4221: 名前欄に収まらない名前は符号化で拒否する（黙って切り詰めない。`ExecCgroupName::new` が長さ上限で拒否するため
+    /// REPAIR-2: 名前欄に収まらない名前は符号化で拒否する（黙って切り詰めない。`ExecCgroupName::new` が長さ上限で拒否するため
     /// 65 バイト以上の名前はそもそも作れず、`MAX_LEN` が欄の大きさと一致することを固定する）。
     #[test]
     fn repair2_4221_started_name_field_matches_core_limit() {
@@ -858,7 +857,7 @@ mod tests {
         assert!(ExecCgroupName::new(&long).is_err());
     }
 
-    /// SUP-6・REPAIR-2・#4221: 旧い version 1 のヘッダは `BadVersion`（旧い相手の `Started` を確認済みとして扱わない）。
+    /// SUP-6・REPAIR-2: 旧い version 1 のヘッダは `BadVersion`（旧い相手の `Started` を確認済みとして扱わない）。
     #[test]
     fn sup6_4221_v1_header_is_rejected() {
         let mut v1 = hdr(2, 65);
@@ -869,7 +868,7 @@ mod tests {
         assert_eq!(parse_header(&v1_old_started), Err(WireError::BadVersion));
     }
 
-    /// SUP-6・SEC-1・REPAIR-2・#4282: 旧い version 2 のヘッダは `BadVersion`（旧い相手に `Signal` を送らず、旧い相手の `Started` も確認済みにしない）。
+    /// SUP-6・SEC-1・REPAIR-2: 旧い version 2 のヘッダは `BadVersion`（旧い相手に `Signal` を送らず、旧い相手の `Started` も確認済みにしない）。
     #[test]
     fn sup6_4282_v2_header_is_rejected() {
         for (kind, len) in [(1u8, 1u16), (2, 65), (3, 0), (4, 5), (5, 1), (6, 2)] {
@@ -880,7 +879,7 @@ mod tests {
         assert_eq!(VERSION, 4);
     }
 
-    /// SUP-6・SEC-1・#4316: 旧い version 3 のヘッダは `BadVersion`（exec の開始前に fail-closed。旧い frame の結果を固定する）。
+    /// SUP-6・SEC-1: 旧い version 3 のヘッダは `BadVersion`（exec の開始前に fail-closed。旧い frame の結果を固定する）。
     #[test]
     fn sec1_4316_v3_frames_are_rejected_as_bad_version() {
         for (kind, len) in [(1u8, 1u16), (2, 65), (3, 0), (4, 5), (5, 1), (6, 2)] {
@@ -890,7 +889,7 @@ mod tests {
         }
     }
 
-    /// SUP-6・REPAIR-2・#4316: `Spawned` の具体バイト（pid 4242 = 0x1092）と往復。
+    /// SUP-6・REPAIR-2: `Spawned` の具体バイト（pid 4242 = 0x1092）と往復。
     #[test]
     fn sup6_4316_spawned_frame_roundtrips_the_pid() {
         let pid = NonZeroU32::new(4242).unwrap();
@@ -900,7 +899,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・REPAIR-2・#4316: pid 0 と長さの不一致は frame ごと拒否する。向きは helper → plugin-cri。
+    /// SEC-1・REPAIR-2: pid 0 と長さの不一致は frame ごと拒否する。向きは helper → plugin-cri。
     #[test]
     fn sec1_4316_spawned_rejects_zero_pid_and_wrong_length() {
         assert_eq!(
@@ -917,7 +916,7 @@ mod tests {
         assert!(!Kind::Spawned.is_to_helper());
     }
 
-    /// SUP-6・REPAIR-2・#4282: `Signal` / `SignalAck` の具体バイトの往復。
+    /// SUP-6・REPAIR-2: `Signal` / `SignalAck` の具体バイトの往復。
     #[test]
     fn sup6_4282_signal_frames_concrete_bytes() {
         let term = ExecSignal::new(15).unwrap();
@@ -950,7 +949,7 @@ mod tests {
         );
     }
 
-    /// SUP-6・SEC-1・#4282: 許可リストはちょうど {1, 2, 3, 10, 12, 15}。範囲外と許可外は別の固定語彙で拒否する。
+    /// SUP-6・SEC-1: 許可リストはちょうど {1, 2, 3, 10, 12, 15}。範囲外と許可外は別の固定語彙で拒否する。
     #[test]
     fn sup6_4282_signal_allow_list_is_exact() {
         let allowed: Vec<u8> = (0..=255u8)
@@ -976,7 +975,7 @@ mod tests {
         }
     }
 
-    /// SUP-6・REPAIR-2・#4282: `SignalAck` の不正（未知の code・許可外の番号）と長さの不一致・向きの集合。
+    /// SUP-6・REPAIR-2: `SignalAck` の不正（未知の code・許可外の番号）と長さの不一致・向きの集合。
     #[test]
     fn sup6_4282_signal_ack_rejections_and_directions() {
         for code in [0u8, 5, 255] {
@@ -1013,7 +1012,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-12・#4282: 許可リストの番号は `libc` の定義と一致する（Linux。x86_64 と aarch64 で同じ値）。
+    /// REPAIR-12: 許可リストの番号は `libc` の定義と一致する（Linux。x86_64 と aarch64 で同じ値）。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup6_4282_allow_list_matches_libc() {
@@ -1029,7 +1028,7 @@ mod tests {
         assert_eq!(got, expected.to_vec());
     }
 
-    /// REPAIR-2・SEC-1・#4221: `Started` の名前欄の不正は frame 全体を拒否する。
+    /// REPAIR-2・SEC-1: `Started` の名前欄の不正は frame 全体を拒否する。
     #[test]
     fn repair2_4221_started_payload_rejections() {
         let mk = |len: u8, name: &[u8]| {

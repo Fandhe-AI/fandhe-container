@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use fandhe_container_core::traits::TraitError;
+use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_plugin::peer_backoff::{ACCEPT_ERROR_BACKOFF, PeerRejectBackoff};
 use fandhe_container_plugin::{
     Frame, JsonLinesPeerAuthObserver, RpcTimeout, RuntimeDir, UdsListener, UdsStream,
@@ -150,7 +150,10 @@ fn apply(registry: &mut Registry, request: &Request, now: Instant, pid: u32) -> 
 
 /// 要求を適用し、登録簿が変わったら所属記録へ書いてから反映する。
 ///
-/// 書けなければ登録簿を変えずにエラーを返す（記録とメモリの食い違いを作らない）。
+/// - 記録の置き換えの前に失敗したら登録簿を変えずにエラーを返す。
+/// - 置き換えた後にディレクトリの `fsync` だけ失敗したら、登録簿を記録に合わせたうえで `sealed` を立てて
+///   エラーを返す。永続を確かめられないため、以後の登録・解除は適用せずエラーで接続を切る（起動役では
+///   `UNAVAILABLE`。照会は答える）。参照数は 0 に戻らないので、保持役は外から止めるまで残る。
 fn apply_and_record(
     registry: &mut Registry,
     request: &Request,
@@ -158,14 +161,28 @@ fn apply_and_record(
     pid: u32,
     record: &Path,
     generation: Generation,
+    sealed: &mut bool,
 ) -> Result<Response, TraitError> {
+    let mutating = matches!(request, Request::Register(_) | Request::Unregister(_));
+    if mutating && *sealed {
+        return Err(TraitError::new(
+            ErrorCode::Unavailable,
+            "the vm keeper membership record is not durable",
+        ));
+    }
     let mut next = registry.clone();
     let response = apply(&mut next, request, now, pid);
-    let changed = matches!(request, Request::Register(_) | Request::Unregister(_))
-        && response.reason == Reason::Ok;
-    if changed {
-        members::store(record, next.entries(generation))?;
-        *registry = next;
+    if mutating && response.reason == Reason::Ok {
+        match members::store(record, next.entries(generation)) {
+            Ok(()) => *registry = next,
+            Err(e @ members::StoreError::NotReplaced) => return Err(e.into_trait_error()),
+            Err(e @ members::StoreError::Unsynced) => {
+                *registry = next;
+                *sealed = true;
+                log("error", "vm keeper stopped accepting membership changes");
+                return Err(e.into_trait_error());
+            }
+        }
     }
     Ok(response)
 }
@@ -178,13 +195,14 @@ fn serve_one(
     pid: u32,
     record: &Path,
     generation: Generation,
+    sealed: &mut bool,
 ) -> Result<(), TraitError> {
     let timeout = RpcTimeout::new(REQUEST_IO_TIMEOUT).map_err(from_plugin)?;
     let frame = stream.read_frame(timeout).map_err(from_plugin)?;
     let request = Request::decode(frame.payload())?;
     let (op, op_name) = op_of(&request);
     let started = Instant::now();
-    let response = apply_and_record(registry, &request, started, pid, record, generation)?;
+    let response = apply_and_record(registry, &request, started, pid, record, generation, sealed)?;
     let count = stats.record(op, response.reason);
     log_op(
         op_name,
@@ -224,6 +242,8 @@ pub fn run(
     let mut peer_reject = PeerRejectBackoff::default();
     let mut other_errors: u32 = 0;
     let mut stats = OpStats::default();
+    // 所属記録の永続を確かめられなくなったら立つ（以後の登録・解除を断る。`apply_and_record`）。
+    let mut sealed = false;
     // 受付ループの致命的な失敗。停止順（VM stop → listener drop → lock 解放）を飛ばさないため、
     // ここへ退避して後段の停止手順を必ず通してから返す。
     let mut fatal: Option<TraitError> = None;
@@ -246,6 +266,7 @@ pub fn run(
                     pid,
                     dir.path(),
                     generation,
+                    &mut sealed,
                 );
                 if served.is_err() {
                     log("warn", "vm keeper request failed");
@@ -298,7 +319,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fandhe_container_core::traits::{ContainerId, ErrorCode};
+    use fandhe_container_core::traits::ContainerId;
 
     fn id(s: &str) -> ContainerId {
         ContainerId::new(s).expect("valid id")
@@ -342,14 +363,75 @@ mod tests {
         let g = Generation::random().expect("generation");
         let mut r = Registry::new(Duration::from_secs(30), t0);
         let missing = Path::new("/nonexistent-fandhe-vm-keeper-2279");
-        let e = apply_and_record(&mut r, &Request::Register(id("a")), t0, 7, missing, g)
-            .expect_err("store fails");
+        let mut sealed = false;
+        let e = apply_and_record(
+            &mut r,
+            &Request::Register(id("a")),
+            t0,
+            7,
+            missing,
+            g,
+            &mut sealed,
+        )
+        .expect_err("store fails");
+        assert!(!sealed);
         assert_eq!(e.code(), ErrorCode::Internal);
         assert_eq!(r.lookup(&id("a")), Membership::Unknown);
         // 変更の無い要求は記録へ書かない。
-        let st =
-            apply_and_record(&mut r, &Request::State(id("a")), t0, 7, missing, g).expect("state");
+        let st = apply_and_record(
+            &mut r,
+            &Request::State(id("a")),
+            t0,
+            7,
+            missing,
+            g,
+            &mut sealed,
+        )
+        .expect("state");
         assert_eq!(st.reason, Reason::NotRegistered);
+    }
+
+    /// 置き換え後に `fsync` だけ失敗したら登録簿を記録に合わせ、以後の登録・解除を `UNAVAILABLE` で断る。
+    /// 照会は答え、再起動後の読み戻しは置き換え後の記録と一致する。ディレクトリを 0300 にして `fsync` 用の open を
+    /// 失敗させる（root では権限が効かないため飛ばす）。
+    #[test]
+    fn mac4_2279_unsynced_record_updates_registry_and_seals_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = crate::test_root::test_root("fandhe-vm-keeper-server-2279", "unsynced");
+        let d = root.to_path_buf();
+        let chmod =
+            |m| std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m)).expect("chmod");
+        chmod(0o300);
+        if std::fs::read_dir(&d).is_ok() {
+            chmod(0o700);
+            return;
+        }
+        let t0 = Instant::now();
+        let g = Generation::random().expect("generation");
+        let mut r = Registry::new(Duration::from_secs(30), t0);
+        let mut sealed = false;
+        let call = |r: &mut Registry, req: Request, sealed: &mut bool| {
+            apply_and_record(r, &req, t0, 7, &d, g, sealed)
+        };
+        let e = call(&mut r, Request::Register(id("a")), &mut sealed).expect_err("unsynced");
+        assert_eq!(e.code(), ErrorCode::Internal);
+        assert!(sealed);
+        assert_eq!(r.lookup(&id("a")), Membership::Live);
+        for req in [Request::Register(id("b")), Request::Unregister(id("a"))] {
+            let e = call(&mut r, req, &mut sealed).expect_err("sealed");
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(
+                e.message(),
+                "the vm keeper membership record is not durable"
+            );
+        }
+        assert_eq!(r.lookup(&id("a")), Membership::Live);
+        assert_eq!(r.lookup(&id("b")), Membership::Unknown);
+        let st = call(&mut r, Request::State(id("a")), &mut sealed).expect("state");
+        assert_eq!((st.reason, st.refcount), (Reason::Ok, 1));
+        chmod(0o700);
+        let reloaded = members::load(&d, Generation::random().expect("generation")).expect("load");
+        assert_eq!(reloaded.keys().collect::<Vec<_>>(), vec![&id("a")]);
     }
 
     #[test]

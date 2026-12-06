@@ -44,6 +44,22 @@ fn write_failed() -> TraitError {
     )
 }
 
+/// [`store`] の失敗。置き換えの前か後かで呼び出し元の扱いが変わる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreError {
+    /// ファイルは元のまま（メモリも変えない）。
+    NotReplaced,
+    /// ファイルは新しい状態に置き換わったが、ディレクトリの `fsync` に失敗した（永続を確かめられない）。
+    Unsynced,
+}
+
+impl StoreError {
+    /// 構造化エラーへ写す（どちらも `INTERNAL`）。
+    pub fn into_trait_error(self) -> TraitError {
+        write_failed()
+    }
+}
+
 /// VM の世代 ID（保持役の起動ごとに 1 つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Generation([u8; GENERATION_LEN]);
@@ -139,7 +155,7 @@ fn parse(text: &str, current: Generation) -> Option<HashMap<ContainerId, Generat
 pub fn store<'a>(
     dir: &Path,
     entries: impl Iterator<Item = (Generation, &'a ContainerId)>,
-) -> Result<(), TraitError> {
+) -> Result<(), StoreError> {
     let path = dir.join(MEMBERS_FILE_NAME);
     let mut text = format!("{HEADER}\n");
     let mut rows = 0usize;
@@ -154,14 +170,14 @@ pub fn store<'a>(
         return match std::fs::remove_file(&path) {
             Ok(()) => sync_dir(dir),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(write_failed()),
+            Err(_) => Err(StoreError::NotReplaced),
         };
     }
     let tmp = dir.join(MEMBERS_TMP_NAME);
     match std::fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(write_failed()),
+        Err(_) => return Err(StoreError::NotReplaced),
     }
     let mut file = OpenOptions::new()
         .write(true)
@@ -169,19 +185,20 @@ pub fn store<'a>(
         .mode(0o600)
         .custom_flags(crate::logs::rotating::LOG_READ_FLAGS)
         .open(&tmp)
-        .map_err(|_| write_failed())?;
+        .map_err(|_| StoreError::NotReplaced)?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|_| write_failed())?;
+        .map_err(|_| StoreError::NotReplaced)?;
     drop(file);
-    std::fs::rename(&tmp, &path).map_err(|_| write_failed())?;
+    std::fs::rename(&tmp, &path).map_err(|_| StoreError::NotReplaced)?;
     sync_dir(dir)
 }
 
-fn sync_dir(dir: &Path) -> Result<(), TraitError> {
+/// 置き換えの後に呼ぶ。失敗は [`StoreError::Unsynced`]。
+fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     File::open(dir)
         .and_then(|d| d.sync_all())
-        .map_err(|_| write_failed())
+        .map_err(|_| StoreError::Unsynced)
 }
 
 #[cfg(test)]
@@ -286,6 +303,41 @@ mod tests {
             load(&d, G2).expect_err("symlink").code(),
             ErrorCode::FailedPrecondition
         );
+    }
+
+    /// ディレクトリを読めない（0300）と置き換えは済むが `fsync` 用に開けず `Unsynced` になる。
+    /// 置き換えの前の失敗（書けない 0500）は `NotReplaced` で、ファイルは元のまま。root では権限が効かないため飛ばす。
+    #[test]
+    fn mac4_2279_store_reports_whether_the_record_was_replaced() {
+        let (_g, d) = dir("unsynced");
+        let (a, b) = (id("a"), id("b"));
+        store(&d, [(G1, &a)].into_iter()).expect("store");
+        let path = d.join(MEMBERS_FILE_NAME);
+        let first = std::fs::read_to_string(&path).expect("read");
+        let chmod =
+            |m| std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m)).expect("chmod");
+        chmod(0o500);
+        if std::fs::write(d.join("probe"), b"").is_ok() {
+            chmod(0o700);
+            return;
+        }
+        assert_eq!(
+            store(&d, [(G1, &a), (G2, &b)].into_iter()),
+            Err(StoreError::NotReplaced)
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("kept"), first);
+        chmod(0o300);
+        assert_eq!(
+            store(&d, [(G1, &a), (G2, &b)].into_iter()),
+            Err(StoreError::Unsynced)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("replaced"),
+            format!("{first}{} b\n", "ab".repeat(GENERATION_LEN))
+        );
+        assert_eq!(store(&d, std::iter::empty()), Err(StoreError::Unsynced));
+        assert!(!path.exists());
+        chmod(0o700);
     }
 
     #[test]

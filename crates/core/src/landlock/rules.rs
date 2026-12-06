@@ -1,43 +1,36 @@
-//! Landlock ファイルパスアクセス制御ルールの生成（CORE-5・TASK-39.2・#182。Linux 限定）。
+//! Landlock ファイルパスアクセス制御ルールの生成（CORE-5・TASK-39.2。Linux 限定）。
 //!
 //! # 役割
 //!
 //! 検証済みの `OciConfig`（`root` と `mounts`）と検出済みの [`LandlockSupport`] から、Landlock へ渡す
 //! handled access マスクとパスごとの許可ルール列を純粋関数で導出する。syscall は行わない。
 //!
-//! # 呼び出し文脈・契約（#183・#184 向け）
+//! # 呼び出し文脈・契約
 //!
-//! - ルールのパスは pivot_root 後のコンテナ内パスである（Landlock 段は `exec/stages.rs` で pivot 後・exec 前）。
-//!   rootfs は [`RulePath::Root`]（`/`）、mount は正規化済みの `destination` のみ。ホスト側パスは含めない
-//! - #183（TASK-39.3）は各パスを `O_PATH` で開いて追加する。開いた fd がディレクトリでない場合
-//!   （bind mount された単一ファイル）は、[`AccessFs::FILE_COMPATIBLE`] と積を取ってから追加すること
-//!   （ディレクトリ専用の権利を付けると `landlock_add_rule` が EINVAL になる）。本モジュールは stat しない
+//! - ルールのパスは pivot_root 後のコンテナ内パス（rootfs は [`RulePath::Root`]、mount は正規化済みの `destination` のみ。
+//!   ホスト側パスは含めない）
+//! - 適用側（`apply`・TASK-39.3）は各パスを `O_PATH` で開き、ディレクトリでない fd（bind された単一ファイル）は
+//!   [`AccessFs::FILE_COMPATIBLE`] と積を取ってから追加する（ディレクトリ専用の権利は `landlock_add_rule` が EINVAL
+//!   になる）
 //! - Landlock は加算的で、祖先より狭い権利を子に強制できない。書き込み系（[`AccessFs::WRITE`]）の制限が
 //!   祖先ルールで無効になる構成（書き込み可能な root の下の `ro` mount・疑似 FS 等）は、最小権限を
 //!   保証できないため [`LandlockRuleErrorKind::WriteRestrictionShadowed`] で拒否する（fail-closed。CORE-5）。
 //!   疑似 FS の書き込み禁止は VFS の裏付けが無く Landlock だけが担うため、記録だけでは守れない。
-//!   例外は**検証済みの `ro` の bind mount**（`BindMountSet` に同じ `index` の spec があり `read_only()` で、宛先が一致し、
-//!   ルール自身が `WRITE` を持たないもの。#1917・#1910 の決定 B）だけで、書き込みの禁止は実際に載せた bind の VFS の
-//!   読み取り専用属性が担い、ここでは [`ShadowBacking::ReadOnlyBind`] として記録する（監査用。適用時に VFS の ro を確かめる
-//!   のは `apply`）。config だけを受ける入口は空の集合を渡すため、`ro` の bind はこれまでどおり拒否する
-//! - 実行・`IOCTL_DEV` だけが祖先で広がる箇所（`/dev` 配下の `noexec,nodev` mount 等）は、VFS の
-//!   `noexec` / `nodev` が必ず効くため許容し、[`LandlockRuleset::shadowed`] に記録する（監査は TASK-41・SEC-4）
-//! - 暗黙の固定集合（`/dev`・`/dev/pts`・`/dev/shm`。オーナー判断 #1609）は `mounts[]` に関係なく常に載るため、
-//!   [`crate::dev_mounts`] の定義（実マウントの属性）から導いた権利のルールを rootfs の次に足す（#1657）。
-//!   `mounts[]` が同じマウント先を指す場合は拒否する。ただし start が許可表で受けた項目（`BindMountSet` の
-//!   `accepted_implicit`）は実際に載せる暗黙分に含まれる限りルールを作らず読み飛ばす（規則は暗黙分だけと同一。
-//!   #2347 の A-2〔2026-11-13 決定〕・#4718。docs/design/oci-mounts-implicit-entries.md）
-//! - `/sys` の sysfs（`mounts[]`。#2020）はルールを作らない（実効の権利は root と同じ。書き込みの禁止は VFS の ro が担う。
-//!   理由は `build_path_rules_with_dev` の実装コメント）
-//! - `linux.readonlyPaths` / `maskedPaths` は参照しない（VFS のマウントが担うためルールは足さない。解釈は
-//!   `OciConfig::readonly_paths` / `masked_paths`、適用は `exec` の pivot 前段。#1852）。暗黙の `/dev` 系と同じか
-//!   祖先を指す保護パスは、ここ（予約・fork の後）ではなく start が fork 前に `InvalidArgument` で拒否する（#2015）
-//!
-//! # 未実装範囲（REPAIR-3）
-//!
-//! ステージ列への組み込み口（`with_landlock`・#184）は実装済み（`landlock_add_rule` / `landlock_restrict_self` による適用は
-//! #183・`apply` 子モジュールで実装済み）。
-//! GPU 向けの権利拡張は TASK-128（GPU-3）が後から追加する。
+//!   例外は検証済みの `ro` の bind mount だけで、書き込みの禁止は載せた bind の VFS の読み取り専用属性が担い、
+//!   [`ShadowBacking::ReadOnlyBind`] として記録する（条件は `build_path_rules_with_user_tmpfs`、適用時の確認は
+//!   `requires_read_only_mount` の doc）。config だけを受ける入口は空の集合を渡すため、`ro` の bind は拒否する
+//! - 実行・`IOCTL_DEV` だけが祖先で広がる箇所（`/dev` 配下の `noexec,nodev` mount 等）は VFS が必ず効くため許容し、
+//!   [`LandlockRuleset::shadowed`] に記録する（監査は TASK-41・SEC-4）
+//! - 暗黙の固定集合（`/dev`・`/dev/pts`・`/dev/shm`）は `mounts[]` に関係なく常に載るため、[`crate::dev_mounts`]
+//!   の定義から導いた権利のルールを rootfs の次に足す。`mounts[]` が同じマウント先を指す場合は拒否するが、
+//!   start が許可表で受けた項目は読み飛ばす（A-2。`build_path_rules_with_user_tmpfs` の doc と
+//!   docs/design/oci-mounts-implicit-entries.md）
+//! - `/sys` の sysfs（`mounts[]`）はルールを作らない（実効の権利は root と同じ。書き込みの禁止は VFS の ro が担う。
+//!   理由は `build_path_rules_with_user_tmpfs` の実装コメント）
+//! - `linux.readonlyPaths` / `maskedPaths` は参照しない（VFS のマウントが担うためルールは足さない。適用は `exec` の
+//!   pivot 前段）。暗黙の `/dev` 系と同じか祖先を指す保護パスは、ここ（予約・fork の後）ではなく start が fork 前に
+//!   `InvalidArgument` で拒否する
+//! - 未実装（REPAIR-3）: GPU 向けの権利拡張は TASK-128（GPU-3）が後から追加する
 
 use std::fmt;
 
@@ -52,7 +45,7 @@ use crate::traits::ErrorCode;
 
 /// 生成するルール本数の上限（mount 上限 + rootfs 1 本 + 暗黙の `/dev` 系 3 本。DoS 防止）。
 ///
-/// 利用者指定の tmpfs（`--tmpfs`。上限 [`TMPFS_MAX_MOUNTS`]）は `mounts[]` とは別枠で数える（SUP-12・CORE-5・#2625）。
+/// 利用者指定の tmpfs（`--tmpfs`。上限 [`TMPFS_MAX_MOUNTS`]）は `mounts[]` とは別枠で数える（SUP-12・CORE-5）。
 pub const MAX_LANDLOCK_RULES: usize =
     CONFIG_MAX_MOUNTS + TMPFS_MAX_MOUNTS + 1 + IMPLICIT_DEV_MOUNT_COUNT;
 
@@ -128,7 +121,7 @@ impl AccessFs {
     }
 
     /// ビット値から作る。既知の 16 ビットの外を含む値は `None`（`state.json` の launch 記録を untrusted として
-    /// 読み戻すときの検証。TASK-163 追補・#1468）。
+    /// 読み戻すときの検証。TASK-163 追補）。
     pub(crate) fn from_bits(bits: u64) -> Option<Self> {
         (bits & !Self::ALL.0 == 0).then_some(Self(bits))
     }
@@ -187,7 +180,7 @@ pub enum RulePath {
     Root,
     /// mount の destination（正規化済み）。
     Beneath(MountDestination),
-    /// ランタイムが暗黙に載せるマウントの宛先（静的なパス。#1657）。
+    /// ランタイムが暗黙に載せるマウントの宛先（静的なパス）。
     ImplicitDev(ImplicitDevMount),
 }
 
@@ -213,9 +206,9 @@ pub enum RuleOrigin {
         /// `mounts` 内の位置。
         index: usize,
     },
-    /// 利用者指定の tmpfs（`--tmpfs`。tmpfs の段が載せた同じ宛先のマウントと照合する。SUP-12・CORE-5・#2625）。
+    /// 利用者指定の tmpfs（`--tmpfs`。tmpfs の段が載せた同じ宛先のマウントと照合する。SUP-12・CORE-5）。
     UserTmpfs,
-    /// ランタイムが暗黙に載せるマウント（`/dev`・`/dev/pts`・`/dev/shm`。#1657）。
+    /// ランタイムが暗黙に載せるマウント（`/dev`・`/dev/pts`・`/dev/shm`）。
     Implicit {
         /// 対象のマウント。
         mount: ImplicitDevMount,
@@ -224,7 +217,7 @@ pub enum RuleOrigin {
 
 impl RuleOrigin {
     /// ランタイムが載せたマウント由来のルール（`Root` 以外）か。適用時の識別子の照合、launch の子の識別子の報告、
-    /// 親の期待列の 3 か所が共有する唯一の述語（`RecordedTarget::is_mount_origin` と同じ集合。REPAIR-1・#3201）。
+    /// 親の期待列の 3 か所が共有する唯一の述語（`RecordedTarget::is_mount_origin` と同じ集合。REPAIR-1）。
     pub fn is_mount_origin(&self) -> bool {
         matches!(
             self,
@@ -263,7 +256,7 @@ pub struct ShadowedRestriction {
     pub backing: ShadowBacking,
 }
 
-/// [`ShadowedRestriction`] の制限を実際に担う裏付け（CORE-5・SEC-4・#1917）。
+/// [`ShadowedRestriction`] の制限を実際に担う裏付け（CORE-5・SEC-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ShadowBacking {
@@ -283,13 +276,13 @@ pub struct LandlockRuleset {
     handled_access_fs: AccessFs,
     rules: Vec<PathRule>,
     shadowed: Vec<ShadowedRestriction>,
-    /// カーネル監査へ拒否を残す要求の可否（SEC-4・#2026）。
+    /// カーネル監査へ拒否を残す要求の可否（SEC-4）。
     audit: LandlockAuditMode,
 }
 
 impl LandlockRuleset {
     /// 結合試験用観測関数 `observe_landlock_enforcement` と単体テストが、config を経由せず ABI から
-    /// handled access を決めて組み立てる（CORE-5・TASK-39.3・#183。公開 API は増やさない）。
+    /// handled access を決めて組み立てる（CORE-5・TASK-39.3。公開 API は増やさない）。
     pub(crate) fn for_observation(abi: u32, rules: Vec<PathRule>) -> Self {
         Self {
             handled_access_fs: handled_for_abi(abi),
@@ -299,12 +292,12 @@ impl LandlockRuleset {
         }
     }
 
-    /// launch 時に記録した handled access とルールから組み直す（exec の再適用用。TASK-163 追補・#1468）。
+    /// launch 時に記録した handled access とルールから組み直す（exec の再適用用。TASK-163 追補）。
     ///
     /// ABI の再検出も `config.json` の再解釈もしない。今のカーネルの ABI から handled を計算し直すと、launch の
     /// handled に無かった権利が無制限になり launch と意味が変わるため、**記録した `handled` をそのまま使う**。
     /// `shadowed` は適用に使わない監査用の情報なので空にする。`audit` は記録ではなく**今のカーネルの ABI**から
-    /// 呼び出し側が決めて渡す（ログ制御フラグは今のカーネルが受けるかで決まる。SEC-4・#2026）。入力の検証は呼び出し側
+    /// 呼び出し側が決めて渡す（ログ制御フラグは今のカーネルが受けるかで決まる。SEC-4）。入力の検証は呼び出し側
     /// （`launch_isolation::RecordedLandlock::validate`）が済ませている前提。
     pub(crate) fn from_recorded(
         handled: AccessFs,
@@ -319,7 +312,7 @@ impl LandlockRuleset {
         }
     }
 
-    /// カーネル監査へ拒否を残す要求のモード（`landlock_restrict_self` の flags はこれで決まる。SEC-4・#2026）。
+    /// カーネル監査へ拒否を残す要求のモード（`landlock_restrict_self` の flags はこれで決まる。SEC-4）。
     pub fn audit_mode(&self) -> LandlockAuditMode {
         self.audit
     }
@@ -369,13 +362,14 @@ pub enum LandlockRuleErrorKind {
     },
     /// `mounts[index]` が暗黙の固定集合（`/dev`・`/dev/pts`・`/dev/shm`）と同じマウント先を指している。
     /// 後勝ちで統合すると固定集合が黙って崩れるため拒否する。start が許可表で受けた項目でも、実際に載せる暗黙分に
-    /// 無いもの（`--ipc=host` の `/dev/shm` 等）はここで拒否する（受けた項目の読み飛ばしは #2347 の A-2・#4718）。
+    /// 無いもの（`--ipc=host` の `/dev/shm` 等）はここで拒否する（受けた項目の読み飛ばしは A-2。
+    /// `build_path_rules_with_user_tmpfs` の doc）。
     ImplicitMountConflict {
         /// config の `mounts` 内の位置。
         index: usize,
     },
     /// 検証済みの bind の集合と `mounts[]` の解釈が食い違う（宛先の不一致、`ro` の spec なのにルールが `WRITE` を持つ）。
-    /// 2 つの解釈の不整合は内部不変条件違反として拒否する（fail-closed。#1917）。
+    /// 2 つの解釈の不整合は内部不変条件違反として拒否する（fail-closed）。
     VerifiedBindMismatch {
         /// config の `mounts` 内の位置。
         index: usize,
@@ -474,7 +468,7 @@ impl std::error::Error for LandlockRuleError {}
 /// devpts は含めない。pty のスレーブへの書き込みには `WRITE_FILE` が要り、devpts に置けるのはカーネルが作る
 /// pty ノードだけで `WRITE` の `MAKE_*`・`REMOVE_*` 等は VFS 側で効かない（書き込み制限に VFS の裏付けがある）。
 /// 含めると将来の明示の devpts mount が読み取り専用になり、書き込み可能な祖先の下で
-/// `WriteRestrictionShadowed` で拒否されてしまう（#1657）。
+/// `WriteRestrictionShadowed` で拒否されてしまう。
 const PSEUDO_FS: [&str; 8] = [
     "proc",
     "sysfs",
@@ -546,7 +540,7 @@ impl MountFlagToggle {
 /// `nosuid` / `suid` と `defaults`（runtime-spec ではフラグ 0 の no-op）は対応する Landlock の権利が
 /// 無いため権利に影響しない。
 ///
-/// bind mount の `ro`/`rw`・`noexec`/`exec` の畳み込みは `oci_runtime::bind_mounts`（#1911）と同じ読みで、
+/// bind mount の `ro`/`rw`・`noexec`/`exec` の畳み込みは `oci_runtime::bind_mounts` と同じ読みで、
 /// 本ファイルのテスト `core5_landlock_bind_interpretation_matches` が両者を照合する。解釈を変えるときは
 /// もう一方と照合試験を更新する。
 fn mount_rights(m: &OciMount) -> AccessFs {
@@ -588,7 +582,7 @@ fn is_ancestor(a: &str, b: &str) -> bool {
 }
 
 /// `root` と `mounts` に、暗黙の `/dev`・`/dev/pts`・`/dev/shm`（[`ImplicitDevMounts::All`]）を加えて
-/// Landlock ルールを生成する（CORE-5・TASK-39.2・#1657）。[`build_path_rules_with_dev`] の薄いラッパー。
+/// Landlock ルールを生成する（CORE-5・TASK-39.2）。[`build_path_rules_with_dev`] の薄いラッパー。
 pub fn build_path_rules(
     support: &LandlockSupport,
     root: &OciRoot,
@@ -597,7 +591,7 @@ pub fn build_path_rules(
     build_path_rules_with_dev(support, root, mounts, ImplicitDevMounts::All)
 }
 
-/// [`build_path_rules`] で暗黙マウントの含め方を選べる版（CORE-5・#1657）。
+/// [`build_path_rules`] で暗黙マウントの含め方を選べる版（CORE-5）。
 ///
 /// 暗黙分は実マウントの属性から導いた最小の権利で `root` の次に置く（順序は root → 暗黙分 → `mounts[]`）。
 /// `mounts[]` の destination が暗黙分（`All` のとき）と完全一致したら
@@ -608,12 +602,13 @@ pub fn build_path_rules(
 /// に監査用の記録として残す（SEC-4）。実行・`IOCTL_DEV` の差分は VFS の `noexec` / `nodev` が効く。
 ///
 /// `ImplicitDevMounts::WithoutShm` は `/dev/shm` を載せない構成（`--ipc=host`）向けで、
-/// `ImplicitDevMounts::for_tmpfs_set` で実際に載せる tmpfs 集合から選ぶ（#1672 事後監査 P2）。どの variant でも、
+/// `ImplicitDevMounts::for_tmpfs_set` で実際に載せる tmpfs 集合から選ぶ。どの variant でも、
 /// 暗黙分のパスが実際に期待する fs の独立したマウントであることは適用時に確かめる（`apply` の `check_implicit_mount`）。
 ///
-/// `ImplicitDevMounts::None` は rootfs にこれらのマウントが無い経路（専用の `/dev` を載せない最小入口 `spawn_container`。配線しないと #2700 で決定。本番の launcher は `All` を使う）向けで、
-/// ルールが減るだけで権利は広がらない。このとき `mounts` は上限 +3 件まで通るが、`mounts[]` の件数は
-/// config のパース時に [`CONFIG_MAX_MOUNTS`] で制限済みのため確保量は抑えられる。
+/// `ImplicitDevMounts::None` は rootfs にこれらのマウントが無い経路（専用の `/dev` を載せない最小入口 `spawn_container`。
+/// 配線しないと #2700 で決定。本番の launcher は `All` を使う）向けで、ルールが減るだけで権利は広がらない。
+/// このとき `mounts` は上限 +3 件まで通るが、`mounts[]` の件数は config のパース時に [`CONFIG_MAX_MOUNTS`] で
+/// 制限済みのため確保量は抑えられる。
 ///
 /// 件数を先に検証してから確保する。検出を通過した `support` なしでは呼べない（fail-closed）。
 pub fn build_path_rules_with_dev(
@@ -622,7 +617,7 @@ pub fn build_path_rules_with_dev(
     mounts: &[OciMount],
     implicit: ImplicitDevMounts,
 ) -> Result<LandlockRuleset, LandlockRuleError> {
-    // 公開の入口は検証済みの bind の集合を持たないため空を渡す（`ro` の bind は拒否のまま。#1917）。
+    // 公開の入口は検証済みの bind の集合を持たないため空を渡す（`ro` の bind は拒否のまま）。
     build_path_rules_with_user_tmpfs(
         support,
         root,
@@ -634,7 +629,7 @@ pub fn build_path_rules_with_dev(
 }
 
 /// [`build_path_rules_with_dev`] に利用者指定の tmpfs（`--tmpfs`。暗黙の `/dev/shm` を除く）を足せる版
-/// （SUP-12・CORE-5・#2625）。
+/// （SUP-12・CORE-5）。
 ///
 /// 利用者 tmpfs は `mounts[]` の後に重ね、ルールの由来は [`RuleOrigin::UserTmpfs`]（`mounts[]` の位置は持たない）。
 /// `ro` の tmpfs はルールを作らない: 書き込み可能な祖先（root）の下では Landlock で書き込みを狭められず
@@ -643,9 +638,9 @@ pub fn build_path_rules_with_dev(
 ///
 /// `binds` は start が検証し launcher が適用する bind の集合（`spec.bind_mounts()`）。書き込み可能な祖先の下の
 /// `ro` の mount は、`binds` に同じ `index` の `read_only()` の spec があり、宛先が一致し、ルール自身が `WRITE` を
-/// 持たない場合に限り許容する（#1917）。理由と残余は [`requires_read_only_mount`] の doc を参照。
+/// 持たない場合に限り許容する。理由と残余は [`requires_read_only_mount`] の doc を参照。
 /// `binds` が start で受けた暗黙の項目（`accepted_implicit`）は、`/proc` か実際に載せる暗黙分に含まれる場合だけ
-/// ルールを作らず読み飛ばし、含まれなければ `ImplicitMountConflict` で拒否する（#2347 の A-2・#4718）。
+/// ルールを作らず読み飛ばし、含まれなければ `ImplicitMountConflict` で拒否する（A-2）。
 pub(crate) fn build_path_rules_with_user_tmpfs(
     support: &LandlockSupport,
     root: &OciRoot,
@@ -707,12 +702,12 @@ pub(crate) fn build_path_rules_with_user_tmpfs(
                 max: CONFIG_MAX_PATH_BYTES,
             }));
         }
-        // start が許可表で受けた暗黙の供給済み項目（`binds.accepted_implicit()`）は config の値では載せず、ランタイム自身の
-        // 暗黙のマウントが満たす。ルールも作らず先行マウントも覆わないため、規則は `mounts[]` に無い場合と同じになる
-        // （権利は広がらない。#2347 の A-2・#4718・OCI-4・CORE-5・SEC-1）。`/proc` は `exec::mount_proc` が常に載せ、
-        // ルールを持たない。`/dev` 系は実際に載せる暗黙分（`implicit`）に含まれるときだけ受け、含まれなければ
-        // （`--ipc=host` で載せない `/dev/shm` 等。start の供給と launch の tmpfs 集合の食い違い）衝突として拒否する
-        // （fail-closed。config の項目は載せないため、ルールを作ると載っていないパスへ権利を与える）。
+        // start が許可表で受けた暗黙の供給済み項目（`binds.accepted_implicit()`）は config の値では載せず、
+        // ランタイム自身の暗黙のマウントが満たす。ルールも作らず先行マウントも覆わないため、規則は
+        // `mounts[]` に無い場合と同じになる（権利は広がらない。OCI-4・CORE-5・SEC-1）。`/proc` は `exec::mount_proc`
+        // が常に載せ、ルールを持たない。`/dev` 系は実際に載せる暗黙分（`implicit`）に含まれるときだけ受け、
+        // 含まれなければ（`--ipc=host` で載せない `/dev/shm` 等）衝突として拒否する（fail-closed。config
+        // の項目は載せないため、ルールを作ると載っていないパスへ権利を与える）。
         if !is_user_tmpfs && binds.accepted_implicit().contains(index) {
             let supplied = match ImplicitTarget::of(m) {
                 Some(ImplicitTarget::Proc) => true,
@@ -740,11 +735,11 @@ pub(crate) fn build_path_rules_with_user_tmpfs(
             let p = r.path.as_str();
             p != dest.as_str() && !is_ancestor(dest.as_str(), p)
         });
-        // `/sys` の sysfs はルールを作らない（#2020・SEC-2・CORE-5）。Landlock は祖先の root の権利を子で狭められず、
+        // `/sys` の sysfs はルールを作らない（SEC-2・CORE-5）。Landlock は祖先の root の権利を子で狭められず、
         // 作っても `/sys` の実効の権利は root と同じになる（疑似 FS として書き込みを落としても、書き込み可能な root の
         // 下では `WriteRestrictionShadowed` で拒否されるだけで、sysfs の供給を妨げる）。書き込みの禁止は VFS の裏付け
         // （`exec::mount_sysfs` が載せる ro・事後条件の mountinfo 検証と `readonly_paths` の再帰 ro bind）が担う。
-        // 先行マウントを覆うための `retain` は上で済んでいる。`/sys` 以外の sysfs は従来どおりルールを作る。
+        // 先行マウントを覆うための `retain` は上で済んでいる。`/sys` 以外の sysfs はルールを作る。
         if OciMountKind::of(m) == OciMountKind::Sysfs && dest.as_str() == "/sys" {
             continue;
         }
@@ -805,7 +800,7 @@ pub(crate) fn build_path_rules_with_user_tmpfs(
                     LandlockRuleErrorKind::RightsExceedHandled,
                 ));
             };
-            // 例外は検証済みの `ro` の bind だけ。書き込みの禁止は載せた bind の VFS の ro が担う（#1917）。
+            // 例外は検証済みの `ro` の bind だけ。書き込みの禁止は載せた bind の VFS の ro が担う。
             if verified.is_some_and(|(_, spec)| spec.read_only()) {
                 readonly_binds.push((index, r.path.as_str().to_owned()));
                 shadowed.push(ShadowedRestriction {
@@ -863,7 +858,7 @@ pub(crate) fn build_path_rules_with_user_tmpfs(
     })
 }
 
-/// `rules[i]` が「祖先の書き込み権を VFS の読み取り専用属性で打ち消す」ルールか（#1917）。
+/// `rules[i]` が「祖先の書き込み権を VFS の読み取り専用属性で打ち消す」ルールか。
 ///
 /// 条件は、由来が `Mount` で、自身が `WRITE` を持たず、祖先ルールの和集合が `WRITE` を含むこと。この形のルールは
 /// 生成器が検証済みの `ro` の bind（[`BindMountSet`] の spec と一致）を許容したときだけ作るので、launch の記録から
@@ -900,7 +895,7 @@ pub(crate) fn requires_read_only_mount(rules: &[PathRule], i: usize) -> bool {
         .any(|a| !a.allowed.intersection(AccessFs::WRITE).is_empty())
 }
 
-/// [`build_path_rules`] の `OciConfig` 版の薄いラッパー（暗黙の `/dev` 系を含める。#1657）。
+/// [`build_path_rules`] の `OciConfig` 版の薄いラッパー（暗黙の `/dev` 系を含める）。
 pub fn path_rules_from_config(
     support: &LandlockSupport,
     config: &OciConfig,
@@ -936,8 +931,8 @@ mod tests {
         path_rules_from_config(&s, c).expect("rules")
     }
 
-    /// CORE-5・#1911: bind mount の `ro`/`rw`・`noexec`/`exec` の解釈が `BindMountSet` と一致する。
-    /// `/dev` 配下の宛先は許可リストの 2 つだけ（#4888）でここの対象外。`IOCTL_DEV` 分岐は `/dev` 配下の bind の試験
+    /// CORE-5: bind mount の `ro`/`rw`・`noexec`/`exec` の解釈が `BindMountSet` と一致する。
+    /// `/dev` 配下の宛先は許可リストの 2 つだけでここの対象外。`IOCTL_DEV` 分岐は `/dev` 配下の bind の試験
     /// （`cri2_4888_dev_binds_add_mount_rules_without_narrowing`）が別に照合する。
     #[test]
     fn core5_landlock_bind_interpretation_matches() {
@@ -1251,8 +1246,8 @@ mod tests {
         assert!(rs.shadowed().is_empty());
     }
 
-    /// CORE-5・SEC-2（#2020）: `/sys` の sysfs はルールを作らず、書き込み可能な root でも拒否されない。
-    /// `/sys` 以外の sysfs は従来どおり書き込み可能な root の下で拒否される。
+    /// CORE-5・SEC-2: `/sys` の sysfs はルールを作らず、書き込み可能な root でも拒否されない。
+    /// `/sys` 以外の sysfs は書き込み可能な root の下で拒否される。
     #[test]
     fn core5_sec2_sysfs_at_sys_makes_no_rule() {
         let s = evaluate_abi(6).expect("abi6");
@@ -1279,7 +1274,7 @@ mod tests {
         let rs = build(&c);
         let paths: Vec<_> = rs.rules().iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, ["/", "/data"]);
-        // `/sys` 以外の sysfs は従来どおり（書き込み可能な root の下では拒否）。
+        // `/sys` 以外の sysfs は書き込み可能な root の下では拒否される。
         let c = cfg(
             false,
             json!([{"destination": "/mnt/sys", "type": "sysfs", "options": ["ro"]}]),
@@ -1379,7 +1374,7 @@ mod tests {
         assert_eq!(MAX_LANDLOCK_RULES, 1092);
     }
 
-    /// 検証済みの bind の集合を渡して生成する（本番の launcher と同じ経路。#1917）。
+    /// 検証済みの bind の集合を渡して生成する（本番の launcher と同じ経路）。
     fn build_verified(
         c: &OciConfig,
         implicit: ImplicitDevMounts,
@@ -1389,7 +1384,7 @@ mod tests {
         build_path_rules_with_user_tmpfs(&s, c.root(), c.mounts(), &[], implicit, &binds)
     }
 
-    /// CRI-2・OCI-4・SEC-1・CORE-5（#4888）: `/dev/shm`（ディレクトリ）と `/dev/termination-log`（ファイル）の bind は
+    /// CRI-2・OCI-4・SEC-1・CORE-5: `/dev/shm`（ディレクトリ）と `/dev/termination-log`（ファイル）の bind は
     /// `WithoutShm` の下で `Mount{index}` の規則を足す。Landlock は `/dev` 配下の bind を狭めない（祖先の `/dev` の規則が
     /// 既に読み書きと `IOCTL_DEV` を持つ）。options に `nodev` が無い手書き bundle では bind の規則にも `IOCTL_DEV` が入るが
     /// 祖先と同じで広がらず、SEC-1 は VFS の `nosuid`・`nodev` と識別子の照合が担う。暗黙の `/dev/shm`（`All`）との併用は
@@ -1464,7 +1459,7 @@ mod tests {
         json!([{"destination": "/data", "type": "bind", "source": "/srv/data", "options": opts}])
     }
 
-    /// CORE-5・OCI-4・#1917: 書き込み可能な root の下の検証済みの `ro` の bind を受け、`ReadOnlyBind` で記録する
+    /// CORE-5・OCI-4: 書き込み可能な root の下の検証済みの `ro` の bind を受け、`ReadOnlyBind` で記録する
     /// （ルールは残る。`bind` / `rbind` ・`noexec` の併用、暗黙の `/dev` の有無のどちらでも同じ）。
     #[test]
     fn core5_1917_verified_readonly_bind_is_accepted_under_writable_root() {
@@ -1496,7 +1491,7 @@ mod tests {
         }
     }
 
-    /// CORE-5・#1917: 読み取り専用の root の下では記録も要らない（shadowed は空）。`requires_read_only_mount` は偽。
+    /// CORE-5: 読み取り専用の root の下では記録も要らない（shadowed は空）。`requires_read_only_mount` は偽。
     #[test]
     fn core5_1917_readonly_bind_under_readonly_root_records_nothing() {
         let c = cfg(true, ro_bind(json!(["bind", "ro"])));
@@ -1509,7 +1504,7 @@ mod tests {
         );
     }
 
-    /// CORE-5・#1917: 集合に `index` が無い（空の集合）なら、従来どおり `WriteRestrictionShadowed`。
+    /// CORE-5: 集合に `index` が無い（空の集合）なら `WriteRestrictionShadowed`。
     #[test]
     fn core5_1917_readonly_bind_without_matching_spec_is_refused() {
         let s = evaluate_abi(6).expect("abi6");
@@ -1536,7 +1531,7 @@ mod tests {
         assert_eq!(e.code, ErrorCode::InvalidArgument);
     }
 
-    /// CORE-5・#1917: 宛先が食い違う集合（別の config から作った集合）は `VerifiedBindMismatch`（`Internal`）。
+    /// CORE-5: 宛先が食い違う集合（別の config から作った集合）は `VerifiedBindMismatch`（`Internal`）。
     #[test]
     fn core5_1917_mismatched_verified_set_is_internal_error() {
         let s = evaluate_abi(6).expect("abi6");
@@ -1579,7 +1574,7 @@ mod tests {
         );
     }
 
-    /// CORE-5・#1917: 許容した `ro` の bind の下に書き込み可能なルール（利用者 tmpfs）があれば拒否する。
+    /// CORE-5: 許容した `ro` の bind の下に書き込み可能なルール（利用者 tmpfs）があれば拒否する。
     #[test]
     fn core5_1917_writable_rule_beneath_readonly_bind_is_refused() {
         let s = evaluate_abi(6).expect("abi6");
@@ -1606,7 +1601,7 @@ mod tests {
         assert_eq!(e.kind.as_str(), "writable_beneath_read_only_bind");
     }
 
-    /// CORE-5・#1917: `requires_read_only_mount` の真理値表（読み取り専用の root・Implicit・UserTmpfs・rw の Mount は偽）。
+    /// CORE-5: `requires_read_only_mount` の真理値表（読み取り専用の root・Implicit・UserTmpfs・rw の Mount は偽）。
     #[test]
     fn core5_1917_requires_read_only_mount_truth_table() {
         let c = cfg(false, ro_bind(json!(["bind", "ro"])));
@@ -1635,7 +1630,7 @@ mod tests {
         assert!(!requires_read_only_mount(rs.rules(), 99));
     }
 
-    /// SUP-12・CORE-5(#2625): 利用者 tmpfs は `UserTmpfs` 由来で書き込み可能に載り、`ro` は書き込み可能な root の下でも
+    /// SUP-12・CORE-5: 利用者 tmpfs は `UserTmpfs` 由来で書き込み可能に載り、`ro` は書き込み可能な root の下でも
     /// `WriteRestrictionShadowed` にならずルールを作らない。件数は `mounts[]` と別枠。
     #[test]
     fn sup12_user_tmpfs_rules_are_separate_origin_and_ro_is_skipped() {
@@ -1695,7 +1690,7 @@ mod tests {
         .expect("mounts at limit plus tmpfs");
     }
 
-    /// SUP-12・CORE-5・SEC-2(#2714): 読み取り専用 root では、利用者の rw tmpfs の宛先と暗黙の `/dev` 系だけが
+    /// SUP-12・CORE-5・SEC-2: 読み取り専用 root では、利用者の rw tmpfs の宛先と暗黙の `/dev` 系だけが
     /// 書き込み可能になり、`/` は READ のまま。`ro` の利用者 tmpfs はルールを作らない。
     #[test]
     fn sup12_readonly_root_user_tmpfs_is_the_only_extra_writable_path() {
@@ -1779,7 +1774,7 @@ mod tests {
         );
     }
 
-    /// CORE-5（#1657）: 暗黙分を含めない版は root のみで、上限は暗黙分を含めた値のまま。
+    /// CORE-5: 暗黙分を含めない版は root のみで、上限は暗黙分を含めた値のまま。
     #[test]
     fn core5_build_without_implicit_matches_previous_behavior() {
         let rs = build(&cfg(true, json!([])));
@@ -1788,7 +1783,7 @@ mod tests {
         assert_eq!(MAX_LANDLOCK_RULES, 1092);
     }
 
-    /// CORE-5（#1657）: `mounts[]` が空でも暗黙の `/dev` 系のルールが具体的な権利で付く。
+    /// CORE-5: `mounts[]` が空でも暗黙の `/dev` 系のルールが具体的な権利で付く。
     /// 読み取り専用 root でも `/dev` には書き込みが付く。
     #[test]
     fn core5_implicit_dev_rules_readonly_root() {
@@ -1824,7 +1819,7 @@ mod tests {
         );
     }
 
-    /// CORE-5（#1657）: `IOCTL_DEV` は `/dev`・`/dev/pts` だけ。`/dev2` 等の類似パスや `/dev/shm` には付かない。
+    /// CORE-5: `IOCTL_DEV` は `/dev`・`/dev/pts` だけ。`/dev2` 等の類似パスや `/dev/shm` には付かない。
     #[test]
     fn core5_ioctl_dev_only_on_implicit_dev_and_pts() {
         let rs = build_all(&cfg(
@@ -1843,7 +1838,7 @@ mod tests {
         }
     }
 
-    /// CORE-5・SEC-1（#1657）: 暗黙分に `MAKE_CHAR` / `MAKE_BLOCK` は付かず、handled の部分集合である。
+    /// CORE-5・SEC-1: 暗黙分に `MAKE_CHAR` / `MAKE_BLOCK` は付かず、handled の部分集合である。
     #[test]
     fn core5_implicit_dev_rights_exclude_make_char_block() {
         let rs = build_all(&cfg(true, json!([])));
@@ -1855,7 +1850,7 @@ mod tests {
         }
     }
 
-    /// CORE-5（#1657）: `mounts[]` が暗黙のマウント先と一致したら統合せず拒否する。配下（`/dev/fuse`）は受け付ける。
+    /// CORE-5: `mounts[]` が暗黙のマウント先と一致したら統合せず拒否する。配下（`/dev/fuse`）は受け付ける。
     #[test]
     fn core5_mount_conflicting_with_implicit_dev_is_rejected() {
         let s = evaluate_abi(6).expect("abi6");
@@ -1900,7 +1895,7 @@ mod tests {
         ])
     }
 
-    /// start と同じく既定の起動の供給で暗黙の項目を受け、bind の集合を作る（#4717）。
+    /// start と同じく既定の起動の供給で暗黙の項目を受け、bind の集合を作る。
     fn accepted_binds(c: &OciConfig) -> BindMountSet {
         let supply = crate::oci_runtime::ImplicitSupply::for_launch(
             &crate::oci_runtime::LaunchOptions::try_default().expect("default options"),
@@ -1911,8 +1906,8 @@ mod tests {
         BindMountSet::from_mounts_accepting(c.mounts(), &accepted).expect("binds")
     }
 
-    /// OCI-4・CORE-5・SEC-1（#4718・#2347 の A-2）: start が許可表で受けた暗黙の項目はルールを作らず、規則は
-    /// `mounts[]` が空のときと同一（権利は広がらない）。受けていない同じ項目は従来どおり `ImplicitMountConflict`。
+    /// OCI-4・CORE-5・SEC-1: start が許可表で受けた暗黙の項目はルールを作らず、規則は
+    /// `mounts[]` が空のときと同一（権利は広がらない）。受けていない同じ項目は `ImplicitMountConflict`。
     #[test]
     fn oci4_4718_accepted_implicit_entries_keep_implicit_only_rules() {
         let s = evaluate_abi(6).expect("abi6");
@@ -1943,7 +1938,7 @@ mod tests {
         }
     }
 
-    /// OCI-4・CORE-5・SEC-1（#4718）: 受けた `/dev/shm` でも、実際に載せる暗黙分に無い（`--ipc=host` の
+    /// OCI-4・CORE-5・SEC-1: 受けた `/dev/shm` でも、実際に載せる暗黙分に無い（`--ipc=host` の
     /// `WithoutShm`）なら `ImplicitMountConflict` で拒否する（fail-closed）。
     #[test]
     fn oci4_4718_accepted_shm_without_implicit_shm_is_rejected() {
@@ -1964,7 +1959,7 @@ mod tests {
         );
     }
 
-    /// OCI-4・CORE-5・SEC-1（#4718）: 受けた位置が暗黙の項目でない（別の config から作った集合）なら、読み飛ばさず
+    /// OCI-4・CORE-5・SEC-1: 受けた位置が暗黙の項目でない（別の config から作った集合）なら、読み飛ばさず
     /// `ImplicitMountConflict` で拒否する（fail-closed）。
     #[test]
     fn oci4_4718_accepted_position_of_non_implicit_entry_is_rejected() {
@@ -1989,7 +1984,7 @@ mod tests {
         );
     }
 
-    /// CORE-5（#1657）: 暗黙の `/dev` は書き込みを許すため、その配下の `ro` mount は狭められず拒否する。
+    /// CORE-5: 暗黙の `/dev` は書き込みを許すため、その配下の `ro` mount は狭められず拒否する。
     #[test]
     fn core5_mount_under_implicit_dev_write_restriction_rejected() {
         let s = evaluate_abi(6).expect("abi6");
@@ -2005,7 +2000,7 @@ mod tests {
         assert_eq!(AccessFs::WRITE.bits(), 0x77B2);
     }
 
-    /// CORE-5（#1657）: 件数は `CONFIG_MAX_MOUNTS` 件 + 暗黙分でちょうど上限、1 件超えると拒否する。
+    /// CORE-5: 件数は `CONFIG_MAX_MOUNTS` 件 + 暗黙分でちょうど上限、1 件超えると拒否する。
     #[test]
     fn core5_rule_count_limit_with_implicit() {
         let s = evaluate_abi(6).expect("abi6");

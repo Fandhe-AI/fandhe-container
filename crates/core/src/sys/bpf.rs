@@ -1,40 +1,40 @@
 //! デバイス cgroup 用の `bpf(2)` の薄いラッパー（`BPF_PROG_LOAD`・`BPF_PROG_ATTACH`・`BPF_PROG_QUERY`。
-//! TASK-32 追補・MS-2・#1679・SEC-1・CORE-1・CORE-4。`unsafe` 事前承認の範囲の `sys` 子モジュール）。
+//! TASK-32 追補・MS-2・SEC-1・CORE-1・CORE-4。`unsafe` 事前承認の範囲の `sys` 子モジュール）。
 //!
 //! # 役割と呼び出し文脈
-//! `crate::cgroups` が組み立てた封印済みの命令列（`DeviceProgram`。#1678）を、カーネルへロード
-//! （[`bpf_prog_load_cgroup_device`]）し、コンテナの cgroup に付け（[`bpf_prog_attach_cgroup_device`]）、
-//! 付いたことを問い合わせる（[`bpf_prog_query_cgroup_device`]）低レベル層。`ContainerCgroup` への入口・
-//! 事後検証・rootless 判定・`CgroupError` への写像は `cgroups::device_policy`
-//! （`ContainerCgroup::apply_default_device_policy`。#1680）から結線済み。起動経路は start の連鎖（`cgroups::start_chain`。`ProductionStartDeps::prepare_cgroup`。#1716・#1717）から結線済み。GPU の
-//! `deviceNodes` 追加（TASK-129・#562）は本ラッパーの再利用側で、未結線（REPAIR-3）。
+//! `crate::cgroups` が組み立てた封印済みの命令列（`DeviceProgram`）を、カーネルへロード（[`bpf_prog_load_cgroup_device`]）
+//! し、コンテナの cgroup に付け（[`bpf_prog_attach_cgroup_device`]）、付いたことを問い合わせる
+//! （[`bpf_prog_query_cgroup_device`]）低レベル層。
+//! `ContainerCgroup` への入口・事後検証・rootless 判定・`CgroupError` への写像は `cgroups::device_policy`
+//! （`ContainerCgroup::apply_default_device_policy`）が担い、起動経路は start の連鎖（`cgroups::start_chain`。
+//! `ProductionStartDeps::prepare_cgroup`）から結線済み。GPU の `deviceNodes` 追加（TASK-129・#562）
+//! は本ラッパーの再利用側で、未結線（REPAIR-3）。
 //! `libbpf` 系の依存は使わず `syscall(2)` から直接呼ぶ（フルスクラッチ。dependency-policy）。
 //! コンテナ側の seccomp は `bpf` を拒否する（`DeniedSyscall::Bpf`）ため、cgroup を作る runtime 側の
 //! プロセスで呼ぶ前提で、コンテナの子プロセスからは呼ばない。
 //!
 //! # 一次情報（Linux v6.12 の `kernel/bpf/{syscall,cgroup,log,token}.c`・`kernel/cgroup/cgroup.c`）
-//! - `target_fd` は `O_PATH` の fd でよい。`cgroup_get_from_fd` は `fdget_raw` を使い、cgroup2 の
-//!   ディレクトリでなければ `EBADF` を返す。`ContainerCgroup::as_fd()` の fd をそのまま渡せる
-//! - ロードに要る権限は init user namespace での `CAP_BPF` と `CAP_NET_ADMIN`
-//!   （`CGROUP_DEVICE` は `is_net_admin_prog_type`。どちらも `CAP_SYS_ADMIN` で代替可）。BPF token は
-//!   使わない（`prog_flags = 0`）ため user namespace 内の capability は効かず、rootless では適用できない
-//! - アタッチ自体に capability の検査は無い（`CGROUP_SKB` だけ検査する）。プログラムの fd と cgroup の
-//!   fd を持つことで制限される。問い合わせは `CAP_NET_ADMIN` か `CAP_SYS_ADMIN`（`bpf_net_capable`）
-//! - `BPF_PROG_ATTACH` は cgroup 側がプログラムの参照を持つため、prog fd を閉じても外れず、cgroup の
-//!   解放時に外れる。`BPF_LINK_CREATE` は link の fd を閉じると外れるため使わない（CORE-1。常駐デーモン無し）
-//! - attach flags は 0 に固定する（`BPF_F_ALLOW_OVERRIDE`・`BPF_F_ALLOW_MULTI` を付けない）。祖先が
-//!   flags 0 でプログラムを持つと子孫への attach は `EPERM` になる。つまり子孫（exec 用の `exec-*`）は
-//!   上書きも追加もできない。逆に祖先が既に flags 0 のプログラムを持つ環境では本 attach が `EPERM`
-//!   になる（capability 不足の `EPERM` とは別原因）。同じ cgroup に flags 0 のプログラムが既にあると
-//!   黙って置き換わる（#1680 の入口は、付ける前の問い合わせでプログラム数が 0 でなければ拒否する）。
-//!   祖先が `BPF_F_ALLOW_OVERRIDE` で付けたものは本 attach で実効集合から外れ、`BPF_F_ALLOW_MULTI` の
-//!   ものは残る（`compute_effective_progs`。扱いの方針は `cgroups::device_policy` のモジュール doc）
+//! - `target_fd` は `O_PATH` の fd でよい。`cgroup_get_from_fd` は `fdget_raw` を使い、
+//!   cgroup2 のディレクトリでなければ `EBADF` を返す。`ContainerCgroup::as_fd()` の fd をそのまま渡せる
+//! - ロードに要る権限は init user namespace での `CAP_BPF` と `CAP_NET_ADMIN`（`CGROUP_DEVICE` は `is_net_admin_prog_type`。
+//!   どちらも `CAP_SYS_ADMIN` で代替可）。BPF token は使わない（`prog_flags = 0`）ため user
+//!   namespace 内の capability は効かず、rootless では適用できない
+//! - アタッチ自体に capability の検査は無い（`CGROUP_SKB` だけ検査する）。
+//!   プログラムの fd と cgroup の fd を持つことで制限される。問い合わせは `CAP_NET_ADMIN` か `CAP_SYS_ADMIN`
+//!   （`bpf_net_capable`）
+//! - `BPF_PROG_ATTACH` は cgroup 側がプログラムの参照を持つため、prog fd を閉じても外れず、cgroup の解放時に外れる。
+//!   `BPF_LINK_CREATE` は link の fd を閉じると外れるため使わない（CORE-1。常駐デーモン無し）
+//! - attach flags は 0 に固定する（`BPF_F_ALLOW_OVERRIDE`・`BPF_F_ALLOW_MULTI` を付けない）。祖先が flags 0 で
+//!   プログラムを持つと子孫への attach は `EPERM` になり、子孫（exec 用の `exec-*`）は上書きも追加もできない。
+//!   逆に祖先が既に flags 0 のプログラムを持つ環境では本 attach が `EPERM` になる（capability 不足の `EPERM` とは
+//!   別原因）。同じ cgroup に flags 0 のプログラムが既にあると黙って置き換わるため、入口は付ける前の問い合わせで
+//!   プログラム数が 0 でなければ拒否する。祖先が `BPF_F_ALLOW_OVERRIDE` で付けたものは本 attach で実効集合から外れ、
+//!   `BPF_F_ALLOW_MULTI` のものは残る（`compute_effective_progs`。方針は `cgroups::device_policy` のモジュール doc）
 //! - verifier のログは `log_level != 0` のときだけ書かれ、切り詰められると検証に成功しても `ENOSPC` で
 //!   ロードが失敗する。このため 1 回目はログ無しでロードし、`EINVAL`・`EACCES`（verifier の拒否）のときだけ
 //!   固定上限のバッファ付きで再実行して診断ログを取る
-//! - `RLIMIT_MEMLOCK` は扱わない（Linux 5.11 以降は memcg で数える。本リポの前提は 6.12 以降）
-//! - 属性は渡した `size` だけが複写され、残りはカーネルが 0 で埋める。QUERY は `attach_flags`・
-//!   `prog_cnt` を書き戻す
+//! - `RLIMIT_MEMLOCK` は扱わない（Linux 5.11 以降は memcg で数える。本リポの前提は 6.12 以降）。
+//!   属性は渡した `size` だけが複写され、残りはカーネルが 0 で埋める。QUERY は `attach_flags`・`prog_cnt` を書き戻す
 //!
 //! エラーは `SysError` のまま返し、縮退しない（`ENOSYS`・`EINVAL`・`EPERM` を区別できる）。
 
@@ -60,7 +60,7 @@ pub(crate) const DEVICE_PROG_TYPE: u32 = consts::BPF_PROG_TYPE_CGROUP_DEVICE;
 pub(crate) const DEVICE_ATTACH_TYPE: u32 = consts::BPF_CGROUP_DEVICE;
 
 // 以下の 3 構造体は `libc` 0.2.189 に `union bpf_attr` が無く、`libc` との機械照合の対象外（一次情報は
-// include/uapi/linux/bpf.h・Linux v6.12。理由は `sys.rs` 最上位の `libc_abi` の doc。#1849・#1837）。
+// include/uapi/linux/bpf.h・Linux v6.12。理由は `sys.rs` 最上位の `libc_abi` の doc）。
 // サイズ（72・32・64）とフィールドのオフセットは、本ファイルの試験が uapi の値で固定する。
 
 /// `union bpf_attr` の `BPF_PROG_LOAD` 用の先頭部分（72 バイト）。暗黙のパディングを作らず全バイトを
@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(verifier_log_text(&full).map(|s| s.len()), Some(4095));
     }
 
-    /// SEC-1・TASK-32（#1680）: 試験専用の構築子は ID を先頭から詰め、上限を超える分は切る。
+    /// SEC-1・TASK-32: 試験専用の構築子は ID を先頭から詰め、上限を超える分は切る。
     #[test]
     fn sec1_task32_new_for_test_packs_and_truncates_ids() {
         let q = CgroupDeviceQuery::new_for_test(0, 2, &[42, 43]);

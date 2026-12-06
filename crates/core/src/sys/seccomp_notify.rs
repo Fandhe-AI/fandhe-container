@@ -1,41 +1,39 @@
 //! seccomp の listener fd の取得と、UDS（`SOCK_SEQPACKET`）の `SCM_RIGHTS` での受け渡しの薄いラッパー
-//! （SEC-4・TASK-41 追補・#2024。`unsafe` 事前承認の範囲の `sys` 子モジュール）。
+//! （SEC-4・TASK-41 追補。`unsafe` 事前承認の範囲の `sys` 子モジュール）。
 //!
 //! # 役割と呼び出し文脈
 //!
 //! `crate::exec::seccomp_listener` が、コンテナの PID 1（または exec の worker）で
 //! `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER)` を呼んで listener fd を得て
 //! （[`seccomp_set_filter_new_listener`]）、起動側（supervisor 側のプロセス C）へ socketpair で渡す
-//! （[`send_fd_with_token`] / [`recv_fd_with_creds`]）ために使う。検証の方針（資格情報・fd の種別・
-//! fail-closed）と送信元の照合（pid のみ・信頼の前提・uid を照合しない根拠。#2372）は呼び出し側の
-//! `exec/seccomp_listener.rs`（モジュール doc の「信頼の前提」）が持ち、本モジュールは syscall の薄い安全 API だけを公開する。
+//! （[`send_fd_with_token`] / [`recv_fd_with_creds`]）ために使う。検証の方針（資格情報・fd の種別・fail-closed）と
+//! 送信元の照合（pid のみ・信頼の前提・uid を照合しない根拠）は呼び出し側の `exec/seccomp_listener.rs`
+//! （モジュール doc の「信頼の前提」）が持ち、本モジュールは syscall の薄い安全 API だけを公開する。
 //!
-//! # 一次情報（Linux v6.12 `kernel/seccomp.c`。2026-10-19 に確認）
+//! # 一次情報（Linux v6.12 `kernel/seccomp.c`）
 //!
-//! - `NEW_LISTENER` は BPF の内容（`SECCOMP_RET_USER_NOTIF` を返すか）を調べない。`init_listener` が無条件に
-//!   通知用の状態を作る。通知が生じるのは filter が `USER_NOTIF` を返したときだけ
+//! - `NEW_LISTENER` は BPF の内容（`SECCOMP_RET_USER_NOTIF` を返すか）を調べない。
+//!   `init_listener` が無条件に通知用の状態を作る。通知が生じるのは filter が `USER_NOTIF` を返したときだけ
 //! - listener fd は `get_unused_fd_flags(O_CLOEXEC)` で確保され、syscall の戻り値がその fd 番号
 //! - 祖先の filter が既に listener を持つ場合は `EBUSY`（`has_duplicate_listener`）
-//! - `SO_PASSCRED` が受信側にあると、送信側が `SCM_CREDENTIALS` を付けなくても、カーネルが送信側の
-//!   資格情報（pid は受信側の PID namespace へ変換される）を付ける
+//! - `SO_PASSCRED` が受信側にあると、送信側が `SCM_CREDENTIALS` を付けなくても、カーネルが送信側の資格情報
+//!   （pid は受信側の PID namespace へ変換される）を付ける
 //!
-//! # 受信の fd 数の制限（SEC-4・REPAIR-5・#2372・#2498。Linux v6.12 `include/net/scm.h`・`net/core/scm.c`・`net/unix/af_unix.c`）
+//! # 受信の fd 数の制限（SEC-4・REPAIR-5）
 //!
-//! 版はタグ v6.12（commit `adc218676eef25575469234709c2d87185ca223a`）、行は 2026-10-26 に原文で確認したもの。
+//! 出典は Linux v6.12（commit `adc218676eef25575469234709c2d87185ca223a`）の `include/net/scm.h`・`net/core/scm.c`・`net/unix/af_unix.c`。
 //!
-//! - `SO_PASSCRED` の受信では `SCM_CREDENTIALS` が先、`SCM_RIGHTS` が後に制御バッファへ書かれる
-//!   （`scm.h` の `__scm_recv_common` L172–200: `put_cmsg` → `scm_passec` → `scm_detach_fds`）。
-//!   送信元の pid は送信時に `scm_set_cred`（`scm.h` L69–74）が `pid_vnr` で変換して持ち、uid / gid は受信時に
-//!   `from_kuid_munged` / `from_kgid_munged` で受信側の user namespace へ写される
-//! - `scm_detach_fds`（`scm.c` L320–370）は `fdmax = min(scm_max_fds, fd 数)`（`scm_max_fds` は L313 で
-//!   `(msg_controllen - sizeof(cmsghdr)) / sizeof(int)`）本だけ受信側に割り当て、入らない fd は割り当てずに解放して
-//!   `MSG_CTRUNC` を立てる（L361–362）
-//! - `SO_PASSSEC`・`SO_PASSPIDFD` は設定しないため他の cmsg は付かない。制御バッファ（`CONTROL_CAP`）は
-//!   `MAX_RECV_FDS` 本＋資格情報ちょうどの容量にし、超過は実際に `MSG_CTRUNC` になる（試験で固定する）
-//! - 受信は `MSG_DONTWAIT`。`unix_seqpacket_recvmsg` は `__unix_dgram_recvmsg`（`af_unix.c` L2414）へ進み、
-//!   `sock_rcvtimeo(sk, flags & MSG_DONTWAIT)` が待ち時間 0（L2429）になって、待機中メッセージ無しは `EAGAIN` のまま
-//!   戻る。poll を省いても無期限に待たない。`SOCK_SEQPACKET` で `EAGAIN` かつ `RCV_SHUTDOWN`（相手が閉じた）の
-//!   ときだけ `err = 0`（EOF。受信長 0）になる（L2453–2457）。`ReceiveFailure::SenderClosed` の根拠
+//! - `SO_PASSCRED` の受信では `SCM_CREDENTIALS` が先、`SCM_RIGHTS` が後に制御バッファへ書かれる（`__scm_recv_common`:
+//!   `put_cmsg` → `scm_passec` → `scm_detach_fds`）。送信元の pid は送信時に `scm_set_cred` が `pid_vnr` で変換して持ち、uid /
+//!   gid は受信時に `from_kuid_munged` / `from_kgid_munged` で受信側の user namespace へ写される
+//! - `scm_detach_fds` は `fdmax = min(scm_max_fds, fd 数)`（`scm_max_fds` は `(msg_controllen - sizeof(cmsghdr)) / sizeof(int)`）
+//!   本だけ受信側に割り当て、入らない fd は割り当てずに解放して `MSG_CTRUNC` を立てる
+//! - `SO_PASSSEC`・`SO_PASSPIDFD` は設定しないため他の cmsg は付かない。制御バッファ（`CONTROL_CAP`）
+//!   は `MAX_RECV_FDS` 本＋資格情報ちょうどの容量にし、超過は実際に `MSG_CTRUNC` になる（試験で固定する）
+//! - 受信は `MSG_DONTWAIT`。`unix_seqpacket_recvmsg` は `__unix_dgram_recvmsg` へ進み、
+//!   `sock_rcvtimeo(sk, flags & MSG_DONTWAIT)` が待ち時間 0 になって、待機中メッセージ無しは `EAGAIN` のまま戻る。
+//!   poll を省いても無期限に待たない。`SOCK_SEQPACKET` で `EAGAIN` かつ `RCV_SHUTDOWN`（相手が閉じた）
+//!   のときだけ `err = 0`（EOF。受信長 0）になる。`ReceiveFailure::SenderClosed` の根拠
 //!
 //! `SO_PEERCRED` は socketpair では作成者（呼び出し元自身）を両端で返し検証の意味が無いため使わない。
 
@@ -58,8 +56,8 @@ const SYS_SECCOMP: ArchSysNo = ArchSysNo::new(277);
 )))]
 const SYS_SECCOMP: ArchSysNo = ArchSysNo::UNSUPPORTED;
 
-/// `SYS_SECCOMP` を `libc` 0.2.189 の `SYS_seccomp` と `const` 評価で照合する（#1847・#1837・#1318・
-/// MVM-4・REPAIR-7・REPAIR-12）。`sys.rs` の `consts` の照合と同じ方式（`get` + `raw` のみ使用、`unsafe` なし）。
+/// `SYS_SECCOMP` を `libc` 0.2.189 の `SYS_seccomp` と `const` 評価で照合する（MVM-4・REPAIR-7・REPAIR-12）。
+/// `sys.rs` の `consts` の照合と同じ方式（`get` + `raw` のみ使用、`unsafe` なし）。
 /// 対応外 arch は `ArchSysNo::UNSUPPORTED` で番号が無く対象外。食い違いは試験側を合わせない。
 #[cfg(all(
     test,
@@ -79,10 +77,10 @@ mod libc_abi {
 
     const _: () = assert!(nr(SYS_SECCOMP) == libc::SYS_seccomp);
 
-    // 番号以外の定数の照合（#1848）。型は `libc_const_eq!` の引数で明記する（`sys.rs` の同名マクロ）。
+    // 番号以外の定数の照合。型は `libc_const_eq!` の引数で明記する（`sys.rs` の同名マクロ）。
     // 名前が `libc` と違う対応: `ENOENT_ERRNO` = `ENOENT`、`EPERM_ERRNO` = `EPERM`。
     // `SECCOMP_IOCTL_NOTIF_*` は `libc` が `_IOWR::<seccomp_notif>` 等で組み立てるため、一致すれば構造体の大きさ
-    // （80・24・8）も間接的に一致する。構造体のレイアウトは下の「構造体と関数の型」（#1849）が個別に照合する。
+    // （80・24・8）も間接的に一致する。構造体のレイアウトは下の「構造体と関数の型」が個別に照合する。
     // 対象外: `SECCOMP_IOC_MAGIC`・`IOC_READ`・`IOC_WRITE`（`libc` で非公開。ioctl の値の照合に含まれる）、
     // `MAX_RECV_FDS`・`MAX_PAYLOAD`・`CMSG_HDR_LEN`・`UCRED_LEN`・`CONTROL_CAP`・`SEND_MAX_FDS`・
     // `SEND_EINTR_ATTEMPTS`（本実装の内部の上限・派生値で、カーネル ABI の値でない）。
@@ -119,7 +117,7 @@ mod libc_abi {
         libc_musl_ioctl_eq!(SECCOMP_IOCTL_NOTIF_ID_VALID);
     };
 
-    // ---- 構造体と `extern "C"` 関数の型（#1849・#1837） ----
+    // ---- 構造体と `extern "C"` 関数の型 ----
     // 構造体は `size_of`・`align_of`・フィールドのオフセット（`libc` のフィールドが pub のもの）を、関数は同じ
     // 関数ポインタ型への代入で照合する。関数は呼ばず `unsafe` を使わない。食い違いは宣言を直す別 issue とし、
     // 試験側を合わせない。
@@ -242,7 +240,7 @@ const MSG_NOSIGNAL: i32 = 0x4000;
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 
 /// 受信で受け取る fd の上限。これを超える分はカーネルが受信側に割り当てずに閉じ、`MSG_CTRUNC` を立てる
-/// （制御バッファの容量 `CONTROL_CAP` がこの本数ちょうどを保証する。SEC-4・#2372）。
+/// （制御バッファの容量 `CONTROL_CAP` がこの本数ちょうどを保証する。SEC-4）。
 pub(crate) const MAX_RECV_FDS: usize = 4;
 /// 受信する本文の最大バイト数。
 const MAX_PAYLOAD: usize = 8;
@@ -290,12 +288,12 @@ const UCRED_LEN: usize = core::mem::size_of::<Ucred>();
 ///
 /// `len + 7` は桁あふれを検査しない。使ってよいのは定数か上限つきの小さな値
 /// （`cmsg_space` の引数・`CONTROL_CAP` の計算）だけで、カーネル由来の `cmsg_len` の
-/// 解析には [`checked_cmsg_align`] を使う（#4534・#4521・SEC-1）。
+/// 解析には [`checked_cmsg_align`] を使う（SEC-1）。
 const fn cmsg_align(len: usize) -> usize {
     (len + 7) & !7
 }
 
-/// `cmsg_align` の checked 版。外部入力（カーネルの `cmsg_len`）の次オフセット計算用（#4534・SEC-1・REPAIR-5）。
+/// `cmsg_align` の checked 版。外部入力（カーネルの `cmsg_len`）の次オフセット計算用（SEC-1・REPAIR-5）。
 const fn checked_cmsg_align(len: usize) -> Option<usize> {
     match len.checked_add(7) {
         Some(v) => Some(v & !7),
@@ -467,7 +465,7 @@ pub(crate) fn send_fd_with_token(
 
 /// [`send_fd_with_token`] の本体。`1..=SEND_MAX_FDS` 本を 1 つの `SCM_RIGHTS` で送る（範囲外は `EINVAL`）。
 /// 本番の入口は 1 本送りの [`send_fd_with_token`] と、netns 同期点の 2 本送り（pasta 構成の netns と user namespace を
-/// この順で渡す。NET-9・CORE-6・#1939）。複数本は受信側の上限の試験（#2372）にも使う。
+/// この順で渡す。NET-9・CORE-6）。複数本は受信側の上限の試験にも使う。
 pub(crate) fn send_fds_with_token(
     sock: BorrowedFd<'_>,
     token: u8,
@@ -597,14 +595,14 @@ fn parse_control_into(
             }
         }
         // `clen` は直前の `buf.get(..)` で受信バッファ長以下と確認済みで桁あふれしないが、
-        // カーネル由来の外部入力のため整列も checked で行う（#4534・SEC-1・REPAIR-5）。
+        // カーネル由来の外部入力のため整列も checked で行う（SEC-1・REPAIR-5）。
         off = off.checked_add(checked_cmsg_align(clen)?)?;
     }
     Some(())
 }
 
 /// 1 通を受信する（`MSG_CMSG_CLOEXEC | MSG_DONTWAIT`）。呼び出し前に poll で読み取り可能を確認する前提だが、
-/// 待機中のメッセージが無ければ待たずに `Os(EAGAIN)` を返す（多重防御。REPAIR-5・#2372）。
+/// 待機中のメッセージが無ければ待たずに `Os(EAGAIN)` を返す（多重防御。REPAIR-5）。
 /// 受け取った fd はすべて `OwnedFd` で所有するため、呼び出し側が拒否して値を捨てれば確実に閉じる。
 /// 制御データの形式違反は、拾えた fd を閉じてから `EINVAL` を返す。
 pub(crate) fn recv_fd_with_creds(sock: BorrowedFd<'_>) -> Result<ReceivedFd, SysError> {
@@ -678,9 +676,9 @@ pub(crate) fn recv_nowait(sock: BorrowedFd<'_>, buf: &mut [u8]) -> Result<usize,
     usize::try_from(n).map_err(|_| last_error())
 }
 
-// ---- 通知の受信・応答（SEC-4・#2025）----
+// ---- 通知の受信・応答（SEC-4）----
 //
-// 一次情報（Linux v6.12 `include/uapi/linux/seccomp.h`・`kernel/seccomp.c`。2026-10-19 に確認）:
+// 一次情報（Linux v6.12 `include/uapi/linux/seccomp.h`・`kernel/seccomp.c`）:
 // - 構造体: `seccomp_data`（64 B）・`seccomp_notif`（80 B: id u64・pid u32・flags u32・data）・
 //   `seccomp_notif_resp`（24 B: id u64・val s64・error s32・flags u32）
 // - ioctl: `RECV = _IOWR('!', 0, seccomp_notif)`・`SEND = _IOWR('!', 1, seccomp_notif_resp)`・
@@ -690,7 +688,8 @@ pub(crate) fn recv_nowait(sock: BorrowedFd<'_>, buf: &mut [u8]) -> Result<usize,
 // - `SEND` は `ENOENT`（対象が既に消えた）・`EINPROGRESS`（応答済み）を返す。`ID_VALID` は `RECV` 済み（SENT 状態）の
 //   通知が存在するとき 0、無ければ `ENOENT`
 // - poll: 未処理の通知があれば `EPOLLIN`、filter の利用者が 0 なら `EPOLLHUP`
-// 本節の定数のうち `libc` に対応物があるものは `libc_abi`（#1847・#1848）で `libc` と `const` 評価で照合し、`tests` でも上記 uapi 値を照合する。
+// 本節の定数のうち `libc` に対応物があるものは `libc_abi` で `libc` と `const` 評価で照合し、
+// `tests` でも上記 uapi 値を照合する。
 // `SECCOMP_USER_NOTIF_FLAG_CONTINUE` は引数を許可判断に使うと TOCTOU になるため、定数も宣言しない。
 
 const SECCOMP_IOC_MAGIC: u64 = b'!' as u64;
@@ -995,7 +994,7 @@ mod tests {
         assert!(!parse_control(&short, 16).well_formed);
     }
 
-    /// checked 版の整列が桁あふれで `None` になり、通常値では `cmsg_align` と一致する（#4534・SEC-1・REPAIR-5）。
+    /// checked 版の整列が桁あふれで `None` になり、通常値では `cmsg_align` と一致する（SEC-1・REPAIR-5）。
     /// parse 経路は上流の範囲検査で先に止まるため、整列の checked 化は関数単体で照合する。
     #[test]
     fn sec1_repair5_4534_checked_cmsg_align_and_huge_len() {
@@ -1072,7 +1071,7 @@ mod tests {
         rc == 1 && (&*r).read(&mut b).unwrap() == 0
     }
 
-    /// SEC-4・REPAIR-5（#2372）: `MAX_RECV_FDS` 本ちょうどと資格情報は切り詰められずに届く。
+    /// SEC-4・REPAIR-5: `MAX_RECV_FDS` 本ちょうどと資格情報は切り詰められずに届く。
     #[test]
     fn sec4_2372_control_buffer_holds_exactly_max_fds_and_creds() {
         let (a, b) = unix_seqpacket_pair().unwrap();
@@ -1089,7 +1088,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・REPAIR-5（#2372）: 上限超過の fd は切り詰められ、超過分は受信側に漏れず閉じられる。
+    /// SEC-4・REPAIR-5: 上限超過の fd は切り詰められ、超過分は受信側に漏れず閉じられる。
     #[test]
     fn sec4_2372_excess_fds_are_truncated_and_released() {
         let (a, b) = unix_seqpacket_pair().unwrap();
@@ -1107,7 +1106,7 @@ mod tests {
         assert!(reader_hits_eof(&r), "an excess fd leaked to the receiver");
     }
 
-    /// SEC-4・REPAIR-5（#2372）: 空の socket でも `recv_fd_with_creds` は待たずに `EAGAIN` を返す。
+    /// SEC-4・REPAIR-5: 空の socket でも `recv_fd_with_creds` は待たずに `EAGAIN` を返す。
     #[test]
     fn sec4_2372_recv_does_not_block_on_empty_socket() {
         let (a, b) = unix_seqpacket_pair().unwrap();
@@ -1138,7 +1137,7 @@ mod tests {
         );
     }
 
-    /// SEC-4（#2025）: 通知まわりの構造体と ioctl 番号は uapi と一致する（出典: include/uapi/linux/seccomp.h v6.12）。
+    /// SEC-4: 通知まわりの構造体と ioctl 番号は uapi と一致する（出典: include/uapi/linux/seccomp.h v6.12）。
     #[test]
     fn sec4_2025_notif_layouts_and_ioctl_numbers_match_uapi() {
         assert_eq!(core::mem::size_of::<SeccompData>(), 64);

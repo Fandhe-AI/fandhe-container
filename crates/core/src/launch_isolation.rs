@@ -1,38 +1,39 @@
 //! launch 時に確定した分離の記録（コンテナの `/` の同一性と適用した Landlock ルール。
-//! SUP-6・CORE-5・SEC-1・TASK-163 追補・#1468）。
+//! SUP-6・CORE-5・SEC-1・TASK-163 追補）。
 //!
 //! # 役割と呼び出し文脈
 //!
-//! launch（本番 launcher。結線済み・#2007）が pivot 後の `/` の識別子と、実際に適用する Landlock ruleset を 1 つの
+//! launch（本番 launcher）が pivot 後の `/` の識別子と、実際に適用する Landlock ruleset を 1 つの
 //! [`LaunchIsolationRecord`] にまとめ、`CreateStateRequest::with_launch_isolation` /
-//! `UpdateStateRequest::with_launch_isolation`（トレイト契約 12）で `state.json` へ残す。exec
-//! （`exec/reapply.rs`。supervisor の `identify_pid1` が記録を取り出して渡す）は、この記録だけを根拠に
-//! 「参加後の `/` が launch のコンテナの `/` か」を照合し、「記録と同じ Landlock ルール」を適用する。
-//! `config.json` は launch の後に変わりうるため、exec の根拠にしない。
+//! `UpdateStateRequest::with_launch_isolation`（トレイト契約 12）で `state.json` へ残す。
+//! exec（`exec/reapply.rs`）は、この記録だけを根拠に「参加後の `/` が launch のコンテナの `/` か」を
+//! 照合し、「記録と同じ Landlock ルール」を適用する。`config.json` は launch の後に変わりうるため、
+//! exec の根拠にしない。
 //!
 //! 記録の型は `state_store`（3 OS で公開される `traits`）に載るため OS 非依存の素の型で持つ。Linux 限定の
 //! ruleset との相互変換だけを `cfg(target_os = "linux")` で局所化する（CLI-1）。
 //!
 //! # 契約
 //!
-//! - 構築は検証つきの [`RecordedLandlock::new`] だけ（件数・ビット範囲・先頭が rootfs・重複なし）。
-//!   `state.json` から読み戻した値も同じ関数で組み直す（untrusted。破損は呼び出し側が `Internal` にする）
-//! - ルールの対象は [`RecordedTarget`] で、パスと由来が食い違う値を表現できない（REPAIR-2）
-//! - [`Debug`](std::fmt::Debug) はルールの件数だけを出し、パス・識別子の値を載せない
+//! - 構築は検証つきの [`RecordedLandlock::new`] だけ（件数・ビット範囲・先頭が rootfs・重複なし）。`state.json`
+//!   から読み戻した値も同じ関数で組み直す（untrusted。破損は呼び出し側が `Internal` にする）
+//! - ルールの対象は [`RecordedTarget`] で、パスと由来が食い違う値を表現できない（REPAIR-2）。[`Debug`](std::fmt::Debug)
+//!   はルールの件数だけを出し、パス・識別子の値を載せない
 //! - Mount 由来のルール（暗黙の `/dev` 系・bind・利用者 tmpfs）の対象ごとの識別子（[`RecordedMountIdentity`]。
 //!   `mnt_id`・`st_dev`・`st_ino`・`read_only`）は、launch の子が pivot 前段の直後に状態 pipe で親へ返し、
-//!   launcher が [`RecordedLandlock::with_mount_identities`] で添える（SEC-1・SEC-4・#3201）。exec の再適用は
+//!   launcher が [`RecordedLandlock::with_mount_identities`] で添える（SEC-1・SEC-4）。exec の再適用は
 //!   これと適用時の観測を照合し、重ねられたマウントを検出する。識別子の無い旧記録
 //!   （[`RecordedMountIdentities::Absent`]）の exec は拒否する（fail-closed）。記録は「全 Mount 由来のルールに
 //!   あるか、全く無いか」のどちらかしか表現できない（REPAIR-2）
 //!
-//! # 書き込みの経路と残る範囲（REPAIR-3）
+//! # 書き込みの経路（REPAIR-3）
 //!
-//! - 本番 launcher は `StagePipeline::with_landlock` へ渡す ruleset そのものと、pin 済みの rootfs fd の fstat から
-//!   記録を作り、`LaunchedProcess::launch_isolation` で返す。start が Running の更新と同じ 1 回の `update` で書き、
-//!   supervisor の restart が Running(新 pid) の更新で置き換える（#2007）。作れなければ fork 前に launch が失敗する
-//! - 再 launch したハンドルが記録を持たない（偽の launcher のみ）場合は、契約 12 に従い前の記録を消す（#2238。以後の exec は記録が無く拒否される）
-//! - 本番 launcher による restart の再 launch は、supervisor が単一スレッドにしてから行う（#2043）
+//! 本番 launcher は `StagePipeline::with_landlock` へ渡す ruleset そのものと pin 済みの rootfs fd の fstat から
+//! 記録を作り、`LaunchedProcess::launch_isolation` で返す。start が Running の更新と同じ 1 回の `update` で書き、
+//! supervisor の restart が Running(新 pid) の更新で置き換える。作れなければ fork 前に launch が失敗する。
+//! 再 launch したハンドルが記録を持たない（偽の launcher のみ）場合は契約 12 に従い前の記録を消し、
+//! 以後の exec は記録が無く拒否される。本番 launcher による restart の再 launch は、supervisor が
+//! 単一スレッドにしてから行う。
 
 use std::fmt;
 
@@ -123,7 +124,7 @@ pub enum RecordedTarget {
         /// `mounts` 内の位置。
         index: usize,
     },
-    /// 利用者指定の tmpfs（`--tmpfs`。SUP-12・CORE-5・#2625）。
+    /// 利用者指定の tmpfs（`--tmpfs`。SUP-12・CORE-5）。
     Tmpfs {
         /// 検証済みのコンテナ内マウント先。
         destination: MountDestination,
@@ -150,7 +151,7 @@ impl RecordedTarget {
     }
 }
 
-/// Mount 由来のルールの対象の launch 時の識別子（SEC-1・SEC-4・#3201）。
+/// Mount 由来のルールの対象の launch 時の識別子（SEC-1・SEC-4）。
 ///
 /// launch の子が各段の成功直後に採った `mnt_id`・`(st_dev, st_ino)` と、マウントが読み取り専用か。
 /// exec の再適用が適用時の観測と照合する。構築は [`Self::new`] だけ（`mnt_id` 0 は無効）。
@@ -259,10 +260,10 @@ impl RecordedRule {
     }
 }
 
-/// カーネル監査のログ制御フラグを渡せる最小の Landlock ABI（ABI 7。OS 非依存の定義。`crate::landlock` が再利用する。SEC-4・#2026）。
+/// カーネル監査のログ制御フラグを渡せる最小の Landlock ABI（ABI 7。OS 非依存の定義。`crate::landlock` が再利用する。SEC-4）。
 pub const MIN_LANDLOCK_AUDIT_ABI: u32 = 7;
 
-/// launch が Landlock の拒否をカーネル監査へ残す要求をしたかの記録（OS 非依存の語彙。SEC-4・#2026）。
+/// launch が Landlock の拒否をカーネル監査へ残す要求をしたかの記録（OS 非依存の語彙。SEC-4）。
 ///
 /// `crate::landlock::LandlockAuditMode` の写し。ワークロードの拒否の記録はカーネル監査（読み手は外部）で、
 /// この値は「要求したか・縮退したか」を `state.json` に残すだけである。
@@ -282,7 +283,7 @@ pub enum RecordedLandlockAudit {
 }
 
 impl RecordedLandlockAudit {
-    /// 永続化して読み戻せる値かを検証する（`state.json` の読み出し側の規則と同一。SEC-4・#2026）。
+    /// 永続化して読み戻せる値かを検証する（`state.json` の読み出し側の規則と同一。SEC-4）。
     ///
     /// `Unavailable` は縮退の記録なので、`detected_abi` は 1 以上かつ [`MIN_LANDLOCK_AUDIT_ABI`] 未満に限る
     /// （0 は ABI を検出できていない値、要求 ABI 以上は縮退していない値で、どちらも矛盾する）。
@@ -313,7 +314,7 @@ impl RecordedLandlock {
     ///
     /// 拒否: ルールが空・[`MAX_RECORDED_RULES`] 超過 / `handled` が空・既知のビット外 / `allowed` が `handled` の
     /// 外 / 先頭が rootfs でない・rootfs が重複 / 同じパスの重複 / マウント位置が `mounts` の上限以上 /
-    /// rootfs に識別子がある・Mount 由来のルールの一部だけに識別子がある（全部か全く無いかのどちらか。#3201）。
+    /// rootfs に識別子がある・Mount 由来のルールの一部だけに識別子がある（全部か全く無いかのどちらか）。
     pub fn new(handled: u64, rules: Vec<RecordedRule>) -> Result<Self, LaunchIsolationError> {
         let err = LaunchIsolationError;
         if rules.is_empty() || rules.len() > MAX_RECORDED_RULES {
@@ -360,7 +361,7 @@ impl RecordedLandlock {
         })
     }
 
-    /// カーネル監査の要求の記録を添える（SEC-4・#2026）。
+    /// カーネル監査の要求の記録を添える（SEC-4）。
     ///
     /// [`RecordedLandlockAudit::validate`] を通らない値（`Unavailable` の ABI が 0、または要求 ABI
     /// [`MIN_LANDLOCK_AUDIT_ABI`] 以上）は拒否する。保存できても `state.json` から読み戻せない値を作らないため
@@ -379,7 +380,7 @@ impl RecordedLandlock {
         self.audit
     }
 
-    /// Mount 由来のルールの位置（`rules()` 内の添字）を昇順で返す（識別子の報告・期待列の共通の定義。#3201）。
+    /// Mount 由来のルールの位置（`rules()` 内の添字）を昇順で返す（識別子の報告・期待列の共通の定義）。
     pub fn mount_rule_positions(&self) -> Vec<usize> {
         self.rules
             .iter()
@@ -389,7 +390,7 @@ impl RecordedLandlock {
             .collect()
     }
 
-    /// Mount 由来のルールへ launch 時の識別子を添える（SEC-1・SEC-4・#3201）。
+    /// Mount 由来のルールへ launch 時の識別子を添える（SEC-1・SEC-4）。
     ///
     /// `entries` は `(rules() 内の位置, 識別子)` で、位置は昇順・重複なし・Mount 由来のルールだけ、かつ
     /// Mount 由来の全ルールを過不足なく覆うこと（Mount 由来が 0 件なら空）。満たさなければ拒否する。
@@ -444,7 +445,7 @@ impl fmt::Debug for RecordedLandlock {
     }
 }
 
-/// launch が評価した監査の網羅の記録（SEC-4・#2027。OS 非依存の語彙）。
+/// launch が評価した監査の網羅の記録（SEC-4。OS 非依存の語彙）。
 ///
 /// 方針と、カーネル監査頼みの 2 層の状態を残す。`inspect` の `auditCoverage` と `state.json` の
 /// `launchIsolation.auditCoverage` の元になる。`Requested` は「要求した」だけで「記録された」ではない
@@ -463,7 +464,7 @@ pub enum RecordedAuditCoverage {
     },
 }
 
-/// 縮退の監査記録（層 `audit_coverage`）の書き込み結果の記録（SEC-4・REPAIR-4・#2468。OS 非依存の語彙）。
+/// 縮退の監査記録（層 `audit_coverage`）の書き込み結果の記録（SEC-4・REPAIR-4。OS 非依存の語彙）。
 ///
 /// launcher が記録先へ書けなかった事実を起動結果に載せ、supervisor が `@supervisor-logs` へ固定の 1 行として
 /// 出し直す元になる。`NotFailed` は「失敗を観測していない」だけで、「記録された」ことの保証ではない
@@ -486,7 +487,7 @@ impl AuditCoverageRecordOutcome {
         }
     }
 
-    /// `inspect` の `auditCoverage.record` の固定語彙（SEC-4・REPAIR-4・#2601）。失敗したときだけ `Some("failed")`。
+    /// `inspect` の `auditCoverage.record` の固定語彙（SEC-4・REPAIR-4）。失敗したときだけ `Some("failed")`。
     /// `None` は「失敗を観測していない」で、「記録された」ことの保証ではない。
     pub fn as_str(self) -> Option<&'static str> {
         match self {
@@ -497,10 +498,10 @@ impl AuditCoverageRecordOutcome {
 }
 
 /// 記録できる ID 写像の範囲（行）数の上限（uid・gid それぞれ。`rootless::MAX_EXTENTS` と同じ値。Linux では単体テストで
-/// 一致を照合する。CORE-6・#2388）。
+/// 一致を照合する。CORE-6）。
 pub const MAX_RECORDED_ID_EXTENTS: usize = 340;
 
-/// launch が選んだ ID 写像のモデル（`inspect` の `idMapping.model` の語彙。CORE-6・SEC-5・REPAIR-4・#2388）。
+/// launch が選んだ ID 写像のモデル（`inspect` の `idMapping.model` の語彙。CORE-6・SEC-5・REPAIR-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecordedIdModel {
@@ -540,7 +541,7 @@ pub struct RecordedIdExtent {
     pub size: u32,
 }
 
-/// launch が実際に使った ID 写像の記録（モデルと uid・gid の範囲。CORE-6・SEC-5・REPAIR-4・#2388）。
+/// launch が実際に使った ID 写像の記録（モデルと uid・gid の範囲。CORE-6・SEC-5・REPAIR-4）。
 ///
 /// 構築は検証つきの [`Self::new`] だけ。`state.json` から読み戻した値も同じ関数で組み直す（untrusted）。
 /// 観測専用で、モデルの選択や権限判断には使わない。
@@ -678,7 +679,7 @@ impl LaunchIsolationRecord {
     }
 
     /// pod の pid namespace へ参加して起動したとき、launch で固定した pod の pid ns の素性 `(st_dev, st_ino)` を添える
-    /// （CRI-2・CORE-3・SEC-1・#4812・#4813）。exec・healthcheck の対象の固定（`exec::Pid1Target`）は、添えられていれば
+    /// （CRI-2・CORE-3・SEC-1）。exec・healthcheck の対象の固定（`exec::Pid1Target`）は、添えられていれば
     /// launch pidfd の経路でだけ、対象の pid ns がこの素性と一致することを PID 1 の代わりに求め、記録 pid から開く縮退経路を
     /// 拒否する。添えなければ `None`（自分の pid ns の PID 1。旧記録も同じ扱い）。
     #[must_use]
@@ -693,7 +694,7 @@ impl LaunchIsolationRecord {
     }
 
     /// launch が実際に適用した `root.readonly` の実効値(config と `--read-only` の OR。mount の RDONLY・Landlock の
-    /// root 規則と同じ値。CLI-1・SUP-12・CORE-5・#2828)を添える。添えなければ `None`(旧記録。推測しない)。
+    /// root 規則と同じ値。CLI-1・SUP-12・CORE-5)を添える。添えなければ `None`(旧記録。推測しない)。
     #[must_use]
     pub fn with_root_readonly(mut self, root_readonly: bool) -> Self {
         self.root_readonly = Some(root_readonly);
@@ -705,7 +706,7 @@ impl LaunchIsolationRecord {
         self.root_readonly
     }
 
-    /// launch が適用した capability の許可集合を添える（SEC-1・CRI-2・#2666）。exec の再適用がこの集合を使い、
+    /// launch が適用した capability の許可集合を添える（SEC-1・CRI-2）。exec の再適用がこの集合を使い、
     /// launch より広い集合では動かさない。添えなければ `None`（導入前の launch は必ず OCI 既定集合で起動したため、
     /// exec は `None` を OCI 既定集合として扱う）。
     #[must_use]
@@ -719,7 +720,7 @@ impl LaunchIsolationRecord {
         self.capabilities
     }
 
-    /// launch が使った ID 写像の記録を添える（CORE-6・#2388）。添えなければ `None`（旧記録と同じ。「single」とは推測しない）。
+    /// launch が使った ID 写像の記録を添える（CORE-6）。添えなければ `None`（旧記録と同じ。「single」とは推測しない）。
     #[must_use]
     pub fn with_id_mapping(mut self, mapping: RecordedIdMapping) -> Self {
         self.id_mapping = Some(mapping);
@@ -731,7 +732,7 @@ impl LaunchIsolationRecord {
         self.id_mapping.as_ref()
     }
 
-    /// 監査の網羅の評価結果を添える（SEC-4・#2027）。添えなければ [`RecordedAuditCoverage::NotRecorded`]。
+    /// 監査の網羅の評価結果を添える（SEC-4）。添えなければ [`RecordedAuditCoverage::NotRecorded`]。
     #[must_use]
     pub fn with_audit_coverage(
         mut self,
@@ -749,7 +750,7 @@ impl LaunchIsolationRecord {
         self.audit_coverage
     }
 
-    /// 縮退の監査記録を書けなかった事実を添える（SEC-4・REPAIR-4・#2468）。
+    /// 縮退の監査記録を書けなかった事実を添える（SEC-4・REPAIR-4）。
     ///
     /// 縮退を評価済み（`Evaluated` かつ縮退あり）の記録にだけ付けられる。縮退が無い記録に「記録の失敗」を
     /// 持たせる矛盾した値は作れない（REPAIR-2）。
@@ -780,7 +781,7 @@ impl LaunchIsolationRecord {
         &self.landlock
     }
 
-    /// launch の子が返した Mount 由来のルールの識別子を添える（SEC-1・SEC-4・#3201。検証は
+    /// launch の子が返した Mount 由来のルールの識別子を添える（SEC-1・SEC-4。検証は
     /// [`RecordedLandlock::with_mount_identities`]）。起動後（PID 1 が識別子を返した後）に launcher が呼ぶ。
     pub fn with_mount_identities(
         mut self,
@@ -815,7 +816,7 @@ mod linux {
     };
     use crate::rootless::IdMapSet;
 
-    /// 検証済みの写像集合を記録用の行へ写す（CORE-6・#2388。launcher が記録を作るときに使う）。
+    /// 検証済みの写像集合を記録用の行へ写す（CORE-6。launcher が記録を作るときに使う）。
     pub(crate) fn id_extents_of(set: &IdMapSet) -> Vec<RecordedIdExtent> {
         set.entries()
             .iter()
@@ -828,7 +829,7 @@ mod linux {
     }
 
     impl From<LandlockAuditMode> for RecordedLandlockAudit {
-        /// 実行時のモードを OS 非依存の記録の語彙へ写す（launcher と supervisor 手順 4 の前倒し判定が共有する。#2027）。
+        /// 実行時のモードを OS 非依存の記録の語彙へ写す（launcher と supervisor 手順 4 の前倒し判定が共有する）。
         fn from(mode: LandlockAuditMode) -> Self {
             match mode {
                 LandlockAuditMode::KernelAuditRequested => Self::KernelAuditRequested,
@@ -861,7 +862,7 @@ mod linux {
 
         /// 記録から Landlock ruleset を組み直す（exec の再適用用。ABI の再検出も `config.json` の再解釈もしない）。
         ///
-        /// カーネル監査のモードは記録ではなく、呼び出し側が今のカーネルの ABI から決めて渡す（SEC-4・#2026）。
+        /// カーネル監査のモードは記録ではなく、呼び出し側が今のカーネルの ABI から決めて渡す（SEC-4）。
         pub(crate) fn landlock_ruleset(
             &self,
             audit: LandlockAuditMode,
@@ -927,7 +928,7 @@ mod linux {
 mod tests {
     use super::*;
 
-    /// inspect の `auditCoverage.record` の語彙は固定（SEC-4・#2601）。
+    /// inspect の `auditCoverage.record` の語彙は固定（SEC-4）。
     #[test]
     fn sec4_2601_audit_coverage_record_vocabulary() {
         assert_eq!(AuditCoverageRecordOutcome::Failed.as_str(), Some("failed"));
@@ -952,7 +953,7 @@ mod tests {
         )
     }
 
-    /// SEC-1・SEC-4・#3201: 識別子は Mount 由来のルールを過不足なく覆うときだけ添えられ、添える前は `Absent`、
+    /// SEC-1・SEC-4: 識別子は Mount 由来のルールを過不足なく覆うときだけ添えられ、添える前は `Absent`、
     /// 添えた後は `Complete` になる。位置の不足・過剰・非 Mount 由来への添付は拒否する。
     #[test]
     fn sec1_3201_with_mount_identities_requires_exact_cover() {
@@ -994,7 +995,7 @@ mod tests {
         assert!(root_only.with_mount_identities(Vec::new()).is_ok());
     }
 
-    /// SEC-4・REPAIR-4・#2468: 記録失敗は縮退を評価済みの記録にだけ付けられる。
+    /// SEC-4・REPAIR-4: 記録失敗は縮退を評価済みの記録にだけ付けられる。
     #[test]
     fn sec4_2468_record_failed_requires_degraded_coverage() {
         use crate::audit_log::{DegradeReason, KernelAuditLayerStatus};
@@ -1044,7 +1045,7 @@ mod tests {
         assert_eq!(AuditCoverageRecordOutcome::NotFailed.log_line(), None);
     }
 
-    /// SEC-4・#2026: `with_audit` は永続化して読み戻せる値だけを受ける。縮退の ABI は 1〜6 のみで、0 と 7 以上は拒否する
+    /// SEC-4: `with_audit` は永続化して読み戻せる値だけを受ける。縮退の ABI は 1〜6 のみで、0 と 7 以上は拒否する
     /// （`LandlockAuditDto::into_record` と同じ規則。読み戻せない記録を保存させない）。
     #[test]
     fn sec4_2026_with_audit_rejects_unreadable_values() {
@@ -1065,7 +1066,7 @@ mod tests {
         }
     }
 
-    /// SUP-6・CORE-5・#1468: 件数・ビット範囲・先頭・重複の検証を具体値で照合する。
+    /// SUP-6・CORE-5: 件数・ビット範囲・先頭・重複の検証を具体値で照合する。
     #[test]
     fn sup6_task163_1468_validate_rejects_malformed_records() {
         let ok = |h: u64, r: Vec<RecordedRule>| RecordedLandlock::new(h, r);
@@ -1126,7 +1127,7 @@ mod tests {
         }
     }
 
-    /// CORE-6・SEC-5・#2388: ID 写像の記録の検証を具体値で照合する。
+    /// CORE-6・SEC-5: ID 写像の記録の検証を具体値で照合する。
     #[test]
     fn core6_2388_id_mapping_validation() {
         use RecordedIdModel::{Single, Subordinate};

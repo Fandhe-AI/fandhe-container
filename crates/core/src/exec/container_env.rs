@@ -166,7 +166,7 @@ fn invalid(message: &str) -> ExecError {
     )
 }
 
-/// 稼働中コンテナの中で実行するコマンド（コンテナ内の絶対パス・argv・[`ContainerEnv`]）。
+/// 稼働中コンテナの中で実行するコマンド（コンテナ内の絶対パスか `PATH` で探す名前・argv・[`ContainerEnv`]）。
 ///
 /// `spawn_exec_command` が受け取る唯一のコマンドの型で、環境変数は [`ContainerEnv`] でしか渡せない（契約は
 /// モジュール doc）。パス・argv・件数・バイト数の検証は launch 経路と同じ [`Entrypoint`] が行う。
@@ -176,19 +176,34 @@ pub struct ExecCommand {
 }
 
 impl ExecCommand {
-    /// 検証して作る。`path` は空でない絶対パス、`args`（argv）は 1 件以上で NUL を含まない
-    /// （違反は `InvalidArgument`・段 `Validate`。[`Entrypoint::new`] と同じ）。
+    /// 検証して作る（違反は `InvalidArgument`・段 `Validate`。SUP-6・#4941）。
+    ///
+    /// - `path`: 絶対パス、または `/` を含まない名前。名前は子が setns した後に `env` の `PATH` で探す
+    ///   （[`Entrypoint::search_path`]。`PATH` が無ければ拒否し、既定値は補わない）
+    /// - `/` を含む相対パスは拒否する（exec の cwd はコンテナの根で固定のため、起点を持たない）
+    /// - `args`（argv）は 1 件以上で NUL を含まない。その他は [`Entrypoint::new`] と同じ
     pub fn new<P, A>(path: P, args: A, env: &ContainerEnv) -> Result<Self, ExecError>
     where
         P: AsRef<Path>,
         A: IntoIterator,
         A::Item: AsRef<OsStr>,
     {
+        let path = path.as_ref();
         let env = env.iter().map(|(key, value)| format!("{key}={value}"));
-        Entrypoint::new(path, args, env).map(|entry| Self { entry })
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let built = if bytes.first() == Some(&b'/') || bytes.is_empty() {
+            Entrypoint::new(path, args, env)
+        } else if bytes.contains(&b'/') {
+            Err(invalid(
+                "the exec path must be an absolute path or a name without '/'",
+            ))
+        } else {
+            Entrypoint::search_path(path, args, env)
+        };
+        built.map(|entry| Self { entry })
     }
 
-    /// コンテナ内の絶対パス。
+    /// コンテナ内の絶対パス、または `PATH` で探す名前（解決後のパスではない）。
     pub fn path(&self) -> &Path {
         self.entry.path()
     }
@@ -351,13 +366,51 @@ mod tests {
             &Entrypoint::new("/bin/true", ["true", "-x"], ["K=V"]).unwrap()
         );
         for err in [
-            ExecCommand::new("relative", ["x"], &env).unwrap_err(),
+            ExecCommand::new("bin/true", ["x"], &env).unwrap_err(),
             ExecCommand::new("/bin/true", [] as [&str; 0], &env).unwrap_err(),
             ExecCommand::new("/bin/true", ["a\0b"], &env).unwrap_err(),
         ] {
             assert_eq!(
                 (err.code, err.stage),
                 (ErrorCode::InvalidArgument, IsolationStage::Validate)
+            );
+        }
+    }
+
+    /// SUP-6・SUP-4・#4941: 名前は最終の env の `PATH` で探す。`PATH` が無い・`/` を含む相対パスは値を載せない
+    /// 固定文言の `InvalidArgument`。
+    #[test]
+    fn sup6_4941_exec_command_resolves_names_through_the_env_path() {
+        let env = ContainerEnv::empty()
+            .with_var("PATH", "/usr/local/bin:/usr/bin")
+            .unwrap();
+        let command = ExecCommand::new("true", ["true"], &env).unwrap();
+        assert_eq!(command.path(), Path::new("true"));
+        assert_eq!(
+            command.entrypoint(),
+            &Entrypoint::search_path("true", ["true"], ["PATH=/usr/local/bin:/usr/bin"]).unwrap()
+        );
+
+        let no_path =
+            ExecCommand::new("secret-cmd", ["secret-cmd"], &ContainerEnv::empty()).unwrap_err();
+        let relative = ExecCommand::new("bin/secret-cmd", ["x"], &env).unwrap_err();
+        for (err, message) in [
+            (
+                no_path,
+                "process.env has no PATH to search the entrypoint name in",
+            ),
+            (
+                relative,
+                "the exec path must be an absolute path or a name without '/'",
+            ),
+        ] {
+            assert_eq!(
+                (err.code, err.stage, err.message.as_str()),
+                (
+                    ErrorCode::InvalidArgument,
+                    IsolationStage::Validate,
+                    message
+                )
             );
         }
     }

@@ -184,7 +184,7 @@ pub(super) struct ExecArgs {
     pub(super) env: Vec<EnvVar>,
     /// `--timeout <秒>`（準備から終了待ちまでの全体の期限。`1..=EXEC_MAX_TIMEOUT_SECS`）。
     pub(super) timeout: Duration,
-    /// コンテナ内の実行ファイルの絶対パス（絶対パスの検証は supervisor の `ExecRequest::new` が行う。PATH 探索はしない）。
+    /// コンテナ内の実行ファイルの絶対パス、または `PATH` で探す名前（検証は supervisor の `ExecRequest::new`）。
     pub(super) path: String,
     /// `argv[0]` を除く引数（argv は `[path, args...]`）。
     pub(super) args: Vec<String>,

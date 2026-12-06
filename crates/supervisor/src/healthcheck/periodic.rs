@@ -8,8 +8,8 @@
 //! - 提供するもの: [`HealthcheckSchedule`]（検証）・[`HealthcheckClock`]（時計の注入口）・[`run_periodic`]・
 //!   Linux 限定の `health_from_exec_exit`。
 //! - 本番の [`crate::health::HealthProbe`]: `super::ExecHealthProbe`（Linux）。probe のたびに単一スレッドの exec 専用
-//!   helper プロセスを起動して実行する（判断記録は `docs/design/healthcheck-exec-helper.md`）。argv[0] は絶対パスに限る
-//!   （PATH 解決は #2439 の判断待ち）。定義が無い経路・probe を作れない経路（`FailingProbe`）は `Healthy` を装わない。
+//!   helper プロセスを起動して実行する（判断記録は `docs/design/healthcheck-exec-helper.md`）。argv[0] の名前は
+//!   コンテナの `PATH` で探す（#4941）。定義が無い経路・probe を作れない経路（`FailingProbe`）は `Healthy` を装わない。
 //! - 提供するもの（TASK-161.3）: retries 回連続失敗での unhealthy 遷移・start_period・開始時の `Starting` を、
 //!   [`super::HealthAggregator`] と `crate::health::probe_aggregate_and_record` で `state.json` の `health` へ反映する
 //!   （集約は `ProbeRunner` の排他区間の内側。遷移の規則は `aggregate` サブモジュールの doc）。
@@ -81,8 +81,9 @@ pub struct HealthcheckSchedule {
 }
 
 impl HealthcheckSchedule {
-    /// 定義から作る。timeout が `probe_and_record` の上限（[`MAX_POLL_INTERVAL`]）を超えるなら、
-    /// tick ごとに失敗し続けないよう構築時に `InvalidArgument` で拒否する（fail-closed）。
+    /// 定義から作る。timeout が `probe_and_record` の上限（[`MAX_POLL_INTERVAL`]）を超えるなら `InvalidArgument`。
+    /// 定義の上限 [`super::MAX_TIMEOUT`] は同じ値で、通常は `HealthcheckDefinition::parse` が先に拒否する
+    /// （両者がずれたときに tick ごとに失敗し続けない守り。fail-closed）。
     pub fn from_definition(def: &HealthcheckDefinition) -> Result<Self, TraitError> {
         if def.timeout() > MAX_POLL_INTERVAL {
             return Err(TraitError::new(
@@ -677,7 +678,7 @@ mod tests {
         assert!(seen.is_empty());
     }
 
-    /// SUP-4: timeout は 60s まで受理し、61s は構築時に InvalidArgument。
+    /// SUP-4（#4941）: timeout は 60s まで受理し、61s は定義の段階（`parse`）で InvalidArgument。
     #[test]
     fn sup4_periodic_timeout_limit() {
         let mk = |t: &str| {
@@ -686,15 +687,14 @@ mod tests {
                 timeout: Some(t.into()),
                 ..Default::default()
             })
-            .unwrap()
         };
         assert_eq!(
-            HealthcheckSchedule::from_definition(&mk("60s"))
+            HealthcheckSchedule::from_definition(&mk("60s").unwrap())
                 .unwrap()
                 .timeout(),
             Duration::from_secs(60)
         );
-        let e = HealthcheckSchedule::from_definition(&mk("61s")).unwrap_err();
+        let e = mk("61s").unwrap_err();
         assert_eq!(e.code(), ErrorCode::InvalidArgument);
     }
 

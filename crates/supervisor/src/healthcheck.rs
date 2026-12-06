@@ -14,8 +14,6 @@
 //!   `health-*` kind が定義を運ぶ（CLI の書き手は未実装。書き手が無い間は本番の経路は動かない）。
 //! - **未実装**: TOML / compose からのデシリアライズ（`crates/stack`・`crates/compose-convert`。
 //!   STACK-1・STACK-3）。実行時の分離（seccomp / Landlock 再適用の fail-closed）は TASK-163（SUP-6）の責務。
-//! - 既知の食い違い: 定義の timeout 上限（[`MAX_TIMEOUT`] 1 時間）は `probe_and_record` の上限（60 秒）より大きく、
-//!   [`HealthcheckSchedule::from_definition`] が 60 秒超を拒否する。解消は別 issue。
 //! - 設計判断（spec の SUP-4 は既定値・上限値を定めていないため、本実装の判断であり spec 確定値ではない）:
 //!   既定値は compose の意味論を参考にした値（[`DEFAULT_INTERVAL`] 等）、上限は無制限確保・
 //!   ビジーループ防止のための値（[`MAX_INTERVAL`] 等）。
@@ -65,8 +63,9 @@ pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 pub const MAX_DURATION_TEXT_BYTES: usize = 64;
 /// interval の上限（24 時間）。
 pub const MAX_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-/// timeout の上限（1 時間）。
-pub const MAX_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// timeout の上限（60 秒）。probe の待ちの上限 [`crate::run::MAX_POLL_INTERVAL`] と同じ値で、定義の段階で拒否する
+/// （判断は `docs/design/healthcheck-argv-timeout.md`。#4941）。
+pub const MAX_TIMEOUT: Duration = crate::run::MAX_POLL_INTERVAL;
 /// start_period の上限（24 時間）。
 pub const MAX_START_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// retries の上限。
@@ -404,13 +403,17 @@ mod tests {
         let mut r = raw(&["true"]);
         r.timeout = Some("0s".into());
         assert!(err_of(&r).message().starts_with("timeout must"));
-        r.timeout = Some("1h".into());
+        // SUP-4・STACK-2（#4941）: 上限は 60 秒ちょうどで、1 ミリ秒でも超えれば定義の段階で拒否する。
+        r.timeout = Some("60s".into());
         assert_eq!(
             HealthcheckDefinition::parse(&r).unwrap().timeout(),
-            MAX_TIMEOUT
+            Duration::from_secs(60)
         );
-        r.timeout = Some("3600001ms".into());
-        assert!(err_of(&r).message().starts_with("timeout must"));
+        assert_eq!(MAX_TIMEOUT, Duration::from_secs(60));
+        for over in ["60001ms", "1h"] {
+            r.timeout = Some(over.into());
+            assert!(err_of(&r).message().starts_with("timeout must"), "{over}");
+        }
         r.timeout = Some("x".into());
         assert!(err_of(&r).message().starts_with("timeout:"));
 

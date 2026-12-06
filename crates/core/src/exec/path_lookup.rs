@@ -26,8 +26,8 @@
 //!   は辿る）。`.` と空要素（`a//b`）は飛ばし、末尾の `/` は最終要素が無いとして拒否する。
 //!   `Entrypoint::search_path` は `/` を含む名前を拒否する。
 //!
-//! 探索（実ファイルの `openat`）は `pivot_root` 後の子でだけ行う。`/` は rootfs で旧 root は切り離し済みのため、
-//! 絶対 symlink・`..` は rootfs の外へ出られない（SEC-1）。
+//! 探索（実ファイルの `openat`）は子でだけ行う。launch は `pivot_root` 後、exec は setns と `/` の照合
+//! （`open_verified_root`）の後で、`/` はコンテナの rootfs のため、絶対 symlink・`..` は外へ出られない（SEC-1）。
 
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt as _;

@@ -141,7 +141,7 @@ mod linux {
         .map(|AuditedOutcome { outcome, .. }| outcome.exit)
     }
 
-    /// 要求を構築する（`ExecRequest::new` が絶対パス・argv・件数・長さ・NUL を検証する。`--env` は上限を検証して足す）。
+    /// 要求を構築する（`ExecRequest::new` がパスの形・argv・件数・長さ・NUL を検証する。`--env` は上限を検証して足す）。
     fn build_request(args: &ExecArgs) -> Result<ExecRequest, TraitError> {
         let argv = std::iter::once(args.path.clone()).chain(args.args.iter().cloned());
         ExecRequest::new(args.path.as_str(), argv)?.with_env(&args.env)

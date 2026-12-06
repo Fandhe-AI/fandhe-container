@@ -12,6 +12,8 @@
 //! - `echo`: 終了コード 0 → `Healthy`。コマンドの出力は stdout と stderr を結合した `hc-stdout-line\nhc-stderr-line\n`。
 //! - `exit3`: 終了コード 3 → `Unhealthy`（結果行は `Exited { code: 3 }`）。出力は `hc-fail\n`。
 //! - `sleep`: 終わらないコマンド。probe の期限（2 秒）で `Timeout` を返し、コマンドは止まる（心拍ファイルが増えなくなる）。
+//! - 名前の argv[0]（#4941）: `probe` はコンテナの `PATH=/` で `/probe` に解決されて `Healthy`。ホストの `PATH` にだけある
+//!   `true` と、rootfs の `/esc`（ホストの絶対パスを指す symlink）は rootfs の外を見ないため `NotStarted`（`NotFound`）。
 //!
 //! # 必要環境
 //! 非 root・非特権 user namespace（AppArmor 緩和）・委譲 cgroup v2・Landlock ABI 6 以上（`exec_launch_netns_rootless` と同じ前提。
@@ -150,7 +152,7 @@ mod linux {
 
     use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
     use fandhe_container_core::cgroups::CgroupLimitPlan;
-    use fandhe_container_core::exec::IsolationPrivilege;
+    use fandhe_container_core::exec::{ExecChildStep, IsolationPrivilege};
     use fandhe_container_core::injected_files::InjectedFileSet;
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
@@ -391,9 +393,9 @@ mod linux {
         ExitCode::SUCCESS
     }
 
-    fn definition(mode: &str) -> HealthcheckDefinition {
+    fn definition(command: &[&str]) -> HealthcheckDefinition {
         HealthcheckDefinition::parse(&RawHealthcheck {
-            command: vec!["/probe".into(), "--hc-cmd".into(), mode.into()],
+            command: command.iter().map(|a| (*a).to_string()).collect(),
             ..Default::default()
         })
         .expect("healthcheck definition")
@@ -416,6 +418,12 @@ mod linux {
         std::fs::set_permissions(&hostdata, std::fs::Permissions::from_mode(0o700))
             .expect("chmod hostdata");
         let ld = rootfs::make_rootfs(&bundle_dir.join("rootfs"), rootfs::ProcDir::Create);
+        // ホストにだけ実在する実行ファイル（この試験バイナリ）の絶対パスを指す symlink。rootfs の外へ出れば
+        // `--hc-cmd echo` として成功してしまう（SEC-1・SEC-5）。
+        let host_exe = std::env::current_exe().expect("current exe");
+        assert!(host_exe.is_absolute() && host_exe.is_file(), "{host_exe:?}");
+        std::os::unix::fs::symlink(&host_exe, bundle_dir.join("rootfs").join("esc"))
+            .expect("symlink /esc");
         std::fs::write(bundle_dir.join("config.json"), config_text(&ld, &hostdata))
             .expect("write config.json");
 
@@ -507,14 +515,14 @@ mod linux {
                 .try_clone_to_owned()
                 .expect("duplicate the launch pidfd");
             let mut pidfd = Some(pidfd);
-            let mut make_probe = |mode: &str| {
+            let mut make_probe = |command: &[&str]| {
                 let target = HealthExecTarget::new(
                     state_root.to_path_buf(),
                     id.clone(),
                     pid,
                     pidfd.take().expect("pidfd for the probe"),
                 );
-                let probe = ExecHealthProbe::new(&definition(mode), target).expect("probe");
+                let probe = ExecHealthProbe::new(&definition(command), target).expect("probe");
                 // 次の probe のために launch pidfd を複製し直す。
                 pidfd = Some(
                     started
@@ -528,7 +536,7 @@ mod linux {
             };
 
             // echo: 終了コード 0。stdout と stderr が結合された出力で返る。
-            let probe = make_probe("echo");
+            let probe = make_probe(&["/probe", "--hc-cmd", "echo"]);
             assert_eq!(
                 probe.probe(Duration::from_secs(10)),
                 Ok(HealthStatus::Healthy)
@@ -546,8 +554,39 @@ mod linux {
             ));
             assert!(rep.helper_reaped);
 
+            // 名前の argv[0]: コンテナの `PATH=/` で `/probe` に解決される（SUP-4・SUP-6・#4941）。
+            let probe = make_probe(&["probe", "--hc-cmd", "echo"]);
+            assert_eq!(
+                probe.probe(Duration::from_secs(10)),
+                Ok(HealthStatus::Healthy)
+            );
+            let rep = probe.last_report().expect("report");
+            assert_eq!(rep.output, b"hc-stdout-line\nhc-stderr-line\n".to_vec());
+
+            // ホストの `PATH` にだけある名前と、ホストを指す symlink は解決しない（rootfs の外を見ない）。
+            for name in ["true", "esc"] {
+                let probe = make_probe(&[name, "--hc-cmd", "echo"]);
+                let err = probe.probe(Duration::from_secs(10)).unwrap_err();
+                assert_eq!(err.code(), ErrorCode::Internal, "{name}");
+                let rep = probe.last_report().expect("report");
+                assert_eq!(rep.outcome, HealthExecOutcome::NotStarted, "{name}");
+                assert!(
+                    matches!(
+                        rep.line,
+                        Some(HealthExecLine::NotStarted {
+                            step: Some(ExecChildStep::OpenEntrypoint),
+                            code: ErrorCode::NotFound,
+                            violation: false,
+                            ..
+                        })
+                    ),
+                    "{name}: {:?}",
+                    rep.line
+                );
+            }
+
             // exit3: 終了コード非 0。
-            let probe = make_probe("exit3");
+            let probe = make_probe(&["/probe", "--hc-cmd", "exit3"]);
             assert_eq!(
                 probe.probe(Duration::from_secs(10)),
                 Ok(HealthStatus::Unhealthy)
@@ -565,7 +604,7 @@ mod linux {
             ));
 
             // sleep: 期限切れで `Timeout`。コマンドは止まる（心拍が増えなくなる）。
-            let probe = make_probe("sleep");
+            let probe = make_probe(&["/probe", "--hc-cmd", "sleep"]);
             let start_at = Instant::now();
             let err = probe.probe(Duration::from_secs(2)).unwrap_err();
             let elapsed = start_at.elapsed();
@@ -610,7 +649,7 @@ mod linux {
         // 成功行は固定文言（`{}` を含めない）にする。CI の `check-success-lines.sh` が試験ソースの文字列リテラルから
         // 期待行を導出して双方向に照合するため。
         println!(
-            "healthcheck_exec_real: scenario=real-helper echo exit0 healthy, exit3 unhealthy, timeout stopped the command"
+            "healthcheck_exec_real: scenario=real-helper echo exit0 healthy, name resolved in container PATH only, exit3 unhealthy, timeout stopped the command"
         );
     }
 }

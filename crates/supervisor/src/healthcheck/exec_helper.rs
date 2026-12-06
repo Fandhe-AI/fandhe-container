@@ -82,7 +82,7 @@ pub fn is_health_exec_invocation(first: Option<&OsStr>) -> bool {
 ///
 /// 形式: `--root <絶対パス> --id <ContainerId> --expect-pid <n> --timeout-ms <n> -- <argv0> [<arg>...]`。
 /// 各オプションはちょうど 1 回。未知・重複・欠落・`--` の欠落・空のコマンドは拒否する。コマンドはシェルを通さない
-/// argv の配列で、先頭は絶対パスのみ（PATH 探索はしない。#2439 の判断待ち）。
+/// argv の配列で、先頭は絶対パスか `/` を含まない名前（名前はコンテナの `PATH` で探す。#4941）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthExecArgs {
     root: PathBuf,
@@ -110,11 +110,8 @@ impl HealthExecArgs {
         if !root.is_absolute() || timeout.is_zero() || timeout > MAX_POLL_INTERVAL {
             return Err(invalid());
         }
-        // コマンドの書式（絶対パス・件数・サイズ・NUL）は exec 共通関数の要求と同じ規則で確かめる。
+        // コマンドの書式（絶対パスか名前・件数・サイズ・NUL）は exec 共通関数の要求と同じ規則で確かめる。
         let first = command.first().ok_or_else(invalid)?;
-        if !std::path::Path::new(first).is_absolute() {
-            return Err(invalid());
-        }
         ExecRequest::new(first.as_str(), command.iter().cloned())?;
         Ok(Self {
             root,
@@ -233,7 +230,7 @@ impl HealthExecArgs {
         self.timeout
     }
 
-    /// 実行する argv（先頭は絶対パス）。
+    /// 実行する argv（先頭は絶対パスか名前）。
     pub fn command(&self) -> &[String] {
         &self.command
     }
@@ -441,6 +438,13 @@ mod tests {
             ["/bin/check".to_string(), "--flag".into(), "x y".into()]
         );
         assert_eq!(parsed.to_args(), good());
+        // SUP-4（#4941）: `/` を含まない名前も受ける（探索は worker がコンテナの `PATH` で行う）。
+        let named: Vec<OsString> = good()
+            .into_iter()
+            .map(|a| if a == "/bin/check" { "check".into() } else { a })
+            .collect();
+        let parsed = HealthExecArgs::parse(named).unwrap();
+        assert_eq!(parsed.command().first().map(String::as_str), Some("check"));
     }
 
     /// SEC-1・REPAIR-2（#2441）: 相対の root・不正な id・pid 0・timeout 0 と上限超過・未知と重複のオプション・

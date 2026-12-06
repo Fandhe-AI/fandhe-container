@@ -565,14 +565,16 @@ fn sec4_production_sink_factory_opens_state_root() {
     );
 }
 
-/// 要求の構築: 絶対パス以外は fork する前に InvalidArgument、`--env` つきの正常な要求は作れる。
+/// 要求の構築: `/` を含む相対パスは fork する前に InvalidArgument、絶対パスと名前（#4941）の要求は作れる。
 #[test]
 fn sup6_build_request_validates_before_anything_else() {
     use super::super::super::args::parse_exec;
     let parse = |a: &[&str]| parse_exec(a.iter().map(std::ffi::OsString::from).collect());
     let ok = parse(&["--env", "A=1", "c1", "/bin/echo", "hi"]).expect("parse");
     assert!(build_request(&ok).is_ok());
-    let relative = parse(&["c1", "echo"]).expect("parse");
+    let named = parse(&["c1", "echo"]).expect("parse");
+    assert!(build_request(&named).is_ok());
+    let relative = parse(&["c1", "bin/echo"]).expect("parse");
     assert_eq!(
         build_request(&relative).unwrap_err().code(),
         ErrorCode::InvalidArgument

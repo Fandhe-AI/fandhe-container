@@ -112,8 +112,8 @@ mod linux {
             _store: &dyn StateStore,
             _id: &ContainerId,
             _timeouts: &StartTimeouts,
-        ) -> Result<(), TraitError> {
-            Ok(())
+        ) -> Result<fandhe_container_core::oci_runtime::NoProcessEvidence, TraitError> {
+            Ok(fandhe_container_core::oci_runtime::NoProcessEvidence::Unreported)
         }
         fn release_cgroup(&mut self) -> Result<(), TraitError> {
             Ok(())

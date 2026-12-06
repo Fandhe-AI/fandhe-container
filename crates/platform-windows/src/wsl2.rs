@@ -265,14 +265,38 @@ fn relay_arg_ok(s: &str) -> bool {
         && s.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b'"')
 }
 
-/// 起動するコマンドラインの長さを多めに見積もる（各要素を引用符 2 つと区切り 1 つで数え、終端の NUL を足す）。
+/// 起動するコマンドラインの UTF-16 の長さ（終端の NUL を含む）。
 ///
-/// バイト数で数えるので、UTF-16 の文字数より小さくならない。
+/// std の `Command` が Windows で組む規則（Rust 1.100.0 の `library/std/src/sys/process/windows.rs` の
+/// `make_command_line` と `library/std/src/sys/args/windows.rs` の `append_arg`）と同じに数える。
+/// プログラムは常に引用符で囲み、エスケープしない。
+/// 引数は空か空白・タブを含むときだけ引用符で囲み、`"` は直前の `\` を倍にして `\"` にし、
+/// 囲んだときは末尾の `\` も倍にする。ディストリ名は `"`・`\`・空白を含めるため、一律の見積もりでは足りない。
 fn command_line_len(program: &Path, argv: &[&str]) -> usize {
-    let items = std::iter::once(program.as_os_str().len()).chain(argv.iter().map(|a| a.len()));
-    items
-        .map(|n| n.saturating_add(3))
-        .fold(1, usize::saturating_add)
+    let prog = program.to_string_lossy().encode_utf16().count() + 2;
+    argv.iter()
+        .map(|a| 1 + quoted_arg_len(a))
+        .fold(prog + 1, usize::saturating_add)
+}
+
+fn quoted_arg_len(a: &str) -> usize {
+    let quote = a.is_empty() || a.contains([' ', '\t']);
+    let (mut n, mut backslashes) = (0usize, 0usize);
+    for c in a.chars() {
+        if c == '\\' {
+            backslashes += 1;
+        } else {
+            if c == '"' {
+                n += backslashes + 1;
+            }
+            backslashes = 0;
+        }
+        n += c.len_utf16();
+    }
+    if quote {
+        n += backslashes + 2;
+    }
+    n
 }
 
 /// `wsl.exe -d <distro> --exec <guest_exe> <args...>` を標準入出力の継承で実行する（WIN-1・REPAIR-5）。
@@ -597,6 +621,56 @@ pub fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WIN-1・ERR-1: 引用符・バックスラッシュ・空白・空の引数は std のエスケープ後の長さで数える。
+    #[test]
+    fn command_line_len_counts_escapes() {
+        // "p" a\"b c\\\\\" "x y\\" "" ab と NUL
+        let argv = ["a\"b", "c\\\\\"", "x y\\", "", "ab"];
+        assert_eq!(
+            command_line_len(Path::new("p"), &argv),
+            3 + 5 + 8 + 8 + 3 + 3 + 1
+        );
+    }
+
+    /// WIN-1・ERR-1: 32767 字ちょうどは長さで拒否せず、1 字超えると INVALID_ARGUMENT（ディストリ名に `"` を含む）。
+    #[test]
+    fn command_line_limit_boundary_with_escaped_distro() {
+        let program = Path::new("/nonexistent/wsl.exe");
+        let distro = DistroName::parse(&"\"".repeat(MAX_DISTRO_NAME_LEN)).unwrap();
+        // "/nonexistent/wsl.exe"(22) -d(3) \"×128(257) --exec(7) /g(3) NUL(1)
+        let base = 22 + 3 + 257 + 7 + 3 + 1;
+        assert_eq!(
+            command_line_len(program, &["-d", distro.as_str(), "--exec", "/g"]),
+            base
+        );
+        let fill = |total: usize| -> Vec<OsString> {
+            let rem = total - base;
+            let n = rem.div_ceil(MAX_RELAY_ARG_LEN + 1);
+            (0..n)
+                .map(|i| "a".repeat(rem / n - 1 + usize::from(i < rem % n)).into())
+                .collect()
+        };
+        let too_long = "arguments exceed the Windows command line limit";
+        let at = exec_in_guest_with_program(
+            program,
+            &distro,
+            "/g",
+            &fill(MAX_COMMAND_LINE),
+            Duration::from_secs(1),
+        );
+        assert!(!matches!(&at, Err(e) if e.message() == too_long), "{at:?}");
+        let e = exec_in_guest_with_program(
+            program,
+            &distro,
+            "/g",
+            &fill(MAX_COMMAND_LINE + 1),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument);
+        assert_eq!(e.message(), too_long);
+    }
 
     fn ver() -> WslVersionInfo {
         WslVersionInfo {

@@ -51,8 +51,8 @@
 //!   （#2062。`tests/supervisor_bin_real.rs` は実機前提）。実行ファイルの解決は `supervisor_path_beside`、ランチャーの選択は
 //!   `resolve_with_status` の doc。
 //! - 1 行も無いまま EOF のとき、supervisor の異常終了と systemd-run の失敗（D-Bus 接続の失敗等）を区別できない
-//!   （制御チャネル #2058 の後の課題。事前の実 connect で死んだソケットだけ区別する案は未実装で、判断待ち:
-//!   #2448・`docs/design/user-manager-connect-precheck.md`。`resolve` は今も `user_manager_env` の lstat のみ）。
+//!   （制御チャネル #2058 の後の課題）。死んだソケットと backlog 満杯だけは `resolve` の事前の実 connect が spawn の前に
+//!   止める（`docs/design/user-manager-connect-precheck.md`）。
 //! - 固定候補の外にある `systemd-run` には未対応（`PATH` は探さない。理由は `crate::systemd_run`）。NixOS の store が
 //!   group 書き込み可・sticky の祖先として拒否される可能性があり、実機での確認と扱いはオーナー判断待ち（#2133）。
 //! - 試験専用の差し替えと、plugin-cri から使うときの前提（`XDG_RUNTIME_DIR`。#1869）は `SupervisorLaunch` の doc。
@@ -81,7 +81,10 @@ use crate::systemd_run::{
     Identity, SystemdRunRejection, identity_from_status, read_self_status, resolve_systemd_run,
     systemd_run_candidates,
 };
-use crate::user_scope::{UserManagerError, user_manager_env};
+use crate::user_scope::{
+    USER_MANAGER_PROBE_TIMEOUT, UserManagerConnectError, UserManagerError,
+    probe_user_manager_socket, user_manager_env,
+};
 
 /// supervisor へ渡す `PATH` の値（固定）。ランチャーの `FIXED_PATH_ENV` と同値で、呼び出し元の `PATH` は渡さない。
 const SUPERVISOR_PATH_ENV: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -535,6 +538,23 @@ fn user_manager_error(e: UserManagerError) -> OciRuntimeError {
     start_error(ErrorCode::FailedPrecondition, e.message())
 }
 
+/// 事前の実 connect の結果を `start` の結果へ写す（#2448 の決定。CORE-3・REPAIR-5）。
+///
+/// `Refused`（死んだソケット）と `TimedOut`（backlog 満杯。systemd-run も詰まり受信期限を食う）は止め、
+/// `Unsupported`・`Failed` は通して systemd-run に任せる。文言は値を載せない固定の英語。
+fn user_manager_connect_result(
+    r: Result<(), UserManagerConnectError>,
+) -> Result<(), OciRuntimeError> {
+    match r {
+        Ok(()) | Err(UserManagerConnectError::Unsupported | UserManagerConnectError::Failed) => {
+            Ok(())
+        }
+        Err(e @ (UserManagerConnectError::Refused | UserManagerConnectError::TimedOut)) => {
+            Err(start_error(ErrorCode::FailedPrecondition, e.message()))
+        }
+    }
+}
+
 /// 本番の systemd-run の解決（固定候補だけ。試験専用の差し替えは呼び出し側の責務で、ここには無い）。
 pub fn locate_systemd_run(euid: u32) -> Result<PathBuf, OciRuntimeError> {
     let candidates = systemd_run_candidates();
@@ -673,6 +693,8 @@ impl SupervisorLaunch {
     ///   〔#1719〕の責務）・NixOS の既知の限界は `crate::systemd_run`。
     /// - `XDG_RUNTIME_DIR` が絶対パスでない、または `systemd/private` が euid 所有のソケットでない（symlink は辿らない）:
     ///   `FAILED_PRECONDITION`（user マネージャに届かない）。
+    /// - `systemd/private` への実 connect（期限 1 秒）が拒否された・期限を過ぎた: `FAILED_PRECONDITION`。試せなかった・
+    ///   その他の失敗は通す（`user_manager_connect_result`）。
     ///
     /// 特権ランチャーの選択（SUP-14）: 非 root で、CLI の実体と同じディレクトリに固定名 `fandhe-container-launcher`
     /// があれば rootful のインストールとみなし、`systemd-run ... -- <launcher> start --root <root> <id>` で起動する
@@ -707,6 +729,11 @@ impl SupervisorLaunch {
         let systemd_run = locate(euid)?;
         let xdg = user_manager_env(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), euid)
             .map_err(user_manager_error)?;
+        // spawn の前で受信期限の外にあるため、独自の期限（1 秒）で止める。
+        user_manager_connect_result(probe_user_manager_socket(
+            &xdg,
+            std::time::Instant::now() + USER_MANAGER_PROBE_TIMEOUT,
+        ))?;
         Ok(Self {
             systemd_run,
             supervisor: program,
@@ -1607,5 +1634,32 @@ mod tests {
             e.message(),
             "systemd user manager is not reachable (no private socket under XDG_RUNTIME_DIR)"
         );
+    }
+
+    /// CORE-3・REPAIR-5（#2448）: 実 connect の Refused・TimedOut は FAILED_PRECONDITION の固定文言、
+    /// 成功・Unsupported・Failed は通す。
+    #[test]
+    fn core3_repair5_user_manager_connect_result_mapping() {
+        for e in [
+            UserManagerConnectError::Refused,
+            UserManagerConnectError::TimedOut,
+        ] {
+            let err = user_manager_connect_result(Err(e)).expect_err("stop");
+            assert_eq!(err.code(), ErrorCode::FailedPrecondition);
+            assert_eq!(err.message(), e.message());
+        }
+        assert_eq!(
+            user_manager_connect_result(Err(UserManagerConnectError::Refused))
+                .expect_err("stop")
+                .message(),
+            "systemd user manager socket exists but nothing is listening on it (stale socket)"
+        );
+        for r in [
+            Ok(()),
+            Err(UserManagerConnectError::Unsupported),
+            Err(UserManagerConnectError::Failed),
+        ] {
+            assert!(user_manager_connect_result(r).is_ok(), "{r:?}");
+        }
     }
 }

@@ -1,10 +1,10 @@
 # start の事前検査への connect と SO_PEERCRED 照合（判断記録）
 
-`start` の事前検査に systemd user マネージャの直結ソケットへの実 connect を足すか（D1）、connect 先の peer credential（`SO_PEERCRED`）を照合するか（D2）の判断材料を整理する（CORE-3・OCI-6・SUP-14。参照: CORE-4・CORE-10・REPAIR-3・REPAIR-5・CRI-2。#2448・#2158・#2421・#2434）。
+`start` の事前検査に systemd user マネージャの直結ソケットへの実 connect を足すか（D1）、connect 先の peer credential（`SO_PEERCRED`）を照合するか（D2）の判断材料と決定を記録する（CORE-3・OCI-6・SUP-14。参照: CORE-4・CORE-10・REPAIR-3・REPAIR-5・CRI-2。#2448・#2158・#2421・#2434）。
 
-> **位置づけ**: **オーナー承認待ち**。本書は決定ではなく判断材料である。決まるまで `start` は lstat による判定（`user_manager_env`）だけの現状を維持し、fail-closed（`FAILED_PRECONDITION`）を緩めない。判断の窓口は #2448（末尾「承認事項（判断シート）」）。
+> **位置づけ**: **決定済み**（2026-11-24 のオーナー判断・#2448。D1 = C・D2 = A。末尾「決定」）。実装は #4942。下の「現状」「選択肢」は決定前の判断材料として残す。
 
-## 現状
+## 現状（決定前）
 
 | 箇所 | 挙動 |
 | ---- | ---- |
@@ -52,22 +52,37 @@
 - D2 = B/C: `user_scope.rs` の probe と、その試験
 - 新しい文言は既存の `message()` と同じ「値（パス・`XDG_RUNTIME_DIR`）を載せない固定の英語文言」の契約に従う
 
-## 本書の時点で済ませたこと・残る作業
+## 実装（#4942）
 
-- 済み: 判断材料の整理と、コード中の「別判断」の参照先を本書と #2448 にそろえる doc コメントの更新（挙動の変更なし）
-- 残る: D1・D2 の決定、#2448 への記録、決定に応じた実装 issue の起票（すべてオーナー判断待ち）
+- `start_client.rs` の `resolve_with_status` が `user_manager_env` に続けて `probe_user_manager_socket` を呼び、結果を `user_manager_connect_result` で下の「決定」の表どおりに写す
+- 期限は `user_scope.rs` の `USER_MANAGER_PROBE_TIMEOUT`（1 秒）で、`doctor` と共有する。`doctor` の判定の段階（`Refused` は Warning、期限切れは判定不能）は変えない
+- 帰結: `start` は最悪 1 秒延びる。plugin-cri の `start`（CRI-2）にも及ぶ。ベンチの `scope_wrap` とのずれは `startup-latency-bench.md`「`start` の実 connect とのずれ」
 
 ## 範囲外
 
 `delete` が委譲スコープの検出に失敗したときに記録の経路へ回すかは、#2156 のオーナー判断（2026-10-17、案 A 現状維持）で決定済み。
 
-## 承認事項（判断シート）
+## 決定
 
-すべて**未決**。番号で答えられる。
+2026-11-24 のオーナー判断（#2448）。
 
-- D1-1: start に実 connect を足すか（A 足さない／B 警告のみ／C fail-closed）
-- D1-2: C の場合の `TimedOut` の扱い（止める／通す）
-- D1-3: C の場合の `Unsupported`・`Failed` の扱い（通す／止める）
-- D1-4: probe の期限（1 秒／その他）
-- D1-5: ベンチ（`scope_wrap`）にも足すか、ずれを文書に残すか
-- D2-1: SO_PEERCRED を照合するか（A しない／B uid・gid／C pid まで）
+| 項目 | 決定 |
+| ---- | ---- |
+| D1-1 | C（実 connect を足し、失敗なら止める） |
+| D1-2 | `TimedOut`（backlog 満杯）は止める（`FAILED_PRECONDITION`） |
+| D1-3 | `Unsupported`・`Failed` は通して systemd-run に任せる |
+| D1-4 | probe の期限は 1 秒（`doctor` と同じ） |
+| D1-5 | ベンチ（`scope_wrap`）には足さず、ずれを文書に残す |
+| D2-1 | A（`SO_PEERCRED` は照合しない） |
+
+結果ごとの扱い:
+
+| 結果 | `start` |
+| ---- | ------- |
+| 成功 | 通す |
+| `Refused` | `FAILED_PRECONDITION` |
+| `TimedOut` | `FAILED_PRECONDITION` |
+| `Unsupported` | 通す |
+| `Failed` | 通す |
+
+文言は既存の `message()` と同じく、値（パス・`XDG_RUNTIME_DIR`）を載せない固定の英語。

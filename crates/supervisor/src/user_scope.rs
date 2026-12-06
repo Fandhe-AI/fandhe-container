@@ -6,10 +6,10 @@
 //! `start_contract` は OS 非依存の純ロジックを置く方針のため、unix 専用の本モジュールは別に置く。
 //!
 //! 判定は `<XDG_RUNTIME_DIR>/systemd/private`（systemd-run `--user` の直結先）が、symlink を辿らない lstat で
-//! 自 euid 所有のソケットであることの確認に限る（[`user_manager_env`]。`start` とベンチはこれだけを使う）。
-//! 死んだソケット（ファイルは残るが listener がいない）を見分ける実 connect は [`probe_user_manager_socket`] が
-//! 担い、`doctor` だけが呼ぶ（`start` への追加と接続先の `SO_PEERCRED` 照合は未実装で、判断待ち。
-//! #2448・`docs/design/user-manager-connect-precheck.md`・オーナー承認待ち）。
+//! 自 euid 所有のソケットであることの確認（[`user_manager_env`]。3 か所とも使う）と、死んだソケット
+//! （ファイルは残るが listener がいない）を見分ける期限つきの実 connect（[`probe_user_manager_socket`]。期限は
+//! [`USER_MANAGER_PROBE_TIMEOUT`]）の 2 段。実 connect は `start` と `doctor` が呼び、ベンチは呼ばない。
+//! 接続先の `SO_PEERCRED` は照合しない（#2448 の決定・`docs/design/user-manager-connect-precheck.md`）。
 //! エラー値は固定文言のみで、値（パス・`XDG_RUNTIME_DIR` の内容）を載せない。
 
 use std::ffi::{OsStr, OsString};
@@ -60,6 +60,9 @@ pub fn user_manager_env(xdg: Option<&OsStr>, euid: u32) -> Result<OsString, User
     Ok(xdg.to_os_string())
 }
 
+/// [`probe_user_manager_socket`] の期限（`start` と `doctor` で共有する。REPAIR-5）。
+pub const USER_MANAGER_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// connect の再試行間隔（listen backlog 満杯のときだけ待つ。REPAIR-5）。
 const CONNECT_BACKLOG_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -97,7 +100,7 @@ impl UserManagerConnectError {
 
 /// `<runtime_dir>/systemd/private` へ実際に接続して閉じる（CORE-3・CORE-4・REPAIR-5・#2158）。
 ///
-/// 呼び出し元は [`user_manager_env`] が成功した後の `doctor` で、その戻り値を `runtime_dir` に渡す。
+/// 呼び出し元は [`user_manager_env`] が成功した後の `start`・`doctor` で、その戻り値を `runtime_dir` に渡す。
 /// データは送らず、接続に成功したら直ちに閉じる（副作用は相手の accept と EOF の観測だけ）。`SOCK_NONBLOCK` の
 /// `connect(2)` を `deadline` まで繰り返し、`ECONNREFUSED` と `ENOENT` は再試行せず即答する（診断が目的）。
 /// lstat と connect の間にソケットを差し替えられるのは同じ uid の書き手だけで、権限の境界は増えない。

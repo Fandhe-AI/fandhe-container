@@ -14,7 +14,7 @@
 //!   errno は [`NO_CHILD_PAUSE`] を上限に待って待ち直し、busy loop にしない。`EINTR` はすぐ待ち直す。
 //! - **イベント駆動**: 待ちは `wait_event`（本番は `sigtimedwait`）。`SIGCHLD` で子の終了に即応し、
 //!   停止要求（`SIGTERM`・`SIGPWR`）でも起きる。これらは `init` が `run` の冒頭でブロックしておく前提で、
-//!   将来子を作る呼び出し元（G6・#2273）は exec の前にマスクを戻すこと（戻さないと子が `SIGTERM` を受け取れない）。
+//!   子を作るときは exec の前にマスクを戻す（`sys::spawn_dropped` が `pre_exec` で空にする。戻さないと子が `SIGTERM` を受け取れない）。
 //! - **唯一の waiter**: `waitpid(-1)` はプロセスの全ての子を回収する。ループが動き出した後に子を作る
 //!   呼び出し元は `Child::wait`・`try_wait` を使ってはならない（`ECHILD` を受け終了コードを取りこぼす）。
 //!   終了は `on_reaped` で受け取る（ゲスト内 CLI の終了コードの中継は G6・#2273 で配線する。現状の

@@ -205,8 +205,7 @@ non-dumpable・入口の検査を照合するため。本番のビルドには�
 
 `crates/plugin-cri/src/sys.rs` の `hardening` に `prctl(PR_SET_DUMPABLE / PR_GET_DUMPABLE)` と
 `syscall(SYS_close_range)` の薄いラッパーを足した（LP64 の x86_64・aarch64 の Linux のみ。他の組は `Unsupported` を返し helper は
-fail-closed で終了）。値は定数の `const _` assert と `#[test]` で具体値として固定する（plugin-cri は libc の dev-dependency を
-持たない。#3290）。
+fail-closed で終了）。値は `libc_abi` で `libc` と照合し（#3301）、定数の `const _` assert と `#[test]` で具体値として固定する。
 
 展開モード（#4847）で `sys/fd_passing.rs`（`sendmsg` / `recvmsg` による `SCM_RIGHTS` の送受信）を足した。安全な `send_fds` /
 `recv_fds` だけを公開し、`unsafe fn` を `sys` の外へ出さない。`msghdr` のレイアウト（56 バイト）・`SOL_SOCKET`・`SCM_RIGHTS`・

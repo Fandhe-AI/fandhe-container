@@ -97,6 +97,9 @@ pub const SHARE_SCAN_TIMEOUT: Duration = Duration::from_secs(1);
 /// 接続終了後の一括停止に使う総予算。core の `ResidentPlugin` は接続を閉じて 5 秒の猶予後に
 /// 強制終了するため、それより短くして `plugin.cleanup` の報告まで完了させる（REPAIR-5）。
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(4);
+/// 一括停止の待ちを強制停止の予約より早く切り上げる余裕。sleep・状態照会が上限を超えて戻っても、
+/// 強制停止を飛ばさないため（超過がこの値の 2 倍までなら呼ぶ。予算の超過はこの値まで。REPAIR-5）。
+const FORCE_HANDOFF_MARGIN: Duration = Duration::from_millis(250);
 
 const MSG_UNIMPLEMENTED: &str = "operation is not implemented";
 const MSG_UNSUPPORTED_HOST: &str = "Virtualization.framework is only available on macOS";
@@ -139,9 +142,9 @@ pub trait MacosBackend {
     fn request_stop(&self, _handle: &Self::Handle) -> StopRequest {
         StopRequest::Refused
     }
-    /// `within` を上限に状態を照会し、停止済みなら true。照会できなければ false（既定）。
-    fn poll_stopped(&self, _handle: &Self::Handle, _within: Duration) -> bool {
-        false
+    /// `within` を上限に状態を照会する。既定は照会できない扱い（`stop_all` はその VM を強制停止へ回す）。
+    fn poll_stopped(&self, _handle: &Self::Handle, _within: Duration) -> StopPoll {
+        StopPoll::QueryFailed
     }
     /// [`MacosBackend::request_stop`] と [`MacosBackend::poll_stopped`] が 1 回に最大で待つ時間（既定 0）。
     fn request_timeout(&self) -> Duration {
@@ -158,6 +161,18 @@ pub enum StopRequest {
     Requested,
     /// 要求できなかった・失敗した・期限内に決着しなかった。
     Refused,
+}
+
+/// [`MacosBackend::poll_stopped`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopPoll {
+    /// 停止済み（`Stopped`）。
+    Stopped,
+    /// まだ止まっていない（電源断の途中の `Stopping` を含む）。
+    NotStopped,
+    /// 期限内に状態を照会できなかった。`stop_all` はその VM を待たずに強制停止へ回す。
+    QueryFailed,
 }
 
 /// [`MacosBackend`] の失敗。
@@ -190,6 +205,18 @@ impl BackendError {
             self,
             BackendError::Platform(PlatformError::Vm(VmError::InvalidState {
                 state: VmState::Stopped,
+                ..
+            }))
+        )
+    }
+
+    /// 停止操作が `Stopping`（電源断の途中）で拒否された場合 true。`stop_all` は `Stopped` を待つ。
+    fn is_stopping(&self) -> bool {
+        use fandhe_container_platform_macos::vm::VmState;
+        matches!(
+            self,
+            BackendError::Platform(PlatformError::Vm(VmError::InvalidState {
+                state: VmState::Stopping,
                 ..
             }))
         )
@@ -303,9 +330,13 @@ impl MacosBackend for PlatformBackend {
         }
     }
 
-    fn poll_stopped(&self, handle: &Self::Handle, within: Duration) -> bool {
+    fn poll_stopped(&self, handle: &Self::Handle, within: Duration) -> StopPoll {
         use fandhe_container_platform_macos::vm::VmState;
-        handle.state_within(within) == Some(VmState::Stopped)
+        match handle.state_within(within) {
+            Some(VmState::Stopped) => StopPoll::Stopped,
+            Some(_) => StopPoll::NotStopped,
+            None => StopPoll::QueryFailed,
+        }
     }
 
     fn request_timeout(&self) -> Duration {
@@ -543,9 +574,10 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// 実行中の VM を総予算 `budget` 内で止め、止まった分を登録簿から外す（MAC-4・REPAIR-5）。
     ///
     /// 1. 各 VM へ協調停止を要求する（待たない）。要求できない VM は強制停止へ回す
-    /// 2. 未停止の VM の強制停止分（1 台 [`MacosBackend::stop_timeout`]）を残した時間だけ、停止を待つ
+    /// 2. 未停止の VM の強制停止分（1 台 [`MacosBackend::stop_timeout`]）と切り替えの余裕を残した時間だけ、停止を待つ
     ///    （[`PLUGIN_STOP_GRACE`] が上限）
-    /// 3. 止まらない VM だけを 1 台ずつ強制停止する
+    /// 3. 止まらない VM・照会できない VM だけを 1 台ずつ強制停止する。電源断の途中（`Stopping`）で断られたら
+    ///    その VM の予約の範囲で `Stopped` を待つ
     ///
     /// 予算に収まらない VM・停止を確認できない VM（`LaunchFailed` を含む）は `remaining` に数えて登録に残す
     /// （呼び出し側が `plugin.cleanup` と終了コードで報告する。REPAIR-3）。
@@ -554,6 +586,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             id: &'a str,
             handle: &'a H,
             requested: bool,
+            query_failed: bool,
             route: Option<StopRoute>,
         }
         let started = Instant::now();
@@ -584,6 +617,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                         id,
                         handle,
                         requested: false,
+                        query_failed: false,
                         route: None,
                     };
                     let pending = reserve(targets.len() + 1);
@@ -603,43 +637,82 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 }
             }
         }
-        // 未停止の VM の強制停止分を残した、待てる時間。
+        // 要求済みで、まだ止まっておらず照会もできている VM（待つ対象）。
+        let waiting =
+            |t: &Target<'_, B::Handle>| t.requested && !t.query_failed && t.route.is_none();
         let unstopped =
             |ts: &[Target<'_, B::Handle>]| ts.iter().filter(|t| t.route.is_none()).count();
+        // 未停止の VM の強制停止分と、強制停止へ移る余裕を残した、待てる時間。
         let slack = |n: usize| {
             let by_grace = PLUGIN_STOP_GRACE.saturating_sub(started.elapsed());
-            left().map_or(by_grace, |l| l.saturating_sub(reserve(n)).min(by_grace))
+            left().map_or(by_grace, |l| {
+                l.saturating_sub(reserve(n).saturating_add(FORCE_HANDOFF_MARGIN))
+                    .min(by_grace)
+            })
         };
-        'wait: while targets.iter().any(|t| t.requested && t.route.is_none()) {
+        'wait: while targets.iter().any(waiting) {
             for i in 0..targets.len() {
                 let n = unstopped(&targets);
                 let Some(t) = targets.get_mut(i) else { break };
-                if !t.requested || t.route.is_some() {
+                if !waiting(t) {
                     continue;
                 }
                 let s = slack(n);
                 if s.is_zero() {
                     break 'wait;
                 }
-                if backend.poll_stopped(t.handle, per_request.min(s)) {
-                    t.route = Some(StopRoute::Graceful);
+                match backend.poll_stopped(t.handle, per_request.min(s)) {
+                    StopPoll::Stopped => t.route = Some(StopRoute::Graceful),
+                    StopPoll::QueryFailed => t.query_failed = true,
+                    StopPoll::NotStopped => {}
                 }
             }
             let s = slack(unstopped(&targets));
             if s.is_zero() {
                 break;
             }
-            if targets.iter().any(|t| t.requested && t.route.is_none()) {
+            if targets.iter().any(waiting) {
                 std::thread::sleep(GRACEFUL_POLL_INTERVAL.min(s));
             }
         }
-        for t in &mut targets {
-            if t.route.is_none() && fits(per_stop) {
+        for i in 0..targets.len() {
+            let later = targets
+                .get(i + 1..)
+                .map_or(0, |rest| rest.iter().filter(|t| t.route.is_none()).count());
+            let Some(t) = targets.get_mut(i) else { break };
+            // 待ちの遅れ（sleep・照会の超過）は FORCE_HANDOFF_MARGIN まで許して強制停止を呼ぶ。
+            if t.route.is_none() && fits(per_stop.saturating_sub(FORCE_HANDOFF_MARGIN)) {
                 t.route = match backend.stop(t.handle) {
                     Ok(()) => Some(StopRoute::Forced),
                     // 要求した VM が強制停止の前に止まっていたら、遅れて協調停止で止まったものとして数える。
                     Err(e) if e.is_already_halted() && t.requested => Some(StopRoute::Graceful),
                     Err(e) if e.is_already_halted() => Some(StopRoute::AlreadyStopped),
+                    // 電源断の途中。後の VM の強制停止分を残した時間だけ `Stopped` を待つ（`Vm::shutdown` と同じ）。
+                    Err(e) if e.is_stopping() => {
+                        // 待ちはこの VM の強制停止の予約（`per_stop`）までで、後の VM の予約は残す。
+                        let settle = Instant::now().checked_add(per_stop);
+                        let within = || {
+                            let own = settle
+                                .map_or(per_stop, |d| d.saturating_duration_since(Instant::now()));
+                            left().map_or(own, |l| own.min(l.saturating_sub(reserve(later))))
+                        };
+                        let mut route = None;
+                        while !within().is_zero() {
+                            match backend.poll_stopped(t.handle, per_request.min(within())) {
+                                StopPoll::Stopped if t.requested => {
+                                    route = Some(StopRoute::Graceful)
+                                }
+                                StopPoll::Stopped => route = Some(StopRoute::AlreadyStopped),
+                                StopPoll::NotStopped => {
+                                    std::thread::sleep(GRACEFUL_POLL_INTERVAL.min(within()));
+                                    continue;
+                                }
+                                StopPoll::QueryFailed => {}
+                            }
+                            break;
+                        }
+                        route
+                    }
                     Err(_) => None,
                 };
             }

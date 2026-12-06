@@ -22,7 +22,7 @@ use fandhe_container_platform_macos::vm::{ForceReason, ShutdownOutcome, VmState}
 use fandhe_container_plugin::{RuntimeRequest, RuntimeState};
 use fandhe_container_plugin_macos::adapter::{
     BackendError, MacosBackend, MacosRuntimeAdapter, OpEvent, SHUTDOWN_BUDGET, StopAllSummary,
-    StopRequest, StopRoute,
+    StopPoll, StopRequest, StopRoute,
 };
 use fandhe_container_plugin_macos::frame_loop::TypedRequestHandler;
 use typed::*;
@@ -46,6 +46,12 @@ struct Script {
     /// 要求を受けて、この回数目の状態照会で止まったと答えるハンドル（無ければ止まらない）。
     stops_at_poll: BTreeMap<u32, u32>,
     polls: BTreeMap<u32, u32>,
+    /// 状態照会が期限内に決着しないハンドル。
+    query_fails: BTreeSet<u32>,
+    /// 強制停止を `Stopping` で断り、以後の照会で止まったと答えるハンドル。
+    stopping: BTreeSet<u32>,
+    /// 状態照会が `within` を超えて戻る時間（sleep・照会の遅れの模擬）。
+    poll_overshoot: Duration,
     requested: Vec<u32>,
     forced: Vec<u32>,
     next: u32,
@@ -67,6 +73,15 @@ impl MacosBackend for Backend {
         if self.0.borrow().halted.contains(handle) {
             return Err(halted());
         }
+        if self.0.borrow().stopping.contains(handle) {
+            self.0.borrow_mut().stops_at_poll.insert(*handle, 0);
+            return Err(BackendError::Platform(PlatformError::Vm(
+                VmError::InvalidState {
+                    op: VmOp::Stop,
+                    state: VmState::Stopping,
+                },
+            )));
+        }
         self.0.borrow_mut().forced.push(*handle);
         Ok(())
     }
@@ -83,12 +98,22 @@ impl MacosBackend for Backend {
         StopRequest::Requested
     }
 
-    fn poll_stopped(&self, handle: &u32, _within: Duration) -> bool {
+    fn poll_stopped(&self, handle: &u32, within: Duration) -> StopPoll {
+        let overshoot = self.0.borrow().poll_overshoot;
+        if !overshoot.is_zero() {
+            std::thread::sleep(within + overshoot);
+        }
         let mut s = self.0.borrow_mut();
         let n = s.polls.entry(*handle).or_insert(0);
         *n += 1;
         let n = *n;
-        s.stops_at_poll.get(handle).is_some_and(|&at| n >= at)
+        if s.query_fails.contains(handle) {
+            StopPoll::QueryFailed
+        } else if s.stops_at_poll.get(handle).is_some_and(|&at| n >= at) {
+            StopPoll::Stopped
+        } else {
+            StopPoll::NotStopped
+        }
     }
 
     fn request_timeout(&self) -> Duration {
@@ -291,4 +316,61 @@ fn mac4_repair5_4770_stop_all_mixes_graceful_and_forced_within_budget() {
             already_stopped: 0,
         }
     );
+}
+
+/// 1 台を起動したアダプタと偽の backend。
+fn one_running(tag: &str) -> (TempDir, MacosRuntimeAdapter<Backend>, Backend) {
+    let dir = TempDir::new(tag);
+    let (mut a, backend, _events) = adapter(&dir);
+    let b = bundle(dir.path(), "b", PLAIN);
+    handle_ok(&mut a, create("a", &b, None));
+    handle_ok(&mut a, start("a"));
+    (dir, a, backend)
+}
+
+fn summary(graceful: usize, forced: usize) -> StopAllSummary {
+    StopAllSummary {
+        stopped: graceful + forced,
+        remaining: 0,
+        graceful,
+        forced,
+        already_stopped: 0,
+    }
+}
+
+/// MAC-4・REPAIR-5（#4770）: 待ちの状態照会が上限を 150 ms 超えて戻っても、協調停止に応じない最後の VM の
+/// 強制停止を飛ばさない（待ちは強制停止の予約に切り替えの余裕を足した所で終わる）。
+#[test]
+fn mac4_repair5_4770_stop_all_forces_last_vm_after_wait_overshoot() {
+    let (_dir, mut a, backend) = one_running("overshoot");
+    backend.0.borrow_mut().poll_overshoot = Duration::from_millis(150);
+    assert_eq!(a.stop_all_within(Duration::from_secs(1)), summary(0, 1));
+    let s = backend.0.borrow();
+    assert_eq!(s.requested, vec![1]);
+    assert_eq!(s.forced, vec![1]);
+}
+
+/// MAC-4・REPAIR-5（#4770）: 強制停止が `Stopping`（電源断の途中）で断られた VM は、`Stopped` を待って
+/// 協調停止として数え、`remaining` に残さない（`Vm::shutdown` と同じ扱い）。
+#[test]
+fn mac4_repair5_4770_stop_all_waits_out_stopping_as_graceful() {
+    let (_dir, mut a, backend) = one_running("stopping");
+    backend.0.borrow_mut().stopping.insert(1);
+    assert_eq!(a.stop_all_within(Duration::from_secs(1)), summary(1, 0));
+    let s = backend.0.borrow();
+    assert_eq!(s.requested, vec![1]);
+    assert!(s.forced.is_empty(), "forced={:?}", s.forced);
+    drop(s);
+    assert_eq!(a.stop_all(), summary(0, 0));
+}
+
+/// MAC-4・REPAIR-5（#4770）: 状態を照会できない VM は待たずに強制停止へ進む（照会は 1 回だけ）。
+#[test]
+fn mac4_repair5_4770_stop_all_forces_vm_whose_state_query_failed() {
+    let (_dir, mut a, backend) = one_running("query-failed");
+    backend.0.borrow_mut().query_fails.insert(1);
+    assert_eq!(a.stop_all(), summary(0, 1));
+    let s = backend.0.borrow();
+    assert_eq!(s.polls.get(&1), Some(&1));
+    assert_eq!(s.forced, vec![1]);
 }

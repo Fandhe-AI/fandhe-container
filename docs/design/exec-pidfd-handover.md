@@ -51,7 +51,7 @@ CLI の `exec` コマンドが `run_command_with_pidfd` を呼ぶために必要
 
 ### 3.3 CLI 側の順序（`commands/exec.rs`）
 
-1. 要求の構築（`ExecRequest`: 絶対パス・argv・`--env` の上限検証）
+1. 要求の構築（`ExecRequest`: パスの形〔絶対パスか名前。#4941〕・argv・`--env` の上限検証）
 2. 状態ストアを開き、記録が `Running` で pid を持つことを確かめる。続けて create の起動オプション文書の launch 時 env を状態記録の世代と照合して読む（`container_options::store::launch_env_for`。SUP-12・#2713。欠落・世代不一致は exec しない）
 3. 監査の記録先を `default_audit_sink(Some(host_state_root))` で作る。**作れなければ exec しない**（監査なしで実行する経路は無い）。supervisor へ接続する前に作るのは、監査できない exec のために pidfd を複製させないため
 4. 制御チャネルから pidfd の複製を受け取る（`SCM_RIGHTS`。受け取る fd はちょうど 1 本で、`MSG_CTRUNC`・2 本以上・Ok なのに 0 本はすべて閉じて失敗）

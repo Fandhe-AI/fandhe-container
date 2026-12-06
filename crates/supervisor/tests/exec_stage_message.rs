@@ -13,7 +13,7 @@ mod linux {
     /// ERR-4・SUP-6・#4678: 段 `validate` の拒否は `exec stage validate: <本文>` の形で返る。
     #[test]
     fn err4_sup6_4678_exec_request_rejection_names_stage_in_snake_case() {
-        let relative = ExecRequest::new("relative", ["x"]).unwrap_err();
+        let relative = ExecRequest::new("bin/relative", ["x"]).unwrap_err();
         assert_eq!(relative.code(), ErrorCode::InvalidArgument);
         assert!(
             relative.message().starts_with("exec stage validate: "),

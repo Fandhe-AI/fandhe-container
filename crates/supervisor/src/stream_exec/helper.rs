@@ -22,7 +22,7 @@
 //!
 //! # 未実装・残余（REPAIR-3）
 //!
-//! - `argv` の先頭（コマンド本体）は絶対パスのみ（PATH 探索は #2439 の判断待ち）。
+//! - `argv` の先頭（コマンド本体）は絶対パスのみ。CRI Exec の名前の `PATH` 探索は未対応（#4941 は CLI exec と healthcheck に限る）。
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;

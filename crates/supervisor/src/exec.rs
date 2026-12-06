@@ -60,7 +60,7 @@
 //!   core の `spawn_exec_command`（fork → `close_range` → `execveat`）は `ExecReady` を値で受け取り、
 //!   `ExecRestrictionReport`・真偽値を受け取る入口はない（SEC-1）
 //! - **コマンドの環境と補助グループ**（SEC-1・SEC-5・TASK-163 追補・#1457）: [`run_command_with_pidfd`] はコマンドを
-//!   [`ExecRequest`]（コンテナ内の絶対パス・argv・明示の環境変数）で受け取る。**環境変数の基底は呼び出し側から
+//!   [`ExecRequest`]（コンテナ内の絶対パスか名前・argv・明示の環境変数）で受け取る。**環境変数の基底は呼び出し側から
 //!   渡せず**、worker が対象の bundle の `config.json` の `process.env`（コンテナ定義。launch がエントリポイントへ
 //!   渡すのと同じ出所）から組み立てる。呼び出し側が足せるのは、利用者がその exec に対して明示した値
 //!   （`ExecRequest::with_env`。検証済みの `EnvVar`）だけで、`execveat` の envp はこの 2 つだけから作る。exec を
@@ -609,7 +609,7 @@ pub fn default_audit_sink(
     FileAuditSink::open_in_state_root(root_override)
 }
 
-/// 稼働中コンテナの中で実行するコマンドの要求（コンテナ内の絶対パス・argv・明示の環境変数。
+/// 稼働中コンテナの中で実行するコマンドの要求（コンテナ内の絶対パスか名前・argv・明示の環境変数。
 /// SUP-6・SEC-1・TASK-163 追補・#1457）。
 ///
 /// [`run_command_with_pidfd`] の入力。**環境変数の基底は呼び出し側から渡せない**: 基底は常に、対象の記録の bundle の
@@ -642,8 +642,9 @@ impl std::fmt::Debug for ExecRequest {
 }
 
 impl ExecRequest {
-    /// 検証して作る。`path` は空でないコンテナ内の絶対パス、`args`（argv）は 1 件以上で NUL を含まない
-    /// （違反は `InvalidArgument`。fork する前に呼び出しプロセスで拒否する）。PATH 探索はしない。
+    /// 検証して作る。`path` はコンテナ内の絶対パスか `/` を含まない名前、`args`（argv）は 1 件以上で NUL を含まない
+    /// （違反は `InvalidArgument`。fork する前に呼び出しプロセスで拒否する）。名前は worker が setns した後に、
+    /// コンテナ定義と明示の env を重ねた `PATH` で探す（`ExecCommand::new`。SUP-6・#4941）。
     pub fn new<P, A>(path: P, args: A) -> Result<Self, TraitError>
     where
         P: Into<std::path::PathBuf>,
@@ -678,8 +679,12 @@ impl ExecRequest {
             env: Vec::new(),
             env_bytes: 0,
         };
-        // パス・argv の書式は、環境を足す前の時点で確かめられる。
-        request.command(&ContainerEnv::empty())?;
+        // パス・argv の書式は、環境を足す前の時点で確かめる。名前の探索に要る `PATH` はまだ無いため仮の値を置く
+        // （本当の `PATH` の有無は worker が `command` で確かめる）。
+        let shape = ContainerEnv::empty()
+            .with_var("PATH", "/")
+            .map_err(from_exec_error)?;
+        request.command(&shape)?;
         Ok(request)
     }
 
@@ -711,7 +716,7 @@ impl ExecRequest {
         Ok(self)
     }
 
-    /// コンテナ内の絶対パス。
+    /// コンテナ内の絶対パス、または `PATH` で探す名前。
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -3963,7 +3968,7 @@ mod tests {
     fn sup6_sec1_task163_exec_request_builds_env_from_definition_and_explicit_vars() {
         use crate::container_options::env::EnvVar;
         for bad in [
-            ExecRequest::new("relative", ["x"]).unwrap_err(),
+            ExecRequest::new("bin/relative", ["x"]).unwrap_err(),
             ExecRequest::new("/bin/true", [] as [&str; 0]).unwrap_err(),
             ExecRequest::new("/bin/true", ["a\0b"]).unwrap_err(),
         ] {
@@ -4028,6 +4033,37 @@ mod tests {
                 .command(&base)
                 .unwrap(),
             ExecCommand::new("/bin/app", ["app"], &base).unwrap()
+        );
+    }
+
+    /// SUP-6・SUP-4・#4941: 名前の要求は受け、探索に使う `PATH` はコンテナ定義へ明示の env を重ねた最終の値。
+    /// `PATH` が無ければ worker の組み立てで値を載せない `InvalidArgument` になる。
+    #[test]
+    fn sup6_4941_exec_request_accepts_names_and_uses_the_final_path() {
+        use crate::container_options::env::EnvVar;
+        let request = ExecRequest::new("true", ["true"]).unwrap();
+        assert_eq!(request.path(), std::path::Path::new("true"));
+        let base = ContainerEnv::empty().with_var("PATH", "/usr/bin").unwrap();
+        assert_eq!(
+            request.command(&base).unwrap(),
+            ExecCommand::new("true", ["true"], &base).unwrap()
+        );
+        let explicit = request
+            .clone()
+            .with_env(&[EnvVar::parse("PATH=/opt/bin").unwrap()])
+            .unwrap();
+        let expected = ContainerEnv::empty().with_var("PATH", "/opt/bin").unwrap();
+        assert_eq!(
+            explicit.command(&base).unwrap(),
+            ExecCommand::new("true", ["true"], &expected).unwrap()
+        );
+        let missing = request
+            .command(&ContainerEnv::empty().with_var("K", "V").unwrap())
+            .unwrap_err();
+        assert_eq!(missing.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            missing.message(),
+            "exec stage validate: process.env has no PATH to search the entrypoint name in"
         );
     }
 

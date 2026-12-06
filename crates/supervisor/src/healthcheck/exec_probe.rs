@@ -9,8 +9,8 @@
 //! # 結線の範囲（REPAIR-3）
 //! 本モジュールは判定の実装まで。monitor への結線は `super::wiring` の `ExecHealthProbeFactory`・`crate::run::monitor_with_health`。
 //! 周期実行のスレッドは monitor が戻る前に止めて回収するため、restart の quiesce の参加者への登録は要らない。
-//! `argv[0]` の PATH 解決と timeout 上限の見直しは #2439（オーナー判断待ち）で、それまでは `argv[0]` を絶対パスに限り、
-//! 60 秒超の timeout は既存の拒否のまま。
+//! `argv[0]` は絶対パスか名前で、名前は exec と同じくコンテナの `PATH` で探す（判断は
+//! `docs/design/healthcheck-argv-timeout.md`）。
 //!
 //! # 出力の扱い（stdout / stderr）
 //! コマンドの stdout / stderr は結合した 1 本で、先頭 [`OUTPUT_CAP`] バイトだけを保持する。`state.json`（`health` は列挙のまま）にも
@@ -637,14 +637,14 @@ impl Drop for BusyGuard<'_> {
 }
 
 impl ExecHealthProbe {
-    /// 検証済みの定義と対象から作る。`argv[0]` が絶対パスでなければ `InvalidArgument`（PATH 探索はしない。#2439 の
-    /// 判断まで現行の拒否を保つ）。メッセージは固定で、コマンドの中身を出さない。
+    /// 検証済みの定義と対象から作る。`argv[0]` が `/` を含む相対パスなら `InvalidArgument`（名前はコンテナの `PATH`
+    /// で探す。#4941）。メッセージは固定で、コマンドの中身を出さない。
     pub fn new(
         definition: &HealthcheckDefinition,
         target: HealthExecTarget,
     ) -> Result<Self, TraitError> {
         let command = definition.command().to_vec();
-        // helper と同じ規則で事前に確かめる（絶対パス・件数・サイズ・NUL）。
+        // helper と同じ規則で事前に確かめる（絶対パスか名前・件数・サイズ・NUL）。
         HealthExecArgs::new(
             target.state_root.clone(),
             target.id.clone(),
@@ -1540,18 +1540,22 @@ mod tests {
         )
     }
 
-    /// SEC-1（#2441）: 相対の argv[0] は固定メッセージで拒否し、コマンドの中身を含めない。
+    /// SEC-1（#2441）・SUP-4（#4941）: `/` を含む相対の argv[0] は固定メッセージで拒否し、コマンドの中身を含めない。
+    /// 名前（`/` を含まない）は受ける（`PATH` の探索は helper の worker が行う）。
     #[test]
     fn sup4_2441_relative_argv0_is_rejected_without_leaking_the_command() {
         let err = ExecHealthProbe::new(
-            &definition(&["relative-secret-cmd", "--token=abc"]),
+            &definition(&["bin/relative-secret-cmd", "--token=abc"]),
             target(),
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
-        assert!(!err.message().contains("secret"));
-        assert!(!err.message().contains("abc"));
+        assert_eq!(
+            err.message(),
+            "exec stage validate: the exec path must be an absolute path or a name without '/'"
+        );
         assert!(ExecHealthProbe::new(&definition(&["/bin/true"]), target()).is_ok());
+        assert!(ExecHealthProbe::new(&definition(&["true"]), target()).is_ok());
     }
 
     /// REPAIR-5（#2441）: 同時実行の 2 本目は `Unavailable`、`cancel` は即座に戻り直近の試行の旗を立てる。

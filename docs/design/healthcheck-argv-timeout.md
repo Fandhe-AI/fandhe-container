@@ -2,9 +2,11 @@
 
 healthcheck コマンドの `argv[0]` をどう解決するかと、timeout の上限の食い違いをどう解くかの判断材料を整理する（SUP-4・SUP-6・STACK-2・REPAIR-5・TASK-161 追補。#2439）。
 
-> **位置づけ**: **オーナー承認待ち**。本書は決定ではなく判断材料である。決まるまで現行の挙動（60 秒超の timeout は構築時に拒否・本番の exec アダプタは未実装）を保つ（fail-closed）。判断の窓口は #2439。関連: #2441（本番 HealthProbe アダプタ）・#2407・#495・#2314（PR #2331）・#863・#492。spec の SUP-4 は解決方式も上限値も定めておらず、いずれも本実装の判断である。
+> **位置づけ**: **決定済み**（2026-11-24。#2439 で 1-B・2-A）。実装と細部の決定は #4941（本書「実装で決めたこと」）。関連: #2441（本番 HealthProbe アダプタ）・#2407・#495・#2314（PR #2331）・#863・#492。spec の SUP-4 は解決方式も上限値も定めておらず、いずれも本実装の判断である。
 
 ## 現状
+
+決定前の挙動（#4941 で変更した）。
 
 | 箇所 | 挙動 |
 | ---- | ---- |
@@ -57,6 +59,39 @@ PoC-17（`docs/spec/03-poc/supervisor-model/`）の healthcheck は `execvp`（P
 
 いずれの選択でも関係するコード: `healthcheck.rs` のモジュール doc（既知の食い違い）・`MAX_TIMEOUT`、`periodic.rs` の `from_definition` と試験 `sup4_periodic_timeout_limit`、2-B なら `health.rs` の 2 関数の上限検査。
 
+## 実装で決めたこと（#4941）
+
+細部 3 点（#2439 では決めていない）。いずれも閉じる側（fail-closed）を選んだ。
+
+### 細部 1: どの `PATH` を使うか
+
+- 採用: 子が実際に受け取る最終の env の `PATH`。重ね順は config の `process.env`、launch の env、exec 要求の明示 env で、後勝ち。healthcheck は自前の env を持たないため、実質は起動時の `process.env` の `PATH` になる
+- `PATH` が無いとき: 既定値を補わず `InvalidArgument`（段 `validate`、`process.env has no PATH to search the entrypoint name in`）。core の launch（#2314）と同じ
+- 理由: 探す `PATH` と子が見る `PATH` が一致する（runc・Docker と同じ）。探索は setns 後のコンテナの `/` の下に閉じるため、明示 env で `PATH` を変えても権限は増えない。supervisor 自身の `PATH` は使わない（ホストの値で、コンテナと無関係）
+- 却下: 既定の `PATH` を補う案（コンテナが意図しない場所を探す。後から足せる）、healthcheck 定義に env を足す案（スキーマの変更で、#2439 の範囲外）
+
+### 細部 2: `/` を含む相対パス
+
+- 採用: 拒否（`InvalidArgument`、段 `validate`、`the exec path must be an absolute path or a name without '/'`）
+- 理由: exec の cwd はコンテナの `/` に固定で、cwd 起点の解決に意味のある起点が無い。拒否は後から緩められる
+- 却下: launch と同じ cwd 起点の解決（`Entrypoint::cwd_relative`）。exec では `/` 起点と同じになり、書き方の違いだけで同じものを指す経路が増える
+
+### 細部 3: 見つからない・実行できないときの構造化エラー
+
+| 場面 | code | 段・step | 文言（固定・値なし） |
+| ---- | ---- | -------- | -------------------- |
+| `PATH` が無い・絶対パスの要素が無い・名前の形が不正 | `INVALID_ARGUMENT` | `validate` | core の固定文言（例 `process.env has no PATH to search the entrypoint name in`） |
+| `/` を含む相対パス | `INVALID_ARGUMENT` | `validate` | `the exec path must be an absolute path or a name without '/'` |
+| どの候補にも実行できる通常ファイルが無い | `NOT_FOUND` | exec・`open_entrypoint`（終了コード 127） | `the entrypoint name was not found in PATH` |
+
+- healthcheck では `NotStarted`（step と code だけを記録し、command の中身を出さない）になり、probe は `Internal` を返す（既存の扱い）
+- 理由: core の launch と同じ語彙で、値（名前・`PATH`）を載せない既存方針に揃う。新しい code・文言を増やさない
+
+### 対象外
+
+- CRI の Exec（`stream_exec` の helper と plugin-cri）は絶対パスのまま。#4941 の範囲は CLI の exec と healthcheck
+- 60 秒を超える timeout は `HealthcheckDefinition::parse` で拒否する（stack・compose は supervisor の検証で失敗する。stack・compose-convert のコードは変えない）
+
 ## Docker / compose の挙動
 
 一次情報（Docker ドキュメント・moby・compose-spec）での照合は未実施で、本書では断定しない。決定前に次を確認する: exec 形式の `PATH` 解決の有無、`CMD-SHELL` が `/bin/sh -c` か、`timeout` の既定値と上限の有無、compose-spec の `healthcheck.test` / `timeout` の定義。
@@ -80,5 +115,5 @@ PoC-17（`docs/spec/03-poc/supervisor-model/`）の healthcheck は `execvp`（P
 
 | 論点 | 選択 | 決定日 | 理由 |
 | ---- | ---- | ------ | ---- |
-| 1: argv[0] の解決方式 | （未決） | | |
-| 2: timeout の上限 | （未決） | | |
+| 1: argv[0] の解決方式 | 1-B（コンテナの `PATH` で解決。exec も同じ） | 2026-11-24 | Docker と同じ書き方が通る。core（#2314）と規則が揃う（#2439） |
+| 2: timeout の上限 | 2-A（`MAX_TIMEOUT` を 60 秒へ） | 2026-11-24 | 実際の healthcheck は数十秒以内（PoC-17 の期限も 5〜60 秒）。後から広げられる（#2439） |

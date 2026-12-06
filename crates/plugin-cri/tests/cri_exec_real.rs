@@ -91,11 +91,61 @@ impl Drop for TempDir {
 }
 
 /// 子プロセスのガード。Drop で kill し、期限つきで回収する（REPAIR-5）。
-struct ChildGuard(Child);
+struct ChildGuard(Child, StderrTail);
 
 impl ChildGuard {
     fn exited(&mut self) -> Option<std::process::ExitStatus> {
         self.0.try_wait().ok().flatten()
+    }
+
+    /// 失敗の報告用の 1 行目（終了状態）と stderr の末尾。
+    fn diagnostics(&mut self) -> String {
+        let status = self.exited();
+        format!(
+            "plugin exit status={status:?} stderr tail:\n{}",
+            self.1.text(status.is_some())
+        )
+    }
+}
+
+/// plugin の stderr の末尾（最大 `STDERR_TAIL_MAX` バイト）。読み手のスレッドが pipe を読み続ける（#5223 の診断）。
+struct StderrTail {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+const STDERR_TAIL_MAX: usize = 16 * 1024;
+/// 終了済みの子の stderr を読み切るのを待つ上限（supervisor 等の子孫が書き込み端を持つと EOF が来ないため）。
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+impl StderrTail {
+    fn spawn(mut pipe: std::process::ChildStderr) -> Self {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = buf.clone();
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    return;
+                }
+                let mut b = sink.lock().unwrap_or_else(|e| e.into_inner());
+                b.extend_from_slice(chunk.get(..n).unwrap_or_default());
+                let over = b.len().saturating_sub(STDERR_TAIL_MAX);
+                b.drain(..over);
+            }
+        });
+        Self { buf, reader }
+    }
+
+    /// 末尾を文字列で返す。`exited` なら読み手が EOF まで読むのを上限つきで待つ。
+    fn text(&self, exited: bool) -> String {
+        let start = Instant::now();
+        while exited && !self.reader.is_finished() && start.elapsed() < STDERR_DRAIN_GRACE {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&b).into_owned()
     }
 }
 
@@ -115,7 +165,7 @@ impl Drop for ChildGuard {
 /// 環境を引き継いで本番バイナリを spawn する（`XDG_RUNTIME_DIR` 等を systemd --user の private ソケットへ届けるため
 /// `env_clear` しない）。
 fn spawn_server_inherit_env(bin: &Path, sock: &Path) -> ChildGuard {
-    let child = Command::new(bin)
+    let mut child = Command::new(bin)
         .arg("--socket")
         .arg(sock)
         .stdin(Stdio::null())
@@ -123,7 +173,8 @@ fn spawn_server_inherit_env(bin: &Path, sock: &Path) -> ChildGuard {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn plugin binary");
-    ChildGuard(child)
+    let tail = StderrTail::spawn(child.stderr.take().expect("piped stderr"));
+    ChildGuard(child, tail)
 }
 
 /// plugin と supervisor だけを 0700 の専用ディレクトリへ複製して返す（SUP-14）。隣に特権ランチャーがあると
@@ -158,13 +209,8 @@ async fn connect_when_ready_with(
 ) -> Channel {
     let start = Instant::now();
     loop {
-        if let Some(status) = guard.exited() {
-            let mut err = String::new();
-            if let Some(mut s) = guard.0.stderr.take() {
-                use std::io::Read;
-                let _ = s.read_to_string(&mut err);
-            }
-            panic!("plugin binary exited early: {status:?}: {err}");
+        if guard.exited().is_some() {
+            panic!("plugin binary exited early: {}", guard.diagnostics());
         }
         if sock.exists() {
             match connect_uds_channel(sock, &config, Box::new(JsonLinesPeerAuthObserver::new()))
@@ -296,8 +342,8 @@ async fn exec_once(c: &mut RuntimeServiceClient<Channel>, id: &str, cmd: &[&str]
     });
     let (stdout, stderr, raw, goaway) = tokio::time::timeout(Duration::from_secs(90), join)
         .await
-        .expect("exec deadline")
-        .expect("join");
+        .unwrap_or_else(|_| panic!("exec deadline: cmd={cmd:?}"))
+        .unwrap_or_else(|e| panic!("exec join: cmd={cmd:?}: {e:?}"));
     let text = String::from_utf8_lossy(&raw).into_owned();
     let status = mini_json::parse(&text).unwrap_or_else(|| panic!("status is not JSON: {text}"));
     ExecOutcome {
@@ -2763,6 +2809,8 @@ async fn production_binary_exec_real() {
             }
             None => Err(reclaim::AttemptFailure::Deadline),
         };
+        // 失敗した回は、回収が plugin を差し替える前に、その終了状態と stderr の末尾を取っておく（#5223 の診断）。
+        let r2_diag = r2.is_err().then(|| lock_srv(&srv).guard.diagnostics());
         // 段 4 の後は plugin-cri が再起動済みなので、回収は共有の入れ物の最新の接続で行う（死んでいれば起動し直す）。
         let mut c = RuntimeServiceClient::new(lock_srv(&srv).ch.clone());
         let rr2 = reclaim::reclaim_restarting(
@@ -2776,6 +2824,14 @@ async fn production_binary_exec_real() {
         let rep2 = rr2.final_report();
         if let Some(line) = reclaim::left_line(TEST, rep2) {
             eprintln!("{line}");
+        }
+        if let Some(diag) = r2_diag {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "{TEST}: diag attempt 2 failed; reclaim restarted plugin={}\n{diag}",
+                rr2.restarted()
+            );
         }
         match r2 {
             // 成功時だけ「plugin が生きたまま」を確かめる。失敗・期限切れの回は起動し直しが正当なので、

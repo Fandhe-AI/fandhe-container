@@ -61,6 +61,8 @@ pub struct Spdy {
     pub pings: Vec<u32>,
     pub goaway: Option<u32>,
     pub eof: bool,
+    /// 読み待ちの対象（EOF・期限切れの失敗の報告に使う）。
+    pub waiting: String,
 }
 
 /// 応答のヘッダ部を 1 バイトずつ読む（後続の SPDY フレームを食わない）。
@@ -132,6 +134,7 @@ impl Spdy {
             pings: Vec::new(),
             goaway: None,
             eof: false,
+            waiting: String::new(),
         }
     }
 
@@ -141,9 +144,31 @@ impl Spdy {
         self.tcp.write_all(&out).expect("send");
     }
 
+    /// 受け取り済みのフレームの要約（失敗の報告用）。
+    pub fn received(&self) -> String {
+        let mut replies: Vec<_> = self.replies.iter().copied().collect();
+        replies.sort_unstable();
+        let mut fin: Vec<_> = self.fin.iter().copied().collect();
+        fin.sort_unstable();
+        let mut data: Vec<_> = self.data.iter().map(|(k, v)| (*k, v.len())).collect();
+        data.sort_unstable();
+        format!(
+            "syn_reply={replies:?} data_bytes={data:?} fin={fin:?} rst={:?} goaway={:?} pings={}",
+            self.rsts,
+            self.goaway,
+            self.pings.len()
+        )
+    }
+
     /// 次のフレームを 1 つ読んで蓄積する。読み取りの期限切れ（5 秒）は失敗にする。
+    /// 失敗の報告には、読み待ちの対象と受け取り済みのフレームを添える。
     pub fn pump_one(&mut self) {
-        assert!(!self.eof, "connection closed unexpectedly");
+        assert!(
+            !self.eof,
+            "connection closed unexpectedly while waiting for {}; received: {}",
+            self.waiting,
+            self.received()
+        );
         let frame = loop {
             if let Some(frame) = self.dec.next_frame().expect("decode") {
                 break Some(frame);
@@ -152,7 +177,11 @@ impl Spdy {
             match self.tcp.read(&mut buf) {
                 Ok(0) => break None,
                 Ok(n) => self.dec.extend(buf.get(..n).unwrap_or_default()),
-                Err(e) => panic!("read failed (no frame within the deadline): {e}"),
+                Err(e) => panic!(
+                    "read failed (no frame within the deadline) while waiting for {}: {e}; received: {}",
+                    self.waiting,
+                    self.received()
+                ),
             }
         };
         let Some(frame) = frame else {
@@ -196,6 +225,7 @@ impl Spdy {
             unidirectional: false,
             headers: h,
         });
+        self.waiting = format!("SYN_REPLY of stream {id}");
         while !self.replies.contains(&id) {
             assert!(
                 !self.rsts.iter().any(|(rid, _)| *rid == id),
@@ -204,6 +234,7 @@ impl Spdy {
             );
             self.pump_one();
         }
+        self.waiting.clear();
         id
     }
 
@@ -217,24 +248,30 @@ impl Spdy {
 
     /// 指定ストリームの FIN まで読み、そこまでの内容を返す。
     pub fn read_until_fin(&mut self, id: u32) -> Vec<u8> {
+        self.waiting = format!("FIN of stream {id}");
         while !self.fin.contains(&id) {
             self.pump_one();
         }
+        self.waiting.clear();
         self.data.get(&id).cloned().unwrap_or_default()
     }
 
     /// 指定ストリームに `want` バイト届くまで読む。
     pub fn read_at_least(&mut self, id: u32, want: usize) -> Vec<u8> {
+        self.waiting = format!("{want} bytes on stream {id}");
         while self.data.get(&id).map_or(0, Vec::len) < want {
             self.pump_one();
         }
+        self.waiting.clear();
         self.data.get(&id).cloned().unwrap_or_default()
     }
 
     pub fn wait_goaway(&mut self) -> u32 {
+        self.waiting = "GOAWAY".to_string();
         while self.goaway.is_none() {
             self.pump_one();
         }
+        self.waiting.clear();
         self.goaway.expect("goaway")
     }
 }

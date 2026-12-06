@@ -26,7 +26,7 @@
 ## 配布物への同梱
 
 - 配布物（バイナリ・パッケージ・コンテナイメージ・アーカイブ）には `LICENSE-APACHE`・`LICENSE-MIT`・`NOTICE`・`make third-party-licenses` の出力を同梱する
-- 現状は crates.io 公開も配布物の生成も無効（全 crate が `publish = false`、`release.yml` は発火条件を無効化中）で、同梱の自動化は無い。公開・配布を有効化する前に、crate パッケージとバイナリ配布物へ `NOTICE` を含める設計を行う
+- 現状は crates.io 公開も配布物の生成も無効（全 crate が `publish = false` で、`release.yml` は起動しても公開対象が無く失敗する）で、同梱の自動化は無い。公開・配布を有効化する前に、crate パッケージとバイナリ配布物へ `NOTICE` を含める設計を行う
 
 ## subagent への適用
 

@@ -1,12 +1,11 @@
-//! rootfs の `/sys` への読み取り専用の sysfs の供給（TASK-29 追補・#2020・SEC-2・OCI-4・CORE-1）。
+//! rootfs の `/sys` への読み取り専用の sysfs の供給（TASK-29 追補・SEC-2・OCI-4・CORE-1）。
 //!
 //! # 役割と呼び出し文脈
 //!
-//! `mounts[]` の `{"destination":"/sys","type":"sysfs"}` を検証済みの [`SysfsMountSpec`] に変えたもの
-//! （`oci_runtime::start` が検証し、本番 launcher が `PrePivotSetup::sysfs` へ渡す）を、pivot 前段の
-//! `run_pre_pivot` が「`verify_pinned` の直後・`create_default_devices` の前」で適用する。procfs を
-//! `prepare_rootfs` が `rootfs/proc` に載せるのと対の位置で、`readonly_paths`（`/sys` の再帰 ro bind）より前に
-//! 載せるため、その保護は本段が載せたマウントの上に重なる（#2005 の順序）。
+//! `mounts[]` の `{"destination":"/sys","type":"sysfs"}` を検証済みの [`SysfsMountSpec`] に変えたもの（`oci_runtime::start` が検証し、
+//! 本番 launcher が `PrePivotSetup::sysfs` へ渡す）を、pivot 前段の `run_pre_pivot` が「`verify_pinned` の直後・`create_default_devices`
+//! の前」で適用する。procfs を `prepare_rootfs` が `rootfs/proc` に載せるのと対の位置で、`readonly_paths`（`/sys` の再帰 ro
+//! bind）より前に載せるため、その保護は本段が載せたマウントの上に重なる。
 //!
 //! ```text
 //! prepare_rootfs -> verify_pinned -> mount_sysfs(&isolation, &prepared, &spec) -> create_default_devices
@@ -14,68 +13,63 @@
 //! ```
 //!
 //! 本関数の成功の証跡（[`SysfsReport`]）は `run_pre_pivot` が保持して `masked_paths` 段へ渡す。証跡を受けた構成でだけ、
-//! `masked_paths` が `/sys/devices/virtual/powercap`・`/sys/firmware`・`/sys/devices/system/cpu/cpuN/thermal_throttle`
-//! （存在するもの）を読み取り専用の空 tmpfs で覆う（#2014）。覆いは本段の事後検証（`check_sysfs_tree`）より後に載る。
+//! `masked_paths` が `/sys/devices/virtual/powercap`・`/sys/firmware`・`/sys/devices/system/cpu/cpuN/thermal_throttle`（存在するもの）を読み
+//! 取り専用の空 tmpfs で覆う。覆いは本段の事後検証（`check_sysfs_tree`）より後に載る。
 //!
 //! # 供給方式（事前に決める。縮退しない）
 //!
-//! 呼び出しスレッドの user namespace が初期 namespace かどうか（`/proc/thread-self/ns/user` の inode が
-//! `USER_NS_INIT_INO` か）で、[`select_sysfs_source`] が方式を**事前に**決める。
+//! 呼び出しスレッドの user namespace が初期 namespace かどうか（`/proc/thread-self/ns/user` の inode が `USER_NS_INIT_INO` か）で、
+//! [`select_sysfs_source`] が方式を**事前に**決める。
 //!
 //! | 方式 | 条件 | 動作 |
 //! | -- | -- | -- |
 //! | [`SysfsSource::Fresh`] | 初期 user namespace（ホスト root。試験経路） | 新しい sysfs を `ro,nosuid,nodev,noexec` で `mount(2)` |
 //! | [`SysfsSource::HostReadOnlyRbind`] | それ以外（rootless。本番の `start` 経路は常にここ） | ホストの `/sys` を再帰 bind し、切り離したまま再帰で `ro,noexec`（`nosuid`・`nodev` は常時）を付けてから載せる |
 //!
-//! 新しい sysfs の `mount(2)` は、その network namespace を所有する user namespace の `CAP_SYS_ADMIN` を要する。
-//! コンテナは自前の network namespace を持たない（`start` が `network` namespace を `UNIMPLEMENTED` で拒否）ため、
-//! user namespace の中では新しい sysfs を載せられない。結果で選ぶ縮退（`EPERM` で rbind へ移る）は、想定外の拒否
-//! （LSM 等）を隠すため採らない。選んだ方式が失敗したら、もう一方へは移らず失敗で止める（fail-closed）。
-//! コンテナ自身の network namespace を作れるようになったら、user namespace の中でも新しい sysfs を載せる選び方へ
-//! 見直す（将来仕様。REPAIR-3）。
+//! 新しい sysfs の `mount(2)` は、その network namespace を所有する user namespace の `CAP_SYS_ADMIN` を要する。コンテナは自前の
+//! network namespace を持たない（`start` が `network` namespace を `UNIMPLEMENTED` で拒否）ため、user namespace の中では新しい sysfs
+//! を載せられない。結果で選ぶ縮退（`EPERM` で rbind へ移る）は、想定外の拒否（LSM 等）を隠すため採らない。
+//! 選んだ方式が失敗したら、もう一方へは移らず失敗で止める（fail-closed）。コンテナ自身の network namespace を
+//! 作れるようになったら、user namespace の中でも新しい sysfs を載せる選び方へ見直す（将来仕様。REPAIR-3）。
 //!
 //! # 契約
 //!
-//! - **fd 起点**: [`PreparedRootfs`] の新しい mount top の fd から `sys` を `O_PATH|O_DIRECTORY|O_NOFOLLOW` で開く。
-//!   rootfs の `sys` は作らない（無い・symlink・非ディレクトリは `path_missing`・`path_symlink_or_not_directory` の
-//!   違反記録つきで拒否。procfs と同じ「自動作成しない」契約）。宛先は常に `/sys` で、利用者由来の文字列は
-//!   `mount(2)` に渡らない（source・fstype は静的、data は NULL）
+//! - **fd 起点**: [`PreparedRootfs`] の新しい mount top の fd から `sys` を `O_PATH|O_DIRECTORY|O_NOFOLLOW` で開く。rootfs の `sys` は
+//!   作らない（無い・symlink・非ディレクトリは `path_missing`・`path_symlink_or_not_directory` の違反記録つきで拒否。procfs
+//!   と同じ「自動作成しない」契約）。宛先は常に `/sys` で、利用者由来の文字列は `mount(2)` に渡らない
+//!   （source・fstype は静的、data は NULL）
 //! - **ホストへ伝播させない**: マウント直前に宛先のマウントが shared でないことを確かめる
 //! - **属性を付けてから見せる**: rbind は切り離した複製に属性を付けてから載せる（属性の無い状態をコンテナへ見せない）
 //! - **事後条件**: 載せた後に `sys` を開き直し、そのマウントが sysfs で、`/sys` とその配下のすべてのマウントが
-//!   `ro,nosuid,nodev,noexec` であることを mountinfo で確かめる（[`check_sysfs_tree`]）。満たさなければ
-//!   `FailedPrecondition`。rbind はホストの `/sys` 配下のマウント（cgroup2・securityfs・bpf 等）を持ち込むため、
-//!   その一つでも rw なら起動しない。`exec::setns` の「コンテナの中から cgroupfs に書けない」前提はこの再帰 ro と
-//!   `CAP_SYS_ADMIN` の削減・seccomp の mount 系の拒否に支えられる
-//! - **rbind の最上位の ro は user namespace の root から外せる（ホステッド runner での観測。#2305・#2789）**:
-//!   `platform-ci`（ubuntu-latest。GitHub ホステッド runner、イメージ ubuntu-24.04・20261012.334.1、カーネルは同イメージの
-//!   リリースノートの `6.17.0-1022-azure`。一次の記録は CI の step summary の `kernel:` 行）の初回（PR #2781・run 40271388345）で、
-//!   ホストの `/sys` が rw のとき、防御なし（全 capability・seccomp なし）の `mount_setattr(attr_clr=MOUNT_ATTR_RDONLY)` は
-//!   最上位の ro を外せた（`ro_clear_errno=0`・`top_ro_after_clear=false`）。複製に後から付けた ro には `MNT_LOCK_READONLY` が立たない。
-//!   子マウント 19 件は ro のまま（`children_ro_after_clear=true`。再帰では外していない）。外した後の書き込み用 `open` は
-//!   観測した 4 パスで `EACCES` だったが、これはホストの root 所有ファイルの DAC によるもので、ro の代わりになる保証ではない。
+//!   `ro,nosuid,nodev,noexec` であることを mountinfo で確かめる（[`check_sysfs_tree`]）。満たさなければ `FailedPrecondition`。rbind
+//!   はホストの `/sys` 配下のマウント（cgroup2・securityfs・bpf 等）を持ち込むため、その一つでも rw なら起動しない。
+//!   `exec::setns` の「コンテナの中から cgroupfs に書けない」前提はこの再帰 ro と `CAP_SYS_ADMIN` の削減・seccomp の mount
+//!   系の拒否に支えられる
+//! - **rbind の最上位の ro は user namespace の root から外せ得る**: 複製に後から付けた ro には `MNT_LOCK_READONLY` が
+//!   立たないため、防御なし（全 capability・seccomp なし）の `mount_setattr(attr_clr=MOUNT_ATTR_RDONLY)` はホストの `/sys` が rw
+//!   のとき最上位の ro を外せた（`ro_clear_errno=0`・`top_ro_after_clear=false`。子マウントは再帰では外さず ro のまま）。
 //!   防御あり（組み込みの `CapabilityDrop`・`Seccomp` 段の通過後）は `EPERM` で拒否された（`ro_clear_defended_errno=1`）。
-//!   観測はホステッド runner の 1 回分で、一般化しない。rootful 経路と別カーネルの実測は #2305・#1621（人間担当）に残る。
-//!   ro をロックさせる緩和策は別判断で、ここでは行わない
-//! - **/sys の ro を保つ前提**: コンテナ内から最上位の ro が外されないことは次の 2 つだけに依存する。(1) CapabilityDrop の
-//!   許可集合に `CAP_SYS_ADMIN` が無いこと（`ContainerCapabilities` は OCI 既定の部分集合だけを表し add の経路が無い）、
-//!   (2) 既定の seccomp が `mount_setattr` と mount 系（`mount`・`umount2`・`open_tree`・`move_mount`・`fsopen`・`fsconfig`・
-//!   `fsmount`・`fspick`）を `ERRNO(EPERM)`（supervisor 経路は `USER_NOTIF` で `-EPERM`）で拒否すること。両段は
-//!   `StagePipeline` の組み込みの固定段でフックでは差し替えられない。前提を固定する試験（名前のみ記す）:
-//!   `seccomp` の `bpf_tests::sec2_sysfs_ro_premise_native_filter_denies_mount_family_with_eperm`、
-//!   `capabilities` の `tests::sec2_sysfs_ro_premise_default_caps_lack_sys_admin`・`tests::sec1_oci_default_mask_matches_docker_capeff`・
+//!   ホステッド runner（`platform-ci`。ubuntu-24.04・カーネル `6.17.0-1022-azure`）の 1 回分の観測で、一般化しない。
+//!   rootful 経路と別カーネルの実測は #2305・#1621（人間担当）に残る。ro をロックさせる緩和策は別判断で、ここでは行わない
+//! - **/sys の ro を保つ前提**: コンテナ内から最上位の ro が外されないことは次の 2 つだけに依存する。(1)
+//!   CapabilityDrop の許可集合に `CAP_SYS_ADMIN` が無いこと（`ContainerCapabilities` は OCI 既定の部分集合だけを表し add の
+//!   経路が無い）、(2) 既定の seccomp が `mount_setattr` と mount 系（`mount`・`umount2`・`open_tree`・`move_mount`・`fsopen`・
+//!   `fsconfig`・`fsmount`・`fspick`）を `ERRNO(EPERM)`（supervisor 経路は `USER_NOTIF` で `-EPERM`）で拒否すること。両段は
+//!   `StagePipeline` の組み込みの固定段でフックでは差し替えられない。前提を固定する試験（名前のみ記す）: `seccomp`
+//!   の `bpf_tests::sec2_sysfs_ro_premise_native_filter_denies_mount_family_with_eperm`、`capabilities` の
+//!   `tests::sec2_sysfs_ro_premise_default_caps_lack_sys_admin`・`tests::sec1_oci_default_mask_matches_docker_capeff`・
 //!   `tests::sec1_container_capabilities_restrict_only_subsets`、`exec/stages.rs` の `core1_empty_pipeline_applies_builtin_stages`
 //! - **前提の崩れの検出（CI）**: `tests/sysfs_mount.rs` の `ro-clear` シナリオは `platform-ci`（ubuntu）で成功行
-//!   `… defended errno=1 (root=false)` を照合する。防御ありの試行が `EPERM` 以外になれば試験自身と CI の成功行の照合が失敗し、
-//!   capability 集合や seccomp の変更・段の順序の崩れを実カーネルで検出する。防御なしの値は測定値のため assert しない
-//!   （手順は `docs/verification/rootless-sysfs-readonly.md`）
+//!   `… defended errno=1 (root=false)` を照合する。防御ありの試行が `EPERM` 以外になれば試験自身と CI の成功行の照合が
+//!   失敗し、capability 集合や seccomp の変更・段の順序の崩れを実カーネルで検出する。防御なしの値は測定値のため
+//!   assert しない（手順は `docs/verification/rootless-sysfs-readonly.md`）
 //! - **失敗時**: 後始末の umount はしない。呼び出し側はプロセスを破棄する（`crate::exec` のモジュール doc の契約）
 //! - **同一スレッド**: `MountIsolation::establish` と同じスレッドで呼ぶ
 //!
 //! # runc・moby との差（未確認を含む）
 //!
-//! runc は rootless で sysfs を rbind に差し替えると理解しているが、差し替えの条件と縮退の有無は一次資料で確かめきれて
-//! いない（REPAIR-3）。本実装は条件を事前に決め、縮退しない点が確実な差である。
+//! runc は rootless で sysfs を rbind に差し替えると理解しているが、差し替えの条件と縮退の有無は一次資料で
+//! 確かめきれていない（REPAIR-3）。本実装は条件を事前に決め、縮退しない点が確実な差である。
 //!
 //! # 単体テスト
 //!
@@ -139,7 +133,7 @@ fn clear_probe_precondition(pid: u32, user_ns_inode: Option<u64>) -> bool {
 }
 
 /// 試験専用: コンテナ内の `/sys` の最上位のマウントから、`mount_setattr` で ro を外せるかを試して結果を返す
-/// （SEC-2・SEC-1・#2305 の P2-1 の測定）。
+/// （SEC-2・SEC-1。#2305 の測定）。
 ///
 /// 呼び出し元は結合試験 `tests/sysfs_mount.rs` の `ro-clear` シナリオ（防御なしの測定は `StageKind::CgroupJoin` のフック、
 /// 防御ありの測定は組み込みの制限段の通過後のクロージャ）。通常ビルドには含まれず（`escape-probe` feature 限定）、`#[doc(hidden)]`。
@@ -154,7 +148,7 @@ fn clear_probe_precondition(pid: u32, user_ns_inode: Option<u64>) -> bool {
 ///
 /// 測定後に廃止するか、恒久的な試験へ置き換える（REPAIR-3）。ただし `platform-ci` の `ro-clear` 照合
 /// （`defended errno=1`）が /sys の ro を保つ前提（`CAP_SYS_ADMIN` の削減・seccomp の mount 系の拒否）の継続検出に
-/// 使われている（#2533・#2789）。廃止・置き換えは、その検出役を別の試験へ移してから行う。
+/// 使われている。廃止・置き換えは、その検出役を別の試験へ移してから行う。
 #[cfg(feature = "escape-probe")]
 #[doc(hidden)]
 pub fn probe_clear_sysfs_readonly_for_test() -> Result<super::seccomp::ProbeOutcome, ExecError> {
@@ -278,7 +272,7 @@ fn mount_sysfs_with<O: SysfsOps>(
     new_root: BorrowedFd<'_>,
     spec: &SysfsMountSpec,
 ) -> Result<SysfsReport, ExecError> {
-    // 区間の末尾で一度だけ `SysfsApplyFailed` を付け、状態 pipe で親へ届けて監査へ記録させる（SEC-4・#2020）。
+    // 区間の末尾で一度だけ `SysfsApplyFailed` を付け、状態 pipe で親へ届けて監査へ記録させる（SEC-4）。
     // 対象の検査の拒否（symlink・shared 等）は既に自分の理由を持つため上書きしない。
     mount_sysfs_inner(ops, new_root, spec).map_err(|e| {
         e.or_violation(
@@ -336,7 +330,7 @@ fn open_sys_dir(new_root: BorrowedFd<'_>) -> Result<OwnedFd, ExecError> {
 /// mountinfo の 1 行の必要な部分。
 pub(super) struct Entry<'a> {
     pub(super) id: u64,
-    /// 親マウントの mount ID（2 列目）。部分木を親子関係で辿るために使う（#2823）。
+    /// 親マウントの mount ID（2 列目）。部分木を親子関係で辿るために使う。
     pub(super) parent: u64,
     pub(super) options: &'a str,
     pub(super) fstype: &'a str,
@@ -345,7 +339,7 @@ pub(super) struct Entry<'a> {
 /// 区切り `-` の前の固定フィールド数（`id parent major:minor root mount_point options`）。
 const FIXED_FIELDS: usize = 6;
 
-/// mountinfo の 1 行を解く（`path_masks` の `/sys` 部分木の事後検証と共有。#2233）。
+/// mountinfo の 1 行を解く（`path_masks` の `/sys` 部分木の事後検証と共有）。
 pub(super) fn parse_entry(line: &str) -> Option<Entry<'_>> {
     let fields: Vec<&str> = line.split(' ').collect();
     let sep = fields
@@ -361,7 +355,7 @@ pub(super) fn parse_entry(line: &str) -> Option<Entry<'_>> {
     })
 }
 
-/// `top_mnt_id` のマウントとその子孫（parent ID で辿る）を、先頭に top を置いて返す（純関数。fail-closed。#2823・SEC-1・CORE-2）。
+/// `top_mnt_id` のマウントとその子孫（parent ID で辿る）を、先頭に top を置いて返す（純関数。fail-closed。SEC-1・CORE-2）。
 ///
 /// マウントポイントのパス文字列の前方一致では、top の下に隠れた同じ点の下側の行や、
 /// 隠れた別の木の同じ接頭辞の行まで含めて取り違える。`bind_mounts::subtree_members` と同じく親子関係で降りる。
@@ -395,7 +389,7 @@ pub(super) fn subtree_entries<'a>(
 
 /// 載せた `/sys` の事後条件（純関数。fail-closed）。
 ///
-/// `top_mnt_id` のマウントが sysfs で、その子孫（parent ID で辿る。#2823）を含むすべてのマウントの per-mount options が
+/// `top_mnt_id` のマウントが sysfs で、その子孫（parent ID で辿る）を含むすべてのマウントの per-mount options が
 /// `ro,nosuid,nodev,noexec` を持つことを確かめる。書式に反する行・該当行なし・同じ mount ID の重複は拒否する。
 /// 返す文字列は固定の英文で、mountinfo の値（パス・オプション）を含めない。
 fn check_sysfs_tree(info: &str, top_mnt_id: u64) -> Result<(), &'static str> {
@@ -430,7 +424,7 @@ mod tests {
     use crate::oci_runtime::{OciConfig, parse_config_bytes};
     use std::cell::RefCell;
 
-    /// SEC-2・SEC-1（#2305）: ro を外す試験用入口の前提検査。PID 1 かつ初期でない user namespace のときだけ通る。
+    /// SEC-2・SEC-1: ro を外す試験用入口の前提検査。PID 1 かつ初期でない user namespace のときだけ通る。
     #[cfg(feature = "escape-probe")]
     #[test]
     fn sec2_clear_probe_precondition_requires_pid1_in_non_initial_userns() {
@@ -607,7 +601,7 @@ mod tests {
                 "verify failed"
             )
         );
-        // 事後検証の失敗は専用の理由で子の状態 pipe 経由の監査へ届く（SEC-4・#2020）。
+        // 事後検証の失敗は専用の理由で子の状態 pipe 経由の監査へ届く（SEC-4）。
         let v = err.violation.as_ref().expect("violation");
         assert_eq!(v.reason, ViolationReason::SysfsApplyFailed);
         assert_eq!(v.reason.as_str(), "sysfs_apply_failed");
@@ -737,7 +731,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・CORE-2（#2823）: 隠れた行・別の木の同接頭辞の行は数えず、top の子孫だけを判定する。
+    /// SEC-1・CORE-2: 隠れた行・別の木の同接頭辞の行は数えず、top の子孫だけを判定する。
     #[test]
     fn sec1_2823_check_sysfs_tree_follows_parent_ids_not_path_prefix() {
         let ro = "ro,nosuid,nodev,noexec";

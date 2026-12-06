@@ -1,15 +1,14 @@
-//! namespaced な sysctl のコンテナ内への適用（pivot 前段 `apply_sysctls`。CRI-2・CORE-3・SEC-1・#2670）。
+//! namespaced な sysctl のコンテナ内への適用（pivot 前段 `apply_sysctls`。CRI-2・CORE-3・SEC-1）。
 //!
 //! # 役割と呼び出し文脈
 //!
-//! `config.json` の `linux.sysctl`（検証済みの [`SysctlSet`]。キーの文法と名前空間の分類は [`crate::sysctl`]）を、
-//! `run_pre_pivot` が `verify_pinned` の直後（`mount_sysfs` の前）に `rootfs/proc/sys` 配下へ書く。`readonly_paths` が
-//! `/proc/sys` を読み取り専用にする前でなければ書けないため、pivot 前の段に置く。IPC 系の sysctl は書き込むプロセスの
-//! IPC namespace（`current->nsproxy`）に効くので、子が新しい IPC namespace に入った後なら、書かれるのはコンテナ側の値で
-//! ホストの値は変わらない。pod の user・ipc namespace へ join する起動（`oci_runtime::NamespaceJoin`。#2674）では、
-//! 中間プロセスが join した後に子がこの段を通るため、書かれるのは共有された pod の IPC namespace の値になる（join 先は
-//! 自身の子の user namespace が所有するものに限られ、ホストの IPC namespace ではない）。pod の netns も join する起動
-//! （#2872）では `net.*` の書き込み先も共有された pod の netns になる（join 先は pod の user namespace 所有の netns に限る）。
+//! `config.json` の `linux.sysctl`（検証済みの [`SysctlSet`]。キーの文法と名前空間の分類は [`crate::sysctl`]）を、`run_pre_pivot`
+//! が `verify_pinned` の直後（`mount_sysfs` の前）に `rootfs/proc/sys` 配下へ書く。`readonly_paths` が `/proc/sys` を読み取り
+//! 専用にする前でなければ書けないため、pivot 前の段に置く。IPC 系は書き込むプロセスの IPC namespace に効くので、
+//! 新しい IPC namespace に入った子ならコンテナ側の値が書かれ、ホストの値は変わらない。pod の user・ipc namespace へ
+//! join する起動（`oci_runtime::NamespaceJoin`）では、共有された pod の IPC namespace（pod の netns も join するなら
+//! `net.*` は pod の netns）の値が書かれる。join 先は pod の user namespace が所有するものに限られ、ホストの
+//! namespace ではない。
 //!
 //! ```text
 //! prepare_rootfs -> verify_pinned -> apply_sysctls(&isolation, &prepared, &plan) -> mount_sysfs
@@ -18,29 +17,26 @@
 //!
 //! # ホストの値を書かせない型 [`SysctlPlan`]
 //!
-//! 起動前に launcher が、実効の名前空間（`--ipc=host` で IPC namespace を外した場合を含む）と
-//! [`SysctlPlan::new`] で照合する。必要な名前空間が無ければ plan を作れないため、ホストの名前空間へ向かう書き込みは
-//! 子へ渡る値として表現できない。network namespace は実効の集合に `Net` が入るときだけ `net.*` の plan を作れる。入るのは、
-//! (1) Loopback / Attachable モード（NET-6・NET-9・#3064・#1939）で子が新しく作る netns と、
-//! (2) pod の user namespace が所有する netns へ join する場合（`PodJoined`。作らずに `NamespaceJoin` の fd へ参加する。
-//! NET-3・CORE-3・#2872）の 2 つで、ホストの netns のまま（`HostShared`）なら作れない。
+//! 起動前に launcher が、実効の名前空間（`--ipc=host` で IPC namespace を外した場合を含む）と [`SysctlPlan::new`] で
+//! 照合する。必要な名前空間が無ければ plan を作れないため、ホストの名前空間へ向かう書き込みは子へ渡る
+//! 値として表現できない（`Net` が実効の集合へ入る条件は [`SysctlPlan::new`] の doc）。
 //!
 //! # 契約
 //!
-//! - **fd 起点**: `new_root` から `proc` → `sys` → 各要素を `O_PATH|O_DIRECTORY|O_NOFOLLOW` で 1 要素ずつ辿り、
-//!   パス文字列を再解決しない。`proc` と葉が procfs 上であること（`fstatfs`）と、葉が通常ファイルであることを確かめる
-//! - **書き込みは 1 回**: 値を 1 回の `write(2)` で書き、書けた長さが値の長さと一致しなければ失敗とする。部分書き込みを
-//!   再送しない（検証した値と違う値を残さない）
-//! - **存在しないキーは失敗**: `ENOENT`（このカーネル・名前空間に無いキー）を読み飛ばさない。利用者が要求した値のため、
-//!   `readonly_paths` の不在の読み飛ばしとは違い起動を止める（`InvalidArgument`）。`EINVAL`（値の不正）も同様
-//! - **失敗時**: 後始末はしない。呼び出し側はプロセスを破棄する（`crate::exec` のモジュール doc の契約）
-//! - **監査**: 失敗は分離違反の試行ではないため、違反の理由（`ViolationReason`）は付けない
+//! - **fd 起点**: `new_root` から `proc` → `sys` → 各要素を `O_PATH|O_DIRECTORY|O_NOFOLLOW` で 1 要素ずつ辿り、パス文字列を
+//!   再解決しない。`proc` と葉が procfs 上であること（`fstatfs`）と、葉が通常ファイルであることを確かめる
+//! - **書き込みは 1 回**: 値を 1 回の `write(2)` で書き、書けた長さが値の長さと一致しなければ失敗とする。部分書き
+//!   込みを再送しない（検証した値と違う値を残さない）
+//! - **存在しないキーは失敗**: `ENOENT`（このカーネル・名前空間に無いキー）・`EINVAL`（値の不正）を読み
+//!   飛ばさず、利用者が要求した値のため起動を止める（`InvalidArgument`。`readonly_paths` の不在の読み飛ばしとは違う）
+//! - **失敗時**: 後始末はしない。呼び出し側はプロセスを破棄する（`crate::exec` のモジュール doc の契約）。
+//!   分離違反の試行ではないため `ViolationReason` は付けない
 //! - **メッセージ**: キー・値を含めない（固定文言のみ）
 //!
 //! # rootless の前提
 //!
-//! user namespace の root が IPC 系の sysctl に書けるかはカーネルの所有者づけに依存する（ipc namespace ごとの
-//! `set_ownership` がある版に限る）。書けない環境では `PermissionDenied` で起動が失敗する（縮退・skip しない）。
+//! user namespace の root が IPC 系の sysctl に書けるかはカーネルの所有者づけに依存する（ipc namespace ごとの `set_ownership`
+//! がある版に限る）。書けない環境では `PermissionDenied` で起動が失敗する（縮退・skip しない）。
 
 use std::ffi::CString;
 use std::io::Write as _;
@@ -67,8 +63,8 @@ impl<'a> SysctlPlan<'a> {
     ///
     /// 空集合は `Ok(None)`（何も適用しない）。足りない名前空間があれば、その種別を `Err` で返す
     /// （IPC 系は IPC namespace、`net.*` は network namespace が要る。`net.*` は実効の集合に `Net` が無ければ `Err(Net)`。
-    /// `Net` は、Loopback / Attachable モードで子が新しく作る netns（NET-6・NET-9・#3064・#1939）か、
-    /// pod の user namespace が所有する netns へ join する場合（`PodJoined`。NET-3・#2872）に実効の集合へ入る。
+    /// `Net` は、Loopback / Attachable モードで子が新しく作る netns（NET-6・NET-9）か、
+    /// pod の user namespace が所有する netns へ join する場合（`PodJoined`。NET-3）に実効の集合へ入る。
     /// `HostShared` では入らない）。
     pub(crate) fn new(
         set: &'a SysctlSet,
@@ -211,7 +207,7 @@ mod tests {
 
     impl FakeRoot {
         fn new(tag: &str) -> Self {
-            // pid＋nanos の名前を create_dir_all せず、排他作成の ScratchDir の子を使う（#3478・REPAIR-12）。
+            // pid＋nanos の名前ではなく、排他作成の ScratchDir の子を使う（REPAIR-12）。
             let (scratch, dir) =
                 crate::test_support::scratch_child(&format!("fandhe-sysctls-{tag}"), "root");
             std::fs::create_dir_all(dir.join("proc/sys/kernel")).unwrap();

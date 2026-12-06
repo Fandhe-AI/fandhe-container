@@ -3,11 +3,10 @@
 //! # 役割と呼び出し文脈
 //!
 //! supervisor の `container_options` が解析した [`TmpfsMountSet`] を、`crate::exec` の最小実行フローの
-//! 「[`prepare_rootfs`](super::prepare_rootfs) の後・[`pivot_root`](super::pivot_root) の前」で実マウントする。
-//! `/dev/shm` を含む場合は [`create_default_devices`](super::create_default_devices) の後に呼び、その結果
-//! （[`DeviceReport`]）を渡す。`create_default_devices` が rootfs の `dev` に専用の tmpfs を載せる（#1653）ため、
-//! 先に `/dev/shm` を載せると `dev` の tmpfs に覆い隠される。この順序は `check_dev_order` が証跡で強制する
-//! （#1669 事後監査 P2）。
+//! 「[`prepare_rootfs`](super::prepare_rootfs) の後・[`pivot_root`](super::pivot_root) の前」で実マウントする。`/dev/shm` を含む
+//! 場合は [`create_default_devices`](super::create_default_devices) の後に呼び、その結果（[`DeviceReport`]）を渡す。
+//! `create_default_devices` が rootfs の `dev` に専用の tmpfs を載せるため、先に `/dev/shm` を載せると `dev` の tmpfs に覆い
+//! 隠される。この順序は `check_dev_order` が証跡で強制する。
 //!
 //! ```text
 //! prepare_rootfs -> create_default_devices（dev に tmpfs → ノード → symlink → pts に devpts → ptmx）-> DeviceReport
@@ -17,52 +16,52 @@
 //! # 契約
 //!
 //! - **`/dev` 配下の順序の証跡**: `/dev` 配下の宛先（既定の `/dev/shm` 等）を含む集合は、同じ rootfs に対する
-//!   `create_default_devices` の結果を要求し、rootfs の `dev` が今もその tmpfs のルート（`st_dev`・`st_ino`）である
-//!   ことを確かめてから何かを作る。証跡なし・別の rootfs の結果・`dev` の差し替えは `FailedPrecondition` で拒否する
-//! - **既定の `/dev/shm`**: `--shm-size` 未指定時の既定 64 MiB は集合側（`TmpfsMountSet::ensure_default_dev_shm`・
-//!   #1654）が足す。本段は既定の件と利用者指定の件を区別せず、同じ検証・後始末を通す
+//!   `create_default_devices` の結果を要求し、rootfs の `dev` が今もその tmpfs のルート（`st_dev`・`st_ino`）であることを
+//!   確かめてから何かを作る。証跡なし・別の rootfs の結果・`dev` の差し替えは `FailedPrecondition` で拒否する
+//! - **既定の `/dev/shm`**: `--shm-size` 未指定時の既定 64 MiB は集合側（`TmpfsMountSet::ensure_default_dev_shm`）が足す。本段は
+//!   既定の件と利用者指定の件を区別せず、同じ検証・後始末を通す
 //! - **fd 起点**: [`PreparedRootfs`] の新しい mount top の fd から、正規化済みのマウント先を 1 要素ずつ
-//!   `O_PATH|O_DIRECTORY|O_NOFOLLOW` で辿る。存在しない要素は 0755 で作り、同じ方法で開き直す。
-//!   symlink・非ディレクトリは `path_symlink_or_not_directory` の違反記録付きで拒否する（rootfs の外へ
-//!   マウントしない）。マウント先は検証済みの fd のまま新マウント API へ渡し（`move_mount(2)` の空パス +
-//!   fd 指定）、`mount(2)`・パス文字列（`/proc/thread-self/fd/N` を含む）・`data` 文字列を使わない
+//!   `O_PATH|O_DIRECTORY|O_NOFOLLOW` で辿る。存在しない要素は 0755 で作り、同じ方法で開き直す。symlink・非ディレクトリは
+//!   `path_symlink_or_not_directory` の違反記録付きで拒否する（rootfs の外へマウントしない）。マウント先は検証済みの fd
+//!   のまま新マウント API へ渡し（`move_mount(2)` の空パス + fd 指定）、`mount(2)`・パス文字列（`/proc/thread-self/fd/N` を
+//!   含む）・`data` 文字列を使わない
 //! - **ホストへ伝播させない**: マウント直前に対象マウントが shared propagation でないことを確認する
-//! - **移動検査**: fd 固定後にマウント先（または祖先）が改名・移動・削除されていないことを、マウント
-//!   直前に fd の現在の位置で確かめる（`mount_proc` と同じ `fd_still_at`。`target_moved` の違反記録付きで
-//!   拒否）。移動後の実体へマウントして rootfs 内の別の場所を覆わないようにする
-//! - **フラグ・オプション**: `nosuid`・`nodev` は常に付与し外せない。`mode`・`size`・`ro` は型付きフィールド
-//!   から `fsconfig(2)` へキー単位で渡し（値は整数から生成）、利用者文字列は渡さない。`fsmount(2)` が返す
-//!   fd が自分のマウントを一意に指す
-//! - **対応カーネル**: Linux 5.2 以降（`fsopen`・`fsconfig`・`fsmount`・`move_mount`）。未対応（`ENOSYS`）は
-//!   `mount(2)` へ縮退せず、`unimplemented` で拒否する（fail-closed）
-//! - **事後条件**: マウント後に同じ要素を開き直し（作成はしない）、`statfs` が tmpfs であること、マウント前
-//!   に固定した fd とは別のマウントであること、さらに **自分のマウント（`fsmount` の fd）と同じマウント ID**
+//! - **移動検査**: fd 固定後にマウント先（または祖先）が改名・移動・削除されていないことを、マウント直前に fd
+//!   の現在の位置で確かめる（`mount_proc` と同じ `fd_still_at`。`target_moved` の違反記録付きで拒否）。移動後の実体へ
+//!   マウントして rootfs 内の別の場所を覆わないようにする
+//! - **フラグ・オプション**: `nosuid`・`nodev` は常に付与し外せない。`mode`・`size`・`ro` は型付きフィールドから
+//!   `fsconfig(2)` へキー単位で渡し（値は整数から生成）、利用者文字列は渡さない。`fsmount(2)` が返す fd が自分の
+//!   マウントを一意に指す
+//! - **対応カーネル**: Linux 5.2 以降（`fsopen`・`fsconfig`・`fsmount`・`move_mount`）。未対応（`ENOSYS`）は `mount(2)` へ
+//!   縮退せず、`unimplemented` で拒否する（fail-closed）
+//! - **事後条件**: マウント後に同じ要素を開き直し（作成はしない）、`statfs` が tmpfs であること、マウント前に
+//!   固定した fd とは別のマウントであること、さらに **自分のマウント（`fsmount` の fd）と同じマウント ID**
 //!   であることを確かめる（fail-closed。固定後に名前の位置が差し替えられていれば検出する）
 //! - **エラー message**: マウント先を message に入れるときは、違反記録（`ViolationSubject`）と同じ
 //!   エスケープ（Cc・Cf・Zl・Zp の文字・`\\`）と切り詰め（256 文字）を通す（ログ注入の防止）
-//! - **失敗時の後始末**: rootfs はホスト上のディレクトリの bind mount のため、自動作成したマウント先
-//!   ディレクトリはプロセスを破棄しても残る。失敗時は、この呼び出しでマウントした tmpfs を逆順に
-//!   `umount2(MNT_DETACH)` で外し、この呼び出しの `mkdirat` が成功した要素だけを逆順に `unlinkat(AT_REMOVEDIR)`
-//!   で削除する（空ディレクトリしか消えないため、既存の内容は消さない）。後始末は最善努力で、元のエラー
-//!   （code・stage・violation）を保って返す。fd 固定後に第三者が改名した要素は追跡しない。呼び出し後もプロセスは
-//!   破棄する（`crate::exec` のモジュール doc の契約）。自分のマウントは付け替え直後に fd を保持するため、事後検証に
-//!   通らなかった件も外せる。umount は fd を直接指す syscall が無いため `/proc/thread-self/fd/N` 経由になり、
-//!   `/proc` が見えない等で **umount に失敗したら黙らず**、元のエラーの message に
-//!   `; cleanup failed: umount2(<dest>) failed: <reason>` を併記する（失敗するとマウント先ディレクトリの削除も
-//!   `EBUSY` で残るため、成功を装わない。REPAIR-4・#1620）。ディレクトリ削除の失敗は従来どおり併記せず打ち切る
-//!   （umount が成功していれば残るのは自分で作った空ディレクトリだけのため）
+//! - **失敗時の後始末**: rootfs はホスト上のディレクトリの bind mount のため、自動作成した
+//!   マウント先ディレクトリはプロセスを破棄しても残る。失敗時は、この呼び出しでマウントした tmpfs を逆順に
+//!   `umount2(MNT_DETACH)` で外し、この呼び出しの `mkdirat` が成功した要素だけを逆順に `unlinkat(AT_REMOVEDIR)` で削除する
+//!   （空ディレクトリしか消えないため、既存の内容は消さない）。後始末は最善努力で、元の
+//!   エラー（code・stage・violation）を保って返す。fd 固定後に第三者が改名した要素は追跡しない。呼び出し後も
+//!   プロセスは破棄する（`crate::exec` のモジュール doc の契約）。自分のマウントは付け替え直後に fd を
+//!   保持するため、事後検証に通らなかった件も外せる。umount は fd を直接指す syscall が無いため `/proc/thread-self/fd/N`
+//!   経由になり、`/proc` が見えない等で **umount に失敗したら黙らず**、元のエラーの message に
+//!   `; cleanup failed: umount2(<dest>) failed: <reason>` を併記する（失敗するとマウント先ディレクトリの削除も `EBUSY` で
+//!   残るため、成功を装わない。REPAIR-4）。ディレクトリ削除の失敗は併記せず打ち切る（umount が成功していれば
+//!   残るのは自分で作った空ディレクトリだけのため）
 //! - **同一スレッド**: `MountIsolation::establish` と同じスレッドで呼ぶ
 //!
-//! # 未対応（REPAIR-3: 実装済みを装わない）
+//! # 呼び出し元と未対応（REPAIR-3: 実装済みを装わない）
 //!
-//! 本番 launcher・CLI・stack（TOML）からの配線（TASK-79・TASK-169 の後続）、`--shm-size` 未指定時の
-//! `/dev/shm` 既定 64 MiB の常時マウント、OCI `mounts[]` の bind 以外の種類（bind は `mount_binds`〔#1915〕。TASK-29 追補。#1910 の判断では拒否のまま。sysfs は #2020。暗黙の供給済み項目に一致する tmpfs は start が読み飛ばすだけで、ここでは載せ直さない〔#2347 の A-2・#4717〕）。
+//! 本番 launcher・CLI からの `--shm-size`・`--tmpfs` の配線（TASK-79・TASK-169）は実装済み。OCI `mounts[]` の bind 以外の種類は
+//! 拒否のまま（bind は `mount_binds`、sysfs は `exec::mount_sysfs` が担う。TASK-29 追補）。暗黙の供給済み項目に一致する
+//! tmpfs は start が読み飛ばすだけで、ここでは載せ直さない（#2347 の A-2）。
 //!
 //! # 単体テストの安全策
 //!
 //! 新マウント API は `cfg(test)` では dry-run に差し替わる（`mount_tmpfs_syscall`）。実機での挙動は結合試験
-//! `tests/tmpfs_mount.rs`（`-- --ignored`）で確認する。マウントの失敗は `tests::MOUNT_FAIL` で注入できる
-//! （#2248・SEC-2・REPAIR-12）。
+//! `tests/tmpfs_mount.rs`（`-- --ignored`）で確認する。マウントの失敗は `tests::MOUNT_FAIL` で注入できる（SEC-2・REPAIR-12）。
 
 use std::ffi::{CString, OsStr};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
@@ -131,7 +130,7 @@ pub fn mount_tmpfs(
 }
 
 /// 結合試験専用: [`mount_tmpfs`] と同じ検査・マウントを行い、各件の「移動検査の後・付け替えの直前」で `hook`
-/// を呼ぶ（SUP-12・TASK-169 追補・#1472。検査後にマウント先を差し替えられても別の場所へ載らないことを、
+/// を呼ぶ（SUP-12・TASK-169 追補。検査後にマウント先を差し替えられても別の場所へ載らないことを、
 /// 実マウントで決定的に照合するため）。検証は緩めず、検査後に任意処理を挟むだけ。`exec-test-support`
 /// feature を付けたビルドにだけ存在し、通常の利用者は呼ばない。
 #[cfg(feature = "exec-test-support")]
@@ -153,11 +152,10 @@ pub fn mount_tmpfs_with_attach_hook(
     )
 }
 
-/// 結合試験専用: `check_dev_order` だけを省いて [`mount_tmpfs`] と同じ検査・マウントを行う（#1669 事後監査
-/// P2 の後の `tests/tmpfs_mount.rs` 用）。結合試験 `tests/tmpfs_mount.rs` は rootless でも `create_default_devices`
-/// に依存しない構成（素の `dev` ディレクトリ）で動かすため、その上で既定の `/dev/shm` の実マウント
-/// （フラグ・サイズ・モード）を照合するのに使う。本番の起動順（`create_default_devices` → `mount_tmpfs`）の
-/// 代わりにはならない。`exec-test-support` feature を付けたビルドにだけ存在し、通常の利用者は呼ばない。
+/// 結合試験専用: `check_dev_order` だけを省いて [`mount_tmpfs`] と同じ検査・マウントを行う。結合試験 `tests/tmpfs_mount.rs`
+/// は rootless でも `create_default_devices` に依存しない構成（素の `dev` ディレクトリ）で動かすため、その上で既定の
+/// `/dev/shm` の実マウント（フラグ・サイズ・モード）を照合するのに使う。本番の起動順（`create_default_devices` →
+/// `mount_tmpfs`）の代わりにはならない。`exec-test-support` feature を付けたビルドにだけ存在し、通常の利用者は呼ばない。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub fn mount_tmpfs_over_bare_dev_for_test(
@@ -174,7 +172,7 @@ pub fn mount_tmpfs_over_bare_dev_for_test(
     )
 }
 
-/// `/dev` 配下の宛先を載せる順序の検査（#1669 事後監査 P2。SUP-12・CORE-1）。副作用は持たない。
+/// `/dev` 配下の宛先を載せる順序の検査（SUP-12・CORE-1）。副作用は持たない。
 ///
 /// `create_default_devices` は rootfs の `dev` に専用の tmpfs を載せるため、それより先に `/dev/shm` 等を載せると、
 /// ホスト側の rootfs に `dev/shm` を作ってそこへ tmpfs を載せた後で `/dev` の tmpfs に覆い隠され、ホストに空の
@@ -203,7 +201,7 @@ pub(super) fn check_dev_order(
     )
 }
 
-/// `/dev` 配下へ載せる段の順序の証跡の検査の本体（[`check_dev_order`] と bind の段〔`exec::mount_binds`。#4888〕が共有）。
+/// `/dev` 配下へ載せる段の順序の証跡の検査の本体（[`check_dev_order`] と bind の段〔`exec::mount_binds`〕が共有）。
 ///
 /// `devices` が無ければ `missing` を、別の rootfs の結果・`dev` の差し替え／重ね覆いは固定文言で `FailedPrecondition` にする。
 pub(super) fn check_dev_evidence(
@@ -279,7 +277,7 @@ pub(super) struct Applied<'a> {
     pub(super) mounted: Option<OwnedFd>,
 }
 
-/// 後始末で umount に失敗した 1 件（宛先の表示形と失敗理由）。元のエラーへの併記に使う（#1620）。
+/// 後始末で umount に失敗した 1 件（宛先の表示形と失敗理由）。元のエラーへの併記に使う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RollbackFailure {
     /// [`display_destination`] を通した宛先（エスケープ・切り詰め済み）。
@@ -314,7 +312,7 @@ pub(super) fn with_rollback_failures(
 ///
 /// umount の失敗は戻り値で返し、呼び出し元が [`with_rollback_failures`] で元のエラーに併記する（黙って捨てない。
 /// fd を直接指す umount が無く `/proc/thread-self/fd/N` 経由のため、`/proc` が見えないと失敗する）。
-/// ディレクトリ削除の失敗は従来どおり返さない。
+/// ディレクトリ削除の失敗は返さない。
 pub(super) fn roll_back(
     root: BorrowedFd<'_>,
     rootfs: &std::path::Path,
@@ -419,7 +417,7 @@ fn apply_one(
 }
 
 /// 新マウント API の失敗をエラーにする。`Unsupported`（`ENOSYS`・対応外アーキテクチャ）は縮退せず
-/// `unimplemented` で拒否する（Linux 5.2 以降が必要。SUP-12・TASK-169 追補・#1472）。
+/// `unimplemented` で拒否する（Linux 5.2 以降が必要。SUP-12・TASK-169 追補）。
 pub(super) fn tmpfs_mount_error(e: SysError, destination: &str) -> ExecError {
     if matches!(e, SysError::Unsupported) {
         return ExecError::new(
@@ -557,7 +555,7 @@ pub(super) fn display_destination(destination: &str) -> String {
 /// なければ拒否する（rootfs 自体が tmpfs の場合に、マウントが名前の位置に無いのを tmpfs と誤認しないため。
 /// 別の tmpfs が名前の位置に差し込まれていても、自分のマウントでなければ通さない）。
 ///
-/// `stage` は失敗を報告する段。`/dev` の tmpfs を載せる `create_default_devices`（#1653）も同じ判定を
+/// `stage` は失敗を報告する段。`/dev` の tmpfs を載せる `create_default_devices` も同じ判定を
 /// 段 `CreateDevices` で再利用する。
 pub(super) fn check_new_tmpfs(
     observed: MountObservation,
@@ -568,7 +566,7 @@ pub(super) fn check_new_tmpfs(
 }
 
 /// [`check_new_tmpfs`] の fs 種別を引数にした共通本体。`expected_magic` は期待する `statfs.f_type`、
-/// `fs_label` は message に出す fs 名。`/dev/pts` の devpts（#1656。`DEVPTS_MAGIC`）も同じ 3 点判定を
+/// `fs_label` は message に出す fs 名。`/dev/pts` の devpts（`DEVPTS_MAGIC`）も同じ 3 点判定を
 /// 段 `CreateDevices` で再利用する。message の書式は fs 名以外 tmpfs 版と同一。
 pub(super) fn check_new_mount(
     observed: MountObservation,
@@ -618,7 +616,7 @@ pub(super) fn mount_tmpfs_syscall(
 
 /// dry-run: 新マウント API を呼ばず、(付け替え先の fd が指す実体・attr フラグ・`mode`/`size` の表記) を記録し、
 /// 付け替え先の fd の複製を「自分のマウント」として返す（実機の挙動は結合試験で確かめる）。
-/// `tests::MOUNT_FAIL` に積んだ失敗は、記録の前に 1 回だけ返す（マウント失敗の注入口。#2248・SEC-2・
+/// `tests::MOUNT_FAIL` に積んだ失敗は、記録の前に 1 回だけ返す（マウント失敗の注入口。SEC-2・
 /// REPAIR-12。失敗したマウントは `CALLS` に載らない）。
 #[cfg(test)]
 pub(super) fn mount_tmpfs_syscall(
@@ -680,7 +678,7 @@ pub(super) mod tests {
 
     thread_local! {
         /// 次の `mount_tmpfs_syscall` に返させる失敗（tmpfs マウント失敗の注入用。1 回で消える。
-        /// #2248・SEC-2・REPAIR-12）。
+        /// SEC-2・REPAIR-12）。
         pub(in crate::exec) static MOUNT_FAIL: std::cell::Cell<Option<SysError>> =
             const { std::cell::Cell::new(None) };
     }
@@ -699,7 +697,7 @@ pub(super) mod tests {
         CALLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
     }
 
-    /// 排他作成した `ScratchDir` の子（pid だけの名前を先に消す旧方式の置き換え。#3434・REPAIR-12）。
+    /// 排他作成した `ScratchDir` の子（REPAIR-12）。
     pub(in crate::exec) struct Tmp(
         pub(in crate::exec) PathBuf,
         #[allow(dead_code)] // drop で後始末するための guard（#3434・REPAIR-12）。
@@ -772,7 +770,7 @@ pub(super) mod tests {
         assert_eq!(report.mounts[1].size, None);
     }
 
-    /// SUP-12・TASK-29 追補（#1654）: 既定の `/dev/shm`（64 MiB）も利用者指定と同じ検証経路で適用される。
+    /// SUP-12・TASK-29 追補: 既定の `/dev/shm`（64 MiB）も利用者指定と同じ検証経路で適用される。
     #[test]
     fn sup12_task29_default_dev_shm_goes_through_same_path() {
         let tmp = Tmp::new("defshm");
@@ -930,7 +928,7 @@ pub(super) mod tests {
         assert_eq!(take_calls().first().map(|c| c.1), Some(1 | 2 | 4));
     }
 
-    /// SUP-12・TASK-169 追補（#1472）: 検査の後・付け替えの直前に名前の位置が差し替えられても、付け替えは
+    /// SUP-12・TASK-169 追補: 検査の後・付け替えの直前に名前の位置が差し替えられても、付け替えは
     /// 固定した実体（改名後の `elsewhere`）に対して行われ、新しく作られた同名の `run` へは行われない。
     #[test]
     fn sup12_task169_attaches_to_the_pinned_entry_not_the_name() {
@@ -951,7 +949,7 @@ pub(super) mod tests {
         assert_ne!(calls[0].0, from.to_string_lossy());
     }
 
-    /// SUP-12・TASK-169 追補（#1472）: 付け替え後に名前の位置が自分のマウントでなければ拒否する。
+    /// SUP-12・TASK-169 追補: 付け替え後に名前の位置が自分のマウントでなければ拒否する。
     #[test]
     fn sup12_task169_post_condition_requires_own_mount() {
         let obs = MountObservation {
@@ -969,7 +967,7 @@ pub(super) mod tests {
         );
     }
 
-    /// CORE-1・SEC-1（#1656）: 共通本体 `check_new_mount` は期待 magic と fs 名を引数に取り、3 分岐の message
+    /// CORE-1・SEC-1: 共通本体 `check_new_mount` は期待 magic と fs 名を引数に取り、3 分岐の message
     /// が devpts 用の表記になる（tmpfs 版と書式は同一）。
     #[test]
     fn core1_1656_check_new_mount_reports_devpts_messages() {
@@ -1003,7 +1001,7 @@ pub(super) mod tests {
         }
     }
 
-    /// SUP-12・TASK-169 追補（#1472）: 未対応カーネル（`ENOSYS` 由来の `Unsupported`）は縮退せず
+    /// SUP-12・TASK-169 追補: 未対応カーネル（`ENOSYS` 由来の `Unsupported`）は縮退せず
     /// `unimplemented` で拒否する。
     #[test]
     fn sup12_task169_unsupported_kernel_is_rejected_as_unimplemented() {
@@ -1095,7 +1093,7 @@ pub(super) mod tests {
         assert!(tmp.0.join("ours").is_dir());
     }
 
-    /// REPAIR-4・SUP-12・TASK-169（#1620）: 後始末の umount 失敗は黙って捨てず、元のエラー（code・stage・
+    /// REPAIR-4・SUP-12・TASK-169: 後始末の umount 失敗は黙って捨てず、元のエラー（code・stage・
     /// violation）を保ったまま message に併記する。
     #[test]
     fn repair4_sup12_task169_roll_back_failure_is_appended_to_original_error() {
@@ -1126,7 +1124,7 @@ pub(super) mod tests {
         );
     }
 
-    /// SEC-2・REPAIR-12（#2248）: 注入したマウント失敗は、失敗した件を記録せず、先にマウントした分だけを
+    /// SEC-2・REPAIR-12: 注入したマウント失敗は、失敗した件を記録せず、先にマウントした分だけを
     /// 外して自動作成した先を消し、errno 由来の code と message を返す。
     #[test]
     fn sec2_repair12_2248_injected_mount_failure_rolls_back_earlier_mounts() {
@@ -1159,7 +1157,7 @@ pub(super) mod tests {
         assert!(!tmp.0.join("scratch").exists());
     }
 
-    /// REPAIR-4（#1620）: 併記する宛先は違反記録と同じエスケープを通す（ログ注入の防止）。
+    /// REPAIR-4: 併記する宛先は違反記録と同じエスケープを通す（ログ注入の防止）。
     #[test]
     fn repair4_roll_back_failure_destination_is_escaped() {
         let tmp = Tmp::new("rbesc");

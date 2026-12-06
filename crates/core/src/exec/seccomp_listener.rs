@@ -1,22 +1,20 @@
-//! seccomp の listener fd の受け渡し（SEC-4・TASK-41 追補・#2024。監査配送 2/6。方式は
-//! `docs/design/audit-delivery.md`）。
+//! seccomp の listener fd の受け渡し（SEC-4・TASK-41 追補。方式は `docs/design/audit-delivery.md`）。
 //!
 //! # 役割と呼び出し文脈
 //!
-//! コンテナの PID 1（または exec の worker）が seccomp の最終段で `NEW_LISTENER` 付きで filter を載せ、得た
-//! listener fd を起動側（supervisor 側のプロセス C）へ socketpair の `SCM_RIGHTS` で渡す。
-//! `exec/seccomp.rs` の `apply_default_seccomp_with_listener` が [`ListenerSender::hand_over`] を呼び、
-//! `exec/launch_intermediate.rs` の launch 経路（と exec の経路）が `receive_listener` で受け取る。
-//! 受け取った [`SeccompListener`] は `LaunchedProcess::take_seccomp_listener` で supervisor へ渡る。
-//! 通知を読んで応答するループ（PID 変換・`record_seccomp_denial_for`・`EPERM` 応答）は supervisor の
-//! `seccomp_notify`（#2025）が担い、本モジュールは取得・受け渡しと、通知の読み書きの安全 API（[`SeccompListener::wait`]・
-//! `receive`・`is_pending`・`deny_eperm`）を担う。**filter の既定は ERRNO 版**（`USER_NOTIF` を返さない）で、listener を
-//! 保持するだけならコンテナの挙動は変わらない。exec の経路（SUP-6・#2385）では worker が同じ手順で渡し、起動側 C は worker を fork した
-//! exec 専用の親（[`ExecListenerReceiver`]）になる。exec の親は worker の終了を待つ前に受信し（相互待ちを避ける）、届け方は親が fork 前に決める
-//! （exec の本番経路は `USER_NOTIF`、応答者は supervisor の `exec::run_in_worker_with`。9.4・#2544）。`ProductionLauncherBuilder::seccomp_errno_delivery(UserNotif)` で opt-in した
-//! launcher（supervisor の start 経路だけ）では ERRNO 側の 43 件が通知になり、応答者がいる前提になる
-//! （`audit-delivery.md` 9 章の案 3）。通知の引数・命令ポインタは公開せず、応答は `-EPERM` の 1 種類だけ（TOCTOU の余地を
-//! 型で無くす）。
+//! コンテナの PID 1（または exec の worker）が seccomp の最終段で `NEW_LISTENER` 付きで filter を載せ、得た listener fd を
+//! 起動側（supervisor 側のプロセス C）へ socketpair の `SCM_RIGHTS` で渡す。`exec/seccomp.rs` の `apply_default_seccomp_with_listener`
+//! が [`ListenerSender::hand_over`] を呼び、`exec/launch_intermediate.rs` の launch 経路（と exec の経路）が `receive_listener` で受け
+//! 取る。受け取った [`SeccompListener`] は `LaunchedProcess::take_seccomp_listener` で supervisor へ渡る。通知を読んで応答する
+//! ループ（PID 変換・`record_seccomp_denial_for`・`EPERM` 応答）は supervisor の `seccomp_notify` が担い、本モジュールは
+//! 取得・受け渡しと、通知の読み書きの安全 API（[`SeccompListener::wait`]・`receive`・`is_pending`・`deny_eperm`）を担う。
+//! **filter の既定は ERRNO 版**（`USER_NOTIF` を返さない）で、listener を保持するだけならコンテナの挙動は変わらない。
+//! exec の経路（SUP-6）では worker が同じ手順で渡し、起動側 C は worker を fork した exec 専用の親（[`ExecListenerReceiver`]）
+//! になる。exec の親は worker の終了を待つ前に受信し（相互待ちを避ける）、届け方は親が fork 前に決める（exec の
+//! 本番経路は `USER_NOTIF`、応答者は supervisor の `exec::run_in_worker_with`。9.4）。
+//! `ProductionLauncherBuilder::seccomp_errno_delivery(UserNotif)` で opt-in した launcher（supervisor の start 経路だけ）では ERRNO 側の 43
+//! 件が通知になり、応答者がいる前提になる（`audit-delivery.md` 9 章の案 3）。通知の引数・命令ポインタは
+//! 公開せず、応答は `-EPERM` の 1 種類だけ（TOCTOU の余地を型で無くす）。
 //!
 //! # ワイヤー形式（REPAIR-2。AF_UNIX `SOCK_SEQPACKET` の socketpair。パスを持たない）
 //!
@@ -36,21 +34,20 @@
 //!   カーネルが変換する）。uid は照合しない（下の「信頼の前提」）
 //! - fd が close-on-exec（`MSG_CMSG_CLOEXEC`）で、種別が `anon_inode:seccomp notify`
 //!
-//! # 信頼の前提（pid のみ照合し uid を照合しない根拠。SEC-4・REPAIR-5・#2372）
+//! # 信頼の前提（pid のみ照合し uid を照合しない根拠。SEC-4・REPAIR-5）
 //!
-//! - 実際の境界は socketpair の子の端の保持である。子の端を持つのは C が fork した子（launch は PID 1、exec は
-//!   worker）だけで、端は `SOCK_CLOEXEC`、子は送信して ACK を受けた後に閉じ、workload（execve 後）へは渡らない
-//! - 送信は exec 前の、こちらのコードだけが走っている子が 1 回だけ行う。pid 照合はこの前提の下での配線の取り違え
-//!   （別の子・別の socketpair）への照合であり、悪意ある送信者への認証ではない
-//! - uid を照合しない理由: C が受け取る uid は C の user namespace へ写された値で、権限モデル（単一 ID 写像・
-//!   範囲写像）と送信時点で子が uid を切り替え済みかの両方に依存し、固定の期待値を導けない。また、新しい user
-//!   namespace 内で capability を持つ PID 1 は `SCM_CREDENTIALS` の値を明示指定できうるため、uid を足しても
-//!   送信者の偽装に対する強さは増えない。条件は Linux v6.12（タグ commit `adc218676eef…`。2026-10-26 に原文で
-//!   確認。#2498）`net/core/scm.c` の `scm_check_creds`（L47–66）にある:
-//!   pid は自分の tgid 以外を、その PID namespace を所有する user namespace の `CAP_SYS_ADMIN` で指定できる。
-//!   uid は uid / euid / suid 以外を `CAP_SETUID`、gid は `CAP_SETGID`（いずれも自分の user namespace）で指定できる。
-//!   指定した pid は `__scm_send`（`SCM_CREDENTIALS` の case は L180–200）が送信側の名前空間から `find_get_pid`
-//!   で引くため、実在する pid に限る（無ければ `ESRCH`）。つまり pid 照合は偽装を防がない
+//! - 実際の境界は socketpair の子の端の保持である。子の端を持つのは C が fork した子（launch は PID 1、exec は worker）
+//!   だけで、端は `SOCK_CLOEXEC`、子は送信して ACK を受けた後に閉じ、workload（execve 後）へは渡らない
+//! - 送信は exec 前の、こちらのコードだけが走っている子が 1 回だけ行う。pid 照合はこの前提の下での配線の取り
+//!   違え（別の子・別の socketpair）への照合であり、悪意ある送信者への認証ではない
+//! - uid を照合しない理由: C が受け取る uid は C の user namespace へ写された値で、権限モデル（単一 ID
+//!   写像・範囲写像）と送信時点で子が uid を切り替え済みかの両方に依存し、固定の期待値を導けない。また、
+//!   新しい user namespace 内で capability を持つ PID 1 は `SCM_CREDENTIALS` の値を明示指定できうるため、uid を足しても
+//!   送信者の偽装に対する強さは増えない。条件は Linux v6.12（タグ commit `adc218676eef…`）`net/core/scm.c` の
+//!   `scm_check_creds`（L47–66）にある: pid は自分の tgid 以外を、その PID namespace を所有する user namespace の `CAP_SYS_ADMIN`
+//!   で指定できる。uid は uid / euid / suid 以外を `CAP_SETUID`、gid は `CAP_SETGID`（いずれも自分の user namespace）で
+//!   指定できる。指定した pid は `__scm_send`（`SCM_CREDENTIALS` の case は L180–200）が送信側の名前空間から `find_get_pid` で
+//!   引くため、実在する pid に限る（無ければ `ESRCH`）。つまり pid 照合は偽装を防がない
 //! - 受信できる fd は `MAX_RECV_FDS`（制御バッファの容量で実際に制限）までで、受信は `MSG_DONTWAIT`
 //! - PID namespace をまたぐ pid の変換の実機確認は `production_launcher` のシナリオ A で行い、結果は #1621 に記録する
 //!   （人間担当）
@@ -76,7 +73,8 @@ use crate::traits::types::ErrorCode;
 
 /// listener を送るときの本文（1 バイト）。
 pub(crate) const TOKEN_LISTENER: u8 = b'L';
-/// listener を渡す前の適用失敗を知らせる本文の先頭(`E` + コード 1 バイト。fd は伴わない。受信の本文上限は 8 バイト。SEC-4・#2024)。
+/// listener を渡す前の適用失敗を知らせる本文の先頭(`E` + コード 1 バイト。fd は伴わない。
+/// 受信の本文上限は 8 バイト。SEC-4)。
 pub(crate) const TOKEN_FAILURE: u8 = b'E';
 /// 受領の確認応答の本文（1 バイト）。
 pub(crate) const ACK: u8 = b'A';
@@ -99,7 +97,7 @@ impl SeccompListener {
     }
 
     /// 通知の到着か、filter の利用者の消滅(`Closed`)を最大 `timeout` 待つ。`EINTR` は `Idle`(呼び出し側のループが
-    /// 停止フラグを見て再試行する)。supervisor の listener スレッドが呼ぶ(SEC-4・#2025)。
+    /// 停止フラグを見て再試行する)。supervisor の listener スレッドが呼ぶ(SEC-4)。
     pub fn wait(&self, timeout: Duration) -> Result<ListenerReadiness, ExecError> {
         let ms = i32::try_from(timeout.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX);
         sys::seccomp_notify::poll_listener(self.0.as_fd(), ms)
@@ -214,7 +212,7 @@ pub enum ListenerReadiness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotificationId(u64);
 
-/// 受信した通知のうち記録に要る値。引数・命令ポインタは持たない(TOCTOU の余地を型で無くす。SEC-4・#2025)。
+/// 受信した通知のうち記録に要る値。引数・命令ポインタは持たない(TOCTOU の余地を型で無くす。SEC-4)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeccompNotification {
     id: NotificationId,
@@ -263,7 +261,7 @@ impl ListenerSender {
     }
 
     /// 載せる filter の ERRNO 側の届け方を設定する(既定 `Errno`。`UserNotif` は listener に応答する者がいる
-    /// 本番 launcher の opt-in だけ。SEC-4・#2025)。
+    /// 本番 launcher の opt-in だけ。SEC-4)。
     pub(crate) fn with_delivery(mut self, delivery: crate::seccomp::ErrnoDelivery) -> Self {
         self.1 = delivery;
         self
@@ -275,7 +273,7 @@ impl ListenerSender {
     }
 
     /// listener を得る前の適用失敗(`EBUSY` 等)を `E` + コード 1 バイト(`F` FailedPrecondition・`P` PermissionDenied・
-    /// `U` Unimplemented・`T` Timeout・その他 `I`)の 1 通で C へ知らせる(ベストエフォート。SEC-4・#2024)。
+    /// `U` Unimplemented・`T` Timeout・その他 `I`)の 1 通で C へ知らせる(ベストエフォート。SEC-4)。
     ///
     /// 運ぶのは `ErrorCode` の分類 1 バイトだけ(メッセージ・errno は運ばない)。C は `receive_listener` で段 `Seccomp` の
     /// 同じコードの失敗に復元し、EOF 由来の `Internal` に潰れない。送れなくても(C が既に閉じた等)失敗は変わらない。
@@ -441,7 +439,7 @@ fn decode_failure(
 /// `expected_pid` は C が起動した子（launch は PID 1、exec は worker）の pid。`deadline` までに届かなければ
 /// `Timeout`、EOF（子が送る前に死んだ）・検証の不一致は `Internal`（段 `Seccomp`）。呼び出し側が子を回収する。
 ///
-/// 本番の launch の親は EOF を区別できる [`receive_listener_or_closed`] を使う（#2130）。本関数は試験と
+/// 本番の launch の親は EOF を区別できる [`receive_listener_or_closed`] を使う。本関数は試験と
 /// `escape-probe` の入口だけが使う。
 #[cfg(any(test, feature = "escape-probe"))]
 pub(crate) fn receive_listener(
@@ -457,11 +455,11 @@ pub(crate) fn receive_listener(
 pub(crate) struct ListenerReceiveFailure {
     pub(crate) error: ExecError,
     /// 本文も fd も無いまま送り手が閉じた（seccomp より前で子が失敗して終わった）。launch の親は、この場合に限って
-    /// 状態 pipe の `E landlock ...` 行を読む（SEC-4・#2130）。検証の不一致・期限切れは `false`。
+    /// 状態 pipe の `E landlock ...` 行を読む（SEC-4）。検証の不一致・期限切れは `false`。
     pub(crate) sender_closed: bool,
 }
 
-/// `receive_listener` に、EOF（送り手が閉じた）かどうかを添えた版（launch の親が使う。#2130）。
+/// `receive_listener` に、EOF（送り手が閉じた）かどうかを添えた版（launch の親が使う）。
 pub(crate) fn receive_listener_or_closed(
     sock: BorrowedFd<'_>,
     expected_pid: u32,
@@ -487,7 +485,7 @@ pub(crate) fn receive_listener_or_closed(
 const SENDER_CLOSED_MESSAGE: &str = "the sender closed before delivering the seccomp listener";
 
 /// [`receive_listener_classified`] の失敗。EOF（送り手が seccomp より前で失敗して終わった通常の経路）と、
-/// それ以外の拒否・期限切れを区別する（exec の親は前者では worker の結果を採る。SUP-6・#2385）。
+/// それ以外の拒否・期限切れを区別する（exec の親は前者では worker の結果を採る。SUP-6）。
 enum ReceiveFailure {
     /// 本文も fd も無いまま EOF になった。
     SenderClosed,
@@ -499,10 +497,10 @@ enum ReceiveFailure {
 ///
 /// [`receive_listener_classified`] から本番の `wait_readable` と `recv_fd_with_creds` を渡されて呼ばれる。
 /// 受信は `MSG_DONTWAIT` のため、poll の見かけ上の起床で `EAGAIN`（待機中メッセージ無し。Linux v6.12
-/// `net/unix/af_unix.c` の `__unix_dgram_recvmsg`。#2498）になりうる。その場合は同じ期限までで待ち直す。
-/// 各周回の `wait` が期限を見て `false` を返せば `Timeout` にするため、無期限に待たない（REPAIR-5・#2372）。
+/// `net/unix/af_unix.c` の `__unix_dgram_recvmsg`）になりうる。その場合は同じ期限までで待ち直す。
+/// 各周回の `wait` が期限を見て `false` を返せば `Timeout` にするため、無期限に待たない（REPAIR-5）。
 /// `EAGAIN` 以外の受信失敗は再試行せず、そのまま失敗にする（fail-closed）。注入点を設けたのは、実際の
-/// 見かけ上の起床を試験で再現できないためで、ループの試験は SEC-4・REPAIR-12（#2498）。
+/// 見かけ上の起床を試験で再現できないためで、ループの試験は SEC-4・REPAIR-12。
 fn recv_retrying_eagain<W, R>(
     mut wait: W,
     mut recv: R,
@@ -601,14 +599,14 @@ pub(crate) fn listener_socketpair() -> Result<(OwnedFd, OwnedFd), ExecError> {
     ))
 }
 
-/// exec の worker（`spawn_exec_worker_with_listener` の子）側の送信口（SEC-4・SUP-6・#2385）。
+/// exec の worker（`spawn_exec_worker_with_listener` の子）側の送信口（SEC-4・SUP-6）。
 ///
 /// `ExecRestrictions::with_seccomp_listener` へ渡すと、`reapply_restrictions` の最後（seccomp の段）が
 /// `NEW_LISTENER` 付きで filter を載せ、得た listener を exec の親（[`ExecListenerReceiver`]）へ渡して ACK を待つ。
 /// 構築できるのは core だけ（`spawn_exec_worker_with_listener` が worker へ渡す）で、`Clone` を持たない。
 /// filter の届け方（`ERRNO` か `USER_NOTIF` か）は exec の親が fork の **前** に決めて持たせる（`delivery`）。
 /// `USER_NOTIF` なら拒否ごとに通知が生じ、応答者は exec の親（supervisor の `exec::run_in_worker_with`。
-/// `docs/design/audit-delivery.md` 9.4・#2544）。`Errno` のままなら通知は生じない。
+/// `docs/design/audit-delivery.md` 9.4）。`Errno` のままなら通知は生じない。
 #[derive(Debug)]
 pub struct ExecListenerSender {
     inner: ListenerSender,
@@ -648,7 +646,7 @@ impl ExecListenerSender {
     }
 }
 
-/// exec の親プロセス側の受信口（SEC-4・SUP-6・#2385）。worker の fork の前に作った socketpair の親の端を所有する。
+/// exec の親プロセス側の受信口（SEC-4・SUP-6）。worker の fork の前に作った socketpair の親の端を所有する。
 #[derive(Debug)]
 pub struct ExecListenerReceiver(OwnedFd);
 
@@ -705,7 +703,7 @@ pub(crate) fn exec_sender_from(
     ExecListenerSender::new(child_end, delivery)
 }
 
-/// 試験専用: 呼び出しプロセスが今開いている socket fd の識別子（`/proc/self/fd` の `socket:[inode]`）を返す（SEC-4・SUP-6・#2385・#2603）。
+/// 試験専用: 呼び出しプロセスが今開いている socket fd の識別子（`/proc/self/fd` の `socket:[inode]`）を返す（SEC-4・SUP-6）。
 ///
 /// 試験の親が worker の fork（受け渡し用 socketpair の作成）より前に採り、[`apply_exec_seccomp_listener_for_test`] の
 /// 基準にする。起動元から継承した socket（stdio が socket の実行器など）は受け渡しと無関係なので、基準に含めて数えない。
@@ -733,14 +731,14 @@ pub fn open_socket_ids_for_test() -> Result<Vec<String>, ExecError> {
 }
 
 /// 試験専用: worker の中で本番と同じ seccomp の listener 付き適用（NNP → `NEW_LISTENER` 付き filter → 送信 → ACK 待ち）を行い、
-/// 受け渡しの後に開いている socket fd のうち `baseline` に無いものの数を返す（SEC-4・SUP-6・#2385・#2603。
+/// 受け渡しの後に開いている socket fd のうち `baseline` に無いものの数を返す（SEC-4・SUP-6。
 /// supervisor の結合試験 `exec_seccomp_listener`）。
 ///
 /// `baseline` は試験の親が fork の前に [`open_socket_ids_for_test`] で採った集合。数は 0 でなければならない（子の端は送信で
 /// 消費され、継承した親の端は worker の開始時に閉じ済みのため。残っていれば listener の受け渡しに使った socket が worker に
 /// 漏れている）。親は基準の socket を開いたままなので inode は再利用されず、基準との差は受け渡しのために作った socket だけに
-/// なる。起動元から継承した socket を数えると実行環境で結果が変わる（#2603）。**呼び出しプロセスに seccomp の filter が不可逆に
-/// 載る**ため、使い捨ての worker 専用。`exec-test-support` feature の下のみ。
+/// なる。起動元から継承した socket を数えると実行環境で結果が変わる（#2603）。**呼び出しプロセスに seccomp の filter が
+/// 不可逆に載る**ため、使い捨ての worker 専用。`exec-test-support` feature の下のみ。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub fn apply_exec_seccomp_listener_for_test(
@@ -761,7 +759,7 @@ pub fn apply_exec_seccomp_listener_for_test(
 }
 
 /// 試験専用: listener ではない fd（pipe の読み端）を、本番の `hand_over` と同じ経路で親へ送る（親の検証が拒否することと、
-/// 拒否で worker の ACK 待ちが期限より前に終わることの確認用。SEC-4・SUP-6・#2385）。常に `Err` を返せば期待どおり
+/// 拒否で worker の ACK 待ちが期限より前に終わることの確認用。SEC-4・SUP-6）。常に `Err` を返せば期待どおり
 /// （親が拒否して閉じた）で、`Ok` は親が ACK を返した（検証の欠陥）。`exec-test-support` feature の下のみ。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
@@ -784,7 +782,7 @@ const KCMP_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(any(test, feature = "exec-test-support"))]
 const PROBE_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// USER_NOTIF 版の filter を載せた使い捨てスレッド(試験専用。SEC-4・#2025)。
+/// USER_NOTIF 版の filter を載せた使い捨てスレッド(試験専用。SEC-4)。
 ///
 /// 本番の filter 適用は PID 1 で単一スレッドを要するため、試験では適用を **専用スレッド 1 本** に閉じ込める
 /// (filter は呼び出しスレッドだけに効く)。`NEW_LISTENER` で得た listener は [`Self::take_listener`] で取り出し、
@@ -843,7 +841,7 @@ impl Drop for UserNotifProbe {
 
 /// 呼び出しスレッドで `kcmp(自 pid, 自 pid, KCMP_VM)`(ERRNO 側の禁止 syscall)を発行し、成功なら `None`、失敗ならその errno を
 /// 返す(試験専用)。`unsafe` を持たない結合試験のコンテナ内プローブが、本番の filter の拒否を観測するために使う
-/// (`supervisor_bin_real` の PID 1 のプローブ。SEC-4・#2025)。
+/// (`supervisor_bin_real` の PID 1 のプローブ。SEC-4)。
 #[cfg(any(test, feature = "exec-test-support"))]
 #[doc(hidden)]
 pub fn kcmp_self_errno_for_test() -> Option<i32> {
@@ -913,7 +911,7 @@ mod tests {
     use super::*;
     use sys::seccomp_notify::{ReceivedFd, Ucred};
 
-    /// SEC-4・REPAIR-5・#2498: `EAGAIN`（見かけ上の起床）は同じ期限内で待ち直し、届いたメッセージを返す。
+    /// SEC-4・REPAIR-5: `EAGAIN`（見かけ上の起床）は同じ期限内で待ち直し、届いたメッセージを返す。
     #[test]
     fn sec4_2498_eagain_is_retried_until_a_message_arrives() {
         use std::cell::Cell;
@@ -942,7 +940,7 @@ mod tests {
         assert_eq!((waits.get(), recvs.get()), (2, 2));
     }
 
-    /// SEC-4・REPAIR-5・#2498: `EAGAIN` の後で期限が切れたら `Timeout`（無期限に待たない）。
+    /// SEC-4・REPAIR-5: `EAGAIN` の後で期限が切れたら `Timeout`（無期限に待たない）。
     #[test]
     fn sec4_2498_eagain_then_deadline_is_timeout() {
         use std::cell::Cell;
@@ -967,7 +965,7 @@ mod tests {
         assert_eq!((waits.get(), recvs.get()), (2, 1));
     }
 
-    /// SEC-4・REPAIR-5・#2498: `EAGAIN` 以外の受信失敗は再試行せず、その場で失敗にする（fail-closed）。
+    /// SEC-4・REPAIR-5: `EAGAIN` 以外の受信失敗は再試行せず、その場で失敗にする（fail-closed）。
     #[test]
     fn sec4_2498_non_eagain_recv_error_is_not_retried() {
         use std::cell::Cell;
@@ -1192,7 +1190,7 @@ mod tests {
         assert_eq!(e.stage, IsolationStage::Seccomp);
     }
 
-    /// SEC-4・#2024(issue コメントの要求): ACK の後に execve したプロセス(workload 相当)へ、listener fd も受け渡しに
+    /// SEC-4(issue コメントの要求): ACK の後に execve したプロセス(workload 相当)へ、listener fd も受け渡しに
     /// 使った socket も継承されない。`ls -l /proc/self/fd` の出力を具体的に照合する。
     #[test]
     fn sec4_2024_listener_and_socket_are_not_inherited_across_execve() {
@@ -1265,7 +1263,7 @@ mod tests {
         assert!(!listing.contains(&socket_name), "{listing}");
     }
 
-    /// SEC-4(#2025): USER_NOTIF 版の filter では ERRNO 側の syscall が通知になり、応答者が `-EPERM` を返すと
+    /// SEC-4: USER_NOTIF 版の filter では ERRNO 側の syscall が通知になり、応答者が `-EPERM` を返すと
     /// 対象は `EPERM`(1) を観測する。通知の中身(nr・arch・TID)は具体値で、引数は公開されない。
     #[test]
     fn sec4_2025_user_notif_is_answered_with_eperm_and_reports_values() {
@@ -1298,7 +1296,7 @@ mod tests {
         assert_eq!(probe.call_kcmp(), Some(38));
     }
 
-    /// REPAIR-5・SEC-4(#2025): 通知が消費済み(古い `Readable`)の状態で `receive` を呼んでも、RECV に進まず
+    /// REPAIR-5・SEC-4: 通知が消費済み(古い `Readable`)の状態で `receive` を呼んでも、RECV に進まず
     /// すぐ `None` を返す(次の通知まで無期限に止まらない)。2 本目の読み手が排他を得た時点の状況を再現する。
     #[test]
     fn repair5_receive_without_pending_notification_returns_none_promptly() {
@@ -1333,7 +1331,7 @@ mod tests {
         }
     }
 
-    /// SEC-4(#2025): 送り手の届け方の既定は ERRNO で、`UserNotif` は明示した場合だけ(誤って応答者のいない構成にしない)。
+    /// SEC-4: 送り手の届け方の既定は ERRNO で、`UserNotif` は明示した場合だけ(誤って応答者のいない構成にしない)。
     #[test]
     fn sec4_2025_sender_delivery_defaults_to_errno() {
         let (_p, c) = listener_socketpair().unwrap();
@@ -1351,7 +1349,7 @@ mod tests {
         );
     }
 
-    // ---- exec の受け渡し（SEC-4・SUP-6・#2385）。worker の代役を同一プロセス内のスレッドで立てる。----
+    // ---- exec の受け渡し（SEC-4・SUP-6）。worker の代役を同一プロセス内のスレッドで立てる。----
     //
     // libtest は多スレッドで走るため、`fork` を伴う代役は単一スレッド検査（`Threads: 1`）を満たせない。検査を迂回して
     // fork すると、子が他スレッドの握るロックを継承して停止したり、並行する試験の fd を継承して EOF 検出が遅れたりする。
@@ -1399,7 +1397,7 @@ mod tests {
         sys::seccomp_notify::seccomp_set_filter_new_listener(&p).ok()
     }
 
-    /// SEC-4・SUP-6（#2385）: 実 listener を受け取って検証し、worker は ACK を受けて 0 で終わる。
+    /// SEC-4・SUP-6: 実 listener を受け取って検証し、worker は ACK を受けて 0 で終わる。
     #[test]
     fn sec4_sup6_2385_exec_receiver_gets_a_verified_listener() {
         let (receiver, stand_in) = fork_worker_stand_in(|sender| {
@@ -1425,7 +1423,7 @@ mod tests {
         assert_eq!(stand_in.join(), 0);
     }
 
-    /// SEC-4・SUP-6（#2385）: worker が何も送らずに終わると `SenderClosed`（期限を待たない）。
+    /// SEC-4・SUP-6: worker が何も送らずに終わると `SenderClosed`（期限を待たない）。
     #[test]
     fn sec4_sup6_2385_exec_receiver_reports_sender_closed() {
         let (receiver, stand_in) = fork_worker_stand_in(|sender| {
@@ -1442,7 +1440,7 @@ mod tests {
         assert_eq!(stand_in.join(), 0);
     }
 
-    /// SEC-4・SUP-6（#2385）: listener でない fd は `Rejected`（段 `Seccomp`）。親が閉じると worker の ACK 待ちは
+    /// SEC-4・SUP-6: listener でない fd は `Rejected`（段 `Seccomp`）。親が閉じると worker の ACK 待ちは
     /// HUP で期限より前に終わる。
     #[test]
     fn sec4_sup6_2385_exec_receiver_rejects_a_non_listener_fd() {
@@ -1472,7 +1470,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    /// REPAIR-5・SEC-4（#2385）: 何も届かず眠る worker は期限で `TimedOut`（段 `Seccomp`・`Timeout`）。
+    /// REPAIR-5・SEC-4: 何も届かず眠る worker は期限で `TimedOut`（段 `Seccomp`・`Timeout`）。
     #[test]
     fn sec4_sup6_2385_exec_receiver_times_out() {
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -1494,7 +1492,7 @@ mod tests {
         assert_eq!(stand_in.join(), 0);
     }
 
-    /// REPAIR-5（#2385）: ACK 待ちの上限は、全体の期限が近ければその残り（`ACK_TIMEOUT` を超えない）。
+    /// REPAIR-5: ACK 待ちの上限は、全体の期限が近ければその残り（`ACK_TIMEOUT` を超えない）。
     #[test]
     fn sec4_sup6_2385_ack_wait_is_capped_by_the_deadline() {
         let (_r, c) = exec_listener_pair().unwrap();
@@ -1512,7 +1510,8 @@ mod tests {
         assert_eq!(t, ACK_TIMEOUT);
     }
 
-    /// SEC-4・SUP-6・#2544: exec の送信口の届け方は親が fork 前に決めた値のまま持ち上がる（`Errno` と `UserNotif` を取り違えない）。
+    /// SEC-4・SUP-6: exec の送信口の届け方は親が fork 前に決めた値のまま持ち上がる
+    /// （`Errno` と `UserNotif` を取り違えない）。
     #[test]
     fn sec4_sup6_2544_exec_sender_carries_the_delivery_chosen_by_the_parent() {
         use crate::seccomp::ErrnoDelivery;

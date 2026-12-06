@@ -86,7 +86,7 @@ core・CLI・supervisor は WSL2 ゲスト内で動く構成（#1415）で、ホ
 | ------------ | ---------------------- | ---- |
 | cli `commands/create_start.rs` の `open_store` | Linux のみ（非 Linux は `plugin_backend::unavailable`） | 呼ばない |
 | cli `commands/stop_delete.rs` の `id_is_still_deleted` | 入る（cfg なし） | 到達しても拒否され `false`（fail-closed）。呼び出し元の経路は非 Linux では `open_store` が先に失敗する |
-| cli `commands/plugin_backend.rs` の `production_audit_sink` → core `FileAuditSink::open_in_state_root` → `FileStateStore::open` | 入る | 拒否され `SinkFailed`（記録先なし。W-C の採否は #2430） |
+| cli `commands/plugin_backend.rs` の `production_audit_sink` → core `FileAuditSink::open_in_state_root` → `FileStateStore::open` | 入る | 拒否され `SinkFailed`（記録先なし。#2430 で W-C に決定） |
 | cli `exec`・`image`・`list_logs`・`network`・`ref_reconcile`・`commands.rs`・`setup.rs` | `open_store` 経由（上記）または試験のみ | `open_store` が先に失敗する |
 | supervisor `state::open_default_store`（`start_entry`・`healthcheck`・`stream_exec` が利用） | `state`・`start_entry`・`healthcheck` は cfg なし（`stream_exec`・`exec`・`start_client` は Linux のみ） | 到達しても拒否される。supervisor はゲスト内で動く前提 |
 | plugin-mcp `backend.rs` の `CoreBackend::list_containers` | 入る（cfg なし） | 到達しても拒否される（`FailedPrecondition` を返す） |

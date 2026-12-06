@@ -1,56 +1,55 @@
-//! 順序固定の制限ステージ列（CORE-1・TASK-27.4.2・#832・MS-2）。
+//! 順序固定の制限ステージ列（CORE-1・TASK-27.4.2・MS-2）。
 //!
 //! # 役割と呼び出し文脈
 //!
-//! `crate::exec` の最小実行フロー第 4 段の「枠」。`process.rs::run_child` が pivot_root の後・
-//! `exec_entrypoint` の前に `StagePipeline::run_then` を呼び、次の順序で各段のフックを実行する。
+//! `crate::exec` の最小実行フロー第 4 段の「枠」。`process.rs::run_child` が pivot_root の後・`exec_entrypoint` の前に
+//! `StagePipeline::run_then` を呼び、次の順序で各段のフックを実行する。
 //!
 //! ```text
 //! cgroup 参加 -> rlimit 適用 -> capability 削減 -> PR_SET_NO_NEW_PRIVS -> Landlock -> seccomp -> exec
 //! ```
 //!
-//! cgroup 参加の実体は `crate::cgroups::CgroupJoin`（TASK-32.4・#161。[`StageHook`] 実装済みで、
-//! `ContainerCgroup::join_hook` が返すものを呼び出し側が `with_hook(StageKind::CgroupJoin, ..)` で登録する）。
-//! 残りの段の実体は後続の TASK が [`StageHook`] として差し込む（rootless: TASK-40。Landlock は [`StagePipeline::with_landlock`]（TASK-39.4・#184）で core の適用処理を差し込む）。`Rlimits`（`exec/rlimits.rs`。SUP-12・TASK-169.1・#526。`with_rlimits` で渡した集合を適用し、未設定なら何もしない）・`CapabilityDrop`（`exec/capabilities.rs`。
-//! #173・TASK-37.2・SEC-1）・`NoNewPrivs`（`exec/no_new_privs.rs`。#833・TASK-27.4.3）・
-//! `Seccomp`（`exec/seccomp.rs`。#178・TASK-38.3・CORE-5。exec 直前の最終段）は
-//! 組み込みの固定ステージで、フックを登録しなくても必ず実行され、[`StagePipeline::with_hook`] による
-//! 差し替えは拒否する（呼び出し側の登録漏れで capability が残る経路を作らない）。
-//! capability 削減と `NO_NEW_PRIVS` を Landlock / seccomp より前に固定する順序は fail-closed の前提で、
-//! seccomp は失敗すると exec に進まない。
+//! cgroup 参加の実体は `crate::cgroups::CgroupJoin`（TASK-32.4。[`StageHook`] 実装済みで、`ContainerCgroup::join_hook` が返すものを
+//! 呼び出し側が `with_hook(StageKind::CgroupJoin, ..)` で登録する）。Landlock は [`StagePipeline::with_landlock`]（TASK-39.4）で core の
+//! 適用処理を差し込む（rootless: TASK-40）。`Rlimits`（`exec/rlimits.rs`。SUP-12・TASK-169.1。`with_rlimits` で渡した集合を
+//! 適用し、未設定なら何もしない）・`CapabilityDrop`（`exec/capabilities.rs`。TASK-37.2・SEC-1）・
+//! `NoNewPrivs`（`exec/no_new_privs.rs`。TASK-27.4.3）・`Seccomp`（`exec/seccomp.rs`。TASK-38.3・CORE-5。exec 直前の最終段）は
+//! 組み込みの固定ステージで、フックを登録しなくても必ず実行され、[`StagePipeline::with_hook`] による差し替えは
+//! 拒否する（呼び出し側の登録漏れで capability が残る経路を作らない）。capability 削減と `NO_NEW_PRIVS` を
+//! Landlock / seccomp より前に固定する順序は fail-closed の前提で、seccomp は失敗すると exec に進まない。
 //!
 //! # 契約
 //!
-//! - **順序は [`StageKind::ORDER`] だけが決める**: 登録順・呼び出し側の指定では変えられない。
-//!   exec は `StagePipeline::run_then` の終端クロージャからしか呼べず、全段成功後に限り最後に走る
-//! - **最初の失敗で打ち切る**: 後続段と exec は呼ばない。エラーの `stage` はパイプライン側で
-//!   その段に付け替える（フックが自分の段を偽れない。ERR-1）
+//! - **順序は [`StageKind::ORDER`] だけが決める**: 登録順・呼び出し側の指定では変えられない。exec は
+//!   `StagePipeline::run_then` の終端クロージャからしか呼べず、全段成功後に限り最後に走る
+//! - **最初の失敗で打ち切る**: 後続段と exec は呼ばない。エラーの `stage` はパイプライン側でその段に付け替える
+//!   （フックが自分の段を偽れない。ERR-1）
 //! - **同じ段への二重登録は拒否する**: 既存の制限フックを no-op で上書きする経路を作らない
-//! - **組み込みの固定ステージは差し替えられない**: [`StageKind::is_builtin`] の段
-//!   （`Rlimits`・`CapabilityDrop`・`NoNewPrivs`・`Seccomp`）は `with_hook` で `InvalidArgument` になり、`run_then` はフック配列を読まず
-//!   組み込み処理へ直接振り分ける
-//! - **[`StageReport`] と `Applied` は制限適用の証跡ではない**: 「フックが `Ok` を返した」事実の
-//!   記録にすぎない。exec の許可には使わない（SEC-1・CORE-5）
-//! - **制限適用の証跡は型付きトークン `LaunchReady`**（#1714・TASK-29 追補・#1314 の決定）: 組み込みの
-//!   各段（`Rlimits`・`CapabilityDrop`・`NoNewPrivs`・`Seccomp`）と、`with_landlock` で登録した core の
-//!   Landlock 適用が `Ok` を返した直後に、このモジュール内だけで作れる段ごとの証跡（`exec/reapply.rs` の
-//!   `ExecReady` と同じ流儀）を、`run_then` が束ねて終端クロージャへ値で渡す。`process.rs` の
-//!   `require_restriction_evidence` が `LaunchReady` を受け取ったときだけ exec を許す。
+//! - **組み込みの固定ステージは差し替えられない**: [`StageKind::is_builtin`] の
+//!   段（`Rlimits`・`CapabilityDrop`・`NoNewPrivs`・`Seccomp`）は `with_hook` で `InvalidArgument` になり、`run_then` はフック配列を
+//!   読まず組み込み処理へ直接振り分ける
+//! - **[`StageReport`] と `Applied` は制限適用の証跡ではない**: 「フックが `Ok` を返した」事実の記録にすぎない。exec の
+//!   許可には使わない（SEC-1・CORE-5）
+//! - **制限適用の証跡は型付きトークン `LaunchReady`**（TASK-29 追補）: 組み込みの
+//!   各段（`Rlimits`・`CapabilityDrop`・`NoNewPrivs`・`Seccomp`）と、`with_landlock` で登録した core の Landlock 適用が `Ok` を返した
+//!   直後に、このモジュール内だけで作れる段ごとの証跡（`exec/reapply.rs` の `ExecReady` と同じ流儀）を、`run_then` が
+//!   束ねて終端クロージャへ値で渡す。`process.rs` の `require_restriction_evidence` が `LaunchReady` を受け取ったときだけ exec
+//!   を許す。
 //!   - **Landlock は必須**: `with_landlock` を通らない（独自フックだけ・未登録）パイプラインでは作られない
-//!   - **`CgroupJoin` は条件に入れない**: cgroup を使う設定なのに join していない場合の拒否は
-//!     本番 launcher 側の責務（実装済み: 参加の源があれば起動のたびに `CgroupJoin` を登録し、cgroup 要件ありで源が無い起動は fork 前に拒否する。#1816）
+//!   - **`CgroupJoin` は条件に入れない**: cgroup を使う設定なのに join していない場合の拒否は本番 launcher 側の
+//!     責務（参加の源があれば起動のたびに `CgroupJoin` を登録し、cgroup 要件ありで源が無い起動は fork 前に拒否する）
 //!   - **`/proc/self/status` の読み戻しは証跡にしない**: 親から継承した制限と区別できないため
 //!   - 段が 1 つでも失敗したら打ち切るので `LaunchReady` は作られず、終端も呼ばれない（fail-closed）
 //!   - capability 削減の [`CapabilityReport`] は終端クロージャへ別途渡すが、exec の許可には使わない
-//! - **フックは fork 前に親で構築し、fork で子へコピーされて子で実行される**。シングルスレッドの
-//!   まま実行するため `Send` は要求しない。panic は `sys::fork_single_threaded` の
-//!   `catch_unwind` により `EXIT_SETUP_FAILED` で `_exit` する（fail-closed）
+//! - **フックは fork 前に親で構築し、fork で子へコピーされて子で実行される**。シングルスレッドのまま
+//!   実行するため `Send` は要求しない。panic は `sys::fork_single_threaded` の `catch_unwind` により `EXIT_SETUP_FAILED` で `_exit`
+//!   する（fail-closed）
 //! - **フックの実装者は core crate 内のモジュール**を想定する（`ExecError::new` は非公開）
 //!
 //! # cgroup 参加（TASK-32.4）
 //!
-//! pivot 後はホストの `/sys/fs/cgroup` が見えないため、参加フックは fork 前に確保した cgroup
-//! ディレクトリの `OwnedFd` 経由で `cgroup.procs` へ書く。本番 launcher からの結線は実装済み（`ProductionLauncher` の `cgroup_join_source`。#1816）。
+//! pivot 後はホストの `/sys/fs/cgroup` が見えないため、参加フックは fork 前に確保した cgroup ディレクトリの `OwnedFd`
+//! 経由で `cgroup.procs` へ書く。本番 launcher からの結線は `ProductionLauncher` の `cgroup_join_source`。
 
 use std::fmt;
 
@@ -77,7 +76,7 @@ use crate::landlock::{LandlockRuleset, MountCheck, MountedTargets};
 use crate::rlimits::Rlimits;
 use crate::traits::types::ErrorCode;
 
-/// 段ごとの適用証跡（#1714・SEC-1・CORE-5）。
+/// 段ごとの適用証跡（SEC-1・CORE-5）。
 ///
 /// どれもこのモジュールの外では作れない（型自体が非公開）。`run_then` が各段の関数の `Ok` を受けた
 /// 直後にだけ作る。`Clone`・`Copy`・`Default` は持たせず、複製・既定値での偽造経路を作らない。
@@ -107,7 +106,7 @@ struct SeccompApplied {
     _private: (),
 }
 
-/// 制限ステージの適用証跡（#1714・TASK-29 追補・SEC-1・CORE-5）。
+/// 制限ステージの適用証跡（TASK-29 追補・SEC-1・CORE-5）。
 ///
 /// `exec/reapply.rs` の `ExecReady` と同じ流儀の型付きトークン。作るのは `StagePipeline::run_then` が
 /// 呼ぶ `bundle_launch_evidence` だけで、`for_test` のようなテスト用コンストラクタ・`Clone`・`Default` は
@@ -210,16 +209,16 @@ fn bundle_launch_evidence(
 pub enum StageKind {
     /// cgroup 参加（TASK-32）。
     CgroupJoin,
-    /// rlimit 適用（SUP-12・TASK-169.1・#526）。組み込みの固定ステージ（差し替え不可）。
+    /// rlimit 適用（SUP-12・TASK-169.1）。組み込みの固定ステージ（差し替え不可）。
     /// capability 削減より前に置くのは、削減後は `CAP_SYS_RESOURCE` が無く hard の引き上げが常に失敗するため。
     Rlimits,
-    /// capability 削減（#173・TASK-37.2）。組み込みの固定ステージ（差し替え不可）。
+    /// capability 削減（TASK-37.2）。組み込みの固定ステージ（差し替え不可）。
     CapabilityDrop,
-    /// `PR_SET_NO_NEW_PRIVS`（#833・TASK-27.4.3）。組み込みの固定ステージ（差し替え不可）。
+    /// `PR_SET_NO_NEW_PRIVS`（TASK-27.4.3）。組み込みの固定ステージ（差し替え不可）。
     NoNewPrivs,
     /// Landlock（TASK-39）。
     Landlock,
-    /// seccomp（#178・TASK-38.3）。組み込みの固定ステージ（差し替え不可）。
+    /// seccomp（TASK-38.3）。組み込みの固定ステージ（差し替え不可）。
     Seccomp,
 }
 
@@ -342,23 +341,23 @@ pub struct StagePipeline {
     rlimits: Option<Rlimits>,
     /// core の Landlock 適用（`with_landlock`）。これだけが `LandlockApplied` 証跡を作れる。
     landlock: Option<LandlockRuleset>,
-    /// pivot 前段が載せたマウントの識別子の記録（Landlock の Mount 由来のルールの照合に使う。#2071）。
+    /// pivot 前段が載せたマウントの識別子の記録（Landlock の Mount 由来のルールの照合に使う）。
     /// 既定は空で、空のまま Mount 由来のルールがあれば Landlock 段は拒否する（fail-closed）。
     mounts: MountedTargets,
     /// `process.user` の uid・gid（0/0 以外のときだけ `Some`）。組み込みの capability 削減段が、補助グループの
-    /// 消去の後・bounding set の削減の前に切り替える（#1462 の経路。OCI-1・SEC-5・TASK-29）。
+    /// 消去の後・bounding set の削減の前に切り替える（OCI-1・SEC-5・TASK-29）。
     process_ids: Option<ProcessIds>,
     /// `process.user.additionalGids`。空でなければ組み込みの capability 削減段が `setgroups(list)` で適用し、
     /// 読み戻して確かめる（空なら補助グループを消去する。写像との照合は launcher が fork の前に済ませる。
-    /// OCI-1・SEC-5・CORE-6・#2667）。
+    /// OCI-1・SEC-5・CORE-6）。
     supplementary_groups: NormalizedGroups,
     /// 組み込みの capability 削減段が適用する許可集合（既定は OCI 既定集合。`process.capabilities` の drop で絞る。
-    /// SEC-1・CRI-2・#2666）。OCI 既定の部分集合だけを表す型なので、ここから広げる経路は無い。
+    /// SEC-1・CRI-2）。OCI 既定の部分集合だけを表す型なので、ここから広げる経路は無い。
     capabilities: ContainerCapabilities,
-    /// seccomp の listener fd を C へ渡す送り手（SEC-4・#2024）。あれば組み込みの `Seccomp` 段が `NEW_LISTENER` 付きで
-    /// 適用して渡し、ACK を待つ。無ければ従来の `prctl` 適用（旧経路・観測用の入口）。
+    /// seccomp の listener fd を C へ渡す送り手（SEC-4）。あれば組み込みの `Seccomp` 段が `NEW_LISTENER` 付きで
+    /// 適用して渡し、ACK を待つ。無ければ `prctl` 適用（観測用の入口）。
     listener_sender: Option<ListenerSender>,
-    /// 送り手に載せる ERRNO 側の拒否の届け方(SEC-4・#2025。既定 `Errno`)。
+    /// 送り手に載せる ERRNO 側の拒否の届け方(SEC-4。既定 `Errno`)。
     seccomp_delivery: crate::seccomp::ErrnoDelivery,
 }
 
@@ -410,7 +409,7 @@ impl StagePipeline {
         }
     }
 
-    /// ERRNO 側の拒否の届け方を設定する(本番 launcher だけが呼ぶ。送り手があるときだけ効く。SEC-4・#2025)。
+    /// ERRNO 側の拒否の届け方を設定する(本番 launcher だけが呼ぶ。送り手があるときだけ効く。SEC-4)。
     pub(crate) fn with_seccomp_delivery(mut self, delivery: crate::seccomp::ErrnoDelivery) -> Self {
         self.seccomp_delivery = delivery;
         self
@@ -421,19 +420,19 @@ impl StagePipeline {
         self.seccomp_delivery
     }
 
-    /// seccomp の listener fd を C へ渡す送り手を登録する（本番 launch 経路だけが呼ぶ。SEC-4・#2024）。
+    /// seccomp の listener fd を C へ渡す送り手を登録する（本番 launch 経路だけが呼ぶ。SEC-4）。
     pub(crate) fn with_listener_sender(mut self, sender: ListenerSender) -> Self {
         self.listener_sender = Some(sender);
         self
     }
 
-    /// capability 削減段が適用する許可集合を設定する（本番 launcher だけが `config.json` の解釈結果で呼ぶ。SEC-1・#2666）。
+    /// capability 削減段が適用する許可集合を設定する（本番 launcher だけが `config.json` の解釈結果で呼ぶ。SEC-1）。
     pub(crate) fn with_capabilities(mut self, capabilities: ContainerCapabilities) -> Self {
         self.capabilities = capabilities;
         self
     }
 
-    /// `process.user.additionalGids` を capability 削減段で適用させる（launch。OCI-1・SEC-5・CORE-6・#2667）。
+    /// `process.user.additionalGids` を capability 削減段で適用させる（launch。OCI-1・SEC-5・CORE-6）。
     pub(crate) fn with_supplementary_groups(mut self, gids: NormalizedGroups) -> Self {
         self.supplementary_groups = gids;
         self
@@ -451,12 +450,12 @@ impl StagePipeline {
         self
     }
 
-    /// `process.user` が 0/0 以外のときの uid(端末つき起動の init の slave の所有者の補正に使う。#4071)。
+    /// `process.user` が 0/0 以外のときの uid(端末つき起動の init の slave の所有者の補正に使う)。
     pub(super) fn process_owner_uid(&self) -> Option<u32> {
         self.process_ids.map(|ids| ids.uid)
     }
 
-    /// pivot 前段が載せたマウントの識別子の記録を Landlock 段へ渡す（#2071・CORE-5・SEC-1）。
+    /// pivot 前段が載せたマウントの識別子の記録を Landlock 段へ渡す（CORE-5・SEC-1）。
     ///
     /// `process.rs::run_child_then` が `run_pre_pivot` の直後・`run_then` の直前にだけ呼ぶ。Landlock 段は
     /// これを [`MountCheck::Recorded`] として Mount 由来のルールの照合に使う。launch の入口は
@@ -467,7 +466,7 @@ impl StagePipeline {
     }
 
     /// 登録した ruleset の Mount 由来のルールの位置（`rules()` 内の添字。昇順）。親が fork の前に計算し、子が状態 pipe で
-    /// 返す識別子のブロックの期待列として使う（登録が無ければ空。SEC-1・SEC-4・#3201）。
+    /// 返す識別子のブロックの期待列として使う（登録が無ければ空。SEC-1・SEC-4）。
     pub(crate) fn mount_rule_positions(&self) -> Vec<usize> {
         self.landlock.as_ref().map_or_else(Vec::new, |rs| {
             rs.rules()
@@ -481,7 +480,7 @@ impl StagePipeline {
 
     /// pivot 前段が記録した識別子から、Mount 由来のルールごとの launch 時の識別子を作る（`(ルール位置, 識別子)`。
     /// 位置は昇順）。記録が引けないルールは載せない（親の期待列との不一致として拒否される。fail-closed）。
-    /// `run_child_then` が `with_mounted_targets` の後・Landlock 段より前に呼び、状態 pipe へ書く（#3201）。
+    /// `run_child_then` が `with_mounted_targets` の後・Landlock 段より前に呼び、状態 pipe へ書く。
     pub(crate) fn mount_identity_report(
         &self,
     ) -> Vec<(usize, crate::launch_isolation::RecordedMountIdentity)> {
@@ -506,7 +505,7 @@ impl StagePipeline {
             .collect()
     }
 
-    /// core の Landlock 適用処理（TASK-39.4・#184・CORE-5）を Landlock 段へ登録する。
+    /// core の Landlock 適用処理（TASK-39.4・CORE-5）を Landlock 段へ登録する。
     ///
     /// `ruleset` は fork 前に親で `landlock_ruleset_from_config` 等で作り、クロージャへ move する
     /// （fork で子へコピーされる）。実行位置は [`StageKind::ORDER`] により capability 削減・
@@ -515,7 +514,7 @@ impl StagePipeline {
     /// フックとは排他で、どちらが先でも 2 回目は `InvalidArgument`（`Validate` 段）になる。
     ///
     /// 適用が `Ok` なら、この段の証跡（`LandlockApplied`）を `run_then` が作る。独自の Landlock フックでは
-    /// 証跡は作られず、`LaunchReady` もそろわない（Landlock は必須。#1714・CORE-5）。適用結果
+    /// 証跡は作られず、`LaunchReady` もそろわない（Landlock は必須。CORE-5）。適用結果
     /// `LandlockApplyReport` 自体は証跡ではなく捨てる。
     ///
     /// `ruleset` は検出済みの Landlock ABI（`MIN_LANDLOCK_ABI` 以上）からしか作れないため、ABI 不足の
@@ -540,7 +539,7 @@ impl StagePipeline {
         )
     }
 
-    /// rlimit 集合（SUP-12・TASK-169.1・#526）を `Rlimits` 段へ設定する。
+    /// rlimit 集合（SUP-12・TASK-169.1）を `Rlimits` 段へ設定する。
     ///
     /// 集合は fork 前に親で検証済みの型（`crate::rlimits::Rlimits`）として作り、fork で子へコピーされて
     /// 子で適用される。実行位置は [`StageKind::ORDER`] により cgroup 参加の後・capability 削減の前で固定。
@@ -594,55 +593,19 @@ impl StagePipeline {
 
     /// `ORDER` の順に各段のフックを実行し、全段成功したときだけ最後に `exec` を呼ぶ。
     ///
-    /// 最初の `Err` で打ち切る（後続段と `exec` は呼ばない）。フックの `Err` は `stage` を
-    /// その段へ付け替えて返す。`exec` へは [`StageReport`]（証跡ではない）・capability 削減の結果・
-    /// 制限適用の証跡 `Result<LaunchReady, LaunchNotReady>`（#1714）を渡す。全段が成功しても Landlock が
-    /// `with_landlock` 経由でなければ `Err`（欠けた段つき）で、終端は exec を拒否する。
+    /// 最初の `Err` で打ち切る（後続段と `exec` は呼ばない）。フックの `Err` は `stage` をその段へ付け替えて返す。
+    /// `exec` へは [`StageReport`]（証跡ではない）・capability 削減の結果・制限適用の証跡 `Result<LaunchReady, LaunchNotReady>` を
+    /// 渡す。全段が成功しても Landlock が `with_landlock` 経由でなければ `Err`（欠けた段つき）で、終端は exec を
+    /// 拒否する。
     ///
     /// # 呼び出し契約
     ///
-    /// 可視性は `pub(crate)` に限る（破壊的変更: 従来の `pub` から縮小。外部 crate からは呼べない。
-    /// 呼び出し元は `process.rs::run_child`（fork 後の子）だけで、親から誤用できない API 境界にする）。
-    /// 新たな呼び出し元を crate 内に増やす場合も fork 後の子でのみ呼ぶこと。組み込みの `NoNewPrivs` 段（TASK-27.4.3）が
-    /// 呼び出しスレッドへ `PR_SET_NO_NEW_PRIVS` を立て、これは不可逆で解除できない。
-    /// 親プロセス（supervisor 等）から呼ぶと、そのスレッドが恒久的に強化される
-    /// （setuid 実行などが以後効かなくなる）。
-    ///
-    /// # 破壊的変更と移行方法（#173・TASK-37.2）
-    ///
-    /// - 変更内容: `CapabilityDrop` が組み込みの固定ステージになった。`with_hook(StageKind::CapabilityDrop, …)`
-    ///   は `InvalidArgument`（`Validate` 段）で拒否される。
-    /// - 理由: フック登録に頼ると登録漏れで capability が残る。組み込みにして SEC-1 を fail-closed にする。
-    /// - 移行方法: capability 削減は core が常に適用するため登録は不要。独自の制限は他の段
-    ///   （`CgroupJoin`・`Landlock`）のフックで行う。
-    ///
-    /// # 破壊的変更と移行方法（#178・TASK-38.3）
-    ///
-    /// - 変更内容: `Seccomp` が組み込みの固定ステージになった。`with_hook(StageKind::Seccomp, …)` は
-    ///   `InvalidArgument`（`Validate` 段）で拒否される。
-    /// - 理由: 登録漏れ・no-op フックで seccomp が外れる経路をなくす（CORE-5・fail-closed）。
-    /// - 移行方法: seccomp は core が常に適用するため登録は不要。exec 直前の観測点・独自処理は、
-    ///   組み込みでない最後の段 `Landlock` を使う（#184 では Landlock を組み込みにせず `with_landlock` を提供した。組み込み化は後続作業）。
-    ///
-    /// # 破壊的変更と移行方法（SUP-12・TASK-169.1・#526）
-    ///
-    /// - 変更内容: 公開 enum `StageKind` に variant `Rlimits` が増え、`ORDER` の長さが 5 から 6 になった
-    ///   （`StageReport` の段数も同様）。`with_hook(StageKind::Rlimits, …)` は組み込み段のため拒否される。
-    /// - 理由: rlimit は capability 削減の前に適用する必要があり（削減後は hard を引き上げられない）、
-    ///   no-op フックによる無効化経路も作らない。
-    /// - 移行方法: `StageKind` を網羅 match している利用者は `Rlimits` の腕を足す。`ORDER` の長さを
-    ///   定数で持っている場合は 6 に更新する。rlimit の指定は `StagePipeline::with_rlimits` を使う。
-    ///
-    /// # 破壊的変更と移行方法（#833・TASK-27.4.3）
-    ///
-    /// - 変更内容: `pub fn run_then` から `pub(crate) fn run_then` へ縮小した。crate 外から
-    ///   `StagePipeline::run_then` を直接呼ぶことはできなくなった。
-    /// - 理由: 組み込みの `NO_NEW_PRIVS` 段が不可逆のため、親プロセスからの誤呼び出しを型で防ぐ。
-    /// - 移行方法: 本番は `ProductionLauncher`（`spawn_container_via_intermediate`）が `StagePipeline` を渡す。
-    ///   `spawn_container_with_stages` は結合試験専用（`exec-test-support`）。
-    ///   `run_then` は fork 後の子（`process.rs::run_child`）内で core が呼ぶ。`run_then` を
-    ///   単体で呼んでいた利用者は、ステージ列の順序・失敗時の挙動の確認を
-    ///   `spawn_container_with_stages` 経由の結合試験（`fork_exec_isolation` の `stages-order`）へ移す。
+    /// 可視性は `pub(crate)` に限る（外部 crate からは呼べない。呼び出し元は `process.rs::run_child`（fork 後の子）
+    /// だけで、親から誤用できない API 境界にする）。新たな呼び出し元を crate 内に増やす場合も fork 後の子でのみ
+    /// 呼ぶこと。組み込みの `NoNewPrivs` 段（TASK-27.4.3）が呼び出しスレッドへ `PR_SET_NO_NEW_PRIVS` を立て、これは
+    /// 不可逆で解除できない。親プロセス（supervisor 等）から呼ぶと、そのスレッドが恒久的に強化される（setuid
+    /// 実行などが以後効かなくなる）。本番は `ProductionLauncher`（`spawn_container_via_intermediate`）が `StagePipeline` を渡す。
+    /// `spawn_container_with_stages` は結合試験専用（`exec-test-support`）。
     pub(crate) fn run_then<T>(
         mut self,
         exec: impl FnOnce(
@@ -744,7 +707,7 @@ impl StagePipeline {
         // 終端(exec)の前にステージ列を手放す。フック(`CgroupJoin` の `cgroup.procs` の fd 等)が持つ fd は、終端の
         // `prepare_exec_child` が fd 3 以上をまとめて閉じた後に drop すると二重の close になる(debug ビルドの std は
         // IO Safety 違反で abort し、seccomp 下では SIGSEGV で終わる。release でも同じ番号を得た別の fd を閉じ得る)。
-        // 全段を適用し終えた後はフックも送り手も使わないため、ここで閉じる(OCI-1・CORE-1・#2376)。
+        // 全段を適用し終えた後はフックも送り手も使わないため、ここで閉じる(OCI-1・CORE-1)。
         drop(self);
         exec(
             &StageReport { statuses },
@@ -838,7 +801,7 @@ mod tests {
         assert!(report.iter().all(|(_, s)| s == StageStatus::Applied));
     }
 
-    /// OCI-1・CORE-1（#2376）: 登録したフック（`CgroupJoin` 等。fd を持ち得る）は終端（exec）の前に drop される。
+    /// OCI-1・CORE-1: 登録したフック（`CgroupJoin` 等。fd を持ち得る）は終端（exec）の前に drop される。
     /// 終端が fd 3 以上を閉じた後に drop すると二重の close になるため（本番では exec 段の失敗時に abort していた）。
     #[test]
     fn oci1_hooks_are_dropped_before_exec() {
@@ -1307,7 +1270,7 @@ mod tests {
         );
     }
 
-    /// CORE-5・SEC-1・#2071: launch 経路の Landlock 段は必ず `Recorded`（照合あり）で呼ばれ、渡した記録が
+    /// CORE-5・SEC-1: launch 経路の Landlock 段は必ず `Recorded`（照合あり）で呼ばれ、渡した記録が
     /// そのまま届く。記録を渡さなければ空の記録で呼ばれる（`NotRecorded` にはならず、Mount 由来のルールは拒否される）。
     #[test]
     fn core5_2071_launch_pipeline_uses_recorded_check() {
@@ -1472,7 +1435,7 @@ mod tests {
         take();
     }
 
-    /// SEC-1・CRI-2・#2666: `with_capabilities` の集合が削減段へ渡り、終端の `granted` が指定集合になる
+    /// SEC-1・CRI-2: `with_capabilities` の集合が削減段へ渡り、終端の `granted` が指定集合になる
     /// （既定の部分集合。drop した `CAP_NET_RAW`・`CAP_MKNOD` が落ちる）。
     #[test]
     fn sec1_cri2_with_capabilities_reaches_capability_drop() {
@@ -1500,7 +1463,7 @@ mod tests {
         take();
     }
 
-    /// OCI-1・SEC-5・CORE-6（#2667）: `with_supplementary_groups` の一覧が削減段へ届き、既定は空。
+    /// OCI-1・SEC-5・CORE-6: `with_supplementary_groups` の一覧が削減段へ届き、既定は空。
     #[test]
     fn oci1_sec5_with_supplementary_groups_reaches_capability_drop() {
         take();
@@ -1529,7 +1492,7 @@ mod tests {
         })
     }
 
-    /// SEC-1・CORE-5・#1714: 5 つの証跡のうち 1 つでも欠ければ `LaunchReady` は作られず、欠けた段が
+    /// SEC-1・CORE-5: 5 つの証跡のうち 1 つでも欠ければ `LaunchReady` は作られず、欠けた段が
     /// `ORDER` 順で具体値として報告される（Landlock 無し・Seccomp 無しを含む）。
     #[test]
     fn sec1_core5_bundle_requires_every_evidence() {
@@ -1571,7 +1534,7 @@ mod tests {
         assert_eq!(all.missing(), &StageKind::ORDER[1..]);
     }
 
-    /// CORE-5・#1714: Landlock の段を通らないパイプライン（`with_landlock` 無し）では `LaunchReady` が作られない。
+    /// CORE-5: Landlock の段を通らないパイプライン（`with_landlock` 無し）では `LaunchReady` が作られない。
     #[test]
     fn core5_pipeline_without_landlock_yields_no_launch_ready() {
         take();
@@ -1590,7 +1553,7 @@ mod tests {
         assert_eq!(take(), ["capability_drop", "no_new_privs", "seccomp"]);
     }
 
-    /// SEC-1・#1714: 独自の Landlock フックは `Applied` になっても証跡ではない。
+    /// SEC-1: 独自の Landlock フックは `Applied` になっても証跡ではない。
     #[test]
     fn sec1_custom_landlock_hook_is_not_evidence() {
         take();
@@ -1613,7 +1576,7 @@ mod tests {
         take();
     }
 
-    /// SEC-1・CORE-5・#1714・SUP-12: `with_landlock` を含む全段の成功でだけ `LaunchReady` が作られる。
+    /// SEC-1・CORE-5・SUP-12: `with_landlock` を含む全段の成功でだけ `LaunchReady` が作られる。
     /// CgroupJoin の有無・rlimit の有無（未指定は `Skipped` のまま）は条件に入らない。
     #[test]
     fn sec1_core5_full_pipeline_yields_launch_ready() {
@@ -1663,7 +1626,7 @@ mod tests {
         }
     }
 
-    /// SEC-1・CORE-5・#1714（fail-closed）: どの組み込み段・Landlock が失敗しても終端は呼ばれず、
+    /// SEC-1・CORE-5（fail-closed）: どの組み込み段・Landlock が失敗しても終端は呼ばれず、
     /// `LaunchReady` は作られない。エラーの段と code は失敗した段のまま。
     #[test]
     fn sec1_stage_failure_never_reaches_launch_ready() {

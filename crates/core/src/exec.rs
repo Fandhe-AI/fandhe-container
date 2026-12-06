@@ -1,99 +1,87 @@
 //! 実行層の最小実行フロー（CORE-1・TASK-27・MS-2）を担うモジュール。
 //!
-//! 現状は namespace 分離（[`isolate`]・[`mount_proc`]。#134・TASK-27.2）と、`pivot_root` による
-//! rootfs 切替（[`prepare_rootfs`]・[`pivot_root`]。#135・TASK-27.3）、基本デバイスノード作成
-//! （[`create_default_devices`]。#834・TASK-27.6）、fork / exec による子プロセス
-//! 起動（`spawn_container`・[`exec_entrypoint`]。#831・TASK-27.4.1）と、順序固定のステージ列の枠
-//! （[`StagePipeline`]。#832・TASK-27.4.2。`exec/stages.rs`）まで実装済み。各段の実体
-//! のうち `PR_SET_NO_NEW_PRIVS` は組み込みの固定ステージとして実装済み（#833・TASK-27.4.3。
-//! `exec/no_new_privs.rs`）、capability 削減（#173）と seccomp（#178・TASK-38.3）も同様に組み込み済み。
-//! cgroup 参加は `cgroups::CgroupJoin`（TASK-32.4・#161）が `StageHook` として実装済み（登録は呼び出し側）。
-//! exec 経路（SUP-6）の制限の再適用は [`prepare_exec_restrictions`] / [`reapply_restrictions`]
-//! （TASK-163.3・TASK-163.4・#502・#503。`exec/reapply.rs`。`setns` の後に使えるよう status fd と rootfs の固定を事前に保持する二段階 API。参加後の対象束縛と `/` を照合してから、rlimit・capability 削減・`NO_NEW_PRIVS`・Landlock・seccomp を launch と同じ順で適用する）。稼働中コンテナでのコマンド実行は、再適用の完了の証跡 [`ExecReady`] だけを受け取る [`spawn_exec_command`]（`exec/exec_command.rs`。fork → `close_range` → `execveat`。TASK-163.4・#503）が担う。launch 経路の制限適用の証跡は型付きトークン `LaunchReady`（#1714。`StagePipeline::run_then` が作り、`with_landlock` を含む全段の成功時にだけ exec を許す）。本番 launcher からの結線は実装済み（`oci_runtime::ProductionLauncher`。#1816）。
+//! namespace 分離（[`isolate`]・[`mount_proc`]。TASK-27.2）、`pivot_root` による rootfs 切替（[`prepare_rootfs`]・[`pivot_root`]。
+//! TASK-27.3）、基本デバイスノード作成（[`create_default_devices`]。TASK-27.6）、fork / exec による
+//! 子プロセス起動（`spawn_container`・[`exec_entrypoint`]。TASK-27.4.1）、順序固定のステージ列の枠（[`StagePipeline`]。
+//! TASK-27.4.2。`exec/stages.rs`）まで実装済み。`PR_SET_NO_NEW_PRIVS`（TASK-27.4.3。`exec/no_new_privs.rs`）・capability
+//! 削減（TASK-37.2）・seccomp（TASK-38.3）は組み込みの固定ステージで、cgroup 参加は `cgroups::CgroupJoin`（TASK-32.4）が
+//! `StageHook` として実装済み（登録は呼び出し側）。exec 経路（SUP-6）の制限の再適用は [`prepare_exec_restrictions`] /
+//! [`reapply_restrictions`]（TASK-163.3・TASK-163.4。`exec/reapply.rs`。`setns` の後に使えるよう status fd と rootfs の固定を事前に
+//! 保持する二段階 API。参加後の対象束縛と `/` を照合してから、rlimit・capability 削減・`NO_NEW_PRIVS`・Landlock・seccomp を
+//! launch と同じ順で適用する）。稼働中コンテナでのコマンド実行は、再適用の完了の証跡 [`ExecReady`] だけを受け
+//! 取る [`spawn_exec_command`]（`exec/exec_command.rs`。fork → `close_range` → `execveat`。TASK-163.4）が担う。本番 launcher からの
+//! 結線は実装済み（`oci_runtime::ProductionLauncher`）。
 //!
 //! # 目指すフロー（Linux 専用）
 //!
-//! 1. namespace 分離（PID / mount / UTS / IPC / user。#134・TASK-27.2。**実装済み**）
-//! 2. `pivot_root` による rootfs 切替と旧 root の後始末（#135・TASK-27.3。**実装済み**。
-//!    [`prepare_rootfs`]〔自己 bind と rootfs 配下への `/proc` マウント〕→ [`pivot_root`]）
-//! 3. rootfs の `dev` への専用 tmpfs のマウント（#1653）と、その上への基本デバイスノード 6 種・
-//!    default symlink 4 本・`/dev/pts` の独立した devpts・`/dev/ptmx`（`pts/ptmx` への symlink）の作成
-//!    （#834・TASK-27.6・#1656。**実装済み**。[`create_default_devices`] を
-//!    [`prepare_rootfs`] の後・[`pivot_root`] の前に呼ぶ。rootful は `mknod`、rootless はホストの
-//!    `/dev/<名前>` の bind で基本デバイスを供給する〔#1660〕）
-//!    続けて、読み取り専用にするパスの固定集合（`/proc` 配下の 5 件と `/sys`。SEC-2・#1850）を、`setup` の有無によらず
-//!    [`pivot_root`] の前に常に適用する（`process::run_pre_pivot` の `readonly_paths` 段。定義は
-//!    [`crate::path_masks`]、適用は `exec::path_masks`。**実装済み**。`/sys` 配下の個別項目は未実装）。
-//!    その直後に、覆うパスの固定集合（`/proc` 配下の 10 件。SEC-2・#1851）を `masked_paths` 段が適用する
-//!    （ファイルは検証済みの `/dev/null`、ディレクトリは読み取り専用の空 tmpfs を載せる。適用は `exec::masked_paths`。
-//!    **実装済み**だが、検証済みの `/dev/null` が要るため `setup` 指定時のみ。`setup` なしの最小構成は適用しない）
-//!    検証済みの bind mount（`config.json` の `mounts[]` の bind。CORE-1・SEC-1）は [`mount_binds`]（`exec/bind_mounts.rs`。
-//!    TASK-29 追補・#1913。**段の実装は済み**。`run_pre_pivot` へ組み込み済みで、`inject_files` の後・`readonly_paths` の前に固定した〔#1914〕。
-//!    `start` と本番 launcher への結線は #1915 で済み）が、マウント元の固定・属性・付け替え・事後検証を fd 起点で行う
-//! 4. 順序固定のステージ列: cgroup 参加 → capability 削減 → `PR_SET_NO_NEW_PRIVS`
-//!    → Landlock → seccomp（#136・#832・#833。**枠・`NO_NEW_PRIVS`・capability 削減・seccomp は実装済み**: [`StagePipeline`] が
-//!    [`StageKind::ORDER`] の固定順でフックを呼び、`NO_NEW_PRIVS` は差し替え不可の組み込み段として
-//!    常に適用する。capability の絞り込み処理 `apply_default_capabilities`（crate 内限定。SEC-1・TASK-37.1・#172）
-//!    も #173（TASK-37.2）で同じく差し替え不可の組み込み段になった。seccomp の適用処理 `apply_default_seccomp`
-//!    （crate 内限定。CORE-5・TASK-38.2・#177）も #178（TASK-38.3）で同じく差し替え不可の組み込み段になり、
-//!    exec 直前に必ず適用される。制限適用の証跡は型付きトークン `LaunchReady`（#1714。`run_then` だけが作る）で、`StagePipeline::with_landlock` を載せて
-//!    全段が成功したときだけ exec へ進む（挙動の変更: 従来は常に拒否）。Landlock 無しのパイプラインは拒否される。cgroup 参加は `cgroups::CgroupJoin` を呼び出し側が登録して使う。
-//!    他の段の実体は未実装で、後続の TASK-39・40 が [`StageHook`] として
-//!    差し込む）。
-//!    `NO_NEW_PRIVS` を Landlock / seccomp より前に固定する順序は fail-closed の前提で、
+//! 1. namespace 分離（PID / mount / UTS / IPC / user。TASK-27.2。**実装済み**）
+//! 2. `pivot_root` による rootfs 切替と旧 root の後始末（TASK-27.3。**実装済み**。[`prepare_rootfs`]〔自己 bind と rootfs
+//!    配下への `/proc` マウント〕→ [`pivot_root`]）
+//! 3. rootfs の `dev` への専用 tmpfs・基本デバイスノード 6 種・default symlink 4 本・`/dev/pts` の独立した devpts・`/dev/ptmx` の
+//!    作成（TASK-27.6。**実装済み**。[`create_default_devices`] を [`prepare_rootfs`] の後・[`pivot_root`] の前に呼ぶ。rootful は
+//!    `mknod`、rootless はホストの `/dev/<名前>` の bind で供給する）。続けて、読み取り専用にするパスの
+//!    固定集合（`/proc` 配下の 5 件と `/sys`。SEC-2）を、`setup` の有無によらず [`pivot_root`] の前に常に適用する
+//!    （`process::run_pre_pivot` の `readonly_paths` 段。定義は [`crate::path_masks`]、適用は `exec::path_masks`。
+//!    `/sys` 配下の個別項目は未実装）。その直後に、覆うパスの固定集合（`/proc` 配下の 10 件。SEC-2）を
+//!    `masked_paths` 段が適用する（適用は `exec::masked_paths`。検証済みの `/dev/null` が要るため `setup` 指定時のみで、`setup` なしの
+//!    最小構成は適用しない）。検証済みの bind mount（`config.json` の `mounts[]` の bind。CORE-1・SEC-1・TASK-29 追補）は
+//!    [`mount_binds`]（`exec/bind_mounts.rs`。`inject_files` の後・`readonly_paths` の前）が、マウント元の固定・属性・
+//!    付け替え・事後検証を fd 起点で行う
+//! 4. 順序固定のステージ列: cgroup 参加 → capability 削減 → `PR_SET_NO_NEW_PRIVS` → Landlock → seccomp（[`StagePipeline`] が
+//!    [`StageKind::ORDER`] の固定順でフックを呼ぶ。`NO_NEW_PRIVS`・capability の絞り込み `apply_default_capabilities`（crate
+//!    内限定。SEC-1・TASK-37.1）・seccomp の適用 `apply_default_seccomp`（crate 内限定。CORE-5・TASK-38.2）は差し替え不可の組み
+//!    込み段で、seccomp は exec 直前に適用する。Landlock は `StagePipeline::with_landlock`（TASK-39.4）、cgroup 参加は
+//!    `cgroups::CgroupJoin` を呼び出し側が登録する。rootless: TASK-40）。制限適用の証跡は型付きトークン
+//!    `LaunchReady`（`run_then` だけが作る）で、Landlock を含む全段の成功時にだけ exec へ進む（Landlock 無しの
+//!    パイプラインは拒否される）。`NO_NEW_PRIVS` を Landlock / seccomp より前に固定する順序は fail-closed の前提で、
 //!    後続実装はこの順序を崩さない
-//! 5. `fork` / `exec`（#831・TASK-27.4.1。**最小構成のみ実装済み**。`spawn_container` が分離済みの
-//!    親から子を fork し、子が `establish` → [`prepare_rootfs`] → [`pivot_root`] →
-//!    [`exec_entrypoint`] を行う。上の第 3・4 段〔デバイスノード・ステージ列・`NO_NEW_PRIVS`〕のうち
-//!    Landlock を載せない**この最小構成（`spawn_container`）は `LaunchReady` が作られず exec を許可せず、
-//!    ステージ列を通さない [`exec_entrypoint`] は rootful・rootless を問わず常に `PermissionDenied` で exec を拒否する**
-//!    （SEC-1・CORE-5。fail-closed）。親子間の同期・構造化エラーパイプも未実装で、子の失敗は
-//!    終了コードと stderr で伝える〔TASK-29/30 で扱う〕）
+//! 5. `fork` / `exec`（TASK-27.4.1。**最小構成のみ実装済み**。`spawn_container` が分離済みの親から子を fork し、子が
+//!    `establish` → [`prepare_rootfs`] → [`pivot_root`] → [`exec_entrypoint`] を行う。上の第 3・4
+//!    段〔デバイスノード・ステージ列・`NO_NEW_PRIVS`〕のうち Landlock を載せない**この最小構成（`spawn_container`）は
+//!    `LaunchReady` が作られず exec を許可せず、ステージ列を通さない [`exec_entrypoint`] は rootful・rootless を問わず常に
+//!    `PermissionDenied` で exec を拒否する**（SEC-1・CORE-5。fail-closed）。親子間の同期・構造化エラーパイプも未実装で、
+//!    子の失敗は終了コードと stderr で伝える〔TASK-29/30 で扱う〕）
 //!
 //! # 前提・契約
 //!
-//! - 本モジュールは `#[cfg(target_os = "linux")]` でモジュールごとビルド対象から外れる。
-//!   macOS / Windows ではコンテナはゲスト VM（Linux）内で実行されるため、ホスト側から
-//!   直接呼ぶ経路は存在しない（非 Linux ビルドの確認は #137・TASK-27.5）
+//! - 本モジュールは `#[cfg(target_os = "linux")]` でモジュールごとビルド対象から外れる。macOS / Windows ではコンテナは
+//!   ゲスト VM（Linux）内で実行されるため、ホスト側から直接呼ぶ経路は存在しない（非 Linux ビルドの確認は TASK-27.5）
 //! - syscall を呼ぶ `unsafe` は `crate::sys` に閉じ込め、本ファイルには置かない
-//! - 製品コードの呼び出し元は本番 launcher（`ProductionLauncher`。`spawn_container_via_intermediate`）で、
-//!   fork 段の最小入口 `spawn_container`（#831）は結合試験だけが呼び、専用の `/dev` を載せない（#2700）
+//! - 製品コードの呼び出し元は本番 launcher（`ProductionLauncher`。`spawn_container_via_intermediate`）で、fork 段の最小入口
+//!   `spawn_container` は結合試験だけが呼び、専用の `/dev` を載せない
 //! - 常駐デーモンを前提にしない（CORE-1・D-19）
-//! - 分離違反の試行を拒否したエラーは `ExecError::violation` に構造化された違反記録
-//!   （[`IsolationViolation`]: 種別・理由コード・ビヘイビア ID・対象）を持つ。**記録の経路のみ**で、
-//!   マウント層の監査レコード化は [`audit_mount_violation`]（TASK-41.4）、exec の対象の拒否の監査レコード化
-//!   （層 `exec_target`）は [`audit_exec_violation`]・[`record_exec_target_rejection`]（#1465）、
-//!   エントリポイント検証の拒否（層 `entrypoint`）は [`audit_entrypoint_violation`]・
-//!   [`record_entrypoint_rejection`]（#1595）、supervisor の exec の worker の経路の拒否（層 `exec_target`、
-//!   または種別 `rootfs_pivot` の `rootfs_is_host_root` を層 `mount` のパスなし）は [`record_exec_worker_rejection_at`] が担う（段つき。#3294）。
-//!   ファイルへの保存は `audit_log::AuditFileWriter`（#839）で実装済みで、本番経路への sink の配線は未実装
-//!   （REPAIR-3）。システムエラーには付かない
+//! - 分離違反の試行を拒否したエラーは `ExecError::violation` に構造化された違反記録（[`IsolationViolation`]:
+//!   種別・理由コード・ビヘイビア ID・対象）を持つ。**記録の経路のみ**で、マウント層の監査レコード化は
+//!   [`audit_mount_violation`]（TASK-41.4）、exec の対象の拒否の監査レコード化（層 `exec_target`）は
+//!   [`audit_exec_violation`]・[`record_exec_target_rejection`]、エントリポイント検証の拒否（層 `entrypoint`）は
+//!   [`audit_entrypoint_violation`]・[`record_entrypoint_rejection`]、supervisor の exec の worker の経路の拒否（層 `exec_target`、または
+//!   種別 `rootfs_pivot` の `rootfs_is_host_root` を層 `mount` のパスなし）は [`record_exec_worker_rejection_at`] が担う（段つき）。
+//!   ファイルへの保存は `audit_log::AuditFileWriter`（本番 sink は `FileAuditSink`。CLI の create / start / exec が
+//!   配線する。REPAIR-3）。システムエラーには付かない
 //!
 //! # namespace 分離の契約（[`isolate`]・[`isolate_rootful_host_root`]）
 //!
-//! - 分離は検証済みの計画を型で受け取る。既定は [`plan`] → [`isolate`]（user namespace 必須・
-//!   非 root 起動。SEC-5）。ホスト root のまま動く rootful 分離は [`plan_rootful_host_root`] →
-//!   [`isolate_rootful_host_root`] という別経路で（本番経路は呼ばない。結合試験・計測用。#2241）、計画の型（[`IsolationPlan`] /
-//!   [`RootfulHostRootPlan`]）が異なるため既定経路が rootful へ暗黙に落ちることはない
-//! - シングルスレッドのプロセスから呼ぶこと（マルチスレッドからの `CLONE_NEWUSER` は
-//!   `EINVAL` になり、`FailedPrecondition` で返す）
-//! - `unshare(CLONE_NEWPID)` は呼び出し元自身を移動させず、**次に生成する子が PID 1** になる。
-//!   その PID 1 側で [`MountIsolation::establish`]（PID 1・入れ子の PID namespace の実行時
-//!   検証と、PID 1 自身による新しい mount namespace の作成）を通し、[`mount_proc`] を呼んで
-//!   初めて `/proc` からホストのプロセスが見えなくなる。証跡は呼び出し側の申告に依存しない
-//!   （fail-closed）
-//! - 途中で失敗しても namespace を元へ戻す手段はない。呼び出し元はそのプロセスを破棄する
-//!   （長寿命のホストプロセスで呼ばない）。`pivot_root` 段（[`prepare_rootfs`]・[`pivot_root`]）も同じ
+//! - 分離は検証済みの計画を型で受け取る。既定は [`plan`] → [`isolate`]（user namespace 必須・非 root 起動。SEC-5）。
+//!   ホスト root のまま動く rootful 分離は [`plan_rootful_host_root`] → [`isolate_rootful_host_root`] という別経路で（本番経路は
+//!   呼ばない。結合試験・計測用）、計画の型（[`IsolationPlan`] / [`RootfulHostRootPlan`]）が異なるため既定経路が rootful
+//!   へ暗黙に落ちることはない
+//! - シングルスレッドのプロセスから呼ぶこと（マルチスレッドからの `CLONE_NEWUSER` は `EINVAL` になり、
+//!   `FailedPrecondition` で返す）
+//! - `unshare(CLONE_NEWPID)` は呼び出し元自身を移動させず、**次に生成する子が PID 1** になる。その PID 1 側で
+//!   [`MountIsolation::establish`]（PID 1・入れ子の PID namespace の実行時検証と、PID 1 自身による新しい mount namespace の作成）
+//!   を通し、[`mount_proc`] を呼んで初めて `/proc` からホストのプロセスが見えなくなる。証跡は呼び出し側の申告に
+//!   依存しない（fail-closed）
+//! - 途中で失敗しても namespace を元へ戻す手段はない。呼び出し元はそのプロセスを破棄する（長寿命の
+//!   ホストプロセスで呼ばない）。`pivot_root` 段（[`prepare_rootfs`]・[`pivot_root`]）も同じ
 //! - rootfs の切替は `establish` → [`prepare_rootfs`] → [`pivot_root`] の順で、`/proc` は
 //!   **pivot 前に rootfs 配下へマウントする**（[`PreparedRootfs`] がその証。詳細は `rootfs` の doc）
-//! - 既定経路（[`isolate`]）の user namespace は自 euid / egid を コンテナ内 0 へ写す単一 ID 写像のみ。
-//!   euid 0 での自 ID 写像はコンテナ root がホスト root に写るため拒否する（SEC-5）
-//! - subuid 範囲の写像は別経路 [`plan_rootless_subordinate`] → [`isolate_rootless_subordinate`]
-//!   （TASK-40.2・CORE-6。**実装済み**）が担う。呼び出したプロセス自身を分離する契約は [`isolate`]
-//!   と同じで、写像だけを fork した mapper（外側の user namespace に残る）が
-//!   [`crate::rootless`] で書く。rootless 経路で root 権限を要する操作をどう回避・代替するかの対応表は
-//!   [`crate::rootless`] のモジュール doc を参照。`mknod` によるデバイスノード作成は代替せず、
-//!   [`create_default_devices`] がホストの `/dev/<名前>` を fd 起点で bind して供給する（#1660）
+//! - 既定経路（[`isolate`]）の user namespace は自 euid / egid を コンテナ内 0 へ写す単一 ID 写像のみ。euid 0 での自 ID
+//!   写像はコンテナ root がホスト root に写るため拒否する（SEC-5）
+//! - subuid 範囲の写像は別経路 [`plan_rootless_subordinate`] → [`isolate_rootless_subordinate`]（TASK-40.2・CORE-6。**実装済み**）が
+//!   担う。呼び出したプロセス自身を分離する契約は [`isolate`] と同じで、写像だけを fork した mapper（外側の user
+//!   namespace に残る）が [`crate::rootless`] で書く。rootless 経路で root 権限を要する操作をどう回避・代替するかの
+//!   対応表は [`crate::rootless`] のモジュール doc を参照。`mknod` によるデバイスノード作成は代替せず、
+//!   [`create_default_devices`] がホストの `/dev/<名前>` を fd 起点で bind して供給する
 
 use std::ffi::{CString, OsStr};
 use std::fmt;
@@ -149,7 +137,7 @@ mod violation;
 #[cfg(test)]
 mod violation_scan;
 
-/// 結合試験専用の再公開（TASK-29 追補・#1913・#1916。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験専用の再公開（TASK-29 追補。通常の利用者は呼ばない。詳細は定義側）。
 /// `exec-test-support` feature を付けたビルドにだけ存在する。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
@@ -158,7 +146,7 @@ pub use bind_mounts::{BindMountOutcome, BindMountReport, BindSourceType, mount_b
 pub(crate) use capabilities::NormalizedGroups;
 pub use capabilities::{CapabilityReport, SupplementaryGroups};
 /// 結合試験 `tests/exec_child_setup.rs`・supervisor の `tests/exec_setns_join.rs` 専用の再公開
-/// （SUP-6・TASK-163 追補・#1457。通常の利用者は呼ばない。詳細は定義側）。
+/// （SUP-6・TASK-163 追補。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(all(feature = "exec-test-support", not(test)))]
 #[doc(hidden)]
 pub use capabilities::{
@@ -174,7 +162,7 @@ pub use cgroup_join::{
     exec_child_cgroup_presence_in, remove_exec_child_cgroup_in, sweep_stale_exec_child_cgroups_in,
 };
 pub use container_env::{ContainerEnv, ExecCommand};
-/// 結合試験 `tests/device_cgroup_layers.rs` 専用の再公開（SEC-1・TASK-32 追補・#1681。通常の利用者は呼ばない。
+/// 結合試験 `tests/device_cgroup_layers.rs` 専用の再公開（SEC-1・TASK-32 追補。通常の利用者は呼ばない。
 /// 詳細は定義側）。`exec-test-support` feature を付けたビルドにだけ存在する。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
@@ -184,12 +172,12 @@ pub use devices::{
     DeviceLinkOutcome, DeviceLinkStatus, DeviceNodeOutcome, DeviceNodeStatus, DeviceReport,
     DevptsDirStatus, DevptsGidSource, DevptsOutcome, create_default_devices,
 };
-/// 待たない診断ログ出力の再公開（止まった stderr で呼び出し側を止めない。#1697）。
+/// 待たない診断ログ出力の再公開（止まった stderr で呼び出し側を止めない）。
 pub use diagnostic::{
     DiagnosticDelivery, DiagnosticDropReason, MAX_DIAGNOSTIC_LINE, emit_diagnostic_line,
     emit_diagnostic_line_to,
 };
-/// 封印した複製の上限（結合試験が上限超過を再現するための再公開。TASK-163 追補・#1531）。
+/// 封印した複製の上限（結合試験が上限超過を再現するための再公開。TASK-163 追補）。
 pub use entrypoint_mode::{EntrypointExecMode, IntegrityLsm, PathBoundLsm, SealedCopyUnavailable};
 pub use etc_mounts::{EtcFileMounts, EtcFileOutcome, EtcFilesReport, mount_etc_files};
 pub use exec_command::{
@@ -199,13 +187,13 @@ pub use exec_command::{
 };
 pub use inject::{InjectReport, InjectedDirectoryOutcome, InjectedFileOutcome, inject_files};
 pub use landlock::launch_isolation_from_bundle;
-/// 結合試験 `tests/landlock.rs` 専用の再公開（CORE-5・TASK-39.5・#185。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験 `tests/landlock.rs` 専用の再公開（CORE-5・TASK-39.5。通常の利用者は呼ばない。詳細は定義側）。
 #[doc(hidden)]
 pub use landlock::{
     LANDLOCK_PROBE_CONTENT_MISMATCH, LandlockAccessKind, LandlockAccessObservation,
     LandlockAccessProbe, observe_landlock_path_access,
 };
-/// 本番 launcher（`oci_runtime::ProductionLauncher`。#1816）だけが使う crate 内の再公開。
+/// 本番 launcher（`oci_runtime::ProductionLauncher`）だけが使う crate 内の再公開。
 pub(crate) use landlock::{landlock_ruleset_from_config_with_dev, launch_isolation_from_ruleset};
 #[cfg(test)]
 pub(crate) use landlock::{ruleset_from_detection, ruleset_from_detection_with_dev};
@@ -214,33 +202,34 @@ pub(crate) use launch_intermediate::{
     spawn_container_via_intermediate,
 };
 pub(crate) use launch_status::LaunchAudit;
-/// 結合試験 `tests/launch_userns_audit.rs` 専用の再公開（SEC-4・#2624。entrypoint 系の違反の往復。通常の利用者は呼ばない）。
+/// 結合試験 `tests/launch_userns_audit.rs` 専用の再公開（SEC-4。entrypoint 系の違反の往復。通常の利用者は呼ばない）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use launch_status::relay_entrypoint_violation_for_test;
-/// 結合試験 `tests/launch_userns_audit.rs` 専用の再公開（SEC-4・#2716。`R` の後の `execveat` の失敗の往復。通常の利用者は呼ばない）。
+/// 結合試験 `tests/launch_userns_audit.rs` 専用の再公開（SEC-4。`R` の後の `execveat` の失敗の往復。
+/// 通常の利用者は呼ばない）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use launch_status::relay_exec_returned_for_test;
-/// 結合試験 `tests/launch_landlock_audit.rs` 専用の再公開（SEC-1・SEC-4・CORE-5・#2130。通常の利用者は呼ばない）。
+/// 結合試験 `tests/launch_landlock_audit.rs` 専用の再公開（SEC-1・SEC-4・CORE-5。通常の利用者は呼ばない）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use launch_status::relay_landlock_failure_for_test;
-/// 結合試験 `tests/launch_userns_audit.rs` 専用の再公開（SEC-4・SEC-5・REPAIR-10・#2072。通常の利用者は呼ばない）。
+/// 結合試験 `tests/launch_userns_audit.rs` 専用の再公開（SEC-4・SEC-5・REPAIR-10。通常の利用者は呼ばない）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use launch_status::relay_mount_binds_failure_for_test;
-/// netns の素性の照合（#3206・NET-6・SEC-1）。launcher と `launch_intermediate` が使う crate 内の再公開。
+/// netns の素性の照合（NET-6・SEC-1）。launcher と `launch_intermediate` が使う crate 内の再公開。
 pub(crate) use netns_sync::{NetnsExpectation, NetnsHandover, NetnsIdentity, NetnsSyncRequest};
 pub(crate) use pod_shm::PodShmSetup;
-/// 試験専用の再公開（`oci_runtime::namespace_join` の実機前提試験が本番の複製の関数を直接呼ぶ。#4822）。
+/// 試験専用の再公開（`oci_runtime::namespace_join` の実機前提試験が本番の複製の関数を直接呼ぶ）。
 #[cfg(test)]
 pub(crate) use pod_shm::clone_from_holder;
-/// 結合試験 `tests/fork_exec_isolation.rs` 専用の再公開（CORE-5・SEC-1・REPAIR-12・#1714。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験 `tests/fork_exec_isolation.rs` 専用の再公開（CORE-5・SEC-1・REPAIR-12。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use process::spawn_container_with_stages_and_devices;
-/// 結合試験 `tests/legacy_tiocsti_launch.rs` 専用の再公開（CORE-5・SEC-1・REPAIR-12・#1739。通常の利用者は呼ばない）。
+/// 結合試験 `tests/legacy_tiocsti_launch.rs` 専用の再公開（CORE-5・SEC-1・REPAIR-12。通常の利用者は呼ばない）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use process::spawn_container_with_stages_reporting_for_test;
@@ -251,7 +240,7 @@ pub use process::{
     LaunchPidfdUnavailable, SignalDelivery, exec_entrypoint,
 };
 pub(crate) use process::{ConfigPaths, PrePivotSetup, PreparedLaunchFailure};
-/// 結合試験 `tests/exec_child_setup.rs` 専用の再公開（SUP-6・TASK-163 追補・#1456。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験 `tests/exec_child_setup.rs` 専用の再公開（SUP-6・TASK-163 追補。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(all(feature = "exec-test-support", not(test)))]
 #[doc(hidden)]
 pub use process::{
@@ -260,20 +249,20 @@ pub use process::{
     observe_exec_child_setup_with_fsize, observe_exec_child_setup_with_stdio,
 };
 pub use process::{LegacyTiocstiReport, report_legacy_tiocsti_to};
-/// 結合試験 `tests/exec_child_setup.rs`・`tests/fork_exec_isolation.rs` 専用の再公開（SEC-1・CORE-1・TASK-27.4.1・#1299。
+/// 結合試験 `tests/exec_child_setup.rs`・`tests/fork_exec_isolation.rs` 専用の再公開（SEC-1・CORE-1・TASK-27.4.1。
 /// 通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(all(feature = "exec-test-support", not(test)))]
 #[doc(hidden)]
 pub use process::{StandardFd, close_standard_fds_for_test};
-/// supervisor の `SETUP_VIOLATIONS` との突き合わせ試験専用の再公開（SEC-4・SUP-6・#1579。通常の利用者は呼ばない）。
+/// supervisor の `SETUP_VIOLATIONS` との突き合わせ試験専用の再公開（SEC-4・SUP-6。通常の利用者は呼ばない）。
 #[doc(hidden)]
 pub use process::{exec_child_steps, exec_child_violation_reasons};
 /// 最小入口の再公開（結合試験専用。製品コードの呼び出し元は無く、本番の起動は launcher の `spawn_container_via_intermediate`。
-/// release ビルドでは `exec-test-support` を有効にできないため製品バイナリからは呼べない。REPAIR-3・CORE-2・#2762）。
+/// release ビルドでは `exec-test-support` を有効にできないため製品バイナリからは呼べない。REPAIR-3・CORE-2）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use process::{spawn_container, spawn_container_with_stages};
-/// 結合試験 `tests/escape_suite.rs` 専用の再公開（SEC-2・TASK-42.1・#199。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験 `tests/escape_suite.rs` 専用の再公開（SEC-2・TASK-42.1。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(feature = "escape-probe")]
 #[doc(hidden)]
 pub use process::{
@@ -281,22 +270,22 @@ pub use process::{
     spawn_container_probe_with_devices, spawn_container_probe_with_seccomp_listener,
     spawn_container_probe_with_sysfs, spawn_container_probe_with_tmpfs_and_config_paths,
 };
-/// exec の pty の型（SUP-6・SEC-1・CRI-6・#3758）。契約はモジュール doc。
+/// exec の pty の型（SUP-6・SEC-1・CRI-6）。契約はモジュール doc。
 pub use pty::{ExecPtyReceiver, ExecPtySender, PtyMaster, PtyReceipt, PtySlave, WindowSize};
 /// 結合試験専用（ホストの `/dev/ptmx` から割り当てる。コンテナの devpts ではない）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use pty::{open_host_pty_for_test, terminal_window_size_for_test};
-/// 結合試験 `tests/exec_setns_join.rs` 専用の再公開（SEC-5・CORE-6・#2770。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験 `tests/exec_setns_join.rs` 専用の再公開（SEC-5・CORE-6。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(all(feature = "exec-test-support", not(test)))]
 #[doc(hidden)]
 pub use reapply::exec_user_check_for_test;
-/// supervisor の結合試験 `tests/exec_audit.rs` 専用の再公開（SEC-4・SEC-1・#1614 の事後監査。通常の利用者は
+/// supervisor の結合試験 `tests/exec_audit.rs` 専用の再公開（SEC-4・SEC-1 の事後監査。通常の利用者は
 /// 呼ばない。詳細は定義側）。`exec-test-support` feature を付けたビルドにだけ存在する。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use reapply::reject_own_root_for_test;
-/// 結合試験 `tests/exec_setns_join.rs` 専用の再公開（SEC-1・#1468。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験 `tests/exec_setns_join.rs` 専用の再公開（SEC-1。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use reapply::verify_joined_root_for_test;
@@ -304,8 +293,8 @@ pub use reapply::{
     ExecReady, ExecRestrictionReport, ExecRestrictions, UnappliedExecRestriction,
     prepare_exec_restrictions, reapply_restrictions,
 };
-/// 結合試験 `tests/exec_restrictions_reapply.rs` 専用の再公開（SUP-6・TASK-163.3・#502。通常の利用者は呼ばない。詳細は定義側）。
-/// `exec-test-support` feature を付けたビルドにだけ存在する（TASK-163 追補・#1460）。
+/// 結合試験 `tests/exec_restrictions_reapply.rs` 専用の再公開（SUP-6・TASK-163.3。通常の利用者は呼ばない。詳細は定義側）。
+/// `exec-test-support` feature を付けたビルドにだけ存在する（TASK-163 追補）。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub use reapply::{
@@ -317,11 +306,11 @@ pub use rootfs::{PivotReport, PreparedRootfs, pivot_root, prepare_rootfs};
 pub use sealed_copy::MAX_SEALED_COPY_BYTES;
 pub use seccomp::SeccompReport;
 /// 結合試験 `tests/escape_suite.rs` の ESC-03 と supervisor の `supervisor_bin_real` のシナリオ E 専用の再公開
-/// （SEC-2・SEC-4・TASK-42.2・#200・#2482。通常の利用者は呼ばない。詳細は定義側）。
+/// （SEC-2・SEC-4・TASK-42.2。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(any(feature = "escape-probe", feature = "exec-test-support"))]
 #[doc(hidden)]
 pub use seccomp::escape_probe_mount;
-/// 結合試験 `tests/escape_suite.rs` 専用の再公開（SEC-2・TASK-42.3・#201。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験 `tests/escape_suite.rs` 専用の再公開（SEC-2・TASK-42.3。通常の利用者は呼ばない。詳細は定義側）。
 #[cfg(feature = "escape-probe")]
 #[doc(hidden)]
 pub use seccomp::{EscapeSyscallProbe, probe_escape_syscall};
@@ -333,7 +322,8 @@ pub use seccomp::{
 };
 #[doc(hidden)]
 pub use seccomp::{ProbeOutcome, SeccompProbeRecord};
-/// 結合試験 `tests/seccomp.rs`・`tests/production_launcher.rs` 専用の再公開（CORE-5・ESC-06・#2234。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験 `tests/seccomp.rs`・`tests/production_launcher.rs` 専用の再公開（CORE-5・ESC-06。通常の利用者は呼ばない。
+/// 詳細は定義側）。
 #[cfg(feature = "escape-probe")]
 #[doc(hidden)]
 pub use seccomp::{probe_denied_syscalls_for_test, probe_kcmp_self_for_test};
@@ -365,13 +355,14 @@ pub fn exit_on_sigterm_for_test() -> Result<(), String> {
 pub use setns::{JoinNamespace, NamespaceJoinReport, Pid1Target, join_namespaces};
 pub use stages::{StageHook, StageKind, StagePipeline, StageReport, StageStatus};
 pub use subreaper::ChildSubreaper;
-/// 結合試験 `tests/sysfs_mount.rs` の `ro-clear` シナリオ専用の再公開（SEC-2・SEC-1・#2305。通常の利用者は呼ばない。詳細は定義側）。
+/// 結合試験 `tests/sysfs_mount.rs` の `ro-clear` シナリオ専用の再公開（SEC-2・SEC-1。通常の利用者は呼ばない。
+/// 詳細は定義側）。
 #[cfg(feature = "escape-probe")]
 #[doc(hidden)]
 pub use sysfs::probe_clear_sysfs_readonly_for_test;
 pub use sysfs::{SysfsReport, SysfsSource, mount_sysfs, select_sysfs_source};
 pub use tmpfs::{TmpfsMountOutcome, TmpfsReport, mount_tmpfs};
-/// 結合試験 `tests/tmpfs_mount.rs` 専用の再公開（SUP-12・TASK-169 追補・#1472・#1669 事後監査 P2。通常の利用者は呼ばない。
+/// 結合試験 `tests/tmpfs_mount.rs` 専用の再公開（SUP-12・TASK-169 追補。通常の利用者は呼ばない。
 /// 詳細は定義側）。
 /// `exec-test-support` feature を付けたビルドにだけ存在する。
 #[cfg(feature = "exec-test-support")]
@@ -392,7 +383,7 @@ pub fn path_violation_error_for_test(reason: ViolationReason, subject: &Path) ->
 
 /// 結合試験 `tests/unshare_isolation.rs` 専用の入口: 呼び出しプロセスを non-dumpable にする
 /// (`PR_SET_DUMPABLE` = 0。`isolate_rootless_subordinate` が呼び出しプロセスを dumpable にしないことの確認用。
-/// CORE-6・SEC-5・#2374。通常の利用者は呼ばない)。`exec-test-support` feature を付けたビルドにだけ存在する。
+/// CORE-6・SEC-5。通常の利用者は呼ばない)。`exec-test-support` feature を付けたビルドにだけ存在する。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub fn set_non_dumpable_for_test() -> Result<(), ExecError> {
@@ -401,7 +392,7 @@ pub fn set_non_dumpable_for_test() -> Result<(), ExecError> {
 }
 
 /// 結合試験専用の入口: 呼び出しプロセスの `PR_GET_DUMPABLE` が 0(non-dumpable)かどうか。
-/// 読めなければ `None`。`exec-test-support` feature を付けたビルドにだけ存在する(#2374)。
+/// 読めなければ `None`。`exec-test-support` feature を付けたビルドにだけ存在する。
 #[cfg(feature = "exec-test-support")]
 #[doc(hidden)]
 pub fn is_non_dumpable_for_test() -> Option<bool> {
@@ -413,21 +404,21 @@ pub use violation::{
     ViolationSubject,
 };
 
-/// マウント層の分離違反を監査レコードとして記録する（SEC-4・CORE-1・TASK-41.4・#195）。
+/// マウント層の分離違反を監査レコードとして記録する（SEC-4・CORE-1・TASK-41.4）。
 ///
 /// `err.violation` が `MountTarget` / `SharedPropagation` / `RootfsPivot` / `ProtectedPathApply`
-/// （読み取り専用化・覆いの適用失敗。#2013）のときだけ `Mount`
-/// レコードを 1 件 `sink` へ渡す（時刻・PID は呼び出し時点。理由コード＝違反の `as_str()` つき。#1701）。システムエラー・それ以外の種別は
-/// 記録せず `NotApplicable`。`err` は常にそのまま返り、記録の失敗で拒否は覆らない（fail-closed）。
+/// （読み取り専用化・覆いの適用失敗）のときだけ `Mount` レコードを 1 件 `sink` へ渡す（時刻・PID は呼び出し時点。
+/// 理由コード＝違反の `as_str()` つき）。システムエラー・それ以外の種別は記録せず `NotApplicable`。
+/// `err` は常にそのまま返り、記録の失敗で拒否は覆らない（fail-closed）。
 ///
 /// launch 経路（fork 後の子）は sink に触らない。子が失敗した段と理由を状態 pipe で親へ返し、親が
-/// [`record_launch_mount_rejection`] で記録する（#1815）。その親側の入口は実装済みで、本番 launcher
-/// （`oci_runtime::ProductionLauncher`。#1816）が呼ぶ。supervisor の start 経路も結線済みで、`default_audit_sink` の sink を本番 launcher の `audit_sink` へ渡す（#1819。SEC-4）。
-/// ファイル永続化は `audit_log::AuditFileWriter`（#839）で実装済み。
+/// [`record_launch_mount_rejection`] で記録する。その親側の入口は実装済みで、本番 launcher
+/// （`oci_runtime::ProductionLauncher`）が呼ぶ。supervisor の start 経路も結線済みで、`default_audit_sink` の sink を
+/// 本番 launcher の `audit_sink` へ渡す（SEC-4）。ファイル永続化は `audit_log::AuditFileWriter` で実装済み。
 ///
-/// 移行（#1618）: 引数 `container` を `sink` の直前に追加した。記録の `container_id` に載せる検証済みの
-/// コンテナ ID で、ID が無い呼び出し側は `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行った
-/// プロセスのもので、違反したプロセスや pid1 ではない。
+/// 引数 `container` は記録の `container_id` に載せる検証済みのコンテナ ID で、ID が無い呼び出し側は
+/// `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行ったプロセスのもので、違反したプロセスや
+/// pid1 ではない。
 pub fn audit_mount_violation(
     err: ExecError,
     container: Option<&crate::traits::ContainerId>,
@@ -455,16 +446,16 @@ pub fn audit_mount_violation(
     }
 }
 
-/// exec の対象の違反を `ExecTarget` 監査レコードとして記録する（SEC-4・SUP-6・TASK-163 追補・#1465）。
+/// exec の対象の違反を `ExecTarget` 監査レコードとして記録する（SEC-4・SUP-6・TASK-163 追補）。
 ///
 /// `err.violation` が種別 `ExecTarget` のときだけ 1 件 `sink` へ渡す。それ以外（マウント層の違反・
 /// システムエラー）は `NotApplicable`。`err` は常にそのまま返り、記録の失敗で拒否は覆らない（fail-closed）。
 /// プロセス内で `ExecError` を直接扱う呼び出し側向けで、supervisor の通しの入口は
 /// [`record_exec_worker_rejection`] を使う。
 ///
-/// 移行（#1618）: 引数 `container` を `sink` の直前に追加した。記録の `container_id` に載せる検証済みの
-/// コンテナ ID で、ID が無い呼び出し側は `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行った
-/// プロセスのもので、違反したプロセスや pid1 ではない。
+/// 引数 `container` は記録の `container_id` に載せる検証済みのコンテナ ID で、ID が無い呼び出し側は
+/// `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行ったプロセスのもので、違反したプロセスや
+/// pid1 ではない。
 pub fn audit_exec_violation(
     err: ExecError,
     container: Option<&crate::traits::ContainerId>,
@@ -493,14 +484,14 @@ pub fn audit_exec_violation(
 }
 
 /// 理由コードだけを持つ呼び出し側（supervisor が worker の結果行を復号した親プロセス）向けに、
-/// exec の対象の拒否 `error` を 1 件記録して返す（SEC-4・SUP-6・TASK-163 追補・#1465）。
+/// exec の対象の拒否 `error` を 1 件記録して返す（SEC-4・SUP-6・TASK-163 追補）。
 ///
 /// `reason` が exec 対象の理由でなければ記録せず `NotApplicable`。時刻と PID は呼び出したプロセスのもの。
 /// 記録の成否で `error` は変わらない（fail-closed）。
 ///
-/// 移行（#1618）: 引数 `container` を `sink` の直前に追加した。記録の `container_id` に載せる検証済みの
-/// コンテナ ID で、ID が無い呼び出し側は `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行った
-/// プロセスのもので、違反したプロセスや pid1 ではない。
+/// 引数 `container` は記録の `container_id` に載せる検証済みのコンテナ ID で、ID が無い呼び出し側は
+/// `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行ったプロセスのもので、違反したプロセスや
+/// pid1 ではない。
 pub fn record_exec_target_rejection<E>(
     error: E,
     reason: ViolationReason,
@@ -522,15 +513,16 @@ pub fn record_exec_target_rejection<E>(
 /// `reason` は `ViolationReason::EXEC_WORKER_REASONS` で引き直した値を渡す。種別 `exec_target` は層 `exec_target`
 /// （[`record_exec_target_rejection`] と同じレコード）、種別 `rootfs_pivot`（`rootfs_is_host_root`）は
 /// [`audit_mount_violation`] と同じ写像で層 `mount` のパスなし・理由コードつきのレコードにする（`ViolationReason::exec_worker_audit_event`）。
-/// 種別 `mount_target`（bundle の rootfs の固定が検証後の差し替えで拒否した `path_symlink_or_not_directory`・`path_missing`。#1702）も同じ。
+/// 種別 `mount_target`（bundle の rootfs の固定が検証後の差し替えで拒否した `path_symlink_or_not_directory`・`path_missing`）
+/// も同じ。
 /// 一覧外の理由は記録せず `NotApplicable`。時刻と PID は呼び出したプロセスのもの。記録の成否で `error` は
 /// 変わらない（fail-closed）。
 ///
-/// 移行（#1618）: 引数 `container` を `sink` の直前に追加した。記録の `container_id` に載せる検証済みの
-/// コンテナ ID で、ID が無い呼び出し側は `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行った
-/// プロセスのもので、違反したプロセスや pid1 ではない。
+/// 引数 `container` は記録の `container_id` に載せる検証済みのコンテナ ID で、ID が無い呼び出し側は
+/// `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行ったプロセスのもので、違反したプロセスや
+/// pid1 ではない。
 ///
-/// 段は載せない版（出力は従来どおり）。段を持つ呼び出し側は [`record_exec_worker_rejection_at`] を使う（#3294）。
+/// 段は載せない版。段を持つ呼び出し側は [`record_exec_worker_rejection_at`] を使う。
 pub fn record_exec_worker_rejection<E>(
     error: E,
     reason: ViolationReason,
@@ -540,7 +532,7 @@ pub fn record_exec_worker_rejection<E>(
     record_exec_worker_rejection_at(error, reason, None, container, sink)
 }
 
-/// [`record_exec_worker_rejection`] に拒否した段 `stage` を載せる版（SEC-4・ERR-4・SUP-6・#3294。#3209 の残り）。
+/// [`record_exec_worker_rejection`] に拒否した段 `stage` を載せる版（SEC-4・ERR-4・SUP-6）。
 ///
 /// 呼び出し元は supervisor の exec の親（`audit_worker_result`）で、worker の `err` 行の段の欄を
 /// [`IsolationStage::from_token`] で引き直した値を渡す。段は worker が `ExecError::stage` から運んだもので
@@ -570,14 +562,15 @@ pub fn record_exec_worker_rejection_at<E>(
 }
 
 /// launch 経路の pivot 前段で子が失敗した理由を、親が `Mount` 監査レコードとして 1 件記録して返す
-/// （SEC-4・CORE-1・TASK-29 追補・#1815）。
+/// （SEC-4・CORE-1・TASK-29 追補）。
 ///
-/// 呼び出し元は、子が状態 pipe で運んだ失敗を復号した親プロセス（`launch_status` の判定。本番 launcher〔`ProductionLauncher`〕が `spawn_container_via_intermediate` を通して呼ぶ。#1816）。
+/// 呼び出し元は、子が状態 pipe で運んだ失敗を復号した親プロセス（`launch_status` の判定。
+/// 本番 launcher〔`ProductionLauncher`〕が `spawn_container_via_intermediate` を通して呼ぶ）。
 /// `reason` は `ViolationReason::from_launch_token` で引き直した値を渡す。種別 `mount_target`・
 /// `shared_propagation`・`rootfs_pivot` と、bind mount の段の user namespace 由来の 2 理由
-/// （`user_namespace_required`・`host_root_identity_mapping`。SEC-5・#2072）だけが、層 `mount` の
+/// （`user_namespace_required`・`host_root_identity_mapping`。SEC-5）だけが、層 `mount` の
 /// パスなし・理由コードつきのレコードになり（[`audit_mount_violation`] と同じ写像）、段 `readonly_paths`・`masked_paths` の
-/// 保護の適用失敗（`readonly_path_apply_failed`・`masked_path_apply_failed`。SEC-2・SEC-4・#2013）も同じ形で記録し、
+/// 保護の適用失敗（`readonly_path_apply_failed`・`masked_path_apply_failed`。SEC-2・SEC-4）も同じ形で記録し、
 /// `establish_precondition`・`evidence_mismatch` は記録せず
 /// `NotApplicable`。時刻と PID は記録を行った親プロセスのもの（違反した子ではない）。パスは載らない。
 /// 記録の成否で `error` は変わらない（fail-closed）。
@@ -590,11 +583,11 @@ pub fn record_launch_mount_rejection<E>(
     record_launch_mount_rejection_at(error, reason, None, container, sink)
 }
 
-/// [`record_launch_mount_rejection`] に拒否した段を足した版（SEC-4・ERR-4・#3121）。
+/// [`record_launch_mount_rejection`] に拒否した段を足した版（SEC-4・ERR-4）。
 ///
 /// 呼び出し元: `launch_status::resolve_pre_pivot_status`。親が組み立てた `ExecError::stage` の段を
 /// 記録の `stage` に載せる（経路検査の拒否は理由が汎用トークンのため、段でどの保護の失敗かが分かる）。
-/// 公開版は段を持たない呼び出し側向けに `None` で委ねる（出力は従来どおり）。
+/// 公開版は段を持たない呼び出し側向けに `None` で委ねる。
 pub(crate) fn record_launch_mount_rejection_at<E>(
     error: E,
     reason: ViolationReason,
@@ -619,7 +612,7 @@ pub(crate) fn record_launch_mount_rejection_at<E>(
 
 /// launcher の `plan()` / `plan_rootless_subordinate()` が子を fork する前に拒否した計画の違反（種別 `PlanRejected`。
 /// `no_namespaces`・`user_namespace_required`・`host_root_identity_mapping` 等）を、層 `mount` のパスなし・理由コードつきの
-/// レコードとして 1 件記録して返す（SEC-1・SEC-4・#2130）。
+/// レコードとして 1 件記録して返す（SEC-1・SEC-4）。
 ///
 /// 呼び出し元は本番 launcher（`oci_runtime::ProductionLauncher` の `spawn`）だけで、`plan` の呼び出しはそこの 1 か所に
 /// 限る（二重記録を避けるため、共有の写像 `mount_layer_audit_event` は `PlanRejected` を記録しないまま専用の
@@ -649,20 +642,20 @@ pub(crate) fn record_launch_plan_rejection(
     }
 }
 
-/// エントリポイント検証の違反を `Entrypoint` 監査レコードとして記録する（SEC-4・SUP-6・SEC-1・TASK-163 追補・#1595）。
+/// エントリポイント検証の違反を `Entrypoint` 監査レコードとして記録する（SEC-4・SUP-6・SEC-1・TASK-163 追補）。
 ///
 /// `err.violation` が種別 `Entrypoint` のときだけ 1 件 `sink` へ渡す。それ以外（マウント層・exec 対象の違反・
 /// システムエラー）は `NotApplicable`。`err` は常にそのまま返り、記録の失敗で拒否は覆らない（fail-closed）。
 /// `ExecError` を直接扱う launch 側の入口で、理由コードだけを持つ supervisor の親プロセスは
-/// [`record_entrypoint_rejection`] を使う。本番 launcher の launch 経路は配線済み（#2624。`launch_intermediate` が
+/// [`record_entrypoint_rejection`] を使う。本番 launcher の launch 経路は配線済み（`launch_intermediate` が
 /// 状態 pipe の exec 前の 2 行目〔`R`/`E`〕から違反を引き直し、親〔C〕でこの関数を呼んで 1 拒否 1 件を記録する）。
-/// 未配線なのは、状態 pipe を持たない経路（`spawn_container` 系の子。製品コードからの呼び出し元が無いため配線しない
-/// と決定〔#2716〕。製品の入口を足すときは状態 pipe 付きの経路を通すこと）。`R` の後の `execveat` 自体の失敗は
-/// `X` 行で起動失敗になるが、違反ではないため記録しない（#2716）。TASK-29 / TASK-157 系。
+/// 未配線なのは、状態 pipe を持たない経路（`spawn_container` 系の子。製品コードからの呼び出し元が無いため
+/// 配線しない。製品の入口を足すときは状態 pipe 付きの経路を通すこと）。`R` の後の `execveat` 自体の失敗は
+/// `X` 行で起動失敗になるが、違反ではないため記録しない。TASK-29 / TASK-157 系。
 ///
-/// 移行（#1618）: 引数 `container` を `sink` の直前に追加した。記録の `container_id` に載せる検証済みの
-/// コンテナ ID で、ID が無い呼び出し側は `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行った
-/// プロセスのもので、違反したプロセスや pid1 ではない。
+/// 引数 `container` は記録の `container_id` に載せる検証済みのコンテナ ID で、ID が無い呼び出し側は
+/// `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行ったプロセスのもので、違反したプロセスや
+/// pid1 ではない。
 pub fn audit_entrypoint_violation(
     err: ExecError,
     container: Option<&crate::traits::ContainerId>,
@@ -691,14 +684,14 @@ pub fn audit_entrypoint_violation(
 }
 
 /// 理由コードだけを持つ呼び出し側（supervisor が worker の結果行を復号した親プロセス）向けに、
-/// エントリポイント検証の拒否 `error` を 1 件記録して返す（SEC-4・SUP-6・SEC-1・TASK-163 追補・#1595）。
+/// エントリポイント検証の拒否 `error` を 1 件記録して返す（SEC-4・SUP-6・SEC-1・TASK-163 追補）。
 ///
 /// `reason` がエントリポイント検証の理由でなければ記録せず `NotApplicable`。時刻と PID は呼び出した
 /// プロセスのもの。記録の成否で `error` は変わらない（fail-closed）。
 ///
-/// 移行（#1618）: 引数 `container` を `sink` の直前に追加した。記録の `container_id` に載せる検証済みの
-/// コンテナ ID で、ID が無い呼び出し側は `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行った
-/// プロセスのもので、違反したプロセスや pid1 ではない。
+/// 引数 `container` は記録の `container_id` に載せる検証済みのコンテナ ID で、ID が無い呼び出し側は
+/// `None` を渡す（ワイヤーでは null）。記録の `pid` は記録を行ったプロセスのもので、違反したプロセスや
+/// pid1 ではない。
 pub fn record_entrypoint_rejection<E>(
     error: E,
     reason: ViolationReason,
@@ -708,7 +701,7 @@ pub fn record_entrypoint_rejection<E>(
     record_entrypoint_rejection_at(error, reason, None, container, sink)
 }
 
-/// [`record_entrypoint_rejection`] に拒否した段 `stage` を載せる版（SEC-4・ERR-4・SUP-6・#3209）。
+/// [`record_entrypoint_rejection`] に拒否した段 `stage` を載せる版（SEC-4・ERR-4・SUP-6）。
 ///
 /// 呼び出し元は supervisor の exec の親（`audit_worker_result`）で、worker の結果行で既に届いている
 /// `ExecChildStep` を `ExecChildStep::stage` で写して渡す。launch 側の同じ違反が `IsolationStage::Exec`
@@ -750,7 +743,7 @@ pub enum Namespace {
     Ipc,
     /// user namespace。
     User,
-    /// network namespace（Loopback モードと Attachable モード。新しい netns に入り `lo` だけを up にする。NET-6・NET-9・CORE-6・#3064・#1939）。
+    /// network namespace（Loopback モードと Attachable モード。新しい netns に入り `lo` だけを up にする。NET-6・NET-9・CORE-6）。
     Net,
 }
 
@@ -955,19 +948,19 @@ pub enum IsolationStage {
     /// 子の終了待ち（`waitpid(2)`）と、期限超過時の `kill(2)`。
     Wait,
     /// rootfs 配下の `dev` への専用 tmpfs のマウントと、基本デバイスノード・default symlink の作成
-    /// （`mknodat(2)`・`symlink(2)`。#1653）、`/dev/pts` の devpts のマウントと `/dev/ptmx` の symlink の作成（#1656）。
+    /// （`mknodat(2)`・`symlink(2)`）、`/dev/pts` の devpts のマウントと `/dev/ptmx` の symlink の作成。
     CreateDevices,
-    /// cgroup 参加ステージ（TASK-32。#832 のステージ列の第 1 段）。
+    /// cgroup 参加ステージ（TASK-32。ステージ列の第 1 段）。
     CgroupJoin,
-    /// rlimit 適用ステージ（SUP-12・TASK-169.1・#526。ステージ列の第 2 段。組み込み段）。
+    /// rlimit 適用ステージ（SUP-12・TASK-169.1。ステージ列の第 2 段。組み込み段）。
     Rlimits,
-    /// capability 削減ステージ（TASK-37。#832 のステージ列の第 3 段）。
+    /// capability 削減ステージ（TASK-37。ステージ列の第 3 段）。
     CapabilityDrop,
-    /// `PR_SET_NO_NEW_PRIVS` ステージ（#833。#832 のステージ列の第 4 段）。
+    /// `PR_SET_NO_NEW_PRIVS` ステージ（TASK-27.4.3。ステージ列の第 4 段）。
     NoNewPrivs,
-    /// Landlock ステージ（TASK-39。#832 のステージ列の第 5 段）。
+    /// Landlock ステージ（TASK-39。ステージ列の第 5 段）。
     Landlock,
-    /// seccomp ステージ（TASK-38。#832 のステージ列の第 6 段。#178 で組み込み段）。
+    /// seccomp ステージ（TASK-38。ステージ列の第 6 段。組み込み段）。
     Seccomp,
     /// 稼働中コンテナの pid1 の特定と `setns(2)` による namespace 参加（SUP-6・TASK-163.1）。
     SetNs,
@@ -975,29 +968,29 @@ pub enum IsolationStage {
     MountTmpfs,
     /// secrets / configs の注入（専用 tmpfs への書き込みと read-only 化。SUP-12・TASK-169.4.2）。
     InjectFiles,
-    /// 読み取り専用にするパスの固定集合の適用（`/proc` 配下の 5 件と `/sys`。SEC-2・TASK-29 追補・#1850）。
+    /// 読み取り専用にするパスの固定集合の適用（`/proc` 配下の 5 件と `/sys`。SEC-2・TASK-29 追補）。
     MountReadonlyPaths,
-    /// 覆うパスの固定集合の適用（`/proc` 配下の 10 件。SEC-2・TASK-29 追補・#1851）。
+    /// 覆うパスの固定集合の適用（`/proc` 配下の 10 件。SEC-2・TASK-29 追補）。
     MountMaskedPaths,
-    /// 検証済みの bind mount（`mounts[]` の bind。fd 起点で rootfs へ適用する段。CORE-1・SEC-1・TASK-29 追補・#1913）。
+    /// 検証済みの bind mount（`mounts[]` の bind。fd 起点で rootfs へ適用する段。CORE-1・SEC-1・TASK-29 追補）。
     MountBinds,
-    /// `/sys` への読み取り専用の sysfs の供給（`mounts[]` の sysfs。新しい sysfs または再帰 ro の rbind。SEC-2・OCI-4・#2020）。
+    /// `/sys` への読み取り専用の sysfs の供給（`mounts[]` の sysfs。新しい sysfs または再帰 ro の rbind。SEC-2・OCI-4）。
     MountSysfs,
     /// pivot 後の作業ディレクトリへの `chdir`（`process.cwd`。fd 起点で 1 要素ずつ symlink 非追従に辿る。OCI-1・TASK-29）。
     WorkingDir,
-    /// namespaced な sysctl の適用（`linux.sysctl`。`rootfs/proc/sys` へ fd 起点で書く。CRI-2・CORE-3・SEC-1・#2670）。
+    /// namespaced な sysctl の適用（`linux.sysctl`。`rootfs/proc/sys` へ fd 起点で書く。CRI-2・CORE-3・SEC-1）。
     ApplySysctls,
-    /// pivot 直後の rootfs の読み取り専用化（`root.readonly=true`。`mount_setattr(MOUNT_ATTR_RDONLY)`。CORE-5・SEC-1・#2767）。
+    /// pivot 直後の rootfs の読み取り専用化（`root.readonly=true`。`mount_setattr(MOUNT_ATTR_RDONLY)`。CORE-5・SEC-1）。
     RootReadOnly,
-    /// 管理ルートに生成した `/etc/hosts`・`/etc/resolv.conf` の rootfs への bind mount（NET-12・SEC-1・TASK-185 追補・#1872）。
+    /// 管理ルートに生成した `/etc/hosts`・`/etc/resolv.conf` の rootfs への bind mount（NET-12・SEC-1・TASK-185 追補）。
     MountEtcFiles,
-    /// 新しい network namespace の `lo` を up にする `ioctl(SIOCSIFFLAGS)`（NET-6・CORE-6・#3064）。
+    /// 新しい network namespace の `lo` を up にする `ioctl(SIOCSIFFLAGS)`（NET-6・CORE-6）。
     LoopbackUp,
     /// entrypoint の exec 直前の同期点での network namespace の素性の照合（子が自分の `/proc/thread-self/ns/net` を
-    /// `SCM_RIGHTS` で渡し、親が (dev, ino) を期待と比べる。NET-6・SEC-1・SEC-4・#3206。`network-wiring.md` D8）。
+    /// `SCM_RIGHTS` で渡し、親が (dev, ino) を期待と比べる。NET-6・SEC-1・SEC-4。`network-wiring.md` D8）。
     NetnsVerify,
     /// 同期点の中で呼び出し側の準備処理（`NetnsAttachHook`。pasta 構成の holder 保持と外部ヘルパー〔pasta〕の起動）が
-    /// 失敗・期限切れになった段（NET-9・CORE-6・SEC-1・REPAIR-5・#1939）。照合の失敗〔`NetnsVerify`〕と見分けるための段。
+    /// 失敗・期限切れになった段（NET-9・CORE-6・SEC-1・REPAIR-5）。照合の失敗〔`NetnsVerify`〕と見分けるための段。
     NetnsAttach,
 }
 
@@ -1005,12 +998,12 @@ impl IsolationStage {
     /// トークンから静的な値へ引き直す（`ALL` と `as_str` の照合。未知・綴り違い〔Debug 綴り等〕は `None`）。
     ///
     /// 呼び出し元: supervisor の exec の親が worker の `err` 行の段の欄を復号するとき。外部（worker の pipe）から
-    /// 届いた文字列を静的トークンへ変える唯一の入口で、記録へは引き直した静的値だけを入れる（SEC-4・#3294）。
+    /// 届いた文字列を静的トークンへ変える唯一の入口で、記録へは引き直した静的値だけを入れる（SEC-4）。
     pub fn from_token(token: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|s| s.as_str() == token)
     }
 
-    /// 全変種（監査の `stage` 語彙との機械照合用。変種を足したら必ずここと `as_str` を更新する。#3121）。
+    /// 全変種（監査の `stage` 語彙との機械照合用。変種を足したら必ずここと `as_str` を更新する）。
     pub const ALL: [Self; 35] = [
         Self::Validate,
         Self::Unshare,
@@ -1049,10 +1042,10 @@ impl IsolationStage {
         Self::NetnsAttach,
     ];
 
-    /// 監査レコードの `stage` キーの値（変種名の snake_case の固定語彙。SEC-4・ERR-4・#3121）。
+    /// 監査レコードの `stage` キーの値（変種名の snake_case の固定語彙。SEC-4・ERR-4）。
     ///
     /// 呼び出し元: `AuditStage` への写像（`From<IsolationStage>`）と `ExecError` の `Display`（子の stderr の診断行の
-    /// `at <段>`。#3209）。外部入力は混ざらない静的トークン。
+    /// `at <段>`）。外部入力は混ざらない静的トークン。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Validate => "validate",
@@ -1095,7 +1088,7 @@ impl IsolationStage {
 }
 
 impl From<IsolationStage> for crate::audit_log::AuditStage {
-    /// 監査の段トークンを作る唯一の経路（`ExecError::stage` と同じ語彙。SEC-4・ERR-4・#3121）。
+    /// 監査の段トークンを作る唯一の経路（`ExecError::stage` と同じ語彙。SEC-4・ERR-4）。
     fn from(stage: IsolationStage) -> Self {
         Self::new(stage.as_str())
     }
@@ -1155,7 +1148,7 @@ impl ExecError {
         }
     }
 
-    /// 違反を持たない失敗にだけ、保護の適用失敗の違反を付ける（SEC-4・SEC-2・#2013）。
+    /// 違反を持たない失敗にだけ、保護の適用失敗の違反を付ける（SEC-4・SEC-2）。
     ///
     /// `code`・`stage`・`message` は変えない（errno 由来の分類、たとえば古いカーネルの `Unimplemented` を保つ）。
     /// 既に対象の検査の違反（`target_moved` 等）を持つエラーは上書きしない。`readonly_paths`・`masked_paths`
@@ -1191,7 +1184,7 @@ impl ExecError {
 
     /// cgroup 参加の失敗（`CgroupError`）を変換する。`code` を保持し、段は `CgroupJoin`、
     /// message に失敗した `CgroupStep` を `as_str` の語彙で載せる（TASK-32.4。`stages.rs` の `CgroupJoin`
-    /// 実装から呼ぶ。Debug の CamelCase を出さない。ERR-4・#4766）。
+    /// 実装から呼ぶ。Debug の CamelCase を出さない。ERR-4）。
     fn from_cgroup(err: crate::cgroups::CgroupError) -> Self {
         Self::new(
             err.code,
@@ -1292,7 +1285,7 @@ pub struct IsolationReport {
 /// [`mount_proc`] を呼べる状態（新しい PID namespace の PID 1 で、そのスレッドだけが属する
 /// 新しい mount namespace にいる）を、PID 1 自身が作って確かめた証跡（CORE-1）。前提を
 /// 満たさない呼び出しは fail-closed で拒否し、`ExecError::violation` に違反記録を載せる
-/// （SEC-4 の記録経路。ファイル保存は実装済み、本番経路への sink の配線は未実装。REPAIR-3）。
+/// （SEC-4 の記録経路。ファイル保存・本番経路への sink の配線とも実装済み。REPAIR-3）。
 ///
 /// 生成は [`MountIsolation::establish`] のみで、呼び出し側の申告では作れない。証跡は作成時の
 /// mount namespace・PID namespace に束縛され、[`mount_proc`] は呼び出し直前に「PID 1 である
@@ -1300,12 +1293,8 @@ pub struct IsolationReport {
 ///
 /// 持ち出し対策として `Clone` を実装せず、`!Send` にしている（mount namespace は
 /// `unshare(CLONE_NEWNS)` を呼んだスレッドだけが移るため、別スレッドへ渡すと前提が崩れる）。
-/// 別スレッドへは渡せない:
-///
-/// 下の `compile_fail` doctest は「コンパイルに失敗すること」しか確かめないため、`!Send` 以外の
-/// 理由（名前の誤り・モジュールが無い等）のエラーでも通ってしまう。また `exec` モジュールは
-/// Linux 限定のため、非 Linux では型が存在せず常に失敗し、この doctest は常に通る
-/// （`!Send` の実質的な確認は Linux のみ）。
+/// 別スレッドへは渡せない。下の `compile_fail` doctest は失敗の理由を確かめないため、`!Send` 以外の理由
+/// （名前の誤り等）でも通る。`exec` は Linux 限定で、非 Linux では常に通る（`!Send` の実質的な確認は Linux のみ）。
 ///
 /// ```compile_fail
 /// fn assert_send<T: Send>() {}
@@ -1325,10 +1314,10 @@ pub struct MountIsolation {
     /// プロセス自身の PID namespace（`ns/pid`）を映すため、子向けの `pid_for_children`
     /// ではなくこちらを束縛する。
     pid_ns: String,
-    /// init の PID namespace の種別（自分で作った ns の PID 1 か、pod の pid ns へ参加した init か。#4812）。
+    /// init の PID namespace の種別（自分で作った ns の PID 1 か、pod の pid ns へ参加した init か）。
     init_pid_ns: InitPidNamespace,
     /// `rslave` の bind について、`/` の再帰 private 化の前に複製した元（`establish_with` が作り、`mount_binds` が取り出す。
-    /// 無ければ空。#2669・OCI-4・CRI-2）。
+    /// 無ければ空。OCI-4・CRI-2）。
     host_slave_clones: bind_mounts::HostSlaveClones,
     /// `!Send`・`!Sync` にするための印（生ポインタは Send / Sync でない）。
     _not_send: std::marker::PhantomData<*const ()>,
@@ -1341,12 +1330,12 @@ const PID_NS_INIT_INO: u64 = 0xEFFF_FFFC;
 
 /// 初期 user namespace の inode 番号（同じ `enum init_ns_ino` の `USER_NS_INIT_INO`。[`PID_NS_INIT_INO`] の
 /// 1 つ上）。bind mount の適用段が、user namespace の外（init）で呼ばれていないことの確認に使う
-/// （`exec/bind_mounts.rs`・#1913・SEC-5）。
+/// （`exec/bind_mounts.rs`・SEC-5）。
 const USER_NS_INIT_INO: u64 = 0xEFFF_FFFD;
 
-/// PID namespace の素性（nsfs の `(st_dev, st_ino)`。CRI-2・CORE-3・SEC-1・SEC-5・#4812）。
+/// PID namespace の素性（nsfs の `(st_dev, st_ino)`。CRI-2・CORE-3・SEC-1・SEC-5）。
 ///
-/// pod の pid ns への参加（#4809）では、launch が `NamespaceJoin::pin` で固定した fd から取り、init の
+/// pod の pid ns への参加では、launch が `NamespaceJoin::pin` で固定した fd から取り、init の
 /// [`MountIsolation::establish`] と証跡の再検証が `/proc/thread-self/ns/pid` の素性と照合する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PidNsIdentity {
@@ -1360,7 +1349,7 @@ impl PidNsIdentity {
         Self { dev, ino }
     }
 
-    /// `(st_dev, st_ino)`（launch の記録に残す値。#4813）。
+    /// `(st_dev, st_ino)`（launch の記録に残す値）。
     pub(crate) fn parts(self) -> (u64, u64) {
         (self.dev, self.ino)
     }
@@ -1374,12 +1363,12 @@ impl PidNsIdentity {
     }
 }
 
-/// init の PID namespace の種別（[`MountIsolation`] の証跡の一部。#4812）。
+/// init の PID namespace の種別（[`MountIsolation`] の証跡の一部）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitPidNamespace {
-    /// 自分で作った新しい PID namespace の PID 1（従来の経路）。`getpid() == 1` と `NSpid` 末尾 1 を要する。
+    /// 自分で作った新しい PID namespace の PID 1。`getpid() == 1` と `NSpid` 末尾 1 を要する。
     Own,
-    /// pod の pid ns へ参加した init（#4809）。`setns(CLONE_NEWPID)` の後に fork した子のため PID 1 とは限らない。
+    /// pod の pid ns へ参加した init。`setns(CLONE_NEWPID)` の後に fork した子のため PID 1 とは限らない。
     /// 値は launch で固定した pod の pid ns の素性で、`getpid() != 1` を許すのは現在の素性がこれと一致するときだけ。
     Joined(PidNsIdentity),
 }
@@ -1401,7 +1390,7 @@ pub(crate) fn status_threads(status: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
-/// 適用前後の単一スレッド検査（`Threads: 1`）が読む `status` の取得元（SUP-6・TASK-163.3・#502）。
+/// 適用前後の単一スレッド検査（`Threads: 1`）が読む `status` の取得元（SUP-6・TASK-163.3）。
 ///
 /// 通常は呼び出しプロセスの `/proc/self/status`（[`ProcSelf`](Self::ProcSelf)）。exec 経路では
 /// `setns(CLONE_NEWNS)` の後に `/proc` がコンテナ側の procfs になり、自プロセスを `/proc/self` で
@@ -1410,7 +1399,7 @@ pub(crate) fn status_threads(status: &str) -> Option<u64> {
 /// 取得元を替えても「適用の前後で `Threads: 1`」という検査自体は弱めない。
 #[derive(Debug)]
 pub(crate) enum ThreadCountSource {
-    /// `/proc/self/status` をそのつど開く（launch 経路。挙動は従来どおり）。
+    /// `/proc/self/status` をそのつど開く（launch 経路）。
     ProcSelf,
     /// 事前に開いた `/proc/self/status` の fd。開いたプロセス自身のスレッド数を返す。
     PreOpened(std::fs::File),
@@ -1448,14 +1437,14 @@ impl ThreadCountSource {
 ///
 /// - [`InitPidNamespace::Own`]: PID が 1 で、`NSpid` の末尾要素も 1
 /// - [`InitPidNamespace::Joined`]: `pid_ns` が launch で固定した pod の pid ns の素性と一致する（PID は問わない。
-///   一致しなければ `EstablishJoinedPidNamespaceMismatch`。#4812）
+///   一致しなければ `EstablishJoinedPidNamespaceMismatch`）
 /// - PID namespace が初期 namespace でない（inode が `PID_NS_INIT_INO` でない）。`NSpid` の
 ///   要素数は参照している procfs の PID namespace を起点にした表示で、その PID namespace 内で
-///   マウントされた procfs を見ると入れ子でも 1 段になるため、入れ子の判定には使わない
-///   （Codex 指摘）。初期 PID namespace でなければ、その PID 1 がマウントする procfs には
+///   マウントされた procfs を見ると入れ子でも 1 段になるため、入れ子の判定には使わない。
+///   初期 PID namespace でなければ、その PID 1 がマウントする procfs には
 ///   その namespace と子孫のプロセスしか見えない
 /// - `Threads:` が 1（シングルスレッド）。`unshare(CLONE_NEWNS)` は呼んだスレッドだけを移すため、
-///   他のスレッドが古い mount namespace に残り、後続の `pivot_root`・exec（#135・#831）が別
+///   他のスレッドが古い mount namespace に残り、後続の `pivot_root`・exec が別
 ///   スレッドで行われるとホストの procfs・ファイルシステムが見えてしまう
 fn check_establish_preconditions(
     pid: u32,
@@ -1509,7 +1498,7 @@ fn check_fresh_mount_ns(before: &str, after: &str) -> Result<(), ViolationReason
 /// `mnt_ns` / `pid_ns` は呼び出しスレッドの現在のリンク先、`pid_ns_identity` は現在の PID namespace の素性。
 ///
 /// 証跡が [`InitPidNamespace::Joined`] なら PID 1 を求めず、現在の素性が launch で固定した pod の pid ns と一致することを
-/// 求める（#4812）。
+/// 求める。
 fn check_evidence(
     evidence: &MountIsolation,
     pid: u32,
@@ -1544,11 +1533,10 @@ impl MountIsolation {
     ///    namespace でなく（`ns/pid` の inode で判定）、かつシングルスレッド（`Threads: 1`）。
     ///    満たさなければ副作用なしで `FailedPrecondition`
     ///    （判定は `check_establish_preconditions`）。pod の pid ns へ参加した init（`establish_with` の
-    ///    `joined_pid_ns`）は PID 1 の代わりに素性の一致を求める（#4812）
+    ///    `joined_pid_ns`）は PID 1 の代わりに素性の一致を求める
     /// 2. 呼び出しスレッドを `unshare(CLONE_NEWNS)` で新しい mount namespace へ移し、`/` を
     ///    再帰 private にする（コピーされたマウントの shared peer から切り離し、以後のマウントを
-    ///    外へ伝播させない）。ただし `establish_with` に `rslave` の bind があれば、private 化の前に
-    ///    その元を複製する（#2669）
+    ///    外へ伝播させない）。ただし `establish_with` に `rslave` の bind があれば、private 化の前にその元を複製する
     /// 3. `unshare` の前後で `/proc/thread-self/ns/mnt` が変わったことを確かめ、作成直後の
     ///    mount namespace と PID namespace を証跡に記録する
     ///
@@ -1566,7 +1554,7 @@ impl MountIsolation {
     /// 生成するスレッドは新しい mount namespace を引き継ぐ。
     ///
     /// **同一スレッドの契約**: 返った証跡は同じスレッドで [`mount_proc`] に渡し、以後の
-    /// [`prepare_rootfs`]・[`pivot_root`]（#135）・exec（#831）も同じスレッドで行う。新しい mount namespace に
+    /// [`prepare_rootfs`]・[`pivot_root`]・exec も同じスレッドで行う。新しい mount namespace に
     /// 移るのは呼んだスレッドだけのため、前提としてシングルスレッドであることを確かめている
     /// （establish 後に作ったスレッドは新しい mount namespace を引き継ぐ）。
     pub fn establish() -> Result<Self, ExecError> {
@@ -1574,14 +1562,14 @@ impl MountIsolation {
     }
 
     /// [`Self::establish`] の本体。`binds` に `rslave` の bind があれば、`unshare(CLONE_NEWNS)` の直後・`/` の再帰 private 化の前に、
-    /// その元を固定してホスト側が shared か slave であることを確かめ、複製する（#2669・OCI-4・CRI-2・SEC-1）。
+    /// その元を固定してホスト側が shared か slave であることを確かめ、複製する（OCI-4・CRI-2・SEC-1）。
     ///
     /// 再帰 private 化は接続済みの木の `master` 関係をすべて消すため、`rslave` は private 化の前に複製しておかないと表現できない
-    /// （複製は匿名 namespace にあり、private 化の対象にならない）。`/` 自体は従来どおり再帰 private のままで、複製を `mount_binds` が
+    /// （複製は匿名 namespace にあり、private 化の対象にならない）。`/` 自体は再帰 private のままで、複製を `mount_binds` が
     /// 付け替えるまでの間も、ホストへの伝播は起きない（slave は受けるだけ）。元がホスト側で private なら、rootfs に触れる前に
     /// `FAILED_PRECONDITION` で失敗する。`binds` が `None` か `rslave` を含まなければ [`Self::establish`] と同じ。
     ///
-    /// `joined_pid_ns` は pod の pid ns へ参加した init のときだけ `Some`（launch が `NamespaceJoin` に固定した素性。#4812）で、
+    /// `joined_pid_ns` は pod の pid ns へ参加した init のときだけ `Some`（launch が `NamespaceJoin` に固定した素性）で、
     /// そのときは PID 1 の代わりに `/proc/thread-self/ns/pid` の素性の一致を求める（初期 pid ns でないこと・単一スレッドは保つ）。
     pub(crate) fn establish_with(
         binds: Option<&crate::oci_runtime::BindMountSet>,
@@ -1651,7 +1639,7 @@ impl MountIsolation {
         check_evidence(self, std::process::id(), &mnt_ns, &pid_ns, pid_ns_identity)
             .map_err(|r| ExecError::from_violation_at(r, None, stage))?;
         if matches!(self.init_pid_ns, InitPidNamespace::Joined(_)) {
-            // 参加した init は PID 1 でない（素性の一致は `check_evidence` が確かめた。#4812）。
+            // 参加した init は PID 1 でない（素性の一致は `check_evidence` が確かめた）。
             return Ok(());
         }
         // getpid に加え、procfs 側の NSpid 末尾も 1 であることを確かめる（procfs を再マウント
@@ -1679,7 +1667,7 @@ pub struct IsolationPlan {
     hostname: Option<Hostname>,
     uid_mapping: IdMapping,
     gid_mapping: IdMapping,
-    /// `Mount` を含むときの `/` の再帰的な伝播（既定は private。`rslave` の bind を求める起動だけ slave。#2669）。
+    /// `Mount` を含むときの `/` の再帰的な伝播（既定は private。`rslave` の bind を求める起動だけ slave）。
     root_propagation: sys::RootPropagation,
 }
 
@@ -1710,7 +1698,7 @@ const fn root_propagation_of(host_slave: bool) -> sys::RootPropagation {
 /// 保ったまま**分離する。コンテナ内 root はホスト root そのものであり、SEC-5（非 root 起動時に
 /// コンテナ内 root をホストの非特権 UID へ写す）の保護は受けない。
 ///
-/// 本番の launcher と supervisor はこの権限モデルを意図して恒久的に `PermissionDenied` で拒否する（#2241 の決定 D1 A・D2 A。
+/// 本番の launcher と supervisor はこの権限モデルを意図して恒久的に `PermissionDenied` で拒否する（決定 D1 A・D2 A。
 /// `docs/design/rootful-host-root.md`）。この経路は本番経路から呼ばれず、結合試験・計測（CORE-7・CORE-9）用の下位 API として残す（D3 A-1）。
 ///
 /// **用途**: CORE-7・CORE-9 の rootful 分離（spec 上、dev-box02 の PoC-14・15・17 で実機実証済みの
@@ -1886,7 +1874,7 @@ pub struct SubordinateIsolationPlan {
     timeout: Duration,
     euid: u32,
     egid: u32,
-    /// `Mount` を含むときの `/` の再帰的な伝播（[`IsolationPlan`] の同名の項目と同じ。#2669）。
+    /// `Mount` を含むときの `/` の再帰的な伝播（[`IsolationPlan`] の同名の項目と同じ）。
     root_propagation: sys::RootPropagation,
 }
 
@@ -1995,7 +1983,7 @@ pub fn plan_rootless_subordinate(
 }
 
 /// 中間プロセス I が、pod の user・ipc(と任意で network・uts・pid)namespace へ join して残りを分離する(CRI-2・CORE-3・NET-3・
-/// SEC-1・SEC-5。#2674・#2872・#4609・#4809)。
+/// SEC-1・SEC-5)。
 ///
 /// 本番 launcher の中間プロセス(`launch_intermediate`)だけが、`NamespaceJoin` があるときに [`isolate`] /
 /// [`isolate_rootless_subordinate`] の代わりに呼ぶ。`plan` は通常どおり検証済みの計画(`User`・`Ipc` を含む。
@@ -2003,8 +1991,8 @@ pub fn plan_rootless_subordinate(
 ///
 /// 処理順: 実行 ID の再検証 → `setns(user)` → `setns(ipc)` → `setns(net)`(join に net があるとき。pod の userns が所有する
 /// netns への参加で、`lo` は触らない〔保持役の責務〕) → `setns(uts)`(join に uts があるとき。hostname は保持役のものを
-/// 共有し、ここでは付けない。#4609) → `setns(pid)`(join に pid があるとき。以後に fork する init だけが
-/// 入る。#4809) → `/proc/self/{uid,gid}_map` を読み直し、計画の期待する
+/// 共有し、ここでは付けない) → `setns(pid)`(join に pid があるとき。以後に fork する init だけが
+/// 入る) → `/proc/self/{uid,gid}_map` を読み直し、計画の期待する
 /// 写像と **完全一致** することを確かめる(不一致は `FailedPrecondition`。コンテナ内 root をホストの非特権 UID へ
 /// 写す SEC-5 と `process.user` の照合の前提を、参加先の userns でも保つ) → 残りの namespace(pid・mount・uts。
 /// 参加済みの pid・uts は除く)を `unshare` → `/` を再帰 private 化 → hostname(uts に参加したときは付けない)。
@@ -2067,7 +2055,7 @@ pub(crate) fn isolate_join(
     } else {
         false
     };
-    // uts に参加したら hostname は付けない（付けると pod の他のコンテナの hostname まで書き換わる。#4609）。
+    // uts に参加したら hostname は付けない（付けると pod の他のコンテナの hostname まで書き換わる）。
     // start の `NamespaceJoin::paths_of` が併用を `InvalidArgument` で拒否済みで、ここは多重防御。
     let uts_joined = if let Some(uts) = join.uts_fd() {
         if hostname.is_some() {
@@ -2083,7 +2071,7 @@ pub(crate) fn isolate_join(
     } else {
         false
     };
-    // pid は最後に参加する（#4809）。`setns(CLONE_NEWPID)` は呼び出し元自身を移さず、以後に fork する子（init）だけを
+    // pid は最後に参加する。`setns(CLONE_NEWPID)` は呼び出し元自身を移さず、以後に fork する子（init）だけを
     // 参加先へ入れる（`unshare(CLONE_NEWPID)` と同じく `pid_for_children` が変わる）。
     let pid_joined = if let Some(pid) = join.pid_fd() {
         sys::setns_fd(pid, NsFlag::Pid)
@@ -2117,7 +2105,7 @@ pub(crate) fn isolate_join(
 }
 
 /// init user namespace 所有の pin 済み netns（固定済みの fd）へ、**user namespace を作る前に** `setns(CLONE_NEWNET)` で
-/// 参加する（D12。NET-1・SEC-1・CORE-3・#3069）。
+/// 参加する（D12。NET-1・SEC-1・CORE-3）。
 ///
 /// カーネルは参加先の netns を所有する user namespace（init）と呼び出し側の現在の user namespace の両方で `CAP_SYS_ADMIN`
 /// を要求するため、コンテナの user namespace を作った後では `EPERM` になる。呼び出し元（中間プロセス I の `isolate`）は、
@@ -2171,7 +2159,7 @@ fn verify_joined_id_maps(
 
 /// 呼び出し元が `sys::fork_single_threaded` で fork した子 `pid` を、期限つきで待って回収する(REPAIR-5)。
 ///
-/// `oci_runtime::image_rootfs` が subuid 所有の木を userns の中で消す子の回収に使う(SEC-5・#2540)。
+/// `oci_runtime::image_rootfs` が subuid 所有の木を userns の中で消す子の回収に使う(SEC-5)。
 /// 期限を超えたら未回収に限り `SIGKILL` して回収し `Timeout`。`ContainerChild` の構築は `exec` の外へ
 /// 公開しない(任意の pid からハンドルを作れる入口を増やさない)ため、この関数が窓口になる。
 pub(crate) fn wait_forked_child(pid: u32, timeout: Duration) -> Result<ChildExit, ExecError> {
@@ -2203,26 +2191,26 @@ fn sync_io_error(e: &std::io::Error, what: &str) -> ExecError {
 ///
 /// 呼び出しプロセス自身は dumpable に **ならない**(写像の対象を holder に分けたため。同一 uid のホスト側
 /// プロセスが ptrace・`/proc/<pid>/fd` で呼び出しプロセスの fd・制御フローに触れる窓がない。
-/// `docs/design/rootless-id-map-holder.md`・#2374)。呼び出し元が non-dumpable ならその状態を保つ。
+/// `docs/design/rootless-id-map-holder.md`)。呼び出し元が non-dumpable ならその状態を保つ。
 ///
 /// 契約:
-/// - **機密をメモリに置いたまま呼ばないこと(#2546・CORE-6・SEC-5)**: holder は exec しない fork で、呼び出し時点の
+/// - **機密をメモリに置いたまま呼ばないこと(CORE-6・SEC-5)**: holder は exec しない fork で、呼び出し時点の
 ///   メモリの COW 複製を持つ。`unshare` から release までの holder は dumpable なので、同じ uid のホスト側
 ///   プロセスが ptrace・`/proc/<holder>/mem` で読める。pidfd 経由の `setns` が対象の dumpable を要する
 ///   (`ptrace_may_access`。Linux v6.12 で確認)ため、window は release まで縮められない。棚卸しと残課題
 ///   (注入ファイルの secret 内容)は `docs/design/rootless-id-map-holder.md` §4
 /// - 書き手が [`IdMapWriter::Helper`] のときは Linux 6.9 以降(pidfd のプロセスグループ送信)が要る。holder の期限切れ後に
 ///   helper が pid の再利用先へ書く残余を閉じる kill の手段が無い環境では、fork の前に副作用なしで
-///   `FailedPrecondition` にする(#2644・CORE-6・SEC-5。fail-closed)。Direct は検査しない。本番の起動は Landlock
+///   `FailedPrecondition` にする(CORE-6・SEC-5。fail-closed)。Direct は検査しない。本番の起動は Landlock
 ///   ABI 6(Linux 6.12 以降)を要求するため、launcher 経路では実質の制約は増えない
 /// - シングルスレッドから呼ぶこと（holder・mapper の fork と `setns(CLONE_NEWUSER)` の制約。マルチスレッドは
 ///   副作用なしで `FailedPrecondition`）
 /// - 失敗したプロセスは破棄すること（写像は write-once で戻せない。[`isolate`] と同じ）。holder と mapper は
 ///   どの失敗経路でも kill して回収する（ゾンビを残さない）。ただし holder の回収は、mapper と helper を
-///   グループごと止めた後に限る（helper は holder を pid の数値で受け取るため。#2376）。止めたと言えない場合は
+///   グループごと止めた後に限る（helper は holder を pid の数値で受け取るため）。止めたと言えない場合は
 ///   holder を kill だけして回収せず、ゾンビとして pid を保つ（CORE-6・SEC-5。fail-closed）
 /// - holder・mapper は親の死を EOF で検知できない場合があるため、待ちは read タイムアウトで止める
-///   （holder は `PDEATHSIG` を持たず、helper を含む全員の終了〔socket の EOF〕か期限で終わる。#2376・REPAIR-5）
+///   （holder は `PDEATHSIG` を持たず、helper を含む全員の終了〔socket の EOF〕か期限で終わる。REPAIR-5）
 pub fn isolate_rootless_subordinate(
     plan: &SubordinateIsolationPlan,
 ) -> Result<RootlessIsolationReport, ExecError> {
@@ -2230,7 +2218,7 @@ pub fn isolate_rootless_subordinate(
 }
 
 /// [`isolate_rootless_subordinate_with`] の呼び出し元の種類(holder・mapper の fork 前の flush と、失敗時の
-/// mapper の扱いを決める。CORE-2・CORE-6・REPAIR-5・#2009)。
+/// mapper の扱いを決める。CORE-2・CORE-6・REPAIR-5)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MapperCaller {
     /// 公開 API([`isolate_rootless_subordinate`])。fork 前に stdio を flush し、失敗時は mapper を kill・回収する。
@@ -2257,14 +2245,14 @@ const HOLDER_SLACK: Duration = Duration::from_secs(5);
 /// 本番 launcher の中間プロセス I は、C の stdio バッファを flush せずに複製した子である。I が flush すると
 /// C の未出力分が二重に出て、flush が止まると期限も効かない(REPAIR-5)ため、launcher 経路は flush しない
 /// (`isolate_rootless_subordinate_no_flush`)。holder・mapper は `_exit` で終わり stdout に書かないので、省いても
-/// 二重出力は起きない(CORE-6・#2009)。
+/// 二重出力は起きない(CORE-6)。
 ///
 /// I は mapper の fork 直後(go の前)に holder へ mapper の pid を送る。holder は期限切れのとき、自分が終わる前に
-/// mapper のセッション(helper を含む)を止めて pid の再利用の残余を閉じる(#2551。`rootless::holder_await_release`)。
+/// mapper のセッション(helper を含む)を止めて pid の再利用の残余を閉じる(`rootless::holder_await_release`)。
 /// holder は user namespace を作って保持するだけの使い捨てプロセスで、dumpable にするのは holder だけである
 /// (`newuidmap` / `newgidmap` は対象の `/proc/<pid>` の所有者を検査し、non-dumpable な対象を拒否するため。
 /// [`crate::rootless::run_userns_holder`])。holder は I の `comm`(起動識別子)を引き継ぐ。I が報告せずに死んだ場合も、
-/// holder は helper を含む全員の終了(socket の EOF。`PDEATHSIG` は持たない。#2376)か期限で終わり、残っても C の
+/// holder は helper を含む全員の終了(socket の EOF。`PDEATHSIG` は持たない)か期限で終わり、残っても C の
 /// 識別子の再探索(`rescan_unreported_init`)が回収する(CORE-2)。
 ///
 /// mapper は fork 直後に `setsid(2)` で自分のセッション(ID = mapper の pid)を作ってから写像に進む。mapper が
@@ -2283,7 +2271,7 @@ fn isolate_rootless_subordinate_with(
         ));
     }
     // helper を起動する前に、期限切れ後の kill の手段(pidfd のグループ送信。Linux 6.9 以降)があることを確かめる。
-    // 無ければ holder の pid の再利用先へ helper が書く残余(#2551)を閉じられないため、fork 前に拒否する(#2644)。
+    // 無ければ holder の pid の再利用先へ helper が書く残余を閉じられないため、fork 前に拒否する。
     rootless::require_group_kill_for_helper(matches!(plan.writer, IdMapWriter::Helper(_)), || {
         let pidfd = sys::pidfd_open(std::process::id())?;
         sys::pidfd_group_signal_probe(std::os::fd::AsFd::as_fd(&pidfd))
@@ -2302,7 +2290,7 @@ fn isolate_rootless_subordinate_with(
     // holder: 最初の fork(マルチスレッドはここで `FailedPrecondition`)。
     let release_wait = timeout * 3 + HOLDER_SLACK;
     let holder_pid = fork_for(caller, move || {
-        // 診断は fork 後の子の中で作った unbuffered の stderr へ出す(#2393・#2546。バッファ付きは `_exit` で失われる)。
+        // 診断は fork 後の子の中で作った unbuffered の stderr へ出す(バッファ付きは `_exit` で失われる)。
         rootless::run_userns_holder(
             parent_pid,
             holder_end,
@@ -2332,8 +2320,8 @@ fn isolate_rootless_subordinate_with(
         // 応答(Ok)は mapper が helper を回収し終えた後にだけ届くため、ここで mapper を kill しても helper は残らない。
         Ok(()) => reap_after_handshake(&holder, mapper.as_ref(), |c, t| c.wait_timeout(t))?,
         Err(e) => {
-            // helper(`newuidmap` / `newgidmap`)は holder を pid の数値で受け取る(shadow 4.13 は `fd:N` を受けない。
-            // #2376)。holder を回収すると pid が解放されて再利用され得るため、helper がもう `/proc/<pid>` を開いて
+            // helper(`newuidmap` / `newgidmap`)は holder を pid の数値で受け取る(shadow 4.13 は `fd:N` を受けない)。
+            // holder を回収すると pid が解放されて再利用され得るため、helper がもう `/proc/<pid>` を開いて
             // 書けないことを確かめてから回収する(CORE-6・SEC-5)。mapper が居なければ helper も居ない。
             let helpers_stopped = mapper.as_ref().is_none_or(stop_mapper_and_helpers);
             if helpers_stopped {
@@ -2391,7 +2379,7 @@ fn isolate_rootless_subordinate_with(
     })
 }
 
-/// 握手が成功した後の holder・mapper の回収(CORE-6・SEC-5・REPAIR-5。#2546)。
+/// 握手が成功した後の holder・mapper の回収(CORE-6・SEC-5・REPAIR-5)。
 ///
 /// [`isolate_rootless_subordinate_with`] の成功経路から呼ばれる。`wait` は本番では `ContainerChild::wait_timeout`
 /// で、試験が失敗を注入する継ぎ目でもある。`wait_timeout` は期限切れなら自分で SIGKILL して回収するが、waitpid
@@ -2423,7 +2411,7 @@ fn reap_after_handshake(
     Ok(())
 }
 
-/// 失敗の後始末で、mapper と、mapper が起動した helper(`newuidmap` / `newgidmap`)を止める(CORE-6・SEC-5・#2376)。
+/// 失敗の後始末で、mapper と、mapper が起動した helper(`newuidmap` / `newgidmap`)を止める(CORE-6・SEC-5)。
 ///
 /// 1. mapper 自身へ `SIGKILL`(回収しない。未回収の子なので pid と、それを ID に持つプロセスグループは再利用されない)。
 ///    送達後の mapper は新しい helper を fork できない(fork は保留中の致死シグナルで失敗する)
@@ -2446,12 +2434,12 @@ fn stop_mapper_and_helpers(mapper: &ContainerChild) -> bool {
 }
 
 /// 本番 launcher の中間プロセスが使う [`isolate_rootless_subordinate`](holder・mapper の fork 前に stdio を
-/// flush しない。REPAIR-5・CORE-6。#2009)。
+/// flush しない。REPAIR-5・CORE-6)。
 ///
 /// 公開版との違い: 失敗時に mapper を kill・回収しない。mapper(と helper)の回収は、`R` の報告を受けた C が
 /// 中間プロセスの回収後に起動識別子の再探索(`rescan_unreported_init`)で行う(CORE-2)。holder は I の子として
 /// どちらの版でも I が回収する。呼び出し元は、識別子を `comm` に設定した中間プロセスで、失敗を報告して終了すること。
-/// 呼び出しプロセスは終始 dumpable にならない(#2374)。
+/// 呼び出しプロセスは終始 dumpable にならない。
 pub(crate) fn isolate_rootless_subordinate_no_flush(
     plan: &SubordinateIsolationPlan,
 ) -> Result<RootlessIsolationReport, ExecError> {
@@ -2459,7 +2447,7 @@ pub(crate) fn isolate_rootless_subordinate_no_flush(
 }
 
 impl SubordinateIsolationPlan {
-    /// 計画の gid 写像(本番 launcher が devpts の `gid=` の決定元として使う。#2009)。
+    /// 計画の gid 写像(本番 launcher が devpts の `gid=` の決定元として使う)。
     pub(crate) fn gid_map(&self) -> &IdMapSet {
         &self.gid
     }
@@ -2487,7 +2475,7 @@ fn user_ns_identity(pid: Option<u32>) -> Result<(u64, u64), ExecError> {
 ///
 /// `fs.suid_dumpable=1` のホストでも、`setns(CLONE_NEWUSER)` の `commit_creds` は呼び出しプロセスの dumpable を
 /// 書き換えない(id が変わらず、参加先は呼び出し元の uid が所有する子 user namespace のため `cred_cap_issubset`
-/// が真。Linux v6.12 `kernel/cred.c` で確認。#2546)。参加後の `set_non_dumpable` は多層防御として残す。
+/// が真。Linux v6.12 `kernel/cred.c` で確認)。参加後の `set_non_dumpable` は多層防御として残す。
 fn rootless_handshake(
     plan: &SubordinateIsolationPlan,
     caller: MapperCaller,
@@ -2530,7 +2518,7 @@ fn rootless_handshake(
     let mut mapper_end = Some(mapper_end);
     // holder の socket の相手側の複製を mapper に持たせ、mapper は各 helper の stdin へ複製を渡す。holder は全員が閉じる
     // (EOF)まで終了しないため、helper の実行中に holder の pid は解放されない(helper は pid の数値で受け取る。
-    // `rootless::run_userns_holder`・CORE-6・SEC-5・#2376)。親の複製はクロージャと共に親側で閉じる。
+    // `rootless::run_userns_holder`・CORE-6・SEC-5)。親の複製はクロージャと共に親側で閉じる。
     let mut keepalive = Some(std::os::fd::OwnedFd::from(
         holder_sock
             .try_clone()
@@ -2544,7 +2532,7 @@ fn rootless_handshake(
         if sys::new_session().is_err() {
             return EXIT_SETUP_FAILED;
         }
-        // 診断は fork 後の子の中で作った unbuffered の stderr へ出す(#2393。バッファ付きは `_exit` で失われる)。
+        // 診断は fork 後の子の中で作った unbuffered の stderr へ出す(バッファ付きは `_exit` で失われる)。
         rootless::run_id_map_mapper(
             &rootless::MapperRequest {
                 target: holder_pid,
@@ -2561,7 +2549,7 @@ fn rootless_handshake(
     })?;
     *mapper = Some(ContainerChild::spawned(mapper_pid));
 
-    // holder へ mapper の pid を渡す(go の前。#2551)。holder は期限切れのとき、自分が終わる前に mapper の
+    // holder へ mapper の pid を渡す(go の前)。holder は期限切れのとき、自分が終わる前に mapper の
     // セッション(helper を含む)を止めて pid の再利用を防ぐ。helper はまだ存在しないので、書けなければ失敗にする。
     holder_sock
         .set_write_timeout(Some(plan.timeout))
@@ -2573,7 +2561,7 @@ fn rootless_handshake(
         .write_all(&mapper_pid_frame)
         .map_err(|e| sync_io_error(&e, "send the mapper pid to the userns holder"))?;
     // holder が錨を確保した応答を期限つきで待つ。write_all の成功はフレームが socket に入っただけで、holder が
-    // 錨を開けた保証にならない。受けるまで go を送らない(helper を起動させない。#2551・CORE-6・SEC-5)。
+    // 錨を開けた保証にならない。受けるまで go を送らない(helper を起動させない。CORE-6・SEC-5)。
     holder_sock
         .set_read_timeout(Some(plan.timeout))
         .map_err(|e| sync_io_error(&e, "set read timeout"))?;
@@ -2691,8 +2679,8 @@ fn unshare_and_configure(
         write_proc_self("gid_map", &gid.to_map_line(), IsolationStage::GidMap)?;
     }
 
-    // Loopback モード（NET-6・#3064）: 新しい netns は `lo` が down で生まれ、down のままだと自己宛て配送が
-    // 落ちる（#1927・#2077）。netns を所有する user namespace の全 capability が使える今のうちに up にする。
+    // Loopback モード（NET-6）: 新しい netns は `lo` が down で生まれ、down のままだと自己宛て配送が
+    // 落ちる。netns を所有する user namespace の全 capability が使える今のうちに up にする。
     // 範囲写像の経路では holder の user namespace へ `setns` した後の `rest` の unshare で来るため、この 1 か所で
     // 両経路を満たす。pin はしない（netns は PID 1 と一緒に消える）。
     if namespaces.contains(Namespace::Net) {
@@ -2730,7 +2718,7 @@ fn unshare_and_configure(
 /// 旧 root を切り離した後の新規 procfs マウントは拒否され得る）。
 ///
 /// launch 経路の pivot 後に呼んではならない。`readonly_paths`・`masked_paths` が pivot 前に載せた読み取り専用化と
-/// 覆いを新しい procfs が覆い隠し、保護が効かなくなる（#2005・SEC-2・ESC-04）。本番経路は呼ばず、呼び出し元は
+/// 覆いを新しい procfs が覆い隠し、保護が効かなくなる（SEC-2・ESC-04）。本番経路は呼ばず、呼び出し元は
 /// 結合試験だけである。コンテナ内からは seccomp の mount 拒否と `CAP_SYS_ADMIN` の除去でマウントできない。
 ///
 /// マウント前に次をすべて検証し、1 つでも満たさなければ副作用なしで拒否する（fail-closed。
@@ -2810,10 +2798,10 @@ fn mount_proc_at_dir(dir: &OwnedFd, target: &Path, stage: IsolationStage) -> Res
         return Err(violation(ViolationReason::TargetOnSharedMount, target));
     }
     // fd 固定後に別プロセスがマウント先（または祖先）を改名・移動していないかを、マウント
-    // 直前に fd の現在の位置で確かめる（Codex 指摘）。移動・削除されていれば拒否する。
+    // 直前に fd の現在の位置で確かめ、移動・削除されていれば拒否する。
     // 残る窓（この確認から mount(2) まで）で移動された場合も、マウントは establish が作った
     // 呼び出しスレッド専用の mount namespace（shared でないことを上で確認済み）に閉じ、
-    // ホストや外側の namespace へは伝播しない。rootfs の外に残るマウントは #135 の
+    // ホストや外側の namespace へは伝播しない。rootfs の外に残るマウントは
     // pivot_root で旧ルートごと切り離される。
     if !fd_still_at(dir, target) {
         return Err(violation(ViolationReason::TargetMoved, target));
@@ -2859,7 +2847,8 @@ fn mount_proc_syscall(target: &std::ffi::CStr) -> Result<(), SysError> {
 /// symlink へ差し替えても、祖先を改名しても、辿る実体は固定した rootfs の中に留まる。O_PATH は
 /// 読み取り権限を要求しないため、実行権限のみの祖先（`CLONE_NEWUSER` 後のホスト所有
 /// ディレクトリ等）も辿れる。
-/// `RootfsDir::pin` は `PathSymlinkOrNotDirectory`・`PathMissing` の違反だけを `RootfsPinError` で運び、exec の経路が層 `mount` に記録する（#1702）。
+/// `RootfsDir::pin` は `PathSymlinkOrNotDirectory`・`PathMissing` の違反だけを `RootfsPinError` で運び、
+/// exec の経路が層 `mount` に記録する。
 ///
 /// 拒否は違反記録付きの `InvalidArgument`:
 /// - rootfs 側（対象は `rootfs`）: symlink・非ディレクトリ → `RootfsSymlinkOrNotDirectory`、
@@ -2938,12 +2927,12 @@ pub(crate) fn enter_working_dir(
 pub(crate) struct RootReadOnlyReport {
     /// `/` のマウントが `ST_RDONLY` であることを `fstatfs(2)` で事後検証済みか。成功時は常に真。
     pub(crate) verified_read_only: bool,
-    /// 属性を足しただけで `nodev`（#1676）が落ちていないことを同じ `fstatfs(2)` で確認済みか。成功時は常に真。
+    /// 属性を足しただけで `nodev`が落ちていないことを同じ `fstatfs(2)` で確認済みか。成功時は常に真。
     pub(crate) nodev_kept: bool,
 }
 
 /// `root.readonly=true` の適用: pivot 直後の `/`（新 root の mount top）を読み取り専用にする
-/// （OCI の `root.readonly`。CORE-5・SEC-1・SUP-12・#2767）。
+/// （OCI の `root.readonly`。CORE-5・SEC-1・SUP-12）。
 ///
 /// `process::run_pre_pivot` が `pivot_root` の直後・`enter_working_dir` の前に、`PrePivotSetup::root_readonly`
 /// が真のときだけ呼ぶ（pivot 前の段は rootfs へ書き込むため、これらより後でなければならない）。ステージ列
@@ -2952,7 +2941,7 @@ pub(crate) struct RootReadOnlyReport {
 ///
 /// 1. `/` を `O_PATH|O_NOFOLLOW` で開き、マウント ID が `report.new_root_mnt_id` と一致することを確かめる
 /// 2. その fd へ `mount_setattr(MOUNT_ATTR_RDONLY)` を非再帰で足す。`MS_REMOUNT|MS_BIND` ではなく属性の
-///    追加だけにするのは、`nodev`（#1676）を言い直さずに済み、user namespace 内でロックされた
+///    追加だけにするのは、`nodev`を言い直さずに済み、user namespace 内でロックされた
 ///    `nosuid`/`nodev`/`noexec` を落とそうとして `EPERM` になる事態を避けるため（rootless でも成り立つ）
 /// 3. `fstatfs(2)` で `ST_RDONLY` と `ST_NODEV` の両方が立っていることを事後検証する
 ///
@@ -3143,7 +3132,7 @@ fn fd_still_at(dir: &OwnedFd, expected: &Path) -> bool {
 /// 失敗は `stage` の段として返す（proc マウントは `MountProc`、rootfs 切替は `PrepareRootfs`）。
 ///
 /// `cfg(test)` では `tests::DRY_RUN_SHARED` に値があればそれを返す（既定の `None` は実際に読む）。実行環境
-/// （CI の ubuntu は shared）に依らず `rootfs::prepare_rootfs` の bind 以降の経路を照合するため（#1676）。
+/// （CI の ubuntu は shared）に依らず `rootfs::prepare_rootfs` の bind 以降の経路を照合するため。
 fn mount_is_shared(dir: &OwnedFd, stage: IsolationStage) -> Result<bool, ExecError> {
     #[cfg(test)]
     if let Some(shared) = tests::DRY_RUN_SHARED.with(std::cell::Cell::get) {
@@ -3269,7 +3258,7 @@ fn mount_is_shared_in(info: &str, mnt_id: u64) -> Result<bool, ExecError> {
 
 #[cfg(test)]
 mod tests {
-    /// SEC-4・ERR-4・#3294: `IsolationStage::from_token` は `as_str` と往復し、綴り違い（Debug 綴り・空・空白つき）は拒否する。
+    /// SEC-4・ERR-4: `IsolationStage::from_token` は `as_str` と往復し、綴り違い（Debug 綴り・空・空白つき）は拒否する。
     #[test]
     fn sec4_err4_isolation_stage_from_token_round_trips() {
         for stage in IsolationStage::ALL {
@@ -3324,7 +3313,7 @@ mod tests {
         }
     }
 
-    /// SEC-4・ERR-4（#3121）: 監査の `stage` 語彙は `IsolationStage` と一致し、全変種を網羅して一意な `[a-z_]` のトークンになる。
+    /// SEC-4・ERR-4: 監査の `stage` 語彙は `IsolationStage` と一致し、全変種を網羅して一意な `[a-z_]` のトークンになる。
     #[test]
     fn sec4_err4_3121_stage_vocabulary_matches_isolation_stage() {
         let mut seen = std::collections::BTreeSet::new();
@@ -3349,7 +3338,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・ERR-4（#3121）: 違反を記録する公開入口は、返す `ExecError::stage` と同じ段を記録に載せる。
+    /// SEC-4・ERR-4: 違反を記録する公開入口は、返す `ExecError::stage` と同じ段を記録に載せる。
     #[test]
     fn sec4_err4_3121_violation_audits_carry_error_stage() {
         use crate::audit_log::mount::tests::VecSink;
@@ -3375,7 +3364,7 @@ mod tests {
         }
     }
 
-    /// CORE-5・SEC-1（#2767）: `/` のマウント ID が pivot の結果と食い違えば、属性を足す前に拒否する。
+    /// CORE-5・SEC-1: `/` のマウント ID が pivot の結果と食い違えば、属性を足す前に拒否する。
     #[test]
     fn core5_sec1_make_root_read_only_rejects_foreign_root_before_syscall() {
         let root = sys::open_dir_path_nofollow(None, c"/").expect("open /");
@@ -3388,7 +3377,7 @@ mod tests {
         assert!(ROOT_READ_ONLY_CALLS.with(|c| c.borrow().is_empty()));
     }
 
-    /// CORE-5・SEC-1（#2767）: 一致すれば `mount_setattr` を属性の追加のみ（`attr_clr=0`・非再帰）で 1 回だけ呼ぶ。
+    /// CORE-5・SEC-1: 一致すれば `mount_setattr` を属性の追加のみ（`attr_clr=0`・非再帰）で 1 回だけ呼ぶ。
     #[test]
     fn core5_sec1_make_root_read_only_adds_the_attribute_once() {
         let root = sys::open_dir_path_nofollow(None, c"/").expect("open /");
@@ -3402,7 +3391,7 @@ mod tests {
         assert_eq!((attr_set, attr_clr), (1, 0));
     }
 
-    /// SEC-1（#2767）: 事後検証は `ST_VALID`・`ST_RDONLY`・`ST_NODEV` の全部を要求する（fail-closed）。
+    /// SEC-1: 事後検証は `ST_VALID`・`ST_RDONLY`・`ST_NODEV` の全部を要求する（fail-closed）。
     #[test]
     fn sec1_root_read_only_flags_require_rdonly_and_nodev() {
         const VALID: i64 = 0x20;
@@ -3425,7 +3414,7 @@ mod tests {
         assert_eq!(invalid.code, ErrorCode::Internal);
     }
 
-    /// SEC-5・CORE-3（#2674）: 参加した user namespace の写像は、計画の期待値と完全一致するときだけ受ける。
+    /// SEC-5・CORE-3: 参加した user namespace の写像は、計画の期待値と完全一致するときだけ受ける。
     #[test]
     fn sec5_joined_id_maps_must_match_the_plan_exactly() {
         let single = |host| IdMapping {
@@ -3493,7 +3482,7 @@ mod tests {
         )
     }
 
-    /// CORE-6・REPAIR-5(#2546): 成功経路の待ちが失敗しても、子を kill して回収する(ゾンビを残さない)。
+    /// CORE-6・REPAIR-5: 成功経路の待ちが失敗しても、子を kill して回収する(ゾンビを残さない)。
     #[test]
     #[allow(clippy::zombie_processes)]
     fn core6_repair5_reap_after_handshake_kills_when_wait_fails() {
@@ -3535,7 +3524,7 @@ mod tests {
         assert!(!std::path::Path::new(&format!("/proc/{}", holder_pid)).exists());
     }
 
-    /// CORE-6・REPAIR-5(#2546): 待ちが成功する子は kill されない(終了コードがそのまま残る)。
+    /// CORE-6・REPAIR-5: 待ちが成功する子は kill されない(終了コードがそのまま残る)。
     #[test]
     fn core6_repair5_reap_after_handshake_leaves_clean_exit() {
         let mut p = std::process::Command::new("true").spawn().unwrap();
@@ -3548,8 +3537,8 @@ mod tests {
         let _ = p.try_wait();
     }
 
-    /// CORE-6・SEC-5・SEC-1(#2374): non-dumpable の呼び出し元に対する公開 API は、拒否もせず dumpable にも
-    /// しない(写像の対象を holder に分けたため。#2243 の「non-dumpable なら fork 前に拒否」は前提が変わって不要)。
+    /// CORE-6・SEC-5・SEC-1: non-dumpable の呼び出し元に対する公開 API は、拒否もせず dumpable にも
+    /// しない(写像の対象を holder に分けたため。「non-dumpable なら fork 前に拒否」は不要)。
     /// 環境(AppArmor 等)で分離自体が失敗しても、呼び出しの後に non-dumpable のままで、失敗理由が
     /// 「non-dumpable」でないことを確かめる(成功時の挙動は結合試験 `unshare_isolation` が具体値で照合する)。
     /// `PR_SET_DUMPABLE` はプロセス単位でテストの他の試験に残るため、自分自身を再実行した使い捨てプロセスの中で確かめる。
@@ -3697,7 +3686,7 @@ mod tests {
         }
     }
 
-    /// 監査 P1-1: Pid あり・Mount なしは両経路とも拒否し、Mount を加えれば通る。
+    /// Pid あり・Mount なしは両経路とも拒否し、Mount を加えれば通る。
     #[test]
     fn core1_plan_rejects_pid_without_mount() {
         let pid_only = NamespaceSet::empty()
@@ -3718,7 +3707,7 @@ mod tests {
         assert!(plan_rootful_for(&cfg(pid_only.with(Namespace::Mount), None), 0).is_ok());
     }
 
-    /// SEC-5（監査 P2-4）: 拒否文言は弱い分離ではなく subuid / subgid 写像へ案内する。
+    /// SEC-5: 拒否文言は弱い分離ではなく subuid / subgid 写像へ案内する。
     #[test]
     fn sec5_rejection_message_points_to_subordinate_ids() {
         let err = plan_for(&cfg(NamespaceSet::all(), None), 0, 0).unwrap_err();
@@ -3755,7 +3744,7 @@ mod tests {
         );
     }
 
-    /// Codex P0: 既定経路は User を含まない構成を拒否する（root でも非 root でも）。
+    /// 既定経路は User を含まない構成を拒否する（root でも非 root でも）。
     #[test]
     fn default_plan_requires_user_namespace() {
         let no_user = NamespaceSet::empty()
@@ -3774,7 +3763,7 @@ mod tests {
         }
     }
 
-    /// Codex P0: rootful 経路は euid が 0 でなければ拒否する。
+    /// rootful 経路は euid が 0 でなければ拒否する。
     #[test]
     fn rootful_plan_requires_euid_zero() {
         let rootful = NamespaceSet::empty()
@@ -3788,7 +3777,7 @@ mod tests {
         }
     }
 
-    /// Codex P0: rootful 経路は User を含められない（euid 0 でも拒否）。
+    /// rootful 経路は User を含められない（euid 0 でも拒否）。
     #[test]
     fn rootful_plan_rejects_user_namespace() {
         let err = plan_rootful_for(&cfg(NamespaceSet::all(), None), 0).unwrap_err();
@@ -3815,7 +3804,7 @@ mod tests {
         );
     }
 
-    /// OCI-4・CRI-2（#2669）: `/` の伝播は既定が private で、`rslave` の bind を求める起動だけ slave にできる。
+    /// OCI-4・CRI-2: `/` の伝播は既定が private で、`rslave` の bind を求める起動だけ slave にできる。
     #[test]
     fn oci4_plan_root_propagation_defaults_to_private_and_opts_into_slave() {
         let p = plan_for(&cfg(NamespaceSet::all(), None), 4242, 4242).unwrap();
@@ -3839,7 +3828,7 @@ mod tests {
         PidNsIdentity::from_parts(NSFS_DEV, ino)
     }
 
-    /// 再監査 P2-2・P2-3: establish の前提（PID 1・NSpid 末尾 1・入れ子・シングルスレッド）。
+    /// establish の前提（PID 1・NSpid 末尾 1・入れ子・シングルスレッド）。
     #[test]
     fn establish_preconditions() {
         const NESTED: u64 = 4_026_532_001;
@@ -3849,7 +3838,7 @@ mod tests {
             Ok(())
         );
         // PID namespace 内でマウントした procfs を見ていて NSpid が 1 段でも、初期 PID
-        // namespace でなければ受け付ける（NSpid の要素数に依存しない。Codex 指摘）。
+        // namespace でなければ受け付ける（NSpid の要素数に依存しない）。
         assert_eq!(
             check_establish_preconditions(1, "NSpid:\t1\nThreads:\t1\n", pid_ns(NESTED), own),
             Ok(())
@@ -3891,7 +3880,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・CORE-3・SEC-1・SEC-5・#4812: pod の pid ns へ参加した init は PID 1 でなくても、素性が launch で固定した
+    /// CRI-2・CORE-3・SEC-1・SEC-5: pod の pid ns へ参加した init は PID 1 でなくても、素性が launch で固定した
     /// ものと一致すれば通る。素性の不一致・初期 pid ns・複数スレッドはそれぞれ固定の理由で拒否する。
     #[test]
     fn cri2_core3_4812_joined_pid_ns_init_preconditions() {
@@ -3954,7 +3943,7 @@ mod tests {
     }
 
     /// errno 写像の具体値。`Unsupported` に写らない `ENOSYS`（新マウント API 以外）は `Internal` のまま、
-    /// `MultiThreaded` は `FailedPrecondition`（`errno_to_code` の doc の写像。#1690 第 2 回監査 P3-6・REPAIR-12）。
+    /// `MultiThreaded` は `FailedPrecondition`（`errno_to_code` の doc の写像。REPAIR-12）。
     #[test]
     fn errno_maps_to_error_code() {
         assert_eq!(
@@ -3994,8 +3983,8 @@ mod tests {
     }
 
     /// [`DRY_RUN_SHARED`] の差し込み値を保持するガード。スコープを抜けると（panic で巻き戻る場合も）
-    /// 必ず `None` へ戻し、同じテストスレッドの後続テストへ差し込み値を残さない（#1690 第 2 回監査 P3-7・
-    /// REPAIR-12）。`rootfs::tests::prepare_with_shared` が使う。
+    /// 必ず `None` へ戻し、同じテストスレッドの後続テストへ差し込み値を残さない（REPAIR-12）。
+    /// `rootfs::tests::prepare_with_shared` が使う。
     #[must_use = "the override is cleared when the guard is dropped"]
     pub(super) struct SharedOverride(());
 
@@ -4011,7 +4000,7 @@ mod tests {
         SharedOverride(())
     }
 
-    /// REPAIR-12・CORE-1（#1690 第 2 回監査 P3-7・#1676）: 差し込み値はガードの drop で戻る。正常に
+    /// REPAIR-12・CORE-1: 差し込み値はガードの drop で戻る。正常に
     /// スコープを抜けた場合も、panic で巻き戻った場合も `None` になる（後続テストへ漏れない）。
     #[test]
     fn repair12_shared_override_is_cleared_on_drop_and_panic() {
@@ -4037,7 +4026,7 @@ mod tests {
         DRY_RUN_MOUNTS.with(|m| std::mem::take(&mut *m.borrow_mut()))
     }
 
-    /// dry-run の記録を消費せずに件数だけ返す（`rootfs` の nodev の順序照合用。#1676）。
+    /// dry-run の記録を消費せずに件数だけ返す（`rootfs` の nodev の順序照合用）。
     pub(super) fn peek_dry_run_mounts_len() -> usize {
         DRY_RUN_MOUNTS.with(|m| m.borrow().len())
     }
@@ -4079,7 +4068,7 @@ mod tests {
         }
     }
 
-    /// CORE-1（Codex P0）: 証跡の再検証は PID 1・mount ns・PID ns のすべての一致を要求する。
+    /// CORE-1: 証跡の再検証は PID 1・mount ns・PID ns のすべての一致を要求する。
     #[test]
     fn check_evidence_requires_pid1_and_both_namespaces() {
         let e = evidence("mnt:[10]", "pid:[20]");
@@ -4102,7 +4091,7 @@ mod tests {
         );
     }
 
-    /// CRI-2・SEC-1・#4812: 参加した init の証跡は PID 1 を求めず、現在の素性が固定した pod の pid ns と一致することと、
+    /// CRI-2・SEC-1: 参加した init の証跡は PID 1 を求めず、現在の素性が固定した pod の pid ns と一致することと、
     /// mount ns・PID ns のリンクの一致を求める。
     #[test]
     fn cri2_sec1_4812_joined_evidence_checks_pinned_identity() {
@@ -4123,7 +4112,7 @@ mod tests {
         );
     }
 
-    /// CORE-1（Codex P0・監査 P1-1）: unshare の前後で mount ns が変わらなければ拒否する。
+    /// CORE-1: unshare の前後で mount ns が変わらなければ拒否する。
     #[test]
     fn check_fresh_mount_ns_rejects_unchanged_namespace() {
         assert_eq!(check_fresh_mount_ns("mnt:[1]", "mnt:[2]"), Ok(()));
@@ -4152,7 +4141,7 @@ mod tests {
         assert_eq!(take_dry_run_mounts(), Vec::<String>::new());
     }
 
-    /// 初期 user namespace の inode の具体値（`include/uapi/linux/nsfs.h`。#1913・SEC-5）。
+    /// 初期 user namespace の inode の具体値（`include/uapi/linux/nsfs.h`。SEC-5）。
     #[test]
     fn user_ns_init_ino_is_reserved_value() {
         assert_eq!(USER_NS_INIT_INO, 4_026_531_837);
@@ -4209,7 +4198,7 @@ mod tests {
     /// `TMPDIR` に symlink があると rootfs の正規化検査が先に失敗して各ケースが意図と
     /// 違う理由で通るため、正規化したパスを起点にする。
     ///
-    /// 根は排他作成した `ScratchDir` の子にする（pid だけの名前を先に消す旧方式の置き換え。#3434・REPAIR-12）。
+    /// 根は排他作成した `ScratchDir` の子にする（REPAIR-12）。
     /// `Drop` は権限を戻してから消し、その後 guard が親を消す。
     struct TempTree {
         base: std::path::PathBuf,
@@ -4286,7 +4275,7 @@ mod tests {
         );
     }
 
-    /// CORE-1（Cursor Bugbot 指摘の回帰）: rootfs の祖先に実行権限のみ（読み取り不可）の
+    /// CORE-1: rootfs の祖先に実行権限のみ（読み取り不可）の
     /// ディレクトリがあっても、マウント先まで辿って fd を固定できる。mount(2) を呼ばない
     /// 走査部だけを検証する（root で実行されてもホストにマウントしないため）。root では DAC を
     /// 迂回するため判別力はないが失敗もしない。
@@ -4448,8 +4437,7 @@ mod tests {
         );
     }
 
-    /// ERR-4・REPAIR-4・#3209: `ExecError` の `Display` は段を `IsolationStage::as_str` の語彙で出す
-    /// （旧: `{:?}` の CamelCase）。
+    /// ERR-4・REPAIR-4: `ExecError` の `Display` は段を `IsolationStage::as_str` の語彙で出す。
     #[test]
     fn err4_3209_exec_error_display_uses_as_str_vocabulary() {
         let e = ExecError::new(ErrorCode::NotFound, IsolationStage::MountReadonlyPaths, "x");
@@ -4643,7 +4631,7 @@ mod tests {
         }
     }
 
-    /// Codex P0（rootfs の検証後の差し替え）: rootfs 自体・祖先の symlink や非ディレクトリは
+    /// rootfs の検証後の差し替え: rootfs 自体・祖先の symlink や非ディレクトリは
     /// rootfs を fd で固定する段で拒否し、対象は rootfs のパスになる。rootfs より下の拒否とは
     /// 理由コードで区別する。
     #[test]
@@ -4680,7 +4668,7 @@ mod tests {
         );
     }
 
-    /// Codex P0（固定後のマウント先の移動）: fd の現在の位置が target と一致するときだけ
+    /// 固定後のマウント先の移動: fd の現在の位置が target と一致するときだけ
     /// 真で、改名・移動・削除の後は偽になる。
     #[test]
     fn fd_still_at_detects_moved_or_removed_target() {
@@ -4692,7 +4680,7 @@ mod tests {
         let fd = open_dir_beneath(&root, &[OsStr::new("proc")]).unwrap();
         assert!(fd_still_at(&fd, &proc));
         // `.` を含む表記でも同じ位置と判定する（`Path::components` は先頭以外の `.` を
-        // 正規化で取り除くため、絶対パスでは `.` による誤検出はない。Cursor Bugbot 指摘の確認）。
+        // 正規化で取り除くため、絶対パスでは `.` による誤検出はない）。
         assert!(fd_still_at(&fd, &root.join("./proc/.")));
         assert!(fd_still_at(&fd, &t.base.join("./root/./proc")));
         // rootfs の外へ移動。
@@ -4857,8 +4845,8 @@ mod tests {
         );
     }
 
-    /// CORE-3（TASK-32.4）・ERR-4（#4766）: cgroup 参加の失敗は `code` を保ち、段は `CgroupJoin`、
-    /// message に cgroup 側の段名を `CgroupStep::as_str` の語彙で含む（旧: Debug の CamelCase）。
+    /// CORE-3（TASK-32.4）・ERR-4: cgroup 参加の失敗は `code` を保ち、段は `CgroupJoin`、
+    /// message に cgroup 側の段名を `CgroupStep::as_str` の語彙で含む。
     #[test]
     fn core3_task32_4_exec_error_from_cgroup_keeps_code_and_names_stage() {
         use crate::cgroups::{CgroupError, CgroupStep};

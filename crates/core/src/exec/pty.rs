@@ -1,8 +1,8 @@
-//! exec の pty（擬似端末）の割り当て・resize・master の受け渡し（SUP-6・SEC-1・CRI-6・TASK-63.2・#3758）。
+//! exec の pty（擬似端末）の割り当て・resize・master の受け渡し（SUP-6・SEC-1・CRI-6・TASK-63.2）。
 //!
 //! # 役割・呼び出し文脈
 //! CRI の Exec（`tty=true`）で、コンテナ内のコマンドへ slave を制御端末として付け、master を呼び出し側
-//! （最終的には helper 経由で plugin-cri。#3759〜#3761）へ返すための型と手順を持つ。`unsafe` は持たず、
+//! （最終的には helper 経由で plugin-cri）へ返すための型と手順を持つ。`unsafe` は持たず、
 //! `crate::sys` の薄いラッパー（`open_rdwr_noctty_at`・`pty_unlock_and_index`・`set_window_size` 等）だけを使う。
 //!
 //! - [`ExecReady::allocate_pty`](super::ExecReady::allocate_pty)（`reapply.rs`）が、コマンドと同じ権利
@@ -28,13 +28,12 @@
 //! - `TIOCSTI` で入力を注入できるのは、コンテナ自身の pty の入力キューだけ（ホストの端末は届かない。
 //!   `legacy_tiocsti` の前提 (2)(3) は維持される）
 //!
-//! # 未実装（REPAIR-3）
+//! # 結線（REPAIR-3）
 //! supervisor 側の結線（`ExecLaunchIo::pty`・stream-exec helper の `--tty`・`ExecPtyReceiver::try_receive` の刻みでの
-//! 非ブロッキング受信。#4416）は実装済みで、plugin-cri の能力フラグ・`without_tty` の撤去も #4417 で実装済み。
-//! plugin-cri の resize の転送は #3761 で実装済み、実コンテナ（Landlock・seccomp の下）での実機確認は #3762、
-//! launch の init の `/dev/console` への bind は `bind_console`（#4071）が行う（exec は `/dev/console` を触らない）。
+//! 非ブロッキング受信）と、plugin-cri の能力フラグ・resize の転送は実装済み。実コンテナ（Landlock・seccomp の下）での
+//! 実機確認は #3762。launch の init の `/dev/console` への bind は `bind_console` が行う（exec は `/dev/console` を触らない）。
 //!
-//! # launch の init の pty(CRI-6・SEC-1・CORE-5・OCI-4・CORE-2・#4070・#4071)
+//! # launch の init の pty(CRI-6・SEC-1・CORE-5・OCI-4・CORE-2)
 //! 端末つき起動では、PID 1 が pivot 後の照合済みの `/` を起点に(`process.rs` の `attach_init_console`。ステージ列の
 //! **前**。bind の `open_tree(2)`・`move_mount(2)` は既定の seccomp の拒否集合に入り、`CAP_SYS_ADMIN` も要るため、
 //! runc の `setupConsole`・`mountConsole` と同じ位置)[`allocate_in_root`] で pty を割り当て、slave を
@@ -66,7 +65,7 @@ const STAGE: IsolationStage = IsolationStage::Exec;
 /// 端末サイズ（行・列）。ピクセル寸法は常に 0（CRI の ResizeEvent に無い）。
 ///
 /// CRI の ResizeEvent の `uint16` に合わせた型で、`TIOCSWINSZ` へそのまま渡せる。0 行・0 列も表現できる
-/// （カーネルは 0 を受け付ける。呼び出し側が意味のない値を弾くかは #3761 で決める）。
+/// （カーネルは 0 を受け付ける。意味のない値を弾くかは呼び出し側の判断）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowSize {
     rows: u16,
@@ -251,7 +250,7 @@ pub(crate) fn allocate_in_root(
     Ok((master, PtySlave(slave)))
 }
 
-/// 端末つき起動の init の slave を、pivot 後の `/dev/console` へ bind する(OCI-4・CORE-2・CRI-6・SEC-1・#4071)。
+/// 端末つき起動の init の slave を、pivot 後の `/dev/console` へ bind する(OCI-4・CORE-2・CRI-6・SEC-1)。
 ///
 /// OCI runtime-spec の Default Devices は、`process.terminal: true` のとき pty の slave を `/dev/console` に bind
 /// mount すると定める。呼び出しは `process.rs` の pre-pivot の `Console` 段で、pivot 後・ステージ列(seccomp・
@@ -376,8 +375,7 @@ pub fn open_host_pty_for_test(size: WindowSize) -> Result<(PtyMaster, PtySlave),
     let dev = sys::open_dir_path_nofollow(None, c"/dev")
         .map_err(|e| ExecError::from_sys(e, STAGE, "openat(/dev)"))?;
     // ホストによっては `/dev/ptmx` が `pts/ptmx` への symlink のため、試験専用の入口では symlink を辿って開き、
-    // 開いた実体が文字デバイス `5:2` であることを fstat で検証する（本番の `allocate_in_root` は `O_NOFOLLOW`
-    // のまま。#3758）。
+    // 開いた実体が文字デバイス `5:2` であることを fstat で検証する（本番の `allocate_in_root` は `O_NOFOLLOW`のまま）。
     let master: OwnedFd = {
         use std::os::unix::fs::OpenOptionsExt as _;
         // `O_NOCTTY`（Linux の x86_64・aarch64 とも 0o400）で制御端末を取得しない。`O_CLOEXEC` は std が付ける。
@@ -413,7 +411,7 @@ pub fn open_host_pty_for_test(size: WindowSize) -> Result<(PtyMaster, PtySlave),
 }
 
 /// 試験専用: fd の端末サイズ（`TIOCGWINSZ`）を読む。コンテナ内の試験コマンドが `stty size` の代わりに使う
-/// （最小 rootfs に `stty` が無いため。#4416）。`exec-test-support` feature の下だけに存在する。
+/// （最小 rootfs に `stty` が無いため）。`exec-test-support` feature の下だけに存在する。
 #[cfg(any(test, feature = "exec-test-support"))]
 #[doc(hidden)]
 pub fn terminal_window_size_for_test(fd: BorrowedFd<'_>) -> Result<WindowSize, ExecError> {
@@ -478,7 +476,7 @@ impl ExecPtyReceiver {
         self.0.as_raw_fd()
     }
 
-    /// 届いていれば 1 通を **待たずに** 受信・検証する（届いていなければ `None`。SUP-6・SEC-1・REPAIR-5・#4416）。
+    /// 届いていれば 1 通を **待たずに** 受信・検証する（届いていなければ `None`。SUP-6・SEC-1・REPAIR-5）。
     ///
     /// supervisor の応答者（seccomp の USER_NOTIF）を回すループの刻みから呼ぶための非ブロッキング版。ブロッキングの
     /// [`Self::receive`] で待つと、worker の `allocate_pty` 中の syscall が通知に掛かったとき、応答者が回れず期限まで
@@ -622,7 +620,7 @@ fn classify(
 mod tests {
     use super::*;
 
-    /// SUP-6・SEC-1（#3758）: UNIX98 slave の番号は major 136 固定・minor は index そのままで、範囲外は拒否する。
+    /// SUP-6・SEC-1: UNIX98 slave の番号は major 136 固定・minor は index そのままで、範囲外は拒否する。
     #[test]
     fn sup6_3758_slave_rdev_follows_unix98_numbering() {
         assert_eq!(slave_rdev(0), Some(sys::makedev(136, 0)));
@@ -636,7 +634,7 @@ mod tests {
         assert_eq!(slave_rdev(1 << 20), None);
     }
 
-    /// SEC-1（#3758）: master でない fd（通常ファイル・`/dev/null`）は `from_received` が `InvalidArgument` で拒否する。
+    /// SEC-1: master でない fd（通常ファイル・`/dev/null`）は `from_received` が `InvalidArgument` で拒否する。
     #[test]
     fn sec1_3758_from_received_rejects_non_master() {
         for path in ["/proc/self/status", "/dev/null"] {
@@ -646,7 +644,7 @@ mod tests {
         }
     }
 
-    /// SEC-1（#3758）: devpts でないディレクトリを根にした割り当ては `FailedPrecondition` で拒否する。
+    /// SEC-1: devpts でないディレクトリを根にした割り当ては `FailedPrecondition` で拒否する。
     #[test]
     fn sec1_3758_allocate_in_root_rejects_non_devpts_pts() {
         let dir = std::env::temp_dir().join(format!("fandhe-pty-{}", std::process::id()));
@@ -662,7 +660,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::FailedPrecondition);
     }
 
-    /// SEC-1（#3758）: `dev` が無い根は `NotFound` 系の失敗になり、割り当てない。
+    /// SEC-1: `dev` が無い根は `NotFound` 系の失敗になり、割り当てない。
     #[test]
     fn sec1_3758_allocate_in_root_without_dev_fails() {
         let dir = std::env::temp_dir().join(format!("fandhe-pty-nodev-{}", std::process::id()));
@@ -677,7 +675,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// SUP-6（#3758）: `WindowSize` の getter。
+    /// SUP-6: `WindowSize` の getter。
     #[test]
     fn sup6_3758_window_size_getters() {
         let s = WindowSize::new(37, 91);

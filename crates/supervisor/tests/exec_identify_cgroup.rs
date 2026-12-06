@@ -1,49 +1,31 @@
 //! 実 cgroup に対する `identify_pid1`（既定ビルドの公開入口）の成功経路と拒否経路の結合試験
 //! （SUP-6・SEC-1・CORE-3・OCI-6・TASK-163 追補・#1464・REPAIR-12）。
 //!
-//! `exec_setns_join`（非特権・CI 実行）は、コンテナ用の cgroup を作れないため、期待 cgroup パスを呼び出し側が
-//! 渡す試験専用の入口 `identify_pid1_in` を使う。本番の `identify_pid1` は、状態記録の配置（委譲スコープ +
-//! instance）から期待パス `<scope>/fc-<id>@<instance>` を core 側で導いて照合する（pid 再利用対策。SEC-1）。
-//! 本試験はその成功経路を、実 `DelegatedCgroup::prepare` が作った実 cgroup と実 `FileStateStore` の記録で通す
-//! （`exec-test-support` の入口は使わない。既定の公開 API の照合が目的のため）。具体値で確かめる内容:
+//! 本番の `identify_pid1` は、状態記録の配置（委譲スコープ + instance）から期待パス `<scope>/fc-<id>@<instance>` を
+//! core 側で導いて照合する（pid 再利用対策。SEC-1）。本試験は実 `DelegatedCgroup::prepare` が作った実 cgroup と実
+//! `FileStateStore` の記録でこの公開 API を通す（`exec-test-support` の入口は使わない。`exec_setns_join` は cgroup を
+//! 作れないため期待パスを渡す試験専用の `identify_pid1_in` を使う）。経路は成功と、同じ ID を削除・再作成した別
+//! instance の記録の拒否、特定後に pid1 を別 cgroup へ移した場合の拒否で、各試験の doc を参照。
+//! ストアの読み書きを orchestrator が行い joiner が開かない理由は `record_from_args` の doc を参照。
 //!
-//! - 記録の配置から導いた名前（`fc-<id>@<instance>`）の子 cgroup を作り、pid1 を入れると、`/proc/<pid1>/cgroup` が
-//!   `0::<scope>/fc-<id>@<instance>` と完全一致し、その記録から `identify_pid1` が成功する。続けて
-//!   `enter_namespaces` の後の namespace 識別子が pid1 のものと一致する
-//! - 同じ ID を削除・再作成した別 instance の記録では、pid1 が旧 instance の cgroup に居続けるため、違反
-//!   `exec_target_cgroup_mismatch` で拒否される
-//! - 特定の後に pid1 を別の cgroup へ移すと、参加の直前の再確認により `enter_namespaces` が拒否され、
-//!   何の namespace にも参加しない
-//!
-//! # joiner が状態ストアを直接開かない理由
-//! joiner は pid1 の user namespace へ `nsenter` で先に入る（rootful 相当の同じ user namespace では参加しない
-//! 構成。rootless の user namespace 参加は `exec_setns_join` が照合する。#1462）。その中からは `FileStateStore::open` が通らない（祖先ディレクトリの所有者がホストの root として
-//! 見えず、overflow uid になるため、祖先検証が fail-closed で拒否する）。そのため、ストアの読み書きは orchestrator
-//! （初期 user namespace）が行い、読み戻した配置（scope・instance）と pid を引数で joiner へ渡し、joiner が
-//! `StateRecord` を再構成して `identify_pid1` へ渡す（`tests/exec.rs` の `make_record` と同じ方式）。
-//!
-//! # 単一スレッドの独自 main（harness = false）
-//! `setns(CLONE_NEWNS)` は複数スレッドのプロセスから拒否され、`DelegatedCgroup::prepare` は自プロセスを退避
-//! リーフへ移すため 1 プロセス 1 回しか呼べない。libtest ではなく独自 `main` で動かす。非 Linux では対象外
-//! （OS 非該当であり skip ではない）。
+//! `setns(CLONE_NEWNS)` は複数スレッドのプロセスから拒否され、`DelegatedCgroup::prepare` は自プロセスを退避リーフへ
+//! 移すため 1 プロセス 1 回しか呼べない。単一スレッドの独自 `main`（harness = false）で動かす。非 Linux では対象外。
 //!
 //! # 実機前提テストとしての分離
-//! 非特権ユーザーに委譲された cgroup v2 サブツリー（GitHub ホステッド runner では保証できない）と、非特権
-//! user namespace で `uid_map` を書けるホスト（AppArmor の `kernel.apparmor_restrict_unprivileged_userns=1`
-//! がない環境）・`unshare` / `nsenter`（util-linux）が必要なため、`-- --ignored` 指定時のみ実行する
-//! （AGENTS.md「実機前提テスト」）。`cargo` を経由せず、ビルド済みのバイナリを委譲スコープの中で直接実行する
-//! （root 不要）:
+//! 非特権ユーザーに委譲された cgroup v2 サブツリー・非特権 user namespace で `uid_map` を書けるホスト（AppArmor の
+//! `kernel.apparmor_restrict_unprivileged_userns=1` がない環境）・`unshare` / `nsenter`（util-linux）が要るため、
+//! `-- --ignored` 指定時のみ実行する（AGENTS.md「実機前提テスト」）。`cargo` を経由せず、ビルド済みのバイナリを
+//! 委譲スコープの中で直接実行する（root 不要）:
 //!
 //! ```text
 //! cargo test -p fandhe-container-supervisor --test exec_identify_cgroup --no-run
 //! timeout 120 systemd-run --user --scope -p Delegate=yes <target/debug/deps/exec_identify_cgroup-XXXX> --ignored
 //! ```
 //!
-//! 外側の `timeout` は、試験内の各待機の上限（REPAIR-5）が万一効かない場合の最終的な打ち切り。
-//!
-//! 実行された場合は、環境不備を含むあらゆる失敗を失敗として扱う（検証せずに成功する分岐を持たない）。
-//! 委譲 cgroup の前提欠如は、1 行目が `exec_identify_cgroup: PRECONDITION FAILED (test environment, ...)`
-//! になる（分類元は core の `tests/support/precondition.rs`。#2957・SUP-6・REPAIR-12）。
+//! 外側の `timeout` は、各待機の上限（REPAIR-5）が万一効かない場合の最終的な打ち切り。環境不備を含むあらゆる失敗は
+//! 失敗として扱い（検証せずに成功する分岐を持たない）、委譲 cgroup の前提欠如は 1 行目が
+//! `exec_identify_cgroup: PRECONDITION FAILED (test environment, ...)` になる（分類元は core の
+//! `tests/support/precondition.rs`。#2957・SUP-6・REPAIR-12）。
 
 #[cfg(target_os = "linux")]
 #[path = "../../core/tests/support/precondition.rs"]
@@ -527,6 +509,12 @@ mod linux {
     }
 
     /// joiner の引数（`<flag> <pid1> <scope> <instance> ...`）から Running の記録を再構成する。
+    ///
+    /// joiner は pid1 の user namespace へ `nsenter` で先に入り（rootless の参加は `exec_setns_join` が照合する。#1462）、
+    /// その中からは `FileStateStore::open` が通らない（祖先ディレクトリの所有者が overflow uid になり、祖先検証が
+    /// fail-closed で拒否する）。そのためストアの読み書きは orchestrator（初期 user namespace）が行い、読み戻した配置
+    /// （scope・instance）と pid を引数で joiner へ渡し、joiner が `StateRecord` を再構成して `identify_pid1` へ渡す
+    /// （`tests/exec.rs` の `make_record` と同じ方式）。
     fn record_from_args(args: &[String]) -> (u32, StateRecord) {
         let pid: u32 = args
             .get(2)
@@ -566,6 +554,10 @@ mod linux {
     }
 
     /// 成功経路: 記録から identify_pid1 が成功し、参加後の識別子が pid1 のものと一致する（AC1・AC2）。
+    ///
+    /// 記録の配置から導いた名前（`fc-<id>@<instance>`）の子 cgroup を作って pid1 を入れると、`/proc/<pid1>/cgroup` が
+    /// `0::<scope>/fc-<id>@<instance>` と完全一致し、その記録から `identify_pid1` が成功する。続けて `enter_namespaces` の後の
+    /// namespace 識別子が pid1 のものと一致する。
     pub fn joiner_ok(args: &[String]) {
         let (pid, record) = record_from_args(args);
         let want: Vec<String> = NS_ENTRIES
@@ -595,6 +587,8 @@ mod linux {
     }
 
     /// 別 instance の記録は、旧 instance の cgroup にいる pid1 を違反 `exec_target_cgroup_mismatch` で拒否する（AC3）。
+    ///
+    /// 同じ ID を削除・再作成した別 instance の記録では、pid1 が旧 instance の cgroup に居続けるため拒否される。
     pub fn joiner_recreated(args: &[String]) {
         let (_pid, record) = record_from_args(args);
         let err = identify_pid1(&record).expect_err("a recreated instance must be rejected");
@@ -603,6 +597,9 @@ mod linux {
     }
 
     /// 特定の後に pid1 が別 cgroup へ移されると、`enter_namespaces` が何にも参加せず拒否する（AC4）。
+    ///
+    /// 特定の後に pid1 を別の cgroup へ移すと、参加の直前の再確認により `enter_namespaces` が拒否され、何の namespace にも
+    /// 参加しない。
     pub fn joiner_moved(args: &[String]) {
         let dir = PathBuf::from(args.get(5).expect("handshake dir argument"));
         let (_pid, record) = record_from_args(args);

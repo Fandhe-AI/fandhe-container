@@ -5,51 +5,32 @@
 //! - 親（既定）: `-- --ignored` のときだけ実機シナリオを動かす（それ以外は案内を出して成功。既定のテスト集合に
 //!   実機前提を混ぜないため）。
 //! - コンテナ内のプローブ（`--container-probe`）: 禁止 syscall（`kcmp`）を 1 回呼んで `KCMP_ERRNO=<errno>` と `READY` を出し、約 2 秒待って
-//!   LF なしの末尾 `TAIL_NO_LF` を出し、終了コード 7 で終わる。
-//!   `--term-probe` を足すと SIGTERM のハンドラ（`_exit(43)` のみ）を登録して `READY_TERM` を出し、SIGTERM を待つ（シナリオ D。
-//!   寿命の上限 60 秒を過ぎたら終了コード 8）。PID 1 は `SIG_DFL` のシグナルをカーネルが配送しないため、ハンドラ無しでは SIGTERM が
-//!   黙って捨てられ、寿命切れの終了を「SIGTERM で止まった」と取り違える（REPAIR-3）。
+//!   LF なしの末尾 `TAIL_NO_LF` を出し、終了コード 7 で終わる。`--term-probe` を足すと SIGTERM のハンドラ（`_exit(43)` のみ）を
+//!   登録して `READY_TERM` を出し、SIGTERM を待つ（シナリオ D。`term_probe` の doc）。
 //! - delete の補助役（`--delete-helper --root <root> <id>`）: `systemd-run --user --scope` の委譲 cgroup の中で本番の
 //!   `DelegatedCgroup::detect()` を remover にして core の `delete` を呼び、`DELETE_RESULT <OK|コード>` を 1 行出す
 //!   （端末のセッション scope は root 所有で検出に失敗するため、試験プロセス自身では delete できない）。
 //!
-//! # 照合項目
-//! - シナリオ A の起動直後、PID 1 の `uid_map`・`gid_map` が選択規則（subuid / subgid の自分の行が両方あれば範囲写像、
-//!   無ければ 1 対 1。CORE-6・SEC-5・#2243）どおりであること。成功行の前に `id mapping verified (model=...)` を出す。
-//!   `FANDHE_CONTAINER_TEST_ID_HELPER=1` では範囲写像を必須にする（設定・`uidmap` が無ければ失敗）
-//! - シナリオ A（正常起動 → 監視 → 記録）: bin が `FCSUP1 OK <pid>` を報告し、状態が Running（pid 一致）で、ホストの
-//!   `/proc/<pid>/status` の `NSpid` 末尾が 1。プローブの終了を `monitor` が回収して状態が Stopped（終了コード 7）に
-//!   なり、bin が終了コード 0 で終わり、`/proc/<pid>` が消え、コンテナの出力（`READY`）がログ sink のファイルに残る。
-//!   `@container-logs` と CRI ログ（`--cri-log-path`）の書き手スレッド（`supervisor-logw`）が 2 本稼働中の supervisor に居て、
-//!   LF なしの末尾 `TAIL_NO_LF` が書き手を経て終了時の最終停止で両方のファイルへ 1 行ずつ届く（SUP-7・CRI-2・REPAIR-5・#4946）。
-//!   あわせて seccomp の通知経路を照合する（SEC-4・REPAIR-5・#2025）: プローブが呼んだ `kcmp` が `EPERM`（ログ sink の
-//!   `KCMP_ERRNO=1`）で返り、`<状態ルート>/@audit.log` に seccomp 層の行がちょうど 1 行（syscall 番号・arch・pid=1・コンテナ ID）
-//!   届く。成功行の前に `seccomp denial returned EPERM and left exactly 1 record in @audit.log` を出す
-//! - シナリオ B（起動失敗で何も残らない。A6）: rootfs から `proc/` を除いて pre-pivot 段で失敗させ、報告が ERR・bin の
-//!   終了コードが非 0・状態が Created（pid なし）・作った cgroup が消え・プローブのプロセスが残らないことを照合する
-//! - シナリオ C（restart の再 launch。SUP-3・CORE-1・SUP-7・SEC-4・#2043）: `--restart on-failure:1` でプローブが終了した後、
-//!   常駐スレッドを止めて監視ループのスレッドで直接再 launch する。`restart_count` が 1 に進んで新しい pid で Running に戻り、
-//!   2 回目の終了で Stopped（終了コード 7）・bin の終了コード 0 で終わる。ログ sink に `READY` が 2 回、`@audit.log` に seccomp の
-//!   行がちょうど 2 行届く。書き手は再 launch の前に止まり（`Threads: 1` の確認を通る）、後に再開して、各起動の末尾
-//!   `TAIL_NO_LF` が `@container-logs` と CRI ログのそれぞれにちょうど 2 行届く（#4946）
-//! - シナリオ D（SIGTERM の配送 → Stopped → 停止後の delete。SUP-4・SUP-1・CORE-2・OCI-6・#2392）: Running の間の delete は
-//!   FAILED_PRECONDITION で拒否され記録が残る。プローブの SIGTERM ハンドラ登録を待ってから、CLI `stop` と同じ
-//!   `ControlSignaler::for_stop` 経由で core の `kill`（SIGTERM）を送る。monitor が Stopped を記録し、終了コードは
-//!   ハンドラの 43（寿命切れの 8・`Signaled(15)` の 143・SIGKILL の 137 ではない）。bin は終了コード 0 で終わり、
-//!   プロセスが残らない。その後の delete は補助役（本番の remover）で成功し、状態が消え、2 回目は NOT_FOUND になる
-//! - シナリオ E（ESC-03 を supervisor の `SeccompNotifyHub` 経由で照合。SEC-4・SEC-2・CORE-5・#2482）: コンテナ内のプローブ
-//!   （`--mount-probe`）が core の `escape_probe_mount` で `mount(2)` を 1 回試行する。専用の状態ルートで `kcmp` は呼ばない。
-//!   拒否が `EPERM`（ログ sink の `MOUNT_ERRNO=1`。listener が閉じていれば `ENOSYS`）で返り、`@audit.log` の seccomp 層の行が
-//!   ちょうど 1 行（mount の syscall 番号・arch・pid=1・コンテナ ID）届くことを、コンテナの外で回収した記録で具体値照合する
+//! # シナリオ（各シナリオの照合は各関数の doc）
+//! - A: 正常起動 → 監視 → 記録。uid_map・gid_map の選択規則と seccomp の通知経路（SEC-4）も照合する
+//! - B: 起動失敗で何も残らない（A6）
+//! - C: restart の再 launch（SUP-3・CORE-1・SUP-7・SEC-4・#2043）
+//! - D: SIGTERM の配送 → Stopped → 停止後の delete（SUP-4・SUP-1・CORE-2・OCI-6・#2392）
+//! - E: ESC-03 を supervisor の `SeccompNotifyHub` 経由で照合（SEC-4・SEC-2・CORE-5・#2482）
+//! - F〜H: pod の pid namespace を共有するコンテナの kill-all（CRI-2・SUP-1・SUP-3・SUP-9・CORE-4・#4811）。試験が supervisor の bin の
+//!   `pod-holder` で pod の user・ipc namespace を作り、その中へ `nsenter` した `unshare --pid --fork` で pod の pid namespace
+//!   （PID 1 は `sleep`）を作る。config の `linux.namespaces` の user・ipc は保持役の、pid は `unshare` の `pid_for_children` の
+//!   `/proc/<pid>/ns/*` を path で入れる（cri の `PodNamespacePaths` と同じ形。#4815 の pod-init の代わり）。プローブは孤児になる子
+//!   （`--orphan-child`）を作ってから終わる・止まる
+//! - I: pid namespace の TARGET（CRI-2・CORE-3・SEC-1・SEC-5・#4819）
 //!
 //! # 必要環境
 //! - Linux 6.12 以上（Landlock ABI 6 以上。満たさないと launcher が起動を拒否する。CORE-5）
 //! - 非特権ユーザーでの実行（root では rootful として拒否される。SEC-5）
-//! - `systemd-run --user`（supervisor と、シナリオ D の delete の補助役の両方が使う）
 //! - 非特権 user namespace を許可するホスト（`kernel.apparmor_restrict_unprivileged_userns=0` 等の緩和が要る場合がある）
-//! - `systemd-run --user`（bin を非特権ユーザーに委譲された cgroup v2 の新しいスコープで起動するため。試験プロセスと同じ
-//!   cgroup に他プロセスがいると `DelegatedCgroup::prepare` が失敗する）。包み込みの引数は本番（CLI の `start`）と同じ
-//!   `start_contract::USER_SCOPE_WRAPPER_ARGS` で、CLI 経由で CLI が居残らないことの照合は
+//! - `systemd-run --user`（bin を非特権ユーザーに委譲された cgroup v2 の新しいスコープで起動するため。シナリオ D の delete の
+//!   補助役も使う。試験プロセスと同じ cgroup に他プロセスがいると `DelegatedCgroup::prepare` が失敗する）。包み込みの引数は
+//!   本番（CLI の `start`）と同じ `start_contract::USER_SCOPE_WRAPPER_ARGS` で、CLI 経由で CLI が居残らないことの照合は
 //!   `crates/cli/tests/start_scope_real.rs` が行う（#2081・CORE-3・CORE-4）
 //! - 動的リンクのためホストの共有ライブラリを rootfs へコピーする（ネットワークは不要）
 //!
@@ -68,23 +49,6 @@
 //! captured, seccomp denial recorded once; failed start left no process; restart relaunched on the calling thread with restart_count 1 and both launches captured and audited; SIGTERM
 //! via the control channel recorded Stopped(43) and the stopped container was deleted; ESC-03 mount denied via the
 //! SeccompNotifyHub and recorded once`。
-//! - シナリオ F〜H（pod の pid namespace を共有するコンテナの kill-all。CRI-2・SUP-1・SUP-3・SUP-9・CORE-4・#4811）: 試験が
-//!   supervisor の bin の `pod-holder` で pod の user・ipc namespace を作り、その中へ `nsenter` した `unshare --pid --fork` で pod の
-//!   pid namespace（PID 1 は `sleep`）を作る。config の `linux.namespaces` の user・ipc は保持役の、pid は `unshare` の
-//!   `pid_for_children` の `/proc/<pid>/ns/*` を path で入れる（cri の `PodNamespacePaths` と同じ形。#4815 の pod-init の代わり）。プローブは孤児になる子（`--orphan-child`）を作ってから終わる・止まる。
-//!   - F: 共有では init の自然終了の後に孤児が消え、supervisor の構造化ログ（`@supervisor-logs`）に `pid_shared_kill_all` の `killed` が 1 件出る。
-//!     対照（pid の path なし）は孤児が pid ns ごと消え、`pid_shared_kill_all` の行が出ない
-//!   - G: 共有で制御チャネルの SIGTERM による停止の後に孤児が消える
-//!   - H: 共有でコンテナ cgroup の `cgroup.kill` を書けなくすると（0444）、`--restart on-failure:3` でも再 launch せず
-//!     （`restart_count` 0・Stopped(7)）、bin が非 0 で終わり、孤児が残る（後始末で試験が止める）
-//!
-//! - シナリオ I（pid namespace の TARGET。CRI-2・CORE-3・SEC-1・SEC-5・#4819）: 同じ pod の user・ipc（保持役の path）に join し pid は
-//!   path なしの 2 コンテナを同じ状態ルートに作り、対象 T を起動した後、N を `--pid-target <T>` で起動する（対象の launch pidfd は T の
-//!   supervisor の制御チャネルから受け取る）。N の init が T の pid ns に居て PID 1 でなく、N の記録の `pod_pid_ns` が T の pid ns の
-//!   素性（dev, ino）と一致し、T 自身の記録は `None` のままであることを具体値で照合する。対照として、存在しない対象は `NOT_FOUND`
-//!   （`the pid namespace target does not exist`）、稼働中でない（Created の）対象は `FAILED_PRECONDITION`
-//!   （`the pid namespace target is not running`）の固定文言で報告され、状態は Created のまま pid を持たない。最後に N・T の順に SIGTERM を
-//!   送り、どちらもハンドラの終了コードで Stopped になる。成功行: `supervisor_bin_real: scenario=I ok (pid target: ...)`
 //!
 //! CI（ubuntu-latest）以外の環境・root の分岐の実行と結果の記録は人間担当（#499・#485・#491・#219 のうち該当するもの、または PR）。Linux 限定。
 
@@ -221,7 +185,9 @@ mod linux {
     const HANDLER_WAIT: Duration = Duration::from_secs(30);
 
     /// コンテナ内で動く SIGTERM 用プローブ（シナリオ D）。SIGTERM のハンドラ（`_exit(43)` のみ）を登録してから
-    /// `READY_TERM` を出し、SIGTERM を待つ。`kcmp` は呼ばない（シナリオ A の監査レコード件数を崩さないため）。
+    /// `READY_TERM` を出し、SIGTERM を待つ（寿命の上限 60 秒を過ぎたら終了コード 8）。`kcmp` は呼ばない（シナリオ A の
+    /// 監査レコード件数を崩さないため）。PID 1 は `SIG_DFL` のシグナルをカーネルが配送しないため、ハンドラ無しでは SIGTERM が
+    /// 黙って捨てられ、寿命切れの終了を「SIGTERM で止まった」と取り違える（REPAIR-3）。
     pub fn term_probe() {
         let mut out = std::io::stdout();
         if let Err(e) = fandhe_container_core::exec::exit_on_sigterm_for_test() {
@@ -943,6 +909,19 @@ mod linux {
     }
 
     /// シナリオ A: 起動 → 報告 → 監視 → Stopped の記録。
+    ///
+    /// 照合項目: 起動直後、PID 1 の `uid_map`・`gid_map` が選択規則（subuid / subgid の自分の行が両方あれば範囲写像、無ければ 1 対 1。
+    /// CORE-6・SEC-5・#2243）どおりであること。成功行の前に `id mapping verified (model=...)` を出す。
+    /// `FANDHE_CONTAINER_TEST_ID_HELPER=1` では範囲写像を必須にする（設定・`uidmap` が無ければ失敗）。
+    /// bin が `FCSUP1 OK <pid>` を報告し、状態が Running（pid 一致）で、ホストの `/proc/<pid>/status` の `NSpid` 末尾が 1。
+    /// プローブの終了を `monitor` が回収して状態が Stopped（終了コード 7）になり、bin が終了コード 0 で終わり、`/proc/<pid>` が
+    /// 消え、コンテナの出力（`READY`）がログ sink のファイルに残る。`@container-logs` と CRI ログ（`--cri-log-path`）の書き手
+    /// スレッド（`supervisor-logw`）が 2 本稼働中の supervisor に居て、LF なしの末尾 `TAIL_NO_LF` が書き手を経て終了時の最終停止で
+    /// 両方のファイルへ 1 行ずつ届く（SUP-7・CRI-2・REPAIR-5・#4946）。
+    ///
+    /// あわせて seccomp の通知経路を照合する（SEC-4・REPAIR-5・#2025）: プローブが呼んだ `kcmp` が `EPERM`（ログ sink の
+    /// `KCMP_ERRNO=1`）で返り、`<状態ルート>/@audit.log` に seccomp 層の行がちょうど 1 行（syscall 番号・arch・pid=1・コンテナ ID）
+    /// 届く。成功行の前に `seccomp denial returned EPERM and left exactly 1 record in @audit.log` を出す。
     fn scenario_a_start_monitor_record() {
         let env = Env::new("a", true, Probe::Exit7);
         let id = format!("sba{}", std::process::id());
@@ -1050,7 +1029,10 @@ mod linux {
         }
     }
 
-    /// シナリオ B: pre-pivot 段の失敗で、子を残さず、Created のまま、作った cgroup を消す。
+    /// シナリオ B: pre-pivot 段の失敗で、子を残さず、Created のまま、作った cgroup を消す（A6）。
+    ///
+    /// rootfs から `proc/` を除いて pre-pivot 段で失敗させ、報告が ERR・bin の終了コードが非 0・状態が Created（pid なし）・
+    /// 作った cgroup が消え・プローブのプロセスが残らないことを照合する。
     fn scenario_b_failed_start_leaves_nothing() {
         let env = Env::new("b", false, Probe::Exit7);
         let id = format!("sbb{}", std::process::id());
@@ -1084,7 +1066,8 @@ mod linux {
     /// `--restart on-failure:1` でプローブが終了コード 7 で終わると、supervisor は stderr・制御チャネル・捕捉・seccomp 通知の
     /// 常駐スレッドを止めて監視ループのスレッドで直接再 launch する。`restart_count` が 1 に進み、新しい pid で Running に戻り、
     /// 2 回目の終了(上限)で Stopped(7)・bin の終了コード 0 で終わる。ログ sink に READY が 2 回、`@audit.log` に seccomp の
-    /// 行がちょうど 2 行(各起動の listener がハブへ渡り直っている)届く。
+    /// 行がちょうど 2 行(各起動の listener がハブへ渡り直っている)届く。書き手は再 launch の前に止まり（`Threads: 1` の確認を
+    /// 通る）、後に再開して、各起動の末尾 `TAIL_NO_LF` が `@container-logs` と CRI ログのそれぞれにちょうど 2 行届く（#4946）。
     fn scenario_c_restart_relaunch_succeeds() {
         let env = Env::new("c", true, Probe::Exit7);
         let id = format!("sbc{}", std::process::id());
@@ -1258,6 +1241,12 @@ mod linux {
     }
 
     /// シナリオ D: 制御チャネルの SIGTERM の配送 → monitor が Stopped を記録 → 停止後の delete の成功（SUP-4・#2392）。
+    ///
+    /// SUP-1・CORE-2・OCI-6 も照合する。Running の間の delete は FAILED_PRECONDITION で拒否され記録が残る。プローブの SIGTERM
+    /// ハンドラ登録を待ってから、CLI `stop` と同じ `ControlSignaler::for_stop` 経由で core の `kill`（SIGTERM）を送る。monitor が
+    /// Stopped を記録し、終了コードはハンドラの 43（寿命切れの 8・`Signaled(15)` の 143・SIGKILL の 137 ではない）。bin は終了
+    /// コード 0 で終わり、プロセスが残らない。その後の delete は補助役（本番の remover）で成功し、状態が消え、2 回目は NOT_FOUND に
+    /// なる。
     fn scenario_d_sigterm_stop_delete() {
         let env = Env::new("d", true, Probe::Term);
         let id = format!("sbd{}", std::process::id());
@@ -1552,6 +1541,9 @@ mod linux {
 
     /// シナリオ F: 共有では init の自然終了の後に kill-all が孤児を止める。対照（pid の path なし）は pid ns ごと消え、
     /// kill-all の行が出ない（#4811）。
+    ///
+    /// 共有では supervisor の構造化ログ（`@supervisor-logs`）に `pid_shared_kill_all` の `killed` が 1 件出る。対照は孤児が
+    /// pid ns ごと消え、`pid_shared_kill_all` の行が出ない。
     fn scenario_f_pid_shared_natural_exit() {
         // 対照: pid を共有しない。
         let env = Env::new("f0", true, Probe::Orphan);
@@ -1690,6 +1682,11 @@ mod linux {
 
     /// シナリオ I: pid namespace の TARGET（`--pid-target <ID>`）で、対象コンテナの pid ns へ参加して起動する
     /// （CRI-2・CORE-3・SEC-1・SEC-5・#4819）。
+    ///
+    /// 対象 T を起動した後、N を `--pid-target <T>` で起動する。T 自身の記録の `pod_pid_ns` は `None` のまま。対照の拒否の文言は
+    /// 存在しない対象が `NOT_FOUND`（`the pid namespace target does not exist`）、稼働中でない対象が `FAILED_PRECONDITION`
+    /// （`the pid namespace target is not running`）で、状態は Created のまま pid を持たない。最後に N・T の順に SIGTERM を送り、
+    /// どちらもハンドラの終了コードで Stopped になる。成功行: `supervisor_bin_real: scenario=I ok (pid target: ...)`。
     ///
     /// 同じ pod の user・ipc（保持役の path）に join し pid は path なしの 2 コンテナを同じ状態ルートで作る。対象 T は自分の新しい
     /// pid ns の PID 1、N は `--pid-target T` で T の pid ns へ参加する（対象の launch pidfd は T の supervisor の制御チャネルから受け取る）。
@@ -1887,6 +1884,9 @@ mod linux {
 
     /// シナリオ H: 共有で `cgroup.kill` を書けなくすると kill-all が失敗し、`--restart on-failure:3` でも再 launch しない
     /// （旧い世代の孤児が残る cgroup に新しい init を起動しない。#4811）。
+    ///
+    /// `cgroup.kill` を書けなくする（0444）と、`restart_count` 0・Stopped(7) のまま bin が非 0 で終わり、孤児が残る
+    /// （後始末で試験が止める）。
     fn scenario_h_pid_shared_kill_all_failure() {
         let pod = Pod::new();
         let env = Env::with_pod("h", true, Probe::Orphan, Some(&pod));
@@ -1947,6 +1947,11 @@ mod linux {
     /// シナリオ E: ESC-03 の `mount(2)` 拒否を、本番 supervisor bin の `SeccompNotifyHub` 経由で記録させて照合する
     /// （SEC-4・SEC-2・CORE-5・#2482）。証拠はコンテナの外（この親）が状態ルートの `@audit.log` から回収した記録だけで、
     /// プローブの出力 `MOUNT_ERRNO=1` は攻撃結果の観測にとどめる。
+    ///
+    /// コンテナ内のプローブ（`--mount-probe`）が core の `escape_probe_mount` で `mount(2)` を 1 回試行する（専用の状態ルートで
+    /// `kcmp` は呼ばない）。拒否が `EPERM`（ログ sink の `MOUNT_ERRNO=1`。listener が閉じていれば `ENOSYS`）で返り、`@audit.log` の
+    /// seccomp 層の行がちょうど 1 行（mount の syscall 番号・arch・pid=1・コンテナ ID）届くことを、コンテナの外で回収した記録で
+    /// 具体値照合する。
     fn scenario_e_esc03_mount_via_hub() {
         let env = Env::new("e", true, Probe::Mount);
         let id = format!("sbe{}", std::process::id());

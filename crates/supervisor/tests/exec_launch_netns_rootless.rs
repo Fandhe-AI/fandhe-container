@@ -1,30 +1,25 @@
 //! rootless の稼働中コンテナへの exec が、起動経路（本番 `ProductionLauncher`）で作った network namespace へ参加して
 //! 通ることを照合する実機前提の結合試験（SUP-6・NET-9・CORE-6・SEC-5・REPAIR-12。#3349・#1939・#3198）。
 //!
-//! #1939 で core の rootless 起動経路に netns の作成と exec 直前の同期点（`LaunchNetworkMode::Loopback` /
-//! `Attachable`）が入ったが、稼働中のコンテナへの exec がその netns に参加して動くことを起動経路そのままで確かめる試験が
-//! 無かった。`exec.rs --ignored --rootless` はコンテナ役を `unshare(1)` で手組みするため起動経路の netns を通らず、
-//! root が要る場面と同じファイルで CI でもビルドだけだった。本試験は次の本番の入口だけを通す
-//! （`exec-test-support` の試験専用入口は使わない）。
+//! core の rootless 起動経路は netns の作成と exec 直前の同期点（`LaunchNetworkMode::Loopback` / `Attachable`）を持つ。
+//! `exec.rs --ignored --rootless` はコンテナ役を `unshare(1)` で手組みするため起動経路の netns を通らない。本試験は
+//! 次の本番の入口だけを通す（`exec-test-support` の試験専用入口は使わない）。
 //! - core の `create` → `start`（`ProductionLauncher`。start の前に本番と同じ cgroup の連鎖で配置を記録）
 //! - supervisor の本番 exec 入口 `run_command_with_pidfd`
 //! - Attachable では supervisor の本番の holder 起動 `netns_holder::spawn_netns_holder`（同期点の `NetnsAttachHook` から呼ぶ）
 //!
 //! # 照合項目（具体値）
-//! 4 シナリオ（`loopback` / `attachable` × `single` / `subordinate`）のそれぞれで、次がすべて同じ inode であること。
-//! - exec したコマンドが書いた `/proc/self/ns/net`
-//! - ホストから見た pid1 の `/proc/<pid1>/ns/net` と、pid1 の自己申告
-//! - （Attachable のみ）フックが受け取った net の fd・`HolderReady.identity.net_ino`・ホストから見た holder の
-//!   `/proc/<holder>/ns/net`
-//!
-//! user namespace も同様に exec の値が pid1 のものと一致する（Attachable は holder の識別とも）。陰性対照として、これらは
-//! 試験プロセス自身の netns / userns と異なる（継承ではなく参加した証拠）。Attachable は pid1 の消滅後も holder が同じ
-//! netns を保持し、`stop()` が `Stopped`・終了コード 0 で終わる。
+//! 4 シナリオ（`loopback` / `attachable` × `single` / `subordinate`）のそれぞれで、exec したコマンドが書いた
+//! `/proc/self/ns/net`・ホストから見た pid1 の `/proc/<pid1>/ns/net` と pid1 の自己申告・（Attachable のみ）フックが
+//! 受け取った net の fd・`HolderReady.identity.net_ino`・ホストから見た holder の `/proc/<holder>/ns/net` が、すべて
+//! 同じ inode であること。user namespace も exec の値が pid1 のものと一致する（Attachable は holder の識別とも）。
+//! 陰性対照として、これらは試験プロセス自身の netns / userns と異なる（継承ではなく参加した証拠）。Attachable は
+//! pid1 の消滅後も holder が同じ netns を保持し、`stop()` が `Stopped`・終了コード 0 で終わる。
 //!
 //! # 範囲外（REPAIR-3）
-//! - pasta を含めた起動からの通し確認（`PastaAttachHook`）は `pasta_launch_rootless`（#3331）。ホステッド runner に pasta が無いため、本試験の
-//!   フックは holder の起動だけを行う試験用実装
-//! - restart の再 launch は #2043 で成立したが、この構成での restart は未確認。rootful の Attachable は未実装（#3069）
+//! - pasta を含めた起動からの通し確認（`PastaAttachHook`）は `pasta_launch_rootless`（#3331）。ホステッド runner に
+//!   pasta が無いため、本試験のフックは holder の起動だけを行う試験用実装
+//! - restart の再 launch（#2043）はこの構成では未確認。rootful の Attachable は未実装（#3069）
 //!
 //! # 必要環境
 //! 非 root・非特権 user namespace（AppArmor 緩和）・委譲 cgroup v2・Landlock ABI 6 以上。範囲写像の 2 シナリオは
@@ -35,8 +30,6 @@
 //! cargo test -p fandhe-container-supervisor --test exec_launch_netns_rootless --no-run
 //! FANDHE_CONTAINER_TEST_ID_HELPER=1 USER=$(id -un) systemd-run --user --scope -p Delegate=yes <target/debug/deps/exec_launch_netns_rootless-XXXX> --ignored
 //! ```
-//!
-//! 各シナリオは `DelegatedCgroup::prepare` が自プロセスを退避リーフへ移すため、`systemd-run --user --scope -p Delegate=yes` の子プロセス（`--scenario`）で 1 つずつ実行する。
 //!
 //! 成功時の最終行: `exec_launch_netns_rootless: rootless exec joined the launch-path netns for loopback and attachable verified (root=false)`。
 

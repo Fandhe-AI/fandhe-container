@@ -1,0 +1,458 @@
+//! 起動役の中継の結合試験（WIN-1・ERR-1・ERR-2・REPAIR-5・REPAIR-12。#4674）。
+//!
+//! 本ファイルの試験バイナリが 3 役を兼ねる（`harness = false`）。
+//! - 偽 `wsl.exe`: 自身を `wsl(.exe)` の名前で複製したもの。受けた argv・stdin を写し、指定の終了コードで終わる
+//! - runner: `--relay-runner` で `exec_in_guest_with_program` と `finish` を通し、その終了コードで終わる
+//! - driver: 上の 2 つを子プロセスで起動して具体値で照合する
+//!
+//! 本物の `wsl.exe` は使わない（実機の確認は #4688）。
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
+
+use fandhe_container_platform_windows::instrument::{
+    WinOpKind, WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
+};
+use fandhe_container_platform_windows::wsl2::test_support::exec_in_guest_with_program;
+use fandhe_container_platform_windows::wsl2::{
+    DistroName, MAX_RELAY_TIMEOUT, Wsl2ErrorCode, wsl_exe_path,
+};
+use fandhe_container_plugin_windows::{GUEST_CLI, StderrJsonRecorder, finish};
+
+#[path = "../../core/tests/support/reap.rs"]
+mod reap;
+
+const MARKER: &str = "fake-wsl-called";
+#[cfg(windows)]
+const READY: &str = "hold-ready";
+#[cfg(windows)]
+const HELD: &str = "held.lock";
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let exe = std::env::current_exe().expect("current_exe");
+    match args.get(1).and_then(|a| a.to_str()) {
+        Some("--hold") => hold(&exe),
+        _ if exe.file_stem().is_some_and(|s| s == "wsl") => fake_wsl(&exe, &args[1..]),
+        Some("--relay-runner") => runner(&args[2..]),
+        Some("--resolve") => {
+            match wsl_exe_path() {
+                Ok(p) => println!("path:{}", p.display()),
+                Err(e) => println!("err:{}", e.code().as_str()),
+            }
+            ExitCode::SUCCESS
+        }
+        _ => {
+            driver();
+            println!("relay: all scenarios ok");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// 偽 `wsl.exe`。`-d Ubuntu --exec <GUEST_CLI> <mode> ...` だけを受ける。
+fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
+    let dir = exe.parent().expect("fake dir");
+    fs::write(dir.join(MARKER), b"1").expect("marker");
+    let a: Vec<&str> = args.iter().map(|a| a.to_str().expect("utf-8")).collect();
+    let [d, distro, exec, guest, rest @ ..] = a.as_slice() else {
+        eprintln!("fake: short argv {a:?}");
+        return ExitCode::from(100);
+    };
+    if (*d, *distro, *exec, *guest) != ("-d", "Ubuntu", "--exec", GUEST_CLI) {
+        eprintln!("fake: unexpected prefix {a:?}");
+        return ExitCode::from(101);
+    }
+    match rest {
+        ["echo", items @ ..] => {
+            for i in items {
+                println!("arg:{i}");
+            }
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).expect("stdin");
+            print!("stdin:{input}");
+            ExitCode::SUCCESS
+        }
+        ["exit", n] => ExitCode::from(n.parse::<u8>().expect("exit code")),
+        ["sleep"] => {
+            // 孫は回収しない（Job の回収を観測するため、偽 wsl.exe ごと止められる前提）。
+            let _holder = spawn_holder(exe, dir);
+            std::thread::sleep(Duration::from_secs(60));
+            ExitCode::SUCCESS
+        }
+        _ => ExitCode::from(102),
+    }
+}
+
+/// Windows だけ: 排他で開いたファイルを握り続ける孫を起動し、握ったことを待つ（Job による回収の観測点）。
+#[cfg(windows)]
+fn spawn_holder(exe: &Path, dir: &Path) -> Option<std::process::Child> {
+    let child = Command::new(exe)
+        .arg("--hold")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn holder");
+    let until = Instant::now() + Duration::from_secs(20);
+    while !dir.join(READY).exists() {
+        assert!(Instant::now() < until, "holder did not get ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Some(child)
+}
+
+#[cfg(not(windows))]
+fn spawn_holder(_exe: &Path, _dir: &Path) -> Option<std::process::Child> {
+    None
+}
+
+#[cfg(windows)]
+fn hold(exe: &Path) -> ExitCode {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = exe.parent().expect("dir");
+    let _f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(dir.join(HELD))
+        .expect("open exclusively");
+    fs::write(dir.join(READY), b"1").expect("ready");
+    std::thread::sleep(Duration::from_secs(60));
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(windows))]
+fn hold(_exe: &Path) -> ExitCode {
+    ExitCode::from(103)
+}
+
+/// `--relay-runner <fake> <timeout_ms|max> -- <args...>`
+fn runner(args: &[OsString]) -> ExitCode {
+    let [fake, timeout, sep, rest @ ..] = args else {
+        return ExitCode::from(104);
+    };
+    assert_eq!(sep, "--");
+    let timeout = match timeout.to_str() {
+        Some("max") => MAX_RELAY_TIMEOUT,
+        Some(ms) => Duration::from_millis(ms.parse().expect("ms")),
+        None => panic!("timeout"),
+    };
+    let distro = DistroName::parse("Ubuntu").expect("distro");
+    let r = exec_in_guest_with_program(
+        Path::new(fake),
+        &distro,
+        GUEST_CLI,
+        rest,
+        timeout,
+        &StderrJsonRecorder,
+    );
+    ExitCode::from(finish(r))
+}
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    elapsed: Duration,
+}
+
+fn fake_in(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let dst = dir.join(format!("wsl{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(std::env::current_exe().expect("exe"), &dst).expect("copy fake");
+    dst
+}
+
+/// 子を stdin・stdout・stderr をファイルにして起動し、期限つきで待つ。
+fn run(cmd: &mut Command, root: &Path, tag: &str, stdin: &str) -> Run {
+    let (i, o, e) = (
+        root.join(format!("{tag}.in")),
+        root.join(format!("{tag}.out")),
+        root.join(format!("{tag}.err")),
+    );
+    fs::write(&i, stdin).expect("stdin file");
+    let start = Instant::now();
+    let mut child = cmd
+        .stdin(fs::File::open(&i).expect("open stdin"))
+        .stdout(fs::File::create(&o).expect("stdout"))
+        .stderr(fs::File::create(&e).expect("stderr"))
+        .spawn()
+        .expect("spawn");
+    let status = match reap::wait_within(&mut child, reap::reap_within()) {
+        Ok(s) => s,
+        Err(msg) => {
+            reap::reap_or_report(&mut child, reap::reap_within());
+            panic!("{tag}: {msg}");
+        }
+    };
+    Run {
+        code: status.code(),
+        stdout: fs::read_to_string(&o).expect("read stdout"),
+        stderr: fs::read_to_string(&e).expect("read stderr"),
+        elapsed: start.elapsed(),
+    }
+}
+
+fn runner_cmd(fake: &Path, timeout: &str, args: &[&str]) -> Command {
+    let mut c = Command::new(std::env::current_exe().expect("exe"));
+    c.arg("--relay-runner")
+        .arg(fake)
+        .arg(timeout)
+        .arg("--")
+        .args(args);
+    c
+}
+
+/// 中継 1 回の記録行（REPAIR-4）を取り除いた残りを返す。記録行は種別・結果・数値だけを持つ。
+fn strip_op_line<'a>(stderr: &'a str, outcome: &str) -> &'a str {
+    let head = format!(
+        "{{\"event\":\"win.op\",\"kind\":\"wsl2.guest_relay\",\"outcome\":\"{outcome}\",\"latency_us\":"
+    );
+    let rest = stderr
+        .strip_prefix(&head)
+        .unwrap_or_else(|| panic!("no op line: {stderr}"));
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    assert!(digits > 0, "{stderr}");
+    rest[digits..]
+        .strip_prefix("}\n")
+        .unwrap_or_else(|| panic!("bad op line: {stderr}"))
+}
+
+/// 記録を (種別, 結果) の列で残す記録先。
+#[derive(Default)]
+struct Collect(std::sync::Mutex<Vec<(WinOpKind, WinOpOutcome)>>);
+
+impl WinOpRecorder for Collect {
+    fn record_win_op(&self, s: &WinOpSample) {
+        self.0.lock().expect("lock").push((s.kind(), s.outcome()));
+    }
+
+    fn record_win_warning(&self, _w: &WinWarning) {}
+}
+
+fn line(code: &str, message: &str) -> String {
+    format!("{{\"source\":\"host-launcher\",\"code\":\"{code}\",\"message\":\"{message}\"}}\n")
+}
+
+fn driver() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("relay-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("root");
+    let fake = fake_in(&root, "fake");
+    let root_str = root.to_string_lossy().into_owned();
+
+    // 引数の往復と stdin の継承（WIN-1）。シェルの特殊文字もそのまま届く。
+    let items = [
+        "a\\b",
+        "'x'",
+        "%PATH%",
+        "^&|<>",
+        "--name=web-1",
+        "$HOME",
+        "C:\\tmp",
+    ];
+    let mut args = vec!["echo"];
+    args.extend(items);
+    let r = run(
+        &mut runner_cmd(&fake, "10000", &args),
+        &root,
+        "echo",
+        "hello-stdin\n",
+    );
+    let want: String = items.iter().map(|i| format!("arg:{i}\n")).collect();
+    assert_eq!(
+        (
+            r.code,
+            r.stdout.as_str(),
+            strip_op_line(&r.stderr, "success")
+        ),
+        (Some(0), format!("{want}stdin:hello-stdin\n").as_str(), "")
+    );
+    assert!(!r.stderr.contains("hello") && !r.stderr.contains("%PATH%"));
+    println!("relay: argument round trip ok");
+
+    // ゲストの終了コードの写し（ERR-2）。表の最大の期限でも同じ。0 以外でも中継は成功として記録する。
+    for (code, timeout) in [(0, "10000"), (3, "10000"), (255, "10000"), (3, "max")] {
+        let n = code.to_string();
+        let r = run(
+            &mut runner_cmd(&fake, timeout, &["exit", &n]),
+            &root,
+            &format!("exit{code}"),
+            "",
+        );
+        assert_eq!(
+            (r.code, strip_op_line(&r.stderr, "success")),
+            (Some(code), ""),
+            "exit {code}"
+        );
+    }
+    println!("relay: exit codes 0 3 255 ok");
+
+    // 期限切れは TIMEOUT（7）。Windows では孫が握った排他ファイルが Job の回収で開けるようになる（REPAIR-5）。
+    let r = run(
+        &mut runner_cmd(&fake, "2000", &["sleep"]),
+        &root,
+        "sleep",
+        "",
+    );
+    assert_eq!(r.code, Some(7));
+    assert_eq!(
+        strip_op_line(&r.stderr, "failure"),
+        line(
+            "TIMEOUT",
+            "the WSL2 guest command did not finish before the deadline"
+        )
+    );
+    assert!(
+        r.elapsed < Duration::from_secs(30),
+        "elapsed {:?}",
+        r.elapsed
+    );
+    assert!(!r.stderr.contains(&root_str));
+    #[cfg(windows)]
+    assert_grandchild_reclaimed(fake.parent().expect("dir"));
+    println!("relay: timeout and reclamation ok");
+
+    // NUL・空白・引用符・非 ASCII・空は wsl.exe を起動せずに INVALID_ARGUMENT（2）。
+    let dir = fake.parent().expect("dir");
+    let _ = fs::remove_file(dir.join(MARKER));
+    let distro = DistroName::parse("Ubuntu").expect("distro");
+    let echo = |bad: &OsString| vec![OsString::from("echo"), bad.clone()];
+    let mut cases: Vec<(Vec<OsString>, Duration)> = bad_args()
+        .iter()
+        .map(|b| (echo(b), Duration::from_secs(10)))
+        .collect();
+    // 1 つずつは上限内でも、コマンドライン全体が 32767 字を超える。
+    cases.push((
+        vec![OsString::from("x".repeat(4096)); 8],
+        Duration::from_secs(10),
+    ));
+    // 期限は 1ms〜24 時間。`Instant` に足せない値でも panic しない。
+    let ok = vec![OsString::from("echo")];
+    for t in [
+        Duration::ZERO,
+        MAX_RELAY_TIMEOUT + Duration::from_millis(1),
+        Duration::MAX,
+    ] {
+        cases.push((ok.clone(), t));
+    }
+    for (args, timeout) in &cases {
+        let rec = Collect::default();
+        let e = exec_in_guest_with_program(&fake, &distro, GUEST_CLI, args, *timeout, &rec)
+            .expect_err("rejected");
+        assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument, "{timeout:?}");
+        assert!(!e.message().contains(&root_str));
+        assert_eq!(
+            *rec.0.lock().expect("lock"),
+            vec![(WinOpKind::Wsl2GuestRelay, WinOpOutcome::Failure)]
+        );
+    }
+    assert!(!dir.join(MARKER).exists(), "fake wsl.exe was started");
+    let r = run(
+        Command::new(env!("CARGO_BIN_EXE_fandhe-container-windows-host")).args(["create", "a b"]),
+        &root,
+        "host-bad",
+        "",
+    );
+    assert_eq!(r.code, Some(2));
+    assert_eq!(
+        r.stderr,
+        line(
+            "INVALID_ARGUMENT",
+            "arguments must be non-empty printable ASCII without spaces or double quotes"
+        )
+    );
+    println!("relay: invalid arguments rejected ok");
+
+    // PATH 上の偽 wsl.exe は使わない（WIN-1）。
+    let path_fake = fake_in(&root, "on-path");
+    let path_dir = path_fake.parent().expect("dir").to_path_buf();
+    let r = run(
+        Command::new(std::env::current_exe().expect("exe"))
+            .arg("--resolve")
+            .env("PATH", &path_dir),
+        &root,
+        "resolve",
+        "",
+    );
+    assert_eq!(r.code, Some(0));
+    assert!(!r.stdout.contains(&root_str), "{}", r.stdout);
+    if cfg!(windows) {
+        let ok = r.stdout == "err:NOT_FOUND\n"
+            || r.stdout
+                .to_ascii_lowercase()
+                .ends_with("\\system32\\wsl.exe\n");
+        assert!(ok, "{}", r.stdout);
+    } else {
+        assert_eq!(r.stdout, "err:UNIMPLEMENTED\n");
+    }
+    let r = run(
+        Command::new(env!("CARGO_BIN_EXE_fandhe-container-windows-host"))
+            .arg("list")
+            .env("PATH", &path_dir),
+        &root,
+        "host-path",
+        "",
+    );
+    let precondition = line(
+        "FAILED_PRECONDITION",
+        "wsl.exe is not available. Install WSL with: wsl --install",
+    );
+    let unimplemented = line(
+        "UNIMPLEMENTED",
+        "relay to the WSL2 guest is not available on this host",
+    );
+    let ok = (r.code, &r.stderr) == (Some(8), &unimplemented)
+        || (cfg!(windows) && (r.code, &r.stderr) == (Some(5), &precondition));
+    assert!(ok, "{:?} {}", r.code, r.stderr);
+    assert!(
+        !path_dir.join(MARKER).exists(),
+        "wsl.exe on PATH was started"
+    );
+    println!("relay: wsl.exe on PATH is not used ok");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn bad_args() -> Vec<OsString> {
+    let mut v: Vec<OsString> = ["a b", "a\"b", "\u{3042}", "", "a\tb"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    v.push(OsString::from("a\0b"));
+    v.push(OsString::from("x".repeat(4097)));
+    #[cfg(unix)]
+    v.push(std::os::unix::ffi::OsStringExt::from_vec(vec![b'a', 0xff]));
+    #[cfg(windows)]
+    v.push(std::os::windows::ffi::OsStringExt::from_wide(&[
+        0x61, 0xD800,
+    ]));
+    v
+}
+
+/// 期限内に排他ファイルを開ければ、握っていた孫は Job で終了済み。
+#[cfg(windows)]
+fn assert_grandchild_reclaimed(dir: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let open = fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(dir.join(HELD));
+        if open.is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "grandchild still holds the file: {open:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

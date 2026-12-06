@@ -1,13 +1,115 @@
 //! Windows ホストの起動役 `fandhe-container-windows-host` の補助（plugin 境界の外。PLUG-1・WIN-1・#2230 の D2）。
 //!
-//! 今あるのは platform-windows の計測・警告を stderr へ 1 行 JSON で出す記録先だけ（REPAIR-4・WIN-2）。
-//! - 未実装（REPAIR-3）: ゲスト内の CLI への中継と終了コードの写し（#4674）、共有の準備・解除（#4679）
+//! - 中継: ゲスト内 CLI の固定パス・サブコマンドごとの期限・終了コードの写し（WIN-1・ERR-2・REPAIR-5）
+//! - 記録: platform-windows の計測・警告を stderr へ 1 行 JSON で出す（REPAIR-4・WIN-2）
+//! - 未実装（REPAIR-3）: distro の選択（#4676）、共有の準備・解除（#4679）
 
+use std::ffi::OsString;
 use std::io::Write;
+use std::time::Duration;
 
+use fandhe_container_platform_windows::error::{WinError, WinErrorCode};
 use fandhe_container_platform_windows::instrument::{
     WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
 };
+use fandhe_container_platform_windows::wsl2::MAX_RELAY_TIMEOUT;
+
+/// ゲスト内 CLI の固定の絶対パス（docs/setup/linux.md の配置。WIN-1）。
+pub const GUEST_CLI: &str = "/usr/local/libexec/fandhe-container/fandhe-container";
+
+/// 値を 1 つ取る CLI のグローバルオプション（crates/cli の `parse_global` と揃える）。
+const GLOBAL_WITH_VALUE: [&str; 2] = ["--root", "--pasta-path"];
+
+/// サブコマンドごとの中継の期限（REPAIR-5）。どれも有限。
+///
+/// - `exec`・`logs`・`up`: 対話・追従・長時間のため表の最大 [`MAX_RELAY_TIMEOUT`]（24 時間）
+/// - `image`・`create`: pull を伴いうるため 15 分。`start`・`stop`・`kill`・`delete`: 2 分
+/// - それ以外・不明・サブコマンドなし: 60 秒
+pub fn relay_deadline(args: &[OsString]) -> Duration {
+    let mut it = args.iter();
+    let sub = loop {
+        match it.next().and_then(|a| a.to_str()) {
+            Some(a) if GLOBAL_WITH_VALUE.contains(&a) => {
+                it.next();
+            }
+            Some(a) if a.starts_with("--") => {}
+            other => break other,
+        }
+    };
+    match sub {
+        Some("exec" | "logs" | "up") => MAX_RELAY_TIMEOUT,
+        Some("image" | "create") => Duration::from_secs(15 * 60),
+        Some("start" | "stop" | "kill" | "delete") => Duration::from_secs(120),
+        _ => Duration::from_secs(60),
+    }
+}
+
+/// ERR-2 の終了コード・コード名・固定の英文（ホストのパスや wsl.exe の出力は載せない）。
+fn failure(code: WinErrorCode) -> (u8, &'static str, &'static str) {
+    match code {
+        WinErrorCode::InvalidArgument => (
+            2,
+            "INVALID_ARGUMENT",
+            "arguments must be non-empty printable ASCII without spaces or double quotes",
+        ),
+        WinErrorCode::NotFound | WinErrorCode::FailedPrecondition => (
+            5,
+            "FAILED_PRECONDITION",
+            "wsl.exe is not available. Install WSL with: wsl --install",
+        ),
+        WinErrorCode::PermissionDenied => (6, "PERMISSION_DENIED", "access to wsl.exe was denied"),
+        WinErrorCode::Timeout => (
+            7,
+            "TIMEOUT",
+            "the WSL2 guest command did not finish before the deadline",
+        ),
+        WinErrorCode::Unimplemented => (
+            8,
+            "UNIMPLEMENTED",
+            "relay to the WSL2 guest is not available on this host",
+        ),
+        WinErrorCode::ResourceExhausted => (
+            10,
+            "RESOURCE_EXHAUSTED",
+            "resources to run wsl.exe are exhausted",
+        ),
+        _ => (1, "INTERNAL", "the host launcher failed to run wsl.exe"),
+    }
+}
+
+/// 起動役の失敗を stderr へ 1 行 JSON で出し、終了コードを返す（ERR-2）。
+pub fn fail(code: WinErrorCode) -> u8 {
+    let (exit, name, message) = failure(code);
+    stderr_line(&failure_line(name, message));
+    exit
+}
+
+fn failure_line(code: &str, message: &str) -> String {
+    format!("{{\"source\":\"host-launcher\",\"code\":\"{code}\",\"message\":\"{message}\"}}")
+}
+
+/// 中継の結果を起動役の終了コードへ写す（ERR-2・WIN-1）。
+///
+/// - ゲストの終了コード 0〜255 はそのまま返す
+/// - それ以外（シグナル・範囲外）は `UNAVAILABLE`（9）。エラーは [`fail`] の表で写す
+pub fn finish(result: Result<Option<i32>, WinError>) -> u8 {
+    match result {
+        Ok(Some(code)) => match u8::try_from(code) {
+            Ok(c) => c,
+            Err(_) => unavailable(),
+        },
+        Ok(None) => unavailable(),
+        Err(e) => fail(e.code()),
+    }
+}
+
+fn unavailable() -> u8 {
+    stderr_line(&failure_line(
+        "UNAVAILABLE",
+        "the WSL2 guest exit status could not be relayed",
+    ));
+    9
+}
 
 /// 操作サンプルの JSON 1 行を組み立てる（列挙名・固定文言・数値のみ）。
 pub fn op_line(sample: &WinOpSample) -> String {
@@ -60,6 +162,55 @@ mod tests {
     use fandhe_container_platform_windows::instrument::{WinOpKind, WinWarningCode};
 
     use super::*;
+
+    fn args(a: &[&str]) -> Vec<OsString> {
+        a.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn win1_repair5_4674_relay_deadline_table() {
+        let m = Duration::from_secs;
+        let day = m(24 * 60 * 60);
+        assert_eq!(relay_deadline(&args(&["exec", "c", "sh"])), day);
+        assert_eq!(relay_deadline(&args(&["logs", "c"])), day);
+        assert_eq!(relay_deadline(&args(&["--root", "exec", "up"])), day);
+        assert_eq!(relay_deadline(&args(&["create", "c"])), m(900));
+        assert_eq!(
+            relay_deadline(&args(&["--plugin-path-search", "image", "ls"])),
+            m(900)
+        );
+        assert_eq!(
+            relay_deadline(&args(&["--root", "/r", "kill", "c"])),
+            m(120)
+        );
+        assert_eq!(relay_deadline(&args(&["stop", "c"])), m(120));
+        assert_eq!(relay_deadline(&args(&["list"])), m(60));
+        assert_eq!(relay_deadline(&args(&["unknown"])), m(60));
+        assert_eq!(relay_deadline(&args(&[])), m(60));
+    }
+
+    #[test]
+    fn err2_4674_failure_codes() {
+        let table = [
+            (WinErrorCode::InvalidArgument, 2),
+            (WinErrorCode::NotFound, 5),
+            (WinErrorCode::FailedPrecondition, 5),
+            (WinErrorCode::PermissionDenied, 6),
+            (WinErrorCode::Timeout, 7),
+            (WinErrorCode::Unimplemented, 8),
+            (WinErrorCode::ResourceExhausted, 10),
+            (WinErrorCode::DataLoss, 1),
+            (WinErrorCode::Internal, 1),
+        ];
+        for (code, exit) in table {
+            assert_eq!(failure(code).0, exit, "{code:?}");
+        }
+        assert_eq!(finish(Ok(Some(0))), 0);
+        assert_eq!(finish(Ok(Some(255))), 255);
+        assert_eq!(finish(Ok(Some(256))), 9);
+        assert_eq!(finish(Ok(Some(-1))), 9);
+        assert_eq!(finish(Ok(None)), 9);
+    }
 
     #[test]
     fn task116_3_repair4_recorder_lines_are_stable() {

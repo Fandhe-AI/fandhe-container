@@ -34,8 +34,11 @@ pub use mount::{
     release_virtiofs_launch_with_recorder,
 };
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use crate::instrument::{NoopWinOpRecorder, WinOpKind, WinOpRecorder, record_win_op};
 
 /// 外部プロセス待ちの既定タイムアウト。WSL のコールドスタートを見込んで 10 秒とする（REPAIR-5）。
 pub const DEFAULT_WSL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -219,6 +222,155 @@ pub(crate) fn list_distros_with_program(
     interpret_list(&out)
 }
 
+/// ゲストへ渡す引数 1 つの上限バイト数（WIN-1）。
+pub const MAX_RELAY_ARG_LEN: usize = 4096;
+
+/// ゲストへ渡す引数の個数の上限（WIN-1）。
+pub const MAX_RELAY_ARGS: usize = 256;
+
+/// 中継の期限の上限（REPAIR-5）。長く動くコマンドにもこの有限の期限を付ける。
+pub const MAX_RELAY_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// `CreateProcessW` のコマンドラインの上限（終端の NUL を含む UTF-16 の文字数）。
+const MAX_COMMAND_LINE: usize = 32767;
+
+/// ゲストへ中継する引数を検証し、`&str` の列で返す（WIN-1・ERR-1）。
+///
+/// - 受けるのは空でない ASCII の可視文字（0x21〜0x7E）のうち `"` を除いたものだけ
+/// - 理由: 空白・引用符・非 ASCII は MSVC のコマンドライン往復を実機で確かめるまで fail-closed（#4688）。
+///   NUL も含めて拒否する
+/// - エラー: `INVALID_ARGUMENT`（固定の英文。引数の中身は載せない）
+pub fn validate_relay_args(args: &[OsString]) -> Result<Vec<&str>, Wsl2Error> {
+    if args.len() > MAX_RELAY_ARGS {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "too many arguments for the WSL2 guest",
+        ));
+    }
+    args.iter()
+        .map(|a| {
+            a.to_str().filter(|s| relay_arg_ok(s)).ok_or_else(|| {
+                Wsl2Error::new(
+                    Wsl2ErrorCode::InvalidArgument,
+                    "arguments must be non-empty printable ASCII without spaces or double quotes",
+                )
+            })
+        })
+        .collect()
+}
+
+fn relay_arg_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_RELAY_ARG_LEN
+        && s.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b'"')
+}
+
+/// 起動するコマンドラインの UTF-16 の長さ（終端の NUL を含む）。
+///
+/// std の `Command` が Windows で組む規則（Rust 1.100.0 の `library/std/src/sys/process/windows.rs` の
+/// `make_command_line` と `library/std/src/sys/args/windows.rs` の `append_arg`）と同じに数える。
+/// プログラムは常に引用符で囲み、エスケープしない。
+/// 引数は空か空白・タブを含むときだけ引用符で囲み、`"` は直前の `\` を倍にして `\"` にし、
+/// 囲んだときは末尾の `\` も倍にする。ディストリ名は `"`・`\`・空白を含めるため、一律の見積もりでは足りない。
+fn command_line_len(program: &Path, argv: &[&str]) -> usize {
+    let prog = program.to_string_lossy().encode_utf16().count() + 2;
+    argv.iter()
+        .map(|a| 1 + quoted_arg_len(a))
+        .fold(prog + 1, usize::saturating_add)
+}
+
+fn quoted_arg_len(a: &str) -> usize {
+    let quote = a.is_empty() || a.contains([' ', '\t']);
+    let (mut n, mut backslashes) = (0usize, 0usize);
+    for c in a.chars() {
+        if c == '\\' {
+            backslashes += 1;
+        } else {
+            if c == '"' {
+                n += backslashes + 1;
+            }
+            backslashes = 0;
+        }
+        n += c.len_utf16();
+    }
+    if quote {
+        n += backslashes + 2;
+    }
+    n
+}
+
+/// `wsl.exe -d <distro> --exec <guest_exe> <args...>` を標準入出力の継承で実行する（WIN-1・REPAIR-5）。
+///
+/// - 前提: `guest_exe` はゲストの絶対パス（`/` 始まり・[`validate_relay_args`] と同じ文字）
+/// - 戻り値: ゲスト側の終了コード（`wsl.exe` が返したもの）
+/// - エラー: 引数・コマンドライン長・`timeout`（1ms〜[`MAX_RELAY_TIMEOUT`]）の不正は `INVALID_ARGUMENT`、
+///   期限切れは子孫を回収して `TIMEOUT`
+pub fn exec_in_guest(
+    distro: &DistroName,
+    guest_exe: &str,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<Option<i32>, Wsl2Error> {
+    exec_in_guest_with_recorder(distro, guest_exe, args, timeout, &NoopWinOpRecorder)
+}
+
+/// [`exec_in_guest`] の計装版（結果と所要時間を [`WinOpKind::Wsl2GuestRelay`] として 1 件記録する。REPAIR-4）。
+///
+/// ゲストが 0 以外で終わっても中継は成功として記録する。引数の中身は記録しない。
+pub fn exec_in_guest_with_recorder(
+    distro: &DistroName,
+    guest_exe: &str,
+    args: &[OsString],
+    timeout: Duration,
+    recorder: &dyn WinOpRecorder,
+) -> Result<Option<i32>, Wsl2Error> {
+    relay_recorded(wsl_exe_path(), distro, guest_exe, args, timeout, recorder)
+}
+
+fn relay_recorded(
+    program: Result<PathBuf, Wsl2Error>,
+    distro: &DistroName,
+    guest_exe: &str,
+    args: &[OsString],
+    timeout: Duration,
+    recorder: &dyn WinOpRecorder,
+) -> Result<Option<i32>, Wsl2Error> {
+    record_win_op(recorder, WinOpKind::Wsl2GuestRelay, || {
+        exec_in_guest_with_program(&program?, distro, guest_exe, args, timeout)
+    })
+}
+
+pub(crate) fn exec_in_guest_with_program(
+    program: &Path,
+    distro: &DistroName,
+    guest_exe: &str,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<Option<i32>, Wsl2Error> {
+    if !(MIN_WSL_TIMEOUT..=MAX_RELAY_TIMEOUT).contains(&timeout) {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "relay timeout must be between 1ms and 24h",
+        ));
+    }
+    if !guest_exe.starts_with('/') || !relay_arg_ok(guest_exe) {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "guest executable must be an absolute path",
+        ));
+    }
+    let args = validate_relay_args(args)?;
+    let mut argv = vec!["-d", distro.as_str(), "--exec", guest_exe];
+    argv.extend(args);
+    if command_line_len(program, &argv) > MAX_COMMAND_LINE {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "arguments exceed the Windows command line limit",
+        ));
+    }
+    run::run_inherit(program, &argv, timeout)
+}
+
 /// テスト専用: 実行するプログラムを差し替えて公開 API と同じ処理（起動・出力解析・エラー変換）を行う。
 ///
 /// feature `wsl2-test-support` でのみ公開する（結合試験 `tests/wsl2_detect.rs`・`tests/wsl2_mount.rs` が
@@ -234,6 +386,26 @@ pub mod test_support {
         Wsl2Error, Wsl2Status, WslDistro, WslVersionInfo,
     };
     use crate::wslconfig::VirtiofsState;
+
+    /// `program` を `wsl.exe` とみなす [`super::exec_in_guest_with_recorder`]（結合試験は plugin-windows の
+    /// `tests/relay.rs`）。
+    pub fn exec_in_guest_with_program(
+        program: &Path,
+        distro: &DistroName,
+        guest_exe: &str,
+        args: &[std::ffi::OsString],
+        timeout: Duration,
+        recorder: &dyn crate::instrument::WinOpRecorder,
+    ) -> Result<Option<i32>, Wsl2Error> {
+        super::relay_recorded(
+            Ok(program.to_path_buf()),
+            distro,
+            guest_exe,
+            args,
+            timeout,
+            recorder,
+        )
+    }
 
     /// `program` を `wsl.exe` とみなす [`super::query_version`]。
     pub fn query_version_with_program(
@@ -420,7 +592,7 @@ fn evaluate(version: WslVersionInfo, distros: Vec<WslDistro>) -> Result<Wsl2Stat
 /// `wsl.exe` 実行を防ぐ）。64bit ターゲット前提（32bit プロセスでは WOW64 リダイレクトで
 /// System32 の見え方が変わる）。
 #[cfg(windows)]
-fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
+pub fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
     let Some(dir) = crate::sys::system_directory() else {
         return Err(Wsl2Error::new(
             Wsl2ErrorCode::Internal,
@@ -439,7 +611,7 @@ fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
 
 /// Windows 以外では WSL2 を検出できない（fail-closed）。
 #[cfg(not(windows))]
-fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
+pub fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
     Err(Wsl2Error::new(
         Wsl2ErrorCode::Unimplemented,
         "WSL2 detection is only supported on Windows",
@@ -449,6 +621,56 @@ fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WIN-1・ERR-1: 引用符・バックスラッシュ・空白・空の引数は std のエスケープ後の長さで数える。
+    #[test]
+    fn command_line_len_counts_escapes() {
+        // "p" a\"b c\\\\\" "x y\\" "" ab と NUL
+        let argv = ["a\"b", "c\\\\\"", "x y\\", "", "ab"];
+        assert_eq!(
+            command_line_len(Path::new("p"), &argv),
+            3 + 5 + 8 + 8 + 3 + 3 + 1
+        );
+    }
+
+    /// WIN-1・ERR-1: 32767 字ちょうどは長さで拒否せず、1 字超えると INVALID_ARGUMENT（ディストリ名に `"` を含む）。
+    #[test]
+    fn command_line_limit_boundary_with_escaped_distro() {
+        let program = Path::new("/nonexistent/wsl.exe");
+        let distro = DistroName::parse(&"\"".repeat(MAX_DISTRO_NAME_LEN)).unwrap();
+        // "/nonexistent/wsl.exe"(22) -d(3) \"×128(257) --exec(7) /g(3) NUL(1)
+        let base = 22 + 3 + 257 + 7 + 3 + 1;
+        assert_eq!(
+            command_line_len(program, &["-d", distro.as_str(), "--exec", "/g"]),
+            base
+        );
+        let fill = |total: usize| -> Vec<OsString> {
+            let rem = total - base;
+            let n = rem.div_ceil(MAX_RELAY_ARG_LEN + 1);
+            (0..n)
+                .map(|i| "a".repeat(rem / n - 1 + usize::from(i < rem % n)).into())
+                .collect()
+        };
+        let too_long = "arguments exceed the Windows command line limit";
+        let at = exec_in_guest_with_program(
+            program,
+            &distro,
+            "/g",
+            &fill(MAX_COMMAND_LINE),
+            Duration::from_secs(1),
+        );
+        assert!(!matches!(&at, Err(e) if e.message() == too_long), "{at:?}");
+        let e = exec_in_guest_with_program(
+            program,
+            &distro,
+            "/g",
+            &fill(MAX_COMMAND_LINE + 1),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument);
+        assert_eq!(e.message(), too_long);
+    }
 
     fn ver() -> WslVersionInfo {
         WslVersionInfo {

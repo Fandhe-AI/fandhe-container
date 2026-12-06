@@ -3601,8 +3601,8 @@ jobs:
   #     objc2 系 FFI 等）。macOS ランナー（GitHub ホステッドの macos-latest）は arm64 のため
   #   - x86_64-pc-windows-msvc: `cfg(target_os = "windows")` 分岐（platform-windows の windows-sys 等）。
   #     windows-latest ランナーと同じターゲット
-  # check / clippy / doc のみでリンクもテスト実行もしないため、実行時の正しさ（struct のレイアウト・
-  # OS の挙動差・BSD / Git Bash のツール差）は保証しない。macOS・Windows の実行時の検証は
+  # check / clippy / doc が中心で、リンクはゲスト向けの aarch64 musl の 3 bin だけ、テスト実行はしないため、
+  # 実行時の正しさ（struct のレイアウト・OS の挙動差・BSD / Git Bash のツール差）は保証しない。macOS・Windows の実行時の検証は
   # push（main）・workflow_dispatch の platform-ci（3 OS ネイティブ）が担い、aarch64 Linux での
   # 実行時の検証は同じ platform-ci の arm64 の leg（ubuntu-24.04-arm。実機前提のステップを含む。#4807・#4892）が担う
   # （ci.md「3 OS CI」参照）。PR では本ジョブの型検査だけで、aarch64 Linux の実行時の誤りは main で検出する。
@@ -3673,9 +3673,9 @@ jobs:
           toolchain: stable
           components: clippy
           targets: aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-pc-windows-msvc,aarch64-unknown-linux-musl
-      # macOS ゲスト用 init（crates/guest-init。#1823・#1875・MAC-1）の配布ターゲット。型検査のみで、
-      # 静的リンクの実ビルドとサイズ確認は initrd への梱包（#1878）で行う。dev-dependency の platform-macos・io も
-      # 型検査の対象になる。
+      # macOS ゲスト用 init（crates/guest-init。#1823・#1875・MAC-1）の配布ターゲット。リンクは下の
+      # 「ゲスト向け bin のリンク」、サイズ確認は initrd への梱包（#1878）で行う。
+      # dev-dependency の platform-macos・io も型検査の対象になる。
       - name: guest-init の cargo check（aarch64-unknown-linux-musl・MAC-1）
         run: cargo check -p fandhe-container-guest-init --all-targets --target aarch64-unknown-linux-musl
       - name: guest-init の cargo clippy（aarch64-unknown-linux-musl・MAC-1）
@@ -3683,7 +3683,7 @@ jobs:
           cargo clippy -p fandhe-container-guest-init --all-targets
           --target aarch64-unknown-linux-musl -- -D warnings
       # macOS 既定方式（常駐 VM 共用。MAC-4・TASK-191・#2274）でゲスト VM 内に置く core・supervisor・cli の
-      # 配布ターゲット。型検査のみでリンクはしない（静的リンクの実ビルドは G8 #2275）。net は core・supervisor・cli が
+      # 配布ターゲット。リンクは下の「ゲスト向け bin のリンク」で行う。net は core・supervisor・cli が
       # リンクするため、libc 照合（libc_abi）も評価する（#4827）。x86_64 musl は対象外（#3216 の判断 3）。
       - name: core・supervisor・cli・net の cargo check（aarch64-unknown-linux-musl・MAC-4・#2274）
         run: >-
@@ -3700,6 +3700,18 @@ jobs:
           for pkg in fandhe-container-core fandhe-container-supervisor fandhe-container-cli; do
             cargo clippy -p "$pkg" --lib --bins --target aarch64-unknown-linux-musl -- -D warnings
           done
+      # ゲストへ梱包する 3 つの bin をリンクまで通し、musl に無いシンボルの参照を PR で見つける（#4774・MAC-1）。
+      # dev プロファイル: LTO の dead code 除去が無く参照が残る側で検査でき、release の fat LTO より速い。
+      # rust-lld と self-contained の musl でリンクし、クロスリンカは足さない。本ジョブはキャッシュを使わない。
+      - name: ゲスト向け bin のリンク（aarch64-unknown-linux-musl・MAC-1・#4774）
+        timeout-minutes: 10
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: >-
+          cargo build --target aarch64-unknown-linux-musl
+          -p fandhe-container-cli --bin fandhe-container
+          -p fandhe-container-supervisor --bin fandhe-container-supervisor
+          -p fandhe-container-guest-init --bin fandhe-container-guest-init
       # 試験用 feature 無効の -p 単独 lib/bin の clippy（#2640・REPAIR-12）の x86_64 Linux（ホスト）の分。
       # platform-ci (ubuntu-latest) から移した（PR のクリティカルパスの短縮）。同じ x86_64 の ubuntu ランナーで
       # 同じ make ターゲットを --target なしで実行する型検査（リンク・テスト実行はしない）で、検査の範囲は変わらない。

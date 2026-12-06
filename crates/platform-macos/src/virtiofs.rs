@@ -140,19 +140,21 @@ fn has_dot_segment(path: &Path) -> bool {
 
 /// 実在する `path` の要素（ルートを除く）にある最初の symlink を返す。無ければ `None`。
 ///
-/// unix では実体パスとの要素単位の一致も確かめ、食い違えば `path` 自身を返す（大文字小文字だけの差は許す。IO-5）。
+/// 各要素は末尾の区切りを除いて lstat する（`a/link/` の lstat はリンク先を見るため）。unix では実体パスとの要素単位の一致も確かめ、食い違えば `path` 自身を返す（大文字小文字だけの差は許す。IO-5）。
 /// 判定に要る stat・canonicalize の失敗は [`ConfigError::PathIo`]（fail-closed）。
 fn first_symlink(field: ConfigField, path: &Path) -> Result<Option<PathBuf>, ConfigError> {
-    for prefix in path.ancestors() {
+    let mut prefix = PathBuf::new();
+    for c in path.components() {
+        prefix.push(c);
         if prefix.file_name().is_none() {
             continue;
         }
-        let m = std::fs::symlink_metadata(prefix).map_err(|e| ConfigError::PathIo {
+        let m = std::fs::symlink_metadata(&prefix).map_err(|e| ConfigError::PathIo {
             field,
             kind: e.kind(),
         })?;
         if m.file_type().is_symlink() {
-            return Ok(Some(prefix.to_path_buf()));
+            return Ok(Some(prefix));
         }
     }
     // 補強: 実体パスとの一致（Windows の `\\?\` 接頭辞は一致しないため unix のみ）。
@@ -314,7 +316,8 @@ impl VirtiofsSharesSpec {
     /// `source` を bind ソースとして検証し、含む共有ルートと相対パスを返す（MAC-4・#2280）。
     ///
     /// - 共有ルート: ゲスト mount 指定のある共有。配下の判定は要素単位で大文字小文字を区別する（fail-closed）
-    /// - エラー: 長さの超過・`.`/`..`・どのルートの配下でもない・実在しない・symlink を経由する。stat の失敗も拒否
+    /// - エラー: 長さの超過・`.`/`..`・どのルートの配下でもない（実体パスでも確かめる）・実在しない・symlink を経由する。
+    ///   stat・canonicalize の失敗も拒否
     /// - 前提: 検証から bind までの差し替え（TOCTOU）は検査しない（モジュール冒頭の信頼前提と同じ）
     pub fn resolve_bind_source(&self, source: &Path) -> Result<SharedRootBind<'_>, ConfigError> {
         const FIELD: ConfigField = ConfigField::BindSource;
@@ -371,6 +374,18 @@ impl VirtiofsSharesSpec {
         }
         if let Some(link) = first_symlink(FIELD, source)? {
             return Err(ConfigError::BindSourceSymlink { path: link });
+        }
+        // 実体どうしを大小を区別して比べる（大小を区別する FS で大小違いの綴りのルート外を受理しない）。
+        let real = |p: &Path| {
+            std::fs::canonicalize(p).map_err(|e| ConfigError::PathIo {
+                field: FIELD,
+                kind: e.kind(),
+            })
+        };
+        if !real(source)?.starts_with(real(root.host_dir.as_path())?) {
+            return Err(ConfigError::BindSourceOutsideSharedRoots {
+                path: source.to_path_buf(),
+            });
         }
         Ok(SharedRootBind { root, relative })
     }
@@ -687,11 +702,14 @@ mod tests {
             code(spec.resolve_bind_source(&root.join("a".repeat(255)))),
             "config.path_not_found"
         );
+        // 区切り 1 バイトと pad 1 バイト以上が残る長さまで伸ばす（pad は 1..=101）。
+        assert!(root.as_os_str().len() + 2 <= MAX_BIND_SOURCE_BYTES);
         let mut long = root.clone();
-        while long.as_os_str().len() + 101 <= MAX_BIND_SOURCE_BYTES {
+        while long.as_os_str().len() + 101 + 2 <= MAX_BIND_SOURCE_BYTES {
             long.push("b".repeat(100));
         }
         let pad = MAX_BIND_SOURCE_BYTES - long.as_os_str().len() - 1;
+        assert!((1..=101).contains(&pad));
         let exact = long.join("c".repeat(pad));
         assert_eq!(exact.as_os_str().len(), MAX_BIND_SOURCE_BYTES);
         assert!(!matches!(
@@ -740,6 +758,40 @@ mod tests {
             spec.resolve_bind_source(&root.join("real").join("f"))
                 .is_ok()
         );
+    }
+
+    /// MAC-4・#2280: 末尾 `/` 付きのソースでも最終要素の symlink を拒否する（lstat が末尾 `/` でリンク先を見ない）。
+    /// 大小を区別する FS では、大小違いの綴りのルート外を指す symlink（`share/sub` → `Share/sub`）も拒否する。
+    #[cfg(unix)]
+    #[test]
+    fn bind_source_rejects_trailing_separator_symlinks() {
+        let t = TempDir::new("bind-trail");
+        let root = t.0.join("share");
+        let outside = t.0.join("outside");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inner = root.join("inner");
+        let escape = root.join("escape");
+        std::os::unix::fs::symlink(root.join("real"), &inner).unwrap();
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        let spec = VirtiofsSharesSpec::try_new(vec![shared_root("r", &root)]).unwrap();
+        let trailing = |p: &Path| PathBuf::from(format!("{}/", p.to_str().unwrap()));
+        for link in [inner, escape] {
+            assert_eq!(
+                spec.resolve_bind_source(&trailing(&link)),
+                Err(ConfigError::BindSourceSymlink { path: link })
+            );
+        }
+        // 大小を無視する FS では `Share` が `share` と同じ実体になり、この形は作れない。
+        if std::fs::create_dir(t.0.join("Share")).is_ok() {
+            std::fs::create_dir_all(t.0.join("Share").join("sub")).unwrap();
+            let sub = root.join("sub");
+            std::os::unix::fs::symlink(t.0.join("Share").join("sub"), &sub).unwrap();
+            assert_eq!(
+                spec.resolve_bind_source(&trailing(&sub)),
+                Err(ConfigError::BindSourceSymlink { path: sub })
+            );
+        }
     }
 
     /// MAC-4・#2280: 共有ルートは `MAX_VIRTIOFS_SHARES` 件まで構成でき、最後のルートの配下も解決できる。超えたら拒否する。

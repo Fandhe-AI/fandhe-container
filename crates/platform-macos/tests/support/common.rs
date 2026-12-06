@@ -94,6 +94,10 @@ pub fn tail_lossy(bytes: &[u8], max: usize) -> String {
     String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
 }
 
+#[allow(
+    dead_code,
+    reason = "取り込み側の試験 target によっては使わない（各 tests/*.rs は別 crate）"
+)]
 /// 秒数の環境変数を決める。未指定は既定値、範囲外・非数は拒否する（VM 起動前に拒否するため）。
 pub fn resolve_secs(raw: Option<String>, default: u64, range: (u64, u64)) -> Result<u64, String> {
     match raw {

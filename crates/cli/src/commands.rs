@@ -401,6 +401,19 @@ fn usage() -> CliExit {
     CliExit::usage()
 }
 
+/// 非 Linux の監査の縮退の通知（SEC-4・#4943）を取り出して空にする。main が最終のエラー行の直前に書く
+/// （ERR-1）。Linux では常に空。
+pub fn take_deferred_audit_notices() -> Vec<u8> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        plugin_backend::take_deferred_audit_notices()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Vec::new()
+    }
+}
+
 /// argv（プログラム名を除く）を解釈して実行する。
 ///
 /// `create` / `start` / `stop` / `delete` / `list` / `logs` は core を呼ぶ（TASK-79.2.1・TASK-79.2.2・TASK-79.3）。

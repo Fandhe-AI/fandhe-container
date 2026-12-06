@@ -23,6 +23,7 @@
 use std::io::Write;
 #[cfg(feature = "plugin")]
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink, FileAuditSink, RECORD_WAIT_LIMIT};
@@ -283,12 +284,11 @@ fn failure_for_trust_kind(kind: PluginTrustErrorKind) -> BackendFailure {
     }
 }
 
-/// 記録先の作成失敗。`record` が常に作成時の失敗を返し、拒否の記録は `SinkFailed` になる
+/// 記録先の作成失敗。[`HostAuditSink::NoSink`] の記録は常にこの失敗を返し、拒否の記録は `SinkFailed` になる
 /// （黙って捨てない。拒否は覆らない）。
 ///
-/// `FileAuditSink` の失敗通知は記録先を作れたときの書き込み失敗にしか走らないため、作成失敗はここで同じ
-/// 経路（stderr への固定スキーマ 1 行。REPAIR-4）へ通知する。本番は [`HostAuditSink::NoSink`] が縮退の行と
-/// まとめて書く。
+/// `FileAuditSink` の失敗通知は記録先を作れたときの書き込み失敗にしか走らないため、作成失敗の固定スキーマ 1 行
+/// （REPAIR-4）は [`HostAuditSink::NoSink`] が縮退の行の前に積む。
 struct UnavailableAuditSink(TraitError);
 
 /// 作成失敗通知の event 名（コンパイル時に検証する）。
@@ -317,48 +317,21 @@ impl UnavailableAuditSink {
     }
 }
 
-/// 通知の出力を待つ上限。stderr が満杯のパイプで読み手が止まっていても、拒否はこの時間内に返る（REPAIR-5）。
-const NOTICE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+/// 縮退の通知を main の最終出力まで預ける置き場（プロセス共通）。書き手を main の 1 本にし、通知が最終の
+/// エラー行より後に出ないようにする（ERR-1・REPAIR-5）。
+static DEFERRED_AUDIT_NOTICES: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-impl UnavailableAuditSink {
-    /// 通知を [`write_bounded_until`] で `out` へ書く（REPAIR-5）。
-    fn notify_bounded(&self, out: Box<dyn Write + Send>, deadline: std::time::Duration) {
-        let mut line = Vec::new();
-        if self.write_json_line(&mut line).is_ok() {
-            write_bounded_until(line, out, Instant::now() + deadline);
-        }
-    }
-}
+/// 置き場の上限（バイト）。1 回の通知は数百バイトで、拒否の回数は候補の数で決まる。超えた分は積まない。
+const DEFERRED_AUDIT_NOTICES_MAX: usize = 64 * 1024;
 
-/// `bytes` を別スレッドで `out` へ書き、絶対期限 `deadline` を超えたら待たずに戻る（REPAIR-5）。
-/// 期限が過ぎていればスレッドを作らず書かない。詰まったスレッドは取り残すが、CLI は拒否を返してすぐ終了する。
-/// 出力失敗・スレッド生成失敗は無視する。
-fn write_bounded_until(bytes: Vec<u8>, mut out: Box<dyn Write + Send>, deadline: Instant) {
-    let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
-        return;
-    };
-    if wait.is_zero() {
-        return;
-    }
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
-    let spawned = std::thread::Builder::new()
-        .name("audit-sink-notice".into())
-        .spawn(move || {
-            let _ = out.write_all(&bytes);
-            let _ = out.flush();
-            let _ = tx.send(());
-        });
-    if spawned.is_ok() {
-        let _ = rx.recv_timeout(wait);
-    }
-}
-
-impl AuditSink for UnavailableAuditSink {
-    fn record(&self, _record: &AuditRecord) -> Result<(), TraitError> {
-        // 通知の出力失敗・停止は本来の拒否を隠さない。待ちは上限付きの別スレッドで隔離する。
-        self.notify_bounded(Box::new(std::io::stderr()), NOTICE_DEADLINE);
-        Err(self.0.clone())
-    }
+/// 預けた縮退の通知を取り出して空にする。main が最終のエラー行の直前に書く。
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(super) fn take_deferred_audit_notices() -> Vec<u8> {
+    std::mem::take(
+        &mut *DEFERRED_AUDIT_NOTICES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
 }
 
 /// 非 Linux のホストで監査の記録を残せなかった理由（SEC-4・#2430 の D1・D2・D4）。
@@ -386,12 +359,12 @@ impl HostAuditGap {
     }
 }
 
-/// 非 Linux の本番の記録先。記録が失敗したら（`SinkFailed`）縮退の 1 行を stderr へ出し、失敗はそのまま返す
+/// 非 Linux の本番の記録先。記録が失敗したら（`SinkFailed`）縮退の 1 行を置き場へ積み、失敗はそのまま返す
 /// （拒否は覆らない。表示は記録の成否を変えない）。
 ///
-/// 1 回の記録の待ち（記録と通知）は 1 つの絶対期限に収め、通知は 1 回の書き込みにまとめる（REPAIR-5）。
+/// 通知はここで書かず、main が最終のエラー行の直前に書く（[`take_deferred_audit_notices`]。ERR-1・REPAIR-5）。
 enum HostAuditSink {
-    /// 記録先を作れない。作成失敗の通知と縮退の行を 1 回の書き込みで出す。
+    /// 記録先を作れない。作成失敗の通知と縮退の行を積む。
     NoSink(UnavailableAuditSink),
     /// 監査ファイル（代替経路なし）。
     File(Box<dyn AuditSink>),
@@ -405,12 +378,12 @@ impl HostAuditSink {
         }
     }
 
-    /// `record` を絶対期限 `deadline` までに記録し、失敗なら通知を `out` へ書く。
-    /// 通知の待ちは `deadline` と [`NOTICE_DEADLINE`] の早い方まで（期限切れなら書かない）。
+    /// `record` を絶対期限 `deadline` までに記録し、失敗なら通知の行を `pad` へ積む（書き込みはしない）。
+    /// 記録先なしは作成失敗の行と縮退の行、監査ファイルは縮退の行。成功なら何も積まない。
     fn record_with_notice(
         &self,
         record: &AuditRecord,
-        out: Box<dyn Write + Send>,
+        pad: &Mutex<Vec<u8>>,
         deadline: Instant,
     ) -> Result<(), TraitError> {
         let mut notice = Vec::new();
@@ -425,8 +398,10 @@ impl HostAuditSink {
         if result.is_err() {
             notice.extend_from_slice(self.gap().line().as_bytes());
             notice.push(b'\n');
-            let notice_deadline = deadline.min(Instant::now() + NOTICE_DEADLINE);
-            write_bounded_until(notice, out, notice_deadline);
+            let mut pad = pad.lock().unwrap_or_else(|e| e.into_inner());
+            if pad.len().saturating_add(notice.len()) <= DEFERRED_AUDIT_NOTICES_MAX {
+                pad.extend_from_slice(&notice);
+            }
         }
         result
     }
@@ -434,15 +409,11 @@ impl HostAuditSink {
 
 impl AuditSink for HostAuditSink {
     fn record(&self, record: &AuditRecord) -> Result<(), TraitError> {
-        let limit = match self {
-            Self::NoSink(_) => NOTICE_DEADLINE,
-            Self::File(_) => RECORD_WAIT_LIMIT,
-        };
-        self.record_until(record, Instant::now() + limit)
+        self.record_until(record, Instant::now() + RECORD_WAIT_LIMIT)
     }
 
     fn record_until(&self, record: &AuditRecord, deadline: Instant) -> Result<(), TraitError> {
-        self.record_with_notice(record, Box::new(std::io::stderr()), deadline)
+        self.record_with_notice(record, &DEFERRED_AUDIT_NOTICES, deadline)
     }
 }
 
@@ -468,7 +439,7 @@ fn production_audit_sink(global: &GlobalArgs) -> HostAuditSink {
 ///   `<状態ルート>/@audit.log` の `FileAuditSink`）へ記録する。記録先を作れないときは常に失敗する私的な sink を渡し
 ///   `AuditDelivery::SinkFailed` として扱う（黙って捨てない）。記録の成否は CLI の終了コード・構造化エラーを変えない。
 ///   失敗の通知は [`HostAuditSink`] が [`HostAuditGap`] の縮退の 1 行（記録先を作れないときは作成失敗の固定スキーマ 1 行を
-///   前に付ける）を 1 回の書き込みで stderr へ出す（REPAIR-4・#2027 の語彙。パス・errno は含めない）。
+///   前に付ける）を積み、main が最終のエラー行の直前に stderr へ出す（REPAIR-4・#2027 の語彙。パス・errno は含めない）。
 ///   記録に `container_id` は付けない（検証はコンテナを特定する前にバックエンドを解決するために走るため）。
 /// - 記録先（#2430 の決定）: macOS は `FileStateStore`（OCI-5）の監査ファイルだけで、代替経路を持たない（N-0。主経路が
 ///   失敗すれば `SinkFailed`）。Windows ホストは記録先を持たない（W-C。`FileStateStore::open` の恒久拒否
@@ -798,7 +769,7 @@ mod tests {
     #[test]
     fn sec4_2013_sink_failure_does_not_change_the_rejection() {
         let (_tmp, report) = writable_dir_report("audit-fail");
-        let failing = UnavailableAuditSink(TraitError::new(ErrorCode::Internal, "x"));
+        let failing = DeadlineSink::default();
         let e = failure(BackendPlugin::Macos, report, &failing);
         assert_eq!(e.code(), ErrorCode::PermissionDenied);
         assert_eq!(e.message(), MSG_UNTRUSTED);
@@ -822,58 +793,23 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・SEC-4: 通知の出力先が永久に詰まっていても、`notify_bounded` は期限内に戻る。
-    #[test]
-    fn repair5_2013_blocked_notice_output_does_not_hang() {
-        struct Blocked;
-        impl Write for Blocked {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                loop {
-                    std::thread::park();
-                }
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let sink = UnavailableAuditSink(TraitError::new(ErrorCode::Unimplemented, "x"));
-        let start = std::time::Instant::now();
-        sink.notify_bounded(Box::new(Blocked), std::time::Duration::from_millis(100));
-        let elapsed = start.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
-        assert!(
-            elapsed >= std::time::Duration::from_millis(100),
-            "{elapsed:?}"
-        );
-    }
-
-    /// SEC-4: 記録先を作れなかったときの sink は、`record` が保持した `TraitError` を常にそのまま返す。
+    /// SEC-4: 記録先を作れなかったときの sink は、記録のたびに保持した `TraitError` をそのまま返す。
     #[test]
     fn sec4_2013_unavailable_audit_sink_keeps_its_error() {
         let want = TraitError::new(ErrorCode::Unimplemented, "no store");
-        let sink = UnavailableAuditSink(want.clone());
-        let rec = AuditRecord::new(
-            AuditTimestamp::from_unix_duration(std::time::Duration::from_secs(1)),
-            AuditPid::new(1).expect("pid"),
-            AuditEvent::Mount {
-                path: None,
-                reason: None,
-            },
-        );
-        assert_eq!(sink.record(&rec), Err(want));
+        let sink = HostAuditSink::NoSink(UnavailableAuditSink(want.clone()));
+        let pad = Mutex::new(Vec::new());
+        for _ in 0..2 {
+            assert_eq!(
+                sink.record_with_notice(&mount_record(), &pad, far_deadline()),
+                Err(want.clone())
+            );
+        }
     }
 
-    /// 書いたバイト列を共有する出力先（縮退の表示の照合用）。
-    #[derive(Clone, Default)]
-    struct SharedOut(Arc<Mutex<Vec<u8>>>);
-    impl Write for SharedOut {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("out").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+    /// 試験の置き場の中身（UTF-8）。
+    fn pad_text(pad: &Mutex<Vec<u8>>) -> String {
+        String::from_utf8(pad.lock().expect("pad").clone()).expect("utf8")
     }
 
     fn mount_record() -> AuditRecord {
@@ -904,37 +840,40 @@ mod tests {
     #[test]
     fn sec4_4943_host_audit_sink_notices_only_on_failure() {
         let ok = HostAuditSink::File(Box::new(CollectSink::new()));
-        let out = SharedOut::default();
+        let pad = Mutex::new(Vec::new());
         assert_eq!(
-            ok.record_with_notice(&mount_record(), Box::new(out.clone()), far_deadline()),
+            ok.record_with_notice(&mount_record(), &pad, far_deadline()),
             Ok(())
         );
-        assert!(out.0.lock().expect("out").is_empty());
+        assert_eq!(pad_text(&pad), "");
 
+        // 戻った時点で積まれている（書き込みスレッドを介さない）。2 回目は順に後ろへ積む。
         let failing = HostAuditSink::File(Box::new(DeadlineSink::default()));
-        let out = SharedOut::default();
-        assert_eq!(
-            failing.record_with_notice(&mount_record(), Box::new(out.clone()), far_deadline()),
-            Err(DeadlineSink::error())
-        );
-        let text = String::from_utf8(out.0.lock().expect("out").clone()).expect("utf8");
-        assert_eq!(text, format!("{}\n", HostAuditGap::NoFallback.line()));
+        for n in 1..=2 {
+            assert_eq!(
+                failing.record_with_notice(&mount_record(), &pad, far_deadline()),
+                Err(DeadlineSink::error())
+            );
+            assert_eq!(
+                pad_text(&pad),
+                format!("{}\n", HostAuditGap::NoFallback.line()).repeat(n)
+            );
+        }
     }
 
-    /// SEC-4・REPAIR-5・ERR-1: 記録先を作れないときは、作成失敗の行と縮退の行を同じ出力へ 1 回の書き込みで出す
-    /// （2 回待たない。2 行の順序は固定）。
+    /// SEC-4・REPAIR-5・ERR-1: 記録先を作れないときは、作成失敗の行と縮退の行をこの順で置き場へ積む
+    /// （戻った時点で積まれており、書き込みスレッドを作らない）。
     #[test]
-    fn sec4_4943_no_sink_notice_is_one_write() {
+    fn sec4_4943_no_sink_notice_queues_two_lines() {
         let want = TraitError::new(ErrorCode::FailedPrecondition, "no store");
         let sink = HostAuditSink::NoSink(UnavailableAuditSink(want.clone()));
-        let out = SharedOut::default();
+        let pad = Mutex::new(Vec::new());
         assert_eq!(
-            sink.record_with_notice(&mount_record(), Box::new(out.clone()), far_deadline()),
+            sink.record_with_notice(&mount_record(), &pad, far_deadline()),
             Err(want)
         );
-        let text = String::from_utf8(out.0.lock().expect("out").clone()).expect("utf8");
         assert_eq!(
-            text,
+            pad_text(&pad),
             format!(
                 "{{\"event\":\"audit_sink_unavailable\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"audit record sink could not be created\"}}\n{}\n",
                 HostAuditGap::NoSink.line()
@@ -948,40 +887,20 @@ mod tests {
         let inner = DeadlineSink::default();
         let sink = HostAuditSink::File(Box::new(inner.clone()));
         let deadline = far_deadline();
-        let _ = sink.record_with_notice(&mount_record(), Box::new(SharedOut::default()), deadline);
+        let _ = sink.record_with_notice(&mount_record(), &Mutex::new(Vec::new()), deadline);
         assert_eq!(*inner.seen.lock().expect("seen"), Some(deadline));
     }
 
-    /// REPAIR-5: 期限が尽きていれば通知の書き込みスレッドを作らない（出力は同期で手放される）。
+    /// REPAIR-5: 置き場は上限を超えて積まない（収まらない通知は丸ごと捨て、途中で切らない）。
     #[test]
-    fn repair5_4943_expired_deadline_starts_no_notice_writer() {
-        let out = HeldBlocked::default();
+    fn repair5_4943_deferred_notices_are_capped() {
+        let line_len = HostAuditGap::NoFallback.line().len() + 1;
+        let pad = Mutex::new(vec![b'x'; DEFERRED_AUDIT_NOTICES_MAX - line_len]);
         let sink = HostAuditSink::File(Box::new(DeadlineSink::default()));
-        let _ = sink.record_with_notice(&mount_record(), Box::new(out.clone()), Instant::now());
-        assert_eq!(Arc::strong_count(&out.0), 1);
-    }
-
-    /// REPAIR-5: 出力が詰まっていても、記録と通知は合わせて 1 つの期限の内に戻り、書き込みスレッドは 1 本だけ。
-    #[test]
-    fn repair5_4943_blocked_notice_returns_within_one_deadline() {
-        let out = HeldBlocked::default();
-        let sink = HostAuditSink::NoSink(UnavailableAuditSink(TraitError::new(
-            ErrorCode::FailedPrecondition,
-            "x",
-        )));
-        let start = Instant::now();
-        let _ = sink.record_with_notice(
-            &mount_record(),
-            Box::new(out.clone()),
-            start + std::time::Duration::from_millis(100),
-        );
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= std::time::Duration::from_millis(100),
-            "{elapsed:?}"
-        );
-        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
-        assert_eq!(Arc::strong_count(&out.0), 2);
+        for _ in 0..2 {
+            let _ = sink.record_with_notice(&mount_record(), &pad, far_deadline());
+            assert_eq!(pad.lock().expect("pad").len(), DEFERRED_AUDIT_NOTICES_MAX);
+        }
     }
 
     /// 十分先の絶対期限（試験が待ちで止まらないための値）。
@@ -1008,20 +927,6 @@ mod tests {
             Err(Self::error())
         }
     }
-    /// 書き込みで永久に止まる出力。複製の数（`Arc` の参照数）で、書き込みスレッドが出力を持っているかを見る。
-    #[derive(Clone, Default)]
-    struct HeldBlocked(Arc<()>);
-    impl Write for HeldBlocked {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            loop {
-                std::thread::park();
-            }
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// SEC-4・PLUG-11・#2430 の D1（W-C）: Windows ホストの本番の記録先は `--root` の有無によらず作れず、記録は
     /// `FailedPrecondition` で失敗する（`SinkFailed`）。拒否 `TrustNotPerformedOnHost` は覆らない。
     #[cfg(windows)]
@@ -1036,11 +941,7 @@ mod tests {
             let sink = production_audit_sink(&global);
             assert_eq!(sink.gap(), HostAuditGap::NoSink);
             let e = sink
-                .record_with_notice(
-                    &mount_record(),
-                    Box::new(SharedOut::default()),
-                    far_deadline(),
-                )
+                .record_with_notice(&mount_record(), &Mutex::new(Vec::new()), far_deadline())
                 .expect_err("no audit sink on a Windows host");
             assert_eq!(e.code(), ErrorCode::FailedPrecondition);
             let e = failure(BackendPlugin::Macos, report_with(&tmp, &["macos"]), &sink);
@@ -1056,12 +957,8 @@ mod tests {
         let sink = production_audit_sink(&GlobalArgs::default());
         assert_eq!(sink.gap(), HostAuditGap::NoSink);
         assert!(
-            sink.record_with_notice(
-                &mount_record(),
-                Box::new(SharedOut::default()),
-                far_deadline()
-            )
-            .is_err()
+            sink.record_with_notice(&mount_record(), &Mutex::new(Vec::new()), far_deadline())
+                .is_err()
         );
         let tmp = Tmp::new("macos-sink");
         let sink = production_audit_sink(&GlobalArgs {

@@ -9,8 +9,8 @@
 //! `OpRecorder` を持つ crate が接続する（本 crate はアダプタを提供せず、現状は未接続）。接続時は
 //! `sample.kind().as_str()` を `OpName::new` へ、`sample.outcome()` / `sample.latency()` を `OpRecorder::record` へ写す。
 //! 機能上の依存辺が入る issue で一緒に置き、計装だけのために辺は足さない。
-//! 本番の呼び出し元は `fandhe-container-plugin-windows`（TASK-116）の `wsl2::launch_cancellable_with_recorder` と
-//! `wsl2::release_virtiofs_launch_with_recorder` で、自前の stderr JSON 行の記録先（`adapter.rs` の `StderrJsonRecorder`）へ出す。
+//! 記録先は起動役 `fandhe-container-plugin-windows` の `StderrJsonRecorder`（stderr の JSON 行）。
+//! 起動役からの呼び出しの結線は #4679 で行う（REPAIR-3）。
 //!
 //! 未実装範囲（REPAIR-3）:
 //! - `.wslconfig` の 2 操作（`wslconfig::load_with_recorder`・`wslconfig::enable_virtiofs_at_with_recorder`）と
@@ -135,7 +135,7 @@ impl WinWarningCode {
 ///
 /// `message` は `'static` な固定文言で、ホストパス・ユーザー名・`.wslconfig` の内容・`wsl.exe` の生出力を
 /// 含まない。ヒープ確保なしの値型。構造化ログ行（`level: warn`）への書き出しは上位 crate
-/// （`fandhe-container-plugin-windows`・TASK-116）のアダプタが担う。
+/// （起動役 `fandhe-container-plugin-windows`）の記録先が担う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinWarning {
     code: WinWarningCode,

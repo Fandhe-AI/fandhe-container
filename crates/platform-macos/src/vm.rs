@@ -258,10 +258,10 @@ pub enum ForceReason {
     Deadline,
 }
 
-/// 停止要求の発行の結果（`run_graceful_stop` の入力）。
+/// 停止要求の発行の結果（`Vm::request_stop` の戻り値・`run_graceful_stop` の入力）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) enum RequestOutcome {
+#[non_exhaustive]
+pub enum RequestOutcome {
     /// 既に停止している。
     AlreadyStopped,
     /// 要求した。
@@ -1076,25 +1076,7 @@ mod mac {
         pub fn shutdown(&self) -> Result<ShutdownOutcome, VmError> {
             let started = std::time::Instant::now();
             run_graceful_stop(
-                || {
-                    self.host
-                        .run_timeout(self.timeouts.state_query(), |vm| {
-                            let state = actual_state(vm);
-                            if state == VmState::Stopped {
-                                return RequestOutcome::AlreadyStopped;
-                            }
-                            match vm.request_stop() {
-                                Ok(()) => RequestOutcome::Requested,
-                                Err(sys::RequestStopError::NotRequestable) => {
-                                    RequestOutcome::NotRequestable(state)
-                                }
-                                Err(sys::RequestStopError::Failed((domain, code))) => {
-                                    RequestOutcome::Failed { domain, code }
-                                }
-                            }
-                        })
-                        .unwrap_or(RequestOutcome::Unresponsive)
-                },
+                || self.request_stop(),
                 |remaining| self.state_within(remaining),
                 || self.stop(),
                 self.timeouts.graceful_stop(),
@@ -1106,6 +1088,28 @@ mod mac {
             )
         }
 
+        /// ゲストへ停止を要求し（`requestStop`）、止まるのを待たずに返す。要求の発行は `state_query` の期限つき。
+        /// 複数の VM へ要求を並べてから待つ呼び出し元（plugin-macos の `stop_all`。MAC-4）向け。
+        pub fn request_stop(&self) -> RequestOutcome {
+            self.host
+                .run_timeout(self.timeouts.state_query(), |vm| {
+                    let state = actual_state(vm);
+                    if state == VmState::Stopped {
+                        return RequestOutcome::AlreadyStopped;
+                    }
+                    match vm.request_stop() {
+                        Ok(()) => RequestOutcome::Requested,
+                        Err(sys::RequestStopError::NotRequestable) => {
+                            RequestOutcome::NotRequestable(state)
+                        }
+                        Err(sys::RequestStopError::Failed((domain, code))) => {
+                            RequestOutcome::Failed { domain, code }
+                        }
+                    }
+                })
+                .unwrap_or(RequestOutcome::Unresponsive)
+        }
+
         /// フレームワークが報告する現在の状態。`state_query` タイムアウト内に取得できなければ
         /// `Unknown(-1)`（REPAIR-5）。
         pub fn state(&self) -> VmState {
@@ -1115,7 +1119,7 @@ mod mac {
         }
 
         /// `state` の照会時間を `budget` でも制限する版。決着しなければ `None`（REPAIR-5）。
-        fn state_within(&self, budget: Duration) -> Option<VmState> {
+        pub fn state_within(&self, budget: Duration) -> Option<VmState> {
             let limit = self
                 .timeouts
                 .state_query()

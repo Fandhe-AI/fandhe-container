@@ -11,17 +11,18 @@
 mod typed;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fandhe_container_platform_macos::config::VmConfigSpec;
 use fandhe_container_platform_macos::error::{PlatformError, VmError, VmOp};
 use fandhe_container_platform_macos::vm::{ForceReason, ShutdownOutcome, VmState};
 use fandhe_container_plugin::{RuntimeRequest, RuntimeState};
 use fandhe_container_plugin_macos::adapter::{
-    BackendError, MacosBackend, MacosRuntimeAdapter, OpEvent, StopAllSummary, StopRoute,
+    BackendError, MacosBackend, MacosRuntimeAdapter, OpEvent, SHUTDOWN_BUDGET, StopAllSummary,
+    StopRequest, StopRoute,
 };
 use fandhe_container_plugin_macos::frame_loop::TypedRequestHandler;
 use typed::*;
@@ -40,6 +41,13 @@ struct Script {
     shutdown: Option<ShutdownOutcome>,
     /// 破壊的な停止で停止済みのエラーを返すハンドル。
     halted: BTreeSet<u32>,
+    /// 協調停止の要求を断るハンドル。
+    refuse: BTreeSet<u32>,
+    /// 要求を受けて、この回数目の状態照会で止まったと答えるハンドル（無ければ止まらない）。
+    stops_at_poll: BTreeMap<u32, u32>,
+    polls: BTreeMap<u32, u32>,
+    requested: Vec<u32>,
+    forced: Vec<u32>,
     next: u32,
 }
 
@@ -59,7 +67,32 @@ impl MacosBackend for Backend {
         if self.0.borrow().halted.contains(handle) {
             return Err(halted());
         }
+        self.0.borrow_mut().forced.push(*handle);
         Ok(())
+    }
+
+    fn request_stop(&self, handle: &u32) -> StopRequest {
+        let mut s = self.0.borrow_mut();
+        if s.halted.contains(handle) {
+            return StopRequest::AlreadyStopped;
+        }
+        if s.refuse.contains(handle) {
+            return StopRequest::Refused;
+        }
+        s.requested.push(*handle);
+        StopRequest::Requested
+    }
+
+    fn poll_stopped(&self, handle: &u32, _within: Duration) -> bool {
+        let mut s = self.0.borrow_mut();
+        let n = s.polls.entry(*handle).or_insert(0);
+        *n += 1;
+        let n = *n;
+        s.stops_at_poll.get(handle).is_some_and(|&at| n >= at)
+    }
+
+    fn request_timeout(&self) -> Duration {
+        Duration::from_millis(100)
     }
 
     fn stop_graceful(&self, _handle: &u32) -> Result<StopRoute, BackendError> {
@@ -181,7 +214,8 @@ fn repair4_mac1_plug1_4769_stop_all_cleanup_line_counts_routes() {
         handle_ok(&mut a, create(id, &b, None));
         handle_ok(&mut a, start(id));
     }
-    // "b" のハンドル（2）は既に止まっている。
+    // "a"（1）は協調停止の要求を断り、"b"（2）は既に止まっている。
+    backend.0.borrow_mut().refuse.insert(1);
     backend.0.borrow_mut().halted.insert(2);
     let summary = a.stop_all();
     assert_eq!(
@@ -203,5 +237,58 @@ fn repair4_mac1_plug1_4769_stop_all_cleanup_line_counts_routes() {
     assert_eq!(
         line,
         "{\"event\":\"plugin.cleanup\",\"stopped\":2,\"remaining\":0,\"graceful\":0,\"forced\":1,\"already_stopped\":1}"
+    );
+}
+
+/// MAC-4・REPAIR-5・PLUG-1（#4770）: 協調停止に応じる VM・応じない VM・要求を断る VM が混在するとき、`stop_all` は
+/// 全台へ要求を出してから待ち、`SHUTDOWN_BUDGET`（4 秒）以内に戻る。応じた VM は協調停止（graceful 1 件）、
+/// 応じない VM と断った VM は強制停止（forced 2 件）で止まる。応じない VM は強制停止の分（2 台 × 100 ms）を残して
+/// 予算の終わりまで待つ。
+#[test]
+fn mac4_repair5_4770_stop_all_mixes_graceful_and_forced_within_budget() {
+    let dir = TempDir::new("mixed");
+    let (mut a, backend, _events) = adapter(&dir);
+    let b = bundle(dir.path(), "b", PLAIN);
+    for id in ["a", "b", "c"] {
+        handle_ok(&mut a, create(id, &b, None));
+        handle_ok(&mut a, start(id));
+    }
+    {
+        let mut s = backend.0.borrow_mut();
+        s.stops_at_poll.insert(1, 2);
+        s.refuse.insert(3);
+    }
+    let began = Instant::now();
+    let summary = a.stop_all();
+    let elapsed = began.elapsed();
+    assert_eq!(
+        summary,
+        StopAllSummary {
+            stopped: 3,
+            remaining: 0,
+            graceful: 1,
+            forced: 2,
+            already_stopped: 0,
+        }
+    );
+    assert!(elapsed <= SHUTDOWN_BUDGET, "elapsed={elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(3_500),
+        "elapsed={elapsed:?}"
+    );
+    let s = backend.0.borrow();
+    assert_eq!(s.requested, vec![1, 2]);
+    assert_eq!(s.forced, vec![2, 3]);
+    assert_eq!(s.polls.get(&1), Some(&2));
+    drop(s);
+    assert_eq!(
+        a.stop_all(),
+        StopAllSummary {
+            stopped: 0,
+            remaining: 0,
+            graceful: 0,
+            forced: 0,
+            already_stopped: 0,
+        }
     );
 }

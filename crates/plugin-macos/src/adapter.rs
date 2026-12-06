@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use fandhe_container_platform_macos::config::{ConfigError, VmConfigSpec};
 use fandhe_container_platform_macos::error::{GuestMountError, PlatformError, VmError};
 use fandhe_container_platform_macos::virtiofs::VirtiofsIoError;
-use fandhe_container_platform_macos::vm::ShutdownOutcome;
+use fandhe_container_platform_macos::vm::{GRACEFUL_POLL_INTERVAL, ShutdownOutcome};
 use fandhe_container_plugin::{
     CreateBody, IdBody, PluginError, PluginErrorCode, RuntimeId, RuntimeRequest, RuntimeResponse,
     RuntimeState, StatusBody, StopBody,
@@ -134,6 +134,30 @@ pub trait MacosBackend {
     }
     /// [`MacosBackend::stop`] が 1 回に最大で待つ時間。一括停止の予算配分に使う。
     fn stop_timeout(&self) -> Duration;
+    /// ゲストへ協調停止を要求し、止まるのを待たずに返す（`stop_all` が要求を並べてから待つ。MAC-4）。
+    /// 既定は要求できない扱いで、`stop_all` はその VM を破壊的な停止で止める。
+    fn request_stop(&self, _handle: &Self::Handle) -> StopRequest {
+        StopRequest::Refused
+    }
+    /// `within` を上限に状態を照会し、停止済みなら true。照会できなければ false（既定）。
+    fn poll_stopped(&self, _handle: &Self::Handle, _within: Duration) -> bool {
+        false
+    }
+    /// [`MacosBackend::request_stop`] と [`MacosBackend::poll_stopped`] が 1 回に最大で待つ時間（既定 0）。
+    fn request_timeout(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// [`MacosBackend::request_stop`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopRequest {
+    /// 要求の前に既に止まっていた。
+    AlreadyStopped,
+    /// 要求した（止まったかは [`MacosBackend::poll_stopped`] で確かめる）。
+    Requested,
+    /// 要求できなかった・失敗した・期限内に決着しなかった。
+    Refused,
 }
 
 /// [`MacosBackend`] の失敗。
@@ -269,6 +293,24 @@ impl MacosBackend for PlatformBackend {
             .map(|o| StopRoute::from_outcome(&o))
             .map_err(|e| PlatformError::Vm(e).into())
     }
+
+    fn request_stop(&self, handle: &Self::Handle) -> StopRequest {
+        use fandhe_container_platform_macos::vm::RequestOutcome;
+        match handle.request_stop() {
+            RequestOutcome::AlreadyStopped => StopRequest::AlreadyStopped,
+            RequestOutcome::Requested => StopRequest::Requested,
+            _ => StopRequest::Refused,
+        }
+    }
+
+    fn poll_stopped(&self, handle: &Self::Handle, within: Duration) -> bool {
+        use fandhe_container_platform_macos::vm::VmState;
+        handle.state_within(within) == Some(VmState::Stopped)
+    }
+
+    fn request_timeout(&self) -> Duration {
+        LAUNCH_STATE_QUERY_TIMEOUT
+    }
 }
 
 /// 非 macOS 用の構築不能なハンドル型（起動が成功しないことを型で表す）。
@@ -290,6 +332,10 @@ impl MacosBackend for PlatformBackend {
 
     fn stop_timeout(&self) -> Duration {
         LAUNCH_STOP_TIMEOUT
+    }
+
+    fn request_timeout(&self) -> Duration {
+        LAUNCH_STATE_QUERY_TIMEOUT
     }
 }
 
@@ -490,24 +536,35 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// [`SHUTDOWN_BUDGET`] 内で [`Self::stop_all_within`] を行う。
     ///
     /// `Vm` の `Drop` は停止を要求するだけで待たないため、接続終了時に `main.rs` が明示的に呼ぶ。
-    /// 破壊的な停止だけを行う（`SHUTDOWN_BUDGET` 4 秒と `max_running` が破壊的な停止の所要を前提にするため。MAC-4）。
     pub fn stop_all(&mut self) -> StopAllSummary {
         self.stop_all_within(SHUTDOWN_BUDGET)
     }
 
-    /// 実行中の VM に総予算 `budget` 内で順に停止を試み、停止できた分を登録簿から外す。
+    /// 実行中の VM を総予算 `budget` 内で止め、止まった分を登録簿から外す（MAC-4・REPAIR-5）。
     ///
-    /// 残り予算が 1 回の停止待ち（[`MacosBackend::stop_timeout`]）に満たなければ以降の VM は試さず
-    /// `remaining` に数える（core の終了猶予を超えて plugin が強制終了されるのを避ける。REPAIR-5）。
-    /// 同時に実行できる VM 数は `Self::max_running` で予算内に全件停止できる数へ抑えているため、
-    /// 通常は `remaining` が 0 になる。起動に失敗して停止を確認できない VM（`LaunchFailed`）も `remaining` に数える。
-    /// 停止できず残った VM は登録簿に残り、呼び出し側（`main.rs`）が
-    /// `plugin.cleanup` の `remaining` と終了コードで報告する。以降の回収は `Vm` の drop による停止要求
-    /// （非同期・有界回数）と core 側の終了処理に委ねる（完了は保証しない。REPAIR-3）。
+    /// 1. 各 VM へ協調停止を要求する（待たない）。要求できない VM は強制停止へ回す
+    /// 2. 未停止の VM の強制停止分（1 台 [`MacosBackend::stop_timeout`]）を残した時間だけ、停止を待つ
+    ///    （[`PLUGIN_STOP_GRACE`] が上限）
+    /// 3. 止まらない VM だけを 1 台ずつ強制停止する
+    ///
+    /// 予算に収まらない VM・停止を確認できない VM（`LaunchFailed` を含む）は `remaining` に数えて登録に残す
+    /// （呼び出し側が `plugin.cleanup` と終了コードで報告する。REPAIR-3）。
     pub fn stop_all_within(&mut self, budget: Duration) -> StopAllSummary {
+        struct Target<'a, H> {
+            id: &'a str,
+            handle: &'a H,
+            requested: bool,
+            route: Option<StopRoute>,
+        }
+        let started = Instant::now();
         // 表現範囲を超える予算は期限なしとして扱う（panic させない）。
-        let deadline = Instant::now().checked_add(budget);
+        let deadline = started.checked_add(budget);
         let per_stop = self.backend.stop_timeout();
+        let per_request = self.backend.request_timeout();
+        let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let fits = |need: Duration| left().is_none_or(|l| l >= need);
+        // `n` 台分の強制停止の時間。
+        let reserve = |n: usize| per_stop.saturating_mul(u32::try_from(n).unwrap_or(u32::MAX));
         let mut summary = StopAllSummary {
             stopped: 0,
             remaining: 0,
@@ -516,51 +573,106 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             already_stopped: 0,
         };
         let backend = &self.backend;
-        self.entries.retain(|_, entry| match &entry.state {
-            State::Created => false,
-            // 起動に失敗した VM は drop による非同期の停止要求しか出せず、停止を確認できない。
-            // 登録を残して remaining に数え、呼び出し側が成功終了を避けられるようにする（REPAIR-3）。
-            State::LaunchFailed => {
-                summary.remaining += 1;
-                true
-            }
-            State::Running(h) => {
-                let affordable = deadline.is_none_or(|d| {
-                    d.checked_duration_since(Instant::now())
-                        .is_some_and(|left| left >= per_stop)
-                });
-                let route = if affordable {
-                    match backend.stop(h) {
-                        Ok(()) => Some(StopRoute::Forced),
-                        Err(e) if e.is_already_halted() => Some(StopRoute::AlreadyStopped),
-                        Err(_) => None,
+        let mut released: Vec<String> = Vec::new();
+        let mut targets: Vec<Target<'_, B::Handle>> = Vec::new();
+        for (id, entry) in &self.entries {
+            match &entry.state {
+                State::Created => released.push(id.clone()),
+                State::LaunchFailed => summary.remaining += 1,
+                State::Running(handle) => {
+                    let mut t = Target {
+                        id,
+                        handle,
+                        requested: false,
+                        route: None,
+                    };
+                    let pending = reserve(targets.len() + 1);
+                    if fits(pending.saturating_add(per_request)) {
+                        match backend.request_stop(handle) {
+                            StopRequest::AlreadyStopped => {
+                                t.route = Some(StopRoute::AlreadyStopped)
+                            }
+                            StopRequest::Requested => t.requested = true,
+                            StopRequest::Refused => {}
+                        }
+                    } else if !fits(pending) {
+                        summary.remaining += 1;
+                        continue;
                     }
-                } else {
-                    None
-                };
-                if let Some(route) = route {
-                    summary.count(route);
-                    false
-                } else {
-                    summary.remaining += 1;
-                    true
+                    targets.push(t);
                 }
             }
-        });
+        }
+        // 未停止の VM の強制停止分を残した、待てる時間。
+        let unstopped =
+            |ts: &[Target<'_, B::Handle>]| ts.iter().filter(|t| t.route.is_none()).count();
+        let slack = |n: usize| {
+            let by_grace = PLUGIN_STOP_GRACE.saturating_sub(started.elapsed());
+            left().map_or(by_grace, |l| l.saturating_sub(reserve(n)).min(by_grace))
+        };
+        'wait: while targets.iter().any(|t| t.requested && t.route.is_none()) {
+            for i in 0..targets.len() {
+                let n = unstopped(&targets);
+                let Some(t) = targets.get_mut(i) else { break };
+                if !t.requested || t.route.is_some() {
+                    continue;
+                }
+                let s = slack(n);
+                if s.is_zero() {
+                    break 'wait;
+                }
+                if backend.poll_stopped(t.handle, per_request.min(s)) {
+                    t.route = Some(StopRoute::Graceful);
+                }
+            }
+            let s = slack(unstopped(&targets));
+            if s.is_zero() {
+                break;
+            }
+            if targets.iter().any(|t| t.requested && t.route.is_none()) {
+                std::thread::sleep(GRACEFUL_POLL_INTERVAL.min(s));
+            }
+        }
+        for t in &mut targets {
+            if t.route.is_none() && fits(per_stop) {
+                t.route = match backend.stop(t.handle) {
+                    Ok(()) => Some(StopRoute::Forced),
+                    // 要求した VM が強制停止の前に止まっていたら、遅れて協調停止で止まったものとして数える。
+                    Err(e) if e.is_already_halted() && t.requested => Some(StopRoute::Graceful),
+                    Err(e) if e.is_already_halted() => Some(StopRoute::AlreadyStopped),
+                    Err(_) => None,
+                };
+            }
+            match t.route {
+                Some(route) => {
+                    summary.count(route);
+                    released.push(t.id.to_string());
+                }
+                None => summary.remaining += 1,
+            }
+        }
+        for id in released {
+            self.entries.remove(&id);
+        }
         summary
     }
 
-    /// 同時に実行できる VM 数の上限。[`SHUTDOWN_BUDGET`] 内で逐次停止できる数から 1 台分の処理余裕を引いた数
-    /// （最低 1。停止待ちが 0 なら制限しない。停止待ち 2 秒では 1）。余裕を引くのは、先の停止が期限ぎりぎりまで
-    /// かかっても `stop_all_within` が最後の VM の停止を試みられる（残り時間が停止待ち以上になる）ようにするため
-    /// （REPAIR-5）。停止未確認の VM（`LaunchFailed`・`Error` 状態で停止を拒否された VM）は登録に残って算入される。
-    /// そのため以後の `start` は plugin プロセスを再起動するまで `FAILED_PRECONDITION` で拒否される（REPAIR-3）。
+    /// 同時に実行できる VM 数の上限。[`SHUTDOWN_BUDGET`] を 1 台の最悪の所要（要求の発行
+    /// [`MacosBackend::request_timeout`] + 強制停止 [`MacosBackend::stop_timeout`]）で割った数から 1 台分の
+    /// 処理余裕を引いた数（最低 1。所要が 0 なら制限しない。実機の 1 秒 + 2 秒では 1）。
+    /// 協調停止の待ちは全台で共有するため 1 台分には数えない。余裕は、先の VM が最悪の所要を使っても
+    /// 最後の VM の強制停止の時間が残るようにするため（REPAIR-5）。停止未確認の VM（`LaunchFailed` 等）も
+    /// 登録に残って算入され、以後の `start` は plugin を再起動するまで `FAILED_PRECONDITION` になる（REPAIR-3）。
     fn max_running(&self) -> usize {
-        let per_stop = self.backend.stop_timeout().as_millis();
-        if per_stop == 0 {
+        let per_vm = self
+            .backend
+            .request_timeout()
+            .saturating_add(self.backend.stop_timeout())
+            .as_millis();
+        if per_vm == 0 {
             return usize::MAX;
         }
-        usize::try_from(SHUTDOWN_BUDGET.as_millis() / per_stop)
+        usize::try_from(SHUTDOWN_BUDGET.as_millis() / per_vm)
             .unwrap_or(usize::MAX)
             .saturating_sub(1)
             .max(1)
@@ -1125,7 +1237,7 @@ mod tests {
         /// 設定されていれば launch がこの失敗を返す（`PlatformError` を要求どおりに写すかの照合用）。
         launch_error: Option<PlatformError>,
         stopped: Vec<u32>,
-        /// `stop_graceful` を呼ばれた VM（`stop` 操作は協調停止、`stop_all` は破壊的な停止。MAC-4・#2270）。
+        /// `stop_graceful` を呼ばれた VM（`stop` 操作の協調停止。`stop_all` は呼ばない。MAC-4・#2270）。
         graceful: Vec<u32>,
         /// 設定されていれば `stop_graceful` が破壊的な停止を呼ばずにこの経路を返す。
         graceful_route: Option<StopRoute>,
@@ -1137,6 +1249,7 @@ mod tests {
         /// 停止要求を VM の `Error` 状態で拒否する（停止未確認）。
         error_stop: bool,
         stop_timeout: Duration,
+        request_timeout: Duration,
         next: u32,
     }
 
@@ -1175,6 +1288,9 @@ mod tests {
         }
         fn stop_timeout(&self) -> Duration {
             self.0.borrow().stop_timeout
+        }
+        fn request_timeout(&self) -> Duration {
+            self.0.borrow().request_timeout
         }
         fn stop_graceful(&self, h: &u32) -> Result<StopRoute, BackendError> {
             let route = {
@@ -2216,6 +2332,33 @@ mod tests {
                 LAUNCH_STATE_QUERY_TIMEOUT * 2 + PLUGIN_STOP_GRACE + LAUNCH_STOP_TIMEOUT
                     < Duration::from_secs(10)
             );
+        }
+
+        /// MAC-4・REPAIR-5（#4770）: `max_running` は `SHUTDOWN_BUDGET` を 1 台の最悪の所要（要求の発行 +
+        /// 強制停止）で割った数から 1 台を引いた数。実機の値（1 秒 + 2 秒）では 1 で、その 1 台の所要は予算に収まる。
+        #[test]
+        fn mac4_repair5_4770_max_running_counts_request_and_forced_stop() {
+            let real = MacosRuntimeAdapter::new(PlatformBackend::default());
+            assert_eq!(real.backend.request_timeout(), Duration::from_secs(1));
+            assert_eq!(real.backend.stop_timeout(), Duration::from_secs(2));
+            assert_eq!(real.max_running(), 1);
+            assert!(LAUNCH_STATE_QUERY_TIMEOUT + LAUNCH_STOP_TIMEOUT <= SHUTDOWN_BUDGET);
+            let fx = fixture("max-running");
+            let (a, f) = adapter(&fx);
+            let cases = [
+                (100, 100, 19), // 4000 / 200 - 1
+                (0, 1_000, 3),  // 4000 / 1000 - 1
+                (1_000, 1_000, 1),
+                (0, 5_000, 1), // 0 台にはしない
+            ];
+            for (request, stop, want) in cases {
+                f.0.borrow_mut().request_timeout = Duration::from_millis(request);
+                f.0.borrow_mut().stop_timeout = Duration::from_millis(stop);
+                assert_eq!(a.max_running(), want, "request={request} stop={stop}");
+            }
+            f.0.borrow_mut().request_timeout = Duration::ZERO;
+            f.0.borrow_mut().stop_timeout = Duration::ZERO;
+            assert_eq!(a.max_running(), usize::MAX);
         }
 
         /// TASK-115.3・REPAIR-3: 非 macOS の実バックエンドは UNIMPLEMENTED で成功を装わない。

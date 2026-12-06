@@ -705,7 +705,6 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                                 }
                                 StopPoll::Stopped => route = Some(StopRoute::AlreadyStopped),
                                 // 照会の失敗も止まっていない扱いで、予約の範囲で照会を続ける（`Vm::shutdown` と同じ）。
-                                // 照会の失敗も止まっていない扱いで、予約の範囲で照会を続ける（`Vm::shutdown` と同じ）。
                                 StopPoll::NotStopped | StopPoll::QueryFailed => {
                                     std::thread::sleep(GRACEFUL_POLL_INTERVAL.min(within()));
                                     continue;

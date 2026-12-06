@@ -915,10 +915,11 @@ pub(crate) fn current_euid() -> Result<u32, ()> {
     euid_from_status(&text)
 }
 
-/// [`current_euid`] の判定（`/proc/<pid>/status` の内容から）。rootful の判定は start と同じ `UidSet::any_root`（SEC-5）。
+/// [`current_euid`] の判定（`/proc/<pid>/status` の内容から）。rootful の判定は start と同じ `UidSet::root_check`（SEC-5）。
 fn euid_from_status(text: &str) -> Result<u32, ()> {
-    let snap = fandhe_container_supervisor::privilege::parse_proc_status(text).map_err(|_| ())?;
-    if snap.uid.any_root() {
+    use fandhe_container_supervisor::privilege::{RootUidCheck, parse_proc_status};
+    let snap = parse_proc_status(text).map_err(|_| ())?;
+    if matches!(snap.uid.root_check(), RootUidCheck::Root { .. }) {
         return Ok(0);
     }
     Ok(snap.uid.effective)

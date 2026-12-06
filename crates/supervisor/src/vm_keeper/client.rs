@@ -139,6 +139,11 @@ impl KeeperClient {
         self.call_budgeted(&Request::Unregister(id.clone()))
     }
 
+    /// コンテナ 1 件の所属を照会する（失われた VM のものなら `Reason::VmLost`）。
+    pub fn state(&self, id: &ContainerId) -> Result<Response, TraitError> {
+        self.call_budgeted(&Request::State(id.clone()))
+    }
+
     /// 保持役が応答する状態にして、その時点の照会結果を返す。
     ///
     /// すでに居れば `spawn` を呼ばない（戻り値の `Child` は `None`）。居なければ `spawn` で 1 回起動し、`deadline` まで

@@ -5,6 +5,8 @@
 //! accept ごとの peer UID 照合（不一致は切断して監査イベントを observer へ）を担う。1 接続 1 要求で、要求ごとに期限
 //! （[`REQUEST_IO_TIMEOUT`]）を持つ。peer 拒否が続くときは `UdsListener::accept_with_backoff` が上限つきの指数バックオフを
 //! 入れ、連続回数と待ちを監査行に載せる（busy loop の防止。`grpc::UdsIncoming` と同じ状態機械。#4684）。
+//! ロックの取得後に VM の世代 ID を作って所属記録（`members`）を読み、読めなければ起動しない（fail-closed）。登録・解除は
+//! 所属記録へ書けたときだけ登録簿へ反映する。
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -16,8 +18,9 @@ use fandhe_container_plugin::{
 };
 
 use super::lock::KeeperLock;
+use super::members::{self, Generation};
 use super::protocol::{Reason, Request, Response};
-use super::registry::{Registry, Reject};
+use super::registry::{Membership, Registry, Reject};
 use super::{
     KeeperConfig, KeeperExit, REQUEST_IO_TIMEOUT, VM_STOP_DEADLINE, VmLifecycle, VmStopOutcome,
     from_plugin,
@@ -45,8 +48,8 @@ fn log(level: &'static str, message: &'static str) {
 /// 要求種別ごとの結果分類別カウント（REPAIR-4）。保持役のプロセス内だけで持ち、1 要求ごとの構造化ログに現在値を載せる。
 #[derive(Debug, Default)]
 struct OpStats {
-    /// `[種別][結果分類]` の件数。種別は register・unregister・status、結果分類は `reason_index` の 0〜4。
-    counts: [[u64; 5]; 3],
+    /// `[種別][結果分類]` の件数。種別は `op_of` の 0〜3、結果分類は `reason_index` の 0〜5。
+    counts: [[u64; 6]; 4],
 }
 
 impl OpStats {
@@ -72,6 +75,7 @@ fn reason_index(reason: Reason) -> usize {
         Reason::NotRegistered => 2,
         Reason::CapacityExceeded => 3,
         Reason::ShuttingDown => 4,
+        Reason::VmLost => 5,
     }
 }
 
@@ -82,6 +86,7 @@ fn reason_name(reason: Reason) -> &'static str {
         Reason::NotRegistered => "not_registered",
         Reason::CapacityExceeded => "capacity_exceeded",
         Reason::ShuttingDown => "shutting_down",
+        Reason::VmLost => "vm_lost",
     }
 }
 
@@ -90,6 +95,7 @@ fn op_of(request: &Request) -> (usize, &'static str) {
         Request::Register(_) => (0, "register"),
         Request::Unregister(_) => (1, "unregister"),
         Request::Status => (2, "status"),
+        Request::State(_) => (3, "state"),
     }
 }
 
@@ -120,15 +126,20 @@ fn reason_of(reject: Reject) -> Reason {
 }
 
 /// 要求を登録簿へ適用して応答を作る。
-fn apply(registry: &mut Registry, request: Request, now: Instant, pid: u32) -> Response {
+fn apply(registry: &mut Registry, request: &Request, now: Instant, pid: u32) -> Response {
     let reason = match request {
         Request::Register(id) => registry
-            .register(id)
+            .register(id.clone())
             .map_or_else(reason_of, |()| Reason::Ok),
         Request::Unregister(id) => registry
-            .unregister(&id, now)
+            .unregister(id, now)
             .map_or_else(reason_of, |()| Reason::Ok),
         Request::Status => Reason::Ok,
+        Request::State(id) => match registry.lookup(id) {
+            Membership::Live => Reason::Ok,
+            Membership::Lost => Reason::VmLost,
+            Membership::Unknown => Reason::NotRegistered,
+        },
     };
     Response {
         reason,
@@ -137,19 +148,43 @@ fn apply(registry: &mut Registry, request: Request, now: Instant, pid: u32) -> R
     }
 }
 
+/// 要求を適用し、登録簿が変わったら所属記録へ書いてから反映する。
+///
+/// 書けなければ登録簿を変えずにエラーを返す（記録とメモリの食い違いを作らない）。
+fn apply_and_record(
+    registry: &mut Registry,
+    request: &Request,
+    now: Instant,
+    pid: u32,
+    record: &Path,
+    generation: Generation,
+) -> Result<Response, TraitError> {
+    let mut next = registry.clone();
+    let response = apply(&mut next, request, now, pid);
+    let changed = matches!(request, Request::Register(_) | Request::Unregister(_))
+        && response.reason == Reason::Ok;
+    if changed {
+        members::store(record, next.entries(generation))?;
+        *registry = next;
+    }
+    Ok(response)
+}
+
 /// 1 接続の 1 要求を処理する。失敗は呼び出し側が接続を捨てる（受付ループは継続する）。
 fn serve_one(
     stream: &mut UdsStream,
     registry: &mut Registry,
     stats: &mut OpStats,
     pid: u32,
+    record: &Path,
+    generation: Generation,
 ) -> Result<(), TraitError> {
     let timeout = RpcTimeout::new(REQUEST_IO_TIMEOUT).map_err(from_plugin)?;
     let frame = stream.read_frame(timeout).map_err(from_plugin)?;
     let request = Request::decode(frame.payload())?;
     let (op, op_name) = op_of(&request);
     let started = Instant::now();
-    let response = apply(registry, request, started, pid);
+    let response = apply_and_record(registry, &request, started, pid, record, generation)?;
     let count = stats.record(op, response.reason);
     log_op(
         op_name,
@@ -174,11 +209,16 @@ pub fn run(
     let dir = RuntimeDir::ensure_under(base).map_err(from_plugin)?;
     let lock = KeeperLock::try_acquire(dir.path())?;
     let socket = dir.socket_path(SOCKET_NAME).map_err(from_plugin)?;
+    let generation = Generation::random()?;
+    let lost = members::load(dir.path(), generation)?;
+    if !lost.is_empty() {
+        log("warn", "vm keeper found containers of a lost vm");
+    }
     let listener = UdsListener::bind(&socket).map_err(from_plugin)?;
     log("info", "vm keeper started");
 
     let pid = std::process::id();
-    let mut registry = Registry::new(config.idle_grace(), Instant::now());
+    let mut registry = Registry::with_lost(config.idle_grace(), Instant::now(), lost);
     let mut observer = JsonLinesPeerAuthObserver::new();
     // peer 拒否の連続回数と待ち。解除は合格した接続の受理だけ（待ち切れでは解除しない。#2438 と同じ）。
     let mut peer_reject = PeerRejectBackoff::default();
@@ -199,7 +239,15 @@ pub fn run(
         match listener.accept_with_backoff(wait, &mut peer_reject, &mut observer) {
             Ok(mut stream) => {
                 other_errors = 0;
-                if serve_one(&mut stream, &mut registry, &mut stats, pid).is_err() {
+                let served = serve_one(
+                    &mut stream,
+                    &mut registry,
+                    &mut stats,
+                    pid,
+                    dir.path(),
+                    generation,
+                );
+                if served.is_err() {
                     log("warn", "vm keeper request failed");
                 }
             }
@@ -270,22 +318,51 @@ mod tests {
     fn mac4_apply_maps_registry_results_to_reasons() {
         let t0 = Instant::now();
         let mut r = Registry::new(Duration::from_secs(30), t0);
-        let reg = apply(&mut r, Request::Register(id("a")), t0, 7);
+        let reg = apply(&mut r, &Request::Register(id("a")), t0, 7);
         assert_eq!(
             (reg.reason, reg.refcount, reg.keeper_pid),
             (Reason::Ok, 1, 7)
         );
-        let dup = apply(&mut r, Request::Register(id("a")), t0, 7);
+        let dup = apply(&mut r, &Request::Register(id("a")), t0, 7);
         assert_eq!((dup.reason, dup.refcount), (Reason::AlreadyRegistered, 1));
-        let unknown = apply(&mut r, Request::Unregister(id("b")), t0, 7);
+        let unknown = apply(&mut r, &Request::Unregister(id("b")), t0, 7);
         assert_eq!(
             (unknown.reason, unknown.refcount),
             (Reason::NotRegistered, 1)
         );
-        let status = apply(&mut r, Request::Status, t0, 7);
+        let status = apply(&mut r, &Request::Status, t0, 7);
         assert_eq!((status.reason, status.refcount), (Reason::Ok, 1));
-        let un = apply(&mut r, Request::Unregister(id("a")), t0, 7);
+        let un = apply(&mut r, &Request::Unregister(id("a")), t0, 7);
         assert_eq!((un.reason, un.refcount), (Reason::Ok, 0));
+    }
+
+    #[test]
+    fn mac4_2279_record_failure_leaves_registry_unchanged() {
+        let t0 = Instant::now();
+        let g = Generation::random().expect("generation");
+        let mut r = Registry::new(Duration::from_secs(30), t0);
+        let missing = Path::new("/nonexistent-fandhe-vm-keeper-2279");
+        let e = apply_and_record(&mut r, &Request::Register(id("a")), t0, 7, missing, g)
+            .expect_err("store fails");
+        assert_eq!(e.code(), ErrorCode::Internal);
+        assert_eq!(r.lookup(&id("a")), Membership::Unknown);
+        // 変更の無い要求は記録へ書かない。
+        let st =
+            apply_and_record(&mut r, &Request::State(id("a")), t0, 7, missing, g).expect("state");
+        assert_eq!(st.reason, Reason::NotRegistered);
+    }
+
+    #[test]
+    fn mac4_2279_state_reports_live_lost_and_unknown() {
+        let t0 = Instant::now();
+        let g = Generation::random().expect("generation");
+        let lost = [(id("old"), g)].into_iter().collect();
+        let mut r = Registry::with_lost(Duration::from_secs(30), t0, lost);
+        apply(&mut r, &Request::Register(id("a")), t0, 7);
+        let of = |r: &mut Registry, n| apply(r, &Request::State(id(n)), t0, 7).reason;
+        assert_eq!(of(&mut r, "a"), Reason::Ok);
+        assert_eq!(of(&mut r, "old"), Reason::VmLost);
+        assert_eq!(of(&mut r, "x"), Reason::NotRegistered);
     }
 
     // plugin の分類が構造化エラーの分類へ写ること（DataLoss は Internal へ倒す）。

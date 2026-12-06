@@ -18,7 +18,7 @@ fn main() -> ExitCode {
     if let Err(e) = wsl_exe_path() {
         return ExitCode::from(fail(e.code()));
     }
-    // distro 選択（#4676）の後は `exec_in_guest_with_recorder`（期限は `relay_deadline`、記録先は
-    // `StderrJsonRecorder`）の結果を `finish` で写す。
+    // distro 選択（#4676）の後は `exec_in_guest_with_recorder`（期限は `relay_deadline`、割り込みは
+    // `install_interrupt_relay`、記録先は `StderrJsonRecorder`）の結果を `finish` で写す。
     ExitCode::from(fail(WinErrorCode::Unimplemented))
 }

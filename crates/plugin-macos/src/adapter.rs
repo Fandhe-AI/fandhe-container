@@ -2162,6 +2162,14 @@ mod tests {
         let p = || PathBuf::from("/x");
         let cfg = |e| PlatformError::Config(e);
         assert_eq!(pe(cfg(ConfigError::InvalidCpuCount)).0, C::InvalidArgument);
+        // MAC-4・#2280: 共有ルート外・symlink 経由の bind ソースは INVALID_ARGUMENT。
+        for e in [
+            ConfigError::BindSourceOutsideSharedRoots { path: p() },
+            ConfigError::BindSourceSymlink { path: p() },
+            ConfigError::BindSourceNotNormalized { path: p() },
+        ] {
+            assert_eq!(pe(cfg(e)).0, C::InvalidArgument);
+        }
         assert_eq!(
             pe(cfg(ConfigError::PathIo {
                 field: fandhe_container_platform_macos::config::ConfigField::Kernel,

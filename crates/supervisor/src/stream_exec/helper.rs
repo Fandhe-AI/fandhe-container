@@ -1,76 +1,27 @@
-//! stream-exec helper の本体（CRI の Exec の本番 backend のサーバー側。SUP-6・SEC-1・REPAIR-5・#3760）。
+//! stream-exec helper の本体（CRI の Exec の本番 backend のサーバー側。SUP-6・SEC-1・REPAIR-5）。
 //!
-//! # 役割と呼び出し文脈
+//! plugin-cri が CRI の Exec 要求ごとに supervisor の実行ファイルを第 1 引数 `stream-exec` で起動し、その単一スレッドの
+//! プロセスの中で `exec::run_command_with_pidfd_output_notify` を通して結果を返す。方式は
+//! `docs/design/cri-streaming-server.md`「本番 backend の設計」（案 α）で、制御チャネル（`control`）には新しい種別を
+//! 足さず、既存の kind 6（起動時 pidfd の複製の受け取り）と kind 7（exec 子 cgroup の通知）を
+//! [`crate::control::ControlExecHandover`] 経由で使う。plugin-cri との間は fd 0 の socketpair（[`super::channel`]・
+//! [`super::wire`]）。起動の形は [`stream_exec_command`]、引数は [`StreamExecArgs`]。
 //!
-//! plugin-cri（#3761）が CRI の Exec 要求ごとに supervisor の実行ファイルを第 1 引数 `stream-exec` で起動し、
-//! その単一スレッドのプロセスの中で `exec::run_command_with_pidfd_output_notify` を通して結果を返す。
-//! 方式の選定は `docs/design/cri-streaming-server.md`「本番 backend の設計」（#3752。案 α）で、制御チャネル（`control`）
-//! には新しい種別を足さない。helper が既存の kind 6（起動時 pidfd の複製の受け取り）と kind 7（exec 子 cgroup の通知）
-//! を [`crate::control::ControlExecHandover`] 経由で使い、plugin-cri との間は fd 0 の socketpair
-//! （[`super::channel`]・[`super::wire`]）で結ぶ。bin の `main` が [`is_stream_exec_invocation`] で `run_main` より前に
-//! 振り分ける（結果を channel で返すため `run_main` の fd 検証・結果チャネルを通さない）。
-//!
-//! # 契約（fd の割り当て）
+//! # 契約
 //!
 //! - fd 0: plugin-cri との channel（socket であることを確かめる。socket でなければ診断行を fd 2 に出して終了コード 1）
 //! - fd 1: `/dev/null`（helper 自身は書かない。コマンドの stdout は channel で受け取った fd）
-//! - fd 2: 診断行。起動の失敗は段名・分類・errno の 1 行（[`HelperFailure::diagnostic_line`]。語彙は [`super::diag`]。#4284）を
-//!   `Result` の送信より前に書く（plugin-cri の読み手が停止後の短い drain で確実に拾えるように）。`Result` の送信が失敗した
-//!   ときは `helper_result_send` の行を足す。子の段の失敗（`NotStarted`）は `Result` frame が段を運ぶので行を足さない。
-//!   要求元の消滅で取り消したときの行（`code` と `message`）は従来の形のまま（実機前提の試験が照合する。#4166）。core の診断 JSON 行もここへ出る
-//! - 環境変数は空・cwd は `/`（[`stream_exec_command`]）。引数は [`StreamExecArgs`] の形式
-//!
-//! # 処理順
-//!
-//! `close_fds_from(3)` → fd 0 を channel として確保 → `set_dumpable(false)` → 引数の解釈 → 状態記録の照合（`Running` かつ
-//! pid が `--expect-pid` と一致。不一致は exec も監査もしない）→ launch 時 env の読み込み → 監査 sink の構築（作れなければ
-//! exec も pidfd の要求もしない。SEC-4）→ kind 6 で pidfd の複製を受ける（孤児は `Unavailable`。記録 pid からの
-//! `pidfd_open` へは縮退しない。SEC-1）→ `StdioHandover` の受信（mask は `--stdio` と一致が必要）→ exec の通し
-//! （`on_created` で kind 7 の通知と ack の後に、exec 子 cgroup の名前を載せた `Started` を送る。#4221）→ exec の待ちの刻みごとに fd 0 の `Signal` を受けて `SignalAck` を返す（wire v4・#4282。`signal_tick`）。コマンドの pid が worker から届けば `Spawned` を送る（刻みで届かなかった短命なコマンドは後始末で `Result` の前に送る。#4316）
-//! → `Result` の送信。以降の失敗はすべて `Result` frame で返す。
-//!
-//! # コマンドへのシグナル（#4282・SUP-6・CRI-5・SEC-1）
-//!
-//! plugin-cri の `Signal`（許可リスト [`super::wire::ExecSignal`]。SIGKILL は含まない）を、worker から渡されたコマンドの pidfd へ
-//! `pidfd_send_signal` する（`exec::CommandSignaler`。子孫へは送らない）。保留は 1 件まで、pidfd が未着の間は 2 秒まで再試行して
-//! `not_started`。受信に失敗した後は以後受けず ack も返さない（診断行 1 行。exec は止めない）。helper は seccomp・Landlock を受けて
-//! いないので、rootless でもコンテナの user namespace の所有者として CAP_KILL を持つ。詳細は `docs/design/shim-v2-production-binary.md`
-//! 「exec のシグナル」。
-//!
-//! # 接続断・期限（REPAIR-5）
-//!
-//! すべての待ち（kind 6・stdio・kind 7・exec 全体・結果の送信）に期限がある。plugin-cri が helper を kill すれば、
-//! helper が持つ制御チャネルの接続が閉じ、supervisor の `exec_guard` が通知済みの exec 子 cgroup を回収する。
-//! PDEATHSIG は使わない（plugin-cri は多スレッドで、子を作ったスレッドの終了で誤発火するため。`unsafe` も足さない）。
+//! - fd 2: 診断行（語彙は [`super::diag`]）。core の診断 JSON 行もここへ出る。書く順序は `run_stream_exec_main` の doc
+//! - 処理順: `close_fds_from(3)` → fd 0 を channel として確保 → `set_dumpable(false)` → 引数の解釈 →
+//!   `serve_reporting` の各段（順序と各段の契約はその doc）。以降の失敗はすべて `Result` frame で返す
+//! - コマンドへのシグナル（SUP-6・CRI-5・SEC-1）: 許可リスト・送り先・権限の前提は `signal_tick` の doc
+//! - 接続断・期限（REPAIR-5）: すべての待ち（kind 6・stdio・kind 7・exec 全体・結果の送信）に期限がある。
+//!   plugin-cri が helper を kill すれば、helper が持つ制御チャネルの接続が閉じ、supervisor の `exec_guard` が
+//!   通知済みの exec 子 cgroup を回収する。PDEATHSIG は使わない（plugin-cri は多スレッドで、子を作ったスレッドの
+//!   終了で誤発火するため。`unsafe` も足さない）
 //!
 //! # 未実装・残余（REPAIR-3）
 //!
-//! - tty（`--tty`。#4416）: helper は引数 `--tty` を受け、stdio の fd を受けずに（`--stdio 0`。併用は `InvalidArgument`）
-//!   exec の `ExecLaunchIo::pty` を渡す。worker が再適用の後にコンテナの devpts で pty を割り当て、親の応答者の刻みで受けた
-//!   master を channel の `PtyMaster` で要求元へ送る。送信順は `Started` → `PtyMaster` → `Spawned` → `SignalAck` → `Result`
-//!   で、master を送れなかった exec は `Spawned` を送らず `Result` の失敗で終える。診断行の段の意味（#4446・REPAIR-4）:
-//!   - `helper_pty_master`: exec 層から受け渡しの失敗が通知された（受信の検証で拒否・期限切れ・未知の受信結果・master を
-//!     渡さずに worker が成功）、または tty なのに master を送れないままコマンドの結果だけが届いた。分類は `Result` の
-//!     `Failed(code)` と同じ（例: master でない fd は `INVALID_ARGUMENT`）。残る窓: 拒否の通知の後に worker 自身の失敗
-//!     （違反・期限切れ）が返った場合も段はこれで、分類は worker の失敗のものになる。
-//!   - `helper_pty_master_send`: 検証済みの master を channel の `PtyMaster` で送れなかった（errno あり）。
-//!   - `helper_exec`: 上記以外の exec 層の失敗。tty の割り当て前に worker が自分の失敗で終わった場合を含む。
-//!
-//!   plugin-cri 側の有効化（`HelperCapabilities.tty`・`without_tty` の撤去）も #4417 で実装済み。
-//!   初期の端末サイズは 0 行 0 列で、kubelet の最初の resize で決まる。
-//! - 受け取る stdio の fd は socket か FIFO に限る（`require_stdio_kinds`。#3761・SEC-1）。plugin-cri 側の結線は #3761 で実装済み。
-//! - 要求元（plugin-cri）の異常終了の検知（#4166・SUP-6・SEC-1・REPAIR-5）: exec の間、supervisor の serve ループの刻みごとに
-//!   fd 0 を `poll(timeout = 0)` で見て（[`channel::requester_gone`]。読まない・消費しない）、`POLLHUP`・`POLLERR`・
-//!   `POLLRDHUP`・`POLLNVAL` なら exec を取り消す（コマンドの停止と exec 子 cgroup の回収の後に `Unavailable` で終わる。
-//!   fd 2 に診断行を 1 行出す）。通常は要求元の消滅から 2 秒以内に終わる。取り消しは短絡に限り、判定の失敗・検知できない場合は
-//!   従来どおり exec の期限（`--timeout-ms`）で終わる（上限は期限 + `hold_grace`）。残る窓: listener の受け渡し前（既存の短い
-//!   期限に任せる）・seccomp の通知の処理中（記録の期限つきで最大 5 秒遅れる）・要求元が自分の channel の端を他プロセスへ
-//!   漏らした場合（端が閉じず検知できない）。
-//! - launch 時 env の読み込み（`launch_env_for`）は I/O が止まり得るが、単一スレッドを保つため期限つきの作業スレッドで
-//!   包まない（healthcheck helper・CLI exec と同じ残余）。
-//! - 起動失敗の errno は OS の errno があるときだけ運べる。状態ストア・launch env・監査 sink・要求の検証の失敗は core の
-//!   `TraitError` が errno を持たないため `none` になる（#4284。`TraitError` へ errno を持たせる案は別 issue）。
-//! - env は受け付けない（CRI は env を渡さず、基底は `config.json` の `process.env` と launch 時 env だけ。SEC-1）。
 //! - `argv` の先頭（コマンド本体）は絶対パスのみ（PATH 探索は #2439 の判断待ち）。
 
 use std::ffi::{OsStr, OsString};
@@ -118,6 +69,7 @@ const STDIO_BUDGET: Duration = Duration::from_secs(5);
 const SEND_BUDGET: Duration = Duration::from_secs(5);
 
 /// bin の main が helper へ振り分ける呼び出しか（第 1 引数が `stream-exec`）。`run_main` より前に判定する。
+/// 結果を channel で返すため、`run_main` の fd 検証・結果チャネルは通さない。
 pub fn is_stream_exec_invocation(first: Option<&OsStr>) -> bool {
     first == Some(OsStr::new(STREAM_EXEC_SUBCOMMAND))
 }
@@ -125,11 +77,12 @@ pub fn is_stream_exec_invocation(first: Option<&OsStr>) -> bool {
 /// helper の引数（検証済み）。
 ///
 /// 形式: `--root <絶対パス> --id <ContainerId> --expect-pid <n> --timeout-ms <n> --stdio <0..7> [--tty] -- <argv0> [<arg>...]`。
-/// `--tty` は値を持たない flag で、指定時は stdio の fd を受けない（`--stdio 0` のみ。併用は拒否。#4416）。
+/// `--tty` は値を持たない flag で、指定時は stdio の fd を受けない（`--stdio 0` のみ。併用は拒否）。
 /// 各オプションはちょうど 1 回。未知（`--env` を含む）・重複・欠落・`--` の欠落・空のコマンドは拒否する。コマンドは
 /// シェルを通さない argv の配列で、先頭は絶対パスのみ。件数は `ENTRYPOINT_MAX_ARGS`（CLI の exec と同じ上限。CRI の
 /// Exec の cmd も利用者の任意コマンドのため）を超えた時点で集めるのをやめて拒否し、1 要素と合計のサイズ・NUL は
 /// [`ExecRequest::new`] が検証する。
+/// env は受け付けない（CRI は env を渡さず、基底は `config.json` の `process.env` と launch 時 env だけ。SEC-1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamExecArgs {
     root: PathBuf,
@@ -137,7 +90,7 @@ pub struct StreamExecArgs {
     expect_pid: NonZeroU32,
     timeout: Duration,
     stdio: StdioMask,
-    /// tty の exec か（#4416）。`true` のとき `stdio` の mask は 0。
+    /// tty の exec か。`true` のとき `stdio` の mask は 0。
     tty: bool,
     command: Vec<String>,
 }
@@ -189,8 +142,13 @@ impl StreamExecArgs {
         })
     }
 
-    /// tty の exec にする（`--tty`。#4416・CRI-6）。stdio の fd を 1 本でも受ける組（mask が 0 でない）は `InvalidArgument`
+    /// tty の exec にする（`--tty`。CRI-6）。stdio の fd を 1 本でも受ける組（mask が 0 でない）は `InvalidArgument`
     /// （コマンドの fd 0〜2 は pty の slave になるため。`parse` も同じ規則を通す）。
+    ///
+    /// helper は exec の `ExecLaunchIo::pty` を渡す。worker が再適用の後にコンテナの devpts で pty を割り当て、
+    /// 親の応答者の刻みで受けた master を channel の `PtyMaster` で要求元へ送る。送信順は `Started` → `PtyMaster` →
+    /// `Spawned` → `SignalAck` → `Result` で、master を送れなかった exec は `Spawned` を送らず `Result` の失敗で終える。
+    /// 診断行の段の意味（REPAIR-4）は `HelperStage::PtyMaster`・`PtyMasterSend`・`Exec` の doc。
     pub fn with_tty(mut self) -> Result<Self, TraitError> {
         if self.stdio.bits() != 0 {
             return Err(invalid());
@@ -396,7 +354,7 @@ pub fn outcome_from_result(
     }
 }
 
-/// 実行役の成功側（終了状態と、起動したコマンドのホスト側 pid。#4316）。
+/// 実行役の成功側（終了状態と、起動したコマンドのホスト側 pid）。
 ///
 /// `command_pid` は `Command`（コマンドが起動して終了した）ときだけ `Some`。短命なコマンドが刻みの中継より先に終わっても、
 /// 後始末で `Spawned` を `Result` より前に送るための控え（[`serve_reporting`]）。
@@ -434,6 +392,9 @@ pub struct Deps<'a> {
     /// 監査 sink の生成口。
     pub make_sink: &'a SinkFactory<'a>,
     /// launch 時 env の読み込み口。
+    ///
+    /// 本番の `launch_env_for` は I/O が止まり得るが、単一スレッドを保つため期限つきの作業スレッドで包まない
+    /// （healthcheck helper・CLI exec と同じ残余）。
     pub launch_env: &'a LaunchEnvLoader<'a>,
     /// exec の実行役。
     pub run: &'a Runner<'a>,
@@ -464,7 +425,7 @@ fn started_send_deadline(now: Instant, total_deadline: Instant) -> Instant {
     total_deadline.min(now + SEND_BUDGET)
 }
 
-/// [`serve_reporting`] の結果: `Result` frame の値と、起動の失敗の段・errno（#4284）。
+/// [`serve_reporting`] の結果: `Result` frame の値と、起動の失敗の段・errno。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeReport {
     /// `Result` frame として送る値。
@@ -492,13 +453,29 @@ fn early_channel(stage: HelperStage, e: &ChannelError) -> ServeReport {
     early(stage, e.code(), e.errno())
 }
 
-/// 前提検査から exec の通しまで（処理順はモジュール doc）。`channel` へは `Started`・`Spawned`・`SignalAck` を送り、`Result` は返り値で
-/// 呼び出し側（[`run_stream_exec_main`]）が送る。失敗の段・errno が要るときは [`serve_reporting`]。
+/// 前提検査から exec の通しまで（処理順は `serve_reporting` の doc）。`channel` へは `Started`・`Spawned`・`SignalAck` を送り、
+/// `Result` は返り値で呼び出し側（[`run_stream_exec_main`]）が送る。失敗の段・errno が要るときは [`serve_reporting`]。
 pub fn serve(channel: &UnixStream, args: &StreamExecArgs, deps: &Deps<'_>) -> StreamExecOutcome {
     serve_reporting(channel, args, deps).outcome
 }
 
-/// [`serve`] と同じ処理で、`Result` の値に加えて起動の失敗の段・errno を返す（fd 2 の診断行用。SUP-6・REPAIR-4・#4284）。
+/// [`serve`] と同じ処理で、`Result` の値に加えて起動の失敗の段・errno を返す（fd 2 の診断行用。SUP-6・REPAIR-4）。
+///
+/// 処理順: 状態記録の照合（`Running` かつ pid が `--expect-pid` と一致。不一致は exec も監査もしない）→ launch 時 env
+/// の読み込み → 監査 sink の構築（作れなければ exec も pidfd の要求もしない。SEC-4）→ kind 6 で pidfd
+/// の複製を受ける（孤児は `Unavailable`。記録 pid からの `pidfd_open` へは縮退しない。SEC-1）→ `StdioHandover`
+/// の受信（mask は `--stdio` と一致が必要）→ exec の通し（`on_created` で kind 7 の通知と ack の後に、exec 子 cgroup
+/// の名前を載せた `Started` を送る）→ exec の待ちの刻みごとに fd 0 の `Signal` を受けて `SignalAck` を返す（wire v4。
+/// `signal_tick`）。コマンドの pid が worker から届けば `Spawned` を送る（刻みで届かなかった短命なコマンドは後始末で
+/// `Result` の前に送る）→ `Result` の送信。以降の失敗はすべて `Result` frame で返す。
+///
+/// 要求元（plugin-cri）の異常終了の検知（SUP-6・SEC-1・REPAIR-5）: exec の間、supervisor の serve ループの刻みごとに fd 0
+/// を [`channel::requester_gone`] で見て、消滅なら exec を取り消す（コマンドの停止と exec 子 cgroup の回収の後に
+/// `Unavailable` で終わる。fd 2 に診断行を 1 行出す）。通常は要求元の消滅から 2 秒以内に終わる。
+/// 取り消しは短絡に限り、判定の失敗・検知できない場合は exec の期限（`--timeout-ms`）で終わる（上限は期限 +
+/// `hold_grace`）。残る窓: listener の受け渡し前（既存の短い期限に任せる）・seccomp
+/// の通知の処理中（記録の期限つきで最大 5 秒遅れる）・要求元が自分の channel
+/// の端を他プロセスへ漏らした場合（端が閉じず検知できない）。
 pub fn serve_reporting(
     channel: &UnixStream,
     args: &StreamExecArgs,
@@ -555,7 +532,7 @@ pub fn serve_reporting(
         Ok(fds) => fds,
         Err(e) => return early_channel(HelperStage::StdioHandover, &e),
     };
-    // 受け取った fd の種別を exec より前に検査する。不一致は fork も kind 7 の通知もせず終える（SEC-1・#3761）。
+    // 受け取った fd の種別を exec より前に検査する。不一致は fork も kind 7 の通知もせず終える（SEC-1）。
     if let Err(failure) = require_stdio_kinds(&fds) {
         return ServeReport {
             outcome: StreamExecOutcome::Failed(failure.code),
@@ -568,7 +545,7 @@ pub fn serve_reporting(
         return early(HelperStage::Deadline, ErrorCode::Timeout, None);
     }
     // 通知（kind 7 と ack）に成功してから `Started` を送る。どちらかが失敗したら worker を fork せず exec を中止する。
-    // 失敗の段と errno は実行役の `Err` へ写る前にここで覚える（core の `TraitError` は errno を持たない。#4284）。
+    // 失敗の段と errno は実行役の `Err` へ写る前にここで覚える（core の `TraitError` は errno を持たない）。
     let created_failure: std::cell::Cell<Option<HelperFailure>> = std::cell::Cell::new(None);
     let on_created = |name: &ExecCgroupName| -> Result<(), TraitError> {
         if let Err(e) = handover.notify_created_with_errno(name, total_deadline) {
@@ -593,7 +570,7 @@ pub fn serve_reporting(
             TraitError::new(e.code(), "failed to report the exec start to the caller")
         })
     };
-    // 要求元（plugin-cri）の消滅の検知（#4166）。fd 0 の channel を読まずに `poll(timeout = 0)` で見て、消滅なら exec を
+    // 要求元（plugin-cri）の消滅の検知。fd 0 の channel を読まずに `poll(timeout = 0)` で見て、消滅なら exec を
     // 取り消す（短絡に限り、期限と `hold_grace` は弱めない）。取り消したかは診断行のために覚える。
     let cancelled = std::cell::Cell::new(false);
     let cancel = || {
@@ -603,15 +580,15 @@ pub fn serve_reporting(
         }
         gone
     };
-    // コマンドへのシグナル（#4282）。exec の刻みごとに fd 0 の `Signal` を受け、コマンドの pidfd へ送って `SignalAck` を返す。
+    // コマンドへのシグナル。exec の刻みごとに fd 0 の `Signal` を受け、コマンドの pidfd へ送って `SignalAck` を返す。
     let signal_state = SignalState {
         tty,
         ..SignalState::default()
     };
-    // tty の exec の pty master の受け取り（#4416）。親が応答者の刻みで受けた検証済みの master を、`Started` の後・`Spawned` の前に
+    // tty の exec の pty master の受け取り。親が応答者の刻みで受けた検証済みの master を、`Started` の後・`Spawned` の前に
     // 1 回だけ `PtyMaster` として送る。送信後は master を drop して helper に複製を残さない。送信の失敗は段を覚えて exec を止める。
     let pty_failure: std::cell::Cell<Option<HelperFailure>> = std::cell::Cell::new(None);
-    // exec 層が通知した受け渡しの失敗（受信の検証で拒否・期限切れ・master 未着。#4446）。段 `helper_pty_master` で報告する。
+    // exec 層が通知した受け渡しの失敗（受信の検証で拒否・期限切れ・master 未着）。段 `helper_pty_master` で報告する。
     let pty_handover_failed = std::cell::Cell::new(false);
     let pty_hook = |event: ExecPtyEvent<'_>| -> Result<(), TraitError> {
         let ExecPtyEvent::Master(master) = event else {
@@ -676,7 +653,7 @@ pub fn serve_reporting(
             "stream-exec requester went away; exec cancelled",
         );
     }
-    // 短命なコマンドが刻みの中継より先に終わったときのため、起動したコマンドの pid を結果から控える（#4316）。
+    // 短命なコマンドが刻みの中継より先に終わったときのため、起動したコマンドの pid を結果から控える。
     let runner_pid = result.as_ref().ok().and_then(|r| r.command_pid);
     let mut outcome = outcome_from_result(result.map(|r| r.exit));
     // tty なのに master を送れていないのに、コマンドの結果だけが届いた exec は成功にしない（`Spawned` も送らない。fail-closed）。
@@ -691,11 +668,11 @@ pub fn serve_reporting(
     if pty_missing {
         outcome = StreamExecOutcome::Failed(ErrorCode::Internal);
     }
-    // 刻みで送れていなければ、保留の ack と `Result` より前に `Spawned` を送る（`Spawned` は常に `Result` の前。#4316）。
+    // 刻みで送れていなければ、保留の ack と `Result` より前に `Spawned` を送る（`Spawned` は常に `Result` の前）。
     if let Some(pid) = runner_pid {
         send_spawned_once(channel, &signal_state, pid);
     }
-    // exec が終わった時点で保留のシグナルがあれば、`Result` の前に ack を返す（#4282）。コマンドが終わっていれば
+    // exec が終わった時点で保留のシグナルがあれば、`Result` の前に ack を返す。コマンドが終わっていれば
     // `exited`、そうでなければ pidfd が届かないままだったので `not_started`。要求元が消えていれば送れず、結果は捨てる。
     if let Some((signal, _)) = signal_state.pending.take() {
         let code = match outcome {
@@ -706,7 +683,7 @@ pub fn serve_reporting(
     }
     // 失敗の段: 通知・`Started` の送信で覚えたもの、master の送信の失敗（`helper_pty_master_send`）、exec 層が通知した
     // 受け渡しの失敗（`helper_pty_master`。分類は最終の outcome のもの）、master 未着（`helper_pty_master`）の順に優先し、
-    // 無ければ実行役の失敗（`Failed`）を `helper_exec` とする。取り消し（要求元の消滅）は従来の行があるので足さない。
+    // 無ければ実行役の失敗（`Failed`）を `helper_exec` とする。取り消し（要求元の消滅）は専用の行があるので足さない。
     let handover_code = match outcome {
         StreamExecOutcome::Failed(code) if pty_handover_failed.get() => Some(code),
         _ => None,
@@ -737,22 +714,22 @@ const SIGNAL_START_GRACE: Duration = Duration::from_secs(2);
 /// `SignalAck` の送信に割り当てる上限（exec の待ちの刻みの中で呼ばれるため短くする。REPAIR-5）。
 const SIGNAL_ACK_BUDGET: Duration = Duration::from_millis(500);
 
-/// helper が持つシグナルの状態（単一スレッド。#4282）。
+/// helper が持つシグナルの状態（単一スレッド）。
 #[derive(Default)]
 struct SignalState {
     /// 受け取って結果を返していないシグナルと、受け取った時刻（保留は 1 件まで）。
     pending: std::cell::Cell<Option<(ExecSignal, Instant)>>,
     /// 受信に失敗した（frame の境界を信頼できないため、以後は受信も ack の送信もしない）。
     dead: std::cell::Cell<bool>,
-    /// `Spawned` を送る試行を済ませた（成功・失敗を問わず再送しない。#4316）。
+    /// `Spawned` を送る試行を済ませた（成功・失敗を問わず再送しない）。
     spawned_sent: std::cell::Cell<bool>,
-    /// tty の exec か（#4416）。`true` の間は `PtyMaster` を送るまで `Spawned` を送らない（順序の契約。REPAIR-2）。
+    /// tty の exec か。`true` の間は `PtyMaster` を送るまで `Spawned` を送らない（順序の契約。REPAIR-2）。
     tty: bool,
-    /// `PtyMaster` を送り終えた（高々 1 回。#4416）。
+    /// `PtyMaster` を送り終えた（高々 1 回）。
     pty_sent: std::cell::Cell<bool>,
 }
 
-/// `Spawned` を高々 1 回だけ best-effort で送る（#4316・SUP-6）。送信の失敗は握りつぶす（pid は表示用で、`Result` と exec は
+/// `Spawned` を高々 1 回だけ best-effort で送る（SUP-6）。送信の失敗は握りつぶす（pid は表示用で、`Result` と exec は
 /// 止めない）。部分書き込みで後続の frame の境界が崩れる窓は `SignalAck` と同じ残余（期限は [`SIGNAL_ACK_BUDGET`]）。
 fn send_spawned_once(channel: &UnixStream, state: &SignalState, pid: NonZeroU32) {
     // tty の exec は `PtyMaster` の後でなければ `Spawned` を送らない（送れていなければ送らず、試行も済ませない）。
@@ -765,13 +742,19 @@ fn send_spawned_once(channel: &UnixStream, state: &SignalState, pid: NonZeroU32)
     let _ = channel::send_spawned(channel, pid, Instant::now() + SIGNAL_ACK_BUDGET);
 }
 
-/// exec の待ちの刻みごとのシグナル処理（[`ExecLaunchIo::signal`] の実体。#4282・SUP-6・SEC-1・REPAIR-5）。
+/// exec の待ちの刻みごとのシグナル処理（[`ExecLaunchIo::signal`] の実体。SUP-6・SEC-1・REPAIR-5）。
 ///
-/// 保留が無ければ fd 0 の `Signal` を 1 件だけ（待たずに）受ける。保留があれば [`CommandSignaler::deliver`] を試し、結果を
-/// `SignalAck` で返す（`NotStarted` は [`SIGNAL_START_GRACE`] まで保留して再試行）。受信に失敗した（壊れた frame・許可外の番号・
-/// 旧い版・fd 付き）ときは以後シグナルを受けず（ack も返さない）、固定語彙の診断行を 1 行出す。exec は止めず従来の期限で終わる。
+/// plugin-cri の `Signal`（許可リスト [`super::wire::ExecSignal`]。SIGKILL は含まない）を、worker から渡されたコマンドの pidfd
+/// へ `pidfd_send_signal` する（`exec::CommandSignaler`。子孫へは送らない）。helper は seccomp・Landlock を受けていないので、
+/// rootless でもコンテナの user namespace の所有者として CAP_KILL を持つ。詳細は `docs/design/shim-v2-production-binary.md`「exec
+/// のシグナル」。
+///
+/// 保留が無ければ fd 0 の `Signal` を 1 件だけ（待たずに）受ける。保留があれば [`CommandSignaler::deliver`] を試し、
+/// 結果を `SignalAck` で返す（`NotStarted` は [`SIGNAL_START_GRACE`] まで保留して再試行）。受信に失敗した（壊れた
+/// frame・許可外の番号・旧い版・fd 付き）ときは以後シグナルを受けず（ack も返さない）、固定語彙の診断行を 1
+/// 行出す。exec は止めず exec の期限で終わる。
 fn signal_tick(channel: &UnixStream, state: &SignalState, signaler: &dyn CommandSignaler) {
-    // コマンドの pid が worker から届いていれば、同じ刻みの `SignalAck` より前に `Spawned` を送る（#4316）。
+    // コマンドの pid が worker から届いていれば、同じ刻みの `SignalAck` より前に `Spawned` を送る。
     if !state.spawned_sent.get()
         && let Some(pid) = signaler.command_pid()
     {
@@ -809,7 +792,7 @@ fn signal_tick(channel: &UnixStream, state: &SignalState, signaler: &dyn Command
     let _ = channel::send_signal_ack(channel, signal, code, Instant::now() + SIGNAL_ACK_BUDGET);
 }
 
-/// 受け取った stdin・stdout・stderr の fd が AF_UNIX の socket か FIFO（pipe）であることを確かめる（SUP-6・SEC-1・#3761）。
+/// 受け取った stdin・stdout・stderr の fd が AF_UNIX の socket か FIFO（pipe）であることを確かめる（SUP-6・SEC-1）。
 ///
 /// 通常ファイル・ディレクトリ・文字デバイス（tty・pty・`/dev/null` を含む）・ブロックデバイスは `InvalidArgument`。
 /// ホストの端末 fd をコンテナのコマンドへ渡すと `TIOCSTI` 等で境界を越えうるため、plugin-cri が作る socketpair か
@@ -837,7 +820,7 @@ fn require_stdio_kinds(fds: &channel::StdioFds) -> Result<(), HelperFailure> {
     Ok(())
 }
 
-/// fd 0 の複製を channel として確保する。socket でなければ `None`（fail-closed）。`unsafe` を使わず、複製した fd が
+/// fd 0 の複製を channel として確保する。socket でなければ `Err`（段 `Channel`。fail-closed）。`unsafe` を使わず、複製した fd が
 /// socket であることを `fstat` で確かめてから `UnixStream` にする。
 fn channel_from_stdin() -> Result<UnixStream, HelperFailure> {
     let fail = |errno: Option<i32>| {
@@ -856,6 +839,7 @@ fn channel_from_stdin() -> Result<UnixStream, HelperFailure> {
 }
 
 /// fd 2 へ構造化された診断行を 1 本書く（要求元の消滅の取り消しの行。固定語彙のみ）。
+/// 取り消したときの行（`code` と `message`）の形は変えない（実機前提の試験が照合する）。
 fn diagnose(code: &str, message: &str) {
     let mut err = std::io::stderr();
     let _ = writeln!(err, "{{\"code\":\"{code}\",\"message\":\"{message}\"}}");
@@ -863,6 +847,11 @@ fn diagnose(code: &str, message: &str) {
 }
 
 /// helper の入口。`args` はサブコマンド名を除いた引数列。結果を channel へ送れたら 0、送れなければ 1 を返す。
+///
+/// fd 2 の診断行: 起動の失敗は段名・分類・errno の 1 行（[`HelperFailure::diagnostic_line`]。語彙は [`super::diag`]）を `Result`
+/// の送信より前に書く（plugin-cri の読み手が停止後の短い drain で確実に拾えるように）。`Result`
+/// の送信が失敗したときは `helper_result_send` の行を足す。子の段の失敗（`NotStarted`）は `Result` frame
+/// が段を運ぶので行を足さない。
 pub fn run_stream_exec_main<I>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = OsString>,
@@ -960,7 +949,7 @@ mod tests {
         ])
     }
 
-    /// SUP-6・REPAIR-5（#4284）: 満杯の診断 socket へも `write_failure_line_to` は停止せず戻り、空きがあれば行が届く。
+    /// SUP-6・REPAIR-5: 満杯の診断 socket へも `write_failure_line_to` は停止せず戻り、空きがあれば行が届く。
     #[test]
     fn sup6_4284_write_failure_line_does_not_block_on_full_socket() {
         let (a, mut b) = UnixStream::pair().unwrap();
@@ -993,7 +982,7 @@ mod tests {
         assert_eq!(&buf[..n], expected.as_bytes());
     }
 
-    /// SUP-6・REPAIR-5（#3760）: `Started` の送信期限は `total_deadline` で頭打ちになり、期限後は送られず `Timeout` になる。
+    /// SUP-6・REPAIR-5: `Started` の送信期限は `total_deadline` で頭打ちになり、期限後は送られず `Timeout` になる。
     #[test]
     fn sup6_3760_started_send_deadline_is_capped_by_total_deadline() {
         let now = Instant::now();
@@ -1022,7 +1011,7 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidArgument, "{why}");
     }
 
-    /// SUP-6・REPAIR-2（#3760）: 正常な引数は検証済みの値になり、`to_args` で元の並びへ戻る。
+    /// SUP-6・REPAIR-2: 正常な引数は検証済みの値になり、`to_args` で元の並びへ戻る。
     #[test]
     fn sup6_3760_parse_roundtrips_the_documented_form() {
         let parsed = StreamExecArgs::parse(good()).unwrap();
@@ -1038,7 +1027,7 @@ mod tests {
         assert_eq!(parsed.to_args(), good());
     }
 
-    /// SEC-1・REPAIR-5（#3760）: ミリ秒未満の端数は切り上げて正規化し、`to_args` は常に parse が受ける形になる。
+    /// SEC-1・REPAIR-5: ミリ秒未満の端数は切り上げて正規化し、`to_args` は常に parse が受ける形になる。
     #[test]
     fn sec1_3760_new_rounds_sub_millisecond_timeout_up() {
         let build = |t: Duration| {
@@ -1065,7 +1054,7 @@ mod tests {
         assert!(build(Duration::ZERO).is_err());
     }
 
-    /// SEC-1・REPAIR-5（#3760）: 不正な形はすべて `InvalidArgument` で拒否する。
+    /// SEC-1・REPAIR-5: 不正な形はすべて `InvalidArgument` で拒否する。
     #[test]
     fn sec1_3760_parse_rejects_every_malformed_form() {
         let set = |idx: usize, value: &str| {
@@ -1097,7 +1086,7 @@ mod tests {
         reject(os(&[]), "no arguments");
     }
 
-    /// SEC-1・REPAIR-5（#3760）: argv は件数の上限を超えた時点で拒否し、1 要素の上限と NUL も拒否する。
+    /// SEC-1・REPAIR-5: argv は件数の上限を超えた時点で拒否し、1 要素の上限と NUL も拒否する。
     #[test]
     fn sec1_3760_parse_enforces_argv_limits() {
         let mut at_limit = good();
@@ -1123,7 +1112,7 @@ mod tests {
         reject(nul, "NUL byte");
     }
 
-    /// SUP-6（#3760）: 起動の判定は第 1 引数が `stream-exec` のときだけ。
+    /// SUP-6: 起動の判定は第 1 引数が `stream-exec` のときだけ。
     #[test]
     fn sup6_3760_invocation_detection() {
         assert!(is_stream_exec_invocation(Some(OsStr::new("stream-exec"))));
@@ -1133,7 +1122,7 @@ mod tests {
         assert!(!is_stream_exec_invocation(None));
     }
 
-    /// SUP-6（#3760）: 結果の写像（終了コード・シグナル・起動前の失敗・拒否・範囲外）を具体値で固定する。
+    /// SUP-6: 結果の写像（終了コード・シグナル・起動前の失敗・拒否・範囲外）を具体値で固定する。
     #[test]
     fn sup6_3760_outcome_mapping() {
         use fandhe_container_core::exec::ExecExit as E;
@@ -1180,7 +1169,7 @@ mod tests {
         );
     }
 
-    /// `--stdio <mask>` を差し替え、`--tty` を `--` の直前に足した引数列（#4416 の試験用）。
+    /// `--stdio <mask>` を差し替え、`--tty` を `--` の直前に足した引数列。
     fn tty_args(stdio: &str, tty_flags: &[&str]) -> Vec<OsString> {
         let mut out = os(&[
             "--root",
@@ -1199,7 +1188,7 @@ mod tests {
         out
     }
 
-    /// CRI-6・SUP-6（#4416）: `--tty` は `--stdio 0` と組になり、`parse` と `to_args` が往復する（`--` の直前に 1 個）。
+    /// CRI-6・SUP-6: `--tty` は `--stdio 0` と組になり、`parse` と `to_args` が往復する（`--` の直前に 1 個）。
     #[test]
     fn sup6_4416_tty_flag_roundtrips_with_stdio_zero() {
         let parsed = StreamExecArgs::parse(tty_args("0", &["--tty"])).unwrap();
@@ -1212,7 +1201,7 @@ mod tests {
         assert!(!plain.to_args().iter().any(|a| a == "--tty"));
     }
 
-    /// SEC-1・REPAIR-2（#4416）: `--tty` と mask が 0 でない組・重複・値つきの形は `InvalidArgument` で拒否する。
+    /// SEC-1・REPAIR-2: `--tty` と mask が 0 でない組・重複・値つきの形は `InvalidArgument` で拒否する。
     #[test]
     fn sec1_4416_tty_rejects_stdio_mask_duplicates_and_values() {
         for bad in [

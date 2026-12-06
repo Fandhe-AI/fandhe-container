@@ -1,4 +1,4 @@
-//! 起動・再起動をまたぐコンテナ出力の捕捉ハブ（TASK-164 追補・#1471・SUP-7・SUP-1。関連: REPAIR-5・CORE-1・D-19）。
+//! 起動・再起動をまたぐコンテナ出力の捕捉ハブ（TASK-164・SUP-7・SUP-1。関連: REPAIR-5・CORE-1・D-19）。
 //!
 //! core の launcher が子の stdout / stderr をパイプへ接続して返す読み取り側（`LaunchedProcess::take_output`）を、
 //! 行単位捕捉（[`crate::logs::LogCapture`]）へ渡して 1 つの [`LogSink`]（本番は `RotatingFileSink`）へ流す。
@@ -6,17 +6,16 @@
 //! 監視ループ（`supervise_with_restart`）は書き換えず、捕捉は監視と独立したリーダースレッドで進む。
 //!
 //! # 契約
-//! - sink と [`ReaderBudget`] は supervisor プロセスにつき 1 つずつ（ハブが保持し、再起動・再捕捉をまたいで
-//!   使い回す。`logs` モジュール doc の契約）。
-//! - 生きている捕捉の取っ手は高々 1 つ。[`CaptureHub::attach`] は新しい捕捉を先に開始してから、直前の捕捉を短い期限で
-//!   `drain` する（旧プロセスは終了検知済みで EOF が届くはず。孫がパイプを保持して期限切れなら `drain` が自動で取り消し、
-//!   リーダー数は予算が上限管理する）。新しい捕捉を先にするのは、restart のレイテンシに drain の待ちを載せないため。
-//! - 読み取りスレッドを作るのは `oci_runtime::start` の完了後に限る（start は単一スレッド前提で、入口スレッドが手順 8 を
-//!   直接行う。start_entry 参照）。再起動の launch の直前には [`CaptureHub::quiesce`] で直前の捕捉を畳み、捕捉スレッドを
-//!   0 にしてから launch する（core の fork 経路が `Threads: 1` を要求するため）。本番 launcher
-//!   （`SelfBounded`）の再 launch は `fandhe-relaunch` スレッドを作らず監視ループのスレッドで直接行い、`stderr_sink` の専用
-//!   スレッドと制御チャネルの accept スレッドも別途止める（`LauncherRelauncher::with_single_thread_launch`・
-//!   `ControlledRelauncher::with_pause`。#2043・SUP-3・CORE-1）。
+//! - sink と [`ReaderBudget`] は supervisor プロセスにつき 1 つずつ（ハブが保持し、再起動・再捕捉をまたいで使い回す）。
+//! - 生きている捕捉の取っ手は高々 1 つ。[`CaptureHub::attach`] は新しい捕捉を先に開始してから直前の捕捉を
+//!   短い期限で `drain` する（restart のレイテンシに drain の待ちを載せないため）。孫がパイプを保持して
+//!   期限切れなら `drain` が自動で取り消し、リーダー数は予算が上限管理する（旧プロセスは終了検知済みで EOF が届く）。
+//! - 読み取りスレッドを作るのは `oci_runtime::start` の完了後に限る（start は単一スレッド前提で、入口スレッドが
+//!   手順 8 を直接行う。start_entry 参照）。再起動の launch の直前には [`CaptureHub::quiesce`] で直前の捕捉を畳み、
+//!   捕捉スレッドを 0 にしてから launch する（core の fork 経路が `Threads: 1` を要求するため）。
+//!   本番 launcher（`SelfBounded`）の再 launch は `fandhe-relaunch` スレッドを作らず監視ループのスレッドで直接行い、
+//!   `stderr_sink` の専用スレッドと制御チャネルの accept スレッドも別途止める
+//!   （`LauncherRelauncher::with_single_thread_launch`・`ControlledRelauncher::with_pause`。SUP-3・CORE-1）。
 //! - 捕捉を開始できなかったときは `Err` を返す。読み取り側を破棄するとコンテナは次の `write` で SIGPIPE を受けるため、
 //!   呼び出し側は fail-closed（起動・再起動を失敗として扱いプロセスを回収する）にする。ログ喪失を黙って許さない（REPAIR-4）。
 //! - 出力は非信頼バイト列として不透明に扱い、supervisor 自身のログへ行内容を出さない。
@@ -63,7 +62,7 @@ fn report_drain(event: &'static str, drained: &Result<CaptureSummary, TraitError
 }
 
 /// 書き手の停止の結果のうち、問題のあったもの（期限で抜けない・捨てた行・残った断片・失敗）を構造化ログへ出す
-/// （REPAIR-4・SUP-7・#4946）。行の内容は出さない。`dropped_lines` は書き手の起動からの累積。
+/// （REPAIR-4・SUP-7）。行の内容は出さない。`dropped_lines` は書き手の起動からの累積。
 fn report_writers(event: &'static str, reports: &[WriterReport]) {
     for r in reports {
         if r.settled && r.dropped_lines == 0 && r.pending_parts == 0 && r.failed.is_none() {
@@ -138,7 +137,7 @@ impl CaptureHub {
         self
     }
 
-    /// 今の捕捉の出力を購読する（#4072・SUP-7・REPAIR-5。制御チャネルの kind 9〔`control::server`。C6 #4075〕が呼び、端を SCM_RIGHTS で返す）。
+    /// 今の捕捉の出力を購読する（SUP-7・REPAIR-5。制御チャネルの kind 9〔`control::server`〕が呼び、端を SCM_RIGHTS で返す）。
     ///
     /// 購読の後に読まれた出力だけが届く（過去の出力は持たない）。sink が優先で、溢れた・閉じた購読者は切断される
     /// （契約は [`crate::logs::tap`]）。生きている捕捉が無い（初回の `attach` の前・`quiesce` から次の `attach` まで・
@@ -189,7 +188,7 @@ impl CaptureHub {
     pub fn attach(&self, output: ContainerOutput) -> Result<(), TraitError> {
         let mut streams = OutputStreams::new(&self.budget, output.stdout, output.stderr);
         if streams.is_empty() {
-            // 世代交代の契機なので、旧い捕捉は畳まないが購読者だけは閉じる（#4072）。
+            // 世代交代の契機なので、旧い捕捉は畳まないが購読者だけは閉じる。
             if let Some((_, tap)) = self
                 .live
                 .lock()
@@ -268,7 +267,7 @@ impl CaptureHub {
     /// - `timeout` は `MAX_DRAIN_TIMEOUT` に切り詰める（超えると drain が EOF を待たず末尾行を失う。SUP-7・REPAIR-5）
     /// - drain の間も書き手を動かし、drain の後に [`QueuedLogSink::close`] で止める
     /// - 書き手の期限は「呼んだ時点 + drain の上限」と「drain の後 `PREVIOUS_DRAIN_TIMEOUT`」の遅い方
-    /// - 問題は `log_writer_finish`、件数と時間は `op_stats` の行で出す（#4946・REPAIR-4）
+    /// - 問題は `log_writer_finish`、件数と時間は `op_stats` の行で出す（REPAIR-4）
     pub fn finish(&self, timeout: Duration) -> Option<Result<CaptureSummary, TraitError>> {
         let started = Instant::now();
         let budget = timeout.min(crate::logs::MAX_DRAIN_TIMEOUT);
@@ -294,7 +293,7 @@ impl CaptureHub {
         drained
     }
 
-    /// 出力先ごとの書き手の受理を締め切り、`deadline` まで列を書き切らせて止める（SUP-3・CORE-1・#4946）。
+    /// 出力先ごとの書き手の受理を締め切り、`deadline` まで列を書き切らせて止める（SUP-3・CORE-1）。
     ///
     /// 再起動の launch の前に、捕捉を [`Self::quiesce_within`] で畳んだ後で呼ぶ（末尾の行を列へ積み終えてから止めるため）。
     /// 問題のあった出力先は `log_writer_relaunch` の行で出す。launch してよいかは呼び出し元が `settled` で決める。
@@ -343,7 +342,7 @@ mod tests {
             .collect()
     }
 
-    /// SUP-7・REPAIR-5（#1471）: terminate が drain の上限（60 秒）を超える 120 秒でも、finish は拒否されず
+    /// SUP-7・REPAIR-5: terminate が drain の上限（60 秒）を超える 120 秒でも、finish は拒否されず
     /// LF なしの末尾行まで sink に flush する。
     #[test]
     fn sup7_1471_finish_clamps_timeout_above_drain_limit() {
@@ -366,7 +365,7 @@ last-no-lf",
         );
     }
 
-    /// SUP-7・SUP-1（#1471）: 2 回 attach しても、両方のプロセスの行がストリーム別に欠落・重複なく sink に入る。
+    /// SUP-7・SUP-1: 2 回 attach しても、両方のプロセスの行がストリーム別に欠落・重複なく sink に入る。
     #[test]
     fn sup7_1471_hub_captures_both_launches() {
         let sink = Arc::new(MemoryLogSink::default());
@@ -387,15 +386,15 @@ last-no-lf",
         assert_eq!(stderr, vec![b"e1".to_vec(), b"e2".to_vec(), b"e3".to_vec()]);
     }
 
-    /// SUP-7（#1471）: `quiesce` の後は読み取りスレッドが 0 になり、末尾の行も sink へ入っている。
+    /// SUP-7: `quiesce` の後は読み取りスレッドが 0 になり、末尾の行も sink へ入っている。
     #[test]
     fn sup7_1471_quiesce_leaves_no_reader_threads() {
         let sink = Arc::new(MemoryLogSink::default());
         let hub = CaptureHub::new(sink.clone());
         hub.attach(output("a1\n", "e1")).expect("attach");
         hub.quiesce();
-        // #3507 の後、リーダーは送信の前に枠を手放すため、quiesce から戻った時点で枠は同期的に 0
-        // （待ちで補償しない。#3549・REPAIR-5）。
+        // リーダーは送信の前に枠を手放すため、quiesce から戻った時点で枠は同期的に 0
+        // （待ちで補償しない。REPAIR-5）。
         assert_eq!(hub.budget.live(), 0);
         assert!(hub.finish(Duration::from_secs(1)).is_none());
         assert_eq!(lines_of(&sink, StreamKind::Stdout), vec![b"a1".to_vec()]);
@@ -410,7 +409,7 @@ last-no-lf",
         assert!(hub.finish(Duration::from_secs(1)).is_none());
     }
 }
-/// 捕捉から購読者への出力の tap の試験（#4072・SUP-7・REPAIR-5）。待ちはすべて期限つき。
+/// 捕捉から購読者への出力の tap の試験（SUP-7・REPAIR-5）。待ちはすべて期限つき。
 #[cfg(all(test, unix))]
 mod tap_tests {
     use super::*;
@@ -512,7 +511,7 @@ mod tap_tests {
             // macOS (XNU) の `sosetopt` は、送受信の両方向が閉じた socket への
             // setsockopt に EINVAL (22) を返す。その状態の read は待たずに
             // バッファのデータか EOF を返すため期限は不要で、無視してよい。
-            // 他 OS と他のエラーは従来どおり panic させる (#4144)。
+            // 他 OS と他のエラーは panic させる。
             Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(22) => {}
             Err(e) => panic!("set_read_timeout: {e}"),
         }
@@ -615,7 +614,7 @@ mod tap_tests {
         // macOS の UNIX stream の socketpair は既定のバッファが約 8 KB
         // (`net.local.stream.sendspace` / `recvspace`)。tap は 1 チャンクを非ブロッキングで
         // 書き切れない購読者を Overflow で切る契約のため、16 KB のチャンクでは読み続ける
-        // 購読者も溢れうる。macOS ではチャンクを 2 KB にし、合計 1 MB の書き込み量は保つ (#4144)。
+        // 購読者も溢れうる。macOS ではチャンクを 2 KB にし、合計 1 MB の書き込み量は保つ。
         let chunk_len: usize = if cfg!(target_os = "macos") {
             2 * 1024
         } else {
@@ -866,7 +865,7 @@ mod tap_tests {
         assert_eq!(sink.lines(), 0);
     }
 
-    /// SUP-7・SUP-3・#4946: finish は捕捉を畳んだ後に列を書き切って書き手を止める。出力先の中で止まった書き手は
+    /// SUP-7・SUP-3: finish は捕捉を畳んだ後に列を書き切って書き手を止める。出力先の中で止まった書き手は
     /// `close_writers` が `settled: false` を返し、受理を再開して門を開けた後は `true` になって行が届く。
     #[test]
     fn sup7_4946_finish_and_close_writers_drive_queued_writers() {
@@ -905,7 +904,7 @@ mod tap_tests {
         assert_eq!(stuck.lines(), 1);
     }
 
-    /// SUP-3・SUP-7・#4946: 1 つ目の出力先の書き手が止まっていても、2 つ目は同じ期限の中で書き切って止まる。
+    /// SUP-3・SUP-7: 1 つ目の出力先の書き手が止まっていても、2 つ目は同じ期限の中で書き切って止まる。
     #[test]
     fn sup3_sup7_4946_slow_first_writer_does_not_starve_second() {
         use crate::logs::{QueuedLogSink, cri::TeeLogSink};

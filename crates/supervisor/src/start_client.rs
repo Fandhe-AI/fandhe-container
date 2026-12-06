@@ -1,103 +1,61 @@
 //! supervisor の bin を委譲 scope で起動し、結果の 1 行を期限付きで受け取るクライアント
-//! （TASK-79 追補・#1718・#2434・CLI-1・CRI-2・CORE-1・SUP-1・REPAIR-2・REPAIR-3・REPAIR-4・REPAIR-5・ERR-1・ERR-2・MS-6）。
+//! （TASK-79・CLI-1・CRI-2・CORE-1・SUP-1・REPAIR-2・REPAIR-3・REPAIR-4・REPAIR-5・ERR-1・ERR-2・MS-6）。
 //!
-//! 呼び出し側の `start`（`commands::supervisor_start`）と plugin-cri の `CoreLifecycleRuntime::start`（#2434）が共有する。
-//! 元は 呼び出し側の private 実装で、plugin-cri が複製しない（REPAIR-1）ためにここへ移した。挙動と契約は移設前と同じである。
-//! 呼び出し側は特権を持たず、コンテナの子プロセスを fork しない。
-//! `oci_runtime::start`（起動権の予約・launch・Running の記録）を呼ぶ層は supervisor 側にあり（#1314 の配置 1-A）、
-//! 呼び出し側は [`crate::start_contract`]（#1717）の契約どおりに supervisor を spawn して
-//! 結果の 1 行（`FCSUP1 OK <pid>` / `FCSUP1 ERR <CODE> <exit> <msg>`）を受け取り、終了コードへ写すだけである。
-//! 呼び出し側は `start` で状態を書かない。したがって、起動や受信に失敗してもプロセスのいない Running を残す経路は無い（#1541）。
+//! 呼び出し側の `start`（`commands::supervisor_start`）と plugin-cri の `CoreLifecycleRuntime::start` が共有する
+//! （plugin-cri が複製しないためここに置く。REPAIR-1）。呼び出し側は特権を持たず、コンテナの子を fork しない。
+//! `oci_runtime::start`（起動権の予約・launch・Running の記録）を呼ぶ層は supervisor 側にあり、呼び出し側は
+//! [`crate::start_contract`] の契約どおりに supervisor を spawn して結果の 1 行
+//! （`FCSUP1 OK <pid>` / `FCSUP1 ERR <CODE> <exit> <msg>`）を受け取り、終了コードへ写すだけである。
+//! 呼び出し側は `start` で状態を書かない。したがって、起動や受信に失敗してもプロセスのいない Running を残す経路は無い。
 //! 報告の復号は契約の型（`StartReport::decode`）に任せ、ここで書式を組まない・割らない（REPAIR-2）。
 //!
 //! # 契約の要点（呼び出し側の責務。詳細は `start_contract` の module doc）
-//! - argv: `start --root <状態ルートの絶対パス> [--audit-policy <best-effort|strict>] [--cri-log-path <絶対パス>] [--stdin <open|once>] [--pod-shm <dev>:<ino>:<パス>] <id>`（`--restart` は渡さず既定の `no`。
-//!   `--audit-policy` は CLI の `start --audit-policy` が指定したときだけ載せ、未指定なら supervisor の既定 best-effort が効く。
-//!   `--cri-log-path` と `--stdin` と `--pod-shm`（`<dev>:<ino>:<パス>`。#4822）は plugin-cri だけが使い、`--stdin` は tty のコンテナには渡さない。SEC-4・#2761・CRI-6・#4076）。`env_clear` の後に渡す環境は
-//!   許可リストの 2 つだけ: 固定の `PATH` と、`XDG_RUNTIME_DIR`（systemd-run が user マネージャへ接続するため。絶対パスを検証する）。
-//!   `DBUS_SESSION_BUS_ADDRESS` は渡さない（sd-bus のアドレスは `unixexec:` 等で任意プログラムの起動や接続先の付け替えができ、
-//!   user マネージャの直結ソケット `$XDG_RUNTIME_DIR/systemd/private` だけで足りる。`man sd_bus_default` と systemd の
-//!   `src/shared/bus-util.c` の `bus_connect_user_systemd`）。supervisor は契約の値を環境から読まず、状態ルートは常に
-//!   `--root` で受けるため、契約に反しない。cwd は `/`。
-//! - stdin は null、stdout は結果の pipe、stderr は null。呼び出し側の stderr は「失敗時に 1 行の JSON」という契約のため、
-//!   supervisor のログを混ぜず受け手も置かない。supervisor の構造化ログは supervisor 自身が `<root>/@supervisor-logs/<id>.log*`
-//!   へ保存する（サイズ上限・世代ローテーションつき。`fandhe_container_supervisor::supervisor_log`。#2067・REPAIR-4）。
-//!   `delete` が後始末する（`stop_delete`）。
-//! - 直接経路は `process_group(0)` で別のプロセスグループにし、端末の SIGINT / SIGHUP が supervisor に届かないようにする
-//!   （ランチャー経路は付けない。後述の #2442）。
+//! argv・環境・stdio・プロセスグループは `start_contract` の契約どおりに `configure_common`・`configure`・`scoped_command` が
+//! 組む（環境は `env_clear` の後に固定 `PATH` と `XDG_RUNTIME_DIR` だけ。stderr は null。各項目の詳細は各関数の doc）。
 //!
-//! # 委譲スコープでの起動（#2081・CORE-3・CORE-4・SEC-5）
-//! supervisor 側の `DelegatedCgroup::prepare` は、委譲された親 cgroup に自分以外のプロセスがいると拒否する。CLI と同じ
-//! cgroup（端末のシェルと同居）で起動するとほぼ必ず拒否されるため、`systemd-run --user --scope --quiet -p Delegate=yes --`
-//! （`start_contract::USER_SCOPE_WRAPPER_ARGS`）で包み、supervisor を新しい scope で一人で動かす。
-//! systemd-run は scope の登録後に同じプロセスで `execvpe` する（`man systemd-run` の「scope として実行するコマンドは
-//! systemd-run 自身が親プロセスとして実行し〜同期的」の段落と systemd の `src/run/run.c` の `start_transient_scope`）。
-//! したがって spawn した `Child` の pid・`process_group(0)`・stdio・渡した環境はそのまま supervisor のものになり、
-//! 呼び出し側は scope に居残らない。scope の取得時間も受信期限（58.9 秒）に含まれる。
-//! fail-closed（案 B の「呼び出し側の cgroup の下に子 cgroup を作る」へは落とさない）の判定はすべて spawn の前に行う。
-//! - rootful（`/proc/self/status` の uid のどれかが 0）: `PERMISSION_DENIED`（supervisor の判定と同じ文。#2241 の決定による恒久拒否）。
-//! - `systemd-run` が固定候補（`/usr/sbin`・`/usr/bin`・`/sbin`・`/bin`・NixOS の `/run/current-system/sw/bin`。`PATH` 探索は
-//!   しない）に無い、または実体が root か実効 UID 所有の通常ファイルで group / other 書き込み不可（祖先ディレクトリも同様。
-//!   PLUG-11 と同じ判定関数）でない: `FAILED_PRECONDITION`。探索と信頼の基準の詳細・NixOS の既知の限界は `crate::systemd_run`
-//!   （#2133）。検証から exec までの TOCTOU は、信頼できる所有者だけが書ける場所に限ることで抑える（CLI と supervisor は同じ
-//!   uid で権限の境界が無いため、fd 経由の検証は特権ランチャー〔#1719〕の責務とする）。
-//! - `XDG_RUNTIME_DIR` が絶対パスでない、または `systemd/private` が euid 所有のソケットでない（symlink は辿らない）:
-//!   `FAILED_PRECONDITION`（user マネージャに届かない）。
-//! - 委譲が効いていない場合の判定は supervisor の `detect` / `prepare` が行い、その報告を `map_received` が写す。
+//! # 委譲スコープでの起動（CORE-3・CORE-4・SEC-5）
+//! supervisor は `systemd-run --user --scope --quiet -p Delegate=yes --`（`start_contract::USER_SCOPE_WRAPPER_ARGS`）で包み、
+//! 新しい scope で一人で動かす（理由は同定数の doc）。scope の取得時間も受信期限（58.9 秒）に含まれる。
+//! fail-closed（呼び出し側の cgroup の下に子 cgroup を作る案へは落とさない）の判定はすべて spawn の前に行う
+//! （内訳は `resolve_with_status` の doc）。委譲が効いていない場合の判定は supervisor の `detect` / `prepare` が行い、
+//! その報告を `map_received` が写す。
 //!
 //! # 期限と子の扱い（REPAIR-5）
-//! - 受信期限は `cli_receive_deadline`（既定 58.9 秒）。期限内に 1 行が来なければ `TIMEOUT`（結果不明）、1 行も無いまま EOF なら
-//!   `INTERNAL`。読み込みは `MAX_REPORT_LEN` バイトで頭打ちにし、改行の無い出力で無制限に確保しない。
+//! - 受信期限は `production_deadline`（既定 58.9 秒。`TIMEOUT`・`INTERNAL` の区別は `start_contract` の `cli_receive_deadline` の doc）。
 //! - supervisor は報告の後も生き続け stdout を閉じないため、EOF を待たず 1 行の受信で完了とみなす。
 //! - どの枝でも子を `wait` しない。supervisor は CLI より長く生きる前提で、期限切れでも kill しない
 //!   （kill すると起動権の予約や子プロセスを宙に浮かせる。後始末は supervisor の責務。利用者は `state` で確かめる）。
 //!
-//! # 待機中のシグナル（#2069・CLI-1・ERR-2・REPAIR-5・PLUG-7）
+//! # 待機中のシグナル（CLI-1・ERR-2・REPAIR-5・PLUG-7）
 //! 結果待ちの間に SIGINT・SIGTERM・SIGHUP を受けたときの扱いは、現状の挙動を契約とする（Linux のみ。
 //! `tests/start_signal_interrupt.rs` が具体値で固定する）。
 //! - CLI: `signals` の固定ハンドラが plugin へ転送してから同じシグナルを自分へ再送し、シグナル終了する
 //!   （`ExitStatus::signal()` が 2 / 15 / 1、`code()` は `None`。シェル上は 128+N）。`main` へ戻らないため stderr に
 //!   構造化エラーの JSON は出ず、stdout も空で、この起動の op ログ（`FANDHE_CONTAINER_OP_LOG`）の行も書かれない（REPAIR-4 の観測の穴）。
-//!   残せない理由: ハンドラは async-signal-safe な操作（atomic・`kill`・`raise`）しか使えず、op ログの出力は JSON の
-//!   組み立て（割り当て）と symlink・ハードリンク・親の検証つきの open を伴うため呼べない。ハンドラは全コマンド共通で
-//!   `SA_RESETHAND` のうえ再送する契約でもある。後続の候補は、事前に開いた fd と固定バッファへハンドラから
+//!   残せない理由: ハンドラは async-signal-safe な操作しか使えないが、op ログの出力は JSON の組み立て（割り当て）と
+//!   symlink・ハードリンク・親の検証つきの open を伴う。後続の候補は、事前に開いた fd と固定バッファへハンドラから
 //!   `write(2)` だけを行う案と、結果待ちの間だけ再送を遅らせ待機側が書いてから再送する案（#2132）。
 //! - supervisor: plugin の登録表に載らず転送されない。`process_group(0)` で別グループのため、端末から前面グループへ
 //!   配送される SIGINT・SIGHUP も届かない。start を続け、結果の 1 行を書くときは読み手が居らず EPIPE になる
 //!   （std は SIGPIPE を無視する）が、報告の失敗を構造化ログへ出して監視・後始末を続ける。
-//! - 状態: 呼び出し側は `start` で状態を書かない（#1541）。supervisor が成功すれば Running を記録し、失敗すれば自分の
-//!   後始末の規則で Created へ戻す。利用者は `state`・`list` で確かめる（期限切れの `TIMEOUT` と同じ案内）。
+//! - 状態: supervisor が成功すれば Running を記録し、失敗すれば自分の後始末の規則で Created へ戻す。
+//!   利用者は `state`・`list` で確かめる（期限切れの `TIMEOUT` と同じ案内）。
 //! - 起動時に `SIG_IGN` を継承したシグナルはハンドラが入らず無視され、待機は期限まで続く。
 //! - 待機の取り消しを supervisor へ伝える経路は無い。#2058 の制御チャネルが入った後の将来課題とする。
 //!
 //! # 未実装・簡易実装（REPAIR-3）
-//! - 実行ファイルは CLI 自身の実体パスと同じディレクトリの固定名 `fandhe-container-supervisor` から解決する
-//!   （`PATH` 探索・環境変数・引数による上書きは作らない）。`PATH` 上の symlink から起動されても、Linux の `current_exe()` は
-//!   `/proc/self/exe` の解決結果（実体のパス）を返すため、`argv[0]` や symlink の置き場所ではなく実体のディレクトリを見る
-//!   （配布手順は CLI を launcher・supervisor と同じディレクトリに置く。#2068・SUP-14）。同一ユーザーで起動するため CLI と supervisor の間に権限の境界は無く、
-//!   実行ファイルの所有者・権限の fd 経由の検証は特権経路のランチャー（#1719）の責務とする。
-//! - 特権ランチャーの選択（#2442・SUP-14）: 非 root で、CLI の実体と同じディレクトリに固定名 `fandhe-container-launcher`
-//!   があれば rootful のインストールとみなし、`systemd-run ... -- <launcher> start --root <root> <id>` で起動する
-//!   （`process_group(0)` は付けない。ランチャーの `setsid` が `EPERM` になるため。stdio に pty は渡さない）。無ければ従来の
-//!   直接経路。在るが通常ファイル・実行可能・所有者 root か euid・g/o 書き込み不可でなければ `FAILED_PRECONDITION` で止め、
-//!   直接経路へ黙って落とさない。uid 0 の起動はランチャーの前提（呼び出し元は非 root）に反し、`RootfulHostRoot` は #2241 の決定どおり
-//!   spawn 前に意図して `PERMISSION_DENIED` で拒否する。実機での通し確認は未実施（#538・#539）。
 //! - supervisor の fd 2 へ直接書かれるもの（core の診断・panic のメッセージ等）は保存されない（stderr が null のため捨てられる。
 //!   範囲は `supervisor_log` の「未実装・残余」。`legacy_tiocsti` の警告は supervisor のログへ残る。#2008）。
-//! - 親から継承した CLOEXEC の無い fd は CLI では閉じない。supervisor の bin の入口が fd 3 以降を閉じる
-//!   （ランチャー経由と同じ処理。#2070・SEC-1）。exec から入口までの短い窓は残る。
-//! - supervisor は core の本番 launcher（#1715・#1819 で結線済み）で起動する。uid 0 は spawn の前に `PERMISSION_DENIED`（上記。#4709）。restart の再 launch は #2043 で成立（常駐スレッドを止めて監視スレッドで直接 launch）。実機での通し確認
-//!   （委譲 cgroup の準備で拒否されないか）は未実施（#2062。`tests/supervisor_bin_real.rs` は実機前提）。
+//! - 親から継承した CLOEXEC の無い fd は CLI では閉じない（supervisor の bin の入口が閉じる。SEC-1）。
+//! - 実機での通し確認は未実施: 特権ランチャー経由の起動（SUP-14。#538・#539）と、委譲 cgroup の準備で拒否されないか
+//!   （#2062。`tests/supervisor_bin_real.rs` は実機前提）。実行ファイルの解決は `supervisor_path_beside`、ランチャーの選択は
+//!   `resolve_with_status` の doc。
 //! - 1 行も無いまま EOF のとき、supervisor の異常終了と systemd-run の失敗（D-Bus 接続の失敗等）を区別できない
-//!   （stderr を pipe にすると supervisor の構造化ログが混ざり、CLI の終了後に EPIPE になるため採らない。制御チャネル #2058 の後の課題）。
-//!   事前の実 connect で死んだソケットだけ区別する案は未実装で、判断待ち（#2448・`docs/design/user-manager-connect-precheck.md`。`resolve` は今も `user_manager_env` の lstat のみ）。
+//!   （制御チャネル #2058 の後の課題。事前の実 connect で死んだソケットだけ区別する案は未実装で、判断待ち:
+//!   #2448・`docs/design/user-manager-connect-precheck.md`。`resolve` は今も `user_manager_env` の lstat のみ）。
 //! - 固定候補の外にある `systemd-run` には未対応（`PATH` は探さない。理由は `crate::systemd_run`）。NixOS の store が
 //!   group 書き込み可・sticky の祖先として拒否される可能性があり、実機での確認と扱いはオーナー判断待ち（#2133）。
-//! - CLI の試験専用 feature `start-test-support` のときだけ、環境変数 `FANDHE_CONTAINER_TEST_SYSTEMD_RUN`（絶対パス）で
-//!   systemd-run の解決を差し替えられる。この差し替えは CLI 側（`SupervisorLaunch::resolve_beside_with` に渡す関数）にあり、
-//!   このモジュールと plugin-cri には環境変数を読むコードが存在しない（plugin-cri の試験は `SupervisorLaunch::new` で注入する。#2434）。
-//! - plugin-cri から使うときの前提: `XDG_RUNTIME_DIR` が plugin の環境に必要（将来の plugin proxy が `env_clear` すると
-//!   `FAILED_PRECONDITION` になる。#1869）。実行ファイルは plugin の実体と同じディレクトリに置く（#2434）。
+//! - 試験専用の差し替えと、plugin-cri から使うときの前提（`XDG_RUNTIME_DIR`。#1869）は `SupervisorLaunch` の doc。
 
 use std::ffi::OsStr;
 use std::io::Read;
@@ -149,6 +107,8 @@ fn start_error(code: ErrorCode, message: &str) -> OciRuntimeError {
 }
 
 /// 最初の `\n` まで、最大 `MAX_REPORT_LEN` バイトを 1 バイトずつ読む（上限の無い `read_line` は使わない。REPAIR-5）。
+///
+/// supervisor は報告の後も生き続け stdout を閉じないため、EOF を待たず 1 行の受信で読み終える。
 fn read_report_line(mut out: impl Read) -> Received {
     let mut buf = Vec::with_capacity(MAX_REPORT_LEN);
     let mut byte = [0u8; 1];
@@ -204,10 +164,13 @@ fn receive_report(out: impl Read + Send + 'static, within: Duration) -> Received
 }
 
 /// 1 行も無いまま EOF のときの message（supervisor の異常終了と systemd-run の失敗を区別できない。REPAIR-3）。
+///
+/// stderr を pipe にすれば区別できるが、supervisor の構造化ログが混ざり、CLI の終了後に EPIPE になるため採らない。
 const EOF_MESSAGE: &str = "supervisor exited without reporting a start result (systemd-run may have failed to create the user scope)";
 
 /// 受信結果を `start` の結果へ写す（ERR-1・ERR-2）。報告は untrusted として復号で検証済みの値だけを使い、
 /// 壊れた報告は `INTERNAL` で fail-closed にする（利用者の引数の誤りではないため `INVALID_ARGUMENT` には写さない）。
+/// 委譲が効いていない場合の判定は supervisor の `detect` / `prepare` が行い、その報告をここで写す。
 fn map_received(received: Received) -> Result<NonZeroU32, OciRuntimeError> {
     const MALFORMED: &str = "supervisor start report is malformed";
     match received {
@@ -234,21 +197,21 @@ fn map_received(received: Received) -> Result<NonZeroU32, OciRuntimeError> {
 ///
 /// 呼び出し側（CLI の `start`・plugin-cri）が supervisor の契約（`crate::start_contract::StartArgs`）の任意引数を
 /// 渡すための入口。未指定（`None`）の項目は argv に載らず、supervisor の既定が効く。監査の方針は core のライフサイクル要求ではなく
-/// CLI と supervisor の間の契約の値のため、`StartRequest` ではなくここに置く（SEC-4・#2761）。
+/// CLI と supervisor の間の契約の値のため、`StartRequest` ではなくここに置く（SEC-4）。
 #[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct StartOptions<'a> {
-    /// CRI ログの書き先（plugin-cri だけが指定する。CRI-2・SUP-4・#2671）。
+    /// CRI ログの書き先（plugin-cri だけが指定する。CRI-2・SUP-4）。
     pub cri_log_path: Option<&'a ContainerLogPath>,
-    /// 監査の縮退の扱い（`start --audit-policy`。SEC-4・#2027・#2761）。
+    /// 監査の縮退の扱い（`start --audit-policy`。SEC-4）。
     pub audit_policy: Option<AuditCoveragePolicy>,
     /// init の stdin の扱い（`--stdin <open|once>`。plugin-cri だけが指定し、tty のコンテナには指定しない。
-    /// SUP-7・SUP-3・CRI-6・#4076）。`None` は argv に載せず、従来どおり `/dev/null`。
+    /// SUP-7・SUP-3・CRI-6）。`None` は argv に載せず、`/dev/null` のまま。
     pub stdin: Option<StdinOption>,
-    /// pod で共有する `/dev/shm` の元（`--pod-shm <dev>:<ino>:<パス>`。plugin-cri だけが指定する。supervisor は特権ランチャー経由
-    /// では拒否する。CRI-2・CORE-3・SEC-1・SEC-5・#4822）。`None` は argv に載せない。
+    /// pod で共有する `/dev/shm` の元（`--pod-shm <dev>:<ino>:<パス>`。plugin-cri だけが指定する。
+    /// supervisor は特権ランチャー経由では拒否する。CRI-2・CORE-3・SEC-1・SEC-5）。`None` は argv に載せない。
     pub pod_shm: Option<&'a PodShmSource>,
-    /// pid namespace の TARGET（`--pid-target <コンテナ ID>`。plugin-cri だけが指定する。CRI-2・CORE-3・SEC-1・SEC-5・#4820）。`None` は argv に載せない。
+    /// pid namespace の TARGET（`--pid-target <コンテナ ID>`。plugin-cri だけが指定する。CRI-2・CORE-3・SEC-1・SEC-5）。`None` は argv に載せない。
     pub pid_target: Option<&'a ContainerId>,
 }
 
@@ -270,19 +233,19 @@ impl<'a> StartOptions<'a> {
         self
     }
 
-    /// init の stdin の扱いを設定する（`None` は argv に載せない。SUP-7・CRI-6・#4076）。
+    /// init の stdin の扱いを設定する（`None` は argv に載せない。SUP-7・CRI-6）。
     pub fn with_stdin(mut self, stdin: Option<StdinOption>) -> Self {
         self.stdin = stdin;
         self
     }
 
-    /// pod で共有する `/dev/shm` の元を設定する（`None` は argv に載せない。CRI-2・#4822。本番の呼び出し元は S3〔#4823〕の plugin-cri）。
+    /// pod で共有する `/dev/shm` の元を設定する（`None` は argv に載せない。CRI-2。本番の呼び出し元は S3〔#4823〕の plugin-cri）。
     pub fn with_pod_shm(mut self, source: Option<&'a PodShmSource>) -> Self {
         self.pod_shm = source;
         self
     }
 
-    /// pid namespace の TARGET を設定する（`None` は argv に載せない。CRI-2・#4820）。
+    /// pid namespace の TARGET を設定する（`None` は argv に載せない。CRI-2）。
     pub fn with_pid_target(mut self, target: Option<&'a ContainerId>) -> Self {
         self.pid_target = target;
         self
@@ -290,27 +253,38 @@ impl<'a> StartOptions<'a> {
 }
 
 /// 契約どおりの argv・stdio・環境・cwd を `cmd` に設定する（シェルも文字列連結も使わない）。
-/// プロセスグループは設定しない（直接経路は [`configure`]、ランチャー経路は付けない。#2442）。
+/// プロセスグループは設定しない（直接経路は [`configure`]、ランチャー経路は付けない）。
+///
+/// - argv: `start --root <root> [任意の項目] <id>`。`--restart` は渡さず既定の `no`。`--audit-policy` は CLI の
+///   `start --audit-policy` が指定したときだけ載せ、未指定なら supervisor の既定 best-effort が効く。
+///   `--cri-log-path`・`--stdin`・`--pod-shm`・`--pid-target` は plugin-cri だけが使い、`--stdin` は tty のコンテナには
+///   渡さない（SEC-4・CRI-6）。
+/// - 環境: `env_clear` の後に渡すのは許可リストの 2 つだけ。ここで固定の `PATH` を渡し、`XDG_RUNTIME_DIR` は `scoped_command` が足す。
+///   supervisor は契約の値を環境から読まず、状態ルートは常に `--root` で受けるため、契約に反しない。cwd は `/`。
+/// - stdio: stdin は null、stdout は結果の pipe、stderr は null。呼び出し側の stderr は「失敗時に 1 行の JSON」という契約のため、
+///   supervisor のログを混ぜず受け手も置かない。supervisor の構造化ログは supervisor 自身が `<root>/@supervisor-logs/<id>.log*`
+///   へ保存し（サイズ上限・世代ローテーションつき。`fandhe_container_supervisor::supervisor_log`。REPAIR-4）、
+///   `delete` が後始末する（`stop_delete`）。
 fn configure_common(cmd: &mut Command, root: &Path, opts: &StartOptions<'_>, id: &ContainerId) {
     cmd.arg("start").arg("--root").arg(root);
-    // 監査の縮退の扱いは CLI が指定したときだけ載せる（SEC-4・#2761）。固定語彙の `as_str()` を argv の 1 要素として渡す。
+    // 監査の縮退の扱いは CLI が指定したときだけ載せる（SEC-4）。固定語彙の `as_str()` を argv の 1 要素として渡す。
     if let Some(policy) = opts.audit_policy {
         cmd.arg("--audit-policy").arg(policy.as_str());
     }
-    // CRI ログの書き先は位置引数（ID）の前に置く（CRI-2・SUP-4・#2671）。値は検証済みの型で、argv の 1 要素として渡す。
+    // CRI ログの書き先は位置引数（ID）の前に置く（CRI-2・SUP-4）。値は検証済みの型で、argv の 1 要素として渡す。
     if let Some(path) = opts.cri_log_path {
         cmd.arg("--cri-log-path").arg(path.as_str());
     }
-    // init の stdin は固定語彙（`open` / `once`）の 1 要素で渡す。tty のコンテナには呼び出し側（cri）が指定しない（D3・CRI-6・#4076）。
+    // init の stdin は固定語彙（`open` / `once`）の 1 要素で渡す。tty のコンテナには呼び出し側（cri）が指定しない（D3・CRI-6）。
     if let Some(stdin) = opts.stdin {
         cmd.arg("--stdin").arg(stdin.as_str());
     }
-    // pod の共有 `/dev/shm` の元は検証済みの型を `<dev>:<ino>:<パス>` の 1 要素にして渡す（CRI-2・#4822）。
+    // pod の共有 `/dev/shm` の元は検証済みの型を `<dev>:<ino>:<パス>` の 1 要素にして渡す（CRI-2）。
     if let Some(source) = opts.pod_shm {
         cmd.arg("--pod-shm")
             .arg(crate::start_contract::pod_shm_arg(source));
     }
-    // pid の TARGET は検証済みの ID を 1 要素で渡す（CRI-2・#4820）。
+    // pid の TARGET は検証済みの ID を 1 要素で渡す（CRI-2）。
     if let Some(target) = opts.pid_target {
         cmd.arg("--pid-target").arg(target.as_str());
     }
@@ -324,6 +298,7 @@ fn configure_common(cmd: &mut Command, root: &Path, opts: &StartOptions<'_>, id:
 }
 
 /// 直接経路（rootless）の設定: [`configure_common`] に `process_group(0)` を足す。
+/// 別のプロセスグループにして、端末の SIGINT / SIGHUP が supervisor に届かないようにする（ランチャー経路は付けない）。
 fn configure(cmd: &mut Command, root: &Path, opts: &StartOptions<'_>, id: &ContainerId) {
     configure_common(cmd, root, opts, id);
     cmd.process_group(0);
@@ -340,9 +315,9 @@ fn launcher_path_beside(cli_exe: &Path) -> Result<PathBuf, OciRuntimeError> {
     }
 }
 
-/// 隣のランチャーの有無と信頼の判定結果（#2442）。
+/// 隣のランチャーの有無と信頼の判定結果。
 ///
-/// `start`（[`SupervisorLaunch::resolve_beside_with`]）と `doctor` の特権ランチャー診断（#2599・SUP-14）が
+/// `start`（[`SupervisorLaunch::resolve_beside_with`]）と `doctor` の特権ランチャー診断（SUP-14）が
 /// 同じ判定を共有するため公開する（規則を 2 か所に書かない）。
 #[derive(Debug, PartialEq, Eq)]
 pub enum LauncherPresence {
@@ -395,7 +370,7 @@ pub fn classify_launcher_beside(
     Ok(classify_launcher(&launcher_path_beside(cli_exe)?, euid))
 }
 
-/// `path` のランチャーを分類する。祖先は辿らない（特権側の信頼チェーンはランチャーが自分で検証する。#1719）。
+/// `path` のランチャーを分類する。祖先は辿らない（特権側の信頼チェーンはランチャーが自分で検証する）。
 fn classify_launcher(path: &Path, euid: u32) -> LauncherPresence {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let real = match std::fs::canonicalize(path) {
@@ -432,7 +407,7 @@ fn classify_launcher(path: &Path, euid: u32) -> LauncherPresence {
     })
 }
 
-/// 試験用の注入は拒否を足すだけにする（SEC-5・PLUG-11・#4709）。注入の本文が `privilege_gate` で拒否・失敗になるなら
+/// 試験用の注入は拒否を足すだけにする（SEC-5・PLUG-11）。注入の本文が `privilege_gate` で拒否・失敗になるなら
 /// その本文を返して同じ拒否にする。通るなら実の status（`real`）を返し、ランチャー・user マネージャのソケットの
 /// 所有者検査に使う実効 uid を実プロセスから取る（注入で信頼の基準を変えない）。
 #[cfg(feature = "start-status-test-support")]
@@ -448,6 +423,11 @@ fn injected_or_real_status(
 }
 
 /// CLI の実体パスと同じディレクトリの固定名から supervisor の実行ファイルを決める（`PATH` 探索をしない。純関数）。
+///
+/// `PATH`・環境変数・引数による上書きは作らない。`PATH` 上の symlink から起動されても、Linux の `current_exe()` は
+/// `/proc/self/exe` の解決結果（実体のパス）を返すため、実体のディレクトリを見る（配布手順は CLI を launcher・
+/// supervisor と同じディレクトリに置く。SUP-14）。同一ユーザーで起動するため CLI と supervisor の間に権限の境界は無く、
+/// 実行ファイルの所有者・権限の fd 経由の検証は特権経路のランチャーの責務とする。
 fn supervisor_path_beside(cli_exe: &Path) -> Result<PathBuf, OciRuntimeError> {
     match cli_exe.parent() {
         Some(dir) if dir.is_absolute() => Ok(dir.join(SUPERVISOR_FILE_NAME)),
@@ -566,8 +546,13 @@ pub fn locate_systemd_run(euid: u32) -> Result<PathBuf, OciRuntimeError> {
 ///
 /// `launcher` が `Some` のときは supervisor の代わりに特権ランチャーを包む（argv は同じ。ランチャーが検証して転送する）。
 /// この経路では `process_group(0)` を付けない: 付けると子がプロセスグループのリーダーになり、ランチャーの入口の
-/// `setsid` が `EPERM` で拒否される（#537・#2442）。systemd-run は同じプロセスで exec するため、ランチャーは CLI の
+/// `setsid` が `EPERM` で拒否される。systemd-run は同じプロセスで exec するため、ランチャーは CLI の
 /// グループの非リーダーのまま `setsid` に成功する。stdio は pty を渡さない（null / pipe / null）。
+///
+/// systemd-run は scope の登録後に同じプロセスで `execvpe` する（`man systemd-run`・systemd の `src/run/run.c`）ため、
+/// 渡した環境もそのまま supervisor のものになり、呼び出し側は scope に居残らない。`XDG_RUNTIME_DIR` は systemd-run が
+/// user マネージャへ接続するために渡す。`DBUS_SESSION_BUS_ADDRESS` は渡さない（sd-bus のアドレスは `unixexec:` 等で
+/// 任意プログラムの起動や接続先の付け替えができ、user マネージャの直結ソケット `$XDG_RUNTIME_DIR/systemd/private` だけで足りる）。
 fn scoped_command(
     systemd_run: &Path,
     launcher: Option<&Path>,
@@ -596,13 +581,20 @@ fn scoped_command(
 /// 解決済みの起動依存（systemd-run・supervisor の実行ファイル・`XDG_RUNTIME_DIR`）。
 ///
 /// 本番は [`SupervisorLaunch::resolve_beside`]（または試験専用の差し替えつきの [`SupervisorLaunch::resolve_beside_with`]）で
-/// 組む。環境変数・引数・RPC から読む経路は作らない（PLUG-11 と同じ方針。#2434 の D11）。[`SupervisorLaunch::new`] は
+/// 組む。環境変数・引数・RPC から読む経路は作らない（PLUG-11 と同じ方針。設計判断 D11）。[`SupervisorLaunch::new`] は
 /// 結合試験が偽の systemd-run・supervisor を注入するための入口で、製品コードは呼ばない。
+///
+/// CLI の試験専用 feature `start-test-support` のときだけ、環境変数 `FANDHE_CONTAINER_TEST_SYSTEMD_RUN`（絶対パス）で
+/// systemd-run の解決を差し替えられる。この差し替えは CLI 側（`SupervisorLaunch::resolve_beside_with` に渡す関数）にあり、
+/// このモジュールと plugin-cri には環境変数を読むコードが存在しない（plugin-cri の試験は `SupervisorLaunch::new` で注入する）。
+///
+/// plugin-cri から使うときの前提: `XDG_RUNTIME_DIR` が plugin の環境に必要（将来の plugin proxy が `env_clear` すると
+/// `FAILED_PRECONDITION` になる。#1869）。実行ファイルは plugin の実体と同じディレクトリに置く。
 #[derive(Debug, Clone)]
 pub struct SupervisorLaunch {
     systemd_run: PathBuf,
     supervisor: PathBuf,
-    /// `Some` なら特権ランチャー経由（rootful のインストール。#2442）。`None` は直接経路（rootless）。
+    /// `Some` なら特権ランチャー経由（rootful のインストール）。`None` は直接経路（rootless）。
     launcher: Option<PathBuf>,
     xdg_runtime_dir: std::ffi::OsString,
 }
@@ -658,7 +650,7 @@ impl SupervisorLaunch {
     }
 
     /// [`Self::resolve_beside`] の `/proc/self/status` の読み取りだけを差し替えられる版（試験専用 feature `start-status-test-support`。
-    /// rootful 拒否（SEC-5・#4709）の経路を非 root で通すため。systemd-run の解決も差し替えられる
+    /// rootful 拒否（SEC-5）の経路を非 root で通すため。systemd-run の解決も差し替えられる
     /// （CLI の試験専用 feature `start-test-support` と同じ入口を渡す）。
     #[cfg(feature = "start-status-test-support")]
     pub fn resolve_beside_with_status(
@@ -671,6 +663,23 @@ impl SupervisorLaunch {
         })
     }
 
+    /// spawn の前の検査をすべて行って起動依存を解決する（呼び出し側の cgroup の下に子 cgroup を作る案へは落とさない）。
+    ///
+    /// - supervisor の実行ファイルが無い: `FAILED_PRECONDITION`。
+    /// - rootful（`/proc/self/status` の uid のどれかが 0）: `PERMISSION_DENIED`（supervisor の判定と同じ文。恒久拒否の決定）。
+    /// - `systemd-run` が固定候補（`/usr/sbin`・`/usr/bin`・`/sbin`・`/bin`・NixOS の `/run/current-system/sw/bin`。`PATH` 探索は
+    ///   しない）に無い、または実体が root か実効 UID 所有の通常ファイルで group / other 書き込み不可（祖先ディレクトリも同様。
+    ///   PLUG-11 と同じ判定関数）でない: `FAILED_PRECONDITION`。探索と信頼の基準・TOCTOU の扱い（fd 経由の検証は特権ランチャー
+    ///   〔#1719〕の責務）・NixOS の既知の限界は `crate::systemd_run`。
+    /// - `XDG_RUNTIME_DIR` が絶対パスでない、または `systemd/private` が euid 所有のソケットでない（symlink は辿らない）:
+    ///   `FAILED_PRECONDITION`（user マネージャに届かない）。
+    ///
+    /// 特権ランチャーの選択（SUP-14）: 非 root で、CLI の実体と同じディレクトリに固定名 `fandhe-container-launcher`
+    /// があれば rootful のインストールとみなし、`systemd-run ... -- <launcher> start --root <root> <id>` で起動する
+    /// （`process_group(0)` は付けない。ランチャーの `setsid` が `EPERM` になるため。stdio に pty は渡さない）。無ければ
+    /// 直接経路。在るが通常ファイル・実行可能・所有者 root か euid・g/o 書き込み不可でなければ `FAILED_PRECONDITION` で止め、
+    /// 直接経路へ黙って落とさない。uid 0 の起動はランチャーの前提（呼び出し元は非 root）に反し、`RootfulHostRoot` は
+    /// spawn 前に意図して `PERMISSION_DENIED` で拒否する。
     fn resolve_with_status(
         exe: &Path,
         locate: impl FnOnce(u32) -> Result<PathBuf, OciRuntimeError>,
@@ -684,7 +693,7 @@ impl SupervisorLaunch {
             ));
         }
         let euid = privilege_gate(read_status().as_deref())?;
-        // rootful のインストールは CLI の隣にランチャーがあること（#2442）。在るのに信頼できなければ直接経路へ落とさず止める。
+        // rootful のインストールは CLI の隣にランチャーがあること。在るのに信頼できなければ直接経路へ落とさず止める。
         let launcher = match classify_launcher_beside(exe, euid)? {
             LauncherPresence::Absent => None,
             LauncherPresence::Trusted(t) => Some(t.path),
@@ -711,7 +720,7 @@ impl SupervisorLaunch {
 ///
 /// `root` は `StateRoot::resolve` で解決した絶対パス。`id` は `ContainerId::new` で検証済みの値。戻りの `Child` は
 /// 呼び出し側が回収・手放しを決めるためのもの（`wait` も kill もここでは行わない。supervisor は呼び出し元より長く生きる）。
-/// CLI は即座に drop する。常駐する plugin-cri は終了済みの子を `try_wait` で回収する（ゾンビを溜めない。#2434 の D7）。
+/// CLI は即座に drop する。常駐する plugin-cri は終了済みの子を `try_wait` で回収する（ゾンビを溜めない。設計判断 D7）。
 pub fn start_with(
     launch: &SupervisorLaunch,
     root: &Path,
@@ -721,7 +730,7 @@ pub fn start_with(
     start_with_cri_log(launch, root, None, id, within)
 }
 
-/// [`start_with`] に CRI ログの書き先（`--cri-log-path`。CRI-2・SUP-4・#2671）を足したもの。`None` は同じ挙動。
+/// [`start_with`] に CRI ログの書き先（`--cri-log-path`。CRI-2・SUP-4）を足したもの。`None` は同じ挙動。
 ///
 /// 常駐する plugin-cri の StartContainer が、cri が結合・検証した `log_directory/log_path` を渡す。supervisor 側で
 /// 再検証され、特権ランチャー経由（ambient capability あり）では fail-closed で拒否される（`crate::start_entry` の doc）。
@@ -741,7 +750,7 @@ pub fn start_with_cri_log(
     )
 }
 
-/// [`start_with`] に任意の argv 項目（[`StartOptions`]）を足したもの。CLI の `start --audit-policy`（SEC-4・#2761）が使う。
+/// [`start_with`] に任意の argv 項目（[`StartOptions`]）を足したもの。CLI の `start --audit-policy`（SEC-4）が使う。
 pub fn start_with_options(
     launch: &SupervisorLaunch,
     root: &Path,
@@ -774,7 +783,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
-    /// SEC-5・PLUG-11・#4709: 注入が拒否・失敗なら注入の本文で拒否し、通るなら実の status を使う（所有者検査の基準の
+    /// SEC-5・PLUG-11: 注入が拒否・失敗なら注入の本文で拒否し、通るなら実の status を使う（所有者検査の基準の
     /// 実効 uid を注入で変えない）。
     #[cfg(feature = "start-status-test-support")]
     #[test]
@@ -867,7 +876,7 @@ mod tests {
             }
         }
 
-        /// 状態が Created・pid なし・revision 不変のままであること（CLI は start で状態を書かない。#1541）。
+        /// 状態が Created・pid なし・revision 不変のままであること（CLI は start で状態を書かない）。
         fn assert_state_untouched(&self) {
             let after = self
                 .store
@@ -1247,7 +1256,7 @@ mod tests {
         );
     }
 
-    /// CRI-2・SUP-4・#2671: CRI ログの書き先は `--cri-log-path <絶対パス>` として ID の前に載り、直接経路でもランチャー経路でも同じ。
+    /// CRI-2・SUP-4: CRI ログの書き先は `--cri-log-path <絶対パス>` として ID の前に載り、直接経路でもランチャー経路でも同じ。
     #[test]
     fn cri2_scoped_command_carries_cri_log_path() {
         let id = ContainerId::new("c1").expect("id");
@@ -1280,7 +1289,7 @@ mod tests {
         }
     }
 
-    /// CRI-6・SUP-7・#4076: `--stdin <open|once>` は `--cri-log-path` の後・ID の前に載り、契約の `StartArgs::parse` で受理される。
+    /// CRI-6・SUP-7: `--stdin <open|once>` は `--cri-log-path` の後・ID の前に載り、契約の `StartArgs::parse` で受理される。
     #[test]
     fn cri6_scoped_command_carries_stdin() {
         use crate::start_contract::StartArgs;
@@ -1334,7 +1343,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・CORE-3・#4822: `--pod-shm <dev>:<ino>:<パス>` は `--stdin` の後・ID の前に載り、契約の `StartArgs::parse` で
+    /// CRI-2・CORE-3: `--pod-shm <dev>:<ino>:<パス>` は `--stdin` の後・ID の前に載り、契約の `StartArgs::parse` で
     /// 同じ値に戻る。未指定は載らない。
     #[test]
     fn cri2_4822_scoped_command_carries_pod_shm() {
@@ -1381,7 +1390,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・CORE-3・#4820: `--pid-target <id>` は `--pod-shm` の後・ID の前に載り、`StartArgs::parse` で往復し、
+    /// CRI-2・CORE-3: `--pid-target <id>` は `--pod-shm` の後・ID の前に載り、`StartArgs::parse` で往復し、
     /// 全オプションでも MAX_ARGS に収まる。未指定は載らない。
     #[test]
     fn cri2_4820_scoped_command_carries_pid_target() {
@@ -1493,7 +1502,7 @@ mod tests {
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
     }
 
-    /// SEC-4・#2761: `--audit-policy` は `--root` の直後・ID の前に載り、直接経路でもランチャー経路でも同じ。
+    /// SEC-4: `--audit-policy` は `--root` の直後・ID の前に載り、直接経路でもランチャー経路でも同じ。
     /// 組み立てた argv は契約の復号（`StartArgs::parse`）で元の方針に戻る（REPAIR-12）。
     #[test]
     fn sec4_scoped_command_carries_audit_policy() {

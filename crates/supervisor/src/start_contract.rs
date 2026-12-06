@@ -1,68 +1,42 @@
 //! CLI と supervisor の起動の契約（argv の解析・結果の 1 行報告・期限）
-//! （TASK-157 追補・#1717・SUP-1・MS-9。関連: CORE-1・D-19・REPAIR-2・REPAIR-3・REPAIR-5・CLI-1）。
+//! （TASK-157・SUP-1・MS-9。関連: CORE-1・D-19・REPAIR-2・REPAIR-3・REPAIR-5・CLI-1）。
 //!
 //! 呼び出し元は 2 者ある。supervisor の bin 入口（[`crate::start_entry`]）は [`StartArgs::parse`] で argv を検証し、
-//! 結果を [`StartReport::encode`] で結果チャネル（stdout の pipe）へ 1 行書く。CLI 側（#1718）は
+//! 結果を [`StartReport::encode`] で結果チャネル（stdout の pipe）へ 1 行書く。CLI 側は
 //! 同じ pipe から読んだバイト列を [`StartReport::decode`] で復号する。文字列を手で組み立てない・手で割らないために
 //! 符号化と復号を同じ型に置く（REPAIR-2）。OS 非依存の純ロジックで、`unsafe` を含まない。
 //!
-//! # 起動のしかた（呼び出し側の責務。#1718・#1719）
+//! # 起動のしかた（呼び出し側の責務）
 //! - 実行ファイルは固定のインストール先から解決する（`PATH` 探索をしない）。
-//! - argv: `fandhe-container-supervisor start --root <状態ルートの絶対パス> [--restart <policy>] [--audit-policy <best-effort|strict>] <container-id>`。
-//!   `--root` は必須（CLI が `StateRoot::resolve` で解決した値を渡す。supervisor は状態ルートを環境変数から決めない）。
-//!   `--restart` は任意で既定は `no`。`--audit-policy` は任意で既定は `best-effort`（カーネル監査頼みの層が縮退した
-//!   環境の扱い。`strict` は縮退を起動前に拒否する。SEC-4・#2027。CLI の `start --audit-policy` が指定時だけ渡し、plugin-cri は渡さない。#2761）。`--cri-log-path` は任意で、CRI の `log_directory/log_path` を結合・検証した絶対パス
-//!   （POSIX 形式。`ContainerLogPath` が再検証する）。指定があれば `@container-logs` に加えて CRI ログ形式で追記する
-//!   （CRI-2・SUP-4・#2671。plugin-cri の StartContainer が渡す。CLI は渡さない）。`--stdin <open|once>` は任意で、指定があれば
-//!   init の stdin を core の pipe（`LaunchStdinMode::Pipe`）で開き、supervisor が世代ごとに書き込み端を保持する
-//!   （完全版 Attach の stdin。SUP-7・SUP-3・CRI-6・#4074。plugin-cri 専用で CLI は渡さない）。**tty（`process.terminal: true`）の
-//!   コンテナには渡さない**: core が `Pipe` と tty の併用を launch の fork 前に `InvalidArgument` で拒否し（#4069）、tty の入力は
-//!   pty の master が担う。`--pod-shm <dev>:<ino>:<絶対パス>` は任意で、pod で共有する `/dev/shm` の元（保持役の mount namespace の
-//!   パス `/proc/<pid>/ns/mnt` と、その保持役の `/dev/shm`〔tmpfs のルート〕の `st_dev`・`st_ino`。例 `48:2:/proc/1234/ns/mnt`）を
-//!   core の `LaunchOptions::with_pod_shm` へ渡す（CRI-2・CORE-3・SEC-1・SEC-5・#4822。plugin-cri 専用で CLI は渡さない。
-//!   `dev`・`ino` は正準な 10 進・非 0、パスは [`PodShmSource::new`] が字句検査する。**特権ランチャー経由〔ambient capability あり〕では
-//!   `Unimplemented` で拒否する**。本番の指定元は S3〔#4823〕の cri が `StartRequest` へ載せ plugin-cri が写す）。
-//!   `--pid-target <コンテナ ID>` は任意で、pid namespace の TARGET（別コンテナの pid ns の init の直下の子として参加する。
-//!   CRI-2・CORE-3・SEC-1・SEC-5・#4819。plugin-cri 専用で CLI は渡さない）。対象の launch pidfd は対象の supervisor の制御チャネル
-//!   から受け取る（記録 pid からの `pidfd_open` へは縮退しない）。**特権ランチャー経由では `Unimplemented` で拒否する**。
-//!   各オプションは 1 回まで・順不同で、`<container-id>` は末尾の位置引数 1 個。
-//! - 契約の fd は 0〜2 のみ。supervisor は入口（`start_entry`）で fd [`FIRST_INHERITED_FD`] 以降を閉じる
-//!   （特権ランチャーと同じ処理。#2070・SEC-1）。呼び出し側が追加の fd を渡しても使われない。exec から入口までの
-//!   短い窓は残る（CLI は CLOEXEC の無い fd を自分では閉じない）。
+//! - argv: `fandhe-container-supervisor start --root <状態ルートの絶対パス> [--restart <policy>] [--audit-policy <best-effort|strict>]
+//!   [--cri-log-path <絶対パス>] [--stdin <open|once>] [--pod-shm <dev>:<ino>:<パス>] [--pid-target <コンテナ ID>] <container-id>`。
+//!   各オプションは 1 回まで・順不同で、`<container-id>` は末尾の位置引数 1 個。`--restart` は任意で既定は `no`。
+//!   `--cri-log-path`・`--stdin`・`--pod-shm`・`--pid-target` は plugin-cri 専用で CLI は渡さない（意味と検査は `StartArgs` の各フィールド）。
+//!   **`--stdin` は tty（`process.terminal: true`）のコンテナには渡さない**: core が `Pipe` と tty の併用を launch の fork 前に
+//!   `InvalidArgument` で拒否し、tty の入力は pty の master が担う。
+//! - 契約の fd は 0〜2 のみ（閉じ方は [`FIRST_INHERITED_FD`] の doc）。
 //! - 環境変数は契約に含めない（supervisor は契約の値を環境から読まない）。CLI が渡す環境は `PATH`（固定値）と
 //!   `XDG_RUNTIME_DIR`（systemd-run が user マネージャへ接続するため。supervisor は読まない）だけである。
-//! - 起動オプション（`--ulimit`・`--env` 等。#2713・SUP-12）は argv にも環境にも載せない。CLI の `create` が書いた
+//! - 起動オプション（`--ulimit`・`--env` 等。SUP-12）は argv にも環境にも載せない。CLI の `create` が書いた
 //!   `<root>/@container-options/<id>`（0600）を、supervisor が手順 2c で読む（形式は
 //!   [`crate::container_options::document`]、置き場所と検査は [`crate::container_options::store`]）。argv は変えない。
-//! - 委譲スコープ（#2081・CORE-3・CORE-4）: `DelegatedCgroup::prepare` は親 cgroup に自分以外のプロセスがいると拒否するため、
-//!   CLI は supervisor を [`USER_SCOPE_WRAPPER_ARGS`] で包んで起動する（`systemd-run <引数> <supervisor の絶対パス> start ...`）。
-//!   systemd-run は scope の登録後に同じプロセスでコマンドを exec する（`man systemd-run` の scope の説明と systemd の
-//!   `src/run/run.c` の `start_transient_scope`）ため、spawn した pid・プロセスグループ・stdio はそのまま supervisor のものになる。
-//! - stdin は `/dev/null`、**stdout は結果を通知する pipe の書き込み端**（supervisor は報告を 1 行書いたら以後 stdout に
-//!   何も書かない）、stderr は呼び出し側が選ぶ。supervisor の構造化ログは supervisor 自身が
-//!   `<root>/@supervisor-logs/` へ保存する（[`crate::supervisor_log`]。#2067）ので、呼び出し側の stderr へ行くのは fd 2 へ
-//!   直接書かれるもの（core の診断・panic 等。同モジュールの「未実装・残余」）だけで、null でもログは失われない。
+//! - 委譲スコープ（CORE-3・CORE-4）: CLI は supervisor を [`USER_SCOPE_WRAPPER_ARGS`] で包んで起動する（理由は同定数の doc）。
+//! - stdin は `/dev/null`、stdout は結果を通知する pipe の書き込み端（書式は `StartReport`）、stderr は呼び出し側が選ぶ。
+//!   supervisor の構造化ログの保存先と、fd 2 へ直接書かれるものの扱いは [`crate::supervisor_log`]（同モジュールの「未実装・残余」）。
 //! - supervisor は CLI より長く生きる（CORE-1・D-19）。端末の SIGINT / SIGHUP を受けないよう、CLI は
-//!   `CommandExt::process_group(0)` で別のプロセスグループにして spawn する。ただし特権ランチャー経由の起動（#2442）では
-//!   付けない: ランチャーの入口の `setsid` はプロセスグループのリーダーだと `EPERM` になり拒否される（#537）。stdio に pty も渡さない。
+//!   `CommandExt::process_group(0)` で別のプロセスグループにして spawn する。ただし特権ランチャー（#1719）経由では付けない:
+//!   ランチャーの入口の `setsid` はプロセスグループのリーダーだと `EPERM` になり拒否される。stdio に pty も渡さない。
 //!
-//! # 結果の報告（1 行・固定書式）
-//! ASCII、`\n` で終わる 1 行、最大 [`MAX_REPORT_LEN`] バイト。
-//! - 成功: `FCSUP1 OK <pid>\n`（pid は 10 進・先頭 0 なし・1 以上）
-//! - 失敗: `FCSUP1 ERR <CODE> <exit_code> <message>\n`（`CODE` は `ErrorCode::as_str`、`message` は印字可能 ASCII で最大
-//!   [`MAX_REPORT_MESSAGE_LEN`] バイト）
-//!
-//! # 期限（REPAIR-5）
-//! supervisor が結果を書くまでの内部上限は [`result_deadline`]、CLI の受信期限は [`cli_receive_deadline`]。
-//! CLI が期限内に 1 行を受け取れなければ `TIMEOUT`（結果不明。supervisor は遅れて成功しても監視を続けるので、
-//! 利用者は `state` で確かめる）。行が無いまま EOF なら `INTERNAL`（supervisor が報告の前に落ちた）。
+//! # 結果の報告と期限（REPAIR-5）
+//! 書式（1 行・固定）は `StartReport` の doc。supervisor が結果を書くまでの内部上限は [`result_deadline`]、CLI の受信期限は
+//! [`cli_receive_deadline`]（受信できなかったときの `TIMEOUT` / `INTERNAL` の区別はその doc）。
 //!
 //! # 報告の後の後始末
 //! supervisor は報告を期限内に 1 回書いてから、失敗の後始末（予約を Created へ戻す・cgroup の削除・terminate・
 //! `Stopped` の記録）を行う。起動の準備（手順 3〜7）が期限に間に合わなかったときは `TIMEOUT`（期限超過の
-//! message。ERR-3。#3557）を報告し、準備が後から終わっても launch せず作った cgroup を消す（launch は準備の完了後に入口スレッドが
-//! 行うため、期限超過の後に新しいプロセスは作られない。#1819）。CLI 側の `TIMEOUT`（受信の期限切れ・結果不明）とは
-//! message で区別できる。期限超過の後に後始末を確かめられなければ、報告は `TIMEOUT` のまま終了コードは `INTERNAL`。
+//! message。ERR-3）を報告し、準備が後から終わっても launch せず作った cgroup を消す（期限超過の後に新しいプロセスは作られない）。
+//! CLI 側の `TIMEOUT`（受信の期限切れ・結果不明）とは message で区別できる。期限超過の後に後始末を確かめられなければ、
+//! 報告は `TIMEOUT` のまま終了コードは `INTERNAL`。
 //! **ERR（期限超過の `TIMEOUT` を含む）の報告の後、後始末が終わるまで同じ ID は予約中**で、その間の同じ ID の start は
 //! 記録済みの cgroup スコープ・起動権の予約（revision 照合）・bundle の所有ロックの照合で `FAILED_PRECONDITION`
 //! として拒否される。後始末を確かめられなければ supervisor は `INTERNAL` の終了コードで終わる。
@@ -81,17 +55,24 @@ use fandhe_container_core::traits::{ContainerId, ContainerLogPath, ErrorCode, Tr
 use crate::restart::RestartPolicy;
 use fandhe_container_core::audit_log::AuditCoveragePolicy;
 
-/// supervisor の入口とランチャーが閉じ始める fd 番号（0〜2 は契約の stdin / stdout / stderr。SEC-1・#2070）。
+/// supervisor の入口とランチャーが閉じ始める fd 番号（0〜2 は契約の stdin / stdout / stderr。SEC-1）。
+///
+/// supervisor は入口（`start_entry`）で fd 3 以降を閉じる（特権ランチャーと同じ処理）。呼び出し側が追加の fd を渡しても
+/// 使われない。exec から入口までの短い窓は残る（CLI は CLOEXEC の無い fd を自分では閉じない）。
 pub const FIRST_INHERITED_FD: u32 = 3;
-/// supervisor を委譲された新しい cgroup scope で起動するための `systemd-run` の引数（#2081・CORE-3・CORE-4）。
+/// supervisor を委譲された新しい cgroup scope で起動するための `systemd-run` の引数（CORE-3・CORE-4）。
 ///
 /// CLI の `start` と実機試験（`supervisor_bin_real`）の唯一の出所。後ろに supervisor の絶対パスと契約の argv が続く。
 /// `--unit` は付けない（名前を決め打ちすると残った scope と衝突して start が落ちうるため）。
+///
+/// `DelegatedCgroup::prepare` は親 cgroup に自分以外のプロセスがいると拒否するため、CLI は supervisor をこの引数で包んで起動する
+/// （`systemd-run <引数> <supervisor の絶対パス> start ...`）。systemd-run は scope の登録後に同じプロセスでコマンドを exec するため、
+/// spawn した pid・プロセスグループ・stdio はそのまま supervisor のものになる。
 pub const USER_SCOPE_WRAPPER_ARGS: [&str; 6] =
     ["--user", "--scope", "--quiet", "-p", "Delegate=yes", "--"];
 /// 報告の先頭トークン（契約の版。互換性のない変更では数字を上げる）。
 ///
-/// `ErrorCode` への語彙の追加（`RESOURCE_EXHAUSTED`・#2609）では上げない。未知の文字列は `ErrorCode::from_name` が
+/// `ErrorCode` への語彙の追加（`RESOURCE_EXHAUSTED`）では上げない。未知の文字列は `ErrorCode::from_name` が
 /// `None` にし、`ErrorCode` の doc の方針（行全体を拒否する fail-closed）で失敗する。CLI と supervisor は同じ版を一組で配置する前提のため。
 pub const REPORT_MAGIC: &str = "FCSUP1";
 /// 報告 1 行（終端の `\n` を含む）の最大バイト数。
@@ -132,6 +113,11 @@ impl ReportMessage {
 }
 
 /// supervisor の起動結果の報告（結果チャネルに 1 行で書く。`#[non_exhaustive]`）。
+///
+/// 書式は ASCII、`\n` で終わる 1 行、最大 `MAX_REPORT_LEN` バイト。supervisor は報告を 1 行書いたら以後 stdout に何も書かない。
+/// - 成功: `FCSUP1 OK <pid>\n`（pid は 10 進・先頭 0 なし・1 以上）
+/// - 失敗: `FCSUP1 ERR <CODE> <exit_code> <message>\n`（`CODE` は `ErrorCode::as_str`、`message` は印字可能 ASCII で最大
+///   `MAX_REPORT_MESSAGE_LEN` バイト）
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StartReport {
@@ -254,12 +240,12 @@ impl StartReport {
     }
 }
 
-/// `--stdin` の値（init の stdin を開く条件。SUP-7・CRI-6・#4074）。
+/// `--stdin` の値（init の stdin を開く条件。SUP-7・CRI-6）。
 ///
 /// 値は cri が記録の `stdin` / `stdin_once` から決め（tty のコンテナは `Closed` で載せない）、plugin-cri が
-/// `StartOptions::with_stdin` で argv に載せる（C8 #4076）。supervisor は `Open` と `Once` の
+/// `StartOptions::with_stdin` で argv に載せる。supervisor は `Open` と `Once` の
 /// どちらでも init の fd 0 を pipe にし、書き込み端を世代ごとに保持する。両者の差（`Once` は 1 回目の attach の切断で
-/// 閉じる）は attach の入口（kind 9 のサーバ。C6 #4075 で実装済み）が `stdin_once` の所有の移転で扱う。
+/// 閉じる）は attach の入口（kind 9 のサーバ）が `stdin_once` の所有の移転で扱う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StdinOption {
     /// stdin を開き、attach が繰り返し接続できる。
@@ -296,31 +282,39 @@ impl std::str::FromStr for StdinOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StartArgs {
-    /// 状態ルートの絶対パス（検査は `StateRoot::resolve` が行う）。
+    /// 状態ルートの絶対パス（検査は `StateRoot::resolve` が行う）。`--root` は必須で、CLI が解決した値を渡す
+    /// （supervisor は状態ルートを環境変数から決めない）。
     pub root: PathBuf,
     /// restart ポリシー（既定 `no`）。
     pub restart: RestartPolicy,
-    /// 監査の網羅を満たせない環境への方針（既定 `best-effort`。SEC-4・#2027）。
+    /// 監査の網羅を満たせない環境への方針（既定 `best-effort`。SEC-4）。`strict` は縮退を起動前に拒否する。
+    /// CLI の `start --audit-policy` が指定時だけ渡し、plugin-cri は渡さない。
     pub audit_policy: AuditCoveragePolicy,
     /// CRI ログの書き先（`--cri-log-path`。CRI の `log_directory/log_path` を結合・検証済みの絶対パス。
-    /// CRI-2・SUP-4・#2671）。指定があれば `@container-logs` への書き出しに加えて、コンテナ出力を CRI ログ形式で
-    /// このパスへ追記する。未指定は従来どおり。
+    /// POSIX 形式で、`ContainerLogPath` が再検証する。CRI-2・SUP-4）。指定があれば `@container-logs` への書き出しに加えて、
+    /// コンテナ出力を CRI ログ形式でこのパスへ追記する。未指定なら CRI ログは書かない。plugin-cri の StartContainer が渡す。
     pub cri_log_path: Option<ContainerLogPath>,
-    /// init の stdin の扱い（`--stdin`。SUP-7・SUP-3・CRI-6・#4074）。未指定は従来どおり `/dev/null`。tty のコンテナには
-    /// 指定しない（core が拒否する。モジュール doc）。
+    /// init の stdin の扱い（`--stdin`。SUP-7・SUP-3・CRI-6）。未指定は `/dev/null`。指定があれば core の pipe
+    /// （`LaunchStdinMode::Pipe`）で開き、supervisor が世代ごとに書き込み端を保持する（完全版 Attach の stdin。plugin-cri 専用）。
+    /// tty のコンテナには指定しない（core が拒否する。モジュール doc）。
     pub stdin: Option<StdinOption>,
-    /// pod で共有する `/dev/shm` の元（`--pod-shm`。字句検査済み。CRI-2・CORE-3・SEC-1・SEC-5・#4822）。未指定は従来どおり
-    /// コンテナごとの `/dev/shm`。入口が `LaunchOptions::with_pod_shm` へ渡す（特権ランチャー経由では拒否する）。
+    /// pod で共有する `/dev/shm` の元（`--pod-shm`。字句検査済み。CRI-2・CORE-3・SEC-1・SEC-5）。未指定は
+    /// コンテナごとの `/dev/shm`。元は保持役の mount namespace のパス `/proc/<pid>/ns/mnt` と、その保持役の `/dev/shm`
+    /// （tmpfs のルート）の `st_dev`・`st_ino`（例 `48:2:/proc/1234/ns/mnt`）。入口が `LaunchOptions::with_pod_shm` へ渡す。
+    /// **特権ランチャー経由（ambient capability あり）では `Unimplemented` で拒否する**。plugin-cri 専用で、
+    /// 本番の指定元は S3〔#4823〕の cri が `StartRequest` へ載せ plugin-cri が写す。
     pub pod_shm: Option<PodShmSource>,
-    /// pid namespace の TARGET（`--pid-target`。対象コンテナの ID。CRI-2・CORE-3・SEC-1・SEC-5・#4819）。未指定は従来どおり。
-    /// 入口が対象の launch pidfd を状態ストアと制御チャネルから解決して pid ns を固定する（特権ランチャー経由では拒否する）。
+    /// pid namespace の TARGET（`--pid-target`。対象コンテナの ID。CRI-2・CORE-3・SEC-1・SEC-5）。未指定なら TARGET に参加しない。
+    /// 別コンテナの pid ns の init の直下の子として参加する。入口が対象の launch pidfd を状態ストアと制御チャネルから解決して
+    /// pid ns を固定する（記録 pid からの `pidfd_open` へは縮退しない）。**特権ランチャー経由では `Unimplemented` で拒否する**。
+    /// plugin-cri 専用。
     pub pid_target: Option<ContainerId>,
     /// 起動するコンテナの ID。
     pub id: ContainerId,
 }
 
 /// `--pod-shm` の値 `<dev>:<ino>:<パス>` を解析する（`dev`・`ino` は正準な 10 進・非 0。パスは字句検査。
-/// 不正は `InvalidArgument`。文言に入力値を埋め込まない。CRI-2・SEC-1・#4822）。
+/// 不正は `InvalidArgument`。文言に入力値を埋め込まない。CRI-2・SEC-1）。
 pub fn parse_pod_shm_arg(value: &str) -> Result<PodShmSource, TraitError> {
     let bad = || invalid("--pod-shm must be <dev>:<ino>:/proc/<pid>/ns/mnt");
     let mut parts = value.splitn(3, ':');
@@ -441,7 +435,7 @@ impl StartArgs {
 
 /// 監査の記録経路の確認（起動前の `probe`。supervisor の入口が `launch` の前に 1 回行う）に見込む時間。
 ///
-/// `probe` は helper の応答を [`RECORD_WAIT_LIMIT`] まで待ち得るため、同じ値を見込む（SEC-4・REPAIR-5・#2027）。
+/// `probe` は helper の応答を [`RECORD_WAIT_LIMIT`] まで待ち得るため、同じ値を見込む（SEC-4・REPAIR-5）。
 /// [`result_deadline`] に含め、期限の起点を `probe` の前に置いても launch の見込みを食わないようにする。
 pub const AUDIT_PROBE_ALLOWANCE: Duration = RECORD_WAIT_LIMIT;
 
@@ -449,13 +443,13 @@ pub const AUDIT_PROBE_ALLOWANCE: Duration = RECORD_WAIT_LIMIT;
 ///
 /// launcher（`SelfBounded`）は入口の単一期限（引数 `timeout`）から配送を含む待ちを導き、配送は残り時間で打ち切られる
 /// ため、この分は launch の上限を広げない（遅い配送は `TIMEOUT` で拒否される）。入口が見込む手順 8 の時間への
-/// 余裕としてのみ残す（SEC-4・REPAIR-5・#2027）。
+/// 余裕としてのみ残す（SEC-4・REPAIR-5）。
 pub const AUDIT_DELIVERY_ALLOWANCE: Duration = RECORD_WAIT_LIMIT;
 
 /// 起動手順 8（`oci_runtime::start`。launch・失敗時の terminate・確認）に見込む時間:
 /// `launch + terminate + confirm + 3 × LAUNCHER_REPLY_GRACE + AUDIT_DELIVERY_ALLOWANCE`（あふれたら `Duration::MAX` に張り付く）。
 ///
-/// 手順 8 は入口スレッドが直接行う（本番 launcher は単一スレッドの呼び出しを要求するため。#1819・CORE-1）。
+/// 手順 8 は入口スレッドが直接行う（本番 launcher は単一スレッドの呼び出しを要求するため。CORE-1）。
 /// launcher 自身が上限を守る（`SelfBounded`）ので、入口は launch の前にこの時間が期限内に残っているかを確かめ、
 /// 足りなければ launch せず `TIMEOUT`（期限超過）を報告する（期限内に終わらない launch を始めない。REPAIR-5）。
 /// 既定値で 39.45s（28s + 11.45s）。
@@ -484,13 +478,16 @@ pub fn result_deadline(timeouts: &StartTimeouts) -> Duration {
 }
 
 /// CLI の受信期限: [`result_deadline`] + [`CLI_RECEIVE_GRACE`]。
+///
+/// CLI が期限内に 1 行を受け取れなければ `TIMEOUT`（結果不明。supervisor は遅れて成功しても監視を続けるので、
+/// 利用者は `state` で確かめる）。行が無いまま EOF なら `INTERNAL`（supervisor が報告の前に落ちた）。
 pub fn cli_receive_deadline(timeouts: &StartTimeouts) -> Duration {
     result_deadline(timeouts).saturating_add(CLI_RECEIVE_GRACE)
 }
 
 #[cfg(test)]
 mod tests {
-    /// CORE-3・SUP-1: 委譲 scope の包み込みの引数は固定（CLI と実機試験が同じ値を使う。#2081）。
+    /// CORE-3・SUP-1: 委譲 scope の包み込みの引数は固定（CLI と実機試験が同じ値を使う）。
     #[test]
     fn sup1_core3_user_scope_wrapper_args_are_fixed() {
         assert_eq!(
@@ -502,7 +499,7 @@ mod tests {
     use super::*;
 
     /// NET-9・SUP-14: `netns-holder` で始まる argv は start の argv として拒否する（特権ランチャーは
-    /// `StartArgs::parse` を通った列だけを転送するため、holder の入口にならない。#3198）。
+    /// `StartArgs::parse` を通った列だけを転送するため、holder の入口にならない）。
     #[test]
     fn net9_sup14_netns_holder_argv_is_not_a_start_argv() {
         for argv in [
@@ -515,7 +512,7 @@ mod tests {
     }
 
     /// CRI-6・SUP-14: `netns-dial` で始まる argv は start の argv として拒否する（特権ランチャーは
-    /// `StartArgs::parse` を通った列だけを転送するため、helper の入口にならない。#4482）。
+    /// `StartArgs::parse` を通った列だけを転送するため、helper の入口にならない）。
     #[test]
     fn cri6_sup14_netns_dial_argv_is_not_a_start_argv() {
         for argv in [
@@ -570,7 +567,7 @@ mod tests {
         assert_eq!(StartReport::decode(r.encode().as_bytes()).unwrap(), r);
     }
 
-    /// SEC-4・CORE-5・ERR-1・SUP-1（#2716）: launch の `Exec` 段の失敗（`R` の後の `execveat` の errno 分類）の報告行は、
+    /// SEC-4・CORE-5・ERR-1・SUP-1: launch の `Exec` 段の失敗（`R` の後の `execveat` の errno 分類）の報告行は、
     /// 分類ごとの具体的な `CODE`・終了コードと固定文言になる。
     #[test]
     fn sec4_2716_exec_stage_failure_report_lines() {
@@ -702,7 +699,7 @@ mod tests {
         assert_eq!(c.restart, "on-failure:3".parse::<RestartPolicy>().unwrap());
     }
 
-    /// SEC-4・#2027: `--audit-policy` の既定は best-effort、`strict` を受理し、順不同で渡せる。
+    /// SEC-4: `--audit-policy` の既定は best-effort、`strict` を受理し、順不同で渡せる。
     #[test]
     fn sec4_2027_args_audit_policy() {
         let a = StartArgs::parse(os(&["start", "--root", ROOT, "c1"])).unwrap();
@@ -747,7 +744,7 @@ mod tests {
         }
     }
 
-    /// CRI-2・SUP-4・#2671: `--cri-log-path` の受理（全オプション同時の 10 要素を含む）と拒否。
+    /// CRI-2・SUP-4: `--cri-log-path` の受理（全オプション同時の 10 要素を含む）と拒否。
     #[test]
     fn cri2_cri_log_path_parse() {
         let none = StartArgs::parse(os(&["start", "--root", ROOT, "c1"])).unwrap();
@@ -787,7 +784,7 @@ mod tests {
         }
     }
 
-    /// SUP-7・SUP-3・CRI-6・#4074: `--stdin` は `open` / `once` を受け、未指定は `None`。全オプション同時の 12 要素も受理する。
+    /// SUP-7・SUP-3・CRI-6: `--stdin` は `open` / `once` を受け、未指定は `None`。全オプション同時の 12 要素も受理する。
     #[test]
     fn sup7_cri6_4074_parse_stdin_open_and_once() {
         let none = StartArgs::parse(os(&["start", "--root", ROOT, "c1"])).unwrap();
@@ -816,7 +813,7 @@ mod tests {
         assert_eq!(all.stdin, Some(StdinOption::Once));
     }
 
-    /// CRI-2・CORE-3・SEC-1・SEC-5・#4819: `--pid-target <コンテナ ID>` の受理（具体値）・不正値・重複・値の欠落、
+    /// CRI-2・CORE-3・SEC-1・SEC-5: `--pid-target <コンテナ ID>` の受理（具体値）・不正値・重複・値の欠落、
     /// 全オプション同時の 16 要素（上限ちょうど）の受理（17 要素の拒否は `sup1_args_parse_rejects_invalid`）。
     #[test]
     fn cri2_4819_parse_pid_target() {
@@ -877,7 +874,7 @@ mod tests {
         assert_eq!(e.message(), "--pid-target must be a container id");
     }
 
-    /// CRI-2・CORE-3・SEC-1・#4822: `--pod-shm <dev>:<ino>:<パス>` の受理（具体値）と、全オプション同時の 14 要素の受理。
+    /// CRI-2・CORE-3・SEC-1: `--pod-shm <dev>:<ino>:<パス>` の受理（具体値）と、全オプション同時の 14 要素の受理。
     #[test]
     fn cri2_4822_parse_pod_shm() {
         let none = StartArgs::parse(os(&["start", "--root", ROOT, "c1"])).unwrap();
@@ -917,7 +914,7 @@ mod tests {
         assert_eq!(all.stdin, Some(StdinOption::Once));
     }
 
-    /// CRI-2・SEC-1・#4822: `--pod-shm` の不正（形・数字の正準形・0・パスの字句・重複・値の欠落）は `InvalidArgument` で、
+    /// CRI-2・SEC-1: `--pod-shm` の不正（形・数字の正準形・0・パスの字句・重複・値の欠落）は `InvalidArgument` で、
     /// 文言に入力値を含めない。往復（`pod_shm_arg` → `parse_pod_shm_arg`）は一致する。
     #[test]
     fn cri2_4822_pod_shm_rejects_malformed() {
@@ -975,7 +972,7 @@ mod tests {
         assert_eq!(parse_pod_shm_arg(&pod_shm_arg(&source)).unwrap(), source);
     }
 
-    /// SUP-7・CRI-6・#4074: `StdinOption` の文字列表現は往復し、未知の値は `InvalidArgument`。
+    /// SUP-7・CRI-6: `StdinOption` の文字列表現は往復し、未知の値は `InvalidArgument`。
     #[test]
     fn sup7_cri6_4074_stdin_option_roundtrip() {
         for (text, value) in [("open", StdinOption::Open), ("once", StdinOption::Once)] {
@@ -1031,7 +1028,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-5・SEC-4・#1819・#2027: 手順 8 の見込みは既定で 28s + 監査配送 11.45s。内部上限はそれに cgroup の準備（6s）と
+    /// REPAIR-5・SEC-4: 手順 8 の見込みは既定で 28s + 監査配送 11.45s。内部上限はそれに cgroup の準備（6s）と
     /// 記録経路の確認（11.45s）を足した値。
     #[test]
     fn repair5_launch_step_budget_default_includes_audit_delivery() {

@@ -404,6 +404,8 @@ grep -qx '# CONFIG_MODULES is not set' "$frag" && ok || ng "fragment: CONFIG_MOD
 ! grep -q '^CONFIG_MODULES=' "$frag" && ok || ng "fragment: CONFIG_MODULES enabled"
 # コンテナ実行の記号（MAC-4・TASK-191・#2276）。cgroup v1 は入れない（CORE-4）
 container_syms="NAMESPACES USER_NS PID_NS NET_NS UTS_NS SYSVIPC POSIX_MQUEUE IPC_NS CGROUPS MEMCG CGROUP_SCHED FAIR_GROUP_SCHED CFS_BANDWIDTH CGROUP_PIDS BLK_CGROUP BLK_DEV_THROTTLING BLK_CGROUP_IOCOST SECCOMP SECCOMP_FILTER SECURITY SECURITY_LANDLOCK"
+# rootfs・UDS・TCP/IP・監査の記号（OCI-1・PLUG-12・SUP-6・NET-9・SEC-4。MAC-4・#4749）
+container_syms="$container_syms OVERLAY_FS UNIX INET AUDIT AUDITSYSCALL"
 for sym in $container_syms; do
     grep -qx "CONFIG_$sym=y" "$frag" && ok || ng "fragment: CONFIG_$sym=y missing (container)"
 done

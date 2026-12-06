@@ -1,11 +1,10 @@
 //! rootless の本番 launcher（`ProductionLauncher`）と実際の pasta を組み合わせた通し確認の実機前提試験
 //! （NET-9・NET-3・CORE-1・CORE-7・SUP-2・REPAIR-5・REPAIR-12。#3331・#1940）。
 //!
-//! #1940 で、rootless のユーザー定義名の network（`LaunchNetworkMode::Attachable`）のとき supervisor が holder と pasta を
-//! 起動してコンテナの寿命に連動させる結線（`pasta_attach` の `PastaWiring` / `PastaGuardedProcess`）が入ったが、本番の
-//! launcher と実 pasta を通した確認が無かった。`exec_launch_netns_rootless` のフックは holder だけで pasta を起動せず、
-//! net の `pasta_rootless` は net の API 単体でありここの launcher とつながっておらず、`pasta_attach/tests.rs` はフェイクの
-//! backend を使う。本試験は本番の入口だけを通す。
+//! rootless のユーザー定義名の network（`LaunchNetworkMode::Attachable`）のとき、supervisor は holder と pasta を起動して
+//! コンテナの寿命に連動させる（`pasta_attach` の `PastaWiring` / `PastaGuardedProcess`）。`exec_launch_netns_rootless` の
+//! フックは holder だけで pasta を起動せず、net の `pasta_rootless` は net の API 単体で、`pasta_attach/tests.rs` はフェイクの
+//! backend を使うため、本番の launcher と実 pasta を通す確認は本試験が担う。本試験は本番の入口だけを通す。
 //! - core の `create` → `start`（`ProductionLauncher`。start の前に本番と同じ cgroup の連鎖で配置を記録）
 //! - supervisor の `PastaWiring::production`（`hook()` を launcher へ、`wrap()` で包む）と、その `PastaGuardedProcess`
 //!
@@ -13,19 +12,13 @@
 //! core は pasta を知らない（network-wiring.md D5。core から net への依存を足さない）ため、試験は supervisor 側に置く。
 //!
 //! # 照合項目（具体値）
-//! 3 シナリオ（`stop-delete` / `supervisor-sigkill` / `holder-gone`）× 写像モデル 2（`single` / `subordinate`）で、起動後に次を照合する。
+//! 3 シナリオ（`stop-delete` / `supervisor-sigkill` / `holder-gone`。各シナリオの照合はその doc）× 写像モデル 2
+//! （`single` / `subordinate`）で、起動後に次を照合する。
 //! - 到達性（NET-3・NET-9）: ホストの `127.0.0.1:<公開ポート>` からコンテナ内のリスナーの固定トークンが届く。ホストの
 //!   loopback 以外の IPv4 アドレスの同じポートは接続拒否になる（無ければ `observation non_loopback=absent`）。コンテナ内の
 //!   既定経路は「あり」で、holder の netns は pid1 の netns と同じ inode
 //! - cgroup（CORE-1・SUP-2）: pasta と holder の `/proc/<pid>/cgroup` は、supervisor の退避リーフ（試験プロセス自身）と一致し、
 //!   コンテナの cgroup にも委譲親にも一致せず、コンテナの cgroup の配下でもない
-//! - `stop-delete`: SIGKILL（本番の stop が猶予の後に上げる SIGKILL。PID 1 は SIG_DFL の SIGTERM を受けないため直接使う）の後、
-//!   `wait` が終了を返した時点で pasta・holder が `(pid, starttime)` の照合つきで残らず、`@pasta/<id>` と子プロセスが無い。続けて
-//!   CLI の delete と同じ `remove_pasta_leftovers` が `Ok` で、再確認しても残らない
-//! - `supervisor-sigkill`: supervisor 役を SIGKILL すると pasta と holder が期限内に消え（PDEATHSIG）、孤児になった pid1 は
-//!   稼働を続ける（SUP-5）。試験が pid1 を `cgroup.kill` で後始末し、`remove_pasta_leftovers` が残骸を消せることを照合する
-//! - `holder-gone`: pid1 と holder を SIGKILL して `wait` を呼ばない間に、pasta が netns-quit で自分から終わる（NET-9。
-//!   所要時間を `observation netns_quit_ms` に出す）。その後の `wait` が途中死を検出して終了を返し、後始末が残らない
 //!
 //! # 範囲外（REPAIR-3）
 //! - 本番の CLI からの到達（`--network` の受け口と start での D10 の再照合・resolv.conf）は #3329。supervisor の bin を通す
@@ -1017,6 +1010,10 @@ mod linux {
     }
 
     /// A: 停止（SIGKILL）→ `wait` が終了を返した時点で何も残らず、delete の pasta 側（`remove_pasta_leftovers`）も `Ok`。
+    ///
+    /// SIGKILL は本番の stop が猶予の後に上げる SIGKILL（PID 1 は SIG_DFL の SIGTERM を受けないため直接使う）。`wait` が
+    /// 終了を返した時点で pasta・holder が `(pid, starttime)` の照合つきで残らず、`@pasta/<id>` と子プロセスが無い。続けて
+    /// CLI の delete と同じ `remove_pasta_leftovers` が `Ok` で、再確認しても残らない。
     fn stop_delete(
         fx: &Fixture<'_>,
         process: &dyn LaunchedProcess,
@@ -1058,7 +1055,7 @@ mod linux {
     }
 
     /// C: pid1 と holder を SIGKILL して `wait` を呼ばない間に、pasta が netns-quit で自分から終わる。その後の `wait` が
-    /// 途中死を検出して終了を返し、何も残らない。
+    /// 途中死を検出して終了を返し、何も残らない（NET-9。pasta の終了までの所要時間を `observation netns_quit_ms` に出す）。
     fn holder_gone(
         fx: &Fixture<'_>,
         process: &dyn LaunchedProcess,
@@ -1330,6 +1327,9 @@ mod linux {
     }
 
     /// B: supervisor 役の子を外から SIGKILL して、pasta と holder が消え pid1 が生き残ることを照合する。
+    ///
+    /// pasta と holder は期限内に消え（PDEATHSIG）、孤児になった pid1 は稼働を続ける（SUP-5）。試験が pid1 を `cgroup.kill` で
+    /// 後始末し、`remove_pasta_leftovers` が残骸を消せることも照合する。
     fn run_sigkill_scenario(subordinate: bool, tag: u32, sequence: u32) {
         let kind = Kind::SupervisorSigkill;
         let mut child = scope_command(kind, subordinate, tag, sequence)

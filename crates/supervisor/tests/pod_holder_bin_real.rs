@@ -13,12 +13,9 @@
 //! - E: dumpable の判別（再 exec しない陰性対照は親が `/proc/<pid>/ns/net` を開けず、案 (a) の保持役は親が開ける。pod の
 //!   user namespace の中の capability を持たないプロセスは保持役の `environ` を開けない）
 //! - F: 拒否（余分な argv は終了コード 2、SIGTERM が無視された起動は ERROR フレームと終了コード 1）
-//! - G: `--share-pid`（#4815）。READY の pid ns が保持役の `pid_for_children` で pod-init の pid ns と一致し、pod-init は
-//!   PID 1・`CapEff` 0・root が空の root。pod-init を SIGKILL すると保持役は 5 秒以内に終了コード 1、stdin の EOF では
-//!   pod-init を回収して終了コード 0
-//! - H: `--hostname`（#4610。CRI-2・CORE-3・SEC-5）。READY の uts の素性が保持役の `/proc/<pid>/ns/uts` と一致し、試験プロセスの
-//!   uts と異なり、その uts の hostname が argv の値になる。`--hostname` を省くと READY の uts は無い。不正な hostname
-//!   （空・65 バイト・`pod/a`）は READY を出さず、固定文言の 1 行と終了コード 2 で拒否される
+//! - G: `--share-pid`（#4815）。pod-init が PID 1 で、pod-init を SIGKILL すると保持役は終了コード 1、stdin の EOF では 0
+//! - H: `--hostname`（#4610。CRI-2・CORE-3・SEC-5）。READY の uts の素性が保持役のものと一致し、hostname が argv の値になる。
+//!   不正な hostname（空・65 バイト・`pod/a`）は固定文言の 1 行と終了コード 2 で拒否される
 //!
 //! 範囲外: provider の無い `POD` で pod 内の 2 コンテナが通信する試験は core の net join（H7・#2872）が要るため、
 //! H7 の後に H5（#2876）か H8（#2878）で扱う。
@@ -744,8 +741,8 @@ mod linux {
 
     /// G（#4815）: `--share-pid` の保持役が pod の pid ns を作り、pod-init を PID 1 として持つ。READY の pid ns は
     /// 保持役の `pid_for_children` で、pod-init の pid ns と一致する。pod-init は `CapEff` 0・root が空の root。
-    /// pod-init を SIGKILL すると保持役は期限内に終了コード 1 で終わり、停止の合図（stdin の EOF）では pod-init を止めて
-    /// 0 で終わる。
+    /// pod-init を SIGKILL すると保持役は 5 秒以内に終了コード 1 で終わり、停止の合図（stdin の EOF）では pod-init を
+    /// 回収して 0 で終わる。
     fn scenario_g() {
         let mut h = start_holder_share_pid();
         let pid = h.pid();
@@ -812,7 +809,9 @@ mod linux {
     }
 
     /// H（#4610。CRI-2・CORE-3・SEC-5）: `--hostname` の保持役が pod の uts ns を作り、その素性を READY に載せる。
-    /// hostname は argv の値で、`--hostname` を省くと READY の uts は無い。不正な hostname は固定文言と終了コード 2。
+    /// READY の uts の素性は保持役の `/proc/<pid>/ns/uts` と一致し、試験プロセスの uts と異なる。hostname は argv の値で、
+    /// `--hostname` を省くと READY の uts は無い。不正な hostname（空・65 バイト・`pod/a`）は READY を出さず、固定文言の
+    /// 1 行と終了コード 2 で拒否される。
     fn scenario_h() {
         const NAME: &str = "fandhe-pod-4610";
         let mut h = start_holder_with(&["--hostname", NAME]);

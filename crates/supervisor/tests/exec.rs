@@ -1,91 +1,36 @@
-//! 稼働中コンテナへのコマンド実行（縮退経路の試験専用入口 `run_command` と本番の `run_command_with_pidfd`）の通し結合試験（TASK-163.4・#503・SUP-6・SEC-1・REPAIR-12）。
+//! 稼働中コンテナへのコマンド実行（縮退経路の試験専用入口 `run_command` と本番の `run_command_with_pidfd`）の通し結合試験
+//! （TASK-163.4・#503・SUP-6・SEC-1・REPAIR-12）。
 //!
 //! 実コンテナ（`pivot_root` 済みの pid1）へ `setns` で参加し、cgroup へ join し、rlimit・capability 削減・
 //! `NO_NEW_PRIVS`・Landlock・seccomp を再適用して `execve` するまでを、本番の `fandhe_container_supervisor::exec`
 //! の入口（`run_command` / `run_command_in`）で通し、PoC-17 の確認項目を具体値で照合する。
 //!
-//! - `Seccomp: 2`・`NoNewPrivs: 1`（seccomp filter・`NO_NEW_PRIVS`）
-//! - capability: `CapBnd` / `CapPrm` / `CapEff` が OCI 既定集合（SEC-1。core の `DEFAULT_MASK` = `0xa80425fb`）
-//! - rlimit: `/proc/<pid>/limits` が launch 時の記録（`state.json` 相当の全 16 種）と一致し、pid1 が launch の後に soft を
-//!   上げていても記録の値になる（SUP-12・TASK-169 追補・#1467）
-//! - Landlock: 読み取り専用の root 配下への書き込みが拒否され（`deny/no` は作られない）、`rw` の mount 先
-//!   （`data/ok`）は作られる。seccomp: 禁止 syscall の `setns(0, 0)` が `EPERM`（`data/unshare_denied`。フィルタ適用前は `EINVAL` で `data/unshare_ok`。ファイル名は `unshare` 時代の名残）
-//! - cgroup: `/proc/<pid>/cgroup` がコンテナ用 cgroup（`<scope>/fc-<id>@<instance>`）直下の exec 用の子
-//!   cgroup（`exec-<nonce>`。#1466）で、joiner が元いた cgroup と異なる
-//! - namespace: `NSpid` が入れ子で、`ns/{mnt,uts,ipc,net,pid}` が pid1 と一致（pid は参加後に fork した子の値）
-//! - 環境変数・補助グループ（TASK-163 追補・#1457）: コマンドの `/proc/<pid>/environ` が、コンテナ定義
-//!   （`config.json` の `process.env`）へ明示の上書きを重ねたものと完全一致し、joiner だけが持つ環境変数を含まない。
-//!   `Groups:` が空（launch と同じ扱い）
-//! - セッション（TASK-163 追補・#1456）: コマンドが新しいセッションのリーダーで、制御端末を持たず、joiner の
-//!   セッションに残らない
+//! 照合する項目（`Seccomp: 2`・capability・rlimit・cgroup・namespace・環境変数・セッション等）は `one_round` の doc を参照。
 //!
-//! 条件 3・4 の拒否経路（#502 が #503 へ残した条件。`exec/reapply.rs` のモジュール doc）も照合する:
-//! pivot していない pid1（`/` が記録した rootfs でない）の拒否（コマンドが起動しない）と、同じ rootfs を共有する
-//! 別コンテナへ参加した場合の拒否（`exec_joined_namespace_mismatch`。何も適用しない）。
-//!
-//! TASK-163 追補の拒否経路: コンテナの `/dev/null` が symlink・別のデバイスノードへ差し替えられている場合に、
-//! exec の子が差し替え先を開かずに拒否し、コマンドが起動しないこと（#1459）。`#!/proc/self/exe` のスクリプトを
-//! エントリポイントにした exec が `execveat` の前に拒否されること（#1458）。
-//!
-//! エントリポイントの実行方式（#1531。オーナー判断 2026-10-09「条件付き切り替え」）: ホストの環境で封印した複製
-//! （`sealed_copy`）か現行方式（`pinned_inode`）が選ばれる。どちらでも exec は成功することを期待し、joiner の
-//! 構造化ログ（joiner の stderr に繋いだ AF_UNIX の socket pair に届く `supervisor.exec` / `entrypoint_mode` の 1 行。
-//! pipe・ファイルには出ない。#1698）・`ExecOutcome::entrypoint_mode`・稼働中の
-//! プローブの `/proc/<pid>/exe`（封印した複製なら `/memfd:fandhe-exec-entrypoint (deleted)`、現行方式ならプローブの
-//! inode）の三つが同じ方式を示すことを照合する。
-//!
+//! 拒否経路（条件 3・4。#502 が #503 へ残した条件。`exec/reapply.rs` のモジュール doc）も照合する: pivot していない pid1・別コンテナへの参加
+//! （`exec_joined_namespace_mismatch`）・`/dev/null` の差し替え（#1459）・`#!/proc/self/exe` のスクリプト（#1458）。
 //! 通しは 5 回繰り返し、1 回でも不一致なら失敗する（リトライで隠さない）。
 //!
 //! # 2 つの場面
 //! - rootful（`--ignored`。上記すべて）: root で `isolate_rootful_host_root` したコンテナ
 //! - rootless（`--ignored --rootless`。TASK-163 追補・#1887・SUP-6・SEC-1・SEC-5・CORE-5・CORE-6・REPAIR-12）: 非 root で
 //!   `unshare(1)` の `--user --map-root-user --pid --fork --kill-child --mount --uts --ipc --net`（`exec_setns_join` の rootless の
-//!   場面と同じ構成。単一 ID の写像 `0 <euid> 1`）で起動し、launch と同じ手順で `pivot_root` した pid1 へ、
-//!   rootful と同じ入口（`run_command`）で user namespace を含めて参加する。cgroup への join・rlimit・capability 削減・
-//!   `NO_NEW_PRIVS`・Landlock・seccomp を経て `execve` するまでを 5 回通し、rootful と同じ項目を具体値で照合する。
-//!   rootless 固有の期待値は [`RoundExpect`] に集める: `ns/user` が pid1 と一致して orchestrator と異なる・`Uid:` / `Gid:` が
-//!   orchestrator の euid / egid（名前空間内の 0 が所有者へ写る）・`uid_map` / `gid_map` が `0 <id> 1`・`Groups:` が joiner の
-//!   ままで結果が `kept_setgroups_denied`（所有者は初期 user namespace で `CAP_SETGID` を持たず、参加先は `setgroups` が
-//!   `deny` のため）。capability の値は rootful と同じ `00000000a80425fb` だが、これはコンテナの user namespace に対する
-//!   権限で、host に対する権限ではない（`ns/user` の不一致と `uid_map` で裏づける）。
-//!   成功経路の 5 回のあと、拒否経路 4 つ（インタープリタ経由 `entrypoint_interpreter_is_runtime_binary`・別コンテナ
-//!   `exec_joined_namespace_mismatch`・pivot していない対象 `exec_root_not_container_rootfs`・`/dev/null` の差し替え
-//!   `stdio_null_not_null_device`。#2443）も rootful と同じ具体値で照合する。違いは `/dev/null` の差し替え方だけで、
-//!   rootless の `/dev/null` はホストのノードの bind のため、ホストからの `rename` は `EBUSY`・user namespace 内の
-//!   `mknod` は `EPERM` になる。そこで使い捨てのコンテナの pid1 が pivot の前に差し替える（symlink と、`/dev/zero`
-//!   〔1:5〕の bind）。この場面は `mount` / `umount`（util-linux）も要る。
+//!   場面と同じ構成。単一 ID の写像 `0 <euid> 1`）で起動し、launch と同じ手順で `pivot_root` した pid1 へ、rootful と同じ入口
+//!   （`run_command`）で user namespace を含めて参加し、rootful と同じ項目を 5 回通して照合する（期待値は [`RoundExpect`]）。
+//!   成功経路のあと、拒否経路 4 つ（#2443）も具体値で照合する（`orchestrate_rootless` の doc）。user namespace への参加と
+//!   資格情報の処理は、非特権で動く `exec_setns_join` も照合する（#1462）
 //!
-//! # 構成（再入）
-//! `harness = false` の単一スレッド `main` で、自身を次の役で再実行する。
-//! - 親（`--ignored`）: bundle を作り、コンテナ `A` / `B` を起動して観測する。`--ignored --rootless` は rootless の場面
-//! - `--container`: `isolate_rootful_host_root`（pid / mnt / uts / ipc）→ pid1 を子として生成して待機
-//! - rootless のコンテナ役は再入ではなく `unshare(1)` を直接起動する。rootful と同じ照合項目と拒否経路を 1 ファイルで照合する
-//!   ため、launch と同じ手順の pid1 を手組みする試験として残している（`--net` で netns を自前に分離する）。起動経路
-//!   （`ProductionLauncher` の `Loopback` / `Attachable`。#1939）で作った netns への exec の参加は、本番の入口だけを通す
-//!   `exec_launch_netns_rootless.rs` が照合する（#3349）
-//! - `--pid1` / `--pid1-rootless`（後者は末尾に任意の差し替え指定 `tamper-symlink` / `tamper-bind-zero`）: 新しい PID namespace の PID 1。`establish` → `prepare_rootfs` → `create_default_devices` →
-//!   `pivot_root` の後、合図ファイルを置いて待機する（launch の exec は証跡未結線で拒否されるため exec しない）。
-//!   rootless は `DevptsGidSource::Rootless`（本番 launcher の単一 ID 経路と同じ。host の gid は argv で受ける）
-//! - `--joiner`: 単一スレッドで `run_command` 等を呼ぶ exec 専用プロセス
+//! 自身を役ごとに再実行する構成（`harness = false` の単一スレッド `main`）は `run` の doc を参照。
 //!
 //! # 試験専用の入口（`exec-test-support` feature）
-//! pivot していない pid1 の拒否経路は期待 cgroup パスを呼び出し側から渡す `run_command_in` を使う（既定の
-//! ビルドの公開 API に含まれない。SEC-1）。feature なしのビルドでは本体をコンパイルせず、`-- --ignored` で実行を
-//! 求められたら「検証していない」ことを非ゼロ終了で知らせる（`exec_setns_join` と同じ）。
+//! pivot していない pid1 の拒否経路は期待 cgroup パスを呼び出し側から渡す `run_command_in` を使う（既定のビルドの公開 API に
+//! 含まれない。SEC-1）。feature なしのビルドの挙動は `main` の doc を参照。
 //!
 //! # 実機前提テストとしての分離
 //! root・cgroup v2 の書き込み（`/sys/fs/cgroup`）・Landlock（Linux 6.12+・ABI 6+）・`unshare`（util-linux）が必要で、
 //! x86_64 のみ（手組みのプローブが x86_64 の機械語のため）。GitHub ホステッド runner では保証できないため
 //! `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」。AGENTS.md に実行コマンドを記す）。実行された
-//! 場合は拒否を含むあらゆる失敗を失敗として扱う。
-//!
-//! rootless の場面（`--rootless`）は root ではなく、非 root・非特権 user namespace が作れるホスト（
-//! `kernel.apparmor_restrict_unprivileged_userns` が 1 でない）・Landlock ABI 6+・委譲された cgroup v2
-//! （`systemd-run --user --scope -p Delegate=yes` の下で実行する）・`cgroup.kill`（Linux 5.14+）・`unshare` / `prlimit`
-//! （util-linux）を要する。満たさないときは副作用の前に「検証していない」ことを `exit 2` と
-//! `exec: not verified (rootless): <理由>` で知らせ、成功を装わない。事前検査を通った後の不一致はすべて失敗とする。
-//! feature なしのビルドは `--rootless` を付けても同じく `exit 2`（`--ignored` で判定するため）。
-//! user namespace への参加と資格情報の処理だけは、非特権で動く `exec_setns_join` も照合する（#1462）。
+//! 場合は拒否を含むあらゆる失敗を失敗として扱う。rootless の場面（`--rootless`）の前提は `rootless_preconditions` の doc を参照。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -102,6 +47,8 @@ fn main() {
     );
 }
 
+/// feature なしのビルドでは本体をコンパイルせず、`-- --ignored` で実行を求められたら「検証していない」ことを非ゼロ終了
+/// （2）で知らせる（`exec_setns_join` と同じ。`--rootless` を付けても同じ。判定は `--ignored` で行うため）。
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -201,6 +148,17 @@ mod linux {
         }
     }
 
+    /// 役の振り分け。
+    /// `harness = false` の単一スレッド `main` で、自身を次の役で再実行する。
+    /// - 親（`--ignored`）: bundle を作り、コンテナ `A` / `B` を起動して観測する。`--ignored --rootless` は rootless の場面
+    /// - `--container`: `isolate_rootful_host_root`（pid / mnt / uts / ipc）→ pid1 を子として生成して待機
+    /// - `--pid1` / `--pid1-rootless`（後者は末尾に任意の差し替え指定 `tamper-symlink` / `tamper-bind-zero`）: 新しい PID
+    ///   namespace の PID 1（launch と同じ手順で `pivot_root` まで進む。詳細は `pid1` の doc）
+    /// - `--joiner`: 単一スレッドで `run_command` 等を呼ぶ exec 専用プロセス
+    ///
+    /// rootless のコンテナ役は再入ではなく `unshare(1)` を直接起動する（`--net` で netns を自前に分離する。rootful と同じ
+    /// 照合項目と拒否経路を 1 ファイルで照合するため、launch と同じ手順の pid1 を手組みする）。起動経路（`ProductionLauncher` の
+    /// `Loopback` / `Attachable`。#1939）で作った netns への exec の参加は、`exec_launch_netns_rootless.rs` が照合する（#3349）。
     pub fn run() {
         let args: Vec<String> = std::env::args().collect();
         let arg = |i: usize| args.get(i).map(String::as_str);
@@ -258,7 +216,8 @@ mod linux {
     ///    `data/unshare_denied` を作る（seccomp）。それ以外の値ではどちらも作らず `pause` する
     ///    `unshare`・`ptrace`・`kexec_load` は ESC-06 で `SECCOMP_RET_KILL_PROCESS`（SIGSYS）になり、プローブが死んで
     ///    稼働中の観測ができないため、`ERRNO(EPERM)` の `setns` で exec 後の deny フィルタ適用を確かめる
-    ///    （KILL_PROCESS の経路は core の `exec_restrictions_reapply`・`seccomp` 試験が担う）。ファイル名は名残
+    ///    （KILL_PROCESS の経路は core の `exec_restrictions_reapply`・`seccomp` 試験が担う）。
+    ///    ファイル名は `unshare` 時代の名残
     ///
     /// 機械語は `as`（GNU as, Intel 構文）で組み立てた 172 バイトで、`probe.s` 相当の命令列（`_start` から
     /// `lea rdi,[rip+..]; mov esi,0x41; mov edx,0x180; mov eax,2; syscall` を 2 回、`setns` 308（`xor edi,edi; xor esi,esi`）、`cmp rax,-22` の判定、`pause` 34、
@@ -447,8 +406,8 @@ mod linux {
         kill_and_reap(&mut pid1);
     }
 
-    /// `--pid1`: launch と同じ手順で `pivot_root` まで進み、合図ファイルを置いて待機する。
-    /// launch の exec は証跡未結線で拒否されるため exec しない。
+    /// `--pid1`: launch と同じ手順（`establish` → `prepare_rootfs` → `create_default_devices` → `pivot_root`）で進み、
+    /// 合図ファイルを置いて待機する。launch の exec は証跡未結線で拒否されるため exec しない。
     ///
     /// `rootless_host_egid` が `Some` なら rootless（`--pid1-rootless`）で、本番 launcher の単一 ID 経路と同じ
     /// `DevptsGidSource::Rootless(single_id_mapping(host の egid))` を使う（host の `/dev` のノードを bind して供給する）。
@@ -1126,6 +1085,12 @@ mod linux {
 
     /// 1 回ぶんの通しの場面別の期待値（rootful と rootless で切り替える。#1887）。rootful は従来の照合を 1 つも
     /// 弱めない値で組み立てる（[`RoundExpect::rootful`]）。
+    ///
+    /// rootless 固有の期待値: `ns/user` が pid1 と一致して orchestrator と異なる・`Uid:` / `Gid:` が orchestrator の
+    /// euid / egid（名前空間内の 0 が所有者へ写る）・`uid_map` / `gid_map` が `0 <id> 1`・`Groups:` が joiner のままで結果が
+    /// `kept_setgroups_denied`（所有者は初期 user namespace で `CAP_SETGID` を持たず、参加先は `setgroups` が `deny` のため）。
+    /// capability の値は rootful と同じ `00000000a80425fb` だが、これはコンテナの user namespace に対する権限で、host に
+    /// 対する権限ではない（`ns/user` の不一致と `uid_map` で裏づける）。
     struct RoundExpect {
         /// プローブの `Groups:`（空白区切りを 1 つの空白に正規化した値）。
         groups: String,
@@ -1200,6 +1165,27 @@ mod linux {
     }
 
     /// 1 回ぶんの通し: `run_command` で参加・制限・exec し、稼働中のプローブをホスト側の `/proc` から観測する。
+    ///
+    /// - `Seccomp: 2`・`NoNewPrivs: 1`（seccomp filter・`NO_NEW_PRIVS`）
+    /// - capability: `CapBnd` / `CapPrm` / `CapEff` が OCI 既定集合（SEC-1。core の `DEFAULT_MASK` = `0xa80425fb`）
+    /// - rlimit: `/proc/<pid>/limits` が launch 時の記録（`state.json` 相当の全 16 種）と一致し、pid1 が launch の後に soft を
+    ///   上げていても記録の値になる（SUP-12・TASK-169 追補・#1467）
+    /// - Landlock・seccomp: プローブ（手順はその doc）の観測。読み取り専用の root 配下への書き込みは拒否され、`rw` の
+    ///   mount 先は作られ、禁止 syscall の `setns(0, 0)` は `EPERM`（フィルタ適用前は `EINVAL`）
+    /// - cgroup: `/proc/<pid>/cgroup` がコンテナ用 cgroup（`<scope>/fc-<id>@<instance>`）直下の exec 用の子
+    ///   cgroup（`exec-<nonce>`。#1466）で、joiner が元いた cgroup と異なる
+    /// - namespace: `NSpid` が入れ子で、`ns/{mnt,uts,ipc,net,pid}` が pid1 と一致（pid は参加後に fork した子の値）
+    /// - 環境変数・補助グループ（TASK-163 追補・#1457）: コマンドの `/proc/<pid>/environ` が、コンテナ定義
+    ///   （`config.json` の `process.env`）へ明示の上書きを重ねたものと完全一致し、joiner だけが持つ環境変数を含まない。
+    ///   `Groups:` が空（launch と同じ扱い）
+    /// - セッション（TASK-163 追補・#1456）: コマンドが新しいセッションのリーダーで、制御端末を持たず、joiner の
+    ///   セッションに残らない
+    ///
+    /// エントリポイントの実行方式（#1531）: ホストの環境で封印した複製（`sealed_copy`）か現行方式（`pinned_inode`）が選ばれる。
+    /// どちらでも exec は成功することを期待し、joiner の構造化ログ（stderr に繋いだ AF_UNIX の socket pair に届く
+    /// `supervisor.exec` / `entrypoint_mode` の 1 行。pipe・ファイルには出ない。#1698）・`ExecOutcome::entrypoint_mode`・稼働中の
+    /// プローブの `/proc/<pid>/exe`（封印した複製なら `/memfd:fandhe-exec-entrypoint (deleted)`、現行方式ならプローブの
+    /// inode）の三つが同じ方式を示すことを照合する。
     fn one_round(
         bundle: &Bundle,
         c: &Container,
@@ -1767,6 +1753,13 @@ mod linux {
     }
 
     /// rootless の場面の事前検査（副作用の前。満たさなければ `exit 2`）。この後の不一致はすべて試験の失敗とする。
+    ///
+    /// rootless の場面（`--rootless`）は root ではなく、非 root・非特権 user namespace が作れるホスト（
+    /// `kernel.apparmor_restrict_unprivileged_userns` が 1 でない）・Landlock ABI 6+・委譲された cgroup v2
+    /// （`systemd-run --user --scope -p Delegate=yes` の下で実行する）・`cgroup.kill`（Linux 5.14+）・`unshare` / `prlimit` /
+    /// `mount` / `umount`（いずれも util-linux。`mount` / `umount` は `/dev/null` の差し替えの拒否経路が使う）を要する。
+    /// 満たさないときは副作用の前に「検証していない」ことを `exit 2` と `exec: not verified (rootless): <理由>` で知らせ、
+    /// 成功を装わない。
     fn rootless_preconditions() {
         let (euid, _) = own_status_ids();
         if euid == 0 {
@@ -1851,8 +1844,9 @@ mod linux {
     ///
     /// 分離の理由: 非 root・非特権 user namespace・Landlock ABI 6+・委譲 cgroup v2・x86_64 を要し、GitHub ホステッド
     /// runner では保証できない。環境が揃わないときは [`rootless_preconditions`] が `exit 2` で「検証していない」ことを
-    /// 知らせる。成功経路の 5 回のあと、拒否経路 4 つ（インタープリタ経由・別コンテナ・pivot していない対象・
-    /// `/dev/null` の差し替え。#2443）も rootful と同じ違反の理由で照合する。
+    /// 知らせる。成功経路の 5 回のあと、拒否経路 4 つ（インタープリタ経由 `entrypoint_interpreter_is_runtime_binary`・
+    /// 別コンテナ `exec_joined_namespace_mismatch`・pivot していない対象 `exec_root_not_container_rootfs`・
+    /// `/dev/null` の差し替え `stdio_null_not_null_device`。#2443）も rootful と同じ違反の理由で照合する。
     fn orchestrate_rootless() {
         rootless_preconditions();
         let bundle = make_bundle();

@@ -1,10 +1,9 @@
 //! healthcheck の本番の経路（supervisor → reaper → helper → 実コマンド）を、rootless の稼働中コンテナで通す実機前提の
 //! 結合試験（SUP-4・SUP-6・REPAIR-5・REPAIR-12。#2441）。
 //!
-//! `healthcheck_exec_probe` は helper を偽物に差し替えるため、本物の helper（`run_health_exec_main` →
+//! `healthcheck_exec_probe` は helper を偽物に差し替える。本試験は、本物の helper（`run_health_exec_main` →
 //! `run_command_with_pidfd_output_notify` → core の `spawn_exec_command_with_stdio`）が実コマンドを走らせて、コマンドの
-//! stdout / stderr と終了結果を返すことは照合していなかった。本試験は次の本番の入口だけを通す
-//! （`exec-test-support` の試験専用入口は使わない）。
+//! stdout / stderr と終了結果を返すことを、次の本番の入口だけで照合する（`exec-test-support` の試験専用入口は使わない）。
 //! - core の `create` → `start`（`ProductionLauncher`。start の前に本番と同じ cgroup の連鎖で配置を記録）
 //! - supervisor の本番アダプタ `ExecHealthProbe`（reaper の起動・合図・回収）と、reaper / helper の本物の入口
 //!   （この試験バイナリが `/proc/self/exe` として `healthcheck-reaper` / `healthcheck-exec` を振り分ける）
@@ -17,15 +16,13 @@
 //! # 必要環境
 //! 非 root・非特権 user namespace（AppArmor 緩和）・委譲 cgroup v2・Landlock ABI 6 以上（`exec_launch_netns_rootless` と同じ前提。
 //! 範囲写像は使わない）。前提が欠けていれば `PRECONDITION FAILED` で終了コード 1（成功を装わない）。`harness = false` で
-//! `-- --ignored` 指定時のみ動かす。
+//! `-- --ignored` 指定時のみ動かす。各シナリオは `DelegatedCgroup::prepare` が自プロセスを退避リーフへ移すため、
+//! `systemd-run --user --scope -p Delegate=yes` の子プロセス（`--scenario`）で実行する。
 //!
 //! ```text
 //! cargo test -p fandhe-container-supervisor --test healthcheck_exec_real --no-run
 //! systemd-run --user --scope -p Delegate=yes <target/debug/deps/healthcheck_exec_real-XXXX> --ignored
 //! ```
-//!
-//! 各シナリオは `DelegatedCgroup::prepare` が自プロセスを退避リーフへ移すため、`systemd-run --user --scope -p Delegate=yes`
-//! の子プロセス（`--scenario`）で実行する。
 //!
 //! 成功時の最終行: `healthcheck_exec_real: real helper ran the command in a rootless container and reported output, exit codes and the timeout stop (root=false)`。
 

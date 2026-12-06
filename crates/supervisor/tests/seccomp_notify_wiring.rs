@@ -108,7 +108,7 @@ impl AuditSink for VecSink {
 ///
 /// listener の取り出し（`&mut`）だけを mutex で守り、`call_kcmp`（USER_NOTIF の応答待ちでブロックする）は
 /// mutex の外で呼ぶ。両方を同じ mutex の下で呼ぶと、`run_supervised` の `take_seccomp_listener` と
-/// デッドロックする（Bugbot 指摘）。
+/// デッドロックする。
 struct SharedProbe {
     listener: Mutex<Option<SeccompListener>>,
     probe: UserNotifProbe,

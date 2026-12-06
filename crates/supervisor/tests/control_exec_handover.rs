@@ -1,4 +1,4 @@
-//! 制御チャネルの exec 用 pidfd の受け渡し（ExecHandoverRequest）の結合試験（SUP-6・SEC-1・REPAIR-2・REPAIR-5・#2626）。
+//! 制御チャネルの exec 用 pidfd の受け渡し（ExecHandoverRequest）の結合試験（SUP-6・SEC-1・REPAIR-2・REPAIR-5）。
 //!
 //! 実際の UDS の上で、`ControlExecHandover`（クライアント入口）→ `ControlServer` → `SignalSlot` の複製を通し、
 //! `SCM_RIGHTS` で fd がちょうど 1 本届くことと、拒否では fd が 1 本も届かないことを具体値で照合する。
@@ -6,19 +6,17 @@
 //! 持つ（届いた fd が元の fd と同じ実体を指すことを `/proc/self/fd` の読み出しで確かめる。pidfd としての同一性の照合は
 //! 受け取った側の `identify_pid1_with_pidfd` の責務で、実 pidfd を使う通しは実機前提の試験が担う）。
 //!
-//! 追加（#4277・REPAIR-12）: 生の UDS と試験専用の受信入口 `recv_response_raw_for_test`（制御バッファは fd 4 本分）で、
-//! 拒否の応答は `SCM_RIGHTS` が 0 本かつ `MSG_CTRUNC` なし、成功は 1 本であることを照合する（クライアント入口は
-//! 拒否に付いた fd を黙って閉じるため、サーバが fd を添えていないことはここでしか観測できない）。
+//! 生の UDS と試験専用の受信入口 `recv_response_raw_for_test`（制御バッファは fd 4 本分）で、拒否の応答は `SCM_RIGHTS` が
+//! 0 本かつ `MSG_CTRUNC` なし、成功は 1 本であることを照合する（クライアント入口は拒否に付いた fd を黙って閉じるため、
+//! サーバが fd を添えていないことはここでしか観測できない。REPAIR-12）。kind 6 の成功の後、同じ接続で kind 7
+//! （ExecCgroupNotify）の拒否の応答を生受信して同じ照合をする（成功の ack も 0 本）。応答を書かない分岐（途中までの送信・
+//! 読み取り期限切れ）と到達できない分岐（名前の長さ超過・`get_mut` の `None`）は観測できないため対象外。
 //!
-//! 追加（#4328・REPAIR-12）: kind 6 の成功の後、同じ接続で kind 7（ExecCgroupNotify）の拒否の応答を生受信し、
-//! `SCM_RIGHTS` 0 本・`MSG_CTRUNC` なしを照合する（成功の ack も 0 本）。応答を書かない分岐（途中までの送信・読み取り期限切れ）
-//! と到達できない分岐（名前の長さ超過・`get_mut` の `None`）は観測できないため対象外。
+//! kind 6 の結果は `control_signal` ではなく `control_exec` に数える（SUP-6・REPAIR-4）。
 //!
-//! 追加（#4573・SUP-6・REPAIR-4）: kind 6 の結果は `control_signal` ではなく `control_exec` に数える。
-//!
-//! 追加（#2626 の codex P1）: pidfd を渡した接続を supervisor のガードが預かり、CLI の作成通知（ExecCgroupNotify）の後に
-//! 接続が切れる（CLI の消滅を含む）か保持期限が来たら、偽の回収役が通知された名前で 1 回だけ呼ばれることを照合する
-//! （SUP-6・REPAIR-5・REPAIR-4）。実 cgroup の回収は実機前提の試験が担う。
+//! pidfd を渡した接続を supervisor のガードが預かり、CLI の作成通知（ExecCgroupNotify）の後に接続が切れる（CLI の消滅を
+//! 含む）か保持期限が来たら、偽の回収役が通知された名前で 1 回だけ呼ばれることを照合する（SUP-6・REPAIR-5・REPAIR-4）。
+//! 実 cgroup の回収は実機前提の試験が担う。
 
 #![cfg(target_os = "linux")]
 

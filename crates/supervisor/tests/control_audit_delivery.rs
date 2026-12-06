@@ -1,26 +1,24 @@
 //! 制御チャネルの別 uid の拒否が、実際の経路で監査の記録先 `<状態ルート>/@audit.log` へ届くことの結合試験
 //! （SEC-4・SEC-1・SUP-1・PLUG-12・#2140・REPAIR-12）。
 //!
-//! 既存の `control_channel` 試験は `serve_connection` へ偽の `PeerCred` と収集用の sink を渡す単体寄りの照合で、
 //! accept ループ → `SO_PEERCRED` → `ControlObserver` → 監査 helper（`ControlAuditRelay`）→ `FileAuditSink` →
-//! ファイルの全経路は通っていなかった。本試験は supervisor の `start` と同じ順序（スレッドを作る前に relay を
-//! fork → listener を bind → サーバスレッド起動）で組み、本番の記録先のファイルの JSON Lines まで照合する。
+//! ファイルの全経路を、supervisor の `start` と同じ順序（スレッドを作る前に relay を fork → listener を bind →
+//! サーバスレッド起動）で組み、本番の記録先のファイルの JSON Lines まで照合する（`control_channel` 試験は偽の
+//! `PeerCred` と収集用の sink を渡す単体寄りで、この全経路は通らない）。
 //!
-//! シナリオは排他で、`--ignored` を付けたときは実機のシナリオだけを実行する（既定のシナリオとは同一プロセスで
-//! 両立しない。上記のスレッド要件のため）。
+//! シナリオは排他で、`--ignored` を付けたときは実機のシナリオだけを実行する（スレッド要件のため同一プロセスで両立しない）。
 //!
-//! - 既定のシナリオ（`--ignored` なし。CI の既定集合。root は使わない）: サーバに「期待する uid」として自分の実効 uid
-//!   と異なる値を渡し、自プロセスからの接続を別 uid 相当として拒否させる。接続元の資格情報はカーネルの
-//!   `SO_PEERCRED` で、注入するのは期待値だけ。1 バイトも書かれずに切断されること、`@audit.log` に層
-//!   `control_channel`・理由 `control_peer_uid_mismatch`・コンテナ ID の 1 行が届くこと（uid・pid の値は載らない）を
-//!   具体値で照合する
+//! - 既定のシナリオ（`--ignored` なし。CI の既定集合。root 不要）: サーバの「期待する uid」に自分の実効 uid と異なる値を
+//!   渡し、自プロセスからの接続を別 uid 相当として拒否させる（接続元の資格情報はカーネルの `SO_PEERCRED`。注入するのは
+//!   期待値だけ）。1 バイトも書かれず切断され、`@audit.log` に層 `control_channel`・理由 `control_peer_uid_mismatch`・
+//!   コンテナ ID の 1 行が届く（uid・pid の値は載らない）ことを具体値で照合する
 //! - 実機のシナリオ（`-- --ignored` のときだけ。root・uid/gid 65534 が要る。AGENTS.md「実機前提テスト」）: 本物の別
 //!   kuid（65534）のクライアントが、1 層目のファイル権限を意図的に外した（試験内だけ。ディレクトリ 0711・ソケット
 //!   0666）ソケットへ接続し、2 層目の `SO_PEERCRED` 検査で拒否されて同じ 1 行が届くことを照合する。前提が満たせない
 //!   ときは skip せず非ゼロで失敗する
 //!
-//! `open_control_audit_relay`（`ControlAuditRelay::spawn_ignoring_stop_signals`）は単一スレッドの呼び出し元を要求するため、`harness = false` の単一スレッド `main`
-//! で動かす（`exec_audit` と同じ）。待ちはすべて期限つき（REPAIR-5）。
+//! `open_control_audit_relay`（`ControlAuditRelay::spawn_ignoring_stop_signals`）は単一スレッドの呼び出し元を要求するため、
+//! `harness = false` の単一スレッド `main` で動かす（`exec_audit` と同じ）。待ちはすべて期限つき（REPAIR-5）。
 
 #[cfg(not(target_os = "linux"))]
 fn main() {

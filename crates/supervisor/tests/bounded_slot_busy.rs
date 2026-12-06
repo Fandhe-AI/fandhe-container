@@ -1,8 +1,8 @@
 //! 作業枠の満杯（即時 Busy）が、期限切れと別の結果になることの結合試験（#2894・CLI-1・SUP-7・REPAIR-5・ERR-1）。
 //!
 //! 枠（`MAX_INFLIGHT_LOG_REMOVALS`）はプロセス共有の static のため、枠を埋める本試験は専用の試験バイナリに置き、
-//! 試験関数は 1 つだけにする。以前は `run_log_removal_bounded`・`remove_stale_bounded`・`sweep_stale_container_logs`・`sweep_stale_supervisor_logs`
-//! がいずれも枠の満杯を期限切れ（`TimedOut`・`TIMEOUT`・`timed_out`）として返していた。
+//! 試験関数は 1 つだけにする。`run_log_removal_bounded`・`remove_stale_bounded`・`sweep_stale_container_logs`・
+//! `sweep_stale_supervisor_logs` は、枠の満杯を期限切れ（`TimedOut`・`TIMEOUT`・`timed_out`）と区別して返す。
 
 #![cfg(target_os = "linux")]
 
@@ -48,7 +48,7 @@ fn repair5_err1_2894_slot_busy_is_distinct_from_timeout() {
         assert_eq!(r, Err(BoundedFailure::Unfinished));
     }
 
-    // 2. 満杯の間は 3 関数とも即時に「枠の満杯」を返す。
+    // 2. 満杯の間は 4 関数とも即時に「枠の満杯」を返す。
     let t0 = Instant::now();
     assert_eq!(
         run_log_removal_bounded(|| {}, Duration::from_secs(5)),
@@ -95,7 +95,7 @@ fn repair5_err1_2894_slot_busy_is_distinct_from_timeout() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // 4. 実際の期限切れは従来どおり別の結果になる。
+    // 4. 実際の期限切れは枠の満杯と別の結果になる。
     let (tx, rx) = mpsc::channel::<()>();
     assert_eq!(
         run_log_removal_bounded(

@@ -6,52 +6,30 @@
 //! この試験バイナリ自身の再実行（第 1 引数 `stream-exec` を bin の `main` と同じ振り分けで受ける）。コンテナの起動は
 //! core の `create` → `start`（`ProductionLauncher`）だけを通し、`exec-test-support` の試験専用入口は使わない。
 //!
-//! # 照合項目（具体値）
+//! # 照合項目（具体値。シナリオごとの詳細は各シナリオ関数の doc）
 //! - `echo`: `Started` の後に `Result(Exited(0))`。stdout は `se-stdout-line\n`、stderr は `se-stderr-line\n` と別々に一致する。
 //! - `exit3`: `Result(Exited(3))`。
 //! - `stdin`: 渡した stdin のバイト列（`se-stdin-payload\n`）がコマンドの stdout に戻る。
-//! - `tty`（CRI-6・SUP-6・SEC-1・REPAIR-12・#4416）: `--tty` の helper が、最初の 3 frame を `Started`・`PtyMaster`・`Spawned`（pid > 0）の
-//!   順で返す。受け取った master へ書いた行がコンテナ内のコマンドへ届いて応答が返る（canonical モードの echo と `ONLCR` により
-//!   `se-tty-pong\r\n`）。コマンドの fd 0 は `/dev/pts/N`（コンテナの devpts）で制御端末（`tty_nr` が 0 でない）を持つ。master を
-//!   `TIOCSWINSZ` で 30 行 100 列に resize すると、コマンドの端末サイズの読み取り（`stty size` と同じ形式 `<rows> <cols>`）が `30 100` になる。
-//!   `stty size` の代わりにコマンド自身が `TIOCGWINSZ` を読む理由: 最小 rootfs に `stty` もシェルも無く、ホストの `stty`（uutils）は共有ライブラリを
-//!   引くためコピーが不安定なため（試験専用入口 `terminal_window_size_for_test`）。終了は `exit` 行で `Result(Exited(0))`。
-//! - `mask_mismatch`（SUP-6・SEC-1・REPAIR-12・#4327）: helper の期待 mask と送る fd の組が食い違う 2 方向（余分な stdin・足りない stdin）で、
-//!   最初のメッセージが `Result(Failed(InvalidArgument))`（`Started`・`Spawned` 無し）、helper は終了コード 0、fd 2（socketpair）の診断行が
-//!   `{"component":"supervisor.stream_exec","stage":"helper_stdio_handover","code":"INVALID_ARGUMENT","errno":"none"}` に完全一致し、
-//!   コマンド（`mark`）が実行されない。陽性対照（一致する組なら `mark` の証跡が現れる）つき。診断行は AF_UNIX の socket にしか出ないため pipe は使わない。
-//! - `stdio_kind`（同上）: 有無は一致するが fd が文字デバイス（stdin の `/dev/null`）・通常ファイル（stdout）の 2 件で、
-//!   段が `helper_stdio_kind`、他は `mask_mismatch` と同じ照合（通常ファイルは 0 バイトのまま）。
-//!   対象外: `FdCountMismatch`（`StdioSend` は fd の有無から mask を導くため本数の不一致を作れない）と、`require_stdio_kinds` の errno つき
-//!   `Internal`（受け取った直後の dup・fstat の失敗は実環境で決定的に起こせない）。どちらもユニット試験で担保する。
+//! - `tty`（CRI-6・SUP-6・SEC-1・REPAIR-12・#4416）: `--tty` の helper の frame の順・master 経由の往復・制御端末・resize
+//! - `mask_mismatch`（SUP-6・SEC-1・REPAIR-12・#4327）: helper の期待 mask と送る fd の組の食い違いが `InvalidArgument` で拒否される
+//! - `stdio_kind`（同上）: fd が文字デバイス・通常ファイルのとき `helper_stdio_kind` の段で拒否される
 //! - `disconnect`（接続断での停止。REPAIR-5）: `Started` の後に helper を SIGKILL すると、supervisor のガードが exec 子 cgroup
 //!   を回収し、コマンドの心拍ファイルが増えなくなる。`Result` は届かず channel は EOF（`Closed`）になる。
-//! - `descendant_reclaim`（子孫の回収。SUP-6・REPAIR-5・REPAIR-12・#3808）: コマンド（`spawn-descendant`）が子孫（`descendant-sleep`。
-//!   `PR_SET_PDEATHSIG` を継承しない）を作って終わらない状態で、`Started` の名前が `exec-<helper の pid>-0` で、コマンドと子孫が
-//!   host の `/proc` で同じ `exec-*` 子 cgroup に居て `cgroup.procs` に両方が載り、子孫の `PPid` がコマンドであることを確かめる。
-//!   helper を SIGKILL すると、10 秒以内に子孫・コマンドが消え（ゾンビ・開始時刻違いも「消えた」）`exec-*` ディレクトリも無くなる。
-//!   経過 ms は情報行 `descendant_reclaim_ms=` に出す。`disconnect` は直接のコマンドしか見ておらず PDEATHSIG でも止まるため、ガードの証拠にならない。
-//!   対象外: `fandhe-container exec` の実バイナリ（`systemd-run` での再実行と内側の CLI）を SIGKILL する通し（CLI と supervisor の実バイナリの組。人間担当）。
-//! - `signal_term`（SIGKILL 以外のシグナル。SUP-6・SEC-1・CRI-5・#4282）: 終わらないコマンド（`ready-sleep`）が起動した後に `Signal(SIGTERM)` を送ると、
-//!   `SignalAck(delivered, 15)` の後に `Result(Signaled(15))` が返り、helper は終了コード 0、コマンドは `/proc` に残らない。
-//! - `requester_killed`（要求元の異常終了。SUP-6・SEC-1・REPAIR-5・#4167）: 終わらないコマンド（`ready-sleep`）を exec の期限 120 秒で
-//!   実行し、要求元（channel の端を持つ偽の `/bin/sleep`）を SIGKILL してから helper が終わるまでを測る。2 秒以内（設計 doc の目標値）・
-//!   終了コード 1（`Result` を送る相手が居ない）・fd 2 の診断行・コマンドが `/proc` に残らないことを具体値で照合する。
-//!   期限（120 秒）や `hold_grace` による終了と区別するため、期限を大きく取る。
+//! - `descendant_reclaim`（子孫の回収。SUP-6・REPAIR-5・REPAIR-12・#3808）: helper の SIGKILL の後、ガードが子孫ごと回収する
+//! - `signal_term`（SIGKILL 以外のシグナル。SUP-6・SEC-1・CRI-5・#4282）: `Signal(SIGTERM)` が届き `Result(Signaled(15))` が返る
+//! - `requester_killed`（要求元の異常終了。SUP-6・SEC-1・REPAIR-5・#4167）: 要求元を SIGKILL すると helper が 2 秒以内に終わる
 //! - `orphan`: supervisor（制御サーバー）が居ない状態では pidfd を受けられず `Failed(Unavailable)`。記録 pid からの縮退はしない。
 //!
 //! # 必要環境
 //! 非 root・非特権 user namespace（AppArmor 緩和）・委譲 cgroup v2・Landlock ABI 6 以上（`healthcheck_exec_real` と同じ前提。
 //! 範囲写像は使わない）。前提が欠けていれば `PRECONDITION FAILED` で終了コード 1（成功を装わない）。`harness = false` で
-//! `-- --ignored` 指定時のみ動かす。
+//! `-- --ignored` 指定時のみ動かす。各シナリオは `DelegatedCgroup::prepare` が自プロセスを退避リーフへ移すため、試験自身が
+//! `systemd-run --user --scope -p Delegate=yes` の子プロセス（`--scenario`）で実行する（外側を包まない）。
 //!
 //! ```text
 //! cargo test -p fandhe-container-supervisor --test stream_exec_real --no-run
 //! <target/debug/deps/stream_exec_real-XXXX> --ignored
 //! ```
-//!
-//! 各シナリオは `DelegatedCgroup::prepare` が自プロセスを退避リーフへ移すため、試験自身が
-//! `systemd-run --user --scope -p Delegate=yes` の子プロセス（`--scenario`）で実行する（外側を包まない）。
 //!
 //! 成功時の最終行: `stream_exec_real: real stream-exec helper ran commands in a rootless container and reported exit codes, separate stdio, stdin, tty and the disconnect stop (root=false)`。
 
@@ -961,6 +939,10 @@ mod linux {
 
     /// requester_killed: 要求元（channel の端を持つ偽のプロセス）を SIGKILL すると、helper が 2 秒以内に終わり
     /// コマンドも残らない（SUP-6・SEC-1・REPAIR-5・#4167）。exec の期限は 120 秒で、期限・`hold_grace` による終了とは区別される。
+    ///
+    /// 終わらないコマンド（`ready-sleep`）を実行し、要求元（channel の端を持つ偽の `/bin/sleep`）を SIGKILL してから helper が
+    /// 終わるまでを測る。2 秒以内（設計 doc の目標値）・終了コード 1（`Result` を送る相手が居ない）・fd 2 の診断行・コマンドが
+    /// `/proc` に残らないことを具体値で照合する。
     fn requester_killed(ctx: &Ctx, hostdata: &Path) {
         const HELPER_TIMEOUT_MS: u64 = 120_000;
         let sp = spawn_exec(
@@ -1072,6 +1054,13 @@ mod linux {
     /// supervisor のガードが `exec-*` 子 cgroup ごと回収する（SUP-6・REPAIR-5・REPAIR-12・#3808）。
     /// `disconnect` は直接のコマンドの停止しか見ておらず、それは PDEATHSIG でも止まるため、ガードが効いた証拠にならない。
     /// 子孫の host pid・`exec-*` の実在と所属を確かめてから helper を殺し、期限内に子孫と cgroup が消えることを照合する。
+    ///
+    /// コマンド（`spawn-descendant`）が子孫（`descendant-sleep`。`PR_SET_PDEATHSIG` を継承しない）を作って終わらない状態で、
+    /// `Started` の名前が `exec-<helper の pid>-0` で、コマンドと子孫が host の `/proc` で同じ `exec-*` 子 cgroup に居て
+    /// `cgroup.procs` に両方が載り、子孫の `PPid` がコマンドであることを確かめる。helper を SIGKILL すると、10 秒以内に子孫・
+    /// コマンドが消え（ゾンビ・開始時刻違いも「消えた」）`exec-*` ディレクトリも無くなる。経過 ms は情報行
+    /// `descendant_reclaim_ms=` に出す。対象外: `fandhe-container exec` の実バイナリ（`systemd-run` での再実行と内側の CLI）を
+    /// SIGKILL する通し（CLI と supervisor の実バイナリの組。人間担当）。
     fn descendant_reclaim(ctx: &Ctx, hostdata: &Path) {
         // 期限による回収・PDEATHSIG と区別するため、exec の期限は長めに取る。
         const HELPER_TIMEOUT_MS: u64 = 120_000;
@@ -1179,6 +1168,9 @@ mod linux {
 
     /// signal_term: `Signal(SIGTERM)` がコマンド本体へ届き、`SignalAck(delivered)` の後に `Result(Signaled(15))` が返る
     /// （SUP-6・SEC-1・CRI-5・#4282）。コマンドは `/proc` に残らず、helper は終了コード 0 で終わる。
+    ///
+    /// 終わらないコマンド（`ready-sleep`）が起動した後に `Signal(SIGTERM)` を送ると、`SignalAck(delivered, 15)` の後に
+    /// `Result(Signaled(15))` が返る。
     fn signal_term(ctx: &Ctx, hostdata: &Path) {
         let ready = hostdata.join(REQUESTER_READY_FILE);
         let _ = std::fs::remove_file(&ready);
@@ -1285,6 +1277,13 @@ mod linux {
 
     /// tty: `--tty` の helper が `Started`・`PtyMaster`・`Spawned` の順に返し、master 経由の往復・制御端末・resize が効く
     /// （CRI-6・SUP-6・SEC-1・#4416）。
+    ///
+    /// 最初の 3 frame は `Started`・`PtyMaster`・`Spawned`（pid > 0）の順。受け取った master へ書いた行がコンテナ内のコマンドへ
+    /// 届いて応答が返る（canonical モードの echo と `ONLCR` により `se-tty-pong\r\n`）。コマンドの fd 0 は `/dev/pts/N`（コンテナの
+    /// devpts）で制御端末（`tty_nr` が 0 でない）を持つ。master を `TIOCSWINSZ` で 30 行 100 列に resize すると、コマンドの
+    /// 端末サイズの読み取り（`stty size` と同じ形式 `<rows> <cols>`）が `30 100` になる。`stty size` の代わりにコマンド自身が
+    /// `TIOCGWINSZ` を読む理由: 最小 rootfs に `stty` もシェルも無く、ホストの `stty`（uutils）は共有ライブラリを引くため
+    /// コピーが不安定なため（試験専用入口 `terminal_window_size_for_test`）。終了は `exit` 行で `Result(Exited(0))`。
     fn tty(ctx: &Ctx) {
         use fandhe_container_core::exec::WindowSize;
         let args = StreamExecArgs::new(
@@ -1410,6 +1409,12 @@ mod linux {
     /// mask_mismatch: helper が期待する mask と plugin-cri 役が送る fd の組が食い違うと、`helper_stdio_handover` の段で
     /// `INVALID_ARGUMENT`（errno `none`）として拒否され、exec は起きない（SUP-6・SEC-1・REPAIR-12・#4327）。
     /// kind 6 の後の段のため、稼働中の supervisor（制御サーバー）が居る間に回す。
+    ///
+    /// 食い違いは余分な stdin・足りない stdin の 2 方向。最初のメッセージが `Result(Failed(InvalidArgument))`（`Started`・
+    /// `Spawned` 無し）、helper は終了コード 0、fd 2（socketpair）の診断行が
+    /// `{"component":"supervisor.stream_exec","stage":"helper_stdio_handover","code":"INVALID_ARGUMENT","errno":"none"}` に
+    /// 完全一致し、コマンド（`mark`）が実行されない。陽性対照（一致する組なら `mark` の証跡が現れる）つき。診断行は AF_UNIX の
+    /// socket にしか出ないため pipe は使わない。
     fn mask_mismatch(ctx: &Ctx, hostdata: &Path) {
         let mark = hostdata.join(MARK_FILE);
         let _ = std::fs::remove_file(&mark);
@@ -1491,6 +1496,11 @@ mod linux {
     /// stdio_kind: 期待 mask と送る fd の有無は一致しても、fd が socket でも FIFO でもない（文字デバイス・通常ファイル）と
     /// `helper_stdio_kind` の段で `INVALID_ARGUMENT`（errno `none`）として拒否され、exec は起きない。端末など
     /// ホスト側の fd を渡す経路（`TIOCSTI` 等）を fork の前に塞ぐ（SUP-6・SEC-1・REPAIR-12・#3761・#4327）。
+    ///
+    /// fd は文字デバイス（stdin の `/dev/null`）・通常ファイル（stdout。0 バイトのまま）の 2 件で、段が `helper_stdio_kind`、
+    /// 他は `mask_mismatch` と同じ照合。対象外: `FdCountMismatch`（`StdioSend` は fd の有無から mask を導くため本数の不一致を
+    /// 作れない）と、`require_stdio_kinds` の errno つき `Internal`（受け取った直後の dup・fstat の失敗は実環境で決定的に
+    /// 起こせない）。どちらもユニット試験で担保する。
     fn stdio_kind(ctx: &Ctx, hostdata: &Path) {
         let mark = hostdata.join(MARK_FILE);
         let _ = std::fs::remove_file(&mark);

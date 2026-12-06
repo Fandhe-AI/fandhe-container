@@ -12,7 +12,8 @@
 //! - 保持役が core の起動口（W4 #4684）で plugin-macos を `ResidentPlugin` として起動し VM を起動・停止する部分は
 //!   **未配線**（猶予後の停止は [`VmLifecycle`] の背後で、本番の実装は [`UnwiredVm`]）。
 //!   登録簿は参照数を数えるだけで VM を起動しない。
-//! - 上限（64）超過の正式な応答・VM の世代 ID つき所属記録・VM 喪失時の `UNAVAILABLE` は #2279、オプション方式（容量 1）は #2283。
+//! - 上限（64）は失われた VM のコンテナも数え、超過は `RESOURCE_EXHAUSTED`。所属記録と VM 喪失時の `UNAVAILABLE` は
+//!   `members`・`protocol`。オプション方式（容量 1）は #2283。
 //!
 //! # 契約
 //! - 排他の正はロックの保持者だけ。ロックは保持役自身が取る（承認済みの文言「CLI が取り保持役が継承」からの差分。std の
@@ -23,6 +24,7 @@
 
 pub mod client;
 pub mod lock;
+pub mod members;
 pub mod protocol;
 pub mod registry;
 mod server;

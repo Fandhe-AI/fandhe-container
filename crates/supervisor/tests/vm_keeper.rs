@@ -1,4 +1,4 @@
-//! macOS の VM 保持役の骨格（`vm_keeper`）の受け入れ試験（MAC-4・CORE-1・PLUG-12・REPAIR-5・REPAIR-12・#2278）。
+//! macOS の VM 保持役の骨格（`vm_keeper`）の受け入れ試験（MAC-4・CORE-1・PLUG-12・REPAIR-5・REPAIR-12・#2278・#2279）。
 //!
 //! 保持役の本体は unix の共通実装で、PR の CI（ubuntu）でも回せるよう、試験バイナリ自身を `--vm-keeper-child` で再実行して
 //! 子（保持役）の役にする（VM の停止は呼ばれた回数を記録する偽の `VmLifecycle`）。macOS では main の `platform-ci` で回る。
@@ -11,6 +11,8 @@
 //! - D: ロックだけ握られ socket が無い状態で、取得と起動待ちの期限が守られる
 //! - E: 登録・解除・猶予内の再登録・猶予後の終了（VM 停止 1 回・socket 削除・ロック解放）
 //! - F: 安全でない配置ディレクトリ（group/other 書き込み可・symlink）の拒否
+//! - G: SIGKILL 後の保持役が前の VM のコンテナを `backend vm lost` で返し、上限に数え、delete で記録から外す。
+//!   読めない所属記録では起動せず記録を残す（#2279）
 //!
 //! 全体の watchdog（別スレッド）が期限を超えたら `WATCHDOG EXPIRED` と終了コード 124 で失敗する。
 
@@ -47,6 +49,7 @@ mod unix {
     use super::test_root::{TestRoot, test_root_at};
 
     const SOCKET_FILE: &str = "vm-keeper-default.sock";
+    const MEMBERS_FILE: &str = "vm-keeper-default.members";
     const WATCHDOG: Duration = Duration::from_secs(180);
     const DEFAULT_GRACE_MS: u64 = 20_000;
 
@@ -445,6 +448,116 @@ mod unix {
         Ok(())
     }
 
+    fn member_ids(dir: &Path) -> Res<Vec<String>> {
+        let text = std::fs::read_to_string(dir.join(MEMBERS_FILE))
+            .map_err(|e| format!("read members: {e}"))?;
+        let mut ids: Vec<String> = text
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(' ').map(|(_, id)| id.to_string()))
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    fn scenario_g() -> Res {
+        let s = scratch("g");
+        let marker = s.join("marker");
+        let dir = runtime_dir(&s)?;
+        let client = KeeperClient::new(&s).map_err(te)?;
+        let mut k1 = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k1")?;
+        wait_ready(&client, Duration::from_secs(10))?;
+        let (c1, c2) = (id("c1")?, id("c2")?);
+        for c in [&c1, &c2] {
+            client.register(c).map_err(te)?.into_result().map_err(te)?;
+        }
+        check(member_ids(&dir)? == ["c1", "c2"], || {
+            "record must list c1 and c2".into()
+        })?;
+        k1.child.kill().map_err(|e| format!("kill: {e}"))?;
+        wait_exit(&mut k1.child, Duration::from_secs(10))?;
+
+        let k2 = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k2")?;
+        let pid2 = wait_ready(&client, Duration::from_secs(10))?;
+        check(pid2 == k2.child.id(), || {
+            "responder is not the new keeper".into()
+        })?;
+        let lost = client.state(&c1).map_err(te)?;
+        check(lost.reason == Reason::VmLost && lost.refcount == 0, || {
+            format!("state c1 {lost:?}")
+        })?;
+        let e = lost
+            .into_result()
+            .err()
+            .ok_or("state of a lost container must fail")?;
+        check(
+            e.code() == ErrorCode::Unavailable && e.message() == "backend vm lost",
+            || format!("lost error {e}"),
+        )?;
+        let again = client.register(&c1).map_err(te)?.reason;
+        check(again == Reason::AlreadyRegistered, || {
+            format!("re-register c1 {again:?}")
+        })?;
+        // 失われた 2 件も上限 64 に数える。
+        for i in 0..62 {
+            let r = client.register(&id(&format!("n{i}"))?).map_err(te)?;
+            check(r.reason == Reason::Ok, || format!("register n{i} {r:?}"))?;
+        }
+        let over = client.register(&id("over")?).map_err(te)?;
+        check(over.refcount == 62, || {
+            format!("refcount {}", over.refcount)
+        })?;
+        let e = over
+            .into_result()
+            .err()
+            .ok_or("register over the limit must fail")?;
+        check(e.code() == ErrorCode::ResourceExhausted, || {
+            format!("over error {e}")
+        })?;
+        // delete は記録から外して成功し、枠が空く。
+        client
+            .unregister(&c1)
+            .map_err(te)?
+            .into_result()
+            .map_err(te)?;
+        check(
+            client.state(&c1).map_err(te)?.reason == Reason::NotRegistered,
+            || "c1 must be gone after delete".into(),
+        )?;
+        check(!member_ids(&dir)?.contains(&"c1".to_string()), || {
+            "c1 still in record".into()
+        })?;
+        client
+            .register(&id("over")?)
+            .map_err(te)?
+            .into_result()
+            .map_err(te)?;
+        drop(k2);
+
+        // 読めない記録では起動しない。記録はそのまま残る。
+        let bad = b"not a members record\n";
+        std::fs::write(dir.join(MEMBERS_FILE), bad).map_err(|e| format!("write bad: {e}"))?;
+        std::fs::set_permissions(
+            dir.join(MEMBERS_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .map_err(|e| format!("chmod bad: {e}"))?;
+        let mut k3 = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k3")?;
+        let st = wait_exit(&mut k3.child, Duration::from_secs(10))?;
+        check(st.code() == Some(3), || {
+            format!("keeper with a bad record {st:?}")
+        })?;
+        check(
+            k3.stderr_text()
+                .contains("the vm keeper membership record is unreadable"),
+            || format!("stderr was {:?}", k3.stderr_text()),
+        )?;
+        let kept = std::fs::read(dir.join(MEMBERS_FILE)).map_err(|e| format!("reread: {e}"))?;
+        check(kept == bad, || "a bad record must be left untouched".into())?;
+        println!("vm_keeper: lost vm containers answer unavailable and count toward the limit");
+        Ok(())
+    }
+
     pub(super) fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).map(String::as_str) == Some("--vm-keeper-child") {
@@ -455,13 +568,14 @@ mod unix {
             eprintln!("WATCHDOG EXPIRED: vm_keeper did not finish within {WATCHDOG:?}");
             std::process::exit(124);
         });
-        let scenarios: [(&str, Scenario); 6] = [
+        let scenarios: [(&str, Scenario); 7] = [
             ("A", scenario_a),
             ("B", scenario_b),
             ("C", scenario_c),
             ("D", scenario_d),
             ("E", scenario_e),
             ("F", scenario_f),
+            ("G", scenario_g),
         ];
         for (name, f) in scenarios {
             if let Err(e) = f() {

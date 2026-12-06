@@ -1,40 +1,28 @@
-//! healthcheck コマンドを exec 専用 helper で実行する `HealthProbe` の本番アダプタ（SUP-4・SUP-6・SEC-1・SEC-4・REPAIR-5・#2441）。
+//! healthcheck コマンドを exec 専用 helper で実行する `HealthProbe` の本番アダプタ（SUP-4・SUP-6・SEC-1・SEC-4・REPAIR-5・TASK-163）。
 //!
 //! # 役割と呼び出し文脈
 //! 周期実行エンジン [`run_periodic`](super::run_periodic) の `HealthProbe::probe` として、probe のたびに
 //! `/proc/self/exe healthcheck-reaper ...`（中間 subreaper。本体は [`super::exec_reaper`]）を起動し、reaper が
 //! `healthcheck-exec ...`（本体は [`super::exec_helper`]）を単一スレッドの別プロセスとして起動する（supervisor → reaper →
-//! helper の 3 段。helper の子孫の再親付けの受け皿を reaper だけにする。判断記録は設計文書の 8 章）。
-//! helper は exec 共通関数（`exec::run_command_with_pidfd_output`。TASK-163・SUP-6）で healthcheck コマンドを
-//! 稼働中コンテナの中で実行し、結果を 1 行（[`super::exec_wire`]）で返す。本アダプタは結果を `Healthy` / `Unhealthy` に
-//! 写す（`health_from_exec_exit`）。`probe` は `ProbeRunner` が作る一時スレッドの上で呼ばれるため、supervisor 本体は
-//! 多スレッドのまま、setns を伴う exec だけが `Threads: 1` の helper で動く（判断記録は
-//! `docs/design/healthcheck-exec-helper.md`）。
+//! helper の 3 段。helper の子孫の再親付けの受け皿を reaper だけにする。判断記録は `docs/design/healthcheck-exec-helper.md`）。
 //!
 //! # 結線の範囲（REPAIR-3）
-//! 本モジュールは判定の実装まで。monitor / supervisor 入口への `run_periodic` の結線と restart での付け替え
-//! （アダプタは 1 起動世代につき 1 つ作り、restart で作り直す）は #2953 で実装済み（`super::wiring` の
-//! `ExecHealthProbeFactory`・`crate::run::monitor_with_health`）。周期実行のスレッドは monitor が戻る前に止めて回収するため、
-//! restart の quiesce の参加者への登録は要らない（再 launch の時点で居ない）。
+//! 本モジュールは判定の実装まで。monitor への結線は `super::wiring` の `ExecHealthProbeFactory`・`crate::run::monitor_with_health`。
+//! 周期実行のスレッドは monitor が戻る前に止めて回収するため、restart の quiesce の参加者への登録は要らない。
 //! `argv[0]` の PATH 解決と timeout 上限の見直しは #2439（オーナー判断待ち）で、それまでは `argv[0]` を絶対パスに限り、
 //! 60 秒超の timeout は既存の拒否のまま。
 //!
 //! # 出力の扱い（stdout / stderr）
-//! コマンドの stdout / stderr は結合した 1 本で、先頭 [`OUTPUT_CAP`] バイトだけを [`HealthExecReport::output`] に保持し、
-//! 超えた分は読み捨てて合計バイト数と `truncated` を数える。`state.json`（`health` は列挙のまま）にも構造化ログ
-//! （`healthcheck_exec`）にも **本文は載せない**（秘密情報・ログ注入・command の中身を出さない方針）。ログに出すのは
-//! バイト数と `truncated` だけ。本文は [`ExecHealthProbe::last_report`] 経由で後続（inspect。未実装）が読み、
-//! 表示する場合は [`HealthExecReport::output_escaped`] を使う。`TraitError` のメッセージには本文を入れない。
+//! コマンドの stdout / stderr は結合した 1 本で、先頭 [`OUTPUT_CAP`] バイトだけを保持する。`state.json`（`health` は列挙のまま）にも
+//! 構造化ログ（`healthcheck_exec`。バイト数と `truncated` だけ）にも **本文は載せない**
+//! （秘密情報・ログ注入・command の中身を出さない方針）。本文は [`ExecHealthProbe::last_report`] 経由で後続（inspect。未実装）が
+//! 読み、表示する場合は [`HealthExecReport::output_escaped`] を使う。`TraitError` のメッセージには本文を入れない。
 //!
 //! # タイムアウトの層（REPAIR-5）
-//! `probe(T)` に対し helper へ渡す exec の期限は `T - min(T/5, 2s)`（[`exec_budget`]）。通常は core が期限切れの
-//! コマンドを `cgroup.kill` して `Timeout` を返し、`T` より前に終わる。`T` を過ぎても helper が終わらなければ、
-//! helper の作成通知（`FCHC1`）で確認できた exec 子 cgroup だけを supervisor が `cgroup.kill` して削除し、
-//! helper が自分で終わるのを [`REAP_TIMEOUT`] だけ待って `Timeout` を返す（cancel も同じ）。**helper へシグナルは
-//! 送らない**（再親付けされる子孫を作らないため）。終わらない helper の `Child` は保持し、終わるまで次の probe を
-//! `Unavailable` にする。1 回の読み取りは [`PUMP_BYTES_MAX`] で打ち切り、
-//! 大量出力でも期限・cancel の確認へ戻る。残った `exec-*` の子 cgroup は次の exec 開始時の掃除と delete 前の掃除で消える（残余）。終わらなければ
-//! `helper_reaped = false` で報告する。`cancel` はフラグを立てるだけで、probe のループが自分で止める。
+//! `probe(T)` に対し helper へ渡す exec の期限は `T - min(T/5, 2s)`（[`exec_budget`]）。`T` を過ぎても helper が終わらなければ、
+//! 作成通知（`FCHC1`）で確認できた exec 子 cgroup だけを supervisor が `cgroup.kill` して削除し、helper が自分で終わるのを
+//! [`REAP_TIMEOUT`] だけ待って `Timeout` を返す（cancel も同じ）。**helper へシグナルは送らない**（再親付けされる子孫を
+//! 作らないため）。残った `exec-*` の子 cgroup は次の exec 開始時の掃除と delete 前の掃除で消える（残余）。
 
 use std::io::Read as _;
 use std::num::NonZeroU32;
@@ -596,6 +584,11 @@ static GLOBAL_HELD: HeldHelpers = HeldHelpers::new();
 ///
 /// 1 起動世代につき 1 つ作り、restart で作り直す（pidfd・記録 pid が世代に紐づく）。同時に走る probe は 1 本で、
 /// 2 本目は `Unavailable`（`ProbeRunner` の排他に加えた多層防御）。
+///
+/// helper は exec 共通関数（`exec::run_command_with_pidfd_output`。TASK-163・SUP-6）で healthcheck コマンドを
+/// 稼働中コンテナの中で実行し、結果を 1 行（[`super::exec_wire`]）で返す。本アダプタは結果を `Healthy` / `Unhealthy` に
+/// 写す（`health_from_exec_exit`）。`probe` は `ProbeRunner` が作る一時スレッドの上で呼ばれるため、supervisor 本体は
+/// 多スレッドのまま、setns を伴う exec だけが `Threads: 1` の helper で動く（判断記録は `docs/design/healthcheck-exec-helper.md`）。
 pub struct ExecHealthProbe {
     target: HealthExecTarget,
     command: Vec<String>,

@@ -9,25 +9,16 @@
 //! # reaper がやること（これだけ。ファイル I/O・監査・状態ストアには触れない = 固まらない）
 //! 1. `PR_SET_CHILD_SUBREAPER` を立てて（core の `ChildSubreaper::enable`）helper を fork/exec する。
 //! 2. 自分の子（helper と再親付けされた孤児）を、pid 指定の `waitpid(WNOHANG)` で回収する。終了は「helper を回収済み、
-//!    かつ `waitid(P_ALL, WNOHANG | WNOWAIT)` が `ECHILD`（子が 1 つも無い）」のときだけ。列挙（`/proc` の children
-//!    ファイル、無ければ ppid 走査）は不正確になり得るので終了判定には使わない。`waitpid(-1)` で他人の子を奪うことはない: reaper の子は helper と、その子孫の孤児だけで、コンテナの
-//!    PID 1 は supervisor の直下にあり、reaper の子ではない。
-//! 3. 止める合図を受けたら helper に SIGKILL を送る（自分の子で、回収前の `Child` に対してだけ送るので pid の再利用で
-//!    他人へ送らない）。その後も、孤児をすべて回収するまで終わらない。
+//!    かつ `waitid(P_ALL, WNOHANG | WNOWAIT)` が `ECHILD`（子が 1 つも無い）」のときだけ。`waitpid(-1)` で他人の子を
+//!    奪うことはない: reaper の子は helper と、その子孫の孤児だけで、コンテナの PID 1 は supervisor の直下にある。
+//! 3. 止める合図を受けたら helper に SIGKILL を送る。その後も、孤児をすべて回収するまで終わらない。
 //!
 //! # 止める合図と親の死亡
 //! 合図は fd 2（結果チャネルの socketpair の子側。helper へはそのまま継承させる）に **supervisor が書く 1 バイト**、
-//! または **supervisor 側の端が閉じたこと（EOF）**。受け口は reaper 内の専用スレッドが fd 2 の複製を **ブロッキングで**
-//! 読み、合図・EOF・読み取りエラーのどれでも `AtomicBool` を立てる（`O_NONBLOCK` はファイル記述に付き helper の fd 2 と
-//! 共有されるため、non-blocking にはしない。helper の blocking `write_all` が `WouldBlock` を返さないように）。EOF なので、supervisor が異常終了しても reaper は helper を
-//! SIGKILL して終わる（`PR_SET_PDEATHSIG` は生成元のスレッドに束縛されるため使わない）。端を別プロセス（supervisor が
-//! fork した子）が持ち続けて EOF が来ない場合に備え、reaper 自身にも期限がある: helper の exec 期限 +
-//! [`REAPER_HARD_MARGIN`]。超えたら合図なしで helper を SIGKILL する。reaper が終わるまでの待ちは supervisor が
-//! 有界にし、終わらなければ `Child` を保持して新しい helper の生成を止める（`exec_probe`）。
-//!
-//! # 終了コード
-//! helper が成功（0）で終わり、孤児もすべて回収できたら 0。それ以外は 1。結果は helper が fd 2 に書いた行が正で、
-//! reaper の終了コードは「異常終了していないか」の判定にだけ使う。
+//! または **supervisor 側の端が閉じたこと（EOF）**。専用スレッドが fd 2 の複製を **ブロッキングで** 読み（詳細は
+//! `spawn_stop_watcher`）、EOF でも止めるので、supervisor が異常終了しても reaper は helper を SIGKILL して終わる
+//! （`PR_SET_PDEATHSIG` は生成元のスレッドに束縛されるため使わない）。端が残って EOF が来ない場合の期限は
+//! [`REAPER_HARD_MARGIN`]。
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
@@ -49,6 +40,7 @@ pub const HEALTH_REAPER_SUBCOMMAND: &str = "healthcheck-reaper";
 pub const HEALTH_REAPER_ARG0: &str = "fandhe-container-supervisor";
 
 /// 止める合図を受けられなかった場合の備え: helper の exec 期限に足す、reaper 自身の期限の余裕。
+/// 超えたら合図なしで helper を SIGKILL する。
 pub const REAPER_HARD_MARGIN: Duration = Duration::from_secs(10);
 
 /// 子の確認・回収の刻み（`/proc` の子の一覧の読み取りと `waitpid(WNOHANG)` だけで軽い）。
@@ -189,8 +181,8 @@ impl ReaperOps for RealOps {
 
 /// 止める合図の監視スレッドを起こす。`stop` を **ブロッキングのまま** 読み、1 バイト以上・EOF・読み取りエラー
 /// （制御を失ったので止める側へ倒す）のいずれでも戻り値のフラグを立てて終わる。`stop` は fd 2 の複製で、同じファイル
-/// 記述を helper も継承しているため、ここでフラグ（`O_NONBLOCK`）を変えない（SUP-4・REPAIR-5・#2441）。スレッドは
-/// join せず、reaper のプロセス終了で消える。
+/// 記述を helper も継承しているため、ここでフラグ（`O_NONBLOCK`）を変えない（SUP-4・REPAIR-5・#2441。helper の blocking
+/// `write_all` が `WouldBlock` を返さないように）。スレッドは join せず、reaper のプロセス終了で消える。
 fn spawn_stop_watcher(mut stop: UnixStream) -> std::io::Result<Arc<AtomicBool>> {
     let flag = Arc::new(AtomicBool::new(false));
     let setter = Arc::clone(&flag);
@@ -245,7 +237,8 @@ fn scan_proc_children(pid: u32) -> Vec<u32> {
 }
 
 /// reaper の入口。`args` はサブコマンド名を除いた引数列（helper の引数と同じ。そのまま helper へ渡す）。
-/// helper が成功で終わり孤児もすべて回収できたら 0、それ以外は 1。
+/// helper が成功で終わり孤児もすべて回収できたら 0、それ以外は 1。結果は helper が fd 2 に書いた行が正で、
+/// reaper の終了コードは「異常終了していないか」の判定にだけ使う。
 pub fn run_health_reaper_main<I>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = OsString>,

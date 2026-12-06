@@ -1,31 +1,21 @@
 //! Linux 向け capability / credential syscall の薄いラッパー（`unsafe` 事前承認の範囲。coding-rust.md「unsafe・FFI・
-//! syscall」節・オーナー決定 2026-09-27〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
+//! syscall」節・オーナー決定〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
 //! # 役割と呼び出し文脈
-//! `privilege::elevate`（SUP-14・SEC-1・TASK-171.1.3・#1475・MS-9）が縮退計画（`ReductionPlan::steps`）を適用する際に
-//! 呼ぶ。方式（特権ランチャー + ambient〔file capability〕／setuid root）は #1454 のオーナー判断（2026-10-10）で承認済み。
+//! `privilege::elevate`（SUP-14・SEC-1・TASK-171.1.3・MS-9）が縮退計画（`ReductionPlan::steps`）を適用する際に
+//! 呼ぶ。方式（特権ランチャー + ambient〔file capability〕／setuid root）は #1454 のオーナー判断で承認済み。
 //! `crates/core/src/sys.rs` の同等関数は `pub(crate)` で crate をまたげないため、supervisor 側に同等のものを持つ
 //! （重複は #1454 で許容済み。依存は増やさない）。
-//!
-//! `privilege::detach_session`（SUP-14 の要素 (B)。TASK-171.2・#537）向けに、新しいセッションを作る `setsid(2)` も持つ。
+//! `privilege::detach_session`（SUP-14 の要素 (B)。TASK-171.2）向けに、新しいセッションを作る `setsid(2)` も持つ。
 //!
 //! # 不変条件
 //! - `unsafe` は本モジュール内に閉じ、公開するのは安全な関数のみ（`unsafe fn` を外へ出さない）。
 //! - capability / keepcaps の操作は呼び出したスレッドだけに効く。`setresuid` 等は glibc / musl のラッパーが全スレッドへ
 //!   配る。呼び出し元（`privilege::elevate`）が単一スレッドであることを確認してから使う。
-//! - 対応 arch は LP64 の x86_64・aarch64 のみ。その他では `capget` / `capset` の syscall 番号を持たず、
-//!   仮の番号を発行せず `Unsupported` を返す（fail-closed）。他 arch の番号を流用しない。
-//! - `syscall(2)` の宣言と、それを使う `capget` / `capset` / `execveat` / `close_range` は LP64 の x86_64・aarch64 に限る。
-//!   それ以外では宣言を持たず、capability / execveat は `Unsupported`、`close_fds_from` は `/proc/self/fd` の走査だけ
-//!   で閉じる（`compile_error!` にしない理由: 他の fail-closed と形を揃え、非 LP64 でも crate をビルドできる
-//!   ため。#3100・SUP-6・MVM-4）。
-//! - `prctl(2)` の宣言と、それを使う `cap_bounding_drop` / `cap_ambient_raise` / `cap_ambient_clear_all` / `set_keep_caps` /
-//!   `get_keep_caps` / `set_dumpable` も同じ LP64 の x86_64・aarch64 に限る（可変長部を `u64` = `unsigned long` で渡すため、
-//!   ILP32 では引数の並びがずれる）。それ以外では FFI を呼ばず `Unsupported` を返す。`clear_ambient_caps_on_exec` は
-//!   `pre_exec` の失敗で `spawn` が `Err` になり、ambient を持ったまま exec しない（#3202・SUP-6・MVM-4）。
-//! - 制御チャネル用の FFI（`socket` / `connect` / `clock_gettime`・`Timespec`・`SockaddrUn`）は LP64 の x86_64・aarch64 でのみ
-//!   コンパイルし、それ以外は `Unsupported`（#2140）。
+//! - 対応 arch は LP64 の x86_64・aarch64 のみ。`syscall(2)` / `prctl(2)` の宣言・それを使う関数・制御チャネル用 FFI は
+//!   同じ cfg に限り、それ以外では仮の番号や食い違う ABI を発行せず `Unsupported` を返す（fail-closed。SUP-6・MVM-4）。
+//!   他 arch の番号は流用しない。詳細は `syscall_ffi`・`control_ffi`・`arch` と各関数の doc。
 //! - 引数はすべて整数または呼び出しの間有効なスタック上の `#[repr(C)]` 値で、`-1` 戻り時は直後に
 //!   `io::Error::last_os_error()` を取る。
 
@@ -506,7 +496,8 @@ pub(crate) fn set_resuid(real: u32, effective: u32, saved: u32) -> io::Result<()
 /// `syscall(2)` を使う経路（capget / capset / execveat / close_range）。`syscall` の宣言が LP64（`long` が 64 bit）
 /// 前提のため、LP64 の x86_64・aarch64 でのみ宣言ごとコンパイルする。cfg は `libc_abi` の照合と同一にし、
 /// 宣言があるのに照合されないターゲットを作らない（#3100・SUP-6・MVM-4・REPAIR-12）。他ターゲットは下の
-/// スタブが `Unsupported` を返し、`close_fds_from` は `/proc/self/fd` の走査だけで閉じる。
+/// スタブが `Unsupported` を返し、`close_fds_from` は `/proc/self/fd` の走査だけで閉じる。`compile_error!` にしない
+/// のは、他の fail-closed と形を揃え、非 LP64 でも crate をビルドできるため。
 #[cfg(any(
     all(target_arch = "x86_64", target_pointer_width = "64"),
     all(target_arch = "aarch64", target_pointer_width = "64")
@@ -531,7 +522,7 @@ mod syscall_ffi {
     pub(super) const ECHILD: i32 = 10;
     /// `siginfo_t` を受ける領域の大きさ（カーネル ABI で 128 バイト固定。中身は読まない）。
     pub(super) const SIGINFO_BYTES: usize = 128;
-    /// include/uapi/linux/prctl.h の値。prctl は可変長部を `unsigned long` で渡すため LP64 限定（#3202）。
+    /// include/uapi/linux/prctl.h の値。prctl は可変長部を `unsigned long` で渡すため LP64 限定（ILP32 では引数の並びがずれる。#3202）。
     pub(super) const PR_GET_DUMPABLE: i32 = 3;
     pub(super) const PR_SET_DUMPABLE: i32 = 4;
     pub(super) const PR_GET_KEEPCAPS: i32 = 7;

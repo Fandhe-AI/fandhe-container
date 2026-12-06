@@ -1,43 +1,28 @@
-//! seccomp の通知を受けて記録し、`-EPERM` で応答する listener ループ（SEC-4・REPAIR-5・SUP-2・TASK-41 追補・#2025。
+//! seccomp の通知を受けて記録し、`-EPERM` で応答する listener ループ（SEC-4・REPAIR-5・SUP-2・TASK-41 追補。
 //! 監査配送 3/6。方式は `docs/design/audit-delivery.md`）。
 //!
 //! # 役割と呼び出し文脈
-//!
 //! 本番 launcher は supervisor の start 経路の opt-in で ERRNO 側の 43 件の syscall を `SECCOMP_RET_USER_NOTIF` にし、
-//! PID 1 が `NEW_LISTENER` 付きで載せた listener fd を supervisor へ渡す（core の `exec::seccomp_listener`。#2024）。
+//! PID 1 が `NEW_LISTENER` 付きで載せた listener fd を supervisor へ渡す（core の `exec::seccomp_listener`）。
 //! 本モジュールの [`SeccompNotifyHub`] は、その listener を監視の間保持し、専用スレッドで通知を読んで
 //! 「PID を対象自身の PID namespace の値へ変換 → cookie 検証 → 記録 → `-EPERM` 応答」を行う。
 //! 呼び出し元は `start_entry::run_supervised`（初回の listener）と `restart::LauncherRelauncher`（再 launch のたび）。
-//! 記録先は `ControlAuditRelay`（複数スレッドの supervisor から使える。`start_entry::run_main` が作る）。
 //!
-//! # 守ること（申し送り: PR #2290 の事後監査・SEC-4）
-//!
-//! - **許可しない**: 応答は `-EPERM` の 1 種類だけ（core の `SeccompListener::deny_eperm`）。通知の引数・命令ポインタは
-//!   core が公開しないので、ポインタ先を判断に使う TOCTOU の余地が無い。記録の可否に関わらず必ず応答する
+//! # 守ること（SEC-4。詳細は `NotifySource::deny_eperm`・`respond`・`NotifyConfig` と各定数の doc）
+//! - **許可しない**: 応答は `-EPERM` の 1 種類だけで、記録の可否に関わらず必ず応答する
 //! - **対象を止め続けない（REPAIR-5）**: 記録の完了は通知ごとに `NotifyConfig` の応答の期限まで待ち、超えても応答する。
-//!   記録は別スレッド（recorder）で行い、listener は受信と完了待ちを分けて有界(`MAX_IN_FLIGHT`)の待ち行列で管理する。
-//!   sink が詰まっても後続の受信と応答期限は遅れず、上限を超えた分は待たずに拒否応答する
-//! - **洪水で DoS されない**: 記録の段にだけトークンバケットと有界キューを置き、超えた分は記録せず待たずに応答して
-//!   集計する（間引きは応答を遅らせない）。集計は固定語彙と数値だけの構造化ログを間隔を空けてまとめて出す
-//! - **取り違えない**: `/proc/<tid>/status` を読んだ **後** に `ID_VALID` で cookie を検証し、pid の再利用や対象の終了で
-//!   別プロセスの情報を記録しない（無効なら記録しない）
-//! - **応答を送れなくなったら閉じる**: 拒否応答の送信は上限つきで再送し、それでも送れないときは `respond_failed` を数えて
-//!   ループを終える。受信済みの通知は再受信できないため、listener を閉じてカーネルに `ENOSYS` で解かせる(許可に倒れない)
-//! - **監査の保証範囲(SEC-4)**: 記録されるのはランタイムが載せた最終フィルタ(`USER_NOTIF`)による拒否だけ。既定フィルタは
-//!   Docker / OCI 互換のため `seccomp(2)`・`prctl(PR_SET_SECCOMP)` を許可しており、ワークロードが自分で追加した
-//!   フィルタ(例: `kcmp` に `ERRNO`)は `USER_NOTIF` より優先されて先に拒否する。これはワークロード自身の制限であり
-//!   ランタイムの分離違反ではないため監査対象外(`audit-delivery.md`「保証範囲」)
-//! - **応答者の不在でも拒否は保たれる**: スレッドが終了して listener が閉じると、カーネルは待機中の syscall を
-//!   `ENOSYS` にする（許可に倒れない）
+//!   記録は別スレッド（recorder）で行い、sink が詰まっても後続の受信と応答期限は遅れず、有界(`MAX_IN_FLIGHT`)の
+//!   待ち行列の上限を超えた分は待たずに拒否応答する
+//! - **洪水で DoS されない**: 記録の段にだけトークンバケットと有界キューを置き、超えた分は記録せず待たずに応答する（集計のみ）
+//! - **取り違えない**: `/proc/<tid>/status` を読んだ **後** に `ID_VALID` で cookie を検証し、無効なら記録しない（pid の再利用対策）
+//! - **応答を送れなくなったら閉じる**: 再送の上限まで送れないとき（応答者のスレッドが終了したときも）は listener を閉じ、
+//!   カーネルが待機中の syscall を `ENOSYS` で解く（許可に倒れない）
+//! - **監査の保証範囲**: 記録されるのはランタイムが載せた最終フィルタ(`USER_NOTIF`)による拒否だけ（`SeccompNotifyHub` の doc）
 //!
-//! # 未実装（REPAIR-3）
-//!
-//! 記録先を作れないときの起動拒否は入口（`start_entry::require_seccomp_audit_sink`。#2027）が行い、本モジュールは
-//! 起動した後に記録に失敗した分の `unrecorded` の集計とログまで。exec 経路（SUP-6）の
-//! listener 受け渡しは #2385、応答者は #2544 で実装済み（下の [`ExecResponder`]。exec の親が単一スレッドで同期に応答する）。
-//! ハブ（本モジュールの [`SeccompNotifyHub`]）への exec の listener の 2 段目の受け渡し（案 A）は、本番の呼び出し元の配線
-//! （#2626 ほか）が済んだ後も採らない判断（#2632。`audit-delivery.md` 9.4。再評価の条件も同所）。restart の再 launch は #2043 で成立し、本モジュールの差し替えは
-//! `supervisor_bin_real` のシナリオ C が本番 launcher で照合する。
+//! # 範囲（REPAIR-3）
+//! 記録先を作れないときの起動拒否は入口（`start_entry::require_seccomp_audit_sink`）が行い、本モジュールは起動した後に
+//! 記録に失敗した分の `unrecorded` の集計とログまで。exec 経路（SUP-6）の応答者は下の [`ExecResponder`]。ハブへの exec の
+//! listener の 2 段目の受け渡し（案 A）は採らない判断（#2632。`audit-delivery.md` 9.4。再評価の条件も同所）。
 
 use std::collections::VecDeque;
 use std::io::Read as _;
@@ -174,7 +159,7 @@ pub trait NotifySource: Send + 'static {
     fn receive(&self) -> Result<Option<(Self::Id, Notified)>, SourceError>;
     /// 通知が応答待ちか（cookie 検証）。
     fn is_pending(&self, id: Self::Id) -> Result<bool, SourceError>;
-    /// `-EPERM` で応答する。
+    /// `-EPERM` で応答する。通知の引数・命令ポインタは core が公開しないので、ポインタ先を判断に使う TOCTOU の余地が無い。
     fn deny_eperm(&self, id: Self::Id) -> Result<Responded, SourceError>;
 }
 
@@ -740,6 +725,11 @@ fn join_within(handle: JoinHandle<()>, timeout: Duration) -> bool {
 }
 
 /// seccomp の listener ループの所有者。start と restart の再 launch で同じものを使い、listener を差し替える。
+///
+/// 監査の保証範囲（SEC-4）: 記録されるのはランタイムが載せた最終フィルタ(`USER_NOTIF`)による拒否だけ。既定フィルタは
+/// Docker / OCI 互換のため `seccomp(2)`・`prctl(PR_SET_SECCOMP)` を許可しており、ワークロードが自分で追加した
+/// フィルタ(例: `kcmp` に `ERRNO`)は `USER_NOTIF` より優先されて先に拒否する。これはワークロード自身の制限であり
+/// ランタイムの分離違反ではないため監査対象外(`audit-delivery.md`「保証範囲」)。
 pub struct SeccompNotifyHub {
     sink: Arc<dyn AuditSink>,
     container_id: ContainerId,

@@ -2,30 +2,21 @@
 //!
 //! 役割: [`super::HealthcheckDefinition`] の interval ごとに、1 回分の判定と記録 [`crate::health::probe_and_record`]
 //! を繰り返し呼ぶ。呼び出し元は専用スレッドで [`run_periodic`] を回す監視ループ
-//! （`crate::run::monitor_with_health` が `super::wiring` 経由で起動し、戻る前に止めて回収する。#2953）。呼び出し先は `health` モジュール（判定・記録・降格）。
+//! （`crate::run::monitor_with_health` が `super::wiring` 経由で起動し、戻る前に止めて回収する）。呼び出し先は `health`。
 //!
 //! # 実装範囲の線引き（REPAIR-3）
-//! - 提供するもの: スケジュールの検証 [`HealthcheckSchedule`]、時計の注入口 [`HealthcheckClock`]、
-//!   ループ [`run_periodic`]、Linux 限定の exec 終了状態の写像 `health_from_exec_exit`。
-//! - 本番の [`crate::health::HealthProbe`]（#2441）: `super::ExecHealthProbe`（Linux）。exec は fork 直前に単一スレッドを
-//!   要求するため、probe のたびに単一スレッドの exec 専用 helper プロセスを起動して実行する（判断記録は
-//!   `docs/design/healthcheck-exec-helper.md`）。argv[0] は絶対パスに限る（PATH 解決は #2439 の判断待ち）。
-//!   本ループと `ExecHealthProbe` の monitor / supervisor 入口への結線は #2953 で実装済み（`ExecHealthProbeFactory`）。
-//!   定義が無い経路・probe を作れない経路では `Healthy` を装わない（後者は `FailingProbe`）。
-//! - 提供するもの（TASK-161.3・#496）: retries 回連続失敗での unhealthy 遷移・start_period・開始時の `Starting` を、
-//!   [`super::HealthAggregator`] と `crate::health::probe_aggregate_and_record` で `state.json` の `health` へ反映する。
-//!   集約は probe の結果と記録の間（`ProbeRunner` の排他区間の内側）で行い、1 回の失敗が `Unhealthy` として
-//!   先に公開されない。遷移の規則は `aggregate` サブモジュールの doc（spec の確定値ではなく本実装の判断）。
+//! - 提供するもの: [`HealthcheckSchedule`]（検証）・[`HealthcheckClock`]（時計の注入口）・[`run_periodic`]・
+//!   Linux 限定の `health_from_exec_exit`。
+//! - 本番の [`crate::health::HealthProbe`]: `super::ExecHealthProbe`（Linux）。probe のたびに単一スレッドの exec 専用
+//!   helper プロセスを起動して実行する（判断記録は `docs/design/healthcheck-exec-helper.md`）。argv[0] は絶対パスに限る
+//!   （PATH 解決は #2439 の判断待ち）。定義が無い経路・probe を作れない経路（`FailingProbe`）は `Healthy` を装わない。
+//! - 提供するもの（TASK-161.3）: retries 回連続失敗での unhealthy 遷移・start_period・開始時の `Starting` を、
+//!   [`super::HealthAggregator`] と `crate::health::probe_aggregate_and_record` で `state.json` の `health` へ反映する
+//!   （集約は `ProbeRunner` の排他区間の内側。遷移の規則は `aggregate` サブモジュールの doc）。
 //!
-//! # ループの意味論（spec の確定値ではなく本実装の判断）
-//! - 固定遅延: 初回はループ開始から interval 後、以降は前回の判定が戻った時刻から interval 後。
-//!   前回と重ならないので `ProbeRunner` の「同時に走る判定は最大 1 本」と整合する。
-//! - `FailedPrecondition`（Running でない・所有権を失った。SUP-1）が返り、かつ最新レコードでも前提が崩れていれば
-//!   [`HealthcheckLoopOutcome::Halted`] で止める。前提が保たれている `FailedPrecondition`（書き込み競合の使い切り）は
-//!   一時的な失敗として tick の結果に載せ、次の tick へ継続する。
-//!   `Unavailable`（前回の判定が未終了）は次の tick へ進む。その他の失敗は tick の結果に載せて継続する。
-//!   このため [`crate::health::HealthProbe`] の実装は、コマンドの失敗に `FailedPrecondition` を使ってはならない。
-//! - 待ちはすべて有限（期限つき `sleep_until`・`probe_and_record` の timeout）で、[`StopToken`] で止められる。
+//! # ループの意味論（詳細は [`run_periodic`] の doc。spec の確定値ではなく本実装の判断）
+//! - [`crate::health::HealthProbe`] の実装は、コマンドの失敗に `FailedPrecondition` を使ってはならない
+//!   （ループの停止条件のため）。
 //! - 同じコンテナの `health` を書く経路は 1 つの [`ProbeRunner`] に揃える（clone は排他を共有する）。
 //!   command の中身はエラー・ログへ出さない。
 
@@ -167,10 +158,18 @@ fn overflow(ticks: u64) -> HealthcheckLoopOutcome {
     }
 }
 
-/// interval ごとに `probe_aggregate_and_record` を呼ぶ（意味論はモジュール doc）。
+/// interval ごとに `probe_aggregate_and_record` を呼ぶ。
 ///
 /// 専用スレッドで回すこと。`state` は監視ループとは別に `SupervisedState::attach` で得る。
 /// 各 tick の結果は `on_tick` へ渡す。
+///
+/// - 固定遅延: 初回はループ開始から interval 後、以降は前回の判定が戻った時刻から interval 後。
+///   前回と重ならないので `ProbeRunner` の「同時に走る判定は最大 1 本」と整合する。
+/// - `FailedPrecondition`（Running でない・所有権を失った。SUP-1）が返り、かつ最新レコードでも前提が崩れていれば
+///   [`HealthcheckLoopOutcome::Halted`] で止める。前提が保たれている `FailedPrecondition`（書き込み競合の使い切り）は
+///   一時的な失敗として tick の結果に載せ、次の tick へ継続する。
+///   `Unavailable`（前回の判定が未終了）は次の tick へ進む。その他の失敗は tick の結果に載せて継続する。
+/// - 待ちはすべて有限（期限つき `sleep_until`・`probe_and_record` の timeout）で、[`StopToken`] で止められる。
 // 抑止理由: 引数 8 個は、状態・起動済みプロセス・probe 実行器・時計・停止トークン・観測器・tick 通知と、
 // それぞれ別の差し替え点（試験で偽物に替える）を表す。構造体にまとめると差し替え点が隠れて
 // 呼び出し側の見通しが悪くなるため、公開 API は 8 引数のまま維持する。

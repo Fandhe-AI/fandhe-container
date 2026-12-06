@@ -2,30 +2,23 @@
 //!
 //! 役割: command / interval / timeout / start_period / retries を表す未検証入力 [`RawHealthcheck`] を
 //! 検証し、壊れた値を表現できない [`HealthcheckDefinition`] へ変換する。入力は stack の `healthcheck`
-//! （STACK-1）等が組み立て、出力は周期実行エンジン（#495・TASK-161.2。実装済み）と `health` 反映
-//! （#496・TASK-161.3）が読む。
+//! （STACK-1）等が組み立て、出力は周期実行エンジンと `health` 反映が読む。
 //!
 //! # 実装範囲の線引き（REPAIR-3）
-//! - 提供するもの: 時間文字列の解釈 [`parse_duration`]・定義の検証 [`HealthcheckDefinition::parse`]・
-//!   周期実行エンジン [`run_periodic`]（TASK-161.2・#495。意味論と未実装の範囲は `periodic` サブモジュールの doc）・
-//!   retries / start_period の集約 [`HealthAggregator`] と `health` の反映（TASK-161.3・#496。遷移の規則は
-//!   `aggregate` サブモジュールの doc）。
+//! - 提供するもの: [`parse_duration`]・[`HealthcheckDefinition::parse`]・周期実行エンジン [`run_periodic`]（TASK-161.2・#495。
+//!   意味論と未実装の範囲は `periodic` サブモジュールの doc）・[`HealthAggregator`]（TASK-161.3・#496。
+//!   遷移の規則は `aggregate` の doc）。
 //! - 判定の本番アダプタ `ExecHealthProbe`（Linux。exec 専用 helper で healthcheck コマンドを実行する。#2441・SUP-4・SUP-6。
 //!   方式と残余は `docs/design/healthcheck-exec-helper.md`）。
-//! - 周期実行の `monitor` / supervisor 入口への組み込みは #2953 で実装済み（`wiring` サブモジュール。[`HealthWiring`]・
-//!   `crate::run::monitor_with_health`・`crate::start_entry::run_supervised_with_health`）。起動オプション文書の
+//! - 周期実行の `monitor` / supervisor 入口への組み込みは `wiring` サブモジュール（[`HealthWiring`]）。起動オプション文書の
 //!   `health-*` kind が定義を運ぶ（CLI の書き手は未実装。書き手が無い間は本番の経路は動かない）。
 //! - **未実装**: TOML / compose からのデシリアライズ（`crates/stack`・`crates/compose-convert`。
 //!   STACK-1・STACK-3）。実行時の分離（seccomp / Landlock 再適用の fail-closed）は TASK-163（SUP-6）の責務。
 //! - 既知の食い違い: 定義の timeout 上限（[`MAX_TIMEOUT`] 1 時間）は `probe_and_record` の上限（60 秒）より大きく、
 //!   [`HealthcheckSchedule::from_definition`] が 60 秒超を拒否する。解消は別 issue。
-//!
-//! # 設計判断（spec の SUP-4 は既定値・上限値を定めていないため、本実装の判断であり spec 確定値ではない）
-//! - コマンドは argv のみ。シェル文字列と compose の予約語（`CMD-SHELL` / `CMD` / `NONE`）は拒否する
-//!   （変換は compose-convert 側の責務）。NUL バイトは後続の exec で引数が切り詰められるため拒否する。
-//! - 既定値は compose の意味論を参考にした値（[`DEFAULT_INTERVAL`] 等）。上限は無制限確保・
+//! - 設計判断（spec の SUP-4 は既定値・上限値を定めていないため、本実装の判断であり spec 確定値ではない）:
+//!   既定値は compose の意味論を参考にした値（[`DEFAULT_INTERVAL`] 等）、上限は無制限確保・
 //!   ビジーループ防止のための値（[`MAX_INTERVAL`] 等）。
-//! - 時間文字列は 10 進整数 + 単位（`ms`・`s`・`m`・`h`）の連結のみ。小数・`us` / `ns` は未対応。
 //! - エラーメッセージには不正だった項目名と理由のみを入れ、command の中身は出さない（秘密情報の漏えい防止）。
 
 mod aggregate;
@@ -201,6 +194,8 @@ fn invalid(message: &str) -> TraitError {
     TraitError::new(ErrorCode::InvalidArgument, message)
 }
 
+/// コマンドは argv のみ。シェル文字列と compose の予約語（`CMD-SHELL` / `CMD` / `NONE`）は拒否する（変換は compose-convert 側の
+/// 責務）。NUL バイトは後続の exec で引数が切り詰められるため拒否する。
 fn validate_command(command: &[String]) -> Result<(), TraitError> {
     let Some(program) = command.first() else {
         return Err(invalid("healthcheck command must not be empty"));

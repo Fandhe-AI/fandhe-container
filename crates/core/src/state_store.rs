@@ -84,9 +84,9 @@
 //! - Linux・macOS でも、`open(2)` フラグの値を `sys` が持たないアーキテクチャ（x86_64・aarch64 以外）では同様に
 //!   `Unimplemented`
 //!
-//! macOS で `open` が通っても、監査の記録先（`FileAuditSink`）は主経路の隔離（fork）・fd 相対 open・代替経路が Linux
-//! 専用のため、記録は `SinkFailed` のままである（REPAIR-3。`crate::audit_log::FileAuditSink` の「未実装」節）。検査は `openat`
-//! 系の fd 基点ではなくパス基点で、TOCTOU の制約は Linux と同じ
+//! macOS で `open` が通ると、監査の記録先（`FileAuditSink`）の主経路（fork による隔離・fd 相対 open。#2429）も動き、
+//! 成功すれば記録が残る。代替経路は持たない（N-0・#2430）ため、主経路が失敗すると `SinkFailed` になる
+//! （`docs/design/audit-non-linux.md`）。検査は `openat` 系の fd 基点ではなくパス基点で、TOCTOU の制約は Linux と同じ
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ffi::OsString;

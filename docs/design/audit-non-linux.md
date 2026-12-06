@@ -49,7 +49,7 @@ origin/main の `git grep` による。
 
 | 呼び出し元 | 内容 | 非 Linux での到達 |
 | ---------- | ---- | ----------------- |
-| `crates/cli/src/commands/plugin_backend.rs` | `FileAuditSink::open_in_state_root` を作り `verify_candidate_audited` に渡す | macOS は到達し、主経路が成功すれば記録される（失敗すれば `SinkFailed`）。Windows は `FileStateStore::open` が `Unimplemented` のため構築で fail-closed |
+| `crates/cli/src/commands/plugin_backend.rs` | `FileAuditSink::open_in_state_root` を作り `verify_candidate_audited` に渡す | macOS は到達し、主経路が成功すれば記録される（失敗すれば `SinkFailed`）。Windows は `FileStateStore::open` が設計上の拒否 `FailedPrecondition`（#2428 の案 C）のため構築で fail-closed |
 | `crates/supervisor/src/exec.rs` | `open_in_state_root`（supervisor はゲスト内の Linux で動く想定） | Windows ホスト・macOS ホストでは動かさない想定 |
 | `crates/core/src/plugin_trust/report.rs` | `verify_candidate_audited` / `record_plugin_trust_rejection` | 上の CLI 経由 |
 

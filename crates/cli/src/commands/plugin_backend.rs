@@ -325,7 +325,7 @@ static DEFERRED_AUDIT_NOTICES: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 const DEFERRED_AUDIT_NOTICES_MAX: usize = 64 * 1024;
 
 /// 預けた縮退の通知を取り出して空にする。main が最終のエラー行の直前に書く。
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(not(target_os = "linux"))]
 pub(super) fn take_deferred_audit_notices() -> Vec<u8> {
     std::mem::take(
         &mut *DEFERRED_AUDIT_NOTICES

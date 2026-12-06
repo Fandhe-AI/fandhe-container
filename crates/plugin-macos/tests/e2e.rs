@@ -266,7 +266,10 @@ fn plug1_mac1_4691_typed_roundtrip_over_uds() {
         o.summary,
         StopAllSummary {
             stopped: 0,
-            remaining: 0
+            remaining: 0,
+            graceful: 0,
+            forced: 0,
+            already_stopped: 0,
         }
     );
     // ping は計測対象外。create / start / stop が各 1 回成功・失敗 0 回。
@@ -308,7 +311,10 @@ fn task115_6_mac1_disconnect_with_running_vm_is_stopped_by_stop_all() {
         o.summary,
         StopAllSummary {
             stopped: 1,
-            remaining: 0
+            remaining: 0,
+            graceful: 0,
+            forced: 1,
+            already_stopped: 0,
         }
     );
     assert_eq!(rec.lock().expect("lock").stops, 1);
@@ -333,7 +339,10 @@ fn task115_6_mac1_shutdown_flag_stops_running_vm() {
         o.summary,
         StopAllSummary {
             stopped: 1,
-            remaining: 0
+            remaining: 0,
+            graceful: 0,
+            forced: 1,
+            already_stopped: 0,
         }
     );
     assert_eq!(rec.lock().expect("lock").stops, 1);
@@ -406,7 +415,10 @@ fn plug1_4691_kill_delete_state_are_unimplemented_over_uds() {
         o.summary,
         StopAllSummary {
             stopped: 1,
-            remaining: 0
+            remaining: 0,
+            graceful: 0,
+            forced: 1,
+            already_stopped: 0,
         }
     );
 }
@@ -445,7 +457,10 @@ fn task115_6_plug1_error_frames_keep_connection() {
         o.summary,
         StopAllSummary {
             stopped: 1,
-            remaining: 0
+            remaining: 0,
+            graceful: 0,
+            forced: 1,
+            already_stopped: 0,
         }
     );
 }
@@ -467,7 +482,10 @@ fn task115_6_mac1_launch_failure_is_reported_and_counted_remaining() {
         o.summary,
         StopAllSummary {
             stopped: 0,
-            remaining: 1
+            remaining: 1,
+            graceful: 0,
+            forced: 0,
+            already_stopped: 0,
         }
     );
     assert_eq!(

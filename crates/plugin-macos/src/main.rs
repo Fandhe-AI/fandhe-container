@@ -18,8 +18,9 @@
 //!   SIGKILL・猶予超過では VM が残留しうる（残余リスク。REPAIR-3）。SIGINT / SIGHUP は対象外
 //! - 要求は `adapter::MacosRuntimeAdapter`（TASK-115.3）が処理し、終了時に実行中 VM を `stop_all`
 //!   （総予算 4 秒。core の 5 秒の終了猶予内。REPAIR-5）で停止する。`ping` は adapter が即応答し、create / start / stop は
-//!   入力値抜きの 1 行 JSON（`plugin.op`）で累計とレイテンシを stderr へ出す
-//! - 停止結果は件数のみの 1 行 JSON（`plugin.cleanup`）で stderr へ出す。停止を確認できない VM も `remaining` に数え、終了コード 5
+//!   入力値抜きの 1 行 JSON（`plugin.op`。形式は `OpEvent::to_json_line`）で累計とレイテンシ、stop が止めた経路を stderr へ出す
+//! - 停止結果は件数と経路ごとの内訳のみの 1 行 JSON（`plugin.cleanup`。形式は `StopAllSummary::to_json_line`）で
+//!   stderr へ出す。停止を確認できない VM も `remaining` に数え、終了コード 5
 //!   で成功終了を避ける。フレームループの異常終了時は `remaining` があっても終了コード 4 のまま（5 にはしない）
 
 use std::process::ExitCode;
@@ -92,10 +93,7 @@ fn main() -> ExitCode {
     // Vm の Drop は停止を待たないため、正常切断・異常終了のどちらでも期限つきで明示停止する。
     let summary = adapter.stop_all();
     if summary.stopped > 0 || summary.remaining > 0 {
-        eprintln!(
-            "{{\"event\":\"plugin.cleanup\",\"stopped\":{},\"remaining\":{}}}",
-            summary.stopped, summary.remaining
-        );
+        eprintln!("{}", summary.to_json_line());
     }
     match outcome {
         Err(e) => {

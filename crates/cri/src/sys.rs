@@ -223,6 +223,13 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> Result<u32, ()> {
 pub(crate) fn has_extended_acl(path: &std::path::Path) -> Result<bool, ()> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| ())?;
+    #[cfg(feature = "acl-test-support")]
+    if ACL_NULL_WITHOUT_ERRNO.load(std::sync::atomic::Ordering::SeqCst) {
+        // 前の呼び出しが残した ENOENT を置き、errno を設定せずに NULL を返す取得へ差し替える（#5217）。
+        // SAFETY: `__error` は呼び出しスレッド自身の errno への有効なポインタを返す。
+        unsafe { *__error() = ENOENT };
+        return acl_or_absent(std::ptr::null_mut).map(|_| false);
+    }
     // SAFETY: `c_path` は NUL 終端で、この呼び出しの間生存する。第 2 引数は定義済みの定数。
     let Some(acl) =
         acl_or_absent(|| unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) })?
@@ -242,6 +249,12 @@ pub(crate) fn has_extended_acl(path: &std::path::Path) -> Result<bool, ()> {
     let _ = unsafe { acl_free(acl) };
     acl_entry_result(rc, errno)
 }
+
+/// 試験専用（`acl-test-support`）: 真のとき `has_extended_acl` の ACL の取得を「古い `ENOENT` を残したまま
+/// errno を設定せずに `NULL` を返す」ものへ差し替える（結合試験で呼び出し元の拒否を確かめる。#5217・SEC-4）。
+#[cfg(all(feature = "acl-test-support", target_os = "macos"))]
+pub(crate) static ACL_NULL_WITHOUT_ERRNO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// 呼び出しスレッドの `errno` を 0 にする（ACL の取得の直前に使う。SEC-4）。
 #[cfg(target_os = "macos")]

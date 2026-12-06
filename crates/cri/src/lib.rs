@@ -32,6 +32,16 @@ pub mod streaming;
 #[cfg(unix)]
 mod sys;
 
+/// 試験専用の入口（`acl-test-support` feature のビルドだけ。既定のビルドの公開 API には無い）。
+#[cfg(all(feature = "acl-test-support", target_os = "macos"))]
+pub mod acl_test_support {
+    /// 真にすると、拡張 ACL の検査の取得が「古い `ENOENT` を残したまま errno を設定せずに `NULL`」を返す
+    /// （#5217・SEC-4）。プロセス全体に効くため、使う結合試験はこの 1 件だけの試験バイナリに置く。
+    pub fn set_acl_null_without_errno(on: bool) {
+        crate::sys::ACL_NULL_WITHOUT_ERRNO.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// cri-api の proto package `runtime` に対応するモジュール階層（CRI-3・TASK-56.4）。
 pub mod runtime {
     /// `runtime.v1` の生成コード（`RuntimeService` / `ImageService` のサーバー・クライアントとメッセージ型）。

@@ -20,7 +20,7 @@
 //! ローテーションも検出できない（照合する一つ前の世代が無い）ため、追従を拒否する（#2605。案内は [`super`] のモジュール doc）。
 //!
 //! # コンテナの停止での終了
-//! 終了条件と理由は [`run`] と [`super`] のモジュール doc を参照（書き手のロックの解放と状態が `Running` でないこと、の両方）。
+//! 終了条件（書き手のロックの解放かつ状態が `Running` でない）は [`run`] の doc、理由は `super::ContainerActivity` の doc。
 
 use std::fs;
 use std::io::{ErrorKind, Write};

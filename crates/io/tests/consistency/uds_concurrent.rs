@@ -1,20 +1,16 @@
-//! 実ソケット（UDS）越しの並行 write の整合性ケース（TASK-14 追補・#1831・
-//! IO-4・REPAIR-6）。
+//! 実ソケット（UDS）越しの並行 write の整合性ケース（TASK-14 追補・IO-4・REPAIR-6）。
 //!
-//! [`super::concurrent_write`] はメモリ内トランスポート（[`super::harness::DuplexEnd`]）
-//! だけで並行 write を検証している。本モジュールは同じ整合性の主張を、実際の
-//! `WritebackSettings::bind` → `accept` → `BoundConnection::serve`（IO-1 の本番
-//! 受付経路）で複数の UDS 接続を同時に流して確かめる。ソケットは `UdsServer::bind`
-//! の検証（親ディレクトリ権限・既存パス・symlink）と peer credential 検証を
-//! 通常どおり通し、生の `UnixListener` で迂回しない。
+//! [`super::concurrent_write`] はメモリ内トランスポート（[`super::harness::DuplexEnd`]）だけで並行 write を検証する。
+//! 本モジュールは同じ整合性の主張を、実際の `WritebackSettings::bind` → `accept` → `BoundConnection::serve`
+//! （IO-1 の本番受付経路）で複数の UDS 接続を同時に流して確かめる。ソケットは
+//! `UdsServer::bind` の検証（親ディレクトリ権限・既存パス・symlink）と peer credential 検証を通常どおり通し、生の
+//! `UnixListener` で迂回しない。
 //!
 //! # 範囲と制約
-//! - 同じオフセットへの上書き競合は、現行ワイヤー形式（`fandhe_container_io::payload`）
-//!   がパス・オフセットを持たず表現できないため対象外。ワイヤー形式の拡張
-//!   （IO-1 の I/O 契約の変更）が前提となる。
-//! - `UdsServer` は Linux / macOS 限定。Windows では
-//!   `io4_uds_concurrent_bind_is_unimplemented_on_unsupported_os` が bind の未対応を
-//!   明示する（黙って 0 件にしない）。
+//! - 同じオフセットへの上書き競合は、現行ワイヤー形式（`fandhe_container_io::payload`）がパス・オフセットを
+//!   持たず表現できないため対象外。ワイヤー形式の拡張（IO-1 の I/O 契約の変更）が前提となる。
+//! - `UdsServer` は Linux / macOS 限定。Windows では `io4_uds_concurrent_bind_is_unimplemented_on_unsupported_os` が
+//!   bind の未対応を明示する（黙って 0 件にしない）。
 //! - 単一 sink モードの並行性を、client 役の std の `UnixStream` でフレームを手組みして確かめる
 //!   （`tests/writeback.rs` と同じ方針）。本番クライアント経由のファイル操作は [`super::uds_file_ops`]。
 //! - 待ち合わせは `Barrier`・期限つき join・ソケットの read/write timeout で行い、
@@ -60,7 +56,7 @@ mod unix {
 
     impl SocketDir {
         fn new() -> Self {
-            // 残骸・PID 再利用との衝突を避ける排他作成（REPAIR-12・#3435）。
+            // 残骸・PID 再利用との衝突を避ける排他作成（REPAIR-12）。
             let path = crate::exclusive_dir::create("fcio-uds")
                 .expect("must be able to create a temp dir for the socket");
             // umask の影響を除き、bind の親ディレクトリ権限検証を満たす。

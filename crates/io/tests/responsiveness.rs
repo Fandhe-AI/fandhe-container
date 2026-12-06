@@ -44,13 +44,13 @@ use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use fandhe_container_io::IoTimeout;
 
-/// タイムアウト秒数を上書きする環境変数名（TASK-87.1・#40 が CI 側で設定する
+/// タイムアウト秒数を上書きする環境変数名（TASK-87.1 が CI 側で設定する
 /// env と同名。REPAIR-5・REPAIR-10 (c)）。
 const TEST_TIMEOUT_ENV: &str = "FANDHE_CONTAINER_TEST_TIMEOUT_SECS";
 
 /// 環境変数未設定時の既定タイムアウト秒数。AGENTS.md「推奨タイムアウト値」
 /// （REPAIR-5・REPAIR-10 (c)）の推奨レンジ（5〜10 秒）の上限で、CI の
-/// `platform-ci` ジョブが渡す値（TASK-87.1・#40）とも一致する。
+/// `platform-ci` ジョブが渡す値（TASK-87.1）とも一致する。
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 10;
 
 /// 許容するタイムアウト秒数の下限（AGENTS.md「推奨タイムアウト値」の下限。
@@ -159,7 +159,7 @@ fn repair5_timeout_setting_rejects_empty_and_non_numeric() {
     assert!(parse_test_timeout_secs(Some("18446744073709551616")).is_err());
 }
 
-// 残骸・PID 再利用と衝突しない排他作成（既存のパスは消さず連番を進める。REPAIR-12・#3435）。
+// 残骸・PID 再利用と衝突しない排他作成（既存のパスは消さず連番を進める。REPAIR-12）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../../net/tests/support/exclusive_dir.rs"]
 mod exclusive_dir;
@@ -186,10 +186,9 @@ mod unix {
 
     use super::response_timeout;
 
-    /// [`repair5_missing_ack_is_detected_as_timeout`]（#120）が下限として許容
-    /// する誤差。`SO_RCVTIMEO`（`recv_frame` が内部で使うソケットタイムアウト）
-    /// は多くの実装で切り上げのため早期復帰しない前提だが、スケジューラ遅延
-    /// による多少の前倒しは許容する。
+    /// [`repair5_missing_ack_is_detected_as_timeout`] が下限として許容する誤差。`SO_RCVTIMEO`
+    /// （`recv_frame` が内部で使うソケットタイムアウト）は多くの実装で
+    /// 切り上げのため早期復帰しない前提だが、スケジューラ遅延による多少の前倒しは許容する。
     const ABSENT_ACK_TOLERANCE: Duration = Duration::from_millis(100);
 
     /// 同テストが上限（watchdog の待ち時間・ACK 待ちの所要時間の上限判定）に
@@ -211,7 +210,7 @@ mod unix {
 
     impl TempSocketDir {
         fn new() -> Self {
-            // 残骸・PID 再利用との衝突を避ける排他作成（REPAIR-12・#3435）。
+            // 残骸・PID 再利用との衝突を避ける排他作成（REPAIR-12）。
             let dir = super::exclusive_dir::create("fcio-rs")
                 .expect("must be able to create a temp dir for the socket");
             Self { path: dir }
@@ -282,21 +281,20 @@ mod unix {
     /// [`PipelineClient`] が要求する client 側トランスポート（`FrameSender` + `FrameReceiver`）の、
     /// テスト内での代用実装。
     ///
-    /// client 側の UDS `connect` を経由した具象実装（`PipelineClient` との本番結合）はまだ無いため
-    /// （`tests/writeback.rs` の `send_write` のコメントと同じ理由）、std の [`UnixStream`] を薄く
-    /// ラップして代用する（REPAIR-3: スタブであることを明示）。
+    /// std の [`UnixStream`] を薄くラップして代用する（REPAIR-3: スタブであることを明示）。本番の `UdsClientConnection`
+    /// 経由の結合は `tests/break_detection.rs`・`tests/consistency/uds_file_ops.rs` が担う。
     ///
     /// - P1-3 契約: `crate::transport` モジュールドキュメントの P1-3 契約（送受信いずれかが一度でも
-    ///   `Err` を返した接続は以後使用不可）を守るため、`poisoned` が真になった後は実際の読み書きを
-    ///   行わず [`IoErrorCode::Unavailable`] を返す
-    /// - `recv_frame` の期限: 呼び出し全体（ヘッダ＋本体）で 1 つの `deadline` を持ち、
-    ///   `read_with_deadline` が生の `read` のたびに残り時間を `deadline` から再計算してソケット
-    ///   タイムアウトへ設定し直す。`read_exact` 1 回に対して 1 度だけ設定すると、相手が `deadline`
-    ///   未満の間隔で細切れ送信を続けた場合に呼び出し全体として `deadline` を超えて待ち続け得て、
-    ///   REPAIR-5 の「応答待ちの有限時間打ち切り」に反するため
-    /// - `recv_started`: 設定した場合（[`Self::with_recv_started_notifier`]）、最初の `recv_frame`
-    ///   で `deadline` を確定した**後に**1 度だけ通知する。[`repair5_missing_ack_is_detected_as_timeout`]
-    ///   の ACK 待ち段階 watchdog がこの通知の受信時刻を期限の起点にするためのフックで、`deadline`
+    ///   `Err` を返した接続は以後使用不可）を守るため、`poisoned` が真になった後は実際の読み書きを行わず
+    ///   [`IoErrorCode::Unavailable`] を返す
+    /// - `recv_frame` の期限: 呼び出し全体（ヘッダ＋本体）で 1 つの `deadline` を持ち、`read_with_deadline` が生の
+    ///   `read` のたびに残り時間を `deadline` から再計算してソケットタイムアウトへ設定し直す。`read_exact`
+    ///   1 回に対して 1 度だけ設定すると、相手が `deadline` 未満の間隔で細切れ送信を続けた場合に
+    ///   呼び出し全体として `deadline` を超えて待ち続け得て、REPAIR-5 の「応答待ちの有限時間打ち切り」に
+    ///   反するため
+    /// - `recv_started`: 設定した場合（[`Self::with_recv_started_notifier`]）、最初の `recv_frame` で
+    ///   `deadline` を確定した**後に**1 度だけ通知する。[`repair5_missing_ack_is_detected_as_timeout`] の ACK 待ち段階
+    ///   watchdog がこの通知の受信時刻を期限の起点にするためのフックで、`deadline`
     ///   確定後に送るため受信時刻は常に `deadline` の起点以後になる
     struct UnixStreamTransport {
         stream: UnixStream,
@@ -456,15 +454,14 @@ mod unix {
             Ok(())
         }
 
-        /// `buf` を書き切るまで、生の `write` 呼び出しのたびに `deadline` から
-        /// 残り時間を再計算してソケットタイムアウトへ設定し直す
-        /// （[`Self::read_with_deadline`] の書き込み側対応。`send_frame` から
-        /// 呼ばれる）。
+        /// `buf` を書き切るまで、生の `write` 呼び出しのたびに `deadline` から残り時間を
+        /// 再計算してソケットタイムアウトへ設定し直す（[`Self::read_with_deadline`] の書き込み側対応。
+        /// `send_frame` から呼ばれる）。
         ///
-        /// `set_write_timeout` 1 回と `write_all` 1 回だけの実装では、相手が `deadline` 未満の間隔で
-        /// 少しずつしか読み進めないと呼び出し全体で `deadline` を大幅に超えて待ち続け得る
-        /// （REPAIR-5「応答待ちの有限時間打ち切り」に反する）。`write` 1 回ごとに `deadline` との差分を
-        /// 見て打ち切ることで、相手が細切れにしか読まなくても合計待ち時間が `deadline` を超えない。
+        /// `set_write_timeout` 1 回と `write_all` 1 回だけの実装では、相手が `deadline` 未満の間隔で少しずつしか
+        /// 読み進めないと呼び出し全体で `deadline` を大幅に超えて待ち続け得る（REPAIR-5
+        /// 「応答待ちの有限時間打ち切り」に反する）。`write` 1 回ごとに `deadline` との差分を
+        /// 見て打ち切ることで、合計待ち時間が `deadline` を超えない。
         fn write_with_deadline(&mut self, buf: &[u8], deadline: Instant) -> Result<(), IoError> {
             let mut sent = 0usize;
             while sent < buf.len() {
@@ -493,20 +490,21 @@ mod unix {
         }
     }
 
-    /// TASK-85.1・REPAIR-5・IO-1: 既定バッチサイズ（64 件）で 64 件を送ると、全件の ACK が
-    /// タイムアウト設定の範囲内に届く。ACK はバッチ満了（64 件）でしか返らないため
-    /// （`writeback.rs` D3）、先に 64 件すべてを送ってから受信する。
+    /// TASK-85.1・REPAIR-5・IO-1: 既定バッチサイズ（64 件）で 64 件を送ると、全件の
+    /// ACK がタイムアウト設定の範囲内に届く。ACK はバッチ満了（64 件）でしか返らないため（`writeback.rs` D3）、
+    /// 先に 64 件すべてを送ってから受信する。
     ///
-    /// 各リクエストの送信時刻を `send_started`（id ごとの `Instant`）に記録し、対応する ACK 受信時刻との
-    /// 差分（`send` から `recv_ack` までの実際の往復時間）で判定する。計測開始を全 64 件の `send` 完了後に
-    /// 置くと、先行リクエストの ACK がタイムアウトを超えて遅延していても検出できず、REPAIR-5 の
-    /// 「送信した全リクエストの ACK がタイムアウト内に届く」を取りこぼすため。
+    /// 各リクエストの送信時刻を `send_started`（id ごとの `Instant`）に記録し、対応する ACK
+    /// 受信時刻との差分（`send` から `recv_ack` までの実際の往復時間）で判定する。計測開始を全 64 件の `send`
+    /// 完了後に置くと、先行リクエストの ACK がタイムアウトを超えて遅延していても検出できず、
+    /// REPAIR-5 の「送信した全リクエストの ACK がタイムアウト内に届く」を取りこぼすため。
     ///
-    /// 接続は [`connect_and_accept`] でスレッド起動前に確立する。全体の所要時間 `total` の起点 `started`
-    /// はサーバースレッド（`serve_connection`）の起動より前に取る: サーバーの受信待ち
-    /// （`WritebackTimeouts::recv`、1 フレームごとに `timeout`）の区間はすべて `started` 以後に収まるため、
-    /// client 側の遅延でサーバーの受信待ちがタイムアウトする状況では必ず `total >= timeout` となり、本テスト
-    /// 自身の判定でも失敗扱いになる（サーバーが検証対象と無関係な理由で先に失敗することがない）。
+    /// 接続は [`connect_and_accept`] でスレッド起動前に確立する。全体の所要時間 `total` の起点
+    /// `started` はサーバースレッド（`serve_connection`）の起動より前に取る: サーバーの受信待ち
+    /// （`WritebackTimeouts::recv`、1 フレームごとに `timeout`）の区間はすべて `started` 以後に収まるため、client
+    /// 側の遅延でサーバーの受信待ちがタイムアウトする状況では必ず `total >= timeout` となり、
+    /// 本テスト自身の判定でも失敗扱いになる（サーバーが検証対象と無関係な理由で先に
+    /// 失敗することがない）。
     #[test]
     fn repair5_all_acks_arrive_within_timeout_default_batch_64() {
         let timeout = response_timeout();
@@ -556,7 +554,7 @@ mod unix {
                 let receipt = client
                     .recv_ack(timeout)
                     .expect("recv_ack must succeed within the timeout");
-                // IO-1・IO-2・TASK-15.1（#85）: Write に対する ACK は通常 ACK
+                // IO-1・IO-2・TASK-15.1: Write に対する ACK は通常 ACK
                 // （`AckReceipt::Write`）でなければならない。種別は判別フィールド
                 // ではなくバリアントで表現されるため、バリアントで確かめる。
                 let AckReceipt::Write(write_ack) = receipt else {
@@ -678,7 +676,7 @@ mod unix {
                     "round-trip for id {id} took {round_elapsed:?}, which must be under the {:?} timeout",
                     timeout.as_duration()
                 );
-                // IO-1・IO-2・TASK-15.1（#85）: 上と同じく、通常 ACK
+                // IO-1・IO-2・TASK-15.1: 上と同じく、通常 ACK
                 // （`AckReceipt::Write`）であることをバリアントで確かめる。
                 let AckReceipt::Write(write_ack) = receipt else {
                     panic!("expected a Write ack (FrameKind::Ack) for id {id}, got {receipt:?}");
@@ -748,30 +746,29 @@ mod unix {
         body: Vec<u8>,
     }
 
-    /// PoC-8 の BREAK-1（ACK 未送信）をテスト内で再現するスタブ用サーバー（REPAIR-3: 実装済みを
-    /// 装わない。本番の `serve_connection` には「ACK を送らない」切り替え口を追加しない。あくまで
-    /// テストローカルの代用実装）。
+    /// PoC-8 の BREAK-1（ACK 未送信）をテスト内で再現するスタブ用サーバー（REPAIR-3: 実装済みを装わない。
+    /// 本番の `serve_connection` には「ACK を送らない」切り替え口が無く、テストローカルの代用実装）。
     ///
     /// `expected_count` 件のフレームを受信・検証するだけで、
-    /// [`fandhe_container_io::transport::FrameSender::send_frame`] を一度も呼ばない。これにより
-    /// 「リクエストは届いたが ACK が返らなかった」ことを「リクエスト自体が届かなかった」ことと区別できる。
+    /// [`fandhe_container_io::transport::FrameSender::send_frame`] を一度も呼ばない。
+    /// これにより「リクエストは届いたが ACK が返らなかった」ことを「リクエスト自体が届かなかった」
+    /// ことと区別できる。
     ///
-    /// `connection` は呼び出し元が [`connect_and_accept`] で accept 済みのものを受け取り、呼び出し元は
-    /// client スレッドの準備段階（全件の送信）の完了通知を受け取った**後に**本関数を呼ぶ。したがって
-    /// `recv_frame(timeout)` を始める時点で `expected_count` 件のフレームはすでにソケットのバッファに
-    /// 届いており、各受信は即座に返る（client が先に接続を閉じても、バッファ済みのデータは EOF より前に
-    /// 読める）。サーバー側の受信待ちを準備段階と並行に走らせると、client の起動・送信が `timeout` 以上
-    /// 遅れた場合（準備段階の予算 `REQUEST_COUNT * timeout + HANG_GUARD_GRACE` の範囲内でも）サーバーが
-    /// 先にタイムアウトし、ACK 未送信の検証と無関係にテストが失敗し得る。
+    /// `connection` は呼び出し元が [`connect_and_accept`] で accept 済みのものを受け取り、呼び出し元は client
+    /// スレッドの準備段階（全件の送信）の完了通知を受け取った**後に**本関数を呼ぶ。そのため
+    /// `recv_frame(timeout)` を始める時点で `expected_count` 件のフレームはすでにソケットのバッファに届いており、
+    /// 各受信は即座に返る（client が先に接続を閉じても、バッファ済みのデータは EOF より前に読める）。
+    /// 受信待ちを準備段階と並行に走らせると、client の起動・送信が `timeout` 以上遅れたとき（準備段階の予算
+    /// `REQUEST_COUNT * timeout + HANG_GUARD_GRACE` の範囲内でも）サーバーが先にタイムアウトし、ACK
+    /// 未送信の検証と無関係にテストが失敗し得る。
     ///
-    /// `done_rx` で呼び出し元（テスト本体）からの完了通知を待ってから `connection` を drop する
-    /// （受信後にさらに `recv_frame(timeout)` を回すと、サーバーとクライアントのタイムアウトがほぼ同時刻に
-    /// 競合しアサーションが不安定になるため、受信後は完了通知待ちに専念する）。待ちは `recv()`（無期限）で
-    /// 行う: `done_tx` は呼び出し元スレッドのスタック上にあり、呼び出し元がどの経路（正常終了・panic・
-    /// watchdog 発火）で終わっても unwind で drop されるため、通知が送られないまま呼び出し元が終了すれば
-    /// `recv()` は即座に `Err` を返す。本スレッドは critical path 上になく、呼び出し元は watchdog 通過後
-    /// にしか join しないため、無期限の `recv()` でも「無限に待たない」という受け入れ条件
-    /// （本ファイル冒頭 `//!`）には抵触しない。
+    /// 受信後は `done_rx` で呼び出し元の完了通知を待ってから `connection` を drop する（さらに
+    /// `recv_frame(timeout)` を回すと、サーバーとクライアントのタイムアウトがほぼ同時刻に競合しアサーションが
+    /// 不安定になるため）。待ちは無期限の `recv()` で行う: `done_tx` は呼び出し元スレッドのスタック上にあり、
+    /// どの経路（正常終了・panic・watchdog 発火）で終わっても unwind で drop されるため、
+    /// 通知が送られないまま呼び出し元が終了すれば `recv()` は即座に `Err` を返す。本スレッドは critical path
+    /// 上になく、呼び出し元は watchdog 通過後にしか join しないため、本ファイル冒頭
+    /// `//!` の「無限に待たない」条件には抵触しない。
     fn spawn_silent_server(
         mut connection: UdsConnection<NoopServerObserver>,
         timeout: IoTimeout,
@@ -801,14 +798,12 @@ mod unix {
         })
     }
 
-    /// `handle` の join を最大 `limit` だけ待つ（REPAIR-5: critical path 上に
-    /// 上限なしの `join()` を置かない）。
+    /// `handle` の join を最大 `limit` だけ待つ（REPAIR-5: critical path 上に上限なしの `join()` を置かない）。
     ///
-    /// join() 自体は無期限にブロックするため、別スレッドへ隔離してその結果を
-    /// `recv_timeout(limit)` で待つ。期限内に終わらなければ `None` を返す
-    /// （隔離したスレッドは対象スレッドが終わるまで残るが、テストプロセスの
-    /// 終了とともに回収される）。期限内に終われば `join()` の結果（対象
-    /// スレッドの panic payload を含む）をそのまま返す。
+    /// join() 自体は無期限にブロックするため別スレッドへ隔離し、その結果を `recv_timeout(limit)` で待つ。
+    /// 期限内に終わらなければ `None` を返す（隔離したスレッドは対象スレッドが終わるまで残るが、
+    /// テストプロセスの終了とともに回収される）。期限内に終われば `join()` の結果（対象スレッドの panic
+    /// payload を含む）をそのまま返す。
     fn join_within<T: Send + 'static>(
         handle: std::thread::JoinHandle<T>,
         limit: Duration,
@@ -820,27 +815,25 @@ mod unix {
         join_rx.recv_timeout(limit).ok()
     }
 
-    /// TASK-85.2・REPAIR-5・BREAK-1: ACK を意図的に送信しないサーバー（[`spawn_silent_server`]）に
-    /// 対して送信した場合、クライアントの `recv_ack` がタイムアウトとして検出され
-    /// （[`IoErrorCode::Timeout`]）、以後クライアントが失効（poison）して送受信を拒否することを確かめる。
+    /// TASK-85.2・REPAIR-5・BREAK-1: ACK を意図的に送信しないサーバー（[`spawn_silent_server`]）に対して送信した場合、
+    /// クライアントの `recv_ack` がタイムアウトとして検出され（[`IoErrorCode::Timeout`]）、
+    /// 以後クライアントが失効（poison）して送受信を拒否することを確かめる。
     ///
-    /// 受け入れ条件 2（テスト自体が無限に待たずタイムアウト秒数内で終了すること）の解釈は本ファイル
-    /// 冒頭の `//!` を参照。本テストは main 側で三段の watchdog を持ち、いずれも critical path 上に
-    /// 上限なしの `recv()` / `join()` を置かない（REPAIR-5）:
+    /// 受け入れ条件 2 の解釈は本ファイル冒頭の `//!` を参照。main 側に三段の watchdog を持ち、
+    /// いずれも critical path 上に上限なしの `recv()` / `join()` を置かない（REPAIR-5）:
     ///
     /// 1. 準備段階（3 件の送信。各送信は最大 `timeout` まで掛かり得る）は readiness 通知を
-    ///    `REQUEST_COUNT * timeout + HANG_GUARD_GRACE`（client スレッド起動前の時刻を起点にした
-    ///    絶対期限）まで待つ
+    ///    `REQUEST_COUNT * timeout + HANG_GUARD_GRACE`（client スレッド起動前の時刻を起点にした絶対期限）まで待つ
     /// 2. ACK 待ちへの遷移（readiness 送信から transport の `recv_frame` が `deadline` を確定するまで）は、
     ///    別チャネルの wait_started 通知を準備段階の絶対期限 + `HANG_GUARD_GRACE` まで待つ
-    /// 3. ACK 待ち段階（`recv_ack(timeout)`）は、wait_started の受信時刻を起点に
-    ///    `timeout + HANG_GUARD_GRACE` まで client スレッドの結果を待つ。起点を transport 内の待機開始
-    ///    時点に置くのは、readiness の送信時刻だと `recv_ack` までのスケジューリング遅延が期限を食い潰すため
+    /// 3. ACK 待ち段階（`recv_ack(timeout)`）は、wait_started の受信時刻を起点に `timeout + HANG_GUARD_GRACE`
+    ///    まで client スレッドの結果を待つ。起点を transport 内の待機開始時点に置くのは、
+    ///    readiness の送信時刻だと `recv_ack` までのスケジューリング遅延が期限を食い潰すため
     ///
-    /// サーバー側の待ちはいずれも、それが依存する client 側の工程の完了後に始める: `connect` / `accept` は
-    /// client スレッドの起動前に [`connect_and_accept`] で済ませ、ACK を返さないサーバー
-    /// （[`spawn_silent_server`]）は準備段階の完了通知を受け取った後に起動する。これにより、準備段階の
-    /// 予算内の遅延でサーバーの `accept` / 受信が先にタイムアウトすることがない。
+    /// サーバー側の待ちはいずれも、それが依存する client 側の工程の完了後に始める: `connect` / `accept` は client
+    /// スレッドの起動前に [`connect_and_accept`] で済ませ、ACK を返さないサーバー
+    /// （[`spawn_silent_server`]）は準備段階の完了通知を受け取った後に起動する。これにより、
+    /// 準備段階の予算内の遅延でサーバーの `accept` / 受信が先にタイムアウトすることがない。
     #[test]
     fn repair5_missing_ack_is_detected_as_timeout() {
         let timeout = response_timeout();
@@ -924,20 +917,20 @@ mod unix {
             )
         });
 
-        // hang guard（watchdog）その 1: 準備段階（REQUEST_COUNT 件の送信）の完了通知を、送信分の予算
-        // （各 send は最大 `timeout` まで掛かり得るため `REQUEST_COUNT * timeout`）+ 猶予を上限に待つ
-        // （本関数 doc 参照）。送信分を含めないと、送信が詰まっているだけ（ハングではない）なのに
-        // 「準備段階がハングした」と誤判定し得る。`connect` は client スレッドの起動前に完了済みのため
-        // 予算に含めない。
+        // hang guard（watchdog）その 1: 準備段階（REQUEST_COUNT 件の送信）の完了通知を、
+        // 送信分の予算（各 send は最大 `timeout` まで掛かり得るため `REQUEST_COUNT * timeout`）
+        // + 猶予を上限に待つ（本関数 doc 参照）。送信分を含めないと、送信が詰まっているだけ
+        //   （ハングではない）なのに「準備段階がハングした」と誤判定し得る。`connect` は client
+        //   スレッドの起動前に完了済みのため予算に含めない。
         let ready_budget = timeout.as_duration() * (REQUEST_COUNT as u32) + HANG_GUARD_GRACE;
         let ready_deadline = setup_started + ready_budget;
         if ready_rx
             .recv_timeout(ready_deadline.saturating_duration_since(Instant::now()))
             .is_err()
         {
-            // client スレッドが準備段階中に panic した場合は送信側が drop されて即座にここへ来る。
-            // panic メッセージを伝えるため join 結果を確認するが、join() を直接無期限に呼ぶと送信が
-            // 真にハングしているケースで停止し、REPAIR-5（有限時間でのハング検出）に違反する。
+            // client スレッドが準備段階中に panic した場合は送信側が drop されて即座にここへ来る。panic
+            // メッセージを伝えるため join 結果を確認するが、join() を直接無期限に呼ぶと送信が真に
+            // ハングしているケースで停止し、REPAIR-5（有限時間でのハング検出）に違反するため
             // `join_within` で上限付きにする。
             match join_within(client_thread, HANG_GUARD_GRACE) {
                 Some(Ok(_)) => panic!(
@@ -962,12 +955,11 @@ mod unix {
             spawn_silent_server(connection, timeout, REQUEST_COUNT as usize, done_rx);
 
         // hang guard（watchdog）その 2: readiness から ACK 待ち開始（transport の `recv_frame` が
-        // `deadline` を確定した時点）までの遷移を上限付きで待つ。この区間はブロッキング処理を含まない
-        // が、critical path 上に上限なしの recv() を置かないため期限を設ける。期限は準備段階と同じ
-        // 絶対期限 `ready_deadline` に `HANG_GUARD_GRACE` を足した時刻とし、readiness の受信時刻を
-        // 起点にしない: 準備段階が早く終わった分の予算をこの区間へ回し、区間内のスケジューリング遅延
-        // だけで誤ってハングと判定しないようにする。readiness は `ready_deadline` 前に届いているため、
-        // この区間には最低でも `HANG_GUARD_GRACE` が残る。
+        // `deadline` を確定した時点）までの遷移を上限付きで待つ。期限は準備段階と同じ絶対期限
+        // `ready_deadline` に `HANG_GUARD_GRACE` を足した時刻とし、readiness の受信時刻を起点にしない
+        // （準備段階が早く終わった分の予算をこの区間へ回し、区間内のスケジューリング遅延だけで
+        // 誤ってハングと判定しないため。readiness は `ready_deadline` 前に届くので最低でも
+        // `HANG_GUARD_GRACE` が残る）。
         let wait_started_deadline = ready_deadline + HANG_GUARD_GRACE;
         if wait_started_rx
             .recv_timeout(wait_started_deadline.saturating_duration_since(Instant::now()))
@@ -998,11 +990,11 @@ mod unix {
         // hang guard（watchdog）その 3: client_thread の結果を上限付きで待つ（REPAIR-5・本ファイル冒頭
         // `//!` の受け入れ条件 2 の解釈）。
         //
-        // 期限は `ack_wait_started + timeout + HANG_GUARD_GRACE`。transport の `deadline`
-        // （≦ `ack_wait_started + timeout`）を過ぎても結果が返らないこと、すなわち ACK 未送信を検出できずに
-        // 待ち続けていることを `HANG_GUARD_GRACE` 以内に検出する。起点は実際の待機開始以後に揃えてあるため
-        // `recv_ack` 呼び出し前の遅延を吸収する追加猶予は不要で、期限は下記の `elapsed` 上限判定
-        // （`timeout + HANG_GUARD_GRACE`）と同じ幅になる。
+        // 期限は `ack_wait_started + timeout + HANG_GUARD_GRACE`。transport の `deadline`（≦
+        // `ack_wait_started + timeout`）を過ぎても結果が返らない、すなわち ACK
+        // 未送信を検出できずに待ち続けていることを `HANG_GUARD_GRACE` 以内に検出する。
+        // 起点は実際の待機開始以後に揃えてあるため追加猶予は不要で、下記の `elapsed`
+        // 上限判定（`timeout + HANG_GUARD_GRACE`）と同じ幅になる。
         let watchdog_budget = timeout.as_duration() + HANG_GUARD_GRACE;
         let watchdog_deadline = ack_wait_started + watchdog_budget;
         let client_result = join_within(
@@ -1055,14 +1047,14 @@ mod unix {
         assert_eq!(send_after_poison_code, IoErrorCode::Unavailable);
         assert_eq!(ack_metrics_after_second_call.rejected_poisoned_count(), 1);
 
-        // サーバー側: 完了を通知して受信内容を回収する（サーバーは準備段階の完了後に起動し、バッファ済みの
-        // REQUEST_COUNT 件を読むだけなので、client の ACK 待ち（`timeout` 秒）の間に受信を終えているはず。
-        // 通知が既に受理不能でも送信失敗は無視する ― その場合サーバースレッドは受信の失敗で既に終了している）。
+        // サーバー側: 完了を通知して受信内容を回収する（サーバーは準備段階の完了後に起動し、
+        // バッファ済みの REQUEST_COUNT 件を読むだけなので、client の ACK 待ち（`timeout`
+        // 秒）の間に受信を終えているはず。通知が既に受理不能でも送信失敗は無視する
+        // ― その場合サーバースレッドは受信の失敗で既に終了している）。
         //
-        // `done_tx.send(())` はサーバースレッドが `done_rx.recv()` へ実際に到達したことまでは保証しない。
-        // 受信処理側が停止していれば、`server_thread.join()` を直接無期限に呼ぶと watchdog 通過後でも
-        // CI をハングさせ得る（REPAIR-5 違反）。client スレッドの watchdog と同じく `join_within` で
-        // `HANG_GUARD_GRACE` を上限に待つ。
+        // `done_tx.send(())` はサーバースレッドが `done_rx.recv()` へ到達したことまでは保証しない。
+        // `server_thread.join()` を直接無期限に呼ぶと CI をハングさせ得る（REPAIR-5 違反）ため、
+        // client スレッドの watchdog と同じく `join_within` で `HANG_GUARD_GRACE` を上限に待つ。
         let _ = done_tx.send(());
         let received = match join_within(server_thread, HANG_GUARD_GRACE) {
             Some(join_result) => join_result.expect("silent server thread must not panic"),

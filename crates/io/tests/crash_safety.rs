@@ -1,52 +1,46 @@
 //! SIGKILL 耐性テスト（IO-3・TASK-18）の結合試験とハーネス（TASK-18.1.1・TASK-18.1.2）。
 //!
-//! `tests/bin/crash_test_server.rs`（専用 feature `crash-test-server` でのみビルドされる
-//! テスト用サーバー）を子プロセスとして起動し、SIGKILL で強制終了できることを確かめる。
-//! クライアント側の ACK 観測・kill 位置の制御（`unix::KillPoint`）・有効 / 無効試行の判定
-//! （`trial` モジュール）・有効試行を集める試行ループも持つ。
-//! 判定ロジックは OS 非依存の `trial` に置き 3 OS でユニットテストする。
+//! `tests/bin/crash_test_server.rs`（専用 feature `crash-test-server` でのみビルドされるテスト用サーバー）を
+//! 子プロセスとして起動し、SIGKILL で強制終了できることを確かめる。クライアント側の ACK 観測・kill
+//! 位置の制御（`unix::KillPoint`）・有効 / 無効試行の判定（`trial` モジュール）・有効試行を集める試行ループも
+//! 持つ。判定ロジックは OS 非依存の `trial` に置き 3 OS でユニットテストする。
 //!
 //! TASK-18.2 の損失計測（kill 後に `data.bin` を読んで seq 0..n と照合）と対照ケースも持つ。
+//! 保証範囲はいずれも「SIGKILL 後に、FLUSH ACK 済みデータが OS 経由の再読込で欠落・重複なく見えること」までで、
+//! 再読込はページキャッシュ経由のため電源断・カーネルクラッシュ後の媒体上の永続化（IO-2 の fsync
+//! 等価の保証）は検証しない。
 //! - フラッシュ済み（`io3_flushed_data_survives_10_valid_sigkills`）: 有効 10/10 で損失 0 を検証する。
-//!   保証範囲は「プロセス強制終了（SIGKILL）後に、FLUSH ACK 済みデータが OS 経由の再読込で
-//!   欠落・重複なく見えること」に限る。再読込はページキャッシュ経由のため、電源断・カーネル
-//!   クラッシュ後の媒体上の永続化（IO-2 の fsync 等価の保証）はこの試験では検証しない。
-//! - 未フラッシュ対照: 製品の `AppendFileSink` は通常 ACK を `write()` 後に返し、
-//!   SIGKILL ではページキャッシュが残るため、未フラッシュでも損失 0 で対照にならない。
-//!   そこで `persist` まで書き込みをメモリに保持する試験専用 sink（`crash_test_server --sink
-//!   deferred`。製品コードには入らない）を相手役にし、2 ケースの対を作る。
-//!   `io3_deferred_sink_unflushed_loses_all_acked_data_in_10_valid_sigkills` は通常 ACK 30 件の
-//!   直後に kill して全件欠落（損失 300）を、`io3_deferred_sink_flushed_keeps_all_data_in_10_valid_sigkills`
-//!   は FLUSH ACK の直後に kill して損失 0 を検証する。示せる範囲は「FLUSH ACK が `persist` 成功の
-//!   後にだけ返ること」と「計測が損失を検出できること」までで、媒体への永続化（IO-2）は対象外。
+//! - 未フラッシュ対照: 製品の `AppendFileSink` は通常 ACK を `write()` 後に返し、SIGKILL ではページキャッシュが
+//!   残るため未フラッシュでも損失 0 で対照にならない。そこで `persist` まで書き込みをメモリに
+//!   保持する試験専用 sink（`crash_test_server --sink deferred`。製品コードには入らない）を相手役にし、
+//!   `io3_deferred_sink_unflushed_loses_all_acked_data_in_10_valid_sigkills`（通常 ACK 30 件の直後に kill して全件欠落＝損失
+//!   300）と `io3_deferred_sink_flushed_keeps_all_data_in_10_valid_sigkills`（FLUSH ACK の直後に kill して損失 0）の対にする。
+//!   示せるのは「FLUSH ACK が `persist` 成功の後にだけ返ること」と「計測が損失を検出できること」まで。
+//! - 複数ファイルと新設ディレクトリ（IO-3）: `io3_file_ops_flushed_files_and_new_dirs_survive_10_valid_sigkills` は
+//!   `crash_test_server --sink file-ops`（製品の `serve_file_connection`。Create・WriteFile・Close）へ本番の `UdsClientConnection` +
+//!   `PipelineClient` の型つき API で 4 ファイル（新設の多段ディレクトリ配下を含む）を書き、FLUSH ACK の直後に
+//!   SIGKILL して損失 0 を検証する。このモードには未フラッシュの対照を置かない（製品の経路は
+//!   `write()` の後に Ack を返し、SIGKILL ではページキャッシュが残るため損失 0 になる。`serve_file_connection` に
+//!   sink を差し込む口も無い）。
 //!
-//! 複数ファイルと新設ディレクトリ（IO-3）: `io3_file_ops_flushed_files_and_new_dirs_survive_10_valid_sigkills`
-//! は、`crash_test_server --sink file-ops`（製品の `serve_file_connection`。Create・WriteFile・Close）
-//! へ本番の `UdsClientConnection` + `PipelineClient` の型つき API で 4 ファイル（新設の多段
-//! ディレクトリ配下を含む）を書き、FLUSH ACK の直後に SIGKILL して、再読込で全ファイルと
-//! ディレクトリと内容が欠落も重複もなく見えること（損失 0）を検証する。保証範囲は上のフラッシュ済み
-//! ケースと同じく SIGKILL 後の可視性までで、媒体への永続化（IO-2 の電源断）は対象外。
-//! このモードには未フラッシュの対照を置かない（製品の経路は `write()` の後に Ack を返し、SIGKILL
-//! ではページキャッシュが残るため損失 0 になる。`serve_file_connection` に sink を差し込む口も無い）。
+//! 件数の可視化: 環境変数 `FANDHE_CONTAINER_CRASH_SUMMARY_DIR` に既存の実ディレクトリを渡すと、各ケースの
+//! `crash_summary` 行を `<dir>/<case>.json` へ排他作成（0600）で書く（未設定なら書かない。
+//! 空・symlink・不在は失敗）。CI の `platform-ci` はこれを `scripts/check-crash-summary.sh`
+//! （`make crash-summary-check`）で検証し `GITHUB_STEP_SUMMARY` に表を出す。同じディレクトリでの再実行は
+//! 排他作成のため失敗するので、毎回新規ディレクトリを使う。
 //!
-//! 件数の可視化: 環境変数 `FANDHE_CONTAINER_CRASH_SUMMARY_DIR` に既存の実ディレクトリを
-//! 渡すと、各ケースの `crash_summary` 行を `<dir>/<case>.json` へ排他作成（0600）で書く
-//! （未設定なら書かない。空・symlink・不在は失敗）。CI の `platform-ci` はこれを
-//! `scripts/check-crash-summary.sh`（`make crash-summary-check`）で検証し `GITHUB_STEP_SUMMARY` に表を出す。
-//! 同じディレクトリでの再実行は排他作成のため失敗するので、毎回新規ディレクトリを使う。
-//!
-//! CI 回帰には組み込み済み: `platform-ci`（PR は ubuntu・main は 3 OS）と `rust-ci`（`--all-features`）で
-//! 実行し、実機前提テストとしては分離しない。`platform-ci` は存在確認ステップで無言除外を検出する。
+//! CI 回帰には組み込み済み: `platform-ci`（PR は ubuntu・main は 3 OS）と `rust-ci`（`--all-features`）で実行し、
+//! 実機前提テストとしては分離しない。`platform-ci` は存在確認ステップで無言除外を検出する。
 //!
 //! 未実装（TASK-18 の人間担当）: 実測結果レポートと対照としての妥当性の判断。
-//! ここの小さい目標数の結合試験（`io3_harness_*`）は試行ループの挙動だけを確かめる（REPAIR-3）。
-//! Windows など UDS 未対応 OS では、未対応終了コード 5 を返すことだけを確かめる。
+//! ここの小さい目標数の結合試験（`io3_harness_*`）は試行ループの挙動だけを確かめる（REPAIR-3）。Windows など UDS
+//! 未対応 OS では、未対応終了コード 5 を返すことだけを確かめる。
 
 // kill 後の回収を期限つきにする共有補助（REPAIR-5）。unix・other の両 mod から使う。
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 
-// 残骸・PID 再利用と衝突しない排他作成（既存のパスは消さず連番を進める。REPAIR-12・#3435）。
+// 残骸・PID 再利用と衝突しない排他作成（既存のパスは消さず連番を進める。REPAIR-12）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "crash_safety/client_end.rs"]
 mod client_end;
@@ -88,9 +82,9 @@ mod unix {
     enum SinkChoice {
         /// 製品の `AppendFileSink`（通常 ACK は `write()` 後に返る。既定）。
         Product,
-        /// 試験専用の `DeferredPersistSink`（`persist` までファイルへ書かない。#1832）。
+        /// 試験専用の `DeferredPersistSink`（`persist` までファイルへ書かない）。
         Deferred,
-        /// 製品のファイル操作モード（`serve_file_connection`。複数ファイル・新設ディレクトリ。#3167）。
+        /// 製品のファイル操作モード（`serve_file_connection`。複数ファイル・新設ディレクトリ）。
         FileOps,
     }
 
@@ -128,7 +122,7 @@ mod unix {
             // 並行テスト・複数試行で同じ tag が重なっても衝突しないよう連番を足す
             static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // 残骸・PID 再利用との衝突を避ける排他作成（REPAIR-12・#3435）。sun_path のため接頭辞は短く保つ。
+            // 残骸・PID 再利用との衝突を避ける排他作成（REPAIR-12）。sun_path のため接頭辞は短く保つ。
             let dir = super::exclusive_dir::create(&format!("fcio-cs-{tag}-{n}"))
                 .expect("must be able to create a temp dir");
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
@@ -261,7 +255,7 @@ mod unix {
         /// サーバーが接続を閉じるため、無効試行として分類される。
         AfterFlushAck { writes: u64 },
         /// ファイル操作モード: 4 ファイル（新設ディレクトリ配下を含む）へ Create・WriteFile・Close を
-        /// 送り、Flush を送って、全要求の ACK と FLUSH ACK を観測した直後に kill する（#3167）。
+        /// 送り、Flush を送って、全要求の ACK と FLUSH ACK を観測した直後に kill する。
         AfterFileFlushAck,
         /// 何も送らずに切断し、サーバーが自然終了した後に kill する（サーバー早期終了の
         /// 無効試行の再現用。除外ロジックの検証専用）。
@@ -483,7 +477,7 @@ mod unix {
         obs
     }
 
-    /// 共有ルート配下の `FILE_PATHS` を上限付きで読み、seq 0..`FILE_RECORDS` と照合する（#3167）。
+    /// 共有ルート配下の `FILE_PATHS` を上限付きで読み、seq 0..`FILE_RECORDS` と照合する。
     /// 祖先ディレクトリと葉は `symlink_metadata` で実体を確かめ、symlink は辿らない。
     /// 無い・実体でないファイルは「そのファイルの記録すべてを損失」として扱う
     /// （FLUSH ACK の後で消えたことこそ検出したい損失）。その他の I/O エラーは `ReadFailed`。
@@ -664,7 +658,7 @@ mod unix {
         }
     }
 
-    /// 件数サマリーの出力先ディレクトリを指す環境変数（IO-3・REPAIR-4・#1833）。
+    /// 件数サマリーの出力先ディレクトリを指す環境変数（IO-3・REPAIR-4）。
     /// 設定時は各ケースの `crash_summary` 行を `<dir>/<case>.json` へ排他作成で書く。
     /// CI の `platform-ci`「結合試験の実行」ステップだけが設定し、`scripts/check-crash-summary.sh`
     /// （`make crash-summary-check`）が検証して `GITHUB_STEP_SUMMARY` へ表を出す。
@@ -886,7 +880,7 @@ mod unix {
     }
 
     /// IO-3・TASK-18.1.2: 試行ループが有効試行を目標数（ここでは 2）まで集める。
-    /// 本番の目標（有効 10・上限 30）は #95 の対照ケースで使う。
+    /// 本番の目標（有効 10・上限 30）は対照ケースで使う。
     #[test]
     fn io3_harness_collects_valid_trials_until_target() {
         let (ledger, summary) =
@@ -955,10 +949,10 @@ mod unix {
         }
     }
 
-    /// IO-3・IO-2・#1832: 未フラッシュ対照。`persist` まで書き込みをメモリに保持する試験専用 sink
+    /// IO-3・IO-2: 未フラッシュ対照。`persist` まで書き込みをメモリに保持する試験専用 sink
     /// （`--sink deferred`）に 30 件を書き、通常 ACK を 30 件観測した直後（Flush なし。`persist` は
     /// 一度も呼ばれない）に SIGKILL する試行を有効 10 回集め、全試行で「ACK 済み 30 件がすべて
-    /// 欠落する」ことをアサートする。spec の PoC の「ACK 済みで未書き込み」の状態を再現し、
+    /// 欠落する」ことをアサートする。「ACK 済みで未書き込み」の状態を再現し、
     /// 計測の仕組み（ディスク照合）が損失を検出できることを示す。`deferred_flushed` と対にして読む。
     ///
     /// 製品の `AppendFileSink` は通常 ACK を `write()` 後に返し、SIGKILL ではページキャッシュが
@@ -996,7 +990,7 @@ mod unix {
         assert_eq!(loss.unexact_trials, 10);
     }
 
-    /// IO-3・IO-2・#1832: フラッシュ済み側の対。同じ試験専用 sink で 30 件を書いて Flush し、
+    /// IO-3・IO-2: フラッシュ済み側の対。同じ試験専用 sink で 30 件を書いて Flush し、
     /// FLUSH ACK を観測した直後に SIGKILL する。FLUSH ACK は `persist` 成功の後にだけ返るため、
     /// 全試行で 30 件が欠落・重複なく並ぶ（損失 0）。`persist` が抜けた、または FLUSH ACK が
     /// `persist` 成功より先に返る実装はここで落ちる。保証範囲は SIGKILL 後の可視性までで、
@@ -1054,7 +1048,7 @@ mod unix {
         }
     }
 
-    /// IO-3・#3167: ファイル操作モード（複数ファイル・新設ディレクトリ）のフラッシュ済みケース。
+    /// IO-3: ファイル操作モード（複数ファイル・新設ディレクトリ）のフラッシュ済みケース。
     /// 本番の `UdsClientConnection` + `PipelineClient` の型つき API で 4 ファイル（`n0`・`n0/d`・`n1` を
     /// 新設）に Create・WriteFile × 5・Close を送って Flush し、全 28 要求の ACK と FLUSH ACK を観測した
     /// 直後に SIGKILL する試行を有効 10 回集め、全試行で 20 件が欠落・重複なくディスクから再読込できる
@@ -1117,7 +1111,7 @@ mod unix {
         }
     }
 
-    /// IO-3・#3167: ファイル操作モードの 1 試行が `persist_support` で分類される（ハーネスの経路確認）。
+    /// IO-3: ファイル操作モードの 1 試行が `persist_support` で分類される（ハーネスの経路確認）。
     /// 対応環境では有効（28 件の ACK + FLUSH ACK）でディスク照合が完全一致、非対応環境では
     /// FLUSH ACK の経路で無効になる。
     #[test]
@@ -1146,7 +1140,7 @@ mod unix {
         }
     }
 
-    /// IO-3・REPAIR-12・#3167: ファイル操作モードのディスク照合は、無いファイル・無いディレクトリ・
+    /// IO-3・REPAIR-12: ファイル操作モードのディスク照合は、無いファイル・無いディレクトリ・
     /// symlink を損失として検出し、全部そろっていれば完全一致になる（陽性対照）。
     #[test]
     fn observe_files_disk_detects_missing_files_dirs_and_symlinks() {
@@ -1218,7 +1212,7 @@ mod unix {
         }
     }
 
-    /// IO-3・REPAIR-4・REPAIR-12・#1833: サマリー行は全項目を含み、具体値で照合できる 1 行になる。
+    /// IO-3・REPAIR-4・REPAIR-12: サマリー行は全項目を含み、具体値で照合できる 1 行になる。
     #[test]
     fn case_summary_line_contains_all_fields_in_one_line() {
         let ledger = TrialLedger::new(10, 30);
@@ -1230,7 +1224,7 @@ mod unix {
         assert!(!line.contains('\n'));
     }
 
-    /// IO-3・REPAIR-12・#1833: 排他作成で書け、内容は行 + 改行。同名の 2 回目は AlreadyExists で失敗する。
+    /// IO-3・REPAIR-12: 排他作成で書け、内容は行 + 改行。同名の 2 回目は AlreadyExists で失敗する。
     #[test]
     fn write_case_summary_file_is_exclusive_and_newline_terminated() {
         let dir = TempDir::new("sumx");
@@ -1244,7 +1238,7 @@ mod unix {
         assert_eq!(body, "{\"a\":1}\n");
     }
 
-    /// IO-3・REPAIR-12・#1833: 出力先が symlink・通常ファイル・不在なら書かずに失敗する（fail-closed）。
+    /// IO-3・REPAIR-12: 出力先が symlink・通常ファイル・不在なら書かずに失敗する（fail-closed）。
     #[test]
     fn write_case_summary_file_rejects_bad_dirs() {
         let dir = TempDir::new("sumb");

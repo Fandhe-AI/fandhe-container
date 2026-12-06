@@ -1,37 +1,31 @@
-//! 実ファイルへの書き込み失敗で、失敗したバッチの部分レコードが ACK されない
-//! ことの試験（TASK-14 追補・#1829・IO-4・REPAIR-6。関連 IO-1・REPAIR-12）。
+//! 実ファイルへの書き込み失敗で、失敗したバッチの部分レコードが ACK されないことの試験（TASK-14
+//! 追補・IO-4・REPAIR-6。関連 IO-1・REPAIR-12）。
 //!
 //! # 用語
 //!
-//! - 失敗バッチ: `BatchSink::write_batch` が `Err` を返したバッチ。`writeback.rs`
-//!   の D6 により ACK を 1 件も返さない。
+//! - 失敗バッチ: `BatchSink::write_batch` が `Err` を返したバッチ。`writeback.rs` の D6 により ACK を 1 件も返さない。
 //! - ACK 済み: クライアントが `recv_ack` で受け取った送信順の先頭からの件数。
 //! - 部分レコード: 失敗バッチの途中まで書かれた、ファイル末尾の不完全なレコード。
 //!   D5・D6 は「ACK 前の書き込みは書かれたかどうか不定」とだけ約束する。
 //!
 //! # 失敗の注入方法
 //!
-//! 既存の試験は偽 sink（単体）と persist 失敗（結合）だけで、実ファイルを書く
-//! `AppendFileSink` の write 失敗は未検証だった。本ファイルは次の 3 通りで補う。
+//! 実ファイルを書く `AppendFileSink` の write 失敗を次の 3 通りで確かめる。
 //!
-//! - 実エラー ENOSPC（Linux 限定）: `/dev/full` を書き込みモードで開いて渡し、
-//!   本番の写像 `StorageFull` → `ResourceExhausted` を実 I/O エラーで通す。
-//!   `cfg(target_os = "linux")` でコンパイル対象を分けており、skip ではない。
-//! - 実エラー（3 OS）: 読み取り専用で開いたファイルを渡す。`AppendFileSink::new`
-//!   の「書き込みモードで開く」前提をあえて破る注入で、その他のエラーが
-//!   `Internal` に写ることを確認する。
-//! - 部分書き込み: 試験側の `PartialWriteSink` が、完全なレコード数件と途中で
-//!   切れたレコードを実ファイルへ追記してから `Err` を返す。
+//! - 実エラー ENOSPC（Linux 限定）: `/dev/full` を書き込みモードで開いて渡し、本番の写像 `StorageFull` →
+//!   `ResourceExhausted` を実 I/O エラーで通す。`cfg(target_os = "linux")` でコンパイル対象を分けており、skip ではない。
+//! - 実エラー（3 OS）: 読み取り専用で開いたファイルを渡す。`AppendFileSink::new` の「書き込みモードで開く」
+//!   前提をあえて破る注入で、その他のエラーが `Internal` に写ることを確認する。
+//! - 部分書き込み: 試験側の `PartialWriteSink` が、完全なレコード数件と途中で切れたレコードを実ファイルへ
+//!   追記してから `Err` を返す。
 //!
-//! `AppendFileSink` の書き込み先を総称にすれば短い書き込み（`write` が要求より
-//! 少ないバイト数を返す）も注入できるが、公開型のシグネチャ変更になり、試験の
-//! ためだけに本番の型を一般化する価値が低いため採らない。したがって短い書き込みを
-//! `AppendFileSink` の内側で実際に発生させる経路は本ファイルの対象外である
-//! （`PartialWriteSink` は結果として残るファイル状態を模す）。
+//! `AppendFileSink` の書き込み先を総称にすれば短い書き込み（`write` が要求より少ないバイト数を返す）も
+//! 注入できるが、公開型のシグネチャ変更になり、試験のためだけに本番の型を一般化する価値が
+//! 低いため採らない。したがって短い書き込みを `AppendFileSink` の内側で実際に発生させる経路は
+//! 本ファイルの対象外である（`PartialWriteSink` は結果として残るファイル状態を模す）。
 //!
-//! 待ちはすべて期限つき（`harness::join_within`・`harness::timeout`。REPAIR-5）で、
-//! `sleep` は使わない。エラーメッセージにデータの中身・パスを含めないこと
-//! （security.md）も W3・W4 で照合する。
+//! 待ちはすべて期限つき（`harness::join_within`・`harness::timeout`。REPAIR-5）で、`sleep` は使わない。
+//! エラーメッセージにデータの中身・パスを含めないこと（security.md）も W3・W4 で照合する。
 
 use std::fs::OpenOptions;
 use std::io::Write;

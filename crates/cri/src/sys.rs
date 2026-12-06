@@ -77,10 +77,10 @@ const ACL_TYPE_EXTENDED: u32 = 0x0000_0100;
 /// `ACL_FIRST_ENTRY`（`sys/acl.h`）。
 #[cfg(target_os = "macos")]
 const ACL_FIRST_ENTRY: i32 = 0;
-/// `ENOENT`（`sys/errno.h`。`acl_get_link_np` が「ACL 無し」で返す）。
+/// `ENOENT`（`sys/errno.h`。`acl_get_link_np` が「ACL 無し」と「パスが無い」の両方で返す）。
 #[cfg(target_os = "macos")]
 const ENOENT: i32 = 2;
-/// `EINVAL`（`sys/errno.h`。`acl_get_entry` が「エントリ無し」で返す）。
+/// `EINVAL`（`sys/errno.h`。`acl_get_entry` が空の ACL・不正な引数で返す。区別できないため「ACL あり」に倒す）。
 #[cfg(target_os = "macos")]
 const EINVAL: i32 = 22;
 
@@ -209,8 +209,13 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> Result<u32, ()> {
 /// `path` に拡張 ACL が付いているかを返す（最終要素が symlink でも辿らない。macOS 限定）。
 ///
 /// 付いていなければ `Ok(false)`。mode bits を迂回して他ユーザーへ変更権限を与えうる ACL の検出に使う
-/// （PLUG-12・SEC-1。core の `state_store` の `reject_extended_acl` と同じ方式。core 側は非公開のため複製）。
-/// 判定不能（NUL を含む・errno が ENOENT / EINVAL 以外）は `Err(())`で、呼び出し側は拒否する（fail-closed）。
+/// （PLUG-12・SEC-1・SEC-4。判定は core の `sys/macos.rs` の `has_extended_acl` と同じ〔#2373〕。core 側は
+/// `pub(crate)` で、共有すると core に公開 API が増えるため複製）。
+/// - `acl_get_link_np` が `NULL` + `ENOENT`: 「ACL 無し」と「パスが無い」の両方で返るため、`symlink_metadata` で
+///   存在を確かめ直す。無ければ `Err(())`
+/// - ACL の実体が返った後の曖昧な結果は「ACL あり」（`acl_entry_result`）
+/// - 判定不能（NUL を含む・その他の errno）は `Err(())` で、呼び出し側は拒否する（fail-closed）
+///
 /// Linux・Windows は mode bits と所有者で判定するため対象外（このシンボル自体を持たない）。
 #[cfg(target_os = "macos")]
 pub(crate) fn has_extended_acl(path: &std::path::Path) -> Result<bool, ()> {
@@ -219,10 +224,12 @@ pub(crate) fn has_extended_acl(path: &std::path::Path) -> Result<bool, ()> {
     // SAFETY: `c_path` は NUL 終端で、この呼び出しの間生存する。第 2 引数は定義済みの定数。
     let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
-        return match std::io::Error::last_os_error().raw_os_error() {
-            Some(ENOENT) => Ok(false),
-            _ => Err(()),
-        };
+        if std::io::Error::last_os_error().raw_os_error() != Some(ENOENT) {
+            return Err(());
+        }
+        return std::fs::symlink_metadata(path)
+            .map(|_| false)
+            .map_err(|_| ());
     }
     let mut entry: *mut std::ffi::c_void = std::ptr::null_mut();
     // SAFETY: `acl` は直前に得た非 NULL の `acl_t`（未解放）、`entry` は有効な書き込み先。
@@ -231,13 +238,21 @@ pub(crate) fn has_extended_acl(path: &std::path::Path) -> Result<bool, ()> {
     // SAFETY: `acl` は `acl_get_link_np` が返した非 NULL の `acl_t` で他に所有者がいない。ここで 1 回だけ
     // 解放し以後使わない（リーク防止）。`entry` は `acl` の内部を指すため解放後は参照しない。
     let _ = unsafe { acl_free(acl) };
-    if rc == 0 {
-        Ok(!entry.is_null())
-    } else if errno == Some(EINVAL) {
-        // 先頭エントリが無い（空の ACL）。
-        Ok(false)
-    } else {
-        Err(())
+    acl_entry_result(rc, errno)
+}
+
+/// `acl_get_link_np` が非 NULL を返した後の `acl_get_entry` の判定（SEC-4。core の `acl_entry_result` と同じ）。
+///
+/// ACL の実体がある以上「ACL あり」を既定とし、許可側（`Ok(false)`）へは倒さない（fail-closed）。
+/// - `rc == 0` は、エントリが NULL でも `Ok(true)`
+/// - `EINVAL` は空の ACL と不正な引数の両方で返り区別できないため `Ok(true)`。APFS は空の ACL を保持せず
+///   `acl_get_link_np` が `NULL` + `ENOENT` を返すため、実際の空の ACL はここへ来ない
+/// - errno が無い・0・その他は `Err(())`
+#[cfg(target_os = "macos")]
+fn acl_entry_result(rc: i32, errno: Option<i32>) -> Result<bool, ()> {
+    match (rc, errno) {
+        (0, _) | (_, Some(EINVAL)) => Ok(true),
+        _ => Err(()),
     }
 }
 
@@ -292,6 +307,41 @@ mod replace_std_tests {
     fn replace_std_refuses_same_fd_number() {
         let stdin = std::io::stdin();
         assert_eq!(replace_std(StdSlot::Stdin, stdin.as_fd()), Err(()));
+    }
+}
+
+/// ACL 判定の試験（SEC-4・PLUG-12・#5202。core の #2373 と同じ判定であることを具体値で照合する）。
+#[cfg(all(test, target_os = "macos"))]
+mod acl_tests {
+    use super::{EINVAL, acl_entry_result, has_extended_acl};
+
+    #[test]
+    fn sec4_5202_ambiguous_acl_entry_is_treated_as_present() {
+        // 空の ACL と不正な引数を区別できない EINVAL は「ACL あり」。
+        assert_eq!(acl_entry_result(-1, Some(EINVAL)), Ok(true));
+        // 成功（エントリが NULL の場合も含む）は「ACL あり」。古い errno に引きずられない。
+        assert_eq!(acl_entry_result(0, None), Ok(true));
+        assert_eq!(acl_entry_result(0, Some(EINVAL)), Ok(true));
+        // 判定不能は Err。
+        assert_eq!(acl_entry_result(-1, None), Err(()));
+        assert_eq!(acl_entry_result(-1, Some(0)), Err(()));
+        assert_eq!(acl_entry_result(-1, Some(45)), Err(()));
+    }
+
+    #[test]
+    fn sec4_5202_missing_path_is_error_not_absent_acl() {
+        let base = std::env::temp_dir().join(format!("fc-cri-acl-missing-{}", std::process::id()));
+        assert_eq!(has_extended_acl(&base.join("nope")), Err(()));
+        assert_eq!(has_extended_acl(&base.join("nope").join("x")), Err(()));
+    }
+
+    #[test]
+    fn sec4_5202_existing_path_without_acl_is_absent() {
+        let dir = std::env::temp_dir().join(format!("fc-cri-acl-plain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let got = has_extended_acl(&dir);
+        std::fs::remove_dir(&dir).expect("rmdir");
+        assert_eq!(got, Ok(false));
     }
 }
 

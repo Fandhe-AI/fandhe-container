@@ -26,7 +26,7 @@ spec で確定済みの前提と、本ドキュメントで確定した内容を
 
 ## crate 一覧（確定）
 
-spec の仮称（`05-tasks.md` 冒頭）は core 系 8 個（`io`・`core`・`oci`・`cri`・`platform-macos`・`platform-windows`・`microvm`・`cli`）・plugin 系 5 個（`plugin-cri`・`plugin-macos`・`plugin-windows`・`plugin-microvm`・`plugin-mcp`）である。本決定はこれに `supervisor`・`gpu`・`net`・`plugin`（旧称 `plugin-api`）・`stack`・`compose-convert` の 6 crate を加え、core 系 13・独立ツール 1（`compose-convert`）・plugin 系 5 の 19 crate を確定一覧とした（決定 1・決定 4・決定 5）。追補として、macOS ゲスト用の `guest-init` を #20 に加えた（TASK-64 追補・#1875。#1823 のオーナー判断 2026-10-12）。加えて、crate をまたぐベンチ（TASK-113）・基準値（TASK-88）を置く root の `benches/` を、19 crate とは別枠で `publish = false` の workspace メンバー crate（`fandhe-container-benches`）とする（決定 7）。
+spec の仮称（`05-tasks.md` 冒頭）は core 系 8 個（`io`・`core`・`oci`・`cri`・`platform-macos`・`platform-windows`・`microvm`・`cli`）・plugin 系 5 個（`plugin-cri`・`plugin-macos`・`plugin-windows`・`plugin-microvm`・`plugin-mcp`）である。本決定はこれに `supervisor`・`gpu`・`net`・`plugin`（旧称 `plugin-api`）・`stack`・`compose-convert` の 6 crate を加え、core 系 13・独立ツール 1（`compose-convert`）・plugin 系 5 の 19 crate を確定一覧とした（決定 1・決定 4・決定 5）。のちに #17 `plugin-windows` の区分を Windows ホストの起動役（plugin 境界の外）へ改めた（#4672）。crate 数は 19 のまま。追補として、macOS ゲスト用の `guest-init` を #20 に加えた（TASK-64 追補・#1875。#1823 のオーナー判断 2026-10-12）。加えて、crate をまたぐベンチ（TASK-113）・基準値（TASK-88）を置く root の `benches/` を、19 crate とは別枠で `publish = false` の workspace メンバー crate（`fandhe-container-benches`）とする（決定 7）。
 
 なお「core 系 13・独立ツール 1・plugin 系 5」は本ドキュメントが workspace 上の配置区分として便宜的に付けた分類であり、PLUG-1 の「core／plugin」区分（下表「PLUG-1 区分」列）とは別軸である。`cri`・`platform-macos`・`platform-windows`・`microvm` の 4 crate は、PLUG-1 上は「plugin 境界の外側」（plugin バイナリから呼ばれるバックエンド実装ライブラリ）であり、PLUG-1 上の「core」には区分されない。`compose-convert` は plugin ではない独立ツールであり、PLUG-1 区分の対象外である（決定 5）。
 
@@ -38,7 +38,7 @@ spec の仮称（`05-tasks.md` 冒頭）は core 系 8 個（`io`・`core`・`oc
 | 4 | oci | oci | OCI イメージ管理（pull・キャッシュ・`image ls`/`rm`/`tag`） | G4（TASK-51〜55・TASK-183〜184） | core |
 | 5 | cri | cri | CRI 実装ライブラリ（Runtime/ImageService・shim v2〔起動バイナリは持たず plugin-cri の bin が使う。#3684〕・streaming） | G4（TASK-56〜63） | plugin 境界の外側（`cri` は CRI 実装ライブラリ。実行時は `plugin-cri` バイナリが別プロセスとして動かす。TASK-114） |
 | 6 | platform-macos | platform-macos | macOS Virtualization.framework 経由の VM 起動・VirtioFS | G5（TASK-64〜66） | plugin 境界の外側（`platform-macos` はバックエンド実装ライブラリ。実行時は `plugin-macos` バイナリが別プロセスとして動かす。TASK-115） |
-| 7 | platform-windows | platform-windows | Windows WSL2 経由（virtiofs opt-in）の実装 | G5（TASK-67〜72） | plugin 境界の外側（`platform-windows` はバックエンド実装ライブラリ。実行時は `plugin-windows` バイナリが別プロセスとして動かす。TASK-116） |
+| 7 | platform-windows | platform-windows | Windows WSL2 経由（virtiofs opt-in）の実装 | G5（TASK-67〜72） | plugin 境界の外側（`platform-windows` はバックエンド実装ライブラリ。実行時は Windows ホストの起動役 `plugin-windows`〔bin `fandhe-container-windows-host`〕が使う。#2230 の D2・#4672） |
 | 8 | microvm | microvm | KVM 直接制御・最小 virtio デバイスモデル（Linux オプション） | G5（TASK-74〜78） | plugin 境界の外側（`microvm` はバックエンド実装ライブラリ。実行時は `plugin-microvm` バイナリが別プロセスとして動かす。TASK-117） |
 | 9 | cli | cli | 統一 CLI・基本コマンド（create/start/stop/delete/list/logs/ps）、観測性 | G6（TASK-79〜98 の一部。crate の中核成果物は TASK-79〔基本コマンド〕・TASK-95〔エラー形式〕。REPAIR・ERR 系タスクを含む） | core |
 | 10 | plugin | plugin（旧称 `plugin-api`） | plugin 境界機構（UDS・長さ接頭辞フレーム・gRPC・常駐/都度起動・信頼性検証） | G8（TASK-107 が crate 本体〔`crates/plugin/` に改名〕、TASK-108 が gRPC〔tonic〕境界、TASK-110・TASK-113・TASK-122〜124。plugin 発見・登録〔TASK-109〕の成果物は `crates/core/src/plugin_discovery.rs` であり `plugin` ではない） | core・plugin 双方が依存する境界基盤ライブラリ |
@@ -48,7 +48,7 @@ spec の仮称（`05-tasks.md` 冒頭）は core 系 8 個（`io`・`core`・`oc
 | 14 | compose-convert | compose-convert | `compose.yaml` → TOML の片方向変換ツール（変換レポート・キー分類・`--downgrade` 格下げ・GPU 予約変換・`build:` エラー処理・往復検証テスト〔TASK-152〕） | G11（TASK-151 が crate 雛形・変換器本体、TASK-152・153・154・156・182） | 該当外（plugin ではない独立ツール。決定 5） |
 | 15 | plugin-cri | plugin-cri | CRI サーバー plugin バイナリ（`cri` の実装を別プロセス化。shim v2 の起動バイナリ `containerd-shim-fandhe-container-v2` も持つ。#3684） | G8（TASK-114） | plugin |
 | 16 | plugin-macos | plugin-macos | macOS バックエンド plugin バイナリ（TASK-115）。macOS Venus（GPU-6、TASK-172〜181）の virtio-gpu デバイスモデル・コンテキスト分配層・venus デコーダも `crates/plugin-macos/src/gpu/` に置く定義になっている | G8（TASK-115）・G-別枠（TASK-172〜181） | plugin |
-| 17 | plugin-windows | plugin-windows | Windows バックエンド plugin バイナリ（`platform-windows` の実装を別プロセス化） | G8（TASK-116） | plugin |
+| 17 | plugin-windows | plugin-windows | Windows ホストの起動役（bin `fandhe-container-windows-host`。WSL2 ゲスト内の CLI へ中継する。crate 名は変えない〔#2230 の D7〕） | G8（TASK-116）・#4672 | Windows ホストの起動役（plugin 境界の外。PLUG-1） |
 | 18 | plugin-microvm | plugin-microvm | microVM 制御 plugin バイナリ（`microvm` の実装を別プロセス化） | G8（TASK-117） | plugin |
 | 19 | plugin-mcp | plugin-mcp | MCP サーバー plugin バイナリ（参照実装） | G8（TASK-118、PoC-13） | plugin |
 | 20 | guest-init | guest-init | macOS ゲスト VM の initrd に入れる Rust 製 PID 1（virtiofs の mount と報告・起動完了マーカー。TASK-64 追補・#1875。#1823 のオーナー判断 2026-10-12 で配置を確定。ターゲットは静的リンクの `aarch64-unknown-linux-musl`） | G5（TASK-64 追補） | 該当外（ゲスト資産。ホスト側の PLUG-1 境界の外） |

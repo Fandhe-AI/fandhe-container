@@ -2,7 +2,7 @@
 //!
 //! Windows のホストディレクトリを WSL2 ディストリ内の固定の基底（[`GUEST_MOUNT_BASE`]）配下へマウントし、
 //! マウントが virtiofs で成立していることを確認してから、呼び出し側が渡す起動ステップへ進む。呼び出し元は
-//! `fandhe-container-plugin-windows`（TASK-116）。検証・マウントのどこかで失敗した場合は起動ステップを呼ばずに
+//! 起動役 `fandhe-container-plugin-windows`（結線は #4679）。検証・マウントのどこかで失敗した場合は起動ステップを呼ばずに
 //! 構造化エラー（[`MountError`]。`code` / `message`〔ERR-1〕と、後始末で外せなかったマウントの所有情報）を返す
 //! （fail-closed）。検証の本体はマウント後の fstype 確認である。`.wslconfig` の `virtiofs=true` は設定に過ぎず
 //! `wsl --shutdown` までは稼働中の VM に反映されないため、設定の確認だけでは virtiofs の成立を保証できない。
@@ -201,7 +201,7 @@ const NO_OWNER_MARK: &str = ".";
 /// 検証済みのコンテナ ID（共有マウントの所有者。ゲスト内の記録に書き、後から ID だけで引くための鍵。
 /// WIN-1・WIN-2・PLUG-7）。
 ///
-/// 規則は core の `ContainerId::new` と `fandhe-container-plugin-windows` の ID 検証と同じ
+/// 規則は core の `ContainerId::new` の ID 検証と同じ
 /// （`[A-Za-z0-9._-]`・1〜[`MAX_OWNER_ID_LEN`] バイト・`.` / `..` 不可）。本 crate は core に依存しない
 /// ため同じ規則を自前で持つ。ゲスト内のシェルスクリプトへは位置引数としてのみ渡し、値は文字種が限られるので
 /// 記録の行区切りや空白を含められない。
@@ -2254,7 +2254,7 @@ pub(super) fn recover_with_program(
 /// - 期限切れ: `TIMEOUT`。`timeout` は検索・mountinfo の読み取り・各 umount で共有する合計期限。解除段階で
 ///   期限切れになった場合も `TIMEOUT` のまま返し、未解除のマウントは [`MountError::unreleased`] に載せる。
 ///
-/// 未実装範囲（REPAIR-3）: 本関数の呼び出し側（`fandhe-container-plugin-windows` の stop、または起動役の delete）への
+/// 未実装範囲（REPAIR-3）: 本関数の呼び出し側（起動役 `fandhe-container-plugin-windows` の delete）への
 /// 接続。回収の主体は `docs/design/windows-execution-layout.md` の論点 4 で起動役の delete に決まっており、接続は
 /// #4679 で追う。ID を付けずに準備したマウントは本関数では引けない。
 pub fn release_container_mounts(

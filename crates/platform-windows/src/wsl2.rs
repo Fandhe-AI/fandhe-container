@@ -3,7 +3,7 @@
 //! `wsl.exe --version` と `wsl.exe -l -v` を起動し、WSL2 が使えるか・どのディストリがあるか・WSL / カーネル /
 //! Windows のバージョンを構造化した型で返す。WSL2 経由が MVP の主経路（WIN-1）のため、後続の virtiofs マウント・
 //! 起動（TASK-67.4・WIN-2）や 9P フォールバック（TASK-67.5）が最初に呼ぶ前提確認になる。
-//! 実行時は `fandhe-container-plugin-windows`（TASK-116）から別プロセスとして呼ばれる。
+//! 実行時は Windows ホストの起動役 `fandhe-container-plugin-windows`（#4672）から呼ばれる。
 //!
 //! 構成:
 //! - `parse`: バイト列のデコードと出力解析（純粋関数。3 OS でユニットテストする）

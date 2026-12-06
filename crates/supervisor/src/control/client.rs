@@ -708,11 +708,10 @@ mod linux {
             })?;
             notify(super::ConnectionShutdown { stream: dup });
         }
-        let mut result = exchange_on(&mut stream, request, euid, deadline, cancel, &cancelled);
-        // 接続後の取り消し（待ちの `Interrupted`・後始末の `shutdown` による切断）を「supervisor がいない」と区別する。
-        if result.is_err() && cancelled() {
-            result = Err(cancelled_error());
-        }
+        let result = settle_cancelled(
+            exchange_on(&mut stream, request, euid, deadline, cancel, &cancelled),
+            cancelled(),
+        );
         if on_connect.is_some() && result.is_err() {
             // 呼び出し元が複製（`ConnectionShutdown`）を保持していると、この関数の `stream` の drop だけでは接続が
             // 閉じず、失敗を返した後も supervisor の `requester_gone` が接続中と見て確定しうる。取り消し・期限切れを含む
@@ -720,6 +719,19 @@ mod linux {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         result.map(|(reason, fds)| (reason, fds, stream))
+    }
+
+    /// 接続後に取り消されていたら、失敗と拒否の応答を取り消しの文言に置き換える（CRI-2・REPAIR-4）。
+    /// 「supervisor がいない」・「要求の失敗」と取り違えないため。確定（`Ok`）は成功のまま返す。
+    fn settle_cancelled<T>(
+        result: Result<(ControlReason, T), TraitError>,
+        cancelled: bool,
+    ) -> Result<(ControlReason, T), TraitError> {
+        match result {
+            Ok((ControlReason::Ok, rest)) => Ok((ControlReason::Ok, rest)),
+            _ if cancelled => Err(cancelled_error()),
+            other => other,
+        }
     }
 
     /// [`exchange_with_fds_notify`] の接続後の本体（資格情報の確認・Hello・送信・応答の受信）。
@@ -1633,6 +1645,86 @@ mod linux {
                 Some(crate::control::protocol::REOPEN_LOG_REQUEST_LEN),
                 "the request is sent and then the shared socket is closed"
             );
+        }
+
+        /// CRI-2・REPAIR-4（#5123）: 要求を送った後に取り消し、supervisor が拒否（`LogReopenRefused`）を返しても、
+        /// 開き直しの失敗ではなく取り消しの文言で戻る。模擬サーバは応答のヘッダを書き、クライアントが payload の
+        /// read（1 バイト）で寝たのを `/proc` で見てから旗を立てて payload を書く（旗を見た後に拒否が届く順序）。
+        #[test]
+        fn cri2_5123_refusal_after_cancel_is_reported_as_cancelled() {
+            use crate::control::protocol::{REOPEN_LOG_REQUEST_LEN, ResponseFrame, encode_hello};
+            use std::io::Read as _;
+            use std::os::unix::net::UnixListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let id = ContainerId::new("c").unwrap();
+            let root = state_root("reopen-refused-after-cancel");
+            let listener = UnixListener::bind(root.join("c").join("supervisor.sock")).unwrap();
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let c = cancel.clone();
+            // 呼び出し元のスレッドの syscall の置き場所（`/proc/thread-self` は `<pid>/task/<tid>`）。
+            let syscall = Path::new("/proc")
+                .join(std::fs::read_link("/proc/thread-self").unwrap())
+                .join("syscall");
+            // 待ちはすべて期限つき（REPAIR-5）。
+            let server = std::thread::spawn(move || -> Option<()> {
+                let mut s = accept_within(&listener, Duration::from_secs(10), &|| false)?;
+                s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.write_all(&encode_hello()).unwrap();
+                let mut req = [0u8; REOPEN_LOG_REQUEST_LEN];
+                s.read_exact(&mut req).ok()?;
+                let refused = ResponseFrame {
+                    reason: ControlReason::LogReopenRefused,
+                }
+                .encode();
+                let (head, payload) = refused.split_at(HEADER_LEN);
+                s.write_all(head).unwrap();
+                // `/proc/<tid>/syscall` の 4 つ目の欄は read の長さ。1 なら payload の read で寝ている。
+                let until = Instant::now() + Duration::from_secs(5);
+                while !std::fs::read_to_string(&syscall)
+                    .is_ok_and(|t| t.split_whitespace().nth(3) == Some("0x1"))
+                {
+                    if Instant::now() >= until {
+                        return None;
+                    }
+                    std::thread::yield_now();
+                }
+                c.store(true, Ordering::Release);
+                s.write_all(payload).unwrap();
+                Some(())
+            });
+            let e = reopen_log(
+                &root,
+                &id,
+                Instant::now() + Duration::from_secs(5),
+                &cancel,
+                &|_| {},
+            )
+            .unwrap_err();
+            assert_eq!(
+                server.join().unwrap(),
+                Some(()),
+                "the request reached the server"
+            );
+            assert_eq!(e.code(), ErrorCode::Unavailable);
+            assert_eq!(e.message(), CANCELLED_MSG);
+        }
+
+        /// CRI-2・REPAIR-4（#5123）: 取り消しの後でも確定（`Ok`）は成功のまま。拒否・失敗だけを取り消しに置き換え、
+        /// 取り消していなければ何も変えない。
+        #[test]
+        fn cri2_5123_settle_cancelled_keeps_ok_and_replaces_refusals() {
+            let ok = settle_cancelled(Ok((ControlReason::Ok, ())), true).unwrap();
+            assert_eq!(ok, (ControlReason::Ok, ()));
+            let e = settle_cancelled(Ok((ControlReason::LogReopenRefused, ())), true).unwrap_err();
+            assert_eq!(e.message(), CANCELLED_MSG);
+            let e = settle_cancelled::<()>(Err(unavailable()), true).unwrap_err();
+            assert_eq!(e.message(), CANCELLED_MSG);
+            let refused =
+                settle_cancelled(Ok((ControlReason::LogReopenRefused, ())), false).unwrap();
+            assert_eq!(refused, (ControlReason::LogReopenRefused, ()));
+            let e = settle_cancelled::<()>(Err(unavailable()), false).unwrap_err();
+            assert_ne!(e.message(), CANCELLED_MSG);
         }
 
         /// CRI-2・REPAIR-4: 開き直しのサーバの `Timeout` は、signal 配送ではなく開き直し専用の文言になる。

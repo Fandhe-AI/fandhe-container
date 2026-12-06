@@ -12,6 +12,7 @@ use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::oci_runtime::{ContainerOutput, LaunchedProcess, ProcessExit};
@@ -32,13 +33,17 @@ use fandhe_container_supervisor::logs::{
     SinkOutcome, StreamKind,
 };
 
-struct Fake;
+/// 終了の旗を立てると `wait` が終了を返す偽のプロセス。
+struct Fake(Arc<AtomicBool>);
 
 impl LaunchedProcess for Fake {
     fn pid(&self) -> NonZeroU32 {
         NonZeroU32::new(4321).unwrap()
     }
     fn wait(&self, timeout: Duration) -> Result<Option<ProcessExit>, TraitError> {
+        if self.0.load(Ordering::SeqCst) {
+            return Ok(Some(ProcessExit::Exited(0)));
+        }
         std::thread::sleep(timeout.min(Duration::from_millis(5)));
         Ok(None)
     }
@@ -86,6 +91,7 @@ struct Rig {
     sink: Arc<dyn LogSink>,
     hub: Arc<CaptureHub>,
     process: Option<ControlledProcess>,
+    exited: Arc<AtomicBool>,
     _server: ControlServer,
     _listener: ControlListener,
 }
@@ -133,7 +139,9 @@ impl Rig {
         };
         let hub = Arc::new(CaptureHub::new(Arc::clone(&sink)));
         let slot = SignalSlot::new().with_output_capture(Some(Arc::clone(&hub)));
-        let process = running.then(|| ControlledProcess::new(Box::new(Fake), slot.clone()));
+        let exited = Arc::new(AtomicBool::new(false));
+        let process = running
+            .then(|| ControlledProcess::new(Box::new(Fake(Arc::clone(&exited))), slot.clone()));
         let server = ControlServer::spawn(
             listener.try_clone_listener().unwrap(),
             slot,
@@ -150,6 +158,7 @@ impl Rig {
             sink,
             hub,
             process,
+            exited,
             _server: server,
             _listener: listener,
         }
@@ -243,6 +252,124 @@ fn cri2_4652_failed_reopen_keeps_old_writer_and_creates_nothing() {
     sink.append(StreamKind::Stdout, b"two").unwrap();
     sink.flush().unwrap();
     assert_eq!(texts(&moved.join("0.log")), vec!["one", "two"]);
+}
+
+/// 実の sink の開き直しの確定の前後で止まる包み。`at_gate` を送って `resume` を待つ（その間に試験がコンテナを終了させる）。
+/// - `exit_first`: 新しいファイルの公開後の最初の関門の前（確定より先に終了する）
+/// - そうでなければ: 確定が済んで応答を返す前
+struct GateHookSink {
+    inner: Arc<dyn LogSink>,
+    log: std::path::PathBuf,
+    paused: AtomicBool,
+    exit_first: bool,
+    at_gate: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl GateHookSink {
+    fn pause(&self) {
+        self.at_gate.lock().unwrap().send(()).unwrap();
+        self.resume
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sync point not reached: resume after the container exit");
+    }
+}
+
+impl LogSink for GateHookSink {
+    fn append(&self, stream: StreamKind, line: &[u8]) -> Result<(), TraitError> {
+        self.inner.append(stream, line)
+    }
+    fn flush(&self) -> Result<(), TraitError> {
+        self.inner.flush()
+    }
+    fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
+        let result = self.inner.reopen(deadline, &|f| {
+            if self.exit_first && self.log.exists() && !self.paused.swap(true, Ordering::SeqCst) {
+                self.pause();
+            }
+            gate(f)
+        });
+        if !self.exit_first {
+            self.pause();
+        }
+        result
+    }
+}
+
+/// 確定の関門で終了と競合させた開き直しの結果と、logs ディレクトリの中身（名前の昇順）。
+fn reopen_racing_exit(tag: &str, exit_first: bool) -> (Result<(), TraitError>, Vec<String>, Rig) {
+    let (at_gate_tx, at_gate_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let hook = std::sync::Mutex::new(Some((at_gate_tx, resume_rx)));
+    let rig = Rig::start_with(
+        tag,
+        true,
+        true,
+        Some(&|path| {
+            let (at_gate, resume) = hook.lock().unwrap().take().unwrap();
+            Arc::new(GateHookSink {
+                inner: Arc::new(TeeLogSink::new(
+                    Arc::new(MemoryLogSink::default()),
+                    Arc::new(CriFileSink::open(path).unwrap()),
+                )),
+                log: std::path::PathBuf::from(path.as_str()),
+                paused: AtomicBool::new(false),
+                exit_first,
+                at_gate: std::sync::Mutex::new(at_gate),
+                resume: std::sync::Mutex::new(resume),
+            })
+        }),
+    );
+    rig.sink.append(StreamKind::Stdout, b"before").unwrap();
+    rig.sink.flush().unwrap();
+    std::fs::rename(&rig.log, &rig.rotated).unwrap();
+    let (state, id) = (rig.state(), rig.id.clone());
+    let client = std::thread::spawn(move || {
+        ControlReopenLog::new(state).reopen(
+            &id,
+            Instant::now() + Duration::from_secs(5),
+            &NOT_CANCELLED,
+            &|_| {},
+        )
+    });
+    at_gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // init の回収と同じ経路で終了遷移させる（`wait` が終了を返すと `Exited` になる）。
+    rig.exited.store(true, Ordering::SeqCst);
+    let exit = rig.process.as_ref().unwrap().wait(Duration::ZERO).unwrap();
+    assert_eq!(exit, Some(ProcessExit::Exited(0)));
+    resume_tx.send(()).unwrap();
+    let result = client.join().unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(rig.log.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    (result, names, rig)
+}
+
+/// CRI-2・SUP-7・REPAIR-5・#4652: コンテナの終了と開き直しの確定が競合したとき、終了が確定より先なら関門が拒否し、
+/// `FailedPrecondition`: `container is not running` で新しいファイル（一時ファイルを含む）を残さず、旧ファイルへの
+/// 追記を続ける。確定が先なら成功し、新しいファイルへ切り替わる（終了は確定を取り消さない）。
+#[test]
+fn cri2_sup7_4652_exit_racing_reopen_commit() {
+    let (result, names, rig) = reopen_racing_exit("exitfirst", true);
+    let e = result.unwrap_err();
+    assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+    assert_eq!(e.message(), "container is not running");
+    assert_eq!(names, vec!["0.log.1"]);
+    rig.sink.append(StreamKind::Stdout, b"after").unwrap();
+    rig.sink.flush().unwrap();
+    assert_eq!(texts(&rig.rotated), vec!["before", "after"]);
+
+    let (result, names, rig) = reopen_racing_exit("commitfirst", false);
+    result.unwrap();
+    assert_eq!(names, vec!["0.log", "0.log.1"]);
+    rig.sink.append(StreamKind::Stdout, b"after").unwrap();
+    rig.sink.flush().unwrap();
+    assert_eq!(texts(&rig.rotated), vec!["before"]);
+    assert_eq!(texts(&rig.log), vec!["after"]);
 }
 
 /// REPAIR-5・SUP-7・#4652: 古い supervisor が kind 10 に返す `Malformed`（と `TooLarge`・`UnsupportedVersion`）を

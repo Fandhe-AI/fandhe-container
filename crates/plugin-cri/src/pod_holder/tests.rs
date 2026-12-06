@@ -599,6 +599,39 @@ fn repair5_pod_holder_ready_budget_covers_holder_waits() {
     assert!(crate::adapter::PLUGIN_RUNTIME_TIMEOUT - POD_HOLDER_KILL_REAP_WAIT >= READY_TIMEOUT);
 }
 
+/// SEC-5・CRI-2・#5206: uid（real・effective・saved・fs）のどの位置が単独で 0 でも、`rootful_guard` は start の判定
+/// （`privilege_for_status`）と同じ `PERMISSION_DENIED`・`ROOTFUL_REFUSED_MESSAGE` を返し、保持役の注入も止める。
+#[test]
+fn sec5_5206_rootful_guard_refuses_any_uid_zero_like_start() {
+    let status = |uid: &str| {
+        format!(
+            "Name:\tx\nUid:\t{uid}\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\nNoNewPrivs:\t0\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n"
+        )
+    };
+    let p = ProductionPodHolder::production();
+    for uid in [
+        "0\t1000\t1000\t1000",
+        "1000\t0\t1000\t1000",
+        "1000\t1000\t0\t1000",
+        "1000\t1000\t1000\t0",
+    ] {
+        let text = status(uid);
+        let e = p
+            .rootful_guard_with(|| euid_from_status(&text))
+            .expect_err(uid);
+        assert_eq!(e.code(), ErrorCode::PermissionDenied, "{uid}");
+        assert_eq!(
+            e.message(),
+            fandhe_container_core::oci_runtime::ROOTFUL_REFUSED_MESSAGE,
+            "{uid}"
+        );
+        assert!(!should_inject_pod_holder(euid_from_status(&text)), "{uid}");
+    }
+    let text = status("1000\t1000\t1000\t1000");
+    assert_eq!(euid_from_status(&text), Ok(1000));
+    assert_eq!(p.rootful_guard_with(|| euid_from_status(&text)), Ok(()));
+}
+
 /// CRI-2: 注入は実効 uid が 0 と確定したときだけ止める。
 #[test]
 fn cri2_inject_decision() {
@@ -984,7 +1017,7 @@ fn sec5_4709_rootful_guard_refuses_uid_zero_with_permission_denied() {
     assert_eq!(e.code(), ErrorCode::PermissionDenied);
     assert_eq!(
         e.message(),
-        "the pod namespace holder requires a non-root plugin process"
+        "the rootful privilege model is permanently refused by policy (SEC-5)"
     );
     assert_eq!(p.rootful_guard_with(|| Ok(1000)), Ok(()));
     let e = p.rootful_guard_with(|| Err(())).expect_err("unreadable");

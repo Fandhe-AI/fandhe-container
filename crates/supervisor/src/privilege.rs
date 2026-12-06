@@ -231,9 +231,49 @@ pub struct UidSet {
     pub fs: u32,
 }
 
+/// uid の 4 つ組の rootful の判定（start と plugin-cri の拒否が共有する。SEC-5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RootUidCheck {
+    /// どの uid も 0 でない（rootless）。
+    NonRoot,
+    /// どれかの uid が 0（rootful）。各フィールドはその uid が 0 か。
+    Root {
+        /// real uid が 0 か。
+        real: bool,
+        /// effective uid が 0 か。
+        effective: bool,
+        /// saved set-user-ID が 0 か。
+        saved: bool,
+        /// filesystem uid が 0 か。
+        fs: bool,
+    },
+}
+
 impl UidSet {
-    fn any_root(self) -> bool {
-        self.real == 0 || self.effective == 0 || self.saved == 0 || self.fs == 0
+    /// rootful の判定。どれかの uid が 0 なら [`RootUidCheck::Root`]。
+    #[must_use]
+    pub fn root_check(self) -> RootUidCheck {
+        let (real, effective, saved, fs) = (
+            self.real == 0,
+            self.effective == 0,
+            self.saved == 0,
+            self.fs == 0,
+        );
+        if real || effective || saved || fs {
+            RootUidCheck::Root {
+                real,
+                effective,
+                saved,
+                fs,
+            }
+        } else {
+            RootUidCheck::NonRoot
+        }
+    }
+
+    pub(crate) fn any_root(self) -> bool {
+        matches!(self.root_check(), RootUidCheck::Root { .. })
     }
 }
 
@@ -1272,6 +1312,39 @@ mod tests {
     const UID: &str = "1000\t1000\t1000\t1000";
     const GID: &str = "1000\t1000\t1000\t1000";
     const FULL: &str = "000001ffffffffff";
+
+    /// uid の 4 つ組の rootful の判定が、0 の uid を区別して返すこと（SEC-5）。
+    #[test]
+    fn sec5_uid_root_check_names_the_zero_ids() {
+        let set = |real, effective, saved, fs| UidSet {
+            real,
+            effective,
+            saved,
+            fs,
+        };
+        assert_eq!(
+            set(1000, 1000, 1000, 1000).root_check(),
+            RootUidCheck::NonRoot
+        );
+        assert_eq!(
+            set(1000, 1000, 0, 1000).root_check(),
+            RootUidCheck::Root {
+                real: false,
+                effective: false,
+                saved: true,
+                fs: false,
+            }
+        );
+        assert_eq!(
+            set(0, 0, 0, 0).root_check(),
+            RootUidCheck::Root {
+                real: true,
+                effective: true,
+                saved: true,
+                fs: true,
+            }
+        );
+    }
 
     fn status(
         inh: &str,

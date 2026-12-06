@@ -160,6 +160,63 @@ fn cri6_4340_op_stats_file_untrusted_dir_fails_before_state_root() {
     assert_eq!(o.stdout, "");
 }
 
+/// SEC-5・CRI-2・#5206: uid（real・effective・saved・fs）のどれかが 0 なら、状態ルート・op-stats の置き先・socket を
+/// 作る前に start と同じ区分と固定文言で起動を断る。`/proc/self/status` の内容は試験専用の環境変数で注入する。
+#[cfg(all(target_os = "linux", feature = "rootful-test-support"))]
+#[test]
+fn sec5_5206_rootful_refused_before_state_root_is_created() {
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    for uid in [
+        "0\t0\t0\t0",
+        "0\t1000\t1000\t1000",
+        "1000\t0\t1000\t1000",
+        "1000\t1000\t0\t1000",
+        "1000\t1000\t1000\t0",
+    ] {
+        let xdg = Guard(exclusive_dir::create("fcpc-rootful").expect("mkdir xdg"));
+        let status = xdg.0.join("status");
+        std::fs::write(
+            &status,
+            format!(
+                "Name:\tx\nUid:\t{uid}\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\nNoNewPrivs:\t0\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n"
+            ),
+        )
+        .expect("write status");
+        let sock = xdg.0.join("s.sock");
+        let stats = xdg.0.join("stats.jsonl");
+        let mut cmd = Command::new(BIN);
+        cmd.args([
+            "--socket",
+            sock.to_str().expect("utf8"),
+            "--op-stats-file",
+            stats.to_str().expect("utf8"),
+        ])
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", &xdg.0)
+        .env("FANDHE_CONTAINER_TEST_SELF_STATUS", &status);
+        let o = reap::output_within(&mut cmd, DEADLINE)
+            .unwrap_or_else(|e| panic!("plugin binary: {e}"));
+        assert_eq!(o.status.code(), Some(1), "{uid}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            "error: PERMISSION_DENIED: the rootful privilege model is permanently refused by policy (SEC-5)\n",
+            "{uid}"
+        );
+        assert!(o.stdout.is_empty(), "{uid}");
+        let mut left: Vec<_> = std::fs::read_dir(&xdg.0)
+            .expect("read xdg")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["status"], "{uid}");
+    }
+}
+
 /// CRI-6・#4340: Linux 以外では指定を `UNIMPLEMENTED` で拒否する（fail-closed）。PR では型検査のみで、実行は main の 3 OS 実行。
 #[cfg(all(unix, not(target_os = "linux")))]
 #[test]

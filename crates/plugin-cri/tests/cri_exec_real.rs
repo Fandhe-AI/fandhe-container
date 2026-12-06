@@ -90,82 +90,38 @@ impl Drop for TempDir {
     }
 }
 
-/// 子プロセスのガード。Drop で kill し、期限つきで回収する（REPAIR-5）。
-struct ChildGuard(Child, StderrTail);
+/// 子プロセスのガード。Drop で kill し、期限つきで回収する（REPAIR-5）。2 つ目は plugin の stderr を受けるファイルの
+/// 置き場所（#5223 の診断。pipe と読み手のスレッドを持たないため、子孫が書き込み端を持っても待ちが生じない）。
+struct ChildGuard(Child, TempDir);
 
 impl ChildGuard {
     fn exited(&mut self) -> Option<std::process::ExitStatus> {
         self.0.try_wait().ok().flatten()
     }
 
-    /// 失敗の報告用の 1 行目（終了状態）と stderr の末尾。
+    /// 失敗の報告用の 1 行目（終了状態）と stderr の末尾（最大 `STDERR_TAIL_MAX` バイト）。
     fn diagnostics(&mut self) -> String {
         let status = self.exited();
-        format!(
-            "plugin exit status={status:?} stderr tail:\n{}",
-            self.1.text(status.is_some())
-        )
+        let tail = match read_tail(&self.1.0.join(STDERR_FILE), STDERR_TAIL_MAX) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) => format!("<unreadable: {e}>"),
+        };
+        format!("plugin exit status={status:?} stderr tail:\n{tail}")
     }
 }
 
-/// plugin の stderr の末尾（最大 `STDERR_TAIL_MAX` バイト）。読み手のスレッドが pipe を読み続ける（#5223 の診断）。
-struct StderrTail {
-    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    /// 読み手の終了の知らせ（送り手は読み手が終わると drop され、受け手は切断を受ける）。
-    done: std::sync::mpsc::Receiver<()>,
-    finished: std::cell::Cell<bool>,
-}
+const STDERR_FILE: &str = "plugin.stderr";
+const STDERR_TAIL_MAX: u64 = 16 * 1024;
 
-const STDERR_TAIL_MAX: usize = 16 * 1024;
-/// 終了済みの子の stderr を読み切るのを待つ上限（supervisor 等の子孫が書き込み端を持つと EOF が来ないため）。
-const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(500);
-
-impl StderrTail {
-    fn spawn(mut pipe: std::process::ChildStderr) -> Self {
-        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = buf.clone();
-        let (tx, done) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            let _tx = tx;
-            use std::io::Read as _;
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = pipe.read(&mut chunk) {
-                if n == 0 {
-                    return;
-                }
-                let mut b = sink.lock().unwrap_or_else(|e| e.into_inner());
-                b.extend_from_slice(chunk.get(..n).unwrap_or_default());
-                let over = b.len().saturating_sub(STDERR_TAIL_MAX);
-                b.drain(..over);
-            }
-        });
-        Self {
-            buf,
-            done,
-            finished: std::cell::Cell::new(false),
-        }
-    }
-
-    /// 読み手の終了を `limit` まで待つ。終わったら true。
-    fn wait_reader(&self, limit: Duration) -> bool {
-        if !self.finished.get() {
-            let r = self.done.recv_timeout(limit);
-            self.finished.set(!matches!(
-                r,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ));
-        }
-        self.finished.get()
-    }
-
-    /// 末尾を文字列で返す。`exited` なら読み手が EOF まで読むのを上限つきで待つ。
-    fn text(&self, exited: bool) -> String {
-        if exited {
-            self.wait_reader(STDERR_DRAIN_GRACE);
-        }
-        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        String::from_utf8_lossy(&b).into_owned()
-    }
+/// ファイルの末尾 `max` バイト（短ければ全体）を返す。読む間に伸びても `max` を超えて確保しない。
+fn read_tail(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(max)))?;
+    let mut out = Vec::new();
+    f.take(max).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 impl Drop for ChildGuard {
@@ -174,15 +130,9 @@ impl Drop for ChildGuard {
         let start = Instant::now();
         while start.elapsed() < REAP_GRACE {
             if matches!(self.0.try_wait(), Ok(Some(_))) {
-                break;
+                return;
             }
             std::thread::sleep(Duration::from_millis(10));
-        }
-        // 子孫が書き込み端を持つと EOF が来ず読み手が残るため、期限つきで確かめて残ったら知らせる。
-        if !self.1.wait_reader(STDERR_DRAIN_GRACE) {
-            eprintln!(
-                "production_binary_exec_real: stderr reader still running after {STDERR_DRAIN_GRACE:?}; detached"
-            );
         }
     }
 }
@@ -190,16 +140,17 @@ impl Drop for ChildGuard {
 /// 環境を引き継いで本番バイナリを spawn する（`XDG_RUNTIME_DIR` 等を systemd --user の private ソケットへ届けるため
 /// `env_clear` しない）。
 fn spawn_server_inherit_env(bin: &Path, sock: &Path) -> ChildGuard {
-    let mut child = Command::new(bin)
+    let dir = TempDir::new("plugin-stderr");
+    let stderr = std::fs::File::create(dir.0.join(STDERR_FILE)).expect("create stderr file");
+    let child = Command::new(bin)
         .arg("--socket")
         .arg(sock)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(stderr))
         .spawn()
         .expect("spawn plugin binary");
-    let tail = StderrTail::spawn(child.stderr.take().expect("piped stderr"));
-    ChildGuard(child, tail)
+    ChildGuard(child, dir)
 }
 
 /// plugin と supervisor だけを 0700 の専用ディレクトリへ複製して返す（SUP-14）。隣に特権ランチャーがあると
@@ -3032,4 +2983,20 @@ fn cri2_4652_parse_cri_log_numbers() {
     let t = "2026-11-20T01:02:03.123456789Z stdout F line-4\n2026-11-20T01:02:03.323456789Z stdout F line-5\n2026-11-20T01:02:03.5";
     assert_eq!(parse_cri_log_numbers(t), vec![4, 5]);
     assert_eq!(parse_cri_log_numbers(""), Vec::<u64>::new());
+}
+
+/// stderr の末尾の読み取りが、上限を超えたら末尾 `max` バイトだけを、下回れば全体を返すことを具体値で固定する
+/// （#5223 の診断・REPAIR-4・REPAIR-12）。
+#[test]
+fn repair4_5223_read_tail_keeps_last_bytes() {
+    let dir = TempDir::new("read-tail");
+    let path = dir.0.join("f");
+    std::fs::write(&path, b"0123456789").expect("write");
+    assert_eq!(read_tail(&path, 4).expect("over"), b"6789");
+    assert_eq!(read_tail(&path, 10).expect("equal"), b"0123456789");
+    assert_eq!(read_tail(&path, 16).expect("under"), b"0123456789");
+    std::fs::write(&path, b"").expect("write empty");
+    assert_eq!(read_tail(&path, 4).expect("empty"), b"");
+    let missing = read_tail(&dir.0.join("missing"), 4).expect_err("missing");
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
 }

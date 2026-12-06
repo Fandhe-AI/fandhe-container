@@ -23,9 +23,6 @@ use fandhe_container_oci::layer::extract::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExtractIdentity {
-    /// ホスト root（euid 0）で動いている。本番の start は恒久的に拒否される（#2241 D1:A）ため写像先の uid が存在せず、
-    /// イメージ由来の所有者・setuid をホストへ持ち込まない `Keep` + `Strip` にする。
-    HostRoot,
     /// 非 root・範囲写像なし（1 対 1）。所有者は自 ID のままで `Keep` が正しい。特殊ビットは tar の uid / gid 0 を
     /// 展開プロセスの euid / egid（`uid` / `gid`）へ写す `PreserveIfOwnerMapped` で保持する。bundle の rootfs が 0755 でも、
     /// cri が 0700 の bundle ディレクトリを閉じ込めの祖先として渡すため成り立つ（SEC-5・SEC-1・OCI-2）。
@@ -74,12 +71,14 @@ pub fn extract_options_for(identity: &ExtractIdentity) -> ExtractOptions {
                 gid: gid.clone(),
             })
             .with_special_bits(SpecialBitsPolicy::PreserveIfChowned),
-        ExtractIdentity::HostRoot | ExtractIdentity::Unsupported => ExtractOptions::new(),
+        ExtractIdentity::Unsupported => ExtractOptions::new(),
     }
 }
 
-/// supervisor の権限モデルを [`ExtractIdentity`] に写す。`RootfulHostRoot` は start が恒久的に拒否するため、
-/// ここでも `HostRoot` として受けず拒否する（fail-closed）。
+/// supervisor の権限モデルを [`ExtractIdentity`] に写す。
+///
+/// 写すのは rootless の 2 つだけ。`RootfulHostRoot` は解決（`privilege_for_status`）が uid 0 を先に拒否するため
+/// 来ないが、`#[non_exhaustive]` の将来の variant と合わせて受けずに拒否する（fail-closed）。
 #[cfg(target_os = "linux")]
 fn identity_from_privilege(
     privilege: fandhe_container_core::exec::IsolationPrivilege,
@@ -143,42 +142,64 @@ fn current_euid_egid() -> Result<(u32, u32), ()> {
     Ok((snap.uid.effective, snap.gid.effective))
 }
 
-/// 本番の解決。Linux は euid 0 なら `HostRoot`、それ以外は start と同じ解決の結果を写す。
+/// 本番の解決。Linux は start と同じ解決（`resolve_self_launch_privilege`）の結果を写す。
 ///
-/// 失敗は元の区分を保ち、文言は固定の英語（パス・ユーザー名・errno を含めない）。
+/// - uid（実・実効・保存・fs）のどれかが 0: start と同じ `PERMISSION_DENIED` と固定文言で拒否する（#2241 D1:A）
+/// - 他の失敗: 元の区分を保ち、固定の英語の文言（パス・ユーザー名・errno を含めない）
 pub fn resolve_extract_identity() -> Result<ExtractIdentity, CriError> {
     #[cfg(target_os = "linux")]
     {
-        // 資格情報を読めないときは root と断定せず、下の start と同じ解決の失敗に任せる。
-        if matches!(crate::pod_holder::current_euid(), Ok(0)) {
-            return Ok(ExtractIdentity::HostRoot);
-        }
-        let (privilege, source) =
-            fandhe_container_supervisor::start_entry::resolve_self_launch_privilege().map_err(
-                |e| {
-                    CriError::new(
-                        CriError::from(&e).code(),
-                        "failed to resolve the isolation privilege for image extraction",
-                    )
-                },
-            )?;
-        let (euid, egid) = current_euid_egid().map_err(|()| {
-            CriError::failed_precondition("cannot determine the plugin process credentials")
-        })?;
-        // 試験専用: userns を作れない環境の既定の集合が範囲写像の helper 展開へ入らないよう 1 対 1 に固定する。
-        #[cfg(feature = "pod-holder-test-support")]
-        if std::env::var("FANDHE_CONTAINER_TEST_EXTRACT_IDENTITY").is_ok_and(|v| v == "single-id") {
-            return Ok(ExtractIdentity::RootlessSingleId {
-                uid: euid,
-                gid: egid,
-            });
-        }
-        identity_from_privilege(privilege, source.as_ref(), euid, egid)
+        resolve_with(fandhe_container_supervisor::start_entry::resolve_self_launch_privilege)
     }
     #[cfg(not(target_os = "linux"))]
     {
         Ok(ExtractIdentity::Unsupported)
     }
+}
+
+/// [`resolve_extract_identity`] の `/proc/self/status` の内容だけを差し替えた版（試験専用 feature
+/// `rootful-test-support`。uid 0 の拒否 SEC-5 を非 root で通すため）。
+#[cfg(all(target_os = "linux", feature = "rootful-test-support"))]
+pub fn resolve_extract_identity_with_status(
+    status_text: &str,
+) -> Result<ExtractIdentity, CriError> {
+    resolve_with(|| {
+        fandhe_container_supervisor::start_entry::resolve_launch_privilege_with_status(status_text)
+    })
+}
+
+/// 権限モデルの解決（`resolve`）の結果を [`ExtractIdentity`] へ写す。rootful の拒否は start と同じ文言のまま返す。
+#[cfg(target_os = "linux")]
+fn resolve_with(
+    resolve: impl FnOnce() -> Result<
+        (
+            fandhe_container_core::exec::IsolationPrivilege,
+            Option<fandhe_container_core::oci_runtime::SubordinateIdSource>,
+        ),
+        fandhe_container_core::traits::TraitError,
+    >,
+) -> Result<ExtractIdentity, CriError> {
+    use fandhe_container_core::oci_runtime::ROOTFUL_REFUSED_MESSAGE;
+    let (privilege, source) = resolve().map_err(|e| {
+        let message = if e.message() == ROOTFUL_REFUSED_MESSAGE {
+            ROOTFUL_REFUSED_MESSAGE
+        } else {
+            "failed to resolve the isolation privilege for image extraction"
+        };
+        CriError::new(CriError::from(&e).code(), message)
+    })?;
+    let (euid, egid) = current_euid_egid().map_err(|()| {
+        CriError::failed_precondition("cannot determine the plugin process credentials")
+    })?;
+    // 試験専用: userns を作れない環境の既定の集合が範囲写像の helper 展開へ入らないよう 1 対 1 に固定する。
+    #[cfg(feature = "pod-holder-test-support")]
+    if std::env::var("FANDHE_CONTAINER_TEST_EXTRACT_IDENTITY").is_ok_and(|v| v == "single-id") {
+        return Ok(ExtractIdentity::RootlessSingleId {
+            uid: euid,
+            gid: egid,
+        });
+    }
+    identity_from_privilege(privilege, source.as_ref(), euid, egid)
 }
 
 #[cfg(test)]
@@ -218,9 +239,10 @@ mod tests {
                 })
                 .with_special_bits(SpecialBitsPolicy::PreserveIfChowned)
         );
-        for id in [ExtractIdentity::HostRoot, ExtractIdentity::Unsupported] {
-            assert_eq!(extract_options_for(&id), ExtractOptions::new(), "{id:?}");
-        }
+        assert_eq!(
+            extract_options_for(&ExtractIdentity::Unsupported),
+            ExtractOptions::new()
+        );
         let want =
             ExtractOptions::new().with_special_bits(SpecialBitsPolicy::PreserveIfOwnerMapped {
                 uid: IdRange {
@@ -288,6 +310,39 @@ mod tests {
         assert_eq!(
             err.message(),
             "unsupported isolation privilege for image extraction"
+        );
+    }
+
+    /// SEC-5・CRI-2・#4764: 解決の rootful 拒否は start と同じ区分・文言のまま返し、他の失敗は区分だけ保って固定文言にする。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec5_cri2_4764_resolve_keeps_rootful_refusal_and_fixes_other_messages() {
+        use fandhe_container_core::oci_runtime::ROOTFUL_REFUSED_MESSAGE;
+        use fandhe_container_core::traits::{ErrorCode, TraitError};
+        use fandhe_container_cri::error::CriErrorCode;
+        let rootful = resolve_with(|| {
+            Err(TraitError::new(
+                ErrorCode::PermissionDenied,
+                ROOTFUL_REFUSED_MESSAGE,
+            ))
+        })
+        .expect_err("rootful");
+        assert_eq!(rootful.code(), CriErrorCode::PermissionDenied);
+        assert_eq!(
+            rootful.message(),
+            "the rootful privilege model is permanently refused by policy (SEC-5)"
+        );
+        let other = resolve_with(|| {
+            Err(TraitError::new(
+                ErrorCode::FailedPrecondition,
+                "subordinate id file /etc/subuid is broken",
+            ))
+        })
+        .expect_err("other");
+        assert_eq!(other.code(), CriErrorCode::FailedPrecondition);
+        assert_eq!(
+            other.message(),
+            "failed to resolve the isolation privilege for image extraction"
         );
     }
 }

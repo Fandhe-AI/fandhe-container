@@ -49,6 +49,7 @@ op-stats-test-support = []
 # supervisor の bin なしで本番バイナリを起動できるように。H6・#2877・CRI-2・REPAIR-12）。あわせて、環境変数
 # `FANDHE_CONTAINER_TEST_EXTRACT_IDENTITY=single-id` で展開設定の権限モデルを 1 対 1（`RootlessSingleId`）に固定する入口も
 # 有効にする（userns を作れない既定の集合の試験が範囲写像の helper 展開へ入らないように。`extract_identity.rs`・#4801・SEC-5）。
+# 展開設定の解決器の差し替え（`CriPluginBackends::with_extract_identity_resolver`。#4764）もこの feature で囲む。
 # 既定のビルドには含めず、リリースビルドで有効にするとコンパイルが止まる（src/lib.rs の `compile_error!`）。依存は増えない。
 pod-holder-test-support = []
 # userns-helper-test-support: userns helper（隠し引数 `__extract-in-userns`）が試験専用の `--no-join`（参加を省いて Inspect を返す）を受ける口と、
@@ -58,6 +59,7 @@ pod-holder-test-support = []
 userns-helper-test-support = []
 # rootful-test-support: 本番の start 経路（`start_checked`・`SupervisorLaunch` の解決）へ `/proc/self/status` の内容だけを注入する
 # `StatusInjectedStarter` を有効にする（uid 0 の恒久拒否 SEC-5・#4709 を非 root で通す。supervisor の同名入口を有効にする）。
+# 展開設定の解決へ同じ注入をする `extract_identity::resolve_extract_identity_with_status` も有効にする（#4764）。
 # 既定のビルドには含めず、リリースビルドで有効にするとコンパイルが止まる（src/lib.rs の `compile_error!`）。依存は増えない。
 rootful-test-support = ["fandhe-container-supervisor/start-status-test-support"]
 

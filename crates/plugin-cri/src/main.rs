@@ -182,6 +182,15 @@ fn serve(
     let sweep_recorder = backends
         .lifecycle_op_recorder()
         .map_or_else(|| std::sync::Arc::clone(&recorder), std::sync::Arc::clone);
+    // 展開設定の権限モデル（start と同じ解決）を受付の前に決める。uid 0・subuid / passwd の不備は起動しない
+    // （SEC-5・CRI-2。見分け方は docs/setup/linux.md）。
+    if let Err(e) = backends.prepare_extract_options() {
+        eprintln!(
+            "error: {}: failed to resolve the image extraction privilege",
+            e.code().as_str()
+        );
+        return ExitCode::from(EXIT_FAILURE);
+    }
     // bundle の供給は fail-closed。置き場を用意できなければ（fixed 文言のみ出して）起動しない。
     let bundles = match backends.production_bundle_provider() {
         Ok(b) => b,

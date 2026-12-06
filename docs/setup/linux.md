@@ -84,7 +84,7 @@ plugin-cri は rootless（非 root）で `RunPodSandbox` のたびに、supervis
 - supervisor の bin が plugin-cri の実体と同じディレクトリにあり、利用者（か root）所有・group / other 書き込み不可・利用者に読めること（0755 など）。満たさないと `RunPodSandbox` は `FAILED_PRECONDITION`（`supervisor executable is not trusted or not readable`）で失敗する
 - 非特権 user namespace を作れること（Ubuntu 24.04 以降の `kernel.apparmor_restrict_unprivileged_userns=1` では `PermissionDenied` で失敗するため緩和が要る。subuid / subgid の範囲写像は次節）
 - ホストに `/dev/shm` のディレクトリ（symlink でないもの）があること。保持役は自分の mount ns の `/dev/shm` に pod で共有する tmpfs（64 MiB）を載せるため、無ければ `RunPodSandbox` は保持役の起動で失敗する（#4821）。保持役の ns は private な複製で、ホストの `/dev/shm` は変わらない
-- uid 0 の plugin-cri には保持役を注入しない。start は `PERMISSION_DENIED` で恒久拒否する（#2241 の決定 D1 A・#4709）
+- uid 0 の plugin-cri は起動時に止まる（下の「起動時の展開設定の権限の解決」）。start も `PERMISSION_DENIED` で恒久拒否する（#2241 の決定 D1 A・#4709）
 
 POD のコンテナは保持役の user・ipc namespace に join する（H5・#2876 は配線済み）。保持役の netns を pod ネットワークへ渡す配線は未実装（H8・#2878）。
 pod の `/dev/shm` は、ipc が `POD` で CRI mounts に `/dev/shm` が無いコンテナが共有する（#4823・S3。条件は [cri-config-acceptance](../design/cri-config-acceptance.md)「pod の ipc 共有の受け入れ方式」）。特権ランチャー経由の構成（supervisor が ambient capability つき）では `--pod-shm` を `Unimplemented` で拒否するため、ipc `POD` の CRI コンテナは Start できない（オーナー決定 2026-11-19。縮退させずに受け入れる）。
@@ -153,11 +153,24 @@ CRI plugin の `start`・`kill`・`stop`・`delete` は CLI と同じ経路で s
 - 前項の bin は、`RunPodSandbox` の保持役・CRI の Exec の helper・`start`（ランチャーを使わない直接経路）が同じ基準で検査する（利用者か root の所有・group / other 書き込み不可・祖先も他の利用者が書けない・利用者に読める通常ファイル）。満たさないと `FAILED_PRECONDITION`（`supervisor executable is not trusted or not readable`）で失敗する。`start` の直接経路は `systemd-run` がパスで exec するため、検査から exec までに差し替えの窓が残る（同じ uid か root のみ。CRI-6・SEC-1・PLUG-11・#4499）
 - plugin のプロセスの環境に `XDG_RUNTIME_DIR` が必要（user マネージャへの到達に使う）。上の「起動の前提」を同じく満たすこと
 - cgroup の配置を記録したコンテナの `delete` は、plugin プロセス自身の cgroup が委譲されている必要がある（CLI の `delete` と同じ検出で、検出に失敗すると記録を残したまま失敗する）。plugin を委譲されたスコープの中（例: `systemd-run --user --scope -p Delegate=yes -- fandhe-container-plugin-cri ...`）で動かす
-- `start` の権限モデルは CLI と同じ規則（plugin の実体の隣に信頼できるランチャーがあればランチャー経由。uid 0 の `StartContainer` は gRPC のステータス `PERMISSION_DENIED` で恒久拒否（権限検査に到達した場合。それより前に、plugin の実体の隣に supervisor が無ければ `FAILED_PRECONDITION` が返る）。CLI の終了コード 6 は `fandhe-container start` の契約で、CRI の RPC には当たらない。#2442・#2241 の決定 D1 A・#4709）。インストールスクリプトは plugin を置かない。実機での通しは未確認（#850・#2062）
+- `start` の権限モデルは CLI と同じ規則（plugin の実体の隣に信頼できるランチャーがあればランチャー経由。uid 0 の `StartContainer` は gRPC のステータス `PERMISSION_DENIED` で恒久拒否（本番の plugin は uid 0 ではその前に起動時に止まる。下の「起動時の展開設定の権限の解決」）（権限検査に到達した場合。それより前に、plugin の実体の隣に supervisor が無ければ `FAILED_PRECONDITION` が返る）。CLI の終了コード 6 は `fandhe-container start` の契約で、CRI の RPC には当たらない。#2442・#2241 の決定 D1 A・#4709）。インストールスクリプトは plugin を置かない。実機での通しは未確認（#850・#2062）
 
 ```bash
 systemd-run --user --scope -p Delegate=yes -- fandhe-container delete <id>
 ```
+
+### 起動時の展開設定の権限の解決
+
+plugin は起動時、要求を受け付ける前に、イメージ展開に使う権限モデルを `start` と同じ解決
+（uid 0 の拒否・上の「rootless の範囲写像」の選択）で決める（SEC-5・OCI-1・CRI-2・#4764）。
+解決に失敗すると plugin は起動しない（終了コード 1。pull や `StartContainer` まで進まない）。
+stderr の固定行で原因を見分ける。
+
+| stderr の行 | 原因 | 対処 |
+| ---- | ---- | ---- |
+| `error: PERMISSION_DENIED: failed to resolve the image extraction privilege` | uid（real / effective / saved / fs）のどれかが 0 のまま起動した | 非 root の利用者で起動する（上の「root（uid 0）のままでは start できない」） |
+| `error: FAILED_PRECONDITION: failed to resolve the image extraction privilege` | subuid / subgid が片方だけ・読めない・書式不正、自分の名前を `/etc/passwd`・`getent` で決められない、`/proc/self/status` を読めない | 上の「rootless の範囲写像」の表に合わせて直し、`fandhe-container doctor` で確かめる |
+| `error: DEADLINE_EXCEEDED: failed to resolve the image extraction privilege` | NSS の参照（`getent`）が期限切れになった | LDAP・sssd などの NSS を復旧するか、`/etc/subuid`・`/etc/subgid` の第 1 欄を数値の uid にする |
 
 ### CRI ストリーミング（Exec・Attach・PortForward）の待ち受け
 

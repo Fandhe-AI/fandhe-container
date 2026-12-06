@@ -1,100 +1,77 @@
 #!/usr/bin/env bash
 # fio 4K ランダム write ベンチスクリプト（TASK-25.1・IO-8・MS-1 Phase 2）。
 #
-# 役割: DB 書き込み相当の 4K ランダム write ワークロードを fio で実行（run モード）、
-# または既存の fio JSON 出力を変換するだけ（--from-json モード）で、IOPS・レイテンシを
-# scripts/check-bench-regression.sh が読める results.json 互換の機械可読形式へ変換する。
-# 呼び出し元は Makefile の `fio-bench` / `fio-bench-selftest` ターゲットと、
-# `scripts/fio-randwrite-4k-selftest.sh`（本体の自己テスト）。
+# 役割: DB 書き込み相当の 4K ランダム write を fio で実行（run モード）、または既存の fio JSON
+# 出力を変換するだけ（--from-json モード）で、IOPS・レイテンシを scripts/check-bench-regression.sh
+# が読める results.json 互換の形式へ変換する。呼び出し元は Makefile の `fio-bench` /
+# `fio-bench-selftest` と `scripts/fio-randwrite-4k-selftest.sh`（本体の自己テスト）。
 #
-# 現状の制約（REPAIR-3: 実装済みを装わない）: fandhe-container の I/O 共有プロトコル
-# 経由の共有マウントはまだ公開されていない（TASK-13.2.2 以降）。このスクリプトは
-# 書き込み先を `--target-dir` で受け取る汎用の形にし、`--label` で計測対象
-# （Docker のベースラインか、将来の fandhe 経路か）を出力に記録する契約とする。
-# fandhe 経路の実測は、共有マウントを公開する後続 TASK を待つ（IO-8）。
+# 現状の制約（REPAIR-3: 実装済みを装わない）: I/O 共有プロトコル経由の共有マウントは未公開
+# （TASK-13.2.2 以降）。書き込み先は `--target-dir` で受け取る汎用の形にし、`--label` で計測対象
+# （Docker のベースラインか、将来の fandhe 経路か）を出力に記録する。fandhe 経路の実測は
+# 共有マウントを公開する後続 TASK を待つ（IO-8）。
 #
 # 前提条件:
-#   - run モード: fio 3.x 以上（`*_ns` キーを出力する版。fio の JSON 出力レイアウト
-#     （top-level `"fio version"`・`jobs[].write.{iops,lat_ns,clat_ns}`・percentile を
-#     `%f` 形式の文字列キーで持つこと）は fio 本体（axboe/fio）の `stat.c`（JSON 出力を
-#     組み立てる `add_ddir_lat_json`/`json_object_add_value_string(root, "fio version", ...)`
-#     周辺）を直接参照して確認した。fio 2.x 系は `lat`/`clat`（usec 単位、`_ns` サフィックス
-#     なし）を使うため、`_ns` キーの有無で fio 3.x 以降かどうかを判定する（`_ns` への正確な
-#     移行版数までは未確認。この環境には fio が無く、実際の fio 出力での照合は未実施）、
+#   - run モード: fio 3.x 以上（`*_ns` キーを出す版。`_ns` キーの有無で fio 3.x 以降かを判定する。
+#     fio 2.x は `lat`/`clat`〔usec 単位〕を使う。JSON レイアウト〔`"fio version"`・
+#     `jobs[].write.{iops,lat_ns,clat_ns}`・percentile は `%f` 形式の文字列キー〕は axboe/fio の
+#     `stat.c` を参照して確認した。`_ns` への移行版数と実 fio 出力での照合は未実施）、
 #     GNU coreutils の `timeout`（Linux ホストが対象。macOS 標準環境には無い）、`jq`
 #   - --from-json モード: `jq`（fio 不要）
 #   - root 権限・`/dev/kvm` は不要
-#   - 全モード共通で `grep`・`dirname`・`basename`・`wc`・`tr`・`mktemp`・`find`・`ln`・
-#     `head`・`sleep`・`id`（いずれも前提ツール検証の対象。欠如は exit 3）
+#   - 全モード共通で `grep`・`dirname`・`basename`・`wc`・`tr`・`mktemp`・`find`・`ln`・`head`・
+#     `sleep`・`id`（前提ツール検証の対象。欠如は exit 3）
 #
 # 書き込み先の安全性（security.md の symlink・ボリューム外書き込み対策）:
-#   fio のデータファイルは `--target-dir` 直下の固定パスではなく、実行ごとに
-#   `mktemp -d` で `--target-dir` 内へ新規作成する専用サブディレクトリ（0700）の中に
-#   作る。事前に置かれた symlink を fio（O_CREAT・O_EXCL なしで open し symlink を
-#   たどる）に踏ませないための構造的対策で、後始末もそのサブディレクトリを
-#   `rm -rf` で消すだけにする（symlink をたどらない）。
+#   fio のデータファイルは `--target-dir` 直下の固定パスではなく、実行ごとに `mktemp -d` で
+#   `--target-dir` 内へ作る専用サブディレクトリ（0700）の中に置く。事前に置かれた symlink を
+#   fio（O_CREAT・O_EXCL なしで open し symlink をたどる）に踏ませないための構造的対策で、
+#   後始末もそのサブディレクトリを `rm -rf` で消すだけにする（symlink をたどらない）。
 #
 # 総書き込み量と runtime（DoS 防止。IO-8 の計測契約）:
-#   fio に --time_based を渡さない。--time_based があると fio はファイルを書き終えても
-#   runtime いっぱいまで同じワークロードを繰り返すため、書き込み量が --size × --numjobs
-#   の上限を超えて runtime に比例して増える。--time_based なしの fio は各ジョブが
-#   --size 分（4K ブロックを重複なく 1 巡。fio の既定の random map）を書いた時点か
-#   runtime に達した時点の早い方で止まるため、総書き込み量は --size × --numjobs 以下に
-#   なり、--runtime は打ち切り時間として働く。IOPS はこの 1 巡（または runtime までの
-#   区間）の平均になる（詳細と計測上の影響は docs/design/io-fio-bench.md）。runtime・
-#   time_based の挙動は fio 本体（axboe/fio master）の HOWTO.rst の記述で確認した。
+#   fio に --time_based を渡さない。渡すと fio は書き終えても runtime いっぱい同じワークロードを
+#   繰り返し、書き込み量が --size × --numjobs の上限を超えて runtime に比例して増える。
+#   --time_based なしでは各ジョブが --size 分（4K ブロックを重複なく 1 巡。fio の既定の random map）
+#   を書いた時点か runtime に達した時点の早い方で止まるため、総書き込み量は --size × --numjobs
+#   以下になり、--runtime は打ち切り時間として働く。IOPS はこの 1 巡（または runtime までの区間）
+#   の平均になる（詳細は docs/design/io-fio-bench.md）。挙動は fio の HOWTO.rst で確認した。
 #
 # --from-json と run モードの契約（IO-8 の計測条件をベンチ名と一致させる）:
 #   変換対象の fio JSON は run モードと同じ条件で実行されたものだけを受け付ける。
 #   `jobs` はちょうど 1 件（--group_reporting=1。値なしの --group_reporting は実 fio 3.36 が
-#   job options に出さないため拒否する。#1825・#1924）・`jobname` は `fandhe-fio-randwrite-4k`・
-#   `error` は 0 で、`global options` と `job options` を合わせた fio オプションは
-#   run モードが渡すものと同じ集合（name・directory・filename・rw・bs・ioengine・direct・
-#   size・runtime・iodepth・numjobs・end_fsync・group_reporting）に限る（time_based は
-#   総書き込み量の上限を無効にするため含めない。下の「総書き込み量と runtime」参照）。
-#   これらはすべて必須（存在する場合だけ照合する項目は置かない。`global options`
-#   だけは fio が空のとき出力しないため省略可）。
-#   値は name=`fandhe-fio-randwrite-4k`・rw=randwrite・bs=4k（4k/4K/4096）・
-#   ioengine=psync・filename=固定名・end_fsync=1 で、directory は ':' を含まない
-#   空でない絶対パス（run モードでは本スクリプトが作った専用サブディレクトリと一致）、
-#   direct・size・runtime・iodepth・numjobs は本スクリプトの
-#   同名オプション（既定値含む）と一致しなければならない。これにより出力の `params` は
-#   元の fio 実行条件と一致することが保証される。条件不一致・欠落・未知のオプションは
-#   exit 2。fio の JSON 上のオプション表現（`job options`/`global options` は
-#   `add_to_dump_list` が記録した正規名→入力文字列の組、値なしフラグは空文字列）は
-#   fio 本体（axboe/fio master）の `parse.c`・`stat.c`（`json_add_job_opts`）・
-#   `json.h` を直接参照して確認した（実 fio の出力での照合は未実施）。
+#   job options に出さないため拒否する）・`jobname` は `fandhe-fio-randwrite-4k`・
+#   `error` は 0 で、`global options` と `job options` を合わせた fio オプションは run モードが
+#   渡すものと同じ集合（name・directory・filename・rw・bs・ioengine・direct・size・runtime・
+#   iodepth・numjobs・end_fsync・group_reporting）に限る（time_based は総書き込み量の上限を
+#   無効にするため含めない）。これらはすべて必須（`global options` だけは fio が空のとき
+#   出力しないため省略可）。値は name=`fandhe-fio-randwrite-4k`・rw=randwrite・bs=4k
+#   （4k/4K/4096）・ioengine=psync・filename=固定名・end_fsync=1 で、directory は ':' を含まない
+#   空でない絶対パス（run モードでは専用サブディレクトリと一致）、direct・size・runtime・
+#   iodepth・numjobs は本スクリプトの同名オプション（既定値含む）と一致しなければならない。
+#   これにより出力の `params` は元の fio 実行条件と一致することが保証される。条件不一致・欠落・
+#   未知のオプションは exit 2。fio JSON のオプション表現（`add_to_dump_list` が記録した正規名→
+#   入力文字列の組、値なしフラグは空文字列）は axboe/fio の `parse.c`・`stat.c` を参照して
+#   確認した（実 fio の出力での照合は未実施）。
 #
 # 終了コード（呼び出し元はこの具体値で分岐する）:
 #   0: 成功
 #   1: fio の実行失敗（exit 0 でも出力 JSON を書かなかった場合を含む）またはタイムアウト
-#   2: 入力エラー（引数の検証失敗、fio JSON のスキーマ不正・実行条件の不一致、
-#      値が 0 以下、ファイルサイズ・総書き込み量の上限超過、symlink 等）
-#   3: 前提ツールが無い（run モードでの fio・timeout。全モード共通で
-#      jq・grep・dirname・basename・wc・tr・mktemp・find・ln・head・sleep・id）
-#   4: 計測データ（run モードの専用サブディレクトリ。最大 --size 分）を後始末で
-#      削除できなかった（残ったパスを stderr に出す。本来の終了コードより優先する）
+#   2: 入力エラー（引数の検証失敗、fio JSON のスキーマ不正・実行条件の不一致、値が 0 以下、
+#      ファイルサイズ・総書き込み量の上限超過、symlink 等）
+#   3: 前提ツールが無い（run モードでの fio・timeout と、全モード共通の上記ツール）
+#   4: 計測データ（run モードの専用サブディレクトリ。最大 --size 分）を後始末で削除できなかった
+#      （残ったパスを stderr に出す。本来の終了コードより優先する）
 #
-# 出力（stdout。`--output <path>` を指定した場合はファイルにも書く。人が読む進捗・
-# サマリーは stderr に出す）:
-#   {
-#     "schema_version": 1,
-#     "benchmark": "fio_randwrite_4k",
-#     "label": "<--label の値>",
-#     "fio_version": "<fio が報告した version 文字列>",
-#     "target_kind": "run" | "from_json",
+# 出力（stdout。`--output <path>` 指定時はファイルにも書く。進捗・サマリーは stderr）:
+#   { "schema_version": 1, "benchmark": "fio_randwrite_4k", "label": "<--label の値>",
+#     "fio_version": "<fio が報告した version 文字列>", "target_kind": "run" | "from_json",
 #     "params": { rw, bs, ioengine, direct, size, runtime, iodepth, numjobs,
 #                 end_fsync, group_reporting, filename },
-#     "metrics": {
-#       "fio_randwrite_4k_iops": { "value": <number>, "unit": "ops/s" },
-#       "fio_randwrite_4k_lat_mean_us": { "value": <number>, "unit": "us" },
-#       "fio_randwrite_4k_clat_p50_us": { "value": <number>, "unit": "us" },
-#       "fio_randwrite_4k_clat_p95_us": { "value": <number>, "unit": "us" },
-#       "fio_randwrite_4k_clat_p99_us": { "value": <number>, "unit": "us" }
-#     }
-#   }
-# `metrics` の形は scripts/check-bench-regression.sh の results.json スキーマと
-# 互換（schema_version・metrics.<name>.{value,unit}）で、そのまま回帰比較にかけられる。
+#     "metrics": { "fio_randwrite_4k_iops": { "value": <number>, "unit": "ops/s" },
+#       "fio_randwrite_4k_lat_mean_us" / "fio_randwrite_4k_clat_p50_us" /
+#       "fio_randwrite_4k_clat_p95_us" / "fio_randwrite_4k_clat_p99_us": { "value": <number>, "unit": "us" } } }
+#   `metrics` は scripts/check-bench-regression.sh の results.json スキーマと互換
+#   （schema_version・metrics.<name>.{value,unit}）で、そのまま回帰比較にかけられる。
 
 set -euo pipefail
 
@@ -103,8 +80,7 @@ set -euo pipefail
 # --------------------------------------------------
 readonly FIXED_FILENAME="fandhe-fio-randwrite-4k.dat"
 readonly MAX_FROM_JSON_BYTES=4194304 # 4 MiB
-# fio の --size はジョブごとの値のため、上限は総量（--size × --numjobs）で課す
-# （DoS 防止。ジョブ単体の --size もこれ以下になる）。
+# fio の --size はジョブごとの値のため、上限は総量（--size × --numjobs）で課す（DoS 防止）。
 readonly MAX_TOTAL_SIZE_BYTES=$((10 * 1024 * 1024 * 1024)) # 10 GiB
 # ブロックサイズ（--bs=4k 固定）。--size はこの値以上かつこの倍数でなければならない
 readonly BLOCK_SIZE_BYTES=4096
@@ -340,12 +316,10 @@ if [ "$total_size_bytes" -gt "$MAX_TOTAL_SIZE_BYTES" ]; then
   exit 2
 fi
 
-# 後始末（成否・タイムアウト・シグナルに関わらず EXIT で必ず走る）。対象は
-# run モードの fio 一時出力ディレクトリ・専用サブディレクトリと、--output 用の
-# 一時ファイル。trap より先に空で初期化し、作成前に終了した経路で未定義・空パスを
-# rm しないようにする。`rm -rf`/`rm -f` は対象パス自体が symlink に差し替えられて
-# いてもリンクそのものを消すだけで、リンク先をたどらない（DoS 防止・ディスク占有を
-# 残さない。coding-rust.md のタイムアウト方針と対で、失敗経路でも後始末を漏らさない）。
+# 後始末（成否・タイムアウト・シグナルに関わらず EXIT で必ず走る）。対象は run モードの fio 一時出力
+# ディレクトリ・専用サブディレクトリと、--output 用の一時ファイル。trap より先に空で初期化し、
+# 作成前に終了した経路で未定義・空パスを rm しないようにする。`rm -rf`/`rm -f` は対象パス自体が
+# symlink に差し替えられていてもリンクそのものを消すだけでリンク先をたどらない（DoS 防止）。
 tmp_dir=""
 run_dir=""
 output_tmp=""
@@ -390,25 +364,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 本スクリプトがエントリを作るディレクトリ（--target-dir・--output の親・一時
-# ディレクトリ）について、ルートから最終ディレクトリまでの全パス要素が第三者に
-# 差し替えられないことを確かめる（OpenSSH の StrictModes と同じ考え方。exit 2）。
-# 各要素（`cd` と `pwd -P` で symlink を解決した実体のパス）に次を要求する:
+# 本スクリプトがエントリを作るディレクトリ（--target-dir・--output の親・一時ディレクトリ）について、
+# ルートから最終ディレクトリまでの全パス要素が第三者に差し替えられないことを確かめる
+# （OpenSSH の StrictModes と同じ考え方。exit 2）。各要素（`cd` と `pwd -P` で symlink を解決した
+# 実体のパス）に次を要求する:
 #   - symlink でないディレクトリである
 #   - 所有者が実行ユーザーまたは root
 #   - group・other に書き込み権限が無い。ただし sticky bit 付き（/tmp 等）は許す
-# 根拠: ディレクトリのエントリを rename・削除・作成できるのは、そのディレクトリへの
-# 書き込み権限を持つ者（sticky bit 付きなら、エントリの所有者・ディレクトリの
-# 所有者・root のみ）に限られる。上の条件を満たす要素の直下のエントリは、実行
-# ユーザーと root 以外には差し替えられないため、全要素が条件を満たせば、検証から
-# 書き込みまでの間に祖先を symlink 等へ差し替えられることは起きない。sticky bit 付き
-# ディレクトリ（所有者は実行ユーザーか root に限る）の直下に mktemp で作った 0700 の
+# 根拠: ディレクトリのエントリを rename・削除・作成できるのは、そのディレクトリへの書き込み権限を
+# 持つ者（sticky bit 付きならエントリの所有者・ディレクトリの所有者・root のみ）に限られる。
+# 全要素が条件を満たせば、検証から書き込みまでの間に祖先を symlink 等へ差し替えられない。
+# sticky bit 付きディレクトリ（所有者は実行ユーザーか root）の直下に mktemp で作った 0700 の
 # ディレクトリは実行ユーザーの所有なので、以降も同じ理由で安全になる。
-# 判定は要素ごとに fail-closed: find が条件を満たすと判定して `safe` を 1 回だけ出力し、
-# 終了コード 0 かつ出力（stderr を含む）が `safe` と完全一致したときだけ通す。find の
-# 失敗・エラー出力・空出力・`unsafe` はすべて拒否する。
-# 成功時は解決済みの絶対パスを trusted_dir に入れる。呼び出し側は以後この値だけを
-# 使い、利用者が渡したパス（symlink を含みうる）を解決し直さない。
+# 判定は要素ごとに fail-closed: find が `safe` を 1 回だけ出力し、終了コード 0 かつ出力（stderr
+# を含む）が `safe` と完全一致したときだけ通す。find の失敗・エラー出力・空出力・`unsafe` は拒否する。
+# 成功時は解決済みの絶対パスを trusted_dir に入れ、呼び出し側は以後この値だけを使う（解決し直さない）。
 # 引数: <オプション名（メッセージ用）> <ディレクトリ>
 trusted_dir=""
 require_trusted_dir_chain() {
@@ -495,29 +465,23 @@ check_trusted_dir_component() {
   exit 2
 }
 
-# 結果 JSON を --output へ書く（security.md の symlink 対策）。
-# 保証範囲: --output のパスが（検証後に置かれたものも含め）何らかの形で存在すれば
-# ─ 通常ファイル・ディレクトリ・FIFO・デバイス・それらを指す symlink・dangling
-# symlink のいずれでも ─ 書き込まずに exit 2 で止め、既存のエントリやリンク先を
-# 開かない・変更しない。手順は次のとおり:
-#   1. 出力先と同じディレクトリに `mktemp` で新しい通常ファイル（0600。O_CREAT|O_EXCL
-#      で作られ、既存の symlink をたどらない）を作り、結果を書く
+# 結果 JSON を --output へ書く（security.md の symlink 対策）。保証範囲: --output のパスが（検証後に
+# 置かれたものも含め）何らかの形で存在すれば ─ 通常ファイル・ディレクトリ・FIFO・デバイス・
+# それらを指す symlink・dangling symlink のいずれでも ─ 書き込まずに exit 2 で止め、既存の
+# エントリやリンク先を開かない・変更しない。手順:
+#   1. 出力先と同じディレクトリに `mktemp` で新しい通常ファイル（0600。O_CREAT|O_EXCL で作られ、
+#      既存の symlink をたどらない）を作り、結果を書く
 #   2. `ln -n` で --output のパスへハードリンクを張る。link(2) は宛先が既に存在すれば
-#      （symlink を含む）EEXIST で失敗し、宛先の symlink をたどらない。`-n` は宛先が
-#      ディレクトリを指す symlink のときにその中へ作らないため（GNU・BSD〔macOS〕
-#      共通のオプションで、GNU 専用の `mv -T`/`ln -T` には依存しない）
-#   3. 検証後に実ディレクトリを置かれた場合、`ln` はその中へリンクを作ってしまうため、
-#      --output のパスが一時ファイルと同一 inode の通常ファイル（symlink でない）で
-#      あることを確かめ、違えば exit 2（置かれたディレクトリの中に一時ファイル名の
-#      ハードリンクが残るが、既存のエントリは変更しない）
+#      （symlink を含む）EEXIST で失敗し、宛先の symlink をたどらない。`-n` は宛先がディレクトリを
+#      指す symlink のときにその中へ作らないため（GNU・BSD〔macOS〕共通。`mv -T`/`ln -T` には依存しない）
+#   3. 検証後に実ディレクトリを置かれた場合は `ln` がその中へリンクを作るため、--output のパスが
+#      一時ファイルと同一 inode の通常ファイル（symlink でない）であることを確かめ、違えば exit 2
+#      （置かれたディレクトリの中に一時ファイル名のハードリンクが残るが、既存のエントリは変更しない）
 #   4. 一時ファイル名を消す（--output 側のリンクが残る）
-# 1 の書き込みはパス名で開き直すが、親ディレクトリは require_trusted_dir_chain で
-# ルートからの全要素が第三者に差し替えられないことを確認済みで、以後は解決済みの
-# パス（output_final）だけを使うため、他ユーザーが一時ファイルや祖先を差し替える
-# ことはできない。
-# 制約: ハードリンク非対応のファイルシステム（FAT 系等）では 2 が失敗し exit 2 になる。
-# 出力ファイルの権限は mktemp の 0600 になる。失敗はすべて入力エラー（exit 2）として
-# 扱う（set -e に任せると exit 1「fio 実行失敗」と誤分類されるため）。
+# 1 の書き込みはパス名で開き直すが、親ディレクトリは require_trusted_dir_chain で全要素が第三者に
+# 差し替えられないことを確認済みで、以後は解決済みのパス（output_final）だけを使うため安全。
+# 制約: ハードリンク非対応のファイルシステム（FAT 系等）では 2 が失敗し exit 2 になる。出力ファイルの
+# 権限は 0600。失敗はすべて入力エラー（exit 2）とする（set -e に任せると exit 1「fio 実行失敗」と誤分類）。
 write_output_file() {
   local content="$1"
   if ! output_tmp=$(mktemp "${output_dir_real}/.fandhe-fio-output.XXXXXXXXXX" 2>/dev/null) || [ -z "$output_tmp" ]; then
@@ -858,16 +822,14 @@ emit_result() {
   printf '%s\n' "$result"
 }
 
-# 本スクリプト専用の一時ディレクトリ。変換対象 JSON のスナップショットと run モードの
-# fio 出力を置く（両モード共通）。手順は「解決 → 検証 → 作成 → 返り値をそのまま使う」:
+# 本スクリプト専用の一時ディレクトリ。変換対象 JSON のスナップショットと run モードの fio 出力を
+# 置く（両モード共通）。手順は「解決 → 検証 → 作成 → 返り値をそのまま使う」:
 #   1. TMPDIR（未設定なら /tmp）を cd と pwd -P で実体のパスへ解決する
-#   2. その全パス要素を require_trusted_dir_chain で検証する（第三者が書き換え可能な
-#      場所だと、スナップショットを差し替えられてサイズ判定済みの内容と変換する内容が
-#      ずれる）
-#   3. 解決済みの実体パスを基点に mktemp -d する（0700 で新規作成。最終要素が既存の
-#      symlink なら失敗し、たどらない）
-#   4. mktemp が返したパスをそのまま使い、以後は解決し直さない（作成後に解決し直すと、
-#      その間に差し替えられたパスを採用してしまうため）。後始末も同じパスを消す
+#   2. 全パス要素を require_trusted_dir_chain で検証する（第三者が書き換え可能だと、サイズ判定
+#      済みの内容と変換する内容がずれる）
+#   3. 解決済みのパスを基点に mktemp -d する（0700 で新規作成。最終要素が既存の symlink なら失敗）
+#   4. mktemp が返したパスをそのまま使い、解決し直さない（その間に差し替えられたパスを採用
+#      してしまうため）。後始末も同じパスを消す
 require_trusted_dir_chain "temporary (TMPDIR)" "${TMPDIR:-/tmp}"
 tmp_base="$trusted_dir"
 if ! tmp_dir=$(mktemp -d "${tmp_base}/fandhe-fio-bench.XXXXXXXXXX" 2>/dev/null) || [ -z "$tmp_dir" ] || [ ! -d "$tmp_dir" ] || [ -L "$tmp_dir" ]; then
@@ -876,20 +838,18 @@ if ! tmp_dir=$(mktemp -d "${tmp_base}/fandhe-fio-bench.XXXXXXXXXX" 2>/dev/null) 
   exit 2
 fi
 
-# 変換対象 JSON を 1 回だけ読み、内容を固定したコピー（tmp_dir 内に mktemp で作る
-# 0600 の新規ファイル。パスは snapshot_path に入れて返す）を作る。
-# 以後の処理（サイズ上限の判定・jq による変換）はこのコピーだけを入力にするため、
-# 検証と使用の間に元のパスを差し替えられても、判定済みの内容と変換する内容が
-# ずれない（TOCTOU 対策・DoS 防止）。
+# 変換対象 JSON を 1 回だけ読み、内容を固定したコピー（tmp_dir 内に mktemp で作る 0600 の新規
+# ファイル。パスは snapshot_path に入れて返す）を作る。以後のサイズ上限の判定・jq による変換は
+# このコピーだけを入力にするため、検証と使用の間に元のパスを差し替えられても判定済みの内容と
+# 変換する内容がずれない（TOCTOU 対策・DoS 防止）。
 #   - 元のパスは 1 回だけ open し、その fd が通常ファイルであることを確かめてから
-#     `head -c (上限+1)` でコピーする（FIFO・デバイス等へ差し替えられた場合は拒否。
-#     上限 +1 バイトまでしか読まないため、巨大ファイルでも読み込み量は有界）
+#     `head -c (上限+1)` でコピーする（FIFO・デバイス等への差し替えは拒否。読み込み量は有界）
 #   - open 自体が FIFO で止まる場合に備え、INPUT_READ_TIMEOUT_SECS で打ち切る
 #     （sleep と kill の見張り。timeout は --from-json の対象の macOS に無いため）
-#   - コピーのサイズが上限を超えたら拒否する。サイズは数字であることを確かめてから
-#     比較する（`wc` の出力が空・非数値のとき `[ -gt ]` が偽になって素通りするのを防ぐ）
-# 検証後に元のパスを通常ファイルへの symlink に差し替えられた場合はリンク先を読む
-# （読み取りのみで書き込みはしない。内容は untrusted として変換時にすべて検証する）。
+#   - コピーのサイズが上限を超えたら拒否する。サイズは数字であることを確かめてから比較する
+#     （`wc` の出力が空・非数値のとき `[ -gt ]` が偽になって素通りするのを防ぐ）
+# 検証後に元のパスを通常ファイルへの symlink に差し替えられた場合はリンク先を読む（読み取りのみ。
+# 内容は untrusted として変換時にすべて検証する）。
 # 引数: <元のパス> <メッセージ用の名前>
 snapshot_path=""
 snapshot_json_input() {
@@ -945,10 +905,9 @@ snapshot_json_input() {
       exit 2
       ;;
   esac
-  # wc の終了コード・出力（リダイレクト失敗を知らせる bash のメッセージを含むよう
-  # 2>&1 を先に書く）を捨てずに取り、失敗時のメッセージへ入れる。スナップショットが
-  # 消えた（一時ディレクトリを別プロセスが削除した）等の原因を後から切り分けるため
-  # （Issue #2002・REPAIR-4・REPAIR-12）。
+  # wc の終了コード・出力（リダイレクト失敗のメッセージを含むよう 2>&1 を先に書く）を捨てずに
+  # 取り、失敗時のメッセージへ入れる。スナップショットが消えた（一時ディレクトリを別プロセスが
+  # 削除した）等の原因を後から切り分けるため（REPAIR-4・REPAIR-12）。
   wc_out=$(wc -c 2>&1 <"$dst") || wc_rc=$?
   bytes="${wc_out//[[:space:]]/}"
   if [ "$wc_rc" -ne 0 ] || ! printf '%s' "$bytes" | grep -Eq '^[0-9]+$'; then
@@ -1007,16 +966,11 @@ fi
 require_trusted_dir_chain "--target-dir" "$target_dir"
 target_dir_real="$trusted_dir"
 
-# fio の `--directory`/`--filename` は ':' をリスト区切り文字として解釈し
-# （fio 本体の `filename.c` の `add_file`/`get_next_filename` 周辺が
-# `FIO_ARR_SEP`（':'）でディレクトリ・ファイル名リストを分割する。マニュアルの
-# `directory=str`/`filename=str` の「複数指定は ':' 区切り」という記述と一致する。
-# エスケープは `\:`。この環境に fio が無く実機での再現確認はしていない）、
-# ':' を含む正規化後のパスを渡すと fio が意図しない複数ディレクトリへ書き込みうる。
-# `cleanup()` は専用サブディレクトリ 1 つしか消さないため、他の書き込み先にデータファイルが
-# 残留する（security.md の「ボリューム外へ書き込める経路を作らない」に反する）。
-# 解決後の値を検証し、シンボリックリンク解決や相対解釈で ':' が入り込む
-# 余地を残さない。
+# fio の `--directory`/`--filename` は ':' をリスト区切りとして解釈する（fio 本体の `filename.c` が
+# `FIO_ARR_SEP`（':'）で分割し、マニュアルの「複数指定は ':' 区切り」と一致する。エスケープは `\:`。
+# 実機での再現確認は未実施）。':' を含むパスを渡すと意図しない複数ディレクトリへ書き込みうるうえ、
+# `cleanup()` は専用サブディレクトリ 1 つしか消さずデータが残留する（security.md の
+# 「ボリューム外へ書き込める経路を作らない」に反する）。解決後の値を検証し、':' が入る余地を残さない。
 if [ "$target_dir_real" != "${target_dir_real//:/}" ]; then
   err "invalid-input" "--target-dir must not contain ':' (fio treats ':' as a directory/filename list separator): $target_dir_real"
   exit 2
@@ -1024,15 +978,12 @@ fi
 
 fio_out_json="${tmp_dir}/fio-output.json"
 
-# データファイルの置き場として、--target-dir 内に実行ごとの専用サブディレクトリを
-# 新規作成する（security.md の symlink・ボリューム外書き込み対策）。
-# 固定パス `${target_dir_real}/${FIXED_FILENAME}` を直接 fio に渡すと、事前に置かれた
-# 同名 symlink を fio がたどってリンク先（ボリューム外）を --size 分上書きする。
-# 「symlink・既存ファイルなら拒否（exit 2）」という事前検査は検査から fio の open
-# までの競合（TOCTOU）を原理的に塞げないため採らない。`mktemp -d` は一意な名前で
-# mkdir(2)（最終要素が既存の symlink なら EEXIST で失敗し、たどらない）を 0700 で
-# 行うため、作成後のサブディレクトリ内へ第三者（root 以外）がエントリを置けない。
-# fio にはこのサブディレクトリ内の固定ファイル名だけを渡す。
+# データファイルの置き場として、--target-dir 内に実行ごとの専用サブディレクトリを新規作成する
+# （security.md の symlink・ボリューム外書き込み対策）。固定パスを fio に渡すと、事前に置かれた
+# 同名 symlink をたどってリンク先（ボリューム外）を --size 分上書きされる。事前検査は検査から
+# fio の open までの競合（TOCTOU）を塞げないため採らない。`mktemp -d` は一意な名前で
+# mkdir(2)（最終要素が既存の symlink なら EEXIST で失敗しパスをたどらない）を 0700 で行い、
+# 作成後は第三者（root 以外）がエントリを置けない。fio にはその中の固定ファイル名だけを渡す。
 if ! run_dir=$(mktemp -d "${target_dir_real}/fandhe-fio-randwrite-4k.XXXXXXXXXX" 2>/dev/null) || [ -z "$run_dir" ] || [ ! -d "$run_dir" ] || [ -L "$run_dir" ]; then
   run_dir=""
   err "invalid-input" "could not create a private working directory under --target-dir: $target_dir_real"
@@ -1060,8 +1011,7 @@ fio_args=(
   --iodepth="$iodepth"
   --numjobs="$numjobs"
   --end_fsync=1
-  # 値なしの --group_reporting は実 fio が job options に記録せず、実行条件の照合が
-  # 通らないため、値つきで渡す（#1924）
+  # 値なしの --group_reporting は実 fio が job options に記録せず、実行条件の照合が通らないため値つきで渡す
   --group_reporting=1
   --output-format=json
   --output="$fio_out_json"

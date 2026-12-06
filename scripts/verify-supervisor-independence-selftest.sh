@@ -29,7 +29,7 @@ root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 
 pass() { echo "PASS: $1"; }
-# 失敗時は現在の case の stderr を 1 case につき 1 回だけ出す（CI ログから原因を辿れるようにする。#2154・REPAIR-4）。
+# 失敗時は現在の case の stderr を 1 case につき 1 回だけ出す（CI ログから原因を辿れるようにする。REPAIR-4）。
 err_shown=""
 fail() {
   echo "FAIL: $1" >&2
@@ -40,14 +40,14 @@ fail() {
   fi
 }
 
-# スタブ群。実バイナリの契約（#1717・#1819）に合わせ、CLI は `--root R create --bundle B <id>`、systemd-run は
+# スタブ群。実バイナリの契約に合わせ、CLI は `--root R create --bundle B <id>`、systemd-run は
 # `--user --scope --quiet -p Delegate=yes -- <cmd...>`（exec するので pid は変わらない）、supervisor は
 # `start --root R [--restart P] <id>`（標準出力が FIFO でなければ ERR で終了）だけを受理し、他は終了コード 2 にする。
 # supervisor スタブはコンテナ側プロセスを 1 つ起動して `FCSUP1 OK <pid>` を出す。
 # STUB_MODE: normal（監視プロセスが死んでもコンテナは残る）/ collateral（対象の死で他の監視プロセスも死ぬ）/
 # die_with_target（対象のコンテナが監視プロセスと共に死ぬ）/ other_dies（他コンテナが対象の死で死ぬ）/
 # scrub_env（コンテナ側プロセスが環境変数を継承しない）/ no_ready（報告を出さない）/ err_report（FCSUP1 ERR）/ bad_report（書式不正）/ short_start（最後の launcher が起動直後に終了）/ restart（コンテナを再起動する）/ restart_aux（補助プロセスだけ増やす）/ restart_short（再起動後すぐ終了）/ restart_sup_dies（再起動後に監視プロセスが終了）/ restart_alias（同名・別コマンドの補助プロセスだけ増やす）/ many_kids（子孫が走査上限 512 件を超える）/ mid_only（対象だけ、一時的な中間プロセスを観測させた後、報告なしで終了し、木の外の init を残す）。
-# split_report（対象の報告行を pid の途中で 2 回に分けて書く。#2154）。
+# split_report（対象の報告行を pid の途中で 2 回に分けて書く）。
 # 待機はすべて組み込みの read -t（fork しない）で行い、一過性の子プロセスを作らない。
 mkdir -m 0755 "${root}/bin"
 cat >"${root}/bin/fandhe-container" <<'STUB'
@@ -268,7 +268,7 @@ else
   fail "normal: target_container_reparented_to is not a pid ($(json_get target_container_reparented_to "$OUT"))"
 fi
 if grep -q -e '/fandhe-container-supervisor' -e "${root}" "$OUT" "$ERR"; then fail "normal: output leaks a path"; else pass "normal: output has no binary/bundle path"; fi
-# stop 経由の後始末（#2163・CLI-1・SUP-5）: 対象（-3）を除く 4 個へ stop を呼び、create の後に呼ぶ。
+# stop 経由の後始末（CLI-1・SUP-5）: 対象（-3）を除く 4 個へ stop を呼び、create の後に呼ぶ。
 expect_eq "normal: stop calls" "selfsi-1 selfsi-2 selfsi-4 selfsi-5" "$(sed -n 's/^stop //p' "$(dirname "$OUT")/cli.log" | tr '\n' ' ' | sed 's/ $//')"
 expect_eq "normal: create calls" 5 "$(grep -c '^create ' "$(dirname "$OUT")/cli.log")"
 expect_eq "normal: first stop comes after the last create" "stop" "$(sed -n '6p' "$(dirname "$OUT")/cli.log" | cut -d' ' -f1)"
@@ -307,7 +307,7 @@ expect_eq "collateral: supervisors_alive_after_kill" 0 "$(json_get supervisors_a
 expect_eq "collateral: result" fail "$(json_get result "$OUT")"
 if [ -e "${root}/c2-result.json" ]; then fail "collateral: --output must not be created on failure"; else pass "collateral: no --output on failure"; fi
 
-# 2b. 報告行が pid の途中で分かれて届いても、完全な 1 行になるまで待って受理する（#2154・SUP-5・REPAIR-5）。
+# 2b. 報告行が pid の途中で分かれて届いても、完全な 1 行になるまで待って受理する（SUP-5・REPAIR-5）。
 run_case split_report
 expect_eq "split_report: exit code" 0 "$RC"
 expect_eq "split_report: supervisors_alive_after_kill" 4 "$(json_get supervisors_alive_after_kill "$OUT")"
@@ -449,7 +449,7 @@ ln -s "${root}/systemd-run" "${root}/systemd-run-link"
 arg_case "symlink systemd-run" --bin-dir "${root}/bin" --systemd-run "${root}/systemd-run-link" --bundle "${root}/bundle"
 
 # 10b. config.json の root.path が複製内の相対パスでなければ、複製・create・起動の前に 2 で拒否する
-# （cp -a は root.path を書き換えず、絶対パスだと全コンテナが元の同じ rootfs を共有する。codex 指摘 PRRT_kwDOUq78ts6tKUN5）。
+# （cp -a は root.path を書き換えず、絶対パスだと全コンテナが元の同じ rootfs を共有するため）。
 mk_bundle() { # <名前> <config.json の内容>
   mkdir -m 0755 "${root}/$1" "${root}/$1/rootfs"
   printf '%s\n' "$2" >"${root}/$1/config.json"

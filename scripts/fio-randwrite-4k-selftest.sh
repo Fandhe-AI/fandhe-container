@@ -1,27 +1,23 @@
 #!/usr/bin/env bash
 # scripts/fio-randwrite-4k.sh の自己テスト（TASK-25.1・IO-8・REPAIR-12）。
 #
-# 役割: 実 fio を必要としない `--from-json` モードと固定 fixture
-# （scripts/testdata/fio-bench/）で、終了コードと変換結果の値を具体値で照合する
-# （REPAIR-12: 受け入れ基準を機械照合する）。run モードの経路は起動コマンド組み立て
-# （引数検証・symlink・上限チェック・欠如ツール検出・後始末）を最小の fio スタブで
-# 確認する（実 fio は使わない）。専用サブディレクトリへの書き込み・事前に置かれた
-# symlink を踏まないこと・--output の検証後に置かれた symlink を拒否することも
-# スタブで照合する（security.md）。fio JSON の実行条件（job options・jobname・jobs 件数・
-# error）の照合と総書き込み量（--size × --numjobs）の上限の境界も、fixture と
-# 受け取ったオプションを job options に記録するスタブで照合する（IO-8）。
-# run モードは対象スクリプト自体が GNU coreutils の
-# `timeout`・`realpath` を要求する契約（Linux ホストのみ対象）のため、本自己テストの
-# run モード関連ケースも同じ前提（Linux・GNU coreutils）を引き継ぐ。実測（実際の
-# 書き込み性能）はここでは行わない（実測は docs/design/io-fio-bench.md の
-# 「実機での確認」節を参照）。
-# 呼び出し元は Makefile の `fio-bench-selftest` ターゲットと
-# `.github/workflows/ci.yml` の `bench-regression` ジョブ。
+# 役割: 実 fio を必要としない `--from-json` モードと固定 fixture（scripts/testdata/fio-bench/）で、
+# 終了コードと変換結果の値を具体値で照合する（REPAIR-12: 受け入れ基準を機械照合する）。run モードは
+# 起動コマンド組み立て（引数検証・symlink・上限チェック・欠如ツール検出・後始末）を最小の fio スタブで
+# 確認する（実 fio は使わない）。専用サブディレクトリへの書き込み・事前に置かれた symlink を踏まない
+# こと・--output の検証後に置かれた symlink を拒否することもスタブで照合する（security.md）。
+# fio JSON の実行条件（job options・jobname・jobs 件数・error）の照合と総書き込み量
+# （--size × --numjobs）の上限の境界も、fixture と受け取ったオプションを job options に記録する
+# スタブで照合する（IO-8）。run モードは対象スクリプトが GNU coreutils の `timeout`・`realpath` を
+# 要求する契約（Linux ホストのみ対象）のため、run モード関連ケースも同じ前提を引き継ぐ。
+# 実測（書き込み性能）は行わない（docs/design/io-fio-bench.md の「実機での確認」節を参照）。
+# 呼び出し元は Makefile の `fio-bench-selftest` ターゲットと `.github/workflows/ci.yml` の
+# `bench-regression` ジョブ。
 #
-# 期待と異なる終了コード・値が 1 件でもあれば非ゼロで終了する（fail-closed）。
-# 各ケースの失敗は failures に数えて最後まで実行を続け、末尾のサマリーで判定する
-# （`set -e` 下で判定ヘルパーが非ゼロを返すと途中で打ち切られ、後続ケースと
-# サマリーが出なくなるため、ヘルパーは常に 0 を返し、ケース結果は変数で渡す）。
+# 期待と異なる終了コード・値が 1 件でもあれば非ゼロで終了する（fail-closed）。各ケースの失敗は
+# failures に数えて最後まで実行し、末尾のサマリーで判定する（`set -e` 下で判定ヘルパーが非ゼロを
+# 返すと途中で打ち切られ後続ケースとサマリーが出なくなるため、ヘルパーは常に 0 を返し、
+# ケース結果は変数で渡す）。
 
 set -euo pipefail
 # 対象スクリプトは書き込み先の全パス要素に「group・other が書き込めない」ことを要求する。
@@ -40,7 +36,7 @@ failures=0
 tmp_root=$(mktemp -d)
 trap 'rm -rf "$tmp_root"' EXIT
 # 各ケースのスタブは tmp_root 内に置き、PATH の前置き代入でそのケースだけに効かせる
-# （ケース間・並列の自己テスト間で共有しない。Issue #2002・REPAIR-12）。対象スクリプトの
+# （ケース間・並列の自己テスト間で共有しない。REPAIR-12）。対象スクリプトの
 # 一時ディレクトリ（TMPDIR 配下）も tmp_root の中へ閉じ、後始末の漏れを末尾で照合する。
 script_tmp="${tmp_root}/script-tmp"
 mkdir -m 0700 "$script_tmp"
@@ -175,7 +171,7 @@ run_case_msg "from-json-wrong-jobname" 2 "jobs[0].jobname must be" --from-json "
 run_case_msg "from-json-extra-option" 2 "unexpected fio options (only the options passed in run mode are accepted): rate_iops" --from-json "${fixtures_dir}/fio-3-extra-option.json" --label x
 run_case_msg "from-json-two-jobs" 2 "exactly one entry" --from-json "${fixtures_dir}/fio-3-two-jobs.json" --label x
 run_case_msg "from-json-job-error" 2 "jobs[0].error must be present and 0 (got 5)" --from-json "${fixtures_dir}/fio-3-job-error.json" --label x
-# time_based は総書き込み量の上限を無効にするため受け付けない（Codex P1）
+# time_based は総書き込み量の上限を無効にするため受け付けない
 run_case_msg "from-json-time-based-present" 2 "unexpected fio options (only the options passed in run mode are accepted): time_based" --from-json "${fixtures_dir}/fio-3-time-based-present.json" --label x
 # 同じ fixture でも、CLI の条件（既定値を含む）と食い違えば拒否する（出力の params が
 # 元の fio 実行条件と一致することの保証）
@@ -192,7 +188,7 @@ run_case "from-json-global-options" 0 --from-json "${fixtures_dir}/fio-3-global-
 # --target-dir は run モード専用。併用すると黙って無視されるため拒否する
 run_case_msg "from-json-with-target-dir" 2 "cannot be combined with --from-json" --from-json "${fixtures_dir}/fio-3-ok.json" --label x --target-dir /tmp
 
-# 必須オプションの欠落（Codex P1: 「値があるときだけ照合」の穴を塞いだことの確認）。
+# 必須オプションの欠落（「値があるときだけ照合」の穴を塞いだことの確認）。
 # 許可リストの 14 項目それぞれを fio-3-ok.json の job options から 1 つだけ消した
 # JSON を作り、どれを消しても exit 2 かつその項目名を挙げて拒否することを照合する。
 missing_dir="${tmp_root}/missing-option-fixtures"
@@ -203,7 +199,7 @@ for key in name directory filename rw bs ioengine direct size runtime iodepth nu
   run_case_msg "from-json-missing-option-${key}" 2 "fio option ${key} " --from-json "$missing_fixture" --label x
 done
 
-# group_reporting は値つき "1" のみ許可（実 fio 3.36 は値なしを job options に出さない。#1924）
+# group_reporting は値つき "1" のみ許可（実 fio 3.36 は値なしを job options に出さない）
 jq 'del(.jobs[0]["job options"].group_reporting)' "${fixtures_dir}/fio-3-ok.json" >"${missing_dir}/no-group-reporting.json"
 run_case_msg "from-json-no-group-reporting" 2 'fio option group_reporting must be "1" (got null)' --from-json "${missing_dir}/no-group-reporting.json" --label x
 run_case_msg "from-json-no-group-reporting-hint" 2 "re-run fio with --group_reporting=1" --from-json "${missing_dir}/no-group-reporting.json" --label x
@@ -247,8 +243,8 @@ else
 fi
 
 # 見張り（watchdog）の SIGTERM 停止で EXIT trap が走り一時ディレクトリが消える競合の回帰
-# （snapshot_json_input の watchdog を fork 直後に停止していた。CI で ~4% の頻度で
-# "could not determine the size" になった）。--from-json を繰り返し、1 回も失敗しない。
+# （snapshot_json_input の watchdog の fork 直後の停止。"could not determine the size" になる）。
+# --from-json を繰り返し、1 回も失敗しない。
 race_runs=300
 race_failed=0
 race_first_err=""
@@ -419,13 +415,12 @@ PATH="$common_bin" run_case_msg "missing-fio-tool" 3 "fio is required" --target-
 # 使う既存 PATH は残すため、以降のケースは stub_bin を PATH の先頭に prefix する）。
 stub_bin="${tmp_root}/stub-bin"
 mkdir -p "$stub_bin"
-# fio スタブは実 fio 3.36 と同じく、受け取った `--key=value` だけを
-# `jobs[0]["job options"]` に正規名→入力文字列で記録した JSON を（値なしフラグは記録しない。#1825）
-# --output へ書く（fio 本体の parse.c `add_to_dump_list`・stat.c `json_add_job_opts` と
-# 同じ形。run モードの出力も --from-json と同じ実行条件の照合を通ることを確かめるため）。
-# 加えて --directory/--filename が指す固定データファイルも実際に作る
-# （run-cleanup-no-leftover-files が「後始末で実在するファイルが消える」ことを確認
-# できるようにするため）。
+# fio スタブは実 fio 3.36 と同じく、受け取った `--key=value` だけを `jobs[0]["job options"]` に
+# 正規名→入力文字列で記録した JSON（値なしフラグは記録しない）を --output へ書く
+# （fio 本体の parse.c `add_to_dump_list`・stat.c `json_add_job_opts` と同じ形。run モードの出力も
+# --from-json と同じ実行条件の照合を通ることを確かめるため）。加えて --directory/--filename が指す
+# 固定データファイルも実際に作る（run-cleanup-no-leftover-files が「後始末で実在するファイルが
+# 消える」ことを確認できるようにするため）。
 fio_stub="${stub_bin}/fio"
 cat >"$fio_stub" <<STUB
 #!/usr/bin/env bash
@@ -475,8 +470,7 @@ PATH="$stub_path" run_case "run-invalid-runtime-zero" 2 --target-dir /tmp --labe
 PATH="$stub_path" run_case "run-invalid-runtime-leading-zero" 2 --target-dir /tmp --label x --runtime 08
 PATH="$stub_path" run_case "run-invalid-size-leading-zero" 2 --target-dir /tmp --label x --size 08m
 PATH="$stub_path" run_case "run-invalid-size-oversized" 2 --target-dir /tmp --label x --size 999999g
-# --size は 4 KiB（--bs）以上かつ 4 KiB の倍数に限る（Codex P2）。単位なしのバイト数は
-# 既存の書式（単位必須）で拒否する
+# --size は 4 KiB（--bs）以上かつ 4 KiB の倍数に限る。単位なしのバイト数は既存の書式（単位必須）で拒否する
 size_target="${tmp_root}/size-align-target"
 mkdir -p "$size_target"
 PATH="$stub_path" run_case_msg "run-size-1k-below-block" 2 "--size must be at least 4096 bytes and a multiple of 4096 bytes" --target-dir "$size_target" --label x --runtime 5 --size 1k
@@ -634,10 +628,9 @@ else
   failures=$((failures + 1))
 fi
 
-# 回帰テスト（Codex P0）: 検証後に --output のパスへ FIFO を指す symlink を置かれても
-# リンク先を開かない。旧実装（bash の noclobber）は既存の通常ファイル以外を
-# O_CREAT なしで開くため、読み手のいない FIFO の open で止まっていた。ハングを
-# 検出できるよう timeout 付きで起動し、124（タイムアウト）ではなく 2 を期待する。
+# 回帰テスト: 検証後に --output のパスへ FIFO を指す symlink を置かれてもリンク先を開かない
+# （bash の noclobber は既存の通常ファイル以外を O_CREAT なしで開くため、読み手のいない FIFO の
+# open で止まる）。ハングを検出できるよう timeout 付きで起動し、124 ではなく 2 を期待する。
 race_fifo="${tmp_root}/race-fifo"
 mkfifo "$race_fifo"
 race_fifo_output="${tmp_root}/race-fifo-output.json"
@@ -700,14 +693,12 @@ else
 fi
 
 # --------------------------------------------------
-# 全体自己監査の回帰テスト（TOCTOU・外部コマンドの失敗による fail-open・上限の
-# すり抜け・symlink）。PR #1129 の Codex P0/P1 と同種の穴をまとめて照合する
+# 全体自己監査の回帰テスト（TOCTOU・外部コマンドの失敗による fail-open・上限のすり抜け・symlink）
 # --------------------------------------------------
-# ディレクトリの権限確認は find が「安全」と判定したときだけ通す（fail-closed）。
-# find が失敗する・何も出力しない（旧実装は空出力を合格扱いにしていた）状況を
-# find スタブで再現する。スタブ以外のツールは実物を使う。
-# スタブは対象のディレクトリ（名前に perm-check- を含むもの）の判定だけを壊し、
-# それ以外（一時ディレクトリ等の祖先の判定）は実物の find に渡す。
+# ディレクトリの権限確認は find が「安全」と判定したときだけ通す（fail-closed）。find が失敗する・
+# 何も出力しない（空出力を合格扱いにしない）状況を find スタブで再現する。スタブ以外は実物を使う。
+# スタブは対象のディレクトリ（名前に perm-check- を含むもの）の判定だけを壊し、それ以外
+# （一時ディレクトリ等の祖先の判定）は実物の find に渡す。
 find_fail_bin="${tmp_root}/find-fail-bin"
 find_empty_bin="${tmp_root}/find-empty-bin"
 mkdir -p "$find_fail_bin" "$find_empty_bin"
@@ -745,7 +736,7 @@ printf '#!/usr/bin/env bash\ncat >/dev/null\necho "not-a-number"\n' >"${wc_bad_b
 chmod +x "${wc_bad_bin}/wc"
 PATH="${wc_bad_bin}:${PATH}" run_case_msg "from-json-size-check-non-numeric-wc" 2 "could not determine the size of --from-json input" \
   --from-json "${fixtures_dir}/fio-3-ok.json" --label x
-# 失敗メッセージに wc の出力が入る（Issue #2002。原因の切り分け用）
+# 失敗メッセージに wc の出力が入る（原因の切り分け用）
 PATH="${wc_bad_bin}:${PATH}" run_case_msg "from-json-size-check-non-numeric-wc-shows-output" 2 "output 'not-a-number'" \
   --from-json "${fixtures_dir}/fio-3-ok.json" --label x
 # wc が非 0 で終了する場合は終了コードと stderr を出して拒否する
@@ -786,8 +777,8 @@ TMPDIR="$rm_fail_tmp" PATH="${rm_fail_bin}:${PATH}" run_case_msg "cleanup-failur
 TMPDIR="$rm_fail_tmp" PATH="${rm_fail_bin}:${PATH}" run_case_msg "cleanup-failure-keeps-exit-2" 2 "warning: cleanup-failed" \
   --from-json "${fixtures_dir}/fio-3-wrong-rw.json" --label x
 
-# ルートからの全パス要素の検証（Codex P0: 祖先ディレクトリの差し替え）。祖先・最終
-# ディレクトリのどれかが group 書き込み可なら拒否し、何も作らない（chmod で再現できる範囲）
+# ルートからの全パス要素の検証（祖先ディレクトリの差し替え対策）。祖先・最終ディレクトリの
+# どれかが group 書き込み可なら拒否し、何も作らない（chmod で再現できる範囲）
 gw_parent="${tmp_root}/group-writable-ancestor"
 mkdir -p "${gw_parent}/inner-target" "${gw_parent}/inner-output"
 chmod 775 "$gw_parent"
@@ -863,10 +854,10 @@ FIO_STUB_OPTS_LOG="$nt_opts_log" PATH="$stub_path" run_case "run-without-time-ba
 check_json_value "run-fio-args-have-no-time-based" "$nt_opts_log" 'has("time_based")' 'false'
 check_json_value "run-fio-args-runtime-and-size" "$nt_opts_log" '[.runtime, .size, .numjobs]' '["5", "256m", "1"]'
 
-# 計測データ（run モードの専用サブディレクトリ）を後始末で削除できなければ、残った
-# パスを出して exit 4 で終わる（Codex P1。大容量のデータが黙って残るのを防ぐ）。
-# rm スタブ（失敗する・成功を装って何も消さない）で再現する。本来の終了コードが
-# 非ゼロ（fio の出力が条件不一致で exit 2）でも exit 4 を優先し、元の値も出す。
+# 計測データ（run モードの専用サブディレクトリ）を後始末で削除できなければ、残ったパスを出して
+# exit 4 で終わる（大容量のデータが黙って残るのを防ぐ）。rm スタブ（失敗する・成功を装って
+# 何も消さない）で再現する。本来の終了コードが非ゼロ（fio の出力が条件不一致で exit 2）でも
+# exit 4 を優先し、元の値も出す。
 rm_noop_bin="${tmp_root}/rm-noop-bin"
 mkdir -p "$rm_noop_bin"
 printf '#!/usr/bin/env bash\nexit 0\n' >"${rm_noop_bin}/rm"
@@ -898,9 +889,8 @@ TMPDIR="$data_left_tmp" FIO_STUB_OVERRIDE_OPTS='{"rw":"randrw"}' PATH="${rm_fail
   run_case_msg "run-data-cleanup-fail-overrides-exit-2" 4 "the run had already failed with exit status 2" \
   --target-dir "$data_left_failed_target" --label x --runtime 5
 
-# 一時ディレクトリは TMPDIR を先に実体へ解決・検証し、その下に mktemp -d したパスを
-# そのまま使う（Cursor Medium）。TMPDIR が symlink 経由でも、fio の JSON 出力先は
-# 実体側の fandhe-fio-bench.XXXXXXXXXX の中になる
+# 一時ディレクトリは TMPDIR を先に実体へ解決・検証し、その下に mktemp -d したパスをそのまま使う。
+# TMPDIR が symlink 経由でも、fio の JSON 出力先は実体側の fandhe-fio-bench.XXXXXXXXXX の中になる
 tmpdir_real="${tmp_root}/tmpdir-real"
 mkdir -p "$tmpdir_real"
 ln -s "$tmpdir_real" "${tmp_root}/tmpdir-link"
@@ -1052,8 +1042,8 @@ snapshot_case "fifo-open-blocks" 2 "could not be read within 2s" "${tmp_root}/sn
 snapshot_case "missing" 2 "could not be opened" "${tmp_root}/snapshot-no-such-file"
 
 # 検証中に一時ディレクトリごとスナップショットが消えた場合、診断に wc の出力と
-# スナップショット・一時ディレクトリの有無が入る（Issue #2002。#2083 の競合の切り分け用）。
-# head のスタブが入力をコピーした直後に一時ディレクトリを消し、決定的に再現する
+# スナップショット・一時ディレクトリの有無が入る。head のスタブが入力をコピーした直後に
+# 一時ディレクトリを消し、決定的に再現する
 vanish_bin="${tmp_root}/vanish-bin"
 mkdir -p "$vanish_bin"
 # shellcheck disable=SC2016 # スタブへ書き出す文字列であり、$SNAPSHOT_STUB_TMPDIR はスタブ側で展開させる

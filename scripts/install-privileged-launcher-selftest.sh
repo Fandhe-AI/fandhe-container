@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/install-privileged-launcher.sh の自己テスト（TASK-171 追補・#1721・#2068・#2137・MS-9・SUP-14・SEC-1・PLUG-11・REPAIR-5・REPAIR-12）。
+# scripts/install-privileged-launcher.sh の自己テスト（TASK-171・MS-9・SUP-14・SEC-1・PLUG-11・REPAIR-5・REPAIR-12）。
 #
 # 役割: 実行のたびに mktemp -d 配下へスタブ（stat / mkdir / flock / mktemp / dd / sha256sum / chown / chmod / setcap / getcap / ln / mv / rm / id）と
 #   入力元・配置先を作り、終了コード・stdout / stderr・スタブ呼び出し記録・最終ファイルの中身とモードを具体値で照合する。
@@ -687,7 +687,7 @@ env -u FANDHE_INSTALL_TEST_SANDBOX FANDHE_INSTALL_TEST_TIMEOUT_SECS=1 "${target}
 eq "timeout override outside the sandbox: exit code" 3 "${rc}"
 eq "timeout override outside the sandbox: stderr code" "error: test-seam-refused:" "$(stderr_head)"
 
-# --- 6b. 入力元の sha256 照合（#2137・SUP-14・PLUG-11） ---
+# --- 6b. 入力元の sha256 照合（SUP-14・PLUG-11） ---
 # 不一致は属性の変更も置換もせず、終了コード 3 の source-hash-mismatch で止まる。照合は複製した一時ファイルに対して行う。
 bad_hash="$(printf '0%.0s' $(seq 1 64))"
 hash_mismatch_case() { # <name> <launcher|supervisor|cli> <old|fresh>

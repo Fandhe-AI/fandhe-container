@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 実機前提ベンチ（起動レイテンシ p95。lib.sh の BENCH_MANUAL_NAMES）の結果を基準値と比べる
-# （make bench-check-manual。#1901・TASK-190 追補・REPAIR-8）。
+# （make bench-check-manual。TASK-190・REPAIR-8）。
 #
 # 役割: 起動 p95 は Linux 6.12 以上・非 root・非特権 user namespace・systemd-run --user を要し、GitHub ホステッド
 # runner では動かないため CI の bench-regression では測らない（BENCH_NAMES 外）。人が実機で
@@ -15,7 +15,7 @@
 #   BENCH_METRICS          任意。metrics の SSOT（既定 benches/metrics.json）
 #   BENCH_HOST_KIND        基準値があるとき必須。ただし結果の host_kind（ハーネスの自動判定）が語彙内なら省略できる。
 #                          実測したホストの種類（bare-metal / vm / wsl2。lib.sh の語彙）。結果の値と食い違えば 2。
-#                          結果の .arch と基準値の host.arch、または host.kind が食い違うと比較せず 2（#2095）
+#                          結果の .arch と基準値の host.arch、または host.kind が食い違うと比較せず 2
 #
 # 終了コード: 0 合格（基準値が無い間は skip: を出して 0。結果の検査は行う）/ 1 回帰を検出 / 2 入力エラー。
 # 失敗した実行（metrics が空・failures.total > 0・leftover_ids 有り）は基準値の有無に関わらず 2（fail-closed）。
@@ -82,7 +82,7 @@ if ! jq -e --argjson m "${manual_json}" \
 fi
 
 # 環境の機械照合（fail-closed）: 基準値の host（arch・kind）と結果の環境が食い違う比較は行わない。
-# 食い違いを偽の合格・偽の回帰にしないため、比較スクリプトを呼ぶ前に 2 で終える（#2095・REPAIR-8）。
+# 食い違いを偽の合格・偽の回帰にしないため、比較スクリプトを呼ぶ前に 2 で終える（REPAIR-8）。
 base_arch="$(jq -r '.host.arch // "" | if type == "string" then . else "" end' "${BENCH_MANUAL_BASELINE}" 2>/dev/null || true)"
 base_kind="$(jq -r '.host.kind // "" | if type == "string" then . else "" end' "${BENCH_MANUAL_BASELINE}" 2>/dev/null || true)"
 if ! bench_manual_in_vocab "${base_arch}" "${BENCH_MANUAL_ARCHES}" || ! bench_manual_in_vocab "${base_kind}" "${BENCH_MANUAL_HOST_KINDS}"; then

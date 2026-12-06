@@ -5,7 +5,7 @@
 # 1 つ起動し、kill されたらバックオフ 100ms 後に再起動して state.json とログを更新する。環境変数 STUB_MODE で挙動を切り替える）を生成し、終了コード・
 # 出力 JSON・後始末（スタブ由来プロセスの残存 0）を具体値で照合する。実コンテナ・実ランタイム・root は
 # 使わない（実機での実測と SUP-3 の判定は #491・TASK-160.h1 で人間が行う）。
-# 後始末の delete（OCI-6・#2157）: CLI スタブは `--root R delete <id>` も受理し、STUB_DELETE（ok / reject / hang / slow）で
+# 後始末の delete（OCI-6）: CLI スタブは `--root R delete <id>` も受理し、STUB_DELETE（ok / reject / hang / slow）で
 # 拒否・ハング・遅延を注入する。supervisor スタブは `--restart on-failure:N` で再起動回数が N に達した後の終了で stopped を
 # 記録して自分で終わる（実 supervisor の RetriesExhausted 相当）。
 # 呼び出し元は Makefile の `restart-latency-selftest` と CI の bench-regression ジョブ。
@@ -86,7 +86,7 @@ mkfifo "$root/spawn.req"
 ) &
 helper_pids+=("$!")
 
-# スタブ群。実バイナリの契約（#1717・#1819）に合わせ、CLI は `--root R create --bundle B <id>`（state.json を created で作る）、
+# スタブ群。実バイナリの契約に合わせ、CLI は `--root R create --bundle B <id>`（state.json を created で作る）、
 # systemd-run は `--user --scope --quiet -p Delegate=yes -- <cmd...>`（exec するので pid は変わらない）、supervisor は
 # `start --root R --restart <p> <id>`（create 済みで、標準出力が FIFO のときだけ受理し、`FCSUP1 OK <コンテナ pid>` を出す）だけを
 # 受理し、他は終了コード 2 にする。supervisor スタブは kill 検知後に既定のバックオフ 100ms（restart.rs の DEFAULT_BACKOFF 相当）
@@ -412,7 +412,7 @@ if run_case observed_vals 0 normal "109000 101000 102000 103000 104000 105000" -
 fi
 STUB_DELAY=""
 
-# --- 壁時計と単調時計の照合（#5105） ---
+# --- 壁時計と単調時計の照合 ---
 # BASH_ENV で本体だけに DEBUG trap を入れ、CLOCK_AT で始まるコマンドの直前に CLOCK_DO を 1 回実行する。
 # 挟めたことは記録で確かめる（本体の変更で空振りしたら失敗する）。
 cat >"${root}/clock.bash" <<'CLOCK'
@@ -507,7 +507,7 @@ reclaim_kept foreign_young
 if grep -q 'refusing to send a signal' "${root}/foreign_young.err"; then pass "foreign_young: refused to signal"; else fail "foreign_young: refusal message missing"; fi
 
 # 一時的な中間プロセスだけが観測され init の記録が無い場合は、コンテナ全体を追跡できた扱いにせず終了コード 4 にする
-# （状態を残し、木の外の init へシグナルを送らない。codex 指摘 PRRT_kwDOUq78ts6tKUN0・SUP-5）
+# （状態を残し、木の外の init へシグナルを送らない。SUP-5）
 run_leftover_case mid_only 4 mid_only --trials 1 --warmup 0 --timeout 3
 expect_unpublished mid_only
 expect_survivor mid_only "${root}/d-mid_only/init"
@@ -524,7 +524,7 @@ if no_residue "${root}/d-decoy"; then pass "decoy: no stub residue"; else fail "
 RESTART_LATENCY_STOP_WAIT_S=0 run_case stray 0 stray "" --trials 1 --warmup 0 --timeout 10 || true
 if [ "$(wc -l <"${root}/d-stray/pids" 2>/dev/null || echo 0)" -ge 3 ]; then pass "stray: stray pid recorded"; else fail "stray: stub did not record the stray pid"; fi
 
-# --- 後始末の delete（OCI-6・#2157） ---
+# --- 後始末の delete（OCI-6） ---
 # 拒否: 終了コード 4・結果は公開しない・状態を残す・stderr の固定書式の行にコードだけを出す（message のパスは出さない）
 STUB_DELETE=reject run_case del_reject 4 normal "101000 101000" --trials 1 --warmup 0 --timeout 10 || true
 expect_unpublished del_reject
@@ -734,7 +734,7 @@ if grep -q 'cleanup-failed' "${root}/err_report.err"; then pass "err_report: cle
 kept="$(sed -n 's/.*state kept at \(\/[^)]*\))*$/\1/p' "${root}/err_report.err" | head -n 1)"
 if [ -n "$kept" ] && [ -d "$kept" ]; then pass "err_report: state kept"; rm -rf -- "$kept"; else fail "err_report: state not kept"; fi
 # 起動中に空の snapshot が取られてから ERR で終了しても、子孫を 1 つも記録できていなければ追跡不能（終了コード 4・状態保持）
-# 報告行が 10ms のポーリングを跨いで分割到着しても、継ぎ足して解析できること（Issue #2213・SUP-3）。
+# 報告行が 10ms のポーリングを跨いで分割到着しても、継ぎ足して解析できること（SUP-3）。
 # 注意: 改行消失（bash 5.2 の read -t が消費済みの改行を捨てる競合）そのものはスタブから決定的に起こせない。
 # 本ケースは新しい読み方の形（途中の継ぎ足し・改行のデータ扱い・終了後の読み切り）を固定するガードである。
 for gap in 0.012 0.025; do
@@ -840,7 +840,7 @@ fi
 
 # --help は冒頭コメントを出し、SUP-3 を明記している。出力（約 10 KB）を grep -q へ直接パイプすると、
 # grep が一致して先に終わった後の sed の書き込みが SIGPIPE（141）になり pipefail で偶発的に失敗するため、
-# 変数に取ってから照合する（#1726）。
+# 変数に取ってから照合する。
 if help_out="$(bash "$target" --help)" && grep -q 'SUP-3' <<<"$help_out"; then pass "help: mentions SUP-3"; else fail "help: SUP-3 missing"; fi
 
 # --output は新規ファイルにだけ書く

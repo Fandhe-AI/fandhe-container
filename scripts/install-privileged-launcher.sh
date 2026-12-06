@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # 特権ランチャー（fandhe-container-launcher）・supervisor・CLI（fandhe-container）を固定の配置先へ同じディレクトリに
 # 置き、ランチャーにだけ file capability を付与するインストールスクリプト
-# （TASK-171 追補・#1721・#2068・MS-9・SUP-14・SEC-1・PLUG-11・CORE-6）。
+# （TASK-171・MS-9・SUP-14・SEC-1・PLUG-11・CORE-6）。
 #
-# 役割: #1454 の決定（2026-10-10）に従い、権限の付与は CLI ではなくこのスクリプト（またはパッケージの postinst）が
-#   root で行う。CLI は特権を持たず、`setup` は本スクリプトの手順を表示するだけ（#1722）。ランチャー側の実行時検証
-#   （crates/supervisor/src/launcher.rs の verify_install_chain 等）が前提とする「root 所有・g/o 書き込み不可の
-#   配置先」を、ここで作って検証する。CLI を同じ配置先へ置くのは、CLI の `start` が自分の実体（`current_exe()`）と同じ
-#   ディレクトリの supervisor を起動する（#1718）ため、かつ CLI と supervisor の起動契約（FCSUP1）の版を一組で更新して
-#   ずらさないため（#2068）。CLI には capability も setuid も付けない（supervisor と同じく読み戻しで空と 755 を確かめる）。
+# 役割: 権限の付与は CLI ではなくこのスクリプト（またはパッケージの postinst）が root で行う。CLI は特権を持たず、
+#   `setup` は本スクリプトの手順を表示するだけ。ランチャー側の実行時検証（crates/supervisor/src/launcher.rs の
+#   verify_install_chain 等）が前提とする「root 所有・g/o 書き込み不可の配置先」を、ここで作って検証する。CLI を同じ
+#   配置先へ置くのは、CLI の `start` が自分の実体（`current_exe()`）と同じディレクトリの supervisor を起動するため、
+#   かつ CLI と supervisor の起動契約（FCSUP1）の版を一組で更新してずらさないため。CLI には capability も setuid も
+#   付けない（supervisor と同じく読み戻しで空と 755 を確かめる）。
 # 呼び出し元: 人間が root で直接 / パッケージの postinst（`--dest-dir` で配置先を渡す） / `make install-launcher-selftest`
 #   （スタブのみの自己テスト。root 不要）。root での実機実行と検証は人間担当（#538・#539）。本スクリプトの中で sudo は呼ばない。
 # 使い方: install-privileged-launcher.sh --launcher <file> --launcher-sha256 <hex> --supervisor <file>
 #   --supervisor-sha256 <hex> --cli <file> --cli-sha256 <hex> [--dest-dir <絶対パス>]
 #   既定の配置先は /usr/local/libexec/fandhe-container。入力元と許可済み sha256（64 桁の 16 進）は 6 つとも必須
-#   （root が作業ツリーの暗黙の既定パスを拾わないため。ハッシュを省く既定も無い。#2137・PLUG-11 の方式に倣う）。
+#   （root が作業ツリーの暗黙の既定パスを拾わないため。ハッシュを省く既定も無い。PLUG-11 の方式に倣う）。
 # 終了コード: 0 成功 / 1 インストール操作の失敗（期限超過を含む） / 2 引数エラー / 3 前提不成立（root でない・Linux でない・
 #   配置先が信頼条件を満たさない・入力元が不正・入力元の sha256 が許可済みの値と一致しない
 #   〔`source-hash-mismatch`〕・sha256sum が無い・同じ配置先へ別のインストールが進行中） / 129・130・143 HUP・INT・TERM による中断。
@@ -56,13 +56,13 @@
 #   として扱い、置換の成否は inode の読み戻しで確かめてから復元する（確かめられなければ state-indeterminate）。
 #   後始末と復元の間は INT・HUP・TERM を無視して完遂を優先する（各操作に期限があるので有限時間で終わる。子は TERM を無視した
 #   まま起動されるので、後始末中の期限超過は KILL までの猶予を含めて最大 35 秒）。期限超過 1 回のあとの後始末は最大 7 操作。
-# 入力元の照合（#2137・SUP-14。方式は PLUG-11 の「許可済み sha256 一覧が既定」に倣う）: 複製した一時ファイル（root 所有の
+# 入力元の照合（SUP-14。方式は PLUG-11 の「許可済み sha256 一覧が既定」に倣う）: 複製した一時ファイル（root 所有の
 #   配置先の中。root 以外は変えられない）を sha256sum で計算し、引数の許可済みの値と照合してから属性を変える。入力元のパスは
 #   読み直さない（開いた後の差し替えを検出でき、rename は inode を保つので照合した中身がそのまま最終名になる）。不一致は
 #   `source-hash-mismatch`（終了コード 3）で、属性の変更も置換もしない。期待値は入力元とは別の経路（リリースの SHA256SUMS・
 #   信頼できるビルドホストで取った値）から得ること。入力元と同じ時点で計算し直した値では保護にならない。
 # 既知の未実装（実装済みを装わない）: 署名の検証は行わない（PLUG-11 の opt-in の将来拡張。差し込む位置は設計書 10 章）。
-#   ランチャーが実行時に supervisor を照合するか（#1719）も未確認（設計書 12 章）。
+#   ランチャーが実行時に supervisor を照合するか（#1719）は未確認（設計書 12 章）。
 #   nosuid マウント上の配置先では file capability / setuid が効かない（ランチャーが実行時に fail-closed で拒否する）。
 #   SIGKILL でも終わらない子（割り込めない I/O 待ち）は timeout(1) が回収を待ち続けるため、期限では打ち切れない。
 # 注意: scripts/lib.sh は source しない（cwd がリポジトリルートへ移り、postinst からの相対パス解釈が変わるため）。

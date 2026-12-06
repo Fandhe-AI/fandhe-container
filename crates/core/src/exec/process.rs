@@ -78,7 +78,7 @@
 //! - **回収済みの pid へ kill しない**: 回収と期限超過の `SIGKILL` は `ContainerChild` 内の `Mutex`
 //!   の下で回収状態を確認して行い、並行に待っても回収後（pid 再利用され得る）に `SIGKILL` を送らない。
 //!   待機が `Err` で戻ってもハンドルは残り、再試行で kill・回収できる
-//! - **exec は絶対パスのみ（launch は名前の `PATH` 探索も可）**: 稼働中コンテナへの exec は [`Entrypoint::new`] の絶対パスのみ。launch は
+//! - **exec は絶対パスか名前（launch は cwd 起点の相対パスも可）**: 稼働中コンテナへの exec は絶対パスか、名前を `PATH` で探す（#4941）。launch は
 //!   名前だけの `args[0]` を [`Entrypoint::search_path`] で pivot 後に `process.env` の `PATH` から解決する（OCI-1・#2314。
 //!   契約は `path_lookup.rs`）。`/` を含む相対パスは [`Entrypoint::cwd_relative`] で pivot と cwd の適用後に cwd 起点で解決する（OCI-1・OCI-4・#2432。
 //!   `..` は拒否）。（cwd は launch の `setup.working_dir` で pivot 直後に適用。OCI-1）・OCI `process` からの組み立て・`preserve_fds`・
@@ -1230,8 +1230,6 @@ fn open_entrypoint(
                 .and_then(keep_above_stdio)?;
             (fd, entry.path().to_path_buf())
         }
-        // 名前の探索（OCI-1・#2314）。pivot 後の `/` の下で、候補を `O_PATH` で固定して判定する（ドライバの
-        // `open` を呼ばず制御端末も取得しない。#1456）。不在・権限・`ELOOP` 等は次の候補へ進む。
         Resolution::CwdRelative(components) => {
             // `process.cwd` 起点の解決（OCI-1・OCI-4・#2432）。cwd の fd は一時的で、固定した実行ファイルの fd を
             // 得たら閉じる（標準入出力の置換をまたがない）。
@@ -1242,6 +1240,9 @@ fn open_entrypoint(
             tests::record(format!("lookup(entrypoint)={}", entry.path().display()));
             (fd, entry.path().to_path_buf())
         }
+        // 名前の探索（OCI-1・#2314・#4941）。照合済みの `root`（launch は pivot 後、exec は setns 後）の下で、
+        // 候補を `O_PATH` で固定して判定する（ドライバの `open` を呼ばず制御端末も取得しない。#1456）。
+        // 不在・権限・`ELOOP` 等は次の候補へ進む。
         Resolution::SearchPath(candidates) => {
             let mut chosen: Option<OwnedFd> = None;
             let idx = path_lookup::select_candidate(candidates, |cand| {

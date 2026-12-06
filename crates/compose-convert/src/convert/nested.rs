@@ -189,7 +189,7 @@ fn retries(v: &ComposeValue) -> Option<i64> {
 ///
 /// `NONE`・`disable: true`・解釈できない `test` は検査の意味が変わるため healthcheck 全体を `None` にして
 /// drop 1 件とする。`start_interval`・未知キーは drop 1 件で残りを変換する。
-/// 制限: イメージの `SHELL` 指定は反映しない。名前指定の argv[0] は解決せずそのまま渡す（#2439 の判断待ち）。
+/// 制限: イメージの `SHELL` 指定は反映しない。名前指定の argv[0] はそのまま渡し、supervisor がコンテナの `PATH` で探す。
 pub(super) fn convert_healthcheck(v: &ComposeValue, drops: &mut ValueDrops) -> Option<Healthcheck> {
     let m = match v {
         ComposeValue::Null => return None,

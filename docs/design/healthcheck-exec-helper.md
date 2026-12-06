@@ -1,7 +1,7 @@
 # healthcheck の exec 専用 helper（HealthProbe の本番アダプタ）
 
 > **位置づけ**: 採用した設計の判断記録（#2441・SUP-4・SUP-6・SEC-1・SEC-4・REPAIR-5・TASK-161 追補）。実装は `crates/supervisor/src/healthcheck/exec_{wire,helper,reaper,probe}.rs`。
-> 結線（monitor / supervisor 入口への `run_periodic` と `ExecHealthProbe` の組み込み・restart での付け替え）は #2953 で実装済み（本書 12 章）。argv[0] の PATH 解決と timeout 上限は #2439（オーナー判断待ち）が担い、本書では現行の拒否を保つ。
+> 結線（monitor / supervisor 入口への `run_periodic` と `ExecHealthProbe` の組み込み・restart での付け替え）は #2953 で実装済み（本書 12 章）。argv[0] の PATH 解決と timeout 上限は #4941 で実装した（`healthcheck-argv-timeout.md`）。
 
 ## 1. 目的と範囲
 
@@ -36,7 +36,7 @@
 ## 4. helper の処理順（`exec_helper::run_health_exec_main`）
 
 1. `close_fds_from(3)`、`set_dumpable(false)`
-2. 引数の検証（`--root`・`--id`・`--expect-pid`・`--timeout-ms`・`--` 以降のコマンド。各オプションはちょうど 1 回、argv[0] は絶対パス、timeout は 1ms 以上 60 秒以下）。失敗は `invalid`
+2. 引数の検証（`--root`・`--id`・`--expect-pid`・`--timeout-ms`・`--` 以降のコマンド。各オプションはちょうど 1 回、argv[0] は絶対パスか `/` を含まない名前、timeout は 1ms 以上 60 秒以下）。失敗は `invalid`
 3. 状態を読み、記録が `Running`・pid が `expect-pid`・`supervisor_pid` が起動した supervisor（helper の親は reaper で、その親。`/proc/<reaper>/stat` の ppid。読めなければ `stale`）と一致することを確かめる。不一致は `stale` で、exec も監査もしない（restart 後の古いアダプタが違反を毎回監査させない。SUP-1）
 4. launch 時の env 上書きを読む（`container_options::store::launch_env_for`。期限つきの作業スレッドで包まない: helper は単一スレッドを保つため。helper 全体の期限は exec の期限と supervisor 側の exec 子 cgroup の停止が縛る。固まった helper は保持して次の probe を `Unavailable` にする）
 5. `exec::default_audit_sink` で `FileAuditSink` を作る（SEC-4。単一スレッドのため `ControlAuditRelay` を通さず、段が落ちない）
@@ -107,7 +107,7 @@ helper の子孫（exec の worker、`FileAuditSink` が主経路のファイル
 - `cancel()` はフラグを立てるだけですぐ戻る。probe のループが 5ms 刻みで見て、cgroup の停止と reaper の終了待ちを自分で行う
 - reaper の終了後、出力と結果の EOF を 100ms だけ待つ（コマンドの子孫が書き込み端を持ち続けても待ち続けない）
 - 結果ストリームは 32 KiB で打ち切る（超過は異常として `Internal`）。診断行は JSON 形（`{"` で始まり 1 KiB 以下）のものを最大 16 本だけ stderr sink へ転送し、残りは捨てて件数を数える
-- 極端に短い timeout（1ms 等）は常に `Timeout` になる。上限・下限は #2439 の判断待ちのため変えない
+- 極端に短い timeout（1ms 等）は常に `Timeout` になる。下限は設けない（上限は 60 秒。#4941）
 
 ### 残余
 
@@ -122,13 +122,13 @@ helper の子孫（exec の worker、`FileAuditSink` が主経路のファイル
 
 rootful の supervisor は特権ランチャー由来の ambient capability で setns・cgroup join を行う。helper も同じ集合を継承する必要があるため、helper では落とさない。「子で ambient を落としてから exec する」（`privilege-separation.md` 5 章 5・10 章）は、コマンドの `execveat` の直前に満たされる: core の再適用（`reapply_restrictions`）が bounding 削除 → `PR_CAP_AMBIENT_CLEAR_ALL` → capset → 読み戻しの順で行い、`require_exec_ready`（`ExecReady`）を通らなければコマンドは起動しない。rootless の supervisor は ambient を持たない。実機での `CapAmb=0` の確認は人間担当の #539 の範囲である。
 
-## 10. argv[0] と timeout（#2439 未決）
+## 10. argv[0] と timeout（#4941）
 
-`ExecHealthProbe::new` は argv[0] が絶対パスでなければ `InvalidArgument`（固定文言。command の中身を出さない）で拒否する。60 秒超の timeout は既存の `HealthcheckSchedule::from_definition` と `probe_and_record` の拒否のまま。helper の `--timeout-ms` の上限も 60 秒。
+`ExecHealthProbe::new` は argv[0] を `ExecRequest::new` と同じ規則で検査する（絶対パスか、`/` を含まない名前。名前はコンテナの `PATH` で探す）。`/` を含む相対パスは `InvalidArgument`（固定文言。command の中身を出さない）。timeout の上限は定義の段階（`HealthcheckDefinition::parse`）で 60 秒で、helper の `--timeout-ms` の上限も 60 秒。決定と理由は `healthcheck-argv-timeout.md`。
 
 ## 11. 再評価条件
 
-- #2439 が決まり、PATH 解決や 60 秒超の timeout を許すとき
+- 60 秒超の timeout を許すとき（`healthcheck-argv-timeout.md` の 2-B）
 - core が `StateRecord` に healthcheck の出力要約を持てるようになったとき（`state.json` への要約の追加）
 - helper の起動コスト（interval が短い構成）が問題になったとき
 
@@ -151,7 +151,7 @@ rootful の supervisor は特権ランチャー由来の ambient capability で 
   スレッドを作れないときは `Unhealthy` を 1 回記録して監視を続ける。
 - **残余**: relaunch の `Running` 再記録から次の監視権取得までの数 ms は前の世代の `health` が見え得る。pid が再利用された場合の
   切り離しスレッドの極小の窓。停止の cancel で中断された判定が 1 回の失敗として数えられ得る。`monitor_with_capture` への組み込みは
-  しない（本番は `supervise_with_restart_health`）。`last_report` の inspect への表示と #2439 は未実装。実機の通し（`supervisor_bin_real`
+  しない（本番は `supervise_with_restart_health`）。`last_report` の inspect への表示は未実装。実機の通し（`supervisor_bin_real`
   への healthcheck シナリオ）は CLI の書き手の後。
 - **`@audit.log` の上限**: 定期 exec の拒否の記録でコンテナ起点に tmpfs が増えないよう、core が 16 MiB（`AUDIT_LOG_MAX_BYTES`）を超える追記を
   `size_limit_exceeded` として代替経路へ回す（`audit-delivery.md`）。

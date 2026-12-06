@@ -2400,6 +2400,8 @@ fn supervise_running(
         }
     }
 }
+#[cfg(all(target_os = "linux", feature = "start-status-test-support"))]
+pub use linux::resolve_launch_privilege_with_status;
 #[cfg(target_os = "linux")]
 pub use linux::resolve_self_launch_privilege;
 #[cfg(all(target_os = "linux", feature = "exec-test-support"))]
@@ -2664,6 +2666,21 @@ mod linux {
         let text = read_self_status()?;
         let resolved = resolve_launch_privilege(
             &text,
+            Path::new(SYSTEM_PASSWD),
+            Path::new(SYSTEM_SUBUID),
+            Path::new(SYSTEM_SUBGID),
+        )?;
+        Ok((resolved.privilege, resolved.subordinate))
+    }
+
+    /// [`resolve_self_launch_privilege`] の `/proc/self/status` の内容だけを差し替えた版（試験専用 feature
+    /// `start-status-test-support`。uid 0 の拒否 SEC-5 を非 root で通すため。設定ファイルは既定パスのまま）。
+    #[cfg(feature = "start-status-test-support")]
+    pub fn resolve_launch_privilege_with_status(
+        status_text: &str,
+    ) -> Result<(IsolationPrivilege, Option<SubordinateIdSource>), TraitError> {
+        let resolved = resolve_launch_privilege(
+            status_text,
             Path::new(SYSTEM_PASSWD),
             Path::new(SYSTEM_SUBUID),
             Path::new(SYSTEM_SUBGID),

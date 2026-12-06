@@ -319,8 +319,9 @@ impl CriPluginBackends {
         self._instance_lock.as_ref()
     }
 
-    /// 展開設定の権限モデルの解決器を差し替える（試験用。SEC-5・OCI-1・#2792）。キャッシュは作り直す。
-    #[cfg(unix)]
+    /// 展開設定の権限モデルの解決器を差し替える（試験専用 feature `pod-holder-test-support`。SEC-5・OCI-1・#2792）。
+    /// キャッシュは作り直す。
+    #[cfg(all(unix, any(test, feature = "pod-holder-test-support")))]
     #[must_use]
     pub fn with_extract_identity_resolver(
         mut self,
@@ -346,6 +347,12 @@ impl CriPluginBackends {
         let identity = (self.extract_resolver)()?;
         let options = crate::extract_identity::extract_options_for(&identity);
         Ok(self.extract_options.get_or_init(|| options).clone())
+    }
+
+    /// 展開設定の権限モデルを解決して保持する（起動時に受付の前に呼ぶ。失敗は縮退せず返す。SEC-5・CRI-2・#4764）。
+    #[cfg(unix)]
+    pub fn prepare_extract_options(&self) -> Result<(), CriError> {
+        self.extract_options().map(|_| ())
     }
 
     /// 本番の bundle 供給を作る（状態ルート配下の固定位置。要求の入力から受けない。#2433）。
@@ -2690,6 +2697,14 @@ mod tests {
             fandhe_container_cri::error::CriErrorCode::FailedPrecondition
         );
         assert_eq!(e2.code(), e1.code());
+        // 起動時の入口も同じ解決の結果を縮退せず返す（SEC-5・CRI-2・#4764）。
+        ok.prepare_extract_options().expect("startup ok");
+        assert_eq!(
+            bad.prepare_extract_options()
+                .expect_err("startup fails")
+                .code(),
+            e1.code()
+        );
     }
 
     /// CRI-2・REPAIR-12(#3506): 前回の残骸（古い `.cri/@instance.lock`）があっても消さず、別名の空のディレクトリを

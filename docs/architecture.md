@@ -20,7 +20,8 @@ workspace は次の層に分けられる。
 4. **実行層を使う core 側 crate**: `supervisor`（コンテナごとの監視プロセス）・`oci`（イメージ管理）・`gpu`（CDI）・`net`（netlink/nftables）・`stack`（TOML スキーマ）
 5. **入口**: `cli`（統一 CLI）。独立ツールとして `compose-convert`（`compose.yaml` → TOML 変換）が別枠である
 6. **plugin 境界の外側（バックエンド実装ライブラリ）**: `cri`・`platform-macos`・`platform-windows`・`microvm`。PLUG-1 上は「core」ではなく、対応する plugin バイナリから呼ばれる実装本体
-7. **plugin バイナリ（別プロセス）**: `plugin-cri`・`plugin-macos`・`plugin-windows`・`plugin-microvm`・`plugin-mcp`。UDS 境界（PLUG-2）を越えて 6. の実装ライブラリを動かす
+7. **plugin バイナリ（別プロセス）**: `plugin-cri`・`plugin-macos`・`plugin-microvm`・`plugin-mcp`。UDS 境界（PLUG-2）を越えて 6. の実装ライブラリを動かす
+8. **Windows ホストの起動役（plugin 境界の外）**: `plugin-windows`（bin `fandhe-container-windows-host`）。UDS 境界を持たず、`wsl.exe` で WSL2 ゲスト内の CLI へ中継する（#2230 の D2・D7。中継の実装は #4674）
 
 `guest-init`（`fandhe-container-guest-init`）は macOS ゲスト VM の initrd に入れる PID 1 で、ホスト側の層には属さない「ゲスト資産」である（crate-naming.md の表 #20。#1823・#1875）。通常の依存を持たず（std のみ）、`platform-macos` への依存は契約の照合試験（`tests/contract.rs`）のための `[dev-dependencies]` のみ。
 
@@ -39,7 +40,8 @@ workspace は次の層に分けられる。
 | 入口 | cli |
 | 独立ツール | compose-convert |
 | plugin 境界の外側（バックエンド実装） | cri・platform-macos・platform-windows・microvm |
-| plugin バイナリ | plugin-cri・plugin-macos・plugin-windows・plugin-microvm・plugin-mcp |
+| plugin バイナリ | plugin-cri・plugin-macos・plugin-microvm・plugin-mcp |
+| Windows ホストの起動役（plugin 境界の外） | plugin-windows |
 | ゲスト資産（ホスト側の層の外） | guest-init |
 | ベンチ専用 | benches |
 
@@ -69,9 +71,12 @@ flowchart TB
     subgraph PLUGIN_BIN["plugin バイナリ（別プロセス。UDS 境界 PLUG-2）"]
         plugin_cri["plugin-cri"]
         plugin_macos["plugin-macos"]
-        plugin_windows["plugin-windows"]
         plugin_microvm["plugin-microvm"]
         plugin_mcp["plugin-mcp"]
+    end
+
+    subgraph HOST_LAUNCHER["Windows ホストの起動役（plugin 境界の外）"]
+        plugin_windows["plugin-windows"]
     end
 
     subgraph STANDALONE["独立ツール"]
@@ -90,7 +95,6 @@ flowchart TB
 
     core -. "UDS 境界（PLUG-2）" .-> plugin_cri
     core -. "UDS 境界（PLUG-2）" .-> plugin_macos
-    core -. "UDS 境界（PLUG-2）" .-> plugin_windows
     core -. "UDS 境界（PLUG-2）" .-> plugin_microvm
     plugin_mcp -. "UDS 境界（PLUG-2）" .-> core
 
@@ -98,7 +102,7 @@ flowchart TB
     plugin_cri --> plugin_lib
 ```
 
-実線は「設計上の依存方向」（Cargo 依存関係。現状の `Cargo.toml` にはまだ実装されていない辺を含む。「依存関係グラフ」節を参照）を示し、点線は「UDS 境界（PLUG-2）」ラベルを付した、UDS 境界を越える呼び出し関係のみを示す。`core --> plugin_lib`・`plugin_cri --> plugin_lib`（境界基盤ライブラリへの依存。crate-naming.md 表 #10「core・plugin 双方が依存する境界基盤ライブラリ」）は UDS 呼び出しではなく Cargo 依存関係のため実線で描く。plugin 境界の外側（バックエンド実装ライブラリ）は plugin バイナリからのみ呼ばれ、core 側からは直接依存しない。 `plugin` feature を除外した core のビルドとサイズ記録は [plugin-feature-size-record](design/plugin-feature-size-record.md)（PLUG-3・TASK-111.2）を参照。
+実線は「設計上の依存方向」（Cargo 依存関係。現状の `Cargo.toml` にはまだ実装されていない辺を含む。「依存関係グラフ」節を参照）を示し、点線は「UDS 境界（PLUG-2）」ラベルを付した、UDS 境界を越える呼び出し関係のみを示す。`core --> plugin_lib`・`plugin_cri --> plugin_lib`（境界基盤ライブラリへの依存。crate-naming.md 表 #10「core・plugin 双方が依存する境界基盤ライブラリ」）は UDS 呼び出しではなく Cargo 依存関係のため実線で描く。plugin 境界の外側（バックエンド実装ライブラリ）は plugin バイナリ（`platform-windows` は Windows ホストの起動役）からのみ呼ばれ、core 側からは直接依存しない。 `plugin` feature を除外した core のビルドとサイズ記録は [plugin-feature-size-record](design/plugin-feature-size-record.md)（PLUG-3・TASK-111.2）を参照。
 
 ## インターフェース契約（拡張点トレイト）
 
@@ -176,7 +180,7 @@ flowchart LR
 | `cri` → `oci` | `PullImage` が oci の pull 経路（認証・manifest・blob 取得・digest 検証）を呼び、結果を `ImageStore` の在庫（blob のリース・公開、manifest とタグの登録）へ登録する（#2539・OCI-7。[pull-inventory-wiring.md](design/pull-inventory-wiring.md)）。（CRI-4・OCI-1・TASK-61.3・#446。workspace 内 path 依存で実装済み。外部クレートの追加ではない）。向きはバックエンド実装ライブラリ → core 側で、規則 2 の逆向き（core 側が `cri` に依存しない）のため抵触しない | 確定 |
 | `cri` → `core` | `RuntimeAdapter` が `ContainerRuntime` トレイト（`traits` のみ。具象の実行層は参照しない）を呼ぶ（CRI-2・CRI-7・TASK-59.1・#437。workspace 内 path 依存・`default-features = false` で外部クレートの追加なし）。向きはバックエンド実装ライブラリ → core 側で、規則 2 の逆向き（core 側が `cri` に依存しない）のため抵触しない | 確定 |
 | `plugin-macos` → `platform-macos` | crate-naming.md 表 #16（TASK-115） | 確定 |
-| `plugin-windows` → `platform-windows` | crate-naming.md 表 #17（TASK-116）。plugin-windows の位置づけ（起動役の補助への作り替え）は [windows-execution-layout.md](design/windows-execution-layout.md) の D2（2026-11-13 に #2230 で承認。実装は #4672） | 確定（Windows 部分の作り替えは未実装・#4672） |
+| `plugin-windows` → `platform-windows` | crate-naming.md 表 #17（TASK-116）。plugin-windows は Windows ホストの起動役（[windows-execution-layout.md](design/windows-execution-layout.md) の D2。2026-11-13 に #2230 で承認。作り替えは #4672） | 確定（中継は未実装・#4674） |
 | `plugin-microvm` → `microvm` | crate-naming.md 表 #18（TASK-117） | 確定 |
 | `plugin`（境界基盤） | crate-naming.md 表 #10（core 側・plugin 側双方が依存する境界基盤） | 確定（依存の向きは双方向的な基盤利用であり、上記フローチャートでは個別の辺として描かない） |
 | `core` → `io` | `VolumeProvider`（core 実装）がデータパスで I/O 共有層を使う想定（D-14。G2/G3 で確定。担当 TASK と時期は #2451 で判断待ち: [volume-provider-implementation.md](design/volume-provider-implementation.md)） | 想定 |
@@ -325,7 +329,7 @@ core を参照しない crate（`io`・`net`・`oci`・`cri`・`platform-windows
 - plugin-cri: `CoreCriRecorder`（cri）・`CoreNetRecorder`（net）・`CoreOciRecorder`（oci）
 - cli: `CliOciRecorder`（oci の `image ls` / `rm` / `tag` / `prune`・`system df`、`create --unpack` の展開）
 - io: 本番で io の write 経路を呼ぶ crate が無く、未配線
-- platform-windows: 本番の呼び出し元は plugin-windows だが core に依存せず、`OpRecorder` へは未接続（stderr の JSON 行に出している）
+- platform-windows: 本番の呼び出し元は起動役の plugin-windows だが core に依存せず、`OpRecorder` へは未接続（stderr の JSON 行に出している）
 
 ## 設計ドラフト（採否未決）
 

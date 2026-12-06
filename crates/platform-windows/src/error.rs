@@ -17,9 +17,8 @@ use std::fmt;
 /// `const` 表＋`find` と表外への明示の倒し先にし、試験で表の網羅を照合する（REPAIR-1・ERR-1）。
 /// 文字列から戻すときは [`WinErrorCode::from_name`] の `None` を fail-closed で扱う。
 ///
-/// core の `ErrorCode` への写像は持たせない: 本 crate は core にも plugin にも意図して依存しない。境界を越える
-/// 唯一の経路は plugin-windows の `to_plugin_error`（`PluginErrorCode` へ）で、core との対応は
-/// `PluginErrorCode` を経由して決まる。
+/// core の `ErrorCode` への写像は持たせない: 本 crate は core にも plugin にも意図して依存しない。
+/// 起動役（`fandhe-container-plugin-windows`）での写し方は #4674・#4679 で決める（REPAIR-3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WinErrorCode {

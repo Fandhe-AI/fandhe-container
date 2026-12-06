@@ -15,7 +15,7 @@
 //! cfg 方針: `wsl2` は 3 OS の CI でテストできるよう全 OS でビルドし、`wsl.exe` のパス解決（Windows 以外は
 //! `UNIMPLEMENTED`）と Job Object（`wsl2::run`）だけを `cfg(windows)` で分岐する。`.wslconfig` のテキスト処理・エラー型も全 OS。
 //!
-//! 実行時は `fandhe-container-plugin-windows`（TASK-116）が本 crate を別プロセスとして動かす。
+//! 実行時は Windows ホストの起動役 `fandhe-container-plugin-windows`（#4672）が本 crate を使う。
 //! PLUG-1 区分は plugin 境界の外側（バックエンド実装ライブラリ。crate-naming.md）。
 
 pub mod error;

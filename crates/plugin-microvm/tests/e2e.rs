@@ -1,6 +1,6 @@
 //! core 役 → plugin-microvm（UDS 境界）→ microVM の起動 → 停止の結合試験（TASK-117.4。PLUG-1・MVM-1・PLUG-12・REPAIR-5・REPAIR-12）。
 //!
-//! 兄弟の `plugin-macos/tests/e2e.rs`（TASK-115.6）・`plugin-windows/tests/e2e.rs`（TASK-116.6）と同じ 2 層構成。「core」役は共有境界 crate
+//! 兄弟の `plugin-macos/tests/e2e.rs`（TASK-115.6）と同じ 2 層構成。「core」役は共有境界 crate
 //! `fandhe-container-plugin` の `UdsListener` を試験本体が担う。core 側の起動経路（`BackendKind` への追加）は #1869 の設計の 4.9
 //! の範囲で未結線のため、境界の wire 契約（ping / start / stop）を固定する（REPAIR-3）。
 //!

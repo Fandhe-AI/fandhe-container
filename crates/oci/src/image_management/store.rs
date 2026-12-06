@@ -33,8 +33,8 @@
 //!   祖先は root か実効 uid の所有で group / other に書き込めないこと（sticky bit 付きは許す）を、副作用
 //!   （`@lock` の作成）より前に確かめ、違反は `PermissionDenied`。root は `canonicalize` した正規パスと open 時の
 //!   dev / ino を保持し、`lock` と create ゲートの取得ごとに同じ検査を `@lock` / ゲートファイルの作成より前に再実行
-//!   する（`reverify_root`）。権限の基準（厳密な 0700 か現行の `0o022` か）と root の所有者の基準はオーナー判断待ちで、
-//!   現行を保つ（選択肢と影響は `docs/design/image-store-root-trust.md`・#2547）。残る制約: Windows ホストは検査では
+//!   する（`reverify_root`）。権限の基準（`0o022` の拒否）と root の所有者の基準（実効 uid のみ）は
+//!   現行を保つ決定（理由は `docs/design/image-store-root-trust.md`）。残る制約: Windows ホストは検査では
 //!   なく `open` が設計上の恒久拒否（#4333）、macOS の拡張 ACL は見ない（根拠は同 doc）。
 //! - 再検査から使用までの差し替え（TOCTOU）は、Linux の x86_64 / aarch64 では root を開いたまま持つ `RootHandle`
 //!   （`root_handle`）の fd 起点の `openat2` / `*at` で閉じる。入口の `reverify_root` が差し替えを検出して拒否し、

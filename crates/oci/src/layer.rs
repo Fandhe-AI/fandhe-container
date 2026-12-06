@@ -668,10 +668,11 @@ pub struct LayerMediaTypeEntry {
 /// 展開側（[`LayerMediaType::parse`]）は全 6 行を受け、pull の事前拒否は `pull: true` の行だけを受ける。
 /// 両者はこの表から導出するため、食い違いは表の `pull` 列に現れ、試験で固定する（pull は展開の部分集合）。
 ///
-/// 暫定の決定（オーナー確認待ち）: pull は現状維持で gzip の 2 種のみ。理由は次のとおり。
-/// - pull の受理範囲を広げない（fail-closed。#2037 の受け入れ条件を変えない）。
+/// 決定（[#2311 のオーナー判断](https://github.com/Fandhe-AI/fandhe-container/issues/2311#issuecomment-7127615763)）:
+/// pull は gzip の 2 種のみで、非圧縮 tar と nondistributable の非圧縮は受けない。
+/// - 理由: 主要なレジストリのイメージは gzip で、受けないほうが閉じる側（#2037 の受け入れ条件も変えない）。
 /// - nondistributable / foreign は descriptor の外部 `urls` を参照しうるが、registry の blob 取得は対応しない。
-/// - 非圧縮 tar を pull で受けるかは #2037 の受け入れ条件の変更にあたるため、オーナーが判断する。
+/// - 再評価の条件: 非圧縮 tar を pull する必要な例が出たとき。
 ///
 /// 展開側は検証済みハンドル（`VerifiedLayerBlob`）で渡された blob に限って 6 種を受ける。
 /// zstd は #2029 の判断まで表に無い。

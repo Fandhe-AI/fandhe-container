@@ -111,7 +111,10 @@ plugin-cri の `RemoveContainer`（`CoreLifecycleRuntime::delete`）は、core �
   - 残る不一致と解消条件: publish の後、`upsert` の完了前にプロセスが死ぬと oci の在庫にだけ載る。同じ参照の次の `PullImage`（キャッシュ命中で再登録）で揃う。再起動だけでは揃わない（oci の在庫との突き合わせは #4177）。
     `upsert` 自体の失敗（`Io`・`Corrupt`・`StoreFull`・`TooManyRefs`）は、RPC が生きていれば `Internal` で kubelet の再試行により揃い、取り消し済みなら次の `PullImage` まで残る
   - 並び（#3038・#2969）: `repo_digests` は top-level 区間（multi-arch では index digest）→ 補助区間の順で、各区間と `repo_tags` は辞書順。永続在庫は区間を分けて保存するため往復しても変わらない
-  - oci の `fetch_blob` の通信を途中で取り消す口は無い。期限の数値（540 秒・1 時間）の見直しはオーナー判断
+  - 決定（2026-11-24・[#3031 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/3031#issuecomment-7127613669)）:
+    期限の数値は現状のまま（`PLUGIN_PULL_DEADLINE` 540 秒、oci の既定の pull 1 時間・blob 30 分）とし、oci の `fetch_blob` の通信を
+    途中で取り消す口は設けない（oci の公開 API を変えない）。どちらも上限があり止まらないことはないため。
+    再評価の条件: 期限や途中の転送で実際に困った例が出たとき
 - 照合: `cri3_repair5_pull_cancel_during_extraction_*`・`cri3_repair5_pull_cancel_during_fetch_*`・`cri3_repair5_pull_cancelled_before_start_*`・
   `cri3_repair5_extraction_shares_the_pull_deadline`・`cri3_repair5_dropped_pull_rpc_cancels_worker_and_releases_slot`・`cri2_oci7_pull_cancelled_after_publish_still_registers`（cri）・`cri2_oci7_pull_cancelled_between_publish_and_upsert_matches_persistent_store`・`cri2_oci1_multi_arch_digest_order_survives_reopen`（plugin-cri）
 

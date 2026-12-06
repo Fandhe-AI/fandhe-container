@@ -482,11 +482,11 @@ tracked_alive() {
   return 1
 }
 
-# CLI の stop を第 1 段にした後始末（CLI-1・SUP-5。#2163）。生存している監視プロセスのうち、対象（SIGKILL 済みで制御
+# CLI の stop を第 1 段にした後始末（CLI-1・SUP-5）。生存している監視プロセスのうち、対象（SIGKILL 済みで制御
 # チャネルの相手がいない）以外へ `fandhe-container stop <id>` を送り、監視プロセスの終了を待つ。stop は SIGTERM を
 # 渡すだけで猶予後の SIGKILL を持たず（#1545）、PID 1 の init が SIGTERM を捨てる場合もあるため、成否に関わらず
 # 後続の同一性照合つき SIGTERM／SIGKILL を fallback として必ず残す（失敗は後始末の失敗にしない）。--check-restart
-# （--restart always）では stop の SIGTERM が restart の対象になる。SUP-9 は #2162・#2440 で実装済みだが、stop 経由への切り替えは未実施のため呼ばない。
+# （--restart always）では stop の SIGTERM が restart の対象になる。SUP-9 は実装済みだが、stop 経由への切り替えは未実施のため呼ばない。
 # 呼び出しごと・段全体に期限を付ける（REPAIR-5）。各 stop の上限・強制終了猶予・終了待機はすべて段全体 deadline の
 # 残り時間で制限し、段全体（既定 30 秒）を超えない。引数は検証済みの id_prefix と連番から配列で組み、出力は捨てる。
 cli_stop_survivors() {
@@ -658,7 +658,7 @@ sup_report() { # <i>
   [ -z "${BADREP[$i]:-}" ] || return 2
   # read -t は期限切れのとき、それまでに読めた途中の文字列を chunk へ返して消費する（終了コード 128 超）。
   # 読み側は FIFO を 1 バイトずつ読むため、負荷で到着が 50ms を超えて分かれると途中の行を完全な行と誤認する
-  # （pid の途中切れを別 pid として受理し、追跡不能の終了コード 4 になる。#2154・SUP-5・REPAIR-5）。
+  # （pid の途中切れを別 pid として受理し、追跡不能の終了コード 4 になる。SUP-5・REPAIR-5）。
   # 改行が来るまで REP_BUF へ継ぎ足し、上限 640 バイトに達したら 1 行として照合する（measure-restart-latency.sh と同じ規則）。
   IFS= read -r -n 640 -t 0.05 -u "${FDS[$i]}" chunk || rc=$?
   REP_BUF[$i]="${REP_BUF[$i]:-}${chunk}"
@@ -789,7 +789,7 @@ for desc in ${DESC[$target_index]}; do
   if [ "$cppid" = "$tpid" ] && [ "$reparented_to" = "null" ] && [ -n "${SP[$cpid]:-}" ]; then reparented_to="${SP[$cpid]}"; fi
 done
 
-# --- --check-restart（opt-in。SUP-3 の restart ポリシー実装と再 launch〔#2043 で成立〕が前提）: 残り N-1 個のコンテナ側プロセスを kill して再起動を確認 ---
+# --- --check-restart（opt-in。SUP-3 の restart ポリシー実装と再 launch が前提）: 残り N-1 個のコンテナ側プロセスを kill して再起動を確認 ---
 # 再起動の成立条件: kill した旧プロセス（pid・起動時刻）がすべて消滅していること、かつ各監視プロセスについて、kill 前に記録した子孫（pid・起動時刻）に含まれない「新しい」直接の子で、
 # kill した子とシグネチャ（comm＋完全な cmdline）が一致するものが、シグネチャごとに kill した直接の子の数以上、生存していること。
 # 同名・別コマンドの補助プロセスが増えただけでは成立しない。待機中と settle 中も子孫を追跡し続け（環境変数を

@@ -1,34 +1,30 @@
 #!/usr/bin/env bash
 # サードパーティのライセンス表記生成スクリプト（TASK-103.1・OSS-5・MS-1 Phase 2）。
 #
-# 役割: `cargo about generate` で Cargo.lock に固定された依存のライセンス表記（Markdown）を
-# 生成する。設定は ルートの about.toml、テンプレートは about.hbs。許可外ライセンスの
-# 検出（fail-closed）は deny.toml の cargo-deny の役目で、本スクリプトは表記の生成だけを担う。
-# 呼び出し元は Makefile の `third-party-licenses` ターゲットと自己テスト
-# （scripts/generate-third-party-licenses-selftest.sh）。
+# 役割: `cargo about generate` で Cargo.lock に固定された依存のライセンス表記（Markdown）を生成する。
+# 設定はルートの about.toml、テンプレートは about.hbs。許可外ライセンスの検出（fail-closed）は
+# deny.toml の cargo-deny の役目で、本スクリプトは表記の生成だけを担う。呼び出し元は Makefile の
+# `third-party-licenses` ターゲットと自己テスト（scripts/generate-third-party-licenses-selftest.sh）。
 #
-# 依存承認との関係: cargo-about は cargo のサブコマンドで Cargo.toml の dependencies に入らない
-# ため、dependency-policy の依存承認の対象外。本スクリプトは cargo-about を導入しない
-# （導入は Dockerfile と `make install-cargo-about`。TASK-103.2）。未導入なら
-# 自動導入も黙ってスキップもせず、tool-missing で止まる（fail-closed）。
+# 依存承認との関係: cargo-about は cargo のサブコマンドで Cargo.toml の dependencies に入らないため、
+# dependency-policy の依存承認の対象外。本スクリプトは導入せず（導入は Dockerfile と
+# `make install-cargo-about`。TASK-103.2）、未導入なら tool-missing で止まる（fail-closed）。
 #
-# 使い方:
-#   generate-third-party-licenses.sh [--output <path>] [--timeout <秒>]
+# 使い方: generate-third-party-licenses.sh [--output <path>] [--timeout <秒>]
 #   --output   既定: <repo>/target/third-party-licenses/THIRD-PARTY-LICENSES.md
 #              （target/ は lint-docs の除外対象かつ .gitignore 済みで、生成物を誤コミットしない）
 #   --timeout  cargo fetch と cargo about generate それぞれの上限秒（既定 600。1〜3600。REPAIR-5）
 # 環境変数: CARGO（cargo コマンドの差し替え。自己テストがスタブを渡す）
 #
 # タイムアウト（REPAIR-5）: cargo は独立したプロセスグループで起動し、期限超過時はグループ全体
-# （cargo が起動した cargo-about・補助プロセスを含む）へ TERM、猶予 2 秒後に KILL を送り、
-# 終了を確かめる。
+# （cargo が起動した cargo-about・補助プロセスを含む）へ TERM、猶予 2 秒後に KILL を送り、終了を確かめる。
 #
 # 前提ツール: cargo・cargo-about・mktemp・mv・find・id・sleep・kill（Git Bash でも動く bash 構文に限る）
 #
-# 出力先の安全性（security.md）: 出力先ディレクトリの祖先を含むパス要素のどれかが symlink
-# なら（mkdir・書き込みより前に）拒否する。ただし非 root 実行時に限り root 所有の symlink
-# （macOS の /var・/tmp 等のシステム設定）は許容する。既存の出力先が通常ファイル以外でも拒否する。同じディレクトリの一時ファイルへ生成し、空でないことを
-# 確かめてから mv で置き換える（途中までのファイルを残さない）。
+# 出力先の安全性（security.md）: 出力先ディレクトリの祖先を含むパス要素のどれかが symlink なら
+# （mkdir・書き込みより前に）拒否する。ただし非 root 実行時に限り root 所有の symlink（macOS の
+# /var・/tmp 等のシステム設定）は許容する。既存の出力先が通常ファイル以外でも拒否する。
+# 同じディレクトリの一時ファイルへ生成し、空でないことを確かめてから mv で置き換える。
 #
 # 終了コード（呼び出し元はこの具体値で分岐する）:
 #   0: 成功（stdout に出力先のパスを 1 行出す）

@@ -76,8 +76,8 @@ int_in_range() {
 }
 
 # err_code <code> <message> / info_msg <message>: `error: code=<code> message=<英語>` と `info: <英語>` を stderr に出す。
-# guest/kernel/build.sh・scripts/build-guest-initrd.sh・scripts/generate-third-party-licenses.sh が共有する（以前は各本に
-# 重複。REPAIR-1・REPAIR-4）。`err` という名前は足さない（scripts/targets/*.sh が別書式の `err()` を source 後に自前で定義するため）。
+# guest/kernel/build.sh・scripts/build-guest-initrd.sh・scripts/generate-third-party-licenses.sh が共有する（REPAIR-1・REPAIR-4）。
+# `err` という名前は足さない（scripts/targets/*.sh が別書式の `err()` を source 後に自前で定義するため）。
 err_code() {
   printf 'error: code=%s message=%s\n' "$1" "$2" >&2
 }
@@ -130,8 +130,8 @@ ensure_cargo_deny() {
   fi
 }
 
-# 登録済みベンチ名（bench-check / bench-baseline が実行する。旧 Makefile の BENCH_NAMES）。
-# 実ベンチを追加するときに足す場所（plugin 境界ベンチ〔TASK-113〕・small_files〔files/s・TASK-189 追補・#1899〕は
+# 登録済みベンチ名（bench-check / bench-baseline が実行する）。
+# 実ベンチを追加するときに足す場所（plugin 境界ベンチ〔TASK-113〕・small_files〔files/s・TASK-189〕は
 # 登録済み。起動 p95 は実機前提のため下の BENCH_MANUAL_NAMES に置き、ここへは入れない。#1901）。
 # 各ベンチの metric は benches/metrics.json に登録済みのため、ここにも同時に載せる
 # （generate_baseline.sh は metrics.json と results の metric 集合が完全一致しないと exit 2）。
@@ -151,7 +151,7 @@ BENCH_STAGED_NAMES="plugin_boundary plugin_boundary_list_images small_files"
 # （bench_metric_prefixes_jq が一覧から jq 用の接頭辞配列を作る）。
 BENCH_UNIX_ONLY_NAMES="plugin_boundary plugin_boundary_list_images small_files"
 
-# 実機前提ベンチ名（#1901・TASK-190 追補・REPAIR-8）: Linux 6.12 以上・非 root・非特権 user namespace・
+# 実機前提ベンチ名（TASK-190・REPAIR-8）: Linux 6.12 以上・非 root・非特権 user namespace・
 # systemd-run --user を要し、GitHub ホステッド runner では動かない。bench-check / bench-baseline / CI では
 # 実行せず（BENCH_NAMES・BENCH_STAGED_NAMES・BENCH_UNIX_ONLY_NAMES に入れない）、人が実機で採った結果を
 # make bench-check-manual で benches/baseline-manual.json と比べる。このため CI では回帰を検出できない
@@ -162,7 +162,7 @@ BENCH_MANUAL_NAMES="startup_latency"
 # 実機前提ベンチの metric 名（完全一致で扱う。名前が "<ベンチ名>_" で始まる規約に従わないため接頭辞は使わない）。
 BENCH_MANUAL_METRICS="startup_create_to_supervisor_ok_p95_ms"
 
-# 実機前提ベンチの基準値・結果の環境を機械照合するための閉じた語彙（#2095・TASK-190 追補・REPAIR-8）。
+# 実機前提ベンチの基準値・結果の環境を機械照合するための閉じた語彙（TASK-190・REPAIR-8）。
 # arch は結果 JSON の .arch（ハーネスの std::env::consts::ARCH。計測は Linux の x86_64 / aarch64 のみ）から取る。
 # ホストの種類は、ハーネスが結果 JSON の .host_kind に載せる（Linux の /proc・/sys から自動判定。判定できなければ
 # 語彙の外の unknown）。操作者は BENCH_HOST_KIND で語彙から指定でき、結果が unknown か無いときはこれが必須になる
@@ -305,7 +305,7 @@ bench_filter_metrics_for_run() {
 
 # bench_args_for <ベンチ名> <作業用ルート>: make bench-check / bench-baseline が各ベンチへ渡す引数を 1 行ずつ出す
 # （両ターゲットの値の乖離を防ぐため 1 か所で決める）。
-# small_files（IO-6・TASK-189 追補・#1899）は計測負荷を決める引数をすべて明示し、将来の既定値変更で
+# small_files（IO-6・TASK-189）は計測負荷を決める引数をすべて明示し、将来の既定値変更で
 # ゲートの負荷が黙って変わらないようにする。
 #   --count 2000          ハーネス CLI の下限（MIN_COUNT。IO-6 の 2,000 件）。CI の所要時間を小さく保つ
 #   --batch-size 1        1 ファイルごとに永続化（IO-2 の保証内。flush-every-k は保証外かつ Linux 限定のため使わない）
@@ -328,7 +328,7 @@ bench_args_for() {
 
 # run_limited <上限秒> <コマンド> [引数...]: 子プロセスを上限秒で打ち切って実行する（REPAIR-5）。
 # macOS 標準に timeout が無いため見張り役方式で、guest/kernel/build.sh・scripts/build-guest-initrd.sh・
-# scripts/generate-third-party-licenses.sh が共有する（以前は 3 本に重複していた。REPAIR-1）。回帰テストは
+# scripts/generate-third-party-licenses.sh が共有する（REPAIR-1）。回帰テストは
 # scripts/lib-selftest.sh。シェル関数も子として渡せる。
 #   前提: 呼び出し元が mktemp -d で作った private なディレクトリを RUN_LIMITED_DIR に設定する
 #         （期限切れの印ファイルの置き場。共有の固定パスを使わない）。呼び出し元の EXIT trap で

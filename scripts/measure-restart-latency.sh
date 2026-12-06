@@ -598,12 +598,12 @@ sup_create() {
 
 # 結果チャネル（FIFO）から FCSUP1 の 1 行を読み、OK なら report_pid を記録して 0。ERR・書式不正は計測失敗。未到着は 1。
 # 引数 <1 バイトあたりの待ち秒>（既定 0.01。launcher 終了後の読み切りだけ長めを渡す）。
-# 1 バイトずつ `read -N 1` で読む（Issue #2213・SUP-3・REPAIR-5）。旧実装の `read -r -n 640 -t 0.01` は、bash 5.2 の
-# read.def が区切り文字（改行）を読んで break した後の check_read_timeout で期限切れを検知すると、改行を消費して
-# 完全な行を変数へ入れたまま終了コード 142 を返す。これを「行の途中」と見て改行を待ち続けると、supervisor は
-# 1 行しか書かないため改行は二度と来ず、FCSUP1 OK 待ちが --timeout まで固まった（並列負荷で読みがプリエンプトされると起きる）。
+# 1 バイトずつ `read -N 1` で読む（SUP-3・REPAIR-5）。`read -r -n 640 -t 0.01` は、bash 5.2 の read.def が区切り文字
+# （改行）を読んで break した後の check_read_timeout で期限切れを検知すると、改行を消費して完全な行を変数へ入れた
+# まま終了コード 142 を返す。これを「行の途中」と見て改行を待ち続けると、supervisor は 1 行しか書かないため改行は
+# 二度と来ず、FCSUP1 OK 待ちが --timeout まで固まる（並列負荷で読みがプリエンプトされると起きる）。
 # -N は区切りを無視して改行もデータとして変数へ入れるため、期限切れの longjmp でも取りこぼさない。
-# 終了コードより先に ch を見る（期限切れでも ch に入ったバイトは有効なデータ）。-n 640 -t に戻さないこと。
+# 終了コードより先に ch を見る（期限切れでも ch に入ったバイトは有効なデータ）。-n 640 -t を使わないこと。
 # -N は bash 4.1 以上が必要だが、本スクリプトは {var} の fd 割り当てを使う Linux 限定で要件は変わらない。
 # 行は 640 バイトを上限とし、行の途中で切れても report_buf は呼び出しをまたいで保持して次回に継ぎ足す。
 sup_report() {
@@ -653,7 +653,7 @@ encode_log_stem() { # <id>
 collect_reported() {
   local -a rep=()
   # supervisor の構造化ログは状態ルート配下の <root>/@supervisor-logs/<id>.log（古い世代 .log.2 .log.1 が先）に
-  # `stderr <JSON 1 行>` 形式で残る（#2067・REPAIR-4）。launcher の stderr（err.log）には出ないため、世代順に連結し、
+  # `stderr <JSON 1 行>` 形式で残る（REPAIR-4）。launcher の stderr（err.log）には出ないため、世代順に連結し、
   # 接頭辞 `stderr ` の行だけを JSON として取り出す。
   local logbase f
   logbase="$state_dir/@supervisor-logs/$(encode_log_stem "$container_id")"
@@ -667,7 +667,7 @@ collect_reported() {
   [ -s "$merged" ] || return 0
   # jq の出力を grep -q へ直接パイプすると、失敗行が多く出力が複数回の書き込みになったとき、grep が先に
   # 終わった後の jq の書き込みが SIGPIPE（141）になり、pipefail で判定が偽（失敗の見落とし）になる。
-  # 変数に取ってから照合する（#1726）。
+  # 変数に取ってから照合する。
   local err_hits=""
   if err_hits="$(jq -Rre 'fromjson? | select(type=="object" and .component=="supervisor.monitor" and .operation=="restart" and .result=="error") | "x"' "$merged" 2>/dev/null)" &&
     grep -q x <<<"$err_hits"; then
@@ -921,7 +921,7 @@ deadline_wait() { # <説明> : 条件関数 "$@" が真になるまで --timeout
       # launcher が報告の直後に終了した場合、ERR の行が FIFO に残っている。先に読んで原因（エラーコード）を報告する。
       # ERR・書式不正なら sup_report 内の fail で終了する。
       # 書き手は終了済みで残りは FIFO 内にある。負荷で 1 回の読みが途中までになっても入力が尽きるまで読み切る
-      # （read -t 0 は消費せず入力の有無だけ確かめる。毎回 1 バイト以上消費するか 640 バイト上限で fail するため有限。Issue #2213）。
+      # （read -t 0 は消費せず入力の有無だけ確かめる。毎回 1 バイト以上消費するか 640 バイト上限で fail するため有限）。
       if [ "$what" = "FCSUP1 OK" ]; then
         while [ -z "$report_pid" ] && read -r -t 0 -u "$outfd"; do sup_report 1 || break; done
       fi
@@ -986,7 +986,7 @@ for ((n = 1; n <= total; n++)); do
   d_wall=$((t1 - t0))
   d_up=$(((up1 - up0) * 10000))
   # 単調時計の経過が、壁時計の経過の下限 t0-t1（単調時計を読む 2 点の内側）と上限 w0-w1（外側）の間に収まるかで
-  # 照合する。2 つの時計を読む間に CPU を取られた時間は上下限の幅に入るので、時計の変更とは数えない（#5105）。
+  # 照合する。2 つの時計を読む間に CPU を取られた時間は上下限の幅に入るので、時計の変更とは数えない。
   if [ "$d_up" -lt $((d_wall - 50000)) ] || [ "$d_up" -gt $((w1 - w0 + 50000)) ]; then
     fail "clock changed during trial $n (wall and monotonic clocks disagree)"
   fi

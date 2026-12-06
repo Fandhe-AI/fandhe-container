@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# cargo の試験バイナリを期限つきで実行する runner（#3504・REPAIR-5・REPAIR-7・REPAIR-12）。
+# cargo の試験バイナリを期限つきで実行する runner（REPAIR-5・REPAIR-7・REPAIR-12）。
 # `.cargo/config.toml` の `[target.x86_64-unknown-linux-gnu] runner` から、cargo が試験バイナリごとに
 # `test-bin-watchdog.sh <バイナリ> [引数...]` の形で呼ぶ（cargo test / cargo run / doctest が対象）。
 #
 # 背景: reusable の rust-ci（Fandhe-AI/actions の rust-base-ci）の `cargo test --workspace --all-features` が
 # 間欠的にジョブ上限で取り消され、ログが残らず止まった試験を特定できなかった。reusable にはステップも env も
 # 差し込めないため、リポジトリ側で効く runner で全試験バイナリを包み、期限切れ時に診断を出して子孫を回収する。
-# platform-ci の `scripts/run-in-user-scope.sh`（#3486）が委譲スコープの 8 ステップを担うのと対になる。
+# platform-ci の `scripts/run-in-user-scope.sh` が委譲スコープの 8 ステップを担うのと対になる。
 #
 # 期限を使う条件（上から順に判定し、使わないときは何も足さず exec する。403 回呼ばれる経路なので軽く保つ）:
 #   1. 引数に `--bench` がある（cargo bench のバイナリ。各スクリプトの期限に任せる）→ 素通し
@@ -25,7 +25,7 @@
 # 設計上の注意:
 #   - プロセスグループは変えない（set -m を使わない）。試験本体がグループリーダーになると setsid が EPERM になるため
 #   - 見張り役は stdin / stdout / stderr を /dev/null にする。孤児の sleep が cargo の出力 pipe の書き込み端を
-#     持って待ちを戻さなくなる事故（#3486）を避ける
+#     持って待ちを戻さなくなる事故を避ける
 #   - bash はジョブ制御なしの背景子に SIGINT / SIGQUIT を無視させ、exec 後も引き継がれる。子は副シェルで trap - して
 #     既定動作へ戻してから exec する（戻さないと cli の logs --follow 等が INT で止まらない）。INT は子へ転送する
 #   - 「本当に 128+N で exit した子」と「シグナルで死んだ子」は区別できず、どちらもシグナルとして送り直す
@@ -238,7 +238,7 @@ trap 'forward_signal 1' HUP
 
 # stdin は明示的に引き継ぐ（ジョブ制御なしの背景起動は既定で /dev/null になる）。
 # bash はジョブ制御なしの背景子の SIGINT / SIGQUIT を無視に設定し、exec 後の試験バイナリと孫まで引き継がれる
-# （cli の `logs --follow` が SIGINT で止まらなくなる。#3504）。子の副シェルで trap - により既定動作へ戻してから exec する。
+# （cli の `logs --follow` が SIGINT で止まらなくなる）。子の副シェルで trap - により既定動作へ戻してから exec する。
 (
   trap - INT QUIT
   exec "$@"

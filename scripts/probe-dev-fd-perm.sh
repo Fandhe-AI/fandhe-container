@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# /dev/fd/N 経由の権限検査が macOS で効かない原因の切り分け用の観測スクリプト（#2088・TASK-64 追補・MAC-1・REPAIR-12）。
+# /dev/fd/N 経由の権限検査が macOS で効かない原因の切り分け用の観測スクリプト（TASK-64・MAC-1・REPAIR-12）。
 #
 # 役割: scripts/build-guest-initrd.sh の copy_input が行う「fd 9 で開いた入力を /dev/fd/9 経由で
 # find -L により検査する」処理について、原因の候補を 1 組のコマンドの差で判別できる観測値を出す。

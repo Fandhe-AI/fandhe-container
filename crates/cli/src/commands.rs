@@ -432,9 +432,10 @@ pub fn run<I: IntoIterator<Item = OsString>>(args: I) -> CliExit {
     }
 }
 
-/// Windows 版のバイナリの入口（WIN-1・#4675）。`setup` 以外は隣の補助へ中継し、`setup` だけ [`run`] で処理する。
+/// Windows 版のバイナリの入口（WIN-1・#4675）。`setup` とサブコマンドの無い・不明な起動（使い方の誤り）は [`run`] で
+/// 処理し、ほかは隣の補助へ中継する。
 ///
-/// core は WSL2 ゲストの中で動くため、引数の解析・使い方の誤りもゲスト内の cli に任せる
+/// core は WSL2 ゲストの中で動くため、サブコマンドの引数の解析はゲスト内の cli に任せる
 /// （docs/design/windows-execution-layout.md 3 節）。[`run`] はゲスト・Linux・macOS の解析と実行のまま。
 #[cfg(windows)]
 pub fn run_windows_host<I: IntoIterator<Item = OsString>>(args: I) -> CliExit {

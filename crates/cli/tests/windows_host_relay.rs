@@ -31,6 +31,8 @@ mod windows {
         "{\"step\":\"developer-mode\",\"requires_admin\":true,\"status\":\"manual\",\"instructions\":\"Requires administrator. Turn on Developer Mode in Settings > System > For developers (Windows 11) or Settings > Update & Security > For developers (Windows 10); it is needed to create symbolic links and widens the local attack surface. fandhe-container does not change it. See docs/setup/windows.md\"}\n",
         "{\"step\":\"wslconfig-virtiofs\",\"requires_admin\":false,\"status\":\"manual\",\"instructions\":\"No administrator needed. In %UserProfile%\\\\.wslconfig, add virtiofs=true under [wsl2] (put comments on their own lines), then run wsl --shutdown so the setting takes effect. fandhe-container does not edit .wslconfig. See docs/setup/windows.md\"}\n"
     );
+    /// 使い方の誤りの stderr（ERR-1）。
+    const USAGE_STDERR: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|up|setup|doctor>\"}\n";
     /// 子の終了を待つ上限（REPAIR-5）。
     const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -84,6 +86,23 @@ mod windows {
             "helper was started for setup"
         );
         println!("windows_host_relay: setup runs on the host ok");
+
+        // サブコマンドが無い・不明な起動は補助があっても起動せず、ホストで INVALID_ARGUMENT（2）。
+        for args in [&[][..], &["no-such-command"][..]] {
+            let out = run(&cli, args, b"");
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                USAGE_STDERR,
+                "{args:?}"
+            );
+            assert!(out.stdout.is_empty(), "{args:?}");
+            assert!(
+                !dir.join(ARGS_FILE).exists(),
+                "helper was started for {args:?}"
+            );
+        }
+        println!("windows_host_relay: usage errors run on the host ok");
 
         let _ = std::fs::remove_dir_all(&dir);
         ExitCode::SUCCESS

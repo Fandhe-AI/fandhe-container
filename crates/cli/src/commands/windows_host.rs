@@ -1,6 +1,6 @@
 //! Windows ホストの中継（WIN-1・CLI-1・PLUG-11・#4675。設計は docs/design/windows-execution-layout.md 3 節・8 節）。
 //!
-//! Windows 版の cli は `setup` 以外のサブコマンドを、自分の実行ファイルと同じディレクトリの補助
+//! Windows 版の cli は `setup` 以外の既知のサブコマンドを、自分の実行ファイルと同じディレクトリの補助
 //! [`HELPER_FILE_NAME`] へ引数ごと渡し、標準入出力は継承し、補助の終了コードをそのまま返す。
 //! - 補助のパスは `std::env::current_exe()` の親と固定名だけで決める。`PATH` は探さない（#1539）。
 //!   前例は supervisor の `launcher::SUPERVISOR_FILE_NAME`（#1718）
@@ -8,6 +8,7 @@
 //!   plugin-windows には依存しない（`make check-cli-backend-deps`）
 //! - 補助が無い・起動できないときは `FAILED_PRECONDITION`（5）の固定文言で、パスは載せない（ERR-1）
 //! - `setup` はホストの前提（WSL2 の導入など）の手順を示すため、中継せず cli がその場で出す（CLI-2）
+//! - サブコマンドが無い・不明な起動は中継せず `INVALID_ARGUMENT`（2）にする（補助の有無で終了コードを変えない）
 //! - Ctrl+C の扱いは補助側（#4680）で、cli 側は既定のまま
 //! - 終了待ちは [`RELAY_DEADLINE`] まで。過ぎたら補助を止めて `TIMEOUT`（7）
 //!
@@ -43,13 +44,18 @@ pub(super) const RELAY_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60 + 5
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const REAP_DEADLINE: Duration = Duration::from_secs(5);
 
-/// cli がその場で処理するか（`setup` だけ）。グローバルオプションの解析に失敗したものは中継し、補助とゲストに任せる。
+/// cli がその場で処理するか。`setup` と、サブコマンドが無い・不明なもの（使い方の誤り。`INVALID_ARGUMENT`〔2〕を
+/// 補助の有無に依らず返す）。グローバルオプションの値の誤りなど解析に失敗したものは中継し、ゲストに任せる。
 pub(super) fn runs_on_host(args: &[OsString]) -> bool {
     super::parse_global(args.to_vec()).is_ok_and(|(_, rest)| {
-        rest.first()
+        match rest
+            .first()
             .and_then(|a| a.to_str())
-            .and_then(super::Command::parse)
-            .is_some_and(|c| matches!(c, super::Command::Setup))
+            .map(super::Command::parse)
+        {
+            None | Some(None) => true,
+            Some(Some(c)) => matches!(c, super::Command::Setup),
+        }
     })
 }
 
@@ -171,18 +177,21 @@ mod tests {
         }
     }
 
-    /// CLI-2・#4675: `setup` だけはホストで出す。グローバルオプションの後の `setup` も同じで、ほかは中継する。
+    /// CLI-2・#4675: `setup` と使い方の誤りはホストで出す。グローバルオプションの後でも同じで、ほかは中継する。
     #[test]
-    fn cli2_4675_only_setup_runs_on_host() {
+    fn cli2_4675_setup_and_usage_errors_run_on_host() {
         assert!(runs_on_host(&os(&["setup"])));
         assert!(runs_on_host(&os(&["--root", "/var/x", "setup"])));
+        // 使い方の誤り（サブコマンドなし・不明）もホストで `INVALID_ARGUMENT` にする。
         for args in [
             os(&[]),
-            os(&["list"]),
-            os(&["doctor"]),
-            os(&["create", "setup"]),
+            os(&["--root", "/var/x"]),
+            os(&["no-such-command"]),
             os(&["--no-such-option", "setup"]),
         ] {
+            assert!(runs_on_host(&args), "{args:?}");
+        }
+        for args in [os(&["list"]), os(&["doctor"]), os(&["create", "setup"])] {
             assert!(!runs_on_host(&args), "{args:?}");
         }
     }

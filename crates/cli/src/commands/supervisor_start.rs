@@ -31,7 +31,8 @@ use fandhe_container_core::audit_log::AuditCoveragePolicy;
 use fandhe_container_core::oci_runtime::{LifecycleOp, OciRuntimeError};
 use fandhe_container_core::traits::{ContainerId, ErrorCode};
 use fandhe_container_supervisor::start_client::{
-    StartOptions, SupervisorLaunch, locate_systemd_run, production_deadline, start_with_options,
+    GuestSupervisorLaunch, StartOptions, SupervisorLaunch, locate_systemd_run, production_deadline,
+    start_guest_with_options, start_with_options,
 };
 
 /// 試験専用: systemd-run の解決を差し替える環境変数（feature `start-test-support` のときだけ読む）。
@@ -55,10 +56,12 @@ pub(super) fn locate(euid: u32) -> Result<PathBuf, OciRuntimeError> {
 ///
 /// `root` は `StateRoot::resolve` で解決した絶対パス。`id` は `ContainerId::new` で検証済みの値。
 /// 事前検査（supervisor の実在・rootful・systemd-run・user マネージャ）はすべて spawn の前に行い、失敗は案 B へ落とさず返す。
+/// `guest` が真ならゲスト向けの直接起動（systemd を使わない。MAC-4・CORE-3）で、ゲスト外の CLI は拒否される。
 pub(super) fn start_via_supervisor(
     root: &Path,
     id: &ContainerId,
     audit_policy: Option<AuditCoveragePolicy>,
+    guest: bool,
 ) -> Result<NonZeroU32, OciRuntimeError> {
     let cli_exe = std::env::current_exe().map_err(|_| {
         OciRuntimeError::new(
@@ -67,9 +70,14 @@ pub(super) fn start_via_supervisor(
             "cannot resolve the cli executable path",
         )
     })?;
-    let launch = resolve_launch(&cli_exe)?;
     let opts = StartOptions::new().with_audit_policy(audit_policy);
-    let (result, child) = start_with_options(&launch, root, &opts, id, production_deadline());
+    let (result, child) = if guest {
+        let launch = GuestSupervisorLaunch::resolve_beside(&cli_exe)?;
+        start_guest_with_options(&launch, root, &opts, id, production_deadline())
+    } else {
+        let launch = resolve_launch(&cli_exe)?;
+        start_with_options(&launch, root, &opts, id, production_deadline())
+    };
     // supervisor は CLI より長く生きる。wait も kill もせずに手放す。
     drop(child);
     result

@@ -28,6 +28,11 @@ pub(super) struct GlobalArgs {
     /// `--pasta-path <絶対パス>` / `--pasta-path-search`（rootless のユーザー定義ネットワークで使う pasta の指定。
     /// NET-9・PLUG-11・CLI-1・#3199。両方の指定は使い方エラー）。効くのは `create` だけ（`create_pasta` が判定する）。
     pub(super) pasta: Option<PastaSource>,
+    /// `--guest-cgroup`（macOS のゲスト VM 内の CLI 専用。MAC-4・CORE-3）。効くのは `start` だけ。
+    ///
+    /// systemd を使わず supervisor を `containers/fc-<id>` へ直接起動する。ゲスト外（自分の cgroup が `/fandhe/cli`
+    /// でない）では `FAILED_PRECONDITION` で拒否する。delete はフラグに依らず記録のスコープで回収の順を選ぶ。
+    pub(super) guest_cgroup: bool,
 }
 
 /// pasta の場所の指定（2 つのグローバルフラグは排他）。値の形の検証は net の `verify_pasta_binary` に任せる（二重実装を避ける）。
@@ -307,7 +312,7 @@ pub(super) struct UsageError;
 
 /// 先頭のグローバルオプションを読み、残り（サブコマンド名以降）を返す。
 ///
-/// グローバルオプションは `--root <dir>`・`--plugin-path-search`・`--pasta-path <path>`・`--pasta-path-search`（順不同・各 1 回まで。
+/// グローバルオプションは `--root <dir>`・`--plugin-path-search`・`--pasta-path <path>`・`--pasta-path-search`・`--guest-cgroup`（順不同・各 1 回まで。
 /// `--pasta-path` と `--pasta-path-search` の併用も不可）。重複・値欠落は使い方エラー。
 pub(super) fn parse_global(args: Vec<OsString>) -> Result<(GlobalArgs, Vec<OsString>), UsageError> {
     let mut global = GlobalArgs::default();
@@ -339,6 +344,12 @@ pub(super) fn parse_global(args: Vec<OsString>) -> Result<(GlobalArgs, Vec<OsStr
                 return Err(UsageError);
             }
             global.pasta = Some(PastaSource::PathSearch);
+        } else if it.peek().is_some_and(|a| a == "--guest-cgroup") {
+            it.next();
+            if global.guest_cgroup {
+                return Err(UsageError);
+            }
+            global.guest_cgroup = true;
         } else {
             break;
         }
@@ -1189,6 +1200,30 @@ mod tests {
         ] {
             assert_eq!(parse_global(v(bad)), Err(UsageError), "{bad:?}");
         }
+    }
+
+    /// MAC-4・CORE-3: `--guest-cgroup` は明示したときだけ真（既定は偽）で、重複は使い方エラー。
+    #[test]
+    fn mac4_4659_parse_global_guest_cgroup() {
+        assert!(
+            !parse_global(v(&["start", "c1"]))
+                .expect("ok")
+                .0
+                .guest_cgroup
+        );
+        let (g, rest) =
+            parse_global(v(&["--guest-cgroup", "--root", "/r", "start", "c1"])).expect("ok");
+        assert!(g.guest_cgroup);
+        assert_eq!(g.root, Some(PathBuf::from("/r")));
+        assert_eq!(rest, v(&["start", "c1"]));
+        assert_eq!(
+            parse_global(v(&["--guest-cgroup", "--guest-cgroup", "start"])),
+            Err(UsageError)
+        );
+        // サブコマンドの後ろでは受けない（グローバルオプションの位置の規則）。
+        let (g, rest) = parse_global(v(&["start", "--guest-cgroup", "c1"])).expect("ok");
+        assert!(!g.guest_cgroup);
+        assert_eq!(rest, v(&["start", "--guest-cgroup", "c1"]));
     }
 
     /// PLUG-11・CLI-1: `--plugin-path-search` は `--root` と順不同で受理し、重複は使い方エラー。

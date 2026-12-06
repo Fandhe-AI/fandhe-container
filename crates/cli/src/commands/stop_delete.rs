@@ -55,7 +55,7 @@ use fandhe_container_oci::image_management::{ContainerRefId, ContainerRefRelease
 // `production_signaler` は `kill` コマンドが使う。
 #[cfg(all(test, not(target_os = "linux")))]
 use fandhe_container_supervisor::cgroup_remover::UnavailableCgroupRemover;
-use fandhe_container_supervisor::cgroup_remover::production_cgroup_remover;
+use fandhe_container_supervisor::cgroup_remover::guest_cgroup_remover;
 #[cfg(all(test, target_os = "linux"))]
 use fandhe_container_supervisor::cgroup_remover::{DetectedCgroupRemover, detect_error};
 #[cfg(test)]
@@ -340,7 +340,8 @@ pub(super) fn run_delete(global: &GlobalArgs, args: &DeleteArgs) -> CliExit {
         Ok(v) => v,
         Err(e) => return CliExit::Runtime(e),
     };
-    let remover = production_cgroup_remover();
+    // ゲストのスコープが記録されたコンテナだけを設計の順で回収し、他は通常の remover へ転送する（MAC-4・CORE-3）。
+    let remover = guest_cgroup_remover();
     let legacy = state_scope(rt.store.as_ref())
         .ok()
         .and_then(|cur| legacy_scope(global.root.clone(), &cur));

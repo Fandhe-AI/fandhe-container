@@ -3072,6 +3072,16 @@ mod linux {
         })
     }
 
+    /// `--guest-cgroup` を、effective / permitted の capability を持つ supervisor では `Unimplemented` で拒否する（MAC-4・SUP-14）。
+    fn deny_guest_cgroup_with_elevated_capabilities(status: &str) -> Result<(), TraitError> {
+        crate::logs::cri::deny_elevated_capabilities(status).map_err(|e| {
+            TraitError::new(
+                e.code(),
+                "guest cgroup mode is not supported with elevated capabilities",
+            )
+        })
+    }
+
     /// 対象の launch pidfd の受け取りに使う時間の上限（接続・Hello・要求・応答。`start` の結果期限の準備枠に収まる値。#4819）。
     const PID_TARGET_OBTAIN_BUDGET: Duration = Duration::from_secs(2);
 
@@ -4066,6 +4076,19 @@ mod linux {
                 )),
             );
         }
+        // 2a: ゲスト向けモードはコンテナごとのスコープ `containers/fc-<id>` へ自分を移す（MAC-4・CORE-3）。
+        // 監査の helper を fork する前に移り、helper も同じスコープで生まれて cgroup の準備の同伴になる。
+        // 特権ランチャー経由（capability あり）では受けない（ゲストに launcher は無い）。
+        if args.guest_cgroup
+            && let Err(e) = read_self_status()
+                .and_then(|s| deny_guest_cgroup_with_elevated_capabilities(&s))
+                .and_then(|()| {
+                    fandhe_container_core::cgroups::enter_guest_container_scope(&args.id)
+                        .map_err(|e| TraitError::new(e.code, e.message))
+                })
+        {
+            return fail(&mut out, op_err(e));
+        }
         let timeouts = StartTimeouts::default();
         let store = match crate::state::open_default_store(Some(args.root.clone())) {
             Ok(s) => s,
@@ -4453,6 +4476,29 @@ mod linux {
                 assert_eq!(
                     e.message(),
                     "a pid namespace target is not supported with elevated capabilities"
+                );
+            }
+        }
+
+        /// MAC-4・SUP-14: 特権ランチャー経由の `--guest-cgroup` は `Unimplemented`（固定文言）で拒否する。
+        #[test]
+        fn mac4_4659_guest_cgroup_is_refused_with_elevated_capabilities() {
+            assert!(
+                deny_guest_cgroup_with_elevated_capabilities(
+                    "Name:\tx\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"
+                )
+                .is_ok()
+            );
+            for bad in [
+                "CapPrm:\t0000000000000000\nCapEff:\t0000000000000002\n",
+                "CapPrm:\t0000000000000002\nCapEff:\t0000000000000000\n",
+                "",
+            ] {
+                let e = deny_guest_cgroup_with_elevated_capabilities(bad).expect_err(bad);
+                assert_eq!(e.code(), ErrorCode::Unimplemented, "{bad:?}");
+                assert_eq!(
+                    e.message(),
+                    "guest cgroup mode is not supported with elevated capabilities"
                 );
             }
         }

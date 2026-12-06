@@ -939,7 +939,7 @@ fn rootful_refusal(euid: Result<u32, ()>) -> Result<(), TraitError> {
 /// plugin の起動時の rootful の拒否（SEC-5・CRI-2）。
 ///
 /// - 前提: 監査 relay の fork・状態ルート・インスタンスロック・op-stats の置き先より前に呼ぶ（uid 0 で何も作らない）
-/// - エラー: [`rootful_refusal`] と同じ区分と固定文言
+/// - エラー: `rootful_refusal` と同じ区分と固定文言
 /// - 試験専用 feature `rootful-test-support` では、環境変数 `FANDHE_CONTAINER_TEST_SELF_STATUS` のファイルを
 ///   `/proc/self/status` の代わりに読む（非 root のまま uid 0 を与えるため）
 pub fn refuse_rootful_process() -> Result<(), TraitError> {

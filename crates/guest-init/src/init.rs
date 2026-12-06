@@ -30,9 +30,46 @@ use crate::reap::{
     ChildWaiter, Event, MAX_REAP_BATCH, WaitResult, decode_wait_status, drain, reap_forever,
     reap_until_stop,
 };
-use crate::report::{Errno, InitStage, ReportLine};
+use crate::report::{Errno, InitOp, InitStage, ReportLine};
 use crate::shutdown::{self, ShutdownOps, Signal, SignalOutcome};
 use crate::sys;
+
+/// [`crate::cgroup::delegate`] の実体。パスは `CGROUP_ROOT` からの相対で、他のプロセスが生まれる前に固定パスで触る。
+struct LinuxCgroupOps;
+
+impl LinuxCgroupOps {
+    fn path(rel: &Path) -> std::path::PathBuf {
+        Path::new(crate::cgroup::CGROUP_ROOT).join(rel)
+    }
+}
+
+impl crate::cgroup::CgroupOps for LinuxCgroupOps {
+    fn mount_cgroup2(&mut self) -> std::io::Result<()> {
+        sys::mount_cgroup2(Path::new(crate::cgroup::CGROUP_ROOT))
+    }
+    fn mkdir(&mut self, rel: &Path) -> std::io::Result<()> {
+        fs::create_dir(Self::path(rel))
+    }
+    fn chown_to_guest(&mut self, rel: &Path) -> std::io::Result<()> {
+        use crate::cgroup::{GUEST_GID, GUEST_UID};
+        std::os::unix::fs::lchown(Self::path(rel), Some(GUEST_UID), Some(GUEST_GID))
+    }
+    fn write(&mut self, rel: &Path, data: &str) -> std::io::Result<()> {
+        OpenOptions::new()
+            .write(true)
+            .open(Self::path(rel))?
+            .write_all(data.as_bytes())
+    }
+    fn read(&mut self, rel: &Path) -> std::io::Result<String> {
+        // subtree_control は controller 名の並び（数十バイト）。上限つきで読む。
+        use std::io::Read as _;
+        let mut s = String::new();
+        File::open(Self::path(rel))?
+            .take(4096)
+            .read_to_string(&mut s)?;
+        Ok(s)
+    }
+}
 
 struct LinuxOps {
     console: Box<dyn Write>,
@@ -350,6 +387,14 @@ pub fn run() -> ! {
     }
     if let Err(e) = sys::mount_sysfs(Path::new("/sys")) {
         fatal(&mut ops, InitStage::Sys, Errno::from_io(&e));
+    }
+    // 子を作る前に委譲を済ませる。部分的にできた状態では先へ進まない（MAC-4・CORE-3・#4658）。
+    let (delegated, line) = ReportLine::timed(InitOp::CgroupDelegate, || {
+        crate::cgroup::delegate(&mut LinuxCgroupOps)
+    });
+    ops.write_line(&line);
+    if let Err(e) = delegated {
+        fatal(&mut ops, InitStage::Cgroup, Errno::from_io(&e));
     }
     let cmdline = match File::open("/proc/cmdline")
         .map_err(super::cmdline::CmdlineError::Io)

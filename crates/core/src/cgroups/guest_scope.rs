@@ -119,6 +119,26 @@ where
     reclaim_in_order(&ops, supervisor_wait, remove_container)
 }
 
+/// 配置を記録する前に失敗した起動の、ゲストのスコープを回収する（MAC-4・CORE-3）。
+///
+/// - 前提: そのコンテナの supervisor は終了済み（呼び出し元が子の終了を確かめる）
+/// - 順序: スコープ全体が空になるのを待ち、(1)・(3)・(4) は [`remove_guest_container_scope`] と同じ。(2) は消さない
+/// - 安全: 配置を記録済みのコンテナ cgroup が残れば (4) の rmdir が失敗し、スコープは delete の回収へ残る
+/// - 戻り値: スコープが無ければ `NotPresent`、消し終えたら `Removed`
+pub fn reclaim_unrecorded_guest_container_scope(
+    id: &ContainerId,
+    supervisor_wait: Duration,
+) -> Result<CgroupRemoval, TraitError> {
+    let name = CgroupName::new(id).map_err(|e| TraitError::new(e.code, "invalid container id"))?;
+    let Some(ops) = FdGuestScope::open(&name).map_err(|e| kept(e.code, Stage::Open))? else {
+        return Ok(CgroupRemoval::NotPresent);
+    };
+    // supervisor が fork した監査の helper は supervisor の後に終わりうる。スコープ全体が空になるまで待つ。
+    wait_unpopulated(ops.scope.as_fd(), supervisor_wait)
+        .map_err(|e| kept(e.code, Stage::Supervisor))?;
+    reclaim_in_order(&ops, supervisor_wait, || Ok(CgroupRemoval::NotPresent))
+}
+
 /// 回収の段。失敗の固定文言を決める。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -357,6 +377,17 @@ mod tests {
         assert_eq!(
             guest_cli_placement().ok(),
             Some(GuestCliPlacement::Elsewhere)
+        );
+    }
+
+    /// MAC-4・CORE-3: 記録前の失敗の回収は、ゲストの cgroup が無いホストでは何も消さず構造化エラーで止まる。
+    #[test]
+    fn mac4_4659_unrecorded_reclaim_on_a_host_touches_nothing() {
+        let id = ContainerId::new("c1".to_owned()).unwrap();
+        let err = reclaim_unrecorded_guest_container_scope(&id, Duration::ZERO).unwrap_err();
+        assert_eq!(
+            err.message(),
+            "guest container scope kept: failed to open it"
         );
     }
 

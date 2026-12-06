@@ -857,6 +857,7 @@ pub const GUEST_MODE_OUTSIDE_GUEST_MESSAGE: &str =
 /// ゲスト向けモードで supervisor を直接 spawn し（`--guest-cgroup` つき）、結果を `within` まで待つ。
 ///
 /// supervisor は自分をコンテナごとのスコープへ移してから cgroup を準備する（`start_entry`）。戻りの扱いは [`start_with`] と同じ。
+/// 失敗では supervisor の終了を待ち、配置の記録前に残したスコープを回収する（[`reclaim_after_failed_guest_start`]）。
 pub fn start_guest_with_options(
     launch: &GuestSupervisorLaunch,
     root: &Path,
@@ -865,7 +866,49 @@ pub fn start_guest_with_options(
     within: Duration,
 ) -> (Result<NonZeroU32, OciRuntimeError>, Option<Child>) {
     let (result, child, _) = launch_and_receive_ex(guest_command(launch, root, opts, id), within);
+    reclaim_after_failed_guest_start(result, child, GUEST_SCOPE_RECLAIM_WAIT, || {
+        // 回収できなくても start の失敗をそのまま返す（残ったスコープは delete か次の回収で扱う）。
+        let _ = fandhe_container_core::cgroups::reclaim_unrecorded_guest_container_scope(
+            id,
+            GUEST_SCOPE_RECLAIM_WAIT,
+        );
+    })
+}
+
+/// 失敗した起動の supervisor の終了と、スコープの `fc-runtime` が空になるのを待つ上限（REPAIR-5）。
+const GUEST_SCOPE_RECLAIM_WAIT: Duration = Duration::from_secs(5);
+
+/// 起動が失敗したら、supervisor が `wait` 内に終わったときだけ `reclaim` を呼ぶ（MAC-4・CORE-3）。
+///
+/// - 成功: 何もしない（supervisor は CLI より長く生きる）
+/// - 期限内に終わらない: 回収しない（遅れて配置を記録しうるため。回収は delete に任せる）
+fn reclaim_after_failed_guest_start(
+    result: Result<NonZeroU32, OciRuntimeError>,
+    mut child: Option<Child>,
+    wait: Duration,
+    reclaim: impl FnOnce(),
+) -> (Result<NonZeroU32, OciRuntimeError>, Option<Child>) {
+    if result.is_err() && child.as_mut().is_some_and(|c| exited_within(c, wait)) {
+        reclaim();
+    }
     (result, child)
+}
+
+/// `child` が `limit` 内に終わったか（回収済みも真）。
+fn exited_within(child: &mut Child, limit: Duration) -> bool {
+    let end = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20).min(end - now));
+    }
 }
 
 /// [`start_guest_with_options`] の command（直接経路の [`configure`] に `--guest-cgroup` を足したもの）。
@@ -1283,6 +1326,49 @@ mod tests {
         assert_eq!(rootful.code(), ErrorCode::PermissionDenied);
         let ok = GuestSupervisorLaunch::resolve_with(&exe, rootless, || true).expect("guest");
         assert_eq!(ok.supervisor, dir.0.join(SUPERVISOR_FILE_NAME));
+    }
+
+    /// MAC-4・CORE-3: 失敗した起動は supervisor の終了後にスコープを回収し、成功・終わらない子では回収しない。
+    #[test]
+    fn mac4_4659_failed_guest_start_reclaims_the_scope() {
+        let failed = || {
+            Err(start_error(
+                ErrorCode::FailedPrecondition,
+                "audit sink is unavailable",
+            ))
+        };
+        let run = |result, child: Child, wait| {
+            let mut called = false;
+            let (r, c) =
+                reclaim_after_failed_guest_start(result, Some(child), wait, || called = true);
+            if let Some(mut c) = c {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            (r.is_ok(), called)
+        };
+        let exits = || {
+            Command::new("/bin/sh")
+                .args(["-c", "exit 1"])
+                .spawn()
+                .unwrap()
+        };
+        let stays = || {
+            Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .spawn()
+                .unwrap()
+        };
+        assert_eq!(
+            run(failed(), exits(), Duration::from_secs(10)),
+            (false, true)
+        );
+        let pid = NonZeroU32::new(1).unwrap();
+        assert_eq!(
+            run(Ok(pid), exits(), Duration::from_secs(10)),
+            (true, false)
+        );
+        assert_eq!(run(failed(), stays(), Duration::ZERO), (false, false));
     }
 
     /// 擬似の `/proc/self/status`（uid の 4 つ組だけ可変）。

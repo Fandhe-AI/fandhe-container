@@ -8,7 +8,7 @@
 use std::process::ExitCode;
 
 use fandhe_container_platform_windows::wsl2::{
-    detect, exec_in_guest_with_recorder, validate_relay_args, wsl_exe_path,
+    exec_in_guest_with_recorder, probe, validate_relay_args, wsl_exe_path,
 };
 use fandhe_container_platform_windows::wslconfig;
 use fandhe_container_plugin_windows::{
@@ -29,10 +29,14 @@ fn main() -> ExitCode {
     if let Err(e) = wsl_exe_path() {
         return ExitCode::from(fail(e.code()));
     }
-    let distro = match preflight(detect(PREFLIGHT_TIMEOUT), || {
-        wslconfig::default_path()
-            .and_then(|p| wslconfig::load_with_recorder(&p, &StderrJsonRecorder))
-    }) {
+    let distro = match preflight(
+        || probe(PREFLIGHT_TIMEOUT),
+        || {
+            wslconfig::default_path()
+                .and_then(|p| wslconfig::load_with_recorder(&p, &StderrJsonRecorder))
+        },
+        &StderrJsonRecorder,
+    ) {
         Ok(d) => d,
         Err(exit) => return ExitCode::from(exit),
     };

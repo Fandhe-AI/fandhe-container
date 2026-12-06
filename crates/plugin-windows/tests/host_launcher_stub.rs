@@ -1,4 +1,8 @@
 //! 中継できないホストで起動役が成功を装わずに終えることの照合（REPAIR-3・ERR-2・WIN-1）。
+//!
+//! Windows では本物の wsl.exe へ中継するため動かさない。Windows の前処理と中継は tests/relay.rs が
+//! 偽 wsl.exe で照合する。
+#![cfg(not(windows))]
 
 use std::process::Command;
 
@@ -14,17 +18,14 @@ fn win1_repair3_4674_host_launcher_does_not_fake_success() {
     )
     .expect("host launcher finishes in time");
     assert!(out.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&out.stderr);
     let unimplemented = "{\"source\":\"host-launcher\",\"code\":\"UNIMPLEMENTED\",\"message\":\"relay to the WSL2 guest is not available on this host\"}\n";
-    // Windows では wsl.exe の解決か前処理（検出・distro の選択）で止まり、結果はランナーの WSL に依る。
-    let windows_stop = cfg!(windows)
-        && out.status.code().is_some_and(|c| c != 0)
-        && stderr
-            .lines()
-            .last()
-            .is_some_and(|l| l.starts_with("{\"source\":\"host-launcher\",\"code\":"));
-    let ok = (out.status.code(), stderr.as_ref()) == (Some(8), unimplemented) || windows_stop;
-    assert!(ok, "{:?} {stderr}", out.status.code());
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).as_ref()
+        ),
+        (Some(8), unimplemented)
+    );
 }
 
 /// WIN-1・OCI-5・ERR-2: パス・コンテナ ID の拒否は wsl.exe の解決より前に `INVALID_ARGUMENT`（終了コード 2）で、パスを載せない。

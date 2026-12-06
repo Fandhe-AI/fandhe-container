@@ -41,6 +41,8 @@ pub enum WinOpKind {
     Wsl2UnmountShared,
     /// ゲスト内 CLI への中継 1 回（引数の検証から `wsl.exe` の終了まで。ゲストの終了コードは問わない。WIN-1）。
     Wsl2GuestRelay,
+    /// WSL2 の検出 1 回（`wsl.exe --version` と `-l -v`。distro の適否の判定は含まない。WIN-1）。
+    Wsl2Detect,
 }
 
 impl WinOpKind {
@@ -52,6 +54,7 @@ impl WinOpKind {
             WinOpKind::Wsl2MountShared => "wsl2.mount_shared",
             WinOpKind::Wsl2UnmountShared => "wsl2.unmount_shared",
             WinOpKind::Wsl2GuestRelay => "wsl2.guest_relay",
+            WinOpKind::Wsl2Detect => "wsl2.detect",
         }
     }
 }
@@ -309,12 +312,13 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    const ALL_KINDS: [WinOpKind; 5] = [
+    const ALL_KINDS: [WinOpKind; 6] = [
         WinOpKind::WslconfigLoad,
         WinOpKind::WslconfigEnableVirtiofs,
         WinOpKind::Wsl2MountShared,
         WinOpKind::Wsl2UnmountShared,
         WinOpKind::Wsl2GuestRelay,
+        WinOpKind::Wsl2Detect,
     ];
 
     /// REPAIR-4: 操作名は安定した固定文字列。
@@ -328,6 +332,7 @@ mod tests {
         assert_eq!(WinOpKind::Wsl2MountShared.as_str(), "wsl2.mount_shared");
         assert_eq!(WinOpKind::Wsl2UnmountShared.as_str(), "wsl2.unmount_shared");
         assert_eq!(WinOpKind::Wsl2GuestRelay.as_str(), "wsl2.guest_relay");
+        assert_eq!(WinOpKind::Wsl2Detect.as_str(), "wsl2.detect");
     }
 
     /// REPAIR-4: 操作名は core の `OpName::new` と同じ規則に収まる（本 crate は core に依存できないため

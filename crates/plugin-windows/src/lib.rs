@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use fandhe_container_platform_windows::error::{WinError, WinErrorCode};
 use fandhe_container_platform_windows::instrument::{
-    WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
+    WinOpKind, WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning, record_win_op,
 };
 use fandhe_container_platform_windows::wsl2::{
     DEFAULT_WSL_TIMEOUT, DistroName, HostDir, MAX_RELAY_TIMEOUT, MountName, OwnerId,
@@ -316,6 +316,8 @@ pub const PREFLIGHT_TIMEOUT: Duration = DEFAULT_WSL_TIMEOUT;
 
 const NO_DEFAULT_WSL2: &str = "the default WSL distribution is not a usable WSL2 distribution. \
 Install one with: wsl --install, then select it with: wsl --set-default <name>";
+const DETECT_FAILED: &str = "WSL2 could not be detected. Install or enable WSL with: wsl --install, \
+then update it with: wsl --update";
 const DETECT_TIMEOUT: &str = "WSL2 detection did not finish before the deadline";
 const BAD_WSLCONFIG: &str = ".wslconfig in the user profile could not be read. Fix or remove it";
 
@@ -332,21 +334,24 @@ pub fn select_distro(status: &Wsl2Status) -> Option<DistroName> {
 
 /// 起動役の前処理。検出の結果から中継先の distro を選び、続けて `.wslconfig` を読む（WIN-1・WIN-2）。
 ///
-/// - 前提: `detected` は合計期限 [`PREFLIGHT_TIMEOUT`] の `detect` の結果。`wslconfig` は選択の成功後にだけ呼ぶ
-/// - エラー: 固定の英文の 1 行を stderr へ出し、終了コードを返す（ERR-2）。
-///   distro が使えない・`.wslconfig` が読めない（symlink・上限超過・解析不能）は `FAILED_PRECONDITION`（5）
+/// - 前提: `probe` は合計期限 [`PREFLIGHT_TIMEOUT`] の検出（distro の判定を含まない）。成否と所要時間を
+///   `recorder` へ `wsl2.detect` として 1 件記録する（REPAIR-4）。`wslconfig` は選択の成功後にだけ呼ぶ
+/// - エラー: 固定の英文の 1 行を stderr へ出し、終了コードを返す（ERR-2）。検出の失敗・distro の不適合・
+///   `.wslconfig` が読めない（symlink・上限超過・解析不能）はそれぞれ別の文言の `FAILED_PRECONDITION`（5）
 /// - virtiofs の有無は見ない。既定の方針は 9P へ降格して続け、警告はマウント後の観測で出すため（WIN-2）
 pub fn preflight(
-    detected: Result<Wsl2Status, WinError>,
+    probe: impl FnOnce() -> Result<Wsl2Status, WinError>,
     wslconfig: impl FnOnce() -> Result<Option<WslConfig>, WinError>,
+    recorder: &dyn WinOpRecorder,
 ) -> Result<DistroName, u8> {
-    let status = detected.map_err(|e| match e.code() {
-        WinErrorCode::NotFound | WinErrorCode::FailedPrecondition => {
-            emit(5, "FAILED_PRECONDITION", NO_DEFAULT_WSL2)
-        }
-        WinErrorCode::Timeout => emit(7, "TIMEOUT", DETECT_TIMEOUT),
-        code => fail(code),
-    })?;
+    let status =
+        record_win_op(recorder, WinOpKind::Wsl2Detect, probe).map_err(|e| match e.code() {
+            WinErrorCode::NotFound | WinErrorCode::FailedPrecondition => {
+                emit(5, "FAILED_PRECONDITION", DETECT_FAILED)
+            }
+            WinErrorCode::Timeout => emit(7, "TIMEOUT", DETECT_TIMEOUT),
+            code => fail(code),
+        })?;
     let distro =
         select_distro(&status).ok_or_else(|| emit(5, "FAILED_PRECONDITION", NO_DEFAULT_WSL2))?;
     wslconfig().map_err(|_| emit(5, "FAILED_PRECONDITION", BAD_WSLCONFIG))?;
@@ -406,7 +411,10 @@ impl WinOpRecorder for StderrJsonRecorder {
 mod tests {
     use std::time::Duration;
 
-    use fandhe_container_platform_windows::instrument::{WinOpKind, WinWarningCode};
+    use std::sync::Mutex;
+
+    use fandhe_container_platform_windows::instrument::WinWarningCode;
+    use fandhe_container_platform_windows::wsl2::test_support;
 
     use super::*;
 
@@ -608,6 +616,88 @@ mod tests {
             assert!(INTERRUPTED.load(Ordering::SeqCst), "{ev}");
         }
         assert!(install_interrupt_relay().is_ok());
+    }
+
+    const LIST: &str = "  NAME      STATE      VERSION\r\n  Legacy    Running    1\r\n  Debian    Running    2\r\n* Ubuntu    Stopped    2\r\n";
+
+    fn status(list: &str) -> Wsl2Status {
+        test_support::status_from_list(list).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Samples(Mutex<Vec<(WinOpKind, WinOpOutcome)>>);
+
+    impl WinOpRecorder for Samples {
+        fn record_win_op(&self, s: &WinOpSample) {
+            self.0.lock().unwrap().push((s.kind(), s.outcome()));
+        }
+
+        fn record_win_warning(&self, _: &WinWarning) {}
+    }
+
+    /// WIN-1: 既定の distro だけを選ぶ。既定が WSL1・起動できない状態・既定なしは選ばない。
+    #[test]
+    fn win1_4676_select_distro_takes_only_usable_default() {
+        let name = select_distro(&status(LIST)).map(|d| d.as_str().to_owned());
+        assert_eq!(name.as_deref(), Some("Ubuntu"));
+        let head = "  NAME      STATE      VERSION\r\n";
+        for rows in [
+            "* Legacy    Running    1\r\n  Ubuntu    Running    2\r\n",
+            "* Ubuntu    Installing    2\r\n",
+            "  Ubuntu    Running    2\r\n",
+            "",
+        ] {
+            assert_eq!(
+                select_distro(&status(&format!("{head}{rows}"))),
+                None,
+                "{rows}"
+            );
+        }
+    }
+
+    /// WIN-1・REPAIR-4・ERR-2: 検出の失敗は 5 / 7 で、`.wslconfig` を読まない。検出を 1 件記録する。
+    #[test]
+    fn win1_repair4_4676_preflight_exit_codes_and_detect_sample() {
+        let err = |c| WinError::new(c, "x");
+        let cases: [(Result<Wsl2Status, WinError>, u8); 5] = [
+            (Err(err(WinErrorCode::NotFound)), 5),
+            (Err(err(WinErrorCode::FailedPrecondition)), 5),
+            (Err(err(WinErrorCode::Timeout)), 7),
+            (Err(err(WinErrorCode::PermissionDenied)), 6),
+            (Err(err(WinErrorCode::Internal)), 1),
+        ];
+        for (probe, exit) in cases {
+            let rec = Samples::default();
+            let read = std::cell::Cell::new(false);
+            let r = preflight(
+                || probe,
+                || {
+                    read.set(true);
+                    Ok(None)
+                },
+                &rec,
+            );
+            assert_eq!(r, Err(exit));
+            assert!(!read.get());
+            assert_eq!(
+                *rec.0.lock().unwrap(),
+                [(WinOpKind::Wsl2Detect, WinOpOutcome::Failure)]
+            );
+        }
+        // 検出は成功・既定が使えない: 5 で、`.wslconfig` を読まない。
+        let rec = Samples::default();
+        let unusable = "  NAME      STATE      VERSION\r\n* Ubuntu    Installing    2\r\n";
+        let r = preflight(|| Ok(status(unusable)), || panic!("read"), &rec);
+        assert_eq!(r, Err(5));
+        assert_eq!(
+            *rec.0.lock().unwrap(),
+            [(WinOpKind::Wsl2Detect, WinOpOutcome::Success)]
+        );
+        // `.wslconfig` が読めなければ 5、読めれば既定の distro。
+        let bad = || Err(err(WinErrorCode::DataLoss));
+        assert_eq!(preflight(|| Ok(status(LIST)), bad, &rec), Err(5));
+        let r = preflight(|| Ok(status(LIST)), || Ok(None), &rec);
+        assert_eq!(r.map(|d| d.as_str().to_owned()), Ok("Ubuntu".to_owned()));
     }
 
     #[test]

@@ -13,8 +13,8 @@
 //!   Linux 用 `syncfs(2)` ラッパー（`sys`・非公開。TASK-15.2.1）を呼び、成功したときだけ FlushAck を返す
 //!   （IO-2・TASK-15.2.2）。失敗・タイムアウト・Linux 5.8 未満・その他の OS は FlushAck なしで終了し、
 //!   対応可否は [`barrier::persist_support`] で判定する。macOS / Windows は `fcntl(F_FULLFSYNC)` /
-//!   `FlushFileBuffers` の明示発行によるファイル単位の代替フラッシュを持ち、ファイルを開いた・作った
-//!   ディレクトリのハンドルも同期する（[`writeback::AppendFileSink::open_in`]・[`GuestFileCreator`]。TASK-15.3）。
+//!   `FlushFileBuffers` の明示発行によるファイル単位の代替フラッシュと、ファイルを開いた・作ったディレクトリの
+//!   ハンドルの同期を持つ（TASK-15.3）。
 //! - FS 正規化: 大文字小文字（と NFC / NFD の別表記）だけで衝突するゲスト相対パスを、黙った上書きを防ぐため検出する
 //!   （[`fs_normalize::CaseCollisionSet`]・[`fs_normalize::check_case_collisions`]・TASK-19.1・TASK-21.1・IO-5）。作成経路は
 //!   [`guest_files::GuestFileCreator`]（TASK-19.2）、パス構文は [`guest_path::GuestPath`]（IO-5・REPAIR-2）、パス長 260 超は

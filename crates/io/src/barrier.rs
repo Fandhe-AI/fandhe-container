@@ -10,28 +10,18 @@
 //!   `AckReceipt::from_nack`（v2 のファイル操作要求への Nack 用で [`RejectedRequest`] を作る。F12）だけ。
 //!   呼ぶのは [`crate::client::PipelineClient::recv_ack`] だけで、送信順・種別対応を検証済みの
 //!   [`crate::client::InFlightRequest`] とワイヤーから復号した [`FrameKind`] を渡す。
-//! - `WriteAck` ↔ `FlushAck` の相互変換は実装しない。バッファリング ACK を永続化済みとして偽装する経路は
-//!   型として存在しない。
+//! - `WriteAck` ↔ `FlushAck` の相互変換は実装しない（バッファリング ACK を永続化済みと偽装する経路は無い）。
 //!
 //! # 実装範囲と制約（REPAIR-3）
-//!
 //! - サーバー側の永続化（TASK-15.2.2）: 実行体は `persist_file_system`（`pub(crate)`）。
 //!   [`crate::writeback::serve_connection`] は `Flush` 受信時に [`crate::writeback::AppendFileSink`] の
-//!   [`crate::writeback::BatchSink::persist`] の成功を確認してから [`FrameKind::FlushAck`] を送る。Linux は
-//!   `crate::sys::syncfs` をタイムアウト付きの helper スレッドで待つ（REPAIR-5）。
+//!   [`crate::writeback::BatchSink::persist`] の成功を確認してから [`FrameKind::FlushAck`] を送る。
+//!   OS 別の永続化と対応判定は `PersistSupport`・`persist_support` の doc（TASK-15.3）。Linux 5.8 未満・判定不能と
+//!   Linux・macOS・Windows 以外の OS は `Unimplemented` で FlushAck を返さない（fail-closed。IO-2・IO-3）。
 //! - 未フラッシュ滞留量: [`UnflushedBacklog`]（IO-10・TASK-16.1）、[`UnflushedLimit`] と到達時の自動フラッシュ
 //!   （IO-10・TASK-16.2。発行は [`crate::writeback`]）は実装済み。クライアント側の計測・自動 Flush 送出は未実装。
-//! - macOS / Windows（TASK-15.3）: ファイル自体を `fcntl(F_FULLFSYNC)` / `FlushFileBuffers` で永続化し、sink が
-//!   ファイルを開いた・作ったときのディレクトリハンドル（[`crate::writeback::AppendFileSink::open_in`]・
-//!   [`crate::GuestFileCreator::create_file`] だけが設定。任意のパスは受け付けない）も同期する
-//!   （[`PersistSupport::SupportedFileSync`]）。ハンドルを持たない sink（[`crate::writeback::AppendFileSink::new`]）と
-//!   Linux・macOS・Windows 以外の OS は `Unimplemented`、`F_FULLFSYNC` を拒否する FS は（`fsync` へ落とさず）失敗とし、
-//!   いずれも FlushAck を返さない（fail-closed。IO-2・IO-3）。
 //! - FLUSH の増幅対策: 直近の成功以降に書き込みがなければ syncfs を再発行せず、同時実行中の syncfs はプロセス全体で
-//!   [`MaxConcurrentPersist`]（既定 2）まで（超えた FLUSH は期限内で枠を待つ）。syncfs の回数（各 sink が自分の fd で
-//!   発行）と頻度は制限しない。
-//! - Linux 5.8 未満・判定不能: `syncfs(2)` が書き戻しエラーを報告しないため、[`persist_support`] が
-//!   `/proc/sys/kernel/osrelease` で判定して `Unimplemented`（fail-closed。バックポート済みでも拒否）。
+//!   [`MaxConcurrentPersist`]（既定 2）まで（超えた FLUSH は期限内で枠を待つ）。syncfs の回数と頻度は制限しない。
 //! - 検証は順序と契約まで。電源断・SIGKILL への耐性は検証しない（TASK-18）。
 
 use std::fs::File;
@@ -726,8 +716,8 @@ pub fn persist_support() -> PersistSupport {
 /// 呼び出し元の `file` の fd で発行し、他の sink の結果を流用しない（errseq は
 /// `struct file` ごとに報告されるため）。
 ///
-/// 判定・limiter を引数で受けるのは、5.8 以上のホストでも非対応経路（旧カーネル・
-/// 非 Linux）や枠待ちの期限切れを単体テストで決定的に照合するため。
+/// 判定・limiter を引数で受けるのは、単体テストで非対応経路（旧カーネル・
+/// 非 Linux）や枠待ちの期限切れを決定的に照合するため。
 pub(crate) fn persist_file_system(
     support: PersistSupport,
     limiter: &'static PersistLimiter,

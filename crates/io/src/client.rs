@@ -1,9 +1,9 @@
 //! パイプライン送信クライアント（TASK-12・IO-1）の送信キュー本体（TASK-12.1）。
 //!
 //! IO-1（確定）は「クライアントは ACK を待たずに書き込みリクエストを連続送信し、サーバーは
-//! バッファリングした時点で ACK を返す」というプロトコルを定める。未 ACK 件数に上限を設けて
-//! 追跡する送信キュー（[`SendQueue`]）と、それを [`crate::transport::FrameSender`] へ橋渡しする
-//! クライアント（[`PipelineClient`]）を提供する。
+//! バッファリングした時点で ACK を返す」というプロトコルを定める。未 ACK 件数に上限を設けて追跡する
+//! 送信キュー（[`SendQueue`]）と、それを [`crate::transport::FrameSender`] へ橋渡しするクライアント
+//! （[`PipelineClient`]）を提供する。
 //!
 //! - 観測: [`PipelineClient::send`] の成功・失敗カウントとレイテンシ分布は [`SendMetrics`]
 //!   （[`PipelineClient::metrics`]）で参照でき、送信のたびに [`crate::observe::SendObserver`] へも
@@ -11,32 +11,20 @@
 //!   [`crate::observe::NoopSendObserver`] を明示的に渡す（暗黙に破棄しない）。
 //! - `on_send` は送信経路から同期で呼ばれるためブロックする I/O をしてはならない（REPAIR-5。
 //!   [`crate::observe`] モジュールドキュメント参照）。[`crate::observe::JsonLinesSendObserver`] は
-//!   メモリ内にためるだけで、書き出しは [`PipelineClient::observer_mut`] 経由で取り出した観測フックに
-//!   対し呼び出し元が行う。
+//!   メモリ内にためるだけで、書き出しは [`PipelineClient::observer_mut`] 経由で呼び出し元が行う。
 //! - 送受信（TASK-12.2）: [`PipelineClient::send`] は [`crate::payload::encode_request`] で request id を
-//!   埋め込んだフレームを送り、[`PipelineClient::recv_ack`] は [`crate::payload::decode_ack`] で受信 ACK を
-//!   検証して送信順（[`SendQueue::oldest`]）と対応付けてから未 ACK 枠を解放する。ワイヤー上の request id は
-//!   連番（`u64`）のみで、[`RequestId`] が内部に持つ発行元キュー識別子（[`QueueId`]）はメモリ内の区別にだけ
-//!   使い、ワイヤー上のバイト表現には一切影響しない。
-//!
-//! # ファイル操作の型つき API と Nack（IO-1・F6・F8・F12）
-//!
-//! [`PipelineClient::create`]・[`PipelineClient::write_file`]・[`PipelineClient::close`] は v2 の
-//! ファイル操作要求（種別 5〜7）を送る。汎用の [`PipelineClient::send`] は `Write`・`Flush` 以外を
-//! [`SendOutcome::RejectedInvalidFrameKind`] で拒否する（F12）。[`PipelineClient::recv_ack`] は
-//! Create・WriteFile・Close への `Nack` を [`AckReceipt::Rejected`] として返し、接続は失効させない。
-//! `Write`・`Flush` への `Nack` と未知の code はプロトコル違反として失効させる。本番の UDS 上での
-//! 結合は `tests/crash_safety.rs`（複数ファイルの FLUSH 後の SIGKILL）・`tests/break_detection.rs`
-//! （BREAK-1 / BREAK-2）・整合性スイート `tests/consistency/uds_file_ops.rs`（IO-4）が確かめる。
-//!
-//! # 本モジュールに無い範囲
-//!
-//! トランスポート層の分割は [`crate::transport::SplitTransport`] で定義済みだが、本モジュールの
-//! [`PipelineClient`] 自体の送受信分割（共有 `SendQueue` を持つ送信側・ACK 受信側）は持たず、
-//! `&mut self` を要求する単一スレッド前提の型のまま実装する（別タスクの範囲。要起票）。未フラッシュ
-//! 滞留量（バイト数）の上限・自動フラッシュは IO-10（別タスク）の範囲。ACK に status バイトを持たせる
-//! かどうか（サーバー側の失敗を伝える手段）は [`crate::payload`] モジュールドキュメントの
-//! 「status バイトを持たせない理由」を参照（導入する場合は `PROTOCOL_VERSION` を上げる必要がある）。
+//!   埋め込んだフレームを送り、[`PipelineClient::recv_ack`] は [`crate::payload::decode_ack`] で検証した
+//!   ACK を送信順（[`SendQueue::oldest`]）と対応付けてから未 ACK 枠を解放する。ワイヤー上の request id は
+//!   連番（`u64`）のみで、発行元キュー識別子（[`QueueId`]）はメモリ内の区別にだけ使う。
+//! - ファイル操作（IO-1・F6・F8・F12）: [`PipelineClient::create`]・[`PipelineClient::write_file`]・
+//!   [`PipelineClient::close`] が v2 の要求（種別 5〜7）を送り、汎用の [`PipelineClient::send`] は
+//!   `Write`・`Flush` 以外を [`SendOutcome::RejectedInvalidFrameKind`] で拒否する。[`PipelineClient::recv_ack`] は
+//!   Create・WriteFile・Close への `Nack` を [`AckReceipt::Rejected`] として返し（接続は失効させない）、
+//!   `Write`・`Flush` への `Nack` と未知の code はプロトコル違反として失効させる。
+//!   UDS 上の結合は `tests/crash_safety.rs`・`tests/break_detection.rs`（BREAK-1 / BREAK-2）・`tests/consistency/uds_file_ops.rs`（IO-4）。
+//! - 範囲外: [`PipelineClient`] の送受信分割（共有 `SendQueue`。`&mut self` 前提の単一スレッド型。別タスクで要起票）、
+//!   未フラッシュ滞留量（バイト数）の上限・自動フラッシュ（IO-10）。ACK の status バイトは [`crate::payload`] の
+//!   「status バイトを持たせない理由」を参照（導入する場合は `PROTOCOL_VERSION` を上げる必要がある）。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,10 +45,9 @@ use crate::transport::{FrameReceiver, FrameSender, IoTimeout};
 
 /// [`SendQueue`] の既定の未 ACK 件数上限。
 ///
-/// PoC-2（`03-poc/io-layer-redesign`）のクライアントが使っていた in-flight window の
-/// 既定値（64 件。サーバー側バッチサイズに揃えた値）を根拠とする。IO-1 の「既定 64 件」
-/// はサーバーのバッチサイズ（TASK-13）を指しており、クライアントの window とは別の
-/// 概念だが、値としては同じ 64 を踏襲する。
+/// 値は PoC-2（`03-poc/io-layer-redesign`）のクライアントの in-flight window 既定値（64 件）に揃える。
+/// IO-1 の「既定 64 件」はサーバーのバッチサイズ（TASK-13）を指しクライアントの window とは別の概念だが、
+/// 値としては同じ 64 を踏襲する。
 pub const DEFAULT_IN_FLIGHT_LIMIT: usize = 64;
 
 /// [`InFlightLimit::new`] が受理する上限件数の最大値。
@@ -483,25 +470,21 @@ impl SendQueue {
 
     /// 指定した id の未 ACK リクエストを取り外す（検証済み ACK に基づく解放）。
     ///
-    /// `id` はキューには無関係な由来（ACK フレーム。untrusted）でありうるため、`position` と
-    /// `Option` 経由で探し、`unwrap`・`expect`・添字アクセスは使わない。未登録の id・すでに解放済みの
-    /// id を渡された場合は [`IoErrorCode::InvalidArgument`] を返し、キューの状態を変更しない
-    /// （二重解放の防止）。
+    /// `id` は ACK フレーム由来（untrusted）でありうるため、`position` と `Option` 経由で探し、
+    /// `unwrap`・`expect`・添字アクセスは使わない。未登録の id・すでに解放済みの id は
+    /// [`IoErrorCode::InvalidArgument`] を返し、キューの状態を変更しない（二重解放の防止）。
     ///
     /// # 発行元キューの検証
     ///
-    /// `id` が自分自身（`self`）以外の [`SendQueue`] で発行された場合、キューの内部連番（`seq`）が
-    /// 同値でも [`IoErrorCode::InvalidArgument`] で拒否し、キューの状態を変更しない。各 [`SendQueue`] は
-    /// 連番を独立に `0` から採番するため、この検証がなければ別クライアントが受け取った ACK 未受信の
-    /// id を渡すだけで、対応する ACK を一度も受けていない自分自身の枠を誤って解放できてしまう。
+    /// `id` が自分自身（`self`）以外の [`SendQueue`] で発行された場合、内部連番（`seq`）が同値でも
+    /// [`IoErrorCode::InvalidArgument`] で拒否し、キューの状態を変更しない。各 [`SendQueue`] は連番を
+    /// 独立に `0` から採番するため、この検証がなければ別クライアントの id で自分の枠を誤って解放できてしまう。
     ///
     /// # 公開範囲と ACK 検証の責務
     ///
-    /// 公開 API だが、「渡された `id` がすでに検証済みの ACK に対応する」ことは呼び出し元の責務であり、
-    /// 本メソッド自身は ACK フレームの検証を行わない（キューに存在する id かどうかの整合性チェックのみ）。
-    /// ACK フレームの受信・デコード・ペイロード検証（request id が実在の未 ACK リクエストに対応するかを
-    /// 含む）は TASK-12.2 の範囲で、検証済み ACK の request id を使ってこの入口を呼ぶことを想定する
-    /// （REPAIR-3）。
+    /// 渡された `id` が検証済みの ACK に対応することは呼び出し元の責務で、本メソッドはキューに存在する
+    /// id かどうかしか確かめない。ACK のデコード・ペイロード検証（request id が実在の未 ACK リクエストに
+    /// 対応するかを含む）は TASK-12.2 の範囲で、検証済み ACK の request id でこの入口を呼ぶ（REPAIR-3）。
     pub fn remove(&mut self, id: RequestId) -> Result<InFlightRequest, IoError> {
         if self.queue_id != Some(id.queue_id) {
             return Err(IoError::new(
@@ -1151,24 +1134,17 @@ where
     /// 内部のトランスポートを取り出す（呼び出し元がトランスポートの後始末をしたい場合に使う）。
     /// 未 ACK の追跡状態は破棄される。
     ///
-    /// # 失効済みトランスポートの扱い
+    /// # 失効済み・未 ACK が残るトランスポートの扱い
     ///
-    /// [`Self::is_poisoned`] が `true`（送信結果が不明なエラーの後）の場合は [`IoErrorCode::Unavailable`] を
-    /// 返し、`self`（`sender` を含む）をその場で drop する。トランスポートを返すと、それを使って新しい
-    /// [`PipelineClient::new`] を作り直せてしまい、id が `0` から再開した状態で遅れて届く ACK が別の
-    /// リクエストへ誤対応付けされる危険がある（[`FrameSender`] は明示的な close / shutdown を持たないため、
-    /// `self` を consume して drop することが、この接続を再利用不可にする API 上の唯一の保証手段になる）。
-    ///
-    /// # 未 ACK が残るトランスポートの扱い
-    ///
-    /// `poisoned` が `false` でも、[`SendQueue`] に未 ACK のリクエストが 1 件でも残っている場合は
-    /// [`IoErrorCode::Unavailable`] を返し、同様に `self` を drop する。未 ACK 追跡状態（`queue`）は
-    /// この呼び出しで破棄されるため、返した `sender` を使って新しい [`PipelineClient::new`] を作ると、
-    /// 未 ACK キュー・`next_id` が空・`0` に巻き戻り、（a）まだ応答が来ていない旧リクエストの ACK が
-    /// 新しいクライアントの id 空間へ誤対応付けされる、（b）ACK 未受信のまま実質的に `InFlightLimit` を
-    /// 超えて送信を継続できる、という 2 つの問題を招く。追跡状態を保ったままトランスポートだけを
-    /// 差し替えたい場合は、`queue().is_empty()` で未 ACK が無いことを確認してから呼び出すか、すべての
-    /// ACK を受信し終えてから呼び出す（TASK-12.2 の範囲。IO-1）。
+    /// [`Self::is_poisoned`] が `true`（送信結果が不明なエラーの後）、または [`SendQueue`] に未 ACK の
+    /// リクエストが 1 件でも残っている場合は [`IoErrorCode::Unavailable`] を返し、`self`（`sender` を含む）を
+    /// その場で drop する。返したトランスポートで新しい [`PipelineClient::new`] を作ると、未 ACK キュー・
+    /// `next_id` が空・`0` に巻き戻り、（a）まだ応答が来ていない旧リクエストの ACK が新しいクライアントの
+    /// id 空間へ誤対応付けされる、（b）実質的に `InFlightLimit` を超えて送信できる、という問題を招く
+    /// （[`FrameSender`] は明示的な close / shutdown を持たないため、`self` を consume して drop することが
+    /// 接続を再利用不可にする API 上の唯一の保証手段）。失効していない接続で、追跡状態を保ったまま
+    /// トランスポートだけを差し替えたい場合は、`queue().is_empty()` で未 ACK が無いことを確認するか、
+    /// すべての ACK を受信し終えてから呼び出す（TASK-12.2 の範囲。IO-1）。
     pub fn into_inner(self) -> Result<S, IoError> {
         if self.poisoned {
             return Err(IoError::new(
@@ -1195,11 +1171,9 @@ where
     /// `kind`（[`FrameKind::Write`] / [`FrameKind::Flush`]）と `body` からフレームを
     /// 組み立てて送信する。ACK は待たない（TASK-12.2）。
     ///
-    /// # フレームを呼び出し元が組み立てられない理由
-    ///
-    /// request id は [`SendQueue::register`] が初めて採番するため、呼び出し元が送信前に完成した
-    /// フレームを渡すことができない（[`crate::payload`] モジュールドキュメント参照）。本メソッドが
-    /// [`crate::payload::encode_request`] で id を埋め込んだフレームを内部で組み立てる。
+    /// request id は [`SendQueue::register`] が初めて採番するため、呼び出し元は完成したフレームを渡せない
+    /// （[`crate::payload`] モジュールドキュメント参照）。本メソッドが [`crate::payload::encode_request`] で
+    /// id を埋め込んだフレームを組み立てる。
     ///
     /// 処理順（拒否したときはキューの状態を変えない。REPAIR-5・security.md「不安全な設計」観点）:
     /// 1. すでに失効済み（[`Self::is_poisoned`]）なら [`IoErrorCode::Unavailable`] を返す
@@ -1207,31 +1181,12 @@ where
     /// 2. `kind` が [`FrameKind::Write`] / [`FrameKind::Flush`] 以外なら [`IoErrorCode::InvalidArgument`] を
     ///    返す（`ensure_generic_send_kind`。応答系〔`Ack`・`FlushAck`・`Nack`〕は対応する ACK が来ず枠が
     ///    解放されない。v2 のファイル操作〔`Create`・`WriteFile`・`Close`〕は型つき API だけが送る。F12）
-    /// 3. `SendQueue::ensure_can_register` で未 ACK 件数の上限到達・id 採番の溢れを検証する。不可なら
-    ///    [`IoErrorCode::ResourceExhausted`] を返す（この時点ではトランスポートへ書き込まない）
-    /// 4. `SendQueue::peek_next_id` で次に採番されるであろう id を覗き見て、
-    ///    [`crate::payload::encode_request`] でフレームを組み立てる。この時点ではまだキューへ登録せず、
-    ///    トランスポートへも書き込まない。ペイロード形式の検証（`Write` の body 長超過・`Flush` に body が
-    ///    ある等）が失敗した場合は [`SendOutcome::RejectedInvalidPayload`] としてそのエラーを返す
-    /// 5. [`SendQueue::register`] で id を確保してキューへ登録する（送信前に確保することで、送信結果が
-    ///    不明なエラーが起きても id を使い回さない）。返った id が手順 4 で覗き見た id と一致しない場合
-    ///    （単一スレッド前提〔`&mut self`〕のこの型では構造上起こらないはずの内部不整合）は、誤った
-    ///    ペイロードを送らないよう登録を取り消して [`IoErrorCode::Internal`] を返す
-    /// 6. `sender.send_frame` でトランスポートへ書き出す。失敗した場合、[`FrameSender::send_frame`] は
-    ///    「相手に届いていないことを保証しない」契約であるため、届いた可能性を残したまま id を回収せず
-    ///    （キューのエントリはそのまま残す）、`Self::poisoned` を立てて以降の送信をすべて拒否し、
-    ///    エラーを返す
+    /// 3. 以降（上限検査・id の覗き見・フレーム組み立て・登録・書き込み・観測〔TASK-12.1・REPAIR-4〕）は
+    ///    `send_with` の手順 3〜6 のとおり。上限到達・id 採番の溢れは `ResourceExhausted`、ペイロード形式違反は
+    ///    `RejectedInvalidPayload` として返しキューは変えない。書き込みに失敗すると id を回収せず失効させる。
+    ///    成功は登録済みの `InFlightRequest` を返す
     ///
     /// `timeout` は 1 回の書き込みにそのまま渡す（ACK を待つものではない。REPAIR-5）。
-    ///
-    /// # 観測（TASK-12.1・REPAIR-4）
-    ///
-    /// 呼び出しごとに結果種別（[`SendOutcome`]）を [`Self::metrics`] へ記録し、[`SendEvent`] として
-    /// [`Self::observer`]（`observer` フィールド。[`Self::new`] の必須引数）へも通知する。上限到達
-    /// （[`SendOutcome::RejectedResourceExhausted`]）・ペイロード形式違反
-    /// （[`SendOutcome::RejectedInvalidPayload`]）・トランスポート失敗（[`SendOutcome::TransportFailure`]）も
-    /// 含め、すべての分岐を計上・通知する。所要時間はトランスポートへ実際に書き込んだ呼び出し
-    /// （成功・失敗の両方）についてのみ計測する（早期拒否はトランスポートを介さないため `Duration::ZERO`）。
     pub fn send(
         &mut self,
         kind: FrameKind,
@@ -1354,8 +1309,27 @@ where
 
     /// 送信の共通手順（上限検査 → id の覗き見 → `build` でフレーム組み立て → 登録 →
     /// 書き込み）。失効の確認と種別・ハンドルの検査は呼び出し側が済ませる。
-    /// 手順と観測は [`Self::send`] のドキュメントのとおり。`build` の失敗は
-    /// [`SendOutcome::RejectedInvalidPayload`] に数える。
+    ///
+    /// 拒否したときはキューの状態を変えない（REPAIR-5）。手順番号は [`Self::send`] の処理順と通し:
+    ///
+    /// 3. `SendQueue::ensure_can_register` で未 ACK 件数の上限到達・id 採番の溢れを検証する。不可なら
+    ///    [`IoErrorCode::ResourceExhausted`] を返す（トランスポートへは書き込まない）
+    /// 4. `SendQueue::peek_next_id` で次の id を覗き見て、`build` でフレームを組み立てる（まだキューへ
+    ///    登録せず、書き込まない）。ペイロード形式の検証（`Write` の body 長超過・`Flush` に body がある等）が
+    ///    失敗した場合は [`SendOutcome::RejectedInvalidPayload`] としてエラーを返す
+    /// 5. [`SendQueue::register`] で id を確保してキューへ登録する（送信前に確保することで、送信結果が
+    ///    不明なエラーが起きても id を使い回さない）。返った id が手順 4 の id と一致しない場合（`&mut self` の
+    ///    単一スレッド前提では構造上起こらない内部不整合）は、誤ったペイロードを送らないよう登録を取り消して
+    ///    [`IoErrorCode::Internal`] を返す
+    /// 6. `sender.send_frame` でトランスポートへ書き出す。失敗した場合、[`FrameSender::send_frame`] は
+    ///    「相手に届いていないことを保証しない」契約であるため、id を回収せず（キューのエントリは残す）、
+    ///    `Self::poisoned` を立てて以降の送信をすべて拒否し、エラーを返す
+    ///
+    /// 呼び出しごとに結果種別（[`SendOutcome`]）を [`Self::metrics`] へ記録し、[`SendEvent`] として
+    /// [`Self::observer`]（[`Self::new`] の必須引数）へも通知する（上限到達・ペイロード形式違反・
+    /// トランスポート失敗を含み、手順 5 の内部不整合 `Internal` だけは計上・通知しない。REPAIR-4）。
+    /// 所要時間はトランスポートへ書き込んだ呼び出し（成功・失敗の両方）だけ計測し、早期拒否は
+    /// `Duration::ZERO`。`build` の失敗は [`SendOutcome::RejectedInvalidPayload`] に数える。
     fn send_with(
         &mut self,
         kind: FrameKind,
@@ -1531,35 +1505,28 @@ where
     /// トランスポートから ACK フレームを 1 つ受信し、送信順（[`SendQueue::oldest`]）で検証・対応付け
     /// してから未 ACK 枠を解放する（IO-1・IO-2・TASK-12.2）。
     ///
-    /// ACK は引数の受信側ではなく、[`Self::new`] へ渡した送信用トランスポート（`self.sender`）自身から
-    /// [`FrameReceiver::recv_frame`] で受信する（このため `S` は [`FrameSender`] に加えて
-    /// [`FrameReceiver`] も実装している必要がある）。request id は各クライアントで `0` から独立に
-    /// 採番される（モジュール冒頭参照）ため、別接続（別 [`PipelineClient`]）の受信側を渡せると、id と種別
-    /// だけの照合を通過して未 ACK 枠を誤って解放できてしまう。[`FrameKind::FlushAck`] の場合は実際には
-    /// 永続化されていない書き込みを完了扱いにしてしまい、IO-2（フラッシュバリア保証）に反する。送受信を
-    /// 同じ接続オブジェクトへ束ねてこの誤対応付けを型で防ぐ（送受信の分割はモジュール冒頭「本モジュールに
-    /// 無い範囲」のとおり範囲外で、単一スレッド前提〔`&mut self`〕）。
+    /// ACK は [`Self::new`] へ渡した送信用トランスポート（`self.sender`）自身から [`FrameReceiver::recv_frame`] で
+    /// 受信する（`S` は [`FrameSender`] に加えて [`FrameReceiver`] も実装している必要がある）。request id は
+    /// 各クライアントで `0` から独立に採番されるため、別接続（別 [`PipelineClient`]）の受信側を渡せると、
+    /// id と種別だけの照合を通過して未 ACK 枠を誤って解放でき、[`FrameKind::FlushAck`] では永続化されていない
+    /// 書き込みを完了扱いにして IO-2 に反する。送受信を同じ接続オブジェクトへ束ねてこれを型で防ぐ
+    /// （送受信の分割は範囲外で、単一スレッド前提〔`&mut self`〕）。
     ///
     /// # 処理順（拒否・失効時の分岐は fail-closed。security.md「不安全な設計」観点）
     ///
     /// 1. すでに失効済み（[`Self::is_poisoned`]）なら [`IoErrorCode::Unavailable`] を返す
-    ///    （`self.sender.recv_frame` は一切呼ばない）
-    /// 2. 未 ACK のリクエストが 1 件もなければ [`IoErrorCode::InvalidArgument`] を返す
-    ///    （`self.sender.recv_frame` は呼ばない。待つ対象がない呼び出しの誤りであり、プロトコル違反では
-    ///    ないため接続は失効させない）
-    /// 3. `self.sender.recv_frame(timeout)` を呼ぶ。`Err` なら本メソッドが `Self::poisoned` を立ててから、
-    ///    そのエラー（[`IoErrorCode::Timeout`] を含む）をそのまま返す。[`FrameReceiver::recv_frame`] の契約
-    ///    （P1-3・`crate::transport` モジュールドキュメント）により、エラーを返した接続は以後使用不可で
-    ///    あり、「まだ ACK が来ていないので再試行」という意味を持たない。同じ接続でポーリングする使い方は
-    ///    想定しない
+    ///    （`self.sender.recv_frame` は呼ばない）
+    /// 2. 未 ACK のリクエストが 1 件もなければ [`IoErrorCode::InvalidArgument`] を返す（`recv_frame` は呼ばない。
+    ///    待つ対象がない呼び出しの誤りでプロトコル違反ではないため、接続は失効させない）
+    /// 3. `self.sender.recv_frame(timeout)` を呼ぶ。`Err`（[`IoErrorCode::Timeout`] を含む）なら
+    ///    `Self::poisoned` を立ててそのまま返す（P1-3・`crate::transport` モジュールドキュメントの契約により、
+    ///    エラーを返した接続は以後使用不可で、同じ接続でのポーリングは想定しない）
     /// 4. [`crate::payload::decode_ack`]（Nack は [`crate::payload::decode_nack`]）でペイロードを検証する。
-    ///    失敗（種別違反・長さ違反・未知の Nack code）したら失効させて [`IoErrorCode::InvalidArgument`] を
-    ///    返す（プロトコル違反）
-    /// 5. **送信順の照合（厳格）**: 受け取った request id が [`SendQueue::oldest`] の id と一致しなければ
-    ///    失効させて [`IoErrorCode::InvalidArgument`] を返す。id がキュー内には存在するが最古ではない場合は
-    ///    "out-of-order ack"、キューのどこにも存在しない場合は "unknown ack id" とメッセージを区別する
-    ///    （[`SendQueue`] は FIFO であり、サーバー側は送信順に ACK を返す設計〔TASK-13.2〕を前提とする。
-    ///    順序が入れ替わる必要が生じた場合は TASK-13 側で本方針を見直す）
+    ///    失敗（種別違反・長さ違反・未知の Nack code）したら失効させて [`IoErrorCode::InvalidArgument`] を返す
+    /// 5. **送信順の照合（厳格）**: request id が [`SendQueue::oldest`] の id と一致しなければ失効させて
+    ///    [`IoErrorCode::InvalidArgument`] を返す（キュー内に存在するが最古でなければ "out-of-order ack"、存在しなければ
+    ///    "unknown ack id"）。サーバー側は送信順に ACK を返す設計（TASK-13.2）が前提で、順序が入れ替わる必要が
+    ///    生じた場合は TASK-13 側で見直す
     /// 6. 種別の対応を確かめる。[`FrameKind::Ack`] は [`FrameKind::Write`]・[`FrameKind::Create`]・
     ///    [`FrameKind::WriteFile`]・[`FrameKind::Close`] に、[`FrameKind::FlushAck`] は
     ///    [`FrameKind::Flush`] に対応しなければならない。[`FrameKind::Nack`] が許されるのは Create・
@@ -1567,28 +1534,16 @@ where
     ///    Nack を含め、ずれていれば失効させて [`IoErrorCode::InvalidArgument`] を返す
     /// 7. `crate::barrier::AckReceipt::from_matched` / `from_nack` で種別ごとの [`AckReceipt`]
     ///    （[`AckReceipt::Write`] / [`AckReceipt::Flush`] / [`AckReceipt::Rejected`]）を組み立ててから
-    ///    [`SendQueue::remove`] で自分のキューの id を使って解放し、その [`AckReceipt`] を返す
-    ///    （[`crate::barrier`] モジュールドキュメント「構築経路」参照。TASK-15.1）
+    ///    [`SendQueue::remove`] で自分のキューの id を使って解放し、その [`AckReceipt`] を返す（TASK-15.1）
     ///
-    /// # IO-1・IO-2 の保証範囲の違い
+    /// # 保証範囲と観測（IO-1・IO-2・TASK-12.2・REPAIR-4）
     ///
-    /// [`FrameKind::Ack`] は対応する書き込みがバッファリングされたことのみを保証し（IO-1）、
-    /// [`FrameKind::FlushAck`] はそのバリア以前に受理したすべての書き込みが永続化済みであることを
-    /// 保証する（IO-2）。送信順照合はどちらの種別でも同じ規則（キュー先頭との一致）を使い、この保証範囲の
-    /// 違いと矛盾しない。戻り値の [`AckReceipt`] は [`AckReceipt::Write`]（[`crate::barrier::WriteAck`]）と
-    /// [`AckReceipt::Flush`]（[`crate::barrier::FlushAck`]）を別バリアントとして区別するため、呼び出し元が
-    /// この保証範囲の違いを取り違えることはできない（TASK-15.1）。
-    ///
-    /// # 観測（TASK-12.2・REPAIR-4）
-    ///
+    /// [`FrameKind::Ack`] はバッファリング済み（IO-1）、[`FrameKind::FlushAck`] はバリア以前の書き込みが永続化済み
+    /// （IO-2）を保証する。戻り値の [`AckReceipt::Write`] と [`AckReceipt::Flush`] は別バリアントで区別される。
     /// 呼び出しごとに結果種別（[`AckOutcome`]）を [`Self::ack_metrics`] へ記録し、[`AckEvent`] として
-    /// [`Self::observer`]（`observer` フィールド。[`Self::new`] の必須引数）へも通知する。受信成功・
-    /// タイムアウトを含むトランスポート失敗（[`AckOutcome::TransportFailure`]）・ペイロード形式違反
-    /// （[`AckOutcome::RejectedInvalidPayload`]）・送信順照合違反（[`AckOutcome::RejectedOutOfOrder`]・
-    /// [`AckOutcome::RejectedUnknownAckId`]）・種別対応違反（[`AckOutcome::RejectedAckKindMismatch`]）も
-    /// 含め、すべての分岐を計上・通知する。所要時間は `self.sender.recv_frame` を実際に呼び出した呼び出し
-    /// （成功・失敗の両方）に対して計測し、それより前の早期拒否（[`AckOutcome::RejectedPoisoned`]・
-    /// [`AckOutcome::RejectedNoInFlight`]）は [`Duration::ZERO`] とする（[`Self::send`] の早期拒否と同じ扱い）。
+    /// [`Self::observer`] へも通知する（受信成功とすべての拒否・失敗分岐）。所要時間は `recv_frame` を呼んだ
+    /// 呼び出しだけ計測し、それより前の早期拒否（[`AckOutcome::RejectedPoisoned`]・
+    /// [`AckOutcome::RejectedNoInFlight`]）は [`Duration::ZERO`]。
     pub fn recv_ack(&mut self, timeout: IoTimeout) -> Result<AckReceipt, IoError> {
         if self.poisoned {
             let err = IoError::new(

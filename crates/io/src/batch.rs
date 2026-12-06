@@ -16,19 +16,15 @@
 //! - 受信フレーム長の検証・複数接続を跨いだ受信経路の DoS 対策（[`crate::recv_limits`]・TASK-13.4）
 //! - FLUSH バリアの永続化保証（FlushAck・IO-2・TASK-15）・未フラッシュ滞留量上限（IO-10・TASK-16）
 //!
-//! # 呼び出し文脈
+//! # 呼び出し文脈（`server.rs` と別モジュールの単一責務。REPAIR-1）
 //! [`crate::writeback::serve_connection`]（TASK-13.2.2）が受信した `FrameKind::Write` を
 //! [`BatchBuffer::push`] へ渡し、[`PushOutcome::Ready`]（まれに [`PushOutcome::ReadyTwice`]。
 //! [`BatchBuffer::push`] 参照）のバッチをディスク書き込みへ引き渡す。[`FrameKind::Flush`]
 //! 受信時は [`BatchBuffer::take_pending`] で件数未達分を取り出して書き込み・ACK する
 //! （接続終了時は取り出さず、ACK していない保留分として破棄する）。
-//! 集約ロジックを `server.rs` と別モジュールにしたのは単一責務のため（REPAIR-1）。
 //!
-//! # ACK 意味論の区別
-//! 本モジュールは ACK を一切送らない。[`crate::protocol::FrameKind::Ack`]（IO-1 の通常 ACK）は
-//! 「バッファリング時点で受理されたこと」の保証であり永続化完了は保証しない。永続化完了を
-//! 保証するのは IO-2 の FLUSH ACK（`FrameKind::FlushAck`。TASK-15）で、[`Batch`] は
-//! どちらの ACK 送出も引き起こさない。
+//! 本モジュールは ACK を送らない。通常 ACK（[`crate::protocol::FrameKind::Ack`]・IO-1）はバッファリング時点の
+//! 受理だけを保証し、永続化完了は IO-2 の FLUSH ACK（`FrameKind::FlushAck`。TASK-15）が保証する。
 
 use std::num::NonZeroUsize;
 
@@ -380,29 +376,24 @@ impl BatchBuffer {
     /// - 種別: `frame` がクライアント要求の種別（[`FrameKind::Write`]、およびファイル操作モードの
     ///   [`FrameKind::Create`]・[`FrameKind::WriteFile`]・[`FrameKind::Close`]）以外なら
     ///   [`IoErrorCode::InvalidArgument`] を返し、バッファの内容は変更しない。どの種別を受理するかの
-    ///   モード判定は呼び出し側（`serve_connection` / `serve_file_connection`）が受信ループで行い、
-    ///   本バッファは集約だけを担う。累積バイト数は種別を問わずペイロード長で数える
-    ///   （メモリ保持量の上限が目的）。
+    ///   モード判定は呼び出し側（`serve_connection` / `serve_file_connection`）が行い、
+    ///   本バッファは集約だけを担う。累積バイト数は種別を問わずペイロード長で数える。
     /// - 単体超過: `frame` 単体のペイロード長が設定上限（[`BatchConfig::max_bytes`]）を超える場合も
     ///   [`IoErrorCode::InvalidArgument`] を返し、バッファの内容は変更しない。`max_bytes` は
     ///   [`BatchConfig::with_max_bytes`] で [`crate::protocol::MAX_PAYLOAD_LEN`] より小さい値へ
-    ///   個別設定できるため、`pending` が空でも超過フレームを積むと [`Self::pending_bytes`] が
+    ///   個別設定できるため、受理すると `pending` が空でも [`Self::pending_bytes`] が
     ///   `max_bytes` を上回り、「無制限確保による DoS の防止」の契約を破る。
     /// - バイト数上限: 上記 2 つに当てはまらず、このフレームを加えると累積ペイロードバイト数が
-    ///   `max_bytes` を超えると判明した場合（かつ既に滞留分がある場合）は、加える前に既存の滞留分を
-    ///   [`BatchTrigger::BytesLimitReached`] な [`Batch`] として強制的に取り出し、`frame` は空に
-    ///   なったバッファへ新たに積む。この時点で `frame` 単体により滞留件数が設定件数
-    ///   （[`BatchConfig::batch_size`]）に到達した場合は、その新バッチも
-    ///   [`BatchTrigger::SizeReached`] として同じ呼び出し内で即座に発火させ、両方を
-    ///   [`PushOutcome::ReadyTwice`] として返す（IO-1 の「設定件数到達時に発火する」契約を、
-    ///   バイト数上限発火の直後でも型として保証するため）。ただしこの分岐に到達する時点で
-    ///   `pending` が非空（直前の呼び出しで `Buffered` を返していた）だったため `batch_size >= 2`
-    ///   が成立しており、リセット後に積まれる新フレームは常に 1 件のみで `batch_size` に満たない
-    ///   （テスト `io1_bytes_limit_flush_never_reaches_size_limit_in_same_push` 参照）。
+    ///   `max_bytes` を超え（かつ既に滞留分がある）場合は、加える前に既存の滞留分を
+    ///   [`BatchTrigger::BytesLimitReached`] な [`Batch`] として取り出し、`frame` は空になった
+    ///   バッファへ積む。その新バッチが設定件数（[`BatchConfig::batch_size`]）に到達していれば
+    ///   [`BatchTrigger::SizeReached`] として同じ呼び出し内で発火させ、両方を
+    ///   [`PushOutcome::ReadyTwice`] として返す（IO-1 の件数到達契約を型で保証するため）。
+    ///   ただしこの分岐では `pending` が非空で `batch_size >= 2` が成立しており、積まれる新フレームは
+    ///   1 件のみのため到達しない（テスト `io1_bytes_limit_flush_never_reaches_size_limit_in_same_push`）。
     ///   到達していなければ旧バッチのみを [`PushOutcome::Ready`] として返す。
-    /// - 件数上限: バイト数上限に抵触せず追加できた場合、追加後の滞留件数が設定件数
-    ///   （[`BatchConfig::batch_size`]）に到達したときもバッファ内のフレームをすべて
-    ///   [`BatchTrigger::SizeReached`] として取り出して返し、バッファは空の状態
+    /// - 件数上限: バイト数上限に抵触せず、追加後の滞留件数が設定件数に到達したときは
+    ///   バッファ内のフレームをすべて [`BatchTrigger::SizeReached`] として返し、バッファは空
     ///   （次バッチぶんの容量を確保済み）に戻る。どの上限にも到達しなければ
     ///   [`PushOutcome::Buffered`] を返す。
     pub fn push(&mut self, frame: Frame) -> Result<PushOutcome, IoError> {

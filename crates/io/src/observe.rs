@@ -3,33 +3,24 @@
 //!
 //! [`crate::client::SendMetrics`]（[`crate::client::PipelineClient::metrics`] で参照）は
 //! プロセス内の集計値を保持するだけで、外部のログ・メトリクス基盤への出力を持たない。
-//! 呼び出し元が `metrics()` を明示的に読み出さない限り、送信失敗や上限到達を観測
-//! できないため（可観測性要件・REPAIR-4）、本モジュールは送信 1 回ごとのイベントを
-//! [`SendObserver`] へ同期的に通知する仕組みと、その既定実装として送信イベントを
-//! JSON Lines（1 イベント 1 行）へ変換して上限付きのメモリ内キューへためる
-//! [`JsonLinesSendObserver`] を提供する。
-//! [`SendMetrics`](crate::client::SendMetrics) を置き換えるものではなく、その補完
-//! （外部出力用のフック）として使う。
+//! 呼び出し元が `metrics()` を読み出さない限り送信失敗や上限到達を観測できないため
+//! （可観測性要件・REPAIR-4）、本モジュールは送信 1 回ごとのイベントを [`SendObserver`] へ
+//! 同期的に通知する仕組みと、その既定実装として JSON Lines（1 イベント 1 行）へ変換して
+//! 上限付きのメモリ内キューへためる [`JsonLinesSendObserver`] を提供する
+//! （[`SendMetrics`](crate::client::SendMetrics) を置き換えず補完する外部出力用のフック）。
 //!
 //! # `on_send` はブロックしてはならない（REPAIR-5）
 //!
-//! [`SendObserver::on_send`] は [`crate::client::PipelineClient::send`] という送信経路
-//! から同期で呼ばれる。`on_send` の中で任意の `Write` へ同期的に `write_all`・`flush`
-//! すると、満杯の pipe など書き込み先がブロックする状況で `send` そのものが無期限に
-//! 停止しかねず、[`crate::transport::IoTimeout`] でも打ち切れない（REPAIR-5 違反）。
-//! [`JsonLinesSendObserver`] は `on_send` の中では `VecDeque` へ積むだけにとどめ、
-//! 実際の書き出しは呼び出し元が任意のタイミング・スレッドで
-//! [`JsonLinesSendObserver::drain_lines`] を呼んで取り出した行を自前の `Write` 先へ
-//! 書く（送信経路の外に I/O を分離する）。
+//! [`SendObserver::on_send`] は送信経路から同期で呼ばれるため、満杯の pipe など書き込み先がブロックする
+//! 状況で `write_all`・`flush` すると `send` が無期限に停止しかねず、[`crate::transport::IoTimeout`] でも
+//! 打ち切れない。[`JsonLinesSendObserver`] は `on_send` では `VecDeque` へ積むだけにとどめ、書き出しは
+//! 呼び出し元が [`JsonLinesSendObserver::drain_lines`] で取り出した行を自前の `Write` 先へ書く。
 //!
 //! # `drain_lines` は I/O をしない
 //!
-//! `Write` へ直接書き出す API は、途中の `write_all` が部分書き込みで失敗した場合に
-//! 呼び出し元が同じ行を再送すると行が重複し、失敗した行を諦めると欠落するという
-//! 再試行不能な状態を生む。そのため書き出し・部分書き込み時の再試行は本型の責務から
-//! 外し、[`JsonLinesSendObserver::drain_lines`] はキューを空にして完全な行（改行を
-//! 含まない JSON 文字列）の `Vec` を返すところまでに留める。書き出し・再試行の実装は
-//! 呼び出し元が自分の `Write` 先の性質（ファイル・ソケット等）に応じて行う。
+//! `Write` へ直接書く API は部分書き込みの失敗後に行の重複か欠落を生む（再試行不能）ため、書き出し・再試行は
+//! 本型の責務から外す。[`JsonLinesSendObserver::drain_lines`] はキューを空にして完全な行（改行を含まない
+//! JSON 文字列）の `Vec` を返すところまでに留める。
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -209,24 +200,17 @@ impl fmt::Debug for AckEventError<'_> {
 /// 観測フック（TASK-12.1・TASK-12.2・REPAIR-4・REPAIR-5）。
 ///
 /// 呼び出しは送信・ACK 受信のたびに同期的・単一スレッドで行われる
-/// （[`crate::client::PipelineClient`] 自体が `&mut self` を要求し単一スレッド
-/// 前提であることと同じ契約）。
+/// （[`crate::client::PipelineClient`] 自体が `&mut self` を要求する単一スレッド前提と同じ契約）。
 ///
 /// # 契約: ブロックする I/O をしてはならない（REPAIR-5）
 ///
-/// `on_send`・`on_ack` は送信・受信経路（[`crate::client::PipelineClient::send`]・
-/// [`crate::client::PipelineClient::recv_ack`]）から同期で呼ばれる。ここで
-/// ブロックする I/O（ソケット・pipe への書き込み・ロック待ち等）を行うと、
-/// 相手の応答を待たない送信・ACK 待ちであるはずの呼び出し自体が無期限に
-/// 停止しかねず、[`crate::transport::IoTimeout`] でも打ち切れない。実装は
-/// メモリ内へ積む・非ブロッキング操作のみに留め、実際の I/O は別経路
-/// （呼び出し元が明示的に呼ぶ drain API 等）へ分離すること
-/// （[`JsonLinesSendObserver`] を参照）。
+/// `on_send`・`on_ack` は送信・受信経路から同期で呼ばれる。ここでブロックする I/O（ソケット・pipe への
+/// 書き込み・ロック待ち等）を行うと、呼び出し自体が無期限に停止しかねず、
+/// [`crate::transport::IoTimeout`] でも打ち切れない。実装はメモリ内へ積む・非ブロッキング操作のみに留め、
+/// 実際の I/O は呼び出し元が明示的に呼ぶ drain API 等へ分離すること（[`JsonLinesSendObserver`] を参照）。
 ///
-/// `Debug` は要求しない。`Box<dyn Write + Send>` のような非 `Debug` な書き込み先を
-/// 保持する観測フックも実装できるようにするため（[`crate::client::PipelineClient`]
-/// の `#[derive(Debug)]` は `S: FrameSender` にも `Debug` を要求していないのと同じ
-/// 扱いで、`O: Debug` を実装した具象型のみが `PipelineClient` の `Debug` を使える）。
+/// `Debug` は要求しない。`Box<dyn Write + Send>` のような非 `Debug` な書き込み先を保持する観測フックも
+/// 実装できるようにするため（`O: Debug` を実装した具象型のみが `PipelineClient` の `Debug` を使える）。
 pub trait SendObserver: Send {
     /// 1 回の送信イベントを通知する。`event` は呼び出し中のみ有効な借用
     /// （[`SendEvent`] のドキュメント参照）。
@@ -327,30 +311,22 @@ const _: () = assert!(
      1 行の最大サイズが総バイト上限を超えてしまう"
 );
 
-/// 上限付きの JSON Lines バッファ（TASK-12.1・TASK-13.2.1・
-/// REPAIR-4・REPAIR-5）。
+/// 上限付きの JSON Lines バッファ（TASK-12.1・TASK-13.2.1・REPAIR-4・REPAIR-5）。
 ///
-/// [`JsonLinesSendObserver`] と [`JsonLinesServerObserver`] が共通で使う
-/// 「行数上限・合計バイト数上限に達したら新規イベント側を破棄する」ロジックを
-/// 1 か所へ集約する（コード重複の防止。REPAIR-1）。非公開のため公開 API には
-/// 影響しない（各観測フックがこの型をラップし、同じメソッド名・戻り値で
-/// 公開する）。
+/// [`JsonLinesSendObserver`] と [`JsonLinesServerObserver`] が共通で使う「行数上限・合計バイト数上限に
+/// 達したら新規イベント側を破棄する」ロジックを 1 か所へ集約する（REPAIR-1）。非公開で、各観測フックが
+/// この型をラップして同じメソッド名・戻り値で公開する。
 ///
 /// # 確保量の上限
-/// 各行の `String` は積む前に余剰容量を返すため、行の確保量の合計は
-/// `total_bytes`（[`MAX_SEND_LOG_BUFFER_BYTES`] 以下）に一致する。行を指す
-/// `VecDeque` の枠は遅延確保の償却つき成長だが、行数上限（`capacity`。最大
-/// [`MAX_SEND_LOG_CAPACITY`]）で頭打ちになるため、枠の確保量は
-/// `2 × capacity × size_of::<(u64, String)>()` 程度に収まる（事前に `capacity`
-/// ぶん確保すると、使わない観測フックにも最大容量の枠を持たせることになるため
-/// 遅延確保のままにする）。
+/// 各行の `String` は積む前に余剰容量を返すため、行の確保量の合計は `total_bytes`
+/// （[`MAX_SEND_LOG_BUFFER_BYTES`] 以下）に一致する。行を指す `VecDeque` の枠は遅延確保の償却つき成長で、
+/// 行数上限（`capacity`。最大 [`MAX_SEND_LOG_CAPACITY`]）で頭打ちになるため
+/// `2 × capacity × size_of::<(u64, String)>()` 程度に収まる（事前確保しないのは、使わない観測フックにも
+/// 最大容量の枠を持たせないため）。
 ///
 /// # 順序番号
-/// 各行は呼び出し元が付けた順序番号（`u64`）と組で保持する。
-/// [`JsonLinesServerObserver`] が通常枠と監査枠の 2 本の本型を到着順に
-/// マージするために使う（SEC-4）。
-/// [`JsonLinesSendObserver`] は 1 本しか持たないため常に `0` を渡し、
-/// 順序番号を使わない。
+/// 各行は呼び出し元が付けた順序番号（`u64`）と組で保持する。[`JsonLinesServerObserver`] が通常枠と監査枠の
+/// 2 本を到着順にマージするために使う（SEC-4）。[`JsonLinesSendObserver`] は 1 本しか持たないため常に `0`。
 struct BoundedJsonLines {
     lines: VecDeque<(u64, String)>,
     capacity: usize,
@@ -490,32 +466,24 @@ impl BoundedJsonLines {
 /// で切り詰め済み・エスケープ済みの文字列）を付与する。`message_truncated` は
 /// 切り詰めが発生した場合のみ `true` を付与し、発生しない場合はキー自体を省く。
 /// この形式は [`JsonLinesServerObserver`]（TASK-13.2.1）の `io_server`
-/// イベントと共通の語彙を使う（両者のドキュメント参照）。
+/// イベントと共通の語彙を使う。
 ///
 /// # 依存を追加しない制約
-/// 本 crate は `serde_json` 等へ依存しない（dependency-policy）。JSON は手書きで
-/// 組み立てるため、固定語彙のフィールド（`event`・`kind`・`outcome`・`reason`・
-/// `code`）はエスケープ不要な既知の値のみを書き込み、`message` のような任意文字列
-/// （untrusted なトランスポート由来を含みうる）だけを `escape_json_string` で
-/// エスケープする。
+/// 本 crate は `serde_json` 等へ依存しない（dependency-policy）。JSON は手書きで組み立てるため、
+/// 固定語彙のフィールド（`event`・`kind`・`outcome`・`reason`・`code`）はエスケープ不要な既知の値のみを書き込み、
+/// `message` のような任意文字列（untrusted なトランスポート由来を含みうる）だけを `escape_json_string` でエスケープする。
 ///
 /// # `on_send` は I/O をしない（REPAIR-5）
-/// `on_send` の中で任意の `Write` へ同期的に書き込むと、満杯の
-/// pipe 等で送信経路（[`crate::client::PipelineClient::send`]）自体が無期限に
-/// ブロックしかねず、[`crate::transport::IoTimeout`] でも打ち切れない
-/// （REPAIR-5 違反）。本実装は `on_send` の中では `BoundedJsonLines` へ積むだけに
-/// とどめ、実際の書き出しは呼び出し元が [`Self::drain_lines`] を呼んで取り出した
-/// 行を自分のタイミング・スレッドで書き出す（部分書き込み時の再試行も呼び出し元の
-/// 責務）。
+/// 満杯の pipe 等で送信経路（[`crate::client::PipelineClient::send`]）が無期限にブロックしかねず
+/// [`crate::transport::IoTimeout`] でも打ち切れないため、`on_send` では `BoundedJsonLines` へ積むだけにとどめ、
+/// 書き出しは呼び出し元が [`Self::drain_lines`] で取り出した行を自分のタイミング・スレッドで行う
+/// （部分書き込み時の再試行も呼び出し元の責務）。
 ///
 /// # 満杯時の扱い
-/// `BoundedJsonLines::push_encoded_line` のドキュメント参照（行数上限
-/// [`Self::capacity`]・合計バイト数上限 [`MAX_SEND_LOG_BUFFER_BYTES`] のいずれかに
-/// 達した新規イベントは破棄し [`Self::dropped_count`] を増分する）。
-///
-/// また、`message`（[`SendEventError::message`]）はエンコード前に
-/// [`MAX_SEND_LOG_MESSAGE_BYTES`] へ切り詰める（UTF-8 の文字境界を跨がない）。
-/// 切り詰めた場合は JSON に `"message_truncated":true` を付与する。
+/// `BoundedJsonLines::push_encoded_line` のドキュメント参照（行数上限 [`Self::capacity`]・合計バイト数上限
+/// [`MAX_SEND_LOG_BUFFER_BYTES`] のいずれかに達した新規イベントは破棄し [`Self::dropped_count`] を増分する）。
+/// `message`（[`SendEventError::message`]）はエンコード前に [`MAX_SEND_LOG_MESSAGE_BYTES`] へ切り詰め
+/// （UTF-8 の文字境界を跨がない）、切り詰めた場合は JSON に `"message_truncated":true` を付与する。
 pub struct JsonLinesSendObserver {
     buf: BoundedJsonLines,
 }
@@ -1850,26 +1818,18 @@ mod tests {
         assert!(debug_output.len() < huge_message.len());
     }
 
-    /// REPAIR-4・REPAIR-12: 1 行の最悪ケース（`encode_send_event`
-    /// の出力が最も長くなる組み合わせ）でも `MAX_SEND_LOG_LINE_BYTES` を超えない
-    /// ことを機械照合する。
+    /// REPAIR-4・REPAIR-12: 1 行の最悪ケース（`encode_send_event` の出力が最も長くなる組み合わせ）でも
+    /// `MAX_SEND_LOG_LINE_BYTES` を超えないことを機械照合する。
     ///
-    /// 最悪ケースの根拠（`encode_send_event` の実装を確認して選定）:
-    /// - `kind`: [`FrameKind::FlushAck`]（`"FLUSH_ACK"`。9 バイトで 4 種別中最長。
-    ///   [`frame_kind_str`] 参照）
-    /// - `outcome`/`reason`: [`SendOutcome::RejectedResourceExhausted`]
-    ///   （`"rejected_resource_exhausted"`。27 バイトで `"rejected_invalid_frame_kind"`
-    ///   〔同じく 27 バイト〕と並ぶ最長タイ。[`outcome_reason_str`] 参照）だが、
-    ///   対応する `code` が [`IoErrorCode::ResourceExhausted`]
-    ///   （`"RESOURCE_EXHAUSTED"`。18 バイトで全 `IoErrorCode` バリアント中最長。
-    ///   `InvalidArgument` の `"INVALID_ARGUMENT"` は 16 バイト）であるため、
-    ///   `reason` と `code` の合計ではこちらの組み合わせがより悪い
-    /// - `message`: [`MAX_SEND_LOG_MESSAGE_BYTES`] を超える長さの `\u{0001}`
-    ///   （1 バイトの制御文字）。1 バイト文字なので文字境界の調整なしに正確に
-    ///   `MAX_SEND_LOG_MESSAGE_BYTES` 文字ちょうどまで切り詰められ、
-    ///   [`escape_json_string`] がその全文字を `\u0001`（6 バイト）へ展開する
-    ///   最悪のエスケープ後サイズになる（`\n`/`\r`/`\t` は 2 バイトにしか
-    ///   展開されないため選ばない）
+    /// 最悪ケース:
+    /// - `kind`: [`FrameKind::FlushAck`]（`"FLUSH_ACK"`。9 バイトで 4 種別中最長。[`frame_kind_str`] 参照）
+    /// - `outcome`/`reason`: [`SendOutcome::RejectedResourceExhausted`]（`"rejected_resource_exhausted"`。
+    ///   27 バイトで `"rejected_invalid_frame_kind"` と並ぶ最長タイ。[`outcome_reason_str`] 参照）。対応する
+    ///   `code` が [`IoErrorCode::ResourceExhausted`]（`"RESOURCE_EXHAUSTED"`。18 バイトで全バリアント中最長）
+    ///   なので、`reason` と `code` の合計ではこちらがより悪い
+    /// - `message`: [`MAX_SEND_LOG_MESSAGE_BYTES`] を超える長さの `\u{0001}`（1 バイトの制御文字）。切り詰め後の
+    ///   全文字を [`escape_json_string`] が `\u0001`（6 バイト）へ展開する最悪のエスケープ後サイズになる
+    ///   （`\n`/`\r`/`\t` は 2 バイトにしか展開されない）
     /// - `latency`: `Duration::MAX`（`as_micros()` の桁数が最大になる）
     #[test]
     fn repair4_repair12_encode_send_event_worst_case_line_fits_within_max_line_bytes() {

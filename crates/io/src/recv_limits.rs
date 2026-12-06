@@ -1,13 +1,12 @@
-//! 受信フレームの長さ・件数上限検証ゲート（TASK-13.4・IO-1。security.md
-//! 「無制限リソース確保の防止」・coding-rust.md「長さ・件数を上限検証してから
-//! アロケーションに使う」）。
+//! 受信フレームの長さ・件数上限検証ゲート（TASK-13.4・IO-1。security.md「無制限リソース確保の防止」・
+//! coding-rust.md「長さ・件数を上限検証してからアロケーションに使う」）。
 //!
 //! # 役割
 //! [`crate::protocol::FrameHeader::from_bytes`] はプロトコル上限
 //! （[`crate::protocol::MAX_PAYLOAD_LEN`] = 64 MiB）を検証するが、[`crate::batch::BatchConfig`] の
 //! 設定上限（`max_bytes`）と滞留件数は、[`crate::protocol`] モジュール doc「ストリーム読みの手順」の
-//! 手順 4（[`crate::protocol::FrameHeader::body_len`] ぶんの本体バッファを確保）より前に照合する
-//! 必要がある。本モジュールは手順 2 と 4 の間の**受理判定ゲート**として、超過時は本体バッファ確保前に
+//! 手順 3（[`crate::protocol::FrameHeader::body_len`] ぶんの本体バッファを確保）より前に照合する
+//! 必要がある。本モジュールは手順 2 の**受理判定ゲート**として、超過時は本体バッファ確保前に
 //! [`IoErrorCode::ResourceExhausted`] で拒否し、受理時だけ本体バッファを確保できる型付きの証跡
 //! （[`AdmittedHeader`]）を返す。
 //!

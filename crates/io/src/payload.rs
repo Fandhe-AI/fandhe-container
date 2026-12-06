@@ -1,6 +1,6 @@
 //! [`crate::protocol::Frame`] のペイロード内部レイアウト（request id・ACK の対応付け）を定める（TASK-12.2・IO-1）。
-//! [`crate::protocol`] はペイロードを不透明なバイト列として扱い、request id のワイヤー表現・種別ごとのペイロード長制約は
-//! 本モジュールが定める（[`crate::protocol`] モジュールドキュメント参照）。
+//! [`crate::protocol`] はペイロードを不透明なバイト列として扱い、
+//! request id の表現と種別ごとの長さ制約は本モジュールが定める。
 //!
 //! # ペイロード形式（v1: TASK-12.2。v2 のファイル操作: IO-1・REPAIR-2。`docs/design/io-protocol.md` の F4・F10。整数は LE）
 //!
@@ -18,20 +18,21 @@
 //! - ハンドルは `Create` の request id そのもの（F6）で、ワイヤー上は [`WireRequestId`]。復号は長さと UTF-8 だけを見る純関数で、
 //!   `Create` のパス構文は検証しない（F5。サーバーのディスパッチ時に [`crate::guest_path::GuestPath::parse`] が行う）。
 //!   復号済みのパスは未検証の構文として扱い、ファイルシステムや `Path::join` へ渡さない。エラー文には中身（パス等）を入れず数値だけを入れる（F10）
-//! - ヘッダは変えない: TASK-12 系の受入基準は「ヘッダの ID フィールドで対応付ける」と書くが、[`crate::protocol::FrameHeader`] は固定 10 バイト
-//!   （`[version][kind][payload_len][header_crc]`）で、request id の追加はワイヤー互換を壊す変更（`PROTOCOL_VERSION` の繰り上げ）かつ
-//!   IO-1 の設計変更にあたる。そのためペイロード先頭 8 バイトの request id で受入基準を満たす（spec 側とのずれは本リポの Issue へ報告。out-of-scope-tracking）
+//! - ヘッダは変えない: TASK-12 系の受入基準は「ヘッダの ID フィールドで対応付ける」だが、
+//!   [`crate::protocol::FrameHeader`] は固定 10 バイト（`[version][kind][payload_len][header_crc]`）で、
+//!   request id の追加は `PROTOCOL_VERSION` の繰り上げ（ワイヤー互換を壊す）かつ IO-1 の設計変更になる。
+//!   そのためペイロード先頭 8 バイトの request id で受入基準を満たす
+//!   （spec 側とのずれは本リポの Issue へ報告。out-of-scope-tracking）
 //! - `Ack` に status バイトを持たせない: ファイル操作モードの要求単位の失敗だけを [`crate::protocol::FrameKind::Nack`] で返す（F8）。
 //!   単一 sink モード（v1 と同じ意味論）の失敗は接続再利用禁止契約（P1-3。`crates/io/src/transport.rs`）により接続断で伝わる。
-//!   status の追加は `PROTOCOL_VERSION` を上げる変更になる（PoC-2 の `status(0=OK)` を再現しない理由）
+//!   status の追加は `PROTOCOL_VERSION` を上げる変更になる
 //! - `PROTOCOL_VERSION` は 2（種別 5〜8 の追加）。ヘッダ 10 バイトとトレーラは v1 と同じで、v1 のヘッダは
 //!   [`crate::protocol::FrameHeader::from_bytes`] が `Unimplemented` で拒否する
-//! - ワイヤーに載るのは連番（`u64`）のみ。[`crate::client::RequestId`] の発行元キュー識別子（`QueueId`）はメモリ内の区別専用
-//!   （[`crate::client`] モジュールドキュメント参照）
+//! - ワイヤーに載るのは連番（`u64`）のみ。[`crate::client::RequestId`] の `QueueId` は
+//!   メモリ内の区別専用（[`crate::client`] 参照）
 //!
-//! 呼び出し元: [`crate::client::PipelineClient::send`]（[`encode_request`]。TASK-12.1）・[`crate::client::PipelineClient::recv_ack`]
-//! （[`decode_ack`]。TASK-12.2）・バッチ write-back サーバー（[`decode_request`]・[`encode_ack`]。TASK-13.2）・v2 の [`encode_create`] 等は
-//! `PipelineClient` の型つき API と `file_serve`。クライアント・サーバー双方から使うため `client.rs` ではなく独立モジュールに置く
+//! 呼び出し元は `PipelineClient`（TASK-12.1・TASK-12.2）・write-back サーバー（TASK-13.2）・
+//! `file_serve`。クライアント・サーバー双方から使うため `client.rs` ではなく独立モジュールに置く。
 
 use crate::client::RequestId;
 use crate::error::{IoError, IoErrorCode};

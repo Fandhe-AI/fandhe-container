@@ -3,7 +3,9 @@
 //! - 中継: ゲスト内 CLI の固定パス・サブコマンドごとの期限・終了コードの写し（WIN-1・ERR-2・REPAIR-5）
 //! - 記録: platform-windows の計測・警告を stderr へ 1 行 JSON で出す（REPAIR-4・WIN-2）
 //! - 割り込み: Ctrl+C・Ctrl+Break を受けても終了せず、猶予の後に回収する（WIN-1・ERR-2・REPAIR-5）
-//! - 未実装（REPAIR-3）: distro の選択（#4676）、共有の準備・解除（#4679）
+//! - パス: ホストのパスを取る引数の表と検証（[`check_path_args`]。WIN-1・SEC-1・IO-5・設計 5 節）
+//! - 未実装（REPAIR-3）: distro の選択（#4676）、共有の準備・解除（#4679）、ホストのパスの
+//!   `/mnt/fandhe/<MountName>` への置き換えと `MountName` の決め方（#4677。SHA-256 の依存が承認待ち）
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -16,7 +18,7 @@ use fandhe_container_platform_windows::error::{WinError, WinErrorCode};
 use fandhe_container_platform_windows::instrument::{
     WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
 };
-use fandhe_container_platform_windows::wsl2::{MAX_RELAY_TIMEOUT, RelayInterrupt};
+use fandhe_container_platform_windows::wsl2::{HostDir, MAX_RELAY_TIMEOUT, RelayInterrupt};
 
 #[cfg(windows)]
 mod sys;
@@ -80,6 +82,102 @@ fn on_console_ctrl(ctrl_type: u32) -> bool {
         INTERRUPTED.store(true, Ordering::SeqCst);
     }
     ours
+}
+
+/// `create` の値を取るオプション（crates/cli の `parse_create`・`repeatable_option` と揃える）。
+/// 値を `--bundle` と取り違えないために使う。
+const CREATE_WITH_VALUE: [&str; 18] = [
+    "--bundle",
+    "--image-root",
+    "--image",
+    "--network",
+    "--ipc",
+    "--shm-size",
+    "--ulimit",
+    "--env",
+    "-e",
+    "--env-file",
+    "--label",
+    "--tmpfs",
+    "--cap-drop",
+    "--cap-add",
+    "--add-host",
+    "--dns",
+    "--publish",
+    "-p",
+];
+
+/// ホストのパスを取る引数の表（サブコマンド・オプション。設計 5 節）。ほかの引数は手を加えずに渡し、
+/// Windows のパスらしく見えても変換しない。
+const HOST_PATH_ARGS: [(&str, &str); 1] = [("create", "--bundle")];
+
+/// [`check_path_args`] の拒否理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathArgError {
+    /// `--root` の値がゲストの絶対パス（`/` で始まる）でない、または値が無い。
+    RootNotGuestPath,
+    /// 表の引数の値が [`HostDir::parse`] を通らない、または値が無い。
+    HostPathUnmappable,
+}
+
+impl PathArgError {
+    /// 出力用の固定の英文（パスを載せない）。
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::RootNotGuestPath => "--root must be an absolute guest path starting with /",
+            Self::HostPathUnmappable => "a host path argument cannot be mapped to the WSL2 guest",
+        }
+    }
+}
+
+/// パスを取る引数を `wsl.exe` の起動前に検証する（WIN-1・SEC-1・IO-5・OCI-5）。
+///
+/// - `--root` はゲストの絶対パス（`/` で始まる）だけ。状態はゲスト内に置くため、ドライブレターのパスは拒否する
+/// - 表（`HOST_PATH_ARGS`。現状は `create --bundle` だけ）の引数の値は [`HostDir::parse`] を通るものだけ
+///
+/// 戻り値は表の引数の値の位置（`args` の添字。置き換えは #4677 の続き）。拒否は [`PathArgError`] で、呼び出し側が
+/// `INVALID_ARGUMENT`（終了コード 2）として出す。
+pub fn check_path_args(args: &[OsString]) -> Result<Vec<usize>, PathArgError> {
+    let mut i = 0;
+    let sub = loop {
+        let Some(a) = args.get(i) else { break None };
+        i += 1;
+        match a.to_str() {
+            Some("--root") => {
+                let v = args.get(i).and_then(|v| v.to_str());
+                if !v.is_some_and(|v| v.starts_with('/')) {
+                    return Err(PathArgError::RootNotGuestPath);
+                }
+                i += 1;
+            }
+            Some(a) if GLOBAL_WITH_VALUE.contains(&a) => i += 1,
+            Some(a) if a.starts_with("--") => {}
+            other => break other,
+        }
+    };
+    let mut found = Vec::new();
+    let Some(sub) = sub else { return Ok(found) };
+    while let Some(a) = args.get(i).and_then(|a| a.to_str()) {
+        if a == "--" {
+            break;
+        }
+        if HOST_PATH_ARGS.contains(&(sub, a)) {
+            let v = args.get(i + 1).and_then(|v| v.to_str());
+            if v.and_then(|v| HostDir::parse(v).ok()).is_none() {
+                return Err(PathArgError::HostPathUnmappable);
+            }
+            found.push(i + 1);
+        }
+        let takes_value = sub == "create" && CREATE_WITH_VALUE.contains(&a);
+        i += if takes_value { 2 } else { 1 };
+    }
+    Ok(found)
+}
+
+/// 引数の拒否を stderr へ 1 行 JSON で出し、`INVALID_ARGUMENT` の終了コード 2 を返す（ERR-2）。
+pub fn fail_invalid(message: &'static str) -> u8 {
+    stderr_line(&failure_line("INVALID_ARGUMENT", message));
+    2
 }
 
 /// ERR-2 の終了コード・コード名・固定の英文（ホストのパスや wsl.exe の出力は載せない）。
@@ -225,6 +323,77 @@ mod tests {
         assert_eq!(relay_deadline(&args(&["list"])), m(60));
         assert_eq!(relay_deadline(&args(&["unknown"])), m(60));
         assert_eq!(relay_deadline(&args(&[])), m(60));
+    }
+
+    /// WIN-1・SEC-1・OCI-5: `--root` はゲストの絶対パスだけ、表の `create --bundle` は HostDir の規則だけ受ける。
+    #[test]
+    fn win1_sec1_4677_check_path_args() {
+        let ok = |a: &[&str]| check_path_args(&args(a));
+        assert_eq!(
+            PathArgError::RootNotGuestPath.message(),
+            "--root must be an absolute guest path starting with /"
+        );
+        assert_eq!(
+            PathArgError::HostPathUnmappable.message(),
+            "a host path argument cannot be mapped to the WSL2 guest"
+        );
+        assert_eq!(ok(&["--root", "/var/lib/f", "list"]), Ok(vec![]));
+        assert_eq!(
+            ok(&["--root", "C:\\state", "list"]),
+            Err(PathArgError::RootNotGuestPath)
+        );
+        assert_eq!(
+            ok(&["--root", "c:/state", "list"]),
+            Err(PathArgError::RootNotGuestPath)
+        );
+        assert_eq!(
+            ok(&["--root", "state", "list"]),
+            Err(PathArgError::RootNotGuestPath)
+        );
+        assert_eq!(ok(&["--root"]), Err(PathArgError::RootNotGuestPath));
+        assert_eq!(ok(&["create", "--bundle", "C:\\b", "c1"]), Ok(vec![2]));
+        assert_eq!(
+            ok(&[
+                "--root", "/r", "create", "--env", "A=1", "--bundle", "D:\\x\\y", "c1"
+            ]),
+            Ok(vec![6])
+        );
+        for bad in [
+            "C:\\",
+            "\\\\srv\\s\\b",
+            "C:\\a\\..\\b",
+            "C:\\NUL.txt",
+            "/guest/b",
+        ] {
+            assert_eq!(
+                ok(&["create", "--bundle", bad, "c1"]),
+                Err(PathArgError::HostPathUnmappable),
+                "{bad}"
+            );
+        }
+        let long = format!("C:\\{}", "a".repeat(258));
+        assert_eq!(
+            ok(&["create", "--bundle", &long, "c1"]),
+            Err(PathArgError::HostPathUnmappable)
+        );
+        assert_eq!(
+            ok(&["create", "--bundle"]),
+            Err(PathArgError::HostPathUnmappable)
+        );
+        // 表の外・他のオプションの値・`--` の後は手を加えない。
+        assert_eq!(ok(&["exec", "c1", "--bundle", "x"]), Ok(vec![]));
+        assert_eq!(
+            ok(&["create", "--label", "--bundle", "--bundle", "C:\\b", "c"]),
+            Ok(vec![4])
+        );
+        assert_eq!(
+            ok(&["create", "--bundle", "C:\\b", "--", "--bundle", "x"]),
+            Ok(vec![2])
+        );
+        assert_eq!(
+            ok(&["create", "--env-file", "C:\\", "--bundle", "C:\\b", "c"]),
+            Ok(vec![4])
+        );
     }
 
     #[test]

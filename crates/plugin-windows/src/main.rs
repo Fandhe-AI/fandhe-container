@@ -8,12 +8,16 @@ use std::process::ExitCode;
 
 use fandhe_container_platform_windows::error::WinErrorCode;
 use fandhe_container_platform_windows::wsl2::{validate_relay_args, wsl_exe_path};
-use fandhe_container_plugin_windows::fail;
+use fandhe_container_plugin_windows::{check_path_args, fail, fail_invalid};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Err(e) = validate_relay_args(&args) {
         return ExitCode::from(fail(e.code()));
+    }
+    // パスを取る引数は wsl.exe を起動する前に検証する（設計 5 節。置き換えは #4677 の続き）。
+    if let Err(e) = check_path_args(&args) {
+        return ExitCode::from(fail_invalid(e.message()));
     }
     if let Err(e) = wsl_exe_path() {
         return ExitCode::from(fail(e.code()));

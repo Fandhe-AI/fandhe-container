@@ -454,8 +454,9 @@ impl QueryHandler for NotImplementedHandler {
 /// コンテナ名として DNS に登録できる名前（RFC 1123 ホスト名規則: 英数字とハイフン、各ラベル 1〜63、
 /// 先頭・末尾ハイフン不可、総長 253 以下）。小文字に正規化して保持する（NET-5・NET-12）。
 ///
-/// 注意: Docker はコンテナ名に `_` を許すが、NET-12 の hostname 契約は許さないため拒否する。
-/// `_` を含むコンテナ名の扱いは要判断（未決）。
+/// `_` を含むコンテナ名（Docker は許す）は拒否し、`-` などへ写し替えない（NET-12。決定は
+/// `docs/design/network-wiring.md` D11）。呼び出し側は失敗をコンテナの作成・起動の失敗にせず、
+/// 名前を付けずに attach する（その名前だけを DNS に載せない）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DnsName(String);
 

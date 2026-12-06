@@ -58,6 +58,8 @@ pub enum ConfigField {
     ConsoleLog,
     /// virtiofs で共有するホストディレクトリ（TASK-65.1）。
     SharedDirectory,
+    /// 共有ルート配下から bind するソース（`config.json` の `mounts[]`。MAC-4・#2280）。
+    BindSource,
 }
 
 impl ConfigField {
@@ -68,6 +70,7 @@ impl ConfigField {
             ConfigField::DiskImage => "disk_image",
             ConfigField::ConsoleLog => "console_log",
             ConfigField::SharedDirectory => "shared_directory",
+            ConfigField::BindSource => "bind_source",
         }
     }
 }
@@ -262,6 +265,16 @@ pub enum ConfigError {
         path: PathBuf,
         share_dir: PathBuf,
     },
+    /// bind ソースのパスに `.` / `..` が含まれる（MAC-4・#2280）。
+    BindSourceNotNormalized { path: PathBuf },
+    /// bind ソースのパス要素に symlink が含まれる（`path` は最初に見つかった symlink）。
+    BindSourceSymlink { path: PathBuf },
+    /// bind ソースがどの共有ルート（ゲスト mount 指定のある共有）の配下にもない。
+    BindSourceOutsideSharedRoots { path: PathBuf },
+    /// bind ソースのパス全体のバイト数が上限を超えた。
+    BindSourceTooLong { len: usize, max: usize },
+    /// bind ソースのパス要素のバイト数が上限を超えた。
+    BindSourceElementTooLong { len: usize, max: usize },
 }
 
 impl ConfigError {
@@ -338,6 +351,13 @@ impl ConfigError {
                 "config.shared_dir_unsupported_filesystem"
             }
             ConfigError::SharedDirScanTimeout { .. } => "config.shared_dir_scan_timeout",
+            ConfigError::BindSourceNotNormalized { .. } => "config.bind_source_not_normalized",
+            ConfigError::BindSourceSymlink { .. } => "config.bind_source_symlink",
+            ConfigError::BindSourceOutsideSharedRoots { .. } => {
+                "config.bind_source_outside_shared_roots"
+            }
+            ConfigError::BindSourceTooLong { .. } => "config.bind_source_too_long",
+            ConfigError::BindSourceElementTooLong { .. } => "config.bind_source_element_too_long",
         }
     }
 
@@ -616,6 +636,27 @@ impl ConfigError {
                     field.as_str(),
                     path.display()
                 )
+            }
+            ConfigError::BindSourceNotNormalized { path } => {
+                format!(
+                    "bind source must not contain '.' or '..': {}",
+                    path.display()
+                )
+            }
+            ConfigError::BindSourceSymlink { path } => {
+                format!("bind source must not contain a symlink: {}", path.display())
+            }
+            ConfigError::BindSourceOutsideSharedRoots { path } => {
+                format!(
+                    "bind source is not under any shared root: {} (hint: add its directory as a shared root)",
+                    path.display()
+                )
+            }
+            ConfigError::BindSourceTooLong { len, max } => {
+                format!("bind source is {len} bytes, max is {max}")
+            }
+            ConfigError::BindSourceElementTooLong { len, max } => {
+                format!("bind source has a {len}-byte path element, max is {max}")
             }
         }
     }
@@ -1459,11 +1500,12 @@ fn conflict_error(field: ConfigField, path: &Path) -> ConfigError {
         },
         // ConsoleLog / SharedDirectory は照合対象に来ない（`protected_inputs` は Kernel / Initrd / DiskImage だけを生成する）。
         // match を網羅するための腕で、ディスクイメージとの衝突として扱う。
-        ConfigField::DiskImage | ConfigField::ConsoleLog | ConfigField::SharedDirectory => {
-            ConfigError::ConsoleLogConflictsWithDiskImage {
-                path: path.to_path_buf(),
-            }
-        }
+        ConfigField::DiskImage
+        | ConfigField::ConsoleLog
+        | ConfigField::SharedDirectory
+        | ConfigField::BindSource => ConfigError::ConsoleLogConflictsWithDiskImage {
+            path: path.to_path_buf(),
+        },
     }
 }
 

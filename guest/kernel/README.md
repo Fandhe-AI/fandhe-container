@@ -82,6 +82,7 @@ Kconfig は依存が満たされない記号を黙って落とすので、`build
 | cgroup v2 | `CGROUPS`・`MEMCG`・`CGROUP_SCHED`・`FAIR_GROUP_SCHED`・`CFS_BANDWIDTH`・`CGROUP_PIDS`・`BLK_CGROUP`・`BLK_DEV_THROTTLING`・`BLK_CGROUP_IOCOST` | memory・cpu・pids・io の 4 controller（`memory.max`・`cpu.weight`/`cpu.max`・`pids.max`・`io.max`/`io.weight`。#4658 の委譲対象。CORE-4） |
 | seccomp | `SECCOMP`・`SECCOMP_FILTER` | CORE-5。user notification も使える |
 | Landlock | `SECURITY`・`SECURITY_LANDLOCK`・`CONFIG_LSM="landlock"` | core は ABI 6 以上を要し、6.18 で満たす。`CONFIG_LSM` に名前が無いと起動時に無効になるため明示する（文字列の記号は残存照合の対象外で、自己テストの静的検査で守る） |
+| コンテナ実行の残り | `OVERLAY_FS`・`UNIX`・`INET`・`AUDIT`・`AUDITSYSCALL` | rootfs の overlay、制御チャネルの UDS、Landlock の net 規則と pasta、Landlock・seccomp の拒否の監査（SEC-4）。#4749 |
 | 転送 | `PCI`・`PCI_HOST_GENERIC`・`VIRTIO_PCI`・`VIRTIO_MMIO` | VZ の arm64 が virtio を PCI と MMIO のどちらで出すかが未確認のため両方 |
 | コンソール | `VIRTIO_CONSOLE` | `console=hvc0`、`vm_boot` のブートマーカー |
 | ブロック | `BLOCK`・`VIRTIO_BLK` | `FANDHE_CONTAINER_MACOS_VM_DISK_IMAGE` |
@@ -105,7 +106,7 @@ init（#1875）への申し送り: `DEVTMPFS_MOUNT` は initramfs 起動には�
 - `sha256sums.asc` の署名検証の実施有無（上記）
 - 設定フラグメントがこの版で全記号を残すか（実ビルドで確認。結果は #1628 へ）
 - namespace・cgroup v2・seccomp・Landlock の記号は #2276 で足した。実ビルドで全記号が残るか、実 VM で動くかは未検証（#1628・#2282 で確かめる）
-- ゲスト内のコンテナ実行に要る残りの記号（`OVERLAY_FS`・`UNIX`・`INET`・`AUDIT`）は未追加（#4749 で扱う。`docs/design/macos-vm-strategy.md`）
+- `OVERLAY_FS`・`UNIX`・`INET`・`AUDIT`・`AUDITSYSCALL` は #4749 で足した。実ビルドで残るか、実 VM で動くかは未検証（#1628）
 
 ## 実ビルドの記録
 

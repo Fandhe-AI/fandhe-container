@@ -37,6 +37,8 @@ mod arch {
     pub(super) const SYS_EXECVEAT: Option<i64> = Some(322);
     // waitid(2)（arch/x86/entry/syscalls/syscall_64.tbl の 247）。
     pub(super) const SYS_WAITID: Option<i64> = Some(247);
+    // renameat2(2)（arch/x86/entry/syscalls/syscall_64.tbl の 316）。
+    pub(super) const SYS_RENAMEAT2: Option<i64> = Some(316);
     // 制御チャネル（#2058）。open(2) の O_DIRECTORY / O_NOFOLLOW は arch ごとに値が違う
     // （arch/x86/include/uapi/asm/fcntl.h は asm-generic の既定値のまま: 0o200000 / 0o400000）。
     pub(super) const O_DIRECTORY: Option<i32> = Some(0o200000);
@@ -53,6 +55,8 @@ mod arch {
     pub(super) const SYS_EXECVEAT: Option<i64> = Some(281);
     // waitid(2)（include/uapi/asm-generic/unistd.h の 95）。
     pub(super) const SYS_WAITID: Option<i64> = Some(95);
+    // renameat2(2)（include/uapi/asm-generic/unistd.h の 276）。
+    pub(super) const SYS_RENAMEAT2: Option<i64> = Some(276);
     // 制御チャネル（#2058）。aarch64 の O_DIRECTORY / O_NOFOLLOW は
     // arch/arm64/include/uapi/asm/fcntl.h の値（0o40000 / 0o100000）。
     pub(super) const O_DIRECTORY: Option<i32> = Some(0o40000);
@@ -135,16 +139,6 @@ unsafe extern "C" {
     // SAFETY（宣言そのものの妥当性）: `int unlinkat(int dirfd, const char *pathname, int flags)`。整数とポインタ引数のみ。
     // CRI ログの開き直しの後始末が、退避名へ移した自分のファイルを消すためだけに使う（`unlink_at`。#4652）。
     fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
-    // SAFETY（宣言そのものの妥当性）: `int renameat2(int olddirfd, const char *oldpath, int newdirfd,
-    // const char *newpath, unsigned int flags)`（glibc 2.28 以降・musl 1.2.6 以降。core の `rename_noreplace_at` と同じ前提で、
-    // supervisor は core を通じて既にこのシンボルを要する）。CRI ログの開き直しの後始末だけが使う（`rename_noreplace_at`。#4652）。
-    fn renameat2(
-        olddirfd: i32,
-        oldpath: *const std::ffi::c_char,
-        newdirfd: i32,
-        newpath: *const std::ffi::c_char,
-        flags: u32,
-    ) -> i32;
     // SAFETY（宣言そのものの妥当性）: `int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     // int flags)`。整数とポインタ引数のみ。CRI ログの開き直しが、`O_TMPFILE` で作った無名のファイルを確定の直前に公開する
     // ためだけに使う（`link_fd_at`。#4652）。
@@ -329,31 +323,15 @@ pub(crate) fn mkdir_at(dir: BorrowedFd<'_>, name: &std::ffi::OsStr, mode: u32) -
 }
 
 /// include/uapi/linux/fs.h の `RENAME_NOREPLACE`（全アーキテクチャ共通）。`libc_abi`（#1840）が `libc` と照合する。
+// 非 LP64 では `rename_noreplace_at` がスタブで使わない。
+#[cfg_attr(
+    not(any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        all(target_arch = "aarch64", target_pointer_width = "64")
+    )),
+    allow(dead_code)
+)]
 const RENAME_NOREPLACE: u32 = 1;
-
-/// `dir` の直下の `old` を同じ `dir` の直下の `new` へ改名する（`renameat2(2)` の `RENAME_NOREPLACE`。`new` が既にあれば
-/// `AlreadyExists` で置き換えない）。名前は 1 要素だけ受ける（CRI-2・SEC-1・#4652）。
-pub(crate) fn rename_noreplace_at(
-    dir: BorrowedFd<'_>,
-    old: &std::ffi::OsStr,
-    new: &std::ffi::OsStr,
-) -> io::Result<()> {
-    let old = single_component(old)?;
-    let new = single_component(new)?;
-    // SAFETY: `dir` は呼び出しの間有効な fd、`old`・`new` は NUL 終端で呼び出しの間生き、上で 1 要素と検証済み（`dir` 直下の
-    // エントリだけが対象で、中間要素の symlink は辿られない）。flags は `RENAME_NOREPLACE` だけで改名先を置き換えない。副作用は
-    // 1 エントリの改名だけで、ポインタは保持されない。
-    let rc = unsafe {
-        renameat2(
-            dir.as_raw_fd(),
-            old.as_ptr(),
-            dir.as_raw_fd(),
-            new.as_ptr(),
-            RENAME_NOREPLACE,
-        )
-    };
-    check(i64::from(rc)).map(|_| ())
-}
 
 /// `struct ucred`（`SO_PEERCRED` の結果。include/uapi/asm-generic/socket.h・`<sys/socket.h>`）。
 /// `libc::ucred` との照合は `libc_abi`（#1840）。レイアウトは pid_t(i32)・uid_t(u32)・gid_t(u32) の 12 バイトで、
@@ -760,6 +738,33 @@ mod syscall_ffi {
         }
     }
 
+    /// `dir` の直下の `old` を同じ `dir` の直下の `new` へ改名する（`renameat2(2)` の `RENAME_NOREPLACE`。`new` が既にあれば
+    /// `AlreadyExists` で置き換えない）。名前は 1 要素だけ受ける（CRI-2・SEC-1・#4652）。
+    /// Rust 同梱の musl に `renameat2` のラッパーが無いため `syscall(2)` で発行する（MAC-4）。
+    pub(crate) fn rename_noreplace_at(
+        dir: BorrowedFd<'_>,
+        old: &std::ffi::OsStr,
+        new: &std::ffi::OsStr,
+    ) -> io::Result<()> {
+        let nr = arch::SYS_RENAMEAT2.ok_or_else(unsupported)?;
+        let old = single_component(old)?;
+        let new = single_component(new)?;
+        // SAFETY: `dir` は呼び出しの間有効な fd、`old`・`new` は NUL 終端で呼び出しの間生き、上で 1 要素と検証済み（`dir` 直下の
+        // エントリだけが対象で、中間要素の symlink は辿られない）。flags は `RENAME_NOREPLACE` だけで改名先を置き換えない。
+        // 副作用は 1 エントリの改名だけで、ポインタは保持されない。可変長部は i64 とポインタで渡し幅が足りる。
+        let rc = unsafe {
+            syscall(
+                nr,
+                i64::from(dir.as_raw_fd()),
+                old.as_ptr(),
+                i64::from(dir.as_raw_fd()),
+                new.as_ptr(),
+                i64::from(RENAME_NOREPLACE),
+            )
+        };
+        check(rc).map(|_| ())
+    }
+
     /// `first` 以降の fd をすべて閉じる（`close_range(first, !0, 0)`。Linux 5.9 以降）。`ENOSYS` のときは
     /// `/proc/self/fd` を列挙して閉じる。継承 fd を supervisor へ渡さないために exec の前に呼ぶ。
     pub(crate) fn close_fds_from(first: u32) -> io::Result<()> {
@@ -829,6 +834,14 @@ mod syscall_ffi {
     pub(crate) fn has_any_child() -> io::Result<bool> {
         Err(unsupported())
     }
+
+    pub(crate) fn rename_noreplace_at(
+        _dir: BorrowedFd<'_>,
+        _old: &std::ffi::OsStr,
+        _new: &std::ffi::OsStr,
+    ) -> io::Result<()> {
+        Err(unsupported())
+    }
 }
 
 #[cfg(any(
@@ -842,7 +855,8 @@ mod syscall_ffi {
 use syscall_ffi::*;
 pub(crate) use syscall_ffi::{
     cap_ambient_clear_all, cap_ambient_raise, cap_bounding_drop, cap_set_thread, close_fds_from,
-    execveat_fd, get_dumpable, get_keep_caps, has_any_child, set_dumpable, set_keep_caps,
+    execveat_fd, get_dumpable, get_keep_caps, has_any_child, rename_noreplace_at, set_dumpable,
+    set_keep_caps,
 };
 
 /// `close_range` が無いカーネル向けの代替。`/proc/self/fd` の列挙を先に集めてから閉じる（列挙中の fd を閉じない）。
@@ -1741,6 +1755,7 @@ mod libc_abi {
         assert!(opt_i64_eq(arch::SYS_CAPSET, libc::SYS_capset));
         assert!(opt_i64_eq(arch::SYS_EXECVEAT, libc::SYS_execveat));
         assert!(opt_i64_eq(arch::SYS_WAITID, libc::SYS_waitid));
+        assert!(opt_i64_eq(arch::SYS_RENAMEAT2, libc::SYS_renameat2));
         assert!(opt_i32_eq(arch::O_DIRECTORY, libc::O_DIRECTORY));
         assert!(opt_i32_eq(arch::O_NOFOLLOW, libc::O_NOFOLLOW));
         assert!(opt_i32_eq(arch::SOL_SOCKET, libc::SOL_SOCKET));
@@ -1870,20 +1885,6 @@ mod libc_abi {
         unlinkat;
     const _: unsafe extern "C" fn(libc::c_int, *const libc::c_char, libc::c_int) -> libc::c_int =
         libc::unlinkat;
-    const _: unsafe extern "C" fn(
-        libc::c_int,
-        *const libc::c_char,
-        libc::c_int,
-        *const libc::c_char,
-        libc::c_uint,
-    ) -> libc::c_int = renameat2;
-    const _: unsafe extern "C" fn(
-        libc::c_int,
-        *const libc::c_char,
-        libc::c_int,
-        *const libc::c_char,
-        libc::c_uint,
-    ) -> libc::c_int = libc::renameat2;
     const _: () = assert!(super::RENAME_NOREPLACE == libc::RENAME_NOREPLACE);
     const _: unsafe extern "C" fn(
         libc::c_int,
@@ -2496,12 +2497,14 @@ mod tests {
     #[test]
     fn sup14_task1719_execveat_number_x86_64() {
         assert_eq!(arch::SYS_EXECVEAT, Some(322));
+        assert_eq!(arch::SYS_RENAMEAT2, Some(316));
     }
 
     #[cfg(all(target_arch = "aarch64", target_pointer_width = "64"))]
     #[test]
     fn sup14_task1719_execveat_number_aarch64() {
         assert_eq!(arch::SYS_EXECVEAT, Some(281));
+        assert_eq!(arch::SYS_RENAMEAT2, Some(276));
     }
 
     /// SEC-1・SUP-1・#2058: `struct ucred` の大きさと制御チャネル用の ABI 定数を固定する。

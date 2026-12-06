@@ -1,56 +1,55 @@
-//! 読み取り専用にするパスの固定集合を pivot の前に適用する（SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補・#1850）。
+//! 読み取り専用にするパスの固定集合を pivot の前に適用する（SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補）。
 //!
 //! # 役割と呼び出し文脈
 //!
-//! 対象の定義は [`crate::path_masks`]（`/proc` 配下の 5 件と `/sys`）。本モジュールは適用側で、
-//! `process::run_pre_pivot` の `readonly_paths` 段から呼ばれる。ESC-04（`/sys` の `release_agent`）・
-//! ESC-05（`/proc/sys`・`/proc/sysrq-trigger`）が前提にする「書き込めない」状態を作る。
+//! 対象の定義は [`crate::path_masks`]（`/proc` 配下の 5 件と `/sys`）。本モジュールは適用側で、`process::run_pre_pivot` の
+//! `readonly_paths` 段から呼ばれる。ESC-04（`/sys` の `release_agent`）・ESC-05（`/proc/sys`・`/proc/sysrq-trigger`）が前提にする
+//! 「書き込めない」状態を作る。
 //!
 //! ```text
 //! prepare_rootfs -> (create_default_devices -> mount_tmpfs -> inject_files -> mount_binds) -> apply_readonly_paths -> pivot_root
 //! ```
 //!
-//! **`setup` の有無によらず常に走る**（`inject_files` までは `setup` 指定時のみ）。外す入口は作らない
-//! （`PrePivotSetup` にフラグを足さない）。注入などが `/proc`・`/sys` に触れた後に最後に閉じるため、
-//! `inject_files` の後・`pivot_root` の前に置く。
+//! **`setup` の有無によらず常に走る**（`inject_files` までは `setup` 指定時のみ）。外す入口は作らない（`PrePivotSetup` に
+//! フラグを足さない）。注入などが `/proc`・`/sys` に触れた後に最後に閉じるため、`inject_files` の後・`pivot_root` の
+//! 前に置く。
 //!
 //! # 契約
 //!
-//! - **fd 起点**: `PreparedRootfs` の新しい mount top の fd から 1 要素ずつ `O_PATH|O_NOFOLLOW` で辿る。
-//!   途中の要素の symlink・非ディレクトリは違反記録付きで拒否し、パス文字列を再解決しない
+//! - **fd 起点**: `PreparedRootfs` の新しい mount top の fd から 1 要素ずつ `O_PATH|O_NOFOLLOW` で辿る。途中の要素の
+//!   symlink・非ディレクトリは違反記録付きで拒否し、パス文字列を再解決しない
 //! - **対象の種別**: 許すのはディレクトリと通常ファイルだけ（`/sys` はディレクトリのみ）。symlink などは拒否する
 //! - **存在しない対象は飛ばす**: `ENOENT` は件数（`skipped`）に数える。カーネル構成で無い項目がある
-//! - **bind と読み取り専用化**: 対象を自分自身へ再帰 bind し（`/proc/thread-self/fd/N` 経由）、保持した親 fd
-//!   から同名で開き直した新しい mount top へ `mount_setattr(MOUNT_ATTR_RDONLY)` を掛ける。開き直した fd が bind
-//!   対象と同じ `(st_dev, st_ino)` で、マウント ID が変わり、系譜が正しいことを確かめる（本番ビルド）。
-//!   `attr_clr` = 0 のため、user namespace でロックされた `nosuid`・`nodev`・`noexec` は落とさない。
-//!   未対応カーネル（Linux 5.12 未満）は `unimplemented` で拒否し、`mount(2)` へ縮退しない
+//! - **bind と読み取り専用化**: 対象を自分自身へ再帰 bind し（`/proc/thread-self/fd/N` 経由）、保持した親 fd から同名で
+//!   開き直した新しい mount top へ `mount_setattr(MOUNT_ATTR_RDONLY)` を掛ける。開き直した fd が bind 対象と同じ
+//!   `(st_dev, st_ino)` で、マウント ID が変わり、系譜が正しいことを確かめる（本番ビルド）。`attr_clr` = 0 のため、user
+//!   namespace でロックされた `nosuid`・`nodev`・`noexec` は落とさない。未対応カーネル（Linux 5.12 未満）は `unimplemented` で
+//!   拒否し、`mount(2)` へ縮退しない
 //! - **事後条件**: mountinfo の per-mount options に `ro` があることを確かめ、無ければ `FailedPrecondition`
 //! - **fail-closed**: 1 件でも失敗したら即 `Err` で、後続は処理しない。呼び出し元（子）はプロセスを破棄する
 //!   契約で、失敗時の後始末（umount）はしない（`prepare_rootfs` と同じ）
-//! - **順序**: [`crate::path_masks::READONLY_PROC_PATHS`] の並び -> `/sys`
-//! - **同一スレッド**: `MountIsolation::establish` と同じスレッドで呼ぶ
+//! - **順序**: [`crate::path_masks::READONLY_PROC_PATHS`] の並び -> `/sys`。`MountIsolation::establish` と同じスレッドで呼ぶ
 //!
 //! # Landlock との関係
 //!
-//! 書き込み禁止は VFS の読み取り専用マウントが担う。`/proc/*` と `/sys` は OCI の `mounts[]` に現れないので、
-//! Landlock 側の `WriteRestrictionShadowed` の判定には影響せず、ルールも足さない。Landlock は加算的で、
-//! 読み取り専用マウントを緩めることもできない。書き込み open は VFS の読み取り専用マウント検査が Landlock の
-//! `file_open` フックより前に走るため `EROFS` が返る見込みだが、実機で確認する（結合試験 `readonly_paths`）。
+//! 書き込み禁止は VFS の読み取り専用マウントが担う。`/proc/*` と `/sys` は OCI の `mounts[]` に現れないので、Landlock
+//! 側の `WriteRestrictionShadowed` の判定には影響せず、ルールも足さない。Landlock は加算的で、読み取り専用マウントを
+//! 緩めることもできない。書き込み open は VFS の読み取り専用マウント検査が Landlock の `file_open` フックより前に
+//! 走るため `EROFS` が返る見込みだが、実機で確認する（結合試験 `readonly_paths`）。
 //!
 //! # rootless の注意
 //!
-//! single-id mapping の user namespace では `/proc/sys/kernel/core_pattern`・`/proc/sysrq-trigger` はホストの
-//! root 所有でユーザーに写像されないため、書き込み open は読み取り専用マウントの検査より先にパーミッション検査で
-//! `EACCES` になる可能性が高い。rootless の `/proc` 配下は mountinfo の `ro` を主な保証とする。
+//! single-id mapping の user namespace では `/proc/sys/kernel/core_pattern`・`/proc/sysrq-trigger` はホストの root 所有でユーザーに
+//! 写像されないため、書き込み open は読み取り専用マウントの検査より先にパーミッション検査で `EACCES` になる
+//! 可能性が高い。rootless の `/proc` 配下は mountinfo の `ro` を主な保証とする。
 //!
-//! # `/proc`・`/sys` のマウントとの順序（#2005・SEC-2・ESC-04・ESC-05）
+//! # `/proc`・`/sys` のマウントとの順序（SEC-2・ESC-04・ESC-05）
 //!
-//! - procfs は `prepare_rootfs`（`run_pre_pivot` の 2 番目の段）が pivot **前**に `rootfs/proc` へマウント済みで、本段の
-//!   再帰 bind と `MOUNT_ATTR_RDONLY` はその procfs の上に新しいマウントを作る。保護は見えている実 procfs に効く
+//! - procfs は `prepare_rootfs`（`run_pre_pivot` の 2 番目の段）が pivot **前**に `rootfs/proc` へマウント済みで、本段の再帰 bind
+//!   と `MOUNT_ATTR_RDONLY` はその procfs の上に新しいマウントを作る。保護は見えている実 procfs に効く
 //! - launch 経路では pivot 後に `/proc`・`/sys` へマウントしない（後からマウントすると保護のマウントを覆い隠す）。
 //!   コンテナ内のプロセスは seccomp の mount 拒否と `CAP_SYS_ADMIN` の除去で `/proc` を載せ直せない
-//! - `mounts[]` の sysfs（`exec::mount_sysfs`。#2020）は `verify_pinned` の直後（本段より前）に載せ済みで、本段の再帰 bind と
+//! - `mounts[]` の sysfs（`exec::mount_sysfs`）は `verify_pinned` の直後（本段より前）に載せ済みで、本段の再帰 bind と
 //!   `MOUNT_ATTR_RDONLY` はその sysfs（またはホストの `/sys` の rbind）の上に載る。OCI `mounts[]` の proc を受ける場合も、
 //!   本段より前に載せなければならない
 //! - 順序は `run_pre_pivot` の 1 か所で固定し、単体テスト `core1_run_pre_pivot_order_is_fixed` と、結合試験
@@ -58,34 +57,32 @@
 //!
 //! # 未実装（REPAIR-3: 実装済みを装わない）
 //!
-//! - 読み取り専用化の側の `/sys` 配下の個別項目（moby の `ReadonlyPaths` に無い）。`/sys` は mount top だけを読み取り専用にする。
-//!   利用者指定の tmpfs・注入ファイル・bind は型の段で `/sys` 配下を拒否し（#2233・SEC-2）、残る子マウント（供給した rbind の子）は
-//!   ro 済み。top だけの RDONLY で足りることを、RDONLY 後に部分木の全マウントの `ro` を観測して担保する（無ければ起動を止める）
-//!   sysfs の供給は `exec::mount_sysfs`（#2020。`mounts[]` に sysfs がある起動のみ。本段より前に載せる）。`/sys/firmware` 等の
-//!   覆いは後段の `masked_paths` が担う（`exec::masked_paths`。#2014）
-//! - `/proc` の供給（procfs マウント）。現状は本段より後に procfs をマウントする実装がない。将来 OCI `mounts[]`
-//!   等で procfs を `/proc` に載せる場合は、`/sys` と同様に本段より前に載せること（後から載せると読み取り専用の bind が隠れる）
-//!
-//! 記録の `stage` キー（#3121・SEC-4・ERR-4）: 経路検査の拒否は汎用理由（`path_symlink_or_not_directory` 等）で
-//! 記録されるが、親が `ExecError::stage` の段 `mount_readonly_paths` を記録の末尾（`container_id` の後ろ）に載せるため、
-//! 記録だけで段が分かる。
+//! - 読み取り専用化の側の `/sys` 配下の個別項目（moby の `ReadonlyPaths` に無い）。`/sys` は mount top だけを読み取り
+//!   専用にする。利用者指定の tmpfs・注入ファイル・bind は型の段で `/sys` 配下を拒否し（SEC-2）、残る
+//!   子マウント（供給した rbind の子）は ro 済み。top だけの RDONLY で足りることを、RDONLY 後に部分木の全マウントの
+//!   `ro` を観測して担保する（無ければ起動を止める）。sysfs の供給は `exec::mount_sysfs`（`mounts[]` に sysfs がある
+//!   起動のみ。本段より前に載せる）。`/sys/firmware` 等の覆いは後段の `masked_paths` が担う（`exec::masked_paths`）
+//! - `/proc` の供給（procfs マウント）。現状は本段より後に procfs をマウントする実装がない。将来 OCI `mounts[]` 等で
+//!   procfs を `/proc` に載せる場合は、`/sys` と同様に本段より前に載せること（後から載せると読み取り専用の bind が
+//!   隠れる）
 //!
 //! # 監査（SEC-4）
 //!
-//! 対象を固定して検査を通った後の、保護を載せる操作（bind・開き直し・新しいマウントの確認・`mount_setattr`・
-//! `ro` の観測）の失敗には、違反の理由 `readonly_path_apply_failed`（種別 `protected_path_apply`。`ExecError::code`
-//! は errno 由来のまま）を付ける。子は状態 pipe でこの理由を親へ返し、親が層 `mount` の記録を 1 件書く
-//! （`exec/launch_status.rs`。`container_id` つき・パスなし。#2013）。環境起因（古いカーネル・LSM）と rootfs の内容
-//! 起因を親は区別できず、SEC-4 は記録漏れを許さないため、どちらも記録する（理由トークンは経路検査の拒否と分ける）。
+//! 対象を固定して検査を通った後の、保護を載せる操作（bind・開き直し・新しいマウントの確認・`mount_setattr`・`ro`
+//! の観測）の失敗には、違反の理由 `readonly_path_apply_failed`（種別 `protected_path_apply`。`ExecError::code` は errno
+//! 由来のまま）を付ける。子は状態 pipe でこの理由を親へ返し、親が層 `mount` の記録を 1 件書く
+//! （`exec/launch_status.rs`。`container_id` つき・パスなし）。環境起因（古いカーネル・LSM）と rootfs の内容起因を親は
+//! 区別できず、SEC-4 は記録漏れを許さないため、どちらも記録する（理由トークンは経路検査の拒否と分ける）。
 //! 経路検査の拒否（`path_symlink_or_not_directory`・`target_on_shared_mount`・`target_moved`）は既存の汎用理由のまま。
 //! マウント前のシステムエラー（`fstat`・`dup`・定義の不正）は違反なしの失敗で、記録しない。`ENOENT` で飛ばす
-//! 挙動は変わらない。
+//! 挙動は変わらない。記録の `stage` キー（SEC-4・ERR-4）: 経路検査の拒否は汎用理由（`path_symlink_or_not_directory` 等）で
+//! 記録されるが、親が `ExecError::stage` の段 `mount_readonly_paths` を記録の末尾（`container_id` の後ろ）に載せるため、
+//! 記録だけで段が分かる。
 //!
 //! # 単体テストの安全策
 //!
-//! bind・`mount_setattr`・事後条件の観測は `cfg(test)` では dry-run に差し替わる（`rootfs.rs` の
-//! `bind_syscall` と `inject.rs` の `read_only_syscall` と同じ流儀）。実機での挙動は結合試験
-//! `tests/readonly_paths.rs`（`-- --ignored`）で確認する。
+//! bind・`mount_setattr`・事後条件の観測は `cfg(test)` では dry-run に差し替わる（`rootfs.rs` の `bind_syscall` と `inject.rs` の
+//! `read_only_syscall` と同じ流儀）。実機での挙動は結合試験 `tests/readonly_paths.rs`（`-- --ignored`）で確認する。
 
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
@@ -224,7 +221,7 @@ fn apply_one(
 
     // 対象を固定して検査を通った後の、保護を載せる操作と事後検証。ここでの失敗は違反の理由を持たないため、
     // 区間の末尾で一度だけ `ReadonlyPathApplyFailed` を付ける（既に `target_moved` 等を持つ失敗は上書きしない。
-    // 呼び出し点の取りこぼしを防ぐ。SEC-4・#2013）。
+    // 呼び出し点の取りこぼしを防ぐ。SEC-4）。
     let apply = || -> Result<Outcome, ExecError> {
         bind_syscall(&target)
             .map_err(|e| ExecError::from_sys(e, STAGE, &format!("mount(MS_BIND on {path})")))?;
@@ -376,7 +373,7 @@ fn observe_read_only(dir: &OwnedFd) -> Result<bool, ExecError> {
     super::mount_is_read_only_in(&info, mnt_id).map_err(|e| e.at_stage(STAGE))
 }
 
-/// `dir`（`/sys` の新しい mount top）とその配下のすべてのマウントが読み取り専用かを観測する（#2233・SEC-2）。
+/// `dir`（`/sys` の新しい mount top）とその配下のすべてのマウントが読み取り専用かを観測する（SEC-2）。
 ///
 /// top だけに RDONLY を掛けても、先に載った子マウントは rw のまま残る。利用者の tmpfs・注入・bind は
 /// 型の段で `/sys` 配下を拒否するが、別経路が足されても pivot 前に検出するための多層防御。
@@ -402,7 +399,8 @@ const SUBTREE_RW: &str = "a mount under the target has no ro option";
 
 /// `top_mnt_id` のマウントとそのマウントポイント以下の全マウントに `ro` があるかの判定（純関数。fail-closed）。
 ///
-/// 書式に反する行・top の不在・mount ID の重複は拒否する。配下は parent ID で辿るため、前方一致だけの兄弟（`/sysx`）や隠れた行は数えない（#2823・SEC-1・CORE-2）。
+/// 書式に反する行・top の不在・mount ID の重複は拒否する。
+/// 配下は parent ID で辿るため、前方一致だけの兄弟（`/sysx`）や隠れた行は数えない（SEC-1・CORE-2）。
 /// 返す文字列は固定の英文で mountinfo の値を含めない。
 fn check_subtree_read_only(info: &str, top_mnt_id: u64) -> Result<(), &'static str> {
     let mut entries = Vec::new();
@@ -474,7 +472,7 @@ mod tests {
         (kind, tmp.0.join(rel).to_string_lossy().into_owned())
     }
 
-    /// SEC-2・CORE-5（#1850）: 5 件と `/sys` が定義順に bind され、直後に読み取り専用にされる。
+    /// SEC-2・CORE-5: 5 件と `/sys` が定義順に bind され、直後に読み取り専用にされる。
     #[test]
     fn sec2_applies_all_six_targets_in_order_bind_then_read_only() {
         reset();
@@ -499,7 +497,7 @@ mod tests {
         assert_eq!(take_events(), want);
     }
 
-    /// SEC-2（#1852）: config 由来の対象は固定集合の後ろに処理され、不在は飛ばされ、固定集合との重複は 1 度だけ。
+    /// SEC-2: config 由来の対象は固定集合の後ろに処理され、不在は飛ばされ、固定集合との重複は 1 度だけ。
     #[test]
     fn sec2_config_targets_follow_fixed_set_and_missing_are_skipped() {
         reset();
@@ -522,7 +520,7 @@ mod tests {
         );
     }
 
-    /// SEC-2（#1850）: 存在しない対象は飛ばされ、件数が報告される。
+    /// SEC-2: 存在しない対象は飛ばされ、件数が報告される。
     #[test]
     fn sec2_missing_targets_are_skipped_and_counted() {
         reset();
@@ -546,7 +544,7 @@ mod tests {
         assert_eq!(take_events(), vec![]);
     }
 
-    /// SEC-2（#1850）: 対象が symlink なら拒否し、後続の対象は処理されない。
+    /// SEC-2: 対象が symlink なら拒否し、後続の対象は処理されない。
     #[test]
     fn sec2_symlink_target_is_rejected_and_stops_later_targets() {
         reset();
@@ -573,7 +571,7 @@ mod tests {
         );
     }
 
-    /// SEC-2（#1850）: `/sys` が symlink、または通常ファイルのときは拒否する。途中の `proc` が symlink でも拒否する。
+    /// SEC-2: `/sys` が symlink、または通常ファイルのときは拒否する。途中の `proc` が symlink でも拒否する。
     #[test]
     fn sec2_sys_symlink_or_file_and_proc_symlink_are_rejected() {
         let _shared = override_shared(false);
@@ -612,7 +610,7 @@ mod tests {
         assert_eq!(take_events(), vec![]);
     }
 
-    /// SEC-2（#1850）: shared propagation 上の対象は bind する前に拒否する。
+    /// SEC-2: shared propagation 上の対象は bind する前に拒否する。
     #[test]
     fn sec2_shared_mount_target_is_rejected_before_bind() {
         reset();
@@ -628,7 +626,7 @@ mod tests {
         assert_eq!(take_events(), vec![]);
     }
 
-    /// SEC-2（#1850）: bind の失敗は `MountReadonlyPaths` 段のエラーで、以降の対象は処理されない。
+    /// SEC-2: bind の失敗は `MountReadonlyPaths` 段のエラーで、以降の対象は処理されない。
     #[test]
     fn sec2_bind_failure_is_fail_closed() {
         reset();
@@ -646,7 +644,7 @@ mod tests {
         assert_eq!(take_events(), vec![]);
     }
 
-    /// SEC-2（#1850）: 読み取り専用化の失敗（未対応カーネル）は `unimplemented` で拒否し、縮退しない。
+    /// SEC-2: 読み取り専用化の失敗（未対応カーネル）は `unimplemented` で拒否し、縮退しない。
     #[test]
     fn sec2_read_only_failure_is_unimplemented_and_stops() {
         reset();
@@ -694,7 +692,7 @@ mod tests {
         assert_eq!(recs[0].layer(), AuditLayer::Mount);
         assert_eq!(recs[0].path(), None);
         assert_eq!(recs[0].container_id().map(ContainerId::as_str), Some("c1"));
-        // #3121: 汎用理由でも記録だけで段が分かる。
+        // 汎用理由でも記録だけで段が分かる。
         assert_eq!(
             recs[0].stage().map(|s| s.as_str()),
             Some("mount_readonly_paths")
@@ -703,8 +701,8 @@ mod tests {
         (out.error, reason)
     }
 
-    /// SEC-4・SEC-2（#2013）: bind の失敗・読み取り専用化の失敗（未対応カーネル）・事後条件の失敗のそれぞれに
-    /// `readonly_path_apply_failed` が付き、`code`・`stage`・`message` は従来のまま。状態 pipe の往復を経て親で
+    /// SEC-4・SEC-2: bind の失敗・読み取り専用化の失敗（未対応カーネル）・事後条件の失敗のそれぞれに
+    /// `readonly_path_apply_failed` が付き、`code`・`stage`・`message` は変わらない。状態 pipe の往復を経て親で
     /// 層 `mount` の記録 1 件になり、`ErrorCode` も保たれる。
     #[test]
     fn sec4_2013_apply_failures_carry_reason_and_reach_the_audit_record() {
@@ -745,7 +743,7 @@ mod tests {
         }
     }
 
-    /// SEC-4・SEC-2（#2013）: `config.json` 由来の対象（固定集合が不在の rootfs に `/data/x` だけを置く）の
+    /// SEC-4・SEC-2: `config.json` 由来の対象（固定集合が不在の rootfs に `/data/x` だけを置く）の
     /// 適用失敗も同じ理由で記録され、メッセージに対象のパスが出る。
     #[test]
     fn sec4_2013_config_target_apply_failure_is_recorded() {
@@ -766,7 +764,7 @@ mod tests {
         assert_eq!(reason.as_deref(), Some("readonly_path_apply_failed"));
     }
 
-    /// SEC-4（#2013）: 経路検査の拒否（symlink）は既存の汎用理由のまま記録され、適用失敗の理由に置き換わらない。
+    /// SEC-4: 経路検査の拒否（symlink）は既存の汎用理由のまま記録され、適用失敗の理由に置き換わらない。
     #[test]
     fn sec4_2013_path_check_rejection_keeps_generic_reason() {
         reset();
@@ -781,7 +779,7 @@ mod tests {
         assert_eq!(restored.stage, IsolationStage::MountReadonlyPaths);
     }
 
-    /// SEC-2（#1850）: 事後条件（読み取り専用が観測できない）の失敗は `FailedPrecondition`。
+    /// SEC-2: 事後条件（読み取り専用が観測できない）の失敗は `FailedPrecondition`。
     #[test]
     fn sec2_postcondition_failure_is_failed_precondition() {
         reset();
@@ -809,7 +807,7 @@ mod tests {
         format!("{id} {parent} 0:1 / {mp} {opts} - sysfs sysfs rw\n")
     }
 
-    /// SEC-2・#2233: top だけ ro で子が rw の部分木は拒否し、全部 ro なら通す。
+    /// SEC-2: top だけ ro で子が rw の部分木は拒否し、全部 ro なら通す。
     #[test]
     fn sec2_subtree_read_only_check() {
         let all_ro = [
@@ -838,7 +836,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・CORE-2（#2823）: 隠れた下側の行・別の木の同接頭辞の行は数えず、子孫の rw は拒否する。
+    /// SEC-1・CORE-2: 隠れた下側の行・別の木の同接頭辞の行は数えず、子孫の rw は拒否する。
     #[test]
     fn sec2_2823_subtree_read_only_follows_parent_ids() {
         let hidden = [

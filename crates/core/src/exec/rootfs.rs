@@ -1,11 +1,10 @@
-//! `pivot_root(2)` による rootfs 切替と旧 root の後始末（CORE-1・TASK-27.3・#135・MS-2）。
+//! `pivot_root(2)` による rootfs 切替と旧 root の後始末（CORE-1・TASK-27.3・MS-2）。
 //!
 //! # 役割と呼び出し文脈
 //!
-//! `crate::exec` の最小実行フロー第 2 段。新しい PID namespace の PID 1 が
-//! [`MountIsolation::establish`] で自分だけの mount namespace を作った後に、次の 2 段を順に通す
-//! （呼び出し元は TASK-29 の `oci_runtime` と fork 段〔#831〕を想定。基本デバイスノード作成
-//! 〔[`super::create_default_devices`]・#834・TASK-27.6〕や CDI hook〔TASK-127〕は 2 段の間に差し込む）。
+//! `crate::exec` の最小実行フロー第 2 段。新しい PID namespace の PID 1 が [`MountIsolation::establish`] で自分だけの mount namespace
+//! を作った後に、次の 2 段を順に通す（呼び出し元は TASK-29 の `oci_runtime` と fork 段を想定。
+//! 基本デバイスノード作成〔[`super::create_default_devices`]・TASK-27.6〕や CDI hook〔TASK-127〕は 2 段の間に差し込む）。
 //!
 //! ```text
 //! MountIsolation::establish()
@@ -15,55 +14,52 @@
 //!
 //! # 契約
 //!
-//! - **順序は型で強制する**: [`PreparedRootfs`] は [`prepare_rootfs`] だけが作り、[`pivot_root`]
-//!   だけが（消費して）受け取る。`/proc` は pivot **前**に rootfs 配下へマウントする。rootless
-//!   （非 init user namespace 所有の mount namespace）では、同じ mount namespace に完全に見える
-//!   procfs が既にあるときだけ新規 procfs のマウントが許され（カーネルの `mnt_already_visible`）、
-//!   旧 root を切り離した後には候補が無いため、pivot 後のマウントには頼れない。後段の `readonly_paths`・`masked_paths`
-//!   （`run_pre_pivot`）は、この procfs の上に読み取り専用化と覆いを載せる前提である（#2005・SEC-2）
-//! - **`put_old` ディレクトリを作らない**: `pivot_root(".", ".")` 方式を採る。PoC-3 の固定名
-//!   `.old_root` は共有 rootfs で `pivot_root` の ENOENT 競合を起こした（TASK-27.3）
-//! - **旧 root を残さない**: 旧 root は `MNT_DETACH` で mount namespace から外し、旧 root を指す fd を
-//!   直ちに drop し、cwd を新 root の `/` へ移す。旧 root の fd・cwd が残るとホストへ到達できる脱出
-//!   経路になる（CVE-2024-21626 型）。事後条件（`/` の実体・mountinfo に旧 root が無いこと）を
-//!   検証し、満たさなければ fail-closed で失敗する
-//! - **ホスト root は拒否する**: rootfs が `/` の指定は意味がなく危険なため
-//!   `ViolationReason::RootfsIsHostRoot` で拒否する
-//! - **既存サブマウントは拒否する**: `MS_BIND | MS_REC` は rootfs 配下の既存マウントも複製する。
-//!   複製されたサブマウントが 1 つでもあれば `ViolationReason::RootfsHasSubmounts` で拒否する
-//!   （許可リストは空。ホスト領域への bind mount が pivot 後も到達可能になるのを防ぐ）。
-//!   `/proc` は検査後に自分でマウントする
-//! - **外部 inode へのハードリンクは拒否する**: rootfs 内の非ディレクトリが rootfs の外にもリンク
-//!   を持つ（`st_nlink` が rootfs 内のリンク数を超える）と、pivot 後の書き込みで外部ファイルが
-//!   変わる。bind 前に走査し `ViolationReason::RootfsHasExternalHardlink` で拒否する
-//! - **自己 bind のマウントは常に `nodev`（#1676・SEC-1・CORE-1・TASK-27.3）**: 初回の `MS_BIND` は
-//!   フラグを無視するため、イメージが `/dev` 以外に同梱したデバイスノードが開けてしまう。そこで bind 後に
-//!   開き直した mount top の fd へ `mount_setattr(2)`（`sys::set_mount_nodev`。Linux 5.12 以降。`ENOSYS` は
-//!   `Unimplemented` で拒否し `mount(2)` へ縮退しない）で `nodev` を足し、`fstatfs` の `ST_NODEV` で事後検証する。
-//!   - mount top 1 枚だけ・再帰なし。submount は拒否済みのため rootfs 全体を覆う。`/dev` の tmpfs・devpts・
-//!     rootless の基本デバイスの bind（#1660）は後から別のマウントとして載るので `nodev` にならず、既定の
-//!     デバイスノード 6 種は使える。procfs も同様
-//!   - rootful・rootless を問わず常に掛ける（オーナー判断 2026-10-10）。user namespace の種類で分岐しないため、
-//!     入れ子の user namespace の中で動く構成でも黙って外れない。rootless（非初期 user ns）では mount namespace を
-//!     所有する user ns の `CAP_SYS_ADMIN` で足せる。付与・事後検証の失敗は `EPERM` を含め fail-closed で拒否する
+//! - **順序は型で強制する**: [`PreparedRootfs`] は [`prepare_rootfs`] だけが作り、[`pivot_root`] だけが（消費して）受け取る。
+//!   `/proc` は pivot **前**に rootfs 配下へマウントする。rootless（非 init user namespace 所有の mount namespace）では、同じ mount
+//!   namespace に完全に見える procfs が既にあるときだけ新規 procfs のマウントが許され（カーネルの
+//!   `mnt_already_visible`）、旧 root を切り離した後には候補が無いため、pivot 後のマウントには頼れない。後段の
+//!   `readonly_paths`・`masked_paths`（`run_pre_pivot`）は、この procfs の上に読み取り専用化と覆いを載せる前提である（SEC-2）
+//! - **`put_old` ディレクトリを作らない**: `pivot_root(".", ".")` 方式を採る。固定名の `put_old`（PoC-3 の `.old_root`）は共有
+//!   rootfs で `pivot_root` の ENOENT 競合を起こす（TASK-27.3）
+//! - **旧 root を残さない**: 旧 root は `MNT_DETACH` で mount namespace から外し、旧 root を指す fd を直ちに drop し、cwd を新
+//!   root の `/` へ移す。旧 root の fd・cwd が残るとホストへ到達できる脱出経路になる（CVE-2024-21626 型）。
+//!   事後条件（`/` の実体・mountinfo に旧 root が無いこと）を検証し、満たさなければ fail-closed で失敗する
+//! - **ホスト root は拒否する**: rootfs が `/` の指定は意味がなく危険なため `ViolationReason::RootfsIsHostRoot` で拒否する
+//! - **既存サブマウントは拒否する**: `MS_BIND | MS_REC` は rootfs 配下の既存マウントも複製する。複製された
+//!   サブマウントが 1 つでもあれば `ViolationReason::RootfsHasSubmounts` で拒否する（許可リストは空。ホスト領域への bind
+//!   mount が pivot 後も到達可能になるのを防ぐ）。`/proc` は検査後に自分でマウントする
+//! - **外部 inode へのハードリンクは拒否する**: rootfs 内の非ディレクトリが rootfs の外にもリンクを持つ（`st_nlink` が
+//!   rootfs 内のリンク数を超える）と、pivot 後の書き込みで外部ファイルが変わる。bind 前に走査し
+//!   `ViolationReason::RootfsHasExternalHardlink` で拒否する
+//! - **自己 bind のマウントは常に `nodev`（SEC-1・CORE-1・TASK-27.3）**: 初回の `MS_BIND` はフラグを無視するため、
+//!   イメージが `/dev` 以外に同梱したデバイスノードが開けてしまう。そこで bind 後に開き直した mount top の fd へ
+//!   `mount_setattr(2)`（`sys::set_mount_nodev`。Linux 5.12 以降。`ENOSYS` は `Unimplemented` で拒否し `mount(2)` へ縮退しない）で
+//!   `nodev` を足し、`fstatfs` の `ST_NODEV` で事後検証する。
+//!   - mount top 1 枚だけ・再帰なし。submount は拒否済みのため rootfs 全体を覆う。`/dev` の tmpfs・devpts・rootless の
+//!     基本デバイスの bind は後から別のマウントとして載るので `nodev` にならず、既定のデバイスノード 6 種は
+//!     使える。procfs も同様
+//!   - rootful・rootless を問わず常に掛ける（オーナー判断）。user namespace の種類で分岐しないため、入れ子の user
+//!     namespace の中で動く構成でも黙って外れない。rootless（非初期 user ns）では mount namespace を所有する user ns の
+//!     `CAP_SYS_ADMIN` で足せる。付与・事後検証の失敗は `EPERM` を含め fail-closed で拒否する
 //!   - Linux 5.12 の要件は Landlock ABI 6（Linux 6.12 以降。CORE-5）の前提に含まれる
 //!   - CDI `deviceNodes`（TASK-127・#547）を `/dev` 以外へ置くと、この `nodev` で開けなくなる。配置先は TASK-127 で決める
 //!   - 多層防御のもう一方であるデバイス cgroup は #1677 で扱う
 //! - **同一スレッド**: 呼び出しスレッドだけが新しい mount namespace にいるため、
 //!   [`MountIsolation::establish`]・[`prepare_rootfs`]・[`pivot_root`] は同じスレッドで呼ぶ
-//! - **失敗時はプロセスを破棄する**: bind mount・procfs マウント・pivot の途中で失敗しても
-//!   マウントを元へ戻す手段は無い（`crate::exec` のモジュール doc の契約）
+//! - **失敗時はプロセスを破棄する**: bind mount・procfs マウント・pivot の途中で失敗してもマウントを元へ戻す手段は
+//!   無い（`crate::exec` のモジュール doc の契約）
 //! - **未対応**: rootfs のマウントポイント（`proc` ディレクトリ）の自動作成は行わない。無ければ
-//!   `ViolationReason::PathMissing` で拒否する（OCI mounts のうち bind は適用の段 `mount_binds` が担い〔#1915〕、bind 以外の種類は TASK-29 追補の #1910 の判断で拒否のまま。sysfs は #2020。暗黙の供給済み項目は start が許可表で照合して読み飛ばす〔#4717〕）。rootfs の
-//!   digest 検証は OCI イメージ系 TASK の範囲
+//!   `ViolationReason::PathMissing` で拒否する（OCI mounts のうち bind は適用の段 `mount_binds` が、sysfs は `exec::mount_sysfs` が
+//!   担い、bind 以外の種類は拒否のまま〔TASK-29 追補〕。暗黙の供給済み項目は start が許可表で照合して読み
+//!   飛ばす）。rootfs の digest 検証は OCI イメージ系 TASK の範囲
 //!
 //! # 単体テストの安全策
 //!
 //! `mount(2)`・`mount_setattr(2)`・`pivot_root(2)` は `cfg(test)` では dry-run に差し替わる
 //! （`bind_syscall`・`nodev_syscall`・`switch_root`）。root で `cargo test` を実行してもホストの mount namespace へは届かない。
 //! shared propagation の判定（`mount_is_shared`）も `cfg(test)` で差し込めるようにし、実行環境（CI の ubuntu は shared）に
-//! 依らず nodev の順序・値・失敗経路を照合する（#1676）。
-//! 実機での挙動は結合試験 `tests/pivot_root_isolation.rs`（`-- --ignored`）で確認する。
+//! 依らず nodev の順序・値・失敗経路を照合する。実機での挙動は結合試験 `tests/pivot_root_isolation.rs`（`-- --ignored`）で
+//! 確認する。
 
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
@@ -112,8 +108,8 @@ pub struct PivotReport {
     pub old_root_detached: bool,
     /// pivot 前にマウントした `/proc` が新しい `/proc` になっているか。成功時は常に真。
     pub proc_mounted: bool,
-    /// rootfs の自己 bind に `nodev` を足し、`ST_NODEV` を事後検証済みか（#1676・SEC-1・REPAIR-4）。
-    /// rootful・rootless を問わず常に付与する（オーナー判断 2026-10-10）ため、成功した [`pivot_root`] では常に真。
+    /// rootfs の自己 bind に `nodev` を足し、`ST_NODEV` を事後検証済みか（SEC-1・REPAIR-4）。
+    /// rootful・rootless を問わず常に付与する（オーナー判断）ため、成功した [`pivot_root`] では常に真。
     /// 付与済みであることの証跡として呼び出し側が記録・照合できるよう残す。
     pub rootfs_nodev: bool,
 }
@@ -132,7 +128,7 @@ pub struct PivotReport {
 /// 6. bind 前に得た fd は下層の dentry を指すため、保持した親 fd から同じ名前で開き直し、bind で
 ///    できた新しい mount top を得る（マウント ID が変わったこと、開き直した fd が bind 対象と同じ
 ///    `(st_dev, st_ino)` であること、新マウントの親が bind 元のマウントであることを確認する）
-/// 7. mount top に `nodev` を足し、`ST_NODEV` を事後検証する（#1676。rootful・rootless とも）
+/// 7. mount top に `nodev` を足し、`ST_NODEV` を事後検証する（rootful・rootless とも）
 /// 8. bind が複製した rootfs 配下の既存マウントが 1 つでもあれば拒否する（`RootfsHasSubmounts`）
 /// 9. 新しい mount top 起点で `proc` を開き直し、procfs をマウントする
 pub fn prepare_rootfs(
@@ -205,8 +201,8 @@ fn prepare_rootfs_verified(rootfs: &Path) -> Result<PreparedRootfs, ExecError> {
         rootfs,
     )?;
 
-    // 初回の `MS_BIND` はフラグを無視するため、検証済みの mount top の fd へ `nodev` を足す（#1676・SEC-1）。
-    // rootful・rootless を問わず常に掛ける（オーナー判断 2026-10-10）。`/dev` の tmpfs を載せる前に済ませる。
+    // 初回の `MS_BIND` はフラグを無視するため、検証済みの mount top の fd へ `nodev` を足す（SEC-1）。
+    // rootful・rootless を問わず常に掛ける（オーナー判断）。`/dev` の tmpfs を載せる前に済ませる。
     // submount は下で拒否するので mount top 1 枚で rootfs 全体を覆う。失敗（`EPERM`・`ENOSYS` 等）は縮退しない。
     nodev_syscall(new_root.as_fd())
         .map_err(|e| ExecError::from_sys(e, STAGE, "mount_setattr(MOUNT_ATTR_NODEV)"))?;
@@ -661,7 +657,7 @@ mod tests {
     }
 
     /// shared propagation の判定を `shared` に固定して `prepare_rootfs_verified` を呼ぶ。差し込み値は
-    /// ガードの drop で戻すため、中で panic しても後続テストへ残らない（#1690 第 2 回監査 P3-7・REPAIR-12）。
+    /// ガードの drop で戻すため、中で panic しても後続テストへ残らない（REPAIR-12）。
     /// 同じ理由で、呼び出し前に [`DRY_RUN_NODEV_FAIL`] へ注入した失敗も戻ってから返る。
     fn prepare_with_shared(rootfs: &Path, shared: bool) -> Result<PreparedRootfs, ExecError> {
         with_dry_run_overrides(shared, || prepare_rootfs_verified(rootfs))
@@ -676,7 +672,7 @@ mod tests {
     }
 
     /// [`DRY_RUN_NODEV_FAIL`] をスコープの終わりに（panic で巻き戻る場合も）`None` へ戻すガード
-    /// （#1690 第 2 回監査 P3-7 の自己監査。注入した失敗が消費されずに残る経路を塞ぐ。REPAIR-12）。
+    /// （注入した失敗が消費されずに残る経路を塞ぐ。REPAIR-12）。
     struct NodevFailReset;
 
     impl Drop for NodevFailReset {
@@ -685,7 +681,7 @@ mod tests {
         }
     }
 
-    /// REPAIR-12・SEC-1（#1690 第 2 回監査 P3-7・#1676）: `prepare_with_shared` と同じ `with_dry_run_overrides` の
+    /// REPAIR-12・SEC-1: `prepare_with_shared` と同じ `with_dry_run_overrides` の
     /// 中で panic しても、shared の差し込み値と注入した nodev の失敗はどちらも `None` へ戻る。
     #[test]
     fn repair12_dry_run_overrides_are_cleared_on_panic() {
@@ -737,7 +733,7 @@ mod tests {
         (binds, mounts, switches)
     }
 
-    /// テスト用の一時ディレクトリ。`.0` は guard と同じパスで、削除は guard の drop が行う（#1298）。
+    /// テスト用の一時ディレクトリ。`.0` は guard と同じパスで、削除は guard の drop が行う。
     struct Tmp(
         PathBuf,
         #[allow(dead_code)] crate::test_support::TestTempDir,
@@ -839,9 +835,9 @@ mod tests {
         assert_eq!(take_dry_runs(), (vec![], vec![], 0));
     }
 
-    /// CORE-1・SEC-1（#1676）: 有効な rootfs は（shared でなければ）dry-run の bind と procfs マウントまで進む。
+    /// CORE-1・SEC-1: 有効な rootfs は（shared でなければ）dry-run の bind と procfs マウントまで進む。
     /// 順序は bind -> nodev -> procfs で、nodev はちょうど 1 回・mount top の fd 起点・固定値（rootful・rootless の
-    /// 区別なく常に掛ける。オーナー判断 2026-10-10）。shared の判定は差し込み点で固定し、実行環境の propagation に
+    /// 区別なく常に掛ける。オーナー判断）。shared の判定は差し込み点で固定し、実行環境の propagation に
     /// 依らず必ずこの分岐を照合する。
     #[test]
     fn core1_prepare_rootfs_reaches_dry_run_mounts() {
@@ -865,7 +861,7 @@ mod tests {
         assert_eq!(switches, 0);
     }
 
-    /// CORE-1・SEC-1（#1676）: shared propagation 上の rootfs は違反記録付きで拒否し、bind・nodev・procfs の
+    /// CORE-1・SEC-1: shared propagation 上の rootfs は違反記録付きで拒否し、bind・nodev・procfs の
     /// いずれも呼ばない（副作用の前に止まる）。
     #[test]
     fn core1_prepare_rootfs_rejects_shared_before_nodev() {
@@ -889,9 +885,9 @@ mod tests {
         assert_eq!(take_nodev_calls().len(), 0);
     }
 
-    /// SEC-1（#1676）: nodev 付与の失敗は縮退せず拒否し、procfs へ進まない。`ENOSYS`（`Unsupported`）は
+    /// SEC-1: nodev 付与の失敗は縮退せず拒否し、procfs へ進まない。`ENOSYS`（`Unsupported`）は
     /// `Unimplemented`、rootless で起こり得る `EPERM` は `PermissionDenied`（`mount(2)` へ縮退せず、nodev なしでも
-    /// 進まない。オーナー判断 2026-10-10 の fail-closed）。bind は済んでいる（プロセスごと破棄する契約）。
+    /// 進まない。オーナー判断の fail-closed）。bind は済んでいる（プロセスごと破棄する契約）。
     #[test]
     fn core1_prepare_rootfs_nodev_failure_is_fail_closed() {
         const EPERM: i32 = 1;
@@ -934,7 +930,7 @@ mod tests {
         }
     }
 
-    /// SEC-1（#1676）: 事後検証は `ST_NODEV` と `ST_VALID` の両方を要求する。
+    /// SEC-1: 事後検証は `ST_NODEV` と `ST_VALID` の両方を要求する。
     #[test]
     fn core1_sec1_check_rootfs_is_nodev() {
         assert!(check_rootfs_is_nodev(sys::MountFlags::from_bits(0x20 | 0x4)).is_ok());

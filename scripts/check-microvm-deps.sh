@@ -9,7 +9,7 @@
 #             治具を移動・削除するときは、ここの既定の対象もレビューつきで更新すること。
 #   --manifest-path: 指定した Cargo.toml だけを検査する（複数可）。
 #   --list: 禁止クレート名を 1 行 1 件で出す（cargo は呼ばない。deny.toml [bans] との機械照合用で、
-#           リストの二重管理を防ぐ。照合は `make deny-bans-fail-closed-selftest`。TASK-73.2・#686）。
+#           リストの二重管理を防ぐ。照合は `make deny-bans-fail-closed-selftest`。TASK-73.2）。
 # 終了コード: 0 = 混入なし、1 = 混入または fail-closed、2 = usage。
 #
 # 判定:

@@ -1,232 +1,37 @@
 #!/usr/bin/env bash
-# microVM の実カーネル起動試験用の最小 initrd を作るスクリプト（#3770・MVM-1・TASK-75.5・MS-7）。
+# microVM の実カーネル起動試験用の最小 initrd を作るスクリプト（MVM-1・TASK-75.5・MS-7）。
 #
 # 役割: `/init` 1 個だけの cpio（newc 形式）を作る。`/init` はこのスクリプトが固定のバイト列から組む
-# 約 200 バイトの静的 ELF（x86_64 が既定、`--arch aarch64` で aarch64 #3895）で、固定文字列を fd 1（/dev/console）へ書いてから
-# `reboot(LINUX_REBOOT_CMD_RESTART)` を呼ぶ。busybox 等の GPL ユーザーランド・C コンパイラ・
+# 約 200 バイトの静的 ELF（x86_64 が既定、`--arch aarch64` で aarch64）で、固定文字列を fd 1（/dev/console）へ
+# 書いてから `reboot(LINUX_REBOOT_CMD_RESTART)` を呼ぶ。busybox 等の GPL ユーザーランド・C コンパイラ・
 # ネットワークは使わない（#362 と同じ方針）。呼び出し元は Makefile の `microvm-test-initrd-build`、
 # 自己テスト（scripts/build-microvm-test-initrd-selftest.sh）、AGENTS.md の手順、および実カーネルの
 # 起動完走試験（#3771）の入力。カーネルは利用者が用意する（Kconfig の最小要件は AGENTS.md）。
+# 各 variant の機械語の構成は対応する分岐の直前、reboot の経路は emit_reboot_tail の直前のコメントに書く。
 #
 # 既存の scripts/build-guest-initrd.sh（macOS ゲスト用・aarch64・外部 init を検査して梱包・MAC-1）とは
 # 別スクリプトにした。アーキ・init の出どころ・用途が違い、汎用化すると MAC-1 側の契約と自己テストへ
 # 波及するため（REPAIR-1）。newc の書き出し（pad4・newc_header）は同じ方式を写した複製で、片方を
 # 直したらもう片方も確認すること。
 #
-# /init の機械語（x86_64。ファイル先頭から ELF ヘッダ 64 + program header 56 = 120 = 0x78 バイトの後に続く。
-# 表のオフセットはコード先頭から）:
-#    0: b8 01 00 00 00            mov eax, 1        ; write
-#    5: bf 01 00 00 00            mov edi, 1        ; fd 1 = /dev/console
-#   10: 48 8d 35 21 00 00 00      lea rsi, [rip+33] ; 次の命令は 17、メッセージは 50
-#   17: ba <len> 00 00 00         mov edx, len
-#   22: 0f 05                     syscall
-#   24: b8 a9 00 00 00            mov eax, 169      ; reboot
-#   29: bf ad de e1 fe            mov edi, 0xfee1dead (LINUX_REBOOT_MAGIC1)
-#   34: be 69 19 12 28            mov esi, 0x28121969 (LINUX_REBOOT_MAGIC2)
-#   39: ba 67 45 23 01            mov edx, 0x01234567 (LINUX_REBOOT_CMD_RESTART)
-#   44: 0f 05                     syscall
-#   46: f3 90                     pause             ; reboot が戻ったら終了せず回り続ける
-#   48: eb fc                     jmp 46            ;（PID 1 の exit は kernel panic になる。止めるのは #3771 の期限つき stop）
-#   50: メッセージ（改行つき 32 バイト）
-#
-# /init の機械語（aarch64。#3895。ELF ヘッダは x86_64 と同じ並びで e_machine だけ 183。
-# コードは code_off 120 から 60 バイト、メッセージが 180 から 32 バイト、計 212 バイト。
-# ファイルに書くのはバイト列の順（ワードの表記ではない）。表のオフセットはコード先頭から）:
-#    0: 20 00 80 d2   movz x0, #1          ; fd 1 = /dev/console
-#    4: c1 01 00 10   adr  x1, +56         ; メッセージ（オフセット 60）
-#    8: 02 04 80 d2   movz x2, #32         ; len
-#   12: 08 08 80 d2   movz x8, #64         ; write
-#   16: 01 00 00 d4   svc  #0
-#   20: a0 d5 9b 52   movz w0, #0xdead
-#   24: 20 dc bf 72   movk w0, #0xfee1, lsl #16   ; LINUX_REBOOT_MAGIC1 = 0xfee1dead
-#   28: 21 2d 83 52   movz w1, #0x1969
-#   32: 41 02 a5 72   movk w1, #0x2812, lsl #16   ; LINUX_REBOOT_MAGIC2 = 0x28121969
-#   36: e2 ac 88 52   movz w2, #0x4567
-#   40: 62 24 a0 72   movk w2, #0x0123, lsl #16   ; LINUX_REBOOT_CMD_RESTART = 0x01234567
-#   44: c8 11 80 d2   movz x8, #142       ; reboot
-#   48: 01 00 00 d4   svc  #0
-#   52: 3f 20 03 d5   yield               ; reboot が戻ったら終了せず回り続ける（PID 1 の exit は panic）
-#   56: ff ff ff 17   b    -4             ; オフセット 52 へ（x86_64 の pause; jmp の対応物。wfi には替えない）
-#   60: メッセージ（x86_64 と同じ変数 init_message。改行つき 32 バイト。長さは movz x2 に焼き込み）
-# p_vaddr 0x400000 は 64 KiB でも割り切れるので、64 KiB ページの arm64 カーネルでも
-# p_vaddr ≡ p_offset (mod PAGE_SIZE) を満たす。p_align は 4096 のまま。
-# aarch64 の RESTART の経路（ソース読解の予定。実カーネルでの確認は未実施で、版を固定した file:function の
-# 照合は未確認）: reboot syscall（kernel/reboot.c）→ kernel_restart → machine_restart
-# （arch/arm64/kernel/process.c）→ do_kernel_restart の restart handler → PSCI の psci_sys_reset
-# （drivers/firmware/psci/psci.c。PSCI SYSTEM_RESET を HVC/SMC で呼ぶ）→ KVM の kvm_psci_system_reset
-# （arch/arm64/kvm/psci.c）→ KVM_SYSTEM_EVENT_RESET → run->exit_reason = KVM_EXIT_SYSTEM_EVENT で VMM へ戻る。
-# 前提: (a) vCPU で PSCI 0.2 以上（KVM_ARM_VCPU_PSCI_0_2）が有効なときだけ成り立つ。PSCI が無いと
-# restart handler が無く machine_restart は止まる。有効化と KVM_EXIT_SYSTEM_EVENT の停止理由への分類は #3896 の担当。
-# (b) reboot_mode が既定（cold）なら SYSTEM_RESET。warm で SYSTEM_RESET2 を持つ場合は RESET2 になりうる（未確認）。
-# (c) arm64 には x86 の `reboot=t` に当たるものが無く、上の x86_64 の cmdline の説明は流用しない。
-# aarch64 の結合試験と cmdline は crates/microvm/tests/kernel_boot.rs の arm64 モジュール（#3897）が持つ。
-#
-# POWER_OFF ではなく RESTART を使う理由: ACPI の無い x86 では POWER_OFF が止まらず PID 1 が終わって panic する。
-# cmdline の `reboot=t` と組み合わせると triple fault になり、KVM_EXIT_SHUTDOWN から
-# StopReason::GuestShutdown に決定的につながる（crates/microvm/src/microvm.rs の classify_run）。
-#
-# variant `block-read`（#3889・MVM-1・REPAIR-12）: virtio-blk の読み出しをゲスト側から照合する版。
-# /dev に devtmpfs をマウントして `/dev/vda` の先頭 512 バイトを読み、先頭 32 バイトが sentinel と
-# 一致したときだけ一致メッセージを、それ以外（open・read の失敗、短い読み、不一致）は不一致メッセージを
-# fd 1 へ書いてから reboot する。virtio-blk の major 番号は固定せず devtmpfs 経由で開く。
-# 機械語（x86_64。ELF ヘッダ・program header は既定の版と同じ 120 バイト。表のオフセットはコード先頭から。
-# 全体は 120 + 328 = 448 バイト。GNU as で組んだ逆アセンブルと一致することを確認済み）:
-#    0: b8 53 00 00 00            mov eax, 83         ; mkdir
-#    5: 48 8d 3d ab 00 00 00      lea rdi, [rip+0xab] ; "/dev"（0xb7）
-#   12: be ed 01 00 00            mov esi, 0755
-#   17: 0f 05                     syscall             ; 戻り値は見ない（組み込み initramfs が /dev を持てば EEXIST）
-#   19: b8 a5 00 00 00            mov eax, 165        ; mount
-#   24: 48 8d 3d 9d 00 00 00      lea rdi, [rip+0x9d] ; source = "devtmpfs"（0xbc）
-#   31: 48 8d 35 91 00 00 00      lea rsi, [rip+0x91] ; target = "/dev"
-#   38: 48 89 fa                  mov rdx, rdi        ; fstype = "devtmpfs"
-#   41: 45 31 d2                  xor r10d, r10d      ; flags 0
-#   44: 45 31 c0                  xor r8d, r8d        ; data NULL
-#   47: 0f 05                     syscall             ; 戻り値は見ない（EBUSY 等でも次の open の成否で判定する）
-#   49: b8 02 00 00 00            mov eax, 2          ; open
-#   54: 48 8d 3d 88 00 00 00      lea rdi, [rip+0x88] ; "/dev/vda"（0xc5）
-#   61: 31 f6                     xor esi, esi        ; O_RDONLY
-#   63: 0f 05                     syscall
-#   65: 48 85 c0                  test rax, rax
-#   68: 78 3f                     js 133              ; open 失敗 → fail
-#   70: 48 81 ec 00 02 00 00      sub rsp, 512        ; 読み込み先はスタック（PT_LOAD は R+X のため）
-#   77: 89 c7                     mov edi, eax        ; fd
-#   79: 31 c0                     xor eax, eax        ; read
-#   81: 48 89 e6                  mov rsi, rsp
-#   84: ba 00 02 00 00            mov edx, 512
-#   89: 0f 05                     syscall
-#   91: 48 3d 00 02 00 00         cmp rax, 512
-#   97: 75 22                     jne 133             ; 短い読み・失敗 → fail
-#   99: 48 8d 3d 64 00 00 00      lea rdi, [rip+0x64] ; sentinel（0xce）
-#  106: 48 89 e6                  mov rsi, rsp
-#  109: b9 20 00 00 00            mov ecx, 32         ; sentinel の長さ
-#  114: fc                        cld
-#  115: f3 a6                     repe cmpsb
-#  117: 75 0e                     jne 133             ; 不一致 → fail
-#  119: 48 8d 35 70 00 00 00      lea rsi, [rip+0x70] ; 一致メッセージ（0xee）
-#  126: ba 2a 00 00 00            mov edx, 42
-#  131: eb 0c                     jmp 145
-#  133: 48 8d 35 8c 00 00 00      lea rsi, [rip+0x8c] ; fail: 不一致メッセージ（0x118）
-#  140: ba 30 00 00 00            mov edx, 48
-#  145: b8 01 00 00 00            mov eax, 1          ; write
-#  150: bf 01 00 00 00            mov edi, 1          ; fd 1（/dev を覆う前にカーネルが開いた /dev/console）
-#  155: 0f 05                     syscall
-#  157: b8 a9 00 00 00            mov eax, 169        ; reboot（既定の版と同じ並び）
-#  162: bf ad de e1 fe            mov edi, 0xfee1dead
-#  167: be 69 19 12 28            mov esi, 0x28121969
-#  172: ba 67 45 23 01            mov edx, 0x01234567
-#  177: 0f 05                     syscall
-#  179: f3 90                     pause
-#  181: eb fc                     jmp 179
-#  183: データ: "/dev\0"(5) "devtmpfs\0"(9) "/dev/vda\0"(9) sentinel(32) 一致メッセージ+改行(42) 不一致メッセージ+改行(48)
-# sentinel は先頭 32 バイトだけを比べる。試験側（crates/microvm/tests/kernel_boot.rs）が backend の offset 0 に置く。
-# 510〜511 に 0x55AA を置かないので MBR とは解釈されない。
-#
-# 機械語（aarch64。#3947。全体は 120 + 224 + 145 = 489 バイト。llvm-mc で組んで llvm-objdump の逆アセンブルと
-# 一致することを確認済み。ワードはリトルエンディアンの順でファイルへ書く。x86_64 との違い: mkdir・open が
-# 無いので mkdirat(34)・openat(56) を AT_FDCWD（-100）で呼ぶ。mount 40・read 63・write 64・reboot 142。
-# sp は 16 バイト境界を保つ（sub sp, sp, #512）。sentinel はデータの先頭（ファイルオフセット 344。8 バイト境界）に置き
-# ldp で 16 バイトずつ 2 回比べる）。コードは 120 から 224 バイトで、データは 344 から:
-#   sentinel(32) "/dev\0"(5) "devtmpfs\0"(9) "/dev/vda\0"(9) 一致メッセージ+改行(42) 不一致メッセージ+改行(48)
-# 命令の並びは下の aarch64 の分岐の各 `bytes` 行のコメントを正とする（表の二重管理をしない）。
-#
-# variant `net-tx`（#3894・MVM-1・REPAIR-12）: virtio-net の TX（ゲストからホストへの送信）を照合する版。
-# AF_PACKET の raw socket を開いて `eth0` を IFF_UP にし、固定の Ethernet フレーム（60 バイト）を 1 回 `sendto` する。
-# 戻り値がフレーム長（60）なら成功メッセージ、それ以外（socket・ioctl・sendto の失敗、短い送信）は失敗メッセージを
-# fd 1 へ書いてから reboot する。sendto の成功は qdisc が捨てた場合も 60 を返しうるため、届いた証跡は
-# ホスト側の backend が受けたバイト列の照合（試験側）で取る。`eth0` という名前に依存する（udev が無く `eth%d` のまま）。
-# 送信から marker・reboot の間に待ちを入れない: ホストの TX は QueueNotify の MMIO exit の中で同期に backend へ
-# 届く経路で、ゲストでも sendto が戻る前に dev_queue_xmit が走るため。
-# 構造体: ifreq は 40 バイト（ifr_name[16] の後、+16 に ifr_ifindex / ifr_flags）、sockaddr_ll は 20 バイト
-# （family 2・protocol 2〔network byte order〕・ifindex 4・残り 12 は 0）。定数: socket=41・ioctl=16・sendto=44、
-# SIOCGIFINDEX=0x8933・SIOCSIFFLAGS=0x8914、AF_PACKET=17・SOCK_RAW=3・IFF_UP=1。
-# IFF_UP だけを渡すので IFF_MULTICAST 等は落ちるが、送信には影響しない（意図した単純化）。
-# 機械語（x86_64。ELF ヘッダ・program header は既定の版と同じ 120 バイト。表のオフセットはコード先頭から。
-# 全体は 120 + 239 + 132 = 491 バイト。GNU as 2.46 で組んだ逆アセンブルと一致することを確認済み）:
-#    0: mov eax,41 ; mov edi,17 ; mov esi,3 ; xor edx,edx ; syscall   ; socket(AF_PACKET, SOCK_RAW, 0)
-#   19: test rax,rax ; js fail（near）; mov r12d,eax                   ; fd を r12d へ
-#   31: sub rsp,64 ; mov rdi,rsp ; xor eax,eax ; mov ecx,64 ; cld ; rep stosb  ; 作業域（スタック）を 0 埋め
-#   48: mov dword [rsp],0x30687465                                       ; "eth0"
-#   55: mov eax,16 ; mov edi,r12d ; mov esi,0x8933 ; mov rdx,rsp ; syscall ; SIOCGIFINDEX
-#   73: test rax,rax ; js fail ; mov r13d,[rsp+16]                       ; ifindex を r13d へ
-#   83: mov dword [rsp+16],1                                             ; ifr_flags = IFF_UP
-#   91: mov eax,16 ; mov edi,r12d ; mov esi,0x8914 ; mov rdx,rsp ; syscall ; SIOCSIFFLAGS
-#  109: test rax,rax ; js fail
-#  114: mov word [rsp+40],17 ; mov word [rsp+42],0xb588 ; mov [rsp+44],r13d ; sockaddr_ll
-#  133: mov eax,44 ; mov edi,r12d ; lea rsi,[rip+0x5b] ; mov edx,60 ; xor r10d,r10d ; lea r8,[rsp+40] ; mov r9d,20 ; syscall
-#  169: cmp rax,60 ; jne fail ; lea rsi,[rip+0x75]（成功）; mov edx,34 ; jmp write
-#  189: fail: lea rsi,[rip+0x89] ; mov edx,38
-#  201: write: mov eax,1 ; mov edi,1 ; syscall
-#  213: reboot の末尾（既定の版と同じ並び）、235: pause ; jmp 235
-#  239: データ: フレーム(60) 成功メッセージ+改行(34) 失敗メッセージ+改行(38)
-#
-# variant `net-rx`（#3919・MVM-1・REPAIR-12）: virtio-net の RX（ホストからゲストへの受信）を照合する版。
-# AF_PACKET の raw socket（protocol は htons(0x88B6)）を開き、`eth0` を IFF_UP にして、SO_RCVTIMEO（5 秒）を設定し、
-# `recvfrom` で受ける。受けたフレームが固定の 60 バイトと完全一致なら成功メッセージ、期限切れ・syscall の失敗・
-# 不一致が 16 回続いたときは失敗メッセージを fd 1 へ書いてから reboot する。ホスト側は backend に積んだフレームを
-# 受信ポーラー（NetRxPoller）が DRIVER_OK の後に渡す（試験側 kernel_boot.rs）。`eth0` という名前に依存する。
-# 待ちの上限（REPAIR-5）: 期限切れ（EAGAIN）は 1 回で失敗にする。ループ回数が数えるのは、EtherType は一致したが
-# 内容が違うフレームだけ。期限切れでも続けると 16 x 5 秒で試験の期限（60 秒）を超え、陰性対照が毎回落ちるため。
-# bind はしない（protocol の指定で EtherType は絞られ、SIOCGIFINDEX は不要）。宛先 MAC は eth0 の MAC（kernel_boot.rs の
-# NET_MAC）なので PACKET_HOST で届く。構造体: ifreq は 40 バイト（+16 に ifr_flags）、timeval は 16 バイト。
-# 定数: socket=41・ioctl=16・setsockopt=54・recvfrom=45、SIOCSIFFLAGS=0x8914、SOL_SOCKET=1・SO_RCVTIMEO=20。
-# 作業域（スタック 192 バイト）: [0..40) ifreq / [48..64) timeval / [64..192) 受信バッファ 128（先頭 64 バイトを 0 埋め）。
-# 機械語（x86_64。ELF ヘッダ・program header は既定の版と同じ 120 バイト。全体は 120 + 272 + 132 = 524 バイト。
-# GNU as で組んだ逆アセンブルと一致することを確認済み。表のオフセットはコード先頭から）:
-#    0: socket(17, 3, 0xb688) ; test ; js fail（near）; mov r12d,eax
-#   34: sub rsp,192 ; rep stosb（64 バイト 0 埋め）; "eth0" ; ifr_flags = 1 ; ioctl(SIOCSIFFLAGS) ; js fail
-#   92: tv_sec = 5 ; setsockopt(fd, 1, 20, rsp+48, 16) ; js fail ; r14d = 16
-#  142: recv: recvfrom(fd, rsp+64, 128, 0, 0, 0) ; js fail ; cmp rax,60 ; jne next ; repe cmpsb（frame）; je ok
-#  203: next: dec r14d ; jnz recv ; 208: fail（lea rsi,failmsg ; edx=38）; 222: ok（edx=34）; 234: write
-#  246: reboot の末尾（既定の版と同じ並び）、268: pause ; jmp 268
-#  272: データ: フレーム(60) 成功メッセージ+改行(34) 失敗メッセージ+改行(38)
-#
-# aarch64 の net-tx・net-rx（#3966・MVM-1・REPAIR-12）: 上の x86_64 と同じ意味論を AArch64 の命令で組んだ版。
-# syscall 番号は asm-generic: socket=198・ioctl=29・sendto=206・recvfrom=207・setsockopt=208・write=64・reboot=142。
-# 負の戻り値は `tbnz x0, #63` で判定する（block-read と同じ）。fd は x19、スタックの作業域は sp を 16 バイト境界に保つ
-# （net-tx は 64 バイト、net-rx は 192 バイトで配置は x86_64 と同じ）。`eth0` は movz/movk で w9 に作って書く。
-# net-rx の受信フレームの比較は 1 バイトずつのループ（ldrb x2 / cmp / subs）で、不一致や長さ違いは 16 回まで数える。
-# 期限切れ（EAGAIN）は 1 回で失敗、bind はしない、送信から marker・reboot の間に待ちを入れない点も x86_64 と同じ。
-# 命令の並びは下の各 `bytes` 行のコメントを正とする（表の二重管理をしない）。ファイル全体は
-#   net-tx: 120 + コード 252 + データ 132 = 504 バイト / net-rx: 120 + コード 300 + データ 132 = 552 バイト
-# データ（フレーム 60・成功+改行 34・失敗+改行 38）はコード直後（net-tx はオフセット 372、net-rx は 420）に続く。
-# llvm-mc（aarch64-linux-gnu）で組み、llvm-objdump の逆アセンブルとコード部のバイト列の一致を確認済み。
-# aarch64 の実カーネルでの確認は Agent は未実施（#3781・人間担当）。
-#
-# variant `serial-echo`（#3987・MVM-5・MVM-1・REPAIR-12。aarch64 専用）: HVF の実 Linux ゲストで UART の送受信を照合する版。
-# syslog(CONSOLE_OFF) で printk を止め（非同期の printk が行の途中へ割り込むのを防ぐ）、/proc と /dev（devtmpfs）を mount して
-# `/dev/ttyS0` を開き、`/proc/interrupts` を出力 → 送信 FIFO（16 バイト）の 10 倍の 160 バイトの行を書いて tcdrain
-# （THRE 割り込みが進まなければここで止まり ready が出ない）→ ready → ppoll（5 秒）+ read で受けた行へ固定の接頭辞を付けて書き戻す
-# ことを 4 回 → `/proc/interrupts` を再出力 → ok → tcdrain → reboot。期限切れは rx timeout、syscall の失敗は failed の
-# メッセージを fd 1 へ書く（REPAIR-5）。tty は canonical + ECHO のままで、ホストは改行で終わる行を push する。
-# 全体は 120 + コード 604 + データ 405 = 1129 バイト。命令の並びは serial-echo の分岐の各 `bytes` 行のコメントを正とする。
-# llvm-mc（aarch64-linux-gnu）で組み、llvm-objdump の逆アセンブルと一致を確認済み。実カーネルでの確認は Agent は未実施（#3988・人間担当）。
-#
-# variant `meminfo`（#4107・MVM-1・REPAIR-12。x86_64 専用）: 4 GiB 超の RAM でゲストが高位領域を使えているかを
-# `/proc/meminfo` の MemTotal から照合するための版。syslog(CONSOLE_OFF) で printk を止め（`/proc/meminfo` の行の途中へ
-# 割り込ませない）、/proc を mount して `/proc/meminfo` を 1 回 read（4096 バイト。meminfo は約 1.5 KB で MemTotal は先頭行）し、
-# 読めた分をそのまま fd 1 へ書いてから、前後に改行を付けた ok メッセージ（失敗は failed メッセージ）を書いて reboot する。
-# 数値の解析はゲスト側ではせず、ホスト側（tests/support/guest_boot.rs の parse_mem_total_kb）が行う。
-# 機械語（x86_64。全体は 120 + コード 194 + データ 101 = 415 バイト。GNU as で組んだ逆アセンブルと一致することを確認済み。
-# 初版。表のオフセットはコード先頭から）:
-#    0: syslog(6,0,0) ; 16: mkdir("/proc",0555)（戻り値は見ない）; 35: mount("proc","/proc","proc",0,0)（同）
-#   65: open("/proc/meminfo",O_RDONLY) ; js fail ; 86: sub rsp,4096 ; read(fd,rsp,4096) ; jle fail
-#  112: write(1,rsp,n) ; 130: lea rsi,okmsg ; edx=36 ; jmp write ; 144: fail: lea rsi,failmsg ; edx=40
-#  156: write: write(1,rsi,edx) ; 168: reboot の末尾（既定の版と同じ並び）; 190: pause ; jmp 190
-#  194: データ: "/proc\0"(6) "proc\0"(5) "/proc/meminfo\0"(14) 成功メッセージ(前後の改行込み 36) 失敗メッセージ(同 40)
-#
 # 使い方:
-#   build-microvm-test-initrd.sh [--variant default|block-read|net-tx|net-rx|serial-echo|meminfo] [--arch x86_64|aarch64] [--output-dir <dir>] [--compress none|gzip] [--pack-timeout S]
-#   各引数は同名の環境変数（MICROVM_TEST_INITRD_VARIANT・MICROVM_TEST_INITRD_ARCH・MICROVM_TEST_INITRD_OUTPUT_DIR・MICROVM_TEST_INITRD_COMPRESS）でも渡せる。CLI が優先。
-#   --variant       default（既定。固定文字列を書いて reboot するだけの版）・block-read・net-tx・net-rx（上記。block-read は aarch64 も #3947、net-tx・net-rx の aarch64 版は #3966）・serial-echo（aarch64 専用。#3987）・meminfo（x86_64 専用。#4107）
-#   --arch          x86_64（既定）または aarch64（#3895。別名は受けない。aarch64 は meminfo を除く全 variant。出力先の既定は target/microvm-test-initrd/aarch64-block-read 等）
-#   --output-dir    既定: <repo>/target/microvm-test-initrd/<arch>（block-read は x86_64-block-read、net-tx は x86_64-net-tx、net-rx は x86_64-net-rx、serial-echo は aarch64-serial-echo）（存在しない新規ディレクトリのみ。既存は拒否）
+#   build-microvm-test-initrd.sh [--variant default|block-read|net-tx|net-rx|serial-echo|meminfo] [--arch x86_64|aarch64]
+#                                [--output-dir <dir>] [--compress none|gzip] [--pack-timeout S]
+#   各引数は同名の環境変数（MICROVM_TEST_INITRD_VARIANT・MICROVM_TEST_INITRD_ARCH・MICROVM_TEST_INITRD_OUTPUT_DIR・
+#   MICROVM_TEST_INITRD_COMPRESS）でも渡せる。CLI が優先。
+#   --variant       default（既定。固定文字列を書いて reboot するだけの版）・block-read・net-tx・net-rx（以上は両アーキ）・
+#                   serial-echo（aarch64 専用）・meminfo（x86_64 専用）
+#   --arch          x86_64（既定）または aarch64（別名は受けない。aarch64 は meminfo を除く全 variant。
+#                   出力先の既定は target/microvm-test-initrd/aarch64-block-read 等）
+#   --output-dir    既定: <repo>/target/microvm-test-initrd/<arch>（block-read は x86_64-block-read、net-tx は x86_64-net-tx、
+#                   net-rx は x86_64-net-rx、serial-echo は aarch64-serial-echo）（存在しない新規ディレクトリのみ。既存は拒否）
 #   --compress      none（既定。initrd.cpio）または gzip（initrd.cpio.gz。カーネルは CONFIG_RD_GZIP=y が要る）
 #   --pack-timeout  gzip の上限秒（既定 60。1〜600。REPAIR-5）
 #
 # 安全性: root・sudo・ネットワークを使わない。外部入力のファイルは無い。出力先は不可分に `mkdir -m 0700` で
 # 作り、既存（空・symlink を含む）は上書きせず拒否する。出力先の祖先が他者に書き換え可能なら拒否する
 # （build-guest-initrd.sh の検査を簡略化して写した）。生成した ELF はホストでは実行しない。
-# 範囲: x86_64 と aarch64 の生成。aarch64 の microVM ブートの結合試験は kernel_boot.rs の arm64 モジュール（#3897。シリアルの MMIO は #3898 で結線済み）。
+# 範囲: x86_64 と aarch64 の生成。aarch64 の結合試験は kernel_boot.rs の arm64 モジュールが持つ。
 # 実カーネルでの起動は未確認（Agent は実行していない）で、実機での確認は #3781（人間担当）。
 #
 # 終了コード: 0 成功（stdout に initrd の絶対パスを 1 行）/ 1 内部エラー・gzip 失敗 / 2 引数・環境・出力先不正、
@@ -315,11 +120,11 @@ case "$variant" in
     default | block-read | net-tx | net-rx | serial-echo | meminfo) ;;
     *) err_code bad-argument "--variant must be default, block-read, net-tx, net-rx, serial-echo or meminfo"; usage; exit 2 ;;
 esac
-# serial-echo は aarch64 だけ（x86 の push_input は kvm_device.rs 側が見る。#3987）
+# serial-echo は aarch64 だけ（x86 の push_input は kvm_device.rs 側が見る）
 if [ "$variant" = "serial-echo" ] && [ "$arch" != "aarch64" ]; then
     err_code bad-argument "--variant serial-echo is only available with --arch aarch64"; usage; exit 2
 fi
-# meminfo は x86_64 だけ（aarch64 の RAM 配置は MMIO hole をまたがない。#4107）
+# meminfo は x86_64 だけ（aarch64 の RAM 配置は MMIO hole をまたがない）
 if [ "$variant" = "meminfo" ] && [ "$arch" != "x86_64" ]; then
     err_code bad-argument "--variant meminfo is only available with --arch x86_64"; usage; exit 2
 fi
@@ -496,7 +301,9 @@ else
 fi
 elf_file="$work_dir/init"
 
-# ELF ヘッダ + program header（両 variant 共通。$1=ファイル全体のバイト数）
+# ELF ヘッダ + program header（全 variant・両アーキ共通。$1=ファイル全体のバイト数）
+# p_vaddr 0x400000 は 64 KiB でも割り切れるので、64 KiB ページの arm64 カーネルでも
+# p_vaddr ≡ p_offset (mod PAGE_SIZE) を満たす。p_align は 4096 のまま。
 emit_elf_headers() {
     local total_size="$1"
     # ELF ヘッダ: ident（64-bit・LE・version 1・SysV）
@@ -526,6 +333,19 @@ emit_elf_headers() {
 }
 
 # reboot(RESTART) と停止ループ（両 variant 共通の末尾）
+# POWER_OFF ではなく RESTART を使う理由: ACPI の無い x86 では POWER_OFF が止まらず PID 1 が終わって panic する。
+# cmdline の `reboot=t` と組み合わせると triple fault になり、KVM_EXIT_SHUTDOWN から
+# StopReason::GuestShutdown に決定的につながる（crates/microvm/src/microvm.rs の classify_run）。
+# aarch64 の RESTART の経路（ソース読解の予定。実カーネルでの確認は未実施で、版を固定した file:function の
+# 照合は未確認）: reboot syscall（kernel/reboot.c）→ kernel_restart → machine_restart
+# （arch/arm64/kernel/process.c）→ do_kernel_restart の restart handler → PSCI の psci_sys_reset
+# （drivers/firmware/psci/psci.c。PSCI SYSTEM_RESET を HVC/SMC で呼ぶ）→ KVM の kvm_psci_system_reset
+# （arch/arm64/kvm/psci.c）→ KVM_SYSTEM_EVENT_RESET → run->exit_reason = KVM_EXIT_SYSTEM_EVENT で VMM へ戻る。
+# 前提: (a) vCPU で PSCI 0.2 以上（KVM_ARM_VCPU_PSCI_0_2）が有効なときだけ成り立つ。PSCI が無いと
+# restart handler が無く machine_restart は止まる。有効化と KVM_EXIT_SYSTEM_EVENT の停止理由への分類は #3896 の担当。
+# (b) reboot_mode が既定（cold）なら SYSTEM_RESET。warm で SYSTEM_RESET2 を持つ場合は RESET2 になりうる（未確認）。
+# (c) arm64 には x86 の `reboot=t` に当たるものが無く、上の x86_64 の cmdline の説明は流用しない。
+# aarch64 の結合試験と cmdline は crates/microvm/tests/kernel_boot.rs の arm64 モジュールが持つ。
 emit_reboot_tail() {
     bytes b8; le 169 4
     bytes bf; le $((0xfee1dead)) 4
@@ -536,6 +356,25 @@ emit_reboot_tail() {
 }
 
 if [ "$variant" = "net-rx" ]; then
+    # variant `net-rx`（MVM-1・REPAIR-12）: virtio-net の RX（ホストからゲストへの受信）を照合する版。
+    # AF_PACKET の raw socket（protocol は htons(0x88B6)）を開き、`eth0` を IFF_UP にして、SO_RCVTIMEO（5 秒）を設定し、
+    # `recvfrom` で受ける。受けたフレームが固定の 60 バイトと完全一致なら成功メッセージ、期限切れ・
+    # syscall の失敗・不一致が 16 回続いたときは失敗メッセージを fd 1 へ書いてから reboot する。ホスト側は
+    # backend に積んだフレームを受信ポーラー（NetRxPoller）が DRIVER_OK の後に渡す（試験側 kernel_boot.rs）。
+    # `eth0` という名前に依存する。
+    # 待ちの上限（REPAIR-5）: 期限切れ（EAGAIN）は 1 回で失敗にする。ループ回数が数えるのは、
+    # EtherType は一致したが内容が違うフレームだけ。期限切れでも続けると 16 x 5 秒で試験の期限
+    # （60 秒）を超え、陰性対照が毎回落ちるため。
+    # bind はしない（protocol の指定で EtherType は絞られ、SIOCGIFINDEX は不要）。宛先 MAC は eth0 の MAC（kernel_boot.rs の
+    # NET_MAC）なので PACKET_HOST で届く。構造体: ifreq は 40 バイト（+16 に ifr_flags）、timeval は 16 バイト。定数:
+    # socket=41・ioctl=16・setsockopt=54・recvfrom=45、SIOCSIFFLAGS=0x8914、SOL_SOCKET=1・SO_RCVTIMEO=20。
+    # 作業域（スタック 192 バイト）: [0..40) ifreq / [48..64) timeval / [64..192) 受信バッファ 128（先頭 64 バイトを 0 埋め）。
+    # 全体は x86_64 が 120 + 272 + 132 = 524 バイト（GNU as で組んだ逆アセンブルと一致を確認済み）、
+    # aarch64 が 120 + 300 + 132 = 552 バイト（llvm-mc で組み、llvm-objdump の逆アセンブルとコード部のバイト列が一致）。
+    # データ（フレーム 60・成功+改行 34・失敗+改行 38）はコード直後に続く（aarch64 はファイルオフセット 420）。
+    # aarch64 は net-tx と同じ作りで、syscall 番号は recvfrom=207・setsockopt=208。受信フレームの比較は
+    # 1 バイトずつのループ（ldrb x2 / cmp / subs）で、不一致や長さ違いは 16 回まで数える。実カーネルでの確認は
+    # Agent は未実施（#3781・人間担当）。命令の並びは各 `bytes` 行の行末コメントを正とする。
     # 機械語に固定された長さ・サイズ・EtherType を文字列定数と突き合わせる（fail-closed）
     if [ "$arch" = "aarch64" ]; then expected_size=552; else expected_size=524; fi
     if [ "${#net_rx_frame_header_hex}" -ne 28 ] || [ "${#net_rx_payload}" -ne 46 ] ||
@@ -548,7 +387,7 @@ if [ "$variant" = "net-rx" ]; then
     {
         emit_elf_headers "$total_size"
         if [ "$arch" = "aarch64" ]; then
-            # コード 300 バイト（先頭コメントの表と同じ並び。llvm-mc で組み、llvm-objdump の逆アセンブルと一致を確認済み。#3966）
+            # コード 300 バイト（llvm-mc で組み、llvm-objdump の逆アセンブルと一致を確認済み）
             bytes 20 02 80 d2  # _start: mov x0,#17
             bytes 61 00 80 d2  # mov x1,#3
             bytes 02 d1 96 d2  # movz x2,#0xb688
@@ -625,7 +464,7 @@ if [ "$variant" = "net-rx" ]; then
             bytes 3f 20 03 d5  # yield
             bytes ff ff ff 17  # b .-4
         else
-            # コード 272 バイト（先頭コメントの表と同じ並び）
+            # コード 272 バイト
             bytes b8; le 41 4                                  # mov eax, 41 (socket)
             bytes bf; le 17 4                                  # mov edi, 17 (AF_PACKET)
             bytes be; le 3 4                                   # mov esi, 3 (SOCK_RAW)
@@ -698,6 +537,16 @@ if [ "$variant" = "net-rx" ]; then
         printf '%s\n' "$net_rx_failed_message"
     } >"$elf_file"
 elif [ "$variant" = "serial-echo" ]; then
+    # variant `serial-echo`（MVM-5・MVM-1・REPAIR-12。aarch64 専用）: HVF の実 Linux ゲストで UART の送受信を照合する版。
+    # syslog(CONSOLE_OFF) で printk を止め（非同期の printk が行の途中へ割り込むのを防ぐ）、/proc と /dev（devtmpfs）を
+    # mount して `/dev/ttyS0` を開き、`/proc/interrupts` を出力 → 送信 FIFO（16 バイト）の 10 倍の
+    # 160 バイトの行を書いて tcdrain（THRE 割り込みが進まなければここで止まり ready が出ない）→ ready → ppoll
+    # （5 秒）+ read で受けた行へ固定の接頭辞を付けて書き戻すことを 4 回 → `/proc/interrupts` を再出力 → ok →
+    # tcdrain → reboot。期限切れは rx timeout、syscall の失敗は failed のメッセージを fd 1 へ書く（REPAIR-5）。tty は
+    # canonical + ECHO のままで、ホストは改行で終わる行を push する。
+    # 全体は 120 + コード 604 + データ 405 = 1129 バイト。llvm-mc（aarch64-linux-gnu）で組み、
+    # llvm-objdump の逆アセンブルと一致を確認済み。実カーネルでの確認は Agent は未実施（#3988・人間担当）。
+    # 命令の並びは各 `bytes` 行の行末コメントを正とする。
     # 機械語に固定された長さ・サイズを文字列定数と突き合わせる（fail-closed。aarch64 だけ。引数の検査で x86_64 は拒否済み）
     expected_size=1129
     if [ "$((${#serial_tx_line} + 1))" -ne 160 ] || [ "$((${#serial_ready_message} + 1))" -ne 37 ] ||
@@ -710,10 +559,7 @@ elif [ "$variant" = "serial-echo" ]; then
     total_size=$expected_size
     {
         emit_elf_headers "$total_size"
-        # コード 604 バイト（llvm-mc で組み、llvm-objdump の逆アセンブルと一致を確認済み。#3987。
-        # 流れ: syslog(CONSOLE_OFF) → /proc・/dev を mount → /dev/ttyS0 を開く → /proc/interrupts を出力 →
-        # 160 バイトの行を書いて tcdrain → ready → ppoll（5 秒）+ read + 接頭辞つきの書き戻しを 4 回 →
-        # /proc/interrupts を再出力 → ok → tcdrain → reboot。x19 = ttyS0 の fd、sp 配下は pollfd 8・timespec 16・buf 4096）
+        # コード 604 バイト（x19 = ttyS0 の fd、sp 配下は pollfd 8・timespec 16・buf 4096）
             bytes c0 00 80 d2  # _start: mov x0, #0x6
             bytes e1 03 1f aa  # mov x1, xzr
             bytes e2 03 1f aa  # mov x2, xzr
@@ -880,6 +726,25 @@ elif [ "$variant" = "serial-echo" ]; then
         printf '%s\n' "$serial_failed_message"
     } >"$elf_file"
 elif [ "$variant" = "net-tx" ]; then
+    # variant `net-tx`（MVM-1・REPAIR-12）: virtio-net の TX（ゲストからホストへの送信）を照合する版。
+    # AF_PACKET の raw socket を開いて `eth0` を IFF_UP にし、固定の Ethernet フレーム（60 バイト）を 1 回 `sendto` する。
+    # 戻り値がフレーム長（60）なら成功メッセージ、それ以外（socket・ioctl・sendto の失敗、
+    # 短い送信）は失敗メッセージを fd 1 へ書いてから reboot する。sendto の成功は qdisc が捨てた場合も
+    # 60 を返しうるため、届いた証跡はホスト側の backend が受けたバイト列の照合（試験側）で取る。
+    # `eth0` という名前に依存する（udev が無く `eth%d` のまま）。
+    # 送信から marker・reboot の間に待ちを入れない: ホストの TX は QueueNotify の MMIO exit の中で同期に
+    # backend へ届く経路で、ゲストでも sendto が戻る前に dev_queue_xmit が走るため。
+    # 構造体: ifreq は 40 バイト（ifr_name[16] の後、+16 に ifr_ifindex / ifr_flags）、sockaddr_ll は 20 バイト（family 2・
+    # protocol 2〔network byte order〕・ifindex 4・残り 12 は 0）。定数: socket=41・ioctl=16・sendto=44、SIOCGIFINDEX=0x8933・
+    # SIOCSIFFLAGS=0x8914、AF_PACKET=17・SOCK_RAW=3・IFF_UP=1。IFF_UP だけを渡すので IFF_MULTICAST 等は落ちるが、
+    # 送信には影響しない（意図した単純化）。
+    # 全体は x86_64 が 120 + 239 + 132 = 491 バイト（GNU as 2.46 で組んだ逆アセンブルと一致を確認済み）、aarch64 が 120 +
+    # 252 + 132 = 504 バイト（llvm-mc で組み、llvm-objdump の逆アセンブルとコード部のバイト列の一致を確認済み）。
+    # データ（フレーム 60・成功+改行 34・失敗+改行 38）はコード直後に続く（aarch64 はファイルオフセット 372）。
+    # aarch64 は同じ意味論を AArch64 の命令で組む。syscall 番号は asm-generic の socket=198・ioctl=29・sendto=206・write=64・
+    # reboot=142。負の戻り値は `tbnz x0, #63` で判定し、fd は x19、スタックの作業域は 64 バイトで sp を
+    # 16 バイト境界に保つ。`eth0` は movz/movk で w9 に作って書く。実カーネルでの確認は Agent は未実施
+    # （#3781・人間担当）。命令の並びは各 `bytes` 行の行末コメントを正とする。
     # 機械語に固定された長さ・サイズ・EtherType を文字列定数と突き合わせる（fail-closed）
     if [ "$arch" = "aarch64" ]; then expected_size=504; else expected_size=491; fi
     if [ "${#net_tx_frame_header_hex}" -ne 28 ] || [ "${#net_tx_payload}" -ne 46 ] ||
@@ -892,7 +757,7 @@ elif [ "$variant" = "net-tx" ]; then
     {
         emit_elf_headers "$total_size"
         if [ "$arch" = "aarch64" ]; then
-            # コード 252 バイト（先頭コメントの表と同じ並び。llvm-mc で組み、llvm-objdump の逆アセンブルと一致を確認済み。#3966）
+            # コード 252 バイト（llvm-mc で組み、llvm-objdump の逆アセンブルと一致を確認済み）
             bytes 20 02 80 d2  # _start: mov x0,#17
             bytes 61 00 80 d2  # mov x1,#3
             bytes 02 00 80 d2  # mov x2,#0
@@ -957,7 +822,7 @@ elif [ "$variant" = "net-tx" ]; then
             bytes 3f 20 03 d5  # yield
             bytes ff ff ff 17  # b .-4
         else
-            # コード 239 バイト（先頭コメントの表と同じ並び）
+            # コード 239 バイト
             bytes b8; le 41 4                                  # mov eax, 41 (socket)
             bytes bf; le 17 4                                  # mov edi, 17 (AF_PACKET)
             bytes be; le 3 4                                   # mov esi, 3 (SOCK_RAW)
@@ -1021,6 +886,14 @@ elif [ "$variant" = "net-tx" ]; then
         printf '%s\n' "$net_tx_failed_message"
     } >"$elf_file"
 elif [ "$variant" = "meminfo" ]; then
+    # variant `meminfo`（MVM-1・REPAIR-12。x86_64 専用）: 4 GiB 超の RAM でゲストが高位領域を使えているかを
+    # `/proc/meminfo` の MemTotal から照合するための版。
+    # syslog(CONSOLE_OFF) で printk を止め（`/proc/meminfo` の行の途中へ割り込ませない）、/proc を mount して
+    # `/proc/meminfo` を 1 回 read（4096 バイト。meminfo は約 1.5 KB で MemTotal は先頭行）し、読めた分をそのまま fd
+    # 1 へ書いてから、前後に改行を付けた ok メッセージ（失敗は failed メッセージ）を書いて reboot する。
+    # 数値の解析はゲスト側ではせず、ホスト側（tests/support/guest_boot.rs の parse_mem_total_kb）が行う。
+    # 全体は 120 + コード 194 + データ 101 = 415 バイト（GNU as で組んだ逆アセンブルと一致を確認済み）。データは
+    # "/proc\0"(6) "proc\0"(5) "/proc/meminfo\0"(14) 成功メッセージ(前後の改行込み 36) 失敗メッセージ(同 40)。
     # 機械語に固定された長さ・サイズを文字列定数と突き合わせる（fail-closed。x86_64 だけ。引数の検査で aarch64 は拒否済み）
     expected_size=415
     if [ "$((${#meminfo_ok_message} + 2))" -ne 36 ] || [ "$((${#meminfo_failed_message} + 2))" -ne 40 ] ||
@@ -1031,7 +904,7 @@ elif [ "$variant" = "meminfo" ]; then
     total_size=$expected_size
     {
         emit_elf_headers "$total_size"
-        # コード 194 バイト（先頭コメントの表と同じ並び。GNU as で組んだ逆アセンブルと一致を確認済み。#4107）
+        # コード 194 バイト（GNU as で組んだ逆アセンブルと一致を確認済み）
         bytes b8; le 103 4                                 # mov eax, 103 (syslog)
         bytes bf; le 6 4                                   # mov edi, 6 (SYSLOG_ACTION_CONSOLE_OFF)
         bytes 31 f6                                        # xor esi, esi
@@ -1084,6 +957,25 @@ elif [ "$variant" = "meminfo" ]; then
         printf '\n%s\n' "$meminfo_failed_message"
     } >"$elf_file"
 elif [ "$variant" = "block-read" ]; then
+    # variant `block-read`（MVM-1・REPAIR-12）: virtio-blk の読み出しをゲスト側から照合する版。
+    # /dev に devtmpfs をマウントして `/dev/vda` の先頭 512 バイトを読み、先頭 32 バイトが
+    # sentinel と一致したときだけ一致メッセージを、それ以外（open・read の失敗、短い読み、
+    # 不一致）は不一致メッセージを fd 1 へ書いてから reboot する。virtio-blk の major 番号は固定せず devtmpfs
+    # 経由で開く。mkdir・mount の戻り値は見ない（組み込み initramfs が /dev を持てば EEXIST。EBUSY 等でも次の
+    # open の成否で判定する）。読み込み先はスタック（PT_LOAD は R+X のため）。fd 1 は
+    # /dev を覆う前にカーネルが開いた /dev/console。
+    # x86_64: ELF ヘッダ・program header は既定の版と同じ 120 バイト。全体は 120 + 328 = 448 バイト（コード 183 バイト +
+    #   データ "/dev\0"(5) "devtmpfs\0"(9) "/dev/vda\0"(9) sentinel(32) 一致メッセージ+改行(42) 不一致メッセージ+改行(48)）。
+    #   GNU as で組んだ逆アセンブルと一致することを確認済み。
+    # aarch64: 全体は 120 + 224 + 145 = 489 バイト（llvm-mc で組んで llvm-objdump の逆アセンブルと一致を確認済み。
+    #   ワードはリトルエンディアンの順でファイルへ書く）。mkdir・open が無いので mkdirat(34)・openat(56) を
+    #   AT_FDCWD（-100）で呼ぶ。mount 40・read 63・write 64・reboot 142。sp は 16 バイト境界を保つ（sub sp, sp, #512）。
+    #   sentinel はデータの先頭（ファイルオフセット 344。8 バイト境界）に置き、ldp で 16 バイトずつ 2 回比べる。
+    #   コードは 120 から 224 バイトで、データは 344 から sentinel(32) "/dev\0"(5) "devtmpfs\0"(9) "/dev/vda\0"(9)
+    #   一致メッセージ+改行(42) 不一致メッセージ+改行(48)。
+    # sentinel は先頭 32 バイトだけを比べる。試験側（crates/microvm/tests/kernel_boot.rs）が backend の offset 0 に置く。
+    # 510〜511 に 0x55AA を置かないので MBR とは解釈されない。
+    # 命令の並びは各 `bytes` 行の行末コメントを正とする。
     # 機械語に固定された長さ・サイズを文字列定数と突き合わせる（fail-closed）
     if [ "$arch" = "aarch64" ]; then expected_size=489; else expected_size=448; fi
     if [ "${#block_sentinel}" -ne 32 ] || [ "$((${#block_ok_message} + 1))" -ne 42 ] ||
@@ -1158,7 +1050,7 @@ elif [ "$variant" = "block-read" ]; then
             printf '%s\n' "$block_ok_message"
             printf '%s\n' "$block_mismatch_message"
         else
-            # コード 183 バイト（先頭コメントの表と同じ並び）
+            # コード 183 バイト
             bytes b8; le 83 4                                  # mov eax, 83 (mkdir)
             bytes 48 8d 3d; le 171 4                           # lea rdi, [rip+0xab] -> "/dev"
             bytes be; le $((0755)) 4                           # mov esi, 0755
@@ -1209,6 +1101,27 @@ elif [ "$variant" = "block-read" ]; then
         fi
     } >"$elf_file"
 else
+    # /init の機械語（x86_64。ファイル先頭から ELF ヘッダ 64 + program header 56 = 120 = 0x78 バイトの後に続く。
+    # 表のオフセットはコード先頭から）:
+    #    0: b8 01 00 00 00            mov eax, 1        ; write
+    #    5: bf 01 00 00 00            mov edi, 1        ; fd 1 = /dev/console
+    #   10: 48 8d 35 21 00 00 00      lea rsi, [rip+33] ; 次の命令は 17、メッセージは 50
+    #   17: ba <len> 00 00 00         mov edx, len
+    #   22: 0f 05                     syscall
+    #   24: b8 a9 00 00 00            mov eax, 169      ; reboot
+    #   29: bf ad de e1 fe            mov edi, 0xfee1dead (LINUX_REBOOT_MAGIC1)
+    #   34: be 69 19 12 28            mov esi, 0x28121969 (LINUX_REBOOT_MAGIC2)
+    #   39: ba 67 45 23 01            mov edx, 0x01234567 (LINUX_REBOOT_CMD_RESTART)
+    #   44: 0f 05                     syscall
+    #   46: f3 90                     pause             ; reboot が戻ったら終了せず回り続ける
+    #   48: eb fc                     jmp 46            ;（PID 1 の exit は kernel panic になる。止めるのは #3771 の期限つき stop）
+    #   50: メッセージ（改行つき 32 バイト）
+    #
+    # aarch64 は ELF ヘッダが x86_64 と同じ並びで e_machine だけ 183。コードは code_off 120 から 60 バイト、
+    # メッセージが 180 から 32 バイト（adr x1, +56 でコード先頭から 60）、計 212 バイト。fd 1 = /dev/console（movz x0, #1）、
+    # 長さは movz x2, #32。ファイルに書くのはバイト列の順（ワードの表記ではない）。
+    # 停止ループは `yield; b -4`（x86_64 の pause; jmp の対応物。wfi には替えない）。命令の並びは各 `bytes` 行の
+    # 行末コメントを正とする（表の二重管理をしない）。
     msg_len=$((${#init_message} + 1)) # 末尾の改行を含む
     if [ "$arch" = "aarch64" ]; then
         # movz x2, #32 に長さを焼き込んでいるため、メッセージ長が変わったら fail-closed にする
@@ -1221,7 +1134,7 @@ else
     fi
     {
         emit_elf_headers "$total_size"
-        # コード（先頭コメントの表と同じ並び）
+        # コード（上の表と同じ並び）
         if [ "$arch" = "aarch64" ]; then
             bytes 20 00 80 d2  # movz x0, #1
             bytes c1 01 00 10  # adr x1, +56

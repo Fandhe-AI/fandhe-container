@@ -53,7 +53,7 @@ sed 's/"part":"integration"/"part":"integ"/' "${work}/ok.yml" >"${work}/badpart.
 grep -v '"part"' "${work}/ok.yml" | grep -v '{"os"' >"${work}/nopart.yml"
 # 全部のイベントの JSON から real-machine を外す（名前がファイルのどこにも無い）
 sed 's/{"os":"ubuntu-latest","part":"real-machine"}[],]//' "${work}/ok.yml" >"${work}/noleg.yml"
-# pull_request の JSON だけから cargo-test を外す（push の JSON には名前が残る。#5000 の Bugbot の指摘）
+# pull_request の JSON だけから cargo-test を外す（push の JSON には名前が残る）
 sed 's/{"os":"ubuntu-latest","part": "cargo-test"},//' "${work}/ok.yml" >"${work}/noleg-pr.yml"
 # dispatch の JSON の ubuntu を all と checks の混在にする
 sed 's/\[{"os":"ubuntu-latest","part":"all"},/[{"os":"ubuntu-latest","part":"all"},{"os":"ubuntu-latest","part":"checks"},/' \

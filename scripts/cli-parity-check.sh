@@ -78,7 +78,7 @@
 set -euo pipefail
 
 # 文字クラス・範囲・文字列長（${#var} はバイト数になる）の解釈を実行環境のロケールに依存させない
-# （OS 間で判定が変わるのを防ぐ）。検査対象の CLI も同じ LC_ALL=C で実行する（#1548・CLI-1）。製品 CLI は
+# （OS 間で判定が変わるのを防ぐ）。検査対象の CLI も同じ LC_ALL=C で実行する（CLI-1）。製品 CLI は
 # setlocale を呼ばず出力は英語固定のため、ホストのロケールを渡しても比較の情報は増えない。一方、無効な
 # LC_ALL を bash 製スタブへ渡すと子の bash が setlocale 警告を stderr に足し、code の判定を壊す。
 # 残る限界: 本スクリプト自身の起動時に bash が出す setlocale 警告（スクリプトの stderr）は抑えられないが、
@@ -109,13 +109,13 @@ usage() {
 # ケース表: ID|層|種別|argv（空白区切り。@R@ = 状態ルート、@B@ = バンドル、@S@ = 起動用バンドル、@M@ = 存在しない状態ルート）
 # 種別 l = stdout が list 形式、n = 成功時の stdout は空であるべき、
 # i = stdout が inspect の 1 行 JSON（固定語彙の 1 欄へ正規化して記録する。norm_inspect）、
-# o = stdout が state の 1 行 JSON（OCI の state。キーの集合と status を固定語彙で記録する。norm_state。#1904）、
+# o = stdout が state の 1 行 JSON（OCI の state。キーの集合と status を固定語彙で記録する。norm_state）、
 # s = start 済みコンテナの inspect（直前の start が成功したときだけ中身を記録し、失敗したときは
-#     <start-failed> の印にする。#2891）、w = s と同じ形で、状態が running でなくなるまで期限つきで繰り返す。
-# p = start 済みコンテナの state（o と同じ正規化。直前の start が失敗したときは <start-failed>。#3098）、
+#     <start-failed> の印にする）、w = s と同じ形で、状態が running でなくなるまで期限つきで繰り返す。
+# p = start 済みコンテナの state（o と同じ正規化。直前の start が失敗したときは <start-failed>）、
 # q = p と同じ形で、状態が running でなくなるまで期限つきで繰り返す。
 # kill c2 TERM は PID 1 が SIGTERM を受けず止まらないため、停止は B22 が担い、停止後の state（q）は B23 の後に置く。
-# kill による停止は c3 の kill c3 KILL（B38）で観測する（#3350）。
+# kill による停止は c3 の kill c3 KILL（B38）で観測する。
 # B 層は上から順に実行する（状態遷移を観測する）。ID・層はドキュメントのチェックリストと一致させる。
 # --------------------------------------------------
 CASES=(
@@ -244,7 +244,7 @@ kill_group() {
   done
 }
 
-# Windows のネイティブ exe の子孫を taskkill /T でツリーごと回収する（#1548・REPAIR-5）。Git Bash では
+# Windows のネイティブ exe の子孫を taskkill /T でツリーごと回収する（REPAIR-5）。Git Bash では
 # ネイティブ exe の子が POSIX の pgid を持たず kill_group が届かない。Windows の PID は /proc/<pid>/winpid
 # から数字だけ読み、検証してから渡す（インジェクション防止）。呼んでよいのは CLI が未回収の間だけ
 # （回収済みの pid の winpid を使わない）。先に親が死ぬと /T が辿れないので kill_group より前に呼ぶ。
@@ -267,7 +267,8 @@ kill_unreaped_child() {
 }
 
 # start 済みの連鎖（c2: B20〜B24、c3: B36〜B41）の後始末に使う CLI と状態ルート、生きている連鎖のコンテナ ID
-# （空白区切り。start の呼び出し前に追加し、delete 成功の確認後に取り除く。bash 3.2 互換の文字列操作）。中断・タイムアウトで連鎖の途中に居るときに、コンテナを残さないために使う（#2891・REPAIR-5）。
+# （空白区切り。start の呼び出し前に追加し、delete 成功の確認後に取り除く。bash 3.2 互換の文字列操作）。
+# 中断・タイムアウトで連鎖の途中に居るときに、コンテナを残さないために使う（REPAIR-5）。
 chain_cli=""
 chain_state=""
 chain_ids=""
@@ -414,13 +415,12 @@ run_cli() {
 #
 # 受理する形は製品 CLI が出す次の 2 つだけで、どちらも 1 行・LF 終端・空白なし・キー順固定（ERR-1・ERR-2）:
 #   固定文言: {"level":"error","event":"cli_error","code":"X","message":"..."}
-#              （CliError::write_stderr。共通ログ型 LogLine 経由。使い方エラー・未実装・状態ルート不在など。
-#              message を切り詰めたときだけ末尾に ,"truncated":true が付く。#3120・ERR-4）
+#              （CliError::write_stderr。共通ログ型 LogLine 経由。使い方エラー・未実装・状態ルート不在など）
 #   core 由来: {"level":"error","event":"oci_runtime_error","op":"O","code":"X","message":"..."}
-#              （OciRuntimeError::write_json_line。共通ログ型 LogLine 経由。O は create / start /
-#              kill / delete。stop は kill になる。message を切り詰めたときだけ末尾に
-#              ,"truncated":true が付く。#3118・ERR-4）
-# 旧形式 {"code":..,"message":..} と {"op":..,"code":..,"message":..}（level / event なし）は <unparsed> にする（形式の後退を検出）。
+#              （OciRuntimeError::write_json_line。共通ログ型 LogLine 経由。O は create / start / kill / delete。
+#              stop は kill になる）
+# どちらも message を切り詰めたときだけ末尾に ,"truncated":true が付く（ERR-4）。
+# level / event の無い形式 {"code":..,"message":..} と {"op":..,"code":..,"message":..} は <unparsed> にする（形式の後退を検出）。
 # op と truncated の有無・値は記録・比較の対象にしない（機械可読契約は code）。
 # キーの追加など形式が変わった場合は両正規表現を追従させる（追従前は <unparsed> になり合格に見えない）。
 #
@@ -483,7 +483,7 @@ norm_code() {
 }
 
 # inspect の 1 行 JSON（supervisor::inspect::InspectReport::to_json。キー順固定・LF 終端 1 行）を固定語彙の
-# 1 欄へ畳む（種別 i。CLI-1・#2826）。OS・実行ごとに変わる値（PID・cgroup・bundle のパス・hostId）は記録しない。
+# 1 欄へ畳む（種別 i。CLI-1）。OS・実行ごとに変わる値（PID・cgroup・bundle のパス・hostId）は記録しない。
 # 合わない形は 1 を返す（呼び出し側が <unexpected>:行数 にする。一致扱いにしない）。結果は norm_stdout_out。
 # 値はコマンド・パスへ連結せず、bash の組み込みの正規表現と文字列操作だけで扱う（eval を使わない）。
 readonly MAX_INSPECT_BYTES=65536
@@ -567,11 +567,12 @@ norm_inspect() {
   if [ "$idmap" = "-" ]; then
     rest="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}"
   fi
-  # explicitStop・capabilities・rootReadonly（true / false / null。末尾に必ず出る。#2828）。capability の名前は検証して件数だけ記録する（最大 41 件の名前は 1 欄の上限を超える）。
+  # explicitStop・capabilities・rootReadonly（true / false / null。末尾に必ず出る）。
+  # capability の名前は検証して件数だけ記録する（最大 41 件の名前は 1 欄の上限を超える）。
   [[ $rest =~ ^\"explicitStop\":\"([a-z_]{1,16})\",\"capabilities\":(null|\{\"bounding\":\[([^]]*)\]\}),\"rootReadonly\":(null|true|false),\"exitedAtNanos\":(null|[1-9][0-9]{0,18})\}$ ]] || return 1
   stop="${BASH_REMATCH[1]}"
   ro="${BASH_REMATCH[4]}"
-  # exitedAtNanos（#4057）は時機で変わる値のため記録せず、有無だけにする。
+  # exitedAtNanos は時機で変わる値のため記録せず、有無だけにする。
   exited='<set>'
   [ "${BASH_REMATCH[5]}" = "null" ] && exited='-'
   if [ "${BASH_REMATCH[2]}" = "null" ]; then
@@ -585,7 +586,7 @@ norm_inspect() {
   fi
   [ "$ro" = "null" ] && ro='-'
   # start 済みの比較（種別 s / w）用の形。時機で変わる値（revision・exitCode・restartCount）は落とし、
-  # ホスト・カーネルで変わる audit と idMapping は有無だけにする（#2891）。
+  # ホスト・カーネルで変わる audit と idMapping は有無だけにする。
   if [ "$audit" = "-" ]; then audit_set='-'; else audit_set='<set>'; fi
   if [ "$idmap" = "-" ]; then idmap_set='-'; else idmap_set='<set>'; fi
   norm_started_out="started:${id},${status},pid=${pid},sup=${sup},cg=${cg},health=${health},audit=${audit_set},idmap=${idmap_set},stop=${stop},caps=${caps},ro=${ro},exited=${exited}"
@@ -594,7 +595,7 @@ norm_inspect() {
 }
 
 # state の 1 行 JSON（supervisor::inspect::InspectReport::write_oci_state_json。キー順固定・LF 終端 1 行）を
-# 固定語彙の 1 欄へ畳む（種別 o。CLI-1・#1904）。キーの集合（pid は記録があるときだけ出る）・id・status・
+# 固定語彙の 1 欄へ畳む（種別 o。CLI-1）。キーの集合（pid は記録があるときだけ出る）・id・status・
 # ociVersion を記録し、pid の値・bundle（絶対パス）・annotations の中身（config 由来の任意の文字列）は
 # 記録しない（情報漏えい防止）。id と ociVersion は固定のケース表・ランタイムの定数でホストに依らないため、
 # OS 間の差を検出できるよう値を記録する。合わない形は 1 を返す（呼び出し側が <unexpected>:行数 にする）。
@@ -632,7 +633,7 @@ norm_state() {
 # stdout を正規化する。種別 l は list 形式（ヘッダ + 行）を厳格に検査し PID 列を <pid> へ置換する。
 # 結果は norm_stdout_out に入れる。
 norm_stdout_out=""
-# 直前の start の終了コード。1 = まだ成功していない（種別 s / w の判定に使う。#2891）。
+# 直前の start の終了コード。1 = まだ成功していない（種別 s / w の判定に使う）。
 last_start_exit=1
 norm_stdout() {
   local kind="$1" line header_expected row_re joined first ok raw stripped pidcol
@@ -646,7 +647,7 @@ norm_stdout() {
   # 内容は写さず異常として記録する。
   if [ ! -s "$tmp_dir/out" ]; then
     norm_stdout_out='-'
-    # 成功（終了コード 0）した inspect が何も出さないのは異常。失敗時の空出力は従来どおり許容する。
+    # 成功（終了コード 0）した inspect が何も出さないのは異常。失敗時の空出力は許容する。
     if { [ "$kind" = "i" ] || [ "$kind" = "o" ] || [ "$kind" = "s" ] || [ "$kind" = "w" ] || [ "$kind" = "p" ] || [ "$kind" = "q" ]; } && [ "$run_exit" = "0" ]; then norm_stdout_out='<unexpected>:0'; fi
     return 0
   fi
@@ -723,7 +724,7 @@ status_is_running() {
   [[ $e == *'"status":"running"'* ]]
 }
 
-# start 済みのケース（B18〜B24）用の最小 rootfs を $1 に組み立てる（Linux のみ。#2891）。
+# start 済みのケース（B18〜B24）用の最小 rootfs を $1 に組み立てる（Linux のみ）。
 # crates/cli/tests/start_stop_delete_real.rs の make_bundle と同じ方式で、ホストの sleep・ELF インタプリタ・
 # 依存ライブラリを rootfs 内の同じ絶対パスへコピーする。実行ファイルは固定の候補だけを使い PATH を探索しない。
 # 依存は ldd の出力のうち絶対パスの正規表現に合う語だけを使い、eval しない。成功すると標準の変数
@@ -804,7 +805,7 @@ do_capture() {
   fi
 
   # テンプレートを明示して TMPDIR 配下に作る。引数なしの mktemp -d は macOS（BSD）では TMPDIR を見ず
-  # ユーザー専用の一時領域へ作るため、TMPDIR を専用にした自己テストが状態ルートを数えられない（#2954）。
+  # ユーザー専用の一時領域へ作るため、TMPDIR を専用にした自己テストが状態ルートを数えられない。
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/fandhe-cli-parity.XXXXXX")"
   trap cleanup EXIT
   trap 'cleanup; exit 130' INT
@@ -1055,7 +1056,7 @@ do_compare() {
       verdict="MISMATCH"
       printf '%s UNVERIFIED (baseline=%s candidate=%s)\n' "$id" "$bv" "$cv"
     elif [[ $bv == *'<start-failed>'* || $cv == *'<start-failed>'* ]]; then
-      # start が成功しなかった側がある。start 済みの inspect を比べられていないので一致扱いにしない（#2891）。
+      # start が成功しなかった側がある。start 済みの inspect を比べられていないので一致扱いにしない。
       verdict="NOTSTART"
       ns_count=$((ns_count + 1))
       printf '%s NOT_STARTED (baseline=%s candidate=%s)\n' "$id" "$bv" "$cv"
@@ -1092,7 +1093,7 @@ do_compare() {
 # エントリ
 # --------------------------------------------------
 # 直接実行したときだけ振り分ける。source されたときは何も実行しない（自己テストが norm_stdout を
-# 関数境界で呼び、inspect / state の fixture を capture 抜きで照合するため。#3299・CLI-1・REPAIR-12）。
+# 関数境界で呼び、inspect / state の fixture を capture 抜きで照合するため。CLI-1・REPAIR-12）。
 # 直接実行時の挙動は変えない。
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   if [ $# -lt 1 ]; then

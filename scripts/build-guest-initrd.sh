@@ -1,21 +1,18 @@
 #!/usr/bin/env bash
-# macOS ゲスト VM の initrd を作るスクリプト（TASK-64 追補・#1878・MAC-1・#362・MS-5）。
+# macOS ゲスト VM の initrd を作るスクリプト（TASK-64 追補・MAC-1・MS-5）。
 #
-# 役割: ゲスト init（crates/guest-init。#1875）を aarch64-unknown-linux-musl で静的リンクして
-# ビルドし、`/init` 1 個だけを含む cpio（newc 形式）を作る。busybox 等の GPL ユーザーランドは
-# 入れない（#362）。既定ではディレクトリ・デバイスノードも入れず、/proc・/sys・/dev・mount point は
-# init が自分で作る（crates/guest-init/src/init.rs）。
-# opt-in の `--with-runtime`（#2275・MAC-4・TASK-191）では、共用ゲスト VM の中で動かす CLI
-# （bin: fandhe-container）と supervisor を同じ静的リンクで作り（または --cli / --supervisor で渡し）、
-# 固定の絶対パス /usr/libexec/fandhe-container/ 配下へ root 所有・0755 で入れる（呼ぶ側は #2273 /
-# #4658）。CLI は current_exe() と同じディレクトリの固定名 supervisor を起動するため 2 つは同じ
-# ディレクトリに置く。特権ランチャー fandhe-container-launcher は入れない（CLI が隣にあると rootful
-# 扱いでランチャー経由になるため。ゲスト内の要否は #4660）。呼び出し元は Makefile の
-# `guest-initrd-build` と自己テスト（scripts/build-guest-initrd-selftest.sh）。
+# 役割: ゲスト init（crates/guest-init）を aarch64-unknown-linux-musl で静的リンクしてビルドし、
+# `/init` 1 個だけを含む cpio（newc 形式）を作る。busybox 等の GPL ユーザーランドは入れない（#362）。
+# 既定ではディレクトリ・デバイスノードも入れず、/proc・/sys・/dev・mount point は init が自分で作る。
+# opt-in の `--with-runtime`（MAC-4・TASK-191）は、CLI（bin: fandhe-container）と supervisor も同じ静的
+# リンクで作り（または --cli / --supervisor で渡し）、固定の絶対パス /usr/libexec/fandhe-container/ 配下へ
+# root 所有・0755 で入れる（呼ぶ側は #2273 / #4658）。CLI は current_exe() と同じディレクトリの固定名
+# supervisor を起動するため 2 つは同じディレクトリに置く。特権ランチャー fandhe-container-launcher は
+# 入れない（CLI が隣にあると rootful 扱いでランチャー経由になるため。ゲスト内の要否は #4660）。
+# 呼び出し元は Makefile の `guest-initrd-build` と自己テスト（scripts/build-guest-initrd-selftest.sh）。
 # CI と `make ci` では実ビルドしない（実機での起動確認は人間が行う。#1628）。
-# カーネル側のビルドは guest/kernel/build.sh（#1874）。圧縮は guest/kernel/arm64-guest.config の
-# RD_GZIP に合わせ既定 gzip。cpio は外部 cpio コマンドに依らず自前で書く（GNU / BSD の差を避け、
-# 出力を決定的にして自己テストでバイト照合するため）。
+# 圧縮は guest/kernel/arm64-guest.config の RD_GZIP に合わせ既定 gzip。cpio は外部 cpio コマンドに依らず
+# 自前で書く（GNU / BSD の差を避け、出力を決定的にして自己テストでバイト照合するため）。
 #
 # 使い方:
 #   build-guest-initrd.sh [--output-dir <dir>] [--init <path>] [--compress gzip|none] [--linker <cmd>]
@@ -24,7 +21,8 @@
 #   各引数は同名の環境変数（GUEST_INITRD_OUTPUT_DIR・GUEST_INITRD_INIT・GUEST_INITRD_COMPRESS・
 #   GUEST_INITRD_LINKER・GUEST_INITRD_WITH_RUNTIME=1・GUEST_INITRD_CLI・GUEST_INITRD_SUPERVISOR）でも
 #   渡せる。CLI の引数が優先。
-#   --with-runtime  cli・supervisor も入れる（既定は従来どおり /init だけ。cpio のバイト列は不変。build-info.txt には runtime=no・cpio_bytes・initrd_bytes の 3 行が末尾に増える）
+#   --with-runtime  cli・supervisor も入れる（既定は /init だけ。cpio のバイト列は不変。
+#                   build-info.txt には runtime=no・cpio_bytes・initrd_bytes の 3 行が末尾に増える）
 #   --cli / --supervisor  作成済みの静的リンク aarch64 を使う（--with-runtime が必要。両方指定か両方省略）
 #   --output-dir    既定: <repo>/target/guest-initrd/aarch64（空または未存在のディレクトリのみ）
 #   --init          作成済みの静的リンク aarch64 の init を使う（ビルドしない）
@@ -39,13 +37,13 @@
 # 安全性: root・sudo を要求しない。入力は symlink・通常ファイル以外・空・上限（64 MiB）超・
 # 他者所有・group/other 書き込み可を拒否する。検査と複製は開いた 1 本の fd に対して行い、以降は
 # private な複製だけを ELF 検査と梱包に使う（検査後の差し替え対策。ただし親ディレクトリが他者に
-# 書き換え可能な場合に開く対象自体を差し替えられる点は防げない）。ELF は aarch64・64-bit LE・ET_EXEC・PT_INTERP 無し（静的）のみ受ける。
-# 出力は排他ロック（<出力先>.lock）の下で ln により確定し、既存を上書きしない。ビルドは専用の
-# target ディレクトリと umask 077 で行う。cargo・gzip は期限つきで、超過時はグループごと停止する
-# （REPAIR-5）。macOS でのリンクは未検証（Linux x86_64 で rust-lld により確認）。
+# 書き換え可能な場合に開く対象自体を差し替えられる点は防げない）。ELF は aarch64・64-bit LE・
+# ET_EXEC・PT_INTERP 無し（静的）のみ受ける。出力は排他ロック（<出力先>.lock）の下で ln により確定し、
+# 既存を上書きしない。ビルドは専用の target ディレクトリと umask 077 で行う。cargo・gzip は期限つきで、
+# 超過時はグループごと停止する（REPAIR-5）。macOS でのリンクは未検証（Linux x86_64 で rust-lld により確認）。
 # fd 経由の権限検査（/dev/fd/9 への find -L）が有効なのは Linux で確認済み。macOS では /dev/fd/N（fdesc）
-# 経由で効くか未確認で（原因の切り分けは #2088。観測は scripts/probe-dev-fd-perm.sh）、パス側の重ねがけは
-# 早期拒否であって差し替え対策の根拠ではない。macOS では --init に自分の管理下のパスを渡すこと（REPAIR-3）。
+# 経由で効くか未確認（#2088。観測は scripts/probe-dev-fd-perm.sh）。パス側の重ねがけは早期拒否であって
+# 差し替え対策の根拠ではない。macOS では --init に自分の管理下のパスを渡すこと（REPAIR-3）。
 #
 # 前提ツール: cargo と aarch64-unknown-linux-musl の target（--init 無指定時）・gzip（gzip 時）・
 #   od・sha256sum または shasum・mktemp・find
@@ -194,7 +192,7 @@ while [ "${#output_dir}" -gt 1 ] && [ "${output_dir%/}" != "$output_dir" ]; do
     output_dir="${output_dir%/}"
 done
 
-# 出力先と祖先ディレクトリが他者に書き換えられないことの検査（fail-closed。PR #2086 の指摘）。
+# 出力先と祖先ディレクトリが他者に書き換えられないことの検査（fail-closed）。
 # 他ユーザーが書き込める場所だと、mktemp が作った名前を観測して削除し、再オープン前に被害者の
 # ファイルへの symlink へ差し替えられ、write_info のリダイレクトや cp が参照先を上書きする。
 # 出力先自身は other 書き込み可と、自分専用でない group の書き込み可を許さず、祖先は sticky 無しの
@@ -358,7 +356,7 @@ acquire_output_lock "$output_dir"
 check_output_free
 
 # 出力先は cargo build より前に 0700 で作り、所有者・モード・symlink でないことを確認する
-# （ビルド中に他者が同じパスへ置いた物を、後続の mktemp・cp が使わないようにする。PR #2086 の指摘）。
+# （ビルド中に他者が同じパスへ置いた物を、後続の mktemp・cp が使わないようにする）。
 if [ ! -d "$output_dir" ]; then
     mkdir -m 0700 "$output_dir" 2>/dev/null || { err_code bad-output "cannot create the output directory"; exit 2; }
     out_created=1

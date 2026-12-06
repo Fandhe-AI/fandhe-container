@@ -620,7 +620,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                         query_failed: false,
                         route: None,
                     };
-                    let pending = reserve(targets.len() + 1);
+                    // 停止を確かめた VM（`AlreadyStopped`）は強制停止しないため予約に数えない。
+                    let pending = reserve(targets.iter().filter(|t| t.route.is_none()).count() + 1);
                     if fits(pending.saturating_add(per_request)) {
                         match backend.request_stop(handle) {
                             StopRequest::AlreadyStopped => {

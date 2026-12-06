@@ -52,6 +52,8 @@ struct Script {
     stopping: BTreeSet<u32>,
     /// 状態照会が `within` を超えて戻る時間（sleep・照会の遅れの模擬）。
     poll_overshoot: Duration,
+    /// 設定されていれば (`stop_timeout`, `request_timeout`)。無ければ 100 ms ずつ。
+    timeouts: Option<(Duration, Duration)>,
     requested: Vec<u32>,
     forced: Vec<u32>,
     next: u32,
@@ -117,7 +119,10 @@ impl MacosBackend for Backend {
     }
 
     fn request_timeout(&self) -> Duration {
-        Duration::from_millis(100)
+        self.0
+            .borrow()
+            .timeouts
+            .map_or(Duration::from_millis(100), |t| t.1)
     }
 
     fn stop_graceful(&self, _handle: &u32) -> Result<StopRoute, BackendError> {
@@ -128,7 +133,10 @@ impl MacosBackend for Backend {
     }
 
     fn stop_timeout(&self) -> Duration {
-        Duration::from_millis(100)
+        self.0
+            .borrow()
+            .timeouts
+            .map_or(Duration::from_millis(100), |t| t.0)
     }
 }
 
@@ -373,4 +381,36 @@ fn mac4_repair5_4770_stop_all_forces_vm_whose_state_query_failed() {
     let s = backend.0.borrow();
     assert_eq!(s.polls.get(&1), Some(&1));
     assert_eq!(s.forced, vec![1]);
+}
+
+/// MAC-4・REPAIR-5（#4770）: 強制停止の予約は停止を確かめていない VM だけで数える。強制停止 1 秒・要求 0 秒・
+/// 総予算 1.5 秒で先頭の VM が既に止まっていても、後の VM は 1 台分の予約で要求を受けて協調停止で止まる。
+#[test]
+fn mac4_repair5_4770_already_stopped_does_not_consume_force_reserve() {
+    let dir = TempDir::new("reserve");
+    let (mut a, backend, _events) = adapter(&dir);
+    let b = bundle(dir.path(), "b", PLAIN);
+    for id in ["a", "b"] {
+        handle_ok(&mut a, create(id, &b, None));
+        handle_ok(&mut a, start(id));
+    }
+    {
+        let mut s = backend.0.borrow_mut();
+        s.timeouts = Some((Duration::from_secs(1), Duration::ZERO));
+        s.halted.insert(1);
+        s.stops_at_poll.insert(2, 1);
+    }
+    assert_eq!(
+        a.stop_all_within(Duration::from_millis(1_500)),
+        StopAllSummary {
+            stopped: 2,
+            remaining: 0,
+            graceful: 1,
+            forced: 0,
+            already_stopped: 1,
+        }
+    );
+    let s = backend.0.borrow();
+    assert_eq!(s.requested, vec![2]);
+    assert!(s.forced.is_empty());
 }

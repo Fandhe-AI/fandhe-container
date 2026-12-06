@@ -287,13 +287,17 @@ impl CriPluginBackends {
         // 先行インスタンスの書き込みを読み落とさない（#4176・CRI-1・CRI-2・OCI-7）。
         #[cfg(unix)]
         {
-            let store = production_image_store_in(&state_root, Some(backends.oci_adapter()))
-                .map_err(|_| {
-                    TraitError::new(
-                        ErrorCode::FailedPrecondition,
-                        "failed to prepare the image store",
-                    )
-                })?;
+            let store = production_image_store_in(
+                &state_root,
+                Some(backends.oci_adapter()),
+                Some(Arc::clone(&backends.state)),
+            )
+            .map_err(|_| {
+                TraitError::new(
+                    ErrorCode::FailedPrecondition,
+                    "failed to prepare the image store",
+                )
+            })?;
             backends.images = store;
         }
         backends.state_root = Some(state_root);
@@ -1015,8 +1019,8 @@ fn production_registry_config() -> RegistryClientConfig {
 ///   docs/setup/container-log-recovery.md。最悪の上乗せは supervisor ログと合わせて 20 秒。詳細は各削除メソッドの doc）。
 /// - OCI-7 のイメージ参照: 本番は `with_image_store_root` で在庫 root を持ち、`create` が参照を登録・確定して image root
 ///   を状態記録に残し、`delete` が外す。`RemoveImage` は `PersistentImageStore` が使用中を `FAILED_PRECONDITION` で拒否する。アダプタは
-///   `crate::image_refs`（置き場所は #2315 の判断待ち）。未確定の参照と `Kept` で残った確定済みの参照の後追い回収（CLI の
-///   `ref_reconcile` 相当）は未実装で、残ると `RemoveImage` が拒否され続けうる（守る側に倒れる）。
+///   `crate::image_refs`（置き場所は #2315 の判断待ち）。未確定の参照と `Kept` で残った確定済みの参照は、`RemoveImage` の拒否時に
+///   状態が無いと確かめたものだけ回収する（`crate::image_refs::reconcile_refs`）。
 pub struct CoreLifecycleRuntime {
     store: Arc<dyn StateStore>,
     recorder: Arc<OpRecorder>,
@@ -2453,11 +2457,13 @@ fn prepare_private_dir(state_root: &std::path::Path, rel: &str) -> Result<PathBu
 /// （CRI-1・CRI-2・OCI-7。#4176）。`production()` の組み立てで 1 回だけ呼ぶ。
 ///
 /// root が不信・排他が取れない場合は `Err`（起動を止める）。記録ファイルだけが壊れているときは `Ok` で、
-/// 在庫の操作が `Internal` を返す（詳細は `crate::image_inventory`）。
+/// 在庫の操作が `Internal` を返す（詳細は `crate::image_inventory`）。`state` を渡すと `RemoveImage` の拒否時に
+/// 残った参照を照合する（`PersistentImageStore::with_ref_reconcile`）。
 #[cfg(unix)]
 pub fn production_image_store_in(
     state_root: &std::path::Path,
     recorder: Option<Arc<dyn OciOpRecorder>>,
+    state: Option<Arc<dyn StateStore>>,
 ) -> Result<Arc<crate::image_inventory::PersistentImageStore>, CriError> {
     let root = prepare_private_dir(state_root, CRI_IMAGE_STORE_SUBDIR)
         .map_err(|_| CriError::failed_precondition("failed to prepare the image store"))?;
@@ -2467,7 +2473,10 @@ pub fn production_image_store_in(
         }
         None => crate::image_inventory::PersistentImageStore::open(&root),
     }?;
-    Ok(Arc::new(store))
+    Ok(Arc::new(match state {
+        Some(state) => store.with_ref_reconcile(state),
+        None => store,
+    }))
 }
 
 /// bundle を供給できない `BundleProvider`（REPAIR-3）。`prepare` は `UNIMPLEMENTED`、`release` は
@@ -2508,7 +2517,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let state = crate::test_root::test_root("fcpc-imgstore", "t");
-        let store = production_image_store_in(&state, None).expect("open");
+        let store = production_image_store_in(&state, None, None).expect("open");
         let images = state.join(".cri").join("images");
         let mode = std::fs::symlink_metadata(&images)
             .expect("meta")
@@ -2527,14 +2536,14 @@ mod tests {
             )
             .expect("upsert");
         drop(store);
-        let again = production_image_store_in(&state, None).expect("reopen");
+        let again = production_image_store_in(&state, None, None).expect("reopen");
         let listed = again.list().expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id(), "sha256:aaa");
         drop(again);
 
         std::fs::set_permissions(&images, std::fs::Permissions::from_mode(0o770)).expect("chmod");
-        let err = production_image_store_in(&state, None).expect_err("must reject");
+        let err = production_image_store_in(&state, None, None).expect_err("must reject");
         assert_eq!(err.message(), "failed to prepare the image store");
     }
 

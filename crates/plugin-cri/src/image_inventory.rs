@@ -13,6 +13,8 @@
 //! - `remove` は対象の image ID を参照するコンテナがあれば `ImageStoreError::InUse` を返し記録を外さない
 //!   （`register_container_ref` と同じ `@lock` の下で原子的。タグだけの参照は数えず、確定前の参照は数える）。
 //!   該当が無ければファイルを書かない（冪等）。blob・rootfs には触れない（回収は #471 系）
+//! - `InUse` のときは [`PersistentImageStore::with_ref_reconcile`] で渡した状態ストアで参照を照合し、状態が無いと確かめた
+//!   参照を外せたら 1 回だけ再試行する（排他区間の外。`crate::image_refs::reconcile_refs`）
 //!
 //! # fail-closed
 //! - root の不信・排他の失敗・読み取りの I/O 失敗は [`PersistentImageStore::open`] が `Err` で返す（起動を止める）
@@ -36,13 +38,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use fandhe_container_core::traits::StateStore;
 use fandhe_container_cri::error::CriError;
 use fandhe_container_cri::image_service::{
     ImageRecord, ImageStore, ImageStoreError, InMemoryImageStore, MAX_IMAGE_RECORDS_FILE_BYTES,
     RemoveOutcome, decode_image_records, encode_image_records,
 };
 use fandhe_container_oci::image_management::ImageStore as OciImageStore;
-use fandhe_container_oci::image_management::ReferenceTable;
+use fandhe_container_oci::image_management::{ContainerRefId, ReferenceTable};
 use fandhe_container_oci::instrument::OciOpRecorder;
 use fandhe_container_oci::reference::Digest;
 
@@ -65,6 +68,8 @@ enum View {
 pub struct PersistentImageStore {
     oci: OciImageStore,
     view: Mutex<View>,
+    /// `RemoveImage` の拒否時に参照を照合する状態ストア（`None` なら照合しない）。
+    state: Option<Arc<dyn StateStore>>,
 }
 
 impl std::fmt::Debug for PersistentImageStore {
@@ -109,7 +114,17 @@ impl PersistentImageStore {
         Ok(Self {
             oci,
             view: Mutex::new(view),
+            state: None,
         })
+    }
+
+    /// `remove` が使用中で拒否したとき、`state` で状態の無い参照を回収して再試行するようにする（OCI-7・CRI-2・CORE-1）。
+    ///
+    /// `state` はコンテナを作った `StateStore` と同じ状態ルートのもの（参照キーの scope が一致しないと何も外さない）。
+    #[must_use]
+    pub fn with_ref_reconcile(mut self, state: Arc<dyn StateStore>) -> Self {
+        self.state = Some(state);
+        self
     }
 
     fn ready(&self) -> Result<Arc<InMemoryImageStore>, ImageStoreError> {
@@ -175,12 +190,38 @@ impl PersistentImageStore {
         })
     }
 
-    /// [`ImageStore::remove`] の本体（#4177）。記録ごと外す。該当が無ければファイルを書かず `Absent`。
+    /// [`ImageStore::remove`] の本体。記録ごと外す。該当が無ければファイルを書かず `Absent`。
+    ///
+    /// 使用中で拒否したら、排他区間を出てから拒否の元の参照を照合し、1 件でも外せたときだけ 1 回再試行する。
     fn remove_with(
         &self,
         reference: &str,
         canonical: Option<&str>,
         ops: WriteOps,
+    ) -> Result<RemoveOutcome, ImageStoreError> {
+        let mut refs = Vec::new();
+        let first = self.try_remove(reference, canonical, ops, &mut refs);
+        let Some(state) = &self.state else {
+            return first;
+        };
+        if !matches!(first, Err(ImageStoreError::InUse)) {
+            return first;
+        }
+        match crate::image_refs::reconcile_refs(&self.oci, state.as_ref(), &refs) {
+            Some(r) if !r.removed().is_empty() => {
+                self.try_remove(reference, canonical, ops, &mut Vec::new())
+            }
+            _ => first,
+        }
+    }
+
+    /// 1 回分の削除。使用中なら `refs` へ使用中の参照を入れて `InUse` を返す。
+    fn try_remove(
+        &self,
+        reference: &str,
+        canonical: Option<&str>,
+        ops: WriteOps,
+        refs: &mut Vec<ContainerRefId>,
     ) -> Result<RemoveOutcome, ImageStoreError> {
         // 1 回目の Absent と 2 回目（正規化形）を同じ排他区間で行う（PullImage の割り込みで新規 pull を消さない）。
         // 使用中の判定も同じ区間で行う。`register_container_ref` が取るのと同じ `@lock` の下なので、判定と登録は原子的になる。
@@ -192,10 +233,11 @@ impl PersistentImageStore {
                     _ => None,
                 },
             };
-            if let Some(record) = &target
-                && image_in_use(table, record.id())
-            {
-                return Err(ImageStoreError::InUse);
+            if let Some(record) = &target {
+                *refs = image_refs_of(table, record.id());
+                if !refs.is_empty() {
+                    return Err(ImageStoreError::InUse);
+                }
             }
             let mut outcome = mem.remove(reference)?;
             if let (RemoveOutcome::Absent, Some(c)) = (&outcome, canonical)
@@ -254,19 +296,19 @@ impl PersistentImageStore {
     }
 }
 
-/// image ID（config digest）を持つ manifest のどれかを、コンテナが参照しているか（OCI-7・CRI-2・#2791）。
+/// image ID（config digest）を持つ manifest を参照するコンテナ参照の一覧（空なら使用中でない。OCI-7・CRI-2）。
 ///
 /// 数えるのはコンテナ参照だけで、タグは数えない（`RemoveImage` はタグを含む記録ごと外す操作のため）。確定前の参照
-/// （進行中の create）も使用中として数える（保護側に倒す）。image ID が digest として読めなければ、どの manifest の
-/// config とも一致しないので使用中ではない。
-fn image_in_use(table: &ReferenceTable, image_id: &str) -> bool {
+/// （進行中の create）も使用中として数える（保護側に倒す）。image ID が digest として読めなければ空。
+fn image_refs_of(table: &ReferenceTable, image_id: &str) -> Vec<ContainerRefId> {
     let Ok(id) = Digest::parse(image_id) else {
-        return false;
+        return Vec::new();
     };
     table
         .manifests()
         .filter(|(_, c)| c.config() == &id)
-        .any(|(d, _)| !table.manifest_references(d).containers.is_empty())
+        .flat_map(|(d, _)| table.manifest_references(d).containers)
+        .collect()
 }
 
 fn build_memory(records: Vec<ImageRecord>) -> Result<InMemoryImageStore, ImageStoreError> {

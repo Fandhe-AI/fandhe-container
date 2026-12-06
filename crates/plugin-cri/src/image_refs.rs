@@ -20,10 +20,11 @@
 //! [`resolve_manifest`] が在庫を 1 回だけ排他して引き、`config == image ID` の manifest を digest の昇順で先頭から選ぶ
 //! （展開済み rootfs は image ID が鍵なのでどれでも同じ。`RemoveImage` 側は同じ config を持つ全 manifest の参照を見る）。無ければ `NotFound`（fail-closed）。
 //!
-//! # 残余（REPAIR-3）
-//! register の後・bind の前のクラッシュで残った未確定の参照と、delete が解除できずに残した確定済みの参照を回収する経路
-//! （CLI の `ref_reconcile` 相当）は CRI 側に未実装（フォローアップ）。残った参照は `RemoveImage` を拒否し続けうる（使用中として守る側に倒れる）。
+//! # 残った参照の回収
+//! [`reconcile_refs`] は `RemoveImage` が使用中で拒否したときに呼ばれ、状態が無いと確かめた参照だけを外す（CLI の契機 B と同じ。
+//! 契機の理由は `docs/design/container-ref-reconcile.md`「CRI 経路の契機」）。
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use fandhe_container_core::oci_runtime::{
@@ -31,12 +32,13 @@ use fandhe_container_core::oci_runtime::{
     ImageRefRelease,
 };
 use fandhe_container_core::traits::{
-    Annotations, ContainerId, CreateRequest, ErrorCode, StateStore, TraitError,
+    Annotations, ContainerId, CreateRequest, ErrorCode, GetStateRequest, StateRecord, StateStore,
+    TraitError,
 };
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
-    ContainerRefGeneration, ContainerRefId, ContainerRefRegistration, ContainerRefRelease,
-    ImageStore,
+    ContainerRefGeneration, ContainerRefId, ContainerRefReconciliation, ContainerRefRegistration,
+    ContainerRefRelease, ContainerStatePresence, ImageStore,
 };
 use fandhe_container_oci::reference::Digest;
 
@@ -47,6 +49,9 @@ pub(crate) const IMAGE_ROOT_ANNOTATION: &str = "io.fandhe.container.image-root";
 
 /// 参照キーの上限（`ContainerRefId` と同じ 255 バイト）。
 const REF_KEY_MAX: usize = 255;
+
+/// 1 回の照合で状態を読む参照の上限（CLI の `MAX_RECONCILE_PROBES` と同じ。ゲート排他を長く握らない。REPAIR-5）。
+const MAX_RECONCILE_PROBES: usize = 256;
 
 const MSG_NO_STATE_ROOT: &str = "the state store does not expose a host state root";
 const MSG_IMAGE_ROOT_NOT_UTF8: &str = "image store root must be valid UTF-8";
@@ -260,6 +265,45 @@ impl ContainerImageRefs for StoreImageRefs<'_> {
     }
 }
 
+/// `StateStore::get` の結果を probe の 3 値へ写す。`Absent` は `NotFound` だけから作る（OCI-7。CLI の `presence_of` と同じ）。
+fn presence_of(result: &Result<StateRecord, TraitError>) -> ContainerStatePresence {
+    match result {
+        Ok(_) => ContainerStatePresence::Present,
+        Err(e) if e.code() == ErrorCode::NotFound => ContainerStatePresence::Absent,
+        Err(_) => ContainerStatePresence::Undetermined,
+    }
+}
+
+/// 参照キーを `scope` のコンテナ ID に戻す。他 scope・畳んだ形・不正は `None`（状態を読まない）。
+fn id_of_key(scope: &str, key: &ContainerRefId) -> Option<ContainerId> {
+    let rest = key.as_str().strip_prefix(scope)?.strip_prefix('.')?;
+    let id = ContainerId::new(rest).ok()?;
+    (ref_key(scope, id.as_str()) == key.as_str()).then_some(id)
+}
+
+/// `candidates` を状態ストアで照合し、状態が無いと確かめた参照だけを外す（OCI-7・CRI-2・CORE-1）。
+///
+/// - 前提: `images` の `@lock` を持たずに呼ぶ（ロック順序は ゲート > `@lock` > StateStore）
+/// - 外さない: 状態がある・読めない・他の状態ルートの・畳んだ形の・候補外の・上限超過の参照（fail-closed）
+/// - 戻り値: scope を求められない・ゲート排他が期限内に取れない・照合が失敗したら `None`（何も外さない）
+pub(crate) fn reconcile_refs(
+    images: &ImageStore,
+    state: &dyn StateStore,
+    candidates: &[ContainerRefId],
+) -> Option<ContainerRefReconciliation> {
+    let scope = state_scope(state).ok()?;
+    let quiescence = images.quiesce_container_creates().ok()??;
+    let wanted: BTreeSet<&ContainerRefId> = candidates.iter().take(MAX_RECONCILE_PROBES).collect();
+    images
+        .reconcile_container_refs_quiesced(&quiescence, |key| {
+            match id_of_key(&scope, key).filter(|_| wanted.contains(key)) {
+                Some(id) => presence_of(&state.get(&GetStateRequest::new(id))),
+                None => ContainerStatePresence::Undetermined,
+            }
+        })
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +384,102 @@ mod tests {
                 "image store is locked by another operation"
             )
         );
+    }
+
+    /// OCI-7: `Ok` は Present、`NotFound` だけが Absent、それ以外は Undetermined（CLI の `presence_of` と同じ写し）。
+    #[test]
+    fn oci7_cri2_4650_presence_maps_state_results() {
+        let err = |c| Err(TraitError::new(c, "x"));
+        assert_eq!(
+            presence_of(&err(ErrorCode::NotFound)),
+            ContainerStatePresence::Absent
+        );
+        for c in [
+            ErrorCode::Timeout,
+            ErrorCode::Internal,
+            ErrorCode::PermissionDenied,
+        ] {
+            assert_eq!(presence_of(&err(c)), ContainerStatePresence::Undetermined);
+        }
+    }
+
+    /// OCI-7: 他 scope・畳んだ形・区切りの無いキーは ID に戻さない（状態を読まずに残す）。
+    #[test]
+    fn oci7_cri2_4650_id_of_key_rejects_foreign_and_folded_keys() {
+        let scope = "0123456789abcdef0123456789abcdef";
+        let k = |s: &str| ContainerRefId::new(s).expect("key");
+        assert_eq!(
+            id_of_key(scope, &k(&format!("{scope}.c1"))).map(|i| i.as_str().to_owned()),
+            Some("c1".to_owned())
+        );
+        let folded = ref_key(scope, &"a".repeat(240));
+        assert!(folded.starts_with(&format!("{scope}-")));
+        for bad in [
+            "fedcba9876543210fedcba9876543210.c1".to_owned(),
+            folded,
+            scope.to_owned(),
+        ] {
+            assert!(id_of_key(scope, &k(&bad)).is_none(), "{bad}");
+        }
+    }
+
+    /// OCI-7・CRI-2・REPAIR-5: 進行中の create（ゲートの共有）がある間は何も外さず、終わった後は状態の無い参照を外す。
+    #[cfg(unix)]
+    #[test]
+    fn oci7_cri2_4650_reconcile_skips_while_create_in_progress() {
+        use fandhe_container_core::state_store::{FileStateStore, StateRoot};
+        use fandhe_container_oci::image_management::ManifestComposition;
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let dir = std::env::temp_dir().join(format!("fandhe-cri-refrec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("dir");
+        let images_root = dir.join("images");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&images_root)
+            .expect("images");
+        let state =
+            FileStateStore::open(StateRoot::resolve(Some(dir.join("state"))).expect("root"))
+                .expect("state");
+        let images = ImageStore::open(&images_root)
+            .expect("open")
+            .with_timeout(std::time::Duration::from_millis(100));
+        let manifest = Digest::parse(&format!("sha256:{}", "a0".repeat(32))).expect("manifest");
+        let config = Digest::parse(&format!("sha256:{}", "c1".repeat(32))).expect("config");
+        images
+            .lock()
+            .expect("lock")
+            .register_manifest(
+                manifest.clone(),
+                ManifestComposition::new(config, vec![]).expect("comp"),
+            )
+            .expect("register manifest");
+        let scope = state_scope(&state).expect("scope");
+        let k = ContainerRefId::new(&ref_key(&scope, "c1")).expect("key");
+        images
+            .register_container_ref(&k, &manifest)
+            .expect("register");
+        let unbound = |s: &ImageStore| -> Vec<ContainerRefId> {
+            s.lock()
+                .expect("lock")
+                .unbound_containers()
+                .map(|(k, _, _)| k.clone())
+                .collect()
+        };
+
+        let holder = ImageStore::open(&images_root).expect("holder");
+        let pass = holder.enter_container_create().expect("pass");
+        assert!(reconcile_refs(&images, &state, std::slice::from_ref(&k)).is_none());
+        assert_eq!(unbound(&images), vec![k.clone()]);
+        drop(pass);
+
+        let r = reconcile_refs(&images, &state, std::slice::from_ref(&k)).expect("reconcile");
+        assert_eq!(r.removed(), &[(k, manifest)]);
+        assert!(unbound(&images).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

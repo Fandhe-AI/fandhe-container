@@ -108,6 +108,21 @@ bundle の意図の記録（journal）を入れても、それを読んで掃引
 参照キーの scope は開いた状態ストアの `host_state_root()`（正規パス）から求め、`--root` の表記ゆれで create と delete の scope がずれない。
 記録の root を消したり移したりしたコンテナは delete できない（元のパスにストアを戻すか、空の 0700 ディレクトリを作れば通る）。
 
+## CRI 経路の契機（#4650・OCI-7・CRI-2・CORE-1）
+
+plugin-cri の create / delete も同じ参照を登録・解除する（`crates/plugin-cri/src/image_refs.rs`）。残った参照の回収は、
+`RemoveImage` が使用中で拒否したときに行う（契機 B と同じ）。
+
+- 手順: `PersistentImageStore` の `remove` が `@lock` の下で使用中と判定したら、その参照の一覧を持って排他区間を出る。
+  ゲート排他の下で、plugin の状態ストアで照合し（`reconcile_refs`。probe の写しと上限 256 件は CLI と同じ）、1 件でも外せたら `remove` を 1 回だけ再試行する
+- 外すのは状態が `NotFound` と確かめた参照だけ。状態がある（未確定でも昇格しない。決定 4）・読めない・他の状態ルートの・畳んだキーの参照は残し、
+  `FAILED_PRECONDITION` のまま返す。ゲート排他が取れないときも何も外さない
+- `RemoveImage` を契機にする理由: 害は `RemoveImage` の拒否そのものである。この契機なら、クラッシュで残った未確定の参照と、
+  稼働中の delete が `Kept` で残した確定済みの参照を、再起動を待たずに解ける。起動時の照合だけでは稼働中にできた `Kept` が再起動まで残り、起動も遅くなる
+- 契機 A（create 前の同一 ID の回収）は CRI では置かない。CRI のコンテナ ID は create ごとに採番され（`generate_id`）、
+  同じ ID の `ALREADY_EXISTS` が起きないため
+- CRI の `ImageService` には prune が無いので、prune 前の照合は無い
+
 ## 不採用案
 
 - ref キーごとのリースファイル（flock）: ID ごとにファイルが増え続け、削除するとロックと unlink の競合（別の inode を掴む）の対策が要る。

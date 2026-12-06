@@ -86,6 +86,9 @@ mod ref_reconcile;
 mod plugin_backend;
 mod stop_delete;
 mod up;
+// Windows ホストから隣の補助への中継（#4675）。判定と起動は std だけのため試験は全 OS で回す。
+#[cfg(any(windows, test))]
+mod windows_host;
 // start の実処理（supervisor の起動と結果の受信）。unix 固有の std API を使うため Linux の本番ビルドだけに含める。
 #[cfg(target_os = "linux")]
 mod supervisor_start;
@@ -420,6 +423,11 @@ pub fn take_deferred_audit_notices() -> Vec<u8> {
 /// `list` の一覧は process の stdout へ出す。引数値は出力へ埋め込まない（インジェクション回避）。
 pub fn run<I: IntoIterator<Item = OsString>>(args: I) -> CliExit {
     let args: Vec<OsString> = args.into_iter().collect();
+    // Windows では core が WSL2 ゲストの中で動くため、`setup` 以外は隣の補助へ中継する（WIN-1・#4675）。
+    #[cfg(windows)]
+    if !windows_host::runs_on_host(&args) {
+        return windows_host::relay(&args);
+    }
     // 期限つき書き込みは `up` だけに使う。`list | less` や `logs --follow | less` のようにページャが読みを止める
     // 通常の経路は、書き込みの待ちが正当なため期限を掛けない（#4638・REPAIR-5・CLI-1）。
     if invokes_up(&args) {

@@ -52,8 +52,10 @@ unsafe extern "C" {
 // SAFETY（宣言そのものの妥当性）: libSystem の関数。`acl_t acl_get_link_np(const char *, acl_type_t)`
 // （`acl_t` は不透明ポインタ・`acl_type_t` は `unsigned int`）、`int acl_get_entry(acl_t, int, acl_entry_t *)`、
 // `int acl_free(void *)` と同じ型幅。`libc` 0.2.189 の apple に `acl_*` の宣言が無いため libc 照合の対象外（一次情報は Apple SDK の `sys/acl.h`。core の sys/macos.rs と同じ扱い）。
+// `__error` は呼び出しスレッドの `errno`（スレッドローカル）を指す `int *__error(void)`。
 unsafe extern "C" {
     fn getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32;
+    fn __error() -> *mut i32;
     fn acl_get_link_np(path: *const std::ffi::c_char, acl_type: u32) -> *mut std::ffi::c_void;
     fn acl_get_entry(
         acl: *mut std::ffi::c_void,
@@ -214,7 +216,7 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> Result<u32, ()> {
 /// - `acl_get_link_np` が `NULL` + `ENOENT`: 「ACL 無し」と「パスが無い」の両方で返るため、`symlink_metadata` で
 ///   存在を確かめ直す。無ければ `Err(())`
 /// - ACL の実体が返った後の曖昧な結果は「ACL あり」（`acl_entry_result`）
-/// - 判定不能（NUL を含む・その他の errno）は `Err(())` で、呼び出し側は拒否する（fail-closed）
+/// - 判定不能（NUL を含む・`NULL` で errno が 0 のまま・その他の errno）は `Err(())` で、呼び出し側は拒否する（fail-closed）
 ///
 /// Linux・Windows は mode bits と所有者で判定するため対象外（このシンボル自体を持たない）。
 #[cfg(target_os = "macos")]
@@ -222,16 +224,16 @@ pub(crate) fn has_extended_acl(path: &std::path::Path) -> Result<bool, ()> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| ())?;
     // SAFETY: `c_path` は NUL 終端で、この呼び出しの間生存する。第 2 引数は定義済みの定数。
-    let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
-    if acl.is_null() {
-        if std::io::Error::last_os_error().raw_os_error() != Some(ENOENT) {
-            return Err(());
-        }
+    let Some(acl) =
+        acl_or_absent(|| unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) })?
+    else {
+        // `ENOENT` は「ACL 無し」と「パスが無い」の両方で返るため、存在を確かめ直す。
         return std::fs::symlink_metadata(path)
             .map(|_| false)
             .map_err(|_| ());
-    }
+    };
     let mut entry: *mut std::ffi::c_void = std::ptr::null_mut();
+    clear_errno();
     // SAFETY: `acl` は直前に得た非 NULL の `acl_t`（未解放）、`entry` は有効な書き込み先。
     let rc = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &raw mut entry) };
     let errno = std::io::Error::last_os_error().raw_os_error();
@@ -239,6 +241,42 @@ pub(crate) fn has_extended_acl(path: &std::path::Path) -> Result<bool, ()> {
     // 解放し以後使わない（リーク防止）。`entry` は `acl` の内部を指すため解放後は参照しない。
     let _ = unsafe { acl_free(acl) };
     acl_entry_result(rc, errno)
+}
+
+/// 呼び出しスレッドの `errno` を 0 にする（ACL の取得の直前に使う。SEC-4）。
+#[cfg(target_os = "macos")]
+fn clear_errno() {
+    // SAFETY: `__error` は引数なしで、呼び出しスレッド自身の `errno`（スレッドローカル）への有効なポインタを
+    // 返す。書き込みはそのスレッドの `errno` だけに閉じ、他スレッド・他の状態に影響しない。
+    unsafe { *__error() = 0 };
+}
+
+/// errno を 0 にしてから `get`（`acl_get_link_np` の呼び出し）を実行する（SEC-4）。
+///
+/// - 戻り値: 非 NULL は `Ok(Some(acl))`（解放は呼び出し側）、`NULL` + `ENOENT` は `Ok(None)`
+/// - エラー: `NULL` でほかの errno・errno が 0 のまま（古い `ENOENT` を拾わない）は `Err(())`
+#[cfg(target_os = "macos")]
+fn acl_or_absent(
+    get: impl FnOnce() -> *mut std::ffi::c_void,
+) -> Result<Option<*mut std::ffi::c_void>, ()> {
+    clear_errno();
+    let acl = get();
+    if acl.is_null() {
+        return acl_null_result(std::io::Error::last_os_error().raw_os_error()).map(|_| None);
+    }
+    Ok(Some(acl))
+}
+
+/// `acl_get_link_np` が `NULL` を返したときの判定（SEC-4。core の `acl_null_result` と同じ）。
+///
+/// `ENOENT` は ACL 無し（`Ok(false)`）。errno が 0・無い（直前に 0 にしたのに設定されなかった）は判定不能で
+/// `Err(())`（古い `ENOENT` を拾って許可側へ倒れない。fail-closed）。ほかの errno も `Err(())`。
+#[cfg(target_os = "macos")]
+fn acl_null_result(errno: Option<i32>) -> Result<bool, ()> {
+    match errno {
+        Some(ENOENT) => Ok(false),
+        _ => Err(()),
+    }
 }
 
 /// `acl_get_link_np` が非 NULL を返した後の `acl_get_entry` の判定（SEC-4。core の `acl_entry_result` と同じ）。
@@ -313,7 +351,39 @@ mod replace_std_tests {
 /// ACL 判定の試験（SEC-4・PLUG-12・#5202。core の #2373 と同じ判定であることを具体値で照合する）。
 #[cfg(all(test, target_os = "macos"))]
 mod acl_tests {
-    use super::{EINVAL, acl_entry_result, has_extended_acl};
+    use super::{
+        EINVAL, ENOENT, acl_entry_result, acl_null_result, acl_or_absent, has_extended_acl,
+    };
+
+    /// 呼び出しスレッドの errno を `value` にする（前の呼び出しが残した errno の再現）。
+    fn set_errno(value: i32) {
+        // SAFETY: `__error` は呼び出しスレッド自身の errno への有効なポインタを返す。
+        unsafe { *super::__error() = value };
+    }
+
+    #[test]
+    fn sec4_5217_stale_enoent_with_null_unset_errno_is_error() {
+        // 前の呼び出しの ENOENT が残ったまま、errno を設定せずに NULL が返っても「ACL なし」にしない。
+        set_errno(ENOENT);
+        assert_eq!(acl_or_absent(std::ptr::null_mut), Err(()));
+        // 呼び出し自身が ENOENT を設定した NULL は「ACL なし」。
+        assert_eq!(
+            acl_or_absent(|| {
+                set_errno(ENOENT);
+                std::ptr::null_mut()
+            }),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn sec4_5217_null_without_errno_is_not_absent_acl() {
+        // NULL が errno を設定せずに返った（0 のまま）なら「ACL なし」にしない。
+        assert_eq!(acl_null_result(Some(0)), Err(()));
+        assert_eq!(acl_null_result(None), Err(()));
+        assert_eq!(acl_null_result(Some(ENOENT)), Ok(false));
+        assert_eq!(acl_null_result(Some(45)), Err(()));
+    }
 
     #[test]
     fn sec4_5202_ambiguous_acl_entry_is_treated_as_present() {
@@ -411,6 +481,8 @@ mod libc_abi {
         ) -> libc::c_int = libc::getpeereid;
         const _: () = assert!(super::super::ENOENT == libc::ENOENT);
         const _: () = assert!(super::super::EINVAL == libc::EINVAL);
+        const _: unsafe extern "C" fn() -> *mut libc::c_int = super::super::__error;
+        const _: unsafe extern "C" fn() -> *mut libc::c_int = libc::__error;
     }
 
     // `open(2)` のフラグ（3 腕）。値は `libc` の `O_NOFOLLOW | O_NONBLOCK` と一致させる。

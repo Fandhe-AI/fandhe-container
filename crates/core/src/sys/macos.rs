@@ -61,7 +61,7 @@ pub(crate) use process::{
 ///
 /// 前提: 呼び出し元は「-1 / `NULL` / `SIG_ERR` を返して errno を設定する」関数の失敗の直後に限る。
 /// 失敗を 0 で返す `proc_pidinfo` は `positive_or_errno` を通す。ACL の取得（`acl_get_*`）は errno の値で成功側
-/// （ACL 無し・空の ACL）へ分岐するため、呼び出しの直前に errno を 0 にして `acl_errno_*` で判定する。
+/// （ACL 無し）へ分岐するため、呼び出しの直前に errno を 0 にして `acl_null_result` で判定する。
 fn last_errno() -> i32 {
     std::io::Error::last_os_error()
         .raw_os_error()
@@ -85,13 +85,19 @@ fn acl_null_result(errno: i32) -> Result<bool, SysError> {
     }
 }
 
-/// `acl_get_entry` が失敗（-1）したときの判定。`EINVAL` は先頭エントリが無い（空の ACL）で `Ok(false)`。
-/// errno が 0 は判定不能で `Err`（`EINVAL` に写してから分岐に通さない。fail-closed）。
-fn acl_entry_failure(errno: i32) -> Result<bool, SysError> {
-    match errno {
-        0 => Err(SysError::Os(EINVAL)),
-        e if e == EINVAL => Ok(false),
-        e => Err(SysError::Os(e)),
+/// `acl_get_link_np` / `acl_get_fd_np` が非 NULL を返した後の `acl_get_entry` の判定（SEC-4）。
+///
+/// ACL の実体がある以上「ACL あり」を既定とし、許可側（`Ok(false)`）へは倒さない（fail-closed）。
+/// - `rc == 0` は、エントリが NULL でも `Ok(true)`
+/// - `EINVAL` は空の ACL と不正な引数の両方で返り区別できないため `Ok(true)`。APFS は空の ACL を保持せず
+///   `acl_get_*` が `NULL` + `ENOENT` を返すため、実際の空の ACL はここへ来ない
+/// - errno が 0 は判定不能で `Err`。ほかの errno は `Err(Os)`
+fn acl_entry_result(rc: c_int, errno: i32) -> Result<bool, SysError> {
+    match (rc, errno) {
+        (0, _) => Ok(true),
+        (_, 0) => Err(SysError::Os(EINVAL)),
+        (_, e) if e == EINVAL => Ok(true),
+        (_, e) => Err(SysError::Os(e)),
     }
 }
 
@@ -116,7 +122,7 @@ const ENOTSUP: i32 = 45;
 pub(crate) const FULLFSYNC_FALLBACK_ERRNOS: [i32; 2] = [EINVAL, ENOTSUP];
 
 /// ACL 判定の errno の写像の試験（SEC-4・CORE-1）。errno 0 は判定不能で許可側へ倒さないこと、
-/// `ENOENT`（ACL 無し）・`EINVAL`（空の ACL）は `Ok(false)` のままであることを具体値で照合する。
+/// `ENOENT`（ACL 無し）は `Ok(false)`、ACL の実体がある場合の曖昧な結果は `Ok(true)` であることを照合する。
 #[cfg(test)]
 mod acl_errno_tests {
     use super::*;
@@ -124,15 +130,23 @@ mod acl_errno_tests {
     #[test]
     fn sec4_4048_acl_errno_unset_is_undecidable() {
         assert!(matches!(acl_null_result(0), Err(SysError::Os(e)) if e == EINVAL));
-        assert!(matches!(acl_entry_failure(0), Err(SysError::Os(e)) if e == EINVAL));
+        assert!(matches!(acl_entry_result(-1, 0), Err(SysError::Os(e)) if e == EINVAL));
     }
 
     #[test]
     fn sec4_4048_acl_errno_known_values_keep_their_meaning() {
         assert!(matches!(acl_null_result(plugin_fs::ENOENT), Ok(false)));
         assert!(matches!(acl_null_result(ENOTSUP), Err(SysError::Os(e)) if e == ENOTSUP));
-        assert!(matches!(acl_entry_failure(EINVAL), Ok(false)));
-        assert!(matches!(acl_entry_failure(ENOTSUP), Err(SysError::Os(e)) if e == ENOTSUP));
+        assert!(matches!(acl_entry_result(-1, ENOTSUP), Err(SysError::Os(e)) if e == ENOTSUP));
+    }
+
+    #[test]
+    fn sec4_2373_ambiguous_acl_entry_is_treated_as_present() {
+        // 空の ACL と不正な引数を区別できない EINVAL は「ACL あり」。
+        assert_eq!(acl_entry_result(-1, EINVAL), Ok(true));
+        // 成功（エントリが NULL の場合も含む）は「ACL あり」。古い errno に引きずられない。
+        assert_eq!(acl_entry_result(0, 0), Ok(true));
+        assert_eq!(acl_entry_result(0, EINVAL), Ok(true));
     }
 }
 
@@ -217,8 +231,9 @@ pub(crate) fn nofollow_nonblock_open_flags() -> Option<i32> {
 
 /// `path` に拡張 ACL が付いているかを返す（最終要素が symlink でも辿らない）。
 ///
-/// 付いていなければ `Ok(false)`（`acl_get_link_np` は ACL 無しを `NULL` + `ENOENT` で返す）。
-/// それ以外の失敗は `Err(Os)`（呼び出し側は拒否する。fail-closed）。
+/// - 戻り値: 付いていなければ `Ok(false)`。曖昧な結果は `Ok(true)`（[`acl_entry_result`]）
+/// - エラー: `path` が無い（`ENOENT` を `symlink_metadata` で確かめ直す）・その他の失敗は `Err`。
+///   呼び出し側は拒否する（fail-closed）
 pub(crate) fn has_extended_acl(path: &Path) -> Result<bool, SysError> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| SysError::InvalidInput)?;
     // 古い errno（ENOENT・EINVAL）を拾って許可側へ倒れないよう、呼び出しの直前に 0 にする。
@@ -226,9 +241,13 @@ pub(crate) fn has_extended_acl(path: &Path) -> Result<bool, SysError> {
     // SAFETY: `c_path` は NUL 終端で、この呼び出しの間生存する。第 2 引数は定義済みの定数。
     let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
-        return acl_null_result(last_errno_raw());
+        let found = acl_null_result(last_errno_raw())?;
+        // `ENOENT` は「ACL 無し」と「パスが無い」の両方で返るため、存在を確かめ直す。
+        return match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(found),
+            Err(e) => Err(SysError::Os(e.raw_os_error().unwrap_or(plugin_fs::ENOENT))),
+        };
     }
-    // 成功しても空の ACL（エントリ 0 件）は「ACL なし」の結果なので、エントリの有無を確かめる。
     let mut entry: *mut c_void = std::ptr::null_mut();
     process::clear_errno();
     // SAFETY: `acl` は直前に得た非 NULL の `acl_t`（まだ解放していない）、`entry` は有効な書き込み先。
@@ -237,12 +256,7 @@ pub(crate) fn has_extended_acl(path: &Path) -> Result<bool, SysError> {
     // SAFETY: `acl` は `acl_get_link_np` が返した非 NULL の `acl_t` で、他に所有者がいない。
     // ここで 1 回だけ解放し、以後は使わない（リーク防止）。`entry` は `acl` の内部を指すため解放後は使わない。
     let _ = unsafe { acl_free(acl) };
-    if rc == 0 {
-        Ok(!entry.is_null())
-    } else {
-        // 先頭エントリが無い（空の ACL）は `EINVAL` で `Ok(false)`。
-        acl_entry_failure(errno)
-    }
+    acl_entry_result(rc, errno)
 }
 
 /// `file` に対して `fsync(2)` を呼ぶ（`F_FULLFSYNC` ではないため、ドライブのキャッシュまでは保証しない）。
@@ -562,7 +576,7 @@ pub(crate) mod plugin_fs {
         real_path_of_raw(fd.as_raw_fd())
     }
 
-    /// `acl_get_fd_np` の薄い包み。判定は `has_extended_acl(path)` と同じ（空 ACL は「無し」）。
+    /// `acl_get_fd_np` の薄い包み。判定は `has_extended_acl(path)` と同じ（曖昧な結果は「ACL あり」）。
     ///
     /// 可用性の制約: `ENOENT` 以外（`ENOTSUP` など）は判定不能として `Err` を返し、呼び出し側は拒否する
     /// （fail-closed）。ACL を扱えない FS の状態ルートでは主経路が常に失敗する（macOS は代替経路が無く
@@ -586,11 +600,7 @@ pub(crate) mod plugin_fs {
         // SAFETY: `acl` は `acl_get_fd_np` が返した非 NULL の `acl_t` で他に所有者がいない。ここで 1 回だけ
         // 解放し以後使わない。`entry` は `acl` の内部を指すため解放後は参照しない。
         let _ = unsafe { acl_free(acl) };
-        if rc == 0 {
-            Ok(!entry.is_null())
-        } else {
-            super::acl_entry_failure(errno)
-        }
+        super::acl_entry_result(rc, errno)
     }
 
     /// 開いた `fd` に拡張 ACL が付いているか。無し=`Ok(false)`・有り=`Ok(true)`・判定不能=`Err`（呼び出し側が拒否）。
@@ -753,14 +763,19 @@ pub(crate) mod plugin_fs {
         }
 
         fn add_acl(path: &Path) {
+            chmod_acl("+a", path);
+        }
+
+        /// `op`（`+a` / `-a`）で「everyone allow write」の ACE を付け外しする。
+        fn chmod_acl(op: &str, path: &Path) {
             let mut child = Command::new("chmod")
-                .arg("+a")
+                .arg(op)
                 .arg("everyone allow write")
                 .arg(path)
                 .stdin(Stdio::null())
                 .spawn()
                 .expect("spawn chmod");
-            wait_child_limited(&mut child, "chmod +a");
+            wait_child_limited(&mut child, "chmod");
         }
 
         #[test]
@@ -864,6 +879,46 @@ pub(crate) mod plugin_fs {
             assert_eq!(has_extended_acl_fd(f().as_fd()), Ok(true));
             assert_eq!(has_extended_acl_fd(d().as_fd()), Ok(true));
             assert_eq!(super::super::has_extended_acl(&t.0.join("f")), Ok(true));
+        }
+
+        #[test]
+        fn sec4_2373_missing_path_is_error_not_absent_acl() {
+            let t = Tmp::new("acl-missing");
+            assert_eq!(
+                super::super::has_extended_acl(&t.0.join("nope")),
+                Err(SysError::Os(ENOENT))
+            );
+            assert_eq!(
+                super::super::has_extended_acl(&t.0.join("nope").join("x")),
+                Err(SysError::Os(ENOENT))
+            );
+        }
+
+        /// 最後の ACE を外した（空の）ACL は、APFS では ACL 無しとして読める（`Ok(false)`）。
+        #[test]
+        fn sec4_2373_emptied_acl_reads_as_absent() {
+            let t = Tmp::new("acl-empty");
+            let dir = open_dir(&t.0);
+            std::fs::write(t.0.join("f"), b"x").expect("write");
+            std::fs::create_dir(t.0.join("d")).expect("mkdir");
+            for n in ["f", "d"] {
+                chmod_acl("+a", &t.0.join(n));
+                assert_eq!(
+                    super::super::has_extended_acl(&t.0.join(n)),
+                    Ok(true),
+                    "{n}"
+                );
+                chmod_acl("-a", &t.0.join(n));
+                assert_eq!(
+                    super::super::has_extended_acl(&t.0.join(n)),
+                    Ok(false),
+                    "{n}"
+                );
+            }
+            let f = open_read_nonblock_nofollow_at(dir.as_fd(), &c("f")).expect("f");
+            let d = open_dir_nofollow_at(Some(dir.as_fd()), &c("d")).expect("d");
+            assert_eq!(has_extended_acl_fd(f.as_fd()), Ok(false));
+            assert_eq!(has_extended_acl_fd(d.as_fd()), Ok(false));
         }
 
         /// 期限つきで `mkfifo` を実行する（REPAIR-5）。

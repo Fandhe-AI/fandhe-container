@@ -1355,6 +1355,9 @@ fn ensure_supported_platform() -> Result<(), TraitError> {
 /// macOS の拡張 ACL（mode bits を迂回して他者に書き込みを許せる）が `path` に付いていたら拒否する。
 /// 中身は解釈しない（付いているだけで拒否。fail-closed）。symlink は辿らない。
 /// 制約: 既定で deny の ACL が付いた場所（ホームディレクトリ等）の下には状態ルートを置けない。
+/// 前提: 検査するのはディレクトリ（祖先・ルート・`<id>/`）だけで、`state.json`・ロックファイル等の
+/// ファイル単位の ACL は見ない。ファイルは ACL の無い 0700 のディレクトリの下に本ストアが作るため、
+/// 継承される ACL は無く、後から ACL を付けられるのは所有者（自分）と root に限られる。
 #[cfg(target_os = "macos")]
 fn reject_extended_acl(path: &Path, message: &'static str) -> Result<(), TraitError> {
     match crate::sys::has_extended_acl(path) {

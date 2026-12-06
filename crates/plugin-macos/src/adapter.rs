@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use fandhe_container_platform_macos::config::{ConfigError, VmConfigSpec};
 use fandhe_container_platform_macos::error::{GuestMountError, PlatformError, VmError};
 use fandhe_container_platform_macos::virtiofs::VirtiofsIoError;
+use fandhe_container_platform_macos::vm::ShutdownOutcome;
 use fandhe_container_plugin::{
     CreateBody, IdBody, PluginError, PluginErrorCode, RuntimeId, RuntimeRequest, RuntimeResponse,
     RuntimeState, StatusBody, StopBody,
@@ -126,10 +127,10 @@ pub trait MacosBackend {
     /// 期限つきで VM を停止する（破壊的な停止）。
     fn stop(&self, handle: &Self::Handle) -> Result<(), BackendError>;
     /// ゲストへ協調停止を要求し、[`PLUGIN_STOP_GRACE`] 内に止まらなければ [`MacosBackend::stop`] 相当へ
-    /// 切り替える（MAC-4）。既定の実装は破壊的な停止だけを行う（協調停止を持たない偽実装向け）。
-    /// 最悪の所要は [`PLUGIN_STOP_GRACE`] + [`LAUNCH_STOP_TIMEOUT`] + 要求の発行。
-    fn stop_graceful(&self, handle: &Self::Handle) -> Result<(), BackendError> {
-        self.stop(handle)
+    /// 切り替える（MAC-4）。戻り値は止まった経路。既定の実装は破壊的な停止だけを行い `Forced` を返す
+    /// （協調停止を持たない偽実装向け）。最悪の所要は [`PLUGIN_STOP_GRACE`] + [`LAUNCH_STOP_TIMEOUT`] + 要求の発行。
+    fn stop_graceful(&self, handle: &Self::Handle) -> Result<StopRoute, BackendError> {
+        self.stop(handle).map(|()| StopRoute::Forced)
     }
     /// [`MacosBackend::stop`] が 1 回に最大で待つ時間。一括停止の予算配分に使う。
     fn stop_timeout(&self) -> Duration;
@@ -262,12 +263,10 @@ impl MacosBackend for PlatformBackend {
         handle.stop().map_err(|e| PlatformError::Vm(e).into())
     }
 
-    fn stop_graceful(&self, handle: &Self::Handle) -> Result<(), BackendError> {
-        // どの経路で止まったか（`ShutdownOutcome`）は plugin の応答に載せない（観測は #2282 の実機確認で
-        // 必要になった時点で OpEvent 等へ足す。REPAIR-4）。
+    fn stop_graceful(&self, handle: &Self::Handle) -> Result<StopRoute, BackendError> {
         handle
             .shutdown()
-            .map(|_| ())
+            .map(|o| StopRoute::from_outcome(&o))
             .map_err(|e| PlatformError::Vm(e).into())
     }
 }
@@ -310,13 +309,73 @@ struct Entry<H> {
     instance: u64,
 }
 
+/// VM がどの経路で止まったか（`plugin.op` の `stop_route` と `plugin.cleanup` の件数の語彙。REPAIR-4・MAC-4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopRoute {
+    /// 停止の前に既に止まっていた。
+    AlreadyStopped,
+    /// ゲストが協調停止の要求を受けて猶予内に自ら止まった。
+    Graceful,
+    /// 破壊的な停止で止めた（協調停止の猶予切れ・要求できなかった場合を含む）。
+    Forced,
+}
+
+impl StopRoute {
+    /// 構造化ログの値（固定の語彙。`Debug` の綴りは出さない）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlreadyStopped => "already_stopped",
+            Self::Graceful => "graceful",
+            Self::Forced => "forced",
+        }
+    }
+
+    /// `Vm::shutdown` の結果を語彙へ写す。強制停止の理由は値を持つため載せない。
+    pub fn from_outcome(outcome: &ShutdownOutcome) -> Self {
+        match outcome {
+            ShutdownOutcome::AlreadyStopped => Self::AlreadyStopped,
+            ShutdownOutcome::GuestStopped => Self::Graceful,
+            // 強制停止と、将来足される経路（協調停止で止まったと言えないため graceful にしない）。
+            _ => Self::Forced,
+        }
+    }
+}
+
 /// [`MacosRuntimeAdapter::stop_all`] の結果（件数のみ。秘匿情報を含めない）。
+///
+/// `graceful`・`forced`・`already_stopped` は `stopped` の経路ごとの内訳で、和は `stopped` に等しい。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StopAllSummary {
     /// 停止に成功した実行中 VM の数。
     pub stopped: usize,
     /// 停止に失敗して残った実行中 VM と、起動失敗後に停止を確認できない VM の数。
     pub remaining: usize,
+    /// `stopped` のうち協調停止で止まった数（[`StopRoute::Graceful`]）。
+    pub graceful: usize,
+    /// `stopped` のうち破壊的な停止で止めた数（[`StopRoute::Forced`]）。
+    pub forced: usize,
+    /// `stopped` のうち既に止まっていた数（[`StopRoute::AlreadyStopped`]）。
+    pub already_stopped: usize,
+}
+
+impl StopAllSummary {
+    /// `plugin.cleanup` の 1 行 JSON。項目は `event`・`stopped`・`remaining`・`graceful`・`forced`・
+    /// `already_stopped` の順で、値は固定の識別子と数値のみ（`main.rs` が stderr へ出す。REPAIR-4）。
+    pub fn to_json_line(&self) -> String {
+        format!(
+            "{{\"event\":\"plugin.cleanup\",\"stopped\":{},\"remaining\":{},\"graceful\":{},\"forced\":{},\"already_stopped\":{}}}",
+            self.stopped, self.remaining, self.graceful, self.forced, self.already_stopped
+        )
+    }
+
+    fn count(&mut self, route: StopRoute) {
+        self.stopped += 1;
+        match route {
+            StopRoute::Graceful => self.graceful += 1,
+            StopRoute::Forced => self.forced += 1,
+            StopRoute::AlreadyStopped => self.already_stopped += 1,
+        }
+    }
 }
 
 /// 1 回の操作の計測結果（REPAIR-4）。入力値（id・パス・cmdline）は含めず、固定の列挙名と数値のみ。
@@ -332,10 +391,15 @@ pub struct OpEvent {
     pub ok_total: u64,
     /// この操作種別の累計失敗数。
     pub err_total: u64,
+    /// 成功した `stop` で VM が止まった経路（起動前の登録の削除と、他の操作・失敗では `None`）。
+    pub stop_route: Option<StopRoute>,
 }
 
 impl OpEvent {
     /// 構造化ログ 1 行分の JSON（固定の識別子と数値のみで、エスケープ不要）。
+    ///
+    /// 項目は `event`・`op`・`result`・`code`（失敗時のみ）・`latency_us`・`ok_total`・`err_total`・
+    /// `stop_route`（[`StopRoute::as_str`]。値があるときのみ）の順。
     pub fn to_json_line(&self) -> String {
         let result = if self.error_code.is_some() {
             "err"
@@ -345,8 +409,11 @@ impl OpEvent {
         let code = self
             .error_code
             .map_or_else(String::new, |c| format!(",\"code\":\"{c}\""));
+        let route = self.stop_route.map_or_else(String::new, |r| {
+            format!(",\"stop_route\":\"{}\"", r.as_str())
+        });
         format!(
-            "{{\"event\":\"plugin.op\",\"op\":\"{}\",\"result\":\"{result}\"{code},\"latency_us\":{},\"ok_total\":{},\"err_total\":{}}}",
+            "{{\"event\":\"plugin.op\",\"op\":\"{}\",\"result\":\"{result}\"{code},\"latency_us\":{},\"ok_total\":{},\"err_total\":{}{route}}}",
             self.op, self.latency_us, self.ok_total, self.err_total
         )
     }
@@ -444,6 +511,9 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         let mut summary = StopAllSummary {
             stopped: 0,
             remaining: 0,
+            graceful: 0,
+            forced: 0,
+            already_stopped: 0,
         };
         let backend = &self.backend;
         self.entries.retain(|_, entry| match &entry.state {
@@ -459,12 +529,17 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                     d.checked_duration_since(Instant::now())
                         .is_some_and(|left| left >= per_stop)
                 });
-                if affordable
-                    && backend
-                        .stop(h)
-                        .map_or_else(|e| e.is_already_halted(), |()| true)
-                {
-                    summary.stopped += 1;
+                let route = if affordable {
+                    match backend.stop(h) {
+                        Ok(()) => Some(StopRoute::Forced),
+                        Err(e) if e.is_already_halted() => Some(StopRoute::AlreadyStopped),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(route) = route {
+                    summary.count(route);
                     false
                 } else {
                     summary.remaining += 1;
@@ -612,7 +687,12 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// ゲストへ任意のシグナルを送る経路も猶予を変える経路も無い。この動きと一致する指定（`signal` が SIGTERM・
     /// `grace_ms` が `PLUGIN_STOP_GRACE`）だけを受け、ほかは副作用の前に Error `UNIMPLEMENTED`
     /// （`only SIGTERM with a 5000 ms grace period is supported`）で断る（MAC-4・TASK-191）。
-    fn stop(&mut self, body: StopBody) -> Result<RuntimeResponse, PluginError> {
+    ///
+    /// 戻り値の [`StopRoute`] は VM が止まった経路で、起動前の登録を外しただけのときは `None`。
+    fn stop(
+        &mut self,
+        body: StopBody,
+    ) -> Result<(RuntimeResponse, Option<StopRoute>), PluginError> {
         if body.signal.get() != STOP_SIGNAL_SIGTERM
             || u128::from(body.grace_ms.get()) != PLUGIN_STOP_GRACE.as_millis()
         {
@@ -628,18 +708,19 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 "previous launch failed and VM shutdown is unconfirmed",
             ));
         }
-        if let State::Running(h) = &entry.state {
+        let route = match &entry.state {
             // 失敗時は登録を残す（再試行可）。
             // 既に停止済み（`Stopped` の InvalidState）なら停止成功として扱い、登録を外す。
-            if let Err(e) = self.backend.stop_graceful(h)
-                && !e.is_already_halted()
-            {
-                return Err(backend_to_plugin(&e));
-            }
-        }
+            State::Running(h) => match self.backend.stop_graceful(h) {
+                Ok(route) => Some(route),
+                Err(e) if e.is_already_halted() => Some(StopRoute::AlreadyStopped),
+                Err(e) => return Err(backend_to_plugin(&e)),
+            },
+            State::Created | State::LaunchFailed => None,
+        };
         let instance = entry.instance;
         self.entries.remove(body.id.as_str());
-        Ok(status(body.id, RuntimeState::Stopped, instance))
+        Ok((status(body.id, RuntimeState::Stopped, instance), route))
     }
 }
 
@@ -649,13 +730,20 @@ impl<B: MacosBackend> TypedRequestHandler for MacosRuntimeAdapter<B> {
 
     fn handle(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, PluginError> {
         let started = Instant::now();
+        let mut stop_route = None;
         let (idx, op, result) = match request {
             // ヘルスチェックは登録簿・バックエンド・ファイルシステム・計測に触れず即応答する（TASK-115.5）。
             // フレームループは単一スレッドで順次処理するため、先行要求の処理中は完了後に応答する。
             RuntimeRequest::Ping => return Ok(RuntimeResponse::Pong),
             RuntimeRequest::Create(body) => (0, "create", self.create(body)),
             RuntimeRequest::Start(body) => (1, "start", self.start(body)),
-            RuntimeRequest::Stop(body) => (2, "stop", self.stop(body)),
+            RuntimeRequest::Stop(body) => {
+                let result = self.stop(body).map(|(response, route)| {
+                    stop_route = route;
+                    response
+                });
+                (2, "stop", result)
+            }
             RuntimeRequest::Kill(_) | RuntimeRequest::Delete(_) | RuntimeRequest::State(_) => {
                 return Err(PluginError::new(
                     PluginErrorCode::Unimplemented,
@@ -675,6 +763,7 @@ impl<B: MacosBackend> TypedRequestHandler for MacosRuntimeAdapter<B> {
             latency_us,
             ok_total,
             err_total,
+            stop_route,
         };
         (self.sink)(&event);
         result
@@ -1038,6 +1127,8 @@ mod tests {
         stopped: Vec<u32>,
         /// `stop_graceful` を呼ばれた VM（`stop` 操作は協調停止、`stop_all` は破壊的な停止。MAC-4・#2270）。
         graceful: Vec<u32>,
+        /// 設定されていれば `stop_graceful` が破壊的な停止を呼ばずにこの経路を返す。
+        graceful_route: Option<StopRoute>,
         fail_launch: bool,
         /// VM 生成前に確定する失敗（非 macOS 相当）を返す。
         unsupported_launch: bool,
@@ -1085,9 +1176,16 @@ mod tests {
         fn stop_timeout(&self) -> Duration {
             self.0.borrow().stop_timeout
         }
-        fn stop_graceful(&self, h: &u32) -> Result<(), BackendError> {
-            self.0.borrow_mut().graceful.push(*h);
-            self.stop(h)
+        fn stop_graceful(&self, h: &u32) -> Result<StopRoute, BackendError> {
+            let route = {
+                let mut c = self.0.borrow_mut();
+                c.graceful.push(*h);
+                c.graceful_route
+            };
+            match route {
+                Some(r) => Ok(r),
+                None => self.stop(h).map(|()| StopRoute::Forced),
+            }
         }
         fn stop(&self, h: &u32) -> Result<(), BackendError> {
             let mut c = self.0.borrow_mut();
@@ -1728,7 +1826,10 @@ mod tests {
                 a.stop_all(),
                 StopAllSummary {
                     stopped: 0,
-                    remaining: 1
+                    remaining: 1,
+                    graceful: 0,
+                    forced: 0,
+                    already_stopped: 0,
                 }
             );
             // 登録は残るため再度数える。
@@ -1770,6 +1871,124 @@ mod tests {
             assert!(!line.contains("SECRETID"));
         }
 
+        /// REPAIR-4・MAC-4（#4769）: 停止経路の語彙は固定の綴りで、`Vm::shutdown` の結果のうちゲストが
+        /// 自ら止まった場合だけを graceful、強制停止はどの理由でも forced に写す。
+        #[test]
+        fn repair4_mac4_4769_stop_route_vocabulary_and_outcome_mapping() {
+            use fandhe_container_platform_macos::vm::ForceReason;
+            let forced = [
+                ForceReason::NotRequestable {
+                    state: VmState::Paused,
+                },
+                ForceReason::RequestFailed {
+                    domain: "d".into(),
+                    code: 1,
+                },
+                ForceReason::RequestUnresponsive,
+                ForceReason::Deadline,
+            ];
+            let mut got: Vec<_> = [
+                ShutdownOutcome::AlreadyStopped,
+                ShutdownOutcome::GuestStopped,
+            ]
+            .into_iter()
+            .chain(forced.map(|reason| ShutdownOutcome::Forced { reason }))
+            .map(|o| StopRoute::from_outcome(&o).as_str())
+            .collect();
+            assert_eq!(
+                got.drain(..2).collect::<Vec<_>>(),
+                ["already_stopped", "graceful"]
+            );
+            assert_eq!(got, ["forced"; 4]);
+        }
+
+        /// REPAIR-4・MAC-4・PLUG-1（#4769）: stop の `plugin.op` 行は末尾に止まった経路を足し、起動前の
+        /// 登録の削除と失敗では足さない（既存の項目と順序は変えない）。
+        #[test]
+        fn repair4_mac4_plug1_4769_stop_op_event_line_carries_route() {
+            let fx = fixture("stoproute");
+            let events: Rc<RefCell<Vec<OpEvent>>> = Rc::default();
+            let sink = Rc::clone(&events);
+            let (a, f) = adapter(&fx);
+            let mut a = a.with_op_sink(move |e| sink.borrow_mut().push(e.clone()));
+            let routes = [
+                Some(StopRoute::Graceful),
+                None,
+                Some(StopRoute::AlreadyStopped),
+            ];
+            for (id, route) in ["g", "f", "h"].into_iter().zip(routes) {
+                create_ok(&mut a, id, &fx.bundle);
+                ok(&mut a, start(id));
+                f.0.borrow_mut().graceful_route = route;
+                ok(&mut a, stop(id));
+            }
+            f.0.borrow_mut().graceful_route = None;
+            create_ok(&mut a, "c", &fx.bundle);
+            ok(&mut a, stop("c"));
+            create_ok(&mut a, "e", &fx.bundle);
+            ok(&mut a, start("e"));
+            f.0.borrow_mut().fail_stop = true;
+            err_of(a.handle(stop("e")));
+            let lines: Vec<_> = events
+                .borrow()
+                .iter()
+                .filter(|e| e.op == "stop")
+                .map(|e| {
+                    OpEvent {
+                        latency_us: 0,
+                        ..e.clone()
+                    }
+                    .to_json_line()
+                })
+                .collect();
+            let head = "{\"event\":\"plugin.op\",\"op\":\"stop\",\"result\":";
+            assert_eq!(
+                lines,
+                [
+                    format!(
+                        "{head}\"ok\",\"latency_us\":0,\"ok_total\":1,\"err_total\":0,\"stop_route\":\"graceful\"}}"
+                    ),
+                    format!(
+                        "{head}\"ok\",\"latency_us\":0,\"ok_total\":2,\"err_total\":0,\"stop_route\":\"forced\"}}"
+                    ),
+                    format!(
+                        "{head}\"ok\",\"latency_us\":0,\"ok_total\":3,\"err_total\":0,\"stop_route\":\"already_stopped\"}}"
+                    ),
+                    format!("{head}\"ok\",\"latency_us\":0,\"ok_total\":4,\"err_total\":0}}"),
+                    format!(
+                        "{head}\"err\",\"code\":\"UNIMPLEMENTED\",\"latency_us\":0,\"ok_total\":4,\"err_total\":1}}"
+                    ),
+                ]
+            );
+        }
+
+        /// REPAIR-4・MAC-4（#4769）: `plugin.cleanup` 行は既存の `stopped`・`remaining` の後に経路ごとの
+        /// 件数を足し、既に止まっていた VM は `already_stopped` に数える。
+        #[test]
+        fn repair4_mac4_4769_stop_all_cleanup_line_counts_routes() {
+            let fx = fixture("cleanup");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            ok(&mut a, start("a"));
+            f.0.borrow_mut().halted_stop = true;
+            let s = a.stop_all();
+            assert_eq!(
+                s.to_json_line(),
+                "{\"event\":\"plugin.cleanup\",\"stopped\":1,\"remaining\":0,\"graceful\":0,\"forced\":0,\"already_stopped\":1}"
+            );
+            assert_eq!(
+                StopAllSummary {
+                    stopped: 3,
+                    remaining: 2,
+                    graceful: 1,
+                    forced: 1,
+                    already_stopped: 1,
+                }
+                .to_json_line(),
+                "{\"event\":\"plugin.cleanup\",\"stopped\":3,\"remaining\":2,\"graceful\":1,\"forced\":1,\"already_stopped\":1}"
+            );
+        }
+
         /// TASK-115.3・REPAIR-5: 同時実行 VM 数は終了予算内に全件停止できる数に制限され、起動失敗後の
         /// 停止未確認 VM（LaunchFailed）も上限に算入する。
         #[test]
@@ -1790,7 +2009,10 @@ mod tests {
                 a.stop_all(),
                 StopAllSummary {
                     stopped: 1,
-                    remaining: 0
+                    remaining: 0,
+                    graceful: 0,
+                    forced: 1,
+                    already_stopped: 0,
                 }
             );
             // stop_all は登録を全部外すため作り直す。
@@ -1909,7 +2131,10 @@ mod tests {
                 a.stop_all(),
                 StopAllSummary {
                     stopped: 0,
-                    remaining: 0
+                    remaining: 0,
+                    graceful: 0,
+                    forced: 0,
+                    already_stopped: 0,
                 }
             );
         }
@@ -1957,7 +2182,10 @@ mod tests {
                 a.stop_all(),
                 StopAllSummary {
                     stopped: 0,
-                    remaining: 2
+                    remaining: 2,
+                    graceful: 0,
+                    forced: 0,
+                    already_stopped: 0,
                 }
             );
             f.0.borrow_mut().fail_stop = false;
@@ -1965,14 +2193,20 @@ mod tests {
                 a.stop_all_within(Duration::from_millis(500)),
                 StopAllSummary {
                     stopped: 0,
-                    remaining: 2
+                    remaining: 2,
+                    graceful: 0,
+                    forced: 0,
+                    already_stopped: 0,
                 }
             );
             assert_eq!(
                 a.stop_all_within(Duration::MAX),
                 StopAllSummary {
                     stopped: 2,
-                    remaining: 0
+                    remaining: 0,
+                    graceful: 0,
+                    forced: 2,
+                    already_stopped: 0,
                 }
             );
             assert_eq!(f.0.borrow().stopped, vec![1, 2]);

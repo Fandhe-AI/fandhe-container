@@ -334,7 +334,7 @@ core を参照しない crate（`io`・`net`・`oci`・`cri`・`platform-windows
 - イメージストア root の検査の基準（OCI-7・SEC-1）: [image-store-root-trust.md](design/image-store-root-trust.md)（#2547。権限ビットと所有者の基準はオーナー承認待ち。決まるまで現行を保つ）
 - macOS の既定の状態ルート（OCI-5・SEC-4）: [macos-state-root.md](design/macos-state-root.md)（#2431・#4665。案 A 承認済み。macOS の `resolve(None)` は `FailedPrecondition` の恒久拒否で `--root` 必須）
 - Windows の実行構成（ゲスト内の core とホストの起動役。WIN-1・TASK-116 追補）: [windows-execution-layout.md](design/windows-execution-layout.md)（#1862。論点 1〜5 と中継の契約は 2026-11-13 に #2230 で承認）
-- 非 Linux の監査の記録経路（Windows の主経路の隔離・代替経路。SEC-4・REPAIR-3）: [audit-non-linux.md](design/audit-non-linux.md)（#2430。判断シートあり・オーナー承認待ち）
+- 非 Linux の監査の記録経路（Windows の主経路の隔離・代替経路。SEC-4・REPAIR-3）: [audit-non-linux.md](design/audit-non-linux.md)（#2430。2026-11-24 に W-C・N-0 で決定）
 - 電源断・カーネルクラッシュ後の媒体永続化の検証方式（IO-2・IO-3）: [io-power-loss-verification.md](design/io-power-loss-verification.md)（#1965。オーナー承認待ち。実機前提の試験 `power_loss` は用意済みで実行は人間）
 - ランタイム自身の封印複製（方式 B。CORE-5・CORE-7〜9・REPAIR-3）: [runtime-self-sealed-copy.md](design/runtime-self-sealed-copy.md)（#2686。オーナー承認待ち。決まるまで現行の A・B'・C を保つ）
 - fdinfo の `mnt_id` 解析（core・net・gpu の 3 か所）の置き場所（GPU-2・SEC-1・REPAIR-1）: [fdinfo-mnt-id-parsing.md](design/fdinfo-mnt-id-parsing.md)（#3140。共有せず共有 fixture の照合試験で一致を担保する案 C を採用。新しい辺は無い。共有下位 crate の案 B はオーナー承認待ち）

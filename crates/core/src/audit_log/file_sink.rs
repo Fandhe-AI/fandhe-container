@@ -19,10 +19,10 @@
 //!   親プロセスで、sink が詰まっても worker・コマンドは残らない
 //! - 未実装（REPAIR-3）: `/run` は tmpfs のため再起動を越える保持は保証しない。永続的な置き場所（`/var/log` 等）・ローテーション・
 //!   常時の二重記録（tee）・主経路だけ失敗して代替経路に記録できた場合の運用通知
-//! - 非 Linux（SEC-4。`docs/design/audit-non-linux.md`）: macOS は主経路が実装済みで成功すれば `AuditDelivery::Recorded` になるが、
-//!   代替経路は未実装（#2430。方式は未決定でオーナー承認待ち）のため主経路が失敗すれば `SinkFailed`。Windows は `FileStateStore::open` が
-//!   恒久拒否（`FailedPrecondition`。状態はゲスト内の Linux パスに置く）し、記録先を持たず構築入口も fail-closed になる。
-//!   Windows の主経路の隔離と非 Linux の代替経路の選択肢は同書の判断資料にあり、方式は未決定
+//! - 非 Linux（SEC-4。`docs/design/audit-non-linux.md`・#2430 の決定）: macOS は主経路が成功すれば `AuditDelivery::Recorded` になり、
+//!   代替経路を持たない（N-0。本番の代替経路は常に `Unsupported`）ため主経路が失敗すれば `SinkFailed`。Windows ホストは
+//!   `FileStateStore::open` が恒久拒否（`FailedPrecondition`。状態はゲスト内の Linux パスに置く）し、記録先を持たず構築入口も
+//!   fail-closed になる（W-C。記録はゲスト内の Linux 経路が担う）
 //! - `@audit.log` のサイズ上限は [`AUDIT_LOG_MAX_BYTES`]（16 MiB。SEC-4・CORE-7・REPAIR-5）。entrypoint 層の理由（`stdio_null_not_null_device` 等）
 //!   はコンテナの中身で引き起こせるため、定期 exec（healthcheck。TASK-161）を配線するとコンテナ起点で tmpfs の `/run` が単調に増え得る。
 //!   追記の直前に長さを見て、超えるなら書かずに `size_limit_exceeded` で代替経路へ回し、1 件ずつ失敗として通知する。
@@ -807,7 +807,7 @@ impl FileAuditSink {
             isolation: Isolation::Process {
                 timeout: PRIMARY_WRITE_TIMEOUT,
             },
-            fallback: Arc::new(|| Box::new(KernelAuditFallback::new())),
+            fallback: production_fallback(),
             notify: isolated_notifier(Arc::new(|| Box::new(StderrLine)), NOTIFY_WAIT),
         }
     }
@@ -819,7 +819,7 @@ impl FileAuditSink {
     /// 拒否の記録先）。`root_override` が `None` なら [`StateRoot::resolve`] の既定規則に従う。ストアを開く順序は
     /// [`Self::in_state_store`] の型による固定と同じ。Windows ホストでは `FileStateStore::open` が設計上の拒否（`FailedPrecondition`）を
     /// 返す（作成の前に拒否するため副作用は無い）。macOS はストアを開け、主経路が成功すれば記録できる。
-    /// 主経路が失敗すると代替経路が未実装のため `SinkFailed` になる（REPAIR-3・#2247。モジュール冒頭の「未実装」）。
+    /// macOS は代替経路を持たないため、主経路が失敗すると `SinkFailed` になる（N-0・#2430）。
     pub fn open_in_state_root(root_override: Option<PathBuf>) -> Result<Self, TraitError> {
         let root = StateRoot::resolve(root_override)?;
         let store = FileStateStore::open(root)?;
@@ -1107,6 +1107,11 @@ pub(crate) fn with_primary_kind(
         _ => TraitError::new(code, message),
     }
 }
+/// 本番の代替経路（Linux は NETLINK_AUDIT。非 Linux は持たず常に `Unsupported`。N-0・#2430）。
+fn production_fallback() -> FallbackFactory {
+    Arc::new(|| Box::new(KernelAuditFallback::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1243,6 +1248,30 @@ mod tests {
         assert_eq!(
             String::from_utf8(notes.lock().unwrap().clone()).unwrap(),
             expect
+        );
+    }
+
+    /// SEC-4・#2430 の D2（N-0）: 非 Linux の本番の代替経路は持たず、主経路が失敗すれば記録できない（拒否は覆らない）。
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn sec4_4943_non_linux_production_fallback_is_absent() {
+        let notes: Notes = Arc::new(Mutex::new(Vec::new()));
+        let n = notes.clone();
+        let sink = FileAuditSink::with_parts(
+            missing_path(),
+            production_fallback(),
+            Arc::new(move |f, _| f.write_json_line(&mut *n.lock().unwrap()).unwrap()),
+        );
+        let r = record_mount_rejection("denied", None, None, &sink);
+        assert_eq!(r.error, "denied");
+        assert!(matches!(
+            r.delivery,
+            AuditDelivery::SinkFailed(ref e) if e.code() == ErrorCode::Internal
+        ));
+        let note = String::from_utf8(notes.lock().unwrap().clone()).unwrap();
+        assert!(
+            note.contains("\"fallback\":\"unsupported\",\"fallback_code\":\"UNIMPLEMENTED\""),
+            "{note}"
         );
     }
 

@@ -9,6 +9,7 @@
 //! #3119）が先行する。エラー行のキー構成は警告行とは別に移行中（#3118・#3120）で、ここでは固定しない。
 //! 終了時に、plugin の後始末の失敗のうち `Drop` で即時に書けなかった記録（`fandhe_container_plugin::take_pending_child_cleanup_failures`）を
 //! コマンド結果の行の後に stderr へ 1 行ずつ出す。記録であって失敗の判定ではないため終了コードは変えない（#1673・REPAIR-4・PLUG-7）。
+//! 非 Linux の監査の縮退の通知（`commands::take_deferred_audit_notices`。#4943）はコマンド結果の行の直前に出す（ERR-1）。
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
     let partial = pending.take_partial_write_mark();
     #[cfg(not(feature = "plugin"))]
     let partial = false;
+    let notices = fandhe_container_cli::commands::take_deferred_audit_notices();
     // 断片分離の改行・コマンド結果・延期した後始末の記録は、順序を保ったまま 1 つの別スレッドで書く。
     // stderr が満杯の pipe / socket だと write が永久にブロックし得るため、main ではブロックし得る書き込みを
     // 一切せず有限の期限で待つ（REPAIR-5。スレッドを起動できないときの縮退出力もブロックしない 1 回の書き込みに限る）。期限内に終わらなければスレッドを置き去りにして終了する
@@ -43,6 +45,7 @@ fn main() -> ExitCode {
     report_deferred(
         Report {
             partial,
+            notices,
             exit,
             #[cfg(feature = "plugin")]
             pending,
@@ -94,22 +97,28 @@ fn report_deferred<T: Send + 'static>(
     }
 }
 
-/// 終了時に stderr へ出す内容一式（改行・結果・延期した記録の順）。
+/// 終了時に stderr へ出す内容一式（改行・監査の縮退の通知・結果・延期した記録の順）。
 struct Report {
     partial: bool,
+    notices: Vec<u8>,
     exit: fandhe_container_cli::commands::CliExit,
     #[cfg(feature = "plugin")]
     pending: fandhe_container_plugin::PendingChildCleanup,
 }
 
 fn write_stderr(r: &Report) {
-    let mut err = std::io::stderr();
+    write_report(r, &mut std::io::stderr());
+}
+
+/// [`Report`] を順に `out` へ書く（出力の失敗は無視する）。
+fn write_report(r: &Report, out: &mut dyn std::io::Write) {
     if r.partial {
-        let _ = std::io::Write::write_all(&mut err, b"\n");
+        let _ = out.write_all(b"\n");
     }
-    let _ = r.exit.write_stderr(&mut err);
+    let _ = out.write_all(&r.notices);
+    let _ = r.exit.write_stderr(out);
     #[cfg(feature = "plugin")]
-    let _ = r.pending.write_json_lines(&mut err);
+    let _ = r.pending.write_json_lines(out);
 }
 
 /// スレッドを起動できなかったときの縮退出力（main スレッドで呼ばれる）。延期した記録は出さず、断片分離の改行と
@@ -123,7 +132,7 @@ fn write_stderr(r: &Report) {
 /// - それ以外（pipe・端末・通常ファイル、macOS、Windows）: 待たない手段が無いため書かない。この縮退経路では
 ///   ERR 系の構造化エラーは失われ、終了コードだけが残る（無期限に止まらないこと〔REPAIR-5〕を優先する）
 fn write_stderr_fallback(r: &Report) {
-    let bytes = fallback_bytes(r.partial, &r.exit);
+    let bytes = fallback_bytes(r.partial, &r.notices, &r.exit);
     // plugin feature が無効なら待たずに書く手段（plugin crate の `write_stderr_nonblocking`）が無いため書かない。
     // 無期限に止まらないこと（REPAIR-5）を優先し、構造化エラーは失われて終了コードだけが残る（PLUG-3・#3204）。
     #[cfg(feature = "plugin")]
@@ -134,12 +143,18 @@ fn write_stderr_fallback(r: &Report) {
     let _ = bytes;
 }
 
-/// 縮退出力の内容（断片分離の改行・コマンド結果の順）を 1 つのバッファへ組み立てる（1 回の書き込みで出すため）。
-fn fallback_bytes(partial: bool, exit: &fandhe_container_cli::commands::CliExit) -> Vec<u8> {
+/// 縮退出力の内容（断片分離の改行・監査の縮退の通知・コマンド結果の順）を 1 つのバッファへ組み立てる
+/// （1 回の書き込みで出すため）。
+fn fallback_bytes(
+    partial: bool,
+    notices: &[u8],
+    exit: &fandhe_container_cli::commands::CliExit,
+) -> Vec<u8> {
     let mut buf = Vec::new();
     if partial {
         buf.push(b'\n');
     }
+    buf.extend_from_slice(notices);
     let _ = exit.write_stderr(&mut buf);
     buf
 }
@@ -238,18 +253,64 @@ mod tests {
     #[test]
     fn fallback_bytes_orders_separator_before_result_in_one_buffer() {
         use fandhe_container_cli::commands::CliExit;
-        assert_eq!(fallback_bytes(false, &CliExit::Success), b"");
-        assert_eq!(fallback_bytes(true, &CliExit::Success), b"\n");
+        assert_eq!(fallback_bytes(false, b"", &CliExit::Success), b"");
+        assert_eq!(fallback_bytes(true, b"", &CliExit::Success), b"\n");
         let usage = fandhe_container_cli::commands::run(Vec::<std::ffi::OsString>::new());
         let mut line = Vec::new();
         usage.write_stderr(&mut line).unwrap();
-        assert_eq!(fallback_bytes(false, &usage), line);
+        assert_eq!(fallback_bytes(false, b"", &usage), line);
         let mut expected = b"\n".to_vec();
         expected.extend_from_slice(&line);
-        assert_eq!(fallback_bytes(true, &usage), expected);
+        assert_eq!(fallback_bytes(true, b"", &usage), expected);
         assert_eq!(
             String::from_utf8(line).unwrap(),
             "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|up|setup|doctor>\"}\n"
         );
+    }
+
+    /// 監査の縮退の通知（#4943）。
+    const NOTICE: &[u8] = b"{\"component\":\"core.audit\",\"operation\":\"audit_record\",\"outcome\":\"degraded\",\"reason\":\"no_audit_sink_on_host\"}\n";
+
+    /// ERR-1・SEC-4（#4943）: 縮退出力でも監査の縮退の通知は断片分離の改行の後・コマンド結果の前に入る。
+    #[test]
+    fn err1_4943_fallback_bytes_put_notices_before_result() {
+        let usage = fandhe_container_cli::commands::run(Vec::<std::ffi::OsString>::new());
+        let mut line = Vec::new();
+        usage.write_stderr(&mut line).unwrap();
+        let mut expected = b"\n".to_vec();
+        expected.extend_from_slice(NOTICE);
+        expected.extend_from_slice(&line);
+        assert_eq!(fallback_bytes(true, NOTICE, &usage), expected);
+    }
+
+    /// ERR-1・SEC-4（#4943）: 通常の出力は 改行・監査の縮退の通知・コマンド結果・延期した記録 の順で、
+    /// コマンド結果の行が最後になる。
+    #[test]
+    fn err1_4943_write_report_puts_notices_before_result() {
+        let exit = fandhe_container_cli::commands::run(Vec::<std::ffi::OsString>::new());
+        let mut line = Vec::new();
+        exit.write_stderr(&mut line).unwrap();
+        #[cfg(feature = "plugin")]
+        let pending = fandhe_container_plugin::take_pending_child_cleanup_failures();
+        #[cfg(feature = "plugin")]
+        let mut tail = Vec::new();
+        #[cfg(feature = "plugin")]
+        pending.write_json_lines(&mut tail).unwrap();
+        #[cfg(not(feature = "plugin"))]
+        let tail: Vec<u8> = Vec::new();
+        let report = Report {
+            partial: true,
+            notices: NOTICE.to_vec(),
+            exit,
+            #[cfg(feature = "plugin")]
+            pending,
+        };
+        let mut out = Vec::new();
+        write_report(&report, &mut out);
+        let mut expected = b"\n".to_vec();
+        expected.extend_from_slice(NOTICE);
+        expected.extend_from_slice(&line);
+        expected.extend_from_slice(&tail);
+        assert_eq!(out, expected);
     }
 }

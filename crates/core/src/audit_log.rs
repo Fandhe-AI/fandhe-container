@@ -20,8 +20,9 @@
 //!   既定の launcher ではフックは呼ばれない。KILL 側の正の記録はカーネルの `AUDIT_SECCOMP` で、親の回収点の補助記録は `exit_signal` 層。
 //!   supervisor の start 経路と exec 経路（SUP-6）は USER_NOTIF にし、listener が `record_seccomp_denial_for` で記録する（`docs/design/audit-delivery.md` 9.4）
 //! - 未実装（REPAIR-3: 実装済みを装わない）: 常時の二重記録（tee）によるクラッシュ・改ざん時の記録保持（追跡先 #3417）・CLI の exec への
-//!   配線（#2626）・landlock への container_id の配線・ワークロードの Landlock 拒否のカーネル監査（Linux 6.15+ の `AUDIT_LANDLOCK_*`）による捕捉・
-//!   macOS で主経路が失敗したときの代替経路（#2430。失敗は `SinkFailed`）。Windows は `FileStateStore` 未実装で記録先を作れず `SinkFailed`
+//!   配線（#2626）・landlock への container_id の配線・ワークロードの Landlock 拒否のカーネル監査（Linux 6.15+ の `AUDIT_LANDLOCK_*`）による捕捉
+//! - 非 Linux（#2430 の決定）: macOS は代替経路を持たず（N-0）、主経路が失敗すれば `SinkFailed`。Windows ホストは記録先を持たず
+//!   （W-C。`FileStateStore` の恒久拒否）`SinkFailed`
 //! - plugin 信頼検証は CLI の plugin バックエンド（macOS・Windows の本番経路）に配線済みで、発見・検証・spawn は
 //!   `plugin_backend::open_backend_runtime`、peer 拒否の記録は `plugin_backend::peer_audit`（設計は docs/design/plugin-backend-wiring.md 4.7）
 

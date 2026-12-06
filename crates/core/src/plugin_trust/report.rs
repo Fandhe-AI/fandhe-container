@@ -26,7 +26,7 @@
 //!
 //! - 非 Linux の記録先（SEC-4・PLUG-11）: macOS は信頼性検証が動き（`plugin_trust/macos.rs`）、`FileStateStore::open` も
 //!   通る（#2247）。`FileAuditSink` の主経路の macOS 版（`run_isolated`・`open_checked`）も実装済みで、
-//!   主経路が成功すれば拒否は記録される。未実装なのは代替経路（#2430）で、主経路が失敗すると
+//!   主経路が成功すれば拒否は記録される。代替経路は持たない（N-0・#2430）ため、主経路が失敗すると
 //!   記録は `SinkFailed` のまま（拒否は覆らない）。失敗する例は、呼び出し元が複数スレッド、SIGCHLD が `SIG_DFL`
 //!   でない、ACL を判定できない FS（`docs/design/audit-non-linux.md` 8 章）。Windows は検証が常に `Unsupported` を
 //!   返し、`FileStateStore::open` が設計上の恒久拒否（`FailedPrecondition`）で記録先を作れない

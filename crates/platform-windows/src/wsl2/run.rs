@@ -376,13 +376,16 @@ fn run_capture_in(
 ///
 /// - 戻り値: 子の終了コード（Windows 以外でシグナルによる終了は `None`）
 /// - エラー: 期限が表せない `timeout` は起動せず `INVALID_ARGUMENT`。過ぎたら子孫ごと終了・回収して `TIMEOUT`
+/// - 割り込み: `interrupt` の印が立ったら期限を「その時点 + 猶予」まで縮める（延ばさない）。猶予内に
+///   終われば終了コードを返し、過ぎたら同じく子孫ごと終了・回収して `TIMEOUT`（ERR-2）
 /// - 戻った時点で Job を閉じ、残った子孫も終了させる（Windows）
 pub(super) fn run_inherit(
     program: &Path,
     args: &[&str],
     timeout: Duration,
+    interrupt: Option<super::RelayInterrupt<'_>>,
 ) -> Result<Option<i32>, Wsl2Error> {
-    let Some(deadline) = Instant::now().checked_add(timeout) else {
+    let Some(mut deadline) = Instant::now().checked_add(timeout) else {
         return Err(Wsl2Error::new(
             Wsl2ErrorCode::InvalidArgument,
             "timeout is too large",
@@ -405,6 +408,7 @@ pub(super) fn run_inherit(
             ));
         }
     };
+    let mut interrupted = false;
     loop {
         match child.try_wait() {
             Ok(Some(s)) => return Ok(s.code()),
@@ -417,14 +421,22 @@ pub(super) fn run_inherit(
                 ));
             }
         }
+        if let Some(i) = interrupt.filter(|i| !interrupted && i.is_raised()) {
+            interrupted = true;
+            if let Some(grace_end) = Instant::now().checked_add(i.grace()) {
+                deadline = deadline.min(grace_end);
+            }
+        }
         if Instant::now() >= deadline {
+            let msg = if interrupted {
+                "wsl.exe did not exit within the grace period after an interrupt"
+            } else {
+                "wsl.exe did not finish before the deadline"
+            };
             return Err(abort_with(
                 &mut child,
                 Some(&tree),
-                Wsl2Error::new(
-                    Wsl2ErrorCode::Timeout,
-                    "wsl.exe did not finish before the deadline",
-                ),
+                Wsl2Error::new(Wsl2ErrorCode::Timeout, msg),
             ));
         }
         thread::sleep(Duration::from_millis(10));
@@ -602,7 +614,8 @@ mod tests {
     /// REPAIR-5: `Instant` に足せない期限は起動せずに `INVALID_ARGUMENT`（panic しない）。
     #[test]
     fn repair5_4674_run_inherit_rejects_unrepresentable_timeout() {
-        let e = run_inherit(Path::new("/nonexistent/wsl.exe"), &[], Duration::MAX).unwrap_err();
+        let e =
+            run_inherit(Path::new("/nonexistent/wsl.exe"), &[], Duration::MAX, None).unwrap_err();
         assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument);
     }
 }

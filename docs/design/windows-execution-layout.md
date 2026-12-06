@@ -107,7 +107,8 @@ Ctrl+C
 - 「`wsl.exe` がコンソールの制御イベントをゲスト内の SIGINT に変える」ことは**未確認**で、実機確認の一覧に入れる
 - 届かない場合の代替: 起動役が別の `wsl.exe --exec` でゲスト内の cli に停止要求を送る（入口は実装 issue で決める）
 - 猶予を過ぎたら、起動役は Job Object で `wsl.exe` の子孫を終了させ、ERR-2 の終了コードを返す。ゲスト側のプロセスが残るかどうかは未確認
-- 承認事項: `windows-sys` の feature に `Win32_System_Console` を足す必要がある（依存の更新。[dependency-policy](../../.claude/rules/dependency-policy.md)）。本 PR では足さない
+- 実装（#4680）: 猶予は 10 秒（`INTERRUPT_GRACE`）。受信後の期限は「気づいた時点 + 猶予」と元の期限の早い方で、過ぎたら `TIMEOUT`（7）。受け口は `crates/plugin-windows/src/sys.rs`
+- 承認事項: `windows-sys` の feature に `Win32_System_Console` を足す必要がある（依存の更新。[dependency-policy](../../.claude/rules/dependency-policy.md)）。#4680 で追加済み（D8）
 
 導入・更新
 
@@ -213,7 +214,7 @@ spec `fe33bef` の時点で差分を確認した結果と、#2230 の承認を�
 | D5 | 論点 5: Ctrl+C の中継・導入と更新（7 節） | 推奨案の承認 / 修正点の提示 | 推奨案 | Ctrl+C の経路と版照合の入口（12 節 7・8 番）が確定する | 承認済み |
 | D6 | 起動役の中継の契約（8 節） | 推奨案の承認 / 修正点の提示 | 推奨案 | 終了コード・期限の契約が確定する | 承認済み |
 | D7 | `crate-naming.md` の表 #17（D2 が 2b なら #7 も）の役割・区分の変更と、crate 名変更（`plugin-` を外す）の要否 | 変更する / 変更しない / 名前も変える | D2 の結果に従う。名前は変えない | 12 節 9 番の範囲 | 承認済み |
-| D8 | `windows-sys`（現行 `=0.61.2`）の feature `Win32_System_Console` の追加 | 承認 / 不承認 | 承認（用途: `SetConsoleCtrlHandler`。配置先は補助の bin を置く crate で D2 に従う） | dependency-policy の 5 項目（ライセンス `MIT OR Apache-2.0` の確認、メンテナンス状況、推移依存、サイズ）は承認依頼時に提示する。feature の追加は #4680 で行う（未追加）。推移依存の増減は未確認 | 承認済み |
+| D8 | `windows-sys`（現行 `=0.61.2`）の feature `Win32_System_Console` の追加 | 承認 / 不承認 | 承認（用途: `SetConsoleCtrlHandler`。配置先は補助の bin を置く crate で D2 に従う） | dependency-policy の 5 項目（ライセンス `MIT OR Apache-2.0` の確認、メンテナンス状況、推移依存、サイズ）は承認依頼時に提示する。feature は #4680 で追加済み。新しいクレートは増えない（`Cargo.lock` は plugin-windows の依存に `windows-sys 0.61.2` が 1 行増えるだけ） | 承認済み |
 | D9 | #1629・#661・TASK-125 の Windows 分の読み替え（13 節） | D1・D2 の結果に合わせて読み替える | 従属 | 実機確認の手順が変わる | 承認済み |
 
 報告事項:

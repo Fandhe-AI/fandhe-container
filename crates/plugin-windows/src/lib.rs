@@ -2,17 +2,24 @@
 //!
 //! - 中継: ゲスト内 CLI の固定パス・サブコマンドごとの期限・終了コードの写し（WIN-1・ERR-2・REPAIR-5）
 //! - 記録: platform-windows の計測・警告を stderr へ 1 行 JSON で出す（REPAIR-4・WIN-2）
+//! - 割り込み: Ctrl+C・Ctrl+Break を受けても終了せず、猶予の後に回収する（WIN-1・ERR-2・REPAIR-5）
 //! - 未実装（REPAIR-3）: distro の選択（#4676）、共有の準備・解除（#4679）
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fandhe_container_platform_windows::error::{WinError, WinErrorCode};
 use fandhe_container_platform_windows::instrument::{
     WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
 };
-use fandhe_container_platform_windows::wsl2::MAX_RELAY_TIMEOUT;
+use fandhe_container_platform_windows::wsl2::{MAX_RELAY_TIMEOUT, RelayInterrupt};
+
+#[cfg(windows)]
+mod sys;
 
 /// ゲスト内 CLI の固定の絶対パス（docs/setup/linux.md の配置。WIN-1）。
 pub const GUEST_CLI: &str = "/usr/local/libexec/fandhe-container/fandhe-container";
@@ -42,6 +49,37 @@ pub fn relay_deadline(args: &[OsString]) -> Duration {
         Some("start" | "stop" | "kill" | "delete") => Duration::from_secs(120),
         _ => Duration::from_secs(60),
     }
+}
+
+/// 中継中に Ctrl+C・Ctrl+Break を受けた印（WIN-1）。コンソールの制御ハンドラが立てる。
+///
+/// 書き込むのは制御ハンドラと試験だけ。一度立てたら下ろさない（中継は最初の 1 回だけ見る）。
+pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// 割り込みを受けてから `wsl.exe` の終了を待つ猶予（REPAIR-5）。過ぎたら Job で回収して `TIMEOUT`（7）。
+pub const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
+
+/// Ctrl+C・Ctrl+Break を [`INTERRUPTED`] で受ける処理を登録し、中継へ渡す割り込みを返す（WIN-1・ERR-2）。
+///
+/// - 起動役は終了しない。同じコンソールの `wsl.exe` も同じイベントを受け、ゲストへ届けるのに任せる
+///   （ゲストの SIGINT になるかは未確認。#4688）
+/// - 閉じる・ログオフ・シャットダウンは既定の処理に任せる（起動役が終わると Job が閉じ、子孫も終わる）
+/// - Windows 以外は登録しない（起動役は Windows 専用。3 OS の試験のため割り込みだけを返す）
+/// - エラー: 登録の失敗は `Internal`（猶予なしで終わる経路を黙って残さない）
+pub fn install_interrupt_relay() -> Result<RelayInterrupt<'static>, WinErrorCode> {
+    #[cfg(windows)]
+    sys::add_console_ctrl_handler().map_err(|_| WinErrorCode::Internal)?;
+    Ok(RelayInterrupt::new(&INTERRUPTED, INTERRUPT_GRACE))
+}
+
+/// 制御イベントを受ける。Ctrl+C・Ctrl+Break だけ印を立てて真（処理済み）を返す。
+#[cfg(windows)]
+fn on_console_ctrl(ctrl_type: u32) -> bool {
+    let ours = matches!(ctrl_type, sys::CTRL_C_EVENT | sys::CTRL_BREAK_EVENT);
+    if ours {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+    ours
 }
 
 /// ERR-2 の終了コード・コード名・固定の英文（ホストのパスや wsl.exe の出力は載せない）。
@@ -210,6 +248,28 @@ mod tests {
         assert_eq!(finish(Ok(Some(256))), 9);
         assert_eq!(finish(Ok(Some(-1))), 9);
         assert_eq!(finish(Ok(None)), 9);
+    }
+
+    /// WIN-1・#4680: Ctrl+C・Ctrl+Break だけを処理済みにして印を立てる。閉じる等は既定の処理へ回す。
+    #[cfg(windows)]
+    #[test]
+    fn win1_4680_console_ctrl_raises_interrupt_only_for_ctrl_c_and_break() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Console::{
+            CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT,
+            CTRL_SHUTDOWN_EVENT,
+        };
+
+        for other in [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
+            assert_eq!(sys::console_ctrl(other), 0, "{other}");
+        }
+        assert!(!INTERRUPTED.load(Ordering::SeqCst));
+        for ev in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            INTERRUPTED.store(false, Ordering::SeqCst);
+            assert_eq!(sys::console_ctrl(ev), 1, "{ev}");
+            assert!(INTERRUPTED.load(Ordering::SeqCst), "{ev}");
+        }
+        assert!(install_interrupt_relay().is_ok());
     }
 
     #[test]

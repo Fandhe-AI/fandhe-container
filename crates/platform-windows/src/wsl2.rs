@@ -36,6 +36,7 @@ pub use mount::{
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::instrument::{NoopWinOpRecorder, WinOpKind, WinOpRecorder, record_win_op};
@@ -231,6 +232,31 @@ pub const MAX_RELAY_ARGS: usize = 256;
 /// 中継の期限の上限（REPAIR-5）。長く動くコマンドにもこの有限の期限を付ける。
 pub const MAX_RELAY_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// 中継中の割り込み（Ctrl+C・Ctrl+Break）の印と猶予（WIN-1・REPAIR-5・ERR-2）。
+///
+/// 印が立ったら、中継の期限を「気づいた時点 + 猶予」まで縮める（元の期限より延ばさない）。
+/// 起動役は自分では終了せず、`wsl.exe` がゲストへ割り込みを届けて終わるのを猶予の間だけ待つ。
+#[derive(Debug, Clone, Copy)]
+pub struct RelayInterrupt<'a> {
+    flag: &'a AtomicBool,
+    grace: Duration,
+}
+
+impl<'a> RelayInterrupt<'a> {
+    /// `flag` が立ったら `grace` だけ待つ割り込みを作る。
+    pub const fn new(flag: &'a AtomicBool, grace: Duration) -> Self {
+        Self { flag, grace }
+    }
+
+    fn is_raised(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn grace(&self) -> Duration {
+        self.grace
+    }
+}
+
 /// `CreateProcessW` のコマンドラインの上限（終端の NUL を含む UTF-16 の文字数）。
 const MAX_COMMAND_LINE: usize = 32767;
 
@@ -305,26 +331,37 @@ fn quoted_arg_len(a: &str) -> usize {
 /// - 戻り値: ゲスト側の終了コード（`wsl.exe` が返したもの）
 /// - エラー: 引数・コマンドライン長・`timeout`（1ms〜[`MAX_RELAY_TIMEOUT`]）の不正は `INVALID_ARGUMENT`、
 ///   期限切れは子孫を回収して `TIMEOUT`
+/// - 割り込みの猶予は持たない（[`exec_in_guest_with_recorder`] で [`RelayInterrupt`] を渡す）
 pub fn exec_in_guest(
     distro: &DistroName,
     guest_exe: &str,
     args: &[OsString],
     timeout: Duration,
 ) -> Result<Option<i32>, Wsl2Error> {
-    exec_in_guest_with_recorder(distro, guest_exe, args, timeout, &NoopWinOpRecorder)
+    exec_in_guest_with_recorder(distro, guest_exe, args, timeout, None, &NoopWinOpRecorder)
 }
 
 /// [`exec_in_guest`] の計装版（結果と所要時間を [`WinOpKind::Wsl2GuestRelay`] として 1 件記録する。REPAIR-4）。
 ///
 /// ゲストが 0 以外で終わっても中継は成功として記録する。引数の中身は記録しない。
+/// `interrupt` を渡すと、その印が立ってから猶予を過ぎたところで子孫を回収して `TIMEOUT` で返す。
 pub fn exec_in_guest_with_recorder(
     distro: &DistroName,
     guest_exe: &str,
     args: &[OsString],
     timeout: Duration,
+    interrupt: Option<RelayInterrupt<'_>>,
     recorder: &dyn WinOpRecorder,
 ) -> Result<Option<i32>, Wsl2Error> {
-    relay_recorded(wsl_exe_path(), distro, guest_exe, args, timeout, recorder)
+    relay_recorded(
+        wsl_exe_path(),
+        distro,
+        guest_exe,
+        args,
+        timeout,
+        interrupt,
+        recorder,
+    )
 }
 
 fn relay_recorded(
@@ -333,10 +370,11 @@ fn relay_recorded(
     guest_exe: &str,
     args: &[OsString],
     timeout: Duration,
+    interrupt: Option<RelayInterrupt<'_>>,
     recorder: &dyn WinOpRecorder,
 ) -> Result<Option<i32>, Wsl2Error> {
     record_win_op(recorder, WinOpKind::Wsl2GuestRelay, || {
-        exec_in_guest_with_program(&program?, distro, guest_exe, args, timeout)
+        exec_in_guest_with_program(&program?, distro, guest_exe, args, timeout, interrupt)
     })
 }
 
@@ -346,6 +384,7 @@ pub(crate) fn exec_in_guest_with_program(
     guest_exe: &str,
     args: &[OsString],
     timeout: Duration,
+    interrupt: Option<RelayInterrupt<'_>>,
 ) -> Result<Option<i32>, Wsl2Error> {
     if !(MIN_WSL_TIMEOUT..=MAX_RELAY_TIMEOUT).contains(&timeout) {
         return Err(Wsl2Error::new(
@@ -368,7 +407,7 @@ pub(crate) fn exec_in_guest_with_program(
             "arguments exceed the Windows command line limit",
         ));
     }
-    run::run_inherit(program, &argv, timeout)
+    run::run_inherit(program, &argv, timeout, interrupt)
 }
 
 /// テスト専用: 実行するプログラムを差し替えて公開 API と同じ処理（起動・出力解析・エラー変換）を行う。
@@ -395,6 +434,7 @@ pub mod test_support {
         guest_exe: &str,
         args: &[std::ffi::OsString],
         timeout: Duration,
+        interrupt: Option<super::RelayInterrupt<'_>>,
         recorder: &dyn crate::instrument::WinOpRecorder,
     ) -> Result<Option<i32>, Wsl2Error> {
         super::relay_recorded(
@@ -403,6 +443,7 @@ pub mod test_support {
             guest_exe,
             args,
             timeout,
+            interrupt,
             recorder,
         )
     }
@@ -658,6 +699,7 @@ mod tests {
             "/g",
             &fill(MAX_COMMAND_LINE),
             Duration::from_secs(1),
+            None,
         );
         assert!(!matches!(&at, Err(e) if e.message() == too_long), "{at:?}");
         let e = exec_in_guest_with_program(
@@ -666,6 +708,7 @@ mod tests {
             "/g",
             &fill(MAX_COMMAND_LINE + 1),
             Duration::from_secs(1),
+            None,
         )
         .unwrap_err();
         assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument);

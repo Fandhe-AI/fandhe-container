@@ -16,6 +16,11 @@ path = "src/main.rs"
 [dependencies]
 fandhe-container-platform-windows = { path = "../platform-windows" }
 
+# Ctrl+C・Ctrl+Break の受け口（SetConsoleCtrlHandler。#4680・#2230 の D8）。利用は src/sys.rs に閉じる。
+# 版は workspace の =0.61.2（承認 #371）のまま、使う名前空間の feature だけを列挙する。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+
 # 結合試験 tests/relay.rs が偽 wsl.exe を渡すための試験専用の口（本番のビルドには入らない）。
 [dev-dependencies]
 fandhe-container-platform-windows = { path = "../platform-windows", features = ["wsl2-test-support"] }

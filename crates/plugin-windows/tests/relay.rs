@@ -2,7 +2,8 @@
 //!
 //! 本ファイルの試験バイナリが 3 役を兼ねる（`harness = false`）。
 //! - 偽 `wsl.exe`: 自身を `wsl(.exe)` の名前で複製したもの。受けた argv・stdin を写し、指定の終了コードで終わる
-//! - runner: `--relay-runner` で `exec_in_guest_with_program` と `finish` を通し、その終了コードで終わる
+//! - runner: `--relay-runner` で `exec_in_guest_with_program` と `finish` を通し、その終了コードで終わる。
+//!   割り込みの場面は Ctrl+C の受け口を登録し、中継の開始から 200ms 後に印を立てる（実際のイベントは #4688）
 //! - driver: 上の 2 つを子プロセスで起動して具体値で照合する
 //!
 //! 本物の `wsl.exe` は使わない（実機の確認は #4688）。
@@ -18,14 +19,18 @@ use fandhe_container_platform_windows::instrument::{
 };
 use fandhe_container_platform_windows::wsl2::test_support::exec_in_guest_with_program;
 use fandhe_container_platform_windows::wsl2::{
-    DistroName, MAX_RELAY_TIMEOUT, Wsl2ErrorCode, wsl_exe_path,
+    DistroName, MAX_RELAY_TIMEOUT, RelayInterrupt, Wsl2ErrorCode, wsl_exe_path,
 };
-use fandhe_container_plugin_windows::{GUEST_CLI, StderrJsonRecorder, finish};
+use fandhe_container_plugin_windows::{
+    GUEST_CLI, INTERRUPTED, StderrJsonRecorder, finish, install_interrupt_relay,
+};
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 
 const MARKER: &str = "fake-wsl-called";
+/// 割り込みの場面で、中継の開始から印を立てるまでの時間。
+const RAISE_AFTER: Duration = Duration::from_millis(200);
 #[cfg(windows)]
 const READY: &str = "hold-ready";
 #[cfg(windows)]
@@ -131,9 +136,9 @@ fn hold(_exe: &Path) -> ExitCode {
     ExitCode::from(103)
 }
 
-/// `--relay-runner <fake> <timeout_ms|max> -- <args...>`
+/// `--relay-runner <fake> <timeout_ms|max> <grace_ms|-> -- <args...>`。`-` は割り込みなし。
 fn runner(args: &[OsString]) -> ExitCode {
-    let [fake, timeout, sep, rest @ ..] = args else {
+    let [fake, timeout, grace, sep, rest @ ..] = args else {
         return ExitCode::from(104);
     };
     assert_eq!(sep, "--");
@@ -142,6 +147,20 @@ fn runner(args: &[OsString]) -> ExitCode {
         Some(ms) => Duration::from_millis(ms.parse().expect("ms")),
         None => panic!("timeout"),
     };
+    let interrupt = match grace.to_str() {
+        Some("-") => None,
+        Some(ms) => {
+            // 本番と同じ受け口を登録し、子の実行中に印を立てる（ハンドラの呼び出しの代わり）。
+            install_interrupt_relay().expect("install interrupt relay");
+            std::thread::spawn(|| {
+                std::thread::sleep(RAISE_AFTER);
+                INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let grace = Duration::from_millis(ms.parse().expect("grace ms"));
+            Some(RelayInterrupt::new(&INTERRUPTED, grace))
+        }
+        None => panic!("grace"),
+    };
     let distro = DistroName::parse("Ubuntu").expect("distro");
     let r = exec_in_guest_with_program(
         Path::new(fake),
@@ -149,6 +168,7 @@ fn runner(args: &[OsString]) -> ExitCode {
         GUEST_CLI,
         rest,
         timeout,
+        interrupt,
         &StderrJsonRecorder,
     );
     ExitCode::from(finish(r))
@@ -200,10 +220,15 @@ fn run(cmd: &mut Command, root: &Path, tag: &str, stdin: &str) -> Run {
 }
 
 fn runner_cmd(fake: &Path, timeout: &str, args: &[&str]) -> Command {
+    runner_cmd_grace(fake, timeout, "-", args)
+}
+
+fn runner_cmd_grace(fake: &Path, timeout: &str, grace: &str, args: &[&str]) -> Command {
     let mut c = Command::new(std::env::current_exe().expect("exe"));
     c.arg("--relay-runner")
         .arg(fake)
         .arg(timeout)
+        .arg(grace)
         .arg("--")
         .args(args);
     c
@@ -319,6 +344,52 @@ fn driver() {
     assert_grandchild_reclaimed(fake.parent().expect("dir"));
     println!("relay: timeout and reclamation ok");
 
+    // Ctrl+C の後も起動役は終わらず、猶予を過ぎたら Job で回収して TIMEOUT（7）（WIN-1・ERR-2）。
+    let r = run(
+        &mut runner_cmd_grace(&fake, "max", "1500", &["sleep"]),
+        &root,
+        "interrupt-sleep",
+        "",
+    );
+    assert_eq!(r.code, Some(7));
+    assert_eq!(
+        strip_op_line(&r.stderr, "failure"),
+        line(
+            "TIMEOUT",
+            "the WSL2 guest command did not finish before the deadline"
+        )
+    );
+    assert!(
+        r.elapsed >= RAISE_AFTER + Duration::from_millis(1500)
+            && r.elapsed < Duration::from_secs(30),
+        "elapsed {:?}",
+        r.elapsed
+    );
+    #[cfg(windows)]
+    assert_grandchild_reclaimed(fake.parent().expect("dir"));
+    // 猶予は元の期限を延ばさない（期限 500ms・猶予 10 秒でも 500ms 側で止まる）。
+    let r = run(
+        &mut runner_cmd_grace(&fake, "500", "10000", &["sleep"]),
+        &root,
+        "interrupt-no-extend",
+        "",
+    );
+    assert_eq!(r.code, Some(7));
+    assert!(
+        r.elapsed >= Duration::from_millis(500) && r.elapsed < Duration::from_secs(8),
+        "elapsed {:?}",
+        r.elapsed
+    );
+    // 猶予の内に終われば、ゲストの終了コードをそのまま返す。
+    let r = run(
+        &mut runner_cmd_grace(&fake, "max", "10000", &["exit", "3"]),
+        &root,
+        "interrupt-exit3",
+        "",
+    );
+    assert_eq!((r.code, strip_op_line(&r.stderr, "success")), (Some(3), ""));
+    println!("relay: interrupt grace and reclamation ok");
+
     // NUL・空白・引用符・非 ASCII・空は wsl.exe を起動せずに INVALID_ARGUMENT（2）。
     let dir = fake.parent().expect("dir");
     let _ = fs::remove_file(dir.join(MARKER));
@@ -344,7 +415,7 @@ fn driver() {
     }
     for (args, timeout) in &cases {
         let rec = Collect::default();
-        let e = exec_in_guest_with_program(&fake, &distro, GUEST_CLI, args, *timeout, &rec)
+        let e = exec_in_guest_with_program(&fake, &distro, GUEST_CLI, args, *timeout, None, &rec)
             .expect_err("rejected");
         assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument, "{timeout:?}");
         assert!(!e.message().contains(&root_str));

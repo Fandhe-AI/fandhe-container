@@ -30,13 +30,17 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use std::collections::VecDeque;
+
 use fandhe_container_platform_macos::config::VmConfigSpec;
+use fandhe_container_platform_macos::error::{PlatformError, VmError, VmOp};
+use fandhe_container_platform_macos::vm::VmState;
 use fandhe_container_plugin::{
     ControlMessage, JsonLinesPeerAuthObserver, PluginError, PluginErrorCode, RpcTimeout,
     RuntimeRequest, RuntimeResponse, RuntimeState, UdsListener, UdsStream, decode_message,
 };
 use fandhe_container_plugin_macos::adapter::{
-    BackendError, MacosBackend, MacosRuntimeAdapter, StopAllSummary,
+    BackendError, MacosBackend, MacosRuntimeAdapter, StopAllSummary, StopPoll, StopRequest,
 };
 use fandhe_container_plugin_macos::frame_loop::{LoopExit, serve_typed_until};
 use typed::*;
@@ -111,6 +115,14 @@ struct Record {
     stops: u32,
     /// 真なら launch が VM 生成後の期限切れ相当（`vm_may_exist` が真になる変種）で失敗する。
     fail_launch: bool,
+    /// 設定されていれば `request_stop` がこれを返す（既定は `Refused`）。
+    request: Option<StopRequest>,
+    /// `poll_stopped` が先頭から返す結果（空なら `QueryFailed`）。
+    polls: VecDeque<StopPoll>,
+    /// 真なら停止要求を電源断の途中（`Stopping`）で拒否する。
+    stopping_stop: bool,
+    /// 設定されていれば `stop_timeout` がこれを返す（既定 100 ms）。
+    stop_timeout: Option<Duration>,
 }
 
 /// `MacosBackend` の偽実装。本物の VZ を呼ばず、launch / stop の呼び出しだけを共有記録へ残す。
@@ -132,12 +144,42 @@ impl MacosBackend for TestBackend {
     }
 
     fn stop(&self, _handle: &u32) -> Result<(), BackendError> {
-        self.0.lock().expect("lock").stops += 1;
+        let mut r = self.0.lock().expect("lock");
+        r.stops += 1;
+        if r.stopping_stop {
+            return Err(BackendError::Platform(PlatformError::Vm(
+                VmError::InvalidState {
+                    op: VmOp::Stop,
+                    state: VmState::Stopping,
+                },
+            )));
+        }
         Ok(())
     }
 
     fn stop_timeout(&self) -> Duration {
-        Duration::from_millis(100)
+        self.0
+            .lock()
+            .expect("lock")
+            .stop_timeout
+            .unwrap_or(Duration::from_millis(100))
+    }
+
+    fn request_stop(&self, _handle: &u32) -> StopRequest {
+        self.0
+            .lock()
+            .expect("lock")
+            .request
+            .unwrap_or(StopRequest::Refused)
+    }
+
+    fn poll_stopped(&self, _handle: &u32, _within: Duration) -> StopPoll {
+        self.0
+            .lock()
+            .expect("lock")
+            .polls
+            .pop_front()
+            .unwrap_or(StopPoll::QueryFailed)
     }
 }
 
@@ -318,6 +360,44 @@ fn task115_6_mac1_disconnect_with_running_vm_is_stopped_by_stop_all() {
         }
     );
     assert_eq!(rec.lock().expect("lock").stops, 1);
+}
+
+/// MAC-4・REPAIR-5（#5242）: 切断時の回収で、強制停止を `Stopping` で断られた後の照会が 1 回失敗しても
+/// 待ちを抜けず、後から `Stopped` を確かめた要求済みの VM を graceful に数えて登録に残さない。
+#[test]
+fn mac4_repair5_5242_disconnect_stopping_wait_survives_query_failed() {
+    let mut h = E2e::start();
+    let b = h.plain("b1");
+    expect_ok(h.call(1, create("c1", &b, None)), 1);
+    expect_ok(h.call(2, start("c1")), 2);
+    {
+        let mut r = h.record.lock().expect("lock");
+        r.stop_timeout = Some(Duration::from_secs(1));
+        r.request = Some(StopRequest::Requested);
+        r.stopping_stop = true;
+        // 協調停止の待ちで 1 回、Stopping の後の待ちで 1 回照会に失敗してから止まる。
+        r.polls = [
+            StopPoll::QueryFailed,
+            StopPoll::QueryFailed,
+            StopPoll::Stopped,
+        ]
+        .into();
+    }
+    let (o, rec) = h.disconnect();
+    assert!(matches!(o.exit, Ok(LoopExit::PeerClosed)), "{:?}", o.exit);
+    assert_eq!(
+        o.summary,
+        StopAllSummary {
+            stopped: 1,
+            remaining: 0,
+            graceful: 1,
+            forced: 0,
+            already_stopped: 0,
+        }
+    );
+    let rec = rec.lock().expect("lock");
+    assert_eq!(rec.stops, 1);
+    assert!(rec.polls.is_empty());
 }
 
 /// MAC-1・PLUG-1: 停止フラグ（SIGTERM 相当）は接続が開いたままでも次の受信境界でループを抜け、VM を停止する。

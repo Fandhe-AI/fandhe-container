@@ -3762,10 +3762,18 @@ mod tests {
     }
 
     /// SIGUSR2（12）の保留ビット（`SigPnd`・`ShdPnd` の第 11 ビット）。
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     const KICK_BIT: u64 = 1 << 11;
 
     /// 呼び出しスレッドの保留シグナル集合（`/proc/thread-self/status` の `field`。tgkill 宛ては `SigPnd`）。
     /// 読めない・解析できないときは skip せず panic する。
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn thread_sig_pending(field: &str) -> u64 {
         let st = std::fs::read_to_string("/proc/thread-self/status")
             .expect("/proc/thread-self/status must be readable");
@@ -3777,11 +3785,19 @@ mod tests {
     }
 
     /// 実 `KickCell` へ kick する試験用の副作用（送れた回数を数える。`KvmRunMap` は使わない）。
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     struct CellFx {
         cell: Arc<sys::KickCell>,
         sent: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     impl WatchEffects for CellFx {
         fn set_exit(&self, _on: bool) {}
         fn kick(&self) {

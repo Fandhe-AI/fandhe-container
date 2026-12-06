@@ -10,33 +10,35 @@
 //! - 単位: パスの各プレフィックス（祖先・末端）ごと。[`CaseCollisionSet`] は木（親ノード＋畳み込み済みコンポーネント）で、
 //!   同じ親の下で畳み込み結果が同じなのに元の表記が異なるものを衝突とする（`a` と `A/b` のような深さ違いも検出）
 //! - 非衝突: 大文字小文字まで一致するファイル `a` とディレクトリ `a`（`a/b`）。ゲスト自身でも EEXIST / ENOTDIR になる種別の不一致
-//! - 大文字小文字の畳み込み（REPAIR-3）: 各文字へ lower → upper → lower（`fold_component`）。Unicode case folding の近似で、
-//!   APFS の `casefold` 表・NTFS の upcase table との厳密な一致は主張しない。見逃し（黙った上書き）より過検出（ゲストに見える
-//!   エラー）を選ぶため、`ß` は `"SS"`/`"ss"` と衝突する
-//! - NFC / NFD（TASK-21.1）: 名前は書き換えず、同じ親の下で正準等価（NFD が一致）な別表記も大文字小文字と同じく `ALREADY_EXISTS`
+//! - 大文字小文字の畳み込み（REPAIR-3）: 各文字へ lower → upper → lower（`fold_component`。3 段の理由は
+//!   `case_fold_chars` の doc）。Unicode case folding の近似で、APFS の `casefold` 表・NTFS の upcase table との
+//!   厳密な一致は主張しない。見逃し（黙った上書き）より過検出を選ぶため、`ß` は `"SS"`/`"ss"` と衝突する
+//! - NFC / NFD（TASK-21.1）: 名前は書き換えず、同じ親の下で正準等価（NFD が一致）な別表記も `ALREADY_EXISTS`
 //!   （ext4 は `é`（U+00E9）と `e` + U+0301 を別ファイルにできるが APFS は区別しない）。キーは `NFD → 大文字小文字の畳み込み → NFD`。
 //!   互換分解（NFKC/NFKD）は扱わず `①` と `1` は衝突しないが、畳み込みで展開される合字（`ﬁ` → `FI`）は `fi` と同一視される。
-//!   表は Unicode 17.0.0（正準分解は版が上がっても変わらない）。3 OS で同じ検出。方針は `docs/design/fs-normalization.md`（TASK-21.2）
+//!   表は Unicode 17.0.0（正準分解は版が上がっても変わらない）。3 OS で同じ検出。
+//!   方針は `docs/design/fs-normalization.md`（TASK-21.2）
 //!
 //! # 入力が `&str` である理由と検証の位置づけ
 //! - 入力はワイヤー上のゲスト（Linux）側 `/` 区切り相対パスで、ホストのパスではない。`std::path::Path` はホストの区切り文字
-//!   （Windows は `\`）に従いゲスト表現を誤解釈するため使わない（coding-rust.md の `PathBuf` / `Path::join` 規約はホストのパス用）
+//!   （Windows は `\`）に従いゲスト表現を誤解釈するため使わない
 //! - `validate_guest_relative_path` は先頭 `/`・`.`・`..`・空コンポーネント・NUL を `guest_path::check_rules`（`STRUCTURAL`）で拒否する
 //!   （禁止文字と長さ上限は、ホストの実在名も索引に入れるため意図して当てない。REPAIR-1）。表記ゆれ（`a//B` と `a/b`）で
 //!   衝突検出をすり抜けさせないための入力正規化で、パストラバーサル防止ではない（rootfs への閉じ込めは `guest_files` の責務）
 //!
 //! # パス長検証（TASK-20.1・IO-5・WIN-4）
 //! - [`measure_host_path_length`] / [`check_host_path_length`]: ホストの結合後フルパス（`&Path`）が `MAX_PATH`（260）を超えると
-//!   Windows ホストで失敗しうるため事前検出する（IO-5「260 文字超は警告またはエラーを明示返却」）。単位は UTF-16 コード単位
-//!   （非 UTF-8 は過小計数を避けバイト長を上界とする）。260 は許容・261 以上は超過で、終端 NUL を含む Win32 の実効 259 は
-//!   再解釈しない。長さ検証のみで閉じ込めの防御ではない。WIN-4 のフラグと Developer Mode 前提は [`check_host_path_length`] の doc（TASK-20.2）
+//!   Windows ホストで失敗しうるため事前検出する（IO-5）。単位は UTF-16 コード単位（非 UTF-8 はバイト長を
+//!   上界とする）。260 は許容・261 以上は超過（終端 NUL を含む Win32 の実効 259 は再解釈しない）。
+//!   長さ検証のみで閉じ込めの防御ではない。
+//!   WIN-4 との関係・前提は [`check_host_path_length`] の doc（TASK-20.2）
 //! - 未実装（REPAIR-3）: `\\?\` 長パス・`LongPathsEnabled`、コンポーネント単位の 255 制限
 //!
 //! # 既知の限界
 //! - Windows（Win32）固有の名前の同一視（末尾の `.` / 空白・8.3 短縮名・`CON` 等の予約名）は、spec（IO-5・WIN-4）が求めず、
 //!   WSL2 での発生が実機で未確認で、3 OS 一律に拒否すると `aux.c` 等まで拒否するため、いまは検出しない（オーナー判断。
 //!   観測は #379〔TASK-68.h1〕、再検討の条件は `docs/design/fs-normalization.md`）
-//! - 削除・リネームは追跡しない（登録は追加のみで、`Foo` を削除してから `foo` を作る等も衝突として報告する。過検出側）
+//! - 削除・リネームは追跡しない（`Foo` を削除してから `foo` を作る等も衝突として報告する。過検出側）
 //! - 非 UTF-8 ファイル名・実際の case folding 表との厳密な一致 → TASK-21 以降
 
 use std::collections::HashMap;
@@ -156,7 +158,7 @@ pub fn check_host_path_length(path: &Path) -> Result<HostPathLength, IoError> {
     Ok(length)
 }
 
-/// エラーメッセージ表示用に、パス先頭のみを有界に UTF-8 へ変換する（P0: 入力長に
+/// エラーメッセージ表示用に、パス先頭のみを有界に UTF-8 へ変換する（入力長に
 /// 比例するアロケーションを避ける。`to_string_lossy` の全体変換は使わない）。
 ///
 /// 先頭 `4 * (MAX_COLLISION_MESSAGE_PATH_CHARS + 1)` バイトだけを lossy 変換する。

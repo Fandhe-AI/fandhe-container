@@ -11,36 +11,27 @@
 //!   検証前に `body_len()`（最大 [`MAX_PAYLOAD_LEN`] + [`CHECKSUM_LEN`]）ぶんを確保して待ち、1 ビット化けた
 //!   `payload_len` で巨大確保・待ち続けが起きる。10 バイトだけで検証でき、化けた値を信用せず早期拒否できる。
 //!   偶発的破損の検出であり、改ざん耐性ではない（`docs/design/io-protocol.md`「範囲外」節）。
-//! - `version` の理由: ホスト側 CLI と microVM ゲストは別ビルドになり得るため、版ずれを壊れたペイロードと
-//!   誤解釈しない。Hello 交換のネゴシエーションは MVP では行わず、フレームごとの照合で不一致を検出する
-//!   （`docs/design/io-protocol.md`「バージョン方針」）。
+//! - `version` の理由: ホスト側 CLI と microVM ゲストは別ビルドになり得るため、
+//!   版ずれを壊れたペイロードと誤解釈しない。Hello 交換は MVP では行わず、
+//!   フレームごとの照合で検出する（同「バージョン方針」）。
 //! - 範囲外: request id・ACK status・種別ごとのペイロード長制約は [`crate::payload`] が定める（v1 は TASK-12.2、
 //!   v2 の Create / WriteFile / Close / Nack は IO-1・REPAIR-2）。ペイロードは不透明なバイト列として扱う。
 //! - [`FrameHeader`] は [`crate::transport::WireFrame`] を実装しない（`WireFrame` はフレーム全体 [`Frame`] の境界）。
 //!
-//! # 検証の順序（[`FrameHeader::from_bytes`]・[`Frame::decode_body`]）
-//!
-//! - `header_crc` が `bytes[0..6]` の再計算値と不一致: `DataLoss`（他フィールドは信用しない）
-//! - `version` が [`PROTOCOL_VERSION`] と不一致: `Unimplemented`
-//! - 種別が未知、またはペイロード長が [`MAX_PAYLOAD_LEN`] 超: `InvalidArgument`
-//! - [`Frame::decode_body`] はさらに、本体長が `payload_len + CHECKSUM_LEN` と不一致なら `InvalidArgument`、
-//!   トレーラ CRC（[`FrameChecksum`]。ヘッダの `[version][kind][payload_len]` ‖ ペイロードが対象）が不一致なら
-//!   `DataLoss`
+//! 検証の順序は [`FrameHeader::from_bytes`]・[`Frame::decode_body`] の doc を参照。
 //!
 //! # ストリーム読みの手順（TASK-12・TASK-13 が実装する想定。REPAIR-5・REPAIR-6）
-//! 1. 先頭 [`FRAME_HEADER_LEN`] バイトを読み、[`FrameHeader::from_bytes`] で検証する（拒否されれば巨大確保は
-//!    発生しない）
+//! 1. 先頭 [`FRAME_HEADER_LEN`] バイトを [`FrameHeader::from_bytes`] で検証する（拒否されれば巨大確保は発生しない）
 //! 2. [`crate::recv_limits::ReceiveLimits::admit`]（TASK-13.4）で設定上限（[`MAX_PAYLOAD_LEN`] 以下へ個別設定可）・
 //!    滞留件数を照合する（拒否されれば本体バッファは未確保）
 //! 3. [`FrameHeader::body_len`] ぶんを [`crate::recv_limits::AdmittedHeader::allocate_body`] で確保して読み、
 //!    [`crate::recv_limits::AdmittedHeader::decode_body`]（[`Frame::decode_body`] への委譲）へ渡す。UDS 受信ループ
-//!    （`crates/io/src/server.rs`）は所有権を受け取る内部変種 `AdmittedHeader::decode_body_owned` を使い、本体を
-//!    複製しない
+//!    （`crates/io/src/server.rs`）は所有権を受け取る内部変種 `AdmittedHeader::decode_body_owned` を使い、本体を複製しない
 //!
-//! 申告長に比例する確保は検証後だけ（security.md の DoS 対策）で、デコード経路の `copy_validated_payload`
-//! （非公開）の 1 か所に集約している（`Frame::decode_body_owned` は確保済みの本体を再利用する）。そこへ到達するのは
-//! 長さ検証とチェックサム検証の通過後だけで、早期拒否はユニットテストで示す（TASK-83.2）。受信側の読み取り上限には
-//! [`FrameHeader::body_len`] を使うこと。
+//! 申告長に比例する確保は検証後だけ（security.md の DoS 対策）で、デコード経路の非公開の `copy_validated_payload` の
+//! 1 か所に集約する（`Frame::decode_body_owned` は確保済みの本体を再利用する）。そこへ到達するのは
+//! 長さ検証とチェックサム検証の通過後だけで、早期拒否はユニットテストで示す（TASK-83.2）。
+//! 受信側の読み取り上限には [`FrameHeader::body_len`] を使う。
 
 use crate::error::{IoError, IoErrorCode};
 use crate::transport::{WireFrame, sealed};
@@ -431,17 +422,14 @@ impl Frame {
     /// # なぜ `header.to_bytes()`（10 バイト。`header_crc` を含む）ではなく
     /// `header.prefix_bytes()`（6 バイト）を使うか
     /// CRC-32C は線形写像であり、`M ‖ CRC(M)` を処理した後の CRC レジスタ状態は
-    /// `M` の中身によらず常に同じ定数（残差・residue）になる。もし `header_crc` を
-    /// 含む 10 バイト全体をここで対象にすると、`header_crc` が正しく再計算されて
-    /// さえいれば `version`・`kind`・`payload_len` にどんな値を入れても寄与が常に
-    /// 同一の定数になり、`payload` が同じである限りトレーラは「どの自己整合ヘッダを
-    /// 差し替えても同じ値」になる（実測: `version=1`・`payload_len=5` 固定・`kind` だけを
-    /// `Write`〜`FlushAck` に変えた 4 通りで、10 バイト全体を対象にすると全て
-    /// `0x64e6a5da` に一致する一方、6 バイトの `prefix_bytes()` を対象にすると 4 通りとも
-    /// 異なる値になる）。これは「トレーラは種別・長さフィールドの破壊も検出する」という
-    /// 本関数冒頭の契約と、`repair2_decode_rejects_kind_swapped_to_valid_kind` が確認する
-    /// 回帰点を静かに壊す（自己整合的に再構築された別種別のヘッダへの差し替えを検出
-    /// できなくなる）。`header_crc` を除いた `prefix_bytes()` を使うことで、この残差性質を回避する。
+    /// `M` の中身によらず常に同じ定数（残差・residue）になる。`header_crc` を含む
+    /// 10 バイト全体を対象にすると、`header_crc` が正しく再計算されてさえいれば
+    /// `version`・`kind`・`payload_len` の値によらず寄与が同一の定数になり、`payload` が
+    /// 同じならトレーラは「どの自己整合ヘッダへ差し替えても同じ値」になる（実測: `version=1`・
+    /// `payload_len=5` 固定で `kind` だけを `Write`〜`FlushAck` に変えた 4 通りが、10 バイト全体では
+    /// 全て `0x64e6a5da` に一致し、6 バイトでは 4 通りとも異なる値になる）。これは「トレーラは種別・長さ
+    /// フィールドの破壊も検出する」契約と、`repair2_decode_rejects_kind_swapped_to_valid_kind` が
+    /// 確認する回帰点を静かに壊す。`header_crc` を除いた `prefix_bytes()` で残差性質を回避する。
     fn compute_checksum(header: &FrameHeader, payload: &[u8]) -> FrameChecksum {
         let mut crc = crate::checksum::Crc32c::new();
         crc.update(&header.prefix_bytes());

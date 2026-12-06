@@ -9,36 +9,29 @@
 //!
 //! [`WritebackSettings`] は、1 接続の処理に要る [`crate::batch::BatchConfig`]
 //! （`serve_connection` 用）と [`crate::recv_limits::ReceiveLimits`]
-//! （`UdsServer::bind` 用）を単一の設定値から導く。[`crate::server::UdsServer::bind`]
-//! と [`crate::writeback::serve_connection`] は、他のトランスポート・テスト
-//! ダブルから汎用に呼べるよう、それぞれ `ReceiveLimits` / `BatchConfig` を
-//! 直接受け取る独立した公開関数のままである。
-//!
-//! [`WritebackSettings::batch_config`] / [`WritebackSettings::receive_limits`]
-//! を個別に呼ぶだけでは、異なる設定由来の値を渡す実装ミスを型で防げない。
-//! そのため [`WritebackSettings::bind`] は素の [`UdsServer`] ではなく設定を
-//! 保持するラッパー [`BoundWriteback`] を返し、[`BoundWriteback::accept`] が
-//! 返す [`BoundConnection`] も同じ設定を保持する。[`BoundConnection::serve`]
-//! は接続が生まれた [`WritebackSettings`] から [`crate::batch::BatchConfig`]
-//! を取り出し、値を渡す引数自体がないため別設定由来の値を混ぜられない。
-//! `UdsServer::bind` / `crate::writeback::serve_connection` を直接呼ぶ経路は
-//! 本型の保証範囲外で、呼び出し側が値の対応を保つ責任を負う。
+//! （`UdsServer::bind` 用）を単一の設定値から導く。[`crate::server::UdsServer::bind`] と
+//! [`crate::writeback::serve_connection`] は、他のトランスポート・テストダブルから汎用に呼べるよう、
+//! `ReceiveLimits` / `BatchConfig` を直接受け取る独立した公開関数のままである。
+//! 別設定由来の値を渡す実装ミスを型で防ぐため、[`WritebackSettings::bind`] は設定を保持する
+//! ラッパー [`BoundWriteback`] を返し、[`BoundWriteback::accept`] が返す
+//! [`BoundConnection`] も同じ設定を保持する。[`BoundConnection::serve`]
+//! は接続が生まれた設定から `BatchConfig` を取り出し、値を渡す引数自体がない。`UdsServer::bind` /
+//! `crate::writeback::serve_connection` を直接呼ぶ経路は本型の保証範囲外で、
+//! 呼び出し側が値の対応を保つ責任を負う。
 //!
 //! # 呼び出し文脈
-//! CLI バイナリ（`fandhe-container`）から `--batch-size` の値を受け取り
-//! [`WritebackSettings::from_batch_size_arg`] へ渡す配線は TASK-79（`crates/cli`）
-//! の責務で、本モジュールは「文字列 → 検証済み設定」までを提供する
-//! （REPAIR-3: CLI バイナリ自体はまだない）。TOML 等の宣言的設定ファイル
-//! （CLI-4・TASK-82）からの読み込みも対象外で、キー名として
+//! `--batch-size` の値を [`WritebackSettings::from_batch_size_arg`] へ渡す配線は
+//! TASK-79（`crates/cli`）の責務で、本モジュールは「文字列 → 検証済み設定」
+//! までを提供する（REPAIR-3: CLI バイナリ自体はまだない）。TOML 等の宣言的
+//! 設定ファイル（CLI-4・TASK-82）からの読み込みも対象外で、キー名として
 //! [`BATCH_SIZE_SETTING_KEY`] を予約する。
 //!
-//! `max_bytes`（バッチの累積バイト数上限）の CLI / 設定値（`--batch-bytes` 相当）は
-//! 対象外（REPAIR-3）。未フラッシュ滞留量の上限（IO-10・TASK-16.2）は
+//! `max_bytes`（バッチの累積バイト数上限）の CLI / 設定値（`--batch-bytes` 相当）は対象外（REPAIR-3）。
+//! 未フラッシュ滞留量の上限（IO-10・TASK-16.2）は
 //! [`WritebackSettings::with_unflushed_limit`] と [`parse_unflushed_limit`]
 //! （オプション名 [`UNFLUSHED_MAX_FRAMES_OPTION`]・[`UNFLUSHED_MAX_BYTES_OPTION`]、
 //! 設定キー [`UNFLUSHED_MAX_FRAMES_SETTING_KEY`]・[`UNFLUSHED_MAX_BYTES_SETTING_KEY`]）で
-//! 変更できる。CLI バイナリへの配線は TASK-79、TOML からの読み込みは TASK-82 が
-//! 担う（REPAIR-3）。
+//! 変更でき、CLI への配線は TASK-79、TOML からの読み込みは TASK-82 が担う。
 
 use std::path::Path;
 use std::str::FromStr;

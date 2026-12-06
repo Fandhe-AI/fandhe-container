@@ -1,11 +1,10 @@
 //! read / write 操作の計装連携点（REPAIR-4・TASK-84.5）。
 //!
-//! core の `OpRecorder`（成功・失敗件数とレイテンシ分布の集計。TASK-84.2）へ、io の
-//! read / write 経路が計測結果を渡すための境界。依存方向は `core → io` のため io は core の型を
-//! 参照できず、io 内の型だけで完結するトレイトを定める。接続は `docs/architecture.md` の
-//! 「計装アダプタの配置」に従い、io の操作を本番で呼び `OpRecorder` を持つ crate の newtype アダプタが
-//! 担う（`sample.kind().as_str()` を core の `OpName::new` へ渡し、`sample.outcome()` /
-//! `sample.latency()` を `OpRecorder::record` へ写す）。
+//! core の `OpRecorder`（成功・失敗件数とレイテンシ分布の集計。TASK-84.2）へ、io の read / write 経路が計測結果を
+//! 渡すための境界。依存方向は `core → io` のため io は core の型を参照できず、io 内の型だけで完結するトレイトを
+//! 定める。接続は `docs/architecture.md` の「計装アダプタの配置」に従い、io の操作を本番で呼び `OpRecorder` を持つ
+//! crate の newtype アダプタが担う（`sample.kind().as_str()` を core の `OpName::new` へ、
+//! `sample.outcome()` / `sample.latency()` を `OpRecorder::record` へ写す）。
 //!
 //! [`crate::observe::ServerObserver`] / [`crate::observe::SendObserver`] はイベントログ用で
 //! `&mut self`・接続単位・単一スレッド前提。本トレイトは集計用で、複数スレッド・複数接続から

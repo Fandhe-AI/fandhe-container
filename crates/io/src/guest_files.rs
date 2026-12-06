@@ -35,9 +35,9 @@
 //! - 衝突: 大文字小文字だけが違うエントリが無い。あれば自分の葉と新設した空の祖先だけを取り消して `AlreadyExists`。
 //!   再検証の読み取り失敗も取り消して `Internal`（検証できないまま sink を返さない）
 //!
-//! 取り消しは `remove_file_if_same` の手順 1〜5（その doc が正）で他者のデータを消さない: 同一性確認 → 自分だけが入れる私有
-//! ディレクトリ（mode `0o700`・所有者が実効 uid と確認）へ `renameat` → inode 一致時だけ `unlinkat`。別実体なら `linkat` で戻して
-//! `AlreadyExists`（`concurrent writer replaced the created guest file`）、戻せなければ私有ディレクトリへ残し退避先付きの
+//! 取り消しは `remove_file_if_same`（その doc の手順 1〜5 が正。同一性確認 → 私有ディレクトリへ `renameat` →
+//! inode 一致時だけ `unlinkat`）で他者のデータを消さない。別実体なら `linkat` で戻して `AlreadyExists`
+//! （`concurrent writer replaced the created guest file`）、戻せなければ私有ディレクトリへ残し退避先付きの
 //! `Internal`（`... entry left at ...`。fail-closed）。
 //!
 //! 保証の範囲（手順番号は `remove_file_if_same` の doc）:

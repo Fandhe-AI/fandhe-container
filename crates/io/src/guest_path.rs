@@ -2,20 +2,15 @@
 //! （IO-5・REPAIR-2・IO-1。`docs/design/io-protocol.md` の F5）。
 //!
 //! # 役割
-//! 「ゲスト相対パス」（`/` 区切りの UTF-8 文字列）の構文検証をこの型の
-//! [`GuestPath::parse`] だけに置く。検証を通らない値は作れないため、受け取る側は
-//! 再検証せずに済む（REPAIR-2）。OS に依存しない純関数で、`std::path::Path` も
-//! ファイルシステムも使わない。
+//! 「ゲスト相対パス」（`/` 区切りの UTF-8 文字列）の構文検証をこの型の [`GuestPath::parse`] だけに置く。
+//! 検証を通らない値は作れないため、受け取る側は再検証せずに済む（REPAIR-2）。OS に依存しない純関数で、
+//! `std::path::Path` もファイルシステムも使わない。
 //!
-//! # 呼び出し文脈
-//! 利用者は [`crate::guest_files::GuestFileCreator::create_file`] と、それを内部入口経由で呼ぶ
-//! `file_serve`（構文違反は Nack の `PathSyntax`）、`PipelineClient::create`（`GuestPath` を受ける）。
-//! ワイヤーペイロードの復号（`payload::decode_create`）は長さと UTF-8 だけを見て、構文検証
-//! （本型の `parse`）は呼ばず呼び出し側に委ねる。
-//!
-//! # 検証の層の分担
-//! 復号時は長さと UTF-8 だけ、構文は本型、IO-5 の大文字小文字衝突とホストパス長
-//! （260 文字）は `GuestFileCreator` 側が担う。
+//! # 呼び出し文脈と検証の層の分担
+//! 利用者は [`crate::guest_files::GuestFileCreator::create_file`] と、それを内部入口経由で呼ぶ `file_serve`
+//! （構文違反は Nack の `PathSyntax`）、`PipelineClient::create`（`GuestPath` を受ける）。
+//! ワイヤーペイロードの復号（`payload::decode_create`）は長さと UTF-8 だけを見て、構文検証（本型の `parse`）は
+//! 呼び出し側に委ね、IO-5 の大文字小文字衝突とホストパス長（260 文字）は `GuestFileCreator` 側が担う。
 //!
 //! 構文規則の本体は `check_rules` の 1 か所で、適用範囲は `GuestPathRules` の 3 定数で選ぶ（REPAIR-1）。
 //! `GUEST`（全規則。`GuestPath::parse`）・`STRUCTURAL`（構造規則だけ。`fs_normalize` の索引。

@@ -1908,23 +1908,17 @@ mod imp {
             send_frame_on(&mut self.stream, frame, timeout)
         }
 
-        /// `crate::protocol` の「ストリーム読みの手順」（1: 固定長ヘッダを読む→
-        /// 2: `FrameHeader::from_bytes` で検証→3: サーバーが受信してはならない
-        /// 応答系種別（`Ack`・`FlushAck`）を確保前に拒否→4: `ReceiveLimits::admit`
-        /// で確保前の受理判定→5: 検証済みの `body_len` を上限に本体を読む→
-        /// 6: `Frame::decode_body` に渡す）どおりに実装する。
+        /// `crate::protocol` の「ストリーム読みの手順」に沿って実装する（固定長ヘッダを読む→
+        /// `FrameHeader::from_bytes` で検証→サーバーが受信してはならない応答系種別（`Ack`・`FlushAck`）を
+        /// 確保前に拒否→`ReceiveLimits::admit` で確保前の受理判定→検証済みの `body_len` を上限に本体を読む→
+        /// `Frame::decode_body` に渡す）。
         ///
         /// # 応答フレームの拒否（IO-1・REPAIR-2）
-        /// UDS サーバー側はクライアントからの `Write` / `Flush` を受け取り
-        /// `Ack` / `FlushAck` を返す側であり、クライアントから `Ack` /
-        /// `FlushAck` が届くことはプロトコル違反（`Frame` 自体は妥当だが
-        /// 文脈上不正）である。ヘッダの `header_crc`・種別自体の検証
-        /// （`FrameHeader::from_bytes`）が通った直後・本体バッファを確保する
-        /// 前に拒否し、`IoErrorCode::InvalidArgument` を返す。他の拒否経路
-        /// （壊れたヘッダ・確保前の長さ超過）と同じく [`FrameSender::send_frame`]
-        /// / [`FrameReceiver::recv_frame`]（[`super::UdsConnection`]）の
-        /// poison 契約に従い、このエラーも呼び出し元で `Unavailable` への
-        /// 固定化に使われる。
+        /// サーバー側はクライアントからの `Write` / `Flush` を受け取り `Ack` / `FlushAck` を返す側のため、
+        /// クライアントから `Ack` / `FlushAck` が届くのはプロトコル違反（`Frame` 自体は妥当だが文脈上不正）である。
+        /// `FrameHeader::from_bytes` が通った直後・本体バッファを確保する前に `IoErrorCode::InvalidArgument` で
+        /// 拒否し、他の拒否経路と同じく [`FrameSender::send_frame`] / [`FrameReceiver::recv_frame`]
+        /// （[`super::UdsConnection`]）の poison 契約に従って、呼び出し元で `Unavailable` への固定化に使われる。
         ///
         /// `ReceiveLimits::admit` に渡す滞留件数（`pending_frames`）は常に
         /// `0` にする。この層は単一接続の送受信のみを担い、複数接続を跨いだ
@@ -1939,12 +1933,10 @@ mod imp {
         /// 場合はこの前提を見直す必要がある）。
         ///
         /// # 戻り値にフレーム種別を添える理由（観測。TASK-13.2.1）
-        /// ヘッダ検証（`FrameHeader::from_bytes`）を通過した時点でフレーム種別は
-        /// 確定するため、その後の拒否（応答系種別の拒否・`admit` の拒否・本体
-        /// 読み込み失敗）でも種別を呼び出し元（[`super::UdsConnection::recv_frame`]）
-        /// へ持ち帰り、[`crate::observe::ServerEvent::kind`] に載せられるように
-        /// する。ヘッダ自体の読み込み・検証に失敗した場合は種別が確定しないため
-        /// `None` のままにする。
+        /// ヘッダ検証を通過した時点でフレーム種別は確定するため、その後の拒否（応答系種別の拒否・
+        /// `admit` の拒否・本体読み込み失敗）でも種別を呼び出し元（[`super::UdsConnection::recv_frame`]）へ持ち帰り、
+        /// [`crate::observe::ServerEvent::kind`] に載せる。ヘッダ自体の読み込み・検証に失敗した場合は
+        /// 種別が確定しないため `None` のままにする。
         ///
         /// `limits` は [`super::UdsServer::bind`] が受け取った検証済みの
         /// [`ReceiveLimits`] を引き継いだもので、本関数は `ReceiveLimits::default()` を

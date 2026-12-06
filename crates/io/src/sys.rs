@@ -7,21 +7,18 @@
 //! （MVM-4・REPAIR-12。`docs/design/ffi-libc-check.md`）。
 //!
 //! # 提供するもの
-//! - peer credential（PLUG-12・security.md。`crates/io/src/server.rs`〔TASK-13.2.1〕が accept した
-//!   UDS 接続の検証用）: Linux は `SO_PEERCRED`、macOS は `getpeereid(2)` で接続元の接続時点の
-//!   実効 uid を取る。`geteuid(2)` の自プロセス euid は `ServerInner::bind` が bind 前に 1 回取得して
-//!   保存し、`check_socket_owner` と accept ごとの `verify_peer_credential` の基準にする
+//! - peer credential（PLUG-12・security.md。`crates/io/src/server.rs`〔TASK-13.2.1〕が accept した UDS 接続の検証用）:
+//!   Linux は `SO_PEERCRED`、macOS は `getpeereid(2)` で、接続元の実 uid ではなく接続を確立した時点の euid を取る
+//!   （setuid されたプロセスでは実 uid と異なりうる）。
+//!   uid がマップされない別 user namespace の接続元は `overflowuid`（Linux 既定 `65534`）として観測され、
+//!   本プロセスの euid と一致せず拒否される（`crate::server` モジュール doc「peer credential の検証」節）。
+//!   自プロセスの euid（`geteuid(2)`）は `ServerInner::bind` が bind 前に 1 回取得して保存し、
+//!   `check_socket_owner` と accept ごとの `verify_peer_credential` の基準にする
 //! - 永続化（IO-2・IO-3）: Linux は `syncfs(2)`（TASK-15.2.1・TASK-15.2.2）、macOS は
 //!   `F_FULLFSYNC`（[`full_fsync`]。TASK-15.3）
 //! - ハンドル相対のファイル操作（TASK-19.2・IO-5。Linux の x86_64 / aarch64・macOS）: `openat`・
 //!   `mkdirat`・`unlinkat`・`renameat`・`linkat`・`fdopendir`/`readdir`。`crate::guest_files` と
 //!   `AppendFileSink::open_in` が使う
-//!
-//! # 「実 uid」ではなく「接続時点の実効 uid（euid）」
-//! `SO_PEERCRED` も `getpeereid(2)` も、接続元の実 uid ではなく接続を確立した時点の euid を返す
-//! （setuid されたプロセスでは実 uid と異なりうる）。別の user namespace の接続元は uid がマップされて
-//! いなければ `overflowuid`（Linux 既定 `65534`）として観測され、本プロセスの euid と一致せず拒否される
-//! （`crate::server` モジュール doc「peer credential の検証」節）。
 //!
 //! # 契約（事前承認の条件を満たす設計）
 //! - `unsafe fn` は公開せず、公開するのは安全な関数のみ。すべての `unsafe` ブロック・
@@ -398,13 +395,11 @@ pub(crate) fn full_fsync(file: &std::fs::File) -> io::Result<()> {
 // 呼び出しごとの安全な入口だけを提供する（unsafe の範囲を最小にするため）。
 //
 // # アーキテクチャ差
-// `open(2)` のフラグは Linux でもアーキテクチャごとに値が違う。x86_64 は asm-generic の
-// `O_DIRECTORY = 0o200000`・`O_NOFOLLOW = 0o400000`、arm64 は独自に `O_DIRECTORY = 0o40000`・
-// `O_NOFOLLOW = 0o100000`（`O_DIRECT = 0o200000`・`O_LARGEFILE = 0o400000`）を定義する。
-// asm-generic の値を arm64 へ流用すると symlink 非追従の保証が失われるため、定数は
-// `beneath_consts` で OS・アーキテクチャごとに個別定義し固定値のテストで照合する
-// （coding-rust.md「定数を流用しない」）。対応外（Linux の x86_64 / aarch64 以外）では実装を
-// ビルドから除外し、同じシグネチャの関数が常に `Unsupported` を返す（fail-closed）。
+// `open(2)` のフラグは Linux でもアーキテクチャごとに値が違う（`O_DIRECTORY`・`O_NOFOLLOW` は x86_64 が
+// asm-generic の `0o200000`・`0o400000`、arm64 が `0o40000`・`0o100000`）。asm-generic の値を arm64 へ
+// 流用すると symlink 非追従の保証が失われるため、定数は `beneath_consts` で OS・アーキテクチャごとに
+// 個別定義し固定値のテストで照合する（coding-rust.md「定数を流用しない」）。対応外（Linux の
+// x86_64 / aarch64 以外）では実装をビルドから除外し、同じシグネチャの関数が常に `Unsupported` を返す（fail-closed）。
 //
 // # 構造体レイアウトの前提
 // `struct dirent` は先頭からの固定オフセットで `d_ino`（u64）と `d_name`（NUL 終端）だけを読む。

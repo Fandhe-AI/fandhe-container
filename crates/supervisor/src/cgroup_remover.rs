@@ -146,7 +146,9 @@ impl<R: ContainerCgroupRemover> ContainerCgroupRemover for GuestCgroupRemover<R>
         placement: &CgroupPlacement,
         recorder: &OpRecorder,
     ) -> Result<CgroupRemoval, TraitError> {
-        if *placement.scope() != fandhe_container_core::cgroups::guest_container_scope(id)? {
+        // ゲストの名前を組めない ID（`runtime` など）の記録はゲストのものではない。
+        let guest = fandhe_container_core::cgroups::guest_container_scope(id);
+        if !guest.is_ok_and(|g| g == *placement.scope()) {
             return self.0.remove_recorded(id, placement, recorder);
         }
         fandhe_container_core::cgroups::remove_guest_container_scope(
@@ -256,6 +258,16 @@ mod guest_tests {
     #[test]
     fn mac4_4659_non_guest_record_is_forwarded() {
         let id = ContainerId::new("c1".to_owned()).unwrap();
+        let r = GuestCgroupRemover(Inner(AtomicU32::new(0)));
+        let got = r.remove_recorded(&id, &placement("/user.slice/u.scope"), &OpRecorder::new());
+        assert_eq!(got.unwrap(), CgroupRemoval::Removed);
+        assert_eq!(r.0.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// MAC-4・CORE-3: ゲストの名前を組めない ID `runtime`（通常のホストでは起動できる）の記録も内側へ転送する。
+    #[test]
+    fn mac4_4659_runtime_id_record_is_forwarded() {
+        let id = ContainerId::new("runtime".to_owned()).unwrap();
         let r = GuestCgroupRemover(Inner(AtomicU32::new(0)));
         let got = r.remove_recorded(&id, &placement("/user.slice/u.scope"), &OpRecorder::new());
         assert_eq!(got.unwrap(), CgroupRemoval::Removed);

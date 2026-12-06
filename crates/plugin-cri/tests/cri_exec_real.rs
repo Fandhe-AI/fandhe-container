@@ -90,13 +90,38 @@ impl Drop for TempDir {
     }
 }
 
-/// 子プロセスのガード。Drop で kill し、期限つきで回収する（REPAIR-5）。
-struct ChildGuard(Child);
+/// 子プロセスのガード。Drop で kill し、期限つきで回収する（REPAIR-5）。2 つ目は plugin の stderr を受けるファイルの
+/// 置き場所（#5223 の診断。pipe と読み手のスレッドを持たないため、子孫が書き込み端を持っても待ちが生じない）。
+struct ChildGuard(Child, TempDir);
 
 impl ChildGuard {
     fn exited(&mut self) -> Option<std::process::ExitStatus> {
         self.0.try_wait().ok().flatten()
     }
+
+    /// 失敗の報告用の 1 行目（終了状態）と stderr の末尾（最大 `STDERR_TAIL_MAX` バイト）。
+    fn diagnostics(&mut self) -> String {
+        let status = self.exited();
+        let tail = match read_tail(&self.1.0.join(STDERR_FILE), STDERR_TAIL_MAX) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) => format!("<unreadable: {e}>"),
+        };
+        format!("plugin exit status={status:?} stderr tail:\n{tail}")
+    }
+}
+
+const STDERR_FILE: &str = "plugin.stderr";
+const STDERR_TAIL_MAX: u64 = 16 * 1024;
+
+/// ファイルの末尾 `max` バイト（短ければ全体）を返す。読む間に伸びても `max` を超えて確保しない。
+fn read_tail(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(max)))?;
+    let mut out = Vec::new();
+    f.take(max).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 impl Drop for ChildGuard {
@@ -115,15 +140,17 @@ impl Drop for ChildGuard {
 /// 環境を引き継いで本番バイナリを spawn する（`XDG_RUNTIME_DIR` 等を systemd --user の private ソケットへ届けるため
 /// `env_clear` しない）。
 fn spawn_server_inherit_env(bin: &Path, sock: &Path) -> ChildGuard {
+    let dir = TempDir::new("plugin-stderr");
+    let stderr = std::fs::File::create(dir.0.join(STDERR_FILE)).expect("create stderr file");
     let child = Command::new(bin)
         .arg("--socket")
         .arg(sock)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(stderr))
         .spawn()
         .expect("spawn plugin binary");
-    ChildGuard(child)
+    ChildGuard(child, dir)
 }
 
 /// plugin と supervisor だけを 0700 の専用ディレクトリへ複製して返す（SUP-14）。隣に特権ランチャーがあると
@@ -158,13 +185,8 @@ async fn connect_when_ready_with(
 ) -> Channel {
     let start = Instant::now();
     loop {
-        if let Some(status) = guard.exited() {
-            let mut err = String::new();
-            if let Some(mut s) = guard.0.stderr.take() {
-                use std::io::Read;
-                let _ = s.read_to_string(&mut err);
-            }
-            panic!("plugin binary exited early: {status:?}: {err}");
+        if guard.exited().is_some() {
+            panic!("plugin binary exited early: {}", guard.diagnostics());
         }
         if sock.exists() {
             match connect_uds_channel(sock, &config, Box::new(JsonLinesPeerAuthObserver::new()))
@@ -296,8 +318,8 @@ async fn exec_once(c: &mut RuntimeServiceClient<Channel>, id: &str, cmd: &[&str]
     });
     let (stdout, stderr, raw, goaway) = tokio::time::timeout(Duration::from_secs(90), join)
         .await
-        .expect("exec deadline")
-        .expect("join");
+        .unwrap_or_else(|_| panic!("exec deadline: cmd={cmd:?}"))
+        .unwrap_or_else(|e| panic!("exec join: cmd={cmd:?}: {e:?}"));
     let text = String::from_utf8_lossy(&raw).into_owned();
     let status = mini_json::parse(&text).unwrap_or_else(|| panic!("status is not JSON: {text}"));
     ExecOutcome {
@@ -2763,6 +2785,8 @@ async fn production_binary_exec_real() {
             }
             None => Err(reclaim::AttemptFailure::Deadline),
         };
+        // 失敗した回は、回収が plugin を差し替える前に、その終了状態と stderr の末尾を取っておく（#5223 の診断）。
+        let r2_diag = r2.is_err().then(|| lock_srv(&srv).guard.diagnostics());
         // 段 4 の後は plugin-cri が再起動済みなので、回収は共有の入れ物の最新の接続で行う（死んでいれば起動し直す）。
         let mut c = RuntimeServiceClient::new(lock_srv(&srv).ch.clone());
         let rr2 = reclaim::reclaim_restarting(
@@ -2776,6 +2800,14 @@ async fn production_binary_exec_real() {
         let rep2 = rr2.final_report();
         if let Some(line) = reclaim::left_line(TEST, rep2) {
             eprintln!("{line}");
+        }
+        if let Some(diag) = r2_diag {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "{TEST}: diag attempt 2 failed; reclaim restarted plugin={}\n{diag}",
+                rr2.restarted()
+            );
         }
         match r2 {
             // 成功時だけ「plugin が生きたまま」を確かめる。失敗・期限切れの回は起動し直しが正当なので、
@@ -2951,4 +2983,20 @@ fn cri2_4652_parse_cri_log_numbers() {
     let t = "2026-11-20T01:02:03.123456789Z stdout F line-4\n2026-11-20T01:02:03.323456789Z stdout F line-5\n2026-11-20T01:02:03.5";
     assert_eq!(parse_cri_log_numbers(t), vec![4, 5]);
     assert_eq!(parse_cri_log_numbers(""), Vec::<u64>::new());
+}
+
+/// stderr の末尾の読み取りが、上限を超えたら末尾 `max` バイトだけを、下回れば全体を返すことを具体値で固定する
+/// （#5223 の診断・REPAIR-4・REPAIR-12）。
+#[test]
+fn repair4_5223_read_tail_keeps_last_bytes() {
+    let dir = TempDir::new("read-tail");
+    let path = dir.0.join("f");
+    std::fs::write(&path, b"0123456789").expect("write");
+    assert_eq!(read_tail(&path, 4).expect("over"), b"6789");
+    assert_eq!(read_tail(&path, 10).expect("equal"), b"0123456789");
+    assert_eq!(read_tail(&path, 16).expect("under"), b"0123456789");
+    std::fs::write(&path, b"").expect("write empty");
+    assert_eq!(read_tail(&path, 4).expect("empty"), b"");
+    let missing = read_tail(&dir.0.join("missing"), 4).expect_err("missing");
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
 }

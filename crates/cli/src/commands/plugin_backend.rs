@@ -320,25 +320,28 @@ impl UnavailableAuditSink {
 const NOTICE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl UnavailableAuditSink {
-    /// 通知を別スレッドで `out` へ書き、`deadline` を超えたら待たずに戻る（REPAIR-5）。
-    /// 出力が詰まったスレッドは取り残すが、CLI は拒否を返してすぐ終了する。出力失敗・スレッド生成失敗は無視する。
-    fn notify_bounded(&self, mut out: Box<dyn Write + Send>, deadline: std::time::Duration) {
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let line = self.clone_for_notice();
-        let spawned = std::thread::Builder::new()
-            .name("audit-sink-notice".into())
-            .spawn(move || {
-                let _ = line.write_json_line(&mut *out);
-                let _ = out.flush();
-                let _ = tx.send(());
-            });
-        if spawned.is_ok() {
-            let _ = rx.recv_timeout(deadline);
+    /// 通知を [`write_bounded`] で `out` へ書く（REPAIR-5）。
+    fn notify_bounded(&self, out: Box<dyn Write + Send>, deadline: std::time::Duration) {
+        let mut line = Vec::new();
+        if self.write_json_line(&mut line).is_ok() {
+            write_bounded(line, out, deadline);
         }
     }
+}
 
-    fn clone_for_notice(&self) -> UnavailableAuditSink {
-        UnavailableAuditSink(self.0.clone())
+/// `bytes` を別スレッドで `out` へ書き、`deadline` を超えたら待たずに戻る（REPAIR-5）。
+/// 出力が詰まったスレッドは取り残すが、CLI は拒否を返してすぐ終了する。出力失敗・スレッド生成失敗は無視する。
+fn write_bounded(bytes: Vec<u8>, mut out: Box<dyn Write + Send>, deadline: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("audit-sink-notice".into())
+        .spawn(move || {
+            let _ = out.write_all(&bytes);
+            let _ = out.flush();
+            let _ = tx.send(());
+        });
+    if spawned.is_ok() {
+        let _ = rx.recv_timeout(deadline);
     }
 }
 
@@ -350,12 +353,74 @@ impl AuditSink for UnavailableAuditSink {
     }
 }
 
-/// 本番の記録先を作る（`<状態ルート>/@audit.log`。作れなければ常に失敗する sink）。
+/// 非 Linux のホストで監査の記録を残せなかった理由（SEC-4・#2430 の D1・D2・D4）。
+///
+/// 表示は #2027 の縮退の語彙（`component`・`operation`・`outcome: degraded`・固定の理由トークン）に載せる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostAuditGap {
+    /// 記録先を作れない。Windows ホストは記録先を持たない（W-C。記録はゲスト内の Linux 経路）。
+    NoSink,
+    /// 記録先（監査ファイル）への書き込みが失敗し、代替経路を持たない（macOS は N-0）。
+    NoFallback,
+}
+
+impl HostAuditGap {
+    /// 縮退の表示 1 行（LF なし。固定語彙だけで、パス・errno を含めない）。
+    const fn line(self) -> &'static str {
+        match self {
+            Self::NoSink => {
+                r#"{"component":"core.audit","operation":"audit_record","outcome":"degraded","reason":"no_audit_sink_on_host"}"#
+            }
+            Self::NoFallback => {
+                r#"{"component":"core.audit","operation":"audit_record","outcome":"degraded","reason":"no_audit_fallback_on_host"}"#
+            }
+        }
+    }
+}
+
+/// 非 Linux の本番の記録先。記録が失敗したら（`SinkFailed`）縮退の 1 行を stderr へ出し、失敗はそのまま返す
+/// （拒否は覆らない。表示は記録の成否を変えない）。
+struct HostAuditSink {
+    inner: Box<dyn AuditSink>,
+    gap: HostAuditGap,
+}
+
+impl HostAuditSink {
+    fn record_with_notice(
+        &self,
+        record: &AuditRecord,
+        out: Box<dyn Write + Send>,
+        deadline: std::time::Duration,
+    ) -> Result<(), TraitError> {
+        let result = self.inner.record(record);
+        if result.is_err() {
+            let mut line = self.gap.line().as_bytes().to_vec();
+            line.push(b'\n');
+            write_bounded(line, out, deadline);
+        }
+        result
+    }
+}
+
+impl AuditSink for HostAuditSink {
+    fn record(&self, record: &AuditRecord) -> Result<(), TraitError> {
+        self.record_with_notice(record, Box::new(std::io::stderr()), NOTICE_DEADLINE)
+    }
+}
+
+/// 本番の記録先を作る（`<状態ルート>/@audit.log`。作れなければ常に失敗する sink）。非 Linux からだけ呼ぶ
+/// （[`HostAuditGap::NoFallback`] は代替経路を持たないホストの語彙のため）。
 #[cfg_attr(target_os = "linux", allow(dead_code))]
-fn production_audit_sink(global: &GlobalArgs) -> Box<dyn AuditSink> {
+fn production_audit_sink(global: &GlobalArgs) -> HostAuditSink {
     match FileAuditSink::open_in_state_root(global.root.clone()) {
-        Ok(sink) => Box::new(sink),
-        Err(e) => Box::new(UnavailableAuditSink(e)),
+        Ok(sink) => HostAuditSink {
+            inner: Box::new(sink),
+            gap: HostAuditGap::NoFallback,
+        },
+        Err(e) => HostAuditSink {
+            inner: Box::new(UnavailableAuditSink(e)),
+            gap: HostAuditGap::NoSink,
+        },
     }
 }
 
@@ -370,11 +435,12 @@ fn production_audit_sink(global: &GlobalArgs) -> Box<dyn AuditSink> {
 /// - 監査（SEC-4・PLUG-11）: 信頼性検証の拒否 1 回につき層 `plugin_trust` の監査レコードを 1 件 `AuditSink`（本番は
 ///   `<状態ルート>/@audit.log` の `FileAuditSink`）へ記録する。記録先を作れないときは常に失敗する私的な sink を渡し
 ///   `AuditDelivery::SinkFailed` として扱う（黙って捨てない）。記録の成否は CLI の終了コード・構造化エラーを変えない。
-///   失敗の通知は sink 側が固定スキーマ 1 行を stderr へ出す（REPAIR-4。パス・errno は含めない）。
+///   失敗の通知は sink 側が固定スキーマ 1 行を stderr へ出し、続けて [`HostAuditGap`] の縮退の 1 行を出す（REPAIR-4・
+///   #2027 の語彙。パス・errno は含めない）。
 ///   記録に `container_id` は付けない（検証はコンテナを特定する前にバックエンドを解決するために走るため）。
-/// - 記録先: macOS は `FileStateStore`（OCI-5）の主経路で作れる（代替経路は未実装で、主経路が失敗すれば `SinkFailed`。
-///   #2430）。Windows は `FileStateStore::open` が設計上の恒久拒否（`FailedPrecondition`）を返し記録先を持たないため
-///   `SinkFailed` になる。Windows ホストの拒否 `unsupported` も記録を試みる。
+/// - 記録先（#2430 の決定）: macOS は `FileStateStore`（OCI-5）の監査ファイルだけで、代替経路を持たない（N-0。主経路が
+///   失敗すれば `SinkFailed`）。Windows ホストは記録先を持たない（W-C。`FileStateStore::open` の恒久拒否
+///   `FailedPrecondition` で `SinkFailed`。記録はゲスト内の Linux 経路が担う）。Windows ホストの拒否 `unsupported` も記録を試みる。
 /// - macOS（`plugin` feature あり）は発見・一覧・検証・監査・計測を core の入口 `open_backend_runtime` に任せ、
 ///   失敗の種別を [`BackendFailure`] へ写す（plugin-backend-wiring.md 4.10）。Windows はこの関数の中で発見・検証し
 ///   `TrustNotPerformedOnHost` で止まる。
@@ -417,7 +483,7 @@ pub(super) fn unavailable(global: &GlobalArgs) -> TraitError {
                 report,
                 ScopedAllowlists::load_default,
                 &recorder,
-                sink.as_ref(),
+                &sink,
             );
             export_ops(&recorder, std::env::var_os(OP_LOG_ENV).as_deref());
             e
@@ -453,7 +519,7 @@ fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitE
         BackendOpenOptions {
             discovery,
             warnings: &mut err,
-            sink: sink.as_ref(),
+            sink: &sink,
             peer_audit,
             recorder: Arc::clone(&recorder),
         },
@@ -763,6 +829,110 @@ mod tests {
             },
         );
         assert_eq!(sink.record(&rec), Err(want));
+    }
+
+    /// 書いたバイト列を共有する出力先（縮退の表示の照合用）。
+    #[derive(Clone, Default)]
+    struct SharedOut(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedOut {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("out").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn mount_record() -> AuditRecord {
+        AuditRecord::new(
+            AuditTimestamp::from_unix_duration(std::time::Duration::from_secs(1)),
+            AuditPid::new(1).expect("pid"),
+            AuditEvent::Mount {
+                path: None,
+                reason: None,
+            },
+        )
+    }
+
+    /// SEC-4・#2430 の D4: 縮退の表示は #2027 の語彙（`core.audit`・`degraded`）の固定の 1 行。
+    #[test]
+    fn sec4_4943_host_audit_gap_lines_are_fixed() {
+        assert_eq!(
+            HostAuditGap::NoSink.line(),
+            r#"{"component":"core.audit","operation":"audit_record","outcome":"degraded","reason":"no_audit_sink_on_host"}"#
+        );
+        assert_eq!(
+            HostAuditGap::NoFallback.line(),
+            r#"{"component":"core.audit","operation":"audit_record","outcome":"degraded","reason":"no_audit_fallback_on_host"}"#
+        );
+    }
+
+    /// SEC-4・#2430 の D4: 記録が失敗したときだけ縮退の 1 行を出し、失敗はそのまま返す（拒否・記録の成否を変えない）。
+    #[test]
+    fn sec4_4943_host_audit_sink_notices_only_on_failure() {
+        let ok = HostAuditSink {
+            inner: Box::new(CollectSink::new()),
+            gap: HostAuditGap::NoFallback,
+        };
+        let out = SharedOut::default();
+        assert_eq!(
+            ok.record_with_notice(&mount_record(), Box::new(out.clone()), NOTICE_DEADLINE),
+            Ok(())
+        );
+        assert!(out.0.lock().expect("out").is_empty());
+
+        let want = TraitError::new(ErrorCode::FailedPrecondition, "no store");
+        let failing = HostAuditSink {
+            inner: Box::new(UnavailableAuditSink(want.clone())),
+            gap: HostAuditGap::NoSink,
+        };
+        let out = SharedOut::default();
+        assert_eq!(
+            failing.record_with_notice(&mount_record(), Box::new(out.clone()), NOTICE_DEADLINE),
+            Err(want)
+        );
+        let text = String::from_utf8(out.0.lock().expect("out").clone()).expect("utf8");
+        assert_eq!(text, format!("{}\n", HostAuditGap::NoSink.line()));
+    }
+
+    /// SEC-4・PLUG-11・#2430 の D1（W-C）: Windows ホストの本番の記録先は `--root` の有無によらず作れず、記録は
+    /// `FailedPrecondition` で失敗する（`SinkFailed`）。拒否 `TrustNotPerformedOnHost` は覆らない。
+    #[cfg(windows)]
+    #[test]
+    fn sec4_4943_windows_host_has_no_audit_sink() {
+        let tmp = Tmp::new("windows-no-sink");
+        for root in [None, Some(tmp.0.clone())] {
+            let global = GlobalArgs {
+                root,
+                ..GlobalArgs::default()
+            };
+            let sink = production_audit_sink(&global);
+            assert_eq!(sink.gap, HostAuditGap::NoSink);
+            let e = sink
+                .inner
+                .record(&mount_record())
+                .expect_err("no audit sink on a Windows host");
+            assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+            let e = failure(BackendPlugin::Macos, report_with(&tmp, &["macos"]), &sink);
+            assert_eq!(e.code(), ErrorCode::Unimplemented);
+            assert_eq!(e.message(), MSG_TRUST_NOT_PERFORMED_ON_HOST);
+        }
+    }
+
+    /// SEC-4・#2430 の D2（N-0）: macOS は `--root` が無ければ記録先を作れない。作れたときの縮退の理由は代替経路なし。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sec4_4943_macos_audit_sink_gap() {
+        let sink = production_audit_sink(&GlobalArgs::default());
+        assert_eq!(sink.gap, HostAuditGap::NoSink);
+        assert!(sink.inner.record(&mount_record()).is_err());
+        let tmp = Tmp::new("macos-sink");
+        let sink = production_audit_sink(&GlobalArgs {
+            root: Some(tmp.0.join("state")),
+            ..GlobalArgs::default()
+        });
+        assert_eq!(sink.gap, HostAuditGap::NoFallback);
     }
 
     /// PLUG-11（Windows 等。Linux・macOS 以外）: ホストでは信頼性検証をしないため Unimplemented（fail-closed）。

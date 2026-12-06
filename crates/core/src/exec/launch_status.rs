@@ -1,14 +1,10 @@
-//! launch 経路の pivot 前段の結果を、子から親へ返す状態 pipe のワイヤー形式と判定（TASK-29 追補・#1815。
+//! launch 経路の pivot 前段の結果を、子から親へ返す状態 pipe のワイヤー形式と判定（TASK-29 追補。
 //! SEC-4・CORE-2・REPAIR-2・REPAIR-5）。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! `process::run_pre_pivot`（fork 後の子。`config.json` 由来の値を処理した後の untrusted なプロセス）の各段が
-//! 失敗しても、親は終了コードしか見えず、どの段がどの理由で失敗したか分からない。そこで子は pivot 前段の結果を
-//! bounded な pipe に 1 行書き（[`report_ready`]・[`report_failure`]）、親は期限つきで読んで
-//! （[`read_pre_pivot_status`]）判定し（[`resolve_pre_pivot_status`]）、拒否を呼び出し側から受け取った
-//! `AuditSink` へ書く。**子は sink に触らない**。呼び出し元は `launch_intermediate::spawn_container_via_intermediate`
-//! だけで、本番 launcher（`oci_runtime::ProductionLauncher`。#1816）が呼ぶ。
+//! `process::run_pre_pivot`（fork 後の子。`config.json` 由来の値を処理した untrusted なプロセス）の各段が失敗しても、
+//! 親は終了コードしか見えない。そこで子は結果を bounded な pipe に 1 行書き（[`report_ready`]・[`report_failure`]）、
+//! 親は期限つきで読んで（[`read_pre_pivot_status`]）判定し（[`resolve_pre_pivot_status`]）、拒否を `AuditSink` へ書く。子は sink
+//! に触らない。呼び出し元は `launch_intermediate` の起動入口だけ。
 //!
 //! # ワイヤー形式（ASCII 1 行・LF 終端・最大 [`PRE_PIVOT_STATUS_MAX_BYTES`] バイト）
 //!
@@ -17,11 +13,7 @@
 //! F <step> <CODE> <reason|->\n         段 <step> が失敗（<CODE> は ErrorCode、<reason> は違反理由コードか -）
 //! ```
 //!
-//! # exec 前の 2 行目（entrypoint 系の違反。SEC-4・#2624）
-//!
-//! 上の 1 行目（`P`）の後、PID 1 は seccomp の listener を送って C の ACK を待ち、エントリポイントの検証
-//! （`process::prepare_exec_child`）を経て `execveat` する。この検証の違反（`ViolationReason::ENTRYPOINT_REASONS`
-//! の 8 理由）を C が監査に記録できるよう、同じ状態 pipe に 2 行目を書く。
+//! 2 行目（entrypoint 系の違反。SEC-4）は `P` の後に書く:
 //!
 //! ```text
 //! R\n                                  検証の全手順が通り、`execveat` を呼ぶ直前
@@ -29,46 +21,44 @@
 //! X <CODE>\n                           `R` の後の `execveat` が戻った（errno 由来の失敗。#2716）
 //! ```
 //!
-//! 1 行目と 2 行目は先頭のトークン（`P`/`F` と `R`/`E`）で字句上も分かれ、取り違えは `Malformed` になる。
-//! 2 行目は C が `P` を読み終え、listener を受け取って ACK を返した**後**にしか書かれない（PID 1 は ACK を待ってから
-//! 検証へ進み、C は `P` の判定より前に listener を受け取らない）ため、2 行が 1 回の `read` に混ざらない。
-//! 復号は 1 行目と同じく厳格で、理由は `ViolationReason::from_entrypoint_token`（固定語彙の走査）で静的な値へ
-//! 引き直す。`E` 行の `<step>` も同じく固定語彙 [`ExecPhaseStep`] の許可リストで引き直し、未知の語・上限
-//! （1 語 48 バイト）を超える語・旧 3 語形式は `Malformed` にする（状態 pipe の両端は同じランタイムのバイナリなので
-//! 旧形式との互換は持たない。fail-closed）。
+//! - 2 行目（SEC-4）: PID 1 は `P` の後に listener を送って C の ACK を待ち、検証（`process::prepare_exec_child`）
+//!   を経て書く。違反は `ViolationReason::ENTRYPOINT_REASONS` の 8 理由。1 行目と 2 行目は先頭のトークン（`P`/`F` と
+//!   `R`/`E`）で字句上も分かれ、取り違えは `Malformed` になる。ACK の後にしか書かれない（C は `P`
+//!   の判定より前に listener を受け取らない）ため、2 行が 1 回の `read` に混ざらない。
+//! - `X`（SEC-4・CORE-5・ERR-1）: `<CODE>` は `process::exec_errno_to_code` の分類（`ErrorCode` の名前のみ。errno
+//!   の生値は運ばない）。親は `R` の後も EOF まで読み（[`read_exec_phase_until_close`]）、EOF だけなら成功（状態 pipe
+//!   は close-on-exec）、`X` なら起動失敗で PID 1 を回収する。完成した `E` 行・`R` に続く `X` 行は EOF
+//!   を待たずに判定する（REPAIR-5）。受理する形は `R\n`・`R\nX <CODE>\n`・`E ...\n` の 3 つだけで、他は `Malformed`。
+//! - `X` は監査に記録しない: ENOENT・ENOEXEC 等は設定の誤りで違反ではなく、EACCES・EPERM は DAC・noexec・Landlock・LSM
+//!   のどれによるか区別できず、Landlock / LSM
+//!   の拒否はカーネル側の監査が担うため（誤記録と二重記録を避ける。
+//!   この判断はオーナーが見直し得るもので、承認済みではない）。
+//! - 既知の限界: `R` から `execveat` の完了までの間にシグナルで死ぬと EOF
+//!   になり成功と判定される（生存確認は正当な短命プログラムを誤って失敗にするため入れない）。
+//! - 運ぶのは段の名前・`ErrorCode`・任意の違反理由コードだけで、英語メッセージ・パス・errno
+//!   文字列は運ばない。復号は厳格:
+//!   単一スペース区切り・フィールド数固定・全トークンが許可リスト内・末尾に余分なバイト無し。
+//!   未知の語・上限（1 語 48 バイト）超・旧 3 語形式は `Malformed`（fail-closed。状態 pipe
+//!   の両端は同じランタイムのバイナリなので旧形式との互換は持たない）。理由は
+//!   `ViolationReason::from_entrypoint_token`（固定語彙の走査）、`<step>`
+//!   は固定語彙の許可リストで静的な値へ引き直し、
+//!   親は引き直した静的トークンだけを監査レコードに入れる。
+//! - `CODE` と `reason` の整合（`reason.error_code()` との一致）は検査しない（`CODE` は情報用で、記録の有無は `reason`
+//!   だけで決まる。段 `mount_binds` と組で受ける user namespace 由来の 2 理由も同じ規則）。段と理由の整合は
+//!   [`launch_violation`] の許可リストで検査する。保護の適用失敗の 2 理由（段 `readonly_paths` / `masked_paths`。
+//!   SEC-4・SEC-2）に限り、親は `CODE` を復号した `ExecError::code` に使う（errno 由来の分類を保つため。`CODE`
+//!   は許可リストの `ErrorCode` 語彙に限られ、記録の有無・理由は変わらない）。
 //!
-//! # `R` の後の `execveat` の失敗（`X`。SEC-4・CORE-5・ERR-1・#2716）
+//! # 稼働中コンテナへの exec の失敗の行との対応（SUP-6・REPAIR-3）
 //!
-//! `R` の後に `execveat` が errno で失敗したら、子は `R` に続けて `X <CODE>` を書く。`<CODE>` は
-//! `process::exec_errno_to_code` による errno の分類（`ErrorCode` の名前のみ。errno の生値・文字列は運ばない）。
-//! 親は `R` の後も書き込み側が全て閉じる（EOF）まで読む（[`read_exec_phase_until_close`]）。EOF だけなら
-//! `execveat` の成功（状態 pipe は close-on-exec）、`X` が届けば起動失敗で、PID 1 は回収する。
-//! 完成した失敗報告（`E` 行、`R` に続く `X` 行）は EOF を待たずに判定する（子が stderr で詰まっても `Timeout` に置き換えない。REPAIR-5）。
-//! 受理する形は `R\n`・`R\nX <CODE>\n`・`E ...\n` の 3 つだけで、それ以外は `Malformed`（fail-closed）。
-//! **`X` は監査に記録しない**: ENOENT・ENOEXEC 等は設定の誤りで違反ではなく、EACCES・EPERM は DAC・noexec・
-//! Landlock・LSM のどれによるかをユーザー空間から区別できず、Landlock / LSM の拒否はカーネル側の監査が担うため
-//! （誤記録と二重記録を避ける。この判断はオーナーが見直し得るもので、承認済みではない）。既知の限界:
-//! `R` から `execveat` の完了までの間にシグナルで死ぬと EOF になり成功と判定される（EOF の後の生存確認は、
-//! すぐ終わる正当なプログラムを誤って失敗にするため入れない）。
-//!
-//! # 稼働中コンテナへの exec の失敗の行との対応（SUP-6・REPAIR-3・#2822）
-//!
-//! exec の子は同じ考え方（段・`ErrorCode`・理由コードだけを運ぶ）で、`<終了コード> <step> <CODE> <reason|->` の 4 語の
-//! 行を別の状態 pipe に書く。語彙 `process::ExecChildStep` は `F <step>` の `PrePivotStep` とは別で、対応は
-//! `ExecChildStep` の doc の表を正とする（要点: exec の `execveat` は本モジュールの `X`、`report_ready` は `R` を書けない
-//! 場合、`close_fds` から `stdio_null` の 12 段は本モジュールの `E` 行と同じトークンで運ぶ共有の段
-//! （[`LAUNCH_SHARED_EXEC_CHILD_STEPS`]。#2895。端末つき起動の `controlling_tty` を含む。#4070）。`parent_lifetime`・`cgroup_join`・`report_ready`・`execveat` は
-//! `E` 行では受けない。launch だけの段は `verify_caller`・`restriction_evidence`・`verify_root`・`landlock`・`pty` の 5 つ（`landlock` は Landlock 段の照合の違反 3 理由を運ぶ。#2130。`pty` は端末つき起動の init の pty の失敗。#4070）。
-//! `F <step>` の 14 段に対応する exec の段は無い）。
-//!
-//! 運ぶのは段の名前・`ErrorCode`・任意の違反理由コードだけで、英語メッセージ・パス・errno 文字列は運ばない。
-//! 復号は厳格（単一スペース区切り・フィールド数固定・全トークンが許可リスト内・末尾に余分なバイト無し）で、
-//! 親は固定語彙の許可リストで引き直した静的トークンだけを監査レコードに入れる。`CODE` と `reason` の整合
-//! （`reason.error_code()` との一致）は検査しない: `CODE` は情報用で、記録の有無は `reason` だけで決まるため
-//! （段 `mount_binds` と組で受ける user namespace 由来の 2 理由〔#2072〕も同じ規則）。段と理由の整合は
-//! 段つきの許可リスト（[`launch_violation`]）で検査する。ただし保護の適用失敗の 2 理由（段 `readonly_paths` /
-//! `masked_paths` と組。SEC-4・SEC-2・#2013）に限り、親は `CODE` を復号した `ExecError::code` に使う（errno 由来の
-//! 分類を保つため。`CODE` は許可リストの `ErrorCode` 語彙に限られ、記録の有無・理由は変わらない）。
+//! exec の子は同じ考え方で `<終了コード> <step> <CODE> <reason|->` の 4 語の行を別の状態 pipe に書く。語彙
+//! `process::ExecChildStep` は `F <step>` の `PrePivotStep` とは別で、対応は `ExecChildStep` の doc の表を正とする（要点: exec
+//! の `execveat` は本モジュールの `X`、`report_ready` は `R` を書けない場合に当たる）。`close_fds` から `stdio_null` の 12
+//! 段（端末つき起動の `controlling_tty` を含む）は `E`
+//! 行と同じトークンで運ぶ共有の段（[`LAUNCH_SHARED_EXEC_CHILD_STEPS`]）で、`parent_lifetime`・`cgroup_join`・`report_ready`・
+//! `execveat` は `E` 行では受けない。launch だけの段は `verify_caller`・`restriction_evidence`・`verify_root`・`landlock`（Landlock
+//! 段の照合の違反 3 理由を運ぶ）・`pty`（端末つき起動の init の pty の失敗）の 5 つ。`F <step>` の段に
+//! 対応する exec の段は無い。
 
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsFd as _;

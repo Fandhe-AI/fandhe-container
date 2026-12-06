@@ -1,19 +1,17 @@
-//! 診断ログ 1 行を「止まった出力先でも待たずに」出す経路（#1697・REPAIR-5・REPAIR-4）。
+//! 診断ログ 1 行を「止まった出力先でも待たずに」出す経路（REPAIR-5・REPAIR-4）。
 //!
-//! 役割: core が出す診断用の構造化ログ（`create_default_devices` の devpts の `gid=` 省略〔TASK-29 追補・#1656〕、
-//! 起動時の `pidfd_open` 失敗の縮退理由〔`LaunchPidfdUnavailable::log_line`。TASK-163 追補・#1617・SUP-6〕）の出力口。
-//! 旧来の `writeln!(std::io::stderr(), ..)` は、stderr の先が読み手の止まった満杯の pipe だと無期限に止まる
-//! （spawn から `wait_timeout` までの経路で止まるとハンドル返却と期限管理が効かない。PR #1683 の P0）。
-//! そのため `crate::sys::send_nonblocking_unix`（`MSG_DONTWAIT | MSG_NOSIGNAL` の `send(2)` 1 回）で、待たないと
-//! 保証できる出力先にだけ書き、それ以外は書かずに捨てる（fail-closed）。方式は plugin の `write_nonblocking`
-//! （#1605）と揃えた。出力先を広げる課題は #1673（plugin 側の方針。
-//! 延期表は PR #1757 で入り closed）の前例に倣うが、core の本経路は延期表を持たず、待たない保証の無い出力先では
-//! 捨てる方針を続ける（#4493）。`state_store` の `@lock` の unlock 失敗を非 Linux で記録しない判断（方式 (B)）の
-//! 詳細は `state_store` の `report_lock_release_to` の doc を参照。
+//! 役割: core が出す診断用の構造化ログ（`create_default_devices` の devpts の `gid=` 省略〔TASK-29 追補〕、起動時の
+//! `pidfd_open` 失敗の縮退理由〔`LaunchPidfdUnavailable::log_line`。TASK-163 追補・SUP-6〕）の出力口。
+//! `writeln!(std::io::stderr(), ..)` は、stderr の先が読み手の止まった満杯の pipe だと無期限に止まり、spawn から
+//! `wait_timeout` までの経路で止まるとハンドル返却と期限管理が効かない。そのため
+//! `crate::sys::send_nonblocking_unix`（`MSG_DONTWAIT | MSG_NOSIGNAL` の `send(2)` 1 回）で、
+//! 待たないと保証できる出力先にだけ書き、それ以外は書かずに捨てる（fail-closed）。方式は plugin の
+//! `write_nonblocking` と揃え、出力先を広げる課題は #1673（plugin 側の方針）に倣うが、core
+//! の本経路は延期表を持たず、待たない保証の無い出力先では捨てる方針を続ける（#4493）。`state_store` の
+//! `@lock` の unlock 失敗を非 Linux で記録しない判断は `report_lock_release_to` の doc を参照。
 //!
-//! 呼び出し元: `devices.rs` の `emit_devpts_gid_omitted`（fork した子の `create_default_devices`）、
-//! `process.rs` の `ContainerChild::spawned`（fork 直後の親）。supervisor の `log_entrypoint_mode` の載せ替えは
-//! `supervisor` の exec の `log_entrypoint_mode` がこの公開関数を使う（#1698）。
+//! 呼び出し元: `devices.rs` の `emit_devpts_gid_omitted`（fork した子の `create_default_devices`）、`process.rs` の
+//! `ContainerChild::spawned`（fork 直後の親）、`supervisor` の exec の `log_entrypoint_mode`。
 //!
 //! # 出力先の種別ごとの扱い（fd 2 の実体）
 //!
@@ -28,11 +26,12 @@
 //! | AF_UNIX 以外の socket（TCP・UDP 等） | 書かない | `Dropped(NotUnixSocket)` |
 //! | Linux の x86_64・aarch64 以外 | 書かない | `Dropped(NotUnixSocket)` |
 //!
-//! 後退の明記: 従来は止まり得る代わりに `2>file`・`| tee` の先にも出ていた行が、pipe・ファイル・端末では出なく
-//! なる。ブロックしないことを保証できる経路が AF_UNIX の socket に限られるため（通常ファイルの write は応答しない
-//! FUSE / NFS・FS freeze で止まり得る。pipe は共有 open file description を変えずに非ブロッキング化できず、
-//! 読み手が閉じた直後の write は `SIGPIPE` になる。TCP は socket ロックで待ち得る）。捨てた事実は戻り値で観測でき、
-//! 省略した事実そのものは別の経路でも観測できる（devpts は `DevptsOutcome::gid` が `None`、pidfd は
+//! 後退の明記: 止まり得る代わりに `2>file`・`| tee` の先にも出ていた行が、
+//! pipe・ファイル・端末では出なくなる。ブロックしないことを保証できる経路が AF_UNIX の socket
+//! に限られるため（通常ファイルの write は応答しない FUSE / NFS・FS freeze で止まり得る。pipe は共有 open file
+//! description を変えずには非ブロッキング化できず、読み手が閉じた直後の write は `SIGPIPE`。TCP は socket
+//! ロックで待ち得る）。捨てた事実は戻り値で観測でき、
+//! 省略した事実そのものも別の経路で観測できる（devpts は `DevptsOutcome::gid` が `None`、pidfd は
 //! `ContainerChild::pidfd_unavailable`）。
 //!
 //! # 契約

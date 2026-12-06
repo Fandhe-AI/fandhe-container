@@ -1,32 +1,30 @@
-//! 名前だけの `process.args[0]` の `PATH` 探索と、`/` を含む相対パスの cwd 起点の解決に使う、候補列・要素列の
-//! 組み立てと選択（OCI-1・OCI-4・TASK-55 追補・#2314・#2432）。
+//! 名前だけの `process.args[0]` の `PATH` 探索と、`/` を含む相対パスの cwd 起点の解決に使う、
+//! 候補列・要素列の組み立てと選択（OCI-1・OCI-4・TASK-55 追補）。
 //!
-//! `process::Entrypoint::search_path` が候補列を fork 前に作り（外部入力の検証と上限確認はここ）、
-//! pivot 後の子の `process::open_entrypoint` が [`select_candidate`] で 1 件を選ぶ。`/` を含む相対パスは
-//! `process::Entrypoint::cwd_relative` が [`relative_components`] で要素列にし、子が cwd の fd を起点に辿る。
+//! `process::Entrypoint::search_path` が候補列を fork 前に作り（外部入力の検証と上限確認はここ）、pivot 後の子の
+//! `process::open_entrypoint` が [`select_candidate`] で 1 件を選ぶ。`/` を含む相対パスは `process::Entrypoint::cwd_relative` が
+//! [`relative_components`] で要素列にし、子が cwd の fd を起点に辿る。
 //!
 //! # 根拠（一次情報）
 //!
-//! - OCI runtime-spec v1.2.0 `config.md` の `process.args`: 先頭要素は `execvp` の *file* と同じ意味で使う。
-//!   `/` を含まない名前は `PATH` で探す
-//! - runc v1.2.0 `libcontainer/standard_init_linux.go`: pivot 後に `exec.LookPath(Args[0])` を呼び、見つからなければ
-//!   起動を失敗させる。探索の `PATH` は `init_linux.go` が `os.Clearenv()` の後に `process.env` を順に `Setenv`
-//!   した結果（同じ KEY は後勝ち）。`PATH` が無ければ既定値を補わず not found
-//! - Go `os/exec.LookPath`: 候補ごとに「ディレクトリでなく、実行ビットがある」ものを採り、尽きたら `ErrNotFound`
+//! - OCI runtime-spec v1.2.0 `config.md` の `process.args`: 先頭要素は `execvp` の *file* と同じ意味で使い、`/` を含まない名前は `PATH`
+//!   で探す。
+//! - runc v1.2.0 `libcontainer/standard_init_linux.go`: pivot 後に `exec.LookPath(Args[0])` を呼び、
+//!   見つからなければ起動を失敗させる。探索の `PATH` は `init_linux.go` が `os.Clearenv()` の後に `process.env` を順に
+//!   `Setenv` した結果（同じ KEY は後勝ち）。`PATH` が無ければ既定値を補わず not found。
+//! - Go `os/exec.LookPath`: 候補ごとに「ディレクトリでなく、実行ビットがある」ものを採り、尽きたら `ErrNotFound`。
 //!
-//! # runc との差（fail-closed 側の差）
+//! # runc との差（fail-closed 側）
 //!
-//! - 絶対パスでない `PATH` 要素（空・`.`・`bin` 等）は探索しない（Go は `ErrDot` で失敗する。ここでは cwd 相対の
-//!   探索経路そのものを作らない）
-//! - 実行可否は mode の `0111` で判定する（`eaccess(X_OK)` ではない）。他者にだけ実行ビットがある候補は
-//!   `execveat` が `EACCES`（終了コード 126）になり得る
-//! - `/` を含む相対パス（`./x`・`bin/app`）は `PATH` を引かず、pivot と `process.cwd` の適用後に cwd 起点で解決する
-//!   （runtime-spec・runc と同じ。#2432）。差は 2 点で、いずれも fail-closed 側: `..` 要素は字句の段階で
-//!   `InvalidArgument` にする（runc は辿る）／中間のディレクトリ要素が symlink なら拒否する（最終要素の symlink は
-//!   辿る）。`.` と空要素（`a//b`）は飛ばし、末尾の `/` は最終要素が無いとして拒否する。`Entrypoint::search_path` は
-//!   これまでどおり `/` を含む名前を拒否する
-//!
-//! # 閉じ込め
+//! - 絶対パスでない `PATH` 要素（空・`.`・`bin` 等）は探索しない（Go は `ErrDot` で失敗する。ここでは cwd
+//!   相対の探索経路そのものを作らない）。
+//! - 実行可否は mode の `0111` で判定する（`eaccess(X_OK)` ではない）。他者にだけ実行ビットがある候補は `execveat` が
+//!   `EACCES`（終了コード 126）になり得る。
+//! - `/` を含む相対パス（`./x`・`bin/app`）は `PATH` を引かず、pivot と `process.cwd` の適用後に cwd
+//!   起点で解決する（runtime-spec・runc と同じ）。差は 2 点で、いずれも fail-closed 側: `..` 要素は字句の段階で
+//!   `InvalidArgument`（runc は辿る）、中間のディレクトリ要素が symlink なら拒否する（最終要素の symlink
+//!   は辿る）。`.` と空要素（`a//b`）は飛ばし、末尾の `/` は最終要素が無いとして拒否する。
+//!   `Entrypoint::search_path` は `/` を含む名前を拒否する。
 //!
 //! 探索（実ファイルの `openat`）は `pivot_root` 後の子でだけ行う。`/` は rootfs で旧 root は切り離し済みのため、
 //! 絶対 symlink・`..` は rootfs の外へ出られない（SEC-1）。
@@ -79,7 +77,7 @@ pub(super) fn validate_name(name: &OsStr) -> Result<(), ExecError> {
     Ok(())
 }
 
-/// `/` を含む相対パスを、cwd から辿る要素列にする（OCI-1・OCI-4・#2432）。
+/// `/` を含む相対パスを、cwd から辿る要素列にする（OCI-1・OCI-4）。
 ///
 /// 空・NUL・先頭 `/`・`/` を含まない名前・`..` 要素・末尾 `/`・末尾 `.`・上限超過は `InvalidArgument`（段 `Validate`）。
 /// `.` と空要素は飛ばす。全長・要素数・要素長の上限は確保の前に確かめる。戻り値は 1 件以上の要素
@@ -262,7 +260,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::InvalidArgument);
     }
 
-    /// OCI-1・OCI-4（#2432）: `./x`・`a/b` の要素分解。`.` と空要素は飛ばす。
+    /// OCI-1・OCI-4: `./x`・`a/b` の要素分解。`.` と空要素は飛ばす。
     #[test]
     fn oci1_oci4_relative_components_split() {
         let cases: [(&str, &[&str]); 5] = [
@@ -278,7 +276,7 @@ mod tests {
         }
     }
 
-    /// OCI-1・OCI-4（#2432）: `../x`・末尾 `/`・絶対パス・名前だけ・NUL・空は `InvalidArgument`（段 `Validate`）。
+    /// OCI-1・OCI-4: `../x`・末尾 `/`・絶対パス・名前だけ・NUL・空は `InvalidArgument`（段 `Validate`）。
     #[test]
     fn oci1_oci4_relative_components_rejects() {
         let deep = vec!["a"; RELATIVE_MAX_COMPONENTS + 1].join("/");
@@ -308,7 +306,7 @@ mod tests {
         }
     }
 
-    /// OCI-1・OCI-4（#2432）: 要素数・要素長・全長の上限ちょうどは受理する。
+    /// OCI-1・OCI-4: 要素数・要素長・全長の上限ちょうどは受理する。
     #[test]
     fn oci1_oci4_relative_components_limits_boundary() {
         let ok = vec!["a"; RELATIVE_MAX_COMPONENTS].join("/");

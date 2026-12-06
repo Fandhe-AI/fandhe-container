@@ -1,53 +1,48 @@
 //! secrets / configs の注入（SUP-12・TASK-169.4.2・SEC-1・MS-9）。専用 tmpfs へ書き込み、read-only にする。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! supervisor の `container_options` が解析した [`InjectedFileSet`] を、`crate::exec` の最小実行フローの
-//! 「[`mount_tmpfs`](super::mount_tmpfs) の後・[`pivot_root`](super::pivot_root) の前」で注入する。
+//! supervisor の `container_options` が解析した [`InjectedFileSet`] を、「[`mount_tmpfs`](super::mount_tmpfs)
+//! の後・[`pivot_root`](super::pivot_root) の前」
+//! で注入する（`prepare_rootfs -> create_default_devices -> mount_tmpfs -> inject_files -> pivot_root`）。
+//! 親ディレクトリごとに専用 tmpfs を 1 つ作り（rw・`nosuid,nodev,noexec`）、そのルート fd
+//! の直下へ内容を書いてから read-only にする。コンテナ内からは書き込み・削除・`chmod` がすべて `EROFS`
+//! で拒否される（`CAP_SYS_ADMIN` と `mount_setattr`・`mount` の seccomp 拒否で ro を外せない。SEC-1）。
 //!
 //! ```text
 //! prepare_rootfs -> create_default_devices -> mount_tmpfs -> inject_files(&isolation, &prepared, &set) -> pivot_root
 //! ```
 //!
-//! 親ディレクトリごとに専用 tmpfs を 1 つ作り（rw・`nosuid,nodev,noexec`）、その tmpfs のルート fd の直下へ
-//! 内容を書いてから read-only にする。コンテナ内からは書き込み・削除・`chmod` がすべて `EROFS` で
-//! 拒否される（`CAP_SYS_ADMIN` と `mount_setattr`・`mount` の seccomp 拒否により ro を外せない。SEC-1）。
-//!
 //! # 契約
 //!
-//! - **内容の置き場**: 書き込み先は事後検証で「マウント前とは別マウントの tmpfs」と確かめた tmpfs ルートの
-//!   fd だけ。rootfs（ホスト上のディレクトリ）へ内容が書かれる経路を作らない（内容がホストのディスクに
-//!   残らないことの中核の不変条件）。作成は `O_EXCL|O_NOFOLLOW`、モードは作成後に `fchmod` で設定する
-//! - **fd 起点・移動検査**: 親ディレクトリは [`mount_tmpfs`](super::mount_tmpfs) と同じ `open_chain` で 1 要素ずつ
-//!   辿り（symlink・非ディレクトリは違反記録付きで拒否）、shared propagation 上へはマウントせず、固定後の
-//!   移動を検査する。既存の**空でない**ディレクトリは覆い隠さず拒否する（fail-closed）
-//! - **read-only 化**: `mount_setattr(2)` + `MOUNT_ATTR_RDONLY` を、`fsmount` で得た自分のマウントのルート fd に
-//!   `AT_EMPTY_PATH` で掛ける（#1620）。パス文字列（`/proc/thread-self/fd/N`）を経由せず再解決の余地がない。
-//!   `attr_clr` = 0 のためロック済みの `nosuid,nodev,noexec` を落とさない。立つのはマウント単位の `ro` で、同じ
-//!   superblock の別マウントは作らないため `EROFS` の保証は変わらない。書き込み用の fd は閉じてから呼ぶ
-//!   （残っていると `EBUSY`）。未対応カーネル（Linux 5.12 未満）は `unimplemented` で拒否し `mount(2)` へ縮退しない。
-//!   ro 化した後に mountinfo の per-mount options に `ro` があることを確かめ、無ければ失敗する
-//! - **エラー message**: 内容は含めない。マウント先・ファイル名は [`display_destination`] のエスケープと
-//!   切り詰めを通す（ログ注入の防止）
-//! - **失敗時の後始末**: [`mount_tmpfs`](super::mount_tmpfs) と同じ（`roll_back`）。この呼び出しでマウントした
-//!   tmpfs を新しい順に外し、自分で作ったディレクトリだけを消す。umount の失敗は元のエラーの message に
-//!   `; cleanup failed: ...` として併記する（REPAIR-4）。呼び出し後もプロセスは破棄する
-//! - **同一スレッド**: `MountIsolation::establish` と同じスレッドで呼ぶ
+//! - 内容の置き場: 書き込み先は事後検証で「マウント前とは別マウントの tmpfs」と確かめた tmpfs ルートの fd
+//!   だけ。rootfs（ホスト上のディレクトリ）
+//!   へ内容が書かれる経路を作らない（内容がホストのディスクに残らないことの中核の不変条件）。作成は
+//!   `O_EXCL|O_NOFOLLOW`、モードは作成後に `fchmod` で設定する。内容の置き場は [`InjectedContent`] の doc を参照（secret
+//!   は封印 memfd から `sendfile`）。
+//! - fd 起点・移動検査: 親ディレクトリは [`mount_tmpfs`](super::mount_tmpfs) と同じ `open_chain` で 1
+//!   要素ずつ辿り（symlink・非ディレクトリは違反記録付きで拒否）、shared 上へはマウントせず、
+//!   固定後の移動を検査する。既存の空でないディレクトリは覆い隠さず拒否する（fail-closed）。
+//! - read-only 化: `mount_setattr(2)` + `MOUNT_ATTR_RDONLY` を、`fsmount` で得た自分のマウントのルート fd に `AT_EMPTY_PATH`
+//!   で掛ける（パス文字列〔`/proc/thread-self/fd/N`〕を経由せず再解決の余地がない）。`attr_clr` = 0 でロック済みの
+//!   `nosuid,nodev,noexec` を落とさない。立つのはマウント単位の `ro` で、同じ superblock
+//!   の別マウントは作らないため `EROFS` の保証は変わらない。書き込み用の fd は閉じてから呼ぶ（残ると
+//!   `EBUSY`）。Linux 5.12 未満は `unimplemented` で拒否し `mount(2)` へ縮退しない。ro 化した後に mountinfo の per-mount
+//!   options に `ro` があることを確かめ、無ければ失敗する。
+//! - エラー message: 内容は含めない。マウント先・ファイル名は [`display_destination`]
+//!   のエスケープと切り詰めを通す（ログ注入の防止）。
+//! - 失敗時: [`mount_tmpfs`](super::mount_tmpfs) と同じ（`roll_back`）。マウントした tmpfs を新しい順に外し、
+//!   自分で作ったディレクトリだけを消す。umount の失敗は元のエラーの message に `; cleanup failed: ...`
+//!   として併記する（REPAIR-4）。呼び出し後もプロセスは破棄する。
+//! - 同じスレッド: `MountIsolation::establish` と同じスレッドで呼ぶ。
 //!
 //! # 未対応（REPAIR-3: 実装済みを装わない）
 //!
-//! 本番 launcher・CLI・stack（TOML）からの配線、uid / gid 指定、単一ファイルの bind 注入（既存ディレクトリへ
-//! 1 ファイルだけ見せる）、利用者 tmpfs の配下への注入（`/run` を tmpfs にした上で `/run/secrets` を注入する
-//! 構成は [`InjectedFileSet::check_against_tmpfs`] が拒否する）、tmpfs のスワップ退避の抑止（`noswap`。
-//! カーネル版数依存）。
-//! 内容の置き場は [`InjectedContent`] の doc を参照（secret は封印 memfd から `sendfile` で書く。#2628）。
+//! 本番 launcher・CLI・stack（TOML）からの配線、uid / gid 指定、単一ファイルの bind 注入（既存ディレクトリへ 1
+//! ファイルだけ見せる）、利用者 tmpfs の配下への注入（`/run` を tmpfs にした上で `/run/secrets` を注入する構成は
+//! [`InjectedFileSet::check_against_tmpfs`] が拒否する）、tmpfs のスワップ退避の抑止（`noswap`。カーネル版数依存）。
 //!
-//! # 単体テストの安全策
-//!
-//! `mount(2)` 系・`mount_setattr(2)`・`umount2(2)` は `cfg(test)` では dry-run に差し替わる。このとき実 tmpfs が無いため、
-//! ファイルは一時ディレクトリ配下（rootfs の代わり）へ作られる（単体テスト限定の挙動）。実機での挙動は結合試験
-//! `tests/inject_files.rs`（`-- --ignored`）で確認する。
-//! tmpfs マウントの失敗は `tmpfs::tests::MOUNT_FAIL` で注入できる（#2248・#2398。SEC-2・REPAIR-12）。
+//! 単体テストでは `mount(2)` 系・`mount_setattr(2)`・`umount2(2)` が dry-run になる。このとき実 tmpfs が無いため、
+//! ファイルは一時ディレクトリ配下（rootfs の代わり）へ作られる（単体テスト限定の挙動）。実機は
+//! `tests/inject_files.rs`（`-- --ignored`）、tmpfs マウントの失敗の注入は `tmpfs::tests::MOUNT_FAIL`（SEC-2・REPAIR-12）。
 
 use std::ffi::{CString, OsStr};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};

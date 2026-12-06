@@ -1,98 +1,75 @@
-//! 覆うパスの固定集合を pivot の前に適用する（SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補・#1851）。
+//! 覆うパスの固定集合を pivot の前に適用する（SEC-2・CORE-1・CORE-5・SEC-5・TASK-29 追補）。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! 対象の定義は [`crate::path_masks`]（`/proc` 配下の 10 件。`/proc/kcore`・`/proc/keys`・`/proc/sched_debug` 等）。
-//! `mounts[]` の sysfs を供給した構成（`exec::mount_sysfs` の成功の証跡 [`SysfsReport`] を受けたとき）だけ、`/sys` 配下の
-//! 3 種（`/sys/devices/virtual/powercap`・`/sys/firmware`・`/sys/devices/system/cpu/cpuN/thermal_throttle`。#2014）も足す。
-//! 本モジュールは適用側で、`process::run_pre_pivot` の `masked_paths` 段から呼ばれる。OCI の `linux.maskedPaths`
-//! 相当を、`config.json` に関係なく常に適用する固定集合にする（オーナー判断 2026-10-12・#1315）。
+//! 対象の定義は [`crate::path_masks`]（`/proc` 配下の 10 件。`/proc/kcore`・`/proc/keys`・`/proc/sched_debug` 等）。`mounts[]` の
+//! sysfs を供給した構成（`exec::mount_sysfs` の成功の証跡 [`SysfsReport`]）だけ、`/sys` 配下の 3
+//! 種（`/sys/devices/virtual/powercap`・`/sys/firmware`・`/sys/devices/system/cpu/cpuN/thermal_throttle`）も足す。`process::run_pre_pivot`
+//! の `masked_paths` 段から呼ばれ、OCI の `linux.maskedPaths` 相当を `config.json` に関係なく常に適用する。
 //!
 //! ```text
 //! prepare_rootfs -> create_default_devices -> (mount_tmpfs -> inject_files)
 //!   -> apply_readonly_paths -> apply_masked_paths -> pivot_root
 //! ```
 //!
-//! # 覆い方
-//!
-//! - **ファイル**: 検証済みの `/dev/null`（[`NullNodeSource`]。`create_default_devices` が載せた `/dev` の tmpfs のノードを
-//!   fd 起点で開き、`fstat` で文字デバイス 1:3 と確かめた fd）を `open_tree`（`AT_RECURSIVE` なし）で 1 ノード複製し、
-//!   `move_mount` で対象の上に載せる。ホストの `/dev/null` をパスで開き直さない。複製は `/dev` の tmpfs のマウント属性を
-//!   継承する。**`nodev` を足してはならない**（付けるとノードを開けず `EACCES` になる）。`nosuid`・`noexec` を足さない理由は
-//!   `sys::open_tree_clone` の方針（文字デバイス 1 個で exec・setuid の対象にならない）に従う。デバイスノードの bind には
-//!   `mount_setattr` を掛けない（#1676）
-//! - **ディレクトリ**: 読み取り専用・`nosuid`・`nodev`・`noexec` の空 tmpfs（モード 0755・4 KiB）を載せる。`ro` は作成時に
-//!   fsconfig と属性の両方で付くため、`set_mount_read_only` は使わない
-//! - 通常ファイル・ディレクトリ以外（symlink・デバイス等）は覆わず違反記録付きで拒否する
-//!
-//! # 順序
-//!
-//! `readonly_paths` の後・`pivot_root` の前に置く。読み取り専用化は対象を再帰 bind（`MS_REC`）するため、先に覆うと
-//! 複製した子マウントに `ro` が付かない（`set_mount_read_only` は再帰しない）。現在の 2 つの集合は互いに素だが、
-//! 将来 `/proc/sys` 配下に覆う項目が入っても壊れないよう「読み取り専用化 -> 覆う」の順にする。覆いのマウントは
-//! tmpfs が作成時に `ro` を持つので後から掛けても失われない。`/dev` が載っている必要があるため
-//! `create_default_devices` より後である。順序は `run_pre_pivot` の 1 か所に固定し、外す入口は作らない。
-//!
-//! procfs は `prepare_rootfs` が pivot 前に `rootfs/proc` へマウント済みで、覆いはその実 procfs の上に載る（#2005・SEC-2）。
-//! pivot 後に `/proc` へマウントし直すと覆いが隠れるため行わない。`mounts[]` の sysfs（`exec::mount_sysfs`。#2020）も本段より前に載せる。
-//!
-//! # `setup` なしの最小構成では適用しない
-//!
-//! 検証済みの `/dev/null` は `create_default_devices` が作るため、`setup`（`PrePivotSetup`）指定時にだけ存在する。
-//! 本番の起動経路（`IntermediateSpec.setup` は `Option` でない）は常に `setup` を渡すので、型で「本番では常に適用」が
-//! 保証される。`spawn_container*` の `setup = None` の最小構成は専用 `/dev` が無く、ファイルの覆いに使える検証済みの
-//! ノードが無いため、段を飛ばす（ディレクトリだけ覆う部分適用は「実装済みを装わない」に反し、ホストの `/dev/null` を
-//! パスで開く案は禁止）。`escape_suite` は `setup` なしのため影響を受けない。固定集合つきの入口への切り替えは #1853。
+//! - ファイル: 検証済みの `/dev/null`（[`NullNodeSource`]。`/dev` の tmpfs のノードを fd 起点で開き `fstat`
+//!   で文字デバイス 1:3 と確かめた fd）を `open_tree` （`AT_RECURSIVE` なし）で 1 ノード複製し、`move_mount`
+//!   で対象の上に載せる。ホストの `/dev/null` をパスで開き直さない。複製は `/dev` の tmpfs
+//!   のマウント属性を継承する。`nodev` を足してはならない（ノードを開けず `EACCES`）。`nosuid`・`noexec`
+//!   を足さない理由は `sys::open_tree_clone` の方針で、`mount_setattr` は掛けない。
+//! - ディレクトリ: 読み取り専用・`nosuid`・`nodev`・`noexec` の空 tmpfs（0755・4 KiB）を載せる（`ro` は作成時に
+//!   fsconfig と属性の両方で付くため、`set_mount_read_only` は使わない）。
+//!   通常ファイル・ディレクトリ以外は覆わず違反記録付きで拒否する。
+//! - 順序: `readonly_paths` の後・`pivot_root` の前で、`run_pre_pivot` の 1 か所に固定し、外す入口は作らない。
+//!   読み取り専用化は対象を再帰 bind（`MS_REC`）するため、先に覆うと複製した子マウントに `ro`
+//!   が付かない（`set_mount_read_only` は再帰しない）。現在の 2 つの集合は互いに素だが、将来 `/proc/sys`
+//!   配下に覆う項目が入っても壊れないよう「読み取り専用化 -> 覆う」の順にする（覆いのマウントは tmpfs
+//!   が作成時に `ro` を持つので後から掛けても失われない）。`/dev` が必要なので `create_default_devices` より後。
+//!   procfs は `prepare_rootfs` が pivot 前に `rootfs/proc` へ載せ済みで、覆いはその実 procfs の上に載る（SEC-2）。pivot
+//!   後に `/proc` へマウントし直すと覆いが隠れるため行わない。`mounts[]` の sysfs（`exec::mount_sysfs`）
+//!   も本段より前に載せる。
+//! - `setup` なしの最小構成は適用しない: 検証済みの `/dev/null` は `create_default_devices` が作るため
+//!   `setup`（`PrePivotSetup`）指定時にだけ存在する。本番の起動経路（`IntermediateSpec.setup` は `Option` でない）は常に
+//!   `setup` を渡すので、型で「本番では常に適用」が保証される。`spawn_container*` の `setup = None`
+//!   の最小構成は専用 `/dev` が無く検証済みのノードが無いため、
+//!   段を飛ばす（ディレクトリだけ覆う部分適用は「実装済みを装わない」に反し、ホストの `/dev/null`
+//!   をパスで開く案は禁止）。`escape_suite` は `setup` なしのため影響を受けない。
+//!   固定集合つきの入口への切り替えは #1853。
 //!
 //! # 契約
 //!
-//! - **fd 起点**: `PreparedRootfs` の新しい mount top の fd から 1 要素ずつ `O_PATH|O_NOFOLLOW` で辿る。途中の要素の
-//!   symlink・非ディレクトリは違反記録付きで拒否し、パス文字列を再解決しない
-//! - **存在しない対象は飛ばす**: `ENOENT` は件数（`skipped`）に数える（カーネル構成で無い項目がある）
-//! - **ホストへ伝播させない**: 対象が shared propagation の上にある、または固定後に移動していれば、載せる前に拒否する
-//! - **事後条件**: 開き直した対象が新しいマウントで、自分のマウントそのものであること（ファイルは文字デバイス 1:3、
-//!   ディレクトリは tmpfs で mountinfo に `ro`・`nosuid`・`nodev`・`noexec`）を確かめる
-//! - **fail-closed**: 1 件でも失敗したら即 `Err` で、後続は処理しない。失敗時の後始末（umount）はしない
-//!   （呼び出し元の子はプロセスごと破棄する契約。`apply_readonly_paths`・`prepare_rootfs` と同じ）。未対応カーネル
-//!   （Linux 5.2 未満）は `mount(2)` へ縮退せず `Unimplemented`
-//! - **同一スレッド**: `MountIsolation::establish` と同じスレッドで呼ぶ。seccomp の適用前に呼ぶ
+//! - fd 起点: mount top の fd から 1 要素ずつ `O_PATH|O_NOFOLLOW` で辿る。途中の symlink・非ディレクトリは
+//!   違反記録付きで拒否する。
+//! - 存在しない対象は `ENOENT` として `skipped` に数えて飛ばす。shared propagation
+//!   の上・固定後に移動した対象は載せる前に拒否する。
+//! - 事後条件: 開き直した対象が新しいマウントで自分のもの（ファイルは文字デバイス 1:3、ディレクトリは
+//!   tmpfs で mountinfo に `ro`・`nosuid`・`nodev`・`noexec`）。
+//! - fail-closed: 1 件でも失敗したら即 `Err` で後続は処理せず、後始末（umount）
+//!   もしない（呼び出し元の子はプロセスごと破棄する契約。`apply_readonly_paths`・`prepare_rootfs` と同じ）。Linux 5.2
+//!   未満は `Unimplemented`。
+//! - 同じスレッドで `MountIsolation::establish` と同じ順に、seccomp の適用前に呼ぶ。覆いは VFS のマウントで Landlock
+//!   のルールを足さない。
+//! - `/sys` 配下は証跡で絞る（sysfs を供給しない構成の `/sys` は image
+//!   の内容を読み取り専用にしただけのディレクトリで、そこへ覆いを足さない。image の `possible`
+//!   を解釈して最大 8192 個の tmpfs を載せさせる入口にもなりうるため）。`cpuN` は新しい mount top の fd から
+//!   `sys/devices/system/cpu/possible` を `O_NOFOLLOW|O_NONBLOCK` で 1 要素ずつ辿って開き、通常ファイルであることを `fstat`
+//!   で確かめ、4096 バイトまでを範囲リストとして解釈する（[`path_masks::parse_possible_cpus`]。上限 8192 件）。
+//!   途中の要素や `possible` が無ければ 0 件。不正（書式違反・上限超え・通常ファイルでない・長すぎる）は
+//!   fail-closed で `FailedPrecondition`。`possible` だが present でない CPU や `thermal_throttle` を持たない構成は `ENOENT`
+//!   として `skipped` に数える（moby の `os.Stat` で存在するものだけ足す挙動と同じ）。
 //!
-//! # Landlock との関係
+//! # 監査（SEC-4・ERR-4）
 //!
-//! 覆いは VFS のマウントで、Landlock のルールを足さない（`exec::path_masks` と同じ）。
+//! 対象を固定して検査を通った後の、覆いを載せる操作の失敗には違反の理由 `masked_path_apply_failed`（種別
+//! `protected_path_apply`。`ExecError::code` は errno 由来のまま）を付け、子は状態 pipe で親へ返し、親が層 `mount`
+//! の記録を 1 件書く（`exec/launch_status.rs`。`container_id` つき・パスなし。段 `mount_masked_paths` が末尾に載る）。
+//! 環境起因と rootfs の内容起因を区別できず記録漏れを許さないため、どちらも記録する。経路検査の拒否と
+//! `check_bound_null` の `target_moved` は汎用理由。マウント前のシステムエラーは違反なしの失敗で記録しない。
 //!
-//! # `/sys` 配下（#2014）
+//! 未実装（REPAIR-3）: debugfs・tracefs・securityfs・bpf 等の擬似 FS の覆い（moby の一覧に無い。
+//! 範囲はオーナー判断待ち。`path_masks` 参照）。
 //!
-//! - **証跡で絞る**: sysfs を供給しない構成では `/sys` は image の内容を読み取り専用にしただけのディレクトリで、
-//!   そこへ覆いを足さない（image の `possible` を解釈して最大 8192 個の tmpfs を載せさせる入口にもなりうるため）
-//! - **`cpuN` の列挙**: 新しい mount top の fd から `sys/devices/system/cpu/possible` を `O_NOFOLLOW|O_NONBLOCK` で 1 要素ずつ
-//!   辿って開き、通常ファイルであることを `fstat` で確かめ、4096 バイトまでを範囲リストとして解釈する
-//!   ([`path_masks::parse_possible_cpus`]。上限 8192 件)。途中の要素や `possible` が無ければ 0 件。不正（書式違反・上限超え・
-//!   通常ファイルでない・長すぎる）なら fail-closed で `FailedPrecondition`
-//! - **存在しないものは飛ばす**: `possible` だが present でない CPU や `thermal_throttle` を持たない構成は `ENOENT` として
-//!   `skipped` に数える（moby の `os.Stat` で存在するものだけ足す挙動と同じ）
-//!
-//! # 未実装（REPAIR-3: 実装済みを装わない）
-//!
-//! - debugfs・tracefs・securityfs・bpf 等の擬似 FS の覆い（moby の一覧に無い。範囲はオーナー判断待ち。`path_masks` 参照）
-//!
-//! 記録の `stage` キー（#3121・SEC-4・ERR-4）: 経路検査の拒否は汎用理由で記録されるが、親が `ExecError::stage` の
-//! 段 `mount_masked_paths` を記録の末尾（`container_id` の後ろ）に載せるため、記録だけで段が分かる。
-//!
-//! # 監査（SEC-4）
-//!
-//! 対象を固定して検査を通った後の、覆いを載せる操作（`open_tree`・`move_mount`・tmpfs のマウント・開き直し・事後検証）
-//! の失敗には、違反の理由 `masked_path_apply_failed`（種別 `protected_path_apply`。`ExecError::code` は errno 由来の
-//! まま）を付ける。子は状態 pipe でこの理由を親へ返し、親が層 `mount` の記録を 1 件書く（`exec/launch_status.rs`。
-//! `container_id` つき・パスなし。#2013）。環境起因と rootfs の内容起因を親は区別できず、SEC-4 は記録漏れを許さない
-//! ため、どちらも記録する。経路検査の拒否と `check_bound_null` の `target_moved` は既存の汎用理由のまま。マウント前の
-//! システムエラーは違反なしの失敗で、記録しない。
-//!
-//! # 単体テストの安全策
-//!
-//! `open_tree`・`move_mount`・tmpfs のマウントと事後条件の観測は `cfg(test)` では dry-run に差し替わる。実機での挙動は
-//! 結合試験 `tests/masked_paths.rs`（`-- --ignored`）で確認する。tmpfs マウントの失敗は `exec::tmpfs` の dry-run の
-//! 注入口（`MOUNT_FAIL`。#2248）で作る。
+//! 単体テストの安全策: `open_tree`・`move_mount`・tmpfs のマウントと事後条件の観測は `cfg(test)` では dry-run
+//! に差し替わる。実機での挙動は結合試験 `tests/masked_paths.rs`（`-- --ignored`）で確認する。tmpfs マウントの失敗は
+//! `exec::tmpfs` の dry-run の注入口（`MOUNT_FAIL`）で作る。
 
 use std::ffi::{CString, OsStr};
 use std::io::Read as _;

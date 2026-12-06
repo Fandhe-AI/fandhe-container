@@ -1,13 +1,16 @@
-//! 検証済みの bind mount を pivot 前の rootfs へ fd 起点で適用する段（CORE-1・CORE-2・OCI-4・SEC-1・SEC-4・
-//! SEC-5・TASK-29 追補・#1913。方針は #1910 のオーナー決定 2026-10-12・#1907 案 (a)）。
+//! 検証済みの bind mount を pivot 前の rootfs へ fd 起点で適用する段（CORE-1・CORE-2・OCI-4・SEC-1・SEC-4・SEC-5・TASK-29 追補）。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! `config.json` の `mounts[]` のうち bind の指定は、[`BindMountSet::from_mounts`](crate::oci_runtime::BindMountSet)
-//! （#1911）が字句検証済みの型へ変換する。本段はその型を、ホストのディレクトリ／ファイルをコンテナへ見せる
-//! 分離の境界として、rootfs へ実際に載せる。tmpfs の段（`exec/tmpfs.rs`）・注入の段（`exec/inject.rs`）と同じ流儀で、
-//! fd で固定し、shared の上には載せず、移動を検査し、`move_mount(2)` を fd で指定し、マウント ID で事後照合し、
-//! 失敗時は自分が作ったものだけを戻す。`MountDestination::resolve_in` の文字列結合や `mount(2)` へのパス渡しは使わない。
+//! `BindMountSet`（字句検証済み）の bind を rootfs へ載せる。fd で固定し、shared の上には載せず、移動を検査し、
+//! `move_mount(2)` を fd で指定し、マウント ID で事後照合し、失敗時は自分が作ったものだけ戻す。
+//! `MountDestination::resolve_in` の文字列結合や `mount(2)` へのパス渡しは使わない。
+//! 入口は検証済みの型（[`MountIsolation`]・[`PreparedRootfs`]・`BindMountSet`）だけ。`inject_files` の後・`readonly_paths`
+//! の前、`pivot_root` の前に呼ぶ。`/dev/` 配下の宛先は許可リストの 2 つ（`/dev/termination-log`・`/dev/shm`）だけで、
+//! `Option<&DeviceReport>` を要求する。`/dev` の tmpfs を覆い隠す宛先（`/dev` 自身）は `BindMountSet`
+//! が拒否するため型の上で作れない。許可リストの宛先は、元の種別が違えば宛先に何も作る前に
+//! `bind_target_kind_mismatch` で拒否する（`/dev/termination-log` はファイル、`/dev/shm` はディレクトリ）。`/dev` 配下の bind
+//! で Landlock は何も狭めない（祖先の `/dev` の規則が既に読み書きと `IOCTL_DEV` を持つ。手書き bundle で `nodev`
+//! が無ければ bind の規則にも `IOCTL_DEV` が入るが、祖先と同じで広がらない）。SEC-1 は VFS の
+//! `nosuid`・`nodev`（指定時 `ro`・`noexec`。常に付ける）と、識別子（`MountedBy::Bind`）の照合が担う。
 //!
 //! ```text
 //! prepare_rootfs（と create_default_devices -> mount_tmpfs -> inject_files）-> mount_binds(&isolation, &prepared, Some(&devices), &set)
@@ -15,191 +18,84 @@
 //!                                                  ^ 同じスレッド・seccomp の適用前
 //! ```
 //!
-//! 入口は検証済みの型（[`MountIsolation`]・[`PreparedRootfs`]・`BindMountSet`）だけを受け、生の `OciMount` や
-//! パス文字列を受ける入口は持たない。`run_pre_pivot` へは組み込み済み（#1914。`inject_files` の後・`readonly_paths` の前に固定）。
-//! `start` と本番 launcher への結線・`check_against_*` の呼び出しは #1915 で済み（`start` が host_paths・保護パス、launcher が tmpfs を検査する）。`/dev` の tmpfs を覆い隠す宛先
-//! （`/dev` 自身）は `BindMountSet` が拒否するため型の上で作れない。`/dev/` 配下は許可リストの 2 宛先（`/dev/termination-log` はファイル、
-//! `/dev/shm` はディレクトリ。#4888）だけ受け、`mount_tmpfs` と同じく `Option<&DeviceReport>`（`create_default_devices` の後であることの証跡）を
-//! 要求する。許可リストの宛先は元の種別が違えば宛先に何も作る前に `bind_target_kind_mismatch` で拒否する。
-//! `/dev` 配下の bind では Landlock は何も狭めない: 祖先の `/dev` の規則が既に読み書きと `IOCTL_DEV` を持つ。bind の規則の権利は
-//! config の options の文字列だけから導かれるため、手書き bundle で `nodev` が無ければ `IOCTL_DEV` が入るが、祖先と同じで広がらない。
-//! SEC-1 は VFS の `nosuid`・`nodev`（指定時 `ro`・`noexec`。常に付ける）と、識別子（`MountedBy::Bind`）の照合が担う。
-//!
-//! # マウント元をどのプロセスがどの権限で開くか
-//!
-//! 起動の連鎖は次のとおり。supervisor（C）は init user namespace で特権ランチャー由来の ambient capability を持つ。
-//! 中間プロセス（I）が `isolate` で `unshare(CLONE_NEWUSER)` する。以後 I が持つ capability は子の user namespace の中
-//! だけで、親（init）の namespace には効かない。I が fork した PID 1 は、その user namespace を引き継ぎ、
-//! `establish` → `prepare_rootfs` → …… → 本段 → `pivot_root` と進む。
-//!
-//! **マウント元は PID 1 が本段の中で開く**。C と I は元を開かず、fd も渡さない（unshare 前に開いた fd は、`open_tree` が
-//! 同じ mount namespace の fd を要求する〔`check_mnt`〕ため `EINVAL` になり、そもそも使えない）。user namespace の中の
-//! `CAP_DAC_OVERRIDE`・`CAP_DAC_READ_SEARCH` は、所有者と group がその namespace へ写像されている inode にしか効かない
-//! （`user_namespaces(7)` の "Effect of capabilities within a user namespace"）。写像されていない所有者の inode は、
-//! ホスト側の fsuid（コンテナ root は起動した利用者の UID に写る）で通常の DAC 判定を受ける。したがって、
-//! 特権ランチャー由来の capability で利用者の権限外の場所へは届かない。上書きが効くのは、利用者本人の UID が所有する
-//! inode（本人は chmod できる）と、subordinate 写像のときの subuid／subgid が所有する inode（利用者に委譲済みの ID）に限る。
-//!
-//! `O_PATH` の open は祖先の search 権限しか見ず、末端の read 権限を確かめない（`open_tree` も見ない）。そのため種別の確認の後、
-//! 固定した fd を `/proc/thread-self/fd/N` 経由で `O_RDONLY|O_NONBLOCK` に開き直し（パスを再 walk しない）、同じ inode に
-//! 読み取り権限の判定を掛ける。`EACCES`・`EPERM` は `bind_source_not_accessible`。user namespace なしの経路
-//! （init user namespace、またはホストの ID 0 を写像した経路）では適用せず `user_namespace_required`・
-//! `host_root_identity_mapping` で拒否する。
+//! マウント元は PID 1 が本段の中で開く。起動の連鎖は、supervisor（C）が init user namespace
+//! で特権ランチャー由来の ambient capability を持ち、中間プロセス（I）が `isolate` で `unshare(CLONE_NEWUSER)` し、I が
+//! fork した PID 1 がその user namespace を引き継ぐ。C と I は元を開かず fd も渡さない（unshare 前に開いた fd は、
+//! `open_tree` が同じ mount namespace の fd を要求する〔`check_mnt`〕ため `EINVAL` で使えない）。namespace 内の
+//! `CAP_DAC_OVERRIDE`・`CAP_DAC_READ_SEARCH` は、所有者と group が写像されている inode にしか効かない（`user_namespaces(7)`）。
+//! 写像されていない所有者の inode は、ホスト側の fsuid（コンテナ root は起動した利用者の UID）で通常の DAC
+//! 判定を受ける。上書きが効くのは、利用者本人の UID が所有する inode と、subordinate 写像の subuid／subgid
+//! が所有する inode に限る。`O_PATH` の open は末端の read 権限を見ない（`open_tree` も見ない）ため、
+//! 種別確認の後に固定した fd を `/proc/thread-self/fd/N` 経由で `O_RDONLY|O_NONBLOCK` に開き直し（パスを再 walk しない）、
+//! 同じ inode に読み取り権限の判定を掛ける。`EACCES`・`EPERM` は `bind_source_not_accessible`。user namespace
+//! なしの経路（init user namespace、またはホストの ID 0 を写像した経路）では適用せず
+//! `user_namespace_required`・`host_root_identity_mapping` で拒否する。
 //!
 //! # 契約（1 件ごとの順序）
 //!
-//! 1. **元の固定**: 新しい mount namespace の中で `/` から全要素を `O_NOFOLLOW` で辿って fd に固定する。symlink は
-//!    `bind_source_symlink`、種別がディレクトリ・通常ファイル以外は `bind_source_unsupported_type`、存在しなければ
-//!    `NOT_FOUND`（違反ではない。何も作らない）。固定した fd から複製し、パス文字列で再解決しない
-//!    **元の FS の種類**: 固定した fd に `fstatfs(2)` を掛け、`f_type` が `PSEUDO_FS_DENYLIST` にあれば `bind_source_pseudo_fs`
-//!    で拒否する（#2098・#2065 案 B。SEC-1。字句の段では判定しない。`fstatfs` の失敗は fail-closed、対応外アーキテクチャは
-//!    `UNIMPLEMENTED`）。ホストの `/proc` を bind すると、コンテナ自身の `/proc` に掛ける `maskedPaths`・`readonlyPaths` が
-//!    効かない別の宛先からホストのプロセス情報が見えるため。拒否リストの根拠は `PSEUDO_FS_DENYLIST` の doc を参照
-//! 2. **rootfs との同一性**: rootfs の `(st_dev, st_ino)` とその祖先（`..` を `O_NOFOLLOW` で辿る。4096 段が上限）に元が
-//!    含まれれば `bind_source_contains_rootfs` で拒否する。rootfs の祖先には bundle が入るため、bundle の bind 別名（同じ inode）も
-//!    ここで拒否する。bundle・rootfs の配下は受ける（#2063 案 B）。あわせて状態ルートの inode の鎖
-//!    （start の段が fd で固定し `BindMountSet` の `ProtectedFsRoot` で渡す。自身から `/` まで）に元が含まれるか、元の祖先に状態ルートが
-//!    あれば `bind_source_reaches_state_root` で拒否する（同一・祖先・子孫。`judge_source_inodes`。SEC-1・SEC-4・#2066）。
-//!    固定していない集合は `FAILED_PRECONDITION`（fail-closed）
-//! 3. **先の固定**: [`PreparedRootfs`] の fd から 1 要素ずつ辿る（symlink・非ディレクトリは `path_symlink_or_not_directory`）。
-//!    無い要素は 0755 で作り、元が通常ファイルなら末尾は空の通常ファイル（0644。umask の影響を受ける）にする。既存の
-//!    マウント先の種別が元と違えば `bind_target_kind_mismatch`
-//! 4. **検査**: マウント先が shared の上なら `target_on_shared_mount`
-//! 5. **複製と属性**: 固定した元から `open_tree(OPEN_TREE_CLONE)` で複製し（`rbind` のときだけ `AT_RECURSIVE`）、切り離したまま
-//!    `mount_setattr` で `nosuid`・`nodev`（常時）と `ro`・`noexec`（指定どおり）を足す。属性を付け終えてから付け替える
-//! 6. **付け替え前の属性確認**: 切り離したマウントの `mount_flags` が要求どおりか確かめる。`attr_clr` を持たないため、ロックされた
-//!    属性や読み取り専用の FS の元は要求より強い制限が残る。黙って別の属性で載せず、`FAILED_PRECONDITION`（`specify ro` 等）にする
-//! 7. **移動検査**: 付け替えの直前にマウント先が改名・移動・削除されていないことを fd の現在位置で確かめる（`target_moved`）
-//! 8. **付け替え**: `move_mount(2)` の空パス + fd 指定。直後に自分のマウントの fd を保持する
-//! 9. **事後検証**: マウント前と別のマウントであること・自分のマウントの ID であること・`mount_flags` が要求どおりであること・
-//!    元と同じ `(st_dev, st_ino)` であること・mountinfo で自分のマウント（`rbind` は配下全体）に `shared:`・`master:` が無く（`rslave` は
-//!    `shared:` が無く、最上位に `master:` か `propagate_from:` があること）
-//!    per-mount options が要求を満たすこと。満たさなければ fail-closed で失敗にする。続けて同じ mountinfo で、自分のマウント
-//!    （`rbind` は配下全体）の fstype を拒否リストの名前と照合し、疑似 FS が 1 つでもあれば `bind_source_pseudo_fs` で拒否する
-//!    （配下だけ除いて載せることはしない。付け替えた木そのものを見るため、検査から複製までの間に元の下へマウントが足される
-//!    TOCTOU が無い。拒否は付け替えの後だが `pivot_root`・exec の前で、後始末が自分のマウントを外す）
+//! 1. 元の固定: `/` から全要素を `O_NOFOLLOW` で辿って fd に固定し、固定した fd
+//!    から複製する（パス文字列で再解決しない）。`bind_source_symlink`・
+//!    `bind_source_unsupported_type`（ディレクトリ・通常ファイル以外）・`bind_source_pseudo_fs`（`f_type` が
+//!    `PSEUDO_FS_DENYLIST`。`fstatfs` の失敗は fail-closed）。不在は `NOT_FOUND`（違反ではない。何も作らない）。
+//! 2. 同一性: 元が rootfs とその祖先なら `bind_source_contains_rootfs`、状態ルートの鎖と同一・祖先・子孫なら
+//!    `bind_source_reaches_state_root`（SEC-1・SEC-4）。鎖が未固定の集合は `FAILED_PRECONDITION`（fail-closed）。
+//!    bundle・rootfs の配下は受ける。
+//! 3. 先の固定: `PreparedRootfs` の fd から 1 要素ずつ（`path_symlink_or_not_directory`・`bind_target_kind_mismatch`）。無い要素は 0755、
+//!    通常ファイルの末尾は空の 0644（umask の影響を受ける）。
+//! 4. 先が shared の上なら `target_on_shared_mount`。
+//! 5. `open_tree(OPEN_TREE_CLONE)`（`rbind` だけ `AT_RECURSIVE`）で複製し、切り離したまま `nosuid`・`nodev`（常時）と `ro`・`noexec`
+//!    を足す。
+//! 6. 付け替え前の `mount_flags` が要求と違えば `FAILED_PRECONDITION`（`attr_clr` を持たないため、
+//!    ロックされた属性や読み取り専用の FS の元は要求より強い制限が残る。黙って別の属性で載せない）。
+//!    `rbind` の配下は付け替え前に確認せず（mount top だけを見る）、手順 9 で確かめる。
+//! 7. 直前に先の移動を確かめる（`target_moved`）。
+//! 8. `move_mount(2)`（直後に自分のマウントの fd を保持する）。
+//! 9. 事後検証: 自分のマウントの ID・`mount_flags`・元と同じ `(st_dev, st_ino)`・mountinfo（`rbind` は配下全体）に
+//!    `shared:`・`master:` が無い（`rslave` は最上位に `master:` か `propagate_from:`）・per-mount options
+//!    が要求を満たす・疑似 FS が無い。満たさなければ fail-closed で失敗にして外す。
 //!
-//! **`rslave` の例外（#2669・OCI-4・CRI-2・SEC-1）**: `BindMountSpec::propagation()` が `HostSlave` の bind だけは、下の「`/` が
-//! private である前提」の例外になる。`/` の再帰 private 化は接続済みの木の `master` 関係をすべて消すため、`MountIsolation::
-//! establish_with` が `unshare(CLONE_NEWNS)` の直後・private 化の前に、その元を固定して `clone_host_slave_sources` で複製する
-//! （ホスト側の元が shared か slave でなければ、rootfs に触れる前に `FAILED_PRECONDITION`）。複製は匿名 namespace にあり、
-//! private 化の対象にならないため `master` を保つ。本段（`apply_one`）は手順 1 の固定と手順 5 の `open_tree` の代わりにその固定と
-//! 複製を使い、他の手順（疑似 FS・rootfs・状態ルートの照合、属性、移動検査、付け替え）は private の bind と同じ。手順 9 は、
-//! `shared:` を全メンバーで禁止したまま、最上位に `master:`・`propagate_from:` のどちらかを必須にする（配下の `master:` は許す）。
-//! 付け替え先は手順 4 で非 shared と確認済みで、slave の複製はコンテナからホストへ伝播しない。
+//! 伝播（private の bind）: 明示の private 化はしない。`MountIsolation::establish` が `/` を `MS_REC|MS_PRIVATE` にしており、
+//! 複製は shared でも slave でもない。`establish` の private 化は計画の namespace 集合に依らず無条件で、`mount_binds` は
+//! `&MountIsolation`（`establish` の証跡）を取るため型の上で `establish` の後にしか呼べない。`isolate*` 側の private
+//! 化は `Mount` を含む計画のときだけ走り、本段の前提はそれに依存しない。複製（`clone_mnt`）
+//! は元の伝播を引き継ぐため、**複製が private であることは `establish` の `MS_REC|MS_PRIVATE`
+//! に依存する**（外す改修は手順 4・9 の照合で検出されるが、前提として維持する）。`MS_PRIVATE`
+//! を同じ呼び出しで設定する変更は見送った（#2165。前提は無条件の private 化・手順 4 の shared 拒否・手順 9
+//! の照合の 3 段で守られ、いずれも fail-closed）。再検討するのは、`establish` の private
+//! 化を条件付き・順序替え・除去する改修や、手順 4・9 が伝播の不備を検出したとき（SEC-1・OCI-4）。
+//! `rslave`（CRI-2）だけは `establish_with` が private 化の前に元を複製する（`clone_host_slave_sources` の doc）。overlayfs
+//! の層・保護対象の逆方向の別名は `check_overlay_layers`・`check_source_not_protected` の doc、疑似 FS の見直しは
+//! `docs/api/bind-mounts.md`、伝播の設計は `docs/design/mount-propagation.md`。
 //!
-//! 残余（REPAIR-3）: ホストから `rslave` の bind へ伝播してきたマウントは、ホスト側のマウントの属性とカーネルのロックを持ち、
-//! こちらの `nosuid`・`nodev`・`ro`・`noexec` が付かない。疑似 FS と状態ルートの検査も付け替え時点の 1 回だけである。これは
-//! HostToContainer の意味に内在し、引き起こせるのはホスト側の特権主体だけ。Landlock は経路で判定するため、bind 先の規則は
-//! 伝播したマウントにも効く。`rshared`（コンテナからホストへの伝播）は、user namespace の中では原理的に成り立たないため受けない
-//! （`docs/design/mount-propagation.md`）。
+//! 属性とロック（Linux v5.12・v6.12・v7.0 の `fs/namespace.c` で確認。SEC-1）: user namespace が異なる mount namespace
+//! へ引き継いだマウントは `MNT_LOCK_*` でロックされる。非再帰の `open_tree`
+//! は元の直接の子にロックされたマウントがあると `EINVAL` になり、`rbind` を促す `FAILED_PRECONDITION` にする。
+//! 足すだけの `mount_setattr`（`attr_clr` = 0）は常に成功し、ロックされた `ro` が外れない差は手順 6・9
+//! の構造化エラーになる。一次情報の詳細は `open_tree_error` の doc。
 //!
-//! **伝播（private の bind）**: 明示の private 化はしない。`MountIsolation::establish` が `/` を `MS_REC|MS_PRIVATE` にしており、この
-//! namespace のマウントは shared でも slave でもない。shared でも slave でもないマウントの複製はやはりそうなる。付け替え先は
-//! 手順 4 で非 shared と確認済みで、手順 9 が `shared:`・`master:` の不在を確かめる。`establish` の private 化は計画の
-//! namespace 集合に依らず無条件で、`mount_binds` は `&MountIsolation`（`establish` の証跡）を引数に取るため、型の上で
-//! `establish` の後にしか呼べない。`isolate*` 側の private 化は `Mount` を含む計画のときだけ走り、本段の前提はそれに依存しない（#2131）。
+//! 失敗は段 `MountBinds` の [`ExecError`]。分離違反（symlink・配下でない・種別違い・移動・読めない元・shared・疑似
+//! FS）は [`ViolationReason`] を持ち、[`audit_mount_violation`](super::audit_mount_violation) で `Mount` 監査レコードにできる。
+//! 違反記録の対象と message のパスは**コンテナ内の宛先**で、ホスト側のマウント元・rootfs
+//! の実パスは載せない（[`display_destination`] のエスケープと切り詰めを通す）。新マウント API の無いカーネルは
+//! `mount(2)` へ縮退せず `UNIMPLEMENTED` で拒否する。失敗時は載せたものを新しい順に `umount2(MNT_DETACH)` で外し、
+//! 自分が作った空ファイル・ディレクトリを作成時に記録した `(dev, ino)` 一致のときだけ消す。
+//! 後始末の失敗は元のエラーの message に `; cleanup failed: ...` として併記する（REPAIR-4）。
+//! 呼び出し後もプロセスは破棄する（`pivot_root`・exec へ進まない）。
 //!
-//! 切り離したマウントへの伝播変更は、カーネルのソースで許されると確認済み（#2064・SEC-1。`mount_setattr(2)` の man page
-//! 〔man-pages 6.17〕は可否を明記せず、決め手はソース）。`mount_setattr_commit` はマウントごとに `change_mnt_propagation` を呼び、
-//! 対象の判定は v5.12 の `mount_setattr_prepare` が「親なしなら匿名 mount namespace であること」、v6.12 の `do_mount_setattr` が
-//! 「親を持つか匿名でないなら `check_mnt`」、v7.0 の `do_mount_setattr` が `!anon_ns_root(mnt) && !check_mnt(mnt)` で `EINVAL` とする。
-//! `open_tree(OPEN_TREE_CLONE)` の fd は匿名 namespace の root なのでいずれも通る。それでも使わないのは、複製（`clone_mnt`）が元の
-//! 伝播（`mnt_group_id`・`mnt_master`）を引き継ぐためで、**複製が private であることは `establish` の `MS_REC|MS_PRIVATE`
-//! に依存する**（これを外す改修は手順 4・9 の照合で検出されるが、前提として維持すること）。`MS_PRIVATE` を同じ呼び出しで設定する
-//! 変更は #2165 で検討し、見送った（伝播の前提は `establish` の無条件の private 化・手順 4 の shared 拒否・手順 9 の照合の 3 段で
-//! 守られ、いずれも fail-closed のため）。再検討するのは、`establish` の private 化を条件付き・順序替え・除去する改修や、
-//! 手順 4・9 が伝播の不備を検出したとき（SEC-1・OCI-4）。
-//!
-//! **属性とロックの一次情報**（#2064 で版つきに確認。Linux v5.12・v6.12・v7.0 の `fs/namespace.c`・`fs/pnode.c`、man-pages 6.17）:
-//!
-//! - ロックが付く条件: `copy_mnt_ns` は user namespace が異なるとき `lock_mnt_tree` を呼び、`MNT_LOCK_ATIME` と、立っている
-//!   `ro`・`nodev`・`nosuid`・`noexec` に対応する `MNT_LOCK_*` を立てる（`mount_namespaces(7)` は nodev に触れないがソースは立てる）。
-//!   本経路は user namespace の後に PID 1 が `unshare(CLONE_NEWNS)` するため、ホストから引き継いだマウントはすべてロックされる。
-//! - 非再帰の `EINVAL`: `__do_loopback` は `!recurse` で、元の直接の子に配下で `MNT_LOCKED` のものがあると `EINVAL`
-//!   （`has_locked_children`。v7.0 は `__has_locked_children`。`mount(2)` の ERRORS にも同旨）。ホスト側で配下にマウントを持つ
-//!   ディレクトリは典型的にこれに当たり、`rbind` を促す `FAILED_PRECONDITION` にする。`__do_loopback` の `EINVAL` は他に
-//!   元が unbindable のときと `check_mnt` 不成立のときがあるが、前者は `establish` の `MS_PRIVATE`（`change_mnt_propagation` が
-//!   unbindable を外す）、後者は同じ mount namespace の中で開くことで起きない。この写像はその前提の下で成り立つ。
-//! - 属性の引き継ぎ: `clone_mnt` は `MNT_LOCK_*` を含む `mnt_flags` を複製に残す（落とすのは内部用フラグだけ）。`rbind`
-//!   （`copy_tree`）の unbindable 配下の `EPERM` も、unbindable が残らないため起きない。
-//! - 足すだけの `mount_setattr`: `can_change_locked_flags` が false になるのは、ロックされた属性が結果から消えるとき
-//!   （と `MNT_LOCK_ATIME` で atime が変わるとき）だけで、いずれも `EPERM`。`attr_clr` = 0・atime なしの本段は常に成功し、
-//!   ロックされた ro は外れないまま要求との差が手順 6・9 の構造化エラーになる（`mount_setattr(2)` の EPERM の記述は
-//!   「ロックされた属性が立っている」と読めるが、ソースは外そうとしたときだけ）。
-//!
-//! `rbind` の配下の付け替え前の属性確認は行わず（mount top だけを見る）、配下は手順 9 の mountinfo で確かめる。実機
-//! （user namespace・実マウント）での確認は #1916。
-//!
-//! # エラーと監査
-//!
-//! 失敗は段 `MountBinds` の [`ExecError`]。分離違反（symlink・配下でない・種別違い・移動・読めない元・shared・疑似 FS）は
-//! [`ViolationReason`] を持ち、[`audit_mount_violation`](super::audit_mount_violation) で `Mount` 監査レコードにできる。違反記録の対象と
-//! message のパスは**コンテナ内の宛先**で、ホスト側のマウント元・rootfs の実パスは載せない。宛先は [`display_destination`]
-//! のエスケープと切り詰めを通す。新マウント API の無いカーネルでは `mount(2)` へ縮退せず `UNIMPLEMENTED` で拒否する。
-//!
-//! 失敗時は、載せたマウントを新しい順に `umount2(MNT_DETACH)` で外し、自分が作った空ファイル・ディレクトリを、作成時に記録した
-//! `(dev, ino)` と一致するときだけ消す（自分専用の隔離ディレクトリへ `renameat2(RENAME_NOREPLACE)` してから照合して消し、照合と削除の間の
-//! 差し替えを防ぐ）。後始末の失敗（umount・開き直し・照合不一致・削除）は元のエラーの message に `; cleanup failed: ...` として併記する
-//! （REPAIR-4）。呼び出し後もプロセスは破棄する（`pivot_root`・exec へ進まない）。
-//!
-//! 隔離ディレクトリの 0700・実効 uid 所有の照合が排除するのは別の uid のプロセスだけである。同じ実効 uid のプロセス
-//! （または `CAP_DAC_OVERRIDE` を持つプロセス）は隔離ディレクトリに入れ、差し替えもできるため、同じ uid のプロセスは隔離
-//! しない。これは残余として受け入れている（同じ uid のプロセスはランチャー自体を ptrace・kill でき、脅威モデルの外にある。
-//! SEC-1・#2131）。以降の「他者」「他者は入れない」は、別の uid のプロセスを指す。
-//!
-//! # 未対応・残余（REPAIR-3: 実装済みを装わない）
-//!
-//! - 状態ルートとの重なりは `start` が一次検査し（字句・`canonicalize`・fd の `mnt_id` によるマウントの特定と mountinfo の実体照合）、
-//!   適用の段も固定した元に対して毎回再検証する（`ProtectedFsRoot`・`check_source_not_protected`。restart を含む。
-//!   元の属するマウントは固定した fd の `mnt_id` で特定し、`rbind` のときだけ配下のマウントを照合する。保護対象と同じ FS 上で
-//!   リンク数 2 以上の通常ファイルは状態ファイルへのハードリンクかもしれないため拒否する。状態ルート配下の状態ファイルが
-//!   別名を持つ場合は、同じ FS 上のディレクトリ元も拒否する）。残余は検査から `open_tree` までの間の差し替え（固定した fd への複製のため元の差し替えは効かない）。
-//!   実機前提の結合試験の段ごとの観測（#1916。通しの確認は `tests/production_launcher.rs` のシナリオ D〔#1915〕）。
-//!   `ro` と Landlock の衝突は #1917 で解消済み（`landlock::rules` の `ShadowBacking::ReadOnlyBind`）
-//! - 状態ルートの inode の照合（#2066）は start の段で鎖を固定した実体に対するもので、start の後に状態ルートが祖先ごと改名されても
-//!   効く（inode は変わらない）。start の後に状態ルートを**別の親ディレクトリへ付け替えた**場合は、
-//!   適用の段が start の記録したホスト側パスを `/` から辿り直し（`O_NOFOLLOW`。`resolve_fresh_state_chains`）、固定した実体と
-//!   一致しなければ `FAILED_PRECONDITION` で拒否する（#2129。restart を含む）。一致した新しい鎖でも元を照合する。
-//!   残余は、祖先の bind mount を別の経路から改名するなど、パスが同じ inode に解決したまま FS 内パスだけが変わる場合で、
-//!   mountinfo の `(dev, path)` は、適用の段が毎回作り直す（#2166。`check_source_not_protected`。記録した `chain_path` を開き直し、
-//!   fd の `mnt_id` で行を引いて `fs_identity` を作る。本番は `fresh_state_identity`、単体テストは `BindDeps::state_identity`）。
-//!   記録した値と作り直した値の**両方**と、`chain_path` 配下の子マウントを現在の mountinfo から取り直したものを照合し、作り直せない・dev が
-//!   記録と食い違う場合は `FAILED_PRECONDITION`。判定が厳しくなる方向だけの変更で、記録した値での判定は残す。必要な理由は、
-//!   start の後に下層の実パス（マウントポイントを通らない経路）で状態ルートが改名されると、`chain_path` は同じ inode に解決し続けて
-//!   辿り直しを通る一方、記録した FS 内パスだけが古くなり、改名後の親を元にした bind が inode の鎖にも mountinfo にも映らないため。
-//!   start の後に子マウントが増えた場合も、取り直した結果で元との重なりを見る（ハードリンクの走査対象〔`scan_root`〕は start の記録のまま）。
-//!   PID 1 と start（CLI）が同じ資格情報でパスを辿れるという前提（subordinate 写像を含む）は実機の結合試験（#1916）で確かめる。
-//!   別の superblock を通して同じデータを見せるもののうち、overlayfs の層は付け替えた木の mountinfo の super_options から照合する
-//!   （手順 9 の直後。`check_overlay_layers`・`overlay_layers`。#2166）。FUSE 系の中身は検出しない。bundle の実体は rootfs の鎖と
-//!   mountinfo の `contained` で照合済み（ホスト側の bind による別名を含む）。実機での別名の確認は #1916
-//! - overlayfs の層の照合（#2166）は、付け替えた自分のマウント（`rbind` なら配下全体）のうち fstype が `overlay` のものの
-//!   `lowerdir`・`lowerdir+`・`datadir+`・`upperdir`・`workdir` を `/` から `O_NOFOLLOW` で辿り、rootfs・状態ルートの鎖と inode で照合する。
-//!   相対パス・現在の namespace で解決できない層（Docker のように `/` が overlay で下層が見えない環境を含む）・symlink・解析できない
-//!   super_options・上限（層 500・1 層 4096 バイト・1 件の bind で合計 4096 層）超過・層が別の overlay の上にある入れ子は、
-//!   `FAILED_PRECONDITION` で拒否する。残余は、入れ子の overlay の再帰的な照合（拒否で代える）と、照合から `pivot_root` までの間の
-//!   層の差し替え
-//!   （overlay の層は開き直しが実際の backing directory と同一とは限らない〔lowerdir のパスを後から別の bind で覆う等〕ため、
-//!   層の属するマウントの `(dev, path)` による照合〔#2166 の再指摘〕の後も、overlayfs を含む元は同一性を保証できず fail-closed で拒否する）
-//! - 保護対象（状態ルート・rootfs・bundle）の側が overlayfs の上にある場合の逆方向の別名（#2317）は、適用の時点の mountinfo で
-//!   保護対象の dev の行が `overlay` なら、その層を `resolve_overlay_layers` で解決して保護対象に加え（`protected_overlay_layers`）、
-//!   宛先を作る前に inode（`judge_source_against_layers`）と mountinfo の `(dev, path)` で照合する。rootfs・bundle 由来の層は同一・
-//!   祖先・子孫のすべてを `bind_source_contains_rootfs` で拒否する。層を解決できない場合（Docker のように `/` が overlay で下層が
-//!   見えない環境を含む）、および保護対象の dev の行が mountinfo に無い場合は `FAILED_PRECONDITION`（#2536。fail-closed）。
-//!   fstype が `overlay` の完全一致でない積層 FS（`fuse.fuse-overlayfs` 等。super_options に層のパスが載らない）は検出対象外の残余。
-//!   開き直した層の同一性の残余を許可に倒す点はオーナー判断待ち（#2536）。残余は順方向と同じく、開き直した層が実際の backing directory と同一とは限らない点で、
-//!   逆方向では一律拒否にしない（一律拒否にすると保護対象が overlay 上にある限りどの bind も拒否になるため）。入れ子の overlay は拒否で代える。
-//!   `start` の fork 前の一次検査（`MountRow` が fstype を持たない）には足さず、restart を含めて毎回走る適用の段が権威である
-//! - 疑似 FS の元は `f_type`（と配下の mountinfo の fstype）の**拒否リスト**で拒否する（#2098・#2065 案 B）。リストにない未知の
-//!   疑似 FS は受ける。devtmpfs（ホストの `/dev`）は `f_type` が tmpfs と同じで区別できないため、付け替えた自分のマウントの
-//!   mountinfo の fstype 名 `devtmpfs` で拒否する（#2129。手順 9）。FUSE（lxcfs のように `/proc` に似た内容を作るもの）・
-//!   別の superblock 経由の別名のうち FUSE の中身は検出しない（overlayfs の層は #2166 で照合する）。見直しの手順は
-//!   `docs/api/bind-mounts.md`。実機（user namespace と実際のマウント）での確認は #1916
-//!
-//! # 単体テストの安全策
-//!
-//! 新マウント API・属性の観測・mountinfo は [`BindDeps`] の差し込み点で差し替える（本番は `mount_binds`、単体テストは
-//! 記録つきの dry-run）。元の固定・種別・読めるかは実ファイルで照合する。実機の挙動は #1916 の結合試験で確認する。
+//! 残余（REPAIR-3: 実装済みを装わない）:
+//! - ホストから `rslave` の bind へ伝播してきたマウントは、ホスト側の属性とカーネルのロックを持ち、
+//!   こちらの `nosuid`・`nodev`・`ro`・`noexec` が付かない。疑似 FS と状態ルートの検査も付け替え時点の 1 回だけ。
+//!   HostToContainer の意味に内在し、引き起こせるのはホスト側の特権主体だけで、Landlock は経路で判定するため
+//!   bind 先の規則は伝播したマウントにも効く。`rshared`（コンテナからホストへの伝播）は、user namespace
+//!   の中では原理的に成り立たないため受けない。
+//! - 隔離ディレクトリの 0700・実効 uid 所有の照合が排除するのは別の uid のプロセスだけ。同じ実効
+//!   uid（または `CAP_DAC_OVERRIDE` を持つ）プロセスは入って差し替えられるため隔離しない。同じ uid
+//!   のプロセスはランチャー自体を ptrace・kill でき脅威モデルの外のため、残余として受け入れる（SEC-1）。
+//! - 疑似 FS は拒否リスト方式で、リストにない未知の疑似 FS は受ける。FUSE（lxcfs のように `/proc`
+//!   に似た内容を作るもの）の中身は検出しない。
+//! - 保護対象が overlayfs 等の積層 FS の上にある場合の逆方向の別名は `protected_overlay_layers` の doc。
+//!   開き直した層の同一性の残余を許可に倒す点はオーナー判断待ち（#2536）。
+//! - 実機（user namespace・実マウント）での確認は #1916。
 
 use std::cell::RefCell;
 use std::ffi::{CString, OsStr};
@@ -385,6 +281,7 @@ fn check_bind_dev_order(
 }
 
 /// 副作用・観測の差し込み点（本番は実 syscall、単体テストは記録つきの dry-run。tmpfs の `mount_tmpfs_at` と同形）。
+/// 元の固定・種別・読めるかは実ファイルで照合する。実機の挙動は #1916 の結合試験で確認する。
 struct BindDeps<'a> {
     /// マウント先が shared propagation か。
     is_shared: &'a dyn Fn(&OwnedFd) -> Result<bool, ExecError>,
@@ -493,6 +390,14 @@ fn source_mount_is_host_slave(info: &str, mnt_id: u64) -> Result<bool, String> {
 /// 複製するので `check_mnt` を満たす。元のマウントが slave でない（ホスト側が private）なら、rootfs に触れる前に
 /// `FAILED_PRECONDITION` で拒否する（黙って private で載せない。containerd の `ensureSharedOrSlave` 相当）。
 /// 疑似 FS・rootfs・状態ルートとの重なりの検査は、従来どおり `mount_binds` が付け替えの前に行う。
+///
+/// `rslave`（`BindMountSpec::propagation()` が `HostSlave`）の bind だけが、`establish` の「`/` が private である前提」
+/// の例外になる。複製は匿名 namespace にあり private 化の対象にならないため `master` を保つ。`apply_one` は手順 1
+/// の固定と手順 5 の `open_tree` の代わりにその固定と複製を使い、他の手順（疑似
+/// FS・rootfs・状態ルートの照合、属性、移動検査、付け替え）は private の bind と同じ。事後検証は `shared:`
+/// を全メンバーで禁止したまま、最上位に `master:`・`propagate_from:` のどちらかを必須にする（配下の `master:`
+/// は許す）。付け替え先は手順 4 で非 shared と確認済みで、slave
+/// の複製はコンテナからホストへ伝播しない（OCI-4・CRI-2・SEC-1）。
 pub(super) fn clone_host_slave_sources(set: &BindMountSet) -> Result<HostSlaveClones, ExecError> {
     let clones = HostSlaveClones::default();
     for spec in set
@@ -536,12 +441,10 @@ struct PseudoFs {
     name: &'static str,
 }
 
-/// bind mount の元として拒否する疑似 FS の**拒否リスト**（#2098・#2065 案 B。SEC-1。SSOT。適用の段だけが使う）。
+/// bind mount の元として拒否する疑似 FS の**拒否リスト**（SEC-1。SSOT。適用の段だけが使う）。
 ///
-/// 一次情報は Linux の `include/uapi/linux/magic.h` と、uapi に無い 3 つ（configfs・mqueue・fusectl）のソース
-/// （`fs/configfs/mount.c`・`ipc/mqueue.c`・`fs/fuse/control.c`）。
-///
-/// # Linux v7.0 での確認（#2129。この表が出典の SSOT。`sys` の各定数はここを参照する）
+/// 一次情報は Linux v7.0 の `include/uapi/linux/magic.h` と、uapi に無い 3 つ（configfs・mqueue・fusectl）のソース。
+/// この表が出典の SSOT で、`sys` の各定数はここを参照する。
 ///
 /// - magic（`include/uapi/linux/magic.h`）: DEBUGFS:13・SECURITYFS:14・SELINUX:15・SMACK:16・XENFS:26・PSTOREFS:35・EFIVARFS:36・
 ///   FUSE_SUPER:39・CGROUP:70・CGROUP2:71・RDTGROUP:73・TRACEFS:77・BINFMTFS:83・DEVPTS_SUPER:84・BINDERFS_SUPER:85・
@@ -555,18 +458,20 @@ struct PseudoFs {
 ///   resctrl `fs/resctrl/rdtgroup.c:3193`・xenfs `drivers/xen/xenfs/super.c:89`・nsfs `fs/nsfs.c:677`・mqueue `ipc/mqueue.c:1614`・
 ///   devpts `fs/devpts/inode.c:454`・binder `drivers/android/binderfs.c:750`・devtmpfs `drivers/base/devtmpfs.c:66`/`:107`
 ///
-/// **devtmpfs**: superblock は `internal_fs_type`（名前 `devtmpfs`）が作り、`statfs.f_type` は tmpfs（または ramfs）と同じ値に
-/// なるため `magic` は `None`。適用後の mountinfo（`find_pseudo_fs_in_subtree`。自分のマウント自身の fstype 欄も照合するため
-/// 非再帰の bind でも効く）の名前だけで判定する。
+/// **devtmpfs**: `statfs.f_type` が tmpfs（または ramfs）と同じ値になるため `magic` は `None`。適用後の mountinfo の fstype 名
+/// （`find_pseudo_fs_in_subtree`。自分のマウント自身も照合するため非再帰の bind でも効く）だけで判定する。
 ///
-/// **拒否しないもの（文書化済みの限界。#2129・#2166）**: FUSE（`fuse`・`fuseblk`・`fuse.<subtype>`）と overlayfs は、データを持つ FS として
-/// 受ける。overlayfs の層は `check_overlay_layers` が super_options から照合する（#2166）。FUSE デーモンが見せる中身は検出しない。
-/// カーネルの版を上げるときの見直し手順は `docs/api/bind-mounts.md`。ホストのプロセス・カーネル・LSM・cgroup 階層・BPF・
-/// 名前空間などの情報や制御口を見せる FS を並べる。`proc` は `linux.maskedPaths`・`readonlyPaths` が効かない別の宛先から
-/// 見えること、`nsfs` は `ip netns` などが通常ファイルへ bind した名前空間の固定（`/run/netns/*`）を辿れてしまうこと、
-/// `mqueue` はホストの IPC namespace の分離を越えること、`devpts`・`binder` は `nodev` で開けないが安全側に倒すこと、
-/// `cgroup`（v1）は CORE-4 で非対応でも元としてはホストの階層を見せるため v2 と同じく拒否すること、が理由。
-/// 通常のデータを持つ FS（ext4・xfs・btrfs・tmpfs・overlayfs・NFS・FUSE など）は拒否しない。
+/// **拒否しないもの**: FUSE（`fuse`・`fuseblk`・`fuse.<subtype>`）と overlayfs は、データを持つ FS として受ける。overlayfs
+/// の層は `check_overlay_layers` が照合する。FUSE デーモンが見せる中身（lxcfs のように `/proc`
+/// に似た内容を作るものを含む）は検出しない。通常のデータを持つ
+/// FS（ext4・xfs・btrfs・tmpfs・overlayfs・NFS・FUSE など）と、リストにない未知の疑似 FS は受ける。見直しの手順は
+/// `docs/api/bind-mounts.md`。
+///
+/// 拒否するのは、ホストのプロセス・カーネル・LSM・cgroup 階層・BPF・名前空間などの情報や制御口を見せる
+/// FS。理由: `proc` は `linux.maskedPaths`・`readonlyPaths` が効かない別の宛先から見える、`nsfs` は `ip netns` などが bind
+/// した名前空間の固定（`/run/netns/*`）を辿れる、`mqueue` はホストの IPC namespace の分離を越える、`devpts`・`binder`
+/// は `nodev` で開けないが安全側に倒す、`cgroup`（v1）は CORE-4
+/// で非対応でも元としてはホストの階層を見せるため v2 と同じく拒否する。
 const PSEUDO_FS_DENYLIST: [PseudoFs; 22] = [
     PseudoFs {
         magic: Some(sys::PROC_MAGIC),
@@ -832,7 +737,17 @@ fn last_index(state: &Applied<'_>) -> usize {
     state.names.len().saturating_sub(1)
 }
 
-/// 1 件の適用。成功時は元の種別を返す。
+/// 1 件の適用。成功時は元の種別を返す（モジュール doc の手順 1〜9）。
+///
+/// 固定した fd の `fstatfs(2)` の `f_type` が `PSEUDO_FS_DENYLIST` にあれば、宛先に何も作る前に `bind_source_pseudo_fs`
+/// で拒否する（字句の段では判定しない。`fstatfs` の失敗は fail-closed、対応外アーキテクチャは `UNIMPLEMENTED`）。
+/// ホストの `/proc` を bind すると、コンテナ自身の `/proc` に掛ける `maskedPaths`・`readonlyPaths`
+/// が効かない別の宛先からホストのプロセス情報が見えるため。rootfs の祖先（`..` を `O_NOFOLLOW` で辿る。
+/// `MAX_ANCESTORS` が上限）には bundle が入るため、bundle の bind 別名（同じ inode）もここで拒否する。状態ルートの
+/// inode の鎖は start の段が固定し `ProtectedFsRoot` で渡す（`judge_source_inodes`）。事後検証は、
+/// 自分のマウント（`rbind` は配下全体）の fstype も拒否リストと照合し、疑似 FS が 1 つでもあれば
+/// `bind_source_pseudo_fs` で拒否する（配下だけ除いて載せることはしない）。拒否は付け替えの後だが
+/// `pivot_root`・exec の前で、後始末が自分のマウントを外す。
 fn apply_one(
     ctx: &Ctx<'_>,
     spec: &BindMountSpec,
@@ -897,8 +812,8 @@ fn apply_one(
     let kind = src.kind();
     // 許可リストの `/dev` 配下の宛先（#4888）は元の種別を固定する。違えば宛先に何も作る前に拒否する
     // （`/dev/termination-log` にディレクトリ、`/dev/shm` にファイルを載せない。FIFO・symlink は元の固定で拒否済み）。
-    // 理由は既存の `BindTargetKindMismatch` を流用する。意味は「宛先が要求する種別と元が合わない」で、分離の突破の試みではなく
-    // 設定の誤りだが、宛先の種別違いと同じ SEC-1 の記録に載る（#4888 の反対側レビューで確認。新しい理由は足さない）。
+    // 理由は `BindTargetKindMismatch` を流用する（「宛先が要求する種別と元が合わない」。設定の誤りだが、
+    // 宛先の種別違いと同じ SEC-1 の記録に載る。新しい理由は足さない）。
     if let Some(required) = dev_bind_allowlist_kind(spec.destination().as_str()) {
         let ok = matches!(
             (required, kind),
@@ -990,6 +905,13 @@ const OVERLAY_LAYER_BUDGET: usize = 4096;
 /// （`BindSourceReachesStateRoot`・`BindSourceContainsRootfs`）で返し、message・監査には層のパスを載せない（SEC-4）。
 /// 解析できない・現在の namespace で解決できない（相対パス・消えた層・symlink・ディレクトリでない）・上限超過・
 /// 層が別の overlay の上にある（入れ子。再帰的には照合しない）場合は fail-closed の `FAILED_PRECONDITION`。
+///
+/// 照合する層は `lowerdir`・`lowerdir+`・`datadir+`・`upperdir`・`workdir`。上限は層 500・1 層 4096 バイト（`overlay_layers`）
+/// と、1 件の bind で合計 `OVERLAY_LAYER_BUDGET` 層（Docker のように `/` が overlay で下層が見えない環境は、
+/// 層を解決できず同じく拒否になる）。残余は、入れ子の overlay の再帰的な照合（拒否で代える）と、
+/// 照合から `pivot_root` までの間の層の差し替え。overlay の層は開き直しが実際の backing directory
+/// と同一とは限らない（lowerdir のパスを後から別の bind で覆う等）ため、層の属するマウントの `(dev, path)`
+/// による照合の後も、overlayfs を含む元は同一性を保証できず fail-closed で拒否する（本体末尾の判定）。
 fn check_overlay_layers(
     ctx: &Ctx<'_>,
     spec: &BindMountSpec,
@@ -1187,10 +1109,15 @@ fn overlay_layers_of_dev(
 
 /// 保護対象の属する FS が overlay なら、その層を解決して保護対象に加える（SEC-1・#2317）。
 ///
-/// 保護対象の dev と同じ dev の行が `overlay` かを適用の時点の mountinfo で判定する。解決できない場合（Docker のように `/` が
-/// overlay で下層が見えない環境を含む）は `FAILED_PRECONDITION`。message に層のパスは載せない（SEC-4）。
-/// 残余: 開き直した層が overlay の実際の backing directory と同一とは限らない（#2166 と同じ）。逆方向では一律拒否にせず、
-/// 検出できる範囲を照合する（一律拒否にすると保護対象が overlay 上にある限りどの bind も拒否になるため）。
+/// 保護対象の dev と同じ dev の行が `overlay` かを適用の時点の mountinfo で判定する。解決できない場合（Docker
+/// のように `/` が overlay で下層が見えない環境を含む）は `FAILED_PRECONDITION`。message
+/// に層のパスは載せない（SEC-4）。残余: 開き直した層が overlay の実際の backing directory
+/// と同一とは限らない（#2166 と同じ）。逆方向では一律拒否にせず、
+/// 検出できる範囲を照合する（一律拒否にすると保護対象が overlay 上にある限りどの bind
+/// も拒否になるため）。入れ子の overlay は拒否で代える。fstype が `overlay` の完全一致でない積層
+/// FS（`fuse.fuse-overlayfs` 等。super_options に層のパスが載らない）は検出対象外の残余。
+/// 開き直した層の同一性の残余を許可に倒す点はオーナー判断待ち（#2536）。`start` の fork
+/// 前の一次検査（`MountRow` が fstype を持たない）には足さず、restart を含めて毎回走る適用の段が権威である。
 fn protected_overlay_layers(
     ctx: &Ctx<'_>,
     spec: &BindMountSpec,
@@ -1264,6 +1191,15 @@ fn judge_source_against_layers(
 /// 適用の時点の mountinfo で照合する（SEC-1・#1915）。start の段の検査は一時点のパス解決に対するもので、
 /// その後の改名・マウントによる差し替え（restart では検査が再実行されない）を、ここで固定した fd の現在位置から塞ぐ。
 /// 読めない・解釈できない・位置を特定できない場合は fail-closed。保護対象が無ければ何もしない。
+///
+/// start の段の一次検査は字句・`canonicalize`・fd の `mnt_id` によるマウントの特定と mountinfo の実体照合で、
+/// 本関数は restart を含めて毎回、固定した元に対して再検証する（`ProtectedFsRoot`）。
+/// 元の属するマウントは固定した fd の `mnt_id` で特定し、`rbind` のときだけ配下のマウントを照合する。
+/// 保護対象と同じ FS 上でリンク数 2 以上の通常ファイルは、
+/// 状態ファイルへのハードリンクかもしれないため拒否する。bundle の実体は rootfs の鎖と mountinfo の `contained`
+/// で照合済み（ホスト側の bind による別名を含む）。残余は検査から `open_tree` までの間の差し替えだが、
+/// 固定した fd への複製のため元の差し替えは効かない。実機前提の結合試験は `tests/production_launcher.rs`
+/// のシナリオ D と #1916。
 fn check_source_not_protected(
     ctx: &Ctx<'_>,
     spec: &BindMountSpec,
@@ -1322,6 +1258,20 @@ struct PlaceScope {
 
 /// 固定した場所（`mnt_id` のマウントの `real`。`recursive` なら配下のマウントも）が保護対象に到達しないことを mountinfo の
 /// `(dev, path)` で照合する（`check_source_not_protected` の本体。overlayfs の層の照合にも使う。SEC-1・#1915・#2166）。
+///
+/// 状態ルートの inode の照合は start の段で鎖を固定した実体に対するもので、start
+/// の後に祖先ごと改名されても効く（inode は変わらない。別の親へ付け替えた場合は `resolve_fresh_state_chains`
+/// が拒否する）。パスが同じ inode に解決したまま FS 内パスだけが変わる場合（祖先の bind mount
+/// を別の経路から改名するなど）に備え、(dev, path) は適用の段が毎回作り直す（`BindDeps::state_identity`。本番は
+/// `fresh_state_identity`）。記録した値と作り直した値の**両方**と、`chain_path` 配下の子マウントを現在の mountinfo
+/// から取り直したものを照合し、作り直せない・dev が記録と食い違う場合は `FAILED_PRECONDITION`。
+/// 判定が厳しくなる方向だけの変更で、記録した値での判定は残す。必要な理由は、start
+/// の後に下層の実パス（マウントポイントを通らない経路）で状態ルートが改名されると、`chain_path` は同じ
+/// inode に解決し続けて辿り直しを通る一方、記録した FS 内パスだけが古くなり、改名後の親を元にした bind が
+/// inode の鎖にも mountinfo にも映らないため。start の後に子マウントが増えた場合も、
+/// 取り直した結果で元との重なりを見る（ハードリンクの走査対象〔`scan_root`〕は start の記録のまま）。PID 1
+/// と start（CLI）が同じ資格情報でパスを辿れるという前提（subordinate 写像を含む）は実機の結合試験（#1916）
+/// で確かめる。
 fn check_place_not_protected(
     ctx: &Ctx<'_>,
     spec: &BindMountSpec,
@@ -2508,8 +2458,31 @@ fn mount_api_error(spec: &BindMountSpec, e: SysError, what: &str) -> ExecError {
 
 /// `open_tree(OPEN_TREE_CLONE)` の失敗を写す。非再帰の `EINVAL` は、配下にロックされたマウントを持つ元を
 /// user namespace の中で非再帰に複製できないときに返る（`rbind` を促す）。この写像は、`establish` の `MS_PRIVATE` で
-/// unbindable が残らないことと、同じ mount namespace の fd を開くことが前提（モジュール doc の一次情報の節、#2064）。
+/// unbindable が残らないことと、同じ mount namespace の fd を開くことが前提（下の一次情報、SEC-1）。
 /// 前提が崩れても fail-closed で、メッセージが過剰に特定的になるだけ。
+///
+/// **属性とロックの一次情報**（Linux v5.12・v6.12・v7.0 の `fs/namespace.c`・`fs/pnode.c`、man-pages 6.17 で確認）:
+///
+/// - ロックが付く条件: `copy_mnt_ns` は user namespace が異なるとき `lock_mnt_tree` を呼び、`MNT_LOCK_ATIME` と、立っている
+///   `ro`・`nodev`・`nosuid`・`noexec` に対応する `MNT_LOCK_*` を立てる（`mount_namespaces(7)` は nodev
+///   に触れないがソースは立てる）。本経路は user namespace の後に PID 1 が `unshare(CLONE_NEWNS)` するため、
+///   ホストから引き継いだマウントはすべてロックされる。
+/// - 非再帰の `EINVAL`: `__do_loopback` は `!recurse` で、元の直接の子に配下で `MNT_LOCKED` のものがあると `EINVAL`
+///   （`has_locked_children`。v7.0 は `__has_locked_children`。`mount(2)` の ERRORS にも同旨）。ホスト側で配下にマウントを持つ
+///   ディレクトリは典型的にこれに当たり、`rbind` を促す `FAILED_PRECONDITION` にする。`__do_loopback` の `EINVAL` は他に
+///   元が unbindable のときと `check_mnt` 不成立のときがあるが、前者は `establish` の `MS_PRIVATE`（`change_mnt_propagation` が
+///   unbindable を外す）、後者は同じ mount namespace の中で開くことで起きない。この写像はその前提の下で成り立つ。
+/// - 属性の引き継ぎ: `clone_mnt` は `MNT_LOCK_*` を含む `mnt_flags` を複製に残す（落とすのは内部用フラグだけ）。`rbind`
+///   （`copy_tree`）の unbindable 配下の `EPERM` も、unbindable が残らないため起きない。
+/// - 足すだけの `mount_setattr`: `can_change_locked_flags` が false になるのは、ロックされた属性が結果から消えるとき
+///   （と `MNT_LOCK_ATIME` で atime が変わるとき）だけで、いずれも `EPERM`。`attr_clr` = 0・atime なしの本段は常に成功し、
+///   ロックされた ro は外れないまま要求との差が手順 6・9 の構造化エラーになる（`mount_setattr(2)` の EPERM の記述は
+///   「ロックされた属性が立っている」と読めるが、ソースは外そうとしたときだけ）。
+/// - 切り離したマウントへの伝播変更: `mount_setattr_commit` はマウントごとに `change_mnt_propagation` を呼び、
+///   対象の判定は v5.12 の `mount_setattr_prepare` が「親なしなら匿名 mount namespace であること」、v6.12 の
+///   `do_mount_setattr` が「親を持つか匿名でないなら `check_mnt`」、v7.0 の `do_mount_setattr` が
+///   `!anon_ns_root(mnt) && !check_mnt(mnt)` で `EINVAL` とする。`open_tree(OPEN_TREE_CLONE)` の fd は匿名 namespace の root
+///   なのでいずれも通る（`mount_setattr(2)` の man page は可否を明記せず、決め手はソース）。
 fn open_tree_error(spec: &BindMountSpec, e: SysError, scope: MountTreeScope) -> ExecError {
     if e == SysError::Os(sys::EINVAL) && scope == MountTreeScope::MountOnly {
         return failed(

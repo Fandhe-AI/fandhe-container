@@ -60,7 +60,7 @@
 //!   （`DelegatedCgroup::resume_recorded_scope`。旧い配置の不在を確かめて記録し直す。`docs/design/start-chain-resume.md`・#4780）。
 //! - 別プロセスの supervisor が落ちて予約（Running・pid なし）だけが残った場合、次の `start` は手順 3 で
 //!   [`StartDeps::recover_interrupted`] を呼ぶ（core が記録済みの cgroup 配置から残存を確かめ、居れば止めて Created へ戻す。
-//!   CLI は状態を書かず、回復は supervisor が行う）。戻した後はその start を続ける。回復の分類は [`start_recovery_op`] の
+//!   CLI は状態を書かず、回復は supervisor が行う）。戻した後はその start を続ける。回復の分類は `start_recovery_op` の
 //!   名前で記録する。回復に失敗したらそのエラーを報告し、予約は残る（再試行できる）。
 //!
 //! # 未実装・残余（REPAIR-3）
@@ -822,7 +822,7 @@ pub(crate) fn start_recovery_op(evidence: Option<NoProcessEvidence>) -> &'static
     }
 }
 
-/// 回復の結果を [`start_recovery_op`] の名前で記録する（所要時間は数えないため 0）。
+/// 回復の結果を `start_recovery_op` の名前で記録する（所要時間は数えないため 0）。
 fn record_recovery(recorder: &OpRecorder, evidence: Option<&NoProcessEvidence>) {
     let outcome = if evidence.is_some() {
         OpOutcome::Success

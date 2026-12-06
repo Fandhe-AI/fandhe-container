@@ -1883,6 +1883,36 @@ mod tests {
         );
     }
 
+    /// NET-5・#3553: `_` を含む名前は DNS に載らないが、attach は失敗しない。
+    #[test]
+    fn net5_3553_underscore_name_attaches_without_dns_registration() {
+        let t = Tmp::new("dnsname-underscore");
+        let store = setup(&t);
+        let g = store.lock_global_exclusive().unwrap();
+        let n = g.lock_network(&name()).unwrap();
+        realize(&n);
+        assert_eq!(
+            DnsName::new("my_app").unwrap_err().code(),
+            NetErrorCode::InvalidArgument
+        );
+        let s = spec("c1");
+        attach_recorded_with(
+            &host(),
+            &n,
+            &mid("my_app"),
+            &s,
+            &[],
+            live_table(42),
+            ok_run(&s),
+        )
+        .unwrap();
+        let members = n.members().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].dns_name(), None);
+        let l = crate::dns_helper::load::names_from_members(&members);
+        assert_eq!((l.entries.len(), l.skipped_invalid), (0, 1));
+    }
+
     /// NET-5: 名前を使わない ID どうしの大文字小文字だけの衝突は受け付ける。
     #[test]
     fn net5_3531_attach_allows_case_only_id_collision_without_names() {

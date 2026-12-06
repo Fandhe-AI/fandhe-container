@@ -1,4 +1,4 @@
-//! 制御チャネルのサーバ（Linux。SUP-1・SUP-9・SEC-1・REPAIR-2・REPAIR-5・#2058・#2162）。
+//! 制御チャネルのサーバ（Linux。SUP-1・SUP-9・SEC-1・REPAIR-2・REPAIR-5）。
 //!
 //! supervisor がコンテナの起動ハンドルを持っている間だけ、別スレッドで accept し、1 接続 1 要求を直列に処理する
 //! （資源の使用量を固定に抑える）。要求は [`super::protocol`] の固定長 frame で、シグナルの送信は
@@ -8,8 +8,8 @@
 //!
 //! - accept の直後に `SO_PEERCRED` で接続元の uid を取り、実効 uid と違えば何も書かずに切断する
 //!   （多層防御。ソケットは 0600・0700 の `<id>/` の中にあり、別 uid は通常 connect 自体ができない）。
-//! - 要求（SignalRequest・StopRequest は 21 バイト、CancelRestartRequest〔#2440〕は 16 バイト、ExecHandoverRequest〔#2626〕は
-//!   20 バイトの固定長。ExecCgroupNotify〔kind 7〕は保持期限 8 バイト + 名前 1〜56 バイトの可変長で、ガードだけが読む）で、kind ごとの payload 長と
+//! - 要求（SignalRequest・StopRequest は 21 バイト、CancelRestartRequest は 16 バイト、ExecHandoverRequest は 20 バイトの固定長。
+//!   ExecCgroupNotify〔kind 7〕は保持期限 8 バイト + 名前 1〜56 バイトの可変長で、ガードだけが読む）で、kind ごとの payload 長と
 //!   一致しない・ヘッダの payload_len が上限（64）を超える場合は payload を読まずに拒否する。
 //! - 読み取りは絶対期限（[`ServeConfig::read_deadline`]）、返信待ちは送信期限 + 猶予、書き込みは
 //!   [`ServeConfig::write_timeout`] で打ち切る（REPAIR-5）。
@@ -17,23 +17,23 @@
 //!   認証境界の拒否（別 uid・資格情報の取得失敗）は [`ControlObserver`] 経由で SEC-4 の `AuditSink` にも記録する。
 //! - 各要求の成功・失敗とレイテンシは [`ControlObserver`] が集計して構造化ログに出す（REPAIR-4）。
 //!
-//! ExitWatchRequest（kind 8。終了の購読。SUP-1・CRI-1・REPAIR-5・#3683）が成功した接続も例外で、接続の複製を
-//! [`super::target::SignalSlot`] が預かり（スレッドを増やさない）、コンテナの終了・世代交代・保持期限で閉じる
-//! （= 購読者の起床）。期限切れと相手が閉じた購読は accept ループがその出来事で起きて整理する。
+//! 1 接続 1 要求の例外:
 //!
-//! ExecHandoverRequest が成功した接続だけは例外で、`exec_guard` のガードスレッドが閉じずに預かり（accept ループは先へ進む）、
-//! 2 つ目の要求（ExecCgroupNotify）と切断を監視する。ガードの数と待ちには上限がある（SUP-6・REPAIR-5・#2626）。
+//! - ExitWatchRequest（kind 8。SUP-1・CRI-1・REPAIR-5）が成功した接続は、その複製を [`super::target::SignalSlot`] が預かり（スレッドを増やさない）、
+//!   コンテナの終了・世代交代・保持期限で閉じる（= 購読者の起床）。
+//!   期限切れと相手が閉じた購読は accept ループがその出来事で起きて整理する。
+//! - ExecHandoverRequest が成功した接続は、`exec_guard` のガードスレッドが閉じずに預かり（accept ループは先へ進む）、
+//!   2 つ目の要求（ExecCgroupNotify）と切断を監視する。ガードの数と待ちには上限がある（SUP-6・REPAIR-5）。
+//! - AttachRequest（kind 9。SUP-4・SUP-7・REPAIR-2・SEC-1・CRI-6）は、入力の fd（stdin の書き込み端・tty では master の複製）と出力の tap の端を
+//!   最大 3 本、`Response(Ok)` と同じ `sendmsg` に添えて返し、接続は閉じる（保持しない。`PausableServer::pause` の参加者もスレッドも増えない）。
+//!   手順は 事前の照合（何も取り出さない）→ tap の購読 → 確定（ロックの下で再照合して取り出す。`stdin_once` は元の端を渡す）
+//!   → 期限の確認 → 送信。送信に成功したら手元の fd を drop する（これが所有の移転）。
+//!   `stdin_once` で送れなかったときは、同じ世代がまだ生きていれば端を戻す。
+//!   残る問題: `sendmsg` が成功した直後にクライアントが期限切れで接続を閉じると、`stdin_once` の端は渡った後にカーネルが閉じる
+//!   （コンテナは EOF を受ける）。絶対期限とクライアントの余裕で窓を小さくするが、なくせない。
 //!
-//! AttachRequest（kind 9。SUP-4・SUP-7・REPAIR-2・SEC-1・CRI-6・#4075）は、入力の fd（stdin の書き込み端・tty では
-//! master の複製）と出力の tap の端を最大 3 本、`Response(Ok)` と同じ `sendmsg` に添えて返し、接続は閉じる（保持しない。
-//! `PausableServer::pause` の参加者もスレッドも増えない）。手順は 事前の照合（何も取り出さない）→ tap の購読 → 確定
-//! （ロックの下で再照合して取り出す。`stdin_once` は元の端を渡す）→ 期限の確認 → 送信。送信に成功したら手元の fd を
-//! drop する（これが所有の移転）。`stdin_once` で送れなかったときは、同じ世代がまだ生きていれば端を戻す。
-//! 残る問題: `sendmsg` が成功した直後にクライアントが期限切れで接続を閉じると、`stdin_once` の端は渡った後に
-//! カーネルが閉じる（コンテナは EOF を受ける）。絶対期限とクライアントの余裕で窓を小さくするが、なくせない。
-//!
-//! サーバスレッドは接続・停止の合図・預かった終了購読の出来事（終了・切断・期限）でだけ起きる（#5082）。
-//! 停止は、restart の再 launch の再構成（#2043）でスレッドを止める必要が出たときの口である。
+//! サーバスレッドは接続・停止の合図・預かった終了購読の出来事（終了・切断・期限）でだけ起きる。
+//! 停止は、restart の再 launch の再構成でスレッドを止める必要が出たときの口である。
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -69,13 +69,13 @@ use crate::wake::Waker;
 enum RequestOp {
     /// シグナル・stop・再起動の取り消し。kind を判別できない失敗（ヘッダの読み取り失敗など）も含む。
     Signal,
-    /// exec 用 pidfd の受け渡し（kind 6。#4573・SUP-6）。kind 7 は別接続のガードが読むため数えない。
+    /// exec 用 pidfd の受け渡し（kind 6。SUP-6）。kind 7 は別接続のガードが読むため数えない。
     Exec,
     /// 終了の購読（kind 8）。
     ExitWatch,
     /// Attach の fd の受け渡し（kind 9）。
     Attach,
-    /// CRI ログの開き直し（kind 10。#4652）。
+    /// CRI ログの開き直し（kind 10）。
     ReopenLog,
 }
 
@@ -204,7 +204,7 @@ pub fn serve_connection(
 }
 
 /// [`serve_connection`] に、exec 子 cgroup の回収の見張り（`guards`）を足した版。`None` なら ExecHandoverRequest は
-/// `ExecReclaimUnavailable` で断る（fail-closed。SUP-6・#2626）。
+/// `ExecReclaimUnavailable` で断る（fail-closed。SUP-6）。
 pub fn serve_connection_with_guards(
     stream: UnixStream,
     peer: PeerCred,
@@ -220,7 +220,7 @@ pub fn serve_connection_with_guards(
         return;
     }
     let started = Instant::now();
-    // CRI ログの開き直しは専用スレッドが応答と計測まで行う（`None`。accept ループを止めない。#4652）。
+    // CRI ログの開き直しは専用スレッドが応答と計測まで行う（`None`。accept ループを止めない）。
     let Some((reason, op)) =
         handle_request(stream, peer.pid, slot, config, guards, observer, started)
     else {
@@ -333,7 +333,7 @@ fn handle_signal(
 }
 
 /// ExitWatchRequest（kind 8）の payload を読んで、接続の複製を `slot` に預けてから `Response(Ok)` を返す
-/// （SUP-1・CRI-1・REPAIR-5・#3683）。
+/// （SUP-1・CRI-1・REPAIR-5）。
 ///
 /// 預けるのを応答より先にする: 書き込みの前に終了が観測されても、預けた複製は `mark_exited` で閉じられ、購読者は
 /// Ok の後に EOF を受けて起床する（取りこぼさない）。接続は non-blocking にする（複製と元は同じファイル記述を共有し、
@@ -366,7 +366,7 @@ fn handle_exit_watch(
     respond(&mut stream, reason)
 }
 
-/// CancelRestartRequest（kind 5）の payload を読んで、保留中の再起動の取り消しを `slot` に依頼する（#2440・SUP-9）。
+/// CancelRestartRequest（kind 5）の payload を読んで、保留中の再起動の取り消しを `slot` に依頼する（SUP-9）。
 /// 受け箱を経由せず、スロットの状態をその場で判定する（資源は固定。シグナルは送らない）。
 fn handle_cancel_restart(
     mut stream: UnixStream,
@@ -389,7 +389,7 @@ fn handle_cancel_restart(
     respond(&mut stream, reason)
 }
 
-/// ExecHandoverRequest（kind 6）の payload を読んで、起動時 pidfd の複製を `SCM_RIGHTS` で返す（SUP-6・SEC-1・#2626）。
+/// ExecHandoverRequest（kind 6）の payload を読んで、起動時 pidfd の複製を `SCM_RIGHTS` で返す（SUP-6・SEC-1）。
 ///
 /// uid の照合は `serve_connection` が済ませている。スロットの状態判定は [`SignalSlot::handover_pidfd`]（受け箱は経由せず、
 /// シグナルも送らない）。成功は `Response(Ok)` と pidfd 1 本を 1 回の `sendmsg` で送り、拒否は fd なしの通常の応答。
@@ -477,7 +477,7 @@ fn handle_reopen_log(
     }
     let observer = Arc::clone(observer);
     // スレッドの生成に失敗するとクロージャごと stream が落ちるため、生成の前に複製を持ち、失敗はその複製で `Internal` と
-    // 答える（期限まで待たせない。#4652）。複製が作れなければ開き直しを始めずに `Internal` と答える。
+    // 答える（期限まで待たせない）。複製が作れなければ開き直しを始めずに `Internal` と答える。
     let mut fallback = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => {
@@ -489,12 +489,12 @@ fn handle_reopen_log(
         .name("control-reopen-log".to_owned())
         .spawn(move || {
             // 確定の直前（スロットのロックを取った後）に要求元の切断を見る（RPC の取り消しで要求元が接続を閉じていたら
-            // 確定しない。待ちの無い poll 1 回で、関門の中で待たない。#4652）。ロックの前に見ると、見てから確定するまでの
+            // 確定しない。待ちの無い poll 1 回で、関門の中で待たない）。ロックの前に見ると、見てから確定するまでの
             // 間の切断を取りこぼす。確定点を通った後の取り消しは閉じられない（docs の「ReopenContainerLog との関係」）。
             let result = hub.reopen_log(deadline, &|f| {
                 permit.commit_unless(&|| requester_gone(&stream), f)
             });
-            // 退役した旧 writer は応答の後に閉じる（close(2) を応答の経路に載せない。#4652）。
+            // 退役した旧 writer は応答の後に閉じる（close(2) を応答の経路に載せない）。
             let mut retired = None;
             let reason = match result {
                 Ok(old) => {
@@ -562,7 +562,7 @@ fn subscribe_failure(code: fandhe_container_core::traits::ErrorCode) -> ControlR
 }
 
 /// AttachRequest（kind 9）の payload を読んで、入力の fd と出力の tap の端を `SCM_RIGHTS` で返す
-/// （SUP-4・SUP-7・REPAIR-2・SEC-1・CRI-6・#4075）。手順の順序はモジュール doc のとおり（守ること）。
+/// （SUP-4・SUP-7・REPAIR-2・SEC-1・CRI-6）。手順の順序はモジュール doc のとおり（守ること）。
 ///
 /// 拒否の応答に fd は添えない。成功は `Response(Ok)` と fd を 1 回の `sendmsg` で送り、手元の fd を drop する
 /// （所有の移転）。fd の並びは「入力 → stdout の tap → stderr の tap」のうち mask で指定したものだけ。
@@ -753,7 +753,7 @@ impl ControlServer {
         Self::spawn_with_exec_guard(listener, slot, expected_uid, config, observer, None)
     }
 
-    /// [`Self::spawn`] に、exec 子 cgroup の回収の見張り（`guards`）を足した版（SUP-6・REPAIR-5・#2626）。
+    /// [`Self::spawn`] に、exec 子 cgroup の回収の見張り（`guards`）を足した版（SUP-6・REPAIR-5）。
     pub fn spawn_with_exec_guard(
         listener: UnixListener,
         slot: SignalSlot,
@@ -808,7 +808,7 @@ impl ControlServer {
 
 impl ControlServer {
     /// 停止を要求し、`timeout` 内にスレッドが終わったことを確かめて join する（[`Self::shutdown`] と違い、
-    /// 止まらなければ `false` を返して切り離さない。呼び出し側は再 launch をしない。#2043・REPAIR-5）。
+    /// 止まらなければ `false` を返して切り離さない。呼び出し側は再 launch をしない。REPAIR-5）。
     fn stop_confirmed(&mut self, timeout: Duration) -> bool {
         self.stop.wake();
         let Some(handle) = self.handle.take() else {
@@ -833,7 +833,7 @@ impl Drop for ControlServer {
     }
 }
 
-/// 再 launch の間だけ accept ループを止められる制御チャネルのサーバ（#2043・SUP-3・CORE-1・SUP-1）。
+/// 再 launch の間だけ accept ループを止められる制御チャネルのサーバ（SUP-3・CORE-1・SUP-1）。
 ///
 /// restart の再 launch は core の本番 launcher が単一スレッド（`Threads: 1`）を要求するため、`control-channel` スレッドを
 /// [`Self::pause`] で止めて launch し、[`Self::resume`] で作り直す。listener は pause の間も bind したまま保持し、
@@ -868,7 +868,7 @@ impl PausableServer {
     }
 
     /// [`Self::spawn`] に exec 子 cgroup の回収の見張りを足した版。ガードのプールは pause / resume をまたいで保持する
-    /// （再 launch の間も、預かった接続の見張りは続く。#2043）。
+    /// （再 launch の間も、預かった接続の見張りは続く）。
     pub fn spawn_with_exec_guard(
         listener: UnixListener,
         slot: SignalSlot,
@@ -901,7 +901,7 @@ impl PausableServer {
 
     /// accept ループと exec のガードを止める（`timeout` 内に止まらなければ `Err`）。
     ///
-    /// 予算は 2 つに分ける（片方が使い切っても他方に残す。SUP-3・REPAIR-5・#2043）: ガードの停止に
+    /// 予算は 2 つに分ける（片方が使い切っても他方に残す。SUP-3・REPAIR-5）: ガードの停止に
     /// `min(GUARD_STOP_BUDGET, timeout / 2)`（回収の待ち 2 秒 + 余裕）、accept の停止にその残り。accept が止まっていても
     /// （`server` が無くても）ガードの停止は必ず試みる。`Err` のとき、止まらなかったガードはプールに残り、次の `pause` が
     /// 再び join する。
@@ -1012,7 +1012,7 @@ fn accept_loop(
     guards: Option<&Arc<ExecGuardPool>>,
 ) {
     while !stop.is_woken() {
-        // 接続が続く間も期限切れ・相手が閉じた終了購読の fd が残らないよう、毎周回で整理する（#3683・REPAIR-5）。
+        // 接続が続く間も期限切れ・相手が閉じた終了購読の fd が残らないよう、毎周回で整理する（REPAIR-5）。
         slot.prune_exit_watchers(Instant::now());
         match listener.accept() {
             Ok((stream, _)) => {
@@ -1063,7 +1063,7 @@ mod reopen_failure_tests {
     use crate::control::protocol::ControlReason;
     use fandhe_container_core::traits::{ErrorCode, TraitError};
 
-    /// CRI-2・REPAIR-4・#4924: `O_TMPFILE` 非対応の拒否だけが `LogReopenUnsupported` になり、ほかの
+    /// CRI-2・REPAIR-4: `O_TMPFILE` 非対応の拒否だけが `LogReopenUnsupported` になり、ほかの
     /// `FailedPrecondition` は従来どおり `LogReopenRefused`。クライアントには非対応の固定文言が届く。
     #[test]
     fn cri2_4924_tmpfile_unsupported_maps_to_dedicated_reason() {
@@ -1103,7 +1103,7 @@ mod reopen_failure_tests {
 mod tests {
     use super::*;
 
-    /// SUP-1・REPAIR-5・#5088: 接続の参照を持って待っている間に購読のハンドルを破棄すると、期限を待たずに起きる。
+    /// SUP-1・REPAIR-5: 接続の参照を持って待っている間に購読のハンドルを破棄すると、期限を待たずに起きる。
     #[test]
     fn sup1_repair5_5088_dropping_watched_connection_wakes_waiter() {
         // 購読者の側は開いたままにする（起こすのがハンドルの破棄だけになる）。

@@ -1,4 +1,4 @@
-//! 制御チャネルのワイヤー形式（固定長・big-endian。REPAIR-2・SUP-1・SUP-9・SEC-1・#2058・#2162・#2440）。
+//! 制御チャネルのワイヤー形式（固定長・big-endian。REPAIR-2・SUP-1・SUP-9・SEC-1）。
 //!
 //! CLI（クライアント。[`super::client`]）と supervisor（サーバ。`control::server`）が UDS 上で交わす 10 種類の
 //! frame を、壊れた値を表現できない型で組み立てる。生の `Vec<u8>` を手で組まず、encode は固定長の配列を返し、
@@ -21,70 +21,52 @@
 //! | AttachRequest | クライアント → サーバ | 9 | pid `u32`・mask `u8`・tty `u8`・deadline_ns `u64` | 22 |
 //! | ReopenLogRequest | クライアント → サーバ | 10 | deadline_ns `u64` | 16 |
 //!
-//! ReopenLogRequest は plugin-cri の `ReopenContainerLog` が、稼働中コンテナの CRI ログファイルを同じパスで開き直させる
-//! 要求である（CRI-2・SUP-7・REPAIR-4・REPAIR-5・#4652）。supervisor は、スロットが `Active`（稼働中）のときだけ sink の
-//! `reopen` を呼び、`Response(Ok)` を返す。稼働中でなければ（`NoHandle`・`ContainerExited`）何も開かず断る（ファイルを作らない）。
-//! CRI ログのパスが無い構成は `NoCriLog`、開き直しの失敗は `LogReopenRefused`（開けない・別の書き手がいる）または
-//! `LogReopenFailed`（それ以外）、ログの FS が `O_TMPFILE` に対応しないときは `LogReopenUnsupported`（#4924）で、
-//! いずれも既存の書き込み先は変わらない。
+//! - ReopenLogRequest（CRI-2・SUP-7・REPAIR-4・REPAIR-5）: plugin-cri の `ReopenContainerLog` が、稼働中コンテナの CRI ログを同じパスで開き直させる。
+//!   スロットが `Active` のときだけ sink の `reopen` を呼び `Response(Ok)` を返し、稼働中でなければ（`NoHandle`・`ContainerExited`）
+//!   何も開かず断る（ファイルを作らない）。ログのパスが無い構成は `NoCriLog`、失敗は `LogReopenRefused`（開けない・別の書き手がいる）か
+//!   `LogReopenFailed`（それ以外）、ログの FS が `O_TMPFILE` に対応しないときは `LogReopenUnsupported`（#4924）。いずれも既存の書き込み先は変わらない。
+//! - AttachRequest（SUP-4・SUP-7・REPAIR-2・SEC-1・CRI-6。設計は `docs/design/cri-streaming-server.md`「完全版 Attach の設計」D1・D5）:
+//!   plugin-cri の Attach が、稼働中コンテナの init の stdin（tty では pty master の複製）と出力の tap を受け取る。
+//!   スロットが `Active` で pid・入出力の種別（tty）が合うときだけ `Response(Ok)` と同じ `sendmsg` に `SCM_RIGHTS` で fd を最大 3 本添えて返し、
+//!   接続を閉じる（接続は保持しない）。fd の順序は固定で「入力 → stdout の tap → stderr の tap」のうち mask で指定したものだけ。
+//!   拒否の応答に fd は添えない。mask は bit0 = stdin・bit1 = stdout・bit2 = stderr で、0・予約ビット・tty と stderr の併用は `Malformed`。
+//!   期限は絶対時刻で、残りが [`ATTACH_ROUND_TRIP_BUDGET`]（5 秒）を超える要求は `Malformed`（REPAIR-5）。
+//!   相対値だと受信の遅れの分だけ送信期限が延びるため絶対期限を載せる。
+//! - ExitWatchRequest（SUP-1・CRI-1・REPAIR-5）: 稼働中コンテナの終了を通知で待つ購読。スロットが `Active` で pid が一致し、
+//!   購読の枠に空きがあるとき `Response(Ok)` を返し、以後は接続を閉じて「起きよ」を伝える
+//!   （init の回収・スロットの解放・世代交代・保持期限切れ・supervisor の終了のいずれでも閉じる）。
+//!   クライアントは EOF も想定外のバイトも「起床」とみなして状態ストアを読み直す（正しさは状態ストアに置く）。
+//!   既に終了していれば `ContainerExited`（購読しない）、pid 不一致は `PidMismatch`、ハンドル無しは `NoHandle`、枠が埋まっていれば `Busy`。
+//!   保持期限は [`MAX_EXIT_WATCH_HOLD`] 以下で、クライアントは全体の期限までこの単位で購読し直す。シグナルは送らず、pidfd も渡さない。
+//! - ExecCgroupNotify（SUP-6・REPAIR-5）: ExecHandoverRequest が成功した **同じ接続** の上で、CLI が exec 子 cgroup の排他作成に成功した直後
+//!   （worker の fork 前）に送る。supervisor は名前を検証して `Response(Ok)` で ack し、以後は接続の切断（CLI の正常終了・SIGKILL を含む消滅）
+//!   か保持期限の到来まで待ち、その名前の cgroup を `cgroup.kill` と削除で回収する。PDEATHSIG は孫以降へ継承されず、
+//!   cgroup を掃除する CLI 自身も SIGKILL され得るため、回収役を生存する supervisor 側に置く。
+//! - ExecHandoverRequest（SUP-6・SEC-1）: CLI の `exec` が、稼働中コンテナの起動時 pidfd を受け取る。
+//!   スロットが `Active` で記録 pid と要求の pid が一致するときだけ、`Response(Ok)` と同じ `sendmsg` に `SCM_RIGHTS` で
+//!   pidfd の複製を 1 本添えて返す（`control::server`）。拒否の応答に fd は添えない。
+//!   受け取った fd は CLI が `identify_pid1_with_pidfd` で記録 pid との一致を確かめる（fd を信用しない）。
+//! - StopRequest（SUP-9）: 「シグナルを送る」に加えて「利用者の明示的な stop である」という意図を supervisor に記録させる。
+//!   意図を記録してからシグナルを送り、その後の終了を restart ポリシーの対象から外す。
+//! - CancelRestartRequest（SUP-9・SUP-3）: 終了検知後のバックオフ中・再 launch 中（記録は `Stopped` で pid が無く、
+//!   SignalRequest・StopRequest の pid が使えない）に、保留中の再起動を取り消して「明示 stop」の意図を記録させる。
+//!   シグナルは送らない。稼働中のプロセスがあるときは `ContainerRunning` で拒否し、
+//!   同じ uid の別プロセスが稼働中コンテナの restart を黙って外せないようにする。
 //!
-//! AttachRequest は plugin-cri の Attach が、稼働中コンテナの init の stdin（tty では pty master の複製）と出力の tap を
-//! 受け取るための要求である（SUP-4・SUP-7・REPAIR-2・SEC-1・CRI-6・#4075。設計は `docs/design/cri-streaming-server.md`
-//! 「完全版 Attach の設計」D1・D5）。supervisor は、スロットが `Active` で pid・入出力の種別（tty）が合うときだけ
-//! `Response(Ok)` と同じ `sendmsg` に `SCM_RIGHTS` で fd を最大 3 本添えて返し、接続を閉じる（接続は保持しない）。
-//! 添える fd の順序は固定で「入力（stdin の書き込み端、tty では master の複製）→ stdout の tap → stderr の tap」のうち
-//! mask で指定したものだけを並べる。拒否の応答に fd は添えない。mask は bit0 = stdin・bit1 = stdout・bit2 = stderr で、
-//! 0 や予約ビット、tty と stderr の併用は `Malformed`。期限は他の要求と同じ絶対時刻で、残りが
-//! [`ATTACH_ROUND_TRIP_BUDGET`]（5 秒）を超える要求は `Malformed`（REPAIR-5）。設計 D1 の「予算（ms）」ではなく
-//! 絶対期限を載せるのは、相対値だと受信の遅れの分だけ送信期限が延びるため。
-//!
-//! ExitWatchRequest は、稼働中コンテナの終了を「通知で待つ」ための購読要求である（SUP-1・CRI-1・REPAIR-5・#3683）。
-//! supervisor は、スロットが `Active` で pid が一致し、購読の枠に空きがあるとき `Response(Ok)` を返し、以後は接続を閉じる
-//! ことで「起きよ」を伝える（init の回収・スロットの解放・世代交代・保持期限切れ・supervisor の終了のいずれでも閉じる）。
-//! クライアントは EOF も想定外のバイトも「起床」とみなし、状態ストアを読み直す（通知はヒントで、正しさは状態ストアに置く）。
-//! 既に終了していれば `ContainerExited`（購読しない）。pid 不一致は `PidMismatch`、ハンドル無しは `NoHandle`、枠が
-//! 埋まっていれば `Busy`。保持期限は [`MAX_EXIT_WATCH_HOLD`] 以下で、クライアントは全体の期限までこの単位で購読し直す。
-//! シグナルは送らず、pidfd も渡さない。
-//!
-//! ExecCgroupNotify は ExecHandoverRequest が成功した **同じ接続** の上で、CLI が exec 子 cgroup の排他作成に成功した直後
-//! （worker の fork 前）に送る（SUP-6・REPAIR-5・#2626）。supervisor は名前を検証して `Response(Ok)` で ack し、以後は接続の
-//! 切断（CLI の正常終了・SIGKILL を含む消滅）か保持期限の到来まで待ち、そのときその名前の cgroup を `cgroup.kill` と削除で
-//! 回収する。PDEATHSIG は孫以降へ継承されず、cgroup を掃除する CLI 自身も SIGKILL され得るため、回収役を生存する
-//! supervisor 側に置く。ExecHandoverRequest の接続だけが 2 つ目の要求（kind 7）を受ける（他の要求は 1 接続 1 要求）。
-//!
-//! ExecHandoverRequest は CLI の `exec` が、稼働中コンテナの起動時 pidfd を受け取るための要求（SUP-6・SEC-1・#2626）。
-//! supervisor は、スロットが `Active` で記録 pid と要求の pid が一致するときだけ、`Response(Ok)` と同じ `sendmsg` に
-//! `SCM_RIGHTS` で pidfd の複製を 1 本添えて返す（`control::server`）。それ以外の応答（拒否）に fd は添えない。
-//! 受け取った fd の同一性は CLI が `identify_pid1_with_pidfd` で記録 pid との一致を確かめる（fd を信用しない）。
-//!
-//! StopRequest は「シグナルを送る」に加えて「これは利用者の明示的な stop である」という意図を supervisor に記録させる
-//! （SUP-9・#2162）。supervisor は意図を記録してからシグナルを送り、その後の終了を restart ポリシーの対象から外す。
-//!
-//! CancelRestartRequest は、終了を検知した後のバックオフ中・再 launch 中（記録は `Stopped` で pid が無く、
-//! SignalRequest・StopRequest の pid が使えない）に、保留中の再起動を取り消して「明示 stop」の意図を記録させる
-//! （SUP-9・SUP-3・#2440）。シグナルは送らない。稼働中のプロセスがあるときは `ContainerRunning` で拒否し、
-//! 同じ uid の別プロセスが稼働中コンテナの restart を黙って外せないようにする。
-//!
-//! 原則 1 接続 1 要求（例外は上の ExecHandoverRequest が成功した接続の ExecCgroupNotify）。Hello はサーバが接続元の uid を検証した後に送る。クライアントは Hello を受けてから
-//! 「自分の期限 − 余裕」を `CLOCK_MONOTONIC` のナノ秒（同一ホストの別プロセスと比較できる絶対時刻）で要求に載せ、
-//! サーバは受信の遅れを含めてその絶対期限を送信期限にする（サーバの処理が遅れても期限は延びず、クライアントが
-//! `Timeout` を返した後にシグナルを届けない。REPAIR-5）。
-//!
+//! 原則 1 接続 1 要求（例外は ExecHandoverRequest が成功した接続の ExecCgroupNotify）。Hello はサーバが接続元の uid を検証した後に送る。
+//! クライアントは Hello を受けてから「自分の期限 − 余裕」を `CLOCK_MONOTONIC` のナノ秒（同一ホストの別プロセスと比較できる絶対時刻）で
+//! 要求に載せ、サーバは受信の遅れを含めてその絶対期限を送信期限にする
+//! （サーバの処理が遅れても期限は延びず、クライアントが `Timeout` を返した後にシグナルを届けない。REPAIR-5）。
 //! 応答は理由コード（[`ControlReason`]）だけを返す。文言はクライアントの固定表が決め、入力値は反射しない。
 //!
-//! # 互換性（#2162）
+//! # 互換性
 //!
-//! 版（`VERSION`）は 1 のまま上げず、kind 4 を足して互換を保つ。新しい CLI と古い supervisor の組では、古い側が kind 4 を
-//! `Malformed` として拒否し、クライアントは `InvalidArgument` を返す（シグナルは送られない。fail-closed）。古い CLI と
-//! 新しい supervisor の組では kind 2 が従来どおり処理され、stop の意図は立たない。CLI と supervisor は同じ配布物から
-//! 一緒に入る前提で、版の不一致は上のとおり安全側に倒れる。kind 5（#2440）も同じ方針で、古い supervisor は
-//! `Malformed` として拒否し、クライアントは `NoSupervisor` 相当（従来の stop）に倒す。kind 6（#2626）も同じ方針で、
-//! 古い supervisor は `Malformed` として拒否し、クライアントは `InvalidArgument` を返す（exec しない。fail-closed）。
-//! kind 8（#3683）も同じ方針で、古い supervisor は `Malformed` として拒否し、クライアントは「通知なし」として状態の
-//! 照会へ退避する（遅延が既定に戻るだけで、正しさは落ちない）。kind 9（#4075）は、古い supervisor が `Malformed` で
-//! 断る。クライアントはそれを「届かない」（`Unavailable`）として扱い、fd を受け取らず別の手段へも切り替えない
-//! （fail-closed。stdin の所有を別経路で奪わない）。kind 10（#4652）も同じ方針で、古い supervisor は `Malformed` で断り、
-//! クライアントは「届かない」（`Unavailable`）として扱う（開き直さず、別の手段へも切り替えない）。
+//! 版（`VERSION`）は 1 のまま上げず、kind を足して互換を保つ。CLI と supervisor は同じ配布物から一緒に入る前提で、
+//! 版の不一致は次のとおり安全側（fail-closed）に倒れる。古い supervisor は未知の kind を `Malformed` で断る。
+//! クライアントの扱いは kind ごとに異なる: kind 4・6 は `InvalidArgument`（シグナルは送られず、exec しない）、
+//! kind 5 は `NoSupervisor` 相当（従来の stop）、kind 8 は「通知なし」として状態の照会へ退避（遅延が既定に戻るだけで正しさは落ちない）、
+//! kind 9・10 は「届かない」（`Unavailable`。fd を受け取らず、開き直さず、別の手段へも切り替えない。stdin の所有を別経路で奪わない）。
+//! 古い CLI と新しい supervisor の組では kind 2 が従来どおり処理され、stop の意図は立たない。
 
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -204,23 +186,23 @@ pub enum ControlReason {
     Internal = 10,
     /// stop の意図を記録できない（書き先が無い supervisor）。シグナルは送らない（fail-closed。SUP-9）。
     StopIntentUnavailable = 11,
-    /// 再起動の取り消しの時点で、コンテナのプロセスが動いている（取り消す再起動が無い。#2440）。
+    /// 再起動の取り消しの時点で、コンテナのプロセスが動いている（取り消す再起動が無い）。
     ContainerRunning = 12,
-    /// exec 用の回収の見張り（ガード）が上限に達している。pidfd は渡さない（fail-closed。#2626）。
+    /// exec 用の回収の見張り（ガード）が上限に達している。pidfd は渡さない（fail-closed）。
     ExecGuardExhausted = 13,
     /// この supervisor は exec 子 cgroup を回収できない（回収役が結線されていない）。pidfd は渡さない（fail-closed）。
     ExecReclaimUnavailable = 14,
-    /// コンテナが stdin を開いて作られていない（`--stdin` が無い。Attach の入力を渡せない。#4075）。
+    /// コンテナが stdin を開いて作られていない（`--stdin` が無い。Attach の入力を渡せない）。
     StdinNotOpen = 15,
-    /// 要求の tty の別が、コンテナの入出力の構成（pty か pipe か）と合わない（#4075）。
+    /// 要求の tty の別が、コンテナの入出力の構成（pty か pipe か）と合わない。
     TtyMismatch = 16,
-    /// `stdin_once` の stdin が先の Attach に渡され済みで、もう渡せない（#4075）。
+    /// `stdin_once` の stdin が先の Attach に渡され済みで、もう渡せない。
     StdinClosed = 17,
-    /// コンテナに CRI ログのパスが無い（開き直す対象が無い。#4652）。
+    /// コンテナに CRI ログのパスが無い（開き直す対象が無い）。
     NoCriLog = 18,
-    /// CRI ログを開き直せない（親の検査・symlink・別の書き手のロックなど。既存の書き込み先は変わらない。#4652）。
+    /// CRI ログを開き直せない（親の検査・symlink・別の書き手のロックなど。既存の書き込み先は変わらない）。
     LogReopenRefused = 19,
-    /// CRI ログの開き直しが上の理由以外で失敗した（#4652）。
+    /// CRI ログの開き直しが上の理由以外で失敗した。
     LogReopenFailed = 20,
     /// ログの FS が `O_TMPFILE` に対応せず、開き直しを作る前に拒否した（何も作らない。再試行しても通らない。#4924）。
     LogReopenUnsupported = 21,
@@ -524,15 +506,15 @@ impl FrameHeader {
 pub enum RequestHeader {
     /// SignalRequest・StopRequest（payload 13 バイト）。
     Signal(RequestKind),
-    /// CancelRestartRequest（payload 8 バイト。#2440）。
+    /// CancelRestartRequest（payload 8 バイト）。
     CancelRestart,
-    /// ExecHandoverRequest（payload 12 バイト。#2626）。
+    /// ExecHandoverRequest（payload 12 バイト）。
     ExecHandover,
-    /// ExitWatchRequest（payload 12 バイト。#3683）。
+    /// ExitWatchRequest（payload 12 バイト）。
     ExitWatch,
-    /// AttachRequest（payload 14 バイト。#4075）。
+    /// AttachRequest（payload 14 バイト）。
     Attach,
-    /// ReopenLogRequest（payload 8 バイト。#4652）。
+    /// ReopenLogRequest（payload 8 バイト）。
     ReopenLog,
 }
 
@@ -607,7 +589,7 @@ impl SignalRequestFrame {
     }
 }
 
-/// CancelRestartRequest frame（kind 5。SUP-9・SUP-3・#2440）。期限の値域は型が保証する。
+/// CancelRestartRequest frame（kind 5。SUP-9・SUP-3）。期限の値域は型が保証する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CancelRestartRequestFrame {
     /// 取り消しを完了する期限（`CLOCK_MONOTONIC` の絶対時刻）。
@@ -661,7 +643,7 @@ impl ReopenLogRequestFrame {
     }
 }
 
-/// ExecHandoverRequest frame（kind 6。SUP-6・SEC-1・#2626）。pid と期限の値域は型が保証する。
+/// ExecHandoverRequest frame（kind 6。SUP-6・SEC-1）。pid と期限の値域は型が保証する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecHandoverRequestFrame {
     /// 対象の pid（スロットの起動ハンドルの pid と一致したときだけ pidfd を渡す）。
@@ -695,7 +677,7 @@ impl ExecHandoverRequestFrame {
     }
 }
 
-/// ExitWatchRequest frame（kind 8。SUP-1・CRI-1・REPAIR-5・#3683）。pid と保持期限の値域は型が保証する。
+/// ExitWatchRequest frame（kind 8。SUP-1・CRI-1・REPAIR-5）。pid と保持期限の値域は型が保証する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExitWatchRequestFrame {
     /// 対象の pid（スロットの起動ハンドルの pid と一致したときだけ購読を受ける）。
@@ -793,7 +775,7 @@ impl AttachMask {
     }
 }
 
-/// AttachRequest frame（kind 9。SUP-4・REPAIR-2・SEC-1・#4075）。値域は型が保証する。
+/// AttachRequest frame（kind 9。SUP-4・REPAIR-2・SEC-1）。値域は型が保証する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachRequestFrame {
     /// 対象の pid（スロットの起動ハンドルの pid と一致したときだけ fd を渡す）。
@@ -935,7 +917,7 @@ impl ExecCgroupNotifyBytes {
     }
 }
 
-/// ExecCgroupNotify frame（kind 7。SUP-6・REPAIR-5・#2626）。名前の書式と期限の値域は型が保証する。
+/// ExecCgroupNotify frame（kind 7。SUP-6・REPAIR-5）。名前の書式と期限の値域は型が保証する。
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecCgroupNotifyFrame {
@@ -1070,7 +1052,7 @@ mod tests {
         );
     }
 
-    /// SUP-6・SEC-1・REPAIR-2・#2626: ExecHandoverRequest は kind 6・payload 12 バイトで、具体バイトで往復する。
+    /// SUP-6・SEC-1・REPAIR-2: ExecHandoverRequest は kind 6・payload 12 バイトで、具体バイトで往復する。
     #[test]
     fn sup6_exec_handover_request_roundtrip_concrete_bytes() {
         let frame = ExecHandoverRequestFrame {
@@ -1111,7 +1093,7 @@ mod tests {
         );
     }
 
-    /// SUP-6・#2626: kind 6 は payload 12 だけを受ける。`expect_request`（kind 2・4 用）は kind 6 を拒否する。
+    /// SUP-6: kind 6 は payload 12 だけを受ける。`expect_request`（kind 2・4 用）は kind 6 を拒否する。
     #[test]
     fn sup6_exec_handover_header_checks_payload_len() {
         let h = |kind: u8, len: u8| {
@@ -1150,7 +1132,7 @@ mod tests {
         );
     }
 
-    /// SUP-9・SUP-3・REPAIR-2・#2440: CancelRestartRequest は kind 5・payload 8 バイトで、具体バイトで往復する。
+    /// SUP-9・SUP-3・REPAIR-2: CancelRestartRequest は kind 5・payload 8 バイトで、具体バイトで往復する。
     #[test]
     fn sup9_sup3_cancel_restart_request_roundtrip_concrete_bytes() {
         let frame = CancelRestartRequestFrame {
@@ -1181,7 +1163,7 @@ mod tests {
         );
     }
 
-    /// SUP-9・#2440: kind ごとに payload 長を照合する（kind 5 は 8 だけ。kind 2・4 は従来どおり 13 だけ）。
+    /// SUP-9: kind ごとに payload 長を照合する（kind 5 は 8 だけ。kind 2・4 は従来どおり 13 だけ）。
     #[test]
     fn sup9_expect_any_request_checks_payload_len_per_kind() {
         let h = |kind: u8, len: u8| {
@@ -1208,7 +1190,7 @@ mod tests {
         }
     }
 
-    /// SUP-9・#2440: `ContainerRunning` の値・語彙・固定文言。
+    /// SUP-9: `ContainerRunning` の値・語彙・固定文言。
     #[test]
     fn sup9_container_running_reason() {
         assert_eq!(
@@ -1342,7 +1324,7 @@ mod tests {
         assert_eq!(far.remaining_from(1_000_000_001), Ok(MAX_SIGNAL_BUDGET));
     }
 
-    /// SUP-6・REPAIR-2・REPAIR-5・#2626: ExecCgroupNotify は kind 7・payload = 保持期限 8 バイト + 名前で、具体バイトで往復する。
+    /// SUP-6・REPAIR-2・REPAIR-5: ExecCgroupNotify は kind 7・payload = 保持期限 8 バイト + 名前で、具体バイトで往復する。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup6_exec_cgroup_notify_roundtrip_concrete_bytes() {
@@ -1371,7 +1353,7 @@ mod tests {
         );
     }
 
-    /// SEC-1・REPAIR-2・#2626: 不正な名前・保持期限 0・短すぎる payload・別 kind は `Malformed`（名前は書式検証を通ったものだけ）。
+    /// SEC-1・REPAIR-2: 不正な名前・保持期限 0・短すぎる payload・別 kind は `Malformed`（名前は書式検証を通ったものだけ）。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec1_exec_cgroup_notify_rejections() {
@@ -1422,7 +1404,7 @@ mod tests {
         assert_eq!(h(7, 19).expect_any_request(), Err(ControlReason::Malformed));
     }
 
-    /// REPAIR-2・#2626: 名前が 56 バイトを超える通知は encode できない（payload 上限 64 を超える frame を作らない）。
+    /// REPAIR-2: 名前が 56 バイトを超える通知は encode できない（payload 上限 64 を超える frame を作らない）。
     #[cfg(target_os = "linux")]
     #[test]
     fn repair2_exec_cgroup_notify_name_length_bound() {
@@ -1442,7 +1424,7 @@ mod tests {
         assert_eq!(frame.encode(), Err(ControlReason::Malformed));
     }
 
-    /// REPAIR-5・#2626: 保持期限は exec 全体の期限（最大 3600 秒）まで。過去は Timeout、上限超は Malformed。
+    /// REPAIR-5: 保持期限は exec 全体の期限（最大 3600 秒）まで。過去は Timeout、上限超は Malformed。
     #[test]
     fn repair5_hold_deadline_cap_is_exec_timeout_limit() {
         assert_eq!(MAX_EXEC_HOLD_SECS, 3600);
@@ -1453,7 +1435,7 @@ mod tests {
         assert!(HoldDeadline::from_nanos(0).is_err());
     }
 
-    /// SUP-6・#2626: 新しい理由コードの値・語彙・固定文言・エラーコード。
+    /// SUP-6: 新しい理由コードの値・語彙・固定文言・エラーコード。
     #[test]
     fn sup6_exec_guard_reasons() {
         assert_eq!(
@@ -1506,7 +1488,7 @@ mod tests {
             ErrorCode::Internal
         );
     }
-    /// SUP-1・CRI-1・REPAIR-2・#3683: ExitWatchRequest は kind 8・payload 12 バイトで、具体バイトで往復する。
+    /// SUP-1・CRI-1・REPAIR-2: ExitWatchRequest は kind 8・payload 12 バイトで、具体バイトで往復する。
     #[test]
     fn sup1_3683_exit_watch_request_roundtrip_concrete_bytes() {
         let frame =
@@ -1533,7 +1515,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-2・REPAIR-5・#3683: pid 0・hold 0・上限超は表現できない。上限ちょうどは受ける。
+    /// REPAIR-2・REPAIR-5: pid 0・hold 0・上限超は表現できない。上限ちょうどは受ける。
     #[test]
     fn repair5_3683_exit_watch_rejects_out_of_range_values() {
         let pid = NonZeroU32::new(1).unwrap();
@@ -1569,7 +1551,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-2・#3683: kind 8 は payload 12 だけを受ける。
+    /// REPAIR-2: kind 8 は payload 12 だけを受ける。
     #[test]
     fn repair2_3683_exit_watch_header_checks_payload_len() {
         let h = |kind: u8, len: u8| {
@@ -1586,7 +1568,7 @@ mod tests {
         assert_eq!(h(8, 12).expect_request(), Err(ControlReason::Malformed));
     }
 
-    /// CRI-2・SUP-7・#4652: ReopenLogRequest は kind 10・payload 8 バイトで、具体バイトで往復し、他の長さを拒否する。
+    /// CRI-2・SUP-7: ReopenLogRequest は kind 10・payload 8 バイトで、具体バイトで往復し、他の長さを拒否する。
     #[test]
     fn cri2_4652_reopen_log_frame_roundtrips_exact_bytes() {
         let frame = ReopenLogRequestFrame {
@@ -1616,7 +1598,7 @@ mod tests {
         }
     }
 
-    /// #4652: 新しい理由コードのワイヤー値・固定文言・エラー code。
+    /// 新しい理由コードのワイヤー値・固定文言・エラー code。
     #[test]
     fn cri2_4652_reopen_reasons_map_to_fixed_errors() {
         for (wire, reason, code, msg) in [
@@ -1662,7 +1644,7 @@ mod tests {
         .unwrap()
     }
 
-    /// SUP-4・REPAIR-2・#4075: AttachRequest は kind 9・payload 14 バイトで、具体バイトで往復する。
+    /// SUP-4・REPAIR-2: AttachRequest は kind 9・payload 14 バイトで、具体バイトで往復する。
     #[test]
     fn sup4_repair2_4075_attach_request_roundtrip_concrete_bytes() {
         let frame = attach_frame(0b011, false);
@@ -1684,7 +1666,7 @@ mod tests {
         assert_eq!(ATTACH_REQUEST_LEN, 22);
     }
 
-    /// REPAIR-2・#4075: pid 0・mask の値域違反・tty の値・tty と stderr の併用・deadline 0 は `Malformed`。
+    /// REPAIR-2: pid 0・mask の値域違反・tty の値・tty と stderr の併用・deadline 0 は `Malformed`。
     #[test]
     fn sup4_repair2_4075_attach_rejects_out_of_range_values() {
         let good = attach_frame(0b011, false).encode();
@@ -1727,7 +1709,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-2・#4075: kind 9 は payload 14 だけを受け、未知の kind 10 は `Malformed`（古い supervisor の kind 9 と同じ）。
+    /// REPAIR-2: kind 9 は payload 14 だけを受け、未知の kind 10 は `Malformed`（古い supervisor の kind 9 と同じ）。
     #[test]
     fn sup4_repair2_4075_attach_header_checks_payload_len_and_unknown_kind() {
         let h = |kind: u8, len: u8| {
@@ -1748,7 +1730,7 @@ mod tests {
         assert_eq!(h(9, 14).expect_request(), Err(ControlReason::Malformed));
     }
 
-    /// #4075: mask の各ビット・fd 本数の具体値。
+    /// mask の各ビット・fd 本数の具体値。
     #[test]
     fn sup4_4075_attach_mask_bits_and_fd_count() {
         let m = AttachMask::new(true, false, true).unwrap();
@@ -1765,7 +1747,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#4075: 往復の上限は 5 秒で、残りが 5 秒を超える期限は `Malformed`、過ぎていれば `Timeout`。
+    /// REPAIR-5: 往復の上限は 5 秒で、残りが 5 秒を超える期限は `Malformed`、過ぎていれば `Timeout`。
     #[test]
     fn repair5_4075_attach_budget_is_five_seconds() {
         assert_eq!(ATTACH_ROUND_TRIP_BUDGET, Duration::from_secs(5));
@@ -1784,7 +1766,7 @@ mod tests {
         );
     }
 
-    /// #4075: 理由コード 15〜17 の往復・固定名・固定文。
+    /// 理由コード 15〜17 の往復・固定名・固定文。
     #[test]
     fn sup4_4075_attach_reasons_roundtrip() {
         for (v, reason, name, msg) in [

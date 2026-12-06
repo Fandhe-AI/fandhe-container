@@ -1,10 +1,9 @@
-//! `--ipc` の指定モデル（SUP-12・TASK-169.3・#528・MS-9）。
-//!
-//! # 役割と呼び出し文脈
+//! `--ipc` の指定モデル（SUP-12・TASK-169.3・MS-9）。
 //!
 //! `docker run --ipc=<mode>` 相当の指定を検証済みの [`IpcMode`] へ写し、`ContainerOptions` が保持する。
 //! Linux では `IpcMode::apply_to` が core の `exec::NamespaceSet` を組み替え、
 //! `exec::plan` / `exec::isolate` が IPC namespace を作る（`Shareable`・`Private`）か作らない（`Host`）かを決める。
+//! 本番の start 経路は `ContainerOptions::launch_options` が core の `LaunchIpcMode` へ写して反映する（`apply_to` は使わない）。
 //!
 //! # 分離の緩和（セキュリティ）
 //!
@@ -14,13 +13,13 @@
 //!
 //! # 未実装の箇所（REPAIR-3）
 //!
-//! - `Shareable` は現時点では `Private` と同じ分離（専用 IPC namespace）で、「他コンテナが join できる」側
+//! - `Shareable` は `Private` と同じ分離（専用 IPC namespace）で、「他コンテナが join できる」側
 //!   （`container:<id>` の `setns`・ns パス公開・`/dev/shm` の配置）は未実装。`is_shareable` で印を保持するのみ。
 //!   core が `linux.namespaces[].path` を未実装としていることに依存する。
 //! - `--ipc=container:<id>`・`--ipc=none` は受理しない。
-//! - `Host` と `--shm-size` の併用は拒否する（TASK-169.5.2・#856。`ContainerOptions::tmpfs_set` が消費時点で検証）。
-//! - `Host` では既定の `/dev/shm`（64 MiB）も載せない。ホストの `/dev/shm` が要るときは、`mounts[]` の bind `/dev/shm`（許可リストの宛先。手書き bundle からも通る）で利用者が明示する（#1654・#4888）。
-//! - 本番の start 経路は `ContainerOptions::launch_options` が core の `LaunchIpcMode` へ写して反映する（#2625。`apply_to` は使わない）。CLI からの受け渡しは未実装。
+//! - `Host` と `--shm-size` の併用は拒否する（TASK-169.5.2。`ContainerOptions::tmpfs_set` が消費時点で検証）。
+//! - `Host` では既定の `/dev/shm`（64 MiB）も載せない。ホストの `/dev/shm` が要るときは、`mounts[]` の bind `/dev/shm`
+//!   （許可リストの宛先。手書き bundle からも通る）で利用者が明示する。
 
 use fandhe_container_core::traits::types::{ErrorCode, TraitError};
 

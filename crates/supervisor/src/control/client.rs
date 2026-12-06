@@ -1,14 +1,14 @@
-//! 制御チャネルのクライアント入口（SUP-1・SUP-9・SEC-1・REPAIR-5・#2058・#2162・#2440）。
+//! 制御チャネルのクライアント入口（SUP-1・SUP-9・SEC-1・REPAIR-5）。
 //!
 //! CLI の `stop`（と `kill`）が、起動ハンドルを持つ supervisor へシグナル送信を依頼するための公開 API。core の
 //! `ProcessSignaler`（`oci_runtime::kill` の送信境界）を実装する。CLI の `stop_delete::production_signaler` が
-//! これを使う（`stop` は [`ControlSignaler::for_stop`] で結線済み。#2059・#2162。`kill` は #1902 で [`ControlSignaler::new`] を使って結線済み。#1544 の段 C）。
+//! これを使う（`stop` は [`ControlSignaler::for_stop`]、`kill` は [`ControlSignaler::new`] で結線済み）。
 //! `for_stop` は StopRequest（kind 4）を送り、supervisor に明示 stop の意図を記録させる（SUP-9）。意図を記録できない
 //! supervisor（書き先なし・古い版）は、シグナルを送らずに構造化エラーを返す（fail-closed）。
 //! `state.json` の pid へ生の `kill(2)` は送らない（pid 再利用で無関係なプロセスを止めない。SEC-1・CORE-1）。
 //!
 //! バックオフ中・再 launch 中（記録は `Stopped` で pid が無い）の stop は [`ControlRestartCanceller`] が
-//! CancelRestartRequest（kind 5）を送り、保留中の再起動を取り消す（SUP-9・SUP-3・#2440）。シグナルは送らない。
+//! CancelRestartRequest（kind 5）を送り、保留中の再起動を取り消す（SUP-9・SUP-3）。シグナルは送らない。
 //!
 //! # 手順（Linux）
 //!
@@ -26,10 +26,9 @@
 //! 以下なら接続せずに `Timeout` を返す（送らない）。
 //!
 //! 「接続できたが `Hello` を返さない相手」は期限で `Timeout`、「接続できない・存在しない相手」（ソケットが無い・
-//! 残骸だけ・`Hello` 前に切断）は `Unavailable` とし、両者を揃えない（#4634 のオーナー判断・#4704）。呼び出し側
-//! （CLI の `exec` ほか）が、期限切れ（REPAIR-5）と supervisor の不在（SUP-8。exec は縮退せず拒否する SUP-6）を
-//! `code` だけで区別できるようにするため。照合は `tests/control_exec_handover.rs` の
-//! `sup6_sup8_repair5_4704_*` と `sup6_sup8_sec4_2766_absent_supervisor_is_unavailable`。
+//! 残骸だけ・`Hello` 前に切断）は `Unavailable` とし、両者を揃えない。呼び出し側（CLI の `exec` ほか）が、
+//! 期限切れ（REPAIR-5）と supervisor の不在（SUP-8。exec は縮退せず拒否する SUP-6）を `code` だけで区別できるようにするため。
+//! 照合は `tests/control_exec_handover.rs` の `sup6_sup8_repair5_4704_*` と `sup6_sup8_sec4_2766_absent_supervisor_is_unavailable`。
 //!
 //! 非 Linux では同名の型が `Unimplemented` を返す（CLI に `cfg` を持ち込まないため）。
 
@@ -43,7 +42,7 @@ use fandhe_container_core::traits::{ContainerId, Signal, TraitError};
 use super::PendingRestartCanceller;
 use super::protocol::RequestKind;
 
-/// [`PendingRestartCanceller::cancel`] の結果（SUP-9・SUP-3・#2440）。
+/// [`PendingRestartCanceller::cancel`] の結果（SUP-9・SUP-3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CancelOutcome {
@@ -87,7 +86,7 @@ impl PendingRestartCanceller for ControlRestartCanceller {
 }
 
 /// supervisor の制御チャネルへコンテナの終了を購読する [`super::ExitNotifier`]（plugin-cri の `wait_exit` 用。
-/// SUP-1・CRI-1・REPAIR-5・#3683）。非 Linux は常に `NoSupervisor`（制御チャネルが無いので照会へ退避させる）。
+/// SUP-1・CRI-1・REPAIR-5）。非 Linux は常に `NoSupervisor`（制御チャネルが無いので照会へ退避させる）。
 #[derive(Debug, Clone)]
 pub struct ControlExitWatcher {
     state_root: PathBuf,
@@ -120,7 +119,7 @@ impl super::ExitNotifier for ControlExitWatcher {
     }
 }
 
-/// 開き直しの要求の接続を外から閉じる手段（[`ControlReopenLog::reopen`] の `on_connect` が渡す。CRI-2・REPAIR-5・#4652）。
+/// 開き直しの要求の接続を外から閉じる手段（[`ControlReopenLog::reopen`] の `on_connect` が渡す。CRI-2・REPAIR-5）。
 ///
 /// 要求元の RPC が取り消されたときに [`Self::shutdown`] を呼ぶと、処理スレッドが取り消しの旗を見るのを待たずに
 /// supervisor へ切断が届く（supervisor は確定の直前に切断を確かめる）。非 Linux では作られない。
@@ -141,7 +140,7 @@ impl ConnectionShutdown {
 }
 
 /// supervisor の制御チャネルへ、稼働中コンテナの CRI ログファイルの開き直しを依頼する（plugin-cri の
-/// `ReopenContainerLog` 用。CRI-2・SUP-7・REPAIR-5・#4652）。非 Linux は常に `Unimplemented`。
+/// `ReopenContainerLog` 用。CRI-2・SUP-7・REPAIR-5）。非 Linux は常に `Unimplemented`。
 #[derive(Debug, Clone)]
 pub struct ControlReopenLog {
     state_root: PathBuf,
@@ -160,7 +159,7 @@ impl ControlReopenLog {
     /// supervisor 不在・古い supervisor（kind 10 を知らず拒否）は `Unavailable`: `the supervisor control channel is
     /// unavailable`、先行する開き直しが supervisor の枠を使用中（同時に 1 件。一時的な競合で、後で再試行できる）は
     /// `Unavailable`: `the supervisor control channel is busy`、開き直せない（親の検査・別の書き手など。既存の書き込み先は変わらない）は `FailedPrecondition`:
-    /// `the cri log file cannot be reopened`、ログの FS が `O_TMPFILE` か `RENAME_NOREPLACE` に対応しない（#4924）は `FailedPrecondition`:
+    /// `the cri log file cannot be reopened`、ログの FS が `O_TMPFILE` か `RENAME_NOREPLACE` に対応しない（#4924）場合は `FailedPrecondition`:
     /// `cri log reopen requires O_TMPFILE and RENAME_NOREPLACE support on the log filesystem`、それ以外の失敗は `Internal`: `the cri log reopen failed`、期限切れは
     /// `Timeout`、別 uid のソケットは `PermissionDenied`。
     ///
@@ -170,7 +169,7 @@ impl ControlReopenLog {
     /// docs/design/cri-log-partial-lines.md「ReopenContainerLog との関係」）。
     ///
     /// `on_connect` は接続を開いた直後に 1 回呼ばれ、接続を閉じる手段（[`ConnectionShutdown`]）を受け取る。要求元は
-    /// これを取り消しの後始末に登録し、取り消しの瞬間に閉じる（旗を見るまでの待ちの刻みの間に確定させない。#4652）。
+    /// これを取り消しの後始末に登録し、取り消しの瞬間に閉じる（旗を見るまでの待ちの刻みの間に確定させない）。
     /// 旗を立ててから閉じる（逆順だと、切断を先に見て取り消しの文言にならないことがある）。
     pub fn reopen(
         &self,
@@ -195,7 +194,7 @@ impl ControlReopenLog {
 }
 
 /// supervisor の制御チャネルから、稼働中コンテナの起動時 pidfd の複製を受け取る [`super::ExecPidfdSource`]
-/// （CLI の `exec` 用。SUP-6・SEC-1・CLI-1・#2626）。Linux のみ（pidfd と `SCM_RIGHTS` は Linux の機能）。
+/// （CLI の `exec` 用。SUP-6・SEC-1・CLI-1）。Linux のみ（pidfd と `SCM_RIGHTS` は Linux の機能）。
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct ControlExecHandover {
@@ -221,7 +220,7 @@ impl super::ExecPidfdSource for ControlExecHandover {
         linux::exec_handover(&self.state_root, id, pid, deadline)
     }
 
-    /// errno つき版（#4284）。呼び出しの前後で同一スレッドの errno の受け渡し口を空にし、失敗に実際の errno だけを添える。
+    /// errno つき版。呼び出しの前後で同一スレッドの errno の受け渡し口を空にし、失敗に実際の errno だけを添える。
     fn obtain_with_errno(
         &self,
         id: &ContainerId,
@@ -236,7 +235,7 @@ impl super::ExecPidfdSource for ControlExecHandover {
 }
 
 /// supervisor の制御チャネルから、稼働中コンテナの Attach 用の入力 fd と出力の tap の端を受け取る
-/// [`super::AttachIoSource`]（plugin-cri の Attach 用。SUP-4・SUP-7・REPAIR-2・SEC-1・CRI-6・#4075）。
+/// [`super::AttachIoSource`]（plugin-cri の Attach 用。SUP-4・SUP-7・REPAIR-2・SEC-1・CRI-6）。
 /// Linux のみ（`SCM_RIGHTS` と pty は Linux の機能）。
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
@@ -266,7 +265,7 @@ impl super::AttachIoSource for ControlAttach {
 }
 
 /// Attach 1 往復の実際の期限: 呼び出し側の期限と `now` + [`super::protocol::ATTACH_ROUND_TRIP_BUDGET`] の早い方
-/// （REPAIR-5・#4075）。接続・Hello・要求・応答のすべてをこの期限で打ち切る。時計を読まない純関数。
+/// （REPAIR-5）。接続・Hello・要求・応答のすべてをこの期限で打ち切る。時計を読まない純関数。
 #[cfg(target_os = "linux")]
 pub(crate) fn attach_round_trip_deadline(now: Instant, caller: Instant) -> Instant {
     caller.min(now + super::protocol::ATTACH_ROUND_TRIP_BUDGET)
@@ -281,7 +280,7 @@ pub struct ControlSignaler {
 
 impl ControlSignaler {
     /// 状態ルート（`<state_root>/<id>/supervisor.sock` の `<state_root>`）から作る。シグナルを送るだけで、
-    /// stop の意図は記録させない（`kill` 用。#1902）。
+    /// stop の意図は記録させない（`kill` 用）。
     pub fn new(state_root: PathBuf) -> Self {
         Self {
             state_root,
@@ -289,7 +288,7 @@ impl ControlSignaler {
         }
     }
 
-    /// 明示 stop 用に作る。送るシグナルの前に、supervisor に stop の意図を記録させる（SUP-9・#2162）。
+    /// 明示 stop 用に作る。送るシグナルの前に、supervisor に stop の意図を記録させる（SUP-9）。
     pub fn for_stop(state_root: PathBuf) -> Self {
         Self {
             state_root,
@@ -372,13 +371,13 @@ mod linux {
             signal: Signal,
         },
         CancelRestart,
-        /// CRI ログの開き直し（kind 10。#4652）。
+        /// CRI ログの開き直し（kind 10）。
         ReopenLog,
-        /// exec 用 pidfd の受け渡し（#2626）。応答に fd が添えられる。
+        /// exec 用 pidfd の受け渡し。応答に fd が添えられる。
         ExecHandover {
             pid: NonZeroU32,
         },
-        /// Attach の fd の受け渡し（#4075）。応答に fd が添えられる。
+        /// Attach の fd の受け渡し。応答に fd が添えられる。
         Attach {
             pid: NonZeroU32,
             mask: AttachMask,
@@ -402,7 +401,7 @@ mod linux {
     }
 
     /// 接続・要求が呼び出し元の取り消しで止まったことを表す固定文言（`exit_watch` が `Cancelled` へ写す）。
-    /// 「supervisor がいない」（[`unavailable`] の文言）と見分けられるようにする（#4652）。
+    /// 「supervisor がいない」（[`unavailable`] の文言）と見分けられるようにする。
     const CANCELLED_MSG: &str = "the control channel request was cancelled";
     /// 接続の再試行が取り消しを確かめる刻み（購読の `read_exact_sliced` と同じ 10ms）。
     const CONNECT_CANCEL_SLICE: Duration = Duration::from_millis(10);
@@ -419,7 +418,7 @@ mod linux {
 
     /// 取り消しの期限切れの固定文言。signal 配送の文言（`ControlReason::Timeout`）と分け、
     /// 再 launch 中に制御チャネルが accept しないことによる期限切れを signal 配送の問題と見誤らないようにする
-    /// （#3973・#3961・SUP-3・SUP-9・REPAIR-4）。CLI の `cancel_until` の文言と揃える。
+    /// （SUP-3・SUP-9・REPAIR-4）。CLI の `cancel_until` の文言と揃える。
     const CANCEL_RESTART_TIMEOUT_MESSAGE: &str =
         "the restart cancellation did not complete within the timeout";
 
@@ -472,12 +471,12 @@ mod linux {
         }
     }
 
-    /// 保留中の再起動の取り消しを依頼する（SUP-9・SUP-3・#2440）。
+    /// 保留中の再起動の取り消しを依頼する（SUP-9・SUP-3）。
     ///
     /// 接続できない（`Unavailable`）・取り消しを知らない古い supervisor（`Malformed` 等で拒否）・ハンドル未保持は
     /// `NoSupervisor`（呼び出し側が従来の stop の扱いへ倒す）。それ以外の拒否は固定文言の構造化エラー。
     /// 期限切れはどの経路でも（事前判定・接続と転送・サーバの `Timeout` 応答）取り消し専用の文言で、
-    /// `code` は `Timeout` のまま（#3973）。
+    /// `code` は `Timeout` のまま。
     pub(super) fn cancel_restart(
         state_root: &Path,
         id: &ContainerId,
@@ -524,7 +523,7 @@ mod linux {
         reopen_log_result(reason)
     }
 
-    /// 開き直しの期限切れの固定文言（signal 配送の文言と分け、ログを見た人が原因を取り違えないようにする。REPAIR-4・#4652）。
+    /// 開き直しの期限切れの固定文言（signal 配送の文言と分け、ログを見た人が原因を取り違えないようにする。REPAIR-4）。
     /// cri の `ReopenContainerLog` が自分の期限切れで返す文言と揃える。
     const REOPEN_TIMEOUT_MESSAGE: &str =
         "the container log reopen did not complete within the deadline";
@@ -557,7 +556,7 @@ mod linux {
     }
 
     /// 期限と取り消しつきの接続。再試行窓は通常 [`CONNECT_RETRY_WINDOW`]。終了の購読は窓を 0 にする（状態が `Running` と分かっていて、
-    /// 再試行の待ちがそのまま起床の遅れになるため。#3683）。
+    /// 再試行の待ちがそのまま起床の遅れになるため）。
     fn connect_with_retry_window(
         path: &Path,
         deadline: Instant,
@@ -599,7 +598,7 @@ mod linux {
         }
     }
 
-    /// 応答の待ちを取り消せる [`read_exact_until`]（CRI-2・REPAIR-5・#4652）。読み取りの期限を
+    /// 応答の待ちを取り消せる [`read_exact_until`]（CRI-2・REPAIR-5）。読み取りの期限を
     /// [`CANCEL_POLL`] ごとに切って `cancel` を見て、立っていれば `Interrupted` で戻る（呼び出し元が接続を drop して閉じ、
     /// supervisor は切断を確定の直前に見る）。
     fn read_exact_until_cancelled(
@@ -663,7 +662,7 @@ mod linux {
     /// 他の要求では `fds` は常に空で、通常の `read` 経路のまま）。受け取った fd は呼び出し側が検証し、想定外なら drop で閉じる。
     /// `cancel` があれば、接続・Hello の待ち・送信の直前・応答の待ちで旗を見て、立ったら要求を送らずに（送った後なら接続を
     /// 閉じて）取り消しの文言（`Unavailable`）で戻る。取り消し済みの要求を supervisor へ届けない（届くと、kubelet が失敗として
-    /// 回転済みのログを戻した後に supervisor が切り替えを確定しうる。CRI-2・#4652）。
+    /// 回転済みのログを戻した後に supervisor が切り替えを確定しうる。CRI-2）。
     fn exchange_with_fds(
         state_root: &Path,
         request: Request,
@@ -674,7 +673,7 @@ mod linux {
         exchange_with_fds_notify(state_root, request, id, deadline, cancel, None)
     }
 
-    /// [`exchange_with_fds`] に、接続を開いた直後に閉じる手段を渡す `on_connect` を足した版（開き直しの取り消し用。#4652）。
+    /// [`exchange_with_fds`] に、接続を開いた直後に閉じる手段を渡す `on_connect` を足した版（開き直しの取り消し用）。
     fn exchange_with_fds_notify(
         state_root: &Path,
         request: Request,
@@ -685,7 +684,7 @@ mod linux {
     ) -> Result<(ControlReason, Vec<OwnedFd>, UnixStream), TraitError> {
         let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         // 取り消し済みなら状態ディレクトリに触れない（FS が応答しないと、開始前に取り消した要求でも待ち続けるため）。
-        // ディレクトリの検査の後にも期限と取り消しを確かめてから接続する（REPAIR-5・#4652）。
+        // ディレクトリの検査の後にも期限と取り消しを確かめてから接続する（REPAIR-5）。
         if cancelled() {
             return Err(cancelled_error());
         }
@@ -702,7 +701,7 @@ mod linux {
             connect_with_retry_window(&path, deadline, CONNECT_RETRY_WINDOW, &cancelled)?;
         if let Some(notify) = on_connect {
             // 取り消しの後始末用に接続の複製を渡す。複製できなければ（fd の枯渇など）RPC の破棄で接続を即座に閉じられず、
-            // 旗の刻み（`CANCEL_POLL`）の間に supervisor が確定しうるため、要求を送らずに失敗させる（REPAIR-5・#4652）。
+            // 旗の刻み（`CANCEL_POLL`）の間に supervisor が確定しうるため、要求を送らずに失敗させる（REPAIR-5）。
             let dup = stream.try_clone().map_err(|e| {
                 crate::control::os_errno::record(&e);
                 unavailable()
@@ -717,7 +716,7 @@ mod linux {
         if on_connect.is_some() && result.is_err() {
             // 呼び出し元が複製（`ConnectionShutdown`）を保持していると、この関数の `stream` の drop だけでは接続が
             // 閉じず、失敗を返した後も supervisor の `requester_gone` が接続中と見て確定しうる。取り消し・期限切れを含む
-            // 失敗では共有のソケットを明示的に閉じる（CRI-2・REPAIR-5・#4652）。
+            // 失敗では共有のソケットを明示的に閉じる（CRI-2・REPAIR-5）。
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         result.map(|(reason, fds)| (reason, fds, stream))
@@ -751,7 +750,7 @@ mod linux {
             .map_err(|_| unavailable())?;
 
         // Hello（サーバが接続元の検証を通した合図）。届かずに期限が来たら `Timeout`、Hello 前の切断は `Unavailable`
-        // （期限切れと不在を区別する。SUP-6・SUP-8・REPAIR-5・#4704。理由はモジュール doc）。
+        // （期限切れと不在を区別する。SUP-6・SUP-8・REPAIR-5。理由はモジュール doc）。
         let mut head = [0u8; HEADER_LEN];
         match cancel {
             Some(cancel) => read_exact_until_cancelled(stream, &mut head, deadline, cancel),
@@ -905,7 +904,7 @@ mod linux {
     }
 
     /// 制御チャネルの応答の最初の `recvmsg` を、本数・切り詰めを判定せずに受ける試験専用の入口
-    /// （SUP-4・SEC-1・REPAIR-12・#4138）。`tests/control_attach.rs` が、拒否応答に `SCM_RIGHTS` の fd が 0 本で
+    /// （SUP-4・SEC-1・REPAIR-12）。`tests/control_attach.rs` が、拒否応答に `SCM_RIGHTS` の fd が 0 本で
     /// `MSG_CTRUNC` も立たないこと（受信バッファは fd 4 本分で `ATTACH_MAX_FDS` 以上のため、0 本は実際に添えられて
     /// いないことを意味する）と、成功応答では mask の本数が届くことを具体値で照合するために使う。
     /// `exec-test-support` でのみ存在し、最適化ビルドでは有効化できない（`lib.rs` の `compile_error!`）。
@@ -942,7 +941,7 @@ mod linux {
         }
     }
 
-    /// 稼働中コンテナの起動時 pidfd の複製を supervisor から受け取る（SUP-6・SEC-1・#2626）。
+    /// 稼働中コンテナの起動時 pidfd の複製を supervisor から受け取る（SUP-6・SEC-1）。
     ///
     /// 成功は「`Response(Ok)` と fd がちょうど 1 本」のときだけ。拒否（理由コード）に fd が添えられていても、Ok に
     /// fd が無い・2 本以上でも、受け取った fd はすべて閉じて失敗にする（fail-closed。fd を漏らさない）。届いた fd が
@@ -984,7 +983,7 @@ mod linux {
         }
     }
 
-    /// Attach の入力 fd と出力の tap の端を supervisor から受け取る（SUP-4・SUP-7・REPAIR-2・SEC-1・#4075）。
+    /// Attach の入力 fd と出力の tap の端を supervisor から受け取る（SUP-4・SUP-7・REPAIR-2・SEC-1）。
     ///
     /// 1 往復（接続・Hello・要求・応答）は `deadline` と 5 秒の早い方で打ち切る（REPAIR-5）。接続は応答の後に閉じる。
     /// 古い supervisor（kind 9 を知らない）が返す `Malformed`・`TooLarge`・`UnsupportedVersion` は「届かない」
@@ -1144,7 +1143,7 @@ mod linux {
         Ok(())
     }
 
-    /// コンテナの終了を購読する（SUP-1・CRI-1・REPAIR-5・#3683）。結果の意味は [`ExitWatchOutcome`]。
+    /// コンテナの終了を購読する（SUP-1・CRI-1・REPAIR-5）。結果の意味は [`ExitWatchOutcome`]。
     ///
     /// 手順: 状態ディレクトリの検証 → 再試行窓 0 の接続 → `SO_PEERCRED` の照合（合わない相手は信用せず `NoSupervisor`）→
     /// Hello → ExitWatchRequest（保持期限は `until` までの残りを 60 秒で頭打ち）→ Response。`Ok` の後は 1 バイト読めるか
@@ -1308,7 +1307,7 @@ mod linux {
             }
         }
 
-        /// errno つき版（#4284）。書き込み・読み取りの OS エラーの errno だけを添える。
+        /// errno つき版。書き込み・読み取りの OS エラーの errno だけを添える。
         fn notify_created_with_errno(
             &self,
             name: &ExecCgroupName,
@@ -1380,7 +1379,7 @@ mod linux {
         }
 
         /// 排他作成・symlink 非追従・自分が作ったものだけを消す共有部品 `test_root` で状態ルートを作り、
-        /// その直下に 0700 の `c/`（コンテナ ID `c` の状態ディレクトリ）を排他作成する（REPAIR-12・#3435）。
+        /// その直下に 0700 の `c/`（コンテナ ID `c` の状態ディレクトリ）を排他作成する（REPAIR-12）。
         fn state_root(tag: &str) -> crate::test_root::TestRoot {
             use std::os::unix::fs::DirBuilderExt as _;
             let root = crate::test_root::test_root("fc-cancel", tag);
@@ -1391,7 +1390,7 @@ mod linux {
             root
         }
 
-        /// SUP-3・SUP-9・REPAIR-4・REPAIR-5・REPAIR-12・#3973: 実 UDS で accept されない相手（listen backlog に
+        /// SUP-3・SUP-9・REPAIR-4・REPAIR-5・REPAIR-12: 実 UDS で accept されない相手（listen backlog に
         /// 接続だけ載る。Hello が届かない）に対する期限切れは、取り消し専用の message の `Timeout` になる。
         #[test]
         fn sup3_sup9_3973_cancel_times_out_when_hello_never_arrives() {
@@ -1409,7 +1408,7 @@ mod linux {
             drop(listener);
         }
 
-        /// SUP-3・SUP-9・REPAIR-4・REPAIR-5・REPAIR-12・#3973: Hello を送り要求を読んだ後に応答を保留する相手
+        /// SUP-3・SUP-9・REPAIR-4・REPAIR-5・REPAIR-12: Hello を送り要求を読んだ後に応答を保留する相手
         /// （再 launch 中に応答が止まるケース）に対する期限切れも、取り消し専用の message の `Timeout` になる。
         /// `exchange` の `Timeout` を `cancel_timeout` へ変換する分岐を通す。
         #[test]
@@ -1454,7 +1453,7 @@ mod linux {
             assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         }
 
-        /// CRI-2・REPAIR-5・#4652: 取り消し済みの開き直しは supervisor へ送らない。接続前に取り消されていれば接続せず、
+        /// CRI-2・REPAIR-5: 取り消し済みの開き直しは supervisor へ送らない。接続前に取り消されていれば接続せず、
         /// Hello の待ちの間に取り消されたら、遅れて Hello が届いても要求を書かずに `Unavailable` で戻る（模擬サーバが受け取る
         /// バイト数が 0）。
         #[test]
@@ -1546,7 +1545,7 @@ mod linux {
             );
         }
 
-        /// CRI-2・REPAIR-4・#4652: 接続の後（Hello の待ち）に旗だけが立った取り消しは、supervisor 不在
+        /// CRI-2・REPAIR-4: 接続の後（Hello の待ち）に旗だけが立った取り消しは、supervisor 不在
         /// （`the supervisor control channel is unavailable`）ではなく取り消しの文言で戻る。
         #[test]
         fn cri2_4652_cancel_after_connect_is_reported_as_cancelled() {
@@ -1577,7 +1576,7 @@ mod linux {
             assert_eq!(server.join().unwrap(), Some(0), "the request is not sent");
         }
 
-        /// CRI-2・REPAIR-5・#4652: 呼び出し元が接続の複製（`ConnectionShutdown`）を閉じずに保持したまま旗だけを
+        /// CRI-2・REPAIR-5: 呼び出し元が接続の複製（`ConnectionShutdown`）を閉じずに保持したまま旗だけを
         /// 立てても、送信後の応答の待ちの取り消しで共有のソケットが閉じ、supervisor は切断を観測する。
         #[test]
         fn cri2_4652_cancel_closes_connection_even_if_duplicate_is_held() {
@@ -1636,7 +1635,7 @@ mod linux {
             );
         }
 
-        /// CRI-2・REPAIR-4・#4652: 開き直しのサーバの `Timeout` は、signal 配送ではなく開き直し専用の文言になる。
+        /// CRI-2・REPAIR-4: 開き直しのサーバの `Timeout` は、signal 配送ではなく開き直し専用の文言になる。
         #[test]
         fn cri2_4652_reopen_log_result_maps_timeout_to_reopen_message() {
             let e = reopen_log_result(ControlReason::Timeout).unwrap_err();
@@ -1648,7 +1647,7 @@ mod linux {
             assert!(reopen_log_result(ControlReason::Ok).is_ok());
         }
 
-        /// CRI-2・REPAIR-4・#4652: サーバー側の `Internal`（接続の複製・ワーカー生成の失敗）は signal 配送ではなく
+        /// CRI-2・REPAIR-4: サーバー側の `Internal`（接続の複製・ワーカー生成の失敗）は signal 配送ではなく
         /// 開き直しの失敗の固定文言になる。
         #[test]
         fn cri2_4652_reopen_log_result_maps_internal_to_reopen_message() {
@@ -1659,7 +1658,7 @@ mod linux {
             );
         }
 
-        /// CRI-2・REPAIR-5・#4652: 先行する開き直しが枠を使用中（`Busy`）なら、一時的な `Unavailable` の固定文言になる。
+        /// CRI-2・REPAIR-5: 先行する開き直しが枠を使用中（`Busy`）なら、一時的な `Unavailable` の固定文言になる。
         #[test]
         fn cri2_4652_reopen_log_result_maps_busy_to_unavailable() {
             let e = reopen_log_result(ControlReason::Busy).unwrap_err();
@@ -1736,7 +1735,7 @@ mod linux {
             OwnedFd::from(a)
         }
 
-        /// SUP-4・REPAIR-5・#4075: 実際の期限は呼び出し側と 5 秒の早い方（具体値）。
+        /// SUP-4・REPAIR-5: 実際の期限は呼び出し側と 5 秒の早い方（具体値）。
         #[test]
         fn repair5_4075_attach_round_trip_deadline_is_min_of_caller_and_five_seconds() {
             let now = Instant::now();
@@ -1756,7 +1755,7 @@ mod linux {
             );
         }
 
-        /// SEC-1・#4075: 非 tty の正しい組（pipe + socket 2 本）は種別を確かめて受け取る。
+        /// SEC-1: 非 tty の正しい組（pipe + socket 2 本）は種別を確かめて受け取る。
         #[test]
         fn sec1_4075_classify_accepts_expected_descriptor_set() {
             let mut p = Peers::default();
@@ -1769,7 +1768,7 @@ mod linux {
             assert!(io.input.is_none() && io.stdout.is_some() && io.stderr.is_none());
         }
 
-        /// SEC-1・#4075（D9）: 本数の過不足・種別違い（tap が pipe・入力がディレクトリ・tty で master でない fd）は
+        /// SEC-1（D9）: 本数の過不足・種別違い（tap が pipe・入力がディレクトリ・tty で master でない fd）は
         /// `Internal` で、受け取った fd はすべて閉じる（fd の数が増えない）。
         #[test]
         fn sec1_4075_classify_rejects_unexpected_sets_and_closes_all() {

@@ -1,12 +1,11 @@
-//! コンテナの label（`--label key=value`）の指定モデル（SUP-12・TASK-169.5.1・#855・MS-9）。
-//!
-//! # 役割と呼び出し文脈
+//! コンテナの label（`--label key=value`）の指定モデル（SUP-12・TASK-169.5.1・MS-9）。
 //!
 //! [`super::ContainerOptions`] が保持する label の入口。`--label` 文字列を検証済みの [`Label`] へ解釈し、
 //! [`Labels`] で 1 つの集合へ統合する。結果は [`Labels::annotations`] で core の
 //! [`Annotations`] として取り出せ、`CreateStateRequest::with_annotations` へ渡すと
 //! core の `FileStateStore` が `state.json` の `annotations`（OCI state の任意項目）へ永続化する
-//! （supervisor は状態型・シリアライズを持たない。crate-naming.md 決定 6）。
+//! （supervisor は状態型・シリアライズを持たない。crate-naming.md 決定 6）。CLI の `create`（TASK-79）は
+//! `CreateRequest::with_annotations` へ直接書く。
 //!
 //! label はランタイムの挙動を変えない純粋なメタデータで、分離・権限・cgroup の判断には使わない。
 //! 件数・長さ・キー形式の上限は core の [`Annotations`] が単一の真実源で、ここでは二重管理しない。
@@ -19,14 +18,8 @@
 //!   label はホスト環境を参照しないため許可する。
 //! - 同一キーは後勝ち（Docker 準拠）。
 //!
-//! # 対応しないもの（REPAIR-3）
-//!
-//! - CLI・本番 launcher から `CreateStateRequest` への結線は未実装（TASK-79・後続作業）。
-//! - `inspect` 出力への反映・label によるフィルタは未実装（固定キー順契約は TASK-168.2 の関心事）。
-//!
-//! # 外部入力の扱い
-//!
-//! 入力長を確保前に上限検証してから分解する。エラーメッセージは core の固定英語文言で、入力値は含めない。
+//! `inspect` 出力への反映・label によるフィルタは未実装（固定キー順契約は TASK-168.2 の関心事。REPAIR-3）。
+//! 外部入力として、入力長を確保前に上限検証してから分解する。エラーメッセージは core の固定英語文言で、入力値は含めない。
 //! label は秘密情報の置き場ではないため `Debug` は伏せない（env と異なる）。
 
 use fandhe_container_core::traits::types::{ErrorCode, TraitError};

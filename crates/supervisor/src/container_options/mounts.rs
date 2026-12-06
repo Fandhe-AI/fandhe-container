@@ -1,9 +1,7 @@
 //! `--shm-size` / `--tmpfs` の解析（SUP-12・TASK-169.2・MS-9）。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! CLI（TASK-79）や stack（TOML）が渡す Docker 互換の文字列を解析し、`fandhe-container-core` の
-//! [`TmpfsMountSet`]（検証済みの仕様型）へ変換する。実マウントは core の `exec::mount_tmpfs` が
+//! CLI の `create`（TASK-79）や stack（TOML）の `up`（TASK-155・TASK-169）が渡す Docker 互換の文字列を解析し、
+//! `fandhe-container-core` の [`TmpfsMountSet`]（検証済みの仕様型）へ変換する。実マウントは core の `exec::mount_tmpfs` が
 //! 「`prepare_rootfs` の後・`pivot_root` の前」で行う。本モジュールは OS 非依存の純粋な解析のみで、
 //! `cfg` 分岐も `unsafe` も持たない。
 //!
@@ -15,14 +13,11 @@
 //!   `nodev`・`size=<値>`・`mode=<8 進>`）。既定は `nosuid,nodev,noexec`（`nosuid`・`nodev` は常に付与）。
 //!   `suid`・`dev` を含む未知のキーは拒否する。`size=` と `mode=` の重複も拒否する
 //!
-//! # 既定の `/dev/shm`
-//!
 //! `to_tmpfs_set` は `--ipc=host` 以外のとき、`/dev/shm` の指定が無ければ既定 [`DEFAULT_SHM_SIZE_BYTES`]
-//! （64 MiB）の件を足す（オーナー判断 2・TASK-29 追補・#1654）。既定の件も件数上限 64 に数える。
+//! （64 MiB）の件を足す（オーナー判断 2・TASK-29 追補）。既定の件も件数上限 64 に数える。
 //!
 //! # 未対応（REPAIR-3: 実装済みを装わない）
 //!
-//! - 本番 launcher・CLI・stack（TOML）からの配線（TASK-79・TASK-169 の後続）
 //! - `--ipc=host` でのホストの `/dev/shm` の bind（`docs/design/dev-default-mounts.md` 3.4 の別の関心事）。
 //!   host IPC では既定の `/dev/shm` も載せない。サイズ未指定の `--tmpfs` はカーネル既定（Docker と同じ）
 //! - `uid=`・`gid=`・`%` 指定・小数サイズ・`suid` / `dev` の許可
@@ -195,7 +190,7 @@ impl MountOptions {
     }
 
     /// core の [`TmpfsMountSet`] へ変換する。`shm_size` 指定時は `/dev/shm` を先頭に置く。指定が無く
-    /// `ipc` が Host 以外なら、既定 64 MiB の `/dev/shm` を足す（#1654）。
+    /// `ipc` が Host 以外なら、既定 64 MiB の `/dev/shm` を足す。
     /// `--tmpfs /dev/shm` との同時指定は重複として拒否する（予約先・件数上限も core が検証する）。
     ///
     /// `ipc` が [`IpcMode::Host`] のとき、`--shm-size` と `--tmpfs /dev/shm` を拒否する（SUP-12・TASK-169.5.2）。
@@ -414,7 +409,7 @@ mod tests {
             .expect_err("reserved");
         assert_eq!(e.code(), ErrorCode::InvalidArgument);
         assert_eq!(e.message(), "tmpfs must not be mounted on /proc or below");
-        // SEC-2・#2233: /sys 配下も拒否する（RDONLY が子マウントに及ばないため）。
+        // SEC-2: /sys 配下も拒否する（RDONLY が子マウントに及ばないため）。
         let sys = MountOptions::default()
             .with_tmpfs(TmpfsOption::parse("/sys/fs/cgroup").expect("sys"))
             .expect("add");
@@ -473,7 +468,7 @@ mod tests {
         assert_eq!(e.message(), "too many tmpfs mounts");
     }
 
-    /// SUP-12・TASK-29 追補（#1654）: `--shm-size` 未指定でも Private / Shareable は既定 64 MiB を足し、Host は足さない。
+    /// SUP-12・TASK-29 追補: `--shm-size` 未指定でも Private / Shareable は既定 64 MiB を足し、Host は足さない。
     #[test]
     fn sup12_task29_default_dev_shm_in_to_tmpfs_set() {
         let opts = MountOptions::default()

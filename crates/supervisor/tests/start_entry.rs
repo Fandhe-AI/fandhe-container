@@ -39,7 +39,7 @@ use fandhe_container_supervisor::start_contract::{StartReport, StdinOption, resu
 use fandhe_container_supervisor::start_entry::{
     DEADLINE_EXCEEDED_MESSAGE, LATE_DRAIN_BUDGET, REPORT_RESERVE, Running, START_OP, StartDeps,
     TAMPER_AUDIT_BUDGET, run_start, run_start_after_options_worker_for_test, run_start_until,
-    run_supervised, start_metrics_line, start_recovery_op,
+    run_supervised, start_metrics_line,
 };
 use fandhe_container_supervisor::state::open_default_store;
 
@@ -961,44 +961,6 @@ fn core2_issue2011_recovery_failure_is_reported_as_is() {
         env.record(&env.id).status().state(),
         ContainerState::Running
     );
-}
-
-/// REPAIR-4（#4780）: 回復の op 名は固定語彙だけで、根拠ごとに決まる。
-#[test]
-fn repair4_issue4780_recovery_op_names_are_fixed() {
-    let cases = [
-        (None, "supervisor.start_recovery.failed"),
-        (
-            Some(NoProcessEvidence::LaunchLedger),
-            "supervisor.start_recovery.launch_ledger",
-        ),
-        (
-            Some(NoProcessEvidence::RecordedCgroup(
-                RecordedCgroupOutcome::AlreadyAbsent,
-            )),
-            "supervisor.start_recovery.already_absent",
-        ),
-        (
-            Some(NoProcessEvidence::RecordedCgroup(
-                RecordedCgroupOutcome::WasEmpty,
-            )),
-            "supervisor.start_recovery.was_empty",
-        ),
-        (
-            Some(NoProcessEvidence::RecordedCgroup(
-                RecordedCgroupOutcome::Killed,
-            )),
-            "supervisor.start_recovery.killed",
-        ),
-        (
-            Some(NoProcessEvidence::Unreported),
-            "supervisor.start_recovery.unreported",
-        ),
-    ];
-    for (evidence, want) in cases {
-        assert_eq!(start_recovery_op(evidence), want);
-        assert!(fandhe_container_core::observability::OpName::new(want).is_ok());
-    }
 }
 
 /// 未 create の ID は NOT_FOUND を報告し、何も呼ばない。

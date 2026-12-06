@@ -804,7 +804,7 @@ fn record_start(recorder: &OpRecorder, started: Instant, success: bool) {
 }
 
 /// 中断された start の回復結果の op 名（REPAIR-4・#4780。固定語彙だけ。パス・errno・pid・ID は載せない）。`None` は回復の失敗。
-pub fn start_recovery_op(evidence: Option<NoProcessEvidence>) -> &'static str {
+pub(crate) fn start_recovery_op(evidence: Option<NoProcessEvidence>) -> &'static str {
     match evidence {
         None => "supervisor.start_recovery.failed",
         Some(NoProcessEvidence::LaunchLedger) => "supervisor.start_recovery.launch_ledger",
@@ -6424,5 +6424,43 @@ mod tests {
         assert!(!run_bounded("test-bounded", Duration::from_secs(5), || {
             false
         }));
+    }
+
+    /// REPAIR-4（#4780）: 回復の op 名は固定語彙だけで、根拠ごとに決まる。
+    #[test]
+    fn repair4_issue4780_recovery_op_names_are_fixed() {
+        let cases = [
+            (None, "supervisor.start_recovery.failed"),
+            (
+                Some(NoProcessEvidence::LaunchLedger),
+                "supervisor.start_recovery.launch_ledger",
+            ),
+            (
+                Some(NoProcessEvidence::RecordedCgroup(
+                    RecordedCgroupOutcome::AlreadyAbsent,
+                )),
+                "supervisor.start_recovery.already_absent",
+            ),
+            (
+                Some(NoProcessEvidence::RecordedCgroup(
+                    RecordedCgroupOutcome::WasEmpty,
+                )),
+                "supervisor.start_recovery.was_empty",
+            ),
+            (
+                Some(NoProcessEvidence::RecordedCgroup(
+                    RecordedCgroupOutcome::Killed,
+                )),
+                "supervisor.start_recovery.killed",
+            ),
+            (
+                Some(NoProcessEvidence::Unreported),
+                "supervisor.start_recovery.unreported",
+            ),
+        ];
+        for (evidence, want) in cases {
+            assert_eq!(start_recovery_op(evidence), want);
+            assert!(OpName::new(want).is_ok());
+        }
     }
 }

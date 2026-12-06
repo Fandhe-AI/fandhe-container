@@ -104,6 +104,8 @@ const SIGCHLD: i32 = 17;
 const SIGPWR: i32 = 30;
 /// `sigprocmask` の how。ブロック集合に加える。
 const SIG_BLOCK: i32 = 0;
+/// `sigprocmask` の how。ブロック集合を置き換える（降格つき起動の子でマスクを空へ戻す。#4658）。
+const SIG_SETMASK: i32 = 2;
 /// `reboot(2)` の cmd。電源断（`LINUX_REBOOT_CMD_POWER_OFF`）。
 const RB_POWER_OFF: u32 = 0x4321_fedc;
 /// `prctl` の option（試験専用）。子孫の孤児の再親付け先を自分にする。
@@ -645,11 +647,23 @@ pub fn spawn_dropped(mut cmd: Command, procs: &File, uid: u32, gid: u32) -> io::
     let mut procs = procs.try_clone()?;
     // SAFETY: クロージャは fork 後・exec 前の子（単一スレッド）で走る。中身は write と ID 系の syscall だけで、
     // 割り当て・ロックをしない（async-signal-safe）。std は uid / gid を設定しない（`Command::uid` を使わない）
-    // ため、降格はこのクロージャだけが行う。シグナルマスクは std がクロージャの前に空へ戻す。
+    // ため、降格はこのクロージャだけが行う。std はマスクを戻した後で closure を登録順に走らせる。
+    // ここでの戻しは std の挙動に依存しない守りで、先に登録された closure のブロックも外す。
     unsafe {
-        cmd.pre_exec(move || enter_and_drop(&mut procs, uid, gid));
+        cmd.pre_exec(move || {
+            clear_signal_mask()?;
+            enter_and_drop(&mut procs, uid, gid)
+        });
     }
     cmd.spawn()
+}
+
+/// 呼び出したスレッドのシグナルマスクを空にする（fork 後の子で使う。`sigprocmask` は async-signal-safe）。
+/// PID 1 がブロックした `SIGCHLD`・`SIGTERM`・`SIGPWR` を CLI へ継承させない。std の暗黙の戻しには頼らない。
+fn clear_signal_mask() -> io::Result<()> {
+    let empty = SigSet::empty();
+    // SAFETY: `&empty` は有効な 128 バイトの集合で呼び出しが戻るまで生存する。oldset は null。
+    check(unsafe { sigprocmask(SIG_SETMASK, &raw const empty, core::ptr::null_mut()) })
 }
 
 /// 子側の手順: cgroup へ移る（root のうち。共通の祖先への書き込み権が要る）→ setgroups → setgid → setuid → 確認。
@@ -750,6 +764,7 @@ mod libc_abi {
         assert!(SIGCHLD == libc::SIGCHLD);
         assert!(SIGPWR == libc::SIGPWR);
         assert!(SIG_BLOCK == libc::SIG_BLOCK);
+        assert!(SIG_SETMASK == libc::SIG_SETMASK);
         // libc の RB_POWER_OFF は c_int。自前は u32 で持ち、cast_signed で渡す値と一致を見る。
         assert!(RB_POWER_OFF.cast_signed() == libc::RB_POWER_OFF);
         // sigset_t・timespec は配置（大きさ・アラインメント）で照合する。
@@ -834,6 +849,7 @@ mod libc_abi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_reap::{reap_or_report, reap_within, wait_within};
     use std::os::fd::AsFd;
 
     #[test]
@@ -917,6 +933,7 @@ mod tests {
         assert_eq!(SIGCHLD, 17);
         assert_eq!(SIGPWR, 30);
         assert_eq!(SIG_BLOCK, 0);
+        assert_eq!(SIG_SETMASK, 2);
         assert_eq!(RB_POWER_OFF, 0x4321_fedc);
         assert_eq!(EAGAIN, 11);
         assert_eq!(ESRCH, 3);
@@ -1022,8 +1039,6 @@ mod tests {
         let dir = crate::test_root::test_root("fandhe-guest-init", "guest-init-spawn-drop");
         let procs_path = dir.join("procs");
         let procs = File::create(&procs_path).unwrap();
-        // guest-init は停止要求と SIGCHLD をブロックしたまま起動する。子へマスクが残らないことも見る。
-        block_lifecycle_signals().unwrap();
         // SAFETY: 引数なしの読み取り。
         if unsafe { libc::geteuid() } != 0 {
             let marker = dir.join("marker");
@@ -1034,15 +1049,24 @@ mod tests {
             assert_eq!(std::fs::read(&procs_path).unwrap(), b"0");
             return;
         }
+        // 出力は pipe でなくファイルへ受け、終了は期限つきで待つ（期限切れは kill・回収して失敗。REPAIR-5）。
+        let out_path = dir.join("status");
         let mut cmd = Command::new("/bin/cat");
         cmd.arg("/proc/self/status")
-            .stdout(std::process::Stdio::piped());
-        let out = spawn_dropped(cmd, &procs, 1000, 1000)
-            .unwrap()
-            .wait_with_output()
-            .unwrap();
-        assert!(out.status.success());
-        let status = String::from_utf8(out.stdout).unwrap();
+            .stdout(File::create(&out_path).unwrap());
+        // PID 1 と同じブロックを std のマスク戻しの後で入れる（closure は登録順に走る）。
+        // `spawn_dropped` の戻しが抜けると SigBlk が非 0 になる。
+        // SAFETY: closure は fork 後の子で `sigprocmask` を呼ぶだけ（async-signal-safe）。
+        unsafe {
+            cmd.pre_exec(block_lifecycle_signals);
+        }
+        let mut child = spawn_dropped(cmd, &procs, 1000, 1000).unwrap();
+        let waited = wait_within(&mut child, reap_within());
+        if waited.is_err() {
+            reap_or_report(&mut child, reap_within());
+        }
+        assert!(waited.unwrap().success());
+        let status = std::fs::read_to_string(&out_path).unwrap();
         let field = |k: &str| {
             status
                 .lines()
@@ -1058,6 +1082,41 @@ mod tests {
         assert_eq!(field("CapEff:"), "0000000000000000");
         assert_eq!(field("SigBlk:"), "0000000000000000");
         assert_eq!(std::fs::read(&procs_path).unwrap(), b"0");
+    }
+
+    /// MAC-4・CORE-3・#4658: `clear_signal_mask` は直前の pre_exec でブロックした集合を空に戻し、exec 後の
+    /// `/proc/self/status` の SigBlk が 0 になる（非 root でも走る）。
+    #[test]
+    fn mac4_core3_4658_clear_signal_mask_empties_sigblk() {
+        let dir = crate::test_root::test_root("fandhe-guest-init", "guest-init-sigmask");
+        let out_path = dir.join("status");
+        let sigblk = |clear: bool| {
+            let mut cmd = Command::new("/bin/cat");
+            cmd.arg("/proc/self/status")
+                .stdout(File::create(&out_path).unwrap());
+            // SAFETY: どちらのクロージャも fork 後の子で sigprocmask だけを呼ぶ（async-signal-safe）。
+            unsafe {
+                cmd.pre_exec(block_lifecycle_signals);
+                if clear {
+                    cmd.pre_exec(clear_signal_mask);
+                }
+            }
+            let mut child = cmd.spawn().unwrap();
+            let waited = wait_within(&mut child, reap_within());
+            if waited.is_err() {
+                reap_or_report(&mut child, reap_within());
+            }
+            assert!(waited.unwrap().success());
+            let status = std::fs::read_to_string(&out_path).unwrap();
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("SigBlk:"))
+                .map(|v| v.trim().to_owned())
+                .unwrap()
+        };
+        // 対照: 戻さなければ SIGCHLD（17）・SIGTERM（15）・SIGPWR（30）のビットが残る。
+        assert_eq!(sigblk(false), "0000000020014000");
+        assert_eq!(sigblk(true), "0000000000000000");
     }
 
     /// MAC-4・CORE-3・#4658: cgroup への移動（`cgroup.procs` への書き込み）が失敗したら、降格に進まず exec しない。

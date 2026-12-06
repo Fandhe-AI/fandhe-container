@@ -30,7 +30,7 @@ use crate::reap::{
     ChildWaiter, Event, MAX_REAP_BATCH, WaitResult, decode_wait_status, drain, reap_forever,
     reap_until_stop,
 };
-use crate::report::{Errno, InitStage, ReportLine};
+use crate::report::{Errno, InitOp, InitStage, ReportLine};
 use crate::shutdown::{self, ShutdownOps, Signal, SignalOutcome};
 use crate::sys;
 
@@ -389,7 +389,11 @@ pub fn run() -> ! {
         fatal(&mut ops, InitStage::Sys, Errno::from_io(&e));
     }
     // 子を作る前に委譲を済ませる。部分的にできた状態では先へ進まない（MAC-4・CORE-3・#4658）。
-    if let Err(e) = crate::cgroup::delegate(&mut LinuxCgroupOps) {
+    let (delegated, line) = ReportLine::timed(InitOp::CgroupDelegate, || {
+        crate::cgroup::delegate(&mut LinuxCgroupOps)
+    });
+    ops.write_line(&line);
+    if let Err(e) = delegated {
         fatal(&mut ops, InitStage::Cgroup, Errno::from_io(&e));
     }
     let cmdline = match File::open("/proc/cmdline")

@@ -89,6 +89,24 @@ impl InitStage {
     }
 }
 
+/// 計装する init の操作（行の `op=` の固定語彙。MAC-4・CORE-3・REPAIR-4・#4658）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitOp {
+    /// cgroup v2 の mount と委譲（[`crate::cgroup::delegate`]）。
+    CgroupDelegate,
+    /// ゲスト内 CLI の降格つき起動（`cgroup::spawn_cli`）。
+    SpawnCli,
+}
+
+impl InitOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CgroupDelegate => "cgroup-delegate",
+            Self::SpawnCli => "spawn-cli",
+        }
+    }
+}
+
 /// プローブの操作種別（行の `op=` の固定語彙）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeOp {
@@ -177,6 +195,31 @@ impl ReportLine {
             stage.as_str(),
             errno.get()
         ))
+    }
+
+    /// 計装した操作の結果と所要時間の行（1 回 1 行。成功・失敗の数は行を数える。REPAIR-4）。
+    /// `elapsed_us` は u64 で頭打ちにする。
+    pub fn init_op(op: InitOp, outcome: Result<(), Errno>, elapsed: std::time::Duration) -> Self {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let result = match outcome {
+            Ok(()) => "result=ok".to_string(),
+            Err(e) => format!("result=error errno={}", e.get()),
+        };
+        Self(format!(
+            "fandhe-guest: init op={} {result} elapsed_us={us}",
+            op.as_str()
+        ))
+    }
+
+    /// `f` を実行し、結果に [`ReportLine::init_op`] の行を添えて返す（失敗の経路でも行を作る）。
+    pub fn timed<T>(
+        op: InitOp,
+        f: impl FnOnce() -> std::io::Result<T>,
+    ) -> (std::io::Result<T>, Self) {
+        let start = std::time::Instant::now();
+        let r = f();
+        let outcome = r.as_ref().map(|_| ()).map_err(Errno::from_io);
+        (r, Self::init_op(op, outcome, start.elapsed()))
     }
 
     /// 協調停止の開始の診断行（固定。errno を持たない。報告行の接頭辞とは重ならない。MAC-4・#2270）。
@@ -340,6 +383,26 @@ mod tests {
         assert_eq!(diag.as_str(), "fandhe-guest: init error stage=proc errno=1");
         assert!(!diag.as_str().starts_with(REPORT_PREFIX));
         assert!(!ReportLine::ready().as_str().starts_with(REPORT_PREFIX));
+    }
+
+    /// MAC-4・CORE-3・REPAIR-4・#4658: 操作の計装行は結果・errno・所要時間（µs）を固定の形で出す。
+    #[test]
+    fn mac4_core3_4658_init_op_lines_are_exact() {
+        let us = std::time::Duration::from_micros;
+        let ok = ReportLine::init_op(InitOp::CgroupDelegate, Ok(()), us(1234));
+        assert_eq!(
+            ok.as_str(),
+            "fandhe-guest: init op=cgroup-delegate result=ok elapsed_us=1234"
+        );
+        let err = ReportLine::init_op(InitOp::SpawnCli, Err(Errno::new(1)), us(7));
+        assert_eq!(
+            err.as_str(),
+            "fandhe-guest: init op=spawn-cli result=error errno=1 elapsed_us=7"
+        );
+        assert!(!err.as_str().starts_with(REPORT_PREFIX));
+        let max = ReportLine::init_op(InitOp::SpawnCli, Err(Errno::EIO), std::time::Duration::MAX);
+        assert!(max.as_str().ends_with(&format!("elapsed_us={}", u64::MAX)));
+        assert!(max.as_str().len() <= MAX_REPORT_LINE_BYTES);
     }
 
     /// MAC-1・#2139: panic と EBUSY の診断行は固定の語彙で、報告行の接頭辞と重ならない。

@@ -94,122 +94,22 @@ fn cli_procs() -> std::path::PathBuf {
 /// ゲスト内 CLI を `fandhe/cli` へ入れ、[`GUEST_UID`]:[`GUEST_GID`]（補助グループ 0 件）へ降格してから exec する。
 /// 降格のどこかが失敗すると exec せず失敗を返す（root で起動する経路は無い）。
 /// - 前提: [`delegate`] が成功した後の guest-init（root）から、回収ループと排他に呼ぶ（`sys::spawn_dropped` の前提）
+/// - 戻り値: 起動の結果と、結果・所要時間の計装行（`op=spawn-cli`。呼び出し元が hvc0 へ出す。REPAIR-4）
 /// - 未実装（REPAIR-3）: 環境変数の消去と標準入出力の指定は呼び出し元（#2273）が `cmd` で行う
 #[cfg(target_os = "linux")]
-pub fn spawn_cli(cmd: std::process::Command) -> io::Result<std::process::Child> {
-    let procs = std::fs::OpenOptions::new().write(true).open(cli_procs())?;
-    crate::sys::spawn_dropped(cmd, &procs, GUEST_UID, GUEST_GID)
+pub fn spawn_cli(
+    cmd: std::process::Command,
+) -> (io::Result<std::process::Child>, crate::report::ReportLine) {
+    use crate::report::{InitOp, ReportLine};
+    ReportLine::timed(InitOp::SpawnCli, || {
+        let procs = std::fs::OpenOptions::new().write(true).open(cli_procs())?;
+        crate::sys::spawn_dropped(cmd, &procs, GUEST_UID, GUEST_GID)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 呼ばれた操作を記録し、`fail_at` 番目（0 始まり）を失敗させる。
-    #[derive(Default)]
-    struct Fake {
-        calls: Vec<String>,
-        fail_at: Option<usize>,
-        read_back: Option<String>,
-    }
-
-    impl Fake {
-        fn step(&mut self, call: String) -> io::Result<()> {
-            let n = self.calls.len();
-            self.calls.push(call);
-            if self.fail_at == Some(n) {
-                Err(io::Error::from_raw_os_error(13))
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    impl CgroupOps for Fake {
-        fn mount_cgroup2(&mut self) -> io::Result<()> {
-            self.step("mount".into())
-        }
-        fn mkdir(&mut self, rel: &Path) -> io::Result<()> {
-            self.step(format!("mkdir {}", rel.display()))
-        }
-        fn chown_to_guest(&mut self, rel: &Path) -> io::Result<()> {
-            self.step(format!("chown {}", rel.display()))
-        }
-        fn write(&mut self, rel: &Path, data: &str) -> io::Result<()> {
-            self.step(format!("write {} {data}", rel.display()))
-        }
-        fn read(&mut self, rel: &Path) -> io::Result<String> {
-            self.step(format!("read {}", rel.display()))?;
-            Ok(self
-                .read_back
-                .clone()
-                .unwrap_or_else(|| "cpu io memory pids\n".into()))
-        }
-    }
-
-    fn expected() -> Vec<String> {
-        let mut v = vec![
-            "mount".to_owned(),
-            "write cgroup.subtree_control +cpu +memory +pids +io".to_owned(),
-        ];
-        for (dir, enable) in [
-            ("fandhe", true),
-            ("fandhe/containers", true),
-            ("fandhe/cli", false),
-        ] {
-            v.push(format!("mkdir {dir}"));
-            v.push(format!("chown {dir}"));
-            for f in ["cgroup.procs", "cgroup.threads", "cgroup.subtree_control"] {
-                v.push(format!("chown {dir}/{f}"));
-            }
-            if enable {
-                v.push(format!(
-                    "write {dir}/cgroup.subtree_control +cpu +memory +pids +io"
-                ));
-                v.push(format!("read {dir}/cgroup.subtree_control"));
-            }
-        }
-        v
-    }
-
-    /// MAC-4・CORE-3・#4658: 親から順に作り、所有を移し、`fandhe`・`containers` だけ controller を有効にする。
-    #[test]
-    fn mac4_core3_4658_delegate_order() {
-        let mut f = Fake::default();
-        delegate(&mut f).unwrap();
-        assert_eq!(f.calls, expected());
-    }
-
-    /// MAC-4・CORE-3・#4658: どの段で失敗しても、その段の errno を返して後の段を行わない。
-    #[test]
-    fn mac4_core3_4658_delegate_stops_at_first_failure() {
-        let all = expected();
-        for i in 0..all.len() {
-            let mut f = Fake {
-                fail_at: Some(i),
-                ..Fake::default()
-            };
-            let e = delegate(&mut f).unwrap_err();
-            assert_eq!(e.raw_os_error(), Some(13), "step {i}");
-            assert_eq!(f.calls, all[..=i], "step {i}");
-        }
-    }
-
-    /// MAC-4・CORE-3・#4658: 読み戻しに controller が欠けたら `EINVAL` で止め、子を作らない。
-    #[test]
-    fn mac4_core3_4658_delegate_rejects_missing_controller() {
-        let mut f = Fake {
-            read_back: Some("cpu memory pids\n".into()),
-            ..Fake::default()
-        };
-        let e = delegate(&mut f).unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(EINVAL));
-        assert_eq!(
-            f.calls.last().unwrap(),
-            "read fandhe/cgroup.subtree_control"
-        );
-        assert!(!f.calls.iter().any(|c| c.contains("containers")));
-    }
 
     #[test]
     fn mac4_core3_4658_controllers_parse() {

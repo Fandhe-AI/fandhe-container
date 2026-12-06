@@ -76,12 +76,33 @@ fn reason_index(reason: Reason) -> usize {
     }
 }
 
+/// `apply_and_record` の失敗。分類はエラーコードではなくこの区別で決める（#5236）。
+#[derive(Debug)]
+enum Failure {
+    /// 所属記録の永続を確かめられなくなった後の登録・解除の拒否。
+    Sealed,
+    /// 所属記録の書き込みの失敗。
+    RecordFailed(TraitError),
+}
+
+impl Failure {
+    fn into_error(self) -> TraitError {
+        match self {
+            Self::Sealed => TraitError::new(
+                ErrorCode::Unavailable,
+                "the vm keeper membership record is not durable",
+            ),
+            Self::RecordFailed(e) => e,
+        }
+    }
+}
+
 /// 処理結果の分類（添字・ログ名）。応答の `Reason` に加え、sealed の拒否と所属記録の書き込み失敗を数える。
-fn result_of(result: &Result<Response, TraitError>) -> (usize, &'static str) {
+fn result_of(result: &Result<Response, Failure>) -> (usize, &'static str) {
     match result {
         Ok(r) => (reason_index(r.reason), reason_name(r.reason)),
-        Err(e) if e.code() == ErrorCode::Unavailable => (6, "sealed"),
-        Err(_) => (7, "record_failed"),
+        Err(Failure::Sealed) => (6, "sealed"),
+        Err(Failure::RecordFailed(_)) => (7, "record_failed"),
     }
 }
 
@@ -168,25 +189,24 @@ fn apply_and_record(
     record: &Path,
     generation: Generation,
     sealed: &mut bool,
-) -> Result<Response, TraitError> {
+) -> Result<Response, Failure> {
     let mutating = matches!(request, Request::Register(_) | Request::Unregister(_));
     if mutating && *sealed {
-        return Err(TraitError::new(
-            ErrorCode::Unavailable,
-            "the vm keeper membership record is not durable",
-        ));
+        return Err(Failure::Sealed);
     }
     let mut next = registry.clone();
     let response = apply(&mut next, request, now, pid);
     if mutating && response.reason == Reason::Ok {
         match members::store(record, next.entries(generation)) {
             Ok(()) => *registry = next,
-            Err(e @ members::StoreError::NotReplaced) => return Err(e.into_trait_error()),
+            Err(e @ members::StoreError::NotReplaced) => {
+                return Err(Failure::RecordFailed(e.into_trait_error()));
+            }
             Err(e @ members::StoreError::Unsynced) => {
                 *registry = next;
                 *sealed = true;
                 log("error", "vm keeper stopped accepting membership changes");
-                return Err(e.into_trait_error());
+                return Err(Failure::RecordFailed(e.into_trait_error()));
             }
         }
     }
@@ -213,7 +233,7 @@ fn serve_one(
     let count = stats.record(op, index);
     let refcount = u16::try_from(registry.refcount()).unwrap_or(u16::MAX);
     log_op(op_name, name, count, refcount, started.elapsed());
-    let response = result?;
+    let response = result.map_err(Failure::into_error)?;
     let out = Frame::new(response.encode()).map_err(from_plugin)?;
     stream.write_frame(&out, timeout).map_err(from_plugin)
 }
@@ -360,6 +380,17 @@ mod tests {
         assert_eq!((un.reason, un.refcount), (Reason::Ok, 0));
     }
 
+    /// 書き込みの失敗は、エラーコードが `UNAVAILABLE` でも sealed と数えない（#5236・REPAIR-4）。
+    #[test]
+    fn repair4_5236_record_failure_with_unavailable_code_is_not_sealed() {
+        let e = Err(Failure::RecordFailed(TraitError::new(
+            ErrorCode::Unavailable,
+            "x",
+        )));
+        assert_eq!(result_of(&e), (7, "record_failed"));
+        assert_eq!(result_of(&Err(Failure::Sealed)), (6, "sealed"));
+    }
+
     #[test]
     fn mac4_2279_record_failure_leaves_registry_unchanged() {
         let t0 = Instant::now();
@@ -377,7 +408,7 @@ mod tests {
             &mut sealed,
         );
         assert_eq!(result_of(&e), (7, "record_failed"));
-        let e = e.expect_err("store fails");
+        let e = e.expect_err("store fails").into_error();
         assert!(!sealed);
         assert_eq!(e.code(), ErrorCode::Internal);
         assert_eq!(r.lookup(&id("a")), Membership::Unknown);
@@ -419,14 +450,14 @@ mod tests {
         };
         let e = call(&mut r, Request::Register(id("a")), &mut sealed);
         assert_eq!(result_of(&e), (7, "record_failed"));
-        let e = e.expect_err("unsynced");
+        let e = e.expect_err("unsynced").into_error();
         assert_eq!(e.code(), ErrorCode::Internal);
         assert!(sealed);
         assert_eq!(r.lookup(&id("a")), Membership::Live);
         for req in [Request::Register(id("b")), Request::Unregister(id("a"))] {
             let e = call(&mut r, req, &mut sealed);
             assert_eq!(result_of(&e), (6, "sealed"));
-            let e = e.expect_err("sealed");
+            let e = e.expect_err("sealed").into_error();
             assert_eq!(e.code(), ErrorCode::Unavailable);
             assert_eq!(
                 e.message(),

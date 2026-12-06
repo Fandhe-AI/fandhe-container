@@ -13,9 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
+use fandhe_container_platform_windows::instrument::{
+    WinOpKind, WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
+};
 use fandhe_container_platform_windows::wsl2::test_support::exec_in_guest_with_program;
-use fandhe_container_platform_windows::wsl2::{DistroName, Wsl2ErrorCode, wsl_exe_path};
-use fandhe_container_plugin_windows::{GUEST_CLI, finish};
+use fandhe_container_platform_windows::wsl2::{
+    DistroName, MAX_RELAY_TIMEOUT, Wsl2ErrorCode, wsl_exe_path,
+};
+use fandhe_container_plugin_windows::{GUEST_CLI, StderrJsonRecorder, finish};
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
@@ -126,19 +131,26 @@ fn hold(_exe: &Path) -> ExitCode {
     ExitCode::from(103)
 }
 
-/// `--relay-runner <fake> <timeout_ms|none> -- <args...>`
+/// `--relay-runner <fake> <timeout_ms|max> -- <args...>`
 fn runner(args: &[OsString]) -> ExitCode {
     let [fake, timeout, sep, rest @ ..] = args else {
         return ExitCode::from(104);
     };
     assert_eq!(sep, "--");
     let timeout = match timeout.to_str() {
-        Some("none") => None,
-        Some(ms) => Some(Duration::from_millis(ms.parse().expect("ms"))),
+        Some("max") => MAX_RELAY_TIMEOUT,
+        Some(ms) => Duration::from_millis(ms.parse().expect("ms")),
         None => panic!("timeout"),
     };
     let distro = DistroName::parse("Ubuntu").expect("distro");
-    let r = exec_in_guest_with_program(Path::new(fake), &distro, GUEST_CLI, rest, timeout);
+    let r = exec_in_guest_with_program(
+        Path::new(fake),
+        &distro,
+        GUEST_CLI,
+        rest,
+        timeout,
+        &StderrJsonRecorder,
+    );
     ExitCode::from(finish(r))
 }
 
@@ -197,6 +209,33 @@ fn runner_cmd(fake: &Path, timeout: &str, args: &[&str]) -> Command {
     c
 }
 
+/// 中継 1 回の記録行（REPAIR-4）を取り除いた残りを返す。記録行は種別・結果・数値だけを持つ。
+fn strip_op_line<'a>(stderr: &'a str, outcome: &str) -> &'a str {
+    let head = format!(
+        "{{\"event\":\"win.op\",\"kind\":\"wsl2.guest_relay\",\"outcome\":\"{outcome}\",\"latency_us\":"
+    );
+    let rest = stderr
+        .strip_prefix(&head)
+        .unwrap_or_else(|| panic!("no op line: {stderr}"));
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    assert!(digits > 0, "{stderr}");
+    rest[digits..]
+        .strip_prefix("}\n")
+        .unwrap_or_else(|| panic!("bad op line: {stderr}"))
+}
+
+/// 記録を (種別, 結果) の列で残す記録先。
+#[derive(Default)]
+struct Collect(std::sync::Mutex<Vec<(WinOpKind, WinOpOutcome)>>);
+
+impl WinOpRecorder for Collect {
+    fn record_win_op(&self, s: &WinOpSample) {
+        self.0.lock().expect("lock").push((s.kind(), s.outcome()));
+    }
+
+    fn record_win_warning(&self, _w: &WinWarning) {}
+}
+
 fn line(code: &str, message: &str) -> String {
     format!("{{\"source\":\"host-launcher\",\"code\":\"{code}\",\"message\":\"{message}\"}}\n")
 }
@@ -228,13 +267,18 @@ fn driver() {
     );
     let want: String = items.iter().map(|i| format!("arg:{i}\n")).collect();
     assert_eq!(
-        (r.code, r.stdout, r.stderr),
-        (Some(0), format!("{want}stdin:hello-stdin\n"), String::new())
+        (
+            r.code,
+            r.stdout.as_str(),
+            strip_op_line(&r.stderr, "success")
+        ),
+        (Some(0), format!("{want}stdin:hello-stdin\n").as_str(), "")
     );
+    assert!(!r.stderr.contains("hello") && !r.stderr.contains("%PATH%"));
     println!("relay: argument round trip ok");
 
-    // ゲストの終了コードの写し（ERR-2）。期限なしでも同じ。
-    for (code, timeout) in [(0, "10000"), (3, "10000"), (255, "10000"), (3, "none")] {
+    // ゲストの終了コードの写し（ERR-2）。表の最大の期限でも同じ。0 以外でも中継は成功として記録する。
+    for (code, timeout) in [(0, "10000"), (3, "10000"), (255, "10000"), (3, "max")] {
         let n = code.to_string();
         let r = run(
             &mut runner_cmd(&fake, timeout, &["exit", &n]),
@@ -242,7 +286,11 @@ fn driver() {
             &format!("exit{code}"),
             "",
         );
-        assert_eq!((r.code, r.stderr.as_str()), (Some(code), ""), "exit {code}");
+        assert_eq!(
+            (r.code, strip_op_line(&r.stderr, "success")),
+            (Some(code), ""),
+            "exit {code}"
+        );
     }
     println!("relay: exit codes 0 3 255 ok");
 
@@ -255,7 +303,7 @@ fn driver() {
     );
     assert_eq!(r.code, Some(7));
     assert_eq!(
-        r.stderr,
+        strip_op_line(&r.stderr, "failure"),
         line(
             "TIMEOUT",
             "the WSL2 guest command did not finish before the deadline"
@@ -275,17 +323,35 @@ fn driver() {
     let dir = fake.parent().expect("dir");
     let _ = fs::remove_file(dir.join(MARKER));
     let distro = DistroName::parse("Ubuntu").expect("distro");
-    for bad in bad_args() {
-        let e = exec_in_guest_with_program(
-            &fake,
-            &distro,
-            GUEST_CLI,
-            &[OsString::from("echo"), bad.clone()],
-            None,
-        )
-        .expect_err("rejected");
-        assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument, "{bad:?}");
+    let echo = |bad: &OsString| vec![OsString::from("echo"), bad.clone()];
+    let mut cases: Vec<(Vec<OsString>, Duration)> = bad_args()
+        .iter()
+        .map(|b| (echo(b), Duration::from_secs(10)))
+        .collect();
+    // 1 つずつは上限内でも、コマンドライン全体が 32767 字を超える。
+    cases.push((
+        vec![OsString::from("x".repeat(4096)); 8],
+        Duration::from_secs(10),
+    ));
+    // 期限は 1ms〜24 時間。`Instant` に足せない値でも panic しない。
+    let ok = vec![OsString::from("echo")];
+    for t in [
+        Duration::ZERO,
+        MAX_RELAY_TIMEOUT + Duration::from_millis(1),
+        Duration::MAX,
+    ] {
+        cases.push((ok.clone(), t));
+    }
+    for (args, timeout) in &cases {
+        let rec = Collect::default();
+        let e = exec_in_guest_with_program(&fake, &distro, GUEST_CLI, args, *timeout, &rec)
+            .expect_err("rejected");
+        assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument, "{timeout:?}");
         assert!(!e.message().contains(&root_str));
+        assert_eq!(
+            *rec.0.lock().expect("lock"),
+            vec![(WinOpKind::Wsl2GuestRelay, WinOpOutcome::Failure)]
+        );
     }
     assert!(!dir.join(MARKER).exists(), "fake wsl.exe was started");
     let r = run(

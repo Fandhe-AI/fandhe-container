@@ -12,6 +12,7 @@ use fandhe_container_platform_windows::error::{WinError, WinErrorCode};
 use fandhe_container_platform_windows::instrument::{
     WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
 };
+use fandhe_container_platform_windows::wsl2::MAX_RELAY_TIMEOUT;
 
 /// ゲスト内 CLI の固定の絶対パス（docs/setup/linux.md の配置。WIN-1）。
 pub const GUEST_CLI: &str = "/usr/local/libexec/fandhe-container/fandhe-container";
@@ -19,12 +20,12 @@ pub const GUEST_CLI: &str = "/usr/local/libexec/fandhe-container/fandhe-containe
 /// 値を 1 つ取る CLI のグローバルオプション（crates/cli の `parse_global` と揃える）。
 const GLOBAL_WITH_VALUE: [&str; 2] = ["--root", "--pasta-path"];
 
-/// サブコマンドごとの中継の期限（REPAIR-5）。`None` は期限なし。
+/// サブコマンドごとの中継の期限（REPAIR-5）。どれも有限。
 ///
-/// - `exec`・`logs`・`up`: 対話・追従・長時間のため期限なし（止める経路は Ctrl+C。#4680）
+/// - `exec`・`logs`・`up`: 対話・追従・長時間のため表の最大 [`MAX_RELAY_TIMEOUT`]（24 時間）
 /// - `image`・`create`: pull を伴いうるため 15 分。`start`・`stop`・`kill`・`delete`: 2 分
 /// - それ以外・不明・サブコマンドなし: 60 秒
-pub fn relay_deadline(args: &[OsString]) -> Option<Duration> {
+pub fn relay_deadline(args: &[OsString]) -> Duration {
     let mut it = args.iter();
     let sub = loop {
         match it.next().and_then(|a| a.to_str()) {
@@ -36,10 +37,10 @@ pub fn relay_deadline(args: &[OsString]) -> Option<Duration> {
         }
     };
     match sub {
-        Some("exec" | "logs" | "up") => None,
-        Some("image" | "create") => Some(Duration::from_secs(15 * 60)),
-        Some("start" | "stop" | "kill" | "delete") => Some(Duration::from_secs(120)),
-        _ => Some(Duration::from_secs(60)),
+        Some("exec" | "logs" | "up") => MAX_RELAY_TIMEOUT,
+        Some("image" | "create") => Duration::from_secs(15 * 60),
+        Some("start" | "stop" | "kill" | "delete") => Duration::from_secs(120),
+        _ => Duration::from_secs(60),
     }
 }
 
@@ -168,10 +169,11 @@ mod tests {
 
     #[test]
     fn win1_repair5_4674_relay_deadline_table() {
-        let m = |s| Some(Duration::from_secs(s));
-        assert_eq!(relay_deadline(&args(&["exec", "c", "sh"])), None);
-        assert_eq!(relay_deadline(&args(&["logs", "c"])), None);
-        assert_eq!(relay_deadline(&args(&["--root", "exec", "up"])), None);
+        let m = Duration::from_secs;
+        let day = m(24 * 60 * 60);
+        assert_eq!(relay_deadline(&args(&["exec", "c", "sh"])), day);
+        assert_eq!(relay_deadline(&args(&["logs", "c"])), day);
+        assert_eq!(relay_deadline(&args(&["--root", "exec", "up"])), day);
         assert_eq!(relay_deadline(&args(&["create", "c"])), m(900));
         assert_eq!(
             relay_deadline(&args(&["--plugin-path-search", "image", "ls"])),

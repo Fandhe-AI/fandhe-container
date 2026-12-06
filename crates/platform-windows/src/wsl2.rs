@@ -38,6 +38,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::instrument::{NoopWinOpRecorder, WinOpKind, WinOpRecorder, record_win_op};
+
 /// 外部プロセス待ちの既定タイムアウト。WSL のコールドスタートを見込んで 10 秒とする（REPAIR-5）。
 pub const DEFAULT_WSL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 指定できるタイムアウトの下限（これ未満の値は `INVALID_ARGUMENT`）。
@@ -220,11 +222,17 @@ pub(crate) fn list_distros_with_program(
     interpret_list(&out)
 }
 
-/// ゲストへ渡す引数 1 つの上限バイト数（WIN-1。コマンドラインの上限 32767 文字に収める）。
+/// ゲストへ渡す引数 1 つの上限バイト数（WIN-1）。
 pub const MAX_RELAY_ARG_LEN: usize = 4096;
 
 /// ゲストへ渡す引数の個数の上限（WIN-1）。
 pub const MAX_RELAY_ARGS: usize = 256;
+
+/// 中継の期限の上限（REPAIR-5）。長く動くコマンドにもこの有限の期限を付ける。
+pub const MAX_RELAY_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// `CreateProcessW` のコマンドラインの上限（終端の NUL を含む UTF-16 の文字数）。
+const MAX_COMMAND_LINE: usize = 32767;
 
 /// ゲストへ中継する引数を検証し、`&str` の列で返す（WIN-1・ERR-1）。
 ///
@@ -257,18 +265,55 @@ fn relay_arg_ok(s: &str) -> bool {
         && s.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b'"')
 }
 
+/// 起動するコマンドラインの長さを多めに見積もる（各要素を引用符 2 つと区切り 1 つで数え、終端の NUL を足す）。
+///
+/// バイト数で数えるので、UTF-16 の文字数より小さくならない。
+fn command_line_len(program: &Path, argv: &[&str]) -> usize {
+    let items = std::iter::once(program.as_os_str().len()).chain(argv.iter().map(|a| a.len()));
+    items
+        .map(|n| n.saturating_add(3))
+        .fold(1, usize::saturating_add)
+}
+
 /// `wsl.exe -d <distro> --exec <guest_exe> <args...>` を標準入出力の継承で実行する（WIN-1・REPAIR-5）。
 ///
 /// - 前提: `guest_exe` はゲストの絶対パス（`/` 始まり・[`validate_relay_args`] と同じ文字）
 /// - 戻り値: ゲスト側の終了コード（`wsl.exe` が返したもの）
-/// - エラー: 引数の不正は `INVALID_ARGUMENT`、`timeout` 超過は子孫を回収して `TIMEOUT`。`None` は期限なし
+/// - エラー: 引数・コマンドライン長・`timeout`（1ms〜[`MAX_RELAY_TIMEOUT`]）の不正は `INVALID_ARGUMENT`、
+///   期限切れは子孫を回収して `TIMEOUT`
 pub fn exec_in_guest(
     distro: &DistroName,
     guest_exe: &str,
     args: &[OsString],
-    timeout: Option<Duration>,
+    timeout: Duration,
 ) -> Result<Option<i32>, Wsl2Error> {
-    exec_in_guest_with_program(&wsl_exe_path()?, distro, guest_exe, args, timeout)
+    exec_in_guest_with_recorder(distro, guest_exe, args, timeout, &NoopWinOpRecorder)
+}
+
+/// [`exec_in_guest`] の計装版（結果と所要時間を [`WinOpKind::Wsl2GuestRelay`] として 1 件記録する。REPAIR-4）。
+///
+/// ゲストが 0 以外で終わっても中継は成功として記録する。引数の中身は記録しない。
+pub fn exec_in_guest_with_recorder(
+    distro: &DistroName,
+    guest_exe: &str,
+    args: &[OsString],
+    timeout: Duration,
+    recorder: &dyn WinOpRecorder,
+) -> Result<Option<i32>, Wsl2Error> {
+    relay_recorded(wsl_exe_path(), distro, guest_exe, args, timeout, recorder)
+}
+
+fn relay_recorded(
+    program: Result<PathBuf, Wsl2Error>,
+    distro: &DistroName,
+    guest_exe: &str,
+    args: &[OsString],
+    timeout: Duration,
+    recorder: &dyn WinOpRecorder,
+) -> Result<Option<i32>, Wsl2Error> {
+    record_win_op(recorder, WinOpKind::Wsl2GuestRelay, || {
+        exec_in_guest_with_program(&program?, distro, guest_exe, args, timeout)
+    })
 }
 
 pub(crate) fn exec_in_guest_with_program(
@@ -276,8 +321,14 @@ pub(crate) fn exec_in_guest_with_program(
     distro: &DistroName,
     guest_exe: &str,
     args: &[OsString],
-    timeout: Option<Duration>,
+    timeout: Duration,
 ) -> Result<Option<i32>, Wsl2Error> {
+    if !(MIN_WSL_TIMEOUT..=MAX_RELAY_TIMEOUT).contains(&timeout) {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "relay timeout must be between 1ms and 24h",
+        ));
+    }
     if !guest_exe.starts_with('/') || !relay_arg_ok(guest_exe) {
         return Err(Wsl2Error::new(
             Wsl2ErrorCode::InvalidArgument,
@@ -287,6 +338,12 @@ pub(crate) fn exec_in_guest_with_program(
     let args = validate_relay_args(args)?;
     let mut argv = vec!["-d", distro.as_str(), "--exec", guest_exe];
     argv.extend(args);
+    if command_line_len(program, &argv) > MAX_COMMAND_LINE {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "arguments exceed the Windows command line limit",
+        ));
+    }
     run::run_inherit(program, &argv, timeout)
 }
 
@@ -306,15 +363,24 @@ pub mod test_support {
     };
     use crate::wslconfig::VirtiofsState;
 
-    /// `program` を `wsl.exe` とみなす [`super::exec_in_guest`]（結合試験は plugin-windows の `tests/relay.rs`）。
+    /// `program` を `wsl.exe` とみなす [`super::exec_in_guest_with_recorder`]（結合試験は plugin-windows の
+    /// `tests/relay.rs`）。
     pub fn exec_in_guest_with_program(
         program: &Path,
         distro: &DistroName,
         guest_exe: &str,
         args: &[std::ffi::OsString],
-        timeout: Option<Duration>,
+        timeout: Duration,
+        recorder: &dyn crate::instrument::WinOpRecorder,
     ) -> Result<Option<i32>, Wsl2Error> {
-        super::exec_in_guest_with_program(program, distro, guest_exe, args, timeout)
+        super::relay_recorded(
+            Ok(program.to_path_buf()),
+            distro,
+            guest_exe,
+            args,
+            timeout,
+            recorder,
+        )
     }
 
     /// `program` を `wsl.exe` とみなす [`super::query_version`]。

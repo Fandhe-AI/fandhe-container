@@ -375,14 +375,19 @@ fn run_capture_in(
 /// `program` を `args` で起動し、標準入出力を継承したまま終了を待つ（起動役の中継。WIN-1・REPAIR-5）。
 ///
 /// - 戻り値: 子の終了コード（Windows 以外でシグナルによる終了は `None`）
-/// - エラー: `timeout` を過ぎたら子孫ごと終了・回収して `TIMEOUT`。`None` は期限なし（対話のコマンド用）
+/// - エラー: 期限が表せない `timeout` は起動せず `INVALID_ARGUMENT`。過ぎたら子孫ごと終了・回収して `TIMEOUT`
 /// - 戻った時点で Job を閉じ、残った子孫も終了させる（Windows）
 pub(super) fn run_inherit(
     program: &Path,
     args: &[&str],
-    timeout: Option<Duration>,
+    timeout: Duration,
 ) -> Result<Option<i32>, Wsl2Error> {
-    let deadline = timeout.map(|t| Instant::now() + t);
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "timeout is too large",
+        ));
+    };
     let mut cmd = Command::new(program);
     cmd.args(args);
     ProcessTree::prepare(&mut cmd);
@@ -399,12 +404,6 @@ pub(super) fn run_inherit(
                 ),
             ));
         }
-    };
-    let Some(deadline) = deadline else {
-        return child
-            .wait()
-            .map(|s| s.code())
-            .map_err(|_| Wsl2Error::new(Wsl2ErrorCode::Internal, "failed to wait for wsl.exe"));
     };
     loop {
         match child.try_wait() {
@@ -598,5 +597,12 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.code(), Wsl2ErrorCode::NotFound);
+    }
+
+    /// REPAIR-5: `Instant` に足せない期限は起動せずに `INVALID_ARGUMENT`（panic しない）。
+    #[test]
+    fn repair5_4674_run_inherit_rejects_unrepresentable_timeout() {
+        let e = run_inherit(Path::new("/nonexistent/wsl.exe"), &[], Duration::MAX).unwrap_err();
+        assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument);
     }
 }

@@ -232,7 +232,9 @@ pub struct UidSet {
 }
 
 impl UidSet {
-    fn any_root(self) -> bool {
+    /// どれかの uid が 0 か（rootful の判定。start と plugin-cri の拒否が共有する。SEC-5）。
+    #[must_use]
+    pub fn any_root(self) -> bool {
         self.real == 0 || self.effective == 0 || self.saved == 0 || self.fs == 0
     }
 }

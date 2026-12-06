@@ -106,6 +106,12 @@ fn serve(
     };
     use fandhe_container_plugin_cri::{server, telemetry};
 
+    // uid 0 は何も作る前に止める（監査 relay の fork・op-stats の置き先・状態ルート・ロックより前。SEC-5・CRI-2）。
+    #[cfg(target_os = "linux")]
+    if let Err(e) = fandhe_container_plugin_cri::pod_holder::refuse_rootful_process() {
+        eprintln!("error: {}: {}", e.code().as_str(), e.message());
+        return ExitCode::from(EXIT_FAILURE);
+    }
     // `--op-stats-file` の置き先は、状態ルート・ロック・socket に触る前に検査して開く（fail-closed。#4340）。thread は作らない
     // （fd は `O_CLOEXEC` で、audit relay の helper は fd 3 以上を閉じる）。非 Linux はここで `UNIMPLEMENTED` になる。
     let op_stats_target = match op_stats_file.map(telemetry::open_op_stats_target) {
@@ -182,8 +188,8 @@ fn serve(
     let sweep_recorder = backends
         .lifecycle_op_recorder()
         .map_or_else(|| std::sync::Arc::clone(&recorder), std::sync::Arc::clone);
-    // 展開設定の権限モデル（start と同じ解決）を受付の前に決める。uid 0・subuid / passwd の不備は起動しない
-    // （SEC-5・CRI-2。見分け方は docs/setup/linux.md）。
+    // 展開設定の権限モデル（start と同じ解決）を受付の前に決める。subuid / passwd の不備は起動しない
+    // （SEC-5・CRI-2。uid 0 は serve の先頭で止まる。見分け方は docs/setup/linux.md）。
     if let Err(e) = backends.prepare_extract_options() {
         eprintln!(
             "error: {}: failed to resolve the image extraction privilege",

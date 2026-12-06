@@ -15,7 +15,7 @@ use fandhe_container_supervisor::log_pipeline::CaptureHub;
 use fandhe_container_supervisor::logs::cri::TeeLogSink;
 use fandhe_container_supervisor::logs::{
     CaptureSummary, LinePart, LogCapture, LogSink, MAX_LINE_BYTES, MemoryLogSink, OutputStreams,
-    PartEnd, QueuedLogSink, ReaderBudget, ReopenGate, RetiredWriter, StreamKind,
+    PartEnd, QueuedLogSink, ReaderBudget, ReopenGate, RetiredWriter, SinkOutcome, StreamKind,
 };
 
 const K: usize = MAX_LINE_BYTES;
@@ -347,6 +347,49 @@ impl LogSink for Flaky {
     }
 }
 
+/// 列へ委ね、列が返した後に断片を残す。`TeeLogSink` は主・副の順に呼ぶため、主の観測だけでは副の呼び出しを待てない。
+struct Seen {
+    q: Arc<QueuedLogSink>,
+    parts: Mutex<Vec<Vec<u8>>>,
+}
+
+impl LogSink for Seen {
+    fn append(&self, _: StreamKind, _: &[u8]) -> Result<(), TraitError> {
+        unreachable!("the tee calls append_part_outcome")
+    }
+
+    fn append_part(&self, s: StreamKind, b: &[u8], p: LinePart<'_>) -> Result<(), TraitError> {
+        self.append_part_outcome(s, b, p).map(|_| ())
+    }
+
+    fn append_part_outcome(
+        &self,
+        s: StreamKind,
+        b: &[u8],
+        p: LinePart<'_>,
+    ) -> Result<SinkOutcome, TraitError> {
+        let r = self.q.append_part_outcome(s, b, p);
+        self.parts.lock().unwrap().push(b.to_vec());
+        r
+    }
+
+    fn flush(&self) -> Result<(), TraitError> {
+        self.q.flush()
+    }
+
+    fn flush_outcome(&self) -> Result<SinkOutcome, TraitError> {
+        self.q.flush_outcome()
+    }
+
+    fn owns_failure_state(&self) -> bool {
+        self.q.owns_failure_state()
+    }
+
+    fn failure_code(&self) -> Option<ErrorCode> {
+        self.q.failure_code()
+    }
+}
+
 fn poll(what: &str, cond: impl Fn() -> bool) {
     let limit = Instant::now() + WAIT;
     while !cond() {
@@ -362,15 +405,20 @@ fn sup7_cri2_4946_recoverable_failure_counts_spanning_line_once_and_resumes() {
     let flaky = Arc::new(Flaky::default());
     let q = Arc::new(QueuedLogSink::new(flaky.clone(), "cri_log"));
     let primary = Arc::new(MemoryLogSink::default());
-    let (cap, tx) = start(Arc::new(TeeLogSink::new(primary.clone(), q.clone())));
+    let seen = Arc::new(Seen {
+        q: q.clone(),
+        parts: Mutex::default(),
+    });
+    let (cap, tx) = start(Arc::new(TeeLogSink::new(primary.clone(), seen.clone())));
 
     let mut head = vec![b'!'];
     head.extend(vec![b'x'; K]);
     tx.send(head).expect("send");
     poll("writer failure", || q.failure_code().is_some());
     tx.send(b"tail\nmid\n".to_vec()).expect("send");
-    poll("mid line", || {
-        stdout_lines(&primary).last().map(Vec::as_slice) == Some(b"mid")
+    // 列が `mid` を受けてから開き直す（主に出ただけでは列の呼び出しがまだのことがある。#5228）。
+    poll("mid line in queue", || {
+        seen.parts.lock().unwrap().last().map(Vec::as_slice) == Some(b"mid")
     });
     q.reopen(Instant::now() + WAIT, &|f| {
         f();

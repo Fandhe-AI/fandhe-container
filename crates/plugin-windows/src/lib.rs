@@ -1,11 +1,12 @@
 //! Windows ホストの起動役 `fandhe-container-windows-host` の補助（plugin 境界の外。PLUG-1・WIN-1・#2230 の D2）。
 //!
 //! - 中継: ゲスト内 CLI の固定パス・サブコマンドごとの期限・終了コードの写し（WIN-1・ERR-2・REPAIR-5）
+//! - 前処理: WSL2 の検出・既定の distro の選択・`.wslconfig` の読み取り（WIN-1・REPAIR-5）
 //! - 記録: platform-windows の計測・警告を stderr へ 1 行 JSON で出す（REPAIR-4・WIN-2）
 //! - 割り込み: Ctrl+C・Ctrl+Break を受けても終了せず、猶予の後に回収する（WIN-1・ERR-2・REPAIR-5）
 //! - パス: ホストのパスを取る引数の表・検証と `/mnt/fandhe/<MountName>` への置き換え（[`map_path_args`]。
 //!   WIN-1・SEC-1・IO-5・設計 5 節）
-//! - 未実装（REPAIR-3）: distro の選択（#4676）、共有の準備・解除（#4679）
+//! - 未実装（REPAIR-3）: 共有の準備・解除（#4679）
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -19,8 +20,10 @@ use fandhe_container_platform_windows::instrument::{
     WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
 };
 use fandhe_container_platform_windows::wsl2::{
-    HostDir, MAX_RELAY_TIMEOUT, MountName, OwnerId, RelayInterrupt, SharedMount,
+    DEFAULT_WSL_TIMEOUT, DistroName, HostDir, MAX_RELAY_TIMEOUT, MountName, OwnerId,
+    RelayInterrupt, SharedMount, Wsl2Status,
 };
+use fandhe_container_platform_windows::wslconfig::WslConfig;
 
 #[cfg(windows)]
 mod sys;
@@ -278,8 +281,7 @@ fn failure(code: WinErrorCode) -> (u8, &'static str, &'static str) {
 /// 起動役の失敗を stderr へ 1 行 JSON で出し、終了コードを返す（ERR-2）。
 pub fn fail(code: WinErrorCode) -> u8 {
     let (exit, name, message) = failure(code);
-    stderr_line(&failure_line(name, message));
-    exit
+    emit(exit, name, message)
 }
 
 fn failure_line(code: &str, message: &str) -> String {
@@ -302,11 +304,58 @@ pub fn finish(result: Result<Option<i32>, WinError>) -> u8 {
 }
 
 fn unavailable() -> u8 {
-    stderr_line(&failure_line(
+    emit(
+        9,
         "UNAVAILABLE",
         "the WSL2 guest exit status could not be relayed",
-    ));
-    9
+    )
+}
+
+/// 前処理の検出（`wsl.exe` 2 回）の合計期限（REPAIR-5）。
+pub const PREFLIGHT_TIMEOUT: Duration = DEFAULT_WSL_TIMEOUT;
+
+const NO_DEFAULT_WSL2: &str = "the default WSL distribution is not a usable WSL2 distribution. \
+Install one with: wsl --install, then select it with: wsl --set-default <name>";
+const DETECT_TIMEOUT: &str = "WSL2 detection did not finish before the deadline";
+const BAD_WSLCONFIG: &str = ".wslconfig in the user profile could not be read. Fix or remove it";
+
+/// 既定の distro が WSL2 かつ起動可能（Running / Stopped）なら、その名前を返す（WIN-1）。
+///
+/// 既定でない distro へは落とさない。明示的に選ぶ手段は将来の論点（#2230 の 8 節）。
+pub fn select_distro(status: &Wsl2Status) -> Option<DistroName> {
+    let d = status.distros.iter().find(|d| d.is_default)?;
+    if !d.is_usable_wsl2() {
+        return None;
+    }
+    DistroName::parse(&d.name).ok()
+}
+
+/// 起動役の前処理。検出の結果から中継先の distro を選び、続けて `.wslconfig` を読む（WIN-1・WIN-2）。
+///
+/// - 前提: `detected` は合計期限 [`PREFLIGHT_TIMEOUT`] の `detect` の結果。`wslconfig` は選択の成功後にだけ呼ぶ
+/// - エラー: 固定の英文の 1 行を stderr へ出し、終了コードを返す（ERR-2）。
+///   distro が使えない・`.wslconfig` が読めない（symlink・上限超過・解析不能）は `FAILED_PRECONDITION`（5）
+/// - virtiofs の有無は見ない。既定の方針は 9P へ降格して続け、警告はマウント後の観測で出すため（WIN-2）
+pub fn preflight(
+    detected: Result<Wsl2Status, WinError>,
+    wslconfig: impl FnOnce() -> Result<Option<WslConfig>, WinError>,
+) -> Result<DistroName, u8> {
+    let status = detected.map_err(|e| match e.code() {
+        WinErrorCode::NotFound | WinErrorCode::FailedPrecondition => {
+            emit(5, "FAILED_PRECONDITION", NO_DEFAULT_WSL2)
+        }
+        WinErrorCode::Timeout => emit(7, "TIMEOUT", DETECT_TIMEOUT),
+        code => fail(code),
+    })?;
+    let distro =
+        select_distro(&status).ok_or_else(|| emit(5, "FAILED_PRECONDITION", NO_DEFAULT_WSL2))?;
+    wslconfig().map_err(|_| emit(5, "FAILED_PRECONDITION", BAD_WSLCONFIG))?;
+    Ok(distro)
+}
+
+fn emit(exit: u8, code: &str, message: &str) -> u8 {
+    stderr_line(&failure_line(code, message));
+    exit
 }
 
 /// 操作サンプルの JSON 1 行を組み立てる（列挙名・固定文言・数値のみ）。

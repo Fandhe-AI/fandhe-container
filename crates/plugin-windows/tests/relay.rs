@@ -1,8 +1,10 @@
 //! 起動役の中継の結合試験（WIN-1・ERR-1・ERR-2・REPAIR-5・REPAIR-12。#4674）。
 //!
 //! 本ファイルの試験バイナリが 3 役を兼ねる（`harness = false`）。
-//! - 偽 `wsl.exe`: 自身を `wsl(.exe)` の名前で複製したもの。受けた argv・stdin を写し、指定の終了コードで終わる
-//! - runner: `--relay-runner` で `exec_in_guest_with_program` と `finish` を通し、その終了コードで終わる。
+//! - 偽 `wsl.exe`: 自身を `wsl(.exe)` の名前で複製したもの。受けた argv・stdin を写し、指定の終了コードで終わる。
+//!   検出（`--version`・`-l -v`）には同じディレクトリの `scenario` ファイルの名前で応える
+//! - runner: `--relay-runner` で `exec_in_guest_with_program` と `finish` を、`--preflight-runner` で
+//!   `detect_with_program` と `preflight` を通し、その終了コードで終わる。
 //!   割り込みの場面は Ctrl+C の受け口を登録し、中継の開始から 200ms 後に印を立てる（実際のイベントは #4688）
 //! - driver: 上の 2 つを子プロセスで起動して具体値で照合する
 //!
@@ -17,10 +19,14 @@ use std::time::{Duration, Instant};
 use fandhe_container_platform_windows::instrument::{
     WinOpKind, WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
 };
-use fandhe_container_platform_windows::wsl2::test_support::exec_in_guest_with_program;
+use fandhe_container_platform_windows::wsl2::test_support::{
+    detect_with_program, exec_in_guest_with_program,
+};
 use fandhe_container_platform_windows::wsl2::{
     DistroName, MAX_RELAY_TIMEOUT, RelayInterrupt, Wsl2ErrorCode, wsl_exe_path,
 };
+use fandhe_container_platform_windows::wslconfig;
+use fandhe_container_plugin_windows::preflight;
 use fandhe_container_plugin_windows::{
     GUEST_CLI, INTERRUPTED, StderrJsonRecorder, finish, install_interrupt_relay,
 };
@@ -43,6 +49,7 @@ fn main() -> ExitCode {
         Some("--hold") => hold(&exe),
         _ if exe.file_stem().is_some_and(|s| s == "wsl") => fake_wsl(&exe, &args[1..]),
         Some("--relay-runner") => runner(&args[2..]),
+        Some("--preflight-runner") => preflight_runner(&args[2..]),
         Some("--resolve") => {
             match wsl_exe_path() {
                 Ok(p) => println!("path:{}", p.display()),
@@ -58,11 +65,54 @@ fn main() -> ExitCode {
     }
 }
 
-/// 偽 `wsl.exe`。`-d Ubuntu --exec <GUEST_CLI> <mode> ...` だけを受ける。
+const VERSION: &str = "WSL version: 2.1.5.0\r\nKernel version: 5.15.146.1-2\r\n";
+const LIST_HEAD: &str = "  NAME      STATE      VERSION\r\n";
+
+/// 検出の場面ごとの `-l -v` の出力と終了コード。
+fn scenario_list(name: &str) -> (String, u8) {
+    let rows = match name {
+        "none" => {
+            return (
+                "Windows Subsystem for Linux has no installed distributions.\r\n\
+                 Error code: Wsl/WSL_E_DEFAULT_DISTRO_NOT_FOUND\r\n"
+                    .into(),
+                1,
+            );
+        }
+        "v1-only" => "* Legacy    Running    1\r\n  Old    Stopped    1\r\n",
+        "unusable" => "* Ubuntu    Installing    2\r\n  Debian    Converting    2\r\n",
+        "default-v1" => "* Legacy    Running    1\r\n  Ubuntu    Running    2\r\n",
+        "default-ok" | "slow" => {
+            "  Legacy    Running    1\r\n  Debian    Running    2\r\n* Ubuntu    Stopped    2\r\n"
+        }
+        _ => return (String::new(), 110),
+    };
+    (format!("{LIST_HEAD}{rows}"), 0)
+}
+
+/// 偽 `wsl.exe`。検出（`--version`・`-l -v`）と `-d Ubuntu --exec <GUEST_CLI> <mode> ...` を受ける。
 fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
     let dir = exe.parent().expect("fake dir");
-    fs::write(dir.join(MARKER), b"1").expect("marker");
     let a: Vec<&str> = args.iter().map(|a| a.to_str().expect("utf-8")).collect();
+    let scenario = fs::read_to_string(dir.join("scenario")).unwrap_or_default();
+    match a.as_slice() {
+        ["--version"] if scenario == "slow" => {
+            let _holder = spawn_holder(exe, dir);
+            std::thread::sleep(Duration::from_secs(60));
+            return ExitCode::SUCCESS;
+        }
+        ["--version"] => {
+            print!("{VERSION}");
+            return ExitCode::SUCCESS;
+        }
+        ["-l", "-v"] => {
+            let (out, code) = scenario_list(&scenario);
+            print!("{out}");
+            return ExitCode::from(code);
+        }
+        _ => {}
+    }
+    fs::write(dir.join(MARKER), b"1").expect("marker");
     let [d, distro, exec, guest, rest @ ..] = a.as_slice() else {
         eprintln!("fake: short argv {a:?}");
         return ExitCode::from(100);
@@ -172,6 +222,22 @@ fn runner(args: &[OsString]) -> ExitCode {
         &StderrJsonRecorder,
     );
     ExitCode::from(finish(r))
+}
+
+/// `--preflight-runner <fake> <timeout_ms> <.wslconfig のパス>`。成功なら `distro:<名前>` を出して 0 で終わる。
+fn preflight_runner(args: &[OsString]) -> ExitCode {
+    let [fake, timeout, cfg] = args else {
+        return ExitCode::from(104);
+    };
+    let ms = timeout.to_str().expect("timeout").parse().expect("ms");
+    let detected = detect_with_program(Path::new(fake), Duration::from_millis(ms));
+    match preflight(detected, || wslconfig::load(Path::new(cfg))) {
+        Ok(d) => {
+            println!("distro:{}", d.as_str());
+            ExitCode::SUCCESS
+        }
+        Err(exit) => ExitCode::from(exit),
+    }
 }
 
 struct Run {
@@ -441,6 +507,8 @@ fn driver() {
     );
     println!("relay: invalid arguments rejected ok");
 
+    preflight_scenarios(&root);
+
     // PATH 上の偽 wsl.exe は使わない（WIN-1）。
     let path_fake = fake_in(&root, "on-path");
     let path_dir = path_fake.parent().expect("dir").to_path_buf();
@@ -479,8 +547,10 @@ fn driver() {
         "UNIMPLEMENTED",
         "relay to the WSL2 guest is not available on this host",
     );
+    // Windows では本物の wsl.exe の検出の結果に依るため、PATH の偽物が起動しないことだけを見る。
     let ok = (r.code, &r.stderr) == (Some(8), &unimplemented)
-        || (cfg!(windows) && (r.code, &r.stderr) == (Some(5), &precondition));
+        || (cfg!(windows) && (r.code, &r.stderr) == (Some(5), &precondition))
+        || (cfg!(windows) && r.code != Some(0) && !r.stderr.contains(&root_str));
     assert!(ok, "{:?} {}", r.code, r.stderr);
     assert!(
         !path_dir.join(MARKER).exists(),
@@ -489,6 +559,112 @@ fn driver() {
     println!("relay: wsl.exe on PATH is not used ok");
 
     let _ = fs::remove_dir_all(&root);
+}
+
+/// 前処理の場面（WIN-1・REPAIR-5）。選択の結果・終了コード・stderr を具体値で照合する。
+fn preflight_scenarios(root: &Path) {
+    let fake = fake_in(root, "detect");
+    let dir = fake.parent().expect("dir");
+    let root_str = root.to_string_lossy().into_owned();
+    let no_cfg = root.join("missing.wslconfig");
+    let precondition = line(
+        "FAILED_PRECONDITION",
+        "the default WSL distribution is not a usable WSL2 distribution. \
+         Install one with: wsl --install, then select it with: wsl --set-default <name>",
+    );
+    let pf = |scenario: &str, timeout: &str, cfg: &Path| {
+        fs::write(dir.join("scenario"), scenario).expect("scenario");
+        let mut c = Command::new(std::env::current_exe().expect("exe"));
+        c.arg("--preflight-runner").arg(&fake).arg(timeout).arg(cfg);
+        run(&mut c, root, &format!("pf-{scenario}"), "")
+    };
+    // 0 件・WSL1 だけ・使えない状態だけ・既定が WSL1（ほかに WSL2 がある）は選ばずに 5。
+    for scenario in ["none", "v1-only", "unusable", "default-v1"] {
+        let r = pf(scenario, "10000", &no_cfg);
+        assert_eq!(
+            (r.code, r.stdout.as_str(), r.stderr.as_str()),
+            (Some(5), "", precondition.as_str()),
+            "{scenario}"
+        );
+    }
+    // 複数のうち既定（3 件目・Stopped の WSL2）を選ぶ。先頭の WSL1・実行中の別の WSL2 は選ばない。
+    let r = pf("default-ok", "10000", &no_cfg);
+    assert_eq!(
+        (r.code, r.stdout.as_str(), r.stderr.as_str()),
+        (Some(0), "distro:Ubuntu\n", "")
+    );
+    println!("relay: preflight distro selection ok");
+
+    // 読めない .wslconfig（上限超過・解析不能・ディレクトリ）は 5。中身・パスはエラーに載せない。
+    let secret = "secret-token-4676";
+    let big = root.join("big.wslconfig");
+    fs::write(&big, format!("# {secret}\n{}", "x".repeat(70 * 1024))).expect("big");
+    let broken = root.join("broken.wslconfig");
+    fs::write(&broken, format!("[wsl2]\n{secret}\n")).expect("broken");
+    let bad_cfg = line(
+        "FAILED_PRECONDITION",
+        ".wslconfig in the user profile could not be read. Fix or remove it",
+    );
+    for cfg in [&big, &broken, &root.to_path_buf()] {
+        let r = pf("default-ok", "10000", cfg);
+        assert_eq!(
+            (r.code, r.stdout.as_str(), r.stderr.as_str()),
+            (Some(5), "", bad_cfg.as_str()),
+            "{}",
+            cfg.display()
+        );
+    }
+    let good = root.join("good.wslconfig");
+    fs::write(&good, "[wsl2]\r\nvirtiofs=false\r\n").expect("good");
+    let r = pf("default-ok", "10000", &good);
+    assert_eq!((r.code, r.stdout.as_str()), (Some(0), "distro:Ubuntu\n"));
+    println!("relay: preflight wslconfig ok");
+
+    // 検出が合計期限を超えたら TIMEOUT（7）。Windows では孫が握った排他ファイルが Job の回収で開ける。
+    let r = pf("slow", "2000", &no_cfg);
+    assert_eq!(
+        (r.code, r.stdout.as_str(), r.stderr.as_str()),
+        (
+            Some(7),
+            "",
+            line(
+                "TIMEOUT",
+                "WSL2 detection did not finish before the deadline"
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        r.elapsed < Duration::from_secs(30),
+        "elapsed {:?}",
+        r.elapsed
+    );
+    #[cfg(windows)]
+    assert_grandchild_reclaimed(dir);
+    println!("relay: preflight timeout and reclamation ok");
+
+    // 中継へは進まない。stderr にパス・ユーザー名・wsl.exe の出力が載っていない。
+    assert!(!dir.join(MARKER).exists(), "relay was started");
+    for tag in [
+        "none",
+        "v1-only",
+        "unusable",
+        "default-v1",
+        "default-ok",
+        "slow",
+    ] {
+        let err = fs::read_to_string(root.join(format!("pf-{tag}.err"))).expect("err");
+        for leak in [root_str.as_str(), secret, "Legacy", "WSL_E_", "Kernel"] {
+            assert!(!err.contains(leak), "{tag}: {err}");
+        }
+        if let Some(user) = std::env::var_os(if cfg!(windows) { "USERNAME" } else { "USER" }) {
+            let user = user.to_string_lossy();
+            assert!(
+                user.len() < 3 || !err.contains(user.as_ref()),
+                "{tag}: {err}"
+            );
+        }
+    }
 }
 
 fn bad_args() -> Vec<OsString> {

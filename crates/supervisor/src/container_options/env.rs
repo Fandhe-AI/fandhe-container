@@ -1,15 +1,11 @@
-//! 環境変数（`-e KEY=VALUE`・`--env-file`）の指定モデル（SUP-12・TASK-169.4・#529・MS-9）。
-//!
-//! # 役割と呼び出し文脈
+//! 環境変数（`-e KEY=VALUE`・`--env-file`）の指定モデル（SUP-12・TASK-169.4・MS-9）。
 //!
 //! [`super::ContainerOptions`] が保持する env の入口。`-e` と env ファイルを検証済みの型へ解釈し、
 //! [`EnvSet`] で 1 つの順序付き集合へ統合する。結果は [`EnvSet::to_env_strings`] の `KEY=VALUE` 列で、
 //! core の `exec::Entrypoint::new` の `env` 引数（`execve` の envp）へそのまま渡せる形式。
 //! シェルを経由せず、値の展開・連結もしない。OS 非依存で 3 OS でビルド・テストする。
 //!
-//! # 優先順位
-//!
-//! ベース（イメージ / config の env）< env ファイル（指定順）< `-e`（指定順）。
+//! 優先順位はベース（イメージ / config の env）< env ファイル（指定順）< `-e`（指定順）。
 //! 同一 KEY は後勝ちで、出力位置は最初に現れた位置を保つ。
 //!
 //! # 対応しないもの（REPAIR-3）
@@ -17,11 +13,9 @@
 //! - 値なしの `-e KEY` / env ファイルの `KEY` 行（Docker ではホスト環境から継承）は、ホスト環境の
 //!   意図しない漏洩経路になるため fail-closed で拒否する。将来の対応可否は SUP-12 の判断事項。
 //! - env ファイル内のクォート除去・変数展開は行わない（VALUE は行の `=` 以降をそのまま使う）。
-//! - 本番 launcher・CLI からの結線は未実装（TASK-79・後続作業）。
 //!
-//! # 外部入力の扱い
-//!
-//! 件数・1 要素長・合計長・ファイルサイズを確保前に検証する。エラーメッセージは固定の英語文言で、
+//! CLI の `create`（TASK-79）が検証して起動オプション文書へ書き、本番 launcher が適用する。
+//! 外部入力として、件数・1 要素長・合計長・ファイルサイズを確保前に検証する。エラーメッセージは固定の英語文言で、
 //! env の値・ファイル内容・入力文字列は含めない（env は秘密情報を含み得るため）。
 
 use std::collections::HashMap;
@@ -99,7 +93,7 @@ pub(crate) const O_NONBLOCK: i32 = 0x4;
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const O_NONBLOCK: i32 = 0;
 
-/// `open(2)` に渡す `O_NOCTTY`（unix のみ。SUP-14・#2426）。
+/// `open(2)` に渡す `O_NOCTTY`（unix のみ。SUP-14）。
 ///
 /// 特権ランチャーは fork せずに `setsid` するため supervisor は生涯セッションリーダーで、`O_NOCTTY` なしで
 /// 端末を開くとそれが制御端末になる（`crate::launcher` の module doc「supervisor 側の不変条件」）。open 前の
@@ -411,7 +405,7 @@ mod tests {
 
     /// 試験用の一時ディレクトリ。pid だけの名前は PID 再利用や異常終了の残骸と衝突するため、既存の名前は
     /// 消さず・辿らず別名で排他作成し（unix は 0700）、drop で自分が作ったパスだけを消す
-    /// （共有部品 `test_root`。#3374・#3298・#3506・REPAIR-12）。
+    /// （共有部品 `test_root`。REPAIR-12）。
     /// 3 OS で動く試験で使うため、Linux 限定の `ScratchDir` ではなくこの形にしている。
     struct TestDir(PathBuf, #[allow(dead_code)] crate::test_root::TestRoot);
 
@@ -431,7 +425,7 @@ mod tests {
         }
     }
 
-    /// SUP-14・#2426: `O_NOCTTY` の値（x86_64・aarch64 の Linux は asm-generic の 0o400）と、
+    /// SUP-14: `O_NOCTTY` の値（x86_64・aarch64 の Linux は asm-generic の 0o400）と、
     /// env ファイルの open フラグに含まれることを固定する。
     #[test]
     #[cfg(unix)]
@@ -668,7 +662,7 @@ mod tests {
         assert!(!f.metadata().unwrap().is_file());
     }
 
-    /// SUP-12・REPAIR-12・#3506: 前回の残骸（FIFO・通常ファイル・サブディレクトリ）があっても消さず、
+    /// SUP-12・REPAIR-12: 前回の残骸（FIFO・通常ファイル・サブディレクトリ）があっても消さず、
     /// 別名の空のディレクトリを作る。残骸の FIFO は無傷で残り、新しいディレクトリで同名の `mkfifo` が成功し、
     /// drop で新しい方だけが消える。
     #[cfg(unix)]
@@ -714,7 +708,7 @@ mod tests {
         assert!(!std::fs::metadata(p.join("f.env")).unwrap().is_file());
     }
 
-    /// SUP-12・REPAIR-12・#3506: 3 OS 共通。通常ファイルとサブディレクトリの残骸を消さず、別名の空のディレクトリで
+    /// SUP-12・REPAIR-12: 3 OS 共通。通常ファイルとサブディレクトリの残骸を消さず、別名の空のディレクトリで
     /// 書き込みと読み込みが通り、drop で新しい方だけが消える。
     #[test]
     fn sup12_repair12_3506_test_dir_leaves_stale_file_and_dir_untouched() {
@@ -740,7 +734,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p.join("stale")).unwrap(), "stale");
     }
 
-    /// SUP-12・REPAIR-12・#3506: 残骸の symlink（実在ディレクトリ・宛先なし）を辿らない。
+    /// SUP-12・REPAIR-12: 残骸の symlink（実在ディレクトリ・宛先なし）を辿らない。
     #[cfg(unix)]
     #[test]
     fn sup12_repair12_3506_test_dir_does_not_follow_symlink_residue() {

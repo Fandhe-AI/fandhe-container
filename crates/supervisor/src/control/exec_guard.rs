@@ -1,4 +1,4 @@
-//! exec 子 cgroup の回収の見張り（ガード。Linux。SUP-6・REPAIR-5・REPAIR-4・SEC-1・#2626）。
+//! exec 子 cgroup の回収の見張り（ガード。Linux。SUP-6・REPAIR-5・REPAIR-4・SEC-1）。
 //!
 //! CLI の `exec` が pidfd を受け取った接続（ExecHandoverRequest。[`super::protocol`]）を、supervisor が **閉じずに**
 //! 専用スレッドへ預かる。CLI は exec 子 cgroup の排他作成に成功した直後に ExecCgroupNotify（kind 7）でその名前を通知し、
@@ -9,7 +9,7 @@
 //!
 //! `PR_SET_PDEATHSIG` は CLI → worker → 直接のコマンドの 1 段にしか効かず、コマンドが作った子孫へは継承されない。子孫は
 //! 既にコンテナ側の cgroup へ移っており、cgroup を掃除する CLI 自身も SIGKILL され得るため、CLI 側では回収できない
-//! （`--timeout` を超えた残留。codex の P1）。接続の相手が消えたことを検出して回収できるのは、生存する supervisor だけである。
+//! （`--timeout` を超えた残留）。接続の相手が消えたことを検出して回収できるのは、生存する supervisor だけである。
 //!
 //! # 契約
 //!
@@ -19,11 +19,10 @@
 //!   （保持期限の上限は [`super::protocol::MAX_EXEC_HOLD_SECS`]）。無期限に待たない（REPAIR-5）
 //! - 通知が来ないまま接続が切れたら何もしない（cgroup の作成前に死んだ場合。残骸は exec 開始時の掃除・delete 前の掃除が回収する）
 //! - 回収は冪等（通常終了では CLI が先に消していて `Absent`）。結果は [`ControlObserver`] が構造化ログへ出す（REPAIR-4）
-//! - ガードのスレッドは再 launch の前に停止する（[`ExecGuardPool::shutdown_all`]。core の本番 launcher の `Threads: 1` 検査のため。SUP-3・#2043）。
+//! - ガードのスレッドは再 launch の前に停止する（[`ExecGuardPool::shutdown_all`]。core の本番 launcher の `Threads: 1` 検査のため。SUP-3）。
 //!   通知済みのガードは旧世代の exec 子 cgroup を回収してから終わり、resume の後に [`ExecGuardPool::reopen`] で新しいガードを受ける。
 //!   プールは [`super::server::PausableServer`] が保持する
-//!
-//! - 通知の名前は接続の所有と結びつける（SEC-1・#3808）: (1) 名前 `exec-<pid>-<seq>` の pid が、接続の `SO_PEERCRED` の
+//! - 通知の名前は接続の所有と結びつける（SEC-1）: (1) 名前 `exec-<pid>-<seq>` の pid が、接続の `SO_PEERCRED` の
 //!   pid と一致すること（名前を作るのは接続した本人のプロセスだけ。`ExecCgroupName::unique` は呼び出しプロセスの pid を使い、
 //!   通知する CLI の内側・stream-exec helper は接続と名前の生成が同じプロセスで間に fork が無い。supervisor と同じ pid
 //!   namespace の前提）。(2) 生きている別のガードが同じ名前を既に通知済みなら拒否する（二重登録で他者の cgroup を取らせない）。
@@ -34,12 +33,12 @@
 //! - 通知の ack より前に CLI が消えた窓（作成から通知まで）は回収されない: 空なら既存の掃除に任せる
 //! - supervisor 自身が消えた場合は回収されない（コンテナの cgroup ごと delete 前の `KillAll` が回収する）
 //! - 同じ UID のクライアントはガードの枠（既定 16）を最大で保持期限 + 猶予のあいだ占有でき、その間ほかの exec は
-//!   `ExecGuardExhausted` で断られる（REPAIR-5・#3808 P2-2）。同じ UID は元からコンテナのプロセスへシグナルを送れる同じ
+//!   `ExecGuardExhausted` で断られる（REPAIR-5）。同じ UID は元からコンテナのプロセスへシグナルを送れる同じ
 //!   信頼境界の中にいるため許容する
-//! - 回収の結果が `Failed` のときは構造化ログと集計のみで再試行しない（#3808 P2-3）。残骸は次の exec の開始時の掃除か
+//! - 回収の結果が `Failed` のときは構造化ログと集計のみで再試行しない。残骸は次の exec の開始時の掃除か
 //!   delete 前の `KillAll` が回収する
 //! - worker が接続の複製を閉じる前（`close_range` を経て exec するまで）に CLI が SIGKILL された場合、切断の検出は worker の
-//!   exec か終了まで遅れる（#3808 P2-4）。遅れは保持期限 + 猶予で有界
+//!   exec か終了まで遅れる。遅れは保持期限 + 猶予で有界
 //! - pid の照合は pid namespace が supervisor と同じ前提。別 namespace の呼び出し元は名前の pid がずれて拒否される（fail-closed）
 
 use std::io::{self, Read as _, Write as _};
@@ -218,7 +217,7 @@ impl ExecGuardPool {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 全ガードに停止を要求し、`timeout` 内に全スレッドが終わる（join できる）のを待つ（SUP-3・SUP-6・REPAIR-5・#2043）。
+    /// 全ガードに停止を要求し、`timeout` 内に全スレッドが終わる（join できる）のを待つ（SUP-3・SUP-6・REPAIR-5）。
     ///
     /// restart の再 launch は core の本番 launcher が単一スレッド（`Threads: 1`）を要求するため、
     /// [`super::server::PausableServer::pause`] が accept ループを止めた後にこれを呼ぶ。各ガードの接続を `shutdown` して
@@ -455,7 +454,7 @@ fn await_notify(
     if let Err(reason) = frame.hold.remaining_from(now_ns) {
         return reject(stream, reason);
     }
-    // 名前を接続の所有と結びつける（SEC-1・#3808）。ack の前に判定し、拒否なら何も回収しない。
+    // 名前を接続の所有と結びつける（SEC-1）。ack の前に判定し、拒否なら何も回収しない。
     if name_pid(&frame.name) != Some(peer_pid) || peer_pid == 0 {
         super::log_control_event("exec_notify_peer_pid_mismatch", None);
         return reject(stream, ControlReason::Malformed);
@@ -541,7 +540,7 @@ mod tests {
     use super::*;
     use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 
-    /// SUP-6・SEC-1・#2626: 本番の回収役は、状態記録を読めない（存在しないコンテナ）ときに何も止めず `Failed` を返す
+    /// SUP-6・SEC-1: 本番の回収役は、状態記録を読めない（存在しないコンテナ）ときに何も止めず `Failed` を返す
     /// （cgroup 配置を記録から導けないなら、パスを推測しない）。
     #[test]
     fn sup6_sec1_store_reclaimer_fails_closed_without_record() {
@@ -558,7 +557,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// SUP-6・SEC-1・#3808: 名前の pid は正規の 10 進の `u32` だけを受ける。
+    /// SUP-6・SEC-1: 名前の pid は正規の 10 進の `u32` だけを受ける。
     #[test]
     fn sup6_sec1_3808_name_pid_parses_canonical_decimal_only() {
         let pid = |n: &str| name_pid(&ExecCgroupName::new(n).unwrap());
@@ -573,7 +572,7 @@ mod tests {
         assert_eq!(pid("exec-123-0x"), None);
     }
 
-    /// SUP-6・SEC-1・#3808: core の名前の形式が変わったら、所有の照合が黙って全拒否にならないようここで検出する。
+    /// SUP-6・SEC-1: core の名前の形式が変わったら、所有の照合が黙って全拒否にならないようここで検出する。
     #[test]
     fn sup6_sec1_3808_unique_name_carries_own_pid() {
         assert_eq!(

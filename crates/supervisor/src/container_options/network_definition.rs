@@ -1,6 +1,4 @@
-//! ユーザー定義名の `--network` が指すネットワーク定義の照合(NET-6・NET-9・CLI-1・SEC-1・#3329)。
-//!
-//! # 役割と呼び出し文脈
+//! ユーザー定義名の `--network` が指すネットワーク定義の照合(NET-6・NET-9・CLI-1・SEC-1)。
 //!
 //! rootless のユーザー定義ネットワーク(pasta 構成)は、定義ストア(`<状態ルート>/@networks`。D10)の定義が
 //! `InstallMode::Pasta` であることを前提にする。この前提を次の 2 か所が同じ関数で確かめ、規則を二重に書かない
@@ -9,7 +7,7 @@
 //! - CLI の `create`: 状態ルート・`@networks` を作る前に、読み取りだけで確かめる
 //!   (`docs/design/network-wiring.md` D2)。加えて、状態記録の作成の直前に全体の共有ロックを保持したまま
 //!   [`check_pasta_definition_locked`] でもう一度確かめ、core の create が戻るまでロックを放さない
-//!   (`network rm` との窓を閉じる。D10・#3550)。
+//!   (`network rm` との窓を閉じる。D10)。
 //! - supervisor の start の手順 2c: create から start までの間に `network rm` された場合の起動を拒否する(D10)。
 //!
 //! 本関数は**分類だけ**を返す([`DefinitionCheck`])。コードと文言への写像は create と start で異なるため、
@@ -17,7 +15,7 @@
 //!
 //! # 残余(REPAIR-3)
 //!
-//! start の手順 2c の照合から pasta の起動までの間の `network rm` は、#3529 の参照走査で閉じている(#3575)。start の最中は
+//! start の手順 2c の照合から pasta の起動までの間の `network rm` は参照走査で閉じている。start の最中は
 //! コンテナの状態記録と世代の一致する FCOPT1 が必ずあり、`network rm` は参照があれば(判定不能も含め)拒否する。2c の再照合は
 //! 状態ストアや文書の外部要因による消失・手作業の削除に対する多層防御である。2c は BundleLock・ID ロック・状態ストアの
 //! `@lock` のどれも持たずに net の全体の共有ロックを取る(`network-wiring.md` D10「ロックの取得箇所の棚卸し」)。
@@ -65,7 +63,7 @@ pub fn check_pasta_definition(
     classify(store.get(name))
 }
 
-/// [`check_pasta_definition`] の、全体のロックを保持したまま照合する版(NET-6・NET-9・CLI-1・REPAIR-5・#3550)。
+/// [`check_pasta_definition`] の、全体のロックを保持したまま照合する版(NET-6・NET-9・CLI-1・REPAIR-5)。
 ///
 /// CLI の `create` が、定義の照合から状態記録の作成までの間 `network rm` を待たせるために使う。`guard` の
 /// ロックは呼び出し側が保持し続ける(本関数はロックを取り直さない。取り直すと排他の待ちと自己デッドロックしうる)。
@@ -125,7 +123,7 @@ mod tests {
         check_pasta_definition(root, &nn(name), Duration::from_secs(1), None)
     }
 
-    /// NET-6・CLI-1(#3329): pasta の定義は `Ok`、無い・状態ルートが無いは `Missing`(何も作らない)。
+    /// NET-6・CLI-1: pasta の定義は `Ok`、無い・状態ルートが無いは `Missing`(何も作らない)。
     #[test]
     fn net6_3329_pasta_definition_ok_and_missing() {
         let t = Tmp::new("ok");
@@ -143,7 +141,7 @@ mod tests {
         assert_eq!(check(&t.0, "web"), Err(DefinitionCheck::Missing));
     }
 
-    /// NET-6・NET-9・CLI-1・REPAIR-5(#3550): ロック保持版も同じ分類(Pasta は `Ok`・無いは `Missing`・bridge は `NotPasta`)。
+    /// NET-6・NET-9・CLI-1・REPAIR-5: ロック保持版も同じ分類(Pasta は `Ok`・無いは `Missing`・bridge は `NotPasta`)。
     #[test]
     fn net6_net9_3550_locked_check_classifies_like_unlocked() {
         let t = Tmp::new("locked");
@@ -165,7 +163,7 @@ mod tests {
         );
     }
 
-    /// NET-6(#3329): bridge の定義は `NotPasta`。
+    /// NET-6: bridge の定義は `NotPasta`。
     #[test]
     fn net6_3329_bridge_definition_is_not_pasta() {
         let t = Tmp::new("bridge");
@@ -177,7 +175,7 @@ mod tests {
         assert_eq!(check(&t.0, "br"), Err(DefinitionCheck::NotPasta));
     }
 
-    /// REPAIR-5(#3329): 排他ロックが握られていれば期限内に `Store(Timeout)` で戻る。
+    /// REPAIR-5: 排他ロックが握られていれば期限内に `Store(Timeout)` で戻る。
     #[test]
     fn repair5_3329_lock_contention_times_out_within_deadline() {
         let t = Tmp::new("lock");

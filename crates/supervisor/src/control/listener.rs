@@ -1,4 +1,4 @@
-//! 制御チャネルの listen ソケットの作成・検証・削除（Linux。SUP-1・SEC-1・PLUG-12 と同じ考え方・#2058）。
+//! 制御チャネルの listen ソケットの作成・検証・削除（Linux。SUP-1・SEC-1・PLUG-12 と同じ考え方）。
 //!
 //! 置き場所は `<state_root>/<id>/supervisor.sock`（[`CONTROL_SOCKET_NAME`]）。`<id>/` は core の `StateStore` が
 //! 0700・所有者 = 実効 uid で作るディレクトリで、ソケットはその中の 0600 のファイルにする。

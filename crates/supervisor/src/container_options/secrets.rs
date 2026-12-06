@@ -1,13 +1,10 @@
-//! secrets / configs の指定モデル（SUP-12・TASK-169.4.2・#1473・MS-9）。
-//!
-//! # 役割と呼び出し文脈
+//! secrets / configs の指定モデル（SUP-12・TASK-169.4.2・MS-9）。
 //!
 //! CLI（TASK-79）や stack（TOML）が渡す Docker 互換の指定（名前・内容の出所・マウント先・モード）を検証して
 //! 保持し、[`ContainerOptions::injected_files`](super::ContainerOptions::injected_files) が core の
 //! [`InjectedFileSet`]（検証済みの仕様型）へ変換する。実注入は core の `exec::inject_files` が
-//! 「`mount_tmpfs` の後・`pivot_root` の前」で行う（親ディレクトリごとの専用 tmpfs へ書き込み、read-only に
-//! する）。supervisor → core の一方向依存）。OS 非依存の純粋な解析・読み取りのみで、`cfg` 分岐も
-//! `unsafe` も持たない。
+//! 「`mount_tmpfs` の後・`pivot_root` の前」で行う（親ディレクトリごとの専用 tmpfs へ書き込み、read-only にする）。
+//! supervisor → core の一方向依存で、OS 非依存の純粋な解析・読み取りのみ（`cfg` 分岐も `unsafe` も持たない）。
 //!
 //! # 文法
 //!
@@ -16,9 +13,8 @@
 //!   ファイルは secrets が `/run/secrets/<name>`、configs が `/run/configs/<name>`（相対指定は既定
 //!   ディレクトリ配下として扱う）。`mode=` は 8 進数字のみ（`0777` 以下）で、未指定は `0444`
 //! - 内容の出所は [`InjectedSource`]: ホスト上のファイル（`File`）か、呼び出し側が組み立てた内容（`Inline`）。
-//!   ホストファイルは通常ファイルのみ・上限 `INJECTED_FILE_MAX_BYTES`・FIFO でブロックしない
-//!   （`EnvFile::read` と同じ手順。REPAIR-5）。読み取りは [`ContainerOptions::injected_files`](super::ContainerOptions::injected_files) の消費時点で行い、
-//!   指定モデルは出所のパスだけを保持する
+//!   ホストファイルは通常ファイルのみ・上限 `INJECTED_FILE_MAX_BYTES`・FIFO でブロックしない（`EnvFile::read` と同じ手順。REPAIR-5）。
+//!   読み取りは [`ContainerOptions::injected_files`](super::ContainerOptions::injected_files) の消費時点で行い、指定モデルは出所のパスだけを保持する
 //!
 //! # 契約
 //!
@@ -251,7 +247,7 @@ fn read_host_file(path: &Path) -> Result<InjectedContent, TraitError> {
         return Err(invalid("secret or config source must be a regular file"));
     }
     // 内容はユーザー空間のバッファに載せず、core が封印 memfd へ `sendfile` で置く(範囲写像の ID 写像 holder が
-    // 継承するメモリへ secret を残さない。Linux。#2628・CORE-6・SEC-5)。上限は core が検証する。
+    // 継承するメモリへ secret を残さない。Linux。CORE-6・SEC-5)。上限は core が検証する。
     InjectedContent::from_file(&file)
 }
 
@@ -483,7 +479,7 @@ mod tests {
             dest_mode(&ok),
             ("/run/secrets/s".to_owned(), 0o444, SENTINEL.len())
         );
-        // #2628: ホストファイルの内容は呼び出し元のメモリに載せない(Linux は封印 memfd。非 Linux は holder が無い)。
+        // ホストファイルの内容は呼び出し元のメモリに載せない(Linux は封印 memfd。非 Linux は holder が無い)。
         let spec = ok.to_core_spec().expect("spec");
         assert_eq!(spec.content().len(), SENTINEL.len());
         assert_eq!(

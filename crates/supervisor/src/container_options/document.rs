@@ -1,62 +1,39 @@
-//! 起動オプション文書(`FCOPT1`)の符号化と復号(SUP-12・CLI-1・SEC-1・REPAIR-2・#2713)。
+//! 起動オプション文書(`FCOPT1`)の符号化と復号(SUP-12・CLI-1・SEC-1・REPAIR-2)。
 //!
-//! # 役割と呼び出し文脈
-//!
-//! CLI の `create` が検証した `--ulimit`・`--env`(`--env-file` の展開後)・`--ipc`・`--shm-size`・`--tmpfs`・`--cap-drop` を、
-//! 状態ルート配下の 0600 のファイル([`store`](super::store))経由で supervisor の `start` へ渡すためのバイト列の形。
-//! argv・環境変数・継承 fd は supervisor の起動契約([`crate::start_contract`])で使えず(入口と特権ランチャーが
-//! fd 3 以降を閉じ、env を契約に含めない)、制御チャネルは launch の後に作られるため間に合わない。このため
-//! ディスク上の私的な文書を `start_entry` の手順 2c が読み、[`ContainerOptionsDocument::to_container_options`] の
-//! 結果を `ProductionStartDeps::with_container_options` へ渡す。label は文書に載せない(create 時に core の状態記録へ
-//! 直接書く)。secrets / configs も載せない(ホストのパスを特権の supervisor が読むと confused deputy になるため、
-//! 別の設計が要る。REPAIR-3)。
-//!
-//! # 形式
+//! CLI の `create` が検証したオプションを、状態ルート配下の 0600 のファイル([`store`](super::store))経由で `start` へ渡す形。
+//! argv・環境変数・継承 fd は起動契約([`crate::start_contract`])で使えず、制御チャネルは launch の後に作られるため間に合わない。
+//! `start_entry` の手順 2c が読み、[`ContainerOptionsDocument::to_container_options`] の結果を `ProductionStartDeps::with_container_options` へ渡す。
+//! label は載せない(create 時に core の状態記録へ直接書く)。secrets / configs も載せない(ホストのパスを特権の supervisor が読むと
+//! confused deputy になるため、別の設計が要る。REPAIR-3)。
 //!
 //! ```text
 //! FCOPT1\n
 //! <kind> <len>\n<len バイトの UTF-8>\n     (繰り返し)
 //! ```
 //!
-//! `kind` は閉じた語彙 `ulimit`・`env`・`ipc`・`shm-size`・`tmpfs`・`cap-drop`・`cap-add`・`read-only`・`network`・`add-host`・`dns`・`pasta`・`publish`・`health-cmd`・`health-interval`・`health-timeout`・`health-start-period`・`health-retries`(+ 作成世代の `gen`)。`len` は 10 進(先頭 0 と `+` は不可)。
-//! 中身は Docker 構文の生の文字列で、復号のたびに既存のパーサ([`Ulimit::parse`] 等)へ通し直す(未信頼の入力として
-//! 検証する。値の改行を許すため、行区切りではなく長さ接頭辞にする)。符号化と復号を同じ型に置き、壊れた文書を
-//! 作れないようにする(REPAIR-2)。
+//! `kind` は閉じた語彙 `ulimit`・`env`・`ipc`・`shm-size`・`tmpfs`・`cap-drop`・`cap-add`・`read-only`・`network`・`add-host`・`dns`・`pasta`・
+//! `publish`・`health-cmd`・`health-interval`・`health-timeout`・`health-start-period`・`health-retries`(+ 作成世代の `gen`)。
+//! `len` は 10 進(先頭 0 と `+` は不可)。中身は Docker 構文の生の文字列で、復号のたびに既存のパーサ([`Ulimit::parse`] 等)へ通し直す
+//! (未信頼の入力。値の改行を許すため長さ接頭辞にする)。符号化と復号を同じ型に置き、壊れた文書を作れないようにする(REPAIR-2)。
+//! kind を足しても版は上げない(未知の kind は旧 supervisor が拒否する。fail-closed)。
 //!
-//! `cap-drop` は #2775(CLI-1・SEC-1)で足した kind で、版(`FCOPT1`)は上げない。CLI と supervisor は同じディレクトリから
-//! 配布され、未知の kind は旧 supervisor が拒否する(fail-closed)ため、版を上げる利点が無い。
-//! `cap-add` も #4794(CLI-1・SEC-1)で足した kind で、版は同じ理由で上げない。名前の上限は `cap-drop` と同じで、
-//! 復号のたびに `cap-drop` と組で core の `resolve_add_drop` に通し直す(既定外・`ALL` は `PermissionDenied`、
-//! 同名・未知名は `InvalidArgument`)。
-//! `read-only` も #2828(CLI-1・SUP-12)で足した kind で、本体は固定値 `true` だけを受ける(`false` や空は拒否。
-//! `--read-only` は狭める方向だけで、書き込み可能へ戻す表現を持たない)。重複は拒否する。版は同じ理由で上げない。
+//! - `cap-add`(CLI-1・SEC-1): 名前の上限は `cap-drop` と同じ。復号のたびに `cap-drop` と組で `resolve_add_drop` に通す
+//!   (既定外・`ALL` は `PermissionDenied`、同名・未知名は `InvalidArgument`)。
+//! - `read-only`(CLI-1・SUP-12): 本体は固定値 `true` だけ(`false` や空・重複は拒否。`--read-only` は狭める方向だけ)。
+//! - `network`・`add-host`・`dns`(NET-6・NET-12・D4): `network` は 1 レコード(64 バイト以下)、`add-host` は 256 件以下(1 件 299 バイト以下)、
+//!   `dns` は 32 件以下(1 件 45 バイト以下)。復号のたびに net のパーサで再検証し、`network` が無ければ `LaunchNetworkMode::FromConfig`。
+//! - `pasta`(NET-9・PLUG-11・rootless-network.md 12.4): 本文 4096 バイト以下・重複は拒否。ユーザー定義名の `network` のときだけ置ける(違えば `InvalidArgument`)。
+//!   復号は形だけ検証し、バイナリの再検証は [`super::pasta::reverify_recorded_pasta`] が起動の直前に行う(監査の記録は start の入口が行う)。
+//!   rootful・非 Linux は CLI が `UNIMPLEMENTED` で書かない。
+//! - `publish`(NET-9・NET-3): `-p` / `--publish` の生の文字列(`[<ipv4>:]<host>:<container>[/tcp|udp]`)を 1 件 64 バイト以下・`MAX_PORT_PUBLISHES` 件以下で持ち、
+//!   復号のたびに net の `PastaPortForwards::parse_all` で検証し直す。ユーザー定義名の `network` と組でなければ拒否する(rootless の pasta のみ。D13)。
+//! - `health-*`(SUP-4・TASK-161): `health-cmd` は argv の 1 要素ずつの繰り返し(`MAX_COMMAND_ARGS` 件以下・合計 `MAX_COMMAND_BYTES` 以下)、
+//!   `health-interval`・`health-timeout`・`health-start-period` は Docker 構文の時間文字列、`health-retries` は 10 進の整数文字列で、それぞれ 1 件まで。
+//!   復号のたびに `HealthcheckDefinition::parse` と `HealthcheckSchedule::from_definition` に通し直し、`health-cmd` が無い文書と
+//!   timeout が 60 秒を超える定義は拒否する。CLI の `create` が書く処理は後続(未実装。書き手が無い間は本番の経路は動かない。REPAIR-3)。
 //!
-//! `network`・`add-host`・`dns` は #3065(NET-6・NET-12・network-wiring.md D4)で足した kind で、版は上げない(同じ理由)。
-//! `network` は 1 レコード(64 バイト以下)、`add-host` は 256 件以下(1 件 299 バイト以下)、`dns` は 32 件以下
-//! (1 件 45 バイト以下)。復号のたびに net のパーサで再検証し([`NetworkOptions`])、`network` が無ければ
-//! core の `LaunchNetworkMode::FromConfig`(従来の挙動)になる。CLI が書く処理と既定の `none` は #1873(PR #3322)で実装済み。
-//!
-//! `pasta` は #3199(NET-9・CLI-1・PLUG-11・SUP-12・rootless-network.md 12.4)で足した kind で、版は上げない(同じ理由)。
-//! 作成時に検証した pasta の実体の記録(net の `PastaRecord` の本文。4096 バイト以下・重複は拒否)で、`network` が
-//! ユーザー定義名のときだけ置ける(違えば `InvalidArgument`)。復号では本文の形だけを検証し(副作用なし)、バイナリの
-//! 再検証は [`super::pasta::reverify_recorded_pasta`] が起動の直前に行う(start 経路への結線は #1940 で実装済み。監査の記録は start の入口が行う。#3330 で実装済み)。
-//! CLI が書く処理は rootless のユーザー定義名の `--network` で有効(#3329)。rootful・非 Linux は作成前に `UNIMPLEMENTED` で書かれない。
-//! `publish` は #3200(NET-9・NET-3)で足した kind で、版は上げない(同じ理由)。`-p` / `--publish` の生の文字列
-//! (`[<ipv4>:]<host>:<container>[/tcp|udp]`)を 1 件 64 バイト以下・`MAX_PORT_PUBLISHES` 件以下で持ち、復号のたびに
-//! net の `PastaPortForwards::parse_all` で検証し直す。ユーザー定義名の `network` と組でなければ拒否する
-//! (rootless の pasta のみ。rootful は CLI が `UNIMPLEMENTED` にする。D13)。
-//!
-//! `health-*` は #2953(SUP-4・TASK-161)で足した kind で、版は上げない(同じ理由)。healthcheck の定義を持たせる:
-//! `health-cmd` は argv の 1 要素ずつの繰り返し(`MAX_COMMAND_ARGS` 件以下・合計 `MAX_COMMAND_BYTES` 以下)、
-//! `health-interval`・`health-timeout`・`health-start-period` は Docker 構文の時間文字列、`health-retries` は 10 進の整数文字列で、
-//! それぞれ 1 件まで。復号のたびに [`RawHealthcheck`] を組んで [`HealthcheckDefinition::parse`] と
-//! `HealthcheckSchedule::from_definition` に通し直す(timeout が 60 秒を超える定義はここで拒否する)。`health-cmd` が無く他の
-//! `health-*` だけがある文書は拒否する。CLI の `create` が書く処理は後続(未実装。書き手が無い間は本番の経路は動かない。REPAIR-3)。
-//!
-//! # 外部入力の扱い
-//!
-//! ファイル全体・レコード数・1 レコードの長さを、確保の前に上限と照合する。エラーは固定の英語文言で、値を含めない。
-//! `Debug` は env の値を伏せる(秘密情報を含み得る)。
+//! 外部入力として、ファイル全体・レコード数・1 レコードの長さを確保の前に上限と照合する。
+//! エラーは固定の英語文言で値を含めず、`Debug` は env の値を伏せる。
 
 use fandhe_container_core::capabilities::{
     MAX_DROP_NAME_BYTES, MAX_DROP_NAMES, parse_drop_list, resolve_add_drop,
@@ -93,7 +70,7 @@ const IPC_RECORD_MAX: usize = 32;
 const SHM_RECORD_MAX: usize = 64;
 const TMPFS_RECORD_MAX: usize = 4096;
 const CAP_DROP_RECORD_MAX: usize = MAX_DROP_NAME_BYTES;
-/// 作成世代の識別子の最大バイト数(#2713)。
+/// 作成世代の識別子の最大バイト数。
 pub const GENERATION_MAX: usize = 64;
 /// 作成世代の記録(`gen <len>\n<値>\n`)の最大バイト数(後から足す分を、全体の上限の検査で確保する)。
 const GENERATION_RECORD_RESERVE: usize = 4 + 1 + 2 + 1 + GENERATION_MAX + 1;
@@ -107,11 +84,11 @@ const ADD_HOST_RECORD_MAX: usize = MAX_ADD_HOST_LEN;
 const DNS_RECORD_MAX: usize = MAX_IP_TEXT_LEN;
 /// `pasta` の本文の最大バイト数(net の `PASTA_RECORD_MAX_BYTES`。4 KiB)。
 const PASTA_RECORD_MAX: usize = PASTA_RECORD_MAX_BYTES;
-/// `publish` 1 件の最大バイト数(net の `MAX_PORT_FORWARD_SPEC_LEN`。#3200)。
+/// `publish` 1 件の最大バイト数(net の `MAX_PORT_FORWARD_SPEC_LEN`)。
 const PUBLISH_RECORD_MAX: usize = MAX_PORT_FORWARD_SPEC_LEN;
 /// 見出し行(`<kind> <len>`)の最大バイト数(最長の kind `shm-size` と 10 進 7 桁に十分な余裕)。
 const HEADER_LINE_MAX: usize = 32;
-/// healthcheck の kind 群が文書に足す上限の余裕(argv 合計 + 1 要素ごとの見出し + 他の 4 kind)。#2953。
+/// healthcheck の kind 群が文書に足す上限の余裕(argv 合計 + 1 要素ごとの見出し + 他の 4 kind)。
 const HEALTH_DOC_RESERVE: usize = MAX_COMMAND_BYTES + 16 * 1024;
 /// `health-retries` の本文の最大バイト数(i64 の 10 進桁数に収まる)。
 const HEALTH_RETRIES_RECORD_MAX: usize = 20;
@@ -130,23 +107,23 @@ pub struct ContainerOptionsDocument {
     ipc: Option<String>,
     shm_size: Option<String>,
     tmpfs: Vec<String>,
-    /// `--cap-drop` の生の名前(構築時に core の `parse_drop_list` で検証済み。#2775)。
+    /// `--cap-drop` の生の名前(構築時に core の `parse_drop_list` で検証済み)。
     cap_drop: Vec<String>,
-    /// `--cap-add` の生の名前(構築時に `cap_drop` と組で core の `resolve_add_drop` で検証済み。#4794)。
+    /// `--cap-add` の生の名前(構築時に `cap_drop` と組で core の `resolve_add_drop` で検証済み)。
     cap_add: Vec<String>,
-    /// `--read-only`(true のとき `root.readonly` を実効的に true にする。#2828)。
+    /// `--read-only`(true のとき `root.readonly` を実効的に true にする)。
     read_only: bool,
-    /// `--network` の生の文字列(構築時に net のパーサで検証済み。NET-6・#3065)。
+    /// `--network` の生の文字列(構築時に net のパーサで検証済み。NET-6)。
     network: Option<String>,
-    /// `--add-host` の生の文字列(`<host>:<ip>`。検証済み。NET-12・#3065)。
+    /// `--add-host` の生の文字列(`<host>:<ip>`。検証済み。NET-12)。
     add_hosts: Vec<String>,
-    /// `--dns` の生の文字列(IP。検証済み。NET-12・#3065)。
+    /// `--dns` の生の文字列(IP。検証済み。NET-12)。
     dns: Vec<String>,
-    /// pasta の実体の記録の本文(net の `PastaRecord`。形は検証済み。`network` がユーザー定義名のときだけ。NET-9・#3199)。
+    /// pasta の実体の記録の本文(net の `PastaRecord`。形は検証済み。`network` がユーザー定義名のときだけ。NET-9)。
     pasta: Option<String>,
-    /// `--publish` の生の文字列(検証済み。NET-9・#3200)。
+    /// `--publish` の生の文字列(検証済み。NET-9)。
     publish: Vec<String>,
-    /// healthcheck の argv(1 要素ずつ。検証済み。SUP-4・#2953)。command の中身は `Debug` に出さない。
+    /// healthcheck の argv(1 要素ずつ。検証済み。SUP-4)。command の中身は `Debug` に出さない。
     health_cmd: Vec<String>,
     /// healthcheck の interval(生の時間文字列。検証済み)。
     health_interval: Option<String>,
@@ -156,7 +133,7 @@ pub struct ContainerOptionsDocument {
     health_start_period: Option<String>,
     /// healthcheck の retries(10 進の整数文字列。検証済み)。
     health_retries: Option<String>,
-    /// 作成世代の識別子(状態記録の annotations と照合する。別の世代の残骸を適用しないため。#2713)。
+    /// 作成世代の識別子(状態記録の annotations と照合する。別の世代の残骸を適用しないため)。
     generation: Option<String>,
 }
 
@@ -234,7 +211,7 @@ impl ContainerOptionsDocument {
         };
         doc.check_record_lengths()?;
         // 符号化後の文書全体(見出し・区切りを含む)が、supervisor の読み取りの上限に作成世代の記録の分を足しても
-        // 収まることを確かめる。create が書けても start の読み取りが拒否する文書を作らない(REPAIR-2・#2713)。
+        // 収まることを確かめる。create が書けても start の読み取りが拒否する文書を作らない(REPAIR-2)。
         if doc.encode().len() + GENERATION_RECORD_RESERVE > OPTIONS_DOC_MAX_BYTES {
             return Err(invalid("options document is too large"));
         }
@@ -259,7 +236,7 @@ impl ContainerOptionsDocument {
         Ok(())
     }
 
-    /// `--cap-drop` の名前を持たせる(CLI-1・SEC-1・#2775)。件数・1 件の長さの上限と名前の語彙を core の
+    /// `--cap-drop` の名前を持たせる(CLI-1・SEC-1)。件数・1 件の長さの上限と名前の語彙を core の
     /// `parse_drop_list` で検証する(復号でも同じ関門を通る)。文書全体の上限も再検査する。
     pub fn with_cap_drop(mut self, cap_drop: Vec<String>) -> Result<Self, TraitError> {
         if cap_drop.len() > MAX_DROP_NAMES {
@@ -277,7 +254,7 @@ impl ContainerOptionsDocument {
         Ok(self)
     }
 
-    /// `--cap-add` の名前を持たせる(CLI-1・SEC-1・#4794)。件数・1 件の長さは `cap-drop` と同じ上限で、
+    /// `--cap-add` の名前を持たせる(CLI-1・SEC-1)。件数・1 件の長さは `cap-drop` と同じ上限で、
     /// `cap_drop` との組を core の `resolve_add_drop` で検証する(エラーのコードと固定の文言は core のまま)。
     /// 文書全体の上限も再検査する。
     pub fn with_cap_add(mut self, cap_add: Vec<String>) -> Result<Self, TraitError> {
@@ -305,7 +282,7 @@ impl ContainerOptionsDocument {
             .map_err(|e| TraitError::new(e.code(), e.to_string()))
     }
 
-    /// `--read-only` を持たせる(CLI-1・SUP-12・#2828)。false は「指定なし」で、config の値に従う。
+    /// `--read-only` を持たせる(CLI-1・SUP-12)。false は「指定なし」で、config の値に従う。
     /// `read-only` の記録を足した後の文書全体の上限を、`new` / `with_cap_drop` と同じ基準(作成世代の記録の分を
     /// 含む)で再検査する。create が書けても start の読み取りが拒否する文書を作らない(REPAIR-2)。
     pub fn with_read_only(mut self, read_only: bool) -> Result<Self, TraitError> {
@@ -316,7 +293,7 @@ impl ContainerOptionsDocument {
         Ok(self)
     }
 
-    /// `--network`・`--add-host`・`--dns` を持たせる(NET-6・NET-12・SUP-12・#3065)。
+    /// `--network`・`--add-host`・`--dns` を持たせる(NET-6・NET-12・SUP-12)。
     ///
     /// 件数 → 1 件の長さ → net のパーサ(`NetworkOptions::parse`。復号でも同じ関門を通る)の順に検証し、
     /// 文書全体の上限を `with_cap_drop` と同じ基準で再検査する。
@@ -352,7 +329,7 @@ impl ContainerOptionsDocument {
         Ok(self)
     }
 
-    /// pasta の実体の記録の本文を持たせる(NET-9・SUP-12・#3199)。`with_network` の後に呼ぶ。
+    /// pasta の実体の記録の本文を持たせる(NET-9・SUP-12)。`with_network` の後に呼ぶ。
     ///
     /// 長さ → net の `PastaRecord::parse_body`(形のみ。副作用なし)→ `network` がユーザー定義名であることの順に
     /// 検証し、文書全体の上限を `with_cap_drop` と同じ基準で再検査する。
@@ -371,7 +348,7 @@ impl ContainerOptionsDocument {
         Ok(self)
     }
 
-    /// `-p` / `--publish` を持たせる(NET-9・NET-3・SUP-12・#3200)。
+    /// `-p` / `--publish` を持たせる(NET-9・NET-3・SUP-12)。
     ///
     /// `with_network` の後に呼ぶ(順序に依らず安全にするため、両方が保持済みの `network` と `publish` を
     /// `NetworkOptions::parse` で照合する)。件数 → 1 件の長さ → net のパーサの順に検証し、文書全体の上限を再検査する。
@@ -395,7 +372,7 @@ impl ContainerOptionsDocument {
         Ok(self)
     }
 
-    /// healthcheck の定義を持たせる(SUP-4・TASK-161・#2953)。`raw` の各項目は Docker 構文の生の文字列で、
+    /// healthcheck の定義を持たせる(SUP-4・TASK-161)。`raw` の各項目は Docker 構文の生の文字列で、
     /// [`HealthcheckDefinition::parse`] と `HealthcheckSchedule::from_definition` で検証する(復号でも同じ関門を通る)。
     /// 文書全体の上限も再検査する。
     pub fn with_healthcheck(self, raw: &RawHealthcheck) -> Result<Self, TraitError> {
@@ -486,7 +463,7 @@ impl ContainerOptionsDocument {
         &self.cap_add
     }
 
-    /// 作成世代の識別子を持たせる(英数字・`-`・`_` のみ、1〜[`GENERATION_MAX`] バイト。#2713)。
+    /// 作成世代の識別子を持たせる(英数字・`-`・`_` のみ、1〜[`GENERATION_MAX`] バイト)。
     ///
     /// CLI の create が、同じ値を状態記録の annotations(`store::GENERATION_ANNOTATION`)にも書く。supervisor は両者が
     /// 一致する文書だけを適用する(同じ ID の前のコンテナの残骸を、次のコンテナに適用しない。fail-closed)。
@@ -560,11 +537,11 @@ impl ContainerOptionsDocument {
         }
         let cap_drop =
             parse_drop_list(&self.cap_drop).map_err(|_| invalid("a cap-drop record is invalid"))?;
-        // add は drop との組を core で解き直してから、戻す集合だけを渡す(未信頼の入力。#4794)。
+        // add は drop との組を core で解き直してから、戻す集合だけを渡す(未信頼の入力)。
         self.check_cap_add()?;
         let cap_add =
             parse_drop_list(&self.cap_add).map_err(|_| invalid("a cap-add record is invalid"))?;
-        // network 系は復号のたびに net のパーサで再検証する(未信頼の入力。NET-6・NET-12・#3065)。
+        // network 系は復号のたびに net のパーサで再検証する(未信頼の入力。NET-6・NET-12)。
         let network = NetworkOptions::parse(
             self.network.as_deref(),
             &self.add_hosts,
@@ -815,7 +792,7 @@ impl ContainerOptionsDocument {
             }
         }
         // publish の規則(user-defined network が要る等)を `with_network` の Unimplemented より先に適用する
-        // (`NetworkOptions::parse` と CLI 経路と同じ順序。NET-9・#3200)。
+        // (`NetworkOptions::parse` と CLI 経路と同じ順序。NET-9)。
         NetworkOptions::parse(network.as_deref(), &add_hosts, &dns, &publish)?;
         let doc = Self::new(ulimits, env, ipc, shm_size, tmpfs)?
             .with_cap_drop(cap_drop)?
@@ -970,7 +947,7 @@ tmpfs 14\n/run:rw,noexec\n";
         assert_eq!(o.mounts().shm_size().map(|s| s.bytes()), Some(128 << 20));
     }
 
-    /// CLI-1・SEC-1(#2775): `cap-drop` は符号化の具体値・往復・変換後の集合が一致し、旧形式(kind なし)も読める。
+    /// CLI-1・SEC-1: `cap-drop` は符号化の具体値・往復・変換後の集合が一致し、旧形式(kind なし)も読める。
     #[test]
     fn cli1_cap_drop_record_round_trips_and_converts() {
         use fandhe_container_core::capabilities::{Capability, CapabilitySet};
@@ -1003,7 +980,7 @@ tmpfs 14\n/run:rw,noexec\n";
         );
     }
 
-    /// CLI-1・SUP-12(#2828): `with_read_only(true)` は記録を足した後の文書が上限(作成世代の記録の分を含む)に
+    /// CLI-1・SUP-12: `with_read_only(true)` は記録を足した後の文書が上限(作成世代の記録の分を含む)に
     /// ちょうど収まれば成功し、1 バイト超えれば固定文言で拒否する。
     #[test]
     fn sup12_options_document_read_only_checks_size_boundary() {
@@ -1029,7 +1006,7 @@ tmpfs 14\n/run:rw,noexec\n";
         assert_eq!(err.message(), "options document is too large");
     }
 
-    /// CLI-1・SEC-1(#2775): 未知名・空・長すぎる名前・件数超過を含む文書は復号・構築とも固定文言で拒否する。
+    /// CLI-1・SEC-1: 未知名・空・長すぎる名前・件数超過を含む文書は復号・構築とも固定文言で拒否する。
     #[test]
     fn cli1_cap_drop_record_rejects_invalid() {
         let bad = ContainerOptionsDocument::decode(b"FCOPT1\ncap-drop 9\nCAP_BOGUS\n")
@@ -1051,7 +1028,7 @@ tmpfs 14\n/run:rw,noexec\n";
         );
     }
 
-    /// CLI-1・SEC-1(#4794): `cap-add` は符号化の具体値・往復・変換後の集合が一致し、drop と組で解いた結果が
+    /// CLI-1・SEC-1: `cap-add` は符号化の具体値・往復・変換後の集合が一致し、drop と組で解いた結果が
     /// launch へ届く。
     #[test]
     fn cli1_sec1_4794_cap_add_record_round_trips_and_converts() {
@@ -1084,7 +1061,7 @@ tmpfs 14\n/run:rw,noexec\n";
         );
     }
 
-    /// CLI-1・SEC-1(#4794): 既定外・`ALL` の add は `PermissionDenied`、未知名・同名・上限超えは `InvalidArgument`。
+    /// CLI-1・SEC-1: 既定外・`ALL` の add は `PermissionDenied`、未知名・同名・上限超えは `InvalidArgument`。
     /// 復号(未信頼の入力)でも構築と同じく拒否し、`with_cap_drop` / `with_cap_add` の順に依らない。
     #[test]
     fn cli1_sec1_4794_cap_add_record_rejects_invalid() {
@@ -1148,7 +1125,7 @@ tmpfs 14\n/run:rw,noexec\n";
         );
     }
 
-    /// CLI-1・SUP-12(#2828): `read-only` は符号化の具体値・往復・変換後の `launch_options` が一致し、旧形式は false。
+    /// CLI-1・SUP-12: `read-only` は符号化の具体値・往復・変換後の `launch_options` が一致し、旧形式は false。
     /// 本体が `true` 以外・空・重複は固定文言で拒否する。
     #[test]
     fn sup12_options_document_read_only_round_trip() {
@@ -1292,7 +1269,7 @@ tmpfs 14\n/run:rw,noexec\n";
         assert!(text.contains("TOKEN"), "{text}");
     }
 
-    /// SUP-12・SEC-1(#2713): 作成世代は符号化・復号で保たれ、不正な値と重複は拒否する。
+    /// SUP-12・SEC-1: 作成世代は符号化・復号で保たれ、不正な値と重複は拒否する。
     #[test]
     fn sup12_options_document_generation_round_trip_and_rejects() {
         let d = doc().with_generation("abc-123_X".into()).expect("gen");
@@ -1323,7 +1300,7 @@ tmpfs 14\n/run:rw,noexec\n";
         )
     }
 
-    /// NET-6・NET-12(#3065): 符号化の具体値・往復。
+    /// NET-6・NET-12: 符号化の具体値・往復。
     #[test]
     fn net6_options_document_network_records_encode_exact_and_round_trip() {
         let d = net_doc(Some("none"), &["web:192.0.2.1"], &["127.0.0.1"]).expect("doc");
@@ -1336,7 +1313,7 @@ tmpfs 14\n/run:rw,noexec\n";
         assert_eq!(ContainerOptionsDocument::decode(&bytes).expect("decode"), d);
     }
 
-    /// NET-6(#3065): `network` が無い文書(空・旧形式)は `FromConfig` になる。
+    /// NET-6: `network` が無い文書(空・旧形式)は `FromConfig` になる。
     #[test]
     fn net6_options_document_without_network_is_from_config() {
         use fandhe_container_core::oci_runtime::LaunchNetworkMode;
@@ -1351,7 +1328,7 @@ tmpfs 14\n/run:rw,noexec\n";
         }
     }
 
-    /// NET-6(#3065): `host` / `none` は LaunchOptions のモードに届く。
+    /// NET-6: `host` / `none` は LaunchOptions のモードに届く。
     #[test]
     fn net6_options_document_modes_reach_launch_options() {
         use fandhe_container_core::oci_runtime::LaunchNetworkMode;
@@ -1371,7 +1348,7 @@ tmpfs 14\n/run:rw,noexec\n";
         );
     }
 
-    /// NET-12(#3065・A1): 件数と 1 レコードの長さの境界を具体値で照合する。
+    /// NET-12(A1): 件数と 1 レコードの長さの境界を具体値で照合する。
     #[test]
     fn net12_options_document_network_limits() {
         // add-host: 256 件は可、257 件は拒否(builder と復号)。
@@ -1461,14 +1438,14 @@ tmpfs 14\n/run:rw,noexec\n";
         assert_eq!(decode_err(&raw).message(), "an options record is too long");
     }
 
-    /// NET-6(#3065): `network` の重複は拒否する。
+    /// NET-6: `network` の重複は拒否する。
     #[test]
     fn net6_options_document_network_duplicate_rejected() {
         let e = decode_err(b"FCOPT1\nnetwork 4\nnone\nnetwork 4\nhost\n");
         assert_eq!(e.message(), "an options record is duplicated");
     }
 
-    /// NET-12(#3065): 復号は net のパーサで再検証し、不正な値を拒否する。
+    /// NET-12: 復号は net のパーサで再検証し、不正な値を拒否する。
     #[test]
     fn net12_options_document_network_invalid_rejected() {
         let cases: Vec<(&[u8], ErrorCode)> = vec![
@@ -1501,7 +1478,7 @@ tmpfs 14\n/run:rw,noexec\n";
             .with_pasta(Some(body.to_owned()))
     }
 
-    /// NET-9・SUP-12(#3199): `pasta` の符号化の具体値と往復。
+    /// NET-9・SUP-12: `pasta` の符号化の具体値と往復。
     #[test]
     fn sup12_net9_pasta_record_encode_exact_and_round_trip() {
         let d = pasta_doc("web", PASTA_BODY).expect("doc");
@@ -1523,7 +1500,7 @@ tmpfs 14\n/run:rw,noexec\n";
         );
     }
 
-    /// NET-9・SUP-12(#3199): 上限・重複・形の不正は固定文言で拒否する。
+    /// NET-9・SUP-12: 上限・重複・形の不正は固定文言で拒否する。
     #[test]
     fn sup12_net9_pasta_record_limits() {
         let long_path = format!("/{}", "a".repeat(3071));
@@ -1551,7 +1528,7 @@ tmpfs 14\n/run:rw,noexec\n";
         );
     }
 
-    /// NET-9・REPAIR-2(#3199): `pasta` を持つ文書の `network` を後から非ユーザー定義名へ変える呼び出しは、その場で拒否する。
+    /// NET-9・REPAIR-2: `pasta` を持つ文書の `network` を後から非ユーザー定義名へ変える呼び出しは、その場で拒否する。
     /// 構築に成功した文書は必ず復号できる(往復)。
     #[test]
     fn sup12_net9_pasta_then_network_change_is_rejected_and_round_trips() {
@@ -1593,7 +1570,7 @@ tmpfs 14\n/run:rw,noexec\n";
         );
     }
 
-    /// NET-9(#3199): `pasta` は `network` がユーザー定義名のときだけ置ける(復号でも同じ)。
+    /// NET-9: `pasta` は `network` がユーザー定義名のときだけ置ける(復号でも同じ)。
     #[test]
     fn sup12_net9_pasta_requires_named_network() {
         for network in ["none", "host"] {
@@ -1624,7 +1601,7 @@ tmpfs 14\n/run:rw,noexec\n";
             .with_publish(publish.iter().map(|s| (*s).to_owned()).collect())
     }
 
-    /// NET-9・NET-3(#3200): `publish` の符号化の具体値・往復・入力順の保持。
+    /// NET-9・NET-3: `publish` の符号化の具体値・往復・入力順の保持。
     #[test]
     fn net9_publish_round_trip() {
         let d = pub_doc(&["8080:80", "0.0.0.0:53:53/udp"]).expect("doc");
@@ -1641,7 +1618,7 @@ tmpfs 14\n/run:rw,noexec\n";
         assert_eq!(o.network().publish().len(), 2);
     }
 
-    /// NET-9(#3200): 1 件 64 バイト以下・件数上限。
+    /// NET-9: 1 件 64 バイト以下・件数上限。
     #[test]
     fn net9_publish_limits() {
         // 64 バイトちょうどの正しい指定は作れないので、長さの検査だけを見る(65 は長さで先に拒否)。
@@ -1667,7 +1644,7 @@ tmpfs 14\n/run:rw,noexec\n";
         assert_eq!(decode_err(&raw).message(), "too many options records");
     }
 
-    /// NET-9(#3200): ユーザー定義名の `network` が無い `publish` は、構築順に依らず拒否する。
+    /// NET-9: ユーザー定義名の `network` が無い `publish` は、構築順に依らず拒否する。
     #[test]
     fn net9_publish_requires_named_network() {
         let msg = "publish records require a user-defined network";
@@ -1691,7 +1668,7 @@ tmpfs 14\n/run:rw,noexec\n";
         );
     }
 
-    /// NET-9(#3200): 復号のたびに net のパーサで検証し直す(IPv6・ポート 0・重複・wildcard との重なり)。
+    /// NET-9: 復号のたびに net のパーサで検証し直す(IPv6・ポート 0・重複・wildcard との重なり)。
     #[test]
     fn net9_publish_revalidated_on_decode() {
         let head = b"FCOPT1\nnetwork 3\nweb\n";
@@ -1712,7 +1689,7 @@ tmpfs 14\n/run:rw,noexec\n";
         }
     }
 
-    /// NET-9(#3200): `container:` ネットワークと publish の組は、復号でも publish の規則(InvalidArgument)を先に返す。
+    /// NET-9: `container:` ネットワークと publish の組は、復号でも publish の規則(InvalidArgument)を先に返す。
     #[test]
     fn net9_decode_publish_rule_precedes_container_network() {
         let e = decode_err(b"FCOPT1\nnetwork 11\ncontainer:x\npublish 7\n8080:80\n");
@@ -1733,7 +1710,7 @@ tmpfs 14\n/run:rw,noexec\n";
         }
     }
 
-    /// SUP-4(#2953): `health-*` は符号化の具体値・往復・変換後の定義が一致し、旧文書(health 無し)も読める。
+    /// SUP-4: `health-*` は符号化の具体値・往復・変換後の定義が一致し、旧文書(health 無し)も読める。
     #[test]
     fn sup4_2953_health_records_encode_exact_round_trip_and_convert() {
         let d = ContainerOptionsDocument::default()
@@ -1766,7 +1743,7 @@ tmpfs 14\n/run:rw,noexec\n";
         assert!(!d.is_empty());
     }
 
-    /// SUP-4(#2953): `health-cmd` 無しの他 kind・重複・timeout 61s・不正な retries は拒否する。
+    /// SUP-4: `health-cmd` 無しの他 kind・重複・timeout 61s・不正な retries は拒否する。
     #[test]
     fn sup4_2953_health_records_rejections() {
         for raw in [
@@ -1783,7 +1760,7 @@ tmpfs 14\n/run:rw,noexec\n";
         }
     }
 
-    /// SUP-4(#2953): 最長の見出し(`health-start-period` + 7 桁)を受理し、argv の件数上限 +1 は拒否する。
+    /// SUP-4: 最長の見出し(`health-start-period` + 7 桁)を受理し、argv の件数上限 +1 は拒否する。
     #[test]
     fn sup4_2953_health_header_limit_and_arg_limit() {
         assert_eq!("health-start-period 9999999".len(), 27);
@@ -1808,7 +1785,7 @@ tmpfs 14\n/run:rw,noexec\n";
         assert_eq!(decode_err(&enc).code(), ErrorCode::InvalidArgument);
     }
 
-    /// SUP-4(#2953): `Debug` に command の中身を出さない。
+    /// SUP-4: `Debug` に command の中身を出さない。
     #[test]
     fn sup4_2953_health_debug_redacts_command() {
         let raw = RawHealthcheck {

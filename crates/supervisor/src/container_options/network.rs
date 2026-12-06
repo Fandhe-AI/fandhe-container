@@ -1,24 +1,20 @@
-//! 起動オプションの `network`・`add-host`・`dns` の検証済みモデル(NET-6・NET-12・SUP-12・#3065)。
-//!
-//! # 役割と呼び出し文脈
+//! 起動オプションの `network`・`add-host`・`dns` の検証済みモデル(NET-6・NET-12・SUP-12)。
 //!
 //! 起動オプション文書(`FCOPT1`。[`document`](super::document))の `network`・`add-host`・`dns` の生の文字列を、
 //! 復号のたびに net のパーサ(`parse_add_hosts`・`parse_ip_addr`・`NetworkName::new`・`ResolvConfPlan::for_mode`)で
 //! 再検証し、型で保持する(未信頼の入力として扱う。network-wiring.md の D4・D5)。
 //! `ContainerOptionsDocument::to_container_options` が [`NetworkOptions::parse`] を呼び、
 //! `ContainerOptions::launch_options` が [`NetworkOptions::launch_network_mode`] で core の `LaunchNetworkMode` へ写して
-//! `LaunchOptions::with_network` へ渡す(D7。config との突き合わせは core が行う)。
-//! 文書に `network` が無ければ `FromConfig`(従来の挙動)。
+//! `LaunchOptions::with_network` へ渡す(D7。config との突き合わせは core が行う)。文書に `network` が無ければ `FromConfig`。
 //!
-//! # 未実装の範囲(REPAIR-3)
+//! # 範囲と未実装の箇所(REPAIR-3)
 //!
 //! - ユーザー定義名(`Named`)は Linux で `LaunchNetworkMode::Attachable` へ写り、supervisor の `pasta_attach` が
-//!   holder と pasta を結線する(#1940)。CLI が `network <名前>` と `pasta` を FCOPT1 に書く入口は #3329 で実装済み(start の手順 2c が定義の存在を
-//!   `network_definition::check_pasta_definition` で照合し直す)。Linux 以外は
-//!   `Unimplemented`。`container:` 始まりは結線されておらず `Unimplemented`(rootful の参加指定は #3069・#3074)。
-//! - `publish`(`-p`)は検証済みの [`PastaPortForwards`] として保持し、`pasta_attach` が pasta の引数へ連結する(#1940。
-//!   NET-9・NET-3。#3200 で kind を足した)。
-//! - `add-host`・`dns` の hosts / resolv.conf への反映は start の手順 4b(`etc_files`。#1873・D9)。
+//!   holder と pasta を結線する。CLI が `network <名前>` と `pasta` を FCOPT1 に書き、start の手順 2c が定義の存在を
+//!   `network_definition::check_pasta_definition` で照合し直す。Linux 以外は `Unimplemented`。
+//!   `container:` 始まりは結線されておらず `Unimplemented`(rootful の参加指定は #3069・#3074)。
+//! - `publish`(`-p`)は検証済みの [`PastaPortForwards`] として保持し、`pasta_attach` が pasta の引数へ連結する(NET-9・NET-3)。
+//! - `add-host`・`dns` の hosts / resolv.conf への反映は start の手順 4b(`etc_files`。D9)。
 //!   種別の決定は [`NetworkOptions::etc_file_selection`]。ユーザー定義名(pasta 構成)は `--dns` の有無に依らず
 //!   resolv.conf を生成する(`--dns` が無ければ nameserver は [`PASTA_DEFAULT_NAMESERVER`]。D9・12.7)。
 //!
@@ -76,7 +72,7 @@ pub enum NetworkSelection {
     None,
     /// `host`(ホストの network namespace を共有する)。
     Host,
-    /// ユーザー定義名(検証済み。rootless の pasta 構成は #1940 で結線済み。rootful の参加指定は #3069・#3074)。
+    /// ユーザー定義名(検証済み。rootless の pasta 構成は結線済み。rootful の参加指定は #3069・#3074)。
     Named(NetworkName),
 }
 
@@ -119,7 +115,7 @@ impl NetworkOptions {
     /// 2. `add_hosts`: 全件を `parse_add_hosts` で検証
     /// 3. `dns`: 全件を `parse_ip_addr` で検証し、`none` / `host` では `ResolvConfPlan::for_mode` も通す
     /// 4. `publish`: 件数を確かめてから `PastaPortForwards::parse_all` で全件を検証し、ユーザー定義名の
-    ///    `network` が無い組(無指定・`none`・`host`・`container:`)は拒否する(#3200・NET-9)
+    ///    `network` が無い組(無指定・`none`・`host`・`container:`)は拒否する(NET-9)
     /// 5. `network` が無いのに `add_hosts` / `dns` がある不整合は拒否する(CLI は必ず `network` を書くため、
     ///    この形は改ざんか不整合でしか生じない。fail-closed)
     pub fn parse(
@@ -218,14 +214,14 @@ impl NetworkOptions {
     }
 
     /// core の `LaunchNetworkMode` へ写す(D7)。指定なしは `FromConfig`、`none` は `Loopback`(実体の CLONE_NEWNET と
-    /// `lo` の up は #3064 で実装済み)、`host` は `Host`、ユーザー定義名は Linux で `Attachable`(rootless の pasta 構成。#1940)、
+    /// `lo` の up も実装済み)、`host` は `Host`、ユーザー定義名は Linux で `Attachable`(rootless の pasta 構成)、
     /// それ以外の OS では `Unimplemented`。
     pub fn launch_network_mode(&self) -> Result<LaunchNetworkMode, TraitError> {
         match &self.selection {
             None => Ok(LaunchNetworkMode::FromConfig),
             Some(NetworkSelection::None) => Ok(LaunchNetworkMode::Loopback),
             Some(NetworkSelection::Host) => Ok(LaunchNetworkMode::Host),
-            // rootless の pasta 構成(exec 前の同期点で netns と user namespace の fd を supervisor へ渡す。#1940)。
+            // rootless の pasta 構成(exec 前の同期点で netns と user namespace の fd を supervisor へ渡す)。
             // Linux 以外にはこの経路が無い(挙動の差は固定の文言で示す。CLI-1)。
             // `--add-host` / `--dns` は手順 4b の hosts / resolv.conf の生成で反映する(`etc_file_selection`)。
             #[cfg(target_os = "linux")]
@@ -238,7 +234,7 @@ impl NetworkOptions {
         }
     }
 
-    /// `/etc/hosts`・`/etc/resolv.conf` を生成して載せる種別(#1873・NET-12・D9)。
+    /// `/etc/hosts`・`/etc/resolv.conf` を生成して載せる種別(NET-12・D9)。
     ///
     /// `none` / `host` で `--add-host` があれば hosts、`--dns` があれば resolv.conf。ユーザー定義名(pasta 構成)は
     /// `--add-host` があれば hosts、resolv.conf は `--dns` の有無に依らず常に生成する(pasta の `--dns-forward` だけでは
@@ -276,7 +272,7 @@ impl NetworkOptions {
         &self.dns
     }
 
-    /// 検証済みの `-p` / `--publish`(pasta の引数への変換は `PastaPortForwards::pasta_args`。`pasta_attach` が連結する（#1940 で実装済み）)。
+    /// 検証済みの `-p` / `--publish`(pasta の引数への変換は `PastaPortForwards::pasta_args`。`pasta_attach` が連結する)。
     pub fn publish(&self) -> &PastaPortForwards {
         &self.publish
     }
@@ -325,7 +321,7 @@ mod tests {
     const INV: Option<ErrorCode> = Some(ErrorCode::InvalidArgument);
     const UNI: Option<ErrorCode> = Some(ErrorCode::Unimplemented);
 
-    /// NET-12・#1873: 生成する種別の判定表(none / host のみ。hosts は add-host、resolv.conf は dns)。
+    /// NET-12: 生成する種別の判定表(none / host のみ。hosts は add-host、resolv.conf は dns)。
     #[test]
     fn net12_etc_file_selection_table() {
         let sel = |n: Option<&str>, h: &[&str], d: &[&str]| {
@@ -432,7 +428,7 @@ mod tests {
         assert_eq!(mode(None).expect("m"), LaunchNetworkMode::FromConfig);
         assert_eq!(mode(Some("none")).expect("m"), LaunchNetworkMode::Loopback);
         assert_eq!(mode(Some("host")).expect("m"), LaunchNetworkMode::Host);
-        // ユーザー定義名は Linux で Attachable(#1940)、それ以外の OS では Unimplemented。
+        // ユーザー定義名は Linux で Attachable、それ以外の OS では Unimplemented。
         #[cfg(target_os = "linux")]
         assert_eq!(
             mode(Some("web")).expect("named"),
@@ -514,7 +510,7 @@ mod tests {
         assert_eq!(m(NetErrorCode::Timeout), ErrorCode::Internal);
     }
 
-    /// NET-9・#3200: `publish` はユーザー定義名の `network` と組のときだけ受ける。
+    /// NET-9: `publish` はユーザー定義名の `network` と組のときだけ受ける。
     #[test]
     fn net9_publish_decision_table() {
         let o = pp(Some("web"), &["8080:80", "0.0.0.0:53:53/udp"]).expect("named");
@@ -545,7 +541,7 @@ mod tests {
         assert!(pp(Some("host"), &[]).is_ok());
     }
 
-    /// NET-9・#3200: 不正な指定と件数超過は net の固定文言のまま拒否する。
+    /// NET-9: 不正な指定と件数超過は net の固定文言のまま拒否する。
     #[test]
     fn net9_publish_invalid_and_count_limit() {
         for bad in ["[::1]:80:80", "0:80", "1-2:80", "80:80/sctp", ""] {

@@ -1,12 +1,11 @@
-//! 起動オプション文書の置き場と読み書き(SUP-12・CLI-1・SEC-1・REPAIR-5・#2713)。
-//!
-//! # 役割と呼び出し文脈
+//! 起動オプション文書の置き場と読み書き(SUP-12・CLI-1・SEC-1・REPAIR-5)。
 //!
 //! 文書の形は [`document`](super::document)。置き場所は `<state_root>/@container-options/<id>`(ディレクトリは
 //! 0700、ファイルは 0600)で、`--root` と `<id>` だけから導く(supervisor の起動契約・`start_client`・ランチャーは
 //! 変えない)。書くのは CLI の `create`、読むのは supervisor の `start`(`start_entry` の手順 2c)、消すのは CLI の
-//! `delete` と、状態の記録が無い ID の残骸を掃除する plugin-cri の `create` / `delete`(#2760)。ファイルが無ければ既定値で動く(plugin-cri や従来のコンテナは書かない)。ファイルがあって壊れている・
-//! 権限が不正なら fail-closed で拒否する。
+//! `delete` と、状態の記録が無い ID の残骸を掃除する plugin-cri の `create` / `delete`。
+//! ファイルが無ければ既定値で動く(文書を書かない plugin-cri 等)。ファイルがあって壊れている・権限が不正なら fail-closed で拒否する。
+//! Linux 以外では `Unimplemented` で拒否する(CLI の create は Linux のローカル実行のみ)。
 //!
 //! # 外部入力の扱い
 //!
@@ -19,12 +18,11 @@
 //!
 //! # 残余(REPAIR-3)
 //!
-//! 同じ ID の `create` と `delete` は ID 単位のロック(`@container-options/@locks/<id>`。ID 名をそのまま使い、接頭辞でファイル名の上限を狭めない。[`acquire_lock`])で直列化する
-//! (並行 create で成功した側の文書を消さない)。plugin-cri は文書を書かないが、create の前に状態の記録が無い ID の
-//! 残骸を、delete の後に記録の無くなった ID の文書を、ロックの下で掃除する([`remove_stale_bounded`]。#2760)。
-//! 掃除に失敗しても、文書は作成世代(`gen` レコード)を持ち、状態記録の annotations([`GENERATION_ANNOTATION`])と
-//! 一致しない文書は採用しない([`select_document`]。#2713・SEC-1)ので安全側に倒れる。
-//! Linux 以外では `Unimplemented` で拒否する(CLI の create は Linux のローカル実行のみ)。
+//! 同じ ID の `create` と `delete` は ID 単位のロック(`@container-options/@locks/<id>`。ID 名をそのまま使い、
+//! 接頭辞でファイル名の上限を狭めない。[`acquire_lock`])で直列化する(並行 create で成功した側の文書を消さない)。
+//! plugin-cri は文書を書かないが、create の前に状態の記録が無い ID の残骸を、delete の後に記録の無くなった ID の文書を、
+//! ロックの下で掃除する([`remove_stale_bounded`])。掃除に失敗しても、文書は作成世代(`gen` レコード)を持ち、
+//! 状態記録の annotations([`GENERATION_ANNOTATION`])と一致しない文書は採用しない([`select_document`]。SEC-1)ので安全側に倒れる。
 
 use std::path::{Path, PathBuf};
 
@@ -117,7 +115,7 @@ mod imp {
     /// `<root>/@container-options/@locks/` を用意する(文書ディレクトリと同じ検査)。
     ///
     /// ロックファイルは ID 名そのままで置く。接頭辞を付けると `ContainerId` の長さ上限(255 バイト)を狭めてしまうため、
-    /// 文書とは別のディレクトリに分ける(SUP-12・#2713)。
+    /// 文書とは別のディレクトリに分ける(SUP-12)。
     fn ensure_lock_dir(root: &Path, uid: u32) -> Result<PathBuf, TraitError> {
         let base = ensure_dir(root, uid)?;
         let dir = base.join(LOCKS_DIR_NAME);
@@ -176,10 +174,11 @@ mod imp {
     }
 
     /// ID 単位の排他ロック(`<dir>/@locks/<id>`)。
-    /// drop で明示 unlock して閉じる(fork 子・spawn の複製 fd が残っても外れる。#4517)。ロックファイルは [`OptionsLock::remove_lock_file`] で消す(消さなければ残る)。
+    /// drop で明示 unlock して閉じる(fork 子・spawn の複製 fd が残っても外れる)。
+    /// ロックファイルは [`OptionsLock::remove_lock_file`] で消す(消さなければ残る)。
     #[derive(Debug)]
     pub struct OptionsLock {
-        /// 保持するだけ(drop で `File::unlock` してから閉じる。OCI-5・REPAIR-5・#4517)。
+        /// 保持するだけ(drop で `File::unlock` してから閉じる。OCI-5・REPAIR-5)。
         _file: ExplicitUnlockFile,
         path: PathBuf,
     }
@@ -191,7 +190,7 @@ mod imp {
             let _ = std::fs::remove_file(&self.path);
         }
 
-        /// 試験用: 同じ OFD を指す複製 fd(fork した子が持つ fd の代役。#4517)。
+        /// 試験用: 同じ OFD を指す複製 fd(fork した子が持つ fd の代役)。
         #[cfg(test)]
         pub(super) fn lock_file_clone_for_test(&self) -> File {
             self._file.clone_file_for_test()
@@ -226,7 +225,7 @@ mod imp {
                 .map_err(io_failed)?;
             match file.try_lock() {
                 Ok(()) => {
-                    // 取得直後に包む。以後どの経路で落ちても drop が明示 unlock する(#4517)。
+                    // 取得直後に包む。以後どの経路で落ちても drop が明示 unlock する。
                     let lock = ExplicitUnlockFile::new(file);
                     let current = std::fs::symlink_metadata(&path).ok();
                     let held = lock
@@ -398,19 +397,19 @@ mod imp {
 pub use imp::{OptionsLock, acquire_lock, new_generation, read, remove, remove_if_same, write_new};
 
 /// 起動オプション文書の削除（ロック取得を含む）を作業スレッドで待つ上限(REPAIR-5)。CLI の delete と plugin-cri の
-/// create / delete が共有する唯一の定義(#2760)。
+/// create / delete が共有する唯一の定義。
 pub const OPTIONS_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// ID 単位のロックの取得を待つ上限(`OPTIONS_REMOVE_TIMEOUT` より短くする)。
 pub const OPTIONS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// 状態の記録が無い ID の文書(残骸)を、ID 単位のロックの下で `guard` を確かめてから消す(期限つき。#2760・SUP-12・REPAIR-5)。
+/// 状態の記録が無い ID の文書(残骸)を、ID 単位のロックの下で `guard` を確かめてから消す(期限つき。SUP-12・REPAIR-5)。
 ///
 /// 呼び出し元: CLI の `delete` 後の掃除(`remove_container_options`)と、plugin-cri の `create` の前・`delete` の後の掃除。
 /// ロック取得・`guard` の評価・削除は作業スレッドで `timeout` まで待つ。`guard` はロック保持中に評価され、`false`
 /// (状態に記録がある = 作り直された新しいインスタンスの文書かもしれない)なら何も消さず `Ok`。期限切れは `Timeout`
 /// (作業スレッドは残り得るが、guard はロック保持中に評価されるので後から新しい文書を消すことはない)。
-/// 作業枠が満杯で何も実行しなかったときは `ResourceExhausted`(待たない。#2894)。
+/// 作業枠が満杯で何も実行しなかったときは `ResourceExhausted`(待たない)。
 /// Linux 以外では `Unimplemented`(文書を書く経路が無いため、呼び出し側は対象外として扱う)。
 pub fn remove_stale_bounded(
     root: &Path,
@@ -459,7 +458,7 @@ pub fn remove_stale_bounded(
     )
     .unwrap_or_else(|failure| {
         use crate::supervisor_log::BoundedFailure;
-        // 枠の満杯は何も実行していないので、期限切れ（`Timeout`）と区別する（#2894・ERR-1）。
+        // 枠の満杯は何も実行していないので、期限切れ（`Timeout`）と区別する（ERR-1）。
         Err(match failure {
             BoundedFailure::Busy => err(
                 ErrorCode::ResourceExhausted,
@@ -473,13 +472,13 @@ pub fn remove_stale_bounded(
     })
 }
 
-/// 作成世代の識別子を載せる状態記録の annotations のキー(#2713・SEC-1)。
+/// 作成世代の識別子を載せる状態記録の annotations のキー(SEC-1)。
 ///
 /// CLI の create が文書(`gen` レコード)と状態記録の両方へ同じ値を書く。非秘密の識別子で、利用者の label とは
 /// 名前空間で分ける。
 pub const GENERATION_ANNOTATION: &str = "io.fandhe.container.options-generation";
 
-/// 読んだ文書を、状態記録が持つ作成世代と照合して採否を決める(純関数。SUP-12・SEC-1・#2713)。
+/// 読んだ文書を、状態記録が持つ作成世代と照合して採否を決める(純関数。SUP-12・SEC-1)。
 ///
 /// - 文書あり・世代が記録と一致: 採用する
 /// - 文書あり・記録が世代を持たない: 前のコンテナ(同じ ID の前の世代・plugin-cri 経由で作られた記録)の残骸なので
@@ -512,7 +511,7 @@ pub fn select_document(
     }
 }
 
-/// 状態記録と照合した、launch 時の env 上書き(`KEY=VALUE`)を返す。無い・別世代の文書なら空(#2713・SUP-12)。
+/// 状態記録と照合した、launch 時の env 上書き(`KEY=VALUE`)を返す。無い・別世代の文書なら空(SUP-12)。
 ///
 /// exec(healthcheck を含む)が launch と同じ env を使うための入口(`exec::run_command_with_pidfd_env` の
 /// `launch_env`)。文書の I/O は止まりうるため、呼び出し側は期限つきの作業スレッドで包む(REPAIR-5)。
@@ -647,7 +646,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// OCI-5・REPAIR-5(#4517): 複製 fd が残っていても `OptionsLock` の drop で明示 unlock され、同じ ID を取り直せる。
+    /// OCI-5・REPAIR-5: 複製 fd が残っていても `OptionsLock` の drop で明示 unlock され、同じ ID を取り直せる。
     /// 陽性対照の包まない `File` は close だけでは外れない。
     #[test]
     fn oci5_repair5_4517_options_lock_drop_releases_despite_duplicate_fd() {
@@ -698,7 +697,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// SUP-12・#2713: 255 バイトの ID でも、ロックの接頭辞に狭められず create の準備(ロック・書き込み)が通る。
+    /// SUP-12: 255 バイトの ID でも、ロックの接頭辞に狭められず create の準備(ロック・書き込み)が通る。
     #[test]
     fn sup12_options_lock_and_write_accept_max_length_id() {
         let root = tmp("maxid");
@@ -729,7 +728,7 @@ mod tests {
         );
     }
 
-    /// SUP-12・SEC-1(#2713): 文書は状態記録の作成世代と一致したときだけ採用する。
+    /// SUP-12・SEC-1: 文書は状態記録の作成世代と一致したときだけ採用する。
     #[test]
     fn sup12_select_document_checks_generation() {
         let doc = ContainerOptionsDocument::new(vec![], vec!["A=1".into()], None, None, vec![])
@@ -754,7 +753,7 @@ mod tests {
         assert_eq!(e.code(), ErrorCode::FailedPrecondition);
     }
 
-    /// #2760・SUP-12: `remove_stale_bounded` は guard が真なら文書とロックファイルを消し、偽（状態に記録がある）なら
+    /// SUP-12: `remove_stale_bounded` は guard が真なら文書とロックファイルを消し、偽（状態に記録がある）なら
     /// 文書のバイト列を変えずに残す。文書が無ければロックディレクトリも作らない。
     #[test]
     fn sup12_remove_stale_bounded_honors_guard() {

@@ -1,4 +1,4 @@
-//! 制御チャネルのサーバと、起動ハンドルを持つ監視スレッドの橋渡し（SUP-1・SUP-9・SEC-1・CORE-1・REPAIR-5・#2058・#2162）。
+//! 制御チャネルのサーバと、起動ハンドルを持つ監視スレッドの橋渡し（SUP-1・SUP-9・SEC-1・CORE-1・REPAIR-5）。
 //!
 //! `LaunchedProcess` は `Send` だけで `Sync` ではなく、別スレッドから同じハンドルを触れない（core のトレイトを
 //! `Sync` に広げるとすべてのフェイクへ波及し、core と supervisor の境界も変わる）。そこで次の形にする。
@@ -11,35 +11,26 @@
 //! - [`ControlledRelauncher`]: restart の再 launch で得た新しいハンドルを、新しい世代の [`ControlledProcess`] として
 //!   登録する（古い世代の受け箱の要求は新しいプロセスへ届かない）。
 //!
-//! # 明示 stop の意図（SUP-9・#2162）
-//!
-//! StopRequest（`RequestKind::Stop`）は、シグナルを送る前に `StopToken::mark_explicit_stop` で意図を立てる
+//! 明示 stop の意図（SUP-9）: StopRequest（`RequestKind::Stop`）は、シグナルを送る前に `StopToken::mark_explicit_stop` で意図を立てる
 //! （書き先は [`SignalSlot::with_stop_intent`]。無ければ送らずに `StopIntentUnavailable`。fail-closed）。送信が失敗したら、
 //! この要求で立てた分だけ戻す（先に別の stop が立てていた意図は消さない）。回収済み（`FailedPrecondition`）は、
-//! 止めたい対象がもう終わっているので意図を残す。競合しない理由: 意図の設定・取り消しと、restart の判定
-//! （`supervise_with_restart` が `monitor` から戻った後に読む）は、どちらも監視スレッドの上で順に起きる。
-//! [`ControlledProcess`] の `wait` は内側の `wait` の前に受け箱を処理するので、SIGTERM による終了が観測されるのは必ず
-//! 意図が立った後になる。`RequestKind::Signal`（CLI の `kill`。#1902）は意図に触れない。
+//! 止めたい対象がもう終わっているので意図を残す。意図の設定・取り消しと restart の判定（`supervise_with_restart` が
+//! `monitor` から戻った後に読む）は、どちらも監視スレッドの上で順に起き、`wait` は内側の `wait` の前に受け箱を処理するので、
+//! SIGTERM による終了が観測されるのは必ず意図が立った後になる。`RequestKind::Signal`（CLI の `kill`）は意図に触れない。
 //!
-//! # バックオフ中・再 launch 中の stop（SUP-9・SUP-3・#2440）
+//! バックオフ中・再 launch 中の stop（SUP-9・SUP-3）: この間は記録が `Stopped`（pid なし）で StopRequest の pid が使えないため、
+//! CancelRestartRequest（[`SignalSlot::cancel_pending_restart`]）を別に設ける。スロットが `Exited`（終了済みで再起動が保留中）の
+//! ときだけ明示 stop の意図を立てて `Ok` を返し、restart ループがそれを見て再起動を取りやめる。`Active`（新しいプロセスが既に動いている）は
+//! `ContainerRunning` で拒否し（同じ uid の別プロセスが稼働中コンテナの restart を黙って外せないようにする）、クライアントは通常の
+//! StopRequest をやり直す。StopRequest は pid を指定して「そのプロセスを止める」要求なので終了済みでは意図を立てないが、取り消しは
+//! 「保留中の再起動の取り消し」を求める要求なので `Exited` のときだけ意図を立てる。意図の設定とスロットの状態遷移（再 launch の登録）は
+//! 同じロックの下で起きるので、取り消しは必ず「登録前（意図が立ち再起動が止まる）」か「登録後（`ContainerRunning`）」のどちらかになる。
 //!
-//! 終了を検知した後のバックオフ中は記録が `Stopped`（pid なし）で、StopRequest の pid が使えない。そこで CancelRestartRequest
-//! （[`SignalSlot::cancel_pending_restart`]）を別に設ける。スロットが `Exited`（終了済みで再起動が保留中）のときだけ
-//! 明示 stop の意図を立てて `Ok` を返し、restart ループがバックオフ・再 launch の最中にそれを見て再起動を取りやめる。
-//! `Active`（新しいプロセスが既に動いている）は `ContainerRunning` で拒否し（同じ uid の別プロセスが稼働中コンテナの restart を
-//! 黙って外せないようにする）、クライアントは通常の StopRequest をやり直す。上の「終了済みの Stop では意図を立てない」と
-//! 両立するのは、StopRequest が pid を指定して「そのプロセスを止める」要求なのに対し、取り消しは利用者がはっきり
-//! 「保留中の再起動の取り消し」を求める要求で、`Exited` のときだけ意図を立てるため。意図の設定とスロットの状態遷移（再 launch の
-//! 登録）は同じロックの下で起きるので、取り消しは必ず「登録前（意図が立ち再起動が止まる）」か「登録後（`ContainerRunning`）」のどちらかになる。
-//!
-//! # 終了の購読（SUP-1・CRI-1・REPAIR-5・#3683）
-//!
-//! ExitWatchRequest（kind 8）の受け入れ先として、スロットは購読の接続（[`ExitWatchHandle`]）を `SlotInner` に預かる。
-//! `Active` で pid が一致し枠に空きがあるときだけ預かり、`mark_exited`（init の回収）・`clear`・世代交代の `register` で
+//! 終了の購読（SUP-1・CRI-1・REPAIR-5）: ExitWatchRequest（kind 8）の受け入れ先として、スロットは購読の接続（[`ExitWatchHandle`]）を
+//! `SlotInner` に預かる。`Active` で pid が一致し枠に空きがあるときだけ預かり、`mark_exited`（init の回収）・`clear`・世代交代の `register` で
 //! 一覧を空にする。一覧を空にすること（= 接続を手放すこと）が購読者への「起きよ」で、スレッドも待ちも増やさない。
-//! 期限切れと相手が閉じた購読は [`SignalSlot::prune_exit_watchers`]
-//! （accept ループがその出来事で起きて呼ぶ）で落とす。保持の数は [`DEFAULT_MAX_EXIT_WATCHERS`]、1 購読の長さは
-//! `MAX_EXIT_WATCH_HOLD` + [`EXIT_WATCH_PRUNE_GRACE`] で有界。
+//! 期限切れと相手が閉じた購読は [`SignalSlot::prune_exit_watchers`]（accept ループがその出来事で起きて呼ぶ）で落とす。
+//! 保持の数は [`DEFAULT_MAX_EXIT_WATCHERS`]、1 購読の長さは `MAX_EXIT_WATCH_HOLD` + [`EXIT_WATCH_PRUNE_GRACE`] で有界。
 //!
 //! 要求は監視ループを起こす。周期で確認する構成では、応答が最大で poll 間隔（`start_entry::POLL_INTERVAL`）遅れる。
 //! `run.rs`・`restart.rs` の公開関数のシグネチャは変えない（REPAIR-1）。全 OS でコンパイル・テストする（std のみ）。
@@ -72,7 +63,7 @@ use crate::start_contract::StdinOption;
 /// 受け箱の容量（超えたら `Busy`。資源の使用量を固定に抑える）。
 pub const INBOX_CAPACITY: usize = 4;
 
-/// 預かれる終了購読の最大数（超えたら `Busy`。資源の使用量を固定に抑える。REPAIR-5・#3683）。
+/// 預かれる終了購読の最大数（超えたら `Busy`。資源の使用量を固定に抑える。REPAIR-5）。
 /// plugin-cri の Wait はコンテナあたり通常 1 件で、数倍の余裕がある。
 pub const DEFAULT_MAX_EXIT_WATCHERS: usize = 8;
 
@@ -108,7 +99,7 @@ struct PendingSignal {
     reply: SyncSender<ControlReason>,
 }
 
-/// exec 用に CLI へ渡す、起動時 pidfd の複製（SUP-6・SEC-1・#2626）。Linux 以外は pidfd が無く、値を持たない型にする。
+/// exec 用に CLI へ渡す、起動時 pidfd の複製（SUP-6・SEC-1）。Linux 以外は pidfd が無く、値を持たない型にする。
 #[cfg(target_os = "linux")]
 pub type PidfdDup = Arc<std::os::fd::OwnedFd>;
 /// exec 用に CLI へ渡す、起動時 pidfd の複製（Linux 以外は pidfd が無く、常に `None`）。
@@ -116,12 +107,12 @@ pub type PidfdDup = Arc<std::os::fd::OwnedFd>;
 #[derive(Debug, Clone)]
 pub enum PidfdDup {}
 
-/// 世代ごとの attach 用の入出力（stdin の書き込み端・tty の master の複製。SUP-7・SUP-3・CRI-6・SEC-1・#4074）。
+/// 世代ごとの attach 用の入出力（stdin の書き込み端・tty の master の複製。SUP-7・SUP-3・CRI-6・SEC-1）。
 ///
 /// [`SlotState::Active`] の中にだけ置く（pidfd の複製と同じ形）。`Exited`・`Empty` への遷移と、再 launch の
 /// `register`（新しい世代による上書き）で必ず drop されるので、古い世代の fd が新しい世代に残らない・終了済みの
 /// コンテナの stdin を保持し続けない、が型の上で保証される。取り出しは [`SignalSlot::take_attach_input`]（kind 9 `AttachRequest` の
-/// サーバ側。C6 #4075）。Linux 以外は pty も stdin の pipe も無く、値を持たない型にする。
+/// サーバ側）。Linux 以外は pty も stdin の pipe も無く、値を持たない型にする。
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 pub(crate) struct GenerationIo {
@@ -161,15 +152,15 @@ struct SlotInner {
     state: SlotState,
     /// 明示 stop の意図の書き先（SUP-9）。`None` なら StopRequest は受けられない。
     stop_intent: Option<StopToken>,
-    /// 預かっている終了購読（`Active` の間だけ。遷移・世代交代で空にして閉じる。#3683）。
+    /// 預かっている終了購読（`Active` の間だけ。遷移・世代交代で空にして閉じる）。
     exit_watchers: Vec<ExitWatcher>,
-    /// コンテナ単位の `--stdin` の指定（世代をまたいで保つ。`with_stdin_option`。#4074）。
+    /// コンテナ単位の `--stdin` の指定（世代をまたいで保つ。`with_stdin_option`）。
     stdin_option: Option<StdinOption>,
-    /// コンテナ単位の出力の捕捉ハブ（kind 9 の tap の購読先。`with_output_capture`。#4075）。
+    /// コンテナ単位の出力の捕捉ハブ（kind 9 の tap の購読先。`with_output_capture`）。
     output: Option<Arc<CaptureHub>>,
 }
 
-/// Attach の入力として取り出した fd の持ち主（#4075）。送信に成功したら drop する（= 所有の移転）。
+/// Attach の入力として取り出した fd の持ち主。送信に成功したら drop する（= 所有の移転）。
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(crate) enum TakenInput {
@@ -189,7 +180,7 @@ impl std::os::fd::AsFd for TakenInput {
     }
 }
 
-/// [`SignalSlot::take_attach_input`] の結果（#4075）。
+/// [`SignalSlot::take_attach_input`] の結果。
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(crate) struct AttachTaken {
@@ -301,7 +292,7 @@ pub struct SignalSlot(
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))] Arc<ReopenState>,
 );
 
-/// CRI ログの開き直し（kind 10。#4652）の実行枠（REPAIR-5・CRI-2）。
+/// CRI ログの開き直し（kind 10）の実行枠（REPAIR-5・CRI-2）。
 ///
 /// 枠は同時に 1 件（`busy`）。開き直しの実体は専用スレッドで動き、止まったログファイルシステムが accept ループや他の要求を
 /// 止めない。終了遷移（[`SignalSlot::mark_exited`]）は開き直しを待たずに `Exited` にする。実行中の開き直しは、確定の関門
@@ -332,7 +323,7 @@ impl ReopenPermit {
     }
 
     /// [`Self::commit`] に、スロットのロックを取った後で `gone`（要求元の切断。待たない判定）を見る条件を足した版。
-    /// `gone` が真なら `f` を呼ばず `false`（ロックの前に見ると、見てから確定するまでの間の切断を取りこぼす。#4652）。
+    /// `gone` が真なら `f` を呼ばず `false`（ロックの前に見ると、見てから確定するまでの間の切断を取りこぼす）。
     pub(crate) fn commit_unless(&self, gone: &dyn Fn() -> bool, f: &mut dyn FnMut()) -> bool {
         let inner = self.slot.lock();
         if !gone()
@@ -394,15 +385,15 @@ impl SignalSlot {
         )
     }
 
-    /// コンテナ単位の `--stdin` の指定を設定する（本番の入口が `install` で設定する。SUP-7・CRI-6・#4074）。
-    /// 世代交代（再 launch）をまたいで保たれる。attach の入口（C6 #4075）が `stdin_once` の判断に使う。
+    /// コンテナ単位の `--stdin` の指定を設定する（本番の入口が `install` で設定する。SUP-7・CRI-6）。
+    /// 世代交代（再 launch）をまたいで保たれる。attach の入口が `stdin_once` の判断に使う。
     #[must_use]
     pub fn with_stdin_option(self, option: Option<StdinOption>) -> Self {
         self.lock().stdin_option = option;
         self
     }
 
-    /// コンテナの出力の捕捉ハブを設定する（`install_with_exec_reclaimer` が `Running.logs` から渡す。#4075）。
+    /// コンテナの出力の捕捉ハブを設定する（`install_with_exec_reclaimer` が `Running.logs` から渡す）。
     /// kind 9 の tap の購読先で、世代交代をまたいで保たれる（ハブ側が世代ごとの捕捉を持つ）。ハンドラはロックの下で
     /// `Arc` を複製するだけで、購読はロックの外で行う（スロットのロックの下でハブのロックを取らない）。サーバの
     /// 引数に通さないのは、`spawn*` 系 4 つと `PausableInner` の全てを変えることになり、スロットはもともと
@@ -453,7 +444,7 @@ impl SignalSlot {
         }
     }
 
-    /// 開き直しの実行枠を取る（ReopenLogRequest。CRI-2・REPAIR-5・#4652）。稼働中（`Active`）でなければ断る（ハンドル無しは
+    /// 開き直しの実行枠を取る（ReopenLogRequest。CRI-2・REPAIR-5）。稼働中（`Active`）でなければ断る（ハンドル無しは
     /// `NoHandle`、終了済みは `ContainerExited`）。枠は同時に 1 件で、使用中は `Busy`。何も取り出さず、I/O もしない。
     #[cfg(target_os = "linux")]
     pub(crate) fn begin_reopen(&self) -> Result<ReopenPermit, ControlReason> {
@@ -488,12 +479,12 @@ impl SignalSlot {
         attach_locked(&mut inner, pid, tty, wants_stdin, false).map(|_| ())
     }
 
-    /// Attach の入力 fd を、スロットのロックの下で取り出す（kind 9。SUP-4・SUP-7・SEC-1・#4075）。
+    /// Attach の入力 fd を、スロットのロックの下で取り出す（kind 9。SUP-4・SUP-7・SEC-1）。
     ///
     /// 判定（`Active` で pid 一致・入出力の構成との照合）は [`ControlReason`] で断る。
     /// - 要求 `tty` が偽でコンテナが pty: `TtyMismatch`。真でコンテナに master が無い: stdin の端があれば
     ///   `TtyMismatch`、無ければ `NoHandle`（master の複製に失敗した tty のコンテナと `--stdin` の無い非 tty は
-    ///   区別できず、どちらも拒否する安全側。tty の RPC 時の照合は cri の `attach_impl`（D7。#4078）が担う）。
+    ///   区別できず、どちらも拒否する安全側。tty の RPC 時の照合は cri の `attach_impl`（D7）が担う）。
     /// - 非 tty で入力を求める: `--stdin` が無ければ `StdinNotOpen`、`Once` で消費済みなら `StdinClosed`、
     ///   端が無ければ `NoHandle`。
     ///
@@ -513,7 +504,7 @@ impl SignalSlot {
 
     /// 送れなかった `stdin_once` の端をスロットへ戻し、消費済みを取り消す。同じ世代がまだ `Active` で `stdin` が空の
     /// ときだけ戻る（世代が変わっていたり `Exited` なら drop が正しい）。戻さないと、失敗した attach がコンテナの
-    /// stdin を閉じてしまう（#4075）。
+    /// stdin を閉じてしまう。
     #[cfg(target_os = "linux")]
     pub(crate) fn restore_stdin_once(&self, generation: u64, stdin: ContainerStdin) {
         let mut inner = self.lock();
@@ -555,7 +546,7 @@ impl SignalSlot {
         (generation, rx)
     }
 
-    /// CLI の `exec` へ渡す起動時 pidfd の複製を取り出す（ExecHandoverRequest。SUP-6・SEC-1・#2626）。
+    /// CLI の `exec` へ渡す起動時 pidfd の複製を取り出す（ExecHandoverRequest。SUP-6・SEC-1）。
     ///
     /// スロットのロックの下で判定し（受け箱は経由しない。シグナルも送らない）、`Active` で記録 pid が `pid` と一致し、
     /// 複製を持っているときだけ `Ok`。それ以外の理由は次のとおり（世代交代後の古い複製は `Active` の入れ替えで落ちており、
@@ -612,7 +603,7 @@ impl SignalSlot {
         }
     }
 
-    /// 終了の購読を預かる（ExitWatchRequest。SUP-1・CRI-1・REPAIR-5・#3683）。
+    /// 終了の購読を預かる（ExitWatchRequest。SUP-1・CRI-1・REPAIR-5）。
     ///
     /// スロットのロックの下で判定する（シグナルは送らず、受け箱も経由しない）。`Active` で記録 pid が `pid` と一致し、
     /// 枠（期限切れ・相手が閉じたものを整理した後の [`DEFAULT_MAX_EXIT_WATCHERS`]）に空きがあるときだけ `Ok` で、
@@ -656,7 +647,7 @@ impl SignalSlot {
         ControlReason::Ok
     }
 
-    /// 期限切れと、相手が閉じた終了購読を落とす（accept ループが周回ごとに呼ぶ。#3683・REPAIR-5）。
+    /// 期限切れと、相手が閉じた終了購読を落とす（accept ループが周回ごとに呼ぶ。REPAIR-5）。
     pub fn prune_exit_watchers(&self, now: Instant) {
         self.lock()
             .exit_watchers
@@ -682,7 +673,7 @@ impl SignalSlot {
         (connections.collect(), timeout)
     }
 
-    /// 保留中の再起動を取り消す（明示 stop の意図を立てる。CancelRestartRequest。SUP-9・SUP-3・#2440）。
+    /// 保留中の再起動を取り消す（明示 stop の意図を立てる。CancelRestartRequest。SUP-9・SUP-3）。
     ///
     /// 受け箱は経由せず、スロットのロックの下で判定する（シグナルは送らない）。結果は次のとおり。
     /// - `Exited`: 意図を立てて `Ok`（restart ループがバックオフ・再 launch の最中に見て再起動を取りやめ、state.json に残す）。
@@ -733,7 +724,7 @@ impl SignalSlot {
                 } else {
                     // 終了済みの Stop では意図を立てない（意図は StopToken に残り、再 launch 後の新しい
                     // インスタンスの restart を無効化してしまうため。クラッシュとの競合に負けた stop は
-                    // 何も止めない。SUP-9・#2162）。
+                    // 何も止めない。SUP-9）。
                     Err(ControlReason::ContainerExited)
                 }
             }
@@ -785,8 +776,8 @@ fn dup_launch_pidfd(_inner: &dyn LaunchedProcess) -> Option<PidfdDup> {
 /// 起動ハンドルを包み、制御チャネルからの送信要求を監視ループの `wait` で処理する `LaunchedProcess`。
 ///
 /// 呼び出し元は `supervise_with_restart`（監視ループ）。`pid`・`terminate`・`signal`・`take_output`・
-/// `launch_pidfd` は内側へ転送する（`take_output` はログ捕捉〔#1471〕、`launch_pidfd` は exec の pidfd 固定
-/// 〔#1461〕に必須）。
+/// `launch_pidfd` は内側へ転送する（`take_output` はログ捕捉に、
+/// `launch_pidfd` は exec の pidfd 固定に必須）。
 pub struct ControlledProcess {
     inner: Box<dyn LaunchedProcess>,
     slot: SignalSlot,
@@ -799,7 +790,7 @@ impl ControlledProcess {
     ///
     /// Linux では `inner` の `take_stdin` / `take_pty_master` をここで取り出して世代の入出力（`GenerationIo`）として
     /// スロットへ移す（以後の本ハンドルの `take_stdin` / `take_pty_master` は `None`）。tty の捕捉用の読み取り側は
-    /// `take_output` で別に渡る（`crate::attach_io::AttachIoProcess` が構築時に分けている。#4074）。
+    /// `take_output` で別に渡る（`crate::attach_io::AttachIoProcess` が構築時に分けている）。
     pub fn new(inner: Box<dyn LaunchedProcess>, slot: SignalSlot) -> Self {
         #[cfg(target_os = "linux")]
         let io = GenerationIo {
@@ -896,14 +887,14 @@ impl LaunchedProcess for ControlledProcess {
     }
 
     /// 内側の launch 時の分離の記録へ転送する(転送しないと restart の記録の置き換えが落ち、restart 後の exec が
-    /// `/` の照合で拒否される。SUP-6・#2007)。
+    /// `/` の照合で拒否される。SUP-6)。
     fn launch_isolation(
         &self,
     ) -> Option<&fandhe_container_core::launch_isolation::LaunchIsolationRecord> {
         self.inner.launch_isolation()
     }
 
-    /// 内側の launch 時の rlimit 集合へ転送する(転送しないと restart の記録の置き換えが落ちる。SUP-12・#2713)。
+    /// 内側の launch 時の rlimit 集合へ転送する(転送しないと restart の記録の置き換えが落ちる。SUP-12)。
     fn launch_rlimits(&self) -> Option<&fandhe_container_core::rlimits::Rlimits> {
         self.inner.launch_rlimits()
     }
@@ -950,19 +941,19 @@ impl LaunchedProcess for ControlledProcess {
     }
 
     /// seccomp の listener を内側へ転送する(転送しないと、包み直した後は取り出せず #2025 の応答ハブが
-    /// listener を得られない。`take_output` と同じ注意。SEC-4・#2024)。
+    /// listener を得られない。`take_output` と同じ注意。SEC-4)。
     #[cfg(target_os = "linux")]
     fn take_seccomp_listener(&self) -> Option<fandhe_container_core::exec::SeccompListener> {
         self.inner.take_seccomp_listener()
     }
 
-    /// 内側へ転送する。`new` が世代の入出力としてスロットへ移し済みのため、通常は `None`（#4074）。
+    /// 内側へ転送する。`new` が世代の入出力としてスロットへ移し済みのため、通常は `None`。
     #[cfg(target_os = "linux")]
     fn take_stdin(&self) -> Option<ContainerStdin> {
         self.inner.take_stdin()
     }
 
-    /// 内側へ転送する。`new` が世代の入出力としてスロットへ移し済みのため、通常は `None`（CRI-6・#4070・#4074）。
+    /// 内側へ転送する。`new` が世代の入出力としてスロットへ移し済みのため、通常は `None`（CRI-6）。
     #[cfg(target_os = "linux")]
     fn take_pty_master(&self) -> Option<fandhe_container_core::exec::PtyMaster> {
         self.inner.take_pty_master()
@@ -988,7 +979,7 @@ pub trait RelaunchPause: Send + Sync {
 /// restart の再 launch で得た新しいハンドルを、新しい世代の [`ControlledProcess`] として登録する。
 ///
 /// [`Self::with_pause`] で制御チャネルのサーバを渡すと、再 launch の間だけ accept スレッドを止める（core の本番 launcher は
-/// 単一スレッドを要求するため。#2043・SUP-3・CORE-1）。止められなければ内側を呼ばずに `Err`（fail-closed）。
+/// 単一スレッドを要求するため。SUP-3・CORE-1）。止められなければ内側を呼ばずに `Err`（fail-closed）。
 pub struct ControlledRelauncher {
     inner: Arc<dyn Relauncher>,
     slot: SignalSlot,
@@ -1022,7 +1013,7 @@ impl ControlledRelauncher {
 
 impl Relauncher for ControlledRelauncher {
     /// 内側の relauncher の時間上限の守り方を転送する（転送しないと `SelfBounded` が `CallerBounded` へ降格し、
-    /// 単一スレッドを要求する本番 launcher が拒否される。#1816・#2043）。
+    /// 単一スレッドを要求する本番 launcher が拒否される）。
     fn launch_mode(&self) -> LaunchMode {
         self.inner.launch_mode()
     }
@@ -1184,7 +1175,7 @@ mod tests {
         fake
     }
 
-    /// SUP-6・SEC-1・#2626: exec 用の pidfd の複製は `Active` で pid が一致するときだけ渡り、元の fd とは別番号の
+    /// SUP-6・SEC-1: exec 用の pidfd の複製は `Active` で pid が一致するときだけ渡り、元の fd とは別番号の
     /// close-on-exec の複製である。拒否の理由は状態ごとに固定。
     #[cfg(target_os = "linux")]
     #[test]
@@ -1235,7 +1226,7 @@ mod tests {
         );
     }
 
-    /// SUP-6・SEC-1・#2626: pidfd を持たない起動ハンドル（未対応カーネル等）は `NoHandle`。記録 pid からの縮退はしない。
+    /// SUP-6・SEC-1: pidfd を持たない起動ハンドル（未対応カーネル等）は `NoHandle`。記録 pid からの縮退はしない。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup6_handover_pidfd_without_launch_pidfd_is_no_handle() {
@@ -1248,7 +1239,7 @@ mod tests {
         );
     }
 
-    /// SUP-6・SEC-1・#2626: 再起動で世代が替わったら、新しい世代の複製だけを渡す（古い世代の複製は落ちる）。
+    /// SUP-6・SEC-1: 再起動で世代が替わったら、新しい世代の複製だけを渡す（古い世代の複製は落ちる）。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup6_handover_pidfd_follows_new_generation() {
@@ -1298,7 +1289,7 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).unwrap()
     }
 
-    /// SUP-6(#2007): 包み直しは内側の分離の記録をそのまま返す(記録なしの内側では `None`)。
+    /// SUP-6: 包み直しは内側の分離の記録をそのまま返す(記録なしの内側では `None`)。
     #[test]
     fn sup6_controlled_process_forwards_launch_isolation() {
         use fandhe_container_core::launch_isolation::{
@@ -1428,7 +1419,7 @@ mod tests {
         );
     }
 
-    /// SEC-4・#2024: `take_seccomp_listener` が内側へ転送される(転送を忘れると包み直した後に listener を取れない)。
+    /// SEC-4: `take_seccomp_listener` が内側へ転送される(転送を忘れると包み直した後に listener を取れない)。
     #[cfg(target_os = "linux")]
     #[test]
     fn sec4_2024_take_seccomp_listener_is_forwarded() {
@@ -1443,7 +1434,7 @@ mod tests {
         );
     }
 
-    /// `take_output` が内側へ転送される（ログ捕捉に必須。#1471）。
+    /// `take_output` が内側へ転送される（ログ捕捉に必須）。
     #[test]
     fn sup1_take_output_is_forwarded() {
         let slot = SignalSlot::new();
@@ -1603,7 +1594,7 @@ mod tests {
     }
 
     /// SUP-9: `Exited` スロットへの Stop の submit は意図を立てない（再 launch 後の新インスタンスの restart を
-    /// 無効化しないため。#2162）。Signal も立てない。
+    /// 無効化しないため）。Signal も立てない。
     #[test]
     fn sup9_stop_submit_to_exited_slot_does_not_mark_intent() {
         let (slot, cp, token, _) = probe_setup(false, ErrorCode::Internal);
@@ -1618,7 +1609,7 @@ mod tests {
         }
     }
 
-    /// SUP-9・SUP-3・#2440: 取り消しは `Exited`（終了済みで再起動が保留中）でだけ意図を立てて `Ok`。
+    /// SUP-9・SUP-3: 取り消しは `Exited`（終了済みで再起動が保留中）でだけ意図を立てて `Ok`。
     #[test]
     fn sup9_cancel_pending_restart_marks_intent_only_when_exited() {
         let (slot, cp, token, seen) = probe_setup(false, ErrorCode::Internal);
@@ -1638,7 +1629,7 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
-    /// SUP-9・#2440: 取り消しの拒否（ハンドルなし・書き先なし・期限切れ）は意図を立てない。
+    /// SUP-9: 取り消しの拒否（ハンドルなし・書き先なし・期限切れ）は意図を立てない。
     #[test]
     fn sup9_cancel_pending_restart_rejections_do_not_mark_intent() {
         let token = StopToken::new();
@@ -1758,7 +1749,7 @@ mod tests {
         })
     }
 
-    /// SUP-3・CORE-1・#2043: 再 launch は「止める → 内側の relaunch → 再開」の順で、`launch_mode` を内側から転送し、
+    /// SUP-3・CORE-1: 再 launch は「止める → 内側の relaunch → 再開」の順で、`launch_mode` を内側から転送し、
     /// 止めるのに使った時間を差し引いた残りだけを内側へ渡す(0 を超え、元の上限以下)。
     #[test]
     fn sup3_2043_controlled_relauncher_pauses_around_relaunch_and_forwards_mode() {
@@ -1776,7 +1767,7 @@ mod tests {
         assert!(passed > Duration::ZERO && passed <= Duration::from_secs(5));
     }
 
-    /// SUP-3・REPAIR-5・#2043: 止められなければ内側を呼ばずに失敗する(fail-closed)。制御チャネルの復旧(resume)は試みる。
+    /// SUP-3・REPAIR-5: 止められなければ内側を呼ばずに失敗する(fail-closed)。制御チャネルの復旧(resume)は試みる。
     #[test]
     fn sup3_2043_pause_failure_does_not_relaunch() {
         let fake = order_fake(true, false);
@@ -1787,7 +1778,7 @@ mod tests {
         assert_eq!(*fake.events.lock().unwrap(), vec!["pause", "resume"]);
     }
 
-    /// SUP-3・#2043: 内側の relaunch が失敗しても制御チャネルを再開する。
+    /// SUP-3: 内側の relaunch が失敗しても制御チャネルを再開する。
     #[test]
     fn sup3_2043_relaunch_failure_still_resumes() {
         let fake = order_fake(false, true);
@@ -1801,7 +1792,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・SUP-3・#2043: 再開に失敗して新プロセスを terminate するときも、残りの時間だけを渡し、
+    /// REPAIR-5・SUP-3: 再開に失敗して新プロセスを terminate するときも、残りの時間だけを渡し、
     /// 一時停止 + launch + terminate の全体が元の `timeout` を超えない。
     #[test]
     fn repair5_2043_terminate_after_resume_failure_gets_remaining_time_only() {
@@ -1857,7 +1848,7 @@ mod tests {
         )
     }
 
-    /// SUP-1・CRI-1・#3683: 購読は `Active` で pid が一致するときだけ預かり、拒否では接続を drop する。
+    /// SUP-1・CRI-1: 購読は `Active` で pid が一致するときだけ預かり、拒否では接続を drop する。
     #[test]
     fn sup1_3683_watch_exit_accepts_only_active_matching_pid() {
         let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1890,7 +1881,7 @@ mod tests {
         assert_eq!(slot.watch_exit(pid(7), h, hold), ControlReason::PidMismatch);
     }
 
-    /// REPAIR-5・#3683: 預かる購読は 8 件まで。9 件目は `Busy`、相手が閉じたものを整理すると空く。
+    /// REPAIR-5: 預かる購読は 8 件まで。9 件目は `Busy`、相手が閉じたものを整理すると空く。
     #[test]
     fn repair5_3683_watchers_are_bounded_and_dead_ones_pruned() {
         let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1921,7 +1912,7 @@ mod tests {
         );
     }
 
-    /// REPAIR-5・#3683: 保持期限 + 猶予を過ぎた購読は整理で閉じられる。
+    /// REPAIR-5: 保持期限 + 猶予を過ぎた購読は整理で閉じられる。
     #[test]
     fn repair5_3683_expired_watcher_is_pruned() {
         let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1942,7 +1933,7 @@ mod tests {
         assert_eq!(closed.load(Ordering::SeqCst), 1);
     }
 
-    /// SUP-1・#3683: `ControlledProcess` の drop（clear）と世代交代（register）でも購読が閉じる。
+    /// SUP-1: `ControlledProcess` の drop（clear）と世代交代（register）でも購読が閉じる。
     #[test]
     fn sup1_3683_watchers_closed_on_clear_and_new_generation() {
         let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1971,7 +1962,7 @@ mod tests {
         assert_eq!(closed.load(Ordering::SeqCst), 2);
     }
 
-    /// SUP-1・REPAIR-5・#5088: 購読が無ければ、待つ接続も期限も無い（定期的に起きない）。
+    /// SUP-1・REPAIR-5: 購読が無ければ、待つ接続も期限も無い（定期的に起きない）。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup1_repair5_5088_no_watchers_wait_without_deadline() {
@@ -1980,7 +1971,7 @@ mod tests {
         assert_eq!(timeout, Duration::MAX);
     }
 
-    /// SUP-1・REPAIR-5・#5088: 購読が複数なら、全部の接続と、最も早い期限までの残りを返す。
+    /// SUP-1・REPAIR-5: 購読が複数なら、全部の接続と、最も早い期限までの残りを返す。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup1_repair5_5088_watchers_wait_until_earliest_deadline() {
@@ -2023,7 +2014,7 @@ mod tests {
         );
     }
 
-    // ---- 世代ごとの入出力（SUP-7・SUP-3・CRI-6・#4074）----
+    // ---- 世代ごとの入出力（SUP-7・SUP-3・CRI-6）----
 
     /// stdin の書き込み端と終了の観測を操作できる世代の偽。
     #[cfg(target_os = "linux")]
@@ -2092,7 +2083,7 @@ mod tests {
         buf[..n].to_vec()
     }
 
-    /// SUP-7・SUP-3・#4074（受け入れ基準）: 世代の stdin は `Exited` で閉じ、再 launch の登録で新しい世代の fd に差し替わり、
+    /// SUP-7・SUP-3（受け入れ基準）: 世代の stdin は `Exited` で閉じ、再 launch の登録で新しい世代の fd に差し替わり、
     /// 古い世代の端は閉じたまま。`Drop` で最後の世代も閉じる。
     #[cfg(target_os = "linux")]
     #[test]
@@ -2150,7 +2141,7 @@ mod tests {
         );
     }
 
-    /// CRI-6・#4074: tty の master の複製も同じ世代の寿命に従う（`Exited` で閉じる）。
+    /// CRI-6: tty の master の複製も同じ世代の寿命に従う（`Exited` で閉じる）。
     #[cfg(target_os = "linux")]
     #[test]
     fn cri6_4074_generation_master_closed_on_exit() {
@@ -2203,7 +2194,7 @@ mod tests {
         drop(slave);
     }
 
-    /// SUP-7・CRI-6・#4074: `--stdin` の指定は世代交代をまたいで保たれる。
+    /// SUP-7・CRI-6: `--stdin` の指定は世代交代をまたいで保たれる。
     #[test]
     fn sup7_cri6_4074_stdin_option_survives_generations() {
         let slot = SignalSlot::new().with_stdin_option(Some(StdinOption::Once));
@@ -2227,7 +2218,7 @@ mod tests {
         f.write_all(bytes).unwrap();
     }
 
-    /// SUP-4・SUP-7・SEC-1・#4075: `--stdin open` は毎回複製を返し、スロットは元の端を持ち続ける。
+    /// SUP-4・SUP-7・SEC-1: `--stdin open` は毎回複製を返し、スロットは元の端を持ち続ける。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup4_sup7_4075_attach_open_returns_dup_each_time() {
@@ -2249,7 +2240,7 @@ mod tests {
         .unwrap();
     }
 
-    /// SUP-4・SUP-7・SEC-1・#4075: `--stdin once` は 1 回目で元の端を渡し、2 回目は `StdinClosed`。
+    /// SUP-4・SUP-7・SEC-1: `--stdin once` は 1 回目で元の端を渡し、2 回目は `StdinClosed`。
     /// 受け手が端を閉じるとコンテナ側が EOF になる（スロットは端を持たない）。
     #[cfg(target_os = "linux")]
     #[test]
@@ -2280,7 +2271,7 @@ mod tests {
         assert_eq!(read_some(&mut r), b"");
     }
 
-    /// SUP-4・SUP-7・#4075: `--stdin` が無ければ入力は `StdinNotOpen`。出力だけの要求は通る。
+    /// SUP-4・SUP-7: `--stdin` が無ければ入力は `StdinNotOpen`。出力だけの要求は通る。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup4_sup7_4075_attach_without_stdin_option() {
@@ -2295,7 +2286,7 @@ mod tests {
         assert!(taken.input.is_none());
     }
 
-    /// SUP-4・SEC-1・#4075: 状態と pid の照合（`Empty`・pid 不一致・`Exited`）。
+    /// SUP-4・SEC-1: 状態と pid の照合（`Empty`・pid 不一致・`Exited`）。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup4_sec1_4075_attach_state_checks() {
@@ -2318,7 +2309,7 @@ mod tests {
         );
     }
 
-    /// SUP-4・SEC-1・#4075: 要求の tty と構成の不一致。非 tty のコンテナへ tty 要求は `TtyMismatch`（stdin があるため）。
+    /// SUP-4・SEC-1: 要求の tty と構成の不一致。非 tty のコンテナへ tty 要求は `TtyMismatch`（stdin があるため）。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup4_sec1_4075_attach_tty_mismatch() {
@@ -2331,7 +2322,7 @@ mod tests {
         );
     }
 
-    /// SUP-4・SUP-7・#4075: `restore_stdin_once` は同じ世代でだけ端を戻し、消費済みを取り消す。
+    /// SUP-4・SUP-7: `restore_stdin_once` は同じ世代でだけ端を戻し、消費済みを取り消す。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup4_sup7_4075_restore_stdin_once_same_generation_only() {
@@ -2365,7 +2356,7 @@ mod tests {
         assert_eq!(read_some(&mut r), b"");
     }
 
-    /// SUP-7・CRI-6・#4075: 再 launch すると `stdin_consumed` が世代ごとに初期化される。
+    /// SUP-7・CRI-6: 再 launch すると `stdin_consumed` が世代ごとに初期化される。
     #[cfg(target_os = "linux")]
     #[test]
     fn sup7_cri6_4075_stdin_consumed_resets_per_generation() {
@@ -2382,7 +2373,7 @@ mod tests {
         slot.check_attach(pid(200), false, true).unwrap();
     }
 
-    /// CRI-2・REPAIR-5・#4652: 開き直しの枠は同時に 1 件で、`Drop` で空く。稼働中でなければ枠を取れない。
+    /// CRI-2・REPAIR-5: 開き直しの枠は同時に 1 件で、`Drop` で空く。稼働中でなければ枠を取れない。
     #[cfg(target_os = "linux")]
     #[test]
     fn cri2_4652_reopen_permit_is_single_and_requires_active() {
@@ -2404,7 +2395,7 @@ mod tests {
         );
     }
 
-    /// CRI-2・REPAIR-5・#4652: 要求元の切断はスロットのロックの下で見る。切れていれば `f` を呼ばず `false`、切れていなければ
+    /// CRI-2・REPAIR-5: 要求元の切断はスロットのロックの下で見る。切れていれば `f` を呼ばず `false`、切れていなければ
     /// 通常の確定。判定はロックを持った状態で呼ばれる（判定と確定の間に終了遷移が割り込めない）。
     #[cfg(target_os = "linux")]
     #[test]
@@ -2430,7 +2421,7 @@ mod tests {
         assert_eq!(committed, 1);
     }
 
-    /// CRI-2・REPAIR-5・#4652（P1）: 枠を持ったまま終了遷移した開き直しは、確定の関門が拒否し、確定の関数を呼ばない。
+    /// CRI-2・REPAIR-5: 枠を持ったまま終了遷移した開き直しは、確定の関門が拒否し、確定の関数を呼ばない。
     #[cfg(target_os = "linux")]
     #[test]
     fn cri2_4652_late_permit_is_refused_at_commit_after_exit() {

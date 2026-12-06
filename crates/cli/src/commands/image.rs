@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use fandhe_container_core::observability::OpRecorder;
+use fandhe_container_core::sanitize::sanitize_display_bounded;
 use fandhe_container_core::traits::{
     ContainerState, ErrorCode, ListStateRequest, MAX_PAGE_SIZE, StateStore, TraitError,
 };
@@ -60,9 +61,12 @@ const MSG_ROOT_NOT_FOUND: &str = "image store root not found";
 const MSG_ROOT_NOT_DIRECTORY: &str = "image store root is not a directory";
 const MSG_LOCKED: &str = "image store is locked by another operation";
 const MSG_IMAGE_NOT_FOUND: &str = "image not found";
-const MSG_IN_USE: &str = "image is in use by a container";
-const MSG_IN_USE_HINT: &str =
-    "image is in use by a container; use --force to untag images used only by stopped containers";
+const MSG_IN_USE: &str = "image is in use by container(s)";
+const MSG_IN_USE_HINT: &str = "; use --force to untag images used only by stopped containers";
+/// 使用中エラーに載せるコンテナ ID の件数の上限。超えた分は件数だけ示す（OCI-7・ERR-1）。
+const IN_USE_IDS_SHOWN: usize = 5;
+/// 使用中エラーの ID 1 件あたりの上限バイト数。CRI・containerd の ID（hex 64 桁）は切らずに載る。
+const IN_USE_ID_MAX_BYTES: usize = 64;
 const MSG_UNDELETED: &str = "image record removed but some blob files could not be deleted";
 const MSG_BLOB_DIR: &str = "image store blob directory is invalid";
 /// `image prune` の `FailedPrecondition`。blob ディレクトリの不正と未完了の削除（ジャーナル・テーブル操作）が同じ code で来る。
@@ -511,21 +515,20 @@ fn run_image_rm_recorded(
     };
     let first = match attempt() {
         Err(e) => return e,
-        Ok(Ok(r)) => Some(r),
+        Ok(Ok(r)) => Ok(r),
         Ok(Err(containers)) => {
             // ガードは手放し済み。照合は状態ストアとゲートを使うため、ガードの外で呼ぶ（ロック順序）。
             reclaim(&containers);
             match attempt() {
                 Err(e) => return e,
-                Ok(Ok(r)) => Some(r),
-                Ok(Err(_)) => None,
+                Ok(r) => r,
             }
         }
     };
     let result = match first {
-        Some(r) => r,
-        None if !force => return in_use(false),
-        None => {
+        Ok(r) => r,
+        Err(containers) if !force => return in_use(false, &containers),
+        Err(_) => {
             // ガードは手放し済み。状態ストアはガードの外で読む（oci の排他の契約）。
             let stopped = match snapshot() {
                 Ok(s) => s,
@@ -537,7 +540,7 @@ fn run_image_rm_recorded(
             };
             match guard.plan_image_rm_with(target, &opts, &stopped) {
                 Err(e) => return oci_failure(&e, Stage::Remove),
-                Ok(ImageRmPlan::Refuse(_)) => return in_use(true),
+                Ok(ImageRmPlan::Refuse(u)) => return in_use(true, &u.containers),
                 Ok(_) => {
                     guard.execute_image_rm_with(recorder, store.root(), target, &opts, &stopped)
                 }
@@ -641,10 +644,54 @@ fn run_image_prune_reclaiming(
     }
 }
 
-/// 使用中の拒否。`--force` を付けていなければ回復手段を添える。
-fn in_use(forced: bool) -> CliExit {
-    let msg = if forced { MSG_IN_USE } else { MSG_IN_USE_HINT };
+/// 使用中の拒否。参照中のコンテナ ID を添え、`--force` を付けていなければ回復手段も添える（OCI-7・ERR-1）。
+fn in_use(forced: bool, containers: &[ContainerRefId]) -> CliExit {
+    let ids = containers.iter().map(|c| display_container_id(c.as_str()));
+    let hint = if forced { "" } else { MSG_IN_USE_HINT };
+    let msg = format!("{}{hint}", in_use_message(ids));
     CliExit::Error(CliError::new(ErrorCode::FailedPrecondition, msg))
+}
+
+/// `MSG_IN_USE` に ID の一覧を足す（例: `...: c1, c2 and 3 more`）。0 件なら `MSG_IN_USE` のまま。
+///
+/// 各 ID は表示を乱す文字を空白へ置換し `IN_USE_ID_MAX_BYTES` で切る（切ったら `...`）。件数は
+/// `IN_USE_IDS_SHOWN` まで（SEC-1・ERR-1）。`ContainerRefId` は文字種を検証済みだが、表示の手前でも無害化する。
+fn in_use_message<'a>(ids: impl Iterator<Item = &'a str>) -> String {
+    let mut msg = String::from(MSG_IN_USE);
+    let mut total = 0usize;
+    for id in ids {
+        total = total.saturating_add(1);
+        if total > IN_USE_IDS_SHOWN {
+            continue;
+        }
+        msg.push_str(if total == 1 { ": " } else { ", " });
+        let s = sanitize_display_bounded(id, IN_USE_ID_MAX_BYTES);
+        msg.push_str(s.as_str());
+        if s.is_truncated() {
+            msg.push_str("...");
+        }
+    }
+    if let Some(more) = total.checked_sub(IN_USE_IDS_SHOWN).filter(|n| *n > 0) {
+        msg.push_str(&format!(" and {more} more"));
+    }
+    msg
+}
+
+/// 参照キー `<scope の hex 32 桁>.<コンテナ ID>`（`image_refs::ref_key`）からコンテナ ID を取り出す。
+/// その形でないキー（長い ID を hash にした形など）はそのまま返す。
+fn display_container_id(key: &str) -> &str {
+    match key.split_at_checked(32) {
+        Some((scope, rest))
+            if scope
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            rest.strip_prefix('.')
+                .filter(|id| !id.is_empty())
+                .unwrap_or(key)
+        }
+        _ => key,
+    }
 }
 
 /// 状態ストアから停止中のコンテナの集合を作る。ページ数に上限を置き（REPAIR-5）、読めなければ fail-closed で失敗する。
@@ -1166,23 +1213,75 @@ mod tests {
         assert_eq!(out, "");
     }
 
-    /// OCI-7: コンテナ参照ありで --force なしは 5。文言は固定でコンテナ ID を含まない。ファイルは不変。
+    /// OCI-7・ERR-1: コンテナ参照ありで --force なしは 5。文言に参照中のコンテナ ID（scope を外したもの）と回復手段が載る。
+    /// ファイルは不変。
     #[cfg(unix)]
     #[test]
-    fn cli1_oci7_image_rm_in_use_refuses_without_leaking_container_id() {
+    fn oci7_err1_image_rm_in_use_names_container_ids() {
         let tmp = Tmp::new();
         tmp.put_blob('a', 1);
         tmp.put_blob('b', 1);
-        let store = rm_store(&tmp, &["secret-container-id"]);
+        let scoped = super::ref_key("0123456789abcdef0123456789abcdef", "web-1");
+        let store = rm_store(&tmp, &["other-id", scoped.as_str()]);
         let (e, out) =
             out_of(|o| run_image_rm_with(&store, &target("busybox"), false, &no_snapshot, o));
         assert_eq!(e.exit_code(), 5);
         assert_eq!(e.code(), Some("FAILED_PRECONDITION"));
         assert_eq!(out, "");
-        let err = stderr_of(&e);
-        assert!(err.contains(MSG_IN_USE_HINT));
-        assert!(!err.contains("secret-container-id"));
+        assert_eq!(
+            stderr_of(&e),
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\
+             \"message\":\"image is in use by container(s): web-1, other-id; use --force to untag \
+             images used only by stopped containers\"}\n"
+        );
         assert!(tmp.has_blob('a') && tmp.has_blob('b'));
+    }
+
+    /// SEC-1・ERR-1: 表示の手前で制御文字・bidi 制御文字を空白へ置換する（`ContainerRefId` を通らない入力でも）。
+    #[test]
+    fn sec1_err1_in_use_message_sanitizes_ids() {
+        let ids = ["a\u{1b}[31mb", "c\u{202E}d\ne", "f\u{2066}g"];
+        assert_eq!(
+            in_use_message(ids.into_iter()),
+            "image is in use by container(s): a [31mb, c d e, f g"
+        );
+    }
+
+    /// OCI-7・ERR-1: 件数は 5 件まで載せ残りは件数で示し、1 件は 64 バイトで切って `...` を付ける。
+    #[test]
+    fn oci7_err1_in_use_message_bounds_count_and_length() {
+        let long = "x".repeat(65);
+        let exact = "y".repeat(64);
+        let ids = [long.as_str(), exact.as_str(), "c3", "c4", "c5", "c6", "c7"];
+        assert_eq!(
+            in_use_message(ids.into_iter()),
+            format!(
+                "image is in use by container(s): {}..., {exact}, c3, c4, c5 and 2 more",
+                "x".repeat(64)
+            )
+        );
+        let five = ["c1", "c2", "c3", "c4", "c5"];
+        assert_eq!(
+            in_use_message(five.into_iter()),
+            "image is in use by container(s): c1, c2, c3, c4, c5"
+        );
+        assert_eq!(in_use_message(std::iter::empty()), MSG_IN_USE);
+    }
+
+    /// OCI-7: 参照キーの scope（hex 32 桁と `.`）だけを外し、他の形はそのまま返す。
+    #[test]
+    fn oci7_display_container_id_strips_scope_only() {
+        let scope = "0123456789abcdef0123456789abcdef";
+        assert_eq!(display_container_id(&format!("{scope}.c1")), "c1");
+        assert_eq!(
+            display_container_id(&format!("{scope}.")),
+            format!("{scope}.")
+        );
+        let hashed = format!("{scope}-{}", "e".repeat(64));
+        assert_eq!(display_container_id(&hashed), hashed);
+        let upper = format!("{}.c1", scope.to_uppercase());
+        assert_eq!(display_container_id(&upper), upper);
+        assert_eq!(display_container_id("c1"), "c1");
     }
 
     /// OCI-7: --force かつスナップショットで停止中なら untag だけで blob を残す。
@@ -1311,8 +1410,7 @@ mod tests {
         let snap = || Ok(StoppedContainers::new());
         let (e, _) = out_of(|o| run_image_rm_with(&store, &target("busybox"), true, &snap, o));
         assert_eq!(e.exit_code(), 5);
-        assert!(stderr_of(&e).contains(MSG_IN_USE));
-        assert!(!stderr_of(&e).contains("--force"));
+        assert!(stderr_of(&e).contains("\"message\":\"image is in use by container(s): c1\"}"));
     }
 
     /// OCI-7・REPAIR-5: --force でスナップショット取得が失敗したらそのエラーで終わり、何も変えない（fail-closed）。

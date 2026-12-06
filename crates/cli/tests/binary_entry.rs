@@ -575,6 +575,69 @@ fn oci7_oci1_2377_create_unpack_through_the_real_entry() {
     );
 }
 
+/// OCI-7・ERR-1・SEC-1・#4698: 実バイナリの `image rm` の使用中エラーが参照中のコンテナ ID を載せる。
+/// ID は先頭 5 件（超えた分は件数）、1 件 64 バイトまでで、`code`・終了コード（5）は変えない。
+/// 参照は別の状態ルートの scope で登録する（照合で外れず拒否が残る）。制御文字の無害化は単体試験で見る。
+#[cfg(target_os = "linux")]
+#[test]
+fn oci7_err1_sec1_4698_image_rm_in_use_names_container_ids() {
+    use fandhe_container_oci::image_management::{ContainerRefId, ImageStore};
+
+    let tmp = TmpDir::new("inuse");
+    let images_dir = tmp.0.join("images");
+    std::fs::create_dir_all(images_dir.join("blobs").join("sha256")).expect("images");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&images_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+    }
+    let scope = "fedcba9876543210fedcba9876543210";
+    let long_id = "L".repeat(100);
+    let (many, long) = {
+        let store = ImageStore::open(&images_dir).expect("open images");
+        let tars = image_fixture::three_layer_tars();
+        let many = image_fixture::seed_image(&store, "inuse-many", &tars, None, true).manifest;
+        let long = image_fixture::seed_image(&store, "inuse-long", &tars, None, true).manifest;
+        let mut refs: Vec<(String, &_)> = (1..=7).map(|i| (format!("web-{i}"), &many)).collect();
+        refs.push((long_id.clone(), &long));
+        for (id, manifest) in refs {
+            let key = ContainerRefId::new(&format!("{scope}.{id}")).expect("ref id");
+            store
+                .register_container_ref(&key, manifest)
+                .expect("register");
+        }
+        (many.as_str().to_owned(), long.as_str().to_owned())
+    };
+    let root_s = tmp.0.join("state").to_str().expect("utf8").to_owned();
+    let images_s = images_dir.to_str().expect("utf8").to_owned();
+    let rm = |extra: &[&str], target: &str| {
+        let mut args = vec!["--root", &root_s, "image", "rm"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--image-root", &images_s, target]);
+        run(&args)
+    };
+    let refused = |out: &Output, message: &str| {
+        assert_eq!(
+            out.status.code(),
+            Some(5),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let want = format!(
+            "{{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"{message}\"}}\n"
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stderr), want);
+    };
+    let hint = "; use --force to untag images used only by stopped containers";
+    let five = "image is in use by container(s): web-1, web-2, web-3, web-4, web-5 and 2 more";
+
+    refused(&rm(&[], &many), &format!("{five}{hint}"));
+    refused(&rm(&["--force"], &many), five);
+    let cut = format!("image is in use by container(s): {}...", "L".repeat(64));
+    refused(&rm(&[], &long), &format!("{cut}{hint}"));
+}
+
 /// exec の再実行経路の結合試験が使う、偽の systemd-run の本体（SUP-6・REPAIR-12）。先頭 6 引数（`USER_SCOPE_WRAPPER_ARGS`）を
 /// 落として、同じディレクトリの `scenario`（sh）を source する。シナリオは再実行された子の代役で、残りの引数
 /// （自分の実行ファイルと元の argv）を `"$@"` として受け取る。

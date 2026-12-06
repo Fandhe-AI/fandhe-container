@@ -1,7 +1,7 @@
 //! 中継できないホストで起動役が成功を装わずに終えることの照合（REPAIR-3・ERR-2・WIN-1）。
 //!
-//! Windows では本物の wsl.exe へ中継するため動かさない。Windows の前処理と中継は tests/relay.rs が
-//! 偽 wsl.exe で照合する。
+//! 中継できないホストの挙動のため Windows では動かさない。Windows では main の本体 `run` を
+//! tests/relay.rs が偽 wsl.exe で通す。
 #![cfg(not(windows))]
 
 use std::process::Command;

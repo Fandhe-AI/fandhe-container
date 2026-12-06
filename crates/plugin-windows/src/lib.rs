@@ -1,5 +1,6 @@
 //! Windows ホストの起動役 `fandhe-container-windows-host` の補助（plugin 境界の外。PLUG-1・WIN-1・#2230 の D2）。
 //!
+//! - 本体: [`run`]（main と結合試験 `tests/relay.rs` が同じ処理を通る。WSL の操作は [`Wsl`] で渡す）
 //! - 中継: ゲスト内 CLI の固定パス・サブコマンドごとの期限・終了コードの写し（WIN-1・ERR-2・REPAIR-5）
 //! - 前処理: WSL2 の検出・既定の distro の選択・`.wslconfig` の読み取り（WIN-1・REPAIR-5）
 //! - 記録: platform-windows の計測・警告を stderr へ 1 行 JSON で出す（REPAIR-4・WIN-2）
@@ -20,10 +21,10 @@ use fandhe_container_platform_windows::instrument::{
     WinOpKind, WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning, record_win_op,
 };
 use fandhe_container_platform_windows::wsl2::{
-    DEFAULT_WSL_TIMEOUT, DistroName, HostDir, MAX_RELAY_TIMEOUT, MountName, OwnerId,
+    self, DEFAULT_WSL_TIMEOUT, DistroName, HostDir, MAX_RELAY_TIMEOUT, MountName, OwnerId,
     RelayInterrupt, SharedMount, Wsl2Status,
 };
-use fandhe_container_platform_windows::wslconfig::WslConfig;
+use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 
 #[cfg(windows)]
 mod sys;
@@ -356,6 +357,101 @@ pub fn preflight(
         select_distro(&status).ok_or_else(|| emit(5, "FAILED_PRECONDITION", NO_DEFAULT_WSL2))?;
     wslconfig().map_err(|_| emit(5, "FAILED_PRECONDITION", BAD_WSLCONFIG))?;
     Ok(distro)
+}
+
+/// 起動役が使う WSL の操作。本番は [`SystemWsl`]、結合試験 `tests/relay.rs` は偽 `wsl.exe` へ向けた実装を渡す。
+pub trait Wsl {
+    /// 中継に使う `wsl.exe` があることを確かめる。
+    fn resolve(&self) -> Result<(), WinError>;
+    /// 合計期限 `timeout` の検出（distro の適否の判定を含まない）。
+    fn probe(&self, timeout: Duration) -> Result<Wsl2Status, WinError>;
+    /// 利用者の `.wslconfig` を読む（無ければ `Ok(None)`）。
+    fn wslconfig(&self) -> Result<Option<WslConfig>, WinError>;
+    /// `distro` のゲスト内 `guest` へ `args` を期限 `timeout` で中継し、ゲストの終了コードを返す。
+    /// `interrupt` の印が立ったら、猶予の後に回収する。
+    fn relay(
+        &self,
+        distro: &DistroName,
+        guest: &str,
+        args: &[OsString],
+        timeout: Duration,
+        interrupt: Option<RelayInterrupt<'_>>,
+    ) -> Result<Option<i32>, WinError>;
+}
+
+/// 本物の `wsl.exe`（システムディレクトリ）と `%USERPROFILE%\.wslconfig` を使う [`Wsl`]。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemWsl;
+
+impl Wsl for SystemWsl {
+    fn resolve(&self) -> Result<(), WinError> {
+        wsl2::wsl_exe_path().map(drop)
+    }
+
+    fn probe(&self, timeout: Duration) -> Result<Wsl2Status, WinError> {
+        wsl2::probe(timeout)
+    }
+
+    fn wslconfig(&self) -> Result<Option<WslConfig>, WinError> {
+        wslconfig::load_with_recorder(&wslconfig::default_path()?, &StderrJsonRecorder)
+    }
+
+    fn relay(
+        &self,
+        distro: &DistroName,
+        guest: &str,
+        args: &[OsString],
+        timeout: Duration,
+        interrupt: Option<RelayInterrupt<'_>>,
+    ) -> Result<Option<i32>, WinError> {
+        wsl2::exec_in_guest_with_recorder(
+            distro,
+            guest,
+            args,
+            timeout,
+            interrupt,
+            &StderrJsonRecorder,
+        )
+    }
+}
+
+/// 起動役の本体（main は [`SystemWsl`] を渡すだけ。WIN-1・ERR-2・REPAIR-5）。
+///
+/// 引数の検証（[`map_path_args`]）・`wsl.exe` の確認・前処理（[`preflight`]）の後に、Ctrl+C の受け口（[`install_interrupt_relay`]）を
+/// 登録して [`GUEST_CLI`] へ中継し、終了コードを返す。
+/// 失敗は固定の英文の 1 行 JSON を stderr へ出す。
+pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
+    if let Err(e) = wsl2::validate_relay_args(args) {
+        return fail(e.code());
+    }
+    // パスを取る引数は wsl.exe を起動する前に検証し、置き換える（設計 5 節）。置き換えた引数の受け渡しは
+    // 共有の準備（#4679）と同時に行う。
+    let _mapping = match map_path_args(args) {
+        Ok(m) => m,
+        Err(e) => return fail_invalid(e.message()),
+    };
+    if let Err(e) = wsl.resolve() {
+        return fail(e.code());
+    }
+    let distro = match preflight(
+        || wsl.probe(PREFLIGHT_TIMEOUT),
+        || wsl.wslconfig(),
+        &StderrJsonRecorder,
+    ) {
+        Ok(d) => d,
+        Err(exit) => return exit,
+    };
+    let interrupt = match install_interrupt_relay() {
+        Ok(i) => i,
+        Err(code) => return fail(code),
+    };
+    finish(wsl.relay(
+        &distro,
+        GUEST_CLI,
+        args,
+        relay_deadline(args),
+        Some(interrupt),
+    ))
 }
 
 fn emit(exit: u8, code: &str, message: &str) -> u8 {

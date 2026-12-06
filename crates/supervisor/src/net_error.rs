@@ -14,17 +14,14 @@
 //!   利用者へ返すコードを 4 種（`InvalidArgument`・`Unimplemented`・`ResourceExhausted`・
 //!   `FailedPrecondition`）に絞り、残りは `Internal` に畳む。その出力は試験 `net12_error_mapping` が固定しており、
 //!   本写像へ広げると `HostNetns::detect` の `NotFound`・`PermissionDenied` の出力が変わるため統合しない
-//!
-//! # 同名の `ErrorCode` が無いコード
-//!
-//! `DataLoss` と将来追加されるコード（`NetErrorCode` は `#[non_exhaustive]`）は `Internal` に畳む
-//! （fail-closed。成功や前提違反と取り違えさせない）。[`net_error_to_trait_keeping_code`] は元の分類を
-//! `message` の先頭へ `<NAME>: ` で残す。
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_net::error::{NetError, NetErrorCode};
 
 /// `NetErrorCode` を `ErrorCode` へ同名で写す。`DataLoss` と未知のコードだけ `Internal`。
+///
+/// `DataLoss` と将来追加されるコード（`NetErrorCode` は `#[non_exhaustive]`）は `Internal` に畳む
+/// （fail-closed。成功や前提違反と取り違えさせない）。
 pub fn net_code_to_trait(code: NetErrorCode) -> ErrorCode {
     match code {
         NetErrorCode::InvalidArgument => ErrorCode::InvalidArgument,
@@ -41,7 +38,7 @@ pub fn net_code_to_trait(code: NetErrorCode) -> ErrorCode {
 
 /// `NetError` をコードを保ったまま `TraitError` へ写す（message は net の固定の英文で入力値を含まない）。
 ///
-/// `DataLoss` は `ErrorCode` に対応が無いため `Internal` にし、元のコード名を `message` の先頭へ残す。
+/// `DataLoss` は `ErrorCode` に対応が無いため `Internal` にし、元のコード名を `message` の先頭へ `<NAME>: ` で残す。
 pub fn net_error_to_trait_keeping_code(e: &NetError) -> TraitError {
     if e.code() == NetErrorCode::DataLoss {
         return TraitError::new(

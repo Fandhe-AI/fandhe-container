@@ -1,9 +1,8 @@
-//! コンテナ状態の `inspect` 相当の機械可読出力（SUP-11・TASK-168.1・#523・MS-9）。
+//! コンテナ状態の `inspect` 相当の機械可読出力（SUP-11・TASK-168.1・MS-9）。
 //!
-//! 自動化・AI 自己補修（REPAIR-4）や CLI の `inspect` コマンド（#2775）から呼ばれ、`state.json` の
-//! 1 レコードを 1 個の JSON オブジェクトへ整形する。CLI の `inspect` コマンド（`crates/cli`。#2775）がこの出力をそのまま stdout へ書く（2 つ目の整形は持たない）。
-//! 出力を機械的にパースして型・値域・キー順・値を検証する結合テストは `tests/inspect_output.rs` に置く
-//! （TASK-168.2・#524。#523 で先行追加した試験へ #524 で型・キー順・列挙値の照合を追加した）。
+//! 自動化・AI 自己補修（REPAIR-4）や CLI の `inspect` コマンド（`crates/cli`）から呼ばれ、`state.json` の
+//! 1 レコードを 1 個の JSON オブジェクトへ整形する。CLI の `inspect` コマンドがこの出力をそのまま stdout へ書く（2 つ目の整形は持たない）。
+//! 出力を機械的にパースして型・値域・キー順・値を検証する結合テストは `tests/inspect_output.rs` に置く（TASK-168.2）。
 //!
 //! 契約:
 //! - 読み取りは core の [`StateStore`] 経由のみで、`state.json` の復号・所有者 / 権限 / symlink / サイズ上限 /
@@ -14,41 +13,12 @@
 //! - 値を持たない項目はキーを省略せず `null` を出す（`state.json` は `None` を書かない点との差。項目の
 //!   存在を機械照合できるようにするため）。
 //! - 出力は 1 個の JSON オブジェクト + 末尾 LF 1 個（1 行。改行は LF 固定）。キー順は固定。
-//! - `idMapping`（CORE-6・SEC-5・REPAIR-4・#2388）は launch が実際に使った ID 写像。記録が無ければ（旧 `state.json`・
-//!   `launchIsolation` なし）`null` で、「1 対 1」とは推測しない。あるときは
-//!   `{"model":"single"|"subordinate","uid":[{"containerId":N,"hostId":N,"size":N},...],"gid":[...]}`。
-//!   値は数値と固定語彙だけ（エスケープ不要）。行数は uid・gid とも最大 340 で出力は有界。`hostId` は記録値で、
-//!   権限判断・シグナル送信先に使わない（観測専用）。
-//! - `explicitStop`（SUP-9・REPAIR-4・#2601）は明示 stop の記録で、`"recorded"` / `"not_recorded"` の固定語彙。
-//!   `"not_recorded"` は「明示 stop ではない」を意味しない。#2568 より前の `state.json`（キー無し）・クラッシュ等の
-//!   明示 stop でない終了・`stopped` 以外の状態を区別しない。`"recorded"` は `status` が `stopped` のときだけ現れる。
-//! - `auditCoverage.record`（SEC-4・REPAIR-4・#2601）は縮退の監査記録を記録先へ書けなかったときだけ `"failed"`、
-//!   それ以外は `null`。`null` は「記録された」保証ではない（縮退なし・記録成功・#2468 より前の旧記録を区別しない）。
-//!   `auditCoverage` 自体が `null` のときは出ない。
-//! - `capabilities`（CLI-1・SEC-1・REPAIR-4・#2775）は launcher が適用前に保存した capability の許可上限
-//!   （`create --cap-drop` で狭めた後の値）。記録が無ければ（未 start・旧 `state.json`・`launchIsolation` なし）
-//!   `null` で、OCI 既定とは推測しない。あるときは `{"bounding":[..]}` だけ（番号順の `CAP_*`。最大 41 件）。
-//!   実際に適用・確認した effective / permitted / inheritable / ambient は記録していないため出さない（推測しない）。
-//!   非 root の `process.user` で ambient が空のまま exec すると実効集合は上限より小さく（空にも）なるため、
-//!   `bounding` を「コンテナのプロセスが今持つ集合」と読んではならない。
-//! - `rootReadonly`（CLI-1・SUP-12・REPAIR-4・#2828）は launcher が実際に適用した `root.readonly` の実効値
-//!   （config の値と `create --read-only` の OR。mount の RDONLY・Landlock の root 規則と同じ値）で、`true` / `false`。
-//!   記録が無ければ（未 start・旧 `state.json`・`launchIsolation` なし）`null` で、書き込み可能とは推測しない。
-//! - `exitedAtNanos`（CLI-1・SUP-11・OCI-5・#4057）は supervisor が終了を回収した時点の壁時計（UNIX epoch からのナノ秒の
-//!   正の整数。`state.json` の `exitedAtNanos` と同じ名前・単位）。`stopped` で記録があるときだけ数値、それ以外
-//!   （`created`・`running`・#3682 より前の `state.json`・記録失敗）は `null`。`null` は「終了していない」ことの保証ではない。
-//!   カーネル上の正確な終了時刻ではなく、時計の変更で起動時刻より前になりうる。最大 19 桁で 2^53 を超えうる
-//!   （倍精度で読む利用者は精度を落とす）。観測専用で、権限判断・タイムアウト判定に使わない。
+//! - 各キーの意味と `null` の読み方: `idMapping`・`auditCoverage`・`explicitStop`・`exitedAtNanos`・`capabilities`・`rootReadonly` は
+//!   それぞれの整形関数・アクセサの doc と `InspectReport::to_json` の doc。いずれも観測専用で推測しない（SEC-5・SEC-4・CLI-1）。
 //! - `supervisorPid`・`pid` は記録値でありシグナル送信先・権限判断に使わない（SUP-5・SUP-8）。
 //! - Linux 以外では core が `Unimplemented` を返し、そのまま伝播する（CLI-1）。
-//! - `state <id>`（CLI-1・SUP-11・TASK-79 追補・#1903）は同じ [`InspectReport`] を OCI Runtime Spec の state の項目へ寄せた
-//!   [`InspectReport::to_oci_state_json`] で出す。キーは `ociVersion`・`id`・`status`・`pid`・`bundle`・`annotations` の
-//!   固定順（SUP-11 の拡張項目は `inspect` だけで、`state` には入れない。2026-10-12 のオーナー決定）。
-//!   `ociVersion` はランタイムの準拠版 [`OCI_STATE_VERSION`]（`state.json` 由来ではない）。`pid` は記録があるときだけ出し、
-//!   無ければキーごと省く（`null` は OCI schema の integer に違反し、推測・捏造もしない。start 前の `created` に init の pid は無い）。
-//!   OCI の本文は Linux の `created` / `running` で pid を REQUIRED とするため、start 前だけ差がある（オーナー報告事項）。
-//!   `annotations` は `create --label` の label で（bundle の `config.json` の annotations ではない）、無ければ `{}`。
-//!   値の上限検証は `from_record`（bundle）と core の `Annotations`（64 件・キー 255 B・合計 4 KiB）が持ち、ここでは二重に検証しない。
+//! - `state <id>`（CLI-1・SUP-11・TASK-79 追補）は同じ [`InspectReport`] を OCI Runtime Spec の state の項目へ寄せた
+//!   [`InspectReport::to_oci_state_json`] で出す（キー・`pid`・`annotations` の扱いは同関数の doc）。
 //! - 出力は有界: ID 255 バイト・bundle / cgroupScope 各 4096 バイト以下（core が検証）、
 //!   エスケープで最大 6 倍。untrusted 値（bundle・cgroupScope）は必ずエスケープする。
 
@@ -161,17 +131,29 @@ impl InspectReport {
         self.record.restart_count()
     }
 
-    /// 明示 stop の記録（SUP-9・#2601）。
+    /// 明示 stop の記録（SUP-9・REPAIR-4）。出力の `explicitStop` は `"recorded"` / `"not_recorded"` の固定語彙。
+    /// `"not_recorded"` は「明示 stop ではない」を意味しない。キー無しの旧 `state.json`・クラッシュ等の明示 stop でない終了・
+    /// `stopped` 以外の状態を区別しない。`"recorded"` は `status` が `stopped` のときだけ現れる。
     pub fn explicit_stop(&self) -> ExplicitStop {
         self.record.explicit_stop()
     }
 
-    /// 終了検知時刻（CLI-1・SUP-11・OCI-5・#4057）。`stopped` で記録があるときだけ `Some`。
+    /// 終了検知時刻（CLI-1・SUP-11・OCI-5）。`stopped` で記録があるときだけ `Some`。
+    ///
+    /// 出力の `exitedAtNanos` は supervisor が終了を回収した時点の壁時計（UNIX epoch からのナノ秒の正の整数。`state.json` の
+    /// `exitedAtNanos` と同じ名前・単位）。記録があるときだけ数値、それ以外（`created`・`running`・記録の無い旧 `state.json`・
+    /// 記録失敗）は `null`。`null` は「終了していない」ことの保証ではない。カーネル上の正確な終了時刻ではなく、
+    /// 時計の変更で起動時刻より前になりうる。最大 19 桁で 2^53 を超えうる（倍精度で読む利用者は精度を落とす）。観測専用で、
+    /// 権限判断・タイムアウト判定に使わない。
     pub fn exited_at(&self) -> Option<ExitTime> {
         self.record.status().exited_at()
     }
 
     /// 1 個の JSON オブジェクト（末尾改行なし）へ整形する。
+    ///
+    /// `rootReadonly`（CLI-1・SUP-12・REPAIR-4）は launcher が実際に適用した `root.readonly` の実効値（config の値と
+    /// `create --read-only` の OR。mount の RDONLY・Landlock の root 規則と同じ値）で、`true` / `false`。記録が無ければ
+    /// （未 start・旧 `state.json`・`launchIsolation` なし）`null` で、書き込み可能とは推測しない。
     pub fn to_json(&self) -> String {
         let mut s = String::with_capacity(256);
         s.push_str("{\"id\":");
@@ -239,9 +221,12 @@ impl InspectReport {
         s
     }
 
-    /// launch が実際に適用した capability 集合（CLI-1・SEC-1・REPAIR-4・#2775）。記録が無ければ `null`
-    /// （OCI 既定とは推測しない）。値は固定語彙の `CAP_*` だけ（エスケープ不要）。
-    /// 出すのは許可上限 `bounding` だけ。effective / permitted 等は適用結果を記録していないため出さない。
+    /// launch が実際に適用した capability 集合（CLI-1・SEC-1・REPAIR-4）。記録が無ければ（未 start・旧 `state.json`・
+    /// `launchIsolation` なし）`null` で、OCI 既定とは推測しない。値は固定語彙の `CAP_*` だけ（エスケープ不要）。
+    /// 出すのは launcher が適用前に保存した許可上限（`create --cap-drop` で狭めた後の値）の `{"bounding":[..]}` だけ
+    /// （番号順。最大 41 件）。effective / permitted / inheritable / ambient は適用結果を記録していないため出さない。
+    /// 非 root の `process.user` で ambient が空のまま exec すると実効集合は上限より小さく（空にも）なるため、
+    /// `bounding` を「コンテナのプロセスが今持つ集合」と読んではならない。
     fn push_capabilities(&self, s: &mut String) {
         let Some(caps) = self
             .record
@@ -268,8 +253,11 @@ impl InspectReport {
         s.push('}');
     }
 
-    /// 選ばれた ID 写像のモデルと範囲（CORE-6・SEC-5・REPAIR-4・#2388）。記録が無ければ `null`。値はすべて数値と
-    /// core の固定語彙（エスケープ不要）。
+    /// 選ばれた ID 写像のモデルと範囲（CORE-6・SEC-5・REPAIR-4）。launch が実際に使った写像で、記録が無ければ
+    /// （旧 `state.json`・`launchIsolation` なし）`null` で、「1 対 1」とは推測しない。あるときは
+    /// `{"model":"single"|"subordinate","uid":[{"containerId":N,"hostId":N,"size":N},...],"gid":[...]}`。
+    /// 値はすべて数値と core の固定語彙（エスケープ不要）。行数は uid・gid とも最大 340 で出力は有界。`hostId` は記録値で、
+    /// 権限判断・シグナル送信先に使わない（観測専用）。
     fn push_id_mapping(&self, s: &mut String) {
         use fandhe_container_core::launch_isolation::RecordedIdExtent;
         let Some(m) = self.record.launch_isolation().and_then(|l| l.id_mapping()) else {
@@ -299,8 +287,11 @@ impl InspectReport {
         s.push('}');
     }
 
-    /// 監査の網羅（SEC-4・#2027）。launch が評価した方針とカーネル監査頼みの 2 層の状態。記録が無ければ `null`。
+    /// 監査の網羅（SEC-4）。launch が評価した方針とカーネル監査頼みの 2 層の状態。記録が無ければ `null`。
     /// 値はすべて core の固定語彙（エスケープ不要）。`kernel_audit_requested` は「要求した」だけで「記録された」ではない。
+    /// `auditCoverage.record`（REPAIR-4）は縮退の監査記録を記録先へ書けなかったときだけ `"failed"`、それ以外は `null`。
+    /// `null` は「記録された」保証ではない（縮退なし・記録成功・旧記録を区別しない）。
+    /// `auditCoverage` 自体が `null` のときは出ない。
     fn push_audit_coverage(&self, s: &mut String) {
         use fandhe_container_core::launch_isolation::RecordedAuditCoverage;
         let Some(RecordedAuditCoverage::Evaluated { policy, coverage }) =
@@ -342,6 +333,13 @@ impl InspectReport {
     ///
     /// キーは `ociVersion`・`id`・`status`・`pid`（記録があるときだけ）・`bundle`・`annotations` の固定順。
     /// `pid` は観測専用の記録値でシグナル送信先・権限判断に使わない（SUP-5・SUP-8）。
+    ///
+    /// SUP-11 の拡張項目は `inspect` だけで、`state` には入れない（オーナー決定）。`ociVersion` はランタイムの準拠版
+    /// [`OCI_STATE_VERSION`]（`state.json` 由来ではない）。`pid` は記録があるときだけ出し、無ければキーごと省く（`null` は
+    /// OCI schema の integer に違反し、推測・捏造もしない。start 前の `created` に init の pid は無い）。OCI の本文は Linux の
+    /// `created` / `running` で pid を REQUIRED とするため、start 前だけ差がある（オーナー報告事項）。`annotations` は
+    /// `create --label` の label で（bundle の `config.json` の annotations ではない）、無ければ `{}`。値の上限検証は
+    /// `from_record`（bundle）と core の `Annotations`（64 件・キー 255 B・合計 4 KiB）が持ち、ここでは二重に検証しない。
     pub fn to_oci_state_json(&self) -> String {
         let mut s = String::with_capacity(256);
         s.push_str("{\"ociVersion\":");

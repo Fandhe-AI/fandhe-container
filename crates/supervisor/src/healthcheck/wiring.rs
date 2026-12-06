@@ -2,9 +2,8 @@
 //!
 //! 役割: [`super::run_periodic`] を「monitor の 1 回の呼び出し」の間だけ専用スレッドで回し、戻る前に期限つきで止めて回収する。
 //! 呼び出し元は `crate::run::monitor_with_health`（監視権の取得の後に [`HealthWorker`] を起動し、終了検知・stop・wait の失敗の
-//! 全経路で [`HealthWorker::stop_and_join`] を呼ぶ）と、その外側の `crate::restart::supervise_with_restart_health`
-//! （世代ごとに monitor を呼ぶので、周期実行は再 launch のたびに新しいプロセスへ付け替わる）。supervisor の入口
-//! （`crate::start_entry`）は、起動オプション文書の healthcheck 定義から [`HealthWiring`] を組んで渡す。
+//! 全経路で [`HealthWorker::stop_and_join`] を呼ぶ）と、その外側の `crate::restart::supervise_with_restart_health`。
+//! supervisor の入口（`crate::start_entry`）は、起動オプション文書の healthcheck 定義から [`HealthWiring`] を組んで渡す。
 //! 呼び出し先は `run_periodic`（判定・集約・`health` の記録）と、[`HealthProbeFactory`] が作る [`crate::health::HealthProbe`]
 //! （Linux の本番は [`ExecHealthProbeFactory`] が作る `ExecHealthProbe`）。
 //!
@@ -14,11 +13,7 @@
 //!   スレッドが残った場合は、既存の `thread_settle` が再 launch を `RelaunchFailed` で止める（fail-closed）。
 //! - probe は 1 起動世代につき 1 つ作る（[`HealthProbeFactory::probe_for`]）。pidfd の複製は monitor のスレッド上で
 //!   起動ハンドルから取り、記録された pid を宛先に使わない（SEC-1）。
-//! - 作れないとき（pidfd が無い・非 Linux）は [`FailingProbe`] で周期実行を回す。start_period と retries の後に
-//!   `Unhealthy` になり、`Healthy` にならない（fail-closed）。スレッドを作れないときは `Unhealthy` を 1 回記録する。
-//! - 周期実行のスレッドは `LaunchedProcess` を持てない（`Send` だが `wait` を呼ぶ権利を渡さない）ため、pid だけを持つ
-//!   [`PidView`] を渡す（`run_periodic` と `health` が使うのは `pid()` だけ）。
-//! - 観測イベントはスレッドから有界のチャネルで monitor のスレッドへ運び、`MonitorObserver`（`Sync` でない）へ転送する。
+//! - 作れないとき（pidfd が無い・非 Linux）は [`FailingProbe`] で周期実行を回し、`Healthy` にしない（fail-closed）。
 //!
 //! 未実装（REPAIR-3）: CLI の `create` が healthcheck 定義を文書へ書く処理（書き手が無い間は本番の経路は動かない）、
 //! `monitor_with_capture` への組み込み（本番は `supervise_with_restart` の経路を使う）、
@@ -285,7 +280,8 @@ impl HealthWorker {
         })
     }
 
-    /// スレッドが溜めた観測イベントを `obs` へ転送する（monitor のスレッドから呼ぶ）。
+    /// スレッドが溜めた観測イベントを `obs` へ転送する（monitor のスレッドから呼ぶ。`MonitorObserver` は
+    /// `Sync` でないため、スレッドからは有界のチャネルで運ぶ）。
     pub(crate) fn drain_events(&self, obs: &dyn MonitorObserver) {
         while let Ok(event) = self.events.try_recv() {
             obs.observe(&event);

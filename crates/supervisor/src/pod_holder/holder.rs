@@ -1,35 +1,24 @@
-//! pod 保持役プロセスの本体（Linux のみ。CRI-2・CORE-1・SEC-5・REPAIR-5・#2874。
+//! pod 保持役プロセスの本体（Linux のみ。CRI-2・CORE-1・SEC-5・REPAIR-5。
 //! 設計は `docs/design/pod-namespace-holder.md`）。
 //!
 //! bin の main が第 1 引数 `pod-holder` で [`run`] へ振り分ける。core の
-//! `establish_pod_namespaces`（H1・#2870）で user（写像つき）・ipc・net・mount（hostname を受けたときは uts も。#4610）を作り、
+//! `establish_pod_namespaces` で user（写像つき）・ipc・net・mount（hostname を受けたときは uts も）を作り、
 //! READY を返した後は待つだけ。
 //!
 //! # 手順（案 (a): `unshare(USER)` の後に自身を再 exec して non-dumpable を保つ）
-//! **段 1**（argv は `pod-holder [--share-pid] [--hostname <name>]`。順序は固定。`--share-pid` は pod の pid ns も作る〔#4815〕、
-//! `--hostname` は pod の uts ns を作ってその名前を付ける〔#4610〕）: 引数の検査（hostname は core と同じ規則で再検査。シェルは
+//! **段 1**（argv の形・順序は段 1 の引数を解析する関数の doc）: 引数の検査（hostname は core と同じ規則で再検査。シェルは
 //! 通さない）→ fd 3 以上を閉じる → stdio と SIGTERM の検査 → `PR_SET_DUMPABLE 0` →
 //! 権限モデルを `start` と同じ規則で決める → `/proc/self/exe` を開く → namespace を確立 → 素性を引数に載せて
-//! 開いた fd を `execveat` で再 exec。**段 2**（`pod-holder --stage2 <10 個の 10 進> <0|1>`。user・ipc・net・mnt・uts の dev / ino
-//! で、uts を作らないときは `0 0`。最後は pid の共有）: 直ちに `PR_SET_DUMPABLE 0` →
-//! fd を再度閉じる → 引数・dumpable・素性・`uid_map`・子の不在を照合 → pod-init の空の root を作る（#4808。
-//! `create_pod_root`。mount ns の `CAP_SYS_ADMIN` が要るので capability を落とす前）→ 自分の mount ns の `/dev/shm` に
-//! pod で共有する tmpfs（64 MiB・`nosuid,nodev,noexec`・mode 1777）を載せる（#4821。`mount_pod_shm`）→ pid を共有するときは pod の
-//! pid ns を作って pod-init を PID 1 として fork する（#4815。core の `spawn_pod_init`）→ capability を全て落とす →
-//! READY を書く → stdin を待つ（EOF で 0、予期しない入力で 1。SIGTERM は既定の動作で終わる）。PDEATHSIG は使わない
-//! （#2376 と同じ理由）。
-//!
-//! pid を共有するときの待ちは、stdin の停止の合図と pod-init の終了の先に起きたほうまでで、pod-init が死んだら終了コード 1 で
-//! 終わる（その pid ns では以後 fork できないため。fail-closed）。停止の合図では pod-init を SIGKILL して回収してから終わる。
+//! 開いた fd を `execveat` で再 exec。**段 2**（`pod-holder --stage2 <10 個の 10 進> <0|1>`。形は段 2 の引数を解析する関数の doc）:
+//! 直ちに `PR_SET_DUMPABLE 0` → fd を再度閉じる → 引数・dumpable・素性・`uid_map`・子の不在を照合 →
+//! pod-init の空の root を作る（`create_pod_root`。mount ns の `CAP_SYS_ADMIN` が要るので capability を落とす前）→
+//! 自分の mount ns の `/dev/shm` に pod で共有する tmpfs（64 MiB・`nosuid,nodev,noexec`・mode 1777）を載せる（`mount_pod_shm`）→
+//! pid を共有するときは pod の pid ns を作って pod-init を PID 1 として fork する（core の `spawn_pod_init`。待ちは
+//! `wait_with_pod_init`）→ capability を全て落とす → READY を書く → stdin を待つ（EOF で 0、予期しない入力で 1。
+//! SIGTERM は既定の動作で終わる）。PDEATHSIG は使わない（#2376 と同じ理由）。再 exec する理由は `stage1` の doc。
 //!
 //! 待ちの間に開いている fd は 0〜2 と空の root の fd 1 本（close-on-exec。pod-init〔P5〕が fork で受け継ぐ）。空の root は
 //! どこにも接続しない tmpfs のため、保持役自身の root（段 1 で作った mount ns の private な複製）は変わらない。
-//!
-//! # なぜ再 exec か
-//! `/proc/<pid>/ns/*` の open は `ptrace_may_access` を通り、non-dumpable のプロセスには `mm->user_ns` での
-//! `CAP_SYS_PTRACE` が要る。`mm->user_ns` は exec 時の userns で決まるので、再 exec すると pod の userns になり、
-//! その作成者（親 ns の同 uid）は全 capability を持って開ける。一方 pod の userns の中の capability を持たない
-//! プロセスは開けない。根拠と残余は設計文書の脚注を参照。
 //!
 //! # 契約
 //! 単一スレッドで動く（`CLONE_NEWUSER` の条件）。エラー文言は固定の英文でパス・pid・errno・写像の値を含めない
@@ -388,6 +377,12 @@ fn ns_identity(path: &str) -> Result<NsId, Fail> {
 
 // ---- 段 1 ----
 
+/// 段 1: 引数・stdio・SIGTERM を検査し、namespace を確立して自身を再 exec する（`stage2` へ続く）。
+///
+/// 再 exec する理由: `/proc/<pid>/ns/*` の open は `ptrace_may_access` を通り、non-dumpable のプロセスには `mm->user_ns` での
+/// `CAP_SYS_PTRACE` が要る。`mm->user_ns` は exec 時の userns で決まるので、再 exec すると pod の userns になり、
+/// その作成者（親 ns の同 uid）は全 capability を持って開ける。一方 pod の userns の中の capability を持たない
+/// プロセスは開けない。根拠と残余は設計文書の脚注を参照。
 fn stage1(args: Stage1Args) -> Result<(), StageEnd> {
     let Stage1Args {
         share_pid,

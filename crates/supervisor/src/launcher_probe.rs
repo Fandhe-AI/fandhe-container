@@ -1,18 +1,15 @@
-//! 特権ランチャーの昇格手段（file capability / setuid root）の読み取り専用の診断（#2599・SUP-14・CORE-6）。
+//! 特権ランチャーの昇格手段（file capability / setuid root）の読み取り専用の診断（SUP-14・CORE-6）。
 //!
 //! CLI の `doctor` が `start` と同じ規則で解決したランチャー（[`crate::start_client::classify_launcher_beside`]
 //! が返す `TrustedLauncher`）に対し、必要な `security.capability` が付いているか、または xattr 非対応環境の代替である
 //! setuid root になっているかを判定する。属性は一切変更せず、外部コマンド（`getcap` 等）も起動しない。
-//!
-//! # 構成
-//! - [`decode_vfs_cap`]: `security.capability` のバイト列（外部入力として扱う）の復号。純関数・全 OS で試験できる
-//! - [`assess_elevation`]: 所有者・mode・xattr の読み取り結果から診断を決める。純関数
-//! - `read_launcher_file_caps`（Linux のみ）: `sys` の `lgetxattr` ラッパーで xattr を読む
+//! 復号（[`decode_vfs_cap`]）と判定（[`assess_elevation`]）は純関数で、全 OS で試験できる。
+//! xattr の読み取り（`read_launcher_file_caps`）は Linux のみ。
 //!
 //! # 範囲外（実装済みを装わない。REPAIR-3）
 //! - ランチャー・supervisor の hash / 署名の照合（`docs/design/privilege-separation.md` 12 章の未確認事項のまま。PLUG-11）
 //! - `nosuid` マウント上のランチャーの検出は本モジュールでは行わない（setuid と file capability が効かない。
-//!   cli の `doctor` の `launcher_check` が mountinfo で検出し、最終的にはランチャーが実行時に fail-closed で拒否する。#2661）
+//!   cli の `doctor` の `launcher_check` が mountinfo で検出し、最終的にはランチャーが実行時に fail-closed で拒否する）
 //! - v1（12 バイト）の `security.capability`。カーネルは受け付けるが、`setcap` が書くのは v2 / v3 で期待集合は
 //!   32 bit に収まるため `Malformed` として扱う
 //! - LSM（AppArmor 等）下の挙動
@@ -21,12 +18,10 @@
 //!
 //! # 値の出典
 //! `security.capability` の配置はカーネルの `include/uapi/linux/capability.h`（`VFS_CAP_*`・`XATTR_CAPS_SZ_*`）による。
-//! 下の定数は torvalds/linux のタグ v6.12 の原文と 2026-10-24 に照合した（`security/commoncap.c` の
-//! `get_vfs_caps_from_disk` がリビジョンごとに `XATTR_CAPS_SZ_2` / `_3` との完全一致を要求することも同じ版で確認）。
-//! `libc` 0.2.189 には `VFS_CAP_*`・`XATTR_CAPS_SZ*` の対応物が無いため、`libc` との機械照合（#1840）では覆えず、
-//! 試験 `sup14_vfs_cap_constants_match_kernel_uapi` で原文の値と照合する（#2661）。
-//! `magic_etc`（LE u32）= リビジョン（上位 8 bit）| フラグ（下位 24 bit。bit 0 が effective）、続いて
-//! `{permitted, inheritable}`（LE u32）の組が 2 組（v2 は計 20 バイト）、v3 はさらに `rootid`（LE u32。計 24 バイト）。
+//! 下の定数は torvalds/linux のタグ v6.12 の原文と照合した（`security/commoncap.c` の `get_vfs_caps_from_disk` が
+//! リビジョンごとに `XATTR_CAPS_SZ_2` / `_3` との完全一致を要求することも同じ版で確認）。`libc` 0.2.189 には対応物が無く
+//! `libc` との機械照合では覆えないため、試験 `sup14_vfs_cap_constants_match_kernel_uapi` で原文の値と照合する。
+//! 配置は `decode_vfs_cap` の doc。
 
 use crate::privilege::launcher_file_capability_mask;
 use fandhe_container_core::capabilities::Capability;
@@ -75,6 +70,9 @@ fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 /// `security.capability` の生のバイト列を復号する（外部入力として長さ・リビジョンを検証する）。
 ///
 /// v2（20 バイト）と v3（24 バイト）だけを受ける。それ以外は [`VfsCapDecodeError::Malformed`]。
+///
+/// 配置: `magic_etc`（LE u32）= リビジョン（上位 8 bit）| フラグ（下位 24 bit。bit 0 が effective）、続いて
+/// `{permitted, inheritable}`（LE u32）の組が 2 組（v2 は計 20 バイト）、v3 はさらに `rootid`（LE u32。計 24 バイト）。
 pub fn decode_vfs_cap(bytes: &[u8]) -> Result<FileCaps, VfsCapDecodeError> {
     let bad = VfsCapDecodeError::Malformed;
     let magic = le_u32(bytes, 0).ok_or(bad)?;
@@ -402,7 +400,7 @@ mod tests {
             assess_elevation(0, 0o104_755, &XattrRead::TooLarge),
             A::SetuidRootRestrictedByFileCaps
         );
-        // 期待集合ちょうどの file capability は CAP_SETUID を含まず UID 縮退できない（codex / Bugbot 指摘）。
+        // 期待集合ちょうどの file capability は CAP_SETUID を含まず UID 縮退できない。
         assert_eq!(
             assess_elevation(0, 0o104_755, &present(v2(1, MASK, 0))),
             A::SetuidRootRestrictedByFileCaps

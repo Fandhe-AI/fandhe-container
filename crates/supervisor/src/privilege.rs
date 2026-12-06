@@ -1,41 +1,23 @@
-//! 権限昇格の必要最小集合・検証ロジックと、縮退を実際に適用する `elevate`（SUP-14・SEC-1・TASK-171.1.2・#858／
-//! TASK-171.1.3・#1475・MS-9）。
+//! 権限昇格の必要最小集合・検証ロジックと、縮退を実際に適用する `elevate`（SUP-14・SEC-1・TASK-171.1.2／
+//! TASK-171.1.3・MS-9）。
 //!
 //! # 役割
-//! `sudo` + pty に頼らない権限分離（SUP-14）で、昇格後のプロセスが保持してよい capability を
-//! 「必要最小の集合」に限定する。純ロジック（[`parse_proc_status`]・[`verify_elevation`]・[`plan_reduction`]）は
-//! syscall を呼ばず `unsafe` を含まないため 3 OS の CI で具体値照合できる。実際に縮退を適用する [`elevate`] は
-//! Linux 専用で、`unsafe` を `crate::sys`（Linux 版。事前承認の範囲）の薄いラッパーに閉じる。
+//! `sudo` + pty に頼らない権限分離（SUP-14）で、昇格後のプロセスが保持してよい capability を「必要最小の集合」に限定する。
+//! 純ロジック（[`parse_proc_status`]・[`verify_elevation`]・[`plan_reduction`]）は syscall を呼ばず `unsafe` を含まないため
+//! 3 OS の CI で具体値照合できる。縮退を適用する [`elevate`] は Linux 専用で、`unsafe` は `crate::sys`（事前承認の範囲）に閉じる。
+//! 方式（既定 [`PrivilegeMethod::LauncherAmbient`]・代替 [`PrivilegeMethod::SetuidRoot`]）は #1454 のオーナー判断で承認済み
+//! （`docs/design/privilege-separation.md` 9 章）。どちらも失敗したら fail-closed で、`sudo` へ黙ってフォールバックしない（6 章）。
 //!
-//! # 方式（承認済み。#1454 のオーナー判断 2026-10-10。`docs/design/privilege-separation.md` 9 章）
-//! - 既定: [`PrivilegeMethod::LauncherAmbient`]（特権ランチャー + file capability + ambient capability）
-//! - 代替: [`PrivilegeMethod::SetuidRoot`]（xattr 非対応の環境に限る）
-//! - どちらも失敗したら fail-closed にし、`sudo` へ黙ってフォールバックしない（設計書 6 章）
-//!
-//! # 呼び出し文脈・契約
-//! - 呼び出し元: 特権ランチャー（`fandhe-container-launcher`。`crate::launcher`。#1719）が起動直後に単一スレッドで [`elevate`] を呼び、
-//!   `Ok` のときだけ supervisor の exec へ進む。`Err` のときプロセスは部分的に縮退した状態にあり、
-//!   呼び出し元は exec も特権操作もせず非ゼロで終了する（bounding の削除は戻せないため巻き戻さない）
-//! - [`runtime_required_capabilities`] はランタイム側が一時的に保持する権限であり、コンテナへ渡す
-//!   OCI 既定集合（SEC-1）とは別物
+//! # 契約
+//! - [`runtime_required_capabilities`] はランタイム側が一時的に保持する権限で、コンテナへ渡す OCI 既定集合（SEC-1）とは別物
 //! - カーネル応答（`/proc/<pid>/status`）は外部入力として扱い、長さ・行数を先に検証し、`unwrap`・添字アクセスを使わない
-//! - 検証は fail-closed。過剰権限・不足・`no_new_privs`・uid 0・`PR_SET_KEEPCAPS` の残存 / 未確認・ambient 不一致・
-//!   スレッド数の増加のいずれも `Ok` にしない。keepcaps は `/proc/<pid>/status` に現れないため、
-//!   `prctl(PR_GET_KEEPCAPS)` で読み戻した値を [`KeepCapsState`] として [`verify_elevation`] へ渡す
-//!
-//! # セッション切り離し（要素 (B)。TASK-171.2・#537）
-//! 昇格の方式によらず、起動経路が pty を経由しないことも SUP-14 の要件である。[`detach_session`] が `setsid` で
-//! 新しいセッションへ移り、標準入出力が端末でないこと・制御端末が無いこと・自分がセッションとプロセスグループの
-//! リーダーであることを `/proc/self/stat` の読み戻しで検証する（純ロジックは [`parse_proc_stat`]・
-//! [`verify_session_detached`]）。ランチャーの入口で [`elevate`] より前に呼ばれる。
+//! - セッション切り離し（SUP-14 の要素 (B)。TASK-171.2）は [`detach_session`]。ランチャーの入口で [`elevate`] より前に呼ぶ
 //!
 //! # 本モジュールの範囲外（REPAIR-3。実装済みを装わない）
-//! - fd 検証付き exec（`execveat`・所有者 / 権限の検証）・引数 / 環境変数 / cwd / 継承 fd の入口検証・ランチャー bin:
-//!   `crate::launcher`（#1719。実装済み）
-//! - ambient は exec 後の子孫へ引き継がれる。コンテナの子は core の制限段で消すが、healthcheck の exec など
-//!   supervisor が起動する子での解除は、healthcheck exec では helper 自身は継承したまま動き、コマンドの `execveat` の前に core の再適用が落とす（#2441。設計書 5 章 5・10 章。`docs/design/healthcheck-exec-helper.md`）
-//! - file capability / setuid ビットの付与（インストール）: `scripts/install-privileged-launcher.sh`（#1721。実装済み。
-//!   実機での実行と検証は人間担当: #538・#539）
+//! - ambient は exec 後の子孫へ引き継がれる。healthcheck の helper は継承したまま動き、コマンドの `execveat` の前に
+//!   core の再適用が落とす（#2441。`docs/design/healthcheck-exec-helper.md`）
+//! - fd 検証付き exec・入口検証・ランチャー bin: `crate::launcher`（#1719）。file capability / setuid ビットの付与:
+//!   `scripts/install-privileged-launcher.sh`（#1721。いずれも実装済み。実機での実行と検証は人間担当: #538・#539）
 
 use std::fmt;
 
@@ -54,7 +36,7 @@ pub const MAX_STATUS_BYTES: usize = 64 * 1024;
 /// `/proc/<pid>/status` として受け入れる最大行数。
 pub const MAX_STATUS_LINES: usize = 512;
 
-/// 権限取得の方式（設計書 3・9 章。#1454 のオーナー判断 2026-10-10 で承認済み）。
+/// 権限取得の方式（設計書 3・9 章。#1454 のオーナー判断で承認済み）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrivilegeMethod {

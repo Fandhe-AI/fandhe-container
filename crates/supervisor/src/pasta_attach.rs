@@ -2,39 +2,21 @@
 //! （NET-9・NET-6・CORE-1・ERR-1・REPAIR-4・REPAIR-5・SEC-4・#1940。方式は `docs/design/rootless-network.md` 12.2・12.10）。
 //!
 //! # 役割と呼び出し文脈
-//!
 //! - start の手順 7（`ProductionStartDeps::build_launcher`）が、起動オプションの network が `Attachable`
 //!   （ユーザー定義名。rootless）のときだけ、本モジュールの [`PastaAttachHook`] を core の
 //!   `ProductionLauncherBuilder::netns_attach_hook` へ渡し、できた launcher を [`PastaAttachingLauncher`] で包む。
 //! - core の launcher は PID 1 の exec の直前の同期点で netns と user namespace の fd 2 本を渡し、
 //!   [`PastaAttachHook::attach`] を呼ぶ。フックは **holder の起動 → pasta の起動と準備完了の待ち** の順で行い、
 //!   成功したときだけ core が PID 1 へ合図する（12.2 の (2)〜(6)）。pasta の準備が整う前に entrypoint は動かない。
-//! - launch が成功すれば [`PastaAttachingLauncher::launch`] が起動済みの holder と pasta を
-//!   [`PastaGuardedProcess`] に載せて返す。以後は supervisor の監視（`wait`）が、途中死の検出・PID 1 の回収後の
-//!   pasta → holder の停止・`@pasta/<id>` の削除を行う（12.10）。
-//!
-//! # 後始末の保証（逆順の巻き戻し）
-//!
-//! - フックの途中の失敗: 起動済みのものを逆順（pasta → run dir → holder）に止めてから `Err` を返す
-//! - launch が `Ok` の後で失敗: [`PastaAttachingLauncher::launch`] が受け渡し口に残った分を同じ順序で止める
-//! - PID 1 の回収後・`terminate`・ハンドルの drop: pasta を止め、holder を止め、`@pasta/<id>` を消す（1 回だけ）
+//! - フックは core の launch の単一スレッドの区間から呼ばれる。スレッドを作らず、`stderr_sink` も呼ばない。この区間で
+//!   出すログは [`PastaLogBuffer`] に積み、start の報告の後に `StartDeps::flush_deferred_logs` が出す
+//!   (準備期限超過・放棄の経路を含む全終端。deps が戻らない経路は入口の後ろ盾が同じバッファを出す)。
 //! - 途中死: pasta か holder が先に死んだら **分離を緩めず** コンテナへ SIGTERM を送り、[`TERM_GRACE`] を超えたら
 //!   SIGKILL する（ネットワーク無しで続けない。公開ポートが黙って消えない）。終了は通常の経路で restart policy に流れる
 //!
-//! # 単一スレッドの区間
-//!
-//! フックは core の launch の単一スレッドの区間から呼ばれる。スレッドを作らず、`stderr_sink` も呼ばない。この区間で
-//! 出すログは [`PastaLogBuffer`] に積み、start の報告の後に `StartDeps::flush_deferred_logs` が出す
-//! (準備期限超過・放棄の経路を含む全終端。deps が戻らない経路は入口の後ろ盾が同じバッファを出す。
-//! 取り出しで空にするので 1 度だけ。#3359)。
-//!
 //! # 将来仕様・残余（REPAIR-3）
-//!
-//! - **restart の再 launch**: 同じ launcher とフックを通る形（起動の経路を 1 つ）だが、本番 launcher の再 launch は
-//!   #2043 で再 launch 自体は成立したが、pasta 構成での restart は未確認（#341・#3331）。本モジュールの時点では保証しない
-//! - CLI の `--network` の受け口と start での D10 の再照合は #3329 で実装済み(手順 2c で `network_definition::check_pasta_definition`)、実機の通し確認は
-//!   `tests/pasta_launch_rootless.rs`（#3331。実行と結果の記録は #341）
-//!   （SEC-4 の監査への記録は #3330 で実装済み。入口が `PastaLogBuffer::take_tamper` を配送する）
+//! - **restart の再 launch**: 同じ launcher とフックを通る形（起動の経路を 1 つ）だが、pasta 構成での restart は未確認で保証しない。
+//!   実機の通し確認は `tests/pasta_launch_rootless.rs`（#3331。実行と結果の記録は #341）
 //!
 //! Linux 専用（`lib.rs` で cfg）。エラーと構造化ログは固定語彙で、パス・argv・入力値を含めない（ERR-1）。
 
@@ -1180,6 +1162,8 @@ impl PastaWiring {
 }
 
 /// `NetnsAttachHook` の実装。順序は holder → pasta（12.2 の (2)〜(4)）。
+///
+/// フックの途中で失敗したら、起動済みのものを逆順（pasta → run dir → holder）に止めてから `Err` を返す。
 pub struct PastaAttachHook {
     backend: Arc<dyn PastaAttachBackend>,
     slot: Slot,

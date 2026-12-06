@@ -1,5 +1,5 @@
 //! `/etc/passwd` に載らないユーザー（LDAP・sssd 等）の所有者名を NSS から得る（`getent passwd <uid>`。
-//! CORE-6・SEC-5・REPAIR-5・#2390。判断記録は `docs/design/subid-owner-resolution.md`）。
+//! CORE-6・SEC-5・REPAIR-5。判断記録は `docs/design/subid-owner-resolution.md`）。
 //!
 //! # 役割
 //! `id_model::resolve_rootless_id_source`（`start` と pull 時の展開の所有者）と CLI の `doctor` が呼ぶ
@@ -9,29 +9,17 @@
 //!
 //! # 安全側の条件
 //! - 実行ファイルは固定の絶対パス候補のみ（`PATH` を探索しない）。実体と全祖先ディレクトリが root 所有で
-//!   group / other から書き込めないことを確かめる。満たさなければ「利用不可」（従来どおり数値 uid の行だけで照合）。
+//!   group / other から書き込めないことを確かめる。満たさなければ「利用不可」（数値 uid の行だけで照合）。
 //! - 子は環境変数を持たず（`LD_*` を渡さない）、stdin / stderr は null、ambient capability は exec 直前に消す。
 //! - 期限（既定 5 秒）を超えたら kill して回収する。期限は子の終了待ちだけでなく標準出力の読み取りにも適用する
-//!   （バックグラウンドの孫が標準出力を継承して EOF が来なくても期限で打ち切る。REPAIR-5）。標準出力は
-//!   `UnixStream` 対の読み取り側を読み取りタイムアウトつきで読む（読み取り用スレッドも `unsafe` も使わない。
-//!   `start_entry` の手順 8 より前に常駐スレッドを作らない制約）。出力は 4 KiB まで。全体期限は読み取りのたびに
-//!   確認し、少量ずつ出力され続けても超えて待たない。子は専用プロセスグループで起動し、期限切れ・出力超過時は
-//!   グループごと kill して孫まで後始末する（`sys::kill_process_group`）。グループ kill は**未回収の子**
-//!   （ゾンビは pid / pgid を保持する）にだけ送る。`try_wait` は標準出力の EOF を得てから呼び、回収済みの子の
-//!   pgid へは送らない（空になったグループの pgid が別プロセスへ再利用される窓をなくす。#2545・REPAIR-5）。
-//! - 呼び出し元が root（real / effective / saved / fs uid のどれかが 0）のときは `getent` を起動しない
-//!   （実 uid / 実効 uid が 0 の exec は ambient を消してもファイルの capability が全ビットとみなされる。
-//!   passwd に行があれば成功する。`RefusedAsRoot`。uid を落として引く方式は #2241 で rootful が承認された
-//!   ときに再検討する。#2545・SEC-5）。
-//! - `argv[0]` は選んだ候補のパスにする（実体は `canonicalize` 後のパスで exec する）。busybox 等の multi-call
-//!   バイナリがアプレットを `argv[0]` の basename で解決するため（#2545）。
-//! - `/etc/nsswitch.conf` の `subid:` の最初の語が `files` 以外（libsubid・sssd・FreeIPA 等。shadow 4.13 の `nss.c`
-//!   に合わせた判定。#2636）の構成は、ファイルを読む方式では範囲を得られないため `SubidSourceProbe::NameService` として検出し、`id_model` が起動を拒否する（#2545）。
-//! - 終了コード 2（キー無し）は、`/etc/nsswitch.conf` の passwd 系が `files` 等のローカル源だけのときに限り
-//!   「名前なし」とする。LDAP・sssd 等の遠隔源があるときは NSS の障害と区別できないため `Err`（起動拒否）。
+//!   （REPAIR-5）。子は専用プロセスグループで起動し、期限切れ・出力超過時はグループごと kill して孫まで後始末する
+//!   （詳細は `run_getent`・`kill_and_reap` の doc）。
+//! - 呼び出し元が root（real / effective / saved / fs uid のどれかが 0）のときは `getent` を起動しない（`RefusedAsRoot`）。
+//!   uid を落として引く方式は #2241 で rootful が承認されたときに再検討する（SEC-5）。
+//! - `/etc/nsswitch.conf` の `subid:` が `files` 以外の構成は `SubidSourceProbe::NameService` として検出し、`id_model` が起動を拒否する。
 //! - 参照の失敗・不正な出力・期限切れは `Err`（fail-closed）。名前の有無を判定できないまま 1 対 1 写像へ落とさない。
 //!   信頼できる `getent` が無い（`LookupUnavailable`）ときは、名前の行が自分のものか判定できないため、
-//!   subuid / subgid に名前の行がある構成を `id_model` が拒否する（数値 uid の行だけなら従来どおり。#2545）。
+//!   subuid / subgid に名前の行がある構成を `id_model` が拒否する（数値 uid の行だけなら拒否しない）。
 //!
 //! エラー文言は固定の英語で、ユーザー名・パス・errno・出力内容を含めない。
 
@@ -78,7 +66,8 @@ pub enum OwnerLookupFailure {
     AbsenceUnconfirmed,
     /// 出力が不正（欄不足・uid 不一致・上限超過等）。
     UnusableEntry,
-    /// 呼び出し元が root のため NSS を引かなかった。
+    /// 呼び出し元が root のため NSS を引かなかった（実 uid / 実効 uid が 0 の exec は、ambient を消してもファイルの
+    /// capability が全ビットとみなされるため。passwd に行があれば成功する）。
     RefusedAsRoot,
 }
 
@@ -548,6 +537,8 @@ mod linux {
     ///
     /// 期限は終了待ちと出力の読み取りの両方に掛かる。標準出力は `UnixStream` 対の片側を子へ渡し、親側を
     /// 短い読み取りタイムアウトで読む。孫が標準出力を持ち続けて EOF が来ない場合も期限で `Timeout` にする。
+    /// 読み取り用スレッドも `unsafe` も使わない（`start_entry` の手順 8 より前に常駐スレッドを作らない制約）。全体期限は
+    /// 読み取りのたびに確認し、少量ずつ出力され続けても超えて待たない。出力は `MAX_GETENT_OUTPUT_BYTES` まで。
     ///
     /// 回収（`try_wait`）は EOF を得てからにする。EOF 前に回収すると、期限切れで送るグループ kill が回収済みの
     /// pgid 宛てになるため（ゾンビは pid / pgid を保持するので、未回収の間は誤送信が起きない。#2545・REPAIR-5）。

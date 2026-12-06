@@ -18,17 +18,6 @@
 //! containerd v2.1.0 の一次情報: `cmd/containerd-shim-runc-v2/runc/util.go` の `ShouldKillAllOnExit`（31〜47 行。
 //! pid の namespace が path なしで宣言されていなければ真）と、`cmd/containerd-shim-runc-v2/task/service.go` の
 //! `handleInitExit`（696〜713 行。真なら `p.KillAll` の後に init の終了を公開する）。
-//!
-//! # 結果の構造化ログ
-//!
-//! 1 行 1 JSON（`component` = `supervisor`・`event` = `pid_shared_kill_all`）で、`outcome`（`killed`・`was_empty`・
-//! `already_absent`・`no_cgroup`・`failed`）・`killed`（止める前に数えた件数。数えられなければ `null`）・`code`（失敗の
-//! コード。期限切れは `TIMEOUT`）を出す。パス・pid は載せない。
-//!
-//! 失敗（期限切れ・権限不足等）の扱い: 終了の記録は続けるが、監視ループは `MonitorOutcome::ExitedProcessesRemain` を
-//! 返し、再起動ループは再 launch しない（旧い世代の子孫が残った cgroup に新しい init を起動しない。fail-closed）。回収の
-//! 経路は `Stopped` の記録を続け（init は回収済み）、終了コードだけを INTERNAL にする。停止の経路の配置は start 時に保持した値（`Running::placement`）で、ストアを読み直さない
-//! （同じ ID の削除・再作成で別の世代を止めない）。残ったプロセスは delete の空の確認が拒否する（何も止めずに失敗する）。
 
 use fandhe_container_core::traits::{CgroupPlacement, ContainerId, ErrorCode, TraitError};
 
@@ -39,6 +28,12 @@ const KILL_ALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// 記録した配置のコンテナ cgroup を kill-all し、結果を構造化ログに 1 行出す（失敗も `Err` で返す）。
 ///
 /// 配置が無い（cgroup を作っていない）ときは何もせず `no_cgroup` を出して `Ok`。
+///
+/// 失敗（期限切れ・権限不足等）の扱い: 終了の記録は続けるが、監視ループは `MonitorOutcome::ExitedProcessesRemain` を
+/// 返し、再起動ループは再 launch しない（旧い世代の子孫が残った cgroup に新しい init を起動しない。fail-closed）。
+/// 回収の経路は `Stopped` の記録を続け（init は回収済み）、終了コードだけを INTERNAL にする。停止の経路の配置は
+/// start 時に保持した値（`Running::placement`）で、ストアを読み直さない（同じ ID の削除・再作成で別の世代を止めない）。
+/// 残ったプロセスは delete の空の確認が拒否する（何も止めずに失敗する）。
 pub(crate) fn kill_remaining(
     id: &ContainerId,
     placement: Option<&CgroupPlacement>,
@@ -110,6 +105,10 @@ pub(crate) fn force_failure_for_test(code: Option<ErrorCode>) {
 }
 
 /// 結果の 1 行（末尾改行つき）。値は固定語彙と数値だけ。
+///
+/// 1 行 1 JSON（`component` = `supervisor`・`event` = `pid_shared_kill_all`）で、`outcome`（`killed`・`was_empty`・
+/// `already_absent`・`no_cgroup`・`failed`）・`killed`（止める前に数えた件数。数えられなければ `null`）・`code`（失敗の
+/// コード。期限切れは `TIMEOUT`）を出す。パス・pid は載せない。
 fn kill_all_line(outcome: &str, killed: Option<u32>, code: Option<ErrorCode>) -> String {
     let killed = killed.map_or_else(|| "null".to_owned(), |n| n.to_string());
     let code = code.map(|c| c.as_str()).unwrap_or("");

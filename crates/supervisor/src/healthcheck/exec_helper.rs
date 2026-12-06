@@ -1,33 +1,24 @@
 //! healthcheck の exec 専用 helper プロセスの本体（SUP-4・SUP-6・SEC-1・SEC-4・REPAIR-5・#2441）。
 //!
 //! # 役割と呼び出し文脈
-//! supervisor 本体は logs 捕捉スレッド等を持つ多スレッドのため、`setns` を伴う exec 共通関数
-//! （`exec::run_command_with_pidfd_output`）を直接呼べない（core が `Threads: 1` を強制する）。そこで本番アダプタ
-//! `ExecHealthProbe`（`healthcheck::exec_probe`）は probe のたびに `/proc/self/exe healthcheck-exec ...` を新しい
-//! プロセスとして起動し、その単一スレッドのプロセスの中で exec の通しを実行する（`netns-holder` と同じ「自分自身を
-//! 別サブコマンドで再実行する」方式。判断記録は `docs/design/healthcheck-exec-helper.md`）。bin の `main` が
-//! [`is_health_exec_invocation`] で `run_main` より前に振り分ける。
+//! supervisor 本体は多スレッドのため、`setns` を伴う exec 共通関数（`exec::run_command_with_pidfd_output`）を直接
+//! 呼べない（core が `Threads: 1` を強制する）。そこで本番アダプタ `ExecHealthProbe`（`healthcheck::exec_probe`）は
+//! probe のたびに `/proc/self/exe healthcheck-exec ...` を新しいプロセスとして起動し、その単一スレッドの中で exec の
+//! 通しを実行する（`netns-holder` と同じ自分自身の再実行方式。判断記録は `docs/design/healthcheck-exec-helper.md`）。
 //!
 //! # 契約（fd の割り当てと結果の返し方）
 //! - fd 0: 起動時の pidfd の複製（対象 pid1 の固定。SEC-1。core が pidfd と記録 pid の一致を照合する）
 //! - fd 1: コマンドの stdout / stderr の出力先（結合した 1 本）。helper 自身は書かない
 //! - fd 2: 結果行 1 本（[`HealthExecLine`]。`FCHX1 ...`）。core の診断 JSON 行も同じ fd へ出る
 //! - 環境変数は空・cwd は `/`。引数は [`HealthExecArgs`] の形式
-//!
-//! # 処理順
-//! `close_fds_from(3)` → `set_dumpable(false)` → 引数の解釈 → 状態の読み込みと前提検査（`Running`・pid・所有者。
-//! 不一致は `stale` で、exec も監査もしない）→ launch 時の env 上書きの読み込み → 監査の記録先の構築
-//! （`FileAuditSink` を直接使う。単一スレッドのため中継を通さず、段が落ちない。SEC-4）→ exec の通し → 結果行。
-//!
-//! # ambient capability（SEC-1）
-//! helper 自身は ambient capability を継承したまま動く（rootful の `setns`・cgroup join に必要）。コマンドの
-//! `execveat` の前に、core の再適用（`reapply_restrictions`）が bounding・ambient・permitted を落として読み戻す。
+//! - ambient capability（SEC-1）: helper 自身は ambient capability を継承したまま動く（rootful の `setns`・cgroup join に
+//!   必要）。コマンドの `execveat` の前に、core の再適用（`reapply_restrictions`）が bounding・ambient・permitted を
+//!   落として読み戻す。
 //!
 //! # 未実装・残余（REPAIR-3）
 //! - launch 時 env の読み込み（`container_options::store::launch_env_for`）は、本来 I/O が止まり得るため期限つきの
-//!   作業スレッドで包むべきだが、helper は単一スレッドを保つ必要があるため包まない。helper 全体の期限は
-//!   exec の期限（アダプタの `T` より短い）と、supervisor 側の exec 子 cgroup の `cgroup.kill` で縛る（helper へ
-//!   シグナルは送らない。固まった helper は supervisor が `Child` を保持して次の probe を `Unavailable` にする）。
+//!   作業スレッドで包むべきだが、単一スレッドを保つ必要があるため包まない。helper 全体の期限は exec の期限
+//!   （アダプタの `T` より短い）と、supervisor 側の exec 子 cgroup の `cgroup.kill` で縛る（helper へシグナルは送らない）。
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -304,6 +295,8 @@ pub fn line_from_result(
 }
 
 /// helper の入口。`args` はサブコマンド名を除いた引数列。結果行を fd 2 へ書き、書けたら 0、書けなければ 1 を返す。
+///
+/// 処理順: `close_fds_from(3)` → `set_dumpable(false)` → 引数の解釈 → `execute`（以降は結果行を返す）。
 pub fn run_health_exec_main<I>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = OsString>,
@@ -330,6 +323,10 @@ where
 }
 
 /// 前提検査から exec の通しまで。結果行を返す。
+///
+/// 処理順: 状態の読み込みと前提検査（`Running`・pid・所有者。不一致は `stale` で、exec も監査もしない）→ launch 時の
+/// env 上書きの読み込み → 監査の記録先の構築（`FileAuditSink` を直接使う。単一スレッドのため中継を通さず、段が
+/// 落ちない。SEC-4）→ exec の通し。
 fn execute(args: &HealthExecArgs) -> HealthExecLine {
     let failed = |e: TraitError| HealthExecLine::Failed {
         code: e.code(),

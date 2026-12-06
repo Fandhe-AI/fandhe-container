@@ -1,10 +1,13 @@
 //! rootless の ID 写像モデル（1 対 1 か `/etc/subuid`・`/etc/subgid` の範囲写像か）を選ぶ純ロジック
-//! （CORE-6・SEC-5・#2243。TASK-157）。
+//! （CORE-6・SEC-5。TASK-157）。
 //!
 //! # 役割
 //! `start_entry` の本番 `StartDeps`（Linux 限定）が `/etc/subuid`・`/etc/subgid`・`/etc/passwd` を読んだ結果を受け、
 //! core の本番 launcher へ `RootlessSingleId` と `RootlessSubordinateIds` のどちらを渡すかを決める。
 //! ファイル I/O と core の型への写しは Linux 側が行い、本モジュールは OS に依らず 3 OS の CI で具体値照合できる。
+//! 所有者名（passwd 優先・無ければ NSS）の得方は `read_owner_name`、名前を引けない場合・`subid:` が `files` 以外の場合の拒否規則は
+//! `diagnose_rootless_id_source_with` の doc に書く。
+//! `start`・pull 時の展開の所有者・CLI の `doctor` が同じ関数を呼び、診断と `start` の判定を食い違わせない。
 //!
 //! # 選択規則（subuid / subgid 各ファイルを個別に分類して 2 つ組で判定する）
 //!
@@ -18,28 +21,6 @@
 //! - 範囲があるのに helper（`newuidmap` / `newgidmap`）が無い・検証に通らない場合は、core の launcher 構築が失敗する。
 //!   helper が無いことを理由に `SingleId` へ縮退しない（設定が範囲写像の意図を示しているため）。
 //! - real uid と effective uid が食い違う場合の範囲写像は拒否する（`newuidmap` は real uid で所有者を確かめる）。
-//!
-//! # 所有者名（passwd 優先・無ければ NSS）
-//! `/etc/subuid` の第 1 欄は多くがユーザー名のため、`/etc/passwd` を上限つきで直接読み、uid 欄が実効 uid と一致する
-//! 最初の行の第 1 欄を名前にする（[`owner_name_from_passwd`]）。環境変数 `USER` は信頼しない（CLI が起動時に消す。
-//! 利用者が書き換えられる入力でもある）。argv で渡す案・数値 uid だけで照合する案は採らない。
-//! `/etc/passwd` に行が無い（LDAP / sssd 等）ときだけ、`user_db::resolve_owner_name` が固定パスの `getent` を
-//! 期限つきで実行して NSS の名前を得る（`newuidmap` が NSS で呼び出し元を解決するのに合わせる。#2390）。
-//! NSS の参照失敗・期限切れ・不正な出力は fail-closed（黙って 1 対 1 へ落とさない）。信頼できる `getent` が無いときは
-//! 名前なしで数値 uid の行だけで照合する（`doctor` が通知する）。ただし、そのとき選ばれるモデルが 1 対 1 で、
-//! subuid / subgid に**名前の行**（第 1 欄が `u32` でない行）があれば、自分の行か判定できないため拒否する
-//! （`RefusalReason::OwnerUndetermined`。数値行だけ・ファイル無しなら従来どおり。#2545）。
-//! `/etc/nsswitch.conf` の `subid:` の最初の語が `files` 以外（範囲を NSS から配る構成。shadow 4.13 の `nss.c` に合わせた
-//! 判定。#2636）は、ファイルを読む方式では範囲を得られない
-//! ため拒否する（`SubidFromNameService`。読めない・NUL などで判定できないのは `NsswitchUnusable`。#2545）。
-//!
-//! # doctor との共用
-//! 設定ファイルの既定位置（`SYSTEM_*`）・passwd の読み取り（`read_owner_name`）・subuid / subgid の分類
-//! （`probe_sub_id_file`）は Linux 限定で公開し、`start`（`start_entry` の `resolve_launch_privilege`）と
-//! pull 時の展開の所有者（cli の `image_ownership`。`resolve_rootless_id_source`。#2389）と
-//! CLI の `doctor`（`doctor::id_mapping_check`。#2387）が同じ関数を呼ぶ。診断と `start` の判定を食い違わせない。
-//! 判定の本体は型つきの拒否理由を返す `diagnose_rootless_id_source_with` で、`resolve_rootless_id_source*` は
-//! その結果を `TraitError` と範囲写像の入力元へ写す薄い包みである（`doctor` は文字列比較をせず `RefusalReason` で分岐する。#2545）。
 //!
 //! エラー文言は固定の英語で、ユーザー名・パス・errno・ファイルの内容を含めない。
 
@@ -255,6 +236,10 @@ fn read_bounded(path: &std::path::Path, limit: u64) -> std::io::Result<Option<Ve
 
 /// `passwd` を上限つきで読み、`effective` の名前を返す（`start` と `doctor` が共用。#2387）。
 ///
+/// `/etc/subuid` の第 1 欄は多くがユーザー名のため、`/etc/passwd` を上限つきで直接読み、uid 欄が実効 uid と一致する
+/// 最初の行の第 1 欄を名前にする（[`owner_name_from_passwd`]）。環境変数 `USER` は信頼しない（CLI が起動時に消す。
+/// 利用者が書き換えられる入力でもある）。argv で渡す案・数値 uid だけで照合する案は採らない。
+///
 /// ファイルが無ければ `None`（名前なしで数値 uid の行だけ照合する）。上限超過・その他の I/O 失敗・書式不正は
 /// 固定文言の `FailedPrecondition`。
 #[cfg(target_os = "linux")]
@@ -344,6 +329,15 @@ pub fn resolve_rootless_id_source_with(
 /// 順序: 所有者名 → `SubIdOwner` の規則 → `nsswitch.conf` の `subid:` → subuid / subgid の分類 → モデルの選択 →
 /// 名前を引けないときの判定(`check_owner_determinable`)。範囲の写像・helper の検証は含まない(`start` では core の
 /// launcher が担う段で、`doctor` が同じ core の関数で別途行う)。
+///
+/// 所有者名は passwd 優先で、行が無い（LDAP / sssd 等）ときだけ `user_db::resolve_owner_name` が固定パスの `getent` で
+/// NSS の名前を得る（`newuidmap` が NSS で呼び出し元を解決するのに合わせる）。NSS の参照失敗・期限切れ・不正な出力は
+/// fail-closed（黙って 1 対 1 へ落とさない）。信頼できる `getent` が無いときは名前なしで数値 uid の行だけで照合する
+/// （`doctor` が通知する）。ただし、そのとき選ばれるモデルが 1 対 1 で、subuid / subgid に**名前の行**（第 1 欄が `u32` でない行）
+/// があれば、自分の行か判定できないため拒否する（`RefusalReason::OwnerUndetermined`。数値行だけ・ファイル無しなら拒否しない）。
+/// `nsswitch.conf` の `subid:` の最初の語が `files` 以外（範囲を NSS から配る構成。shadow 4.13 の `nss.c` に合わせた判定）は、
+/// ファイルを読む方式では範囲を得られないため拒否する（`SubidFromNameService`。読めない・NUL などで判定できないのは
+/// `NsswitchUnusable`）。`resolve_rootless_id_source*` はこの結果を `TraitError` と範囲写像の入力元へ写す薄い包み。
 #[cfg(target_os = "linux")]
 pub fn diagnose_rootless_id_source_with(
     real: u32,

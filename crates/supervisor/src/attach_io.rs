@@ -2,32 +2,22 @@
 //! （SUP-7・SUP-3・CRI-6・SEC-1・REPAIR-5・#4074。設計は `docs/design/cri-streaming-server.md` の D3・D8・D9）。
 //!
 //! # 役割
-//! core の `LaunchedProcess` は `take_output`（stdout / stderr の pipe）・`take_stdin`（stdin の書き込み端）・
-//! `take_pty_master`（tty の master）を各 1 回だけ返す。tty のコンテナでは出力が master 1 本に載るため、
-//! 「master をログの捕捉（`LogCapture`）の stdout 1 本として渡す」と「attach 用に master の複製を世代の保持先
-//! （[`crate::control::target::SignalSlot`] の `Active`）へ渡す」を、取り出しの順序に依存せず両立させる必要がある。
-//! [`AttachIoProcess::wrap`] が構築の時点でそれを分ける。
+//! core の `LaunchedProcess` は `take_output`・`take_stdin`・`take_pty_master` を各 1 回だけ返す。tty のコンテナでは
+//! 出力が master 1 本に載るため、「master をログの捕捉（`LogCapture`）の stdout 1 本として渡す」と「attach 用に
+//! master の複製を世代の保持先（[`crate::control::target::SignalSlot`] の `Active`）へ渡す」を、取り出しの順序に
+//! 依存せず両立させるため、[`AttachIoProcess::wrap`] が構築の時点で分ける。
 //!
 //! # 呼び出し文脈（ここが唯一の適用点）
 //! - 起動: `start_entry::launch_prepared` が `launch_claimed` の戻りのプロセスを包む（`ControlledProcess::new`〔`install`〕より前）
 //! - 再起動: `restart::LauncherRelauncher::relaunch` が launch 直後に包む（捕捉の `take_output` より前）
 //!
-//! 包んだ後は、`ControlledProcess::new` が `take_stdin` / `take_pty_master` をスロットへ移し、捕捉が `take_output` で
-//! master の読み取り側（tty）または core の pipe（非 tty）を受け取る。この順序の逆転（起動と再起動で `take_output` と
-//! `ControlledProcess::new` の順が逆）が、`ControlledProcess::new` だけで分けられない理由である。
-//!
 //! # 契約
 //! - tty（`take_pty_master` が `Some`）: 元の master を [`PtyOutputReader`] に包んで `ContainerOutput.stdout` の 1 本として返し
-//!   （`stderr` は `None`。tty は stdout と stderr が混ざる）、`as_fd().try_clone_to_owned()`（`F_DUPFD_CLOEXEC`）の複製を
-//!   `PtyMaster::from_received` で検証し直して `take_pty_master` で返す。複製できなければログの捕捉を優先し、attach の口だけを
-//!   閉じる（kind 9 は `NoHandle`。#4075）。core の stdout / stderr の pipe は取り出して閉じる（init が pty の slave で fd 1 / 2 を置き換えた後で、
-//!   `launch` は master を受け取ってから戻るため、書き込み端は誰にも残らない。core の `attach_launch_pty` を参照）
+//!   （`stderr` は `None`。tty は stdout と stderr が混ざる）、`F_DUPFD_CLOEXEC` の複製を `PtyMaster::from_received` で検証し直して返す
 //! - 非 tty: `take_output` は内側へ転送し、`take_stdin` は構築時に取り出して保持した書き込み端を 1 回だけ返す
-//! - fail-closed（D8。要求より弱いコンテナを動かさない）: 端末を期待したのに master が届かない、stdin を期待した非 tty で書き込み端が
-//!   届かない場合は `Err`。呼び出し側がプロセスを回収して失敗にする
+//! - fail-closed（D8。要求より弱いコンテナを動かさない）: 期待した入出力（[`AttachExpectation`]）が届かなければ `Err`
 //! - そのほかのメソッドはすべて内側へ転送する（転送漏れは restart 後の exec 拒否・seccomp 応答者の欠落などになる）
-//!
-//! `unsafe` は書かない。Linux 限定（pty と stdin の pipe は Linux の launcher だけが渡す）。
+//! - `unsafe` は書かない。Linux 限定（pty と stdin の pipe は Linux の launcher だけが渡す）
 
 use std::io::{self, Read};
 use std::num::NonZeroU32;
@@ -121,6 +111,9 @@ impl AttachIoProcess {
         }))
     }
 
+    /// tty の入出力を分ける。core の stdout / stderr の pipe は取り出して閉じる（init が pty の slave で
+    /// fd 1 / 2 を置き換えた後で、`launch` は master を受け取ってから戻るため、書き込み端は誰にも残らない。
+    /// core の `attach_launch_pty` を参照）。
     fn wrap_tty(inner: Box<dyn LaunchedProcess>, master: PtyMaster) -> Self {
         // core の pipe は使わない（init は pty の slave で fd 1 / 2 を置き換え済み）。取り出して閉じる。
         drop(inner.take_output());

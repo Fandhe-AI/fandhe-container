@@ -1,15 +1,13 @@
 //! `systemd-run` の探索と信頼判定、実行ユーザーの判定（CORE-3・CORE-4・PLUG-11・CLI-1・#2133）。
 //!
-//! [`crate::start_client`]（`start` の事前検査。CLI の `start` と plugin-cri の `start` が共有。#2434）と、CLI の `doctor`
-//! （CORE-3 の前提の診断）から使われる Linux 専用の共通部で、どちらも同じ基準で `systemd-run` を判定するために
-//! supervisor crate に置く（元は CLI の `user_scope`。移設は #2434・REPAIR-1）。user マネージャへの到達検査は
-//! [`crate::user_scope`]（ベンチと共有）にある。
+//! [`crate::start_client`]（`start` の事前検査。CLI の `start` と plugin-cri の `start` が共有）と、CLI の `doctor`
+//! （CORE-3 の前提の診断）から使われる Linux 専用の共通部で、どちらも同じ基準で `systemd-run` を判定する（REPAIR-1）。
+//! user マネージャへの到達検査は [`crate::user_scope`]（ベンチと共有）にある。
 //!
 //! # 探索と信頼の基準
 //! - 探索先は固定候補だけで `PATH` は探さない。PLUG-11 は `PATH` 探索の opt-in に「発見ごとの警告」を求めるが、`start` の
-//!   stderr は「失敗時に 1 行の JSON」という契約で成功時に警告を混ぜられない。supervisor へ渡す `PATH` も固定値であり、
-//!   呼び出し元の `PATH` を信頼の根拠にしない方針と揃える。信頼の基準は場所に依らず同じなので、`PATH` を探しても
-//!   通るものは増えない。
+//!   stderr は「失敗時に 1 行の JSON」という契約で成功時に警告を混ぜられない。信頼の基準は場所に依らず
+//!   同じなので、`PATH` を探しても通るものは増えない。
 //! - 所有者・モードの判定は PLUG-11 と同じ関数（`plugin_trust::check_owner_and_mode`）を呼ぶ。所有者は root か実効 UID、
 //!   group / other 書き込み不可、sticky でも例外にしない。symlink は `canonicalize` した実体で判定し、実体の祖先ディレクトリも
 //!   同じ基準で確かめる。実体は実行ビットのある通常ファイルとする。
@@ -30,7 +28,8 @@ use std::path::{Path, PathBuf};
 use crate::privilege::{MAX_STATUS_BYTES, parse_proc_status};
 use fandhe_container_core::plugin_trust::{PluginTrustErrorKind, check_owner_and_mode};
 
-/// systemd-run の固定の探索先。先頭 4 つは supervisor へ渡す固定 `PATH` と同じ順序、末尾は NixOS の system profile。
+/// systemd-run の固定の探索先。先頭 4 つは supervisor へ渡す固定 `PATH` と同じ順序（呼び出し元の `PATH` を
+/// 信頼の根拠にしない方針と揃える）、末尾は NixOS の system profile。
 pub const SYSTEMD_RUN_DIRS: [&str; 5] = [
     "/usr/sbin",
     "/usr/bin",

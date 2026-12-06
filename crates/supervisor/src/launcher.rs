@@ -1,71 +1,36 @@
 //! 特権ランチャー（`fandhe-container-launcher`）の入口検証と起動処理（SUP-14・SEC-1・CORE-1・REPAIR-5・
-//! TASK-171 追補・#1719・MS-9）。
+//! TASK-171 追補・MS-9）。
 //!
 //! # 役割
-//! 権限分離の方式（#1454 のオーナー判断 2026-10-10。`docs/design/privilege-separation.md` 9 章）の入口となる bin
+//! 権限分離の方式（#1454 のオーナー判断。`docs/design/privilege-separation.md` 9 章）の入口となる bin
 //! `src/bin/fandhe-container-launcher.rs` の実体。ランチャーは「入口の検証 → [`crate::privilege::elevate`] →
 //! 検証済み fd で supervisor を exec」だけを行い、それ以外の特権操作はしない。新規依存は無い。
+//! 入口の検証（設計書 7 章）の各項目は `launch`・[`sanitize_env`]・[`supervisor_path_beside`]・[`verify_install_chain`] の doc に書く。
+//! 呼び出し元は CLI で、固定のインストール先から起動する（file capability・setuid の付与は `scripts/install-privileged-launcher.sh`）。
+//! 起動側の契約（`process_group(0)` で起動しない・標準入出力に端末を渡さない）は `crate::privilege::detach_session` の doc。
 //!
-//! # 呼び出し元・呼び出し先
-//! - 呼び出し元: CLI（#1718）が固定のインストール先から起動する（file capability を持つ非 root の bin〔方式 (c)〕、
-//!   または xattr 非対応環境に限る setuid root の bin〔方式 (a)〕。付与は `scripts/install-privileged-launcher.sh`〔#1721〕）
-//! - 呼び出し先: [`crate::start_contract::StartArgs::parse`]（引数の検証）、[`crate::privilege::elevate`]（縮退）、
-//!   `crate::sys` の `execveat_fd`（検証済み fd の exec）、[`crate::stderr_sink`]（期限つきの報告）
-//!
-//! # 入口の検証（設計書 7 章）
-//! - セッション: 何よりも先に `setsid` で新しいセッションへ移り、標準入出力が端末（pty）でないこと・制御端末が無いこと・
-//!   自分がセッションとプロセスグループのリーダーであることを読み戻しで確認する（SUP-14 の要素 (B)。TASK-171.2・#537。
-//!   [`crate::privilege::detach_session`]）。`sudo`（`use_pty`）経由の起動は標準入出力が pty になるため拒否される
-//! - 引数: supervisor と同じ `StartArgs::parse` で構造検証し、通った列だけをそのまま転送する。`argv[0]` は固定
-//! - 環境変数: `std::env` を書き換えず、exec に渡す環境を新規に組み立てる（許可リスト方式。[`sanitize_env`]）。
-//!   ambient 付きの exec では AT_SECURE が立たず ld.so が `LD_PRELOAD` 等を除去しないことがあるため、
-//!   ランチャーが確実に落とす
-//! - supervisor のパス: ランチャー自身の実体パスの親ディレクトリ + 固定のファイル名のみ。`PATH` 探索も呼び出し元が
-//!   与えるパスも受け付けない（[`supervisor_path_beside`]）
-//! - 実体: パスの全要素を辿って root 所有・他者書き込み不可を確かめ（[`verify_install_chain`]）、`open` した fd に
-//!   `fstat` をかけて同じ条件を確かめ、検証した同じ fd を `execveat(AT_EMPTY_PATH)` で exec する（TOCTOU 回避）
-//! - 継承 fd・cwd・ダンプ: fd 0〜2 が開いていることを確認し、fd 3 以降を閉じ（supervisor の入口でも同じ処理を行う。#2070）、cwd を `/` にし、
-//!   `PR_SET_DUMPABLE=0` を `elevate` の前に設定する（設計書 7 章の「実装時に決める」項目をここで確定した）
-//!
-//! # 起動側（呼び出し元）への契約（#537）
-//! - ランチャーを `process_group(0)` で起動しない。ランチャーがプロセスグループのリーダーだと `setsid` が `EPERM` に
-//!   なり拒否される（ランチャーの `setsid` が新しいセッションとプロセスグループを作るので代わりになる）。CLI が
-//!   ランチャーを選ぶ規則を入れる際の前提とする（CLI の選択の規則は `start_client`。#2442）
-//! - 標準入出力に端末（pty）を渡さない（pipe・`/dev/null`・ファイルを渡す）
-//!
-//! # supervisor 側の不変条件: 端末の `open` に `O_NOCTTY`（SUP-14・TASK-171.2・#537・#2426）
-//! - exec 後の supervisor（とその中で動くコード）が、端末になりうる対象を `open` するときは常に `O_NOCTTY` を付ける。
-//!   端末になりうる対象とは、端末デバイスそのもの・利用者が指定するパス・open 前の確認と open の間に差し替えられうる
-//!   パスをいう
+//! # supervisor 側の不変条件: 端末の `open` に `O_NOCTTY`（SUP-14・TASK-171.2・#2426）
+//! - exec 後の supervisor（とその中で動くコード）が、端末になりうる対象（端末デバイスそのもの・利用者が指定するパス・
+//!   open 前の確認と open の間に差し替えられうるパス）を `open` するときは常に `O_NOCTTY` を付ける
 //! - 理由: ランチャーは fork せずに `setsid` してから supervisor を exec するため、supervisor は生涯セッションリーダーで
 //!   制御端末を持たない。Linux ではこの状態で `O_NOCTTY` なしに端末を開くとそれが制御端末になり、`TIOCSTI` による
-//!   入力注入や hangup 時の SIGHUP の波及という、#537 で断った経路が再発する
-//! - 対象になりうる将来の箇所: tty 対応（attach 等）・healthcheck の exec（#2441。実装済み・exec 専用 helper）・ログや env ファイル等の外部指定パスの open
-//! - 先例: core の `exec/process.rs`（setsid 後の fd の開き直し）と core の `sys.rs` の `O_NOCTTY`
+//!   入力注入や hangup 時の SIGHUP の波及が起きる（先例: core の `exec/process.rs`・`sys.rs`。将来の tty 対応〔attach 等〕も対象）
 //! - 現状の担保: 外部指定パスを開く 2 つのヘルパー（`container_options::env::open_nonblocking`・
 //!   `logs::rotating::open_read_nofollow_nonblocking`）が `O_NOCTTY` を付け、単体テストでフラグを照合する。
 //!   対象外の open（`/proc/self/*`・ディレクトリ・新規作成のほか、`/etc` 配下の root 管理ファイル〔nsswitch.conf・
-//!   passwd 等。`user_db`・`id_model`〕と導入経路を検証済みの実行ファイル〔ランチャーの supervisor 検証〕）は、
-//!   利用者が端末へ差し替えられない経路のため `O_NOCTTY` を付けない。これらの経路を利用者指定パスへ広げるときは
-//!   端末になりうる対象に当たるので `O_NOCTTY` を付ける
+//!   passwd 等。`user_db`・`id_model`〕と導入経路を検証済みの実行ファイル）は、利用者が端末へ差し替えられない経路のため
+//!   付けない。これらの経路を利用者指定パスへ広げるときは `O_NOCTTY` を付ける
 //!
 //! # 失敗時の契約（fail-closed）
 //! 昇格できない場合（file capability も setuid も無い・`nosuid`・`no_new_privs`）は構造化エラーで非ゼロ終了し、
-//! `sudo` へ黙って戻らない。`elevate` が `Err` を返した後は exec も特権操作もしない。結果は stdout（結果チャネル）に
-//! `FCSUP1 ERR ...` の 1 行（[`crate::start_contract::StartReport`]）、stderr に構造化 JSON を 1 行出す。
-//! ランチャーは待機をしない（exec で置き換わる）ため、タイムアウトの対象は報告の書き込みだけで、
-//! 読み手が止まっていても期限（1 秒）で終了する（REPAIR-5）。報告用スレッドは `elevate`（単一スレッドを要求する）が
-//! 終わった後にだけ作る。
+//! `sudo` へ黙って戻らない。`elevate` が `Err` を返した後は exec も特権操作もしない。報告の形は `run_main` の doc。
 //!
 //! # 未実装・範囲外（REPAIR-3。実装済みを装わない）
-//! - hash / 署名による supervisor の照合: 今回は行わない。信頼の根拠はファイルシステムの所有権と書き込み権限のみ
+//! - hash / 署名による supervisor の照合は行わない。信頼の根拠はファイルシステムの所有権と書き込み権限のみ
 //!   （PLUG-11 との整合は設計書 12 章に未確認として残す）
-//! - ambient capability は exec 後の子孫へ引き継がれる。子で落とす箇所は 2 つ: (1) コンテナの子は core の制限段
-//!   （`fandhe_container_core::exec` の capability 段。ambient を全消去してから bounding / capset）。(2) supervisor の
-//!   healthcheck コマンド実行は #2441 で実装済み（exec 専用 helper。helper 自身は ambient を継承し、コマンドの `execveat` の前に
-//!   core の再適用が ambient を落とす。`docs/design/healthcheck-exec-helper.md`）。設計書 5 章 5・10 章。取りこぼしがないことの確認は実機検証（#538・#539。人間担当）
-//! - setcap / setuid の付与（`scripts/install-privileged-launcher.sh`。#1721 で実装済み）・CLI `setup` の表示（#1722）
-//!   （`setsid` と pty 非経由の確認〔#537〕は実装済み。実機での確認は #539）
+//! - ambient capability は exec 後の子孫へ引き継がれる。子での解除は `crate::privilege::elevate` の doc（設計書 5 章 5・10 章）。
+//!   取りこぼしがないことの確認は実機検証（#538・#539。人間担当）
+//! - CLI `setup` の表示（#1722）。`setsid` と pty 非経由の実機での確認は #539
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -590,6 +555,22 @@ mod linux {
     }
 
     /// 入口の検証と昇格と exec。成功時は戻らない（`Err` は exec に至らなかった理由）。
+    ///
+    /// 入口の検証（設計書 7 章）:
+    /// - セッション: 何よりも先に `setsid` で新しいセッションへ移り、標準入出力が端末（pty）でないこと・
+    ///   制御端末が無いこと・自分がセッションとプロセスグループのリーダーであることを読み戻しで確認する
+    ///   （SUP-14 の要素 (B)。TASK-171.2。`crate::privilege::detach_session`）。`sudo`（`use_pty`）経由の起動は
+    ///   標準入出力が pty になるため拒否される
+    /// - 引数: supervisor と同じ `StartArgs::parse` で構造検証し、通った列だけをそのまま転送する。`argv[0]` は固定
+    /// - 環境変数: `std::env` を書き換えず、exec に渡す環境を新規に組み立てる（許可リスト方式。`sanitize_env`）。
+    ///   ambient 付きの exec では AT_SECURE が立たず ld.so が `LD_PRELOAD` 等を除去しないことがあるため、
+    ///   ランチャーが確実に落とす
+    /// - supervisor のパス: ランチャー自身の実体パスの親ディレクトリ + 固定のファイル名のみ。`PATH` 探索も呼び出し元が
+    ///   与えるパスも受け付けない（`supervisor_path_beside`）
+    /// - 実体: パスの全要素を辿って root 所有・他者書き込み不可を確かめ（`verify_install_chain`）、`open` した fd に
+    ///   `fstat` をかけて同じ条件を確かめ、検証した同じ fd を `execveat(AT_EMPTY_PATH)` で exec する（TOCTOU 回避）
+    /// - 継承 fd・cwd・ダンプ: fd 0〜2 が開いていることを確認し、fd 3 以降を閉じ（supervisor の入口でも同じ処理を行う）、
+    ///   cwd を `/` にし、`PR_SET_DUMPABLE=0` を `elevate` の前に設定する
     fn launch(
         args: Vec<OsString>,
         vars: Vec<(OsString, OsString)>,
@@ -656,6 +637,9 @@ mod linux {
     }
 
     /// ランチャー bin の入口（`src/bin/fandhe-container-launcher.rs` から呼ぶ）。`args` はプログラム名を除いた argv。
+    ///
+    /// 失敗の結果は stdout（結果チャネル）に `FCSUP1 ERR ...` の 1 行（[`crate::start_contract::StartReport`]）、stderr に構造化
+    /// JSON を 1 行出す。待機はしない（exec で置き換わる）ため、期限（1 秒）の対象は報告の書き込みだけ（REPAIR-5）。
     pub fn run_main<A, E>(args: A, vars: E) -> ExitCode
     where
         A: IntoIterator<Item = OsString>,

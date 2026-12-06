@@ -1,30 +1,22 @@
 //! macOS の VM 保持役（共用 VM を CLI の終了後も生かす常駐プロセス）の骨格（MAC-4・CORE-1・PLUG-12・REPAIR-3・TASK-191・#2278）。
 //!
-//! 設計の正は `docs/design/macos-shared-vm.md` の「項目 1」と「期限の表」（#1906 で承認済み）。本モジュールが持つのは
+//! 設計の正は `docs/design/macos-shared-vm.md` の「項目 1」と「期限の表」。本モジュールが持つのは
 //! 保持役プロセスの骨格だけである。
-//!
-//! | 部品 | 役割 |
-//! | ---- | ---- |
-//! | [`lock`] | `flock` による二重起動の拒否・期限つき取得。死亡（SIGKILL を含む）でカーネルが解放する（制約 C4） |
-//! | [`protocol`] | 登録・解除・照会の要求と応答（固定長ヘッダの型つきレコード。`Frame` の payload に載せる） |
-//! | [`registry`] | コンテナの参照数（上限 64）と、参照数 0 の猶予（30 秒）の状態機械 |
-//! | `server` | `UdsListener`（peer UID 照合つき）の受付ループ。猶予後に終了する（[`run`]） |
-//! | [`client`] | 起動役側。接続して照会し、保持役がいなければ起動して待つ（`ensure_running`） |
+//! 部品: [`lock`]（`flock` の二重起動拒否・期限つき取得。制約 C4）・[`protocol`]（要求と応答）・
+//! [`registry`]（参照数の上限 64 と猶予 30 秒の状態機械）・`server`（peer UID 照合つき UDS の受付ループ [`run`]）・
+//! [`client`]（起動役側の `ensure_running`）。
 //!
 //! # 呼び出し元と未配線の範囲（REPAIR-3）
 //! - bin `fandhe-container-vm-keeper`（macOS のみ。[`run_main`]）が入口。CLI・plugin-macos アダプタからの起動の配線は
 //!   #2281（と W8 #4705）で行う。
 //! - 保持役が core の起動口（W4 #4684）で plugin-macos を `ResidentPlugin` として起動し VM を起動・停止する部分は
-//!   **未配線**である。猶予後の VM の停止は [`VmLifecycle`] の背後に置き、本番の実装 [`UnwiredVm`] は停止する VM が無いことを
-//!   返す。登録簿は参照数を数えるだけで VM を起動しない。
+//!   **未配線**（猶予後の停止は [`VmLifecycle`] の背後で、本番の実装は [`UnwiredVm`]）。
+//!   登録簿は参照数を数えるだけで VM を起動しない。
 //! - 上限（64）超過の正式な応答・VM の世代 ID つき所属記録・VM 喪失時の `UNAVAILABLE` は #2279、オプション方式（容量 1）は #2283。
 //!
 //! # 契約
 //! - 排他の正はロックの保持者だけ。ロックは保持役自身が取る（承認済みの文言「CLI が取り保持役が継承」からの差分。std の
-//!   `Command` は fd を継承させず、継承には `pre_exec` の unsafe が要るため。起動役は「接続 → 無ければ起動 → 期限まで接続を
-//!   ポーリング」で、ロックを取れなかった保持役は `FAILED_PRECONDITION` で即終了する）。
-//! - ロックと socket は明示の基底ディレクトリ（`--base`）配下の `fandhe-container` に置く。環境変数・`getpwuid` による
-//!   既定の解決は本モジュールでは行わない。
+//!   `Command` は fd を継承させず、継承には `pre_exec` の unsafe が要るため。起動役の流れは `client`）。
 //! - 終了の順序は VM の停止 → socket の削除（listener の drop）→ ロックの解放。
 //! - すべての待ちに期限がある。受付は単一スレッドで直列に処理するため、同一 UID の遅いクライアントは 1 要求の期限
 //!   （[`REQUEST_IO_TIMEOUT`]）まで他を待たせうる（残余）。
@@ -142,8 +134,9 @@ pub(crate) fn from_plugin(e: PluginError) -> TraitError {
     TraitError::new(code, format!("vm keeper transport: {}", e.message()))
 }
 
-/// bin の入口の本体。引数は `--base <絶対パス>` だけ（環境変数・既定パスは使わない）。成功は終了コード 0、
-/// 失敗は構造化エラーを stderr へ出して非 0（ロックを取れなかった場合は `FAILED_PRECONDITION`）。
+/// bin の入口の本体。引数は `--base <絶対パス>` だけ（環境変数・既定パスは使わない。ロックと socket は配下の
+/// `fandhe-container` に置く）。成功は終了コード 0、失敗は構造化エラーを stderr へ出して非 0
+/// （ロックを取れなかった場合は `FAILED_PRECONDITION`）。
 pub fn run_main(args: impl Iterator<Item = OsString>) -> ExitCode {
     // 継承 fd の整理が最初（Linux。macOS の sys は unsafe を持たないため閉じず、stdio の開放だけ確かめる）。
     #[cfg(target_os = "linux")]

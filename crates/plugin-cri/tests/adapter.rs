@@ -240,12 +240,14 @@ fn cri2_bundle_provider_stub() {
     p.release("c1").expect("release");
 }
 
-/// Windows では既定構成の組み立てが `Unimplemented` で fail-closed（CRI-2）。
+/// Windows ホストは既定の状態ルートを持たない恒久の拒否で、`production()` は `FailedPrecondition` で
+/// fail-closed（#4782。CRI-2・OCI-5・SEC-4・WIN-1）。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
-fn cri2_production_unimplemented_off_linux() {
-    let e = CriPluginBackends::production().expect_err("non-linux");
-    assert_eq!(e.code(), ErrorCode::Unimplemented);
+fn cri2_oci5_4782_production_refused_on_windows_host() {
+    let e = CriPluginBackends::production().expect_err("windows host");
+    assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+    assert!(e.message().contains("--root"), "{}", e.message());
 }
 
 /// macOS ホストは既定の状態ルートを持たない恒久の拒否で、`production()` は `FailedPrecondition` で

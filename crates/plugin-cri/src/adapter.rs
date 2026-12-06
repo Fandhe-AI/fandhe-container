@@ -9,8 +9,8 @@
 //! # 実装の置き場（CRI-7・PLUG-1）
 //! - `ContainerRuntime`: 実装は plugin 側（[`CoreLifecycleRuntime`]）。core のライブラリ関数へ委ねる
 //! - `StateStore`: 既定実装 `FileStateStore` は core にある。選んで開き注入するだけ（差し替えは [`CriPluginBackends::new`] の注入口）
-//! - `NetworkPlugin`: Linux では [`crate::netsetup::NetsetupNetwork`]（TASK-139 の統合 API。TASK-114.4・MS-4）。macOS は
-//!   `production()` 自体が恒久拒否の `FailedPrecondition`、Windows は `Unimplemented`。注入口では [`UnimplementedNetwork`] を差せる
+//! - `NetworkPlugin`: Linux では [`crate::netsetup::NetsetupNetwork`]（TASK-139 の統合 API。TASK-114.4・MS-4）。macOS
+//!   ・Windows ホストは `production()` 自体が恒久拒否の `FailedPrecondition`。注入口では [`UnimplementedNetwork`] を差せる
 //! - `VolumeProvider`: 実装は core 側に置く（データパスに接するため）
 //!
 //! # 未実装・簡易実装（REPAIR-3）
@@ -224,10 +224,10 @@ impl CriPluginBackends {
     }
 
     /// 既定の組み合わせを作る（`FileStateStore`・[`CoreLifecycleRuntime`]・`NetworkPlugin` は Linux で
-    /// [`crate::netsetup::NetsetupNetwork`]、macOS ホストは状態ルートの解決が `FailedPrecondition`、Windows は `Unimplemented` で失敗する）。
+    /// [`crate::netsetup::NetsetupNetwork`]、macOS・Windows ホストは状態ルートの解決が `FailedPrecondition` で失敗する）。
     ///
     /// 状態ルートは既定の解決（`StateRoot::resolve(None)`）に固定する。解決できない OS では
-    /// そのエラー（macOS は #2431 案 A の恒久拒否で `FailedPrecondition`、Windows は `Unimplemented`）をそのまま返す（fail-closed）。
+    /// そのエラー（macOS・Windows ホストは恒久拒否の `FailedPrecondition`）をそのまま返す（fail-closed）。
     pub fn production() -> Result<Self, TraitError> {
         Self::production_inner(None)
     }

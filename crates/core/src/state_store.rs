@@ -79,7 +79,8 @@
 //!   macOS / Windows の状態はゲスト VM 内の Linux パスに置く構成で（core・CLI・supervisor は WSL2 ゲスト内で動く。
 //!   `docs/design/windows-execution-layout.md`）、ホストは状態を持たないため、所有者 SID・DACL の検査（Win32 FFI・`windows-sys`）
 //!   は実装しない。Windows ホストで状態を持つ構成になったら再評価する（`docs/design/windows-state-store-acl.md`）。
-//!   ホストは監査の記録先も持てない（`SinkFailed`）
+//!   ホストは監査の記録先も持てない（`SinkFailed`）。既定の状態ルート（[`StateRoot::resolve`] の上書き指定なし）も
+//!   macOS と同じく `FailedPrecondition` で拒否する
 //! - Linux・macOS でも、`open(2)` フラグの値を `sys` が持たないアーキテクチャ（x86_64・aarch64 以外）では同様に
 //!   `Unimplemented`
 //!
@@ -315,10 +316,9 @@ impl StateRoot {
     /// `$XDG_RUNTIME_DIR/fandhe-container`）を使う。
     ///
     /// 既定の解決は Linux のみ（ゲスト VM 内の Linux パスとして同じ規則を使う。OCI-5）。
-    /// - macOS ホスト: 既定を持たない恒久の拒否（OCI-5・SEC-4）。上書き指定（`--root`）
-    ///   が無ければ、環境変数も uid も見ずに `FailedPrecondition` と固定文言で拒否する
+    /// - macOS・Windows ホスト: 既定を持たない恒久の拒否（OCI-5・SEC-4・WIN-1）。上書き指定
+    ///   （`--root`）が無ければ、環境変数も uid も見ずに `FailedPrecondition` と固定文言で拒否する
     ///   （`/tmp` 等への推測のフォールバックはしない。ERR-2）。
-    /// - その他（Windows）: `Unimplemented`（fail-closed）。
     pub fn resolve(override_root: Option<PathBuf>) -> Result<Self, TraitError> {
         if let Some(path) = override_root {
             return Self::from_override(path);
@@ -364,6 +364,9 @@ fn resolve_default(
 /// macOS ホストで既定の状態ルートを拒否するときの固定文言（`--root` が要ると分かる形。OCI-5）。
 const MSG_MACOS_HOST_DEFAULT_ROOT_REFUSED: &str = "default state root is not defined on a macOS host by design; pass --root or use the Linux guest path";
 
+/// Windows ホストで既定の状態ルートを拒否するときの固定文言（macOS と同じ形。OCI-5・WIN-1）。
+const MSG_WINDOWS_HOST_DEFAULT_ROOT_REFUSED: &str = "default state root is not defined on a Windows host by design; pass --root or use the Linux guest path";
+
 /// 既定の状態ルートを解決するときのホストの種類（`cfg` の値を引数にして 3 OS で試験できるようにする）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DefaultRootHost {
@@ -371,8 +374,9 @@ enum DefaultRootHost {
     LinuxGuest,
     /// macOS ホスト。既定を持たない恒久の拒否。
     MacosHost,
-    /// その他（Windows）。`Unimplemented`。
-    OtherHost,
+    /// Linux・macOS 以外（対応 3 OS では Windows だけ）。既定を持たない恒久の拒否
+    /// （`docs/design/windows-state-store-acl.md`）。
+    WindowsHost,
 }
 
 impl DefaultRootHost {
@@ -383,7 +387,7 @@ impl DefaultRootHost {
         } else if cfg!(target_os = "macos") {
             Self::MacosHost
         } else {
-            Self::OtherHost
+            Self::WindowsHost
         }
     }
 }
@@ -400,9 +404,9 @@ fn resolve_default_for_host(
             ErrorCode::FailedPrecondition,
             MSG_MACOS_HOST_DEFAULT_ROOT_REFUSED,
         )),
-        DefaultRootHost::OtherHost => Err(err(
-            ErrorCode::Unimplemented,
-            "default state root is defined only inside a Linux guest",
+        DefaultRootHost::WindowsHost => Err(err(
+            ErrorCode::FailedPrecondition,
+            MSG_WINDOWS_HOST_DEFAULT_ROOT_REFUSED,
         )),
     }
 }
@@ -1338,8 +1342,7 @@ fn ensure_supported_platform() -> Result<(), TraitError> {
 /// 恒久的に拒否する（fail-closed。OCI-5 (4)・WIN-1）。
 /// 状態はゲスト内の Linux パスに置き、Windows ホストの起動役は状態を持たない。「未実装」ではない
 /// ため `Unimplemented` ではなく、前提（Linux ゲスト内で動く）の不成立を表す `FailedPrecondition` を返す。
-/// macOS の `resolve(None)` は同じく `FailedPrecondition` の恒久拒否。Windows の
-/// `resolve(None)` は `Unimplemented` のまま。
+/// `resolve(None)` も macOS・Windows ホストでは同じく `FailedPrecondition` の恒久拒否。
 /// `open` の先頭（副作用の前）から呼ぶ。`docs/design/windows-state-store-acl.md`。
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn ensure_supported_platform() -> Result<(), TraitError> {
@@ -2997,13 +3000,27 @@ mod platform_tests {
     }
 
     #[test]
-    fn oci5_4665_other_host_default_stays_unimplemented() {
-        let e = resolve_default_for_host(DefaultRootHost::OtherHost, false, None).unwrap_err();
-        assert_eq!(e.code().as_str(), "UNIMPLEMENTED");
-        assert_eq!(
-            e.message(),
-            "default state root is defined only inside a Linux guest"
-        );
+    fn oci5_sec4_win1_4782_windows_host_default_root_is_refused_by_design() {
+        let abs = std::env::temp_dir().into_os_string();
+        for is_root in [true, false] {
+            for xdg in [
+                None,
+                Some(OsString::new()),
+                Some(OsString::from("run/user")),
+                Some(abs.clone()),
+            ] {
+                let e = resolve_default_for_host(DefaultRootHost::WindowsHost, is_root, xdg)
+                    .unwrap_err();
+                assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+                assert_eq!(e.code().as_str(), "FAILED_PRECONDITION");
+                assert_eq!(
+                    e.message(),
+                    "default state root is not defined on a Windows host by design; \
+                     pass --root or use the Linux guest path"
+                );
+                assert!(!e.message_truncated());
+            }
+        }
     }
 
     #[test]
@@ -3013,7 +3030,7 @@ mod platform_tests {
         #[cfg(target_os = "macos")]
         assert_eq!(DefaultRootHost::current(), DefaultRootHost::MacosHost);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        assert_eq!(DefaultRootHost::current(), DefaultRootHost::OtherHost);
+        assert_eq!(DefaultRootHost::current(), DefaultRootHost::WindowsHost);
     }
 
     #[test]

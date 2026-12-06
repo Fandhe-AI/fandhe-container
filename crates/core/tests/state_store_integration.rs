@@ -77,6 +77,56 @@ fn oci5_4332_open_is_rejected_by_design_on_windows_host() {
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
 }
 
+/// OCI-5・SEC-4・WIN-1（#4782）: 上書き指定なしの `StateRoot::resolve` は、macOS・Windows ホストでは
+/// 設計上の恒久拒否（`FailedPrecondition` と固定文言）、Linux では既定の規則どおりに解決する。
+#[test]
+fn oci5_sec4_win1_4782_resolve_without_root_follows_host_policy() {
+    use fandhe_container_core::state_store::StateRoot;
+    use fandhe_container_core::traits::ErrorCode;
+    let resolved = StateRoot::resolve(None);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // `/proc/self` の所有者は実効 UID。
+        let is_root = std::fs::metadata("/proc/self").unwrap().uid() == 0;
+        let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+        match (is_root, xdg) {
+            (true, _) => assert_eq!(
+                resolved.unwrap().path(),
+                std::path::Path::new("/run/fandhe-container")
+            ),
+            (false, Some(dir)) if dir.is_absolute() => {
+                assert_eq!(resolved.unwrap().path(), dir.join("fandhe-container"))
+            }
+            (false, _) => {
+                let e = resolved.unwrap_err();
+                assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+                assert_eq!(
+                    e.message(),
+                    "XDG_RUNTIME_DIR must be set to an absolute path for rootless state"
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[cfg(target_os = "macos")]
+        let host = "macOS";
+        #[cfg(not(target_os = "macos"))]
+        let host = "Windows";
+        let e = resolved.unwrap_err();
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(e.code().as_str(), "FAILED_PRECONDITION");
+        assert_eq!(
+            e.message(),
+            format!(
+                "default state root is not defined on a {host} host by design; \
+                 pass --root or use the Linux guest path"
+            )
+        );
+    }
+}
+
 /// ストアを使う試験（Linux 限定）。
 #[cfg(target_os = "linux")]
 mod linux {

@@ -204,16 +204,12 @@ fn assert_list_containers_result(result: &Value) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // Linux 以外は既定の状態ルートを解決できず fail-closed。
-        // macOS は恒久拒否で FAILED_PRECONDITION、Windows は UNIMPLEMENTED。
+        // Linux 以外は既定の状態ルートを持たない恒久拒否で fail-closed（FAILED_PRECONDITION）。
         assert_eq!(result["isError"], json!(true), "{result}");
-        #[cfg(target_os = "macos")]
         let expected = json!({
             "code": "FAILED_PRECONDITION",
             "message": "Operation not allowed in the current state"
         });
-        #[cfg(not(target_os = "macos"))]
-        let expected = json!({"code": "UNIMPLEMENTED", "message": "Not implemented"});
         assert_eq!(text_json(result), expected, "{result}");
     }
 }

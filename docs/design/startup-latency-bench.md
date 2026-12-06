@@ -23,9 +23,16 @@
 | argv | `USER_SCOPE_WRAPPER_ARGS` の末尾 `--` の直前にベンチだけの `--unit=<名前>` を足す（後始末が scope の cgroup を名前で探すため。名前は実行ごとの nonce を含み一意） |
 | 環境 | `env_clear()` の後、固定 `PATH` と検証済み `XDG_RUNTIME_DIR` だけ。`DBUS_SESSION_BUS_ADDRESS` は渡さず user マネージャの直結ソケット `$XDG_RUNTIME_DIR/systemd/private` を使う |
 | cwd・その他 | cwd は `/`、`process_group(0)`、stdin は null、stderr は null |
-| 事前検査 | `$XDG_RUNTIME_DIR/systemd/private` が自 euid 所有のソケットでなければ、試行の前に `unsupported-environment` で止まる（CLI の `user_manager_env` と同じ判定。値は出力しない）。スモークの `user_manager=` も同じ判定を使う（CORE-10・REPAIR-8） |
+| 事前検査 | `$XDG_RUNTIME_DIR/systemd/private` が自 euid 所有のソケットでなければ、試行の前に `unsupported-environment` で止まる（CLI の `user_manager_env` と同じ判定。値は出力しない）。スモークの `user_manager=` も同じ判定を使う（CORE-10・REPAIR-8）。CLI の `start` が続けて行う実 connect（期限 1 秒）は行わない（下の「`start` の実 connect とのずれ」） |
 
 詳細は [cgroups.md](cgroups.md) を参照。
+
+### `start` の実 connect とのずれ
+
+CLI の `start`（plugin-cri の `start` も同じ共有クライアント）は、lstat の判定に続けて `systemd/private` へ実 connect（期限 1 秒）し、拒否・期限切れなら spawn の前に `FAILED_PRECONDITION` で止まる（#2448 の決定 D1-1〜D1-4・#4942。[user-manager-connect-precheck.md](user-manager-connect-precheck.md)）。ベンチの `scope_wrap` にはこの probe を足さない（D1-5）。
+
+- 計測範囲: 本計測の区間は `start` の実経路より、connect と close の 1 往復の分だけ短い。正常時は小さいが、user マネージャが混んでいると `start` だけが最大 1 秒延びる
+- 前提検査: 死んだソケットはベンチの事前検査を通り、systemd-run の失敗（試行の失敗）として現れる
 
 ### CORE-10 の「プロセス実行開始」との差
 

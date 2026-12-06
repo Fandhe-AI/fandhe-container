@@ -111,7 +111,7 @@ fandhe-container/
 │   │   ├── image-root-default.md  # `--image-root` を省いたときの既定の位置（Linux は `<状態ルート>/.cri/images`・macOS ホストは既定なし〔#2431 案 A〕・Windows ホストは `UNIMPLEMENTED`）と `image prune` の配線の判断記録（Linux・Windows はオーナー確認待ち。#2384・OCI-7・CLI-1・MAC-4・WIN-1）
 │   │   ├── rootless-network.md    # rootless ネットワーク外部ヘルパーの判断記録（TASK-147・NET-9。pasta を採用〔#340〕。実装・実証は #341）
 │   │   ├── privilege-separation.md  # 権限分離方式の比較と必要最小権限の設計書（TASK-171.1.1・SUP-14。方式承認済み〔#1454〕）
-│   │   ├── user-manager-connect-precheck.md  # start の事前検査への実 connect と connect 先の SO_PEERCRED 照合を足すかの判断記録（#2448・CORE-3・SUP-14。オーナー承認待ち）
+│   │   ├── user-manager-connect-precheck.md  # start の事前検査への実 connect と connect 先の SO_PEERCRED 照合の判断記録（#2448・CORE-3・SUP-14。D1 = C・D2 = A で決定・実装は #4942）
 │   │   ├── rootful-host-root.md   # RootfulHostRoot（ホスト root のまま分離する権限モデル）を許すかの判断記録（#2241・SEC-5・CORE-6。オーナー承認待ち）
 │   │   ├── launch-sealed-copy.md  # launch に封印複製（B'）を適用しない判断の記録（ローカル実測つき。#2687・CORE-5・CORE-7〜9・REPAIR-3）
 │   │   ├── runtime-self-sealed-copy.md  # ランタイム自身の封印複製（memfd + seal。方式 B）を組み込むかの判断記録（#2686・CORE-5・REPAIR-3。オーナー承認待ち）

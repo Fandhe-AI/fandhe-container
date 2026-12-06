@@ -11,17 +11,15 @@
 //! - 終了ステータス: Warning が 1 件でもあれば `Warning`（3）、そうでなく判定不能の要因があれば `Inconclusive`（4）、
 //!   それ以外は `Ok`（0）。`systemd-run` が無い・信頼できないことは `start` の前提の不成立なので Warning に入れる。
 //!   rootful で検査を省いた通知と対象外 OS は 0 に寄与する。
-//! - user マネージャのソケットは lstat の検証に続けて `supervisor::user_scope::probe_user_manager_socket` で期限つきに
-//!   接続して閉じる（データは送らない）。死んだソケット（`ECONNREFUSED`）は `start` の `systemd-run` が失敗するので
-//!   Warning、backlog 満杯・試せなかった場合は判定不能の通知にする。
+//! - user マネージャのソケットは `start` と同じ `supervisor::user_scope::probe_user_manager_socket`（期限も共通の
+//!   `USER_MANAGER_PROBE_TIMEOUT`）で接続して閉じる。死んだソケット（`ECONNREFUSED`）は `start` の事前検査が止めるので
+//!   Warning、backlog 満杯（一時的な混雑のことがある）・試せなかった場合は判定不能の通知にする。
 //! - CLI 自身の cgroup は `delete` と同じ `DelegatedCgroup::detect()` で検査する。委譲が要るのは cgroup の配置を記録した
 //!   コンテナの `delete` だけで、`start` は supervisor を新しい委譲 scope へ移すため、`CGROUP_NOT_DELEGATED` と
 //!   `CGROUP_NOT_DOMAIN`（threaded 等）は通知（0 に寄与）、cgroup v2 が無い `CGROUP_V2_UNAVAILABLE`（CORE-4）は Warning、
 //!   判定できなければ `CGROUP_INCONCLUSIVE`（4）。
 //!
-//! 未実装（REPAIR-3）: `start` の事前検査への connect の追加と connect 先の `SO_PEERCRED` の照合（`start` の挙動の変更で
-//! オーナー承認待ち。#2448・`docs/design/user-manager-connect-precheck.md`）、`delete` が検出に失敗したときに記録の
-//! 経路へ回すこと（`commands::stop_delete` の doc 参照）。
+//! 未実装（REPAIR-3）: `delete` が検出に失敗したときに記録の経路へ回すこと（`commands::stop_delete` の doc 参照）。
 
 #[cfg(target_os = "linux")]
 use std::time::Instant;
@@ -528,12 +526,13 @@ pub fn collect() -> UserScopeFindings {
         }),
     };
     use fandhe_container_supervisor::user_scope::{
-        UserManagerConnectError, UserManagerError, probe_user_manager_socket, user_manager_env,
+        USER_MANAGER_PROBE_TIMEOUT, UserManagerConnectError, UserManagerError,
+        probe_user_manager_socket, user_manager_env,
     };
     let user_manager = match user_manager_env(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), euid)
     {
         Ok(xdg) => {
-            match probe_user_manager_socket(&xdg, Instant::now() + USER_MANAGER_CONNECT_TIMEOUT) {
+            match probe_user_manager_socket(&xdg, Instant::now() + USER_MANAGER_PROBE_TIMEOUT) {
                 Ok(()) => UserManagerState::Reachable,
                 Err(UserManagerConnectError::Refused) => UserManagerState::SocketRefused,
                 Err(UserManagerConnectError::TimedOut) => UserManagerState::ConnectTimedOut,
@@ -551,10 +550,6 @@ pub fn collect() -> UserScopeFindings {
         cgroup: collect_cgroup(),
     }
 }
-
-/// user マネージャのソケットへの接続の期限（REPAIR-5）。
-#[cfg(target_os = "linux")]
-const USER_MANAGER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// `delete` と同じ `DelegatedCgroup::detect()` を呼び、`code` と `step` だけを状態へ写す（読み取りのみ。
 /// `message` は載せない）。未知の段・コードは `Unreadable`（fail-closed）。

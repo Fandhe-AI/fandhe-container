@@ -1664,6 +1664,46 @@ fn sup14_start_rejects_untrusted_launcher_without_fallback() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// CORE-3・REPAIR-5・ERR-2（#4942）: user マネージャのソケットが残っていても listener がいなければ、spawn の前に
+/// 実 connect が拒否されて FAILED_PRECONDITION（5）の固定文言で止まる。systemd-run も supervisor も呼ばれず Created のまま。
+#[cfg(target_os = "linux")]
+#[test]
+fn core3_4942_start_stops_on_stale_user_manager_socket() {
+    let tmp = TmpDir::new("stale-um");
+    let dir = isolated_cli_dir("stale-um");
+    let cli = dir.join("fandhe-container");
+    let (_root, root_s) = prepare_c1(&tmp, &cli);
+    install_fake_supervisor(&dir, &observing_body("supervisor"));
+    let scope = FakeScope::new(&dir, &tmp);
+    // 生きている listener のソケットを外し、listener の無いソケットのファイルだけを同じパスに残す。
+    let sock = scope.xdg.join("systemd").join("private");
+    std::fs::remove_file(&sock).expect("rm socket");
+    drop(std::os::unix::net::UnixListener::bind(&sock).expect("bind stale"));
+
+    let out = scope.run(&cli, &["--root", &root_s, "start", "c1"], &[]);
+    assert_eq!(out.status.code(), Some(5));
+    assert_eq!(
+        op_and_code(&out),
+        ("start".into(), "FAILED_PRECONDITION".into())
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(
+            "\"message\":\"systemd user manager socket exists but nothing is listening on it (stale socket)\""
+        ),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!dir.join("wrapper.argv").exists());
+    assert!(!dir.join("supervisor.obs").exists());
+    let out = run_isolated(&cli, &["--root", &root_s, "list"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ID\tSTATUS\tPID\nc1\tcreated\t-\n"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// SUP-14・ERR-2: 実体のディレクトリに supervisor が無ければ、symlink の隣に supervisor があっても使わず
 /// FAILED_PRECONDITION（5）で止まる（symlink の置き場所を見ていないことの判別。#2068）。
 #[cfg(target_os = "linux")]

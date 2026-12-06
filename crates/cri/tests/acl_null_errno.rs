@@ -12,6 +12,9 @@ fn sec4_5217_null_acl_without_errno_rejects_socket_dir() {
     let base = std::env::temp_dir().join(format!("fc-cri-5217-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir(&base).expect("create base");
+    // umask に左右されず、祖先の検査（group / other 書き込み不可）を通す。
+    std::fs::set_permissions(&base, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod base");
     let dir = base.join("sock");
     // 陰性対照: 差し替えなしでは準備が通る。
     prepare_socket_dir(&dir).expect("prepare without substitution");

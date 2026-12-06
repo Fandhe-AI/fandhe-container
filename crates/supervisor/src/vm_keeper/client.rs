@@ -56,7 +56,7 @@ impl KeeperClient {
 
     /// 1 要求を送る。接続・送受信・やり直しのすべてを `deadline` までに収める（REPAIR-5）。サーバーが期限直前の接続を
     /// 閉じる窓（`server::ACCEPT_SLICE` の doc）に当たると `Unavailable` になるため、残り時間があれば 1 回だけ新しい
-    /// 接続でやり直す。やり直しは冪等な `Status` と、要求の送信が完了する前の失敗（接続・書き込み）に限る。
+    /// 接続でやり直す。やり直しは読むだけの `Status`・`State` と、要求の送信が完了する前の失敗（接続・書き込み）に限る。
     /// `Register` / `Unregister` は要求を書き終えた後の失敗（応答の読み取りで切れた等）では適用済みの可能性があり、
     /// 別クライアントの更新を挟んだ再送が新しい登録を消すため、再送せず `Unavailable` を返す（MAC-4 の参照管理）。
     fn call(
@@ -69,7 +69,7 @@ impl KeeperClient {
         match self.call_once(request, connect_timeout, deadline, &mut sent) {
             Err(e)
                 if e.code() == ErrorCode::Unavailable
-                    && (!sent || matches!(request, Request::Status)) =>
+                    && (!sent || matches!(request, Request::Status | Request::State(_))) =>
             {
                 self.call_once(request, connect_timeout, deadline, &mut sent)
             }
@@ -137,6 +137,11 @@ impl KeeperClient {
     /// コンテナ 1 件の登録を外す。
     pub fn unregister(&self, id: &ContainerId) -> Result<Response, TraitError> {
         self.call_budgeted(&Request::Unregister(id.clone()))
+    }
+
+    /// コンテナ 1 件の所属を照会する（失われた VM のものなら `Reason::VmLost`）。
+    pub fn state(&self, id: &ContainerId) -> Result<Response, TraitError> {
+        self.call_budgeted(&Request::State(id.clone()))
     }
 
     /// 保持役が応答する状態にして、その時点の照会結果を返す。
@@ -472,8 +477,8 @@ mod tests {
         }
     }
 
-    /// 要求を読んだ後に応答なしで切れた場合、`Register` / `Unregister` は再送せず（適用済みの可能性）、`Status` は
-    /// 新しい接続で 1 回やり直す（MAC-4）。
+    /// 要求を読んだ後に応答なしで切れた場合、`Register` / `Unregister` は再送せず（適用済みの可能性）、`Status` と
+    /// `State` は新しい接続で 1 回やり直す（MAC-4）。
     #[test]
     fn mutating_requests_are_not_resent_after_request_was_written() {
         use std::io::Read as _;
@@ -505,6 +510,9 @@ mod tests {
         let e = client.status().expect_err("status");
         assert_eq!(e.code(), ErrorCode::Unavailable);
         assert_eq!(conns.load(Ordering::SeqCst), 4, "status retried once");
+        let e = client.state(&id).expect_err("state");
+        assert_eq!(e.code(), ErrorCode::Unavailable);
+        assert_eq!(conns.load(Ordering::SeqCst), 6, "state retried once");
     }
 
     /// 並行する予約が上限を超えず、解放・回収完了で枠が戻る（MAC-4・REPAIR-5）。

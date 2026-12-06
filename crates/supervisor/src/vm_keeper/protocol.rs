@@ -25,6 +25,7 @@ pub const RESPONSE_LEN: usize = 13;
 const KIND_REGISTER: u8 = 1;
 const KIND_UNREGISTER: u8 = 2;
 const KIND_STATUS: u8 = 3;
+const KIND_STATE: u8 = 4;
 const KIND_RESPONSE: u8 = 0x80;
 
 fn invalid(message: &'static str) -> TraitError {
@@ -87,6 +88,8 @@ pub enum Request {
     Unregister(ContainerId),
     /// 参照数と保持役の pid を照会する。
     Status,
+    /// コンテナ 1 件の所属（いまの VM か、失われた VM か）を照会する。
+    State(ContainerId),
 }
 
 impl Request {
@@ -96,6 +99,7 @@ impl Request {
             Self::Register(id) => (KIND_REGISTER, id.as_str().as_bytes()),
             Self::Unregister(id) => (KIND_UNREGISTER, id.as_str().as_bytes()),
             Self::Status => (KIND_STATUS, &[]),
+            Self::State(id) => (KIND_STATE, id.as_str().as_bytes()),
         };
         // `ContainerId` は 255 バイト以下のため u16 に収まる（超過は 0xFFFF に丸めず復号側が拒否する長さになる）。
         let header = RequestHeader {
@@ -135,14 +139,14 @@ impl Request {
             .ok_or_else(|| invalid("vm keeper request is truncated"))?;
         match kind {
             KIND_STATUS if id_len == 0 => Ok(Self::Status),
-            KIND_REGISTER | KIND_UNREGISTER => {
+            KIND_REGISTER | KIND_UNREGISTER | KIND_STATE => {
                 let text = std::str::from_utf8(id_bytes)
                     .map_err(|_| invalid("vm keeper request has a non-utf8 id"))?;
                 let id = ContainerId::new(text)?;
-                Ok(if kind == KIND_REGISTER {
-                    Self::Register(id)
-                } else {
-                    Self::Unregister(id)
+                Ok(match kind {
+                    KIND_REGISTER => Self::Register(id),
+                    KIND_UNREGISTER => Self::Unregister(id),
+                    _ => Self::State(id),
                 })
             }
             _ => Err(invalid("vm keeper request has an unknown kind")),
@@ -160,10 +164,12 @@ pub enum Reason {
     AlreadyRegistered,
     /// 登録の無い ID の解除。
     NotRegistered,
-    /// 登録簿の上限に達している（正式な `RESOURCE_EXHAUSTED` の扱いは #2279）。
+    /// 登録簿の上限に達している。
     CapacityExceeded,
     /// 終了を決定済みで新規の登録を受けない。
     ShuttingDown,
+    /// 所属記録にあるが、その VM はもう無い。
+    VmLost,
 }
 
 impl Reason {
@@ -174,6 +180,7 @@ impl Reason {
             Self::NotRegistered => 2,
             Self::CapacityExceeded => 3,
             Self::ShuttingDown => 4,
+            Self::VmLost => 5,
         }
     }
 
@@ -184,6 +191,7 @@ impl Reason {
             2 => Self::NotRegistered,
             3 => Self::CapacityExceeded,
             4 => Self::ShuttingDown,
+            5 => Self::VmLost,
             _ => return None,
         })
     }
@@ -244,6 +252,27 @@ impl Response {
             keeper_pid,
         })
     }
+
+    /// 結果分類を CLI・plugin へ返すエラーに写す（`Ok` だけが `Ok(())`）。
+    ///
+    /// 文言は固定の英語で、ID などの値を載せない（MAC-4・ERR-1）。
+    pub fn into_result(self) -> Result<(), TraitError> {
+        let (code, message) = match self.reason {
+            Reason::Ok => return Ok(()),
+            Reason::AlreadyRegistered => (
+                ErrorCode::AlreadyExists,
+                "vm keeper container already registered",
+            ),
+            Reason::NotRegistered => (ErrorCode::NotFound, "vm keeper container not registered"),
+            Reason::CapacityExceeded => (
+                ErrorCode::ResourceExhausted,
+                "vm keeper container limit reached",
+            ),
+            Reason::ShuttingDown => (ErrorCode::Unavailable, "vm keeper is shutting down"),
+            Reason::VmLost => (ErrorCode::Unavailable, "backend vm lost"),
+        };
+        Err(TraitError::new(code, message))
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +300,7 @@ mod tests {
             Request::Register(id("c-1.x_y")),
             Request::Unregister(id("c-1")),
             Request::Status,
+            Request::State(id("c-2")),
         ] {
             assert_eq!(Request::decode(&req.encode()).expect("decode"), req);
         }
@@ -288,6 +318,63 @@ mod tests {
             b"FCVK\x01\x80\x03\x00\x40\x01\x02\x03\x04".to_vec()
         );
         assert_eq!(Response::decode(&r.encode()).expect("decode"), r);
+    }
+
+    #[test]
+    fn mac4_2279_state_and_vm_lost_encode_to_exact_bytes() {
+        assert_eq!(
+            Request::State(id("ab")).encode(),
+            b"FCVK\x01\x04\x00\x02ab".to_vec()
+        );
+        let lost = Response {
+            reason: Reason::VmLost,
+            refcount: 0,
+            keeper_pid: 1,
+        };
+        assert_eq!(
+            lost.encode(),
+            b"FCVK\x01\x80\x05\x00\x00\x00\x00\x00\x01".to_vec()
+        );
+        assert_eq!(Response::decode(&lost.encode()).expect("decode"), lost);
+    }
+
+    #[test]
+    fn mac4_2279_reasons_map_to_fixed_errors() {
+        let of = |reason| {
+            Response {
+                reason,
+                refcount: 0,
+                keeper_pid: 1,
+            }
+            .into_result()
+        };
+        assert!(of(Reason::Ok).is_ok());
+        for (reason, code, message) in [
+            (
+                Reason::AlreadyRegistered,
+                ErrorCode::AlreadyExists,
+                "vm keeper container already registered",
+            ),
+            (
+                Reason::NotRegistered,
+                ErrorCode::NotFound,
+                "vm keeper container not registered",
+            ),
+            (
+                Reason::CapacityExceeded,
+                ErrorCode::ResourceExhausted,
+                "vm keeper container limit reached",
+            ),
+            (
+                Reason::ShuttingDown,
+                ErrorCode::Unavailable,
+                "vm keeper is shutting down",
+            ),
+            (Reason::VmLost, ErrorCode::Unavailable, "backend vm lost"),
+        ] {
+            let e = of(reason).expect_err("error");
+            assert_eq!((e.code(), e.message()), (code, message), "{reason:?}");
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@
 //!   契約は `docs/design/cri-record-readoption.md`「停止の契約」。SIGHUP は対象外。
 //! - ストリーミング（`Exec`・`Attach`・`PortForward`）は `streaming` が loopback で起動し `with_streaming` で注入する（CRI-6・REPAIR-5）。
 //!   結線済み: Attach（Linux は `streaming::supervisor_attach`。非 Linux は読み取り専用の `streaming::log_attach`）、NODE の pod の PortForward、
-//!   Exec（Linux のみ。`streaming::exec_launcher`。tty と相対 `argv[0]` は断る）。POD の PortForward は Linux・非 root で保持役を注入した構成だけ。
+//!   Exec（Linux のみ。`streaming::exec_launcher`。名前の `argv[0]` はコンテナの `PATH` で解決する）。POD の PortForward は Linux・非 root で保持役を注入した構成だけ。
 //!   それ以外は `UNIMPLEMENTED`。
 //! - shim v2 バイナリ `containerd-shim-fandhe-container-v2`（`src/bin/containerd_shim_v2.rs`）も本 crate が持つ（CRI-5・CRI-7・TASK-62.6）。
 //!   本番の `ContainerRuntime` が本 crate にしか無く cri から本 crate への依存は禁止のため。登録簿の組み立ては [`shim`]。

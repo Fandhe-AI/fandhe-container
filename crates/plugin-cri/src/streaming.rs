@@ -9,7 +9,8 @@
 //! - PortForward: NODE ネットワークの pod は [`NodeLoopbackDialer`]。POD ネットワークの pod は Linux・非 root で保持役を
 //!   注入した構成だけ（`ProductionPortForward::pod_network`）。保持役が無い構成は [`ProductionPortForward::node_only`] で、
 //!   RPC 時（cri）に `UNIMPLEMENTED` のまま（host loopback へは縮退しない）。
-//! - Exec: Linux は `exec_launcher::SupervisorExecLauncher`（相対 `argv[0]`・tty の stderr は RPC 時に `INVALID_ARGUMENT`）。
+//! - Exec: Linux は `exec_launcher::SupervisorExecLauncher`（tty の stderr は RPC 時に `INVALID_ARGUMENT`。`argv[0]` の
+//!   名前はコンテナの `PATH` で解決する。CRI-6・#5215）。
 //!   非 Linux は「exec streaming is not wired」の `UNIMPLEMENTED`。
 //! - 順序: `wiring` は bind 時に 1 回だけ取られるため、ハンドラは必ず bind より前に足す（[`bind_production_streaming`] が固定する）。
 //!
@@ -185,8 +186,8 @@ pub fn production_stream_dispatcher(
     let mut dispatcher = StreamDispatcher::new()
         .with_attach(Arc::new(attach_handler))
         .with_port_forward(Arc::new(port_forward));
-    // Exec は起動役（Linux の supervisor helper 経由）がある構成だけ結線する。相対 argv[0] は宣言せず
-    // RPC 時に `INVALID_ARGUMENT` で断る（PATH 解決の判断が済むまで。#2439・REPAIR-3）。tty は宣言する。
+    // Exec は起動役（Linux の supervisor helper 経由）がある構成だけ結線する。名前の argv[0] と tty を宣言する
+    // （名前は helper が setns 後にコンテナの `PATH` で探す。CRI-6・SUP-6）。
     if let Some(launcher) = exec {
         let config = ExecStreamConfig {
             limits: production_streaming_config().session_limits(),
@@ -194,7 +195,6 @@ pub fn production_stream_dispatcher(
         };
         let exec_handler = ExecStreamHandler::new(launcher, config)
             .map_err(|_| PluginError::new(PluginErrorCode::Internal, MSG_STREAMING_START_FAILED))?
-            .absolute_command_only()
             // 本番の記録先を注入する（既定の Noop だと統計出力に届かない。REPAIR-4）。
             .with_recorder(recorder);
         dispatcher = dispatcher.with_exec(Arc::new(exec_handler));
@@ -1561,7 +1561,7 @@ mod tests {
         let w = issuer.wiring();
         assert!(w.is_wired(StreamKind::Exec));
         assert!(w.exec_tty());
-        assert!(!w.exec_relative_command());
+        assert!(w.exec_relative_command());
         let svc = CriRuntimeService::new().with_streaming(Arc::clone(&issuer));
         let pod = cri::PodSandboxConfig {
             metadata: Some(cri::PodSandboxMetadata {
@@ -1642,9 +1642,16 @@ mod tests {
             .expect_err("tty with stderr");
         assert_eq!(e.code(), Code::InvalidArgument);
         assert_eq!(e.message(), "stderr must be false when tty is set");
-        let e = exec("true", false, &container).await.expect_err("relative");
-        assert_eq!(e.code(), Code::InvalidArgument);
-        assert_eq!(e.message(), "exec command must be an absolute path");
+        // 名前の argv[0] も URL を返す（探索はコンテナの中で helper が行う。CRI-6・#5215）。
+        let url = exec("true", false, &container)
+            .await
+            .expect("name exec url")
+            .into_inner()
+            .url;
+        assert!(
+            url.starts_with(&format!("{}/exec/", issuer.base_url())),
+            "{url}"
+        );
         let e = exec("/bin/true", false, "nope").await.expect_err("missing");
         assert_eq!(e.code(), Code::NotFound);
     }

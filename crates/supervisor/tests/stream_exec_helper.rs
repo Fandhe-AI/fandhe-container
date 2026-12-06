@@ -709,7 +709,10 @@ fn sec1_3760_real_bin_rejects_invalid_args_with_result_frame() {
     unknown.extend(with(&["--stdio", "0", "--", "/bin/echo"]));
     let cases: Vec<(&str, Vec<String>)> = vec![
         ("over the argv limit", over),
-        ("relative argv0", with(&["--stdio", "0", "--", "echo"])),
+        (
+            "relative argv0 with a slash",
+            with(&["--stdio", "0", "--", "bin/echo"]),
+        ),
         (
             "reserved stdio bit",
             with(&["--stdio", "8", "--", "/bin/echo"]),
@@ -960,8 +963,8 @@ fn sup6_4284_serve_reports_no_failure_on_success_or_child_exit() {
 #[test]
 fn sup6_4284_real_bin_writes_the_stage_line_to_fd2() {
     let prefix = "{\"component\":\"supervisor.stream_exec\",";
-    // 不正な引数（絶対でない argv0）: 引数の解釈。
-    let args = with(&["--stdio", "0", "--", "echo"]);
+    // 不正な引数（`/` を含む相対パスの argv0）: 引数の解釈。
+    let args = with(&["--stdio", "0", "--", "bin/echo"]);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let (plugin, helper_end) = UnixStream::pair().expect("pair");
     let child = spawn_helper(&refs, Stdio::from(OwnedFd::from(helper_end)));

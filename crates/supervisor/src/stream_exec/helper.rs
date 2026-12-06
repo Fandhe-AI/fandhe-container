@@ -19,10 +19,8 @@
 //!   plugin-cri が helper を kill すれば、helper が持つ制御チャネルの接続が閉じ、supervisor の `exec_guard` が
 //!   通知済みの exec 子 cgroup を回収する。PDEATHSIG は使わない（plugin-cri は多スレッドで、子を作ったスレッドの
 //!   終了で誤発火するため。`unsafe` も足さない）
-//!
-//! # 未実装・残余（REPAIR-3）
-//!
-//! - `argv` の先頭（コマンド本体）は絶対パスのみ。CRI Exec の名前の `PATH` 探索は未対応（#4941 は CLI exec と healthcheck に限る）。
+//! - `argv` の先頭: 絶対パスか `/` を含まない名前。名前は setns 後にコンテナの `PATH` で探す（CLI exec と同じ。
+//!   SUP-6・CRI-6・#5215）。ホストの `PATH` は使わない
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -79,7 +77,7 @@ pub fn is_stream_exec_invocation(first: Option<&OsStr>) -> bool {
 /// 形式: `--root <絶対パス> --id <ContainerId> --expect-pid <n> --timeout-ms <n> --stdio <0..7> [--tty] -- <argv0> [<arg>...]`。
 /// `--tty` は値を持たない flag で、指定時は stdio の fd を受けない（`--stdio 0` のみ。併用は拒否）。
 /// 各オプションはちょうど 1 回。未知（`--env` を含む）・重複・欠落・`--` の欠落・空のコマンドは拒否する。コマンドは
-/// シェルを通さない argv の配列で、先頭は絶対パスのみ。件数は `ENTRYPOINT_MAX_ARGS`（CLI の exec と同じ上限。CRI の
+/// シェルを通さない argv の配列で、先頭は絶対パスか `/` を含まない名前。件数は `ENTRYPOINT_MAX_ARGS`（CLI の exec と同じ上限。CRI の
 /// Exec の cmd も利用者の任意コマンドのため）を超えた時点で集めるのをやめて拒否し、1 要素と合計のサイズ・NUL は
 /// [`ExecRequest::new`] が検証する。
 /// env は受け付けない（CRI は env を渡さず、基底は `config.json` の `process.env` と launch 時 env だけ。SEC-1）。
@@ -126,10 +124,7 @@ impl StreamExecArgs {
             return Err(invalid());
         }
         let first = command.first().ok_or_else(invalid)?;
-        if !Path::new(first).is_absolute() {
-            return Err(invalid());
-        }
-        // 1 要素・合計のサイズと NUL は exec 共通関数の要求と同じ規則で確かめる。
+        // 先頭の形（`/` を含む相対パスの拒否）・1 要素・合計のサイズと NUL は exec 共通関数の要求と同じ規則で確かめる。
         ExecRequest::new(first.as_str(), command.iter().cloned())?;
         Ok(Self {
             root,
@@ -1025,6 +1020,27 @@ mod tests {
             ["/bin/echo".to_string(), "hello world".into()]
         );
         assert_eq!(parsed.to_args(), good());
+    }
+
+    /// SUP-6・CRI-6: 先頭が `/` を含まない名前は受け（探索は setns 後）、`to_args` と parse で往復する。
+    /// `/` を含む相対パスは `new` でも拒否する。
+    #[test]
+    fn sup6_5215_name_argv0_is_accepted_and_roundtrips() {
+        let build = |cmd: &str| {
+            StreamExecArgs::new(
+                PathBuf::from("/run/fandhe"),
+                ContainerId::new("web1").unwrap(),
+                NonZeroU32::new(4242).unwrap(),
+                Duration::from_secs(5),
+                StdioMask::new(7).unwrap(),
+                vec![cmd.to_string(), "-n".into()],
+            )
+        };
+        let args = build("echo").unwrap();
+        assert_eq!(args.command(), ["echo".to_string(), "-n".into()]);
+        assert_eq!(StreamExecArgs::parse(args.to_args()).unwrap(), args);
+        let err = build("bin/echo").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
     }
 
     /// SEC-1・REPAIR-5: ミリ秒未満の端数は切り上げて正規化し、`to_args` は常に parse が受ける形になる。

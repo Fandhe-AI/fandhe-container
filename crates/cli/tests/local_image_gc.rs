@@ -137,9 +137,8 @@ mod linux {
     /// `image ls` の REPOSITORY 列と TAG 列。
     const LS_RUN: &str = "registry.example/fandhe/gc-run\tv1";
     const LS_STOP: &str = "registry.example/fandhe/gc-stopped\tv1";
-    /// `image rm` の拒否の文言（`crates/cli/src/commands/image.rs` の固定文字列。コンテナ ID は含まない）。
-    const MSG_IN_USE: &str = "image is in use by a container";
-    const MSG_IN_USE_HINT: &str = "image is in use by a container; use --force to untag images used only by stopped containers";
+    /// `image rm` の拒否の文言の接尾辞（`crates/cli/src/commands/image.rs` の固定文字列）。
+    const MSG_IN_USE_HINT: &str = "; use --force to untag images used only by stopped containers";
     const LS_HEADER: &str = "REPOSITORY\tTAG\tDIGEST\tSIZE\tMISSING\n";
 
     /// 1 つの manifest の在庫（digest と、config・layer の blob の 16 進名と大きさ）。
@@ -609,14 +608,22 @@ mod linux {
 
         // A: running のコンテナが参照するイメージ
         let run = launch(&env, &mut cleanup, &id_run, "bundle-run", TAG_RUN)?;
-        refuse_rm(&env, &[TAG_RUN], MSG_IN_USE_HINT)?;
-        refuse_rm(&env, &["--force", TAG_RUN], MSG_IN_USE)?;
+        refuse_rm(
+            &env,
+            &[TAG_RUN],
+            &format!("{}{MSG_IN_USE_HINT}", in_use(&id_run)),
+        )?;
+        refuse_rm(&env, &["--force", TAG_RUN], &in_use(&id_run))?;
         expect_unchanged(&env, &fx_run, LS_RUN, &id_run)?;
 
         // B: stopped のコンテナだけが参照するイメージ
         let stopped = launch(&env, &mut cleanup, &id_stop, "bundle-stop", TAG_STOP)?;
         stop_container(&env, &stopped)?;
-        refuse_rm(&env, &[TAG_STOP], MSG_IN_USE_HINT)?;
+        refuse_rm(
+            &env,
+            &[TAG_STOP],
+            &format!("{}{MSG_IN_USE_HINT}", in_use(&id_stop)),
+        )?;
         expect_unchanged(&env, &fx_stop, LS_STOP, &id_stop)?;
 
         let out = run_cli(
@@ -1470,6 +1477,11 @@ mod linux {
 
     /// `image rm [--force] <ref>` が終了コード 5・`FAILED_PRECONDITION`・固定の文言・空の stdout で拒否されること。
     /// `args` は `--force` と参照（順序は呼び出し側）。
+    /// 使用中の拒否の文言（参照中のコンテナ ID を載せる。OCI-7・ERR-1）。
+    fn in_use(id: &str) -> String {
+        format!("image is in use by container(s): {id}")
+    }
+
     fn refuse_rm(env: &Env, args: &[&str], want_message: &str) -> Result<(), String> {
         let mut full = vec!["--root", env.root_s.as_str(), "image", "rm"];
         let (flags, target) = args.split_at(args.len() - 1);

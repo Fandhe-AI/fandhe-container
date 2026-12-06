@@ -24,8 +24,8 @@ use fandhe_container_core::audit_log::{AuditLayer, AuditRecord, AuditSink, Pasta
 use fandhe_container_core::exec::{PtyMaster, PtySlave, WindowSize, open_host_pty_for_test};
 use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::oci_runtime::{
-    ContainerStdin, LaunchMode, LaunchSpec, LaunchedProcess, ProcessExit, ProcessLauncher,
-    StartTimeouts, create, exit_code_for,
+    ContainerStdin, LaunchMode, LaunchSpec, LaunchedProcess, NoProcessEvidence, ProcessExit,
+    ProcessLauncher, RecordedCgroupOutcome, StartTimeouts, create, exit_code_for,
 };
 use fandhe_container_core::traits::{
     CgroupScope, ContainerId, ContainerState, ContainerStatus, CreateRequest, ErrorCode,
@@ -371,6 +371,10 @@ struct FakeDeps {
     release_fails: bool,
     /// `recover_interrupted` が返すエラーの code（`None` なら成功。#2011）。
     recover_fails: Option<ErrorCode>,
+    /// 回復に成功したときに返す根拠（#4780）。
+    recover_evidence: NoProcessEvidence,
+    /// `true` なら記録済みの配置からの再開を、本番と同じ code と文言で拒否する（不在を確かめられない場合。#4780）。
+    resume_refused: bool,
     /// `true` なら `prepare_network` / `release_network` / `network_log_mode` を実装して呼び出しを記録する(#1873・D14)。
     net_hooks: bool,
     /// 遅延バッファに積まれた行（`flush_deferred_logs` が取り出す。#3359）。
@@ -425,7 +429,18 @@ impl StartDeps for FakeDeps {
         observed: &StateRecord,
     ) -> Result<Option<StateRevision>, TraitError> {
         self.step("prepare")?;
-        let instance = if self.record_scope {
+        // 記録済みの配置は本番の `resume_recorded_scope` の一致の経路を模す（スコープなしの CAS で配置を引き継ぐ）。
+        let instance = if let Some(recorded) = observed.cgroup() {
+            if self.resume_refused {
+                return Err(TraitError::new(
+                    ErrorCode::FailedPrecondition,
+                    RESUME_REFUSED,
+                ));
+            }
+            let req = UpdateStateRequest::new(observed.status().clone(), observed.revision());
+            store.update(&req)?;
+            Some(recorded.instance())
+        } else if self.record_scope {
             let req = UpdateStateRequest::new(observed.status().clone(), observed.revision())
                 .with_cgroup_scope(CgroupScope::new("/sys/fs/cgroup/user/fandhe").unwrap());
             store.update(&req)?.cgroup().map(|c| c.instance())
@@ -479,15 +494,21 @@ impl StartDeps for FakeDeps {
 
     fn recover_interrupted(
         &mut self,
-        _store: &dyn StateStore,
-        _id: &ContainerId,
+        store: &dyn StateStore,
+        id: &ContainerId,
         _timeouts: &StartTimeouts,
-    ) -> Result<(), TraitError> {
+    ) -> Result<NoProcessEvidence, TraitError> {
         self.step("recover")?;
-        match self.recover_fails {
-            Some(code) => Err(TraitError::new(code, "recover failed")),
-            None => Ok(()),
+        if let Some(code) = self.recover_fails {
+            return Err(TraitError::new(code, "recover failed"));
         }
+        // 本番（core の回復）と同じく Created へ戻す。配置は引き継がれる。
+        let rec = store.get(&GetStateRequest::new(id.clone()))?;
+        store.update(&UpdateStateRequest::new(
+            ContainerStatus::created(id.clone(), None),
+            rec.revision(),
+        ))?;
+        Ok(self.recover_evidence)
     }
 
     fn release_cgroup(&mut self) -> Result<(), TraitError> {
@@ -512,6 +533,8 @@ fn deps(calls: &Calls, launcher: FakeLauncher) -> (FakeDeps, Arc<FakeLauncher>) 
             prepare_delay: Duration::ZERO,
             release_fails: false,
             recover_fails: None,
+            recover_evidence: NoProcessEvidence::Unreported,
+            resume_refused: false,
             net_hooks: false,
             deferred: Arc::new(Mutex::new(Vec::new())),
             flushed: Arc::new(Mutex::new(Vec::new())),
@@ -763,35 +786,82 @@ fn sup1_report_write_failure_keeps_monitoring() {
     );
 }
 
-/// 記録済みの cgroup スコープがあれば、cgroup の準備より前に FailedPrecondition で止まる（スコープの再追記を試みない）。
-#[test]
-fn sup1_recorded_scope_rejects_restart() {
-    let env = Env::new("scope");
-    env.create(&env.id);
-    let rec = env.record(&env.id);
+/// 再開を拒否したときの本番（core の `resume_recorded_scope`）の文言。
+const RESUME_REFUSED: &str =
+    "could not confirm that the recorded cgroup placement is absent; recover the container first";
+
+/// 配置を記録したコンテナを作り、その配置を返す。
+fn create_with_scope(env: &Env, id: &str) -> (String, StateRevision) {
+    env.create(id);
+    let rec = env.record(id);
     let req = UpdateStateRequest::new(rec.status().clone(), rec.revision())
         .with_cgroup_scope(CgroupScope::new("/sys/fs/cgroup/user/fandhe").unwrap());
-    env.store.update(&req).unwrap();
+    let c = env.store.update(&req).unwrap().cgroup().cloned().unwrap();
+    (c.scope().as_str().to_owned(), c.instance())
+}
+
+/// 記録済みの配置の要約（スコープと instance）。
+fn placement(env: &Env, id: &str) -> Option<(String, StateRevision)> {
+    env.record(id)
+        .cgroup()
+        .map(|c| (c.scope().as_str().to_owned(), c.instance()))
+}
+
+/// CORE-2・OCI-6（#4780）: 配置が記録済みの Created は、手順 5 が記録済みの配置から再開して launch する
+/// （一致の経路。配置は引き継がれる）。
+#[test]
+fn core2_issue4780_recorded_scope_resumes_and_launches() {
+    let env = Env::new("scope");
+    let before = create_with_scope(&env, &env.id);
     let calls = new_calls();
-    let (d, _l) = deps(&calls, FakeLauncher::new(&calls));
+    let (d, launcher) = deps(&calls, FakeLauncher::new(&calls));
     let mut out = Vec::new();
-    assert!(start_with(&env, d, &env.id, &short_timeouts(), &mut out).is_err());
-    assert!(calls_of(&calls).is_empty());
+    let running = start_with(&env, d, &env.id, &short_timeouts(), &mut out)
+        .unwrap_or_else(|_| panic!("started: {}", String::from_utf8_lossy(&out)));
+    assert_eq!(
+        calls_of(&calls),
+        ["check", "prepare", "audit", "build", "launch"]
+    );
+    assert_eq!(launcher.launches(), 1);
+    assert_eq!(out, b"FCSUP1 OK 4242\n");
+    let rec = env.record(&env.id);
+    assert_eq!(rec.status().state(), ContainerState::Running);
+    assert_eq!(placement(&env, &env.id), Some(before));
+    drop(running);
+}
+
+/// CORE-2・SEC-1（#4780）: 旧い配置の不在を確かめられず再開を拒否したら、launch せず `FailedPrecondition` を
+/// 報告し、状態と配置を変えない。
+#[test]
+fn core2_issue4780_refused_resume_reports_failed_precondition() {
+    let env = Env::new("refused");
+    let before = create_with_scope(&env, &env.id);
+    let revision = env.record(&env.id).revision();
+    let calls = new_calls();
+    let (mut d, launcher) = deps(&calls, FakeLauncher::new(&calls));
+    d.resume_refused = true;
+    let mut out = Vec::new();
+    let code = start_with(&env, d, &env.id, &short_timeouts(), &mut out)
+        .err()
+        .expect("must not start");
+    assert_eq!(launcher.launches(), 0);
+    assert_eq!(code, exit_code_for(ErrorCode::FailedPrecondition));
     match report_of(&out) {
         StartReport::Failed { code, message, .. } => {
             assert_eq!(code, ErrorCode::FailedPrecondition);
-            assert_eq!(
-                message.as_str(),
-                "cgroup scope is already recorded; delete and recreate the container"
-            );
+            assert_eq!(message.as_str(), RESUME_REFUSED);
         }
         other => panic!("unexpected report: {other:?}"),
     }
+    let rec = env.record(&env.id);
+    assert_eq!(rec.status().state(), ContainerState::Created);
+    assert_eq!(rec.revision(), revision);
+    assert_eq!(placement(&env, &env.id), Some(before));
 }
 
-/// 予約（Running・pid なし）だけが残るコンテナを作る。
-fn reserve(env: &Env, id: &str) {
-    env.create(id);
+/// 配置を記録した後に予約（Running・pid なし）だけが残ったコンテナを作り、配置を返す。
+fn reserve(env: &Env, id: &str) -> (String, StateRevision) {
+    let placed = create_with_scope(env, id);
     let rec = env.record(id);
     env.store
         .update(&UpdateStateRequest::new(
@@ -799,36 +869,61 @@ fn reserve(env: &Env, id: &str) {
             rec.revision(),
         ))
         .unwrap();
+    placed
 }
 
-/// CORE-2・SEC-1（#2011）: 前の supervisor が落ちて残った予約（Running・pid なし）は、次の start が手順 3 で
-/// `recover_interrupted` を 1 回だけ呼び、成功しても launch せず cgroup にも触れず `FailedPrecondition` を報告する。
+/// 回復の op の (success, failure)。記録が無ければ `None`。
+fn recovery_counts(recorder: &OpRecorder, op: &str) -> Option<(u64, u64)> {
+    let name = fandhe_container_core::observability::OpName::new(op).unwrap();
+    recorder
+        .snapshot_op(&name)
+        .map(|s| (s.success(), s.failure()))
+}
+
+/// CORE-2・SEC-1・REPAIR-4（#2011・#4780）: 前の supervisor が落ちて残った予約（Running・pid なし）は、次の start が
+/// 手順 3 で `recover_interrupted` を 1 回だけ呼んで Created へ戻し、記録済みの配置から再開して launch する。
+/// 回復の分類は固定の op 名で記録する。
 #[test]
-fn core2_issue2011_reserved_container_is_recovered_without_launch() {
+fn core2_issue4780_reserved_container_is_recovered_then_started() {
     let env = Env::new("recover-ok");
-    reserve(&env, &env.id);
+    let before = reserve(&env, &env.id);
     let calls = new_calls();
-    let (d, launcher) = deps(&calls, FakeLauncher::new(&calls));
+    let (mut d, launcher) = deps(&calls, FakeLauncher::new(&calls));
+    d.recover_evidence = NoProcessEvidence::RecordedCgroup(RecordedCgroupOutcome::Killed);
+    let recorder = Arc::new(OpRecorder::new());
     let mut out = Vec::new();
-    let code = start_with(&env, d, &env.id, &short_timeouts(), &mut out)
-        .err()
-        .expect("must not start");
-    assert_eq!(calls_of(&calls), ["recover"]);
-    assert_eq!(launcher.launches(), 0);
-    assert_eq!(code, exit_code_for(ErrorCode::FailedPrecondition));
-    match report_of(&out) {
-        StartReport::Failed { code, message, .. } => {
-            assert_eq!(code, ErrorCode::FailedPrecondition);
-            assert_eq!(
-                message.as_str(),
-                "an interrupted start was recovered; delete and recreate the container"
-            );
-        }
-        other => panic!("unexpected report: {other:?}"),
-    }
+    let running = run_start(
+        Box::new(d),
+        &env.store,
+        &recorder,
+        &StartRequest::new(cid(&env.id)),
+        &short_timeouts(),
+        &mut out,
+    )
+    .unwrap_or_else(|_| panic!("started: {}", String::from_utf8_lossy(&out)));
+    assert_eq!(
+        calls_of(&calls),
+        ["recover", "check", "prepare", "audit", "build", "launch"]
+    );
+    assert_eq!(launcher.launches(), 1);
+    assert_eq!(out, b"FCSUP1 OK 4242\n");
+    let rec = env.record(&env.id);
+    assert_eq!(rec.status().state(), ContainerState::Running);
+    assert_eq!(rec.status().pid(), NonZeroU32::new(4242));
+    assert_eq!(placement(&env, &env.id), Some(before));
+    assert_eq!(
+        recovery_counts(&recorder, "supervisor.start_recovery.killed"),
+        Some((1, 0))
+    );
+    assert_eq!(
+        recovery_counts(&recorder, "supervisor.start_recovery.failed"),
+        None
+    );
+    drop(running);
 }
 
 /// CORE-2（#2011）: 回復に失敗したらそのエラーの code を報告し、launch せず cgroup に触れない。
+/// 失敗は `supervisor.start_recovery.failed` に数える（#4780・REPAIR-4）。
 #[test]
 fn core2_issue2011_recovery_failure_is_reported_as_is() {
     let env = Env::new("recover-ng");
@@ -836,8 +931,19 @@ fn core2_issue2011_recovery_failure_is_reported_as_is() {
     let calls = new_calls();
     let (mut d, launcher) = deps(&calls, FakeLauncher::new(&calls));
     d.recover_fails = Some(ErrorCode::Timeout);
+    let recorder = Arc::new(OpRecorder::new());
     let mut out = Vec::new();
-    assert!(start_with(&env, d, &env.id, &short_timeouts(), &mut out).is_err());
+    assert!(
+        run_start(
+            Box::new(d),
+            &env.store,
+            &recorder,
+            &StartRequest::new(cid(&env.id)),
+            &short_timeouts(),
+            &mut out,
+        )
+        .is_err()
+    );
     assert_eq!(calls_of(&calls), ["recover"]);
     assert_eq!(launcher.launches(), 0);
     match report_of(&out) {
@@ -847,6 +953,14 @@ fn core2_issue2011_recovery_failure_is_reported_as_is() {
         }
         other => panic!("unexpected report: {other:?}"),
     }
+    assert_eq!(
+        recovery_counts(&recorder, "supervisor.start_recovery.failed"),
+        Some((0, 1))
+    );
+    assert_eq!(
+        env.record(&env.id).status().state(),
+        ContainerState::Running
+    );
 }
 
 /// 未 create の ID は NOT_FOUND を報告し、何も呼ばない。
@@ -1061,9 +1175,9 @@ fn core2_recreated_after_prepare_is_not_launched() {
 }
 
 /// REPAIR-5・CORE-1・SUP-1・#1819: 準備（手順 3〜7）が期限までに終わらなければ、期限内に TIMEOUT（期限超過。ERR-3・#3557）を
-/// 報告し、後始末は報告の後に行う。報告の後・後始末の前に同じ ID の start を試みても、記録済みのスコープ（予約）の
-/// 照合で FailedPrecondition として拒否される。準備が後から終わっても launch せず、作った cgroup を解放して状態は
-/// Created のままにする（launch は入口スレッドが準備の完了後に行うため、期限超過の後に新しいプロセスは作られない）。
+/// 報告し、後始末は報告の後に行う。準備が後から終わっても launch せず、作った cgroup を解放する（launch は入口スレッドが
+/// 準備の完了後に行うため、期限超過の後に新しいプロセスは作られない）。報告の後・後始末の前の同じ ID の start は、
+/// 記録済みの配置から再開して launch する（#4780）。launch はその 1 回だけ。
 #[test]
 fn repair5_deadline_exceeded_in_prepare_reports_first_and_never_launches() {
     let env = Env::new("overdue");
@@ -1097,22 +1211,14 @@ fn repair5_deadline_exceeded_in_prepare_reports_first_and_never_launches() {
     reported
         .recv_timeout(Duration::from_secs(5))
         .expect("the report must be written before cleanup");
-    // 報告の後・後始末の前の再試行は、記録済みのスコープで拒否される（同じ ID は予約中）。
+    // 報告の後・後始末の前の再試行は、記録済みの配置から再開して launch する。
     let retry_calls = new_calls();
     let (d2, l2) = deps(&retry_calls, FakeLauncher::new(&retry_calls));
     let mut out2 = Vec::new();
-    assert!(start_with(&env, d2, &env.id, &short_timeouts(), &mut out2).is_err());
-    match report_of(&out2) {
-        StartReport::Failed { code, message, .. } => {
-            assert_eq!(code, ErrorCode::FailedPrecondition);
-            assert_eq!(
-                message.as_str(),
-                "cgroup scope is already recorded; delete and recreate the container"
-            );
-        }
-        other => panic!("unexpected report: {other:?}"),
-    }
-    assert!(l2.specs.lock().unwrap().is_empty());
+    let running = start_with(&env, d2, &env.id, &short_timeouts(), &mut out2)
+        .unwrap_or_else(|_| panic!("retry started: {}", String::from_utf8_lossy(&out2)));
+    assert_eq!(out2, b"FCSUP1 OK 4242\n");
+    assert_eq!(l2.launches(), 1);
     let (code, out) = first.join().unwrap();
     // 報告は期限内で、起動処理（1.5s）の完了より前。
     let at = out.reported_at().unwrap() - t0;
@@ -1133,10 +1239,11 @@ fn repair5_deadline_exceeded_in_prepare_reports_first_and_never_launches() {
         calls_of(&calls),
         ["check", "prepare", "audit", "build", "release"]
     );
+    // 期限を超えた側は状態に触れず、再試行の Running が残る。
     let rec = env.record(&env.id);
-    assert_eq!(rec.status().state(), ContainerState::Created);
-    assert!(rec.status().pid().is_none());
-    assert!(rec.supervision().supervisor_pid().is_none());
+    assert_eq!(rec.status().state(), ContainerState::Running);
+    assert_eq!(rec.status().pid(), NonZeroU32::new(4242));
+    drop(running);
 }
 
 /// ERR-3・REPAIR-5・SEC-4・#3557: 準備の期限超過の報告は、期限の配分(1300ms・2000ms。どちらも

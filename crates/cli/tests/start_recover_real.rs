@@ -1,12 +1,11 @@
-//! CLI の実バイナリ `fandhe-container start` のやり直しで、別プロセスの supervisor が予約を回復する通し試験
-//! （CORE-2・SEC-1・OCI-6・REPAIR-12）。試験の流れは `scenario` の doc、成功行と失敗行の書式は `main` の doc を参照。
+//! CLI の実バイナリ `fandhe-container start` のやり直しで、別プロセスの supervisor が予約を回復し、cgroup の配置を記録し直して
+//! 起動まで続ける通し試験（CORE-2・SEC-1・OCI-6・REPAIR-4・REPAIR-12。#4780）。流れは `scenario` の doc、成功行と失敗行の
+//! 書式は `main` の doc を参照。同じ実行ファイルが 2 役（親と、コンテナ内のプローブ `--container-probe`）。
 //!
-//! 必要環境: Linux・cgroup v2・非特権ユーザー・`systemd-run --user`（user マネージャと有効な `XDG_RUNTIME_DIR`）。事前に
-//! `cargo build -p fandhe-container-supervisor` で `target/debug` に `fandhe-container-supervisor` を作る。試験は CLI と supervisor を専用の
-//! `bin/` へ複製し、`fandhe-container-launcher` が無いことを確かめる（`target/debug` の launcher が隣にあると rootful
-//! とみなされるため）。supervisor が無ければ skip ではなく失敗する。root では所有者の検証が省かれるため非 root
-//! で実行する。実機前提テストのため `-- --ignored` 指定時のみ実行する（ci.md「実機前提テスト」）。
-//! 未指定は案内を出して成功する。
+//! 必要環境: Linux 6.12 以上（Landlock ABI 6 以上）・cgroup v2・非 root・非特権 user namespace・`systemd-run --user`。事前に
+//! `cargo build -p fandhe-container-supervisor` を行う。CLI と supervisor は専用の `bin/` へ複製し、
+//! `fandhe-container-launcher` は置かない（隣にあると rootful とみなされる）。前提が欠けたら skip ではなく失敗する。
+//! `-- --ignored` 指定時のみ実行し（ci.md「実機前提テスト」）、未指定は案内を出して成功する。
 //!
 //! ```text
 //! cargo build -p fandhe-container-supervisor
@@ -19,20 +18,70 @@ fn main() {
     println!("start_recover_real: skipped (linux only)");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    not(all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
+fn main() {
+    println!("start_recover_real: x86_64/aarch64 only, not applicable on this architecture");
+}
+
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 fn main() -> std::process::ExitCode {
+    if std::env::args().any(|a| a == "--container-probe") {
+        // コンテナ内のプローブ。1 行出して終わる（コンテナの起動を確かめるだけ）。
+        println!("probe ran");
+        std::process::exit(0);
+    }
     linux::main()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 #[path = "../../core/tests/support/scratch_root.rs"]
 mod scratch_root;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[path = "../../core/tests/support/minimal_rootfs.rs"]
+mod minimal_rootfs;
+
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 #[path = "support/precondition.rs"]
 mod precondition;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    all(
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 mod linux {
     use std::fs;
     use std::io::Read;
@@ -50,14 +99,18 @@ mod linux {
         GetStateRequest, StateStore, UpdateStateRequest,
     };
 
-    /// CLI を待つ上限（REPAIR-5）。
-    const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
+    /// CLI を待つ上限（CLI の start 自身の受信期限より長く取る。REPAIR-5）。
+    const CHILD_TIMEOUT: Duration = Duration::from_secs(90);
+    /// コンテナの終了（Stopped の記録）を待つ上限（REPAIR-5）。
+    const STATE_TIMEOUT: Duration = Duration::from_secs(30);
+    /// supervisor が回復の後に出す構造化ログの本体（`start_entry.rs` の `recovery_log_line`。REPAIR-4）。
+    const RECOVERY_LOG: &str = "\"event\":\"interrupted_start_recovered\",\"outcome\":\"killed\"";
     /// kill 後の回収・出力収集の上限（REPAIR-5）。
     const REAP_TIMEOUT: Duration = Duration::from_secs(10);
     const POLL: Duration = Duration::from_millis(20);
 
-    /// 入口。成功時の最終行は `start_recover_real: a second cli start recovered the interrupted reservation from the recorded cgroup;
-    /// delete then removed it`。委譲 cgroup の前提欠如は 1 行目が `start_recover_real: PRECONDITION FAILED (test environment, ...)`、
+    /// 入口。成功時の最終行は `start_recover_real: a second cli start recovered the interrupted reservation, re-recorded the cgroup
+    /// placement and launched the container; delete then removed it`。委譲 cgroup の前提欠如は 1 行目が `start_recover_real: PRECONDITION FAILED (test environment, ...)`、
     /// それ以外の失敗は `start_recover_real: FAILED: ...`（分類元は core の `tests/support/precondition.rs`。
     /// cli は薄いアダプタ経由。CLI-1・REPAIR-12）。CI では platform-ci の ubuntu が委譲スコープの中で実行する。
     /// Agent は手元のホストでは cgroup を作るため実行しない。実機の OS・カーネル版での記録は #2062。
@@ -72,7 +125,7 @@ mod linux {
         match scenario() {
             Ok(()) => {
                 println!(
-                    "start_recover_real: a second cli start recovered the interrupted reservation from the recorded cgroup; delete then removed it"
+                    "start_recover_real: a second cli start recovered the interrupted reservation, re-recorded the cgroup placement and launched the container; delete then removed it"
                 );
                 ExitCode::SUCCESS
             }
@@ -133,11 +186,9 @@ mod linux {
     /// 「1 回目の supervisor が報告の前に落ちた」状態（Running・pid なし・cgroup 配置あり・
     /// コンテナ cgroup に孤児の `sleep`）を、試験の側で決定的に用意する
     /// （生きた supervisor をちょうどよい瞬間に SIGKILL する方法は使わない）。
-    /// 2 回目の `fandhe-container start` は、新しい supervisor（専用 `bin/` へ複製した実バイナリ）が手順 3 で
-    /// `recover_interrupted` を呼び、記録済みの cgroup から孤児を止めて Created へ戻し、`FAILED_PRECONDITION`
-    /// （終了コード 5・`an interrupted start was recovered; delete and recreate the container`）を報告する。
-    /// 続く `fandhe-container delete` は終了コード 0 で、cgroup と `state.json` が消える。
-    /// CLI は状態を書かないため、CLI 側に回復の処理は要らない（回復は supervisor の手順 3）。
+    /// 2 回目の `fandhe-container start`（終了コード 0）で、新しい supervisor が手順 3 で孤児を止めて Created へ戻し（ログの
+    /// `outcome` は `killed`）、新しい systemd scope へ配置を記録し直して（旧い cgroup は消え、scope と instance が変わる）起動する。
+    /// コンテナの終了（Stopped）を待ち、`fandhe-container delete`（終了コード 0）で新しい cgroup と `state.json` が消える。
     fn scenario() -> Result<(), super::precondition::Failure> {
         // 一時領域の親ディレクトリ（tmpfiles の掃除と flock 競合の回避）を終了時に消す。
         let _scratch_cleanup = super::scratch_root::ScratchRootCleanup;
@@ -201,7 +252,7 @@ mod linux {
         // 新規ストアとみなされず、create が「revision high-water mark is missing」で失敗する。
         // 1 回目の supervisor が報告の前に落ちた状態を作る。
         let store = open_store(&root)?;
-        fs::create_dir_all(root.join("bundle")).map_err(|e| format!("mkdir: {e}"))?;
+        make_bundle(&root.join("bundle"))?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("chmod: {e}"))?;
         let req = CreateStateRequest::new(
@@ -212,8 +263,9 @@ mod linux {
         .with_cgroup_scope(CgroupScope::new(&recorded).map_err(|e| format!("scope: {e:?}"))?);
         let record = store.create(&req).map_err(|e| format!("create: {e:?}"))?;
         let placement = record.cgroup().ok_or("record has no placement")?;
-        let name = CgroupName::for_instance(&id, placement.instance())
-            .map_err(|e| format!("name: {e:?}"))?;
+        let old_instance = placement.instance();
+        let name =
+            CgroupName::for_instance(&id, old_instance).map_err(|e| format!("name: {e:?}"))?;
         let cgroup = scope_dir.join(name.as_str());
         fs::create_dir(&cgroup).map_err(|e| format!("mkdir cgroup: {e}"))?;
         cleanup.dirs.push(cgroup.clone());
@@ -239,54 +291,69 @@ mod linux {
         // 2 回目の start（別プロセスの新しい supervisor）。
         let root_s = root.to_string_lossy().into_owned();
         let out = run_cli(&cli, &["--root", &root_s, "start", id.as_str()])?;
-        if out.code != Some(5) {
+        if out.code != Some(0) {
             return Err(format!(
-                "start: want exit 5, got {:?} stdout={:?} stderr={:?}",
+                "start: want exit 0, got {:?} stdout={:?} stderr={:?}",
                 out.code, out.stdout, out.stderr
             )
             .into());
         }
-        let all = format!("{}{}", out.stdout, out.stderr);
-        for want in [
-            "FAILED_PRECONDITION",
-            "an interrupted start was recovered; delete and recreate the container",
-        ] {
-            if !all.contains(want) {
-                return Err(format!("start output lacks {want:?}: {all:?}").into());
-            }
-        }
-        let store = open_store(&root)?;
-        let state = store
-            .get(&GetStateRequest::new(id.clone()))
-            .map_err(|e| format!("get: {e:?}"))?
-            .status()
-            .state();
-        if state != ContainerState::Created {
-            return Err(format!("state after recovery: want Created, got {state:?}").into());
-        }
-        drop(store);
-        let reaped = {
-            let deadline = Instant::now() + REAP_TIMEOUT;
-            let mut gone = false;
-            while Instant::now() < deadline {
-                let alive = cleanup
+        wait_until(
+            REAP_TIMEOUT,
+            "the orphan sleep process to be stopped",
+            || {
+                !cleanup
                     .sleeper
                     .as_mut()
-                    .map(|c| matches!(c.try_wait(), Ok(None)))
-                    .unwrap_or(false);
-                if !alive {
-                    gone = true;
-                    break;
-                }
-                thread::sleep(POLL);
-            }
-            gone
-        };
-        if !reaped {
-            return Err("the orphan sleep process was not stopped".into());
+                    .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+            },
+        )?;
+        if cgroup.exists() {
+            return Err(
+                "the old container cgroup remains after the placement was re-recorded".into(),
+            );
         }
+        let log = root
+            .join("@supervisor-logs")
+            .join(format!("{}.log", id.as_str()));
+        wait_until(
+            STATE_TIMEOUT,
+            "the supervisor log to record the recovery",
+            || fs::read_to_string(&log).is_ok_and(|t| t.contains(RECOVERY_LOG)),
+        )?;
+        let mut last = None;
+        wait_until(
+            STATE_TIMEOUT,
+            "the container to be recorded as Stopped",
+            || {
+                last = open_store(&root)
+                    .and_then(|st| {
+                        st.get(&GetStateRequest::new(id.clone()))
+                            .map_err(|e| format!("get: {e:?}"))
+                    })
+                    .ok();
+                last.as_ref()
+                    .is_some_and(|r| r.status().state() == ContainerState::Stopped)
+            },
+        )?;
+        let record = last.ok_or("no record after start")?;
+        let new = record.cgroup().ok_or("record lost its placement")?;
+        if new.scope().as_str() == recorded || new.instance() <= old_instance {
+            return Err(format!(
+                "placement was not re-recorded: scope={:?} instance={:?} (old scope={recorded:?} instance={old_instance:?})",
+                new.scope().as_str(),
+                new.instance()
+            )
+            .into());
+        }
+        let new_name =
+            CgroupName::for_instance(&id, new.instance()).map_err(|e| format!("name: {e:?}"))?;
+        let new_cgroup = PathBuf::from("/sys/fs/cgroup")
+            .join(new.scope().as_str().trim_start_matches('/'))
+            .join(new_name.as_str());
+        cleanup.dirs.push(new_cgroup.clone());
 
-        // 続く delete で cgroup と状態記録が消える。
+        // 続く delete で新しい cgroup と状態記録が消える。
         let out = run_cli(&cli, &["--root", &root_s, "delete", id.as_str()])?;
         if out.code != Some(0) || !out.stdout.is_empty() {
             return Err(format!(
@@ -295,13 +362,47 @@ mod linux {
             )
             .into());
         }
-        if cgroup.exists() {
+        if new_cgroup.exists() {
             return Err("container cgroup remains after delete".into());
         }
         if root.join(id.as_str()).join("state.json").exists() {
             return Err("state.json remains after delete".into());
         }
         Ok(())
+    }
+
+    /// `cond` が真になるまで `limit` の期限つきで待つ（REPAIR-5）。期限切れは `what` を添えたエラー。
+    fn wait_until(
+        limit: Duration,
+        what: &str,
+        mut cond: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + limit;
+        while !cond() {
+            if Instant::now() >= deadline {
+                return Err(format!("timed out after {limit:?} waiting for {what}"));
+            }
+            thread::sleep(POLL);
+        }
+        Ok(())
+    }
+
+    /// bundle（`config.json` と最小 rootfs）を作る。`/probe` は本試験の実行ファイルのコピー。
+    fn make_bundle(bundle: &Path) -> Result<(), String> {
+        super::minimal_rootfs::mkdir(bundle)?;
+        let ld = super::minimal_rootfs::install_binary_at(
+            &bundle.join("rootfs"),
+            "probe",
+            &["proc", "dev", "tmp", "etc"],
+        )?;
+        // uidMappings / gidMappings と cgroupsPath は書かない（指定があれば start が拒否する）。
+        let config = format!(
+            r#"{{"ociVersion":"1.2.0","root":{{"path":"rootfs","readonly":false}},"hostname":"fandhe-srr",
+"process":{{"user":{{"uid":0,"gid":0}},"args":["/probe","--container-probe"],
+"env":["PATH=/","TERM=dumb","LD_LIBRARY_PATH={ld}"],"cwd":"/"}},
+"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"mount"}},{{"type":"uts"}},{{"type":"ipc"}},{{"type":"user"}}]}}}}"#
+        );
+        fs::write(bundle.join("config.json"), config).map_err(|e| format!("write config: {e}"))
     }
 
     fn open_store(root: &Path) -> Result<FileStateStore, String> {

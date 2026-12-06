@@ -17,8 +17,8 @@
 //!    [`crate::container_options::document`])を同じ期限つき作業スレッドで読む。無ければ既定値。読めない・壊れている
 //!    ときは手順 4 の [`StartDeps::check_launcher_available`] が cgroup にも launch にも触れずに止める。
 //!    期限超過だけは手順 3 に進まず `TIMEOUT` を報告して止まる(期限の配分に依らず固定。#3509・REPAIR-4)。#2713・SUP-12／
-//! 3. 状態の事前確認（Created・pid なし・cgroup 未記録。副作用なし。Running・pid なしの予約が残っていれば
-//!    [`StartDeps::recover_interrupted`] で Created へ戻して `FailedPrecondition` を報告する。#2011）／4. [`StartDeps::check_launcher_available`]
+//! 3. 状態の事前確認（Created・pid なし。副作用なし。Running・pid なしの予約が残っていれば
+//!    [`StartDeps::recover_interrupted`] で Created へ戻し、読み直して続ける。#2011・#4780）／4. [`StartDeps::check_launcher_available`]
 //!    （副作用なし。権限モデルと Landlock ABI を確かめ、満たさなければここで止まる）／5. cgroup の連鎖
 //!    （[`StartDeps::prepare_cgroup`]）／6. 監査 sink（[`StartDeps::build_audit_sink`]。fork の前）・ログ sink／
 //!    7. launcher の構築と [`SpecCapturingLauncher`] での包み／8. `oci_runtime::start`（**入口スレッドが直接行う**）／
@@ -56,12 +56,12 @@
 //!   launch はしない。作業スレッドが後から準備を終えたら、launch せずに作った cgroup を消す。
 //! - 期限超過の後も、後始末を確かめられなければ・作業スレッドを放棄したときの終了コードは `INTERNAL`（報告は `TIMEOUT` のまま）。
 //! - 後始末を確かめられなければ終了コードは `INTERNAL`。後始末自体の失敗は元のエラーを隠さず、構造化ログ（stderr）に出す。
-//! - 失敗した start の後もスコープは記録されたまま残る（core に `DelegatedCgroup::resume_recorded_scope` があるが、入口は未結線。CLI の start は毎回新しい一時 scope を使い記録済みのスコープと一致しないため。`docs/design/start-chain-resume.md`・#2245）。
-//!   同じコンテナの再 start は手順 3 で `FailedPrecondition` になる。
+//! - 失敗した start の後もスコープは記録されたまま残る。同じコンテナの再 start は手順 5 で記録済みの配置から再開する
+//!   （`DelegatedCgroup::resume_recorded_scope`。旧い配置の不在を確かめて記録し直す。`docs/design/start-chain-resume.md`・#4780）。
 //! - 別プロセスの supervisor が落ちて予約（Running・pid なし）だけが残った場合、次の `start` は手順 3 で
 //!   [`StartDeps::recover_interrupted`] を呼ぶ（core が記録済みの cgroup 配置から残存を確かめ、居れば止めて Created へ戻す。
-//!   CLI は状態を書かず、回復は supervisor が行う）。戻した後もその start は続けず、`FailedPrecondition`
-//!   （`delete` と再作成を促す）を報告する。回復に失敗したらそのエラーを報告し、予約は残る（再試行できる）。
+//!   CLI は状態を書かず、回復は supervisor が行う）。戻した後はその start を続ける。回復の分類は `start_recovery_op` の
+//!   名前で記録する。回復に失敗したらそのエラーを報告し、予約は残る（再試行できる）。
 //!
 //! # 未実装・残余（REPAIR-3）
 //! - **restart の再 launch**（#2043・SUP-3・CORE-1）: start と同じ launcher と `LaunchSpec` を使い、`SelfBounded` の launcher は
@@ -92,9 +92,9 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_core::observability::{OpName, OpOutcome, OpRecorder};
 use fandhe_container_core::oci_runtime::{
-    ClaimedStart, LAUNCHER_REPLY_GRACE, LaunchMode, LaunchedProcess, LifecycleOp, OciRuntimeError,
-    ProcessLauncher, StartTimeouts, claim_start, exit_code_for, launch_claimed,
-    recover_interrupted_start, take_unreaped_processes,
+    ClaimedStart, LAUNCHER_REPLY_GRACE, LaunchMode, LaunchedProcess, LifecycleOp,
+    NoProcessEvidence, OciRuntimeError, ProcessLauncher, RecordedCgroupOutcome, StartTimeouts,
+    claim_start, exit_code_for, launch_claimed, recover_interrupted_start, take_unreaped_processes,
 };
 use fandhe_container_core::traits::{
     CgroupPlacement, ContainerId, ContainerState, ContainerStatus, ErrorCode, ExitTime,
@@ -128,6 +128,8 @@ pub trait StartDeps {
     fn check_launcher_available(&self) -> Result<(), TraitError>;
 
     /// 手順 5: cgroup の連鎖（スコープの記録 → mkdir → 制限 → 参加フック）。`observed` は事前確認済みのレコード。
+    /// 配置が記録済み（中断された start の回復後）なら、記録し直すか一致を確かめて再開する
+    /// （`DelegatedCgroup::resume_recorded_scope`。不在を確かめられなければ `FailedPrecondition`。#4780・CORE-2）。
     /// 成功した cgroup は実装が保持し、[`Self::release_cgroup`] と [`Self::build_launcher`] が使う。
     ///
     /// 記録したスコープの instance（`CgroupScope::instance`）を返す（スコープを記録しない実装は `None`）。
@@ -219,15 +221,15 @@ pub trait StartDeps {
     /// 手順 3: 前の supervisor が start の途中で落ち、起動権の予約（Running・pid なし）だけが残っているコンテナを、
     /// Created へ戻す（別プロセスからの回復。`oci_runtime::recover_interrupted_start`。#2011・CORE-2・SEC-1）。
     ///
-    /// 成功しても入口はその start を続けない（`resume_recorded_scope` の結線は未実施のため。モジュール doc）。
-    /// 既定実装は回復の手段を持たないため fail-closed で `Unimplemented`（フェイクの [`StartDeps`] は上書きしなくてよい）。
-    /// cgroup の連鎖には触れない（スコープは記録済みで、`prepare_cgroup` / `release_cgroup` は呼ばれない）。
+    /// - 戻り値: 残存プロセスが居ないと確かめた根拠。入口は記録し直した状態を読み直して手順 3 から続ける
+    /// - 既定実装: 回復の手段を持たないため fail-closed で `Unimplemented`（フェイクは上書きしなくてよい）
+    /// - cgroup の連鎖には触れない（記録済みの配置からの再開は [`Self::prepare_cgroup`] が行う。#4780）
     fn recover_interrupted(
         &mut self,
         store: &dyn StateStore,
         id: &ContainerId,
         timeouts: &StartTimeouts,
-    ) -> Result<(), TraitError> {
+    ) -> Result<NoProcessEvidence, TraitError> {
         let _ = (store, id, timeouts);
         Err(TraitError::new(
             ErrorCode::Unimplemented,
@@ -801,6 +803,37 @@ fn record_start(recorder: &OpRecorder, started: Instant, success: bool) {
     }
 }
 
+/// 中断された start の回復結果の op 名（REPAIR-4・#4780。固定語彙だけ。パス・errno・pid・ID は載せない）。`None` は回復の失敗。
+pub(crate) fn start_recovery_op(evidence: Option<NoProcessEvidence>) -> &'static str {
+    match evidence {
+        None => "supervisor.start_recovery.failed",
+        Some(NoProcessEvidence::LaunchLedger) => "supervisor.start_recovery.launch_ledger",
+        Some(NoProcessEvidence::RecordedCgroup(RecordedCgroupOutcome::AlreadyAbsent)) => {
+            "supervisor.start_recovery.already_absent"
+        }
+        Some(NoProcessEvidence::RecordedCgroup(RecordedCgroupOutcome::WasEmpty)) => {
+            "supervisor.start_recovery.was_empty"
+        }
+        Some(NoProcessEvidence::RecordedCgroup(RecordedCgroupOutcome::Killed)) => {
+            "supervisor.start_recovery.killed"
+        }
+        // 未知の根拠（`non_exhaustive`）は内訳を持たない扱いにする。
+        Some(_) => "supervisor.start_recovery.unreported",
+    }
+}
+
+/// 回復の結果を `start_recovery_op` の名前で記録する（所要時間は数えないため 0）。
+fn record_recovery(recorder: &OpRecorder, evidence: Option<&NoProcessEvidence>) {
+    let outcome = if evidence.is_some() {
+        OpOutcome::Success
+    } else {
+        OpOutcome::Failure
+    };
+    if let Ok(name) = OpName::new(start_recovery_op(evidence.copied())) {
+        let _ = recorder.record(&name, outcome, Duration::ZERO);
+    }
+}
+
 /// [`run_start_until`] の本体（計測ログの出力を除く）。
 // 理由: 入口 `run_start_until` が受けた値を分解せずそのまま渡す本体で、束ねる型を作ると
 // 呼び出し側の組み立てコードが増えるだけのため引数のまま渡す。
@@ -816,7 +849,7 @@ fn start_reporting(
     observe: fn() -> fandhe_container_core::legacy_tiocsti::LegacyTiocsti,
 ) -> Result<Running, NonZeroU8> {
     let started = Instant::now();
-    let worker = match StartWorker::spawn(deps, store, req, *timeouts) {
+    let worker = match StartWorker::spawn(deps, store, recorder, req, *timeouts) {
         Ok(w) => w,
         Err(e) => {
             let err = op_err(e);
@@ -1122,12 +1155,13 @@ impl StartWorker {
     fn spawn(
         deps: Box<dyn StartDeps + Send>,
         store: &Arc<dyn StateStore>,
+        recorder: &Arc<OpRecorder>,
         req: &StartRequest,
         timeouts: StartTimeouts,
     ) -> Result<Self, TraitError> {
         let shared = Arc::new((Mutex::new(WorkerSlot::Pending), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
-        let (store, req) = (Arc::clone(store), req.clone());
+        let (store, recorder, req) = (Arc::clone(store), Arc::clone(recorder), req.clone());
         let tid = Arc::new(AtomicU32::new(0));
         let worker_tid = Arc::clone(&tid);
         // 準備は作業スレッドが行い、入口は Condvar で待つだけでロックを持たない。手順 8 は作業スレッドの終了後に
@@ -1137,7 +1171,7 @@ impl StartWorker {
             .spawn(move || {
                 worker_tid.store(current_tid(), Ordering::Release);
                 let mut deps = deps;
-                let outcome = prepare_start(deps.as_mut(), &store, &req, &timeouts);
+                let outcome = prepare_start(deps.as_mut(), &store, &recorder, &req, &timeouts);
                 let (lock, cvar) = &*worker_shared;
                 let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 if matches!(*slot, WorkerSlot::Abandoned) {
@@ -1412,6 +1446,7 @@ fn cleanup_after_report(
 fn prepare_start(
     deps: &mut dyn StartDeps,
     store_arc: &Arc<dyn StateStore>,
+    recorder: &OpRecorder,
     req: &StartRequest,
     timeouts: &StartTimeouts,
 ) -> PrepareOutcome {
@@ -1421,40 +1456,30 @@ fn prepare_start(
     };
     let store: &dyn StateStore = store_arc.as_ref();
     // 3: 副作用なしの事前確認。
-    let observed = match store.get(&GetStateRequest::new(req.id().clone())) {
+    let get = || store.get(&GetStateRequest::new(req.id().clone()));
+    let mut observed = match get() {
         Ok(r) => r,
         Err(e) => return fail(e, Cleanup::Nothing),
     };
-    let status = observed.status();
     // 前の supervisor が落ちて残った起動権の予約(Running・pid なし)は、記録済みの cgroup 配置で残存を確かめて
-    // Created へ戻す(#2011)。戻した後もこの start は続けない: 配置は記録済みで、入口は連鎖の再開（`resume_recorded_scope`）を結線していないため、
-    // `delete` と再作成を促す(下の「スコープ記録済み」の拒否と同じ理由)。cgroup には触れない。
-    if status.state() == ContainerState::Running && status.pid().is_none() {
-        return match deps.recover_interrupted(store, req.id(), timeouts) {
-            Ok(()) => fail(
-                TraitError::new(
-                    ErrorCode::FailedPrecondition,
-                    "an interrupted start was recovered; delete and recreate the container",
-                ),
-                Cleanup::Nothing,
-            ),
-            Err(e) => fail(e, Cleanup::Nothing),
+    // Created へ戻し、読み直して続ける(#2011・#4780)。配置は記録済みのまま残り、手順 5 が再開する。
+    if observed.status().state() == ContainerState::Running && observed.status().pid().is_none() {
+        let recovered = deps.recover_interrupted(store, req.id(), timeouts);
+        record_recovery(recorder, recovered.as_ref().ok());
+        if let Err(e) = recovered {
+            return fail(e, Cleanup::Nothing);
+        }
+        observed = match get() {
+            Ok(r) => r,
+            Err(e) => return fail(e, Cleanup::Nothing),
         };
     }
+    let status = observed.status();
     if status.state() != ContainerState::Created || status.pid().is_some() {
         return fail(
             TraitError::new(
                 ErrorCode::FailedPrecondition,
                 "container is not in created state",
-            ),
-            Cleanup::Nothing,
-        );
-    }
-    if observed.cgroup().is_some() {
-        return fail(
-            TraitError::new(
-                ErrorCode::FailedPrecondition,
-                "cgroup scope is already recorded; delete and recreate the container",
             ),
             Cleanup::Nothing,
         );
@@ -2422,7 +2447,7 @@ mod linux {
         AuditCoveragePolicy, AuditRecord, AuditSink, KernelAuditProbe, assess,
     };
     use fandhe_container_core::cgroups::{
-        CgroupLimitPlan, ContainerCgroup, DelegatedCgroup, ResourceLimitPlan,
+        CgroupLimitPlan, CgroupStep, ContainerCgroup, DelegatedCgroup, ResourceLimitPlan,
     };
     use fandhe_container_core::exec::IsolationPrivilege;
     use fandhe_container_core::landlock::detect_landlock_abi;
@@ -3153,8 +3178,10 @@ mod linux {
             observed: &StateRecord,
         ) -> Result<Option<StateRevision>, TraitError> {
             let privilege = self.privilege.clone()?.privilege;
-            let to_trait = |e: fandhe_container_core::cgroups::CgroupError| {
-                TraitError::new(e.code, "failed to prepare the container cgroup")
+            // 再開の段の文言は固定語彙（パスを含まない）のため、利用者の次の操作が分かるようそのまま渡す。
+            let to_trait = |e: fandhe_container_core::cgroups::CgroupError| match e.step {
+                CgroupStep::ResumeScope => TraitError::new(e.code, e.message),
+                _ => TraitError::new(e.code, "failed to prepare the container cgroup"),
             };
             let delegated = DelegatedCgroup::detect()
                 .map_err(to_trait)?
@@ -3180,10 +3207,12 @@ mod linux {
                 plan = plan.with_resources(resource_plan);
             }
             let recorder = OpRecorder::new();
-            let prepared = delegated
-                .record_scope(store, observed)
-                .and_then(|r| r.create_cgroup())
-                .map_err(to_trait)?;
+            let recorded = if observed.cgroup().is_some() {
+                delegated.resume_recorded_scope(store, observed)
+            } else {
+                delegated.record_scope(store, observed)
+            };
+            let prepared = recorded.and_then(|r| r.create_cgroup()).map_err(to_trait)?;
             // mkdir の後の段（制限・参加フック）の失敗は core が巻き戻さないため、作った cgroup を消してから返す
             // （削除は有限回の再試行。削除の失敗もエラーに含める。CORE-3）。
             let name = prepared.cgroup().name().clone();
@@ -3342,14 +3371,14 @@ mod linux {
         }
 
         /// 参加フックの源を持たない `ProductionLauncher` で `recover_interrupted_start` を呼ぶ(launch はしないので
-        /// 参加フックは要らず、`prepare_cgroup` も通さない。記録済みの配置で残存を確かめる)。構築は child subreaper
-        /// 化の副作用を持つが、この経路は直後に fail-closed で終わる。
+        /// 参加フックは要らない。記録済みの配置で残存を確かめる)。構築は child subreaper 化の副作用を持つが、
+        /// 続く手順 7 の launcher の構築も同じ設定にする。
         fn recover_interrupted(
             &mut self,
             store: &dyn StateStore,
             id: &ContainerId,
             timeouts: &StartTimeouts,
-        ) -> Result<(), TraitError> {
+        ) -> Result<NoProcessEvidence, TraitError> {
             let audit = crate::exec::default_audit_sink(Some(self.root.clone()))?;
             let launcher: Arc<dyn ProcessLauncher> = Arc::new(
                 self.launcher_builder(false)?
@@ -3362,7 +3391,7 @@ mod linux {
             if let Some(line) = recovery_log_line(&recovered) {
                 self.pasta_logs.push(line);
             }
-            Ok(())
+            Ok(recovered.evidence())
         }
 
         fn prepare_network(&mut self, id: &ContainerId) -> Result<(), TraitError> {
@@ -5569,6 +5598,103 @@ mod linux {
             assert!(!production[recover..recover_end].contains("rejection_audit_sink("));
         }
 
+        /// REPAIR-4・#4780: `recovery_log_line` は根拠ごとに固定語彙の 1 行（末尾の LF なし）を返す。`RecoveredStart` は
+        /// core の外で作れないため、本物の `recover_interrupted_start_reported` を根拠を返す偽の launcher で通して得る。
+        #[test]
+        fn repair4_4780_recovery_log_line_bytes() {
+            use fandhe_container_core::oci_runtime::{
+                LaunchSpec, LaunchedProcess, NoProcessEvidence, RecordedCgroupOutcome,
+                recover_interrupted_start_reported,
+            };
+            use fandhe_container_core::traits::{
+                CgroupPlacement, ContainerStatus, CreateStateRequest, GetStateRequest,
+                UpdateStateRequest,
+            };
+            struct Evidence(NoProcessEvidence);
+            impl ProcessLauncher for Evidence {
+                fn launch(
+                    &self,
+                    _: &LaunchSpec,
+                    _: Duration,
+                ) -> Result<Box<dyn LaunchedProcess>, TraitError> {
+                    Err(TraitError::new(ErrorCode::Internal, "not used"))
+                }
+                fn confirm_no_process_recorded_detailed(
+                    &self,
+                    _: &ContainerId,
+                    _: Option<&CgroupPlacement>,
+                    _: Duration,
+                ) -> Result<NoProcessEvidence, TraitError> {
+                    Ok(self.0)
+                }
+            }
+            let scratch =
+                crate::scratch_root::ScratchDir::new("fc4780", std::time::Duration::from_secs(10));
+            let bundle = scratch.path().join("bundle");
+            let dir = scratch.path().join("root");
+            std::fs::create_dir(&bundle).expect("bundle");
+            std::fs::create_dir(&dir).expect("dir");
+            std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .expect("chmod");
+            let store = fandhe_container_core::state_store::FileStateStore::open(
+                fandhe_container_core::state_store::StateRoot::from_override(dir).expect("root"),
+            )
+            .expect("store");
+            let cases = [
+                (NoProcessEvidence::LaunchLedger, "launch_ledger"),
+                (
+                    NoProcessEvidence::RecordedCgroup(RecordedCgroupOutcome::AlreadyAbsent),
+                    "already_absent",
+                ),
+                (
+                    NoProcessEvidence::RecordedCgroup(RecordedCgroupOutcome::WasEmpty),
+                    "was_empty",
+                ),
+                (
+                    NoProcessEvidence::RecordedCgroup(RecordedCgroupOutcome::Killed),
+                    "killed",
+                ),
+                (NoProcessEvidence::Unreported, "unreported"),
+            ];
+            for (n, (evidence, word)) in cases.into_iter().enumerate() {
+                let id = ContainerId::new(format!("c4780-{n}")).expect("id");
+                let created = store
+                    .create(
+                        &CreateStateRequest::new(
+                            ContainerStatus::created(id.clone(), None),
+                            bundle.clone(),
+                        )
+                        .expect("req"),
+                    )
+                    .expect("create");
+                store
+                    .update(&UpdateStateRequest::new(
+                        ContainerStatus::running(id.clone(), None),
+                        created.revision(),
+                    ))
+                    .expect("reserve");
+                let launcher: Arc<dyn ProcessLauncher> = Arc::new(Evidence(evidence));
+                let recovered = recover_interrupted_start_reported(
+                    &store,
+                    &launcher,
+                    &id,
+                    &StartTimeouts::default(),
+                )
+                .expect("recover");
+                assert_eq!(
+                    recovery_log_line(&recovered).as_deref(),
+                    Some(
+                        format!(
+                            "{{\"level\":\"info\",\"event\":\"interrupted_start_recovered\",\"outcome\":\"{word}\"}}"
+                        )
+                        .as_str()
+                    )
+                );
+                let got = store.get(&GetStateRequest::new(id)).expect("get");
+                assert_eq!(got.status().state(), ContainerState::Created);
+            }
+        }
+
         /// 失敗する内側の sink（記録のたびに固定のエラーを返す）。
         struct FailingSink(ErrorCode);
 
@@ -6297,5 +6423,43 @@ mod tests {
         assert!(!run_bounded("test-bounded", Duration::from_secs(5), || {
             false
         }));
+    }
+
+    /// REPAIR-4（#4780）: 回復の op 名は固定語彙だけで、根拠ごとに決まる。
+    #[test]
+    fn repair4_issue4780_recovery_op_names_are_fixed() {
+        let cases = [
+            (None, "supervisor.start_recovery.failed"),
+            (
+                Some(NoProcessEvidence::LaunchLedger),
+                "supervisor.start_recovery.launch_ledger",
+            ),
+            (
+                Some(NoProcessEvidence::RecordedCgroup(
+                    RecordedCgroupOutcome::AlreadyAbsent,
+                )),
+                "supervisor.start_recovery.already_absent",
+            ),
+            (
+                Some(NoProcessEvidence::RecordedCgroup(
+                    RecordedCgroupOutcome::WasEmpty,
+                )),
+                "supervisor.start_recovery.was_empty",
+            ),
+            (
+                Some(NoProcessEvidence::RecordedCgroup(
+                    RecordedCgroupOutcome::Killed,
+                )),
+                "supervisor.start_recovery.killed",
+            ),
+            (
+                Some(NoProcessEvidence::Unreported),
+                "supervisor.start_recovery.unreported",
+            ),
+        ];
+        for (evidence, want) in cases {
+            assert_eq!(start_recovery_op(evidence), want);
+            assert!(OpName::new(want).is_ok());
+        }
     }
 }

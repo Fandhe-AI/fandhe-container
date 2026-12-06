@@ -2990,6 +2990,7 @@ jobs:
       # - delete_cgroup_real・start_recover_real は委譲スコープの中で直接実行する（自分の cgroup = 検出する委譲 cgroup）。
       # - start_recover_real は CLI と supervisor を試験本体が専用の bin/ へ複製し、launcher が無いことを確かめる
       #   （target/debug の launcher が隣にあると rootful とみなされるため。CI のファイル削除では回避しない）。
+      # - start_recover_real の 2 回目の start は、回復・配置の記録し直し・起動まで通す（#4780）。
       - name: 委譲 cgroup の CLI 実機前提テスト 3 本のビルド（バイナリの特定。実行の時間枠を消費しないよう分離）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
@@ -3044,7 +3045,7 @@ jobs:
             --forbid 'PRECONDITION FAILED' --forbid 'delete_cgroup_real: cleanup incomplete' \
             --summary
 
-      - name: start_recover_real の実行（実機前提テスト・--ignored・委譲スコープ。CORE-2・SEC-1・OCI-6・#2011・#3105）
+      - name: start_recover_real の実行（実機前提テスト・--ignored・委譲スコープ。CORE-2・SEC-1・OCI-6・#2011・#3105・#4780）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10
         run: |
@@ -3058,6 +3059,7 @@ jobs:
             --log "${log}" --select '^start_recover_real: a second cli start' \
             --forbid 'start_recover_real: skipped' --forbid 'start_recover_real: FAILED' \
             --forbid 'PRECONDITION FAILED' --forbid 'start_recover_real: cleanup failed' \
+            --forbid 'start_recover_real: x86_64/aarch64 only' \
             --summary
 
       # shim_v2_kill_all_real（`crates/plugin-cri/tests/shim_v2_kill_all_real.rs`。CRI-5・CORE-4・REPAIR-5・REPAIR-12・#4055）:

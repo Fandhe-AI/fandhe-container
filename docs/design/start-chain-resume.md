@@ -69,27 +69,28 @@ CAS で直列化した後も、先行する再開の `prepare` の後・launch �
 その場合、先行の参加フックは削除済みの cgroup へ参加できず（`cgroup.procs` への書き込みが失敗）、launch は fail-closed で
 失敗する（cgroup の外では起動しない）。
 
-## 未解決（オーナー判断待ち）
+## 決定（#4779 案 B）と入口の結線（#4780）
 
 CLI の `start` は、`systemd-run --user --scope --quiet -p Delegate=yes --` で supervisor を毎回新しい一時 scope に置く
 （unit 名の指定なし）。このため 2 回目の start の supervisor が検出する委譲スコープは、1 回目に記録されたスコープと
-原則として一致せず、本 API は不一致で `FailedPrecondition` になる（1 回目の scope はプロセスが居なくなれば消え、回復は
-通常 `AlreadyAbsent` で終わる）。CLI 経路で実際に再開できるようにする選択肢（#4779 で案 B に決まり、契約と再開 API は #4814 で
-改めた。本節の残りは #4780 で直す）:
+原則として一致しない。#4779 で案 B（旧い配置の不在を確かめたうえでの記録し直し）に決まり、契約と再開 API は #4814 で改めた
+（上の「配置の記録し直し」）。CLI 経路の再開は、通常この記録し直しの経路を通る。
 
-| 案 | 内容 | 影響 |
-| -- | ---- | ---- |
-| A（本 PR） | 一致時のみ再開。不一致は fail-closed | 契約・CLI を変えない。CLI 経路では再開できない |
-| B | StateStore の契約 8 の改訂（旧配置の不在を確かめたうえでの再記録を許す） | 拡張点トレイトの契約変更（PLUG-1）。delete が配置で照合する前提に触れる |
-| C | supervisor の scope の unit 名をコンテナごとに決定的にする | 同名 unit の同時起動・残存の扱いを `start_contract` で決める必要がある |
+supervisor の start の入口（`crates/supervisor/src/start_entry.rs`）は次のとおり結線した（#4780）。
 
-supervisor の入口（手順 3 で回復した後に start を続け、配置が記録済みなら `resume_recorded_scope` を使う）の結線は、
-`start_recover_real` の期待値（終了コード 5・固定文言）、CI の成功行の照合、`docs/verification/real-machine-tests.md`、
-`ci.md` を同時に変えるため、判断後の別 issue とする。
+- 手順 3 で中断された予約を回復したら、回復結果を `OpRecorder` に固定の op 名（`supervisor.start_recovery.<内訳>`。内訳は
+  `failed`・`launch_ledger`・`already_absent`・`was_empty`・`killed`・`unreported`）と分類だけで記録し、レコードを読み直して start を続ける。
+  パス・errno・pid・ID は記録しない
+- 配置が記録済みなら `prepare_cgroup` は `resume_recorded_scope` を使う（一致なら再開、不一致なら記録し直し）。旧い配置の不在を
+  確かめられなければ記録し直さず `FailedPrecondition` で終わる
+- 回復結果の構造化ログ行は従来どおり遅延バッファから報告の後に出る（supervisor のログに残る）
+- 特権ランチャー（#2442）も同じ入口を通る（`launcher.rs` が隣に置いた supervisor のバイナリを `execveat` し、その `main.rs` が
+  `start_entry::run_main` を呼ぶ）
 
 ## 検証
 
 - 既定の集合: `start_chain.rs`（再開の成功・前提の拒否・配置を落とすストア）、`start.rs`（`Unreported`・ログ行のバイト列）、
-  `launcher.rs`（3 種の内訳）、`logging/err4_cross_check.rs`（共有検査器）
-- 実機前提: `crates/core/tests/confirm_recorded_cgroup.rs`（回復結果の内訳と、シナリオ C の記録し直しによる再開〔#4814〕、シナリオ E の再開から `create_cgroup`）。
-  実行と結果の記録は #1477（人間担当）
+  `launcher.rs`（3 種の内訳）、`logging/err4_cross_check.rs`（共有検査器）、supervisor の `tests/start_entry.rs` の `core2_issue4780_*`
+  （回復後の再開・不在を確かめられないときの拒否・op の記録）と `start_entry.rs` の `repair4_4780_recovery_log_line_bytes`
+- 実機前提: `crates/core/tests/confirm_recorded_cgroup.rs`（回復結果の内訳と、シナリオ C の記録し直しによる再開〔#4814〕、シナリオ E の再開から `create_cgroup`）、
+  `crates/cli/tests/start_recover_real.rs`（2 回目の CLI の start が回復・記録し直し・起動まで通す〔#4780〕）。実行と結果の記録は #1477（人間担当）

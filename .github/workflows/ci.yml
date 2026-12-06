@@ -2103,6 +2103,36 @@ jobs:
             --libtest-ignored --libtest-module "${m}" \
             --select '^test [A-Za-z0-9_:]+ \.\.\. ' --summary
 
+      # pin 済み netns への参加指定が init 所有でない netns を拒否することの実機前提テスト 1 件（`crates/core/src/oci_runtime/
+      # namespace_join/pinned_net.rs` の lib 内 `#[ignore]` 試験 net1_3069_real_child_owned_netns_rejected。NET-1・SEC-1・
+      # CORE-3・SEC-4・#3069・#4768）。`unshare -r -m -n` で包む（自分の user namespace 所有の netns を `mount --bind` で pin する）。
+      # 上で緩和した sysctl と sec1_2536 のステップの lib のビルドを使い回し、sudo・新しい check-run・permissions は増やさない。
+      # 同じファイルに root 前提の `#[ignore]` 試験（CI では回さない）があり `--libtest-ignored` は 2 件を期待するため使わず、
+      # 成功行を試験ソースから導出し、libtest の結果行は `--require`、ignored・FAILED・PRECONDITION FAILED は `--forbid` で照合する。
+      - name: net1_3069_real_child_owned_netns_rejected の実行（実機前提テスト・--ignored。NET-1・SEC-1・#3069・#4768）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/core-lib-build.json"
+          cargo test -p fandhe-container-core --lib --no-run --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.kind == ["lib"]'
+          sel="${sel}"' and .target.name == "fandhe_container_core") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::core lib test binary not uniquely identified" >&2
+            exit 1
+          fi
+          log="${RUNNER_TEMP}/net1_3069_real_child_netns.log"
+          t='oci_runtime::namespace_join::pinned_net::tests::net1_3069_real_child_owned_netns_rejected'
+          scripts/run-with-deadline.sh --name net1_3069_real_child_netns --deadline 240 --log "${log}" -- \
+            unshare -r -m -n -- "${bins}" --ignored --exact "${t}" --no-capture
+          scripts/check-success-lines.sh --name net1_3069_real_child_owned_netns_rejected \
+            --src crates/core/src/oci_runtime/namespace_join/pinned_net.rs --log "${log}" \
+            --select '^net1_3069_real_child_owned_netns_rejected: ' \
+            --require "test ${t} ... ok" --require 'test result: ok. 1 passed; 0 failed;' \
+            --forbid ' ... ignored' --forbid 'FAILED' --forbid 'PRECONDITION FAILED' --summary
+
       # production_launcher・rootless_file_owner・rootless_image_rootfs_remove・seccomp（`crates/core/tests/`。CORE-1・CORE-5・CORE-6・SEC-1・
       # SEC-4・SEC-5・#2376）と、rootless_launch・rootless・rootless_uid_mapping（core）・supervisor_bin_real（supervisor）・
       # start_stop_delete_real（cli）と、start_scope_real・delete_cgroup_real・start_recover_real（cli・#3105。下の専用ステップ）

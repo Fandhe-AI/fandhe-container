@@ -153,7 +153,8 @@ fn apply(registry: &mut Registry, request: &Request, now: Instant, pid: u32) -> 
 /// - 記録の置き換えの前に失敗したら登録簿を変えずにエラーを返す。
 /// - 置き換えた後にディレクトリの `fsync` だけ失敗したら、登録簿を記録に合わせたうえで `sealed` を立てて
 ///   エラーを返す。永続を確かめられないため、以後の登録・解除は適用せずエラーで接続を切る（起動役では
-///   `UNAVAILABLE`。照会は答える）。参照数は 0 に戻らないので、保持役は外から止めるまで残る。
+///   `UNAVAILABLE`。照会は答える）。参照数は
+///   その時点の値から動かない。その時点で 0 なら猶予の後に止まり、0 でなければ外から止めるまで残る。
 fn apply_and_record(
     registry: &mut Registry,
     request: &Request,

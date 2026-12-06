@@ -3,7 +3,8 @@
 //! ゲスト init が `/proc`・`/sys`・`/dev` と virtiofs の mount、および子の回収（`waitpid(-1)`。
 //! pid は -1 固定・flags は 0 か `WNOHANG` の 2 値だけ。MAC-4・#2269）に使う。協調停止（MAC-4・#2270）の
 //! ためのシグナル受信（`sigprocmask`・`sigtimedwait`）・全プロセスへの終了要求（`kill(-1)`）・`sync`・
-//! `reboot(RB_POWER_OFF)` も持つ。ホストを巻き込む `kill(-1)`・`reboot` は PID 1 以外では syscall を呼ばない。公開するのは用途別の安全な関数
+//! `reboot(RB_POWER_OFF)`、cgroup v2 の mount とゲスト内 CLI の降格つき起動（[`spawn_dropped`]。MAC-4・CORE-3・#4658）
+//! も持つ。ホストを巻き込む `kill(-1)`・`reboot` は PID 1 以外では syscall を呼ばない。公開するのは用途別の安全な関数
 //! （virtiofs・proc・sysfs・devtmpfs）だけで、任意の flags / data は型の上で渡せない（`MS_BIND`・
 //! `MS_MOVE`・`MS_REMOUNT` を呼び出し側が組めない。REPAIR-2）。`unsafe fn` は外へ出さない。`extern "C"` 宣言は自前（外部クレートを使わない）。`libc` との機械照合
 //! （#1318・#2076）は試験専用モジュール `libc_abi` が const 評価で行い、固定値テストも併用する。
@@ -19,10 +20,13 @@
 //! とする。
 
 use std::ffi::CString;
-use std::io;
+use std::fs::File;
+use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
+use std::process::{Child, Command};
 
 /// 対応アーキテクチャ（定数を検証済みのもの）。
 /// `c_ulong` が u64 になる LP64 に限る（x32・ILP32 は除外）。
@@ -159,6 +163,21 @@ unsafe extern "C" {
     // `PR_SET_CHILD_SUBREAPER`・`PR_GET_CHILD_SUBREAPER` だけを、残りの引数を 4 つの u64 / ポインタで渡す。
     #[cfg(test)]
     fn prctl(option: i32, ...) -> i32;
+
+    // SAFETY（宣言そのものの妥当性）: `int setgroups(size_t size, const gid_t *list)`。`size_t` は LP64 で
+    // usize、`gid_t` は Linux で u32。
+    fn setgroups(size: usize, list: *const u32) -> i32;
+
+    // SAFETY（宣言そのものの妥当性）: `int setgid(gid_t gid)`・`int setuid(uid_t uid)`。どちらも u32。
+    fn setgid(gid: u32) -> i32;
+    fn setuid(uid: u32) -> i32;
+
+    // SAFETY（宣言そのものの妥当性）: `int getresuid(uid_t *r, uid_t *e, uid_t *s)`・`getresgid` も同形。
+    fn getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> i32;
+    fn getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u32) -> i32;
+
+    // SAFETY（宣言そのものの妥当性）: `int getgroups(int size, gid_t list[])`。size 0 なら list を読み書きせず件数を返す。
+    fn getgroups(size: i32, list: *mut u32) -> i32;
 }
 
 /// カーネルの `sigset_t` を包む glibc・musl の 1024 bit の集合（128 バイト）。
@@ -592,6 +611,11 @@ pub fn mount_sysfs(target: &Path) -> io::Result<()> {
     mount_raw("sysfs", target, "sysfs", PSEUDO_STRICT, None)
 }
 
+/// cgroup v2 を `target` へ mount する（nosuid・nodev・noexec。MAC-4・CORE-3・#4658）。
+pub fn mount_cgroup2(target: &Path) -> io::Result<()> {
+    mount_raw("cgroup2", target, "cgroup2", PSEUDO_STRICT, None)
+}
+
 /// devtmpfs を `target` へ mount する（nosuid・noexec、`mode=0755` 固定）。
 pub fn mount_devtmpfs(target: &Path) -> io::Result<()> {
     mount_raw(
@@ -601,6 +625,83 @@ pub fn mount_devtmpfs(target: &Path) -> io::Result<()> {
         DEVTMPFS_FLAGS,
         Some("mode=0755"),
     )
+}
+
+/// `cmd` を、`procs` が指す cgroup へ入れて非特権の `uid`・`gid`（補助グループ 0 件）へ降格してから exec する
+/// （MAC-4・CORE-3・#4658）。ID は数値で渡し `/etc/passwd` を読まない。
+/// - 前提: 呼び出し元は root。`procs` は移動先のリーフ cgroup の `cgroup.procs` を書き込みで開いたもの
+/// - 前提: `waitpid(-1)` の回収ループと排他に呼ぶ（std は exec の失敗時に子を自分で回収する）。返した `Child` で
+///   `wait` しない（回収は [`crate::reap`] の契約どおり回収ループが担う）
+/// - エラー: `uid`・`gid` が 0 なら fork せず `EINVAL`。子での移動・降格・確認のどれかが失敗すると exec せずに
+///   子が終わり、`spawn` が失敗を返す（root のまま exec する経路を持たない）
+pub fn spawn_dropped(mut cmd: Command, procs: &File, uid: u32, gid: u32) -> io::Result<Child> {
+    if !SUPPORTED {
+        return Err(io::Error::from_raw_os_error(ENOSYS));
+    }
+    if uid == 0 || gid == 0 {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    }
+    // 複製は CLOEXEC（std の `try_clone`）で、exec 後の CLI へは渡らない。
+    let mut procs = procs.try_clone()?;
+    // SAFETY: クロージャは fork 後・exec 前の子（単一スレッド）で走る。中身は write と ID 系の syscall だけで、
+    // 割り当て・ロックをしない（async-signal-safe）。std は uid / gid を設定しない（`Command::uid` を使わない）
+    // ため、降格はこのクロージャだけが行う。シグナルマスクは std がクロージャの前に空へ戻す。
+    unsafe {
+        cmd.pre_exec(move || enter_and_drop(&mut procs, uid, gid));
+    }
+    cmd.spawn()
+}
+
+/// 子側の手順: cgroup へ移る（root のうち。共通の祖先への書き込み権が要る）→ setgroups → setgid → setuid → 確認。
+fn enter_and_drop(procs: &mut File, uid: u32, gid: u32) -> io::Result<()> {
+    // "0" は書き込んだプロセス自身を指す。
+    procs.write_all(b"0")?;
+    // SAFETY: 件数 0・null を渡し、カーネルはリストを読まない。
+    check(unsafe { setgroups(0, core::ptr::null()) })?;
+    // SAFETY: 値を渡すだけでポインタを渡さない。setuid より先に行う（後では権限が無い）。
+    check(unsafe { setgid(gid) })?;
+    // SAFETY: 同上。root からの setuid は実・実効・保存の 3 つを変え、capability を落とす。
+    check(unsafe { setuid(uid) })?;
+    verify_dropped(uid, gid)
+}
+
+/// 降格の結果を確かめる。実・実効・保存の ID が一致し、補助グループが 0 件で、root へ戻れないこと。
+fn verify_dropped(uid: u32, gid: u32) -> io::Result<()> {
+    let denied = || io::Error::from_raw_os_error(EPERM);
+    let (mut r, mut e, mut s) = (u32::MAX, u32::MAX, u32::MAX);
+    // SAFETY: 3 つのポインタは有効な u32 を指し、呼び出しが戻るまで生存する。カーネルは書き込むだけ。
+    check(unsafe { getresuid(&raw mut r, &raw mut e, &raw mut s) })?;
+    if [r, e, s] != [uid; 3] {
+        return Err(denied());
+    }
+    // SAFETY: 同上。
+    check(unsafe { getresgid(&raw mut r, &raw mut e, &raw mut s) })?;
+    if [r, e, s] != [gid; 3] {
+        return Err(denied());
+    }
+    // SAFETY: size 0 ではリストを読み書きしない。
+    let n = unsafe { getgroups(0, core::ptr::null_mut()) };
+    if n != 0 {
+        return Err(if n < 0 {
+            io::Error::last_os_error()
+        } else {
+            denied()
+        });
+    }
+    // SAFETY: 値を渡すだけ。成功は root へ戻れたことを意味し、そのときは exec せずに失敗させる。
+    if unsafe { setgid(0) } == 0 || unsafe { setuid(0) } == 0 {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+/// 戻り値 0 を成功、それ以外を直後の errno の失敗にする。
+fn check(rc: i32) -> io::Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// 自前の FFI 宣言・定数と `libc`（dev-dependencies のみ）のコンパイル時照合（#2076・#1318・MVM-4・REPAIR-12。
@@ -707,6 +808,27 @@ mod libc_abi {
     type PrctlFn = unsafe extern "C" fn(libc::c_int, ...) -> libc::c_int;
     const _: PrctlFn = prctl;
     const _: PrctlFn = libc::prctl;
+    // 降格（#4658）。`gid_t`・`uid_t` は u32、`size_t` は usize（LP64）。
+    type SetgroupsFn = unsafe extern "C" fn(libc::size_t, *const libc::gid_t) -> libc::c_int;
+    const _: SetgroupsFn = setgroups;
+    const _: SetgroupsFn = libc::setgroups;
+    type SetgidFn = unsafe extern "C" fn(libc::gid_t) -> libc::c_int;
+    const _: SetgidFn = setgid;
+    const _: SetgidFn = libc::setgid;
+    type SetuidFn = unsafe extern "C" fn(libc::uid_t) -> libc::c_int;
+    const _: SetuidFn = setuid;
+    const _: SetuidFn = libc::setuid;
+    type GetresuidFn =
+        unsafe extern "C" fn(*mut libc::uid_t, *mut libc::uid_t, *mut libc::uid_t) -> libc::c_int;
+    const _: GetresuidFn = getresuid;
+    const _: GetresuidFn = libc::getresuid;
+    type GetresgidFn =
+        unsafe extern "C" fn(*mut libc::gid_t, *mut libc::gid_t, *mut libc::gid_t) -> libc::c_int;
+    const _: GetresgidFn = getresgid;
+    const _: GetresgidFn = libc::getresgid;
+    type GetgroupsFn = unsafe extern "C" fn(libc::c_int, *mut libc::gid_t) -> libc::c_int;
+    const _: GetgroupsFn = getgroups;
+    const _: GetgroupsFn = libc::getgroups;
 }
 
 #[cfg(test)]
@@ -870,6 +992,97 @@ mod tests {
         }
         // 受け取った後は保留が残らない。
         assert_eq!(wait_signal(short), SignalWait::Timeout);
+    }
+
+    /// 起動を試したら印のファイルを作るコマンド（exec に達したかを外から見る）。
+    fn marker_cmd(marker: &Path) -> Command {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg("echo ran > \"$1\"").arg("sh").arg(marker);
+        c
+    }
+
+    /// MAC-4・CORE-3・#4658: uid・gid のどちらかが 0 なら fork もしない（root で起動する経路を持たない）。
+    #[test]
+    fn mac4_core3_4658_spawn_dropped_rejects_root_ids() {
+        let dir = crate::test_root::test_root("fandhe-guest-init", "guest-init-spawn-root-ids");
+        let procs = File::create(dir.join("procs")).unwrap();
+        let marker = dir.join("marker");
+        for (uid, gid) in [(0, 1000), (1000, 0), (0, 0)] {
+            let e = spawn_dropped(marker_cmd(&marker), &procs, uid, gid).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(EINVAL), "{uid}:{gid}");
+        }
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read(dir.join("procs")).unwrap(), b"");
+    }
+
+    /// MAC-4・CORE-3・#4658: 子での降格が失敗したら exec せず spawn が失敗する（非 root の試験プロセスでは
+    /// `setgroups` が `EPERM`）。root で走らせたときは降格の結果を `/proc/self/status` で具体値で確かめる。
+    #[test]
+    fn mac4_core3_4658_spawn_dropped_fails_closed_or_drops_fully() {
+        let dir = crate::test_root::test_root("fandhe-guest-init", "guest-init-spawn-drop");
+        let procs_path = dir.join("procs");
+        let procs = File::create(&procs_path).unwrap();
+        // guest-init は停止要求と SIGCHLD をブロックしたまま起動する。子へマスクが残らないことも見る。
+        block_lifecycle_signals().unwrap();
+        // SAFETY: 引数なしの読み取り。
+        if unsafe { libc::geteuid() } != 0 {
+            let marker = dir.join("marker");
+            let e = spawn_dropped(marker_cmd(&marker), &procs, 1000, 1000).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(EPERM));
+            assert!(!marker.exists());
+            // 降格の前の cgroup への移動は行われる（root でない試験では通常ファイルへ書くだけ）。
+            assert_eq!(std::fs::read(&procs_path).unwrap(), b"0");
+            return;
+        }
+        let mut cmd = Command::new("/bin/cat");
+        cmd.arg("/proc/self/status")
+            .stdout(std::process::Stdio::piped());
+        let out = spawn_dropped(cmd, &procs, 1000, 1000)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(out.status.success());
+        let status = String::from_utf8(out.stdout).unwrap();
+        let field = |k: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(k))
+                .map(str::trim)
+                .unwrap_or_else(|| panic!("{k} missing"))
+                .to_owned()
+        };
+        assert_eq!(field("Uid:"), "1000\t1000\t1000\t1000");
+        assert_eq!(field("Gid:"), "1000\t1000\t1000\t1000");
+        assert_eq!(field("Groups:"), "");
+        assert_eq!(field("CapPrm:"), "0000000000000000");
+        assert_eq!(field("CapEff:"), "0000000000000000");
+        assert_eq!(field("SigBlk:"), "0000000000000000");
+        assert_eq!(std::fs::read(&procs_path).unwrap(), b"0");
+    }
+
+    /// MAC-4・CORE-3・#4658: cgroup への移動（`cgroup.procs` への書き込み）が失敗したら、降格に進まず exec しない。
+    #[test]
+    fn mac4_core3_4658_spawn_dropped_stops_when_cgroup_move_fails() {
+        let dir = crate::test_root::test_root("fandhe-guest-init", "guest-init-spawn-move");
+        let procs_path = dir.join("procs");
+        File::create(&procs_path).unwrap();
+        // 読み取り専用で開いた fd への書き込みは EBADF（9）で失敗する。
+        let procs = File::open(&procs_path).unwrap();
+        let marker = dir.join("marker");
+        let e = spawn_dropped(marker_cmd(&marker), &procs, 1000, 1000).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(9));
+        assert!(!marker.exists());
+    }
+
+    /// MAC-4・CORE-3・#4658: 実・実効・保存の uid / gid が期待と食い違えば `EPERM`（exec させない）。
+    #[test]
+    fn mac4_core3_4658_verify_dropped_rejects_mismatch() {
+        // SAFETY: 引数なしの読み取り。
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        for (u, g) in [(uid.wrapping_add(1), gid), (uid, gid.wrapping_add(1))] {
+            let e = verify_dropped(u, g).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(EPERM), "{u}:{g}");
+        }
     }
 
     #[test]

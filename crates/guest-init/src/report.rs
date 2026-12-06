@@ -64,6 +64,8 @@ pub enum InitStage {
     Sys,
     /// `/proc/cmdline` の読み取り。
     Cmdline,
+    /// cgroup v2 の mount と委譲（MAC-4・CORE-3・#4658）。
+    Cgroup,
     /// PID 1 の panic（panic hook が出す。原因は載せない）。
     Panic,
     /// 停止要求シグナルのブロック（`sigprocmask`）の失敗（MAC-4・#2270）。
@@ -79,6 +81,7 @@ impl InitStage {
             Self::Proc => "proc",
             Self::Sys => "sys",
             Self::Cmdline => "cmdline",
+            Self::Cgroup => "cgroup",
             Self::Panic => "panic",
             Self::Signals => "signals",
             Self::PowerOff => "poweroff",

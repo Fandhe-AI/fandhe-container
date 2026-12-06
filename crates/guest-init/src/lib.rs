@@ -5,7 +5,8 @@
 //! `fandhe-container-platform-macos` の `Vm::launch` が起動したゲストカーネルが最初に実行する。
 //! 責務は次の 4 点に限る（5・6 は試験専用の追加）。
 //!
-//! 1. `/proc`・`/sys`・`/dev` を mount する。
+//! 1. `/proc`・`/sys`・`/dev` を mount し、cgroup v2 を mount して非特権ユーザーへ委譲する（[`cgroup`]。
+//!    MAC-4・CORE-3）。ゲスト内 CLI の降格つき起動は [`cgroup`] の `spawn_cli`（呼び出しは #2273）。
 //! 2. カーネルコマンドラインの `fandhe.virtiofs=<tag>:<mountpoint>:<ro|rw>` を untrusted として復号し、
 //!    virtiofs を mount して共有ごとに 1 行を hvc0 へ報告する（[`process::process_directives`]）。
 //! 3. 起動完了マーカー [`READY_MARKER`] を出し、以後は停止要求を受けるまで終了しない。ready の後は
@@ -68,6 +69,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod cgroup;
 pub mod cmdline;
 pub mod directive;
 pub mod link_probe;

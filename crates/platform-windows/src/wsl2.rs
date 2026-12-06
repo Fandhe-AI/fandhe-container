@@ -34,6 +34,7 @@ pub use mount::{
     release_virtiofs_launch_with_recorder,
 };
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -219,6 +220,76 @@ pub(crate) fn list_distros_with_program(
     interpret_list(&out)
 }
 
+/// ゲストへ渡す引数 1 つの上限バイト数（WIN-1。コマンドラインの上限 32767 文字に収める）。
+pub const MAX_RELAY_ARG_LEN: usize = 4096;
+
+/// ゲストへ渡す引数の個数の上限（WIN-1）。
+pub const MAX_RELAY_ARGS: usize = 256;
+
+/// ゲストへ中継する引数を検証し、`&str` の列で返す（WIN-1・ERR-1）。
+///
+/// - 受けるのは空でない ASCII の可視文字（0x21〜0x7E）のうち `"` を除いたものだけ
+/// - 理由: 空白・引用符・非 ASCII は MSVC のコマンドライン往復を実機で確かめるまで fail-closed（#4688）。
+///   NUL も含めて拒否する
+/// - エラー: `INVALID_ARGUMENT`（固定の英文。引数の中身は載せない）
+pub fn validate_relay_args(args: &[OsString]) -> Result<Vec<&str>, Wsl2Error> {
+    if args.len() > MAX_RELAY_ARGS {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "too many arguments for the WSL2 guest",
+        ));
+    }
+    args.iter()
+        .map(|a| {
+            a.to_str().filter(|s| relay_arg_ok(s)).ok_or_else(|| {
+                Wsl2Error::new(
+                    Wsl2ErrorCode::InvalidArgument,
+                    "arguments must be non-empty printable ASCII without spaces or double quotes",
+                )
+            })
+        })
+        .collect()
+}
+
+fn relay_arg_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_RELAY_ARG_LEN
+        && s.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b'"')
+}
+
+/// `wsl.exe -d <distro> --exec <guest_exe> <args...>` を標準入出力の継承で実行する（WIN-1・REPAIR-5）。
+///
+/// - 前提: `guest_exe` はゲストの絶対パス（`/` 始まり・[`validate_relay_args`] と同じ文字）
+/// - 戻り値: ゲスト側の終了コード（`wsl.exe` が返したもの）
+/// - エラー: 引数の不正は `INVALID_ARGUMENT`、`timeout` 超過は子孫を回収して `TIMEOUT`。`None` は期限なし
+pub fn exec_in_guest(
+    distro: &DistroName,
+    guest_exe: &str,
+    args: &[OsString],
+    timeout: Option<Duration>,
+) -> Result<Option<i32>, Wsl2Error> {
+    exec_in_guest_with_program(&wsl_exe_path()?, distro, guest_exe, args, timeout)
+}
+
+pub(crate) fn exec_in_guest_with_program(
+    program: &Path,
+    distro: &DistroName,
+    guest_exe: &str,
+    args: &[OsString],
+    timeout: Option<Duration>,
+) -> Result<Option<i32>, Wsl2Error> {
+    if !guest_exe.starts_with('/') || !relay_arg_ok(guest_exe) {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "guest executable must be an absolute path",
+        ));
+    }
+    let args = validate_relay_args(args)?;
+    let mut argv = vec!["-d", distro.as_str(), "--exec", guest_exe];
+    argv.extend(args);
+    run::run_inherit(program, &argv, timeout)
+}
+
 /// テスト専用: 実行するプログラムを差し替えて公開 API と同じ処理（起動・出力解析・エラー変換）を行う。
 ///
 /// feature `wsl2-test-support` でのみ公開する（結合試験 `tests/wsl2_detect.rs`・`tests/wsl2_mount.rs` が
@@ -234,6 +305,17 @@ pub mod test_support {
         Wsl2Error, Wsl2Status, WslDistro, WslVersionInfo,
     };
     use crate::wslconfig::VirtiofsState;
+
+    /// `program` を `wsl.exe` とみなす [`super::exec_in_guest`]（結合試験は plugin-windows の `tests/relay.rs`）。
+    pub fn exec_in_guest_with_program(
+        program: &Path,
+        distro: &DistroName,
+        guest_exe: &str,
+        args: &[std::ffi::OsString],
+        timeout: Option<Duration>,
+    ) -> Result<Option<i32>, Wsl2Error> {
+        super::exec_in_guest_with_program(program, distro, guest_exe, args, timeout)
+    }
 
     /// `program` を `wsl.exe` とみなす [`super::query_version`]。
     pub fn query_version_with_program(
@@ -420,7 +502,7 @@ fn evaluate(version: WslVersionInfo, distros: Vec<WslDistro>) -> Result<Wsl2Stat
 /// `wsl.exe` 実行を防ぐ）。64bit ターゲット前提（32bit プロセスでは WOW64 リダイレクトで
 /// System32 の見え方が変わる）。
 #[cfg(windows)]
-fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
+pub fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
     let Some(dir) = crate::sys::system_directory() else {
         return Err(Wsl2Error::new(
             Wsl2ErrorCode::Internal,
@@ -439,7 +521,7 @@ fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
 
 /// Windows 以外では WSL2 を検出できない（fail-closed）。
 #[cfg(not(windows))]
-fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
+pub fn wsl_exe_path() -> Result<PathBuf, Wsl2Error> {
     Err(Wsl2Error::new(
         Wsl2ErrorCode::Unimplemented,
         "WSL2 detection is only supported on Windows",

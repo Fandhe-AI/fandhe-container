@@ -372,6 +372,66 @@ fn run_capture_in(
     }
 }
 
+/// `program` を `args` で起動し、標準入出力を継承したまま終了を待つ（起動役の中継。WIN-1・REPAIR-5）。
+///
+/// - 戻り値: 子の終了コード（Windows 以外でシグナルによる終了は `None`）
+/// - エラー: `timeout` を過ぎたら子孫ごと終了・回収して `TIMEOUT`。`None` は期限なし（対話のコマンド用）
+/// - 戻った時点で Job を閉じ、残った子孫も終了させる（Windows）
+pub(super) fn run_inherit(
+    program: &Path,
+    args: &[&str],
+    timeout: Option<Duration>,
+) -> Result<Option<i32>, Wsl2Error> {
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    ProcessTree::prepare(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| spawn_error(&e))?;
+    let tree = match ProcessTree::attach(&child) {
+        Ok(tree) => tree,
+        Err(_) => {
+            return Err(abort_with(
+                &mut child,
+                None,
+                Wsl2Error::new(
+                    Wsl2ErrorCode::Internal,
+                    "failed to place wsl.exe in a job object",
+                ),
+            ));
+        }
+    };
+    let Some(deadline) = deadline else {
+        return child
+            .wait()
+            .map(|s| s.code())
+            .map_err(|_| Wsl2Error::new(Wsl2ErrorCode::Internal, "failed to wait for wsl.exe"));
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Ok(s.code()),
+            Ok(None) => {}
+            Err(_) => {
+                return Err(abort_with(
+                    &mut child,
+                    Some(&tree),
+                    Wsl2Error::new(Wsl2ErrorCode::Internal, "failed to wait for wsl.exe"),
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(abort_with(
+                &mut child,
+                Some(&tree),
+                Wsl2Error::new(
+                    Wsl2ErrorCode::Timeout,
+                    "wsl.exe did not finish before the deadline",
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

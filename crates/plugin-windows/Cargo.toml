@@ -1,5 +1,5 @@
 # Windows ホストの起動役（plugin 境界の外。crate-naming.md の表 #17・#2230 の D2・D7・PLUG-1・WIN-1）。
-# ゲスト内の CLI への中継（#4674）と共有の準備・解除（#4679）は未実装。
+# distro の選択（#4676）と共有の準備・解除（#4679）は未実装。
 # 外部クレートの追加は =x.y.z 完全固定・ユーザー承認制（.claude/rules/dependency-policy.md）。
 
 [package]
@@ -15,6 +15,15 @@ path = "src/main.rs"
 
 [dependencies]
 fandhe-container-platform-windows = { path = "../platform-windows" }
+
+# 結合試験 tests/relay.rs が偽 wsl.exe を渡すための試験専用の口（本番のビルドには入らない）。
+[dev-dependencies]
+fandhe-container-platform-windows = { path = "../platform-windows", features = ["wsl2-test-support"] }
+
+# 試験バイナリ自身が偽 wsl.exe・runner・driver を兼ねる（#4674）。
+[[test]]
+name = "relay"
+harness = false
 
 # workspace の lint 設定を継承する（ルート Cargo.toml の [workspace.lints]。#1138）。
 [lints]

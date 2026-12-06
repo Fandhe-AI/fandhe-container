@@ -16,8 +16,8 @@ fn main() -> ExitCode {
         return ExitCode::from(fail(e.code()));
     }
     // パスを取る引数は wsl.exe を起動する前に検証する（設計 5 節。置き換えは #4677 の続き）。
-    if let Err(message) = check_path_args(&args) {
-        return ExitCode::from(fail_invalid(message));
+    if let Err(e) = check_path_args(&args) {
+        return ExitCode::from(fail_invalid(e.message()));
     }
     if let Err(e) = wsl_exe_path() {
         return ExitCode::from(fail(e.code()));

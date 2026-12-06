@@ -2688,6 +2688,52 @@ fn plug11_path_search_env_warns_and_excludes_off_linux() {
     assert!(out.stdout.is_empty());
 }
 
+/// SEC-4・ERR-1・PLUG-11（#4943・#2430 の D2・D4）: macOS の本番経路で記録先を作れない（`--root` なし）とき、信頼性検証の
+/// 拒否は覆らず（6）、stderr は作成失敗の行・縮退の行・最終のエラー行の順の 3 行だけになる。
+/// 探索先は正規化した `temp_dir()` の下の `XDG_DATA_HOME` で、group 書き込み可の候補を置いて拒否させる。
+#[cfg(target_os = "macos")]
+#[test]
+fn sec4_4943_macos_audit_gap_notice_precedes_final_error() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp_dir");
+    let root = Remove(base.join(format!("fc-cli-audit-gap-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&root.0);
+    let plugins = root.0.join("xdg/fandhe-container/plugins");
+    std::fs::create_dir_all(&plugins).expect("mkdir");
+    for d in [
+        &root.0,
+        &root.0.join("xdg"),
+        &root.0.join("xdg/fandhe-container"),
+        &plugins,
+    ] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let plugin = plugins.join("fandhe-container-plugin-macos");
+    std::fs::write(&plugin, b"#!/bin/sh\n").expect("write plugin");
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+
+    let out = run_env(
+        &["list"],
+        &[("XDG_DATA_HOME", root.0.join("xdg").as_os_str())],
+    );
+    assert_eq!(out.status.code(), Some(6));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        concat!(
+            "{\"event\":\"audit_sink_unavailable\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"audit record sink could not be created\"}\n",
+            "{\"component\":\"core.audit\",\"operation\":\"audit_record\",\"outcome\":\"degraded\",\"reason\":\"no_audit_sink_on_host\"}\n",
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"PERMISSION_DENIED\",\"message\":\"platform backend plugin failed trust verification\"}\n"
+        )
+    );
+    assert!(out.stdout.is_empty());
+}
+
 /// CLI-2: setup は引数を受け付けない（使い方エラー 2）。
 #[test]
 fn cli2_setup_usage_errors() {

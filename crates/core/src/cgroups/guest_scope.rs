@@ -39,9 +39,23 @@ pub fn guest_container_scope(id: &ContainerId) -> Result<CgroupScope, TraitError
 /// ゲスト内 CLI の cgroup（guest-init が CLI を入れる `/fandhe/cli`）。
 pub const GUEST_CLI_CGROUP: &str = "/fandhe/cli";
 
+/// 自プロセスの cgroup の位置づけ（[`guest_cli_placement`] の結果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GuestCliPlacement {
+    /// guest-init が CLI を入れる [`GUEST_CLI_CGROUP`] にいる。
+    GuestCli,
+    /// それ以外（通常のホスト・ゲストの別の cgroup）。
+    Elsewhere,
+}
+
 /// 自プロセスの cgroup が [`GUEST_CLI_CGROUP`] か。ゲスト向けモードを通常のホストで使わせない検査に使う。
-pub fn in_guest_cli_cgroup() -> Result<bool, CgroupError> {
-    Ok(read_self_cgroup()?.display() == GUEST_CLI_CGROUP)
+pub fn guest_cli_placement() -> Result<GuestCliPlacement, CgroupError> {
+    Ok(if read_self_cgroup()?.display() == GUEST_CLI_CGROUP {
+        GuestCliPlacement::GuestCli
+    } else {
+        GuestCliPlacement::Elsewhere
+    })
 }
 
 /// ゲストのスコープ `fc-<id>` を作り（既存なら使う）、自プロセスを移して `/proc/self/cgroup` で確かめる。
@@ -340,7 +354,10 @@ mod tests {
     /// MAC-4・CORE-3: 試験を走らせるホスト（guest-init の外）では CLI 用 cgroup の判定が偽になる。
     #[test]
     fn mac4_4659_host_process_is_not_in_the_guest_cli_cgroup() {
-        assert_eq!(in_guest_cli_cgroup().ok(), Some(false));
+        assert_eq!(
+            guest_cli_placement().ok(),
+            Some(GuestCliPlacement::Elsewhere)
+        );
     }
 
     /// MAC-4: スコープは `/fandhe/containers/fc-<id>`。記録が別のスコープなら何もせず拒否する。

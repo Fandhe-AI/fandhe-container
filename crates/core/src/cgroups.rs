@@ -98,8 +98,8 @@ pub(crate) use exec_kill::{
     validate_exec_child_name,
 };
 pub use guest_scope::{
-    GUEST_CLI_CGROUP, enter_guest_container_scope, guest_container_scope, in_guest_cli_cgroup,
-    remove_guest_container_scope,
+    GUEST_CLI_CGROUP, GuestCliPlacement, enter_guest_container_scope, guest_cli_placement,
+    guest_container_scope, remove_guest_container_scope,
 };
 pub use recorded_scope::{
     RecordedCgroupKill, RecordedCgroupScope, RecordedKillAll, ensure_no_process_in_recorded,

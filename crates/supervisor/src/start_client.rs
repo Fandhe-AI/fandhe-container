@@ -820,7 +820,10 @@ impl GuestSupervisorLaunch {
     /// - 自分の cgroup が [`fandhe_container_core::cgroups::GUEST_CLI_CGROUP`] でない（通常のホスト・読めない）: `FAILED_PRECONDITION`
     pub fn resolve_beside(exe: &Path) -> Result<Self, OciRuntimeError> {
         Self::resolve_with(exe, read_self_status, || {
-            fandhe_container_core::cgroups::in_guest_cli_cgroup().unwrap_or(false)
+            matches!(
+                fandhe_container_core::cgroups::guest_cli_placement(),
+                Ok(fandhe_container_core::cgroups::GuestCliPlacement::GuestCli)
+            )
         })
     }
 

@@ -704,11 +704,12 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                                     route = Some(StopRoute::Graceful)
                                 }
                                 StopPoll::Stopped => route = Some(StopRoute::AlreadyStopped),
-                                StopPoll::NotStopped => {
+                                // 照会の失敗も止まっていない扱いで、予約の範囲で照会を続ける（`Vm::shutdown` と同じ）。
+                                // 照会の失敗も止まっていない扱いで、予約の範囲で照会を続ける（`Vm::shutdown` と同じ）。
+                                StopPoll::NotStopped | StopPoll::QueryFailed => {
                                     std::thread::sleep(GRACEFUL_POLL_INTERVAL.min(within()));
                                     continue;
                                 }
-                                StopPoll::QueryFailed => {}
                             }
                             break;
                         }
@@ -1322,6 +1323,12 @@ mod tests {
         halted_stop: bool,
         /// 停止要求を VM の `Error` 状態で拒否する（停止未確認）。
         error_stop: bool,
+        /// 停止要求を電源断の途中（`Stopping`）で拒否する。
+        stopping_stop: bool,
+        /// 設定されていれば `request_stop` がこれを返す。
+        request: Option<StopRequest>,
+        /// `poll_stopped` が先頭から返す結果（空なら `QueryFailed`）。
+        polls: std::collections::VecDeque<StopPoll>,
         stop_timeout: Duration,
         request_timeout: Duration,
         next: u32,
@@ -1366,6 +1373,16 @@ mod tests {
         fn request_timeout(&self) -> Duration {
             self.0.borrow().request_timeout
         }
+        fn request_stop(&self, _h: &u32) -> StopRequest {
+            self.0.borrow().request.unwrap_or(StopRequest::Refused)
+        }
+        fn poll_stopped(&self, _h: &u32, _within: Duration) -> StopPoll {
+            self.0
+                .borrow_mut()
+                .polls
+                .pop_front()
+                .unwrap_or(StopPoll::QueryFailed)
+        }
         fn stop_graceful(&self, h: &u32) -> Result<StopRoute, BackendError> {
             let route = {
                 let mut c = self.0.borrow_mut();
@@ -1384,6 +1401,14 @@ mod tests {
                     VmError::InvalidState {
                         op: VmOp::Stop,
                         state: VmState::Stopped,
+                    },
+                )));
+            }
+            if c.stopping_stop {
+                return Err(BackendError::Platform(PlatformError::Vm(
+                    VmError::InvalidState {
+                        op: VmOp::Stop,
+                        state: VmState::Stopping,
                     },
                 )));
             }
@@ -2353,6 +2378,40 @@ mod tests {
                 st("a", RuntimeState::Stopped, 1)
             );
             assert_eq!(a.stop_all().remaining, 0);
+        }
+
+        /// MAC-4・REPAIR-5（#5242）: `Stopping` で強制停止を断られた後の待ちは、照会の失敗 1 回で抜けず
+        /// 予約の範囲で照会を続け、後から `Stopped` を確かめた要求済みの VM を graceful に数える。
+        #[test]
+        fn mac4_repair5_5242_stopping_wait_continues_after_query_failed() {
+            let fx = fixture("stopping-query-failed");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            ok(&mut a, start("a"));
+            {
+                let mut c = f.0.borrow_mut();
+                c.stop_timeout = Duration::from_secs(1);
+                c.request = Some(StopRequest::Requested);
+                c.stopping_stop = true;
+                // 協調停止の待ちで 1 回、Stopping の後の待ちで 1 回照会に失敗してから止まる。
+                c.polls = [
+                    StopPoll::QueryFailed,
+                    StopPoll::QueryFailed,
+                    StopPoll::Stopped,
+                ]
+                .into();
+            }
+            assert_eq!(
+                a.stop_all(),
+                StopAllSummary {
+                    stopped: 1,
+                    remaining: 0,
+                    graceful: 1,
+                    forced: 0,
+                    already_stopped: 0,
+                }
+            );
+            assert!(f.0.borrow().polls.is_empty());
         }
 
         /// TASK-115.3・PLUG-1・REPAIR-5・MAC-4: stop_all は実行中のみを破壊的な停止で数え、失敗分は残す。

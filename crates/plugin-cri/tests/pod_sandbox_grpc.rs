@@ -6,7 +6,7 @@
 //! root・特権は不要で、既定のテスト集合で走る。待ちはすべて期限つき。
 //!
 //! Linux 限定の理由: `CriPluginBackends::production()` の既定の状態ルートは Linux（ゲスト）でだけ
-//! 定義され、macOS / Windows では `Unimplemented` になるため（`tests/adapter.rs` と同じ扱い。黙って通すのではなく
+//! 定義され、macOS / Windows では `FailedPrecondition` になるため（`tests/adapter.rs` と同じ扱い。黙って通すのではなく
 //! この明示を残す）。
 
 #![cfg(target_os = "linux")]

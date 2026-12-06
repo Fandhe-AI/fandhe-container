@@ -16,7 +16,7 @@
 //! `tests/pod_sandbox_grpc.rs` から最小限を複製している。
 //!
 //! Linux 限定の理由: `CriPluginBackends::production()` の既定の状態ルートは Linux（ゲスト）でだけ
-//! 定義され、macOS / Windows では `Unimplemented` になるため（`tests/adapter.rs` と同じ扱い）。
+//! 定義され、macOS / Windows では `FailedPrecondition` になるため（`tests/adapter.rs` と同じ扱い）。
 
 #![cfg(target_os = "linux")]
 

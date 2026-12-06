@@ -2534,6 +2534,17 @@ mod tests {
             "C:\\a \\b",
             "C:\\a.\\b",
             "C:\\a\nb",
+            "C:\\a\\COM1.log",
+            "C:\\LPT9",
+            "C:\\a\\aux.tar.gz",
+            "C:\\a\\prn",
+            "C:\\a ",
+            "C:\\a.",
+            "C:\\a\\..",
+            "C:\\a\u{1f}b",
+            "C:\\a\u{7f}b",
+            "C:\\a\\b::$DATA",
+            "\\\\?\\UNC\\server\\share",
         ];
         for s in bad {
             let e = HostDir::parse(s).expect_err(s);

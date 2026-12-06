@@ -276,7 +276,8 @@ async fn cri6_3756_production_binary_node_port_forward_round_trip() {
 }
 
 /// CRI-6・SEC-1・REPAIR-3・#3761: 本番構成で `Exec` が `UNIMPLEMENTED` ではなく結線済みで、検証の順序が固定である
-/// （tty は結線済みで不在のコンテナは `NOT_FOUND`、tty と stderr の併用・相対 `argv[0]` は URL の発行前に `INVALID_ARGUMENT`）。
+/// （tty・名前の `argv[0]` は結線済みで不在のコンテナは `NOT_FOUND`、tty と stderr の併用は URL の発行前に
+/// `INVALID_ARGUMENT`。名前はコンテナの `PATH` で解決する。#5215）。
 /// `main.rs` の exec 起動役の注入が消えれば `UNIMPLEMENTED` に戻って検出できる。実コンテナでの通しは #3762。
 #[tokio::test]
 async fn cri6_3761_production_binary_exec_is_wired_and_fail_closed() {
@@ -316,9 +317,12 @@ async fn cri6_3761_production_binary_exec_is_wired_and_fail_closed() {
 
         let e = call_with_deadline(c.exec(exec("true", false)), RPC_DEADLINE)
             .await
-            .expect_err("relative");
-        assert_eq!(e.code(), PluginErrorCode::InvalidArgument);
-        assert_eq!(e.message(), "exec command must be an absolute path");
+            .expect_err("name reaches the lookup");
+        assert_eq!(
+            e.code(),
+            PluginErrorCode::NotFound,
+            "name argv0 must be wired"
+        );
 
         drop((c, ch));
         assert!(guard.exited().is_none(), "server must still be running");

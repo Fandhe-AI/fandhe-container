@@ -12,8 +12,8 @@
 //! 本モジュールは分離を広げない（SEC-1）。
 //!
 //! # 契約
-//! - env・cwd（`/` 以外）・user は黙って捨てず `UNIMPLEMENTED`（helper が受けないため）。`argv[0]` が絶対パスでなければ
-//!   `INVALID_ARGUMENT`。
+//! - env・cwd（`/` 以外）・user は黙って捨てず `UNIMPLEMENTED`（helper が受けないため）。`argv[0]` が `/` を含む相対パスなら
+//!   `INVALID_ARGUMENT`（名前はコンテナの `PATH` で解決する。SUP-6・#5215）。
 //! - 存在しないコンテナは `NOT_FOUND`、Running でない・pid が無いコンテナは `FAILED_PRECONDITION`、状態ストアの失敗は `UNAVAILABLE`。
 //! - 登録時の `expected_instance` を、pid を決めるのと同じ状態読み取りで `instance_matches` により照合し（Running・pid
 //!   の確認より前）、不一致（値が違う・片側だけ `None`）は helper を起動せず `FAILED_PRECONDITION`（`MSG_EXEC_INSTANCE_CHANGED`）。

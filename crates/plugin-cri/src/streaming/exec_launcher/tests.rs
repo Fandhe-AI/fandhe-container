@@ -528,7 +528,7 @@ async fn sec1_4316_spawned_before_started_fails_the_launch() {
     assert_eq!(launcher.active_sessions(), 0);
 }
 
-/// 拒否: 能力の無い tty・相対 argv[0]・不在・稼働していない。
+/// 拒否: 能力の無い tty・`/` を含む相対 argv[0]・不在・稼働していない。
 #[tokio::test]
 async fn cri6_3761_rejections_use_fixed_codes() {
     let fx = Fixture::new("reject");
@@ -543,7 +543,7 @@ async fn cri6_3761_rejections_use_fixed_codes() {
     assert_eq!(e.message(), "exec with tty is not supported");
 
     let mut relative = fx.req("run1", false, true, false, false);
-    relative.cmd = vec!["true".to_string()];
+    relative.cmd = vec!["bin/true".to_string()];
     let e = launcher.launch(relative).await.expect_err("relative");
     assert_eq!(e.code(), CriErrorCode::InvalidArgument);
     assert_eq!(e.message(), "exec request was rejected");

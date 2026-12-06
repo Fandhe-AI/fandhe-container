@@ -601,7 +601,7 @@ fn cri5_4148_launch_failures_map_to_fixed_codes() {
         (e.code(), e.message()),
         (CriErrorCode::Unimplemented, "exec user is not supported")
     );
-    let e = code("run1", &spec_of(r#"{"cwd":"/","args":["true"]}"#));
+    let e = code("run1", &spec_of(r#"{"cwd":"/","args":["bin/true"]}"#));
     assert_eq!(
         (e.code(), e.message()),
         (CriErrorCode::InvalidArgument, "exec request was rejected")

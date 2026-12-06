@@ -10,8 +10,8 @@
 //! ## 未実装（REPAIR-3）
 //!
 //! [`ExecStreamLauncher`] の本番の実装は plugin-cri の `streaming::exec_launcher`（supervisor の `stream-exec` helper 経由。PLUG-1）にあり、
-//! 本 crate には置かない。本番は tty を宣言し（[`ExecStreamHandler::without_tty`] は tty を扱えない起動役向けの opt-out）、
-//! 相対 `argv[0]` も断る（[`ExecStreamHandler::absolute_command_only`]）。WebSocket（`v5.channel.k8s.io`）も未対応。
+//! 本 crate には置かない。本番は tty と名前の `argv[0]` を宣言する（[`ExecStreamHandler::without_tty`]・
+//! [`ExecStreamHandler::absolute_command_only`] は扱えない起動役向けの opt-out）。WebSocket（`v5.channel.k8s.io`）も未対応。
 //!
 //! ## プロトコルの要点
 //!

@@ -18,6 +18,8 @@
 //! - `descendant_reclaim`（子孫の回収。SUP-6・REPAIR-5・REPAIR-12・#3808）: helper の SIGKILL の後、ガードが子孫ごと回収する
 //! - `signal_term`（SIGKILL 以外のシグナル。SUP-6・SEC-1・CRI-5・#4282）: `Signal(SIGTERM)` が届き `Result(Signaled(15))` が返る
 //! - `requester_killed`（要求元の異常終了。SUP-6・SEC-1・REPAIR-5・#4167）: 要求元を SIGKILL すると helper が 2 秒以内に終わる
+//! - `name`（SUP-6・CRI-6・SEC-1・#5215）: 名前の argv[0] `probe` はコンテナの `PATH=/` で `/probe` に解決される。ホストの
+//!   `PATH` にだけある `true` と、rootfs の `/esc`（ホストの実行ファイルを指す symlink）は `NotStarted`（`open_entrypoint`・`NotFound`）
 //! - `orphan`: supervisor（制御サーバー）が居ない状態では pidfd を受けられず `Failed(Unavailable)`。記録 pid からの縮退はしない。
 //!
 //! # 必要環境
@@ -153,7 +155,9 @@ mod linux {
 
     use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
     use fandhe_container_core::cgroups::CgroupLimitPlan;
-    use fandhe_container_core::exec::{ChildSubreaper, ContainerChild, IsolationPrivilege};
+    use fandhe_container_core::exec::{
+        ChildSubreaper, ContainerChild, ExecChildStep, IsolationPrivilege,
+    };
     use fandhe_container_core::injected_files::InjectedFileSet;
     use fandhe_container_core::observability::OpRecorder;
     use fandhe_container_core::oci_runtime::{
@@ -178,7 +182,7 @@ mod linux {
     };
     use fandhe_container_supervisor::stream_exec::helper::{StreamExecArgs, stream_exec_command};
     use fandhe_container_supervisor::stream_exec::wire::{
-        ExecSignal, ExitSignal, SignalAckCode, StdioMask, StreamExecOutcome,
+        ChildStatus, ExecSignal, ExitSignal, SignalAckCode, StdioMask, StreamExecOutcome,
     };
 
     use super::rootfs;
@@ -527,6 +531,10 @@ mod linux {
         std::fs::set_permissions(&hostdata, std::fs::Permissions::from_mode(0o700))
             .expect("chmod hostdata");
         let ld = rootfs::make_rootfs(&bundle_dir.join("rootfs"), rootfs::ProcDir::Create);
+        // `name` のシナリオ用: rootfs の `/esc` はホストの実行ファイル（絶対パス）を指す。
+        let host_exe = std::env::current_exe().expect("current exe");
+        std::os::unix::fs::symlink(&host_exe, bundle_dir.join("rootfs").join("esc"))
+            .expect("symlink /esc");
         std::fs::write(bundle_dir.join("config.json"), config_text(&ld, &hostdata))
             .expect("write config.json");
 
@@ -609,11 +617,14 @@ mod linux {
     }
 
     /// 起動に必要な固定の文脈。
+    #[derive(Clone)]
     struct Ctx {
         exe: PathBuf,
         state_root: PathBuf,
         id: ContainerId,
         pid: std::num::NonZeroU32,
+        /// コマンドの argv[0]（既定は `/probe`）。
+        argv0: &'static str,
     }
 
     /// helper を起動し、stdio の fd を渡す（`stdin` が `Some` なら、そのバイト列を書いて閉じた pipe の読み端を渡す）。
@@ -680,7 +691,7 @@ mod linux {
             ctx.pid,
             Duration::from_millis(timeout_ms),
             expected,
-            vec!["/probe".into(), "--se-cmd".into(), mode.into()],
+            vec![ctx.argv0.into(), "--se-cmd".into(), mode.into()],
         )
         .expect("stream-exec args");
         spawn_args(ctx, &args, send, helper_stderr)
@@ -832,6 +843,7 @@ mod linux {
             state_root: state_root.to_path_buf(),
             id: id.clone(),
             pid,
+            argv0: "/probe",
         };
         let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let ready = hostdata.join(READY_FILE);
@@ -1563,6 +1575,45 @@ mod linux {
         );
     }
 
+    /// 名前の argv[0] はコンテナの `PATH` だけで探し、ホストの `PATH`・rootfs の外を見ない（SUP-6・CRI-6・SEC-1・#5215）。
+    fn name(ctx: &Ctx) {
+        let named = |argv0| Ctx {
+            argv0,
+            ..ctx.clone()
+        };
+        let f = finish(spawn_exec(
+            &named("probe"),
+            "echo",
+            None,
+            20_000,
+            HelperStderr::Inherit,
+        ));
+        assert_eq!(f.outcome, StreamExecOutcome::Exited(0));
+        assert_eq!(f.stdout, b"se-stdout-line\n".to_vec());
+        for argv0 in ["true", "esc"] {
+            let f = finish(spawn_exec(
+                &named(argv0),
+                "echo",
+                None,
+                20_000,
+                HelperStderr::Inherit,
+            ));
+            assert_eq!(
+                f.outcome,
+                StreamExecOutcome::NotStarted {
+                    exit: ChildStatus::Exited(127),
+                    step: Some(ExecChildStep::OpenEntrypoint),
+                    code: ErrorCode::NotFound,
+                },
+                "{argv0}"
+            );
+            assert_eq!(f.stdout, Vec::<u8>::new(), "{argv0}");
+        }
+        println!(
+            "stream_exec_real: scenario=name resolved in the container PATH only, host PATH and an escaping symlink were not found"
+        );
+    }
+
     fn scenarios(ctx: &Ctx, hostdata: &Path, server: ControlServer, listener: ControlListener) {
         // echo: stdout と stderr が別々の fd で返る。
         let sp = spawn_exec(ctx, "echo", None, 20_000, HelperStderr::Inherit);
@@ -1605,6 +1656,8 @@ mod linux {
         println!("stream_exec_real: scenario=stdin payload echoed back");
 
         tty(ctx);
+
+        name(ctx);
 
         // 拒否の経路（kind 6 の後の段のため、supervisor が居る間に回す。orphan より前）。
         mask_mismatch(ctx, hostdata);

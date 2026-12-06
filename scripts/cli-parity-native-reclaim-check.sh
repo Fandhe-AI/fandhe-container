@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# cli-parity-check.sh のタイムアウト時に、ネイティブ exe の子孫が回収されるかを確かめる（#1548・
-# TASK-125.1・CLI-1・REPAIR-5）。Git Bash（MSYS2）ではネイティブ exe の子が POSIX の pgid を持たず、
+# cli-parity-check.sh のタイムアウト時に、ネイティブ exe の子孫が回収されるかを確かめる
+# （TASK-125.1・CLI-1・REPAIR-5）。Git Bash（MSYS2）ではネイティブ exe の子が POSIX の pgid を持たず、
 # プロセスグループ宛ての kill が届かない可能性があるため、CI の 3 OS で実測する。
 # CI の platform-ci ジョブが `make cli-parity-native-reclaim-check` で呼ぶ。make ci には含めない。
 # 結果は `cli-parity native reclaim: ...` の行で出す（CI ログから grep できる）。
 #
-# 全体の期限（#1688・REPAIR-5・REPAIR-7）: Windows の integration-test でこの確認が止まり、ステップの
-# timeout-minutes が効かずジョブ上限まで止まらなかった（ログも残らなかった）。そこで本スクリプト自身が
+# 全体の期限（REPAIR-5・REPAIR-7）: Windows の integration-test でこの確認が止まると、ステップの
+# timeout-minutes が効かずジョブ上限まで止まらず、ログも残らない。そこで本スクリプト自身が
 # wall clock（$SECONDS）の期限（既定 150 秒 = ヘルパーの寿命 120 秒 + 余裕。ステップ上限 5 分より十分短い）を
 # 持ち、全段（build・baseline・capture）をバックグラウンド起動して期限つきでポーリングする。期限を超えたら
 # 子孫を回収し、`deadline_exceeded` の行を出して非ゼロで終わる。上限の無い `wait` は使わない。
 # 経過時間を sleep の回数で数えない（Git Bash では sleep の fork が遅く、回数換算は wall time を過小に数える）。
 # 段ごとの経過は `cli-parity native reclaim: phase=<段> event=start|end elapsed=<秒>` を stderr に出す。
 #
-# 試験・プローブ用の環境変数（値は許可リスト検証。不正値は終了コード 2。#1688）:
+# 試験・プローブ用の環境変数（値は許可リスト検証。不正値は終了コード 2）:
 #   CLI_PARITY_RECLAIM_DEADLINE_SECS  全体の期限（10〜3600。既定 150）
 #   CLI_PARITY_RECLAIM_TEST_HANG      baseline = baseline 段でグループ kill を送らない / capture = capture へ
 #                                     --timeout 600 を渡し内側の監視に回収させない（ハングを注入する）
@@ -51,8 +51,8 @@ work="$(mktemp -d)"
 tracked_pid="" # 起動済みで未回収の子。EXIT trap と期限切れ回収の対象（回収済みの pid には何も送らない）
 bounded_rc=0
 
-# bash は終了した子を SIGCHLD で回収して状態だけ保持するため、wait していなくても OS の pid は再利用されうる
-# （#1709 の Codex P1）。pid 単体への送信・生存確認は、bash のジョブ表で実行中の子（`jobs -rp` に載る）のときに
+# bash は終了した子を SIGCHLD で回収して状態だけ保持するため、wait していなくても OS の pid は再利用されうる。
+# pid 単体への送信・生存確認は、bash のジョブ表で実行中の子（`jobs -rp` に載る）のときに
 # 限る。プロセスグループ宛ての送信はグループが存在するときだけ行う（メンバーが残る間は pgid の番号は再利用されない）。
 child_running() { # <pid>
   [[ $'\n'"$(jobs -rp)"$'\n' == *$'\n'"$1"$'\n'* ]]
@@ -84,7 +84,7 @@ reclaim_tree() {
         while child_running "$tk" && [ "$SECONDS" -lt "$until_s" ]; do sleep 0.2; done
         signal_child KILL "$tk"
         # KILL 後も期限つきで終了を確認し、消えたときだけ wait する。消えなければ wait せず回収失敗として
-        # 続行する（ハングした taskkill が deadline_exceeded の出力を塞がないため。REPAIR-5・#1709）。
+        # 続行する（ハングした taskkill が deadline_exceeded の出力を塞がないため。REPAIR-5）。
         n=0
         while child_running "$tk" && [ "$n" -lt 20 ]; do
           sleep 0.1

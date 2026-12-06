@@ -11,11 +11,10 @@
 #
 # 構成: capture は約 20 本を同時に起動してから結果を照合する。Git Bash はプロセス生成が遅く、直列では
 # CI の時間枠を圧迫するため。同時実行の負荷は、CLI が即座に終わるときの監視サブシェル停止の競合
-# （cli-parity-check.sh の run_cli を参照）が再発した場合に表面化しやすくするが、確定的な回帰テストではない
-# （本数を減らした分、この副次効果は弱まる。アサーションは減らしていない）。
+# （cli-parity-check.sh の run_cli を参照）が再発した場合に表面化しやすくするが、確定的な回帰テストではない。
 # inspect（B17）・state（B26）の fixture は、1 行を照合するだけのために 92 ケースを流す capture を避け、
 # compare や漏えい検査に使う full / order の 2 種ずつ（計 4 本）だけを capture（e2e）に残す。残りは
-# cli-parity-check.sh を source して norm_stdout を関数境界で呼び、同じ期待文字列を照合する（#3299）。
+# cli-parity-check.sh を source して norm_stdout を関数境界で呼び、同じ期待文字列を照合する。
 # 関数境界の結果が e2e の capture と一致することも full で照合する。
 set -uo pipefail
 selftest_t0=$SECONDS
@@ -52,26 +51,27 @@ expect_eq() {
 #   diff     = ok と同じだが create 後の list の終了コードだけ変える
 #   noisy    = ok と同じ終了コードで、stderr / stdout にパス風文字列・制御文字を流す
 #   hang     = 未知コマンド（bogus）だけ止まる（子孫の sleep を残し得る構成）
-#   nostart  = ok と同じだが、起動用 bundle の start も失敗する（supervisor 未配置など start の前提が無い環境。#2891）
-#   stuck    = ok と同じだが、stop しても running のまま（B23・B34・B39 の終了待ちが期限切れになる。#2891・#3098・#3350）
-#   delfail  = ok と同じだが、c2 の delete が失敗し c2 が残る（後始末の inspect は成功する。#2891）
-#   delgone  = c2 の delete は失敗するが c2 は消える（後始末の inspect は NOT_FOUND。#2891）
-#   sigdel   = c2 の delete が止まる（1 回目 = 連鎖中、2 回目 = 後始末中。印は STUB_SIGDEL_DIR の m1 / m2。#2891 の再入）
-#   deldeny  = c2 の delete が失敗し、以後の c2 の inspect が PERMISSION_DENIED で失敗する（#2891）
+#   nostart  = ok と同じだが、起動用 bundle の start も失敗する（supervisor 未配置など start の前提が無い環境）
+#   stuck    = ok と同じだが、stop しても running のまま（B23・B34・B39 の終了待ちが期限切れになる）
+#   delfail  = ok と同じだが、c2 の delete が失敗し c2 が残る（後始末の inspect は成功する）
+#   delgone  = c2 の delete は失敗するが c2 は消える（後始末の inspect は NOT_FOUND）
+#   sigdel   = c2 の delete が止まる（1 回目 = 連鎖中、2 回目 = 後始末中。印は STUB_SIGDEL_DIR の m1 / m2。再入の確認）
+#   deldeny  = c2 の delete が失敗し、以後の c2 の inspect が PERMISSION_DENIED で失敗する
 # 環境変数で出力を差し替える（fixture 表。カウンタはそのディレクトリの count に置く）:
 #   STUB_ERR_DIR = 使い方エラーの n 回目に err.<n> があれば、その内容をそのまま stderr へ流す。
 #                  A 層 18 ケースは全て使い方エラーで順に呼ばれるため、n 回目 = ケース A<n>。
 #   STUB_OUT_DIR = 成功するコマンドの n 回目に out.<n> があれば、その内容をそのまま stdout へ流す。
 #                  成功の順は B01 list・B02 create・B03 list・B06 list・B09 delete・B10 list。
 #   STUB_STATE_DIR = 存在する ID の state（B26。種別 o。c1 だけ）の stdout を、そのディレクトリの out ファイルの内容で
-#                  差し替える（無ければ製品と同じ形の 1 行 JSON）。state・kill は成功の順（STUB_OUT_DIR）を進めない（#1904）。
+#                  差し替える（無ければ製品と同じ形の 1 行 JSON）。state・kill は成功の順（STUB_OUT_DIR）を進めない。
 #   STUB_INSPECT_DIR = 存在する ID の inspect（B17。成功は 1 回だけ）の stdout を、そのディレクトリの
 #                  out ファイルの内容で差し替える（無ければ製品と同じ形の created の 1 行 JSON）。
 #                  STUB_OUT_DIR とはカウンタを共有しない（既存の fixture の番号をずらさないため）。
 #                  差し替えるのは c1 の inspect だけ（起動用の c2 の inspect〔B19・B21・B23〕には波及させない）。
 #
 # stderr の形は製品 CLI に合わせる（crates/cli/src/commands.rs の CliExit::write_stderr）:
-#   固定文言（使い方エラー・list の状態ルート不在・logs）= {"level":"error","event":"cli_error","code":..,"message":..}（#3120。旧形式 {"code":..,"message":..} は <unparsed>）
+#   固定文言（使い方エラー・list の状態ルート不在・logs）= {"level":"error","event":"cli_error","code":..,"message":..}
+#   （level / event の無い形式 {"code":..,"message":..} は <unparsed>）
 #   core 由来（create / start / stop / delete の失敗。OciRuntimeError::write_json_line）
 #     = {"level":"error","event":"oci_runtime_error","op":..,"code":..,"message":..}。stop の op は kill。
 # --------------------------------------------------
@@ -371,7 +371,7 @@ add_err '<unparsed>' '{"level":"warn","event":"oci_runtime_error","op":"create",
 add_err '<unparsed>' '{"event":"oci_runtime_error","level":"error","op":"create","code":"ALREADY_EXISTS","message":"m"}\n'
 expect_eq "errtable has 29 fixtures" 29 "${#want_codes[@]}"
 
-# stderr fixture その 2（上限と、過去に検出した壊れ方）。
+# stderr fixture その 2（上限と、壊れた形）。
 #   err.1 = core の message 上限（4096 バイト）が全バイト 2 バイトへエスケープされた正規の出力（受理）
 #   err.2 = 検査上限（16384 バイト）を超える出力（先頭が正常でも拒否）
 #   err.3 = 途中で切れた JSON / err.4 = 同じ code の JSON 2 行 / err.5 = message 内の NUL
@@ -481,7 +481,7 @@ mkdir -p "$inspdir/big"
   printf '%s\n' "$tail_ok"
 } >"$inspdir/big/out"
 
-# state fixture（B26 の stdout）。1 ケース 1 capture で、B26 の行を具体値で照合する（#1904）。
+# state fixture（B26 の stdout）。1 ケース 1 capture で、B26 の行を具体値で照合する。
 statedir="$work/state"
 mkdir -p "$statedir"
 mkstate() { # <名前> <printf の書式（stdout の全バイト）>
@@ -550,19 +550,19 @@ expect_line() { # <表示名> <名前> <期待する行>
 mkdir -p "$work/tmpdir"
 : >"$work/pids.txt"
 start_capture ok ok
-# 無効な LC_ALL（#1548・CLI-1）。bash 製スタブの setlocale 警告が stderr に混ざらず、CLI へは C が渡る。
+# 無効な LC_ALL（CLI-1）。bash 製スタブの setlocale 警告が stderr に混ざらず、CLI へは C が渡る。
 LC_ALL=xx_XX.UTF-8 STUB_LOCALE_FILE="$work/locale.txt" start_capture lcall ok
 start_capture nonlinux nonlinux
 start_capture nostart nostart
 start_capture stuck stuck --timeout 1
 TMPDIR="$work/tmpdir" start_capture diff diff
-# c2 の delete 失敗後の後始末（#2891・REPAIR-5）。TMPDIR を専用にして状態ルートの残存を数える。
+# c2 の delete 失敗後の後始末（REPAIR-5）。TMPDIR を専用にして状態ルートの残存を数える。
 for m in delfail delgone deldeny; do
   mkdir -p "$work/tmp-$m"
   TMPDIR="$work/tmp-$m" start_capture "$m" "$m"
 done
 start_capture noisy noisy
-# 後始末（stop / delete）の最中に TERM を再度受けても状態ルートを消さない（#2891・REPAIR-5）。
+# 後始末（stop / delete）の最中に TERM を再度受けても状態ルートを消さない（REPAIR-5）。
 mkdir -p "$work/tmp-sigdel" "$work/sigdel"
 STUB_SIGDEL_DIR="$work/sigdel" TMPDIR="$work/tmp-sigdel" start_capture sigdel sigdel
 # lddhang: ldd が止まっても capture が期限内に終わる（スタブの ldd を PATH の先頭に置く。Linux のみ。REPAIR-5）
@@ -658,7 +658,7 @@ expect_line "A02 usage error" ok "A02${tab}A${tab}2${tab}INVALID_ARGUMENT${tab}-
 expect_line "B01 empty list" ok "B01${tab}B${tab}0${tab}-${tab}list:H"
 expect_line "B03 list after create" ok "B03${tab}B${tab}0${tab}-${tab}list:H;c1,created,-"
 expect_line "B04 duplicate create" ok "B04${tab}B${tab}4${tab}ALREADY_EXISTS${tab}-"
-# --- 無効な LC_ALL（#1548） ---
+# --- 無効な LC_ALL ---
 # macOS の bash 3.2 は警告を出さないことがあり、その環境ではこのケースが回帰を判別しない（診断のみ。値の照合は全 OS で行う）。
 warn_probe="$(LC_ALL=xx_XX.UTF-8 bash -c : 2>&1 || true)"
 if [ -n "$warn_probe" ]; then echo "note: invalid LC_ALL emits a bash warning on this runner: yes"; else echo "note: invalid LC_ALL emits a bash warning on this runner: no"; fi
@@ -930,7 +930,7 @@ sed "s/^B17${tab}B${tab}0${tab}-${tab}.*/B17${tab}B${tab}0${tab}-${tab}inspect:g
 compare i3 i3
 expect_rc "inspect:garbage stdout field is rejected" 2 $?
 
-# --- state の 1 行 JSON（種別 o。B26。#1904）---
+# --- state の 1 行 JSON（種別 o。B26）---
 want_state_created="B26${tab}B${tab}0${tab}-${tab}state:c1,created,ver=1.3.0,keys=ociVersion+id+status+bundle+annotations,ann=-"
 expect_line "B26 state of a created container" ok "$want_state_created"
 want_state_full="state:c1,running,ver=1.3.0,keys=ociVersion+id+status+pid+bundle+annotations,ann=<set>"
@@ -972,7 +972,7 @@ sed "s/^B17${tab}B${tab}0${tab}-${tab}.*/B17${tab}B${tab}0${tab}-${tab}state:c1,
 compare ok o4
 expect_rc "state form on an inspect case is rejected" 2 $?
 
-# --- start 済みの inspect（種別 s / w。B18〜B25。#2891・SEC-1・CLI-1） ---
+# --- start 済みの inspect（種別 s / w。B18〜B25。SEC-1・CLI-1） ---
 expect_line "B18 create with --read-only --cap-drop on the start bundle" ok "B18${tab}B${tab}0${tab}-${tab}-"
 expect_line "B19 inspect before start records nothing" ok "B19${tab}B${tab}0${tab}-${tab}inspect:c2,created,pid=-,exit=-,rev=1,cg=-,sup=-,health=-,rst=0,audit=-,idmap=-,stop=not_recorded,caps=-,ro=-,exited=-"
 expect_line "B20 start of the start bundle" ok "B20${tab}B${tab}0${tab}-${tab}-"
@@ -985,7 +985,7 @@ expect_line "B22 stop --signal KILL" ok "B22${tab}B${tab}0${tab}-${tab}-"
 expect_line "B23 inspect after the stop" ok "B23${tab}B${tab}0${tab}-${tab}started:c2,stopped,pid=-,sup=<pid>,cg=<set>,health=-,audit=<set>,idmap=<set>,stop=recorded,caps=13,ro=true,exited=<set>"
 expect_line "B24 delete" ok "B24${tab}B${tab}0${tab}-${tab}-"
 expect_line "B25 list after the chain" ok "B25${tab}B${tab}0${tab}-${tab}list:H"
-# kill による停止と停止後の kill の拒否（c3。B35〜B42。#3350・CLI-1・SUP-11）
+# kill による停止と停止後の kill の拒否（c3。B35〜B42。CLI-1・SUP-11）
 expect_line "B35 create of the kill bundle" ok "B35${tab}B${tab}0${tab}-${tab}-"
 expect_line "B36 start of c3" ok "B36${tab}B${tab}0${tab}-${tab}-"
 expect_line "B37 state of c3 before kill (running, pid key present)" ok "B37${tab}B${tab}0${tab}-${tab}state:c3,running,ver=1.3.0,keys=ociVersion+id+status+pid+bundle+annotations,ann=-"
@@ -1088,7 +1088,7 @@ done
 sed "s/^B34${tab}B${tab}0${tab}-${tab}.*/B34${tab}B${tab}0${tab}-${tab}state:garbage/" "$work/ok.txt" >"$work/k7.txt"
 compare k7 k7
 expect_rc "state:garbage on B34 is rejected" 2 $?
-# kill による停止（c3。#3350）: B39 が running のまま・B40 の拒否が退行（0）すると不一致、型違いは拒否
+# kill による停止（c3）: B39 が running のまま・B40 の拒否が退行（0）すると不一致、型違いは拒否
 sed "s/^B39${tab}B${tab}0${tab}-${tab}.*/B39${tab}B${tab}0${tab}-${tab}state:c3,running,ver=1.3.0,keys=ociVersion+id+status+pid+bundle+annotations,ann=-/" "$work/ok.txt" >"$work/k8.txt"
 compare ok k8
 expect_rc "B39 still running after kill KILL is rc 1" 1 $?
@@ -1200,7 +1200,7 @@ done
 compare outtable outtable
 expect_rc "unexpected-stdout captures pass format validation (rc 1, not 2)" 1 $?
 
-# --- c2 の delete 失敗後は不在を確認できたときだけ状態ルートを消す（#2891・REPAIR-5） ---
+# --- c2 の delete 失敗後は不在を確認できたときだけ状態ルートを消す（REPAIR-5） ---
 count_left() { # <ディレクトリ>
   local n=0 f
   for f in "$1"/* "$1"/.[!.]*; do [ -e "$f" ] && n=$((n + 1)); done

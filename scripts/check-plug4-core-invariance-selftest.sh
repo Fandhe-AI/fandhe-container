@@ -195,7 +195,7 @@ branch_from_base pr-plugin-only
 add_plugin plugin-alpha
 run_case "plugin-only" 0 base "$ok_msg"
 
-# 4. plugin crate を追加し core の tests/ を変更する PR → 失敗（tests も core。Issue #256・AGENTS.md）
+# 4. plugin crate を追加し core の tests/ を変更する PR → 失敗（tests も core。AGENTS.md）
 branch_from_base pr-plugin-and-core-tests
 add_plugin plugin-beta
 echo '// changed' >>"$fx/crates/core/tests/t.rs"

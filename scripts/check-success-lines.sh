@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 実機前提テストの成功行を、試験ソースから導出して実行ログと双方向に照合する（#2768・REPAIR-7・REPAIR-12）。
+# 実機前提テストの成功行を、試験ソースから導出して実行ログと双方向に照合する（REPAIR-7・REPAIR-12）。
 #
 # 役割: ci.yml の実機前提テスト（`harness = false` の `--ignored` 試験）で、成功行の文字列やシナリオの並びを
 # 手書きすると、試験側の追加・文言変更に照合が追随せず、実行されなかった成功行を見逃す。そこで試験ソースの
@@ -26,7 +26,7 @@
 #                  `test <名前> ... ok` を導出して合併し、`test result: ok. N passed; 0 failed;` も必須にする。
 #                  `... ignored` / `... FAILED` は失敗。対象外: `#[cfg_attr(.., ignore)]`。ignore 関数が 0 件なら失敗。
 #                  --select は `^test [A-Za-z0-9_]+ \.\.\. ` を推奨（--libtest-module 併用時は `^test [A-Za-z0-9_:]+ \.\.\. `）
-#   --libtest-module  mod 内の試験用に、導出する行を `test <mod::path>::<名前> ... ok` にする（#2987）。--libtest-ignored が
+#   --libtest-module  mod 内の試験用に、導出する行を `test <mod::path>::<名前> ... ok` にする。--libtest-ignored が
 #                  必須・--src は 1 件に限り、そのファイルの ignore 関数がすべて指定の module にあること（別 module のものが
 #                  あれば (b)(c) で失敗する）。値は Rust のパス（英数字・_ と ::）に限る
 #   --min          期待行の下限（既定 1。0 件は常に失敗）

@@ -27,11 +27,10 @@
 # フィールドでは変更できない。ゲートをデータ側から緩める経路を作らないため）。
 #
 # 判定式（比率 current/baseline で比較する。baseline は is_finite_positive_number
-#   により有限かつ 0 超であることを検証済みなので除算は安全に行える。かつては
-#   current*100 と baseline*(100±THRESHOLD_PERCENT) を乗算してから比較していたが、
-#   baseline・current が極端に大きい有限値（例: 1e307 と 1e308）だと乗算結果が
-#   双方とも DBL_MAX 相当へ飽和して等しくなり、実際には閾値超の悪化があっても
-#   「回帰なし」と誤判定する不具合があったため、乗算を避け比率で比較する）:
+#   により有限かつ 0 超であることを検証済みなので除算は安全に行える。乗算で比較すると、
+#   baseline・current が極端に大きい有限値（例: 1e307 と 1e308）では結果が双方とも
+#   DBL_MAX 相当へ飽和して等しくなり、閾値超の悪化を「回帰なし」と誤判定するため、
+#   乗算を避け比率で比較する）:
 #   lower_is_better:  current/baseline > (100+THRESHOLD_PERCENT)/100 なら回帰
 #   higher_is_better: current/baseline < (100-THRESHOLD_PERCENT)/100 なら回帰
 #   「15% 超」の悪化を回帰とするため、ちょうど 15.0% の悪化は合格（不等号は

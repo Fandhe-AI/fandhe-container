@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cli-parity-native-reclaim-check.sh の全体期限の自己テスト（#1688・REPAIR-5・REPAIR-12）。
+# cli-parity-native-reclaim-check.sh の全体期限の自己テスト（REPAIR-5・REPAIR-12）。
 # 試験専用の切り替え（CLI_PARITY_RECLAIM_TEST_HANG）で意図的にハングさせ、スクリプトが「期限以上、期限 + 猶予
 # 以内」に非ゼロで終わり、`deadline_exceeded` の行に段・経過秒・descendant_alive=0 が出ることを外側の
 # $SECONDS で照合する。不正な環境変数値がビルド前に終了コード 2 で拒否されることも確かめる。
@@ -20,8 +20,8 @@ GRACE=30
 failures=0
 fail() { printf 'FAIL: %s\n' "$1"; failures=$((failures + 1)); }
 
-# bash は終了した子を SIGCHLD で回収して状態だけ保持するため、wait していなくても OS の pid は再利用されうる
-# （#1709 の Codex P1）。pid 単体への送信・生存確認は bash のジョブ表で実行中の子（`jobs -rp`）のときに限り、
+# bash は終了した子を SIGCHLD で回収して状態だけ保持するため、wait していなくても OS の pid は再利用されうる。
+# pid 単体への送信・生存確認は bash のジョブ表で実行中の子（`jobs -rp`）のときに限り、
 # グループ宛ての送信はグループが存在するときだけ行う（対象スクリプトの child_running 等と同じ規則）。
 child_running() { # <pid>
   [[ $'\n'"$(jobs -rp)"$'\n' == *$'\n'"$1"$'\n'* ]]
@@ -33,7 +33,7 @@ signal_group() { # <シグナル> <pgid>
   if kill -0 -- "-$2" 2>/dev/null; then kill "-$1" -- "-$2" 2>/dev/null || true; fi
 }
 
-# コマンドを独立グループでバックグラウンド起動し、自己テスト自身の外側の期限（$1 秒）で監視する（REPAIR-5・#1709）。
+# コマンドを独立グループでバックグラウンド起動し、自己テスト自身の外側の期限（$1 秒）で監視する（REPAIR-5）。
 # 対象の期限処理や回収がハングしても自己テストは止まらない。外側の期限を超えたら対象を強制回収し、
 # outer_rc=124 とする。終了していなければ wait しない（上限の無い wait を使わない）。結果は outer_rc に入る。
 outer_rc=0
@@ -70,7 +70,7 @@ run_outer() { # <外側の期限秒> <名前> <env...>。対象スクリプト�
   run_outer_cmd "$limit" "$name" env "$@" bash "$target"
 }
 
-# ヘルパーを 1 回だけビルドし、H1・H2 へ CLI_PARITY_RECLAIM_HELPER_BIN で渡す（#1709 の Cursor 指摘）。ビルドを
+# ヘルパーを 1 回だけビルドし、H1・H2 へ CLI_PARITY_RECLAIM_HELPER_BIN で渡す。ビルドを
 # 期限の外に出し、遅い rustc（Windows 等）で期限が build 段で切れて意図した段（baseline / capture）を試せない
 # 状況を防ぐ。ビルド自体にも外側の期限（600 秒）を置く（REPAIR-5）。
 exe=""

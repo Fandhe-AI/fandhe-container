@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # plugin 起動対象 `PluginLaunchTarget::from_verified_file` の構築箇所の機械判定
-# （make check-launch-target。PLUG-11・PLUG-3・REPAIR-1・REPAIR-12・TASK-122 追補・#1857・#1320）。
+# （make check-launch-target。PLUG-11・PLUG-3・REPAIR-1・REPAIR-12・TASK-122 追補）。
 #
 # 背景: plugin の起動 API は `PluginLaunchTarget` だけを受け取り、その構築口は
 # `from_verified_file` の 1 つ。core -> plugin の依存方向のため構築口は公開 API で誰でも呼べる。
-# #1320 のオーナー判断（2026-10-12）により、本番で呼んでよいのは core の
+# オーナー判断により、本番で呼んでよいのは core の
 # `HashVerifiedPluginFile`（所有者・モード検証とハッシュ照合を通った fd）からの変換
 # （crates/core/src/plugin.rs の `into_launch_target`）1 か所だけ。ほかで呼んでいないことを守る。
 #
@@ -16,7 +16,7 @@
 #               `PluginLaunchTarget {`）がちょうど 2 件（その本体の cfg(unix) / cfg(not(unix)) の 2 分岐）。
 #               外部ファイルの子モジュール（`mod x;`）・`include!`・`#[path]` は禁止（private フィールドに触れられるため）
 #   production  crates/core/src/plugin.rs
-#               試験領域の外の一致がちょうど 1 件・試験領域内は 0 件（#1320 の決定による唯一の本番の変換）
+#               試験領域の外の一致がちょうど 1 件・試験領域内は 0 件（唯一の本番の変換）
 #   test-src    crates/plugin/src/ 配下（definition のファイルを除く）
 #               一致はすべて試験領域内（lifecycle の単体テストは core 無しで起動対象を要る）
 #   test-file   crates/plugin/tests/・crates/cli/tests/・benches/benches/・benches/tests/

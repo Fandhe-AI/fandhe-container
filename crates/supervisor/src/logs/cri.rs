@@ -1,40 +1,36 @@
-//! CRI ログ形式の書き出し（kubelet・crictl が読む `log_directory/log_path`）
-//! （CRI-2・SUP-4・TASK-114 追補・#2671）。
+//! CRI ログ形式の書き出し（kubelet・crictl が読む `log_directory/log_path`。CRI-2・SUP-4・TASK-114）。
 //!
-//! 役割: supervisor が捕捉したコンテナの stdout / stderr の行を、CRI のログ形式
-//! `<RFC3339Nano> <stdout|stderr> <F|P> <内容>\n` で 1 ファイルへ追記する [`LogSink`]（[`CriFileSink`]）と、
-//! 既存の `@container-logs` への書き出し（[`super::RotatingFileSink`]）と同時に書く [`TeeLogSink`]。
-//! 呼び出し元は supervisor bin の `start_entry` の `open_log_sink`（`--cri-log-path` 指定時。plugin-cri の StartContainer が
-//! cri の結合・検証した書き先を渡す）。`fandhe logs` と delete のログ削除は従来どおり `@container-logs` だけを対象にし、
-//! kubelet が所有する CRI ログファイルは削除しない（kubelet が pod のログディレクトリごと消す）。
+//! 役割: 捕捉したコンテナの stdout / stderr の行を、CRI のログ形式 `<RFC3339Nano> <stdout|stderr> <F|P> <内容>\n` で
+//! 1 ファイルへ追記する [`LogSink`]（[`CriFileSink`]）と、`@container-logs` への書き出し（[`super::RotatingFileSink`]）と
+//! 同時に書く [`TeeLogSink`]。呼び出し元は supervisor bin の `start_entry` の `open_log_sink`（`--cri-log-path` 指定時）。
+//! `fandhe logs` と delete のログ削除は `@container-logs` だけを対象にし、kubelet が所有する CRI ログは削除しない
+//! （kubelet が pod のログディレクトリごと消す）。
 //!
 //! # 形式
-//! - タイムスタンプは UTC の RFC3339 でナノ秒を固定 9 桁（kubelet の `parseCRILog` が読める形）。外部クレートを使わず
-//!   [`format_timestamp`] が日付を計算する。エポックより前の時刻は 1970-01-01 に丸め、9999 年を超える時刻は 9999-12-31 に丸める。
-//! - 1 行は [`CRI_LOG_CHUNK_BYTES`]（containerd の `max_container_log_line_size` の既定値 16384 に合わせる）ごとに分け、
-//!   最後の断片を `F`（full）、それより前を `P`（partial）にする。空行は内容なしの `F` 1 件（`<ts> stdout F \n`）。
-//! - 捕捉側の断片（[`LogSink::append_part`]。#4582）は containerd v2.1.0 の `redirectLogs` に合わせ、`Continued` と `Eof` の
-//!   全チャンクを `P`、`Lf` の最後のチャンクだけを `F` で書く。[`super::MAX_LINE_BYTES`] を超える行も欠落せず、
-//!   kubelet 規則（`P` は内容だけ・`F` は内容 + LF）で連結すると元のバイト列に戻る。LF の無い EOF の末尾は `P` で終わる。
-//!   読み取りエラーで終わった未完了の末尾は書かない。総量の上限に達すると `F` の無い `P` で終わりうる。
-//!   直接の [`LogSink::append`] は従来どおり [`super::MAX_LINE_BYTES`] で切り詰めて `F` で書く。
+//! - タイムスタンプは UTC の RFC3339 でナノ秒を固定 9 桁（kubelet の `parseCRILog` が読める形。[`format_timestamp`]）。
+//! - 1 行は [`CRI_LOG_CHUNK_BYTES`] ごとに分け、最後の断片を `F`（full）、それより前を `P`（partial）
+//!   にする（`encode_records`）。
+//! - 捕捉側の断片（[`LogSink::append_part`]）は containerd v2.1.0 の `redirectLogs` に合わせて書く（`encode_part_records`）。
+//!   [`super::MAX_LINE_BYTES`] を超える行も欠落せず、kubelet 規則（`P` は内容だけ・`F` は内容 + LF）で連結すると元の
+//!   バイト列に戻る。LF の無い EOF の末尾は `P`、読み取りエラーで終わった未完了の末尾は書かない。
+//!   総量の上限に達すると `F` の無い `P` で終わりうる。
 //!
 //! # 安全性
-//! - 開くとき最終要素は `O_NOFOLLOW`（symlink を辿らない）・`O_NONBLOCK`（FIFO で止まらない）・`O_NOCTTY` で、開いた後に通常ファイル
-//!   であることを確かめる。`log_directory` は作らない（kubelet が作る）が、その直下の `containerName/` は 1 階層だけ 0o750 で作る
-//!   （検査済みの祖先の直下に限る）。親ディレクトリは絶対パス・`..` なし・root 以外が所有する
-//!   祖先の symlink なし・group / other 書き込み不可を確かめる（`rotating` の `check_dir` と同じ検査）。検査と open の間の差し替え
-//!   （TOCTOU）は残る既知の制限で、`rotating` と同じ（core に fd 相対 open が公開されていない。#1470 の判断）。
+//! - 最終要素は `O_NOFOLLOW`・`O_NONBLOCK`（FIFO で止まらない）・`O_NOCTTY` で開いて通常ファイルを確かめ、
+//!   親ディレクトリの祖先を検査する（`open_log_file`・`open_verified_dir`。`log_directory` は作らず、直下の `containerName/`
+//!   だけ 1 階層 0o750 で作る）。Linux は祖先を fd で辿るので、検査と open の間の差し替えを受けない。Linux 以外の unix
+//!   は差し替え（TOCTOU）が残る既知の制限で、`rotating` と同じ（core に fd 相対 open が公開されていない。#1470）。
 //! - 特権ランチャー経由（ambient capability あり）では開かない（[`deny_elevated_capabilities`]）。`CAP_DAC_OVERRIDE` を持ったまま
 //!   利用者の指定したパスを開くと DAC を越えて任意のファイルへ追記できてしまうため。
 //! - エラー文言は固定の英語で、パス・errno・行の内容を含めない（ERR-1）。
-//! - 自前のローテーションはしない（kubelet が rename して `ReopenContainerLog` を呼ぶ方式。開き直しは [`LogSink::reopen`]・制御チャネルの kind 10。#4652）。代わりに CRI ログ 1 本の
-//!   総量に上限を設ける（[`CRI_LOG_MAX_BYTES`]。既存サイズも数える）。超えると書き出しを止め（`ResourceExhausted`）、[`TeeLogSink`] が
-//!   構造化ログで通知する。`@container-logs` は `RotatingFileSink` の上限どおり続く。
-//! - 上限を書き手ごとに数えるため、書き手は 1 ファイルにつき 1 つに限る。開いたファイルに排他ロック（`flock(2)`）を
-//!   sink の生存中（supervisor プロセスの生存中）保持し、別の supervisor が同じパスを開こうとすると `FailedPrecondition` で
-//!   start を拒否する（kubelet は `<containerName>/<restartCount>.log` を使い回さないため、正規の経路では起きない）。
-//!   ロックは協調的で、ロックを取らない別プロセスの追記は防げない（kubelet 以外が書かない前提）。
+//! - 自前のローテーションはしない（kubelet が rename して `ReopenContainerLog` を呼ぶ。開き直しは [`LogSink::reopen`]・
+//!   制御チャネルの kind 10。#4652）。代わりに CRI ログ 1 本の総量に上限を設ける（[`CRI_LOG_MAX_BYTES`]。
+//!   既存サイズも数える）。超えると書き出しを止め（`ResourceExhausted`）、[`TeeLogSink`] が構造化ログで通知する。
+//!   `@container-logs` は続く。
+//! - 書き手は 1 ファイルにつき 1 つ（上限を書き手ごとに数えるため）。排他ロック（`flock(2)`）を sink
+//!   の生存中保持し、別の supervisor が同じパスを開くと `FailedPrecondition` で start を拒否する（kubelet は
+//!   `<containerName>/<restartCount>.log` を使い回さないため正規の経路では起きない）。ロックは協調的で、
+//!   ロックを取らない別プロセスの追記は防げない（kubelet 以外が書かない前提）。
 
 #[cfg(unix)]
 use std::io::Write as _;
@@ -51,7 +47,7 @@ use super::{
 /// 1 レコードに載せる内容の最大バイト数（containerd の `max_container_log_line_size` の既定値）。
 pub const CRI_LOG_CHUNK_BYTES: usize = 16 * 1024;
 
-// 捕捉側の断片（`MAX_LINE_BYTES`）の境界と CRI のチャンクの境界を揃えるため（#4580・CRI-2）。
+// 捕捉側の断片（`MAX_LINE_BYTES`）の境界と CRI のチャンクの境界を揃えるため（CRI-2）。
 const _: () =
     assert!(CRI_LOG_CHUNK_BYTES > 0 && MAX_LINE_BYTES.is_multiple_of(CRI_LOG_CHUNK_BYTES));
 
@@ -64,7 +60,8 @@ const WRITE_BUFFER_BYTES: usize = 8 * 1024;
 
 /// CRI ログファイル 1 本の総量の上限（50 MiB。kubelet の `containerLogMaxSize` 10 MiB × `containerLogMaxFiles` 5 に合わせる）。
 /// 超えた時点で CRI ログへの書き出しを止める（`ResourceExhausted`。`@container-logs` 側の `RotatingFileSink` は影響を受けない）。
-/// `ReopenContainerLog`（[`LogSink::reopen`]）で新しいファイルを開き直すと、大きさを数え直して再開する（#4652）。再起動をまたぐ追記も既存のサイズから数える。
+/// `ReopenContainerLog`（[`LogSink::reopen`]）で新しいファイルを開き直すと、大きさを数え直して再開する（#4652）。
+/// 再起動をまたぐ追記も既存のサイズから数える。
 pub const CRI_LOG_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 /// 9999-12-31T23:59:59 のエポック秒（4 桁の年に収めるための上限）。
@@ -79,6 +76,8 @@ fn internal(msg: &'static str) -> TraitError {
 }
 
 /// エポックからの経過時間を RFC3339 の UTC（ナノ秒 9 桁固定）に整形する（純関数）。
+///
+/// 外部クレートを使わず日付を計算する。9999 年を超える時刻は 9999-12-31T23:59:59.999999999 に丸める。
 pub fn format_timestamp(since_epoch: Duration) -> [u8; CRI_TIMESTAMP_LEN] {
     let secs = since_epoch.as_secs().min(MAX_EPOCH_SECS);
     let nanos = if since_epoch.as_secs() > MAX_EPOCH_SECS {
@@ -176,7 +175,7 @@ pub fn encode_records(
 }
 
 /// 捕捉側の 1 断片（[`LogSink::append_part`] の `bytes`。LF 抜き）を CRI のレコード列へ符号化して `out` へ追記する
-/// （純関数。containerd v2.1.0 の `redirectLogs` と同じ規則。CRI-2・SUP-7・#4582）。
+/// （純関数。containerd v2.1.0 の `redirectLogs` と同じ規則。CRI-2・SUP-7）。
 ///
 /// [`CRI_LOG_CHUNK_BYTES`] ごとに分け、`end` が `Lf`・`Dropped` のときだけ最後のチャンクを `F`、それ以外
 /// （[`PartEnd::Continued`]・[`PartEnd::Eof`]・将来の変種）は全チャンクを `P` にする。空の `bytes` は `Lf`・`Dropped`
@@ -350,7 +349,7 @@ fn ensure_parent_dir(
 }
 
 /// 排他ロック（`flock(2)`。open file description 単位）を試みる。`WouldBlock` なら短い猶予の中で数回やり直し、
-/// それでも取れなければ `WouldBlock` を返す（`fandhe-container-platform-macos` の `console_log` と同じ方式。MAC-1・#2138）。
+/// それでも取れなければ `WouldBlock` を返す（`fandhe-container-platform-macos` の `console_log` と同じ方式。MAC-1）。
 ///
 /// 猶予の理由: fd を `close` しても、他スレッドの `fork` が複製した fd が子の `exec` で閉じられるまで description が
 /// 生き続け、直前に同じプロセスが解放したロックが一瞬「使用中」に見える（supervisor はコンテナのプロセスを起動する）。
@@ -474,7 +473,7 @@ fn open_verified_dir(parent: &std::path::Path) -> Result<std::fs::File, TraitErr
     use std::os::fd::AsFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    // パスの検査の失敗は `check_dir` のエラーのまま返す（最初の open が従来から拒否していた配置のエラーコードを変えない。
+    // パスの検査の失敗は `check_dir` のエラーのまま返す（最初の open が拒否する配置のエラーコードを変えない。
     // 開き直しの経路は呼び出し側で `FailedPrecondition` に揃える）。
     super::rotating::check_dir(parent)?;
     let euid = crate::control::listener::effective_uid().map_err(|_| unopenable())?;
@@ -838,7 +837,7 @@ impl CriFileSink {
         report_destination_failure(1, code);
     }
 
-    /// 符号化済みのレコード列を上限検査つきで書く（`append`・`append_part` の共通の書き込み口。CRI-2・SUP-4・#4582）。
+    /// 符号化済みのレコード列を上限検査つきで書く（`append`・`append_part` の共通の書き込み口。CRI-2・SUP-4）。
     /// 上限（既存サイズ込み）を超える場合は 1 バイトも書かず、溜めた分だけ書き出して失敗状態に固定し `ResourceExhausted`。
     /// 書き込み失敗は `Internal` で失敗状態に固定する（再書き込みで重複を作らない）。
     fn write_records(&self, records: &[u8]) -> Result<(), TraitError> {
@@ -1232,6 +1231,10 @@ impl CriFileSink {
 }
 
 impl LogSink for CriFileSink {
+    /// 1 行（LF 抜き）を `Lf` で終わる 1 断片として書く（`append_part` と同じ）。
+    ///
+    /// `MAX_LINE_BYTES` を超える分は切り詰めて `F` で書く。LF を含む行は `InvalidArgument` で拒否する（`RotatingFileSink`
+    /// と同じ）。
     fn append(&self, stream: StreamKind, line: &[u8]) -> Result<(), TraitError> {
         // 直接呼び出しでも確保量を抑えるため、確保前に MAX_LINE_BYTES へ切り詰める。
         let line = line.get(..MAX_LINE_BYTES).unwrap_or(line);
@@ -1248,7 +1251,7 @@ impl LogSink for CriFileSink {
         self.append_part(stream, line, whole)
     }
 
-    /// 捕捉リーダーが渡す断片を `P` / `F` で書く（#4582・CRI-2・SUP-7）。LF を含む入力と [`MAX_LINE_BYTES`] を超える入力は
+    /// 捕捉リーダーが渡す断片を `P` / `F` で書く（CRI-2・SUP-7）。LF を含む入力と [`MAX_LINE_BYTES`] を超える入力は
     /// 確保の前に `InvalidArgument` で拒否する（契約違反を黙って欠落させない。文言は固定で入力を含めない。ERR-1）。
     /// 書き込みは 1 断片分（先に書く閉じの `F` を含む）の全部か無しか。
     /// 行頭（`index == 0`）で同じストリームの前の行が `P` のままなら、空の `F` で先に閉じる（`reopen` をまたいでも保つ）。
@@ -1281,7 +1284,7 @@ impl LogSink for CriFileSink {
         // `close_stale` で閉じた後の `Dropped` は、二つ目の空の `F` を書かない。
         let closed_only =
             part.end == PartEnd::Dropped && bytes.is_empty() && !(was_open && !close_stale);
-        // 1 断片に 1 時刻（containerd と同じ）。時刻は捕捉時刻（#4946）。
+        // 1 断片に 1 時刻（containerd と同じ）。時刻は捕捉時刻。
         if !closed_only {
             encode_part_records(stream, bytes, part.end, &at, &mut records);
         }
@@ -1317,25 +1320,28 @@ impl LogSink for CriFileSink {
 
     /// 同じパスを開き直す（kubelet のログ回転後の `ReopenContainerLog`。CRI-2・SUP-7・REPAIR-4・REPAIR-5・#4652）。
     ///
-    /// 親ディレクトリを検査して fd で開き（`open_verified_dir`）、以後はその fd の直下だけを扱う（パスの再解決をしない）。
-    /// 先に新しいファイルを用意し（`openat` の `O_NOFOLLOW`・排他ロック・通常ファイル）、失敗したら状態（`Active` / `Failed`）を
-    /// 変えずに `Err` を返す。親ディレクトリは作らない。まず作らずに開き（既にあれば検証してそのまま使う）、無ければ
-    /// `O_TMPFILE` で名前の無いファイルを作り、ロックと旧 writer の flush を名前の無いまま済ませてから、確定の直前に `linkat` で
-    /// 公開する（`publish_tmpfile`。公開の前の失敗では何も作らない。他者が先に同じ名前を作っていれば既存として開き直す）。
-    /// `O_TMPFILE` に対応しない FS（NFS など）では何も作らずに `FailedPrecondition` で拒否する（#4924）。検証・ロックした fd が
-    /// そのまま新しい writer になり、名前の引き直しはしない。待ちうる処理（開く・作る・ロック・メタデータ・旧 writer の
-    /// flush）はすべて確定の前に済ませ、確定は `gate` の下で期限と世代を再確認してメモリ上で差し替えるだけにする
-    /// （`commit_switch`）。公開した後に確定できなければ自分で作ったファイルを元の名前から外す（`discard_created`）。
-    /// 公開は退避名への `linkat` と `RENAME_NOREPLACE` で行い、`RENAME_NOREPLACE` に対応しない FS でも元の名前に何も出さずに
-    /// 同じ文言で拒否する（公開の後の後始末を、使えると確かめた操作だけで行うため）。旧 writer の flush が
-    /// 失敗したら切り替えず `Err`（旧 writer と未書き込みの行を残し、再試行できる）。総量の上限は新しいファイルの大きさから
-    /// 数え直す。上限到達で止まった状態（`Failed`）からもここで再開し、失敗の記録は差し替えと同じ `Mutex` の下で解除される。
-    ///
-    /// rename 済み（別 inode）なら旧 fd を最後に閉じて旧ロックを外す。rename されていない（同じ inode）なら同一プロセスの
-    /// 別 open file description のロックは衝突するため、旧 writer を残して flush する（残りは変えない）。書き込みと同じ
-    /// `Mutex` で直列化され、行の途中（部分行 `P` の続き）でも呼べる。`Mutex` の待ちは `deadline` まで、ファイルのロックの待ちは
-    /// 最大 250ms（`LOCK_GRACE`）。ファイルの `open` 自体は期限で中断できない（呼び出し元は専用スレッドで実行すること）。
-    /// Linux のみ（`openat`・`linkat`・`renameat2`・`unlinkat` を使う。他の OS は `Unimplemented`）。
+    /// - 手順: 親ディレクトリを検査して fd で開き（`open_verified_dir`）、以後はその fd の直下だけを扱う
+    ///   （パスの再解決をしない）。親は作らない。先に新しいファイルを用意し（`openat` の `O_NOFOLLOW`・
+    ///   排他ロック・通常ファイル）、まず作らずに開き（既にあれば検証して使う）、無ければ `O_TMPFILE` で
+    ///   名前の無いファイルを作り、ロックと旧 writer の flush を名前の無いまま済ませ、確定の直前に
+    ///   退避名への `linkat` と `RENAME_NOREPLACE` で公開する（`publish_tmpfile`）。検証・ロックした fd が
+    ///   そのまま新しい writer になり、名前の引き直しはしない。待ちうる処理（開く・作る・ロック・メタデータ・
+    ///   旧 writer の flush）はすべて確定の前に済ませ、確定は `gate` の下で期限と世代を再確認して
+    ///   メモリ上で差し替えるだけにする（`commit_switch`）。
+    /// - 失敗: 公開の前の失敗では何も作らず、状態（`Active` / `Failed`）を変えずに `Err`。
+    ///   公開した後に確定できなければ、自分で作ったファイルを元の名前から外す（`discard_created`）。
+    ///   他者が先に同じ名前を作っていれば既存として開き直す。`O_TMPFILE` に対応しない FS（NFS など）は
+    ///   何も作らずに `FailedPrecondition` で拒否する（#4924）。`RENAME_NOREPLACE` に対応しない FS でも
+    ///   元の名前に何も出さずに同じ文言で拒否する（公開の後の後始末を、使えると確かめた操作だけで行うため）。
+    ///   旧 writer の flush が失敗したら切り替えず `Err`（旧 writer と未書き込みの行を残し、再試行できる）。
+    /// - 状態: 総量の上限は新しいファイルの大きさから数え直す。上限到達で止まった `Failed` からもここで再開し、
+    ///   失敗の記録は差し替えと同じ `Mutex` の下で解除される。
+    /// - rename 済み（別 inode）なら旧 fd を最後に閉じて旧ロックを外す。同じ inode なら同一プロセスの別 open file
+    ///   description のロックは衝突するため、旧 writer を残して flush する（残りは変えない）。
+    /// - 並行: 書き込みと同じ `Mutex` で直列化され、行の途中（部分行 `P` の続き）でも呼べる。`Mutex` の待ちは
+    ///   `deadline` まで、ファイルのロックの待ちは最大 250ms（`LOCK_GRACE`）。ファイルの `open` 自体は期限で中断できない
+    ///   （呼び出し元は専用スレッドで実行すること）。
+    /// - Linux のみ（`openat`・`linkat`・`renameat2`・`unlinkat` を使う。他の OS は `Unimplemented`）。
     fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
         #[cfg(target_os = "linux")]
         {
@@ -1403,7 +1409,7 @@ impl LogSink for CriFileSink {
     }
 }
 
-/// 2 つの [`LogSink`] の両方へ書く（`@container-logs` と CRI ログの二重書き。CRI-2・SUP-4・#2671）。
+/// 2 つの [`LogSink`] の両方へ書く（`@container-logs` と CRI ログの二重書き。CRI-2・SUP-4）。
 ///
 /// 片方が失敗してもう片方への `append` / `flush` は続ける（呼び出し元の `LineSplitter` は最初の `Err` でストリームの
 /// 以降を読み捨てるため、片方の失敗で既存の `@container-logs` の記録を止めない。SUP-4）。主（`@container-logs`）は最初の
@@ -1586,7 +1592,7 @@ impl LogSink for TeeLogSink {
         outcome_to_legacy(self.flush_outcome())
     }
 
-    /// 断片を両方の出力先へ渡す。上書きしないと既定実装が先頭断片を `append` へ渡し、CRI ログも切り詰めになる（#4582）。
+    /// 断片を両方の出力先へ渡す。上書きしないと既定実装が先頭断片を `append` へ渡し、CRI ログも切り詰めになる。
     /// 主（`RotatingFileSink`）は既定の `append_part` のまま行の終端まで遅延するため、`@container-logs` は切り詰めのまま。
     fn append_part_outcome(
         &self,
@@ -1601,7 +1607,7 @@ impl LogSink for TeeLogSink {
         self.each(|s| s.flush_outcome())
     }
 
-    /// CRI ログ（副）だけを開き直す（`@container-logs` は従来どおり。CRI-2・#4652）。副が `Unimplemented`（CRI ログが無い）や
+    /// CRI ログ（副）だけを開き直す（`@container-logs` は対象外。CRI-2・#4652）。副が `Unimplemented`（CRI ログが無い）や
     /// 失敗のときはそのまま返す。失敗状態の解除は副の sink が差し替えと同じ `Mutex` の下で行う。
     fn reopen(&self, deadline: Instant, gate: ReopenGate<'_>) -> Result<RetiredWriter, TraitError> {
         self.secondary.reopen(deadline, gate)
@@ -1764,7 +1770,7 @@ mod tests {
             good.0.lock().expect("lock").clone(),
             ["stderr y", "stderr z"]
         );
-        // 自分で失敗状態を持たない通常の副は、最初の失敗を Tee が記録し、以後呼ばない（従来どおり）。
+        // 自分で失敗状態を持たない通常の副は、最初の失敗を Tee が記録し、以後呼ばない。
         assert_eq!(bad.0.lock().expect("lock").clone(), ["stderr y"]);
         assert_eq!(tee.failed_codes(), [None, Some(ErrorCode::Internal)]);
 
@@ -2043,7 +2049,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         use std::time::Instant;
 
-        /// 第 2 要素は残骸を消して作った実体（Drop で後始末する。REPAIR-12・#3435）。
+        /// 第 2 要素は残骸を消して作った実体（Drop で後始末する。REPAIR-12）。
         struct Tmp(PathBuf, #[allow(dead_code)] crate::test_root::TestRoot);
 
         impl Tmp {
@@ -2052,7 +2058,7 @@ mod tests {
                 let n = SEQ.fetch_add(1, Ordering::SeqCst);
                 let p = std::env::temp_dir()
                     .join(format!("fc-crilog-{tag}-{}-{n}", std::process::id()));
-                // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（REPAIR-12・#3475）。
+                // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（REPAIR-12）。
                 let root = crate::test_root::test_root_at(p);
                 let p = root.to_path_buf();
                 // check_dir の試験条件として 0750 にする（test_root_at は 0700）。
@@ -2362,7 +2368,7 @@ mod tests {
             (t, path, rotated, sink)
         }
 
-        /// CRI-2・SEC-1・#4652（P0）: 作って検証・ロックした fd が、公開された名前のファイルそのもの（同じ dev / ino）で、
+        /// CRI-2・SEC-1・#4652: 作って検証・ロックした fd が、公開された名前のファイルそのもの（同じ dev / ino）で、
         /// 新しい writer の書き込みがそのパスに現れる（一時名・hard link を経由しないため名前は 1 つだけ）。
         #[cfg(target_os = "linux")]
         #[test]
@@ -2428,7 +2434,7 @@ mod tests {
             assert_eq!(read(&moved.join("0.log.1")).lines().count(), 1);
         }
 
-        /// CRI-2・SUP-7・#4652（G1 の B）: 新しいファイルは名前の無いまま（`O_TMPFILE`）ロックと旧 writer の flush を済ませ、
+        /// CRI-2・SUP-7・#4652: 新しいファイルは名前の無いまま（`O_TMPFILE`）ロックと旧 writer の flush を済ませ、
         /// 名前を付ける直前まで元の名前に現れない。公開の前に失敗すれば（旧 writer の flush の失敗）何も作らない。
         #[cfg(target_os = "linux")]
         #[test]
@@ -2480,7 +2486,7 @@ mod tests {
             assert_eq!(read(&rotated).lines().count(), 1);
         }
 
-        /// CRI-2・SUP-7・#4924（D6）: 公開の `RENAME_NOREPLACE` が使えない FS では、元の名前にも退避名にも何も残さず、
+        /// CRI-2・SUP-7・#4924: 公開の `RENAME_NOREPLACE` が使えない FS では、元の名前にも退避名にも何も残さず、
         /// `O_TMPFILE` 非対応と同じ文言で拒否する（公開した後に外せない道を作らない）。旧 writer は生きている。
         #[cfg(target_os = "linux")]
         #[test]
@@ -2505,7 +2511,7 @@ mod tests {
             assert_eq!(read(&rotated).lines().count(), 1);
         }
 
-        /// CRI-2・SUP-7・#4652（D）: 作る直前に他者が公開先を作っていたら（`EEXIST`）、それを上書きせず既存のファイルとして
+        /// CRI-2・SUP-7・#4652: 作る直前に他者が公開先を作っていたら（`EEXIST`）、それを上書きせず既存のファイルとして
         /// 開き直す（既存の内容 42 バイトは上限の数え直しに入る）。
         #[cfg(target_os = "linux")]
         #[test]
@@ -2681,7 +2687,7 @@ mod tests {
             assert_eq!(read(&rotated).lines().count(), 1);
         }
 
-        /// CRI-2・REPAIR-5・#4652（D7）: 確定の関門の待ちで照合が [`VERIFY_FRESH`] を超えたら確定せず、照合からやり直す。
+        /// CRI-2・REPAIR-5・#4652: 確定の関門の待ちで照合が [`VERIFY_FRESH`] を超えたら確定せず、照合からやり直す。
         /// 関門が毎回遅れれば [`VERIFY_ATTEMPTS`] 回で拒否し、公開したファイルを外して何も残さない。
         #[cfg(target_os = "linux")]
         #[test]
@@ -2745,7 +2751,7 @@ mod tests {
                 .expect("chmod back");
         }
 
-        /// SEC-1・CRI-2・#4652（破壊的変更）: 最初の open も開き直しと同じ祖先の検査を通す。祖先が other に書き込めて
+        /// SEC-1・CRI-2・#4652: 最初の open も開き直しと同じ祖先の検査を通す。祖先が other に書き込めて
         /// sticky でなければ `FailedPrecondition` で拒否し、ファイルを作らない。sticky なら受ける（開き直しと同じ扱い）。
         /// other 書き込み可を使うのは、root で回しても（祖先が root 所有になっても）拒否が成り立つようにするため。
         #[cfg(target_os = "linux")]
@@ -2788,7 +2794,7 @@ mod tests {
             let Err(e) = CriFileSink::open(&path) else {
                 panic!("an other-writable non-sticky ancestor must be rejected");
             };
-            // 直上の祖先が group / other 書き込み可なのは従来から拒否していた配置で、`check_dir` のコードのまま。
+            // 直上の祖先が group / other 書き込み可なのは `check_dir` が拒否する配置で、そのコードのまま。
             assert_eq!(e.code(), ErrorCode::PermissionDenied);
             assert!(names(&gw).is_empty(), "the parent must not be created");
             std::fs::set_permissions(&gw, std::fs::Permissions::from_mode(0o755))
@@ -2826,9 +2832,10 @@ mod tests {
                 .expect("chmod back");
         }
 
-        /// CRI-2・SUP-7・#4652（C）: 確定点（関門）で稼働中でなくなっていたら（終了の割り込みを注入）、新しいファイルを残さず、
-        /// 旧 writer を変えない。確定の関数は呼ばれない。kubelet が失敗の後に回転済みのログを元の名前へ rename で戻すと、
-        /// 回転済みのログは 1 行も欠けず元の名前に残り、旧 writer の追記もそこへ続く。
+        /// CRI-2・SUP-7・#4652: 確定点（関門）で稼働中でなくなっていたら（終了の割り込みを注入）、
+        /// 新しいファイルを残さず、旧 writer を変えない。確定の関数は呼ばれない。kubelet
+        /// が失敗の後に回転済みのログを元の名前へ rename で戻すと、回転済みのログは 1 行も欠けず元の名前に残り、
+        /// 旧 writer の追記もそこへ続く。
         #[cfg(target_os = "linux")]
         #[test]
         fn cri2_4652_reopen_refused_at_commit_keeps_rotated_log_and_does_not_switch() {
@@ -2864,8 +2871,9 @@ mod tests {
             assert_eq!(read(Path::new(path.as_str())).lines().count(), 2);
         }
 
-        /// CRI-2・SEC-1・#4652（P0）: 確定しなかったときの後始末は、自分が作った inode のときだけ消す。名前が他者のファイルに
-        /// 差し替わっていたら、それには触れない（差し替えは確定の直前の名前の照合が先に拒否する）。
+        /// CRI-2・SEC-1・#4652: 確定しなかったときの後始末は、自分が作った inode のときだけ消す。
+        /// 名前が他者のファイルに差し替わっていたら、それには触れない（差し替えは確定の直前の名前の照合が
+        /// 先に拒否する）。
         #[cfg(target_os = "linux")]
         #[test]
         fn cri2_4652_cleanup_does_not_remove_someone_elses_file() {
@@ -2926,7 +2934,8 @@ mod tests {
             assert!(restored.ends_with(" stdout F after\n"), "{restored}");
         }
 
-        /// REPAIR-5・CRI-2・#4652（B）: 待ちうる処理の後の確定点で期限が切れていたら、何も差し替えず作ったファイルも残さない。
+        /// REPAIR-5・CRI-2・#4652: 待ちうる処理の後の確定点で期限が切れていたら、
+        /// 何も差し替えず作ったファイルも残さない。
         #[cfg(target_os = "linux")]
         #[test]
         fn repair5_4652_deadline_expiring_before_commit_leaves_nothing() {
@@ -3028,7 +3037,7 @@ mod tests {
             assert_eq!(read(Path::new(path.as_str())), "");
         }
 
-        /// REPAIR-5・CRI-2・#4652（B）: 期限を過ぎた要求は何も作らず何も差し替えない。書き込みがロックを持つ間は期限で
+        /// REPAIR-5・CRI-2・#4652: 期限を過ぎた要求は何も作らず何も差し替えない。書き込みがロックを持つ間は期限で
         /// 戻り（有限時間）、そのロックが空いた後も新しいファイルは残らない。
         #[cfg(target_os = "linux")]
         #[test]
@@ -3063,7 +3072,7 @@ mod tests {
             assert_eq!(read(Path::new(path.as_str())), "");
         }
 
-        /// CRI-2・#4652（E）: 同じ inode の開き直しで旧 writer の flush が失敗したら成功にせず、上限の残りも変えない
+        /// CRI-2・#4652: 同じ inode の開き直しで旧 writer の flush が失敗したら成功にせず、上限の残りも変えない
         /// （BufWriter に残る未書き込み分を使用量から落として上限を超えさせない）。
         #[cfg(target_os = "linux")]
         #[test]
@@ -3091,7 +3100,7 @@ mod tests {
             assert_eq!(read(Path::new(path.as_str())).lines().count(), 2);
         }
 
-        /// CRI-2・SUP-7・#4652（P1）: 別 inode への切り替えで旧 writer の flush が失敗したら、切り替えず `Err`。作ったファイルは
+        /// CRI-2・SUP-7・#4652: 別 inode への切り替えで旧 writer の flush が失敗したら、切り替えず `Err`。作ったファイルは
         /// 残さず、旧 writer と未書き込みの行を保持して、次の開き直しで 1 行も欠けず移る。
         #[cfg(target_os = "linux")]
         #[test]
@@ -3116,7 +3125,7 @@ mod tests {
             assert!(new.ends_with(" stdout F c\n"), "{new}");
         }
 
-        /// CRI-2・SUP-7・#4652（F）: 開き直しの直後の新しい writer への書き込みの失敗は、失敗状態として記録され
+        /// CRI-2・SUP-7・#4652: 開き直しの直後の新しい writer への書き込みの失敗は、失敗状態として記録され
         /// 構造化ログ 1 行で通知される（取りこぼさない）。再通知はなく、開き直しで解除される。
         #[cfg(target_os = "linux")]
         #[test]
@@ -3239,7 +3248,7 @@ mod tests {
             std::fs::create_dir(&open_dir).expect("dir");
             std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o770))
                 .expect("chmod");
-            // 従来から拒否していた配置は従来のエラーコードのまま（`check_dir` の `PermissionDenied`。#4652）。
+            // `check_dir` が拒否する配置は、そのエラーコード（`PermissionDenied`）のまま（#4652）。
             let Err(e) = CriFileSink::open(&t.log("open/0.log")) else {
                 panic!("group writable");
             };

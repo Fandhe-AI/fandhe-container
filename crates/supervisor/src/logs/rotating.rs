@@ -1,99 +1,52 @@
-//! サイズ上限つき・世代ローテーションのファイル sink（SUP-7・TASK-164.2・#506。関連: ERR-1・REPAIR-3・REPAIR-5）。
+//! サイズ上限つき・世代ローテーションのファイル sink（SUP-7・TASK-164.2。関連: ERR-1・REPAIR-3・REPAIR-5）。
 //!
 //! [`crate::logs::LogCapture`] のリーダースレッド（stdout / stderr の 2 本）から呼ばれる [`LogSink`] のファイル実装。
 //! メモリ保持のスタブ [`crate::logs::MemoryLogSink`] と差し替えて使い、捕捉した行を `<container-id>.log` へ追記し、
 //! 上限を超える前に `<id>.log.1` 〜 `<id>.log.<N-1>` へ世代を送る（新しいほど番号が小さい）。
+//! 各処理の詳細は各関数の doc（`open`・`check_namespace`・`create_active`・`rotate`・`append`・`check_dir` 等）。
 //!
 //! # 契約
 //! - `generations` は現在ログを含む総ファイル数。ディスク使用量の上限は `max_file_bytes × generations`。
 //! - 全ファイルは常に `len <= max_file_bytes`。現在ログは必ず空から始まり、空ファイルには最大レコードが
 //!   収まる（[`MIN_LOG_FILE_BYTES`] 以上を要求する）ので、1 レコードが世代をまたいで分断されることもない。
-//! - 1 レコード = `<stream 名> ` + 行バイト列 + LF。[`LogSink::append`] は行を先に [`MAX_LINE_BYTES`] へ
-//!   切り詰め、記録する範囲に LF を含む行だけを `InvalidArgument` で拒否する（LF 区切りで一意に復元する
-//!   ため。sink は失敗状態にしない）。それ以外の内容は不透明バイト列のまま書き、解釈・エスケープをしない。
-//!   書き込み失敗で失敗状態になった sink のファイルは、末尾レコードが途中で切れていることがある。
+//! - 1 レコード = `<stream 名> ` + 行バイト列 + LF。LF を含む行の拒否と書き込み失敗後の扱いは `append` の doc。
 //! - 同じ ID のログは同時に 1 つの sink だけが開ける。[`RotatingFileSink::open`] は `<id>.log.lock` への排他
-//!   ロック（unix は flock、Windows は LockFileEx 相当。sink の生存中保持し、sink の drop で明示 unlock して閉じる。複製 fd が残っても外れる。#4517）を
-//!   取り、取れなければ（別の sink が使用中）既存ログを動かさず `FailedPrecondition` で拒否する。
+//!   ロック（unix は flock、Windows は LockFileEx 相当。sink の生存中保持し、sink の drop で明示 unlock して閉じる。複製 fd
+//!   が残っても外れる）を取り、取れなければ（別の sink が使用中）既存ログを動かさず `FailedPrecondition` で拒否する。
 //!   ロックファイルは空のままで、sink を閉じただけでは残る。消すのは次の 2 経路だけで、どちらもロックを
-//!   取得した状態で行う（SUP-7・TASK-164 追補・#1469）: (1) [`RotatingFileSink::open`] がロック取得後の検査・
+//!   取得した状態で行う（SUP-7・TASK-164）: (1) [`RotatingFileSink::open`] がロック取得後の検査・
 //!   初期化で失敗したとき（元のエラーを返す）、(2) [`RotatingFileSink::remove_all`]（現在ログ・全世代と
 //!   一括。sink 生存中は `FailedPrecondition` で何も消さない）。ロック競合・ロックパスが通常ファイルでない
 //!   ときの失敗では消さない（他の sink のものであるため）。sink の生存中に外から消してはならない。
-//!   消すと排他が崩れ得るため、取得後にパスの実体を再照合し（unix は dev / inode）、Windows は削除共有なしで
-//!   開く。呼び出し元は CLI の `delete`（`logs::remove_container_logs` 経由。#2446）。
-//! - 1 つの sink は supervisor プロセスにつき 1 回作り、再起動・再捕捉では同じものを使い回す。
-//!   [`RotatingFileSink::open`] は既存の `<id>.log` を開かず世代へ退避してから新規作成するため、
-//!   open するたびに 1 世代を消費する（既存の `<id>.log` が空なら退避せず作り直し、世代を消費しない）。
+//!   消すと排他が崩れ得るため、取得後にパスの実体を再照合し（unix は dev / inode）、Windows は削除共有なしで開く。
+//! - 1 つの sink は supervisor プロセスにつき 1 回作り、再起動・再捕捉では同じものを使い回す
+//!   （`open` は既存の `<id>.log` を世代へ退避するので 1 世代を消費する。既存の `<id>.log` が空なら退避せず作り直し、
+//!   消費しない）。
 //! - sink が使う名前空間は `<id>.log`・`<id>.log.lock`・`<id>.log.<10 進数字>` で、他の ID の名前とは
-//!   重ならない。[`RotatingFileSink::open`] はディレクトリを列挙し、この名前空間のエントリを 1 つでも
-//!   受理できなければ、既存ファイルを動かさず `InvalidArgument` で拒否する（手動整理を求める）。
-//!   受理するのは、通常ファイルで `len <= max_file_bytes` の `<id>.log` と `<id>.log.<n>`
-//!   （`1 <= n < generations`、先頭 0 なし）だけである。したがって世代番号 0・先頭 0 つき・世代数以上の
-//!   番号（世代数を減らした開き直し）・上限超過・ディレクトリ・symlink・ASCII 大文字小文字だけが違う別名
-//!   （大文字小文字非区別 FS では同じファイルを指す）・Unicode の畳み込みで ASCII へ写る文字を含む別名
-//!   （U+212A `K` 等。`fold_for_alias` の 4 文字）は拒否する。これらはローテーションの対象外のまま
-//!   残り、ディスク使用量の上限を破るためである。
-//! - `<id>.log.<n>` が NAME_MAX を超える長さの ID も `InvalidArgument` で拒否する。
-//! - ローテーション・書き込みの失敗は握りつぶさず `Internal` で返し、sink を失敗状態に固定する（fail-closed）。
-//!   以後の `append` は両ストリームとも `Err` になる。エラーメッセージにパス・行内容・errno は含めない（ERR-1）。
-//!
-//! # 安全性
-//! - 現在ログは `create_new`（`O_CREAT|O_EXCL`）でのみ開く。最終要素が symlink でも辿らないため、
-//!   symlink 先への追記を防ぐ。既存ファイルは開かず、rename / remove（symlink を辿らない）だけで動かす。
-//! - 既存のロックファイルは、開く前後の種別が一致する通常ファイルのときだけ使い、読み取りでしか開かない
-//!   （検査後に symlink へ差し替えられても、その先へ書かない）。同一性の照合は unix が dev / inode、Windows は
-//!   reparse point を辿らず開いたうえで、2 回開いたハンドルのボリューム・ファイル ID（`FileIdInfo`。FAT 等の
-//!   未対応 FS は取得失敗で拒否）。読み出し側の入口 [`open_for_read`] も同じ検査を使う。
-//! - `dir` は絶対パスに限る（相対パスは CWD より上の要素を検査できない）。末尾の区切り文字・`.` は要素から
-//!   組み直して除く（`link/` は lstat が symlink を辿り、最終要素の検査をすり抜けるため）。`dir` が symlink・
-//!   非ディレクトリなら拒否し、unix では group / other 書き込み可も拒否する。経路上の親要素の symlink・`..` 要素も
-//!   拒否し（unix は root 所有の symlink のみ許容）、検証後は解決済みパスへ固定する。
-//! - 新規ファイルは unix で 0600。ファイル名は検証済み [`ContainerId`] を小文字のみへ可逆変換（大文字 `X` → `_x`、
-//!   `_` → `__`。大文字小文字非区別 FS での衝突回避。IO-5）した値と固定接尾辞から `Path::join` で組み立てる。
-//!   Windows の予約デバイス名（`con`・`nul`・`com1` 等。拡張子つきでもデバイスとして開かれ得る）で始まる
-//!   名前には、先頭に `_0` を付けて避ける（全 OS で同じ名前にする）。
-//!
-//! # バッファ・フラッシュ制御（TASK-164.3・#507）
-//! - 書き込みは固定 `WRITE_BUFFER_BYTES` のバッファ越しに行う。[`LogSink::append`] の `Ok` は受理を意味し、
-//!   ディスクへの到達は意味しない。読み出し側・リーダーは [`LogSink::flush`]（または drop）で書き出す。
-//! - `size` はバッファ内を含む論理バイト数で、ローテーション判定は論理サイズで行う（ディスク上の長さは常にそれ以下なので
-//!   「全ファイル `len <= max_file_bytes`」「1 レコードが世代をまたがない」は保たれる）。
-//! - ローテーションの順序は固定: 残りバッファを退避前の旧ファイルへ書き切る → `sync_data` → ファイルを閉じる →
-//!   世代の rename → （unix）ディレクトリの fsync → 新ファイル作成。バッファを新ファイルへ持ち越さないため、
-//!   境界で行が欠落・重複・誤配置しない。Windows は開いたファイルを rename できないので、この順序が必須でもある。
-//! - 失敗は fail-closed: 書き込み・flush・ローテーションが失敗した sink は失敗状態に固定し、バッファを捨てて再試行しない
-//!   （再書き込みによる重複を作らない）。そのとき、バッファにあった受理済みの複数レコードが失われ得る。
-//!   例外は世代の rename / remove で、バッファ書き出しとファイル close の後なので再書き込みを伴わず、
-//!   Windows の共有違反（`ERROR_SHARING_VIOLATION`・`ERROR_LOCK_VIOLATION`）に限り有界で再試行する
-//!   （10ms × 最大 4 回。1 回のローテーション全体で共有し、`logs` の最小の待ち上限 100ms を下回る）。
-//!   予算が尽きれば従来どおり失敗状態に固定する。途中まで進んだ世代送りは巻き戻さない（世代に穴が空くだけで
-//!   欠落・重複は生じず、開き直しも受理する）。
-//! - 読み出し側の契約（Windows）: 現在ログ・世代ファイルは削除共有（`FILE_SHARE_DELETE`）つきで開くこと。
-//!   正規の入口は [`open_for_read`]。削除共有なしで開いた読み手が居座ると、rename が再試行のあと失敗し sink は
-//!   失敗状態になる（可用性より fail-closed を優先する）。
-//! - fsync はローテーションで退避する世代と、明示の [`RotatingFileSink::sync`] だけ。現在ログはクラッシュ時に
-//!   最後の `sync` / ローテーション以降の分を失い得る。
+//!   重ならない。受理できないエントリが 1 つでもあれば、`open` は既存ファイルを動かさず `InvalidArgument` で
+//!   拒否する（手動整理を求める。ローテーションの対象外のまま残り、上限を破るため。条件は `check_namespace`）。
+//!   `<id>.log.<n>` が NAME_MAX を超える長さの ID も `InvalidArgument` で拒否する。
+//! - ファイル名は検証済み [`ContainerId`] を `encode_file_stem` で可逆変換した値（IO-5）と固定接尾辞から `Path::join`
+//!   で組み立てる。`dir` は絶対パスに限り、経路上の symlink と group / other 書き込み可を拒否する（`check_dir`）。
+//! - ローテーション・書き込み・flush の失敗は握りつぶさず `Internal` で返し、sink を失敗状態に固定する（fail-closed）。
+//!   バッファは捨てて再試行しない（再書き込みによる重複を作らない）ため、
+//!   バッファにあった受理済みの複数レコードが失われ得る。以後の `append` は両ストリームとも `Err` になる。
+//!   エラーメッセージにパス・行内容・errno は含めない（ERR-1）。例外は世代の rename / remove の Windows の共有違反で、
+//!   再書き込みを伴わないので有界で再試行する（`shift_generations`）。
 //!
 //! # 未実装・制限（REPAIR-3）
 //! - flush ごとの fsync・設定可能な同期ポリシー・タイマーによる定期 flush（短い read を契機とする flush で代替）。
 //!   [`RotatingFileSink::sync`] をコンテナ終了時などに呼ぶ配線も未実装（配線側の責務）。
-//! - 両ストリーム混在での大規模検証（stdout 単独の 100 万行検証は `tests/log_rotation.rs`〔TASK-164.4・#508〕で実装済み）。
-//! - `logs` コマンドの読み出しは [`crate::logs::read_container_log`]（#1543）が [`log_file_paths`] と
-//!   [`open_for_read`] で行う。読み出し側は [`open_for_read`] か同等の「辿らず開く」手段を使うこと。
+//! - 両ストリーム混在での大規模検証（stdout 単独の 100 万行検証は `tests/log_rotation.rs`〔TASK-164.4〕で実装済み）。
 //! - 親ディレクトリ経路の検証後の差し替え（TOCTOU）と所有者（uid）の照合は、core の安全 open へ寄せられない
-//!   ため未対応のまま残す（#1470 の判断）。core の fd 相対 open は `pub(crate)` かつ Linux 限定で、supervisor
+//!   ため未対応のまま残す（#1470）。core の fd 相対 open は `pub(crate)` かつ Linux 限定で、supervisor
 //!   から呼べず、3 OS で動く sink の経路を置き換えられない。公開には OS 非依存の「ディレクトリハンドル相対
 //!   open」を core の公開 API として設計する必要があり（crate 境界の設計変更）、本モジュールの範囲外。
 //!   Windows では権限（ACL）も検査しない。
-//! - 名前空間の別名検査は、ASCII の大文字小文字と、Unicode の畳み込みで ASCII へ写る 4 文字（`fold_for_alias`）を
-//!   見る。それ以外の FS 固有の畳み込みで名前空間に入る別名は、sink が作る名前が ASCII のみであるため生じない。
 //! - Windows の rename 再試行の対象外: 移動先が削除共有なしで開かれている場合などに `ERROR_ACCESS_DENIED` が
 //!   返るなら再試行せず失敗状態になる（恒久エラーとの区別がつかないため。実機の CI 結果で要判断）。
-//! - Windows のロックファイル削除は、自分のハンドルを閉じてから消すため、その間に別の sink が開くと
-//!   削除が失敗してロックファイルが残る（排他は保たれる）。
 //! - `dir`（状態ルート配下のどこか）の決定は配線側の責務で、本モジュールは決めない。コンテナのログは
-//!   `<root>/@container-logs`、supervisor 自身の構造化ログは `<root>/@supervisor-logs`（`supervisor_log` モジュール。#2067）。
+//!   `<root>/@container-logs`、supervisor 自身の構造化ログは `<root>/@supervisor-logs`（`supervisor_log` モジュール）。
 //! - platform-macos のコンソールログ回転（`crates/platform-macos/src/console_log.rs`）は同じ値と番号規則の別実装で、
 //!   コードは共有しない（#2172・REPAIR-1。理由と再評価条件は `docs/design/rotating-log-sharing.md`）。
 
@@ -203,9 +156,9 @@ struct Inner {
 /// ファイルへ追記し、上限超過の前に世代を送る [`LogSink`]。
 pub struct RotatingFileSink {
     /// 同一 ID の同時使用を排他するロックファイル（生存中保持。drop で明示 unlock して閉じる。fork 子・spawn の
-    /// 複製 fd が残っても外れる。SUP-7・OCI-5・REPAIR-5・#4517）。
+    /// 複製 fd が残っても外れる。SUP-7・OCI-5・REPAIR-5）。
     /// `Option` なのは、`open` が取得後の検査で失敗したときに取り出してロックファイルを消すため
-    /// （TASK-164 追補・#1469）。`open` が成功して返した sink では常に `Some`。
+    /// （TASK-164 追補）。`open` が成功して返した sink では常に `Some`。
     lock: Option<ExplicitUnlockFile>,
     dir: PathBuf,
     base: String,
@@ -274,7 +227,7 @@ fn is_reserved_device_name(s: &str) -> bool {
     }
 }
 
-/// [`encode_file_stem`] の逆変換。ファイル名の stem から ID の文字列を復元する（#2760・SUP-7・CRI-2）。
+/// [`encode_file_stem`] の逆変換。ファイル名の stem から ID の文字列を復元する（SUP-7・CRI-2）。
 ///
 /// 起動時の走査（[`list_stale_log_ids`]）が、ディレクトリ内の名前から「どの ID のログか」を求めるために使う。
 /// 復元した文字列を `encode_file_stem` で符号化し直して元の stem と一致すること、`ContainerId` として妥当なことを
@@ -328,7 +281,8 @@ pub(crate) struct StaleLogScan {
     pub(crate) truncated: bool,
 }
 
-/// コンテナログのディレクトリ内の名前を走査し、ログを持つ ID を列挙する（起動時の残りログの走査用。#2760・SUP-7・CRI-2）。
+/// コンテナログのディレクトリ内の名前を走査し、ログを持つ ID を列挙する（起動時の残りログの走査用。
+/// SUP-7・CRI-2）。
 ///
 /// 列挙だけで、何も消さない（削除は ID ごとに既存の `remove_all_quiet_guarded` が、ロックと名前空間の検査の下で行う）。
 /// `dir` は [`check_dir`] を通す（祖先の symlink・他者書き込み可を拒否）。エントリ数は [`MAX_SCAN_ENTRIES`] で、
@@ -398,7 +352,7 @@ fn internal(msg: &'static str) -> TraitError {
 }
 
 impl RotatingFileSink {
-    /// 試験用: ログロックと同じ OFD を指す複製 fd（fork した子が持つ fd の代役。#4517）。
+    /// 試験用: ログロックと同じ OFD を指す複製 fd（fork した子が持つ fd の代役）。
     #[cfg(all(test, unix))]
     fn lock_file_clone_for_test(&self) -> File {
         self.lock
@@ -411,7 +365,7 @@ impl RotatingFileSink {
     ///
     /// `dir` は絶対パスで指す既存のディレクトリで、symlink でなく（unix では）group / other 書き込み不可で
     /// あること。既存の `<id>.log` は開かず、世代へ退避してから新規作成する（symlink 先への追記を防ぐ）。
-    /// 名前空間（モジュール doc「契約」）に受理できないエントリがあれば、既存ファイルを動かさず拒否する。
+    /// 名前空間（`check_namespace`）に受理できないエントリがあれば、既存ファイルを動かさず拒否する。
     pub fn open(dir: &Path, id: &ContainerId, config: RotationConfig) -> Result<Self, TraitError> {
         let dir = check_dir(dir)?;
         // `<id>.log.<n>` の最長名が NAME_MAX を超えると open / 初回ローテーションが失敗して
@@ -447,7 +401,7 @@ impl RotatingFileSink {
         };
         // ロック取得後の検査・初期化に失敗したら、ロックファイルを残さず元のエラーを返す
         // （排他ロック保持中なので消しても他の sink と競合しない。掃除の失敗は握って元のエラーを優先する。
-        // SUP-7・TASK-164 追補・#1469）。
+        // SUP-7・TASK-164 追補）。
         if let Err(e) = sink.initialize() {
             if let Some(lock) = sink.lock.take() {
                 let _ = remove_lock_file(lock, &lock_path(&sink.dir, &sink.base), &sink.dir);
@@ -482,7 +436,7 @@ impl RotatingFileSink {
     }
 
     /// コンテナ削除時に、この ID の現在ログ・全世代・ロックファイルをまとめて消す
-    /// （SUP-7・TASK-164 追補・#1469。CLI の `delete` が `logs::remove_container_logs` 経由で呼ぶ・#2446）。
+    /// （SUP-7・TASK-164 追補。CLI の `delete` が `logs::remove_container_logs` 経由で呼ぶ）。
     ///
     /// 同じ ID の sink が生存中なら、ロックを取れず `FailedPrecondition` で拒否し、何も消さない。
     /// `RotationConfig` は受け取らず、設定世代数を超える番号の世代も消す。名前空間に受理できない
@@ -512,7 +466,7 @@ impl RotatingFileSink {
     }
 
     /// [`Self::remove_all`] と同じ削除を、stderr へ何も書かずに行う（CLI の stderr 契約を破らない呼び出し側用。
-    /// supervisor ログの後始末。#2067・REPAIR-4・ERR-2）。
+    /// supervisor ログの後始末。REPAIR-4・ERR-2）。
     pub(crate) fn remove_all_quiet(
         dir: &Path,
         id: &ContainerId,
@@ -520,7 +474,7 @@ impl RotatingFileSink {
         Self::remove_all_inner(dir, id, &|| true).1
     }
 
-    /// [`Self::remove_all_quiet`] に、ロック取得後・削除前の確認 `guard` を足したもの（#2446・SUP-7）。
+    /// [`Self::remove_all_quiet`] に、ロック取得後・削除前の確認 `guard` を足したもの（SUP-7）。
     ///
     /// `guard` が `false` を返したら何も消さず（0 件で成功する。ロックファイルだけ掃除する）、削除を見送る。
     /// 呼び出し側は「同じ ID が再作成されていない」ことをここで確かめる。確認はロック保持中に行うため、
@@ -586,6 +540,8 @@ impl RotatingFileSink {
 
     /// バッファを書き出し、現在ログの内容を `sync_data` で永続化する（コンテナ終了時など、末尾行を確実に残したい
     /// 呼び出し側向け。TASK-164.3）。失敗すると sink は失敗状態に固定される。失敗状態では `Internal`。
+    /// fsync はローテーションで退避する世代と本関数だけで、現在ログはクラッシュ時に最後の `sync` /
+    /// ローテーション以降の分を失い得る。
     pub fn sync(&self) -> Result<(), TraitError> {
         let mut g = self.lock()?;
         let State::Active { writer, .. } = &mut g.state else {
@@ -599,8 +555,12 @@ impl RotatingFileSink {
         Err(internal("log sync failed"))
     }
 
-    /// 旧ファイルを書き切って退避し、新しい現在ログを作る（ローテーションの順序はモジュール doc 参照）。
-    /// 失敗時の呼び出し側は state を失敗状態にしたままにする。
+    /// 旧ファイルを書き切って退避し、新しい現在ログを作る。
+    ///
+    /// 順序は固定: 残りバッファを退避前の旧ファイルへ書き切る → `sync_data` → ファイルを閉じる → 世代の rename →
+    /// （unix）ディレクトリの fsync → 新ファイル作成。バッファを新ファイルへ持ち越さないため、
+    /// 境界で行が欠落・重複・誤配置しない。Windows は開いたファイルを rename できないので、
+    /// この順序が必須でもある。失敗時の呼び出し側は state を失敗状態にしたままにする。
     fn rotate(&self, writer: BufWriter<File>) -> Result<BufWriter<File>, TraitError> {
         let file = match writer.into_inner() {
             Ok(f) => f,
@@ -642,6 +602,7 @@ impl RotatingFileSink {
     /// バッファは書き切り済み・ファイルは close 済みなので、再試行はレコードを再書き込みせず重複を生まない。
     /// 予算（[`RenameRetry`]）は世代数によらず 1 回のローテーション全体で共有する。尽きた場合・一過性でない
     /// 失敗は `Internal` で返し、呼び出し側は sink を失敗状態にする（fail-closed）。
+    /// 途中まで進んだ世代送りは巻き戻さない（世代に穴が空くだけで欠落・重複は生じず、開き直しも受理する）。
     fn shift_generations(&self) -> Result<(), TraitError> {
         let fail = || internal("log rotation failed");
         let mut sleeps_left = self.retry.max_sleeps;
@@ -716,6 +677,10 @@ impl RotatingFileSink {
         })
     }
 
+    /// 現在ログ（世代 0）を新規作成する（unix は 0600）。
+    ///
+    /// `create_new`（`O_CREAT|O_EXCL`）でのみ開く。最終要素が symlink でも辿らないため、symlink 先への追記を防ぐ。
+    /// 既存ファイルは開かず、rename / remove（symlink を辿らない）だけで動かす。
     fn create_active(&self) -> Result<File, TraitError> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -787,9 +752,9 @@ fn acquire_lock(dir: &Path, base: &str) -> Result<ExplicitUnlockFile, TraitError
 
 /// [`acquire_lock`] の本体。再試行方針 `retry` と、再試行の待ち `sleep` を差し込めるようにしたもの。
 ///
-/// 本番は [`acquire_lock`] が [`LOCK_RETRY`] と実時間の sleep を渡す（待ちの総量は従来どおり有界。REPAIR-5）。
+/// 本番は [`acquire_lock`] が [`LOCK_RETRY`] と実時間の sleep を渡す（待ちの総量は有界。REPAIR-5）。
 /// 注入口は、共有ロックの解放を「1 回目の `WouldBlock` の直後」に同期させて試験を実時間の競争に
-/// 依存させないために設けた（macOS の間欠失敗の是正。#2911・CLI-1・SUP-7・REPAIR-12）。
+/// 依存させないために設けた（macOS の間欠失敗の是正。CLI-1・SUP-7・REPAIR-12）。
 fn acquire_lock_with(
     dir: &Path,
     base: &str,
@@ -824,7 +789,7 @@ fn acquire_lock_with(
         })?,
     };
     // 読み手の稼働検査（[`sink_is_active`]）が一瞬だけ共有ロックを持つことがあるため、`WouldBlock` は
-    // 有界で再試行して吸収する（合計 40ms 程度。REPAIR-5）。本物の sink が使用中なら、尽きたあと従来どおり拒否する。
+    // 有界で再試行して吸収する（合計 40ms 程度。REPAIR-5）。本物の sink が使用中なら、尽きたあと拒否する。
     let mut sleeps_left = retry.max_sleeps;
     let locked = loop {
         match file.try_lock() {
@@ -839,8 +804,8 @@ fn acquire_lock_with(
         Ok(()) => {
             // ロックを取れた実体が、いまのパスの実体と同じであることを確かめる（unix）。別の掃除が
             // 取得の前後でロックファイルを消し、別の sink が作り直していた場合、孤立した inode の
-            // ロックを持っても排他にならない（TASK-164 追補・#1469）。
-            // 取得直後に包む。検査が失敗しても drop が明示 unlock する（#4517）。
+            // ロックを持っても排他にならない（TASK-164 追補）。
+            // 取得直後に包む。検査が失敗しても drop が明示 unlock する。
             let lock = ExplicitUnlockFile::new(file);
             let held = lock
                 .as_file()
@@ -1038,13 +1003,13 @@ pub(super) const O_NOFOLLOW: i32 = 0x100;
 ))]
 pub(super) const O_NOFOLLOW: i32 = 0;
 
-/// ログ読み取り open の `custom_flags`（非ブロッキング・symlink 非追従・`O_NOCTTY`。SUP-14・#2426）。
+/// ログ読み取り open の `custom_flags`（非ブロッキング・symlink 非追従・`O_NOCTTY`。SUP-14）。
 #[cfg(unix)]
 pub(crate) const LOG_READ_FLAGS: i32 = crate::container_options::env::O_NONBLOCK
     | O_NOFOLLOW
     | crate::container_options::env::O_NOCTTY;
 
-/// symlink 非追従の `open` フラグ(`O_NOFOLLOW`。起動オプション文書の新規作成が使う。#2713)。
+/// symlink 非追従の `open` フラグ(`O_NOFOLLOW`。起動オプション文書の新規作成が使う)。
 #[cfg(target_os = "linux")]
 pub(crate) const NOFOLLOW_FLAG: i32 = O_NOFOLLOW;
 
@@ -1106,15 +1071,15 @@ const READ_SHARE_MODE: u32 = 0x1 | 0x2 | 0x4;
 /// symlink / reparse point を辿らず通常ファイルだけを読み取りで開く。Windows では削除共有つき
 /// （`FILE_SHARE_DELETE`）で開くため、読み手が開いたままでも sink の rename を妨げない。読み出し側が独自に
 /// 削除共有なしで開くと、sink の世代 rename が有界の再試行（`RenameRetry`）のあと失敗し、sink は失敗状態に
-/// 固定される。呼び出し元は [`crate::logs::read_container_log`]（`logs` コマンド。#1543）。
-/// 種別違反は `InvalidArgument`、存在しなければ `NotFound`。
+/// 固定される（可用性より fail-closed を優先する）。呼び出し元は [`crate::logs::read_container_log`]（`logs` コマンド）。
+/// 読み出し側はこれか同等の「辿らず開く」手段を使うこと。種別違反は `InvalidArgument`、存在しなければ `NotFound`。
 pub fn open_for_read(path: &Path) -> Result<File, TraitError> {
     open_existing_regular_read(path, false)
 }
 
 /// Windows でロックファイルを開くときの共有モード（`FILE_SHARE_READ | FILE_SHARE_WRITE`）。
 /// `FILE_SHARE_DELETE` を含めないので、誰かが開いている間は他者による削除が共有違反で失敗する
-/// （TASK-164 追補・#1469。Windows には stable std で使える dev / inode 照合が無いための代替）。
+/// （TASK-164 追補。Windows には stable std で使える dev / inode 照合が無いための代替）。
 #[cfg(windows)]
 const WINDOWS_SHARE_NO_DELETE: u32 = 0x1 | 0x2;
 
@@ -1310,7 +1275,7 @@ impl RemovedLogs {
     /// guard が偽で何も消さずに成功した（同じ ID が再作成済みで、新しいインスタンスのログとして残した）とき `true`。
     ///
     /// ファイルが無くて 0 件だった成功とは区別される。呼び出し側は `CleanupOutcome::Superseded` へ写す
-    /// （SUP-7・REPAIR-4・#3143）。
+    /// （SUP-7・REPAIR-4）。
     pub fn guard_declined(&self) -> bool {
         self.guard_declined
     }
@@ -1340,10 +1305,10 @@ fn remove_log_files(dir: &Path, base: &str) -> (u32, Result<(), TraitError>) {
 }
 
 /// この ID のログファイルのパスを古い順（世代番号の大きい順 → 現在ログ）に列挙する。
-/// ロックファイル・他 ID・無関係なファイルは含めない（`logs` 読み出し側が使う契約。SUP-7・TASK-164 追補・#1469）。
+/// ロックファイル・他 ID・無関係なファイルは含めない（`logs` 読み出し側が使う契約。SUP-7・TASK-164 追補）。
 ///
 /// ロックは取らない（sink の生存中も呼べる）。ローテーションと並行すると、列挙後に世代の名前がずれ得る
-/// （読み出し側の責務。[`crate::logs::read_container_log`] が再確認でやり直す。#1543）。名前空間に受理できない名前・
+/// （読み出し側の責務。[`crate::logs::read_container_log`] が再確認でやり直す）。名前空間に受理できない名前・
 /// ディレクトリ・symlink があれば `InvalidArgument`（読み出し側が symlink を辿らない入口）。
 pub fn log_file_paths(dir: &Path, id: &ContainerId) -> Result<Vec<PathBuf>, TraitError> {
     let dir = check_dir(dir)?;
@@ -1418,6 +1383,14 @@ pub(super) fn check_dir(dir: &Path) -> Result<PathBuf, TraitError> {
 }
 
 impl LogSink for RotatingFileSink {
+    /// 1 行を 1 レコードとして追記する（TASK-164.3）。`Ok` は受理を意味し、ディスクへの到達は意味しない（`flush`・drop
+    /// で書き出す）。
+    ///
+    /// 行を先に `MAX_LINE_BYTES` へ切り詰め、記録する範囲に LF を含む行だけを `InvalidArgument` で拒否する
+    /// （LF 区切りで一意に復元するため。sink は失敗状態にしない）。それ以外の内容は不透明バイト列のまま書き、
+    /// 解釈・エスケープをしない。ローテーション判定は、バッファ内を含む論理サイズで行う（ディスク上の長さは
+    /// 常にそれ以下なので、全ファイル `len <= max_file_bytes` と「1 レコードが世代をまたがない」は保たれる）。
+    /// 書き込み失敗で失敗状態になった sink のファイルは、末尾レコードが途中で切れていることがある。
     fn append(&self, stream: StreamKind, line: &[u8]) -> Result<(), TraitError> {
         // 直接呼び出しでも確保量を抑えるため、確保前に MAX_LINE_BYTES へ切り詰める。
         let line = line.get(..MAX_LINE_BYTES).unwrap_or(line);

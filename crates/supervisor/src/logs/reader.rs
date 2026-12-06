@@ -1,4 +1,4 @@
-//! コンテナログの読み出しの正規入口（`logs` コマンドの本体。CLI-1・SUP-7・TASK-79 追補・#1543。関連: REPAIR-1・REPAIR-5）。
+//! コンテナログの読み出しの正規入口（`logs` コマンドの本体。CLI-1・SUP-7・TASK-79。関連: REPAIR-1・REPAIR-5）。
 //!
 //! CLI の `logs <id>` が `<state_root>/@container-logs`（[`super::container_log_dir`]）と [`super::container_log_rotation_config`]
 //! を渡して [`read_container_log`] を呼ぶ。書き手は [`super::RotatingFileSink`]（supervisor の bin が開く）で、
@@ -14,51 +14,27 @@
 //!   直接出すと解釈され得る。表示用のエスケープは `--escape`（下記）。
 //! - 出力先への書き込みが詰まれば `cat` と同じく書き先次第で待つ（本関数は出力先にタイムアウトを持たない）。
 //!
-//! # ローテーションとの競合（REPAIR-5）
-//! 1 回の試行は「一覧 → 古い順に全部 open（`fstat` で dev / ino / len を記録）→ 各パスと一覧を再確認」で、
-//! 再確認が一致したときだけ成立とする。ずれたら全 fd を閉じて最大 [`MAX_SNAPSHOT_ATTEMPTS`] 回やり直し、
-//! 尽きれば `Unavailable` を返す。成立後は握った fd から記録した `len` だけを固定バッファで流す（rename / unlink
-//! されても fd の中身は変わらないため、抜けも重複も出さない。`len` 以降の追記は今回は出さない）。
-//!
-//! # 上限
-//! 読む合計は `max_file_bytes × (generations + 1)`、ファイル数は `generations + 1` まで（ローテーション中に 1 世代
-//! 増える余裕）。超えたら 1 バイトも出さず `FailedPrecondition` で失敗する（黙って切り詰めない）。
-//! メモリは固定 8 KiB のバッファ 1 本。FIFO への差し替えは `open_for_read`（`O_NONBLOCK | O_NOFOLLOW` と種別照合）で止まらない。
+//! # ローテーションとの競合・上限（REPAIR-5）
+//! 一貫したスナップショット（`open_consistent`。入れ替わりは最大 [`MAX_SNAPSHOT_ATTEMPTS`] 回やり直し、尽きれば
+//! `Unavailable`）を取り、握った fd から記録した `len` だけを流すため、rename / unlink されても抜けも重複も出さない。
+//! 読む合計は `max_file_bytes × (generations + 1)`、ファイル数は `generations + 1` まで（ローテーション中に 1
+//! 世代増える余裕）。超えたら 1 バイトも出さず `FailedPrecondition` で失敗する（黙って切り詰めない）。
 //!
 //! # オプション指定の読み出し（`--tail` / `--stream` / `--escape` / `--follow`。CLI-1・SUP-7）
 //! [`read_container_log_with`] が [`LogReadOptions`] を受ける。どれかを指定すると、出力はバイト単位のコピーではなく
 //! レコード単位（`record` モジュール）になり、レコードの検証（タグが `stdout ` / `stderr ` であること・1 行が
 //! `MAX_LINE_BYTES` 以下であること）を行う。破損は `Internal`（固定文言）で、検証をしないのはオプションなしの経路だけ。
-//! - `--stream`: 対象のタグのレコードだけを、タグを残して出す。CLI の stderr は 1 行 JSON のエラー契約（ERR-1・ERR-2）の
-//!   ため、コンテナの stderr を CLI の stderr へ流す方式は採らない。
-//! - `--tail N`: 絞り込みの後の末尾 N レコード。スナップショットで開いた fd を 2 回読む（1 回目はタグだけ見て対象の総数 M を
-//!   数え、2 回目は先頭 `M - N` 件を読み飛ばして出す）ので、メモリは N に依らず固定。読む量は上限の 2 倍以内。
-//! - `--escape`: `cat -v` と同じ表でレコード本体だけを変換する（信頼できないコンテナの出力による端末制御の対策。
-//!   既定は加工しない。docker / kubectl と同じ）。
-//! - `--follow`: スナップショットを出した後、[`FOLLOW_POLL_INTERVAL`] ごとのポーリングで現在ログの追記を出す。
-//!   完全な行（LF まで）だけを出す。現在ログの dev / ino が変わったら（ローテーション）、保持中の fd を EOF まで出し切り、
-//!   一覧からそれより新しい世代を古い順に全部出し、新しい現在ログを先頭から追う（欠落・重複なし）。fd を保持している間は
-//!   inode が解放されないので、ino の再利用で誤って一致することはない。保持中のファイルが一覧から消えるほど速く
-//!   ローテーションされたら、黙って飛ばさず `Unavailable`（[`FOLLOW_OUTRAN_MESSAGE`]）で失敗する。`delete` でログが消えたら
-//!   出し切って成功で終わる。終わりは次のいずれか。
-//!   - コンテナの停止: 書き手（sink）がいない（`<id>.log.lock` を誰も保持していない）**かつ** 呼び出し側の probe
-//!     （[`ContainerActivity`]）が `Running` でないとき、残りを出し切って成功で終わる（Docker 互換）。状態の `Stopped` の記録は
-//!     supervisor の最終 flush より先に書かれるため、状態だけでは末尾を取りこぼす。sink の drop（最終 flush）の後でロックが
-//!     解放されるので、ロック解放を終了条件に含める。restart ポリシーの再 launch の間も sink は保持されるので追従は続く。
-//!     probe が `Unknown`（状態ストアの一時的な読み取り失敗）なら続ける（早く終えると取りこぼし、失敗にすると長い追従が
-//!     一時的な競合で中断するため。期限が上限を担う。REPAIR-5）。supervisor がクラッシュして記録が stale な `Running` のまま
-//!     残る場合は期限まで続く（復旧はクラッシュ復旧の GC の担当）。ロックの検査はポーリングのたびに行い、状態の probe は
-//!     ロックが解放されたときだけ呼ぶ（状態ストアの `@lock` との競合を減らす。#2229）。
-//!   - [`FollowOptions`] の期限（上限 [`MAX_FOLLOW_DURATION`]。超えたら残りを出し切って成功。REPAIR-5）。
-//!   - 呼び出し側プロセスへのシグナル（CLI の `signals` が転送後に既定動作で終了する）。
-//!   - 取り消しの旗（[`read_container_log_with_cancel`]。plugin-cri の attach が追従スレッドを止める。次のポーリングの前に、
-//!     残りを出さずに成功で戻る。#3763）。終わり方は [`LogReadReport::follow_end`]（[`FollowEnd`]）で分かる。
+//! 各オプションの意味は `LogReadOptions` の `with_*` の doc。`--follow` の終わりは次のいずれか（[`LogReadReport::follow_end`]・
+//! [`FollowEnd`] で分かる）。
+//! - コンテナの停止: 書き手（sink）がいない（`<id>.log.lock` を誰も保持していない）**かつ** 呼び出し側の probe
+//!   （[`ContainerActivity`]）が `Running` でも `Unknown` でもないとき、残りを出し切って成功で終わる（Docker 互換。理由は
+//!   `ContainerActivity` の doc）。
+//! - [`FollowOptions`] の期限（上限 [`MAX_FOLLOW_DURATION`]。超えたら残りを出し切って成功。REPAIR-5）。
+//! - 呼び出し側プロセスへのシグナル（CLI の `signals` が転送後に既定動作で終了する）。
+//! - 取り消しの旗（[`read_container_log_with_cancel`]。plugin-cri の attach が追従スレッドを止める。次のポーリングの前に、
+//!   残りを出さずに成功で戻る）。
 //!
-//! # 追従の遅延の上限と世代数 1（CLI-1・SUP-7・#2605）
-//! LF で終わる行が `--follow` に現れるまでの遅延は、捕捉リーダーが読んで flush した時点から最大で 1 ポーリング間隔
-//! （[`FOLLOW_POLL_INTERVAL`] = 200 ms）と読み出しの時間である。捕捉リーダーは read のたびに sink を flush するため、
-//! 書き手側にタイマーによる滞留は無い。LF の来ていない行は、LF・EOF・`MAX_LINE_BYTES`（64 KiB）の上限のどれかまで出ない。
-//! inotify / kqueue による短縮は、`unsafe`・`sys` の宣言を増やさず 3 OS で同じ挙動にするため行わない。
+//! # 世代数 1 の追従（CLI-1・SUP-7）
 //! 世代数 1 の設定では、追従を `Unavailable` で拒否する。照合する一つ前の世代が無く、ポーリングの間の複数回のローテーションで
 //! 読めない現在ログが生じても検出できず（黙って欠落させるのは不可）、ローテーションの隙間とログの削除も区別できないため。
 //! 本番の設定は固定の 3 世代（`container_log_rotation_config`）で利用者が世代数を設定する手段は無く、世代数 1 には到達しない。
@@ -99,6 +75,15 @@ pub const MAX_FOLLOW_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 /// `--follow` の継続判定で呼び出し側が答えるコンテナの稼働状態（状態ストアの記録の読み取り結果。CLI-1・SUP-7）。
 ///
 /// 真偽値にしないのは、読み取り失敗（`Unknown`）を「止まった」と取り違えて末尾を取りこぼさないため。
+///
+/// 追従の終了は、書き手（sink）がいない**かつ** `NotRunning` のとき。状態の `Stopped` の記録は supervisor の最終 flush より
+/// 先に書かれるため、状態だけでは末尾を取りこぼす。sink の drop（最終 flush）の後でロックが解放されるので、
+/// ロック解放を終了条件に含める。restart ポリシーの再 launch の間も sink は保持されるので追従は続く。
+/// `Unknown`（状態ストアの一時的な読み取り失敗）なら続ける（早く終えると取りこぼし、
+/// 失敗にすると長い追従が一時的な競合で中断するため。期限が上限を担う。REPAIR-5）。supervisor
+/// がクラッシュして記録が stale な `Running` のまま残る場合は期限まで続く（復旧はクラッシュ復旧の GC の担当）。
+/// ロックの検査はポーリングのたびに行い、状態の probe はロックが解放されたときだけ呼ぶ（状態ストアの `@lock`
+/// との競合を減らす）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerActivity {
     /// 記録が `Running`。追従を続ける。
@@ -110,6 +95,12 @@ pub enum ContainerActivity {
 }
 
 /// `--follow` のポーリング間隔の既定。
+///
+/// LF で終わる行が `--follow` に現れるまでの遅延は、捕捉リーダーが読んで flush した時点から最大で 1 ポーリング間隔
+/// （200 ms）と読み出しの時間である。捕捉リーダーは read のたびに sink を flush するため、
+/// 書き手側にタイマーによる滞留は無い。LF の来ていない行は、LF・EOF・`MAX_LINE_BYTES`（64 KiB）
+/// の上限のどれかまで出ない。inotify / kqueue による短縮は、`unsafe`・`sys` の宣言を増やさず 3 OS
+/// で同じ挙動にするため行わない。
 pub const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// `--follow` のポーリング間隔に指定できる範囲（上端。下端は 1 ms）。
@@ -126,7 +117,7 @@ pub struct LogReadReport {
     follow_end: Option<FollowEnd>,
 }
 
-/// `--follow` の終わり方（呼び出し側が「コンテナの終了」と「期限・取り消し」を分けるため。CRI-6・SUP-7・#3763）。
+/// `--follow` の終わり方（呼び出し側が「コンテナの終了」と「期限・取り消し」を分けるため。CRI-6・SUP-7）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowEnd {
     /// 書き手がいなくなり、状態も `Running` でない（コンテナの停止）。
@@ -250,24 +241,36 @@ pub struct LogReadOptions {
 
 impl LogReadOptions {
     /// 絞り込みの後の末尾 N レコードだけを出す。
+    ///
+    /// スナップショットで開いた fd を 2 回読む（1 回目はタグだけ見て対象の総数 M を数え、2 回目は先頭 `M - N` 件を
+    /// 読み飛ばして出す）ので、メモリは N に依らず固定。読む量は上限の 2 倍以内。
     pub fn with_tail(mut self, tail: TailCount) -> Self {
         self.tail = Some(tail);
         self
     }
 
-    /// 指定のストリームのレコードだけを出す。
+    /// 指定のストリームのレコードだけを、タグを残して出す。
+    ///
+    /// CLI の stderr は 1 行 JSON のエラー契約（ERR-1・ERR-2）のため、コンテナの stderr を CLI の stderr
+    /// へ流す方式は採らない。
     pub fn with_stream(mut self, stream: StreamKind) -> Self {
         self.stream = Some(stream);
         self
     }
 
-    /// レコード本体の制御文字を `cat -v` と同じ表で表示用に変換する。
+    /// レコード本体の制御文字を `cat -v` と同じ表で表示用に変換する（レコード本体だけを変換する）。
+    ///
+    /// 信頼できないコンテナの出力による端末制御の対策。既定は加工しない（docker / kubectl と同じ）。
     pub fn with_escape(mut self, escape: bool) -> Self {
         self.escape = escape;
         self
     }
 
     /// 出し終えた後も現在ログの追記を期限まで追う。
+    ///
+    /// スナップショットを出した後、[`FOLLOW_POLL_INTERVAL`] ごとのポーリングで現在ログの追記を、完全な行（LF まで）
+    /// だけ出す。ローテーションの追い方（欠落・重複なし。追い越されたら
+    /// `Unavailable`〔[`FOLLOW_OUTRAN_MESSAGE`]〕・`delete` でログが消えたら出し切って成功）は `follow` モジュールの doc。
     pub fn with_follow(mut self, follow: FollowOptions) -> Self {
         self.follow = Some(follow);
         self
@@ -341,7 +344,7 @@ pub fn read_container_log_with(
     read_container_log_with_cancel(dir, id, config, options, out, activity, &|| false)
 }
 
-/// 追従の呼び出し側フック（plugin-cri の attach が使う。CRI-6・SUP-7・REPAIR-5・#3763）。
+/// 追従の呼び出し側フック（plugin-cri の attach が使う。CRI-6・SUP-7・REPAIR-5）。
 #[derive(Clone, Copy)]
 pub struct FollowHooks<'a> {
     /// ポーリングのたびに呼ばれ、`true` を返すと残りを出さずに成功で戻る（[`FollowEnd::Cancelled`]）。
@@ -581,6 +584,9 @@ mod imp {
 
     /// 一貫したスナップショット（古い順）を作る。ディレクトリが無ければ空。入れ替わりは最大
     /// [`MAX_SNAPSHOT_ATTEMPTS`] 回やり直し、尽きれば `Unavailable`（REPAIR-5）。
+    ///
+    /// 1 回の試行は「一覧 → 古い順に全部 open（`fstat` で dev / ino / len を記録）→ 各パスと一覧を再確認」で、
+    /// 再確認が一致したときだけ成立とする。ずれたら全 fd を閉じてやり直す。
     pub(super) fn open_consistent(
         dir: &Path,
         id: &ContainerId,
@@ -605,7 +611,8 @@ mod imp {
         ))
     }
 
-    /// 読む合計の上限（`max_file_bytes × (generations + 1)`）を確かめる。
+    /// 読む合計の上限（`max_file_bytes × (generations + 1)`）を確かめる。超えたら 1 バイトも出さず `FailedPrecondition`
+    /// （黙って切り詰めない）。ファイル数の上限（`generations + 1`）は `snapshot` が見る。
     pub(super) fn check_limit(
         opened: &[Opened],
         config: RotationConfig,
@@ -629,6 +636,9 @@ mod imp {
         Ok(())
     }
 
+    /// スナップショットの全ファイルを古い順に `out` へ流す。握った fd から記録した `len` だけを固定バッファ
+    /// （8 KiB）で流す（rename / unlink されても fd の中身は変わらないため、抜けも重複も出さない。
+    /// `len` 以降の追記は今回は出さない）。
     pub(super) fn read(
         dir: &Path,
         id: &ContainerId,
@@ -833,7 +843,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// 第 2 要素は残骸を消して作った実体（Drop で後始末する。REPAIR-12・#3435）。
+    /// 第 2 要素は残骸を消して作った実体（Drop で後始末する。REPAIR-12）。
     struct Tmp(PathBuf, #[allow(dead_code)] crate::test_root::TestRoot);
 
     impl Tmp {
@@ -842,7 +852,7 @@ mod tests {
             let n = SEQ.fetch_add(1, Ordering::SeqCst);
             let p =
                 std::env::temp_dir().join(format!("fc-sup-rd-{tag}-{}-{n}", std::process::id()));
-            // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（0700。REPAIR-12・#3475）。
+            // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（0700。REPAIR-12）。
             let root = crate::test_root::test_root_at(p);
             Self(root.to_path_buf(), root)
         }

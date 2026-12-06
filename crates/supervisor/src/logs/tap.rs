@@ -1,29 +1,23 @@
-//! 捕捉リーダーから購読者への出力の tap（#4072・SUP-7・REPAIR-5。関連: CRI-6・SEC-1・REPAIR-3）。
+//! 捕捉リーダーから購読者への出力の tap（SUP-7・REPAIR-5。関連: CRI-6・SEC-1・REPAIR-3）。
 //!
 //! 完全版 Attach（親 #3765。`docs/design/cri-streaming-server.md`）の出力は、ログの follow では届かない
 //! LF なしのプロンプトを含む生のバイト列でなければならない（決定 D2）。そこで、捕捉リーダー
 //! （[`super::LogCapture`] の `pump`）が sink へ書いた直後に、同じチャンクを購読者ごとの非ブロッキング
 //! socketpair へ複製する。購読 API は [`crate::log_pipeline::CaptureHub::subscribe_output`] で、制御チャネルの kind 9
-//! （C6 #4075。実装済み）が SCM_RIGHTS で返す。
+//! （`control::server`）が SCM_RIGHTS で返す。
 //!
 //! # 契約
 //! - sink が常に優先: 同じチャンクの `append` と `flush` が戻るまで tap へは書かない。
-//! - 背圧なし: tap はバッファを持たず、書き込みはすべて非ブロッキング。チャンクを書き切れない購読者
-//!   （`EAGAIN`）・書き込みに失敗した購読者・相手が閉じた購読者は切断する（部分的に届いたバイト列の続きを
-//!   後で送るとストリームの整合が崩れるため）。切断は購読者の単位で、stdout と stderr の両方の端を落とす。
-//!   切断は構造化ログ 1 行（ストリーム名と理由の語彙だけ。コンテナ ID・出力の内容は出さない）で残す。
+//! - 背圧なし: tap はバッファを持たず、書き込みはすべて非ブロッキング。
+//!   書き切れない・書き込みに失敗した・相手が閉じた購読者は切断する（`publish`）。
 //! - 部分行: tap はバイト単位で、LF が無くても届く（sink は行単位のまま）。`MAX_LINE_BYTES` の
 //!   切り詰めも適用しない。sink が失敗して読み捨てに入った後も tap には流し続ける（tap は背圧をかけないので
 //!   読み捨ての前提を壊さず、sink の故障で attach の出力まで止める理由が無い）。取り消し後は流さない。
-//! - 購読後の出力だけ: 登録は publish と同じロックの下で行う。過去の出力のバッファは持たない。
-//!   登録より前に read 済みで、登録より後に publish されたチャンクは届きうる。
-//! - 閉じる契機: ストリームの EOF・読み取りエラー・取り消し・panic でそのストリームの端を落とし
-//!   （購読者は EOF を受ける）、捕捉の世代交代・`quiesce`・`finish` で全購読者を閉じる。
-//! - 購読者数の上限は [`MAX_TAP_SUBSCRIBERS`]（ハブ単位）。新しいスレッドは作らない（`Threads: 1` の前提を
-//!   壊さない）。
+//! - 購読後の出力だけ・購読者数の上限（[`MAX_TAP_SUBSCRIBERS`]）は `subscribe`、閉じる契機は `end_stream`・`close_all` の doc。
+//!   新しいスレッドは作らない（`Threads: 1` の前提を壊さない）。
 //!
 //! # 未実装（REPAIR-3）
-//! 制御チャネルの kind 9 `AttachRequest` と fd の受け渡しは実装済み（`control::server`・C6 #4075）。
+//! 制御チャネルの kind 9 `AttachRequest` と fd の受け渡しは実装済み（`control::server`・C6）。
 //! plugin-cri の結線は C9（#4077）。
 
 use super::StreamKind;
@@ -111,7 +105,7 @@ mod imp {
         DisconnectReason, MAX_TAP_SUBSCRIBERS, StreamKind, TapReporter, TapStats, TapStreams,
     };
 
-    /// 購読者側の端（kind 9 のサーバが SCM_RIGHTS で plugin-cri へ渡す。#4075）。ブロッキングのまま渡す。drop で閉じる。
+    /// 購読者側の端（kind 9 のサーバが SCM_RIGHTS で plugin-cri へ渡す）。ブロッキングのまま渡す。drop で閉じる。
     #[derive(Debug)]
     pub struct TapSubscription {
         stdout: Option<UnixStream>,
@@ -195,6 +189,11 @@ mod imp {
         }
 
         /// sink へ書いた後のチャンクを購読者へ複製する。全購読者への非ブロッキング write だけで有界。
+        ///
+        /// チャンクを書き切れない購読者（`EAGAIN`）・書き込みに失敗した購読者・相手が閉じた購読者は切断する
+        /// （部分的に届いたバイト列の続きを後で送るとストリームの整合が崩れるため）。切断は購読者の単位で、
+        /// stdout と stderr の両方の端を落とす。切断は構造化ログ 1 行（ストリーム名と理由の語彙だけ。コンテナ
+        /// ID・出力の内容は出さない）で残す。
         pub(crate) fn publish(&self, kind: StreamKind, data: &[u8]) {
             if data.is_empty() {
                 return;
@@ -258,6 +257,10 @@ mod imp {
         }
 
         /// 購読者を登録する。契約はモジュール doc と `CaptureHub::subscribe_output` の doc を参照。
+        ///
+        /// 購読後の出力だけを届ける: 登録は `publish` と同じロックの下で行い、過去の出力のバッファは持たない。
+        /// 登録より前に read 済みで、登録より後に publish されたチャンクは届きうる。購読者数は [`MAX_TAP_SUBSCRIBERS`]
+        /// （ハブ単位）まで。
         pub(crate) fn subscribe(&self, streams: TapStreams) -> Result<TapSubscription, TraitError> {
             if !streams.stdout && !streams.stderr {
                 return Err(TraitError::new(

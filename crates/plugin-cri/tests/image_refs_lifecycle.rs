@@ -5,6 +5,7 @@
 //! 構成で、実際の `RemoveImage` の経路（`CriImageService::remove_image` → `PersistentImageStore::remove_resolving`）を通す。
 //! レジストリにも root にも出ない（一時ディレクトリ・固定の manifest だけ）。`CreateContainer` から実行層への
 //! annotation の受け渡し自体は cri 側の試験（`runtime_service_container`）が担保する。
+//! `RemoveImage` の拒否時に残った参照を回収する経路（OCI-7・CRI-2・CORE-1。#4650）も同じ構成で通す。
 #![cfg(unix)]
 
 #[path = "../../net/tests/support/exclusive_dir.rs"]
@@ -15,14 +16,14 @@ use std::sync::Arc;
 
 use fandhe_container_core::state_store::{FileStateStore, StateRoot};
 use fandhe_container_core::traits::{
-    CleanupOutcome, ContainerId, ContainerRuntime, CreateRequest, DeleteRequest, ErrorCode,
-    GetStateRequest, StateStore,
+    CleanupOutcome, ContainerId, ContainerRuntime, CreateRequest, DeleteRequest,
+    DeleteStateRequest, ErrorCode, GetStateRequest, StateStore,
 };
 use fandhe_container_cri::adapter::CRI_IMAGE_ID_ANNOTATION;
 use fandhe_container_cri::image_service::{CriImageService, ImageRecord, ImageStore as _};
 use fandhe_container_cri::runtime::v1::{self, image_service_server::ImageService as _};
 use fandhe_container_oci::image_management::{
-    ImageStore as OciStore, ImageTagSource, ManifestComposition, TagKey,
+    ContainerRefId, ImageStore as OciStore, ImageTagSource, ManifestComposition, TagKey,
 };
 use fandhe_container_oci::reference::{Digest, RegistryHost, Repository, Tag};
 use fandhe_container_plugin_cri::adapter::CoreLifecycleRuntime;
@@ -99,7 +100,11 @@ fn fixture(tag: &str) -> Fixture {
         ),
     )
     .expect("persist inventory");
-    let persistent = Arc::new(PersistentImageStore::open(&images_root).expect("persistent"));
+    let persistent = Arc::new(
+        PersistentImageStore::open(&images_root)
+            .expect("persistent")
+            .with_ref_reconcile(store(&dir)),
+    );
     persistent
         .upsert(
             ImageRecord::new(
@@ -307,4 +312,83 @@ fn oci7_cri2_2791_delete_with_mismatched_image_root_keeps_state() {
     let resp = rt.delete(&DeleteRequest::new(cid("c1"))).expect("delete");
     assert_eq!(resp.image_ref(), CleanupOutcome::Removed);
     assert!(container_refs(&f.images_root).is_empty());
+}
+
+/// 状態ストアから状態だけを消す（delete が参照を外せずに `Kept` で残した後の形）。
+fn drop_state(dir: &Path, id: &str) {
+    let st = store(dir);
+    let record = st.get(&GetStateRequest::new(cid(id))).expect("state");
+    st.delete(&DeleteStateRequest::new(cid(id), record.revision()))
+        .expect("delete state");
+}
+
+/// 参照キー `key` を未確定のまま登録する（register の後・bind の前のクラッシュの形）。
+fn register_unbound(images_root: &Path, key: &str) {
+    OciStore::open(images_root)
+        .expect("open oci")
+        .register_container_ref(
+            &ContainerRefId::new(key).expect("key"),
+            &Digest::parse(MANIFEST).expect("manifest"),
+        )
+        .expect("register");
+}
+
+/// c1 を image つきで create し、参照キーの scope（状態ルートの 32 桁 hex）を返す。
+fn create_and_scope(f: &Fixture, rt: &CoreLifecycleRuntime) -> String {
+    rt.create(&create_req(f, "c1", Some(CONFIG)))
+        .expect("create with image");
+    let refs = container_refs(&f.images_root);
+    let (scope, _) = refs[0].split_once('.').expect("scope.id");
+    scope.to_owned()
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+/// OCI-7・CRI-2・CORE-1（#4650）: 状態の無い確定済みの参照（`Kept` の残り）と未確定の参照（クラッシュの残り）は、
+/// `RemoveImage` の拒否時に回収され、同じ `RemoveImage` が成功する。
+#[tokio::test]
+async fn oci7_cri2_core1_4650_remove_image_reclaims_leftover_refs() {
+    let f = fixture("refs-reclaim");
+    let rt = runtime(&f.dir, &f.images_root);
+    let svc = CriImageService::with_store(Arc::clone(&f.persistent) as _);
+    let scope = create_and_scope(&f, &rt);
+    drop_state(&f.dir, "c1");
+    register_unbound(&f.images_root, &format!("{scope}.c2"));
+    assert_eq!(
+        sorted(container_refs(&f.images_root)),
+        vec![format!("{scope}.c1"), format!("{scope}.c2")]
+    );
+
+    remove_image(&svc, CONFIG)
+        .await
+        .expect("remove after reclaim");
+    assert!(container_refs(&f.images_root).is_empty());
+    assert_eq!(list_count(&svc).await, 0);
+}
+
+/// OCI-7・CRI-2・CORE-1（#4650・fail-closed）: 状態がある参照（確定済み・未確定とも。#2607 の決定 4）と、
+/// 他の状態ルートの参照は外さず `RemoveImage` を拒否し続ける。状態の無い未確定の参照だけが外れる。
+#[tokio::test]
+async fn oci7_cri2_core1_4650_remove_image_keeps_refs_it_cannot_confirm_absent() {
+    let f = fixture("refs-keep");
+    let rt = runtime(&f.dir, &f.images_root);
+    let svc = CriImageService::with_store(Arc::clone(&f.persistent) as _);
+    let scope = create_and_scope(&f, &rt);
+    rt.create(&create_req(&f, "c3", None)).expect("create c3");
+    let foreign = format!("{}.c9", "0".repeat(32));
+    register_unbound(&f.images_root, &foreign);
+    register_unbound(&f.images_root, &format!("{scope}.c3"));
+    register_unbound(&f.images_root, &format!("{scope}.c2"));
+
+    let e = remove_image(&svc, CONFIG).await.expect_err("still in use");
+    assert_eq!(e.code(), Code::FailedPrecondition);
+    assert_eq!(e.message(), "image is in use by a container");
+    assert_eq!(
+        sorted(container_refs(&f.images_root)),
+        sorted(vec![foreign, format!("{scope}.c1"), format!("{scope}.c3"),])
+    );
+    assert_eq!(list_count(&svc).await, 1);
 }

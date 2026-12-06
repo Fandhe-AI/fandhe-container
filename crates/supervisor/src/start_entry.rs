@@ -2618,8 +2618,7 @@ mod linux {
     fn privilege_for_status(text: &str) -> Result<IsolationPrivilege, TraitError> {
         let snapshot = parse_proc_status(text)
             .map_err(|e| TraitError::new(e.code, "failed to read the process credentials"))?;
-        let uid = snapshot.uid;
-        if [uid.real, uid.effective, uid.saved, uid.fs].contains(&0) {
+        if snapshot.uid.any_root() {
             return Err(TraitError::new(
                 ErrorCode::PermissionDenied,
                 fandhe_container_core::oci_runtime::ROOTFUL_REFUSED_MESSAGE,

@@ -60,6 +60,7 @@ userns-helper-test-support = []
 # rootful-test-support: 本番の start 経路（`start_checked`・`SupervisorLaunch` の解決）へ `/proc/self/status` の内容だけを注入する
 # `StatusInjectedStarter` を有効にする（uid 0 の恒久拒否 SEC-5・#4709 を非 root で通す。supervisor の同名入口を有効にする）。
 # 展開設定の解決へ同じ注入をする `extract_identity::resolve_extract_identity_with_status` も有効にする（#4764）。
+# 起動時の拒否 `pod_holder::refuse_rootful_process` へは環境変数 `FANDHE_CONTAINER_TEST_SELF_STATUS` のファイルで注入する（#5206）。
 # 既定のビルドには含めず、リリースビルドで有効にするとコンパイルが止まる（src/lib.rs の `compile_error!`）。依存は増えない。
 rootful-test-support = ["fandhe-container-supervisor/start-status-test-support"]
 

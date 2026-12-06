@@ -162,14 +162,16 @@ systemd-run --user --scope -p Delegate=yes -- fandhe-container delete <id>
 ### 起動時の展開設定の権限の解決
 
 plugin は起動時、要求を受け付ける前に、イメージ展開に使う権限モデルを `start` と同じ解決
-（uid 0 の拒否・上の「rootless の範囲写像」の選択）で決める（SEC-5・OCI-1・CRI-2・#4764）。
+（上の「rootless の範囲写像」の選択）で決める（SEC-5・OCI-1・CRI-2・#4764）。
 解決に失敗すると plugin は起動しない（終了コード 1。pull や `StartContainer` まで進まない）。
+uid 0 の拒否は監査 relay・状態ルート・インスタンスロック・`--op-stats-file` の置き先を作る前に行うため、何も残らない（#5206）。
 stderr の固定行で原因を見分ける。
 
 | stderr の行 | 原因 | 対処 |
 | ---- | ---- | ---- |
-| `error: PERMISSION_DENIED: failed to resolve the image extraction privilege` | uid（real / effective / saved / fs）のどれかが 0 のまま起動した | 非 root の利用者で起動する（上の「root（uid 0）のままでは start できない」） |
-| `error: FAILED_PRECONDITION: failed to resolve the image extraction privilege` | subuid / subgid が片方だけ・読めない・書式不正、自分の名前を `/etc/passwd`・`getent` で決められない、`/proc/self/status` を読めない | 上の「rootless の範囲写像」の表に合わせて直し、`fandhe-container doctor` で確かめる |
+| `error: PERMISSION_DENIED: the rootful privilege model is permanently refused by policy (SEC-5)` | uid（real / effective / saved / fs）のどれかが 0 のまま起動した | 非 root の利用者で起動する（上の「root（uid 0）のままでは start できない」） |
+| `error: FAILED_PRECONDITION: cannot determine the plugin process credentials` | 起動時に `/proc/self/status` を読めない・書式が壊れている | `/proc` のマウントを確かめる |
+| `error: FAILED_PRECONDITION: failed to resolve the image extraction privilege` | subuid / subgid が片方だけ・読めない・書式不正、自分の名前を `/etc/passwd`・`getent` で決められない | 上の「rootless の範囲写像」の表に合わせて直し、`fandhe-container doctor` で確かめる |
 | `error: DEADLINE_EXCEEDED: failed to resolve the image extraction privilege` | NSS の参照（`getent`）が期限切れになった | LDAP・sssd などの NSS を復旧するか、`/etc/subuid`・`/etc/subgid` の第 1 欄を数値の uid にする |
 
 ### CRI ストリーミング（Exec・Attach・PortForward）の待ち受け

@@ -45,7 +45,8 @@ pub const POD_HOLDER_KILL_REAP_WAIT: Duration = Duration::from_millis(500);
 const POLL_STEP: Duration = Duration::from_millis(10);
 
 const MSG_TOO_MANY: &str = "too many pod holders are tracked";
-const MSG_ROOTFUL: &str = "the pod namespace holder requires a non-root plugin process";
+const MSG_ROOTFUL: &str = fandhe_container_core::oci_runtime::ROOTFUL_REFUSED_MESSAGE;
+const MSG_CREDENTIALS: &str = "cannot determine the plugin process credentials";
 /// supervisor の bin の検査に落ちたときの固定文言（保持役・netns-dial・stream-exec・直接起動で共通。パス・uid を含めない）。
 pub(crate) const MSG_UNTRUSTED_EXE: &str = "supervisor executable is not trusted or not readable";
 /// `sys::O_NONBLOCK` が無い組で bin の open を拒否するときの固定文言（パス・errno・アーキ名を含めない。REPAIR-4）。
@@ -287,14 +288,7 @@ impl ProductionPodHolder {
         if !matches!(self.exe, ExeSource::Beside) {
             return Ok(());
         }
-        match euid() {
-            Ok(0) => Err(TraitError::new(ErrorCode::PermissionDenied, MSG_ROOTFUL)),
-            Ok(_) => Ok(()),
-            Err(()) => Err(TraitError::new(
-                ErrorCode::FailedPrecondition,
-                "cannot determine the plugin process credentials",
-            )),
-        }
+        rootful_refusal(euid())
     }
 
     /// 起動する Command を決め、bin を検査する。本番は検証済みの fd を返し、Command はその fd を
@@ -911,21 +905,56 @@ pub(crate) fn check_ancestors_trust(path: &Path, euid: u32) -> Result<(), TraitE
     Ok(())
 }
 
-/// 実効 uid（`/proc/self/status`）。root（real か effective が 0）なら 0 を返す。読めなければ `Err`。
+/// 実効 uid（`/proc/self/status`）。uid（real・effective・saved・fs）のどれかが 0 なら 0 を返す。読めなければ `Err`。
 pub(crate) fn current_euid() -> Result<u32, ()> {
     use std::io::Read as _;
     let mut text = String::new();
     std::fs::File::open("/proc/self/status")
         .and_then(|f| f.take(64 * 1024).read_to_string(&mut text))
         .map_err(|_| ())?;
-    let snap = fandhe_container_supervisor::privilege::parse_proc_status(&text).map_err(|_| ())?;
-    if snap.uid.real == 0 || snap.uid.effective == 0 {
+    euid_from_status(&text)
+}
+
+/// [`current_euid`] の判定（`/proc/<pid>/status` の内容から）。rootful の判定は start と同じ `UidSet::root_check`（SEC-5）。
+fn euid_from_status(text: &str) -> Result<u32, ()> {
+    use fandhe_container_supervisor::privilege::{RootUidCheck, parse_proc_status};
+    let snap = parse_proc_status(text).map_err(|_| ())?;
+    if matches!(snap.uid.root_check(), RootUidCheck::Root { .. }) {
         return Ok(0);
     }
     Ok(snap.uid.effective)
 }
 
-/// 保持役 provider を注入するか（Linux の本番構成）。`current_euid` が 0（実 uid か実効 uid が 0）と確定したときだけ
+/// rootful の拒否。euid 0 は start と同じ `PERMISSION_DENIED`・`ROOTFUL_REFUSED_MESSAGE`、取得失敗は `FAILED_PRECONDITION`。
+fn rootful_refusal(euid: Result<u32, ()>) -> Result<(), TraitError> {
+    match euid {
+        Ok(0) => Err(TraitError::new(ErrorCode::PermissionDenied, MSG_ROOTFUL)),
+        Ok(_) => Ok(()),
+        Err(()) => Err(TraitError::new(
+            ErrorCode::FailedPrecondition,
+            MSG_CREDENTIALS,
+        )),
+    }
+}
+
+/// plugin の起動時の rootful の拒否（SEC-5・CRI-2）。
+///
+/// - 前提: 監査 relay の fork・状態ルート・インスタンスロック・op-stats の置き先より前に呼ぶ（uid 0 で何も作らない）
+/// - エラー: `rootful_refusal` と同じ区分と固定文言
+/// - 試験専用 feature `rootful-test-support` では、環境変数 `FANDHE_CONTAINER_TEST_SELF_STATUS` のファイルを
+///   `/proc/self/status` の代わりに読む（非 root のまま uid 0 を与えるため）
+pub fn refuse_rootful_process() -> Result<(), TraitError> {
+    #[cfg(feature = "rootful-test-support")]
+    if let Some(path) = std::env::var_os("FANDHE_CONTAINER_TEST_SELF_STATUS") {
+        let euid = std::fs::read_to_string(path)
+            .map_err(|_| ())
+            .and_then(|text| euid_from_status(&text));
+        return rootful_refusal(euid);
+    }
+    rootful_refusal(current_euid())
+}
+
+/// 保持役 provider を注入するか（Linux の本番構成）。`current_euid` が 0（uid のどれかが 0）と確定したときだけ
 /// 注入しない（rootful は恒久拒否。#4709）。読めない場合は注入し、provider の `spawn` の検査が fail-closed で落とす。
 pub fn should_inject_pod_holder<E>(euid: Result<u32, E>) -> bool {
     !matches!(euid, Ok(0))

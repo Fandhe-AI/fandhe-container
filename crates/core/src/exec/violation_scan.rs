@@ -1,4 +1,4 @@
-//! 違反理由の一覧とソースの突き合わせ（単体テスト専用。SEC-4・SUP-6・SEC-1・REPAIR-12・#1533）。
+//! 違反理由の一覧とソースの突き合わせ（単体テスト専用。SEC-4・SUP-6・SEC-1・REPAIR-12）。
 //!
 //! # 役割
 //!
@@ -9,27 +9,23 @@
 //!
 //! # worker の経路（`EXEC_WORKER_REASONS`）
 //!
-//! supervisor の `exec::run_command` が core の `spawn_exec_worker` で fork する worker は、対象の特定
-//! （`setns.rs`）・cgroup 参加（`cgroup_join.rs`）・制限の準備と再適用（`reapply.rs` と、そこから呼ぶ
-//! `landlock.rs`・`rlimits.rs`・`capabilities.rs`・`no_new_privs.rs`・`seccomp.rs`・`entrypoint_mode.rs`）・
-//! コマンド環境（`container_env.rs`）・コマンドの fork（`exec_command.rs` の親側）を行う。これらが作る違反は
-//! `err` 行で親へ運ばれ、親が層 `exec_target` / `mount` に 1 件ずつ記録する。exec の子（fork 後・`execve` 前。
-//! `process.rs`・`interpreter.rs`・`sealed_copy.rs`）の違反は `ok` 行の `SetupFailed` で運ばれ、層 `entrypoint` に
-//! 記録される（`EXEC_CHILD_VIOLATIONS`）。照合の限界: worker が別ファイルの違反生成ヘルパを呼ぶように
-//! なったら、そのファイルを照合対象に加えること（`rootfs.rs`・`inject.rs`・`tmpfs.rs` は launch の経路の違反を
-//! 多数作るため `exec/` 全体は走査しない）。worker が呼ぶ `oci_runtime` の bundle の rootfs の固定
-//! （`RootfsDir::pin`。`launch.rs`）は、`open_dir_beneath` の違反のうち `rootfs changed after validation` に写る
-//! 2 理由（`path_symlink_or_not_directory`・`path_missing`）だけを `RootfsPinError` で運び、supervisor の
-//! `load_exec_bundle` が目印つきの `TraitError` にして `err` 行へ載せる（#1702）。照合の限界: `launch.rs` は
-//! pin 以外のコードも含むため、そこに `ViolationReason::` を足すと照合に混ざる（足すなら一覧との関係を決めること）。
-//! start の経路は launch.rs ではなく `oci_runtime/start.rs` の `pin_rootfs_audited` が `RootfsPinError::violation` を
-//! launcher の拒否の記録先へ記録する（#2623）。launch.rs 側に理由名は増やしていない。
+//! supervisor の `exec::run_command` が `spawn_exec_worker` で fork する worker（対象の特定・cgroup 参加・制限の準備と
+//! 再適用・コマンド環境・コマンドの fork。走査するソースは `WORKER_PATH_SOURCES`）の違反は、`err` 行で親へ運ばれ、
+//! 親が層 `exec_target` / `mount` に 1 件ずつ記録する。exec の子（fork 後・`execve` 前。
+//! `process.rs`・`interpreter.rs`・`sealed_copy.rs`）の違反は `ok` 行の `SetupFailed` で運ばれ、層 `entrypoint` に記録される
+//! （`EXEC_CHILD_VIOLATIONS`）。照合の限界: worker が別ファイルの違反生成ヘルパを呼ぶようになったら、そのファイルを
+//! 照合対象に加えること（`rootfs.rs`・`inject.rs`・`tmpfs.rs` は launch の経路の違反を多数作るため `exec/` 全体は
+//! 走査しない）。bundle の rootfs の固定（`RootfsDir::pin`。`launch.rs`）は、`open_dir_beneath` の違反のうち
+//! `rootfs changed after validation` に写る 2 理由（`path_symlink_or_not_directory`・`path_missing`）だけを `RootfsPinError` で運び、
+//! supervisor の `load_exec_bundle` が目印つきの `TraitError` にして `err` 行へ載せる。`launch.rs` は pin 以外のコードも
+//! 含むため、そこに `ViolationReason::` を足すと照合に混ざる（足すなら一覧との関係を決めること）。start の経路は
+//! launch.rs ではなく `oci_runtime/start.rs` の `pin_rootfs_audited` が `RootfsPinError::violation` を launcher の拒否の記録先へ記録する。
 
 use std::collections::BTreeSet;
 
 use super::ViolationReason;
 
-/// `ViolationReason::<Name>` の `Name` を集めた集合（経路のソースからの違反理由の抽出。#1533）。
+/// `ViolationReason::<Name>` の `Name` を集めた集合（経路のソースからの違反理由の抽出）。
 ///
 /// `mod tests` 以降・コメント行・`EXEC_CHILD_VIOLATIONS` 自身の定義は数えない。拾いすぎは「失敗して判断を
 /// 迫る」側に倒れるため許容する。
@@ -95,7 +91,7 @@ const WORKER_PATH_SOURCES: [(&str, &str); 12] = [
     ("entrypoint_mode.rs", include_str!("entrypoint_mode.rs")),
     ("container_env.rs", include_str!("container_env.rs")),
     ("exec_command.rs", include_str!("exec_command.rs")),
-    // bundle の rootfs の固定（`RootfsDir::pin`）。`rootfs changed after validation` の 2 理由を運ぶ（#1702）。
+    // bundle の rootfs の固定（`RootfsDir::pin`）。`rootfs changed after validation` の 2 理由を運ぶ。
     ("launch.rs", include_str!("../oci_runtime/launch.rs")),
 ];
 
@@ -142,8 +138,7 @@ fn sec4_sup6_exec_worker_reasons_match_worker_path_sources() {
     }
 }
 
-/// worker の経路の照合が実際に失敗を報告する根拠: `rootfs_is_host_root` を一覧から外すと `missing` に出る
-/// （#1614 の事後監査で見つかった記録漏れと同じ形。SEC-4）。
+/// worker の経路の照合が実際に失敗を報告する根拠: `rootfs_is_host_root` を一覧から外すと `missing` に出る（SEC-4）。
 #[test]
 fn sec4_sup6_exec_worker_scan_detects_omission() {
     let found = violation_names(include_str!("reapply.rs"));

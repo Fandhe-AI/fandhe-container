@@ -1,12 +1,12 @@
-//! pod で共有する `/dev/shm` の複製と rootfs への載せ込み（CRI-2・CORE-3・SEC-1・SEC-5・CORE-5。#4822・S2）。
+//! pod で共有する `/dev/shm` の複製と rootfs への載せ込み（CRI-2・CORE-3・SEC-1・SEC-5・CORE-5）。
 //!
 //! # 役割と呼び出し文脈
 //!
 //! 保持役は自分の mount namespace の `/dev/shm` に pod で共有する tmpfs を載せ、その素性を READY で報告する
-//! （`oci_runtime::pod_holder::mount_pod_shm`。#4821・S1）。本モジュールは、コンテナの init が
+//! （`oci_runtime::pod_holder::mount_pod_shm`）。本モジュールは、コンテナの init が
 //! 「[`create_default_devices`](super::create_default_devices) の後・[`mount_tmpfs`](super::mount_tmpfs) の前」に
-//! （[`run_pre_pivot`](super::process) の `MountTmpfs` の枠で。新しい段・`IsolationStage` は足さない）その tmpfs を
-//! 複製して rootfs の `/dev/shm` に載せる。呼び出し元は `RealPrePivotOps::mount_pod_shm`。
+//! （[`run_pre_pivot`](super::process) の `MountTmpfs` の枠で。新しい段・`IsolationStage` は足さない）その tmpfs を複製して rootfs
+//! の `/dev/shm` に載せる。呼び出し元は `RealPrePivotOps::mount_pod_shm`。
 //!
 //! ```text
 //! 自分の mnt ns の fd・`/`・`.` を控える
@@ -20,25 +20,28 @@
 //!
 //! # 契約（不変条件）
 //!
-//! - **開いた fd のまま照合する**: 保持役の mnt ns で開いた `/dev/shm` の `(st_dev, st_ino)` が launch の固定時に受けた
-//!   READY の素性と一致し、tmpfs で、`nosuid,nodev,noexec` であることを、**複製するのと同じ fd** で確かめる。pod の tmpfs が
-//!   載っていない（保持役が別物・途中で外れた）と同じパスはホストの `/dev/shm` に解決するため、この照合が崩れると
-//!   ホストの `/dev/shm` を複製してコンテナへ見せてしまう。パスは再解決しない
-//! - **往復の失敗は後続のパス操作をしない**: 保持役の mnt ns に居る間はパスの解決先が別の木。戻れなければ固定文言のエラーで
-//!   終え、呼び出し側（init。単一スレッド）はプロセスごと破棄する。戻れた後も `/` の素性（`st_dev`・`st_ino`・mount ID）が
-//!   往復前と同じことを確かめてから cwd を戻す（`setns` は root と cwd を対象 ns の root へ置き換えるため）
+//! - **開いた fd のまま照合する**: 保持役の mnt ns で開いた `/dev/shm` の `(st_dev, st_ino)` が launch の固定時に受けた READY
+//!   の素性と一致し、tmpfs で、`nosuid,nodev,noexec` であることを、**複製するのと同じ fd** で確かめる。pod の tmpfs が
+//!   載っていない（保持役が別物・途中で外れた）と同じパスはホストの `/dev/shm` に解決するため、この照合が
+//!   崩れるとホストの `/dev/shm` を複製してコンテナへ見せてしまう。パスは再解決しない
+//! - **往復の失敗は後続のパス操作をしない**: 保持役の mnt ns に居る間はパスの解決先が別の木。戻れなければ
+//!   固定文言のエラーで終え、呼び出し側（init。単一スレッド）はプロセスごと破棄する。戻れた後も `/` の
+//!   素性（`st_dev`・`st_ino`・mount ID）が往復前と同じことを確かめてから cwd を戻す（`setns` は root と cwd を対象 ns の
+//!   root へ置き換えるため）
 //! - **後始末は無い**: 載せるのは init 専用の mnt ns の rootfs で、init の破棄でマウントごと消える。pod の tmpfs へは
-//!   書かず外さない（保持役の ns のマウントは複製だけで、元は変わらない）。`dev/shm` のディレクトリは `create_default_devices` が
-//!   載せた `/dev` の tmpfs の中にだけ作る（ホストの rootfs へ書かない）
-//! - **伝播させない**: 載せ先のマウントが shared でないこと（ホストへ伝播しない）と、載せた後の複製が shared でないことを確かめる
+//!   書かず外さない（保持役の ns のマウントは複製だけで、元は変わらない）。`dev/shm` のディレクトリは
+//!   `create_default_devices` が載せた `/dev` の tmpfs の中にだけ作る（ホストの rootfs へ書かない）
+//! - **伝播させない**: 載せ先のマウントが shared でないこと（ホストへ伝播しない）と、載せた後の複製が shared
+//!   でないことを確かめる
 //! - 必要なカーネル: Linux 5.2 以降（新マウント API）。未対応は縮退せず `Unimplemented`
 //! - 呼び出しスレッドは `MountIsolation::establish` と同じスレッド。`CAP_SYS_ADMIN`（pod の user namespace。mnt ns の `setns` は
 //!   対象 ns を所有する user namespace と呼び出し側の user namespace の両方で `CAP_SYS_ADMIN` と `CAP_SYS_CHROOT` を要る）は
 //!   ステージ列が capability を落とす前の pivot 前段にだけある
 //!
-//! # 未実装・残余（REPAIR-3）
+//! # 指定元（REPAIR-3）
 //!
-//! 本番の指定元は S3（#4823）の経路（cri が `StartRequest::with_pod_shm` へ載せ、plugin-cri が supervisor の argv へ写す）。core の `start` は指定が launcher と食い違えば fork の前に `FailedPrecondition` で拒否する。
+//! 本番の指定元は cri が `StartRequest::with_pod_shm` へ載せ、plugin-cri が supervisor の argv へ写す。core の `start` は指定が
+//! launcher と食い違えば fork の前に `FailedPrecondition` で拒否する。
 
 use std::ffi::OsStr;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -59,7 +62,7 @@ const STAGE: IsolationStage = IsolationStage::MountTmpfs;
 /// 保持役の mount namespace の `/dev/shm`（`pod_holder::mount_pod_shm` が載せる場所と同じ。共有して複製しない）。
 use crate::oci_runtime::pod_holder::POD_SHM_PATH;
 
-/// pivot 前段へ渡す pod の共有 `/dev/shm` の指定（launch が start の固定結果から組む。CRI-2・#4822）。
+/// pivot 前段へ渡す pod の共有 `/dev/shm` の指定（launch が start の固定結果から組む。CRI-2）。
 #[derive(Clone, Copy)]
 pub(crate) struct PodShmSetup<'a> {
     mnt_ns: BorrowedFd<'a>,
@@ -75,7 +78,7 @@ impl<'a> PodShmSetup<'a> {
 }
 
 /// 素性・種別・属性の不一致。理由語 `pod_shm_identity_mismatch` を運び、親が層 `mount` の監査に 1 件記録する
-/// （SEC-4・#4822。`launch_status` の段 `mount_tmpfs` の許可リスト経由）。`message` は子側の診断用で親へは運ばれない。
+/// （SEC-4。`launch_status` の段 `mount_tmpfs` の許可リスト経由）。`message` は子側の診断用で親へは運ばれない。
 fn mismatch(message: &'static str) -> ExecError {
     let mut e = ExecError::from_violation_at(ViolationReason::PodShmIdentityMismatch, None, STAGE);
     e.message = message.to_string();

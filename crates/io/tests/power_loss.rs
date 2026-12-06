@@ -1,4 +1,4 @@
-//! 電源断・カーネルクラッシュ後の媒体永続化（IO-2）の実機前提試験（#1965・TASK-18 追補）。
+//! 電源断・カーネルクラッシュ後の媒体永続化（IO-2）の実機前提試験（TASK-18 追補）。
 //!
 //! 役割: FLUSH ACK を返した書き込みが、ブロック層より下（媒体）へ出ているかを確かめる。
 //! SIGKILL 試験（`crash_safety.rs`・IO-3）の再読込はページキャッシュ経由で、媒体への永続化は
@@ -507,7 +507,7 @@ mod linux {
 
     /// `temp_dir()/<prefix>-<pid>-<n>` を排他的に（0700 で）作る。root が予測できる名前を再帰削除すると
     /// 削除と作成の間に先取りされる（マウントを伴う木もある）ため、既存のパスは消さず、`AlreadyExists` なら
-    /// 連番を進める。後始末は呼び出し側が行う（REPAIR-12・#3375）。
+    /// 連番を進める。後始末は呼び出し側が行う（REPAIR-12）。
     fn create_exclusive_dir(prefix: &str) -> std::io::Result<PathBuf> {
         for n in 0..1000u32 {
             let p = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));

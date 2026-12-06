@@ -1,22 +1,18 @@
 //! 整合性テストスイート（[`super`]。TASK-14・IO-4・REPAIR-6）の共通ハーネス。
 //!
-//! [`concurrent_write`](super::concurrent_write) をはじめ、兄弟 sub-issue
-//! （#81 の rename/truncate・#82 の close-to-open）が同じ入口
+//! [`concurrent_write`](super::concurrent_write) をはじめ、各ケースのモジュールが同じ入口
 //! （`tests/consistency.rs`）から再利用できる形で、次の部品を提供する。
 //!
-//! - [`DuplexEnd`]: `std::sync::mpsc` によるメモリ内の二方向トランスポート
-//!   （3 OS で動く。[`fandhe_container_io::FrameSender`] /
-//!   [`fandhe_container_io::FrameReceiver`] を実装する）
+//! - [`DuplexEnd`]: `std::sync::mpsc` によるメモリ内の二方向トランスポート（3 OS で動く。
+//!   [`fandhe_container_io::FrameSender`] / [`fandhe_container_io::FrameReceiver`] を実装する）
 //! - [`TempDir`]: テストごとに一意な一時ディレクトリ（`Drop` で削除）
 //! - [`body_for`]: 決定的な合成 body（自己記述ヘッダつき）を作る
-//! - [`decompose_records`]: 複数クライアントが 1 ファイルを共有した場合に、
-//!   [`body_for`] のヘッダを使ってレコード単位へ分解する
-//! - [`SharedSink`]: 複数接続から 1 つの [`fandhe_container_io::AppendFileSink`]
-//!   を直列化して共有する [`fandhe_container_io::BatchSink`] 実装
-//! - [`spawn_server`] / [`join_within`]: `serve_connection` を別スレッドで
-//!   動かし、期限付きで合流する（REPAIR-5）
-//! - [`barrier_wait_within`]: `std::sync::Barrier::wait` を期限付きで待つ
-//!   （REPAIR-5）
+//! - [`decompose_records`]: 複数クライアントが 1 ファイルを共有した場合に、[`body_for`] のヘッダを
+//!   使ってレコード単位へ分解する
+//! - [`SharedSink`]: 複数接続から 1 つの [`fandhe_container_io::AppendFileSink`] を直列化して共有する
+//!   [`fandhe_container_io::BatchSink`] 実装
+//! - [`spawn_server`] / [`join_within`]: `serve_connection` を別スレッドで動かし、期限付きで合流する（REPAIR-5）
+//! - [`barrier_wait_within`]: `std::sync::Barrier::wait` を期限付きで待つ（REPAIR-5）
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -41,22 +37,19 @@ fn unavailable(message: &'static str) -> IoError {
     IoError::new(IoErrorCode::Unavailable, message)
 }
 
-/// `std::sync::mpsc` による二方向トランスポート（TASK-14.1・IO-4。3 OS で
-/// 動くメモリ内の [`FrameSender`] + [`FrameReceiver`] 実装）。
+/// `std::sync::mpsc` による二方向トランスポート（TASK-14.1・IO-4。3 OS で動くメモリ内の [`FrameSender`] +
+/// [`FrameReceiver`] 実装）。
 ///
-/// [`fandhe_container_io::UdsServer`] は Linux / macOS 限定のため、並行 write
-/// の主ケースはこの型で構成する（`tests/consistency.rs` モジュール doc「実行
-/// する OS の方針」参照）。[`duplex`] が返すペアは互いの送信先・受信元が
-/// 入れ替わった対称な 2 つの端点で、一方をクライアント役・他方をサーバー役
+/// [`fandhe_container_io::UdsServer`] は Linux / macOS 限定のため、並行 write の主ケースはこの型で構成する
+/// （`tests/consistency.rs` モジュール doc「実行する OS の方針」参照）。[`duplex`] が返すペアは
+/// 互いの送信先・受信元が入れ替わった対称な 2 つの端点で、一方をクライアント役・他方をサーバー役
 /// （[`spawn_server`] へ渡す）として別スレッドへ渡す想定。
 ///
 /// # poison 契約（P1-3・REPAIR-5・REPAIR-6）
-/// [`FrameSender::send_frame`] / [`FrameReceiver::recv_frame`] のいずれかが
-/// 一度でも `Err` を返すと、以後は両メソッドとも下位のチャネルに触れず
-/// [`IoErrorCode::Unavailable`] を返し続ける（`crate::transport` モジュールの
-/// 契約と同じ）。[`mpsc::Receiver::recv_timeout`] のタイムアウトも
-/// [`IoErrorCode::Timeout`] として一度返した後は poison する（無期限の
-/// ポーリング再試行を許さない）。
+/// [`FrameSender::send_frame`] / [`FrameReceiver::recv_frame`] のいずれかが一度でも `Err` を返すと、
+/// 以後は両メソッドとも下位のチャネルに触れず [`IoErrorCode::Unavailable`] を返し続ける
+/// （`crate::transport` モジュールの契約と同じ）。[`mpsc::Receiver::recv_timeout`] のタイムアウトも
+/// [`IoErrorCode::Timeout`] として一度返した後は poison する（無期限のポーリング再試行を許さない）。
 pub struct DuplexEnd {
     tx: mpsc::Sender<Frame>,
     rx: mpsc::Receiver<Frame>,
@@ -139,7 +132,7 @@ impl TempDir {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("fcio-consistency-{tag}-{pid}-{n}"));
-        // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（REPAIR-12・#3475）。
+        // 残骸・PID 再利用との衝突を避けるため排他作成し、既存の名前は消さず別名で作る（REPAIR-12）。
         let root = crate::test_root::test_root_at(dir);
         let dir = root.to_path_buf();
         warm_up_persist(&dir);
@@ -186,15 +179,13 @@ pub fn body_for(client: u16, seq: u32, len: usize) -> Vec<u8> {
     body
 }
 
-/// [`body_for`] で作ったレコードが連結されたバイト列を、レコード単位へ
-/// 分解する（複数クライアントが 1 ファイル（[`SharedSink`]）を共有した場合の
-/// 検証に使う）。各レコードの先頭 [`BODY_HEADER_LEN`] バイトの `len`
+/// [`body_for`] で作ったレコードが連結されたバイト列を、レコード単位へ分解する（複数クライアントが 1
+/// ファイル（[`SharedSink`]）を共有した場合の検証に使う）。各レコードの先頭 [`BODY_HEADER_LEN`] バイトの `len`
 /// フィールドを読み、その長さぶんを 1 レコードとして切り出す。
 ///
-/// `data` はテストが自ら書き込ませた出力ファイルの内容であり untrusted な
-/// 外部入力ではないが、レコード境界の不整合（実装バグによる破損）を
-/// 添字パニックではなく分かりやすいメッセージで検出できるよう `get(..)` で
-/// 読む（coding-rust「外部入力の経路」の作法をここでも踏襲する）。
+/// `data` はテストが自ら書き込ませた出力ファイルの内容で untrusted な外部入力ではないが、
+/// レコード境界の不整合（実装バグによる破損）を添字パニックではなく分かりやすいメッセージで
+/// 検出できるよう `get(..)` で読む（coding-rust「外部入力の経路」の作法を踏襲する）。
 pub fn decompose_records(data: &[u8]) -> Vec<Vec<u8>> {
     let mut records = Vec::new();
     let mut rest = data;
@@ -210,11 +201,9 @@ pub fn decompose_records(data: &[u8]) -> Vec<Vec<u8>> {
             .try_into()
             .expect("header slice is exactly 4 bytes");
         let len = u32::from_le_bytes(len_bytes) as usize;
-        // `len` はヘッダ自身を含む値であり、`BODY_HEADER_LEN` 未満だと
-        // `rest.get(..len)` が空スライス（`len == 0`）や不完全なヘッダを
-        // 誤って 1 レコードとして受理し、`rest` が一切縮まないまま次周の
-        // `while !rest.is_empty()` に戻って無限ループする（データ破損を
-        // ハングとして見逃す。REPAIR-5 違反）。ここで即座に失敗させる。
+        // `len` はヘッダ自身を含む値であり、`BODY_HEADER_LEN` 未満だと `rest.get(..len)` が空スライスや
+        // 不完全なヘッダを 1 レコードとして受理し、`rest` が縮まず次周で無限ループする
+        // （データ破損をハングとして見逃す。REPAIR-5 違反）。ここで即座に失敗させる。
         assert!(
             len >= BODY_HEADER_LEN,
             "decompose_records: declared record length {len} is shorter than a record header \
@@ -251,29 +240,25 @@ pub fn record_seq(record: &[u8]) -> u32 {
     u32::from_le_bytes(bytes)
 }
 
-/// 複数の [`fandhe_container_io::writeback::serve_connection`] 呼び出し（＝複数の並行接続）から
-/// 1 つの [`AppendFileSink`] を直列化して共有する [`BatchSink`] 実装（TASK-14.1・IO-4）。
+/// 複数の [`fandhe_container_io::writeback::serve_connection`] 呼び出し（＝複数の並行接続）から 1 つの
+/// [`AppendFileSink`] を直列化して共有する [`BatchSink`] 実装（TASK-14.1・IO-4）。
 ///
 /// `write_batch` はロックを取った上で内側の [`AppendFileSink::write_batch`] に委譲するだけで、
-/// OS の `O_APPEND` の原子性（3 OS 間で差がある）に頼らずバッチ単位の直列化で「同じファイルへの
-/// 並行書き込みでもレコードが交錯しないこと」を保証する。`Clone` は内部の `Arc` を複製するだけで、
+/// OS の `O_APPEND` の原子性（3 OS 間で差がある）に頼らずバッチ単位の直列化で「同じファイルへの並行書き込みでも
+/// レコードが交錯しないこと」を保証する。`Clone` は内部の `Arc` を複製するだけで、
 /// 複製後もすべて同じ [`AppendFileSink`]（＝同じ出力ファイル）を指す。
 ///
 /// # 直列化はハーネス側の意図的な設計
 ///
-/// [`AppendFileSink::new`] のドキュメント（`writeback.rs`）が明記するとおり、`AppendFileSink` は
-/// 単一の `serve_connection` ループからのみ使われる契約（他プロセス・他スレッドとの競合書き込みを
-/// 想定しない）を持つ。本番コードに複数接続で 1 つの `AppendFileSink` を共有する実装は無く、
-/// 共有 sink の本番実装は TASK-14 のファイル操作ペイロード拡張まで範囲外である。
-///
-/// そのため検証対象は「`AppendFileSink` 単体が同期なしの並行書き込みに耐えるか」ではなく、
-/// 「`serve_connection` が生成するバッチ単位のスケジューリング・ACK / 件数の集計が、複数接続が
-/// スレッド並行で 1 ファイルへ書き込む状況下でも壊れないか」である
-/// （[`super::concurrent_write::io4_concurrent_write_shared_file_batches_never_interleave`]
-/// ・
-/// [`super::concurrent_write::io4_concurrent_write_shared_file_batch_size_one_preserves_per_client_order`]
-/// 参照）。ロックなしで直接複数スレッドから書かせるケースは、単一書き込み元を前提とする契約の
-/// 外で未定義動作を検証することになるため追加しない（IO-4・REPAIR-6・TASK-14.1）。
+/// [`AppendFileSink::new`] のドキュメント（`writeback.rs`）のとおり、`AppendFileSink` は単一の `serve_connection`
+/// ループからのみ使われる契約で、本番コードに複数接続で共有する実装は無い（共有 sink の本番実装は
+/// TASK-14 のファイル操作ペイロード拡張まで範囲外）。そのため検証対象は「`AppendFileSink`
+/// 単体が同期なしの並行書き込みに耐えるか」ではなく、「`serve_connection` のバッチ単位の
+/// スケジューリング・ACK / 件数の集計が、複数接続がスレッド並行で 1 ファイルへ書き込む状況下でも
+/// 壊れないか」である（[`super::concurrent_write::io4_concurrent_write_shared_file_batches_never_interleave`]・
+/// [`super::concurrent_write::io4_concurrent_write_shared_file_batch_size_one_preserves_per_client_order`] 参照）。
+/// ロックなしで直接複数スレッドから書かせるケースは、単一書き込み元を前提とする契約の外で
+/// 未定義動作を検証することになるため追加しない（IO-4・REPAIR-6・TASK-14.1）。
 #[derive(Clone)]
 pub struct SharedSink {
     inner: Arc<Mutex<AppendFileSink>>,
@@ -290,10 +275,9 @@ impl SharedSink {
 
 impl BatchSink for SharedSink {
     fn write_batch(&mut self, batch: &Batch) -> Result<SinkWriteReport, IoError> {
-        // テストのみで使う型のため、他スレッドの panic によるロック汚染は
-        // `expect` で即座に検出する（本番コードの `sys`/外部入力経路には
-        // 置かない。coding-rust「ライブラリコードでは panic させない」は
-        // 本番コードに対する規約であり、本ファイルはテストハーネス）。
+        // テストのみで使う型のため、他スレッドの panic によるロック汚染は `expect` で即座に検出する
+        // （本番コードの `sys`/外部入力経路には置かない。coding-rust「ライブラリコードでは panic
+        // させない」は本番コードに対する規約）。
         let mut guard = self
             .inner
             .lock()
@@ -342,14 +326,13 @@ pub fn open_sink(path: &std::path::Path, mode: SinkOpenMode) -> Result<AppendFil
     AppendFileSink::open_in(dir, name, mode)
 }
 
-/// プロセス内で 1 回だけ、テスト出力先のファイルシステムに対して `persist`
-/// （Linux では `syncfs(2)`）を先行実行する（TASK-15.2.2・#824）。
+/// プロセス内で 1 回だけ、テスト出力先のファイルシステムに対して `persist`（Linux では
+/// `syncfs(2)`）を先行実行する（TASK-15.2.2）。
 ///
-/// `syncfs` はファイルシステム全体の dirty ページを書き戻すため、CI runner の
-/// ように直前のビルド成果物が大量に未書き戻しだと最初の FLUSH だけが数秒かかり、
-/// クライアント側の FlushAck 待ちタイムアウトを超えうる。その初回コストを
-/// 個々のテストの待ち時間から切り離す。失敗・タイムアウトは無視する（本体の
-/// 検証対象ではなく、本体側の persist が結果を判定する）。
+/// `syncfs` はファイルシステム全体の dirty ページを書き戻すため、CI runner のように直前のビルド成果物が大量に
+/// 未書き戻しだと最初の FLUSH だけが数秒かかり、クライアント側の FlushAck 待ちタイムアウトを超えうる。
+/// その初回コストを個々のテストの待ち時間から切り離す。失敗・タイムアウトは無視する（本体側の
+/// persist が結果を判定する）。
 fn warm_up_persist(dir: &std::path::Path) {
     static WARM_UP: std::sync::Once = std::sync::Once::new();
     WARM_UP.call_once(|| {
@@ -361,15 +344,12 @@ fn warm_up_persist(dir: &std::path::Path) {
     });
 }
 
-/// [`std::thread::JoinHandle::join`] を無期限に待たず、`deadline` 以内に
-/// 終わらなければ panic する（REPAIR-5: スレッドの join にも期限を設ける。
-/// ACK 未送信等の実装バグによるハングを、テストのタイムアウトではなく
-/// 明示的なメッセージで検出できるようにする）。
+/// [`std::thread::JoinHandle::join`] を無期限に待たず、`deadline` 以内に終わらなければ panic する（REPAIR-5: ACK
+/// 未送信等の実装バグによるハングを、テストのタイムアウトではなく明示的なメッセージで検出する）。
 ///
-/// 監視用の別スレッドを立てて `handle.join()` を行わせ、その結果をチャネル
-/// 経由で `recv_timeout` により期限付きで待つ。期限切れの場合、対象スレッドは
-/// バックグラウンドに残る（テストプロセス自体は panic で終了するため実害は
-/// ない）。
+/// 監視用の別スレッドで `handle.join()` を行い、結果をチャネル経由で `recv_timeout` により期限付きで待つ。
+/// 期限切れの場合、対象スレッドはバックグラウンドに残る（テストプロセス自体は
+/// panic で終了するため実害はない）。
 pub fn join_within<T>(handle: std::thread::JoinHandle<T>, deadline: Duration) -> T
 where
     T: Send + 'static,
@@ -389,18 +369,15 @@ where
     }
 }
 
-/// [`std::sync::Barrier::wait`] を無期限に待たず、`deadline` 以内に全参加者が
-/// 揃わなければ panic する（REPAIR-5: [`concurrent_write`](super::concurrent_write)
-/// の各ケースが開始同期に使う `Barrier` にも期限を設ける。参加予定のクライアント
-/// スレッドが `barrier.wait()` へ到達する前に panic 等で脱落すると、残りの
-/// 参加者・呼び出し元スレッドは本来なら [`Barrier`] の性質上永久に揃わない）。
+/// [`std::sync::Barrier::wait`] を無期限に待たず、`deadline` 以内に全参加者が揃わなければ panic する（REPAIR-5:
+/// [`concurrent_write`](super::concurrent_write) の各ケースが開始同期に使う `Barrier` にも期限を設ける。
+/// 参加予定のクライアントスレッドが `barrier.wait()` へ到達する前に脱落すると、
+/// 残りの参加者は永久に揃わない）。
 ///
-/// [`join_within`] と同じ構成（監視用の別スレッドへ実際のブロッキング呼び出し
-/// `barrier.wait()` を委譲し、呼び出し元は `recv_timeout` で期限付きに待つ）を
-/// 取る。`Barrier::wait` はどの OS スレッドから呼んでも参加カウントに数えられる
-/// ため、監視スレッド経由でも待ち合わせの意味は変わらない。期限切れの場合、
-/// 監視スレッドはバックグラウンドに残る（テストプロセス自体は panic で終了する
-/// ため実害はない）。
+/// [`join_within`] と同じ構成（監視用の別スレッドへブロッキング呼び出し `barrier.wait()` を委譲し、
+/// 呼び出し元は `recv_timeout` で期限付きに待つ）を取る。`Barrier::wait` はどの OS
+/// スレッドから呼んでも参加カウントに数えられるため、待ち合わせの意味は変わらない。期限切れの場合、
+/// 監視スレッドはバックグラウンドに残る（テストプロセス自体は panic で終了するため実害はない）。
 pub fn barrier_wait_within(barrier: &Arc<Barrier>, deadline: Duration) {
     let barrier = Arc::clone(barrier);
     let (tx, rx) = mpsc::channel();
@@ -512,7 +489,7 @@ pub fn flush_acks_per_flush() -> u64 {
     u64::from(fandhe_container_io::persist_support().is_supported())
 }
 
-/// [`decompose_records`] の「書きかけの末尾を許す」版（#1828・IO-4・REPAIR-6）。
+/// [`decompose_records`] の「書きかけの末尾を許す」版（IO-4・REPAIR-6）。
 ///
 /// 書き込みと同時に読む読み手のスナップショットは、末尾に書きかけのレコード
 /// （ヘッダ未満・本体未満）や、拡張済みだが未書き込みでゼロ相当の領域を含みうる。
@@ -547,7 +524,7 @@ pub fn decompose_records_prefix(data: &[u8]) -> (Vec<Vec<u8>>, &[u8]) {
     }
 }
 
-/// ACK 済みレコード数の共有カウンタ（#1828）。書き込み側が `recv_ack` ごとに
+/// ACK 済みレコード数の共有カウンタ。書き込み側が `recv_ack` ごとに
 /// [`AckProgress::advance`] し、読み手がファイルを開く「前」に
 /// [`AckProgress::acked`] を読む。ACK はバッチ書き込み完了後に返る
 /// （`writeback.rs` D3）ため、先に読んだ値のぶんは、その後に開いた読み手に
@@ -574,7 +551,7 @@ impl AckProgress {
     }
 }
 
-/// `path` を新しく開いて全体を読む（読み手のスナップショット。#1828）。
+/// `path` を新しく開いて全体を読む（読み手のスナップショット）。
 /// 開く・読む失敗は panic で即座に落とす。
 pub fn sample_snapshot(path: &std::path::Path) -> Vec<u8> {
     use std::io::Read;

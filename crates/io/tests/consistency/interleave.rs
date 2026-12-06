@@ -1,42 +1,37 @@
-//! 静止点を作らずに、書き込みと rename・truncate を交錯させる整合性試験
-//! （TASK-14 追補・#1830・IO-4・REPAIR-6。関連 REPAIR-5・REPAIR-12）。
+//! 静止点を作らずに、書き込みと rename・truncate を交錯させる整合性試験（TASK-14 追補・IO-4・REPAIR-6。
+//! 関連 REPAIR-5・REPAIR-12）。
 //!
 //! # 位置づけ
 //!
-//! 既存の [`rename_truncate`](super::rename_truncate) は操作を決定的な静止点
-//! （`serve_connection` の join 後、または ACK を全件受けた直後）でしか行わない。
-//! 本ファイルは ACK 受信前、つまり `write_batch` の前・サブバッチの間・後
-//! （ACK の送出前）に外から rename・truncate を差し込む経路を検証する。
+//! [`rename_truncate`](super::rename_truncate) は操作を決定的な静止点（`serve_connection` の join 後、または
+//! ACK を全件受けた直後）でしか行わない。本ファイルは ACK 受信前、つまり `write_batch` の前・サブバッチの
+//! 間・後（ACK の送出前）に外から rename・truncate を差し込む経路を検証する。
 //!
 //! # 差し込みの方法
 //!
-//! 1. 決定的な差し込み: 試験用 `InterposingSink`（`BatchSink` ラッパー）が、
-//!    計画（位置 → 操作）に従ってパス経由で `rename` / `set_len` / 再作成を行う。
+//! 1. 決定的な差し込み: 試験用 `InterposingSink`（`BatchSink` ラッパー）が、計画（位置→操作）に従ってパス経由で
+//!    `rename` / `set_len` / 再作成を行う。
 //!    - `Position::BeforeBatch`: n 番目の `write_batch` の先頭。
-//!    - `Position::AfterFrame`: n 番目のバッチをフレームごとのサブバッチへ
-//!      分けて書き、i 番目のフレームの後。
-//!    - `Position::AfterBatch`: `write_batch` の完了後で ACK の送出前
-//!      （既存の試験は ACK 受信後にしか操作しないので、これが新しい位置）。
+//!    - `Position::AfterFrame`: n 番目のバッチをフレームごとのサブバッチへ分けて書き、i 番目のフレームの後。
+//!    - `Position::AfterBatch`: `write_batch` の完了後で ACK の送出前。
 //! 2. 同時実行の反復（I6）: sink が書き込みの途中で `mpsc` に信号を出し、rename
-//!    スレッドが受けて残りの書き込みと並行に rename する（rename のみ。barrier で
-//!    同時に解放するだけでは、通常モードで途中に着地した反復が 0/100 だった）。
-//! 3. 1 回の `write_batch` の最中の truncate（I7）: `AppendFileSink` の試験用の継ぎ目
-//!    `write_batch_with_frame_hook` で、実際の `write_batch` の k フレーム目を書いた直後に
-//!    同じスレッドからパス経由の `set_len` を行う（スレッド・時間・スケジューラに依らない
-//!    決定的な差し込み。REPAIR-12）。
+//!    スレッドが受けて残りの書き込みと並行に rename する（rename のみ。barrier で同時に解放するだけでは、
+//!    通常モードで途中に着地した反復が 0/100 だったため）。
+//! 3. 1 回の `write_batch` の最中の truncate（I7）: `AppendFileSink` の試験用の継ぎ目 `write_batch_with_frame_hook` で、実際の
+//!    `write_batch` の k フレーム目を書いた直後に同じスレッドからパス経由の `set_len` を行う
+//!    （スレッド・時間・スケジューラに依らない決定的な差し込み。REPAIR-12）。
 //!
 //! # 限界
 //!
-//! 1 回の `write_batch` の最中の外部 truncate は `AppendFileSink::new` の doc が
-//! 「追随の対象外」とするが、I7 が上記の継ぎ目で固定の期待値を置く（truncate 時点で k
-//! レコードが書かれ、m レコード長へ縮小した場合。縮小先がレコード境界のためレコードは
-//! 分断されない）。
+//! 1 回の `write_batch` の最中の外部 truncate は `AppendFileSink::new` の doc が「追随の対象外」とするが、
+//! I7 が上記の継ぎ目で固定の期待値を置く（truncate 時点で k レコードが書かれ、m レコード長へ縮小した場合。
+//! 縮小先がレコード境界のためレコードは分断されない）。
 //!
 //! - 通常モード: 先頭 m レコード + `[m, k)` のゼロ埋めの穴 + 元の位置の後続レコード。
 //! - 追記モード: 先頭 m レコード + 後続レコード（穴なし）。
 //!
-//! 破損は「モデルに完全一致しない」（ずれ・重複・欠落・混入・断片）こと。縮小前の内容の
-//! 消失と通常モードの穴は呼び出し側の truncate の帰結で、破損と判定しない。
+//! 破損は「モデルに完全一致しない」（ずれ・重複・欠落・混入・断片）こと。
+//! 縮小前の内容の消失と通常モードの穴は呼び出し側の truncate の帰結で、破損と判定しない。
 //!
 //! # 成り立つ条件（期待値は `Vec<u8>` への追記・`set_len` 相当の単純な模型で作る）
 //!
@@ -47,13 +42,12 @@
 //! | `set_len(K レコード長)` | 先頭 K レコード + 縮小後のレコード |
 //! | `set_len(現在長 + e)` | 縮小前の内容 + e バイトのゼロ + 縮小後のレコード |
 //!
-//! 追記モード・通常モードの両方で、位置 3 通りすべてで成り立つ。拡張後のゼロ埋めは
-//! POSIX `ftruncate`・Windows `SetEndOfFile` で決定的（T6 と同じ前提）。置換 rename
-//! （開いているファイルへの上書き）は Windows で失敗しうるため交錯させず、
-//! `rename_truncate` の R3 に残す。
+//! 追記モード・通常モードの両方で、位置 3 通りすべてで成り立つ。拡張後のゼロ埋めは POSIX `ftruncate`・Windows
+//! `SetEndOfFile` で決定的（T6 と同じ前提）。置換 rename（開いているファイルへの上書き）は
+//! Windows で失敗しうるため交錯させず、`rename_truncate` の R3 に残す。
 //!
-//! 待ちはすべて期限つき（`harness::join_within`・`barrier_wait_within`・`timeout`。
-//! REPAIR-5）で、`sleep` は使わない。
+//! 待ちはすべて期限つき（`harness::join_within`・`barrier_wait_within`・`timeout`。REPAIR-5）で、
+//! `sleep` は使わない。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -478,12 +472,12 @@ impl BatchSink for SignalingSink {
     }
 }
 
-/// I6: 書き込みの途中（2 バッチ目の 2 フレーム目の直後。6 レコード書いた時点）で sink が
-/// 信号を出して待ち、rename スレッドがそれを受けて rename し、終えたら sink が残りを書く
-/// （100 反復 × 2 モード）。移動先に全バイトが入り元パスは残らない。
-/// rename スレッドは rename 直前に元ファイルの実サイズを観測し、信号どおり 6 レコード
-/// （全量未満）であること、つまり rename が実際に書き込みの途中に着地したことを
-/// 全反復で assert する（信号値の再確認ではなく、rename 側の観測。REPAIR-12）。
+/// I6: 書き込みの途中（2 バッチ目の 2 フレーム目の直後。6 レコード書いた時点）で sink が信号を出して待ち、
+/// rename スレッドがそれを受けて rename し、終えたら sink が残りを書く（100 反復 × 2 モード）。
+/// 移動先に全バイトが入り元パスは残らない。
+/// rename スレッドは rename 直前に元ファイルの実サイズを観測し、6 レコード（全量未満）であること、
+/// つまり rename が書き込みの途中に着地したことを全反復で assert する（信号値の再確認ではなく rename 側の観測。
+/// REPAIR-12）。
 /// IO-4・REPAIR-6・REPAIR-5。
 #[test]
 fn io4_interleave_concurrent_rename_signal_mid_write_iterations() {

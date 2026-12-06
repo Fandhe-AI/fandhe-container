@@ -1,31 +1,23 @@
-//! 書き込み・truncate と同時に読む読み手の整合性ケース（TASK-14 追補・#1828・
-//! IO-4・REPAIR-6・REPAIR-5・REPAIR-12）。
+//! 書き込み・truncate と同時に読む読み手の整合性ケース（TASK-14 追補・IO-4・REPAIR-6・REPAIR-5・REPAIR-12）。
 //!
-//! 既存スイートの読み手は書き込み停止後に新しいハンドルで読む（close-to-open。
-//! [`super::graceful_shutdown::read_fresh`]）だけだった。本モジュールは、書き込みや
-//! truncate が進行している間に別スレッドの読み手が「ファイルを新しく開いて
-//! 全体を読む」ことを繰り返し、観測してよい内容の定義
-//! （`tests/consistency.rs` モジュール doc「書き込み・truncate と同時に読む
-//! 読み手の定義」(a)〜(e)）を機械照合する。永続化（IO-2）・クラッシュは対象外で、
+//! 書き込みや truncate が進行している間に別スレッドの読み手が「ファイルを新しく開いて全体を読む」ことを
+//! 繰り返し、観測してよい内容の定義（`tests/consistency.rs` モジュール doc「書き込み・truncate と同時に
+//! 読む読み手の定義」(a)〜(e)）を機械照合する。永続化（IO-2）・クラッシュは対象外で、
 //! `serve_connection`・`AppendFileSink`・`docs/api/io-barrier.md` の契約は変えない。
 //!
 //! # OS 差の前提（3 OS の一次資料に基づく保守的な定義）
 //!
-//! - 完了済みの書き込み（ACK 済み）は、その後に開いた読み手に見える。POSIX
-//!   `write(2)` は戻った後の `read(2)` が書き込み結果を返すことを要求し
-//!   （POSIX.1-2017 write・「Atomicity of file I/O」節）、Windows も
-//!   `WriteFile` 完了後に開いた `ReadFile` は同じ内容を読む（キャッシュは
-//!   ハンドル間で一貫。Microsoft Learn「WriteFile」「File Buffering」）。
-//!   このため ACK 床（(b)）は 3 OS とも厳密に照合する。
-//! - 書き込み進行中の領域（ACK 床より後ろ）は、Linux はページ単位で `i_size` を
-//!   後から更新するため接頭辞しか見えないが、macOS の VFS/UBC と Windows の NTFS
-//!   （EOF 拡張後の valid data length までの未書き込み領域はゼロとして読める）は
-//!   一次資料で同等の保証を確認できていない。そこで当該領域は「期待値、または
+//! - 完了済みの書き込み（ACK 済み）は、その後に開いた読み手に見える。POSIX `write(2)` は戻った後の
+//!   `read(2)` が書き込み結果を返すことを要求し（POSIX.1-2017 write・「Atomicity of file I/O」節）、Windows も `WriteFile`
+//!   完了後に開いた `ReadFile` は同じ内容を読む（キャッシュはハンドル間で一貫。Microsoft Learn「WriteFile」「File
+//!   Buffering」）。このため ACK 床（(b)）は 3 OS とも厳密に照合する。
+//! - 書き込み進行中の領域（ACK 床より後ろ）は、Linux はページ単位で `i_size` を後から更新するため接頭辞しか
+//!   見えないが、macOS の VFS/UBC と Windows の NTFS（EOF 拡張後の valid data length までの未書き込み領域は
+//!   ゼロとして読める）は一次資料で同等の保証を確認できていない。そこで当該領域は「期待値、または
 //!   0x00」までを許容する（他接続の body・順序入れ替えは依然検出できる。強い主張は
 //!   3 OS で確認できるまで置かない）。
-//! - truncate は書き込み側の静止点（`drain_acks` 後）でのみ行い、`write_batch` の
-//!   seek との競合（バッチ途中の外部 truncate）は踏まない（`writeback.rs`・
-//!   `rename_truncate` の範囲）。
+//! - truncate は書き込み側の静止点（`drain_acks` 後）でのみ行い、`write_batch` の seek との競合（バッチ途中の外部
+//!   truncate）は踏まない（`writeback.rs`・`rename_truncate` の範囲）。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -263,7 +255,7 @@ fn run_single_connection(
     assert_eq!(std::fs::read(&path).expect("read output"), expected);
 }
 
-/// IO-4・REPAIR-6・#1828（定義 (a)(c)(d)）: 単一接続の書き込み中、読み手の
+/// IO-4・REPAIR-6（定義 (a)(c)(d)）: 単一接続の書き込み中、読み手の
 /// 全スナップショットが送信列の接頭辞（書きかけ末尾は許容）で、長さが
 /// 減らないこと。
 #[test]
@@ -271,14 +263,14 @@ fn io4_concurrent_read_single_connection_snapshots_are_record_prefixes() {
     run_single_connection("cr-single-prefix", 1, 4, 8, 512, 32);
 }
 
-/// IO-4・REPAIR-6・#1828（定義 (b)）: ACK 件数を先に読んでから開いた読み手に、
+/// IO-4・REPAIR-6（定義 (b)）: ACK 件数を先に読んでから開いた読み手に、
 /// ACK 済みレコードが完全に見えること。バッチサイズ 1 で ACK を細かく進める。
 #[test]
 fn io4_concurrent_read_acked_records_visible_to_later_opened_reader() {
     run_single_connection("cr-acked-visible", 1, 1, 8, 512, 24);
 }
 
-/// IO-4・REPAIR-6・#1828（定義 (a)〜(d)）: 読み手 4 本が同時に反復しても、
+/// IO-4・REPAIR-6（定義 (a)〜(d)）: 読み手 4 本が同時に反復しても、
 /// 多重オープンの干渉なく全スナップショットが定義を満たすこと。
 #[test]
 fn io4_concurrent_read_multiple_readers_never_see_corrupt_prefix() {
@@ -370,7 +362,7 @@ fn check_shared_snapshot(snapshot: &[u8], acked: &[u64], finished: bool, iter: u
     );
 }
 
-/// IO-4・REPAIR-6・#1828（定義 (a)(b)(c)）: `SharedSink` を 4 接続が共有して
+/// IO-4・REPAIR-6（定義 (a)(b)(c)）: `SharedSink` を 4 接続が共有して
 /// 書く間、読み手のスナップショットでレコードが交錯せず、接続内の順序が保たれ、
 /// ACK 済みレコードがクライアントごとに見えること。
 #[test]
@@ -589,7 +581,7 @@ fn spawn_truncate_reader(
     })
 }
 
-/// IO-4・REPAIR-6・#1828（定義 (e)）: 静止点で `set_len(0)` を行う間、読み手の
+/// IO-4・REPAIR-6（定義 (e)）: 静止点で `set_len(0)` を行う間、読み手の
 /// スナップショットは常に旧内容の接頭辞で、truncate 完了後に開けば空であること。
 /// 続けて同じセッションで書いた分が新 EOF に穴なしで着地すること。
 #[test]
@@ -640,7 +632,7 @@ fn io4_concurrent_read_truncate_to_zero_while_reading() {
     );
 }
 
-/// IO-4・REPAIR-6・#1828（定義 (c)(e)）: レコード境界、続けてレコード途中への
+/// IO-4・REPAIR-6（定義 (c)(e)）: レコード境界、続けてレコード途中への
 /// 2 段階の truncate の間、読み手のスナップショットは常に旧内容の接頭辞で、
 /// 各段階完了後は期待長（境界+端数、境界）になること。端数を残したままでは
 /// 書かず、境界へ戻してから再開した書き込みが穴なしで着地すること。
@@ -704,7 +696,7 @@ fn io4_concurrent_read_truncate_to_record_boundary_and_mid_record_while_reading(
     );
 }
 
-/// ヘルパー検証（#1828）: 正常な接頭辞は完全なレコードと書きかけ末尾に分かれる。
+/// ヘルパー検証: 正常な接頭辞は完全なレコードと書きかけ末尾に分かれる。
 #[test]
 fn io4_helper_decompose_records_prefix_splits_partial_tail() {
     let mut data = body_for(1, 0, 16);
@@ -720,7 +712,7 @@ fn io4_helper_decompose_records_prefix_splits_partial_tail() {
     assert_eq!((recs.len(), tail.len()), (1, 12));
 }
 
-/// ヘルパー検証（#1828）: 末尾の未書き込み（全ゼロ）領域は書きかけとして扱う。
+/// ヘルパー検証: 末尾の未書き込み（全ゼロ）領域は書きかけとして扱う。
 #[test]
 fn io4_helper_decompose_records_prefix_accepts_zero_filled_tail() {
     let mut data = body_for(0, 0, 16);
@@ -729,7 +721,7 @@ fn io4_helper_decompose_records_prefix_accepts_zero_filled_tail() {
     assert_eq!((recs.len(), tail.len()), (1, 40));
 }
 
-/// ヘルパー検証（#1828）: ゼロでない破損ヘッダ（len が短すぎる）は panic で検出する。
+/// ヘルパー検証: ゼロでない破損ヘッダ（len が短すぎる）は panic で検出する。
 #[test]
 #[should_panic(expected = "shorter than a record header")]
 fn io4_helper_decompose_records_prefix_panics_on_corrupt_len() {
@@ -743,7 +735,7 @@ fn two_acked_records() -> Vec<u8> {
     records(0, 0..2, SHARED_BODY_LEN)
 }
 
-/// ヘルパー検証（#1828）: 正しい次レコードの接頭辞の端数は受理する。
+/// ヘルパー検証: 正しい次レコードの接頭辞の端数は受理する。
 #[test]
 fn io4_helper_shared_check_accepts_valid_tail_prefix() {
     let mut data = two_acked_records();
@@ -751,7 +743,7 @@ fn io4_helper_shared_check_accepts_valid_tail_prefix() {
     check_shared_snapshot(&data, &[2, 0, 0, 0], false, 0);
 }
 
-/// ヘルパー検証（#1828）: ACK 済みレコード列に不正な 5 バイトを足したスナップショットを拒否する。
+/// ヘルパー検証: ACK 済みレコード列に不正な 5 バイトを足したスナップショットを拒否する。
 #[test]
 #[should_panic(expected = "is not a prefix of any client's next record")]
 fn io4_helper_shared_check_rejects_corrupt_tail_bytes() {
@@ -760,7 +752,7 @@ fn io4_helper_shared_check_rejects_corrupt_tail_bytes() {
     check_shared_snapshot(&data, &[2, 0, 0, 0], false, 0);
 }
 
-/// ヘルパー検証（#1828）: 送信総量を超えるゼロ領域を足したスナップショットを拒否する。
+/// ヘルパー検証: 送信総量を超えるゼロ領域を足したスナップショットを拒否する。
 #[test]
 #[should_panic(expected = "is longer than everything sent")]
 fn io4_helper_shared_check_rejects_oversized_zero_tail() {
@@ -772,7 +764,7 @@ fn io4_helper_shared_check_rejects_oversized_zero_tail() {
     check_shared_snapshot(&data, &[2, 0, 0, 0], false, 0);
 }
 
-/// ヘルパー検証（#1828）: ACK 済みレコードのゼロ埋め本体を拒否する。
+/// ヘルパー検証: ACK 済みレコードのゼロ埋め本体を拒否する。
 #[test]
 #[should_panic(expected = "differs at byte")]
 fn io4_helper_shared_check_rejects_zeroed_acked_record() {
@@ -782,7 +774,7 @@ fn io4_helper_shared_check_rejects_zeroed_acked_record() {
     check_shared_snapshot(&data, &[2, 0, 0, 0], false, 0);
 }
 
-/// ヘルパー検証（#1828）: 未 ACK の末尾レコード本体のゼロ相当は許容する。
+/// ヘルパー検証: 未 ACK の末尾レコード本体のゼロ相当は許容する。
 #[test]
 fn io4_helper_shared_check_tolerates_zeroed_unacked_record_body() {
     let mut data = two_acked_records();

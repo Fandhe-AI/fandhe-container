@@ -1,20 +1,19 @@
-//! UDS 越しのファイル操作（v2 の `Create`・`WriteFile`・`Close`・`Flush`・`Nack`）の整合性ケース
-//! （TASK-14 追補・#3166・IO-4・IO-1・IO-5・REPAIR-6。設計は `docs/design/io-protocol.md` の F14）。
+//! UDS 越しのファイル操作（v2 の `Create`・`WriteFile`・`Close`・`Flush`・`Nack`）の整合性ケース（TASK-14
+//! 追補・IO-4・IO-1・IO-5・REPAIR-6。設計は `docs/design/io-protocol.md` の F14）。
 //!
-//! [`super::uds_concurrent`] は単一 sink モード（v1 の `Write`）を std の `UnixStream` で手組みして
-//! 確かめる。本モジュールは v2 のファイル操作モードを、本番の経路そのもので確かめる。
-//! クライアントは `UdsClientConnection::connect` ＋ `PipelineClient`、サーバーは
-//! `UdsServer::bind` → `accept` → `serve_file_connection_with_limit` で、生の
-//! `UnixListener` / `UnixStream` では迂回しない（ソケットの親ディレクトリ検査と peer uid 照合を
-//! 通常どおり通す）。
+//! [`super::uds_concurrent`] は単一 sink モード（v1 の `Write`）を std の `UnixStream` で手組みして確かめる。
+//! 本モジュールは v2 のファイル操作モードを、本番の経路そのもので確かめる。クライアントは
+//! `UdsClientConnection::connect` ＋ `PipelineClient`、サーバーは `UdsServer::bind` → `accept` → `serve_file_connection_with_limit` で、
+//! 生の `UnixListener` / `UnixStream` では迂回しない（ソケットの親ディレクトリ検査と peer uid
+//! 照合を通常どおり通す）。
 //!
 //! # 範囲と制約
-//! - 型つき API では表現できない入力（`..` を含むパス、request id の逆戻り）だけ、
-//!   `UdsClientConnection` の `send_frame` で生フレームを送る。型つきエンコーダを迂回して不正入力を
-//!   作るのは試験コードに限る（REPAIR-2 の例外。製品コードに同じ経路は無い）。
+//! - 型つき API では表現できない入力（`..` を含むパス、request id の逆戻り）だけ、`UdsClientConnection` の
+//!   `send_frame` で生フレームを送る。型つきエンコーダを迂回して不正入力を作るのは試験コードに限る
+//!   （REPAIR-2 の例外。製品コードに同じ経路は無い）。
 //! - Nack はパスを返さず code と reason だけを返す（型の上で保証されている）。
-//! - 実行中の `recv_ack` の失敗はクライアントを失効させる（P1-3）ため、「まだ届かない」ことの確認に
-//!   短い期限の受信の空振りは使わない。順序はバッチの実行回数など、サーバーの統計で裏づける。
+//! - 実行中の `recv_ack` の失敗はクライアントを失効させる（P1-3）ため、「まだ届かない」
+//!   ことの確認に短い期限の受信の空振りは使わない。順序はバッチの実行回数など、サーバーの統計で裏づける。
 //! - 実行中のバッチが接続全体の失敗になったとき、実行済みの Create の結果は不定（F10）であり、
 //!   ファイルの有無は assert しない。
 //! - `Flush` を待つケースは、永続化に未対応の環境（Linux 5.8 未満等）では FlushAck を偽装せず

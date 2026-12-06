@@ -1,72 +1,52 @@
 #![cfg(test)]
-//! PoC-8（`03-poc/ai-self-repair`）BREAK-1（ACK 未送信）・BREAK-2（フレーム長破壊）
-//! 相当の破壊を、本番の [`serve_connection`]・[`PipelineClient`] を実際に動かして
-//! 送受信経路へ注入する結合試験（TASK-89.1・REPAIR-7・IO-1・MS-1）。
+//! PoC-8（`03-poc/ai-self-repair`）BREAK-1（ACK 未送信）・BREAK-2（フレーム長破壊）相当の破壊を、
+//! 本番の [`serve_connection`]・[`PipelineClient`] を実際に動かして送受信経路へ注入する結合試験
+//! （TASK-89.1・REPAIR-7・IO-1・MS-1）。
 //!
 //! ## 既存テストとの役割分担
 //!
-//! - `tests/frame_integrity.rs`（TASK-83.1・REPAIR-2）: BREAK-2 を
-//!   [`Frame::decode`] / [`Frame::decode_body`] の単体レベルで確認済み
-//!   （送受信経路そのものは経由しない）
-//! - `tests/responsiveness.rs`（TASK-85・REPAIR-5）: BREAK-1 を、テスト内で
-//!   手書きした「ACK を返さないスタブサーバー」（`spawn_silent_server`。`recv_frame`
-//!   のみを実装し `send_frame` を一度も呼ばない）で確認済み
-//! - **本ファイルで新たに示すこと**: 本番の [`serve_connection`] を実際に動かし、
-//!   その送受信経路へ破壊を注入する（エンドツーエンド）。破壊ごとに、同じハーネス
-//!   から注入だけを外した対照テストを置き、「常に失敗するハーネスでも 100% 検出に
-//!   見えてしまう」状態を排除する
+//! - `tests/frame_integrity.rs`（TASK-83.1・REPAIR-2）: BREAK-2 を [`Frame::decode`] /
+//!   [`Frame::decode_body`] の単体レベルで確認済み（送受信経路そのものは経由しない）
+//! - `tests/responsiveness.rs`（TASK-85・REPAIR-5）: BREAK-1 を、ACK を返さないスタブサーバー
+//!   （`spawn_silent_server`）で確認済み
+//! - **本ファイルで新たに示すこと**: 本番の送受信経路へ破壊を注入する（エンドツーエンド）。
+//!   破壊ごとに、同じハーネスから注入だけを外した対照テストを置き、「常に失敗するハーネスでも
+//!   100% 検出に見えてしまう」状態を排除する
 //!
 //! ## 注入の方針（REPAIR-3: 実装済みを装わない）
 //!
-//! 本番の [`serve_connection`] には「ACK を送らない」切り替え口を追加しない。
-//! BREAK-1 はテストローカルのデコレータ（[`unix_common::AckDropping`]。全 OS 共通
-//! なので `mod unix` の外に置く）が [`FrameSender::send_frame`] の呼び出しを
-//! 横取りして [`FrameKind::Ack`] / [`FrameKind::FlushAck`] を握りつぶす形で注入する。
-//! BREAK-2 は [`tamper_declared_len`]（`tests/frame_integrity.rs` の同名関数と同じ
-//! 手法。ヘッダを自己整合的な〔`header_crc` を新しい `payload_len` に対して正しく
-//! 再計算した〕ものへ丸ごと差し替える）でワイヤー上のバイト列を改ざんしてから
-//! [`MemEnd::send_raw`] で送る。
+//! 本番の [`serve_connection`] には「ACK を送らない」切り替え口を持たせない。
+//! - BREAK-1: テストローカルのデコレータ [`unix_common::AckDropping`]（全 OS 共通なので `mod unix` の外）が
+//!   [`FrameSender::send_frame`] で Ack / FlushAck を握りつぶす
+//! - BREAK-2: [`tamper_declared_len`] が `header_crc` を再計算したヘッダへ差し替え、
+//!   [`MemEnd::send_raw`] で送る
 //!
 //! ## トランスポート
 //!
-//! - 全 OS 共通: インメモリの双方向バイトパイプ（[`mem_pipe`]・[`MemEnd`]）。BREAK-1・
-//!   BREAK-2 の両方をこの上で確認する。UDS の `bind` が `Unimplemented` になる
-//!   Windows でも実行できる
-//! - unix 限定（`mod unix`）: 実 UDS 上で BREAK-2 を確認する（本番の
-//!   [`crate::server::UdsServer`] / [`crate::server::UdsConnection`] を実際に使う
-//!   経路の確認）。単一 sink モードの UDS の BREAK-1 は既存の `tests/responsiveness.rs` で
-//!   カバー済みのため、ここでは複製しない
-//! - unix 限定・UDS クライアント経路（#3167・F14）: 本番の `UdsClientConnection`（#3165）に
-//!   `PipelineClient` の型つき API（`create`。ファイル操作モード）を載せ、サーバー側は本番の
-//!   `serve_file_connection`（#3163）で、BREAK-1（ACK 未送信 → `Timeout`）と BREAK-2（応答
-//!   フレームの長さの破壊 → `DataLoss`）を確認する。`GuestFileCreator` の共有ルートは
-//!   ソケットのディレクトリ配下の 0700 のサブディレクトリにする
+//! - 全 OS 共通: インメモリのバイトパイプ（[`mem_pipe`]・[`MemEnd`]）で BREAK-1・BREAK-2 を確認する
+//!   （UDS の `bind` が `Unimplemented` の Windows でも動く）
+//! - unix 限定（`mod unix`）: 実 UDS（本番の [`crate::server::UdsServer`] /
+//!   [`crate::server::UdsConnection`]）で BREAK-2 を確認する（単一 sink モードの UDS の BREAK-1 は
+//!   `tests/responsiveness.rs` で確認済み）
+//! - unix 限定・UDS クライアント経路（F14）: 本番の `UdsClientConnection` に `PipelineClient` の型つき API
+//!   （`create`。ファイル操作モード）を載せ、サーバー側は本番の `serve_file_connection` で BREAK-1
+//!   （ACK 未送信 → `Timeout`）と BREAK-2（応答フレームの長さの破壊 → `DataLoss`）を確認する。
+//!   `GuestFileCreator` の共有ルートはソケット配下の 0700 のサブディレクトリにする
 //!
 //! ## 検出機構と本ファイルのビヘイビア対応
 //!
-//! - BREAK-2 →（申告長と実長の食い違いを `header_crc`＋本体チェックサムで検出。
-//!   REPAIR-2・IO-1。TASK-83 相当）→ [`IoErrorCode::DataLoss`]。UDS クライアント経路では、
-//!   `header_crc` を再計算しない長さの破壊は受信経路の `FrameHeader::from_bytes` が
-//!   `DataLoss` で拒否する。`header_crc` を合わせた自己整合的な長さの偽りは、応答系が固定長
-//!   （Ack・FlushAck は 8 B、Nack は 11 B。F12）のため本体を読む前に `ReceiveLimits::admit` が
-//!   `InvalidArgument` で拒否する（`tests/uds_client.rs` の
-//!   `io1_uds_client_rejects_oversized_ack_before_body_read` で確認済みのため複製しない）
-//! - BREAK-1 →（応答待ちの有限時間打ち切り。REPAIR-5・IO-1。TASK-85 相当）→
-//!   [`IoErrorCode::Timeout`]
+//! - BREAK-2 →（申告長と実長の食い違いを `header_crc`＋本体チェックサムで検出。REPAIR-2・IO-1・TASK-83）→
+//!   [`IoErrorCode::DataLoss`]。UDS クライアント経路では、`header_crc` を再計算しない長さの破壊は受信経路の
+//!   `FrameHeader::from_bytes` が `DataLoss` で拒否する。`header_crc` を合わせた偽りは、応答系が固定長
+//!   （Ack・FlushAck は 8 B、Nack は 11 B。F12）のため本体を読む前に `ReceiveLimits::admit` が `InvalidArgument` で拒否する
+//!   （`tests/uds_client.rs` の `io1_uds_client_rejects_oversized_ack_before_body_read` で確認済みのため複製しない）
+//! - BREAK-1 →（応答待ちの有限時間打ち切り。REPAIR-5・IO-1・TASK-85）→ [`IoErrorCode::Timeout`]
 //!
-//! CI ステージ 3（`cargo test --workspace --test '*'`）が本ファイルを自動的に
-//! 拾う。CI 上での 100% 検出の実証レポートは #123（TASK-89.2）、人間による妥当性
-//! 判断は #124（TASK-89.h1）が扱う（本ファイルの範囲外）。
+//! CI ステージ 3（`cargo test --workspace --test '*'`）が本ファイルを拾う。CI 上での 100% 検出の実証レポートは
+//! #123（TASK-89.2）、人間による妥当性判断は #124（TASK-89.h1）が扱う（本ファイルの範囲外）。
 //!
-//! ## テストビルド限定であることの確認（受け入れ基準 1）
-//!
-//! 本ファイルは `crates/io/tests/` 配下の結合テストターゲットであり、Cargo は
-//! これを `kind = ["test"]` として扱う（`cargo metadata` で確認できる。
-//! `AGENTS.md`「新機能追加時に更新すべきテスト一覧」参照）ため lib・release
-//! 成果物にはリンクされない。先頭の `#![cfg(test)]` は結合テストでは常に真だが、
-//! ビルド設定として明示するために付ける。注入コード（[`AckDropping`]・
-//! [`tamper_declared_len`]・[`MemEnd`] 等）はすべて本ファイル内に閉じており、
-//! `crates/io/src/` には一切存在しない（`git grep` で確認可能）。
+//! 本ファイルは `crates/io/tests/` 配下の結合テストターゲット（`kind = ["test"]`）なので lib・release
+//! 成果物にはリンクされない。注入コードはすべて本ファイル内に閉じ、`crates/io/src/` には存在しない。
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -181,15 +161,13 @@ const MAX_MEM_BUFFERED_BYTES: usize = 1024 * 1024;
 
 /// インメモリの双方向バイトパイプの片側（[`mem_pipe`] 参照）。
 ///
-/// `crate::transport::FrameSender` / `FrameReceiver` をテストプロセス内で満たす
-/// 代用トランスポート（REPAIR-3: 本番のトランスポート実装ではない）。
-/// `tests/frame_integrity.rs` の `stream_read_frame` と同じ「申告された長さぶん
-/// だけを読む」ストリーム読みの契約を、`recv_frame` 呼び出しをまたいで
+/// `crate::transport::FrameSender` / `FrameReceiver` をテストプロセス内で満たす代用トランスポート（REPAIR-3:
+/// 本番のトランスポート実装ではない）。`tests/frame_integrity.rs` の `stream_read_frame` と同じ
+/// 「申告された長さぶんだけを読む」ストリーム読みの契約を、`recv_frame` 呼び出しをまたいで
 /// 持ち越せるバッファ付きで再現する。
 ///
-/// `crate::transport` モジュールドキュメントの P1-3 契約（送受信いずれかが一度
-/// でも `Err` を返した接続は以後使用不可）を守るため、`poisoned` が真になった
-/// 後は実際の送受信を一切行わず [`IoErrorCode::Unavailable`] を返す。
+/// `crate::transport` の P1-3 契約（送受信いずれかが一度でも `Err` を返した接続は以後使用不可）を守るため、
+/// `poisoned` が真になった後は実際の送受信を行わず [`IoErrorCode::Unavailable`] を返す。
 struct MemEnd {
     tx: mpsc::Sender<Vec<u8>>,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -355,17 +333,14 @@ impl BatchSink for MemSink {
     }
 }
 
-/// PoC-8 の BREAK-1（ACK 未送信）をテスト内で再現するデコレータ（REPAIR-3:
-/// 実装済みを装わない。本番の [`serve_connection`] には「ACK を送らない」切り替え
-/// 口を追加しない。あくまでテストローカルの代用実装）。
+/// PoC-8 の BREAK-1（ACK 未送信）をテスト内で再現するデコレータ（REPAIR-3: 実装済みを装わない。
+/// 本番の [`serve_connection`] に「ACK を送らない」切り替え口は無く、テストローカルの代用実装）。
 ///
-/// サーバー側の接続（`T: FrameSender<Frame = Frame> + FrameReceiver<Frame = Frame>`）
-/// を包み、[`FrameKind::Ack`] / [`FrameKind::FlushAck`] の [`FrameSender::send_frame`]
-/// 呼び出しだけを黙って捨てて `Ok(())` を返す（ファイル操作モードの応答 [`FrameKind::Nack`] も
-/// 同様に捨てる。#3167）。サーバーは ACK を送ったつもりでいるが
-/// （[`fandhe_container_io::writeback::WritebackStats::acks_sent`] は増える）、相手には
-/// 届かない。それ以外の種別（`Write`・`Flush`）はそのまま委譲し、[`FrameReceiver::recv_frame`]
-/// も一切変更せずに委譲する。
+/// サーバー側の接続（`T: FrameSender<Frame = Frame> + FrameReceiver<Frame = Frame>`）を包み、[`FrameKind::Ack`] /
+/// [`FrameKind::FlushAck`]（ファイル操作モードの [`FrameKind::Nack`] も）の [`FrameSender::send_frame`]
+/// 呼び出しだけを黙って捨てて `Ok(())` を返す。サーバーは ACK を送ったつもりでいる
+/// （[`fandhe_container_io::writeback::WritebackStats::acks_sent`] は増える）が相手には届かない。
+/// それ以外の種別（`Write`・`Flush`）と [`FrameReceiver::recv_frame`] はそのまま委譲する。
 struct AckDropping<T> {
     inner: T,
 }
@@ -445,15 +420,15 @@ fn wire_id(value: u64) -> WireRequestId {
 /// サーバー側の受信・送信タイムアウトに使う短いタイムアウト（[`response_timeout`]
 /// より十分短く、`serve_connection` を確定的に短時間で終わらせるため）。
 ///
-/// 200ms では、CI ランナーのスケジューリング遅延で `serve_connection` の起動が
-/// クライアント側の最初の送信と競合し、ACK 破棄以外の理由（サーバーが `Write` 到達前にタイムアウト
-/// する）で試験が失敗しうるため 1 秒に広げてある。[`response_timeout`] の既定値（10 秒・最小 5 秒）
-/// より十分短いままなので、テストの意図（サーバー側を先に確定的にタイムアウトさせる）は変わらない。
+/// 200ms では CI ランナーのスケジューリング遅延で `serve_connection` の起動がクライアントの最初の送信と
+/// 競合し、ACK 破棄以外の理由（サーバーが `Write` 到達前にタイムアウトする）で失敗しうるため
+/// 1 秒にしてある。[`response_timeout`] の既定値（10 秒・最小 5 秒）より十分短いので、
+/// サーバー側を先に確定的にタイムアウトさせる意図は保たれる。
 fn short_timeout() -> IoTimeout {
     IoTimeout::new(Duration::from_secs(1)).expect("1s must be a valid timeout")
 }
 
-/// TASK-89.1・REPAIR-5・#122（対照）: [`AckDropping`] を挟まない通常の
+/// TASK-89.1・REPAIR-5（対照）: [`AckDropping`] を挟まない通常の
 /// [`serve_connection`] に対して 1 件 `Write` を送ると、ACK が期待どおりの
 /// タイムアウト内に届く。
 #[test]
@@ -505,26 +480,17 @@ fn repair7_repair5_break1_control_ack_arrives_without_injection() {
     assert_eq!(report.end.code(), IoErrorCode::Unavailable);
 }
 
-/// TASK-89.1・REPAIR-5・BREAK-1・#122: サーバー側の接続を [`AckDropping`] で
-/// 包むと、`Write` はサーバーへ届き書き込まれる（`batches_written == 1`・
-/// `acks_sent == 1`。サーバーは ACK を送ったつもり）のに、その ACK は相手に
-/// 届かず、クライアントの [`PipelineClient::recv_ack`] が
-/// [`IoErrorCode::Timeout`] として検出する。
+/// TASK-89.1・REPAIR-5・BREAK-1: サーバー側の接続を [`AckDropping`] で包むと、`Write` はサーバーへ届き書き込まれる
+/// （`batches_written == 1`・`acks_sent == 1`。サーバーは ACK を送ったつもり）のに、その ACK は相手に届かず、
+/// クライアントの [`PipelineClient::recv_ack`] が [`IoErrorCode::Timeout`] として検出する。
 ///
-/// サーバー側の 2 回目の `recv_frame`（ACK 送出後、次のフレームを待つ）が
-/// クライアントの ACK 待ちタイムアウトと同時に競合しないよう、サーバー側の
-/// 受信タイムアウトは意図的に短く（[`short_timeout`]）設定する。これにより
-/// サーバーは確定的に先にタイムアウトし、クライアント側の検証対象（ACK 未到達の
-/// 検出）と無関係な理由でテストが不安定になることを避ける。
+/// サーバー側の受信タイムアウトは意図的に短く（[`short_timeout`]）し、サーバーを確定的に先に
+/// タイムアウトさせて、クライアント側の検証対象（ACK 未到達の検出）と競合しないようにする。
 ///
-/// サーバーが自身の短いタイムアウトで先に `serve_connection` を終えると、
-/// `AckDropping`（と内部の `server_end`）がスレッド終了時に drop され、
-/// `mpsc::Sender` が 1 つ減る。`MemEnd` の送受信は `mpsc::channel` の
-/// 送信側がすべて drop されたときに初めて「切断」（`Unavailable`）になる
-/// ため、これを `keepalive_tx`（`server_end.tx` の clone）で 1 つ余分に
-/// 保持し、クライアント側の ACK 待ちが「サーバーが早く終わったことによる
-/// 見せかけの切断」ではなく、本来検出したい `recv_ack` 自体の
-/// タイムアウト（[`IoErrorCode::Timeout`]）として決定的に終わるようにする。
+/// サーバーが先に終わると `AckDropping`（と内部の `server_end`）が drop され `mpsc::Sender` が 1 つ減る。
+/// `MemEnd` は送信側がすべて drop されたときに初めて切断（`Unavailable`）になるため、`keepalive_tx`
+/// （`server_end.tx` の clone）を 1 つ余分に保持し、クライアントの ACK 待ちが見せかけの切断ではなく
+/// `recv_ack` 自体のタイムアウト（[`IoErrorCode::Timeout`]）で決定的に終わるようにする。
 #[test]
 fn repair7_repair5_break1_ack_dropping_server_detected_as_timeout() {
     let timeout = response_timeout();
@@ -591,7 +557,7 @@ fn repair7_repair5_break1_ack_dropping_server_detected_as_timeout() {
     drop(keepalive_tx);
 }
 
-/// TASK-89.1・REPAIR-2・#122（対照）: 改ざんしていない正常なフレームを
+/// TASK-89.1・REPAIR-2（対照）: 改ざんしていない正常なフレームを
 /// [`MemEnd::send_raw`] 経由で送ると、サーバーはバッチを書き込み ACK を返す。
 #[test]
 fn repair7_repair2_break2_control_well_formed_frame_is_written() {
@@ -629,7 +595,7 @@ fn repair7_repair2_break2_control_well_formed_frame_is_written() {
     assert_eq!(report.stats.acks_sent, 1);
 }
 
-/// TASK-89.1・REPAIR-2・BREAK-2・#122: 申告長を実ペイロード長 − 1 に偽った
+/// TASK-89.1・REPAIR-2・BREAK-2: 申告長を実ペイロード長 − 1 に偽った
 /// フレームを送ると、サーバーの本番受信経路（[`MemEnd::recv_frame`] が模す
 /// ストリーム読み）がチェックサム再計算の不一致で [`IoErrorCode::DataLoss`]
 /// として拒否し、`Write` は一切処理されない。
@@ -648,11 +614,9 @@ fn repair7_repair2_break2_declared_len_shorter_rejected_by_server() {
     let frame =
         encode_request(FrameKind::Write, wire_id(0), PAYLOAD).expect("encode_request must succeed");
     let encoded = frame.encode();
-    // `frame` のペイロードは request id（8 バイト。REQUEST_ID_WIRE_LEN）+ `PAYLOAD`
-    // であり、`PAYLOAD.len() - 1` はフレームの実申告長にならない
-    // （`encode_request` が 8 バイトを加算するため）。境界の 1 バイト差を検証する
-    // REPAIR-12 の受け入れ試験として、`frame.header().payload_len()`（実ペイロード長）から
-    // 1 を引く。
+    // `frame` のペイロードは request id（8 バイト。REQUEST_ID_WIRE_LEN）+ `PAYLOAD` であり、`PAYLOAD.len() - 1` は
+    // 実申告長にならない。境界の 1 バイト差を検証する REPAIR-12 の受け入れ試験として、
+    // `frame.header().payload_len()`（実ペイロード長）から 1 を引く。
     let shorter = frame.header().payload_len().get() - 1;
     let tampered = tamper_declared_len(&encoded, shorter);
     client_end
@@ -716,7 +680,7 @@ fn repair7_repair2_break2_error_message_omits_payload_content() {
     drop(client_end);
 }
 
-// 残骸・PID 再利用と衝突しない排他作成（既存のパスは消さず連番を進める。REPAIR-12・#3435）。
+// 残骸・PID 再利用と衝突しない排他作成（既存のパスは消さず連番を進める。REPAIR-12）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../../net/tests/support/exclusive_dir.rs"]
 mod exclusive_dir;
@@ -773,7 +737,7 @@ mod unix {
 
     impl TempSocketDir {
         fn new() -> Self {
-            // 残骸・PID 再利用との衝突を避ける排他作成（REPAIR-12・#3435）。
+            // 残骸・PID 再利用との衝突を避ける排他作成（REPAIR-12）。
             let dir = super::exclusive_dir::create("fcio-bd")
                 .expect("must be able to create a temp dir for the socket");
             Self { path: dir }
@@ -815,7 +779,7 @@ mod unix {
         }
     }
 
-    /// TASK-89.1・REPAIR-2・#122（対照・UDS）: 実 UDS 上で正しいバイト列を送ると
+    /// TASK-89.1・REPAIR-2（対照・UDS）: 実 UDS 上で正しいバイト列を送ると
     /// サーバー（本番の [`fandhe_container_io::server::UdsConnection`]）が
     /// バッチを書き込む。その後クライアント側を drop すると、サーバーは EOF
     /// （[`IoErrorCode::Unavailable`]）で終わる。
@@ -876,7 +840,7 @@ mod unix {
         assert_eq!(report.end.code(), IoErrorCode::Unavailable);
     }
 
-    /// TASK-89.1・REPAIR-2・BREAK-2・#122（UDS）: 実 UDS 上で申告長を偽った
+    /// TASK-89.1・REPAIR-2・BREAK-2（UDS）: 実 UDS 上で申告長を偽った
     /// バイト列を送ると、本番の受信経路（[`fandhe_container_io::server::UdsConnection::recv_frame`]）
     /// がチェックサム再計算の不一致で [`IoErrorCode::DataLoss`] として拒否する。
     #[test]
@@ -935,7 +899,7 @@ mod unix {
         assert_eq!(report.stats.acks_sent, 0);
     }
 
-    // ---- UDS クライアント経路（#3167・F14・REPAIR-7）--------------------------------------
+    // ---- UDS クライアント経路（F14・REPAIR-7）--------------------------------------
 
     /// 本番の `UdsClientConnection` + `PipelineClient` を `path` に接続する（`same_effective_uid`。
     /// 全許可の policy は使わない。PLUG-12）。
@@ -988,7 +952,7 @@ mod unix {
         }
     }
 
-    /// TASK-89.1・REPAIR-7・BREAK-1・#3167（対照・UDS クライアント）: ACK を握りつぶさない本番の
+    /// TASK-89.1・REPAIR-7・BREAK-1（対照・UDS クライアント）: ACK を握りつぶさない本番の
     /// ファイル操作サーバーに `create` を送ると、通常 ACK が届く。クライアントが接続を閉じると、
     /// サーバーは `Unavailable` で終わる。
     #[test]
@@ -1027,7 +991,7 @@ mod unix {
         assert!(root.join("b1.bin").is_file());
     }
 
-    /// TASK-89.1・REPAIR-7・REPAIR-5・BREAK-1・#3167（UDS クライアント）: サーバーが ACK を握りつぶすと
+    /// TASK-89.1・REPAIR-7・REPAIR-5・BREAK-1（UDS クライアント）: サーバーが ACK を握りつぶすと
     /// （[`AckDropping`]）、本番の `UdsClientConnection` 上の `PipelineClient::recv_ack` は期限どおり
     /// [`IoErrorCode::Timeout`] を返し、接続は失効する。サーバーは `Create` を処理して Ack を送った
     /// つもりでいる（`acks_sent == 1`）。実ソケットではサーバーが先に終わると EOF が届いて
@@ -1156,7 +1120,7 @@ mod unix {
         out
     }
 
-    /// TASK-89.1・REPAIR-7・REPAIR-2・BREAK-2・#3167（対照・UDS クライアント）: 無傷の Ack を返す
+    /// TASK-89.1・REPAIR-7・REPAIR-2・BREAK-2（対照・UDS クライアント）: 無傷の Ack を返す
     /// 「サーバー」に対して、本番の `UdsClientConnection` 上の `recv_ack` が通常 ACK を受け取る。
     #[test]
     fn repair7_repair2_break2_uds_client_control_well_formed_ack_is_received() {
@@ -1176,7 +1140,7 @@ mod unix {
         assert!(!client.is_poisoned());
     }
 
-    /// TASK-89.1・REPAIR-7・REPAIR-2・BREAK-2・#3167（UDS クライアント）: Ack の `payload_len`
+    /// TASK-89.1・REPAIR-7・REPAIR-2・BREAK-2（UDS クライアント）: Ack の `payload_len`
     /// （8 → 7）だけを書き換えて送ると、本番の受信経路（`recv_frame_on`）が `header_crc` の不一致を
     /// [`IoErrorCode::DataLoss`] として拒否する。接続は失効し、次の呼び出しは `Unavailable`。
     /// エラーメッセージには本体の内容を含めない。

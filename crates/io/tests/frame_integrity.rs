@@ -1,61 +1,47 @@
-//! PoC-8（`03-poc/ai-self-repair`）BREAK-2 を、ワイヤー上のバイト列の長さフィールド
-//! そのものを書き換える形で再現し、`fandhe-container-io` の公開 API だけで検出できる
-//! ことを固定する結合試験（TASK-83.1・REPAIR-2・IO-1・MS-1・#116）。
+//! PoC-8（`03-poc/ai-self-repair`）BREAK-2 を、ワイヤー上のバイト列の長さフィールドそのものを書き換える形で
+//! 再現し、`fandhe-container-io` の公開 API だけで検出できることを固定する結合試験
+//! （TASK-83.1・REPAIR-2・IO-1・MS-1）。
 //!
-//! `tests/protocol.rs` は既存 `Frame::encode` の出力をバッファ末尾の push / pop で
-//! 破損させ「バッファ長の不一致」を確認するのに対し、本ファイルは
-//! **ヘッダの `payload_len` フィールド自体を書き換えた入力**に絞る。BREAK-2 の
-//! 本質は「送信側が申告する長さ（`data_len`）を実際のペイロード長と食い違わせる」
-//! ことであり、`FrameHeader::new` を経由する内部経路（`src/protocol.rs` の
-//! `repair2_decode_detects_break2_short_declared_len`）は `Frame` を組み立てる前の
-//! 内部データからテストしているが、ここでは実際に送受信されるワイヤーフォーマットの
-//! バイト列を直接改ざんし、公開 API（[`Frame::decode`] / [`Frame::decode_body`]）が
-//! 想定どおり `Err` を返すことを確認する。
+//! `tests/protocol.rs` は `Frame::encode` の出力をバッファ末尾の push / pop で破損させ「バッファ長の不一致」を
+//! 確認するのに対し、本ファイルは**ヘッダの `payload_len` フィールド自体を書き換えた入力**に絞る。
+//! BREAK-2 の本質は「送信側が申告する長さ（`data_len`）を実際のペイロード長と食い違わせる」ことであり、
+//! `src/protocol.rs` の `repair2_decode_detects_break2_short_declared_len` は `Frame` を組み立てる前の
+//! 内部データから確認するが、ここでは実際に送受信されるバイト列を直接改ざんし、公開 API（[`Frame::decode`] /
+//! [`Frame::decode_body`]）が `Err` を返すことを確認する。
 //!
 //! 検出経路は 2 つ:
-//! - 一括 `decode`（全長が既知。`stream.len()` から本体長を逆算できる） →
-//!   申告長と実長が食い違えば `IoErrorCode::InvalidArgument`（本体長不一致）
-//! - ストリーム読み（[`stream_read_frame`] が模す。TASK-12・TASK-13 が実装する
-//!   想定の、申告長ぶんだけ読んでから [`Frame::decode_body`] へ渡す経路） →
-//!   長さ検証は申告どおりの本体長と一致するため通過し、ヘッダ＋ペイロードから
-//!   再計算した CRC-32C が一致しないため `IoErrorCode::DataLoss`
+//! - 一括 `decode`（全長が既知。`stream.len()` から本体長を逆算できる） → 申告長と実長が食い違えば
+//!   `IoErrorCode::InvalidArgument`（本体長不一致）
+//! - ストリーム読み（[`stream_read_frame`] が模す。TASK-12・TASK-13 が実装する想定の、申告長ぶんだけ読んでから
+//!   [`Frame::decode_body`] へ渡す経路） → 長さ検証は申告どおりの本体長と一致するため通過し、
+//!   ヘッダ＋ペイロードから再計算した CRC-32C が一致しないため `IoErrorCode::DataLoss`
 //!
-//! CRC-32C は偶発的破損の検出であって、意図的な偽装（申告長・ペイロード・
-//! チェックサムを揃えて送出する自己整合的な改ざん）への耐性は持たない
-//! （`docs/design/io-protocol.md`「範囲外（真正性は保証しない）」節）。本ファイルの
-//! 各ケースはチェックサムを再計算していない改ざん（受信側が検出できる想定の破壊）
-//! のみを扱う。
+//! CRC-32C は偶発的破損の検出であって、意図的な偽装（申告長・ペイロード・チェックサムを揃えて送出する
+//! 自己整合的な改ざん）への耐性は持たない（`docs/design/io-protocol.md`「範囲外（真正性は保証しない）」節）。
+//! 本ファイルの各ケースはチェックサムを再計算していない改ざん（受信側が検出できる想定の破壊）のみを扱う。
 //!
 //! # ヘッダ CRC（`header_crc`）に関する注記（REPAIR-5）
-//! [`FrameHeader`] はヘッダ単体の CRC-32C
-//! （`header_crc`）を持つ。`payload_len` フィールドだけを
-//! 生バイトで書き換える改ざんは、`header_crc` を再計算しない限り
-//! [`FrameHeader::from_bytes`] の検証（`header_crc` を最初に検証する）で
-//! `IoErrorCode::DataLoss` として即座に拒否される。本ファイルは公開 API
-//! （[`FrameHeader::new`] 経由）で `payload_len` だけを差し替えた
-//! **自己整合的な**（`header_crc` が新しい `payload_len` に対して正しく
-//! 再計算された）ヘッダへ丸ごと入れ替えることで、BREAK-2 が本来意図する
-//! 「申告長と実長の食い違い」を、ヘッダ CRC の検証を通過した状態で再現する
-//! （`tamper_declared_len`）。`MAX_PAYLOAD_LEN` を超える申告長は
-//! [`FrameHeader::new`] 自体が拒否するため公開 API では自己整合的に構築でき
-//! ず、その 1 ケース（`repair2_break2_declared_len_over_max_rejected_by_decode`）
-//! だけは元の `header_crc` を残したまま `payload_len` のみを書き換える
-//! （結果として `header_crc` 不一致で `DataLoss` になる。テストのコメント参照）。
+//! [`FrameHeader`] はヘッダ単体の CRC-32C（`header_crc`）を持つ。`payload_len` だけを生バイトで書き換える改ざんは、
+//! `header_crc` を再計算しない限り [`FrameHeader::from_bytes`] の検証（`header_crc` を最初に検証する）で
+//! `IoErrorCode::DataLoss` として即座に拒否される。
+//! 本ファイルは公開 API（[`FrameHeader::new`] 経由）で `payload_len` だけを差し替えた**自己整合的な**
+//! （`header_crc` が新しい `payload_len` に対して再計算された）ヘッダへ丸ごと入れ替えることで、
+//! BREAK-2 が意図する「申告長と実長の食い違い」を、ヘッダ CRC の検証を通過した状態で再現する
+//! （`tamper_declared_len`）。`MAX_PAYLOAD_LEN` を超える申告長は [`FrameHeader::new`] 自体が拒否するため自己整合的に
+//! 構築できず、その 1 ケース（`repair2_break2_declared_len_over_max_rejected_by_decode`）だけは元の `header_crc` を残したまま
+//! `payload_len` のみを書き換える（結果として `header_crc` 不一致で `DataLoss` になる。テストのコメント参照）。
 
 use fandhe_container_io::{
     FRAME_HEADER_LEN, Frame, FrameHeader, FrameKind, IoError, IoErrorCode, MAX_PAYLOAD_LEN,
 };
 
-/// `encoded`（`Frame::encode` の出力）の先頭 [`FRAME_HEADER_LEN`] バイトを、
-/// 種別はそのまま・ペイロード長だけを `declared` に差し替えた、**自己整合的な**
-/// （`header_crc` を新しい `payload_len` に対して正しく再計算した）ヘッダへ
-/// 丸ごと入れ替えたコピーを返す。ペイロード本体・チェックサムのバイト列は
-/// 一切変更しない（BREAK-2 の「長さの申告だけを嘘にする」性質をワイヤーレベルで
-/// 再現するため）。
+/// `encoded`（`Frame::encode` の出力）の先頭 [`FRAME_HEADER_LEN`] バイトを、種別はそのまま・ペイロード長だけを
+/// `declared` に差し替えた**自己整合的な**（`header_crc` を新しい `payload_len` に対して再計算した）
+/// ヘッダへ丸ごと入れ替えたコピーを返す。ペイロード本体・チェックサムのバイト列は変更しない（BREAK-2 の
+/// 「長さの申告だけを嘘にする」性質をワイヤーレベルで再現するため）。
 ///
-/// `declared` が [`MAX_PAYLOAD_LEN`] を超える場合は [`FrameHeader::new`] が
-/// 拒否するため使えない（モジュール冒頭の注記参照。該当テストは別の組み立て方を
-/// 使う）。
+/// `declared` が [`MAX_PAYLOAD_LEN`] を超える場合は [`FrameHeader::new`] が拒否するため使えない（モジュール冒頭の
+/// 注記参照。該当テストは別の組み立て方を使う）。
 fn tamper_declared_len(encoded: &[u8], declared: u32) -> Vec<u8> {
     let (header_bytes, rest) = encoded
         .split_first_chunk::<FRAME_HEADER_LEN>()
@@ -73,11 +59,10 @@ fn tamper_declared_len(encoded: &[u8], declared: u32) -> Vec<u8> {
 
 /// ストリーム読みの受信側を模す（TASK-12・TASK-13 が実装する想定の経路）。
 ///
-/// 先頭 [`FRAME_HEADER_LEN`] バイトを [`FrameHeader::from_bytes`] で検証し、
-/// ヘッダが申告する長さぶん（`payload_len + CHECKSUM_LEN`）だけを `stream` から
-/// 切り出して [`Frame::decode_body`] に渡す。[`Frame::decode`] の一括版と異なり、
-/// 全体の長さを事前に知らず「申告された長さを信じて読む」動きを再現するため、
-/// 申告長が実際のペイロード長より短い／長い場合の挙動が一括版と異なりうる
+/// 先頭 [`FRAME_HEADER_LEN`] バイトを [`FrameHeader::from_bytes`] で検証し、ヘッダが申告する長さぶん
+/// （`payload_len + CHECKSUM_LEN`）だけを `stream` から切り出して [`Frame::decode_body`] に渡す。
+/// [`Frame::decode`] の一括版と異なり、全体の長さを事前に知らず「申告された長さを信じて読む」
+/// 動きを再現するため、申告長が実際のペイロード長より短い／長い場合の挙動が一括版と異なりうる
 /// （本ファイルのテストが両経路を分けて確認する理由）。
 fn stream_read_frame(stream: &[u8]) -> Result<Frame, IoError> {
     let (header_bytes, rest) = stream
@@ -91,7 +76,7 @@ fn stream_read_frame(stream: &[u8]) -> Result<Frame, IoError> {
     let header = FrameHeader::from_bytes(*header_bytes)?;
 
     // `header.body_len()` は検証済みの `payload_len` から算出されるため失敗しない
-    // （TASK-83.2・#117。手書きの `usize::try_from` / `checked_add` は不要）。
+    // （TASK-83.2。手書きの `usize::try_from` / `checked_add` は不要）。
     let body_len = header.body_len();
 
     let body = rest.get(..body_len).ok_or_else(|| {
@@ -197,17 +182,13 @@ fn repair2_break2_declared_len_zero_rejected_by_both_paths() {
 /// （[`FrameHeader::from_bytes`]）で拒否される。
 ///
 /// `MAX_PAYLOAD_LEN + 1` は [`FrameHeader::new`] 自体が拒否するため、
-/// `tamper_declared_len`（自己整合的なヘッダへの入れ替え）は使えない。ここでは
-/// 元のフレームの `header_crc` を残したまま `payload_len` フィールドだけを
-/// 生バイトで書き換えるため、`header_crc` が新しい（不正な）`payload_len` と
-/// 整合せず、[`FrameHeader::from_bytes`] の検証順序（`header_crc` を最初に
-/// 検証する。設計レビュー P1-2）により `IoErrorCode::DataLoss` として拒否される
-/// （`InvalidArgument` にはならない。仮に `header_crc` を新しい長さに対して
-/// 正しく再計算できたとしても、[`PayloadLen`]（`fandhe_container_io` 未公開）の
-/// 上限検証で最終的に `InvalidArgument` になることは `src/protocol.rs` の
-/// `repair2_decode_rejects_over_max_len_before_allocation`〔TASK-83.2・#117〕が
-/// crate 内部から `header_crc` を正しく計算した上で確認済み。アロケーション前に
-/// 拒否されることの証明も同テストが行う）。
+/// `tamper_declared_len`（自己整合的なヘッダへの入れ替え）は使えない。ここでは元のフレームの
+/// `header_crc` を残したまま `payload_len` フィールドだけを生バイトで書き換えるため、
+/// `header_crc` が新しい（不正な）`payload_len` と整合せず、[`FrameHeader::from_bytes`] の検証順序
+/// （`header_crc` を最初に検証する）により `IoErrorCode::DataLoss` として拒否される（`InvalidArgument` にはならない）。
+/// 仮に `header_crc` を新しい長さに対して正しく再計算できても、[`PayloadLen`]（`fandhe_container_io`
+/// 未公開）の上限検証で `InvalidArgument` になることと、アロケーション前に拒否されることは、`src/protocol.rs` の
+/// `repair2_decode_rejects_over_max_len_before_allocation`〔TASK-83.2〕が crate 内部から確認する。
 #[test]
 fn repair2_break2_declared_len_over_max_rejected_by_decode() {
     let frame = Frame::new(FrameKind::Write, PAYLOAD.to_vec()).expect("Frame::new must succeed");

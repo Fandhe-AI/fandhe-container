@@ -4,13 +4,12 @@
 //! 役割: `fandhe-container-io` の write-back サーバー（`WritebackSettings::bind` →
 //! `accept` → `serve`）を 1 接続だけ処理する実行ファイルとして包み、テスト側が
 //! 子プロセスとして起動して SIGKILL で強制終了できるようにする。
-//! 呼び出し元は `tests/crash_safety.rs`（TASK-18.1.2・TASK-18.2 が拡張）。
+//! 呼び出し元は `tests/crash_safety.rs`（TASK-18.1.2・TASK-18.2）。
 //!
-//! これはテスト専用の起動ツールであり、本番サーバーではない（REPAIR-3）。
-//! 専用 feature `crash-test-server` でのみビルドされ、リリース成果物には入らない。
-//! 引数はテストが渡す信頼できるホスト側の設定値として扱う（ゲスト由来の入力ではない）が、
-//! パス・名前・数値の検証は io crate の既存実装（`UdsServer::bind`・`AppendFileSink::open_in`・
-//! `parse_batch_size` 等）に任せる。
+//! テスト専用の起動ツールであり、本番サーバーではない（REPAIR-3）。専用 feature
+//! `crash-test-server` でのみビルドされ、リリース成果物には入らない。引数は信頼できる
+//! ホスト側の設定値（ゲスト由来ではない）で、パス・名前・数値の検証は io crate の既存実装
+//! （`UdsServer::bind`・`AppendFileSink::open_in`・`parse_batch_size` 等）に任せる。
 //!
 //! # 引数
 //!
@@ -22,15 +21,12 @@
 //! - `--batch-size` / `--unflushed-max-frames` / `--unflushed-max-bytes`（任意）
 //! - `--sink <append-file|deferred|file-ops>`（任意。既定 `append-file`）: 書き込み先の sink。
 //!   `append-file` は製品の `AppendFileSink`（通常 ACK は `write()` 完了後に返る）。
-//!   `deferred` は試験専用の `DeferredPersistSink` で、`BatchSink::persist` が呼ばれるまで
-//!   書き込みをメモリに保持しファイルへは書かない（TASK-18 追補）。これにより
-//!   「ACK 済みだが未書き込み」の状態を作り、`persist` の有無で SIGKILL 後の結果が変わる
-//!   対照を成立させる。製品の ACK 順序・`serve_connection`・`AppendFileSink` は変えない
-//!   （試験専用 sink はこの bin の中だけにあり、リリース成果物には入らない）。
-//!   `file-ops` は sink を使わず、製品の `serve_file_connection`（Create・WriteFile・Close の
-//!   ファイル操作モード）を `GuestFileCreator` に対して 1 接続だけ処理する
-//!   （複数ファイル・新設ディレクトリの FLUSH 後 SIGKILL を確かめる。IO-3）。
-//!   終了レポートの統計は `FileServeStats` から単一 sink モードと同じキー名で出す
+//!   `deferred` は試験専用の `DeferredPersistSink` で、`BatchSink::persist` までメモリに保持し
+//!   ファイルへ書かない（「ACK 済みだが未書き込み」を作り、`persist` の有無の対照を成立させる）。
+//!   製品の ACK 順序・`serve_connection`・`AppendFileSink` は変えず、この sink はこの bin の中だけにある。
+//!   `file-ops` は sink を使わず、製品の `serve_file_connection`（Create・WriteFile・Close）を
+//!   `GuestFileCreator` に対して 1 接続だけ処理する（IO-3）。終了レポートの統計は
+//!   `FileServeStats` から単一 sink モードと同じキー名で出す
 //!
 //! # 準備完了の合図
 //!
@@ -118,7 +114,7 @@ mod app {
         AppendFile,
         /// 試験専用の `DeferredPersistSink`（`persist` までファイルへ書かない）。
         Deferred,
-        /// 製品のファイル操作モード（`serve_file_connection`）。sink は使わない（#3167）。
+        /// 製品のファイル操作モード（`serve_file_connection`）。sink は使わない。
         FileOps,
     }
 
@@ -230,10 +226,9 @@ mod app {
     /// 試験専用 sink（`--sink deferred`）。`write_batch` は body をメモリへ積むだけで、
     /// `persist` が呼ばれて初めてファイルへ書き `sync_all` する。
     ///
-    /// 役割: 通常 ACK がバッチ書き込み後に返っても、FLUSH ACK の前に `persist` が走らなければ
-    /// SIGKILL でデータが失われる状態（spec の PoC の「ACK 済みで未書き込み」）を再現する。
-    /// `tests/crash_safety.rs` が、`persist` を経る場合（FLUSH ACK 後に kill）と経ない場合
-    /// （通常 ACK のみで kill）の結果差を検証する（IO-3・IO-2）。製品コードではない（REPAIR-3）。
+    /// 役割: 通常 ACK が返っても FLUSH ACK 前に `persist` が走らなければ SIGKILL でデータが失われる
+    /// 状態（「ACK 済みで未書き込み」）を再現し、`tests/crash_safety.rs` が `persist` を経る場合と
+    /// 経ない場合の結果差を検証する（IO-3・IO-2）。製品コードではない（REPAIR-3）。
     pub struct DeferredPersistSink {
         file: std::fs::File,
         pending: Vec<u8>,
@@ -340,7 +335,7 @@ mod app {
     }
 
     /// ファイル操作モードの統計。`persist_failed` などのキー名は単一 sink モードと揃え、
-    /// 試験側の `text_reports_persist_failure` をそのまま使えるようにする（#3167）。
+    /// 試験側の `text_reports_persist_failure` をそのまま使えるようにする。
     fn file_stats_json(s: &FileServeStats) -> String {
         format!(
             "{{\"frames_received\":{},\"creates_succeeded\":{},\"write_files_succeeded\":{},\"closes_succeeded\":{},\"acks_sent\":{},\"nacks_sent\":{},\"flush_acks_sent\":{},\"persist_succeeded\":{},\"persist_failed\":{},\"auto_flushes\":{},\"discarded_pending_frames\":{}}}",
@@ -576,7 +571,7 @@ mod app {
 
         const BASE: [&str; 6] = ["--socket", "/x/s", "--data-dir", "/x", "--file", "d.bin"];
 
-        /// IO-3・#3167: `file-ops` は `--file` なしで受理され、`--file` を付けると拒否する。
+        /// IO-3: `file-ops` は `--file` なしで受理され、`--file` を付けると拒否する。
         /// 単一 sink モードでは `--file` が必須のまま。
         #[test]
         fn file_ops_sink_rejects_file_option_and_others_require_it() {
@@ -596,7 +591,7 @@ mod app {
             }
         }
 
-        /// IO-3・#1832: `--sink` の既定は append-file、指定・重複・不明値を検証する。
+        /// IO-3: `--sink` の既定は append-file、指定・重複・不明値を検証する。
         #[test]
         fn sink_option_parsing() {
             assert_eq!(args(&BASE).unwrap().sink, SinkKind::AppendFile);
@@ -613,7 +608,7 @@ mod app {
 
         fn temp_dir(tag: &str) -> PathBuf {
             let dir = std::env::temp_dir().join(format!("fcio-dps-{}-{tag}", std::process::id()));
-            // 前回の残骸の上で進めない（REPAIR-12・#3375）。
+            // 前回の残骸の上で進めない（REPAIR-12）。
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             dir
@@ -633,7 +628,7 @@ mod app {
             }
         }
 
-        /// IO-3・#1832: `write_batch` 後は `persist` まで 0 バイト、`persist` 後に全件が見える。
+        /// IO-3: `write_batch` 後は `persist` まで 0 バイト、`persist` 後に全件が見える。
         #[test]
         fn deferred_sink_writes_only_on_persist() {
             let dir = temp_dir("persist");

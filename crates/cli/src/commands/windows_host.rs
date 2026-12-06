@@ -9,11 +9,13 @@
 //! - 補助が無い・起動できないときは `FAILED_PRECONDITION`（5）の固定文言で、パスは載せない（ERR-1）
 //! - `setup` はホストの前提（WSL2 の導入など）の手順を示すため、中継せず cli がその場で出す（CLI-2）
 //! - Ctrl+C の扱いは補助側（#4680）で、cli 側は既定のまま
+//! - 終了待ちは [`RELAY_DEADLINE`] まで。過ぎたら補助を止めて `TIMEOUT`（7）
 //!
 //! 中継の判定と起動は OS に依らない std だけで書き、Windows 以外でも試験する（本番で呼ぶのは Windows だけ）。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::ErrorCode;
 
@@ -28,9 +30,20 @@ pub(super) const MSG_HELPER_NOT_FOUND: &str =
 pub(super) const MSG_HELPER_NOT_STARTED: &str = "windows host helper could not be started";
 pub(super) const MSG_HELPER_ABNORMAL: &str =
     "windows host helper ended without an exit code in 0..=255";
+pub(super) const MSG_HELPER_TIMEOUT: &str =
+    "windows host helper did not finish before the deadline";
+
+/// 補助の終了を待つ上限（REPAIR-5）。
+///
+/// 補助の中継の期限の最大（platform-windows の `MAX_RELAY_TIMEOUT`、24 時間）と、補助が期限切れで
+/// ゲストを Job Object で回収する時間の余裕 5 分。cli は platform-windows に依存しないため値を写す。
+pub(super) const RELAY_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60 + 5 * 60);
+
+/// 終了の確かめの間隔と、止めた補助の回収を待つ上限。
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const REAP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// cli がその場で処理するか（`setup` だけ）。グローバルオプションの解析に失敗したものは中継し、補助とゲストに任せる。
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn runs_on_host(args: &[OsString]) -> bool {
     super::parse_global(args.to_vec()).is_ok_and(|(_, rest)| {
         rest.first()
@@ -41,9 +54,13 @@ pub(super) fn runs_on_host(args: &[OsString]) -> bool {
 }
 
 /// 本番の入口: 自分の実行ファイルの隣の補助へ中継する。
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 pub(super) fn relay(args: &[OsString]) -> CliExit {
-    relay_from(std::env::current_exe().ok().as_deref(), args)
+    relay_from(
+        std::env::current_exe().ok().as_deref(),
+        args,
+        RELAY_DEADLINE,
+    )
 }
 
 /// 補助のパス（`exe` の親 + 固定名）。親が絶対パスでなければ `None`。
@@ -55,17 +72,46 @@ pub(super) fn helper_path(exe: &Path) -> Option<PathBuf> {
 }
 
 /// `exe` を cli の実行ファイルとみなして中継する（試験の入口）。絶対パスで起動するので `PATH` は使われない。
-pub(super) fn relay_from(exe: Option<&Path>, args: &[OsString]) -> CliExit {
+///
+/// `deadline` を過ぎたら補助を kill し、回収を [`REAP_DEADLINE`] まで待って `TIMEOUT` を返す。
+pub(super) fn relay_from(exe: Option<&Path>, args: &[OsString], deadline: Duration) -> CliExit {
     let Some(helper) = exe.and_then(helper_path) else {
         return failed(MSG_HELPER_NOT_FOUND);
     };
-    match std::process::Command::new(&helper).args(args).status() {
-        Ok(status) => match status.code().and_then(|c| u8::try_from(c).ok()) {
-            Some(code) => CliExit::Executed(code),
-            None => CliExit::Error(CliError::new(ErrorCode::Unavailable, MSG_HELPER_ABNORMAL)),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => failed(MSG_HELPER_NOT_FOUND),
-        Err(_) => failed(MSG_HELPER_NOT_STARTED),
+    let mut child = match std::process::Command::new(&helper).args(args).spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return failed(MSG_HELPER_NOT_FOUND);
+        }
+        Err(_) => return failed(MSG_HELPER_NOT_STARTED),
+    };
+    let limit = Instant::now() + deadline;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < limit => std::thread::sleep(POLL_INTERVAL),
+            Ok(None) => {
+                kill_and_reap_bounded(&mut child);
+                return CliExit::Error(CliError::new(ErrorCode::Timeout, MSG_HELPER_TIMEOUT));
+            }
+            Err(_) => {
+                kill_and_reap_bounded(&mut child);
+                return CliExit::Error(CliError::new(ErrorCode::Unavailable, MSG_HELPER_ABNORMAL));
+            }
+        }
+    };
+    match status.code().and_then(|c| u8::try_from(c).ok()) {
+        Some(code) => CliExit::Executed(code),
+        None => CliExit::Error(CliError::new(ErrorCode::Unavailable, MSG_HELPER_ABNORMAL)),
+    }
+}
+
+/// 補助を kill し、回収を [`REAP_DEADLINE`] まで待つ（回収できなくても戻る）。
+fn kill_and_reap_bounded(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let limit = Instant::now() + REAP_DEADLINE;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < limit {
+        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -109,8 +155,12 @@ mod tests {
     fn win1_4675_missing_helper_is_failed_precondition() {
         let tmp = tmp("missing");
         for exit in [
-            relay_from(Some(&tmp.join("fandhe-container.exe")), &os(&["list"])),
-            relay_from(None, &os(&["list"])),
+            relay_from(
+                Some(&tmp.join("fandhe-container.exe")),
+                &os(&["list"]),
+                RELAY_DEADLINE,
+            ),
+            relay_from(None, &os(&["list"]), RELAY_DEADLINE),
         ] {
             assert_eq!(exit.exit_code(), 5);
             assert_eq!(exit.code(), Some("FAILED_PRECONDITION"));
@@ -150,7 +200,11 @@ mod tests {
             out.to_str().expect("utf-8")
         );
         let args = os(&["-c", &script, "sh", "list", "--root", "/a b", "*"]);
-        let exit = relay_from(Some(&tmp.join("fandhe-container.exe")), &args);
+        let exit = relay_from(
+            Some(&tmp.join("fandhe-container.exe")),
+            &args,
+            RELAY_DEADLINE,
+        );
         assert_eq!(exit.exit_code(), 42);
         assert_eq!(exit.code(), None);
         assert_eq!(stderr_line(&exit), "");
@@ -177,6 +231,7 @@ mod tests {
                     "-c",
                     &format!("touch '{}'", marker.to_str().expect("utf-8")),
                 ]),
+                RELAY_DEADLINE,
             );
             assert_eq!(exit.code(), Some("FAILED_PRECONDITION"));
             return;
@@ -207,8 +262,53 @@ mod tests {
                 "-c",
                 &format!("touch '{}'", marker.to_str().expect("utf-8")),
             ]),
+            RELAY_DEADLINE,
         );
         assert_eq!(exit.exit_code(), 0);
         assert!(marker.exists());
+    }
+
+    /// REPAIR-5・#4675: 補助が期限までに終わらなければ止めて `TIMEOUT`（7）と固定文言。補助は残らない。
+    #[cfg(unix)]
+    #[test]
+    fn repair5_4675_helper_past_deadline_is_killed_with_timeout() {
+        let tmp = tmp("deadline");
+        std::os::unix::fs::symlink("/bin/sh", tmp.join(HELPER_FILE_NAME)).expect("symlink");
+        let pid_file = tmp.join("pid");
+        let script = format!(
+            "echo $$ > '{}'; exec sleep 600",
+            pid_file.to_str().expect("utf-8")
+        );
+        let started = Instant::now();
+        let exit = relay_from(
+            Some(&tmp.join("fandhe-container.exe")),
+            &os(&["-c", &script]),
+            Duration::from_secs(1),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(exit.exit_code(), 7);
+        assert_eq!(
+            stderr_line(&exit),
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"TIMEOUT\",\"message\":\"windows host helper did not finish before the deadline\"}\n"
+        );
+        // 回収済みの pid には `kill -0` が失敗する（ゾンビも残らない）。
+        let pid = std::fs::read_to_string(&pid_file).expect("pid");
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("kill -0")
+            .success();
+        assert!(!alive, "helper {pid} is still alive");
+    }
+
+    /// REPAIR-5・#4675: 外側の期限は補助の中継の最大（24 時間）より長い。
+    #[test]
+    fn repair5_4675_relay_deadline_exceeds_helper_maximum() {
+        assert_eq!(RELAY_DEADLINE, Duration::from_secs(86_700));
     }
 }

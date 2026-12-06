@@ -26,7 +26,9 @@ fn main() -> ExitCode {
         Ok(()) => fandhe_container_cli::commands::run(std::env::args_os().skip(1)),
         Err(e) => fandhe_container_cli::commands::CliExit::Error(e),
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let exit = fandhe_container_cli::commands::run_windows_host(std::env::args_os().skip(1));
+    #[cfg(not(any(unix, windows)))]
     let exit = fandhe_container_cli::commands::run(std::env::args_os().skip(1));
     let code = exit.exit_code();
     // plugin feature が無効なら plugin を起動できず、延期した後始末の記録も無い（PLUG-3・#3204）。

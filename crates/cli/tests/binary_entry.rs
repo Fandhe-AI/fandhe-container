@@ -1,6 +1,8 @@
 //! バイナリ `fandhe-container` の入口の結合試験（CLI-1・REPAIR-12。TASK-79.1・MS-6）。
 //!
 //! 実バイナリを起動し、終了コード・stderr の 1 行 JSON・stdout が空であることを具体値で照合する。
+//! Windows 版の入口は `setup` 以外を隣の補助へ中継するため、Windows の照合は `windows_host_relay.rs` が担う。
+#![cfg(not(windows))]
 
 // 「1 行 1 JSON」の共有検査器（ERR-4・#3122。plugin 配下の試験部品。cli は serde_json を持たない）。
 #[path = "../../plugin/tests/support/json_lines_contract.rs"]
@@ -2119,26 +2121,18 @@ fn err2_create_rejects_relative_bundle() {
     );
 }
 
-/// OCI-5・SEC-4・CLI-1: Linux 以外の日常コマンドが fail-closed で終わった後の状態ルートの期待。
-/// plugin 拒否の監査記録先（`@audit.log`）を作る際に、`FileStateStore::open` が macOS では状態ルートを
-/// 0700 で作り、Windows ホスト（設計上の拒否 `FailedPrecondition`。#2428 の案 C）では何も作らない。
+/// OCI-5・SEC-4・CLI-1: macOS の日常コマンドが fail-closed で終わった後、状態ルートが 0700 で作られていること
+/// （plugin 拒否の監査記録先 `@audit.log` を作るため）。
 #[cfg(not(target_os = "linux"))]
 fn assert_state_root_after_fail_closed(root: &std::path::Path) {
-    if cfg!(target_os = "macos") {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = std::fs::metadata(root).expect("state root must be created on macOS");
-            assert!(meta.is_dir());
-            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
-        }
-    } else {
-        assert!(!root.exists(), "state root must not be created on Windows");
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(root).expect("state root must be created on macOS");
+    assert!(meta.is_dir());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o700);
 }
 
 /// SEC-1・PLUG-4: Linux 以外では plugin 発見機構経由になり、候補なし（既定探索先が空）の fail-closed で
-/// FAILED_PRECONDITION（5）。状態ルートは macOS では 0700 で作られ、Windows では作らない。
+/// FAILED_PRECONDITION（5）。状態ルートは macOS では 0700 で作られる。
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn sec1_create_fails_closed_off_linux() {
@@ -2767,26 +2761,6 @@ fn cli1_cli2_setup_on_macos_prints_steps_with_instructions() {
             "{\"step\":\"virtualization-entitlement\",\"requires_admin\":false,\"status\":\"manual\",\"instructions\":\"The macOS backend plugin fandhe-container-plugin-macos must be code-signed with the com.apple.security.virtualization entitlement (ad-hoc signing is accepted), e.g. codesign --sign - --force --entitlements <plist granting com.apple.security.virtualization> <path to fandhe-container-plugin-macos>. fandhe-container does not sign binaries. See docs/setup/macos.md\"}\n",
             "{\"step\":\"macos-min-version\",\"requires_admin\":false,\"status\":\"manual\",\"instructions\":\"Requires macOS 13 or later (provisional minimum for Virtualization.framework). Check with sw_vers -productVersion. fandhe-container does not check or upgrade macOS. See docs/setup/macos.md\"}\n",
             "{\"step\":\"hypervisor-entitlement\",\"requires_admin\":false,\"status\":\"manual\",\"condition\":\"microvm\",\"instructions\":\"Only for the microVM backend (Hypervisor.framework; Apple Silicon with macOS 15 or later). The microVM backend plugin fandhe-container-plugin-microvm must be code-signed with the com.apple.security.hypervisor entitlement, e.g. codesign --sign - --force --entitlements <plist granting com.apple.security.hypervisor> <path to fandhe-container-plugin-microvm>. Re-sign after every rebuild. fandhe-container does not sign binaries. See docs/setup/macos.md\"}\n"
-        )
-    );
-    assert_eq!(
-        String::from_utf8(out.stderr).expect("utf8"),
-        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNIMPLEMENTED\",\"message\":\"not implemented on this platform\"}\n"
-    );
-}
-
-/// CLI-1・CLI-2・REPAIR-3（#2452）: Windows の setup は 3 ステップを手順の文言つきで stdout へ出し、自動適用未実装のため 8 で失敗する。
-#[cfg(target_os = "windows")]
-#[test]
-fn cli1_cli2_setup_on_windows_prints_steps_with_instructions() {
-    let out = run(&["setup"]);
-    assert_eq!(out.status.code(), Some(8));
-    assert_eq!(
-        String::from_utf8(out.stdout).expect("utf8"),
-        concat!(
-            "{\"step\":\"wsl2-enable\",\"requires_admin\":true,\"status\":\"manual\",\"instructions\":\"Requires administrator. In an elevated PowerShell, run wsl --install and reboot (or enable the Virtual Machine Platform and Windows Subsystem for Linux features, reboot, and run wsl --set-default-version 2). Then install a WSL2 distribution and confirm that wsl -l -v shows VERSION 2 and that wsl --version succeeds. fandhe-container does not run these. See docs/setup/windows.md\"}\n",
-            "{\"step\":\"developer-mode\",\"requires_admin\":true,\"status\":\"manual\",\"instructions\":\"Requires administrator. Turn on Developer Mode in Settings > System > For developers (Windows 11) or Settings > Update & Security > For developers (Windows 10); it is needed to create symbolic links and widens the local attack surface. fandhe-container does not change it. See docs/setup/windows.md\"}\n",
-            "{\"step\":\"wslconfig-virtiofs\",\"requires_admin\":false,\"status\":\"manual\",\"instructions\":\"No administrator needed. In %UserProfile%\\\\.wslconfig, add virtiofs=true under [wsl2] (put comments on their own lines), then run wsl --shutdown so the setting takes effect. fandhe-container does not edit .wslconfig. See docs/setup/windows.md\"}\n"
         )
     );
     assert_eq!(
@@ -5031,20 +5005,6 @@ fn mac4_image_ls_without_image_root_is_failed_precondition() {
             "FAILED_PRECONDITION",
             "default image root is not defined on a macOS host by design; pass --image-root or use the Linux guest path",
         ),
-    );
-}
-
-/// CLI-1・WIN-1（#2384）: Windows ホストは既定の image root を持たず `UNIMPLEMENTED` で拒否する。
-#[cfg(windows)]
-#[test]
-fn win1_image_ls_without_image_root_is_unimplemented() {
-    let out = run(&["image", "ls"]);
-    assert!(out.stdout.is_empty(), "stdout must be empty");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("\"code\":\"UNIMPLEMENTED\""), "{stderr}");
-    assert!(
-        stderr.contains("default image root is defined only inside a Linux guest"),
-        "{stderr}"
     );
 }
 

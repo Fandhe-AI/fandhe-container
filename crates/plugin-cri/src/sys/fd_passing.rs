@@ -15,8 +15,8 @@
 //!   を閉じられず `InvalidData` で返す。受け手は短命な helper で、残った fd は終了で回収される。読めた fd
 //!   は検証の前にすべて所有型にする。
 //! - LP64 の x86_64・aarch64 の Linux だけ実装し、他の組は `Unsupported` を返す（呼び出し側は fail-closed）。`msghdr`・`cmsghdr`
-//!   のレイアウトと定数は両アーキテクチャで同じで、`abi_values` で具体値として固定する（plugin-cri は libc を dev-dependency
-//!   に持たないため照合ではない）。参考実装は net の `sys/holder.rs`。
+//!   のレイアウトと定数は両アーキテクチャで同じで、`libc_abi` で `libc` と照合し、`abi_values` で具体値として固定する。
+//!   参考実装は net の `sys/holder.rs`。
 
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -231,6 +231,56 @@ mod imp {
             // 所有した fd は `adopted` の drop で閉じる。
             _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
         }
+    }
+
+    /// `sendmsg`・`recvmsg` の宣言と定数・構造体を `libc` と照合する（MVM-4・REPAIR-12）。
+    ///
+    /// 構造体は大きさ・整列・オフセットで比べる（musl の `msghdr` は `msg_iovlen` などが `c_int` + 詰め物で、
+    /// フィールドの型が自前と違うため）。対象外: 自前の方針値 `MAX_FDS`・`CONTROL_CAP`・`Control`。
+    #[cfg(test)]
+    mod libc_abi {
+        use std::mem::offset_of;
+
+        use super::{IoVec, MsgHdr};
+
+        const _: () = assert!(super::SOL_SOCKET == libc::SOL_SOCKET);
+        const _: () = assert!(super::SCM_RIGHTS == libc::SCM_RIGHTS);
+        const _: () = assert!(super::MSG_CTRUNC == libc::MSG_CTRUNC);
+        const _: () = assert!(super::MSG_NOSIGNAL == libc::MSG_NOSIGNAL);
+        const _: () = assert!(super::MSG_CMSG_CLOEXEC == libc::MSG_CMSG_CLOEXEC);
+        const _: () = assert!(super::CMSG_HDR_LEN == size_of::<libc::cmsghdr>());
+
+        const _: () = assert!(size_of::<IoVec>() == size_of::<libc::iovec>());
+        const _: () = assert!(align_of::<IoVec>() == align_of::<libc::iovec>());
+        const _: () = assert!(offset_of!(IoVec, base) == offset_of!(libc::iovec, iov_base));
+        const _: () = assert!(offset_of!(IoVec, len) == offset_of!(libc::iovec, iov_len));
+
+        const _: () = assert!(size_of::<MsgHdr>() == size_of::<libc::msghdr>());
+        const _: () = assert!(align_of::<MsgHdr>() == align_of::<libc::msghdr>());
+        const _: () = assert!(offset_of!(MsgHdr, name) == offset_of!(libc::msghdr, msg_name));
+        const _: () = assert!(offset_of!(MsgHdr, namelen) == offset_of!(libc::msghdr, msg_namelen));
+        const _: () = assert!(offset_of!(MsgHdr, iov) == offset_of!(libc::msghdr, msg_iov));
+        const _: () = assert!(offset_of!(MsgHdr, iovlen) == offset_of!(libc::msghdr, msg_iovlen));
+        const _: () = assert!(offset_of!(MsgHdr, control) == offset_of!(libc::msghdr, msg_control));
+        const _: () =
+            assert!(offset_of!(MsgHdr, controllen) == offset_of!(libc::msghdr, msg_controllen));
+        const _: () = assert!(offset_of!(MsgHdr, flags) == offset_of!(libc::msghdr, msg_flags));
+
+        // 自前は `MsgHdr` を指すため、関数の型は別々に書く（構造体の一致は上で照合済み）。
+        const _: unsafe extern "C" fn(libc::c_int, *const MsgHdr, libc::c_int) -> libc::ssize_t =
+            super::sendmsg;
+        const _: unsafe extern "C" fn(
+            libc::c_int,
+            *const libc::msghdr,
+            libc::c_int,
+        ) -> libc::ssize_t = libc::sendmsg;
+        const _: unsafe extern "C" fn(libc::c_int, *mut MsgHdr, libc::c_int) -> libc::ssize_t =
+            super::recvmsg;
+        const _: unsafe extern "C" fn(
+            libc::c_int,
+            *mut libc::msghdr,
+            libc::c_int,
+        ) -> libc::ssize_t = libc::recvmsg;
     }
 
     #[cfg(test)]

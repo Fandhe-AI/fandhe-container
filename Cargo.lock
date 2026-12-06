@@ -445,6 +445,7 @@ dependencies = [
  "fandhe-container-plugin",
  "fandhe-container-plugin-cri",
  "fandhe-container-supervisor",
+ "libc",
  "tokio",
  "tonic",
 ]

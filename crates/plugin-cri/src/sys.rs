@@ -120,6 +120,30 @@ mod imp {
         let int = unsafe { signal(SIGINT, handler as usize) };
         term != SIG_ERR && int != SIG_ERR
     }
+
+    /// `signal` と停止シグナルの番号を `libc` と照合する（MVM-4・REPAIR-12）。対象外: FFI でない `install`。
+    #[cfg(test)]
+    mod libc_abi {
+        // 番号は宣言と同じ cfg の腕ごとに、同じ組の `libc` の値と比べる。
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        const _: () = assert!(super::SIGINT == libc::SIGINT && super::SIGTERM == libc::SIGTERM);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const _: () = assert!(super::SIGINT == libc::SIGINT && super::SIGTERM == libc::SIGTERM);
+        #[cfg(target_os = "macos")]
+        const _: () = assert!(super::SIGINT == libc::SIGINT && super::SIGTERM == libc::SIGTERM);
+
+        // `sighandler_t` は `libc` で `size_t`。自前は `usize`。
+        const _: () = assert!(super::SIG_ERR == libc::SIG_ERR);
+        const _: () = assert!(size_of::<usize>() == size_of::<libc::sighandler_t>());
+
+        const _: unsafe extern "C" fn(libc::c_int, libc::sighandler_t) -> libc::sighandler_t =
+            super::signal;
+        const _: unsafe extern "C" fn(libc::c_int, libc::sighandler_t) -> libc::sighandler_t =
+            libc::signal;
+
+        // `libc` に型付きのハンドラ型は無い（`sighandler_t` は整数）ため、引数型だけを確かめる。
+        const _: extern "C" fn(libc::c_int) = super::on_signal;
+    }
 }
 
 /// 停止シグナル（SIGTERM・SIGINT）の受信記録を登録する。受付の前に 1 回だけ呼ぶ。
@@ -134,9 +158,8 @@ mod imp {
 /// の変更に承認が要る）・`signalfd` + `sigprocmask`（ブロックしたマスクが exec 後の子へ引き継がれる）・self-pipe + `AsyncFd`
 /// は採らない（検知遅延が数百 ms 許されるので atomic のポーリングで足りる）。
 ///
-/// libc との機械照合は未導入（dev-dependencies に `libc` が無い。依存の追加は承認事項で #3290 で追う）。番号の出典は Linux
-/// `include/uapi/asm-generic/signal.h` と macOS `sys/signal.h`（SIGINT=2・SIGTERM=15）。waitid・poll・`O_NONBLOCK` の値は末尾の `abi_values`
-/// で具体値として固定する。
+/// 番号の出典は Linux `include/uapi/asm-generic/signal.h` と macOS `sys/signal.h`（SIGINT=2・SIGTERM=15）。宣言は各 `libc_abi`
+/// で `libc` と照合し、waitid・poll・`O_NONBLOCK` の値は末尾の `abi_values` で具体値として固定する。
 ///
 /// fork した子への継承: 登録したハンドラは exec しない `fork` の子へ引き継がれ、
 /// そうした子は停止シグナルでは死なない（atomic を立てるだけ）。
@@ -218,8 +241,8 @@ pub fn poll_writable(
 
 /// `open(2)` の `O_NONBLOCK`（CRI-6・REPAIR-5）。利用者は 2 つ: `/proc/self/fd/N` の開き直し（streaming の attach。`None` なら開き直さない）
 /// と、pod_holder の保持役 bin の open（`None` なら固定文言の `FAILED_PRECONDITION` で拒否する。MVM-4・REPAIR-1）。値は Linux の
-/// `include/uapi/asm-generic/fcntl.h`（x86_64・aarch64 とも 0o4000）。他の組は `None`（開き直さず共有記述の経路を使う）。`libc`
-/// の機械照合は plugin-cri には未導入（#3290）で、値は `abi_values` で具体値として固定する。
+/// `include/uapi/asm-generic/fcntl.h`（x86_64・aarch64 とも 0o4000）。他の組は `None`（開き直さず共有記述の経路を使う）。
+/// 値は `libc_abi` で `libc` と照合し、`abi_values` で具体値として固定する。
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -300,6 +323,31 @@ mod poll_imp {
             Ok(WritePoll::NotReady)
         }
     }
+
+    /// `poll` の宣言・`PollFd`・`POLL*` を `libc` と照合する（MVM-4・REPAIR-12）。
+    #[cfg(test)]
+    mod libc_abi {
+        use std::mem::offset_of;
+
+        use super::PollFd;
+
+        const _: () = assert!(super::POLLOUT == libc::POLLOUT);
+        const _: () = assert!(super::POLLERR == libc::POLLERR);
+        const _: () = assert!(super::POLLHUP == libc::POLLHUP);
+        const _: () = assert!(super::POLLNVAL == libc::POLLNVAL);
+
+        const _: () = assert!(size_of::<PollFd>() == size_of::<libc::pollfd>());
+        const _: () = assert!(align_of::<PollFd>() == align_of::<libc::pollfd>());
+        const _: () = assert!(offset_of!(PollFd, fd) == offset_of!(libc::pollfd, fd));
+        const _: () = assert!(offset_of!(PollFd, events) == offset_of!(libc::pollfd, events));
+        const _: () = assert!(offset_of!(PollFd, revents) == offset_of!(libc::pollfd, revents));
+
+        // `NfdsT` が `libc::nfds_t` と同じ型であることも、この代入で確かめる。
+        const _: unsafe extern "C" fn(*mut PollFd, libc::nfds_t, libc::c_int) -> libc::c_int =
+            super::poll;
+        const _: unsafe extern "C" fn(*mut libc::pollfd, libc::nfds_t, libc::c_int) -> libc::c_int =
+            libc::poll;
+    }
 }
 
 #[cfg(not(any(
@@ -344,6 +392,55 @@ mod waitid_abi {
     /// `siginfo_t`（128 バイト）の受け皿。0 で初期化して渡す。
     #[repr(C, align(8))]
     pub(super) struct SigInfoBuf(pub(super) [u8; 128]);
+
+    unsafe extern "C" {
+        // SAFETY（宣言そのものの妥当性）: POSIX / Linux の `int waitid(idtype_t, id_t, siginfo_t *, int)`。
+        // `idtype_t` と `id_t`（`id_t` は `u32`）は int 幅、`SigInfoBuf` は `siginfo_t` と同じ大きさと整列。
+        pub(super) fn waitid(idtype: i32, id: u32, infop: *mut SigInfoBuf, options: i32) -> i32;
+    }
+
+    /// `waitid` の宣言と定数・`SigInfoBuf` を `libc` と照合する（MVM-4・REPAIR-12）。
+    ///
+    /// 対象外: `SI_PID_OFFSET`（`libc::siginfo_t` の `si_pid` は非公開の共用体の中で、`offset_of!` で取れない。
+    /// 値は `abi_values` で固定する）。
+    #[cfg(test)]
+    mod libc_abi {
+        use super::SigInfoBuf;
+
+        // 自前の `idtype` は `i32`、`libc::idtype_t` は `c_uint`。負でないことを確かめてから同じ幅で比べる。
+        const _: () = assert!(size_of::<i32>() == size_of::<libc::idtype_t>());
+        const _: () = assert!(super::P_PID >= 0 && super::P_PID.cast_unsigned() == libc::P_PID);
+        const _: () = assert!(super::WEXITED == libc::WEXITED);
+        const _: () = assert!(super::WNOHANG == libc::WNOHANG);
+        const _: () = assert!(super::WNOWAIT == libc::WNOWAIT);
+
+        const _: () = assert!(size_of::<SigInfoBuf>() == size_of::<libc::siginfo_t>());
+        const _: () = assert!(align_of::<SigInfoBuf>() == align_of::<libc::siginfo_t>());
+
+        // `idtype` と `infop` の型は自前と `libc` で違うため、関数の型は別々に書く（幅と大きさは上で照合済み）。
+        const _: unsafe extern "C" fn(
+            libc::c_int,
+            libc::id_t,
+            *mut SigInfoBuf,
+            libc::c_int,
+        ) -> libc::c_int = super::waitid;
+        const _: unsafe extern "C" fn(
+            libc::idtype_t,
+            libc::id_t,
+            *mut libc::siginfo_t,
+            libc::c_int,
+        ) -> libc::c_int = libc::waitid;
+    }
+}
+
+/// `O_NONBLOCK` を `libc` と照合する（MVM-4・REPAIR-12）。対象外: 値を持たない `None` の腕。
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod libc_abi {
+    const _: () = assert!(matches!(super::O_NONBLOCK, Some(f) if f == libc::O_NONBLOCK));
 }
 
 /// 自分の子が終了済みかを、回収せずに確かめる（Linux の x86_64・aarch64 のみ。H6・CRI-2・SEC-5・REPAIR-5）。
@@ -353,7 +450,7 @@ mod waitid_abi {
 /// は終了済み（未回収のまま）、`Ok(false)` は未終了。自分の子でない pid・回収済みの pid などは
 /// `Err`（呼び出し側は判定不能として fail-closed に扱う）。
 ///
-/// 番号とレイアウトの出典（`libc` による機械照合は未導入で #3290 で追う。値は `abi_values` で固定）:
+/// 番号とレイアウトの出典（`waitid_abi::libc_abi` で `libc` と照合し、値は `abi_values` で固定）:
 /// `P_PID=1`・`WEXITED=4`・`WNOHANG=1`・`WNOWAIT=0x0100_0000` は Linux `include/uapi/linux/wait.h`。`siginfo_t` は 128 バイトで、`si_pid` は
 /// `include/uapi/asm-generic/siginfo.h` の 64 ビット（`__ARCH_SI_PREAMBLE_SIZE = 4 * sizeof(int)`）でオフセット 16 の `int`（x86_64・aarch64
 /// とも同じ）。
@@ -362,13 +459,7 @@ mod waitid_abi {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn child_exit_observed(pid: std::num::NonZeroU32) -> std::io::Result<bool> {
-    use waitid_abi::{P_PID, SI_PID_OFFSET, SigInfoBuf, WEXITED, WNOHANG, WNOWAIT};
-
-    unsafe extern "C" {
-        // SAFETY（宣言そのものの妥当性）: POSIX / Linux の `int waitid(idtype_t, id_t, siginfo_t *, int)`。
-        // `idtype_t` と `id_t`（`id_t` は `u32`）は int 幅、`SigInfoBuf` は `siginfo_t` と同じ大きさと整列。
-        fn waitid(idtype: i32, id: u32, infop: *mut SigInfoBuf, options: i32) -> i32;
-    }
+    use waitid_abi::{P_PID, SI_PID_OFFSET, SigInfoBuf, WEXITED, WNOHANG, WNOWAIT, waitid};
 
     loop {
         let mut info = SigInfoBuf([0; 128]);
@@ -415,7 +506,7 @@ pub(crate) mod fd_passing;
 ///
 /// 呼び出し元は `userns_helper::helper` だけ。`unsafe` はこのモジュールの中に閉じ、公開するのは安全な関数のみ
 /// （coding-rust.md「事前承認の範囲」）。LP64 の x86_64・aarch64 の Linux だけ実装し、他の組は `Unsupported` を返す
-/// （helper は fail-closed で終了する）。値は net の `sys/holder.rs` の宣言と同じで、`abi_values` で具体値として固定する。
+/// （helper は fail-closed で終了する）。値は `libc_abi` で `libc` と照合し、`abi_values` で具体値として固定する。
 #[cfg(target_os = "linux")]
 pub(crate) mod hardening {
     #[cfg(all(
@@ -482,6 +573,19 @@ pub(crate) mod hardening {
                 assert_eq!(PR_SET_DUMPABLE, 4);
                 assert_eq!(SYS_CLOSE_RANGE, 436);
             }
+        }
+
+        /// `prctl`・`syscall` の宣言と定数を `libc` と照合する（MVM-4・REPAIR-12）。
+        #[cfg(test)]
+        mod libc_abi {
+            const _: () = assert!(super::PR_GET_DUMPABLE == libc::PR_GET_DUMPABLE);
+            const _: () = assert!(super::PR_SET_DUMPABLE == libc::PR_SET_DUMPABLE);
+            const _: () = assert!(super::SYS_CLOSE_RANGE == libc::SYS_close_range);
+
+            const _: unsafe extern "C" fn(libc::c_int, ...) -> libc::c_int = super::prctl;
+            const _: unsafe extern "C" fn(libc::c_int, ...) -> libc::c_int = libc::prctl;
+            const _: unsafe extern "C" fn(libc::c_long, ...) -> libc::c_long = super::syscall;
+            const _: unsafe extern "C" fn(libc::c_long, ...) -> libc::c_long = libc::syscall;
         }
     }
 
@@ -665,7 +769,7 @@ mod tests {
 
 /// waitid・poll・`O_NONBLOCK` の ABI 値の具体値の固定（MVM-4・REPAIR-12・CRI-2）。
 ///
-/// plugin-cri は dev-dependency の `libc` を持たない（承認は #3290）ため libc との照合ではなく、カーネル / libc の
+/// `libc` との照合（各 `libc_abi`）とは別に、カーネル / libc の
 /// ヘッダ由来の値を具体値で固定する。`const _` の assert は `cargo check --all-targets` でも評価されるので、
 /// `cross-target-check` の aarch64-unknown-linux-gnu でも値が照合される。
 #[cfg(test)]

@@ -57,17 +57,18 @@ pub trait CgroupOps {
 pub fn delegate<O: CgroupOps>(ops: &mut O) -> io::Result<()> {
     ops.mount_cgroup2()?;
     ops.write(Path::new(SUBTREE_CONTROL), ENABLE)?;
+    // パスはゲスト（Linux）のものなので、ビルドした OS の区切りに依らず `/` で組む（`Path::join` を使わない）。
     for (dir, enable) in LAYOUT {
-        let dir = Path::new(dir);
-        ops.mkdir(dir)?;
-        ops.chown_to_guest(dir)?;
+        ops.mkdir(Path::new(dir))?;
+        ops.chown_to_guest(Path::new(dir))?;
         for f in DELEGATED_FILES {
-            ops.chown_to_guest(&dir.join(f))?;
+            ops.chown_to_guest(Path::new(&format!("{dir}/{f}")))?;
         }
         if enable {
-            let sc = dir.join(SUBTREE_CONTROL);
-            ops.write(&sc, ENABLE)?;
-            if !has_all_controllers(&ops.read(&sc)?) {
+            let sc = format!("{dir}/{SUBTREE_CONTROL}");
+            let sc = Path::new(&sc);
+            ops.write(sc, ENABLE)?;
+            if !has_all_controllers(&ops.read(sc)?) {
                 return Err(io::Error::from_raw_os_error(EINVAL));
             }
         }
@@ -88,7 +89,7 @@ fn has_all_controllers(content: &str) -> bool {
 /// CLI 用のリーフ cgroup の `cgroup.procs`。
 #[cfg(any(test, target_os = "linux"))]
 fn cli_procs() -> std::path::PathBuf {
-    Path::new(CGROUP_ROOT).join("fandhe/cli/cgroup.procs")
+    format!("{CGROUP_ROOT}/fandhe/cli/cgroup.procs").into()
 }
 
 /// ゲスト内 CLI を `fandhe/cli` へ入れ、[`GUEST_UID`]:[`GUEST_GID`]（補助グループ 0 件）へ降格してから exec する。
@@ -124,9 +125,10 @@ mod tests {
     #[test]
     fn mac4_core3_4658_fixed_values() {
         assert_eq!((GUEST_UID, GUEST_GID), (1000, 1000));
+        // 文字列で比べる（Windows の `Path` の比較は `/` と `\` を同じ区切りとみなすため）。
         assert_eq!(
-            cli_procs(),
-            Path::new("/sys/fs/cgroup/fandhe/cli/cgroup.procs")
+            cli_procs().to_str(),
+            Some("/sys/fs/cgroup/fandhe/cli/cgroup.procs")
         );
     }
 }

@@ -7,8 +7,8 @@
 //!   4 種のみ。これ以外（Docker schema 1 を含む）は `Unimplemented` で拒否する（互換範囲の最終確定は spec で検討中）。
 //! - pull で受けるレイヤーは gzip の 2 種（`application/vnd.oci.image.layer.v1.tar+gzip`・
 //!   `application/vnd.docker.image.rootfs.diff.tar.gzip`）のみ。それ以外（zstd は #2029 で保留中）は blob 取得前に
-//!   `ensure_supported_layer_media_types` が `Unimplemented` で拒否する（ERR-1）。非圧縮 tar を受けるかは暫定で
-//!   「受けない」とし、オーナー確認待ち。集合は `crate::layer::LAYER_MEDIA_TYPES` から導出する（#2311）。
+//!   `ensure_supported_layer_media_types` が `Unimplemented` で拒否する（ERR-1）。非圧縮 tar は受けない（決定と理由は
+//!   `crate::layer::LAYER_MEDIA_TYPES` の doc）。集合は `crate::layer::LAYER_MEDIA_TYPES` から導出する（#2311）。
 //! - 本文は非信頼入力。`unwrap` / `expect` / 添字アクセスを使わず、不正な JSON・必須項目の欠落・不正な digest は
 //!   `DataLoss`。message は固定文で本文の断片は載せない（例外: 未対応のレイヤーの `mediaType` は長さを制限して載せる）。
 //! - 未実装（REPAIR-3）: 本文のハッシュと参照 digest・`Docker-Content-Digest` の突合（#405）。返す値は未検証。

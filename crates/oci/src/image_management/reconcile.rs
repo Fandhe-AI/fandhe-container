@@ -34,7 +34,7 @@
 //!   世代一致）で外す。確定済みへ変わっていたら（`bind` が済んだ）外さない。呼び出しはゲート排他の下
 //!   （`*_quiesced` 入口）に限る。
 //! - `Present` は確定・未確定とも残す。未確定のまま状態がある場合は `bind` 前のクラッシュで、GC は参照数に数える
-//!   （余分に残す側に誤るだけ）。確定へは昇格しない（オーナー確認待ち。#2495）。状態の削除後は「未確定かつ
+//!   （余分に残す側に誤るだけ）。確定へは昇格しない（決定 4。`docs/design/container-ref-reconcile.md`）。状態の削除後は「未確定かつ
 //!   `Absent`」になり回収される。
 
 use super::{ContainerRefEntry, ContainerRefId, ImageStore};

@@ -1,14 +1,14 @@
 # イメージストア root の検査の基準と残りの判断記録
 
-`ImageStore::open` / `with_table`（`crates/oci/src/image_management/store.rs`）が行う root と祖先の信頼検査について、オーナー判断が要る基準と、残りの論点の採否・根拠を整理する。
+`ImageStore::open` / `with_table`（`crates/oci/src/image_management/store.rs`）が行う root と祖先の信頼検査について、基準の決定と、残りの論点の採否・根拠を記録する。
 
-> 位置づけ: **論点 1（権限ビットと root の所有者の基準）はオーナー承認待ち（#2547）**。本書は判断材料であり決定ではない。決まるまで現行の挙動（`0o022` 拒否・root は実効 uid の所有）を保つ（REPAIR-3）。論点 2〜5 は実装者が採否を決めた記録。
+> 位置づけ: **論点 1（権限ビットと root の所有者の基準）は 2026-11-24 にオーナーが現行の維持（案 A + 案 A'）に決めた（[#2547 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/2547#issuecomment-7127615275)）**。論点 2〜5 は実装者が採否を決めた記録。
 
 - 対象ビヘイビア: OCI-7・SEC-1（関連: REPAIR-3・REPAIR-7）
 - 関連 issue: #2547（本書）・#2381 / PR #2521（検査の導入）・#2428（Windows の対の判断。案 C〔恒久拒否〕に決定済み・2026-11-09。#4333 で `ImageStore::open` に反映）・#1318 / #1837（libc 照合）・#1906（macos-shared-vm.md・MAC-4）
 - 作成日: 2026-10-23
 
-## 1. 論点 1: 権限ビットと root の所有者の基準（オーナー判断待ち）
+## 1. 論点 1: 権限ビットと root の所有者の基準（現行を保つ）
 
 ### 1-a. 権限ビット
 
@@ -26,7 +26,9 @@
 
 祖先の基準（root か実効 uid の所有）はどの案でも変えない。
 
-Agent の推奨（決定ではない）: 案 A + 案 A'（現行維持）。既定 umask の root を壊さず、所有者の基準が core と揃っているため。
+決定: 案 A + 案 A'（現行維持。2026-11-24・#2547）。権限ビットは `0o022` の拒否で既定 umask の 0755 を受け、root の所有者は実効 uid のみ（祖先は root か実効 uid）で core の `verify_root` と揃える。
+
+- 理由: 普通に作ったフォルダを壊さず、実行層と基準が揃う。0755 で他者に見えるのは持っているイメージの識別子の一覧だけ。後から厳しくできる
 
 ## 2. 論点 2: macOS の拡張 ACL（今は拒否しない）
 
@@ -91,7 +93,9 @@ fd 起点の名前解決は `RESOLVE_NO_XDEV` を常に付けるため、root �
 
 issue #1318 の決定は当初 oci を含まなかったが、#2590 のオーナーコメント（2026-10-23）で oci の dev 依存 `libc` が承認され、`geteuid` の型と `sys/at.rs` の番号・フラグ・`OpenHow`・関数の型を `ffi-libc-check.md` の方式で照合している。#2638 で足した `renameat` の宣言も同じ PR で `sys/at.rs` の `libc_abi` に照合を足した。
 
-## 5. 未決事項（論点 1 の決定後に変える箇所）
+## 5. 論点 1 を厳しくするときに変える箇所
+
+論点 1 は現行を保つ決定のため、コードと試験の変更は無い。後から厳しくする場合は次を変える。
 
 - `verify_root_meta` の権限の定数と所有者の判定（`store.rs`）
 - `store.rs` の試験の期待値、cli の `cli1_oci7_sec1_store_root_mode_checks` と `binary_entry.rs` の 0755 受理の期待

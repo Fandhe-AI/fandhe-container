@@ -1,6 +1,6 @@
 # plugin-cri の再起動をまたぐ sandbox・コンテナ記録の再採用の設計と実装単位（CRI-1・CRI-2・OCI-7・CORE-1・REPAIR-3）
 
-設計記録（#2902）。コードは本変更で変えない。実装は「実装単位」の各 issue で行う。オーナー確認が要る点は「要確認事項」に分けた（1 は 2026-11-19 にオーナーが判断済み。3 は #2931 で実装済み。2 は未取得）。
+設計記録（#2902）。コードは本変更で変えない。実装は「実装単位」の各 issue で行う。オーナー確認が要る点は「要確認事項」に分けた（1 は 2026-11-19、2・3 は 2026-11-24 にオーナーが決定済み）。
 
 ## 背景
 
@@ -45,7 +45,7 @@
 
 - serde を使わない。固定のヘッダ行（LF・ASCII。版の行 `fandhe-cri-sandbox-record v2` / `fandhe-cri-container-record v2`（sandbox は #2940、コンテナは #4322 で v2。どちらも v1 を復号で受ける）、キー順固定のスカラー項目）と、`config=<長さ>` の行に続く長さちょうどの prost 符号化した `PodSandboxConfig` / `ContainerConfig`。prost は既存依存で、新規依存は足さない
 - 復号は厳密にする。版の完全一致・キー順固定・重複/未知キー/余分な行/CRLF なし・ID とファイル名の一致・長さの上限（config は `MAX_CONFIG_ENCODED_BYTES`、記録全体の上限を先に確認）。復号後に `config_limits` と同じ上限検証を通し、RunPodSandbox/CreateContainer と同じ上限を再採用時にも効かせる。違反は `InvalidArgument`（入力値をメッセージに載せない。REPAIR-4）
-- 秘密の最小化: `ContainerConfig.envs` は記録に書かない（Status/List は返さず、bundle 作成後は不要）。`command`・`args` も応答に出ないため書かない案があるが、推奨は envs だけを除く（要確認事項 2）
+- 秘密の最小化: `ContainerConfig.envs` は記録に書かない（Status/List は返さず、bundle 作成後は不要）。`command`・`args` は除かない（要確認事項 2 で決定）
 - 保持量（`retained_bytes`）は読み込み時に再計算し、記録に書かない
 - v1 の実装（R1・#2930。`crates/cri/src/runtime_service/record.rs`）: 「LF・ASCII」はキーと版の行が ASCII という意味で、値は LF 以外の制御文字（CR を含む）を含まない UTF-8（`log_path` は非 ASCII を許す）。sandbox の鍵は `id`・`state`・`created_at`・`runtime_handler`・`pending`・`network_owned`・`network_pending`・`config`、コンテナの鍵は `id`・`pod_sandbox_id`・`state`・`in_flight`（種類。`-` は無し）・`created_at`・`started_at`・`finished_at`・`exit_code`・`termination`・`stop_signal`・`instance`（v2 のみ。create 時に実行層が報告したインスタンスの正準形 u64、無ければ `-`。v1 の記録は行が無く `None`。#4322）・`log_path`・`user`・`image_id`・`image_ref`・`image_tag`・`config`（値のない項目は `-`）の順。整数は正準形（先頭 0・`+`・`-0` なし）、ID は 64 文字の小文字 16 進。config 部は復号後に再符号化した長さが `config=` の長さと一致することを要求し、未知フィールド・重複フィールド・非正準な符号化を拒否する。コンテナは `envs` が空であることも要求する。`image_ref`・`image_tag` は `ResolvedImage` と同じ判定を構築の前に適用し、不正値を黙って落とさず拒否する
 - 版を上げる条件: 保持役の素性（R11 #2940）は sandbox 記録 v2 の `holder=` で実装済み（下記「保持役の pid と素性」）。`pod_netns`・provider 識別子（R12 #2941）の鍵を足すときは、sandbox 記録・コンテナ記録とも `v3` とする（版は一覧の完全一致で受けるため、旧版の扱いはその issue で決める）。v1 のコンテナ記録は次の状態遷移の `put` で v2 に書き換わる。ダウングレードで旧バイナリが v2 を読むと `malformed` として数えられ、記録は消されず残る（#4322）
@@ -120,11 +120,9 @@ CORE-10 への当てはめ（CORE-10 の目標 0.136 秒、Linux の Docker 0.29
 判断:
 
 - 先に決めた閾値は、tmpfs で目標の 1% 以上、またはディスク上の FS で目標の 5% 以上なら後続の案を書く。tmpfs（既定の状態ルート）は閾値を大きく下回り、現時点で後続は不要。ディスク上の FS（ext4）は閾値の 5% をわずかに超える
-- 状態ルートがディスク上にあるのは、`--state-root` の明示や `XDG_RUNTIME_DIR` を持たない環境など既定から外れた運用に限られる。この計測だけでは、そうした運用を CORE-10 の対象に含めるかは決まらない。オーナーの判断を待つ選択肢として、次を並べる（決定ではない）
-  1. 状態ルートを tmpfs に置く運用を前提として明記する（コードの変更なし）
-  2. CreateContainer の write-ahead と確定版の fsync を、安全が崩れない範囲で 1 組にまとめる（put 4 → 3 回）
-  3. 一時ファイルの fsync を `fdatasync` 相当にする。ディレクトリの fsync と合わせた耐久性の保証を再確認してから決める
-  4. 安全と言える箇所（write-ahead の後始末など）でディレクトリの fsync を省く
+- 5% は spec の値ではなく本リポの自前の目安である。ディスク上の FS（ext4）では、fsync の増分が CORE-10 の目標値 0.136 秒の約 6% に当たる
+- 前提（2026-11-24 のオーナー決定・[#3314 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/3314#issuecomment-7127613205)）: CORE-10 の起動経路の計測は状態ルートが tmpfs 上にある前提とする。状態ルートをディスク上に置く運用（`--state-root` の明示や `XDG_RUNTIME_DIR` を持たない環境など既定から外れた運用）は CORE-10 の対象に含めない。コードは変えない（既定の置き場の tmpfs では目標の約 0.1% のため）。fsync をまとめる・`fdatasync` 相当にする・ディレクトリの fsync を省く案は採らない
+- 値は負荷のある VM で採った暫定値で、基準値の確定（#230）で見直す
 - 再計測は上記コマンドで手元で行える。値は FS・ホストの種類・負荷で大きく変わるため、他の環境では取り直す
 
 ## 起動時の読み込みと照合（fail-closed）
@@ -224,15 +222,15 @@ CORE-10 への当てはめ（CORE-10 の目標 0.136 秒、Linux の Docker 0.29
 | 孤児ディレクトリ | `cleanupOrphanedIDDirs` で削除 | CRI 記録なしかつ core が Absent の bundle だけ回収 |
 | 自動停止 | しない | しない（kubelet の Stop/Remove に委ねる） |
 
-## 要確認事項（1 はオーナー判断済み・3 は #2931 で実装済み。2 は未取得で、既定は安全側）
+## 要確認事項（すべてオーナー判断済み）
 
 1. 保持役を再起動をまたいで生かすか（2026-11-19 にオーナーが (b) で確定）
    - (a) supervisor と同じ `systemd-run --user --scope` で切り離して起動し、pidfd・starttime・ns の素性照合で再採用する。#2838 の「直接の子・zombie で pid 固定」と H2（#2874）の修正が要る。#2874 は open なので、採るなら H2 の前に設計を改める
    - (b) #2838 のまま。再起動後は NotReady で、kubelet が pod を作り直す
    - (a) は採らない（2026-11-13 のオーナー判断・#4635）。pid の再利用・starttime の照合・boot id の記録が要り、攻撃面が増えるため。boot id も記録しない。再起動後の保持役の素性は診断と終了済みの確認だけに使う。(a) を採る場合は別 issue で、#2941（`network_owned`・`pod_netns` の永続）と整合させて再設計する
    - (b) で確定した。pid を共有する pod（[pod-namespace-holder.md](pod-namespace-holder.md)「pid の共有」）は、plugin-cri の停止で pod-init ごと即座に止まることも受け入れた
-2. `ContainerConfig` の `command`・`args` も記録から除くか（推奨は envs だけ除く）
-3. インスタンスロックの導入（推奨）
+2. `ContainerConfig` の `command`・`args` も記録から除くか: 除かない。記録から除くのは `envs` だけで、R1 の記録形式は変えない（2026-11-24 にオーナーが決定・[#3030 のコメント](https://github.com/Fandhe-AI/fandhe-container/issues/3030#issuecomment-7127614138)）
+3. インスタンスロックの導入: R3（#2931・PR #3006）の実装を事後承認した（2026-11-24・#3030）
 
 ## 実装単位
 
@@ -256,6 +254,7 @@ CORE-10 への当てはめ（CORE-10 の目標 0.136 秒、Linux の Docker 0.29
 
 ## 停止の契約（#3226・CRI-1・CORE-1・PLUG-12・REPAIR-3・REPAIR-4・REPAIR-5）
 
+- 値の承認: `PLUGIN_SHUTDOWN_GRACE`（10 秒）と `INSTANCE_LOCK_TIMEOUT`（5 秒）は 2026-11-24 にオーナーが承認した（#3030）
 - 対象シグナル: SIGTERM・SIGINT（同じ扱い）。SIGHUP は対象外（既定動作で即終了）。最初の 1 つだけを記録し、2 回目以降は何もしない
 - 受け方の判断: `crates/plugin-cri/src/sys.rs` の自前 `signal(3)` 宣言（ハンドラは `static AtomicI32` の compare_exchange のみ）。tokio の `signal` feature は workspace 依存の feature 変更で承認が要るため不採用。`signalfd` は exec 後の子へマスクが継承されるため、self-pipe は FFI が増えるため不採用（検知は 100ms 周期の atomic ポーリング）。ハンドラは監査 relay の fork の後に登録し、登録失敗・未確認の Linux アーキテクチャは起動しない（fail-closed）
 - 受付の停止: ストリーミングサーバーの TCP listener も同時に閉じる（上限は延ばさない。`cri-streaming-server.md` の「plugin-cri での起動と停止（#3754）」）。シグナルを受けたら listener を即座に閉じる（tonic はドレイン中も incoming を持ち続けるため、`server::StopOnShutdown` が drop する）。socket は `UdsListener::drop` が bind 時の dev/ino と一致する場合だけ検証済みディレクトリの fd 基点で unlink する。起動段（ロック取得・pull の回収・記録の再採用）は段の境界でだけ受信を見て、受けていれば bind せずに終了コード 0 で終える

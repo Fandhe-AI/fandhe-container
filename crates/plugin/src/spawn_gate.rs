@@ -11,7 +11,9 @@
 //! - このゲートを通る生成（[`create_fds`]）と spawn（[`spawn`]）
 //!   どうしは同時に起きない（生成どうしは並行できる）。unix の全 OS で同じ挙動にする（REPAIR-1）。
 //! - 効かない範囲: 本 crate の外（core・cli 等）の `Command::spawn` との組。プロセス全体のロックが std に無いため
-//!   crate 単独では塞げない。
+//!   crate 単独では塞げない。残余として現状維持とする（自前の `posix_spawn` と `pre_exec` の案は採らない。
+//!   [#3261 のオーナー判断](https://github.com/Fandhe-AI/fandhe-container/issues/3261#issuecomment-7127616824)）。
+//!   見直す条件: macOS 版の着手時。
 //! - 効かない範囲（feature `grpc` と `connect_unix`）: macOS の tokio / mio の `accept` と client connect、`sys::connect_unix`
 //!   の分岐もゲートの外で非原子。grpc の listener の bind は `transport` の bind（ゲートの中）で作った fd を
 //!   `F_DUPFD_CLOEXEC` で複製するので原子的。

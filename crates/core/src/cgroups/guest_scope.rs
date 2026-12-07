@@ -14,9 +14,10 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::time::Duration;
 
 use super::{
-    CGROUP_DIR_MODE, CgroupError, CgroupName, CgroupStep, EVACUATION_LEAF, PROCS_LIMIT, cstring,
-    exec_kill::wait_unpopulated, io_error, open_cgroup_dir, open_cgroup_root, parse_procs,
-    read_iface, read_self_cgroup, remove_verified_at, sys_error, verify_delegated_scope,
+    CGROUP_DIR_MODE, CONTAINER_PREFIX, CgroupError, CgroupName, CgroupStep, EVACUATION_LEAF,
+    NAME_MAX, PROCS_LIMIT, cstring, exec_kill::wait_unpopulated, io_error, open_cgroup_dir,
+    open_cgroup_root, parse_procs, read_iface, read_self_cgroup, remove_verified_at, sys_error,
+    verify_delegated_scope,
 };
 use crate::oci_runtime::CgroupRemoval;
 use crate::sys::{self, SysError};
@@ -25,9 +26,25 @@ use crate::traits::{CgroupPlacement, CgroupScope, ContainerId, ErrorCode, TraitE
 /// `/sys/fs/cgroup` 起点のスコープの親（guest-init の `fandhe/containers`）。
 const GUEST_PARENT: [&str; 2] = ["fandhe", "containers"];
 
-/// コンテナ `id` のゲストのスコープ（`/fandhe/containers/fc-<id>`）。名前の規則は [`CgroupName::new`]。
+/// ゲストのスコープの名前 `fc-<id>`。
+///
+/// [`CgroupName::new`] と違い ID `runtime` も受ける。スコープは `containers/` の直下で、退避リーフ
+/// `containers/fc-<id>/fc-runtime` とは階層が違うため衝突しない。上限は同じ 255 バイト。
+fn guest_scope_name(id: &ContainerId) -> Result<CgroupName, CgroupError> {
+    let name = format!("{CONTAINER_PREFIX}{}", id.as_str());
+    if name.len() > NAME_MAX {
+        return Err(CgroupError::new(
+            ErrorCode::InvalidArgument,
+            CgroupStep::CreateChild,
+            "cgroup name exceeds 255 bytes",
+        ));
+    }
+    Ok(CgroupName(name))
+}
+
+/// コンテナ `id` のゲストのスコープ（`/fandhe/containers/fc-<id>`）。名前の規則は `guest_scope_name`。
 pub fn guest_container_scope(id: &ContainerId) -> Result<CgroupScope, TraitError> {
-    let name = CgroupName::new(id).map_err(|e| TraitError::new(e.code, e.message))?;
+    let name = guest_scope_name(id).map_err(|e| TraitError::new(e.code, e.message))?;
     CgroupScope::new(&format!(
         "/{}/{}/{}",
         GUEST_PARENT[0],
@@ -64,7 +81,7 @@ pub fn guest_cli_placement() -> Result<GuestCliPlacement, CgroupError> {
 /// - エラー: 作成・移動・確認のどれかの失敗。移動の後の確認の失敗では元へ戻さない（呼び出し元は起動を止める）
 pub fn enter_guest_container_scope(id: &ContainerId) -> Result<(), CgroupError> {
     let step = CgroupStep::CreateChild;
-    let name = CgroupName::new(id)?;
+    let name = guest_scope_name(id)?;
     let parent = open_guest_parent()?;
     let c = cstring(step, name.as_str())?;
     match sys::mkdir_at(parent.as_fd(), &c, CGROUP_DIR_MODE) {
@@ -112,7 +129,7 @@ where
             "recorded cgroup scope is not the guest container scope",
         ));
     }
-    let name = CgroupName::new(id).map_err(|e| TraitError::new(e.code, "invalid container id"))?;
+    let name = guest_scope_name(id).map_err(|e| TraitError::new(e.code, "invalid container id"))?;
     let Some(ops) = FdGuestScope::open(&name).map_err(|e| kept(e.code, Stage::Open))? else {
         return Ok(CgroupRemoval::NotPresent);
     };
@@ -129,7 +146,7 @@ pub fn reclaim_unrecorded_guest_container_scope(
     id: &ContainerId,
     supervisor_wait: Duration,
 ) -> Result<CgroupRemoval, TraitError> {
-    let name = CgroupName::new(id).map_err(|e| TraitError::new(e.code, "invalid container id"))?;
+    let name = guest_scope_name(id).map_err(|e| TraitError::new(e.code, "invalid container id"))?;
     let Some(ops) = FdGuestScope::open(&name).map_err(|e| kept(e.code, Stage::Open))? else {
         return Ok(CgroupRemoval::NotPresent);
     };
@@ -388,6 +405,22 @@ mod tests {
         assert_eq!(
             err.message(),
             "guest container scope kept: failed to open it"
+        );
+    }
+
+    /// MAC-4・CORE-3: create が受ける ID `runtime` もゲストのスコープを持つ（退避リーフとは階層が違う）。
+    #[test]
+    fn mac4_4659_runtime_id_has_a_guest_scope() {
+        let id = ContainerId::new("runtime".to_owned()).unwrap();
+        assert_eq!(
+            guest_container_scope(&id).unwrap().as_str(),
+            "/fandhe/containers/fc-runtime"
+        );
+        assert_eq!(guest_scope_name(&id).unwrap().as_str(), "fc-runtime");
+        let over = ContainerId::new("a".repeat(253)).unwrap();
+        assert_eq!(
+            guest_scope_name(&over).unwrap_err().code,
+            ErrorCode::InvalidArgument
         );
     }
 

@@ -68,9 +68,18 @@ pub mod console_ctrl_test {
         crate::sys::add_console_ctrl_handler()
     }
 
-    /// 受け口が Ctrl+C・Ctrl+Break を受けたか。
-    pub fn received() -> bool {
-        crate::sys::console_ctrl_received()
+    /// 受け口の受信状態。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ConsoleCtrlState {
+        /// Ctrl+C・Ctrl+Break を受けたか。
+        pub received: bool,
+    }
+
+    /// 受け口の受信状態を返す。
+    pub fn state() -> ConsoleCtrlState {
+        ConsoleCtrlState {
+            received: crate::sys::console_ctrl_received(),
+        }
     }
 
     /// 同じコンソールのプロセスグループ `group` へ Ctrl+Break を送る。

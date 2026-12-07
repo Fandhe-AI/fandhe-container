@@ -187,10 +187,9 @@ mod windows {
     fn fake_helper_ctrl_wait(dir: &Path) -> ExitCode {
         fandhe_container_cli::console_ctrl_test::install().expect("install handler");
         std::fs::write(dir.join(CTRL_READY), b"").expect("ready");
-        wait_for(
-            "ctrl+break",
-            fandhe_container_cli::console_ctrl_test::received,
-        );
+        wait_for("ctrl+break", || {
+            fandhe_container_cli::console_ctrl_test::state().received
+        });
         std::fs::write(dir.join(CTRL_GOT), b"").expect("got");
         wait_for("release", || dir.join(CTRL_RELEASE).exists());
         ExitCode::from(42)

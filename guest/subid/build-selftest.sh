@@ -69,6 +69,12 @@ cat >"$stubs/cc-musl" <<'EOF'
 case "$1" in -dumpmachine) echo aarch64-linux-musl ;; --version) echo "stub-cc 1.0" ;; esac
 EOF
 printf '#!/bin/sh\necho x86_64-linux-gnu\n' >"$stubs/cc-glibc"
+cat >"$stubs/cc-hang" <<EOF
+#!/bin/sh
+sleep 300 &
+echo \$! > "$sandbox/cc-child.pid"
+sleep 300
+EOF
 cat >"$stubs/curl-ok" <<EOF
 #!/bin/sh
 out=""
@@ -207,6 +213,22 @@ pid="$(cat "$sandbox/child.pid" 2>/dev/null || true)"
 if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then ok; else ng "build timeout: child $pid still alive or pid missing"; fi
 [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
 [ ! -e "$sandbox/out9" ] && ok || ng "build timeout: output created"
+
+# 9b. コンパイラが応答しない: 3・子プロセスもグループごと消える・出力を作らない
+rm -f "$sandbox/cc-child.pid"
+run_build "${std_env[@]}" "GUEST_SUBID_PROBE_TIMEOUT=1" -- \
+    --output-dir "$sandbox/out9b" --cc "$stubs/cc-hang" --tarball "$good_tar"
+expect_err "compiler probe timeout" 3 toolchain-timeout
+pid="$(cat "$sandbox/cc-child.pid" 2>/dev/null || true)"
+if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then ok; else ng "compiler probe timeout: child $pid still alive or pid missing"; fi
+[ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
+[ ! -e "$sandbox/out9b" ] && ok || ng "compiler probe timeout: output created"
+
+# 9c. 相対パスの --cc は呼び出し元の cwd で絶対パスにして configure へ渡す
+rm -f "$sandbox/configure.args"
+(cd "$sandbox" && run_build "${std_env[@]}" -- --output-dir "$sandbox/out9c" --cc ./stubs/cc-musl --tarball "$good_tar")
+expect_eq "relative cc: exit code" "0" "$(rc_of)"
+grep -qx -- "CC=$sandbox/./stubs/cc-musl" "$sandbox/configure.args" && ok || ng "relative cc: CC not absolute: $(grep '^CC=' "$sandbox/configure.args" 2>/dev/null)"
 
 # 10. ビルド失敗: 1・出力を作らない
 run_build "GUEST_SUBID_LOCK=$lock_good" "GUEST_SUBID_UNAME_S=Linux" "GUEST_SUBID_MAKE=$stubs/make-fail" -- \

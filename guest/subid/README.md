@@ -54,7 +54,7 @@ guest/subid/build.sh --tarball /path/to/shadow-4.20.4.tar.xz   # 取得済みの
 | 0 | 成功（stdout に出力先を 1 行） | |
 | 1 | ビルドの失敗 | `build-failed` |
 | 2 | 引数・環境・ツール・ロック・アーカイブ・出力先の不正 | `unsupported-os`・`toolchain-required`・`bad-lock`・`unsafe-archive-entry`・`output-exists` |
-| 3 | 期限切れ | `fetch-timeout`・`extract-timeout`・`build-timeout` |
+| 3 | 期限切れ | `fetch-timeout`・`extract-timeout`・`build-timeout`・`toolchain-timeout` |
 | 4 | 完全性の検証失敗（ビルドしない） | `checksum-mismatch` |
 
 自己テストは `make guest-subid-build-selftest` です（スタブの tar.xz・make・コンパイラ・curl のみ）。

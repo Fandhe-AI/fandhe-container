@@ -34,6 +34,7 @@ jobs=""
 fetch_timeout=300
 extract_timeout=300
 build_timeout=1800
+probe_timeout=60
 
 need_value() {
     [ "$1" -ge 2 ] || { err_code bad-argument "$2 requires a value"; usage; exit 2; }
@@ -67,7 +68,7 @@ make_cmd="make"
 lock_file="$script_dir/source.lock"
 host_os=""
 sandbox="${GUEST_SUBID_TEST_SANDBOX:-}"
-if [ -n "${GUEST_SUBID_CURL:-}${GUEST_SUBID_MAKE:-}${GUEST_SUBID_LOCK:-}${GUEST_SUBID_UNAME_S:-}" ]; then
+if [ -n "${GUEST_SUBID_CURL:-}${GUEST_SUBID_MAKE:-}${GUEST_SUBID_LOCK:-}${GUEST_SUBID_UNAME_S:-}${GUEST_SUBID_PROBE_TIMEOUT:-}" ]; then
     if [ -z "$sandbox" ] || [ ! -f "$sandbox/.guest-subid-selftest" ]; then
         err_code test-seam-refused "test seams are only allowed inside the selftest sandbox"
         exit 2
@@ -82,6 +83,10 @@ if [ -n "${GUEST_SUBID_CURL:-}${GUEST_SUBID_MAKE:-}${GUEST_SUBID_LOCK:-}${GUEST_
     make_cmd="${GUEST_SUBID_MAKE:-$make_cmd}"
     lock_file="${GUEST_SUBID_LOCK:-$lock_file}"
     host_os="${GUEST_SUBID_UNAME_S:-}"
+    if [ -n "${GUEST_SUBID_PROBE_TIMEOUT:-}" ]; then
+        check_int GUEST_SUBID_PROBE_TIMEOUT "$GUEST_SUBID_PROBE_TIMEOUT" 1 60
+        probe_timeout="$GUEST_SUBID_PROBE_TIMEOUT"
+    fi
 fi
 [ -n "$host_os" ] || host_os="$(uname -s)"
 # musl の libc とカーネルのヘッダが要るため Linux（コンテナ可）に限る。
@@ -125,6 +130,32 @@ else
     err_code tool-missing "sha256sum or shasum is required"
     exit 2
 fi
+
+# --- 一時領域と後始末（ツールの検査も期限つきで行うため先に用意する） ---
+work_dir=""
+out_created=0
+publishing=0
+published=""
+cleanup() {
+    local rc=$?
+    run_limited_abort
+    [ -z "$work_dir" ] || rm -rf "$work_dir"
+    if [ "$rc" -ne 0 ] && [ "$publishing" -eq 1 ]; then
+        rm -f "$output_dir"/.*.tmp
+        for f in $published; do rm -f "$output_dir/$f"; done
+        [ "$out_created" -eq 0 ] || rmdir "$output_dir" 2>/dev/null || true
+    fi
+    release_output_lock
+}
+trap cleanup EXIT
+trap 'exit 143' INT TERM
+work_dir="$(mktemp -d)" || { work_dir=""; err_code bad-environment "cannot create a temporary directory"; exit 2; }
+RUN_LIMITED_DIR="$work_dir"
+# configure は展開先へ cd して CC を使うため、相対パスは呼び出し元の cwd で絶対パスにする。
+case "$cc" in
+    /*) ;;
+    */*) cc="$PWD/$cc" ;;
+esac
 for t in tar xz "$make_cmd" "$cc"; do
     command -v "$t" >/dev/null 2>&1 || { err_code tool-missing "$t is required"; exit 2; }
 done
@@ -134,8 +165,12 @@ elif [ ! -f "$tarball_arg" ]; then
     err_code bad-argument "--tarball file not found"
     exit 2
 fi
+# 応答しないコンパイラで止まらないよう期限をつける（REPAIR-5）。
+probe_rc=0
+run_limited "$probe_timeout" "$cc" -dumpmachine >"$work_dir/dumpmachine" 2>/dev/null || probe_rc=$?
+[ "$probe_rc" -ne 124 ] || { err_code toolchain-timeout "$cc -dumpmachine exceeded ${probe_timeout}s"; exit 3; }
+triple="$(head -n 1 "$work_dir/dumpmachine")"
 # glibc の静的リンクは NSS（getpwuid）が動かないため musl に限る。
-triple="$("$cc" -dumpmachine 2>/dev/null || true)"
 case "$triple" in
     aarch64-*musl*) ;;
     *) err_code toolchain-required "--cc must target aarch64 musl (-dumpmachine: ${triple:-unknown})"; exit 2 ;;
@@ -163,26 +198,7 @@ check_output_empty() {
 }
 check_output_empty
 
-# --- 一時領域・後始末・出力先のロック ---
-work_dir=""
-out_created=0
-publishing=0
-published=""
-cleanup() {
-    local rc=$?
-    run_limited_abort
-    [ -z "$work_dir" ] || rm -rf "$work_dir"
-    if [ "$rc" -ne 0 ] && [ "$publishing" -eq 1 ]; then
-        rm -f "$output_dir"/.*.tmp
-        for f in $published; do rm -f "$output_dir/$f"; done
-        [ "$out_created" -eq 0 ] || rmdir "$output_dir" 2>/dev/null || true
-    fi
-    release_output_lock
-}
-trap cleanup EXIT
-trap 'exit 143' INT TERM
-work_dir="$(mktemp -d)" || { work_dir=""; err_code bad-environment "cannot create a temporary directory"; exit 2; }
-RUN_LIMITED_DIR="$work_dir"
+# --- 出力先のロック ---
 acquire_output_lock "$output_dir"
 check_output_empty
 
@@ -261,7 +277,8 @@ if [ ! -d "$output_dir" ]; then
     mkdir "$output_dir" 2>/dev/null || { err_code bad-output "cannot create the output directory"; exit 2; }
     out_created=1
 fi
-cc_line="$("$cc" --version 2>/dev/null | head -n 1 || true)"
+run_limited "$probe_timeout" "$cc" --version >"$work_dir/cc-version" 2>/dev/null || true
+cc_line="$(head -n 1 "$work_dir/cc-version")"
 if ! {
     {
         printf 'shadow_version=%s\n' "$lock_ver"

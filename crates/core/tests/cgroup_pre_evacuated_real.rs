@@ -41,6 +41,10 @@ fn main() {
 mod precondition;
 
 #[cfg(target_os = "linux")]
+#[path = "support/reap.rs"]
+mod reap;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -50,7 +54,7 @@ mod linux {
     use fandhe_container_core::traits::ContainerId;
     use fandhe_container_core::traits::ErrorCode;
 
-    use super::precondition;
+    use super::{precondition, reap};
 
     /// `/proc/self/cgroup` の `0::` の後ろ（例 `/user.slice/x.scope/fc-runtime`）。
     fn self_cgroup() -> String {
@@ -118,8 +122,9 @@ mod linux {
         fs::write(scope.join("cgroup.procs"), other.id().to_string()).expect("move sleep to scope");
         let d = DelegatedCgroup::detect_pre_evacuated().expect("detect_pre_evacuated");
         let err = d.prepare(&name("pre-c")).expect_err("prepare must refuse");
-        other.kill().expect("kill sleep");
-        other.wait().expect("wait sleep");
+        if let Err(e) = reap::reap(&mut other, reap::reap_within()) {
+            panic!("scenario C: {e}");
+        }
         assert_eq!(err.code, ErrorCode::FailedPrecondition, "{err:?}");
         assert_eq!(self_cgroup(), format!("{scope_rel}/fc-runtime"));
         assert!(!scope.join("fc-pre-c").exists());
@@ -150,13 +155,16 @@ mod linux {
         let g = real(scope_rel).join("fc-g");
         fs::create_dir_all(g.join("fc-runtime")).expect("mkdir fc-g/fc-runtime");
         let exe = std::env::current_exe().expect("current_exe");
-        let status = Command::new(exe)
-            .args(["--ignored", CHILD_ARG])
-            .env(ROOT_ENV, real(scope_rel))
-            .status()
-            .expect("run rooted child");
+        // 期限切れでは run_within が子を kill・回収してから返すため、後始末の rmdir は通る。
+        let status = reap::run_within(
+            Command::new(exe)
+                .args(["--ignored", CHILD_ARG])
+                .env(ROOT_ENV, real(scope_rel)),
+            reap::reap_within(),
+        );
         fs::remove_dir(g.join("fc-runtime")).expect("rmdir fc-g/fc-runtime");
         fs::remove_dir(&g).expect("rmdir fc-g");
+        let status = status.unwrap_or_else(|e| panic!("scenario D: rooted child: {e}"));
         assert_eq!(status.code(), Some(0), "rooted child failed");
         println!("cgroup_pre_evacuated_real: ok test root pointed at a real delegated subtree");
     }

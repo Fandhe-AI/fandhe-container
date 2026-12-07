@@ -3,6 +3,7 @@
 //! - 本体: [`run`]（main と結合試験 `tests/relay.rs` が同じ処理を通る。WSL の操作は [`Wsl`] で渡す）
 //! - 中継: ゲスト内 CLI の固定パス・サブコマンドごとの期限・終了コードの写し（WIN-1・ERR-2・REPAIR-5）
 //! - 前処理: WSL2 の検出・既定の distro の選択・`.wslconfig` の読み取り（WIN-1・REPAIR-5）
+//! - 版の照合: ゲスト内 CLI の `--version` が起動役の版と一致するか（[`check_guest_version`]。WIN-1・CLI-1）
 //! - 記録: platform-windows の計測・警告を stderr へ 1 行 JSON で出す（REPAIR-4・WIN-2）
 //! - 割り込み: Ctrl+C・Ctrl+Break を受けても終了せず、猶予の後に回収する（WIN-1・ERR-2・REPAIR-5）
 //! - パス: ホストのパスを取る引数の表・検証と `/mnt/fandhe/<MountName>` への置き換え（[`map_path_args`]。
@@ -21,8 +22,8 @@ use fandhe_container_platform_windows::instrument::{
     WinOpKind, WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning, record_win_op,
 };
 use fandhe_container_platform_windows::wsl2::{
-    self, DEFAULT_WSL_TIMEOUT, DistroName, HostDir, MAX_RELAY_TIMEOUT, MountName, OwnerId,
-    RelayInterrupt, SharedMount, Wsl2Status,
+    self, DEFAULT_WSL_TIMEOUT, DistroName, GuestOutput, HostDir, MAX_RELAY_TIMEOUT, MountName,
+    OwnerId, RelayInterrupt, SharedMount, Wsl2Status,
 };
 use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 
@@ -360,6 +361,99 @@ pub fn preflight(
     Ok(distro)
 }
 
+/// 版の照合の期限（REPAIR-5）。最初の `--exec` はゲスト VM のコールドスタートを含むため検出より長くとる。
+pub const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+const GUEST_VERSION_MISMATCH: &str = "the fandhe-container CLI in the WSL2 guest does not match this host launcher. \
+Install the same version of fandhe-container in the WSL2 guest";
+const GUEST_VERSION_UNKNOWN_BUILD: &str = "the build of the WSL2 guest CLI or of this host launcher is unknown, \
+so they cannot be confirmed to match. Use binaries built from the same commit";
+const GUEST_VERSION_TIMEOUT: &str =
+    "the WSL2 guest CLI version check did not finish before the deadline";
+
+/// ゲスト内 CLI に期待する版（WIN-1・CLI-1）。`Display` は crates/cli の `VersionInfo` と同じ 1 行の形。
+///
+/// `build` は build.rs が埋めた 16 進のビルド識別子で、無ければ `None`（`unknown` と出る）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestVersion {
+    version: &'static str,
+    build: Option<&'static str>,
+}
+
+impl GuestVersion {
+    /// この起動役のビルド時の版とビルド識別子。
+    pub fn host() -> Self {
+        Self::new(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("FANDHE_CONTAINER_BUILD_ID"),
+        )
+    }
+
+    fn new(version: &'static str, build: Option<&'static str>) -> Self {
+        let build = build.filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()));
+        Self { version, build }
+    }
+}
+
+impl std::fmt::Display for GuestVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{{\"name\":\"fandhe-container\",\"version\":\"{}\",\"build\":\"{}\"}}",
+            self.version,
+            self.build.unwrap_or("unknown")
+        )
+    }
+}
+
+/// 版の照合が通らなかった理由。
+enum VersionFailure {
+    Mismatch,
+    UnknownBuild,
+    Query(WinError),
+}
+
+/// ゲスト内 CLI の版を問い合わせ、`expected` と照合する（WIN-1・CLI-1・ERR-2・REPAIR-4）。
+///
+/// - 一致: ゲストが終了コード 0 で `expected` と同じ 1 行（改行つき）を答えたときだけ
+/// - 記録: 成否と所要時間を `recorder` へ `wsl2.version_check` として 1 件
+/// - エラー: 不一致・形の崩れ・上限超過と、どちらかのビルド識別子が不明は別々の文言の `FAILED_PRECONDITION`（5）。
+///   期限切れは `TIMEOUT`（7）。ホストが不明なら問い合わせない。文言は固定で、ゲストの出力もパスも載せない
+pub fn check_guest_version(
+    query: impl FnOnce() -> Result<GuestOutput, WinError>,
+    expected: GuestVersion,
+    recorder: &dyn WinOpRecorder,
+) -> Result<(), u8> {
+    let unknown = GuestVersion {
+        build: None,
+        ..expected
+    };
+    let result = record_win_op(recorder, WinOpKind::Wsl2VersionCheck, || {
+        if expected.build.is_none() {
+            return Err(VersionFailure::UnknownBuild);
+        }
+        let out = query().map_err(VersionFailure::Query)?;
+        match (out.code, out.stdout) {
+            (Some(0), s) if s == format!("{expected}\n").as_bytes() => Ok(()),
+            (Some(0), s) if s == format!("{unknown}\n").as_bytes() => {
+                Err(VersionFailure::UnknownBuild)
+            }
+            _ => Err(VersionFailure::Mismatch),
+        }
+    });
+    result.map_err(|f| match f {
+        VersionFailure::Mismatch => emit(5, "FAILED_PRECONDITION", GUEST_VERSION_MISMATCH),
+        VersionFailure::UnknownBuild => emit(5, "FAILED_PRECONDITION", GUEST_VERSION_UNKNOWN_BUILD),
+        VersionFailure::Query(e) => match e.code() {
+            WinErrorCode::Timeout => emit(7, "TIMEOUT", GUEST_VERSION_TIMEOUT),
+            WinErrorCode::ResourceExhausted => {
+                emit(5, "FAILED_PRECONDITION", GUEST_VERSION_MISMATCH)
+            }
+            code => fail(code),
+        },
+    })
+}
+
 /// 起動役が使う WSL の操作。本番は [`SystemWsl`]、結合試験 `tests/relay.rs` は偽 `wsl.exe` へ向けた実装を渡す。
 pub trait Wsl {
     /// 中継に使う `wsl.exe` があることを確かめる。
@@ -368,6 +462,13 @@ pub trait Wsl {
     fn probe(&self, timeout: Duration) -> Result<Wsl2Status, WinError>;
     /// 利用者の `.wslconfig` を読む（無ければ `Ok(None)`）。
     fn wslconfig(&self) -> Result<Option<WslConfig>, WinError>;
+    /// `distro` のゲスト内 `guest` の `--version` を期限 `timeout` で回収する。
+    fn guest_version(
+        &self,
+        distro: &DistroName,
+        guest: &str,
+        timeout: Duration,
+    ) -> Result<GuestOutput, WinError>;
     /// `distro` のゲスト内 `guest` へ `args` を期限 `timeout` で中継し、ゲストの終了コードを返す。
     /// `interrupt` の印が立ったら、猶予の後に回収する。
     fn relay(
@@ -397,6 +498,15 @@ impl Wsl for SystemWsl {
         wslconfig::load_with_recorder(&wslconfig::default_path()?, &StderrJsonRecorder)
     }
 
+    fn guest_version(
+        &self,
+        distro: &DistroName,
+        guest: &str,
+        timeout: Duration,
+    ) -> Result<GuestOutput, WinError> {
+        wsl2::query_guest_version(distro, guest, timeout)
+    }
+
     fn relay(
         &self,
         distro: &DistroName,
@@ -421,8 +531,9 @@ pub const HOST_PATH_SHARING_UNAVAILABLE: &str = "host path arguments are not sup
 
 /// 起動役の本体（main は [`SystemWsl`] を渡すだけ。WIN-1・ERR-2・REPAIR-5）。
 ///
-/// 引数の検証（[`map_path_args`]）・`wsl.exe` の確認・前処理（[`preflight`]）の後に、Ctrl+C の受け口（[`install_interrupt_relay`]）を
-/// 登録して [`GUEST_CLI`] へ中継し、終了コードを返す。
+/// 引数の検証（[`map_path_args`]）・`wsl.exe` の確認・前処理（[`preflight`]）・版の照合（[`check_guest_version`]）の後に、
+/// Ctrl+C の受け口（[`install_interrupt_relay`]）を登録して [`GUEST_CLI`] へ中継し、終了コードを返す。
+/// 断りの順番は docs/design/windows-execution-layout.md 7 節。
 /// 失敗は固定の英文の 1 行 JSON を stderr へ出す。共有が要る引数（`create --bundle` など）は、共有の受け渡しが
 /// つながるまで wsl.exe を起動せずに `UNIMPLEMENTED`（8）で断る。
 pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
@@ -449,6 +560,13 @@ pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
         Ok(d) => d,
         Err(exit) => return exit,
     };
+    if let Err(exit) = check_guest_version(
+        || wsl.guest_version(&distro, GUEST_CLI, VERSION_CHECK_TIMEOUT),
+        GuestVersion::host(),
+        &StderrJsonRecorder,
+    ) {
+        return exit;
+    }
     let interrupt = match install_interrupt_relay() {
         Ok(i) => i,
         Err(code) => return fail(code),
@@ -756,6 +874,57 @@ mod tests {
                 None,
                 "{rows}"
             );
+        }
+    }
+
+    /// WIN-1・CLI-1・ERR-2・REPAIR-4（#4683）: 一致だけ通し、どちらかのビルド識別子が不明なら同じ版でも断る。
+    /// 毎回 `wsl2.version_check` を 1 件記録する。
+    #[test]
+    fn win1_cli1_4683_guest_version_line_and_check() {
+        assert!(GuestVersion::host().build.is_some_and(|b| b.len() >= 7));
+        let known = GuestVersion::new("0.0.0", Some("ab12"));
+        let unknown = GuestVersion::new("0.0.0", Some("zz"));
+        let text = |v: GuestVersion| format!("{v}\n");
+        assert_eq!(
+            text(unknown),
+            "{\"name\":\"fandhe-container\",\"version\":\"0.0.0\",\"build\":\"unknown\"}\n"
+        );
+        let out = |code, stdout: &str| {
+            Ok(GuestOutput {
+                code,
+                stdout: stdout.as_bytes().to_vec(),
+            })
+        };
+        let check = |r: Result<GuestOutput, WinError>, expected| {
+            let rec = Samples::default();
+            let v = check_guest_version(|| r, expected, &rec);
+            let outcome = [WinOpOutcome::Failure, WinOpOutcome::Success][usize::from(v.is_ok())];
+            assert_eq!(
+                rec.0.into_inner().unwrap(),
+                [(WinOpKind::Wsl2VersionCheck, outcome)]
+            );
+            v
+        };
+        assert_eq!(check(out(Some(0), &text(known)), known), Ok(()));
+        let err = |c| Err(WinError::new(c, "x"));
+        let other = text(GuestVersion::new("0.0.1", Some("ab12")));
+        let cases: [(Result<GuestOutput, WinError>, GuestVersion, u8); 11] = [
+            // 版・ビルドの違い・形の崩れ・0 以外の終了・終了コードなし・上限超過は 5。
+            (out(Some(0), &other), known, 5),
+            (out(Some(0), &text(known).replace("ab12", "cd")), known, 5),
+            (out(Some(0), text(known).trim_end()), known, 5),
+            (out(Some(0), &format!("{}x\n", text(known))), known, 5),
+            (out(Some(2), &text(known)), known, 5),
+            (out(None, &text(known)), known, 5),
+            (err(WinErrorCode::ResourceExhausted), known, 5),
+            // ビルド識別子が不明なら、同じ表記でも断る（手元ビルドどうしの取り違えを防ぐ）。
+            (out(Some(0), &text(unknown)), unknown, 5),
+            (out(Some(0), &text(unknown)), known, 5),
+            (err(WinErrorCode::Timeout), known, 7),
+            (err(WinErrorCode::PermissionDenied), known, 6),
+        ];
+        for (i, (r, expected, exit)) in cases.into_iter().enumerate() {
+            assert_eq!(check(r, expected), Err(exit), "case {i}");
         }
     }
 

@@ -120,6 +120,19 @@ Ctrl+C
   - 起動役は自分のビルドの識別子（版と、可能ならビルド ID）を持つ
   - ゲスト内の cli に版を問い合わせる入口（現状の cli には無く、実装 issue で足す）で照合し、合わなければ `FAILED_PRECONDITION` と固定文言の案内を返す
   - 現在の版は全 crate が 0.0.0 なので、識別子の決め方も実装 issue の論点とする
+  - 実装（#4683）の決定
+    - 入口: ゲスト内の cli の `fandhe-container --version`（唯一の引数のときだけ）。stdout に 1 行 JSON
+      `{"name":"fandhe-container","version":"<版>","build":"<ビルド ID>"}` と改行を出し、終了コード 0。
+      ほかの引数との組み合わせは従来どおり使い方の誤り（2）。既存のサブコマンドの出力・終了コードは変えない
+    - 識別子: 版は `CARGO_PKG_VERSION`。ビルド ID は crates/cli の `build.rs`（plugin-windows も同じファイルを使う）が
+      `GITHUB_SHA`、無ければ `git rev-parse HEAD` から埋める。空または 16 進以外なら `unknown`。依存は足さない
+    - 照合: 起動役は自分の版の行を組み、ゲストの終了コードが 0 で同じ 1 行を答えたときだけ通す。
+      どちらかのビルド ID が `unknown` なら、別のコミットを見分けられないため同じ版でも断る（起動役が `unknown` なら問い合わせない）。
+      不一致・形の崩れ（非 0・異常終了・出力量の超過〔4 KiB〕を含む）とビルド ID の不明は別々の固定文言の
+      `FAILED_PRECONDITION`（5）、期限切れ（30 秒）は `TIMEOUT`（7）。案内の文言にホストのパスとゲストの出力は載せない
+    - 記録: 照合 1 回の成否と所要時間を `wsl2.version_check` の記録行（`win.op`）で stderr へ出す（REPAIR-4）
+    - 断りの順番: 引数の検査（2）→ パスの引数の検査（2・8）→ `wsl.exe` の解決（5）→ 前処理（検出・distro の選択・
+      `.wslconfig`。5・7）→ 版の照合（5・7）→ Ctrl+C の受け口の設置 → 中継。照合中の Ctrl+C は受け口が無く、Job Object が回収する
 
 ## 8. 起動役の中継の契約（承認済み。2026-11-13・#2230）
 
@@ -183,7 +196,7 @@ spec `fe33bef` の時点で差分を確認した結果と、#2230 の承認を�
 5. 共有の準備（create）と解除（delete）の呼び出し。#2473 で実装済みの `release_container_mounts` を呼ぶ。#4679
 6. （実装済み: #2473・#1412）ゲスト内の記録へのコンテナ ID の追加と、記録からの復元。起票は不要で、以下の番号は 6 番を残したまま数える（起票対象は 6 番を除く 10 件）
 7. Ctrl+C の中継（`windows-sys` の feature 追加は D8 で承認済み）。#4680
-8. ゲスト内の版の問い合わせの入口と、版の照合。#4683
+8. ゲスト内の版の問い合わせの入口と、版の照合。#4683（入口は `--version` の 1 行 JSON、識別子は版とビルド ID。決定と断りの順番は 7 節）
 9. plugin-windows の位置づけの変更（UDS の経路・試験の廃止または書き換え、`crate-naming.md` の表 #17、`architecture.md` の区分）。#4672
 10. コードの doc の「未確定（#1415）」の解消（`crates/plugin-windows/src/main.rs`・`src/sys.rs`・`tests/frame_loop.rs`・`tests/peer_auth.rs`）。#4686
 11. `docs/setup/windows.md` のゲスト内への導入手順の確定（実装の後）。#4687

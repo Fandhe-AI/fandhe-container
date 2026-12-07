@@ -417,6 +417,56 @@ pub fn take_deferred_audit_notices() -> Vec<u8> {
     }
 }
 
+/// この実行ファイルの版（`--version` の答え。WIN-1・CLI-1）。
+///
+/// `Display` が stdout へ出す 1 行（改行を含まない）で、Windows の起動役（crates/plugin-windows の
+/// `GuestVersion`）が同じ形を組んで照合する（docs/design/windows-execution-layout.md 7 節）。
+/// `build` は build.rs が埋めた 16 進のビルド識別子で、無ければ `None`（`unknown` と出る）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionInfo {
+    version: &'static str,
+    build: Option<&'static str>,
+}
+
+impl VersionInfo {
+    /// ビルド時に埋めた版とビルド識別子。
+    pub fn current() -> Self {
+        Self::new(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("FANDHE_CONTAINER_BUILD_ID"),
+        )
+    }
+
+    fn new(version: &'static str, build: Option<&'static str>) -> Self {
+        let build = build.filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()));
+        Self { version, build }
+    }
+}
+
+impl std::fmt::Display for VersionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{{\"name\":\"fandhe-container\",\"version\":\"{}\",\"build\":\"{}\"}}",
+            self.version,
+            self.build.unwrap_or("unknown")
+        )
+    }
+}
+
+/// argv が版の問い合わせ（`--version` の 1 つだけ）なら答える版を返す。ほかの組み合わせは従来どおり使い方の誤り。
+pub fn version_query(args: &[OsString]) -> Option<VersionInfo> {
+    matches!(args, [a] if a == "--version").then(VersionInfo::current)
+}
+
+/// 版の 1 行を `stdout` へ書く。書けなければ `INTERNAL`（1）の構造化エラー（ERR-1）。
+pub fn write_version(info: VersionInfo, stdout: &mut dyn Write) -> CliExit {
+    match writeln!(stdout, "{info}").and_then(|()| stdout.flush()) {
+        Ok(()) => CliExit::Success,
+        Err(_) => CliExit::failed(ErrorCode::Internal),
+    }
+}
+
 /// argv（プログラム名を除く）を解釈して実行する。
 ///
 /// `create` / `start` / `stop` / `delete` / `list` / `logs` は core を呼ぶ（TASK-79.2.1・TASK-79.2.2・TASK-79.3）。
@@ -620,6 +670,40 @@ mod tests {
         let mut buf = Vec::new();
         e.write_stderr(&mut buf).expect("write");
         String::from_utf8(buf).expect("utf8")
+    }
+
+    /// WIN-1・CLI-1（#4683）: 版の行の形と、`--version` 単独だけが問い合わせであること。
+    #[test]
+    fn win1_cli1_4683_version_line_and_request() {
+        let line = |b| VersionInfo::new("0.0.0", b).to_string();
+        assert_eq!(
+            line(None),
+            "{\"name\":\"fandhe-container\",\"version\":\"0.0.0\",\"build\":\"unknown\"}"
+        );
+        assert_eq!(
+            VersionInfo::new("1.2.3", Some("0a1B2c")).to_string(),
+            "{\"name\":\"fandhe-container\",\"version\":\"1.2.3\",\"build\":\"0a1B2c\"}"
+        );
+        for bad in ["", "abc\"", "12 34", "g00d"] {
+            assert_eq!(line(Some(bad)), line(None), "{bad:?}");
+        }
+        assert_eq!(
+            version_query(&args(&["--version"])),
+            Some(VersionInfo::current())
+        );
+        for v in [
+            &[][..],
+            &["--version", "list"][..],
+            &["list", "--version"][..],
+            &["--root", "/r", "--version"][..],
+            &["-V"][..],
+        ] {
+            assert_eq!(version_query(&args(v)), None, "{v:?}");
+        }
+        // 問い合わせ以外の `--version` は従来どおり使い方の誤り（2）。
+        let mut out = Vec::new();
+        let e = run_to(args(&["--version", "list"]), &mut out);
+        assert_eq!((e.exit_code(), out.len()), (2, 0));
     }
 
     /// CLI-1: 6 コマンド名が列挙値に対応する。

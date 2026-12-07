@@ -2793,6 +2793,46 @@ fn cli1_cli2_setup_on_macos_prints_steps_with_instructions() {
     );
 }
 
+/// WIN-1・CLI-1（#4683）: `--version` は版の 1 行を stdout へ出して 0。どの OS でも中継しない。
+#[test]
+fn win1_cli1_4683_version_prints_one_json_line() {
+    let out = run(&["--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    // build.rs が GITHUB_SHA か git の HEAD を埋める。リポジトリ内のビルドでは不明にならない。
+    let build = option_env!("FANDHE_CONTAINER_BUILD_ID").unwrap_or("");
+    assert!(
+        build.len() >= 7 && build.bytes().all(|c| c.is_ascii_hexdigit()),
+        "{build:?}"
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).expect("utf8"),
+        format!(
+            "{{\"name\":\"fandhe-container\",\"version\":\"{}\",\"build\":\"{build}\"}}\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_eq!(String::from_utf8(out.stderr).expect("utf8"), "");
+}
+
+/// WIN-1・CLI-1・ERR-1（#4683）: `--version` の stdout が書けなければ、`INTERNAL`（1）の構造化エラーを stderr へ出す。
+#[test]
+fn win1_err1_4683_version_write_failure_is_reported() {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_fandhe-container"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).expect("utf8"),
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INTERNAL\",\"message\":\"operation failed\"}\n"
+    );
+}
+
 /// CLI-1・CLI-2・REPAIR-3（#2452）: Windows の setup は 3 ステップを手順の文言つきで stdout へ出し、自動適用未実装のため 8 で失敗する。
 #[cfg(target_os = "windows")]
 #[test]

@@ -31,7 +31,7 @@ SHELL := /bin/bash
 	test-integration cli-parity-selftest cli-parity-native-reclaim-check \
 	cli-parity-native-reclaim-selftest commit-msg-line-length-selftest crash-summary-check \
 	crash-summary-check-selftest lib-selftest \
-	vz-virtio-gpu-guest-check-selftest guest-kernel-build guest-kernel-build-selftest guest-initrd-build guest-initrd-build-selftest microvm-test-initrd-build microvm-test-initrd-build-selftest dev-fd-perm-probe dev-fd-perm-probe-selftest third-party-licenses-selftest deny-license-fail-closed-selftest deny-bans-fail-closed-selftest \
+	vz-virtio-gpu-guest-check-selftest guest-kernel-build guest-kernel-build-selftest guest-subid-build guest-subid-build-selftest guest-initrd-build guest-initrd-build-selftest microvm-test-initrd-build microvm-test-initrd-build-selftest dev-fd-perm-probe dev-fd-perm-probe-selftest third-party-licenses-selftest deny-license-fail-closed-selftest deny-bans-fail-closed-selftest \
 	bench-check-selftest bench-baseline-selftest fio-bench-selftest fio-baseline-ratio-selftest \
 	startup-latency-selftest net-setup-timing-selftest net-throughput-rtt-selftest small-files-compare-selftest fio-bind-compare-selftest mac-small-files-selftest dns-helper-measure-selftest idle-memory-selftest \
 	idle-memory-supervised-selftest supervisor-pss-selftest concurrent-memory-selftest \
@@ -187,6 +187,12 @@ guest-kernel-build: ## macOS ゲストカーネル（arm64）を取得・sha256 
 
 guest-kernel-build-selftest: ## ゲストカーネルのビルドスクリプトの自己テスト（#1874・MAC-1・REPAIR-12。スタブのみ）
 	@guest/kernel/build-selftest.sh
+
+guest-subid-build: ## ゲスト initrd 用の shadow の newuidmap・newgidmap を取得・sha256 照合・静的ビルドする（#4660・SEC-5・MAC-4。Linux・aarch64 musl のコンパイラが要る。ネットワークと実ビルド。make ci には含めない）
+	@guest/subid/build.sh
+
+guest-subid-build-selftest: ## shadow の subid helper のビルドスクリプトの自己テスト（#4660・SEC-5・REPAIR-12。スタブのみ）
+	@guest/subid/build-selftest.sh
 
 guest-initrd-build: ## macOS ゲスト init を静的リンクでビルドし /init だけの initrd（newc・gzip）を作る。GUEST_INITRD_WITH_RUNTIME=1 で cli・supervisor も、GUEST_INITRD_NEWUIDMAP・GUEST_INITRD_NEWGIDMAP で setuid の helper と /etc の subid 一式も入れる（TASK-64 追補・#1878・#2275・#4660・MAC-1・MAC-4。ローカルの実ビルド。make ci には含めない）
 	@scripts/build-guest-initrd.sh

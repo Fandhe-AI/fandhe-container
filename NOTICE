@@ -296,3 +296,107 @@ The attribution lines of the compose-spec NOTICE file at that commit:
 
     The Compose Specification
     Copyright 2020 The Compose Specification Authors
+
+--------------------------------------------------------------------
+Third-party attribution: shadow-maint/shadow (BSD 3-Clause License)
+--------------------------------------------------------------------
+
+Source:  https://github.com/shadow-maint/shadow
+Release: 4.20.4 (shadow-4.20.4.tar.xz,
+         sha256 639d03cd7821b4086deba50485a1b8041acbb0d1d3c33c20ebd4708e0eeb9bc7)
+Files:   src/newuidmap.c, src/newgidmap.c and the objects of lib/ they
+         link (for example lib/idmapping.c)
+
+What is distributed: no source is copied into this repository.
+guest/subid/build.sh builds the unmodified newuidmap and newgidmap of
+the release above as static aarch64 executables, and
+scripts/build-guest-initrd.sh can place them in the macOS guest initrd
+(issue #4660). shadow has no NOTICE file. src/vipw.c (GPL-2.0-or-later)
+and src/login_nopam.c are not built. lib/salt.c (Unlicense) and
+lib/tcbfuncs.c (0BSD) are the only lib/ files under other terms.
+
+The attribution lines of the files above:
+
+    SPDX-FileCopyrightText: 2013 Eric Biederman
+
+The license text of shadow (COPYING of the release above, reproduced
+verbatim):
+
+    SPDX-License-Identifier: BSD-3-Clause
+
+    All files under this project either
+
+    1. fall under the BSD 3 clause license (by default).
+
+    2. carry an SPDX header declaring what license applies.
+
+    or
+
+    3. list a full custom license
+
+    This software is originally
+
+     * Copyright (c) 1989 - 1994, Julianne Frances Haugh
+
+     * All rights reserved.
+     *
+     * Redistribution and use in source and binary forms, with or without
+     * modification, are permitted provided that the following conditions
+     * are met:
+     * 1. Redistributions of source code must retain the above copyright
+     *    notice, this list of conditions and the following disclaimer.
+     * 2. Redistributions in binary form must reproduce the above copyright
+     *    notice, this list of conditions and the following disclaimer in the
+     *    documentation and/or other materials provided with the distribution.
+     * 3. The name of the copyright holders or contributors may not be used to
+     *    endorse or promote products derived from this software without
+     *    specific prior written permission.
+     *
+     * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+     * ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+     * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+     * PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT
+     * HOLDERS OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+     * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+     * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+     * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+     * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+     * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+     * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------
+Third-party attribution: musl libc (MIT License)
+--------------------------------------------------------------------
+
+Source:  https://musl.libc.org/
+
+What is distributed: no source is copied into this repository. The
+static newuidmap and newgidmap built by guest/subid/build.sh link the
+musl C library supplied by the builder's aarch64 musl toolchain (the
+toolchain and its musl version are recorded in build-info.txt next to
+the binaries). The copyright line and license of musl (COPYRIGHT of
+musl v1.2.5, reproduced verbatim):
+
+    Copyright © 2005-2020 Rich Felker, et al.
+
+    Permission is hereby granted, free of charge, to any person obtaining
+    a copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to
+    the following conditions:
+
+    The above copyright notice and this permission notice shall be
+    included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+    IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+    TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+    SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+The full list of musl authors and the files under other terms are in
+the COPYRIGHT file of the musl release used by the toolchain.

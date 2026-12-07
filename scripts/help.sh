@@ -99,6 +99,10 @@ cat <<'EOF'
                                         macOS ゲストカーネル（arm64）の取得・sha256 照合・ビルド（TASK-64 追補・#1874・MAC-1。ネットワークと実ビルド。make ci には含めない）
   guest-kernel-build-selftest         guest/kernel/build-selftest.sh
                                         ゲストカーネルのビルドスクリプトの自己テスト（#1874・MAC-1・REPAIR-12。スタブのみ）
+  guest-subid-build                   guest/subid/build.sh
+                                        shadow の newuidmap・newgidmap の取得・sha256 照合・静的ビルド（#4660・SEC-5・MAC-4。Linux・aarch64 musl のコンパイラ。make ci には含めない）
+  guest-subid-build-selftest          guest/subid/build-selftest.sh
+                                        shadow の subid helper のビルドスクリプトの自己テスト（#4660・SEC-5・REPAIR-12。スタブのみ）
   guest-initrd-build                  scripts/build-guest-initrd.sh
                                         macOS ゲスト init の静的リンクビルドと /init だけの initrd（newc・gzip）の作成。GUEST_INITRD_WITH_RUNTIME=1 で cli・supervisor も入れる（TASK-64 追補・#1878・#2275・MAC-1・MAC-4。ローカルの実ビルド。make ci には含めない）
   guest-initrd-build-selftest         scripts/build-guest-initrd-selftest.sh

@@ -1266,6 +1266,14 @@ jobs:
         timeout-minutes: 5
         run: make guest-kernel-build-selftest
 
+      # ゲスト initrd 用の shadow の newuidmap・newgidmap のビルドスクリプト（guest/subid/build.sh）の自己テスト
+      # （#4660・SEC-5・REPAIR-12）。スタブの tar.xz・make・コンパイラ・curl だけを使い、ネットワーク・実ビルドは使わない。
+      # 形と 3 OS で回す理由はゲストカーネルの自己テストと同じ。x86_64 の ubuntu は bench-regression の並列グループで実行する
+      - name: subid helper のビルドスクリプトの自己テスト（#4660・SEC-5。macos・windows・arm64。ubuntu は bench-regression）
+        if: env.HANG_PROBE != 'true' && matrix.os != 'ubuntu-latest'
+        timeout-minutes: 5
+        run: make guest-subid-build-selftest
+
       # macOS ゲスト initrd の梱包スクリプト（scripts/build-guest-initrd.sh）の自己テスト（#1878・MAC-1・REPAIR-12）。
       # 疑似 ELF の fixture とスタブ cargo だけを使い、ネットワーク・実ビルド・secrets は使わない。
       # 開発者の macOS（BSD od / find / shasum）・Windows（Git Bash では unsupported-os の拒否）でも回すため
@@ -3589,6 +3597,7 @@ jobs:
           cli-parity-selftest
           test-bin-watchdog-selftest
           guest-kernel-build-selftest
+          guest-subid-build-selftest
           run-with-deadline-selftest
           plug4-core-invariance-selftest
           run-in-user-scope-selftest

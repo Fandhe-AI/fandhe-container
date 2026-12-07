@@ -42,6 +42,8 @@ fandhe-container-stack = { path = "../stack" }
 # 受ける入口（`signals::install_recording_handler_overriding_ignore_for_test`・`signals::fork_and_raise_for_test`。
 # #1605）と、環境変数 `FANDHE_CONTAINER_TEST_SIGNAL_INSTALL_FAILURE` による登録失敗の注入（#1778）を公開する（#1513・PLUG-7・PR #1572 事後監査の P2）。既定のビルドには
 # 含めない。リリースビルドで有効にするとコンパイルが止まる（src/lib.rs の `compile_error!`）。依存は増えない。
+# Windows では、コンソールの制御イベントの受け口の登録・受信の読み出し・Ctrl+Break の送出（`console_ctrl_test`）も
+# 公開する（tests/windows_host_relay.rs。#5249・WIN-1・ERR-2）。
 [features]
 # plugin: plugin 境界基盤（シグナル転送・延期した後始末の記録）と core の `plugin` feature を有効にする（既定で有効。PLUG-3・#3204）。
 # 無効（`--no-default-features`）なら plugin crate がリンクされず、起動対象を構築する経路自体が無い（fail-open にならない）。

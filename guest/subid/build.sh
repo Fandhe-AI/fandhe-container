@@ -169,6 +169,11 @@ fi
 probe_rc=0
 run_limited "$probe_timeout" "$cc" -dumpmachine >"$work_dir/dumpmachine" 2>/dev/null || probe_rc=$?
 [ "$probe_rc" -ne 124 ] || { err_code toolchain-timeout "$cc -dumpmachine exceeded ${probe_timeout}s"; exit 3; }
+# 版は記録用で取れなくても続けるが、期限切れは成果物を出す前に止める。
+probe_rc=0
+run_limited "$probe_timeout" "$cc" --version >"$work_dir/cc-version" 2>/dev/null || probe_rc=$?
+[ "$probe_rc" -ne 124 ] || { err_code toolchain-timeout "$cc --version exceeded ${probe_timeout}s"; exit 3; }
+cc_line="$(head -n 1 "$work_dir/cc-version")"
 triple="$(head -n 1 "$work_dir/dumpmachine")"
 # glibc の静的リンクは NSS（getpwuid）が動かないため musl に限る。
 case "$triple" in
@@ -277,8 +282,6 @@ if [ ! -d "$output_dir" ]; then
     mkdir "$output_dir" 2>/dev/null || { err_code bad-output "cannot create the output directory"; exit 2; }
     out_created=1
 fi
-run_limited "$probe_timeout" "$cc" --version >"$work_dir/cc-version" 2>/dev/null || true
-cc_line="$(head -n 1 "$work_dir/cc-version")"
 if ! {
     {
         printf 'shadow_version=%s\n' "$lock_ver"

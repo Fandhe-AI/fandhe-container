@@ -75,6 +75,10 @@ sleep 300 &
 echo \$! > "$sandbox/cc-child.pid"
 sleep 300
 EOF
+cat >"$stubs/cc-version-hang" <<'EOF'
+#!/bin/sh
+case "$1" in -dumpmachine) echo aarch64-linux-musl ;; *) exec sleep 300 ;; esac
+EOF
 cat >"$stubs/curl-ok" <<EOF
 #!/bin/sh
 out=""
@@ -223,6 +227,12 @@ pid="$(cat "$sandbox/cc-child.pid" 2>/dev/null || true)"
 if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then ok; else ng "compiler probe timeout: child $pid still alive or pid missing"; fi
 [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
 [ ! -e "$sandbox/out9b" ] && ok || ng "compiler probe timeout: output created"
+
+# 9d. --version だけ応答しない: 3・出力を作らない
+run_build "${std_env[@]}" "GUEST_SUBID_PROBE_TIMEOUT=1" -- \
+    --output-dir "$sandbox/out9d" --cc "$stubs/cc-version-hang" --tarball "$good_tar"
+expect_err "compiler version timeout" 3 toolchain-timeout
+[ ! -e "$sandbox/out9d" ] && ok || ng "compiler version timeout: output created"
 
 # 9c. 相対パスの --cc は呼び出し元の cwd で絶対パスにして configure へ渡す
 rm -f "$sandbox/configure.args"

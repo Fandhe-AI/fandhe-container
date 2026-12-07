@@ -27,6 +27,7 @@ pub(crate) struct OpRejected {
 }
 
 /// `VmOps::request_stop` の失敗（MAC-4・#2270）。
+// macOS 以外では本番の `Vm` が無く、試験以外のビルドで使われないため。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum RequestStopError {
     /// `canRequestStop` が偽（要求できない状態。ゲストが要求を受け付けない構成を含む）。
@@ -87,6 +88,7 @@ fn run_timeout<R: Send + 'static>(
 /// 差し込んだキュー上で状態機械（`Core`）を進め、`Vm` の同期 API を実装する。
 ///
 /// `Drop` は実行中の VM に停止を要求する（ブロックしない。失敗時は有界回数やり直す）。
+// macOS 以外では本番の `Vm` が無く、試験以外のビルドで使われないため。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Driver {
     host: Box<dyn VmQueue>,
@@ -94,6 +96,7 @@ pub(crate) struct Driver {
     timeouts: OpTimeouts,
 }
 
+// macOS 以外では本番の `Vm` が無く、試験以外のビルドで使われないため。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Driver {
     /// `core` は停止通知（delegate）の中継先と共有する。

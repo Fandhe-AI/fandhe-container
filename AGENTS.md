@@ -2,7 +2,7 @@
 
 ## 本書の用途
 
-本書は `.github/workflows/ai-review.yml`（`Fandhe-AI/actions` の `ai-review` reusable workflow を呼ぶ wrapper。check 名 `codex / preflight`・`codex / review`・`codex / post_feedback`）が Codex による PR 自動レビューの基準として読む、リポジトリ固有のレビュー観点集である。
+本書は `.github/workflows/ai-review.yml`（`Fandhe-AI/actions` の `ai-review-multi.yml` を呼ぶ wrapper。必須チェックは集約ジョブの check 名 `ai-review / ai-review-gate`）が codex・antigravity ほかによる PR 自動レビューの基準として読む、リポジトリ固有のレビュー観点集である。
 
 - Codex の既定 prompt は **PR の base コミットの本書** を読む。そのため本書への変更は、当該 PR のレビューには反映されず、**マージ後の次の PR から実効** になる
 - 本書は日本語で記述する。プログラムの出力文字列（エラーメッセージ・ログ・CLI 出力）や識別子・コマンドは原語（英語）のままでよい
@@ -34,7 +34,7 @@
 | 優先度 | 意味 | 判断基準 | 扱い |
 | ---- | ---- | ---- | ---- |
 | P0 | マージブロック | セキュリティ・ライセンス・アーキテクチャ根幹の違反、または回帰検出の後退（テストの skip・ignore 等）・実装済みを装う偽装など品質ゲートの破壊 | 修正するまでマージしない |
-| P1 | 強く推奨 | 規約違反・保守性の重大な低下 | 未対応のままマージ不可（ai-review の codex ジョブが fail する）。レビューが完了した回の gate はその回のレビューが出した P0・P1 の指摘の件数で決まる（レビューが完了しなかった回〔`review_completed` が `true` でない〕は、指摘が 0 件でも gate が失敗する）。AI の指摘スレッドへの返信は次のレビューに届かないため、スレッドで理由を書いて resolve しても gate は通らず、次の push で判定し直される（同じ指摘が出直しうる）。指摘しないと決めたことは、base の本書のオーナー判断で伝える（その判断を書く PR を先に merge する） |
+| P1 | 強く推奨 | 規約違反・保守性の重大な低下 | 未対応のままマージ不可（ai-review の gate が fail する）。レビューが完了した回の gate はその回のレビューが出した P0・P1 の指摘の件数で決まる（レビューが完了しなかった回〔`review_completed` が `true` でない〕は、指摘が 0 件でも gate が失敗する）。AI の指摘スレッドへの返信は次のレビューに届かないため、スレッドで理由を書いて resolve しても gate は通らず、次の push で判定し直される（同じ指摘が出直しうる）。指摘しないと決めたことは、base の本書のオーナー判断で伝える（その判断を書く PR を先に merge する） |
 | P2 | 提案 | 改善提案 | CI を fail させない。次回以降の改善提案として記録すればよい |
 
 base に元からある挙動が差分に現れただけの誤りの扱いは、「本書の用途」の 2026-11-25 のオーナー判断（base に元からある挙動）による。
@@ -484,8 +484,8 @@ make deny   # cargo deny --locked check advisories bans licenses sources
 | ---- | ---- | ---- |
 | 第三者 action の固定 | サードパーティ action はコミット SHA で固定されているか | P0 |
 | `Fandhe-AI/actions` の例外 | `Fandhe-AI/actions` は組織内（first-party）の上流リポジトリであり、上記「第三者 action の固定」の対象ではない。reusable workflow への参照は組織方針（2026-08-18 オーナー判断）により可変タグ `@latest` の使用が認められている。`@latest` への統一・SHA pin の除去を指摘しない。ただし `release.yml` の `crates-release.yml` は 40 桁 SHA で固定する（可変参照だと上流の変更が本リポジトリの公開権限でそのまま動くため。`release.yml` の冒頭）。ここの SHA 固定の除去は上の `release.yml` の行のとおり P0 | 指摘しない（例外） |
-| `ai-review.yml` の同期 PR skip | `ai-review.yml` の codex ジョブの `skip-branch-prefixes: chore/skills-update-,chore/submodule-update-` は、`update-external.yml` が生成する日次同期 PR（上流の取り込みで、指摘があってもその PR では直せない）の AI レビューを skip するためのオーナー判断による受容済みの設定である（2026-09-27 オーナー判断。Fandhe-AI/actions の `ai-review/README.md`「`skip-branch-prefixes` の受容済み残留リスク」〔2026-09-24〕と同じ運用）。ブランチ名接頭辞のみで判定するため push 権限者が gate を回避できる点は受容済みで、この 2 接頭辞の設定そのもの・その追加を指摘しない。前提は write 権限者がオーナー相当のみであること（第三者の write コラボレーターを迎える場合は入力を空に戻す）。skip 対象 PR にも Cursor Bugbot と CI の必須チェックは適用される。一方、この 2 接頭辞以外の追加・`skip-*` 系の条件拡大（actor・ラベル等による skip の新設）・fork PR への拡大は従来どおり「品質ゲートの破壊」として P0 で指摘する | 指摘しない（受容済みの例外。範囲拡大は P0） |
-| runner 方針 | public リポジトリのため既定は GitHub ホステッドランナー。self-hosted の使用が許可されるのは `ai-review.yml` の `codex / review` ジョブ（組織承認済み例外）のみで、`codex / preflight`・`codex / post_feedback` を含む他ジョブ・他 workflow は GitHub ホステッドランナーになっているか | P0 |
+| `ai-review.yml` の同期 PR skip | `ai-review.yml` の（全 provider 共通の）`skip-branch-prefixes: chore/skills-update-,chore/submodule-update-` は、`update-external.yml` が生成する日次同期 PR（上流の取り込みで、指摘があってもその PR では直せない）の AI レビューを skip するためのオーナー判断による受容済みの設定である（2026-09-27 オーナー判断。Fandhe-AI/actions の `ai-review/README.md`「`skip-branch-prefixes` の受容済み残留リスク」〔2026-09-24〕と同じ運用）。ブランチ名接頭辞のみで判定するため push 権限者が gate を回避できる点は受容済みで、この 2 接頭辞の設定そのもの・その追加を指摘しない。前提は write 権限者がオーナー相当のみであること（第三者の write コラボレーターを迎える場合は入力を空に戻す）。skip 対象 PR にも Cursor Bugbot と CI の必須チェックは適用される。一方、この 2 接頭辞以外の追加・`skip-*` 系の条件拡大（actor・ラベル等による skip の新設）・fork PR への拡大は従来どおり「品質ゲートの破壊」として P0 で指摘する | 指摘しない（受容済みの例外。範囲拡大は P0） |
+| runner 方針 | public リポジトリのため既定は GitHub ホステッドランナー。self-hosted の使用が許可されるのは `ai-review.yml` が呼ぶ reusable workflow の review ジョブ（provider: codex・antigravity と、gate の外の local LLM。組織承認済み例外。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）のみで、`preflight`・`post_feedback`・集約の `ai-review-gate` を含む他ジョブ・他 workflow は GitHub ホステッドランナーになっているか | P0 |
 | permissions | ワークフロー・ジョブの `permissions` が最小権限で明示されているか | P0 |
 | secrets の扱い | secrets が `pull_request` イベントのログへ出力されていないか | P0 |
 | `ci.yml` の発火条件 | `ci.yml` は `workflow_dispatch`・`pull_request`・`push`（main）で稼働中（TASK-86.1・REPAIR-7）。`on:` から `pull_request` / `push` を外す変更・`pull_request_target` への変更は P1 で指摘する | P1 |

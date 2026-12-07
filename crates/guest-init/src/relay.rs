@@ -574,8 +574,14 @@ mod tests {
             let (server, mut client) = UnixStream::pair().expect("pair");
             frame::write_frame(&mut client, &sh("exit 0", &[])).expect("write");
             r.dispatch(server, cid);
+            // 読まずに閉じた接続は、相手に EOF か ConnectionReset のどちらかで見える。どちらでも返事は来ない。
             let mut got = Vec::new();
-            assert_eq!(client.read_to_end(&mut got).expect("eof"), 0);
+            match client.read_to_end(&mut got) {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("cid={cid}: want close without reply, got {other:?}"),
+            }
+            assert!(got.is_empty(), "cid={cid}: reply bytes {got:?}");
         }
         assert_eq!(
             *log.lock().expect("log"),

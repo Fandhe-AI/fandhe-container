@@ -17,7 +17,7 @@
 //!   子を作るときは exec の前にマスクを戻す（`sys::spawn_dropped` が `pre_exec` で空にする。戻さないと子が `SIGTERM` を受け取れない）。
 //! - **唯一の waiter**: `waitpid(-1)` はプロセスの全ての子を回収する。ループが動き出した後に子を作る
 //!   呼び出し元は `Child::wait`・`try_wait` を使ってはならない（`ECHILD` を受け終了コードを取りこぼす）。
-//!   本番では中継の CLI の終了は `on_reaped` ではなく、`init` の waiter が [`crate::relay::ChildTable::reap`]
+//!   本番では中継の CLI の終了は `on_reaped` ではなく、`init` の waiter が `relay::ChildTable::reap`（Linux のみ）
 //!   経由で中継へ届ける（`on_reaped` は何もしない）。
 //! - **観測を出さない**: hvc0 の報告行はホストとの契約（`platform-macos::guest_mount`）なので、回収の記録は
 //!   出力しない。

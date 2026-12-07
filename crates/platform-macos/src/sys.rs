@@ -13,7 +13,7 @@
 //! 検証済みであること）。設定オブジェクトは VM 生成前で `VZVirtualMachine` のキュー制約は受けない。
 //!
 //! キュー制約（TASK-64.4）: `VZVirtualMachine` の操作・completion handler・delegate は、その VM 専用のシリアル
-//! `DispatchQueue` 上でのみ行う。`VmHost` が VM と delegate を `QueueBound` に包み、操作は `run_async` / `run_timeout` のクロージャと
+//! `DispatchQueue` 上でのみ行う。`VmHost` が VM と delegate を `QueueBound` に包み、操作は `run_async` のクロージャと
 //! completion handler にだけ `VmRef` として渡す。`VmRef` は本モジュール外で作れず、キュー外から VM を触る経路は無い。
 //!
 //! unix 共通の POSIX ラッパー（`geteuid` 等）は子モジュール `posix` に置く。macOS 以外の unix では `lib.rs` が
@@ -41,6 +41,8 @@ use objc2_virtualization::{
     VZVirtualMachineDelegate,
 };
 use std::sync::Arc;
+
+pub(crate) use crate::vm::driver::{OpRejected, RequestStopError};
 
 mod mount;
 mod posix;
@@ -363,21 +365,6 @@ pub(crate) fn serial_port_count(config: &VZVirtualMachineConfiguration) -> usize
     unsafe { config.serialPorts() }.len()
 }
 
-/// `VmRef::start` / `stop` が事前条件（`canStart` / `canStop`）を満たさず要求しなかったこと。
-///
-/// handler は呼ばれずに破棄される。`state_raw` はその時点の `VZVirtualMachineState` の生値。
-pub(crate) struct OpRejected {
-    pub(crate) state_raw: isize,
-}
-
-/// `VmRef::request_stop` の失敗（MAC-4・#2270）。
-pub(crate) enum RequestStopError {
-    /// `canRequestStop` が偽（要求できない状態。ゲストが要求を受け付けない構成を含む）。
-    NotRequestable,
-    /// 要求が失敗した（NSError の要約）。
-    Failed(VzErrorInfo),
-}
-
 /// VM 専用キューのラベル（固定文字列。入力から組み立てない）。
 const VM_QUEUE_LABEL: &str = "ai.fandhe.container.platform-macos.vm";
 
@@ -449,7 +436,7 @@ struct VmObjects {
 struct QueueBound<T>(T);
 
 // SAFETY: 中身（VZVirtualMachine・delegate）は ObjC オブジェクトで `Send` ではないが、本モジュールは
-// 中身を参照・解放するコードを VM の専用シリアルキュー上のクロージャ（`run_async` / `run_after` / `run_timeout` /
+// 中身を参照・解放するコードを VM の専用シリアルキュー上のクロージャ（`run_async` / `run_after` /
 // completion handler / `QueueOwned::drop` が投入する解放）にだけ置く。包みを別スレッドへ動かしても、中身を触る・
 // 最後の参照を解放するのは常にそのキューのスレッドである。唯一の窓口 `VmRef` は `!Send` / `!Sync` で、キュー外へ
 // 持ち出せない。対象は `VmObjects` に限る。生成（`VmHost::new` の `initWithConfiguration:queue:`）は任意のスレッド
@@ -718,21 +705,5 @@ impl VmHost {
             // この clone が最後の参照でも、解放は VM キューのスレッド上で行われる。
             drop(objs);
         });
-    }
-
-    /// VM キュー上でクロージャを実行し、結果を `timeout` まで待つ（`run_async` ＋ チャネル。REPAIR-5）。
-    ///
-    /// キューが詰まった場合や VM キュー上から呼んだ場合も期限で戻る。期限切れ・実行されなかった場合は `None`
-    /// （クロージャは後からキュー上で実行され得る）。
-    pub(crate) fn run_timeout<R: Send + 'static>(
-        &self,
-        timeout: Duration,
-        f: impl FnOnce(&VmRef<'_>) -> R + Send + 'static,
-    ) -> Option<R> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<R>(1);
-        self.run_async(move |vm| {
-            let _ = tx.try_send(f(vm));
-        });
-        rx.recv_timeout(timeout).ok()
     }
 }

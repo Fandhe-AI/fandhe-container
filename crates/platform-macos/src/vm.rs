@@ -37,6 +37,8 @@ pub const DROP_STOP_MAX_ATTEMPTS: u32 = 3;
 
 pub use crate::error::{VmError, VmOp};
 
+pub(crate) mod driver;
+
 /// `start` の完了待ちの既定タイムアウト。VZ の start 完了はゲストのブートではなく VM 開始を指すため、
 /// 30 秒あれば最小構成でも十分な余裕がある（MAC-1・REPAIR-5・TASK-64.5。実測に基づく見直しは別途）。
 pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -914,11 +916,12 @@ mod mac {
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::Duration;
 
+    use super::driver::{
+        CompletionFn, Driver, OpRejected, QueueFn, RequestStopError, VmOps, VmQueue,
+    };
     use super::{
-        AbandonOutcome, BeginOutcome, Core, EVENT_CHANNEL_CAPACITY, ErrInfo,
-        GRACEFUL_POLL_INTERVAL, LifecycleInput, OpTicket, OpTimeouts, RequestOutcome,
-        STOPPING_SETTLE, ShutdownOutcome, VmError, VmEvent, VmOp, VmState, await_op_result,
-        event_channel, run_graceful_stop,
+        Core, EVENT_CHANNEL_CAPACITY, LifecycleInput, OpTimeouts, RequestOutcome, ShutdownOutcome,
+        VmError, VmEvent, VmOp, VmState, event_channel,
     };
     use crate::config::{
         VmConfigSpec, VzVmConfiguration, build_vz_configuration, build_vz_configuration_within,
@@ -926,16 +929,41 @@ mod mac {
     use crate::error::PlatformError;
     use crate::sys::{self, DelegateEvent, HostInitError, VmRef};
 
-    /// 破棄時の停止が失敗した後、要求し直すまでの間隔（失敗直後は同じ理由で失敗しやすいため）。
-    const DROP_STOP_RETRY_DELAY: Duration = Duration::from_secs(1);
-
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-        // 毒化しても状態機械・チケットは壊れないため、中身をそのまま使う（コールバック内で panic させない）。
+        // 毒化しても状態機械は壊れないため、中身をそのまま使う（コールバック内で panic させない）。
         m.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn actual_state(vm: &VmRef<'_>) -> VmState {
-        VmState::from_raw(vm.state_raw())
+    /// 本番の差し込み口: 専用シリアルキューの `VmHost`。
+    impl VmQueue for sys::VmHost {
+        fn run_async(&self, f: QueueFn) {
+            sys::VmHost::run_async(self, move |vm| f(vm));
+        }
+    }
+
+    /// 本番の窓口: VM キュー上の `VmRef`（unsafe は `sys` に閉じる）。
+    impl VmOps for VmRef<'_> {
+        fn state_raw(&self) -> isize {
+            VmRef::state_raw(self)
+        }
+        fn can_start(&self) -> bool {
+            VmRef::can_start(self)
+        }
+        fn can_stop(&self) -> bool {
+            VmRef::can_stop(self)
+        }
+        fn request_stop(&self) -> Result<(), RequestStopError> {
+            VmRef::request_stop(self)
+        }
+        fn start(&self, handler: CompletionFn) -> Result<(), OpRejected> {
+            VmRef::start(self, move |vm, res| handler(vm, res))
+        }
+        fn stop(&self, handler: CompletionFn) -> Result<(), OpRejected> {
+            VmRef::stop(self, move |vm, res| handler(vm, res))
+        }
+        fn run_after(&self, delay: Duration, f: QueueFn) {
+            VmRef::run_after(self, delay, move |vm| f(vm));
+        }
     }
 
     /// 起動可能な `VZVirtualMachine` のハンドル。
@@ -944,10 +972,9 @@ mod mac {
     /// `Drop` は実行中の VM に停止を要求してから、VM を専用キュー上で解放する（ブロックしない。失敗時は
     /// 有界回数やり直す。停止の完了・失敗はイベントで届く。完了まで待ちたい呼び出し元は先に `stop` を呼ぶ）。
     pub struct Vm {
-        host: sys::VmHost,
-        core: Arc<Mutex<Core>>,
+        // 停止要求（`Driver::drop`）を投入してから、`Driver` が持つ `VmHost` が VM の解放を投入する。
+        driver: Driver,
         events: Option<Receiver<VmEvent>>,
-        timeouts: OpTimeouts,
     }
 
     impl Vm {
@@ -978,10 +1005,8 @@ mod mac {
                 }
             })?;
             Ok(Vm {
-                host,
-                core,
+                driver: Driver::new(Box::new(host), core, timeouts),
                 events: Some(rx),
-                timeouts,
             })
         }
 
@@ -1058,12 +1083,12 @@ mod mac {
 
         /// VM を起動し、完了（または失敗・タイムアウト）まで待つ。
         pub fn start(&self) -> Result<(), VmError> {
-            self.run_op(VmOp::Start)
+            self.driver.run_op(VmOp::Start)
         }
 
         /// VM を破壊的に停止し、完了まで待つ。ゲストに停止の機会を与えたい呼び出し元は [`Vm::shutdown`]。
         pub fn stop(&self) -> Result<(), VmError> {
-            self.run_op(VmOp::Stop)
+            self.driver.run_op(VmOp::Stop)
         }
 
         /// ゲストへ停止を要求し（`requestStop`）、`OpTimeouts::graceful_stop` の間ゲストの電源断を待つ。
@@ -1074,57 +1099,24 @@ mod mac {
         /// 強制停止の期限 + 状態照会の余裕で、呼び出し元の応答期限に収まるよう `with_graceful_stop` で
         /// 猶予を決める。`start` / `stop` / `state` と同様、VM キュー上から呼んではならない。
         pub fn shutdown(&self) -> Result<ShutdownOutcome, VmError> {
-            let started = std::time::Instant::now();
-            run_graceful_stop(
-                || self.request_stop(),
-                |remaining| self.state_within(remaining),
-                || self.stop(),
-                self.timeouts.graceful_stop(),
-                // Stopping の追加待ちは状態照会 1 回分の期限までに絞る（呼び出し元の応答期限の予算に収める）。
-                STOPPING_SETTLE.min(self.timeouts.state_query()),
-                GRACEFUL_POLL_INTERVAL,
-                || started.elapsed(),
-                std::thread::sleep,
-            )
+            self.driver.shutdown()
         }
 
         /// ゲストへ停止を要求し（`requestStop`）、止まるのを待たずに返す。要求の発行は `state_query` の期限つき。
         /// 複数の VM へ要求を並べてから待つ呼び出し元（plugin-macos の `stop_all`。MAC-4）向け。
         pub fn request_stop(&self) -> RequestOutcome {
-            self.host
-                .run_timeout(self.timeouts.state_query(), |vm| {
-                    let state = actual_state(vm);
-                    if state == VmState::Stopped {
-                        return RequestOutcome::AlreadyStopped;
-                    }
-                    match vm.request_stop() {
-                        Ok(()) => RequestOutcome::Requested,
-                        Err(sys::RequestStopError::NotRequestable) => {
-                            RequestOutcome::NotRequestable(state)
-                        }
-                        Err(sys::RequestStopError::Failed((domain, code))) => {
-                            RequestOutcome::Failed { domain, code }
-                        }
-                    }
-                })
-                .unwrap_or(RequestOutcome::Unresponsive)
+            self.driver.request_stop()
         }
 
         /// フレームワークが報告する現在の状態。`state_query` タイムアウト内に取得できなければ
         /// `Unknown(-1)`（REPAIR-5）。
         pub fn state(&self) -> VmState {
-            self.host
-                .run_timeout(self.timeouts.state_query(), actual_state)
-                .unwrap_or(VmState::Unknown(-1))
+            self.driver.state()
         }
 
         /// `state` の照会時間を `budget` でも制限する版。決着しなければ `None`（REPAIR-5）。
         pub fn state_within(&self, budget: Duration) -> Option<VmState> {
-            let limit = self
-                .timeouts
-                .state_query()
-                .min(budget.max(Duration::from_millis(1)));
-            self.host.run_timeout(limit, actual_state)
+            self.driver.state_within(budget)
         }
 
         /// イベントを 1 件受け取る。`take_events` 後、または期限切れなら `None`。
@@ -1135,143 +1127,6 @@ mod mac {
         /// イベント受信側を取り出す（別スレッドへ渡したい呼び出し元向け。1 回だけ取り出せる）。
         pub fn take_events(&mut self) -> Option<Receiver<VmEvent>> {
             self.events.take()
-        }
-
-        fn run_op(&self, op: VmOp) -> Result<(), VmError> {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), VmError>>(1);
-            let core = Arc::clone(&self.core);
-            let ticket = Arc::new(Mutex::new(OpTicket::Pending));
-            let queue_ticket = Arc::clone(&ticket);
-            self.host.run_async(move |vm| {
-                let actual = actual_state(vm);
-                let allowed = match op {
-                    VmOp::Start => vm.can_start(),
-                    VmOp::Stop => vm.can_stop(),
-                };
-                let request = match op {
-                    VmOp::Start => LifecycleInput::StartRequested,
-                    VmOp::Stop => LifecycleInput::StopRequested,
-                };
-                // 受付は Core → チケットの順にロックして行い、呼び出し元の放棄（`abandon`）と直列化する。
-                // VZ への要求（FFI）はロックを外してから行う。
-                let generation = {
-                    let mut c = lock(&core);
-                    let mut t = lock(&queue_ticket);
-                    match c.begin(&mut t, request, allowed, actual) {
-                        BeginOutcome::Cancelled => return,
-                        BeginOutcome::Rejected(state) => {
-                            let _ = tx.try_send(Err(VmError::InvalidState { op, state }));
-                            return;
-                        }
-                        BeginOutcome::Begun(generation) => generation,
-                    }
-                };
-                let handler_core = Arc::clone(&core);
-                let reject_tx = tx.clone();
-                let handler = move |vm: &VmRef<'_>, res: Result<(), ErrInfo>| {
-                    let outcome = res.clone().map_err(|(domain, code)| match op {
-                        VmOp::Start => VmError::StartFailed { domain, code },
-                        VmOp::Stop => VmError::StopFailed { domain, code },
-                    });
-                    let input = match op {
-                        VmOp::Start => LifecycleInput::StartCompleted(generation, res),
-                        VmOp::Stop => LifecycleInput::StopCompleted(generation, res),
-                    };
-                    let retry_drop_stop = {
-                        let mut c = lock(&handler_core);
-                        // 停止通知で無効化済みの操作は成功を返さず、その時点の状態に応じた InvalidState を返す。
-                        let outcome =
-                            match c.complete_and_settle(generation, input, actual_state(vm)) {
-                                Ok(()) => outcome,
-                                Err(state) => Err(VmError::InvalidState { op, state }),
-                            };
-                        // 呼び出し元の放棄と直列化するため、Core のロック内で結果を送る（block しない）。
-                        let _ = tx.try_send(outcome);
-                        c.drop_stop_due()
-                    };
-                    // 破棄時に停止できなかった（起動途中等）VM は、この完了を機に停止を要求し直す。
-                    if retry_drop_stop {
-                        issue_drop_stop(vm, &handler_core);
-                    }
-                };
-                let requested = match op {
-                    VmOp::Start => vm.start(handler),
-                    VmOp::Stop => vm.stop(handler),
-                };
-                // 受付後に要求直前の確認で拒否された（シリアルキュー上のため通常は起きない）。操作を取り消し、
-                // 呼び出し元の放棄と直列化するため Core のロック内で InvalidState を返す。
-                if let Err(rejected) = requested {
-                    let actual = VmState::from_raw(rejected.state_raw);
-                    let mut c = lock(&core);
-                    let state = c.cancel_begun(generation, actual);
-                    let _ = reject_tx.try_send(Err(VmError::InvalidState { op, state }));
-                }
-            });
-            await_op_result(&rx, op, self.timeouts.for_op(op), |error| {
-                self.give_up(&ticket, &rx, error)
-            })
-        }
-
-        /// 待機期限切れ・通知経路の喪失の後始末（REPAIR-5）。操作を取り消すか放棄して後続の start / stop を
-        /// 受け付けられるようにし、放棄した場合は VM キュー上で実状態へ追従させる。直前に結果が確定していれば
-        /// それを、なければ `error` を返す。
-        fn give_up(
-            &self,
-            ticket: &Mutex<OpTicket>,
-            rx: &Receiver<Result<(), VmError>>,
-            error: VmError,
-        ) -> Result<(), VmError> {
-            let abandoned = {
-                let mut c = lock(&self.core);
-                let mut t = lock(ticket);
-                let outcome = c.abandon(&mut t);
-                // 結果はロック内で送られるため、ここで空なら以後この操作の結果は呼び出し元へ届かない。
-                if let Ok(result) = rx.try_recv() {
-                    return result;
-                }
-                matches!(outcome, AbandonOutcome::Abandoned(_))
-            };
-            if abandoned {
-                // キュー自体が詰まっていれば追従は後回しになるが、次の操作の受付時にも実状態へ追従する。
-                let core = Arc::clone(&self.core);
-                self.host
-                    .run_async(move |vm| lock(&core).reconcile(actual_state(vm)));
-            }
-            Err(error)
-        }
-    }
-
-    /// 破棄時の停止を VM キュー上で要求する（`Vm::drop` と、破棄後に届いた操作の完了通知から呼ばれる）。
-    ///
-    /// 停止の完了・失敗は `Core::finish_drop_stop` が状態機械とイベントへ記録する。失敗して要求回数が残って
-    /// いれば `DROP_STOP_RETRY_DELAY` 後に VM キュー上でやり直す（VM はそれまで保持される）。停止できない
-    /// 状態なら何もせず、破棄済みの印だけを残す。
-    fn issue_drop_stop(vm: &VmRef<'_>, core: &Arc<Mutex<Core>>) {
-        let actual = actual_state(vm);
-        let can_stop = vm.can_stop();
-        let Some(generation) = lock(core).request_drop_stop(can_stop, actual) else {
-            return;
-        };
-        let handler_core = Arc::clone(core);
-        let requested = vm.stop(move |vm: &VmRef<'_>, res: Result<(), ErrInfo>| {
-            let retry = lock(&handler_core).finish_drop_stop(generation, res);
-            if retry {
-                let core = Arc::clone(&handler_core);
-                vm.run_after(DROP_STOP_RETRY_DELAY, move |vm| issue_drop_stop(vm, &core));
-            }
-        });
-        // 要求直前の確認で停止できなかった（既に止まった等）。完了通知は来ないので取り消す。
-        if let Err(rejected) = requested {
-            lock(core).cancel_begun(generation, VmState::from_raw(rejected.state_raw));
-        }
-    }
-
-    impl Drop for Vm {
-        fn drop(&mut self) {
-            // ブロックしない: 停止要求を VM キューへ投入するだけ。キューはシリアルのため、この後に
-            // `VmHost::drop` が投入する解放より先に実行され、停止の完了までは completion handler が VM を保持する。
-            let core = Arc::clone(&self.core);
-            self.host.run_async(move |vm| issue_drop_stop(vm, &core));
         }
     }
 }

@@ -86,6 +86,9 @@ mod ref_reconcile;
 mod plugin_backend;
 mod stop_delete;
 mod up;
+// Windows ホストから隣の補助への中継（#4675）。判定と起動は std だけのため試験は全 OS で回す。
+#[cfg(any(windows, test))]
+mod windows_host;
 // start の実処理（supervisor の起動と結果の受信）。unix 固有の std API を使うため Linux の本番ビルドだけに含める。
 #[cfg(target_os = "linux")]
 mod supervisor_start;
@@ -426,6 +429,21 @@ pub fn run<I: IntoIterator<Item = OsString>>(args: I) -> CliExit {
         run_to(args, &mut BoundedStdout)
     } else {
         run_to(args, &mut std::io::stdout())
+    }
+}
+
+/// Windows 版のバイナリの入口（WIN-1・#4675）。`setup` とサブコマンドの無い・不明な起動（使い方の誤り）は [`run`] で
+/// 処理し、ほかは隣の補助へ中継する。
+///
+/// core は WSL2 ゲストの中で動くため、サブコマンドの引数の解析はゲスト内の cli に任せる
+/// （docs/design/windows-execution-layout.md 3 節）。[`run`] はゲスト・Linux・macOS の解析と実行のまま。
+#[cfg(windows)]
+pub fn run_windows_host<I: IntoIterator<Item = OsString>>(args: I) -> CliExit {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if windows_host::runs_on_host(&args) {
+        run(args)
+    } else {
+        windows_host::relay(&args)
     }
 }
 

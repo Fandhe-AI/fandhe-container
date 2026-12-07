@@ -113,3 +113,8 @@ harness = false
 [[test]]
 name = "local_image_gc"
 harness = false
+
+# Windows の本番の入口から隣の補助への中継の結合試験（#4675・WIN-1）。試験バイナリ自身を偽の補助として写すため単一 main。
+[[test]]
+name = "windows_host_relay"
+harness = false

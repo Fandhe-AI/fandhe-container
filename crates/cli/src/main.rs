@@ -3,6 +3,7 @@
 //! 終了コードは core の ERR-2 表に従う: 0 は成功（出力なし。`list` と `image ls` / `system df` / `image rm` / `image tag` のみ stdout へ表を出す）、2 は使い方エラー・不正引数、
 //! 3 は対象なし、6 は権限による拒否、8 は未実装など。
 //! `setup`（CLI-2）は OS 固有設定の要求ステップを stdout へ出す（Linux は rootful のときだけ要る特権ランチャーのインストール手順を 1 行表示して 0。表示のみで実行しない。#1454・#1722）。`start` は同じディレクトリの supervisor を起動して結果を受け取る（#1718）。supervisor は core の本番 launcher で起動する（実体の隣に `fandhe-container-launcher` があれば rootful のインストールとしてランチャー経由〔#2442〕。uid 0 の起動は権限検査に到達すれば `PERMISSION_DENIED`（6）の恒久拒否。#2241 の決定・#4709）。
+//! Windows では `setup` と使い方の誤り以外を同じディレクトリの補助 `fandhe-container-windows-host.exe` へ中継し、補助の終了コードを返す（#4675）。
 //! unix では起動時に SIGINT・SIGTERM・SIGHUP のハンドラを登録し、起動中の plugin へ転送してから終了する（#1513・PLUG-7）。
 //! 失敗時のエラー行は stderr の最終行の英語 1 行 JSON（ERR-1 の `code` / `message`。core 由来は `op` も）。
 //! `--plugin-path-search` で opt-in したときは、その前に PATH 候補ごとの警告行（共通ログ型。`level`・`event` つき。
@@ -25,7 +26,9 @@ fn main() -> ExitCode {
         Ok(()) => fandhe_container_cli::commands::run(std::env::args_os().skip(1)),
         Err(e) => fandhe_container_cli::commands::CliExit::Error(e),
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let exit = fandhe_container_cli::commands::run_windows_host(std::env::args_os().skip(1));
+    #[cfg(not(any(unix, windows)))]
     let exit = fandhe_container_cli::commands::run(std::env::args_os().skip(1));
     let code = exit.exit_code();
     // plugin feature が無効なら plugin を起動できず、延期した後始末の記録も無い（PLUG-3・#3204）。

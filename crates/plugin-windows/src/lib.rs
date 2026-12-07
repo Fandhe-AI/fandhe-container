@@ -3,9 +3,9 @@
 //! - 中継: ゲスト内 CLI の固定パス・サブコマンドごとの期限・終了コードの写し（WIN-1・ERR-2・REPAIR-5）
 //! - 記録: platform-windows の計測・警告を stderr へ 1 行 JSON で出す（REPAIR-4・WIN-2）
 //! - 割り込み: Ctrl+C・Ctrl+Break を受けても終了せず、猶予の後に回収する（WIN-1・ERR-2・REPAIR-5）
-//! - パス: ホストのパスを取る引数の表と検証（[`check_path_args`]。WIN-1・SEC-1・IO-5・設計 5 節）
-//! - 未実装（REPAIR-3）: distro の選択（#4676）、共有の準備・解除（#4679）、ホストのパスの
-//!   `/mnt/fandhe/<MountName>` への置き換えと `MountName` の決め方（#4677。SHA-256 の依存が承認待ち）
+//! - パス: ホストのパスを取る引数の表・検証と `/mnt/fandhe/<MountName>` への置き換え（[`map_path_args`]。
+//!   WIN-1・SEC-1・IO-5・設計 5 節）
+//! - 未実装（REPAIR-3）: distro の選択（#4676）、共有の準備・解除（#4679）
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -18,7 +18,9 @@ use fandhe_container_platform_windows::error::{WinError, WinErrorCode};
 use fandhe_container_platform_windows::instrument::{
     WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
 };
-use fandhe_container_platform_windows::wsl2::{HostDir, MAX_RELAY_TIMEOUT, RelayInterrupt};
+use fandhe_container_platform_windows::wsl2::{
+    HostDir, MAX_RELAY_TIMEOUT, MountName, OwnerId, RelayInterrupt, SharedMount,
+};
 
 #[cfg(windows)]
 mod sys;
@@ -118,6 +120,8 @@ pub enum PathArgError {
     RootNotGuestPath,
     /// 表の引数の値が [`HostDir::parse`] を通らない、または値が無い。
     HostPathUnmappable,
+    /// 共有名を決めるコンテナ ID が無い、または [`OwnerId::parse`] を通らない。
+    ContainerIdUnmappable,
 }
 
 impl PathArgError {
@@ -126,6 +130,9 @@ impl PathArgError {
         match self {
             Self::RootNotGuestPath => "--root must be an absolute guest path starting with /",
             Self::HostPathUnmappable => "a host path argument cannot be mapped to the WSL2 guest",
+            Self::ContainerIdUnmappable => {
+                "the container id cannot be used to name a WSL2 shared mount"
+            }
         }
     }
 }
@@ -135,9 +142,57 @@ impl PathArgError {
 /// - `--root` はゲストの絶対パス（`/` で始まる）だけ。状態はゲスト内に置くため、ドライブレターのパスは拒否する
 /// - 表（`HOST_PATH_ARGS`。現状は `create --bundle` だけ）の引数の値は [`HostDir::parse`] を通るものだけ
 ///
-/// 戻り値は表の引数の値の位置（`args` の添字。置き換えは #4677 の続き）。拒否は [`PathArgError`] で、呼び出し側が
+/// 戻り値は表の引数の値の位置（`args` の添字）。拒否は [`PathArgError`] で、呼び出し側が
 /// `INVALID_ARGUMENT`（終了コード 2）として出す。
 pub fn check_path_args(args: &[OsString]) -> Result<Vec<usize>, PathArgError> {
+    scan_path_args(args).map(|s| s.0)
+}
+
+/// [`map_path_args`] の結果: ゲストへ渡す引数と、起動役が共有するマウント。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathMapping {
+    /// 表の引数の値を `/mnt/fandhe/<MountName>` に置き換えた引数。ほかは元のまま。
+    pub args: Vec<OsString>,
+    /// 共有するマウント（表の引数が無ければ空）。
+    pub mounts: Vec<SharedMount>,
+}
+
+/// パスを取る引数を検証し、ゲストのパスへ置き換える（WIN-1・SEC-1・IO-5・設計 5 節）。
+///
+/// - 共有名は `create` のコンテナ ID から [`MountName::for_container`] で決める
+/// - 拒否は [`check_path_args`] と同じに加え、表の引数があるのに ID が無い・形が違うときの
+///   [`PathArgError::ContainerIdUnmappable`]
+pub fn map_path_args(args: &[OsString]) -> Result<PathMapping, PathArgError> {
+    let (at, id_at) = scan_path_args(args)?;
+    let mut out = args.to_vec();
+    let mut mounts = Vec::new();
+    if at.is_empty() {
+        return Ok(PathMapping { args: out, mounts });
+    }
+    let id = id_at
+        .and_then(|i| args.get(i))
+        .and_then(|a| a.to_str())
+        .and_then(|a| OwnerId::parse(a).ok())
+        .ok_or(PathArgError::ContainerIdUnmappable)?;
+    // ponytail: 共有名は ID ごとに 1 つ。表の引数が 2 つ目を要するようになったら名前に引数ごとの区別を足す。
+    let [i] = at[..] else {
+        return Err(PathArgError::HostPathUnmappable);
+    };
+    let host = args
+        .get(i)
+        .and_then(|v| v.to_str())
+        .and_then(|v| HostDir::parse(v).ok())
+        .ok_or(PathArgError::HostPathUnmappable)?;
+    let mount = SharedMount::new(host, MountName::for_container(&id), false);
+    if let Some(slot) = out.get_mut(i) {
+        *slot = mount.guest_path().into();
+    }
+    mounts.push(mount);
+    Ok(PathMapping { args: out, mounts })
+}
+
+/// 表の引数の値の位置と、`create` のコンテナ ID（最初の位置引数）の位置を返す。
+fn scan_path_args(args: &[OsString]) -> Result<(Vec<usize>, Option<usize>), PathArgError> {
     let mut i = 0;
     let sub = loop {
         let Some(a) = args.get(i) else { break None };
@@ -156,10 +211,17 @@ pub fn check_path_args(args: &[OsString]) -> Result<Vec<usize>, PathArgError> {
         }
     };
     let mut found = Vec::new();
-    let Some(sub) = sub else { return Ok(found) };
+    let mut id = None;
+    let Some(sub) = sub else {
+        return Ok((found, id));
+    };
     while let Some(a) = args.get(i).and_then(|a| a.to_str()) {
         if a == "--" {
+            id = id.or((i + 1 < args.len()).then_some(i + 1));
             break;
+        }
+        if !a.starts_with('-') {
+            id = id.or(Some(i));
         }
         if HOST_PATH_ARGS.contains(&(sub, a)) {
             let v = args.get(i + 1).and_then(|v| v.to_str());
@@ -171,7 +233,7 @@ pub fn check_path_args(args: &[OsString]) -> Result<Vec<usize>, PathArgError> {
         let takes_value = sub == "create" && CREATE_WITH_VALUE.contains(&a);
         i += if takes_value { 2 } else { 1 };
     }
-    Ok(found)
+    Ok((found, id))
 }
 
 /// 引数の拒否を stderr へ 1 行 JSON で出し、`INVALID_ARGUMENT` の終了コード 2 を返す（ERR-2）。
@@ -393,6 +455,64 @@ mod tests {
         assert_eq!(
             ok(&["create", "--env-file", "C:\\", "--bundle", "C:\\b", "c"]),
             Ok(vec![4])
+        );
+    }
+
+    #[test]
+    fn win1_sec1_4677_map_path_args() {
+        let map = |a: &[&str]| map_path_args(&args(a));
+        assert_eq!(
+            PathArgError::ContainerIdUnmappable.message(),
+            "the container id cannot be used to name a WSL2 shared mount"
+        );
+        let m = map(&["--root", "/r", "create", "--bundle", "C:\\b", "c1"]).unwrap();
+        assert_eq!(
+            m.args,
+            args(&[
+                "--root",
+                "/r",
+                "create",
+                "--bundle",
+                "/mnt/fandhe/b-d0f631ca1ddba8db3bcfcb9e057cdc98",
+                "c1"
+            ])
+        );
+        assert_eq!(m.mounts.len(), 1);
+        assert_eq!(
+            m.mounts[0].name.as_str(),
+            "b-d0f631ca1ddba8db3bcfcb9e057cdc98"
+        );
+        // ID が `--` の後・値を取らないオプションの後でも同じ名前になる。
+        let tail = map(&["create", "--read-only", "--bundle", "C:\\b", "--", "c1"]).unwrap();
+        assert_eq!(tail.mounts, m.mounts);
+        // 表の引数が無ければ何も変えない。ID の形も見ない。
+        let plain = args(&["create", "..", "--env", "A=1"]);
+        assert_eq!(
+            map(&["create", "..", "--env", "A=1"]).unwrap(),
+            PathMapping {
+                args: plain,
+                mounts: vec![]
+            }
+        );
+        for bad in [
+            &["create", "--bundle", "C:\\b"][..],
+            &["create", "--bundle", "C:\\b", ".."],
+            &["create", "--bundle", "C:\\b", "a/b"],
+            &["create", "--bundle", "C:\\b", "--"],
+        ] {
+            assert_eq!(
+                map(bad),
+                Err(PathArgError::ContainerIdUnmappable),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            map(&["create", "--bundle", "C:\\b", "--bundle", "C:\\c", "c1"]),
+            Err(PathArgError::HostPathUnmappable)
+        );
+        assert_eq!(
+            map(&["create", "--bundle", "/x", "c1"]),
+            Err(PathArgError::HostPathUnmappable)
         );
     }
 

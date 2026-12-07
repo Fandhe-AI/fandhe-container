@@ -4,7 +4,7 @@
 
 - 決定日: 2026-09-26（ユーザー決定）
 - 関連 issue: #25（MS-0・TASK-73〜75 の前提）
-- 更新: 2026-10-10（オーナー判断。#399・#406・#408・#425・#540・#582・#597・#670・#678 の承認・不採用を反映。2026-10-12 の判断（#340）で rootless の外部ヘルパー pasta の例外を記録。2026-10-12 の判断（#1048・#1525・#1318）で MoltenVK 動的ロードの自前ラッパー・`libloading`／`ash`／`vulkanalia` の不採用・`libc` の用途限定を反映。2026-10-15 の判断で `nix` を許容依存リストから外して不採用へ移した。2026-10-23 の判断で tokio を =1.53.3 へ更新。2026-11-13 の判断（#3290）と 2026-11-24 の判断（#4937）で `libc` の配置先と用途を反映）
+- 更新: 2026-10-10（オーナー判断。#399・#406・#408・#425・#540・#582・#597・#670・#678 の承認・不採用を反映。2026-10-12 の判断（#340）で rootless の外部ヘルパー pasta の例外を記録。2026-10-12 の判断（#1048・#1525・#1318）で MoltenVK 動的ロードの自前ラッパー・`libloading`／`ash`／`vulkanalia` の不採用・`libc` の用途限定を反映。2026-10-15 の判断で `nix` を許容依存リストから外して不採用へ移した。2026-10-23 の判断で tokio を =1.53.3 へ更新。2026-11-13 の判断（#3290）と 2026-11-24 の判断（#4937）で `libc` の配置先と用途を反映。2026-12-07 の判断で `serde_json` を =1.0.157 へ更新）
 
 ## 方針
 
@@ -45,7 +45,7 @@ youki・Cloud Hypervisor・Firecracker・rust-vmm（およびその organization
 | `libc` | =0.2.189 | 自前 FFI 宣言の機械照合と、試験での呼び出し（2026-10-12 の判断で用途を限定し、2026-11-24 の判断〔#4937〕で試験での呼び出しへ広げた。dev-dependencies のみで、製品コードの依存には入れない。syscall の宣言自体は各 crate の `sys` の自前宣言を続ける。`Cargo.toml` への追加は #1838 で完了し、`[workspace.dependencies]` と、crates/cli・crates/core・crates/io・crates/oci・crates/platform-macos・crates/plugin・crates/plugin-macos・crates/cri・crates/microvm・crates/plugin-microvm の `cfg(unix)` と、crates/net・crates/supervisor・crates/gpu・crates/guest-init の `cfg(target_os = "linux")` の dev-dependencies に導入済み。crates/plugin-cri への追加も #3290 で承認済み（照合の実装は #3301）。適用状況の正は `ffi-libc-check.md`「適用状況」。oci は #2590、io は #1842、plugin は #1843、supervisor は #1840、net は #1841、platform-macos は #1844、plugin-macos は #1845、plugin-windows は #1846〔#4672 で sys ごと外した〕、core は #1847〜#1849、gpu は #2989、cri は #3669、microvm は #3664、plugin-microvm は #4726、guest-init は #2076〔いずれも照合を実装した issue。gpu・cri・microvm・plugin-microvm の dev-dependency の承認は #3290、guest-init は #3290 で事後承認〕。試験での呼び出しの対象は #3290 と同じ crate と、承認時点の io の `libc::listen`〔guest-init の `libc::raise` は #3290 の範囲〕） | #86・#1318・#2590・#1840・#1841・#1842・#1843・#1844・#1845・#1846・#1847・#1848・#1849・#2989・#3669・#3664・#4726・#2076・#3290・#4937 |
 | `unicode-normalization` | =0.1.25 | NFC / NFD の別表記の衝突検出（IO-5。io crate のみ。名前は正規化せず、`nfd()` で比べて衝突を構造化エラーで拒否する。#103 の決定） | #798（#1720 でそのまま使うと決定） |
 | `serde` | =1.0.229 | データシリアライズ | #138 |
-| `serde_json` | =1.0.151 | JSON（ペイロード・設定。crates/oci のトークン応答パースにも使用。TASK-51.2・#401） | #138 |
+| `serde_json` | =1.0.157 | JSON（ペイロード・設定。crates/oci のトークン応答パースにも使用。TASK-51.2・#401） | #138（2026-12-07 に =1.0.151 から更新。RUSTSEC-2026-0649・0650 への対応でオーナー承認） |
 | `sha2` | =0.11.0 | SHA-256（digest 検証） | #278 |
 | `objc2-virtualization` | =0.3.2 | macOS Virtualization.framework（macOS のみ） | #356 |
 | `objc2` | =0.6.5 | Objective-C ランタイム連携（macOS のみ。0.6.5 は aarch64 macOS の release ビルドの use-after-free 修正版〔upstream #861〕） | #356・#1889 |

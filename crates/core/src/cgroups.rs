@@ -745,7 +745,37 @@ fn read_self_cgroup() -> Result<CgroupPath, CgroupError> {
     let file = File::open("/proc/self/cgroup")
         .map_err(|e| io_error(step, "open /proc/self/cgroup", &e))?;
     let text = read_limited(step, OwnedFd::from(file), SELF_CGROUP_LIMIT)?;
-    parse_self_cgroup_v2(&text)
+    let path = parse_self_cgroup_v2(&text)?;
+    match test_root::real_subtree_root() {
+        Some(root) => strip_subtree_root(&path, std::path::Path::new(&root)),
+        None => Ok(path),
+    }
+}
+
+/// 試験用: 実 cgroupfs の部分木 `root` をルートに見立て、自プロセスの cgroup からその分を削る。
+/// `root` が `/sys/fs/cgroup` 配下でない・自プロセスが `root` の外にいるなら `FailedPrecondition`。
+fn strip_subtree_root(
+    path: &CgroupPath,
+    root: &std::path::Path,
+) -> Result<CgroupPath, CgroupError> {
+    let step = CgroupStep::ReadSelfCgroup;
+    let prefix: Option<Vec<String>> = root.strip_prefix("/sys/fs/cgroup").ok().and_then(|rel| {
+        rel.components()
+            .map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    });
+    match prefix {
+        Some(p) if path.components.starts_with(&p) => Ok(CgroupPath {
+            components: path.components.get(p.len()..).unwrap_or_default().to_vec(),
+        }),
+        _ => Err(CgroupError::precondition(
+            step,
+            "own cgroup is outside the test cgroup root",
+        )),
+    }
 }
 
 /// fd の (dev, ino)（O_PATH fd でも `fstat` できる）。同一ディレクトリ判定に使う。
@@ -764,10 +794,10 @@ fn dir_identity(
         .map_err(|e| io_error(step, what, &e))
 }
 
-/// 偽のルート（`test_root`）の間は確認を飛ばす。偽ツリーは cgroup2 ではないため。
+/// 偽ツリー（`test_root`）の間は確認を飛ばす。偽ツリーは cgroup2 ではないため。
 fn verify_cgroup2(fd: BorrowedFd<'_>, what: &str) -> Result<(), CgroupError> {
     let step = CgroupStep::VerifyCgroup2;
-    if test_root::fake_root().is_some() {
+    if test_root::fake_tree() {
         return Ok(());
     }
     let t = sys::fs_type(fd).map_err(|e| sys_error(step, what, e))?;
@@ -839,6 +869,8 @@ pub struct DelegatedCgroup {
     /// 自プロセスと一緒に退避リーフへ移す同伴プロセスの PID（自プロセスが fork した補助 helper。
     /// 空なら自プロセス以外がいる親を拒否する）。
     companions: Vec<u32>,
+    /// [`Self::detect_pre_evacuated`] で検出した（自プロセスがすでに退避リーフにいる）。
+    pre_evacuated: bool,
 }
 
 /// コンテナ用子 cgroup。O_PATH ディレクトリ fd を保持し、fork 後の子が fd 経由で `cgroup.procs` へ
@@ -1002,7 +1034,39 @@ impl DelegatedCgroup {
     /// ディレクトリ・`cgroup.procs`・`cgroup.subtree_control` の所有者が euid）・`cgroup.type` が
     /// `domain`。ルート cgroup は euid 0 のときのみ許可する。
     pub fn detect() -> Result<Self, CgroupError> {
-        let path = read_self_cgroup()?;
+        Self::open_scope(read_self_cgroup()?)
+    }
+
+    /// 自プロセスがすでに `<スコープ>/fc-runtime` にいるとき、そのスコープを検出する（CORE-3。#4659）。
+    ///
+    /// 起動役が自プロセスを先に退避リーフへ置く構成（systemd を使わない）向け。スコープの検証は
+    /// [`Self::detect`] と同じ。この検出口から得た値の `prepare` だけが、自プロセスを動かさずに
+    /// 「退避リーフにいて親が空」を受ける。所属の末尾が `fc-runtime` でなければ `FailedPrecondition`。
+    pub fn detect_pre_evacuated() -> Result<Self, CgroupError> {
+        let step = CgroupStep::CheckDelegation;
+        let own = read_self_cgroup()?;
+        let Some((leaf, parent)) = own.components.split_last() else {
+            return Err(CgroupError::precondition(
+                step,
+                "own cgroup is the root cgroup",
+            ));
+        };
+        if leaf != EVACUATION_LEAF {
+            return Err(CgroupError::precondition(
+                step,
+                "own cgroup is not the evacuation leaf",
+            ));
+        }
+        let mut scope = Self::open_scope(CgroupPath {
+            components: parent.to_vec(),
+        })?;
+        open_cgroup_dir(step, scope.fd.as_fd(), EVACUATION_LEAF)?;
+        scope.pre_evacuated = true;
+        Ok(scope)
+    }
+
+    /// `path` の cgroup を開き、委譲スコープとして検証する（`detect` 系の共通部）。
+    fn open_scope(path: CgroupPath) -> Result<Self, CgroupError> {
         let euid = sys::effective_uid();
         if path.is_root() && euid != 0 {
             return Err(CgroupError::new(
@@ -1030,6 +1094,7 @@ impl DelegatedCgroup {
             fd,
             controllers,
             companions: Vec::new(),
+            pre_evacuated: false,
         })
     }
 
@@ -1090,7 +1155,15 @@ impl DelegatedCgroup {
             e.step = CgroupStep::Evacuate;
             e
         })?;
-        if current != self.path || !parent_procs.contains(&me) {
+        if self.pre_evacuated {
+            // 起動役が先に退避した経路: 自プロセスは退避リーフにいて、親は空でなければならない。
+            if current != self.path.child(EVACUATION_LEAF) || !parent_procs.is_empty() {
+                return Err(CgroupError::precondition(
+                    CgroupStep::Evacuate,
+                    "process is not in the evacuation leaf or the delegated cgroup is not empty",
+                ));
+            }
+        } else if current != self.path || !parent_procs.contains(&me) {
             return Err(CgroupError::precondition(
                 CgroupStep::Evacuate,
                 "current process is not in the detected delegated cgroup; refusing to evacuate",
@@ -1250,15 +1323,18 @@ impl DelegatedCgroup {
             );
         }
 
-        // TGID を書くとスレッドグループ全体が移動する。
-        let procs = cstring(CgroupStep::Evacuate, "cgroup.procs")?;
-        let wfd = sys::open_write_at(leaf_fd.as_fd(), &procs)
-            .map_err(|e| sys_error(CgroupStep::Evacuate, "open leaf cgroup.procs", e))?;
-        // 書き込みが部分的に効いた場合に備え、書き込み前に移動済みとして扱う（復元は冪等）。
-        rollback.moved = true;
-        File::from(wfd)
-            .write_all(std::process::id().to_string().as_bytes())
-            .map_err(|e| io_error(CgroupStep::Evacuate, "write leaf cgroup.procs", &e))?;
+        // 退避済みで検出した経路では自プロセスを書かない（`moved` が偽のままなので親へ戻すこともない）。
+        if !self.pre_evacuated {
+            // TGID を書くとスレッドグループ全体が移動する。
+            let procs = cstring(CgroupStep::Evacuate, "cgroup.procs")?;
+            let wfd = sys::open_write_at(leaf_fd.as_fd(), &procs)
+                .map_err(|e| sys_error(CgroupStep::Evacuate, "open leaf cgroup.procs", e))?;
+            // 書き込みが部分的に効いた場合に備え、書き込み前に移動済みとして扱う（復元は冪等）。
+            rollback.moved = true;
+            File::from(wfd)
+                .write_all(std::process::id().to_string().as_bytes())
+                .map_err(|e| io_error(CgroupStep::Evacuate, "write leaf cgroup.procs", &e))?;
+        }
         // 宣言された同伴プロセス（監査 helper）も同じリーフへ移す。親に残ると検証 1 とコンテナの
         // 起動前提（親が空）を満たさない。
         for pid in companions {
@@ -2147,6 +2223,24 @@ mod tests {
         assert_eq!(p.display(), "/user.slice/user-1000.slice/x.scope");
         assert!(path("0::/\n").unwrap().is_root());
         assert_eq!(path("0::/\n").unwrap().display(), "/");
+    }
+
+    /// CORE-3・#4659: 実 cgroupfs の部分木をルートに見立てたときの削り方と拒否（具体値）。
+    #[test]
+    fn core3_4659_strip_subtree_root() {
+        let own = path("0::/u.slice/x.scope/fc-g/fc-runtime\n").unwrap();
+        let strip = |r: &str| strip_subtree_root(&own, std::path::Path::new(r));
+        let got = strip("/sys/fs/cgroup/u.slice/x.scope").unwrap();
+        assert_eq!(got.display(), "/fc-g/fc-runtime");
+        assert_eq!(strip("/sys/fs/cgroup").unwrap().display(), own.display());
+        for outside in [
+            "/sys/fs/cgroup/u.slice/y.scope",
+            "/tmp/x",
+            "/sys/fs/cgroup/u.slice/../x",
+        ] {
+            let e = strip(outside).unwrap_err();
+            assert_eq!(e.code, ErrorCode::FailedPrecondition, "{outside}");
+        }
     }
 
     /// CORE-4・SEC-6・TASK-32.1: hybrid（v1 行との混在）は順序を問わず fail-closed で拒否する。

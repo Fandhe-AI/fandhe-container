@@ -4,10 +4,12 @@
 //! 本番は `/sys/fs/cgroup` と `/proc/self/cgroup` のまま変わらない（リリースビルドでは lib.rs の
 //! `compile_error!` で feature 自体を止める）。
 //!
-//! - [`ROOT_ENV`]: cgroup ルートとして開く絶対パス。設定中は cgroup2 の確認（`fstatfs`）を飛ばす
+//! - [`ROOT_ENV`]: cgroup ルートとして開く絶対パス
 //! - [`SELF_ENV`]: 自プロセスの cgroup パス（`/proc/self/cgroup` の `0::` の後ろに当たる値）
 //!
-//! 偽ツリーは普通のディレクトリのため、cgroupfs の書き込みの副作用（所属の移動・controller の有効化）は起きない。
+//! 両方あれば偽ツリー（普通のディレクトリ。cgroup2 の確認を飛ばし、cgroupfs の副作用は起きない）。
+//! `ROOT_ENV` だけなら実 cgroupfs の部分木（`/sys/fs/cgroup` 配下）をルートに見立て、`/proc/self/cgroup` から
+//! その部分を削る（#4659）。
 
 /// 偽の cgroup ルートを指す環境変数。
 const ROOT_ENV: &str = "FANDHE_CONTAINER_TEST_CGROUP_ROOT";
@@ -17,6 +19,16 @@ const SELF_ENV: &str = "FANDHE_CONTAINER_TEST_CGROUP_SELF";
 /// 偽のルートのパス。feature が無い・未設定・空なら `None`。
 pub(super) fn fake_root() -> Option<std::ffi::OsString> {
     read(ROOT_ENV)
+}
+
+/// 偽ツリー（`ROOT_ENV` と `SELF_ENV` の両方が設定）か。cgroup2 の確認を飛ばす条件。
+pub(super) fn fake_tree() -> bool {
+    read(ROOT_ENV).is_some() && read(SELF_ENV).is_some()
+}
+
+/// 実 cgroupfs の部分木をルートに見立てるときのルート（`ROOT_ENV` だけが設定）。
+pub(super) fn real_subtree_root() -> Option<std::ffi::OsString> {
+    read(SELF_ENV).map_or_else(|| read(ROOT_ENV), |_| None)
 }
 
 /// 偽の自プロセスの cgroup の行（`0::<値>\n`）。feature が無い・未設定・空なら `None`。

@@ -40,8 +40,7 @@ pub(super) const MSG_HELPER_ABNORMAL: &str =
     "windows host helper ended without an exit code in 0..=255";
 pub(super) const MSG_HELPER_TIMEOUT: &str =
     "windows host helper did not finish before the deadline";
-#[cfg(windows)]
-const MSG_CTRL_HANDLER: &str = "console control handler could not be installed";
+pub(super) const MSG_CTRL_HANDLER: &str = "console control handler could not be installed";
 
 /// 補助の終了を待つ上限（REPAIR-5）。
 ///
@@ -72,10 +71,8 @@ pub(super) fn runs_on_host(args: &[OsString]) -> bool {
 #[cfg(windows)]
 pub(super) fn relay(args: &[OsString]) -> CliExit {
     // 補助より先に cli が Ctrl+C で終わらないよう、起動前に受け口を足す（ERR-2・#5249）。
-    if crate::sys::add_console_ctrl_handler().is_err() {
-        return CliExit::Error(CliError::new(ErrorCode::Internal, MSG_CTRL_HANDLER));
-    }
     relay_recorded(
+        crate::sys::add_console_ctrl_handler,
         std::env::current_exe().ok().as_deref(),
         args,
         RELAY_DEADLINE,
@@ -83,8 +80,11 @@ pub(super) fn relay(args: &[OsString]) -> CliExit {
     )
 }
 
-/// [`relay_from`] を計測つきで行い、`op_log` へ既存の計測の出力（`export_ops`）で追記する。
+/// `install`（受け口の登録）と [`relay_from`] を計測つきで行い、`op_log` へ `export_ops` で追記する。
+///
+/// 登録に失敗したら補助を起動せず `INTERNAL` を返し、失敗として数える（REPAIR-4）。
 pub(super) fn relay_recorded(
+    install: impl FnOnce() -> std::io::Result<()>,
     exe: Option<&Path>,
     args: &[OsString],
     deadline: Duration,
@@ -92,7 +92,10 @@ pub(super) fn relay_recorded(
 ) -> CliExit {
     let started = Instant::now();
     let recorder = OpRecorder::new();
-    let exit = relay_from(exe, args, deadline);
+    let exit = match install() {
+        Ok(()) => relay_from(exe, args, deadline),
+        Err(_) => CliExit::Error(CliError::new(ErrorCode::Internal, MSG_CTRL_HANDLER)),
+    };
     super::list_logs::record_op(&recorder, RELAY_OP, exit.exit_code() == 0, started);
     super::create_start::export_ops(&recorder, op_log);
     exit
@@ -360,6 +363,7 @@ mod tests {
         let log = tmp.join("ops.jsonl");
         let exe = tmp.join("fandhe-container.exe");
         let exit = relay_recorded(
+            || Ok(()),
             Some(&exe),
             &os(&["list"]),
             RELAY_DEADLINE,
@@ -369,6 +373,7 @@ mod tests {
         std::os::unix::fs::symlink("/bin/sh", tmp.join(HELPER_FILE_NAME)).expect("symlink");
         for (script, want) in [("exit 0", 0), ("exit 42", 42)] {
             let exit = relay_recorded(
+                || Ok(()),
                 Some(&exe),
                 &os(&["-c", script]),
                 RELAY_DEADLINE,
@@ -387,6 +392,38 @@ mod tests {
             assert!(lines[2 * i].starts_with(&prefix), "{text}");
             assert_eq!(lines[2 * i + 1], meta, "{text}");
         }
+    }
+
+    /// REPAIR-4・ERR-2・#5249: 受け口の登録に失敗しても、補助を起動せず `INTERNAL` で失敗 1 件を追記する。
+    #[test]
+    fn repair4_5249_ctrl_handler_failure_records_op_stats() {
+        let tmp = tmp("ctrl-fail");
+        let log = tmp.join("ops.jsonl");
+        let exit = relay_recorded(
+            || Err(std::io::Error::other("injected")),
+            Some(&tmp.join("fandhe-container.exe")),
+            &os(&["list"]),
+            RELAY_DEADLINE,
+            Some(log.as_os_str()),
+        );
+        assert_eq!(exit.exit_code(), 1);
+        assert_eq!(
+            stderr_line(&exit),
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INTERNAL\",\"message\":\"console control handler could not be installed\"}\n"
+        );
+        let text = std::fs::read_to_string(&log).expect("op log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[0].starts_with(
+                "{\"event\":\"op_stats\",\"op\":\"windows_host_relay\",\"success\":0,\"failure\":1,\"count\":1,\"min_us\":"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            lines[1], "{\"event\":\"op_stats_meta\",\"ops\":1,\"dropped_records\":0}",
+            "{text}"
+        );
     }
 
     /// WIN-1・ERR-1・#4675: 起動できない補助（実行権限なし）は `FAILED_PRECONDITION`（5）と固定文言。

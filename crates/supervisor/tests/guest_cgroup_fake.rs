@@ -1,13 +1,9 @@
-//! ゲスト向けモード（`--guest-cgroup`）の起動を、偽の cgroup ツリーと supervisor の実バイナリで通す結合試験（MAC-4・CORE-3・
-//! REPAIR-12）。
+//! ゲスト向けモード（`--guest-cgroup`）の、実 cgroup では作れない拒否を偽の cgroup ツリーと supervisor の実バイナリで
+//! 照合する結合試験（MAC-4・CORE-3・REPAIR-12）。起動・delete・回収・回復は実 cgroup の `crates/cli/tests/guest_scope_real.rs`。
 //!
 //! core の feature `cgroup-root-test-support` で cgroup ルートと自プロセスの cgroup を一時ディレクトリへ差し替える。
 //! 環境変数はこのプロセスで書き換えられないため、試験は自分自身を環境つきで起動し直し（`INNER_ENV`）、内側で
-//! `start_guest_with_options` を呼ぶ。spawn する supervisor へは `start_client` が同じ変数を渡す。
-//!
-//! 偽ツリーの限界: mkdir したスコープには `cgroup.procs` が無く supervisor の移動は失敗し、`cgroup.*` の通常ファイルを
-//! 持つスコープは `rmdir` できない。そのため「delete でスコープが消える」「起動失敗でスコープを回収する」は実機確認
-//! （#2282）で確かめ、ここでは作成・拒否・回収の失敗の報告を照合する。
+//! `start_guest_with_options` を呼ぶ。
 
 #![cfg(target_os = "linux")]
 
@@ -30,10 +26,9 @@ const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 const SUPERVISOR: &str = env!("CARGO_BIN_EXE_fandhe-container-supervisor");
 const ID: &str = "guest1";
 
-/// MAC-4・CORE-3: ゲスト内 CLI の cgroup からの起動で、偽ツリーに `fc-<id>` が作られ、supervisor の移動の失敗に
-/// 回収の失敗（スコープを開けない）が `; cleanup also failed:` で足される。ゲスト外の cgroup からは spawn せず拒否する。
+/// MAC-4・CORE-3: ゲスト内 CLI の cgroup（`/fandhe/cli`）の外からの起動は、supervisor を spawn せず拒否する。
 #[test]
-fn mac4_core3_guest_start_creates_scope_and_reports_kept_scope_on_fake_tree() {
+fn mac4_core3_guest_start_outside_guest_cli_cgroup_is_rejected_on_fake_tree() {
     let base = std::env::temp_dir().join(format!("fandhe-guest-fake-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let cg = base.join("cg");
@@ -42,22 +37,6 @@ fn mac4_core3_guest_start_creates_scope_and_reports_kept_scope_on_fake_tree() {
     let state = base.join("state");
     fs::create_dir_all(&state).unwrap();
 
-    let out = run_inner(&cg, "/fandhe/cli", &state);
-    assert_eq!(
-        (out.status.code(), result_line(&out)),
-        (
-            Some(0),
-            Some(format!("result code={:?} kept=true", ErrorCode::NotFound))
-        ),
-        "stdout: {}\nstderr: {}",
-        stdout(&out),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let scope = parent.join(format!("fc-{ID}"));
-    assert!(scope.is_dir(), "the guest container scope was not created");
-    assert_eq!(fs::read_dir(&scope).unwrap().count(), 0);
-
-    fs::remove_dir(&scope).unwrap();
     let out = run_inner(&cg, "/user.slice/x.scope", &state);
     assert_eq!(
         (out.status.code(), result_line(&out)),
@@ -67,10 +46,13 @@ fn mac4_core3_guest_start_creates_scope_and_reports_kept_scope_on_fake_tree() {
                 "result code={:?} message={GUEST_MODE_OUTSIDE_GUEST_MESSAGE}",
                 ErrorCode::FailedPrecondition
             ))
-        )
+        ),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        !scope.exists(),
+        !parent.join(format!("fc-{ID}")).exists(),
         "no supervisor may run outside the guest cli cgroup"
     );
 
@@ -96,13 +78,7 @@ fn inner_guest_start() {
         r.map(|_| ())
     });
     let e = r.expect_err("the start must fail on the fake tree");
-    match e.message().split_once("; cleanup also failed: ") {
-        Some((_, kept)) => {
-            assert_eq!(kept, "guest container scope kept: failed to open it");
-            println!("result code={:?} kept=true", e.code());
-        }
-        None => println!("result code={:?} message={}", e.code(), e.message()),
-    }
+    println!("result code={:?} message={}", e.code(), e.message());
 }
 
 /// MAC-4・CORE-3: supervisor の実バイナリは `--guest-cgroup` に値を付けた形と重複を `INVALID_ARGUMENT` で拒む。

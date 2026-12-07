@@ -102,6 +102,10 @@ harness = false
 name = "start_recover_real"
 harness = false
 
+[[test]]
+name = "guest_scope_real"
+harness = false
+
 # 実機前提の通し試験（#2450）。`harness = false` の単一 main で、`-- --ignored` のときだけ実機シナリオを動かす。
 [[test]]
 name = "start_stop_delete_real"

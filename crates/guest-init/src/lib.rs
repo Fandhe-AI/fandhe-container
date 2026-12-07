@@ -72,6 +72,7 @@
 pub mod cgroup;
 pub mod cmdline;
 pub mod directive;
+pub mod frame;
 pub mod link_probe;
 pub mod mountinfo;
 pub mod power_button;

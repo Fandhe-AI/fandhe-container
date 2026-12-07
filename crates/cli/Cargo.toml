@@ -64,7 +64,7 @@ logs-test-support = []
 start-status-test-support = ["fandhe-container-supervisor/start-status-test-support"]
 # cgroup-root-test-support: core の同名 feature を有効にし、cgroup ルートと自プロセスの cgroup を環境変数で偽ツリーへ
 # 差し替える（tests/delete_cgroup_fake.rs。CORE-3・OCI-6）。リリースビルドでは core の `compile_error!` が止める。
-cgroup-root-test-support = ["fandhe-container-core/cgroup-root-test-support"]
+cgroup-root-test-support = ["fandhe-container-core/cgroup-root-test-support", "fandhe-container-supervisor/cgroup-root-test-support"]
 
 # 自己参照の dev-dependency（supervisor・core と同じ仕組み。外部クレートの追加ではない）: cli 自身のテストでは
 # `signal-test-support`・`start-test-support`・`logs-test-support` を常に有効にし、試験専用の入口を使う結合試験（signal_forward）が `cargo test --workspace`

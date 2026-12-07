@@ -303,6 +303,16 @@ fn configure_common(cmd: &mut Command, root: &Path, opts: &StartOptions<'_>, id:
         .env_clear()
         .env("PATH", SUPERVISOR_PATH_ENV)
         .current_dir("/");
+    // 試験用: 偽の cgroup ツリーを supervisor にも見せる（feature 無効のビルドでは渡さない。MAC-4・CORE-3）。
+    #[cfg(feature = "cgroup-root-test-support")]
+    for name in [
+        "FANDHE_CONTAINER_TEST_CGROUP_ROOT",
+        "FANDHE_CONTAINER_TEST_CGROUP_SELF",
+    ] {
+        if let Some(v) = std::env::var_os(name) {
+            cmd.env(name, v);
+        }
+    }
 }
 
 /// 直接経路（rootless）の設定: [`configure_common`] に `process_group(0)` を足す。

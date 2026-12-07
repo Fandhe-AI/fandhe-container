@@ -697,6 +697,24 @@ fn preflight_scenarios(root: &Path) {
         "arguments must be non-empty printable ASCII without spaces or double quotes",
     );
     assert_eq!((r.code, r.stderr.as_str()), (Some(2), invalid.as_str()));
+    // 共有が要る引数（WIN-1・IO-5）は wsl.exe を起動せずに UNIMPLEMENTED（8）。検出の記録行も出ない。
+    let r = host(
+        "bundle",
+        &fake,
+        "default-ok",
+        "10000",
+        &no_cfg,
+        &["create", "--bundle", "C:\\bundle", "c1"],
+    );
+    let no_share = line(
+        "UNIMPLEMENTED",
+        "host path arguments are not supported yet: \
+         sharing host directories with the WSL2 guest is not available",
+    );
+    assert_eq!(
+        (r.code, r.stdout.as_str(), r.stderr.as_str()),
+        (Some(8), "", no_share.as_str())
+    );
     println!("relay: preflight distro selection ok");
 
     // 読めない .wslconfig（上限超過・解析不能・ディレクトリ）は 5。中身・パスはエラーに載せない。
@@ -753,6 +771,7 @@ fn preflight_scenarios(root: &Path) {
         "broken",
         "cfg-dir",
         "slow",
+        "bundle",
     ] {
         let err = fs::read_to_string(root.join(format!("pf-{tag}.err"))).expect("err");
         for leak in [

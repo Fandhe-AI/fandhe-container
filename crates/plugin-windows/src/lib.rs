@@ -416,21 +416,28 @@ impl Wsl for SystemWsl {
     }
 }
 
+/// ホストのパスを取る引数（`create --bundle` など）を断るときの固定文言（WIN-1・IO-5）。
+pub const HOST_PATH_SHARING_UNAVAILABLE: &str = "host path arguments are not supported yet: sharing host directories with the WSL2 guest is not available";
+
 /// 起動役の本体（main は [`SystemWsl`] を渡すだけ。WIN-1・ERR-2・REPAIR-5）。
 ///
 /// 引数の検証（[`map_path_args`]）・`wsl.exe` の確認・前処理（[`preflight`]）の後に、Ctrl+C の受け口（[`install_interrupt_relay`]）を
 /// 登録して [`GUEST_CLI`] へ中継し、終了コードを返す。
-/// 失敗は固定の英文の 1 行 JSON を stderr へ出す。
+/// 失敗は固定の英文の 1 行 JSON を stderr へ出す。共有が要る引数（`create --bundle` など）は、共有の受け渡しが
+/// つながるまで wsl.exe を起動せずに `UNIMPLEMENTED`（8）で断る。
 pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
     if let Err(e) = wsl2::validate_relay_args(args) {
         return fail(e.code());
     }
-    // パスを取る引数は wsl.exe を起動する前に検証し、置き換える（設計 5 節）。置き換えた引数の受け渡しは
-    // 共有の準備（#4679）と同時に行う。
-    let _mapping = match map_path_args(args) {
-        Ok(m) => m,
+    // パスを取る引数は wsl.exe を起動する前に検証する（設計 5 節）。共有が要る呼び出しは中継せずに断る。
+    match map_path_args(args) {
+        // #4679 で共有の受け渡しをつないだら、この断りを外す
+        Ok(m) if !m.mounts.is_empty() => {
+            return emit(8, "UNIMPLEMENTED", HOST_PATH_SHARING_UNAVAILABLE);
+        }
+        Ok(_) => {}
         Err(e) => return fail_invalid(e.message()),
-    };
+    }
     if let Err(e) = wsl.resolve() {
         return fail(e.code());
     }

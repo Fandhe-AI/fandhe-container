@@ -1,0 +1,238 @@
+//! `Driver` を偽の VM キュー・窓口で通す結合試験（MAC-1・MAC-4・REPAIR-5・REPAIR-12）。
+//!
+//! 偽物は VZ の振る舞いのうち `Driver` が頼る部分（シリアルキュー・`canStart` / `canStop` の拒否・
+//! 完了通知が後からキュー上で届くこと）だけを模す。
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::{CompletionFn, Driver, OpRejected, QueueFn, RequestStopError, VmOps, VmQueue};
+use crate::vm::{
+    Core, EVENT_CHANNEL_CAPACITY, LifecycleInput, OpTimeouts, ShutdownOutcome, VmError, VmEvent,
+    VmOp, VmState, event_channel,
+};
+
+const STOPPED: isize = 0;
+const RUNNING: isize = 1;
+const STARTING: isize = 4;
+const STOPPING: isize = 7;
+
+/// 試験側から「この時点を過ぎたら来るはずのもの」を待つ上限（来なければ失敗）。
+const WAIT: Duration = Duration::from_secs(10);
+
+/// 偽の VM。状態は `VZVirtualMachineState` の生値で持つ。
+struct FakeVm {
+    state: Mutex<isize>,
+    /// 真なら start の完了通知を `held` に溜め、試験が投入するまで届けない。
+    hold_start: Mutex<bool>,
+    held: Mutex<Vec<QueueFn>>,
+    /// 停止要求を受けたらゲストが自ら止まる（delegate の `guestDidStopVirtualMachine:` を模す）。
+    core: Arc<Mutex<Core>>,
+    queue: Sender<QueueFn>,
+}
+
+impl FakeVm {
+    fn set(&self, raw: isize) {
+        *self.state.lock().unwrap() = raw;
+    }
+
+    /// 完了通知を後からキュー上で届ける（VZ と同じく、要求の呼び出し中には呼ばない）。
+    fn complete_later(self: &Arc<Self>, done: isize, handler: CompletionFn, hold: bool) {
+        let fake = Arc::clone(self);
+        let job: QueueFn = Box::new(move |vm| {
+            fake.set(done);
+            handler(vm, Ok(()));
+        });
+        if hold {
+            self.held.lock().unwrap().push(job);
+        } else {
+            self.queue.send(job).unwrap();
+        }
+    }
+}
+
+struct FakeOps(Arc<FakeVm>);
+
+impl VmOps for FakeOps {
+    fn state_raw(&self) -> isize {
+        *self.0.state.lock().unwrap()
+    }
+    fn can_start(&self) -> bool {
+        self.state_raw() == STOPPED
+    }
+    fn can_stop(&self) -> bool {
+        self.state_raw() == RUNNING
+    }
+    fn request_stop(&self) -> Result<(), RequestStopError> {
+        if self.state_raw() != RUNNING {
+            return Err(RequestStopError::NotRequestable);
+        }
+        self.0.set(STOPPED);
+        self.0
+            .core
+            .lock()
+            .unwrap()
+            .apply(LifecycleInput::GuestStopped);
+        Ok(())
+    }
+    fn start(&self, handler: CompletionFn) -> Result<(), OpRejected> {
+        if !self.can_start() {
+            return Err(OpRejected {
+                state_raw: self.state_raw(),
+            });
+        }
+        self.0.set(STARTING);
+        let hold = *self.0.hold_start.lock().unwrap();
+        self.0.complete_later(RUNNING, handler, hold);
+        Ok(())
+    }
+    fn stop(&self, handler: CompletionFn) -> Result<(), OpRejected> {
+        if !self.can_stop() {
+            return Err(OpRejected {
+                state_raw: self.state_raw(),
+            });
+        }
+        self.0.set(STOPPING);
+        self.0.complete_later(STOPPED, handler, false);
+        Ok(())
+    }
+    fn run_after(&self, _delay: Duration, f: QueueFn) {
+        // 偽物では遅延を省いて投入する（再要求の間隔は試験しない）。
+        self.0.queue.send(f).unwrap();
+    }
+}
+
+/// 偽のシリアルキュー。1 本のスレッドが投入順に実行する。
+struct FakeQueue(Sender<QueueFn>);
+
+impl VmQueue for FakeQueue {
+    fn run_async(&self, f: QueueFn) {
+        let _ = self.0.send(f);
+    }
+}
+
+struct Harness {
+    driver: Driver,
+    events: Receiver<VmEvent>,
+    fake: Arc<FakeVm>,
+}
+
+fn harness(timeouts: OpTimeouts) -> Harness {
+    let (sink, events) = event_channel(EVENT_CHANNEL_CAPACITY);
+    let core = Arc::new(Mutex::new(Core::new(sink)));
+    let (tx, rx) = channel::<QueueFn>();
+    let fake = Arc::new(FakeVm {
+        state: Mutex::new(STOPPED),
+        hold_start: Mutex::new(false),
+        held: Mutex::new(Vec::new()),
+        core: Arc::clone(&core),
+        queue: tx.clone(),
+    });
+    let ops = FakeOps(Arc::clone(&fake));
+    // 偽 VM が送信端を持つためスレッドは試験プロセスの終了まで残る（VZ のキューも `Vm` より長く生きる）。
+    std::thread::spawn(move || {
+        for f in rx {
+            f(&ops);
+        }
+    });
+    Harness {
+        driver: Driver::new(Box::new(FakeQueue(tx)), core, timeouts),
+        events,
+        fake,
+    }
+}
+
+fn changed(from: VmState, to: VmState) -> VmEvent {
+    VmEvent::StateChanged { from, to }
+}
+
+fn drain(rx: &Receiver<VmEvent>) -> Vec<VmEvent> {
+    rx.try_iter().collect()
+}
+
+/// MAC-1・TASK-64.4: 起動 → 停止がキュー上の受付・後から届く完了通知を経て同期 API で返り、状態とイベントが揃う。
+#[test]
+fn mac1_driver_start_then_stop() {
+    let h = harness(OpTimeouts::default());
+    assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+    assert_eq!(h.driver.state(), VmState::Running);
+    assert_eq!(h.driver.run_op(VmOp::Stop), Ok(()));
+    assert_eq!(h.driver.state(), VmState::Stopped);
+    assert_eq!(
+        drain(&h.events),
+        vec![
+            changed(VmState::Stopped, VmState::Starting),
+            changed(VmState::Starting, VmState::Running),
+            changed(VmState::Running, VmState::Stopping),
+            changed(VmState::Stopping, VmState::Stopped),
+        ]
+    );
+}
+
+/// MAC-1: `canStart` が偽なら VZ へ要求せず、その時点の状態で `InvalidState` を返す。
+#[test]
+fn mac1_driver_start_while_running_is_rejected() {
+    let h = harness(OpTimeouts::default());
+    assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+    assert_eq!(
+        h.driver.run_op(VmOp::Start),
+        Err(VmError::InvalidState {
+            op: VmOp::Start,
+            state: VmState::Running,
+        })
+    );
+}
+
+/// REPAIR-5・TASK-64.5: 完了通知が期限内に来なければ `Timeout`。放棄した操作の遅れた完了は状態へ反映され、
+/// 後続の stop を受け付ける。
+#[test]
+fn repair5_driver_start_timeout_then_late_completion() {
+    let short = Duration::from_millis(100);
+    let h = harness(
+        OpTimeouts::try_new(short, Duration::from_secs(5), Duration::from_secs(5)).unwrap(),
+    );
+    *h.fake.hold_start.lock().unwrap() = true;
+    assert_eq!(
+        h.driver.run_op(VmOp::Start),
+        Err(VmError::Timeout {
+            op: VmOp::Start,
+            after: short,
+        })
+    );
+    for job in h.fake.held.lock().unwrap().drain(..) {
+        h.fake.queue.send(job).unwrap();
+    }
+    // キューはシリアルのため、照会の時点で遅れた完了は適用済み。
+    assert_eq!(h.driver.state(), VmState::Running);
+    assert_eq!(h.driver.run_op(VmOp::Stop), Ok(()));
+    assert_eq!(h.driver.state(), VmState::Stopped);
+}
+
+/// MAC-4・#2270: ゲストが停止要求を受けて止まれば、破壊的な停止へ進まず `GuestStopped`。
+#[test]
+fn mac4_driver_shutdown_guest_stops() {
+    let h = harness(OpTimeouts::default());
+    assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+    assert_eq!(h.driver.shutdown(), Ok(ShutdownOutcome::GuestStopped));
+    assert_eq!(h.driver.state(), VmState::Stopped);
+    assert_eq!(h.driver.shutdown(), Ok(ShutdownOutcome::AlreadyStopped));
+}
+
+/// MAC-1: 実行中に破棄すると、ブロックせずに停止を要求し、停止の完了がイベントで届く。
+#[test]
+fn mac1_driver_drop_requests_stop() {
+    let h = harness(OpTimeouts::default());
+    assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+    drain(&h.events);
+    drop(h.driver);
+    assert_eq!(
+        h.events.recv_timeout(WAIT),
+        Ok(changed(VmState::Running, VmState::Stopping))
+    );
+    assert_eq!(
+        h.events.recv_timeout(WAIT),
+        Ok(changed(VmState::Stopping, VmState::Stopped))
+    );
+    assert_eq!(*h.fake.state.lock().unwrap(), STOPPED);
+}

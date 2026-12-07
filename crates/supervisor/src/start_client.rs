@@ -857,7 +857,8 @@ pub const GUEST_MODE_OUTSIDE_GUEST_MESSAGE: &str =
 /// ゲスト向けモードで supervisor を直接 spawn し（`--guest-cgroup` つき）、結果を `within` まで待つ。
 ///
 /// supervisor は自分をコンテナごとのスコープへ移してから cgroup を準備する（`start_entry`）。戻りの扱いは [`start_with`] と同じ。
-/// 失敗では supervisor の終了を待ち、配置の記録前に残したスコープを回収する（[`reclaim_after_failed_guest_start`]）。
+/// 失敗では supervisor の終了を待ち、配置の記録前に残したスコープを回収する。回収できなければ元の失敗の
+/// `code` のまま、`message` の後ろに `; cleanup also failed: <固定文言>` を足して残ったことを返す。
 pub fn start_guest_with_options(
     launch: &GuestSupervisorLaunch,
     root: &Path,
@@ -867,31 +868,49 @@ pub fn start_guest_with_options(
 ) -> (Result<NonZeroU32, OciRuntimeError>, Option<Child>) {
     let (result, child, _) = launch_and_receive_ex(guest_command(launch, root, opts, id), within);
     reclaim_after_failed_guest_start(result, child, GUEST_SCOPE_RECLAIM_WAIT, || {
-        // 回収できなくても start の失敗をそのまま返す（残ったスコープは delete か次の回収で扱う）。
-        let _ = fandhe_container_core::cgroups::reclaim_unrecorded_guest_container_scope(
+        fandhe_container_core::cgroups::reclaim_unrecorded_guest_container_scope(
             id,
             GUEST_SCOPE_RECLAIM_WAIT,
-        );
+        )
+        .map(|_| ())
+        .map_err(|e| e.message().to_owned())
     })
 }
 
 /// 失敗した起動の supervisor の終了と、スコープの `fc-runtime` が空になるのを待つ上限（REPAIR-5）。
 const GUEST_SCOPE_RECLAIM_WAIT: Duration = Duration::from_secs(5);
 
+/// supervisor が期限内に終わらず、スコープを回収しなかったときの固定文言。
+const GUEST_SCOPE_KEPT_RUNNING: &str = "guest container scope kept: supervisor has not exited";
+
 /// 起動が失敗したら、supervisor が `wait` 内に終わったときだけ `reclaim` を呼ぶ（MAC-4・CORE-3）。
 ///
 /// - 成功: 何もしない（supervisor は CLI より長く生きる）
-/// - 期限内に終わらない: 回収しない（遅れて配置を記録しうるため。回収は delete に任せる）
+/// - 期限内に終わらない: 回収しない（遅れて配置を記録しうるため）。スコープが残ったことを元の失敗へ足す
+/// - `reclaim` の失敗（期限切れ・rmdir の失敗）: その固定文言を元の失敗へ足す。`code` は元の失敗のまま
 fn reclaim_after_failed_guest_start(
     result: Result<NonZeroU32, OciRuntimeError>,
     mut child: Option<Child>,
     wait: Duration,
-    reclaim: impl FnOnce(),
+    reclaim: impl FnOnce() -> Result<(), String>,
 ) -> (Result<NonZeroU32, OciRuntimeError>, Option<Child>) {
-    if result.is_err() && child.as_mut().is_some_and(|c| exited_within(c, wait)) {
-        reclaim();
-    }
-    (result, child)
+    let Err(e) = result else {
+        return (result, child);
+    };
+    let kept = if child.as_mut().is_some_and(|c| exited_within(c, wait)) {
+        reclaim().err()
+    } else {
+        Some(GUEST_SCOPE_KEPT_RUNNING.to_owned())
+    };
+    let e = match kept {
+        Some(kept) => OciRuntimeError::new(
+            e.op(),
+            e.code(),
+            format!("{}; cleanup also failed: {kept}", e.message()),
+        ),
+        None => e,
+    };
+    (Err(e), child)
 }
 
 /// `child` が `limit` 内に終わったか（回収済みも真）。
@@ -1328,7 +1347,8 @@ mod tests {
         assert_eq!(ok.supervisor, dir.0.join(SUPERVISOR_FILE_NAME));
     }
 
-    /// MAC-4・CORE-3: 失敗した起動は supervisor の終了後にスコープを回収し、成功・終わらない子では回収しない。
+    /// MAC-4・CORE-3: 失敗した起動は supervisor の終了後にスコープを回収し、成功では回収しない。回収の失敗と、
+    /// 終わらない子でスコープを残したことは、元の失敗の code のまま message に足して返す。
     #[test]
     fn mac4_4659_failed_guest_start_reclaims_the_scope() {
         let failed = || {
@@ -1337,15 +1357,17 @@ mod tests {
                 "audit sink is unavailable",
             ))
         };
-        let run = |result, child: Child, wait| {
+        let run = |result, child: Child, wait, reclaimed: Result<(), String>| {
             let mut called = false;
-            let (r, c) =
-                reclaim_after_failed_guest_start(result, Some(child), wait, || called = true);
+            let (r, c) = reclaim_after_failed_guest_start(result, Some(child), wait, || {
+                called = true;
+                reclaimed
+            });
             if let Some(mut c) = c {
                 let _ = c.kill();
                 let _ = c.wait();
             }
-            (r.is_ok(), called)
+            (r.map_err(|e| (e.code(), e.message().to_owned())), called)
         };
         let exits = || {
             Command::new("/bin/sh")
@@ -1359,16 +1381,63 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
+        let long = Duration::from_secs(10);
+        let original = (
+            ErrorCode::FailedPrecondition,
+            "audit sink is unavailable".to_owned(),
+        );
         assert_eq!(
-            run(failed(), exits(), Duration::from_secs(10)),
-            (false, true)
+            run(failed(), exits(), long, Ok(())),
+            (Err(original.clone()), true)
         );
         let pid = NonZeroU32::new(1).unwrap();
+        assert_eq!(run(Ok(pid), exits(), long, Ok(())), (Ok(pid), false));
         assert_eq!(
-            run(Ok(pid), exits(), Duration::from_secs(10)),
-            (true, false)
+            run(
+                failed(),
+                exits(),
+                long,
+                Err("guest container scope kept: supervisor has not exited".to_owned())
+            ),
+            (
+                Err((
+                    ErrorCode::FailedPrecondition,
+                    "audit sink is unavailable; cleanup also failed: \
+                     guest container scope kept: supervisor has not exited"
+                        .to_owned()
+                )),
+                true
+            )
         );
-        assert_eq!(run(failed(), stays(), Duration::ZERO), (false, false));
+        assert_eq!(
+            run(
+                failed(),
+                exits(),
+                long,
+                Err("failed to remove the guest container scope".to_owned())
+            ),
+            (
+                Err((
+                    ErrorCode::FailedPrecondition,
+                    "audit sink is unavailable; cleanup also failed: \
+                     failed to remove the guest container scope"
+                        .to_owned()
+                )),
+                true
+            )
+        );
+        assert_eq!(
+            run(failed(), stays(), Duration::ZERO, Ok(())),
+            (
+                Err((
+                    ErrorCode::FailedPrecondition,
+                    "audit sink is unavailable; cleanup also failed: \
+                     guest container scope kept: supervisor has not exited"
+                        .to_owned()
+                )),
+                false
+            )
+        );
     }
 
     /// 擬似の `/proc/self/status`（uid の 4 つ組だけ可変）。

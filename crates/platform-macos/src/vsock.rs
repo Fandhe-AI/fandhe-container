@@ -38,6 +38,7 @@ impl VsockPort {
         Ok(VsockPort(port))
     }
 
+    /// 検証済みの接続先ポート番号（`VMADDR_PORT_ANY` 以外）を返す。
     pub fn get(self) -> u32 {
         self.0
     }

@@ -366,42 +366,92 @@ pub const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 const GUEST_VERSION_MISMATCH: &str = "the fandhe-container CLI in the WSL2 guest does not match this host launcher. \
 Install the same version of fandhe-container in the WSL2 guest";
+const GUEST_VERSION_UNKNOWN_BUILD: &str = "the build of the WSL2 guest CLI or of this host launcher is unknown, \
+so they cannot be confirmed to match. Use binaries built from the same commit";
 const GUEST_VERSION_TIMEOUT: &str =
     "the WSL2 guest CLI version check did not finish before the deadline";
 
-/// ゲスト内 CLI の `--version` に期待する stdout（改行つき）。crates/cli の `version_line` と同じ形（WIN-1・CLI-1）。
+/// ゲスト内 CLI に期待する版（WIN-1・CLI-1）。`Display` は crates/cli の `VersionInfo` と同じ 1 行の形。
 ///
-/// 版は `CARGO_PKG_VERSION`、ビルドの同一性はビルド時の `GITHUB_SHA`（16 進のときだけ。ほかは `unknown`）。
-pub fn guest_version_line() -> String {
-    let build = option_env!("GITHUB_SHA")
-        .filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()))
-        .unwrap_or("unknown");
-    format!(
-        "{{\"name\":\"fandhe-container\",\"version\":\"{}\",\"build\":\"{build}\"}}\n",
-        env!("CARGO_PKG_VERSION")
-    )
+/// `build` は build.rs が埋めた 16 進のビルド識別子で、無ければ `None`（`unknown` と出る）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestVersion {
+    version: &'static str,
+    build: Option<&'static str>,
 }
 
-/// 版の照合の結果を判定する（WIN-1・CLI-1・ERR-2）。
+impl GuestVersion {
+    /// この起動役のビルド時の版とビルド識別子。
+    pub fn host() -> Self {
+        Self::new(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("FANDHE_CONTAINER_BUILD_ID"),
+        )
+    }
+
+    fn new(version: &'static str, build: Option<&'static str>) -> Self {
+        let build = build.filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()));
+        Self { version, build }
+    }
+}
+
+impl std::fmt::Display for GuestVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{{\"name\":\"fandhe-container\",\"version\":\"{}\",\"build\":\"{}\"}}",
+            self.version,
+            self.build.unwrap_or("unknown")
+        )
+    }
+}
+
+/// 版の照合が通らなかった理由。
+enum VersionFailure {
+    Mismatch,
+    UnknownBuild,
+    Query(WinError),
+}
+
+/// ゲスト内 CLI の版を問い合わせ、`expected` と照合する（WIN-1・CLI-1・ERR-2・REPAIR-4）。
 ///
-/// - 一致: 終了コード 0 かつ stdout が `expected` とバイト列で同じとき
-/// - エラー: 不一致・形の崩れ（0 以外の終了・空・余分な出力・上限超過）は `FAILED_PRECONDITION`（5）、
-///   期限切れは `TIMEOUT`（7）。文言は固定で、ゲストの出力もホストのパスも載せない
+/// - 一致: ゲストが終了コード 0 で `expected` と同じ 1 行（改行つき）を答えたときだけ
+/// - 記録: 成否と所要時間を `recorder` へ `wsl2.version_check` として 1 件
+/// - エラー: 不一致・形の崩れ・上限超過と、どちらかのビルド識別子が不明は別々の文言の `FAILED_PRECONDITION`（5）。
+///   期限切れは `TIMEOUT`（7）。ホストが不明なら問い合わせない。文言は固定で、ゲストの出力もパスも載せない
 pub fn check_guest_version(
-    result: Result<GuestOutput, WinError>,
-    expected: &str,
+    query: impl FnOnce() -> Result<GuestOutput, WinError>,
+    expected: GuestVersion,
+    recorder: &dyn WinOpRecorder,
 ) -> Result<(), u8> {
-    match result {
-        Ok(out) if out.code == Some(0) && out.stdout == expected.as_bytes() => Ok(()),
-        Ok(_) => Err(emit(5, "FAILED_PRECONDITION", GUEST_VERSION_MISMATCH)),
-        Err(e) => Err(match e.code() {
+    let unknown = GuestVersion {
+        build: None,
+        ..expected
+    };
+    let result = record_win_op(recorder, WinOpKind::Wsl2VersionCheck, || {
+        if expected.build.is_none() {
+            return Err(VersionFailure::UnknownBuild);
+        }
+        let out = query().map_err(VersionFailure::Query)?;
+        match (out.code, out.stdout) {
+            (Some(0), s) if s == format!("{expected}\n").as_bytes() => Ok(()),
+            (Some(0), s) if s == format!("{unknown}\n").as_bytes() => {
+                Err(VersionFailure::UnknownBuild)
+            }
+            _ => Err(VersionFailure::Mismatch),
+        }
+    });
+    result.map_err(|f| match f {
+        VersionFailure::Mismatch => emit(5, "FAILED_PRECONDITION", GUEST_VERSION_MISMATCH),
+        VersionFailure::UnknownBuild => emit(5, "FAILED_PRECONDITION", GUEST_VERSION_UNKNOWN_BUILD),
+        VersionFailure::Query(e) => match e.code() {
             WinErrorCode::Timeout => emit(7, "TIMEOUT", GUEST_VERSION_TIMEOUT),
             WinErrorCode::ResourceExhausted => {
                 emit(5, "FAILED_PRECONDITION", GUEST_VERSION_MISMATCH)
             }
             code => fail(code),
-        }),
-    }
+        },
+    })
 }
 
 /// 起動役が使う WSL の操作。本番は [`SystemWsl`]、結合試験 `tests/relay.rs` は偽 `wsl.exe` へ向けた実装を渡す。
@@ -510,10 +560,10 @@ pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
         Ok(d) => d,
         Err(exit) => return exit,
     };
-    let expected = guest_version_line();
     if let Err(exit) = check_guest_version(
-        wsl.guest_version(&distro, GUEST_CLI, VERSION_CHECK_TIMEOUT),
-        &expected,
+        || wsl.guest_version(&distro, GUEST_CLI, VERSION_CHECK_TIMEOUT),
+        GuestVersion::host(),
+        &StderrJsonRecorder,
     ) {
         return exit;
     }
@@ -827,56 +877,54 @@ mod tests {
         }
     }
 
-    /// WIN-1・CLI-1・ERR-2（#4683）: 期待する版の行の形と、照合の判定（一致だけ通し、ほかは 5 / 7）。
+    /// WIN-1・CLI-1・ERR-2・REPAIR-4（#4683）: 一致だけ通し、どちらかのビルド識別子が不明なら同じ版でも断る。
+    /// 毎回 `wsl2.version_check` を 1 件記録する。
     #[test]
     fn win1_cli1_4683_guest_version_line_and_check() {
-        let line = guest_version_line();
-        let build = option_env!("GITHUB_SHA")
-            .filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()))
-            .unwrap_or("unknown");
+        assert!(GuestVersion::host().build.is_some_and(|b| b.len() >= 7));
+        let known = GuestVersion::new("0.0.0", Some("ab12"));
+        let unknown = GuestVersion::new("0.0.0", Some("zz"));
+        let text = |v: GuestVersion| format!("{v}\n");
         assert_eq!(
-            line,
-            format!(
-                "{{\"name\":\"fandhe-container\",\"version\":\"0.0.0\",\"build\":\"{build}\"}}\n"
-            )
+            text(unknown),
+            "{\"name\":\"fandhe-container\",\"version\":\"0.0.0\",\"build\":\"unknown\"}\n"
         );
-        let out = |code, stdout: &[u8]| {
+        let out = |code, stdout: &str| {
             Ok(GuestOutput {
                 code,
-                stdout: stdout.to_vec(),
+                stdout: stdout.as_bytes().to_vec(),
             })
         };
-        let expected =
-            "{\"name\":\"fandhe-container\",\"version\":\"0.0.0\",\"build\":\"unknown\"}\n";
-        assert_eq!(
-            check_guest_version(out(Some(0), expected.as_bytes()), expected),
-            Ok(())
-        );
+        let check = |r: Result<GuestOutput, WinError>, expected| {
+            let rec = Samples::default();
+            let v = check_guest_version(|| r, expected, &rec);
+            let outcome = [WinOpOutcome::Failure, WinOpOutcome::Success][usize::from(v.is_ok())];
+            assert_eq!(
+                rec.0.into_inner().unwrap(),
+                [(WinOpKind::Wsl2VersionCheck, outcome)]
+            );
+            v
+        };
+        assert_eq!(check(out(Some(0), &text(known)), known), Ok(()));
         let err = |c| Err(WinError::new(c, "x"));
-        let cases: [(Result<GuestOutput, WinError>, u8); 10] = [
-            // 版・ビルドの違い・改行の欠け・余分な行・空・0 以外の終了・終了コードなし・上限超過は 5。
-            (
-                out(
-                    Some(0),
-                    br#"{"name":"fandhe-container","version":"0.0.1","build":"unknown"}"#,
-                ),
-                5,
-            ),
-            (
-                out(Some(0), expected.replace("unknown", "abc").as_bytes()),
-                5,
-            ),
-            (out(Some(0), expected.trim_end().as_bytes()), 5),
-            (out(Some(0), format!("{expected}x\n").as_bytes()), 5),
-            (out(Some(0), b""), 5),
-            (out(Some(2), expected.as_bytes()), 5),
-            (out(None, expected.as_bytes()), 5),
-            (err(WinErrorCode::ResourceExhausted), 5),
-            (err(WinErrorCode::Timeout), 7),
-            (err(WinErrorCode::PermissionDenied), 6),
+        let other = text(GuestVersion::new("0.0.1", Some("ab12")));
+        let cases: [(Result<GuestOutput, WinError>, GuestVersion, u8); 11] = [
+            // 版・ビルドの違い・形の崩れ・0 以外の終了・終了コードなし・上限超過は 5。
+            (out(Some(0), &other), known, 5),
+            (out(Some(0), &text(known).replace("ab12", "cd")), known, 5),
+            (out(Some(0), text(known).trim_end()), known, 5),
+            (out(Some(0), &format!("{}x\n", text(known))), known, 5),
+            (out(Some(2), &text(known)), known, 5),
+            (out(None, &text(known)), known, 5),
+            (err(WinErrorCode::ResourceExhausted), known, 5),
+            // ビルド識別子が不明なら、同じ表記でも断る（手元ビルドどうしの取り違えを防ぐ）。
+            (out(Some(0), &text(unknown)), unknown, 5),
+            (out(Some(0), &text(unknown)), known, 5),
+            (err(WinErrorCode::Timeout), known, 7),
+            (err(WinErrorCode::PermissionDenied), known, 6),
         ];
-        for (i, (r, exit)) in cases.into_iter().enumerate() {
-            assert_eq!(check_guest_version(r, expected), Err(exit), "case {i}");
+        for (i, (r, expected, exit)) in cases.into_iter().enumerate() {
+            assert_eq!(check(r, expected), Err(exit), "case {i}");
         }
     }
 

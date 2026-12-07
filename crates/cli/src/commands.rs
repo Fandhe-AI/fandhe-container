@@ -417,20 +417,54 @@ pub fn take_deferred_audit_notices() -> Vec<u8> {
     }
 }
 
-/// argv が `--version` の 1 つだけか（版の問い合わせ。WIN-1・CLI-1）。ほかの組み合わせは従来どおり使い方の誤り。
-pub fn is_version_request(args: &[OsString]) -> bool {
-    matches!(args, [a] if a == "--version")
+/// この実行ファイルの版（`--version` の答え。WIN-1・CLI-1）。
+///
+/// `Display` が stdout へ出す 1 行（改行を含まない）で、Windows の起動役（crates/plugin-windows の
+/// `GuestVersion`）が同じ形を組んで照合する（docs/design/windows-execution-layout.md 7 節）。
+/// `build` は build.rs が埋めた 16 進のビルド識別子で、無ければ `None`（`unknown` と出る）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionInfo {
+    version: &'static str,
+    build: Option<&'static str>,
 }
 
-/// `--version` が stdout へ出す 1 行（改行を含まない）。
-///
-/// Windows の起動役（crates/plugin-windows の `guest_version_line`）が同じ形を組み、バイト列で照合する
-/// （docs/design/windows-execution-layout.md 7 節）。`build` は 16 進の文字列だけを採り、ほかは `unknown`。
-pub fn version_line(version: &str, build: Option<&str>) -> String {
-    let build = build
-        .filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()))
-        .unwrap_or("unknown");
-    format!("{{\"name\":\"fandhe-container\",\"version\":\"{version}\",\"build\":\"{build}\"}}")
+impl VersionInfo {
+    /// ビルド時に埋めた版とビルド識別子。
+    pub fn current() -> Self {
+        Self::new(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("FANDHE_CONTAINER_BUILD_ID"),
+        )
+    }
+
+    fn new(version: &'static str, build: Option<&'static str>) -> Self {
+        let build = build.filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()));
+        Self { version, build }
+    }
+}
+
+impl std::fmt::Display for VersionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{{\"name\":\"fandhe-container\",\"version\":\"{}\",\"build\":\"{}\"}}",
+            self.version,
+            self.build.unwrap_or("unknown")
+        )
+    }
+}
+
+/// argv が版の問い合わせ（`--version` の 1 つだけ）なら答える版を返す。ほかの組み合わせは従来どおり使い方の誤り。
+pub fn version_query(args: &[OsString]) -> Option<VersionInfo> {
+    matches!(args, [a] if a == "--version").then(VersionInfo::current)
+}
+
+/// 版の 1 行を `stdout` へ書く。書けなければ `INTERNAL`（1）の構造化エラー（ERR-1）。
+pub fn write_version(info: VersionInfo, stdout: &mut dyn Write) -> CliExit {
+    match writeln!(stdout, "{info}").and_then(|()| stdout.flush()) {
+        Ok(()) => CliExit::Success,
+        Err(_) => CliExit::failed(ErrorCode::Internal),
+    }
 }
 
 /// argv（プログラム名を除く）を解釈して実行する。
@@ -641,22 +675,22 @@ mod tests {
     /// WIN-1・CLI-1（#4683）: 版の行の形と、`--version` 単独だけが問い合わせであること。
     #[test]
     fn win1_cli1_4683_version_line_and_request() {
+        let line = |b| VersionInfo::new("0.0.0", b).to_string();
         assert_eq!(
-            version_line("0.0.0", None),
+            line(None),
             "{\"name\":\"fandhe-container\",\"version\":\"0.0.0\",\"build\":\"unknown\"}"
         );
         assert_eq!(
-            version_line("1.2.3", Some("0a1B2c")),
+            VersionInfo::new("1.2.3", Some("0a1B2c")).to_string(),
             "{\"name\":\"fandhe-container\",\"version\":\"1.2.3\",\"build\":\"0a1B2c\"}"
         );
         for bad in ["", "abc\"", "12 34", "g00d"] {
-            assert_eq!(
-                version_line("0.0.0", Some(bad)),
-                "{\"name\":\"fandhe-container\",\"version\":\"0.0.0\",\"build\":\"unknown\"}",
-                "{bad:?}"
-            );
+            assert_eq!(line(Some(bad)), line(None), "{bad:?}");
         }
-        assert!(is_version_request(&args(&["--version"])));
+        assert_eq!(
+            version_query(&args(&["--version"])),
+            Some(VersionInfo::current())
+        );
         for v in [
             &[][..],
             &["--version", "list"][..],
@@ -664,7 +698,7 @@ mod tests {
             &["--root", "/r", "--version"][..],
             &["-V"][..],
         ] {
-            assert!(!is_version_request(&args(v)), "{v:?}");
+            assert_eq!(version_query(&args(v)), None, "{v:?}");
         }
         // 問い合わせ以外の `--version` は従来どおり使い方の誤り（2）。
         let mut out = Vec::new();

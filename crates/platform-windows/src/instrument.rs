@@ -1,7 +1,7 @@
 //! platform-windows の操作の計装連携点（REPAIR-4・TASK-67.2・WIN-2）。
 //!
-//! 計装する操作は `WinOpKind` の 5 種（`.wslconfig` の読み込み・virtiofs の opt-in 書き込み・共有マウントの
-//! 準備・解除・ゲストへの中継）。各操作の `*_with_recorder` 版が、結果（成功 / 失敗）と所要時間を記録先へ渡す境界になる。
+//! 計装する操作は `WinOpKind` の 7 種（`.wslconfig` の読み込み・virtiofs の opt-in 書き込み・共有マウントの
+//! 準備・解除・ゲストへの中継・WSL2 の検出・ゲストの版の照合）。各操作の `*_with_recorder` 版が、結果（成功 / 失敗）と所要時間を記録先へ渡す境界になる。
 //! 集計と構造化ログは core の `OpRecorder` が担うが、本 crate は core に依存しないため、本 crate の型だけで
 //! 完結するトレイトを定義する（`fandhe-container-net`・`fandhe-container-io` の `instrument` と同形）。
 //!
@@ -43,6 +43,8 @@ pub enum WinOpKind {
     Wsl2GuestRelay,
     /// WSL2 の検出 1 回（`wsl.exe --version` と `-l -v`。distro の適否の判定は含まない。WIN-1）。
     Wsl2Detect,
+    /// ゲスト内 CLI の版の照合 1 回（問い合わせから判定まで。不一致・形の崩れ・不明・期限切れは失敗。WIN-1）。
+    Wsl2VersionCheck,
 }
 
 impl WinOpKind {
@@ -55,6 +57,7 @@ impl WinOpKind {
             WinOpKind::Wsl2UnmountShared => "wsl2.unmount_shared",
             WinOpKind::Wsl2GuestRelay => "wsl2.guest_relay",
             WinOpKind::Wsl2Detect => "wsl2.detect",
+            WinOpKind::Wsl2VersionCheck => "wsl2.version_check",
         }
     }
 }
@@ -312,13 +315,14 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    const ALL_KINDS: [WinOpKind; 6] = [
+    const ALL_KINDS: [WinOpKind; 7] = [
         WinOpKind::WslconfigLoad,
         WinOpKind::WslconfigEnableVirtiofs,
         WinOpKind::Wsl2MountShared,
         WinOpKind::Wsl2UnmountShared,
         WinOpKind::Wsl2GuestRelay,
         WinOpKind::Wsl2Detect,
+        WinOpKind::Wsl2VersionCheck,
     ];
 
     /// REPAIR-4: 操作名は安定した固定文字列。
@@ -333,6 +337,7 @@ mod tests {
         assert_eq!(WinOpKind::Wsl2UnmountShared.as_str(), "wsl2.unmount_shared");
         assert_eq!(WinOpKind::Wsl2GuestRelay.as_str(), "wsl2.guest_relay");
         assert_eq!(WinOpKind::Wsl2Detect.as_str(), "wsl2.detect");
+        assert_eq!(WinOpKind::Wsl2VersionCheck.as_str(), "wsl2.version_check");
     }
 
     /// REPAIR-4: 操作名は core の `OpName::new` と同じ規則に収まる（本 crate は core に依存できないため

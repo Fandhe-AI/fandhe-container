@@ -29,8 +29,8 @@ use fandhe_container_platform_windows::wsl2::{
 };
 use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 use fandhe_container_plugin_windows::{
-    GUEST_CLI, INTERRUPTED, StderrJsonRecorder, Wsl, finish, guest_version_line,
-    install_interrupt_relay, run,
+    GUEST_CLI, GuestVersion, INTERRUPTED, StderrJsonRecorder, Wsl, finish, install_interrupt_relay,
+    run,
 };
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -155,11 +155,13 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
 fn guest_version(exe: &Path, dir: &Path) -> ExitCode {
     let mode = fs::read_to_string(dir.join("guest-version")).unwrap_or_default();
     match mode.as_str() {
-        "" | "match" => print!("{}", guest_version_line()),
+        "" | "match" => println!("{}", GuestVersion::host()),
         "mismatch" => {
-            print!(
+            println!(
                 "{}",
-                guest_version_line().replace("\"version\":\"", "\"version\":\"9.")
+                GuestVersion::host()
+                    .to_string()
+                    .replace("\"version\":\"", "\"version\":\"9.")
             );
         }
         "garbage" => println!("{GARBAGE}"),
@@ -848,6 +850,7 @@ fn preflight_scenarios(root: &Path) {
             &[
                 ("wsl2.detect", "success"),
                 ("wslconfig.load", "success"),
+                ("wsl2.version_check", "success"),
                 ("wsl2.guest_relay", "success"),
             ],
         );
@@ -860,7 +863,7 @@ fn preflight_scenarios(root: &Path) {
     assert!(dir.join(MARKER).exists(), "relay was not started");
     println!("relay: preflight then relay ok");
 
-    // 版の照合（WIN-1・CLI-1・#4683）。前処理の後・中継の前に、不一致・形の崩れは 5、期限切れは 7 で断る。
+    // 版の照合（WIN-1・CLI-1・REPAIR-4・#4683）。前処理の後・中継の前に、不一致・形の崩れは 5、期限切れは 7 で断る。
     let mismatch = line(
         "FAILED_PRECONDITION",
         "the fandhe-container CLI in the WSL2 guest does not match this host launcher. \
@@ -870,7 +873,11 @@ fn preflight_scenarios(root: &Path) {
         "TIMEOUT",
         "the WSL2 guest CLI version check did not finish before the deadline",
     );
-    let before_relay = [("wsl2.detect", "success"), ("wslconfig.load", "success")];
+    let before_relay = [
+        ("wsl2.detect", "success"),
+        ("wslconfig.load", "success"),
+        ("wsl2.version_check", "failure"),
+    ];
     for (mode, probe, exit, expected) in [
         ("mismatch", "10000", 5, &mismatch),
         ("garbage", "10000", 5, &mismatch),
@@ -905,6 +912,7 @@ fn preflight_scenarios(root: &Path) {
     fs::write(dir.join("guest-version"), "match").expect("guest-version");
     let r = pf("version-match", "default-ok", &no_cfg);
     let mut ok = before_relay.to_vec();
+    ok[2].1 = "success";
     ok.push(("wsl2.guest_relay", "success"));
     assert_eq!((r.code, strip_lines(&r.stderr, &ok)), (Some(3), ""));
     assert!(dir.join(MARKER).exists(), "relay was not started");

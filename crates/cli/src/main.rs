@@ -13,7 +13,6 @@
 //! コマンド結果の行の後に stderr へ 1 行ずつ出す。記録であって失敗の判定ではないため終了コードは変えない（#1673・REPAIR-4・PLUG-7）。
 //! 非 Linux の監査の縮退の通知（`commands::take_deferred_audit_notices`。#4943）はコマンド結果の行の直前に出す（ERR-1）。
 
-use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -22,28 +21,27 @@ const DEFERRED_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    // 版の問い合わせは Windows でも中継せず、この実行ファイルの版を答える（WIN-1・CLI-1）。
-    if fandhe_container_cli::commands::is_version_request(&args) {
-        let line = fandhe_container_cli::commands::version_line(
-            env!("CARGO_PKG_VERSION"),
-            option_env!("GITHUB_SHA"),
-        );
-        return match writeln!(std::io::stdout().lock(), "{line}") {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        };
-    }
-    // 親が受けたシグナルを起動中の plugin へ転送する。登録に失敗したらコマンドを実行せず（fail-closed）、
-    // その失敗もコマンド結果と同じ期限付きの出力経路へ流す（main で無期限に書かない。REPAIR-5・#1778）。
-    #[cfg(unix)]
-    let exit = match fandhe_container_cli::signals::install_signal_forwarding() {
-        Ok(()) => fandhe_container_cli::commands::run(args),
-        Err(e) => fandhe_container_cli::commands::CliExit::Error(e),
+    // 版の問い合わせは Windows でも中継せず、この実行ファイルの版を答える。書けなければほかのコマンドと
+    // 同じ経路で構造化エラーを出す（WIN-1・CLI-1・ERR-1）。
+    let exit = match fandhe_container_cli::commands::version_query(&args) {
+        Some(info) => {
+            fandhe_container_cli::commands::write_version(info, &mut std::io::stdout().lock())
+        }
+        None => {
+            // 親が受けたシグナルを起動中の plugin へ転送する。登録に失敗したらコマンドを実行せず（fail-closed）、
+            // その失敗もコマンド結果と同じ期限付きの出力経路へ流す（main で無期限に書かない。REPAIR-5・#1778）。
+            #[cfg(unix)]
+            let exit = match fandhe_container_cli::signals::install_signal_forwarding() {
+                Ok(()) => fandhe_container_cli::commands::run(args),
+                Err(e) => fandhe_container_cli::commands::CliExit::Error(e),
+            };
+            #[cfg(windows)]
+            let exit = fandhe_container_cli::commands::run_windows_host(args);
+            #[cfg(not(any(unix, windows)))]
+            let exit = fandhe_container_cli::commands::run(args);
+            exit
+        }
     };
-    #[cfg(windows)]
-    let exit = fandhe_container_cli::commands::run_windows_host(args);
-    #[cfg(not(any(unix, windows)))]
-    let exit = fandhe_container_cli::commands::run(args);
     let code = exit.exit_code();
     // plugin feature が無効なら plugin を起動できず、延期した後始末の記録も無い（PLUG-3・#3204）。
     #[cfg(feature = "plugin")]

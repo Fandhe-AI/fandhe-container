@@ -1,11 +1,13 @@
 //! Windows ホストの起動役 `fandhe-container-windows-host` の補助（plugin 境界の外。PLUG-1・WIN-1・#2230 の D2）。
 //!
+//! - 本体: [`run`]（main と結合試験 `tests/relay.rs` が同じ処理を通る。WSL の操作は [`Wsl`] で渡す）
 //! - 中継: ゲスト内 CLI の固定パス・サブコマンドごとの期限・終了コードの写し（WIN-1・ERR-2・REPAIR-5）
+//! - 前処理: WSL2 の検出・既定の distro の選択・`.wslconfig` の読み取り（WIN-1・REPAIR-5）
 //! - 記録: platform-windows の計測・警告を stderr へ 1 行 JSON で出す（REPAIR-4・WIN-2）
 //! - 割り込み: Ctrl+C・Ctrl+Break を受けても終了せず、猶予の後に回収する（WIN-1・ERR-2・REPAIR-5）
 //! - パス: ホストのパスを取る引数の表・検証と `/mnt/fandhe/<MountName>` への置き換え（[`map_path_args`]。
 //!   WIN-1・SEC-1・IO-5・設計 5 節）
-//! - 未実装（REPAIR-3）: distro の選択（#4676）、共有の準備・解除（#4679）
+//! - 未実装（REPAIR-3）: 共有の準備・解除（#4679）
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -16,11 +18,13 @@ use std::time::Duration;
 
 use fandhe_container_platform_windows::error::{WinError, WinErrorCode};
 use fandhe_container_platform_windows::instrument::{
-    WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
+    WinOpKind, WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning, record_win_op,
 };
 use fandhe_container_platform_windows::wsl2::{
-    HostDir, MAX_RELAY_TIMEOUT, MountName, OwnerId, RelayInterrupt, SharedMount,
+    self, DEFAULT_WSL_TIMEOUT, DistroName, HostDir, MAX_RELAY_TIMEOUT, MountName, OwnerId,
+    RelayInterrupt, SharedMount, Wsl2Status,
 };
+use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 
 #[cfg(windows)]
 mod sys;
@@ -278,8 +282,7 @@ fn failure(code: WinErrorCode) -> (u8, &'static str, &'static str) {
 /// 起動役の失敗を stderr へ 1 行 JSON で出し、終了コードを返す（ERR-2）。
 pub fn fail(code: WinErrorCode) -> u8 {
     let (exit, name, message) = failure(code);
-    stderr_line(&failure_line(name, message));
-    exit
+    emit(exit, name, message)
 }
 
 fn failure_line(code: &str, message: &str) -> String {
@@ -302,11 +305,166 @@ pub fn finish(result: Result<Option<i32>, WinError>) -> u8 {
 }
 
 fn unavailable() -> u8 {
-    stderr_line(&failure_line(
+    emit(
+        9,
         "UNAVAILABLE",
         "the WSL2 guest exit status could not be relayed",
-    ));
-    9
+    )
+}
+
+/// 前処理の検出（`wsl.exe` 2 回）の合計期限（REPAIR-5）。
+pub const PREFLIGHT_TIMEOUT: Duration = DEFAULT_WSL_TIMEOUT;
+
+const NO_DEFAULT_WSL2: &str = "the default WSL distribution is not a usable WSL2 distribution. \
+Install one with: wsl --install, then select it with: wsl --set-default <name>";
+const DETECT_FAILED: &str = "WSL2 could not be detected. Install or enable WSL with: wsl --install, \
+then update it with: wsl --update";
+const DETECT_TIMEOUT: &str = "WSL2 detection did not finish before the deadline";
+const BAD_WSLCONFIG: &str = ".wslconfig in the user profile could not be read. Fix or remove it";
+
+/// 既定の distro が WSL2 かつ起動可能（Running / Stopped）なら、その名前を返す（WIN-1）。
+///
+/// 既定でない distro へは落とさない。明示的に選ぶ手段は将来の論点（#2230 の 8 節）。
+pub fn select_distro(status: &Wsl2Status) -> Option<DistroName> {
+    let d = status.distros.iter().find(|d| d.is_default)?;
+    if !d.is_usable_wsl2() {
+        return None;
+    }
+    DistroName::parse(&d.name).ok()
+}
+
+/// 起動役の前処理。検出の結果から中継先の distro を選び、続けて `.wslconfig` を読む（WIN-1・WIN-2）。
+///
+/// - 前提: `probe` は合計期限 [`PREFLIGHT_TIMEOUT`] の検出（distro の判定を含まない）。成否と所要時間を
+///   `recorder` へ `wsl2.detect` として 1 件記録する（REPAIR-4）。`wslconfig` は選択の成功後にだけ呼ぶ
+/// - エラー: 固定の英文の 1 行を stderr へ出し、終了コードを返す（ERR-2）。検出の失敗（出力を解けない
+///   を含む）・distro の不適合・`.wslconfig` が読めない（symlink・上限超過・解析不能）はそれぞれ別の
+///   文言の `FAILED_PRECONDITION`（5）
+/// - virtiofs の有無は見ない。既定の方針は 9P へ降格して続け、警告はマウント後の観測で出すため（WIN-2）
+pub fn preflight(
+    probe: impl FnOnce() -> Result<Wsl2Status, WinError>,
+    wslconfig: impl FnOnce() -> Result<Option<WslConfig>, WinError>,
+    recorder: &dyn WinOpRecorder,
+) -> Result<DistroName, u8> {
+    let status =
+        record_win_op(recorder, WinOpKind::Wsl2Detect, probe).map_err(|e| match e.code() {
+            WinErrorCode::NotFound | WinErrorCode::FailedPrecondition | WinErrorCode::DataLoss => {
+                emit(5, "FAILED_PRECONDITION", DETECT_FAILED)
+            }
+            WinErrorCode::Timeout => emit(7, "TIMEOUT", DETECT_TIMEOUT),
+            code => fail(code),
+        })?;
+    let distro =
+        select_distro(&status).ok_or_else(|| emit(5, "FAILED_PRECONDITION", NO_DEFAULT_WSL2))?;
+    wslconfig().map_err(|_| emit(5, "FAILED_PRECONDITION", BAD_WSLCONFIG))?;
+    Ok(distro)
+}
+
+/// 起動役が使う WSL の操作。本番は [`SystemWsl`]、結合試験 `tests/relay.rs` は偽 `wsl.exe` へ向けた実装を渡す。
+pub trait Wsl {
+    /// 中継に使う `wsl.exe` があることを確かめる。
+    fn resolve(&self) -> Result<(), WinError>;
+    /// 合計期限 `timeout` の検出（distro の適否の判定を含まない）。
+    fn probe(&self, timeout: Duration) -> Result<Wsl2Status, WinError>;
+    /// 利用者の `.wslconfig` を読む（無ければ `Ok(None)`）。
+    fn wslconfig(&self) -> Result<Option<WslConfig>, WinError>;
+    /// `distro` のゲスト内 `guest` へ `args` を期限 `timeout` で中継し、ゲストの終了コードを返す。
+    /// `interrupt` の印が立ったら、猶予の後に回収する。
+    fn relay(
+        &self,
+        distro: &DistroName,
+        guest: &str,
+        args: &[OsString],
+        timeout: Duration,
+        interrupt: Option<RelayInterrupt<'_>>,
+    ) -> Result<Option<i32>, WinError>;
+}
+
+/// 本物の `wsl.exe`（システムディレクトリ）と `%USERPROFILE%\.wslconfig` を使う [`Wsl`]。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemWsl;
+
+impl Wsl for SystemWsl {
+    fn resolve(&self) -> Result<(), WinError> {
+        wsl2::wsl_exe_path().map(drop)
+    }
+
+    fn probe(&self, timeout: Duration) -> Result<Wsl2Status, WinError> {
+        wsl2::probe(timeout)
+    }
+
+    fn wslconfig(&self) -> Result<Option<WslConfig>, WinError> {
+        wslconfig::load_with_recorder(&wslconfig::default_path()?, &StderrJsonRecorder)
+    }
+
+    fn relay(
+        &self,
+        distro: &DistroName,
+        guest: &str,
+        args: &[OsString],
+        timeout: Duration,
+        interrupt: Option<RelayInterrupt<'_>>,
+    ) -> Result<Option<i32>, WinError> {
+        wsl2::exec_in_guest_with_recorder(
+            distro,
+            guest,
+            args,
+            timeout,
+            interrupt,
+            &StderrJsonRecorder,
+        )
+    }
+}
+
+/// ホストのパスを取る引数（`create --bundle` など）を断るときの固定文言（WIN-1・IO-5）。
+pub const HOST_PATH_SHARING_UNAVAILABLE: &str = "host path arguments are not supported yet: sharing host directories with the WSL2 guest is not available";
+
+/// 起動役の本体（main は [`SystemWsl`] を渡すだけ。WIN-1・ERR-2・REPAIR-5）。
+///
+/// 引数の検証（[`map_path_args`]）・`wsl.exe` の確認・前処理（[`preflight`]）の後に、Ctrl+C の受け口（[`install_interrupt_relay`]）を
+/// 登録して [`GUEST_CLI`] へ中継し、終了コードを返す。
+/// 失敗は固定の英文の 1 行 JSON を stderr へ出す。共有が要る引数（`create --bundle` など）は、共有の受け渡しが
+/// つながるまで wsl.exe を起動せずに `UNIMPLEMENTED`（8）で断る。
+pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
+    if let Err(e) = wsl2::validate_relay_args(args) {
+        return fail(e.code());
+    }
+    // パスを取る引数は wsl.exe を起動する前に検証する（設計 5 節）。共有が要る呼び出しは中継せずに断る。
+    match map_path_args(args) {
+        // #4679 で共有の受け渡しをつないだら、この断りを外す
+        Ok(m) if !m.mounts.is_empty() => {
+            return emit(8, "UNIMPLEMENTED", HOST_PATH_SHARING_UNAVAILABLE);
+        }
+        Ok(_) => {}
+        Err(e) => return fail_invalid(e.message()),
+    }
+    if let Err(e) = wsl.resolve() {
+        return fail(e.code());
+    }
+    let distro = match preflight(
+        || wsl.probe(PREFLIGHT_TIMEOUT),
+        || wsl.wslconfig(),
+        &StderrJsonRecorder,
+    ) {
+        Ok(d) => d,
+        Err(exit) => return exit,
+    };
+    let interrupt = match install_interrupt_relay() {
+        Ok(i) => i,
+        Err(code) => return fail(code),
+    };
+    finish(wsl.relay(
+        &distro,
+        GUEST_CLI,
+        args,
+        relay_deadline(args),
+        Some(interrupt),
+    ))
+}
+
+fn emit(exit: u8, code: &str, message: &str) -> u8 {
+    stderr_line(&failure_line(code, message));
+    exit
 }
 
 /// 操作サンプルの JSON 1 行を組み立てる（列挙名・固定文言・数値のみ）。
@@ -357,7 +515,10 @@ impl WinOpRecorder for StderrJsonRecorder {
 mod tests {
     use std::time::Duration;
 
-    use fandhe_container_platform_windows::instrument::{WinOpKind, WinWarningCode};
+    use std::sync::Mutex;
+
+    use fandhe_container_platform_windows::instrument::WinWarningCode;
+    use fandhe_container_platform_windows::wsl2::test_support;
 
     use super::*;
 
@@ -559,6 +720,90 @@ mod tests {
             assert!(INTERRUPTED.load(Ordering::SeqCst), "{ev}");
         }
         assert!(install_interrupt_relay().is_ok());
+    }
+
+    const LIST: &str = "  NAME      STATE      VERSION\r\n  Legacy    Running    1\r\n  Debian    Running    2\r\n* Ubuntu    Stopped    2\r\n";
+
+    fn status(list: &str) -> Wsl2Status {
+        test_support::status_from_list(list).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Samples(Mutex<Vec<(WinOpKind, WinOpOutcome)>>);
+
+    impl WinOpRecorder for Samples {
+        fn record_win_op(&self, s: &WinOpSample) {
+            self.0.lock().unwrap().push((s.kind(), s.outcome()));
+        }
+
+        fn record_win_warning(&self, _: &WinWarning) {}
+    }
+
+    /// WIN-1: 既定の distro だけを選ぶ。既定が WSL1・起動できない状態・既定なしは選ばない。
+    #[test]
+    fn win1_4676_select_distro_takes_only_usable_default() {
+        let name = select_distro(&status(LIST)).map(|d| d.as_str().to_owned());
+        assert_eq!(name.as_deref(), Some("Ubuntu"));
+        let head = "  NAME      STATE      VERSION\r\n";
+        for rows in [
+            "* Legacy    Running    1\r\n  Ubuntu    Running    2\r\n",
+            "* Ubuntu    Installing    2\r\n",
+            "  Ubuntu    Running    2\r\n",
+            "",
+        ] {
+            assert_eq!(
+                select_distro(&status(&format!("{head}{rows}"))),
+                None,
+                "{rows}"
+            );
+        }
+    }
+
+    /// WIN-1・REPAIR-4・ERR-2: 検出の失敗は 5 / 7 で、`.wslconfig` を読まない。検出を 1 件記録する。
+    #[test]
+    fn win1_repair4_4676_preflight_exit_codes_and_detect_sample() {
+        let err = |c| WinError::new(c, "x");
+        let cases: [(Result<Wsl2Status, WinError>, u8); 6] = [
+            (Err(err(WinErrorCode::NotFound)), 5),
+            (Err(err(WinErrorCode::FailedPrecondition)), 5),
+            // 出力を解けない（版の差など）も検出の失敗。
+            (Err(err(WinErrorCode::DataLoss)), 5),
+            (Err(err(WinErrorCode::Timeout)), 7),
+            (Err(err(WinErrorCode::PermissionDenied)), 6),
+            (Err(err(WinErrorCode::Internal)), 1),
+        ];
+        for (probe, exit) in cases {
+            let rec = Samples::default();
+            let read = std::cell::Cell::new(false);
+            let r = preflight(
+                || probe,
+                || {
+                    read.set(true);
+                    Ok(None)
+                },
+                &rec,
+            );
+            assert_eq!(r, Err(exit));
+            assert!(!read.get());
+            assert_eq!(
+                *rec.0.lock().unwrap(),
+                [(WinOpKind::Wsl2Detect, WinOpOutcome::Failure)]
+            );
+        }
+        // 検出は成功・既定が使えない: 5 で、`.wslconfig` を読まない。
+        let rec = Samples::default();
+        let unusable = "  NAME      STATE      VERSION\r\n* Ubuntu    Installing    2\r\n";
+        let r = preflight(|| Ok(status(unusable)), || panic!("read"), &rec);
+        assert_eq!(r, Err(5));
+        assert_eq!(
+            *rec.0.lock().unwrap(),
+            [(WinOpKind::Wsl2Detect, WinOpOutcome::Success)]
+        );
+        // `.wslconfig` が読めなければ 5、読めれば既定の distro。
+        let bad = || Err(err(WinErrorCode::DataLoss));
+        assert_eq!(preflight(|| Ok(status(LIST)), bad, &rec), Err(5));
+        let r = preflight(|| Ok(status(LIST)), || Ok(None), &rec);
+        assert_eq!(r.map(|d| d.as_str().to_owned()), Ok("Ubuntu".to_owned()));
     }
 
     #[test]

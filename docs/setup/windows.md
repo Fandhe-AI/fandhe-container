@@ -103,7 +103,7 @@ virtiofs に必要な WSL の最小バージョンは、根拠となる資料が
 
 確認方法: ディストリ内で `/proc/self/mountinfo`（または `findmnt`）を見て、共有の fstype が `virtiofs` であることを確かめる。実装もマウント後に fstype で検証している。
 
-未検証の注記（REPAIR-3）: `[wsl2]` の `virtiofs=true` というキーの配置と、drvfs のマウントが virtiofs で成立するかは Windows 実機で未検証（WIN-2 の再検証条件 1。手順は TASK-67.6〔#377〕）。なお現状、実装が `.wslconfig` を自動で書く経路は本番コードに配線されていない（`.wslconfig` を確認・設定するのはホストの起動役で、まだ配線されていない。構成は [windows-execution-layout.md](../design/windows-execution-layout.md)〔設計ドラフト・承認待ち〕）ため、手作業で設定する。
+未検証の注記（REPAIR-3）: `[wsl2]` の `virtiofs=true` というキーの配置と、drvfs のマウントが virtiofs で成立するかは Windows 実機で未検証（WIN-2 の再検証条件 1。手順は TASK-67.6〔#377〕）。ホストの起動役は中継の前に `.wslconfig` を読み、読めない（上限超過・解析不能など）ときは `FAILED_PRECONDITION` で止まる。書き込みはしないため、手作業で設定する（構成は [windows-execution-layout.md](../design/windows-execution-layout.md)）。
 
 ## ゲスト側の前提（共有マウントの解除。SEC-1・WIN-1）
 

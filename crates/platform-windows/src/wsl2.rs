@@ -121,7 +121,7 @@ impl WslDistro {
     }
 }
 
-/// `detect` の結果。WSL2 のディストリが 1 件以上あることを保証する。
+/// `detect`・`probe` の結果。`detect` の結果に限り、起動可能な WSL2 のディストリが 1 件以上ある。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Wsl2Status {
@@ -166,8 +166,24 @@ pub fn detect(timeout: Duration) -> Result<Wsl2Status, Wsl2Error> {
     detect_with_program(&wsl_exe_path()?, timeout)
 }
 
+/// [`detect`] から WSL2 の distro の有無の判定を除いたもの。エラーは検出の失敗だけを表す（WIN-1）。
+///
+/// distro の適否を呼び出し元が自分の基準で判定するときに使う（期限の扱いは [`detect`] と同じ）。
+pub fn probe(timeout: Duration) -> Result<Wsl2Status, Wsl2Error> {
+    check_timeout(timeout)?;
+    probe_with_program(&wsl_exe_path()?, timeout)
+}
+
 /// 実行するプログラムを差し替えられる `detect`（テスト用）。
 pub(crate) fn detect_with_program(
+    program: &Path,
+    timeout: Duration,
+) -> Result<Wsl2Status, Wsl2Error> {
+    let Wsl2Status { version, distros } = probe_with_program(program, timeout)?;
+    evaluate(version, distros)
+}
+
+pub(crate) fn probe_with_program(
     program: &Path,
     timeout: Duration,
 ) -> Result<Wsl2Status, Wsl2Error> {
@@ -176,7 +192,7 @@ pub(crate) fn detect_with_program(
     let deadline = Instant::now() + timeout;
     let version = query_version_with_program(program, timeout)?;
     let distros = list_distros_with_program(program, remaining_until(deadline)?)?;
-    evaluate(version, distros)
+    Ok(Wsl2Status { version, distros })
 }
 
 /// `deadline` までの残り時間を返す。[`MIN_WSL_TIMEOUT`] 未満なら `Timeout`（合計期限の超過。REPAIR-5）。
@@ -467,6 +483,22 @@ pub mod test_support {
     /// `program` を `wsl.exe` とみなす [`super::detect`]。
     pub fn detect_with_program(program: &Path, timeout: Duration) -> Result<Wsl2Status, Wsl2Error> {
         super::detect_with_program(program, timeout)
+    }
+
+    /// `program` を `wsl.exe` とみなす [`super::probe`]。
+    pub fn probe_with_program(program: &Path, timeout: Duration) -> Result<Wsl2Status, Wsl2Error> {
+        super::probe_with_program(program, timeout)
+    }
+
+    /// `wsl.exe -l -v` の出力から [`super::probe`] の結果を作る（版は固定値。distro の判定は含まない）。
+    pub fn status_from_list(list: &str) -> Result<Wsl2Status, Wsl2Error> {
+        let version = WslVersionInfo {
+            wsl_version: "2.1.5.0".into(),
+            kernel_version: "5.15.146.1-2".into(),
+            windows_version: None,
+        };
+        let distros = super::parse::parse_distros(list)?;
+        Ok(Wsl2Status { version, distros })
     }
 
     /// `program` を `wsl.exe` とみなし、`.wslconfig` の virtiofs 状態を `virtiofs` で与える

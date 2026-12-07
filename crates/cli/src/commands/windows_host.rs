@@ -4,8 +4,10 @@
 //! [`HELPER_FILE_NAME`] へ引数ごと渡し、標準入出力は継承し、補助の終了コードをそのまま返す。
 //! - 補助のパスは `std::env::current_exe()` の親と固定名だけで決める。`PATH` は探さない（#1539）。
 //!   前例は supervisor の `launcher::SUPERVISOR_FILE_NAME`（#1718）
-//! - cli 自身は `wsl.exe` を起動せず、Windows ホスト用の環境変数も読まない（#1319）。platform-windows・
-//!   plugin-windows には依存しない（`make check-cli-backend-deps`）
+//! - cli 自身は `wsl.exe` を起動せず、読む環境変数は既存の計測の出力先 `FANDHE_CONTAINER_OP_LOG` だけ（#1319）。
+//!   platform-windows・plugin-windows には依存しない（`make check-cli-backend-deps`）
+//! - 中継 1 回の成否（補助の終了コード 0 か）と所要時間を操作名 [`RELAY_OP`] で計測する。補助が無い・起動できない・
+//!   期限切れも失敗として数える（REPAIR-4）
 //! - 補助が無い・起動できないときは `FAILED_PRECONDITION`（5）の固定文言で、パスは載せない（ERR-1）
 //! - `setup` はホストの前提（WSL2 の導入など）の手順を示すため、中継せず cli がその場で出す（CLI-2）
 //! - サブコマンドが無い・不明な起動は中継せず `INVALID_ARGUMENT`（2）にする（補助の有無で終了コードを変えない）
@@ -14,14 +16,18 @@
 //!
 //! 中継の判定と起動は OS に依らない std だけで書き、Windows 以外でも試験する（本番で呼ぶのは Windows だけ）。
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use fandhe_container_core::observability::OpRecorder;
 use fandhe_container_core::traits::ErrorCode;
 
 use super::CliExit;
 use crate::error::CliError;
+
+/// 中継の計測の操作名（REPAIR-4）。
+pub(super) const RELAY_OP: &str = "windows_host_relay";
 
 /// 補助の実行ファイルの固定名（cli と同じディレクトリに置く。plugin-windows の bin）。
 pub(super) const HELPER_FILE_NAME: &str = "fandhe-container-windows-host.exe";
@@ -62,11 +68,27 @@ pub(super) fn runs_on_host(args: &[OsString]) -> bool {
 /// 本番の入口: 自分の実行ファイルの隣の補助へ中継する。
 #[cfg(windows)]
 pub(super) fn relay(args: &[OsString]) -> CliExit {
-    relay_from(
+    relay_recorded(
         std::env::current_exe().ok().as_deref(),
         args,
         RELAY_DEADLINE,
+        std::env::var_os(super::create_start::OP_LOG_ENV).as_deref(),
     )
+}
+
+/// [`relay_from`] を計測つきで行い、`op_log` へ既存の計測の出力（`export_ops`）で追記する。
+pub(super) fn relay_recorded(
+    exe: Option<&Path>,
+    args: &[OsString],
+    deadline: Duration,
+    op_log: Option<&OsStr>,
+) -> CliExit {
+    let started = Instant::now();
+    let recorder = OpRecorder::new();
+    let exit = relay_from(exe, args, deadline);
+    super::list_logs::record_op(&recorder, RELAY_OP, exit.exit_code() == 0, started);
+    super::create_start::export_ops(&recorder, op_log);
+    exit
 }
 
 /// 補助のパス（`exe` の親 + 固定名）。親が絶対パスでなければ `None`。
@@ -319,5 +341,78 @@ mod tests {
     #[test]
     fn repair5_4675_relay_deadline_exceeds_helper_maximum() {
         assert_eq!(RELAY_DEADLINE, Duration::from_secs(86_700));
+    }
+
+    /// REPAIR-4・#4675: 中継の成否と所要時間を `windows_host_relay` で 1 組ずつ追記する。補助が無い失敗も数える。
+    #[cfg(unix)]
+    #[test]
+    fn repair4_4675_relay_records_op_stats() {
+        let tmp = tmp("oplog");
+        let log = tmp.join("ops.jsonl");
+        let exe = tmp.join("fandhe-container.exe");
+        let exit = relay_recorded(
+            Some(&exe),
+            &os(&["list"]),
+            RELAY_DEADLINE,
+            Some(log.as_os_str()),
+        );
+        assert_eq!(exit.exit_code(), 5);
+        std::os::unix::fs::symlink("/bin/sh", tmp.join(HELPER_FILE_NAME)).expect("symlink");
+        for (script, want) in [("exit 0", 0), ("exit 42", 42)] {
+            let exit = relay_recorded(
+                Some(&exe),
+                &os(&["-c", script]),
+                RELAY_DEADLINE,
+                Some(log.as_os_str()),
+            );
+            assert_eq!(exit.exit_code(), want);
+        }
+        let text = std::fs::read_to_string(&log).expect("op log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 6, "{text}");
+        let meta = "{\"event\":\"op_stats_meta\",\"ops\":1,\"dropped_records\":0}";
+        for (i, (success, failure)) in [(0, 1), (1, 0), (0, 1)].into_iter().enumerate() {
+            let prefix = format!(
+                "{{\"event\":\"op_stats\",\"op\":\"windows_host_relay\",\"success\":{success},\"failure\":{failure},\"count\":1,\"min_us\":"
+            );
+            assert!(lines[2 * i].starts_with(&prefix), "{text}");
+            assert_eq!(lines[2 * i + 1], meta, "{text}");
+        }
+    }
+
+    /// WIN-1・ERR-1・#4675: 起動できない補助（実行権限なし）は `FAILED_PRECONDITION`（5）と固定文言。
+    #[cfg(unix)]
+    #[test]
+    fn win1_4675_unstartable_helper_is_failed_precondition() {
+        let tmp = tmp("noexec");
+        std::fs::write(tmp.join(HELPER_FILE_NAME), b"#!/bin/sh\nexit 0\n").expect("write");
+        let exit = relay_from(
+            Some(&tmp.join("fandhe-container.exe")),
+            &os(&["list"]),
+            RELAY_DEADLINE,
+        );
+        assert_eq!(exit.exit_code(), 5);
+        assert_eq!(
+            stderr_line(&exit),
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"windows host helper could not be started\"}\n"
+        );
+    }
+
+    /// WIN-1・#4675: 終了コードの無い終了（シグナル）は `UNAVAILABLE` と固定文言。
+    #[cfg(unix)]
+    #[test]
+    fn win1_4675_helper_without_exit_code_is_unavailable() {
+        let tmp = tmp("signal");
+        std::os::unix::fs::symlink("/bin/sh", tmp.join(HELPER_FILE_NAME)).expect("symlink");
+        let exit = relay_from(
+            Some(&tmp.join("fandhe-container.exe")),
+            &os(&["-c", "kill -9 $$"]),
+            RELAY_DEADLINE,
+        );
+        assert_eq!(exit.code(), Some("UNAVAILABLE"));
+        assert_eq!(
+            stderr_line(&exit),
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNAVAILABLE\",\"message\":\"windows host helper ended without an exit code in 0..=255\"}\n"
+        );
     }
 }

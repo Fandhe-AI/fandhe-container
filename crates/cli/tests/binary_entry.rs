@@ -1,8 +1,6 @@
 //! バイナリ `fandhe-container` の入口の結合試験（CLI-1・REPAIR-12。TASK-79.1・MS-6）。
 //!
 //! 実バイナリを起動し、終了コード・stderr の 1 行 JSON・stdout が空であることを具体値で照合する。
-//! Windows 版の入口は `setup` 以外を隣の補助へ中継するため、Windows の照合は `windows_host_relay.rs` が担う。
-#![cfg(not(windows))]
 
 // 「1 行 1 JSON」の共有検査器（ERR-4・#3122。plugin 配下の試験部品。cli は serde_json を持たない）。
 #[path = "../../plugin/tests/support/json_lines_contract.rs"]
@@ -289,6 +287,8 @@ fn err4_3122_real_binary_stderr_is_one_json_line() {
 }
 
 /// CLI-1: list / logs は引数の過不足・未知オプションで使い方エラー（2）。stdout は空。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_list_logs_usage_errors() {
     for a in [
@@ -310,6 +310,8 @@ fn cli1_list_logs_usage_errors() {
 }
 
 /// CLI-1・SUP-11(#1903): state は ID をちょうど 1 つ受け、過不足・未知オプションは使い方エラー（2）。stdout は空。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_state_usage_errors() {
     for a in [
@@ -323,6 +325,8 @@ fn cli1_state_usage_errors() {
 }
 
 /// CLI-1: create / start は引数不足・未知オプションで使い方エラー（2）。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_create_start_usage_errors() {
     for a in [
@@ -350,6 +354,8 @@ fn cli1_create_start_usage_errors() {
 }
 
 /// CLI-1: stop / kill / delete は引数の過不足・未知オプション・`--force` 重複で使い方エラー（2）。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_stop_delete_usage_errors() {
     for a in [
@@ -370,6 +376,8 @@ fn cli1_stop_delete_usage_errors() {
 }
 
 /// CLI-1・SUP-6・#2626: exec は引数の過不足・未知オプション・不正な `--timeout`・値なしの `--env` で使い方エラー（2）。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_exec_usage_errors() {
     for a in [
@@ -826,6 +834,8 @@ fn sup6_cli1_rerun_real_child_fails_closed_when_parent_pid_mismatches() {
 
 /// CLI-1・NET-6（#3066）: network は引数の過不足・未知のサブコマンド・未知オプションで使い方エラー（2）。
 /// グローバルの `--pasta-path` は create 以外では使い方エラーのまま。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_net6_network_usage_errors() {
     for a in [
@@ -919,6 +929,8 @@ fn code_json(op: &str, code: &str, message: &str) -> String {
 }
 
 /// stderr の 1 行 JSON の `op` / `code` を取り出す（message は core の文言に依存するため照合しない）。
+// 使う試験が Windows では中継に変わり対象外のため（#4675）。
+#[cfg(not(windows))]
 fn op_and_code(out: &Output) -> (String, String) {
     let s = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(s.ends_with('\n') && s.matches('\n').count() == 1, "{s:?}");
@@ -2123,7 +2135,8 @@ fn err2_create_rejects_relative_bundle() {
 
 /// OCI-5・SEC-4・CLI-1: macOS の日常コマンドが fail-closed で終わった後、状態ルートが 0700 で作られていること
 /// （plugin 拒否の監査記録先 `@audit.log` を作るため）。
-#[cfg(not(target_os = "linux"))]
+// 使う試験が Windows では中継に変わり対象外のため（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 fn assert_state_root_after_fail_closed(root: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(root).expect("state root must be created on macOS");
@@ -2133,7 +2146,8 @@ fn assert_state_root_after_fail_closed(root: &std::path::Path) {
 
 /// SEC-1・PLUG-4: Linux 以外では plugin 発見機構経由になり、候補なし（既定探索先が空）の fail-closed で
 /// FAILED_PRECONDITION（5）。状態ルートは macOS では 0700 で作られる。
-#[cfg(not(target_os = "linux"))]
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn sec1_create_fails_closed_off_linux() {
     let tmp = TmpDir::new("offlinux");
@@ -2160,7 +2174,8 @@ fn sec1_create_fails_closed_off_linux() {
 }
 
 /// SEC-1・PLUG-4: Linux 以外では stop / delete も plugin 候補なしの fail-closed で FAILED_PRECONDITION（5）。
-#[cfg(not(target_os = "linux"))]
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn sec1_stop_delete_fail_closed_off_linux() {
     let tmp = TmpDir::new("offlinux-sd");
@@ -2175,6 +2190,8 @@ fn sec1_stop_delete_fail_closed_off_linux() {
 }
 
 /// CLI-1・#1902: 不正なシグナルは OS を問わず状態ルートを開く前に INVALID_ARGUMENT（2）で拒否される。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_kill_invalid_signal_is_rejected_on_every_os() {
     let tmp = TmpDir::new("killbadsig");
@@ -2548,7 +2565,8 @@ fn repair5_logs_follow_terminates_on_sigint() {
 /// SEC-1・PLUG-4・C1: Linux 以外では list / logs も plugin 候補なしの fail-closed で FAILED_PRECONDITION（5）。
 /// 文言は「未導入」の識別子（信頼性検証の拒否とは別。TASK-79.4 追補）。
 /// logs の ID 不正は plugin 解決より先に 2 で弾く。
-#[cfg(not(target_os = "linux"))]
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn sec1_list_logs_fail_closed_off_linux() {
     let tmp = TmpDir::new("offlinux-ll");
@@ -2573,7 +2591,8 @@ fn sec1_list_logs_fail_closed_off_linux() {
 
 /// `PATH` 探索の結合試験用に、ホスト OS が必要とする plugin 名のスタブ実行ファイルを置いた一時ディレクトリを作る。
 /// 内容は検証を通らないダミーで、実行されることはない。
-#[cfg(not(target_os = "linux"))]
+// 使う試験が Windows では中継に変わり対象外のため（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 fn path_candidate_dir(tag: &str) -> TmpDir {
     let tmp = TmpDir::new(tag);
     let suffix = if cfg!(windows) { ".exe" } else { "" };
@@ -2589,7 +2608,8 @@ fn path_candidate_dir(tag: &str) -> TmpDir {
 }
 
 /// stderr の JSON 行のうち `PLUGIN_PATH_CANDIDATE` 警告行の数を数える。
-#[cfg(not(target_os = "linux"))]
+// 使う試験が Windows では中継に変わり対象外のため（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 fn path_warning_lines(out: &Output) -> usize {
     String::from_utf8_lossy(&out.stderr)
         .lines()
@@ -2602,7 +2622,8 @@ fn path_warning_lines(out: &Output) -> usize {
 
 /// PLUG-11・CLI-1・REPAIR-12: 既定（opt-in なし）では `PATH` 上の候補を探索せず、警告も出ない。
 /// 候補なしの FAILED_PRECONDITION（5）で、stderr は 1 行 JSON のみ。
-#[cfg(not(target_os = "linux"))]
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn plug11_path_search_is_off_by_default_off_linux() {
     let tmp = path_candidate_dir("pathdef");
@@ -2622,13 +2643,15 @@ fn plug11_path_search_is_off_by_default_off_linux() {
 
 /// 非 Linux で PATH 由来の候補が登録前に除かれたときの最終行（#4671）。候補なしと同じ「未導入」
 /// （FAILED_PRECONDITION = 5）で、パス・plugin 名を含まない（C1）。
-#[cfg(not(target_os = "linux"))]
+// 使う試験が Windows では中継に変わり対象外のため（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 const PATH_EXCLUDED_LINE: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"platform backend plugin is not installed\"}";
 
 /// PLUG-11・CLI-1・REPAIR-12: `--plugin-path-search` で opt-in すると候補ごとに警告が stderr へ出る
 /// （macOS / Windows の 2 候補で 2 行）。PATH 由来の候補は登録前に除かれ（#2231 の決定 (7)・#4671）、
 /// 名前が一致しても「未導入」（5）になる。
-#[cfg(not(target_os = "linux"))]
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn plug11_path_search_flag_warns_and_excludes_off_linux() {
     let tmp = path_candidate_dir("pathflag");
@@ -2655,7 +2678,8 @@ fn plug11_path_search_flag_warns_and_excludes_off_linux() {
 }
 
 /// PLUG-11・CLI-1・REPAIR-12: 環境変数 `FANDHE_CONTAINER_PLUGIN_PATH_SEARCH=1` でもフラグと同じ結果になる。
-#[cfg(not(target_os = "linux"))]
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn plug11_path_search_env_warns_and_excludes_off_linux() {
     let tmp = path_candidate_dir("pathenv");
@@ -2761,6 +2785,26 @@ fn cli1_cli2_setup_on_macos_prints_steps_with_instructions() {
             "{\"step\":\"virtualization-entitlement\",\"requires_admin\":false,\"status\":\"manual\",\"instructions\":\"The macOS backend plugin fandhe-container-plugin-macos must be code-signed with the com.apple.security.virtualization entitlement (ad-hoc signing is accepted), e.g. codesign --sign - --force --entitlements <plist granting com.apple.security.virtualization> <path to fandhe-container-plugin-macos>. fandhe-container does not sign binaries. See docs/setup/macos.md\"}\n",
             "{\"step\":\"macos-min-version\",\"requires_admin\":false,\"status\":\"manual\",\"instructions\":\"Requires macOS 13 or later (provisional minimum for Virtualization.framework). Check with sw_vers -productVersion. fandhe-container does not check or upgrade macOS. See docs/setup/macos.md\"}\n",
             "{\"step\":\"hypervisor-entitlement\",\"requires_admin\":false,\"status\":\"manual\",\"condition\":\"microvm\",\"instructions\":\"Only for the microVM backend (Hypervisor.framework; Apple Silicon with macOS 15 or later). The microVM backend plugin fandhe-container-plugin-microvm must be code-signed with the com.apple.security.hypervisor entitlement, e.g. codesign --sign - --force --entitlements <plist granting com.apple.security.hypervisor> <path to fandhe-container-plugin-microvm>. Re-sign after every rebuild. fandhe-container does not sign binaries. See docs/setup/macos.md\"}\n"
+        )
+    );
+    assert_eq!(
+        String::from_utf8(out.stderr).expect("utf8"),
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"UNIMPLEMENTED\",\"message\":\"not implemented on this platform\"}\n"
+    );
+}
+
+/// CLI-1・CLI-2・REPAIR-3（#2452）: Windows の setup は 3 ステップを手順の文言つきで stdout へ出し、自動適用未実装のため 8 で失敗する。
+#[cfg(target_os = "windows")]
+#[test]
+fn cli1_cli2_setup_on_windows_prints_steps_with_instructions() {
+    let out = run(&["setup"]);
+    assert_eq!(out.status.code(), Some(8));
+    assert_eq!(
+        String::from_utf8(out.stdout).expect("utf8"),
+        concat!(
+            "{\"step\":\"wsl2-enable\",\"requires_admin\":true,\"status\":\"manual\",\"instructions\":\"Requires administrator. In an elevated PowerShell, run wsl --install and reboot (or enable the Virtual Machine Platform and Windows Subsystem for Linux features, reboot, and run wsl --set-default-version 2). Then install a WSL2 distribution and confirm that wsl -l -v shows VERSION 2 and that wsl --version succeeds. fandhe-container does not run these. See docs/setup/windows.md\"}\n",
+            "{\"step\":\"developer-mode\",\"requires_admin\":true,\"status\":\"manual\",\"instructions\":\"Requires administrator. Turn on Developer Mode in Settings > System > For developers (Windows 11) or Settings > Update & Security > For developers (Windows 10); it is needed to create symbolic links and widens the local attack surface. fandhe-container does not change it. See docs/setup/windows.md\"}\n",
+            "{\"step\":\"wslconfig-virtiofs\",\"requires_admin\":false,\"status\":\"manual\",\"instructions\":\"No administrator needed. In %UserProfile%\\\\.wslconfig, add virtiofs=true under [wsl2] (put comments on their own lines), then run wsl --shutdown so the setting takes effect. fandhe-container does not edit .wslconfig. See docs/setup/windows.md\"}\n"
         )
     );
     assert_eq!(
@@ -3078,6 +3122,8 @@ fn repair5_core3_doctor_times_out_on_full_backlog() {
 }
 
 /// CLI-1（#2133）: `doctor` に余計な引数を渡すと使い方エラー（2）。stdout は空。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn doctor_rejects_extra_arguments() {
     let out = run(&["doctor", "extra"]);
@@ -3129,6 +3175,8 @@ fn cli1_oci7_image_ls_root_mode_on_linux() {
 
 /// CLI-1・OCI-7（#2316）: `image tag` の実入口で、引数不足は INVALID_ARGUMENT（終了コード 2）。
 /// 引数の解析は OS 分岐より先なので 3 OS 共通。stdout は空。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_image_tag_too_few_args_is_invalid_argument() {
     let tmp = TmpDir::new("tag-args");
@@ -3242,7 +3290,8 @@ fn cli1_oci7_image_rm_and_tag_reject_malformed_digest_on_linux() {
 
 /// CLI-1・OCI-7・SEC-1（#2316）: Linux 以外の `image tag` は plugin 候補なしの fail-closed で
 /// FAILED_PRECONDITION（終了コード 5）。ストアのルートは作らない。
-#[cfg(not(target_os = "linux"))]
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn cli1_image_tag_fails_closed_off_linux() {
     let tmp = TmpDir::new("tag-offlinux");
@@ -3268,6 +3317,8 @@ fn cli1_image_tag_fails_closed_off_linux() {
 }
 /// OCI-7・CLI-1・#2315: create / delete の `--image-root` / `--image` の使い方の誤りは、
 /// 3 OS 同一に core 到達前の使用法エラー（終了コード 2）になる。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn oci7_image_option_usage_errors() {
     let tmp = TmpDir::new("oci7-usage");
@@ -4858,6 +4909,8 @@ fn make_image_root(root: &std::path::Path) {
 
 /// CLI-1・OCI-7（#2384）: `image prune` の位置引数・`--force`・相対パスは INVALID_ARGUMENT（終了コード 2）。
 /// 引数の解析は OS 分岐より先なので 3 OS 共通。stdout は空。
+// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+#[cfg(not(windows))]
 #[test]
 fn cli1_image_prune_rejects_bad_args() {
     for args in [
@@ -5010,13 +5063,15 @@ fn mac4_image_ls_without_image_root_is_failed_precondition() {
 
 /// macOS・Windows の op ログの出力先の検査を実バイナリで照合する（REPAIR-4・SEC-1・CLI-1・#4996）。
 ///
-/// どちらの OS も create / start は plugin backend の経路で core へ到達する前に失敗し、その失敗 1 件の計測を
-/// op ログへ追記する。正しい出力先には「op_stats 行 + メタ行」が出て、symlink / reparse point・ハードリンク・
+/// macOS の create / start は plugin backend の経路で core へ到達する前に失敗し、Windows は補助への中継（#4675）が
+/// 失敗し、その計測を op ログへ追記する。正しい出力先には「op_stats 行 + メタ行」が出て、symlink / reparse point・ハードリンク・
 /// 他人に差し替えを許す親のときは何も書かない（fail-closed）。他人の所有の拒否は管理者権限なしにファイルを
 /// 作れないため、照合する UID / SID を差し替えた単体試験（`create_start::op_log_macos`・`op_log_windows`）が担う。
 #[cfg(any(target_os = "macos", windows))]
 mod op_log_macos_windows {
-    use super::{TmpDir, run_env};
+    use super::TmpDir;
+    #[cfg(not(windows))]
+    use super::run_env;
     #[cfg(windows)]
     use std::ffi::OsStr;
     use std::path::Path;
@@ -5032,8 +5087,28 @@ mod op_log_macos_windows {
             "create" => vec!["--root", root_s, "create", "--bundle", bundle_s, "c1"],
             _ => vec!["--root", root_s, "start", "c1"],
         };
-        let out = run_env(&args, &[("FANDHE_CONTAINER_OP_LOG", log.as_os_str())]);
+        let envs = [("FANDHE_CONTAINER_OP_LOG", log.as_os_str())];
+        // Windows は補助へ中継する。target の隣の本物の補助を起動しないよう、隣に補助の無い複製から起動する。
+        #[cfg(windows)]
+        let out = {
+            let cli = tmp.join("fandhe-container.exe");
+            if !cli.exists() {
+                std::fs::copy(env!("CARGO_BIN_EXE_fandhe-container"), &cli).expect("copy cli");
+            }
+            super::run_exe_env(&cli, &args, &envs)
+        };
+        #[cfg(not(windows))]
+        let out = run_env(&args, &envs);
         assert_ne!(out.status.code(), Some(0), "{out:?}");
+    }
+
+    /// `op` の計測の行の名前。Windows は中継の 1 件（`windows_host_relay`）に置き換わる。
+    fn op_name(op: &str) -> &str {
+        if cfg!(windows) {
+            "windows_host_relay"
+        } else {
+            op
+        }
     }
 
     fn group(op: &str) -> String {
@@ -5056,7 +5131,7 @@ mod op_log_macos_windows {
         let text = std::fs::read_to_string(&log).expect("op log must be written");
         let lines: Vec<&str> = text.lines().collect();
         // macOS は core の入口（#4705）が入口の失敗と内訳（未導入）の 2 件を先に 1 組で出す。Windows は入口を
-        // 通らず、コマンドの 1 件だけ。
+        // 通らず、中継の 1 件だけ。
         let mut want: Vec<(String, Option<&str>)> = Vec::new();
         for op in ["create", "start"] {
             if cfg!(target_os = "macos") {
@@ -5064,7 +5139,7 @@ mod op_log_macos_windows {
                 want.push((group("plugin_backend_open_not_installed"), None));
                 want.push((String::new(), Some(META_TWO)));
             }
-            want.push((group(op), None));
+            want.push((group(op_name(op)), None));
             want.push((String::new(), Some(META)));
         }
         assert_eq!(lines.len(), want.len(), "{text}");
@@ -5170,7 +5245,8 @@ mod op_log_macos_windows {
         let text = std::fs::read_to_string(&log).expect("op log must be written");
         // macOS は入口の計測（#4705）が先に並ぶため、行の先頭で照合する。
         assert!(
-            text.lines().any(|l| l.starts_with(&group("create"))),
+            text.lines()
+                .any(|l| l.starts_with(&group(op_name("create")))),
             "{text}"
         );
         #[cfg(target_os = "macos")]

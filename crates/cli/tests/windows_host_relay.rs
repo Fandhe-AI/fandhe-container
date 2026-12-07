@@ -45,14 +45,20 @@ mod windows {
         let cli = dir.join("fandhe-container.exe");
         std::fs::copy(env!("CARGO_BIN_EXE_fandhe-container"), &cli).expect("copy cli");
 
-        // 補助が無い: 起動せず FAILED_PRECONDITION（5）と固定文言。stdout は空。
-        let out = run(&cli, &["list"], b"");
+        // 補助が無い: 起動せず FAILED_PRECONDITION（5）と固定文言。stdout は空で、状態ルートを作らない（OCI-5・#2428）。
+        let state = dir.join("state");
+        let out = run(
+            &cli,
+            &["--root", state.to_str().expect("utf-8"), "list"],
+            b"",
+        );
         assert_eq!(out.status.code(), Some(5));
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
             "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"windows host helper was not found next to the CLI executable\"}\n"
         );
         assert!(out.stdout.is_empty());
+        assert!(!state.exists(), "state root must not be created on Windows");
         println!("windows_host_relay: missing helper is FAILED_PRECONDITION ok");
 
         std::fs::copy(&exe, dir.join(HELPER)).expect("copy fake helper");
@@ -71,6 +77,20 @@ mod windows {
             "--root\nC:\\a b\nlist\n*\n--bogus\n"
         );
         println!("windows_host_relay: args, stdio and exit code are relayed ok");
+
+        // 以前ホストで断っていた代表例（引数なしの create・image ls）も補助へ渡す。解析はゲスト内の cli が担う。
+        for (args, want) in [
+            (&["create"][..], "create\n"),
+            (&["image", "ls"][..], "image\nls\n"),
+        ] {
+            let out = run(&cli, args, b"");
+            assert_eq!(out.status.code(), Some(42), "{args:?}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join(ARGS_FILE)).expect("args"),
+                want
+            );
+        }
+        println!("windows_host_relay: former host-side rejections are relayed ok");
 
         // `setup` はホストで処理し補助を起動しない。手順を stdout へ出し、自動適用は未実装のため 8（CLI-2・#2452）。
         std::fs::remove_file(dir.join(ARGS_FILE)).expect("rm args");

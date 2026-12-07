@@ -271,8 +271,10 @@ mod vsock {
     use std::os::unix::net::UnixStream;
 
     use super::*;
-    use crate::vm::MIN_OP_TIMEOUT;
     use crate::vsock::{DEFAULT_VSOCK_CONNECT_TIMEOUT, VsockConnectError, VsockPort};
+
+    /// 期限切れの場面の期限。キューが期限内に要求を実行し `ports` に残るよう、負荷時の遅れより長く取る。
+    const HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 
     fn port(raw: u32) -> VsockPort {
         VsockPort::try_new(raw).unwrap()
@@ -318,12 +320,10 @@ mod vsock {
         assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
         h.fake.vsock.lock().unwrap().hold = true;
         assert_eq!(
-            h.driver
-                .connect_vsock(port(5001), MIN_OP_TIMEOUT)
-                .map(|_| ()),
+            h.driver.connect_vsock(port(5001), HOLD_TIMEOUT).map(|_| ()),
             Err(VsockConnectError::Timeout {
                 port: 5001,
-                after: MIN_OP_TIMEOUT,
+                after: HOLD_TIMEOUT,
             })
         );
         let handler = {

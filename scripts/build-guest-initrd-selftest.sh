@@ -5,7 +5,8 @@
 # 疑似 aarch64 静的 ELF の fixture とスタブ cargo だけを使い、ネットワーク・root・secrets・
 # 実 cargo ビルドは使わない。cpio は外部 cpio コマンドに頼らず、本ファイル内の newc パーサで読む。
 # 照合内容: 既定の中身が `init` と `TRAILER!!!` だけであること、--with-runtime の配置（ディレクトリ・
-# 固定パス・launcher を入れない・合計サイズ上限・build-info の追記）、入力の拒否、既存出力の非上書き、期限切れ。
+# 固定パス・launcher を入れない・合計サイズ上限・build-info の追記）、--newuidmap / --newgidmap の配置
+# （mode 04755・/etc の subid 一式）、入力の拒否、既存出力の非上書き、期限切れ。
 # 終了コード: 全件合格で 0、1 件でも失敗すれば 1。
 set -euo pipefail
 
@@ -15,7 +16,7 @@ target="$script_dir/build-guest-initrd.sh"
 for v in GUEST_INITRD_OUTPUT_DIR GUEST_INITRD_INIT GUEST_INITRD_COMPRESS GUEST_INITRD_LINKER \
     GUEST_INITRD_CARGO GUEST_INITRD_UNAME_S GUEST_INITRD_EXPECT_UID GUEST_INITRD_PRIVATE_GROUP \
     GUEST_INITRD_WITH_RUNTIME GUEST_INITRD_CLI GUEST_INITRD_SUPERVISOR GUEST_INITRD_MAX_TOTAL_BYTES \
-    GUEST_INITRD_TEST_SANDBOX; do
+    GUEST_INITRD_TEST_SANDBOX GUEST_INITRD_NEWUIDMAP GUEST_INITRD_NEWGIDMAP; do
     unset "$v"
 done
 
@@ -585,6 +586,103 @@ check "17 exit code" 0 "$rc"
 check "17 default build-info appended lines" "runtime=no
 cpio_bytes=$(wc -c <"$cpio_ref" | tr -d ' ')
 initrd_bytes=$(wc -c <"$cpio_ref" | tr -d ' ')" "$(tail -n +9 "$out/build-info.txt")"
+
+# 18: --newuidmap / --newgidmap（helper を 04755、/etc の subid 一式を 0644 で入れる。#4660・SEC-5・CORE-6）
+um_f="$sb/rt-newuidmap"
+gm_f="$sb/rt-newgidmap"
+{ cat "$good"; printf 'NEWUIDMAP-TAIL'; } >"$um_f"
+{ cat "$good"; printf 'NEWGIDMAP-TAIL-zz'; } >"$gm_f"
+chmod 755 "$um_f" "$gm_f"
+um_size="$(wc -c <"$um_f" | tr -d ' ')"
+gm_size="$(wc -c <"$gm_f" | tr -d ' ')"
+etc_x="$sb/etc-expected"
+mkdir "$etc_x"
+printf 'fandhe:x:1000:\n' >"$etc_x/group"
+printf 'passwd: files\ngroup: files\nsubid: files\n' >"$etc_x/nsswitch.conf"
+printf 'fandhe:x:1000:1000::/nonexistent:/sbin/nologin\n' >"$etc_x/passwd"
+printf '1000:100000:65536\n' >"$etc_x/subgid"
+printf '1000:100000:65536\n' >"$etc_x/subuid"
+# expected-rt.cpio から TRAILER のエントリ（124 バイト）を除いた続きに足す
+{
+    head -c "$(($(wc -c <"$sb/expected-rt.cpio" | tr -d ' ') - 124))" "$sb/expected-rt.cpio"
+    exp_entry 7 000041ed 2 0 usr/bin
+    exp_entry 8 000089ed 1 "$um_size" usr/bin/newuidmap
+    cat "$um_f"
+    exp_pad "$um_size"
+    exp_entry 9 000089ed 1 "$gm_size" usr/bin/newgidmap
+    cat "$gm_f"
+    exp_pad "$gm_size"
+    exp_entry 10 000041ed 2 0 etc
+    ino=11
+    for f in group nsswitch.conf passwd subgid subuid; do
+        fs="$(wc -c <"$etc_x/$f" | tr -d ' ')"
+        exp_entry "$ino" 000081a4 1 "$fs" "etc/$f"
+        cat "$etc_x/$f"
+        exp_pad "$fs"
+        ino=$((ino + 1))
+    done
+    exp_entry 0 00000000 1 0 'TRAILER!!!'
+} >"$sb/expected-subid.cpio"
+newout
+run "$target" --with-runtime --init "$good" --cli "$cli_f" --supervisor "$sup_f" --newuidmap "$um_f" --newgidmap "$gm_f" --compress none --output-dir "$out"
+check "18 exit code" 0 "$rc"
+entries="$(list_newc "$out/initrd.cpio" | grep -v '^ok' | tail -n 10 || true)"
+check "18 helpers are setuid root and etc files are 0644 root" "usr/bin 000041ed 00000000 00000000 0
+usr/bin/newuidmap 000089ed 00000000 00000000 $um_size
+usr/bin/newgidmap 000089ed 00000000 00000000 $gm_size
+etc 000041ed 00000000 00000000 0
+etc/group 000081a4 00000000 00000000 15
+etc/nsswitch.conf 000081a4 00000000 00000000 40
+etc/passwd 000081a4 00000000 00000000 47
+etc/subgid 000081a4 00000000 00000000 18
+etc/subuid 000081a4 00000000 00000000 18
+TRAILER!!! 00000000 00000000 00000000 0" "$entries"
+if cmp -s "$sb/expected-subid.cpio" "$out/initrd.cpio"; then ok "18 archive equals the independently built bytes"; else ng "18 archive differs from the expected bytes"; fi
+check "18 build-info appended subid lines" "newuidmap_path=/usr/bin/newuidmap
+newuidmap_sha256=$(sha_of "$um_f")
+newgidmap_path=/usr/bin/newgidmap
+newgidmap_sha256=$(sha_of "$gm_f")
+subid_range=1000:100000:65536" "$(tail -n 5 "$out/build-info.txt")"
+if grep -q "newuidmap sha256=$(sha_of "$um_f") bytes=$um_size" "$sb/o.err"; then ok "18 stderr reports newuidmap"; else ng "18 stderr lacks newuidmap"; fi
+# 引数の誤り（片方だけ・--with-runtime なし・制御文字）は出力を作らない
+subid_bad() { # $1=名前 以降=引数
+    local name="$1"
+    shift
+    newout
+    run "$target" --output-dir "$out" "$@"
+    check "18 $name exit code" 2 "$rc"
+    check "18 $name error code" bad-argument "$(errcode)"
+    if [ ! -e "$out" ]; then ok "18 $name leaves no output"; else ng "18 $name left an output"; fi
+}
+subid_bad uidmap-only --with-runtime --init "$good" --cli "$cli_f" --supervisor "$sup_f" --newuidmap "$um_f"
+subid_bad gidmap-only --with-runtime --init "$good" --cli "$cli_f" --supervisor "$sup_f" --newgidmap "$gm_f"
+subid_bad without-runtime --init "$good" --newuidmap "$um_f" --newgidmap "$gm_f"
+subid_bad control-char --with-runtime --init "$good" --cli "$cli_f" --supervisor "$sup_f" --newuidmap "$um_f$(printf '\001')" --newgidmap "$gm_f"
+# helper の入力も init・cli と同じ検査を受け、ラベルがメッセージに入る
+newout
+run "$target" --with-runtime --init "$good" --cli "$cli_f" --supervisor "$sup_f" --newuidmap "$sb/init-x86" --newgidmap "$gm_f" --output-dir "$out"
+check "18 x86 newuidmap exit code" 2 "$rc"
+check "18 x86 newuidmap error code" wrong-arch "$(errcode)"
+if grep -q newuidmap "$sb/o.err"; then ok "18 message names newuidmap"; else ng "18 message lacks newuidmap"; fi
+newout
+run "$target" --with-runtime --init "$good" --cli "$cli_f" --supervisor "$sup_f" --newuidmap "$um_f" --newgidmap "$sb/elf-interp" --output-dir "$out"
+check "18 dynamic newgidmap error code" not-static "$(errcode)"
+if grep -q newgidmap "$sb/o.err"; then ok "18 message names newgidmap"; else ng "18 message lacks newgidmap"; fi
+# 合計サイズの上限は helper も数える
+total18=$((good_size + cli_size + sup_size + um_size + gm_size))
+newout
+run env GUEST_INITRD_MAX_TOTAL_BYTES=$((total18 - 1)) "$target" --with-runtime --init "$good" --cli "$cli_f" --supervisor "$sup_f" --newuidmap "$um_f" --newgidmap "$gm_f" --output-dir "$out"
+check "18 over total error code" bad-input "$(errcode)"
+if grep -qF "total size of the packed binaries ($total18)" "$sb/o.err"; then ok "18 total counts the helpers"; else ng "18 total does not count the helpers"; fi
+newout
+run env GUEST_INITRD_MAX_TOTAL_BYTES=$total18 "$target" --with-runtime --init "$good" --cli "$cli_f" --supervisor "$sup_f" --newuidmap "$um_f" --newgidmap "$gm_f" --output-dir "$out"
+check "18 exact total is accepted" 0 "$rc"
+# 環境変数の入口（Makefile の案内する経路）
+newout
+run env GUEST_INITRD_WITH_RUNTIME=1 GUEST_INITRD_INIT="$good" GUEST_INITRD_CLI="$cli_f" GUEST_INITRD_SUPERVISOR="$sup_f" \
+    GUEST_INITRD_NEWUIDMAP="$um_f" GUEST_INITRD_NEWGIDMAP="$gm_f" GUEST_INITRD_COMPRESS=none "$target" --output-dir "$out"
+check "18 env exit code" 0 "$rc"
+if cmp -s "$sb/expected-subid.cpio" "$out/initrd.cpio"; then ok "18 env archive equals the expected bytes"; else ng "18 env archive differs"; fi
 
 printf 'pass=%s fail=%s\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

@@ -8,7 +8,10 @@
 # リンクで作り（または --cli / --supervisor で渡し）、固定の絶対パス /usr/libexec/fandhe-container/ 配下へ
 # root 所有・0755 で入れる（呼ぶ側は #2273 / #4658）。CLI は current_exe() と同じディレクトリの固定名
 # supervisor を起動するため 2 つは同じディレクトリに置く。特権ランチャー fandhe-container-launcher は
-# 入れない（CLI が隣にあると rootful 扱いでランチャー経由になるため。ゲスト内の要否は #4660）。
+# 入れない（CLI が隣にあると rootful 扱いでランチャー経由になるため）。
+# opt-in の `--newuidmap` / `--newgidmap`（#4660・SEC-5・CORE-6）は、作成済みの静的リンクの shadow の helper を
+# /usr/bin/ へ root 所有・04755（setuid）で入れ、固定の /etc/passwd・group・nsswitch.conf・subuid・subgid
+# （UID 1000 に 100000 から 65536 個）を root 所有・0644 で入れる。core の範囲写像はこの固定パスの helper を使う。
 # 呼び出し元は Makefile の `guest-initrd-build` と自己テスト（scripts/build-guest-initrd-selftest.sh）。
 # CI と `make ci` では実ビルドしない（実機での起動確認は人間が行う。#1628）。
 # 圧縮は guest/kernel/arm64-guest.config の RD_GZIP に合わせ既定 gzip。cpio は外部 cpio コマンドに依らず
@@ -16,14 +19,18 @@
 #
 # 使い方:
 #   build-guest-initrd.sh [--output-dir <dir>] [--init <path>] [--compress gzip|none] [--linker <cmd>]
-#                         [--with-runtime [--cli <path> --supervisor <path>]]
+#                         [--with-runtime [--cli <path> --supervisor <path>]
+#                                         [--newuidmap <path> --newgidmap <path>]]
 #                         [--build-timeout S] [--pack-timeout S]
 #   各引数は同名の環境変数（GUEST_INITRD_OUTPUT_DIR・GUEST_INITRD_INIT・GUEST_INITRD_COMPRESS・
-#   GUEST_INITRD_LINKER・GUEST_INITRD_WITH_RUNTIME=1・GUEST_INITRD_CLI・GUEST_INITRD_SUPERVISOR）でも
+#   GUEST_INITRD_LINKER・GUEST_INITRD_WITH_RUNTIME=1・GUEST_INITRD_CLI・GUEST_INITRD_SUPERVISOR・
+#   GUEST_INITRD_NEWUIDMAP・GUEST_INITRD_NEWGIDMAP）でも
 #   渡せる。CLI の引数が優先。
 #   --with-runtime  cli・supervisor も入れる（既定は /init だけ。cpio のバイト列は不変。
 #                   build-info.txt には runtime=no・cpio_bytes・initrd_bytes の 3 行が末尾に増える）
 #   --cli / --supervisor  作成済みの静的リンク aarch64 を使う（--with-runtime が必要。両方指定か両方省略）
+#   --newuidmap / --newgidmap  作成済みの静的リンク aarch64 の helper と subid 一式を入れる（--with-runtime が
+#                   必要。両方指定か両方省略。ビルドはしない。省略時の cpio のバイト列は不変）
 #   --output-dir    既定: <repo>/target/guest-initrd/aarch64（空または未存在のディレクトリのみ）
 #   --init          作成済みの静的リンク aarch64 の init を使う（ビルドしない）
 #   --compress      gzip（既定。initrd.cpio.gz）または none（initrd.cpio）
@@ -31,7 +38,7 @@
 #   --build-timeout cargo build の上限秒（既定 1800。1〜7200）
 #   --pack-timeout  gzip の上限秒（既定 60。1〜600）
 #
-# サイズ: 入力 1 個 64 MiB、--with-runtime では 3 個の合計 192 MiB が上限。実測は
+# サイズ: 入力 1 個 64 MiB、--with-runtime では helper を含む全入力の合計 192 MiB が上限。実測は
 # docs/design/measurements/guest-initrd-size.md。build-info.txt の末尾に runtime・各 bytes を追記する。
 #
 # 安全性: root・sudo を要求しない。入力は symlink・通常ファイル以外・空・上限（64 MiB）超・
@@ -59,7 +66,8 @@ set -euo pipefail
 usage() {
     cat >&2 <<'USAGE'
 usage: build-guest-initrd.sh [--output-dir <dir>] [--init <path>] [--compress gzip|none] [--linker <cmd>]
-                             [--with-runtime [--cli <path> --supervisor <path>]]
+                             [--with-runtime [--cli <path> --supervisor <path>]
+                                             [--newuidmap <path> --newgidmap <path>]]
                              [--build-timeout S] [--pack-timeout S]
 USAGE
 }
@@ -85,6 +93,8 @@ with_runtime=0
 [ "${GUEST_INITRD_WITH_RUNTIME:-}" != "1" ] || with_runtime=1
 cli_arg="${GUEST_INITRD_CLI:-}"
 sup_arg="${GUEST_INITRD_SUPERVISOR:-}"
+uidmap_arg="${GUEST_INITRD_NEWUIDMAP:-}"
+gidmap_arg="${GUEST_INITRD_NEWGIDMAP:-}"
 
 check_int() {
     if ! int_in_range "$2" "$3" "$4"; then
@@ -107,6 +117,8 @@ while [ $# -gt 0 ]; do
         --with-runtime) with_runtime=1; shift ;;
         --cli) need_value $# "$1"; cli_arg="$2"; shift 2 ;;
         --supervisor) need_value $# "$1"; sup_arg="$2"; shift 2 ;;
+        --newuidmap) need_value $# "$1"; uidmap_arg="$2"; shift 2 ;;
+        --newgidmap) need_value $# "$1"; gidmap_arg="$2"; shift 2 ;;
         --build-timeout) need_value $# "$1"; check_int "$1" "$2" 1 7200; build_timeout="$2"; shift 2 ;;
         --pack-timeout) need_value $# "$1"; check_int "$1" "$2" 1 600; pack_timeout="$2"; shift 2 ;;
         *) err_code bad-argument "unknown argument: $1"; usage; exit 2 ;;
@@ -121,7 +133,7 @@ if ! [[ "$linker" =~ ^[A-Za-z0-9._/+-]+$ ]]; then
     err_code bad-argument "--linker contains characters outside [A-Za-z0-9._/+-]"
     exit 2
 fi
-case "$output_dir$init_arg$cli_arg$sup_arg" in
+case "$output_dir$init_arg$cli_arg$sup_arg$uidmap_arg$gidmap_arg" in
     *[[:cntrl:]]*) err_code bad-argument "paths must not contain control characters"; exit 2 ;;
 esac
 if [ "$with_runtime" -eq 0 ] && { [ -n "$cli_arg" ] || [ -n "$sup_arg" ]; }; then
@@ -131,6 +143,18 @@ fi
 if { [ -n "$cli_arg" ] && [ -z "$sup_arg" ]; } || { [ -z "$cli_arg" ] && [ -n "$sup_arg" ]; }; then
     err_code bad-argument "--cli and --supervisor must be given together"
     exit 2
+fi
+with_subid=0
+if [ -n "$uidmap_arg" ] || [ -n "$gidmap_arg" ]; then
+    if [ "$with_runtime" -eq 0 ]; then
+        err_code bad-argument "--newuidmap and --newgidmap require --with-runtime"
+        exit 2
+    fi
+    if [ -z "$uidmap_arg" ] || [ -z "$gidmap_arg" ]; then
+        err_code bad-argument "--newuidmap and --newgidmap must be given together"
+        exit 2
+    fi
+    with_subid=1
 fi
 
 # --- テスト用の差し替え口（自己テスト専用。サンドボックスの外では拒否する） ---
@@ -431,8 +455,8 @@ if [ -n "$sup_arg" ]; then sup_src="$sup_arg"; else sup_src="$built_dir/fandhe-c
 # （パスの再解決による検査後の差し替えを避ける）。検査は /dev/fd/9 を `find -L` で辿り、fd の指す
 # inode に対して行う。-L のパス検査は早期の分かりやすい拒否のためだけで安全性の根拠にしない。
 # 親ディレクトリが他者に書き換え可能な場合に「どのファイルを開くか」自体を差し替えられる点は
-# 防げないため、--init・--cli・--supervisor には自分の管理下のパスを渡すこと。
-# init・cli・supervisor は同じ関数（stage_input）で検査する。$label はエラー文に入る。
+# 防げないため、--init・--cli・--supervisor・--newuidmap・--newgidmap には自分の管理下のパスを渡すこと。
+# 入力はすべて同じ関数（stage_input）で検査する。$label はエラー文に入る。
 input_timeout=30
 # 上限 +1 バイトまで読んでサイズ超過を検出し、複製は private な work_dir へ書く。以降は複製だけを使う。
 copy_input() { # グローバル: cur_label cur_src cur_copy
@@ -571,17 +595,35 @@ if [ "$with_runtime" -eq 1 ]; then
     stage_input supervisor "$sup_src" "$sup_copy"
     sup_size="$stage_size"
     total_size=$((copy_size + cli_size + sup_size))
-    if [ "$total_size" -gt "$max_total_bytes" ]; then
-        err_code bad-input "total size of init, cli and supervisor ($total_size) is larger than $max_total_bytes bytes"
-        exit 2
-    fi
+fi
+uidmap_copy="$work_dir/newuidmap"
+gidmap_copy="$work_dir/newgidmap"
+uidmap_size=0
+gidmap_size=0
+if [ "$with_subid" -eq 1 ]; then
+    stage_input newuidmap "$uidmap_arg" "$uidmap_copy"
+    uidmap_size="$stage_size"
+    stage_input newgidmap "$gidmap_arg" "$gidmap_copy"
+    gidmap_size="$stage_size"
+    total_size=$((total_size + uidmap_size + gidmap_size))
+fi
+if [ "$with_runtime" -eq 1 ] && [ "$total_size" -gt "$max_total_bytes" ]; then
+    err_code bad-input "total size of the packed binaries ($total_size) is larger than $max_total_bytes bytes"
+    exit 2
 fi
 
 # --- newc 形式の cpio を書く ---
 # 既定: `init` と TRAILER!!! の 2 エントリだけ。--with-runtime: 親ディレクトリ → ファイルの順で
 # usr/libexec/fandhe-container/ 配下に cli・supervisor を足す（カーネルの initramfs 展開は親の
 # エントリが無いファイルを落とすため、ディレクトリを先に置く）。所有者は root・mode 0755。
+# --newuidmap: さらに usr/bin/ に helper（04755）、etc/ に固定の 5 ファイル（0644）を足す。
 guest_runtime_dir="usr/libexec/fandhe-container"
+# ゲストの非特権ユーザー（#4658 の UID・GID 1000）と、その subordinate 範囲。subuid は数値の行で書く。
+# supervisor は数値で照合し、shadow は名前で見つからなければ passwd の uid と数値の行を照合する。
+# nsswitch.conf の subid: files は supervisor の id_model の判定と shadow の nss.c に合わせる。
+subid_owner=1000
+subid_start=100000
+subid_count=65536
 pad4() {
     local n=$((($1 + 3) / 4 * 4 - $1))
     while [ "$n" -gt 0 ]; do
@@ -599,14 +641,23 @@ newc_dir() { # $1=ino $2=name
     printf '%s\0' "$2"
     pad4 $((110 + ${#2} + 1))
 }
-newc_file() { # $1=ino $2=name $3=本体ファイル $4=サイズ
-    newc_header "$1" $((8#100755)) "$4" $((${#2} + 1)) 1
+newc_file() { # $1=ino $2=name $3=本体ファイル $4=サイズ [$5=mode。既定 0100755]
+    newc_header "$1" "${5:-$((8#100755))}" "$4" $((${#2} + 1)) 1
     printf '%s\0' "$2"
     pad4 $((110 + ${#2} + 1))
     cat "$3"
     pad4 "$4"
 }
 cpio_file="$work_dir/initrd.cpio"
+etc_dir="$work_dir/etc"
+if [ "$with_subid" -eq 1 ]; then
+    mkdir "$etc_dir"
+    printf 'fandhe:x:%s:%s::/nonexistent:/sbin/nologin\n' "$subid_owner" "$subid_owner" >"$etc_dir/passwd"
+    printf 'fandhe:x:%s:\n' "$subid_owner" >"$etc_dir/group"
+    printf 'passwd: files\ngroup: files\nsubid: files\n' >"$etc_dir/nsswitch.conf"
+    printf '%s:%s:%s\n' "$subid_owner" "$subid_start" "$subid_count" >"$etc_dir/subuid"
+    cp "$etc_dir/subuid" "$etc_dir/subgid"
+fi
 {
     newc_file 1 init "$init_copy" "$copy_size"
     if [ "$with_runtime" -eq 1 ]; then
@@ -615,6 +666,17 @@ cpio_file="$work_dir/initrd.cpio"
         newc_dir 4 "$guest_runtime_dir"
         newc_file 5 "$guest_runtime_dir/fandhe-container" "$cli_copy" "$cli_size"
         newc_file 6 "$guest_runtime_dir/fandhe-container-supervisor" "$sup_copy" "$sup_size"
+    fi
+    if [ "$with_subid" -eq 1 ]; then
+        newc_dir 7 usr/bin
+        newc_file 8 usr/bin/newuidmap "$uidmap_copy" "$uidmap_size" $((8#104755))
+        newc_file 9 usr/bin/newgidmap "$gidmap_copy" "$gidmap_size" $((8#104755))
+        newc_dir 10 etc
+        ino=11
+        for f in group nsswitch.conf passwd subgid subuid; do
+            newc_file "$ino" "etc/$f" "$etc_dir/$f" "$(wc -c <"$etc_dir/$f" | tr -d ' ')" $((8#100644))
+            ino=$((ino + 1))
+        done
     fi
     newc_header 0 0 0 11 1
     printf 'TRAILER!!!\0'
@@ -647,6 +709,12 @@ if [ "$with_runtime" -eq 1 ]; then
     cli_sha="$($sha_cmd "$cli_copy" | awk '{print $1}')"
     sup_sha="$($sha_cmd "$sup_copy" | awk '{print $1}')"
 fi
+uidmap_sha=""
+gidmap_sha=""
+if [ "$with_subid" -eq 1 ]; then
+    uidmap_sha="$($sha_cmd "$uidmap_copy" | awk '{print $1}')"
+    gidmap_sha="$($sha_cmd "$gidmap_copy" | awk '{print $1}')"
+fi
 rustc_line="unknown"
 if command -v rustc >/dev/null 2>&1; then
     rustc_line="$(rustc -V 2>/dev/null | head -n 1 || true)"
@@ -678,6 +746,13 @@ write_info() {
         printf 'supervisor_bytes=%s\n' "$sup_size"
         # 作成済みバイナリ（--cli / --supervisor）の feature は不明なため推測しない。
         if [ -n "$cli_arg" ]; then printf 'features=unknown\n'; else printf 'features=default\n'; fi
+    fi
+    if [ "$with_subid" -eq 1 ]; then
+        printf 'newuidmap_path=/usr/bin/newuidmap\n'
+        printf 'newuidmap_sha256=%s\n' "$uidmap_sha"
+        printf 'newgidmap_path=/usr/bin/newgidmap\n'
+        printf 'newgidmap_sha256=%s\n' "$gidmap_sha"
+        printf 'subid_range=%s:%s:%s\n' "$subid_owner" "$subid_start" "$subid_count"
     fi
 }
 # 一時ファイルは mktemp（O_EXCL・推測できない名前）で排他的に作る。固定名だと、空確認から書き込みまでに
@@ -729,6 +804,10 @@ info_msg "init sha256=$init_sha bytes=$copy_size"
 if [ "$with_runtime" -eq 1 ]; then
     info_msg "cli sha256=$cli_sha bytes=$cli_size"
     info_msg "supervisor sha256=$sup_sha bytes=$sup_size"
+fi
+if [ "$with_subid" -eq 1 ]; then
+    info_msg "newuidmap sha256=$uidmap_sha bytes=$uidmap_size"
+    info_msg "newgidmap sha256=$gidmap_sha bytes=$gidmap_size"
 fi
 info_msg "initrd sha256=$initrd_sha bytes=$initrd_bytes (cpio $cpio_bytes)"
 printf '%s\n' "$output_dir/$final_name"

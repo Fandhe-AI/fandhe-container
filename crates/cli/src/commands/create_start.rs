@@ -1088,8 +1088,13 @@ fn launch_supervisor(
     use fandhe_container_core::state_store::StateRoot;
     let root = StateRoot::resolve(global.root.clone())
         .map_err(|e| OciRuntimeError::from_trait_error(LifecycleOp::Start, e))?;
-    super::supervisor_start::start_via_supervisor(root.path(), req.id(), audit_policy)
-        .map(|_pid| ())
+    super::supervisor_start::start_via_supervisor(
+        root.path(),
+        req.id(),
+        audit_policy,
+        global.guest_cgroup,
+    )
+    .map(|_pid| ())
 }
 
 /// 非 Linux は `production_runtime` が状態ストアを開く段階（plugin 解決）で必ず失敗するため到達しない。
@@ -1788,6 +1793,7 @@ mod tests {
             root: Some(std::env::temp_dir().join("fc-cli-state-root")),
             plugin_path_search: false,
             pasta: None,
+            guest_cgroup: false,
         }
     }
 

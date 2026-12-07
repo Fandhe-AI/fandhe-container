@@ -309,6 +309,9 @@ pub struct StartArgs {
     /// pid ns を固定する（記録 pid からの `pidfd_open` へは縮退しない）。**特権ランチャー経由では `Unimplemented` で拒否する**。
     /// plugin-cri 専用。
     pub pid_target: Option<ContainerId>,
+    /// ゲスト向けモード（`--guest-cgroup`。値なし。MAC-4・CORE-3）。真なら入口が launch の前に自分を
+    /// `/sys/fs/cgroup/fandhe/containers/fc-<id>` へ移す。macOS のゲスト内 CLI だけが付け、既定は偽。
+    pub guest_cgroup: bool,
     /// 起動するコンテナの ID。
     pub id: ContainerId,
 }
@@ -369,8 +372,14 @@ impl StartArgs {
         let mut pod_shm: Option<String> = None;
         let mut pid_target: Option<String> = None;
         let mut id: Option<String> = None;
+        let mut guest_cgroup = false;
         while let Some(tok) = it.next() {
             match tok.as_str() {
+                "--guest-cgroup" => {
+                    if std::mem::replace(&mut guest_cgroup, true) {
+                        return Err(invalid("option given more than once"));
+                    }
+                }
                 "--root" | "--restart" | "--audit-policy" | "--cri-log-path" | "--stdin"
                 | "--pod-shm" | "--pid-target" => {
                     let value = it
@@ -428,6 +437,7 @@ impl StartArgs {
             stdin,
             pod_shm,
             pid_target,
+            guest_cgroup,
             id,
         })
     }
@@ -811,6 +821,41 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(all.stdin, Some(StdinOption::Once));
+    }
+
+    /// MAC-4・CORE-3: `--guest-cgroup` が無ければ偽（通常のホストで誤って有効にならない）。付ければ真で、
+    /// 重複・値つきの形は拒否する。
+    #[test]
+    fn mac4_4659_parse_guest_cgroup() {
+        let off = StartArgs::parse(os(&["start", "--root", ROOT, "c1"])).unwrap();
+        assert!(!off.guest_cgroup);
+        let on = StartArgs::parse(os(&["start", "--guest-cgroup", "--root", ROOT, "c1"])).unwrap();
+        assert!(on.guest_cgroup);
+        assert_eq!(on.id.as_str(), "c1");
+        let dup = StartArgs::parse(os(&[
+            "start",
+            "--guest-cgroup",
+            "--guest-cgroup",
+            "--root",
+            ROOT,
+            "c1",
+        ]))
+        .unwrap_err();
+        assert_eq!(dup.message(), "option given more than once");
+        // 値は取らない。後ろの語は位置引数（ID）として数えられ、2 個目の ID で拒否される。
+        let valued = StartArgs::parse(os(&[
+            "start",
+            "--guest-cgroup",
+            "yes",
+            "--root",
+            ROOT,
+            "c1",
+        ]))
+        .unwrap_err();
+        assert_eq!(valued.message(), "exactly one container id is required");
+        let eq =
+            StartArgs::parse(os(&["start", "--guest-cgroup=1", "--root", ROOT, "c1"])).unwrap_err();
+        assert_eq!(eq.message(), "unknown option");
     }
 
     /// CRI-2・CORE-3・SEC-1・SEC-5: `--pid-target <コンテナ ID>` の受理（具体値）・不正値・重複・値の欠落、

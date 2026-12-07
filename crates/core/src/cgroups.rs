@@ -83,6 +83,7 @@ pub use start_chain::{
 };
 mod exec_join;
 mod exec_kill;
+mod guest_scope;
 mod recorded_scope;
 mod test_root;
 pub(crate) use exec_join::{
@@ -95,6 +96,10 @@ pub(crate) use exec_kill::{
     ExecChildCgroupFds, ExecChildPresence, ExecChildRemoval, ExecChildSweep, SweepMode,
     exec_child_presence_at, remove_exec_child_cgroup_at, sweep_exec_children_at,
     validate_exec_child_name,
+};
+pub use guest_scope::{
+    GUEST_CLI_CGROUP, GuestCliPlacement, enter_guest_container_scope, guest_cli_placement,
+    guest_container_scope, reclaim_unrecorded_guest_container_scope, remove_guest_container_scope,
 };
 pub use recorded_scope::{
     RecordedCgroupKill, RecordedCgroupScope, RecordedKillAll, ensure_no_process_in_recorded,

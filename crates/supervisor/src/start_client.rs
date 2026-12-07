@@ -216,6 +216,8 @@ pub struct StartOptions<'a> {
     pub pod_shm: Option<&'a PodShmSource>,
     /// pid namespace の TARGET（`--pid-target <コンテナ ID>`。plugin-cri だけが指定する。CRI-2・CORE-3・SEC-1・SEC-5）。`None` は argv に載せない。
     pub pid_target: Option<&'a ContainerId>,
+    /// `--guest-cgroup`（MAC-4・CORE-3）。[`start_guest_with_options`] だけが真にする（公開の組み立て口を持たない）。
+    guest_cgroup: bool,
 }
 
 impl<'a> StartOptions<'a> {
@@ -291,6 +293,9 @@ fn configure_common(cmd: &mut Command, root: &Path, opts: &StartOptions<'_>, id:
     if let Some(target) = opts.pid_target {
         cmd.arg("--pid-target").arg(target.as_str());
     }
+    if opts.guest_cgroup {
+        cmd.arg("--guest-cgroup");
+    }
     cmd.arg(id.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -298,6 +303,16 @@ fn configure_common(cmd: &mut Command, root: &Path, opts: &StartOptions<'_>, id:
         .env_clear()
         .env("PATH", SUPERVISOR_PATH_ENV)
         .current_dir("/");
+    // 試験用: 偽の cgroup ツリーを supervisor にも見せる（feature 無効のビルドでは渡さない。MAC-4・CORE-3）。
+    #[cfg(feature = "cgroup-root-test-support")]
+    for name in [
+        "FANDHE_CONTAINER_TEST_CGROUP_ROOT",
+        "FANDHE_CONTAINER_TEST_CGROUP_SELF",
+    ] {
+        if let Some(v) = std::env::var_os(name) {
+            cmd.env(name, v);
+        }
+    }
 }
 
 /// 直接経路（rootless）の設定: [`configure_common`] に `process_group(0)` を足す。
@@ -798,6 +813,150 @@ pub fn start_with_options(
     (result, child)
 }
 
+/// ゲスト向けモード（MAC-4・CORE-3）の起動依存。systemd-run・特権ランチャー・user マネージャを使わない。
+///
+/// macOS のゲスト VM 内の CLI だけが使う（guest-init が CLI を [`fandhe_container_core::cgroups::GUEST_CLI_CGROUP`] へ入れて非特権で起動する）。
+/// 設計は `docs/design/macos-shared-vm.md`「ゲスト内の cgroup 委譲と supervisor の起動」。
+#[derive(Debug, Clone)]
+pub struct GuestSupervisorLaunch {
+    supervisor: PathBuf,
+}
+
+impl GuestSupervisorLaunch {
+    /// `exe` の隣の supervisor を、ゲスト向けの検査で解決する。
+    ///
+    /// - supervisor の実行ファイルが無い: `FAILED_PRECONDITION`
+    /// - rootful: [`SupervisorLaunch::resolve_beside`] と同じ `privilege_gate` で拒否
+    /// - 自分の cgroup が [`fandhe_container_core::cgroups::GUEST_CLI_CGROUP`] でない（通常のホスト・読めない）: `FAILED_PRECONDITION`
+    pub fn resolve_beside(exe: &Path) -> Result<Self, OciRuntimeError> {
+        Self::resolve_with(exe, read_self_status, || {
+            matches!(
+                fandhe_container_core::cgroups::guest_cli_placement(),
+                Ok(fandhe_container_core::cgroups::GuestCliPlacement::GuestCli)
+            )
+        })
+    }
+
+    fn resolve_with(
+        exe: &Path,
+        read_status: impl FnOnce() -> Option<String>,
+        in_guest_cli: impl FnOnce() -> bool,
+    ) -> Result<Self, OciRuntimeError> {
+        let supervisor = supervisor_path_beside(exe)?;
+        if !std::fs::metadata(&supervisor).is_ok_and(|m| m.is_file()) {
+            return Err(start_error(
+                ErrorCode::FailedPrecondition,
+                "supervisor executable is not installed",
+            ));
+        }
+        privilege_gate(read_status().as_deref())?;
+        if !in_guest_cli() {
+            return Err(start_error(
+                ErrorCode::FailedPrecondition,
+                GUEST_MODE_OUTSIDE_GUEST_MESSAGE,
+            ));
+        }
+        Ok(Self { supervisor })
+    }
+}
+
+/// ゲスト向けモードを guest-init の CLI 用 cgroup の外で使ったときの固定文言。
+pub const GUEST_MODE_OUTSIDE_GUEST_MESSAGE: &str =
+    "guest cgroup mode is only available to the cli inside the guest vm";
+
+/// ゲスト向けモードで supervisor を直接 spawn し（`--guest-cgroup` つき）、結果を `within` まで待つ。
+///
+/// supervisor は自分をコンテナごとのスコープの退避リーフへ移してから cgroup を準備する（`start_entry`）。
+/// 戻りの扱いは [`start_with`] と同じ。
+/// 失敗では supervisor の終了を待ち、配置の記録前に残したスコープを回収する。回収できなければ元の失敗の
+/// `code` のまま、`message` の後ろに `; cleanup also failed: <固定文言>` を足して残ったことを返す。
+pub fn start_guest_with_options(
+    launch: &GuestSupervisorLaunch,
+    root: &Path,
+    opts: &StartOptions<'_>,
+    id: &ContainerId,
+    within: Duration,
+) -> (Result<NonZeroU32, OciRuntimeError>, Option<Child>) {
+    let (result, child, _) = launch_and_receive_ex(guest_command(launch, root, opts, id), within);
+    reclaim_after_failed_guest_start(result, child, GUEST_SCOPE_RECLAIM_WAIT, || {
+        fandhe_container_core::cgroups::reclaim_unrecorded_guest_container_scope(
+            id,
+            GUEST_SCOPE_RECLAIM_WAIT,
+        )
+        .map(|_| ())
+        .map_err(|e| e.message().to_owned())
+    })
+}
+
+/// 失敗した起動の supervisor の終了と、スコープの `fc-runtime` が空になるのを待つ上限（REPAIR-5）。
+const GUEST_SCOPE_RECLAIM_WAIT: Duration = Duration::from_secs(5);
+
+/// supervisor が期限内に終わらず、スコープを回収しなかったときの固定文言。
+const GUEST_SCOPE_KEPT_RUNNING: &str = "guest container scope kept: supervisor has not exited";
+
+/// 起動が失敗したら、supervisor が `wait` 内に終わったときだけ `reclaim` を呼ぶ（MAC-4・CORE-3）。
+///
+/// - 成功: 何もしない（supervisor は CLI より長く生きる）
+/// - 期限内に終わらない: 回収しない（遅れて配置を記録しうるため）。スコープが残ったことを元の失敗へ足す
+/// - `reclaim` の失敗（期限切れ・rmdir の失敗）: その固定文言を元の失敗へ足す。`code` は元の失敗のまま
+fn reclaim_after_failed_guest_start(
+    result: Result<NonZeroU32, OciRuntimeError>,
+    mut child: Option<Child>,
+    wait: Duration,
+    reclaim: impl FnOnce() -> Result<(), String>,
+) -> (Result<NonZeroU32, OciRuntimeError>, Option<Child>) {
+    let Err(e) = result else {
+        return (result, child);
+    };
+    let kept = if child.as_mut().is_some_and(|c| exited_within(c, wait)) {
+        reclaim().err()
+    } else {
+        Some(GUEST_SCOPE_KEPT_RUNNING.to_owned())
+    };
+    let e = match kept {
+        Some(kept) => OciRuntimeError::new(
+            e.op(),
+            e.code(),
+            format!("{}; cleanup also failed: {kept}", e.message()),
+        ),
+        None => e,
+    };
+    (Err(e), child)
+}
+
+/// `child` が `limit` 内に終わったか（回収済みも真）。
+fn exited_within(child: &mut Child, limit: Duration) -> bool {
+    let end = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20).min(end - now));
+    }
+}
+
+/// [`start_guest_with_options`] の command（直接経路の [`configure`] に `--guest-cgroup` を足したもの）。
+fn guest_command(
+    launch: &GuestSupervisorLaunch,
+    root: &Path,
+    opts: &StartOptions<'_>,
+    id: &ContainerId,
+) -> Command {
+    let opts = StartOptions {
+        guest_cgroup: true,
+        ..*opts
+    };
+    let mut cmd = Command::new(&launch.supervisor);
+    configure(&mut cmd, root, &opts, id);
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,6 +1282,173 @@ mod tests {
             [("PATH".to_string(), Some(SUPERVISOR_PATH_ENV.to_string()))]
         );
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
+    }
+
+    /// MAC-4・CORE-3: 既定の options は `--guest-cgroup` を載せず（通常の経路で誤って有効にならない）、ゲスト向けの
+    /// command だけが ID の直前に載せる。ゲスト向けは systemd-run を介さず supervisor を直接起動する。
+    #[test]
+    fn mac4_4659_guest_flag_only_on_the_guest_command() {
+        let id = ContainerId::new("c1").expect("id");
+        let args_of = |cmd: &Command| -> Vec<String> {
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let opts = StartOptions::new().with_audit_policy(Some(AuditCoveragePolicy::Strict));
+        let mut plain = Command::new("/bin/true");
+        configure(&mut plain, Path::new("/r"), &opts, &id);
+        assert_eq!(
+            args_of(&plain),
+            ["start", "--root", "/r", "--audit-policy", "strict", "c1"]
+        );
+        let scoped = scoped_command(
+            Path::new("/usr/bin/systemd-run"),
+            None,
+            Path::new("/x/fandhe-container-supervisor"),
+            Path::new("/r"),
+            &opts,
+            &id,
+            OsStr::new("/run/user/1000"),
+        );
+        assert!(!args_of(&scoped).iter().any(|a| a == "--guest-cgroup"));
+        let launch = GuestSupervisorLaunch {
+            supervisor: PathBuf::from("/x/fandhe-container-supervisor"),
+        };
+        let guest = guest_command(&launch, Path::new("/r"), &opts, &id);
+        assert_eq!(guest.get_program(), "/x/fandhe-container-supervisor");
+        assert_eq!(
+            args_of(&guest),
+            [
+                "start",
+                "--root",
+                "/r",
+                "--audit-policy",
+                "strict",
+                "--guest-cgroup",
+                "c1"
+            ]
+        );
+        assert_eq!(guest.get_current_dir(), Some(Path::new("/")));
+    }
+
+    /// MAC-4・CORE-3・SEC-5: ゲスト向けの解決は、supervisor の実在・rootful の拒否・CLI 用 cgroup の確認を通る。
+    /// 通常のホスト（CLI 用 cgroup の外）では固定文言の FAILED_PRECONDITION で止まる。
+    #[test]
+    fn mac4_4659_guest_resolve_rejects_outside_the_guest() {
+        let dir = TmpDir::new("guest-resolve");
+        let exe = dir.0.join("fandhe-container");
+        let rootless = || Some(status_with_uid("1000\t1000\t1000\t1000"));
+        let missing = GuestSupervisorLaunch::resolve_with(&exe, rootless, || true)
+            .expect_err("no supervisor");
+        assert_eq!(missing.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(missing.message(), "supervisor executable is not installed");
+        std::fs::write(dir.0.join(SUPERVISOR_FILE_NAME), b"").expect("supervisor");
+        let outside = GuestSupervisorLaunch::resolve_with(&exe, rootless, || false)
+            .expect_err("outside the guest");
+        assert_eq!(outside.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(outside.message(), GUEST_MODE_OUTSIDE_GUEST_MESSAGE);
+        let rootful = GuestSupervisorLaunch::resolve_with(
+            &exe,
+            || Some(status_with_uid("0\t0\t0\t0")),
+            || panic!("the cgroup must not be checked for a rootful caller"),
+        )
+        .expect_err("rootful");
+        assert_eq!(rootful.code(), ErrorCode::PermissionDenied);
+        let ok = GuestSupervisorLaunch::resolve_with(&exe, rootless, || true).expect("guest");
+        assert_eq!(ok.supervisor, dir.0.join(SUPERVISOR_FILE_NAME));
+    }
+
+    /// MAC-4・CORE-3: 失敗した起動は supervisor の終了後にスコープを回収し、成功では回収しない。回収の失敗と、
+    /// 終わらない子でスコープを残したことは、元の失敗の code のまま message に足して返す。
+    #[test]
+    fn mac4_4659_failed_guest_start_reclaims_the_scope() {
+        let failed = || {
+            Err(start_error(
+                ErrorCode::FailedPrecondition,
+                "audit sink is unavailable",
+            ))
+        };
+        let run = |result, child: Child, wait, reclaimed: Result<(), String>| {
+            let mut called = false;
+            let (r, c) = reclaim_after_failed_guest_start(result, Some(child), wait, || {
+                called = true;
+                reclaimed
+            });
+            if let Some(mut c) = c {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            (r.map_err(|e| (e.code(), e.message().to_owned())), called)
+        };
+        let exits = || {
+            Command::new("/bin/sh")
+                .args(["-c", "exit 1"])
+                .spawn()
+                .unwrap()
+        };
+        let stays = || {
+            Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .spawn()
+                .unwrap()
+        };
+        let long = Duration::from_secs(10);
+        let original = (
+            ErrorCode::FailedPrecondition,
+            "audit sink is unavailable".to_owned(),
+        );
+        assert_eq!(
+            run(failed(), exits(), long, Ok(())),
+            (Err(original.clone()), true)
+        );
+        let pid = NonZeroU32::new(1).unwrap();
+        assert_eq!(run(Ok(pid), exits(), long, Ok(())), (Ok(pid), false));
+        assert_eq!(
+            run(
+                failed(),
+                exits(),
+                long,
+                Err("guest container scope kept: supervisor has not exited".to_owned())
+            ),
+            (
+                Err((
+                    ErrorCode::FailedPrecondition,
+                    "audit sink is unavailable; cleanup also failed: \
+                     guest container scope kept: supervisor has not exited"
+                        .to_owned()
+                )),
+                true
+            )
+        );
+        assert_eq!(
+            run(
+                failed(),
+                exits(),
+                long,
+                Err("failed to remove the guest container scope".to_owned())
+            ),
+            (
+                Err((
+                    ErrorCode::FailedPrecondition,
+                    "audit sink is unavailable; cleanup also failed: \
+                     failed to remove the guest container scope"
+                        .to_owned()
+                )),
+                true
+            )
+        );
+        assert_eq!(
+            run(failed(), stays(), Duration::ZERO, Ok(())),
+            (
+                Err((
+                    ErrorCode::FailedPrecondition,
+                    "audit sink is unavailable; cleanup also failed: \
+                     guest container scope kept: supervisor has not exited"
+                        .to_owned()
+                )),
+                false
+            )
+        );
     }
 
     /// 擬似の `/proc/self/status`（uid の 4 つ組だけ可変）。

@@ -2574,6 +2574,8 @@ mod linux {
         rejection_audit: Option<Arc<dyn AuditSink>>,
         /// 退避で一緒に移す同伴プロセスの PID（監査 helper。`DelegatedCgroup::with_companions`）。
         companions: Vec<u32>,
+        /// 自プロセスが既にスコープの退避リーフにいる（ゲスト向けモード。`with_pre_evacuated`。MAC-4・CORE-3）。
+        pre_evacuated: bool,
         /// seccomp の通知に応答するハブ（`with_seccomp_hub`。持つときだけ start の launcher が USER_NOTIF 版になる。#2025）。
         seccomp: Option<Arc<SeccompNotifyHub>>,
         /// 監査の網羅を満たせない環境への方針（`with_audit_policy`。既定 `BestEffort`。SEC-4・#2027）。
@@ -2752,6 +2754,7 @@ mod linux {
                 exit_audit: None,
                 rejection_audit: None,
                 companions: Vec::new(),
+                pre_evacuated: false,
                 seccomp: None,
                 audit_policy: AuditCoveragePolicy::default(),
                 container_options: ContainerOptions::default(),
@@ -3031,6 +3034,14 @@ mod linux {
             self.companions = pids;
             self
         }
+
+        /// cgroup の準備を `DelegatedCgroup::detect_pre_evacuated` で行う（自プロセスが `<scope>/fc-runtime` にいる
+        /// ゲスト向けモード。`enter_guest_container_scope` と対。MAC-4・CORE-3）。
+        #[must_use]
+        pub fn with_pre_evacuated(mut self, yes: bool) -> Self {
+            self.pre_evacuated = yes;
+            self
+        }
     }
 
     /// `--stdin` の指定を core の起動オプションへ反映する（指定があれば `Pipe`、無ければそのまま）。
@@ -3068,6 +3079,16 @@ mod linux {
             TraitError::new(
                 e.code(),
                 "pod shm is not supported with elevated capabilities",
+            )
+        })
+    }
+
+    /// `--guest-cgroup` を、effective / permitted の capability を持つ supervisor では `Unimplemented` で拒否する（MAC-4・SUP-14）。
+    fn deny_guest_cgroup_with_elevated_capabilities(status: &str) -> Result<(), TraitError> {
+        crate::logs::cri::deny_elevated_capabilities(status).map_err(|e| {
+            TraitError::new(
+                e.code(),
+                "guest cgroup mode is not supported with elevated capabilities",
             )
         })
     }
@@ -3183,7 +3204,12 @@ mod linux {
                 CgroupStep::ResumeScope => TraitError::new(e.code, e.message),
                 _ => TraitError::new(e.code, "failed to prepare the container cgroup"),
             };
-            let delegated = DelegatedCgroup::detect()
+            let detected = if self.pre_evacuated {
+                DelegatedCgroup::detect_pre_evacuated()
+            } else {
+                DelegatedCgroup::detect()
+            };
+            let delegated = detected
                 .map_err(to_trait)?
                 .with_companions(&self.companions);
             // 手順 5 の時点の config から `linux.resources` を読み、cgroup v2 の型の計画にする（#2019）。
@@ -4066,6 +4092,19 @@ mod linux {
                 )),
             );
         }
+        // 2a: ゲスト向けモードはコンテナごとのスコープ `containers/fc-<id>` の退避リーフへ自分を移す（MAC-4・CORE-3）。
+        // 監査の helper を fork する前に移り、helper も同じスコープで生まれて cgroup の準備の同伴になる。
+        // 特権ランチャー経由（capability あり）では受けない（ゲストに launcher は無い）。
+        if args.guest_cgroup
+            && let Err(e) = read_self_status()
+                .and_then(|s| deny_guest_cgroup_with_elevated_capabilities(&s))
+                .and_then(|()| {
+                    fandhe_container_core::cgroups::enter_guest_container_scope(&args.id)
+                        .map_err(|e| TraitError::new(e.code, e.message))
+                })
+        {
+            return fail(&mut out, op_err(e));
+        }
         let timeouts = StartTimeouts::default();
         let store = match crate::state::open_default_store(Some(args.root.clone())) {
             Ok(s) => s,
@@ -4103,6 +4142,7 @@ mod linux {
         // 触れない。
         let deps = ProductionStartDeps::new(args.root.clone())
             .with_companions(companions)
+            .with_pre_evacuated(args.guest_cgroup)
             .with_audit_policy(args.audit_policy)
             .with_cri_log_path(args.cri_log_path.clone())
             .with_stdin_option(args.stdin)
@@ -4453,6 +4493,29 @@ mod linux {
                 assert_eq!(
                     e.message(),
                     "a pid namespace target is not supported with elevated capabilities"
+                );
+            }
+        }
+
+        /// MAC-4・SUP-14: 特権ランチャー経由の `--guest-cgroup` は `Unimplemented`（固定文言）で拒否する。
+        #[test]
+        fn mac4_4659_guest_cgroup_is_refused_with_elevated_capabilities() {
+            assert!(
+                deny_guest_cgroup_with_elevated_capabilities(
+                    "Name:\tx\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"
+                )
+                .is_ok()
+            );
+            for bad in [
+                "CapPrm:\t0000000000000000\nCapEff:\t0000000000000002\n",
+                "CapPrm:\t0000000000000002\nCapEff:\t0000000000000000\n",
+                "",
+            ] {
+                let e = deny_guest_cgroup_with_elevated_capabilities(bad).expect_err(bad);
+                assert_eq!(e.code(), ErrorCode::Unimplemented, "{bad:?}");
+                assert_eq!(
+                    e.message(),
+                    "guest cgroup mode is not supported with elevated capabilities"
                 );
             }
         }

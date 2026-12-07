@@ -3134,6 +3134,42 @@ jobs:
             --forbid 'start_recover_real: x86_64/aarch64 only' \
             --summary
 
+      # guest_scope_real（cli・MAC-4・CORE-3・REPAIR-12・#4659）: ゲスト向けモードの start・delete・起動失敗の回収・
+      # controller 有効後の回復を実 cgroup で通す。supervisor は試験用ルートを読む feature つきで作り直すため、
+      # 同じ bin を使う他の試験の後に置く。委譲スコープの中で直接実行する。
+      - name: guest_scope_real のビルド（実機前提テスト。MAC-4・CORE-3・#4659）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/guest-scope-real-build.json"
+          cargo test -p fandhe-container-cli --test guest_scope_real --no-run --message-format=json > "${json}"
+          cargo build -p fandhe-container-supervisor --bin fandhe-container-supervisor \
+            --features cgroup-root-test-support
+          sel='select(.profile.test == true and .target.name == "guest_scope_real") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::guest_scope_real test binary not uniquely identified" >&2
+            exit 1
+          fi
+          echo "GSR_BIN=${bins}" >> "$GITHUB_ENV"
+
+      - name: guest_scope_real の実行（実機前提テスト・--ignored・委譲スコープ。MAC-4・CORE-3・#4659）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/guest_scope_real.log"
+          USER="$(id -un)" \
+            scripts/run-in-user-scope.sh --name guest_scope_real --deadline 540 --log "${log}" -- \
+              "${GSR_BIN}" --ignored
+          scripts/check-success-lines.sh --name guest_scope_real \
+            --src crates/cli/tests/guest_scope_real.rs \
+            --log "${log}" --select '^guest_scope_real: ok ' --min 4 \
+            --forbid 'PRECONDITION FAILED' --forbid 'not applicable' --forbid 'guest_scope_real: ignored' \
+            --forbid 'guest_scope_real: FAILED' \
+            --summary
+
       # shim_v2_kill_all_real（`crates/plugin-cri/tests/shim_v2_kill_all_real.rs`。CRI-5・CORE-4・REPAIR-5・REPAIR-12・#4055）:
       # 配布する shim の Kill(all=true) が実 cgroup で init 以外（pidns の外から cgroup へ移したホストのプロセスを含む）も
       # 止めることを、all=false の対照つきで照合する。containerd・pull は使わない。新しいジョブ・check-run・sudo・permissions は

@@ -41,6 +41,12 @@ compile_error!(
     "the `start-status-test-support` feature lets the process status read be replaced in the start path and must not be enabled in release builds"
 );
 
+// `cgroup-root-test-support` は cgroup ルートの差し替えの環境変数を spawn する supervisor へ渡す（MAC-4・CORE-3）。
+#[cfg(all(feature = "cgroup-root-test-support", not(debug_assertions)))]
+compile_error!(
+    "the `cgroup-root-test-support` feature passes the test cgroup root to the supervisor and must not be enabled in release builds"
+);
+
 #[cfg(target_os = "linux")]
 pub mod attach_io;
 #[cfg(target_os = "linux")]

@@ -62,13 +62,16 @@ logs-test-support = []
 # 無効のビルドはこの環境変数を読まない。既定のビルドには含めず、リリースビルドで有効にするとコンパイルが止まる
 # （src/lib.rs の `compile_error!`。supervisor 側にも同じ guard がある）。依存は増えない（workspace 内 path 依存の feature の受け渡しのみ）。
 start-status-test-support = ["fandhe-container-supervisor/start-status-test-support"]
+# cgroup-root-test-support: core の同名 feature を有効にし、cgroup ルートと自プロセスの cgroup を環境変数で偽ツリーへ
+# 差し替える（tests/delete_cgroup_fake.rs。CORE-3・OCI-6）。リリースビルドでは core の `compile_error!` が止める。
+cgroup-root-test-support = ["fandhe-container-core/cgroup-root-test-support"]
 
 # 自己参照の dev-dependency（supervisor・core と同じ仕組み。外部クレートの追加ではない）: cli 自身のテストでは
 # `signal-test-support`・`start-test-support`・`logs-test-support` を常に有効にし、試験専用の入口を使う結合試験（signal_forward）が `cargo test --workspace`
 # の既定のテスト集合から外れないようにする。通常のビルド（`cargo build`・リリース成果物）は dev-dependency を
 # 解決しないため、feature は無効のまま。
 [dev-dependencies]
-fandhe-container-cli = { path = ".", features = ["signal-test-support", "start-test-support", "logs-test-support", "start-status-test-support"] }
+fandhe-container-cli = { path = ".", features = ["signal-test-support", "start-test-support", "logs-test-support", "start-status-test-support", "cgroup-root-test-support"] }
 # 実機前提の通し試験（tests/start_stop_delete_real.rs。#2450）のコンテナ内プローブが、core の
 # `exec::exit_on_sigterm_for_test`（SIGTERM で `_exit(43)` するハンドラの登録）を使うための workspace 内 path 依存の
 # feature の受け渡し（外部クレートの追加ではない）。通常のビルドは dev-dependency を解決しないため feature は無効のまま

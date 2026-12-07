@@ -84,6 +84,7 @@ pub use start_chain::{
 mod exec_join;
 mod exec_kill;
 mod recorded_scope;
+mod test_root;
 pub(crate) use exec_join::{
     ExecJoinFds, contains_pid, open_cgroup_by_path, open_cgroup_by_path_if_present,
 };
@@ -738,6 +739,9 @@ fn read_iface(
 
 fn read_self_cgroup() -> Result<CgroupPath, CgroupError> {
     let step = CgroupStep::ReadSelfCgroup;
+    if let Some(text) = test_root::fake_self_cgroup() {
+        return parse_self_cgroup_v2(&text);
+    }
     let file = File::open("/proc/self/cgroup")
         .map_err(|e| io_error(step, "open /proc/self/cgroup", &e))?;
     let text = read_limited(step, OwnedFd::from(file), SELF_CGROUP_LIMIT)?;
@@ -760,8 +764,12 @@ fn dir_identity(
         .map_err(|e| io_error(step, what, &e))
 }
 
+/// 偽のルート（`test_root`）の間は確認を飛ばす。偽ツリーは cgroup2 ではないため。
 fn verify_cgroup2(fd: BorrowedFd<'_>, what: &str) -> Result<(), CgroupError> {
     let step = CgroupStep::VerifyCgroup2;
+    if test_root::fake_root().is_some() {
+        return Ok(());
+    }
     let t = sys::fs_type(fd).map_err(|e| sys_error(step, what, e))?;
     if t != sys::CGROUP2_MAGIC {
         return Err(CgroupError::precondition(
@@ -798,6 +806,12 @@ fn open_cgroup_dir(
 /// 起点。SUP-6・TASK-163.2）が共用する。各要素は `O_NOFOLLOW` で開く。
 fn open_cgroup_root() -> Result<OwnedFd, CgroupError> {
     let open_step = CgroupStep::OpenRoot;
+    if let Some(root) = test_root::fake_root() {
+        let what = root.to_string_lossy().into_owned();
+        let c = CString::new(root.into_encoded_bytes())
+            .map_err(|_| CgroupError::precondition(open_step, "fake cgroup root contains NUL"))?;
+        return sys::open_dir_path_nofollow(None, &c).map_err(|e| sys_error(open_step, &what, e));
+    }
     let mut cur = {
         let slash = cstring(open_step, "/")?;
         sys::open_dir_path_nofollow(None, &slash).map_err(|e| sys_error(open_step, "/", e))?

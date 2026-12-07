@@ -41,11 +41,14 @@ escape-probe = []
 # 最小入口 `exec::spawn_container` / `spawn_container_with_stages` も結合試験専用としてこの feature の下に置く
 # （製品コードの呼び出し元が無いため。REPAIR-3・CORE-2・#2762）。
 exec-test-support = []
+# cgroup v2 ルートと自プロセスの cgroup を環境変数で偽ツリーへ差し替える試験専用の feature（CORE-3・OCI-6・REPAIR-12。
+# 中身は src/cgroups/test_root.rs）。既定では無効で、リリースビルドでは lib.rs の compile_error! で止める。
+cgroup-root-test-support = []
 
 # default-features = false は、`--no-default-features` のテスト時に自己参照経由で default が
 # 統合されて feature 無効構成を検証できなくなるのを防ぐ（既定の `cargo test` では影響しない）。
 [dev-dependencies]
-fandhe-container-core = { path = ".", default-features = false, features = ["escape-probe", "exec-test-support"] }
+fandhe-container-core = { path = ".", default-features = false, features = ["escape-probe", "exec-test-support", "cgroup-root-test-support"] }
 
 # `sys` の自前 FFI 宣言（syscall 番号・番号以外の定数）を libc と照合する試験専用の依存（#1847・#1848・#1318・#1837・MVM-4・REPAIR-12）。
 # 製品の依存には入れない（cargo tree -e normal,build に現れない）。Linux 用の `sys.rs` と macOS 用の `sys/macos.rs`

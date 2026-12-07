@@ -130,6 +130,13 @@ compile_error!(
     "the `exec-test-support` feature exposes test-only exec entry points and must not be enabled in release builds"
 );
 
+// `cgroup-root-test-support` は cgroup ルートの確認（cgroup2・`/proc/self/cgroup`）を環境変数で迂回できるため、
+// リリースビルドでは止める（CORE-3・SEC-1）。
+#[cfg(all(feature = "cgroup-root-test-support", not(debug_assertions)))]
+compile_error!(
+    "the `cgroup-root-test-support` feature redirects the cgroup root to a test tree and must not be enabled in release builds"
+);
+
 pub mod audit_log;
 pub mod capabilities;
 #[cfg(target_os = "linux")]

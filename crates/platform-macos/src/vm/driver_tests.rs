@@ -1,7 +1,7 @@
 //! `Driver` を偽の VM キュー・窓口で通す結合試験（MAC-1・MAC-4・REPAIR-5・REPAIR-12）。
 //!
 //! 偽物は VZ の振る舞いのうち `Driver` が頼る部分（シリアルキュー・`canStart` / `canStop` の拒否・
-//! 完了通知が後からキュー上で届くこと）だけを模す。
+//! 完了通知が後からキュー上で届くこと・vsock の接続の完了が届かない／遅れること）だけを模す。
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,20 @@ struct FakeVm {
     /// 停止要求を受けたらゲストが自ら止まる（delegate の `guestDidStopVirtualMachine:` を模す）。
     core: Arc<Mutex<Core>>,
     queue: Sender<QueueFn>,
+    /// vsock の接続要求の記録（ポート）と、試験が後から届ける完了通知。
+    #[cfg(unix)]
+    vsock: Mutex<FakeVsock>,
+}
+
+/// 偽の vsock デバイスの振る舞い。
+#[cfg(unix)]
+#[derive(Default)]
+struct FakeVsock {
+    ports: Vec<u32>,
+    /// 偽なら socketpair の一端を即座に返し、もう一端を `peers` に残す。真なら完了通知を `held` に溜める。
+    hold: bool,
+    peers: Vec<std::os::unix::net::UnixStream>,
+    held: Vec<super::VsockFn>,
 }
 
 impl FakeVm {
@@ -101,6 +115,18 @@ impl VmOps for FakeOps {
         // 偽物では遅延を省いて投入する（再要求の間隔は試験しない）。
         self.0.queue.send(f).unwrap();
     }
+    #[cfg(unix)]
+    fn vsock_connect(&self, port: u32, handler: super::VsockFn) {
+        let mut v = self.0.vsock.lock().unwrap();
+        v.ports.push(port);
+        if v.hold {
+            v.held.push(handler);
+            return;
+        }
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        v.peers.push(peer);
+        handler(Ok(ours.into()));
+    }
 }
 
 /// 偽のシリアルキュー。1 本のスレッドが投入順に実行する。
@@ -128,6 +154,8 @@ fn harness(timeouts: OpTimeouts) -> Harness {
         held: Mutex::new(Vec::new()),
         core: Arc::clone(&core),
         queue: tx.clone(),
+        #[cfg(unix)]
+        vsock: Mutex::new(FakeVsock::default()),
     });
     let ops = FakeOps(Arc::clone(&fake));
     // 偽 VM が送信端を持つためスレッドは試験プロセスの終了まで残る（VZ のキューも `Vm` より長く生きる）。
@@ -236,3 +264,4 @@ fn mac1_driver_drop_requests_stop() {
     );
     assert_eq!(*h.fake.state.lock().unwrap(), STOPPED);
 }
+

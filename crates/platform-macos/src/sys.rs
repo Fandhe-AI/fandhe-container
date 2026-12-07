@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::os::fd::{IntoRawFd, OwnedFd};
+use std::os::fd::{BorrowedFd, IntoRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -37,12 +37,13 @@ use objc2_virtualization::{
     VZFileHandleSerialPortAttachment, VZLinuxBootLoader, VZSerialPortConfiguration,
     VZSharedDirectory, VZSingleDirectoryShare, VZStorageDeviceConfiguration,
     VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
-    VZVirtioFileSystemDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
+    VZVirtioFileSystemDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
+    VZVirtioSocketDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
     VZVirtualMachineDelegate,
 };
 use std::sync::Arc;
 
-pub(crate) use crate::vm::driver::{OpRejected, RequestStopError};
+pub(crate) use crate::vm::driver::{OpRejected, RequestStopError, VsockFailure};
 
 mod mount;
 mod posix;
@@ -365,6 +366,23 @@ pub(crate) fn serial_port_count(config: &VZVirtualMachineConfiguration) -> usize
     unsafe { config.serialPorts() }.len()
 }
 
+/// virtio-vsock デバイスを 1 つ設定に組み込む（ホストからゲストへの接続口。MAC-4・#2272）。
+pub(crate) fn set_virtio_socket_device(config: &VZVirtualMachineConfiguration) {
+    // SAFETY: `new` は引数なしの生成で、戻りは `Retained` が管理する。配列は VZ が copy する（呼び出し中のみ
+    // 生存すればよい）。要素は有効なデバイス設定。
+    unsafe {
+        let dev = VZVirtioSocketDeviceConfiguration::new();
+        let devices = NSArray::from_retained_slice(&[dev.into_super()]);
+        config.setSocketDevices(&devices);
+    }
+}
+
+/// 設定済みのソケットデバイス数を読み戻す（テスト・診断用）。
+pub(crate) fn socket_device_count(config: &VZVirtualMachineConfiguration) -> usize {
+    // SAFETY: `config` は有効なインスタンスで、getter は副作用のない読み出し。
+    unsafe { config.socketDevices() }.len()
+}
+
 /// VM 専用キューのラベル（固定文字列。入力から組み立てない）。
 const VM_QUEUE_LABEL: &str = "ai.fandhe.container.platform-macos.vm";
 
@@ -609,6 +627,39 @@ impl VmRef<'_> {
         }
     }
 
+    /// 最初の virtio-vsock デバイスでゲストの `port` へ接続し、結果を `handler` へ 1 回だけ渡す（MAC-4・#2272）。
+    ///
+    /// - 成功: 接続の fd を CLOEXEC で複製した `OwnedFd`（元の fd は直後に `close` する）
+    /// - 前提: 期限は呼び出し元が持つ。ゲストが待ち受けていないと VZ は handler を呼ばない（Apple の doc）
+    /// - block は VM への強参照を持たない（呼ばれないまま保持されても VM の解放を妨げない）
+    pub(crate) fn vsock_connect(
+        &self,
+        port: u32,
+        handler: impl FnOnce(Result<OwnedFd, VsockFailure>) + Send + 'static,
+    ) {
+        // SAFETY: `VmRef` は VM キュー上でのみ存在し、getter は副作用のない読み出し。戻りは `Retained` が管理する。
+        let devices = unsafe { self.objs.0.vm.socketDevices() };
+        let Some(device) = devices
+            .to_vec()
+            .into_iter()
+            .find_map(|d| d.downcast::<VZVirtioSocketDevice>().ok())
+        else {
+            handler(Err(VsockFailure::NoDevice));
+            return;
+        };
+        let once = Cell::new(Some(handler));
+        let block = RcBlock::new(
+            move |conn: *mut VZVirtioSocketConnection, err: *mut NSError| {
+                if let Some(handler) = once.take() {
+                    handler(vsock_result(conn, err));
+                }
+            },
+        );
+        // SAFETY: VM キュー上で呼ぶ（デバイスは VM の所有物で、VM と同じキューで操作する契約）。block は VZ が
+        // copy して保持し、完了時に 1 回呼ぶ。ポート番号は任意の u32 を受ける（不正値は NSError で返る）。
+        unsafe { device.connectToPort_completionHandler(port, &block) };
+    }
+
     /// completion handler 用の block を作る。
     ///
     /// block は完了まで VM への強参照（`QueueOwned`）を持ち、`Vm` が先に破棄されても操作中の VM を解放しない。
@@ -633,6 +684,27 @@ impl VmRef<'_> {
             }
         })
     }
+}
+
+/// vsock の completion handler の引数を、所有 fd か失敗へ変換する。
+fn vsock_result(
+    conn: *mut VZVirtioSocketConnection,
+    err: *mut NSError,
+) -> Result<OwnedFd, VsockFailure> {
+    completion_result(err).map_err(VsockFailure::Failed)?;
+    // SAFETY: VZ は nil か、handler 呼び出し中に有効な接続を渡す。借用は本関数内で完結する。
+    let conn = unsafe { conn.as_ref() }.ok_or(VsockFailure::BadDescriptor)?;
+    // SAFETY: `conn` は有効なインスタンスで、getter は副作用のない読み出し。
+    let raw = unsafe { conn.fileDescriptor() };
+    if raw < 0 {
+        return Err(VsockFailure::BadDescriptor);
+    }
+    // SAFETY: `raw` は `conn` が所有する開いた fd で、`conn` は本関数の間は生存する（借用はこの文で終わる）。
+    // 複製は F_DUPFD_CLOEXEC で、以後は複製側だけを Rust が所有する。
+    let owned = unsafe { BorrowedFd::borrow_raw(raw) }.try_clone_to_owned();
+    // SAFETY: `conn` は有効なインスタンス。`close` は元の fd だけを閉じ、複製には影響しない。
+    unsafe { conn.close() };
+    owned.map_err(|_| VsockFailure::BadDescriptor)
 }
 
 /// completion handler の `NSError*`（成功時 nil）を要約結果へ変換する。要約は呼び出し中にコピーする。

@@ -17,6 +17,7 @@
 //! - 協調停止（MAC-4・TASK-191）: `Vm::shutdown`（macOS）がゲストへ `requestStop` を要求し、[`OpTimeouts::graceful_stop`]（既定 30 秒）待つ。
 //!   期限までに止まらない・要求できない・要求が失敗した場合は破壊的な `stop` へ切り替える。段階の決定は OS 非依存の
 //!   `run_graceful_stop`、結果は [`ShutdownOutcome`]。実 VM でのゲスト側（`crates/guest-init` の `shutdown`）への到達は未確認（#1628・#2282）。
+//! - vsock（MAC-4・#2272）: `Vm::connect_vsock`（macOS）がゲストの待ち受けポートへ期限つきで接続する（`crate::vsock`）。
 //! - 未実装（REPAIR-3）: pause / resume / save / restore は範囲外。plugin 境界のエラー写像は TASK-115。
 
 use std::io::Write;
@@ -917,7 +918,7 @@ mod mac {
     use std::time::Duration;
 
     use super::driver::{
-        CompletionFn, Driver, OpRejected, QueueFn, RequestStopError, VmOps, VmQueue,
+        CompletionFn, Driver, OpRejected, QueueFn, RequestStopError, VmOps, VmQueue, VsockFn,
     };
     use super::{
         Core, EVENT_CHANNEL_CAPACITY, LifecycleInput, OpTimeouts, RequestOutcome, ShutdownOutcome,
@@ -928,6 +929,7 @@ mod mac {
     };
     use crate::error::PlatformError;
     use crate::sys::{self, DelegateEvent, HostInitError, VmRef};
+    use crate::vsock::{self, VsockConnectError, VsockPort, VsockStream};
 
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         // 毒化しても状態機械は壊れないため、中身をそのまま使う（コールバック内で panic させない）。
@@ -963,6 +965,9 @@ mod mac {
         }
         fn run_after(&self, delay: Duration, f: QueueFn) {
             VmRef::run_after(self, delay, move |vm| f(vm));
+        }
+        fn vsock_connect(&self, port: u32, handler: VsockFn) {
+            VmRef::vsock_connect(self, port, handler);
         }
     }
 
@@ -1127,6 +1132,24 @@ mod mac {
         /// イベント受信側を取り出す（別スレッドへ渡したい呼び出し元向け。1 回だけ取り出せる）。
         pub fn take_events(&mut self) -> Option<Receiver<VmEvent>> {
             self.events.take()
+        }
+
+        /// ゲストが待ち受ける vsock の `port` へ接続する（MAC-4・TASK-191・#2272）。
+        ///
+        /// - 前提: VM が実行中（そうでなければ `NotRunning`）。VM キュー上から呼ぶと期限まで戻らない
+        /// - 期限: `timeout`（`MIN_OP_TIMEOUT..=MAX_OP_TIMEOUT`。既定は `vsock::DEFAULT_VSOCK_CONNECT_TIMEOUT`）。
+        ///   ゲストが待ち受けていなければ `Timeout`。期限後に届いた接続は閉じる
+        /// - 上限: 完了待ちは `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT` 件まで（超えたら `TooManyInFlight`）
+        /// - 記録（REPAIR-4）: 終了経路ごとに結果と所要時間を構造化ログ 1 行で stderr へ出す（`vsock::connect_log_line`）
+        pub fn connect_vsock(
+            &self,
+            port: VsockPort,
+            timeout: Duration,
+        ) -> Result<VsockStream, VsockConnectError> {
+            let started = std::time::Instant::now();
+            let res = self.driver.connect_vsock(port, timeout);
+            vsock::report_connect(port.get(), res.as_ref().map(|_| ()), started.elapsed());
+            res
         }
     }
 }

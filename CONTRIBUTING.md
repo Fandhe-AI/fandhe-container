@@ -24,7 +24,7 @@ PR フローとレビュー基準は TASK-99（[#654](https://github.com/Fandhe-
 6. CI と AI レビューの結果を待つ。
    - CI の必須チェックは、ruleset に登録された check-run がすべて通ることを条件とします（[ci](./.claude/rules/ci.md)「3 OS CI」）。
    - PR では macOS・Windows のネイティブ実行を行わず、型検査（`cross-target-check`）で代えます。ネイティブ実行は main への push 後に 3 OS で行われます。
-   - AI レビューは `ai-review` ワークフローの codex・antigravity ほかと Cursor Bugbot が行います。
+   - AI レビューは `ai-review` ワークフローの codex・antigravity ほかが行います。
 7. メンテナが承認し、squash merge する。
 
 ### レビュー基準
@@ -34,7 +34,7 @@ PR フローとレビュー基準は TASK-99（[#654](https://github.com/Fandhe-
 - CI の全必須チェックの通過
 - メンテナ（オーナー）1 名の承認
 
-AI レビュー（`ai-review` の codex・antigravity ほかと Cursor Bugbot）は併用します。P0 の指摘は修正するまでマージしません。P1 の指摘も修正するまでマージできません（`ai-review` の gate が落ちます）。スレッドで理由を書いて resolve しても gate は通らず、次の push で判定し直されます。指摘しないと決めたことは、その判断を [AGENTS.md](./AGENTS.md) のオーナー判断として書く PR を先にマージして伝えます。優先度（P0・P1・P2）の定義は [AGENTS.md](./AGENTS.md)「優先度定義」を参照してください。
+AI レビュー（`ai-review` の codex・antigravity ほか）は併用します。P0 の指摘は修正するまでマージしません。P1 の指摘も修正するまでマージできません（`ai-review` の gate が落ちます）。スレッドで理由を書いて resolve しても gate は通らず、次の push で判定し直されます。指摘しないと決めたことは、その判断を [AGENTS.md](./AGENTS.md) のオーナー判断として書く PR を先にマージして伝えます。優先度（P0・P1・P2）の定義は [AGENTS.md](./AGENTS.md)「優先度定義」を参照してください。
 
 レビューで見る観点は [AGENTS.md](./AGENTS.md)「レビュー観点」の観点集が正です。AI レビューも同じ観点集を読みます。AGENTS.md への変更はマージ後の次の PR から効きます。
 

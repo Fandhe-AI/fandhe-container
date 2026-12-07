@@ -31,7 +31,7 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 - `ci-complete`（集約ジョブ）・`bench-regression`・`platform-ci (ubuntu-latest)`・`cross-target-check`
 - `lint-docs / commitlint`・`lint-docs / editorconfig-checker`・`lint-docs / lint-docs-complete`・`lint-docs / markdownlint`・`lint-docs / yamllint`
 - `rust-ci (ubuntu-latest) / cargo clippy`・`... / cargo deny check`・`... / cargo fmt --check`・`... / cargo test`・`... / rust-base-ci-complete`
-- `ai-review / ai-review-gate`（`ai-review.yml` が呼ぶ `ai-review-multi.yml` の集約ジョブ。ruleset では App ID 15368 に束縛）。外部 App の必須チェックは無い（`Cursor Bugbot` は 2026-12-07 に契約を終了し、必須チェックから外した）
+- `ai-review / ai-review-gate`（`ai-review.yml` が呼ぶ `ai-review-multi.yml` の集約ジョブ。ruleset では App ID 15368 に束縛）。外部 App の必須チェックは無い
 
 - ジョブ ID・`name:`・matrix の値を変えると check-run 名が変わる。**改名・追加・削除は ruleset の更新が必要**（リポジトリ設定のためオーナー作業）。旧名が必須のまま残ると新しい check-run が報告されず全 PR がマージ不能になり、新しいジョブが未登録だと implement-issue-tree の自動マージ前ゲート（PR 上の全 check-run が必須チェックに含まれること）で止まる
 - **ai-review の必須は集約ジョブ `ai-review / ai-review-gate`（integration_id 15368）1 本だけ**（オーナー決定 2026-12-06・12-07）。

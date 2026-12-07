@@ -36,9 +36,8 @@ name: CI
 # （登録すると PR が永久に待ちになる）。
 # 件数の範囲に注意: 17 件は本 workflow 分のみで、ruleset の必須チェック全体は
 # 本 workflow 分に本 workflow の外が生成する 1 件を足した 18 件になる。外の 1 件は ai-review.yml が呼ぶ
-# ai-review-multi.yml の集約ジョブ ai-review / ai-review-gate（2026-12-06 に codex の 3 件から置き換え。
-# Cursor Bugbot は 2026-12-07 に契約を終了し、必須チェックから外した）。数え方: 本 workflow 分は
-# PR の `gh pr checks <PR> --json name,workflow` を workflow 名 CI で絞った件数、
+# ai-review-multi.yml の集約ジョブ ai-review / ai-review-gate（2026-12-06 に codex の 3 件から置き換え）。
+# 数え方: 本 workflow 分は PR の `gh pr checks <PR> --json name,workflow` を workflow 名 CI で絞った件数、
 # ruleset 全体は ruleset の required_status_checks の件数
 # ジョブの追加・改名・matrix 変更で check-run 名が変わる場合は ruleset 側も
 # 同時に更新する（リポジトリ設定の変更のためオーナー作業とする）

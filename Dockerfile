@@ -83,7 +83,7 @@ RUN mkdir -p /usr/local/cargo/registry /work/target \
 # merge-base 等。make lint-commits 等が使う）を拒否する。対象パスを明示して
 # `--system`（/etc/gitconfig。dev ユーザーからも参照される）で許可登録する
 # （`*` によるワイルドカード全許可は、コンテナ内の他パスまで無条件に信頼して
-# しまうため avoid する。Bugbot 指摘の是正）。
+# しまうため avoid する。レビュー指摘の是正）。
 RUN git config --system --add safe.directory /work
 
 USER dev

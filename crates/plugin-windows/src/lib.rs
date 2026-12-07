@@ -151,7 +151,7 @@ impl PathArgError {
 /// 戻り値は表の引数の値の位置（`args` の添字）。拒否は [`PathArgError`] で、呼び出し側が
 /// `INVALID_ARGUMENT`（終了コード 2）として出す。
 pub fn check_path_args(args: &[OsString]) -> Result<Vec<usize>, PathArgError> {
-    scan_path_args(args).map(|s| s.1)
+    scan_path_args(args).map(|s| s.found)
 }
 
 /// [`map_path_args`] の結果: ゲストへ渡す引数と、起動役が共有するマウント。
@@ -161,17 +161,22 @@ pub struct PathMapping {
     pub args: Vec<OsString>,
     /// 共有するマウント（表の引数が無ければ空）。
     pub mounts: Vec<SharedMount>,
-    /// 共有の所有者（`create` のコンテナ ID）。`mounts` が空なら `None`。
+    /// 共有の所有者（`create` の状態ルートとコンテナ ID の鍵。[`OwnerId::scoped`]）。`mounts` が空なら `None`。
     pub owner: Option<OwnerId>,
 }
 
 /// パスを取る引数を検証し、ゲストのパスへ置き換える（WIN-1・SEC-1・IO-5・設計 5 節）。
 ///
-/// - 共有名は `create` のコンテナ ID から [`MountName::for_container`] で決める
+/// - 共有名は `create` の所有者の鍵（`--root` とコンテナ ID。[`OwnerId::scoped`]）から [`MountName::for_container`] で決める
 /// - 拒否は [`check_path_args`] と同じに加え、表の引数があるのに ID が無い・形が違うときの
 ///   [`PathArgError::ContainerIdUnmappable`]
 pub fn map_path_args(args: &[OsString]) -> Result<PathMapping, PathArgError> {
-    let (_, at, id_at) = scan_path_args(args)?;
+    let Scan {
+        root,
+        found: at,
+        id_at,
+        ..
+    } = scan_path_args(args)?;
     let mut out = args.to_vec();
     let mut mounts = Vec::new();
     if at.is_empty() {
@@ -195,6 +200,7 @@ pub fn map_path_args(args: &[OsString]) -> Result<PathMapping, PathArgError> {
         .and_then(|v| v.to_str())
         .and_then(|v| HostDir::parse(v).ok())
         .ok_or(PathArgError::HostPathUnmappable)?;
+    let id = OwnerId::scoped(root, &id);
     let mount = SharedMount::new(host, MountName::for_container(&id), false);
     if let Some(slot) = out.get_mut(i) {
         *slot = mount.guest_path().into();
@@ -207,20 +213,42 @@ pub fn map_path_args(args: &[OsString]) -> Result<PathMapping, PathArgError> {
     })
 }
 
-/// `delete` のコンテナ ID（共有の回収の手がかり）。`delete` でない・ID が無い・形が違うときは `None`。
-pub fn delete_owner(args: &[OsString]) -> Option<OwnerId> {
-    let (sub, _, id_at) = scan_path_args(args).ok()?;
-    if sub != Some("delete") {
-        return None;
-    }
-    OwnerId::parse(args.get(id_at?)?.to_str()?).ok()
+/// `delete` の共有の回収の手がかり（[`delete_target`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteTarget<'a> {
+    /// `create` と同じ形の所有者の鍵（[`OwnerId::scoped`]）。
+    pub owner: OwnerId,
+    /// 同じ状態ルートでコンテナの有無を問う `[--root <R>] state <id>`。
+    pub state_args: Vec<&'a str>,
 }
 
-/// サブコマンド・表の引数の値の位置・コンテナ ID（最初の位置引数）の位置を返す。
-type Scan<'a> = (Option<&'a str>, Vec<usize>, Option<usize>);
+/// `delete` の回収の手がかり。`delete` でない・ID が無い・形が違うときは `None`。
+pub fn delete_target(args: &[OsString]) -> Option<DeleteTarget<'_>> {
+    let scan = scan_path_args(args).ok()?;
+    if scan.sub != Some("delete") {
+        return None;
+    }
+    let raw = args.get(scan.id_at?)?.to_str()?;
+    let id = OwnerId::parse(raw).ok()?;
+    let mut state_args = scan.root.map_or_else(Vec::new, |r| vec!["--root", r]);
+    state_args.extend(["state", raw]);
+    Some(DeleteTarget {
+        owner: OwnerId::scoped(scan.root, &id),
+        state_args,
+    })
+}
+
+/// サブコマンド・`--root` の値・表の引数の値の位置・コンテナ ID（最初の位置引数）の位置。
+struct Scan<'a> {
+    sub: Option<&'a str>,
+    root: Option<&'a str>,
+    found: Vec<usize>,
+    id_at: Option<usize>,
+}
 
 fn scan_path_args(args: &[OsString]) -> Result<Scan<'_>, PathArgError> {
     let mut i = 0;
+    let mut root = None;
     let sub = loop {
         let Some(a) = args.get(i) else { break None };
         i += 1;
@@ -230,6 +258,7 @@ fn scan_path_args(args: &[OsString]) -> Result<Scan<'_>, PathArgError> {
                 if !v.is_some_and(|v| v.starts_with('/')) {
                     return Err(PathArgError::RootNotGuestPath);
                 }
+                root = v;
                 i += 1;
             }
             Some(a) if GLOBAL_WITH_VALUE.contains(&a) => i += 1,
@@ -240,7 +269,12 @@ fn scan_path_args(args: &[OsString]) -> Result<Scan<'_>, PathArgError> {
     let mut found = Vec::new();
     let mut id = None;
     let Some(sub) = sub else {
-        return Ok((None, found, id));
+        return Ok(Scan {
+            sub: None,
+            root,
+            found,
+            id_at: id,
+        });
     };
     while let Some(a) = args.get(i).and_then(|a| a.to_str()) {
         if a == "--" {
@@ -261,7 +295,12 @@ fn scan_path_args(args: &[OsString]) -> Result<Scan<'_>, PathArgError> {
             || (sub == "delete" && a == "--image-root");
         i += if takes_value { 2 } else { 1 };
     }
-    Ok((Some(sub), found, id))
+    Ok(Scan {
+        sub: Some(sub),
+        root,
+        found,
+        id_at: id,
+    })
 }
 
 /// 引数の拒否を stderr へ 1 行 JSON で出し、`INVALID_ARGUMENT` の終了コード 2 を返す（ERR-2）。
@@ -485,11 +524,12 @@ pub trait Wsl {
     fn probe(&self, timeout: Duration) -> Result<Wsl2Status, WinError>;
     /// 利用者の `.wslconfig` を読む（無ければ `Ok(None)`）。
     fn wslconfig(&self) -> Result<Option<WslConfig>, WinError>;
-    /// `distro` のゲスト内 `guest` の `--version` を期限 `timeout` で回収する。
-    fn guest_version(
+    /// `distro` のゲスト内 `guest` へ `args` を渡し、終了コードと stdout を期限 `timeout` で回収する。
+    fn guest_query(
         &self,
         distro: &DistroName,
         guest: &str,
+        args: &[&str],
         timeout: Duration,
     ) -> Result<GuestOutput, WinError>;
     /// `distro` のゲスト内 `guest` へ `args` を期限 `timeout` で中継し、ゲストの終了コードを返す。
@@ -509,7 +549,7 @@ pub trait Wsl {
     -> Result<Self::Prepared, MountError>;
     /// [`Wsl::prepare`] の共有を期限 `timeout` で解除する。
     fn release(&self, prepared: &Self::Prepared, timeout: Duration) -> Result<(), MountError>;
-    /// コンテナ ID `owner` の共有をゲスト内の記録から検証つきで回収する（期限 `timeout`）。
+    /// 所有者 `owner` の共有をゲスト内の記録から検証つきで回収する（期限 `timeout`）。
     fn release_container(
         &self,
         distro: &DistroName,
@@ -535,13 +575,14 @@ impl Wsl for SystemWsl {
         wslconfig::load_with_recorder(&wslconfig::default_path()?, &StderrJsonRecorder)
     }
 
-    fn guest_version(
+    fn guest_query(
         &self,
         distro: &DistroName,
         guest: &str,
+        args: &[&str],
         timeout: Duration,
     ) -> Result<GuestOutput, WinError> {
-        wsl2::query_guest_version(distro, guest, timeout)
+        wsl2::query_guest(distro, guest, args, timeout)
     }
 
     fn relay(
@@ -590,18 +631,21 @@ impl Wsl for SystemWsl {
 /// 共有の準備・解除・回収それぞれの期限（REPAIR-5）。準備は再検出を含めて最大 2 倍。
 pub const SHARE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// ゲスト内 CLI の `NOT_FOUND` の終了コード（ERR-2）。`delete` ではコンテナが既に無いことを表す。
+/// ゲスト内 CLI の `NOT_FOUND` の終了コード（ERR-2）。`delete` ではイメージストアの欠落でも返りうる。
 const GUEST_NOT_FOUND: i32 = 3;
+
+/// ゲスト内 CLI が確定して返す ERR-2 の終了コードの範囲（シグナル・`wsl.exe` の異常終了と分ける）。
+const GUEST_ERR2: std::ops::RangeInclusive<i32> = 1..=10;
 
 /// 起動役の本体（main は [`SystemWsl`] を渡すだけ。WIN-1・WIN-2・ERR-2・REPAIR-5）。
 ///
 /// 引数の検証（[`map_path_args`]）・`wsl.exe` の確認・前処理（[`preflight`]）・版の照合（[`check_guest_version`]）の後に、
 /// Ctrl+C の受け口（[`install_interrupt_relay`]）を登録して [`GUEST_CLI`] へ中継し、終了コードを返す。
 /// 断りの順番は docs/design/windows-execution-layout.md 7 節。失敗は固定の英文の 1 行 JSON を stderr へ出す。
-/// - 共有つきの `create`: 準備してから置き換えた引数を中継し、ゲストが 0 以外で終わったらその場で解除する
-///   （中継の失敗・シグナルなど結果が不確かなときは残し、`delete` で回収する）
-/// - `delete`: ゲストが 0 か `NOT_FOUND` で終わった（コンテナが無い）後にだけ、その ID の共有を回収する
-/// - 解除・回収の失敗はその構造化エラーの終了コードで返す
+/// - 共有つきの `create`: 準備してから置き換えた引数を中継し、ゲストが ERR-2 のコード（1〜10）で終わり
+///   Ctrl+C も受けていないときだけその場で解除する。ほか（中継の失敗・シグナル・割り込み）は残し `delete` で回収する
+/// - `delete`: ゲストが 0 で終わったか、`NOT_FOUND` で終わり同じ状態ルートの `state` も `NOT_FOUND` のときだけ回収する
+/// - 解除・回収の失敗はその構造化エラーの終了コードと固定の英文で返す
 pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
     if let Err(e) = wsl2::validate_relay_args(args) {
         return fail(e.code());
@@ -623,7 +667,7 @@ pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
         Err(exit) => return exit,
     };
     if let Err(exit) = check_guest_version(
-        || wsl.guest_version(&distro, GUEST_CLI, VERSION_CHECK_TIMEOUT),
+        || wsl.guest_query(&distro, GUEST_CLI, &["--version"], VERSION_CHECK_TIMEOUT),
         GuestVersion::host(),
         &StderrJsonRecorder,
     ) {
@@ -637,10 +681,11 @@ pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
     let deadline = relay_deadline(args);
     let Some(owner) = mapping.owner else {
         let result = wsl.relay(&distro, GUEST_CLI, args, deadline, Some(interrupt));
-        if let (Some(owner), Ok(Some(0 | GUEST_NOT_FOUND))) = (delete_owner(args), &result)
-            && let Err(e) = wsl.release_container(&distro, &owner, SHARE_TIMEOUT)
+        if let (Some(t), Ok(Some(code))) = (delete_target(args), &result)
+            && (*code == 0 || *code == GUEST_NOT_FOUND && container_absent(wsl, &distro, &t))
+            && let Err(e) = wsl.release_container(&distro, &t.owner, SHARE_TIMEOUT)
         {
-            return fail_share(&e);
+            return fail_share(&e, SHARE_RECLAIM_FAILED);
         }
         return finish(result);
     };
@@ -650,32 +695,38 @@ pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
     };
     let prepared = match wsl.prepare(&req, SHARE_TIMEOUT) {
         Ok(p) => p,
-        Err(e) => return fail_share(&e),
+        Err(e) => return fail_share(&e, SHARE_PREPARE_FAILED),
     };
     let result = wsl.relay(&distro, GUEST_CLI, &mapping.args, deadline, Some(interrupt));
-    if matches!(result, Ok(Some(c)) if c != 0)
+    if matches!(result, Ok(Some(c)) if GUEST_ERR2.contains(&c))
+        && !INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
         && let Err(e) = wsl.release(&prepared, SHARE_TIMEOUT)
     {
-        return fail_share(&e);
+        return fail_share(&e, SHARE_RELEASE_FAILED);
     }
     finish(result)
 }
 
-/// 共有の失敗を ERR-2 の終了コードで出す。文言は platform-windows の固定の英文（パスを載せない）。
-fn fail_share(e: &MountError) -> u8 {
-    let (exit, name, _) = failure(e.code());
-    let message: String = e
-        .message()
-        .chars()
-        .map(|c| {
-            if c == '"' || c == '\\' || c.is_control() {
-                '\''
-            } else {
-                c
-            }
+/// 同じ状態ルートの `state` が `NOT_FOUND` を返した（コンテナが無いと確かめた）か。問い合わせの失敗は偽。
+fn container_absent(wsl: &impl Wsl, distro: &DistroName, t: &DeleteTarget<'_>) -> bool {
+    matches!(
+        wsl.guest_query(distro, GUEST_CLI, &t.state_args, SHARE_TIMEOUT),
+        Ok(GuestOutput {
+            code: Some(GUEST_NOT_FOUND),
+            ..
         })
-        .collect();
-    emit(exit, name, &message)
+    )
+}
+
+const SHARE_PREPARE_FAILED: &str = "the WSL2 shared mount could not be prepared";
+const SHARE_RELEASE_FAILED: &str =
+    "the WSL2 shared mount could not be released. Delete the container to reclaim it";
+const SHARE_RECLAIM_FAILED: &str = "the WSL2 shared mounts of the container could not be reclaimed";
+
+/// 共有の失敗を ERR-2 の終了コードと固定の英文で出す（`MountError` の文言は `wsl.exe` の出力を含みうるので載せない）。
+fn fail_share(e: &MountError, message: &'static str) -> u8 {
+    let (exit, name, _) = failure(e.code());
+    emit(exit, name, message)
 }
 
 fn emit(exit: u8, code: &str, message: &str) -> u8 {
@@ -850,18 +901,38 @@ mod tests {
                 "/r",
                 "create",
                 "--bundle",
-                "/mnt/fandhe/b-d0f631ca1ddba8db3bcfcb9e057cdc98",
+                "/mnt/fandhe/b-fa8d1540bde9c130824686975a2543dc",
                 "c1"
             ])
         );
         assert_eq!(m.mounts.len(), 1);
         assert_eq!(
             m.mounts[0].name.as_str(),
-            "b-d0f631ca1ddba8db3bcfcb9e057cdc98"
+            "b-fa8d1540bde9c130824686975a2543dc"
         );
         // ID が `--` の後・値を取らないオプションの後でも同じ名前になる。
-        let tail = map(&["create", "--read-only", "--bundle", "C:\\b", "--", "c1"]).unwrap();
+        let tail = map(&[
+            "--root",
+            "/r",
+            "create",
+            "--read-only",
+            "--bundle",
+            "C:\\b",
+            "--",
+            "c1",
+        ])
+        .unwrap();
         assert_eq!(tail.mounts, m.mounts);
+        // 状態ルートが違えば同じ ID でも別の所有者・共有名になる。
+        let name = |a: &[&str]| map(a).unwrap().mounts[0].name.as_str().to_owned();
+        assert_eq!(
+            name(&["create", "--bundle", "C:\\b", "c1"]),
+            "b-685f923c261c4087df9c721f2005d6e3"
+        );
+        assert_eq!(
+            name(&["--root", "/r2", "create", "--bundle", "C:\\b", "c1"]),
+            "b-0691a40007ddd352547dded472b0a21f"
+        );
         // 表の引数が無ければ何も変えない。ID の形も見ない。
         let plain = args(&["create", "..", "--env", "A=1"]);
         assert_eq!(
@@ -872,7 +943,10 @@ mod tests {
                 owner: None
             }
         );
-        assert_eq!(m.owner.as_ref().map(OwnerId::as_str), Some("c1"));
+        assert_eq!(
+            m.owner.as_ref().map(OwnerId::as_str),
+            Some("8f0364dc79bcf2b7eb988f0800f40592c4f5b3cbc3a9b75261b745211c7cd595")
+        );
         for bad in [
             &["create", "--bundle", "C:\\b"][..],
             &["create", "--bundle", "C:\\b", ".."],
@@ -895,13 +969,26 @@ mod tests {
         );
     }
 
-    /// WIN-1: `delete` の ID だけを回収の対象にする（`--image-root` の値・他のサブコマンドは取らない）。
+    /// WIN-1: `delete` の ID と `--root` から `create` と同じ所有者の鍵を作り、同じ状態ルートの `state` を問う
+    /// （`--image-root` の値・他のサブコマンドは取らない）。
     #[test]
-    fn win1_4679_delete_owner() {
-        let owner = |a: &[&str]| delete_owner(&args(a)).map(|o| o.as_str().to_owned());
-        assert_eq!(owner(&["delete", "c1"]).as_deref(), Some("c1"));
+    fn win1_4679_delete_target() {
+        let target = |a: &[&str]| {
+            delete_target(&args(a)).map(|t| {
+                let state: Vec<String> = t.state_args.iter().map(|&s| s.to_owned()).collect();
+                (t.owner.as_str().to_owned(), state)
+            })
+        };
+        let state = |a: &[&str]| a.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
         assert_eq!(
-            owner(&[
+            target(&["delete", "c1"]),
+            Some((
+                "2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92".into(),
+                state(&["state", "c1"])
+            ))
+        );
+        assert_eq!(
+            target(&[
                 "--root",
                 "/r",
                 "delete",
@@ -909,13 +996,15 @@ mod tests {
                 "--image-root",
                 "/i",
                 "c1"
-            ])
-            .as_deref(),
-            Some("c1")
+            ]),
+            Some((
+                "8f0364dc79bcf2b7eb988f0800f40592c4f5b3cbc3a9b75261b745211c7cd595".into(),
+                state(&["--root", "/r", "state", "c1"])
+            ))
         );
-        assert_eq!(owner(&["start", "c1"]), None);
-        assert_eq!(owner(&["delete"]), None);
-        assert_eq!(owner(&["delete", ".."]), None);
+        assert_eq!(target(&["start", "c1"]), None);
+        assert_eq!(target(&["delete"]), None);
+        assert_eq!(target(&["delete", ".."]), None);
     }
 
     #[test]
@@ -951,6 +1040,7 @@ mod tests {
             CTRL_SHUTDOWN_EVENT,
         };
 
+        let _g = INTERRUPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for other in [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
             assert_eq!(sys::console_ctrl(other), 0, "{other}");
         }
@@ -960,6 +1050,7 @@ mod tests {
             assert_eq!(sys::console_ctrl(ev), 1, "{ev}");
             assert!(INTERRUPTED.load(Ordering::SeqCst), "{ev}");
         }
+        INTERRUPTED.store(false, Ordering::SeqCst);
         assert!(install_interrupt_relay().is_ok());
     }
 
@@ -1098,9 +1189,15 @@ mod tests {
         assert_eq!(r.map(|d| d.as_str().to_owned()), Ok("Ubuntu".to_owned()));
     }
 
-    /// 共有の準備・解除・回収の呼び出しを記録する偽の WSL2（中継の結果は `relay` で決める）。
+    /// [`INTERRUPTED`] を触る試験を直列にする。
+    static INTERRUPT_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 共有の準備・解除・回収の呼び出しを記録する偽の WSL2（中継の結果は `relay`、`state` の終了コードは
+    /// `state`、中継中の Ctrl+C は `interrupt` で決める）。
     struct ShareWsl {
         relay: Result<Option<i32>, WinErrorCode>,
+        state: Option<i32>,
+        interrupt: bool,
         prepare: Option<WinErrorCode>,
         release: Option<WinErrorCode>,
         calls: Mutex<Vec<String>>,
@@ -1110,6 +1207,8 @@ mod tests {
         fn new(relay: Result<Option<i32>, WinErrorCode>) -> Self {
             Self {
                 relay,
+                state: Some(3),
+                interrupt: false,
                 prepare: None,
                 release: None,
                 calls: Mutex::new(Vec::new()),
@@ -1121,7 +1220,9 @@ mod tests {
         }
 
         fn run(&self, a: &[&str]) -> (u8, Vec<String>) {
+            let _g = INTERRUPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let exit = run(&args(a), self);
+            INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
             (exit, std::mem::take(&mut *self.calls.lock().unwrap()))
         }
     }
@@ -1143,15 +1244,23 @@ mod tests {
             Ok(None)
         }
 
-        fn guest_version(
+        fn guest_query(
             &self,
             _: &DistroName,
             _: &str,
+            a: &[&str],
             _: Duration,
         ) -> Result<GuestOutput, WinError> {
+            if a == ["--version"] {
+                return Ok(GuestOutput {
+                    code: Some(0),
+                    stdout: format!("{}\n", GuestVersion::host()).into_bytes(),
+                });
+            }
+            self.log(format!("query {}", a.join(" ")));
             Ok(GuestOutput {
-                code: Some(0),
-                stdout: format!("{}\n", GuestVersion::host()).into_bytes(),
+                code: self.state,
+                stdout: Vec::new(),
             })
         }
 
@@ -1165,6 +1274,9 @@ mod tests {
         ) -> Result<Option<i32>, WinError> {
             let a: Vec<_> = a.iter().map(|s| s.to_string_lossy()).collect();
             self.log(format!("relay {}", a.join(" ")));
+            if self.interrupt {
+                INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             self.relay.map_err(|c| WinError::new(c, "relay failed"))
         }
 
@@ -1202,11 +1314,12 @@ mod tests {
     }
 
     const CREATE: [&str; 4] = ["create", "--bundle", "C:\\b", "c1"];
-    const PREPARED: &str = "prepare Ubuntu c1 b-d0f631ca1ddba8db3bcfcb9e057cdc98";
-    const RELAYED: &str = "relay create --bundle /mnt/fandhe/b-d0f631ca1ddba8db3bcfcb9e057cdc98 c1";
+    const PREPARED: &str = "prepare Ubuntu 2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92 b-685f923c261c4087df9c721f2005d6e3";
+    const RELAYED: &str = "relay create --bundle /mnt/fandhe/b-685f923c261c4087df9c721f2005d6e3 c1";
 
-    /// WIN-1・REPAIR-5: 共有つきの `create` は準備してから置き換えた引数を中継し、ゲストが 0 以外で
-    /// 終わったときだけ解除する。結果が不確かなら残す（`delete` で回収）。準備・解除の失敗は ERR-2 の終了コード。
+    /// WIN-1・REPAIR-5: 共有つきの `create` は準備してから置き換えた引数を中継し、ゲストが ERR-2 のコードで
+    /// 終わったときだけ解除する。シグナル・割り込みなど結果が不確かなら残す（`delete` で回収）。
+    /// 準備・解除の失敗は ERR-2 の終了コード。
     #[test]
     fn win1_repair5_4679_create_prepares_and_releases_on_failure() {
         let released = format!("release <{PREPARED}>");
@@ -1218,12 +1331,20 @@ mod tests {
             ShareWsl::new(Ok(Some(1))).run(&CREATE),
             (1, vec![PREPARED.into(), RELAYED.into(), released.clone()])
         );
-        for (relay, exit) in [(Ok(None), 9), (Err(WinErrorCode::Timeout), 7)] {
+        for (relay, exit) in [
+            (Ok(None), 9),
+            (Err(WinErrorCode::Timeout), 7),
+            (Ok(Some(130)), 130),
+            (Ok(Some(11)), 11),
+        ] {
             assert_eq!(
                 ShareWsl::new(relay).run(&CREATE),
                 (exit, vec![PREPARED.into(), RELAYED.into()])
             );
         }
+        let mut w = ShareWsl::new(Ok(Some(1)));
+        w.interrupt = true;
+        assert_eq!(w.run(&CREATE), (1, vec![PREPARED.into(), RELAYED.into()]));
         let mut w = ShareWsl::new(Ok(Some(0)));
         w.prepare = Some(WinErrorCode::FailedPrecondition);
         assert_eq!(w.run(&CREATE), (5, vec![PREPARED.into()]));
@@ -1235,21 +1356,28 @@ mod tests {
         );
     }
 
-    /// WIN-1・REPAIR-5: `delete` はゲストが 0 か `NOT_FOUND`（3）で終わった後にだけ、その ID の共有を回収する。
-    /// 他のサブコマンドは準備も回収もしない。回収の失敗（改ざんなど）は FAILED_PRECONDITION（5）。
+    /// WIN-1・REPAIR-5: `delete` はゲストが 0 で終わったか、`NOT_FOUND`（3）で終わり同じ状態ルートの `state` も
+    /// `NOT_FOUND` のときだけ共有を回収する。他のサブコマンドは準備も回収もしない。
+    /// 回収の失敗（改ざんなど）は FAILED_PRECONDITION（5）。
     #[test]
     fn win1_repair5_4679_delete_releases_container_mounts() {
         let del = ["delete", "--force", "--image-root", "/i", "c1"];
         let relayed = "relay delete --force --image-root /i c1".to_owned();
-        let reclaimed = "release_container Ubuntu c1".to_owned();
-        for exit in [0, 3] {
-            assert_eq!(
-                ShareWsl::new(Ok(Some(exit))).run(&del),
-                (
-                    u8::try_from(exit).unwrap(),
-                    vec![relayed.clone(), reclaimed.clone()]
-                )
-            );
+        let queried = "query state c1".to_owned();
+        let reclaimed = "release_container Ubuntu 2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92".to_owned();
+        assert_eq!(
+            ShareWsl::new(Ok(Some(0))).run(&del),
+            (0, vec![relayed.clone(), reclaimed.clone()])
+        );
+        assert_eq!(
+            ShareWsl::new(Ok(Some(3))).run(&del),
+            (3, vec![relayed.clone(), queried.clone(), reclaimed.clone()])
+        );
+        // `delete` の NOT_FOUND でも、コンテナが残る・問い合わせが不確かなら回収しない。
+        for state in [Some(0), Some(1), None] {
+            let mut w = ShareWsl::new(Ok(Some(3)));
+            w.state = state;
+            assert_eq!(w.run(&del), (3, vec![relayed.clone(), queried.clone()]));
         }
         for relay in [Ok(Some(1)), Ok(None), Err(WinErrorCode::Timeout)] {
             assert_eq!(ShareWsl::new(relay).run(&del).1, vec![relayed.clone()]);

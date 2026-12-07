@@ -241,6 +241,30 @@ impl OwnerId {
         Ok(Self(s.to_string()))
     }
 
+    /// 状態ルートとコンテナ ID の組から決まる所有者の鍵（SHA-256 の小文字 hex 64 文字。WIN-1・設計 6 節）。
+    ///
+    /// 同じ ID でも状態ルートが違えば別の鍵になる。`root` は `/` 区切りで空・`.` の要素を除いた字面で比べ、
+    /// symlink は解決しない（別の綴りは別の鍵になり、共有は解除されず残る側に倒れる）。`None` は省略を表す。
+    pub fn scoped(root: Option<&str>, id: &OwnerId) -> Self {
+        use sha2::{Digest as _, Sha256};
+        use std::fmt::Write as _;
+        let mut h = Sha256::new();
+        if let Some(root) = root {
+            for c in root.split('/').filter(|c| !c.is_empty() && *c != ".") {
+                h.update(b"/");
+                h.update(c.as_bytes());
+            }
+            h.update(b"/");
+        }
+        h.update([0]);
+        h.update(id.as_str().as_bytes());
+        let mut s = String::with_capacity(64);
+        for b in h.finalize() {
+            let _ = write!(s, "{b:02x}");
+        }
+        Self(s)
+    }
+
     /// 検証済みの文字列。
     pub fn as_str(&self) -> &str {
         &self.0
@@ -2514,6 +2538,23 @@ mod tests {
 
     fn sm(h: &str, n: &str, ro: bool) -> SharedMount {
         SharedMount::new(host(h), MountName::parse(n).expect("name"), ro)
+    }
+
+    /// WIN-1: 所有者の鍵は状態ルートごとに分かれ、字面の冗長な区切りだけは同じ鍵に寄せる。
+    #[test]
+    fn win1_4679_scoped_owner_separates_state_roots() {
+        let id = OwnerId::parse("c1").expect("id");
+        let key = |r| OwnerId::scoped(r, &id).as_str().to_string();
+        assert_eq!(key(Some("/r1")).len(), 64);
+        assert_eq!(key(Some("/r1")), key(Some("//r1/./")));
+        assert_ne!(key(Some("/r1")), key(Some("/r2")));
+        assert_ne!(key(Some("/r1")), key(None));
+        assert_ne!(key(Some("/")), key(None));
+        assert_ne!(
+            key(Some("/r1")),
+            OwnerId::scoped(Some("/r1"), &OwnerId::parse("c2").expect("id")).as_str()
+        );
+        assert!(OwnerId::parse(&key(None)).is_ok());
     }
 
     fn status(version: WslMajorVersion, state: DistroState) -> Wsl2Status {

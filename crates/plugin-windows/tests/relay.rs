@@ -22,7 +22,7 @@ use fandhe_container_platform_windows::instrument::{
     WinOpKind, WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
 };
 use fandhe_container_platform_windows::wsl2::test_support::{
-    exec_in_guest_with_program, probe_with_program, query_guest_version_with_program,
+    exec_in_guest_with_program, probe_with_program, query_guest_with_program,
 };
 use fandhe_container_platform_windows::wsl2::{
     DistroName, GuestOutput, LaunchRequest, MAX_RELAY_TIMEOUT, MountError, OwnerId, RelayInterrupt,
@@ -150,6 +150,11 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
             }
             let code = fs::read_to_string(dir.join("guest-exit")).unwrap_or_default();
             ExitCode::from(code.parse::<u8>().unwrap_or(0))
+        }
+        // `delete` の NOT_FOUND の後のコンテナの有無の問い合わせ。`state-exit`（無ければ 3）で終わる。
+        ["state", "c1"] => {
+            let code = fs::read_to_string(dir.join("state-exit")).unwrap_or_default();
+            ExitCode::from(code.parse::<u8>().unwrap_or(3))
         }
         ["sleep"] => {
             // 孫は回収しない（Job の回収を観測するため、偽 wsl.exe ごと止められる前提）。
@@ -306,13 +311,14 @@ impl Wsl for FakeWsl<'_> {
         wslconfig::load_with_recorder(self.cfg, &StderrJsonRecorder)
     }
 
-    fn guest_version(
+    fn guest_query(
         &self,
         distro: &DistroName,
         guest: &str,
+        args: &[&str],
         _timeout: Duration,
     ) -> Result<GuestOutput, Wsl2Error> {
-        query_guest_version_with_program(self.program, distro, guest, self.probe)
+        query_guest_with_program(self.program, distro, guest, args, self.probe)
     }
 
     fn relay(
@@ -345,6 +351,10 @@ impl Wsl for FakeWsl<'_> {
             names.join(",")
         );
         self.share_log(&line);
+        // 文言に `wsl.exe` の出力が混じった失敗。起動役は文言を出さず固定の英文だけを出す。
+        if self.program.with_file_name("prepare-fail").exists() {
+            return Err(Wsl2Error::new(Wsl2ErrorCode::FailedPrecondition, LEAK).into());
+        }
         Ok(line)
     }
 
@@ -377,6 +387,9 @@ impl FakeWsl<'_> {
         fs::write(path, log).expect("share-log");
     }
 }
+
+/// 出力に出してはいけない `wsl.exe` の出力の抜粋の代わり。
+const LEAK: &str = "wsl-output-excerpt-must-not-leak";
 
 /// `--host-runner <fake> <probe_ms> <.wslconfig のパス> -- <起動役の引数>...`。起動役の main と同じ `run` を通す。
 fn host_runner(args: &[OsString]) -> ExitCode {
@@ -917,9 +930,9 @@ fn preflight_scenarios(root: &Path) {
         (r.code, r.stdout, log)
     };
     let create = ["create", "--bundle", "C:\\bundle", "c1"];
-    let prepared = "prepare Ubuntu c1 b-d0f631ca1ddba8db3bcfcb9e057cdc98";
+    let prepared = "prepare Ubuntu 2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92 b-685f923c261c4087df9c721f2005d6e3";
     let relayed =
-        "create\narg:--bundle\narg:/mnt/fandhe/b-d0f631ca1ddba8db3bcfcb9e057cdc98\narg:c1\n";
+        "create\narg:--bundle\narg:/mnt/fandhe/b-685f923c261c4087df9c721f2005d6e3\narg:c1\n";
     assert_eq!(
         share("share-ok", "0", &create),
         (Some(0), relayed.to_owned(), format!("{prepared}\n"))
@@ -937,10 +950,56 @@ fn preflight_scenarios(root: &Path) {
         (
             Some(0),
             "delete\narg:--force\narg:c1\n".to_owned(),
-            "release_container Ubuntu c1\n".to_owned()
+            "release_container Ubuntu 2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92\n".to_owned()
         )
     );
+    // NOT_FOUND の後は同じ状態ルートの `state` もコンテナが無いと答えたときだけ回収する。
+    assert_eq!(
+        share("share-delete-absent", "3", &["delete", "c1"]),
+        (
+            Some(3),
+            "delete\narg:c1\n".to_owned(),
+            "release_container Ubuntu 2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92\n".to_owned()
+        )
+    );
+    fs::write(dir.join("state-exit"), "0").expect("state-exit");
+    assert_eq!(
+        share("share-delete-present", "3", &["delete", "c1"]),
+        (Some(3), "delete\narg:c1\n".to_owned(), String::new())
+    );
+    fs::remove_file(dir.join("state-exit")).expect("state-exit");
     fs::remove_file(dir.join("guest-exit")).expect("guest-exit");
+    // 準備の失敗は固定の英文だけを出し、`MountError` の文言（wsl.exe の出力を含みうる）は出さない。
+    fs::write(dir.join("prepare-fail"), "").expect("prepare-fail");
+    let r = host(
+        "share-prepare-fail",
+        &fake,
+        "default-ok",
+        "10000",
+        &no_cfg,
+        &create,
+    );
+    fs::remove_file(dir.join("prepare-fail")).expect("prepare-fail");
+    assert!(!r.stderr.contains(LEAK), "{}", r.stderr);
+    let rest = strip_lines(
+        &r.stderr,
+        &[
+            ("wsl2.detect", "success"),
+            ("wslconfig.load", "success"),
+            ("wsl2.version_check", "success"),
+        ],
+    );
+    assert_eq!(
+        (r.code, rest),
+        (
+            Some(5),
+            line(
+                "FAILED_PRECONDITION",
+                "the WSL2 shared mount could not be prepared"
+            )
+            .as_str()
+        )
+    );
     println!("relay: share prepare and release ok");
 
     // 版の照合（WIN-1・CLI-1・REPAIR-4・#4683）。前処理の後・中継の前に、不一致・形の崩れは 5、期限切れは 7 で断る。

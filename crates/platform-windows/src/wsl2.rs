@@ -426,10 +426,10 @@ pub(crate) fn exec_in_guest_with_program(
     run::run_inherit(program, &argv, timeout, interrupt)
 }
 
-/// [`query_guest_version`] の stdout の上限バイト数（REPAIR-5）。
+/// [`query_guest`] の stdout・stderr の上限バイト数（REPAIR-5）。
 pub const MAX_GUEST_VERSION_BYTES: usize = 4 * 1024;
 
-/// ゲスト内コマンドの終了コードと stdout（[`query_guest_version`] の結果）。
+/// ゲスト内コマンドの終了コードと stdout（[`query_guest`] の結果）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestOutput {
     /// ゲスト側の終了コード（`wsl.exe` が返したもの）。
@@ -438,24 +438,35 @@ pub struct GuestOutput {
     pub stdout: Vec<u8>,
 }
 
-/// `wsl.exe -d <distro> --exec <guest_exe> --version` の出力を回収する（WIN-1・CLI-1・REPAIR-5）。
-///
-/// - 前提: `guest_exe` は [`exec_in_guest`] と同じ形の絶対パス
-/// - エラー: `timeout`（1ms〜[`MAX_WSL_TIMEOUT`]）・パスの不正は `INVALID_ARGUMENT`、期限切れは `TIMEOUT`、
-///   stdout・stderr が [`MAX_GUEST_VERSION_BYTES`] を超えたら `RESOURCE_EXHAUSTED`（どちらも子孫を回収済み）
+/// `wsl.exe -d <distro> --exec <guest_exe> --version` の出力を回収する（[`query_guest`] の `--version`）。
 pub fn query_guest_version(
     distro: &DistroName,
     guest_exe: &str,
     timeout: Duration,
 ) -> Result<GuestOutput, Wsl2Error> {
-    check_timeout(timeout)?;
-    query_guest_version_with_program(&wsl_exe_path()?, distro, guest_exe, timeout)
+    query_guest(distro, guest_exe, &["--version"], timeout)
 }
 
-pub(crate) fn query_guest_version_with_program(
+/// `wsl.exe -d <distro> --exec <guest_exe> <args...>` の出力を回収する（WIN-1・CLI-1・REPAIR-5）。
+///
+/// - 前提: `guest_exe`・`args` は [`exec_in_guest`] と同じ形（絶対パス・[`validate_relay_args`] の文字）
+/// - エラー: `timeout`（1ms〜[`MAX_WSL_TIMEOUT`]）・パス・引数の不正は `INVALID_ARGUMENT`、期限切れは `TIMEOUT`、
+///   stdout・stderr が [`MAX_GUEST_VERSION_BYTES`] を超えたら `RESOURCE_EXHAUSTED`（どちらも子孫を回収済み）
+pub fn query_guest(
+    distro: &DistroName,
+    guest_exe: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<GuestOutput, Wsl2Error> {
+    check_timeout(timeout)?;
+    query_guest_with_program(&wsl_exe_path()?, distro, guest_exe, args, timeout)
+}
+
+pub(crate) fn query_guest_with_program(
     program: &Path,
     distro: &DistroName,
     guest_exe: &str,
+    args: &[&str],
     timeout: Duration,
 ) -> Result<GuestOutput, Wsl2Error> {
     check_timeout(timeout)?;
@@ -465,7 +476,14 @@ pub(crate) fn query_guest_version_with_program(
             "guest executable must be an absolute path",
         ));
     }
-    let argv = ["-d", distro.as_str(), "--exec", guest_exe, "--version"];
+    if args.len() > MAX_RELAY_ARGS || !args.iter().all(|a| relay_arg_ok(a)) {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "arguments must be non-empty printable ASCII without spaces or double quotes",
+        ));
+    }
+    let mut argv = vec!["-d", distro.as_str(), "--exec", guest_exe];
+    argv.extend_from_slice(args);
     let out = run::run_capture(
         program,
         &argv,
@@ -517,14 +535,15 @@ pub mod test_support {
         )
     }
 
-    /// `program` を `wsl.exe` とみなす [`super::query_guest_version`]。
-    pub fn query_guest_version_with_program(
+    /// `program` を `wsl.exe` とみなす [`super::query_guest`]。
+    pub fn query_guest_with_program(
         program: &Path,
         distro: &DistroName,
         guest_exe: &str,
+        args: &[&str],
         timeout: Duration,
     ) -> Result<super::GuestOutput, Wsl2Error> {
-        super::query_guest_version_with_program(program, distro, guest_exe, timeout)
+        super::query_guest_with_program(program, distro, guest_exe, args, timeout)
     }
 
     /// `program` を `wsl.exe` とみなす [`super::query_version`]。

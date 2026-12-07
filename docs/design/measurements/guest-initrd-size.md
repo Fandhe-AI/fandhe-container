@@ -14,11 +14,12 @@ macOS の共用ゲスト VM（既定方式）に入れる CLI（Linux 版）と 
 
 - 親ディレクトリ（`usr`・`usr/libexec`・`usr/libexec/fandhe-container`）は 0755・root で、ファイルより先に cpio へ置く（カーネルの initramfs 展開は親のエントリが無いファイルを落とすため）
 - CLI は `current_exe()` と同じディレクトリの固定名 `fandhe-container-supervisor` を起動するため、2 つは同じディレクトリに置く。ゲスト内の呼び出し側（#2273・#4658）はこの固定の絶対パスで呼び、`PATH` を探さない
-- 特権ランチャー `fandhe-container-launcher` は入れない。CLI の隣にあると rootful 扱いでランチャー経由になるため。ゲスト内での要否は #4660 で決める
+- 特権ランチャー `fandhe-container-launcher` は入れない。CLI の隣にあると rootful 扱いでランチャー経由になるため。ゲスト内の範囲写像は launcher ではなく setuid の `newuidmap`・`newgidmap`（`--newuidmap` / `--newgidmap`。#4660）で行う
 - 非特権ユーザーがバイナリを書き換えられないよう、所有者は root・mode は 0755 にする
 - 入力は `--cli` / `--supervisor`（両方指定か両方省略）で渡せる。省略時は `aarch64-unknown-linux-musl` で `-p fandhe-container-cli --bin fandhe-container -p fandhe-container-supervisor --bin fandhe-container-supervisor` を 1 回の `cargo build --release --locked` で作る（feature は既定のまま）
-- 上限: 入力 1 個 64 MiB、init・cli・supervisor の合計 192 MiB。検査（静的リンク・ET_EXEC・aarch64・所有者・書き込み権限）は 3 個に同じものを適用する
+- 上限: 入力 1 個 64 MiB、全入力（init・cli・supervisor と、指定時は helper 2 個）の合計 192 MiB。検査（静的リンク・ET_EXEC・aarch64・所有者・書き込み権限）は全入力に同じものを適用する
 - `build-info.txt` の既存 8 行の後ろに `runtime`・`cpio_bytes`・`initrd_bytes` と、`--with-runtime` のときは各バイナリの path・sha256・bytes を追記する
+- `--newuidmap` / `--newgidmap`（両方指定。`--with-runtime` が必要）は helper を `/usr/bin/` に root・04755 で、`/etc` の `passwd`・`group`・`nsswitch.conf`・`subuid`・`subgid` を root・0644 で入れ、`build-info.txt` に helper の path・sha256 と `subid_range` を追記する。helper も入力の検査と合計サイズの上限に数える
 
 ## 実測値
 

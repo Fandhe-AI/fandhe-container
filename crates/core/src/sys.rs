@@ -2570,7 +2570,7 @@ pub(crate) fn mount_root_recursive(mode: RootPropagation) -> Result<(), SysError
 ///
 /// - `O_PATH`: 読み取り権限を要求せず、経路上の search（実行）権限だけで辿れる fd を得る。
 ///   `CLONE_NEWUSER` 後はホスト所有で実行権限のみ（読み取り不可）の祖先ディレクトリが
-///   あり得るため、読み取り可能な fd を要求すると正当なパスでも失敗する（Cursor Bugbot 指摘）。
+///   あり得るため、読み取り可能な fd を要求すると正当なパスでも失敗する（レビュー指摘）。
 ///   O_PATH fd は `openat` の dirfd と `/proc/thread-self/fd/N` の magic link（`mount(2)` の
 ///   マウント先）に使え、本モジュールの用途はこの 2 つに限る
 /// - `O_DIRECTORY`: **symlink 拒否の要**。`O_PATH|O_NOFOLLOW` だけでは最終要素の symlink
@@ -9841,7 +9841,7 @@ mod tests {
         assert_eq!(fd_flags(&dir) & consts::O_PATH, consts::O_PATH);
     }
 
-    /// CORE-1（Cursor Bugbot 指摘の回帰）: 実行権限のみ（読み取り不可）のディレクトリを
+    /// CORE-1（レビュー指摘の回帰）: 実行権限のみ（読み取り不可）のディレクトリを
     /// 起点・経由として辿れる。root では DAC を迂回するため判別力はないが失敗もしない。
     #[test]
     fn core1_open_dir_path_nofollow_traverses_execute_only_dir() {

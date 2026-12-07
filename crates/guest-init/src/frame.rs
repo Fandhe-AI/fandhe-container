@@ -126,51 +126,73 @@ mod kind {
 }
 
 /// 1 枚を書く。上限（[`MAX_PAYLOAD`]・[`MAX_ARGS`]）・空の断片・NUL を含む引数は書かずに `InvalidInput`。
+///
+/// 上限の検査は、符号化後の長さを checked 演算で先に求めて行い、確保・コピーはその後に 1 回だけ行う。
 pub fn write_frame<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
-    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
-    let (k, payload) = match frame {
-        Frame::Args(args) => {
-            if args.len() > MAX_ARGS || args.iter().any(|a| a.contains(&0)) {
-                return Err(invalid());
-            }
-            let mut p = Vec::new();
-            for a in args {
-                let n = u32::try_from(a.len()).map_err(|_| invalid())?;
-                p.extend_from_slice(&n.to_le_bytes());
-                p.extend_from_slice(a);
-            }
-            (kind::ARGS, p)
-        }
-        Frame::Stdin(b) | Frame::Stdout(b) | Frame::Stderr(b) if b.is_empty() => {
-            return Err(invalid());
-        }
-        Frame::Stdin(b) => (kind::STDIN, b.clone()),
-        Frame::Stdout(b) => (kind::STDOUT, b.clone()),
-        Frame::Stderr(b) => (kind::STDERR, b.clone()),
-        Frame::StdinEof => (kind::STDIN_EOF, Vec::new()),
-        Frame::Exit(ExitStatus::Code(c)) => (kind::EXIT, vec![0, *c]),
-        Frame::Exit(ExitStatus::Signal(s)) => (kind::EXIT, vec![1, *s]),
-        Frame::Reject(r) => (kind::REJECT, vec![r.code()]),
-    };
-    let len = u32::try_from(payload.len())
-        .ok()
-        .filter(|n| *n <= MAX_PAYLOAD)
-        .ok_or_else(invalid)?;
-    let mut buf = Vec::with_capacity(HEADER_LEN + payload.len() + 4);
+    let (k, len) = layout(frame).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let len32 = u32::try_from(len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut buf = Vec::with_capacity(HEADER_LEN + len + 4);
     buf.push(VERSION);
     buf.push(k);
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(&payload);
+    buf.extend_from_slice(&len32.to_le_bytes());
+    match frame {
+        Frame::Args(args) => {
+            for a in args {
+                // layout で合計が MAX_PAYLOAD 以下と確かめたので u32 に収まる。
+                let n = u32::try_from(a.len())
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                buf.extend_from_slice(&n.to_le_bytes());
+                buf.extend_from_slice(a);
+            }
+        }
+        Frame::Stdin(b) | Frame::Stdout(b) | Frame::Stderr(b) => buf.extend_from_slice(b),
+        Frame::StdinEof => {}
+        Frame::Exit(ExitStatus::Code(c)) => buf.extend_from_slice(&[0, *c]),
+        Frame::Exit(ExitStatus::Signal(s)) => buf.extend_from_slice(&[1, *s]),
+        Frame::Reject(r) => buf.push(r.code()),
+    }
     let crc = crc32c(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     w.write_all(&buf)
 }
 
+/// 種別と符号化後のペイロード長。契約外（上限超え・空の断片・NUL を含む引数）は `None`。何も確保しない。
+fn layout(frame: &Frame) -> Option<(u8, usize)> {
+    let max = usize::try_from(MAX_PAYLOAD).ok()?;
+    let chunk = |b: &[u8]| (!b.is_empty() && b.len() <= max).then_some(b.len());
+    let (k, len) = match frame {
+        Frame::Args(args) => {
+            if args.len() > MAX_ARGS {
+                return None;
+            }
+            let mut total = 0usize;
+            for a in args {
+                // 各断片の長さを足す前に確かめ、超えたらその場で断る（NUL の走査もしない）。
+                total = total.checked_add(4)?.checked_add(a.len())?;
+                if total > max || a.contains(&0) {
+                    return None;
+                }
+            }
+            (kind::ARGS, total)
+        }
+        Frame::Stdin(b) => (kind::STDIN, chunk(b)?),
+        Frame::Stdout(b) => (kind::STDOUT, chunk(b)?),
+        Frame::Stderr(b) => (kind::STDERR, chunk(b)?),
+        Frame::StdinEof => (kind::STDIN_EOF, 0),
+        Frame::Exit(_) => (kind::EXIT, 2),
+        Frame::Reject(_) => (kind::REJECT, 1),
+    };
+    Some((k, len))
+}
+
 /// 1 枚を読む。長さは確保の前に検査し、チェックサムが合うまでペイロードを解釈しない。
 pub fn read_frame<R: Read>(r: &mut R) -> Result<Frame, ReadError> {
     let mut header = [0u8; HEADER_LEN];
+    let (b0, rest) = header
+        .split_first_mut()
+        .ok_or(ReadError::Invalid(RejectReason::Malformed))?;
     let first = loop {
-        match r.read(&mut header[..1]) {
+        match r.read(std::slice::from_mut(b0)) {
             Ok(n) => break n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(ReadError::Io(e)),
@@ -179,9 +201,6 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<Frame, ReadError> {
     if first == 0 {
         return Err(ReadError::Closed);
     }
-    let rest = header
-        .get_mut(1..)
-        .ok_or(ReadError::Invalid(RejectReason::Malformed))?;
     fill(r, rest)?;
     let [version, k, l0, l1, l2, l3] = header;
     let len = u32::from_le_bytes([l0, l1, l2, l3]);
@@ -252,27 +271,9 @@ fn decode_args(mut p: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(args)
 }
 
-/// CRC-32C（Castagnoli。反射多項式 `0x82F63B78`）。crates/io の実装と同じ（本 crate は他 crate に依存しない）。
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0x82F6_3B78
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
+/// CRC-32C（Castagnoli。反射多項式 `0x82F63B78`）。値は crates/io の実装と同じ（本 crate は他 crate に依存しない）。
+/// 受信バイトで表を引かないよう、表を使わずビット単位で計算する。
+// ponytail: 1 バイトあたりの演算が表引きの 8 倍。中継の律速になったら表を get() で引く形へ。
 struct Crc32c(u32);
 
 impl Crc32c {
@@ -281,8 +282,14 @@ impl Crc32c {
     }
     fn update(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            // 添字は 0..=255 に収まる（表の長さは 256）。
-            self.0 = (self.0 >> 8) ^ CRC_TABLE[usize::from((self.0 as u8) ^ b)];
+            self.0 ^= u32::from(b);
+            for _ in 0..8 {
+                self.0 = if self.0 & 1 != 0 {
+                    (self.0 >> 1) ^ 0x82F6_3B78
+                } else {
+                    self.0 >> 1
+                };
+            }
         }
     }
     fn finalize(self) -> u32 {

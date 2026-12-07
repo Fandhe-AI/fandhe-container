@@ -866,7 +866,8 @@ pub const GUEST_MODE_OUTSIDE_GUEST_MESSAGE: &str =
 
 /// ゲスト向けモードで supervisor を直接 spawn し（`--guest-cgroup` つき）、結果を `within` まで待つ。
 ///
-/// supervisor は自分をコンテナごとのスコープへ移してから cgroup を準備する（`start_entry`）。戻りの扱いは [`start_with`] と同じ。
+/// supervisor は自分をコンテナごとのスコープの退避リーフへ移してから cgroup を準備する（`start_entry`）。
+/// 戻りの扱いは [`start_with`] と同じ。
 /// 失敗では supervisor の終了を待ち、配置の記録前に残したスコープを回収する。回収できなければ元の失敗の
 /// `code` のまま、`message` の後ろに `; cleanup also failed: <固定文言>` を足して残ったことを返す。
 pub fn start_guest_with_options(

@@ -2,8 +2,8 @@
 //!
 //! 設計は `docs/design/macos-shared-vm.md`「ゲスト内の cgroup 委譲と supervisor の起動」。
 //! - 前提: guest-init が `/fandhe/containers` を作り、ゲストの利用者へ委譲済み
-//! - 起動: supervisor が spawn 直後（単一スレッドのうち）に [`enter_guest_container_scope`] で自分をスコープへ移す。
-//!   以後は通常の `DelegatedCgroup::detect` がこのスコープを委譲スコープとして扱う
+//! - 起動: supervisor が spawn 直後（単一スレッドのうち）に [`enter_guest_container_scope`] で自分をスコープの
+//!   退避リーフ `fc-runtime` へ移す。以後は `DelegatedCgroup::detect_pre_evacuated` がスコープを委譲スコープとして扱う
 //! - 回収: [`remove_guest_container_scope`] が (1) supervisor の終了確認 → (2) コンテナ cgroup → (3) `fc-runtime`
 //!   → (4) スコープ の順に消す。(1)〜(3) が残る間は (4) をせず、`code`・固定文言の `message` で失敗する
 //! - `unsafe` は持たず、syscall は既存の `crate::sys` のラッパー経由
@@ -75,37 +75,46 @@ pub fn guest_cli_placement() -> Result<GuestCliPlacement, CgroupError> {
     })
 }
 
-/// ゲストのスコープ `fc-<id>` を作り（既存なら使う）、自プロセスを移して `/proc/self/cgroup` で確かめる。
+/// ゲストのスコープ `fc-<id>` と退避リーフ `fc-runtime` を作り（既存なら使う）、自プロセスをリーフへ移して
+/// `/proc/self/cgroup` で確かめる。
 ///
 /// - 前提: 単一スレッドで呼ぶ（`cgroup.procs` への書き込みはスレッドグループごと移す）
+/// - 理由: スコープで controller を有効にした後はスコープ直下へ移せない（no internal process）。最初から
+///   リーフに置けば、前回の supervisor が有効化の後に落ちていても入れる（`detect_pre_evacuated` と対）
 /// - エラー: 作成・移動・確認のどれかの失敗。移動の後の確認の失敗では元へ戻さない（呼び出し元は起動を止める）
 pub fn enter_guest_container_scope(id: &ContainerId) -> Result<(), CgroupError> {
-    let step = CgroupStep::CreateChild;
     let name = guest_scope_name(id)?;
     let parent = open_guest_parent()?;
-    let c = cstring(step, name.as_str())?;
-    match sys::mkdir_at(parent.as_fd(), &c, CGROUP_DIR_MODE) {
-        Ok(()) => {}
-        Err(SysError::Os(e)) if e == sys::EEXIST => {}
-        Err(e) => return Err(sys_error(step, name.as_str(), e)),
-    }
-    let scope = open_cgroup_dir(CgroupStep::Evacuate, parent.as_fd(), name.as_str())?;
+    let scope = mkdir_open(&parent, name.as_str())?;
+    let leaf = mkdir_open(&scope, EVACUATION_LEAF)?;
     let step = CgroupStep::Evacuate;
     let procs = cstring(step, "cgroup.procs")?;
-    let wfd = sys::open_write_at(scope.as_fd(), &procs)
-        .map_err(|e| sys_error(step, "cgroup.procs", e))?;
+    let wfd =
+        sys::open_write_at(leaf.as_fd(), &procs).map_err(|e| sys_error(step, "cgroup.procs", e))?;
     File::from(wfd)
         .write_all(std::process::id().to_string().as_bytes())
         .map_err(|e| io_error(step, "cgroup.procs", &e))?;
     let want = guest_container_scope(id)
         .map_err(|e| CgroupError::new(e.code(), CgroupStep::VerifyEvacuation, e.message()))?;
-    if read_self_cgroup()?.display() != want.as_str() {
+    if read_self_cgroup()?.display() != format!("{}/{EVACUATION_LEAF}", want.as_str()) {
         return Err(CgroupError::precondition(
             CgroupStep::VerifyEvacuation,
-            "own cgroup is not the guest container scope after the move",
+            "own cgroup is not the guest runtime leaf after the move",
         ));
     }
     Ok(())
+}
+
+/// `dir` の下に `name` を作り（既存なら使う）、`O_NOFOLLOW` で開く。
+fn mkdir_open(dir: &OwnedFd, name: &str) -> Result<OwnedFd, CgroupError> {
+    let step = CgroupStep::CreateChild;
+    let c = cstring(step, name)?;
+    match sys::mkdir_at(dir.as_fd(), &c, CGROUP_DIR_MODE) {
+        Ok(()) => {}
+        Err(SysError::Os(e)) if e == sys::EEXIST => {}
+        Err(e) => return Err(sys_error(step, name, e)),
+    }
+    open_cgroup_dir(CgroupStep::Evacuate, dir.as_fd(), name)
 }
 
 /// 記録の配置がゲストのスコープのコンテナ cgroup を、決まった順序で回収する（モジュール doc の (1)〜(4)）。
@@ -239,7 +248,7 @@ impl FdGuestScope {
 
 impl GuestScopeOps for FdGuestScope {
     fn wait_runtime_exit(&self, timeout: Duration) -> Result<(), CgroupError> {
-        // 退避の前の supervisor はスコープ直下にいる。空の `fc-runtime` だけを見て通さない。
+        // スコープ直下にプロセスが残る（想定外の配置）なら、空の `fc-runtime` だけを見て通さない。
         let step = CgroupStep::Cleanup;
         let procs = read_iface(step, self.scope.as_fd(), "cgroup.procs", PROCS_LIMIT)?;
         if !parse_procs(step, &procs)?.is_empty() {

@@ -1,14 +1,12 @@
-//! 中継できないホストで起動役が成功を装わずに終えることの照合（REPAIR-3・ERR-2・WIN-1）。
-//!
-//! 中継できないホストの挙動のため Windows では動かさない。Windows では main の本体 `run` を
-//! tests/relay.rs が偽 wsl.exe で通す。
-#![cfg(not(windows))]
+//! 起動役が wsl.exe に届く前に終える経路の照合（REPAIR-3・ERR-2・WIN-1）。
 
 use std::process::Command;
 
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 
+// 中継できないホストの挙動のため Windows では動かさない（Windows の本体 `run` は tests/relay.rs が通す）。
+#[cfg(not(windows))]
 #[test]
 fn win1_repair3_4674_host_launcher_does_not_fake_success() {
     // 期限を過ぎたら子を kill・回収して失敗させる（REPAIR-5）。

@@ -995,7 +995,8 @@ fn preflight_scenarios(root: &Path) {
             Some(5),
             line(
                 "FAILED_PRECONDITION",
-                "the WSL2 shared mount could not be prepared"
+                "the WSL2 shared mount could not be prepared. \
+                 A share left by a create is released by a delete with the same --root (omitted or given)"
             )
             .as_str()
         )

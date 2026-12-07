@@ -28,6 +28,7 @@
   - 変えた挙動に試験が 1 本も無いものは、「テストとビヘイビア ID の対応」の行に当たるため P1 のまま（#2144 も観点ごとに P1 と書いた項目は下げていない）
   - 指摘しないこと: 上の 3 つに当たり、P1 のまま残すもののどれにも当たらない指摘を P1 以上とすること。P2 として `findings` に入れる
   - 代わりに守る仕組み: P1 のまま残す行・規定（最低限の試験・ID・構造化された戻り値・カウント・構造化エラー）、CI の `make doc`（`RUSTDOCFLAGS="-D warnings"`。守るのは rustdoc の警告だけで、Markdown のリンクは対象外のため上の P2 に含めない）。block-priorities（P0・P1）・ruleset `main-protection`・必須の検査は変えない
+- Windows の起動役（plugin-windows）の共有の所有者キーで、`--root` の省略と明示（実効の状態ルートが同じもの）が別の鍵になることは、P1 以上として指摘しない。食い違いは共有が解除されず残る側に倒れるだけで、別のコンテナの共有を外す方向には倒れず、残った共有は作ったときと同じ書き方の `delete` で外れるため。この書き方の差は docs/design/windows-execution-layout.md 5・6 節に書く。ゲストの実効の状態ルートを鍵にする直しは [#5283](https://github.com/Fandhe-AI/fandhe-container/issues/5283) で行う。範囲はこの食い違いに限り、別のコンテナの共有を外しうる誤り・記録の検証の弱まりは従来どおり各行の重さで指摘する（オーナー判断 2026-12-07・開発者 yu-doly・[#5275](https://github.com/Fandhe-AI/fandhe-container/pull/5275)）
 
 ## 優先度定義
 

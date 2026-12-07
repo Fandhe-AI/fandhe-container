@@ -718,7 +718,8 @@ fn container_absent(wsl: &impl Wsl, distro: &DistroName, t: &DeleteTarget<'_>) -
     )
 }
 
-const SHARE_PREPARE_FAILED: &str = "the WSL2 shared mount could not be prepared";
+const SHARE_PREPARE_FAILED: &str = "the WSL2 shared mount could not be prepared. \
+     A share left by a create is released by a delete with the same --root (omitted or given)";
 const SHARE_RELEASE_FAILED: &str =
     "the WSL2 shared mount could not be released. Delete the container to reclaim it";
 const SHARE_RECLAIM_FAILED: &str = "the WSL2 shared mounts of the container could not be reclaimed";
@@ -1389,6 +1390,21 @@ mod tests {
             ShareWsl::new(Ok(Some(0))).run(&["start", "c1"]),
             (0, vec!["relay start c1".to_owned()])
         );
+    }
+
+    /// WIN-1: `--root` の省略と明示は別の綴りで、所有者の鍵が違う。省略で作った共有は明示の `delete` では
+    /// 外れず残り（別のコンテナの共有は外さない側）、省略の `delete` で外れる。
+    #[test]
+    fn win1_4679_root_omitted_and_explicit_are_distinct_owners() {
+        let owner = |line: &str| line.split(' ').nth(2).unwrap().to_owned();
+        let (_, created) = ShareWsl::new(Ok(Some(0))).run(&CREATE);
+        let (_, explicit) = ShareWsl::new(Ok(Some(0))).run(&["--root", "/r", "delete", "c1"]);
+        let (_, omitted) = ShareWsl::new(Ok(Some(0))).run(&["delete", "c1"]);
+        let k0 = owner(&created[0]);
+        let kr = OwnerId::scoped(Some("/r"), &OwnerId::parse("c1").unwrap());
+        assert_eq!(owner(&explicit[1]), kr.as_str());
+        assert_ne!(kr.as_str(), k0);
+        assert_eq!(owner(&omitted[1]), k0);
     }
 
     #[test]

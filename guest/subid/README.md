@@ -45,7 +45,7 @@ guest/subid/build.sh --tarball /path/to/shadow-4.20.4.tar.xz   # 取得済みの
 | ---- | -------- | ---- |
 | `--output-dir <dir>` | `GUEST_SUBID_OUTPUT_DIR` | 既定 `target/guest-subid/<版>/aarch64`。空または未存在のディレクトリのみ |
 | `--tarball <path>` | `GUEST_SUBID_TARBALL` | 取得済みの tarball を使う |
-| `--cc <compiler>` | `CC` | 既定 `cc`。文字種は `[A-Za-z0-9._/+-]` |
+| `--cc <compiler>` | `CC` | 既定 `cc`。文字種は `[A-Za-z0-9._/+-]`（相対パスは絶対パスにした後で検査するので、作業ディレクトリも空白を含まないこと。外れたら `bad-argument`） |
 | `--jobs N` | | 1〜256 |
 | `--build-timeout S` | | 既定 1800、1〜21600（make 1 回あたり） |
 

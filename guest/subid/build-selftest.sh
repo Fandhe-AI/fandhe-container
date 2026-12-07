@@ -240,6 +240,15 @@ rm -f "$sandbox/configure.args"
 expect_eq "relative cc: exit code" "0" "$(rc_of)"
 grep -qx -- "CC=$sandbox/./stubs/cc-musl" "$sandbox/configure.args" && ok || ng "relative cc: CC not absolute: $(grep '^CC=' "$sandbox/configure.args" 2>/dev/null)"
 
+# 9e. 空白を含む cwd からの相対の --cc は、絶対パスにすると空白を含むのでビルド前に断る
+mkdir -p "$sandbox/with space"
+cp "$stubs/cc-musl" "$sandbox/with space/cc-musl"
+rm -f "$sandbox/configure.args"
+(cd "$sandbox/with space" && run_build "${std_env[@]}" -- --output-dir "$sandbox/out9e" --cc ./cc-musl --tarball "$good_tar")
+expect_err "relative cc under a spaced cwd" 2 bad-argument
+[ ! -e "$sandbox/out9e" ] && ok || ng "relative cc under a spaced cwd: output created"
+[ ! -e "$sandbox/configure.args" ] && ok || ng "relative cc under a spaced cwd: configure ran"
+
 # 10. ビルド失敗: 1・出力を作らない
 run_build "GUEST_SUBID_LOCK=$lock_good" "GUEST_SUBID_UNAME_S=Linux" "GUEST_SUBID_MAKE=$stubs/make-fail" -- \
     --output-dir "$sandbox/out10" --cc "$cc" --tarball "$good_tar"

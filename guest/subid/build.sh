@@ -53,9 +53,14 @@ while [ $# -gt 0 ]; do
         *) err_code bad-argument "unknown argument: $1"; usage; exit 2 ;;
     esac
 done
-# configure と make の変数へそのまま渡すため、空白やシェルの記号を含む値は受けない。
+# configure は展開先へ cd して CC を使うため、相対パスは呼び出し元の cwd で絶対パスにする。
+case "$cc" in
+    /*) ;;
+    */*) cc="$PWD/$cc" ;;
+esac
+# configure と make の変数へそのまま渡すため、絶対パスにした後の値に空白やシェルの記号があれば受けない。
 if ! [[ "$cc" =~ ^[A-Za-z0-9._/+-]+$ ]]; then
-    err_code bad-argument "--cc contains characters outside [A-Za-z0-9._/+-]"
+    err_code bad-argument "--cc (as an absolute path) contains characters outside [A-Za-z0-9._/+-]"
     exit 2
 fi
 case "$output_dir$tarball_arg" in
@@ -151,11 +156,6 @@ trap cleanup EXIT
 trap 'exit 143' INT TERM
 work_dir="$(mktemp -d)" || { work_dir=""; err_code bad-environment "cannot create a temporary directory"; exit 2; }
 RUN_LIMITED_DIR="$work_dir"
-# configure は展開先へ cd して CC を使うため、相対パスは呼び出し元の cwd で絶対パスにする。
-case "$cc" in
-    /*) ;;
-    */*) cc="$PWD/$cc" ;;
-esac
 for t in tar xz "$make_cmd" "$cc"; do
     command -v "$t" >/dev/null 2>&1 || { err_code tool-missing "$t is required"; exit 2; }
 done

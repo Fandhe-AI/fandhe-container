@@ -11,7 +11,8 @@
 //! - 補助が無い・起動できないときは `FAILED_PRECONDITION`（5）の固定文言で、パスは載せない（ERR-1）
 //! - `setup` はホストの前提（WSL2 の導入など）の手順を示すため、中継せず cli がその場で出す（CLI-2）
 //! - サブコマンドが無い・不明な起動は中継せず `INVALID_ARGUMENT`（2）にする（補助の有無で終了コードを変えない）
-//! - Ctrl+C の扱いは補助側（#4680）で、cli 側は既定のまま
+//! - Ctrl+C・Ctrl+Break は補助（#4680）が扱う。cli は受けても終わらず、補助の終了を待ってその終了コードを返す
+//!   （ERR-2・#5249）。登録に失敗したら補助を起動せず `INTERNAL`
 //! - 終了待ちは [`RELAY_DEADLINE`] まで。過ぎたら補助を止めて `TIMEOUT`（7）
 //!
 //! 中継の判定と起動は OS に依らない std だけで書き、Windows 以外でも試験する（本番で呼ぶのは Windows だけ）。
@@ -39,6 +40,8 @@ pub(super) const MSG_HELPER_ABNORMAL: &str =
     "windows host helper ended without an exit code in 0..=255";
 pub(super) const MSG_HELPER_TIMEOUT: &str =
     "windows host helper did not finish before the deadline";
+#[cfg(windows)]
+const MSG_CTRL_HANDLER: &str = "console control handler could not be installed";
 
 /// 補助の終了を待つ上限（REPAIR-5）。
 ///
@@ -68,6 +71,10 @@ pub(super) fn runs_on_host(args: &[OsString]) -> bool {
 /// 本番の入口: 自分の実行ファイルの隣の補助へ中継する。
 #[cfg(windows)]
 pub(super) fn relay(args: &[OsString]) -> CliExit {
+    // 補助より先に cli が Ctrl+C で終わらないよう、起動前に受け口を足す（ERR-2・#5249）。
+    if crate::sys::add_console_ctrl_handler().is_err() {
+        return CliExit::Error(CliError::new(ErrorCode::Internal, MSG_CTRL_HANDLER));
+    }
     relay_recorded(
         std::env::current_exe().ok().as_deref(),
         args,

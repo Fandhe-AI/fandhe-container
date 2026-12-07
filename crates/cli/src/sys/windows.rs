@@ -2,6 +2,8 @@
 //! オーナー決定〔[#4](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856057084)・
 //! [範囲限定](https://github.com/Fandhe-AI/fandhe-container/issues/4#issuecomment-5856167174)〕）。
 //!
+//! コンソールの制御イベント（Ctrl+C・Ctrl+Break）の受け口も持つ（補助の終了を待つため。WIN-1・ERR-2・#5249）。
+//!
 //! 計測ログ（op ログ）の出力先の検査（`commands::create_start::op_log_windows`。SEC-1・REPAIR-4・CLI-1）が、開いた
 //! ハンドルの所有者 SID・DACL・ハードリンク数と、自プロセスのトークンの SID を読むために使う。std には
 //! セキュリティ記述子を読む API が無く、ハードリンク数（`number_of_links`）は unstable のため FFI で持つ。
@@ -23,6 +25,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `TOKEN_QUERY`（winnt.h）。
 const TOKEN_QUERY: u32 = 0x0008;
@@ -38,6 +41,9 @@ const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 /// `ERROR_INSUFFICIENT_BUFFER`（winerror.h）。
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+/// `CTRL_C_EVENT`・`CTRL_BREAK_EVENT`（wincon.h）。
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
 /// トークン情報のバッファの上限（SID は最大 68 バイト。余裕を持たせても無制限には確保しない）。
 const TOKEN_INFO_MAX: u32 = 4096;
 /// SID の副機関の数の上限（`SID_MAX_SUB_AUTHORITIES`）。
@@ -69,6 +75,12 @@ unsafe extern "system" {
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
     // SAFETY（宣言）: `BOOL GetFileInformationByHandle(HANDLE, LPBY_HANDLE_FILE_INFORMATION)`（fileapi.h）。
     fn GetFileInformationByHandle(handle: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
+    // SAFETY（宣言）: `BOOL SetConsoleCtrlHandler(PHANDLER_ROUTINE, BOOL)`（consoleapi.h）。受け口は
+    // `BOOL WINAPI HandlerRoutine(DWORD)`。
+    fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    // SAFETY（宣言）: `BOOL GenerateConsoleCtrlEvent(DWORD, DWORD)`（consoleapi2.h）。試験の入口だけが使う。
+    #[cfg(feature = "signal-test-support")]
+    fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_group_id: u32) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -305,10 +317,74 @@ pub(crate) fn link_count(file: &File) -> io::Result<u32> {
     Ok(info.number_of_links)
 }
 
+/// Ctrl+C・Ctrl+Break を受けた印。受け口が立て、下ろさない（試験が受信を確かめるために読む）。
+static CONSOLE_CTRL_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+/// コンソールの制御イベントの受け口。Ctrl+C・Ctrl+Break だけ印を立てて真（処理済み）を返し、既定の終了を止める。
+///
+/// 閉じる・ログオフ・シャットダウンは偽を返して既定の処理に任せる。システムが作る別スレッドから呼ばれる。
+extern "system" fn console_ctrl(ctrl_type: u32) -> i32 {
+    let ours = matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT);
+    if ours {
+        CONSOLE_CTRL_RECEIVED.store(true, Ordering::SeqCst);
+    }
+    i32::from(ours)
+}
+
+/// [`console_ctrl`] をプロセスの制御ハンドラの列へ足す。外す口は持たない。
+///
+/// `SetConsoleCtrlHandler(NULL, TRUE)`（無視）は子へ継承され補助も Ctrl+C を受けなくなるため使わない。
+pub(crate) fn add_console_ctrl_handler() -> io::Result<()> {
+    // SAFETY: 渡すのは `'static` の関数ポインタと「追加」の真だけで、ポインタやバッファの受け渡しは無い。
+    // 登録を外さないので、関数はプロセスの終了まで有効。関数は別スレッドから呼ばれるが、触るのは
+    // `Sync` な静的値（`AtomicBool`）だけで、panic せず（unwind が FFI 境界を越えない）、ブロックしない。
+    let ok = unsafe { SetConsoleCtrlHandler(Some(console_ctrl), 1) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Ctrl+C・Ctrl+Break を受けたか（試験の入口。feature `signal-test-support`）。
+#[cfg(feature = "signal-test-support")]
+pub(crate) fn console_ctrl_received() -> bool {
+    CONSOLE_CTRL_RECEIVED.load(Ordering::SeqCst)
+}
+
+/// 同じコンソールのプロセスグループ `group` へ Ctrl+Break を送る（試験の入口。feature `signal-test-support`）。
+#[cfg(feature = "signal-test-support")]
+pub(crate) fn send_ctrl_break(group: u32) -> io::Result<()> {
+    // SAFETY: 整数 2 つを渡すだけで、メモリの受け渡しは無い。届く先は呼び出し元とコンソールを共有する
+    // `group` のプロセスに限られる。
+    let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
+
+    /// WIN-1・ERR-2・#5249: Ctrl+C・Ctrl+Break だけを処理済みにして印を立てる。閉じる（2）・ログオフ（5）・
+    /// シャットダウン（6）は既定の処理へ回す。
+    #[test]
+    fn win1_5249_console_ctrl_handles_only_ctrl_c_and_break() {
+        for other in [2, 5, 6] {
+            assert_eq!(console_ctrl(other), 0, "{other}");
+        }
+        assert!(!CONSOLE_CTRL_RECEIVED.load(Ordering::SeqCst));
+        for ev in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            CONSOLE_CTRL_RECEIVED.store(false, Ordering::SeqCst);
+            assert_eq!(console_ctrl(ev), 1, "{ev}");
+            assert!(CONSOLE_CTRL_RECEIVED.load(Ordering::SeqCst), "{ev}");
+        }
+        assert!(add_console_ctrl_handler().is_ok());
+    }
 
     /// `BY_HANDLE_FILE_INFORMATION` の大きさと `nNumberOfLinks` の位置（fileapi.h。u32 13 個）。
     #[test]

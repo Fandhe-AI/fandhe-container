@@ -3,6 +3,7 @@
 //! cli の実バイナリを一時ディレクトリへ写し、隣に偽の補助（この試験バイナリ自身の複製）を置いて、
 //! 引数・標準入出力・終了コードと、補助が無いときの `FAILED_PRECONDITION`・`setup` がホストで終わることを照合する。
 //! 偽の補助は受けた引数を 1 行ずつファイルへ書き、stdin を stdout へ写し、stderr へ固定の行を出して 42 で終わる。
+//! 引数に [`CTRL_WAIT`] があれば、Ctrl+Break を受けて離す合図を待ってから 42 で終わる（ERR-2・#5249）。
 
 #[cfg(not(windows))]
 fn main() {
@@ -18,6 +19,7 @@ fn main() -> std::process::ExitCode {
 mod windows {
     use std::ffi::OsString;
     use std::io::{Read, Write};
+    use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, Output, Stdio};
     use std::time::{Duration, Instant};
@@ -35,6 +37,13 @@ mod windows {
     const USAGE_STDERR: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"usage: fandhe-container <create|start|stop|kill|delete|list|logs|exec|inspect|state|image|system|network|up|setup|doctor>\"}\n";
     /// 子の終了を待つ上限（REPAIR-5）。
     const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
+    /// 偽の補助に制御イベントを待たせる引数と、受け渡しの印のファイル（#5249）。
+    const CTRL_WAIT: &str = "--fake-ctrl-wait";
+    const CTRL_READY: &str = "ctrl-ready";
+    const CTRL_GOT: &str = "ctrl-got";
+    const CTRL_RELEASE: &str = "ctrl-release";
+    /// `CREATE_NEW_PROCESS_GROUP`（winbase.h）。Ctrl+Break を cli と補助のグループだけへ送るため。
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     pub fn main() -> ExitCode {
         let exe = std::env::current_exe().expect("exe");
@@ -124,13 +133,75 @@ mod windows {
         }
         println!("windows_host_relay: usage errors run on the host ok");
 
+        ctrl_break_waits_for_helper(&dir, &cli);
+        println!("windows_host_relay: ctrl+break waits for the helper exit code ok");
+
         let _ = std::fs::remove_dir_all(&dir);
         ExitCode::SUCCESS
+    }
+
+    /// WIN-1・ERR-2・#5249: cli は Ctrl+Break を受けても終わらず、補助の終了を待ってその終了コード（42）を返す。
+    fn ctrl_break_waits_for_helper(dir: &Path, cli: &Path) {
+        let mut child = Command::new(cli)
+            .args(["list", CTRL_WAIT])
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cli");
+        // 補助が起動して受け口を足した後（cli は補助を起動する前に足している）に送る。
+        wait_for("helper ready", || dir.join(CTRL_READY).exists());
+        fandhe_container_cli::console_ctrl_test::send_ctrl_break(child.id())
+            .expect("GenerateConsoleCtrlEvent");
+        wait_for("helper got ctrl+break", || dir.join(CTRL_GOT).exists());
+        assert!(
+            child.try_wait().expect("poll").is_none(),
+            "cli exited before the helper"
+        );
+        std::fs::write(dir.join(CTRL_RELEASE), b"").expect("release");
+        wait_for("cli exit", || child.try_wait().expect("poll").is_some());
+        let out = child.wait_with_output().expect("output");
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+    }
+
+    /// `cond` が真になるまで [`CHILD_TIMEOUT`] を上限に待つ。
+    fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+        let limit = Instant::now() + CHILD_TIMEOUT;
+        while !cond() {
+            assert!(
+                Instant::now() < limit,
+                "{what} did not happen within {CHILD_TIMEOUT:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 偽の補助で Ctrl+Break を受けるまで待ち、離す合図の後に 42 で終わる（本物の補助の #4680 を模す）。
+    fn fake_helper_ctrl_wait(dir: &Path) -> ExitCode {
+        fandhe_container_cli::console_ctrl_test::install().expect("install handler");
+        std::fs::write(dir.join(CTRL_READY), b"").expect("ready");
+        wait_for(
+            "ctrl+break",
+            fandhe_container_cli::console_ctrl_test::received,
+        );
+        std::fs::write(dir.join(CTRL_GOT), b"").expect("got");
+        wait_for("release", || dir.join(CTRL_RELEASE).exists());
+        ExitCode::from(42)
     }
 
     /// 偽の補助。引数をファイルへ、stdin を stdout へ写し、固定の stderr の行を出して 42 で終わる。
     fn fake_helper(exe: &Path) -> ExitCode {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        if args.iter().any(|a| a == CTRL_WAIT) {
+            return fake_helper_ctrl_wait(exe.parent().expect("dir"));
+        }
         let mut lines = String::new();
         for a in &args {
             lines.push_str(&a.to_string_lossy());

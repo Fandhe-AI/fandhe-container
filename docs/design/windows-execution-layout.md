@@ -109,6 +109,7 @@ Ctrl+C
 - 届かない場合の代替: 起動役が別の `wsl.exe --exec` でゲスト内の cli に停止要求を送る（入口は実装 issue で決める）
 - 猶予を過ぎたら、起動役は Job Object で `wsl.exe` の子孫を終了させ、ERR-2 の終了コードを返す。ゲスト側のプロセスが残るかどうかは未確認
 - 実装（#4680）: 猶予は 10 秒（`INTERRUPT_GRACE`）。受信後の期限は「気づいた時点 + 猶予」と元の期限の早い方で、過ぎたら `TIMEOUT`（7）。受け口は `crates/plugin-windows/src/sys.rs`
+- Windows 版の cli（補助の親）も CTRL_C と CTRL_BREAK を受けて終了せず、補助の終了を待ってその終了コードを返す。受け口は `crates/cli/src/sys/windows.rs` の自前宣言で、`windows-sys` を cli へ足さない（#5249・ERR-2）
 - 承認事項: `windows-sys` の feature に `Win32_System_Console` を足す必要がある（依存の更新。[dependency-policy](../../.claude/rules/dependency-policy.md)）。#4680 で追加済み（D8）
 
 導入・更新

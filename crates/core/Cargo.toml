@@ -141,6 +141,13 @@ name = "cgroups_oom"
 path = "tests/cgroups_oom.rs"
 harness = false
 
+# 委譲スコープの退避リーフ `fc-runtime` と `prepare`（通常経路・すでに葉にいる経路）の実 cgroup 試験（CORE-3・#4659）。
+# `prepare` が自プロセスを動かすため harness = false。委譲 cgroup v2 が必要な実機前提テストで `-- --ignored` 指定時のみ実行する。
+[[test]]
+name = "cgroup_pre_evacuated_real"
+path = "tests/cgroup_pre_evacuated_real.rs"
+harness = false
+
 # 基本デバイスノード作成（create_default_devices）の結合試験（CORE-1・TASK-27.6）。上と同じ理由で
 # harness = false。`-- --ignored` 指定時のみ実行する実機前提テスト（AGENTS.md）。
 # seccomp 適用後の遮断の結合試験（CORE-5・TASK-38.3・#178）。適用は単一スレッドを要するため harness = false。

@@ -531,6 +531,7 @@ mod tests {
             fd,
             controllers: ControllerSet::of(&[]),
             companions: Vec::new(),
+            pre_evacuated: false,
         }
     }
 
@@ -880,6 +881,7 @@ mod tests {
             fd: OwnedFd::from(std::fs::File::open(dir).unwrap()),
             controllers: ControllerSet::of(&[]),
             companions: Vec::new(),
+            pre_evacuated: false,
         }
     }
 

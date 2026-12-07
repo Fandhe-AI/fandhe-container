@@ -2,7 +2,8 @@
 //!
 //! 本ファイルの試験バイナリが 3 役を兼ねる（`harness = false`）。
 //! - 偽 `wsl.exe`: 自身を `wsl(.exe)` の名前で複製したもの。受けた argv・stdin を写し、指定の終了コードで終わる。
-//!   検出（`--version`・`-l -v`）には同じディレクトリの `scenario` ファイルの名前で応える
+//!   検出（`--version`・`-l -v`）には同じディレクトリの `scenario` ファイルの名前で、ゲスト内 CLI の
+//!   `--version` には `guest-version` ファイルの名前（無ければ一致）で応える
 //! - runner: `--relay-runner` で `exec_in_guest_with_program` と `finish` を、`--host-runner` で
 //!   起動役の main と同じ `run` を偽 `wsl.exe` へ向けて通し、その終了コードで終わる。
 //!   割り込みの場面は Ctrl+C の受け口を登録し、中継の開始から 200ms 後に印を立てる（実際のイベントは #4688）
@@ -20,15 +21,16 @@ use fandhe_container_platform_windows::instrument::{
     WinOpKind, WinOpOutcome, WinOpRecorder, WinOpSample, WinWarning,
 };
 use fandhe_container_platform_windows::wsl2::test_support::{
-    exec_in_guest_with_program, probe_with_program,
+    exec_in_guest_with_program, probe_with_program, query_guest_version_with_program,
 };
 use fandhe_container_platform_windows::wsl2::{
-    DistroName, MAX_RELAY_TIMEOUT, RelayInterrupt, Wsl2Error, Wsl2ErrorCode, Wsl2Status,
-    wsl_exe_path,
+    DistroName, GuestOutput, MAX_RELAY_TIMEOUT, RelayInterrupt, Wsl2Error, Wsl2ErrorCode,
+    Wsl2Status, wsl_exe_path,
 };
 use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 use fandhe_container_plugin_windows::{
-    GUEST_CLI, INTERRUPTED, StderrJsonRecorder, Wsl, finish, install_interrupt_relay, run,
+    GUEST_CLI, INTERRUPTED, StderrJsonRecorder, Wsl, finish, guest_version_line,
+    install_interrupt_relay, run,
 };
 
 #[path = "../../core/tests/support/reap.rs"]
@@ -114,6 +116,9 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
             print!("{out}");
             return ExitCode::from(code);
         }
+        ["-d", "Ubuntu", "--exec", guest, "--version"] if *guest == GUEST_CLI => {
+            return guest_version(exe, dir);
+        }
         _ => {}
     }
     fs::write(dir.join(MARKER), b"1").expect("marker");
@@ -145,6 +150,36 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
         _ => ExitCode::from(102),
     }
 }
+
+/// ゲスト内 CLI の `--version` の応答。`guest-version` の名前で、一致・不一致・形の崩れ・古い CLI・遅延を返す。
+fn guest_version(exe: &Path, dir: &Path) -> ExitCode {
+    let mode = fs::read_to_string(dir.join("guest-version")).unwrap_or_default();
+    match mode.as_str() {
+        "" | "match" => print!("{}", guest_version_line()),
+        "mismatch" => {
+            print!(
+                "{}",
+                guest_version_line().replace("\"version\":\"", "\"version\":\"9.")
+            );
+        }
+        "garbage" => println!("{GARBAGE}"),
+        "big" => print!("{}", "x".repeat(8 * 1024)),
+        // 版の口を持たない CLI は使い方の誤り（2）で、stdout は空。
+        "old" => {
+            eprintln!("usage: fandhe-container <command>");
+            return ExitCode::from(2);
+        }
+        "slow" => {
+            let _holder = spawn_holder(exe, dir);
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        _ => return ExitCode::from(105),
+    }
+    ExitCode::SUCCESS
+}
+
+/// 形の崩れの場面でゲストが出す文字列（起動役の stderr に載らないことを照合する）。
+const GARBAGE: &str = "secret-guest-output-4683 /home/someone";
 
 /// Windows だけ: 排他で開いたファイルを握り続ける孫を起動し、握ったことを待つ（Job による回収の観測点）。
 #[cfg(windows)]
@@ -230,7 +265,7 @@ fn runner(args: &[OsString]) -> ExitCode {
 
 /// 偽 `wsl.exe` と指定の `.wslconfig` へ向けた [`Wsl`]。それ以外は本番の [`SystemWsl`] と同じ関数を使う。
 ///
-/// 検出の期限は `run` の値（本番の 30 秒級）ではなく `probe` を使う（期限切れの場面を短く保つため）。
+/// 検出と版の照合の期限は `run` の値ではなく `probe` を使う（期限切れの場面を短く保つため）。
 ///
 /// [`SystemWsl`]: fandhe_container_plugin_windows::SystemWsl
 struct FakeWsl<'a> {
@@ -257,6 +292,15 @@ impl Wsl for FakeWsl<'_> {
 
     fn wslconfig(&self) -> Result<Option<WslConfig>, Wsl2Error> {
         wslconfig::load_with_recorder(self.cfg, &StderrJsonRecorder)
+    }
+
+    fn guest_version(
+        &self,
+        distro: &DistroName,
+        guest: &str,
+        _timeout: Duration,
+    ) -> Result<GuestOutput, Wsl2Error> {
+        query_guest_version_with_program(self.program, distro, guest, self.probe)
     }
 
     fn relay(
@@ -815,6 +859,56 @@ fn preflight_scenarios(root: &Path) {
     }
     assert!(dir.join(MARKER).exists(), "relay was not started");
     println!("relay: preflight then relay ok");
+
+    // 版の照合（WIN-1・CLI-1・#4683）。前処理の後・中継の前に、不一致・形の崩れは 5、期限切れは 7 で断る。
+    let mismatch = line(
+        "FAILED_PRECONDITION",
+        "the fandhe-container CLI in the WSL2 guest does not match this host launcher. \
+         Install the same version of fandhe-container in the WSL2 guest",
+    );
+    let version_timeout = line(
+        "TIMEOUT",
+        "the WSL2 guest CLI version check did not finish before the deadline",
+    );
+    let before_relay = [("wsl2.detect", "success"), ("wslconfig.load", "success")];
+    for (mode, probe, exit, expected) in [
+        ("mismatch", "10000", 5, &mismatch),
+        ("garbage", "10000", 5, &mismatch),
+        ("big", "10000", 5, &mismatch),
+        ("old", "10000", 5, &mismatch),
+        ("slow", "2000", 7, &version_timeout),
+    ] {
+        let _ = fs::remove_file(dir.join(MARKER));
+        fs::write(dir.join("guest-version"), mode).expect("guest-version");
+        let r = host(mode, &fake, "default-ok", probe, &no_cfg, &["exit", "3"]);
+        let rest = strip_lines(&r.stderr, &before_relay);
+        assert_eq!(
+            (r.code, r.stdout.as_str(), rest),
+            (Some(exit), "", expected.as_str()),
+            "{mode}"
+        );
+        assert!(!dir.join(MARKER).exists(), "{mode}: relay was started");
+        for leak in [root_str.as_str(), GARBAGE, "secret", "usage"] {
+            assert!(!r.stderr.contains(leak), "{mode}: {}", r.stderr);
+        }
+        if mode == "slow" {
+            assert!(
+                r.elapsed < Duration::from_secs(30),
+                "elapsed {:?}",
+                r.elapsed
+            );
+            #[cfg(windows)]
+            assert_grandchild_reclaimed(dir);
+        }
+    }
+    // 一致すれば中継へ進む（上の場面の既定。明示の `match` でも同じ）。
+    fs::write(dir.join("guest-version"), "match").expect("guest-version");
+    let r = pf("version-match", "default-ok", &no_cfg);
+    let mut ok = before_relay.to_vec();
+    ok.push(("wsl2.guest_relay", "success"));
+    assert_eq!((r.code, strip_lines(&r.stderr, &ok)), (Some(3), ""));
+    assert!(dir.join(MARKER).exists(), "relay was not started");
+    println!("relay: guest version check ok");
 }
 
 fn bad_args() -> Vec<OsString> {

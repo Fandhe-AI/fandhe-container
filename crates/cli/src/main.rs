@@ -4,6 +4,7 @@
 //! 3 は対象なし、6 は権限による拒否、8 は未実装など。
 //! `setup`（CLI-2）は OS 固有設定の要求ステップを stdout へ出す（Linux は rootful のときだけ要る特権ランチャーのインストール手順を 1 行表示して 0。表示のみで実行しない。#1454・#1722）。`start` は同じディレクトリの supervisor を起動して結果を受け取る（#1718）。supervisor は core の本番 launcher で起動する（実体の隣に `fandhe-container-launcher` があれば rootful のインストールとしてランチャー経由〔#2442〕。uid 0 の起動は権限検査に到達すれば `PERMISSION_DENIED`（6）の恒久拒否。#2241 の決定・#4709）。
 //! Windows では `setup` と使い方の誤り以外を同じディレクトリの補助 `fandhe-container-windows-host.exe` へ中継し、補助の終了コードを返す（#4675）。
+//! `--version` だけの起動は、どの OS でも版の 1 行 JSON を stdout へ出して 0 で終わる（WIN-1・CLI-1・#4683）。
 //! unix では起動時に SIGINT・SIGTERM・SIGHUP のハンドラを登録し、起動中の plugin へ転送してから終了する（#1513・PLUG-7）。
 //! 失敗時のエラー行は stderr の最終行の英語 1 行 JSON（ERR-1 の `code` / `message`。core 由来は `op` も）。
 //! `--plugin-path-search` で opt-in したときは、その前に PATH 候補ごとの警告行（共通ログ型。`level`・`event` つき。
@@ -12,6 +13,7 @@
 //! コマンド結果の行の後に stderr へ 1 行ずつ出す。記録であって失敗の判定ではないため終了コードは変えない（#1673・REPAIR-4・PLUG-7）。
 //! 非 Linux の監査の縮退の通知（`commands::take_deferred_audit_notices`。#4943）はコマンド結果の行の直前に出す（ERR-1）。
 
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -19,17 +21,29 @@ use std::time::Duration;
 const DEFERRED_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // 版の問い合わせは Windows でも中継せず、この実行ファイルの版を答える（WIN-1・CLI-1）。
+    if fandhe_container_cli::commands::is_version_request(&args) {
+        let line = fandhe_container_cli::commands::version_line(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("GITHUB_SHA"),
+        );
+        return match writeln!(std::io::stdout().lock(), "{line}") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     // 親が受けたシグナルを起動中の plugin へ転送する。登録に失敗したらコマンドを実行せず（fail-closed）、
     // その失敗もコマンド結果と同じ期限付きの出力経路へ流す（main で無期限に書かない。REPAIR-5・#1778）。
     #[cfg(unix)]
     let exit = match fandhe_container_cli::signals::install_signal_forwarding() {
-        Ok(()) => fandhe_container_cli::commands::run(std::env::args_os().skip(1)),
+        Ok(()) => fandhe_container_cli::commands::run(args),
         Err(e) => fandhe_container_cli::commands::CliExit::Error(e),
     };
     #[cfg(windows)]
-    let exit = fandhe_container_cli::commands::run_windows_host(std::env::args_os().skip(1));
+    let exit = fandhe_container_cli::commands::run_windows_host(args);
     #[cfg(not(any(unix, windows)))]
-    let exit = fandhe_container_cli::commands::run(std::env::args_os().skip(1));
+    let exit = fandhe_container_cli::commands::run(args);
     let code = exit.exit_code();
     // plugin feature が無効なら plugin を起動できず、延期した後始末の記録も無い（PLUG-3・#3204）。
     #[cfg(feature = "plugin")]

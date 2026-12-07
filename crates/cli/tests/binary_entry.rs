@@ -2793,6 +2793,24 @@ fn cli1_cli2_setup_on_macos_prints_steps_with_instructions() {
     );
 }
 
+/// WIN-1・CLI-1（#4683）: `--version` は版の 1 行を stdout へ出して 0。どの OS でも中継しない。
+#[test]
+fn win1_cli1_4683_version_prints_one_json_line() {
+    let out = run(&["--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    let build = option_env!("GITHUB_SHA")
+        .filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or("unknown");
+    assert_eq!(
+        String::from_utf8(out.stdout).expect("utf8"),
+        format!(
+            "{{\"name\":\"fandhe-container\",\"version\":\"{}\",\"build\":\"{build}\"}}\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_eq!(String::from_utf8(out.stderr).expect("utf8"), "");
+}
+
 /// CLI-1・CLI-2・REPAIR-3（#2452）: Windows の setup は 3 ステップを手順の文言つきで stdout へ出し、自動適用未実装のため 8 で失敗する。
 #[cfg(target_os = "windows")]
 #[test]

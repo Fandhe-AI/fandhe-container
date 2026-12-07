@@ -417,6 +417,22 @@ pub fn take_deferred_audit_notices() -> Vec<u8> {
     }
 }
 
+/// argv が `--version` の 1 つだけか（版の問い合わせ。WIN-1・CLI-1）。ほかの組み合わせは従来どおり使い方の誤り。
+pub fn is_version_request(args: &[OsString]) -> bool {
+    matches!(args, [a] if a == "--version")
+}
+
+/// `--version` が stdout へ出す 1 行（改行を含まない）。
+///
+/// Windows の起動役（crates/plugin-windows の `guest_version_line`）が同じ形を組み、バイト列で照合する
+/// （docs/design/windows-execution-layout.md 7 節）。`build` は 16 進の文字列だけを採り、ほかは `unknown`。
+pub fn version_line(version: &str, build: Option<&str>) -> String {
+    let build = build
+        .filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or("unknown");
+    format!("{{\"name\":\"fandhe-container\",\"version\":\"{version}\",\"build\":\"{build}\"}}")
+}
+
 /// argv（プログラム名を除く）を解釈して実行する。
 ///
 /// `create` / `start` / `stop` / `delete` / `list` / `logs` は core を呼ぶ（TASK-79.2.1・TASK-79.2.2・TASK-79.3）。
@@ -620,6 +636,40 @@ mod tests {
         let mut buf = Vec::new();
         e.write_stderr(&mut buf).expect("write");
         String::from_utf8(buf).expect("utf8")
+    }
+
+    /// WIN-1・CLI-1（#4683）: 版の行の形と、`--version` 単独だけが問い合わせであること。
+    #[test]
+    fn win1_cli1_4683_version_line_and_request() {
+        assert_eq!(
+            version_line("0.0.0", None),
+            "{\"name\":\"fandhe-container\",\"version\":\"0.0.0\",\"build\":\"unknown\"}"
+        );
+        assert_eq!(
+            version_line("1.2.3", Some("0a1B2c")),
+            "{\"name\":\"fandhe-container\",\"version\":\"1.2.3\",\"build\":\"0a1B2c\"}"
+        );
+        for bad in ["", "abc\"", "12 34", "g00d"] {
+            assert_eq!(
+                version_line("0.0.0", Some(bad)),
+                "{\"name\":\"fandhe-container\",\"version\":\"0.0.0\",\"build\":\"unknown\"}",
+                "{bad:?}"
+            );
+        }
+        assert!(is_version_request(&args(&["--version"])));
+        for v in [
+            &[][..],
+            &["--version", "list"][..],
+            &["list", "--version"][..],
+            &["--root", "/r", "--version"][..],
+            &["-V"][..],
+        ] {
+            assert!(!is_version_request(&args(v)), "{v:?}");
+        }
+        // 問い合わせ以外の `--version` は従来どおり使い方の誤り（2）。
+        let mut out = Vec::new();
+        let e = run_to(args(&["--version", "list"]), &mut out);
+        assert_eq!((e.exit_code(), out.len()), (2, 0));
     }
 
     /// CLI-1: 6 コマンド名が列挙値に対応する。

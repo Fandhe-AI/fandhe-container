@@ -426,6 +426,59 @@ pub(crate) fn exec_in_guest_with_program(
     run::run_inherit(program, &argv, timeout, interrupt)
 }
 
+/// [`query_guest_version`] の stdout の上限バイト数（REPAIR-5）。
+pub const MAX_GUEST_VERSION_BYTES: usize = 4 * 1024;
+
+/// ゲスト内コマンドの終了コードと stdout（[`query_guest_version`] の結果）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestOutput {
+    /// ゲスト側の終了コード（`wsl.exe` が返したもの）。
+    pub code: Option<i32>,
+    /// stdout（[`MAX_GUEST_VERSION_BYTES`] 以下）。
+    pub stdout: Vec<u8>,
+}
+
+/// `wsl.exe -d <distro> --exec <guest_exe> --version` の出力を回収する（WIN-1・CLI-1・REPAIR-5）。
+///
+/// - 前提: `guest_exe` は [`exec_in_guest`] と同じ形の絶対パス
+/// - エラー: `timeout`（1ms〜[`MAX_WSL_TIMEOUT`]）・パスの不正は `INVALID_ARGUMENT`、期限切れは `TIMEOUT`、
+///   stdout・stderr が [`MAX_GUEST_VERSION_BYTES`] を超えたら `RESOURCE_EXHAUSTED`（どちらも子孫を回収済み）
+pub fn query_guest_version(
+    distro: &DistroName,
+    guest_exe: &str,
+    timeout: Duration,
+) -> Result<GuestOutput, Wsl2Error> {
+    check_timeout(timeout)?;
+    query_guest_version_with_program(&wsl_exe_path()?, distro, guest_exe, timeout)
+}
+
+pub(crate) fn query_guest_version_with_program(
+    program: &Path,
+    distro: &DistroName,
+    guest_exe: &str,
+    timeout: Duration,
+) -> Result<GuestOutput, Wsl2Error> {
+    check_timeout(timeout)?;
+    if !guest_exe.starts_with('/') || !relay_arg_ok(guest_exe) {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "guest executable must be an absolute path",
+        ));
+    }
+    let argv = ["-d", distro.as_str(), "--exec", guest_exe, "--version"];
+    let out = run::run_capture(
+        program,
+        &argv,
+        &[("WSL_UTF8", "1")],
+        timeout,
+        MAX_GUEST_VERSION_BYTES,
+    )?;
+    Ok(GuestOutput {
+        code: out.code,
+        stdout: out.stdout,
+    })
+}
+
 /// テスト専用: 実行するプログラムを差し替えて公開 API と同じ処理（起動・出力解析・エラー変換）を行う。
 ///
 /// feature `wsl2-test-support` でのみ公開する（結合試験 `tests/wsl2_detect.rs`・`tests/wsl2_mount.rs` が
@@ -462,6 +515,16 @@ pub mod test_support {
             interrupt,
             recorder,
         )
+    }
+
+    /// `program` を `wsl.exe` とみなす [`super::query_guest_version`]。
+    pub fn query_guest_version_with_program(
+        program: &Path,
+        distro: &DistroName,
+        guest_exe: &str,
+        timeout: Duration,
+    ) -> Result<super::GuestOutput, Wsl2Error> {
+        super::query_guest_version_with_program(program, distro, guest_exe, timeout)
     }
 
     /// `program` を `wsl.exe` とみなす [`super::query_version`]。

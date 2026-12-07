@@ -47,6 +47,11 @@ doc = false
 # 満たさない target があるとエラーで止まるため。feature なしでは 0 件の test target になる）。
 # 公開 API だけを使う結合試験（tests/wsl2_public_api.rs）は feature なしで実行される。
 
+# 共有名 MountName（`b-<コンテナ ID の SHA-256 の先頭 16 バイト>`）の導出（WIN-1・#4677）。
+# 承認: https://github.com/Fandhe-AI/fandhe-container/issues/4677#issuecomment-7467651337
+[dependencies]
+sha2.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

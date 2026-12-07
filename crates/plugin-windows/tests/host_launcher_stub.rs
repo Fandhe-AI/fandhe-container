@@ -23,10 +23,10 @@ fn win1_repair3_4674_host_launcher_stops_before_distro_selection() {
     assert!(ok, "{:?} {stderr}", out.status.code());
 }
 
-/// WIN-1・OCI-5・ERR-2: パスの拒否は wsl.exe の解決より前に `INVALID_ARGUMENT`（終了コード 2）で、パスを載せない。
+/// WIN-1・OCI-5・ERR-2: パス・コンテナ ID の拒否は wsl.exe の解決より前に `INVALID_ARGUMENT`（終了コード 2）で、パスを載せない。
 #[test]
 fn win1_err2_4677_path_args_rejected_before_wsl() {
-    let cases: [(&[&str], &str); 2] = [
+    let cases: [(&[&str], &str); 3] = [
         (
             &["--root", "C:\\state", "list"],
             "--root must be an absolute guest path starting with /",
@@ -34,6 +34,10 @@ fn win1_err2_4677_path_args_rejected_before_wsl() {
         (
             &["create", "--bundle", "C:\\a\\CON.txt", "c1"],
             "a host path argument cannot be mapped to the WSL2 guest",
+        ),
+        (
+            &["create", "--bundle", "C:\\b", "a/b"],
+            "the container id cannot be used to name a WSL2 shared mount",
         ),
     ];
     for (argv, message) in cases {

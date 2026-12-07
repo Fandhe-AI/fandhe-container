@@ -159,6 +159,22 @@ impl MountName {
         Ok(Self(s.to_string()))
     }
 
+    /// コンテナ ID から決まる共有名 `b-<hex32>`（WIN-1・設計 5 節）。
+    ///
+    /// `<hex32>` は ID の SHA-256 の先頭 16 バイトの小文字 hex で、接頭辞込み 34 バイト。64 文字の ID を
+    /// そのまま埋め込むと [`MAX_MOUNT_NAME_LEN`] を超えるため短縮する。衝突は準備の時に拒否する
+    /// （[`prepare_virtiofs_launch`] の `INVALID_ARGUMENT`）。
+    pub fn for_container(owner: &OwnerId) -> Self {
+        use sha2::{Digest as _, Sha256};
+        use std::fmt::Write as _;
+        let digest = Sha256::digest(owner.as_str().as_bytes());
+        let mut s = String::from("b-");
+        for b in digest.iter().take(16) {
+            let _ = write!(s, "{b:02x}");
+        }
+        Self(s)
+    }
+
     /// 検証済みの文字列。
     pub fn as_str(&self) -> &str {
         &self.0
@@ -1643,6 +1659,31 @@ fn prepare_with_exec(
     prepare_with_exec_cancel(status, virtiofs, req, exec, recovery, &|| false)
 }
 
+/// 準備の前からマウント先が埋まっていたときの拒否（どの場合も mount しない。fail-closed）。
+///
+/// 所有者つきの要求で、埋めているのが自分の記録でなければ、共有名が別のコンテナで使われているとして
+/// `INVALID_ARGUMENT`（設計 5 節）。所有者なし・自分の記録・記録の検索の失敗や改ざんは `FAILED_PRECONDITION`。
+fn occupied(
+    distro: &DistroName,
+    owner: Option<&OwnerId>,
+    target: &str,
+    exec: Exec<'_>,
+) -> Wsl2Error {
+    let already = precondition("a shared mount target is already mounted");
+    let Some(owner) = owner else { return already };
+    let out = match exec(&lookup_argv(distro, owner), MAX_OUTPUT_BYTES) {
+        Ok(out) if out.success => out,
+        Ok(_) => return already,
+        Err(e) => return e,
+    };
+    match parse_lookup_output(&out.stdout) {
+        Ok(l) if l.rejected == 0 && !l.records.iter().any(|r| r.guest_path == target) => {
+            invalid("the shared mount name is used by another container")
+        }
+        _ => already,
+    }
+}
+
 /// 停止要求により起動を打ち切ったときの失敗（WIN-2。呼び出し側の SIGTERM 等。TASK-116.5）。
 fn cancelled() -> Wsl2Error {
     precondition("the launch was cancelled by a shutdown request")
@@ -1684,7 +1725,7 @@ fn prepare_with_exec_cancel(
     for m in &req.mounts {
         let target = m.guest_path();
         if before.iter().any(|e| e.mount_point == target) {
-            return Err(precondition("a shared mount target is already mounted").into());
+            return Err(occupied(distro, req.owner.as_ref(), &target, &mut *exec).into());
         }
     }
     let before_ids: Vec<u32> = before.iter().map(|e| e.mount_id).collect();
@@ -5016,6 +5057,56 @@ mod tests {
                 "owner id must be 1-255 characters of [A-Za-z0-9._-], not '.' or '..'"
             );
         }
+    }
+
+    /// WIN-1: 共有名は ID の SHA-256 の先頭 16 バイトの小文字 hex に `b-` を付けた 34 バイト。
+    #[test]
+    fn win1_4677_mount_name_for_container() {
+        let id64 = "0123456789abcdef".repeat(4);
+        for (id, want) in [
+            (id64.as_str(), "b-a8ae6e6ee929abea3afcfc5258c8ccd6"),
+            ("c1", "b-d0f631ca1ddba8db3bcfcb9e057cdc98"),
+        ] {
+            let n = MountName::for_container(&owner(id));
+            assert_eq!(n.as_str(), want);
+            assert_eq!(n.as_str().len(), 34);
+            assert!(
+                n.as_str()[2..]
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            );
+            assert_eq!(MountName::parse(n.as_str()).unwrap(), n);
+        }
+        let long = "x".repeat(MAX_OWNER_ID_LEN);
+        assert_eq!(MountName::for_container(&owner(&long)).as_str().len(), 34);
+    }
+
+    /// WIN-1: 共有名のマウント先を別のコンテナの記録が使っていれば `INVALID_ARGUMENT`、
+    /// 自分の記録なら `FAILED_PRECONDITION`。どちらも mount しない。
+    #[test]
+    fn win1_4677_shared_name_collision_is_invalid_argument() {
+        let name = MountName::for_container(&owner("other"))
+            .as_str()
+            .to_string();
+        let mut g = Guest::new("virtiofs");
+        drop(prepare_owned(
+            &mut g,
+            "other",
+            vec![sm("C:\\a", &name, false)],
+        ));
+        let calls = g.mount_calls;
+        let r = req(vec![sm("C:\\b", &name, false)]).with_owner(owner("mine"));
+        let e = drive(&mut g, &r, VirtiofsState::Enabled).unwrap_err();
+        assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument);
+        assert_eq!(
+            e.message(),
+            "the shared mount name is used by another container"
+        );
+        let r = req(vec![sm("C:\\a", &name, false)]).with_owner(owner("other"));
+        let e = drive(&mut g, &r, VirtiofsState::Enabled).unwrap_err();
+        assert_eq!(e.code(), Wsl2ErrorCode::FailedPrecondition);
+        assert_eq!(g.mount_calls, calls);
+        assert!(g.umounts.is_empty());
     }
 
     /// コンテナ ID は mount スクリプトの `$5` に渡り、未設定は印 `.`（実在の ID と衝突しない）。

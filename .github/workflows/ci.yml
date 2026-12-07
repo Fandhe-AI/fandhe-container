@@ -3076,6 +3076,40 @@ jobs:
             --forbid 'PRECONDITION FAILED' --forbid 'delete_cgroup_real: cleanup incomplete' \
             --summary
 
+      # cgroup_pre_evacuated_real（core・CORE-3・REPAIR-12・#4659）: 退避リーフ fc-runtime の通常経路と
+      # 退避済みの経路の prepare、試験用ルートの実 cgroupfs への差し替え。自分の cgroup を委譲スコープとして
+      # 使うため、委譲スコープの中で直接実行する。
+      - name: cgroup_pre_evacuated_real のビルド（実機前提テスト。CORE-3・#4659）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          json="${RUNNER_TEMP}/cgroup-pre-evacuated-build.json"
+          cargo test -p fandhe-container-core --test cgroup_pre_evacuated_real \
+            --no-run --message-format=json > "${json}"
+          sel='select(.profile.test == true and .target.name == "cgroup_pre_evacuated_real") | .executable'
+          bins="$(jq -r "${sel}" "${json}" | grep -v '^null$' | sort -u)"
+          if [ -z "${bins}" ] || [ "$(printf '%s\n' "${bins}" | wc -l)" -ne 1 ]; then
+            echo "::error::cgroup_pre_evacuated_real test binary not uniquely identified" >&2
+            exit 1
+          fi
+          echo "CPE_BIN=${bins}" >> "$GITHUB_ENV"
+
+      - name: cgroup_pre_evacuated_real の実行（実機前提テスト・--ignored・委譲スコープ。CORE-3・#4659）
+        if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/cgroup_pre_evacuated_real.log"
+          USER="$(id -un)" \
+            scripts/run-in-user-scope.sh --name cgroup_pre_evacuated_real --deadline 540 --log "${log}" -- \
+              "${CPE_BIN}" --ignored
+          scripts/check-success-lines.sh --name cgroup_pre_evacuated_real \
+            --src crates/core/tests/cgroup_pre_evacuated_real.rs \
+            --log "${log}" --select '^cgroup_pre_evacuated_real: ok ' --min 4 \
+            --forbid 'PRECONDITION FAILED' --forbid 'not applicable' --forbid 'cgroup_pre_evacuated_real: ignored' \
+            --summary
+
       - name: start_recover_real の実行（実機前提テスト・--ignored・委譲スコープ。CORE-2・SEC-1・OCI-6・#2011・#3105・#4780）
         if: runner.os == 'Linux' && env.HANG_PROBE != 'true' && env.PART_REAL_MACHINE == 'true'
         timeout-minutes: 10

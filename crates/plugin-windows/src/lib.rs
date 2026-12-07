@@ -337,8 +337,9 @@ pub fn select_distro(status: &Wsl2Status) -> Option<DistroName> {
 ///
 /// - 前提: `probe` は合計期限 [`PREFLIGHT_TIMEOUT`] の検出（distro の判定を含まない）。成否と所要時間を
 ///   `recorder` へ `wsl2.detect` として 1 件記録する（REPAIR-4）。`wslconfig` は選択の成功後にだけ呼ぶ
-/// - エラー: 固定の英文の 1 行を stderr へ出し、終了コードを返す（ERR-2）。検出の失敗・distro の不適合・
-///   `.wslconfig` が読めない（symlink・上限超過・解析不能）はそれぞれ別の文言の `FAILED_PRECONDITION`（5）
+/// - エラー: 固定の英文の 1 行を stderr へ出し、終了コードを返す（ERR-2）。検出の失敗（出力を解けない
+///   を含む）・distro の不適合・`.wslconfig` が読めない（symlink・上限超過・解析不能）はそれぞれ別の
+///   文言の `FAILED_PRECONDITION`（5）
 /// - virtiofs の有無は見ない。既定の方針は 9P へ降格して続け、警告はマウント後の観測で出すため（WIN-2）
 pub fn preflight(
     probe: impl FnOnce() -> Result<Wsl2Status, WinError>,
@@ -347,7 +348,7 @@ pub fn preflight(
 ) -> Result<DistroName, u8> {
     let status =
         record_win_op(recorder, WinOpKind::Wsl2Detect, probe).map_err(|e| match e.code() {
-            WinErrorCode::NotFound | WinErrorCode::FailedPrecondition => {
+            WinErrorCode::NotFound | WinErrorCode::FailedPrecondition | WinErrorCode::DataLoss => {
                 emit(5, "FAILED_PRECONDITION", DETECT_FAILED)
             }
             WinErrorCode::Timeout => emit(7, "TIMEOUT", DETECT_TIMEOUT),
@@ -755,9 +756,11 @@ mod tests {
     #[test]
     fn win1_repair4_4676_preflight_exit_codes_and_detect_sample() {
         let err = |c| WinError::new(c, "x");
-        let cases: [(Result<Wsl2Status, WinError>, u8); 5] = [
+        let cases: [(Result<Wsl2Status, WinError>, u8); 6] = [
             (Err(err(WinErrorCode::NotFound)), 5),
             (Err(err(WinErrorCode::FailedPrecondition)), 5),
+            // 出力を解けない（版の差など）も検出の失敗。
+            (Err(err(WinErrorCode::DataLoss)), 5),
             (Err(err(WinErrorCode::Timeout)), 7),
             (Err(err(WinErrorCode::PermissionDenied)), 6),
             (Err(err(WinErrorCode::Internal)), 1),

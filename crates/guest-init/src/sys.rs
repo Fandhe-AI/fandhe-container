@@ -4,6 +4,7 @@
 //! pid は -1 固定・flags は 0 か `WNOHANG` の 2 値だけ。MAC-4・#2269）に使う。協調停止（MAC-4・#2270）の
 //! ためのシグナル受信（`sigprocmask`・`sigtimedwait`）・全プロセスへの終了要求（`kill(-1)`）・`sync`・
 //! `reboot(RB_POWER_OFF)`、cgroup v2 の mount とゲスト内 CLI の降格つき起動（[`spawn_dropped`]。MAC-4・CORE-3・#4658）
+//! と、ゲスト内 CLI の中継の vsock の待ち受け（`socket`・`bind`・`listen`・`accept4`。MAC-4・#2273）
 //! も持つ。ホストを巻き込む `kill(-1)`・`reboot` は PID 1 以外では syscall を呼ばない。公開するのは用途別の安全な関数
 //! （virtiofs・proc・sysfs・devtmpfs）だけで、任意の flags / data は型の上で渡せない（`MS_BIND`・
 //! `MS_MOVE`・`MS_REMOUNT` を呼び出し側が組めない。REPAIR-2）。`unsafe fn` は外へ出さない。`extern "C"` 宣言は自前（外部クレートを使わない）。`libc` との機械照合
@@ -102,6 +103,12 @@ const SIGTERM: i32 = 15;
 const SIGCHLD: i32 = 17;
 /// `SIGPWR`（x86_64・aarch64 の Linux で 30。停止要求として使う。mips・alpha 等では値が違うため流用しない）。
 const SIGPWR: i32 = 30;
+/// vsock（`linux/socket.h`・`linux/net.h`・`asm-generic/fcntl.h`。x86_64・aarch64 で同値）。
+const AF_VSOCK: i32 = 40;
+const SOCK_STREAM: i32 = 1;
+const SOCK_CLOEXEC: i32 = O_CLOEXEC;
+/// 任意の CID で受ける（`VMADDR_CID_ANY`。`linux/vm_sockets.h`）。接続元の CID は accept 後に呼び出し元が判定する。
+const VMADDR_CID_ANY: u32 = u32::MAX;
 /// `sigprocmask` の how。ブロック集合に加える。
 const SIG_BLOCK: i32 = 0;
 /// `sigprocmask` の how。ブロック集合を置き換える（降格つき起動の子でマスクを空へ戻す。#4658）。
@@ -180,6 +187,45 @@ unsafe extern "C" {
 
     // SAFETY（宣言そのものの妥当性）: `int getgroups(int size, gid_t list[])`。size 0 なら list を読み書きせず件数を返す。
     fn getgroups(size: i32, list: *mut u32) -> i32;
+
+    // SAFETY（宣言そのものの妥当性）: `int socket(int, int, int)`・`int listen(int, int)`。
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn listen(fd: i32, backlog: i32) -> i32;
+    // SAFETY（宣言そのものの妥当性）: `int bind(int, const struct sockaddr *, socklen_t)`・
+    // `int accept4(int, struct sockaddr *, socklen_t *, int)`。アドレスは `sockaddr_vm` に限って渡す。
+    fn bind(fd: i32, addr: *const SockaddrVm, addrlen: u32) -> i32;
+    fn accept4(fd: i32, addr: *mut SockaddrVm, addrlen: *mut u32, flags: i32) -> i32;
+}
+
+/// `struct sockaddr_vm`（`linux/vm_sockets.h`）と同じレイアウト。
+#[repr(C)]
+struct SockaddrVm {
+    svm_family: u16,
+    svm_reserved1: u16,
+    svm_port: u32,
+    svm_cid: u32,
+    svm_flags: u8,
+    svm_zero: [u8; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<SockaddrVm>() == 16);
+/// `svm_family` に入れる `AF_VSOCK`（`sa_family_t` は u16）。
+const AF_VSOCK_FAMILY: u16 = 40;
+const _: () = assert!(AF_VSOCK_FAMILY as i32 == AF_VSOCK);
+/// `socklen_t` に渡す長さ（上の assert により 16）。
+const SOCKADDR_VM_LEN: u32 = core::mem::size_of::<SockaddrVm>() as u32;
+
+impl SockaddrVm {
+    fn new(cid: u32, port: u32) -> Self {
+        Self {
+            svm_family: AF_VSOCK_FAMILY,
+            svm_reserved1: 0,
+            svm_port: port,
+            svm_cid: cid,
+            svm_flags: 0,
+            svm_zero: [0; 3],
+        }
+    }
 }
 
 /// カーネルの `sigset_t` を包む glibc・musl の 1024 bit の集合（128 バイト）。
@@ -227,7 +273,8 @@ fn single_element(name: &str) -> io::Result<CString> {
 
 fn wrap_fd(rc: i32) -> io::Result<OwnedFd> {
     if rc >= 0 {
-        // SAFETY: `rc` は直前の成功した `openat` が返した fd で、他に所有者がいない。
+        // SAFETY: `rc` は直前に成功した fd を返す syscall（`openat`・`socket`・`accept4` など）の戻り値で、
+        // 他に所有者がいない。
         Ok(unsafe { OwnedFd::from_raw_fd(rc) })
     } else {
         // 直後に errno を取る（間に libc 呼び出しを挟まない）。
@@ -718,6 +765,47 @@ fn check(rc: i32) -> io::Result<()> {
     }
 }
 
+/// 任意の CID・`port` で待ち受ける blocking の vsock listener を開く（ゲスト内 CLI の中継。MAC-4・#2273）。
+/// 接続元の判定は [`vsock_accept`] が返す CID で呼び出し元が行う。
+pub fn vsock_listen(port: u32, backlog: i32) -> io::Result<OwnedFd> {
+    if !SUPPORTED {
+        return Err(io::Error::from_raw_os_error(ENOSYS));
+    }
+    // SAFETY: 整数引数のみの syscall。成功時の fd は `wrap_fd` が所有へ移す。
+    let fd = wrap_fd(unsafe { socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0) })?;
+    let sa = SockaddrVm::new(VMADDR_CID_ANY, port);
+    // SAFETY: `sa` は有効な 16 バイトの `sockaddr_vm` で、長さに `SOCKADDR_VM_LEN` を渡す。カーネルは読むだけ。
+    check(unsafe { bind(fd.as_raw_fd(), &raw const sa, SOCKADDR_VM_LEN) })?;
+    // SAFETY: 整数引数のみの syscall。`fd` は所有中で有効。
+    check(unsafe { listen(fd.as_raw_fd(), backlog) })?;
+    Ok(fd)
+}
+
+/// 接続を 1 件受け、接続の fd（CLOEXEC）と接続元の CID を返す。
+/// - エラー: accept の errno。カーネルが返したアドレスの長さ・family が vsock でなければ fd を閉じて `EINVAL`
+pub fn vsock_accept(listener: BorrowedFd<'_>) -> io::Result<(OwnedFd, u32)> {
+    if !SUPPORTED {
+        return Err(io::Error::from_raw_os_error(ENOSYS));
+    }
+    let mut sa = SockaddrVm::new(0, 0);
+    let mut len = SOCKADDR_VM_LEN;
+    // SAFETY: `sa` は 16 バイトの書き込み先、`len` はその長さで、どちらも呼び出しが戻るまで生存する。
+    // カーネルは `len` を超えて書かない。`listener` は借用中で有効。
+    let rc = unsafe {
+        accept4(
+            listener.as_raw_fd(),
+            &raw mut sa,
+            &raw mut len,
+            SOCK_CLOEXEC,
+        )
+    };
+    let fd = wrap_fd(rc)?;
+    if len < SOCKADDR_VM_LEN || i32::from(sa.svm_family) != AF_VSOCK {
+        return Err(io::Error::from_raw_os_error(EINVAL));
+    }
+    Ok((fd, sa.svm_cid))
+}
+
 /// 自前の FFI 宣言・定数と `libc`（dev-dependencies のみ）のコンパイル時照合（#2076・#1318・MVM-4・REPAIR-12。
 /// 方式は docs/design/ffi-libc-check.md）。食い違えば const 評価（E0080）か型不一致（E0308）で
 /// ビルドが落ちる。評価されるターゲット: x86_64-unknown-linux-gnu（ネイティブ）、
@@ -844,6 +932,38 @@ mod libc_abi {
     type GetgroupsFn = unsafe extern "C" fn(libc::c_int, *mut libc::gid_t) -> libc::c_int;
     const _: GetgroupsFn = getgroups;
     const _: GetgroupsFn = libc::getgroups;
+    // vsock の受け口（#2273）。`sockaddr_vm` の配置は `libc` の旧ヘッダ形（`svm_zero: [u8; 4]`）と比べ、
+    // 自前の `svm_flags`(1) + `svm_zero`(3) が同じ末尾 4 バイトを占めることを見る（io の `sys::vsock` と同じ）。
+    const _: () = {
+        use core::mem::{align_of, offset_of, size_of};
+        assert!(AF_VSOCK == libc::AF_VSOCK);
+        assert!(SOCK_STREAM == libc::SOCK_STREAM);
+        assert!(SOCK_CLOEXEC == libc::SOCK_CLOEXEC);
+        assert!(VMADDR_CID_ANY == libc::VMADDR_CID_ANY);
+        assert!(size_of::<SockaddrVm>() == size_of::<libc::sockaddr_vm>());
+        assert!(align_of::<SockaddrVm>() == align_of::<libc::sockaddr_vm>());
+        assert!(offset_of!(SockaddrVm, svm_family) == offset_of!(libc::sockaddr_vm, svm_family));
+        assert!(offset_of!(SockaddrVm, svm_port) == offset_of!(libc::sockaddr_vm, svm_port));
+        assert!(offset_of!(SockaddrVm, svm_cid) == offset_of!(libc::sockaddr_vm, svm_cid));
+        assert!(offset_of!(SockaddrVm, svm_flags) == offset_of!(libc::sockaddr_vm, svm_zero));
+    };
+    type SocketFn = unsafe extern "C" fn(libc::c_int, libc::c_int, libc::c_int) -> libc::c_int;
+    const _: SocketFn = socket;
+    const _: SocketFn = libc::socket;
+    type ListenFn = unsafe extern "C" fn(libc::c_int, libc::c_int) -> libc::c_int;
+    const _: ListenFn = listen;
+    const _: ListenFn = libc::listen;
+    // アドレスは自前が `SockaddrVm`、`libc` が `sockaddr` で名前が違うため、型は個数・幅だけを照合する。
+    type BindFn =
+        unsafe extern "C" fn(libc::c_int, *const SockaddrVm, libc::socklen_t) -> libc::c_int;
+    const _: BindFn = bind;
+    type Accept4Fn = unsafe extern "C" fn(
+        libc::c_int,
+        *mut SockaddrVm,
+        *mut libc::socklen_t,
+        libc::c_int,
+    ) -> libc::c_int;
+    const _: Accept4Fn = accept4;
 }
 
 #[cfg(test)]

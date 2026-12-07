@@ -16,6 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -30,7 +31,8 @@ use crate::reap::{
     ChildWaiter, Event, MAX_REAP_BATCH, WaitResult, decode_wait_status, drain, reap_forever,
     reap_until_stop,
 };
-use crate::report::{Errno, InitOp, InitStage, ReportLine};
+use crate::relay::{CLI_PATH, RELAY_DEADLINE, RELAY_PORT, Relay};
+use crate::report::{Errno, InitOp, InitStage, RelayOp, ReportLine};
 use crate::shutdown::{self, ShutdownOps, Signal, SignalOutcome};
 use crate::sys;
 
@@ -209,8 +211,10 @@ fn init_filesystems() -> Result<(), (InitStage, Errno)> {
 struct LinuxWaiter;
 
 impl ChildWaiter for LinuxWaiter {
+    // 中継の起動と排他にし、回収した CLI の終了を中継へ届ける。
+    // 前提: `reap` は WNOHANG（`nohang` が真）でしか呼ばない。偽だと lock を持ったまま待ち、起動が止まる。
     fn wait_any(&mut self, nohang: bool) -> WaitResult {
-        match sys::wait_any_child(nohang) {
+        RELAY.table.reap(|| match sys::wait_any_child(nohang) {
             Ok(Some((pid, raw))) => WaitResult::Reaped {
                 pid,
                 status: decode_wait_status(raw),
@@ -221,7 +225,7 @@ impl ChildWaiter for LinuxWaiter {
                 Some(sys::EINTR) => WaitResult::Interrupted,
                 _ => WaitResult::Failed(Errno::from_io(&e)),
             },
-        }
+        })
     }
 
     fn wait_event(&mut self, timeout: Duration) -> Event {
@@ -301,6 +305,69 @@ fn start_power_button_watchers() {
             }
         });
 }
+
+/// ゲスト内 CLI の中継（MAC-4・#2273）。CLI は `cgroup::spawn_cli` で降格と cgroup 委譲を通して起動する。
+static RELAY: Relay = Relay::new(
+    CLI_PATH,
+    &spawn_relayed_cli,
+    &log_relay_line,
+    RELAY_DEADLINE,
+);
+
+fn spawn_relayed_cli(cmd: std::process::Command) -> std::io::Result<std::process::Child> {
+    let (r, line) = crate::cgroup::spawn_cli(cmd);
+    log_relay_line(&line);
+    r
+}
+
+/// 中継のスレッドから出す行。console は呼ぶたびに開く（init の `ops` は main スレッドが持つ）。
+fn log_relay_line(line: &ReportLine) {
+    write_console_line(&mut *open_console(), line);
+}
+
+/// vsock の受け口を開き、accept のスレッドを立てる。listen は呼び出したスレッドで済ませ、ready の後の
+/// connect が拒否されないようにする。失敗は致命にせず診断行を出す（中継できないだけで init は続ける）。
+/// 接続元の CID の判定と中継は [`Relay::dispatch`]。
+fn start_relay_listener() {
+    let listener = match sys::vsock_listen(RELAY_PORT, RELAY_BACKLOG) {
+        Ok(fd) => fd,
+        Err(e) => {
+            log_relay_line(&ReportLine::relay_error(
+                RelayOp::Listen,
+                Errno::from_io(&e),
+            ));
+            return;
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("relay-listen".into())
+        .spawn(move || {
+            loop {
+                match sys::vsock_accept(listener.as_fd()) {
+                    Ok((fd, cid)) => RELAY.dispatch(UnixStream::from(fd), cid),
+                    Err(e) if e.raw_os_error() == Some(sys::EINTR) => {}
+                    Err(e) => {
+                        log_relay_line(&ReportLine::relay_error(
+                            RelayOp::Accept,
+                            Errno::from_io(&e),
+                        ));
+                        // fd 枯渇などで accept が失敗し続けるときに console を埋めない。
+                        // ponytail: 1 秒に 1 行。恒常的な失敗（EBADF など）で止めるなら回数の上限を足す。
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        log_relay_line(&ReportLine::relay_error(
+            RelayOp::Listen,
+            Errno::from_io(&e),
+        ));
+    }
+}
+
+/// 受け口の待ち行列の長さ（同時中継の上限の倍）。
+const RELAY_BACKLOG: i32 = 16;
 
 /// 再探索の間隔と回数の上限（合計 30 秒）。
 const POWER_BUTTON_RESCAN_INTERVAL: Duration = Duration::from_millis(500);
@@ -407,6 +474,8 @@ pub fn run() -> ! {
     // ホストは ready 直後に requestStop を出しうるため、入力デバイスを開いて監視を始めてから ready を出す
     // （取りこぼすと協調停止せず強制停止になる。MAC-4・#2270）。
     start_power_button_watchers();
+    // ready の後すぐにホストが CLI を呼べるよう、受け口を先に開く。
+    start_relay_listener();
     emit_ready(&mut ops);
     // 試験用プローブは ready の後（init 自身の責務の完了を遅らせない）。起動条件を満たさない本番の起動では何もしない。
     let mode = decode_test_mode(&cmdline);
@@ -420,7 +489,7 @@ pub fn run() -> ! {
         });
     }
     // ready の後の通常経路だけが回収ループに入る。以後の子の終了は `Child::wait` ではなくここで受ける
-    // （唯一の waiter。契約は `reap` のモジュール doc）。終了コードの中継は G6（#2273）で配線する。
+    // （唯一の waiter。契約は `reap` のモジュール doc）。中継の CLI の終了は `LinuxWaiter` が中継へ届ける。
     // 停止要求で戻り、停止の手順へ進む。電源断が成功すれば戻らない。
     reap_until_stop(&mut LinuxWaiter, |_pid, _status| {});
     let _ = shutdown::run(&mut LinuxShutdownOps { ops: &mut ops });

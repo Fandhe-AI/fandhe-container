@@ -3,10 +3,10 @@
 //! # 役割
 //!
 //! `fandhe-container-platform-macos` の `Vm::launch` が起動したゲストカーネルが最初に実行する。
-//! 責務は次の 4 点に限る（5・6 は試験専用の追加）。
+//! 責務は次の 5 点に限る（6・7 は試験専用の追加）。
 //!
 //! 1. `/proc`・`/sys`・`/dev` を mount し、cgroup v2 を mount して非特権ユーザーへ委譲する（[`cgroup`]。
-//!    MAC-4・CORE-3）。ゲスト内 CLI の降格つき起動は [`cgroup`] の `spawn_cli`（呼び出しは #2273）。
+//!    MAC-4・CORE-3）。ゲスト内 CLI の降格つき起動は [`cgroup`] の `spawn_cli`。
 //! 2. カーネルコマンドラインの `fandhe.virtiofs=<tag>:<mountpoint>:<ro|rw>` を untrusted として復号し、
 //!    virtiofs を mount して共有ごとに 1 行を hvc0 へ報告する（[`process::process_directives`]）。
 //! 3. 起動完了マーカー [`READY_MARKER`] を出し、以後は停止要求を受けるまで終了しない。ready の後は
@@ -14,9 +14,11 @@
 //!    waiter で、`SIGCHLD`・`SIGTERM`・`SIGPWR` は `run` の冒頭でブロックして待つ。契約は `reap` の「契約」。
 //! 4. 協調停止（MAC-4）: 停止要求（ホストの VZ `requestStop` → 仮想 power button → [`power_button`] の監視
 //!    スレッドが自分へ `SIGPWR`、または `SIGTERM`）で回収ループが戻ると [`shutdown`] の手順を実行する。
-//! 5. （試験専用）予約キー `fandhe.guest-test=virtiofs-io` で、ready の後に共有の read / readdir / write の
+//! 5. ゲスト内 CLI の中継（`relay`。unix のみ）: ready の前に vsock の受け口を開き、CID 2 の接続だけを
+//!    フレーム（[`frame`]）で CLI の 1 回の実行へつなぐ（MAC-4・CLI-1・#2273）。
+//! 6. （試験専用）予約キー `fandhe.guest-test=virtiofs-io` で、ready の後に共有の read / readdir / write の
 //!    プローブ行を出す（[`probe`]。MAC-1・IO-5）。本番の起動では走らない（`reject_reserved_keys`）。
-//! 6. （試験専用）予約キー `fandhe.guest-test=virtiofs-link` で、ready の後に symlink・ハードリンクの観測行を出す
+//! 7. （試験専用）予約キー `fandhe.guest-test=virtiofs-link` で、ready の後に symlink・ハードリンクの観測行を出す
 //!    （[`link_probe`]。判定はしない。MAC-1・SEC-4・#1374）。
 //!
 //! # ホストとの契約
@@ -63,7 +65,8 @@
 //!   （非特権プロセスは PID 1 へシグナルを送れない）。その他の残余は `shutdown::run` の doc の「範囲と残余」。
 //! - 子の回収の残余: `SIGCHLD` 駆動で、子がいない間に別スレッドが作った子も即座に回収する。main スレッド自身の
 //!   panic の後は回収しない（hook の中で回収すると二重 panic の余地が生まれる）。実 VM（本物の PID 1・aarch64）での
-//!   確認は #1628。終了コードの中継（`on_reaped` の配線）は G6（#2273）。
+//!   確認は #1628。
+//! - 中継の残余: 実 VM の vsock での受け付け・CID の判定は未確認（#2282）。ホスト側の呼び出し（plugin-macos）は #2281。
 //! - 静的リンクのビルドと initrd への梱包は `scripts/build-guest-initrd.sh`（`make guest-initrd-build`）。
 //!   梱包までの確認のみで、実機の VM での起動は未確認（#1628）。
 
@@ -79,6 +82,8 @@ pub mod power_button;
 pub mod probe;
 pub mod process;
 pub mod reap;
+#[cfg(unix)]
+pub mod relay;
 pub mod report;
 pub mod shutdown;
 

@@ -107,6 +107,45 @@ impl InitOp {
     }
 }
 
+/// ゲスト内 CLI の中継が接続を断った理由（行の `reason=` の固定語彙。MAC-4・REPAIR-4・#2273）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayReject {
+    /// 接続元の CID がホストでない（1 バイトも読まずに閉じた）。
+    PeerCid,
+    /// 同時接続の上限を超えた（読まずに閉じた）。
+    Busy,
+    /// フレームの検査・期限・起動の失敗（[`crate::frame::RejectReason`] の語彙）。
+    Frame(crate::frame::RejectReason),
+}
+
+impl RelayReject {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PeerCid => "peer-cid",
+            Self::Busy => "busy",
+            Self::Frame(r) => r.as_str(),
+        }
+    }
+}
+
+/// 中継の受け口の操作（行の `op=` の固定語彙）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayOp {
+    /// vsock の socket・bind・listen。
+    Listen,
+    /// vsock の accept。
+    Accept,
+}
+
+impl RelayOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Listen => "listen",
+            Self::Accept => "accept",
+        }
+    }
+}
+
 /// プローブの操作種別（行の `op=` の固定語彙）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeOp {
@@ -225,6 +264,23 @@ impl ReportLine {
     /// 協調停止の開始の診断行（固定。errno を持たない。報告行の接頭辞とは重ならない。MAC-4・#2270）。
     pub fn shutdown_begin() -> Self {
         Self("fandhe-guest: init shutdown begin".to_string())
+    }
+
+    /// 中継が断った接続の診断行（固定の語彙だけ。相手の入力は載せない。REPAIR-2）。
+    pub fn relay_reject(reason: RelayReject) -> Self {
+        Self(format!(
+            "fandhe-guest: relay reject reason={}",
+            reason.as_str()
+        ))
+    }
+
+    /// 中継の受け口の失敗の診断行。
+    pub fn relay_error(op: RelayOp, errno: Errno) -> Self {
+        Self(format!(
+            "fandhe-guest: relay error op={} errno={}",
+            op.as_str(),
+            errno.get()
+        ))
     }
 
     /// 起動完了マーカー。
@@ -375,6 +431,33 @@ mod tests {
             );
         }
         assert!(ProbeEntries::try_new(&["ok".to_string(), String::new()]).is_none());
+    }
+
+    #[test]
+    fn mac4_2273_relay_lines_are_fixed() {
+        use crate::frame::RejectReason;
+        let cases = [
+            (RelayReject::PeerCid, "peer-cid"),
+            (RelayReject::Busy, "busy"),
+            (RelayReject::Frame(RejectReason::Checksum), "frame-checksum"),
+            (RelayReject::Frame(RejectReason::Timeout), "timeout"),
+        ];
+        for (r, word) in cases {
+            let line = ReportLine::relay_reject(r);
+            assert_eq!(
+                line.as_str(),
+                format!("fandhe-guest: relay reject reason={word}")
+            );
+            assert!(!line.as_str().starts_with(REPORT_PREFIX));
+        }
+        assert_eq!(
+            ReportLine::relay_error(RelayOp::Accept, Errno::new(22)).as_str(),
+            "fandhe-guest: relay error op=accept errno=22"
+        );
+        assert_eq!(
+            ReportLine::relay_error(RelayOp::Listen, Errno::new(97)).as_str(),
+            "fandhe-guest: relay error op=listen errno=97"
+        );
     }
 
     #[test]

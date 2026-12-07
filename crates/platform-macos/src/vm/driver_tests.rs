@@ -1,7 +1,7 @@
 //! `Driver` を偽の VM キュー・窓口で通す結合試験（MAC-1・MAC-4・REPAIR-5・REPAIR-12）。
 //!
 //! 偽物は VZ の振る舞いのうち `Driver` が頼る部分（シリアルキュー・`canStart` / `canStop` の拒否・
-//! 完了通知が後からキュー上で届くこと）だけを模す。
+//! 完了通知が後からキュー上で届くこと・vsock の接続の完了が届かない／遅れること）だけを模す。
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,20 @@ struct FakeVm {
     /// 停止要求を受けたらゲストが自ら止まる（delegate の `guestDidStopVirtualMachine:` を模す）。
     core: Arc<Mutex<Core>>,
     queue: Sender<QueueFn>,
+    /// vsock の接続要求の記録（ポート）と、試験が後から届ける完了通知。
+    #[cfg(unix)]
+    vsock: Mutex<FakeVsock>,
+}
+
+/// 偽の vsock デバイスの振る舞い。
+#[cfg(unix)]
+#[derive(Default)]
+struct FakeVsock {
+    ports: Vec<u32>,
+    /// 偽なら socketpair の一端を即座に返し、もう一端を `peers` に残す。真なら完了通知を `held` に溜める。
+    hold: bool,
+    peers: Vec<std::os::unix::net::UnixStream>,
+    held: Vec<super::VsockFn>,
 }
 
 impl FakeVm {
@@ -101,6 +115,18 @@ impl VmOps for FakeOps {
         // 偽物では遅延を省いて投入する（再要求の間隔は試験しない）。
         self.0.queue.send(f).unwrap();
     }
+    #[cfg(unix)]
+    fn vsock_connect(&self, port: u32, handler: super::VsockFn) {
+        let mut v = self.0.vsock.lock().unwrap();
+        v.ports.push(port);
+        if v.hold {
+            v.held.push(handler);
+            return;
+        }
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        v.peers.push(peer);
+        handler(Ok(ours.into()));
+    }
 }
 
 /// 偽のシリアルキュー。1 本のスレッドが投入順に実行する。
@@ -128,6 +154,8 @@ fn harness(timeouts: OpTimeouts) -> Harness {
         held: Mutex::new(Vec::new()),
         core: Arc::clone(&core),
         queue: tx.clone(),
+        #[cfg(unix)]
+        vsock: Mutex::new(FakeVsock::default()),
     });
     let ops = FakeOps(Arc::clone(&fake));
     // 偽 VM が送信端を持つためスレッドは試験プロセスの終了まで残る（VZ のキューも `Vm` より長く生きる）。
@@ -235,4 +263,81 @@ fn mac1_driver_drop_requests_stop() {
         Ok(changed(VmState::Stopping, VmState::Stopped))
     );
     assert_eq!(*h.fake.state.lock().unwrap(), STOPPED);
+}
+
+#[cfg(unix)]
+mod vsock {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+    use crate::vsock::{DEFAULT_VSOCK_CONNECT_TIMEOUT, VsockConnectError, VsockPort};
+
+    /// 期限切れの場面の期限。キューが期限内に要求を実行し `ports` に残るよう、負荷時の遅れより長く取る。
+    const HOLD_TIMEOUT: Duration = Duration::from_secs(1);
+
+    fn port(raw: u32) -> VsockPort {
+        VsockPort::try_new(raw).unwrap()
+    }
+
+    /// MAC-4・#2272: 実行中の VM ではキュー上で接続を要求し、届いた fd が同じポートのストリームとして返る。
+    #[test]
+    fn mac4_driver_vsock_connect_running() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        let stream = h
+            .driver
+            .connect_vsock(port(5000), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+            .unwrap();
+        assert_eq!(stream.port(), port(5000));
+        let mut peer = h.fake.vsock.lock().unwrap().peers.pop().unwrap();
+        UnixStream::from(stream.into_owned_fd())
+            .write_all(b"ping")
+            .unwrap();
+        let mut buf = [0u8; 4];
+        peer.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        assert_eq!(h.fake.vsock.lock().unwrap().ports, vec![5000]);
+    }
+
+    /// MAC-4・#2272: 停止中の VM へは VZ に要求せず `NotRunning` を返す。
+    #[test]
+    fn mac4_driver_vsock_connect_stopped_is_rejected() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(
+            h.driver
+                .connect_vsock(port(5000), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+                .map(|_| ()),
+            Err(VsockConnectError::NotRunning)
+        );
+        assert_eq!(h.fake.vsock.lock().unwrap().ports, Vec::<u32>::new());
+    }
+
+    /// REPAIR-5・MAC-4: 完了が届かなければ期限で `Timeout` を返し、遅れて届いた fd は閉じられて相手は EOF を読む。
+    #[test]
+    fn repair5_driver_vsock_timeout_then_late_fd_is_closed() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        h.fake.vsock.lock().unwrap().hold = true;
+        assert_eq!(
+            h.driver.connect_vsock(port(5001), HOLD_TIMEOUT).map(|_| ()),
+            Err(VsockConnectError::Timeout {
+                port: 5001,
+                after: HOLD_TIMEOUT,
+            })
+        );
+        let handler = {
+            let mut v = h.fake.vsock.lock().unwrap();
+            assert_eq!(v.ports, vec![5001]);
+            v.held.pop().unwrap()
+        };
+        let (late, mut peer) = UnixStream::pair().unwrap();
+        h.fake
+            .queue
+            .send(Box::new(move |_| handler(Ok(late.into()))))
+            .unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(peer.read(&mut buf).unwrap(), 0);
+    }
 }

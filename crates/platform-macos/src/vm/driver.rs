@@ -6,12 +6,20 @@
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    os::fd::OwnedFd,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use super::{
     AbandonOutcome, BeginOutcome, Core, ErrInfo, GRACEFUL_POLL_INTERVAL, LifecycleInput, OpTicket,
     OpTimeouts, RequestOutcome, STOPPING_SETTLE, ShutdownOutcome, VmError, VmOp, VmState,
     await_op_result, run_graceful_stop,
 };
+use crate::vsock;
+#[cfg(unix)]
+use crate::vsock::{VsockConnectError, VsockPort, VsockStream};
 
 /// VM キュー上で 1 回実行する処理。
 pub(crate) type QueueFn = Box<dyn FnOnce(&dyn VmOps) + Send>;
@@ -36,6 +44,23 @@ pub(crate) enum RequestStopError {
     Failed(ErrInfo),
 }
 
+/// `VmOps::vsock_connect` の失敗（MAC-4・#2272）。
+// 失敗を作るのは macOS の `VmRef` だけのため、他 OS では構築されない。
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum VsockFailure {
+    /// VM に virtio-vsock デバイスが無い。
+    NoDevice,
+    /// 接続が失敗した（NSError の要約）。
+    Failed(ErrInfo),
+    /// 成功の通知だが、接続または fd が得られなかった（fd が -1・複製の失敗を含む）。
+    BadDescriptor,
+}
+
+/// vsock 接続の完了通知。高々 1 回呼ばれる（ゲストが待ち受けていなければ呼ばれない）。
+#[cfg(unix)]
+pub(crate) type VsockFn = Box<dyn FnOnce(Result<OwnedFd, VsockFailure>) + Send>;
+
 /// VM 専用のシリアルキュー。投入した処理は投入順に 1 つずつ、VM の窓口とともに実行される。
 ///
 /// - 契約: 持ち主（`Driver`）の生存中に投入した処理は必ず実行される（破棄後もキューは処理を続けてよい）
@@ -58,6 +83,9 @@ pub(crate) trait VmOps {
     fn stop(&self, handler: CompletionFn) -> Result<(), OpRejected>;
     /// `delay` 後に VM キュー上で `f` を実行する。
     fn run_after(&self, delay: Duration, f: QueueFn);
+    /// ゲストの vsock の `port` へ接続を要求する（完了は待たない。期限は呼び出し元が持つ）。
+    #[cfg(unix)]
+    fn vsock_connect(&self, port: u32, handler: VsockFn);
 }
 
 /// 破棄時の停止が失敗した後、要求し直すまでの間隔（失敗直後は同じ理由で失敗しやすいため）。
@@ -94,6 +122,7 @@ pub(crate) struct Driver {
     host: Box<dyn VmQueue>,
     core: Arc<Mutex<Core>>,
     timeouts: OpTimeouts,
+    vsock_in_flight: vsock::InFlight,
 }
 
 // macOS 以外では本番の `Vm` が無く、試験以外のビルドで使われないため。
@@ -109,7 +138,61 @@ impl Driver {
             host,
             core,
             timeouts,
+            vsock_in_flight: vsock::InFlight::default(),
         }
+    }
+
+    /// ゲストの vsock の `port` へ期限つきで接続する（`Vm::connect_vsock` の本体。MAC-4・REPAIR-5）。
+    ///
+    /// 実行中でなければ VZ へ要求しない。期限後に届いた接続はその場で閉じ、完了待ちの枠は完了とともに返る。
+    #[cfg(unix)]
+    pub(crate) fn connect_vsock(
+        &self,
+        port: VsockPort,
+        timeout: Duration,
+    ) -> Result<VsockStream, VsockConnectError> {
+        vsock::validate_timeout(timeout)?;
+        let permit = self.vsock_in_flight.try_acquire()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let skip = Arc::clone(&abandoned);
+        let raw = port.get();
+        self.host.run_async(Box::new(move |vm| {
+            // キューが詰まって期限を過ぎた要求は接続しない（枠は closure とともに返る）。
+            if skip.load(Ordering::Acquire) {
+                return;
+            }
+            // 実行中でない VM への接続は要求しない（VZ の振る舞いが未確認で、ObjC 例外は abort になるため）。
+            if actual_state(vm) != VmState::Running {
+                let _permit = permit;
+                let _ = tx.try_send(Err(VsockConnectError::NotRunning));
+                return;
+            }
+            vm.vsock_connect(
+                raw,
+                Box::new(move |res| {
+                    let _permit = permit;
+                    let res = res.map_err(|f| match f {
+                        VsockFailure::NoDevice => VsockConnectError::NoSocketDevice,
+                        VsockFailure::Failed((domain, code)) => VsockConnectError::ConnectFailed {
+                            port: raw,
+                            domain,
+                            code,
+                        },
+                        VsockFailure::BadDescriptor => {
+                            VsockConnectError::InvalidDescriptor { port: raw }
+                        }
+                    });
+                    // 期限後なら受け手は無く、fd はここで drop されて閉じる。
+                    let _ = tx.try_send(res);
+                }),
+            );
+        }));
+        let res = vsock::await_connect(rx, port, timeout);
+        if res.is_err() {
+            abandoned.store(true, Ordering::Release);
+        }
+        res.map(|fd| VsockStream::new(fd, port))
     }
 
     /// 停止を要求し（`requestStop`）、猶予の間ゲストの停止を待ち、だめなら破壊的に停止する（`Vm::shutdown`）。

@@ -14,7 +14,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 
 - `Vm::launch` は 1 回で 1 VM を構成・起動する。virtiofs 共有は構成時に固定される（`MAX_VIRTIOFS_SHARES` = 8）
 - plugin-macos は 1 コンテナ = 1 VM で、状態はメモリだけに持つ。kill・delete・state は `UNIMPLEMENTED`。要求本体は `Vec<String>` の暫定ワイヤー契約
-- macOS の VZ vsock は `Unimplemented`。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）までで、子は作らない。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
+- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の受け口（G6・#2273）は未実装。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）までで、子は作らない。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
 - 詳細は [macos-vm-strategy.md](macos-vm-strategy.md) の「現状の事実」を参照
 
 ## 設計上の制約
@@ -187,13 +187,12 @@ PLUG-1 の境界表の macOS の行は「plugin（常駐。保持役が持つ）
 
 Apple Silicon の macOS 実機で確かめないと決まらない。すべて「未確認」である。
 
-- VZ の vsock（`VZVirtioSocketDevice`）の接続と、ゲストの CID 2 の判定
+- VZ の vsock（`VZVirtioSocketDevice`）の接続と、ゲストの CID 2 の判定。ゲストが待ち受けていないとき VZ が完了の block を解放するか（解放しなければ完了待ちの枠 8 件が戻らない）と、接続 fd の意味論（半閉じ・EOF）も含む（#2282）
 - guest-init の報告と ready マーカーが実機で届くか（#1628）
 - 保持役が CLI の終了後も生き続けるか（launchd・セッションとの関係）。`flock` が死亡時に解放されること
 - `HOME` / `TMPDIR` の要否とホスト状態ディレクトリの決め方（#1869 4.6）
 - 共有ルート配下のサブツリーの bind の意味論（virtiofs 上の `open_tree`）と symlink・ハードリンク（#1374）
 - (D) の実行時の share の差し替えの可否と最低 macOS 版（一次情報の確認も未了）
-- `objc2-virtualization` 0.3.2 の vsock 関連 feature 名（未確認）
 - cold start の実測値（MAC-2）と暖まった VM でのコンテナ起動
 - VM のメモリ、コンテナ数の上限の妥当性（CORE-8）
 - ゲストカーネルの cgroup v2・Landlock・user namespace の動作

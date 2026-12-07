@@ -2614,6 +2614,11 @@ impl VzVmConfiguration {
         crate::sys::serial_port_count(&self.0)
     }
 
+    /// 設定済みのソケットデバイス数（診断用。常に virtio-vsock を 1 つ付ける。MAC-4・#2272）。
+    pub fn socket_device_count(&self) -> usize {
+        crate::sys::socket_device_count(&self.0)
+    }
+
     /// 設定済みのコマンドライン（診断用）。
     pub fn command_line(&self) -> Option<String> {
         crate::sys::read_back_boot(&self.0).map(|b| b.command_line)
@@ -2770,6 +2775,7 @@ fn build_vz_configuration_limited(
     let config = crate::sys::new_vm_configuration(&boot, cpus, memory);
     crate::sys::set_devices(&config, &storage, &serial);
     crate::sys::set_directory_sharing_devices(&config, &sharing);
+    crate::sys::set_virtio_socket_device(&config);
     Ok(VzVmConfiguration(config, mount_watch))
 }
 
@@ -4114,6 +4120,7 @@ broken line
         assert!(!devs[0].read_only);
         assert_eq!(devs[0].id, "root");
         assert_eq!(cfg.serial_port_count(), 1);
+        assert_eq!(cfg.socket_device_count(), 1);
         assert!(log_path.exists());
     }
 

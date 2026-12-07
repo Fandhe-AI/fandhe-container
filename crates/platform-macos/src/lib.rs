@@ -4,8 +4,9 @@
 //! （`console_log`。TASK-64.3）・ライフサイクル（`vm`。TASK-64.4）・構造化エラー（`error`）と
 //! タイムアウト既定値・起動失敗時のクリーンアップ（`vm::Vm::launch`。TASK-64.5）まで実装済み。
 //! virtiofs 共有のデバイス構成（`virtiofs`。TASK-65.1）と、汎用トランスポート上の I/O 共有プロトコル
-//! クライアント（`virtiofs::VirtiofsIoClient`。TASK-65.2）も実装済み。クライアント側の UDS `connect`・
-//! macOS ホスト側の VZ vsock は未実装（REPAIR-3）。ゲスト内 mount（`guest_mount`。TASK-65.3）は
+//! クライアント（`virtiofs::VirtiofsIoClient`。TASK-65.2）も実装済み。クライアント側の UDS `connect` は
+//! 未実装（REPAIR-3）。macOS ホストからゲストへの VZ vsock 接続（`vsock`・`vm::Vm::connect_vsock`。MAC-4・#2272）は
+//! 実装済みで、実機での確認は #2282。ゲスト内 mount（`guest_mount`。TASK-65.3）は
 //! ホスト側（指示の生成・報告の検証・`Vm::launch` での待機）とゲスト init（`crates/guest-init`）まで実装済み。
 //! 試験プローブの行の契約と復号は `guest_probe`（`virtiofs_io` 用）・`guest_link_probe`（symlink・ハードリンクの観測）。
 //! 実機での起動確認は #1628（人間担当）。協調停止（`vm::Vm::shutdown`。ゲストへ `requestStop` を要求し、猶予内に止まらなければ
@@ -28,6 +29,7 @@ pub mod guest_mount;
 pub mod guest_probe;
 pub mod virtiofs;
 pub mod vm;
+pub mod vsock;
 
 #[cfg(target_os = "macos")]
 mod sys;

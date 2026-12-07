@@ -15,7 +15,7 @@
 //! | ---- | ---- |
 //! | Linux x86_64 / aarch64（ホスト側 vhost-vsock・ゲスト側） | 実装済み |
 //! | Linux のその他のアーキテクチャ | [`IoErrorCode::Unimplemented`]（定数を流用しない。fail-closed） |
-//! | macOS（`VZVirtioSocketDevice`） | 未実装。`bind` / `connect` は `Unimplemented`。接続済み fd の取り込みは `objc2*` 依存の承認後に platform-macos 側で扱う（MAC 系） |
+//! | macOS（`VZVirtioSocketDevice`） | 本モジュールの `bind` / `connect` は `Unimplemented`。ホストからゲストへの接続は platform-macos の `Vm::connect_vsock` が接続済み fd を返す（MAC-4・#2272）。その fd を本モジュールの型へ取り込む口は未実装 |
 //! | Windows（hvsock / `AF_HYPERV`） | 未実装。`Unimplemented`。`windows-sys` の承認後に扱う |
 //!
 //! # 接続元の検証（PLUG-12 相当・SEC-4）

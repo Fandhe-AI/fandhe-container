@@ -1,5 +1,4 @@
 # Windows ホストの起動役（plugin 境界の外。crate-naming.md の表 #17・#2230 の D2・D7・PLUG-1・WIN-1）。
-# 共有の準備・解除（#4679）は未実装。
 # 外部クレートの追加は =x.y.z 完全固定・ユーザー承認制（.claude/rules/dependency-policy.md）。
 
 [package]

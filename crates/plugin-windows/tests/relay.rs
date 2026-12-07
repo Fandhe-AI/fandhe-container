@@ -6,6 +6,7 @@
 //!   `--version` には `guest-version` ファイルの名前（無ければ一致）で応える
 //! - runner: `--relay-runner` で `exec_in_guest_with_program` と `finish` を、`--host-runner` で
 //!   起動役の main と同じ `run` を偽 `wsl.exe` へ向けて通し、その終了コードで終わる。
+//!   共有の準備・解除・回収は呼ばれた順に `share-log` へ書くだけ（本体の試験は platform-windows の wsl2_mount）
 //!   割り込みの場面は Ctrl+C の受け口を登録し、中継の開始から 200ms 後に印を立てる（実際のイベントは #4688）
 //! - driver: 上の 2 つを子プロセスで起動して具体値で照合する
 //!
@@ -24,8 +25,8 @@ use fandhe_container_platform_windows::wsl2::test_support::{
     exec_in_guest_with_program, probe_with_program, query_guest_version_with_program,
 };
 use fandhe_container_platform_windows::wsl2::{
-    DistroName, GuestOutput, MAX_RELAY_TIMEOUT, RelayInterrupt, Wsl2Error, Wsl2ErrorCode,
-    Wsl2Status, wsl_exe_path,
+    DistroName, GuestOutput, LaunchRequest, MAX_RELAY_TIMEOUT, MountError, OwnerId, RelayInterrupt,
+    Wsl2Error, Wsl2ErrorCode, Wsl2Status, wsl_exe_path,
 };
 use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 use fandhe_container_plugin_windows::{
@@ -141,6 +142,15 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         ["exit", n] => ExitCode::from(n.parse::<u8>().expect("exit code")),
+        // 共有の場面: 受けた引数を写し、`guest-exit` の終了コード（無ければ 0）で終わる。
+        [sub @ ("create" | "delete"), items @ ..] => {
+            println!("{sub}");
+            for i in items {
+                println!("arg:{i}");
+            }
+            let code = fs::read_to_string(dir.join("guest-exit")).unwrap_or_default();
+            ExitCode::from(code.parse::<u8>().unwrap_or(0))
+        }
         ["sleep"] => {
             // 孫は回収しない（Job の回収を観測するため、偽 wsl.exe ごと止められる前提）。
             let _holder = spawn_holder(exe, dir);
@@ -322,6 +332,49 @@ impl Wsl for FakeWsl<'_> {
             interrupt,
             &StderrJsonRecorder,
         )
+    }
+
+    type Prepared = String;
+
+    fn prepare(&self, req: &LaunchRequest, _: Duration) -> Result<String, MountError> {
+        let names: Vec<_> = req.mounts().iter().map(|m| m.name.as_str()).collect();
+        let owner = req.owner().map_or("-", OwnerId::as_str);
+        let line = format!(
+            "prepare {} {owner} {}",
+            req.distro().as_str(),
+            names.join(",")
+        );
+        self.share_log(&line);
+        Ok(line)
+    }
+
+    fn release(&self, prepared: &String, _: Duration) -> Result<(), MountError> {
+        self.share_log(&format!("release <{prepared}>"));
+        Ok(())
+    }
+
+    fn release_container(
+        &self,
+        distro: &DistroName,
+        owner: &OwnerId,
+        _: Duration,
+    ) -> Result<(), MountError> {
+        self.share_log(&format!(
+            "release_container {} {}",
+            distro.as_str(),
+            owner.as_str()
+        ));
+        Ok(())
+    }
+}
+
+impl FakeWsl<'_> {
+    fn share_log(&self, line: &str) {
+        let path = self.program.parent().expect("fake dir").join("share-log");
+        let mut log = fs::read_to_string(&path).unwrap_or_default();
+        log.push_str(line);
+        log.push('\n');
+        fs::write(path, log).expect("share-log");
     }
 }
 
@@ -743,24 +796,6 @@ fn preflight_scenarios(root: &Path) {
         "arguments must be non-empty printable ASCII without spaces or double quotes",
     );
     assert_eq!((r.code, r.stderr.as_str()), (Some(2), invalid.as_str()));
-    // 共有が要る引数（WIN-1・IO-5）は wsl.exe を起動せずに UNIMPLEMENTED（8）。検出の記録行も出ない。
-    let r = host(
-        "bundle",
-        &fake,
-        "default-ok",
-        "10000",
-        &no_cfg,
-        &["create", "--bundle", "C:\\bundle", "c1"],
-    );
-    let no_share = line(
-        "UNIMPLEMENTED",
-        "host path arguments are not supported yet: \
-         sharing host directories with the WSL2 guest is not available",
-    );
-    assert_eq!(
-        (r.code, r.stdout.as_str(), r.stderr.as_str()),
-        (Some(8), "", no_share.as_str())
-    );
     println!("relay: preflight distro selection ok");
 
     // 読めない .wslconfig（上限超過・解析不能・ディレクトリ）は 5。中身・パスはエラーに載せない。
@@ -817,7 +852,6 @@ fn preflight_scenarios(root: &Path) {
         "broken",
         "cfg-dir",
         "slow",
-        "bundle",
     ] {
         let err = fs::read_to_string(root.join(format!("pf-{tag}.err"))).expect("err");
         for leak in [
@@ -862,6 +896,52 @@ fn preflight_scenarios(root: &Path) {
     }
     assert!(dir.join(MARKER).exists(), "relay was not started");
     println!("relay: preflight then relay ok");
+
+    // 共有（WIN-1・REPAIR-5・#4679）: `create` は準備の後に置き換えた引数を中継し、ゲストが 0 以外なら解除する。
+    // `delete` は別の起動役のプロセスから、ゲストが 0 で終わった後にその ID の共有を回収する。
+    let share = |tag: &str, exit: &str, a: &[&str]| {
+        fs::write(dir.join("guest-exit"), exit).expect("guest-exit");
+        let _ = fs::remove_file(dir.join("share-log"));
+        let r = host(tag, &fake, "default-ok", "10000", &no_cfg, a);
+        let rest = strip_lines(
+            &r.stderr,
+            &[
+                ("wsl2.detect", "success"),
+                ("wslconfig.load", "success"),
+                ("wsl2.version_check", "success"),
+                ("wsl2.guest_relay", "success"),
+            ],
+        );
+        assert_eq!(rest, "", "{tag}");
+        let log = fs::read_to_string(dir.join("share-log")).unwrap_or_default();
+        (r.code, r.stdout, log)
+    };
+    let create = ["create", "--bundle", "C:\\bundle", "c1"];
+    let prepared = "prepare Ubuntu c1 b-d0f631ca1ddba8db3bcfcb9e057cdc98";
+    let relayed =
+        "create\narg:--bundle\narg:/mnt/fandhe/b-d0f631ca1ddba8db3bcfcb9e057cdc98\narg:c1\n";
+    assert_eq!(
+        share("share-ok", "0", &create),
+        (Some(0), relayed.to_owned(), format!("{prepared}\n"))
+    );
+    assert_eq!(
+        share("share-fail", "1", &create),
+        (
+            Some(1),
+            relayed.to_owned(),
+            format!("{prepared}\nrelease <{prepared}>\n")
+        )
+    );
+    assert_eq!(
+        share("share-delete", "0", &["delete", "--force", "c1"]),
+        (
+            Some(0),
+            "delete\narg:--force\narg:c1\n".to_owned(),
+            "release_container Ubuntu c1\n".to_owned()
+        )
+    );
+    fs::remove_file(dir.join("guest-exit")).expect("guest-exit");
+    println!("relay: share prepare and release ok");
 
     // 版の照合（WIN-1・CLI-1・REPAIR-4・#4683）。前処理の後・中継の前に、不一致・形の崩れは 5、期限切れは 7 で断る。
     let mismatch = line(

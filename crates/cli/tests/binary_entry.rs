@@ -287,7 +287,7 @@ fn err4_3122_real_binary_stderr_is_one_json_line() {
 }
 
 /// CLI-1: list / logs は引数の過不足・未知オプションで使い方エラー（2）。stdout は空。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn cli1_list_logs_usage_errors() {
@@ -310,7 +310,7 @@ fn cli1_list_logs_usage_errors() {
 }
 
 /// CLI-1・SUP-11(#1903): state は ID をちょうど 1 つ受け、過不足・未知オプションは使い方エラー（2）。stdout は空。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn cli1_state_usage_errors() {
@@ -325,7 +325,7 @@ fn cli1_state_usage_errors() {
 }
 
 /// CLI-1: create / start は引数不足・未知オプションで使い方エラー（2）。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn cli1_create_start_usage_errors() {
@@ -354,7 +354,7 @@ fn cli1_create_start_usage_errors() {
 }
 
 /// CLI-1: stop / kill / delete は引数の過不足・未知オプション・`--force` 重複で使い方エラー（2）。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn cli1_stop_delete_usage_errors() {
@@ -376,7 +376,7 @@ fn cli1_stop_delete_usage_errors() {
 }
 
 /// CLI-1・SUP-6・#2626: exec は引数の過不足・未知オプション・不正な `--timeout`・値なしの `--env` で使い方エラー（2）。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn cli1_exec_usage_errors() {
@@ -834,7 +834,7 @@ fn sup6_cli1_rerun_real_child_fails_closed_when_parent_pid_mismatches() {
 
 /// CLI-1・NET-6（#3066）: network は引数の過不足・未知のサブコマンド・未知オプションで使い方エラー（2）。
 /// グローバルの `--pasta-path` は create 以外では使い方エラーのまま。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn cli1_net6_network_usage_errors() {
@@ -2146,7 +2146,7 @@ fn assert_state_root_after_fail_closed(root: &std::path::Path) {
 
 /// SEC-1・PLUG-4: Linux 以外では plugin 発見機構経由になり、候補なし（既定探索先が空）の fail-closed で
 /// FAILED_PRECONDITION（5）。状態ルートは macOS では 0700 で作られる。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn sec1_create_fails_closed_off_linux() {
@@ -2174,7 +2174,7 @@ fn sec1_create_fails_closed_off_linux() {
 }
 
 /// SEC-1・PLUG-4: Linux 以外では stop / delete も plugin 候補なしの fail-closed で FAILED_PRECONDITION（5）。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn sec1_stop_delete_fail_closed_off_linux() {
@@ -2190,7 +2190,7 @@ fn sec1_stop_delete_fail_closed_off_linux() {
 }
 
 /// CLI-1・#1902: 不正なシグナルは OS を問わず状態ルートを開く前に INVALID_ARGUMENT（2）で拒否される。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn cli1_kill_invalid_signal_is_rejected_on_every_os() {
@@ -2565,7 +2565,7 @@ fn repair5_logs_follow_terminates_on_sigint() {
 /// SEC-1・PLUG-4・C1: Linux 以外では list / logs も plugin 候補なしの fail-closed で FAILED_PRECONDITION（5）。
 /// 文言は「未導入」の識別子（信頼性検証の拒否とは別。TASK-79.4 追補）。
 /// logs の ID 不正は plugin 解決より先に 2 で弾く。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn sec1_list_logs_fail_closed_off_linux() {
@@ -2622,7 +2622,7 @@ fn path_warning_lines(out: &Output) -> usize {
 
 /// PLUG-11・CLI-1・REPAIR-12: 既定（opt-in なし）では `PATH` 上の候補を探索せず、警告も出ない。
 /// 候補なしの FAILED_PRECONDITION（5）で、stderr は 1 行 JSON のみ。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn plug11_path_search_is_off_by_default_off_linux() {
@@ -2650,7 +2650,7 @@ const PATH_EXCLUDED_LINE: &str = "{\"level\":\"error\",\"event\":\"cli_error\",\
 /// PLUG-11・CLI-1・REPAIR-12: `--plugin-path-search` で opt-in すると候補ごとに警告が stderr へ出る
 /// （macOS / Windows の 2 候補で 2 行）。PATH 由来の候補は登録前に除かれ（#2231 の決定 (7)・#4671）、
 /// 名前が一致しても「未導入」（5）になる。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn plug11_path_search_flag_warns_and_excludes_off_linux() {
@@ -2678,7 +2678,7 @@ fn plug11_path_search_flag_warns_and_excludes_off_linux() {
 }
 
 /// PLUG-11・CLI-1・REPAIR-12: 環境変数 `FANDHE_CONTAINER_PLUGIN_PATH_SEARCH=1` でもフラグと同じ結果になる。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn plug11_path_search_env_warns_and_excludes_off_linux() {
@@ -3122,7 +3122,7 @@ fn repair5_core3_doctor_times_out_on_full_backlog() {
 }
 
 /// CLI-1（#2133）: `doctor` に余計な引数を渡すと使い方エラー（2）。stdout は空。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn doctor_rejects_extra_arguments() {
@@ -3175,7 +3175,7 @@ fn cli1_oci7_image_ls_root_mode_on_linux() {
 
 /// CLI-1・OCI-7（#2316）: `image tag` の実入口で、引数不足は INVALID_ARGUMENT（終了コード 2）。
 /// 引数の解析は OS 分岐より先なので 3 OS 共通。stdout は空。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn cli1_image_tag_too_few_args_is_invalid_argument() {
@@ -3290,7 +3290,7 @@ fn cli1_oci7_image_rm_and_tag_reject_malformed_digest_on_linux() {
 
 /// CLI-1・OCI-7・SEC-1（#2316）: Linux 以外の `image tag` は plugin 候補なしの fail-closed で
 /// FAILED_PRECONDITION（終了コード 5）。ストアのルートは作らない。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn cli1_image_tag_fails_closed_off_linux() {
@@ -3317,7 +3317,7 @@ fn cli1_image_tag_fails_closed_off_linux() {
 }
 /// OCI-7・CLI-1・#2315: create / delete の `--image-root` / `--image` の使い方の誤りは、
 /// 3 OS 同一に core 到達前の使用法エラー（終了コード 2）になる。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn oci7_image_option_usage_errors() {
@@ -4206,6 +4206,8 @@ mod pasta_flags {
 
     const NOT_CREATE: &str =
         "--pasta-path and --pasta-path-search apply only to the create command";
+    // 使う試験が Windows では中継に変わり対象外のため（#4675）。
+    #[cfg(not(windows))]
     const NOT_APPLICABLE: &str = "--pasta-path and --pasta-path-search apply only to a user-defined network on a rootless install";
 
     fn assert_rejected(out: &Output, code: &str, message: &str) {
@@ -4222,11 +4224,12 @@ mod pasta_flags {
     }
 
     /// create 以外のサブコマンドに pasta のフラグがあれば、専用の文言で `INVALID_ARGUMENT`（終了コード 2）。
+    // Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
+    #[cfg(not(windows))]
     #[test]
     fn net9_cli1_pasta_flags_rejected_outside_create() {
         for args in [
             &["--pasta-path", "/usr/bin/pasta", "list"][..],
-            &["--pasta-path-search", "setup"],
             &["--pasta-path-search", "doctor"],
             &[
                 "--root",
@@ -4241,6 +4244,14 @@ mod pasta_flags {
             assert_eq!(out.status.code(), Some(2), "{args:?}");
             assert_rejected(&out, "INVALID_ARGUMENT", NOT_CREATE);
         }
+    }
+
+    /// setup はどの OS でもホストで処理するため、pasta のフラグの拒否も同じ文言になる。
+    #[test]
+    fn net9_cli1_pasta_flags_rejected_on_setup() {
+        let out = run(&["--pasta-path-search", "setup"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert_rejected(&out, "INVALID_ARGUMENT", NOT_CREATE);
     }
 
     /// 重複・併用・値の欠落は使い方エラー。
@@ -4258,6 +4269,8 @@ mod pasta_flags {
     }
 
     /// ユーザー定義名でない create に pasta のフラグがあれば `INVALID_ARGUMENT`。状態ルートは作らない。
+    // Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
+    #[cfg(not(windows))]
     #[test]
     fn net9_cli1_pasta_flag_with_non_user_defined_network_is_rejected() {
         let tmp = TmpDir::new("pasta-none");
@@ -4405,7 +4418,8 @@ mod pasta_flags {
     }
 
     /// Linux 以外ではユーザー定義名 + フラグは net の固定文言で `UNIMPLEMENTED`。
-    #[cfg(not(target_os = "linux"))]
+    // Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
+    #[cfg(not(any(target_os = "linux", windows)))]
     #[test]
     fn net9_cli1_pasta_flag_is_unimplemented_off_linux() {
         let out = run(&[
@@ -4909,7 +4923,7 @@ fn make_image_root(root: &std::path::Path) {
 
 /// CLI-1・OCI-7（#2384）: `image prune` の位置引数・`--force`・相対パスは INVALID_ARGUMENT（終了コード 2）。
 /// 引数の解析は OS 分岐より先なので 3 OS 共通。stdout は空。
-// Windows はこのコマンドを補助へ中継し、ホストの照合は windows_host_relay.rs が担う（#4675）。
+// Windows はこのコマンドを補助へ中継し、解析はゲスト内の cli が担う（中継の照合は windows_host_relay.rs。#4675）。
 #[cfg(not(windows))]
 #[test]
 fn cli1_image_prune_rejects_bad_args() {

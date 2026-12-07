@@ -51,9 +51,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const REAP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// cli がその場で処理するか。`setup` と、サブコマンドが無い・不明なもの（使い方の誤り。`INVALID_ARGUMENT`〔2〕を
-/// 補助の有無に依らず返す）。グローバルオプションの値の誤りなど解析に失敗したものは中継し、ゲストに任せる。
+/// 補助の有無に依らず返す）。グローバルオプションの解析の失敗も使い方の誤りとしてホストで返す。
 pub(super) fn runs_on_host(args: &[OsString]) -> bool {
-    super::parse_global(args.to_vec()).is_ok_and(|(_, rest)| {
+    super::parse_global(args.to_vec()).map_or(true, |(_, rest)| {
         match rest
             .first()
             .and_then(|a| a.to_str())
@@ -210,6 +210,8 @@ mod tests {
             os(&["--root", "/var/x"]),
             os(&["no-such-command"]),
             os(&["--no-such-option", "setup"]),
+            os(&["--root"]),
+            os(&["--pasta-path", "/a", "--pasta-path", "/b", "list"]),
         ] {
             assert!(runs_on_host(&args), "{args:?}");
         }

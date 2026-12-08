@@ -80,6 +80,12 @@ fn help_exits_zero_with_usage() {
     let o = run(&["--help"], &[]);
     assert_eq!(o.code, Some(0));
     assert!(o.stdout.contains("--socket"), "stdout: {}", o.stdout);
+    assert!(o.stdout.contains("--share-root"), "stdout: {}", o.stdout);
+    assert!(
+        o.stdout.contains("--console-log-dir"),
+        "stdout: {}",
+        o.stdout
+    );
 }
 
 #[test]
@@ -93,6 +99,46 @@ fn unknown_flag_exits_two_with_invalid_argument() {
             PluginErrorCode::InvalidArgument.as_str()
         )
     );
+}
+
+/// MAC-4・#2281: `--share-root`・`--console-log-dir` の誤りは接続前に終了コード 2 と固定文言で断り、値を出さない。
+#[test]
+fn mac4_2281_dir_arguments_rejected_before_connect() {
+    let t = Tmp::new("dirs");
+    let sock = t.0.join("a.sock");
+    let sock_str = sock.to_str().expect("utf8 path");
+    let gone = t.0.join("SECRET-missing");
+    let gone_str = gone.to_str().expect("utf8 path");
+    for (args, msg) in [
+        (
+            vec!["--share-root", "rel", "--socket", sock_str],
+            "share root must be absolute",
+        ),
+        (
+            vec!["--console-log-dir=", "--socket", sock_str],
+            "empty value for --console-log-dir",
+        ),
+        (
+            vec!["--share-root", gone_str, "--share-root", gone_str],
+            "duplicate --share-root",
+        ),
+        // 実在しない共有ルートは `SharedDirectoryPath` の検証で断る（接続より前）。
+        (
+            vec!["--share-root", gone_str, "--socket", sock_str],
+            "share root is not a usable directory",
+        ),
+    ] {
+        let o = run(&args, &[]);
+        assert_eq!(o.code, Some(2), "stderr: {}", o.stderr);
+        assert_eq!(
+            o.stderr.trim(),
+            format!(
+                "error: {}: {msg}",
+                PluginErrorCode::InvalidArgument.as_str()
+            )
+        );
+    }
+    assert!(!sock.exists());
 }
 
 /// 存在しない socket への接続失敗は終了コード 3（TASK-115.2）。socket は作られず、パスも出力しない。

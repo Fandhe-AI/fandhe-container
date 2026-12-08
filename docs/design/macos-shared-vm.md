@@ -87,7 +87,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 - **実装の記録（#2280・MAC-4）**: 共有ルートは「ゲスト mount 指定のある virtiofs 共有」（`VirtiofsSharesSpec`。上限 `MAX_VIRTIOFS_SHARES`）とし、bind ソースの検証は `VirtiofsSharesSpec::resolve_bind_source`（`crates/platform-macos/src/virtiofs.rs`）に置いた。ルートの配下の判定は要素単位で大文字小文字を区別する（綴りの違うソースは拒否。fail-closed）。拒否は `config.bind_source_*` で、plugin-macos が `INVALID_ARGUMENT` に写す。1 コンテナあたりの bind 数（core の `mounts[]` の上限）はこの実装の範囲外
 - **実装の記録（#2281・MAC-4）**: plugin-macos の create は bundle が共有ルートの配下にあることを `resolve_bind_source` で確かめ、ゲスト側のパスで bundle を渡す。共有ルートとコンソールログの置き場所は既定値を持たず、`with_shares`・`with_console_log_dir` で渡されなければ create を `FAILED_PRECONDITION` で断る（VM は作らない）。VM の構成はシリアルコンソール（`<置き場所>/<id>.console.log`）を持つ（ゲストの mount の報告に要る）
   - bind mount は、ソースを config の中でゲスト側のパスへ書き換える処理が入るまで `UNIMPLEMENTED` で断る（ホストのパスをゲストへ渡さない）。書き換えと、共有ルート配下の bind が通る受け入れ試験は #2281 の最後の PR で戻す
-  - 実バイナリ（`main.rs`）が共有ルートとコンソールログの置き場所を受け取る口は未配線。core は plugin を `env_clear` で起動し socket だけを渡すため、保持役からの受け渡し方と引数の形・既定値を決めてから #2281 の最後の PR で配線する
+  - 実バイナリ（`main.rs`）は共有ルートとコンソールログの置き場所を起動引数 `--share-root <絶対パス>`・`--console-log-dir <絶対パス>` で受ける（`=` と空白の両形式。`crates/plugin-macos/src/startup.rs`）。core は plugin を `env_clear` で起動するため環境変数は使わない。既定値は持たず、渡されなければ create を `FAILED_PRECONDITION` で断る
+  - 引数の検査は形（絶対・`..` なし・NUL なし・重複と空値の拒否）だけで、文言は固定（値を含めない）。共有ルートは 1 件・読み取り専用・タグ `bundles`・ゲスト側 `/mnt/fandhe/bundles` の共有にし、実在・ディレクトリ・symlink 非経由は `SharedDirectoryPath` で確かめる（使えなければ終了コード 2）。ログの置き場所の権限は create 時の `ConsoleLogPath` で確かめる
+  - 保持役から plugin への引数の受け渡し（core の配線）は #2281 の最後の PR で入れる
 - 採らなかった案: (B) は macOS の vsock と `VirtiofsIoClient` の具象トランスポートが未実装で TASK-191 の範囲で届かない。(C) は他コンテナを止め、既定方式の目的（起動レイテンシ）に反する。(D) は可否が未確認で推奨にしない（確認できたら上限 8 件の制約を外す改善として検討）
 - **判断事項**: MAC-1・MAC-3 が想定するデータパス（virtiofs を I/O 共有プロトコルへ接続する）と (A) の関係。推奨は「TASK-191 は (A) で届け、I/O 共有プロトコルの接続は MAC-1・MAC-3 の後続で (B) として重ねる」
 

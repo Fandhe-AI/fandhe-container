@@ -16,7 +16,8 @@
 //! - stop は協調停止だけを受け、それと一致しない `signal`・`grace_ms` は副作用の前に断る（MAC-4・TASK-191）
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
-//!   埋まっていれば `UNAVAILABLE`。start の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）（REPAIR-5）
+//!   埋まっていれば `UNAVAILABLE`。create の VM 起動の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）。
+//!   start の中継の期限切れは登録を `created` のまま残す（ゲスト側の状態は確かめられない）（REPAIR-3・REPAIR-5）
 //! - 停止未確認の VM は登録に残る。同時実行上限に算入され、停止できないまま残れば `plugin.cleanup` の `remaining` に出る（REPAIR-3）
 //! - 未実装: コンソールログの削除（delete 時）・bind mount（ゲスト側パスへの書き換え。それまで `UNIMPLEMENTED`）・rootfs ブロックデバイス・
 //!   CPU / メモリ指定。MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
@@ -937,10 +938,12 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         // RuntimeId は `[A-Za-z0-9._-]` に限り `.`・`..` を拒むため、ファイル名にそのまま使える。
         let console_log = console_log.join(format!("{}.console.log", id.as_str()));
         // 中継と失敗時の停止の分を先に取り、残りで検証と launch を待つ。
-        let tail = self.backend.stop_timeout()
-            + RELAY_CONNECT_TIMEOUT
-            + RELAY_MIN_DEADLINE
-            + RELAY_REPLY_MARGIN;
+        let tail = self
+            .backend
+            .stop_timeout()
+            .saturating_add(RELAY_CONNECT_TIMEOUT)
+            .saturating_add(RELAY_MIN_DEADLINE)
+            .saturating_add(RELAY_REPLY_MARGIN);
         let left = |started: Instant| {
             self.op_budget
                 .saturating_sub(started.elapsed())
@@ -1213,7 +1216,11 @@ fn relay_within<B: MacosBackend>(
 ) -> RelayReport {
     let deadline = budget
         .saturating_sub(started.elapsed())
-        .saturating_sub(RELAY_CONNECT_TIMEOUT + RELAY_REPLY_MARGIN + reserve)
+        .saturating_sub(
+            RELAY_CONNECT_TIMEOUT
+                .saturating_add(RELAY_REPLY_MARGIN)
+                .saturating_add(reserve),
+        )
         .min(RELAY_MAX_DEADLINE);
     if deadline < Duration::from_millis(1) {
         return RelayReport {
@@ -3206,9 +3213,12 @@ mod tests {
         #[test]
         fn task115_3_repair3_platform_backend_is_unsupported_off_macos() {
             let fx = fixture("unsupported");
+            let console = fx.dir.join("console");
+            std::fs::create_dir_all(&console).expect("console dir");
             let mut a = MacosRuntimeAdapter::new(PlatformBackend::default())
                 .with_guest_boot(&fx.kernel, &fx.initrd)
-                .with_shares(shares_of(&fx.dir));
+                .with_shares(shares_of(&fx.dir))
+                .with_console_log_dir(console);
             a.bundle_root = Some(fx.dir.to_path_buf());
             assert_eq!(
                 err_of(a.handle(create("a", &fx.bundle, None))),

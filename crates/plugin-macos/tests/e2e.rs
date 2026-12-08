@@ -617,9 +617,8 @@ mod real_vm {
     ///
     /// 実機前提のため `#[ignore]` で既定集合から分離している（CI 通過のための弱体化ではない）。
     /// ゲストのカーネルと initrd は固定の設置場所（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）に置く。bundle は
-    /// ゲスト側が用意する種類だけを持つ。署名対象は plugin バイナリ。手順は `docs/verification/real-machine-tests.md`。
-    /// 実バイナリが共有ルートとコンソールログの置き場所を受け取る口は未配線のため、それまでは create が `FAILED_PRECONDITION` で断られ
-    /// 失敗する（MAC-4・#2281 の後続）。
+    /// ゲスト側が用意する種類だけを持ち、`--share-root` で渡す共有ルートの下に置く。コンソールログは
+    /// `--console-log-dir` へ書く（MAC-4・#2281）。署名対象は plugin バイナリ。手順は `docs/verification/real-machine-tests.md`。
     #[test]
     #[ignore = "requires real macOS 13+ with Virtualization.framework, the plugin binary codesigned with com.apple.security.virtualization, and the guest kernel and initrd installed at /usr/local/libexec/fandhe-container/guest/{Image,initrd.img}; MAC-1 PLUG-1; see docs/verification/real-machine-tests.md"]
     fn task115_6_plug1_mac1_real_vm_boots_and_stops_via_plugin_binary() {
@@ -632,8 +631,16 @@ mod real_vm {
         let dir = TempDir::new();
         let sock = dir.join_str("p.sock");
         let listener = UdsListener::bind(Path::new(&sock)).expect("bind");
+        let (share, logs) = (dir.path().join("share"), dir.path().join("logs"));
+        for d in [&share, &logs] {
+            std::fs::create_dir(d).expect("dir");
+        }
         let mut child = Child(
             Command::new(BIN)
+                .arg("--share-root")
+                .arg(&share)
+                .arg("--console-log-dir")
+                .arg(&logs)
                 .env_clear()
                 .env(PLUGIN_SOCKET_ENV, &sock)
                 .stdin(Stdio::null())
@@ -644,7 +651,7 @@ mod real_vm {
         );
         let mut obs = JsonLinesPeerAuthObserver::new();
         let mut stream = listener.accept(ACCEPT_WAIT, &mut obs).expect("accept");
-        let b = bundle(dir.path(), "real1", PLAIN);
+        let b = bundle(&share, "real1", PLAIN);
 
         assert_eq!(
             expect_ok(call(&mut stream, 1, RuntimeRequest::Ping), 1),

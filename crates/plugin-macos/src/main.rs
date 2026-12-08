@@ -11,6 +11,8 @@
 //! - 失敗時は stderr へ 1 行 `error: <CODE>: <message>`（機械可読な code と固定文言。REPAIR-4）。出力は固定文言と
 //!   列挙名のみで、socket パス・引数値・環境変数値・受信データを含めない（peer 認証の拒否イベント行は
 //!   socket パスを含むため転記しない。永続的な監査ログへの配線は core 側 #1869 で未実装。REPAIR-3・SEC-4）
+//! - `--share-root`・`--console-log-dir` が渡されたときだけ共有とコンソールログの置き場所を adapter へ渡す。既定値は
+//!   持たず、無ければ create を `FAILED_PRECONDITION` で断る。保持役からの受け渡しは #2281 の後続（MAC-4）
 //! - 終了コード: 0 = 正常（`--help`・相手の正常切断）、1 = その他の起動失敗、2 = `InvalidArgument`（起動引数・パス）、
 //!   3 = 接続失敗、4 = フレームループの異常終了、5 = 終了時に停止できなかった VM が残った。3・4 は plugin-windows と同じ値
 //! - SIGTERM（core の終了要求は接続切断）を受けると、次の受信境界でループを抜け、`plugin.shutdown`（1 行 JSON）を出して
@@ -66,6 +68,14 @@ fn main() -> ExitCode {
             };
         }
     };
+    // 共有ルートは接続前に検証し、使えなければ `InvalidArgument`（終了コード 2）で止める。
+    let shares = match cfg.share_root().map(startup::share_spec).transpose() {
+        Ok(s) => s,
+        Err(e) => {
+            report(&e);
+            return ExitCode::from(EXIT_INVALID_ARGUMENT);
+        }
+    };
     // SIGTERM で起動中の VM を止めてから終了する（TASK-115.5）。接続前に登録して取りこぼしを避ける。登録に失敗した
     // 場合と Linux の未確認アーキテクチャ（`UNIMPLEMENTED`）は、VM を止められない状態で動かさないため fail-closed で
     // 終了する。Linux 以外の非対応 OS は何も登録せず `Ok` が返る（`sys` の doc 参照。REPAIR-3）。
@@ -86,6 +96,12 @@ fn main() -> ExitCode {
     };
     let mut adapter = MacosRuntimeAdapter::new(PlatformBackend::default())
         .with_op_sink(|ev| eprintln!("{}", ev.to_json_line()));
+    if let Some(shares) = shares {
+        adapter = adapter.with_shares(shares);
+    }
+    if let Some(dir) = cfg.console_log_dir() {
+        adapter = adapter.with_console_log_dir(dir);
+    }
     let outcome = serve_typed_until(&mut stream, &mut adapter, stop);
     if matches!(outcome, Ok(LoopExit::ShutdownRequested)) {
         eprintln!("{{\"event\":\"plugin.shutdown\",\"reason\":\"signal\"}}");

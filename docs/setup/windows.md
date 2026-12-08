@@ -4,12 +4,12 @@ Windows 利用者が fandhe-container を使う前に整えておく前提条件
 
 - 対象ビヘイビア: WIN-5（関連: WIN-1・WIN-2・WIN-4・ERR-1）
 - タスク: TASK-69（MS-5）。前提は TASK-67（#352）
-- 関連 issue: #380（NTFS 差異の節は #378〔TASK-68〕、GPU の追記予定は TASK-135）・#1317（Win32 固有の名前の決定）・#1855（8.3 短縮名の節）・#3113（fsutil 8dot3name の一次資料確認）
+- 関連 issue: #4687（ゲスト内への導入）・#4688（起動役の実機確認）・#380（NTFS 差異の節は #378〔TASK-68〕、GPU の追記予定は TASK-135）・#1317（Win32 固有の名前の決定）・#1855（8.3 短縮名の節）・#3113（fsutil 8dot3name の一次資料確認）
 - 出典: `docs/spec/04-behavior/api-platform-windows.md` の `WIN-4`・`WIN-5`、`05-tasks.md` の `TASK-68`（submodule リビジョン `984f8a2`）
 
 > 未検証の注記（REPAIR-3）: 本書の手順は `crates/platform-windows` の実装（TASK-67）と整合させて書いたもので、Windows 実機では未確認である。実機での再検証は TASK-67.6（#377）・TASK-68.h1（#379）で行う。NTFS 差異の節の外部コマンドの挙動も、一次資料で確認できていない事項は「要確認」と明記している。
 
-実行構成（設計のみ・未実装）: core・CLI・supervisor は WSL2 ゲストの中で動かし、ホストには薄い起動役だけを置く（#1415）。詳細と未決事項は [windows-execution-layout.md](../design/windows-execution-layout.md)（#1862）。
+実行構成: core・CLI・supervisor は WSL2 ゲストの中で動かし、ホストには薄い起動役だけを置く（#1415）。起動役の中継・前処理・版の照合・共有の準備と解除・Ctrl+C の扱いは実装済みだが、Windows 実機では未確認である（#4688）。導入の手順は「ゲスト内への導入」節、設計は [windows-execution-layout.md](../design/windows-execution-layout.md)（#1862）。
 
 ## 前提環境の概要
 
@@ -134,6 +134,9 @@ virtiofs に必要な WSL の最小バージョンは、根拠となる資料が
 | `no usable WSL2 distribution is available. ...` | WSL2 の有効化（手順 3） |
 | `Set 'virtiofs=true' under [wsl2] in .wslconfig and run 'wsl --shutdown' ...` | `.wslconfig` で virtiofs を有効化 |
 | `VIRTIOFS_NOT_ENABLED` / `VIRTIOFS_NOT_APPLIED` | virtiofs が使えないとき（9P フォールバック） |
+| `windows host helper was not found next to the CLI executable`（`FAILED_PRECONDITION`） | ゲスト内への導入（3. ホストに置く） |
+| `the fandhe-container CLI in the WSL2 guest does not match this host launcher. ...`（`FAILED_PRECONDITION`） | ゲスト内への導入（版が合わないとき） |
+| `the build of the WSL2 guest CLI or of this host launcher is unknown, ...`（`FAILED_PRECONDITION`） | ゲスト内への導入（版が合わないとき） |
 
 ## NTFS セマンティクス差異への対応（WIN-4）
 
@@ -260,11 +263,112 @@ fsutil.exe 8dot3name query C:
 | Win32 固有の名前の同一視（末尾の `.` / 空白・8.3 短縮名・予約デバイス名） | 検出しない（#1317）。実機観測待ち（#379） |
 | 8.3 短縮名の生成の無効化 | fandhe-container は行わない。本書の手順で利用者が設定する |
 
-## ゲスト内への導入（設計のみ・未実装）
+## ゲスト内への導入（WIN-1・CLI-2）
 
-- ゲスト内の `fandhe-container`・supervisor・launcher は、Linux 版と同じ配置規則で distro の中に置く。手順は [linux.md](linux.md) に従う
-- ホストの起動役は、ゲスト内の固定の絶対パスを直接呼び、ゲストの `PATH` は探さない
-- 起動役とゲスト内の版の照合は未実装。MVP では利用者が手で導入し、版を合わせる想定（推奨案・承認待ち。[windows-execution-layout.md](../design/windows-execution-layout.md) 7 節）
+MVP では利用者が手で導入する（#2230 の D5）。`fandhe-container setup` はホストの前提の 3 ステップだけを示し、ゲスト内への導入はステップに無い（検出も導入もしない）。自動の導入・更新は将来の実装に回す（[windows-execution-layout.md](../design/windows-execution-layout.md) 7 節）。
+
+> 未検証の注記（REPAIR-3）: 本節の手順は Windows 実機では通していない。実装（`crates/plugin-windows`・`crates/cli` の `commands/windows_host.rs`）と、WSL を差し替えた試験（`crates/plugin-windows/tests/relay.rs`・`crates/cli/tests/windows_host_relay.rs`）に合わせて書いた。実機での確認は人間担当の [#4688](https://github.com/Fandhe-AI/fandhe-container/issues/4688) で行う。
+
+### 置くもの
+
+| 場所 | ファイル | 決まり |
+| ---- | -------- | ------ |
+| Windows ホストの 1 つのディレクトリ | `fandhe-container.exe`（CLI）・`fandhe-container-windows-host.exe`（起動役の補助） | 2 つを同じディレクトリに置く |
+| WSL2 ゲストの `/usr/local/libexec/fandhe-container/` | `fandhe-container`・`fandhe-container-supervisor`・（rootful のときだけ）`fandhe-container-launcher` | 固定のディレクトリ |
+
+起動の流れは、ホストの CLI → 隣の補助 → `wsl.exe -d <既定の distro> --exec /usr/local/libexec/fandhe-container/fandhe-container <引数...>` である。どの段も `PATH`・環境変数・引数で置き場所を変えられない（#1539・#1319）。
+
+### 1. 同じコミットからビルドする
+
+起動役はゲスト内の CLI の版とビルド識別子が自分と一致するときだけ中継する（#4683）。ホストとゲストの実行ファイルは、同じコミットの git の作業ツリーからビルドする。
+
+- ビルド識別子は `GITHUB_SHA`、無ければ `git rev-parse HEAD` の値（`crates/cli/build.rs`。補助も同じファイルを使う）。git の外（展開したアーカイブなど）でビルドすると識別子が `unknown` になり、照合で断られる
+- 未コミットの変更は識別子に入らない。同じ HEAD でも作業ツリーが違えば照合では見分けられないため、ホストとゲストで同じ内容をビルドする
+- ホスト（Windows）: `cargo build --release -p fandhe-container-cli -p fandhe-container-plugin-windows`。`target\release\` に `fandhe-container.exe` と `fandhe-container-windows-host.exe` ができる
+- ゲスト（WSL2 の distro の中）: `cargo build --release -p fandhe-container-cli -p fandhe-container-supervisor`。`target/release/` に `fandhe-container`・`fandhe-container-supervisor`・`fandhe-container-launcher` ができる
+
+### 2. ゲスト内に置く
+
+配置の規則は [linux.md](linux.md) の「配置の規則」と同じで、CLI と supervisor を同じディレクトリに置く。ただし起動役が呼ぶ CLI のパスは `/usr/local/libexec/fandhe-container/fandhe-container` に固定されている（`GUEST_CLI`）。これは linux.md の rootful のインストールスクリプトの既定の配置先と同じで、rootless の例の `~/.local/libexec/fandhe-container` に置いた CLI は起動役から呼ばれない。
+
+rootless（既定。launcher は置かない）: ゲストの root で次を実行する。
+
+```bash
+install -d -m 0755 /usr/local/libexec/fandhe-container
+install -m 0755 target/release/fandhe-container /usr/local/libexec/fandhe-container/fandhe-container
+install -m 0755 target/release/fandhe-container-supervisor /usr/local/libexec/fandhe-container/fandhe-container-supervisor
+```
+
+- capability も setuid も付けない。ディレクトリとその祖先は root 所有・group / other 書き込み不可にする（差し替えを防ぐため）
+- `fandhe-container-launcher` を同じディレクトリに置くと、`start` はランチャーを選ぶ（rootful。linux.md の「rootful」）。rootless では置かない
+
+rootful: ゲストの root で linux.md の「rootful（インストールスクリプト）」の手順を、`--dest-dir` を付けずに実行する（既定の配置先が上の固定のディレクトリ）。
+
+ゲスト内の利用者と前提:
+
+- 中継は `wsl.exe -d <distro> --exec` を `--user` なしで起動するため、ゲスト内の CLI は distro の既定の利用者で動く。既定の利用者が root だと `start` は `PERMISSION_DENIED`（終了コード 6）で拒否される（linux.md の「root（uid 0）のままでは start できない」）。既定の利用者を非 root にする
+- rootless の前提（systemd の user マネージャ・subuid / subgid の範囲写像）は linux.md の「起動の前提（systemd の user マネージャ）」「rootless の範囲写像（subuid / subgid）」に従う。WSL2 の distro で systemd を有効にしたときにこの前提が揃うかは未確認（#4688）
+- 共有の準備と解除は、起動役が `wsl.exe --user root` でゲスト内の root として行う。Windows の管理者権限は要らない。ゲストに求めるコマンドは「ゲスト側の前提（共有マウントの解除）」節
+- `PATH` から呼びたいときは、linux.md と同じく symlink を置いてよい（起動役は symlink を使わず固定のパスを呼ぶ）
+
+### 3. ホストに置く
+
+- `fandhe-container.exe` と `fandhe-container-windows-host.exe` を同じディレクトリに置く。CLI は自分の実行ファイル（`std::env::current_exe()`）の親ディレクトリと固定名で補助を決め、`PATH` からは探さない（#4675）
+- 補助が無い・起動できないときは、中継せずに `FAILED_PRECONDITION`（終了コード 5）で止まる。文言は `windows host helper was not found next to the CLI executable`（起動できないときは `windows host helper could not be started`）
+- ディレクトリは他の利用者が書き込めない場所にする（補助を差し替えられないため）。`PATH` に足すのはこのディレクトリでよい
+- `setup` とサブコマンドの無い・不明な起動は、補助を使わずホストの CLI がその場で答える
+- ホストのファイルとゲストのファイルは一組で更新する。片方だけ置き直すと次の版の照合で断られる
+
+### 4. 版を確かめる
+
+ゲスト内で次を実行すると、CLI の版とビルド識別子が 1 行の JSON で出る（#4683）。`build` がホストでビルドした作業ツリーの `git rev-parse HEAD` と一致すればよい。
+
+```bash
+/usr/local/libexec/fandhe-container/fandhe-container --version
+```
+
+```json
+{"name":"fandhe-container","version":"0.0.0","build":"<40 桁の 16 進>"}
+```
+
+### 版が合わないとき
+
+起動役は中継の前（引数の検査・`wsl.exe` の解決・検出と distro の選択・`.wslconfig` の確認の後）にゲスト内の CLI へ `--version` を問い合わせ、終了コード 0 で自分と同じ 1 行を答えたときだけ中継する。通らないと中継せず、stderr へ `"source":"host-launcher"` の 1 行 JSON を出して終わる。文言は固定で、ホストのパスとゲストの出力は載せない。
+
+| 文言（抜粋） | コード（終了コード） | 起きる場合 | 対処 |
+| ------------ | -------------------- | ---------- | ---- |
+| `the fandhe-container CLI in the WSL2 guest does not match this host launcher. ...` | `FAILED_PRECONDITION`（5） | 版かビルド識別子が違う。ゲストの固定のパスに CLI が無い・終了コードが 0 でない・出力の形が崩れた・4 KiB を超えた場合もこれになる | 手順 1〜4 で、ホストとゲストを同じコミットから置き直す |
+| `the build of the WSL2 guest CLI or of this host launcher is unknown, ...` | `FAILED_PRECONDITION`（5） | どちらかのビルド識別子が `unknown`（ホスト側が `unknown` ならゲストに問い合わせない） | git の作業ツリーでビルドし直す |
+| `the WSL2 guest CLI version check did not finish before the deadline` | `TIMEOUT`（7） | 問い合わせが 30 秒で終わらない | ゲストが起動しているか（`wsl -l -v`）を確かめて再試行する |
+
+照合 1 回の成否と所要時間は、stderr の記録行（`wsl2.version_check`）にも出る（REPAIR-4）。
+
+### Ctrl+C / Ctrl+Break の扱い
+
+- ホストの CLI は Ctrl+C・Ctrl+Break を受けても終わらず、補助の終了を待ってその終了コードを返す（#5249）
+- 補助も中継中は終わらず、同じコンソールの `wsl.exe` がゲストへ届けるのに任せる（#4680）
+- 受けてから 10 秒（`INTERRUPT_GRACE`）のうちに `wsl.exe` が終わらなければ、補助は Job Object で `wsl.exe` とその子孫を終わらせ、`TIMEOUT`（7）を返す。元の中継の期限の方が早ければそちらで終わる
+- 受け口を置くのは版の照合の後で、照合中の Ctrl+C では補助がそのまま終わる（Job Object が `wsl.exe` を回収する）。このとき CLI は補助の終了コードが 0〜255 に収まらなければ `UNAVAILABLE` を返す
+- 共有つきの `create` を Ctrl+C で止めたときは、起動役は共有を解除しない（コンテナが残っているかを確かめられないため）。後で同じ ID の `delete` を実行すると、ゲストで消えたことを確かめてから解除する（設計 6 節）
+- 未確認（#4688）: コンソールの制御イベントがゲスト内のプロセスの SIGINT として届くか、Job Object で `wsl.exe` を終わらせたときにゲスト側のプロセスが残るか
+
+### 実機で確認済み / 未確認
+
+Windows 実機で確認済みの事項はまだ無い。下の「試験で確かめた範囲」は WSL を差し替えた試験と CI（main の Windows のネイティブ実行を含む）によるもので、本物の `wsl.exe` とゲストは通していない。
+
+| 事項 | 状態 |
+| ---- | ---- |
+| CLI が隣の補助を固定名で起動し、終了コードを返す・補助が無いときの `FAILED_PRECONDITION` | 試験で確かめた範囲（`crates/cli/tests/windows_host_relay.rs`） |
+| 補助の中継の引数・期限・版の照合・共有の準備と解除・割り込みの猶予 | 試験で確かめた範囲（`crates/plugin-windows/tests/relay.rs` と lib のユニットテスト） |
+| 本節の導入手順を通しで実行して `create`・`start`・`delete` が通ること | 未確認（#4688） |
+| `wsl.exe --exec` での引数の往復（引用・空白・Unicode・長さ） | 未確認（#4688） |
+| Ctrl+C / Ctrl+Break がゲストの SIGINT として届くか・Job Object での終了後にゲストのプロセスが残るか | 未確認（#4688） |
+| `wsl.exe` の終了コードの範囲とゲストの終了コードがそのまま届くか | 未確認（#4688） |
+| virtiofs・drvfs の共有と `nosuid,nodev,ro` | 未確認（#4688・#377） |
+| VM の再起動・`wsl --shutdown` でのマウントと記録の消え方 | 未確認（#4688） |
+| 中継が足すレイテンシ | 未確認（#4688） |
+| 標準入出力を継承したときの TTY と非 TTY の挙動 | 未確認（#4688） |
+| WSL2 の distro での systemd の user マネージャと rootless の前提 | 未確認（#4688） |
 
 ## GPU 付きコンテナの追加設定（WIN-5 追記候補）
 

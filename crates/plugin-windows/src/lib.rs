@@ -243,14 +243,20 @@ pub fn delete_target<'a>(
     if scan.sub != Some("delete") {
         return None;
     }
-    let raw = args.get(scan.id_at?)?.to_str()?;
-    let id = OwnerId::parse(raw).ok()?;
-    let mut state_args = scan.root.map_or_else(Vec::new, |r| vec!["--root", r]);
-    state_args.extend(["state", raw]);
+    let (id, state_args) = state_query(args, &scan)?;
     Some(DeleteTarget {
         owner: OwnerId::scoped(state_root.or(scan.root), &id),
         state_args,
     })
+}
+
+/// コンテナ ID と、同じ状態ルートでその有無を問う `[--root <R>] state <id>`。ID が無い・形が違えば `None`。
+fn state_query<'a>(args: &'a [OsString], scan: &Scan<'a>) -> Option<(OwnerId, Vec<&'a str>)> {
+    let raw = args.get(scan.id_at?)?.to_str()?;
+    let id = OwnerId::parse(raw).ok()?;
+    let mut q = scan.root.map_or_else(Vec::new, |r| vec!["--root", r]);
+    q.extend(["state", raw]);
+    Some((id, q))
 }
 
 /// サブコマンド・`--root` の値・表の引数の値の位置・コンテナ ID（最初の位置引数）の位置。
@@ -671,8 +677,9 @@ const GUEST_ERR2: std::ops::RangeInclusive<i32> = 1..=10;
 ///   問い合わせが失敗したら共有に触れずに断る（#5283）
 /// - 同じ所有者の「準備 → create」「delete → 回収」は、所有者キーが決まった直後に取るホスト側ロック
 ///   （[`OWNER_LOCK_TIMEOUT`]）で直列にする。期限内に取れなければ共有に触れずに断る
-/// - 共有つきの `create`: 準備してから置き換えた引数を中継し、ゲストが ERR-2 のコード（1〜10）で終わり
-///   Ctrl+C も受けていないときだけその場で解除する。ほか（中継の失敗・シグナル・割り込み）は残し `delete` で回収する
+/// - 共有つきの `create`: 準備してから置き換えた引数を中継し、ゲストが ERR-2 のコード（1〜10）で終わり、
+///   Ctrl+C も受けておらず、同じ状態ルートの `state` が `NOT_FOUND` のときだけその場で解除する。
+///   ほか（中継の失敗・シグナル・割り込み・コンテナが残る・問い合わせが不確か）は残し `delete` で回収する
 /// - `delete`: ゲストが 0 で終わったか、`NOT_FOUND` で終わり同じ状態ルートの `state` も `NOT_FOUND` のときだけ回収する
 /// - 解除・回収の失敗はその構造化エラーの終了コードと固定の英文で返す
 pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
@@ -734,7 +741,8 @@ pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
     let Some(owner) = mapping.owner else {
         let result = wsl.relay(&distro, GUEST_CLI, args, deadline, Some(interrupt));
         if let (Some(t), Ok(Some(code))) = (delete_target(args, state_root.as_deref()), &result)
-            && (*code == 0 || *code == GUEST_NOT_FOUND && container_absent(wsl, &distro, &t))
+            && (*code == 0
+                || *code == GUEST_NOT_FOUND && container_absent(wsl, &distro, &t.state_args))
             && let Err(e) = wsl.release_container(&distro, &t.owner, SHARE_TIMEOUT)
         {
             return fail_share(&e, SHARE_RECLAIM_FAILED);
@@ -750,8 +758,13 @@ pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
         Err(e) => return fail_share(&e, SHARE_PREPARE_FAILED),
     };
     let result = wsl.relay(&distro, GUEST_CLI, &mapping.args, deadline, Some(interrupt));
+    // ゲストの create は状態を書いた後でも失敗を返しうるので、コンテナが無いと確かめてから外す。
     if matches!(result, Ok(Some(c)) if GUEST_ERR2.contains(&c))
         && !INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+        && scan_path_args(args)
+            .ok()
+            .and_then(|s| state_query(args, &s))
+            .is_some_and(|(_, q)| container_absent(wsl, &distro, &q))
         && let Err(e) = wsl.release(&prepared, SHARE_TIMEOUT)
     {
         return fail_share(&e, SHARE_RELEASE_FAILED);
@@ -759,10 +772,11 @@ pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
     finish(result)
 }
 
-/// 同じ状態ルートの `state` が `NOT_FOUND` を返した（コンテナが無いと確かめた）か。問い合わせの失敗は偽。
-fn container_absent(wsl: &impl Wsl, distro: &DistroName, t: &DeleteTarget<'_>) -> bool {
+/// 同じ状態ルートの `state`（`state_args`）が `NOT_FOUND` を返した（コンテナが無いと確かめた）か。
+/// 問い合わせの失敗・期限切れ・ほかの答えは偽。
+fn container_absent(wsl: &impl Wsl, distro: &DistroName, state_args: &[&str]) -> bool {
     matches!(
-        wsl.guest_query(distro, GUEST_CLI, &t.state_args, SHARE_TIMEOUT),
+        wsl.guest_query(distro, GUEST_CLI, state_args, SHARE_TIMEOUT),
         Ok(GuestOutput {
             code: Some(GUEST_NOT_FOUND),
             ..
@@ -1287,14 +1301,14 @@ mod tests {
     /// [`INTERRUPTED`] を触る試験を直列にする。
     static INTERRUPT_LOCK: Mutex<()> = Mutex::new(());
 
-    /// 共有の準備・解除・回収の呼び出しを記録する偽の WSL2（中継の結果は `relay`、`state` の終了コードは
+    /// 共有の準備・解除・回収の呼び出しを記録する偽の WSL2（中継の結果は `relay`、`state` の答え（終了コードか失敗）は
     /// `state`、`system state-root` の答えは `root`、中継中の Ctrl+C は `interrupt` で決める）。
     /// 偽 Wsl が `system state-root` に返す答え（終了コードと stdout）か、問い合わせの失敗。
     type RootAnswer = Result<(Option<i32>, &'static [u8]), WinErrorCode>;
 
     struct ShareWsl {
         relay: Result<Option<i32>, WinErrorCode>,
-        state: Option<i32>,
+        state: Result<Option<i32>, WinErrorCode>,
         root: RootAnswer,
         interrupt: bool,
         prepare: Option<WinErrorCode>,
@@ -1317,7 +1331,7 @@ mod tests {
         fn new(relay: Result<Option<i32>, WinErrorCode>) -> Self {
             Self {
                 relay,
-                state: Some(3),
+                state: Ok(Some(3)),
                 root: Ok((Some(0), b"/s\n")),
                 interrupt: false,
                 prepare: None,
@@ -1378,7 +1392,7 @@ mod tests {
                 });
             }
             Ok(GuestOutput {
-                code: self.state,
+                code: self.state.map_err(|c| WinError::new(c, "query failed"))?,
                 stdout: Vec::new(),
             })
         }
@@ -1462,11 +1476,12 @@ mod tests {
     const LOCKED: &str = "lock 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3";
 
     /// WIN-1・REPAIR-5: 共有つきの `create` は準備してから置き換えた引数を中継し、ゲストが ERR-2 のコードで
-    /// 終わったときだけ解除する。シグナル・割り込みなど結果が不確かなら残す（`delete` で回収）。
-    /// 準備・解除の失敗は ERR-2 の終了コード。
+    /// 終わり同じ状態ルートの `state` が `NOT_FOUND` のときだけ解除する。シグナル・割り込み・コンテナが残る・
+    /// 問い合わせが不確かなら残す（`delete` で回収）。準備・解除の失敗は ERR-2 の終了コード。
     #[test]
     fn win1_repair5_4679_create_prepares_and_releases_on_failure() {
         let released = format!("release <{PREPARED}>");
+        let queried = "query state c1".to_owned();
         assert_eq!(
             ShareWsl::new(Ok(Some(0))).run(&CREATE),
             (
@@ -1488,10 +1503,34 @@ mod tests {
                     LOCKED.into(),
                     PREPARED.into(),
                     RELAYED.into(),
+                    queried.clone(),
                     released.clone()
                 ]
             )
         );
+        // 状態を書いた後の失敗（コンテナが残る）と、問い合わせの失敗・期限切れ・不確かな答えでは外さない。
+        for state in [
+            Ok(Some(0)),
+            Ok(Some(1)),
+            Ok(None),
+            Err(WinErrorCode::Timeout),
+        ] {
+            let mut w = ShareWsl::new(Ok(Some(1)));
+            w.state = state;
+            assert_eq!(
+                w.run(&CREATE),
+                (
+                    1,
+                    vec![
+                        ROOT_Q.into(),
+                        LOCKED.into(),
+                        PREPARED.into(),
+                        RELAYED.into(),
+                        queried.clone()
+                    ]
+                )
+            );
+        }
         for (relay, exit) in [
             (Ok(None), 9),
             (Err(WinErrorCode::Timeout), 7),
@@ -1542,6 +1581,7 @@ mod tests {
                     LOCKED.into(),
                     PREPARED.into(),
                     RELAYED.into(),
+                    queried,
                     released
                 ]
             )
@@ -1584,7 +1624,12 @@ mod tests {
             )
         );
         // `delete` の NOT_FOUND でも、コンテナが残る・問い合わせが不確かなら回収しない。
-        for state in [Some(0), Some(1), None] {
+        for state in [
+            Ok(Some(0)),
+            Ok(Some(1)),
+            Ok(None),
+            Err(WinErrorCode::Timeout),
+        ] {
             let mut w = ShareWsl::new(Ok(Some(3)));
             w.state = state;
             assert_eq!(

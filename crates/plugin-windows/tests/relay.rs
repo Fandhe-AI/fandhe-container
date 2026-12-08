@@ -955,7 +955,8 @@ fn preflight_scenarios(root: &Path) {
     assert!(dir.join(MARKER).exists(), "relay was not started");
     println!("relay: preflight then relay ok");
 
-    // 共有（WIN-1・REPAIR-5・#4679）: `create` は準備の後に置き換えた引数を中継し、ゲストが 0 以外なら解除する。
+    // 共有（WIN-1・REPAIR-5・#4679）: `create` は準備の後に置き換えた引数を中継し、ゲストが 0 以外で終わり
+    // 同じ状態ルートの `state` もコンテナが無いと答えたときだけ解除する。
     // `delete` は別の起動役のプロセスから、ゲストが 0 で終わった後にその ID の共有を回収する。
     let share = |tag: &str, exit: &str, a: &[&str]| {
         fs::write(dir.join("guest-exit"), exit).expect("guest-exit");
@@ -1038,6 +1039,15 @@ fn preflight_scenarios(root: &Path) {
             Some(3),
             "delete\narg:c1\n".to_owned(),
             format!("{locked}\n")
+        )
+    );
+    // `create` の失敗でもコンテナが残っていれば（状態を書いた後の失敗）解除しない。
+    assert_eq!(
+        share("share-fail-present", "1", &create),
+        (
+            Some(1),
+            relayed.to_owned(),
+            format!("{locked}\n{prepared}\n")
         )
     );
     fs::remove_file(dir.join("state-exit")).expect("state-exit");

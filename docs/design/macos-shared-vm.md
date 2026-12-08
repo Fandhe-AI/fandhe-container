@@ -14,7 +14,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 
 - `Vm::launch` は 1 回で 1 VM を構成・起動する。virtiofs 共有は構成時に固定される（`MAX_VIRTIOFS_SHARES` = 8）
 - plugin-macos は 1 コンテナ = 1 VM で、状態はメモリだけに持つ。kill・delete・state は `UNIMPLEMENTED`。要求本体は `Vec<String>` の暫定ワイヤー契約
-- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の受け口（G6・#2273）は未実装。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）までで、子は作らない。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
+- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継本体（`crates/guest-init/src/relay.rs`。下の「中継の約束」）は実装済みで、受け口（vsock の accept・CID の判定）と init への配線（G6・#2273）は未実装。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）までで、子は作らない。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
 - 詳細は [macos-vm-strategy.md](macos-vm-strategy.md) の「現状の事実」を参照
 
 ## 設計上の制約
@@ -117,9 +117,21 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 - **承認事項**: `objc2-virtualization` に vsock 関連の feature（`VZVirtioSocketDevice*` など）を足す必要がある。依存の更新にあたるため [dependency-policy](../../.claude/rules/dependency-policy.md) に従いユーザー承認を要する
 - 接続元の確認: ゲスト側の受け口（G6）は accept した peer の CID が `VMADDR_CID_HOST`（2）であることを検証し、それ以外は即切断する。ホスト側の接続（G5）は固定ポートへ接続するだけで、待受（listen）を持たない。network namespace は vsock を分離しないため、コンテナから `socket(AF_VSOCK, …)` を使わせないよう seccomp で拒否し、結合試験で確かめる（実装済み・#2277・CORE-5・SEC-1。`socket` の第 1 引数の下位 32 bit が 40 のとき `EPERM`。カーネルの `int` への切り詰めに合わせ上位 32 bit は見ない。`io_uring` の `IORING_OP_SOCKET`〔Linux 5.19 以降〕は `socket(2)` を通らず引数ルールでは止められないため、`io_uring_setup`・`io_uring_enter`・`io_uring_register` を既定で `ERRNO(EPERM)` で拒否して抜け道を閉じる。#4751 のオーナー判断 2026-11-13・#4803・CORE-5・SEC-1・MAC-4。他ランタイムも同じ既定: moby/moby#46762〔Docker 25.0.0 から EPERM〕・containerd/containerd#9320〔2.0 から〕。再び許す opt-in は作らず、要望は TASK-128 で扱う）。ホスト側の CLI・plugin と保持役の間は UDS の peer UID 照合で守る（PLUG-12）
 - 中継の契約: Windows の起動役の中継（[windows-execution-layout.md](windows-execution-layout.md)）と同じ形にする。引数の配列・標準入出力・終了コードを中継し、シェルを経由させない。ゲスト内のバイナリは固定の絶対パスで呼び、`PATH` を探さない。フレームは長さの上限とチェックサムつき（REPAIR-2）。plugin のフレーム（PLUG-2）を再利用するかは実装 issue で決める
-- 中継の期限の渡し方（フレーム。`crates/guest-init/src/frame.rs`。MAC-4・REPAIR-2・#2273）: 中継 1 回の期限はホストがサブコマンドに合わせて決め、
-  最初の `Args` フレームの先頭 4 バイト（`deadline_ms`。u32 LE・1 ミリ秒〜24 時間〔`MAX_DEADLINE_MS`〕）で渡す。範囲外は形の誤り（`Malformed`）として断る。
-  期限を数えて打ち切る中継本体は後続の PR（#2273）で入る
+- 中継の約束（ゲスト側。1 接続 = CLI の 1 回の実行。`crates/guest-init/src/relay.rs`・試験は `crates/guest-init/tests/relay.rs`。MAC-4・CLI-1・#2273）
+  1. 期限は 1 つ: 数え始めは接続を受けた時、終わりは最後のフレーム（`Exit`・`Reject`）。値はホストがサブコマンドに合わせて決め、
+     最初の `Args` フレームの先頭 4 バイト（`deadline_ms`。u32 LE・1 ミリ秒〜24 時間。範囲外は `Malformed`）で渡す。
+     ゲストは 24 時間で打ち切る。`Args` を受けるまでは 10 秒（`ARGS_WAIT`）。読み書きは毎回残り時間だけ待つ。
+     ホストが 10 秒（`WRITE_STALL`）読まなければ止める
+  2. 止め方: 終わりに CLI 側の標準入出力 3 本を自分の側から閉じ、入出力スレッド 3 本の停止を 1 秒（`STOP_CONFIRM`）以内に
+     確かめる。止まらなければ件数を結果に残し、最後のフレームを送らない（`replied=false`）。子孫が出力口を持っていても止まる。
+     フレームを書きかけのときは 0.5 秒（`FINISH_GRACE`）まで書き終えてから止め、境目を崩さない。
+     1 バイト以上書いた後に書けなくなったときだけ、最後のフレームを書かない
+  3. `Exit`（終了コード）を返すのは、CLI の終了を観測するまでに書かれた出力を全部送り切ったときだけ。送り切れないときと、
+     `Exit` を 1 バイトも書けずに期限が切れたときは `Reject` で理由を返す。終了の観測の後に子孫が書いた出力は運ばない（読み側を `shutdown` し、溜まった分だけ読む）。
+     CLI の終了から観測までの短い間に子孫が書いた分は運ぶことがある
+  4. 断る理由を分ける: 期限切れ（書き込みの停滞を含む）は `Timeout`、途中切れは `Truncated`、形の誤り（長さ・
+     チェックサム・順序・中身）は `TooLong`・`Checksum`・`Unexpected`・`Malformed`、起動の失敗は `Spawn`（CLI が
+     絶対パスでないときを含む）。どの経路でも結果・理由・返答の有無・所要時間の行（`op=relay`）を 1 行返す
 - rootfs とイメージ: 推奨は、イメージとコンテナの rootfs をゲスト側の永続ディスク（virtio-blk のデータディスク）に置くこと。bundle をホストで作る経路（#1869 4.3 の (a)）では共有ルート経由でゲストへ渡す。MVP は「共有ルート経由の bundle」とし、ゲスト内の pull（VZ の NAT のネットワークと feature 追加が要る）は後続とする（判断事項）
 - 状態ファイル: ゲスト内の `/run/fandhe-container/<id>/state.json`（OCI-5 の (1)。上記の非特権ユーザーが書ける `/run` 配下の所有で用意する）。ホストに置くのは項目 1 の所属記録だけ
 - ログ: コンテナと supervisor のログはゲスト内に置く（SUP-7 の回転規則）。ホストの `logs` はゲスト内の CLI を中継して読む。hvc0 のコンソールログは guest-init の診断専用
@@ -163,6 +175,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 | VM の start | 30 秒 | `OpTimeouts::start`（`DEFAULT_START_TIMEOUT`） |
 | ゲストの ready | 60 秒 | `DEFAULT_GUEST_MOUNT_TIMEOUT` |
 | vsock の接続・中継の 1 往復 | 10 秒以内 | `RpcTimeout` の上限（値は案） |
+| ゲスト内 CLI の 1 回の中継 | ホストがサブコマンドごとに決める（上限 24 時間） | `Args` の `deadline_ms`（ゲストの `MAX_DEADLINE_MS`） |
 | 協調停止（ゲスト内停止 → 電源断 → 強制停止） | 案: 30 秒 | `OpTimeouts::graceful_stop`（`DEFAULT_GRACEFUL_STOP_TIMEOUT`。#2270 で実装、値は承認待ち）。1 コンテナ = 1 VM の plugin は RPC 期限 10 秒に収めるため 5 秒（`PLUGIN_STOP_GRACE`）。ゲスト内の待ちは SIGTERM 3 秒＋SIGKILL 1 秒（`guest-init` の `shutdown`） |
 | 保持役の終了猶予 | 案: 30 秒 | 新規（承認待ち） |
 

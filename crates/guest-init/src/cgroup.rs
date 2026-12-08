@@ -7,7 +7,7 @@
 //! - 階層: `fandhe` と `fandhe/containers` は controller を束ねるだけ（no internal process 制約のためプロセスを
 //!   置かない）。`fandhe/cli` は CLI 用のリーフで `subtree_control` を有効にしない
 //! - 3 つとも [`GUEST_UID`]:[`GUEST_GID`] 所有。ID は数値で扱い `/etc/passwd` を読まない
-//! - 未実装（REPAIR-3）: `spawn_cli` の本番の呼び出し（vsock の受け口）は G6（#2273）、実 VM での確認は #2282
+//! - 未実装（REPAIR-3）: `spawn_cli` を `relay` へ渡す配線（vsock の受け口）は G6（#2273）、実 VM での確認は #2282
 
 use std::io;
 use std::path::Path;
@@ -96,7 +96,7 @@ fn cli_procs() -> std::path::PathBuf {
 /// 降格のどこかが失敗すると exec せず失敗を返す（root で起動する経路は無い）。
 /// - 前提: [`delegate`] が成功した後の guest-init（root）から、回収ループと排他に呼ぶ（`sys::spawn_dropped` の前提）
 /// - 戻り値: 起動の結果と、結果・所要時間の計装行（`op=spawn-cli`。呼び出し元が hvc0 へ出す。REPAIR-4）
-/// - 未実装（REPAIR-3）: 環境変数の消去と標準入出力の指定は呼び出し元（#2273）が `cmd` で行う
+/// - 環境変数の消去と標準入出力の指定は呼び出し元（`relay`）が `cmd` で行う
 #[cfg(target_os = "linux")]
 pub fn spawn_cli(
     cmd: std::process::Command,

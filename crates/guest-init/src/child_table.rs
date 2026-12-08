@@ -1,6 +1,6 @@
 //! ゲスト内 CLI の中継が起動した子の表（起動ごとの番号 → 子と終了の受け手。MAC-4・SEC-1・TASK-191・#2273）。
 //!
-//! 使う側は 2 つ: 中継（後続の PR の `relay`）が [`ChildTable::spawn`] で CLI を起動し、期限切れなどで
+//! 使う側は 2 つ: 中継（`relay`）が [`ChildTable::spawn`] で CLI を起動し、期限切れなどで
 //! [`ChildTable::kill`] で止める。PID 1 の回収ループ（`init`）が `waitpid(-1)` を [`ChildTable::reap_with`] の
 //! 中で呼び、表の子の終了を受け手へ渡す。
 //!
@@ -11,7 +11,7 @@
 //! - 番号は使い回さない（回収後に同じ PID の別のプロセスが生まれても、古い番号の kill は届かない）
 //!
 //! 前提: 表の子を回収するのは表の口（[`ChildTable::reap_with`]・[`ChildTable::reap_own`]）だけ。表を通さずに
-//! 回収すると PID が使い回されうるまま項目が残る（配線は後続の PR で `init` と `relay` に入る）。
+//! 回収すると PID が使い回されうるまま項目が残る（`init` への配線は #2273）。
 //!
 //! 試験: 公開の口と実プロセスの `reap_own` の組み合わせは tests/child_table.rs、`waitpid(-1)` を渡す
 //! `reap_with` は本モジュールの単体試験（試験バイナリを再起動した子で実行）で確かめる。

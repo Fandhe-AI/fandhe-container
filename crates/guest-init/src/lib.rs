@@ -83,6 +83,15 @@ pub mod report;
 pub mod shutdown;
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "中継本体（#2273 の 3 本目の relay）が使ったら外す"
+    )
+)]
+mod child_table;
+#[cfg(target_os = "linux")]
 mod init;
 // syscall の薄いラッパーの置き場。`unsafe` を許すのはここだけ（#4 の事前承認は `sys` に限る）。
 #[cfg(target_os = "linux")]

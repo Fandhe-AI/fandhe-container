@@ -368,33 +368,34 @@ fn log_relay_line(line: &ReportLine) {
     let _ = open_console().write_all(format!("{}\n", line.as_str()).as_bytes());
 }
 
-/// vsock の受け口を開き、受け付けのスレッドを起動する。開けなければ行を出して中継なしで続ける
-/// （mount など init の責務は止めない。ホストの接続は失敗する）。
+/// vsock の受け口を開き、受け付けのスレッドを起動する。`relay-listen` の行は待ち受けとスレッドの起動の両方の
+/// 結果で 1 本出す。どちらかが失敗したら中継なしで続ける（mount など init の責務は止めない。ホストの接続は失敗する）。
 fn start_relay_listener(ops: &mut LinuxOps) -> Option<Arc<Gate>> {
-    let (listener, line) = ReportLine::timed(InitOp::RelayListen, || {
-        sys::vsock::listen_any_cid(RELAY_PORT, RELAY_BACKLOG)
+    let (gate, line) = ReportLine::timed(InitOp::RelayListen, || {
+        let listener = sys::vsock::listen_any_cid(RELAY_PORT, RELAY_BACKLOG)?;
+        let gate = Gate::new(
+            Relay::new(PathBuf::from(CLI_PATH)),
+            table().clone(),
+            crate::cgroup::spawn_cli,
+            Box::new(log_relay_line),
+        );
+        let g = gate.clone();
+        std::thread::Builder::new()
+            .name("relay-listen".into())
+            .spawn(move || {
+                if let Err(e) = g.accept_loop(listener, sys::vsock::accept) {
+                    log_relay_line(&ReportLine::init_op(
+                        InitOp::RelayListen,
+                        Err(Errno::from_io(&e)),
+                        Duration::ZERO,
+                    ));
+                }
+            })?;
+        Ok(gate)
     });
     ops.write_line(&line);
-    let listener = listener.ok()?;
-    let gate = Gate::new(
-        Relay::new(PathBuf::from(CLI_PATH)),
-        table().clone(),
-        crate::cgroup::spawn_cli,
-        Box::new(log_relay_line),
-    );
-    let g = gate.clone();
-    let spawned = std::thread::Builder::new()
-        .name("relay-listen".into())
-        .spawn(move || {
-            if let Err(e) = g.accept_loop(listener, sys::vsock::accept) {
-                log_relay_line(&ReportLine::init_op(
-                    InitOp::RelayListen,
-                    Err(Errno::from_io(&e)),
-                    Duration::ZERO,
-                ));
-            }
-        });
-    spawned.ok().map(|_| gate)
+    // 失敗は上の行に記録済み。
+    gate.ok()
 }
 
 /// 待機（回収しない）。致命的な初期化失敗（子を作る前）と panic hook（中での二重 panic を避ける）の

@@ -120,6 +120,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 - 受け口（ゲスト側。`relay::Gate`・試験は `crates/guest-init/tests/relay_wiring.rs` と `init` の単体試験。MAC-4・SEC-1・#2273）:
   CID が 2 でない接続・同時 8 接続を超えた接続・停止の手順に入った後の接続は、フレームを返さずに閉じて `op=relay-accept` の行を残す。
   受け付けた後に停止へ入った接続は CLI を起動せず `Reject(Spawn)` を返す。計装行は子の表の lock の外で書く（#5278）。
+  停止の印は子の表の lock の中で立て、起動の判定から起動の完了までと直列にする（`Gate::stop` が戻った後に子を作らない）。
   中継の CLI の終了は、PID 1 の回収（`waitpid(-1)`）が子の表を通して中継へ渡す
 - 中継の約束（ゲスト側。1 接続 = CLI の 1 回の実行。`crates/guest-init/src/relay.rs`・試験は `crates/guest-init/tests/relay.rs`。MAC-4・CLI-1・#2273）
   1. 期限は 1 つ: 数え始めは接続を受けた時、終わりは最後のフレーム（`Exit`・`Reject`）。値はホストがサブコマンドに合わせて決め、

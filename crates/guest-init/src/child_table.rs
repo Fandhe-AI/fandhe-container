@@ -149,6 +149,13 @@ impl ChildTable {
         }
     }
 
+    /// 表の lock の中で `f` を呼ぶ（[`ChildTable::spawn`] の `spawner` と直列にする）。
+    /// - 前提: `f` は待たない・表を使わない（lock は再入できない）
+    pub fn exclusive<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _t = self.lock();
+        f()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Entries> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }

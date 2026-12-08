@@ -311,8 +311,11 @@ impl Gate {
     }
 
     /// 停止の手順に入る（`shutdown` の `kill(-1)` の前に呼ぶ）。中継中の CLI は `kill(-1)` が止める。
+    /// 印は子の表の lock の中で立てる。起動の判定から `spawner` の完了までも同じ lock の中なので、戻った後に
+    /// 子は作られず、起動中の子は戻る前に表へ入っている（`kill(-1)` の対象になる）。
     pub fn stop(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
+        self.table
+            .exclusive(|| self.stopping.store(true, Ordering::SeqCst));
     }
 
     /// 受けた 1 接続を判定し、受けるなら中継スレッドを起動する。断ったら接続を閉じて理由を返す（行は書かない）。
@@ -347,7 +350,7 @@ impl Gate {
     fn serve_one(&self, conn: UnixStream, accepted_at: Instant) {
         let mut spawned = None;
         let (_, line) = self.relay.serve(conn, accepted_at, &self.table, |cmd| {
-            // 受け付けた後に停止へ入った接続でも起動しない（`kill(-1)` の後に子を作らない）。
+            // 子の表の lock の中（`Gate::stop` と直列）。受け付けた後に停止へ入った接続でも起動しない。
             if self.stopping.load(Ordering::SeqCst) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
@@ -378,8 +381,10 @@ impl Gate {
             let start = Instant::now();
             match accept(listener.as_fd()) {
                 Ok((fd, cid)) => {
-                    if let Err(r) = self.admit(UnixStream::from(fd), cid, start) {
-                        (self.log)(&ReportLine::relay_refused(r, cid, start.elapsed()));
+                    // 期限は接続を受けた時から（accept の待ちを含めない）。
+                    let accepted_at = Instant::now();
+                    if let Err(r) = self.admit(UnixStream::from(fd), cid, accepted_at) {
+                        (self.log)(&ReportLine::relay_refused(r, cid, accepted_at.elapsed()));
                     }
                 }
                 Err(e) if is_wait(&e) => {}

@@ -198,3 +198,107 @@ fn mac4_5278_lines_are_written_outside_table_lock() {
         "{v:?}"
     );
 }
+
+static RACE_GATE: Mutex<Option<Arc<Gate>>> = Mutex::new(None);
+static RACE_SEEN: Mutex<Option<&'static str>> = Mutex::new(None);
+static RACE_STOPPER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// `/proc/<tid>/syscall` の先頭（実行中の syscall 番号）。走っている間は `None`。
+fn current_syscall(tid: &str) -> Option<i64> {
+    let s = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall")).ok()?;
+    s.split_whitespace().next()?.parse().ok()
+}
+
+/// 起動の判定から spawner の完了までの間に別スレッドで `stop()` を呼び、`stop()` が先に戻ったか、
+/// lock の待ち（futex）に入ったかを記録する。CLI は起動しない。
+fn racing_spawn(_c: Command) -> (io::Result<Child>, ReportLine) {
+    let g = RACE_GATE.lock().unwrap().clone().unwrap();
+    let (tid_tx, tid_rx) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let h = thread::spawn(move || {
+        let me = std::fs::read_link("/proc/thread-self").unwrap();
+        let tid = me.file_name().unwrap().to_string_lossy().into_owned();
+        tid_tx.send(tid).unwrap();
+        g.stop();
+        let _ = done_tx.send(());
+    });
+    let tid = tid_rx.recv_timeout(LIMIT).unwrap();
+    let t0 = Instant::now();
+    let seen = loop {
+        if done_rx.try_recv().is_ok() {
+            break "stop-returned-before-spawn";
+        }
+        if current_syscall(&tid) == Some(libc::SYS_futex) {
+            break "stop-blocked";
+        }
+        if t0.elapsed() > LIMIT {
+            break "undetermined";
+        }
+        thread::yield_now();
+    };
+    *RACE_SEEN.lock().unwrap() = Some(seen);
+    *RACE_STOPPER.lock().unwrap() = Some(h);
+    (Err(io::Error::other("not used")), spawn_line())
+}
+
+/// 起動の判定から spawner の完了までの間に呼んだ `stop()` は、spawner が戻るまで戻らない（`kill(-1)` の後に
+/// 子を作らない。MAC-4・SEC-1・#2273）。
+#[test]
+fn mac4_2273_stop_waits_for_inflight_spawn() {
+    let (g, _) = gate(racing_spawn);
+    *RACE_GATE.lock().unwrap() = Some(g.clone());
+    let (mut h, guest) = UnixStream::pair().unwrap();
+    h.set_read_timeout(Some(LIMIT)).unwrap();
+    assert_eq!(g.admit(guest, HOST_CID, Instant::now()), Ok(()));
+    frame::write_frame(&mut h, &args("true")).unwrap();
+    frame::write_frame(&mut h, &Frame::StdinEof).unwrap();
+    assert_eq!(last_frame(&mut h), Frame::Reject(RejectReason::Spawn));
+    assert_eq!(*RACE_SEEN.lock().unwrap(), Some("stop-blocked"));
+    let stopper = RACE_STOPPER.lock().unwrap().take().unwrap();
+    stopper.join().unwrap();
+    let (h2, guest2) = UnixStream::pair().unwrap();
+    assert_eq!(
+        g.admit(guest2, HOST_CID, Instant::now()),
+        Err(Refuse::Stopping)
+    );
+    drop(h2);
+}
+
+/// 期限は接続を受けた時から数え、accept の待ちを含めない（MAC-4・REPAIR-5・#2273）。accept の待ちが
+/// 期限（500ms）より長くても `Timeout` にならず起動まで進む（spawner の失敗で `Spawn`）。
+#[test]
+fn mac4_2273_deadline_starts_after_accept() {
+    use std::os::fd::{BorrowedFd, OwnedFd};
+    use std::os::unix::net::UnixListener;
+
+    let (g, _) = gate(failing_spawn);
+    let dir = std::env::temp_dir().join(format!("fandhe-relay-accept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s");
+    let listener = OwnedFd::from(UnixListener::bind(&path).unwrap());
+    let wait = Duration::from_millis(800);
+    // accept の待ちを模す（接続が届いてから `wait` まで返さない）。
+    let accept = move |fd: BorrowedFd<'_>| -> io::Result<(OwnedFd, u32)> {
+        let entered = Instant::now();
+        let l = UnixListener::from(fd.try_clone_to_owned()?);
+        let (s, _) = l.accept()?;
+        thread::sleep(wait.saturating_sub(entered.elapsed()));
+        Ok((OwnedFd::from(s), HOST_CID))
+    };
+    let g2 = g.clone();
+    let looper = thread::spawn(move || g2.accept_loop(listener, accept).is_ok());
+
+    let mut h = UnixStream::connect(&path).unwrap();
+    h.set_read_timeout(Some(LIMIT)).unwrap();
+    let short = Frame::Args {
+        deadline_ms: 500,
+        argv: vec![b"-c".to_vec(), b"true".to_vec()],
+    };
+    frame::write_frame(&mut h, &short).unwrap();
+    frame::write_frame(&mut h, &Frame::StdinEof).unwrap();
+    assert_eq!(last_frame(&mut h), Frame::Reject(RejectReason::Spawn));
+    g.stop();
+    assert!(looper.join().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

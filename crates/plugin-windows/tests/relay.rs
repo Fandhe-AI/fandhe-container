@@ -384,18 +384,32 @@ impl Wsl for FakeWsl<'_> {
 
     type Prepared = String;
 
+    /// 共有ごとに名前・共有元・共有先を `share-log` へ書く。`prepare-collide` があれば、共有名が別の
+    /// コンテナで使われているときの platform-windows の拒否（`INVALID_ARGUMENT`）を返す（判定の本体の
+    /// 試験は platform-windows の wsl2_mount）。
     fn prepare(&self, req: &LaunchRequest, _: Duration) -> Result<String, MountError> {
-        let names: Vec<_> = req.mounts().iter().map(|m| m.name.as_str()).collect();
+        let mounts: Vec<_> = req
+            .mounts()
+            .iter()
+            .map(|m| format!("{} {} {}", m.name.as_str(), m.host.as_str(), m.guest_path()))
+            .collect();
         let owner = req.owner().map_or("-", OwnerId::as_str);
         let line = format!(
             "prepare {} {owner} {}",
             req.distro().as_str(),
-            names.join(",")
+            mounts.join(",")
         );
         self.share_log(&line);
         // 文言に `wsl.exe` の出力が混じった失敗。起動役は文言を出さず固定の英文だけを出す。
         if self.program.with_file_name("prepare-fail").exists() {
             return Err(Wsl2Error::new(Wsl2ErrorCode::FailedPrecondition, LEAK).into());
+        }
+        if self.program.with_file_name("prepare-collide").exists() {
+            return Err(Wsl2Error::new(
+                Wsl2ErrorCode::InvalidArgument,
+                "the shared mount name is used by another container",
+            )
+            .into());
         }
         Ok(line)
     }
@@ -978,10 +992,23 @@ fn preflight_scenarios(root: &Path) {
         (r.code, r.stdout, log)
     };
     let create = ["create", "--bundle", "C:\\bundle", "c1"];
-    let prepared = "prepare Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3 b-04359abd9ee3bc30718262c45135e54a";
-    let locked = "lock 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3";
-    let relayed =
-        "create\narg:--bundle\narg:/mnt/fandhe/b-04359abd9ee3bc30718262c45135e54a\narg:c1\n";
+    // 所有者の鍵と共有名は実装と同じ式（実効の状態ルート `/s` と ID）で導き、具体値も 1 つずつ固定する。
+    let key = OwnerId::scoped(Some("/s"), &OwnerId::parse("c1").expect("c1"));
+    let key = key.as_str();
+    assert_eq!(
+        key,
+        "7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3"
+    );
+    let c1_share = MountName::for_container(&OwnerId::parse(key).expect("c1 owner key"));
+    let c1_share = c1_share.as_str();
+    assert_eq!(c1_share, "b-04359abd9ee3bc30718262c45135e54a");
+    // 共有元は `--bundle` の値、共有先は置き換えた後の引数と同じ `/mnt/fandhe/<共有名>`。
+    let prepared = format!("prepare Ubuntu {key} {c1_share} C:\\bundle /mnt/fandhe/{c1_share}");
+    let prepared = prepared.as_str();
+    let locked = format!("lock {key}");
+    let locked = locked.as_str();
+    let relayed = format!("create\narg:--bundle\narg:/mnt/fandhe/{c1_share}\narg:c1\n");
+    let relayed = relayed.as_str();
     assert_eq!(
         share("share-ok", "0", &create),
         (
@@ -1003,9 +1030,7 @@ fn preflight_scenarios(root: &Path) {
         (
             Some(0),
             "delete\narg:--force\narg:c1\n".to_owned(),
-            format!(
-                "{locked}\nrelease_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n"
-            )
+            format!("{locked}\nrelease_container Ubuntu {key}\n")
         )
     );
     // NOT_FOUND の後は同じ状態ルートの `state` もコンテナが無いと答えたときだけ回収する。
@@ -1014,9 +1039,7 @@ fn preflight_scenarios(root: &Path) {
         (
             Some(3),
             "delete\narg:c1\n".to_owned(),
-            format!(
-                "{locked}\nrelease_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n"
-            )
+            format!("{locked}\nrelease_container Ubuntu {key}\n")
         )
     );
     // `--root` の省略で作った共有を、同じ実効の状態ルートを明示した `delete` で回収する（#5283）。
@@ -1029,9 +1052,7 @@ fn preflight_scenarios(root: &Path) {
         (
             Some(0),
             "delete\narg:c1\n".to_owned(),
-            format!(
-                "{locked}\nrelease_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n"
-            )
+            format!("{locked}\nrelease_container Ubuntu {key}\n")
         )
     );
     // `-` 始まりの ID も `state -- <id>` で問い、create の失敗で解除・delete の NOT_FOUND で回収する。
@@ -1040,7 +1061,8 @@ fn preflight_scenarios(root: &Path) {
     let dash_share = MountName::for_container(&OwnerId::parse(dash).expect("dash owner key"));
     let dash_share = dash_share.as_str();
     assert_eq!(dash_share, "b-1cb696af1b498e10b1ee2e2e428d2587");
-    let dash_prepared = format!("prepare Ubuntu {dash} {dash_share}");
+    let dash_prepared =
+        format!("prepare Ubuntu {dash} {dash_share} C:\\bundle /mnt/fandhe/{dash_share}");
     assert_eq!(
         share(
             "share-fail-dash-id",
@@ -1112,6 +1134,45 @@ fn preflight_scenarios(root: &Path) {
             .as_str()
         )
     );
+    // 共有名が別のコンテナで使われていれば（WIN-1・#5262）、準備の拒否の INVALID_ARGUMENT（2）を固定の英文で返し、
+    // 中継も解除もしない（マウント先に残る既存のマウントは platform-windows の wsl2_mount で照合する）。
+    fs::write(dir.join("prepare-collide"), "").expect("prepare-collide");
+    let _ = fs::remove_file(dir.join("share-log"));
+    let _ = fs::remove_file(dir.join(MARKER));
+    let r = host(
+        "share-prepare-collide",
+        &fake,
+        "default-ok",
+        "10000",
+        &no_cfg,
+        &create,
+    );
+    fs::remove_file(dir.join("prepare-collide")).expect("prepare-collide");
+    let rest = strip_lines(
+        &r.stderr,
+        &[
+            ("wsl2.detect", "success"),
+            ("wslconfig.load", "success"),
+            ("wsl2.version_check", "success"),
+        ],
+    );
+    assert_eq!(
+        (r.code, r.stdout.as_str(), rest),
+        (
+            Some(2),
+            "",
+            line(
+                "INVALID_ARGUMENT",
+                "the WSL2 shared mount could not be prepared"
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("share-log")).expect("share-log"),
+        format!("{locked}\n{prepared}\n")
+    );
+    assert!(!dir.join(MARKER).exists(), "relay was started");
     // 同じ所有者のロックを別の起動役が持つ間は、共有にも中継にも触れずに期限切れ（7）で断る（WIN-1・REPAIR-5）。
     fs::write(dir.join("lock-busy"), "").expect("lock-busy");
     for (tag, a) in [

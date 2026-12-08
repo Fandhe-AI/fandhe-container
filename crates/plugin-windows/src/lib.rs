@@ -228,7 +228,7 @@ pub fn map_path_args_in(
 pub struct DeleteTarget<'a> {
     /// `create` と同じ形の所有者の鍵（[`OwnerId::scoped`]）。
     pub owner: OwnerId,
-    /// 同じ状態ルートでコンテナの有無を問う `[--root <R>] state <id>`。
+    /// 同じ状態ルートでコンテナの有無を問う `[--root <R>] state -- <id>`。
     pub state_args: Vec<&'a str>,
 }
 
@@ -250,12 +250,13 @@ pub fn delete_target<'a>(
     })
 }
 
-/// コンテナ ID と、同じ状態ルートでその有無を問う `[--root <R>] state <id>`。ID が無い・形が違えば `None`。
+/// コンテナ ID と、同じ状態ルートでその有無を問う `[--root <R>] state -- <id>`。ID が無い・形が違えば `None`。
 fn state_query<'a>(args: &'a [OsString], scan: &Scan<'a>) -> Option<(OwnerId, Vec<&'a str>)> {
     let raw = args.get(scan.id_at?)?.to_str()?;
     let id = OwnerId::parse(raw).ok()?;
     let mut q = scan.root.map_or_else(Vec::new, |r| vec!["--root", r]);
-    q.extend(["state", raw]);
+    // `-` 始まりの ID をゲストがオプションと読まないよう `--` の後に置く。
+    q.extend(["state", "--", raw]);
     Some((id, q))
 }
 
@@ -1093,7 +1094,7 @@ mod tests {
             target(&["delete", "c1"]),
             Some((
                 "2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92".into(),
-                state(&["state", "c1"])
+                state(&["state", "--", "c1"])
             ))
         );
         assert_eq!(
@@ -1108,7 +1109,7 @@ mod tests {
             ]),
             Some((
                 "8f0364dc79bcf2b7eb988f0800f40592c4f5b3cbc3a9b75261b745211c7cd595".into(),
-                state(&["--root", "/r", "state", "c1"])
+                state(&["--root", "/r", "state", "--", "c1"])
             ))
         );
         assert_eq!(target(&["start", "c1"]), None);
@@ -1391,6 +1392,14 @@ mod tests {
                     stdout: out.into(),
                 });
             }
+            // ゲストの `state` と同じく、`--` の前の `-` 始まりはオプションとして断る（終了コード 2）。
+            let id = a.iter().skip_while(|&&x| x != "state").nth(1);
+            if id.is_some_and(|x| x.starts_with('-') && *x != "--") {
+                return Ok(GuestOutput {
+                    code: Some(2),
+                    stdout: Vec::new(),
+                });
+            }
             Ok(GuestOutput {
                 code: self.state.map_err(|c| WinError::new(c, "query failed"))?,
                 stdout: Vec::new(),
@@ -1481,7 +1490,7 @@ mod tests {
     #[test]
     fn win1_repair5_4679_create_prepares_and_releases_on_failure() {
         let released = format!("release <{PREPARED}>");
-        let queried = "query state c1".to_owned();
+        let queried = "query state -- c1".to_owned();
         assert_eq!(
             ShareWsl::new(Ok(Some(0))).run(&CREATE),
             (
@@ -1595,7 +1604,7 @@ mod tests {
     fn win1_repair5_4679_delete_releases_container_mounts() {
         let del = ["delete", "--force", "--image-root", "/i", "c1"];
         let relayed = "relay delete --force --image-root /i c1".to_owned();
-        let queried = "query state c1".to_owned();
+        let queried = "query state -- c1".to_owned();
         let reclaimed = RECLAIMED.to_owned();
         let rq = ROOT_Q.to_owned();
         assert_eq!(
@@ -1656,6 +1665,31 @@ mod tests {
             ShareWsl::new(Ok(Some(0))).run(&["start", "c1"]),
             (0, vec!["relay start c1".to_owned()])
         );
+    }
+
+    /// WIN-1・REPAIR-5: `-` 始まりの ID でも `state -- <id>` で問うので、create の失敗で解除し、
+    /// delete の `NOT_FOUND` で回収する（`--` が無いとゲストはオプションと読み 2 で断る）。
+    #[test]
+    fn win1_repair5_5275_dash_id_state_query_uses_separator() {
+        let (exit, calls) =
+            ShareWsl::new(Ok(Some(1))).run(&["create", "--bundle", "C:\\b", "--", "-c1"]);
+        assert_eq!(exit, 1);
+        assert_eq!(calls.get(4).map(String::as_str), Some("query state -- -c1"));
+        assert!(
+            calls
+                .get(5)
+                .is_some_and(|c| c.starts_with("release <prepare "))
+        );
+        assert_eq!(calls.len(), 6);
+        let (exit, calls) = ShareWsl::new(Ok(Some(3))).run(&["delete", "--", "-c1"]);
+        assert_eq!(exit, 3);
+        assert_eq!(calls.get(3).map(String::as_str), Some("query state -- -c1"));
+        assert!(
+            calls
+                .get(4)
+                .is_some_and(|c| c.starts_with("release_container Ubuntu "))
+        );
+        assert_eq!(calls.len(), 5);
     }
 
     /// WIN-1・OCI-5: 所有者の鍵はゲストの実効の状態ルートで決まる。`--root` を省略した `create` の共有は、

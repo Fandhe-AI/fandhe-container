@@ -165,8 +165,10 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
             let code = fs::read_to_string(dir.join("guest-exit")).unwrap_or_default();
             ExitCode::from(code.parse::<u8>().unwrap_or(0))
         }
-        // `delete` の NOT_FOUND の後のコンテナの有無の問い合わせ。`state-exit`（無ければ 3）で終わる。
-        ["state", "c1"] => {
+        // コンテナの有無の問い合わせ。`state-exit`（無ければ 3）で終わる。ゲストと同じく、`--` の無い
+        // `-` 始まりの ID はオプションとして 2 で断る。
+        ["state", id] if id.starts_with('-') => ExitCode::from(2),
+        ["state", "--", "c1" | "-c1"] => {
             let code = fs::read_to_string(dir.join("state-exit")).unwrap_or_default();
             ExitCode::from(code.parse::<u8>().unwrap_or(3))
         }
@@ -1030,6 +1032,30 @@ fn preflight_scenarios(root: &Path) {
             format!(
                 "{locked}\nrelease_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n"
             )
+        )
+    );
+    // `-` 始まりの ID も `state -- <id>` で問い、create の失敗で解除・delete の NOT_FOUND で回収する。
+    let dash = "2b0eed0e5ac3282b4fe86c4687b83dee11f6e40a81ae37a3e8f8c2f74ff68468";
+    let dash_prepared = format!("prepare Ubuntu {dash} b-04359abd9ee3bc30718262c45135e54a");
+    assert_eq!(
+        share(
+            "share-fail-dash-id",
+            "1",
+            &["create", "--bundle", "C:\\bundle", "--", "-c1"]
+        ),
+        (
+            Some(1),
+            "create\narg:--bundle\narg:/mnt/fandhe/b-04359abd9ee3bc30718262c45135e54a\narg:--\narg:-c1\n"
+                .to_owned(),
+            format!("lock {dash}\n{dash_prepared}\nrelease <{dash_prepared}>\n")
+        )
+    );
+    assert_eq!(
+        share("share-delete-absent-dash-id", "3", &["delete", "--", "-c1"]),
+        (
+            Some(3),
+            "delete\narg:--\narg:-c1\n".to_owned(),
+            format!("lock {dash}\nrelease_container Ubuntu {dash}\n")
         )
     );
     fs::write(dir.join("state-exit"), "0").expect("state-exit");

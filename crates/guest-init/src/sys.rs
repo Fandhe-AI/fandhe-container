@@ -722,7 +722,7 @@ fn check(rc: i32) -> io::Result<()> {
 
 /// ゲスト内 CLI の中継の vsock の待ち受け（`socket`・`bind`・`listen`・`accept4`。MAC-4・#2273）。
 ///
-/// 接続元の判定（ホストの CID だけを受けるか）は呼び出し元が [`accept`] の返す CID で行う。
+/// 接続元の判定（ホストの CID だけを受けるか）は呼び出し元が [`accept`](vsock::accept) の返す CID で行う。
 /// 本番の呼び出し元（PID 1 の中継）は後続の PR で入るため、今は試験だけが使う（下の `expect`）。
 #[cfg_attr(
     not(test),
@@ -908,6 +908,18 @@ pub mod vsock {
             assert_eq!(VMADDR_CID_ANY, 0xffff_ffff);
             assert_eq!(VMADDR_PORT_ANY, 0xffff_ffff);
             assert_eq!(SOCKADDR_VM_LEN, 16);
+        }
+
+        /// `accept` の書き込み先は family も 0。カーネルが書かなければ family の検査（`EINVAL`）に当たる。
+        #[test]
+        fn mac4_2273_accept_buffer_starts_without_vsock_family() {
+            let sa = SockaddrVm::zeroed();
+            assert_eq!(
+                (sa.svm_family, sa.svm_reserved1, sa.svm_port, sa.svm_cid),
+                (0, 0, 0, 0)
+            );
+            assert_eq!((sa.svm_flags, sa.svm_zero), (0, [0; 3]));
+            assert_ne!(i32::from(sa.svm_family), AF_VSOCK);
         }
 
         /// 自動割り当てのポートは syscall の前に拒否する（ホストが接続先を知れない）。

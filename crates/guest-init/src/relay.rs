@@ -31,7 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::frame::{self, ExitStatus, Frame, MAX_DEADLINE_MS, ReadError, RejectReason};
-use crate::reap::ChildStatus;
+use crate::reap::{ChildStatus, WaitResult};
 
 /// `Args` を受けるまでの待ち（期限の値はまだ届いていない）。
 pub const ARGS_WAIT: Duration = Duration::from_secs(10);
@@ -51,6 +51,10 @@ type OnExit = Box<dyn FnOnce(ChildStatus) + Send>;
 type Pump = Box<dyn FnOnce(&Ctx) -> Option<RejectReason> + Send>;
 
 /// 中継が起動した CLI の表（pid → 子と終了の受け手）。
+///
+/// lock の決まり: 子の回収（`waitpid`・`try_wait`）と表からの削除は 1 つの lock の中で行い、SIGKILL は lock の
+/// 中で表にいる（未回収の）子にだけ送る。回収から削除までの間に pid が再利用されて、別のプロセスへ SIGKILL が
+/// 届くことはない（PID 1 は root なので他のコンテナや supervisor を止めうる。SEC-1）。
 #[derive(Default)]
 pub struct ChildTable {
     inner: Mutex<HashMap<u32, (Child, OnExit)>>,
@@ -58,8 +62,8 @@ pub struct ChildTable {
 
 impl ChildTable {
     /// `spawner` で起動して表へ入れ、pid を返す。lock の中で起動するので、回収側が表に入る前の子を取りこぼさない。
-    /// - 前提: 回収ループは `waitpid` をこの表の lock の中で呼ぶ（std の `spawn` は exec の失敗時に自分で子を
-    ///   wait するため、その間に `waitpid(-1)` が回収すると std が panic する）
+    /// - 前提: 回収ループは `waitpid` を [`ChildTable::reap_with`] で呼ぶ（std の `spawn` は exec の失敗時に自分で
+    ///   子を wait するため、その間に `waitpid(-1)` が回収すると std が panic する）
     pub fn spawn(
         &self,
         cmd: Command,
@@ -73,19 +77,30 @@ impl ChildTable {
         Ok(pid)
     }
 
-    /// 回収ループ（`waitpid(-1)`）が回収した子を渡す。表に無い pid（孤児など）と終了でない状態は無視する。
-    pub fn reaped(&self, pid: i32, status: ChildStatus) {
-        let Ok(pid) = u32::try_from(pid) else { return };
-        if matches!(status, ChildStatus::Other(_)) {
-            return;
+    /// 回収ループの `waitpid(-1)` 1 回（`wait`）を表の lock の中で呼び、回収した子が表にあれば消して終了を渡す。
+    /// 表に無い pid（孤児など）と終了でない状態は無視する。`wait` の結果はそのまま返す。
+    /// - 前提: `wait` は待たない（`WNOHANG`）。lock を持ったまま待つと `spawn`・中継の停止が止まる
+    pub fn reap_with(&self, wait: impl FnOnce() -> WaitResult) -> WaitResult {
+        let mut t = self.lock();
+        let r = wait();
+        let done = match r {
+            WaitResult::Reaped { pid, status } if !matches!(status, ChildStatus::Other(_)) => {
+                u32::try_from(pid)
+                    .ok()
+                    .and_then(|pid| t.remove(&pid))
+                    .map(|(_, f)| (f, status))
+            }
+            _ => None,
+        };
+        drop(t);
+        if let Some((f, s)) = done {
+            f(s);
         }
-        let entry = self.lock().remove(&pid);
-        if let Some((_, on_exit)) = entry {
-            on_exit(status);
-        }
+        r
     }
 
-    /// 表の子だけを `try_wait` で回収し、回収した数を返す（回収ループの無い構成・試験用）。
+    /// 表の子だけを `try_wait` で回収し、回収した数を返す（回収ループの無い構成・試験用）。回収と削除は
+    /// [`ChildTable::reap_with`] と同じく 1 つの lock の中で行う。
     /// - 前提: 回収ループ（`waitpid(-1)`）と併用しない。先に回収されると `try_wait` が失敗し、終了を取りこぼす
     pub fn reap_own(&self) -> usize {
         let mut t = self.lock();
@@ -109,11 +124,11 @@ impl ChildTable {
         n
     }
 
-    /// まだ表にある（回収されていない）子へ SIGKILL を送る。
-    // 残る窓: 回収ループの waitpid から `reaped` までの間に pid が再利用されうる（pidfd へ移せば閉じる）。
-    fn kill(&self, pid: u32) {
-        if let Some((c, _)) = self.lock().get_mut(&pid) {
-            let _ = c.kill();
+    /// まだ表にある（回収されていない）子へ SIGKILL を送り、送ったかを返す。
+    fn kill(&self, pid: u32) -> bool {
+        match self.lock().get_mut(&pid) {
+            Some((c, _)) => c.kill().is_ok(),
+            None => false,
         }
     }
 
@@ -588,15 +603,57 @@ mod tests {
     }
 
     #[test]
-    fn mac4_2273_reaped_ignores_unknown_and_non_exit() {
+    fn mac4_2273_reap_with_ignores_unknown_and_non_exit() {
         let t = ChildTable::default();
         let (pid, rx) = record(&t, "sleep 30");
         let pid_i = i32::try_from(pid).unwrap();
-        t.reaped(pid_i + 1_000_000, ChildStatus::Exited(0));
-        t.reaped(pid_i, ChildStatus::Other(0x7f));
+        let unknown = WaitResult::Reaped {
+            pid: pid_i + 1_000_000,
+            status: ChildStatus::Exited(0),
+        };
+        assert_eq!(t.reap_with(|| unknown), unknown);
+        let stopped = WaitResult::Reaped {
+            pid: pid_i,
+            status: ChildStatus::Other(0x7f),
+        };
+        assert_eq!(t.reap_with(|| stopped), stopped);
         assert!(rx.try_recv().is_err());
-        t.kill(pid);
+        assert!(t.kill(pid));
         reap_until(&t, 1);
         assert_eq!(rx.try_recv(), Ok(ChildStatus::Signaled(9)));
+    }
+
+    /// 回収（`wait`）は表の lock の中で走り、同時に来た kill は削除の後に動いて、回収済みの子へ送らない
+    /// （回収から削除までの間に pid が再利用されると、別のプロセスへ SIGKILL が届くため。SEC-1）。
+    #[test]
+    fn mac4_2273_reap_with_kill_skips_reaped_child() {
+        let t = Arc::new(ChildTable::default());
+        let (pid, rx) = record(&t, "exit 7");
+        let pid_i = i32::try_from(pid).unwrap();
+        let mut killer = None;
+        let r = t.reap_with(|| {
+            // 回収の間は lock を持っている。
+            assert!(t.inner.try_lock().is_err());
+            let t2 = t.clone();
+            killer = Some(thread::spawn(move || t2.kill(pid)));
+            WaitResult::Reaped {
+                pid: pid_i,
+                status: ChildStatus::Exited(7),
+            }
+        });
+        assert_eq!(
+            r,
+            WaitResult::Reaped {
+                pid: pid_i,
+                status: ChildStatus::Exited(7)
+            }
+        );
+        assert_eq!(rx.try_recv(), Ok(ChildStatus::Exited(7)));
+        assert!(
+            !killer.unwrap().join().unwrap(),
+            "kill was sent to a reaped pid"
+        );
+        assert!(!t.kill(pid));
+        assert!(t.lock().is_empty());
     }
 }

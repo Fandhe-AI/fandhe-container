@@ -135,7 +135,7 @@ struct TestBackend(Arc<Mutex<Record>>);
 impl MacosBackend for TestBackend {
     type Handle = u32;
 
-    fn launch(&self, spec: &VmConfigSpec) -> Result<u32, BackendError> {
+    fn launch(&self, spec: &VmConfigSpec, _within: Duration) -> Result<u32, BackendError> {
         let mut r = self.0.lock().expect("lock");
         if r.fail_launch {
             return Err(BackendError::LaunchTimedOut {
@@ -222,6 +222,8 @@ impl E2e {
             std::fs::write(dir.path().join(name), b"k").expect("guest asset");
         }
         let guest = dir.path().to_path_buf();
+        let console = guest.join("console");
+        std::fs::create_dir(&console).expect("console dir");
         let record = Arc::new(Mutex::new(Record::default()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (tx, outcome) = channel();
@@ -238,6 +240,7 @@ impl E2e {
                 let mut adapter = MacosRuntimeAdapter::new(backend)
                     .with_guest_boot(guest.join("kernel"), guest.join("initrd"))
                     .with_shares(shares(&guest))
+                    .with_console_log_dir(&console)
                     .with_op_sink(move |ev| {
                         sink.lock().expect("lock").push((
                             ev.op,
@@ -440,7 +443,7 @@ fn task115_6_mac1_shutdown_flag_stops_running_vm() {
     assert_eq!(rec.lock().expect("lock").stops, 1);
 }
 
-/// MAC-1・SEC-4・PLUG-1（#4691・#2281）: 不正な bundle（共有の外の bind・`config.json` が無い・JSON でない）は plugin 側で
+/// MAC-1・SEC-4・PLUG-1（#4691・#2281）: 不正な bundle（bind・`config.json` が無い・JSON でない）は plugin 側で
 /// 固定文言の Error フレームで断られ、入力値（パス）を反射せず、接続は維持され、バックエンドへは届かない。
 #[test]
 fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
@@ -456,8 +459,8 @@ fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
     let cases = [
         (
             &bind,
-            PluginErrorCode::InvalidArgument,
-            "bind mount source is not under a shared directory",
+            PluginErrorCode::Unimplemented,
+            "bind mounts are not supported on macOS yet",
         ),
         (
             &missing,
@@ -615,7 +618,7 @@ mod real_vm {
     /// 実機前提のため `#[ignore]` で既定集合から分離している（CI 通過のための弱体化ではない）。
     /// ゲストのカーネルと initrd は固定の設置場所（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）に置く。bundle は
     /// ゲスト側が用意する種類だけを持つ。署名対象は plugin バイナリ。手順は `docs/verification/real-machine-tests.md`。
-    /// 実バイナリが共有ルートを受け取る口は未配線のため、それまでは create が `FAILED_PRECONDITION` で断られ
+    /// 実バイナリが共有ルートとコンソールログの置き場所を受け取る口は未配線のため、それまでは create が `FAILED_PRECONDITION` で断られ
     /// 失敗する（MAC-4・#2281 の後続）。
     #[test]
     #[ignore = "requires real macOS 13+ with Virtualization.framework, the plugin binary codesigned with com.apple.security.virtualization, and the guest kernel and initrd installed at /usr/local/libexec/fandhe-container/guest/{Image,initrd.img}; MAC-1 PLUG-1; see docs/verification/real-machine-tests.md"]

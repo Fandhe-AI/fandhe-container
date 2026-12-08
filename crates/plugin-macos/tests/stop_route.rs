@@ -66,7 +66,7 @@ struct Backend(Rc<RefCell<Script>>);
 impl MacosBackend for Backend {
     type Handle = u32;
 
-    fn launch(&self, _spec: &VmConfigSpec) -> Result<u32, BackendError> {
+    fn launch(&self, _spec: &VmConfigSpec, _within: Duration) -> Result<u32, BackendError> {
         let mut s = self.0.borrow_mut();
         s.next += 1;
         Ok(s.next)
@@ -177,12 +177,15 @@ fn adapter(dir: &TempDir) -> (MacosRuntimeAdapter<Backend>, Backend, Events) {
     for name in ["kernel", "initrd"] {
         std::fs::write(dir.path().join(name), b"k").expect("guest asset");
     }
+    let console = dir.path().join("console");
+    std::fs::create_dir(&console).expect("console dir");
     let backend = Backend::default();
     let events: Events = Rc::default();
     let sink = Rc::clone(&events);
     let a = MacosRuntimeAdapter::new(backend.clone())
         .with_guest_boot(dir.path().join("kernel"), dir.path().join("initrd"))
         .with_shares(shares(dir.path()))
+        .with_console_log_dir(console)
         .with_op_sink(move |e| sink.borrow_mut().push(e.clone()));
     (a, backend, events)
 }

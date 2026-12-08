@@ -85,7 +85,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 - 上限: 1 コンテナあたりの bind mount 数（既存の `mounts[]` の上限に合わせる）、パス長（全体 4096 バイト・要素 255 バイト）
 - 後始末: delete でゲスト内の bind を外す（コンテナの mount namespace と一緒に消える）。共有ルートは VM の寿命のあいだ保つ
 - **実装の記録（#2280・MAC-4）**: 共有ルートは「ゲスト mount 指定のある virtiofs 共有」（`VirtiofsSharesSpec`。上限 `MAX_VIRTIOFS_SHARES`）とし、bind ソースの検証は `VirtiofsSharesSpec::resolve_bind_source`（`crates/platform-macos/src/virtiofs.rs`）に置いた。ルートの配下の判定は要素単位で大文字小文字を区別する（綴りの違うソースは拒否。fail-closed）。拒否は `config.bind_source_*` で、plugin-macos が `INVALID_ARGUMENT` に写す。1 コンテナあたりの bind 数（core の `mounts[]` の上限）はこの実装の範囲外
-- **実装の記録（#2281・MAC-4）**: plugin-macos の create は bundle と bind ソースを `resolve_bind_source` で確かめ、ゲスト側のパスで bundle を渡す。共有ルートは既定値を持たず、`with_shares` で渡されなければ create を `FAILED_PRECONDITION` で断る（VM は作らない）。bind ソースを config の中でゲスト側のパスへ書き換えるのは後続
+- **実装の記録（#2281・MAC-4）**: plugin-macos の create は bundle が共有ルートの配下にあることを `resolve_bind_source` で確かめ、ゲスト側のパスで bundle を渡す。共有ルートとコンソールログの置き場所は既定値を持たず、`with_shares`・`with_console_log_dir` で渡されなければ create を `FAILED_PRECONDITION` で断る（VM は作らない）。VM の構成はシリアルコンソール（`<置き場所>/<id>.console.log`）を持つ（ゲストの mount の報告に要る）
+  - bind mount は、ソースを config の中でゲスト側のパスへ書き換える処理が入るまで `UNIMPLEMENTED` で断る（ホストのパスをゲストへ渡さない）。書き換えと、共有ルート配下の bind が通る受け入れ試験は #2281 の最後の PR で戻す
+  - 実バイナリ（`main.rs`）が共有ルートとコンソールログの置き場所を受け取る口は未配線。core は plugin を `env_clear` で起動し socket だけを渡すため、保持役からの受け渡し方と引数の形・既定値を決めてから #2281 の最後の PR で配線する
 - 採らなかった案: (B) は macOS の vsock と `VirtiofsIoClient` の具象トランスポートが未実装で TASK-191 の範囲で届かない。(C) は他コンテナを止め、既定方式の目的（起動レイテンシ）に反する。(D) は可否が未確認で推奨にしない（確認できたら上限 8 件の制約を外す改善として検討）
 - **判断事項**: MAC-1・MAC-3 が想定するデータパス（virtiofs を I/O 共有プロトコルへ接続する）と (A) の関係。推奨は「TASK-191 は (A) で届け、I/O 共有プロトコルの接続は MAC-1・MAC-3 の後続で (B) として重ねる」
 
@@ -147,7 +149,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   計装はモジュール内で記録せず、どの終了経路でも結果と経過時間を持つ `RelayRun` を返し、記録は配線する呼び出し元が行う（REPAIR-4）。
   アダプタへの配線（#2281）: create（VM の起動の後）と start を中継する。期限は操作ごとの予算 9 秒（`OP_BUDGET`）から
   経過・接続 1 秒・応答の余裕 3 秒・後始末の分（create は VM の停止 2 秒）を引き、5 秒までに抑える。残らなければ中継せず
-  `TIMEOUT`。ゲストの終了コード 1〜10 は ERR-2 の語彙へ戻し、結果と経過時間は `plugin.op` の `relay`・`relay_us` に載せる。
+  `TIMEOUT`。create は後ろの分（停止 2 秒・接続 1 秒・最短の期限 1 秒・応答の余裕 3 秒の計 7 秒）を先に取り、
+  検証（上限 3 秒）と launch（上限 7 秒）は予算の残りから後ろの分を引いた時間だけ待つ。実 VM では検証と launch に
+  合わせて 2 秒が残る。この 2 秒で実 VM の cold start が収まるかは未確認（実機の計測は #2281 の後続）。ゲストの終了コード 1〜10 は ERR-2 の語彙へ戻し、結果と経過時間は `plugin.op` の `relay`・`relay_us` に載せる。
   ゲストの create が失敗したら VM を止める（止まらなければ起動失敗として登録を残す）。stop・kill・delete・state の中継と、
   保持役が VM の寿命を持つ形は後続で、それまでは VM の寿命をアダプタが持つ（stop で VM を止める）
 - rootfs とイメージ: 推奨は、イメージとコンテナの rootfs をゲスト側の永続ディスク（virtio-blk のデータディスク）に置くこと。bundle をホストで作る経路（#1869 4.3 の (a)）では共有ルート経由でゲストへ渡す。MVP は「共有ルート経由の bundle」とし、ゲスト内の pull（VZ の NAT のネットワークと feature 追加が要る）は後続とする（判断事項）

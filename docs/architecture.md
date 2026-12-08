@@ -23,7 +23,7 @@ workspace は次の層に分けられる。
 7. **plugin バイナリ（別プロセス）**: `plugin-cri`・`plugin-macos`・`plugin-microvm`・`plugin-mcp`。UDS 境界（PLUG-2）を越えて 6. の実装ライブラリを動かす
 8. **Windows ホストの起動役（plugin 境界の外）**: `plugin-windows`（bin `fandhe-container-windows-host`）。UDS 境界を持たず、`wsl.exe` で WSL2 ゲスト内の CLI へ中継する（#2230 の D2・D7。中継の実装は #4674）
 
-`guest-init`（`fandhe-container-guest-init`）は macOS ゲスト VM の initrd に入れる PID 1 で、ホスト側の層には属さない「ゲスト資産」である（crate-naming.md の表 #20。#1823・#1875）。通常の依存を持たず（std のみ）、`platform-macos` への依存は契約の照合試験（`tests/contract.rs`）のための `[dev-dependencies]` のみ。
+`guest-init`（`fandhe-container-guest-init`）は macOS ゲスト VM の initrd に入れる PID 1 で、ホスト側の層には属さない「ゲスト資産」である（crate-naming.md の表 #20。#1823・#1875）。通常の依存を持たず（std のみ）、`platform-macos` への依存は契約の照合試験（`tests/contract.rs`）のための `[dev-dependencies]` のみ。ホスト側の `plugin-macos` は中継フレーム（`frame` モジュール）を共有するため `guest-init` に通常依存する（#2281）。
 
 `benches`（`fandhe-container-benches`）は上記いずれの層にも属さない、crate をまたぐベンチ回帰専用の `publish = false` workspace メンバーである（crate-naming.md 決定 7）。
 
@@ -151,6 +151,7 @@ flowchart LR
     plugin_cri -->|確定| supervisor
     cri -->|確定| oci
     plugin_macos["plugin-macos"] -->|確定| platform_macos["platform-macos"]
+    plugin_macos -->|確定 #2281| guest_init["guest-init"]
     plugin_windows["plugin-windows"] -->|確定| platform_windows["platform-windows"]
     plugin_microvm["plugin-microvm"] -->|確定| microvm
 
@@ -180,6 +181,7 @@ flowchart LR
 | `cri` → `oci` | `PullImage` が oci の pull 経路（認証・manifest・blob 取得・digest 検証）を呼び、結果を `ImageStore` の在庫（blob のリース・公開、manifest とタグの登録）へ登録する（#2539・OCI-7。[pull-inventory-wiring.md](design/pull-inventory-wiring.md)）。（CRI-4・OCI-1・TASK-61.3・#446。workspace 内 path 依存で実装済み。外部クレートの追加ではない）。向きはバックエンド実装ライブラリ → core 側で、規則 2 の逆向き（core 側が `cri` に依存しない）のため抵触しない | 確定 |
 | `cri` → `core` | `RuntimeAdapter` が `ContainerRuntime` トレイト（`traits` のみ。具象の実行層は参照しない）を呼ぶ（CRI-2・CRI-7・TASK-59.1・#437。workspace 内 path 依存・`default-features = false` で外部クレートの追加なし）。向きはバックエンド実装ライブラリ → core 側で、規則 2 の逆向き（core 側が `cri` に依存しない）のため抵触しない | 確定 |
 | `plugin-macos` → `platform-macos` | crate-naming.md 表 #16（TASK-115） | 確定 |
+| `plugin-macos` → `guest-init` | ゲスト内 CLI の中継のホスト側（`relay_client`）が、ゲストと同じ中継フレーム（`frame` モジュール。std のみ）で読み書きする（MAC-4・REPAIR-2・#2281）。形式の二重定義を避けるため。workspace 内 path 依存で外部クレートの追加ではなく、`Cargo.lock` に新しいパッケージは増えない。`guest-init` の中継本体（`relay`・`child_table`）は Linux 限定で、macOS ホストでは `frame` だけが入る | 確定 |
 | `plugin-windows` → `platform-windows` | crate-naming.md 表 #17（TASK-116）。plugin-windows は Windows ホストの起動役（[windows-execution-layout.md](design/windows-execution-layout.md) の D2。2026-11-13 に #2230 で承認。作り替えは #4672） | 確定（中継は未実装・#4674） |
 | `plugin-microvm` → `microvm` | crate-naming.md 表 #18（TASK-117） | 確定 |
 | `plugin`（境界基盤） | crate-naming.md 表 #10（core 側・plugin 側双方が依存する境界基盤） | 確定（依存の向きは双方向的な基盤利用であり、上記フローチャートでは個別の辺として描かない） |

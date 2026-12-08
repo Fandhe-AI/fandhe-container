@@ -14,7 +14,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 
 - `Vm::launch` は 1 回で 1 VM を構成・起動する。virtiofs 共有は構成時に固定される（`MAX_VIRTIOFS_SHARES` = 8）
 - plugin-macos は 1 コンテナ = 1 VM で、状態はメモリだけに持つ。kill・delete・state は `UNIMPLEMENTED`。要求本体は `Vec<String>` の暫定ワイヤー契約
-- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継（`crates/guest-init/src/relay.rs`。下の「中継の約束」）と受け口（vsock の待ち受け・CID の判定・同時接続の上限・停止中の拒否。#2273）は実装済みで、guest-init が ready の前に待ち受ける。ホスト側の plugin-macos からの接続は #2281。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）を持ち、子は中継の CLI だけを作る。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
+- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継（`crates/guest-init/src/relay.rs`。下の「中継の約束」）と受け口（vsock の待ち受け・CID の判定・同時接続の上限・停止中の拒否。#2273）は実装済みで、guest-init が ready の前に待ち受ける。ホスト側の中継クライアント（plugin-macos の `relay_client`）は実装済みで、アダプタへの配線は #2281。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）を持ち、子は中継の CLI だけを作る。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
 - 詳細は [macos-vm-strategy.md](macos-vm-strategy.md) の「現状の事実」を参照
 
 ## 設計上の制約
@@ -137,6 +137,14 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   4. 断る理由を分ける: 期限切れ（書き込みの停滞を含む）は `Timeout`、途中切れは `Truncated`、形の誤り（長さ・
      チェックサム・順序・中身）は `TooLong`・`Checksum`・`Unexpected`・`Malformed`、起動の失敗は `Spawn`（CLI が
      絶対パスでないときを含む）。どの経路でも結果・理由・返答の有無・所要時間の行（`op=relay`）を 1 行返す
+- 中継のホスト側（plugin-macos の `relay_client`。試験は同ファイルの単体試験と `crates/plugin-macos/tests/relay_client.rs`〔Linux で本物の `Relay` と通す〕。MAC-4・#2281）:
+  フレームは guest-init の `frame` を共有する（plugin-macos → guest-init の通常依存。形式の二重定義を避ける）。
+  送るのは `Args` と `StdinEof` だけで、標準入力の中継は exec・attach の中継で足す。
+  ホストの期限は「ゲストへ渡す期限 + 3 秒（`REPLY_MARGIN`。ゲストの書きかけの完了 0.5 秒・停止の確認 1 秒・最後のフレームの書き込み 1 秒の和に余裕 0.5 秒）」の 1 つで、
+  読み書きは毎回残り時間だけ待つ。stdout・stderr はそれぞれ 1 MiB（`MAX_OUTPUT`）まで受け、超えたら読むのをやめて失敗にする。
+  引数の件数・符号化後の長さは借用のまま上限（`MAX_ARGS`・`MAX_PAYLOAD`）と照らし、通ってから複製する。
+  計装はモジュール内で記録せず、どの終了経路でも結果と経過時間を持つ `RelayRun` を返し、記録は配線する呼び出し元が行う（REPAIR-4）。
+  アダプタへの配線（サブコマンドごとの期限を含む）は #2281 の後続の PR
 - rootfs とイメージ: 推奨は、イメージとコンテナの rootfs をゲスト側の永続ディスク（virtio-blk のデータディスク）に置くこと。bundle をホストで作る経路（#1869 4.3 の (a)）では共有ルート経由でゲストへ渡す。MVP は「共有ルート経由の bundle」とし、ゲスト内の pull（VZ の NAT のネットワークと feature 追加が要る）は後続とする（判断事項）
 - 状態ファイル: ゲスト内の `/run/fandhe-container/<id>/state.json`（OCI-5 の (1)。上記の非特権ユーザーが書ける `/run` 配下の所有で用意する）。ホストに置くのは項目 1 の所属記録だけ
 - ログ: コンテナと supervisor のログはゲスト内に置く（SUP-7 の回転規則）。ホストの `logs` はゲスト内の CLI を中継して読む。hvc0 のコンソールログは guest-init の診断専用

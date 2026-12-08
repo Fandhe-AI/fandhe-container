@@ -209,14 +209,15 @@ permissions:
 concurrency:
   # PR ごとに一意な番号を group に含める（head_ref のみだと fork 間で同名ブランチの
   # 別 PR が同一グループになり、互いの CI を cancel し合う）。
-  # push（main）では group が `ci-CI-refs/heads/main` になり、cancel-in-progress により main への
-  # 新しい push は実行中の古い main の CI（macOS・Windows のネイティブ実行を含む 3 OS）を
-  # 取り消す。取り消された commit の macOS・Windows の結果は残らず、OS 固有の実行時の誤りは
-  # 後続 commit の main の CI（最新 commit を含む 3 OS 実行）で検出する（オーナー承認の挙動。
-  # ci.md「3 OS CI」）。
+  # push（main）では group が `ci-CI-refs/heads/main` になり、cancel-in-progress は偽にする。main への
+  # 新しい push は実行中の main の CI（macOS・Windows のネイティブ実行を含む 3 OS）を取り消さず、
+  # 実行 1 本＋最新 1 本の待ちになる（待ちの run は、さらに新しい push の run に置き換わる）。
+  # 連続マージでも実行中の commit の 3 OS の結果を Actions の run に残す（2026-12-08 の利用者の決定。
+  # ci.md「3 OS CI」）。main-red-notify.yml が判定するのは main の最新の push の run だけで、後の push に
+  # 追い越された run の失敗は Issue にならない（run の結果は残るため手で確かめられる）。
   # workflow_dispatch（release 前の 3 OS 確認・繰り返し・ハングプローブ）は run ごとの group にして取り消さない。
-  # main へ向けた dispatch が push と同じ group だと、dispatch が実行中の main の push の run を取り消し
-  # （main-red-notify.yml が「検証されないまま終わった」として起票する）、後の push が dispatch の 3 OS 実行を取り消すため。
+  # main へ向けた dispatch が push と同じ group だと、互いに実行の終わりを待たされ、待ちの run が後から来た
+  # run に置き換えられて取り消される（dispatch の 3 OS 実行や、main の push の run が実行されずに終わる）ため。
   # 三項相当の `&&` / `||` は各分岐が空でない文字列のため取り違えない（PR 番号・ref・run_id は常に値を持つ）。
   # github.event_name・PR 番号・ref・run_id は GitHub が設定する値で、利用者の入力を含まない
   group: >-
@@ -224,9 +225,7 @@ concurrency:
     && format('pr-{0}', github.event.pull_request.number)
     || github.event_name == 'push' && github.ref
     || format('run-{0}', github.run_id) }}
-  cancel-in-progress: >-
-    ${{ github.event_name == 'pull_request'
-    || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # --------------------------------------------------
@@ -381,7 +380,7 @@ jobs:
   #   rust-ci（arm64 の要素は main・dispatch のみ）が担う（ci.md「arm64 の `--all-features` の分離」）
   # PR で見落とすのは macOS・Windows 固有の実行時の誤り（テストの失敗・BSD / Git Bash のツール差）で、
   # main への push 後の 3 OS 実行で検出する（rustdoc のリンクは cross-target-check が PR で検出する）。
-  # main への新しい push は古い main の実行を取り消す（concurrency のコメント参照）。
+  # main への新しい push は実行中の main の実行を取り消さない（concurrency のコメント参照）。
   # check-run 名 `platform-ci (ubuntu-latest)` はどのイベントでも変わらない。
   #
   # 2026-10-10 のジョブ再構成（オーナー承認）で、旧 rust-ci-default-features（既定 feature の

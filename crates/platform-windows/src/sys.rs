@@ -35,9 +35,9 @@ pub(crate) use unix::{add_test_acl, add_test_default_acl};
 pub(crate) use unix::{has_extended_acl, security_labels};
 #[cfg(windows)]
 pub(crate) use windows::{
-    CREATE_SUSPENDED, GENERIC_WRITE, Job, WRITE_DAC, WRITE_OWNER, copy_security, file_id,
-    has_named_streams, has_unpreservable_sacl, reopen_for_read, resume_suspended_threads,
-    security_snapshot, system_directory,
+    CREATE_SUSPENDED, GENERIC_WRITE, Job, LOCK_FILE_FLAGS, LOCK_FILE_SHARE, WRITE_DAC, WRITE_OWNER,
+    copy_security, file_id, has_named_streams, has_unpreservable_sacl, reopen_for_read,
+    resume_suspended_threads, security_snapshot, system_directory,
 };
 
 /// Windows の FFI（`windows-sys`）。前半は `wsl2` 用（TASK-67.3）、後半は `wslconfig` 用（TASK-67.2）。
@@ -70,6 +70,13 @@ mod windows {
     /// [`Job::assign`] より前に子が子孫を作る競合を防ぐため、`wsl2::run` が起動時に指定する。
     pub(crate) const CREATE_SUSPENDED: u32 =
         windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    /// `wsl2::owner_lock` のロックファイルの共有モード（読み書きのみ。削除を共有しない）。
+    pub(crate) const LOCK_FILE_SHARE: u32 = windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+        | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+    /// `wsl2::owner_lock` の open のフラグ（reparse point を辿らない）。
+    pub(crate) const LOCK_FILE_FLAGS: u32 =
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
     /// `GetSystemDirectoryW` で Windows のシステムディレクトリ（通常 `C:\Windows\System32`）を返す。
     ///

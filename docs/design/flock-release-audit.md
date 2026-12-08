@@ -46,6 +46,7 @@
 | supervisor `logs/cri.rs` | `try_lock_with_grace` | (c) | あり | 猶予（`LOCK_GRACE`）つき再試行 | 無害（fork の窓を猶予で覆う設計） |
 | platform-macos `console_log.rs` | コンソールログのロック | (c) | あり | 猶予つき再試行 | 無害（同上） |
 | plugin `uds_security.rs` | `BindLock` | (a) | - | - | 無害（明示 unlock） |
+| platform-windows `wsl2/owner_lock.rs` | `OwnerLock`（所有者ごとの共有のロック。WIN-1） | (a)（`Drop` で `File::unlock`） | - | 期限つき（`Timeout`） | 無害（明示 unlock） |
 | plugin `sys.rs` | listener のロック | (b) | あり | - | 無害（fork した子も listener を持つので、ロック保持と listener 生存の対応が崩れない設計。`sys.rs` 1592 行付近の doc） |
 | core `oci_runtime/image_rootfs.rs` の `#[cfg(test)]`（`oci7_lock_held_by_other_is_reported_as_alive_not_deleted`） | 素の `File`（試験の保持者） | (a)（#4541 で `File::unlock`） | あり（core の lib 試験バイナリの他の試験が `sys::fork_single_threaded*`・`Command::spawn` を行う） | 待たない再取得（`kept_alive` に倒れる） | 修正済み（#4541。試験の保持者を明示 unlock。製品の誤判定ではなかった） |
 

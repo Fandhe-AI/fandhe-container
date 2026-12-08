@@ -20,6 +20,7 @@
 //! #353・#1629 の実機試験が `detect` を通す範囲で得られる）。
 
 mod mount;
+mod owner_lock;
 mod parse;
 mod run;
 
@@ -32,6 +33,9 @@ pub use mount::{
     prepare_virtiofs_launch_with_recorder, release_container_mounts,
     release_container_mounts_with_recorder, release_virtiofs_launch,
     release_virtiofs_launch_with_recorder,
+};
+pub use owner_lock::{
+    MSG_OWNER_LOCK_BUSY, OWNER_LOCK_TIMEOUT, OwnerLock, lock_owner, lock_owner_with_recorder,
 };
 
 use std::ffi::OsString;

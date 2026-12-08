@@ -7,8 +7,10 @@
 //!    打ち切る）。読み書きは毎回残り時間だけ待つ（`Args` を受けるまでは [`Relay::args_wait`]）。
 //!    ホストが [`Relay::write_stall`] の間読まなければ止める
 //! 2. 止め方: 終わりに CLI 側の 3 本を自分の側から閉じ、入出力スレッド 3 本の停止を [`STOP_CONFIRM`] 以内に
-//!    確かめる。止まらなければ [`Outcome::stuck_threads`] に数える。子孫が出力口を持っていても止まる
-//! 3. [`Frame::Exit`] を返すのは、CLI の終了を観測するまでに書かれた出力を全部送り切ったときだけ。観測の後に
+//!    確かめる。止まらなければ [`Outcome::stuck_threads`] に数え、最後のフレームを送らない（`replied=false`）。
+//!    子孫が出力口を持っていても止まる
+//! 3. [`Frame::Exit`] を返すのは、CLI の終了を観測するまでに書かれた出力を全部送り切ったときだけ。`Exit` を
+//!    1 バイトも書けなかったときは理由を `Reject` で返す。観測の後に
 //!    子孫が書いた出力は運ばない（出力の読み側を shutdown して溜まった分だけ読む。Linux の AF_UNIX の意味に依る）。
 //!    CLI の終了から観測までの短い間に子孫が書いた分は運ぶことがある
 //! 4. 断る理由を分ける: 期限切れ（書き込みの停滞を含む）は `Timeout`、途中切れは `Truncated`、形の誤りは
@@ -91,6 +93,8 @@ impl Relay {
     /// 1 接続を中継する。`conn` は blocking のストリーム（本番は vsock の fd を `UnixStream` に包む。使う操作は
     /// read・write・タイムアウト・shutdown だけで family に依らない）。`accepted_at` は接続を受けた時刻。
     /// - 前提: 子の回収は `table` 経由だけ（[`ChildTable::spawn`] の前提を参照）
+    /// - 前提: 本番の `spawner` は [`crate::cgroup::spawn_cli`]（`fandhe/cli` へ入れ、非特権へ降格してから exec）を
+    ///   包んだものを渡す。中継は降格を確かめない（`Command::spawn` をそのまま渡すと root の CLI になる）
     /// - 戻り値: 結果と、どの経路でも作る計装行（`op=relay`。所要時間は `accepted_at` から。REPAIR-4）
     pub fn serve(
         &self,
@@ -195,26 +199,43 @@ impl Relay {
         let stuck = confirm_stopped(&rx, &mut done);
         drop(ctx);
 
-        let replied = stuck == 0 && !broken.load(Ordering::SeqCst) && {
-            let fresh = AtomicBool::new(false);
-            match result {
-                Ok(s) => {
-                    let mut w = Timed::new(conn, deadline, &fresh);
-                    w.stall = self.write_stall;
-                    let ok = frame::write_frame(&mut w, &Frame::Exit(s));
-                    if let Err(e) = &ok {
-                        result = Err(io_reason(e).unwrap_or(RejectReason::Truncated));
-                    }
-                    ok.is_ok()
-                }
-                Err(r) => reply(conn, r),
-            }
-        };
+        // 止まらないスレッドがある・境目が崩れたときは最後のフレームを書かない（約束 2）。
+        let replied = stuck == 0
+            && !broken.load(Ordering::SeqCst)
+            && self.reply_last(conn, deadline, &mut result);
         Ok(Outcome {
             result,
             replied,
             stuck_threads: stuck,
         })
+    }
+}
+
+impl Relay {
+    /// 最後のフレームを書く（約束 3・4）。`Exit` を 1 バイトも書けずに失敗したら、`result` を理由に置き換えて
+    /// `Reject` を書く（期限切れでも [`REJECT_WRITE`] の間は書く）。書きかけで失敗したら境目が崩れたので何も足さない。
+    fn reply_last(
+        &self,
+        conn: &UnixStream,
+        deadline: Instant,
+        result: &mut Result<ExitStatus, RejectReason>,
+    ) -> bool {
+        if let Ok(s) = *result {
+            let fresh = AtomicBool::new(false);
+            let mut w = Timed::new(conn, deadline, &fresh);
+            w.stall = self.write_stall;
+            let Err(e) = frame::write_frame(&mut w, &Frame::Exit(s)) else {
+                return true;
+            };
+            *result = Err(io_reason(&e).unwrap_or(RejectReason::Truncated));
+            if w.written > 0 {
+                return false;
+            }
+        }
+        match *result {
+            Err(r) => reply(conn, r),
+            Ok(_) => false,
+        }
     }
 }
 

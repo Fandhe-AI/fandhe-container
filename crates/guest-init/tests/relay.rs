@@ -38,6 +38,11 @@ fn start(r: Relay) -> (UnixStream, Served) {
 
 /// `serve` を別スレッドで回す。回収は `reap_own` を回すスレッドで行う。
 fn spawn_serve(r: Relay, guest: UnixStream) -> Served {
+    spawn_serve_at(r, guest, Instant::now())
+}
+
+/// 接続を受けた時刻を `accepted_at` として `serve` を回す（期限の時刻を試験が知るため）。
+fn spawn_serve_at(r: Relay, guest: UnixStream, accepted_at: Instant) -> Served {
     thread::spawn(move || {
         let table = Arc::new(ChildTable::default());
         let end = Arc::new(AtomicBool::new(false));
@@ -50,7 +55,7 @@ fn spawn_serve(r: Relay, guest: UnixStream) -> Served {
                 }
             })
         };
-        let o = r.serve(guest, Instant::now(), &table, |mut c| c.spawn());
+        let o = r.serve(guest, accepted_at, &table, |mut c| c.spawn());
         end.store(true, Ordering::SeqCst);
         reaper.join().unwrap();
         o
@@ -228,6 +233,40 @@ fn mac4_2273_host_not_reading_exit_is_timeout() {
     drop(filler);
 }
 
+/// MAC-4・REPAIR-5: CLI は期限内に終わったが、`Exit` を 1 バイトも書けないまま期限が切れたときは
+/// `Reject(Timeout)` を返す（終了コードを黙って落とさない。#5297 の P1）。
+#[test]
+fn mac4_2273_exit_unwritable_until_deadline_replies_timeout() {
+    // ゲストからホストへの送り口を先に埋め、期限が切れてからホストが読み始める。
+    let (mut h, guest) = UnixStream::pair().unwrap();
+    h.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut filler = guest.try_clone().unwrap();
+    filler.set_nonblocking(true).unwrap();
+    let mut filled = 0;
+    while let Ok(n) = filler.write(&[0u8; 4096]) {
+        filled += n;
+    }
+    drop(filler);
+    send(&mut h, &args(500, "true"));
+    send(&mut h, &Frame::StdinEof);
+    let at = Instant::now();
+    let j = spawn_serve_at(relay(), guest, at);
+    // 期限（at + 500 ms）の後、`Reject` を書く上限（1 秒）の内に読み始める。
+    let start_reading = at + Duration::from_millis(900);
+    thread::sleep(start_reading.saturating_duration_since(Instant::now()));
+    let mut skip = vec![0u8; filled];
+    h.read_exact(&mut skip).unwrap();
+    assert_eq!(collect(&mut h).last, Frame::Reject(RejectReason::Timeout));
+    assert_eq!(
+        join(j),
+        Outcome {
+            result: Err(RejectReason::Timeout),
+            replied: true,
+            stuck_threads: 0
+        }
+    );
+}
+
 // --- 約束 2: 止め方 ---
 
 #[test]
@@ -293,6 +332,42 @@ fn mac4_2273_stdin_roundtrip_and_signal() {
     send(&mut h, &Frame::StdinEof);
     assert_eq!(collect(&mut h).last, Frame::Exit(ExitStatus::Signal(9)));
     join(j);
+}
+
+/// MAC-4・CLI-1: CLI が標準入力を先に閉じた後に届く `Stdin` は捨て、中継は続ける（`Truncated` にしない）。
+#[test]
+fn mac4_2273_stdin_after_cli_closed_stdin_is_discarded() {
+    let flag = std::env::temp_dir().join(format!("relay-stdin-{}", std::process::id()));
+    let _ = std::fs::remove_file(&flag);
+    let (mut h, j) = start(relay());
+    let script = format!(
+        "exec 0<&-; echo ready; while [ ! -e '{}' ]; do sleep 0.01; done; echo done",
+        flag.display()
+    );
+    send(&mut h, &args(10_000, &script));
+    assert_eq!(
+        frame::read_frame(&mut h).unwrap(),
+        Frame::Stdout(b"ready\n".to_vec())
+    );
+    for _ in 0..3 {
+        send(&mut h, &Frame::Stdin(b"ignored".to_vec()));
+    }
+    send(&mut h, &Frame::StdinEof);
+    std::fs::write(&flag, b"").unwrap();
+    let g = collect(&mut h);
+    std::fs::remove_file(&flag).unwrap();
+    assert_eq!(
+        (g.out.as_slice(), g.last),
+        (&b"done\n"[..], Frame::Exit(ExitStatus::Code(0)))
+    );
+    assert_eq!(
+        join(j),
+        Outcome {
+            result: Ok(ExitStatus::Code(0)),
+            replied: true,
+            stuck_threads: 0
+        }
+    );
 }
 
 #[test]

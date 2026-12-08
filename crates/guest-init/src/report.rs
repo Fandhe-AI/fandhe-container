@@ -96,6 +96,8 @@ pub enum InitOp {
     CgroupDelegate,
     /// ゲスト内 CLI の降格つき起動（`cgroup::spawn_cli`）。
     SpawnCli,
+    /// ゲスト内 CLI の 1 回の中継（`relay`。[`ReportLine::relay_op`]）。
+    Relay,
 }
 
 impl InitOp {
@@ -103,6 +105,7 @@ impl InitOp {
         match self {
             Self::CgroupDelegate => "cgroup-delegate",
             Self::SpawnCli => "spawn-cli",
+            Self::Relay => "relay",
         }
     }
 }
@@ -198,15 +201,35 @@ impl ReportLine {
     }
 
     /// 計装した操作の結果と所要時間の行（1 回 1 行。成功・失敗の数は行を数える。REPAIR-4）。
-    /// `elapsed_us` は u64 で頭打ちにする。
     pub fn init_op(op: InitOp, outcome: Result<(), Errno>, elapsed: std::time::Duration) -> Self {
-        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         let result = match outcome {
             Ok(()) => "result=ok".to_string(),
             Err(e) => format!("result=error errno={}", e.get()),
         };
+        Self::op_line(op, &result, elapsed)
+    }
+
+    /// 中継 1 回の行（[`ReportLine::init_op`] と同じ形。`errno` の代わりに断った理由、加えて最後のフレームを
+    /// 書き切れたか・止まらなかった入出力スレッドの数を持つ。MAC-4・REPAIR-4）。
+    pub fn relay_op(
+        outcome: Result<(), crate::frame::RejectReason>,
+        replied: bool,
+        stuck: usize,
+        elapsed: std::time::Duration,
+    ) -> Self {
+        let result = match outcome {
+            Ok(()) => "result=ok".to_string(),
+            Err(r) => format!("result=error reason={}", r.as_str()),
+        };
+        let fields = format!("{result} replied={replied} stuck={stuck}");
+        Self::op_line(InitOp::Relay, &fields, elapsed)
+    }
+
+    /// `elapsed_us` は u64 で頭打ちにする。
+    fn op_line(op: InitOp, fields: &str, elapsed: std::time::Duration) -> Self {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         Self(format!(
-            "fandhe-guest: init op={} {result} elapsed_us={us}",
+            "fandhe-guest: init op={} {fields} elapsed_us={us}",
             op.as_str()
         ))
     }
@@ -402,6 +425,30 @@ mod tests {
         assert!(!err.as_str().starts_with(REPORT_PREFIX));
         let max = ReportLine::init_op(InitOp::SpawnCli, Err(Errno::EIO), std::time::Duration::MAX);
         assert!(max.as_str().ends_with(&format!("elapsed_us={}", u64::MAX)));
+        assert!(max.as_str().len() <= MAX_REPORT_LINE_BYTES);
+    }
+
+    /// MAC-4・REPAIR-4・#2273: 中継の行は init_op と同じ形で、理由・返答・止まらなかった数を持つ。
+    #[test]
+    fn mac4_2273_relay_op_lines_are_exact() {
+        use crate::frame::RejectReason;
+        let us = std::time::Duration::from_micros;
+        let ok = ReportLine::relay_op(Ok(()), true, 0, us(42));
+        assert_eq!(
+            ok.as_str(),
+            "fandhe-guest: init op=relay result=ok replied=true stuck=0 elapsed_us=42"
+        );
+        let err = ReportLine::relay_op(Err(RejectReason::Truncated), false, 3, us(9));
+        assert_eq!(
+            err.as_str(),
+            "fandhe-guest: init op=relay result=error reason=frame-truncated replied=false stuck=3 elapsed_us=9"
+        );
+        let max = ReportLine::relay_op(
+            Err(RejectReason::TooLong),
+            false,
+            usize::MAX,
+            std::time::Duration::MAX,
+        );
         assert!(max.as_str().len() <= MAX_REPORT_LINE_BYTES);
     }
 

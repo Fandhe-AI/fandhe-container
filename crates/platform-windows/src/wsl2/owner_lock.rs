@@ -8,6 +8,8 @@
 //! - 解放は drop での明示 unlock（Windows は close 後の自動解放の時機を保証しないため）
 //! - エラー文言は固定で、パス・OS のエラー文字列を含めない（REPAIR-4）
 //! - 取得 1 回の成否と所要時間は [`lock_owner_with_recorder`] が `wsl2.owner_lock` として記録する（REPAIR-4）
+//! - Windows 以外の公開入口は `UNIMPLEMENTED`。中の実装は試験のためだけに他 OS でも動く
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -47,7 +49,8 @@ impl Drop for OwnerLock {
 
 /// `owner` のロックを `timeout` まで待って取る（0 でも 1 回は試す。上限は [`MAX_WSL_TIMEOUT`](super::MAX_WSL_TIMEOUT) で頭打ち）。
 /// - 前提: `LOCALAPPDATA` が絶対パス。無い・相対なら `FAILED_PRECONDITION`（一時ディレクトリへは逃がさない）
-/// - エラー: 期限切れは `TIMEOUT`（[`MSG_OWNER_LOCK_BUSY`]）、置き場の不備は `FAILED_PRECONDITION`
+/// - エラー: 期限切れは `TIMEOUT`（[`MSG_OWNER_LOCK_BUSY`]）、置き場の不備（リンク・junction を含む）は
+///   `FAILED_PRECONDITION`、Windows 以外は `UNIMPLEMENTED`
 pub fn lock_owner(owner: &OwnerId, timeout: Duration) -> Result<OwnerLock, Wsl2Error> {
     lock_owner_with_recorder(owner, timeout, &NoopWinOpRecorder)
 }
@@ -59,7 +62,18 @@ pub fn lock_owner_with_recorder(
     timeout: Duration,
     recorder: &dyn WinOpRecorder,
 ) -> Result<OwnerLock, Wsl2Error> {
-    lock_owner_recorded(std::env::var_os("LOCALAPPDATA"), owner, timeout, recorder)
+    #[cfg(windows)]
+    return lock_owner_recorded(std::env::var_os("LOCALAPPDATA"), owner, timeout, recorder);
+    #[cfg(not(windows))]
+    {
+        let _ = (owner, timeout);
+        record_win_op(recorder, WinOpKind::Wsl2OwnerLock, || {
+            Err(Wsl2Error::new(
+                Wsl2ErrorCode::Unimplemented,
+                "container share lock is only supported on Windows",
+            ))
+        })
+    }
 }
 
 fn lock_owner_recorded(
@@ -69,8 +83,31 @@ fn lock_owner_recorded(
     recorder: &dyn WinOpRecorder,
 ) -> Result<OwnerLock, Wsl2Error> {
     record_win_op(recorder, WinOpKind::Wsl2OwnerLock, || {
-        lock_owner_in(&lock_dir(local_app_data)?, owner, timeout)
+        let dir = lock_dir(local_app_data)?;
+        // 中間の `fandhe-container` もリンク・junction なら、その先に何も作らずに拒否する。
+        let app = dir.parent().ok_or_else(precondition)?;
+        fs::create_dir_all(app.parent().ok_or_else(precondition)?).map_err(|_| precondition())?;
+        ensure_plain_dir(app)?;
+        lock_owner_in(&dir, owner, timeout)
     })
+}
+
+/// `dir` を通常のディレクトリとして用意する。既にあればリンク・junction でないことを確かめ、無ければ作る。
+fn ensure_plain_dir(dir: &Path) -> Result<(), Wsl2Error> {
+    let is_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 並行して作られた（AlreadyExists）場合は下の確かめに任せる。
+            let _ = fs::create_dir(dir);
+        }
+        Err(_) => return Err(precondition()),
+    }
+    if is_dir(dir) {
+        Ok(())
+    } else {
+        Err(precondition())
+    }
 }
 
 fn precondition() -> Wsl2Error {
@@ -98,10 +135,7 @@ fn lock_file_name(owner: &OwnerId) -> String {
 }
 
 fn lock_owner_in(dir: &Path, owner: &OwnerId, timeout: Duration) -> Result<OwnerLock, Wsl2Error> {
-    fs::create_dir_all(dir).map_err(|_| precondition())?;
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
-        return Err(precondition());
-    }
+    ensure_plain_dir(dir)?;
     let path = dir.join(lock_file_name(owner));
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
@@ -269,6 +303,59 @@ mod tests {
             .expect("symlink");
         let err = lock_owner_in(&root, &id("c1"), Duration::ZERO).expect_err("symlink");
         assert_eq!(err.code(), Wsl2ErrorCode::FailedPrecondition);
+    }
+
+    /// WIN-1: 中間の `fandhe-container` がリンクなら `FAILED_PRECONDITION` で、リンク先に何も作らない。
+    #[cfg(unix)]
+    #[test]
+    fn win1_owner_lock_rejects_symlink_at_app_dir_without_creating_inside() {
+        let root = crate::test_root::test_root("fc-owner-lock", "applink");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).expect("mkdir");
+        std::os::unix::fs::symlink(&elsewhere, root.join("fandhe-container")).expect("symlink");
+        let c = crate::instrument::testing::Collect::default();
+        let base = Some(root.as_os_str().to_os_string());
+        let err = lock_owner_recorded(base, &id("c1"), Duration::ZERO, &c).expect_err("link");
+        assert_eq!(err.code(), Wsl2ErrorCode::FailedPrecondition);
+        assert_eq!(err.message(), MSG_PREPARE);
+        assert_eq!(fs::read_dir(&elsewhere).expect("read").count(), 0);
+    }
+
+    /// WIN-1: 中間の `fandhe-container` が無ければ通常のディレクトリとして作って取れる。
+    #[test]
+    fn win1_owner_lock_creates_missing_app_dir() {
+        let root = crate::test_root::test_root("fc-owner-lock", "appnew");
+        let c = crate::instrument::testing::Collect::default();
+        let base = Some(root.join("base").into_os_string());
+        drop(lock_owner_recorded(base, &id("c1"), Duration::ZERO, &c).expect("lock"));
+        assert!(
+            root.join("base")
+                .join("fandhe-container")
+                .join("locks")
+                .is_dir()
+        );
+    }
+
+    /// WIN-1: Windows 以外の公開入口は `UNIMPLEMENTED` で、失敗として 1 件記録し、何も作らない。
+    #[cfg(not(windows))]
+    #[test]
+    fn win1_owner_lock_is_unimplemented_off_windows() {
+        let c = crate::instrument::testing::Collect::default();
+        let err = lock_owner_with_recorder(&id("c1"), Duration::ZERO, &c).expect_err("unimpl");
+        assert_eq!(err.code(), Wsl2ErrorCode::Unimplemented);
+        assert_eq!(
+            c.kinds(),
+            vec![(
+                WinOpKind::Wsl2OwnerLock,
+                crate::instrument::WinOpOutcome::Failure
+            )]
+        );
+        assert_eq!(
+            lock_owner(&id("c1"), Duration::ZERO)
+                .expect_err("unimpl")
+                .code(),
+            Wsl2ErrorCode::Unimplemented
+        );
     }
 
     #[test]

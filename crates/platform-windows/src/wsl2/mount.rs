@@ -2,7 +2,7 @@
 //!
 //! Windows のホストディレクトリを WSL2 ディストリ内の固定の基底（[`GUEST_MOUNT_BASE`]）配下へマウントし、
 //! マウントが virtiofs で成立していることを確認してから、呼び出し側が渡す起動ステップへ進む。呼び出し元は
-//! 起動役 `fandhe-container-plugin-windows`（結線は #4679）。検証・マウントのどこかで失敗した場合は起動ステップを呼ばずに
+//! 起動役 `fandhe-container-plugin-windows`。検証・マウントのどこかで失敗した場合は起動ステップを呼ばずに
 //! 構造化エラー（[`MountError`]。`code` / `message`〔ERR-1〕と、後始末で外せなかったマウントの所有情報）を返す
 //! （fail-closed）。検証の本体はマウント後の fstype 確認である。`.wslconfig` の `virtiofs=true` は設定に過ぎず
 //! `wsl --shutdown` までは稼働中の VM に反映されないため、設定の確認だけでは virtiofs の成立を保証できない。
@@ -239,6 +239,30 @@ impl OwnerId {
             ));
         }
         Ok(Self(s.to_string()))
+    }
+
+    /// 状態ルートとコンテナ ID の組から決まる所有者の鍵（SHA-256 の小文字 hex 64 文字。WIN-1・設計 6 節）。
+    ///
+    /// 同じ ID でも状態ルートが違えば別の鍵になる。`root` は `/` 区切りで空・`.` の要素を除いた字面で比べ、
+    /// symlink は解決しない（別の綴りは別の鍵になり、共有は解除されず残る側に倒れる）。`None` は省略を表す。
+    pub fn scoped(root: Option<&str>, id: &OwnerId) -> Self {
+        use sha2::{Digest as _, Sha256};
+        use std::fmt::Write as _;
+        let mut h = Sha256::new();
+        if let Some(root) = root {
+            for c in root.split('/').filter(|c| !c.is_empty() && *c != ".") {
+                h.update(b"/");
+                h.update(c.as_bytes());
+            }
+            h.update(b"/");
+        }
+        h.update([0]);
+        h.update(id.as_str().as_bytes());
+        let mut s = String::with_capacity(64);
+        for b in h.finalize() {
+            let _ = write!(s, "{b:02x}");
+        }
+        Self(s)
     }
 
     /// 検証済みの文字列。
@@ -2295,9 +2319,8 @@ pub(super) fn recover_with_program(
 /// - 期限切れ: `TIMEOUT`。`timeout` は検索・mountinfo の読み取り・各 umount で共有する合計期限。解除段階で
 ///   期限切れになった場合も `TIMEOUT` のまま返し、未解除のマウントは [`MountError::unreleased`] に載せる。
 ///
-/// 未実装範囲（REPAIR-3）: 本関数の呼び出し側（起動役 `fandhe-container-plugin-windows` の delete）への
-/// 接続。回収の主体は `docs/design/windows-execution-layout.md` の論点 4 で起動役の delete に決まっており、接続は
-/// #4679 で追う。ID を付けずに準備したマウントは本関数では引けない。
+/// 呼び出し元は起動役 `fandhe-container-plugin-windows` の delete（設計の論点 4）。
+/// ID を付けずに準備したマウントは本関数では引けない。
 pub fn release_container_mounts(
     distro: &DistroName,
     owner: &OwnerId,
@@ -2515,6 +2538,23 @@ mod tests {
 
     fn sm(h: &str, n: &str, ro: bool) -> SharedMount {
         SharedMount::new(host(h), MountName::parse(n).expect("name"), ro)
+    }
+
+    /// WIN-1: 所有者の鍵は状態ルートごとに分かれ、字面の冗長な区切りだけは同じ鍵に寄せる。
+    #[test]
+    fn win1_4679_scoped_owner_separates_state_roots() {
+        let id = OwnerId::parse("c1").expect("id");
+        let key = |r| OwnerId::scoped(r, &id).as_str().to_string();
+        assert_eq!(key(Some("/r1")).len(), 64);
+        assert_eq!(key(Some("/r1")), key(Some("//r1/./")));
+        assert_ne!(key(Some("/r1")), key(Some("/r2")));
+        assert_ne!(key(Some("/r1")), key(None));
+        assert_ne!(key(Some("/")), key(None));
+        assert_ne!(
+            key(Some("/r1")),
+            OwnerId::scoped(Some("/r1"), &OwnerId::parse("c2").expect("id")).as_str()
+        );
+        assert!(OwnerId::parse(&key(None)).is_ok());
     }
 
     fn status(version: WslMajorVersion, state: DistroState) -> Wsl2Status {

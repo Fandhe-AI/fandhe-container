@@ -18,7 +18,7 @@ use std::fmt;
 /// 文字列から戻すときは [`WinErrorCode::from_name`] の `None` を fail-closed で扱う。
 ///
 /// core の `ErrorCode` への写像は持たせない: 本 crate は core にも plugin にも意図して依存しない。
-/// 起動役（`fandhe-container-plugin-windows`）での写し方は #4674・#4679 で決める（REPAIR-3）。
+/// 起動役（`fandhe-container-plugin-windows`）は `failure` の表で終了コードへ写す（ERR-2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WinErrorCode {

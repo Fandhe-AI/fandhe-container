@@ -10,11 +10,9 @@
 //! `sample.kind().as_str()` を `OpName::new` へ、`sample.outcome()` / `sample.latency()` を `OpRecorder::record` へ写す。
 //! 機能上の依存辺が入る issue で一緒に置き、計装だけのために辺は足さない。
 //! 記録先は起動役 `fandhe-container-plugin-windows` の `StderrJsonRecorder`（stderr の JSON 行）。
-//! 起動役からの呼び出しの結線は #4679 で行う（REPAIR-3）。
 //!
 //! 未実装範囲（REPAIR-3）:
-//! - `.wslconfig` の 2 操作（`wslconfig::load_with_recorder`・`wslconfig::enable_virtiofs_at_with_recorder`）と
-//!   `wsl2::release_container_mounts_with_recorder` には、本番の呼び出し元がまだ無い
+//! - `wslconfig::enable_virtiofs_at_with_recorder` には、本番の呼び出し元がまだ無い
 //! - 9P フォールバック警告（[`WinWarning`]）の構造化ログ行（`level: warn`）への書き出しは呼び出し元の担当。
 //!   本 crate は JSON を組まず、[`WinOpRecorder::record_win_warning`] でデータとして渡すだけ。TASK-67.5・WIN-2
 //!

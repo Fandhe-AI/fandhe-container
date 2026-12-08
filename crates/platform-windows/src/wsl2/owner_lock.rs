@@ -8,24 +8,18 @@
 //! - 解放は drop での明示 unlock（Windows は close 後の自動解放の時機を保証しないため）
 //! - エラー文言は固定で、パス・OS のエラー文字列を含めない（REPAIR-4）
 //! - 取得 1 回の成否と所要時間は [`lock_owner_with_recorder`] が `wsl2.owner_lock` として記録する（REPAIR-4）
-//! - Windows 以外の公開入口は `UNIMPLEMENTED`。中の実装は試験のためだけに他 OS でも動く
-#![cfg_attr(not(windows), allow(dead_code))]
+//! - Windows 以外の公開入口は `UNIMPLEMENTED`。中の実装（`imp`）は試験のためだけに他 OS でも動く
 
-use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::fs::File;
+use std::time::Duration;
 
-use super::{OwnerId, Wsl2Error, Wsl2ErrorCode};
-use crate::instrument::{NoopWinOpRecorder, WinOpKind, WinOpRecorder, record_win_op};
+use super::{OwnerId, Wsl2Error};
+use crate::instrument::{NoopWinOpRecorder, WinOpRecorder};
 
 /// 呼び出し側の既定の待ち時間（別の起動役の create・delete の後始末が終わるのを待てる長さ）。
 pub const OWNER_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// 期限内に取れなかったときの固定文言。
 pub const MSG_OWNER_LOCK_BUSY: &str = "container shares are in use by another launcher";
-const MSG_PREPARE: &str = "failed to prepare the container share lock";
-const MSG_LOCK: &str = "failed to lock the container share lock";
-const RETRY: Duration = Duration::from_millis(10);
 
 /// 所有者ごとのロックの保持の証明。drop で明示 unlock してから閉じる。[`lock_owner`] 以外から作れない。
 pub struct OwnerLock {
@@ -55,7 +49,7 @@ pub fn lock_owner(owner: &OwnerId, timeout: Duration) -> Result<OwnerLock, Wsl2E
     lock_owner_with_recorder(owner, timeout, &NoopWinOpRecorder)
 }
 
-/// [`lock_owner`] の計装版（取得 1 回の成否と所要時間を [`WinOpKind::Wsl2OwnerLock`] として 1 件記録する。
+/// [`lock_owner`] の計装版（取得 1 回の成否と所要時間を [`WinOpKind::Wsl2OwnerLock`](crate::instrument::WinOpKind::Wsl2OwnerLock) として 1 件記録する。
 /// 成功・期限切れ・置き場の準備の失敗のどの経路でも記録する。所有者キーとパスは記録しない。REPAIR-4）。
 pub fn lock_owner_with_recorder(
     owner: &OwnerId,
@@ -63,9 +57,11 @@ pub fn lock_owner_with_recorder(
     recorder: &dyn WinOpRecorder,
 ) -> Result<OwnerLock, Wsl2Error> {
     #[cfg(windows)]
-    return lock_owner_recorded(std::env::var_os("LOCALAPPDATA"), owner, timeout, recorder);
+    return imp::lock_owner_recorded(std::env::var_os("LOCALAPPDATA"), owner, timeout, recorder);
     #[cfg(not(windows))]
     {
+        use super::Wsl2ErrorCode;
+        use crate::instrument::{WinOpKind, record_win_op};
         let _ = (owner, timeout);
         record_win_op(recorder, WinOpKind::Wsl2OwnerLock, || {
             Err(Wsl2Error::new(
@@ -76,111 +72,139 @@ pub fn lock_owner_with_recorder(
     }
 }
 
-fn lock_owner_recorded(
-    local_app_data: Option<OsString>,
-    owner: &OwnerId,
-    timeout: Duration,
-    recorder: &dyn WinOpRecorder,
-) -> Result<OwnerLock, Wsl2Error> {
-    record_win_op(recorder, WinOpKind::Wsl2OwnerLock, || {
-        let dir = lock_dir(local_app_data)?;
-        // 中間の `fandhe-container` もリンク・junction なら、その先に何も作らずに拒否する。
-        let app = dir.parent().ok_or_else(precondition)?;
-        fs::create_dir_all(app.parent().ok_or_else(precondition)?).map_err(|_| precondition())?;
-        ensure_plain_dir(app)?;
-        lock_owner_in(&dir, owner, timeout)
-    })
-}
+/// Windows の実装と、それを他 OS で確かめる試験だけが使う中身。
+#[cfg(any(windows, test))]
+mod imp {
+    use std::ffi::OsString;
+    use std::fs::{self, OpenOptions, TryLockError};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
-/// `dir` を通常のディレクトリとして用意する。既にあればリンク・junction でないことを確かめ、無ければ作る。
-fn ensure_plain_dir(dir: &Path) -> Result<(), Wsl2Error> {
-    let is_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
-    match fs::symlink_metadata(dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // 並行して作られた（AlreadyExists）場合は下の確かめに任せる。
-            let _ = fs::create_dir(dir);
+    use super::super::{OwnerId, Wsl2Error, Wsl2ErrorCode};
+    use super::{MSG_OWNER_LOCK_BUSY, OwnerLock};
+    use crate::instrument::{WinOpKind, WinOpRecorder, record_win_op};
+
+    pub(super) const MSG_PREPARE: &str = "failed to prepare the container share lock";
+    const MSG_LOCK: &str = "failed to lock the container share lock";
+    const RETRY: Duration = Duration::from_millis(10);
+
+    pub(super) fn lock_owner_recorded(
+        local_app_data: Option<OsString>,
+        owner: &OwnerId,
+        timeout: Duration,
+        recorder: &dyn WinOpRecorder,
+    ) -> Result<OwnerLock, Wsl2Error> {
+        record_win_op(recorder, WinOpKind::Wsl2OwnerLock, || {
+            let dir = lock_dir(local_app_data)?;
+            // 中間の `fandhe-container` もリンク・junction なら、その先に何も作らずに拒否する。
+            let app = dir.parent().ok_or_else(precondition)?;
+            fs::create_dir_all(app.parent().ok_or_else(precondition)?)
+                .map_err(|_| precondition())?;
+            ensure_plain_dir(app)?;
+            lock_owner_in(&dir, owner, timeout)
+        })
+    }
+
+    /// `dir` を通常のディレクトリとして用意する。既にあればリンク・junction でないことを確かめ、無ければ作る。
+    fn ensure_plain_dir(dir: &Path) -> Result<(), Wsl2Error> {
+        let is_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+        match fs::symlink_metadata(dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 並行して作られた（AlreadyExists）場合は下の確かめに任せる。
+                let _ = fs::create_dir(dir);
+            }
+            Err(_) => return Err(precondition()),
         }
-        Err(_) => return Err(precondition()),
-    }
-    if is_dir(dir) {
-        Ok(())
-    } else {
-        Err(precondition())
-    }
-}
-
-fn precondition() -> Wsl2Error {
-    Wsl2Error::new(Wsl2ErrorCode::FailedPrecondition, MSG_PREPARE)
-}
-
-fn lock_dir(local_app_data: Option<OsString>) -> Result<PathBuf, Wsl2Error> {
-    let base = PathBuf::from(local_app_data.ok_or_else(precondition)?);
-    if !base.is_absolute() {
-        return Err(precondition());
-    }
-    Ok(base.join("fandhe-container").join("locks"))
-}
-
-/// ファイル名は所有者キーの SHA-256 の小文字 hex（64 文字）。大文字小文字を区別しない FS でも別の
-/// キーが同じ名前にならず、255 バイトのキーでも名前の長さの上限に収まる。
-fn lock_file_name(owner: &OwnerId) -> String {
-    use sha2::{Digest as _, Sha256};
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(64);
-    for b in Sha256::digest(owner.as_str().as_bytes()) {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
-fn lock_owner_in(dir: &Path, owner: &OwnerId, timeout: Duration) -> Result<OwnerLock, Wsl2Error> {
-    ensure_plain_dir(dir)?;
-    let path = dir.join(lock_file_name(owner));
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    restrict_open(&mut opts);
-    let file = opts.open(&path).map_err(|_| precondition())?;
-    // symlink（reparse point）を開いた・開いた後に差し替えられた、を拒否する。
-    let opened_is_file = file.metadata().is_ok_and(|m| m.file_type().is_file());
-    let path_is_file = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
-    if !opened_is_file || !path_is_file {
-        return Err(precondition());
+        if is_dir(dir) {
+            Ok(())
+        } else {
+            Err(precondition())
+        }
     }
 
-    // 上限で頭打ちにして、加算のあふれ（panic）を起こさない。
-    let deadline = Instant::now() + timeout.min(super::MAX_WSL_TIMEOUT);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(OwnerLock { file: Some(file) }),
-            Err(TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return Err(Wsl2Error::new(Wsl2ErrorCode::Timeout, MSG_OWNER_LOCK_BUSY));
+    fn precondition() -> Wsl2Error {
+        Wsl2Error::new(Wsl2ErrorCode::FailedPrecondition, MSG_PREPARE)
+    }
+
+    pub(super) fn lock_dir(local_app_data: Option<OsString>) -> Result<PathBuf, Wsl2Error> {
+        let base = PathBuf::from(local_app_data.ok_or_else(precondition)?);
+        if !base.is_absolute() {
+            return Err(precondition());
+        }
+        Ok(base.join("fandhe-container").join("locks"))
+    }
+
+    /// ファイル名は所有者キーの SHA-256 の小文字 hex（64 文字）。大文字小文字を区別しない FS でも別の
+    /// キーが同じ名前にならず、255 バイトのキーでも名前の長さの上限に収まる。
+    pub(super) fn lock_file_name(owner: &OwnerId) -> String {
+        use sha2::{Digest as _, Sha256};
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(64);
+        for b in Sha256::digest(owner.as_str().as_bytes()) {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+
+    pub(super) fn lock_owner_in(
+        dir: &Path,
+        owner: &OwnerId,
+        timeout: Duration,
+    ) -> Result<OwnerLock, Wsl2Error> {
+        ensure_plain_dir(dir)?;
+        let path = dir.join(lock_file_name(owner));
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        restrict_open(&mut opts);
+        let file = opts.open(&path).map_err(|_| precondition())?;
+        // symlink（reparse point）を開いた・開いた後に差し替えられた、を拒否する。
+        let opened_is_file = file.metadata().is_ok_and(|m| m.file_type().is_file());
+        let path_is_file = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+        if !opened_is_file || !path_is_file {
+            return Err(precondition());
+        }
+
+        // 上限で頭打ちにして、加算のあふれ（panic）を起こさない。
+        let deadline = Instant::now() + timeout.min(super::super::MAX_WSL_TIMEOUT);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(OwnerLock { file: Some(file) }),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(Wsl2Error::new(Wsl2ErrorCode::Timeout, MSG_OWNER_LOCK_BUSY));
+                    }
+                    std::thread::sleep(RETRY);
                 }
-                std::thread::sleep(RETRY);
-            }
-            Err(TryLockError::Error(_)) => {
-                return Err(Wsl2Error::new(Wsl2ErrorCode::Internal, MSG_LOCK));
+                Err(TryLockError::Error(_)) => {
+                    return Err(Wsl2Error::new(Wsl2ErrorCode::Internal, MSG_LOCK));
+                }
             }
         }
     }
-}
 
-/// Windows: 削除の共有を外し（保持中に消させない）、reparse point を辿らずに開く。
-#[cfg(windows)]
-fn restrict_open(opts: &mut OpenOptions) {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    opts.share_mode(crate::sys::LOCK_FILE_SHARE)
-        .custom_flags(crate::sys::LOCK_FILE_FLAGS);
-}
+    /// Windows: 削除の共有を外し（保持中に消させない）、reparse point を辿らずに開く。
+    #[cfg(windows)]
+    fn restrict_open(opts: &mut OpenOptions) {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.share_mode(crate::sys::LOCK_FILE_SHARE)
+            .custom_flags(crate::sys::LOCK_FILE_FLAGS);
+    }
 
-/// 他 OS は試験のためだけに動く（起動役は Windows ホストでだけ使う）。
-#[cfg(not(windows))]
-fn restrict_open(_opts: &mut OpenOptions) {}
+    /// 他 OS は試験のためだけに動く（起動役は Windows ホストでだけ使う）。
+    #[cfg(not(windows))]
+    fn restrict_open(_opts: &mut OpenOptions) {}
+}
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+
+    use super::imp::*;
     use super::*;
+    use crate::instrument::WinOpKind;
+    use crate::wsl2::Wsl2ErrorCode;
 
     fn id(s: &str) -> OwnerId {
         OwnerId::parse(s).expect("owner id")
@@ -237,13 +261,18 @@ mod tests {
         let held = lock_owner_in(&root, &id("c1"), Duration::ZERO).expect("held");
         let dir = root.to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            tx.send(()).expect("signal");
-            lock_owner_in(&dir, &id("c1"), OWNER_LOCK_TIMEOUT).map(drop)
+        std::thread::spawn(move || {
+            let _ = tx.send(None);
+            let _ = tx.send(Some(
+                lock_owner_in(&dir, &id("c1"), OWNER_LOCK_TIMEOUT).map(drop),
+            ));
         });
-        rx.recv().expect("started");
+        // 待ちはどれも期限つき（待ち手自身も `OWNER_LOCK_TIMEOUT` で終わる）。
+        let limit = OWNER_LOCK_TIMEOUT * 2;
+        assert!(rx.recv_timeout(limit).expect("started").is_none());
         drop(held);
-        waiter.join().expect("join").expect("acquired after drop");
+        let got = rx.recv_timeout(limit).expect("waiter result");
+        got.expect("result").expect("acquired after drop");
     }
 
     #[test]

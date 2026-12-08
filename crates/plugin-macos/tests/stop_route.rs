@@ -16,13 +16,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use fandhe_container_guest_init::frame::ExitStatus;
 use fandhe_container_platform_macos::config::VmConfigSpec;
 use fandhe_container_platform_macos::error::{PlatformError, VmError, VmOp};
 use fandhe_container_platform_macos::vm::{ForceReason, ShutdownOutcome, VmState};
 use fandhe_container_plugin::{RuntimeRequest, RuntimeState};
 use fandhe_container_plugin_macos::adapter::{
-    BackendError, MacosBackend, MacosRuntimeAdapter, OpEvent, SHUTDOWN_BUDGET, StopAllSummary,
-    StopPoll, StopRequest, StopRoute,
+    BackendError, MacosBackend, MacosRuntimeAdapter, OpEvent, RelayReport, SHUTDOWN_BUDGET,
+    StopAllSummary, StopPoll, StopRequest, StopRoute,
 };
 use fandhe_container_plugin_macos::frame_loop::TypedRequestHandler;
 use typed::*;
@@ -138,6 +139,14 @@ impl MacosBackend for Backend {
             .timeouts
             .map_or(Duration::from_millis(100), |t| t.0)
     }
+
+    /// ゲストの CLI は常に終了コード 0 で答える。
+    fn relay(&self, _handle: &u32, _deadline: Duration, _argv: &[&[u8]]) -> RelayReport {
+        RelayReport {
+            outcome: Ok(ExitStatus::Code(0)),
+            elapsed: Duration::ZERO,
+        }
+    }
 }
 
 /// 排他作成した一時ディレクトリ。Drop で削除する。
@@ -147,7 +156,8 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let p = std::env::temp_dir().join(format!("fc-stop-route-{tag}-{}", std::process::id()));
         std::fs::create_dir(&p).expect("create test dir");
-        Self(p)
+        // 共有ルートは symlink を含まないパスを要求する（macOS の `/var` は symlink）。
+        Self(p.canonicalize().expect("canonical test dir"))
     }
 
     fn path(&self) -> &Path {
@@ -172,6 +182,7 @@ fn adapter(dir: &TempDir) -> (MacosRuntimeAdapter<Backend>, Backend, Events) {
     let sink = Rc::clone(&events);
     let a = MacosRuntimeAdapter::new(backend.clone())
         .with_guest_boot(dir.path().join("kernel"), dir.path().join("initrd"))
+        .with_shares(shares(dir.path()))
         .with_op_sink(move |e| sink.borrow_mut().push(e.clone()));
     (a, backend, events)
 }
@@ -191,8 +202,8 @@ fn last_line(events: &Events) -> String {
 }
 
 /// REPAIR-4・MAC-1・PLUG-1（#4769）: stop の `plugin.op` 行は、協調停止で止まれば `graceful`、強制停止に落ちれば
-/// `forced`、既に止まっていれば `already_stopped` を末尾の `stop_route` に出す。起動前の登録を外すだけの stop は
-/// `stop_route` を出さず、既存の項目と順序のまま。
+/// `forced`、既に止まっていれば `already_stopped` を末尾の `stop_route` に出す。create で VM を起動するため、
+/// start 前の stop も VM を止めて `stop_route` を出す（#2281）。
 #[test]
 fn repair4_mac1_plug1_4769_stop_op_event_carries_stop_route() {
     let dir = TempDir::new("op");
@@ -227,12 +238,16 @@ fn repair4_mac1_plug1_4769_stop_op_event_carries_stop_route() {
         );
     }
     handle_ok(&mut a, create("c", &b, None));
+    backend.0.borrow_mut().shutdown = Some(ShutdownOutcome::GuestStopped);
     handle_ok(&mut a, stop("c"));
     assert_eq!(
         last_line(&events),
-        "{\"event\":\"plugin.op\",\"op\":\"stop\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":4,\"err_total\":0}"
+        "{\"event\":\"plugin.op\",\"op\":\"stop\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":4,\"err_total\":0,\"stop_route\":\"graceful\"}"
     );
-    assert_eq!(events.borrow().last().expect("event").stop_route, None);
+    assert_eq!(
+        events.borrow().last().expect("event").stop_route,
+        Some(StopRoute::Graceful)
+    );
 }
 
 /// REPAIR-4・MAC-1・PLUG-1（#4769）: `stop_all` の `plugin.cleanup` 行は、既存の `stopped`・`remaining` の後に

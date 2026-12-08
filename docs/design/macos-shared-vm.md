@@ -13,8 +13,8 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 ## 現状（要約）
 
 - `Vm::launch` は 1 回で 1 VM を構成・起動する。virtiofs 共有は構成時に固定される（`MAX_VIRTIOFS_SHARES` = 8）
-- plugin-macos は 1 コンテナ = 1 VM で、状態はメモリだけに持つ。kill・delete・state は `UNIMPLEMENTED`。要求本体は `Vec<String>` の暫定ワイヤー契約
-- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継（`crates/guest-init/src/relay.rs`。下の「中継の約束」）と受け口（vsock の待ち受け・CID の判定・同時接続の上限・停止中の拒否。#2273）は実装済みで、guest-init が ready の前に待ち受ける。ホスト側の中継クライアント（plugin-macos の `relay_client`）は実装済みで、アダプタへの配線は #2281。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）を持ち、子は中継の CLI だけを作る。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
+- plugin-macos は 1 コンテナ = 1 VM で、状態はメモリだけに持つ。create・start はゲスト内 CLI へ中継する（#2281）。kill・delete・state は `UNIMPLEMENTED`。要求本体は型つきの `RuntimeRequest`（`Vec<String>` の暫定契約は #4691 で撤去済み）
+- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継（`crates/guest-init/src/relay.rs`。下の「中継の約束」）と受け口（vsock の待ち受け・CID の判定・同時接続の上限・停止中の拒否。#2273）は実装済みで、guest-init が ready の前に待ち受ける。ホスト側の中継クライアント（plugin-macos の `relay_client`）は実装済みで、アダプタの create・start へ配線した（stop・kill・delete・state は #2281 の後続）。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）を持ち、子は中継の CLI だけを作る。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
 - 詳細は [macos-vm-strategy.md](macos-vm-strategy.md) の「現状の事実」を参照
 
 ## 設計上の制約
@@ -84,7 +84,8 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 - symlink とハードリンク（#1374・#1877）の挙動は未確認。確認できるまで、共有ルート内の symlink は解決せず、bind のソースに含まれる symlink は拒否する
 - 上限: 1 コンテナあたりの bind mount 数（既存の `mounts[]` の上限に合わせる）、パス長（全体 4096 バイト・要素 255 バイト）
 - 後始末: delete でゲスト内の bind を外す（コンテナの mount namespace と一緒に消える）。共有ルートは VM の寿命のあいだ保つ
-- **実装の記録（#2280・MAC-4）**: 共有ルートは「ゲスト mount 指定のある virtiofs 共有」（`VirtiofsSharesSpec`。上限 `MAX_VIRTIOFS_SHARES`）とし、bind ソースの検証は `VirtiofsSharesSpec::resolve_bind_source`（`crates/platform-macos/src/virtiofs.rs`）に置いた。ルートの配下の判定は要素単位で大文字小文字を区別する（綴りの違うソースは拒否。fail-closed）。拒否は `config.bind_source_*` で、plugin-macos が `INVALID_ARGUMENT` に写す。共有ルートの既定値・plugin-macos の create への配線（#2281）・1 コンテナあたりの bind 数（core の `mounts[]` の上限）はこの実装の範囲外
+- **実装の記録（#2280・MAC-4）**: 共有ルートは「ゲスト mount 指定のある virtiofs 共有」（`VirtiofsSharesSpec`。上限 `MAX_VIRTIOFS_SHARES`）とし、bind ソースの検証は `VirtiofsSharesSpec::resolve_bind_source`（`crates/platform-macos/src/virtiofs.rs`）に置いた。ルートの配下の判定は要素単位で大文字小文字を区別する（綴りの違うソースは拒否。fail-closed）。拒否は `config.bind_source_*` で、plugin-macos が `INVALID_ARGUMENT` に写す。1 コンテナあたりの bind 数（core の `mounts[]` の上限）はこの実装の範囲外
+- **実装の記録（#2281・MAC-4）**: plugin-macos の create は bundle と bind ソースを `resolve_bind_source` で確かめ、ゲスト側のパスで bundle を渡す。共有ルートは既定値を持たず、`with_shares` で渡されなければ create を `FAILED_PRECONDITION` で断る（VM は作らない）。bind ソースを config の中でゲスト側のパスへ書き換えるのは後続
 - 採らなかった案: (B) は macOS の vsock と `VirtiofsIoClient` の具象トランスポートが未実装で TASK-191 の範囲で届かない。(C) は他コンテナを止め、既定方式の目的（起動レイテンシ）に反する。(D) は可否が未確認で推奨にしない（確認できたら上限 8 件の制約を外す改善として検討）
 - **判断事項**: MAC-1・MAC-3 が想定するデータパス（virtiofs を I/O 共有プロトコルへ接続する）と (A) の関係。推奨は「TASK-191 は (A) で届け、I/O 共有プロトコルの接続は MAC-1・MAC-3 の後続で (B) として重ねる」
 
@@ -144,7 +145,11 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   読み書きは毎回残り時間だけ待つ。stdout・stderr はそれぞれ 1 MiB（`MAX_OUTPUT`）まで受け、超えたら読むのをやめて失敗にする。
   引数の件数・符号化後の長さは借用のまま上限（`MAX_ARGS`・`MAX_PAYLOAD`）と照らし、通ってから複製する。
   計装はモジュール内で記録せず、どの終了経路でも結果と経過時間を持つ `RelayRun` を返し、記録は配線する呼び出し元が行う（REPAIR-4）。
-  アダプタへの配線（サブコマンドごとの期限を含む）は #2281 の後続の PR
+  アダプタへの配線（#2281）: create（VM の起動の後）と start を中継する。期限は操作ごとの予算 9 秒（`OP_BUDGET`）から
+  経過・接続 1 秒・応答の余裕 3 秒・後始末の分（create は VM の停止 2 秒）を引き、5 秒までに抑える。残らなければ中継せず
+  `TIMEOUT`。ゲストの終了コード 1〜10 は ERR-2 の語彙へ戻し、結果と経過時間は `plugin.op` の `relay`・`relay_us` に載せる。
+  ゲストの create が失敗したら VM を止める（止まらなければ起動失敗として登録を残す）。stop・kill・delete・state の中継と、
+  保持役が VM の寿命を持つ形は後続で、それまでは VM の寿命をアダプタが持つ（stop で VM を止める）
 - rootfs とイメージ: 推奨は、イメージとコンテナの rootfs をゲスト側の永続ディスク（virtio-blk のデータディスク）に置くこと。bundle をホストで作る経路（#1869 4.3 の (a)）では共有ルート経由でゲストへ渡す。MVP は「共有ルート経由の bundle」とし、ゲスト内の pull（VZ の NAT のネットワークと feature 追加が要る）は後続とする（判断事項）
 - 状態ファイル: ゲスト内の `/run/fandhe-container/<id>/state.json`（OCI-5 の (1)。上記の非特権ユーザーが書ける `/run` 配下の所有で用意する）。ホストに置くのは項目 1 の所属記録だけ
 - ログ: コンテナと supervisor のログはゲスト内に置く（SUP-7 の回転規則）。ホストの `logs` はゲスト内の CLI を中継して読む。hvc0 のコンソールログは guest-init の診断専用
@@ -203,7 +208,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 | 制御経路 | vsock | `wsl.exe` |
 | 共有 | VM 生成時に固定のルート（項目 2） | コンテナごとに準備と解除 |
 
-PLUG-1 の境界表の macOS の行は「plugin（常駐。保持役が持つ）＋ゲスト内の core」になる。plugin-macos の `ContainerRuntime` アダプタは、create = 「VM の確保（保持役）＋共有の検証＋ゲストへの中継」、start・stop・kill・delete・state = ゲストへの中継、に変わる。暫定の `Vec<String>` 契約は #1869 の W1（DTO・`PROTOCOL_VERSION` 2）へ置き換える前提とする。中継を実装するまでは `UNIMPLEMENTED` のまま返し、実装済みを装わない。
+PLUG-1 の境界表の macOS の行は「plugin（常駐。保持役が持つ）＋ゲスト内の core」になる。plugin-macos の `ContainerRuntime` アダプタは、create = 「VM の確保（保持役）＋共有の検証＋ゲストへの中継」、start・stop・kill・delete・state = ゲストへの中継、に変わる。暫定の `Vec<String>` 契約は #4691 で型つきの本体へ置き換えた。中継を実装していない操作は `UNIMPLEMENTED` のまま返し、実装済みを装わない。
 
 ## セキュリティ（OWASP の観点）
 

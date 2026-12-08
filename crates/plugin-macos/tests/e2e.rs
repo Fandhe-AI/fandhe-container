@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use std::collections::VecDeque;
 
+use fandhe_container_guest_init::frame::ExitStatus;
 use fandhe_container_platform_macos::config::VmConfigSpec;
 use fandhe_container_platform_macos::error::{PlatformError, VmError, VmOp};
 use fandhe_container_platform_macos::vm::VmState;
@@ -40,7 +41,8 @@ use fandhe_container_plugin::{
     RuntimeRequest, RuntimeResponse, RuntimeState, UdsListener, UdsStream, decode_message,
 };
 use fandhe_container_plugin_macos::adapter::{
-    BackendError, MacosBackend, MacosRuntimeAdapter, StopAllSummary, StopPoll, StopRequest,
+    BackendError, MacosBackend, MacosRuntimeAdapter, RelayReport, StopAllSummary, StopPoll,
+    StopRequest,
 };
 use fandhe_container_plugin_macos::frame_loop::{LoopExit, serve_typed_until};
 use typed::*;
@@ -68,7 +70,8 @@ impl TempDir {
             let p =
                 PathBuf::from("/tmp").join(format!("fc-e2e-{}-{nanos:x}-{n}", std::process::id()));
             match std::fs::DirBuilder::new().mode(0o700).create(&p) {
-                Ok(()) => return Self(p),
+                // 共有ルートは symlink を含まないパスを要求する（macOS の `/tmp` は symlink）。
+                Ok(()) => return Self(p.canonicalize().expect("canonical test dir")),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => panic!("create test dir: {e}"),
             }
@@ -181,6 +184,14 @@ impl MacosBackend for TestBackend {
             .pop_front()
             .unwrap_or(StopPoll::QueryFailed)
     }
+
+    /// ゲストの CLI は常に終了コード 0 で答える。
+    fn relay(&self, _handle: &u32, _deadline: Duration, _argv: &[&[u8]]) -> RelayReport {
+        RelayReport {
+            outcome: Ok(ExitStatus::Code(0)),
+            elapsed: Duration::ZERO,
+        }
+    }
 }
 
 /// 計測イベントの要点 `(op, error_code, ok_total, err_total)`。
@@ -226,6 +237,7 @@ impl E2e {
                 let sink = Arc::clone(&events);
                 let mut adapter = MacosRuntimeAdapter::new(backend)
                     .with_guest_boot(guest.join("kernel"), guest.join("initrd"))
+                    .with_shares(shares(&guest))
                     .with_op_sink(move |ev| {
                         sink.lock().expect("lock").push((
                             ev.op,
@@ -333,10 +345,10 @@ fn plug1_mac1_4691_typed_roundtrip_over_uds() {
     );
     assert_eq!(
         spec.effective_cmdline().expect("cmdline").as_str(),
-        "console=hvc0"
+        "console=hvc0 fandhe.virtiofs=b:/mnt/fandhe/b:ro"
     );
-    // ゲストが用意する種類（proc・tmpfs）はホストから共有しない。
-    assert!(spec.shares.shares().is_empty());
+    // 共有は bundle を置いたルートの 1 件だけ。ゲストが用意する種類（proc・tmpfs）は足さない。
+    assert_eq!(spec.shares.shares().len(), 1);
     assert_eq!(rec.stops, 1);
 }
 
@@ -428,7 +440,7 @@ fn task115_6_mac1_shutdown_flag_stops_running_vm() {
     assert_eq!(rec.lock().expect("lock").stops, 1);
 }
 
-/// MAC-1・SEC-4・PLUG-1（#4691）: 不正な bundle（bind を含む・`config.json` が無い・JSON でない）は plugin 側で
+/// MAC-1・SEC-4・PLUG-1（#4691・#2281）: 不正な bundle（共有の外の bind・`config.json` が無い・JSON でない）は plugin 側で
 /// 固定文言の Error フレームで断られ、入力値（パス）を反射せず、接続は維持され、バックエンドへは届かない。
 #[test]
 fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
@@ -444,13 +456,14 @@ fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
     let cases = [
         (
             &bind,
-            PluginErrorCode::Unimplemented,
-            "bind mounts are not supported on macOS yet",
+            PluginErrorCode::InvalidArgument,
+            "bind mount source is not under a shared directory",
         ),
         (
             &missing,
             PluginErrorCode::InvalidArgument,
-            "bundle config.json could not be read",
+            // 無いパスは共有ルートの配下と確かめられない。
+            "bundle is not under a shared directory",
         ),
         (
             &broken,
@@ -545,14 +558,14 @@ fn task115_6_plug1_error_frames_keep_connection() {
     );
 }
 
-/// MAC-1・REPAIR-3: VM が作られ得た起動失敗は `TIMEOUT` で報告し、停止を確認できない VM は成功扱いにせず remaining に数える。
+/// MAC-1・REPAIR-3: VM が作られ得た起動失敗は create の `TIMEOUT` で報告し、停止を確認できない VM は成功扱いにせず
+/// remaining に数える（VM は create で起動する。#2281）。
 #[test]
 fn task115_6_mac1_launch_failure_is_reported_and_counted_remaining() {
     let mut h = E2e::start();
     let b = h.plain("b1");
     h.record.lock().expect("lock").fail_launch = true;
-    expect_ok(h.call(1, create("c1", &b, None)), 1);
-    let (code, msg) = expect_err(h.call(2, start("c1")), 2);
+    let (code, msg) = expect_err(h.call(1, create("c1", &b, None)), 1);
     assert_eq!(
         (code, msg.as_str()),
         (PluginErrorCode::Timeout, "VM launch did not finish in time")
@@ -568,10 +581,7 @@ fn task115_6_mac1_launch_failure_is_reported_and_counted_remaining() {
             already_stopped: 0,
         }
     );
-    assert_eq!(
-        o.events,
-        vec![("create", None, 1, 0), ("start", Some("TIMEOUT"), 0, 1)]
-    );
+    assert_eq!(o.events, vec![("create", Some("TIMEOUT"), 0, 1)]);
     assert_eq!(rec.lock().expect("lock").stops, 0);
 }
 
@@ -604,8 +614,9 @@ mod real_vm {
     ///
     /// 実機前提のため `#[ignore]` で既定集合から分離している（CI 通過のための弱体化ではない）。
     /// ゲストのカーネルと initrd は固定の設置場所（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）に置く。bundle は
-    /// ゲスト側が用意する種類だけを持つ（bind は未対応で断られる。#4691）。署名対象は plugin バイナリ。
-    /// 手順は `docs/verification/real-machine-tests.md`。
+    /// ゲスト側が用意する種類だけを持つ。署名対象は plugin バイナリ。手順は `docs/verification/real-machine-tests.md`。
+    /// 実バイナリが共有ルートを受け取る口は未配線のため、それまでは create が `FAILED_PRECONDITION` で断られ
+    /// 失敗する（MAC-4・#2281 の後続）。
     #[test]
     #[ignore = "requires real macOS 13+ with Virtualization.framework, the plugin binary codesigned with com.apple.security.virtualization, and the guest kernel and initrd installed at /usr/local/libexec/fandhe-container/guest/{Image,initrd.img}; MAC-1 PLUG-1; see docs/verification/real-machine-tests.md"]
     fn task115_6_plug1_mac1_real_vm_boots_and_stops_via_plugin_binary() {

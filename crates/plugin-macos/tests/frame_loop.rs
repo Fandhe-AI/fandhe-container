@@ -303,10 +303,9 @@ fn task115_2_plug1_stalled_partial_frame_times_out() {
     assert!(err.starts_with("error: TIMEOUT: "), "{err}");
 }
 
-/// 3 OS 共通の検証経路（TASK-115.3・#387・#4691）: create は plugin 側で bundle を検証し、固定文言で断る。
-/// bind（未対応）・`config.json` なし、の順に確かめる。いずれも登録されず（start は NOT_FOUND）、接続は
-/// 続き、入力値（パス）を反射しない。固定の設置場所にゲストカーネルが無い場合は、ホストの状態に依らない
-/// よう adapter の単体試験（`with_guest_boot`）で確かめる。
+/// 3 OS 共通の検証経路（TASK-115.3・#387・#4691・#2281）: 実バイナリは共有ルートを持たないため、create は
+/// bundle の中身に依らず固定文言の `FAILED_PRECONDITION` で断る（VM を作らない）。登録されず（start は
+/// NOT_FOUND）、接続は続き、入力値（パス）を反射しない。共有つきの検証は adapter の単体試験で確かめる。
 #[test]
 fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
     let mut h = Harness::start();
@@ -322,13 +321,13 @@ fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
     let cases = [
         (
             &bind,
-            PluginErrorCode::Unimplemented,
-            "bind mounts are not supported on macOS yet",
+            PluginErrorCode::FailedPrecondition,
+            "no shared directories are configured for bundles",
         ),
         (
             &missing,
-            PluginErrorCode::InvalidArgument,
-            "bundle config.json could not be read",
+            PluginErrorCode::FailedPrecondition,
+            "no shared directories are configured for bundles",
         ),
     ];
     for (i, (b, code, msg)) in cases.into_iter().enumerate() {

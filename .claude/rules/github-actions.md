@@ -21,7 +21,7 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 | `ai-review.yml`（`ai-review-multi.yml` の review ジョブ） | self-hosted（provider ごとの専用 runner。ラベルは provider 名、local LLM は `llm`。呼び出し先 reusable の既定値） | 例外。資格情報を扱うため専用 runner を使う（非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider）。fork PR は reusable 側が fail-closed で拒否する。`preflight`・`post_feedback`・集約の `ai-review-gate` は `ubuntu-latest` |
 
 - **public リポジトリで self-hosted を使うと、fork PR 経由で任意コードが self-hosted 上で実行されるリスクがある**。新たに self-hosted を使うジョブを足さない。`pull_request_target` も使わない（fork からの secrets 露出を防ぐ）
-- 例外の範囲は ai-review の reusable workflow の review ジョブ（provider: codex・antigravity と、gate の外の local LLM）で、承認は codex が 2026-08-07、antigravity が 2026-12-05、local LLM が 2026-12-06（ユーザー承認済み）。適用条件・例外が及ばない範囲は `Fandhe-AI/actions` の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。provider の追加や例外の変更では、fork PR を拒否するガードが維持されていること（同 `ai-review/README.md`）を確認し、ユーザー判断を仰ぐ
+- 例外の範囲は ai-review の reusable workflow の review ジョブ（provider: codex・antigravity・local LLM）で、承認は codex が 2026-08-07、antigravity が 2026-12-05、local LLM が 2026-12-06（ユーザー承認済み）。適用条件・例外が及ばない範囲は `Fandhe-AI/actions` の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。provider の追加や例外の変更では、fork PR を拒否するガードが維持されていること（同 `ai-review/README.md`）を確認し、ユーザー判断を仰ぐ
 - runner の種別・ラベルや Actions 設定の変更はリポジトリ設定の変更でありオーナー作業
 
 ## 必須チェック（ruleset `main-protection`）と集約ジョブ
@@ -35,14 +35,16 @@ CI の構成・段階ゲート・3 OS 方針・実機前提テストの扱いは
 
 - ジョブ ID・`name:`・matrix の値を変えると check-run 名が変わる。**改名・追加・削除は ruleset の更新が必要**（リポジトリ設定のためオーナー作業）。旧名が必須のまま残ると新しい check-run が報告されず全 PR がマージ不能になり、新しいジョブが未登録だと implement-issue-tree の自動マージ前ゲート（PR 上の全 check-run が必須チェックに含まれること）で止まる
 - **ai-review の必須は集約ジョブ `ai-review / ai-review-gate`（integration_id 15368）1 本だけ**（オーナー決定 2026-12-06・12-07）。
-  provider ごとの `ai-review / codex / *`・`ai-review / antigravity / *` と gate の外の `ai-review / local-llm / *` は必須に入れない
-  （provider の追加・削除は `Fandhe-AI/actions` 側の変更だけで起き、列挙すると追随のたびに ruleset の PUT が要るため。gate は全 provider が通ったときだけ成功する）。
+  provider ごとの `ai-review / codex / *`・`ai-review / antigravity / *`・`ai-review / local-llm / *` は必須に入れない
+  （provider の追加・削除は `Fandhe-AI/actions` 側の変更だけで起き、列挙すると追随のたびに ruleset の PUT が要るため。gate は codex・antigravity が通ったうえで、local LLM が完走して P0/P1 を出していないときだけ成功する）。
   自動マージ前ゲートが求める「PR 上の全 check-run を必須に含める」ことの例外はこの provider 別だけで、implement-issue-tree の args `coveredChecks` で
   「gate が代表するチェック」として宣言し G0 の判定から外す（Fandhe-AI/agent-cli-skills#1126）。それ以外のジョブを `coveredChecks` で外さない
   - autoMerge で実行するときの宣言: `"externalChecks": []` と `"coveredChecks": [{"gate": {"app": "github-actions", "context": "ai-review / ai-review-gate"}, "covers": ["ai-review / codex / *", "ai-review / antigravity / *", "ai-review / local-llm / *"]}]`
   - 除外が効く条件: gate が必須に App ID 束縛で載り、HEAD で success し、PR が `.github` を変えていないとき。どれかを満たさなければ従来どおり辞退する（fail-closed）。
     宣言の無い実行と、`coveredChecks` を持たない版の implement-issue-tree でも止まる（スキルは `update-external.yml` の「エージェントスキルを最新に更新」PR で入る）
-  - 除外の根拠は人の判断: gate が `needs` で代表するのは codex・antigravity で、local LLM は gate の外の参考レビューのため結果をマージ条件にしない。
+  - 除外の根拠は人の判断: gate は codex・antigravity を `needs` で集約し、local LLM は `needs` に入れず gate のステップが同じ run の結果を最大 30 分ポーリングで読む（2026-12-08 オーナー決定）。
+    local LLM が最後まで完走して P0/P1 を出したときだけ gate を落とし、時間切れ・接続不可・未完了・失敗・取り消し・skipped・入力 `local-llm: false`・結果が読めない・codex と antigravity の終了後 30 分以内に結果が出ない場合は「未実施」として gate を通す
+    （30 分を過ぎて出た P0/P1 は止めない）。local LLM の `ai-review / local-llm / *` を required に足さず、`covers` から外さないのはこのため。
     gate の `needs` の中身は呼び出し先（`ai-review-multi.yml@latest`）の版で変わり G0 は検出できない。その変更は Fandhe-AI/actions 側のレビューと `multi-gate.test.mjs` で扱う
 - このため **新しいジョブ・ワークフローを増やさず、既存ジョブのステップとして足す**のが既定（`ci.yml` の各ステップのコメントにも同じ理由がある）。例外として、PR のクリティカルパスを縮めるために `platform-ci` の x86_64 の ubuntu の leg を同じジョブの matrix の要素として分けてよい（[ci](ci.md)「x86_64 の ubuntu の leg の分割」。従来の `platform-ci (ubuntu-latest)` の名前を残し、増えた leg の名前は main の run で一度成功してから ruleset に足す）。main への push と `workflow_dispatch` だけで出る matrix の要素（`platform-ci` の `macos-latest`・`windows-latest`・`ubuntu-24.04-arm`、`rust-ci` の `ubuntu-24.04-arm`）は PR の check-run を増やさないため、ruleset に登録しない
 - 例外: `main-red-notify.yml`（`workflow_run`）は check-run が既定ブランチの commit（main の push の head）に付き、PR の HEAD には付かないため、ruleset と自動マージ前ゲートに影響しない。品質ゲートではない通知のため必須チェックに登録しない

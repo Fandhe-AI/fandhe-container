@@ -70,6 +70,8 @@
 #![deny(unsafe_code)]
 
 pub mod cgroup;
+#[cfg(target_os = "linux")]
+pub mod child_table;
 pub mod cmdline;
 pub mod directive;
 pub mod frame;

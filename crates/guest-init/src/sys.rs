@@ -784,6 +784,14 @@ pub mod vsock {
                 svm_zero: [0; 3],
             }
         }
+
+        /// カーネルが書き込む先（family も 0）。書かれなかったことを family で見分けられる。
+        fn zeroed() -> Self {
+            Self {
+                svm_family: 0,
+                ..Self::new(0, 0)
+            }
+        }
     }
 
     /// 任意の CID・`port` で待ち受ける blocking の vsock listener（CLOEXEC）を開く。
@@ -814,7 +822,7 @@ pub mod vsock {
         if !SUPPORTED {
             return Err(io::Error::from_raw_os_error(ENOSYS));
         }
-        let mut sa = SockaddrVm::new(0, 0);
+        let mut sa = SockaddrVm::zeroed();
         let mut len = SOCKADDR_VM_LEN;
         // SAFETY: `sa` は初期化済みで padding の無い 16 バイトの書き込み先（どのバイト列も有効な値）、`len` は
         // その長さで、どちらも戻るまで生存する。カーネルは `len` を超えて書かない。`listener` は借用中で有効。
@@ -902,6 +910,18 @@ pub mod vsock {
             assert_eq!(SOCKADDR_VM_LEN, 16);
         }
 
+        /// `accept` の書き込み先は family も 0。カーネルが書かなければ family の検査（`EINVAL`）に当たる。
+        #[test]
+        fn mac4_2273_accept_buffer_starts_without_vsock_family() {
+            let sa = SockaddrVm::zeroed();
+            assert_eq!(
+                (sa.svm_family, sa.svm_reserved1, sa.svm_port, sa.svm_cid),
+                (0, 0, 0, 0)
+            );
+            assert_eq!((sa.svm_flags, sa.svm_zero), (0, [0; 3]));
+            assert_ne!(i32::from(sa.svm_family), AF_VSOCK);
+        }
+
         /// 自動割り当てのポートは syscall の前に拒否する（ホストが接続先を知れない）。
         #[test]
         fn mac4_2273_listen_rejects_port_any() {
@@ -933,7 +953,7 @@ pub mod vsock {
             // SAFETY: 所有中の fd に対する読み取りのみ。
             let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
             assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
-            let mut sa = SockaddrVm::new(0, 0);
+            let mut sa = SockaddrVm::zeroed();
             let mut len = SOCKADDR_VM_LEN;
             // SAFETY: `sa` は 16 バイトの書き込み先、`len` はその長さ。どちらも呼び出しが戻るまで生存する。
             let rc =

@@ -4,7 +4,8 @@
 //! pid は -1 固定・flags は 0 か `WNOHANG` の 2 値だけ。MAC-4・#2269）に使う。協調停止（MAC-4・#2270）の
 //! ためのシグナル受信（`sigprocmask`・`sigtimedwait`）・全プロセスへの終了要求（`kill(-1)`）・`sync`・
 //! `reboot(RB_POWER_OFF)`、cgroup v2 の mount とゲスト内 CLI の降格つき起動（[`spawn_dropped`]。MAC-4・CORE-3・#4658）
-//! も持つ。ホストを巻き込む `kill(-1)`・`reboot` は PID 1 以外では syscall を呼ばない。公開するのは用途別の安全な関数
+//! と、ゲスト内 CLI の中継の vsock の待ち受け（[`vsock`]。MAC-4・#2273）も持つ。
+//! ホストを巻き込む `kill(-1)`・`reboot` は PID 1 以外では syscall を呼ばない。公開するのは用途別の安全な関数
 //! （virtiofs・proc・sysfs・devtmpfs）だけで、任意の flags / data は型の上で渡せない（`MS_BIND`・
 //! `MS_MOVE`・`MS_REMOUNT` を呼び出し側が組めない。REPAIR-2）。`unsafe fn` は外へ出さない。`extern "C"` 宣言は自前（外部クレートを使わない）。`libc` との機械照合
 //! （#1318・#2076）は試験専用モジュール `libc_abi` が const 評価で行い、固定値テストも併用する。
@@ -227,7 +228,8 @@ fn single_element(name: &str) -> io::Result<CString> {
 
 fn wrap_fd(rc: i32) -> io::Result<OwnedFd> {
     if rc >= 0 {
-        // SAFETY: `rc` は直前の成功した `openat` が返した fd で、他に所有者がいない。
+        // SAFETY: `rc` は直前に成功した fd を返す syscall（`openat`・`socket`・`accept4`）の戻り値で、
+        // 他に所有者がいない。
         Ok(unsafe { OwnedFd::from_raw_fd(rc) })
     } else {
         // 直後に errno を取る（間に libc 呼び出しを挟まない）。
@@ -718,6 +720,265 @@ fn check(rc: i32) -> io::Result<()> {
     }
 }
 
+/// ゲスト内 CLI の中継の vsock の待ち受け（`socket`・`bind`・`listen`・`accept4`。MAC-4・#2273）。
+///
+/// 接続元の判定（ホストの CID だけを受けるか）は呼び出し元が [`accept`](vsock::accept) の返す CID で行う。
+/// 本番の呼び出し元（PID 1 の中継）は後続の PR で入るため、今は試験だけが使う（下の `expect`）。
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "PID 1 への配線（#2273 の後続の PR）で使われたら外す"
+    )
+)]
+pub mod vsock {
+    use super::{EINVAL, ENOSYS, O_CLOEXEC, SUPPORTED, check, wrap_fd};
+    use std::io;
+    use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+
+    /// vsock（`linux/socket.h`・`linux/net.h`・`asm-generic/fcntl.h`。x86_64・aarch64 で同値）。
+    const AF_VSOCK: i32 = 40;
+    const SOCK_STREAM: i32 = 1;
+    const SOCK_CLOEXEC: i32 = O_CLOEXEC;
+    /// 任意の CID で受ける（`VMADDR_CID_ANY`。`linux/vm_sockets.h`）。
+    const VMADDR_CID_ANY: u32 = u32::MAX;
+    /// 空きポートの自動割り当て（`VMADDR_PORT_ANY`）。ホストが知るべき固定ポートで待つため受けない。
+    const VMADDR_PORT_ANY: u32 = u32::MAX;
+    /// `svm_family` に入れる `AF_VSOCK`（`sa_family_t` は u16）。
+    const AF_VSOCK_FAMILY: u16 = 40;
+    const _: () = assert!(AF_VSOCK_FAMILY as i32 == AF_VSOCK);
+
+    unsafe extern "C" {
+        // SAFETY（宣言そのものの妥当性）: `int socket(int, int, int)`・`int listen(int, int)`。
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+        // SAFETY（宣言そのものの妥当性）: `int bind(int, const struct sockaddr *, socklen_t)`・
+        // `int accept4(int, struct sockaddr *, socklen_t *, int)`。アドレスは `sockaddr_vm` に限って渡す。
+        fn bind(fd: i32, addr: *const SockaddrVm, addrlen: u32) -> i32;
+        fn accept4(fd: i32, addr: *mut SockaddrVm, addrlen: *mut u32, flags: i32) -> i32;
+    }
+
+    /// `struct sockaddr_vm`（`linux/vm_sockets.h`）と同じレイアウト。
+    #[repr(C)]
+    struct SockaddrVm {
+        svm_family: u16,
+        svm_reserved1: u16,
+        svm_port: u32,
+        svm_cid: u32,
+        svm_flags: u8,
+        svm_zero: [u8; 3],
+    }
+
+    const _: () = assert!(core::mem::size_of::<SockaddrVm>() == 16);
+    /// `socklen_t` に渡す長さ（上の assert により 16）。
+    const SOCKADDR_VM_LEN: u32 = core::mem::size_of::<SockaddrVm>() as u32;
+
+    impl SockaddrVm {
+        fn new(cid: u32, port: u32) -> Self {
+            Self {
+                svm_family: AF_VSOCK_FAMILY,
+                svm_reserved1: 0,
+                svm_port: port,
+                svm_cid: cid,
+                svm_flags: 0,
+                svm_zero: [0; 3],
+            }
+        }
+    }
+
+    /// 任意の CID・`port` で待ち受ける blocking の vsock listener（CLOEXEC）を開く。
+    /// - エラー: `port` が `VMADDR_PORT_ANY` なら syscall を呼ばずに `EINVAL`。他は `socket`・`bind`・
+    ///   `listen` の errno（vsock の無いカーネルでは `EAFNOSUPPORT`）。失敗時に開いた fd は閉じる
+    pub fn listen_any_cid(port: u32, backlog: i32) -> io::Result<OwnedFd> {
+        if !SUPPORTED {
+            return Err(io::Error::from_raw_os_error(ENOSYS));
+        }
+        if port == VMADDR_PORT_ANY {
+            return Err(io::Error::from_raw_os_error(EINVAL));
+        }
+        // SAFETY: 整数引数のみの syscall。成功時の fd は `wrap_fd` が所有へ移す。
+        let fd = wrap_fd(unsafe { socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0) })?;
+        let sa = SockaddrVm::new(VMADDR_CID_ANY, port);
+        // SAFETY: `sa` は有効な 16 バイトの `sockaddr_vm` で、長さに `SOCKADDR_VM_LEN` を渡す。カーネルは読むだけ。
+        check(unsafe { bind(fd.as_raw_fd(), &raw const sa, SOCKADDR_VM_LEN) })?;
+        // SAFETY: 整数引数のみの syscall。`fd` は所有中で有効。
+        check(unsafe { listen(fd.as_raw_fd(), backlog) })?;
+        Ok(fd)
+    }
+
+    /// 接続を 1 件受け、接続の fd（CLOEXEC）と接続元の CID を返す。
+    /// - 前提: 接続元の CID の判定は呼び出し元が行う（この関数は CID を選ばない）
+    /// - エラー: `accept4` の errno（`EINTR` も再試行せずに返す）。返ったアドレスが `sockaddr_vm` の長さ未満か
+    ///   family が vsock でなければ、受けた接続を閉じて `EINVAL`
+    pub fn accept(listener: BorrowedFd<'_>) -> io::Result<(OwnedFd, u32)> {
+        if !SUPPORTED {
+            return Err(io::Error::from_raw_os_error(ENOSYS));
+        }
+        let mut sa = SockaddrVm::new(0, 0);
+        let mut len = SOCKADDR_VM_LEN;
+        // SAFETY: `sa` は初期化済みで padding の無い 16 バイトの書き込み先（どのバイト列も有効な値）、`len` は
+        // その長さで、どちらも戻るまで生存する。カーネルは `len` を超えて書かない。`listener` は借用中で有効。
+        let rc = unsafe {
+            accept4(
+                listener.as_raw_fd(),
+                &raw mut sa,
+                &raw mut len,
+                SOCK_CLOEXEC,
+            )
+        };
+        let fd = wrap_fd(rc)?;
+        if len < SOCKADDR_VM_LEN || i32::from(sa.svm_family) != AF_VSOCK {
+            return Err(io::Error::from_raw_os_error(EINVAL));
+        }
+        Ok((fd, sa.svm_cid))
+    }
+
+    /// `libc` との照合（親の `libc_abi` と同じ方式・同じ対象ターゲット）。`sockaddr_vm` は `libc` の旧ヘッダ形
+    /// （`svm_zero: [u8; 4]`）と比べ、自前の `svm_flags`(1) + `svm_zero`(3) が同じ末尾 4 バイトを占めることを見る。
+    #[cfg(all(
+        test,
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_pointer_width = "64"
+    ))]
+    mod libc_abi {
+        use super::*;
+
+        const _: () = {
+            use core::mem::{align_of, offset_of, size_of};
+            assert!(AF_VSOCK == libc::AF_VSOCK);
+            assert!(SOCK_STREAM == libc::SOCK_STREAM);
+            assert!(SOCK_CLOEXEC == libc::SOCK_CLOEXEC);
+            assert!(VMADDR_CID_ANY == libc::VMADDR_CID_ANY);
+            assert!(VMADDR_PORT_ANY == libc::VMADDR_PORT_ANY);
+            assert!(size_of::<SockaddrVm>() == size_of::<libc::sockaddr_vm>());
+            assert!(align_of::<SockaddrVm>() == align_of::<libc::sockaddr_vm>());
+            assert!(
+                offset_of!(SockaddrVm, svm_family) == offset_of!(libc::sockaddr_vm, svm_family)
+            );
+            assert!(
+                offset_of!(SockaddrVm, svm_reserved1)
+                    == offset_of!(libc::sockaddr_vm, svm_reserved1)
+            );
+            assert!(offset_of!(SockaddrVm, svm_port) == offset_of!(libc::sockaddr_vm, svm_port));
+            assert!(offset_of!(SockaddrVm, svm_cid) == offset_of!(libc::sockaddr_vm, svm_cid));
+            assert!(offset_of!(SockaddrVm, svm_flags) == offset_of!(libc::sockaddr_vm, svm_zero));
+        };
+        const _: libc::sa_family_t = AF_VSOCK_FAMILY;
+        type SocketFn = unsafe extern "C" fn(libc::c_int, libc::c_int, libc::c_int) -> libc::c_int;
+        const _: SocketFn = socket;
+        const _: SocketFn = libc::socket;
+        type ListenFn = unsafe extern "C" fn(libc::c_int, libc::c_int) -> libc::c_int;
+        const _: ListenFn = listen;
+        const _: ListenFn = libc::listen;
+        // アドレスは自前が `SockaddrVm`、`libc` が `sockaddr` で名前が違うため、型は個数・幅だけを照合する。
+        type BindFn =
+            unsafe extern "C" fn(libc::c_int, *const SockaddrVm, libc::socklen_t) -> libc::c_int;
+        const _: BindFn = bind;
+        type Accept4Fn = unsafe extern "C" fn(
+            libc::c_int,
+            *mut SockaddrVm,
+            *mut libc::socklen_t,
+            libc::c_int,
+        ) -> libc::c_int;
+        const _: Accept4Fn = accept4;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::fd::AsFd as _;
+        use std::time::Duration;
+
+        /// EOF を待つ上限（相手が閉じていれば即座に戻る。閉じ忘れなら期限切れで失敗にする。REPAIR-5）。
+        const EOF_WITHIN: Duration = Duration::from_secs(5);
+
+        #[test]
+        fn mac4_2273_vsock_constants() {
+            assert_eq!(AF_VSOCK, 40);
+            assert_eq!(SOCK_STREAM, 1);
+            assert_eq!(SOCK_CLOEXEC, 0o2000000);
+            assert_eq!(VMADDR_CID_ANY, 0xffff_ffff);
+            assert_eq!(VMADDR_PORT_ANY, 0xffff_ffff);
+            assert_eq!(SOCKADDR_VM_LEN, 16);
+        }
+
+        /// 自動割り当てのポートは syscall の前に拒否する（ホストが接続先を知れない）。
+        #[test]
+        fn mac4_2273_listen_rejects_port_any() {
+            let e = listen_any_cid(VMADDR_PORT_ANY, 1).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(EINVAL));
+        }
+
+        /// vsock の socket を作れる環境では、要求どおりの family・CID・ポートで待ち、fd は CLOEXEC。
+        /// 作れない環境（vsock の無いカーネル・コンテナの seccomp）では、同じ errno で失敗することだけを見る。
+        #[test]
+        fn mac4_2273_listen_binds_requested_port_or_reports_unsupported() {
+            // SAFETY: 整数引数のみの syscall。成功時の fd は直後に所有へ移す。
+            let probe = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+            let unavailable = (probe < 0).then(|| io::Error::last_os_error().raw_os_error());
+            if probe >= 0 {
+                // SAFETY: 直前に成功した `socket` の fd で、他に所有者がいない。
+                drop(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(probe) });
+            }
+            // 同時に走る別の試験プロセスと衝突しにくいよう pid からポートを決める。
+            let port = 0x4000_0000 | std::process::id();
+            let fd = match (listen_any_cid(port, 4), unavailable) {
+                (Ok(fd), None) => fd,
+                (Err(e), Some(want)) => {
+                    assert_eq!(e.raw_os_error(), want, "{e}");
+                    return;
+                }
+                (got, want) => panic!("probe errno {want:?}, listen {:?}", got.map(drop)),
+            };
+            // SAFETY: 所有中の fd に対する読み取りのみ。
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+            let mut sa = SockaddrVm::new(0, 0);
+            let mut len = SOCKADDR_VM_LEN;
+            // SAFETY: `sa` は 16 バイトの書き込み先、`len` はその長さ。どちらも呼び出しが戻るまで生存する。
+            let rc =
+                unsafe { libc::getsockname(fd.as_raw_fd(), (&raw mut sa).cast(), &raw mut len) };
+            assert_eq!(rc, 0);
+            assert_eq!(len, SOCKADDR_VM_LEN);
+            assert_eq!(sa.svm_family, AF_VSOCK_FAMILY);
+            assert_eq!(sa.svm_port, port);
+            assert_eq!(sa.svm_cid, VMADDR_CID_ANY);
+        }
+
+        /// socket でない fd では `accept4` の errno（`ENOTSOCK`）をそのまま返す。
+        #[test]
+        fn mac4_2273_accept_on_non_socket_returns_enotsock() {
+            let f = std::fs::File::open("/dev/null").unwrap();
+            let e = accept(f.as_fd()).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK));
+        }
+
+        /// 受けた接続が vsock でなければ `EINVAL` で、受けた fd は閉じている（相手が EOF を読む）。
+        /// UNIX（名前なし。返る長さが 2 で長さの検査に当たる）と TCP（長さ 16 で family の検査に当たる）の 2 通り。
+        #[test]
+        fn mac4_2273_accept_rejects_non_vsock_peer_and_closes_it() {
+            let dir = crate::test_root::test_root("fandhe-guest-init", "guest-init-vsock-accept");
+            let unix = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+            let unix_client = std::os::unix::net::UnixStream::connect(dir.join("s")).unwrap();
+            unix_client.set_read_timeout(Some(EOF_WITHIN)).unwrap();
+            let e = accept(unix.as_fd()).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(EINVAL));
+            assert_eof(unix_client);
+
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let tcp_client = std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+            tcp_client.set_read_timeout(Some(EOF_WITHIN)).unwrap();
+            let e = accept(tcp.as_fd()).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(EINVAL));
+            assert_eof(tcp_client);
+        }
+
+        fn assert_eof(mut s: impl io::Read) {
+            let mut buf = [0u8; 1];
+            assert_eq!(s.read(&mut buf).unwrap(), 0);
+        }
+    }
+}
 /// 自前の FFI 宣言・定数と `libc`（dev-dependencies のみ）のコンパイル時照合（#2076・#1318・MVM-4・REPAIR-12。
 /// 方式は docs/design/ffi-libc-check.md）。食い違えば const 評価（E0080）か型不一致（E0308）で
 /// ビルドが落ちる。評価されるターゲット: x86_64-unknown-linux-gnu（ネイティブ）、

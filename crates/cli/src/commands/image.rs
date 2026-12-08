@@ -875,7 +875,10 @@ pub(super) fn run_system(
     args: &SystemArgs,
     stdout: &mut dyn Write,
 ) -> CliExit {
-    let SystemArgs::Df(a) = args;
+    let a = match args {
+        SystemArgs::Df(a) => a,
+        SystemArgs::StateRoot => return run_state_root(global, stdout),
+    };
     let image_root = match image_root_for(global, a.image_root.as_ref()) {
         Ok(r) => r,
         Err(e) => return e,
@@ -891,6 +894,36 @@ pub(super) fn run_system(
             Err(e) => e,
         }
     })
+}
+
+/// 実効の状態ルートを表せないときの固定文言（パスは載せない。ERR-1）。
+const MSG_STATE_ROOT_NOT_ONE_LINE: &str = "state root is not representable as one UTF-8 line";
+
+/// `system state-root`: `--root` の省略・明示から決まる実効の状態ルートを stdout へ 1 行で書く（#5283・CLI-1・OCI-5）。
+///
+/// - 出力: `StateRoot::resolve` の結果のパスと改行だけ。ホストの起動役が所有者キーに使う
+/// - 揃える範囲: 省略と、同じパスの明示（末尾・重複の `/` を含む）。symlink は辿らず、別綴りは別の答えになる
+/// - エラー: 解決の失敗は core の code のまま（macOS・Windows ホストの省略は 5）。UTF-8 でない・制御文字を含むパスは 5
+/// - 状態ルートを作らず、ファイルシステムにも触れない
+fn run_state_root(global: &GlobalArgs, stdout: &mut dyn Write) -> CliExit {
+    let root = match fandhe_container_core::state_store::StateRoot::resolve(global.root.clone()) {
+        Ok(r) => r,
+        Err(e) => return CliExit::Error(CliError::from(e)),
+    };
+    let Some(line) = root
+        .path()
+        .to_str()
+        .filter(|s| !s.chars().any(char::is_control))
+    else {
+        return CliExit::Error(CliError::new(
+            ErrorCode::FailedPrecondition,
+            MSG_STATE_ROOT_NOT_ONE_LINE,
+        ));
+    };
+    match writeln!(stdout, "{line}") {
+        Ok(()) => CliExit::Success,
+        Err(_) => CliExit::failed(ErrorCode::Internal),
+    }
 }
 
 #[cfg(test)]

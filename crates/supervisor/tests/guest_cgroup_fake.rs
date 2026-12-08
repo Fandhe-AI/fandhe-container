@@ -21,6 +21,8 @@ const ROOT_ENV: &str = "FANDHE_CONTAINER_TEST_CGROUP_ROOT";
 const SELF_ENV: &str = "FANDHE_CONTAINER_TEST_CGROUP_SELF";
 /// 内側の実行の目印（値は状態ルート）。
 const INNER_ENV: &str = "FANDHE_CONTAINER_TEST_GUEST_INNER_ROOT";
+/// 内側で supervisor を探す CLI のパス（省略時は supervisor の実バイナリの隣）。
+const INNER_EXE_ENV: &str = "FANDHE_CONTAINER_TEST_GUEST_INNER_EXE";
 /// 子を待つ上限（REPAIR-5）。
 const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 const SUPERVISOR: &str = env!("CARGO_BIN_EXE_fandhe-container-supervisor");
@@ -59,6 +61,45 @@ fn mac4_core3_guest_start_outside_guest_cli_cgroup_is_rejected_on_fake_tree() {
     fs::remove_dir_all(&base).unwrap();
 }
 
+/// MAC-4・CORE-3: 公開の入口で spawn 自体が失敗したら、回収の文言を足さず元の code と message を返す。
+/// 実行ビットの無い supervisor を置き、`resolve_beside` を通したうえで `execve` を `EACCES` で失敗させる。
+#[test]
+fn mac4_5265_guest_spawn_failure_keeps_the_original_error_on_fake_tree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!("fandhe-guest-spawn-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let cg = base.join("cg");
+    fs::create_dir_all(cg.join("fandhe/containers")).unwrap();
+    fs::create_dir_all(cg.join("fandhe/cli")).unwrap();
+    let state = base.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let bin = base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let supervisor = bin.join("fandhe-container-supervisor");
+    fs::write(&supervisor, b"").unwrap();
+    fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = wait(
+        inner_command(&cg, "/fandhe/cli", &state).env(INNER_EXE_ENV, bin.join("fandhe-container")),
+    );
+    assert_eq!(
+        (out.status.code(), result_line(&out)),
+        (
+            Some(0),
+            Some(format!(
+                "result code={:?} message=failed to spawn the supervisor: permission denied",
+                ErrorCode::Internal
+            ))
+        ),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    fs::remove_dir_all(&base).unwrap();
+}
+
 /// 内側: `INNER_ENV` があるときだけ、`start_guest_with_options` の結果を 1 行で出す（外側が照合する）。
 #[test]
 fn inner_guest_start() {
@@ -66,7 +107,9 @@ fn inner_guest_start() {
         return;
     };
     let id = ContainerId::new(ID).unwrap();
-    let r = GuestSupervisorLaunch::resolve_beside(Path::new(SUPERVISOR)).and_then(|launch| {
+    let exe =
+        std::env::var_os(INNER_EXE_ENV).map_or_else(|| PathBuf::from(SUPERVISOR), PathBuf::from);
+    let r = GuestSupervisorLaunch::resolve_beside(&exe).and_then(|launch| {
         let (r, child) = start_guest_with_options(
             &launch,
             Path::new(&root),
@@ -111,18 +154,21 @@ fn mac4_core3_supervisor_rejects_malformed_guest_cgroup() {
 }
 
 fn run_inner(cg: &Path, self_cgroup: &str, state: &PathBuf) -> Output {
-    wait(
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "inner_guest_start",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(ROOT_ENV, cg)
-            .env(SELF_ENV, self_cgroup)
-            .env(INNER_ENV, state),
-    )
+    wait(&mut inner_command(cg, self_cgroup, state))
+}
+
+fn inner_command(cg: &Path, self_cgroup: &str, state: &PathBuf) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "inner_guest_start",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(ROOT_ENV, cg)
+    .env(SELF_ENV, self_cgroup)
+    .env(INNER_ENV, state);
+    cmd
 }
 
 /// 期限つきで待つ（REPAIR-5。出力は小さく pipe は詰まらない）。

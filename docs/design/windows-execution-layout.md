@@ -68,6 +68,12 @@ Windows で core・CLI・supervisor を WSL2 ゲストの中で動かし、Windo
 
 - 対応づけるのは、サブコマンドごとに「パスを取る」と決めた引数だけにする。表で持つ（例: `create --bundle`）。ほかの引数は手を加えずに渡し、Windows のパスらしく見えても推測で変換しない
 - `--root`: 状態はゲスト内に置く（OCI-5 の (4)）ので、`--root` はゲストの絶対パス（`/` で始まる）だけを受け、ドライブレターのパスは `INVALID_ARGUMENT` で拒否する
+- 実効の状態ルートの問い合わせ（#5283・CLI-1）: ゲスト内 CLI の `[--root <dir>] system state-root` が `StateRoot::resolve` の結果を stdout へ 1 行（パスと改行だけ）で答える
+  - `--root` の省略と、同じ実効ルートの明示（末尾・重複の `/`・`.` の違いを含む）は同じ答えになる。起動役が共有の所有者キーをこの答えで決めると、省略と明示で鍵が揃う（起動役側の接続は #5275）
+  - symlink は辿らない。別の綴りで同じ実体を指す `--root` は別の答えになり、共有が残る側に倒れる（本節で受け入れ済み）
+  - UTF-8 でない・制御文字を含むパスは `FAILED_PRECONDITION`（5）で、パスは載せない
+  - 既定（`$XDG_RUNTIME_DIR` 配下）も明示と同じ綴りに正規化し、`..` を含む `XDG_RUNTIME_DIR` は `FAILED_PRECONDITION`（5）にする
+  - 読み手の契約: stdout はちょうど 1 個の `\n` で終わる UTF-8。読み手は末尾の `\n` を 1 つだけ外し、それ以外の形は拒否する
 - 検証
   - 既存の `HostDir::parse` を土台にする（ドライブレターつきの絶対パスだけ・UNC やデバイスパスやドライブ直下は拒否・260 文字以内）
   - 加える検証: `..`・`.` の要素、予約名（CON・PRN・AUX・NUL・COM1〜9・LPT1〜9。拡張子つきも含む）、末尾の空白とドット、ADS（`:`）、制御文字
@@ -113,6 +119,7 @@ Ctrl+C
 - 届かない場合の代替: 起動役が別の `wsl.exe --exec` でゲスト内の cli に停止要求を送る（入口は実装 issue で決める）
 - 猶予を過ぎたら、起動役は Job Object で `wsl.exe` の子孫を終了させ、ERR-2 の終了コードを返す。ゲスト側のプロセスが残るかどうかは未確認
 - 実装（#4680）: 猶予は 10 秒（`INTERRUPT_GRACE`）。受信後の期限は「気づいた時点 + 猶予」と元の期限の早い方で、過ぎたら `TIMEOUT`（7）。受け口は `crates/plugin-windows/src/sys.rs`
+- Windows 版の cli（補助の親）も CTRL_C と CTRL_BREAK を受けて終了せず、補助の終了を待ってその終了コードを返す。受け口は `crates/cli/src/sys/windows.rs` の自前宣言で、`windows-sys` を cli へ足さない（#5249・ERR-2）
 - 承認事項: `windows-sys` の feature に `Win32_System_Console` を足す必要がある（依存の更新。[dependency-policy](../../.claude/rules/dependency-policy.md)）。#4680 で追加済み（D8）
 
 導入・更新

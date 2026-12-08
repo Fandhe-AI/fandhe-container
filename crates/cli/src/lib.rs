@@ -60,6 +60,34 @@ pub(crate) mod sys;
 #[cfg(target_os = "linux")]
 pub(crate) mod user_scope;
 
+/// コンソールの制御イベントの試験の入口（WIN-1・ERR-2・#5249。feature `signal-test-support` の Windows だけ）。
+#[cfg(all(windows, feature = "signal-test-support"))]
+pub mod console_ctrl_test {
+    /// 本番と同じ受け口を足す。
+    pub fn install() -> std::io::Result<()> {
+        crate::sys::add_console_ctrl_handler()
+    }
+
+    /// 受け口の受信状態。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ConsoleCtrlState {
+        /// Ctrl+C・Ctrl+Break を受けたか。
+        pub received: bool,
+    }
+
+    /// 受け口の受信状態を返す。
+    pub fn state() -> ConsoleCtrlState {
+        ConsoleCtrlState {
+            received: crate::sys::console_ctrl_received(),
+        }
+    }
+
+    /// 同じコンソールのプロセスグループ `group` へ Ctrl+Break を送る。
+    pub fn send_ctrl_break(group: u32) -> std::io::Result<()> {
+        crate::sys::send_ctrl_break(group)
+    }
+}
+
 // 単体試験の一時領域の親を tmpfiles の flock 走査から守る共有部品（#3141・CORE-5・REPAIR-12）。
 // 利用者が Linux 限定のため Linux の試験ビルドだけで取り込む。試験専用で製品・rlib に影響しない。
 #[cfg(all(test, target_os = "linux"))]

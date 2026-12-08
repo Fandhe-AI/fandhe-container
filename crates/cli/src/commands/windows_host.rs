@@ -11,7 +11,8 @@
 //! - 補助が無い・起動できないときは `FAILED_PRECONDITION`（5）の固定文言で、パスは載せない（ERR-1）
 //! - `setup` はホストの前提（WSL2 の導入など）の手順を示すため、中継せず cli がその場で出す（CLI-2）
 //! - サブコマンドが無い・不明な起動は中継せず `INVALID_ARGUMENT`（2）にする（補助の有無で終了コードを変えない）
-//! - Ctrl+C の扱いは補助側（#4680）で、cli 側は既定のまま
+//! - Ctrl+C・Ctrl+Break は補助（#4680）が扱う。cli は受けても終わらず、補助の終了を待ってその終了コードを返す
+//!   （ERR-2・#5249）。登録に失敗したら補助を起動せず `INTERNAL`
 //! - 終了待ちは [`RELAY_DEADLINE`] まで。過ぎたら補助を止めて `TIMEOUT`（7）
 //!
 //! 中継の判定と起動は OS に依らない std だけで書き、Windows 以外でも試験する（本番で呼ぶのは Windows だけ）。
@@ -39,6 +40,7 @@ pub(super) const MSG_HELPER_ABNORMAL: &str =
     "windows host helper ended without an exit code in 0..=255";
 pub(super) const MSG_HELPER_TIMEOUT: &str =
     "windows host helper did not finish before the deadline";
+pub(super) const MSG_CTRL_HANDLER: &str = "console control handler could not be installed";
 
 /// 補助の終了を待つ上限（REPAIR-5）。
 ///
@@ -68,7 +70,9 @@ pub(super) fn runs_on_host(args: &[OsString]) -> bool {
 /// 本番の入口: 自分の実行ファイルの隣の補助へ中継する。
 #[cfg(windows)]
 pub(super) fn relay(args: &[OsString]) -> CliExit {
+    // 補助より先に cli が Ctrl+C で終わらないよう、起動前に受け口を足す（ERR-2・#5249）。
     relay_recorded(
+        crate::sys::add_console_ctrl_handler,
         std::env::current_exe().ok().as_deref(),
         args,
         RELAY_DEADLINE,
@@ -76,8 +80,11 @@ pub(super) fn relay(args: &[OsString]) -> CliExit {
     )
 }
 
-/// [`relay_from`] を計測つきで行い、`op_log` へ既存の計測の出力（`export_ops`）で追記する。
+/// `install`（受け口の登録）と [`relay_from`] を計測つきで行い、`op_log` へ `export_ops` で追記する。
+///
+/// 登録に失敗したら補助を起動せず `INTERNAL` を返し、失敗として数える（REPAIR-4）。
 pub(super) fn relay_recorded(
+    install: impl FnOnce() -> std::io::Result<()>,
     exe: Option<&Path>,
     args: &[OsString],
     deadline: Duration,
@@ -85,7 +92,10 @@ pub(super) fn relay_recorded(
 ) -> CliExit {
     let started = Instant::now();
     let recorder = OpRecorder::new();
-    let exit = relay_from(exe, args, deadline);
+    let exit = match install() {
+        Ok(()) => relay_from(exe, args, deadline),
+        Err(_) => CliExit::Error(CliError::new(ErrorCode::Internal, MSG_CTRL_HANDLER)),
+    };
     super::list_logs::record_op(&recorder, RELAY_OP, exit.exit_code() == 0, started);
     super::create_start::export_ops(&recorder, op_log);
     exit
@@ -353,6 +363,7 @@ mod tests {
         let log = tmp.join("ops.jsonl");
         let exe = tmp.join("fandhe-container.exe");
         let exit = relay_recorded(
+            || Ok(()),
             Some(&exe),
             &os(&["list"]),
             RELAY_DEADLINE,
@@ -362,6 +373,7 @@ mod tests {
         std::os::unix::fs::symlink("/bin/sh", tmp.join(HELPER_FILE_NAME)).expect("symlink");
         for (script, want) in [("exit 0", 0), ("exit 42", 42)] {
             let exit = relay_recorded(
+                || Ok(()),
                 Some(&exe),
                 &os(&["-c", script]),
                 RELAY_DEADLINE,
@@ -380,6 +392,38 @@ mod tests {
             assert!(lines[2 * i].starts_with(&prefix), "{text}");
             assert_eq!(lines[2 * i + 1], meta, "{text}");
         }
+    }
+
+    /// REPAIR-4・ERR-2・#5249: 受け口の登録に失敗しても、補助を起動せず `INTERNAL` で失敗 1 件を追記する。
+    #[test]
+    fn repair4_5249_ctrl_handler_failure_records_op_stats() {
+        let tmp = tmp("ctrl-fail");
+        let log = tmp.join("ops.jsonl");
+        let exit = relay_recorded(
+            || Err(std::io::Error::other("injected")),
+            Some(&tmp.join("fandhe-container.exe")),
+            &os(&["list"]),
+            RELAY_DEADLINE,
+            Some(log.as_os_str()),
+        );
+        assert_eq!(exit.exit_code(), 1);
+        assert_eq!(
+            stderr_line(&exit),
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INTERNAL\",\"message\":\"console control handler could not be installed\"}\n"
+        );
+        let text = std::fs::read_to_string(&log).expect("op log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[0].starts_with(
+                "{\"event\":\"op_stats\",\"op\":\"windows_host_relay\",\"success\":0,\"failure\":1,\"count\":1,\"min_us\":"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            lines[1], "{\"event\":\"op_stats_meta\",\"ops\":1,\"dropped_records\":0}",
+            "{text}"
+        );
     }
 
     /// WIN-1・ERR-1・#4675: 起動できない補助（実行権限なし）は `FAILED_PRECONDITION`（5）と固定文言。

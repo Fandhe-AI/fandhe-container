@@ -7,7 +7,8 @@
 //! - runner: `--relay-runner` で `exec_in_guest_with_program` と `finish` を、`--host-runner` で
 //!   起動役の main と同じ `run` を偽 `wsl.exe` へ向けて通し、その終了コードで終わる。
 //!   共有の準備・解除・回収は呼ばれた順に `share-log` へ書くだけ（本体の試験は platform-windows の wsl2_mount）
-//!   割り込みの場面は Ctrl+C の受け口を登録し、中継の開始から 200ms 後に印を立てる（実際のイベントは #4688）
+//!   割り込みの場面は Ctrl+C の受け口を登録し、中継の開始から 200ms 後に印を立て、立てたことを
+//!   偽 `wsl.exe` のディレクトリの `raised` ファイルで知らせる（実際のイベントは #4688）
 //! - driver: 上の 2 つを子プロセスで起動して具体値で照合する
 //!
 //! 本物の `wsl.exe` は使わない（実機の確認は #4688）。
@@ -40,6 +41,8 @@ mod reap;
 const MARKER: &str = "fake-wsl-called";
 /// 割り込みの場面で、中継の開始から印を立てるまでの時間。
 const RAISE_AFTER: Duration = Duration::from_millis(200);
+/// 割り込みの印を立てた後に runner が作るファイル（偽 `wsl.exe` の `exit-after-raise` が待つ）。
+const RAISED: &str = "raised";
 #[cfg(windows)]
 const READY: &str = "hold-ready";
 #[cfg(windows)]
@@ -156,6 +159,17 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
             let code = fs::read_to_string(dir.join("state-exit")).unwrap_or_default();
             ExitCode::from(code.parse::<u8>().unwrap_or(3))
         }
+        // 印が立ってから終わる。印の前に終わって割り込みの後の場面を素通りしないため。
+        ["exit-after-raise", n] => {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !dir.join(RAISED).exists() {
+                if Instant::now() >= until {
+                    return ExitCode::from(106);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ExitCode::from(n.parse::<u8>().expect("exit code"))
+        }
         ["sleep"] => {
             // 孫は回収しない（Job の回収を観測するため、偽 wsl.exe ごと止められる前提）。
             let _holder = spawn_holder(exe, dir);
@@ -258,9 +272,12 @@ fn runner(args: &[OsString]) -> ExitCode {
         Some(ms) => {
             // 本番と同じ受け口を登録し、子の実行中に印を立てる（ハンドラの呼び出しの代わり）。
             install_interrupt_relay().expect("install interrupt relay");
-            std::thread::spawn(|| {
+            let raised = Path::new(fake).parent().expect("fake dir").join(RAISED);
+            let _ = fs::remove_file(&raised);
+            std::thread::spawn(move || {
                 std::thread::sleep(RAISE_AFTER);
                 INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                fs::write(&raised, b"1").expect("raised");
             });
             let grace = Duration::from_millis(ms.parse().expect("grace ms"));
             Some(RelayInterrupt::new(&INTERRUPTED, grace))
@@ -624,14 +641,19 @@ fn driver() {
         "elapsed {:?}",
         r.elapsed
     );
-    // 猶予の内に終われば、ゲストの終了コードをそのまま返す。
+    // 猶予の内に終われば、ゲストの終了コードをそのまま返す。ゲストは印が立ってから終わる。
     let r = run_child(
-        &mut runner_cmd_grace(&fake, "max", "10000", &["exit", "3"]),
+        &mut runner_cmd_grace(&fake, "max", "10000", &["exit-after-raise", "3"]),
         &root,
         "interrupt-exit3",
         "",
     );
     assert_eq!((r.code, strip_op_line(&r.stderr, "success")), (Some(3), ""));
+    assert!(
+        r.elapsed >= RAISE_AFTER && r.elapsed < Duration::from_secs(8),
+        "elapsed {:?}",
+        r.elapsed
+    );
     println!("relay: interrupt grace and reclamation ok");
 
     // NUL・空白・引用符・非 ASCII・空は wsl.exe を起動せずに INVALID_ARGUMENT（2）。

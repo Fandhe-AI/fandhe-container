@@ -5,7 +5,7 @@
 //! （`ContainerId`・`CreateRequest`・`StateRoot`）に委ねる（検査の二重実装を避ける。SEC-1）。
 //! 構文は runc 互換: `fandhe-container [--root <dir>] create [--image-root <dir> --image <sha256:digest|name[:tag]> [--unpack]] --bundle <dir> <id>` / `... start [--audit-policy <best-effort|strict>] <id>` / `... stop [--signal <名前|番号>] <id>` / `... kill <id> [<signal>]` / `... inspect <id>` / `... state <id>` / `... delete [--force] [--image-root <dir>] <id>` / `... list` / `... logs [--follow] [--tail <N>] [--stream <stdout|stderr>] [--escape] <id>`。
 //! `exec`（SUP-6・#2626）は `... exec [--env KEY=VALUE]... [--timeout <秒>] <id> <path> [<arg>...]`（オプションは `<id>` の前だけ）。
-//! イメージ管理（#2221）は `image ls [--image-root <dir>]` / `image rm [--force] [--image-root <dir>] <ref>` / `image tag [--image-root <dir>] <source> <target>` / `image prune [--image-root <dir>]`（#2384）/ `system df [--image-root <dir>]`（`--image-root` は任意の絶対パス。省略時の既定は `image_root` module）。
+//! イメージ管理（#2221）は `image ls [--image-root <dir>]` / `image rm [--force] [--image-root <dir>] <ref>` / `image tag [--image-root <dir>] <source> <target>` / `image prune [--image-root <dir>]`（#2384）/ `system df [--image-root <dir>]` / `system state-root`（`--image-root` は任意の絶対パス。省略時の既定は `image_root` module）。
 //! ユーザー定義ネットワーク（#3066・NET-6）は `network create <name>` / `network rm <name>` / `network ls`（オプションなし）。
 //! プロジェクト起動（#4638・STACK-8）は `up --file <toml> --image-root <abs> [--project-name <n>] [--profile <p>]... [<service>...]`。
 //! 解析失敗の理由は呼び出し元で固定文言に落とし、引数値を出力へ埋め込まない（インジェクション回避）。
@@ -297,6 +297,8 @@ pub(super) struct ImageRmArgs {
 pub(super) enum SystemArgs {
     /// `system df [--image-root <dir>]`。
     Df(SystemDfArgs),
+    /// `system state-root`（実効の状態ルートを 1 行で答える。オプションなし。#5283・CLI-1）。
+    StateRoot,
 }
 
 /// `system df` の引数。
@@ -944,10 +946,16 @@ pub(super) fn parse_network(args: Vec<OsString>) -> Result<NetworkArgs, UsageErr
     }
 }
 
-/// `system df [--image-root <dir>]` を解析する。
+/// `system df [--image-root <dir>]` / `system state-root` を解析する。
 pub(super) fn parse_system(args: Vec<OsString>) -> Result<SystemArgs, UsageError> {
     let mut it = args.into_iter();
     let sub = it.next().ok_or(UsageError)?;
+    if sub == "state-root" {
+        return match it.next() {
+            None => Ok(SystemArgs::StateRoot),
+            Some(_) => Err(UsageError),
+        };
+    }
     if sub != "df" {
         return Err(UsageError);
     }
@@ -2064,6 +2072,9 @@ mod tests {
             v(&[]),
             v(&["bogus"]),
             v(&["df", "--image-root", &r, "extra"]),
+            v(&["state-root", "extra"]),
+            v(&["state-root", "--image-root", &r]),
+            v(&["State-Root"]),
         ] {
             assert_eq!(parse_system(bad.clone()), Err(UsageError), "{bad:?}");
         }
@@ -2080,6 +2091,7 @@ mod tests {
             parse_system(v(&["df"])),
             Ok(SystemArgs::Df(SystemDfArgs { image_root: None }))
         );
+        assert_eq!(parse_system(v(&["state-root"])), Ok(SystemArgs::StateRoot));
         assert_eq!(
             parse_image(v(&["rm", "x"])),
             Ok(ImageArgs::Rm(ImageRmArgs {

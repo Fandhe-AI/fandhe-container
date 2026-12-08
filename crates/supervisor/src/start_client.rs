@@ -897,6 +897,7 @@ const GUEST_SCOPE_KEPT_RUNNING: &str = "guest container scope kept: supervisor h
 /// 起動が失敗したら、supervisor が `wait` 内に終わったときだけ `reclaim` を呼ぶ（MAC-4・CORE-3）。
 ///
 /// - 成功: 何もしない（supervisor は CLI より長く生きる）
+/// - spawn 自体の失敗（`child` が `None`）: supervisor は無いので回収も文言の追加もしない
 /// - 期限内に終わらない: 回収しない（遅れて配置を記録しうるため）。スコープが残ったことを元の失敗へ足す
 /// - `reclaim` の失敗（期限切れ・rmdir の失敗）: その固定文言を元の失敗へ足す。`code` は元の失敗のまま
 fn reclaim_after_failed_guest_start(
@@ -908,7 +909,10 @@ fn reclaim_after_failed_guest_start(
     let Err(e) = result else {
         return (result, child);
     };
-    let kept = if child.as_mut().is_some_and(|c| exited_within(c, wait)) {
+    let Some(c) = child.as_mut() else {
+        return (Err(e), None);
+    };
+    let kept = if exited_within(c, wait) {
         reclaim().err()
     } else {
         Some(GUEST_SCOPE_KEPT_RUNNING.to_owned())
@@ -1356,6 +1360,31 @@ mod tests {
         assert_eq!(rootful.code(), ErrorCode::PermissionDenied);
         let ok = GuestSupervisorLaunch::resolve_with(&exe, rootless, || true).expect("guest");
         assert_eq!(ok.supervisor, dir.0.join(SUPERVISOR_FILE_NAME));
+    }
+
+    /// MAC-4・CORE-3: spawn 自体の失敗では回収せず、元のエラーをそのまま返す。
+    #[test]
+    fn mac4_5265_spawn_failure_keeps_the_original_error() {
+        let mut called = false;
+        let (r, c) = reclaim_after_failed_guest_start(
+            Err(start_error(
+                ErrorCode::Internal,
+                "failed to spawn supervisor",
+            )),
+            None,
+            Duration::from_secs(1),
+            || {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(c.is_none());
+        assert!(!called);
+        let e = r.expect_err("spawn failure");
+        assert_eq!(
+            (e.code(), e.message()),
+            (ErrorCode::Internal, "failed to spawn supervisor")
+        );
     }
 
     /// MAC-4・CORE-3: 失敗した起動は supervisor の終了後にスコープを回収し、成功では回収しない。回収の失敗と、

@@ -50,18 +50,24 @@ type OnExit = Box<dyn FnOnce(ChildStatus) + Send>;
 /// 入出力スレッドの本体（戻り値は断る理由）。
 type Pump = Box<dyn FnOnce(&Ctx) -> Option<RejectReason> + Send>;
 
-/// 中継が起動した CLI の表（pid → 子と終了の受け手）。
-///
-/// lock の決まり: 子の回収（`waitpid`・`try_wait`）と表からの削除は 1 つの lock の中で行い、SIGKILL は lock の
-/// 中で表にいる（未回収の）子にだけ送る。回収から削除までの間に pid が再利用されて、別のプロセスへ SIGKILL が
-/// 届くことはない（PID 1 は root なので他のコンテナや supervisor を止めうる。SEC-1）。
+/// [`ChildTable::spawn`] が返す起動ごとの番号（使い回さない）。
+#[derive(Debug, PartialEq, Eq)]
+pub struct ChildId(u64);
+
+type Entries = (u64, HashMap<u64, (Child, OnExit)>);
+
+/// 中継が起動した CLI の表（番号 → 子と終了の受け手）。PID 1 は root なので、止める相手を誤ると他のコンテナや
+/// supervisor を止めうる（SEC-1）。不変条件:
+/// - 項目が表にある間、その子は未回収で、PID は使い回されない
+/// - 回収（`waitpid`・`try_wait`）と表からの削除は同じ lock の中で行う
+/// - 止める相手は番号で引き、番号は使い回さない（回収後に同じ PID の別の子が入っても届かない）
 #[derive(Default)]
 pub struct ChildTable {
-    inner: Mutex<HashMap<u32, (Child, OnExit)>>,
+    inner: Mutex<Entries>,
 }
 
 impl ChildTable {
-    /// `spawner` で起動して表へ入れ、pid を返す。lock の中で起動するので、回収側が表に入る前の子を取りこぼさない。
+    /// `spawner` で起動して表へ入れ、番号を返す。lock の中で起動するので、回収側が表に入る前の子を取りこぼさない。
     /// - 前提: 回収ループは `waitpid` を [`ChildTable::reap_with`] で呼ぶ（std の `spawn` は exec の失敗時に自分で
     ///   子を wait するため、その間に `waitpid(-1)` が回収すると std が panic する）
     pub fn spawn(
@@ -69,12 +75,13 @@ impl ChildTable {
         cmd: Command,
         spawner: impl FnOnce(Command) -> io::Result<Child>,
         on_exit: OnExit,
-    ) -> io::Result<u32> {
+    ) -> io::Result<ChildId> {
         let mut t = self.lock();
         let child = spawner(cmd)?;
-        let pid = child.id();
-        t.insert(pid, (child, on_exit));
-        Ok(pid)
+        let id = t.0;
+        t.0 += 1;
+        t.1.insert(id, (child, on_exit));
+        Ok(ChildId(id))
     }
 
     /// 回収ループの `waitpid(-1)` 1 回（`wait`）を表の lock の中で呼び、回収した子が表にあれば消して終了を渡す。
@@ -85,10 +92,12 @@ impl ChildTable {
         let r = wait();
         let done = match r {
             WaitResult::Reaped { pid, status } if !matches!(status, ChildStatus::Other(_)) => {
-                u32::try_from(pid)
+                // ponytail: 走査（表は同時接続の上限で小さい）。
+                let key = u32::try_from(pid)
                     .ok()
-                    .and_then(|pid| t.remove(&pid))
-                    .map(|(_, f)| (f, status))
+                    .and_then(|pid| t.1.iter().find(|(_, (c, _))| c.id() == pid))
+                    .map(|(k, _)| *k);
+                key.and_then(|k| t.1.remove(&k)).map(|(_, f)| (f, status))
             }
             _ => None,
         };
@@ -104,17 +113,17 @@ impl ChildTable {
     /// - 前提: 回収ループ（`waitpid(-1)`）と併用しない。先に回収されると `try_wait` が失敗し、終了を取りこぼす
     pub fn reap_own(&self) -> usize {
         let mut t = self.lock();
-        let ready: Vec<(u32, ChildStatus)> = t
-            .iter_mut()
-            .filter_map(|(pid, (c, _))| match c.try_wait() {
-                Ok(Some(s)) => Some((*pid, from_std(s))),
-                _ => None,
-            })
-            .filter(|(_, s)| !matches!(s, ChildStatus::Other(_)))
-            .collect();
+        let ready: Vec<(u64, ChildStatus)> =
+            t.1.iter_mut()
+                .filter_map(|(id, (c, _))| match c.try_wait() {
+                    Ok(Some(s)) => Some((*id, from_std(s))),
+                    _ => None,
+                })
+                .filter(|(_, s)| !matches!(s, ChildStatus::Other(_)))
+                .collect();
         let done: Vec<_> = ready
             .into_iter()
-            .filter_map(|(pid, s)| t.remove(&pid).map(|(_, f)| (f, s)))
+            .filter_map(|(id, s)| t.1.remove(&id).map(|(_, f)| (f, s)))
             .collect();
         drop(t);
         let n = done.len();
@@ -124,15 +133,15 @@ impl ChildTable {
         n
     }
 
-    /// まだ表にある（回収されていない）子へ SIGKILL を送り、送ったかを返す。
-    fn kill(&self, pid: u32) -> bool {
-        match self.lock().get_mut(&pid) {
+    /// その番号の子がまだ表にある（回収されていない）ときだけ SIGKILL を送り、送ったかを返す。
+    pub fn kill(&self, id: &ChildId) -> bool {
+        match self.lock().1.get_mut(&id.0) {
             Some((c, _)) => c.kill().is_ok(),
             None => false,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<u32, (Child, OnExit)>> {
+    fn lock(&self) -> MutexGuard<'_, Entries> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -147,7 +156,7 @@ fn from_std(s: std::process::ExitStatus) -> ChildStatus {
 
 /// 中継の設定。
 pub struct Relay {
-    /// CLI の実行ファイル（固定の絶対パス）。
+    /// CLI の実行ファイル（固定の絶対パス。相対パスは `Spawn` で断る）。
     pub cli: PathBuf,
     /// `Args` を受けるまでの待ち。
     pub args_wait: Duration,
@@ -221,6 +230,9 @@ impl Relay {
         spawner: impl FnOnce(Command) -> io::Result<Child>,
     ) -> Result<Outcome, RejectReason> {
         let spawn_err = |_| RejectReason::Spawn;
+        if !self.cli.is_absolute() {
+            return Err(RejectReason::Spawn);
+        }
         let (in_ours, in_cli) = UnixStream::pair().map_err(spawn_err)?;
         let (out_ours, out_cli) = UnixStream::pair().map_err(spawn_err)?;
         let (err_ours, err_cli) = UnixStream::pair().map_err(spawn_err)?;
@@ -238,7 +250,7 @@ impl Relay {
         let on_exit: OnExit = Box::new(move |s| {
             let _ = on_exit.send(Event::Exited(s));
         });
-        let pid = table.spawn(cmd, spawner, on_exit).map_err(spawn_err)?;
+        let id = table.spawn(cmd, spawner, on_exit).map_err(spawn_err)?;
 
         let ours = [in_ours, out_ours, err_ours].map(Arc::new);
         let stop = Arc::new(AtomicBool::new(false));
@@ -258,7 +270,7 @@ impl Relay {
 
         // 止める（約束 2）。
         if result.is_err() {
-            table.kill(pid);
+            table.kill(&id);
         }
         stop.store(true, Ordering::SeqCst);
         for s in &ours {
@@ -569,14 +581,17 @@ fn read_reason(e: ReadError) -> Option<RejectReason> {
 mod tests {
     use super::*;
 
-    fn record(table: &ChildTable, script: &str) -> (u32, Receiver<ChildStatus>) {
+    /// 起動して番号・pid・終了の受け口を返す。
+    fn record(table: &ChildTable, script: &str) -> (ChildId, i32, Receiver<ChildStatus>) {
         let (tx, rx) = mpsc::channel();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script]);
         let on_exit: OnExit = Box::new(move |s| {
             let _ = tx.send(s);
         });
-        (table.spawn(cmd, |mut c| c.spawn(), on_exit).unwrap(), rx)
+        let id = table.spawn(cmd, |mut c| c.spawn(), on_exit).unwrap();
+        let pid = table.lock().1.get(&id.0).unwrap().0.id();
+        (id, i32::try_from(pid).unwrap(), rx)
     }
 
     fn reap_until(table: &ChildTable, n: usize) {
@@ -592,68 +607,88 @@ mod tests {
     #[test]
     fn mac4_2273_reap_own_reports_own_children() {
         let t = ChildTable::default();
-        let (_, a) = record(&t, "true");
-        let (_, b) = record(&t, "exit 3");
-        let (_, c) = record(&t, "kill -9 $$");
+        let (_, _, a) = record(&t, "true");
+        let (_, _, b) = record(&t, "exit 3");
+        let (_, _, c) = record(&t, "kill -9 $$");
         reap_until(&t, 3);
         assert_eq!(a.try_recv(), Ok(ChildStatus::Exited(0)));
         assert_eq!(b.try_recv(), Ok(ChildStatus::Exited(3)));
         assert_eq!(c.try_recv(), Ok(ChildStatus::Signaled(9)));
-        assert!(t.lock().is_empty());
+        assert!(t.lock().1.is_empty());
     }
 
     #[test]
     fn mac4_2273_reap_with_ignores_unknown_and_non_exit() {
         let t = ChildTable::default();
-        let (pid, rx) = record(&t, "sleep 30");
-        let pid_i = i32::try_from(pid).unwrap();
+        let (id, pid, rx) = record(&t, "sleep 30");
         let unknown = WaitResult::Reaped {
-            pid: pid_i + 1_000_000,
+            pid: pid + 1_000_000,
             status: ChildStatus::Exited(0),
         };
         assert_eq!(t.reap_with(|| unknown), unknown);
         let stopped = WaitResult::Reaped {
-            pid: pid_i,
+            pid,
             status: ChildStatus::Other(0x7f),
         };
         assert_eq!(t.reap_with(|| stopped), stopped);
         assert!(rx.try_recv().is_err());
-        assert!(t.kill(pid));
+        assert!(t.kill(&id));
         reap_until(&t, 1);
         assert_eq!(rx.try_recv(), Ok(ChildStatus::Signaled(9)));
     }
 
-    /// 回収（`wait`）は表の lock の中で走り、同時に来た kill は削除の後に動いて、回収済みの子へ送らない
-    /// （回収から削除までの間に pid が再利用されると、別のプロセスへ SIGKILL が届くため。SEC-1）。
+    /// 回収（`wait`）は表の lock の中で走り、同時に来た kill は削除の後に動いて、回収済みの子へ送らない（SEC-1）。
     #[test]
     fn mac4_2273_reap_with_kill_skips_reaped_child() {
         let t = Arc::new(ChildTable::default());
-        let (pid, rx) = record(&t, "exit 7");
-        let pid_i = i32::try_from(pid).unwrap();
+        let (id, pid, rx) = record(&t, "exit 7");
         let mut killer = None;
         let r = t.reap_with(|| {
             // 回収の間は lock を持っている。
             assert!(t.inner.try_lock().is_err());
-            let t2 = t.clone();
-            killer = Some(thread::spawn(move || t2.kill(pid)));
+            let (t2, id2) = (t.clone(), ChildId(id.0));
+            killer = Some(thread::spawn(move || t2.kill(&id2)));
             WaitResult::Reaped {
-                pid: pid_i,
+                pid,
                 status: ChildStatus::Exited(7),
             }
         });
         assert_eq!(
             r,
             WaitResult::Reaped {
-                pid: pid_i,
+                pid,
                 status: ChildStatus::Exited(7)
             }
         );
         assert_eq!(rx.try_recv(), Ok(ChildStatus::Exited(7)));
         assert!(
             !killer.unwrap().join().unwrap(),
-            "kill was sent to a reaped pid"
+            "kill was sent to a reaped child"
         );
-        assert!(!t.kill(pid));
-        assert!(t.lock().is_empty());
+        assert!(!t.kill(&id));
+        assert!(t.lock().1.is_empty());
+    }
+
+    /// 止める相手は番号で引く: A を回収した後に起動した B へ、A の番号の kill は届かない（PID が使い回されても。
+    /// SEC-1）。
+    #[test]
+    fn mac4_2273_kill_by_stale_id_skips_later_child() {
+        let t = ChildTable::default();
+        let (a, a_pid, a_rx) = record(&t, "exit 0");
+        let _ = t.reap_with(|| WaitResult::Reaped {
+            pid: a_pid,
+            status: ChildStatus::Exited(0),
+        });
+        assert_eq!(a_rx.try_recv(), Ok(ChildStatus::Exited(0)));
+        let (b, _, b_rx) = record(&t, "sleep 30");
+        assert_ne!(a, b);
+        assert!(
+            !t.kill(&a),
+            "kill by a reaped child's id reached another child"
+        );
+        assert!(b_rx.try_recv().is_err());
+        assert!(t.kill(&b));
+        reap_until(&t, 1);
+        assert_eq!(b_rx.try_recv(), Ok(ChildStatus::Signaled(9)));
     }
 }

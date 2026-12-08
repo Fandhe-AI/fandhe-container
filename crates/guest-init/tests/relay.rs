@@ -339,6 +339,16 @@ fn mac4_2273_spawn_failure_is_spawn() {
     assert_eq!(join(j).result, Err(RejectReason::Spawn));
 }
 
+/// CLI は絶対パスに限る。相対パス（`PATH`・作業ディレクトリで解決されうる）は起動せず `Spawn` で断る（#5292）。
+#[test]
+fn mac4_2273_relative_cli_is_spawn() {
+    let (mut h, j) = start(Relay::new(PathBuf::from("sh")));
+    send(&mut h, &args(10_000, "true"));
+    send(&mut h, &Frame::StdinEof);
+    assert_eq!(collect(&mut h).last, Frame::Reject(RejectReason::Spawn));
+    assert_eq!(join(j).result, Err(RejectReason::Spawn));
+}
+
 #[test]
 fn mac4_2273_unexpected_frame_while_running() {
     let (mut h, j) = start(relay());

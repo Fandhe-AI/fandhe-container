@@ -98,6 +98,10 @@ pub enum InitOp {
     SpawnCli,
     /// ゲスト内 CLI の 1 回の中継（`relay`。[`ReportLine::relay_op`]）。
     Relay,
+    /// 中継の vsock の待ち受けの開始。
+    RelayListen,
+    /// 中継の受け口の 1 回の accept（失敗と断った接続だけを書く。`ReportLine::relay_refused`）。
+    RelayAccept,
 }
 
 impl InitOp {
@@ -106,6 +110,8 @@ impl InitOp {
             Self::CgroupDelegate => "cgroup-delegate",
             Self::SpawnCli => "spawn-cli",
             Self::Relay => "relay",
+            Self::RelayListen => "relay-listen",
+            Self::RelayAccept => "relay-accept",
         }
     }
 }
@@ -223,6 +229,17 @@ impl ReportLine {
         };
         let fields = format!("{result} replied={replied} stuck={stuck}");
         Self::op_line(InitOp::Relay, &fields, elapsed)
+    }
+
+    /// 受け口が断った接続の行（`op=relay-accept result=refused reason=<理由> cid=<接続元>`。REPAIR-4）。
+    #[cfg(target_os = "linux")]
+    pub fn relay_refused(
+        reason: crate::relay::Refuse,
+        cid: u32,
+        elapsed: std::time::Duration,
+    ) -> Self {
+        let fields = format!("result=refused reason={} cid={cid}", reason.as_str());
+        Self::op_line(InitOp::RelayAccept, &fields, elapsed)
     }
 
     /// `elapsed_us` は u64 で頭打ちにする。
@@ -425,6 +442,40 @@ mod tests {
         assert!(!err.as_str().starts_with(REPORT_PREFIX));
         let max = ReportLine::init_op(InitOp::SpawnCli, Err(Errno::EIO), std::time::Duration::MAX);
         assert!(max.as_str().ends_with(&format!("elapsed_us={}", u64::MAX)));
+        assert!(max.as_str().len() <= MAX_REPORT_LINE_BYTES);
+    }
+
+    /// MAC-4・REPAIR-4・#2273: 受け口の行（待ち受け・accept の失敗・断った接続）は固定の形。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mac4_2273_relay_accept_lines_are_exact() {
+        use crate::relay::Refuse;
+        let us = std::time::Duration::from_micros;
+        let listen = ReportLine::init_op(InitOp::RelayListen, Err(Errno::new(97)), us(5));
+        assert_eq!(
+            listen.as_str(),
+            "fandhe-guest: init op=relay-listen result=error errno=97 elapsed_us=5"
+        );
+        let accept = ReportLine::init_op(InitOp::RelayAccept, Err(Errno::new(24)), us(0));
+        assert_eq!(
+            accept.as_str(),
+            "fandhe-guest: init op=relay-accept result=error errno=24 elapsed_us=0"
+        );
+        let want = [
+            (Refuse::Stopping, "stopping"),
+            (Refuse::Busy, "busy"),
+            (Refuse::PeerCid, "peer-cid"),
+            (Refuse::Thread, "thread"),
+        ];
+        for (r, s) in want {
+            assert_eq!(
+                ReportLine::relay_refused(r, 3, us(8)).as_str(),
+                format!(
+                    "fandhe-guest: init op=relay-accept result=refused reason={s} cid=3 elapsed_us=8"
+                )
+            );
+        }
+        let max = ReportLine::relay_refused(Refuse::PeerCid, u32::MAX, std::time::Duration::MAX);
         assert!(max.as_str().len() <= MAX_REPORT_LINE_BYTES);
     }
 

@@ -11,14 +11,20 @@
 //! ready の後の回収ループが `sigtimedwait` で子の終了と停止要求を受ける。停止要求で回収ループが戻ると
 //! `shutdown::run`（全プロセスの停止 → `sync` → `reboot(RB_POWER_OFF)`）へ進む。power button の監視
 //! スレッド（[`start_power_button_watchers`]）は VZ の `requestStop` が届けるキー入力を `SIGPWR` に変える。
+//!
+//! ゲスト内 CLI の中継（MAC-4・CLI-1・#2273）: ready の前に vsock の受け口（[`start_relay_listener`]）を開く。
+//! 中継が起動した子は子の表に入り、回収ループ・停止の手順の回収は表を通す（`TableWaiter`）。停止の手順の前に
+//! 受け口を止める（[`Gate::stop`]）。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::child_table::{ChildTable, TableWaiter};
 use crate::cmdline::{MAX_CMDLINE_BYTES, read_bounded};
 use crate::directive::{Access, Directive, GUEST_MOUNT_BASE, MountPoint};
 use crate::link_probe::{RO_MOUNT, RW_MOUNT, link_plan, run_virtiofs_link};
@@ -30,6 +36,7 @@ use crate::reap::{
     ChildWaiter, Event, MAX_REAP_BATCH, WaitResult, decode_wait_status, drain, reap_forever,
     reap_until_stop,
 };
+use crate::relay::{Gate, Relay};
 use crate::report::{Errno, InitOp, InitStage, ReportLine};
 use crate::shutdown::{self, ShutdownOps, Signal, SignalOutcome};
 use crate::sys;
@@ -258,7 +265,7 @@ impl ShutdownOps for LinuxShutdownOps<'_> {
     }
 
     fn reap(&mut self) {
-        let _ = drain(&mut LinuxWaiter, MAX_REAP_BATCH);
+        let _ = drain(&mut waiter(), MAX_REAP_BATCH);
     }
 
     fn others_alive(&mut self) -> bool {
@@ -334,6 +341,63 @@ fn scan_power_buttons(opened: &mut [bool]) -> usize {
     started
 }
 
+/// 中継の vsock のポート（ホストの `platform-macos` と合わせる。docs/design/macos-shared-vm.md）。
+const RELAY_PORT: u32 = 1024;
+/// 中継の listen の backlog（同時接続の上限の倍。超えた分は accept の後に `busy` で断る）。
+const RELAY_BACKLOG: i32 = 16;
+/// ゲスト内 CLI の固定パス（`scripts/build-guest-initrd.sh` の `--with-runtime` の配置）。
+const CLI_PATH: &str = "/usr/libexec/fandhe-container/fandhe-container";
+
+/// 中継が起動した子の表（回収ループと受け口が共有する）。
+static TABLE: OnceLock<Arc<ChildTable>> = OnceLock::new();
+
+fn table() -> &'static Arc<ChildTable> {
+    TABLE.get_or_init(Arc::default)
+}
+
+/// 回収ループの waiter（`waitpid(-1)` を子の表へ通す）。
+fn waiter() -> TableWaiter<'static, LinuxWaiter> {
+    TableWaiter {
+        table: table(),
+        inner: LinuxWaiter,
+    }
+}
+
+/// 中継の計装行を hvc0 へ 1 回の書き込みで出す（中継スレッドから呼ぶ。失敗は無視する）。
+fn log_relay_line(line: &ReportLine) {
+    let _ = open_console().write_all(format!("{}\n", line.as_str()).as_bytes());
+}
+
+/// vsock の受け口を開き、受け付けのスレッドを起動する。`relay-listen` の行は待ち受けとスレッドの起動の両方の
+/// 結果で 1 本出す。どちらかが失敗したら中継なしで続ける（mount など init の責務は止めない。ホストの接続は失敗する）。
+fn start_relay_listener(ops: &mut LinuxOps) -> Option<Arc<Gate>> {
+    let (gate, line) = ReportLine::timed(InitOp::RelayListen, || {
+        let listener = sys::vsock::listen_any_cid(RELAY_PORT, RELAY_BACKLOG)?;
+        let gate = Gate::new(
+            Relay::new(PathBuf::from(CLI_PATH)),
+            table().clone(),
+            crate::cgroup::spawn_cli,
+            Box::new(log_relay_line),
+        );
+        let g = gate.clone();
+        std::thread::Builder::new()
+            .name("relay-listen".into())
+            .spawn(move || {
+                if let Err(e) = g.accept_loop(listener, sys::vsock::accept) {
+                    log_relay_line(&ReportLine::init_op(
+                        InitOp::RelayListen,
+                        Err(Errno::from_io(&e)),
+                        Duration::ZERO,
+                    ));
+                }
+            })?;
+        Ok(gate)
+    });
+    ops.write_line(&line);
+    // 失敗は上の行に記録済み。
+    gate.ok()
+}
+
 /// 待機（回収しない）。致命的な初期化失敗（子を作る前）と panic hook（中での二重 panic を避ける）の
 /// 行き先で、回収ループには入らない。
 fn idle() -> ! {
@@ -407,6 +471,7 @@ pub fn run() -> ! {
     // ホストは ready 直後に requestStop を出しうるため、入力デバイスを開いて監視を始めてから ready を出す
     // （取りこぼすと協調停止せず強制停止になる。MAC-4・#2270）。
     start_power_button_watchers();
+    let gate = start_relay_listener(&mut ops);
     emit_ready(&mut ops);
     // 試験用プローブは ready の後（init 自身の責務の完了を遅らせない）。起動条件を満たさない本番の起動では何もしない。
     let mode = decode_test_mode(&cmdline);
@@ -420,12 +485,15 @@ pub fn run() -> ! {
         });
     }
     // ready の後の通常経路だけが回収ループに入る。以後の子の終了は `Child::wait` ではなくここで受ける
-    // （唯一の waiter。契約は `reap` のモジュール doc）。終了コードの中継は G6（#2273）で配線する。
-    // 停止要求で戻り、停止の手順へ進む。電源断が成功すれば戻らない。
-    reap_until_stop(&mut LinuxWaiter, |_pid, _status| {});
+    // （唯一の waiter。契約は `reap` のモジュール doc）。中継の CLI の終了は子の表が中継へ渡す。
+    // 停止要求で戻り、受け口を止めてから停止の手順へ進む。電源断が成功すれば戻らない。
+    reap_until_stop(&mut waiter(), |_pid, _status| {});
+    if let Some(g) = &gate {
+        g.stop();
+    }
     let _ = shutdown::run(&mut LinuxShutdownOps { ops: &mut ops });
     // 電源断に失敗した（診断行は出した）。PID 1 は終了できないので、以後の停止要求は無視して回収を続ける。
-    reap_forever(&mut LinuxWaiter, |_pid, _status| {})
+    reap_forever(&mut waiter(), |_pid, _status| {})
 }
 
 #[cfg(test)]
@@ -560,6 +628,130 @@ mod tests {
             );
         }
         println!("{REEXEC_OK_LINE}");
+    }
+
+    const RELAY_REEXEC_ENV: &str = "FANDHE_GUEST_INIT_RELAY_REEXEC";
+    const RELAY_OK_LINE: &str =
+        "guest-init relay wiring: ok exit=7 lines=spawn,relay refused-after-stop";
+
+    /// MAC-4・CLI-1・#2273: 受け口 → 中継 → `TableWaiter` で包んだ `waitpid(-1)` の回収 → 終了の返答 →
+    /// 記録の行（起動、中継の順）を通し、停止の後は accept のループが戻って新しい接続を受けない（#5278）。
+    /// `waitpid(-1)` はプロセス全体に効くため、試験バイナリを再起動した子（`mac4_2273_relay_reexec_entry`）で回す。
+    #[test]
+    fn mac4_2273_relay_wiring_listener_to_reaped_exit() {
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "init::tests::mac4_2273_relay_reexec_entry",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(RELAY_REEXEC_ENV, "1")
+        .stdin(Stdio::null());
+        let out = output_within(&mut cmd, reap_within() * 2).unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{:?}\n{stdout}", out.status);
+        assert!(stdout.contains(RELAY_OK_LINE), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// 上の試験の再起動先。環境変数が無ければ何もしない。
+    #[test]
+    #[ignore = "re-exec entry for mac4_2273_relay_wiring_listener_to_reaped_exit"]
+    fn mac4_2273_relay_reexec_entry() {
+        use crate::frame::{self, ExitStatus, Frame};
+        use crate::reap::step;
+        use std::os::fd::BorrowedFd;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Mutex, mpsc};
+
+        if std::env::var_os(RELAY_REEXEC_ENV).is_none() {
+            return;
+        }
+        let limit = reap_within();
+        let spawn_line = || ReportLine::init_op(InitOp::SpawnCli, Ok(()), Duration::from_micros(1));
+        // 本番の `sys::vsock::accept` の代わり（接続元は常にホストの CID とする）。
+        let unix_accept = |fd: BorrowedFd<'_>| -> std::io::Result<(OwnedFd, u32)> {
+            let l = UnixListener::from(fd.try_clone_to_owned()?);
+            let (s, _) = l.accept()?;
+            Ok((OwnedFd::from(s), crate::relay::HOST_CID))
+        };
+
+        let t = tmp_root("relay");
+        let path = t.to_path_buf().join("s");
+        let listener = OwnedFd::from(UnixListener::bind(&path).unwrap());
+        let table = Arc::new(ChildTable::default());
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = lines.clone();
+        let gate = Gate::new(
+            Relay::new(PathBuf::from("/bin/sh")),
+            table.clone(),
+            |mut c| {
+                (
+                    c.spawn(),
+                    ReportLine::init_op(InitOp::SpawnCli, Ok(()), Duration::from_micros(1)),
+                )
+            },
+            Box::new(move |r| l.lock().unwrap().push(r.as_str().to_string())),
+        );
+        let stop_reap = Arc::new(AtomicBool::new(false));
+        let reaper = {
+            let (table, stop) = (table.clone(), stop_reap.clone());
+            std::thread::spawn(move || {
+                let mut w = TableWaiter {
+                    table: &table,
+                    inner: LinuxWaiter,
+                };
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = step(&mut w, &mut |_, _| {});
+                }
+            })
+        };
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let g = gate.clone();
+        std::thread::spawn(move || done_tx.send(g.accept_loop(listener, unix_accept).is_ok()));
+
+        let mut h = UnixStream::connect(&path).unwrap();
+        h.set_read_timeout(Some(limit)).unwrap();
+        let args = Frame::Args {
+            deadline_ms: 10_000,
+            argv: vec![b"-c".to_vec(), b"exit 7".to_vec()],
+        };
+        frame::write_frame(&mut h, &args).unwrap();
+        frame::write_frame(&mut h, &Frame::StdinEof).unwrap();
+        let last = loop {
+            match frame::read_frame(&mut h).unwrap() {
+                Frame::Stdout(_) | Frame::Stderr(_) => {}
+                f => break f,
+            }
+        };
+        assert_eq!(last, Frame::Exit(ExitStatus::Code(7)));
+
+        let until = std::time::Instant::now() + limit;
+        while lines.lock().unwrap().len() < 2 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let v = lines.lock().unwrap().clone();
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!(v[0], spawn_line().as_str());
+        assert!(
+            v[1].starts_with(
+                "fandhe-guest: init op=relay result=ok replied=true stuck=0 elapsed_us="
+            ),
+            "{v:?}"
+        );
+
+        gate.stop();
+        assert_eq!(done_rx.recv_timeout(limit), Ok(true));
+        let e = UnixStream::connect(&path).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        stop_reap.store(true, Ordering::SeqCst);
+        reaper.join().unwrap();
+        println!("{RELAY_OK_LINE}");
     }
 
     fn tmp_root(tag: &str) -> crate::test_root::TestRoot {

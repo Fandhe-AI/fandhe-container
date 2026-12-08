@@ -1,7 +1,7 @@
 //! ゲスト内 CLI の中継本体（1 接続 = CLI の 1 回の実行。MAC-4・CLI-1・TASK-191・#2273）。
 //!
-//! 受け口（vsock の accept・CID の判定・同時接続の上限）は呼び出し元（init）が持つ。約束は次の 4 点
-//! （詳細は docs/design/macos-shared-vm.md の「中継の約束」）。
+//! 受け口（接続元の CID の判定・同時接続の上限・停止中の拒否）は [`Gate`]、vsock の待ち受けは `init` が持つ。
+//! 1 接続の約束は次の 4 点（詳細は docs/design/macos-shared-vm.md の「中継の約束」）。
 //!
 //! 1. 期限は 1 つ: 接続を受けた時から最後のフレームまで。値は [`Frame::Args`] の `deadline_ms`（24 時間で
 //!    打ち切る）。読み書きは毎回残り時間だけ待つ（`Args` を受けるまでは [`Relay::args_wait`]）。
@@ -19,12 +19,12 @@
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -236,6 +236,171 @@ impl Relay {
             Err(r) => reply(conn, r),
             Ok(_) => false,
         }
+    }
+}
+
+/// ホストの CID（`VMADDR_CID_HOST`。`linux/vm_sockets.h`）。受け口はこれ以外からの接続を断る。
+pub const HOST_CID: u32 = 2;
+/// 同時に中継する接続の上限（超えた接続は断る。子の表もこの数で小さく保つ）。
+pub const MAX_ACTIVE: usize = 8;
+/// accept の 1 回の待ち（停止の印を見る間隔。listener の `SO_RCVTIMEO`）。
+pub const ACCEPT_SLICE: Duration = Duration::from_secs(1);
+
+/// CLI の起動（本番は [`crate::cgroup::spawn_cli`]。起動の結果と計装行）。
+pub type SpawnCli = fn(Command) -> (io::Result<Child>, ReportLine);
+/// 計装行の書き手（本番は hvc0）。
+pub type Log = Box<dyn Fn(&ReportLine) + Send + Sync>;
+
+/// 受け口が接続を断った理由（記録の固定文言。ホストへはフレームを返さず閉じる）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refuse {
+    /// 停止の手順に入った後（[`Gate::stop`]）。
+    Stopping,
+    /// 同時接続が [`MAX_ACTIVE`] に達している。
+    Busy,
+    /// 接続元が [`HOST_CID`] でない。
+    PeerCid,
+    /// 中継スレッドを起動できなかった。
+    Thread,
+}
+
+impl Refuse {
+    /// 記録に使う固定文言。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopping => "stopping",
+            Self::Busy => "busy",
+            Self::PeerCid => "peer-cid",
+            Self::Thread => "thread",
+        }
+    }
+}
+
+/// 中継の受け口。接続ごとにスレッドで [`Relay::serve`] を回し、計装行を子の表の lock の外で書く。
+/// - 前提: 子の回収は `table` 経由だけ（回収ループは [`crate::child_table::TableWaiter`] で回す）
+/// - 停止: [`Gate::stop`] の後は新しい接続を断り、受け付け済みの接続でも CLI を起動しない（`Spawn` で断る）
+pub struct Gate {
+    relay: Relay,
+    table: Arc<ChildTable>,
+    spawn: SpawnCli,
+    log: Log,
+    stopping: AtomicBool,
+    active: AtomicUsize,
+}
+
+/// 中継スレッドの終わりで同時接続の数を戻す。
+struct Slot(Arc<Gate>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Gate {
+    /// 受け口を作る。
+    pub fn new(relay: Relay, table: Arc<ChildTable>, spawn: SpawnCli, log: Log) -> Arc<Self> {
+        Arc::new(Self {
+            relay,
+            table,
+            spawn,
+            log,
+            stopping: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+        })
+    }
+
+    /// 停止の手順に入る（`shutdown` の `kill(-1)` の前に呼ぶ）。中継中の CLI は `kill(-1)` が止める。
+    /// 印は子の表の lock の中で立てる。起動の判定から `spawner` の完了までも同じ lock の中なので、戻った後に
+    /// 子は作られず、起動中の子は戻る前に表へ入っている（`kill(-1)` の対象になる）。
+    pub fn stop(&self) {
+        self.table
+            .exclusive(|| self.stopping.store(true, Ordering::SeqCst));
+    }
+
+    /// 受けた 1 接続を判定し、受けるなら中継スレッドを起動する。断ったら接続を閉じて理由を返す（行は書かない）。
+    pub fn admit(
+        self: &Arc<Self>,
+        conn: UnixStream,
+        cid: u32,
+        accepted_at: Instant,
+    ) -> Result<(), Refuse> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(Refuse::Stopping);
+        }
+        if cid != HOST_CID {
+            return Err(Refuse::PeerCid);
+        }
+        let taken = self
+            .active
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_ACTIVE).then_some(n + 1)
+            });
+        if taken.is_err() {
+            return Err(Refuse::Busy);
+        }
+        let slot = Slot(self.clone());
+        thread::Builder::new()
+            .name("relay".into())
+            .spawn(move || slot.0.serve_one(conn, accepted_at))
+            .map(drop)
+            .map_err(|_| Refuse::Thread)
+    }
+
+    fn serve_one(&self, conn: UnixStream, accepted_at: Instant) {
+        let mut spawned = None;
+        let (_, line) = self.relay.serve(conn, accepted_at, &self.table, |cmd| {
+            // 子の表の lock の中（`Gate::stop` と直列）。受け付けた後に停止へ入った接続でも起動しない。
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let (r, l) = (self.spawn)(cmd);
+            spawned = Some(l);
+            r
+        });
+        // `spawner` は子の表の lock の中で呼ばれるので、起動の行は lock を外した後（中継の終わり）に書く。
+        if let Some(l) = spawned {
+            (self.log)(&l);
+        }
+        (self.log)(&line);
+    }
+
+    /// `listener` から受け続け、[`Gate::stop`] の後に戻る（listener を閉じる）。accept の待ちは
+    /// [`ACCEPT_SLICE`] ごとに切る。`accept` は接続と接続元の CID を返す（本番は `sys::vsock::accept`）。
+    /// - エラー: listener に待ちの上限を設定できなければ、受けずに返す
+    pub fn accept_loop(
+        self: &Arc<Self>,
+        listener: OwnedFd,
+        mut accept: impl FnMut(BorrowedFd<'_>) -> io::Result<(OwnedFd, u32)>,
+    ) -> io::Result<()> {
+        // `SO_RCVTIMEO` は family に依らず accept の待ちにも効く（`UnixStream` は設定の口として借りるだけ）。
+        let s = UnixStream::from(listener);
+        s.set_read_timeout(Some(ACCEPT_SLICE))?;
+        let listener = OwnedFd::from(s);
+        while !self.stopping.load(Ordering::SeqCst) {
+            let start = Instant::now();
+            match accept(listener.as_fd()) {
+                Ok((fd, cid)) => {
+                    // 期限は接続を受けた時から（accept の待ちを含めない）。
+                    let accepted_at = Instant::now();
+                    if let Err(r) = self.admit(UnixStream::from(fd), cid, accepted_at) {
+                        (self.log)(&ReportLine::relay_refused(r, cid, accepted_at.elapsed()));
+                    }
+                }
+                Err(e) if is_wait(&e) => {}
+                Err(e) => {
+                    let errno = crate::report::Errno::from_io(&e);
+                    (self.log)(&ReportLine::init_op(
+                        crate::report::InitOp::RelayAccept,
+                        Err(errno),
+                        start.elapsed(),
+                    ));
+                    // fd の枯渇などが続いても busy loop にしない。
+                    thread::sleep(ACCEPT_SLICE);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

@@ -212,11 +212,12 @@ concurrency:
   # push（main）では group が `ci-CI-refs/heads/main` になり、cancel-in-progress は偽にする。main への
   # 新しい push は実行中の main の CI（macOS・Windows のネイティブ実行を含む 3 OS）を取り消さず、
   # 実行 1 本＋最新 1 本の待ちになる（待ちの run は、さらに新しい push の run に置き換わる）。
-  # 連続マージでも実行中の commit の 3 OS の結果を残し、失敗を main-red-notify.yml が拾えるようにする
-  # （2026-12-08 の利用者の決定。ci.md「3 OS CI」）。
+  # 連続マージでも実行中の commit の 3 OS の結果を Actions の run に残す（2026-12-08 の利用者の決定。
+  # ci.md「3 OS CI」）。main-red-notify.yml が判定するのは main の最新の push の run だけで、後の push に
+  # 追い越された run の失敗は Issue にならない（run の結果は残るため手で確かめられる）。
   # workflow_dispatch（release 前の 3 OS 確認・繰り返し・ハングプローブ）は run ごとの group にして取り消さない。
-  # main へ向けた dispatch が push と同じ group だと、dispatch が実行中の main の push の run を取り消し
-  # （main-red-notify.yml が「検証されないまま終わった」として起票する）、後の push が dispatch の 3 OS 実行を取り消すため。
+  # main へ向けた dispatch が push と同じ group だと、互いに実行の終わりを待たされ、待ちの run が後から来た
+  # run に置き換えられて取り消される（dispatch の 3 OS 実行や、main の push の run が実行されずに終わる）ため。
   # 三項相当の `&&` / `||` は各分岐が空でない文字列のため取り違えない（PR 番号・ref・run_id は常に値を持つ）。
   # github.event_name・PR 番号・ref・run_id は GitHub が設定する値で、利用者の入力を含まない
   group: >-

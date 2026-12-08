@@ -722,7 +722,7 @@ fn check(rc: i32) -> io::Result<()> {
 
 /// ゲスト内 CLI の中継の vsock の待ち受け（`socket`・`bind`・`listen`・`accept4`。MAC-4・#2273）。
 ///
-/// 接続元の判定（ホストの CID だけを受けるか）は呼び出し元が [`accept`](vsock::accept) の返す CID で行う。
+/// 接続元の判定（ホストの CID だけを受けるか）は呼び出し元が [`accept`] の返す CID で行う。
 /// 本番の呼び出し元（PID 1 の中継）は後続の PR で入るため、今は試験だけが使う（下の `expect`）。
 #[cfg_attr(
     not(test),
@@ -784,6 +784,14 @@ pub mod vsock {
                 svm_zero: [0; 3],
             }
         }
+
+        /// カーネルが書き込む先（family も 0）。書かれなかったことを family で見分けられる。
+        fn zeroed() -> Self {
+            Self {
+                svm_family: 0,
+                ..Self::new(0, 0)
+            }
+        }
     }
 
     /// 任意の CID・`port` で待ち受ける blocking の vsock listener（CLOEXEC）を開く。
@@ -814,7 +822,7 @@ pub mod vsock {
         if !SUPPORTED {
             return Err(io::Error::from_raw_os_error(ENOSYS));
         }
-        let mut sa = SockaddrVm::new(0, 0);
+        let mut sa = SockaddrVm::zeroed();
         let mut len = SOCKADDR_VM_LEN;
         // SAFETY: `sa` は初期化済みで padding の無い 16 バイトの書き込み先（どのバイト列も有効な値）、`len` は
         // その長さで、どちらも戻るまで生存する。カーネルは `len` を超えて書かない。`listener` は借用中で有効。
@@ -933,7 +941,7 @@ pub mod vsock {
             // SAFETY: 所有中の fd に対する読み取りのみ。
             let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
             assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
-            let mut sa = SockaddrVm::new(0, 0);
+            let mut sa = SockaddrVm::zeroed();
             let mut len = SOCKADDR_VM_LEN;
             // SAFETY: `sa` は 16 バイトの書き込み先、`len` はその長さ。どちらも呼び出しが戻るまで生存する。
             let rc =

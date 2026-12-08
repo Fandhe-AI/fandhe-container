@@ -37,9 +37,12 @@ fn mac4_2273_encode_decode_fixed_bytes() {
             &[1, 2, 2, 0, 0, 0, b'h', b'i', 238, 152, 98, 202],
         ),
         (
-            Frame::Args(vec![b"run".to_vec()]),
+            Frame::Args {
+                deadline_ms: 10_000,
+                argv: vec![b"run".to_vec()],
+            },
             &[
-                1, 1, 7, 0, 0, 0, 3, 0, 0, 0, b'r', b'u', b'n', 158, 53, 191, 217,
+                1, 1, 11, 0, 0, 0, 16, 39, 0, 0, 3, 0, 0, 0, b'r', b'u', b'n', 18, 206, 159, 91,
             ],
         ),
         (Frame::StdinEof, &[1, 3, 0, 0, 0, 0, 103, 167, 41, 240]),
@@ -87,14 +90,18 @@ fn repair2_2273_rejects_invalid_input() {
 #[test]
 fn repair2_2273_writer_rejects_before_encoding() {
     let max = max_payload();
-    // 引数 1 個の符号化後の長さ = 4 + 要素長。ちょうど MAX_PAYLOAD は書け、1 バイト超えは断る。
-    let at_limit = Frame::Args(vec![vec![b'a'; max - 4]]);
+    // 引数 1 個の符号化後の長さ = 期限 4 + 4 + 要素長。ちょうど MAX_PAYLOAD は書け、1 バイト超えは断る。
+    let args = |argv: Vec<Vec<u8>>| Frame::Args {
+        deadline_ms: 1,
+        argv,
+    };
+    let at_limit = args(vec![vec![b'a'; max - 8]]);
     assert_eq!(enc(&at_limit).len(), 6 + max + 4);
     let over = [
-        Frame::Args(vec![vec![b'a'; max - 3]]),
+        args(vec![vec![b'a'; max - 7]]),
         // 2 個目の要素（長さ 0）で合計が 4 バイト超える。
-        Frame::Args(vec![vec![b'a'; max - 4], Vec::new()]),
-        Frame::Args(vec![Vec::new(); MAX_ARGS + 1]),
+        args(vec![vec![b'a'; max - 8], Vec::new()]),
+        args(vec![Vec::new(); MAX_ARGS + 1]),
         Frame::Stdout(vec![1; max + 1]),
         Frame::Stdin(Vec::new()),
     ];

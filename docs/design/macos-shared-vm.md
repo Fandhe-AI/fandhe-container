@@ -117,6 +117,9 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 - **承認事項**: `objc2-virtualization` に vsock 関連の feature（`VZVirtioSocketDevice*` など）を足す必要がある。依存の更新にあたるため [dependency-policy](../../.claude/rules/dependency-policy.md) に従いユーザー承認を要する
 - 接続元の確認: ゲスト側の受け口（G6）は accept した peer の CID が `VMADDR_CID_HOST`（2）であることを検証し、それ以外は即切断する。ホスト側の接続（G5）は固定ポートへ接続するだけで、待受（listen）を持たない。network namespace は vsock を分離しないため、コンテナから `socket(AF_VSOCK, …)` を使わせないよう seccomp で拒否し、結合試験で確かめる（実装済み・#2277・CORE-5・SEC-1。`socket` の第 1 引数の下位 32 bit が 40 のとき `EPERM`。カーネルの `int` への切り詰めに合わせ上位 32 bit は見ない。`io_uring` の `IORING_OP_SOCKET`〔Linux 5.19 以降〕は `socket(2)` を通らず引数ルールでは止められないため、`io_uring_setup`・`io_uring_enter`・`io_uring_register` を既定で `ERRNO(EPERM)` で拒否して抜け道を閉じる。#4751 のオーナー判断 2026-11-13・#4803・CORE-5・SEC-1・MAC-4。他ランタイムも同じ既定: moby/moby#46762〔Docker 25.0.0 から EPERM〕・containerd/containerd#9320〔2.0 から〕。再び許す opt-in は作らず、要望は TASK-128 で扱う）。ホスト側の CLI・plugin と保持役の間は UDS の peer UID 照合で守る（PLUG-12）
 - 中継の契約: Windows の起動役の中継（[windows-execution-layout.md](windows-execution-layout.md)）と同じ形にする。引数の配列・標準入出力・終了コードを中継し、シェルを経由させない。ゲスト内のバイナリは固定の絶対パスで呼び、`PATH` を探さない。フレームは長さの上限とチェックサムつき（REPAIR-2）。plugin のフレーム（PLUG-2）を再利用するかは実装 issue で決める
+- 中継の期限の渡し方（フレーム。`crates/guest-init/src/frame.rs`。MAC-4・REPAIR-2・#2273）: 中継 1 回の期限はホストがサブコマンドに合わせて決め、
+  最初の `Args` フレームの先頭 4 バイト（`deadline_ms`。u32 LE・1 ミリ秒〜24 時間〔`MAX_DEADLINE_MS`〕）で渡す。範囲外は形の誤り（`Malformed`）として断る。
+  期限を数えて打ち切る中継本体は後続の PR（#2273）で入る
 - rootfs とイメージ: 推奨は、イメージとコンテナの rootfs をゲスト側の永続ディスク（virtio-blk のデータディスク）に置くこと。bundle をホストで作る経路（#1869 4.3 の (a)）では共有ルート経由でゲストへ渡す。MVP は「共有ルート経由の bundle」とし、ゲスト内の pull（VZ の NAT のネットワークと feature 追加が要る）は後続とする（判断事項）
 - 状態ファイル: ゲスト内の `/run/fandhe-container/<id>/state.json`（OCI-5 の (1)。上記の非特権ユーザーが書ける `/run` 配下の所有で用意する）。ホストに置くのは項目 1 の所属記録だけ
 - ログ: コンテナと supervisor のログはゲスト内に置く（SUP-7 の回転規則）。ホストの `logs` はゲスト内の CLI を中継して読む。hvc0 のコンソールログは guest-init の診断専用

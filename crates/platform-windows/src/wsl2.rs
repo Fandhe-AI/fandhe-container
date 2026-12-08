@@ -34,7 +34,9 @@ pub use mount::{
     release_container_mounts_with_recorder, release_virtiofs_launch,
     release_virtiofs_launch_with_recorder,
 };
-pub use owner_lock::{MSG_OWNER_LOCK_BUSY, OWNER_LOCK_TIMEOUT, OwnerLock, lock_owner};
+pub use owner_lock::{
+    MSG_OWNER_LOCK_BUSY, OWNER_LOCK_TIMEOUT, OwnerLock, lock_owner, lock_owner_with_recorder,
+};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

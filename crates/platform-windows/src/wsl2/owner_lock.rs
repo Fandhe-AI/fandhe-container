@@ -7,6 +7,7 @@
 //! - Windows では削除の共有を外して開き、持っている間に消されないようにする
 //! - 解放は drop での明示 unlock（Windows は close 後の自動解放の時機を保証しないため）
 //! - エラー文言は固定で、パス・OS のエラー文字列を含めない（REPAIR-4）
+//! - 取得 1 回の成否と所要時間は [`lock_owner_with_recorder`] が `wsl2.owner_lock` として記録する（REPAIR-4）
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{OwnerId, Wsl2Error, Wsl2ErrorCode};
+use crate::instrument::{NoopWinOpRecorder, WinOpKind, WinOpRecorder, record_win_op};
 
 /// 呼び出し側の既定の待ち時間（別の起動役の create・delete の後始末が終わるのを待てる長さ）。
 pub const OWNER_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,7 +49,28 @@ impl Drop for OwnerLock {
 /// - 前提: `LOCALAPPDATA` が絶対パス。無い・相対なら `FAILED_PRECONDITION`（一時ディレクトリへは逃がさない）
 /// - エラー: 期限切れは `TIMEOUT`（[`MSG_OWNER_LOCK_BUSY`]）、置き場の不備は `FAILED_PRECONDITION`
 pub fn lock_owner(owner: &OwnerId, timeout: Duration) -> Result<OwnerLock, Wsl2Error> {
-    lock_owner_in(&lock_dir(std::env::var_os("LOCALAPPDATA"))?, owner, timeout)
+    lock_owner_with_recorder(owner, timeout, &NoopWinOpRecorder)
+}
+
+/// [`lock_owner`] の計装版（取得 1 回の成否と所要時間を [`WinOpKind::Wsl2OwnerLock`] として 1 件記録する。
+/// 成功・期限切れ・置き場の準備の失敗のどの経路でも記録する。所有者キーとパスは記録しない。REPAIR-4）。
+pub fn lock_owner_with_recorder(
+    owner: &OwnerId,
+    timeout: Duration,
+    recorder: &dyn WinOpRecorder,
+) -> Result<OwnerLock, Wsl2Error> {
+    lock_owner_recorded(std::env::var_os("LOCALAPPDATA"), owner, timeout, recorder)
+}
+
+fn lock_owner_recorded(
+    local_app_data: Option<OsString>,
+    owner: &OwnerId,
+    timeout: Duration,
+    recorder: &dyn WinOpRecorder,
+) -> Result<OwnerLock, Wsl2Error> {
+    record_win_op(recorder, WinOpKind::Wsl2OwnerLock, || {
+        lock_owner_in(&lock_dir(local_app_data)?, owner, timeout)
+    })
 }
 
 fn precondition() -> Wsl2Error {
@@ -193,6 +216,48 @@ mod tests {
     fn win1_owner_lock_accepts_huge_timeout_without_panic() {
         let root = crate::test_root::test_root("fc-owner-lock", "max");
         drop(lock_owner_in(&root, &id("c1"), Duration::MAX).expect("lock"));
+    }
+
+    /// REPAIR-4: 取得・期限切れ・置き場の準備の失敗のそれぞれで、`wsl2.owner_lock` が 1 件ずつ記録され、
+    /// 期限切れの所要時間は渡した期限以上になる。
+    #[test]
+    fn repair4_owner_lock_records_every_outcome_and_latency() {
+        use crate::instrument::WinOpOutcome::{Failure, Success};
+        use crate::instrument::testing::Collect;
+        let root = crate::test_root::test_root("fc-owner-lock", "rec");
+        let base = Some(root.as_os_str().to_os_string());
+        let c = Collect::default();
+        let held = lock_owner_recorded(base.clone(), &id("c1"), Duration::ZERO, &c).expect("held");
+        let wait = Duration::from_millis(50);
+        let busy = lock_owner_recorded(base, &id("c1"), wait, &c).expect_err("busy");
+        assert_eq!(busy.code(), Wsl2ErrorCode::Timeout);
+        let missing = lock_owner_recorded(None, &id("c1"), Duration::ZERO, &c).expect_err("no dir");
+        assert_eq!(missing.code(), Wsl2ErrorCode::FailedPrecondition);
+        // 置き場の途中が通常ファイルで塞がれている（作れない）場合も準備の失敗として記録する。
+        let blocked = root.join("blocked");
+        fs::create_dir(&blocked).expect("mkdir");
+        fs::write(blocked.join("fandhe-container"), b"").expect("file");
+        let bad = lock_owner_recorded(
+            Some(blocked.into_os_string()),
+            &id("c1"),
+            Duration::ZERO,
+            &c,
+        )
+        .expect_err("not dir");
+        assert_eq!(bad.code(), Wsl2ErrorCode::FailedPrecondition);
+        assert_eq!(
+            c.kinds(),
+            vec![
+                (WinOpKind::Wsl2OwnerLock, Success),
+                (WinOpKind::Wsl2OwnerLock, Failure),
+                (WinOpKind::Wsl2OwnerLock, Failure),
+                (WinOpKind::Wsl2OwnerLock, Failure),
+            ]
+        );
+        let latency = c.items().get(1).map(|s| s.latency()).expect("busy sample");
+        assert!(latency >= wait, "{latency:?}");
+        assert!(latency < Duration::from_secs(5), "{latency:?}");
+        drop(held);
     }
 
     #[cfg(unix)]

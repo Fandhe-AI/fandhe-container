@@ -201,7 +201,10 @@ fn append(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), RelayError> {
     Ok(())
 }
 
-/// 読み書きのたびに残り時間をタイムアウトに設定するストリーム（期限を過ぎたら `TimedOut`）。
+/// 残り時間がこれ未満なら期限切れとして扱う（1µs 未満の正の値をタイムアウトへ渡さない。REPAIR-5）。
+const MIN_WAIT: Duration = Duration::from_millis(1);
+
+/// 読み書きのたびに残り時間をタイムアウトに設定するストリーム（残りが [`MIN_WAIT`] 未満なら `TimedOut`）。
 struct Bounded<'a> {
     conn: &'a UnixStream,
     end: Instant,
@@ -211,7 +214,7 @@ impl Bounded<'_> {
     fn left(&self) -> io::Result<Duration> {
         self.end
             .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
+            .filter(|d| *d >= MIN_WAIT)
             .ok_or_else(|| io::Error::from(ErrorKind::TimedOut))
     }
 }
@@ -434,6 +437,23 @@ mod tests {
         );
         drop(host);
         h.join().unwrap();
+    }
+
+    /// REPAIR-5: 残りが 1ms 未満なら読み書きせずに `TimedOut`。1ms 以上なら待ちに入る。
+    #[test]
+    fn repair5_2281_remaining_below_min_wait_times_out_without_io() {
+        let (host, mut g) = UnixStream::pair().unwrap();
+        g.write_all(b"x").unwrap();
+        let mut io = Bounded {
+            conn: &host,
+            end: Instant::now() + Duration::from_micros(999),
+        };
+        let mut buf = [0u8; 1];
+        assert_eq!(io.read(&mut buf).unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(io.write(b"y").unwrap_err().kind(), ErrorKind::TimedOut);
+        io.end = Instant::now() + Duration::from_secs(10);
+        assert_eq!(io.read(&mut buf).unwrap(), 1);
+        assert_eq!(&buf, b"x");
     }
 
     /// MAC-4・資源の上限: 件数・符号化後の長さが上限を超える引数は、複製の前に断り何も送らない。

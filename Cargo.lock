@@ -456,6 +456,7 @@ dependencies = [
 name = "fandhe-container-plugin-macos"
 version = "0.0.0"
 dependencies = [
+ "fandhe-container-guest-init",
  "fandhe-container-io",
  "fandhe-container-platform-macos",
  "fandhe-container-plugin",

@@ -23,6 +23,8 @@ fandhe-container-platform-macos = { path = "../platform-macos" }
 # 新しいパッケージは増えない（crates/plugin が既に使っている）。
 serde = { workspace = true }
 serde_json = { workspace = true }
+# ゲスト内 CLI の中継フレーム（`frame` モジュールだけを使う。std のみ・workspace 内 path 依存。MAC-4・#2281）。
+fandhe-container-guest-init = { path = "../guest-init" }
 
 [dev-dependencies]
 # アダプタのエラー対応表テストで `IoError` を組み立てるためだけに使う（内部 path 依存）。

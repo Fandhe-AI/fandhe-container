@@ -4,7 +4,8 @@
 //! UDS 上の長さ接頭辞フレーム送受信ループ（[`frame_loop`]。TASK-115.2・#386）、
 //! 型つきの本体（`RuntimeRequest` / `RuntimeResponse`）で create / start / stop を platform-macos へ委譲するアダプタ（[`adapter`]。TASK-115.3・#387・#4691）、
 //! SIGTERM でのグレースフルシャットダウン（[`sys`]・[`frame_loop::serve_typed_until`]）と `ping` ヘルスチェック（[`adapter`]。
-//! TASK-115.5・#389。SIGKILL・非対応 OS では VM 残留の余地が残る。REPAIR-3）。
+//! TASK-115.5・#389。SIGKILL・非対応 OS では VM 残留の余地が残る。REPAIR-3）、
+//! ゲスト内 CLI の中継のホスト側（[`relay_client`]。MAC-4・#2281。アダプタへの配線は未実装）。
 //! 未実装（実装済みを装わない。REPAIR-3）: kill / delete / state と bind の共有（docs/design/plugin-backend-wiring.md 4.3）・
 //! 永続的な監査ログへの配線（core 側 #1869 の設計）・macOS Venus（GPU-6、TASK-172〜181）の大半。
 //! virtio-gpu デバイスモデル等は `src/gpu/` 配下に置く定義（crate-naming.md）。実装済みは
@@ -23,6 +24,8 @@ pub mod adapter;
 pub mod frame_loop;
 pub mod gpu;
 pub mod isolate;
+#[cfg(unix)]
+pub mod relay_client;
 pub mod startup;
 pub mod sys;
 

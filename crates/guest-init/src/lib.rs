@@ -79,6 +79,8 @@ pub mod power_button;
 pub mod probe;
 pub mod process;
 pub mod reap;
+#[cfg(target_os = "linux")]
+pub mod relay;
 pub mod report;
 pub mod shutdown;
 

@@ -26,8 +26,8 @@ use fandhe_container_platform_windows::wsl2::test_support::{
     exec_in_guest_with_program, probe_with_program, query_guest_with_program,
 };
 use fandhe_container_platform_windows::wsl2::{
-    DistroName, GuestOutput, LaunchRequest, MAX_RELAY_TIMEOUT, MountError, OwnerId, RelayInterrupt,
-    Wsl2Error, Wsl2ErrorCode, Wsl2Status, wsl_exe_path,
+    DistroName, GuestOutput, LaunchRequest, MAX_RELAY_TIMEOUT, MSG_OWNER_LOCK_BUSY, MountError,
+    OwnerId, RelayInterrupt, Wsl2Error, Wsl2ErrorCode, Wsl2Status, wsl_exe_path,
 };
 use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 use fandhe_container_plugin_windows::{
@@ -366,6 +366,18 @@ impl Wsl for FakeWsl<'_> {
             interrupt,
             &StderrJsonRecorder,
         )
+    }
+
+    type Lock = ();
+
+    /// `lock-busy` があれば別の起動役が持つ場面として期限切れを返す（ロックの本体の試験は
+    /// platform-windows の wsl2_owner_lock）。取れたら `share-log` へ書く。
+    fn lock_owner(&self, owner: &OwnerId, _: Duration) -> Result<(), Wsl2Error> {
+        if self.program.with_file_name("lock-busy").exists() {
+            return Err(Wsl2Error::new(Wsl2ErrorCode::Timeout, MSG_OWNER_LOCK_BUSY));
+        }
+        self.share_log(&format!("lock {}", owner.as_str()));
+        Ok(())
     }
 
     type Prepared = String;
@@ -964,18 +976,23 @@ fn preflight_scenarios(root: &Path) {
     };
     let create = ["create", "--bundle", "C:\\bundle", "c1"];
     let prepared = "prepare Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3 b-04359abd9ee3bc30718262c45135e54a";
+    let locked = "lock 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3";
     let relayed =
         "create\narg:--bundle\narg:/mnt/fandhe/b-04359abd9ee3bc30718262c45135e54a\narg:c1\n";
     assert_eq!(
         share("share-ok", "0", &create),
-        (Some(0), relayed.to_owned(), format!("{prepared}\n"))
+        (
+            Some(0),
+            relayed.to_owned(),
+            format!("{locked}\n{prepared}\n")
+        )
     );
     assert_eq!(
         share("share-fail", "1", &create),
         (
             Some(1),
             relayed.to_owned(),
-            format!("{prepared}\nrelease <{prepared}>\n")
+            format!("{locked}\n{prepared}\nrelease <{prepared}>\n")
         )
     );
     assert_eq!(
@@ -983,7 +1000,9 @@ fn preflight_scenarios(root: &Path) {
         (
             Some(0),
             "delete\narg:--force\narg:c1\n".to_owned(),
-            "release_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n".to_owned()
+            format!(
+                "{locked}\nrelease_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n"
+            )
         )
     );
     // NOT_FOUND の後は同じ状態ルートの `state` もコンテナが無いと答えたときだけ回収する。
@@ -992,22 +1011,34 @@ fn preflight_scenarios(root: &Path) {
         (
             Some(3),
             "delete\narg:c1\n".to_owned(),
-            "release_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n".to_owned()
+            format!(
+                "{locked}\nrelease_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n"
+            )
         )
     );
     // `--root` の省略で作った共有を、同じ実効の状態ルートを明示した `delete` で回収する（#5283）。
     assert_eq!(
-        share("share-delete-explicit-root", "0", &["--root", "/s", "delete", "c1"]),
+        share(
+            "share-delete-explicit-root",
+            "0",
+            &["--root", "/s", "delete", "c1"]
+        ),
         (
             Some(0),
             "delete\narg:c1\n".to_owned(),
-            "release_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n".to_owned()
+            format!(
+                "{locked}\nrelease_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n"
+            )
         )
     );
     fs::write(dir.join("state-exit"), "0").expect("state-exit");
     assert_eq!(
         share("share-delete-present", "3", &["delete", "c1"]),
-        (Some(3), "delete\narg:c1\n".to_owned(), String::new())
+        (
+            Some(3),
+            "delete\narg:c1\n".to_owned(),
+            format!("{locked}\n")
+        )
     );
     fs::remove_file(dir.join("state-exit")).expect("state-exit");
     fs::remove_file(dir.join("guest-exit")).expect("guest-exit");
@@ -1042,6 +1073,35 @@ fn preflight_scenarios(root: &Path) {
             .as_str()
         )
     );
+    // 同じ所有者のロックを別の起動役が持つ間は、共有にも中継にも触れずに期限切れ（7）で断る（WIN-1・REPAIR-5）。
+    fs::write(dir.join("lock-busy"), "").expect("lock-busy");
+    for (tag, a) in [
+        ("share-lock-busy-create", &create[..]),
+        ("share-lock-busy-delete", &["delete", "c1"][..]),
+    ] {
+        let _ = fs::remove_file(dir.join("share-log"));
+        let _ = fs::remove_file(dir.join(MARKER));
+        let r = host(tag, &fake, "default-ok", "10000", &no_cfg, a);
+        let rest = strip_lines(
+            &r.stderr,
+            &[
+                ("wsl2.detect", "success"),
+                ("wslconfig.load", "success"),
+                ("wsl2.version_check", "success"),
+            ],
+        );
+        assert_eq!(
+            (r.code, rest),
+            (Some(7), line("TIMEOUT", MSG_OWNER_LOCK_BUSY).as_str()),
+            "{tag}"
+        );
+        assert!(
+            !dir.join("share-log").exists(),
+            "{tag}: shares were touched"
+        );
+        assert!(!dir.join(MARKER).exists(), "{tag}: relay was started");
+    }
+    fs::remove_file(dir.join("lock-busy")).expect("lock-busy");
     println!("relay: share prepare and release ok");
 
     // 版の照合（WIN-1・CLI-1・REPAIR-4・#4683）。前処理の後・中継の前に、不一致・形の崩れは 5、期限切れは 7 で断る。

@@ -24,7 +24,8 @@ use fandhe_container_platform_windows::instrument::{
 };
 use fandhe_container_platform_windows::wsl2::{
     self, DEFAULT_WSL_TIMEOUT, DistroName, GuestOutput, HostDir, LaunchRequest, MAX_RELAY_TIMEOUT,
-    MountError, MountName, OwnerId, PreparedLaunch, RelayInterrupt, SharedMount, Wsl2Status,
+    MSG_OWNER_LOCK_BUSY, MountError, MountName, OWNER_LOCK_TIMEOUT, OwnerId, OwnerLock,
+    PreparedLaunch, RelayInterrupt, SharedMount, Wsl2Status,
 };
 use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 
@@ -556,6 +557,10 @@ pub trait Wsl {
         timeout: Duration,
         interrupt: Option<RelayInterrupt<'_>>,
     ) -> Result<Option<i32>, WinError>;
+    /// 所有者ごとのホスト側ロックの保持（本番は [`OwnerLock`]。drop で外す）。
+    type Lock;
+    /// 所有者 `owner` のロックを期限 `timeout` まで待って取る。期限切れは `TIMEOUT`。
+    fn lock_owner(&self, owner: &OwnerId, timeout: Duration) -> Result<Self::Lock, WinError>;
     /// 準備済みの共有（本番は外から組み立てられない [`PreparedLaunch`]）。
     type Prepared;
     /// 共有を準備する（WSL2 の再検出を含めて合計 `2 * timeout` 以内）。
@@ -617,6 +622,12 @@ impl Wsl for SystemWsl {
         )
     }
 
+    type Lock = OwnerLock;
+
+    fn lock_owner(&self, owner: &OwnerId, timeout: Duration) -> Result<OwnerLock, WinError> {
+        wsl2::lock_owner_with_recorder(owner, timeout, &StderrJsonRecorder)
+    }
+
     type Prepared = PreparedLaunch;
 
     fn prepare(
@@ -658,6 +669,8 @@ const GUEST_ERR2: std::ops::RangeInclusive<i32> = 1..=10;
 /// 断りの順番は docs/design/windows-execution-layout.md 7 節。失敗は固定の英文の 1 行 JSON を stderr へ出す。
 /// - 共有つきの `create` と `delete`: 版の照合の後に実効の状態ルートを問い合わせ、その答えを所有者キーに使う。
 ///   問い合わせが失敗したら共有に触れずに断る（#5283）
+/// - 同じ所有者の「準備 → create」「delete → 回収」は、所有者キーが決まった直後に取るホスト側ロック
+///   （[`OWNER_LOCK_TIMEOUT`]）で直列にする。期限内に取れなければ共有に触れずに断る
 /// - 共有つきの `create`: 準備してから置き換えた引数を中継し、ゲストが ERR-2 のコード（1〜10）で終わり
 ///   Ctrl+C も受けていないときだけその場で解除する。ほか（中継の失敗・シグナル・割り込み）は残し `delete` で回収する
 /// - `delete`: ゲストが 0 で終わったか、`NOT_FOUND` で終わり同じ状態ルートの `state` も `NOT_FOUND` のときだけ回収する
@@ -702,6 +715,15 @@ pub fn run(args: &[OsString], wsl: &impl Wsl) -> u8 {
     let mapping = match map_path_args_in(args, state_root.as_deref()) {
         Ok(m) => m,
         Err(e) => return fail_invalid(e.message()),
+    };
+    // 中継・解除・回収が終わるまで持つ（return で drop して外す）。
+    let lock_key = mapping
+        .owner
+        .clone()
+        .or_else(|| delete_target(args, state_root.as_deref()).map(|t| t.owner));
+    let _lock = match lock_key.map(|o| wsl.lock_owner(&o, OWNER_LOCK_TIMEOUT)) {
+        Some(Err(e)) => return fail_lock(&e),
+        held => held,
     };
     // 準備の途中の Ctrl+C で起動役が止まらないよう、受け口は準備より前に登録する。
     let interrupt = match install_interrupt_relay() {
@@ -782,11 +804,23 @@ const STATE_ROOT_TIMED_OUT: &str =
 const SHARE_PREPARE_FAILED: &str = "the WSL2 shared mount could not be prepared";
 const SHARE_RELEASE_FAILED: &str =
     "the WSL2 shared mount could not be released. Delete the container to reclaim it";
+const SHARE_LOCK_FAILED: &str = "the host lock of the WSL2 shared mounts could not be taken";
 const SHARE_RECLAIM_FAILED: &str = "the WSL2 shared mounts of the container could not be reclaimed";
 
 /// 共有の失敗を ERR-2 の終了コードと固定の英文で出す（`MountError` の文言は `wsl.exe` の出力を含みうるので載せない）。
 fn fail_share(e: &MountError, message: &'static str) -> u8 {
     let (exit, name, _) = failure(e.code());
+    emit(exit, name, message)
+}
+
+/// ロックの失敗を ERR-2 の終了コードと固定の英文で出す（期限切れは [`MSG_OWNER_LOCK_BUSY`]）。
+fn fail_lock(e: &WinError) -> u8 {
+    let (exit, name, _) = failure(e.code());
+    let message = if e.code() == WinErrorCode::Timeout {
+        MSG_OWNER_LOCK_BUSY
+    } else {
+        SHARE_LOCK_FAILED
+    };
     emit(exit, name, message)
 }
 
@@ -1265,7 +1299,18 @@ mod tests {
         interrupt: bool,
         prepare: Option<WinErrorCode>,
         release: Option<WinErrorCode>,
+        /// 保持中のロックの所有者キー（[`HeldLock`] の drop で外れる）。
+        held: std::sync::Arc<Mutex<Vec<String>>>,
         calls: Mutex<Vec<String>>,
+    }
+
+    /// 偽 Wsl のロックの保持。drop で `held` から外す。
+    struct HeldLock(std::sync::Arc<Mutex<Vec<String>>>, String);
+
+    impl Drop for HeldLock {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().retain(|k| *k != self.1);
+        }
     }
 
     impl ShareWsl {
@@ -1277,6 +1322,7 @@ mod tests {
                 interrupt: false,
                 prepare: None,
                 release: None,
+                held: std::sync::Arc::default(),
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -1353,10 +1399,29 @@ mod tests {
             self.relay.map_err(|c| WinError::new(c, "relay failed"))
         }
 
+        type Lock = HeldLock;
+
+        /// 保持中なら待たずに `TIMEOUT`（期限の待ちそのものは platform-windows の owner_lock の試験）。
+        fn lock_owner(&self, o: &OwnerId, t: Duration) -> Result<HeldLock, WinError> {
+            assert_eq!(t, OWNER_LOCK_TIMEOUT);
+            self.log(format!("lock {}", o.as_str()));
+            let mut held = self.held.lock().unwrap();
+            if held.iter().any(|k| k == o.as_str()) {
+                return Err(WinError::new(WinErrorCode::Timeout, MSG_OWNER_LOCK_BUSY));
+            }
+            held.push(o.as_str().to_owned());
+            Ok(HeldLock(self.held.clone(), o.as_str().to_owned()))
+        }
+
         type Prepared = String;
 
         fn prepare(&self, req: &LaunchRequest, t: Duration) -> Result<String, MountError> {
             assert_eq!(t, SHARE_TIMEOUT);
+            let own = req.owner().map(|o| o.as_str().to_owned());
+            assert!(
+                own.is_some_and(|o| self.held.lock().unwrap().contains(&o)),
+                "prepare without the lock"
+            );
             let names: Vec<_> = req.mounts().iter().map(|m| m.name.as_str()).collect();
             let line = format!(
                 "prepare {} {} {}",
@@ -1381,6 +1446,7 @@ mod tests {
             t: Duration,
         ) -> Result<(), MountError> {
             assert_eq!(t, SHARE_TIMEOUT);
+            assert!(self.held.lock().unwrap().iter().any(|k| k == o.as_str()));
             self.log(format!("release_container {} {}", d.as_str(), o.as_str()));
             mount_err(self.release)
         }
@@ -1393,6 +1459,7 @@ mod tests {
     const RECLAIMED: &str =
         "release_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3";
     const ROOT_Q: &str = "query system state-root";
+    const LOCKED: &str = "lock 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3";
 
     /// WIN-1・REPAIR-5: 共有つきの `create` は準備してから置き換えた引数を中継し、ゲストが ERR-2 のコードで
     /// 終わったときだけ解除する。シグナル・割り込みなど結果が不確かなら残す（`delete` で回収）。
@@ -1402,7 +1469,15 @@ mod tests {
         let released = format!("release <{PREPARED}>");
         assert_eq!(
             ShareWsl::new(Ok(Some(0))).run(&CREATE),
-            (0, vec![ROOT_Q.into(), PREPARED.into(), RELAYED.into()])
+            (
+                0,
+                vec![
+                    ROOT_Q.into(),
+                    LOCKED.into(),
+                    PREPARED.into(),
+                    RELAYED.into()
+                ]
+            )
         );
         assert_eq!(
             ShareWsl::new(Ok(Some(1))).run(&CREATE),
@@ -1410,6 +1485,7 @@ mod tests {
                 1,
                 vec![
                     ROOT_Q.into(),
+                    LOCKED.into(),
                     PREPARED.into(),
                     RELAYED.into(),
                     released.clone()
@@ -1424,25 +1500,50 @@ mod tests {
         ] {
             assert_eq!(
                 ShareWsl::new(relay).run(&CREATE),
-                (exit, vec![ROOT_Q.into(), PREPARED.into(), RELAYED.into()])
+                (
+                    exit,
+                    vec![
+                        ROOT_Q.into(),
+                        LOCKED.into(),
+                        PREPARED.into(),
+                        RELAYED.into()
+                    ]
+                )
             );
         }
         let mut w = ShareWsl::new(Ok(Some(1)));
         w.interrupt = true;
         assert_eq!(
             w.run(&CREATE),
-            (1, vec![ROOT_Q.into(), PREPARED.into(), RELAYED.into()])
+            (
+                1,
+                vec![
+                    ROOT_Q.into(),
+                    LOCKED.into(),
+                    PREPARED.into(),
+                    RELAYED.into()
+                ]
+            )
         );
         let mut w = ShareWsl::new(Ok(Some(0)));
         w.prepare = Some(WinErrorCode::FailedPrecondition);
-        assert_eq!(w.run(&CREATE), (5, vec![ROOT_Q.into(), PREPARED.into()]));
+        assert_eq!(
+            w.run(&CREATE),
+            (5, vec![ROOT_Q.into(), LOCKED.into(), PREPARED.into()])
+        );
         let mut w = ShareWsl::new(Ok(Some(1)));
         w.release = Some(WinErrorCode::Timeout);
         assert_eq!(
             w.run(&CREATE),
             (
                 7,
-                vec![ROOT_Q.into(), PREPARED.into(), RELAYED.into(), released]
+                vec![
+                    ROOT_Q.into(),
+                    LOCKED.into(),
+                    PREPARED.into(),
+                    RELAYED.into(),
+                    released
+                ]
             )
         );
     }
@@ -1459,7 +1560,15 @@ mod tests {
         let rq = ROOT_Q.to_owned();
         assert_eq!(
             ShareWsl::new(Ok(Some(0))).run(&del),
-            (0, vec![rq.clone(), relayed.clone(), reclaimed.clone()])
+            (
+                0,
+                vec![
+                    rq.clone(),
+                    LOCKED.into(),
+                    relayed.clone(),
+                    reclaimed.clone()
+                ]
+            )
         );
         assert_eq!(
             ShareWsl::new(Ok(Some(3))).run(&del),
@@ -1467,6 +1576,7 @@ mod tests {
                 3,
                 vec![
                     rq.clone(),
+                    LOCKED.into(),
                     relayed.clone(),
                     queried.clone(),
                     reclaimed.clone()
@@ -1479,18 +1589,24 @@ mod tests {
             w.state = state;
             assert_eq!(
                 w.run(&del),
-                (3, vec![rq.clone(), relayed.clone(), queried.clone()])
+                (
+                    3,
+                    vec![rq.clone(), LOCKED.into(), relayed.clone(), queried.clone()]
+                )
             );
         }
         for relay in [Ok(Some(1)), Ok(None), Err(WinErrorCode::Timeout)] {
             assert_eq!(
                 ShareWsl::new(relay).run(&del).1,
-                vec![rq.clone(), relayed.clone()]
+                vec![rq.clone(), LOCKED.into(), relayed.clone()]
             );
         }
         let mut w = ShareWsl::new(Ok(Some(0)));
         w.release = Some(WinErrorCode::FailedPrecondition);
-        assert_eq!(w.run(&del), (5, vec![rq, relayed, reclaimed]));
+        assert_eq!(
+            w.run(&del),
+            (5, vec![rq, LOCKED.into(), relayed, reclaimed])
+        );
         assert_eq!(
             ShareWsl::new(Ok(Some(0))).run(&["start", "c1"]),
             (0, vec!["relay start c1".to_owned()])
@@ -1503,7 +1619,7 @@ mod tests {
     fn win1_oci5_5283_root_omitted_and_explicit_share_one_owner() {
         let (exit, created) = ShareWsl::new(Ok(Some(0))).run(&CREATE);
         assert_eq!(exit, 0);
-        assert_eq!(created[1], PREPARED);
+        assert_eq!(created[2], PREPARED);
         let (exit, deleted) = ShareWsl::new(Ok(Some(0))).run(&["--root", "/s/", "delete", "c1"]);
         assert_eq!(
             (exit, deleted),
@@ -1511,6 +1627,7 @@ mod tests {
                 0,
                 vec![
                     "query --root /s/ system state-root".to_owned(),
+                    LOCKED.to_owned(),
                     "relay --root /s/ delete c1".to_owned(),
                     RECLAIMED.to_owned()
                 ]
@@ -1546,6 +1663,45 @@ mod tests {
         assert_eq!(
             ShareWsl::new(Ok(Some(0))).run(&["create", "c1"]),
             (0, vec!["relay create c1".to_owned()])
+        );
+    }
+
+    /// WIN-1・REPAIR-5: 同じ所有者のロックを別の起動役が持つ間、`create`・`delete` は期限切れ（7）で断り、
+    /// 共有の準備・中継・回収をしない。保持が外れれば取り直して進み、`run` の終わりで外す。
+    #[test]
+    fn win1_repair5_4679_owner_lock_serializes_runs() {
+        let w = ShareWsl::new(Ok(Some(0)));
+        let owner = OwnerId::scoped(Some("/s"), &OwnerId::parse("c1").expect("id"));
+        let other = w.lock_owner(&owner, OWNER_LOCK_TIMEOUT).expect("held");
+        w.calls.lock().unwrap().clear();
+        for a in [&CREATE[..], &["delete", "--force", "c1"]] {
+            assert_eq!(
+                w.run(a),
+                (7, vec![ROOT_Q.to_owned(), LOCKED.to_owned()]),
+                "{a:?}"
+            );
+        }
+        // 別の所有者は待たない。
+        assert_eq!(w.run(&["create", "--bundle", "C:\\b", "c2"]).0, 0);
+        drop(other);
+        assert_eq!(
+            w.run(&CREATE),
+            (
+                0,
+                vec![
+                    ROOT_Q.into(),
+                    LOCKED.into(),
+                    PREPARED.into(),
+                    RELAYED.into()
+                ]
+            )
+        );
+        assert_eq!(w.run(&["delete", "c1"]).0, 0);
+        assert!(w.held.lock().unwrap().is_empty());
+        // ロック以外の失敗は固定の英文の失敗コードで断る。
+        assert_eq!(
+            fail_lock(&WinError::new(WinErrorCode::FailedPrecondition, "x")),
+            5
         );
     }
 

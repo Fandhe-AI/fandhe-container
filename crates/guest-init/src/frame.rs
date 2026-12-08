@@ -14,13 +14,22 @@ pub const VERSION: u8 = 1;
 pub const MAX_PAYLOAD: u32 = 64 * 1024;
 /// 引数の件数の上限（`argv[0]` を含めない。CLI の引数だけ）。
 pub const MAX_ARGS: usize = 256;
+/// 中継 1 回の期限の上限（24 時間。ミリ秒）。0 とこれを超える値は形の誤りとして断る。
+pub const MAX_DEADLINE_MS: u32 = 24 * 60 * 60 * 1000;
 const HEADER_LEN: usize = 6;
 
 /// 1 枚のフレーム。値の上限は [`write_frame`] と [`read_frame`] が検査する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
-    /// ホスト → ゲスト: CLI の引数の配列（`argv[0]` は含めない。各要素は NUL を含まない）。
-    Args(Vec<Vec<u8>>),
+    /// ホスト → ゲスト: 中継 1 回の期限と CLI の引数。
+    ///
+    /// - `deadline_ms`: 接続を受けてから最後のフレームまでの期限（1〜[`MAX_DEADLINE_MS`]）。ホストがサブコマンドに合わせて決める
+    /// - `argv`: CLI の引数（`argv[0]` は含めない。各要素は NUL を含まない）
+    /// - 形式: `deadline_ms: u32` の後に、要素ごとに `len: u32 | バイト列`
+    Args {
+        deadline_ms: u32,
+        argv: Vec<Vec<u8>>,
+    },
     /// ホスト → ゲスト: 標準入力の断片（1 バイト以上）。
     Stdin(Vec<u8>),
     /// ホスト → ゲスト: 標準入力の終わり。
@@ -136,8 +145,9 @@ pub fn write_frame<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
     buf.push(k);
     buf.extend_from_slice(&len32.to_le_bytes());
     match frame {
-        Frame::Args(args) => {
-            for a in args {
+        Frame::Args { deadline_ms, argv } => {
+            buf.extend_from_slice(&deadline_ms.to_le_bytes());
+            for a in argv {
                 // layout で合計が MAX_PAYLOAD 以下と確かめたので u32 に収まる。
                 let n = u32::try_from(a.len())
                     .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -156,17 +166,17 @@ pub fn write_frame<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
     w.write_all(&buf)
 }
 
-/// 種別と符号化後のペイロード長。契約外（上限超え・空の断片・NUL を含む引数）は `None`。何も確保しない。
+/// 種別と符号化後のペイロード長。契約外（上限超え・空の断片・NUL を含む引数・範囲外の期限）は `None`。何も確保しない。
 fn layout(frame: &Frame) -> Option<(u8, usize)> {
     let max = usize::try_from(MAX_PAYLOAD).ok()?;
     let chunk = |b: &[u8]| (!b.is_empty() && b.len() <= max).then_some(b.len());
     let (k, len) = match frame {
-        Frame::Args(args) => {
-            if args.len() > MAX_ARGS {
+        Frame::Args { deadline_ms, argv } => {
+            if argv.len() > MAX_ARGS || !deadline_in_range(*deadline_ms) {
                 return None;
             }
-            let mut total = 0usize;
-            for a in args {
+            let mut total = 4usize;
+            for a in argv {
                 // 各断片の長さを足す前に確かめ、超えたらその場で断る（NUL の走査もしない）。
                 total = total.checked_add(4)?.checked_add(a.len())?;
                 if total > max || a.contains(&0) {
@@ -235,7 +245,7 @@ fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<(), ReadError> {
 fn decode(k: u8, p: &[u8]) -> Option<Frame> {
     let chunk = || (!p.is_empty()).then(|| p.to_vec());
     match k {
-        kind::ARGS => decode_args(p).map(Frame::Args),
+        kind::ARGS => decode_args(p),
         kind::STDIN => chunk().map(Frame::Stdin),
         kind::STDOUT => chunk().map(Frame::Stdout),
         kind::STDERR => chunk().map(Frame::Stderr),
@@ -253,7 +263,16 @@ fn decode(k: u8, p: &[u8]) -> Option<Frame> {
     }
 }
 
-fn decode_args(mut p: &[u8]) -> Option<Vec<Vec<u8>>> {
+fn deadline_in_range(ms: u32) -> bool {
+    (1..=MAX_DEADLINE_MS).contains(&ms)
+}
+
+fn decode_args(p: &[u8]) -> Option<Frame> {
+    let (d, mut p) = p.split_first_chunk::<4>()?;
+    let deadline_ms = u32::from_le_bytes(*d);
+    if !deadline_in_range(deadline_ms) {
+        return None;
+    }
     let mut args = Vec::new();
     while !p.is_empty() {
         if args.len() >= MAX_ARGS {
@@ -268,7 +287,10 @@ fn decode_args(mut p: &[u8]) -> Option<Vec<Vec<u8>>> {
         args.push(a.to_vec());
         p = rest;
     }
-    Some(args)
+    Some(Frame::Args {
+        deadline_ms,
+        argv: args,
+    })
 }
 
 /// CRC-32C（Castagnoli。反射多項式 `0x82F63B78`）。値は crates/io の実装と同じ（本 crate は他 crate に依存しない）。
@@ -335,10 +357,16 @@ mod tests {
     /// MAC-4: 全種別が往復し、バイト列が具体値で固定される。
     #[test]
     fn mac4_2273_round_trip_and_layout() {
-        let args = Frame::Args(vec![b"run".to_vec(), b"a b;$(x)".to_vec(), Vec::new()]);
+        let args = Frame::Args {
+            deadline_ms: 300_000,
+            argv: vec![b"run".to_vec(), b"a b;$(x)".to_vec(), Vec::new()],
+        };
         let frames = [
             args.clone(),
-            Frame::Args(Vec::new()),
+            Frame::Args {
+                deadline_ms: MAX_DEADLINE_MS,
+                argv: Vec::new(),
+            },
             Frame::Stdin(b"in".to_vec()),
             Frame::StdinEof,
             Frame::Stdout(vec![0xff, 0]),
@@ -355,8 +383,9 @@ mod tests {
         let crc = crc32c(&[1, 18, 2, 0, 0, 0, 0, 42]).to_le_bytes();
         assert_eq!(b, [&[1, 18, 2, 0, 0, 0, 0, 42][..], &crc].concat());
         let b = enc(&args);
-        assert_eq!(&b[..6], &[1, 1, 23, 0, 0, 0]);
-        assert_eq!(&b[6..13], &[3, 0, 0, 0, b'r', b'u', b'n']);
+        assert_eq!(&b[..6], &[1, 1, 27, 0, 0, 0]);
+        assert_eq!(&b[6..10], &300_000u32.to_le_bytes());
+        assert_eq!(&b[10..17], &[3, 0, 0, 0, b'r', b'u', b'n']);
     }
 
     /// REPAIR-2: 長さ超え・チェックサム不一致・途中切れ・版や種別の不正を、中身を解釈せずに断る。
@@ -402,6 +431,9 @@ mod tests {
             b.extend_from_slice(&c.to_le_bytes());
             b
         };
+        // 期限 1 の後に空の引数が MAX_ARGS + 1 個。
+        let mut too_many_args = 1u32.to_le_bytes().to_vec();
+        too_many_args.extend([0, 0, 0, 0].repeat(MAX_ARGS + 1));
         for b in [
             raw(2, kind::STDIN, b"x"),
             raw(1, 99, b""),
@@ -409,16 +441,25 @@ mod tests {
             raw(1, kind::STDIN_EOF, b"x"),
             raw(1, kind::EXIT, &[2, 0]),
             raw(1, kind::REJECT, &[0]),
-            raw(1, kind::ARGS, &[5, 0, 0, 0, b'a']),
-            raw(1, kind::ARGS, &[1, 0, 0, 0, 0]),
+            raw(1, kind::ARGS, &[1, 0, 0, 0, 5, 0, 0, 0, b'a']),
+            raw(1, kind::ARGS, &[1, 0, 0, 0, 1, 0, 0, 0, 0]),
+            raw(1, kind::ARGS, &[1, 0, 0, 0, 1, 0, 0]),
+            raw(1, kind::ARGS, &too_many_args),
+            // 期限が無い・0・24 時間を 1 ミリ秒超える。
             raw(1, kind::ARGS, &[1, 0, 0]),
-            raw(1, kind::ARGS, &[0, 0, 0, 0].repeat(MAX_ARGS + 1)),
+            raw(1, kind::ARGS, &[0, 0, 0, 0]),
+            raw(1, kind::ARGS, &(MAX_DEADLINE_MS + 1).to_le_bytes()),
         ] {
             assert_eq!(reject_of(&b), RejectReason::Malformed, "{b:?}");
         }
+        let mut p = 1u32.to_le_bytes().to_vec();
+        p.extend([0, 0, 0, 0].repeat(MAX_ARGS));
         assert_eq!(
-            dec(&raw(1, kind::ARGS, &[0, 0, 0, 0].repeat(MAX_ARGS))).unwrap(),
-            Frame::Args(vec![Vec::new(); MAX_ARGS])
+            dec(&raw(1, kind::ARGS, &p)).unwrap(),
+            Frame::Args {
+                deadline_ms: 1,
+                argv: vec![Vec::new(); MAX_ARGS]
+            }
         );
     }
 
@@ -430,8 +471,22 @@ mod tests {
             Frame::Stdout(too_big),
             Frame::Stdin(Vec::new()),
             Frame::Stderr(Vec::new()),
-            Frame::Args(vec![b"a\0b".to_vec()]),
-            Frame::Args(vec![Vec::new(); MAX_ARGS + 1]),
+            Frame::Args {
+                deadline_ms: 1,
+                argv: vec![b"a\0b".to_vec()],
+            },
+            Frame::Args {
+                deadline_ms: 1,
+                argv: vec![Vec::new(); MAX_ARGS + 1],
+            },
+            Frame::Args {
+                deadline_ms: 0,
+                argv: Vec::new(),
+            },
+            Frame::Args {
+                deadline_ms: MAX_DEADLINE_MS + 1,
+                argv: Vec::new(),
+            },
         ] {
             let mut out = Vec::new();
             let e = write_frame(&mut out, &f).unwrap_err();

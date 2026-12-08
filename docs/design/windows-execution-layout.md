@@ -96,6 +96,7 @@ Windows で core・CLI・supervisor を WSL2 ゲストの中で動かし、Windo
   - `/run/fandhe/` の記録にコンテナ ID とマウント先を加え、コンテナ ID から引けるようにする
   - 使う前に記録を検証する（root 所有・symlink でない・マウント ID が `/proc/self/mountinfo` の最上位と一致）
   - ホスト側には所有情報を置かない（WSL の VM が再起動すると記録が古くなり、別のマウントを外す恐れがあるため）
+  - ホストに置くのは所有者ごとの空のロックファイルだけ（`%LOCALAPPDATA%\fandhe-container\locks\<所有者キーの SHA-256 の hex>`。`wsl2::lock_owner`）。「準備 → create」と「delete → 回収」を同じ所有者について直列にするためで、所有情報は書かない。`LOCALAPPDATA` が無ければ一時ディレクトリへ逃がさず `FAILED_PRECONDITION` で断る
   - `/run` は tmpfs なので、VM が再起動するとマウントと記録が一緒に消える
 - 起動時に一括で解除することはしない（別のコンテナのマウントを外さないため）
 - `PreparedLaunch` を外から組み立てられない制約は保つ。記録からの復元は、platform-windows の内側にある検証つきの関数に限る

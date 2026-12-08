@@ -12,6 +12,9 @@
 //!
 //! 前提: 表の子を回収するのは表の口（[`ChildTable::reap_with`]・[`ChildTable::reap_own`]）だけ。表を通さずに
 //! 回収すると PID が使い回されうるまま項目が残る（配線は後続の PR で `init` と `relay` に入る）。
+//!
+//! 試験: 公開の口と実プロセスの `reap_own` の組み合わせは tests/child_table.rs、`waitpid(-1)` を渡す
+//! `reap_with` は本モジュールの単体試験（試験バイナリを再起動した子で実行）で確かめる。
 
 use std::collections::HashMap;
 use std::io;
@@ -22,15 +25,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use crate::reap::{ChildStatus, WaitResult, decode_wait_status};
 
 /// 子の終了の受け手（回収した側が lock の外で 1 回だけ呼ぶ）。
-pub(crate) type OnExit = Box<dyn FnOnce(ChildStatus) + Send>;
+pub type OnExit = Box<dyn FnOnce(ChildStatus) + Send>;
 
 /// [`ChildTable::spawn`] が返す起動ごとの番号（使い回さない）。
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ChildId(u64);
+pub struct ChildId(u64);
 
 /// [`ChildTable::kill`] の結果。
 #[derive(Debug)]
-pub(crate) enum Kill {
+pub enum Kill {
     /// 表にある（未回収の）子へ SIGKILL を送った。
     Sent,
     /// その番号の子は表に無い（回収済み）。何も送っていない。
@@ -50,18 +53,18 @@ impl From<io::Result<()>> for Kill {
 
 /// [`ChildTable::reap_own`] 1 回の結果。
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct OwnReap {
+pub struct OwnReap {
     /// 回収して表から消し、受け手へ渡した子の数。
-    pub(crate) reaped: usize,
+    pub reaped: usize,
     /// `try_wait` が失敗した子の数（表に残し、次の呼び出しで試し直す）。
-    pub(crate) wait_failed: usize,
+    pub wait_failed: usize,
 }
 
 type Entries = (u64, HashMap<u64, (Child, OnExit)>);
 
 /// 中継が起動した子の表。不変条件と前提はモジュールの doc。
 #[derive(Default)]
-pub(crate) struct ChildTable {
+pub struct ChildTable {
     inner: Mutex<Entries>,
 }
 
@@ -70,7 +73,7 @@ impl ChildTable {
     /// 表に入る前の子を取りこぼさない。
     /// - 前提: 回収ループは `waitpid` を [`ChildTable::reap_with`] の中で呼ぶ（std の `spawn` は exec の失敗時に
     ///   自分で子を wait するため、その間に `waitpid(-1)` が回収すると std が panic する）
-    pub(crate) fn spawn(
+    pub fn spawn(
         &self,
         cmd: Command,
         spawner: impl FnOnce(Command) -> io::Result<Child>,
@@ -87,12 +90,12 @@ impl ChildTable {
     /// 回収ループの `waitpid(-1)` 1 回（`wait`）を表の lock の中で呼び、回収した子が表にあれば消して終了を渡す。
     /// 表に無い pid（孤児など）と終了でない状態は無視する。`wait` の結果はそのまま返す。
     /// - 前提: `wait` は待たない（`WNOHANG`）。lock を持ったまま待つと `spawn`・`kill` が止まる
-    pub(crate) fn reap_with(&self, wait: impl FnOnce() -> WaitResult) -> WaitResult {
+    pub fn reap_with(&self, wait: impl FnOnce() -> WaitResult) -> WaitResult {
         let mut t = self.lock();
         let r = wait();
         let done = match r {
             WaitResult::Reaped { pid, status } if !matches!(status, ChildStatus::Other(_)) => {
-                // ponytail: 走査（表は中継の同時接続の上限で小さい）。
+                // 線形走査（表は中継の同時接続の上限で小さく、索引を持つほどではない）。
                 let key = u32::try_from(pid)
                     .ok()
                     .and_then(|pid| t.1.iter().find(|(_, (c, _))| c.id() == pid))
@@ -112,7 +115,7 @@ impl ChildTable {
     /// [`ChildTable::reap_with`] と同じく 1 つの lock の中で行う。
     /// - 前提: 回収ループ（`waitpid(-1)`）と併用しない。先に回収されると `try_wait` が失敗し続け、終了を取りこぼす
     ///   （[`OwnReap::wait_failed`] に数える）
-    pub(crate) fn reap_own(&self) -> OwnReap {
+    pub fn reap_own(&self) -> OwnReap {
         let mut t = self.lock();
         let mut ready = Vec::new();
         let mut wait_failed = 0;
@@ -139,7 +142,7 @@ impl ChildTable {
     }
 
     /// その番号の子がまだ表にある（未回収の）ときだけ SIGKILL を送る。
-    pub(crate) fn kill(&self, id: &ChildId) -> Kill {
+    pub fn kill(&self, id: &ChildId) -> Kill {
         match self.lock().1.get_mut(&id.0) {
             Some((c, _)) => c.kill().into(),
             None => Kill::Absent,
@@ -160,6 +163,10 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    use crate::report::Errno;
+    use crate::sys;
+    use crate::test_reap::{output_within, reap_within};
 
     /// 試験の待ちの上限。
     const LIMIT: Duration = Duration::from_secs(10);
@@ -253,28 +260,86 @@ mod tests {
         assert_eq!(reap_until_exit(&t, &rx), ChildStatus::Exited(5));
     }
 
-    /// 回収（`wait`）は表の lock の中で走り、同時に来た kill は削除の後に動いて、回収済みの子へ送らない（SEC-1）。
+    const REEXEC_ENV: &str = "FANDHE_GUEST_INIT_CHILD_TABLE_REEXEC";
+    const REEXEC_OK_LINE: &str = "guest-init child-table: ok status=Exited(7) kill=Absent echild";
+
+    /// `reap_with` に本物の `waitpid(-1, WNOHANG)` を渡し、回収した子の終了が受け手へ届き、回収の間に起動した
+    /// kill は削除の後に動いて `Absent` になる（SEC-1）。`waitpid(-1)` は同じプロセスの他の試験の子も回収するため、
+    /// 共有の libtest プロセスではなく試験バイナリを再起動した子（`mac4_2273_reap_with_reexec_entry`）で実行する。
     #[test]
-    fn mac4_2273_reap_with_kill_skips_reaped_child() {
+    fn mac4_2273_reap_with_real_wait_then_kill_is_absent() {
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "child_table::tests::mac4_2273_reap_with_reexec_entry",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(REEXEC_ENV, "1")
+        .stdin(Stdio::null());
+        let out = output_within(&mut cmd, reap_within() * 2).unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{:?}\n{stdout}", out.status);
+        assert!(stdout.contains(REEXEC_OK_LINE), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// 上の試験の再起動先。環境変数が無ければ何もしない（共有プロセスで `waitpid(-1)` を呼ばない）。
+    #[test]
+    #[ignore = "re-exec entry for mac4_2273_reap_with_real_wait_then_kill_is_absent"]
+    fn mac4_2273_reap_with_reexec_entry() {
+        if std::env::var_os(REEXEC_ENV).is_none() {
+            return;
+        }
         let t = Arc::new(ChildTable::default());
         let (id, pid, rx) = record(&t, "exit 7");
-        let mut killer = None;
-        let reaped = WaitResult::Reaped {
-            pid,
-            status: ChildStatus::Exited(7),
-        };
-        let r = t.reap_with(|| {
-            // 回収の間は lock を持っている。kill は lock を待ち、削除の後に動く。
-            assert!(t.inner.try_lock().is_err());
-            let (t2, id2) = (t.clone(), ChildId(id.0));
-            killer = Some(thread::spawn(move || t2.kill(&id2)));
-            reaped
-        });
-        assert_eq!(r, reaped);
-        assert_eq!(rx.try_recv(), Ok(ChildStatus::Exited(7)));
-        let k = killer.unwrap().join().unwrap();
+        // kill の結果は期限つきで受ける（join で無期限に待たない）。
+        let (ktx, krx) = mpsc::channel();
+        let mut ktx = Some(ktx);
+        let until = Instant::now() + LIMIT;
+        loop {
+            let r = t.reap_with(|| {
+                // 回収の間は lock を持っている。ここで起動した kill は、待ちに入る時機によらず削除の後に lock を取る。
+                assert!(t.inner.try_lock().is_err());
+                let r = match sys::wait_any_child(true) {
+                    Ok(Some((pid, raw))) => WaitResult::Reaped {
+                        pid,
+                        status: decode_wait_status(raw),
+                    },
+                    Ok(None) => WaitResult::NothingReady,
+                    Err(e) => WaitResult::Failed(Errno::from_io(&e)),
+                };
+                if matches!(r, WaitResult::Reaped { .. })
+                    && let Some(ktx) = ktx.take()
+                {
+                    let (t2, id2) = (t.clone(), ChildId(id.0));
+                    thread::spawn(move || {
+                        let _ = ktx.send(t2.kill(&id2));
+                    });
+                }
+                r
+            });
+            match r {
+                WaitResult::Reaped { pid: got, status } => {
+                    assert_eq!((got, status), (pid, ChildStatus::Exited(7)));
+                    break;
+                }
+                WaitResult::NothingReady => {}
+                other => panic!("{other:?}"),
+            }
+            assert!(Instant::now() < until, "child did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let status = rx.try_recv().unwrap();
+        let k = krx.recv_timeout(LIMIT).unwrap();
         assert!(matches!(k, Kill::Absent), "{k:?}");
         assert!(t.lock().1.is_empty());
+        // 子は本物の回収で消えており、ゾンビは残らない。
+        let e = sys::wait_any_child(true).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(sys::ECHILD));
+        println!("guest-init child-table: ok status={status:?} kill={k:?} echild");
     }
 
     /// 止める相手は番号で引く: 回収済みの A の番号の kill は `Absent` で何も送らず、後から起動した B は生きていて

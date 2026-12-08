@@ -345,6 +345,8 @@ impl StateRoot {
 ///
 /// `XDG_RUNTIME_DIR` が未設定・空・相対パスの rootless は `/tmp` 等へ落とさず
 /// `FailedPrecondition` にする（fail-closed。ERR-2）。
+/// 結果は [`StateRoot::from_override`] と同じ綴りに正規化し、`..` を含む値は拒否する
+/// （省略と同じパスの明示が同じ答えになるように。CLI-1・#5283）。
 fn resolve_default(
     is_root: bool,
     xdg_runtime_dir: Option<OsString>,
@@ -353,7 +355,21 @@ fn resolve_default(
         return Ok(PathBuf::from("/run/fandhe-container"));
     }
     match xdg_runtime_dir.map(PathBuf::from) {
-        Some(dir) if dir.is_absolute() => Ok(dir.join("fandhe-container")),
+        Some(dir) if dir.is_absolute() => {
+            if dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(err(
+                    ErrorCode::FailedPrecondition,
+                    "XDG_RUNTIME_DIR must not contain parent directory components",
+                ));
+            }
+            Ok(dir
+                .components()
+                .collect::<PathBuf>()
+                .join("fandhe-container"))
+        }
         _ => Err(err(
             ErrorCode::FailedPrecondition,
             "XDG_RUNTIME_DIR must be set to an absolute path for rootless state",
@@ -2947,6 +2963,28 @@ mod platform_tests {
         ] {
             assert_eq!(code(resolve_default(false, bad)), "FAILED_PRECONDITION");
         }
+    }
+
+    /// 既定の綴りの揺れが明示（`from_override`）と同じ答えに揃うこと（CLI-1・#5283）。
+    #[cfg(unix)]
+    #[test]
+    fn cli1_5283_default_root_is_normalized_like_override() {
+        for xdg in [
+            "/run/user/7",
+            "/run/user/7/",
+            "/run//user/7",
+            "/run/user/./7",
+        ] {
+            let got = resolve_default(false, Some(OsString::from(xdg))).unwrap();
+            assert_eq!(got, PathBuf::from("/run/user/7/fandhe-container"), "{xdg}");
+            assert_eq!(StateRoot::from_override(got.clone()).unwrap().path(), got);
+        }
+        let e = resolve_default(false, Some(OsString::from("/run/user/../7"))).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::FailedPrecondition);
+        assert_eq!(
+            e.message(),
+            "XDG_RUNTIME_DIR must not contain parent directory components"
+        );
     }
 
     #[test]

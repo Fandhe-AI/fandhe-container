@@ -5328,3 +5328,93 @@ mod op_log_macos_windows {
         assert!(st.success(), "{cmd} failed: {st}");
     }
 }
+
+/// `system state-root` の成功を照合し、stdout の 1 行を返す（#5283・CLI-1）。
+#[cfg(unix)]
+fn state_root_line(args: &[&str], envs: &[(&str, &std::ffi::OsStr)]) -> String {
+    let out = run_env(args, envs);
+    assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+    assert!(out.stderr.is_empty(), "{args:?}: stderr must be empty");
+    let s = String::from_utf8(out.stdout).expect("utf-8");
+    assert_eq!(s.matches('\n').count(), 1, "{args:?}: one line");
+    s
+}
+
+/// CLI-1・OCI-5・#5283: 明示した `--root` は字面の正規化（末尾・重複の `/`・`.`）を経た 1 行で返る。
+/// symlink は辿らないため、別綴りの揃えは対象外（`run_state_root` の doc）。
+#[cfg(unix)]
+#[test]
+fn cli1_5283_state_root_explicit_is_normalized() {
+    for root in ["/a/b", "/a/b/", "/a//b", "/a/./b", "//a/b"] {
+        assert_eq!(
+            state_root_line(&["--root", root, "system", "state-root"], &[]),
+            "/a/b\n",
+            "{root}"
+        );
+    }
+    // 1 行で表せないパスは 5 で、パスは載せない。相対パスは core のまま 2。
+    assert_failure(
+        &run(&["--root", "/a\nb", "system", "state-root"]),
+        5,
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"state root is not representable as one UTF-8 line\"}\n",
+    );
+    assert_failure(
+        &run(&["--root", "rel", "system", "state-root"]),
+        2,
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"INVALID_ARGUMENT\",\"message\":\"state root must be an absolute path\"}\n",
+    );
+    assert_eq!(run(&["system", "state-root", "x"]).status.code(), Some(2));
+}
+
+/// CLI-1・OCI-5・#5283: `--root` の省略と、その答えを明示したときで同じ 1 行になる（起動役の所有者キーが揃う前提）。
+#[cfg(target_os = "linux")]
+#[test]
+fn cli1_5283_state_root_omitted_equals_explicit() {
+    for xdg in [
+        "/run/user/4242",
+        "/run/user/4242/",
+        "/run//user/4242",
+        "/run/user/./4242",
+    ] {
+        let env = [("XDG_RUNTIME_DIR", std::ffi::OsStr::new(xdg))];
+        let omitted = state_root_line(&["system", "state-root"], &env);
+        // 非 root は XDG 配下、root は固定の既定。
+        assert!(
+            omitted == "/run/user/4242/fandhe-container\n" || omitted == "/run/fandhe-container\n",
+            "{xdg}: {omitted:?}"
+        );
+        let explicit = state_root_line(
+            &[
+                "--root",
+                omitted.trim_end_matches('\n'),
+                "system",
+                "state-root",
+            ],
+            &env,
+        );
+        assert_eq!(explicit, omitted, "{xdg}");
+    }
+    // `..` を含む XDG は省略でも答えない（明示で拒否される綴りを既定で通さない）。root は XDG を見ない。
+    let env = [("XDG_RUNTIME_DIR", std::ffi::OsStr::new("/run/user/../4242"))];
+    let out = run_env(&["system", "state-root"], &env);
+    if out.status.code() != Some(0) {
+        assert_failure(
+            &out,
+            5,
+            "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"XDG_RUNTIME_DIR must not contain parent directory components\"}\n",
+        );
+    } else {
+        assert_eq!(out.stdout, b"/run/fandhe-container\n");
+    }
+}
+
+/// CLI-1・OCI-5・#5283: macOS ホストは既定の状態ルートを持たず、省略は 5 で答えない。
+#[cfg(target_os = "macos")]
+#[test]
+fn cli1_5283_state_root_omitted_refused_on_macos_host() {
+    assert_failure(
+        &run(&["system", "state-root"]),
+        5,
+        "{\"level\":\"error\",\"event\":\"cli_error\",\"code\":\"FAILED_PRECONDITION\",\"message\":\"default state root is not defined on a macOS host by design; pass --root or use the Linux guest path\"}\n",
+    );
+}

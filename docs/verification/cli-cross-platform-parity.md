@@ -218,6 +218,7 @@ CLI に `pull` は無いため、plugin-cri の `PullImage` で在庫を埋め�
 | -------- | -------------- | -------- |
 | `image ls` | `image ls --image-root <dir>` | 終了コード・stdout の形式（ヘッダ `REPOSITORY<TAB>TAG<TAB>DIGEST<TAB>SIZE<TAB>MISSING`、0 件はヘッダのみで 0） |
 | `system df` | `system df --image-root <dir>` | 終了コード・stdout の形式（ヘッダ `KEY<TAB>VALUE` と固定順 9 行） |
+| `system state-root` | `[--root <dir>] system state-root`（#5283） | 終了コード・stdout の形式（実効の状態ルートの 1 行。ファイルシステムに触れない） |
 | `image rm` | `image rm [--force] --image-root <dir> <ref>` | 終了コード・`code`・未知の参照は `NOT_FOUND`（3）・使用中は `FAILED_PRECONDITION`（5） |
 | `image prune` | `image prune [--image-root <dir>]`（#2384） | 終了コード・stdout の形式（`deleted` / `deleted-blob` / `undeleted-blob` の行と末尾の `reclaimed-bytes<TAB>n`。0 件は `reclaimed-bytes<TAB>0` のみ）。位置引数・`--force` は `INVALID_ARGUMENT`（2） |
 | `image tag` | `image tag --image-root <dir> <source> <target>` | 終了コード・`code`・未知の source は `NOT_FOUND`（3）・digest の target は `INVALID_ARGUMENT`（2） |
@@ -244,6 +245,7 @@ CLI に `pull` は無いため、plugin-cri の `PullImage` で在庫を埋め�
 | C16 | `image rm --image-root <dir> sha256:<大文字 hex 64>`（digest に見える不正な参照） | 2 / `INVALID_ARGUMENT` | | | | | Linux のみ到達（非 Linux は解決の失敗が先） |
 | C17 | `image rm --image-root <dir> sha512:<hex 128>` | 2 / `INVALID_ARGUMENT` | | | | | Linux のみ到達（非 Linux は解決の失敗が先） |
 | C18 | `image tag --image-root <dir> busybox sha256:<大文字 hex 64>` | 2 / `INVALID_ARGUMENT` | | | | | Linux のみ到達（非 Linux は解決の失敗が先） |
+| C19 | `system state-root x`（余剰） | 2 / `INVALID_ARGUMENT` | | | | | #5283 |
 
 ### C 層の挙動ケース（Linux の参考期待値のみ。macOS / Windows は「前提未達」が既定）
 
@@ -251,6 +253,7 @@ CLI に `pull` は無いため、plugin-cri の `PullImage` で在庫を埋め�
 | -- | -------------- | ------------------ | ----- | ----- | ------- | ---- | ---- |
 | C20 | `image ls --image-root <dir>`（空） | 0 / ヘッダのみ | | 前提未達 | 前提未達 | | |
 | C21 | `system df --image-root <dir>`（空） | 0 / 固定 9 行（値は 0） | | 前提未達 | 前提未達 | | |
+| C32 | `system state-root` と `--root <その答え> system state-root`（#5283） | 0 / 同じ 1 行（非 root は `$XDG_RUNTIME_DIR/fandhe-container`） | | | | | macOS ホストは省略が 5 / `FAILED_PRECONDITION`、明示は 0 / 字面を正規化した 1 行。Windows ホストはゲストへ中継され Linux の答え（補助が無ければ中継の `FAILED_PRECONDITION`）（`docs/design/windows-execution-layout.md` 5 節） |
 | C22 | `image rm --image-root <dir> busybox:latest` | 3 / `NOT_FOUND` | | 前提未達 | 前提未達 | | 空のストア（未 pull の root）での値。pull 済みの root は C31 |
 | C23 | `image ls --image-root <存在しない dir>` | 3 / `NOT_FOUND` | | 前提未達 | 前提未達 | | |
 | C24 | `image ls --image-root <通常ファイル>` | 5 / `FAILED_PRECONDITION` | | 前提未達 | 前提未達 | | |

@@ -132,7 +132,7 @@ pub enum Command {
     State,
     /// イメージ管理（`image ls` / `image rm` / `image tag`。#2221・#2316・CLI-1・OCI-7。サブコマンドは `args::ImageArgs`）。
     Image,
-    /// システム情報（`system df`。#2221・CLI-1・OCI-7。サブコマンドは `args::SystemArgs`）。
+    /// システム情報（`system df`・`system state-root`〔#5283〕。#2221・CLI-1・OCI-7。サブコマンドは `args::SystemArgs`）。
     System,
     /// ユーザー定義ネットワークの定義管理（`network create|rm|ls`。#3066・NET-6・CLI-1。サブコマンドは `args::NetworkArgs`）。
     Network,

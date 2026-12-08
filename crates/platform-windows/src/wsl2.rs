@@ -325,6 +325,17 @@ fn command_line_len(program: &Path, argv: &[&str]) -> usize {
         .fold(prog + 1, usize::saturating_add)
 }
 
+/// 起動前に [`MAX_COMMAND_LINE`] を超えないことを確かめる（超えたら `INVALID_ARGUMENT`。起動しない）。
+fn check_command_line(program: &Path, argv: &[&str]) -> Result<(), Wsl2Error> {
+    if command_line_len(program, argv) > MAX_COMMAND_LINE {
+        return Err(Wsl2Error::new(
+            Wsl2ErrorCode::InvalidArgument,
+            "arguments exceed the Windows command line limit",
+        ));
+    }
+    Ok(())
+}
+
 fn quoted_arg_len(a: &str) -> usize {
     let quote = a.is_empty() || a.contains([' ', '\t']);
     let (mut n, mut backslashes) = (0usize, 0usize);
@@ -421,12 +432,7 @@ pub(crate) fn exec_in_guest_with_program(
     let args = validate_relay_args(args)?;
     let mut argv = vec!["-d", distro.as_str(), "--exec", guest_exe];
     argv.extend(args);
-    if command_line_len(program, &argv) > MAX_COMMAND_LINE {
-        return Err(Wsl2Error::new(
-            Wsl2ErrorCode::InvalidArgument,
-            "arguments exceed the Windows command line limit",
-        ));
-    }
+    check_command_line(program, &argv)?;
     run::run_inherit(program, &argv, timeout, interrupt)
 }
 
@@ -488,6 +494,7 @@ pub(crate) fn query_guest_with_program(
     }
     let mut argv = vec!["-d", distro.as_str(), "--exec", guest_exe];
     argv.extend_from_slice(args);
+    check_command_line(program, &argv)?;
     let out = run::run_capture(
         program,
         &argv,
@@ -792,7 +799,8 @@ mod tests {
         );
     }
 
-    /// WIN-1・ERR-1: 32767 字ちょうどは長さで拒否せず、1 字超えると INVALID_ARGUMENT（ディストリ名に `"` を含む）。
+    /// WIN-1・ERR-1: 中継・問い合わせとも 32767 字ちょうどは長さで拒否せず、1 字超えると INVALID_ARGUMENT
+    /// （ディストリ名に `"` を含む）。
     #[test]
     fn command_line_limit_boundary_with_escaped_distro() {
         let program = Path::new("/nonexistent/wsl.exe");
@@ -829,6 +837,20 @@ mod tests {
             None,
         )
         .unwrap_err();
+        assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument);
+        assert_eq!(e.message(), too_long);
+        // 出力を回収する問い合わせも同じ上限で、起動の前に断る。
+        let query = |total: usize| {
+            let owned: Vec<String> = fill(total)
+                .into_iter()
+                .map(|a| a.into_string().unwrap())
+                .collect();
+            let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+            query_guest_with_program(program, &distro, "/g", &args, Duration::from_secs(1))
+        };
+        let at = query(MAX_COMMAND_LINE);
+        assert!(!matches!(&at, Err(e) if e.message() == too_long), "{at:?}");
+        let e = query(MAX_COMMAND_LINE + 1).unwrap_err();
         assert_eq!(e.code(), Wsl2ErrorCode::InvalidArgument);
         assert_eq!(e.message(), too_long);
     }

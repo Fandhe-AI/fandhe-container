@@ -27,7 +27,7 @@ use fandhe_container_platform_windows::wsl2::test_support::{
 };
 use fandhe_container_platform_windows::wsl2::{
     DistroName, GuestOutput, LaunchRequest, MAX_RELAY_TIMEOUT, MSG_OWNER_LOCK_BUSY, MountError,
-    OwnerId, RelayInterrupt, Wsl2Error, Wsl2ErrorCode, Wsl2Status, wsl_exe_path,
+    MountName, OwnerId, RelayInterrupt, Wsl2Error, Wsl2ErrorCode, Wsl2Status, wsl_exe_path,
 };
 use fandhe_container_platform_windows::wslconfig::{self, WslConfig};
 use fandhe_container_plugin_windows::{
@@ -1036,7 +1036,11 @@ fn preflight_scenarios(root: &Path) {
     );
     // `-` 始まりの ID も `state -- <id>` で問い、create の失敗で解除・delete の NOT_FOUND で回収する。
     let dash = "2b0eed0e5ac3282b4fe86c4687b83dee11f6e40a81ae37a3e8f8c2f74ff68468";
-    let dash_prepared = format!("prepare Ubuntu {dash} b-04359abd9ee3bc30718262c45135e54a");
+    // 共有名は所有者の鍵から実装と同じ式で導く（ID `c1` の共有名とは違う）。
+    let dash_share = MountName::for_container(&OwnerId::parse(dash).expect("dash owner key"));
+    let dash_share = dash_share.as_str();
+    assert_eq!(dash_share, "b-1cb696af1b498e10b1ee2e2e428d2587");
+    let dash_prepared = format!("prepare Ubuntu {dash} {dash_share}");
     assert_eq!(
         share(
             "share-fail-dash-id",
@@ -1045,8 +1049,7 @@ fn preflight_scenarios(root: &Path) {
         ),
         (
             Some(1),
-            "create\narg:--bundle\narg:/mnt/fandhe/b-04359abd9ee3bc30718262c45135e54a\narg:--\narg:-c1\n"
-                .to_owned(),
+            format!("create\narg:--bundle\narg:/mnt/fandhe/{dash_share}\narg:--\narg:-c1\n"),
             format!("lock {dash}\n{dash_prepared}\nrelease <{dash_prepared}>\n")
         )
     );

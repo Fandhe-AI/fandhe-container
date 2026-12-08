@@ -29,7 +29,7 @@ use fandhe_container_platform_windows::wslconfig::VirtiofsState;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 偽 `wsl.exe` のマウント系モード（テストごとに別の状態ファイルを使うため 1 テスト 1 モード）。
-const MODES: [&str; 13] = [
+const MODES: [&str; 14] = [
     "mount_ok",
     "mount_9p",
     "mount_9p_unset",
@@ -43,6 +43,7 @@ const MODES: [&str; 13] = [
     "mount_recover_legacy",
     "mount_recover_slow",
     "mount_recover_ro_run",
+    "mount_collide",
 ];
 
 /// モードごとの名前で偽 `wsl.exe` を置いたディレクトリ（`tests/wsl2_detect.rs` と同じ用意の仕方。
@@ -399,6 +400,88 @@ fn recover_leaves_other_containers_alone() {
     .unwrap();
     assert_eq!(none.found, 0);
     assert_eq!(mounted(&exe), ["/mnt/fandhe/data"]);
+}
+
+/// WIN-1・SEC-1（#5262）: 共有名のマウント先が別のコンテナの記録で埋まっていれば、所有者つきの準備は
+/// `INVALID_ARGUMENT` で拒否し、mount も既存のマウント・記録の変更もしない。自分の記録なら `FAILED_PRECONDITION`。
+///
+/// 所有者の鍵と共有名は起動役（plugin-windows の `map_path_args_in`）と同じ式で導く。別の ID の鍵から同じ名前は
+/// 出ないため、別のコンテナが同じ名前を持つ場面は、鍵 A の共有名を鍵 B の要求に付けて作る。
+#[test]
+fn prepare_rejects_shared_name_used_by_another_container() {
+    let exe = fresh_fake("mount_collide");
+    let key = |id: &str| OwnerId::scoped(Some("/s"), &OwnerId::parse(id).unwrap());
+    let (a, b) = (key("c1"), key("c2"));
+    let name = MountName::for_container(&a);
+    assert_eq!(
+        (a.as_str(), name.as_str()),
+        (
+            "7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3",
+            "b-04359abd9ee3bc30718262c45135e54a"
+        )
+    );
+    let target = format!("/mnt/fandhe/{}", name.as_str());
+    let shared = |host: &str, owner: &OwnerId| {
+        LaunchRequest::new(
+            ubuntu(),
+            vec![SharedMount::new(
+                HostDir::parse(host).unwrap(),
+                name.clone(),
+                false,
+            )],
+        )
+        .unwrap()
+        .with_owner(owner.clone())
+    };
+    let p = prepare_virtiofs_launch_with_program(
+        &exe,
+        VirtiofsState::Enabled,
+        &shared("C:\\a", &a),
+        TIMEOUT,
+    )
+    .unwrap();
+    let held = (
+        vec![target.clone()],
+        vec![(target.clone(), a.as_str().to_string())],
+    );
+    assert_eq!((mounted(&exe), records(&exe)), held);
+
+    let e = prepare_virtiofs_launch_with_program(
+        &exe,
+        VirtiofsState::Enabled,
+        &shared("C:\\b", &b),
+        TIMEOUT,
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e.code(), e.message()),
+        (
+            Wsl2ErrorCode::InvalidArgument,
+            "the shared mount name is used by another container"
+        )
+    );
+    assert!(e.unreleased().is_none());
+    assert_eq!((mounted(&exe), records(&exe)), held);
+
+    // 自分の記録で埋まっているときは名前の衝突ではない。
+    let e = prepare_virtiofs_launch_with_program(
+        &exe,
+        VirtiofsState::Enabled,
+        &shared("C:\\a", &a),
+        TIMEOUT,
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e.code(), e.message()),
+        (
+            Wsl2ErrorCode::FailedPrecondition,
+            "a shared mount target is already mounted"
+        )
+    );
+    assert_eq!((mounted(&exe), records(&exe)), held);
+
+    release_virtiofs_launch_with_program(&exe, &p, TIMEOUT).unwrap();
+    assert!(mounted(&exe).is_empty());
 }
 
 /// 偽 `wsl.exe` のゲスト内の記録に、所有者欄が `marker`（`@legacy` / `@bad`）の行を直接足す。

@@ -315,6 +315,7 @@ fn main() -> ExitCode {
             | "mount_recover_legacy"
             | "mount_recover_slow"
             | "mount_recover_ro_run"
+            | "mount_collide"
     );
     match (mode.as_str(), call) {
         (_, Call::Exec(cmd)) if mount_mode => {

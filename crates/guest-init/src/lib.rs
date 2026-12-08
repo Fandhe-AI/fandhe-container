@@ -6,8 +6,8 @@
 //! 責務は次の 4 点に限る（5・6 は試験専用の追加）。
 //!
 //! 1. `/proc`・`/sys`・`/dev` を mount し、cgroup v2 を mount して非特権ユーザーへ委譲する（[`cgroup`]。
-//!    MAC-4・CORE-3）。ゲスト内 CLI の降格つき起動は [`cgroup`] の `spawn_cli`、1 接続の中継は `relay`
-//!    （受け口と配線は #2273）。
+//!    MAC-4・CORE-3）。ゲスト内 CLI の降格つき起動は [`cgroup`] の `spawn_cli`、1 接続の中継と受け口は `relay`
+//!    （vsock の待ち受けは `init`。#2273）。
 //! 2. カーネルコマンドラインの `fandhe.virtiofs=<tag>:<mountpoint>:<ro|rw>` を untrusted として復号し、
 //!    virtiofs を mount して共有ごとに 1 行を hvc0 へ報告する（[`process::process_directives`]）。
 //! 3. 起動完了マーカー [`READY_MARKER`] を出し、以後は停止要求を受けるまで終了しない。ready の後は
@@ -64,7 +64,7 @@
 //!   （非特権プロセスは PID 1 へシグナルを送れない）。その他の残余は `shutdown::run` の doc の「範囲と残余」。
 //! - 子の回収の残余: `SIGCHLD` 駆動で、子がいない間に別スレッドが作った子も即座に回収する。main スレッド自身の
 //!   panic の後は回収しない（hook の中で回収すると二重 panic の余地が生まれる）。実 VM（本物の PID 1・aarch64）での
-//!   確認は #1628。終了コードの中継（`on_reaped` の配線）は G6（#2273）。
+//!   確認は #1628。
 //! - 静的リンクのビルドと initrd への梱包は `scripts/build-guest-initrd.sh`（`make guest-initrd-build`）。
 //!   梱包までの確認のみで、実機の VM での起動は未確認（#1628）。
 

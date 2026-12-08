@@ -11,7 +11,7 @@
 //! - 番号は使い回さない（回収後に同じ PID の別のプロセスが生まれても、古い番号の kill は届かない）
 //!
 //! 前提: 表の子を回収するのは表の口（[`ChildTable::reap_with`]・[`ChildTable::reap_own`]）だけ。表を通さずに
-//! 回収すると PID が使い回されうるまま項目が残る（`init` への配線は #2273）。
+//! 回収すると PID が使い回されうるまま項目が残る（`init` の回収ループは [`TableWaiter`] で表を通す）。
 //!
 //! 試験: 公開の口と実プロセスの `reap_own` の組み合わせは tests/child_table.rs、`waitpid(-1)` を渡す
 //! `reap_with` は本モジュールの単体試験（試験バイナリを再起動した子で実行）で確かめる。
@@ -22,7 +22,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::reap::{ChildStatus, WaitResult, decode_wait_status};
+use crate::reap::{ChildStatus, ChildWaiter, Event, WaitResult, decode_wait_status};
 
 /// 子の終了の受け手（回収した側が lock の外で 1 回だけ呼ぶ）。
 pub type OnExit = Box<dyn FnOnce(ChildStatus) + Send>;
@@ -151,6 +151,31 @@ impl ChildTable {
 
     fn lock(&self) -> MutexGuard<'_, Entries> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// 回収ループの `waitpid(-1)` を表の口（[`ChildTable::reap_with`]）へ通す [`ChildWaiter`]。
+/// - 前提: 回収ループは `wait_any` を `nohang` で呼ぶ（`reap::step`・`reap::drain`）。待つ呼び出しも
+///   待たずに回収する（lock を持ったまま待たない）
+pub struct TableWaiter<'a, W> {
+    /// 子の表。
+    pub table: &'a ChildTable,
+    /// 実際の `waitpid`（本番は `init` の `LinuxWaiter`）。
+    pub inner: W,
+}
+
+impl<W: ChildWaiter> ChildWaiter for TableWaiter<'_, W> {
+    fn wait_any(&mut self, _nohang: bool) -> WaitResult {
+        let inner = &mut self.inner;
+        self.table.reap_with(|| inner.wait_any(true))
+    }
+
+    fn wait_event(&mut self, timeout: std::time::Duration) -> Event {
+        self.inner.wait_event(timeout)
+    }
+
+    fn pause(&mut self, d: std::time::Duration) {
+        self.inner.pause(d);
     }
 }
 

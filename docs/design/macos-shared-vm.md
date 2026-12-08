@@ -14,7 +14,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 
 - `Vm::launch` は 1 回で 1 VM を構成・起動する。virtiofs 共有は構成時に固定される（`MAX_VIRTIOFS_SHARES` = 8）
 - plugin-macos は 1 コンテナ = 1 VM で、状態はメモリだけに持つ。kill・delete・state は `UNIMPLEMENTED`。要求本体は `Vec<String>` の暫定ワイヤー契約
-- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継本体（`crates/guest-init/src/relay.rs`。下の「中継の約束」）は実装済みで、受け口（vsock の accept・CID の判定）と init への配線（G6・#2273）は未実装。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）までで、子は作らない。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
+- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継（`crates/guest-init/src/relay.rs`。下の「中継の約束」）と受け口（vsock の待ち受け・CID の判定・同時接続の上限・停止中の拒否。#2273）は実装済みで、guest-init が ready の前に待ち受ける。ホスト側の plugin-macos からの接続は #2281。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）を持ち、子は中継の CLI だけを作る。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
 - 詳細は [macos-vm-strategy.md](macos-vm-strategy.md) の「現状の事実」を参照
 
 ## 設計上の制約
@@ -113,10 +113,14 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   - ゲスト内 CLI の起動は、systemd-run を介さず、委譲済みの cgroup 配下へ supervisor を直接 spawn する承認済みの別経路（ゲスト向けの起動モード）とする。`privilege_gate` の判定と systemd 経路は変えず、ゲスト向けモードは明示的な構成（ビルドの feature または固定の起動引数）でのみ有効にする。通常の Linux ホストで誤って有効にならないことを試験で確かめる
   - 実装課題として、(1) guest-init の cgroup 委譲と非特権ユーザーへの降格、(2) ゲスト向け supervisor 起動モード（cli）、(3) ゲスト内の subordinate ID の供給を新規に起票する（起票は #1906 の承認後。G6・G9 の依存に加える）
   - 実装状況: (1) は #4658、(2) は #4659 で実装済み。有効化は CLI のグローバルフラグ `--guest-cgroup` と supervisor の起動引数 `--guest-cgroup` だけで、ゲスト外（自分の cgroup が `/fandhe/cli` でない）の CLI の `start` と、capability を持つ supervisor は拒否する。delete はフラグに依らず、記録のスコープがゲストのものなら設計の順で回収する。配置の記録前に start が失敗したら、CLI が supervisor の終了を待ってスコープを同じ順で回収する（コンテナ cgroup が残れば消さない）。回収順序は `crates/core/src/cgroups/guest_scope.rs`。ゲスト相当の環境での 2 コンテナ以上の同時起動と非 root の CLI からの delete の確認は #2282 で行う。exec の委譲スコープでの再実行はゲスト向けに切り替えていない
-- ホストとゲストの制御経路: vsock（`VZVirtioSocketDevice`）。**接続の方向はホスト開始・ゲスト受け側に統一する**。guest-init がゲスト内の固定ポート（案: 1024。実装 issue で確定）で `listen` し、保持役配下の plugin-macos が `VZVirtioSocketDevice` の `connectToPort` で接続する（VM のデバイスに触れるのは plugin-macos だけ）。ゲストからホストへ接続する経路は作らない（ホスト側にゲスト由来の待受を持たない）。シリアルコンソール（hvc0）は起動時の報告と ready マーカー専用で、制御には使わない
+- ホストとゲストの制御経路: vsock（`VZVirtioSocketDevice`）。**接続の方向はホスト開始・ゲスト受け側に統一する**。guest-init がゲスト内の固定ポート 1024（`init` の `RELAY_PORT`。#2273）で `listen` し、保持役配下の plugin-macos が `VZVirtioSocketDevice` の `connectToPort` で接続する（VM のデバイスに触れるのは plugin-macos だけ）。ゲストからホストへ接続する経路は作らない（ホスト側にゲスト由来の待受を持たない）。シリアルコンソール（hvc0）は起動時の報告と ready マーカー専用で、制御には使わない
 - **承認事項**: `objc2-virtualization` に vsock 関連の feature（`VZVirtioSocketDevice*` など）を足す必要がある。依存の更新にあたるため [dependency-policy](../../.claude/rules/dependency-policy.md) に従いユーザー承認を要する
 - 接続元の確認: ゲスト側の受け口（G6）は accept した peer の CID が `VMADDR_CID_HOST`（2）であることを検証し、それ以外は即切断する。ホスト側の接続（G5）は固定ポートへ接続するだけで、待受（listen）を持たない。network namespace は vsock を分離しないため、コンテナから `socket(AF_VSOCK, …)` を使わせないよう seccomp で拒否し、結合試験で確かめる（実装済み・#2277・CORE-5・SEC-1。`socket` の第 1 引数の下位 32 bit が 40 のとき `EPERM`。カーネルの `int` への切り詰めに合わせ上位 32 bit は見ない。`io_uring` の `IORING_OP_SOCKET`〔Linux 5.19 以降〕は `socket(2)` を通らず引数ルールでは止められないため、`io_uring_setup`・`io_uring_enter`・`io_uring_register` を既定で `ERRNO(EPERM)` で拒否して抜け道を閉じる。#4751 のオーナー判断 2026-11-13・#4803・CORE-5・SEC-1・MAC-4。他ランタイムも同じ既定: moby/moby#46762〔Docker 25.0.0 から EPERM〕・containerd/containerd#9320〔2.0 から〕。再び許す opt-in は作らず、要望は TASK-128 で扱う）。ホスト側の CLI・plugin と保持役の間は UDS の peer UID 照合で守る（PLUG-12）
 - 中継の契約: Windows の起動役の中継（[windows-execution-layout.md](windows-execution-layout.md)）と同じ形にする。引数の配列・標準入出力・終了コードを中継し、シェルを経由させない。ゲスト内のバイナリは固定の絶対パスで呼び、`PATH` を探さない。フレームは長さの上限とチェックサムつき（REPAIR-2）。plugin のフレーム（PLUG-2）を再利用するかは実装 issue で決める
+- 受け口（ゲスト側。`relay::Gate`・試験は `crates/guest-init/tests/relay_wiring.rs` と `init` の単体試験。MAC-4・SEC-1・#2273）:
+  CID が 2 でない接続・同時 8 接続を超えた接続・停止の手順に入った後の接続は、フレームを返さずに閉じて `op=relay-accept` の行を残す。
+  受け付けた後に停止へ入った接続は CLI を起動せず `Reject(Spawn)` を返す。計装行は子の表の lock の外で書く（#5278）。
+  中継の CLI の終了は、PID 1 の回収（`waitpid(-1)`）が子の表を通して中継へ渡す
 - 中継の約束（ゲスト側。1 接続 = CLI の 1 回の実行。`crates/guest-init/src/relay.rs`・試験は `crates/guest-init/tests/relay.rs`。MAC-4・CLI-1・#2273）
   1. 期限は 1 つ: 数え始めは接続を受けた時、終わりは最後のフレーム（`Exit`・`Reject`）。値はホストがサブコマンドに合わせて決め、
      最初の `Args` フレームの先頭 4 バイト（`deadline_ms`。u32 LE・1 ミリ秒〜24 時間。範囲外は `Malformed`）で渡す。
@@ -136,7 +140,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 - 状態ファイル: ゲスト内の `/run/fandhe-container/<id>/state.json`（OCI-5 の (1)。上記の非特権ユーザーが書ける `/run` 配下の所有で用意する）。ホストに置くのは項目 1 の所属記録だけ
 - ログ: コンテナと supervisor のログはゲスト内に置く（SUP-7 の回転規則）。ホストの `logs` はゲスト内の CLI を中継して読む。hvc0 のコンソールログは guest-init の診断専用
 - ゲスト向けバイナリ: core・supervisor・CLI を `aarch64-unknown-linux-musl` の静的リンクでビルドし、`scripts/build-guest-initrd.sh` で initrd に入れる（またはデータディスクに置く。サイズで判断）。梱包は `scripts/build-guest-initrd.sh --with-runtime`（#2275）で実装済みで、固定パスは `/usr/libexec/fandhe-container/`（root 所有・0755。CLI と supervisor は同じディレクトリ。launcher は入れない）。サイズと実リンクの状況は [guest-initrd-size.md](measurements/guest-initrd-size.md)。musl で型検査しているのは guest-init だけなので、`cross-target-check` に CLI・supervisor の musl 型検査を足す
-- guest-init（#1823・#1875）に足すもの: 子の `waitpid` ループと孤児の回収、協調停止（ホストの停止要求 → ゲスト内のコンテナ停止 → `sync` → `reboot(RB_POWER_OFF)`。期限を過ぎたらホストが VZ の強制停止へ切り替える）、子を動かす前の fd 起点の mount（#2080 の P2-4。`openat`＋`O_NOFOLLOW` → `/proc/self/fd`、または `open_tree` / `move_mount`）、vsock の受け口とゲスト内 CLI の起動、doc の「TASK-115 で未実装」の記述の修正。#1823 の決定（workspace のメンバー crate・musl・arm64 のみ）は変えない
+- guest-init（#1823・#1875）に足すもの: 子の `waitpid` ループと孤児の回収、協調停止（ホストの停止要求 → ゲスト内のコンテナ停止 → `sync` → `reboot(RB_POWER_OFF)`。期限を過ぎたらホストが VZ の強制停止へ切り替える）、子を動かす前の fd 起点の mount（#2080 の P2-4。`openat`＋`O_NOFOLLOW` → `/proc/self/fd`、または `open_tree` / `move_mount`）、vsock の受け口とゲスト内 CLI の起動（#2273 で実装済み）、doc の「TASK-115 で未実装」の記述の修正。#1823 の決定（workspace のメンバー crate・musl・arm64 のみ）は変えない
 - 協調停止を先行させるか: 協調停止と回収は 1 コンテナ = 1 VM の現状でも書き込みの損失を減らすので、共用 VM の実装より先に着手できる順序にする。ただし #1906 への依存は付ける
 - 採らなかった案: (ii) は分離機構の二重実装になり、core の試験資産が効かず、REPAIR-1 の波及最小化にも反する
 

@@ -7,7 +7,7 @@
 //! - 階層: `fandhe` と `fandhe/containers` は controller を束ねるだけ（no internal process 制約のためプロセスを
 //!   置かない）。`fandhe/cli` は CLI 用のリーフで `subtree_control` を有効にしない
 //! - 3 つとも [`GUEST_UID`]:[`GUEST_GID`] 所有。ID は数値で扱い `/etc/passwd` を読まない
-//! - 未実装（REPAIR-3）: `spawn_cli` を `relay` へ渡す配線（vsock の受け口）は G6（#2273）、実 VM での確認は #2282
+//! - `spawn_cli` は `init` が中継の受け口（`relay::Gate`）へ渡す。実 VM での確認は #2282
 
 use std::io;
 use std::path::Path;

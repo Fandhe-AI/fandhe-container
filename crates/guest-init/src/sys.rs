@@ -723,14 +723,6 @@ fn check(rc: i32) -> io::Result<()> {
 /// ゲスト内 CLI の中継の vsock の待ち受け（`socket`・`bind`・`listen`・`accept4`。MAC-4・#2273）。
 ///
 /// 接続元の判定（ホストの CID だけを受けるか）は呼び出し元が [`accept`](vsock::accept) の返す CID で行う。
-/// 本番の呼び出し元（PID 1 の中継）は後続の PR で入るため、今は試験だけが使う（下の `expect`）。
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "PID 1 への配線（#2273 の後続の PR）で使われたら外す"
-    )
-)]
 pub mod vsock {
     use super::{EINVAL, ENOSYS, O_CLOEXEC, SUPPORTED, check, wrap_fd};
     use std::io;

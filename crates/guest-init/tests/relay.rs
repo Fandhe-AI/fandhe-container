@@ -246,6 +246,8 @@ fn mac4_2273_exit_unwritable_until_deadline_replies_timeout() {
     while let Ok(n) = filler.write(&[0u8; 4096]) {
         filled += n;
     }
+    // O_NONBLOCK はファイル記述（`guest` と共有）の属性なので戻してから閉じる（#5298）。
+    filler.set_nonblocking(false).unwrap();
     drop(filler);
     send(&mut h, &args(500, "true"));
     send(&mut h, &Frame::StdinEof);

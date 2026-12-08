@@ -29,6 +29,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fandhe-container-guest-init"
+version = "0.0.0"
+
+[[package]]
 name = "fandhe-container-io"
 version = "0.0.0"
 dependencies = [
@@ -59,6 +63,7 @@ dependencies = [
 name = "fandhe-container-plugin-macos"
 version = "0.0.0"
 dependencies = [
+ "fandhe-container-guest-init",
  "fandhe-container-platform-macos",
  "fandhe-container-plugin",
  "serde",

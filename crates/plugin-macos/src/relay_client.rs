@@ -7,12 +7,18 @@
 //!   1 バイトずつ送られても期限は延びない（REPAIR-5）
 //! - 出力: stdout・stderr はそれぞれ [`MAX_OUTPUT`] まで。超えたら読むのをやめて `OutputTooLarge`
 //! - 結果: `Exit` は [`RelayOutput`]、それ以外は [`RelayError`]（`code()` は記録用の固定語彙。REPAIR-4）
+//! - 計装: 本モジュールは記録しない。[`run`] はすべての終了経路で結果と経過時間を持つ [`RelayRun`] を返し、
+//!   記録は配線する呼び出し元（adapter の op sink など）が行う（REPAIR-4）
+//! - 入力の上限: 引数の件数（`MAX_ARGS`）と符号化後の長さ（`MAX_PAYLOAD`）は借用のまま checked 演算で
+//!   確かめ、通ってから複製する（無制限確保の防止）
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use fandhe_container_guest_init::frame::{self, Frame, MAX_DEADLINE_MS, ReadError};
+use fandhe_container_guest_init::frame::{
+    self, Frame, MAX_ARGS, MAX_DEADLINE_MS, MAX_PAYLOAD, ReadError,
+};
 pub use fandhe_container_guest_init::frame::{ExitStatus, RejectReason};
 
 /// stdout・stderr それぞれの受け取りの上限（1 MiB。無制限確保の防止）。
@@ -69,15 +75,23 @@ impl RelayError {
     }
 }
 
+/// 1 回の中継の記録（REPAIR-4）。成功・失敗のどの経路でも [`run`] がこれを返す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayRun {
+    /// 中継の結果。記録には `RelayError::code` を使う。
+    pub result: Result<RelayOutput, RelayError>,
+    /// [`run`] の呼び出しから戻るまでの経過時間。
+    pub elapsed: Duration,
+    /// `StdinEof` を書けなかったときの種別。ゲストは `Args` だけで断って閉じることがあるため、
+    /// 書けなくても返答を読みに行く。失敗そのものは `result` に載らないのでここに残す。
+    pub stdin_eof_error: Option<ErrorKind>,
+}
+
 /// 1 回の中継を行う。`conn` は接続済みの blocking のストリーム（本番は vsock の fd を包んだもの）。
 /// - `deadline`: ゲストへ渡す期限（1 ミリ秒〜24 時間）。ホストは `deadline` + [`REPLY_MARGIN`] まで待つ
 /// - `argv`: CLI の引数（`argv[0]` を含めない）。シェルを経由しない
 /// - 前提: 呼び出し後の `conn` は読み書きの途中で止まり得るため再利用しない（1 接続 = 1 回）
-pub fn run(
-    conn: &UnixStream,
-    deadline: Duration,
-    argv: &[&[u8]],
-) -> Result<RelayOutput, RelayError> {
+pub fn run(conn: &UnixStream, deadline: Duration, argv: &[&[u8]]) -> RelayRun {
     run_with_margin(conn, deadline, REPLY_MARGIN, argv)
 }
 
@@ -86,6 +100,45 @@ fn run_with_margin(
     deadline: Duration,
     margin: Duration,
     argv: &[&[u8]],
+) -> RelayRun {
+    let t0 = Instant::now();
+    let mut stdin_eof_error = None;
+    let result = relay(conn, t0, deadline, margin, argv, &mut stdin_eof_error);
+    RelayRun {
+        result,
+        elapsed: t0.elapsed(),
+        stdin_eof_error,
+    }
+}
+
+/// `Args` の契約（件数・符号化後の長さ・NUL）を借用のまま確かめる。符号化の形は `frame` の
+/// `Args`（`deadline_ms: u32` の後に要素ごとに `len: u32 | バイト列`）。
+fn check_argv(argv: &[&[u8]]) -> Result<(), RelayError> {
+    if argv.len() > MAX_ARGS {
+        return Err(RelayError::InvalidRequest);
+    }
+    let max = usize::try_from(MAX_PAYLOAD).map_err(|_| RelayError::InvalidRequest)?;
+    let mut total = 4usize;
+    for a in argv {
+        total = total
+            .checked_add(4)
+            .and_then(|t| t.checked_add(a.len()))
+            .filter(|t| *t <= max)
+            .ok_or(RelayError::InvalidRequest)?;
+        if a.contains(&0) {
+            return Err(RelayError::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
+fn relay(
+    conn: &UnixStream,
+    t0: Instant,
+    deadline: Duration,
+    margin: Duration,
+    argv: &[&[u8]],
+    stdin_eof_error: &mut Option<ErrorKind>,
 ) -> Result<RelayOutput, RelayError> {
     let deadline_ms = u32::try_from(deadline.as_millis())
         .ok()
@@ -93,8 +146,9 @@ fn run_with_margin(
         .ok_or(RelayError::InvalidRequest)?;
     let end = deadline
         .checked_add(margin)
-        .and_then(|d| Instant::now().checked_add(d))
+        .and_then(|d| t0.checked_add(d))
         .ok_or(RelayError::InvalidRequest)?;
+    check_argv(argv)?;
     let args = Frame::Args {
         deadline_ms,
         argv: argv.iter().map(|a| a.to_vec()).collect(),
@@ -105,8 +159,10 @@ fn run_with_margin(
         k => io_error(k),
     })?;
     // ゲストは `Args` だけで断って閉じることがある（`Reject(Spawn)` など）。書けなくても返答を読みに行き、
-    // 返答が無ければ読みの側で `Closed`・`Timeout` になる。
-    let _ = frame::write_frame(&mut io, &Frame::StdinEof);
+    // 返答が無ければ読みの側で `Closed`・`Timeout` になる。失敗の種別は `RelayRun` に残す。
+    if let Err(e) = frame::write_frame(&mut io, &Frame::StdinEof) {
+        *stdin_eof_error = Some(e.kind());
+    }
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     loop {
         match frame::read_frame(&mut io) {
@@ -190,7 +246,6 @@ impl Write for Bounded<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fandhe_container_guest_init::frame::MAX_PAYLOAD;
     use std::thread;
 
     const ECHO: &[&[u8]] = &[b"state", b"c1"];
@@ -223,7 +278,9 @@ mod tests {
             send(g, Frame::Stdout(b"ning".to_vec()));
             send(g, Frame::Exit(ExitStatus::Code(3)));
         });
-        let got = run(&host, Duration::from_millis(1500), ECHO).unwrap();
+        let got = run(&host, Duration::from_millis(1500), ECHO)
+            .result
+            .unwrap();
         assert_eq!(
             got,
             RelayOutput {
@@ -245,7 +302,7 @@ mod tests {
     #[test]
     fn mac4_2281_reject_keeps_guest_reason() {
         let (host, h) = guest(|g| send(g, Frame::Reject(RejectReason::Spawn)));
-        let e = run(&host, Duration::from_secs(1), ECHO).unwrap_err();
+        let e = run(&host, Duration::from_secs(1), ECHO).result.unwrap_err();
         assert_eq!(e, RelayError::Rejected(RejectReason::Spawn));
         assert_eq!(e.code(), "rejected-spawn");
         h.join().unwrap();
@@ -256,7 +313,7 @@ mod tests {
     fn mac4_2281_close_before_final_frame_is_closed() {
         let (host, h) = guest(|g| send(g, Frame::Stdout(b"x".to_vec())));
         assert_eq!(
-            run(&host, Duration::from_secs(1), ECHO),
+            run(&host, Duration::from_secs(1), ECHO).result,
             Err(RelayError::Closed)
         );
         h.join().unwrap();
@@ -267,7 +324,7 @@ mod tests {
     fn mac4_2281_wrong_direction_and_corrupt_frames_are_protocol_errors() {
         let (host, h) = guest(|g| send(g, Frame::Stdin(b"x".to_vec())));
         assert_eq!(
-            run(&host, Duration::from_secs(1), ECHO),
+            run(&host, Duration::from_secs(1), ECHO).result,
             Err(RelayError::Protocol(RejectReason::Unexpected))
         );
         h.join().unwrap();
@@ -281,7 +338,7 @@ mod tests {
             g.write_all(&buf).unwrap();
         });
         assert_eq!(
-            run(&host, Duration::from_secs(1), ECHO),
+            run(&host, Duration::from_secs(1), ECHO).result,
             Err(RelayError::Protocol(RejectReason::Checksum))
         );
         h.join().unwrap();
@@ -301,7 +358,7 @@ mod tests {
             }
         });
         assert_eq!(
-            run(&host, Duration::from_secs(5), ECHO),
+            run(&host, Duration::from_secs(5), ECHO).result,
             Err(RelayError::OutputTooLarge)
         );
         drop(host);
@@ -319,7 +376,7 @@ mod tests {
             (Duration::from_secs(1), &[b"a\0b".as_slice()][..]),
         ] {
             assert_eq!(
-                run(&host, d, argv),
+                run(&host, d, argv).result,
                 Err(RelayError::InvalidRequest),
                 "{d:?}"
             );
@@ -350,8 +407,9 @@ mod tests {
             Duration::from_millis(200),
             ECHO,
         );
-        assert_eq!(got, Err(RelayError::Timeout));
+        assert_eq!(got.result, Err(RelayError::Timeout));
         let took = t0.elapsed();
+        assert!(got.elapsed >= Duration::from_millis(300) && got.elapsed <= took);
         assert!(
             took >= Duration::from_millis(300) && took < Duration::from_secs(2),
             "{took:?}"
@@ -368,8 +426,72 @@ mod tests {
             Duration::from_millis(200),
             ECHO,
         );
-        assert_eq!(got, Err(RelayError::Timeout));
+        assert_eq!(got.result, Err(RelayError::Timeout));
+        assert!(
+            got.elapsed >= Duration::from_millis(300),
+            "{:?}",
+            got.elapsed
+        );
         drop(host);
         h.join().unwrap();
+    }
+
+    /// MAC-4・資源の上限: 件数・符号化後の長さが上限を超える引数は、複製の前に断り何も送らない。
+    /// 100 万件 × 64 KiB（複製すれば約 64 GiB）を渡しても即座に `InvalidRequest` で戻る。
+    #[test]
+    fn mac4_2281_oversized_argv_is_rejected_before_copy() {
+        let big = vec![b'a'; usize::try_from(MAX_PAYLOAD).unwrap()];
+        let many: Vec<&[u8]> = vec![big.as_slice(); 1_000_000];
+        let long: Vec<&[u8]> = vec![big.as_slice(); MAX_ARGS];
+        let just: Vec<&[u8]> = vec![b"".as_slice(); MAX_ARGS];
+        assert_eq!(check_argv(&many), Err(RelayError::InvalidRequest));
+        assert_eq!(check_argv(&long), Err(RelayError::InvalidRequest));
+        assert_eq!(
+            check_argv(&[big.as_slice()]),
+            Err(RelayError::InvalidRequest)
+        );
+        assert_eq!(check_argv(&[&big[..big.len() - 8]]), Ok(()));
+        assert_eq!(check_argv(&just), Ok(()));
+
+        let (host, mut g) = UnixStream::pair().unwrap();
+        for argv in [&many, &long] {
+            assert_eq!(
+                run(&host, Duration::from_secs(1), argv).result,
+                Err(RelayError::InvalidRequest)
+            );
+        }
+        drop(host);
+        let mut rest = Vec::new();
+        g.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "{} bytes sent", rest.len());
+    }
+
+    /// REPAIR-4: 成功・失敗のどの終了経路でも、結果と経過時間を持つ `RelayRun` が返る。
+    #[test]
+    fn repair4_2281_every_exit_path_returns_result_and_elapsed() {
+        type Reply = fn(&mut UnixStream);
+        let cases: [(Reply, &str); 4] = [
+            (|g| send(g, Frame::Exit(ExitStatus::Code(0))), "ok"),
+            (
+                |g| send(g, Frame::Reject(RejectReason::Spawn)),
+                "rejected-spawn",
+            ),
+            (|_| {}, "closed"),
+            (|g| send(g, Frame::StdinEof), "protocol"),
+        ];
+        for (reply, code) in cases {
+            let (host, h) = guest(reply);
+            let t0 = Instant::now();
+            let r = run(&host, Duration::from_secs(5), ECHO);
+            let took = t0.elapsed();
+            assert_eq!(r.result.as_ref().err().map_or("ok", RelayError::code), code);
+            assert!(r.elapsed > Duration::ZERO && r.elapsed <= took, "{code}");
+            assert_eq!(r.stdin_eof_error, None, "{code}");
+            h.join().unwrap();
+        }
+        let (host, _g) = UnixStream::pair().unwrap();
+        let r = run(&host, Duration::ZERO, ECHO);
+        assert_eq!(r.result, Err(RelayError::InvalidRequest));
+        assert!(r.elapsed < Duration::from_secs(1));
     }
 }

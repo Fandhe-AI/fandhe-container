@@ -48,7 +48,8 @@ fn mac4_2281_real_relay_returns_exit_code_and_output() {
         &host,
         Duration::from_secs(10),
         &[b"-c", b"printf out; printf err >&2; exit 3"],
-    );
+    )
+    .result;
     assert_eq!(
         got,
         Ok(RelayOutput {
@@ -64,7 +65,7 @@ fn mac4_2281_real_relay_returns_exit_code_and_output() {
 #[test]
 fn mac4_2281_real_relay_spawn_failure_is_rejected() {
     let (host, h) = guest("bin/sh");
-    let got = relay_client::run(&host, Duration::from_secs(10), &[b"-c", b"exit 0"]);
+    let got = relay_client::run(&host, Duration::from_secs(10), &[b"-c", b"exit 0"]).result;
     assert_eq!(got, Err(RelayError::Rejected(RejectReason::Spawn)));
     h.join().unwrap();
 }
@@ -78,7 +79,8 @@ fn mac4_2281_real_relay_deadline_is_enforced_by_guest() {
         &host,
         Duration::from_millis(300),
         &[b"-c", b"exec sleep 30"],
-    );
+    )
+    .result;
     assert_eq!(got, Err(RelayError::Rejected(RejectReason::Timeout)));
     let took = t0.elapsed();
     assert!(

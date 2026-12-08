@@ -123,6 +123,17 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
         ["-d", "Ubuntu", "--exec", guest, "--version"] if *guest == GUEST_CLI => {
             return guest_version(exe, dir);
         }
+        // 実効の状態ルート: `--root` があればその値、無ければ `/s`（省略と明示が同じ実効ルートを指す場面）。
+        ["-d", "Ubuntu", "--exec", guest, q @ ..]
+            if *guest == GUEST_CLI && q.ends_with(&["system", "state-root"]) =>
+        {
+            let root = match q {
+                ["--root", r, ..] => r,
+                _ => "/s",
+            };
+            println!("{root}");
+            return ExitCode::SUCCESS;
+        }
         _ => {}
     }
     fs::write(dir.join(MARKER), b"1").expect("marker");
@@ -145,8 +156,8 @@ fn fake_wsl(exe: &Path, args: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         ["exit", n] => ExitCode::from(n.parse::<u8>().expect("exit code")),
-        // 共有の場面: 受けた引数を写し、`guest-exit` の終了コード（無ければ 0）で終わる。
-        [sub @ ("create" | "delete"), items @ ..] => {
+        // 共有の場面: 受けた引数を写し、`guest-exit` の終了コード（無ければ 0）で終わる（`--root` は写さない）。
+        [sub @ ("create" | "delete"), items @ ..] | ["--root", _, sub @ "delete", items @ ..] => {
             println!("{sub}");
             for i in items {
                 println!("arg:{i}");
@@ -952,9 +963,9 @@ fn preflight_scenarios(root: &Path) {
         (r.code, r.stdout, log)
     };
     let create = ["create", "--bundle", "C:\\bundle", "c1"];
-    let prepared = "prepare Ubuntu 2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92 b-685f923c261c4087df9c721f2005d6e3";
+    let prepared = "prepare Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3 b-04359abd9ee3bc30718262c45135e54a";
     let relayed =
-        "create\narg:--bundle\narg:/mnt/fandhe/b-685f923c261c4087df9c721f2005d6e3\narg:c1\n";
+        "create\narg:--bundle\narg:/mnt/fandhe/b-04359abd9ee3bc30718262c45135e54a\narg:c1\n";
     assert_eq!(
         share("share-ok", "0", &create),
         (Some(0), relayed.to_owned(), format!("{prepared}\n"))
@@ -972,7 +983,7 @@ fn preflight_scenarios(root: &Path) {
         (
             Some(0),
             "delete\narg:--force\narg:c1\n".to_owned(),
-            "release_container Ubuntu 2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92\n".to_owned()
+            "release_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n".to_owned()
         )
     );
     // NOT_FOUND の後は同じ状態ルートの `state` もコンテナが無いと答えたときだけ回収する。
@@ -981,7 +992,16 @@ fn preflight_scenarios(root: &Path) {
         (
             Some(3),
             "delete\narg:c1\n".to_owned(),
-            "release_container Ubuntu 2f125dbbf456d3eb13b398d879103738689f6b238cf617b534ba849b36140b92\n".to_owned()
+            "release_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n".to_owned()
+        )
+    );
+    // `--root` の省略で作った共有を、同じ実効の状態ルートを明示した `delete` で回収する（#5283）。
+    assert_eq!(
+        share("share-delete-explicit-root", "0", &["--root", "/s", "delete", "c1"]),
+        (
+            Some(0),
+            "delete\narg:c1\n".to_owned(),
+            "release_container Ubuntu 7734b86a3e5863f7cb515bc0961d676098c2a66608f40e3355a5b90cdf0ce1c3\n".to_owned()
         )
     );
     fs::write(dir.join("state-exit"), "0").expect("state-exit");
@@ -1017,8 +1037,7 @@ fn preflight_scenarios(root: &Path) {
             Some(5),
             line(
                 "FAILED_PRECONDITION",
-                "the WSL2 shared mount could not be prepared. \
-                 A share left by a create is released by a delete with the same --root (omitted or given)"
+                "the WSL2 shared mount could not be prepared"
             )
             .as_str()
         )

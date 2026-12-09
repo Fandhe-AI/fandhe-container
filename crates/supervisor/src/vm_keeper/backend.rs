@@ -72,12 +72,24 @@ impl std::io::Write for LineCount {
 
 /// 子の終了状況と stderr の量を 1 行で出す（stderr は untrusted のため本文は出さない。REPAIR-4）。
 ///
-/// 停止の失敗（`termination` が `shutdown_failed`）では `code` に構造化エラーのコードを、stderr を取れなければ量を `null` で出す。
+/// - level: 終了コード 0 の終了だけ `info`、それ以外（kill・非 0・停止の失敗）は `warn`
+/// - 停止の失敗では `code` に構造化エラーのコードを出す。終了状況を取れなければ `termination` は `shutdown_failed`、
+///   stderr を取れなければ量を `null` で出す
 fn log_backend_exit(
     termination: Option<PluginTermination>,
     code: Option<ErrorCode>,
     stderr: Option<&PluginStderr>,
 ) {
+    let line = backend_exit_line(termination, code, stderr);
+    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+}
+
+/// [`log_backend_exit`] の 1 行（改行つき）。
+fn backend_exit_line(
+    termination: Option<PluginTermination>,
+    code: Option<ErrorCode>,
+    stderr: Option<&PluginStderr>,
+) -> String {
     let (kind, exit_code) = match termination {
         Some(PluginTermination::Exited { code: Some(c) }) => ("exited", c.to_string()),
         Some(PluginTermination::Exited { code: None }) => ("exited", "null".to_owned()),
@@ -87,15 +99,18 @@ fn log_backend_exit(
         Some(_) => ("other", "null".to_owned()),
         None => ("shutdown_failed", "null".to_owned()),
     };
+    let level = match (termination, code) {
+        (Some(PluginTermination::Exited { code: Some(0) }), None) => "info",
+        _ => "warn",
+    };
     let code = code.map_or_else(|| "null".to_owned(), |c| format!("\"{}\"", c.as_str()));
     let (bytes, truncated) = stderr.map_or_else(
         || ("null".to_owned(), "null".to_owned()),
         |s| (s.total_bytes().to_string(), s.is_truncated().to_string()),
     );
-    let line = format!(
-        "{{\"level\":\"info\",\"event\":\"vm_keeper_backend_exit\",\"termination\":\"{kind}\",\"exit_code\":{exit_code},\"code\":{code},\"stderr_bytes\":{bytes},\"stderr_truncated\":{truncated}}}\n"
-    );
-    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+    format!(
+        "{{\"level\":\"{level}\",\"event\":\"vm_keeper_backend_exit\",\"termination\":\"{kind}\",\"exit_code\":{exit_code},\"code\":{code},\"stderr_bytes\":{bytes},\"stderr_truncated\":{truncated}}}\n"
+    )
 }
 
 /// 終了の結果を停止の結果へ写す（0 で終われば `Stopped`、回収済み・起動前は `NoVm`）。
@@ -206,7 +221,7 @@ impl VmLifecycle for PluginVm {
             }
             Ok(None) => stop_outcome(None),
             Err(e) => {
-                log_backend_exit(None, Some(e.error().code()), e.stderr());
+                log_backend_exit(e.termination(), Some(e.error().code()), e.stderr());
                 Err(e.into_error())
             }
         }
@@ -216,6 +231,34 @@ impl VmLifecycle for PluginVm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 停止の失敗は `warn` で、終了コードを失わない。0 の終了だけ `info`（MAC-4・REPAIR-4）。
+    #[test]
+    fn mac4_backend_exit_line_keeps_termination_and_warns_on_failure() {
+        let failed = backend_exit_line(
+            Some(PluginTermination::Exited { code: Some(3) }),
+            Some(ErrorCode::Unavailable),
+            None,
+        );
+        assert_eq!(
+            failed,
+            "{\"level\":\"warn\",\"event\":\"vm_keeper_backend_exit\",\"termination\":\"exited\",\"exit_code\":3,\"code\":\"UNAVAILABLE\",\"stderr_bytes\":null,\"stderr_truncated\":null}\n"
+        );
+        let killed = backend_exit_line(Some(PluginTermination::Killed), None, None);
+        assert!(killed.starts_with("{\"level\":\"warn\","), "{killed}");
+        let lost = backend_exit_line(None, Some(ErrorCode::Unavailable), None);
+        assert!(lost.starts_with("{\"level\":\"warn\","), "{lost}");
+        assert!(
+            lost.contains("\"termination\":\"shutdown_failed\""),
+            "{lost}"
+        );
+        let clean = backend_exit_line(
+            Some(PluginTermination::Exited { code: Some(0) }),
+            None,
+            None,
+        );
+        assert!(clean.starts_with("{\"level\":\"info\","), "{clean}");
+    }
 
     /// 既存のディレクトリは受け、symlink とファイルは拒む（MAC-4）。
     #[test]

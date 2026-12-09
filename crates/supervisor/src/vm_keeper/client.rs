@@ -6,12 +6,15 @@
 //!
 //! [`KeeperClient::ensure_running`] は「照会 → 失敗なら保持役を起動 → 期限まで照会をポーリング」で、ロックの競合は
 //! 保持役同士が flock で決める（負けた保持役は `FAILED_PRECONDITION` で終わり、起動役は勝った側へつながる）。
+//! 起動した子がそれ以外の理由で応答前に終わったら、待たずにその失敗を返す（成功・期限切れと取り違えない）。
 
 use std::io;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use fandhe_container_core::oci_runtime::{OCI_EXIT_FAILED_PRECONDITION, exit_code_for};
 use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 use fandhe_container_plugin::{
     Frame, JsonLinesPeerAuthObserver, RESIDENT_START_TIMEOUT_DEFAULT, RpcTimeout, RuntimeDir,
@@ -146,12 +149,13 @@ impl KeeperClient {
 
     /// 保持役が応答する状態にして、その時点の照会結果を返す。
     ///
-    /// すでに居れば `spawn` を呼ばない（戻り値の `Child` は `None`）。居なければ `spawn` で 1 回起動し、`deadline` まで
-    /// 照会をポーリングする。起動した子が先に終わっても（二重起動で負けた等）待ちは続ける。期限切れは `Timeout` で、
-    /// 起動した子は SIGKILL しない（子は応答を始めた時点で他クライアントの登録を受け付ける共有の保持役になりうるため。MAC-4）。
-    /// すでに終了していれば回収するだけで、生きていれば保持役自身のロック競合による終了または猶予後の終了に任せる。
-    /// peer 拒否（`PermissionDenied`）も同様に待たずに返し、子は kill しない。
-    /// 戻り値の `Child` は呼び出し側が回収する。
+    /// - 戻り値: 照会に応答があったときだけ `Ok`。すでに居れば `spawn` を呼ばず `Child` は `None`
+    /// - 待ち: 居なければ `spawn` で 1 回起動し、`deadline` まで照会をポーリングする。子が `FAILED_PRECONDITION`（ロック
+    ///   競合の負け）で終わっても勝った側を待つ
+    /// - エラー: 子がそれ以外で応答前に終わったら、待たずに終了コードの写すエラー（0・シグナルは `Internal`）。期限切れは
+    ///   子が終わっていればその写すエラー、生きていれば `Timeout`。peer 拒否は `PermissionDenied`
+    /// - 子は SIGKILL しない（応答を始めた子は他クライアントの登録を受け付ける共有の保持役でありうる。MAC-4）。
+    ///   戻り値の `Child` は呼び出し側が、失敗時の子は回収簿が回収する
     pub fn ensure_running(
         &self,
         spawn: impl FnOnce() -> io::Result<Child>,
@@ -180,7 +184,10 @@ impl KeeperClient {
         let child = spawn().map_err(|_| {
             TraitError::new(ErrorCode::Internal, "the vm keeper could not be spawned")
         })?;
+        let mut child = child;
         loop {
+            // 照会より先に終了を見る（照会の失敗後に終わった子を「応答前の失敗」と取り違えない）。
+            let exited = child.try_wait().ok().flatten();
             match self.call(&Request::Status, PROBE_CONNECT_TIMEOUT, limit) {
                 // 期限直後でも応答済みの保持役は採用する（kill しない）。
                 Ok(resp) => return Ok((resp, Some(child))), // slot は drop で解放（呼び出し側が回収）
@@ -189,9 +196,19 @@ impl KeeperClient {
                 }
                 Err(_) => {}
             }
+            // ロック競合の負け（FAILED_PRECONDITION）以外の終了は、勝った保持役が居ないので待たずに返す。
+            if let Some(status) = exited
+                && status.code() != Some(i32::from(OCI_EXIT_FAILED_PRECONDITION.get()))
+            {
+                return Err(release_child(slot, child, exit_error(status)));
+            }
             let now = Instant::now();
             if now >= limit {
-                return Err(release_child(slot, child, deadline_error()));
+                let e = match child.try_wait().ok().flatten() {
+                    Some(status) => exit_error(status),
+                    None => deadline_error(),
+                };
+                return Err(release_child(slot, child, e));
             }
             std::thread::sleep(POLL_INTERVAL.min(limit - now));
         }
@@ -211,6 +228,29 @@ fn deadline_error() -> TraitError {
     TraitError::new(
         ErrorCode::Timeout,
         "the vm keeper did not become ready in time",
+    )
+}
+
+/// 応答前に終わった保持役の終了状態を、終了コードが表す構造化エラーへ戻す（`run_main` の写像の逆）。
+///
+/// 0・シグナル・表に無いコードは `Internal`。文言は終了コードかシグナル番号だけを含む（REPAIR-4）。
+fn exit_error(status: ExitStatus) -> TraitError {
+    let code = status
+        .code()
+        .and_then(|n| {
+            ErrorCode::ALL
+                .into_iter()
+                .find(|c| i32::from(exit_code_for(*c).get()) == n)
+        })
+        .unwrap_or(ErrorCode::Internal);
+    let how = match (status.code(), status.signal()) {
+        (Some(n), _) => format!("exit={n}"),
+        (None, Some(sig)) => format!("signal={sig}"),
+        (None, None) => "unknown".to_owned(),
+    };
+    TraitError::new(
+        code,
+        format!("the vm keeper exited before becoming ready ({how})"),
     )
 }
 
@@ -461,6 +501,45 @@ mod tests {
             alive,
             "spawned child {pid} must stay alive after the timeout"
         );
+    }
+
+    /// 応答前に終わった子は成功・`Timeout` にせず、終了コードの写すエラーを返す（MAC-4・REPAIR-4）。
+    /// `FAILED_PRECONDITION`（ロック競合の負け）だけは勝った側を期限まで待ち、期限で同じコードを返す。
+    #[test]
+    fn ensure_running_reports_child_exit_before_ready() {
+        let dir = short_root("exit");
+        let client = KeeperClient::new(&dir).expect("client");
+        let deadline = Duration::from_millis(1500);
+        // (シェルの終了の仕方, 期待するコード, 期限まで待つか)
+        let cases = [
+            ("exit 9", ErrorCode::Unavailable, false),
+            ("exit 0", ErrorCode::Internal, false),
+            ("kill -9 $$", ErrorCode::Internal, false),
+            ("exit 77", ErrorCode::Internal, false),
+            ("exit 5", ErrorCode::FailedPrecondition, true),
+        ];
+        for (script, want, waits) in cases {
+            let start = Instant::now();
+            let e = client
+                .ensure_running(
+                    || Command::new("sh").arg("-c").arg(script).spawn(),
+                    deadline,
+                )
+                .expect_err(script);
+            let elapsed = start.elapsed();
+            assert_eq!(e.code(), want, "{script}: {}", e.message());
+            assert!(
+                e.message()
+                    .starts_with("the vm keeper exited before becoming ready ("),
+                "{script}: {}",
+                e.message()
+            );
+            if waits {
+                assert!(elapsed >= deadline, "{script} must wait: {elapsed:?}");
+            } else {
+                assert!(elapsed < deadline, "{script} must not wait: {elapsed:?}");
+            }
+        }
     }
 
     /// 終了済みの子は回収簿から `try_wait` で回収され、無期限の `wait` を使わない（REPAIR-5）。

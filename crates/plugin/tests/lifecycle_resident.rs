@@ -535,6 +535,10 @@ mod unix {
         std::thread::sleep(Duration::from_millis(500));
         let failure = session.shutdown().unwrap_err();
         assert_eq!(failure.error().code(), PluginErrorCode::Unavailable);
+        assert_eq!(
+            failure.termination(),
+            PluginTermination::Exited { code: Some(3) }
+        );
         assert_eq!(failure.stderr().bytes(), b"plugin-diagnostic\n");
         assert_eq!(failure.stderr().total_bytes(), 18);
         assert!(failure.stderr().reader_stopped());

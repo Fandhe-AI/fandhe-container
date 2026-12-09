@@ -134,6 +134,7 @@ impl ResidentShutdown {
 #[non_exhaustive]
 pub struct ResidentShutdownError {
     error: PluginError,
+    termination: PluginTermination,
     stderr: PluginStderr,
 }
 
@@ -146,6 +147,11 @@ impl ResidentShutdownError {
     /// セッション全期間に plugin が stderr へ書いた内容（untrusted・上限つき）。
     pub fn stderr(&self) -> &PluginStderr {
         &self.stderr
+    }
+
+    /// 失敗と判定した子の終了状況（非 0 の終了・未回収など。診断用）。
+    pub fn termination(&self) -> PluginTermination {
+        self.termination
     }
 
     /// 構造化エラーだけを取り出す（stderr は捨てる）。
@@ -564,7 +570,11 @@ impl ResidentPlugin {
             None => PluginStderr::empty(),
         };
         match failure {
-            Some(error) => Err(ResidentShutdownError { error, stderr }),
+            Some(error) => Err(ResidentShutdownError {
+                error,
+                termination,
+                stderr,
+            }),
             None => Ok(ResidentShutdown {
                 termination,
                 stderr,
@@ -698,6 +708,7 @@ mod tests {
             "plugin process group could not be killed after shutdown; \
              the direct child was reaped but descendant processes may remain"
         );
+        assert_eq!(failure.termination(), PluginTermination::GroupKillFailed);
         assert_eq!(failure.stderr(), &PluginStderr::empty());
     }
 
@@ -724,6 +735,7 @@ mod tests {
             failure.error().message(),
             "plugin process could not be reaped after shutdown"
         );
+        assert_eq!(failure.termination(), PluginTermination::Unreaped);
     }
 
     /// PLUG-7: socket ディレクトリが無ければ bind で失敗し、子は spawn されない（プログラム不在の

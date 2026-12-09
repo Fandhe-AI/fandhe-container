@@ -1,0 +1,9 @@
+{
+  "name": "fandhe-npm-ci-bench",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fixed dependency set for the npm ci concurrency benchmark (#5332). Installed with --ignore-scripts.",
+  "dependencies": {
+    "express": "4.21.2"
+  }
+}

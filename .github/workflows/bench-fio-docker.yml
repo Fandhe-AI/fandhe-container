@@ -4,6 +4,8 @@ name: Bench vs Docker
 # - fio-bind-compare: fio 4K ランダム write の IOPS（#5056・IO-8。scripts/bench/fio_bind_compare.sh）
 # - concurrent-memory: 50 コンテナ同時起動の集約 PSS とアイドル時の CPU（#5057・#5058・CORE-9・SUP-1。
 #   scripts/bench/concurrent_50_memory.sh と concurrent_memory_vs_docker.sh。N 件そろわなければ失敗）
+# - npm-ci-compare: npm ci を 10 コンテナで同時に走らせ全部が終わるまでの時間（#5332。
+#   scripts/bench/npm_ci_compare.sh。lockfile 固定・--ignore-scripts。10 件そろわなければ失敗）
 # 必須チェックではない。PR・push の check-run を増やさないため workflow_dispatch だけで動かす。
 on:
   workflow_dispatch:
@@ -94,5 +96,43 @@ jobs:
         with:
           name: concurrent-memory
           path: ${{ env.WORK_DIR }}/out
+          if-no-files-found: warn
+          retention-days: 30
+
+  npm-ci-compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+      # sudo の用途はこの緩和だけ。node・npm は runner の既定導入物を使う（版は結果に残る）
+      - name: AppArmor の非特権 user namespace 制限を緩和（CORE-1・SEC-5）
+        timeout-minutes: 2
+        run: sudo scripts/relax-apparmor-userns.sh
+      - name: CLI と supervisor のビルド
+        timeout-minutes: 20
+        run: cargo build --release -p fandhe-container-cli -p fandhe-container-supervisor
+      # 期限は 1 件 300 秒 x 2 側と後始末の分。止まったものがあっても表は Step Summary に残してから失敗する
+      - name: npm ci 10 並列の計測と Docker 比（CI の仮想機での参考値）
+        timeout-minutes: 20
+        env:
+          WORK_DIR: ${{ runner.temp }}/npm-ci-work
+          OUT_DIR: ${{ runner.temp }}/npm-ci-out
+        run: |
+          set -euo pipefail
+          rc=0
+          USER="$(id -un)" scripts/bench/npm_ci_compare.sh target/release "${WORK_DIR}" "${OUT_DIR}" || rc=$?
+          if [ -f "${OUT_DIR}/summary.md" ]; then cat "${OUT_DIR}/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "${rc}"
+      - name: 結果の保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-ci-compare
+          path: ${{ runner.temp }}/npm-ci-out
           if-no-files-found: warn
           retention-days: 30

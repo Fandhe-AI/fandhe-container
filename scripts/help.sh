@@ -131,6 +131,8 @@ cat <<'EOF'
                                         fio ベースライン比算出スクリプトの自己テスト（REPAIR-12。実 fio 不要）
   fio-bind-compare-selftest           scripts/with-tools.sh jq scripts/bench/fio_bind_compare_selftest.sh
                                         fio の fandhe / Docker 比較スクリプトの自己テスト（IO-8・REPAIR-12。Linux。実 Docker・fio 不要）
+  npm-ci-compare-selftest             scripts/with-tools.sh jq scripts/bench/npm_ci_compare_selftest.sh
+                                        npm ci 10 並列の fandhe / Docker 比較スクリプトの自己テスト（REPAIR-12。Linux。実 Docker・npm 不要）
   startup-latency-selftest            scripts/with-tools.sh jq scripts/bench/startup_latency_selftest.sh
                                         起動時間計測スクリプトの自己テスト（REPAIR-12。実ランタイム不要）
   net-setup-timing-selftest           scripts/with-tools.sh jq scripts/bench/net_setup_timing_selftest.sh

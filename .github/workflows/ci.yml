@@ -3647,6 +3647,7 @@ jobs:
           dns-helper-measure-selftest
           small-files-compare-selftest
           fio-bind-compare-selftest
+          npm-ci-compare-selftest
           mac-small-files-selftest
       # platform-ci の x86_64 の ubuntu から移した initrd 生成スクリプトの自己テスト 2 件は、並列グループに入れず
       # 直列で実行する（platform-ci と同じく、ほかの自己テストと同時に動かさない）。上限は platform-ci と同じ 5 分。

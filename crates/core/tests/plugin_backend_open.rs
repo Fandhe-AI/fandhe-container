@@ -22,8 +22,8 @@ use std::time::Duration;
 use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
 use fandhe_container_core::observability::{OpName, OpRecorder};
 use fandhe_container_core::plugin_backend::{
-    BACKEND_OPEN_OP_NAMES, BACKEND_PROBE_OP_NAME, BackendKind, BackendOpenOptions, PeerAuditTarget,
-    open_backend_runtime, probe_backend_runtime,
+    BACKEND_OPEN_OP_NAMES, BACKEND_PROBE_OP_NAME, BackendKind, BackendLaunchArgs,
+    BackendOpenOptions, PeerAuditTarget, open_backend_runtime, probe_backend_runtime,
 };
 use fandhe_container_core::plugin_discovery::{DiscoveryOptions, PathSearchPolicy};
 use fandhe_container_core::plugin_trust::verify_plugin_dir;
@@ -74,6 +74,7 @@ fn plug11_4684_open_child() {
             sink: &sink,
             peer_audit: PeerAuditTarget::Unavailable,
             recorder: Arc::clone(&recorder),
+            launch_args: BackendLaunchArgs::default(),
         },
     );
     let result = match result {

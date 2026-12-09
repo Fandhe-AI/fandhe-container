@@ -121,11 +121,12 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
 - wait_exit（W9・#4692）: `WaitExitRequest::timeout`（最大 24 時間）も 1 往復に載せない。proxy は `wait_exit` をトレイトの既定と同じ照会の繰り返し（stop の照会と共有する `wait_exit_polling_with`）で上書きし、state RPC を `poll_interval`（既定 100 ミリ秒）ごとに送る。どの往復の期限もセッションの値（10 秒以内）のままで、新しい数値・往復ごとの期限は足さない。往復は始めたら止められないため、期限と取り消しは往復の合間に確かめ（照会の間の待ちは 10 ミリ秒刻み）、戻りは自分の state 1 往復分（往復の期限と後片付け）まで遅れうる。セッションのロックの取得待ちも期限・取り消しに含む（他スレッドの往復が握る間は 10 ミリ秒刻みで取り直し、期限か取り消しで往復を始めずに戻る。待ったうえで取れたら送る前にもう一度確かめる。stop の照会も猶予で打ち切る）。トレイトの契約の「有界の刻み」をこの 1 往復として読む。期限が短くても最初の 1 回は照会し（ロックを待たずに取れた場合）、期限を過ぎて届いた stopped は返す。state のエラー（`Timeout`・`NotFound` を含む）は再試行せずそのまま返す。plugin-macos は state をゲスト内 CLI へ中継する（#2281・MAC-4。扱いは macos-shared-vm.md を正とする）。Windows ホストは入口が `UnsupportedHost` で止まるため変わらない。限界: 期限切れと state の往復の `Timeout` は同じ code（区別は message だけ）で、cri の終了 watcher のように `Timeout` を「続行」と読む呼び出し側へ proxy を繋ぐ前に区別が要る。都度起動のモードでは照会 1 回ごとに plugin の起動と記録行 1 行が伴う（stop の猶予も同じ）。長い待ちで負荷が問題になったら、常駐のモードか終了の通知への切り替えを再評価する
 - CLI 全体の期限: 「1 コマンドの期限 = 起動の期限 + 各往復の期限の和 + 終了待ち + 回収待ち」という関係だけを書く。CLI 全体の上限を新設するかは未決（7 章）
 
-### 4.6 環境変数
+### 4.6 環境変数と起動引数
 
 - #1319 の決定（既定は空で `FANDHE_CONTAINER_PLUGIN_SOCKET` だけを渡す。追加は呼び出し側が名前と値を明示し plugin crate が検証する。API は #1858）に従う
 - plugin-macos: 推奨は「追加なし」から始めること。`HOME` / `TMPDIR` が要るかは**未確認**（#1628 の実機での実行で確かめる）。platform-macos・plugin-macos のコードは `HOME`・`TMPDIR` を `env::var` で読んでいないが、Virtualization.framework など OS の層が暗黙に使う可能性は確かめていない。要ると分かったら、値を検証（絶対パス・自 UID 所有・group / other 書き込み不可）して #1858 の API で渡す
 - Windows のホスト用の変数は扱わない（#1415・#1319）
+- 起動引数: core の入口は `BackendOpenOptions::launch_args`（`BackendLaunchArgs`。既定は空）を往復ごとの起動の argv にそのまま渡す。plugin-macos 用の `BackendLaunchArgs::macos` は `--share-root=<絶対パス>`・`--console-log-dir=<絶対パス>` を組み、形（UTF-8・NUL なし・絶対・`/` 単独でない・`/`・`\` 区切りの `.` / `..` の要素なし。plugin-macos の検査と同じ）と合計の大きさ（`PLUGIN_ARGS_MAX_BYTES`）だけを見る（実在・所有者・symlink は plugin 側の起動時検査。MAC-4・#2281）。段階 1 の CLI は空のまま渡す（都度起動では VM を保てないため。常駐の保持役から渡す配線は #2281 の次の本）
 
 ### 4.7 監査と計装
 

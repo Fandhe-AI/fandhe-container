@@ -13,7 +13,7 @@
 //!   socket パスを含むため転記しない。永続的な監査ログへの配線は core 側 #1869 で未実装。REPAIR-3・SEC-4）
 //! - `--share-root`・`--console-log-dir` が渡されたときだけ共有とコンソールログの置き場所を adapter へ渡す。既定値は
 //!   持たず、無ければ create を `FAILED_PRECONDITION` で断る（MAC-4）
-//! - 本番の起動経路（core）から 2 つの引数を渡す配線は #2281 の最後の本で入れる。それまで本番の create は
+//! - core の入口は 2 つの引数を渡せるが、保持役から渡す配線は #2281 の次の本で入れる。それまで本番の create は
 //!   `FAILED_PRECONDITION` で断られ、これは今の main と同じ（後退ではない）。今の main でも本番は plugin-macos を
 //!   起動しない（`vm_keeper` の VM 起動は未配線）
 //! - 終了コード: 0 = 正常（`--help`・相手の正常切断）、1 = その他の起動失敗、2 = `InvalidArgument`（起動引数・パス）、

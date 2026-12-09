@@ -419,7 +419,7 @@ harness = false
 
 # 既定の macOS の TMPDIR と同じ長さ（56 バイト）の runtime directory で、入口 open_backend_runtime から
 # probe_backend_runtime の最初の ping が本物の plugin（本試験バイナリの複製）との往復で通ることの結合試験
-# （PLUG-11・PLUG-2・REPAIR-4・#4705）。plugin は引数なしで起動されるため独自 main（harness = false）。
+# （PLUG-11・PLUG-2・REPAIR-4・#4705）。plugin は libtest の引数ではなく入口の起動引数で起動されるため独自 main（harness = false）。
 # root 不要で既定のテスト集合に含まれる。依存は不変。Linux と macOS で実行し、Windows は適用外。
 [[test]]
 name = "plugin_backend_probe_real"

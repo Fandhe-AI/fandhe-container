@@ -12,7 +12,7 @@
 //!   操作を中継する（MAC-4・#2281）。VM を止めて登録を外すのは delete だけ。`Ping`（TASK-115.5）は `Pong`
 //! - 中継の失敗の扱いは操作ごとに決め、ホストの登録とゲストの状態をずらさない（docs/design/macos-shared-vm.md）
 //! - bundle は共有ルート（[`MacosRuntimeAdapter::with_shares`]）の配下に限り、VM へは bundle のディレクトリだけを共有する（SEC-4）
-//! - 本番の起動経路（core）から `--share-root`・`--console-log-dir` を渡す配線は #2281 の最後の本で入れる。それまで本番の
+//! - core の入口は `--share-root`・`--console-log-dir` を渡せるが、保持役から渡す配線は #2281 の次の本で入れる。それまで本番の
 //!   create は `FAILED_PRECONDITION` で断られ、今の main と同じ
 //! - VM の寿命は本アダプタが持つ（1 コンテナ = 1 VM。保持役との起動契約は後続）
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
@@ -1570,7 +1570,7 @@ fn build_spec(
 ///   中継するとゲストに無いパスを指す。書き換えと受理の試験は共用 VM の最後の本（#2281）で入れる
 /// - `root`: 無ければ `INVALID_ARGUMENT`。`readonly` が true でなければ・`path` が絶対なら `UNIMPLEMENTED`、
 ///   `..` を含めば `INVALID_ARGUMENT`。共有ルートは読み取り専用で、書き込み層と `path` の書き換えの方式は
-///   #2281 の最後の本で決める。相対の `path` はゲストで bundle からの相対として共有の中で解決される
+///   未決（#2281 の範囲外。別 issue）。相対の `path` はゲストで bundle からの相対として共有の中で解決される
 /// - 上限: 大きさ・件数は core の `oci_runtime::config` と同じ値（`CONFIG_MAX_BYTES` ほか）
 /// - 検証エラー（`config.json` の読み取り・分類）は固定文言のみで、パスや type の値を含めない（ERR-1）
 ///

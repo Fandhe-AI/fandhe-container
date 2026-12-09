@@ -342,10 +342,32 @@ fn stopping_error() -> TraitError {
     TraitError::new(ErrorCode::Unavailable, "the vm keeper is stopping")
 }
 
+/// 中継のスレッドが終わった（panic を含む）ときの致命的な失敗。ログを残し `INTERNAL` を返す（VM の喪失と数えない）。
+fn relay_thread_ended() -> TraitError {
+    log("error", "vm keeper relay thread ended");
+    TraitError::new(ErrorCode::Internal, "vm keeper relay thread ended")
+}
+
+/// 受付が目覚めるたびの VM の確かめ。中継の実行中（ロック中）は確かめない（その中継の失敗が VM の異常を返す）。
+///
+/// - 戻り値: VM の喪失は `UNAVAILABLE`（`backend vm lost`）。ロックの poison は中継のスレッドがロックを持ったまま
+///   panic した印で、[`relay_thread_ended`] の `INTERNAL`。どちらでもなければ `None`
+fn vm_failure(vm: &Mutex<&mut dyn VmLifecycle>) -> Option<TraitError> {
+    let lost = match vm.try_lock() {
+        Ok(mut vm) => vm.check().is_err(),
+        Err(TryLockError::WouldBlock) => false,
+        Err(TryLockError::Poisoned(_)) => return Some(relay_thread_ended()),
+    };
+    lost.then(|| {
+        log("error", "vm keeper lost the backend vm");
+        TraitError::new(ErrorCode::Unavailable, "backend vm lost")
+    })
+}
+
 /// 起動役がまだ応答を待っているか。期限 [`PEER_PROBE`] の間に何も届かなければ待っている。
 ///
-/// 切断（EOF）・余分なバイト・読めない接続は待っていないとみなす（実行しない側へ倒す）。起動役は応答を受けるまで
-/// 接続を閉じない（書き側も）ことが前提（`client::KeeperClient::relay`）。
+/// 切断（EOF）・余分なバイト・読めない接続は待っていないとみなす（実行しない側へ倒す）。半閉じは EOF と見分けられない
+/// ため、起動役は応答を受け取るまで半閉じしない（プロトコルの規則。`protocol` のモジュール doc）。
 fn peer_waiting(stream: &mut UdsStream) -> bool {
     let mut byte = [0u8; 1];
     matches!(
@@ -436,6 +458,8 @@ struct ServeCtx<'a> {
     generation: Generation,
     /// 所属記録の永続を確かめられなくなったら立つ（[`apply_and_record`]）。
     sealed: &'a mut bool,
+    /// 待ち行列の受け手が無い（中継のスレッドが終わった）と分かったら立つ。受付ループは停止の手順へ移る。
+    relay_gone: &'a mut bool,
 }
 
 /// 1 接続の 1 要求を処理する。失敗は呼び出し側が接続を捨てる（受付ループは継続する）。
@@ -449,6 +473,7 @@ fn serve_one(mut stream: UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError>
         record,
         generation,
         sealed,
+        relay_gone,
     } = ctx;
     let timeout = RpcTimeout::new(REQUEST_IO_TIMEOUT).map_err(from_plugin)?;
     let frame = stream.read_frame(timeout).map_err(from_plugin)?;
@@ -472,6 +497,7 @@ fn serve_one(mut stream: UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError>
                     ),
                 ),
                 Err(TrySendError::Disconnected(job)) => {
+                    *relay_gone = true;
                     reject_relay(job, relay_stats, RelayOutcome::Stopping, stopping_error())
                 }
             };
@@ -519,7 +545,7 @@ fn threads_absent(sink_started: bool, single_threaded: bool) -> bool {
 /// - 前提: `base` は配置ディレクトリの基底（絶対パス・自 UID 所有・存在すること）
 /// - エラー: ロックを取れなければ `FAILED_PRECONDITION` で VM を起動せず返る。呼ぶ前にスレッドを作っていても
 ///   `FAILED_PRECONDITION` で起動せず返る。VM の起動の失敗はそのエラーで、bind 前に返る。VM の喪失は `UNAVAILABLE`
-///   （`backend vm lost`）、中継のスレッドを作れない・途中で終わったら `INTERNAL`、猶予後の VM の停止の失敗はそのエラーで、
+///   （`backend vm lost`）、中継のスレッドを作れない・途中で終わったら（panic を含む）`INTERNAL`、猶予後の VM の停止の失敗はそのエラーで、
 ///   いずれも停止の手順を通してから返る（先に起きた方が優先）
 pub fn run(
     config: &KeeperConfig,
@@ -565,6 +591,7 @@ pub fn run(
     let relay_stats = RelayStats::default();
     // 所属記録の永続を確かめられなくなったら立つ（以後の登録・解除を断る。`apply_and_record`）。
     let mut sealed = false;
+    let mut relay_gone = false;
     // VM への操作（死活確認・中継・停止）を直列にする。受付は `try_lock` だけで、中継の間も待たない。
     let vm = Mutex::new(vm);
     let stopping = AtomicBool::new(false);
@@ -593,25 +620,13 @@ pub fn run(
                 .remaining_grace(now)
                 .map_or(ACCEPT_SLICE, |r| r.clamp(ACCEPT_MIN, ACCEPT_SLICE));
             let accepted = listener.accept_with_backoff(wait, &mut peer_reject, &mut observer);
-            // 中継のスレッドの panic は VM の喪失より先に見る（ロックの poison を VM の喪失と取り違えない）。
             if w.is_finished() {
-                log("error", "vm keeper relay thread ended");
-                fatal = Some(TraitError::new(
-                    ErrorCode::Internal,
-                    "vm keeper relay thread ended",
-                ));
+                fatal = Some(relay_thread_ended());
                 break;
             }
-            // 目覚めるたびに VM の死活を確かめ、受けた要求は生きている VM にだけ答える（喪失は接続を閉じて終了）。
-            // 中継の実行中は確かめない（その中継の失敗が VM の異常を返す）。
-            let lost = match vm.try_lock() {
-                Ok(mut vm) => vm.check().is_err(),
-                Err(TryLockError::WouldBlock) => false,
-                Err(TryLockError::Poisoned(_)) => true,
-            };
-            if lost {
-                log("error", "vm keeper lost the backend vm");
-                fatal = Some(TraitError::new(ErrorCode::Unavailable, "backend vm lost"));
+            // 受けた要求は生きている VM にだけ答える（失敗なら接続を閉じて終了）。
+            if let Some(e) = vm_failure(&vm) {
+                fatal = Some(e);
                 break;
             }
             match accepted {
@@ -626,9 +641,14 @@ pub fn run(
                         record: dir.path(),
                         generation,
                         sealed: &mut sealed,
+                        relay_gone: &mut relay_gone,
                     };
                     if serve_one(stream, ctx).is_err() {
                         log("warn", "vm keeper request failed");
+                    }
+                    if relay_gone {
+                        fatal = Some(relay_thread_ended());
+                        break;
                     }
                 }
                 Err(e) if e.code() == fandhe_container_plugin::PluginErrorCode::Timeout => {
@@ -664,11 +684,7 @@ pub fn run(
         stopping.store(true, Ordering::Release);
         drop(relay_tx);
         if worker.is_some_and(|w| w.join().is_err()) && fatal.is_none() {
-            log("error", "vm keeper relay thread ended");
-            fatal = Some(TraitError::new(
-                ErrorCode::Internal,
-                "vm keeper relay thread ended",
-            ));
+            fatal = Some(relay_thread_ended());
         }
         fatal
     });
@@ -738,6 +754,108 @@ mod tests {
         s.log("ping", RelayOutcome::Error(ErrorCode::Internal), 0, t);
         let counts: Vec<u64> = s.counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         assert_eq!(counts, vec![0, 1, 200, 0, 0]);
+    }
+
+    /// `check` だけを答える偽の VM。
+    struct CheckVm(Result<(), ErrorCode>);
+
+    impl VmLifecycle for CheckVm {
+        fn start(&mut self) -> Result<(), TraitError> {
+            Ok(())
+        }
+        fn check(&mut self) -> Result<(), TraitError> {
+            self.0.map_err(|c| TraitError::new(c, "x"))
+        }
+        fn stop(&mut self, _: Duration) -> Result<super::super::VmStopOutcome, TraitError> {
+            Ok(super::super::VmStopOutcome::Stopped)
+        }
+        fn relay(
+            &mut self,
+            _: fandhe_container_plugin::RuntimeRequest,
+        ) -> Result<RuntimeResponse, TraitError> {
+            Err(TraitError::new(ErrorCode::Internal, "x"))
+        }
+    }
+
+    /// 中継のスレッドが VM のロックを持ったまま panic したら、VM の喪失ではなく `INTERNAL` の終了にする（MAC-4・REPAIR-12）。
+    #[test]
+    fn mac4_2281_poisoned_vm_lock_is_relay_thread_end_not_vm_loss() {
+        let mut gone = CheckVm(Err(ErrorCode::Unavailable));
+        let lost = vm_failure(&Mutex::new(&mut gone as &mut dyn VmLifecycle)).expect("lost");
+        assert_eq!(
+            (lost.code(), lost.message()),
+            (ErrorCode::Unavailable, "backend vm lost")
+        );
+        let mut live = CheckVm(Ok(()));
+        let vm: Mutex<&mut dyn VmLifecycle> = Mutex::new(&mut live);
+        assert!(vm_failure(&vm).is_none());
+        std::thread::scope(|s| {
+            let held = s.spawn(|| {
+                let _guard = vm.lock();
+                panic!("relay panicked while holding the vm lock");
+            });
+            assert!(held.join().is_err());
+        });
+        let e = vm_failure(&vm).expect("poisoned");
+        assert_eq!(
+            (e.code(), e.message()),
+            (ErrorCode::Internal, "vm keeper relay thread ended")
+        );
+    }
+
+    /// 待ち行列の受け手が無ければ中継を `UNAVAILABLE` で断り、受付ループへ停止を知らせる（MAC-4・REPAIR-12）。
+    #[test]
+    fn mac4_2281_disconnected_relay_queue_signals_relay_gone() {
+        use super::super::protocol::decode_relay_reply;
+        use fandhe_container_plugin::RuntimeRequest;
+        let root = crate::test_root::test_root_at(std::path::PathBuf::from(format!(
+            "/tmp/vmk-{}-gone",
+            std::process::id()
+        )));
+        let sock = root.join("s");
+        let listener = UdsListener::bind(&sock).expect("bind");
+        let peer = std::thread::spawn(move || {
+            let mut observer = JsonLinesPeerAuthObserver::new();
+            let mut c =
+                UdsStream::connect(&sock, Duration::from_secs(10), &mut observer).expect("connect");
+            let t = RpcTimeout::new(Duration::from_secs(10)).expect("timeout");
+            let req = Request::Relay(Relay {
+                id: MessageId::new(9),
+                request: RuntimeRequest::Ping,
+            });
+            let frame = Frame::new(req.encode().expect("encode")).expect("frame");
+            c.write_frame(&frame, t).expect("write");
+            let reply = c.read_frame(t).expect("reply");
+            decode_relay_reply(reply.payload(), MessageId::new(9)).expect("decode")
+        });
+        let mut observer = JsonLinesPeerAuthObserver::new();
+        let stream = listener
+            .accept(Duration::from_secs(10), &mut observer)
+            .expect("accept");
+        let (tx, rx) = mpsc::sync_channel::<RelayJob>(1);
+        drop(rx);
+        let mut registry = Registry::new(Duration::from_secs(30), Instant::now());
+        let relay_stats = RelayStats::default();
+        let mut stats = OpStats::default();
+        let (mut sealed, mut relay_gone) = (false, false);
+        let ctx = ServeCtx {
+            registry: &mut registry,
+            relays: &tx,
+            relay_stats: &relay_stats,
+            stats: &mut stats,
+            pid: 7,
+            record: Path::new("/nonexistent-fandhe-vm-keeper-2281"),
+            generation: Generation::random().expect("generation"),
+            sealed: &mut sealed,
+            relay_gone: &mut relay_gone,
+        };
+        serve_one(stream, ctx).expect("serve");
+        assert!(relay_gone);
+        let e = peer.join().expect("peer").expect_err("rejected");
+        assert_eq!(
+            (e.code(), e.message()),
+            (ErrorCode::Unavailable, "the vm keeper is stopping")
+        );
     }
 
     /// 中継の行は種別・結果・失敗のコードと数値だけを持つ（MAC-4・REPAIR-4）。

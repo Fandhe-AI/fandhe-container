@@ -13,9 +13,8 @@
 //!   socket パスを含むため転記しない。永続的な監査ログへの配線は core 側 #1869 で未実装。REPAIR-3・SEC-4）
 //! - `--share-root`・`--console-log-dir` が渡されたときだけ共有とコンソールログの置き場所を adapter へ渡す。既定値は
 //!   持たず、無ければ create を `FAILED_PRECONDITION` で断る（MAC-4）
-//! - core の入口は 2 つの引数を渡せるが、保持役から渡す配線は #2281 の次の本で入れる。それまで本番の create は
-//!   `FAILED_PRECONDITION` で断られ、これは今の main と同じ（後退ではない）。今の main でも本番は plugin-macos を
-//!   起動しない（`vm_keeper` の VM 起動は未配線）
+//! - 保持役（`vm_keeper`）は 2 つの引数つきで本 plugin を常駐させる。CLI から保持役への中継は未配線で、それまで
+//!   本番の CLI の create は `FAILED_PRECONDITION` で断られる（#2281）
 //! - 終了コード: 0 = 正常（`--help`・相手の正常切断）、1 = その他の起動失敗、2 = `InvalidArgument`（起動引数・パス）、
 //!   3 = 接続失敗、4 = フレームループの異常終了、5 = 終了時に停止できなかった VM が残った。3・4 は plugin-windows と同じ値
 //! - SIGTERM（core の終了要求は接続切断）を受けると、次の受信境界でループを抜け、`plugin.shutdown`（1 行 JSON）を出して

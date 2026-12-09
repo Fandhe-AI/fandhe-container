@@ -526,7 +526,7 @@ fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitE
             sink: &sink,
             peer_audit,
             recorder: Arc::clone(&recorder),
-            // 段階 1 の都度起動は VM を保てないため、create の前提の引数は渡さない（保持役から渡す。#2281）。
+            // 段階 1 の都度起動は VM を保てないため、create の前提の引数は渡さない（常駐の保持役が渡す。#2281）。
             launch_args: BackendLaunchArgs::default(),
         },
     );

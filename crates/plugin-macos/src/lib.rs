@@ -6,8 +6,8 @@
 //! SIGTERM でのグレースフルシャットダウン（[`sys`]・[`frame_loop::serve_typed_until`]）と `ping` ヘルスチェック（[`adapter`]。
 //! TASK-115.5・#389。SIGKILL・非対応 OS では VM 残留の余地が残る。REPAIR-3）、
 //! ゲスト内 CLI の中継のホスト側（`relay_client`。MAC-4・#2281。アダプタの create・start・stop・kill・delete・state へ配線済み）。
-//! core の入口は `--share-root`・`--console-log-dir` を渡せるが、保持役から渡す配線は #2281 の次の本で入れる。それまで本番の
-//! create は `FAILED_PRECONDITION` で断られ、今の main と同じ。
+//! 保持役（`vm_keeper`）は `--share-root`・`--console-log-dir` つきで本 plugin を常駐させる。CLI から保持役への中継は
+//! 未配線で、それまで本番の CLI の create は `FAILED_PRECONDITION` で断られる（#2281）。
 //! 未実装（実装済みを装わない。REPAIR-3）: bind ソースのゲスト側パスへの書き換え（docs/design/plugin-backend-wiring.md 4.3）・
 //! 永続的な監査ログへの配線（core 側 #1869 の設計）・macOS Venus（GPU-6、TASK-172〜181）の大半。
 //! virtio-gpu デバイスモデル等は `src/gpu/` 配下に置く定義（crate-naming.md）。実装済みは

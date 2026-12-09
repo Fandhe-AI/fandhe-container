@@ -426,6 +426,12 @@ pub fn stderr() -> &'static StderrSink {
     })
 }
 
+/// 共有の出口（専用スレッド）を作ったか（VM 保持役の起動順の検査用）。
+#[cfg(all(unix, feature = "vm-keeper"))]
+pub(crate) fn stderr_started() -> bool {
+    STDERR.get().is_some()
+}
+
 /// 共有の出口を使っていれば、それまでの行が書かれるのを `deadline` まで待つ（プロセス終了の直前に呼ぶ）。
 ///
 /// 一度も使っていなければ何もせず [`EmitOutcome::NothingQueued`]（終了のためだけにスレッドを作らない）。

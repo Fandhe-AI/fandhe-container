@@ -83,8 +83,8 @@ path = "src/bin/fandhe-container-launcher.rs"
 doc = false
 
 [dependencies]
-# core の plugin feature を要求しない（PLUG-3・#3204）。supervisor は `fandhe_container_core::plugin`（plugin 境界基盤の再エクスポート）を
-# 使わないため、既定 feature のまま引くと CLI など依存元の実行ファイルで feature 統合により core の `plugin` が再有効化されてしまう
+# core の plugin feature を既定では要求しない（PLUG-3・#3204。有効にするのは feature `vm-keeper` だけ）。supervisor の既定のビルドは
+# plugin 境界基盤を使わないため、既定 feature のまま引くと CLI など依存元の実行ファイルで feature 統合により core の `plugin` が再有効化されてしまう
 # （plugin-cri の #2434 と同じ原因）。oci・cri・plugin-cri と同じく default-features = false で引く。
 fandhe-container-core = { path = "../core", default-features = false }
 fandhe-container-net = { path = "../net" }
@@ -104,8 +104,9 @@ fandhe-container-plugin = { workspace = true, optional = true }
 
 [features]
 exec-test-support = ["fandhe-container-core/exec-test-support"]
-# macOS の VM 保持役（src/vm_keeper.rs）。core の `plugin` feature は有効にしない（#2278・MAC-4・PLUG-3）。
-vm-keeper = ["dep:fandhe-container-plugin"]
+# macOS の VM 保持役（src/vm_keeper.rs）。plugin-macos を core の常駐の入口で起動するため core の `plugin` feature を
+# 有効にする（#2281・MAC-4）。cli はこの feature を有効にしないため、cli の plugin 無効構成には入らない（PLUG-3）。
+vm-keeper = ["dep:fandhe-container-plugin", "fandhe-container-core/plugin"]
 # start-status-test-support: `SupervisorLaunch::resolve_beside_with_status`（`/proc/self/status` の読み取りだけを差し替える入口）を有効にする。
 # 有効にする経路は試験用だけ: cli の feature `start-status-test-support`・plugin-cri の feature `rootful-test-support`・
 # supervisor 自身の dev-dependency（下記）。製品のビルドには含めない（SEC-5・#4709・REPAIR-12）。依存は増えない。

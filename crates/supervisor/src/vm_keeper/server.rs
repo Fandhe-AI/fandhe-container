@@ -1,11 +1,12 @@
 //! VM 保持役の受付ループと終了手順（MAC-4・CORE-1・PLUG-12・REPAIR-5）。
 //!
-//! `vm_keeper::run_main`（bin）と結合試験が [`run`] を呼ぶ。起動手順は 配置ディレクトリの検証 → ロック取得 → UDS bind →
-//! 受付ループ。UDS は `fandhe-container-plugin` の `UdsListener` で、配置ディレクトリの検証・stale socket の検証つき削除・
+//! `vm_keeper::run_main`（bin）と結合試験が [`run`] を呼ぶ。起動手順は 配置ディレクトリの検証 → ロック取得 → 所属記録の
+//! 読み込み → VM の起動 → UDS bind → 受付ループ。UDS は `fandhe-container-plugin` の `UdsListener` で、配置ディレクトリの検証・stale socket の検証つき削除・
 //! accept ごとの peer UID 照合（不一致は切断して監査イベントを observer へ）を担う。1 接続 1 要求で、要求ごとに期限
 //! （[`REQUEST_IO_TIMEOUT`]）を持つ。peer 拒否が続くときは `UdsListener::accept_with_backoff` が上限つきの指数バックオフを
 //! 入れ、連続回数と待ちを監査行に載せる（busy loop の防止。`grpc::UdsIncoming` と同じ状態機械。#4684）。
-//! ロックの取得後に VM の世代 ID を作って所属記録（`members`）を読み、読めなければ起動しない（fail-closed）。登録・解除は
+//! ロックの取得後に VM の世代 ID を作って所属記録（`members`）を読み、読めなければ起動しない（fail-closed）。
+//! 続けて VM を起動し（`VmLifecycle::start`）、受付の周回ごとに死活を確かめる。登録・解除は
 //! 所属記録へ書けたときだけ登録簿へ反映する。
 
 use std::path::Path;
@@ -238,10 +239,34 @@ fn serve_one(
     stream.write_frame(&out, timeout).map_err(from_plugin)
 }
 
+/// VM を期限つきで止める。失敗はログに残して返す（呼び出し側は終了の手順を続けてから返す）。
+fn stop_vm(vm: &mut dyn VmLifecycle) -> Result<VmStopOutcome, TraitError> {
+    let stopped = vm.stop(VM_STOP_DEADLINE);
+    if stopped.is_err() {
+        log("error", "vm keeper failed to stop the vm");
+    }
+    stopped
+}
+
+/// まだスレッドを作っていないか（stderr の sink の専用スレッドが無く、Linux では `Threads:` が 1）。
+fn no_threads_yet() -> bool {
+    let sink_idle = !crate::stderr_sink::stderr_started();
+    #[cfg(target_os = "linux")]
+    {
+        sink_idle && crate::thread_settle::is_single_threaded()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        sink_idle
+    }
+}
+
 /// 保持役を実行する。猶予後に終了すると [`KeeperExit`] を返す。
 ///
-/// `base` は検証済みの配置ディレクトリの基底（絶対パス・自 UID 所有・存在すること）。ロックを取れなければ
-/// `FAILED_PRECONDITION`（`vm keeper is already running`）で何も起動せず返る。
+/// - 前提: `base` は配置ディレクトリの基底（絶対パス・自 UID 所有・存在すること）
+/// - エラー: ロックを取れなければ `FAILED_PRECONDITION` で VM を起動せず返る。呼ぶ前にスレッドを作っていても
+///   `FAILED_PRECONDITION` で起動せず返る。VM の起動の失敗はそのエラーで、bind 前に返る。VM の喪失は `UNAVAILABLE`
+///   （`backend vm lost`）、猶予後の VM の停止の失敗はそのエラーで、どちらも停止の手順を通してから返る（喪失が優先）
 pub fn run(
     config: &KeeperConfig,
     base: &Path,
@@ -252,10 +277,28 @@ pub fn run(
     let socket = dir.socket_path(SOCKET_NAME).map_err(from_plugin)?;
     let generation = Generation::random()?;
     let lost = members::load(dir.path(), generation)?;
+    // 起動は fork し、core は他のスレッドが居る fork を拒む。最初のログ（sink のスレッドを作る）より前に起動し、
+    // 順が崩れていれば起動しない。
+    if !no_threads_yet() {
+        return Err(TraitError::new(
+            ErrorCode::FailedPrecondition,
+            "vm keeper must start the vm before creating threads",
+        ));
+    }
+    if let Err(e) = vm.start() {
+        log("error", "vm keeper failed to start the backend vm");
+        return Err(e);
+    }
     if !lost.is_empty() {
         log("warn", "vm keeper found containers of a lost vm");
     }
-    let listener = UdsListener::bind(&socket).map_err(from_plugin)?;
+    let listener = match UdsListener::bind(&socket) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = stop_vm(vm);
+            return Err(from_plugin(e));
+        }
+    };
     log("info", "vm keeper started");
 
     let pid = std::process::id();
@@ -267,7 +310,7 @@ pub fn run(
     let mut stats = OpStats::default();
     // 所属記録の永続を確かめられなくなったら立つ（以後の登録・解除を断る。`apply_and_record`）。
     let mut sealed = false;
-    // 受付ループの致命的な失敗。停止順（VM stop → listener drop → lock 解放）を飛ばさないため、
+    // 受付ループの致命的な失敗（accept の連続失敗・VM の喪失）。停止順（VM stop → listener drop → lock 解放）を飛ばさないため、
     // ここへ退避して後段の停止手順を必ず通してから返す。
     let mut fatal: Option<TraitError> = None;
 
@@ -279,7 +322,14 @@ pub fn run(
         let wait = registry
             .remaining_grace(now)
             .map_or(ACCEPT_SLICE, |r| r.clamp(ACCEPT_MIN, ACCEPT_SLICE));
-        match listener.accept_with_backoff(wait, &mut peer_reject, &mut observer) {
+        let accepted = listener.accept_with_backoff(wait, &mut peer_reject, &mut observer);
+        // 目覚めるたびに VM の死活を確かめ、受けた要求は生きている VM にだけ答える（喪失は接続を閉じて終了）。
+        if vm.check().is_err() {
+            log("error", "vm keeper lost the backend vm");
+            fatal = Some(TraitError::new(ErrorCode::Unavailable, "backend vm lost"));
+            break;
+        }
+        match accepted {
             Ok(mut stream) => {
                 other_errors = 0;
                 let served = serve_one(
@@ -318,24 +368,18 @@ pub fn run(
     log(
         "info",
         if fatal.is_some() {
-            "vm keeper stopping after a fatal accept failure"
+            "vm keeper stopping after a fatal failure"
         } else {
             "vm keeper idle grace elapsed"
         },
     );
-    let vm_stop = match vm.stop(VM_STOP_DEADLINE) {
-        Ok(outcome) => outcome,
-        Err(_) => {
-            log("error", "vm keeper failed to stop the vm");
-            VmStopOutcome::Failed
-        }
-    };
+    let vm_stop = stop_vm(vm);
     drain_observer(&mut observer);
     drop(listener);
     drop(lock);
-    match fatal {
-        Some(e) => Err(e),
-        None => Ok(KeeperExit { vm_stop }),
+    match (fatal, vm_stop) {
+        (Some(e), _) | (None, Err(e)) => Err(e),
+        (None, Ok(vm_stop)) => Ok(KeeperExit { vm_stop }),
     }
 }
 

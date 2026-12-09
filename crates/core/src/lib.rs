@@ -91,11 +91,11 @@
 //!   デバイス cgroup は eBPF 命令列の組み立て（`device`）とロード・アタッチ・事後検証（`device_policy`）まで実装済み
 //! - `plugin`: `plugin` feature 配下の境界基盤型の再エクスポートと、照合済み fd から起動対象を作る変換
 //!   `HashVerifiedPluginFile::into_launch_target`（PLUG-3・TASK-111.1・PLUG-11）。本番で起動対象を作るのは
-//!   `plugin_backend::open_backend_runtime` だけ（cli の macOS 経路から呼ぶ）
+//!   `plugin_backend::open_backend_runtime`（cli の macOS 経路）と `open_backend_resident`（macOS の VM 保持役）だけ
 //! - `plugin_backend`: バックエンド plugin とのランタイム RPC のセッション（`MessageId` の採番・応答の検証・違反時の
 //!   `DataLoss` とセッションの破棄・`OpRecorder` への記録〔REPAIR-4〕）、`PluginErrorCode` から `ErrorCode` への写像（固定文言。
 //!   PLUG-1・PLUG-12・REPAIR-5・ERR-1）、proxy `PluginContainerRuntime`（start は段階 1 の `FailedPrecondition`）と `PluginSession` の包み
-//!   `SessionExchange`、発見 → 検証 → 起動 → proxy の入口 `open_backend_runtime`（都度起動・固定文言の `BackendOpenError`。W4）
+//!   `SessionExchange`、発見 → 検証 → 起動 → proxy の入口 `open_backend_runtime`（都度起動・固定文言の `BackendOpenError`。W4）と常駐の `open_backend_resident`（MAC-4）
 //! - `plugin_discovery`: 管理ディレクトリ（system / user）からの plugin 候補探索（TASK-109.1・PLUG-4・PLUG-11）と `PATH` 探索の
 //!   opt-in・警告ログ（TASK-109.2）、同名重複を解決する候補レジストリ（TASK-109.3）。OS 非依存。候補は未検証で、
 //!   opt-in の CLI フラグ配線（TASK-79）・信頼性検証（TASK-122）は未実装

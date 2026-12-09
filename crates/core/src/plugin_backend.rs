@@ -11,8 +11,8 @@
 //! - [`PluginContainerRuntime`]: `ContainerRuntime` の proxy。core の要求型と DTO を相互に変換し、
 //!   `Mutex` で 1 往復ずつ直列にし、応答の種別・id・状態と pid / exit_code の組を検査する
 //! - [`SessionExchange`]: `PluginSession` を [`FrameExchange`] として包む
-//! - [`open_backend_runtime`]: 発見 → 検証 → 起動 → proxy の 1 本の入口（W4。PLUG-11・SEC-4）と、
-//!   開いた後の死活確認 [`probe_backend_runtime`]
+//! - [`open_backend_runtime`]: 発見 → 検証 → 起動 → proxy の 1 本の入口（W4。PLUG-11・SEC-4。都度起動）と、
+//!   開いた後の死活確認 [`probe_backend_runtime`]。常駐で開く [`open_backend_resident`]（macOS の VM 保持役。MAC-4）
 //! - [`open_peer_audit_relay`]: peer 認証の拒否の記録先（中継）を状態ルートから作る（4.7）
 //!
 //! 呼び出しごとの成功 / 失敗と所要時間は注入された [`OpRecorder`] へ記録する（REPAIR-4。操作名は
@@ -21,7 +21,7 @@
 //! # 未実装（REPAIR-3）
 //!
 //! proxy の start は段階 1 のため往復せず `FailedPrecondition` を返す（[`PluginContainerRuntime`] を
-//! 参照）。入口は都度起動に固定し、常駐の保持役は段階 2（#370）。cli からの配線は #4705（macOS）。
+//! 参照）。cli の入口は都度起動で、常駐は macOS の VM 保持役だけが使う（cli から保持役への中継は #2281 の後続）。
 
 mod open;
 mod peer_audit;
@@ -29,14 +29,14 @@ mod runtime_proxy;
 
 pub use open::{
     BACKEND_OPEN_OP_NAMES, BACKEND_PROBE_OP_NAME, BackendKind, BackendLaunchArgs, BackendOpenError,
-    BackendOpenErrorKind, BackendOpenOptions, BackendRuntime, open_backend_runtime,
-    probe_backend_runtime,
+    BackendOpenErrorKind, BackendOpenOptions, BackendRuntime, open_backend_resident,
+    open_backend_runtime, probe_backend_runtime,
 };
 pub use peer_audit::{
     AuditPeerAuthObserver, PEER_AUDIT_OP_NAMES, PEER_AUDIT_UNDELIVERED_LINE, PeerAuditFlush,
     PeerAuditTarget, open_peer_audit_relay,
 };
-pub use runtime_proxy::{PluginContainerRuntime, SessionExchange};
+pub use runtime_proxy::{BackendShutdownError, PluginContainerRuntime, SessionExchange};
 
 use fandhe_container_plugin::{
     ControlMessage, Frame, MessageId, PluginError, PluginErrorCode, RuntimeRequest,
@@ -184,6 +184,11 @@ impl<X: FrameExchange> RuntimeRpcSession<X> {
             next_id: 1,
             recorder,
         }
+    }
+
+    /// 下位の経路を取り出す（閉じたセッションは `None`。往復の失敗で drop 済み）。
+    pub(crate) fn into_exchange(self) -> Option<X> {
+        self.exchange
     }
 
     /// 要求を 1 往復させ、検証した応答の本体を返す。

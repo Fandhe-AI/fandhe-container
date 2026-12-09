@@ -126,7 +126,7 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
 - #1319 の決定（既定は空で `FANDHE_CONTAINER_PLUGIN_SOCKET` だけを渡す。追加は呼び出し側が名前と値を明示し plugin crate が検証する。API は #1858）に従う
 - plugin-macos: 推奨は「追加なし」から始めること。`HOME` / `TMPDIR` が要るかは**未確認**（#1628 の実機での実行で確かめる）。platform-macos・plugin-macos のコードは `HOME`・`TMPDIR` を `env::var` で読んでいないが、Virtualization.framework など OS の層が暗黙に使う可能性は確かめていない。要ると分かったら、値を検証（絶対パス・自 UID 所有・group / other 書き込み不可）して #1858 の API で渡す
 - Windows のホスト用の変数は扱わない（#1415・#1319）
-- 起動引数: core の入口は `BackendOpenOptions::launch_args`（`BackendLaunchArgs`。既定は空）を往復ごとの起動の argv にそのまま渡す。plugin-macos 用の `BackendLaunchArgs::macos` は `--share-root=<絶対パス>`・`--console-log-dir=<絶対パス>` を組み、形（UTF-8・NUL なし・絶対・`/` だけでない・`/` 区切りの `.` / `..` の要素なし）と合計の大きさ（`PLUGIN_ARGS_MAX_BYTES`。argv を組む前に借用のまま数え、超過では確保しない）だけを見る。`\` は macOS・Linux では名前の一部なので区切りとして扱わない（`Path::components` と同じ読み方。`\` を含む形の扱いは plugin 側の起動時検査に任せる）（実在・所有者・symlink は plugin 側の起動時検査。MAC-4・#2281）。段階 1 の CLI は空のまま渡す（都度起動では VM を保てないため。常駐の保持役から渡す配線は #2281 の次の本）
+- 起動引数: core の入口は `BackendOpenOptions::launch_args`（`BackendLaunchArgs`。既定は空）を往復ごとの起動の argv にそのまま渡す。plugin-macos 用の `BackendLaunchArgs::macos` は `--share-root=<絶対パス>`・`--console-log-dir=<絶対パス>` を組み、形（UTF-8・NUL なし・絶対・`/` だけでない・`/` 区切りの `.` / `..` の要素なし）と合計の大きさ（`PLUGIN_ARGS_MAX_BYTES`。argv を組む前に借用のまま数え、超過では確保しない）だけを見る。`\` は macOS・Linux では名前の一部なので区切りとして扱わない（`Path::components` と同じ読み方。`\` を含む形の扱いは plugin 側の起動時検査に任せる）（実在・所有者・symlink は plugin 側の起動時検査。MAC-4・#2281）。段階 1 の CLI は空のまま渡す（都度起動では VM を保てないため）。常駐の保持役は `open_backend_resident`（plugin を常駐の子として起動し、`ping`・`shutdown` で死活確認と回収をする入口）で引数つきで起動する（[macos-shared-vm.md](macos-shared-vm.md) の「#2281 ② の記録」）
 
 ### 4.7 監査と計装
 
@@ -136,7 +136,7 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
 - 信頼性検証の拒否: 入口は `verify_candidate`（記録なし）ではなく `verify_candidate_audited` を使い、同じ sink へ書く
 - 起動 API の observer（`call_observed` の `PluginCallRecord` / `OneShotRecord` / `ResidentCallRecord`）: #1322 のとおり、proxy を配線する場所（4.1 の core のモジュール）で `OpRecorder` へ渡す。CLI は今の `production_runtime` が持つ `OpRecorder` を入口へ渡す
   - W6（#4690）で配線済み: `SessionExchange` が `BackendOpenOptions.recorder` を受け、往復 1 回につき操作名（都度起動は `plugin.call_once`）の成否と所要時間を 1 件入れる（成功・失敗・期限切れのどれでも 1 件。エラーコード別の名前は作らず、内訳は `plugin_backend_call_*` が持つ）。記録の失敗は往復の結果を変えない。stderr の JSON Lines は出さなくなった。CLI の macOS の経路は入口の記録器を op ログの出力へ渡す（#4705）。`production_runtime` の記録器と 1 つにするのは、段階 1 が入口の後に `DetachedLifecycleUnsupported` で止まり `production_runtime` へ届かないため、段階 2（#370）で行う
-- `Drop` 時に延期された後始末の記録: CLI の `main.rs` が終了時に `take_pending_child_cleanup_failures` を呼ぶので追加配線は要らない。段階 2 の保持役を作るときはそのホストでも取り出しを配線する
+- `Drop` 時に延期された後始末の記録: CLI の `main.rs` が終了時に `take_pending_child_cleanup_failures` を呼ぶので追加配線は要らない。段階 2 の保持役（`crates/supervisor/src/vm_keeper.rs` の `run_main`）も終了時に取り出して回転ログへ出す
 - sink の書き込み失敗: SEC-4 に従い黙って捨てず、`audit-delivery.md` の方針に合わせる
 
 ### 4.8 許可済みハッシュ一覧と PATH 由来の候補

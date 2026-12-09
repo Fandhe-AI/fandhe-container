@@ -12,8 +12,8 @@
 //!   操作を中継する（MAC-4・#2281）。VM を止めて登録を外すのは delete だけ。`Ping`（TASK-115.5）は `Pong`
 //! - 中継の失敗の扱いは操作ごとに決め、ホストの登録とゲストの状態をずらさない（docs/design/macos-shared-vm.md）
 //! - bundle は共有ルート（[`MacosRuntimeAdapter::with_shares`]）の配下に限り、VM へは bundle のディレクトリだけを共有する（SEC-4）
-//! - core の入口は `--share-root`・`--console-log-dir` を渡せるが、保持役から渡す配線は #2281 の次の本で入れる。それまで本番の
-//!   create は `FAILED_PRECONDITION` で断られ、今の main と同じ
+//! - 保持役は `--share-root`・`--console-log-dir` つきで plugin を常駐させる。CLI から保持役への中継は未配線で、それまで
+//!   本番の CLI の create は `FAILED_PRECONDITION` で断られる（#2281）
 //! - VM の寿命は本アダプタが持つ（1 コンテナ = 1 VM。保持役との起動契約は後続）
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が

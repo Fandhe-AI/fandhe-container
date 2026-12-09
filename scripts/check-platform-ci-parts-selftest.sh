@@ -72,6 +72,8 @@ awk -v f="${work}/legs-head.txt" '/fromJSON\(github.event_name == .workflow_disp
     while ((getline l < f) > 0) print l
     next
   } { print }' "${work}/ok.yml" >"${work}/legs.yml"
+# workflow_dispatch の分岐が無い（イベント名の比較を別のイベントにする）
+sed "s/github.event_name == 'workflow_dispatch'/github.event_name == 'workflow_call'/" "${work}/ok.yml" >"${work}/nodispatch.yml"
 # 上の legs の分岐のリテラルだけを消す（分岐の数よりリテラルが 1 つ少ない）
 grep -vxF '          && '"'"'[{"os":"ubuntu-latest","part":"all"}]'"'"'' "${work}/legs.yml" >"${work}/legs-nolit.yml"
 # コメントにだけ書かれたフラグは参照に数えない
@@ -127,6 +129,8 @@ expect 1 "one event's matrix lacks a part" "${work}/noleg-pr.yml" all true true 
 expect 1 "matrix mixes all and a split part" "${work}/mixed.yml" all true true true true \
   "matrix include literal #1: ubuntu-latest parts are 'all,checks'"
 expect 1 "matrix lacks one event's literal" "${work}/nopr.yml" all true true true true "has 2 JSON literal(s), want 3"
+expect 1 "matrix lacks a workflow_dispatch branch" "${work}/nodispatch.yml" all true true true true \
+  "platform-ci matrix include has no workflow_dispatch branch"
 expect 0 "dispatch branches per legs choice" "${work}/legs.yml" all true true true true
 expect 1 "dispatch branch lacks its literal" "${work}/legs-nolit.yml" all true true true true "has 3 JSON literal(s), want 4"
 expect 1 "matrix literal is not valid JSON" "${work}/badjson.yml" all true true true true "matrix include literal #3 is not valid JSON"

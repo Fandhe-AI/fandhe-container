@@ -173,7 +173,7 @@ EOT
   # イベントは workflow_dispatch・pull_request・それ以外（push）。workflow_dispatch は入力 legs の選択肢ごとに分岐を
   # 持つ（2026-12-09）ため、式の中の `github.event_name == 'workflow_dispatch'` の数だけリテラルがあるとする。
   # リテラルの欠落や抽出の途中切れを検出する
-  n_dispatch="$(printf '%s' "${block}" | grep -o "github.event_name == 'workflow_dispatch'" | wc -l | tr -d ' ')"
+  n_dispatch="$(printf '%s' "${block}" | { grep -o "github.event_name == 'workflow_dispatch'" || true; } | wc -l | tr -d ' ')"
   if [ "${n_dispatch}" -lt 1 ]; then
     fail "platform-ci matrix include has no workflow_dispatch branch"
   fi

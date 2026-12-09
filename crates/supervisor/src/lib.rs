@@ -23,7 +23,7 @@
 //! - 入口と特権: [`start_entry`]・[`start_contract`]・`id_model`（TASK-157 追補。CORE-6・SEC-5。実機確認は #1621）、
 //!   [`privilege`]（TASK-171.1.2・TASK-171.1.3）、[`launcher`]（TASK-171 追補。hash / 署名照合・実機検証〔#538・#539〕は未実装）。
 //! - [`control`]（TASK-157 追補・TASK-63.3 の kind 9。SUP-4・REPAIR-2・SEC-1）・`attach_io`（TASK-63.3。CRI-6・SUP-3）・
-//!   `user_scope`（CORE-3・CORE-4）・`vm_keeper`（TASK-191。VM の起動・停止は未配線〔W4 #4684・#2281〕。MAC-4・PLUG-12）。
+//!   `user_scope`（CORE-3・CORE-4）・`vm_keeper`（TASK-191。plugin-macos を常駐させ VM の喪失を検出する。CLI からの中継は未配線〔#2281〕。MAC-4・PLUG-12）。
 
 // `exec-test-support` は試験専用の入口（期待 cgroup パスを呼び出し側から受け取る対象特定・`execveat` を伴わない
 // 観測・worker 機構の直接呼び出し）を公開する feature で、リリースビルドで有効にすると SEC-1 の同一性照合を

@@ -8,12 +8,12 @@
 //!
 //! - 失敗は [`BackendOpenError`] の閉じた種別と固定文言だけで返し、パス・plugin 名・plugin 由来の文字列を
 //!   含めない。信頼性検証の拒否の詳細は監査の記録（`sink`）にだけ載る
-//! - 期限は新しい数値を持たない。都度起動の既定（`PluginMode::one_shot`。spawn → 応答は `OneShotTimeout`、
-//!   終了待ち / 回収は `PLUGIN_EXIT_TIMEOUT` / `PLUGIN_REAP_TIMEOUT`）の入れ子のまま
+//! - 期限は新しい数値を持たない。都度起動・常駐とも plugin crate の既定（`PluginMode::one_shot` /
+//!   `PluginMode::resident`）の入れ子のまま
 //! - 環境変数は追加しない（`HOME` / `TMPDIR` は W13 の実機確認で反映）。起動引数は呼び出し側の [`BackendLaunchArgs`]
 //!
-//! 段階 1（設計 4.4 の A）のため都度起動に固定する。spawn は往復ごとで、セッションを開いたスレッドの
-//! 寿命の契約（Linux の常駐の子）はここでは効かない。常駐の保持役は段階 2（#370）。
+//! 起動モードは入口で分ける: cli の [`open_backend_runtime`] は都度起動（設計 4.4 の段階 1）、macOS の
+//! VM 保持役の [`open_backend_resident`] は常駐（MAC-4・docs/design/macos-shared-vm.md 項目 1）。
 //!
 //! 対象のホストは macOS と Linux。Windows とその他は発見もせず [`BackendOpenErrorKind::UnsupportedHost`]
 //! を返す（4.9）。Linux は本番の呼び出し元を持たない（cli はホストごとにバックエンドを選び、Linux では
@@ -121,7 +121,7 @@ fn checked_path<'a>(path: &'a Path, message: &'static str) -> Result<&'a str, Tr
 /// [`open_backend_runtime`] が開いたランタイム。`Box<dyn ContainerRuntime>` へ変換して使える。
 pub type BackendRuntime = PluginContainerRuntime<SessionExchange>;
 
-/// [`open_backend_runtime`] への入力。
+/// [`open_backend_runtime`]・[`open_backend_resident`] への入力。
 pub struct BackendOpenOptions<'a> {
     /// 発見の方針（`PATH` 探索の opt-in。`PATH` 由来の候補は警告を残して登録前に除く）。
     pub discovery: DiscoveryOptions,
@@ -155,10 +155,11 @@ pub enum BackendOpenErrorKind {
     Untrusted,
     /// ホストが信頼性検証を行わない（`PluginTrustErrorKind::Unsupported`。対応外のアーキテクチャ）。
     TrustNotPerformed,
-    /// 起動対象・起動仕様・runtime directory・セッションの準備、または [`probe_backend_runtime`] の往復
-    /// （spawn・接続・peer 認証）に失敗した。
+    /// 起動対象・起動仕様・runtime directory・セッションの準備（常駐は spawn・接続・peer 認証を含む）、
+    /// または [`probe_backend_runtime`] の往復（spawn・接続・peer 認証）に失敗した。
     LaunchFailed,
-    /// [`probe_backend_runtime`] の往復が期限（都度起動の既定 `OneShotTimeout`）を過ぎた。
+    /// [`probe_backend_runtime`] の往復（都度起動の既定 `OneShotTimeout`）か、常駐の起動・接続
+    /// （既定 `ResidentStartTimeout`）が期限を過ぎた。
     TimedOut,
     /// [`probe_backend_runtime`] の応答がプロトコルに違反した（不正なフレーム・id の不一致・`pong` 以外）。
     ProtocolViolation,
@@ -308,10 +309,30 @@ pub fn open_backend_runtime(
     kind: BackendKind,
     options: BackendOpenOptions<'_>,
 ) -> Result<BackendRuntime, BackendOpenError> {
+    open_recorded(kind, options, PluginMode::one_shot())
+}
+
+/// [`open_backend_runtime`] と同じ検証を通し、plugin を常駐で起動して接続まで済ませた proxy を返す（MAC-4）。
+///
+/// - 戻り値: 接続済みのランタイム。閉じるときは [`PluginContainerRuntime::shutdown`]（drop でも子を kill・回収する）
+/// - エラー: 起動・接続の期限切れは [`BackendOpenErrorKind::TimedOut`]、それ以外の起動の失敗は `LaunchFailed`
+/// - 前提: Linux では開いたスレッドの終了で子が SIGKILL される（PLUG-7）。呼び出し側は同じスレッドで保持する
+pub fn open_backend_resident(
+    kind: BackendKind,
+    options: BackendOpenOptions<'_>,
+) -> Result<BackendRuntime, BackendOpenError> {
+    open_recorded(kind, options, PluginMode::resident())
+}
+
+fn open_recorded(
+    kind: BackendKind,
+    options: BackendOpenOptions<'_>,
+    mode: PluginMode,
+) -> Result<BackendRuntime, BackendOpenError> {
     let recorder = Arc::clone(&options.recorder);
     let result = match OpName::new(OPEN_OP_NAME) {
-        Ok(name) => recorder.record_op(&name, || open_unrecorded(kind, options)),
-        Err(_) => open_unrecorded(kind, options),
+        Ok(name) => recorder.record_op(&name, || open_unrecorded(kind, options, mode)),
+        Err(_) => open_unrecorded(kind, options, mode),
     };
     if let Err(e) = &result
         && let Ok(name) = OpName::new(e.kind.op_name())
@@ -324,6 +345,7 @@ pub fn open_backend_runtime(
 fn open_unrecorded(
     kind: BackendKind,
     options: BackendOpenOptions<'_>,
+    mode: PluginMode,
 ) -> Result<BackendRuntime, BackendOpenError> {
     use BackendOpenErrorKind as K;
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -357,8 +379,14 @@ fn open_unrecorded(
         .map_err(|_| K::LaunchFailed)?;
     let mut peer_audit =
         AuditPeerAuthObserver::new(options.peer_audit, Arc::clone(&options.recorder));
-    let session = PluginSession::start(&spec, PluginMode::one_shot(), &mut peer_audit)
-        .map_err(|_| K::LaunchFailed)?;
+    // 都度起動の start は spawn しない。常駐は spawn・接続・peer 認証まで済ませ、期限切れだけを分ける。
+    let session = PluginSession::start(&spec, mode, &mut peer_audit).map_err(|e| {
+        if e.code() == PluginErrorCode::Timeout {
+            K::TimedOut
+        } else {
+            K::LaunchFailed
+        }
+    })?;
     Ok(PluginContainerRuntime::new(RuntimeRpcSession::new(
         SessionExchange::new(session, peer_audit, Arc::clone(&options.recorder)),
         options.recorder,

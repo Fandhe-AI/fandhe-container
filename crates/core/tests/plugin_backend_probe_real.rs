@@ -1,7 +1,8 @@
 //! 入口 `open_backend_runtime` から `probe_backend_runtime` の最初の `ping` が、本物の plugin プロセスとの往復で
 //! 通ることの結合試験（PLUG-11・PLUG-2・REPAIR-4・REPAIR-12・#4705）。往復の記録（`plugin.call_once`）が入口に渡した
 //! 記録器へ入ることも照合する（#4690）。入口へ渡した起動引数（`BackendLaunchArgs::macos`）が plugin の argv に
-//! そのまま届くことも照合する（MAC-4・#2281）。
+//! そのまま届くことも照合する（MAC-4・#2281）。常駐の入口 `open_backend_resident` が同じ plugin を 1 回だけ起動し、
+//! 2 往復の後の `shutdown` で子が終了コード 0 で終わることも照合する（MAC-4）。
 //!
 //! runtime directory の基底を既定の macOS の `TMPDIR`（`/private/var/folders/xx/<22 文字>/T`。56 バイト）と同じ
 //! 長さにする。都度起動の socket `<基底>/fandhe-container/oneshot-<pid>-<seq>.sock` は、その回の seq（最初は 0）
@@ -10,7 +11,8 @@
 //!
 //! 入口は `XDG_DATA_HOME`・`PATH`・`XDG_RUNTIME_DIR` を読むため、親がこの試験バイナリ自身を環境を差し替えた子として
 //! 起動し（`set_var` を使わない）、子の `RESULT` 行を照合する。plugin は本試験バイナリの複製で、`PLUGIN_SOCKET_ENV`
-//! つきで起動されると、受けた argv をコンソールログの置き場所の `argv` へ書き、`ping` に `pong` を返して終わる。
+//! つきで起動されると、受けた argv をコンソールログの置き場所の `argv` へ書き、`ping` に `pong` を返して終わる
+//! （置き場所に `resident` があれば EOF まで `pong` を返し続ける）。
 //! plugin は libtest の引数ではなく入口の起動引数で起動されるため libtest では動かせず、独自 `main`（`harness = false`）にする。Linux と macOS で実行し、Windows は適用外。
 
 #[cfg(not(all(feature = "plugin", any(target_os = "linux", target_os = "macos"))))]
@@ -48,7 +50,7 @@ mod imp {
     use fandhe_container_core::observability::{OpName, OpRecorder};
     use fandhe_container_core::plugin_backend::{
         BACKEND_PROBE_OP_NAME, BackendKind, BackendLaunchArgs, BackendOpenOptions, PeerAuditTarget,
-        open_backend_runtime, probe_backend_runtime,
+        open_backend_resident, open_backend_runtime, probe_backend_runtime,
     };
     use fandhe_container_core::plugin_discovery::DiscoveryOptions;
     use fandhe_container_core::plugin_trust::verify_plugin_dir;
@@ -65,6 +67,8 @@ mod imp {
     const ARGS_ROOT_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_BACKEND_PROBE_REAL_ARGS_ROOT";
     /// plugin の役が受けた argv を書くファイル名（コンソールログの置き場所の直下）。
     const ARGV_FILE: &str = "argv";
+    /// 置き場所にあれば plugin の役が EOF まで応答し続けるファイル名（常駐の試験）。
+    const RESIDENT_FILE: &str = "resident";
     /// 既定の macOS の `TMPDIR` の正規化した長さ（`/private/var/folders/xx/<22 文字>/T`）。
     const DEFAULT_MACOS_TMPDIR_LEN: usize = 56;
     /// plugin の接続と読み書きの期限。
@@ -84,7 +88,9 @@ mod imp {
         }
     }
 
-    /// plugin の役: argv を [`ARGV_FILE`] へ書き、1 回の `ping` の要求に同じ id の `pong` を返して終わる。
+    /// plugin の役: argv を [`ARGV_FILE`] へ書き、`ping` の要求に同じ id の `pong` を返す。
+    ///
+    /// 置き場所に [`RESIDENT_FILE`] が無ければ 1 往復で、あれば読めなくなる（EOF）まで続けて終わる。
     pub fn plugin_child(sock: PathBuf) {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         let dir = argv
@@ -92,14 +98,23 @@ mod imp {
             .find_map(|a| a.strip_prefix("--console-log-dir="))
             .expect("console log dir argument");
         fs::write(Path::new(dir).join(ARGV_FILE), argv.join("\n") + "\n").expect("write argv");
+        let resident = Path::new(dir).join(RESIDENT_FILE).exists();
         let mut s = UdsStream::connect(&sock, IO_WITHIN, &mut JsonLinesPeerAuthObserver::new())
             .expect("connect");
         let t = RpcTimeout::new(IO_WITHIN).expect("timeout");
-        let req = s.read_frame(t).expect("read request");
+        while let Ok(req) = s.read_frame(t) {
+            reply_pong(&mut s, &req, t);
+            if !resident {
+                return;
+            }
+        }
+    }
+
+    fn reply_pong(s: &mut UdsStream, req: &fandhe_container_plugin::Frame, t: RpcTimeout) {
         let Ok(ControlMessage::Request {
             id,
             body: RuntimeRequest::Ping,
-        }) = decode_message::<RuntimeRequest>(&req)
+        }) = decode_message::<RuntimeRequest>(req)
         else {
             panic!("expected a ping request");
         };
@@ -111,12 +126,51 @@ mod imp {
             .expect("write response");
     }
 
+    /// 常駐の子の本体: 常駐の入口で開き、`ping` を 2 回往復させてから閉じ、結果を `RESULT` 行で出す。
+    fn resident_child(root: &Path) {
+        let sink = CountSink(std::sync::atomic::AtomicUsize::new(0));
+        let mut warnings = Vec::new();
+        let launch_args =
+            BackendLaunchArgs::macos(&root.join("share"), &root.join("logs")).expect("launch args");
+        let opened = open_backend_resident(
+            BackendKind::Macos,
+            BackendOpenOptions {
+                discovery: DiscoveryOptions::new(),
+                warnings: &mut warnings,
+                sink: &sink,
+                peer_audit: PeerAuditTarget::Unavailable,
+                recorder: Arc::new(OpRecorder::new()),
+                launch_args,
+            },
+        );
+        let runtime = match opened {
+            Ok(r) => r,
+            Err(e) => return println!("RESULT resident open err {:?}", e.kind()),
+        };
+        for _ in 0..2 {
+            println!(
+                "RESULT resident ping {:?}",
+                runtime.ping().map_err(|e| e.code())
+            );
+        }
+        println!(
+            "RESULT resident shutdown {:?}",
+            runtime
+                .shutdown()
+                .map(|s| s.map(|s| s.termination()))
+                .map_err(|e| e.code())
+        );
+    }
+
     /// 子の本体: 入口と probe を 1 回ずつ呼び、結果と記録器の件数を `RESULT` 行で出す。
     pub fn open_child() {
+        let root = PathBuf::from(std::env::var_os(ARGS_ROOT_ENV).expect("args root"));
+        if std::env::var_os(CHILD_ENV).is_some_and(|v| v == "resident") {
+            return resident_child(&root);
+        }
         let sink = CountSink(std::sync::atomic::AtomicUsize::new(0));
         let recorder = Arc::new(OpRecorder::new());
         let mut warnings = Vec::new();
-        let root = PathBuf::from(std::env::var_os(ARGS_ROOT_ENV).expect("args root"));
         let launch_args =
             BackendLaunchArgs::macos(&root.join("share"), &root.join("logs")).expect("launch args");
         let opened = open_backend_runtime(
@@ -288,5 +342,26 @@ mod imp {
         println!(
             "plugin_backend_probe_real: first ping over a {DEFAULT_MACOS_TMPDIR_LEN}-byte runtime base ok"
         );
+        fs::write(root.join("logs").join(RESIDENT_FILE), "").expect("resident marker");
+        cmd.env(CHILD_ENV, "resident");
+        let out = crate::reap::output_within(&mut cmd, CHILD_WITHIN)
+            .unwrap_or_else(|e| panic!("resident child: {e}"));
+        let lines: Vec<String> = String::from_utf8(out.stdout)
+            .expect("utf8 stdout")
+            .lines()
+            .filter_map(|l| l.strip_prefix("RESULT ").map(str::to_owned))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "resident ping Ok(())".to_owned(),
+                "resident ping Ok(())".to_owned(),
+                "resident shutdown Ok(Some(Exited { code: Some(0) }))".to_owned(),
+            ],
+            "status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        println!("plugin_backend_probe_real: resident open, two pings and shutdown with exit 0 ok");
     }
 }

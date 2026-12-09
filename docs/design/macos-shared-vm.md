@@ -55,7 +55,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 - **実装の記録（#2278・MAC-4・CORE-1。骨格のみ）**: 保持役プロセスの骨格を supervisor crate に入れた（bin `fandhe-container-vm-keeper`、feature `vm-keeper`〔既定は無効〕。本体は `crates/supervisor/src/vm_keeper*`）。承認済みの文言からの差分と未配線の範囲は次のとおり。
   - ロックは**保持役自身が取る**（上の「保持役がロックを継承して持ち続ける」からの差分）。std の `Command` は fd を子に継承させず、継承には `pre_exec`（`sys` の外の unsafe。事前承認の範囲外）が要るため。また flock は open file description 単位なので、起動役が drop すると保持役のロックまで外れる。排他の正はロックの保持者だけである点は変わらない。起動役は「接続 → 無ければ起動 → 期限まで接続をポーリング」を行い、ロックを取れなかった保持役は `FAILED_PRECONDITION`（`vm keeper is already running`）で即終了する
   - 置き場所は明示の基底ディレクトリ（`--base <絶対パス>`）配下の `fandhe-container/vm-keeper-default.{lock,sock}`。`getpwuid` による home 配下の既定パスの解決は未実装（新しい unsafe と実機確認が要るため。追跡する issue は PR で起票を提案）。UDS は `fandhe-container-plugin` の `UdsListener` / `UdsStream`（配置ディレクトリの検証・stale socket の検証つき削除・peer UID 照合。PLUG-12）を使う
-  - 猶予 30 秒・協調停止の期限 30 秒・上限 64 は承認値。猶予後の VM の停止は trait `VmLifecycle` の背後にあり、本番の実装 `UnwiredVm` は「停止する VM が無い」を返す。**保持役が plugin-macos を起動して VM を起動・停止する部分は未配線**（W4 #4684・#2281）。上限超過の応答・所属記録・VM 喪失時の応答は下の #2279 の記録、オプション方式（容量 1）は #2283
+  - 猶予 30 秒・協調停止の期限 30 秒・上限 64 は承認値。VM の起動・死活確認・停止は trait `VmLifecycle` の背後にあり、本番の実装 `PluginVm` が plugin-macos を常駐の子として持つ（下の「#2281 ② の記録」）。上限超過の応答・所属記録・VM 喪失時の応答は下の #2279 の記録、オプション方式（容量 1）は #2283
   - `UdsListener::accept` は期限直前の接続を閉じて `Timeout` を返す窓（最大 5ms）があるため、保持役の accept は周回を減らし（30 秒）、クライアントは `Unavailable` のとき 1 回だけやり直す
   - macOS の実機での確認（CLI 終了後も保持役が生きる・flock の解放）は #2282（人間担当）。結合試験 `crates/supervisor/tests/vm_keeper.rs` は unix 共通実装を ubuntu でも回す
 - **実装の記録（#2279・MAC-4・OCI-5。上限・所属記録・VM 喪失時の応答）**: 上の「参照の数え方」「VM 喪失時」「上限」を保持役に入れた（`crates/supervisor/src/vm_keeper/{members,registry,protocol,server}.rs`）。
@@ -63,7 +63,18 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   - C1 により、保持役の起動時に読んだ行はすべて失われた VM のコンテナとして扱う。記録が読めない（形・所有者・権限・行数・同じ世代）ときは起動せず、記録を消さない（fail-closed）
   - 失われた VM のコンテナは上限 64 に数え、参照数（猶予の判定）には数えない。超えた登録は `RESOURCE_EXHAUSTED`（`vm keeper container limit reached`）
   - 照会（state）は失われた VM のコンテナに `UNAVAILABLE`（`backend vm lost`）を返し、解除（delete）は記録から外して成功する。同じ ID の再登録は解除までは `ALREADY_EXISTS`
-  - 対象外: kill の経路（VM への振り分けが未配線。#2281）、保持役が生きている間の VM 喪失の検出（plugin の配線。W4 #4684・#2281）、記録への旧 plugin の pid の保存（異常終了の回収契約）
+  - 対象外: kill の経路（VM への振り分けが未配線。#2281）、記録への旧 plugin の pid の保存（異常終了の回収契約）。保持役が生きている間の VM 喪失の検出は下の「#2281 ② の記録」
+- **実装の記録（#2281 ②・MAC-4・PLUG-1・PLUG-7・SEC-4。保持役が plugin-macos を常駐させる）**: 保持役は起動時に plugin-macos を core の常駐の入口 `open_backend_resident` で起動し、保持役が生きている間は子として持ち続ける（本体は `crates/supervisor/src/vm_keeper/backend.rs`。core の入口は `crates/core/src/plugin_backend/open.rs`）。CLI から保持役への操作の中継（create などを保持役経由で plugin へ送る）は #2281 の次の本（③）で入れ、それまで本番の CLI の create は今の main と同じく `FAILED_PRECONDITION` で断られる。
+  - 置き場所: 共有ルート・コンソールログ・監査の状態ルートは、保持役の配置ディレクトリ（`--base` 配下の `fandhe-container/`。0700・自 UID 所有・symlink 不可を `RuntimeDir` が検証済み）の直下の固定名 `vm-default-share/`・`vm-default-console/`・`vm-default-state/` とする。外（引数・環境変数）からは受け取らない。親が自 UID の 0700 のため、ほかのユーザーは中に名前を作れない。保持役は 0700 で作り、既にあれば symlink でない素のディレクトリであることだけを確かめる（違えば `FAILED_PRECONDITION`・固定文言）。この 2 つを `BackendLaunchArgs::macos` で `--share-root=`・`--console-log-dir=` として plugin へ渡す
+  - 共有ルートを固定名にする理由: plugin-macos は bundle が共有ルートの配下にあることを create の条件にする（上の項目 2 の記録）。CLI が bundle を置く先は保持役の配置ディレクトリから決まる固定のパスになり、③ で CLI がそこへ bundle を作る。VM 名は承認済みの既定 `default` だけ（オプション方式の名前は #2283）
+  - 監査の状態ルート: plugin の信頼性検証で拒否したときの監査の記録先（`FileAuditSink`）と peer 監査の中継に使う。保持役専用の `vm-default-state/` で、CLI の `--root` とは別（③ で見直す）。記録先を作れなければ plugin を起動しない（fail-closed。SEC-4）
+  - 起動の順序: 保持役は所属記録を読んだ後、socket の bind と最初のログ出力より前に plugin を起動する。peer 監査の中継とログのスレッドの都合で、plugin の起動は単一スレッドのうちに行う必要があるため。起動に失敗したら socket を作らず、ロックを外して終了する（終了コードは入口のエラーコードに対応する値、構造化エラーの 1 行は保持役の回転ログ `vm-keeper-events` へ出る。所属記録は消さない）。起動の期限は core の常駐の起動予算（10 秒）で、起動役が保持役の接続を待つ期限（10 秒）と同じ値のため、起動が遅いと起動役が先に `Timeout` になりうる（実 VM で未計測。#5322）
+  - VM の喪失: 保持役は accept の周回ごと（接続を受けたとき・周回の期限 30 秒・accept の失敗）に plugin へ ping し、失敗したら VM の喪失として扱う。ログ `vm keeper lost the backend vm` を出し、`UNAVAILABLE`（`backend vm lost`）を致命的な失敗として通常の停止の経路へ進む（plugin の回収 → socket の削除 → ロックの解放 → 終了コード 3）。喪失に気づいたときに受けていた要求には答えずに閉じる。所属記録は残すため、次の保持役（新しい世代）は、それらのコンテナを #2279 の記録のとおり VM 喪失（`UNAVAILABLE`・`backend vm lost`）として答える
+  - 検出までの時間: 何も要求が無い間は最大 30 秒（accept の周回）。応答しない plugin では ping の RPC の期限（10 秒）まで保持役が止まる
+  - 停止: 猶予の後と致命的な失敗の後は、plugin へのセッションを閉じて（EOF）`PLUGIN_EXIT_TIMEOUT`（5 秒）まで終了を待ち、過ぎたら kill して回収する。保持役の協調停止の期限（30 秒）はこの経路では使わない。plugin-macos は EOF の検知（最大 1 秒）と `stop_all` の予算（4 秒）で VM を止めて終わるため、合計が 5 秒と同じで、境目では VM の停止の途中で kill されうる（その場合も C1 により VM は plugin と一緒に止まる）。終了コード 0 なら `Stopped`、それ以外の終了は `Failed` としてログに出す。停止のたびに子の終了状況と stderr の量（`vm_keeper_backend_exit`。stderr は untrusted のため本文は出さない）と入口の操作統計（`op_stats`）を、起動の失敗時には操作統計を、保持役のログへ出す（REPAIR-4）。発見の警告は件数だけを出す
+  - 子を残さない: plugin は保持役の子で、上の停止の経路が回収する。保持役が SIGKILL されたときは plugin が UDS の切断を検知して自分で VM を止めて終わる（項目 1 の「保持役の異常終了」）
+  - macOS 以外では保持役は起動しない（保持役は macOS 専用）。Linux では入口が発見まで進み、plugin-macos が無ければ未導入（`FAILED_PRECONDITION`）で、Windows とその他では非対応のホスト（`UNIMPLEMENTED`）で失敗する。結合試験 `crates/supervisor/tests/vm_keeper.rs` は VM の代わりに偽の `VmLifecycle` を使い、起動の失敗（シナリオ H）と喪失（シナリオ I）を unix 共通で照合する。本物の plugin-macos の常駐の起動・ping・終了は core の `crates/core/tests/plugin_backend_probe_real.rs`（macOS）で照合する
+  - 別 issue: 書き込める rootfs の層、1 MiB を超える出力（#5305）、delete でのコンソールログの消去（#5327）、#5320・#5322・#5323・#5325・#5326・#5329。実 VM での起動時間は実 VM で未計測（#5322）
 
 ## 項目 2: VM 生成後にコンテナ単位の bind mount を届ける方法
 
@@ -91,7 +102,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   - 大文字小文字だけが違う ID（`web` と `Web`）は、macOS の既定の APFS（大文字小文字を区別しない）で同じ `<id>` のディレクトリになり、2 つのコンテナのログが混ざる。符号化で避ける案は採らない: ASCII の安全な文字だけで大文字を区別できるように符号化すると名前が伸び（大文字の前に印を付ける方式で最長 510 バイト）、255 バイトの ID が NAME_MAX（255 バイト）に収まらない。非 ASCII の文字を使う符号化は Unicode の正規化（IO-5）の扱いが絡む。小文字化は別の ID が同じ名前になるため使えない。そこで create が、登録中の ID と ASCII の大文字小文字を無視して一致する ID を `ALREADY_EXISTS`（固定文言）で断る（IO-5・#5319）。削除済みの ID のディレクトリを大文字小文字だけ違う ID が使うことは、同じ ID の再 create と同じ扱い（ディレクトリを使い回す）
   - 実バイナリ（`main.rs`）は 2 つを起動引数 `--share-root <絶対パス>`・`--console-log-dir <絶対パス>` で受ける（`=` と空白の両形式。`crates/plugin-macos/src/startup.rs`）。core は plugin を `env_clear` で起動するため環境変数は使わない
   - 引数の形（絶対・`..` なし・NUL なし・重複と空値の拒否）は解析で確かめ、文言は固定（値を含めない）。接続の前に、共有ルートは `SharedDirectoryPath` で、ログの置き場所は UTF-8・`.` の要素なし・末尾の区切りを除いたパスが実在するディレクトリで symlink でない・所有者が plugin の実効 uid で group / other が書けないことを確かめ、使えなければ終了コード 2 で止める（#5318・#5319）。末尾の `/` を除くのは、付いたままの `lstat` が symlink を辿るため（`/.` は `.` の要素として断る）。所有者と権限の基準は `SharedDirectoryPath`・`ConsoleLogPath` と揃える。共有ルートは 1 件・読み取り専用・タグ `bundles`・ゲスト側 `/mnt/fandhe/bundles` の共有にする
-  - core の入口（`open_backend_runtime`）は 2 つの引数を `BackendLaunchArgs::macos` で受けて plugin の argv へ渡せる（[plugin-backend-wiring.md](plugin-backend-wiring.md) 4.6）。段階 1 の CLI は都度起動で VM を保てないため渡さず、常駐の保持役（`vm_keeper`）が引数つきで plugin-macos を起動する配線は #2281 の次の本で入れる。それまで本番の create は `FAILED_PRECONDITION` で断られ、これは今の main と同じ（後退ではない）。実 VM での起動時間は未計測（#5322）で、予算の配分は今のまま
+  - core の入口（`open_backend_runtime`）は 2 つの引数を `BackendLaunchArgs::macos` で受けて plugin の argv へ渡せる（[plugin-backend-wiring.md](plugin-backend-wiring.md) 4.6）。段階 1 の CLI は都度起動で VM を保てないため渡さない。常駐の保持役（`vm_keeper`）は引数つきで plugin-macos を起動する（項目 1 の「#2281 ② の記録」）が、CLI から保持役への操作の中継は #2281 の次の本で入れる。それまで本番の CLI の create は `FAILED_PRECONDITION` で断られ、これは今の main と同じ（後退ではない）。実 VM での起動時間は未計測（#5322）で、予算の配分は今のまま
   - ログは stop で消さない。delete での消去（[macos-vm-strategy.md](macos-vm-strategy.md)「コンソールログの保持」）は未配線で、#5327 で入れる
   - bundle の `root` は `readonly: true` で bundle からの相対の `path` だけを受ける。書き込める rootfs と絶対の `path` は `UNIMPLEMENTED`、`..` を含む `path` と `root` の欠落は `INVALID_ARGUMENT`（固定文言）。共有は読み取り専用で、書き込み層の方式と `path` の書き換えは未決（#2281 の範囲外。別 issue）
   - bind mount は、ソースを config の中でゲスト側のパスへ書き換える処理が入るまで `UNIMPLEMENTED` で断る（ホストのパスをゲストへ渡さない）。書き換えと、共有ルート配下の bind が通る受け入れ試験は #2281 の最後の本で戻す
@@ -190,8 +201,8 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   値は guest-init の `run_dir::STATE_ROOT` を adapter の `GUEST_STATE_ROOT` がそのまま使う（両側で 1 か所）。
   実 VM 試験（plugin-macos の `e2e.rs`）の bundle は `tests/support/guest_rootfs.rs` の `write_pause_bundle`（ゲストで動く
   aarch64 の `/pause`。#5310）で作る
-  core の入口は `--share-root`・`--console-log-dir` を `BackendLaunchArgs` で渡せる。保持役から渡す配線は #2281 の次の本で入れ、
-  それまで本番の create は `FAILED_PRECONDITION` で断られ、今の main と同じ
+  保持役は `--share-root`・`--console-log-dir` を `BackendLaunchArgs` で渡して plugin-macos を起動する（項目 1 の「#2281 ② の記録」）。
+  CLI から保持役への中継は #2281 の次の本で入れ、それまで本番の CLI の create は `FAILED_PRECONDITION` で断られ、今の main と同じ
 - rootfs とイメージ: 推奨は、イメージとコンテナの rootfs をゲスト側の永続ディスク（virtio-blk のデータディスク）に置くこと。bundle をホストで作る経路（#1869 4.3 の (a)）では共有ルート経由でゲストへ渡す。MVP は「共有ルート経由の bundle」とし、ゲスト内の pull（VZ の NAT のネットワークと feature 追加が要る）は後続とする（判断事項）
 - 状態ファイル: ゲスト内の `/run/fandhe-container/<id>/state.json`（OCI-5 の (1)。上記の非特権ユーザーが書ける `/run` 配下の所有で用意する）。ホストに置くのは項目 1 の所属記録だけ
 - ログ: コンテナと supervisor のログはゲスト内に置く（SUP-7 の回転規則）。ホストの `logs` はゲスト内の CLI を中継して読む。hvc0 のコンソールログは guest-init の診断専用

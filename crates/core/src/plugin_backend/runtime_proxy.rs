@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use fandhe_container_plugin::{
     CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginCallOutcome, PluginCallRecord,
-    PluginError, PluginErrorCode, PluginSession, RuntimeAnnotations, RuntimeBundle, RuntimeId,
-    RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
+    PluginError, PluginErrorCode, PluginSession, PluginSessionShutdown, ResidentShutdown,
+    RuntimeAnnotations, RuntimeBundle, RuntimeId, RuntimeKillTarget, RuntimeRequest,
+    RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
 };
 
 use super::{AuditPeerAuthObserver, FrameExchange, RuntimeRpcSession, trait_error_from_plugin};
@@ -482,6 +483,24 @@ impl FrameExchange for SessionExchange {
         result
             .map(PluginCallOutcome::into_response)
             .map_err(frame_violation_as_data_loss)
+    }
+}
+
+impl PluginContainerRuntime<SessionExchange> {
+    /// セッションを閉じ、常駐の子の終了状況と stderr を返す（MAC-4。EOF を送り `PLUGIN_EXIT_TIMEOUT` まで待ち、過ぎたら kill）。
+    ///
+    /// - 戻り値: 常駐なら `Some`（stderr は untrusted・上限つき）。都度起動と、往復の失敗で閉じた後（子は回収済み）は `None`
+    /// - エラー: 終了待ち・回収の失敗（非 0 の終了を含む）は [`trait_error_from_plugin`] の写像。毒されたロックは `Unavailable`
+    pub fn shutdown(self) -> Result<Option<ResidentShutdown>, TraitError> {
+        let session = self.session.into_inner().map_err(|_| session_unusable())?;
+        let Some(exchange) = session.into_exchange() else {
+            return Ok(None);
+        };
+        match exchange.session.shutdown() {
+            Ok(PluginSessionShutdown::Resident(r)) => Ok(Some(r)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(trait_error_from_plugin(&e.into_error())),
+        }
     }
 }
 

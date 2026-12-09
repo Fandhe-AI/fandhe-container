@@ -1,7 +1,8 @@
 //! macOS の VM 保持役の骨格（`vm_keeper`）の受け入れ試験（MAC-4・CORE-1・PLUG-12・REPAIR-5・REPAIR-12・#2278・#2279）。
 //!
 //! 保持役の本体は unix の共通実装で、PR の CI（ubuntu）でも回せるよう、試験バイナリ自身を `--vm-keeper-child` で再実行して
-//! 子（保持役）の役にする（VM の停止は呼ばれた回数を記録する偽の `VmLifecycle`）。macOS では main の `platform-ci` で回る。
+//! 子（保持役）の役にする（VM の起動・停止を印のファイルへ記録する偽の `VmLifecycle`。`<印>.nostart` があれば起動に、
+//! `<印>.lose` があれば死活確認に失敗する）。macOS では main の `platform-ci` で回る。
 //! 実機（macOS）での「CLI 終了後も保持役が生き続ける」確認は #2282（人間担当）。
 //!
 //! # シナリオ（各成功行は固定の文字列。`scripts/check-success-lines.sh` が本ファイルのリテラルから導出して照合する）
@@ -13,6 +14,9 @@
 //! - F: 安全でない配置ディレクトリ（group/other 書き込み可・symlink）の拒否
 //! - G: SIGKILL 後の保持役が前の VM のコンテナを `backend vm lost` で返し、上限に数え、delete で記録から外す。
 //!   読めない所属記録では起動せず記録を残す（#2279）
+//! - H: VM の起動に失敗した保持役は socket を作らずにロックを外して終わり、VM を止めない。起動後の bind の失敗では VM を
+//!   止めてから終わる（#2281）
+//! - I: VM の喪失で保持役が `backend vm lost` で終わり、VM の停止を 1 回通し、次の保持役でそのコンテナが VM 喪失になる（#2281）
 //!
 //! 全体の watchdog（別スレッド）が期限を超えたら `WATCHDOG EXPIRED` と終了コード 124 で失敗する。
 
@@ -64,19 +68,46 @@ mod unix {
         format!("{e}")
     }
 
-    /// 子（保持役）の役: 偽の VM は停止のたびに印を 1 行足す。
+    /// 子（保持役）の役: 偽の VM は起動・停止のたびに印を 1 行足す。
     struct RecordingVm(PathBuf);
 
-    impl VmLifecycle for RecordingVm {
-        fn stop(&mut self, _deadline: Duration) -> Result<VmStopOutcome, TraitError> {
+    impl RecordingVm {
+        fn mark(&self, line: &[u8]) -> Result<(), TraitError> {
             use std::io::Write as _;
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&self.0)
                 .map_err(|_| TraitError::new(ErrorCode::Internal, "marker open failed"))?;
-            f.write_all(b"stop\n")
-                .map_err(|_| TraitError::new(ErrorCode::Internal, "marker write failed"))?;
+            f.write_all(line)
+                .map_err(|_| TraitError::new(ErrorCode::Internal, "marker write failed"))
+        }
+
+        fn flag(&self, ext: &str) -> bool {
+            self.0.with_extension(ext).exists()
+        }
+    }
+
+    impl VmLifecycle for RecordingVm {
+        fn start(&mut self) -> Result<(), TraitError> {
+            if self.flag("nostart") {
+                return Err(TraitError::new(
+                    ErrorCode::Unavailable,
+                    "fake vm start failed",
+                ));
+            }
+            self.mark(b"start\n")
+        }
+
+        fn check(&mut self) -> Result<(), TraitError> {
+            if self.flag("lose") {
+                return Err(TraitError::new(ErrorCode::Unavailable, "fake vm lost"));
+            }
+            Ok(())
+        }
+
+        fn stop(&mut self, _deadline: Duration) -> Result<VmStopOutcome, TraitError> {
+            self.mark(b"stop\n")?;
             Ok(VmStopOutcome::Stopped)
         }
     }
@@ -407,7 +438,7 @@ mod unix {
         })?;
         KeeperLock::try_acquire(&dir).map_err(te)?;
         let stops = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
-        check(stops == "stop\n", || format!("vm stop marker {stops:?}"))?;
+        check(stops == "start\nstop\n", || format!("vm marker {stops:?}"))?;
         println!("vm_keeper: idle grace exit stops vm once and releases socket and lock");
         Ok(())
     }
@@ -558,6 +589,77 @@ mod unix {
         Ok(())
     }
 
+    fn scenario_h() -> Res {
+        let s = scratch("h");
+        let marker = s.join("marker");
+        let dir = runtime_dir(&s)?;
+        File::create(marker.with_extension("nostart")).map_err(|e| format!("flag: {e}"))?;
+        let mut k = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k")?;
+        let st = wait_exit(&mut k.child, Duration::from_secs(10))?;
+        check(st.code() == Some(3), || format!("exit {st:?}"))?;
+        check(k.stderr_text().contains("fake vm start failed"), || {
+            format!("stderr was {:?}", k.stderr_text())
+        })?;
+        check(!dir.join(SOCKET_FILE).exists(), || {
+            "no socket must be bound when the vm does not start".into()
+        })?;
+        KeeperLock::try_acquire(&dir).map_err(te)?;
+        check(!marker.exists(), || {
+            "a vm that did not start must not be stopped".into()
+        })?;
+        // 起動した後に bind が失敗したら、VM を止めてから終わる（socket の位置にディレクトリを置く）。
+        std::fs::remove_file(marker.with_extension("nostart")).map_err(|e| format!("flag: {e}"))?;
+        std::fs::create_dir(dir.join(SOCKET_FILE)).map_err(|e| format!("block: {e}"))?;
+        let mut k2 = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k2")?;
+        let st = wait_exit(&mut k2.child, Duration::from_secs(10))?;
+        check(st.code().is_some_and(|c| c != 0), || format!("exit {st:?}"))?;
+        let marks = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
+        check(marks == "start\nstop\n", || format!("vm marker {marks:?}"))?;
+        KeeperLock::try_acquire(&dir).map_err(te)?;
+        println!(
+            "vm_keeper: backend vm start failure leaves no socket and releases the lock, and a bind failure stops the started vm"
+        );
+        Ok(())
+    }
+
+    fn scenario_i() -> Res {
+        let s = scratch("i");
+        let marker = s.join("marker");
+        let dir = runtime_dir(&s)?;
+        let client = KeeperClient::new(&s).map_err(te)?;
+        let mut k1 = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k1")?;
+        wait_ready(&client, Duration::from_secs(10))?;
+        let c1 = id("c1")?;
+        client
+            .register(&c1)
+            .map_err(te)?
+            .into_result()
+            .map_err(te)?;
+        let lose = marker.with_extension("lose");
+        File::create(&lose).map_err(|e| format!("flag: {e}"))?;
+        // 次の要求で保持役が目覚めて喪失を見つける。要求は答えられずに閉じられる。
+        check(client.status().is_err(), || {
+            "a keeper with a lost vm must not answer".into()
+        })?;
+        let st = wait_exit(&mut k1.child, Duration::from_secs(10))?;
+        check(st.code() == Some(3), || format!("exit {st:?}"))?;
+        check(k1.stderr_text().contains("backend vm lost"), || {
+            format!("stderr was {:?}", k1.stderr_text())
+        })?;
+        check(!dir.join(SOCKET_FILE).exists(), || {
+            "socket must be removed".into()
+        })?;
+        let marks = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
+        check(marks == "start\nstop\n", || format!("vm marker {marks:?}"))?;
+        std::fs::remove_file(&lose).map_err(|e| format!("unflag: {e}"))?;
+        let _k2 = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k2")?;
+        wait_ready(&client, Duration::from_secs(10))?;
+        let r = client.state(&c1).map_err(te)?;
+        check(r.reason == Reason::VmLost, || format!("state c1 {r:?}"))?;
+        println!("vm_keeper: lost backend vm stops the keeper and its containers answer vm lost");
+        Ok(())
+    }
+
     pub(super) fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).map(String::as_str) == Some("--vm-keeper-child") {
@@ -568,7 +670,7 @@ mod unix {
             eprintln!("WATCHDOG EXPIRED: vm_keeper did not finish within {WATCHDOG:?}");
             std::process::exit(124);
         });
-        let scenarios: [(&str, Scenario); 7] = [
+        let scenarios: [(&str, Scenario); 9] = [
             ("A", scenario_a),
             ("B", scenario_b),
             ("C", scenario_c),
@@ -576,6 +678,8 @@ mod unix {
             ("E", scenario_e),
             ("F", scenario_f),
             ("G", scenario_g),
+            ("H", scenario_h),
+            ("I", scenario_i),
         ];
         for (name, f) in scenarios {
             if let Err(e) = f() {

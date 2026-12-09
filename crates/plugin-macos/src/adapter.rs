@@ -19,7 +19,7 @@
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
 //!   埋まっていれば `UNAVAILABLE`。create の VM 起動の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）。
-//!   start の中継で走ったか分からない失敗（期限切れ・切断・ゲストの拒否）は VM を止めて登録を外す（REPAIR-3・REPAIR-5）
+//!   start の中継が失敗したら、アダプタが送る前に止めたもの以外は VM を止めて登録を外す（REPAIR-3・REPAIR-5）
 //! - 停止未確認の VM は登録に残る。同時実行上限に算入され、停止できないまま残れば `plugin.cleanup` の `remaining` に出る（REPAIR-3）
 //! - 未実装: コンソールログの削除（delete 時）・bind mount（ゲスト側パスへの書き換え。それまで `UNIMPLEMENTED`）・rootfs ブロックデバイス・
 //!   CPU / メモリ指定。MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
@@ -1093,10 +1093,9 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// ゲスト内 CLI の `start` を中継する（MAC-4）。
     ///
     /// - 前提: `created`。ほかは `FAILED_PRECONDITION`
-    /// - 失敗: ゲストで start が走らなかったと分かるもの（未送信・接続失敗・期限切れ以外の終了コード）は
-    ///   `created` のまま残す。走ったか分からないもの（期限切れ・切断・シグナル・ゲストの拒否。拒否は spawn の
-    ///   後にも返り得る）は VM を止めて登録を外し、
-    ///   止まったか分からなければ `LaunchFailed` で残す（REPAIR-3）
+    /// - 失敗: [`relay_not_sent`] の 2 通りだけ `created` のまま残す。ほかの失敗（0 以外の終了コードを含む）は
+    ///   create の中継の失敗と同じく VM を止めて登録を外し、止まったか分からなければ `LaunchFailed` で残す
+    ///   （REPAIR-3）
     fn start(&mut self, body: IdBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
         let entry = self.entries.get(body.id.as_str()).ok_or_else(not_found)?;
         let State::Created(handle) = &entry.state else {
@@ -1116,7 +1115,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         );
         self.last_relay = Some(report);
         if let Err(e) = relay_to_plugin(report.outcome) {
-            if relay_outcome_unknown(report.outcome) {
+            if !relay_not_sent(report.outcome) {
                 let halted = match self.backend.stop(handle) {
                     Ok(()) => true,
                     Err(stop) => stop.is_already_halted(),
@@ -1322,20 +1321,14 @@ fn relay_within<B: MacosBackend>(
     backend.relay(handle, deadline, argv)
 }
 
-/// 失敗した中継のうち、ゲストでコマンドが走ったか分からないもの（REPAIR-3）。
+/// 中継の失敗のうち、アダプタが Args を送る前に止めたと分かるもの（REPAIR-3）。
 ///
-/// 「走らなかった」と扱うのは、送る前に止めたもの（期限の残りなし・要求の検証失敗）・接続失敗・期限切れ以外の
-/// 終了コードだけ。ゲストの拒否（`rejected-spawn`・`rejected-frame`）も結果不明に入れる。guest-init は CLI を
-/// spawn した後でも、中継スレッドを作れなければ Spawn を、出力の転送に失敗すれば Reject を返し、実行前の拒否と
-/// 区別できないため（ゲストとの契約は広げず、ホスト側で fail-closed に寄せる）。
-fn relay_outcome_unknown(outcome: Result<ExitStatus, &'static str>) -> bool {
-    match outcome {
-        Ok(ExitStatus::Code(n)) => relay_to_plugin(Ok(ExitStatus::Code(n)))
-            .is_err_and(|e| e.code() == PluginErrorCode::Timeout),
-        Ok(ExitStatus::Signal(_)) => true,
-        Err(RELAY_NO_TIME | RELAY_CONNECT_FAILED | "invalid-request") => false,
-        Err(_) => true,
-    }
+/// - `no-time`: [`relay_within`] が予算の残りなしで返す。`connect-failed`: [`PlatformBackend`] の relay が
+///   接続できずに返す。接続が無いので Args は届かず、guest-init は Args を 1 枚読み切るまで CLI を起動しない
+/// - 0 以外の終了コードは含めない。ゲストの start は回収に失敗しても元のコードを保ち、ホストはゲストの文言を
+///   見ないため、回収できたかをコードから見分けられない。`invalid-request` も根拠を持たないため含めない
+fn relay_not_sent(outcome: Result<ExitStatus, &'static str>) -> bool {
+    matches!(outcome, Err(RELAY_NO_TIME | RELAY_CONNECT_FAILED))
 }
 
 /// ゲストの終了コード 1〜10 を ERR-2 の語彙へ戻す表（添字 = 終了コード - 1）。
@@ -1801,8 +1794,13 @@ mod tests {
 
     /// launch に渡された構成のうち試験が見るもの（kernel・initrd・実効 cmdline・共有のホスト側）。
     type Launched = (PathBuf, Option<PathBuf>, String, Vec<PathBuf>);
-    /// launch の呼び出し時刻・`within`・`guest_mount_plan` の結果。
-    type LaunchCall = (Instant, Duration, Result<Option<Vec<String>>, ConfigError>);
+    /// launch の呼び出し時刻・`within`・`guest_mount_plan` の結果・シリアルコンソールのログのパス。
+    type LaunchCall = (
+        Instant,
+        Duration,
+        Result<Option<Vec<String>>, ConfigError>,
+        Option<PathBuf>,
+    );
 
     #[derive(Default)]
     struct Calls {
@@ -1849,8 +1847,12 @@ mod tests {
         type Handle = u32;
         fn launch(&self, spec: &VmConfigSpec, within: Duration) -> Result<u32, BackendError> {
             let mut c = self.0.borrow_mut();
+            let console = match spec.devices.serial_console() {
+                Some(SerialConsoleSink::LogFile(log)) => Some(log.as_path().to_path_buf()),
+                _ => None,
+            };
             c.launch_calls
-                .push((Instant::now(), within, spec.guest_mount_plan()));
+                .push((Instant::now(), within, spec.guest_mount_plan(), console));
             if c.unsupported_launch {
                 return Err(BackendError::UnsupportedHost);
             }
@@ -2423,6 +2425,10 @@ mod tests {
                 let c = f.0.borrow();
                 let plan = c.launch_calls[0].2.as_ref().expect("guest mount plan");
                 assert_eq!(plan, &Some(vec!["b".to_string()]));
+                assert_eq!(
+                    c.launch_calls[0].3,
+                    Some(fx.dir.join("console").join("a").join("console.log"))
+                );
             }
             a.console_log_dir = None;
             assert_eq!(
@@ -2630,7 +2636,7 @@ mod tests {
                 ),
                 (Err("protocol"), PluginErrorCode::Internal, MSG_RELAY_FAILED),
             ];
-            // 走ったか分からない失敗は登録を外すため、場合ごとに別の ID で作る。
+            // 中継の失敗は登録を外し得るため、場合ごとに別の ID で作る。
             for (i, (reply, code, msg)) in cases.into_iter().enumerate() {
                 let id = format!("c{i}");
                 create_ok(&mut a, &id, &fx.bundle);
@@ -2739,8 +2745,8 @@ mod tests {
             assert_eq!(f.0.borrow().launched.len(), 3);
         }
 
-        /// REPAIR-3・MAC-4・#2281: start の中継が走ったか分からない失敗（期限切れ）なら VM を止めて登録を外し、
-        /// 止まったか分からなければ起動失敗として残す。走らなかったと分かる失敗は `created` のまま。
+        /// REPAIR-3・MAC-4・#2281: start の中継が失敗したら（0 以外の終了コード・期限切れ）VM を止めて登録を外し、
+        /// 止まったか分からなければ起動失敗として残す。
         #[test]
         fn repair3_mac4_2281_start_unknown_outcome_stops_vm() {
             let fx = fixture("startunk");
@@ -2753,14 +2759,16 @@ mod tests {
                 err_of(a.handle(start("a"))).0,
                 PluginErrorCode::FailedPrecondition
             );
-            assert!(f.0.borrow().stopped.is_empty());
-            f.0.borrow_mut().relay_replies.push_back(Err("timeout"));
-            assert_eq!(
-                err_of(a.handle(start("a"))),
-                (PluginErrorCode::Timeout, MSG_RELAY_TIMEOUT.to_string())
-            );
             assert_eq!(f.0.borrow().stopped, vec![1]);
             assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
+            create_ok(&mut a, "t", &fx.bundle);
+            f.0.borrow_mut().relay_replies.push_back(Err("timeout"));
+            assert_eq!(
+                err_of(a.handle(start("t"))),
+                (PluginErrorCode::Timeout, MSG_RELAY_TIMEOUT.to_string())
+            );
+            assert_eq!(f.0.borrow().stopped, vec![1, 2]);
+            assert_eq!(err_of(a.handle(start("t"))).0, PluginErrorCode::NotFound);
             create_ok(&mut a, "b", &fx.bundle);
             {
                 let mut c = f.0.borrow_mut();
@@ -2777,33 +2785,77 @@ mod tests {
                 err_of(a.handle(create("b", &fx.bundle, None))).0,
                 PluginErrorCode::AlreadyExists
             );
-            assert_eq!(f.0.borrow().stopped, vec![1]);
+            assert_eq!(f.0.borrow().stopped, vec![1, 2]);
         }
 
-        /// REPAIR-3・MAC-4・#2281: guest-init は CLI の spawn の後でも Spawn・Reject を返し得るため、start の中継が
-        /// `rejected-spawn`・`rejected-frame` で失敗したら VM を止めて登録を外す（`created` のまま残さない）。
+        /// REPAIR-3・MAC-4・#2281: アダプタが送る前に止めたと分かる 2 通り以外の start の中継の失敗は、
+        /// 終了コード・シグナル・ゲストの拒否・切断を問わず VM を止めて登録を外し、同じ ID で作り直せる。
         #[test]
-        fn repair3_mac4_2281_start_guest_reject_stops_vm() {
-            let fx = fixture("startrej");
+        fn repair3_mac4_2281_start_relay_failures_stop_vm() {
+            let fx = fixture("startall");
             let (mut a, f) = adapter(&fx);
-            for (i, (reply, want)) in [
-                ("rejected-spawn", PluginErrorCode::Unavailable),
-                ("rejected-frame", PluginErrorCode::Internal),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let id = format!("r{i}");
+            let mut replies: Vec<Result<ExitStatus, &'static str>> = (1..=11)
+                .chain([255])
+                .map(|n| Ok(ExitStatus::Code(n)))
+                .collect();
+            replies.push(Ok(ExitStatus::Signal(9)));
+            replies.extend(
+                [
+                    "timeout",
+                    "rejected-timeout",
+                    "rejected-spawn",
+                    "rejected-frame",
+                    "closed",
+                    "io",
+                    "protocol",
+                    "output-too-large",
+                    "invalid-request",
+                ]
+                .map(Err),
+            );
+            for (i, reply) in replies.into_iter().enumerate() {
+                let id = format!("s{i}");
                 create_ok(&mut a, &id, &fx.bundle);
-                f.0.borrow_mut().relay_replies.push_back(Err(reply));
-                assert_eq!(err_of(a.handle(start(&id))).0, want, "{reply}");
-                assert_eq!(f.0.borrow().stopped.len(), i + 1, "{reply}");
+                f.0.borrow_mut().relay_replies.push_back(reply);
+                assert!(a.handle(start(&id)).is_err(), "{reply:?}");
+                assert_eq!(f.0.borrow().stopped.len(), i + 1, "{reply:?}");
                 assert_eq!(
                     err_of(a.handle(start(&id))).0,
                     PluginErrorCode::NotFound,
-                    "{reply}"
+                    "{reply:?}"
                 );
+                create_ok(&mut a, &id, &fx.bundle);
+                ok(&mut a, start(&id));
             }
+        }
+
+        /// REPAIR-3・MAC-4・#2281: 予算の残りなし（`no-time`）と接続失敗（`connect-failed`）は Args が届いて
+        /// いないため VM を止めず、`created` のまま次の start が通る。
+        #[test]
+        fn repair3_mac4_2281_start_not_sent_keeps_created() {
+            let fx = fixture("startkeep");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            a.op_budget = Duration::ZERO;
+            assert_eq!(
+                err_of(a.handle(start("a"))),
+                (PluginErrorCode::Timeout, MSG_RELAY_TIMEOUT.to_string())
+            );
+            // 予算切れでは中継を呼ばない（中継は create の 1 回だけ）。
+            assert_eq!(f.0.borrow().relayed.len(), 1);
+            a.op_budget = OP_BUDGET;
+            f.0.borrow_mut()
+                .relay_replies
+                .push_back(Err(RELAY_CONNECT_FAILED));
+            assert_eq!(
+                err_of(a.handle(start("a"))),
+                (
+                    PluginErrorCode::Unavailable,
+                    MSG_RELAY_UNAVAILABLE.to_string()
+                )
+            );
+            assert!(f.0.borrow().stopped.is_empty());
+            ok(&mut a, start("a"));
         }
 
         /// ERR-2・MAC-4・#2281: ゲストの終了コード 1〜10 は ERR-2 の語彙へ戻り、表の外は INTERNAL。

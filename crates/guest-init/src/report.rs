@@ -66,6 +66,8 @@ pub enum InitStage {
     Cmdline,
     /// cgroup v2 の mount と委譲（MAC-4・CORE-3・#4658）。
     Cgroup,
+    /// `/run` の tmpfs と状態ルートの用意（MAC-4・OCI-5・#5309）。
+    Run,
     /// PID 1 の panic（panic hook が出す。原因は載せない）。
     Panic,
     /// 停止要求シグナルのブロック（`sigprocmask`）の失敗（MAC-4・#2270）。
@@ -82,6 +84,7 @@ impl InitStage {
             Self::Sys => "sys",
             Self::Cmdline => "cmdline",
             Self::Cgroup => "cgroup",
+            Self::Run => "run",
             Self::Panic => "panic",
             Self::Signals => "signals",
             Self::PowerOff => "poweroff",
@@ -94,6 +97,8 @@ impl InitStage {
 pub enum InitOp {
     /// cgroup v2 の mount と委譲（[`crate::cgroup::delegate`]）。
     CgroupDelegate,
+    /// `/run` の tmpfs と状態ルートの用意（[`crate::run_dir::prepare`]）。
+    RunPrepare,
     /// ゲスト内 CLI の降格つき起動（`cgroup::spawn_cli`）。
     SpawnCli,
     /// ゲスト内 CLI の 1 回の中継（`relay`。[`ReportLine::relay_op`]）。
@@ -108,6 +113,7 @@ impl InitOp {
     fn as_str(self) -> &'static str {
         match self {
             Self::CgroupDelegate => "cgroup-delegate",
+            Self::RunPrepare => "run-prepare",
             Self::SpawnCli => "spawn-cli",
             Self::Relay => "relay",
             Self::RelayListen => "relay-listen",

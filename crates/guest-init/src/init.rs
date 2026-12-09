@@ -78,6 +78,38 @@ impl crate::cgroup::CgroupOps for LinuxCgroupOps {
     }
 }
 
+/// [`crate::run_dir::prepare`] の実体。`/run` も状態ルートも `/` から fd で辿り、symlink を辿らない。
+struct LinuxRunOps;
+
+impl crate::run_dir::RunOps for LinuxRunOps {
+    fn mount_tmpfs(&mut self) -> std::io::Result<()> {
+        let root = sys::open_root_dir()?;
+        match sys::mkdir_child(root.as_fd(), "run") {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let run = sys::open_child_dir(root.as_fd(), "run")?;
+        sys::mount_run_tmpfs_at(run.as_fd())
+    }
+    fn create_state_dir(
+        &mut self,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> std::io::Result<crate::run_dir::DirMeta> {
+        // mount の後に開き直し、tmpfs の根を親にする（mount 前の fd は下のディレクトリを指したまま）。
+        let root = sys::open_root_dir()?;
+        let run = sys::open_child_dir(root.as_fd(), "run")?;
+        crate::run_dir::create_owned_dir(
+            run.as_fd(),
+            crate::run_dir::STATE_DIR_NAME,
+            uid,
+            gid,
+            mode,
+        )
+    }
+}
+
 struct LinuxOps {
     console: Box<dyn Write>,
 }
@@ -459,6 +491,14 @@ pub fn run() -> ! {
     ops.write_line(&line);
     if let Err(e) = delegated {
         fatal(&mut ops, InitStage::Cgroup, Errno::from_io(&e));
+    }
+    // 状態ルートも子を作る前に用意する。失敗したら ready を出さない（MAC-4・OCI-5・#5309）。
+    let (prepared, line) = ReportLine::timed(InitOp::RunPrepare, || {
+        crate::run_dir::prepare(&mut LinuxRunOps)
+    });
+    ops.write_line(&line);
+    if let Err(e) = prepared {
+        fatal(&mut ops, InitStage::Run, Errno::from_io(&e));
     }
     let cmdline = match File::open("/proc/cmdline")
         .map_err(super::cmdline::CmdlineError::Io)

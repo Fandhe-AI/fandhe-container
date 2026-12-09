@@ -6,7 +6,7 @@
 //! `reboot(RB_POWER_OFF)`、cgroup v2 の mount とゲスト内 CLI の降格つき起動（[`spawn_dropped`]。MAC-4・CORE-3・#4658）
 //! と、ゲスト内 CLI の中継の vsock の待ち受け（[`vsock`]。MAC-4・#2273）も持つ。
 //! ホストを巻き込む `kill(-1)`・`reboot` は PID 1 以外では syscall を呼ばない。公開するのは用途別の安全な関数
-//! （virtiofs・proc・sysfs・devtmpfs）だけで、任意の flags / data は型の上で渡せない（`MS_BIND`・
+//! （virtiofs・proc・sysfs・devtmpfs・`/run` の tmpfs）だけで、任意の flags / data は型の上で渡せない（`MS_BIND`・
 //! `MS_MOVE`・`MS_REMOUNT` を呼び出し側が組めない。REPAIR-2）。`unsafe fn` は外へ出さない。`extern "C"` 宣言は自前（外部クレートを使わない）。`libc` との機械照合
 //! （#1318・#2076）は試験専用モジュール `libc_abi` が const 評価で行い、固定値テストも併用する。
 //!
@@ -76,6 +76,8 @@ const O_NOFOLLOW: i32 = 0;
 const AT_FDCWD: i32 = -100;
 /// 要素を開くときのフラグ。呼び出し側からは組めない（REPAIR-2）。
 const OPEN_DIR_FLAGS: i32 = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+/// 所有と mode を fd で変えるために開くときのフラグ（`O_RDONLY` = 0。`O_PATH` の fd は `fchown` できない）。
+const READ_DIR_FLAGS: i32 = O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 /// 欠けた要素を作るときの mode（umask 前）。
 const MKDIR_MODE: u32 = 0o755;
 
@@ -237,26 +239,33 @@ fn wrap_fd(rc: i32) -> io::Result<OwnedFd> {
     }
 }
 
-fn open_dir_at(dirfd: i32, path: &CString) -> io::Result<OwnedFd> {
+fn open_dir_at(dirfd: i32, path: &CString, flags: i32) -> io::Result<OwnedFd> {
     if !SUPPORTED {
         return Err(io::Error::from_raw_os_error(ENOSYS));
     }
     // SAFETY: `path` は NUL 終端の `CString` でこの呼び出しが戻るまで生存する。`dirfd` は呼び出し元の
-    // `BorrowedFd`（借用中は有効）か `AT_FDCWD`。`O_CREAT` を含まないので可変長引数は読まれない。
-    // errno は `wrap_fd` が直後に取る。
-    let rc = unsafe { openat(dirfd, path.as_ptr(), OPEN_DIR_FLAGS) };
+    // `BorrowedFd`（借用中は有効）か `AT_FDCWD`。`flags` は本モジュールの定数（`OPEN_DIR_FLAGS`・
+    // `READ_DIR_FLAGS`）だけで `O_CREAT` を含まないので可変長引数は読まれない。errno は `wrap_fd` が直後に取る。
+    let rc = unsafe { openat(dirfd, path.as_ptr(), flags) };
     wrap_fd(rc)
 }
 
 /// `/` を symlink を辿らずに開く（fd 起点の辿りの出発点。MAC-1）。
 pub fn open_root_dir() -> io::Result<OwnedFd> {
-    open_dir_at(AT_FDCWD, &cstring(b"/")?)
+    open_dir_at(AT_FDCWD, &cstring(b"/")?, OPEN_DIR_FLAGS)
 }
 
 /// `parent` 直下の実ディレクトリ `name` を開く。symlink・非ディレクトリは `ENOTDIR` で失敗する。
 pub fn open_child_dir(parent: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
     let name = single_element(name)?;
-    open_dir_at(parent.as_raw_fd(), &name)
+    open_dir_at(parent.as_raw_fd(), &name, OPEN_DIR_FLAGS)
+}
+
+/// `parent` 直下の実ディレクトリ `name` を読み取りで開く（`fchown`・`fchmod`・`fstat` 用。MAC-4・#5309）。
+/// symlink・非ディレクトリは失敗する（`ELOOP` か `ENOTDIR`）。
+pub fn open_child_dir_readable(parent: BorrowedFd<'_>, name: &str) -> io::Result<File> {
+    let name = single_element(name)?;
+    open_dir_at(parent.as_raw_fd(), &name, READ_DIR_FLAGS).map(File::from)
 }
 
 /// `parent` 直下にディレクトリ `name` を作る（mode 0o755）。既存なら `EEXIST`。
@@ -551,6 +560,12 @@ fn virtiofs_flags(read_only: bool) -> u64 {
 const PSEUDO_STRICT: u64 = MS_NOSUID | MS_NODEV | MS_NOEXEC;
 /// devtmpfs の flags（デバイスノードを置くため nodev は付けない）。
 const DEVTMPFS_FLAGS: u64 = MS_NOSUID | MS_NOEXEC;
+/// `/run` の tmpfs の data（MAC-4・OCI-5・#5309）。中身は状態ルートの小さなファイルとログ（1 MiB × 3 世代 × 2 本）。
+/// - `size=128m`: 既定の VM メモリ（1 GiB）の 1/8。ゲスト内の書き込みでゲストのメモリを使い切らせない
+/// - `nr_inodes=4096`: 1 コンテナ 20 個前後 × 上限 64 コンテナの約 3 倍。件数の暴走を止める
+/// - 満ちたら書き込みが `ENOSPC` で失敗する（黙って広げない）。全コンテナのログが満杯なら約 21 コンテナで
+///   満ちる（64 × 6 MiB は入らない）。実機での見直しは #2282
+const RUN_TMPFS_DATA: &str = "mode=0755,size=128m,nr_inodes=4096";
 
 /// `mount(source, target, fstype, flags, data)` を呼ぶ。本モジュール内の用途別関数だけが呼ぶ。
 /// 失敗は直後の errno を `io::Error` で返す。
@@ -573,7 +588,7 @@ fn mount_raw(
     });
     // SAFETY: `source`・`target`・`fstype` は NUL 終端の `CString` で、この呼び出しが戻るまで生存する。
     // `data` は null か、同様に生存する NUL 終端文字列（呼び出し元は本モジュールの用途別関数だけで、
-    // devtmpfs の `mode=0755` 固定か null）。`flags` は `c_ulong`（u64、LP64 のみ `SUPPORTED`）と同幅。
+    // devtmpfs の `mode=0755`・`RUN_TMPFS_DATA` の固定値か null）。`flags` は `c_ulong`（u64、LP64 のみ `SUPPORTED`）と同幅。
     // mount(2) はポインタ先を読むだけで保持しない。errno は直後に取る。
     let rc = unsafe {
         mount(
@@ -613,6 +628,19 @@ pub fn mount_proc(target: &Path) -> io::Result<()> {
 /// sysfs を `target` へ mount する（nosuid・nodev・noexec）。
 pub fn mount_sysfs(target: &Path) -> io::Result<()> {
     mount_raw("sysfs", target, "sysfs", PSEUDO_STRICT, None)
+}
+
+/// tmpfs を、開いた fd が指すディレクトリ（ゲストの `/run`）へ mount する（nosuid・nodev・noexec、data は
+/// [`RUN_TMPFS_DATA`] 固定。MAC-4・OCI-5・#5309）。`target` は呼び出しが戻るまで借用で生きている。
+pub fn mount_run_tmpfs_at(target: BorrowedFd<'_>) -> io::Result<()> {
+    let path = proc_fd_path(target.as_raw_fd());
+    mount_raw(
+        "tmpfs",
+        Path::new(&path),
+        "tmpfs",
+        PSEUDO_STRICT,
+        Some(RUN_TMPFS_DATA),
+    )
 }
 
 /// cgroup v2 を `target` へ mount する（nosuid・nodev・noexec。MAC-4・CORE-3・#4658）。
@@ -1145,6 +1173,59 @@ mod tests {
     fn mac1_pseudo_flags_compose() {
         assert_eq!(PSEUDO_STRICT, 14);
         assert_eq!(DEVTMPFS_FLAGS, 10);
+    }
+
+    /// MAC-4・OCI-5・#5309: `/run` の tmpfs の data は固定値で、所有を移す fd は `O_PATH` を含まない。
+    #[test]
+    fn mac4_5309_run_tmpfs_constants() {
+        assert_eq!(RUN_TMPFS_DATA, "mode=0755,size=128m,nr_inodes=4096");
+        assert_eq!(READ_DIR_FLAGS & O_PATH, 0);
+        assert_eq!(READ_DIR_FLAGS, OPEN_DIR_FLAGS & !O_PATH);
+    }
+
+    /// MAC-4・OCI-5・SEC-1・#5309: root で走らせたとき、実際に mount した tmpfs の flags と data を
+    /// mountinfo で具体値で確かめる（非 root では `EPERM` で失敗することだけを確かめる）。
+    #[test]
+    fn mac4_oci5_5309_run_tmpfs_mount_options() {
+        let dir = crate::test_root::test_root("fandhe-guest-init", "guest-init-run-tmpfs");
+        let target = dir.join("run");
+        std::fs::create_dir(&target).unwrap();
+        let canon = std::fs::canonicalize(&target).unwrap();
+        let fd = File::open(&target).unwrap();
+        // SAFETY: 引数なしの読み取り。
+        if unsafe { libc::geteuid() } != 0 {
+            let e = mount_run_tmpfs_at(fd.as_fd()).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(EPERM));
+            return;
+        }
+        mount_run_tmpfs_at(fd.as_fd()).unwrap();
+        // umount までの間に panic しないよう、観測は Result のまま持つ。
+        let info = std::fs::read_to_string("/proc/self/mountinfo");
+        let mode = std::fs::metadata(&target).map(|m| {
+            use std::os::unix::fs::PermissionsExt as _;
+            m.permissions().mode() & 0o7777
+        });
+        let c = CString::new(canon.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` は NUL 終端で呼び出しの間生存する。試験で mount したものを外すだけ。
+        let rc = unsafe { libc::umount2(c.as_ptr(), 0) };
+        assert_eq!(rc, 0, "umount2");
+        let info = info.unwrap();
+        let line = info
+            .lines()
+            .rfind(|l| l.split(' ').nth(4) == Some(canon.to_str().unwrap()))
+            .map(str::to_owned);
+        let line = line.expect("mountinfo line");
+        let (opts, sup) = line.split_once(" - ").unwrap();
+        let opts: Vec<&str> = opts.split(' ').nth(5).unwrap().split(',').collect();
+        for f in ["nosuid", "nodev", "noexec"] {
+            assert!(opts.contains(&f), "{line}");
+        }
+        let sup: Vec<&str> = sup.split(' ').collect();
+        assert_eq!(sup[0], "tmpfs", "{line}");
+        let sup: Vec<&str> = sup[2].split(',').collect();
+        assert!(sup.contains(&"size=131072k"), "{line}");
+        assert!(sup.contains(&"nr_inodes=4096"), "{line}");
+        assert_eq!(mode.unwrap(), 0o755);
     }
 
     #[test]

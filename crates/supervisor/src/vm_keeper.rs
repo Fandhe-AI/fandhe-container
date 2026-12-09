@@ -13,7 +13,8 @@
 //!   起動し（core の `open_backend_resident`）、受付の周回ごとに死活を確かめ、猶予後に止める。plugin が落ちたら
 //!   保持役は `UNAVAILABLE` で終わり、次の保持役ではそのコンテナが VM 喪失になる。配置と期限は設計文書の「#2281 ②」。
 //! - 操作の中継（[`protocol::Request::Relay`]）は受けた要求を常駐の plugin-macos へ 1 往復させて応答を返す。登録簿は
-//!   見ない。CLI の切り替え（`DetachedLifecycleUnsupported` の解除）は #2281 ③-3（docs/design/macos-shared-vm.md）。
+//!   見ない。応答の種類・ID・状態は core の中継が検査し、外れたら plugin との接続を閉じて `INTERNAL` にする。
+//!   CLI の切り替え（`DetachedLifecycleUnsupported` の解除）は #2281 ③-3（docs/design/macos-shared-vm.md）。
 //! - 上限（64）は失われた VM のコンテナも数え、超過は `RESOURCE_EXHAUSTED`。所属記録と VM 喪失時の `UNAVAILABLE` は
 //!   `members`・`protocol`。オプション方式（容量 1）は #2283。
 //!

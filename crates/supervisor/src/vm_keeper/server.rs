@@ -265,18 +265,31 @@ fn serve_relay(
     stream.write_frame(&out, timeout).map_err(from_plugin)
 }
 
-/// 1 接続の 1 要求を処理する。失敗は呼び出し側が接続を捨てる（受付ループは継続する）。
-#[allow(clippy::too_many_arguments)]
-fn serve_one(
-    stream: &mut UdsStream,
-    registry: &mut Registry,
-    vm: &mut dyn VmLifecycle,
-    stats: &mut OpStats,
+/// 1 要求の処理が触る受付ループの状態（[`serve_one`] の引数をまとめる）。
+struct ServeCtx<'a> {
+    registry: &'a mut Registry,
+    vm: &'a mut dyn VmLifecycle,
+    stats: &'a mut OpStats,
+    /// 保持役の pid（応答に載せる）。
     pid: u32,
-    record: &Path,
+    /// 所属記録のディレクトリ。
+    record: &'a Path,
     generation: Generation,
-    sealed: &mut bool,
-) -> Result<(), TraitError> {
+    /// 所属記録の永続を確かめられなくなったら立つ（[`apply_and_record`]）。
+    sealed: &'a mut bool,
+}
+
+/// 1 接続の 1 要求を処理する。失敗は呼び出し側が接続を捨てる（受付ループは継続する）。
+fn serve_one(stream: &mut UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError> {
+    let ServeCtx {
+        registry,
+        vm,
+        stats,
+        pid,
+        record,
+        generation,
+        sealed,
+    } = ctx;
     let timeout = RpcTimeout::new(REQUEST_IO_TIMEOUT).map_err(from_plugin)?;
     let frame = stream.read_frame(timeout).map_err(from_plugin)?;
     let request = match Request::decode(frame.payload())? {
@@ -393,16 +406,16 @@ pub fn run(
         match accepted {
             Ok(mut stream) => {
                 other_errors = 0;
-                let served = serve_one(
-                    &mut stream,
-                    &mut registry,
+                let ctx = ServeCtx {
+                    registry: &mut registry,
                     vm,
-                    &mut stats,
+                    stats: &mut stats,
                     pid,
-                    dir.path(),
+                    record: dir.path(),
                     generation,
-                    &mut sealed,
-                );
+                    sealed: &mut sealed,
+                };
+                let served = serve_one(&mut stream, ctx);
                 if served.is_err() {
                     log("warn", "vm keeper request failed");
                 }

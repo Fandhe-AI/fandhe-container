@@ -152,15 +152,25 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
 
     /// 受け取った要求をそのまま 1 往復させ、応答を返す（VM 保持役の中継用。MAC-4）。
     ///
-    /// - 戻り値: 要求の種別に合う応答（ping は pong、delete は deleted、ほかは status）
-    /// - エラー: 種別に合わない応答は違反としてセッションを閉じる。送った後の失敗は実行の有無が分からない
+    /// - 戻り値: 要求の種別に合い、`ContainerRuntime` の各操作と同じ検査（id の一致・状態と pid /
+    ///   exit_code の組・create の結果が created）を通った応答（ping は pong、delete は deleted、ほかは status）
+    /// - エラー: 要求の id を core の `ContainerId` で表せなければ送らず `InvalidArgument`。検査に通らない
+    ///   応答は違反としてセッションを閉じ `Internal`。送った後の失敗は実行の有無が分からない
     pub fn relay(&self, request: RuntimeRequest) -> Result<RuntimeResponse, TraitError> {
-        let expect: fn(&RuntimeResponse) -> bool = match request {
-            RuntimeRequest::Ping => |r| matches!(r, RuntimeResponse::Pong),
-            RuntimeRequest::Delete(_) => |r| matches!(r, RuntimeResponse::Deleted(_)),
-            _ => |r| matches!(r, RuntimeResponse::Status(_)),
+        let cid = |id: &RuntimeId| ContainerId::new(id.as_str());
+        let expect = match &request {
+            RuntimeRequest::Ping => RelayExpect::Pong,
+            RuntimeRequest::Delete(b) => RelayExpect::Deleted(cid(&b.id)?),
+            RuntimeRequest::Create(b) => {
+                RelayExpect::Status(cid(&b.id)?, |s| s == ContainerState::Created)
+            }
+            RuntimeRequest::Start(b) | RuntimeRequest::State(b) => {
+                RelayExpect::Status(cid(&b.id)?, any_state)
+            }
+            RuntimeRequest::Kill(b) => RelayExpect::Status(cid(&b.id)?, any_state),
+            RuntimeRequest::Stop(b) => RelayExpect::Status(cid(&b.id)?, any_state),
         };
-        self.call(request, |r| expect(&r).then_some(r))
+        self.call(request, |r| expect.accepts(&r).then_some(r))
     }
 
     /// [`Self::ping`] の `TraitError` へ写す前の形（入口の probe が `DataLoss` と plugin の `Internal` を
@@ -252,6 +262,28 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
             )
             .map(Some)
         })
+    }
+}
+
+/// [`PluginContainerRuntime::relay`] が受ける応答（各操作の `accept` と同じ検査をする）。
+enum RelayExpect {
+    Pong,
+    Deleted(ContainerId),
+    Status(ContainerId, fn(ContainerState) -> bool),
+}
+
+impl RelayExpect {
+    fn accepts(&self, r: &RuntimeResponse) -> bool {
+        match (self, r) {
+            (Self::Pong, RuntimeResponse::Pong) => true,
+            (Self::Deleted(id), RuntimeResponse::Deleted(IdBody { id: got })) => {
+                got.as_str() == id.as_str()
+            }
+            (Self::Status(id, expect), RuntimeResponse::Status(body)) => {
+                status_from_body(id, body.clone(), *expect).is_some()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -700,6 +732,90 @@ mod tests {
         let e = rt.relay(RuntimeRequest::Ping).unwrap_err();
         assert_eq!(e.code(), ErrorCode::Internal);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// 受けた要求に決まった応答を返す偽の往復。
+    struct FixedExchange(RuntimeResponse);
+
+    impl FrameExchange for FixedExchange {
+        fn exchange(&mut self, request: &Frame) -> Result<Frame, PluginError> {
+            use fandhe_container_plugin::{ControlMessage, decode_message, encode_message};
+            let Ok(ControlMessage::Request { id, .. }) = decode_message::<RuntimeRequest>(request)
+            else {
+                panic!("proxy sent a non-request envelope");
+            };
+            let body = self.0.clone();
+            Ok(encode_message(&ControlMessage::Response { id, body }).unwrap())
+        }
+    }
+
+    /// MAC-4・PLUG-2・SEC-1: relay は各操作と同じ検査をする。別コンテナの status・deleted、stopped と
+    /// pid の同居、create への running は違反として `Internal` で、以後は往復せず `Unavailable`。
+    #[test]
+    fn mac4_2281_relay_rejects_foreign_id_and_inconsistent_state() {
+        let web = || RuntimeId::new("web").unwrap();
+        let other = || RuntimeId::new("other").unwrap();
+        let state = || RuntimeRequest::State(IdBody { id: web() });
+        let create = RuntimeRequest::Create(CreateBody {
+            id: web(),
+            bundle: RuntimeBundle::new("/b").unwrap(),
+            annotations: RuntimeAnnotations::new(std::iter::empty()).unwrap(),
+            instance: None,
+        });
+        let foreign_status = StatusBody {
+            id: other(),
+            ..body(RuntimeState::Stopped, None, Some(0))
+        };
+        let cases = [
+            (state(), RuntimeResponse::Status(foreign_status)),
+            (
+                state(),
+                RuntimeResponse::Status(body(RuntimeState::Stopped, Some(7), Some(0))),
+            ),
+            (
+                RuntimeRequest::Delete(DeleteBody {
+                    id: web(),
+                    force: false,
+                }),
+                RuntimeResponse::Deleted(IdBody { id: other() }),
+            ),
+            (
+                create,
+                RuntimeResponse::Status(body(RuntimeState::Running, Some(7), None)),
+            ),
+        ];
+        for (request, reply) in cases {
+            let rt = PluginContainerRuntime::new(RuntimeRpcSession::new(
+                FixedExchange(reply.clone()),
+                std::sync::Arc::new(OpRecorder::new()),
+            ));
+            let e = rt.relay(request).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Internal, "{reply:?}");
+            let e = rt.relay(state()).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::Unavailable, "{reply:?}");
+        }
+        // 検査を通る応答はそのまま返る（何でも断る誤りを見逃さない）。
+        let ok = [
+            (
+                state(),
+                RuntimeResponse::Status(body(RuntimeState::Running, Some(7), None)),
+            ),
+            (
+                RuntimeRequest::Delete(DeleteBody {
+                    id: web(),
+                    force: false,
+                }),
+                RuntimeResponse::Deleted(IdBody { id: web() }),
+            ),
+            (RuntimeRequest::Ping, RuntimeResponse::Pong),
+        ];
+        for (request, reply) in ok {
+            let rt = PluginContainerRuntime::new(RuntimeRpcSession::new(
+                FixedExchange(reply.clone()),
+                std::sync::Arc::new(OpRecorder::new()),
+            ));
+            assert_eq!(rt.relay(request).unwrap(), reply);
+        }
     }
 
     /// CORE-1・PLUG-1: 本番の包みの proxy を `Box<dyn ContainerRuntime>` として渡せる（Send + Sync）。

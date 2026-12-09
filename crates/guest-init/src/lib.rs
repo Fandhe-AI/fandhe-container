@@ -7,7 +7,8 @@
 //!
 //! 1. `/proc`・`/sys`・`/dev` を mount し、cgroup v2 を mount して非特権ユーザーへ委譲する（[`cgroup`]。
 //!    MAC-4・CORE-3）。ゲスト内 CLI の降格つき起動は [`cgroup`] の `spawn_cli`、1 接続の中継と受け口は `relay`
-//!    （vsock の待ち受けは `init`。#2273）。
+//!    （vsock の待ち受けは `init`。#2273）。続けて `/run` に tmpfs を mount し、状態ルートを作る（[`run_dir`]。
+//!    MAC-4・OCI-5）。
 //! 2. カーネルコマンドラインの `fandhe.virtiofs=<tag>:<mountpoint>:<ro|rw>` を untrusted として復号し、
 //!    virtiofs を mount して共有ごとに 1 行を hvc0 へ報告する（[`process::process_directives`]）。
 //! 3. 起動完了マーカー [`READY_MARKER`] を出し、以後は停止要求を受けるまで終了しない。ready の後は
@@ -49,8 +50,8 @@
 //! # mount 先の固定（MAC-1・SEC-1）
 //!
 //! virtiofs の mount 先は文字列パスではなく fd で固定する（方法は `sys` の冒頭。`/proc/self/fd` の解決は
-//! PID 1 自身が先に mount した proc に依る）。残る範囲: `/proc`・`/sys`・`/dev`・基底ディレクトリの作成と
-//! mount は他のプロセスが生まれる前に固定パスで行う。mount 後に試験専用プローブ（`probe`・`link_probe`）が
+//! PID 1 自身が先に mount した proc に依る）。`/run` の tmpfs と状態ルートも fd で固定する。
+//! 残る範囲: `/proc`・`/sys`・`/dev`・基底ディレクトリの作成と mount は他のプロセスが生まれる前に固定パスで行う。mount 後に試験専用プローブ（`probe`・`link_probe`）が
 //! 文字列パスで共有へ触れる（本番の起動では走らない）。mount 後のディレクトリの rename は対象外。
 //! 実 VM・aarch64 での確認は #1628。
 //!
@@ -85,6 +86,7 @@ pub mod reap;
 #[cfg(target_os = "linux")]
 pub mod relay;
 pub mod report;
+pub mod run_dir;
 pub mod shutdown;
 
 #[cfg(target_os = "linux")]

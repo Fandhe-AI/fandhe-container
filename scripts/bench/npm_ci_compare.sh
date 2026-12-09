@@ -5,8 +5,9 @@
 # - 両側とも同じ rootfs（ホストの node・npm・共有ライブラリ・resolv.conf・/app）。各コンテナは自分の /app に書き、
 #   キャッシュも /app/.npm（共有しない）。network はホストのもの（fandhe は netns なし・Docker は --network host）
 # - 10 件を create してから（時間に含めない）10 件の start を同時に投げる。Docker は start -a の戻り、fandhe は
-#   state の stopped を POLL 秒ごとに見る。全体は最初の start から最後の終了まで。Docker、fandhe の順に測る
-# - 期限（DEADLINE 秒）を超えたものは止まった件数に数え、表と JSON を出して 1。非 0 の終了・start の失敗・
+#   state の stopped を POLL 秒ごとに見る。全体は最初の start から最後の終了まで。Docker、fandhe の順に測り、
+#   Docker の 10 件は fandhe の前に消す。期限の後に見えた完了・残り時間で切った照会は止まった件数に数える
+# - 期限（DEADLINE 秒）を超えたものは止まった件数に数え、表と JSON を出して 1。非 0 の終了・start と state の失敗・
 #   10 件そろわないときは表を出さずに 1（0 件で緑にしない）
 # - 前提は fio_bind_compare.sh と同じ（加えて node・npm）。欠ければ 3。AppArmor の緩和は呼び出し側
 # 使い方: npm_ci_compare.sh <cli-dir> <work-dir>（存在しない絶対パス） <out-dir>（result.json・summary.md）
@@ -66,7 +67,8 @@ fandhe_reclaim() {
 
 # 委譲スコープの中で 10 件を測る。結果は ${work}/fandhe.res に「outcome t0 t1」を 1 行ずつ（stalled の t1 は -）
 fandhe_all() {
-  local i pids=() t0=() t1=() pending code
+  local i pids=() t0=() t1=() pending code failed=0 left wait_s rc state status t
+  local dl_ns=$((DEADLINE * 1000000000))
   for i in $(seq 1 "${COUNT}"); do
     mkdir "${work}/bundle-${i}"
     cp -a "${work}/rootfs" "${work}/bundle-${i}/rootfs"
@@ -79,17 +81,32 @@ fandhe_all() {
     lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" start "npm-${i}" &
     pids[i]=$!
   done
+  # 起動中のものを残して回収に入らないよう、全部を待ってから失敗を判定する
   for i in $(seq 1 "${COUNT}"); do
-    wait "${pids[i]}" || die start_failed "fandhe start npm-${i} failed" 1
+    wait "${pids[i]}" || { [ "${failed}" != 0 ] || failed="${i}"; }
   done
+  [ "${failed}" = 0 ] || die start_failed "fandhe start npm-${failed} failed" 1
   pending="$(seq 1 "${COUNT}")"
   while [ -n "${pending}" ]; do
     local next=""
     for i in ${pending}; do
-      if [ "$(lim "${CLI_TIMEOUT}" "${cli}" --root "${root}" state "npm-${i}" | jq -r .status)" = stopped ]; then
-        t1[i]="$(now_ns)"
-      elif [ $(($(now_ns) - t0[i])) -ge $((DEADLINE * 1000000000)) ]; then
+      left=$((t0[i] + dl_ns - $(now_ns)))
+      if [ "${left}" -le 0 ]; then t1[i]=-; continue; fi
+      # 照会の待ちを残り時間（切り上げ）で切り、期限の後に見えた完了は stalled にする
+      wait_s=$(((left + 999999999) / 1000000000))
+      [ "${wait_s}" -le "${CLI_TIMEOUT}" ] || wait_s="${CLI_TIMEOUT}"
+      rc=0
+      state="$(lim "${wait_s}" "${cli}" --root "${root}" state "npm-${i}")" || rc=$?
+      if [ "${rc}" = 124 ] || [ "${rc}" = 137 ]; then
+        [ $(($(now_ns) - t0[i])) -ge "${dl_ns}" ] || die state_failed "fandhe state npm-${i} timed out" 1
         t1[i]=-
+        continue
+      fi
+      [ "${rc}" = 0 ] || die state_failed "fandhe state npm-${i} exited with ${rc}" 1
+      status="$(jq -r .status <<<"${state}")"
+      if [ "${status}" = stopped ]; then
+        t="$(now_ns)"
+        if [ $((t - t0[i])) -lt "${dl_ns}" ]; then t1[i]="${t}"; else t1[i]=-; fi
       else
         next="${next} ${i}"
       fi
@@ -257,6 +274,10 @@ for i in $(seq 1 "${COUNT}"); do
     *) cat "${work}/docker-${i}.log" >&2; die npm_ci_failed "npm ci in docker container ${i} exited with ${rc}" 1 ;;
   esac
 done >"${work}/docker.res"
+# 期限で切れたのは docker start -a の待ちだけで、コンテナは動き続ける。fandhe を測る前に止めて消す
+for i in $(seq 1 "${COUNT}"); do
+  docker_reclaim "${i}" || exit 4
+done
 
 # fandhe（委譲スコープの中で CLI を動かす）
 "${SCRIPTS}/run-in-user-scope.sh" --name npm_ci_compare --deadline $((DEADLINE + 20 * CLI_TIMEOUT)) \

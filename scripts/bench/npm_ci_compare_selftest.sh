@@ -2,7 +2,9 @@
 # scripts/bench/npm_ci_compare.sh の自己テスト（#5332・REPAIR-12）。
 # 実の node・npm・Docker・fandhe CLI・systemd を使わず、PATH のスタブと cli-dir のスタブ CLI で次を具体値で照合する。
 # - 正常時の表と JSON（10 件・止まった件数 0）・Docker と fandhe の後始末
-# - 期限超えを止まった件数に数え、表を出して 1 で終わり、そのコンテナを回収すること（両側）
+# - 期限超えを止まった件数に数え、表を出して 1 で終わり、そのコンテナを回収すること（両側）。
+#   期限の後に見えた完了も止まった件数。Docker の分は fandhe を測る前に回収する
+# - state の失敗は表を出さずに 1・start の失敗は全部の start を待ってから回収する
 # - 非 0 の終了・Docker の失敗は表を出さずに 1・回収できないときの 4・前提の欠如（3）・使い方の誤り（2）
 # 実測は .github/workflows/bench-fio-docker.yml（dispatch）で行う。
 # 前提: Linux（timeout・setsid・date +%N）・jq・python3。呼び出し元は Makefile の `npm-ci-compare-selftest` と
@@ -72,19 +74,31 @@ case "$1" in
   rm) rm -f "${STUB_STATE}/docker-$3" ;;
 esac
 EOF
-# fandhe CLI: 状態は <root>/<id>.status。番号 STUB_FANDHE_STALL は running のまま、STUB_FANDHE_EXIT は終了コード 1
+# fandhe CLI: 状態は <root>/<id>.status。番号 STUB_FANDHE_STALL は running のまま、STUB_FANDHE_EXIT は終了コード 1。
+# STUB_FANDHE_START_FAIL は start が失敗、STUB_FANDHE_START_SLOW は start が 1 秒かかる（終わりに start-done を記録）。
+# STUB_FANDHE_STATE_FAIL は state が失敗、STUB_FANDHE_STATE_SLOW は最初の state だけ 3 秒かかる
 cat >"${cli}/fandhe-container" <<'EOF'
 #!/usr/bin/env bash
 echo "fandhe $*" >>"${STUB_LOG}"
 root="$2"; shift 2
 case "$1" in
   create) jq -c .process.args "$3/config.json" >>"${STUB_STATE}/fandhe-args"; echo created >"${root}/$4.status" ;;
-  start) if [ "$2" = "npm-${STUB_FANDHE_STALL:-0}" ]; then s=running; else s=stopped; fi; echo "${s}" >"${root}/$2.status" ;;
+  start)
+    [ "$2" != "npm-${STUB_FANDHE_START_FAIL:-0}" ] || exit 1
+    [ "$2" != "npm-${STUB_FANDHE_START_SLOW:-0}" ] || sleep 1
+    if [ "$2" = "npm-${STUB_FANDHE_STALL:-0}" ]; then s=running; else s=stopped; fi; echo "${s}" >"${root}/$2.status"
+    echo "fandhe start-done $2" >>"${STUB_LOG}"
+    ;;
   state)
     [ -e "${root}/$2.status" ] || {
       echo '{"level":"error","event":"cli_error","code":"NOT_FOUND","message":"container not found"}' >&2
       exit 3
     }
+    [ "$2" != "npm-${STUB_FANDHE_STATE_FAIL:-0}" ] || exit 1
+    if [ "$2" = "npm-${STUB_FANDHE_STATE_SLOW:-0}" ] && [ ! -e "${root}/$2.slow" ]; then
+      : >"${root}/$2.slow"
+      sleep 3
+    fi
     echo "{\"status\":\"$(cat "${root}/$2.status")\"}"
     ;;
   kill) echo stopped >"${root}/$2.status" ;;
@@ -156,6 +170,9 @@ fi
 run STUB_DOCKER_STALL=2 NPM_CI_COMPARE_DEADLINE=2
 if expect_rc 1 docker-stall; then
   has "${out}/summary.md" "| Stalled (over 2 s) | 1 | 0 | |" "docker-stall"
+  # 期限で切れた Docker のコンテナは、fandhe を測る前に回収する
+  [ "$(grep -n -m 1 '^docker rm -f ' "${log}" | cut -d: -f1)" -lt "$(grep -n -m 1 '^fandhe ' "${log}" | cut -d: -f1)" ] ||
+    fail "docker-stall: docker rm -f before fandhe"
   all_reclaimed docker-stall
   pass docker-stall
 fi
@@ -175,6 +192,36 @@ if expect_rc 1 docker-fail; then
   lacks "${log}" "fandhe " "docker-fail: fandhe not started"
   [ ! -e "${work}" ] || fail "docker-fail: work-dir removed"
   pass docker-fail
+fi
+
+# 4a. 期限の後に見えた完了は stalled（3 番の最初の state が期限 2 秒を超えて 3 秒かかる。
+# 同じ巡で後に照会する 4 番以降も期限内の完了を確かめられないので stalled になる）
+run STUB_FANDHE_STATE_SLOW=3 NPM_CI_COMPARE_DEADLINE=2
+if expect_rc 1 fandhe-late; then
+  has "${case_dir}/stderr" "code=stalled" "fandhe-late"
+  [ "$(jq -r '[.fandhe.containers[].outcome] | join(",")' "${out}/result.json")" = \
+    ok,ok,stalled,stalled,stalled,stalled,stalled,stalled,stalled,stalled ] || fail "fandhe-late: outcomes"
+  all_reclaimed fandhe-late
+  pass fandhe-late
+fi
+
+# 4b. state の失敗は表を出さずに 1（stalled にしない）
+run STUB_FANDHE_STATE_FAIL=6 NPM_CI_COMPARE_DEADLINE=2
+if expect_rc 1 fandhe-state-fail; then
+  has "${case_dir}/stderr" "code=state_failed message=fandhe state npm-6 exited with 1" "fandhe-state-fail"
+  [ ! -e "${out}/summary.md" ] || fail "fandhe-state-fail: no summary"
+  all_reclaimed fandhe-state-fail
+  pass fandhe-state-fail
+fi
+
+# 4c. start の失敗は全部の start を待ってから 1 で終わり、回収はその後
+run STUB_FANDHE_START_FAIL=2 STUB_FANDHE_START_SLOW=10
+if expect_rc 1 fandhe-start-fail; then
+  has "${case_dir}/stderr" "code=start_failed message=fandhe start npm-2 failed" "fandhe-start-fail"
+  [ "$(grep -n -m 1 '^fandhe start-done npm-10' "${log}" | cut -d: -f1)" -lt \
+    "$(grep -n -m 1 '^fandhe .* delete npm-' "${log}" | cut -d: -f1)" ] || fail "fandhe-start-fail: reclaim after starts"
+  all_reclaimed fandhe-start-fail
+  pass fandhe-start-fail
 fi
 
 # 5. 回収できない（delete の失敗）は 4 で、状態ルートと印を残す

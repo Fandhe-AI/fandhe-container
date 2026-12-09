@@ -141,11 +141,12 @@ impl MacosBackend for Backend {
     }
 
     /// ゲストの CLI は常に終了コード 0 で答える。
-    fn relay(&self, _handle: &u32, _deadline: Duration, _argv: &[&[u8]]) -> RelayReport {
-        RelayReport {
+    fn relay(&self, _handle: &u32, _deadline: Duration, _argv: &[&[u8]]) -> (RelayReport, Vec<u8>) {
+        let report = RelayReport {
             outcome: Ok(ExitStatus::Code(0)),
             elapsed: Duration::ZERO,
-        }
+        };
+        (report, Vec::new())
     }
 }
 

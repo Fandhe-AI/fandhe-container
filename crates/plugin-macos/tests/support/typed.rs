@@ -72,8 +72,19 @@ pub fn stop(id: &str) -> RuntimeRequest {
     })
 }
 
-/// 未実装の 3 操作（kill・delete・state）。
-pub fn unimplemented_ops(id: &str) -> [RuntimeRequest; 3] {
+/// 全プロセス宛ての kill（macOS では中継せず `UNIMPLEMENTED`）。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
+pub fn kill_all(id: &str) -> RuntimeRequest {
+    RuntimeRequest::Kill(KillBody {
+        id: rid(id),
+        signal: RuntimeSignal::new(9).expect("signal"),
+        target: RuntimeKillTarget::AllProcesses,
+        stop_intent: false,
+    })
+}
+
+/// id への kill・delete・state（登録が無ければ kill・state は中継の前に `NOT_FOUND`。delete は常に `UNIMPLEMENTED`）。
+pub fn unregistered_ops(id: &str) -> [RuntimeRequest; 3] {
     [
         RuntimeRequest::Kill(KillBody {
             id: rid(id),
@@ -132,7 +143,14 @@ pub fn expect_err(msg: ControlMessage<RuntimeResponse>, want_id: u64) -> (Plugin
     }
 }
 
-/// kill・delete・state の固定の応答（#4691 の受け入れ条件）。
+/// 登録の無い id への応答（MAC-4・ERR-1）。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
+pub fn not_found() -> (PluginErrorCode, String) {
+    (PluginErrorCode::NotFound, "container not found".to_string())
+}
+
+/// delete の固定の応答（#4691 の受け入れ条件）。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub fn unimplemented() -> (PluginErrorCode, String) {
     (
         PluginErrorCode::Unimplemented,

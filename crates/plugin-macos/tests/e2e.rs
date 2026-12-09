@@ -7,7 +7,7 @@
 //!
 //! 二層構成（`platform-macos/tests/vm_boot.rs` と同じ流儀）:
 //! - 層 A（既定集合）: テスト本体が core 役（`UdsListener` を bind して `accept`）、別スレッドが plugin 役
-//!   （peer 認証つき `UdsStream::connect` → `serve_until` → `stop_all`。`main.rs` と同じ実行順）になり、
+//!   （peer 認証つき `UdsStream::connect` → `serve_typed_until` → `stop_all`。`main.rs` と同じ実行順）になり、
 //!   偽バックエンドの `MacosBackend` で VM 起動・停止を記録する。実バイナリは `PlatformBackend::default()`
 //!   固定のため、CI では start の正常系を UDS 越しに通せない穴を、この層が埋める。
 //! - 層 B（`#[ignore]`・macOS のみ）: 実バイナリを spawn し、実 VM を plugin 経由で起動・停止する。
@@ -107,10 +107,6 @@ fn call(stream: &mut UdsStream, id: u64, body: RuntimeRequest) -> ControlMessage
     decode_message(&r).expect("decode")
 }
 
-fn not_found() -> (PluginErrorCode, String) {
-    (PluginErrorCode::NotFound, "container not found".to_string())
-}
-
 // ---------------------------------------------------------------------------
 // 層 A: モッククライアント（core 役）＋偽バックエンド（plugin 役スレッド）
 // ---------------------------------------------------------------------------
@@ -130,6 +126,8 @@ struct Record {
     stopping_stop: bool,
     /// 設定されていれば `stop_timeout` がこれを返す（既定 100 ms）。
     stop_timeout: Option<Duration>,
+    /// 中継した argv（UTF-8 として空白区切りで連結）。
+    relays: Vec<String>,
 }
 
 /// `MacosBackend` の偽実装。本物の VZ を呼ばず、launch / stop の呼び出しだけを共有記録へ残す。
@@ -189,12 +187,23 @@ impl MacosBackend for TestBackend {
             .unwrap_or(StopPoll::QueryFailed)
     }
 
-    /// ゲストの CLI は常に終了コード 0 で答える。
-    fn relay(&self, _handle: &u32, _deadline: Duration, _argv: &[&[u8]]) -> RelayReport {
-        RelayReport {
+    /// ゲストの CLI は常に終了コード 0 で答える。`state` には `stopped` の 1 行を返す。
+    fn relay(&self, _handle: &u32, _deadline: Duration, argv: &[&[u8]]) -> (RelayReport, Vec<u8>) {
+        let line: Vec<String> = argv
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let stdout = if line.iter().any(|a| a == "state") {
+            br#"{"ociVersion":"1.2.0","id":"c1","status":"stopped","pid":0}"#.to_vec()
+        } else {
+            Vec::new()
+        };
+        self.0.lock().expect("lock").relays.push(line.join(" "));
+        let report = RelayReport {
             outcome: Ok(ExitStatus::Code(0)),
             elapsed: Duration::ZERO,
-        }
+        };
+        (report, stdout)
     }
 }
 
@@ -495,22 +504,37 @@ fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
     assert!(rec.lock().expect("lock").launched.is_empty());
 }
 
-/// PLUG-1（#4691）: kill・delete・state は登録済みのコンテナに対しても固定の `UNIMPLEMENTED` を返し、
-/// 状態を変えない（実装済みを装わない。REPAIR-3）。
+/// MAC-4・PLUG-1（#2281）: kill・state はゲスト内 CLI へ中継され、VM と登録を変えない。state はゲストの
+/// 状態を返す。全プロセス宛ての kill と delete は中継せず `UNIMPLEMENTED`（REPAIR-3）。
 #[test]
-fn plug1_4691_kill_delete_state_are_unimplemented_over_uds() {
+fn mac4_plug1_2281_kill_state_relay_over_uds() {
     let mut h = E2e::start();
     let b = h.plain("b1");
     expect_ok(h.call(1, create("c1", &b, Some(3))), 1);
-    for (i, req) in unimplemented_ops("c1").into_iter().enumerate() {
-        let id = u64::try_from(i).expect("small") + 2;
-        assert_eq!(expect_err(h.call(id, req), id), unimplemented());
-    }
+    expect_ok(h.call(2, start("c1")), 2);
+    let [kill, delete, state] = unregistered_ops("c1");
     assert_eq!(
-        expect_ok(h.call(5, start("c1")), 5),
+        expect_ok(h.call(3, kill), 3),
         status("c1", RuntimeState::Running, 3)
     );
-    let (o, _) = h.disconnect();
+    assert_eq!(
+        expect_err(h.call(4, kill_all("c1")), 4),
+        (
+            PluginErrorCode::Unimplemented,
+            "killing all processes is not supported on macOS yet".to_string()
+        )
+    );
+    assert_eq!(
+        expect_ok(h.call(5, state), 5),
+        status("c1", RuntimeState::Stopped, 3)
+    );
+    assert_eq!(expect_err(h.call(6, delete), 6), unimplemented());
+    let (o, rec) = h.disconnect();
+    let r = "--root /run/fandhe-container";
+    assert_eq!(
+        rec.lock().expect("lock").relays[2..],
+        [format!("{r} kill -- c1 9"), format!("{r} state -- c1")]
+    );
     assert_eq!(
         o.summary,
         StopAllSummary {

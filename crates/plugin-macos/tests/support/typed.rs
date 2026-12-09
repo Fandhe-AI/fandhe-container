@@ -15,6 +15,7 @@ use fandhe_container_plugin::{
 /// ゲスト側が用意する種類だけを持つ普通の `config.json`。
 #[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub const PLAIN: &str = r#"{"ociVersion":"1.2.0","process":{"args":["sh"]},
+    "root":{"path":"rootfs","readonly":true},
     "mounts":[{"destination":"/proc","type":"proc","source":"proc"},
               {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid"]}]}"#;
 

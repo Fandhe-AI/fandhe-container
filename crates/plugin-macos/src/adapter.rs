@@ -10,17 +10,19 @@
 //! # 操作と契約（詳細は各関数の doc）
 //! - `Create` は `created`・`Start` は `running`・`Stop` は `stopped`（登録を外す）の `Status` を返す。`Ping`（TASK-115.5）は `Pong`
 //! - `Kill`・`Delete`・`State` は Error `UNIMPLEMENTED`（`operation is not implemented`。W9 #4692 以降）
-//! - create は `mounts[]` を分類し、bind は断る（SEC-4）。rootfs・process は読まず、コンテナの実行は未実装（REPAIR-3）
-//! - create は共有ルート（[`MacosRuntimeAdapter::with_shares`]）とコンソールログの置き場所
-//!   （[`MacosRuntimeAdapter::with_console_log_dir`]）が要る。無ければ `FAILED_PRECONDITION`（既定値なし。MAC-4）
+//! - create は VM を起動し、ゲスト内 CLI の `create` を vsock で中継する。start は `start` を中継する（MAC-4・#2281）。
+//!   bundle は共有ルート（[`MacosRuntimeAdapter::with_shares`]）の配下に限り、VM へは bundle のディレクトリだけを共有する（SEC-4）
+//! - 本番の起動経路（core）から `--share-root`・`--console-log-dir` を渡す配線は #2281 の最後の本で入れる。それまで本番の
+//!   create は `FAILED_PRECONDITION` で断られ、今の main と同じ
+//! - VM の寿命は本アダプタが持つ（1 コンテナ = 1 VM。保持役との起動契約は後続）
 //! - stop は協調停止だけを受け、それと一致しない `signal`・`grace_ms` は副作用の前に断る（MAC-4・TASK-191）
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
-//!   埋まっていれば `UNAVAILABLE`。start の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）（REPAIR-5）
+//!   埋まっていれば `UNAVAILABLE`。create の VM 起動の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）。
+//!   start の中継が失敗したら、アダプタが送る前に止めたもの以外は VM を止めて登録を外す（REPAIR-3・REPAIR-5）
 //! - 停止未確認の VM は登録に残る。同時実行上限に算入され、停止できないまま残れば `plugin.cleanup` の `remaining` に出る（REPAIR-3）
-//! - 未実装: コンソールログの削除（delete 時）・bind mount・rootfs ブロックデバイス・CPU / メモリ指定・ゲスト内のコンテナ実行
-//!   （ゲスト内 CLI への中継は #2281 の後続）。
-//!   1 コンテナ = 1 VM で、MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
+//! - 未実装: コンソールログの削除（delete 時）・bind mount（ゲスト側パスへの書き換え。それまで `UNIMPLEMENTED`）・rootfs ブロックデバイス・
+//!   CPU / メモリ指定。MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
 //! - 実機未確認: 期限超過で残った作業スレッドが Virtualization.framework の呼び出し中にプロセスが終了した場合の挙動
 
 use std::collections::BTreeMap;
@@ -33,7 +35,9 @@ use fandhe_container_platform_macos::config::{
     ConfigError, ConsoleLogPath, DeviceConfigSpec, SerialConsoleSink, VmConfigSpec,
 };
 use fandhe_container_platform_macos::error::{GuestMountError, PlatformError, VmError};
-use fandhe_container_platform_macos::virtiofs::{VirtiofsIoError, VirtiofsSharesSpec};
+use fandhe_container_platform_macos::virtiofs::{
+    SharedDirectoryPath, VirtiofsIoError, VirtiofsShareSpec, VirtiofsSharesSpec,
+};
 use fandhe_container_platform_macos::vm::{GRACEFUL_POLL_INTERVAL, ShutdownOutcome};
 use fandhe_container_plugin::{
     CreateBody, IdBody, PluginError, PluginErrorCode, RuntimeId, RuntimeRequest, RuntimeResponse,
@@ -41,6 +45,8 @@ use fandhe_container_plugin::{
 };
 use serde::Deserialize;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
+
+use fandhe_container_guest_init::frame::ExitStatus;
 
 use crate::frame_loop::TypedRequestHandler;
 use crate::isolate::{self, IsolateError, Workers};
@@ -90,15 +96,14 @@ pub const LAUNCH_STATE_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 /// `Vm::launch` の最大所要は 7 秒で、10 秒の RPC・都度起動の合計期限に 3 秒の余裕（plugin プロセスの起動・
 /// UDS 接続・フレーム送受信の分）を残す。各段階は固定配分で、合計がこの上限を超えない。
 pub const LAUNCH_GUEST_MOUNT_TIMEOUT: Duration = Duration::from_secs(3);
-/// start（`Vm::launch`）全体を作業スレッドで待つ上限。各段階（走査 1 秒・start 3 秒・ゲスト mount 3 秒）の
+/// create の `Vm::launch` 全体を作業スレッドで待つ上限。各段階（走査 1 秒・start 3 秒・ゲスト mount 3 秒）の
 /// 合計と同じ 7 秒で、段階ごとの期限で打ち切れない OS 呼び出しのブロックもここで打ち切る（REPAIR-5）。
 pub const LAUNCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(7);
 /// create の検証全体（`config.json` の読み取り・kernel・initrd の検証）を作業スレッドで待つ上限（REPAIR-5）。
 /// 10 秒の RPC 期限に 7 秒の余裕を残す。
 pub const CREATE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(3);
-/// start の `Vm::launch` が構成構築時に行う共有ディレクトリ配下の走査の期限（`OpTimeouts::with_share_scan`。
-/// REPAIR-5・MAC-1）。走査は共有ルートの全体で、bundle が溜まると期限か件数の上限に当たり start が失敗する。
-/// 走査を bundle の下に限るのは #2281 の後続。
+/// create の `Vm::launch` が構成構築時に行う共有ディレクトリ配下の走査の期限（`OpTimeouts::with_share_scan`。
+/// REPAIR-5・MAC-1）。共有は bundle のディレクトリだけに絞るため、走査も bundle の下に限る。
 pub const SHARE_SCAN_TIMEOUT: Duration = Duration::from_secs(1);
 /// 接続終了後の一括停止に使う総予算。core の `ResidentPlugin` は接続を閉じて 5 秒の猶予後に
 /// 強制終了するため、それより短くして `plugin.cleanup` の報告まで完了させる（REPAIR-5）。
@@ -106,6 +111,42 @@ pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(4);
 /// 一括停止の待ちを強制停止の予約より早く切り上げる余裕。sleep・状態照会が上限を超えて戻っても、
 /// 強制停止を飛ばさないため（超過がこの値の 2 倍までなら呼ぶ。予算の超過はこの値まで。REPAIR-5）。
 const FORCE_HANDOFF_MARGIN: Duration = Duration::from_millis(250);
+
+/// ゲスト内 CLI の中継の vsock ポート（guest-init の受け口と同じ値。MAC-4）。
+pub const GUEST_RELAY_PORT: u32 = 1024;
+/// 中継するゲスト内 CLI の状態ルート（`--root`。create と start で同じ値。MAC-4・OCI-5）。
+///
+/// ゲストの CLI は `env_clear` の UID 1000 で動くため既定（`XDG_RUNTIME_DIR`）を解決できず、明示する。
+/// 値は guest-init が起動時に用意するディレクトリ（`/run` の tmpfs の下・1000:1000・0700。#5309）の定数
+/// `run_dir::STATE_ROOT` をそのまま使い、両側で食い違わない。
+pub const GUEST_STATE_ROOT: &str = fandhe_container_guest_init::run_dir::STATE_ROOT;
+/// 中継の接続を待つ上限。
+pub const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// ゲストへ渡す CLI の期限の上限。
+pub const RELAY_MAX_DEADLINE: Duration = Duration::from_secs(5);
+/// ゲストの期限の後に応答を待つ余裕（`relay_client::REPLY_MARGIN` と同じ値）。
+pub const RELAY_REPLY_MARGIN: Duration = Duration::from_secs(3);
+#[cfg(unix)]
+const _: () =
+    assert!(RELAY_REPLY_MARGIN.as_millis() == crate::relay_client::REPLY_MARGIN.as_millis());
+/// 1 回の操作に使える時間。core の 10 秒の RPC 期限に 1 秒の余裕を残す（REPAIR-5）。
+pub const OP_BUDGET: Duration = Duration::from_secs(9);
+/// create がゲストの `create` に最低限渡す期限。
+pub const RELAY_MIN_DEADLINE: Duration = Duration::from_secs(1);
+// create の予算の配分（REPAIR-5）: 検証と launch は、中継（接続・最短の期限・応答の余裕）と失敗時の停止の分を
+// 先に引いた残りで待つ。実 VM の停止（`LAUNCH_STOP_TIMEOUT`）でも launch に 2 秒が残る。
+const _: () = assert!(
+    LAUNCH_STOP_TIMEOUT.as_millis()
+        + RELAY_CONNECT_TIMEOUT.as_millis()
+        + RELAY_MIN_DEADLINE.as_millis()
+        + RELAY_REPLY_MARGIN.as_millis()
+        + 2_000
+        <= OP_BUDGET.as_millis()
+);
+/// 中継の記録の語彙: 接続できなかった。
+const RELAY_CONNECT_FAILED: &str = "connect-failed";
+/// 中継の記録の語彙: 予算が残らず中継しなかった。
+const RELAY_NO_TIME: &str = "no-time";
 
 const MSG_UNIMPLEMENTED: &str = "operation is not implemented";
 const MSG_UNSUPPORTED_HOST: &str = "Virtualization.framework is only available on macOS";
@@ -116,13 +157,21 @@ const MSG_VALIDATION_TIMEOUT: &str = "request validation did not finish in time"
 const MSG_LAUNCH_TIMEOUT: &str = "VM launch did not finish in time";
 const MSG_WORKERS_BUSY: &str = "too many operations are blocked on the host file system";
 const MSG_WORKER_FAILED: &str = "isolated operation failed";
+const MSG_NO_SHARES: &str = "no shared directories are configured for bundles";
+const MSG_BUNDLE_NOT_SHARED: &str = "bundle is not under a shared directory";
+const MSG_NO_CONSOLE_LOG_DIR: &str = "no console log directory is configured";
 const MSG_BIND_UNSUPPORTED: &str = "bind mounts are not supported on macOS yet";
+const MSG_GUEST_COMMAND_FAILED: &str = "guest runtime command failed";
+const MSG_RELAY_TIMEOUT: &str = "guest runtime command did not finish in time";
+const MSG_RELAY_UNAVAILABLE: &str = "guest runtime is unavailable";
+const MSG_RELAY_FAILED: &str = "guest runtime relay failed";
 const MSG_MOUNT_TYPE_UNSUPPORTED: &str = "mount type is not supported";
 const MSG_CONFIG_UNREADABLE: &str = "bundle config.json could not be read";
 const MSG_CONFIG_TOO_LARGE: &str = "bundle config.json is too large";
 const MSG_CONFIG_INVALID: &str = "bundle config.json is not valid";
-const MSG_NO_SHARES: &str = "no shared directories are configured for bundles";
-const MSG_NO_CONSOLE_LOG_DIR: &str = "no console log directory is configured";
+const MSG_ROOT_WRITABLE: &str = "writable root filesystems are not supported on macOS yet";
+const MSG_ROOT_ABSOLUTE: &str = "absolute root paths are not supported on macOS yet";
+const MSG_ROOT_OUTSIDE: &str = "root path must stay inside the bundle";
 const MSG_CONSOLE_LOG_DIR_FAILED: &str = "console log directory could not be prepared";
 const MSG_CONSOLE_DIR_UNSAFE: &str = "console log directory of the container is not a directory owned by the plugin user with mode 0700";
 const MSG_ID_CASE_COLLISION: &str = "container id differs only in case from an existing container";
@@ -136,8 +185,8 @@ const _: () = assert!(PLUGIN_STOP_GRACE.as_millis() == 5_000);
 pub trait MacosBackend {
     /// 起動済み VM のハンドル。drop で資源を手放す。
     type Handle;
-    /// VM を構築して起動する（失敗時の後始末は実装側が担う）。
-    fn launch(&self, spec: &VmConfigSpec) -> Result<Self::Handle, BackendError>;
+    /// VM を構築して起動する（失敗時の後始末は実装側が担う）。待ちは `within`（と実装の上限）を超えない。
+    fn launch(&self, spec: &VmConfigSpec, within: Duration) -> Result<Self::Handle, BackendError>;
     /// 期限つきで VM を停止する（破壊的な停止）。
     fn stop(&self, handle: &Self::Handle) -> Result<(), BackendError>;
     /// ゲストへ協調停止を要求し、[`PLUGIN_STOP_GRACE`] 内に止まらなければ [`MacosBackend::stop`] 相当へ
@@ -161,6 +210,18 @@ pub trait MacosBackend {
     fn request_timeout(&self) -> Duration {
         Duration::ZERO
     }
+    /// ゲスト内 CLI を vsock の中継で 1 回実行する（MAC-4）。`deadline` はゲストへ渡す期限。
+    /// 待ちは [`RELAY_CONNECT_TIMEOUT`] + `deadline` + [`RELAY_REPLY_MARGIN`] を超えない。
+    fn relay(&self, handle: &Self::Handle, deadline: Duration, argv: &[&[u8]]) -> RelayReport;
+}
+
+/// 1 回の中継の記録（REPAIR-4）。stdout・stderr は持たない（要求由来の値を反射しない。ERR-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayReport {
+    /// ゲストの CLI の終了状態、または失敗の語彙（`relay_client::RelayError::code`・`connect-failed`・`no-time`）。
+    pub outcome: Result<ExitStatus, &'static str>,
+    /// 中継の所要時間（接続を含む）。
+    pub elapsed: Duration,
 }
 
 /// [`MacosBackend::request_stop`] の結果。
@@ -277,7 +338,7 @@ pub struct PlatformBackend {
 impl MacosBackend for PlatformBackend {
     type Handle = fandhe_container_platform_macos::vm::Vm;
 
-    fn launch(&self, spec: &VmConfigSpec) -> Result<Self::Handle, BackendError> {
+    fn launch(&self, spec: &VmConfigSpec, within: Duration) -> Result<Self::Handle, BackendError> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -299,7 +360,8 @@ impl MacosBackend for PlatformBackend {
         // （応答後に VM が共有つきで起動するのを避ける。OS 呼び出し中・開始要求の後は取り消せない）。
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        match isolate::run(&self.workers, LAUNCH_TOTAL_TIMEOUT, move || {
+        let wait = within.min(LAUNCH_TOTAL_TIMEOUT);
+        match isolate::run(&self.workers, wait, move || {
             Vm::launch_cancellable(&spec, timeouts, &worker_cancel)
         }) {
             Ok(launched) => Ok(launched?),
@@ -311,9 +373,7 @@ impl MacosBackend for PlatformBackend {
             // 作業スレッドを起動できなかった場合は起動を始めていない（VM なし）。
             Err(IsolateError::SpawnFailed) => Err(BackendError::LaunchNotStarted { busy: false }),
             // 起動を始めた作業スレッドが結果を返さずに終わった場合、VM が作られたかを確かめられない（fail-closed）。
-            Err(IsolateError::Died) => Err(BackendError::LaunchTimedOut {
-                after: LAUNCH_TOTAL_TIMEOUT,
-            }),
+            Err(IsolateError::Died) => Err(BackendError::LaunchTimedOut { after: wait }),
         }
     }
 
@@ -353,6 +413,24 @@ impl MacosBackend for PlatformBackend {
     fn request_timeout(&self) -> Duration {
         LAUNCH_STATE_QUERY_TIMEOUT
     }
+
+    fn relay(&self, handle: &Self::Handle, deadline: Duration, argv: &[&[u8]]) -> RelayReport {
+        use fandhe_container_platform_macos::vsock::VsockPort;
+        let started = Instant::now();
+        let conn = VsockPort::try_new(GUEST_RELAY_PORT)
+            .and_then(|port| handle.connect_vsock(port, RELAY_CONNECT_TIMEOUT));
+        let outcome = match conn {
+            Ok(stream) => {
+                let conn = std::os::unix::net::UnixStream::from(stream.into_owned_fd());
+                report_from_run(&crate::relay_client::run(&conn, deadline, argv)).outcome
+            }
+            Err(_) => Err(RELAY_CONNECT_FAILED),
+        };
+        RelayReport {
+            outcome,
+            elapsed: started.elapsed(),
+        }
+    }
 }
 
 /// 非 macOS 用の構築不能なハンドル型（起動が成功しないことを型で表す）。
@@ -364,7 +442,11 @@ pub enum NoVm {}
 impl MacosBackend for PlatformBackend {
     type Handle = NoVm;
 
-    fn launch(&self, _spec: &VmConfigSpec) -> Result<Self::Handle, BackendError> {
+    fn launch(
+        &self,
+        _spec: &VmConfigSpec,
+        _within: Duration,
+    ) -> Result<Self::Handle, BackendError> {
         Err(BackendError::UnsupportedHost)
     }
 
@@ -379,19 +461,33 @@ impl MacosBackend for PlatformBackend {
     fn request_timeout(&self) -> Duration {
         LAUNCH_STATE_QUERY_TIMEOUT
     }
+
+    fn relay(&self, handle: &Self::Handle, _deadline: Duration, _argv: &[&[u8]]) -> RelayReport {
+        match *handle {}
+    }
+}
+
+/// `relay_client::run` の記録を [`RelayReport`] へ写す。
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn report_from_run(run: &crate::relay_client::RelayRun) -> RelayReport {
+    RelayReport {
+        outcome: run.result.as_ref().map(|o| o.status).map_err(|e| e.code()),
+        elapsed: run.elapsed,
+    }
 }
 
 enum State<H> {
-    Created,
-    /// 起動に失敗した。`Vm` の drop による停止要求は非同期で完了を待てないため、先の VM が止まったことを
-    /// 確認できない。そのため `start` の再試行と `stop` による登録解除（同じ ID の再 `create`）を拒否し、
-    /// VM の重複起動を防ぐ（REPAIR-3）。登録は plugin プロセス終了まで残る。
+    /// VM は起動済みで、ゲストの create が成功した。
+    Created(H),
+    /// VM の起動、または失敗後の停止を確認できなかった。`Vm` の drop による停止要求は非同期で完了を待てない
+    /// ため、`start` と `stop` による登録解除（同じ ID の再 `create`）を拒否し、VM の重複起動を防ぐ（REPAIR-3）。
+    /// 登録は plugin プロセス終了まで残る。
     LaunchFailed,
+    /// ゲストの start が成功した。
     Running(H),
 }
 
 struct Entry<H> {
-    spec: VmConfigSpec,
     state: State<H>,
     /// status 応答で返すインスタンス識別子（create の要求の値か、本 plugin が割り当てた値）。
     instance: u64,
@@ -479,15 +575,18 @@ pub struct OpEvent {
     pub ok_total: u64,
     /// この操作種別の累計失敗数。
     pub err_total: u64,
-    /// 成功した `stop` で VM が止まった経路（起動前の登録の削除と、他の操作・失敗では `None`）。
+    /// 成功した `stop` で VM が止まった経路（他の操作・失敗では `None`）。
     pub stop_route: Option<StopRoute>,
+    /// ゲストへの中継の記録（中継しなかった操作では `None`）。
+    pub relay: Option<RelayReport>,
 }
 
 impl OpEvent {
     /// 構造化ログ 1 行分の JSON（固定の識別子と数値のみで、エスケープ不要）。
     ///
     /// 項目は `event`・`op`・`result`・`code`（失敗時のみ）・`latency_us`・`ok_total`・`err_total`・
-    /// `stop_route`（[`StopRoute::as_str`]。値があるときのみ）の順。
+    /// `stop_route`（[`StopRoute::as_str`]。値があるときのみ）・中継の記録（`relay`・`relay_exit` または
+    /// `relay_signal`・`relay_us`。中継したときのみ）の順。
     pub fn to_json_line(&self) -> String {
         let result = if self.error_code.is_some() {
             "err"
@@ -500,8 +599,17 @@ impl OpEvent {
         let route = self.stop_route.map_or_else(String::new, |r| {
             format!(",\"stop_route\":\"{}\"", r.as_str())
         });
+        let relay = self.relay.map_or_else(String::new, |r| {
+            let outcome = match r.outcome {
+                Ok(ExitStatus::Code(n)) => format!("\"exit\",\"relay_exit\":{n}"),
+                Ok(ExitStatus::Signal(n)) => format!("\"signal\",\"relay_signal\":{n}"),
+                Err(c) => format!("\"{c}\""),
+            };
+            let us = u64::try_from(r.elapsed.as_micros()).unwrap_or(u64::MAX);
+            format!(",\"relay\":{outcome},\"relay_us\":{us}")
+        });
         format!(
-            "{{\"event\":\"plugin.op\",\"op\":\"{}\",\"result\":\"{result}\"{code},\"latency_us\":{},\"ok_total\":{},\"err_total\":{}{route}}}",
+            "{{\"event\":\"plugin.op\",\"op\":\"{}\",\"result\":\"{result}\"{code},\"latency_us\":{},\"ok_total\":{},\"err_total\":{}{route}{relay}}}",
             self.op, self.latency_us, self.ok_total, self.err_total
         )
     }
@@ -526,10 +634,14 @@ pub struct MacosRuntimeAdapter<B: MacosBackend> {
     create_validation_timeout: Duration,
     /// create の検証を隔離する作業スレッドの生存数。
     workers: Workers,
-    /// VM に付ける共有ルート（既定は空で、create は断る）。
+    /// bundle を置く共有ルート（既定は空で、create は断る）。
     shares: VirtiofsSharesSpec,
     /// VM のシリアルコンソールのログを置くディレクトリ（既定は無く、create は断る）。
     console_log_dir: Option<PathBuf>,
+    /// 1 回の操作の予算（既定 [`OP_BUDGET`]。テストだけが差し替える）。
+    op_budget: Duration,
+    /// 処理中の操作の中継の記録（`handle` が計測イベントへ移す）。
+    last_relay: Option<RelayReport>,
     /// テスト専用: 次の create の検証を、送信側が閉じるまで作業スレッド内で止める（応答しない OS 呼び出しの代役）。
     #[cfg(test)]
     validation_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -554,6 +666,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             workers: Workers::default(),
             shares: VirtiofsSharesSpec::default(),
             console_log_dir: None,
+            op_budget: OP_BUDGET,
+            last_relay: None,
             #[cfg(test)]
             validation_gate: None,
             #[cfg(test)]
@@ -581,10 +695,10 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         self
     }
 
-    /// VM に付ける共有ルートを設定する（MAC-4）。
+    /// bundle を置く共有ルートを設定する（MAC-4）。
     ///
-    /// ゲスト側マウント先（`with_guest_mount`）を持つ共有だけを数える。既定値は無く、1 件も無ければ create は
-    /// `FAILED_PRECONDITION` で断る（fail-closed）。bundle が共有の配下にあるかの検査は中継と同じ後続（#2281）。
+    /// ゲスト側マウント先（`with_guest_mount`）を持つ共有だけが対象。既定値は無く、空なら create は
+    /// `FAILED_PRECONDITION` で断り VM を作らない（fail-closed）。
     #[must_use]
     pub fn with_shares(mut self, shares: VirtiofsSharesSpec) -> Self {
         self.shares = shares;
@@ -595,7 +709,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     ///
     /// ゲストの mount 報告はコンソールで届くため、共有つきの VM に必須。ログは `<dir>/<id>/console.log`
     /// （ファイル名の長さを ID に依らせない。`<id>` は create が 0700 で作る）。
-    /// 既定値は無く、未設定なら create は `FAILED_PRECONDITION` で断る（fail-closed）。
+    /// 既定値は無く、未設定なら create は `FAILED_PRECONDITION` で断り VM を作らない（fail-closed）。
     #[must_use]
     pub fn with_console_log_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.console_log_dir = Some(dir.into());
@@ -648,9 +762,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         let mut targets: Vec<Target<'_, B::Handle>> = Vec::new();
         for (id, entry) in &self.entries {
             match &entry.state {
-                State::Created => released.push(id.clone()),
                 State::LaunchFailed => summary.remaining += 1,
-                State::Running(handle) => {
+                State::Created(handle) | State::Running(handle) => {
                     let mut t = Target {
                         id,
                         handle,
@@ -773,8 +886,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// [`MacosBackend::request_timeout`] + 強制停止 [`MacosBackend::stop_timeout`]）で割った数から 1 台分の
     /// 処理余裕を引いた数（最低 1。所要が 0 なら制限しない。実機の 1 秒 + 2 秒では 1）。
     /// 協調停止の待ちは全台で共有するため 1 台分には数えない。余裕は、先の VM が最悪の所要を使っても
-    /// 最後の VM の強制停止の時間が残るようにするため（REPAIR-5）。停止未確認の VM（`LaunchFailed` 等）も
-    /// 登録に残って算入され、以後の `start` は plugin を再起動するまで `FAILED_PRECONDITION` になる（REPAIR-3）。
+    /// 最後の VM の強制停止の時間が残るようにするため（REPAIR-5）。登録はすべて VM を持つか停止未確認
+    /// （`LaunchFailed`）で算入され、超える `create` は `FAILED_PRECONDITION` になる（REPAIR-3）。
     fn max_running(&self) -> usize {
         let per_vm = self
             .backend
@@ -790,18 +903,22 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             .max(1)
     }
 
-    /// bundle を検証して VM 構成を登録する（VM は起動しない）。
+    /// bundle を検証して VM を起動し、ゲスト内 CLI の `create` を中継する（MAC-4）。
     ///
-    /// - 構成: kernel・initrd は固定の配置（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）、cmdline は `GUEST_CMDLINE`、
-    ///   共有ルートとシリアルコンソール（`<置き場所>/<id>/console.log`）を付ける
-    /// - 前提: 共有ルートかコンソールログの置き場所が無ければ `FAILED_PRECONDITION`（ファイルシステムに触れない）
-    /// - ID: 登録中の ID と大文字小文字だけが違えば `ALREADY_EXISTS`（ログのディレクトリが重なるため。IO-5）
-    /// - ログのディレクトリ: 既にある `<id>` が 0700・自分の所有のディレクトリでなければ `FAILED_PRECONDITION`
-    /// - 読まないもの: rootfs・process 等。VM はゲストカーネルを起動するだけで、コンテナの実行は未実装（REPAIR-3）
+    /// - 前提: bundle が共有ルート（[`Self::with_shares`]）の配下にあり、ゲストへはゲスト側のパスを渡す。共有か
+    ///   コンソールログの置き場が無ければ `FAILED_PRECONDITION`、配下に無ければ `INVALID_ARGUMENT`（VM は作らない）
+    /// - ID: 登録中の ID と大文字小文字だけが違えば `ALREADY_EXISTS`。ログのディレクトリ `<id>` が 0700・
+    ///   自分の所有でなければ `FAILED_PRECONDITION`（IO-5）
     /// - instance: 要求に値があればそれを、`null` なら 1 から順に割り当てた値を、以後の status 応答で返す
-    /// - annotations: 検証済みの値を受けるが、返す欄が `StatusBody` に無いため保持しない
-    /// - 検証の期限: `CREATE_VALIDATION_TIMEOUT` を超えたら `TIMEOUT`。作業枠が埋まっていれば `UNAVAILABLE`（REPAIR-5）
-    fn create(&mut self, body: CreateBody) -> Result<RuntimeResponse, PluginError> {
+    /// - 期限: `OP_BUDGET` の残りから、中継（接続・最短の期限・応答の余裕）と停止の分を先に引き、検証
+    ///   （`CREATE_VALIDATION_TIMEOUT` まで）と launch はその残りで待つ。残らなければ VM を作らず `TIMEOUT`。
+    ///   作業枠が埋まっていれば `UNAVAILABLE`（REPAIR-5）
+    /// - 中継が失敗したら VM を止めて登録しない。停止を確かめられなければ `LaunchFailed` で残す（REPAIR-3）
+    fn create(
+        &mut self,
+        body: CreateBody,
+        started: Instant,
+    ) -> Result<RuntimeResponse, PluginError> {
         let CreateBody {
             id,
             bundle,
@@ -833,6 +950,12 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 "too many containers",
             ));
         }
+        if self.entries.len() >= self.max_running() {
+            return Err(PluginError::new(
+                PluginErrorCode::FailedPrecondition,
+                "too many running VMs",
+            ));
+        }
         if self.shares.shares().iter().all(|s| s.guest_mount.is_none()) {
             return Err(PluginError::new(
                 PluginErrorCode::FailedPrecondition,
@@ -849,6 +972,23 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         // ファイル名を固定にし、世代の接尾辞を足しても NAME_MAX を超えないようにする。
         let console_dir = console_log.join(id.as_str());
         let console_log = console_dir.join("console.log");
+        // 中継と失敗時の停止の分を先に取り、残りで検証と launch を待つ。
+        let tail = self
+            .backend
+            .stop_timeout()
+            .saturating_add(RELAY_CONNECT_TIMEOUT)
+            .saturating_add(RELAY_MIN_DEADLINE)
+            .saturating_add(RELAY_REPLY_MARGIN);
+        let left = |started: Instant| {
+            self.op_budget
+                .saturating_sub(started.elapsed())
+                .saturating_sub(tail)
+        };
+        let launch_timeout = || PluginError::new(PluginErrorCode::Timeout, MSG_LAUNCH_TIMEOUT);
+        let validation = self.create_validation_timeout.min(left(started));
+        if validation.is_zero() {
+            return Err(launch_timeout());
+        }
         // 以降はホストのファイルシステムに触れる。取り消せない呼び出しで要求処理を止めないよう作業スレッドへ
         // 隔離し、期限を過ぎたら結果を待たない（残った検証の副作用はログ用の空ディレクトリだけ。REPAIR-5）。
         let bundle = PathBuf::from(bundle.as_str());
@@ -861,14 +1001,16 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         let shares = self.shares.clone();
         #[cfg(test)]
         let gate = self.validation_gate.take();
-        let spec = isolate::run(&self.workers, self.create_validation_timeout, move || {
+        let (spec, guest_bundle) = isolate::run(&self.workers, validation, move || {
             #[cfg(test)]
             if let Some(gate) = gate {
                 let _ = gate.recv();
             }
+            let (shares, guest_bundle) = bundle_share(&shares, &bundle)?;
             check_bundle_mounts(&bundle)?;
             prepare_console_dir(&console_dir)?;
-            build_spec(&kernel, &initrd, shares, &console_log)
+            let spec = build_spec(&kernel, &initrd, shares, &console_log)?;
+            Ok::<_, PluginError>((spec, guest_bundle))
         })
         .map_err(|e| match e {
             IsolateError::Timeout { .. } => {
@@ -884,61 +1026,115 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             self.next_instance = self.next_instance.saturating_add(1);
             assigned
         });
-        self.entries.insert(
-            id.as_str().to_string(),
-            Entry {
-                spec,
-                state: State::Created,
-                instance,
+        // VM が作られ得た失敗は LaunchFailed で残し、同じ ID の再 create を断る（停止は非同期で確認できず、
+        // VM が重複し得る。後始末は backend.launch が担う。REPAIR-3）。
+        let within = left(started);
+        if within.is_zero() {
+            return Err(launch_timeout());
+        }
+        let handle = match self.backend.launch(&spec, within) {
+            Ok(handle) => handle,
+            Err(e) => {
+                if e.vm_may_exist() {
+                    self.insert(&id, State::LaunchFailed, instance);
+                }
+                return Err(backend_to_plugin(&e));
+            }
+        };
+        let argv = guest_argv(
+            GuestCommand::Create {
+                bundle: &guest_bundle,
             },
+            &id,
         );
+        let reserve = self.backend.stop_timeout();
+        if let Err(e) = self.relay(&handle, started, reserve, &argv) {
+            let state = match self.backend.stop(&handle) {
+                Ok(()) => None,
+                Err(stop) if stop.is_already_halted() => None,
+                Err(_) => Some(State::LaunchFailed),
+            };
+            if let Some(state) = state {
+                self.insert(&id, state, instance);
+            }
+            return Err(e);
+        }
+        self.insert(&id, State::Created(handle), instance);
         Ok(status(id, RuntimeState::Created, instance))
     }
 
-    /// 登録済みの VM を起動する（`Vm::launch` は作業スレッドへ隔離し、`LAUNCH_TOTAL_TIMEOUT` だけ待つ）。
+    fn insert(&mut self, id: &RuntimeId, state: State<B::Handle>, instance: u64) {
+        self.entries
+            .insert(id.as_str().to_string(), Entry { state, instance });
+    }
+
+    /// 残りの予算から期限を決めてゲストへ中継し、記録を残す（REPAIR-4・REPAIR-5）。
     ///
-    /// - 期限超過: `TIMEOUT`。VM が作られ得るため停止未確認（`LaunchFailed`）として扱う（REPAIR-5）
-    /// - 作業枠: create 用・launch 用で別々に 4（合計 8。`isolate::MAX_WORKERS`）。埋まっていれば `UNAVAILABLE`
-    /// - 同時実行数: `max_running` を超えると `FAILED_PRECONDITION`
-    fn start(&mut self, body: IdBody) -> Result<RuntimeResponse, PluginError> {
-        let running = self
-            .entries
-            .values()
-            .filter(|e| matches!(e.state, State::Running(_) | State::LaunchFailed))
-            .count();
-        let max_running = self.max_running();
-        let entry = self
-            .entries
-            .get_mut(body.id.as_str())
-            .ok_or_else(not_found)?;
-        if !matches!(entry.state, State::Created) {
+    /// `reserve` は中継の後に要る時間（失敗時の VM の停止など）。予算が残らなければ中継せず `TIMEOUT`。
+    fn relay(
+        &mut self,
+        handle: &B::Handle,
+        started: Instant,
+        reserve: Duration,
+        argv: &[&[u8]],
+    ) -> Result<(), PluginError> {
+        let report = relay_within(
+            &self.backend,
+            self.op_budget,
+            handle,
+            started,
+            reserve,
+            argv,
+        );
+        self.last_relay = Some(report);
+        relay_to_plugin(report.outcome)
+    }
+
+    /// ゲスト内 CLI の `start` を中継する（MAC-4）。
+    ///
+    /// - 前提: `created`。ほかは `FAILED_PRECONDITION`
+    /// - 失敗: [`relay_not_sent`] の 2 通りだけ `created` のまま残す。ほかの失敗（0 以外の終了コードを含む）は
+    ///   create の中継の失敗と同じく VM を止めて登録を外し、止まったか分からなければ `LaunchFailed` で残す
+    ///   （REPAIR-3）
+    fn start(&mut self, body: IdBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
+        let entry = self.entries.get(body.id.as_str()).ok_or_else(not_found)?;
+        let State::Created(handle) = &entry.state else {
             return Err(PluginError::new(
                 PluginErrorCode::FailedPrecondition,
                 "container is not in the created state",
             ));
-        }
-        if running >= max_running {
-            return Err(PluginError::new(
-                PluginErrorCode::FailedPrecondition,
-                "too many running VMs",
-            ));
-        }
-        // VM が作られ得た失敗は LaunchFailed にして再試行を拒否する（停止は非同期で完了を確認できず、再試行すると
-        // VM が重複し得る。後始末は backend.launch が担う）。上限判定にも算入する（除外すると別 ID の起動で
-        // 終了予算を超える。REPAIR-5）。VM 生成前に確定した失敗（非 macOS・構成エラー等）は Created のまま残し、
-        // 再試行と stop による登録解除を許す（REPAIR-3）。
-        match self.backend.launch(&entry.spec) {
-            Ok(handle) => {
-                entry.state = State::Running(handle);
-                Ok(status(body.id, RuntimeState::Running, entry.instance))
-            }
-            Err(e) => {
-                if e.vm_may_exist() {
+        };
+        let argv = guest_argv(GuestCommand::Start, &body.id);
+        let report = relay_within(
+            &self.backend,
+            self.op_budget,
+            handle,
+            started,
+            self.backend.stop_timeout(),
+            &argv,
+        );
+        self.last_relay = Some(report);
+        if let Err(e) = relay_to_plugin(report.outcome) {
+            if !relay_not_sent(report.outcome) {
+                let halted = match self.backend.stop(handle) {
+                    Ok(()) => true,
+                    Err(stop) => stop.is_already_halted(),
+                };
+                if halted {
+                    self.entries.remove(body.id.as_str());
+                } else if let Some(entry) = self.entries.get_mut(body.id.as_str()) {
                     entry.state = State::LaunchFailed;
                 }
-                Err(backend_to_plugin(&e))
             }
+            return Err(e);
         }
+        let instance = entry.instance;
+        if let Some(entry) = self.entries.get_mut(body.id.as_str())
+            && let State::Created(h) = std::mem::replace(&mut entry.state, State::LaunchFailed)
+        {
+            entry.state = State::Running(h);
+        }
+        Ok(status(body.id, RuntimeState::Running, instance))
     }
 
     /// 協調停止で止めて登録を外す。delete が無いため stop が資源をすべて手放す。
@@ -947,11 +1143,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// `grace_ms` が `PLUGIN_STOP_GRACE`）だけを受け、ほかは副作用の前に Error `UNIMPLEMENTED`
     /// （`only SIGTERM with a 5000 ms grace period is supported`）で断る（MAC-4・TASK-191）。
     ///
-    /// 戻り値の [`StopRoute`] は VM が止まった経路で、起動前の登録を外しただけのときは `None`。
-    fn stop(
-        &mut self,
-        body: StopBody,
-    ) -> Result<(RuntimeResponse, Option<StopRoute>), PluginError> {
+    /// 戻り値の [`StopRoute`] は VM が止まった経路。ゲストの stop の中継は後続（MAC-4）。
+    fn stop(&mut self, body: StopBody) -> Result<(RuntimeResponse, StopRoute), PluginError> {
         if body.signal.get() != STOP_SIGNAL_SIGTERM
             || u128::from(body.grace_ms.get()) != PLUGIN_STOP_GRACE.as_millis()
         {
@@ -961,21 +1154,20 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             ));
         }
         let entry = self.entries.get(body.id.as_str()).ok_or_else(not_found)?;
-        if matches!(entry.state, State::LaunchFailed) {
-            return Err(PluginError::new(
-                PluginErrorCode::FailedPrecondition,
-                "previous launch failed and VM shutdown is unconfirmed",
-            ));
-        }
         let route = match &entry.state {
             // 失敗時は登録を残す（再試行可）。
             // 既に停止済み（`Stopped` の InvalidState）なら停止成功として扱い、登録を外す。
-            State::Running(h) => match self.backend.stop_graceful(h) {
-                Ok(route) => Some(route),
-                Err(e) if e.is_already_halted() => Some(StopRoute::AlreadyStopped),
+            State::Created(h) | State::Running(h) => match self.backend.stop_graceful(h) {
+                Ok(route) => route,
+                Err(e) if e.is_already_halted() => StopRoute::AlreadyStopped,
                 Err(e) => return Err(backend_to_plugin(&e)),
             },
-            State::Created | State::LaunchFailed => None,
+            State::LaunchFailed => {
+                return Err(PluginError::new(
+                    PluginErrorCode::FailedPrecondition,
+                    "previous launch failed and VM shutdown is unconfirmed",
+                ));
+            }
         };
         let instance = entry.instance;
         self.entries.remove(body.id.as_str());
@@ -990,15 +1182,16 @@ impl<B: MacosBackend> TypedRequestHandler for MacosRuntimeAdapter<B> {
     fn handle(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, PluginError> {
         let started = Instant::now();
         let mut stop_route = None;
+        self.last_relay = None;
         let (idx, op, result) = match request {
             // ヘルスチェックは登録簿・バックエンド・ファイルシステム・計測に触れず即応答する（TASK-115.5）。
             // フレームループは単一スレッドで順次処理するため、先行要求の処理中は完了後に応答する。
             RuntimeRequest::Ping => return Ok(RuntimeResponse::Pong),
-            RuntimeRequest::Create(body) => (0, "create", self.create(body)),
-            RuntimeRequest::Start(body) => (1, "start", self.start(body)),
+            RuntimeRequest::Create(body) => (0, "create", self.create(body, started)),
+            RuntimeRequest::Start(body) => (1, "start", self.start(body, started)),
             RuntimeRequest::Stop(body) => {
                 let result = self.stop(body).map(|(response, route)| {
-                    stop_route = route;
+                    stop_route = Some(route);
                     response
                 });
                 (2, "stop", result)
@@ -1023,6 +1216,7 @@ impl<B: MacosBackend> TypedRequestHandler for MacosRuntimeAdapter<B> {
             ok_total,
             err_total,
             stop_route,
+            relay: self.last_relay.take(),
         };
         (self.sink)(&event);
         result
@@ -1046,6 +1240,132 @@ fn invalid(msg: &str) -> PluginError {
 
 fn not_found() -> PluginError {
     PluginError::new(PluginErrorCode::NotFound, "container not found")
+}
+
+/// bundle が共有ルートの配下にあると確かめ、bundle のディレクトリだけを VM へ渡す共有と、ゲスト側の bundle の
+/// パスを返す（MAC-4・SEC-4）。
+///
+/// - 共有: 含む共有ルートのタグ・アクセス権・ゲストのマウント先のまま、ホスト側を bundle に絞る。VM から
+///   見えるのも launch の走査（`SHARE_SCAN_TIMEOUT`）も bundle の下に限る
+/// - 戻り値のパス: 共有ルートのゲスト側マウント先そのもの（bundle がそこへマウントされる）
+/// - エラー: 配下に無い・共有ルートにマウント先が無い・bundle を共有にできない（`INVALID_ARGUMENT`。固定文言）
+/// - bind ソースの書き換え（#2281 の最後の本）では、bind ソースを含む共有を足す必要がある
+fn bundle_share(
+    shares: &VirtiofsSharesSpec,
+    bundle: &Path,
+) -> Result<(VirtiofsSharesSpec, String), PluginError> {
+    let not_shared = || invalid(MSG_BUNDLE_NOT_SHARED);
+    let root = shares
+        .resolve_bind_source(bundle)
+        .map_err(|_| not_shared())?
+        .root;
+    let mount = root.guest_mount.clone().ok_or_else(not_shared)?;
+    let guest = mount.as_str().to_string();
+    let host_dir = SharedDirectoryPath::try_new(bundle).map_err(|_| not_shared())?;
+    let share =
+        VirtiofsShareSpec::new(root.tag.clone(), host_dir, root.access).with_guest_mount(mount);
+    let shares = VirtiofsSharesSpec::try_new(vec![share]).map_err(|_| not_shared())?;
+    Ok((shares, guest))
+}
+
+/// 中継するゲスト内 CLI のサブコマンド。
+#[derive(Clone, Copy)]
+enum GuestCommand<'a> {
+    /// `create --bundle <ゲスト側のパス>`。
+    Create { bundle: &'a str },
+    /// `start`（グローバルの `--guest-cgroup` を付け、systemd を使わない起動にする）。
+    Start,
+}
+
+/// ゲスト内 CLI へ渡す argv を組む（create・start の組み立てはここだけ。MAC-4・CLI-1）。
+///
+/// - 先頭に [`GUEST_STATE_ROOT`] の `--root` を置き、create と start で同じ状態ルートを使う
+/// - ID の直前に `--` を置き、`-` で始まる ID をオプションと取り違えさせない（`RuntimeId` は `-` 始まりを受ける）
+fn guest_argv<'a>(cmd: GuestCommand<'a>, id: &'a RuntimeId) -> Vec<&'a [u8]> {
+    let mut argv: Vec<&[u8]> = vec![b"--root", GUEST_STATE_ROOT.as_bytes()];
+    match cmd {
+        GuestCommand::Create { bundle } => {
+            argv.extend([b"create".as_slice(), b"--bundle", bundle.as_bytes()]);
+        }
+        GuestCommand::Start => argv.extend([b"--guest-cgroup".as_slice(), b"start"]),
+    }
+    argv.extend([b"--".as_slice(), id.as_str().as_bytes()]);
+    argv
+}
+
+/// 残りの予算から期限を決めてゲストへ中継する。予算が残らなければ中継せず `no-time` を返す（REPAIR-5）。
+///
+/// 期限は `budget` - 経過 - 接続 - 応答の余裕 - `reserve`（中継の後に要る時間）で、[`RELAY_MAX_DEADLINE`] まで。
+fn relay_within<B: MacosBackend>(
+    backend: &B,
+    budget: Duration,
+    handle: &B::Handle,
+    started: Instant,
+    reserve: Duration,
+    argv: &[&[u8]],
+) -> RelayReport {
+    let deadline = budget
+        .saturating_sub(started.elapsed())
+        .saturating_sub(
+            RELAY_CONNECT_TIMEOUT
+                .saturating_add(RELAY_REPLY_MARGIN)
+                .saturating_add(reserve),
+        )
+        .min(RELAY_MAX_DEADLINE);
+    if deadline < Duration::from_millis(1) {
+        return RelayReport {
+            outcome: Err(RELAY_NO_TIME),
+            elapsed: Duration::ZERO,
+        };
+    }
+    backend.relay(handle, deadline, argv)
+}
+
+/// 中継の失敗のうち、アダプタが Args を送る前に止めたと分かるもの（REPAIR-3）。
+///
+/// - `no-time`: [`relay_within`] が予算の残りなしで返す。`connect-failed`: [`PlatformBackend`] の relay が
+///   接続できずに返す。接続が無いので Args は届かず、guest-init は Args を 1 枚読み切るまで CLI を起動しない
+/// - 0 以外の終了コードは含めない。ゲストの start は回収に失敗しても元のコードを保ち、ホストはゲストの文言を
+///   見ないため、回収できたかをコードから見分けられない。`invalid-request` も根拠を持たないため含めない
+fn relay_not_sent(outcome: Result<ExitStatus, &'static str>) -> bool {
+    matches!(outcome, Err(RELAY_NO_TIME | RELAY_CONNECT_FAILED))
+}
+
+/// ゲストの終了コード 1〜10 を ERR-2 の語彙へ戻す表（添字 = 終了コード - 1）。
+const GUEST_EXIT_TO_PLUGIN: [PluginErrorCode; 10] = [
+    PluginErrorCode::Internal,
+    PluginErrorCode::InvalidArgument,
+    PluginErrorCode::NotFound,
+    PluginErrorCode::AlreadyExists,
+    PluginErrorCode::FailedPrecondition,
+    PluginErrorCode::PermissionDenied,
+    PluginErrorCode::Timeout,
+    PluginErrorCode::Unimplemented,
+    PluginErrorCode::Unavailable,
+    PluginErrorCode::ResourceExhausted,
+];
+
+/// 中継の結果を plugin のエラーへ写す。固定文言のみで、ゲストの stderr は反射しない（ERR-1）。
+fn relay_to_plugin(outcome: Result<ExitStatus, &'static str>) -> Result<(), PluginError> {
+    let (code, msg) = match outcome {
+        Ok(ExitStatus::Code(0)) => return Ok(()),
+        Ok(ExitStatus::Code(n)) => (
+            usize::from(n)
+                .checked_sub(1)
+                .and_then(|i| GUEST_EXIT_TO_PLUGIN.get(i).copied())
+                .unwrap_or(PluginErrorCode::Internal),
+            MSG_GUEST_COMMAND_FAILED,
+        ),
+        Ok(ExitStatus::Signal(_)) => (PluginErrorCode::Internal, MSG_GUEST_COMMAND_FAILED),
+        Err("timeout" | "rejected-timeout" | RELAY_NO_TIME) => {
+            (PluginErrorCode::Timeout, MSG_RELAY_TIMEOUT)
+        }
+        Err("closed" | "io" | "rejected-spawn" | RELAY_CONNECT_FAILED) => {
+            (PluginErrorCode::Unavailable, MSG_RELAY_UNAVAILABLE)
+        }
+        Err(_) => (PluginErrorCode::Internal, MSG_RELAY_FAILED),
+    };
+    Err(PluginError::new(code, msg))
 }
 
 /// ID ごとのコンソールログのディレクトリを 0700 で作る。既にあれば使う（同じ ID の再 create）。
@@ -1120,13 +1440,16 @@ fn build_spec(
     Ok(spec)
 }
 
-/// bundle の `config.json` を上限つきで読み、`mounts[]` を分類する（MAC-1・SEC-4）。
+/// bundle の `config.json` を上限つきで読み、`mounts[]` を分類し、`root` を確かめる（MAC-1・SEC-4）。
 ///
 /// - 通す: `type` が `GUEST_PROVIDED_MOUNT_TYPES` のいずれか（ゲストが自分で用意する種類で、ホスト側では共有しない）
 /// - Error `UNIMPLEMENTED`（`bind mounts are not supported on macOS yet`）: `type` が `bind`、または `options` に `bind` / `rbind`
 /// - Error `UNIMPLEMENTED`（`mount type is not supported`）: それ以外の `type`・`type` なし
-/// - 理由: bind をゲストへ写す経路は、インスタンスの状態ディレクトリが本 plugin に無いため未実装（REPAIR-3）。
-///   黙って通すと create は成功するのにコンテナからマウントが見えない
+/// - 理由: bind のソースをゲスト側のパスへ書き換える経路が未実装（REPAIR-3・MAC-4）。ホストのパスのまま
+///   中継するとゲストに無いパスを指す。書き換えと受理の試験は共用 VM の最後の本（#2281）で入れる
+/// - `root`: 無ければ `INVALID_ARGUMENT`。`readonly` が true でなければ・`path` が絶対なら `UNIMPLEMENTED`、
+///   `..` を含めば `INVALID_ARGUMENT`。共有ルートは読み取り専用で、書き込み層と `path` の書き換えの方式は
+///   #2281 の最後の本で決める。相対の `path` はゲストで bundle からの相対として共有の中で解決される
 /// - 上限: 大きさ・件数は core の `oci_runtime::config` と同じ値（`CONFIG_MAX_BYTES` ほか）
 /// - 検証エラー（`config.json` の読み取り・分類）は固定文言のみで、パスや type の値を含めない（ERR-1）
 ///
@@ -1156,10 +1479,30 @@ fn check_bundle_mounts(bundle: &Path) -> Result<(), PluginError> {
     }
     let config: BundleConfig =
         serde_json::from_slice(&buf).map_err(|_| invalid(MSG_CONFIG_INVALID))?;
-    match config.mounts.0 {
-        Some(msg) => Err(PluginError::new(PluginErrorCode::Unimplemented, msg)),
-        None => Ok(()),
+    if let Some(msg) = config.mounts.0 {
+        return Err(PluginError::new(PluginErrorCode::Unimplemented, msg));
     }
+    let root = config.root.ok_or_else(|| invalid(MSG_CONFIG_INVALID))?;
+    // OCI の path はゲスト（Linux）のパスのため、ホストの `Path` ではなく `/` 区切りの文字列で見る。
+    if root.path.is_empty() {
+        return Err(invalid(MSG_CONFIG_INVALID));
+    }
+    if root.path.starts_with('/') {
+        return Err(PluginError::new(
+            PluginErrorCode::Unimplemented,
+            MSG_ROOT_ABSOLUTE,
+        ));
+    }
+    if root.path.split('/').any(|c| c == "..") {
+        return Err(invalid(MSG_ROOT_OUTSIDE));
+    }
+    if !root.readonly {
+        return Err(PluginError::new(
+            PluginErrorCode::Unimplemented,
+            MSG_ROOT_WRITABLE,
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1180,6 +1523,16 @@ fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
 struct BundleConfig {
     #[serde(default)]
     mounts: MountsVerdict,
+    #[serde(default)]
+    root: Option<BundleRoot>,
+}
+
+/// `config.json` の `root`。
+#[derive(Deserialize)]
+struct BundleRoot {
+    path: String,
+    #[serde(default)]
+    readonly: bool,
 }
 
 /// `mounts[]` の最初の拒否理由（`None` は全項目を通す）。項目は保持せず、件数を上限で打ち切る。
@@ -1439,14 +1792,23 @@ mod tests {
 
     use super::*;
 
-    /// launch に渡された構成のうち試験が見るもの（kernel・initrd・実効 cmdline・共有の件数）。
-    type Launched = (PathBuf, Option<PathBuf>, String, usize);
+    /// launch に渡された構成のうち試験が見るもの（kernel・initrd・実効 cmdline・共有のホスト側）。
+    type Launched = (PathBuf, Option<PathBuf>, String, Vec<PathBuf>);
+    /// launch の呼び出し時刻・`within`・`guest_mount_plan` の結果・シリアルコンソールのログのパス。
+    type LaunchCall = (
+        Instant,
+        Duration,
+        Result<Option<Vec<String>>, ConfigError>,
+        Option<PathBuf>,
+    );
 
     #[derive(Default)]
     struct Calls {
         launched: Vec<Launched>,
-        /// launch に渡された構成のコンソールログのパス（MAC-1・#2281）。
-        consoles: Vec<Option<PathBuf>>,
+        /// 予算と構成の照合用。
+        launch_calls: Vec<LaunchCall>,
+        /// 中継の呼び出し時刻。
+        relay_at: Vec<Instant>,
         /// 設定されていれば launch がこの失敗を返す（`PlatformError` を要求どおりに写すかの照合用）。
         launch_error: Option<PlatformError>,
         stopped: Vec<u32>,
@@ -1470,6 +1832,12 @@ mod tests {
         stop_timeout: Duration,
         request_timeout: Duration,
         next: u32,
+        /// 中継された argv（UTF-8 に直した値）。
+        relayed: Vec<Vec<String>>,
+        /// 中継に渡された期限。
+        relay_deadlines: Vec<Duration>,
+        /// 中継が先頭から返す結果（空なら終了コード 0）。
+        relay_replies: std::collections::VecDeque<Result<ExitStatus, &'static str>>,
     }
 
     #[derive(Clone, Default)]
@@ -1477,8 +1845,14 @@ mod tests {
 
     impl MacosBackend for Fake {
         type Handle = u32;
-        fn launch(&self, spec: &VmConfigSpec) -> Result<u32, BackendError> {
+        fn launch(&self, spec: &VmConfigSpec, within: Duration) -> Result<u32, BackendError> {
             let mut c = self.0.borrow_mut();
+            let console = match spec.devices.serial_console() {
+                Some(SerialConsoleSink::LogFile(log)) => Some(log.as_path().to_path_buf()),
+                _ => None,
+            };
+            c.launch_calls
+                .push((Instant::now(), within, spec.guest_mount_plan(), console));
             if c.unsupported_launch {
                 return Err(BackendError::UnsupportedHost);
             }
@@ -1500,13 +1874,12 @@ mod tests {
                     .expect("cmdline")
                     .as_str()
                     .to_string(),
-                spec.shares.shares().len(),
+                spec.shares
+                    .shares()
+                    .iter()
+                    .map(|s| s.host_dir.as_path().to_path_buf())
+                    .collect(),
             ));
-            let console = spec.devices.serial_console().and_then(|s| match s {
-                SerialConsoleSink::LogFile(p) => Some(p.as_path().to_path_buf()),
-                _ => None,
-            });
-            c.consoles.push(console);
             c.next += 1;
             Ok(c.next)
         }
@@ -1568,6 +1941,23 @@ mod tests {
             }
             c.stopped.push(*h);
             Ok(())
+        }
+        fn relay(&self, _h: &u32, deadline: Duration, argv: &[&[u8]]) -> RelayReport {
+            let mut c = self.0.borrow_mut();
+            c.relayed.push(
+                argv.iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect(),
+            );
+            c.relay_deadlines.push(deadline);
+            c.relay_at.push(Instant::now());
+            RelayReport {
+                outcome: c
+                    .relay_replies
+                    .pop_front()
+                    .unwrap_or(Ok(ExitStatus::Code(0))),
+                elapsed: Duration::from_micros(7),
+            }
         }
     }
 
@@ -1671,7 +2061,11 @@ mod tests {
 
         /// 普通の bundle の `config.json`（ゲスト側が用意する種類だけ・未知の欄つき）。
         const PLAIN: &str = r#"{"ociVersion":"1.2.0","process":{"args":["sh"]},
+            "root":{"path":"rootfs","readonly":true},
             "mounts":[{"destination":"/proc","type":"proc","source":"proc"}]}"#;
+
+        /// 読み取り専用の相対 rootfs を指す `root`（create が通る形）。
+        const ROOT_RO: &str = r#""root":{"path":"rootfs","readonly":true}"#;
 
         /// 試験用のゲストカーネル・initrd・bundle を置いたディレクトリ。
         struct Fixture {
@@ -1712,12 +2106,10 @@ mod tests {
         /// 試験の共有ルートのゲスト側マウント先。
         const GUEST_ROOT: &str = "/mnt/fandhe/b";
 
-        /// `dir` を [`GUEST_ROOT`] へ写す読み取り専用の共有。
+        /// `fx.dir` を [`GUEST_ROOT`] へ写す共有。
         fn shares_of(dir: &Path) -> VirtiofsSharesSpec {
             use fandhe_container_platform_macos::guest_mount::GuestMountPoint;
-            use fandhe_container_platform_macos::virtiofs::{
-                ShareAccess, SharedDirectoryPath, VirtiofsShareSpec,
-            };
+            use fandhe_container_platform_macos::virtiofs::ShareAccess;
             let share = VirtiofsShareSpec::new(
                 VirtiofsTag::try_new("b").expect("tag"),
                 SharedDirectoryPath::try_new(dir).expect("host dir"),
@@ -1727,23 +2119,18 @@ mod tests {
             VirtiofsSharesSpec::try_new(vec![share]).expect("shares")
         }
 
-        /// `fx.dir/console`（無ければ作る）。
-        fn console_dir(fx: &Fixture) -> PathBuf {
-            let console = fx.dir.join("console");
-            std::fs::create_dir_all(&console).expect("console dir");
-            console
-        }
-
         /// 偽バックエンドと、bundle を `fx.dir` 配下へ読み替え、`fx.dir` を共有するアダプタ。
         fn adapter_with(
             fx: &Fixture,
             kernel: impl Into<PathBuf>,
         ) -> (MacosRuntimeAdapter<Fake>, Fake) {
             let f = Fake::default();
+            let console = fx.dir.join("console");
+            std::fs::create_dir_all(&console).expect("console dir");
             let mut a = MacosRuntimeAdapter::new(f.clone())
                 .with_guest_boot(kernel, &fx.initrd)
                 .with_shares(shares_of(&fx.dir))
-                .with_console_log_dir(console_dir(fx));
+                .with_console_log_dir(console);
             a.bundle_root = Some(fx.dir.to_path_buf());
             (a, f)
         }
@@ -1798,8 +2185,8 @@ mod tests {
             (e.code(), e.message().to_string())
         }
 
-        /// PLUG-1・MAC-1・#4691: create は登録のみ、start が固定の kernel・initrd・cmdline で launch を 1 回、
-        /// stop が協調停止を 1 回呼ぶ。各応答は pid・終了コードなしの status で、instance を保つ。
+        /// PLUG-1・MAC-4・#2281: create が固定の kernel・initrd・cmdline と共有で launch を 1 回呼んでゲストの
+        /// create を、start がゲストの start を中継し、stop が協調停止を 1 回呼ぶ。応答は instance を保つ。
         #[test]
         fn plug1_mac1_4691_create_start_stop_status() {
             let fx = fixture("flow");
@@ -1808,19 +2195,42 @@ mod tests {
                 a.handle(create("c1", &fx.bundle, None)).expect("create"),
                 st("c1", RuntimeState::Created, 1)
             );
-            assert!(f.0.borrow().launched.is_empty());
-            assert_eq!(
-                a.handle(start("c1")).expect("start"),
-                st("c1", RuntimeState::Running, 1)
-            );
             assert_eq!(
                 f.0.borrow().launched,
                 vec![(
                     fx.kernel.clone(),
                     Some(fx.initrd.clone()),
-                    format!("{GUEST_CMDLINE} fandhe.virtiofs=b:{GUEST_ROOT}:ro"),
-                    1
+                    format!("{GUEST_CMDLINE} fandhe.virtiofs=b:/mnt/fandhe/b:ro"),
+                    // 共有ルート（`fx.dir`）ではなく bundle だけを渡す。
+                    vec![fx.dir.join("bundle")]
                 )]
+            );
+            assert_eq!(
+                a.handle(start("c1")).expect("start"),
+                st("c1", RuntimeState::Running, 1)
+            );
+            assert_eq!(f.0.borrow().launched.len(), 1);
+            assert_eq!(
+                f.0.borrow().relayed,
+                vec![
+                    vec![
+                        "--root",
+                        GUEST_STATE_ROOT,
+                        "create",
+                        "--bundle",
+                        "/mnt/fandhe/b",
+                        "--",
+                        "c1"
+                    ],
+                    vec![
+                        "--root",
+                        GUEST_STATE_ROOT,
+                        "--guest-cgroup",
+                        "start",
+                        "--",
+                        "c1"
+                    ],
+                ]
             );
             assert_eq!(
                 a.handle(stop("c1")).expect("stop"),
@@ -1834,27 +2244,192 @@ mod tests {
             );
         }
 
-        /// MAC-4・MAC-1・#2281: create の構成は共有とコンソールログを持ち、start がそれで launch する。
-        /// 共有ルートかログの置き場所が無ければ FAILED_PRECONDITION で断り、登録しない。
+        /// MAC-4・CLI-1・OCI-5・#2281: `-` で始まる ID は `--` の後に置かれ、create と start は同じ状態ルートを
+        /// 先頭に渡す（start だけ `--guest-cgroup` を足す）。
         #[test]
-        fn mac4_mac1_2281_create_requires_shares_and_console() {
-            let fx = fixture("dirs");
+        fn mac4_2281_relay_argv_shares_root_and_separates_dash_id() {
+            let fx = fixture("dash-id");
             let (mut a, f) = adapter(&fx);
+            a.handle(create("-c", &fx.bundle, None)).expect("create");
+            a.handle(start("-c")).expect("start");
+            let relayed = f.0.borrow().relayed.clone();
+            assert_eq!(
+                relayed,
+                vec![
+                    vec![
+                        "--root",
+                        "/run/fandhe-container",
+                        "create",
+                        "--bundle",
+                        "/mnt/fandhe/b",
+                        "--",
+                        "-c"
+                    ],
+                    vec![
+                        "--root",
+                        "/run/fandhe-container",
+                        "--guest-cgroup",
+                        "start",
+                        "--",
+                        "-c"
+                    ],
+                ]
+            );
+            assert_eq!(relayed[0][..2], relayed[1][..2]);
+        }
+
+        /// REPAIR-5・MAC-4・#2281: 中継の期限は操作の予算から接続・応答の余裕・後始末の分を引いた値で、
+        /// 予算が残らなければ中継せず `TIMEOUT`（登録は `created` のまま）。
+        #[test]
+        fn repair5_mac4_2281_relay_deadline_from_budget() {
+            let fx = fixture("deadline");
+            let (mut a, f) = adapter(&fx);
+            f.0.borrow_mut().stop_timeout = LAUNCH_STOP_TIMEOUT;
             create_ok(&mut a, "a", &fx.bundle);
             ok(&mut a, start("a"));
+            let d = f.0.borrow().relay_deadlines.clone();
+            assert_eq!(d.len(), 2);
+            // create・start とも 9s - 接続 1s - 余裕 3s - 停止 2s（経過の分だけ短い）。
+            for d in &d {
+                assert!(
+                    *d <= Duration::from_secs(3) && *d > Duration::from_millis(2_500),
+                    "{d:?}"
+                );
+            }
+            // 実 VM の停止時間では同時に 1 台までのため、2 台目は停止時間 0 で作る。
+            f.0.borrow_mut().stop_timeout = Duration::ZERO;
+            create_ok(&mut a, "b", &fx.bundle);
+            a.op_budget = RELAY_CONNECT_TIMEOUT + RELAY_REPLY_MARGIN;
             assert_eq!(
-                f.0.borrow().consoles,
-                vec![Some(fx.dir.join("console").join("a").join("console.log"))]
+                err_of(a.handle(start("b"))),
+                (PluginErrorCode::Timeout, MSG_RELAY_TIMEOUT.to_string())
             );
-            let shares = std::mem::take(&mut a.shares);
+            assert_eq!(f.0.borrow().relayed.len(), 3);
+            a.op_budget = OP_BUDGET;
+            ok(&mut a, start("b"));
+        }
+
+        /// MAC-4・SEC-4・#2281: 共有ルートが無い・bundle が共有の外なら VM を作らずに断り、登録しない。
+        #[test]
+        fn mac4_sec4_2281_create_requires_shared_bundle() {
+            let fx = fixture("noshare");
+            let (mut a, f) = adapter(&fx);
+            a.shares = VirtiofsSharesSpec::default();
             assert_eq!(
-                err_of(a.handle(create("b", &fx.bundle, None))),
+                err_of(a.handle(create("a", &fx.bundle, None))),
                 (
                     PluginErrorCode::FailedPrecondition,
                     MSG_NO_SHARES.to_string()
                 )
             );
-            a.shares = shares;
+            let sub = fx.dir.join("sub");
+            std::fs::create_dir(&sub).expect("sub");
+            a.shares = shares_of(&sub);
+            assert_eq!(
+                err_of(a.handle(create("a", &fx.bundle, None))),
+                (
+                    PluginErrorCode::InvalidArgument,
+                    MSG_BUNDLE_NOT_SHARED.to_string()
+                )
+            );
+            assert!(f.0.borrow().launched.is_empty());
+            assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
+        }
+
+        /// MAC-4・SEC-4・#2281: 共有ルート配下をソースにした bind も、ソースの読み替えが入るまで
+        /// `UNIMPLEMENTED` で断る（ホストのパスをゲストへ渡さない）。VM を作らず中継もしない。
+        #[test]
+        fn mac4_sec4_2281_shared_bind_source_rejected() {
+            let fx = fixture("sharedbind");
+            std::fs::create_dir(fx.dir.join("data")).expect("data");
+            let source = fx.dir.join("data").to_str().expect("utf-8").to_string();
+            let config = serde_json::json!({
+                "ociVersion": "1.2.0",
+                "process": {"args": ["sh"]},
+                "mounts": [{"destination": "/data", "type": "bind", "source": source,
+                            "options": ["rbind"]}],
+            })
+            .to_string();
+            let bundle = bundle_with(&fx.dir, "bound", &config);
+            let (mut a, f) = adapter(&fx);
+            assert_eq!(
+                err_of(a.handle(create("a", &bundle, None))),
+                (
+                    PluginErrorCode::Unimplemented,
+                    MSG_BIND_UNSUPPORTED.to_string()
+                )
+            );
+            assert!(f.0.borrow().launch_calls.is_empty());
+            assert!(f.0.borrow().relayed.is_empty());
+            assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
+        }
+
+        /// REPAIR-5・MAC-4・#2281: create は中継と停止の分を先に取り、残りを launch へ渡す。launch が
+        /// 渡された時間を使い切っても中継に最短の期限が残る。予算が後ろの分しか無ければ launch しない。
+        #[test]
+        fn repair5_mac4_2281_create_budget_fits_worst_case() {
+            let fx = fixture("budget");
+            let (mut a, f) = adapter(&fx);
+            f.0.borrow_mut().stop_timeout = LAUNCH_STOP_TIMEOUT;
+            let tail = LAUNCH_STOP_TIMEOUT
+                + RELAY_CONNECT_TIMEOUT
+                + RELAY_MIN_DEADLINE
+                + RELAY_REPLY_MARGIN;
+            let t0 = Instant::now();
+            create_ok(&mut a, "a", &fx.bundle);
+            let slack = t0.elapsed();
+            let (launch_at, within) = {
+                let c = f.0.borrow();
+                assert_eq!(c.launch_calls.len(), 1);
+                (c.launch_calls[0].0, c.launch_calls[0].1)
+            };
+            // launch が within を使い切った最悪の場合も、中継（最短の期限）と停止が予算に収まる。
+            assert!(within + tail <= OP_BUDGET, "{within:?}");
+            assert!(
+                (launch_at - t0) + within + tail <= OP_BUDGET + slack,
+                "{within:?} {slack:?}"
+            );
+            assert!(within + slack >= OP_BUDGET - tail, "{within:?} {slack:?}");
+            let (relay_at, d) = {
+                let c = f.0.borrow();
+                (c.relay_at[0], c.relay_deadlines[0])
+            };
+            assert!(
+                (relay_at - t0)
+                    + RELAY_CONNECT_TIMEOUT
+                    + d
+                    + RELAY_REPLY_MARGIN
+                    + LAUNCH_STOP_TIMEOUT
+                    <= OP_BUDGET + slack,
+                "{d:?} {slack:?}"
+            );
+            // 実 VM の停止時間では同時に 1 台までのため、2 台目は停止時間 0 で後ろの分だけの予算にする。
+            f.0.borrow_mut().stop_timeout = Duration::ZERO;
+            a.op_budget = tail - LAUNCH_STOP_TIMEOUT;
+            assert_eq!(
+                err_of(a.handle(create("b", &fx.bundle, None))),
+                (PluginErrorCode::Timeout, MSG_LAUNCH_TIMEOUT.to_string())
+            );
+            assert_eq!(f.0.borrow().launch_calls.len(), 1);
+            assert_eq!(err_of(a.handle(start("b"))).0, PluginErrorCode::NotFound);
+        }
+
+        /// MAC-4・MAC-1・#2281: create の構成はシリアルコンソールを持ち、ゲストのマウント計画が作れる。
+        /// コンソールログの置き場所が無ければ VM を作らずに断る。
+        #[test]
+        fn mac4_2281_create_spec_has_console() {
+            let fx = fixture("console");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            {
+                let c = f.0.borrow();
+                let plan = c.launch_calls[0].2.as_ref().expect("guest mount plan");
+                assert_eq!(plan, &Some(vec!["b".to_string()]));
+                assert_eq!(
+                    c.launch_calls[0].3,
+                    Some(fx.dir.join("console").join("a").join("console.log"))
+                );
+            }
             a.console_log_dir = None;
             assert_eq!(
                 err_of(a.handle(create("b", &fx.bundle, None))),
@@ -1863,9 +2438,7 @@ mod tests {
                     MSG_NO_CONSOLE_LOG_DIR.to_string()
                 )
             );
-            assert_eq!(err_of(a.handle(start("b"))).0, PluginErrorCode::NotFound);
-            assert_eq!(f.0.borrow().launched.len(), 1);
-            assert!(!fx.dir.join("console").join("b").exists());
+            assert_eq!(f.0.borrow().launch_calls.len(), 1);
         }
 
         /// MAC-1・MAC-4・#2281: コンソールログは `<置き場所>/<id>/console.log` で、255 バイトの ID でも
@@ -1876,6 +2449,7 @@ mod tests {
             let (mut a, f) = adapter(&fx);
             let id = "a".repeat(fandhe_container_plugin::RUNTIME_ID_MAX_BYTES);
             create_ok(&mut a, &id, &fx.bundle);
+            assert_eq!(f.0.borrow().launch_calls.len(), 1);
             let dir = fx.dir.join("console").join(&id);
             let meta = std::fs::symlink_metadata(&dir).expect("console dir");
             assert!(meta.is_dir());
@@ -1888,16 +2462,13 @@ mod tests {
             let again = fx.dir.join("console").join("again");
             std::fs::create_dir(&again).expect("existing dir");
             #[cfg(unix)]
-            std::fs::set_permissions(&again, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                .expect("chmod");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&again, std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod");
+            }
             create_ok(&mut a, "again", &fx.bundle);
-            ok(&mut a, start("again"));
-            assert_eq!(
-                f.0.borrow().consoles,
-                vec![Some(
-                    fx.dir.join("console").join("again").join("console.log")
-                )]
-            );
+            assert_eq!(f.0.borrow().launch_calls.len(), 2);
         }
 
         /// IO-5・MAC-1・#5319: 大文字小文字だけが違う ID は、大文字小文字を区別しないファイルシステムで
@@ -1915,7 +2486,8 @@ mod tests {
                 )
             );
             assert_eq!(err_of(a.handle(start("Web"))).0, PluginErrorCode::NotFound);
-            assert!(f.0.borrow().launched.is_empty());
+            // 起動は最初の create の 1 回だけ（断った create は VM を起動しない）。
+            assert_eq!(f.0.borrow().launch_calls.len(), 1);
             // 大文字小文字以外も違う ID は通る。
             create_ok(&mut a, "web2", &fx.bundle);
         }
@@ -1959,7 +2531,7 @@ mod tests {
                     .file_type()
                     .is_symlink()
             );
-            assert!(f.0.borrow().launched.is_empty());
+            assert!(f.0.borrow().launch_calls.is_empty());
         }
 
         /// MAC-1・#5319: 所有者が実効 uid と違うディレクトリは断る（実ファイルでは作れないため判定だけを照合）。
@@ -1989,7 +2561,360 @@ mod tests {
                 )
             );
             assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
-            assert!(f.0.borrow().launched.is_empty());
+            assert!(f.0.borrow().launch_calls.is_empty());
+        }
+
+        /// MAC-4・SEC-1・#2281: `root` は読み取り専用で bundle からの相対だけを受ける。書き込める・絶対は
+        /// `UNIMPLEMENTED`、`..` で外へ出る・無い・空は `INVALID_ARGUMENT` で断り、VM を作らない。
+        #[test]
+        fn mac4_sec1_2281_bundle_root_checked() {
+            let fx = fixture("root");
+            let (mut a, f) = adapter(&fx);
+            let unimpl = |m: &str| (PluginErrorCode::Unimplemented, m.to_string());
+            let inval = |m: &str| (PluginErrorCode::InvalidArgument, m.to_string());
+            let cases = [
+                (r#"{"path":"rootfs"}"#, unimpl(MSG_ROOT_WRITABLE)),
+                (
+                    r#"{"path":"rootfs","readonly":false}"#,
+                    unimpl(MSG_ROOT_WRITABLE),
+                ),
+                (
+                    r#"{"path":"/rootfs","readonly":true}"#,
+                    unimpl(MSG_ROOT_ABSOLUTE),
+                ),
+                (r#"{"path":"..","readonly":true}"#, inval(MSG_ROOT_OUTSIDE)),
+                (
+                    r#"{"path":"rootfs/../../x","readonly":true}"#,
+                    inval(MSG_ROOT_OUTSIDE),
+                ),
+                (r#"{"path":"","readonly":true}"#, inval(MSG_CONFIG_INVALID)),
+                (r#"{"readonly":true}"#, inval(MSG_CONFIG_INVALID)),
+            ];
+            for (i, (root, want)) in cases.iter().enumerate() {
+                let b = bundle_with(&fx.dir, &format!("r{i}"), &format!(r#"{{"root":{root}}}"#));
+                assert_eq!(&err_of(a.handle(create("c", &b, None))), want, "{root}");
+            }
+            let b = bundle_with(&fx.dir, "noroot", r#"{"ociVersion":"1.2.0"}"#);
+            assert_eq!(
+                err_of(a.handle(create("c", &b, None))),
+                inval(MSG_CONFIG_INVALID)
+            );
+            assert!(f.0.borrow().launch_calls.is_empty());
+            let b = bundle_with(
+                &fx.dir,
+                "nested",
+                r#"{"root":{"path":"./a/rootfs","readonly":true}}"#,
+            );
+            create_ok(&mut a, "c", &b);
+        }
+
+        /// REPAIR-4・MAC-4・#2281: 中継の結果と所要時間は成功・終了コード・シグナル・中継の失敗・予算切れの
+        /// どの経路でも `plugin.op` に載る。
+        #[test]
+        fn repair4_mac4_2281_relay_recorded_on_every_path() {
+            let fx = fixture("relaylog");
+            let events: Rc<RefCell<Vec<OpEvent>>> = Rc::default();
+            let sink = Rc::clone(&events);
+            let (a, f) = adapter(&fx);
+            let mut a = a.with_op_sink(move |e| sink.borrow_mut().push(e.clone()));
+            let cases: [(Result<ExitStatus, &'static str>, PluginErrorCode, &str); 5] = [
+                (
+                    Ok(ExitStatus::Code(5)),
+                    PluginErrorCode::FailedPrecondition,
+                    MSG_GUEST_COMMAND_FAILED,
+                ),
+                (
+                    Ok(ExitStatus::Signal(9)),
+                    PluginErrorCode::Internal,
+                    MSG_GUEST_COMMAND_FAILED,
+                ),
+                (Err("timeout"), PluginErrorCode::Timeout, MSG_RELAY_TIMEOUT),
+                (
+                    Err(RELAY_CONNECT_FAILED),
+                    PluginErrorCode::Unavailable,
+                    MSG_RELAY_UNAVAILABLE,
+                ),
+                (Err("protocol"), PluginErrorCode::Internal, MSG_RELAY_FAILED),
+            ];
+            // 中継の失敗は登録を外し得るため、場合ごとに別の ID で作る。
+            for (i, (reply, code, msg)) in cases.into_iter().enumerate() {
+                let id = format!("c{i}");
+                create_ok(&mut a, &id, &fx.bundle);
+                f.0.borrow_mut().relay_replies.push_back(reply);
+                assert_eq!(err_of(a.handle(start(&id))), (code, msg.to_string()));
+            }
+            create_ok(&mut a, "a", &fx.bundle);
+            a.op_budget = Duration::ZERO;
+            assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::Timeout);
+            a.op_budget = OP_BUDGET;
+            ok(&mut a, start("a"));
+            let us = Duration::from_micros(7);
+            let starts: Vec<OpEvent> = events
+                .borrow()
+                .iter()
+                .filter(|e| e.op == "start")
+                .cloned()
+                .collect();
+            let relays: Vec<_> = starts.iter().map(|e| e.relay).collect();
+            assert_eq!(
+                relays,
+                vec![
+                    Some(RelayReport {
+                        outcome: Ok(ExitStatus::Code(5)),
+                        elapsed: us
+                    }),
+                    Some(RelayReport {
+                        outcome: Ok(ExitStatus::Signal(9)),
+                        elapsed: us
+                    }),
+                    Some(RelayReport {
+                        outcome: Err("timeout"),
+                        elapsed: us
+                    }),
+                    Some(RelayReport {
+                        outcome: Err(RELAY_CONNECT_FAILED),
+                        elapsed: us
+                    }),
+                    Some(RelayReport {
+                        outcome: Err("protocol"),
+                        elapsed: us
+                    }),
+                    Some(RelayReport {
+                        outcome: Err(RELAY_NO_TIME),
+                        elapsed: Duration::ZERO
+                    }),
+                    Some(RelayReport {
+                        outcome: Ok(ExitStatus::Code(0)),
+                        elapsed: us
+                    }),
+                ]
+            );
+            let lines: Vec<String> = starts.iter().map(OpEvent::to_json_line).collect();
+            assert!(
+                lines[0].ends_with(r#","relay":"exit","relay_exit":5,"relay_us":7}"#),
+                "{}",
+                lines[0]
+            );
+            assert!(
+                lines[1].ends_with(r#","relay":"signal","relay_signal":9,"relay_us":7}"#),
+                "{}",
+                lines[1]
+            );
+            assert!(
+                lines[5].ends_with(r#","relay":"no-time","relay_us":0}"#),
+                "{}",
+                lines[5]
+            );
+            ok(&mut a, stop("a"));
+            assert_eq!(events.borrow().last().map(|e| e.relay), Some(None));
+        }
+
+        /// REPAIR-3・MAC-4・#2281: ゲストの create が失敗したら VM を止め、止まれば登録せず、止まったか
+        /// 分からなければ起動失敗として残して同じ ID の再 create を断る。
+        #[test]
+        fn repair3_mac4_2281_create_relay_failure_stops_vm() {
+            let fx = fixture("relayfail");
+            let (mut a, f) = adapter(&fx);
+            f.0.borrow_mut().relay_replies.push_back(Err("closed"));
+            assert_eq!(
+                err_of(a.handle(create("a", &fx.bundle, None))),
+                (
+                    PluginErrorCode::Unavailable,
+                    MSG_RELAY_UNAVAILABLE.to_string()
+                )
+            );
+            assert_eq!(f.0.borrow().stopped, vec![1]);
+            create_ok(&mut a, "a", &fx.bundle);
+            {
+                let mut c = f.0.borrow_mut();
+                c.relay_replies.push_back(Ok(ExitStatus::Code(4)));
+                c.fail_stop = true;
+            }
+            assert_eq!(
+                err_of(a.handle(create("b", &fx.bundle, None))),
+                (
+                    PluginErrorCode::AlreadyExists,
+                    MSG_GUEST_COMMAND_FAILED.to_string()
+                )
+            );
+            f.0.borrow_mut().fail_stop = false;
+            assert_eq!(
+                err_of(a.handle(create("b", &fx.bundle, None))).0,
+                PluginErrorCode::AlreadyExists
+            );
+            assert_eq!(f.0.borrow().launched.len(), 3);
+        }
+
+        /// REPAIR-3・MAC-4・#2281: start の中継が失敗したら（0 以外の終了コード・期限切れ）VM を止めて登録を外し、
+        /// 止まったか分からなければ起動失敗として残す。
+        #[test]
+        fn repair3_mac4_2281_start_unknown_outcome_stops_vm() {
+            let fx = fixture("startunk");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            f.0.borrow_mut()
+                .relay_replies
+                .push_back(Ok(ExitStatus::Code(5)));
+            assert_eq!(
+                err_of(a.handle(start("a"))).0,
+                PluginErrorCode::FailedPrecondition
+            );
+            assert_eq!(f.0.borrow().stopped, vec![1]);
+            assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
+            create_ok(&mut a, "t", &fx.bundle);
+            f.0.borrow_mut().relay_replies.push_back(Err("timeout"));
+            assert_eq!(
+                err_of(a.handle(start("t"))),
+                (PluginErrorCode::Timeout, MSG_RELAY_TIMEOUT.to_string())
+            );
+            assert_eq!(f.0.borrow().stopped, vec![1, 2]);
+            assert_eq!(err_of(a.handle(start("t"))).0, PluginErrorCode::NotFound);
+            create_ok(&mut a, "b", &fx.bundle);
+            {
+                let mut c = f.0.borrow_mut();
+                c.relay_replies.push_back(Err("closed"));
+                c.fail_stop = true;
+            }
+            assert_eq!(err_of(a.handle(start("b"))).0, PluginErrorCode::Unavailable);
+            f.0.borrow_mut().fail_stop = false;
+            assert_eq!(
+                err_of(a.handle(start("b"))).0,
+                PluginErrorCode::FailedPrecondition
+            );
+            assert_eq!(
+                err_of(a.handle(create("b", &fx.bundle, None))).0,
+                PluginErrorCode::AlreadyExists
+            );
+            assert_eq!(f.0.borrow().stopped, vec![1, 2]);
+        }
+
+        /// REPAIR-3・MAC-4・#2281: アダプタが送る前に止めたと分かる 2 通り以外の start の中継の失敗は、
+        /// 終了コード・シグナル・ゲストの拒否・切断を問わず VM を止めて登録を外し、同じ ID で作り直せる。
+        #[test]
+        fn repair3_mac4_2281_start_relay_failures_stop_vm() {
+            let fx = fixture("startall");
+            let (mut a, f) = adapter(&fx);
+            let mut replies: Vec<Result<ExitStatus, &'static str>> = (1..=11)
+                .chain([255])
+                .map(|n| Ok(ExitStatus::Code(n)))
+                .collect();
+            replies.push(Ok(ExitStatus::Signal(9)));
+            replies.extend(
+                [
+                    "timeout",
+                    "rejected-timeout",
+                    "rejected-spawn",
+                    "rejected-frame",
+                    "closed",
+                    "io",
+                    "protocol",
+                    "output-too-large",
+                    "invalid-request",
+                ]
+                .map(Err),
+            );
+            for (i, reply) in replies.into_iter().enumerate() {
+                let id = format!("s{i}");
+                create_ok(&mut a, &id, &fx.bundle);
+                f.0.borrow_mut().relay_replies.push_back(reply);
+                assert!(a.handle(start(&id)).is_err(), "{reply:?}");
+                assert_eq!(f.0.borrow().stopped.len(), i + 1, "{reply:?}");
+                assert_eq!(
+                    err_of(a.handle(start(&id))).0,
+                    PluginErrorCode::NotFound,
+                    "{reply:?}"
+                );
+                create_ok(&mut a, &id, &fx.bundle);
+                ok(&mut a, start(&id));
+            }
+        }
+
+        /// REPAIR-3・MAC-4・#2281: 予算の残りなし（`no-time`）と接続失敗（`connect-failed`）は Args が届いて
+        /// いないため VM を止めず、`created` のまま次の start が通る。
+        #[test]
+        fn repair3_mac4_2281_start_not_sent_keeps_created() {
+            let fx = fixture("startkeep");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            a.op_budget = Duration::ZERO;
+            assert_eq!(
+                err_of(a.handle(start("a"))),
+                (PluginErrorCode::Timeout, MSG_RELAY_TIMEOUT.to_string())
+            );
+            // 予算切れでは中継を呼ばない（中継は create の 1 回だけ）。
+            assert_eq!(f.0.borrow().relayed.len(), 1);
+            a.op_budget = OP_BUDGET;
+            f.0.borrow_mut()
+                .relay_replies
+                .push_back(Err(RELAY_CONNECT_FAILED));
+            assert_eq!(
+                err_of(a.handle(start("a"))),
+                (
+                    PluginErrorCode::Unavailable,
+                    MSG_RELAY_UNAVAILABLE.to_string()
+                )
+            );
+            assert!(f.0.borrow().stopped.is_empty());
+            ok(&mut a, start("a"));
+        }
+
+        /// ERR-2・MAC-4・#2281: ゲストの終了コード 1〜10 は ERR-2 の語彙へ戻り、表の外は INTERNAL。
+        #[test]
+        fn err2_mac4_2281_guest_exit_codes_map_back() {
+            let code = |n: u8| relay_to_plugin(Ok(ExitStatus::Code(n))).map_err(|e| e.code());
+            assert_eq!(code(0), Ok(()));
+            let mapped: Vec<_> = (1..=11).map(|n| code(n).expect_err("fail")).collect();
+            let mut want = GUEST_EXIT_TO_PLUGIN.to_vec();
+            want.push(PluginErrorCode::Internal);
+            assert_eq!(mapped, want);
+            for (c, want) in [
+                ("rejected-timeout", PluginErrorCode::Timeout),
+                ("io", PluginErrorCode::Unavailable),
+                ("rejected-spawn", PluginErrorCode::Unavailable),
+                ("output-too-large", PluginErrorCode::Internal),
+            ] {
+                assert_eq!(
+                    relay_to_plugin(Err(c)).map_err(|e| e.code()),
+                    Err(want),
+                    "{c}"
+                );
+            }
+        }
+
+        /// REPAIR-4・#2281: relay_client の記録は終了状態または失敗の語彙と経過時間のまま写る。
+        #[cfg(unix)]
+        #[test]
+        fn repair4_2281_report_from_run_keeps_code_and_elapsed() {
+            use crate::relay_client::{RelayError, RelayOutput, RelayRun};
+            let elapsed = Duration::from_millis(12);
+            let ok_run = RelayRun {
+                result: Ok(RelayOutput {
+                    status: ExitStatus::Code(3),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }),
+                elapsed,
+                stdin_eof_error: None,
+            };
+            assert_eq!(
+                report_from_run(&ok_run),
+                RelayReport {
+                    outcome: Ok(ExitStatus::Code(3)),
+                    elapsed
+                }
+            );
+            let err_run = RelayRun {
+                result: Err(RelayError::Closed),
+                elapsed,
+                stdin_eof_error: None,
+            };
+            assert_eq!(
+                report_from_run(&err_run),
+                RelayReport {
+                    outcome: Err("closed"),
+                    elapsed
+                }
+            );
         }
 
         /// PLUG-1・#4691（契約 16）: 要求の instance はそのまま返し、`null` なら 1 から順に割り当てる。
@@ -2140,8 +3065,7 @@ mod tests {
             create_ok(&mut a, "a", &fx.bundle);
             ok(&mut a, start("a"));
             f.0.borrow_mut().fail_launch = true;
-            create_ok(&mut a, "b", &fx.bundle);
-            err_of(a.handle(start("b")));
+            err_of(a.handle(create("b", &fx.bundle, None)));
             let before = events.borrow().len();
             let (launched, stopped) = {
                 let c = f.0.borrow();
@@ -2159,7 +3083,7 @@ mod tests {
         }
 
         /// MAC-1・SEC-4・#4691: ゲスト側が用意する種類（proc・sysfs・tmpfs・devpts・mqueue・cgroup）と
-        /// `mounts` なし・空配列は共有せずに通す（launch に共有は渡らない）。
+        /// `mounts` なし・空配列は通す（launch には設定した共有ルートだけが渡る）。
         #[test]
         fn mac1_4691_guest_provided_mounts_pass_without_shares() {
             let fx = fixture("guest-kinds");
@@ -2178,9 +3102,9 @@ mod tests {
                 })
                 .collect();
             let configs = [
-                format!(r#"{{"mounts":[{}]}}"#, all.join(",")),
-                r#"{"mounts":[]}"#.to_string(),
-                r#"{"ociVersion":"1.2.0"}"#.to_string(),
+                format!(r#"{{{ROOT_RO},"mounts":[{}]}}"#, all.join(",")),
+                format!(r#"{{{ROOT_RO},"mounts":[]}}"#),
+                format!(r#"{{{ROOT_RO},"ociVersion":"1.2.0"}}"#),
             ];
             for (i, config) in configs.iter().enumerate() {
                 let b = bundle_with(&fx.dir, &format!("b{i}"), config);
@@ -2188,7 +3112,7 @@ mod tests {
                 create_ok(&mut a, &id, &b);
                 ok(&mut a, start(&id));
             }
-            let shares: Vec<usize> = f.0.borrow().launched.iter().map(|l| l.3).collect();
+            let shares: Vec<usize> = f.0.borrow().launched.iter().map(|l| l.3.len()).collect();
             assert_eq!(shares, vec![1, 1, 1]);
         }
 
@@ -2329,20 +3253,20 @@ mod tests {
                 .iter()
                 .enumerate()
             {
-                let b = bundle_with(&fx.dir, &format!("at-limit-{i}"), config);
+                let config = config.replacen('{', &format!("{{{ROOT_RO},"), 1);
+                let b = bundle_with(&fx.dir, &format!("at-limit-{i}"), &config);
                 create_ok(&mut a, &format!("ok{i}"), &b);
             }
         }
 
-        /// TASK-115.3・REPAIR-3: launch 失敗後は start 再試行・stop による登録解除・同 ID の再 create を
+        /// TASK-115.3・REPAIR-3: create の launch 失敗後は start・stop による登録解除・同 ID の再 create を
         /// 拒否する（VM 重複防止）。
         #[test]
         fn task115_3_repair3_launch_failure_blocks_restart() {
             let fx = fixture("launchfail");
             let (mut a, f) = adapter(&fx);
-            create_ok(&mut a, "a", &fx.bundle);
             f.0.borrow_mut().fail_launch = true;
-            let (c, m) = err_of(a.handle(start("a")));
+            let (c, m) = err_of(a.handle(create("a", &fx.bundle, None)));
             assert_eq!(c, PluginErrorCode::Internal);
             assert!(m.starts_with("vm.start_failed: "), "{m}");
             f.0.borrow_mut().fail_launch = false;
@@ -2446,8 +3370,8 @@ mod tests {
             assert_eq!(got, ["forced"; 4]);
         }
 
-        /// REPAIR-4・MAC-4・PLUG-1（#4769）: stop の `plugin.op` 行は末尾に止まった経路を足し、起動前の
-        /// 登録の削除と失敗では足さない（既存の項目と順序は変えない）。
+        /// REPAIR-4・MAC-4・PLUG-1（#4769）: stop の `plugin.op` 行は末尾に止まった経路を足し、失敗では
+        /// 足さない（既存の項目と順序は変えない）。start 前の VM も止める。
         #[test]
         fn repair4_mac4_plug1_4769_stop_op_event_line_carries_route() {
             let fx = fixture("stoproute");
@@ -2498,7 +3422,9 @@ mod tests {
                     format!(
                         "{head}\"ok\",\"latency_us\":0,\"ok_total\":3,\"err_total\":0,\"stop_route\":\"already_stopped\"}}"
                     ),
-                    format!("{head}\"ok\",\"latency_us\":0,\"ok_total\":4,\"err_total\":0}}"),
+                    format!(
+                        "{head}\"ok\",\"latency_us\":0,\"ok_total\":4,\"err_total\":0,\"stop_route\":\"forced\"}}"
+                    ),
                     format!(
                         "{head}\"err\",\"code\":\"UNIMPLEMENTED\",\"latency_us\":0,\"ok_total\":4,\"err_total\":1}}"
                     ),
@@ -2533,8 +3459,8 @@ mod tests {
             );
         }
 
-        /// TASK-115.3・REPAIR-5: 同時実行 VM 数は終了予算内に全件停止できる数に制限され、起動失敗後の
-        /// 停止未確認 VM（LaunchFailed）も上限に算入する。
+        /// TASK-115.3・REPAIR-5: VM 数は終了予算内に全件停止できる数に制限され、create が超える分を断る。
+        /// 起動失敗後の停止未確認 VM（LaunchFailed）も上限に算入する。
         #[test]
         fn task115_3_repair5_running_cap_fits_shutdown_budget() {
             let fx = fixture("cap");
@@ -2544,11 +3470,9 @@ mod tests {
             );
             let (mut a, f) = adapter(&fx);
             f.0.borrow_mut().stop_timeout = Duration::from_secs(2);
-            for id in ["a", "b", "c"] {
-                create_ok(&mut a, id, &fx.bundle);
-            }
-            ok(&mut a, start("a"));
-            assert_eq!(err_of(a.handle(start("b"))), too_many);
+            create_ok(&mut a, "a", &fx.bundle);
+            assert_eq!(err_of(a.handle(create("b", &fx.bundle, None))), too_many);
+            assert_eq!(f.0.borrow().launched.len(), 1);
             assert_eq!(
                 a.stop_all(),
                 StopAllSummary {
@@ -2559,39 +3483,35 @@ mod tests {
                     already_stopped: 0,
                 }
             );
-            // stop_all は登録を全部外すため作り直す。
-            for id in ["b", "c"] {
-                create_ok(&mut a, id, &fx.bundle);
-            }
             f.0.borrow_mut().fail_launch = true;
-            err_of(a.handle(start("b")));
+            err_of(a.handle(create("b", &fx.bundle, None)));
             f.0.borrow_mut().fail_launch = false;
-            assert_eq!(err_of(a.handle(start("c"))), too_many);
+            assert_eq!(err_of(a.handle(create("c", &fx.bundle, None))), too_many);
         }
 
-        /// TASK-115.3・REPAIR-3: VM 生成前に確定した失敗は Created のまま残り、再試行と stop による
-        /// 登録解除ができる。
+        /// TASK-115.3・REPAIR-3: VM 生成前に確定した create の失敗は登録を残さず、同じ ID で作り直せる。
+        /// start 前の VM も stop で止めて登録を外せる。
         #[test]
         fn task115_3_repair3_pre_vm_failure_keeps_created() {
             let fx = fixture("prevm");
             let (mut a, f) = adapter(&fx);
-            create_ok(&mut a, "a", &fx.bundle);
             f.0.borrow_mut().unsupported_launch = true;
             assert_eq!(
-                err_of(a.handle(start("a"))),
+                err_of(a.handle(create("a", &fx.bundle, None))),
                 (
                     PluginErrorCode::Unimplemented,
                     MSG_UNSUPPORTED_HOST.to_string()
                 )
             );
             f.0.borrow_mut().unsupported_launch = false;
-            ok(&mut a, start("a"));
-            create_ok(&mut a, "b", &fx.bundle);
+            assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
+            create_ok(&mut a, "a", &fx.bundle);
             assert_eq!(
-                a.handle(stop("b")).expect("stop created"),
-                st("b", RuntimeState::Stopped, 2)
+                a.handle(stop("a")).expect("stop created"),
+                st("a", RuntimeState::Stopped, 2)
             );
-            create_ok(&mut a, "b", &fx.bundle);
+            assert_eq!(f.0.borrow().graceful, vec![1]);
+            create_ok(&mut a, "a", &fx.bundle);
         }
 
         /// TASK-115.3・REPAIR-5: create の検証が戻らなくても要求処理は期限で `TIMEOUT` を返して登録せず、
@@ -2743,7 +3663,7 @@ mod tests {
             assert!(f.0.borrow().polls.is_empty());
         }
 
-        /// TASK-115.3・PLUG-1・REPAIR-5・MAC-4: stop_all は実行中のみを破壊的な停止で数え、失敗分は残す。
+        /// TASK-115.3・PLUG-1・REPAIR-5・MAC-4: stop_all は VM を持つ登録を破壊的な停止で数え、失敗分は残す。
         /// 予算が 1 回の停止待ちに満たなければ試さず remaining に数え、表現範囲を超える予算でも panic しない。
         #[test]
         fn task115_3_plug1_stop_all_counts_and_budget() {
@@ -2760,7 +3680,7 @@ mod tests {
                 a.stop_all(),
                 StopAllSummary {
                     stopped: 0,
-                    remaining: 2,
+                    remaining: 3,
                     graceful: 0,
                     forced: 0,
                     already_stopped: 0,
@@ -2771,7 +3691,7 @@ mod tests {
                 a.stop_all_within(Duration::from_millis(500)),
                 StopAllSummary {
                     stopped: 0,
-                    remaining: 2,
+                    remaining: 3,
                     graceful: 0,
                     forced: 0,
                     already_stopped: 0,
@@ -2780,14 +3700,14 @@ mod tests {
             assert_eq!(
                 a.stop_all_within(Duration::MAX),
                 StopAllSummary {
-                    stopped: 2,
+                    stopped: 3,
                     remaining: 0,
                     graceful: 0,
-                    forced: 2,
+                    forced: 3,
                     already_stopped: 0,
                 }
             );
-            assert_eq!(f.0.borrow().stopped, vec![1, 2]);
+            assert_eq!(f.0.borrow().stopped, vec![1, 2, 3]);
             assert!(f.0.borrow().graceful.is_empty());
             assert_eq!(PLUGIN_STOP_GRACE, Duration::from_secs(5));
             assert!(
@@ -2828,19 +3748,21 @@ mod tests {
         #[test]
         fn task115_3_repair3_platform_backend_is_unsupported_off_macos() {
             let fx = fixture("unsupported");
+            let console = fx.dir.join("console");
+            std::fs::create_dir_all(&console).expect("console dir");
             let mut a = MacosRuntimeAdapter::new(PlatformBackend::default())
                 .with_guest_boot(&fx.kernel, &fx.initrd)
                 .with_shares(shares_of(&fx.dir))
-                .with_console_log_dir(console_dir(&fx));
+                .with_console_log_dir(console);
             a.bundle_root = Some(fx.dir.to_path_buf());
-            a.handle(create("a", &fx.bundle, None)).expect("create");
             assert_eq!(
-                err_of(a.handle(start("a"))),
+                err_of(a.handle(create("a", &fx.bundle, None))),
                 (
                     PluginErrorCode::Unimplemented,
                     MSG_UNSUPPORTED_HOST.to_string()
                 )
             );
+            assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
         }
     }
 

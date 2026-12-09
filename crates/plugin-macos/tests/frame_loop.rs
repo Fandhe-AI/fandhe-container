@@ -338,9 +338,10 @@ fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
         "bind",
         r#"{"mounts":[{"destination":"/d","type":"bind","source":"/SECRET"}]}"#,
     );
+    let empty = dir.join("missing");
+    std::fs::create_dir_all(&empty).expect("bundle dir");
     let missing =
-        fandhe_container_plugin::RuntimeBundle::new(dir.join("missing").to_str().expect("utf8"))
-            .expect("bundle");
+        fandhe_container_plugin::RuntimeBundle::new(empty.to_str().expect("utf8")).expect("bundle");
     let cases = [
         (
             &bind,

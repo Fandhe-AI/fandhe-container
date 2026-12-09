@@ -22,6 +22,8 @@
 //! - J: 回転ログを差し込んだ保持役が起動でき（差し込みはスレッドを作らない）、猶予後の VM の停止の失敗では socket を消して
 //!   非 0 で終わり（ロックも外れている）、失敗を回転ログに残す（#2281）
 //! - K: 起動前に stderr の sink（スレッドを作る）を使った保持役は VM を起動せず `FAILED_PRECONDITION` で終わる（#2281）
+//! - L: 中継（relay）が要求を VM へ渡し、応答とエラー（コードと文言）をそのまま返し、登録簿に触れず、ログに要求の中身を
+//!   写さない（#2281）
 //!
 //! 全体の watchdog（別スレッド）が期限を超えたら `WATCHDOG EXPIRED` と終了コード 124 で失敗する。
 
@@ -50,9 +52,11 @@ mod unix {
 
     use fandhe_container_core::oci_runtime::exit_code_for;
     use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
-    use fandhe_container_plugin::RuntimeDir;
+    use fandhe_container_plugin::{
+        IdBody, RuntimeDir, RuntimeId, RuntimeRequest, RuntimeResponse, RuntimeState, StatusBody,
+    };
     use fandhe_container_supervisor::stderr_sink;
-    use fandhe_container_supervisor::vm_keeper::client::KeeperClient;
+    use fandhe_container_supervisor::vm_keeper::client::{KeeperClient, RelayError};
     use fandhe_container_supervisor::vm_keeper::lock::KeeperLock;
     use fandhe_container_supervisor::vm_keeper::protocol::Reason;
     use fandhe_container_supervisor::vm_keeper::{
@@ -132,6 +136,28 @@ mod unix {
                 return Err(TraitError::new(ErrorCode::Internal, "fake vm stop failed"));
             }
             Ok(VmStopOutcome::Stopped)
+        }
+
+        /// ping は pong、`missing` の state は `NOT_FOUND`、ほかの state は固定の状態を返す。それ以外は拒否する。
+        fn relay(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, TraitError> {
+            self.mark(b"relay\n")?;
+            match request {
+                RuntimeRequest::Ping => Ok(RuntimeResponse::Pong),
+                RuntimeRequest::State(IdBody { id }) if id.as_str() == "missing" => Err(
+                    TraitError::new(ErrorCode::NotFound, "fake container not found"),
+                ),
+                RuntimeRequest::State(IdBody { id }) => Ok(RuntimeResponse::Status(StatusBody {
+                    id,
+                    state: RuntimeState::Running,
+                    pid: std::num::NonZeroU32::new(42),
+                    exit_code: None,
+                    instance: Some(7),
+                })),
+                _ => Err(TraitError::new(
+                    ErrorCode::InvalidArgument,
+                    "fake relay accepts only ping and state",
+                )),
+            }
         }
     }
 
@@ -769,6 +795,76 @@ mod unix {
         Ok(())
     }
 
+    fn wait_stderr(k: &Keeper, within: Duration, done: impl Fn(&str) -> bool) -> Res<String> {
+        let until = Instant::now() + within;
+        loop {
+            let text = k.stderr_text();
+            if done(&text) {
+                return Ok(text);
+            }
+            if Instant::now() >= until {
+                return Err(format!("stderr was {text:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn scenario_l() -> Res {
+        let s = scratch("l");
+        let marker = s.join("marker");
+        let k = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k")?;
+        let client = KeeperClient::new(&s).map_err(te)?;
+        wait_ready(&client, Duration::from_secs(10))?;
+        let rid = |v: &str| RuntimeId::new(v).map_err(|e| format!("{e}"));
+
+        let re = |e: RelayError| format!("{e:?}");
+        let r = client.relay(&RuntimeRequest::Ping).map_err(re)?;
+        check(r == RuntimeResponse::Pong, || format!("ping -> {r:?}"))?;
+        let r = client
+            .relay(&RuntimeRequest::State(IdBody {
+                id: rid("c-relay")?,
+            }))
+            .map_err(re)?;
+        let want = RuntimeResponse::Status(StatusBody {
+            id: rid("c-relay")?,
+            state: RuntimeState::Running,
+            pid: std::num::NonZeroU32::new(42),
+            exit_code: None,
+            instance: Some(7),
+        });
+        check(r == want, || format!("state -> {r:?}"))?;
+        // plugin の失敗は成功にも「未実行」にもせず、`Replied` で code と文言を保つ。
+        let r = client.relay(&RuntimeRequest::State(IdBody {
+            id: rid("missing")?,
+        }));
+        let Err(RelayError::Replied(e)) = &r else {
+            return Err(format!("missing -> {r:?}"));
+        };
+        check(
+            (e.code(), e.message()) == (ErrorCode::NotFound, "fake container not found"),
+            || format!("missing -> {e:?}"),
+        )?;
+        // 中継は登録簿に触れない。
+        let st = client.status().map_err(te)?;
+        check(st.refcount == 0, || format!("status -> {st:?}"))?;
+        let text = wait_stderr(&k, Duration::from_secs(5), |t| {
+            t.contains("\"op\":\"relay\",\"kind\":\"ping\",\"result\":\"ok\"")
+                && t.contains(
+                    "\"op\":\"relay\",\"kind\":\"state\",\"result\":\"error\",\"code\":\"NOT_FOUND\"",
+                )
+        })?;
+        check(
+            !text.contains("c-relay") && !text.contains("missing"),
+            || format!("the log must not reflect request bodies: {text:?}"),
+        )?;
+        let marks = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
+        check(marks == "start\nrelay\nrelay\nrelay\n", || {
+            format!("vm marker {marks:?}")
+        })?;
+        println!("vm_keeper: relay passes requests to the vm and returns its responses and errors");
+        Ok(())
+    }
+
     pub(super) fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).map(String::as_str) == Some("--vm-keeper-child") {
@@ -779,7 +875,7 @@ mod unix {
             eprintln!("WATCHDOG EXPIRED: vm_keeper did not finish within {WATCHDOG:?}");
             std::process::exit(124);
         });
-        let scenarios: [(&str, Scenario); 11] = [
+        let scenarios: [(&str, Scenario); 12] = [
             ("A", scenario_a),
             ("B", scenario_b),
             ("C", scenario_c),
@@ -791,6 +887,7 @@ mod unix {
             ("I", scenario_i),
             ("J", scenario_j),
             ("K", scenario_k),
+            ("L", scenario_l),
         ];
         for (name, f) in scenarios {
             if let Err(e) = f() {

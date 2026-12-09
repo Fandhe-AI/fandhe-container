@@ -12,7 +12,9 @@
 //! - VM は [`VmLifecycle`] の背後にある。本番の実装 [`PluginVm`] は保持役の起動時に plugin-macos を常駐の子として
 //!   起動し（core の `open_backend_resident`）、受付の周回ごとに死活を確かめ、猶予後に止める。plugin が落ちたら
 //!   保持役は `UNAVAILABLE` で終わり、次の保持役ではそのコンテナが VM 喪失になる。配置と期限は設計文書の「#2281 ②」。
-//! - CLI からの操作の中継（`DetachedLifecycleUnsupported` の解除）は #2281 ③ の 2・3 本目（docs/design/macos-shared-vm.md）。
+//! - 操作の中継（[`protocol::Request::Relay`]）は受けた要求を常駐の plugin-macos へ 1 往復させて応答を返す。登録簿は
+//!   見ない。応答の種類・ID・状態は core の中継が検査し、外れたら plugin との接続を閉じて `INTERNAL` にする。
+//!   CLI の切り替え（`DetachedLifecycleUnsupported` の解除）は #2281 ③-3（docs/design/macos-shared-vm.md）。
 //! - 上限（64）は失われた VM のコンテナも数え、超過は `RESOURCE_EXHAUSTED`。所属記録と VM 喪失時の `UNAVAILABLE` は
 //!   `members`・`protocol`。オプション方式（容量 1）は #2283。
 //!
@@ -24,7 +26,7 @@
 //! - VM の起動（fork する）はスレッドを作る前。回転ログの差し込み（[`install_keeper_log`]）はスレッドを作らず、
 //!   sink の専用スレッドは起動後の最初のログで作られる。[`run`] は順が崩れていれば起動しない。
 //! - すべての待ちに期限がある。受付は単一スレッドで直列に処理するため、同一 UID の遅いクライアントは 1 要求の期限
-//!   （[`REQUEST_IO_TIMEOUT`]）まで、応答しない plugin は死活確認の期限（10 秒）まで他を待たせうる（残余）。
+//!   （[`REQUEST_IO_TIMEOUT`]）まで、応答しない plugin は死活確認・中継の期限（各 10 秒）まで他を待たせうる（残余）。
 
 mod backend;
 pub mod client;
@@ -41,7 +43,7 @@ use std::time::Duration;
 
 use fandhe_container_core::oci_runtime::{LifecycleOp, OciRuntimeError};
 use fandhe_container_core::traits::{ErrorCode, TraitError};
-use fandhe_container_plugin::{PluginError, PluginErrorCode};
+use fandhe_container_plugin::{PluginError, PluginErrorCode, RuntimeRequest, RuntimeResponse};
 
 pub use backend::PluginVm;
 pub use server::run;
@@ -110,6 +112,11 @@ pub trait VmLifecycle {
 
     /// VM を `deadline` 以内に協調停止する。エラーは保持役の終了の手順の後に [`run`] のエラーになる（先に起きた致命的な失敗・bind の失敗が優先）。
     fn stop(&mut self, deadline: Duration) -> Result<VmStopOutcome, TraitError>;
+
+    /// 要求 1 件を VM の中の実行役へ渡し、応答を返す（中継。期限は実装が持つ）。
+    ///
+    /// - エラー: 送った後の失敗は実行の有無が分からない（呼び出し元へそのまま返し、成功に変えない）
+    fn relay(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, TraitError>;
 }
 
 /// 保持役が終了した理由と結果。
@@ -121,7 +128,15 @@ pub struct KeeperExit {
 
 /// plugin 境界のエラーを監視プロセス側の構造化エラーへ写す（文言は plugin の固定文言。パス・UID を含まない）。
 pub(crate) fn from_plugin(e: PluginError) -> TraitError {
-    let code = match e.code() {
+    TraitError::new(
+        code_from_plugin(e.code()),
+        format!("vm keeper transport: {}", e.message()),
+    )
+}
+
+/// plugin 境界のエラーコードを core のコードへ写す（core に無いコードは `Internal`）。
+pub(crate) fn code_from_plugin(code: PluginErrorCode) -> ErrorCode {
+    match code {
         PluginErrorCode::InvalidArgument => ErrorCode::InvalidArgument,
         PluginErrorCode::NotFound => ErrorCode::NotFound,
         PluginErrorCode::AlreadyExists => ErrorCode::AlreadyExists,
@@ -132,8 +147,7 @@ pub(crate) fn from_plugin(e: PluginError) -> TraitError {
         PluginErrorCode::Unavailable => ErrorCode::Unavailable,
         PluginErrorCode::ResourceExhausted => ErrorCode::ResourceExhausted,
         _ => ErrorCode::Internal,
-    };
-    TraitError::new(code, format!("vm keeper transport: {}", e.message()))
+    }
 }
 
 /// bin の入口の本体。引数は `--base <絶対パス>` だけ（環境変数・既定パスは使わない。ロックと socket は配下の

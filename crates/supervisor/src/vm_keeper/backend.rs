@@ -15,7 +15,7 @@ use fandhe_container_core::plugin_backend::{
 };
 use fandhe_container_core::plugin_discovery::DiscoveryOptions;
 use fandhe_container_core::traits::{ErrorCode, TraitError};
-use fandhe_container_plugin::{PluginStderr, PluginTermination};
+use fandhe_container_plugin::{PluginStderr, PluginTermination, RuntimeRequest, RuntimeResponse};
 
 use super::{VmLifecycle, VmStopOutcome};
 
@@ -202,6 +202,17 @@ impl VmLifecycle for PluginVm {
         }
     }
 
+    /// 要求を常駐の plugin へ 1 往復させる（期限は常駐の `RpcTimeout` 10 秒）。起動前・停止後は `Unavailable`。
+    fn relay(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, TraitError> {
+        match &self.runtime {
+            Some(runtime) => runtime.relay(request),
+            None => Err(TraitError::new(
+                ErrorCode::Unavailable,
+                "backend vm is not running",
+            )),
+        }
+    }
+
     /// EOF を送って子の終了を待つ。結果の写し方は `stop_outcome`。終了状況と操作統計をログへ出す。
     ///
     /// - エラー: 終了待ち・回収の失敗（非 0 の終了を含む）は core の写像のまま、kill での終了は `Internal`
@@ -314,6 +325,12 @@ mod tests {
         let mut vm = PluginVm::new(Path::new("/nonexistent-fandhe-vm-keeper"));
         assert_eq!(
             vm.check().expect_err("not started").code(),
+            ErrorCode::Unavailable
+        );
+        assert_eq!(
+            vm.relay(RuntimeRequest::Ping)
+                .expect_err("not started")
+                .code(),
             ErrorCode::Unavailable
         );
         assert_eq!(

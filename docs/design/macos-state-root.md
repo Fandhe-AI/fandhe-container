@@ -69,7 +69,7 @@ OCI-5 (4) の字面ではホストの既定は不要だが、上の呼び出し�
 - `resolve` の macOS 分の実装（`cfg(target_os = "macos")` を core 内に局所化。CLI-1）
 - #2373 の ACL 検査との整合（所有者・モード・拡張 ACL の検査を #2247 の配下で揃える）
 - 試験: パスの解決は純粋関数に切り出して 3 OS で試験できる形にし、ビヘイビア ID を名前に入れる
-- macOS の実行時確認: PR の CI は ubuntu のみのため `gh workflow run ci.yml --ref <branch>` で 3 OS を回す
+- macOS の実行時確認: PR の CI は ubuntu のみのため `gh workflow run ci.yml --ref <branch> -f legs=all` で 3 OS を回す（macOS だけなら `-f legs=ubuntu+macos`）
 - `state_store.rs` の doc と本書の更新
 
 ## 7. 実機で未確認の事項

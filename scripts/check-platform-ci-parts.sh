@@ -18,7 +18,8 @@
 #   4. ワークフローの matrix に書いた部分名（`"part": "<名>"`）がすべて既知の部分名で、all 以外の既知の
 #      部分名がすべて 1 回以上現れる（部分の leg が matrix から抜けて、その部分のステップが黙って
 #      どの leg でも実行されなくなることを防ぐ）
-#   5. platform-ci の matrix の include の式に書いたイベントごとの JSON（単一引用符の文字列。3 つちょうど）を 1 つずつ読み、
+#   5. platform-ci の matrix の include の式に書いたイベントごとの JSON（単一引用符の文字列。workflow_dispatch の分岐
+#      〔入力 legs の選択肢ごと〕の数 + pull_request の 1 つ + push の 1 つちょうど）を 1 つずつ読み、
 #      それぞれの ubuntu-latest の部分の集合が「all だけ」か「all 以外の 4 部分ちょうど」であること。部分名の出現を
 #      ファイル全体で数えるだけでは、あるイベント（例: pull_request）の JSON から部分が抜けても、別のイベントの
 #      JSON に同じ名前があるため見逃す。JSON が読めないときも失敗にする（jq が必要）
@@ -169,9 +170,16 @@ else
   done <<EOT
 ${literals}
 EOT
-  # イベントは workflow_dispatch・pull_request・それ以外（push）の 3 つ。リテラルの欠落や抽出の途中切れを検出する
-  if [ "${n}" -ne 3 ]; then
-    fail "platform-ci matrix include has ${n} JSON literal(s), want 3 (workflow_dispatch, pull_request, push)"
+  # イベントは workflow_dispatch・pull_request・それ以外（push）。workflow_dispatch は入力 legs の選択肢ごとに分岐を
+  # 持つ（2026-12-09）ため、式の中の `github.event_name == 'workflow_dispatch'` の数だけリテラルがあるとする。
+  # リテラルの欠落や抽出の途中切れを検出する
+  n_dispatch="$(printf '%s' "${block}" | grep -o "github.event_name == 'workflow_dispatch'" | wc -l | tr -d ' ')"
+  if [ "${n_dispatch}" -lt 1 ]; then
+    fail "platform-ci matrix include has no workflow_dispatch branch"
+  fi
+  want_n=$((n_dispatch + 2))
+  if [ "${n}" -ne "${want_n}" ]; then
+    fail "platform-ci matrix include has ${n} JSON literal(s), want ${want_n} (workflow_dispatch x${n_dispatch}, pull_request, push)"
   fi
 fi
 

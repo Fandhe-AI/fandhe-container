@@ -68,5 +68,5 @@
 
 ## 残余
 
-- 3 OS の CI（`workflow_dispatch` の `repeat-package`・`repeat-test`・`repeat-count`）での 300 回は、マージ前に別途実行する。
+- 3 OS の CI（`workflow_dispatch` の `legs=all`・`repeat-package`・`repeat-test`・`repeat-count`）での 300 回は、マージ前に別途実行する。
 - SIGSYS で死ぬ他の試験の同種の待ちは #2629 で追う。

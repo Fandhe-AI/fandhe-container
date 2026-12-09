@@ -62,6 +62,18 @@ sed 's/\[{"os":"ubuntu-latest","part":"all"},/[{"os":"ubuntu-latest","part":"all
 awk '/github.event_name == .pull_request./ { skip = 3 } skip > 0 { skip--; next } { print }' "${work}/ok.yml" >"${work}/nopr.yml"
 # JSON として読めない文字列リテラル
 sed 's/{"os":"macos-latest","part":"all"}\]'"'"')/{"os":"macos-latest","part":"all"}'"'"')/' "${work}/ok.yml" >"${work}/badjson.yml"
+# workflow_dispatch を入力 legs の選択肢ごとに分岐させた形（2026-12-09）。分岐ごとのリテラルを数える
+cat >"${work}/legs-head.txt" <<'EOT'
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.legs == 'ubuntu'
+          && '[{"os":"ubuntu-latest","part":"all"}]'
+          || github.event_name == 'workflow_dispatch'
+EOT
+awk -v f="${work}/legs-head.txt" '/fromJSON\(github.event_name == .workflow_dispatch./ {
+    while ((getline l < f) > 0) print l
+    next
+  } { print }' "${work}/ok.yml" >"${work}/legs.yml"
+# 上の legs の分岐のリテラルだけを消す（分岐の数よりリテラルが 1 つ少ない）
+grep -vxF '          && '"'"'[{"os":"ubuntu-latest","part":"all"}]'"'"'' "${work}/legs.yml" >"${work}/legs-nolit.yml"
 # コメントにだけ書かれたフラグは参照に数えない
 { grep -v 'PART_CARGO_TEST' "${work}/ok.yml"; echo '      # env.PART_CARGO_TEST == true'; } >"${work}/commentonly.yml"
 
@@ -115,6 +127,8 @@ expect 1 "one event's matrix lacks a part" "${work}/noleg-pr.yml" all true true 
 expect 1 "matrix mixes all and a split part" "${work}/mixed.yml" all true true true true \
   "matrix include literal #1: ubuntu-latest parts are 'all,checks'"
 expect 1 "matrix lacks one event's literal" "${work}/nopr.yml" all true true true true "has 2 JSON literal(s), want 3"
+expect 0 "dispatch branches per legs choice" "${work}/legs.yml" all true true true true
+expect 1 "dispatch branch lacks its literal" "${work}/legs-nolit.yml" all true true true true "has 3 JSON literal(s), want 4"
 expect 1 "matrix literal is not valid JSON" "${work}/badjson.yml" all true true true true "matrix include literal #3 is not valid JSON"
 expect 1 "flag referenced only in a comment" "${work}/commentonly.yml" all true true true true "no step in the workflow references env.PART_CARGO_TEST"
 expect 1 "workflow not found" "${work}/missing.yml" all true true true true "workflow not found"

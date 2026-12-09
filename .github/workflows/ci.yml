@@ -19,8 +19,10 @@ name: CI
 # push（main）では platform-ci に macOS・Windows・arm64 の Linux が、rust-ci に arm64 の Linux が加わって
 # 25 件（platform-ci (macos-latest)・platform-ci (windows-latest)・platform-ci (ubuntu-24.04-arm) の 3 件と
 # rust-ci (ubuntu-24.04-arm) / * の 5 件が加わる。arm64 は #4771 の決定・#4807、rust-ci の arm64 は
-# ci.md「arm64 の `--all-features` の分離」）。workflow_dispatch では platform-ci は分けない 4 件（3 OS と
-# arm64 の Linux）で 22 件。
+# ci.md「arm64 の `--all-features` の分離」）。workflow_dispatch では入力 legs（既定 ubuntu）で選んだ OS だけを回す
+# （2026-12-09 のオーナー判断。手動実行で全 OS を毎回回さない。ci.md「3 OS CI」）。platform-ci は分けない 1〜4 件
+# （x86_64 の ubuntu は常に含む）、rust-ci は arm64 の Linux を選んだときだけ 2 要素で、legs=ubuntu は 14 件、
+# legs=ubuntu+macos・ubuntu+windows は 15 件、legs=ubuntu+arm は 20 件、legs=all は 22 件。
 # 2026-10-10 に macOS ランナーの同時実行枠（1 枠程度）待ちで全 PR の CI が詰まったため、
 # オーナー承認のもとで 3 OS のジョブを 2 段階で再構成した。
 # - 1 段階目（#1724）: rust-ci は ubuntu のみ・rust-ci-default-features と integration-test は
@@ -28,8 +30,9 @@ name: CI
 #   （rust-ci (<os>) / * 15 件・rust-ci-default-features (<os>) 3 件・integration-test (<os>) 3 件を含む）
 # - 2 段階目: pull_request では macOS・Windows のネイティブランナーを使わない（platform-ci は
 #   ubuntu のみ）。代わりに cross-target-check（旧 aarch64-linux-check を拡張）が Linux 上で
-#   macOS・Windows 向けの型検査を行う。macOS・Windows のネイティブ実行は main への push と
-#   workflow_dispatch（release 前の 3 OS 確認を含む）で行う（ci.md「3 OS CI」）
+#   macOS・Windows 向けの型検査を行う。macOS・Windows のネイティブ実行は main への push と、
+#   workflow_dispatch で legs に macOS・Windows を含む値を選んだとき（release 前の 3 OS 確認は legs=all）に行う
+#   （ci.md「3 OS CI」）
 # 差し替えの ruleset 更新は main セッションが行う（下の ci-complete ジョブのコメント参照）。
 # ruleset に登録するのは PR で生成される 17 件で、push（main）だけで生成される
 # platform-ci (macos-latest|windows-latest|ubuntu-24.04-arm) と rust-ci (ubuntu-24.04-arm) / * は登録しない
@@ -59,8 +62,9 @@ on:
           ハングを注入し、止まり方を実証する（#1688・REPAIR-5）。step-timeout = スクリプトの期限を
           実質無効にしてステップの timeout-minutes だけで止まるかを見る / script-deadline =
           スクリプトの期限（150 秒）で止まることを見る。どちらもプローブ step は必ず失敗で終わる
-          （期待どおり止まった証拠は job の時刻とログ）。PR ブランチへ --ref で dispatch すれば 3 OS で回り、
-          concurrency group が PR 自身の CI と衝突しない。PR・push では存在しない（none 相当）
+          （期待どおり止まった証拠は job の時刻とログ）。PR ブランチへ --ref で dispatch すれば legs で選んだ OS で回り
+          （Windows で見るなら legs=ubuntu+windows か all）、concurrency group が PR 自身の CI と衝突しない。
+          PR・push では存在しない（none 相当）
         type: choice
         options:
           - none
@@ -76,7 +80,7 @@ on:
           helper = scripts/run-in-user-scope.sh（期限 60 秒）で期限内に deadline_exceeded で失敗することの実証 /
           helper-noscope = scripts/run-with-deadline.sh（scope を作らない版・#3505。期限 60 秒）の同じ実証。
           どのプローブ step も必ず失敗で終わる（結果の証拠は job の時刻とログ）。ref ごとに dispatch する。
-          プローブのステップは Linux の leg だけで実行する（macOS・Windows の leg は通常どおり 3 OS で回る・#3556）。
+          プローブのステップは Linux の leg だけで実行する（legs で選んだ macOS・Windows の leg は通常どおり回る・#3556）。
           PR・push では存在しない（none 相当）
         type: choice
         options:
@@ -138,13 +142,14 @@ on:
       repeat-linux-only:
         description: >-
           true にすると繰り返しのステップを Linux だけで実行する（非 Linux で not applicable になる
-          試験用。既定 false は 3 OS）
+          試験用。既定 false は repeat-os の OS）
         type: boolean
         default: false
       repeat-os:
         description: >-
-          繰り返しのステップを回す OS（既定 all は 3 OS）。cfg で Windows が対象外の試験は Windows 以外を選ぶ
-          （0 件実行で赤になるため。REPAIR-12・PLUG-12・#2768）。PR・push では存在しない
+          繰り返しのステップを回す OS（既定 all は 3 OS で、legs=all のときだけ受ける。ほかの legs では
+          ubuntu-latest か、legs で選んだ OS を指定する）。legs で選んでいない OS を指すと整合確認のステップが失敗にする。cfg で Windows が対象外の試験は
+          Windows 以外を選ぶ（0 件実行で赤になるため。REPAIR-12・PLUG-12・#2768）。PR・push では存在しない
         type: choice
         options:
           - all
@@ -162,7 +167,7 @@ on:
         description: >-
           true にすると repeat-test-bin を委譲スコープ（systemd-run --user --scope -p Delegate=yes）の中で直接
           実行する（Linux 限定。cargo を cgroup に入れると失敗する production_launcher 等用。#2886）。繰り返しのステップは
-          Linux の leg だけで実行し、macOS・Windows の leg は通常どおり 3 OS で回る（#3571）
+          Linux の leg だけで実行し、legs で選んだ macOS・Windows の leg は通常どおり回る（#3571）
         type: boolean
         default: false
       repeat-env:
@@ -199,6 +204,22 @@ on:
         description: 繰り返し回数（1〜1000）
         type: string
         default: '300'
+      legs:
+        description: >-
+          回す OS（2026-12-09 のオーナー判断。手動実行で全 OS を毎回回さない）。x86_64 の ubuntu は常に含む
+          （繰り返し入力の整合確認・scope-hang-probe・委譲スコープの繰り返しは x86_64 の ubuntu の leg だけにあるため）。
+          ubuntu = x86_64 の ubuntu だけ / ubuntu+arm = arm64 の Linux も（rust-ci の arm64 の要素も回る）/
+          ubuntu+macos・ubuntu+windows = その OS も / all = 3 OS と arm64 の Linux（release 前の 3 OS 確認はこれ）。
+          repeat-os との違い: legs は matrix の leg（ジョブと check-run）を選び、repeat-os は選んだ leg のうち
+          繰り返しのステップを回す OS を選ぶ（leg は減らない）。PR・push では存在しない（PR は ubuntu、push は全 OS）
+        type: choice
+        options:
+          - ubuntu
+          - ubuntu+arm
+          - ubuntu+macos
+          - ubuntu+windows
+          - all
+        default: ubuntu
   pull_request:
   push:
     branches: [main]
@@ -241,10 +262,10 @@ jobs:
   # `lint-docs / lint-docs-complete`（fail-closed。各 lint ジョブは boolean input の
   # if: を持つ条件付きジョブとして明示リストで skipped を判定する）で単一の result に
   # まとめられているため、本 workflow からは `needs.lint-docs.result` を信頼できる
-  # 単一値として扱える。rust-ci（pull_request では ubuntu 1 要素、push（main）・workflow_dispatch では
-  # arm64 の Linux を足した 2 要素の matrix）・platform-ci（pull_request では
+  # 単一値として扱える。rust-ci（pull_request では ubuntu 1 要素、push（main）では arm64 の Linux を足した
+  # 2 要素、workflow_dispatch では入力 legs で arm64 を選んだときだけ 2 要素の matrix）・platform-ci（pull_request では
   # x86_64 の ubuntu を 4 つの部分に分けた 4 要素、push（main）ではそれに macOS・Windows・arm64 の Linux を
-  # 足した 7 要素、workflow_dispatch では 3 OS と arm64 の Linux の 4 要素の matrix）は
+  # 足した 7 要素、workflow_dispatch では入力 legs で選んだ OS の 1〜4 要素の matrix）は
   # matrix の値ごとに別名のチェックが生成される。本 workflow 内の集約ジョブ
   # `ci-complete`（下部）は lint-docs・rust-ci・platform-ci・
   # bench-regression・cross-target-check の結果をまとめて fail-closed 判定する
@@ -289,7 +310,8 @@ jobs:
   # matrix を ubuntu 1 要素で残すのは、check-run 名を `rust-ci (ubuntu-latest) / ...` のまま
   # 保ち、ruleset（必須チェック）の差し替えを macOS・Windows 分の削除だけに留めるため。
   #
-  # main への push と workflow_dispatch では arm64 の Linux（ubuntu-24.04-arm）の要素を足す
+  # main への push と、workflow_dispatch で入力 legs に arm64 を選んだとき（ubuntu+arm・all）は arm64 の Linux
+  # （ubuntu-24.04-arm）の要素を足す
   # （ci.md「arm64 の `--all-features` の分離」）。arm64 の `--all-features` の clippy / test を platform-ci (ubuntu-24.04-arm) の
   # 直列のステップから外し、並列のジョブにして main の CI の最長を縮めるため。PR の matrix は ubuntu-latest の
   # 1 要素のまま（PR の check-run と必須チェックは変わらない）。arm64 の fmt・deny は x86_64 と重複するが、reusable に
@@ -312,10 +334,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # pull_request は 1 要素の matrix（check-run 名の `(ubuntu-latest)` を保つため）。push（main）・
-        # workflow_dispatch は arm64 の Linux を足す（上記コメント参照）
+        # pull_request は 1 要素の matrix（check-run 名の `(ubuntu-latest)` を保つため）。push（main）は arm64 の
+        # Linux を足す（上記コメント参照）。workflow_dispatch は入力 legs が arm64 を含まない値（ubuntu・ubuntu+macos・
+        # ubuntu+windows）のとき 1 要素、それ以外（ubuntu+arm・all）は 2 要素。入力値は式へ文字列として埋め込まず、
+        # 値の比較でリテラルの JSON を選ぶ。choice の外の値は arm64 を含む側（狭めない側）へ倒れる
         os: >-
           ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-latest"]'
+          || github.event_name == 'workflow_dispatch'
+          && (inputs.legs == 'ubuntu' || inputs.legs == 'ubuntu+macos' || inputs.legs == 'ubuntu+windows')
           && '["ubuntu-latest"]'
           || '["ubuntu-latest", "ubuntu-24.04-arm"]') }}
     uses: Fandhe-AI/actions/.github/workflows/rust-base-ci.yml@latest
@@ -366,9 +393,12 @@ jobs:
   # - pull_request: ubuntu-latest のみ（macOS・Windows のネイティブランナーを使わない）。
   #   macOS・Windows 向けのコンパイル・lint の誤りは cross-target-check（Linux 上の型検査）で
   #   PR ごとに検出する
-  # - push（main）・workflow_dispatch: ubuntu・macos・windows の 3 OS（従来どおり全ステップ。
+  # - push（main）: ubuntu・macos・windows の 3 OS（従来どおり全ステップ。
   #   macOS・Windows の `--all-features` の clippy / test を含む）と、arm64 の Linux（ubuntu-24.04-arm。
-  #   #4771 の決定・#4807）。release 前の 3 OS 確認は workflow_dispatch で本 workflow を実行して行う
+  #   #4771 の決定・#4807）
+  # - workflow_dispatch: 入力 legs（既定 ubuntu）で選んだ OS。x86_64 の ubuntu は常に含み、ubuntu+arm・ubuntu+macos・
+  #   ubuntu+windows はその OS を、all は push（main）と同じ 3 OS と arm64 の Linux を足す（2026-12-09 のオーナー判断。
+  #   手動実行で全 OS を毎回回さない）。release 前の 3 OS 確認は legs=all の workflow_dispatch で本 workflow を実行して行う
   # - arm64 の Linux の leg は、ubuntu の leg と同じステップ（既定 feature の lint・test・doc、
   #   タイムアウトつきの結合試験、スクリプトの自己テスト、AppArmor の緩和以降の
   #   実機前提の `--ignored` のステップ。条件は `runner.os == 'Linux'`。#4892）を回し、aarch64 の
@@ -394,7 +424,7 @@ jobs:
   # check-run 名は pull_request では `platform-ci (ubuntu-latest)` と、x86_64 の ubuntu を分けた
   # `platform-ci (ubuntu-latest, cargo-test)`・`(ubuntu-latest, integration)`・`(ubuntu-latest, real-machine)`
   # の 4 件（2026-12-01。ci.md「x86_64 の ubuntu の leg の分割」）、push（main）ではそれに `platform-ci (<os>)` の
-  # 3 件を足した 7 件、workflow_dispatch では `platform-ci (<os>)` の 4 件。ruleset へは PR で出る 4 件だけを
+  # 3 件を足した 7 件、workflow_dispatch では入力 legs で選んだ `platform-ci (<os>)` の 1〜4 件。ruleset へは PR で出る 4 件だけを
   # 登録する（増えた 3 件は main の run で一度成功してから。登録は main セッションが行う）。
   #
   # 実行順: 既定 feature のステップ（旧 rust-ci-default-features）→ macOS・Windows の
@@ -525,7 +555,9 @@ jobs:
   # `set -euo pipefail` をそのまま使えるよう defaults.run.shell を明示する。
   #
   # 以下のステップのコメント・ステップ名にある「3 OS」「ubuntu・macos・windows」は、
-  # push（main）・workflow_dispatch での実行を指す（pull_request では ubuntu のみ）。
+  # push（main）と、workflow_dispatch で入力 legs に選んだ OS での実行を指す（pull_request では ubuntu のみ。
+  # dispatch の既定 legs=ubuntu では x86_64 の ubuntu だけ）。「main・dispatch の arm64 の leg」なども同じで、
+  # dispatch では legs でその OS を選んだときだけ回る。
   platform-ci:
     # check-run 名は matrix の name で決める（ci.md「x86_64 の ubuntu の leg の分割」）。name を省くと GitHub が
     # matrix の全部の値を名前に付けるため、従来の `platform-ci (<os>)` を保てない
@@ -533,7 +565,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # pull_request では ubuntu のみ、push（main）・workflow_dispatch では 3 OS と arm64 の Linux（上記コメント参照）。
+        # pull_request では ubuntu のみ、push（main）では 3 OS と arm64 の Linux、workflow_dispatch では入力 legs で
+        # 選んだ OS（x86_64 の ubuntu は常に含む。上記コメント参照）。dispatch の JSON は legs の選択肢ごとのリテラルで、
+        # 入力値を式へ文字列として埋め込まない。choice の外の値は all と同じ 4 要素（狭めない側）へ倒れる。
         # pull_request と push（main）では、PR のクリティカルパスを縮めるため x86_64 の ubuntu を 4 つの部分（part）に
         # 分ける（ci.md「x86_64 の ubuntu の leg の分割」。利用者の決定 2026-12-01）。部分 checks は従来の名前
         # `platform-ci (ubuntu-latest)` を保ち、ほかは `platform-ci (ubuntu-latest, <部分名>)`。各ステップは下の env の
@@ -542,9 +576,20 @@ jobs:
         # 部分 all の 1 本で全ステップを実行する（ハングプローブ・繰り返しの入力とジョブ上限の式は分けない 1 本の前提）。
         # 部分名とフラグの整合は先頭の「platform-ci の部分の指定の検証」が fail-closed に確かめる。
         # `&&` / `||` の三項相当は各分岐とも空でない文字列リテラルのため取り違えない。
-        # github.event_name は GitHub が設定する値で、利用者の入力を含まない
+        # github.event_name は GitHub が設定する値で、利用者の入力を含まない。inputs.legs は値の比較にだけ使う
         include: >-
-          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.legs == 'ubuntu'
+          && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"}]'
+          || github.event_name == 'workflow_dispatch' && inputs.legs == 'ubuntu+arm'
+          && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"},
+          {"os": "ubuntu-24.04-arm", "part": "all", "name": "platform-ci (ubuntu-24.04-arm)"}]'
+          || github.event_name == 'workflow_dispatch' && inputs.legs == 'ubuntu+macos'
+          && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"},
+          {"os": "macos-latest", "part": "all", "name": "platform-ci (macos-latest)"}]'
+          || github.event_name == 'workflow_dispatch' && inputs.legs == 'ubuntu+windows'
+          && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"},
+          {"os": "windows-latest", "part": "all", "name": "platform-ci (windows-latest)"}]'
+          || github.event_name == 'workflow_dispatch'
           && '[{"os": "ubuntu-latest", "part": "all", "name": "platform-ci (ubuntu-latest)"},
           {"os": "macos-latest", "part": "all", "name": "platform-ci (macos-latest)"},
           {"os": "windows-latest", "part": "all", "name": "platform-ci (windows-latest)"},
@@ -739,6 +784,9 @@ jobs:
       # 入力は env 経由で渡し、run 内で式を展開しない（スクリプトインジェクション対策）。既存ジョブのステップ
       # repeat-os で OS を 1 つに選べる（既定 all）。repeat-linux-only=true と Linux 以外の repeat-os の組は
       # どの leg でも何も走らず緑になるため、直前のステップで矛盾を検出して失敗させる（#2768）。
+      # repeat-os が入力 legs で選んでいない OS（macos-latest・windows-latest）を指す組も、その OS の leg が無く
+      # 何も走らず緑になるため失敗にする（2026-12-09。legs は x86_64 の ubuntu を常に含むので ubuntu-latest は常に有効）。
+      # repeat-os=all（3 OS）は legs=all のときだけ受け、ほかの legs では黙って ubuntu だけに狭めず失敗にする。
       - name: 繰り返し入力の整合確認（workflow_dispatch のみ）
         if: >-
           github.event_name == 'workflow_dispatch' &&
@@ -750,6 +798,7 @@ jobs:
         env:
           LINUX_ONLY: ${{ inputs.repeat-linux-only && '1' || '' }}
           REPEAT_OS: ${{ inputs.repeat-os }}
+          LEGS: ${{ inputs.legs }}
           USER_SCOPE: ${{ inputs.repeat-user-scope && '1' || '' }}
           LIB_TEST: ${{ inputs.repeat-test }}
           TEST_BIN_IN: ${{ inputs.repeat-test-bin }}
@@ -773,6 +822,14 @@ jobs:
             echo "::error::repeat-linux-only=true conflicts with repeat-os=${REPEAT_OS} (nothing would run)" >&2
             exit 1
           fi
+          # 入力 legs で選んでいない OS の leg は無い（2026-12-09）。choice の外の値は matrix の式が all へ倒すので同じ扱い
+          case "${REPEAT_OS}:${LEGS}" in
+            ubuntu-latest:* | *:all | macos-latest:ubuntu+macos | windows-latest:ubuntu+windows) ;;
+            *:ubuntu | *:ubuntu+arm | *:ubuntu+macos | *:ubuntu+windows)
+              echo "::error::repeat-os=${REPEAT_OS} is not covered by legs=${LEGS} (nothing would run there)" >&2
+              exit 1
+              ;;
+          esac
           # repeat-user-scope は Linux の結合試験（repeat-test-bin）専用。lib 試験との併用、Linux 以外の OS だけの指定は
           # どの leg でも走らず緑になるため失敗にする（#2886）。
           if [ -n "${USER_SCOPE}" ] && [ -n "${LIB_TEST}" ]; then
@@ -3721,7 +3778,7 @@ jobs:
   #     windows-latest ランナーと同じターゲット
   # check / clippy / doc が中心で、リンクはゲスト向けの aarch64 musl の 3 bin だけ、テスト実行はしないため、
   # 実行時の正しさ（struct のレイアウト・OS の挙動差・BSD / Git Bash のツール差）は保証しない。macOS・Windows の実行時の検証は
-  # push（main）・workflow_dispatch の platform-ci（3 OS ネイティブ）が担い、aarch64 Linux での
+  # push（main）と legs で選んだ workflow_dispatch の platform-ci（3 OS ネイティブ）が担い、aarch64 Linux での
   # 実行時の検証は同じ platform-ci の arm64 の leg（ubuntu-24.04-arm。実機前提のステップを含む。#4807・#4892）が担う
   # （ci.md「3 OS CI」参照）。PR では本ジョブの型検査だけで、aarch64 Linux の実行時の誤りは main で検出する。
   #
@@ -3887,14 +3944,15 @@ jobs:
   # --------------------------------------------------
   # lint-docs・rust-ci・platform-ci・bench-regression・cross-target-check の結果を
   # 集約し、いずれかが失敗・キャンセルされれば本ジョブも failure にする fail-closed ゲート。
-  # rust-ci（pull_request は ubuntu 1 要素、push（main）・workflow_dispatch は arm64 の Linux を足した 2 要素）・
+  # rust-ci（pull_request は ubuntu 1 要素、push（main）は arm64 の Linux を足した 2 要素、workflow_dispatch は
+  # 入力 legs で arm64 を選んだときだけ 2 要素）・
   # platform-ci（pull_request は x86_64 の ubuntu を 4 部分に分けた 4 要素、push（main）はそれに macOS・Windows・
-  # arm64 の Linux を足した 7 要素、workflow_dispatch は 3 OS と arm64 の Linux の 4 要素）は
+  # arm64 の Linux を足した 7 要素、workflow_dispatch は入力 legs で選んだ OS の 1〜4 要素）は
   # matrix ジョブのため、needs 上では OS ごとの結果ではなく
   # 1 つの result に集約される（いずれかの OS が失敗・キャンセルされれば全体が failure /
   # cancelled になる。fail-fast: false でも集約結果には影響しない）。したがって本ジョブは
-  # pull_request では ubuntu の 4 部分の結果だけを、push（main）・workflow_dispatch では 3 OS と arm64 の Linux の
-  # すべての結果を見る（判定ロジックはイベントで分けない）。x86_64 の ubuntu の部分の leg を ruleset に登録する
+  # pull_request では ubuntu の 4 部分の結果だけを、push（main）では 3 OS と arm64 の Linux のすべての結果を、
+  # workflow_dispatch では legs で選んだ OS の結果を見る（判定ロジックはイベントで分けない）。x86_64 の ubuntu の部分の leg を ruleset に登録する
   # までは、本ジョブがそれらを集約する唯一の必須のゲートになる（ci.md「x86_64 の ubuntu の leg の分割」）。
   #
   # ruleset（branch protection）の必須チェックには本ジョブに加え、本 workflow が
@@ -3908,7 +3966,7 @@ jobs:
   # 本 workflow の check-run の内訳は pull_request で 1 + lint-docs 5 + rust-ci (ubuntu-latest) 5 +
   # platform-ci (ubuntu-latest[, <部分名>]) 4 + bench-regression 1 + cross-target-check 1 = 17、push（main）では
   # platform-ci が 7 件（x86_64 の ubuntu の 4 部分と macOS・Windows・arm64 の Linux）、rust-ci が arm64 の Linux の
-  # 5 件を足して 25、workflow_dispatch では platform-ci が 4 件（3 OS と arm64 の Linux）で 22（冒頭コメントと一致させる）。
+  # 5 件を足して 25、workflow_dispatch では入力 legs により 14（ubuntu）〜22（all）（冒頭コメントと一致させる）。
   # 2 段階目の再構成（pull_request で macOS・Windows のネイティブランナーを使わない。オーナー承認）で、
   # ruleset から platform-ci (macos-latest)・platform-ci (windows-latest)・aarch64-linux-check を外し、
   # cross-target-check を足す（差し替えは main セッションが行う）。

@@ -165,6 +165,10 @@ const MSG_MOUNT_TYPE_UNSUPPORTED: &str = "mount type is not supported";
 const MSG_CONFIG_UNREADABLE: &str = "bundle config.json could not be read";
 const MSG_CONFIG_TOO_LARGE: &str = "bundle config.json is too large";
 const MSG_CONFIG_INVALID: &str = "bundle config.json is not valid";
+const MSG_ROOT_WRITABLE: &str = "writable root filesystems are not supported on macOS yet";
+const MSG_ROOT_ABSOLUTE: &str = "absolute root paths are not supported on macOS yet";
+const MSG_ROOT_OUTSIDE: &str = "root path must stay inside the bundle";
+const MSG_CONSOLE_LOG_DIR_FAILED: &str = "console log directory could not be prepared";
 const MSG_STOP_UNSUPPORTED: &str = "only SIGTERM with a 5000 ms grace period is supported";
 /// stop が受ける唯一のシグナル（協調停止は SIGTERM に当たる）。
 const STOP_SIGNAL_SIGTERM: u8 = 15;
@@ -697,7 +701,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
 
     /// VM のシリアルコンソールのログを置くディレクトリを設定する（MAC-1・MAC-4）。
     ///
-    /// ゲストの mount 報告はコンソールで届くため、共有つきの VM に必須。ログは `<dir>/<id>.console.log`。
+    /// ゲストの mount 報告はコンソールで届くため、共有つきの VM に必須。ログは `<dir>/<id>/console.log`
+    /// （ファイル名の長さを ID に依らせない。`<id>` は create が 0700 で作る）。
     /// 既定値は無く、未設定なら create は `FAILED_PRECONDITION` で断り VM を作らない（fail-closed）。
     #[must_use]
     pub fn with_console_log_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -941,8 +946,10 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 MSG_NO_CONSOLE_LOG_DIR,
             ));
         };
-        // RuntimeId は `[A-Za-z0-9._-]` に限り `.`・`..` を拒むため、ファイル名にそのまま使える。
-        let console_log = console_log.join(format!("{}.console.log", id.as_str()));
+        // RuntimeId は `[A-Za-z0-9._-]`・255 バイトまでに限り `.`・`..` を拒むため、1 つのパス成分に使える。
+        // ファイル名を固定にし、世代の接尾辞を足しても NAME_MAX を超えないようにする。
+        let console_dir = console_log.join(id.as_str());
+        let console_log = console_dir.join("console.log");
         // 中継と失敗時の停止の分を先に取り、残りで検証と launch を待つ。
         let tail = self
             .backend
@@ -961,7 +968,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             return Err(launch_timeout());
         }
         // 以降はホストのファイルシステムに触れる。取り消せない呼び出しで要求処理を止めないよう作業スレッドへ
-        // 隔離し、期限を過ぎたら結果を待たない（残った検証は副作用を持たず、結果は捨てられる。REPAIR-5）。
+        // 隔離し、期限を過ぎたら結果を待たない（残った検証の副作用はログ用の空ディレクトリだけ。REPAIR-5）。
         let bundle = PathBuf::from(bundle.as_str());
         #[cfg(test)]
         let bundle = match &self.bundle_root {
@@ -979,6 +986,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             }
             let guest_bundle = guest_path(&shares, &bundle, MSG_BUNDLE_NOT_SHARED)?;
             check_bundle_mounts(&bundle)?;
+            prepare_console_dir(&console_dir)?;
             let spec = build_spec(&kernel, &initrd, shares, &console_log)?;
             Ok::<_, PluginError>((spec, guest_bundle))
         })
@@ -1299,6 +1307,28 @@ fn relay_to_plugin(outcome: Result<ExitStatus, &'static str>) -> Result<(), Plug
     Err(PluginError::new(code, msg))
 }
 
+/// ID ごとのコンソールログのディレクトリを 0700 で作る。既にあれば使う（同じ ID の再 create）。
+///
+/// 種類・symlink・権限は続く `ConsoleLogPath::try_new` が親として確かめる（MAC-1）。
+fn prepare_console_dir(dir: &Path) -> Result<(), PluginError> {
+    #[cfg(unix)]
+    let builder = {
+        let mut b = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(PluginError::new(
+            PluginErrorCode::Internal,
+            MSG_CONSOLE_LOG_DIR_FAILED,
+        )),
+    }
+}
+
 /// 固定の kernel・initrd・cmdline に共有とシリアルコンソールを付けた VM 構成を組み立てて検証する。
 ///
 /// ファイルの実在は `from_parts` が、共有の mount 報告を受ける経路（コンソールと `console=hvc0`）は
@@ -1322,13 +1352,16 @@ fn build_spec(
     Ok(spec)
 }
 
-/// bundle の `config.json` を上限つきで読み、`mounts[]` を分類する（MAC-1・SEC-4）。
+/// bundle の `config.json` を上限つきで読み、`mounts[]` を分類し、`root` を確かめる（MAC-1・SEC-4）。
 ///
 /// - 通す: `type` が `GUEST_PROVIDED_MOUNT_TYPES` のいずれか（ゲストが自分で用意する種類で、ホスト側では共有しない）
 /// - Error `UNIMPLEMENTED`（`bind mounts are not supported on macOS yet`）: `type` が `bind`、または `options` に `bind` / `rbind`
 /// - Error `UNIMPLEMENTED`（`mount type is not supported`）: それ以外の `type`・`type` なし
 /// - 理由: bind のソースをゲスト側のパスへ書き換える経路が未実装（REPAIR-3・MAC-4）。ホストのパスのまま
 ///   中継するとゲストに無いパスを指す。書き換えと受理の試験は共用 VM の最後の本（#2281）で入れる
+/// - `root`: 無ければ `INVALID_ARGUMENT`。`readonly` が true でなければ・`path` が絶対なら `UNIMPLEMENTED`、
+///   `..` を含めば `INVALID_ARGUMENT`。共有ルートは読み取り専用で、書き込み層と `path` の書き換えの方式は
+///   #2281 の最後の本で決める。相対の `path` はゲストで bundle からの相対として共有の中で解決される
 /// - 上限: 大きさ・件数は core の `oci_runtime::config` と同じ値（`CONFIG_MAX_BYTES` ほか）
 /// - 検証エラー（`config.json` の読み取り・分類）は固定文言のみで、パスや type の値を含めない（ERR-1）
 ///
@@ -1358,10 +1391,30 @@ fn check_bundle_mounts(bundle: &Path) -> Result<(), PluginError> {
     }
     let config: BundleConfig =
         serde_json::from_slice(&buf).map_err(|_| invalid(MSG_CONFIG_INVALID))?;
-    match config.mounts.0 {
-        Some(msg) => Err(PluginError::new(PluginErrorCode::Unimplemented, msg)),
-        None => Ok(()),
+    if let Some(msg) = config.mounts.0 {
+        return Err(PluginError::new(PluginErrorCode::Unimplemented, msg));
     }
+    let root = config.root.ok_or_else(|| invalid(MSG_CONFIG_INVALID))?;
+    // OCI の path はゲスト（Linux）のパスのため、ホストの `Path` ではなく `/` 区切りの文字列で見る。
+    if root.path.is_empty() {
+        return Err(invalid(MSG_CONFIG_INVALID));
+    }
+    if root.path.starts_with('/') {
+        return Err(PluginError::new(
+            PluginErrorCode::Unimplemented,
+            MSG_ROOT_ABSOLUTE,
+        ));
+    }
+    if root.path.split('/').any(|c| c == "..") {
+        return Err(invalid(MSG_ROOT_OUTSIDE));
+    }
+    if !root.readonly {
+        return Err(PluginError::new(
+            PluginErrorCode::Unimplemented,
+            MSG_ROOT_WRITABLE,
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1382,6 +1435,16 @@ fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
 struct BundleConfig {
     #[serde(default)]
     mounts: MountsVerdict,
+    #[serde(default)]
+    root: Option<BundleRoot>,
+}
+
+/// `config.json` の `root`。
+#[derive(Deserialize)]
+struct BundleRoot {
+    path: String,
+    #[serde(default)]
+    readonly: bool,
 }
 
 /// `mounts[]` の最初の拒否理由（`None` は全項目を通す）。項目は保持せず、件数を上限で打ち切る。
@@ -1897,7 +1960,11 @@ mod tests {
 
         /// 普通の bundle の `config.json`（ゲスト側が用意する種類だけ・未知の欄つき）。
         const PLAIN: &str = r#"{"ociVersion":"1.2.0","process":{"args":["sh"]},
+            "root":{"path":"rootfs","readonly":true},
             "mounts":[{"destination":"/proc","type":"proc","source":"proc"}]}"#;
+
+        /// 読み取り専用の相対 rootfs を指す `root`（create が通る形）。
+        const ROOT_RO: &str = r#""root":{"path":"rootfs","readonly":true}"#;
 
         /// 試験用のゲストカーネル・initrd・bundle を置いたディレクトリ。
         struct Fixture {
@@ -2270,6 +2337,80 @@ mod tests {
                 )
             );
             assert_eq!(f.0.borrow().launch_calls.len(), 1);
+        }
+
+        /// MAC-1・MAC-4・#2281: コンソールログは `<置き場所>/<id>/console.log` で、255 バイトの ID でも
+        /// ログの名前で断られない。ID のディレクトリは 0700 で作られ、既にあればそれを使う。
+        #[test]
+        fn mac1_mac4_2281_console_log_dir_per_id() {
+            let fx = fixture("longid");
+            let (mut a, f) = adapter(&fx);
+            let id = "a".repeat(fandhe_container_plugin::RUNTIME_ID_MAX_BYTES);
+            create_ok(&mut a, &id, &fx.bundle);
+            assert_eq!(f.0.borrow().launch_calls.len(), 1);
+            let dir = fx.dir.join("console").join(&id);
+            let meta = std::fs::symlink_metadata(&dir).expect("console dir");
+            assert!(meta.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            }
+            // 既にある ID のディレクトリ（前回の create の残り）はそのまま使う。
+            let again = fx.dir.join("console").join("again");
+            std::fs::create_dir(&again).expect("existing dir");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&again, std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod");
+            }
+            create_ok(&mut a, "again", &fx.bundle);
+            assert_eq!(f.0.borrow().launch_calls.len(), 2);
+        }
+
+        /// MAC-4・SEC-1・#2281: `root` は読み取り専用で bundle からの相対だけを受ける。書き込める・絶対は
+        /// `UNIMPLEMENTED`、`..` で外へ出る・無い・空は `INVALID_ARGUMENT` で断り、VM を作らない。
+        #[test]
+        fn mac4_sec1_2281_bundle_root_checked() {
+            let fx = fixture("root");
+            let (mut a, f) = adapter(&fx);
+            let unimpl = |m: &str| (PluginErrorCode::Unimplemented, m.to_string());
+            let inval = |m: &str| (PluginErrorCode::InvalidArgument, m.to_string());
+            let cases = [
+                (r#"{"path":"rootfs"}"#, unimpl(MSG_ROOT_WRITABLE)),
+                (
+                    r#"{"path":"rootfs","readonly":false}"#,
+                    unimpl(MSG_ROOT_WRITABLE),
+                ),
+                (
+                    r#"{"path":"/rootfs","readonly":true}"#,
+                    unimpl(MSG_ROOT_ABSOLUTE),
+                ),
+                (r#"{"path":"..","readonly":true}"#, inval(MSG_ROOT_OUTSIDE)),
+                (
+                    r#"{"path":"rootfs/../../x","readonly":true}"#,
+                    inval(MSG_ROOT_OUTSIDE),
+                ),
+                (r#"{"path":"","readonly":true}"#, inval(MSG_CONFIG_INVALID)),
+                (r#"{"readonly":true}"#, inval(MSG_CONFIG_INVALID)),
+            ];
+            for (i, (root, want)) in cases.iter().enumerate() {
+                let b = bundle_with(&fx.dir, &format!("r{i}"), &format!(r#"{{"root":{root}}}"#));
+                assert_eq!(&err_of(a.handle(create("c", &b, None))), want, "{root}");
+            }
+            let b = bundle_with(&fx.dir, "noroot", r#"{"ociVersion":"1.2.0"}"#);
+            assert_eq!(
+                err_of(a.handle(create("c", &b, None))),
+                inval(MSG_CONFIG_INVALID)
+            );
+            assert!(f.0.borrow().launch_calls.is_empty());
+            let b = bundle_with(
+                &fx.dir,
+                "nested",
+                r#"{"root":{"path":"./a/rootfs","readonly":true}}"#,
+            );
+            create_ok(&mut a, "c", &b);
         }
 
         /// REPAIR-4・MAC-4・#2281: 中継の結果と所要時間は成功・終了コード・シグナル・中継の失敗・予算切れの
@@ -2648,9 +2789,9 @@ mod tests {
                 })
                 .collect();
             let configs = [
-                format!(r#"{{"mounts":[{}]}}"#, all.join(",")),
-                r#"{"mounts":[]}"#.to_string(),
-                r#"{"ociVersion":"1.2.0"}"#.to_string(),
+                format!(r#"{{{ROOT_RO},"mounts":[{}]}}"#, all.join(",")),
+                format!(r#"{{{ROOT_RO},"mounts":[]}}"#),
+                format!(r#"{{{ROOT_RO},"ociVersion":"1.2.0"}}"#),
             ];
             for (i, config) in configs.iter().enumerate() {
                 let b = bundle_with(&fx.dir, &format!("b{i}"), config);
@@ -2799,7 +2940,8 @@ mod tests {
                 .iter()
                 .enumerate()
             {
-                let b = bundle_with(&fx.dir, &format!("at-limit-{i}"), config);
+                let config = config.replacen('{', &format!("{{{ROOT_RO},"), 1);
+                let b = bundle_with(&fx.dir, &format!("at-limit-{i}"), &config);
                 create_ok(&mut a, &format!("ok{i}"), &b);
             }
         }

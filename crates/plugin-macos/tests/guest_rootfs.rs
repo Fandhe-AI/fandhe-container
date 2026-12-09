@@ -93,7 +93,7 @@ fn mac4_plug1_5310_pause_config_json() {
     let v: serde_json::Value = serde_json::from_str(&pause_config_json("rootfs")).expect("json");
     let want = serde_json::json!({
         "ociVersion": "1.2.0",
-        "root": {"path": "rootfs"},
+        "root": {"path": "rootfs", "readonly": true},
         "process": {"user": {"uid": 0, "gid": 0}, "args": ["/pause"], "cwd": "/"},
         "mounts": [
             {"destination": "/proc", "type": "proc", "source": "proc"},

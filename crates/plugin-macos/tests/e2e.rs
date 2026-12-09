@@ -136,7 +136,7 @@ struct Record {
     stopping_stop: bool,
     /// 設定されていれば `stop_timeout` がこれを返す（既定 100 ms）。
     stop_timeout: Option<Duration>,
-    /// 中継した argv（UTF-8 として連結。空白区切り）。
+    /// 中継した argv（UTF-8 として空白区切りで連結）。
     relays: Vec<String>,
 }
 

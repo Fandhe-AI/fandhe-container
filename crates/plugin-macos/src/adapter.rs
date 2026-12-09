@@ -1179,7 +1179,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
 
     /// シグナルをゲストへ中継する（MAC-4）。`stop_intent` なら `stop --signal`、それ以外は `kill`。
     ///
-    /// - 応答・失敗の扱いは [`Self::stop`] と同じ（VM・登録を変えない）
+    /// - 応答: ホストの登録の状態の Status。ゲストでの停止は待たない（core は State で確かめる）
+    /// - 失敗: VM と登録を変えない。kill は VM に触れないので、期限切れ・切断の後もホストとゲストはずれない
     /// - `AllProcesses` は中継の前に `UNIMPLEMENTED`（ゲスト内 CLI に全プロセス宛ての kill が無い）
     fn kill(&mut self, body: KillBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
         if body.target == RuntimeKillTarget::AllProcesses {
@@ -3178,13 +3179,12 @@ mod tests {
                 c.relayed[1..],
                 [
                     guest(&["stop", "--signal", "9", "--", "a"]),
-                    c.relayed[2].clone(),
+                    guest(&["--guest-cgroup", "start", "--", "a"]),
                     guest(&["kill", "--", "a", "2"]),
                     guest(&["stop", "--signal", "15", "--", "a"]),
                     guest(&["state", "--", "a"]),
                 ]
             );
-            assert_eq!(c.relayed[2][2], "--guest-cgroup");
             assert!(c.stopped.is_empty());
         }
 
@@ -3222,7 +3222,7 @@ mod tests {
         }
 
         /// MAC-4・#2281: 全プロセス宛ての kill は中継の前に `UNIMPLEMENTED`。未登録の stop・kill・delete・state は
-        /// 中継の前に `NOT_FOUND`。
+        /// 中継の前に `NOT_FOUND`。停止未確認の登録は中継の前に `FAILED_PRECONDITION`。
         #[test]
         fn mac4_2281_refusals_before_relay() {
             let fx = fixture("refuse");
@@ -3248,12 +3248,30 @@ mod tests {
                     (PluginErrorCode::NotFound, "container not found".to_string())
                 );
             }
+            f.0.borrow_mut().fail_launch = true;
+            err_of(a.handle(create("b", &fx.bundle, None)));
+            for req in [
+                stop("b"),
+                kill("b", 9, RuntimeKillTarget::Init, false),
+                delete("b", false),
+                delete("b", true),
+                state("b"),
+            ] {
+                assert_eq!(
+                    err_of(a.handle(req)),
+                    (
+                        PluginErrorCode::FailedPrecondition,
+                        "previous launch failed and VM shutdown is unconfirmed".to_string()
+                    )
+                );
+            }
             assert_eq!(f.0.borrow().relayed.len(), before);
             assert!(f.0.borrow().stopped.is_empty());
         }
 
         /// MAC-4・REPAIR-3・#2281: stop・kill・state・delete の中継の失敗は VM を止めず登録を残す（終了コードからは
-        /// 未実行と言えない）。後の force の delete は中継せずに VM を止めて登録を外す。
+        /// 未実行と言えない。delete の `NOT_FOUND` は収束の別試験）。後の state は同じ登録へ中継でき、force の
+        /// delete は中継せずに VM を止めて登録を外す。
         #[test]
         fn mac4_repair3_2281_relay_failure_keeps_vm_and_entry() {
             let fx = fixture("relay-fail");
@@ -3262,23 +3280,32 @@ mod tests {
             ok(&mut a, start("a"));
             let cases = [
                 (Ok(ExitStatus::Code(2)), PluginErrorCode::InvalidArgument),
+                (Ok(ExitStatus::Code(3)), PluginErrorCode::NotFound),
                 (Err("timeout"), PluginErrorCode::Timeout),
                 (Err("closed"), PluginErrorCode::Unavailable),
                 (Err("rejected-spawn"), PluginErrorCode::Unavailable),
                 (Ok(ExitStatus::Signal(9)), PluginErrorCode::Internal),
             ];
             for (reply, code) in cases {
-                for req in [
+                let mut reqs = vec![
                     stop("a"),
                     kill("a", 9, RuntimeKillTarget::Init, false),
                     state("a"),
-                    delete("a", false),
-                ] {
+                ];
+                if code != PluginErrorCode::NotFound {
+                    reqs.push(delete("a", false));
+                }
+                for req in reqs {
                     f.0.borrow_mut().relay_replies.push_back(reply);
                     assert_eq!(err_of(a.handle(req.clone())).0, code, "{reply:?} {req:?}");
                 }
             }
             assert!(f.0.borrow().stopped.is_empty());
+            f.0.borrow_mut().relay_stdout = br#"{"status":"running"}"#.to_vec();
+            assert_eq!(
+                a.handle(state("a")).expect("state"),
+                st("a", RuntimeState::Running, 1)
+            );
             let relayed = f.0.borrow().relayed.len();
             assert_eq!(
                 a.handle(delete("a", true)).expect("delete"),

@@ -33,8 +33,8 @@ jobs:
           ${{ fromJSON(github.event_name == 'workflow_dispatch'
           && '[{"os":"ubuntu-latest","part":"all"},{"os":"macos-latest","part":"all"}]'
           || github.event_name == 'pull_request'
-          && '[{"os":"ubuntu-latest","part":"checks"},{"os":"ubuntu-latest","part": "cargo-test"},
-          {"os":"ubuntu-latest","part":"integration"},{"os":"ubuntu-latest","part":"real-machine"}]'
+          && '[{"os":"ubuntu-latest","part":"checks"},
+          {"os":"ubuntu-latest","part":"integration"},{"os":"ubuntu-latest","part": "real-machine"}]'
           || '[{"os":"ubuntu-latest","part":"checks"},{"os":"ubuntu-latest","part":"cargo-test"},
           {"os":"ubuntu-latest","part":"integration"},{"os":"ubuntu-latest","part":"real-machine"},
           {"os":"macos-latest","part":"all"}]') }}
@@ -52,9 +52,12 @@ grep -v 'PART_CARGO_TEST' "${work}/ok.yml" >"${work}/unused.yml"
 sed 's/"part":"integration"/"part":"integ"/' "${work}/ok.yml" >"${work}/badpart.yml"
 grep -v '"part"' "${work}/ok.yml" | grep -v '{"os"' >"${work}/nopart.yml"
 # 全部のイベントの JSON から real-machine を外す（名前がファイルのどこにも無い）
-sed 's/{"os":"ubuntu-latest","part":"real-machine"}[],]//' "${work}/ok.yml" >"${work}/noleg.yml"
-# pull_request の JSON だけから cargo-test を外す（push の JSON には名前が残る）
-sed 's/{"os":"ubuntu-latest","part": "cargo-test"},//' "${work}/ok.yml" >"${work}/noleg-pr.yml"
+sed 's/{"os":"ubuntu-latest","part": *"real-machine"}[],]//' "${work}/ok.yml" >"${work}/noleg.yml"
+# pull_request の JSON だけから real-machine を外す（push の JSON には名前が残る）
+sed 's/,{"os":"ubuntu-latest","part": "real-machine"}//' "${work}/ok.yml" >"${work}/noleg-pr.yml"
+# pull_request の JSON に cargo-test を戻す（2026-12-09 から PR では回さない）
+sed 's/{"os":"ubuntu-latest","part":"checks"},$/{"os":"ubuntu-latest","part":"checks"},{"os":"ubuntu-latest","part":"cargo-test"},/' \
+  "${work}/ok.yml" >"${work}/pr-cargo-test.yml"
 # dispatch の JSON の ubuntu を all と checks の混在にする
 sed 's/\[{"os":"ubuntu-latest","part":"all"},/[{"os":"ubuntu-latest","part":"all"},{"os":"ubuntu-latest","part":"checks"},/' \
   "${work}/ok.yml" >"${work}/mixed.yml"
@@ -125,7 +128,9 @@ expect 1 "workflow matrix has an unknown part" "${work}/badpart.yml" all true tr
 expect 1 "workflow without matrix parts" "${work}/nopart.yml" all true true true true "no matrix part"
 expect 1 "workflow matrix lacks a part's leg" "${work}/noleg.yml" all true true true true "workflow matrix lacks part 'real-machine'"
 expect 1 "one event's matrix lacks a part" "${work}/noleg-pr.yml" all true true true true \
-  "matrix include literal #2: ubuntu-latest parts are 'checks,integration,real-machine'"
+  "matrix include literal #2 (pull_request): ubuntu-latest parts are 'checks,integration'"
+expect 1 "pull_request matrix runs cargo-test" "${work}/pr-cargo-test.yml" all true true true true \
+  "matrix include literal #2 (pull_request): ubuntu-latest parts are 'cargo-test,checks,integration,real-machine'"
 expect 1 "matrix mixes all and a split part" "${work}/mixed.yml" all true true true true \
   "matrix include literal #1: ubuntu-latest parts are 'all,checks'"
 expect 1 "matrix lacks one event's literal" "${work}/nopr.yml" all true true true true "has 2 JSON literal(s), want 3"

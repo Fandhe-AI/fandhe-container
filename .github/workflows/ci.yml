@@ -11,13 +11,16 @@ name: CI
 # ci.yml から取り込み済み。
 # ruleset（branch protection）の必須チェックには、implement-issue-tree の自動マージ前
 # ゲート（G0。PR 上の全 check-run context が必須チェックに含まれることを要求する）に
-# 適合させるため、本 workflow が pull_request で生成する check-run 17 件（ci-complete・
+# 適合させるため、本 workflow が pull_request で生成する check-run 16 件（ci-complete・
 # lint-docs / * 5 件・rust-ci (ubuntu-latest) / * 5 件・platform-ci (ubuntu-latest) と
-# platform-ci (ubuntu-latest, cargo-test|integration|real-machine) の 4 件・bench-regression 1 件・
+# platform-ci (ubuntu-latest, integration|real-machine) の 3 件・bench-regression 1 件・
 # cross-target-check 1 件）をすべて個別に登録する（2026-12-01 に x86_64 の ubuntu を 4 部分に分けた。
-# 増えた 3 件は main の run で一度成功してから登録する。ci.md「x86_64 の ubuntu の leg の分割」）。
-# push（main）では platform-ci に macOS・Windows・arm64 の Linux が、rust-ci に arm64 の Linux が加わって
-# 25 件（platform-ci (macos-latest)・platform-ci (windows-latest)・platform-ci (ubuntu-24.04-arm) の 3 件と
+# ci.md「x86_64 の ubuntu の leg の分割」）。部分 cargo-test（既定 feature の cargo test --workspace）は
+# 2026-12-09 のオーナー判断で main への push と workflow_dispatch だけで回し、pull_request の matrix に置かない
+# （PR の `--all-features` の test は rust-ci が回す。ci.md「x86_64 の ubuntu の leg の分割」）。
+# push（main）では platform-ci に cargo-test と macOS・Windows・arm64 の Linux が、rust-ci に arm64 の Linux が
+# 加わって 25 件（platform-ci (ubuntu-latest, cargo-test)・platform-ci (macos-latest)・platform-ci (windows-latest)・
+# platform-ci (ubuntu-24.04-arm) の 4 件と
 # rust-ci (ubuntu-24.04-arm) / * の 5 件が加わる。arm64 は #4771 の決定・#4807、rust-ci の arm64 は
 # ci.md「arm64 の `--all-features` の分離」）。workflow_dispatch では入力 legs（既定 ubuntu）で選んだ OS だけを回す
 # （2026-12-09 のオーナー判断。手動実行で全 OS を毎回回さない。ci.md「3 OS CI」）。platform-ci は分けない 1〜4 件
@@ -34,11 +37,11 @@ name: CI
 #   workflow_dispatch で legs に macOS・Windows を含む値を選んだとき（release 前の 3 OS 確認は legs=all）に行う
 #   （ci.md「3 OS CI」）
 # 差し替えの ruleset 更新は main セッションが行う（下の ci-complete ジョブのコメント参照）。
-# ruleset に登録するのは PR で生成される 17 件で、push（main）だけで生成される
-# platform-ci (macos-latest|windows-latest|ubuntu-24.04-arm) と rust-ci (ubuntu-24.04-arm) / * は登録しない
-# （登録すると PR が永久に待ちになる）。
-# 件数の範囲に注意: 17 件は本 workflow 分のみで、ruleset の必須チェック全体は
-# 本 workflow 分に本 workflow の外が生成する 1 件を足した 18 件になる。外の 1 件は ai-review.yml が呼ぶ
+# ruleset に登録するのは PR で生成される 16 件で、push（main）だけで生成される
+# platform-ci (ubuntu-latest, cargo-test|macos-latest|windows-latest|ubuntu-24.04-arm) と
+# rust-ci (ubuntu-24.04-arm) / * は登録しない（登録すると PR が永久に待ちになる）。
+# 件数の範囲に注意: 16 件は本 workflow 分のみで、ruleset の必須チェック全体は
+# 本 workflow 分に本 workflow の外が生成する 1 件を足した 17 件になる。外の 1 件は ai-review.yml が呼ぶ
 # ai-review-multi.yml の集約ジョブ ai-review / ai-review-gate（2026-12-06 に codex の 3 件から置き換え）。
 # 数え方: 本 workflow 分は PR の `gh pr checks <PR> --json name,workflow` を workflow 名 CI で絞った件数、
 # ruleset 全体は ruleset の required_status_checks の件数
@@ -422,10 +425,15 @@ jobs:
   # 自体は 2〜5 分で、問題はジョブ本数だった。ジョブを 1 本にまとめてもステップ・コマンド・
   # ステップごとの timeout-minutes は旧ジョブのまま移しており、検証範囲は変わらない。
   # check-run 名は pull_request では `platform-ci (ubuntu-latest)` と、x86_64 の ubuntu を分けた
-  # `platform-ci (ubuntu-latest, cargo-test)`・`(ubuntu-latest, integration)`・`(ubuntu-latest, real-machine)`
-  # の 4 件（2026-12-01。ci.md「x86_64 の ubuntu の leg の分割」）、push（main）ではそれに `platform-ci (<os>)` の
-  # 3 件を足した 7 件、workflow_dispatch では入力 legs で選んだ `platform-ci (<os>)` の 1〜4 件。ruleset へは PR で出る 4 件だけを
-  # 登録する（増えた 3 件は main の run で一度成功してから。登録は main セッションが行う）。
+  # `platform-ci (ubuntu-latest, integration)`・`(ubuntu-latest, real-machine)` の 3 件（2026-12-01。
+  # ci.md「x86_64 の ubuntu の leg の分割」）、push（main）ではそれに `platform-ci (ubuntu-latest, cargo-test)` と
+  # `platform-ci (<os>)` の 3 件を足した 7 件、workflow_dispatch では入力 legs で選んだ `platform-ci (<os>)` の 1〜4 件。
+  # ruleset へは PR で出る 3 件だけを登録する（登録は main セッションが行う）。
+  # 部分 cargo-test（既定 feature の `cargo test --workspace`）は pull_request の matrix に置かない（2026-12-09 の
+  # オーナー判断。GitHub ホステッド runner の同時実行の上限への対策）。PR では `--all-features` の
+  # `cargo test --workspace` を rust-ci (ubuntu-latest) が回し、既定 feature だけで落ちる試験は main への push の
+  # cargo-test の leg で検出して main-red-notify.yml が Issue で知らせる。
+  # `platform-ci (ubuntu-latest, cargo-test)` は必須チェックから外す（ruleset の変更はオーナー作業）。
   #
   # 実行順: 既定 feature のステップ（旧 rust-ci-default-features）→ macOS・Windows の
   # `--all-features` の clippy / test → 結合試験のステップ（旧 integration-test）。Linux 限定の
@@ -596,7 +604,6 @@ jobs:
           {"os": "ubuntu-24.04-arm", "part": "all", "name": "platform-ci (ubuntu-24.04-arm)"}]'
           || github.event_name == 'pull_request'
           && '[{"os": "ubuntu-latest", "part": "checks", "name": "platform-ci (ubuntu-latest)"},
-          {"os": "ubuntu-latest", "part": "cargo-test", "name": "platform-ci (ubuntu-latest, cargo-test)"},
           {"os": "ubuntu-latest", "part": "integration", "name": "platform-ci (ubuntu-latest, integration)"},
           {"os": "ubuntu-latest", "part": "real-machine", "name": "platform-ci (ubuntu-latest, real-machine)"}]'
           || '[{"os": "ubuntu-latest", "part": "checks", "name": "platform-ci (ubuntu-latest)"},
@@ -739,6 +746,8 @@ jobs:
         if: runner.os == 'Linux' && matrix.os != 'ubuntu-latest'
         timeout-minutes: 10
         run: make check-standalone-clippy
+      # pull_request では部分 cargo-test の leg が無いため実行しない（main への push と workflow_dispatch のみ。
+      # 2026-12-09 のオーナー判断。上の platform-ci のコメント参照）
       - name: cargo test（既定 feature）
         if: env.PART_CARGO_TEST == 'true'
         run: cargo test --workspace
@@ -3959,7 +3968,8 @@ jobs:
   # 残ると新たな check-run が報告されず全 PR がマージ不能になる）。ruleset の
   # 変更はリポジトリ設定の変更のためオーナー承認を経る。
   # 本 workflow の check-run の内訳は pull_request で 1 + lint-docs 5 + rust-ci (ubuntu-latest) 5 +
-  # platform-ci (ubuntu-latest[, <部分名>]) 4 + bench-regression 1 + cross-target-check 1 = 17、push（main）では
+  # platform-ci (ubuntu-latest[, <部分名>]) 3 + bench-regression 1 + cross-target-check 1 = 16（部分 cargo-test は
+  # main・dispatch のみ）、push（main）では
   # platform-ci が 7 件（x86_64 の ubuntu の 4 部分と macOS・Windows・arm64 の Linux）、rust-ci が arm64 の Linux の
   # 5 件を足して 25、workflow_dispatch では入力 legs により 14（ubuntu）〜22（all）（冒頭コメントと一致させる）。
   # 2 段階目の再構成（pull_request で macOS・Windows のネイティブランナーを使わない。オーナー承認）で、

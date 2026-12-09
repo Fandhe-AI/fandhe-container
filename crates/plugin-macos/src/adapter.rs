@@ -19,7 +19,7 @@
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
 //!   埋まっていれば `UNAVAILABLE`。create の VM 起動の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）。
-//!   start の中継で走ったか分からない失敗（期限切れ・切断）は VM を止めて登録を外す（REPAIR-3・REPAIR-5）
+//!   start の中継で走ったか分からない失敗（期限切れ・切断・ゲストの拒否）は VM を止めて登録を外す（REPAIR-3・REPAIR-5）
 //! - 停止未確認の VM は登録に残る。同時実行上限に算入され、停止できないまま残れば `plugin.cleanup` の `remaining` に出る（REPAIR-3）
 //! - 未実装: コンソールログの削除（delete 時）・bind mount（ゲスト側パスへの書き換え。それまで `UNIMPLEMENTED`）・rootfs ブロックデバイス・
 //!   CPU / メモリ指定。MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
@@ -96,7 +96,7 @@ pub const LAUNCH_STATE_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 /// `Vm::launch` の最大所要は 7 秒で、10 秒の RPC・都度起動の合計期限に 3 秒の余裕（plugin プロセスの起動・
 /// UDS 接続・フレーム送受信の分）を残す。各段階は固定配分で、合計がこの上限を超えない。
 pub const LAUNCH_GUEST_MOUNT_TIMEOUT: Duration = Duration::from_secs(3);
-/// start（`Vm::launch`）全体を作業スレッドで待つ上限。各段階（走査 1 秒・start 3 秒・ゲスト mount 3 秒）の
+/// create の `Vm::launch` 全体を作業スレッドで待つ上限。各段階（走査 1 秒・start 3 秒・ゲスト mount 3 秒）の
 /// 合計と同じ 7 秒で、段階ごとの期限で打ち切れない OS 呼び出しのブロックもここで打ち切る（REPAIR-5）。
 pub const LAUNCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(7);
 /// create の検証全体（`config.json` の読み取り・kernel・initrd の検証）を作業スレッドで待つ上限（REPAIR-5）。
@@ -1093,8 +1093,9 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// ゲスト内 CLI の `start` を中継する（MAC-4）。
     ///
     /// - 前提: `created`。ほかは `FAILED_PRECONDITION`
-    /// - 失敗: ゲストで start が走らなかったと分かるもの（未送信・接続失敗・期限切れ以外の終了コードなど）は
-    ///   `created` のまま残す。走ったか分からないもの（期限切れ・切断・シグナル）は VM を止めて登録を外し、
+    /// - 失敗: ゲストで start が走らなかったと分かるもの（未送信・接続失敗・期限切れ以外の終了コード）は
+    ///   `created` のまま残す。走ったか分からないもの（期限切れ・切断・シグナル・ゲストの拒否。拒否は spawn の
+    ///   後にも返り得る）は VM を止めて登録を外し、
     ///   止まったか分からなければ `LaunchFailed` で残す（REPAIR-3）
     fn start(&mut self, body: IdBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
         let entry = self.entries.get(body.id.as_str()).ok_or_else(not_found)?;
@@ -1323,16 +1324,16 @@ fn relay_within<B: MacosBackend>(
 
 /// 失敗した中継のうち、ゲストでコマンドが走ったか分からないもの（REPAIR-3）。
 ///
-/// 未送信・接続失敗・ゲストが実行前に断ったもの・期限切れ以外の終了コードは「走らなかった」と扱う。
+/// 「走らなかった」と扱うのは、送る前に止めたもの（期限の残りなし・要求の検証失敗）・接続失敗・期限切れ以外の
+/// 終了コードだけ。ゲストの拒否（`rejected-spawn`・`rejected-frame`）も結果不明に入れる。guest-init は CLI を
+/// spawn した後でも、中継スレッドを作れなければ Spawn を、出力の転送に失敗すれば Reject を返し、実行前の拒否と
+/// 区別できないため（ゲストとの契約は広げず、ホスト側で fail-closed に寄せる）。
 fn relay_outcome_unknown(outcome: Result<ExitStatus, &'static str>) -> bool {
     match outcome {
         Ok(ExitStatus::Code(n)) => relay_to_plugin(Ok(ExitStatus::Code(n)))
             .is_err_and(|e| e.code() == PluginErrorCode::Timeout),
         Ok(ExitStatus::Signal(_)) => true,
-        Err(
-            RELAY_NO_TIME | RELAY_CONNECT_FAILED | "rejected-spawn" | "rejected-frame"
-            | "invalid-request",
-        ) => false,
+        Err(RELAY_NO_TIME | RELAY_CONNECT_FAILED | "invalid-request") => false,
         Err(_) => true,
     }
 }
@@ -2777,6 +2778,32 @@ mod tests {
                 PluginErrorCode::AlreadyExists
             );
             assert_eq!(f.0.borrow().stopped, vec![1]);
+        }
+
+        /// REPAIR-3・MAC-4・#2281: guest-init は CLI の spawn の後でも Spawn・Reject を返し得るため、start の中継が
+        /// `rejected-spawn`・`rejected-frame` で失敗したら VM を止めて登録を外す（`created` のまま残さない）。
+        #[test]
+        fn repair3_mac4_2281_start_guest_reject_stops_vm() {
+            let fx = fixture("startrej");
+            let (mut a, f) = adapter(&fx);
+            for (i, (reply, want)) in [
+                ("rejected-spawn", PluginErrorCode::Unavailable),
+                ("rejected-frame", PluginErrorCode::Internal),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = format!("r{i}");
+                create_ok(&mut a, &id, &fx.bundle);
+                f.0.borrow_mut().relay_replies.push_back(Err(reply));
+                assert_eq!(err_of(a.handle(start(&id))).0, want, "{reply}");
+                assert_eq!(f.0.borrow().stopped.len(), i + 1, "{reply}");
+                assert_eq!(
+                    err_of(a.handle(start(&id))).0,
+                    PluginErrorCode::NotFound,
+                    "{reply}"
+                );
+            }
         }
 
         /// ERR-2・MAC-4・#2281: ゲストの終了コード 1〜10 は ERR-2 の語彙へ戻り、表の外は INTERNAL。

@@ -156,15 +156,30 @@ fn create_unique_dir() -> PathBuf {
     panic!("could not create a unique test dir");
 }
 
-/// kill・delete・state が固定の `UNIMPLEMENTED` を同じ `MessageId` で返す（#4691）。
-fn expect_unimplemented(msg: ControlMessage<RuntimeResponse>, want_id: u64) {
-    assert_eq!(expect_err(msg, want_id), unimplemented());
+/// 登録の無い id への kill・delete・state が `NOT_FOUND` を同じ `MessageId` で返す（MAC-4）。
+fn expect_not_found(msg: ControlMessage<RuntimeResponse>, want_id: u64) {
+    assert_eq!(expect_err(msg, want_id), not_found());
 }
 
-/// 未実装操作の 1 つ（kill）。
+/// 登録の無い id への kill（中継しない往復の確認に使う）。
 fn kill(id: &str) -> RuntimeRequest {
-    let [k, _, _] = unimplemented_ops(id);
+    let [k, _, _] = unregistered_ops(id);
     k
+}
+
+/// stderr を計測行（`plugin.op` の行の op 名）と、それ以外の行に分ける（REPAIR-4）。
+fn split_stderr(err: &str) -> (Vec<&str>, Vec<&str>) {
+    let head = "{\"event\":\"plugin.op\",\"op\":\"";
+    let (ops, rest): (Vec<&str>, Vec<&str>) = err.lines().partition(|l| l.starts_with(head));
+    let ops = ops
+        .into_iter()
+        .map(|l| {
+            l.get(head.len()..)
+                .and_then(|t| t.split('"').next())
+                .unwrap_or("")
+        })
+        .collect();
+    (ops, rest)
 }
 
 /// 切断後に読み取りが EOF（`Unavailable`）になることを確かめる。
@@ -179,20 +194,22 @@ fn expect_disconnected(h: &mut Harness) {
 #[test]
 fn task115_2_plug1_sequential_requests_keep_connection_and_exit_0_on_close() {
     let mut h = Harness::start();
-    for (i, req) in unimplemented_ops("a").into_iter().enumerate() {
+    for (i, req) in unregistered_ops("a").into_iter().enumerate() {
         let id = u64::try_from(i).expect("small") + 1;
-        expect_unimplemented(h.call(id, req), id);
+        expect_not_found(h.call(id, req), id);
     }
     let (code, err) = h.finish();
     assert_eq!(code, 0, "{err}");
-    assert_eq!(err, "");
+    let (ops, rest) = split_stderr(&err);
+    assert_eq!(ops, ["kill", "delete", "state"], "{err}");
+    assert!(rest.is_empty(), "{err}");
 }
 
 #[test]
 fn task115_2_plug1_idle_longer_than_poll_still_served() {
     let mut h = Harness::start();
     std::thread::sleep(Duration::from_millis(2500));
-    expect_unimplemented(h.call(10, kill("a")), 10);
+    expect_not_found(h.call(10, kill("a")), 10);
     let (code, err) = h.finish();
     assert_eq!(code, 0, "{err}");
 }
@@ -206,7 +223,7 @@ fn plug1_4691_untyped_body_disconnects_with_code_4() {
         serde_json::json!({"list": {}}),
     ] {
         let mut h = Harness::start();
-        expect_unimplemented(h.call(1, kill("a")), 1);
+        expect_not_found(h.call(1, kill("a")), 1);
         let f = encode_message(&ControlMessage::Request {
             id: MessageId::new(2),
             body,
@@ -218,14 +235,17 @@ fn plug1_4691_untyped_body_disconnects_with_code_4() {
         expect_disconnected(&mut h);
         let (code, err) = h.finish();
         assert_eq!(code, 4, "{err}");
-        assert!(err.starts_with("error: INVALID_ARGUMENT: "), "{err}");
+        let (ops, rest) = split_stderr(&err);
+        assert_eq!(ops, ["kill"], "{err}");
+        assert_eq!(rest.len(), 1, "{err}");
+        assert!(rest[0].starts_with("error: INVALID_ARGUMENT: "), "{err}");
     }
 }
 
 #[test]
 fn task115_2_plug1_corrupt_header_disconnects_with_code_4() {
     let mut h = Harness::start();
-    expect_unimplemented(h.call(1, kill("a")), 1);
+    expect_not_found(h.call(1, kill("a")), 1);
     let mut hdr = FrameHeader::new(0).expect("hdr").to_bytes();
     if let Some(b) = hdr.get_mut(FRAME_HEADER_LEN - 1) {
         *b ^= 0xff;
@@ -234,7 +254,10 @@ fn task115_2_plug1_corrupt_header_disconnects_with_code_4() {
     expect_disconnected(&mut h);
     let (code, err) = h.finish();
     assert_eq!(code, 4, "{err}");
-    assert!(err.starts_with("error: DATA_LOSS: "), "{err}");
+    let (ops, rest) = split_stderr(&err);
+    assert_eq!(ops, ["kill"], "{err}");
+    assert_eq!(rest.len(), 1, "{err}");
+    assert!(rest[0].starts_with("error: DATA_LOSS: "), "{err}");
 }
 
 /// テスト用の CRC-32C（ヘッダ CRC を正しく作るため。共有 crate の実装は非公開）。
@@ -365,10 +388,10 @@ fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
         expect_err(h.call(3, start("a")), 3),
         (PluginErrorCode::NotFound, "container not found".to_string())
     );
-    expect_unimplemented(h.call(4, kill("a")), 4);
+    expect_not_found(h.call(4, kill("a")), 4);
     let (code, err) = h.finish();
     assert_eq!(code, 0, "{err}");
-    // 計測は create 2 回と start 1 回（未実装操作は対象外）。入力値は含まれない（REPAIR-4）。
+    // 計測は create 2 回・start 1 回・kill 1 回。入力値は含まれない（REPAIR-4）。
     let ops: Vec<&str> = err
         .lines()
         .map(|l| l.split(",\"result\"").next().unwrap_or(""))
@@ -379,6 +402,7 @@ fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
             "{\"event\":\"plugin.op\",\"op\":\"create\"",
             "{\"event\":\"plugin.op\",\"op\":\"create\"",
             "{\"event\":\"plugin.op\",\"op\":\"start\"",
+            "{\"event\":\"plugin.op\",\"op\":\"kill\"",
         ],
         "{err}"
     );
@@ -421,11 +445,17 @@ fn task115_5_plug1_ping_roundtrip_keeps_connection() {
         RuntimeResponse::Pong
     );
     assert!(t.elapsed() < Duration::from_secs(10));
-    expect_unimplemented(h.call(12, kill("a")), 12);
+    expect_not_found(h.call(12, kill("a")), 12);
     let (code, err) = h.finish();
     assert_eq!(code, 0, "{err}");
-    // ping は plugin.op 計測の対象外。
-    assert!(!err.contains("plugin.op"), "{err}");
+    // ping は plugin.op 計測の対象外（計測は kill の 1 行だけ）。
+    let ops: Vec<&str> = err.lines().filter(|l| l.contains("plugin.op")).collect();
+    assert_eq!(ops.len(), 1, "{err}");
+    assert!(
+        ops.first()
+            .is_some_and(|l| l.starts_with("{\"event\":\"plugin.op\",\"op\":\"kill\"")),
+        "{err}"
+    );
 }
 
 /// TASK-115.5・MAC-1: 接続を開いたまま SIGTERM を受けると、期限内に終了コード 0 で終わる。

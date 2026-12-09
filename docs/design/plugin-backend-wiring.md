@@ -20,7 +20,7 @@ doc は本配線を「TASK-114」と書いているが、TASK-114 の open issue
 - 起動 API（`crates/plugin/src/lifecycle.rs` の `call_once`・`ResidentPlugin`・`PluginSession`）に本番の呼び出し元は無い
 - 起動 API の期限の定数: `ONE_SHOT_TIMEOUT_DEFAULT` / `_MAX` 10 秒・`PLUGIN_EXIT_TIMEOUT` 5 秒・`PLUGIN_REAP_TIMEOUT` 2 秒・`RESIDENT_START_TIMEOUT_DEFAULT` / `_MAX` 10 秒・`UDS_RPC_TIMEOUT_DEFAULT` / `_MAX` 10 秒（`RpcTimeout` は 10 秒を超える値を作れない）
 - plugin-macos の期限: `LAUNCH_TOTAL_TIMEOUT` 7 秒・`LAUNCH_START_TIMEOUT` 3 秒・`LAUNCH_STOP_TIMEOUT` 2 秒・`CREATE_VALIDATION_TIMEOUT` 3 秒・`SHUTDOWN_BUDGET` 4 秒・`FRAME_DEADLINE` = `UDS_RPC_TIMEOUT_DEFAULT`
-- plugin-macos の暫定ワイヤー契約は `Vec<String>`（先頭要素が操作名。#4691 で型つきの本体へ置き換えた）。create（id・kernel・initrd・cmdline・console_log・共有の組）・start・stop・ping だけを処理し、kill・delete・state は `UNIMPLEMENTED`。VM の登録は plugin プロセスのメモリ上にあり、終了時に `stop_all` で停止する。platform-macos の `Vm` は `Drop` で停止を要求する
+- plugin-macos の暫定ワイヤー契約は `Vec<String>`（先頭要素が操作名。#4691 で型つきの本体へ置き換えた）。create（id・kernel・initrd・cmdline・console_log・共有の組）・start・stop・ping だけを処理し、kill・delete・state は `UNIMPLEMENTED`。VM の登録は plugin プロセスのメモリ上にあり、終了時に `stop_all` で停止する。platform-macos の `Vm` は `Drop` で停止を要求する（#2281 で型なしの受信ループの再 export を外し、create〜state はゲスト内 CLI への中継になった。扱いは [macos-shared-vm.md](macos-shared-vm.md)）
 - `ControlMessage<T>` のエンベロープは未知のフィールドと配列形を拒否する。「項目を足すときは `PROTOCOL_VERSION` を上げる」と doc にあり、設計時は `PROTOCOL_VERSION = 1`（#4662 で 2 に上げた）
 - `ContainerRuntime` は同期・`&self`・`Send + Sync`・dyn 互換。要求型（`CreateRequest { id, bundle }` 等）は serde を derive していない。契約 4 は「core にはこのトレイトの実装を置かない」
 - `ResidentPlugin::call` は `&mut self`。Linux では起動したスレッドが終わると plugin が SIGKILL される（`PR_SET_PDEATHSIG`）

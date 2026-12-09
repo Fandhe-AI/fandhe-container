@@ -102,13 +102,13 @@ fn task115_4_plug12_same_uid_listener_is_accepted_without_rejection() {
         .expect("accept");
     assert_eq!(obs.len(), 0);
 
-    let [_, _, state] = typed::unimplemented_ops("a");
+    let [_, _, state] = typed::unregistered_ops("a");
     stream
         .write_frame(&typed::request(7, state), RpcTimeout::default())
         .expect("write");
     let r = stream.read_frame(RpcTimeout::default()).expect("read");
     let msg = decode_message::<RuntimeResponse>(&r).expect("decode");
-    assert_eq!(typed::expect_err(msg, 7), typed::unimplemented());
+    assert_eq!(typed::expect_err(msg, 7), typed::not_found());
     drop(stream);
 
     let (code, err) = wait_exit(child);

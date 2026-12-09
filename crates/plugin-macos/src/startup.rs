@@ -126,7 +126,7 @@ pub enum RunOutcome {
     /// 使用法の表示を要求された（呼び出し側が [`usage`] を出す）。
     HelpPrinted,
     /// 起動設定を解決できた。呼び出し側（`main.rs`）が socket へ接続して
-    /// `frame_loop::serve` を駆動する（本モジュールは socket を開かない）。
+    /// `frame_loop::serve_typed_until` を駆動する（本モジュールは socket を開かない）。
     Ready(StartupConfig),
 }
 

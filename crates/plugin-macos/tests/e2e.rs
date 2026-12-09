@@ -7,7 +7,7 @@
 //!
 //! 二層構成（`platform-macos/tests/vm_boot.rs` と同じ流儀）:
 //! - 層 A（既定集合）: テスト本体が core 役（`UdsListener` を bind して `accept`）、別スレッドが plugin 役
-//!   （peer 認証つき `UdsStream::connect` → `serve_until` → `stop_all`。`main.rs` と同じ実行順）になり、
+//!   （peer 認証つき `UdsStream::connect` → `serve_typed_until` → `stop_all`。`main.rs` と同じ実行順）になり、
 //!   偽バックエンドの `MacosBackend` で VM 起動・停止を記録する。実バイナリは `PlatformBackend::default()`
 //!   固定のため、CI では start の正常系を UDS 越しに通せない穴を、この層が埋める。
 //! - 層 B（`#[ignore]`・macOS のみ）: 実バイナリを spawn し、実 VM を plugin 経由で起動・停止する。
@@ -107,8 +107,14 @@ fn call(stream: &mut UdsStream, id: u64, body: RuntimeRequest) -> ControlMessage
     decode_message(&r).expect("decode")
 }
 
-fn not_found() -> (PluginErrorCode, String) {
-    (PluginErrorCode::NotFound, "container not found".to_string())
+fn rec_stops(h: &E2e) -> u32 {
+    h.record.lock().expect("lock").stops
+}
+
+fn deleted(id: &str) -> RuntimeResponse {
+    RuntimeResponse::Deleted(fandhe_container_plugin::IdBody {
+        id: fandhe_container_plugin::RuntimeId::new(id).expect("id"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -130,6 +136,8 @@ struct Record {
     stopping_stop: bool,
     /// 設定されていれば `stop_timeout` がこれを返す（既定 100 ms）。
     stop_timeout: Option<Duration>,
+    /// 中継した argv（UTF-8 として連結。空白区切り）。
+    relays: Vec<String>,
 }
 
 /// `MacosBackend` の偽実装。本物の VZ を呼ばず、launch / stop の呼び出しだけを共有記録へ残す。
@@ -189,12 +197,23 @@ impl MacosBackend for TestBackend {
             .unwrap_or(StopPoll::QueryFailed)
     }
 
-    /// ゲストの CLI は常に終了コード 0 で答える。
-    fn relay(&self, _handle: &u32, _deadline: Duration, _argv: &[&[u8]]) -> RelayReport {
-        RelayReport {
+    /// ゲストの CLI は常に終了コード 0 で答える。`state` には `stopped` の 1 行を返す。
+    fn relay(&self, _handle: &u32, _deadline: Duration, argv: &[&[u8]]) -> (RelayReport, Vec<u8>) {
+        let line: Vec<String> = argv
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let stdout = if line.iter().any(|a| a == "state") {
+            br#"{"ociVersion":"1.2.0","id":"c1","status":"stopped","pid":0}"#.to_vec()
+        } else {
+            Vec::new()
+        };
+        self.0.lock().expect("lock").relays.push(line.join(" "));
+        let report = RelayReport {
             outcome: Ok(ExitStatus::Code(0)),
             elapsed: Duration::ZERO,
-        }
+        };
+        (report, stdout)
     }
 }
 
@@ -298,8 +317,8 @@ impl E2e {
     }
 }
 
-/// PLUG-1・MAC-1（#4691）: 型つきの create → start → stop → ping が同一接続で往復し、create は bundle と
-/// 固定の設置場所から VM の仕様を組む。切断後は回収対象が残らない。
+/// PLUG-1・MAC-1・MAC-4（#4691・#2281）: 型つきの create → start → stop → delete → ping が同一接続で往復し、
+/// create は bundle と固定の設置場所から VM の仕様を組む。stop は VM を止めず、delete が止める。切断後は回収対象が残らない。
 #[test]
 fn plug1_mac1_4691_typed_roundtrip_over_uds() {
     let mut h = E2e::start();
@@ -314,10 +333,12 @@ fn plug1_mac1_4691_typed_roundtrip_over_uds() {
     );
     assert_eq!(
         expect_ok(h.call(3, stop("c1")), 3),
-        status("c1", RuntimeState::Stopped, 7)
+        status("c1", RuntimeState::Running, 7)
     );
+    assert_eq!(rec_stops(&h), 0);
+    assert_eq!(expect_ok(h.call(4, delete("c1")), 4), deleted("c1"));
     assert_eq!(
-        expect_ok(h.call(4, RuntimeRequest::Ping), 4),
+        expect_ok(h.call(5, RuntimeRequest::Ping), 5),
         RuntimeResponse::Pong
     );
     let guest = h.dir.path().to_path_buf();
@@ -333,13 +354,14 @@ fn plug1_mac1_4691_typed_roundtrip_over_uds() {
             already_stopped: 0,
         }
     );
-    // ping は計測対象外。create / start / stop が各 1 回成功・失敗 0 回。
+    // ping は計測対象外。create / start / stop / delete が各 1 回成功・失敗 0 回。
     assert_eq!(
         o.events,
         vec![
             ("create", None, 1, 0),
             ("start", None, 1, 0),
-            ("stop", None, 1, 0)
+            ("stop", None, 1, 0),
+            ("delete", None, 1, 0)
         ]
     );
     let rec = rec.lock().expect("lock");
@@ -495,31 +517,45 @@ fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
     assert!(rec.lock().expect("lock").launched.is_empty());
 }
 
-/// PLUG-1（#4691）: kill・delete・state は登録済みのコンテナに対しても固定の `UNIMPLEMENTED` を返し、
-/// 状態を変えない（実装済みを装わない。REPAIR-3）。
+/// MAC-4・PLUG-1（#2281）: kill・state・delete はゲスト内 CLI へ中継される。kill は VM を止めず、state は
+/// ゲストの状態を返し、delete は VM を止めて登録を外す。全プロセス宛ての kill は中継せず `UNIMPLEMENTED`。
 #[test]
-fn plug1_4691_kill_delete_state_are_unimplemented_over_uds() {
+fn mac4_plug1_2281_kill_state_delete_relay_over_uds() {
     let mut h = E2e::start();
     let b = h.plain("b1");
     expect_ok(h.call(1, create("c1", &b, Some(3))), 1);
-    for (i, req) in unimplemented_ops("c1").into_iter().enumerate() {
-        let id = u64::try_from(i).expect("small") + 2;
-        assert_eq!(expect_err(h.call(id, req), id), unimplemented());
-    }
+    expect_ok(h.call(2, start("c1")), 2);
+    let [kill, delete_req, state] = unregistered_ops("c1");
     assert_eq!(
-        expect_ok(h.call(5, start("c1")), 5),
+        expect_ok(h.call(3, kill), 3),
         status("c1", RuntimeState::Running, 3)
     );
-    let (o, _) = h.disconnect();
     assert_eq!(
-        o.summary,
-        StopAllSummary {
-            stopped: 1,
-            remaining: 0,
-            graceful: 0,
-            forced: 1,
-            already_stopped: 0,
-        }
+        expect_err(h.call(4, kill_all("c1")), 4),
+        (
+            PluginErrorCode::Unimplemented,
+            "killing all processes is not supported on macOS yet".to_string()
+        )
+    );
+    assert_eq!(
+        expect_ok(h.call(5, state), 5),
+        status("c1", RuntimeState::Stopped, 3)
+    );
+    assert_eq!(rec_stops(&h), 0);
+    assert_eq!(expect_ok(h.call(6, delete_req), 6), deleted("c1"));
+    assert_eq!(expect_err(h.call(7, start("c1")), 7), not_found());
+    let (o, rec) = h.disconnect();
+    assert_eq!(o.summary.stopped + o.summary.remaining, 0);
+    let rec = rec.lock().expect("lock");
+    assert_eq!(rec.stops, 1);
+    let r = "--root /run/fandhe-container";
+    assert_eq!(
+        rec.relays[2..],
+        [
+            format!("{r} kill -- c1 9"),
+            format!("{r} state -- c1"),
+            format!("{r} delete -- c1"),
+        ]
     );
 }
 
@@ -617,7 +653,7 @@ mod real_vm {
         }
     }
 
-    /// PLUG-1・MAC-1: 実バイナリを spawn し、plugin 経由で実 VM を起動・停止して終了コード 0 で終わる。
+    /// PLUG-1・MAC-1・MAC-4: 実バイナリを spawn し、plugin 経由で実 VM を起動し、stop・state・delete の中継で止めて終了コード 0 で終わる。
     ///
     /// 実機前提のため `#[ignore]` で既定集合から分離している（CI 通過のための弱体化ではない）。
     /// ゲストのカーネルと initrd は固定の設置場所（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）に置く。bundle は
@@ -679,9 +715,27 @@ mod real_vm {
             expect_ok(call(&mut stream, 3, start("real1")), 3),
             status("real1", RuntimeState::Running, 1)
         );
+        // stop はゲストの stop を中継して VM を残す。止まったことは state の照会で確かめ、VM は delete で止める。
         assert_eq!(
             expect_ok(call(&mut stream, 4, stop("real1")), 4),
-            status("real1", RuntimeState::Stopped, 1)
+            status("real1", RuntimeState::Running, 1)
+        );
+        let polled = Instant::now();
+        let mut id = 5;
+        while expect_ok(call(&mut stream, id, state("real1")), id)
+            != status("real1", RuntimeState::Stopped, 1)
+        {
+            assert!(
+                polled.elapsed() < OUTCOME_WAIT,
+                "guest did not report stopped within deadline"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            id += 1;
+        }
+        id += 1;
+        assert_eq!(
+            expect_ok(call(&mut stream, id, delete("real1")), id),
+            deleted("real1")
         );
         drop(stream);
 
@@ -702,7 +756,12 @@ mod real_vm {
         }
         assert_eq!(status.code(), Some(0), "{err}");
         assert!(err.contains("\"op\":\"start\",\"result\":\"ok\""), "{err}");
-        assert!(err.contains("\"op\":\"stop\",\"result\":\"ok\""), "{err}");
+        for op in ["stop", "state", "delete"] {
+            assert!(
+                err.contains(&format!("\"op\":\"{op}\",\"result\":\"ok\"")),
+                "{err}"
+            );
+        }
         assert!(!err.contains("\"remaining\":"), "{err}");
         assert!(
             !err.contains(&sock) && !err.contains(GUEST_KERNEL_PATH),

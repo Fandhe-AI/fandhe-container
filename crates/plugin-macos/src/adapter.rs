@@ -1,4 +1,4 @@
-//! `ContainerRuntime` アダプタ: core からの型つきの create / start / stop 要求を `fandhe-container-platform-macos`
+//! `ContainerRuntime` アダプタ: core からの型つきの要求を `fandhe-container-platform-macos`
 //! の VM 起動へ委譲し、失敗を plugin のエラーフレームへ写す（TASK-115.3。
 //! PLUG-1・MAC-1・ERR-1・REPAIR-2・REPAIR-3・REPAIR-5・REPAIR-12）。設計は docs/design/plugin-backend-wiring.md 4.3。
 //!
@@ -8,14 +8,13 @@
 //! VM 操作は [`MacosBackend`] 越しにし、実 VM を起動できない 3 OS の CI でも偽実装でテストできるようにする。
 //!
 //! # 操作と契約（詳細は各関数の doc）
-//! - `Create` は `created`・`Start` は `running`・`Stop` は `stopped`（登録を外す）の `Status` を返す。`Ping`（TASK-115.5）は `Pong`
-//! - `Kill`・`Delete`・`State` は Error `UNIMPLEMENTED`（`operation is not implemented`。W9 #4692 以降）
-//! - create は VM を起動し、ゲスト内 CLI の `create` を vsock で中継する。start は `start` を中継する（MAC-4・#2281）。
-//!   bundle は共有ルート（[`MacosRuntimeAdapter::with_shares`]）の配下に限り、VM へは bundle のディレクトリだけを共有する（SEC-4）
+//! - create は VM を起動し、ゲスト内 CLI の `create` を vsock で中継する。start・stop・kill・delete・state は同名の
+//!   操作を中継する（MAC-4・#2281）。VM を止めて登録を外すのは delete だけ。`Ping`（TASK-115.5）は `Pong`
+//! - 中継の失敗の扱いは操作ごとに決め、ホストの登録とゲストの状態をずらさない（docs/design/macos-shared-vm.md）
+//! - bundle は共有ルート（[`MacosRuntimeAdapter::with_shares`]）の配下に限り、VM へは bundle のディレクトリだけを共有する（SEC-4）
 //! - 本番の起動経路（core）から `--share-root`・`--console-log-dir` を渡す配線は #2281 の最後の本で入れる。それまで本番の
 //!   create は `FAILED_PRECONDITION` で断られ、今の main と同じ
 //! - VM の寿命は本アダプタが持つ（1 コンテナ = 1 VM。保持役との起動契約は後続）
-//! - stop は協調停止だけを受け、それと一致しない `signal`・`grace_ms` は副作用の前に断る（MAC-4・TASK-191）
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
 //!   埋まっていれば `UNAVAILABLE`。create の VM 起動の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）。
@@ -38,10 +37,10 @@ use fandhe_container_platform_macos::error::{GuestMountError, PlatformError, VmE
 use fandhe_container_platform_macos::virtiofs::{
     SharedDirectoryPath, VirtiofsIoError, VirtiofsShareSpec, VirtiofsSharesSpec,
 };
-use fandhe_container_platform_macos::vm::{GRACEFUL_POLL_INTERVAL, ShutdownOutcome};
+use fandhe_container_platform_macos::vm::GRACEFUL_POLL_INTERVAL;
 use fandhe_container_plugin::{
-    CreateBody, IdBody, PluginError, PluginErrorCode, RuntimeId, RuntimeRequest, RuntimeResponse,
-    RuntimeState, StatusBody, StopBody,
+    CreateBody, DeleteBody, IdBody, KillBody, PluginError, PluginErrorCode, RuntimeId,
+    RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeState, StatusBody, StopBody,
 };
 use serde::Deserialize;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
@@ -148,7 +147,6 @@ const RELAY_CONNECT_FAILED: &str = "connect-failed";
 /// 中継の記録の語彙: 予算が残らず中継しなかった。
 const RELAY_NO_TIME: &str = "no-time";
 
-const MSG_UNIMPLEMENTED: &str = "operation is not implemented";
 const MSG_UNSUPPORTED_HOST: &str = "Virtualization.framework is only available on macOS";
 const MSG_CONFIG_REJECTED: &str = "VM configuration was rejected";
 const MSG_VIRTIOFS_IO_FAILED: &str = "virtiofs I/O operation failed";
@@ -175,11 +173,8 @@ const MSG_ROOT_OUTSIDE: &str = "root path must stay inside the bundle";
 const MSG_CONSOLE_LOG_DIR_FAILED: &str = "console log directory could not be prepared";
 const MSG_CONSOLE_DIR_UNSAFE: &str = "console log directory of the container is not a directory owned by the plugin user with mode 0700";
 const MSG_ID_CASE_COLLISION: &str = "container id differs only in case from an existing container";
-const MSG_STOP_UNSUPPORTED: &str = "only SIGTERM with a 5000 ms grace period is supported";
-/// stop が受ける唯一のシグナル（協調停止は SIGTERM に当たる）。
-const STOP_SIGNAL_SIGTERM: u8 = 15;
-// 固定文言の 5000 ms と猶予の定数を揃える。
-const _: () = assert!(PLUGIN_STOP_GRACE.as_millis() == 5_000);
+const MSG_KILL_ALL_UNSUPPORTED: &str = "killing all processes is not supported on macOS yet";
+const MSG_GUEST_STATE_INVALID: &str = "guest state output is not valid";
 
 /// platform-macos への委譲境界。実機は [`PlatformBackend`]、テストは偽実装。
 pub trait MacosBackend {
@@ -189,12 +184,6 @@ pub trait MacosBackend {
     fn launch(&self, spec: &VmConfigSpec, within: Duration) -> Result<Self::Handle, BackendError>;
     /// 期限つきで VM を停止する（破壊的な停止）。
     fn stop(&self, handle: &Self::Handle) -> Result<(), BackendError>;
-    /// ゲストへ協調停止を要求し、[`PLUGIN_STOP_GRACE`] 内に止まらなければ [`MacosBackend::stop`] 相当へ
-    /// 切り替える（MAC-4）。戻り値は止まった経路。既定の実装は破壊的な停止だけを行い `Forced` を返す
-    /// （協調停止を持たない偽実装向け）。最悪の所要は [`PLUGIN_STOP_GRACE`] + [`LAUNCH_STOP_TIMEOUT`] + 要求の発行。
-    fn stop_graceful(&self, handle: &Self::Handle) -> Result<StopRoute, BackendError> {
-        self.stop(handle).map(|()| StopRoute::Forced)
-    }
     /// [`MacosBackend::stop`] が 1 回に最大で待つ時間。一括停止の予算配分に使う。
     fn stop_timeout(&self) -> Duration;
     /// ゲストへ協調停止を要求し、止まるのを待たずに返す（`stop_all` が要求を並べてから待つ。MAC-4）。
@@ -210,9 +199,15 @@ pub trait MacosBackend {
     fn request_timeout(&self) -> Duration {
         Duration::ZERO
     }
-    /// ゲスト内 CLI を vsock の中継で 1 回実行する（MAC-4）。`deadline` はゲストへ渡す期限。
-    /// 待ちは [`RELAY_CONNECT_TIMEOUT`] + `deadline` + [`RELAY_REPLY_MARGIN`] を超えない。
-    fn relay(&self, handle: &Self::Handle, deadline: Duration, argv: &[&[u8]]) -> RelayReport;
+    /// ゲスト内 CLI を vsock の中継で 1 回実行し、記録と stdout を返す（MAC-4）。`deadline` はゲストへ渡す期限。
+    /// 待ちは [`RELAY_CONNECT_TIMEOUT`] + `deadline` + [`RELAY_REPLY_MARGIN`] を超えない。stdout は
+    /// 終了状態を受け取れたときだけ中身を持つ（state の応答に使う）。
+    fn relay(
+        &self,
+        handle: &Self::Handle,
+        deadline: Duration,
+        argv: &[&[u8]],
+    ) -> (RelayReport, Vec<u8>);
 }
 
 /// 1 回の中継の記録（REPAIR-4）。stdout・stderr は持たない（要求由来の値を反射しない。ERR-1）。
@@ -385,13 +380,6 @@ impl MacosBackend for PlatformBackend {
         handle.stop().map_err(|e| PlatformError::Vm(e).into())
     }
 
-    fn stop_graceful(&self, handle: &Self::Handle) -> Result<StopRoute, BackendError> {
-        handle
-            .shutdown()
-            .map(|o| StopRoute::from_outcome(&o))
-            .map_err(|e| PlatformError::Vm(e).into())
-    }
-
     fn request_stop(&self, handle: &Self::Handle) -> StopRequest {
         use fandhe_container_platform_macos::vm::RequestOutcome;
         match handle.request_stop() {
@@ -414,22 +402,30 @@ impl MacosBackend for PlatformBackend {
         LAUNCH_STATE_QUERY_TIMEOUT
     }
 
-    fn relay(&self, handle: &Self::Handle, deadline: Duration, argv: &[&[u8]]) -> RelayReport {
+    fn relay(
+        &self,
+        handle: &Self::Handle,
+        deadline: Duration,
+        argv: &[&[u8]],
+    ) -> (RelayReport, Vec<u8>) {
         use fandhe_container_platform_macos::vsock::VsockPort;
         let started = Instant::now();
         let conn = VsockPort::try_new(GUEST_RELAY_PORT)
             .and_then(|port| handle.connect_vsock(port, RELAY_CONNECT_TIMEOUT));
-        let outcome = match conn {
+        let (outcome, stdout) = match conn {
             Ok(stream) => {
                 let conn = std::os::unix::net::UnixStream::from(stream.into_owned_fd());
-                report_from_run(&crate::relay_client::run(&conn, deadline, argv)).outcome
+                let (report, stdout) =
+                    report_from_run(crate::relay_client::run(&conn, deadline, argv));
+                (report.outcome, stdout)
             }
-            Err(_) => Err(RELAY_CONNECT_FAILED),
+            Err(_) => (Err(RELAY_CONNECT_FAILED), Vec::new()),
         };
-        RelayReport {
+        let report = RelayReport {
             outcome,
             elapsed: started.elapsed(),
-        }
+        };
+        (report, stdout)
     }
 }
 
@@ -462,18 +458,28 @@ impl MacosBackend for PlatformBackend {
         LAUNCH_STATE_QUERY_TIMEOUT
     }
 
-    fn relay(&self, handle: &Self::Handle, _deadline: Duration, _argv: &[&[u8]]) -> RelayReport {
+    fn relay(
+        &self,
+        handle: &Self::Handle,
+        _deadline: Duration,
+        _argv: &[&[u8]],
+    ) -> (RelayReport, Vec<u8>) {
         match *handle {}
     }
 }
 
-/// `relay_client::run` の記録を [`RelayReport`] へ写す。
+/// `relay_client::run` の記録を [`RelayReport`] と stdout へ写す（stderr は捨てる。ERR-1）。
 #[cfg(all(unix, any(target_os = "macos", test)))]
-fn report_from_run(run: &crate::relay_client::RelayRun) -> RelayReport {
-    RelayReport {
-        outcome: run.result.as_ref().map(|o| o.status).map_err(|e| e.code()),
+fn report_from_run(run: crate::relay_client::RelayRun) -> (RelayReport, Vec<u8>) {
+    let (outcome, stdout) = match run.result {
+        Ok(o) => (Ok(o.status), o.stdout),
+        Err(e) => (Err(e.code()), Vec::new()),
+    };
+    let report = RelayReport {
+        outcome,
         elapsed: run.elapsed,
-    }
+    };
+    (report, stdout)
 }
 
 enum State<H> {
@@ -511,16 +517,6 @@ impl StopRoute {
             Self::AlreadyStopped => "already_stopped",
             Self::Graceful => "graceful",
             Self::Forced => "forced",
-        }
-    }
-
-    /// `Vm::shutdown` の結果を語彙へ写す。強制停止の理由は値を持つため載せない。
-    pub fn from_outcome(outcome: &ShutdownOutcome) -> Self {
-        match outcome {
-            ShutdownOutcome::AlreadyStopped => Self::AlreadyStopped,
-            ShutdownOutcome::GuestStopped => Self::Graceful,
-            // 強制停止と、将来足される経路（協調停止で止まったと言えないため graceful にしない）。
-            _ => Self::Forced,
         }
     }
 }
@@ -565,7 +561,7 @@ impl StopAllSummary {
 /// 1 回の操作の計測結果（REPAIR-4）。入力値（id・パス・cmdline）は含めず、固定の列挙名と数値のみ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpEvent {
-    /// 操作名（`create` / `start` / `stop` のいずれか。それ以外の操作は計測しない）。
+    /// 操作名（`create` / `start` / `stop` / `kill` / `delete` / `state` のいずれか。`Ping` は計測しない）。
     pub op: &'static str,
     /// 失敗時のエラーコード名（成功は `None`）。
     pub error_code: Option<&'static str>,
@@ -575,7 +571,7 @@ pub struct OpEvent {
     pub ok_total: u64,
     /// この操作種別の累計失敗数。
     pub err_total: u64,
-    /// 成功した `stop` で VM が止まった経路（他の操作・失敗では `None`）。
+    /// 成功した `delete` で VM が止まった経路（他の操作・失敗では `None`）。
     pub stop_route: Option<StopRoute>,
     /// ゲストへの中継の記録（中継しなかった操作では `None`）。
     pub relay: Option<RelayReport>,
@@ -615,8 +611,8 @@ impl OpEvent {
     }
 }
 
-/// 操作種別ごとの累計 [成功, 失敗]（create / start / stop の順）。
-type OpCounts = [[u64; 2]; 3];
+/// 操作種別ごとの累計 [成功, 失敗]（create / start / stop / kill / delete / state の順）。
+type OpCounts = [[u64; 2]; 6];
 
 /// create / start / stop を [`MacosBackend`] へ委譲する要求ハンドラ。
 pub struct MacosRuntimeAdapter<B: MacosBackend> {
@@ -657,7 +653,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         Self {
             backend,
             entries: BTreeMap::new(),
-            counts: [[0; 2]; 3],
+            counts: [[0; 2]; 6],
             sink: Box::new(|_| {}),
             guest_kernel: PathBuf::from(GUEST_KERNEL_PATH),
             guest_initrd: PathBuf::from(GUEST_INITRD_PATH),
@@ -1078,7 +1074,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         reserve: Duration,
         argv: &[&[u8]],
     ) -> Result<(), PluginError> {
-        let report = relay_within(
+        let (report, _) = relay_within(
             &self.backend,
             self.op_budget,
             handle,
@@ -1105,7 +1101,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             ));
         };
         let argv = guest_argv(GuestCommand::Start, &body.id);
-        let report = relay_within(
+        let (report, _) = relay_within(
             &self.backend,
             self.op_budget,
             handle,
@@ -1137,41 +1133,117 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
         Ok(status(body.id, RuntimeState::Running, instance))
     }
 
-    /// 協調停止で止めて登録を外す。delete が無いため stop が資源をすべて手放す。
+    /// 登録済みの VM のゲスト内 CLI へ `cmd` を中継する（stop・kill・delete・state の共通部。MAC-4）。
     ///
-    /// ゲストへ任意のシグナルを送る経路も猶予を変える経路も無い。この動きと一致する指定（`signal` が SIGTERM・
-    /// `grace_ms` が `PLUGIN_STOP_GRACE`）だけを受け、ほかは副作用の前に Error `UNIMPLEMENTED`
-    /// （`only SIGTERM with a 5000 ms grace period is supported`）で断る（MAC-4・TASK-191）。
+    /// - 戻り値: 中継の stdout と、ホストの登録の状態（`created` / `running`）・instance
+    /// - エラー: 未登録は `NOT_FOUND`、停止未確認は `FAILED_PRECONDITION`、中継の失敗は [`relay_to_plugin`]
+    /// - 登録は変えない（変えるのは呼び出し元）
+    fn relay_to_entry(
+        &mut self,
+        id: &RuntimeId,
+        started: Instant,
+        reserve: Duration,
+        cmd: GuestCommand<'_>,
+    ) -> Result<(Vec<u8>, RuntimeState, u64), PluginError> {
+        let entry = self.entries.get(id.as_str()).ok_or_else(not_found)?;
+        let (handle, known) = match &entry.state {
+            State::Created(h) => (h, RuntimeState::Created),
+            State::Running(h) => (h, RuntimeState::Running),
+            State::LaunchFailed => return Err(launch_unconfirmed()),
+        };
+        let argv = guest_argv(cmd, id);
+        let (report, stdout) = relay_within(
+            &self.backend,
+            self.op_budget,
+            handle,
+            started,
+            reserve,
+            &argv,
+        );
+        self.last_relay = Some(report);
+        relay_to_plugin(report.outcome)?;
+        Ok((stdout, known, entry.instance))
+    }
+
+    /// ゲスト内 CLI の `stop --signal <n>` を中継する。VM は止めず、登録も変えない（MAC-4）。
     ///
-    /// 戻り値の [`StopRoute`] は VM が止まった経路。ゲストの stop の中継は後続（MAC-4）。
-    fn stop(&mut self, body: StopBody) -> Result<(RuntimeResponse, StopRoute), PluginError> {
-        if body.signal.get() != STOP_SIGNAL_SIGTERM
-            || u128::from(body.grace_ms.get()) != PLUGIN_STOP_GRACE.as_millis()
-        {
+    /// - 応答: ホストの登録の状態の Status。ゲストでの停止は待たない（core は State で確かめる）
+    /// - `grace_ms` は使わない。ゲストの stop は猶予の後に SIGKILL しない（core の stop は Kill と State で組む）
+    /// - 失敗: 登録を変えない。stop は VM に触れないので、期限切れ・切断の後もホストとゲストはずれない
+    fn stop(&mut self, body: StopBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
+        let signal = body.signal.get().to_string();
+        let cmd = GuestCommand::Stop { signal: &signal };
+        let (_, known, instance) = self.relay_to_entry(&body.id, started, Duration::ZERO, cmd)?;
+        Ok(status(body.id, known, instance))
+    }
+
+    /// シグナルをゲストへ中継する（MAC-4）。`stop_intent` なら `stop --signal`、それ以外は `kill`。
+    ///
+    /// - 応答・失敗の扱いは [`Self::stop`] と同じ（VM・登録を変えない）
+    /// - `AllProcesses` は中継の前に `UNIMPLEMENTED`（ゲスト内 CLI に全プロセス宛ての kill が無い）
+    fn kill(&mut self, body: KillBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
+        if body.target == RuntimeKillTarget::AllProcesses {
             return Err(PluginError::new(
                 PluginErrorCode::Unimplemented,
-                MSG_STOP_UNSUPPORTED,
+                MSG_KILL_ALL_UNSUPPORTED,
             ));
         }
-        let entry = self.entries.get(body.id.as_str()).ok_or_else(not_found)?;
+        let signal = body.signal.get().to_string();
+        let cmd = if body.stop_intent {
+            GuestCommand::Stop { signal: &signal }
+        } else {
+            GuestCommand::Kill { signal: &signal }
+        };
+        let (_, known, instance) = self.relay_to_entry(&body.id, started, Duration::ZERO, cmd)?;
+        Ok(status(body.id, known, instance))
+    }
+
+    /// ゲストの `delete` を中継し、VM を止めて登録を外す（MAC-4）。戻り値の [`StopRoute`] は VM の止まり方。
+    ///
+    /// - `force`: 中継せずに VM を止める。ゲストの状態ルートは VM の tmpfs にあり、VM と一緒に消える
+    /// - 中継の失敗: VM と登録を残す。断られた delete でコンテナを止めず、終了コードからは未実行と言えないため
+    /// - ゲストの `NOT_FOUND`: ゲストに消すものが無いので VM を止めて登録を外す。期限切れ・切断の後の再試行が
+    ///   ここに来て、ホストとゲストがそろう
+    /// - VM の停止の失敗: 登録を残す。再試行（`force` でも可）で止める
+    fn delete(
+        &mut self,
+        body: DeleteBody,
+        started: Instant,
+    ) -> Result<(RuntimeResponse, StopRoute), PluginError> {
+        if !body.force {
+            let reserve = self.backend.stop_timeout();
+            // 未登録の NOT_FOUND は下の登録の取得で同じ NOT_FOUND になる。
+            match self.relay_to_entry(&body.id, started, reserve, GuestCommand::Delete) {
+                Err(e) if e.code() != PluginErrorCode::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        let entry = self
+            .entries
+            .get_mut(body.id.as_str())
+            .ok_or_else(not_found)?;
         let route = match &entry.state {
-            // 失敗時は登録を残す（再試行可）。
-            // 既に停止済み（`Stopped` の InvalidState）なら停止成功として扱い、登録を外す。
-            State::Created(h) | State::Running(h) => match self.backend.stop_graceful(h) {
-                Ok(route) => route,
+            State::Created(h) | State::Running(h) => match self.backend.stop(h) {
+                Ok(()) => StopRoute::Forced,
                 Err(e) if e.is_already_halted() => StopRoute::AlreadyStopped,
                 Err(e) => return Err(backend_to_plugin(&e)),
             },
-            State::LaunchFailed => {
-                return Err(PluginError::new(
-                    PluginErrorCode::FailedPrecondition,
-                    "previous launch failed and VM shutdown is unconfirmed",
-                ));
-            }
+            State::LaunchFailed => return Err(launch_unconfirmed()),
         };
-        let instance = entry.instance;
         self.entries.remove(body.id.as_str());
-        Ok((status(body.id, RuntimeState::Stopped, instance), route))
+        Ok((RuntimeResponse::Deleted(IdBody { id: body.id }), route))
+    }
+
+    /// ゲストの `state` を中継し、その状態を返す（MAC-4）。登録は変えない。
+    ///
+    /// - pid は返さない（ゲストの pid はホストの pid ではない）。終了コードも返さない
+    /// - ゲストの出力が読めない・知らない状態は `INTERNAL`（固定文言。出力は反射しない。ERR-1）
+    fn state(&mut self, body: IdBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
+        let (stdout, _, instance) =
+            self.relay_to_entry(&body.id, started, Duration::ZERO, GuestCommand::State)?;
+        let state = parse_guest_state(&stdout)
+            .ok_or_else(|| PluginError::new(PluginErrorCode::Internal, MSG_GUEST_STATE_INVALID))?;
+        Ok(status(body.id, state, instance))
     }
 }
 
@@ -1189,19 +1261,16 @@ impl<B: MacosBackend> TypedRequestHandler for MacosRuntimeAdapter<B> {
             RuntimeRequest::Ping => return Ok(RuntimeResponse::Pong),
             RuntimeRequest::Create(body) => (0, "create", self.create(body, started)),
             RuntimeRequest::Start(body) => (1, "start", self.start(body, started)),
-            RuntimeRequest::Stop(body) => {
-                let result = self.stop(body).map(|(response, route)| {
+            RuntimeRequest::Stop(body) => (2, "stop", self.stop(body, started)),
+            RuntimeRequest::Kill(body) => (3, "kill", self.kill(body, started)),
+            RuntimeRequest::Delete(body) => {
+                let result = self.delete(body, started).map(|(response, route)| {
                     stop_route = Some(route);
                     response
                 });
-                (2, "stop", result)
+                (4, "delete", result)
             }
-            RuntimeRequest::Kill(_) | RuntimeRequest::Delete(_) | RuntimeRequest::State(_) => {
-                return Err(PluginError::new(
-                    PluginErrorCode::Unimplemented,
-                    MSG_UNIMPLEMENTED,
-                ));
-            }
+            RuntimeRequest::State(body) => (5, "state", self.state(body, started)),
         };
         let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let slot = usize::from(result.is_err());
@@ -1242,6 +1311,13 @@ fn not_found() -> PluginError {
     PluginError::new(PluginErrorCode::NotFound, "container not found")
 }
 
+fn launch_unconfirmed() -> PluginError {
+    PluginError::new(
+        PluginErrorCode::FailedPrecondition,
+        "previous launch failed and VM shutdown is unconfirmed",
+    )
+}
+
 /// bundle が共有ルートの配下にあると確かめ、bundle のディレクトリだけを VM へ渡す共有と、ゲスト側の bundle の
 /// パスを返す（MAC-4・SEC-4）。
 ///
@@ -1275,25 +1351,60 @@ enum GuestCommand<'a> {
     Create { bundle: &'a str },
     /// `start`（グローバルの `--guest-cgroup` を付け、systemd を使わない起動にする）。
     Start,
+    /// `stop --signal <番号>`（停止の意図を立てる）。
+    Stop { signal: &'a str },
+    /// `kill <id> <番号>`（意図を立てない。シグナルは ID の後ろの位置引数）。
+    Kill { signal: &'a str },
+    /// `delete`（`--force` は付けない。force の delete は中継しない）。
+    Delete,
+    /// `state`（状態を 1 行の JSON で stdout へ出す）。
+    State,
 }
 
-/// ゲスト内 CLI へ渡す argv を組む（create・start の組み立てはここだけ。MAC-4・CLI-1）。
+/// ゲスト内 CLI へ渡す argv を組む（中継する argv の組み立てはここだけ。MAC-4・CLI-1）。
 ///
-/// - 先頭に [`GUEST_STATE_ROOT`] の `--root` を置き、create と start で同じ状態ルートを使う
+/// - 先頭に [`GUEST_STATE_ROOT`] の `--root` を置き、どの操作も同じ状態ルートを使う
 /// - ID の直前に `--` を置き、`-` で始まる ID をオプションと取り違えさせない（`RuntimeId` は `-` 始まりを受ける）
 fn guest_argv<'a>(cmd: GuestCommand<'a>, id: &'a RuntimeId) -> Vec<&'a [u8]> {
     let mut argv: Vec<&[u8]> = vec![b"--root", GUEST_STATE_ROOT.as_bytes()];
+    let mut tail = None;
     match cmd {
         GuestCommand::Create { bundle } => {
             argv.extend([b"create".as_slice(), b"--bundle", bundle.as_bytes()]);
         }
         GuestCommand::Start => argv.extend([b"--guest-cgroup".as_slice(), b"start"]),
+        GuestCommand::Stop { signal } => {
+            argv.extend([b"stop".as_slice(), b"--signal", signal.as_bytes()]);
+        }
+        GuestCommand::Kill { signal } => {
+            argv.push(b"kill");
+            tail = Some(signal.as_bytes());
+        }
+        GuestCommand::Delete => argv.push(b"delete"),
+        GuestCommand::State => argv.push(b"state"),
     }
     argv.extend([b"--".as_slice(), id.as_str().as_bytes()]);
+    argv.extend(tail);
     argv
 }
 
-/// 残りの予算から期限を決めてゲストへ中継する。予算が残らなければ中継せず `no-time` を返す（REPAIR-5）。
+/// ゲスト内 CLI の `state` の出力の 1 行 JSON から状態を読む。読めない・知らない状態は `None`（MAC-4）。
+fn parse_guest_state(stdout: &[u8]) -> Option<RuntimeState> {
+    #[derive(Deserialize)]
+    struct GuestState {
+        status: String,
+    }
+    let parsed: GuestState = serde_json::from_slice(stdout).ok()?;
+    match parsed.status.as_str() {
+        "creating" => Some(RuntimeState::Creating),
+        "created" => Some(RuntimeState::Created),
+        "running" => Some(RuntimeState::Running),
+        "stopped" => Some(RuntimeState::Stopped),
+        _ => None,
+    }
+}
+
+/// 残りの予算から期限を決めてゲストへ中継する。予算が残らなければ中継せず `no-time` と空の stdout を返す（REPAIR-5）。
 ///
 /// 期限は `budget` - 経過 - 接続 - 応答の余裕 - `reserve`（中継の後に要る時間）で、[`RELAY_MAX_DEADLINE`] まで。
 fn relay_within<B: MacosBackend>(
@@ -1303,7 +1414,7 @@ fn relay_within<B: MacosBackend>(
     started: Instant,
     reserve: Duration,
     argv: &[&[u8]],
-) -> RelayReport {
+) -> (RelayReport, Vec<u8>) {
     let deadline = budget
         .saturating_sub(started.elapsed())
         .saturating_sub(
@@ -1313,10 +1424,11 @@ fn relay_within<B: MacosBackend>(
         )
         .min(RELAY_MAX_DEADLINE);
     if deadline < Duration::from_millis(1) {
-        return RelayReport {
+        let report = RelayReport {
             outcome: Err(RELAY_NO_TIME),
             elapsed: Duration::ZERO,
         };
+        return (report, Vec::new());
     }
     backend.relay(handle, deadline, argv)
 }
@@ -1812,10 +1924,6 @@ mod tests {
         /// 設定されていれば launch がこの失敗を返す（`PlatformError` を要求どおりに写すかの照合用）。
         launch_error: Option<PlatformError>,
         stopped: Vec<u32>,
-        /// `stop_graceful` を呼ばれた VM（`stop` 操作の協調停止。`stop_all` は呼ばない。MAC-4・#2270）。
-        graceful: Vec<u32>,
-        /// 設定されていれば `stop_graceful` が破壊的な停止を呼ばずにこの経路を返す。
-        graceful_route: Option<StopRoute>,
         fail_launch: bool,
         /// VM 生成前に確定する失敗（非 macOS 相当）を返す。
         unsupported_launch: bool,
@@ -1838,6 +1946,8 @@ mod tests {
         relay_deadlines: Vec<Duration>,
         /// 中継が先頭から返す結果（空なら終了コード 0）。
         relay_replies: std::collections::VecDeque<Result<ExitStatus, &'static str>>,
+        /// 終了コードを受けた中継が返す stdout（空なら空）。
+        relay_stdout: Vec<u8>,
     }
 
     #[derive(Clone, Default)]
@@ -1899,17 +2009,6 @@ mod tests {
                 .pop_front()
                 .unwrap_or(StopPoll::QueryFailed)
         }
-        fn stop_graceful(&self, h: &u32) -> Result<StopRoute, BackendError> {
-            let route = {
-                let mut c = self.0.borrow_mut();
-                c.graceful.push(*h);
-                c.graceful_route
-            };
-            match route {
-                Some(r) => Ok(r),
-                None => self.stop(h).map(|()| StopRoute::Forced),
-            }
-        }
         fn stop(&self, h: &u32) -> Result<(), BackendError> {
             let mut c = self.0.borrow_mut();
             if c.halted_stop {
@@ -1942,7 +2041,7 @@ mod tests {
             c.stopped.push(*h);
             Ok(())
         }
-        fn relay(&self, _h: &u32, deadline: Duration, argv: &[&[u8]]) -> RelayReport {
+        fn relay(&self, _h: &u32, deadline: Duration, argv: &[&[u8]]) -> (RelayReport, Vec<u8>) {
             let mut c = self.0.borrow_mut();
             c.relayed.push(
                 argv.iter()
@@ -1951,13 +2050,20 @@ mod tests {
             );
             c.relay_deadlines.push(deadline);
             c.relay_at.push(Instant::now());
-            RelayReport {
-                outcome: c
-                    .relay_replies
-                    .pop_front()
-                    .unwrap_or(Ok(ExitStatus::Code(0))),
+            let outcome = c
+                .relay_replies
+                .pop_front()
+                .unwrap_or(Ok(ExitStatus::Code(0)));
+            let stdout = if outcome.is_ok() {
+                c.relay_stdout.clone()
+            } else {
+                Vec::new()
+            };
+            let report = RelayReport {
+                outcome,
                 elapsed: Duration::from_micros(7),
-            }
+            };
+            (report, stdout)
         }
     }
 
@@ -2186,7 +2292,7 @@ mod tests {
         }
 
         /// PLUG-1・MAC-4・#2281: create が固定の kernel・initrd・cmdline と共有で launch を 1 回呼んでゲストの
-        /// create を、start がゲストの start を中継し、stop が協調停止を 1 回呼ぶ。応答は instance を保つ。
+        /// create を、start・stop・delete が同名の操作を中継する。VM は delete で止める。応答は instance を保つ。
         #[test]
         fn plug1_mac1_4691_create_start_stop_status() {
             let fx = fixture("flow");
@@ -2232,12 +2338,32 @@ mod tests {
                     ],
                 ]
             );
+            // stop はゲストへ中継するだけで VM を止めない。delete が VM を止めて登録を外す。
             assert_eq!(
                 a.handle(stop("c1")).expect("stop"),
-                st("c1", RuntimeState::Stopped, 1)
+                st("c1", RuntimeState::Running, 1)
+            );
+            assert!(f.0.borrow().stopped.is_empty());
+            assert_eq!(
+                a.handle(delete("c1", false)).expect("delete"),
+                RuntimeResponse::Deleted(IdBody { id: rid("c1") })
             );
             assert_eq!(f.0.borrow().stopped, vec![1]);
-            assert_eq!(f.0.borrow().graceful, vec![1]);
+            assert_eq!(
+                f.0.borrow().relayed[2..],
+                [
+                    vec![
+                        "--root",
+                        GUEST_STATE_ROOT,
+                        "stop",
+                        "--signal",
+                        "15",
+                        "--",
+                        "c1"
+                    ],
+                    vec!["--root", GUEST_STATE_ROOT, "delete", "--", "c1"],
+                ]
+            );
             assert_eq!(
                 err_of(a.handle(start("c1"))),
                 (PluginErrorCode::NotFound, "container not found".to_string())
@@ -2705,7 +2831,7 @@ mod tests {
                 "{}",
                 lines[5]
             );
-            ok(&mut a, stop("a"));
+            ok(&mut a, delete("a", true));
             assert_eq!(events.borrow().last().map(|e| e.relay), Some(None));
         }
 
@@ -2890,18 +3016,21 @@ mod tests {
             let ok_run = RelayRun {
                 result: Ok(RelayOutput {
                     status: ExitStatus::Code(3),
-                    stdout: Vec::new(),
+                    stdout: b"out".to_vec(),
                     stderr: Vec::new(),
                 }),
                 elapsed,
                 stdin_eof_error: None,
             };
             assert_eq!(
-                report_from_run(&ok_run),
-                RelayReport {
-                    outcome: Ok(ExitStatus::Code(3)),
-                    elapsed
-                }
+                report_from_run(ok_run),
+                (
+                    RelayReport {
+                        outcome: Ok(ExitStatus::Code(3)),
+                        elapsed
+                    },
+                    b"out".to_vec()
+                )
             );
             let err_run = RelayRun {
                 result: Err(RelayError::Closed),
@@ -2909,11 +3038,14 @@ mod tests {
                 stdin_eof_error: None,
             };
             assert_eq!(
-                report_from_run(&err_run),
-                RelayReport {
-                    outcome: Err("closed"),
-                    elapsed
-                }
+                report_from_run(err_run),
+                (
+                    RelayReport {
+                        outcome: Err("closed"),
+                        elapsed
+                    },
+                    Vec::new()
+                )
             );
         }
 
@@ -2940,7 +3072,7 @@ mod tests {
             );
             assert_eq!(
                 a.handle(stop("b")).expect("stop"),
-                st("b", RuntimeState::Stopped, 1)
+                st("b", RuntimeState::Created, 1)
             );
         }
 
@@ -2978,55 +3110,41 @@ mod tests {
             );
         }
 
-        /// PLUG-1・#4691: kill / delete / state は `UNIMPLEMENTED` の固定文言で、登録・計測に触れない。
-        #[test]
-        fn plug1_4691_kill_delete_state_unimplemented() {
-            let fx = fixture("unimpl");
-            let events: Rc<RefCell<Vec<OpEvent>>> = Rc::default();
-            let sink = Rc::clone(&events);
-            let (a, f) = adapter(&fx);
-            let mut a = a.with_op_sink(move |e| sink.borrow_mut().push(e.clone()));
-            create_ok(&mut a, "a", &fx.bundle);
-            ok(&mut a, start("a"));
-            let before = events.borrow().len();
-            let reqs = [
-                RuntimeRequest::Kill(KillBody {
-                    id: rid("a"),
-                    signal: RuntimeSignal::new(9).expect("signal"),
-                    target: RuntimeKillTarget::Init,
-                    stop_intent: false,
-                }),
-                RuntimeRequest::Delete(DeleteBody {
-                    id: rid("a"),
-                    force: true,
-                }),
-                RuntimeRequest::State(IdBody { id: rid("a") }),
-            ];
-            for req in reqs {
-                assert_eq!(
-                    err_of(a.handle(req)),
-                    (
-                        PluginErrorCode::Unimplemented,
-                        "operation is not implemented".to_string()
-                    )
-                );
-            }
-            assert_eq!(events.borrow().len(), before);
-            assert!(f.0.borrow().stopped.is_empty());
-            assert_eq!(
-                a.handle(stop("a")).expect("stop"),
-                st("a", RuntimeState::Stopped, 1)
-            );
+        fn kill(
+            id: &str,
+            signal: u8,
+            target: RuntimeKillTarget,
+            stop_intent: bool,
+        ) -> RuntimeRequest {
+            RuntimeRequest::Kill(KillBody {
+                id: rid(id),
+                signal: RuntimeSignal::new(signal).expect("signal"),
+                target,
+                stop_intent,
+            })
         }
 
-        /// PLUG-1・REPAIR-3・#4691: 協調停止（SIGTERM・5000 ms）と一致しない stop は、停止を呼ばず登録を残して
-        /// `UNIMPLEMENTED` の固定文言で断る。一致する指定は止める。
+        fn delete(id: &str, force: bool) -> RuntimeRequest {
+            RuntimeRequest::Delete(DeleteBody { id: rid(id), force })
+        }
+
+        fn state(id: &str) -> RuntimeRequest {
+            RuntimeRequest::State(IdBody { id: rid(id) })
+        }
+
+        fn guest(args: &[&str]) -> Vec<String> {
+            let mut v = vec!["--root".to_string(), GUEST_STATE_ROOT.to_string()];
+            v.extend(args.iter().map(|s| (*s).to_string()));
+            v
+        }
+
+        /// MAC-4・PLUG-1・#2281: stop・kill・state は argv を組んでゲストへ中継し、VM を止めず登録の状態を返す。
+        /// stop はどのシグナルも中継し猶予は渡さない。`stop_intent` の kill は stop として中継する。
         #[test]
-        fn plug1_repair3_4691_stop_rejects_unsupported_signal_and_grace() {
-            let fx = fixture("stop-spec");
+        fn mac4_plug1_2281_stop_kill_state_relay_argv() {
+            let fx = fixture("relay-argv");
             let (mut a, f) = adapter(&fx);
             create_ok(&mut a, "a", &fx.bundle);
-            ok(&mut a, start("a"));
             let stop_with = |signal: u8, grace: u64| {
                 RuntimeRequest::Stop(StopBody {
                     id: rid("a"),
@@ -3034,23 +3152,203 @@ mod tests {
                     grace_ms: StopGraceMillis::new(grace).expect("grace"),
                 })
             };
-            for (signal, grace) in [(9, 5_000), (2, 5_000), (15, 0), (15, 4_999), (15, 10_000)] {
-                assert_eq!(
-                    err_of(a.handle(stop_with(signal, grace))),
-                    (
-                        PluginErrorCode::Unimplemented,
-                        "only SIGTERM with a 5000 ms grace period is supported".to_string()
-                    ),
-                    "signal={signal} grace={grace}"
-                );
-            }
-            assert!(f.0.borrow().graceful.is_empty());
-            assert!(f.0.borrow().stopped.is_empty());
             assert_eq!(
-                a.handle(stop_with(15, 5_000)).expect("stop"),
+                a.handle(stop_with(9, 0)).expect("stop"),
+                st("a", RuntimeState::Created, 1)
+            );
+            ok(&mut a, start("a"));
+            assert_eq!(
+                a.handle(kill("a", 2, RuntimeKillTarget::Init, false))
+                    .expect("kill"),
+                st("a", RuntimeState::Running, 1)
+            );
+            assert_eq!(
+                a.handle(kill("a", 15, RuntimeKillTarget::Init, true))
+                    .expect("kill"),
+                st("a", RuntimeState::Running, 1)
+            );
+            f.0.borrow_mut().relay_stdout =
+                br#"{"ociVersion":"1.2.0","id":"a","status":"stopped","pid":0}"#.to_vec();
+            assert_eq!(
+                a.handle(state("a")).expect("state"),
                 st("a", RuntimeState::Stopped, 1)
             );
-            assert_eq!(f.0.borrow().graceful, vec![1]);
+            let c = f.0.borrow();
+            assert_eq!(
+                c.relayed[1..],
+                [
+                    guest(&["stop", "--signal", "9", "--", "a"]),
+                    c.relayed[2].clone(),
+                    guest(&["kill", "--", "a", "2"]),
+                    guest(&["stop", "--signal", "15", "--", "a"]),
+                    guest(&["state", "--", "a"]),
+                ]
+            );
+            assert_eq!(c.relayed[2][2], "--guest-cgroup");
+            assert!(c.stopped.is_empty());
+        }
+
+        /// MAC-4・ERR-1・#2281: ゲストの state の出力を読み、知らない状態・読めない出力は `INTERNAL` の固定文言。
+        #[test]
+        fn mac4_err1_2281_state_parses_guest_status() {
+            let fx = fixture("state-parse");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            for (out, want) in [
+                (r#"{"status":"creating"}"#, RuntimeState::Creating),
+                (r#"{"status":"created","pid":3}"#, RuntimeState::Created),
+                (r#"{"status":"running"}"#, RuntimeState::Running),
+                (r#"{"status":"stopped"}"#, RuntimeState::Stopped),
+            ] {
+                f.0.borrow_mut().relay_stdout = out.as_bytes().to_vec();
+                assert_eq!(
+                    a.handle(state("a")).expect("state"),
+                    st("a", want, 1),
+                    "{out}"
+                );
+            }
+            for out in [r#"{"status":"paused"}"#, "", "not json", r#"{"id":"a"}"#] {
+                f.0.borrow_mut().relay_stdout = out.as_bytes().to_vec();
+                assert_eq!(
+                    err_of(a.handle(state("a"))),
+                    (
+                        PluginErrorCode::Internal,
+                        MSG_GUEST_STATE_INVALID.to_string()
+                    ),
+                    "{out:?}"
+                );
+            }
+            assert!(f.0.borrow().stopped.is_empty());
+        }
+
+        /// MAC-4・#2281: 全プロセス宛ての kill は中継の前に `UNIMPLEMENTED`。未登録の stop・kill・delete・state は
+        /// 中継の前に `NOT_FOUND`。
+        #[test]
+        fn mac4_2281_refusals_before_relay() {
+            let fx = fixture("refuse");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            let before = f.0.borrow().relayed.len();
+            assert_eq!(
+                err_of(a.handle(kill("a", 9, RuntimeKillTarget::AllProcesses, false))),
+                (
+                    PluginErrorCode::Unimplemented,
+                    MSG_KILL_ALL_UNSUPPORTED.to_string()
+                )
+            );
+            for req in [
+                stop("x"),
+                kill("x", 9, RuntimeKillTarget::Init, false),
+                delete("x", false),
+                delete("x", true),
+                state("x"),
+            ] {
+                assert_eq!(
+                    err_of(a.handle(req)),
+                    (PluginErrorCode::NotFound, "container not found".to_string())
+                );
+            }
+            assert_eq!(f.0.borrow().relayed.len(), before);
+            assert!(f.0.borrow().stopped.is_empty());
+        }
+
+        /// MAC-4・REPAIR-3・#2281: stop・kill・state・delete の中継の失敗は VM を止めず登録を残す（終了コードからは
+        /// 未実行と言えない）。後の force の delete は中継せずに VM を止めて登録を外す。
+        #[test]
+        fn mac4_repair3_2281_relay_failure_keeps_vm_and_entry() {
+            let fx = fixture("relay-fail");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            ok(&mut a, start("a"));
+            let cases = [
+                (Ok(ExitStatus::Code(2)), PluginErrorCode::InvalidArgument),
+                (Err("timeout"), PluginErrorCode::Timeout),
+                (Err("closed"), PluginErrorCode::Unavailable),
+                (Err("rejected-spawn"), PluginErrorCode::Unavailable),
+                (Ok(ExitStatus::Signal(9)), PluginErrorCode::Internal),
+            ];
+            for (reply, code) in cases {
+                for req in [
+                    stop("a"),
+                    kill("a", 9, RuntimeKillTarget::Init, false),
+                    state("a"),
+                    delete("a", false),
+                ] {
+                    f.0.borrow_mut().relay_replies.push_back(reply);
+                    assert_eq!(err_of(a.handle(req.clone())).0, code, "{reply:?} {req:?}");
+                }
+            }
+            assert!(f.0.borrow().stopped.is_empty());
+            let relayed = f.0.borrow().relayed.len();
+            assert_eq!(
+                a.handle(delete("a", true)).expect("delete"),
+                RuntimeResponse::Deleted(IdBody { id: rid("a") })
+            );
+            assert_eq!(f.0.borrow().relayed.len(), relayed);
+            assert_eq!(f.0.borrow().stopped, vec![1]);
+            assert_eq!(err_of(a.handle(state("a"))).0, PluginErrorCode::NotFound);
+        }
+
+        /// MAC-4・REPAIR-3・#2281: delete の中継の後に VM を止められなければ登録を残し、force の delete で
+        /// 再試行できる。止まっていた VM は already_stopped として登録を外す。
+        #[test]
+        fn mac4_repair3_2281_delete_stop_failure_keeps_entry() {
+            let fx = fixture("delete-stop-fail");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            create_ok(&mut a, "b", &fx.bundle);
+            f.0.borrow_mut().error_stop = true;
+            assert_eq!(
+                err_of(a.handle(delete("a", false))),
+                (
+                    PluginErrorCode::FailedPrecondition,
+                    "vm.invalid_state: cannot stop the virtual machine in state Error".to_string()
+                )
+            );
+            assert_eq!(a.stop_all().remaining, 2);
+            f.0.borrow_mut().error_stop = false;
+            let relayed = f.0.borrow().relayed.len();
+            ok(&mut a, delete("a", true));
+            assert_eq!(f.0.borrow().relayed.len(), relayed);
+            assert_eq!(f.0.borrow().stopped, vec![1]);
+            f.0.borrow_mut().halted_stop = true;
+            assert_eq!(
+                a.handle(delete("b", false)).expect("delete"),
+                RuntimeResponse::Deleted(IdBody { id: rid("b") })
+            );
+            assert_eq!(
+                f.0.borrow().relayed.last().cloned(),
+                Some(guest(&["delete", "--", "b"]))
+            );
+            assert_eq!(a.stop_all().remaining, 0);
+        }
+
+        /// MAC-4・REPAIR-3・#2281: delete の中継が期限切れで終わり、ゲストでは消えていた場合、再試行の delete は
+        /// ゲストの NOT_FOUND（終了コード 3）を受けて VM を止め、登録を外す。
+        #[test]
+        fn mac4_repair3_2281_delete_retry_after_guest_removed_converges() {
+            let fx = fixture("delete-retry");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            f.0.borrow_mut().relay_replies.push_back(Err("timeout"));
+            assert_eq!(
+                err_of(a.handle(delete("a", false))).0,
+                PluginErrorCode::Timeout
+            );
+            assert!(f.0.borrow().stopped.is_empty());
+            f.0.borrow_mut()
+                .relay_replies
+                .push_back(Ok(ExitStatus::Code(3)));
+            assert_eq!(
+                a.handle(delete("a", false)).expect("delete"),
+                RuntimeResponse::Deleted(IdBody { id: rid("a") })
+            );
+            assert_eq!(f.0.borrow().stopped, vec![1]);
+            assert_eq!(
+                err_of(a.handle(delete("a", false))),
+                (PluginErrorCode::NotFound, "container not found".to_string())
+            );
+            assert_eq!(f.0.borrow().relayed.len(), 3);
         }
 
         /// TASK-115.5・REPAIR-4: ping は pong を返し、launch / stop を呼ばず、計測イベントも出さず、
@@ -3315,7 +3613,7 @@ mod tests {
             create_ok(&mut a, "SECRETID", &fx.bundle);
             ok(&mut a, start("SECRETID"));
             err_of(a.handle(start("SECRETID")));
-            ok(&mut a, stop("SECRETID"));
+            ok(&mut a, delete("SECRETID", false));
             let bind = bundle_with(&fx.dir, "bind", r#"{"mounts":[{"type":"bind"}]}"#);
             err_of(a.handle(create("SECRETID", &bind, None)));
             let ev = events.borrow();
@@ -3326,7 +3624,7 @@ mod tests {
                     ("create", None),
                     ("start", None),
                     ("start", Some("FAILED_PRECONDITION")),
-                    ("stop", None),
+                    ("delete", None),
                     ("create", Some("UNIMPLEMENTED")),
                 ]
             );
@@ -3339,94 +3637,76 @@ mod tests {
             assert!(!line.contains("SECRETID"));
         }
 
-        /// REPAIR-4・MAC-4（#4769）: 停止経路の語彙は固定の綴りで、`Vm::shutdown` の結果のうちゲストが
-        /// 自ら止まった場合だけを graceful、強制停止はどの理由でも forced に写す。
+        /// REPAIR-4・MAC-4（#4769）: 停止経路の語彙は固定の綴り。
         #[test]
-        fn repair4_mac4_4769_stop_route_vocabulary_and_outcome_mapping() {
-            use fandhe_container_platform_macos::vm::ForceReason;
-            let forced = [
-                ForceReason::NotRequestable {
-                    state: VmState::Paused,
-                },
-                ForceReason::RequestFailed {
-                    domain: "d".into(),
-                    code: 1,
-                },
-                ForceReason::RequestUnresponsive,
-                ForceReason::Deadline,
-            ];
-            let mut got: Vec<_> = [
-                ShutdownOutcome::AlreadyStopped,
-                ShutdownOutcome::GuestStopped,
-            ]
-            .into_iter()
-            .chain(forced.map(|reason| ShutdownOutcome::Forced { reason }))
-            .map(|o| StopRoute::from_outcome(&o).as_str())
-            .collect();
+        fn repair4_mac4_4769_stop_route_vocabulary() {
             assert_eq!(
-                got.drain(..2).collect::<Vec<_>>(),
-                ["already_stopped", "graceful"]
+                [
+                    StopRoute::AlreadyStopped,
+                    StopRoute::Graceful,
+                    StopRoute::Forced
+                ]
+                .map(StopRoute::as_str),
+                ["already_stopped", "graceful", "forced"]
             );
-            assert_eq!(got, ["forced"; 4]);
         }
 
-        /// REPAIR-4・MAC-4・PLUG-1（#4769）: stop の `plugin.op` 行は末尾に止まった経路を足し、失敗では
-        /// 足さない（既存の項目と順序は変えない）。start 前の VM も止める。
+        /// REPAIR-4・MAC-4・PLUG-1（#4769・#2281）: delete の `plugin.op` 行は VM の止まり方を中継の項目の前に足し、
+        /// 失敗では足さない。stop の行は経路を持たない（VM を止めない）。
         #[test]
-        fn repair4_mac4_plug1_4769_stop_op_event_line_carries_route() {
+        fn repair4_mac4_plug1_2281_delete_op_event_line_carries_route() {
             let fx = fixture("stoproute");
             let events: Rc<RefCell<Vec<OpEvent>>> = Rc::default();
             let sink = Rc::clone(&events);
             let (a, f) = adapter(&fx);
             let mut a = a.with_op_sink(move |e| sink.borrow_mut().push(e.clone()));
-            let routes = [
-                Some(StopRoute::Graceful),
-                None,
-                Some(StopRoute::AlreadyStopped),
-            ];
-            for (id, route) in ["g", "f", "h"].into_iter().zip(routes) {
+            for id in ["f", "h", "c", "e"] {
                 create_ok(&mut a, id, &fx.bundle);
-                ok(&mut a, start(id));
-                f.0.borrow_mut().graceful_route = route;
-                ok(&mut a, stop(id));
             }
-            f.0.borrow_mut().graceful_route = None;
-            create_ok(&mut a, "c", &fx.bundle);
-            ok(&mut a, stop("c"));
-            create_ok(&mut a, "e", &fx.bundle);
-            ok(&mut a, start("e"));
+            ok(&mut a, start("f"));
+            ok(&mut a, stop("f"));
+            ok(&mut a, delete("f", false));
+            f.0.borrow_mut().halted_stop = true;
+            ok(&mut a, delete("h", false));
+            f.0.borrow_mut().halted_stop = false;
+            ok(&mut a, delete("c", true));
             f.0.borrow_mut().fail_stop = true;
-            err_of(a.handle(stop("e")));
+            err_of(a.handle(delete("e", true)));
             let lines: Vec<_> = events
                 .borrow()
                 .iter()
-                .filter(|e| e.op == "stop")
+                .filter(|e| e.op == "stop" || e.op == "delete")
                 .map(|e| {
                     OpEvent {
                         latency_us: 0,
+                        relay: e.relay.map(|r| RelayReport {
+                            elapsed: Duration::ZERO,
+                            ..r
+                        }),
                         ..e.clone()
                     }
                     .to_json_line()
                 })
                 .collect();
-            let head = "{\"event\":\"plugin.op\",\"op\":\"stop\",\"result\":";
+            let head = "{\"event\":\"plugin.op\",\"op\":";
+            let relay = ",\"relay\":\"exit\",\"relay_exit\":0,\"relay_us\":0";
             assert_eq!(
                 lines,
                 [
                     format!(
-                        "{head}\"ok\",\"latency_us\":0,\"ok_total\":1,\"err_total\":0,\"stop_route\":\"graceful\"}}"
+                        "{head}\"stop\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":1,\"err_total\":0{relay}}}"
                     ),
                     format!(
-                        "{head}\"ok\",\"latency_us\":0,\"ok_total\":2,\"err_total\":0,\"stop_route\":\"forced\"}}"
+                        "{head}\"delete\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":1,\"err_total\":0,\"stop_route\":\"forced\"{relay}}}"
                     ),
                     format!(
-                        "{head}\"ok\",\"latency_us\":0,\"ok_total\":3,\"err_total\":0,\"stop_route\":\"already_stopped\"}}"
+                        "{head}\"delete\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":2,\"err_total\":0,\"stop_route\":\"already_stopped\"{relay}}}"
                     ),
                     format!(
-                        "{head}\"ok\",\"latency_us\":0,\"ok_total\":4,\"err_total\":0,\"stop_route\":\"forced\"}}"
+                        "{head}\"delete\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":3,\"err_total\":0,\"stop_route\":\"forced\"}}"
                     ),
                     format!(
-                        "{head}\"err\",\"code\":\"UNIMPLEMENTED\",\"latency_us\":0,\"ok_total\":4,\"err_total\":1}}"
+                        "{head}\"delete\",\"result\":\"err\",\"code\":\"UNIMPLEMENTED\",\"latency_us\":0,\"ok_total\":3,\"err_total\":1}}"
                     ),
                 ]
             );
@@ -3490,7 +3770,7 @@ mod tests {
         }
 
         /// TASK-115.3・REPAIR-3: VM 生成前に確定した create の失敗は登録を残さず、同じ ID で作り直せる。
-        /// start 前の VM も stop で止めて登録を外せる。
+        /// start 前の VM も delete で止めて登録を外せる。
         #[test]
         fn task115_3_repair3_pre_vm_failure_keeps_created() {
             let fx = fixture("prevm");
@@ -3507,10 +3787,10 @@ mod tests {
             assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
             create_ok(&mut a, "a", &fx.bundle);
             assert_eq!(
-                a.handle(stop("a")).expect("stop created"),
-                st("a", RuntimeState::Stopped, 2)
+                a.handle(delete("a", false)).expect("delete created"),
+                RuntimeResponse::Deleted(IdBody { id: rid("a") })
             );
-            assert_eq!(f.0.borrow().graceful, vec![1]);
+            assert_eq!(f.0.borrow().stopped, vec![1]);
             create_ok(&mut a, "a", &fx.bundle);
         }
 
@@ -3566,8 +3846,8 @@ mod tests {
             );
         }
 
-        /// TASK-115.3・REPAIR-3: stop 失敗は登録を残す。停止済み VM の InvalidState は停止成功として
-        /// 登録を外す。
+        /// TASK-115.3・REPAIR-3: delete の VM の停止の失敗は登録を残す。停止済み VM の InvalidState は停止成功
+        /// として登録を外す。
         #[test]
         fn task115_3_mac1_stop_failure_and_already_halted() {
             let fx = fixture("retry");
@@ -3578,18 +3858,18 @@ mod tests {
             }
             f.0.borrow_mut().fail_stop = true;
             assert_eq!(
-                err_of(a.handle(stop("a"))),
+                err_of(a.handle(delete("a", false))),
                 (
                     PluginErrorCode::Unimplemented,
                     MSG_UNSUPPORTED_HOST.to_string()
                 )
             );
             f.0.borrow_mut().fail_stop = false;
-            ok(&mut a, stop("a"));
+            ok(&mut a, delete("a", true));
             f.0.borrow_mut().halted_stop = true;
             assert_eq!(
-                a.handle(stop("b")).expect("stop"),
-                st("b", RuntimeState::Stopped, 2)
+                a.handle(delete("b", false)).expect("delete"),
+                RuntimeResponse::Deleted(IdBody { id: rid("b") })
             );
             assert_eq!(
                 a.stop_all(),
@@ -3604,7 +3884,7 @@ mod tests {
         }
 
         /// TASK-115.3・REPAIR-3: `Error` 状態で停止要求が拒否された VM は停止未確認として登録を残し、
-        /// `stop` は失敗、`stop_all` は `remaining` に数える。`Stopped` を確認できた再試行で登録が外れる。
+        /// `delete` は失敗、`stop_all` は `remaining` に数える。`Stopped` を確認できた再試行で登録が外れる。
         #[test]
         fn task115_3_repair3_error_state_stop_is_not_confirmed() {
             let fx = fixture("error-state");
@@ -3613,7 +3893,7 @@ mod tests {
             ok(&mut a, start("a"));
             f.0.borrow_mut().error_stop = true;
             assert_eq!(
-                err_of(a.handle(stop("a"))),
+                err_of(a.handle(delete("a", true))),
                 (
                     PluginErrorCode::FailedPrecondition,
                     "vm.invalid_state: cannot stop the virtual machine in state Error".to_string()
@@ -3623,8 +3903,8 @@ mod tests {
             f.0.borrow_mut().error_stop = false;
             f.0.borrow_mut().halted_stop = true;
             assert_eq!(
-                a.handle(stop("a")).expect("stop"),
-                st("a", RuntimeState::Stopped, 1)
+                a.handle(delete("a", true)).expect("delete"),
+                RuntimeResponse::Deleted(IdBody { id: rid("a") })
             );
             assert_eq!(a.stop_all().remaining, 0);
         }
@@ -3708,7 +3988,6 @@ mod tests {
                 }
             );
             assert_eq!(f.0.borrow().stopped, vec![1, 2, 3]);
-            assert!(f.0.borrow().graceful.is_empty());
             assert_eq!(PLUGIN_STOP_GRACE, Duration::from_secs(5));
             assert!(
                 LAUNCH_STATE_QUERY_TIMEOUT * 2 + PLUGIN_STOP_GRACE + LAUNCH_STOP_TIMEOUT

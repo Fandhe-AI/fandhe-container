@@ -90,6 +90,32 @@ pub fn emit_ready<O: GuestOps>(ops: &mut O) {
     ops.write_line(&ReportLine::ready());
 }
 
+/// 待ち受けの開始の差し替え口（[`listen_then_report`] が順序を決める）。
+pub trait BootOps: GuestOps {
+    /// 中継の受け口（Linux では `Gate`）。
+    type Relay;
+    /// 電源ボタンの監視を始める。
+    fn start_power_button_watchers(&mut self);
+    /// 中継の vsock を listen して受け付けを始める。失敗は結果の行を出して `None`（中継なしで続ける）。
+    fn start_relay_listener(&mut self) -> Option<Self::Relay>;
+}
+
+/// 待ち受けを始めてから指示を処理し、ready を出す（MAC-4・CLI-1・#5315）。
+///
+/// - 前提: cgroup の委譲と `/run` の用意は済んでいる（受け付けた接続が CLI を起動しうるため）
+/// - 理由: ホストは mount 報告（無ければ VM の開始）を受けてすぐ中継へ再試行なしで接続する。報告より
+///   前に listen を済ませ、接続が待ち受けより先に届かないようにする。ready 直後の requestStop に備え電源ボタンも先に監視する
+pub fn listen_then_report<O: BootOps>(
+    cmdline: &str,
+    ops: &mut O,
+) -> (ProcessOutcome, Option<O::Relay>) {
+    ops.start_power_button_watchers();
+    let relay = ops.start_relay_listener();
+    let outcome = process_directives(cmdline, ops);
+    emit_ready(ops);
+    (outcome, relay)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +290,77 @@ mod tests {
         let out = process_directives("console=hvc0\n", &mut f);
         assert_eq!((out.mounted, out.failed, out.rejected_reports), (0, 0, 0));
         assert!(f.lines.is_empty() && f.events.is_empty());
+    }
+
+    /// 起動の後半の順序を記録する偽の ops。
+    #[derive(Default)]
+    struct BootFake {
+        inner: Fake,
+        listen_ok: bool,
+    }
+
+    impl GuestOps for BootFake {
+        type MountTarget = String;
+        fn ensure_mount_point(&mut self, mp: &MountPoint) -> Result<String, Errno> {
+            self.inner.ensure_mount_point(mp)
+        }
+        fn mount_virtiofs(&mut self, target: String, d: &Directive) -> Result<(), Errno> {
+            self.inner.mount_virtiofs(target, d)
+        }
+        fn write_line(&mut self, line: &ReportLine) {
+            self.inner.events.push(format!("line {}", line.as_str()));
+        }
+    }
+
+    impl BootOps for BootFake {
+        type Relay = &'static str;
+        fn start_power_button_watchers(&mut self) {
+            self.inner.events.push("power-button".into());
+        }
+        fn start_relay_listener(&mut self) -> Option<&'static str> {
+            self.inner.events.push("relay-listen".into());
+            self.listen_ok.then_some("gate")
+        }
+    }
+
+    /// MAC-4・CLI-1・#5315: listen は mount 報告より前、ready はすべての後。
+    #[test]
+    fn mac4_5315_listens_before_mount_report() {
+        let mut f = BootFake {
+            listen_ok: true,
+            ..BootFake::default()
+        };
+        let (out, relay) = listen_then_report("fandhe.virtiofs=a:/mnt/fandhe/a:ro", &mut f);
+        assert_eq!((out.mounted, relay), (1, Some("gate")));
+        assert_eq!(
+            f.inner.events,
+            vec![
+                "power-button",
+                "relay-listen",
+                "mkdir /mnt/fandhe/a",
+                "mount a /mnt/fandhe/a ro",
+                "line fandhe-guest: virtiofs-mount v1 tag=a result=ok",
+                "line fandhe-guest: init ready v1",
+            ]
+        );
+    }
+
+    /// MAC-4・#5315: listen に失敗しても mount・報告・ready は従来どおり進む。
+    #[test]
+    fn mac4_5315_listen_failure_still_reports_and_ready() {
+        let mut f = BootFake::default();
+        let (out, relay) = listen_then_report("fandhe.virtiofs=a:/mnt/fandhe/a:rw", &mut f);
+        assert_eq!((out.mounted, relay), (1, None));
+        assert_eq!(
+            f.inner.events,
+            vec![
+                "power-button",
+                "relay-listen",
+                "mkdir /mnt/fandhe/a",
+                "mount a /mnt/fandhe/a rw",
+                "line fandhe-guest: virtiofs-mount v1 tag=a result=ok",
+                "line fandhe-guest: init ready v1",
+            ]
+        );
     }
 }

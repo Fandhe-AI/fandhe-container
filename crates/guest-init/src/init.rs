@@ -12,7 +12,7 @@
 //! `shutdown::run`（全プロセスの停止 → `sync` → `reboot(RB_POWER_OFF)`）へ進む。power button の監視
 //! スレッド（[`start_power_button_watchers`]）は VZ の `requestStop` が届けるキー入力を `SIGPWR` に変える。
 //!
-//! ゲスト内 CLI の中継（MAC-4・CLI-1・#2273）: ready の前に vsock の受け口（[`start_relay_listener`]）を開く。
+//! ゲスト内 CLI の中継（MAC-4・CLI-1・#2273）: mount 報告の前に vsock の受け口（[`start_relay_listener`]）を開く。
 //! 中継が起動した子は子の表に入り、回収ループ・停止の手順の回収は表を通す（`TableWaiter`）。停止の手順の前に
 //! 受け口を止める（[`Gate::stop`]）。
 
@@ -31,7 +31,7 @@ use crate::link_probe::{RO_MOUNT, RW_MOUNT, link_plan, run_virtiofs_link};
 use crate::mountinfo::{MAX_MOUNTINFO_BYTES, check_dev_hardened};
 use crate::power_button::{self, MAX_INPUT_DEVICES};
 use crate::probe::{GUEST_MOUNT, decode_test_mode, probe_plan, run_virtiofs_io};
-use crate::process::{GuestOps, emit_ready, process_directives};
+use crate::process::{BootOps, GuestOps, listen_then_report};
 use crate::reap::{
     ChildWaiter, Event, MAX_REAP_BATCH, WaitResult, decode_wait_status, drain, reap_forever,
     reap_until_stop,
@@ -136,6 +136,18 @@ impl GuestOps for LinuxOps {
 
     fn write_line(&mut self, line: &ReportLine) {
         write_console_line(&mut self.console, line);
+    }
+}
+
+impl BootOps for LinuxOps {
+    type Relay = Arc<Gate>;
+
+    fn start_power_button_watchers(&mut self) {
+        start_power_button_watchers();
+    }
+
+    fn start_relay_listener(&mut self) -> Option<Arc<Gate>> {
+        start_relay_listener(self)
     }
 }
 
@@ -507,12 +519,9 @@ pub fn run() -> ! {
         Ok(s) => s,
         Err(e) => fatal(&mut ops, InitStage::Cmdline, e.errno()),
     };
-    let outcome = process_directives(&cmdline, &mut ops);
-    // ホストは ready 直後に requestStop を出しうるため、入力デバイスを開いて監視を始めてから ready を出す
-    // （取りこぼすと協調停止せず強制停止になる。MAC-4・#2270）。
-    start_power_button_watchers();
-    let gate = start_relay_listener(&mut ops);
-    emit_ready(&mut ops);
+    // 待ち受け → mount 報告 → ready の順（`listen_then_report` の doc）。委譲と /run の用意は上で済ませてあり、
+    // 受け付けた接続の CLI はその後に起動する。
+    let (outcome, gate) = listen_then_report(&cmdline, &mut ops);
     // 試験用プローブは ready の後（init 自身の責務の完了を遅らせない）。起動条件を満たさない本番の起動では何もしない。
     let mode = decode_test_mode(&cmdline);
     if let Some(plan) = probe_plan(mode, &outcome) {

@@ -67,29 +67,34 @@ pub struct BackendLaunchArgs(Vec<OsString>);
 impl BackendLaunchArgs {
     /// plugin-macos の共有ルートとコンソールログの置き場所（[`BackendKind::Macos`] 用）。
     ///
-    /// - 前提: どちらも UTF-8・NUL なし・絶対・`/` 単独でない・`.` / `..` の要素なし（`/`・`\` 区切り。plugin-macos と同じ）
+    /// - 前提: どちらも UTF-8・NUL なし・絶対・`/` だけでない・`/` 区切りの `.` / `..` の要素なし
     /// - 戻り値: `--share-root=<共有ルート>`・`--console-log-dir=<置き場所>` の 2 要素
     /// - エラー: 形の違反・合計が `PLUGIN_ARGS_MAX_BYTES` 超は `InvalidArgument`（固定文言。パスを含めない）
+    /// - 合計の長さは argv を組む前に借用のまま確かめ、超過の入力では確保しない
     pub fn macos(share_root: &Path, console_log_dir: &Path) -> Result<Self, TraitError> {
-        let argv = vec![
-            flag_value(
-                "--share-root",
-                share_root,
-                "share root must be an absolute normalized UTF-8 path",
-            )?,
-            flag_value(
-                "--console-log-dir",
-                console_log_dir,
-                "console log directory must be an absolute normalized UTF-8 path",
-            )?,
-        ];
-        if argv.iter().map(|a| a.len()).sum::<usize>() > PLUGIN_ARGS_MAX_BYTES {
+        const SHARE: &str = "--share-root";
+        const LOG: &str = "--console-log-dir";
+        let share = checked_path(
+            share_root,
+            "share root must be an absolute normalized UTF-8 path",
+        )?;
+        let log = checked_path(
+            console_log_dir,
+            "console log directory must be an absolute normalized UTF-8 path",
+        )?;
+        let total = [SHARE.len(), 1, share.len(), LOG.len(), 1, log.len()]
+            .into_iter()
+            .try_fold(0usize, usize::checked_add);
+        if total.is_none_or(|t| t > PLUGIN_ARGS_MAX_BYTES) {
             return Err(TraitError::new(
                 ErrorCode::InvalidArgument,
                 "platform backend launch arguments are too long",
             ));
         }
-        Ok(Self(argv))
+        Ok(Self(vec![
+            OsString::from(format!("{SHARE}={share}")),
+            OsString::from(format!("{LOG}={log}")),
+        ]))
     }
 
     /// plugin へ渡す argv（実行ファイル名を除く）。
@@ -98,15 +103,19 @@ impl BackendLaunchArgs {
     }
 }
 
-/// `path` の形を確かめて `<flag>=<path>` を作る。違反は `message` の `InvalidArgument`。
-fn flag_value(flag: &str, path: &Path, message: &'static str) -> Result<OsString, TraitError> {
+/// `path` の形を確かめて借用のまま返す（確保しない）。違反は `message` の `InvalidArgument`。
+///
+/// `.` は `/` で割って見る（`Path::components` は途中の `.` を落とすため）。`\` は macOS・Linux では
+/// 名前の一部なので区切りとして扱わない（`\` を含む形の扱いは plugin 側の起動時検査に任せる）。
+fn checked_path<'a>(path: &'a Path, message: &'static str) -> Result<&'a str, TraitError> {
     let invalid = || TraitError::new(ErrorCode::InvalidArgument, message);
     let s = path.to_str().ok_or_else(invalid)?;
-    let dot = s.split(['/', '\\']).any(|c| c == "." || c == "..");
-    if !s.starts_with('/') || s == "/" || s.contains('\0') || dot {
+    let dot = s.split('/').any(|c| c == "." || c == "..");
+    let root_only = s.bytes().all(|b| b == b'/');
+    if !s.starts_with('/') || root_only || s.contains('\0') || dot {
         return Err(invalid());
     }
-    Ok(OsString::from(format!("{flag}={s}")))
+    Ok(s)
 }
 
 /// [`open_backend_runtime`] が開いたランタイム。`Box<dyn ContainerRuntime>` へ変換して使える。
@@ -507,9 +516,16 @@ mod tests {
             ]
         );
         assert!(BackendLaunchArgs::default().as_argv().is_empty());
+        // `\` は macOS・Linux では名前の一部で、`..` の要素として断らない。
+        let back = BackendLaunchArgs::macos(Path::new("/srv/back\\..\\up"), Path::new("/l"))
+            .expect("backslash");
+        assert_eq!(
+            back.as_argv()[0],
+            OsString::from("--share-root=/srv/back\\..\\up")
+        );
     }
 
-    /// MAC-4・#2281: 形の違反は固定文言の `InvalidArgument` で、入力のパスを含めない。
+    /// MAC-4・#2281: 形の違反と上限超過は固定文言の `InvalidArgument` で、入力のパスを含めない。
     #[test]
     fn mac4_2281_macos_launch_args_reject_bad_shapes_with_fixed_messages() {
         let share = "share root must be an absolute normalized UTF-8 path";
@@ -523,11 +539,11 @@ mod tests {
             ("/a/SE\0CRET", "/l", share),
             ("/s", "SECRET", log),
             ("/s", "/SECRET/.", log),
-            ("/a\\..\\SECRET", "/l", share),
             ("/", "/l", share),
+            ("//", "/l", share),
+            ("/s", "///", log),
             ("", "/l", share),
             ("/s", "/", log),
-            ("/s", "/SECRET\\.", log),
             (
                 "/s",
                 long.as_str(),
@@ -547,6 +563,7 @@ mod tests {
         let ok = BackendLaunchArgs::macos(Path::new("/s"), Path::new(&edge)).expect("edge");
         let total: usize = ok.as_argv().iter().map(|a| a.len()).sum();
         assert_eq!(total, 4096);
+        // 1 バイト超過は上限超過の固定文言で断る。
         let over = format!("{edge}a");
         let e = BackendLaunchArgs::macos(Path::new("/s"), Path::new(&over)).expect_err("over");
         assert_eq!(

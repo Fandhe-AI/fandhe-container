@@ -126,7 +126,7 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
 - #1319 の決定（既定は空で `FANDHE_CONTAINER_PLUGIN_SOCKET` だけを渡す。追加は呼び出し側が名前と値を明示し plugin crate が検証する。API は #1858）に従う
 - plugin-macos: 推奨は「追加なし」から始めること。`HOME` / `TMPDIR` が要るかは**未確認**（#1628 の実機での実行で確かめる）。platform-macos・plugin-macos のコードは `HOME`・`TMPDIR` を `env::var` で読んでいないが、Virtualization.framework など OS の層が暗黙に使う可能性は確かめていない。要ると分かったら、値を検証（絶対パス・自 UID 所有・group / other 書き込み不可）して #1858 の API で渡す
 - Windows のホスト用の変数は扱わない（#1415・#1319）
-- 起動引数: core の入口は `BackendOpenOptions::launch_args`（`BackendLaunchArgs`。既定は空）を往復ごとの起動の argv にそのまま渡す。plugin-macos 用の `BackendLaunchArgs::macos` は `--share-root=<絶対パス>`・`--console-log-dir=<絶対パス>` を組み、形（UTF-8・NUL なし・絶対・`/` 単独でない・`/`・`\` 区切りの `.` / `..` の要素なし。plugin-macos の検査と同じ）と合計の大きさ（`PLUGIN_ARGS_MAX_BYTES`）だけを見る（実在・所有者・symlink は plugin 側の起動時検査。MAC-4・#2281）。段階 1 の CLI は空のまま渡す（都度起動では VM を保てないため。常駐の保持役から渡す配線は #2281 の次の本）
+- 起動引数: core の入口は `BackendOpenOptions::launch_args`（`BackendLaunchArgs`。既定は空）を往復ごとの起動の argv にそのまま渡す。plugin-macos 用の `BackendLaunchArgs::macos` は `--share-root=<絶対パス>`・`--console-log-dir=<絶対パス>` を組み、形（UTF-8・NUL なし・絶対・`/` だけでない・`/` 区切りの `.` / `..` の要素なし）と合計の大きさ（`PLUGIN_ARGS_MAX_BYTES`。argv を組む前に借用のまま数え、超過では確保しない）だけを見る。`\` は macOS・Linux では名前の一部なので区切りとして扱わない（`Path::components` と同じ読み方。`\` を含む形の扱いは plugin 側の起動時検査に任せる）（実在・所有者・symlink は plugin 側の起動時検査。MAC-4・#2281）。段階 1 の CLI は空のまま渡す（都度起動では VM を保てないため。常駐の保持役から渡す配線は #2281 の次の本）
 
 ### 4.7 監査と計装
 

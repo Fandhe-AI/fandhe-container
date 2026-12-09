@@ -786,7 +786,8 @@ jobs:
       # どの leg でも何も走らず緑になるため、直前のステップで矛盾を検出して失敗させる（#2768）。
       # repeat-os が入力 legs で選んでいない OS（macos-latest・windows-latest）を指す組も、その OS の leg が無く
       # 何も走らず緑になるため失敗にする（2026-12-09。legs は x86_64 の ubuntu を常に含むので ubuntu-latest は常に有効）。
-      # repeat-os=all（3 OS）は legs=all のときだけ受け、ほかの legs では黙って ubuntu だけに狭めず失敗にする。
+      # repeat-os=all（3 OS）は legs=all のときだけ受け、ほかの legs では黙って ubuntu だけに狭めず失敗にする
+      # （Linux 限定の repeat-linux-only・repeat-user-scope の repeat-os=all は Linux の leg だけで回るため受ける）。
       - name: 繰り返し入力の整合確認（workflow_dispatch のみ）
         if: >-
           github.event_name == 'workflow_dispatch' &&
@@ -822,8 +823,14 @@ jobs:
             echo "::error::repeat-linux-only=true conflicts with repeat-os=${REPEAT_OS} (nothing would run)" >&2
             exit 1
           fi
-          # 入力 legs で選んでいない OS の leg は無い（2026-12-09）。choice の外の値は matrix の式が all へ倒すので同じ扱い
-          case "${REPEAT_OS}:${LEGS}" in
+          # 入力 legs で選んでいない OS の leg は無い（2026-12-09）。choice の外の値は matrix の式が all へ倒すので同じ扱い。
+          # Linux 限定（repeat-linux-only・repeat-user-scope）の repeat-os=all は Linux の leg だけで回り、x86_64 の
+          # ubuntu はどの legs にもあるため受ける
+          repeat_os_check="${REPEAT_OS}"
+          if [ "${REPEAT_OS}" = all ] && { [ -n "${LINUX_ONLY}" ] || [ -n "${USER_SCOPE}" ]; }; then
+            repeat_os_check=ubuntu-latest
+          fi
+          case "${repeat_os_check}:${LEGS}" in
             ubuntu-latest:* | *:all | macos-latest:ubuntu+macos | windows-latest:ubuntu+windows) ;;
             *:ubuntu | *:ubuntu+arm | *:ubuntu+macos | *:ubuntu+windows)
               echo "::error::repeat-os=${REPEAT_OS} is not covered by legs=${LEGS} (nothing would run there)" >&2

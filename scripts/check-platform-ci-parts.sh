@@ -227,12 +227,16 @@ EOT
   }
   for pair in CI_SKIP_GLOBS:skip-globs CI_ALWAYS_RUN_GLOBS:always-run-globs; do
     env_globs="$(globs_of "${pair%%:*}" 2)"
-    with_globs="$(awk '/^  rust-ci:/ { job = 1; next } job && /^  [A-Za-z0-9_-]+:/ { exit } job' "${workflow}" |
-      awk -v key="${pair#*:}" '
-        found && (length($0) - length(substr($0, match($0, /[^ ]/))) <= 6 || $0 !~ /[^ ]/) { exit }
-        found { sub(/^ +/, ""); if ($0 !~ /^#/) print; next }
-        $0 == "      " key ": |" { found = 1 }
-      ')"
+    # rust-ci ジョブの中だけを見る。パイプでつながず 1 つの awk で読む（後段が先に終わると前段が SIGPIPE で
+    # 落ち、pipefail で検証全体が 141 で止まるため）
+    with_globs="$(awk -v key="${pair#*:}" '
+      /^  rust-ci:/ { job = 1; next }
+      job && /^  [A-Za-z0-9_-]+:/ { exit }
+      !job { next }
+      found && (length($0) - length(substr($0, match($0, /[^ ]/))) <= 6 || $0 !~ /[^ ]/) { exit }
+      found { sub(/^ +/, ""); if ($0 !~ /^#/) print; next }
+      $0 == "      " key ": |" { found = 1 }
+    ' "${workflow}")"
     if [ -z "${env_globs}" ]; then
       fail "workflow env ${pair%%:*} is missing or empty"
     elif [ "${env_globs}" != "${with_globs}" ]; then

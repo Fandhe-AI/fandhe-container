@@ -87,7 +87,7 @@ pub fn pause_elf() -> Vec<u8> {
 pub fn pause_config_json(rootfs: &str) -> String {
     serde_json::json!({
         "ociVersion": "1.2.0",
-        "root": {"path": rootfs},
+        "root": {"path": rootfs, "readonly": true},
         "process": {
             "user": {"uid": 0, "gid": 0},
             "args": ["/pause"],

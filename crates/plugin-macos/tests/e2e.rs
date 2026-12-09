@@ -18,6 +18,10 @@
 //! plugin 側で検証し、カーネルと initrd は固定の設置場所（層 A は `with_guest_boot` で一時ディレクトリへ差し替え）。
 #![cfg(unix)]
 
+#[cfg(target_os = "macos")]
+#[allow(dead_code, reason = "層 B は write_pause_bundle だけを使う")]
+#[path = "support/guest_rootfs.rs"]
+mod guest_rootfs;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 #[path = "support/typed.rs"]
@@ -32,6 +36,7 @@ use std::time::Duration;
 
 use std::collections::VecDeque;
 
+use fandhe_container_guest_init::frame::ExitStatus;
 use fandhe_container_platform_macos::config::VmConfigSpec;
 use fandhe_container_platform_macos::error::{PlatformError, VmError, VmOp};
 use fandhe_container_platform_macos::vm::VmState;
@@ -40,7 +45,8 @@ use fandhe_container_plugin::{
     RuntimeRequest, RuntimeResponse, RuntimeState, UdsListener, UdsStream, decode_message,
 };
 use fandhe_container_plugin_macos::adapter::{
-    BackendError, MacosBackend, MacosRuntimeAdapter, StopAllSummary, StopPoll, StopRequest,
+    BackendError, MacosBackend, MacosRuntimeAdapter, RelayReport, StopAllSummary, StopPoll,
+    StopRequest,
 };
 use fandhe_container_plugin_macos::frame_loop::{LoopExit, serve_typed_until};
 use typed::*;
@@ -133,7 +139,7 @@ struct TestBackend(Arc<Mutex<Record>>);
 impl MacosBackend for TestBackend {
     type Handle = u32;
 
-    fn launch(&self, spec: &VmConfigSpec) -> Result<u32, BackendError> {
+    fn launch(&self, spec: &VmConfigSpec, _within: Duration) -> Result<u32, BackendError> {
         let mut r = self.0.lock().expect("lock");
         if r.fail_launch {
             return Err(BackendError::LaunchTimedOut {
@@ -181,6 +187,14 @@ impl MacosBackend for TestBackend {
             .polls
             .pop_front()
             .unwrap_or(StopPoll::QueryFailed)
+    }
+
+    /// ゲストの CLI は常に終了コード 0 で答える。
+    fn relay(&self, _handle: &u32, _deadline: Duration, _argv: &[&[u8]]) -> RelayReport {
+        RelayReport {
+            outcome: Ok(ExitStatus::Code(0)),
+            elapsed: Duration::ZERO,
+        }
     }
 }
 
@@ -433,7 +447,7 @@ fn task115_6_mac1_shutdown_flag_stops_running_vm() {
     assert_eq!(rec.lock().expect("lock").stops, 1);
 }
 
-/// MAC-1・SEC-4・PLUG-1（#4691）: 不正な bundle（bind を含む・`config.json` が無い・JSON でない）は plugin 側で
+/// MAC-1・SEC-4・PLUG-1（#4691・#2281）: 不正な bundle（bind・`config.json` が無い・JSON でない）は plugin 側で
 /// 固定文言の Error フレームで断られ、入力値（パス）を反射せず、接続は維持され、バックエンドへは届かない。
 #[test]
 fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
@@ -455,7 +469,8 @@ fn mac1_sec4_4691_invalid_bundle_is_rejected_over_uds() {
         (
             &missing,
             PluginErrorCode::InvalidArgument,
-            "bundle config.json could not be read",
+            // 無いパスは共有ルートの配下と確かめられない。
+            "bundle is not under a shared directory",
         ),
         (
             &broken,
@@ -550,14 +565,14 @@ fn task115_6_plug1_error_frames_keep_connection() {
     );
 }
 
-/// MAC-1・REPAIR-3: VM が作られ得た起動失敗は `TIMEOUT` で報告し、停止を確認できない VM は成功扱いにせず remaining に数える。
+/// MAC-1・REPAIR-3: VM が作られ得た起動失敗は create の `TIMEOUT` で報告し、停止を確認できない VM は成功扱いにせず
+/// remaining に数える（VM は create で起動する。#2281）。
 #[test]
 fn task115_6_mac1_launch_failure_is_reported_and_counted_remaining() {
     let mut h = E2e::start();
     let b = h.plain("b1");
     h.record.lock().expect("lock").fail_launch = true;
-    expect_ok(h.call(1, create("c1", &b, None)), 1);
-    let (code, msg) = expect_err(h.call(2, start("c1")), 2);
+    let (code, msg) = expect_err(h.call(1, create("c1", &b, None)), 1);
     assert_eq!(
         (code, msg.as_str()),
         (PluginErrorCode::Timeout, "VM launch did not finish in time")
@@ -573,10 +588,7 @@ fn task115_6_mac1_launch_failure_is_reported_and_counted_remaining() {
             already_stopped: 0,
         }
     );
-    assert_eq!(
-        o.events,
-        vec![("create", None, 1, 0), ("start", Some("TIMEOUT"), 0, 1)]
-    );
+    assert_eq!(o.events, vec![("create", Some("TIMEOUT"), 0, 1)]);
     assert_eq!(rec.lock().expect("lock").stops, 0);
 }
 
@@ -609,9 +621,10 @@ mod real_vm {
     ///
     /// 実機前提のため `#[ignore]` で既定集合から分離している（CI 通過のための弱体化ではない）。
     /// ゲストのカーネルと initrd は固定の設置場所（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）に置く。bundle は
-    /// ゲスト側が用意する種類だけを持ち（bind は未対応で断られる。#4691）、`--share-root` で渡す共有ルートの下に
-    /// 置く。コンソールログは `--console-log-dir` へ書く（MAC-4・#2281）。署名対象は plugin バイナリ。
-    /// 手順は `docs/verification/real-machine-tests.md`。
+    /// ゲスト側が用意する種類だけを持ち、`--share-root` で渡す共有ルートの下に置く。コンソールログは
+    /// `--console-log-dir` へ書く（MAC-4・#2281）。署名対象は plugin バイナリ。手順は `docs/verification/real-machine-tests.md`。
+    /// bundle は `write_pause_bundle`（`root.path`・ゲストで動く aarch64 の `/pause`・SIGTERM で終わる process。
+    /// #5310）。ゲストの状態ルート（`GUEST_STATE_ROOT`）は guest-init が用意する（#5309）。
     #[test]
     #[ignore = "requires real macOS 13+ with Virtualization.framework, the plugin binary codesigned with com.apple.security.virtualization, and the guest kernel and initrd installed at /usr/local/libexec/fandhe-container/guest/{Image,initrd.img}; MAC-1 PLUG-1; see docs/verification/real-machine-tests.md"]
     fn task115_6_plug1_mac1_real_vm_boots_and_stops_via_plugin_binary() {
@@ -644,7 +657,13 @@ mod real_vm {
         );
         let mut obs = JsonLinesPeerAuthObserver::new();
         let mut stream = listener.accept(ACCEPT_WAIT, &mut obs).expect("accept");
-        let b = bundle(&share, "real1", PLAIN);
+        let b = fandhe_container_plugin::RuntimeBundle::new(
+            crate::guest_rootfs::write_pause_bundle(&share, "real1")
+                .expect("pause bundle")
+                .to_str()
+                .expect("utf8"),
+        )
+        .expect("bundle");
 
         assert_eq!(
             expect_ok(call(&mut stream, 1, RuntimeRequest::Ping), 1),
@@ -654,7 +673,8 @@ mod real_vm {
             expect_ok(call(&mut stream, 2, create("real1", &b, Some(1))), 2),
             status("real1", RuntimeState::Created, 1)
         );
-        // 起動期限は adapter 固定の 7 秒。失敗時はまず start の Error フレームのコード（TIMEOUT か）を確認する。
+        // VM は create で起動し、検証と launch には予算 9 秒から後ろの分を引いた約 2 秒しか残らない
+        // （docs/design/macos-shared-vm.md 項目 3）。失敗時はまず create の Error フレームのコード（TIMEOUT か）を見る。
         assert_eq!(
             expect_ok(call(&mut stream, 3, start("real1")), 3),
             status("real1", RuntimeState::Running, 1)

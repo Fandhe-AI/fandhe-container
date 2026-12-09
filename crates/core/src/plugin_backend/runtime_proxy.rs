@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use fandhe_container_plugin::{
     CreateBody, DeleteBody, Frame, IdBody, KillBody, PluginCallOutcome, PluginCallRecord,
     PluginError, PluginErrorCode, PluginSession, PluginSessionShutdown, PluginStderr,
-    ResidentShutdown, RuntimeAnnotations, RuntimeBundle, RuntimeId, RuntimeKillTarget,
-    RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
+    PluginTermination, ResidentShutdown, RuntimeAnnotations, RuntimeBundle, RuntimeId,
+    RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
 };
 
 use super::{AuditPeerAuthObserver, FrameExchange, RuntimeRpcSession, trait_error_from_plugin};
@@ -490,6 +490,7 @@ impl FrameExchange for SessionExchange {
 #[derive(Debug)]
 pub struct BackendShutdownError {
     error: TraitError,
+    termination: Option<PluginTermination>,
     stderr: Option<PluginStderr>,
 }
 
@@ -502,6 +503,11 @@ impl BackendShutdownError {
     /// 失敗経路でも回収した stderr（untrusted・上限つき）。毒されたロックで子に届かなかったときは `None`。
     pub fn stderr(&self) -> Option<&PluginStderr> {
         self.stderr.as_ref()
+    }
+
+    /// 失敗と判定した子の終了状況。毒されたロックで子に届かなかったときは `None`。
+    pub fn termination(&self) -> Option<PluginTermination> {
+        self.termination
     }
 
     /// 構造化エラーだけを取り出す（stderr は捨てる）。
@@ -522,6 +528,7 @@ impl PluginContainerRuntime<SessionExchange> {
             .into_inner()
             .map_err(|_| BackendShutdownError {
                 error: session_unusable(),
+                termination: None,
                 stderr: None,
             })?;
         let Some(exchange) = session.into_exchange() else {
@@ -532,6 +539,7 @@ impl PluginContainerRuntime<SessionExchange> {
             Ok(_) => Ok(None),
             Err(e) => Err(BackendShutdownError {
                 error: trait_error_from_plugin(e.error()),
+                termination: Some(e.termination()),
                 stderr: Some(e.stderr().clone()),
             }),
         }

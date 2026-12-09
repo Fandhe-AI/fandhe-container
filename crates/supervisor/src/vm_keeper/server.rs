@@ -250,15 +250,17 @@ fn stop_vm(vm: &mut dyn VmLifecycle) -> Result<VmStopOutcome, TraitError> {
 
 /// まだスレッドを作っていないか（stderr の sink の専用スレッドが無く、Linux では `Threads:` が 1）。
 fn no_threads_yet() -> bool {
-    let sink_idle = !crate::stderr_sink::stderr_started();
     #[cfg(target_os = "linux")]
-    {
-        sink_idle && crate::thread_settle::is_single_threaded()
-    }
+    let single = crate::thread_settle::is_single_threaded();
+    // macOS には `Threads:` の観測が無いため sink の有無だけで決める。
     #[cfg(not(target_os = "linux"))]
-    {
-        sink_idle
-    }
+    let single = true;
+    threads_absent(crate::stderr_sink::stderr_started(), single)
+}
+
+/// [`no_threads_yet`] の判定。どちらか一方でも満たさなければ偽（sink だけの回帰も見逃さない）。
+fn threads_absent(sink_started: bool, single_threaded: bool) -> bool {
+    !sink_started && single_threaded
 }
 
 /// 保持役を実行する。猶予後に終了すると [`KeeperExit`] を返す。
@@ -386,7 +388,17 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use fandhe_container_core::traits::ContainerId;
+
+    /// fork 前の検査は sink の起動とスレッド数の両方を見る。片方だけの回帰でも偽になる（MAC-4・REPAIR-12）。
+    #[test]
+    fn mac4_threads_absent_requires_both_conditions() {
+        assert!(threads_absent(false, true));
+        assert!(!threads_absent(true, true));
+        assert!(!threads_absent(false, false));
+        assert!(!threads_absent(true, false));
+    }
 
     fn id(s: &str) -> ContainerId {
         ContainerId::new(s).expect("valid id")

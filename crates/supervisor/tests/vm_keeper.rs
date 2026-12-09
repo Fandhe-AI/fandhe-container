@@ -11,7 +11,7 @@
 //! - A: 二重起動の拒否（後発は `already running` で非 0 終了し、先発が応答し続ける）
 //! - B: 4 個の同時起動でちょうど 1 個だけが残る
 //! - C: SIGKILL でロックが解放され、次の保持役が stale socket を置き換えて受け付ける
-//! - D: ロックだけ握られ socket が無い状態で、取得と起動待ちの期限が守られる
+//! - D: ロックだけ握られ socket が無い状態で、取得と起動待ちの期限が守られ、起動役は負けた子の終了コード（`FAILED_PRECONDITION`）を返す
 //! - E: 登録・解除・猶予内の再登録・猶予後の終了（VM 停止 1 回・socket 削除・ロック解放）
 //! - F: 安全でない配置ディレクトリ（group/other 書き込み可・symlink）の拒否
 //! - G: SIGKILL 後の保持役が前の VM のコンテナを `backend vm lost` で返し、上限に数え、delete で記録から外す。
@@ -48,6 +48,7 @@ mod unix {
     use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
     use std::time::{Duration, Instant};
 
+    use fandhe_container_core::oci_runtime::exit_code_for;
     use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
     use fandhe_container_plugin::RuntimeDir;
     use fandhe_container_supervisor::stderr_sink;
@@ -134,6 +135,10 @@ mod unix {
         }
     }
 
+    fn exit_of(code: ErrorCode) -> Option<i32> {
+        Some(i32::from(exit_code_for(code).get()))
+    }
+
     fn child_main(args: &[String]) -> ExitCode {
         let (Some(base), Some(grace_ms), Some(marker)) = (args.get(2), args.get(3), args.get(4))
         else {
@@ -168,7 +173,8 @@ mod unix {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("vm_keeper child error: {e}");
-                ExitCode::from(3)
+                // 本番の入口（`run_main`）と同じ写像で終わる（起動役は終了コードで応答前の失敗を見分ける）。
+                ExitCode::from(exit_code_for(e.code()).get())
             }
         };
         let _ = stderr_sink::flush_stderr(Duration::from_secs(1));
@@ -284,7 +290,7 @@ mod unix {
         })?;
         let mut k2 = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k2")?;
         let st = wait_exit(&mut k2.child, Duration::from_secs(10))?;
-        check(st.code() == Some(3), || {
+        check(st.code() == exit_of(ErrorCode::FailedPrecondition), || {
             format!("second keeper status {st:?}")
         })?;
         check(
@@ -337,7 +343,9 @@ mod unix {
                     })?;
                 }
                 Some(st) => {
-                    check(st.code() == Some(3), || format!("loser status {st:?}"))?;
+                    check(st.code() == exit_of(ErrorCode::FailedPrecondition), || {
+                        format!("loser status {st:?}")
+                    })?;
                     check(
                         k.stderr_text().contains("vm keeper is already running"),
                         || format!("loser stderr {:?}", k.stderr_text()),
@@ -401,7 +409,8 @@ mod unix {
             el >= Duration::from_millis(300) && el < Duration::from_millis(2300),
             || format!("acquire elapsed {el:?}"),
         )?;
-        // ロックだけ握られ socket が無い: 起動役の待ちも期限で切れる（起動した子は already running で終わる）。
+        // ロックだけ握られ socket が無い: 起動した子は already running（FAILED_PRECONDITION）で終わり、起動役は勝った側を
+        // 期限まで待ってから、その終了コードの写すエラーを返す（成功にも `Timeout` にもしない）。
         let client = KeeperClient::new(&s).map_err(te)?;
         let t1 = Instant::now();
         let stderr = s.join("kd.stderr");
@@ -410,10 +419,13 @@ mod unix {
             Duration::from_millis(300),
         );
         let el = t1.elapsed();
-        let e = r.err().ok_or("ensure_running must time out")?;
-        check(e.code() == ErrorCode::Timeout, || {
-            format!("code {:?}", e.code())
-        })?;
+        let e = r.err().ok_or("ensure_running must fail")?;
+        check(
+            e.code() == ErrorCode::FailedPrecondition
+                && e.message()
+                    .starts_with("the vm keeper exited before becoming ready ("),
+            || format!("code {:?}: {}", e.code(), e.message()),
+        )?;
         check(
             el >= Duration::from_millis(300) && el < Duration::from_millis(2300),
             || format!("ensure elapsed {el:?}"),
@@ -612,7 +624,7 @@ mod unix {
         .map_err(|e| format!("chmod bad: {e}"))?;
         let mut k3 = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k3")?;
         let st = wait_exit(&mut k3.child, Duration::from_secs(10))?;
-        check(st.code() == Some(3), || {
+        check(st.code() == exit_of(ErrorCode::FailedPrecondition), || {
             format!("keeper with a bad record {st:?}")
         })?;
         check(
@@ -633,7 +645,9 @@ mod unix {
         File::create(marker.with_extension("nostart")).map_err(|e| format!("flag: {e}"))?;
         let mut k = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k")?;
         let st = wait_exit(&mut k.child, Duration::from_secs(10))?;
-        check(st.code() == Some(3), || format!("exit {st:?}"))?;
+        check(st.code() == exit_of(ErrorCode::Unavailable), || {
+            format!("exit {st:?}")
+        })?;
         check(k.stderr_text().contains("fake vm start failed"), || {
             format!("stderr was {:?}", k.stderr_text())
         })?;
@@ -679,7 +693,9 @@ mod unix {
             "a keeper with a lost vm must not answer".into()
         })?;
         let st = wait_exit(&mut k1.child, Duration::from_secs(10))?;
-        check(st.code() == Some(3), || format!("exit {st:?}"))?;
+        check(st.code() == exit_of(ErrorCode::Unavailable), || {
+            format!("exit {st:?}")
+        })?;
         check(k1.stderr_text().contains("backend vm lost"), || {
             format!("stderr was {:?}", k1.stderr_text())
         })?;
@@ -706,7 +722,7 @@ mod unix {
         }
         let mut k = spawn_keeper(&s, &s, 300, &marker, "k")?;
         let st = wait_exit(&mut k.child, Duration::from_secs(10))?;
-        check(st.code() == Some(3), || {
+        check(st.code() == exit_of(ErrorCode::Internal), || {
             format!("exit {st:?}, stderr {:?}", k.stderr_text())
         })?;
         check(k.stderr_text().contains("fake vm stop failed"), || {
@@ -736,7 +752,9 @@ mod unix {
         File::create(marker.with_extension("presink")).map_err(|e| format!("flag: {e}"))?;
         let mut k = spawn_keeper(&s, &s, 300, &marker, "k")?;
         let st = wait_exit(&mut k.child, Duration::from_secs(10))?;
-        check(st.code() == Some(3), || format!("exit {st:?}"))?;
+        check(st.code() == exit_of(ErrorCode::FailedPrecondition), || {
+            format!("exit {st:?}")
+        })?;
         check(
             k.stderr_text()
                 .contains("vm keeper must start the vm before creating threads"),

@@ -368,15 +368,51 @@ pub fn share_spec(root: &Path) -> Result<VirtiofsSharesSpec, PluginError> {
     VirtiofsSharesSpec::try_new(vec![share]).map_err(bad)
 }
 
-/// コンソールログの置き場所が実在するディレクトリ（symlink でない）かを確かめる（MAC-1・#5318）。
+/// コンソールログの置き場所が create で使える状態かを確かめる（MAC-1・#5318）。
 ///
-/// 起動時に断るのは、create のたびに `INTERNAL` で失敗し続ける設定のまま待ち受けないため。
+/// 条件: UTF-8・`.` の要素なし（`SharedDirectoryPath::try_new` と同じく `/` と `\` で区切って見る）・
+/// 末尾の区切りを除いたパスが実在するディレクトリ（symlink でない）・unix では所有者が自プロセスの実効 uid で
+/// group / other が書けない（`ConsoleLogPath` の親とファイルの検査と同じ基準）。
+/// 末尾の `/` を除いてから `symlink_metadata` を呼ぶのは、付いたままだと symlink を辿ってしまうため
+/// （`/.` は `.` の要素として先に断る）。
+///
+/// 起動時に断るのは、create のたびに失敗し続ける設定のまま待ち受けないため。
 /// 失敗は固定文言の `InvalidArgument`（パスを含めない）。
 pub fn check_console_log_dir(dir: &Path) -> Result<(), PluginError> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.file_type().is_dir() => Ok(()),
-        _ => Err(invalid("console log directory is not a usable directory")),
+    let Some(text) = dir.to_str() else {
+        return Err(invalid("console log directory must be UTF-8"));
+    };
+    if text.split(['/', '\\']).any(|s| s == ".") {
+        return Err(invalid("console log directory must not contain '.'"));
     }
+    let trimmed: PathBuf = dir.components().collect();
+    let meta = match std::fs::symlink_metadata(&trimmed) {
+        Ok(m) if m.file_type().is_dir() => m,
+        _ => return Err(invalid("console log directory is not a usable directory")),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        console_log_dir_owner_ok(
+            meta.uid(),
+            meta.mode(),
+            fandhe_container_platform_macos::effective_uid(),
+        )?;
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    Ok(())
+}
+
+/// 所有者が `euid` で、group / other の書き込みビットが無いこと（起動時の置き場所の検査）。
+#[cfg(unix)]
+fn console_log_dir_owner_ok(uid: u32, mode: u32, euid: u32) -> Result<(), PluginError> {
+    if uid != euid || mode & 0o022 != 0 {
+        return Err(invalid(
+            "console log directory must be owned by the plugin user and not writable by group or others",
+        ));
+    }
+    Ok(())
 }
 
 /// socket パスを引数 → 環境変数 → 既定の順で解決する。
@@ -747,6 +783,9 @@ mod tests {
     fn mac1_5318_console_log_dir_must_be_real_directory() {
         let dir = std::env::temp_dir().join(format!("fc-startup-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         let file = dir.join("file");
         std::fs::write(&file, b"").unwrap();
         let link = dir.join("link");
@@ -767,6 +806,70 @@ mod tests {
                 "console log directory is not a usable directory"
             );
         }
+    }
+
+    /// 末尾の `/`・`/.` で symlink を辿らない・`.` の要素・非 UTF-8・所有者と権限を断る（MAC-1・#5319 の指摘）。
+    #[cfg(unix)]
+    #[test]
+    fn mac1_5319_console_log_dir_rejects_trailing_dot_non_utf8_and_loose_mode() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fc-startup-log2-{}", std::process::id()));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&real, PermissionsExt::from_mode(0o700)).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let wide = dir.join("wide");
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, PermissionsExt::from_mode(0o777)).unwrap();
+        let group = dir.join("group");
+        std::fs::create_dir(&group).unwrap();
+        std::fs::set_permissions(&group, PermissionsExt::from_mode(0o775)).unwrap();
+        let with_slash = PathBuf::from(format!("{}/", real.display()));
+        let link_slash = PathBuf::from(format!("{}/", link.display()));
+        let link_dot = PathBuf::from(format!("{}/.", link.display()));
+        let mid_dot = dir.join(".").join("real");
+        let non_utf8 = dir.join(OsStr::from_bytes(b"\xff"));
+        let ok_plain = check_console_log_dir(&real);
+        let ok_slash = check_console_log_dir(&with_slash);
+        let got: Vec<_> = [&link_slash, &link_dot, &mid_dot, &non_utf8, &wide, &group]
+            .iter()
+            .map(|p| check_console_log_dir(p).map_err(|e| (e.code(), e.message().to_owned())))
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        ok_plain.unwrap();
+        ok_slash.unwrap();
+        let inv = PluginErrorCode::InvalidArgument;
+        let loose = "console log directory must be owned by the plugin user and not writable by group or others";
+        let want = [
+            "console log directory is not a usable directory",
+            "console log directory must not contain '.'",
+            "console log directory must not contain '.'",
+            "console log directory must be UTF-8",
+            loose,
+            loose,
+        ];
+        for (g, w) in got.into_iter().zip(want) {
+            assert_eq!(g, Err((inv, w.to_owned())));
+        }
+    }
+
+    /// 所有者が実効 uid と違えば断る（実ファイルでは作れないため判定だけを照合。MAC-1・#5319）。
+    #[cfg(unix)]
+    #[test]
+    fn mac1_5319_console_log_dir_owner_must_match_euid() {
+        assert!(console_log_dir_owner_ok(501, 0o40700, 501).is_ok());
+        assert!(console_log_dir_owner_ok(501, 0o40755, 501).is_ok());
+        let e = console_log_dir_owner_ok(0, 0o40700, 501).unwrap_err();
+        assert_eq!(e.code(), PluginErrorCode::InvalidArgument);
+        assert_eq!(
+            e.message(),
+            "console log directory must be owned by the plugin user and not writable by group or others"
+        );
+        assert!(console_log_dir_owner_ok(501, 0o40720, 501).is_err());
+        assert!(console_log_dir_owner_ok(501, 0o40702, 501).is_err());
     }
 
     #[test]

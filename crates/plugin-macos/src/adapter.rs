@@ -124,6 +124,8 @@ const MSG_CONFIG_INVALID: &str = "bundle config.json is not valid";
 const MSG_NO_SHARES: &str = "no shared directories are configured for bundles";
 const MSG_NO_CONSOLE_LOG_DIR: &str = "no console log directory is configured";
 const MSG_CONSOLE_LOG_DIR_FAILED: &str = "console log directory could not be prepared";
+const MSG_CONSOLE_DIR_UNSAFE: &str = "console log directory of the container is not a directory owned by the plugin user with mode 0700";
+const MSG_ID_CASE_COLLISION: &str = "container id differs only in case from an existing container";
 const MSG_STOP_UNSUPPORTED: &str = "only SIGTERM with a 5000 ms grace period is supported";
 /// stop が受ける唯一のシグナル（協調停止は SIGTERM に当たる）。
 const STOP_SIGNAL_SIGTERM: u8 = 15;
@@ -793,6 +795,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// - 構成: kernel・initrd は固定の配置（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）、cmdline は `GUEST_CMDLINE`、
     ///   共有ルートとシリアルコンソール（`<置き場所>/<id>/console.log`）を付ける
     /// - 前提: 共有ルートかコンソールログの置き場所が無ければ `FAILED_PRECONDITION`（ファイルシステムに触れない）
+    /// - ID: 登録中の ID と大文字小文字だけが違えば `ALREADY_EXISTS`（ログのディレクトリが重なるため。IO-5）
+    /// - ログのディレクトリ: 既にある `<id>` が 0700・自分の所有のディレクトリでなければ `FAILED_PRECONDITION`
     /// - 読まないもの: rootfs・process 等。VM はゲストカーネルを起動するだけで、コンテナの実行は未実装（REPAIR-3）
     /// - instance: 要求に値があればそれを、`null` なら 1 から順に割り当てた値を、以後の status 応答で返す
     /// - annotations: 検証済みの値を受けるが、返す欄が `StatusBody` に無いため保持しない
@@ -808,6 +812,19 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             return Err(PluginError::new(
                 PluginErrorCode::AlreadyExists,
                 "container already exists",
+            ));
+        }
+        // ID はコンソールログのディレクトリ名になる。macOS の既定の APFS は大文字小文字を区別しないため、
+        // 大文字小文字だけが違う登録中の ID とは同じディレクトリを共有してしまう（IO-5）。ASCII で大文字を
+        // 区別できる符号化は 255 バイトの ID で NAME_MAX を超えるため、create で断る（理由は macos-shared-vm.md）。
+        if self
+            .entries
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(id.as_str()))
+        {
+            return Err(PluginError::new(
+                PluginErrorCode::AlreadyExists,
+                MSG_ID_CASE_COLLISION,
             ));
         }
         if self.entries.len() >= MAX_CONTAINERS {
@@ -1033,7 +1050,9 @@ fn not_found() -> PluginError {
 
 /// ID ごとのコンソールログのディレクトリを 0700 で作る。既にあれば使う（同じ ID の再 create）。
 ///
-/// 種類・symlink・権限は続く `ConsoleLogPath::try_new` が親として確かめる（MAC-1）。
+/// 作った後・既にあった場合とも、symlink でないディレクトリで、unix では所有者が自プロセスの実効 uid・
+/// 権限が 0700 であることを確かめ、違えば `FAILED_PRECONDITION`（固定文言）で断る。作り直しも権限の
+/// 変更もしない（他者が置いたものに触れない。MAC-1）。
 fn prepare_console_dir(dir: &Path) -> Result<(), PluginError> {
     #[cfg(unix)]
     let builder = {
@@ -1043,14 +1062,39 @@ fn prepare_console_dir(dir: &Path) -> Result<(), PluginError> {
     };
     #[cfg(not(unix))]
     let builder = std::fs::DirBuilder::new();
+    let failed = || PluginError::new(PluginErrorCode::Internal, MSG_CONSOLE_LOG_DIR_FAILED);
     match builder.create(dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(_) => Err(PluginError::new(
-            PluginErrorCode::Internal,
-            MSG_CONSOLE_LOG_DIR_FAILED,
-        )),
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(failed()),
     }
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| failed())?;
+    #[cfg(unix)]
+    let ok = {
+        use std::os::unix::fs::MetadataExt;
+        console_dir_ok(
+            meta.file_type().is_dir(),
+            meta.uid(),
+            meta.mode(),
+            fandhe_container_platform_macos::effective_uid(),
+        )
+    };
+    #[cfg(not(unix))]
+    let ok = meta.file_type().is_dir();
+    if !ok {
+        return Err(PluginError::new(
+            PluginErrorCode::FailedPrecondition,
+            MSG_CONSOLE_DIR_UNSAFE,
+        ));
+    }
+    Ok(())
+}
+
+/// ID ごとのディレクトリの条件: ディレクトリ・所有者が `euid`・rwx の権限ビットがちょうど 0700
+/// （setgid の親から継ぐ特殊ビットは見ない）。
+#[cfg(unix)]
+fn console_dir_ok(is_dir: bool, uid: u32, mode: u32, euid: u32) -> bool {
+    is_dir && uid == euid && mode & 0o777 == 0o700
 }
 
 /// 固定の kernel・initrd・cmdline に共有とシリアルコンソールを付けた VM 構成を組み立てて検証する。
@@ -1840,8 +1884,12 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 assert_eq!(meta.permissions().mode() & 0o777, 0o700);
             }
-            // 既にある ID のディレクトリ（前回の create の残り）はそのまま使う。
-            std::fs::create_dir(fx.dir.join("console").join("again")).expect("existing dir");
+            // 既にある ID のディレクトリ（前回の create の残り。所有者が自分で 0700）はそのまま使う。
+            let again = fx.dir.join("console").join("again");
+            std::fs::create_dir(&again).expect("existing dir");
+            #[cfg(unix)]
+            std::fs::set_permissions(&again, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .expect("chmod");
             create_ok(&mut a, "again", &fx.bundle);
             ok(&mut a, start("again"));
             assert_eq!(
@@ -1850,6 +1898,80 @@ mod tests {
                     fx.dir.join("console").join("again").join("console.log")
                 )]
             );
+        }
+
+        /// IO-5・MAC-1・#5319: 大文字小文字だけが違う ID は、大文字小文字を区別しないファイルシステムで
+        /// 同じログのディレクトリになるため create で断り、登録も起動もしない。
+        #[test]
+        fn io5_5319_ids_differing_only_in_case_are_rejected() {
+            let fx = fixture("case");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "web", &fx.bundle);
+            assert_eq!(
+                err_of(a.handle(create("Web", &fx.bundle, None))),
+                (
+                    PluginErrorCode::AlreadyExists,
+                    MSG_ID_CASE_COLLISION.to_string()
+                )
+            );
+            assert_eq!(err_of(a.handle(start("Web"))).0, PluginErrorCode::NotFound);
+            assert!(f.0.borrow().launched.is_empty());
+            // 大文字小文字以外も違う ID は通る。
+            create_ok(&mut a, "web2", &fx.bundle);
+        }
+
+        /// MAC-1・#5319: 既にある ID のディレクトリが 0700 でない・symlink なら、作り直さず権限も変えずに
+        /// `FAILED_PRECONDITION` で断り、登録もしない。
+        #[cfg(unix)]
+        #[test]
+        fn mac1_5319_existing_console_dir_must_be_private() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let fx = fixture("private");
+            let (mut a, f) = adapter(&fx);
+            let console = fx.dir.join("console");
+            let loose = console.join("loose");
+            std::fs::create_dir(&loose).expect("dir");
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            let target = fx.dir.join("elsewhere");
+            std::fs::create_dir(&target).expect("dir");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+            std::os::unix::fs::symlink(&target, console.join("linked")).expect("symlink");
+            for id in ["loose", "linked"] {
+                assert_eq!(
+                    err_of(a.handle(create(id, &fx.bundle, None))),
+                    (
+                        PluginErrorCode::FailedPrecondition,
+                        MSG_CONSOLE_DIR_UNSAFE.to_string()
+                    )
+                );
+                assert_eq!(err_of(a.handle(start(id))).0, PluginErrorCode::NotFound);
+            }
+            let mode = std::fs::symlink_metadata(&loose)
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+            assert!(
+                std::fs::symlink_metadata(console.join("linked"))
+                    .expect("meta")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(f.0.borrow().launched.is_empty());
+        }
+
+        /// MAC-1・#5319: 所有者が実効 uid と違うディレクトリは断る（実ファイルでは作れないため判定だけを照合）。
+        #[cfg(unix)]
+        #[test]
+        fn mac1_5319_console_dir_owner_must_match_euid() {
+            assert!(console_dir_ok(true, 501, 0o40700, 501));
+            assert!(!console_dir_ok(true, 0, 0o40700, 501));
+            assert!(!console_dir_ok(false, 501, 0o120700, 501));
+            assert!(!console_dir_ok(true, 501, 0o40750, 501));
+            assert!(console_dir_ok(true, 501, 0o42700, 501));
+            assert!(!console_dir_ok(true, 501, 0o40600, 501));
         }
 
         /// MAC-1・#2281: 起動後に置き場所が消えると、ID のディレクトリを作れず create は固定文言の

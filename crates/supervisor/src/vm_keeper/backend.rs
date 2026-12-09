@@ -15,7 +15,7 @@ use fandhe_container_core::plugin_backend::{
 };
 use fandhe_container_core::plugin_discovery::DiscoveryOptions;
 use fandhe_container_core::traits::{ErrorCode, TraitError};
-use fandhe_container_plugin::{PluginTermination, ResidentShutdown};
+use fandhe_container_plugin::{PluginStderr, PluginTermination};
 
 use super::{VmLifecycle, VmStopOutcome};
 
@@ -71,30 +71,44 @@ impl std::io::Write for LineCount {
 }
 
 /// 子の終了状況と stderr の量を 1 行で出す（stderr は untrusted のため本文は出さない。REPAIR-4）。
-fn log_backend_exit(shutdown: &ResidentShutdown) {
-    let (kind, exit_code) = match shutdown.termination() {
-        PluginTermination::Exited { code: Some(c) } => ("exited", c.to_string()),
-        PluginTermination::Exited { code: None } => ("exited", "null".to_owned()),
-        PluginTermination::Killed => ("killed", "null".to_owned()),
-        PluginTermination::Unreaped => ("unreaped", "null".to_owned()),
-        PluginTermination::GroupKillFailed => ("group_kill_failed", "null".to_owned()),
-        _ => ("other", "null".to_owned()),
+///
+/// 停止の失敗（`termination` が `shutdown_failed`）では `code` に構造化エラーのコードを、stderr を取れなければ量を `null` で出す。
+fn log_backend_exit(
+    termination: Option<PluginTermination>,
+    code: Option<ErrorCode>,
+    stderr: Option<&PluginStderr>,
+) {
+    let (kind, exit_code) = match termination {
+        Some(PluginTermination::Exited { code: Some(c) }) => ("exited", c.to_string()),
+        Some(PluginTermination::Exited { code: None }) => ("exited", "null".to_owned()),
+        Some(PluginTermination::Killed) => ("killed", "null".to_owned()),
+        Some(PluginTermination::Unreaped) => ("unreaped", "null".to_owned()),
+        Some(PluginTermination::GroupKillFailed) => ("group_kill_failed", "null".to_owned()),
+        Some(_) => ("other", "null".to_owned()),
+        None => ("shutdown_failed", "null".to_owned()),
     };
-    let stderr = shutdown.stderr();
+    let code = code.map_or_else(|| "null".to_owned(), |c| format!("\"{}\"", c.as_str()));
+    let (bytes, truncated) = stderr.map_or_else(
+        || ("null".to_owned(), "null".to_owned()),
+        |s| (s.total_bytes().to_string(), s.is_truncated().to_string()),
+    );
     let line = format!(
-        "{{\"level\":\"info\",\"event\":\"vm_keeper_backend_exit\",\"termination\":\"{kind}\",\"exit_code\":{exit_code},\"stderr_bytes\":{},\"stderr_truncated\":{}}}\n",
-        stderr.total_bytes(),
-        stderr.is_truncated()
+        "{{\"level\":\"info\",\"event\":\"vm_keeper_backend_exit\",\"termination\":\"{kind}\",\"exit_code\":{exit_code},\"code\":{code},\"stderr_bytes\":{bytes},\"stderr_truncated\":{truncated}}}\n"
     );
     let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
 }
 
-/// 終了の結果を停止の結果へ写す（0 で終われば `Stopped`、回収済み・起動前は `NoVm`、それ以外は `Failed`）。
-fn stop_outcome(termination: Option<PluginTermination>) -> VmStopOutcome {
+/// 終了の結果を停止の結果へ写す（0 で終われば `Stopped`、回収済み・起動前は `NoVm`）。
+///
+/// - エラー: それ以外（期限での kill を含む）は `Internal`。保持役は後片付けの後に非 0 で終わる
+fn stop_outcome(termination: Option<PluginTermination>) -> Result<VmStopOutcome, TraitError> {
     match termination {
-        Some(PluginTermination::Exited { code: Some(0) }) => VmStopOutcome::Stopped,
-        None => VmStopOutcome::NoVm,
-        Some(_) => VmStopOutcome::Failed,
+        Some(PluginTermination::Exited { code: Some(0) }) => Ok(VmStopOutcome::Stopped),
+        None => Ok(VmStopOutcome::NoVm),
+        Some(_) => Err(TraitError::new(
+            ErrorCode::Internal,
+            "backend vm did not stop cleanly",
+        )),
     }
 }
 
@@ -173,7 +187,9 @@ impl VmLifecycle for PluginVm {
         }
     }
 
-    /// EOF を送って子の終了を待つ。結果の写し方は [`stop_outcome`]。終了状況と操作統計をログへ出す。
+    /// EOF を送って子の終了を待つ。結果の写し方は `stop_outcome`。終了状況と操作統計をログへ出す。
+    ///
+    /// - エラー: 終了待ち・回収の失敗（非 0 の終了を含む）は core の写像のまま、kill での終了は `Internal`
     ///
     /// `deadline` は使わない: 待ちは core の `PLUGIN_EXIT_TIMEOUT`（5 秒）と kill 後の回収で有界で、
     /// 保持役の停止期限（30 秒）より短い。
@@ -183,11 +199,17 @@ impl VmLifecycle for PluginVm {
         };
         let shutdown = runtime.shutdown();
         self.emit_ops();
-        let shutdown = shutdown?;
-        if let Some(s) = &shutdown {
-            log_backend_exit(s);
+        match shutdown {
+            Ok(Some(s)) => {
+                log_backend_exit(Some(s.termination()), None, Some(s.stderr()));
+                stop_outcome(Some(s.termination()))
+            }
+            Ok(None) => stop_outcome(None),
+            Err(e) => {
+                log_backend_exit(None, Some(e.error().code()), e.stderr());
+                Err(e.into_error())
+            }
         }
-        Ok(stop_outcome(shutdown.map(|s| s.termination())))
     }
 }
 
@@ -217,10 +239,21 @@ mod tests {
     #[test]
     fn mac4_stop_outcome_maps_each_termination() {
         let exited = |code| Some(PluginTermination::Exited { code });
-        assert_eq!(stop_outcome(exited(Some(0))), VmStopOutcome::Stopped);
-        assert_eq!(stop_outcome(exited(Some(1))), VmStopOutcome::Failed);
-        assert_eq!(stop_outcome(exited(None)), VmStopOutcome::Failed);
-        assert_eq!(stop_outcome(None), VmStopOutcome::NoVm);
+        assert_eq!(
+            stop_outcome(exited(Some(0))).expect("0"),
+            VmStopOutcome::Stopped
+        );
+        assert_eq!(stop_outcome(None).expect("none"), VmStopOutcome::NoVm);
+        for t in [
+            exited(Some(1)),
+            exited(None),
+            Some(PluginTermination::Killed),
+        ] {
+            assert_eq!(
+                stop_outcome(t).expect_err("not clean").code(),
+                ErrorCode::Internal
+            );
+        }
     }
 
     /// 発見の警告は行数だけを数える（MAC-4・REPAIR-4）。

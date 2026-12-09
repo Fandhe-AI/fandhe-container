@@ -158,7 +158,7 @@ mod imp {
             runtime
                 .shutdown()
                 .map(|s| s.map(|s| s.termination()))
-                .map_err(|e| e.code())
+                .map_err(|e| e.error().code())
         );
     }
 

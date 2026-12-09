@@ -239,19 +239,34 @@ fn serve_one(
     stream.write_frame(&out, timeout).map_err(from_plugin)
 }
 
-/// VM を期限つきで止める。失敗はログに残して `Failed` にする（終了の手順は続ける）。
-fn stop_vm(vm: &mut dyn VmLifecycle) -> VmStopOutcome {
-    vm.stop(VM_STOP_DEADLINE).unwrap_or_else(|_| {
+/// VM を期限つきで止める。失敗はログに残して返す（呼び出し側は終了の手順を続けてから返す）。
+fn stop_vm(vm: &mut dyn VmLifecycle) -> Result<VmStopOutcome, TraitError> {
+    let stopped = vm.stop(VM_STOP_DEADLINE);
+    if stopped.is_err() {
         log("error", "vm keeper failed to stop the vm");
-        VmStopOutcome::Failed
-    })
+    }
+    stopped
+}
+
+/// まだスレッドを作っていないか（stderr の sink の専用スレッドが無く、Linux では `Threads:` が 1）。
+fn no_threads_yet() -> bool {
+    let sink_idle = !crate::stderr_sink::stderr_started();
+    #[cfg(target_os = "linux")]
+    {
+        sink_idle && crate::thread_settle::is_single_threaded()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        sink_idle
+    }
 }
 
 /// 保持役を実行する。猶予後に終了すると [`KeeperExit`] を返す。
 ///
 /// - 前提: `base` は配置ディレクトリの基底（絶対パス・自 UID 所有・存在すること）
-/// - エラー: ロックを取れなければ `FAILED_PRECONDITION` で VM を起動せず返る。VM の起動の失敗はそのエラーで、
-///   bind 前に返る。VM の喪失は `UNAVAILABLE`（`backend vm lost`）で、停止の手順を通してから返る
+/// - エラー: ロックを取れなければ `FAILED_PRECONDITION` で VM を起動せず返る。呼ぶ前にスレッドを作っていても
+///   `FAILED_PRECONDITION` で起動せず返る。VM の起動の失敗はそのエラーで、bind 前に返る。VM の喪失は `UNAVAILABLE`
+///   （`backend vm lost`）、猶予後の VM の停止の失敗はそのエラーで、どちらも停止の手順を通してから返る（喪失が優先）
 pub fn run(
     config: &KeeperConfig,
     base: &Path,
@@ -262,7 +277,14 @@ pub fn run(
     let socket = dir.socket_path(SOCKET_NAME).map_err(from_plugin)?;
     let generation = Generation::random()?;
     let lost = members::load(dir.path(), generation)?;
-    // VM の起動は最初のログ（stderr の sink のスレッドを作る）より前。起動は fork するため単一スレッドのうちに行う。
+    // 起動は fork し、core は他のスレッドが居る fork を拒む。最初のログ（sink のスレッドを作る）より前に起動し、
+    // 順が崩れていれば起動しない。
+    if !no_threads_yet() {
+        return Err(TraitError::new(
+            ErrorCode::FailedPrecondition,
+            "vm keeper must start the vm before creating threads",
+        ));
+    }
     if let Err(e) = vm.start() {
         log("error", "vm keeper failed to start the backend vm");
         return Err(e);
@@ -273,7 +295,7 @@ pub fn run(
     let listener = match UdsListener::bind(&socket) {
         Ok(l) => l,
         Err(e) => {
-            stop_vm(vm);
+            let _ = stop_vm(vm);
             return Err(from_plugin(e));
         }
     };
@@ -355,9 +377,9 @@ pub fn run(
     drain_observer(&mut observer);
     drop(listener);
     drop(lock);
-    match fatal {
-        Some(e) => Err(e),
-        None => Ok(KeeperExit { vm_stop }),
+    match (fatal, vm_stop) {
+        (Some(e), _) | (None, Err(e)) => Err(e),
+        (None, Ok(vm_stop)) => Ok(KeeperExit { vm_stop }),
     }
 }
 

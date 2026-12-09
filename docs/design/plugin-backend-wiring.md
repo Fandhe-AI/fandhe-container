@@ -136,7 +136,7 @@ stop・kill・delete・state は plugin-macos がゲスト内 CLI へ中継す�
 - 信頼性検証の拒否: 入口は `verify_candidate`（記録なし）ではなく `verify_candidate_audited` を使い、同じ sink へ書く
 - 起動 API の observer（`call_observed` の `PluginCallRecord` / `OneShotRecord` / `ResidentCallRecord`）: #1322 のとおり、proxy を配線する場所（4.1 の core のモジュール）で `OpRecorder` へ渡す。CLI は今の `production_runtime` が持つ `OpRecorder` を入口へ渡す
   - W6（#4690）で配線済み: `SessionExchange` が `BackendOpenOptions.recorder` を受け、往復 1 回につき操作名（都度起動は `plugin.call_once`）の成否と所要時間を 1 件入れる（成功・失敗・期限切れのどれでも 1 件。エラーコード別の名前は作らず、内訳は `plugin_backend_call_*` が持つ）。記録の失敗は往復の結果を変えない。stderr の JSON Lines は出さなくなった。CLI の macOS の経路は入口の記録器を op ログの出力へ渡す（#4705）。`production_runtime` の記録器と 1 つにするのは、段階 1 が入口の後に `DetachedLifecycleUnsupported` で止まり `production_runtime` へ届かないため、段階 2（#370）で行う
-- `Drop` 時に延期された後始末の記録: CLI の `main.rs` が終了時に `take_pending_child_cleanup_failures` を呼ぶので追加配線は要らない。段階 2 の保持役を作るときはそのホストでも取り出しを配線する
+- `Drop` 時に延期された後始末の記録: CLI の `main.rs` が終了時に `take_pending_child_cleanup_failures` を呼ぶので追加配線は要らない。段階 2 の保持役（`crates/supervisor/src/vm_keeper.rs` の `run_main`）も終了時に取り出して回転ログへ出す
 - sink の書き込み失敗: SEC-4 に従い黙って捨てず、`audit-delivery.md` の方針に合わせる
 
 ### 4.8 許可済みハッシュ一覧と PATH 由来の候補

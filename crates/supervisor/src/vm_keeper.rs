@@ -19,7 +19,10 @@
 //! # 契約
 //! - 排他の正はロックの保持者だけ。ロックは保持役自身が取る（承認済みの文言「CLI が取り保持役が継承」からの差分。std の
 //!   `Command` は fd を継承させず、継承には `pre_exec` の unsafe が要るため。起動役の流れは `client`）。
-//! - 終了の順序は VM の停止 → socket の削除（listener の drop）→ ロックの解放。
+//! - 終了の順序は VM の停止 → socket の削除（listener の drop）→ ロックの解放。VM の停止の失敗は、この順を通した後に
+//!   構造化エラーと非 0 の終了コードで返す。
+//! - VM の起動（fork する）はスレッドを作る前。回転ログの差し込み（[`install_keeper_log`]）はスレッドを作らず、
+//!   sink の専用スレッドは起動後の最初のログで作られる。[`run`] は順が崩れていれば起動しない。
 //! - すべての待ちに期限がある。受付は単一スレッドで直列に処理するため、同一 UID の遅いクライアントは 1 要求の期限
 //!   （[`REQUEST_IO_TIMEOUT`]）まで、応答しない plugin は死活確認の期限（10 秒）まで他を待たせうる（残余）。
 
@@ -93,21 +96,19 @@ pub enum VmStopOutcome {
     Stopped,
     /// 停止する VM が無かった（起動前・喪失で子を回収済み）。
     NoVm,
-    /// 停止を試みて失敗した（保持役は続けて終了する）。
-    Failed,
 }
 
 /// 保持役が VM を起動・確認・停止する操作の背後（REPAIR-3）。
 ///
 /// 本番の実装は [`PluginVm`]。試験は呼ばれた回数を記録する偽の実装を使う。
 pub trait VmLifecycle {
-    /// VM を起動する。保持役は受付の開始前・最初のログより前（単一スレッドのうち）に 1 回だけ呼ぶ。
+    /// VM を起動する。保持役は受付の開始前・スレッドを作る前に 1 回だけ呼ぶ（fork してよい）。
     fn start(&mut self) -> Result<(), TraitError>;
 
     /// VM が生きていることを確かめる。失敗は VM の喪失として扱われ、保持役は終了する。
     fn check(&mut self) -> Result<(), TraitError>;
 
-    /// VM を `deadline` 以内に協調停止する。
+    /// VM を `deadline` 以内に協調停止する。エラーは保持役の終了の手順の後に [`run`] のエラーになる（先に起きた致命的な失敗・bind の失敗が優先）。
     fn stop(&mut self, deadline: Duration) -> Result<VmStopOutcome, TraitError>;
 }
 
@@ -136,8 +137,8 @@ pub(crate) fn from_plugin(e: PluginError) -> TraitError {
 }
 
 /// bin の入口の本体。引数は `--base <絶対パス>` だけ（環境変数・既定パスは使わない。ロックと socket は配下の
-/// `fandhe-container` に置く）。成功は終了コード 0、失敗は構造化エラーを stderr へ出して非 0
-/// （ロックを取れなかった場合は `FAILED_PRECONDITION`）。
+/// `fandhe-container` に置く）。成功は終了コード 0、失敗は構造化エラーを回転ログ（差し込む前の失敗は stderr）へ出して非 0
+/// （ロックを取れなかった場合は `FAILED_PRECONDITION`。猶予後の VM の停止の失敗も、op `start` の失敗として出す）。
 pub fn run_main(args: impl Iterator<Item = OsString>) -> ExitCode {
     // 継承 fd の整理が最初（Linux。macOS の sys は unsafe を持たないため閉じず、stdio の開放だけ確かめる）。
     #[cfg(target_os = "linux")]
@@ -148,10 +149,12 @@ pub fn run_main(args: impl Iterator<Item = OsString>) -> ExitCode {
             let dir =
                 fandhe_container_plugin::RuntimeDir::ensure_under(&base).map_err(from_plugin)?;
             // 稼働中の stderr（操作別カウント・レイテンシ）は回転する上限つきログへ向ける（REPAIR-4）。
-            install_rotating_log(dir.path())?;
+            // 起動前のログは出さない（起動前の失敗は `run` のエラーとして下で書く）。
+            install_keeper_log(dir.path())?;
             let mut vm = PluginVm::new(dir.path());
             run(&KeeperConfig::default(), &base, &mut vm)
         });
+    emit_pending_child_cleanup();
     match result {
         Ok(_) => {
             // 終了理由・VM 停止失敗の診断が非同期キューに残ったまま落ちないよう、期限つきで排出を待つ（REPAIR-4・REPAIR-5）。
@@ -170,12 +173,28 @@ pub fn run_main(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
+/// plugin の子の後始末の失敗（drop 時の kill・回収の失敗）を取り出し、1 件 1 行でログへ出す（待たない。
+/// 下の排出の待ちで書かれる。`docs/design/plugin-backend-wiring.md` 4.7）。
+fn emit_pending_child_cleanup() {
+    let pending = fandhe_container_plugin::take_pending_child_cleanup_failures();
+    if pending.is_empty() {
+        return;
+    }
+    let mut lines = Vec::new();
+    if pending.write_json_lines(&mut lines).is_ok() {
+        let _ = crate::stderr_sink::stderr().emit(lines);
+    }
+}
+
 /// 保持役の回転ログの名前（`client::KEEPER_LOG_NAME` の起動直後用ファイルとは別名）。
 const ROTATING_LOG_ID: &str = "vm-keeper-events";
 
-/// 稼働中の構造化ログを、配置ディレクトリ直下の回転ログ（1 MiB × 3 世代）へ向ける。
-/// ロック競合で負ける保持役はここで `FAILED_PRECONDITION` になりうる（勝った側が開いている間。意味は同じ）。
-fn install_rotating_log(dir: &std::path::Path) -> Result<(), TraitError> {
+/// 稼働中の構造化ログを、配置ディレクトリ `dir` 直下の回転ログ（1 MiB × 3 世代）へ向ける。
+///
+/// - 前提: [`run`] より前・共有の stderr の出口を使う前に 1 回だけ呼ぶ。スレッドは作らない
+/// - エラー: 既に差し込み済み・使用済みなら `FAILED_PRECONDITION`。ロック競合で負ける保持役もここで
+///   `FAILED_PRECONDITION` になりうる（勝った側が開いている間。意味は同じ）
+pub fn install_keeper_log(dir: &std::path::Path) -> Result<(), TraitError> {
     use std::sync::Arc;
     let id = fandhe_container_core::traits::ContainerId::new(ROTATING_LOG_ID)?;
     let config = crate::logs::RotationConfig::new(

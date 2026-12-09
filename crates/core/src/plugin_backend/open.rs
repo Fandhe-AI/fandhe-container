@@ -387,6 +387,8 @@ fn open_unrecorded(
             K::LaunchFailed
         }
     })?;
+    // 起動時の接続で積んだ拒否を、最初の往復を待たずに送る（起動の失敗時は drop が送る。届かなかった分は再送しない）。
+    let _ = peer_audit.flush();
     Ok(PluginContainerRuntime::new(RuntimeRpcSession::new(
         SessionExchange::new(session, peer_audit, Arc::clone(&options.recorder)),
         options.recorder,

@@ -2,7 +2,9 @@
 //!
 //! 保持役の本体は unix の共通実装で、PR の CI（ubuntu）でも回せるよう、試験バイナリ自身を `--vm-keeper-child` で再実行して
 //! 子（保持役）の役にする（VM の起動・停止を印のファイルへ記録する偽の `VmLifecycle`。`<印>.nostart` があれば起動に、
-//! `<印>.lose` があれば死活確認に失敗する）。macOS では main の `platform-ci` で回る。
+//! `<印>.lose` があれば死活確認に、`<印>.stopfail` があれば停止に失敗する。`<印>.withlog` があれば子は本番と同じく
+//! 回転ログを差し込んでから、`<印>.presink` があれば stderr の sink を使ってから `run` を呼ぶ）。
+//! macOS では main の `platform-ci` で回る。
 //! 実機（macOS）での「CLI 終了後も保持役が生き続ける」確認は #2282（人間担当）。
 //!
 //! # シナリオ（各成功行は固定の文字列。`scripts/check-success-lines.sh` が本ファイルのリテラルから導出して照合する）
@@ -17,6 +19,9 @@
 //! - H: VM の起動に失敗した保持役は socket を作らずにロックを外して終わり、VM を止めない。起動後の bind の失敗では VM を
 //!   止めてから終わる（#2281）
 //! - I: VM の喪失で保持役が `backend vm lost` で終わり、VM の停止を 1 回通し、次の保持役でそのコンテナが VM 喪失になる（#2281）
+//! - J: 回転ログを差し込んだ保持役が起動でき（差し込みはスレッドを作らない）、猶予後の VM の停止の失敗では socket を消して
+//!   非 0 で終わり（ロックも外れている）、失敗を回転ログに残す（#2281）
+//! - K: 起動前に stderr の sink（スレッドを作る）を使った保持役は VM を起動せず `FAILED_PRECONDITION` で終わる（#2281）
 //!
 //! 全体の watchdog（別スレッド）が期限を超えたら `WATCHDOG EXPIRED` と終了コード 124 で失敗する。
 
@@ -45,10 +50,13 @@ mod unix {
 
     use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
     use fandhe_container_plugin::RuntimeDir;
+    use fandhe_container_supervisor::stderr_sink;
     use fandhe_container_supervisor::vm_keeper::client::KeeperClient;
     use fandhe_container_supervisor::vm_keeper::lock::KeeperLock;
     use fandhe_container_supervisor::vm_keeper::protocol::Reason;
-    use fandhe_container_supervisor::vm_keeper::{KeeperConfig, VmLifecycle, VmStopOutcome, run};
+    use fandhe_container_supervisor::vm_keeper::{
+        KeeperConfig, VmLifecycle, VmStopOutcome, install_keeper_log, run,
+    };
 
     use super::test_root::{TestRoot, test_root_at};
 
@@ -90,6 +98,17 @@ mod unix {
 
     impl VmLifecycle for RecordingVm {
         fn start(&mut self) -> Result<(), TraitError> {
+            // 本番の起動は fork する。Linux では起動時に単一スレッドであることも確かめる（macOS は `run` の検査と core の fork の拒否）。
+            #[cfg(target_os = "linux")]
+            if !std::fs::read_to_string("/proc/self/status").is_ok_and(|t| {
+                t.lines()
+                    .any(|l| l.split_whitespace().eq(["Threads:", "1"]))
+            }) {
+                return Err(TraitError::new(
+                    ErrorCode::Internal,
+                    "fake vm start saw other threads",
+                ));
+            }
             if self.flag("nostart") {
                 return Err(TraitError::new(
                     ErrorCode::Unavailable,
@@ -108,6 +127,9 @@ mod unix {
 
         fn stop(&mut self, _deadline: Duration) -> Result<VmStopOutcome, TraitError> {
             self.mark(b"stop\n")?;
+            if self.flag("stopfail") {
+                return Err(TraitError::new(ErrorCode::Internal, "fake vm stop failed"));
+            }
             Ok(VmStopOutcome::Stopped)
         }
     }
@@ -129,13 +151,28 @@ mod unix {
             }
         };
         let mut vm = RecordingVm(PathBuf::from(marker));
-        match run(&config, Path::new(base), &mut vm) {
+        if vm.flag("withlog") {
+            let installed = RuntimeDir::ensure_under(Path::new(base))
+                .map_err(|e| e.to_string())
+                .and_then(|d| install_keeper_log(d.path()).map_err(|e| e.to_string()));
+            if let Err(e) = installed {
+                eprintln!("vm_keeper child: install log: {e}");
+                return ExitCode::from(2);
+            }
+        }
+        if vm.flag("presink") {
+            let _ =
+                stderr_sink::stderr().emit(b"vm_keeper child: sink used before start\n".to_vec());
+        }
+        let code = match run(&config, Path::new(base), &mut vm) {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("vm_keeper child error: {e}");
                 ExitCode::from(3)
             }
-        }
+        };
+        let _ = stderr_sink::flush_stderr(Duration::from_secs(1));
+        code
     }
 
     struct Keeper {
@@ -660,6 +697,60 @@ mod unix {
         Ok(())
     }
 
+    fn scenario_j() -> Res {
+        let s = scratch("j");
+        let marker = s.join("marker");
+        let dir = runtime_dir(&s)?;
+        for ext in ["withlog", "stopfail"] {
+            File::create(marker.with_extension(ext)).map_err(|e| format!("flag: {e}"))?;
+        }
+        let mut k = spawn_keeper(&s, &s, 300, &marker, "k")?;
+        let st = wait_exit(&mut k.child, Duration::from_secs(10))?;
+        check(st.code() == Some(3), || {
+            format!("exit {st:?}, stderr {:?}", k.stderr_text())
+        })?;
+        check(k.stderr_text().contains("fake vm stop failed"), || {
+            format!("stderr was {:?}", k.stderr_text())
+        })?;
+        check(!dir.join(SOCKET_FILE).exists(), || {
+            "socket must be removed".into()
+        })?;
+        KeeperLock::try_acquire(&dir).map_err(te)?;
+        let marks = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
+        check(marks == "start\nstop\n", || format!("vm marker {marks:?}"))?;
+        let log = std::fs::read_to_string(dir.join("vm-keeper-events.log"))
+            .map_err(|e| format!("rotating log: {e}"))?;
+        check(log.contains("vm keeper failed to stop the vm"), || {
+            format!("rotating log was {log:?}")
+        })?;
+        println!(
+            "vm_keeper: vm stop failure exits non-zero after removing the socket and releasing the lock"
+        );
+        Ok(())
+    }
+
+    fn scenario_k() -> Res {
+        let s = scratch("k");
+        let marker = s.join("marker");
+        let dir = runtime_dir(&s)?;
+        File::create(marker.with_extension("presink")).map_err(|e| format!("flag: {e}"))?;
+        let mut k = spawn_keeper(&s, &s, 300, &marker, "k")?;
+        let st = wait_exit(&mut k.child, Duration::from_secs(10))?;
+        check(st.code() == Some(3), || format!("exit {st:?}"))?;
+        check(
+            k.stderr_text()
+                .contains("vm keeper must start the vm before creating threads"),
+            || format!("stderr was {:?}", k.stderr_text()),
+        )?;
+        check(!marker.exists(), || "the vm must not start".into())?;
+        check(!dir.join(SOCKET_FILE).exists(), || {
+            "no socket must be bound".into()
+        })?;
+        KeeperLock::try_acquire(&dir).map_err(te)?;
+        println!("vm_keeper: a keeper that created threads before the vm start refuses to start");
+        Ok(())
+    }
+
     pub(super) fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).map(String::as_str) == Some("--vm-keeper-child") {
@@ -670,7 +761,7 @@ mod unix {
             eprintln!("WATCHDOG EXPIRED: vm_keeper did not finish within {WATCHDOG:?}");
             std::process::exit(124);
         });
-        let scenarios: [(&str, Scenario); 9] = [
+        let scenarios: [(&str, Scenario); 11] = [
             ("A", scenario_a),
             ("B", scenario_b),
             ("C", scenario_c),
@@ -680,6 +771,8 @@ mod unix {
             ("G", scenario_g),
             ("H", scenario_h),
             ("I", scenario_i),
+            ("J", scenario_j),
+            ("K", scenario_k),
         ];
         for (name, f) in scenarios {
             if let Err(e) = f() {

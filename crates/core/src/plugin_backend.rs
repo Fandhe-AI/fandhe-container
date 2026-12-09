@@ -36,7 +36,7 @@ pub use peer_audit::{
     AuditPeerAuthObserver, PEER_AUDIT_OP_NAMES, PEER_AUDIT_UNDELIVERED_LINE, PeerAuditFlush,
     PeerAuditTarget, open_peer_audit_relay,
 };
-pub use runtime_proxy::{PluginContainerRuntime, SessionExchange};
+pub use runtime_proxy::{BackendShutdownError, PluginContainerRuntime, SessionExchange};
 
 use fandhe_container_plugin::{
     ControlMessage, Frame, MessageId, PluginError, PluginErrorCode, RuntimeRequest,

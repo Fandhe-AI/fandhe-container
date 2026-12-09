@@ -44,6 +44,14 @@ mod sys {
     pub(crate) use posix::effective_uid;
 }
 
+/// 自プロセスの実効 uid（`geteuid(2)`）。
+///
+/// plugin-macos がコンソールログの置き場所の所有者を `ConsoleLogPath` と同じ基準で確かめるために使う（MAC-1）。
+#[cfg(unix)]
+pub fn effective_uid() -> u32 {
+    sys::effective_uid()
+}
+
 /// 本バックエンドの利用可否と前提 macOS 版数（拡張可能なように構造体で返す）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformSupport {

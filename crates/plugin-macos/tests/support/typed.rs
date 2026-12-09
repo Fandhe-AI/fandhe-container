@@ -18,6 +18,22 @@ pub const PLAIN: &str = r#"{"ociVersion":"1.2.0","process":{"args":["sh"]},
     "mounts":[{"destination":"/proc","type":"proc","source":"proc"},
               {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid"]}]}"#;
 
+/// `dir` をゲストの `/mnt/fandhe/b`（タグ `b`・読み取り専用）へ写す共有。bundle の create に要る（#2281・MAC-4）。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
+pub fn shares(dir: &Path) -> fandhe_container_platform_macos::virtiofs::VirtiofsSharesSpec {
+    use fandhe_container_platform_macos::guest_mount::GuestMountPoint;
+    use fandhe_container_platform_macos::virtiofs::{
+        ShareAccess, SharedDirectoryPath, VirtiofsShareSpec, VirtiofsSharesSpec, VirtiofsTag,
+    };
+    let share = VirtiofsShareSpec::new(
+        VirtiofsTag::try_new("b").expect("tag"),
+        SharedDirectoryPath::try_new(dir).expect("host dir"),
+        ShareAccess::ReadOnly,
+    )
+    .with_guest_mount(GuestMountPoint::try_new("/mnt/fandhe/b").expect("mount"));
+    VirtiofsSharesSpec::try_new(vec![share]).expect("shares")
+}
+
 pub fn rid(id: &str) -> RuntimeId {
     RuntimeId::new(id).expect("id")
 }

@@ -147,7 +147,8 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let p = std::env::temp_dir().join(format!("fc-stop-route-{tag}-{}", std::process::id()));
         std::fs::create_dir(&p).expect("create test dir");
-        Self(p)
+        // 共有ルートは symlink を含まないパスを要求する（macOS の `/var` は symlink）。
+        Self(p.canonicalize().expect("canonical test dir"))
     }
 
     fn path(&self) -> &Path {
@@ -167,11 +168,15 @@ fn adapter(dir: &TempDir) -> (MacosRuntimeAdapter<Backend>, Backend, Events) {
     for name in ["kernel", "initrd"] {
         std::fs::write(dir.path().join(name), b"k").expect("guest asset");
     }
+    let console = dir.path().join("console");
+    std::fs::create_dir(&console).expect("console dir");
     let backend = Backend::default();
     let events: Events = Rc::default();
     let sink = Rc::clone(&events);
     let a = MacosRuntimeAdapter::new(backend.clone())
         .with_guest_boot(dir.path().join("kernel"), dir.path().join("initrd"))
+        .with_shares(shares(dir.path()))
+        .with_console_log_dir(console)
         .with_op_sink(move |e| sink.borrow_mut().push(e.clone()));
     (a, backend, events)
 }

@@ -17,11 +17,11 @@ use std::time::{Duration, Instant};
 use fandhe_container_core::oci_runtime::{OCI_EXIT_FAILED_PRECONDITION, exit_code_for};
 use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
 use fandhe_container_plugin::{
-    Frame, JsonLinesPeerAuthObserver, RESIDENT_START_TIMEOUT_DEFAULT, RpcTimeout, RuntimeDir,
-    UdsStream,
+    Frame, JsonLinesPeerAuthObserver, MessageId, RESIDENT_START_TIMEOUT_DEFAULT, RpcTimeout,
+    RuntimeDir, RuntimeRequest, RuntimeResponse, UDS_RPC_TIMEOUT_MAX, UdsStream,
 };
 
-use super::protocol::{Request, Response};
+use super::protocol::{Relay, Request, Response, decode_relay_reply};
 use super::server::SOCKET_NAME;
 use super::{REQUEST_IO_TIMEOUT, from_plugin};
 
@@ -40,6 +40,12 @@ const CALL_BUDGET: Duration = Duration::from_secs(5);
 const MIN_STEP: Duration = Duration::from_millis(1);
 /// 書き込み後に総期限を過ぎた場合でも応答の読み取りに与える下限（応答を捨てない。有界）。
 const READ_GRACE: Duration = Duration::from_millis(50);
+/// 中継の総予算（接続 2 秒 + 書き込み 2 秒 + 応答待ち 10 秒に余裕を足した値）。
+pub const RELAY_BUDGET: Duration = Duration::from_secs(15);
+/// 中継の応答待ちの上限（保持役の plugin 往復の期限と同じ 10 秒）。
+const RELAY_READ_MAX: Duration = UDS_RPC_TIMEOUT_MAX;
+/// 中継の照合用 ID（1 接続 1 要求のため固定）。
+const RELAY_ID: u64 = 1;
 /// 起動後のポーリング間隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -87,6 +93,29 @@ impl KeeperClient {
         deadline: Instant,
         sent: &mut bool,
     ) -> Result<Response, TraitError> {
+        let reply = self.exchange_once(
+            request.encode()?,
+            connect_timeout,
+            REQUEST_IO_TIMEOUT,
+            deadline,
+            sent,
+        )?;
+        // 期限直後に届いた成功応答も捨てない（読み取り自体は期限つきで有界。捨てると準備済みの保持役を
+        // 起動役が SIGKILL しうる）。
+        Response::decode(reply.payload())
+    }
+
+    /// 1 接続で payload を送り、応答のフレームを受ける。送信を書き終えたら `sent` を立てる。
+    ///
+    /// 読み取りの待ちは `read_max` と総期限の残り（下限 `READ_GRACE`）の短い方。
+    fn exchange_once(
+        &self,
+        payload: Vec<u8>,
+        connect_timeout: Duration,
+        read_max: Duration,
+        deadline: Instant,
+        sent: &mut bool,
+    ) -> Result<Frame, TraitError> {
         let remaining = remaining_until(deadline)?;
         // 起動役側の peer 拒否はエラーとして返すため、観測用の受け手は捨てる。
         let mut observer = JsonLinesPeerAuthObserver::new();
@@ -100,23 +129,16 @@ impl KeeperClient {
             .min(remaining_until(deadline)?)
             .max(MIN_STEP);
         let timeout = RpcTimeout::new(io_timeout).map_err(from_plugin)?;
-        let frame = Frame::new(request.encode()).map_err(from_plugin)?;
+        let frame = Frame::new(payload).map_err(from_plugin)?;
         stream.write_frame(&frame, timeout).map_err(from_plugin)?;
         // 以後の失敗は、サーバーが要求を適用した後かもしれない。
         *sent = true;
         // 書き込み後に総期限を過ぎていても、届いている応答を捨てないよう読み取りを短い下限つきで試みる
         // （読み取りは有界。期限切れ後の上乗せは `READ_GRACE` まで）。
         let read_budget = remaining_until(deadline).unwrap_or(Duration::ZERO);
-        let timeout = RpcTimeout::new(
-            REQUEST_IO_TIMEOUT
-                .min(read_budget.max(READ_GRACE))
-                .max(MIN_STEP),
-        )
-        .map_err(from_plugin)?;
-        let reply = stream.read_frame(timeout).map_err(from_plugin)?;
-        // 期限直後に届いた成功応答も捨てない（読み取り自体は上の期限つきで有界。捨てると準備済みの保持役を
-        // 起動役が SIGKILL しうる）。
-        Response::decode(reply.payload())
+        let timeout = RpcTimeout::new(read_max.min(read_budget.max(READ_GRACE)).max(MIN_STEP))
+            .map_err(from_plugin)?;
+        stream.read_frame(timeout).map_err(from_plugin)
     }
 
     /// 単発の要求の総予算つきで送る。
@@ -145,6 +167,46 @@ impl KeeperClient {
     /// コンテナ 1 件の所属を照会する（失われた VM のものなら `Reason::VmLost`）。
     pub fn state(&self, id: &ContainerId) -> Result<Response, TraitError> {
         self.call_budgeted(&Request::State(id.clone()))
+    }
+
+    /// 要求 1 件を保持役経由で常駐の plugin-macos へ中継し、応答を返す（MAC-4）。
+    ///
+    /// - エラー: 実行の有無で [`RelayError`] に分ける。失敗を成功に変えない
+    /// - やり直し: 要求を書き終える前の `Unavailable` だけ 1 回。書いた後は再送しない（二重に実行しない）
+    /// - 期限: 総予算 [`RELAY_BUDGET`]。期限切れは `Timeout`（書く前なら `NotSent`、書いた後なら `Unknown`）
+    pub fn relay(&self, request: &RuntimeRequest) -> Result<RuntimeResponse, RelayError> {
+        let deadline = Instant::now()
+            .checked_add(RELAY_BUDGET)
+            .ok_or_else(|| RelayError::NotSent(relay_timeout()))?;
+        let payload = Request::Relay(Relay {
+            id: MessageId::new(RELAY_ID),
+            request: request.clone(),
+        })
+        .encode()
+        .map_err(RelayError::NotSent)?;
+        let mut sent = false;
+        let exchange = |payload, sent: &mut bool| {
+            self.exchange_once(payload, CONNECT_TIMEOUT, RELAY_READ_MAX, deadline, sent)
+        };
+        let reply = match exchange(payload.clone(), &mut sent) {
+            Err(e) if e.code() == ErrorCode::Unavailable && !sent => exchange(payload, &mut sent),
+            other => other,
+        };
+        let reply = reply.map_err(|e| {
+            let e = if e.code() == ErrorCode::Timeout {
+                relay_timeout()
+            } else {
+                e
+            };
+            if sent {
+                RelayError::Unknown(e)
+            } else {
+                RelayError::NotSent(e)
+            }
+        })?;
+        decode_relay_reply(reply.payload(), MessageId::new(RELAY_ID))
+            .map_err(RelayError::Unknown)?
+            .map_err(RelayError::Replied)
     }
 
     /// 保持役が応答する状態にして、その時点の照会結果を返す。
@@ -222,6 +284,30 @@ fn remaining_until(deadline: Instant) -> Result<Duration, TraitError> {
         return Err(deadline_error());
     }
     Ok(deadline - now)
+}
+
+fn relay_timeout() -> TraitError {
+    TraitError::new(ErrorCode::Timeout, "the vm keeper relay timed out")
+}
+
+/// 中継の失敗。実行の有無で分ける（呼び出し元が再送と `ensure_running` のやり直しを決めるため）。
+#[derive(Debug)]
+pub enum RelayError {
+    /// 要求を書き終える前の失敗。保持役は要求を受けていない（未実行）。
+    NotSent(TraitError),
+    /// 書いた後の切断・期限切れ・壊れた応答。実行の有無は分からない。
+    Unknown(TraitError),
+    /// 保持役・plugin が返した失敗。plugin が実行した後の失敗を含みうる（未実行とは限らない）。
+    Replied(TraitError),
+}
+
+impl RelayError {
+    /// 中身のエラー（code と文言）。
+    pub fn error(&self) -> &TraitError {
+        match self {
+            Self::NotSent(e) | Self::Unknown(e) | Self::Replied(e) => e,
+        }
+    }
 }
 
 fn deadline_error() -> TraitError {
@@ -556,8 +642,8 @@ mod tests {
         }
     }
 
-    /// 要求を読んだ後に応答なしで切れた場合、`Register` / `Unregister` は再送せず（適用済みの可能性）、`Status` と
-    /// `State` は新しい接続で 1 回やり直す（MAC-4）。
+    /// 要求を読んだ後に応答なしで切れた場合、`Register` / `Unregister` と中継は再送せず（適用済みの可能性）、
+    /// `Status` と `State` は新しい接続で 1 回やり直す（MAC-4）。
     #[test]
     fn mutating_requests_are_not_resent_after_request_was_written() {
         use std::io::Read as _;
@@ -592,6 +678,19 @@ mod tests {
         let e = client.state(&id).expect_err("state");
         assert_eq!(e.code(), ErrorCode::Unavailable);
         assert_eq!(conns.load(Ordering::SeqCst), 6, "state retried once");
+        // 中継は書き終えた後の切断を成功にも「未実行」にもせず、再送しない（#2281）。
+        match client.relay(&RuntimeRequest::Ping) {
+            Err(RelayError::Unknown(e)) => assert_eq!(e.code(), ErrorCode::Unavailable),
+            other => panic!("relay after the write: {other:?}"),
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 7, "relay is not resent");
+        // 書く前の失敗（socket が無い）だけを未実行として返す。
+        std::fs::remove_file(&client.socket).expect("remove socket");
+        match client.relay(&RuntimeRequest::Ping) {
+            Err(RelayError::NotSent(e)) => assert_eq!(e.code(), ErrorCode::NotFound),
+            other => panic!("relay without keeper: {other:?}"),
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 7, "nothing was sent");
     }
 
     /// 並行する予約が上限を超えず、解放・回収完了で枠が戻る（MAC-4・REPAIR-5）。

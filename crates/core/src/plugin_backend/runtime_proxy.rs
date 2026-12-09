@@ -150,6 +150,19 @@ impl<X: FrameExchange> PluginContainerRuntime<X> {
         })
     }
 
+    /// 受け取った要求をそのまま 1 往復させ、応答を返す（VM 保持役の中継用。MAC-4）。
+    ///
+    /// - 戻り値: 要求の種別に合う応答（ping は pong、delete は deleted、ほかは status）
+    /// - エラー: 種別に合わない応答は違反としてセッションを閉じる。送った後の失敗は実行の有無が分からない
+    pub fn relay(&self, request: RuntimeRequest) -> Result<RuntimeResponse, TraitError> {
+        let expect: fn(&RuntimeResponse) -> bool = match request {
+            RuntimeRequest::Ping => |r| matches!(r, RuntimeResponse::Pong),
+            RuntimeRequest::Delete(_) => |r| matches!(r, RuntimeResponse::Deleted(_)),
+            _ => |r| matches!(r, RuntimeResponse::Status(_)),
+        };
+        self.call(request, |r| expect(&r).then_some(r))
+    }
+
     /// [`Self::ping`] の `TraitError` へ写す前の形（入口の probe が `DataLoss` と plugin の `Internal` を
     /// 分けるため。`trait_error_from_plugin` はどちらも `Internal` にする）。
     pub(crate) fn ping_unmapped(&self) -> Result<(), PluginError> {
@@ -666,6 +679,26 @@ mod tests {
             rt.wait_exit(&wait).unwrap(),
             ContainerStatus::stopped(cid(), Some(0)).with_instance(ContainerInstance::from_raw(9))
         );
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// MAC-4・PLUG-2: relay は種別に合う応答だけを返し、合わない応答（ping への status）は違反として Internal。
+    #[test]
+    fn mac4_2281_relay_accepts_only_matching_response() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rt = PluginContainerRuntime::new(RuntimeRpcSession::new(
+            CountingExchange(std::sync::Arc::clone(&count)),
+            std::sync::Arc::new(OpRecorder::new()),
+        ));
+        let state = RuntimeRequest::State(IdBody {
+            id: RuntimeId::new("web").unwrap(),
+        });
+        assert_eq!(
+            rt.relay(state).unwrap(),
+            RuntimeResponse::Status(body(RuntimeState::Stopped, None, Some(0)))
+        );
+        let e = rt.relay(RuntimeRequest::Ping).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Internal);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 

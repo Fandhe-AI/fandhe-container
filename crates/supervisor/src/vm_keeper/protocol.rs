@@ -1,24 +1,37 @@
 //! VM 保持役と起動役（CLI・plugin-macos アダプタ）の間の要求・応答の符号化（MAC-4・REPAIR-2）。
 //!
 //! 転送は `fandhe-container-plugin` の `Frame`（長さ接頭辞＋チェックサム）の payload に載せる。payload は固定長ヘッダ
-//! （magic `FCVK`・version・kind・id 長）と任意長の ID だけで、`control::protocol` と同じく big-endian・型つきの
+//! （magic `FCVK`・version・kind・本体長）と本体で、`control::protocol` と同じく big-endian・型つきの
 //! レコードとして組み立てる（生の `Vec<u8>` を手で組まない）。復号は `get`・`from_be_bytes` だけで行い、添字アクセスを
 //! しない。ID は core の `ContainerId::new` で検証してから保持する（パス要素にはしないが、同じ語彙に揃える）。
+//! 中継（[`Request::Relay`]）の本体は plugin 境界の `ControlMessage` の JSON をそのまま使い、長さを確かめてから
+//! `decode_message` で fail-closed に復号する（未知の欄・code・末尾の余りを拒否する）。
 //!
-//! 呼び出し元は `vm_keeper::server`（復号して登録簿へ渡す）と `vm_keeper::client`（符号化して送る）。
+//! 呼び出し元は `vm_keeper::server`（復号して登録簿・常駐 plugin へ渡す）と `vm_keeper::client`（符号化して送る）。
+
+use std::fmt;
 
 use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
+
+use super::code_from_plugin;
+use fandhe_container_plugin::{
+    ControlMessage, Frame, MessageId, PluginError, PluginErrorCode, RuntimeRequest,
+    RuntimeResponse, decode_message, encode_message,
+};
 
 /// payload の先頭 4 バイト。
 pub const MAGIC: [u8; 4] = *b"FCVK";
 /// 本実装が話す版。
 pub const VERSION: u8 = 1;
-/// ヘッダ長（magic 4 + version 1 + kind 1 + id 長 2）。
+/// ヘッダ長（magic 4 + version 1 + kind 1 + 本体長 2）。
 const REQUEST_HEADER_LEN: usize = 8;
 /// ID の最大バイト数（`ContainerId` の上限と同値。長さを確かめてから切り出す）。
 pub const ID_MAX_LEN: usize = 255;
-/// 要求 payload の最大長。これを超える payload は復号せず拒否する。
-pub const REQUEST_MAX_LEN: usize = REQUEST_HEADER_LEN + ID_MAX_LEN;
+/// 中継の本体（`ControlMessage` の JSON）の最大バイト数。本体長の欄（u16）に収まる値で、create の要求の最大（注釈・
+/// パスの上限の和。約 50 KiB）を含む。
+pub const RELAY_BODY_MAX_LEN: usize = u16::MAX as usize;
+/// 要求・中継応答の payload の最大長。これを超える payload は複製・復号せず拒否する。
+pub const REQUEST_MAX_LEN: usize = REQUEST_HEADER_LEN + RELAY_BODY_MAX_LEN;
 /// 応答 payload の長さ（固定）。
 pub const RESPONSE_LEN: usize = 13;
 
@@ -26,25 +39,62 @@ const KIND_REGISTER: u8 = 1;
 const KIND_UNREGISTER: u8 = 2;
 const KIND_STATUS: u8 = 3;
 const KIND_STATE: u8 = 4;
+const KIND_RELAY: u8 = 5;
 const KIND_RESPONSE: u8 = 0x80;
+const KIND_RELAY_RESPONSE: u8 = 0x81;
 
 fn invalid(message: &'static str) -> TraitError {
     TraitError::new(ErrorCode::InvalidArgument, message)
 }
 
-/// 要求の固定長ヘッダ（magic・version・kind・id 長）。符号化はこの型だけが行い、壊れたヘッダ値
+/// 要求の固定長ヘッダ（magic・version・kind・本体長）。符号化はこの型だけが行い、壊れたヘッダ値
 /// （magic・version の不一致）を表現できない（REPAIR-2）。
 #[derive(Debug, Clone, Copy)]
 struct RequestHeader {
     kind: u8,
-    id_len: u16,
+    body_len: u16,
 }
 
 impl RequestHeader {
     fn to_bytes(self) -> [u8; REQUEST_HEADER_LEN] {
-        let len = self.id_len.to_be_bytes();
+        let len = self.body_len.to_be_bytes();
         let m = MAGIC;
         [m[0], m[1], m[2], m[3], VERSION, self.kind, len[0], len[1]]
+    }
+
+    /// ヘッダと本体を 1 つの payload にする。本体が長さの欄に収まらなければ `InvalidArgument`。
+    fn with_body(kind: u8, body: &[u8]) -> Result<Vec<u8>, TraitError> {
+        let body_len = u16::try_from(body.len())
+            .map_err(|_| invalid("vm keeper message body is too large"))?;
+        let mut out = Vec::with_capacity(REQUEST_HEADER_LEN + body.len());
+        out.extend_from_slice(&Self { kind, body_len }.to_bytes());
+        out.extend_from_slice(body);
+        Ok(out)
+    }
+
+    /// payload のヘッダを検証し、kind と本体を返す。長さ（上限 `max_len`）・magic・version・本体長の不一致は
+    /// `make_error` の値（固定文言）。
+    fn split(
+        bytes: &[u8],
+        max_len: usize,
+        make_error: fn(&'static str) -> TraitError,
+    ) -> Result<(u8, &[u8]), TraitError> {
+        if bytes.len() < REQUEST_HEADER_LEN || bytes.len() > max_len {
+            return Err(make_error("vm keeper message has an invalid length"));
+        }
+        if bytes.get(..4) != Some(&MAGIC[..]) || bytes.get(4) != Some(&VERSION) {
+            return Err(make_error("vm keeper message has a bad header"));
+        }
+        let kind = bytes.get(5).copied();
+        let len = bytes
+            .get(6..8)
+            .and_then(|b| b.try_into().ok())
+            .map(|b| usize::from(u16::from_be_bytes(b)));
+        let body = bytes.get(REQUEST_HEADER_LEN..);
+        match (kind, len, body) {
+            (Some(kind), Some(len), Some(body)) if body.len() == len => Ok((kind, body)),
+            _ => Err(make_error("vm keeper message has an inconsistent length")),
+        }
     }
 }
 
@@ -90,57 +140,71 @@ pub enum Request {
     Status,
     /// コンテナ 1 件の所属（いまの VM か、失われた VM か）を照会する。
     State(ContainerId),
+    /// 常駐 plugin へ 1 要求を中継する（登録簿は見ない）。
+    Relay(Relay),
+}
+
+/// 中継する要求。`id` は応答の照合に使う。`Debug` は種別だけを出す（本体を写さない）。
+#[derive(Clone, PartialEq, Eq)]
+pub struct Relay {
+    /// 応答の照合用 ID。
+    pub id: MessageId,
+    /// 常駐 plugin へ渡す要求。
+    pub request: RuntimeRequest,
+}
+
+impl fmt::Debug for Relay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Relay")
+            .field("kind", &relay_kind(&self.request))
+            .finish_non_exhaustive()
+    }
+}
+
+/// 中継する要求の種別名（ログ・計数用の固定語彙）。
+pub fn relay_kind(request: &RuntimeRequest) -> &'static str {
+    match request {
+        RuntimeRequest::Create(_) => "create",
+        RuntimeRequest::Start(_) => "start",
+        RuntimeRequest::Kill(_) => "kill",
+        RuntimeRequest::Stop(_) => "stop",
+        RuntimeRequest::Delete(_) => "delete",
+        RuntimeRequest::State(_) => "state",
+        RuntimeRequest::Ping => "ping",
+    }
 }
 
 impl Request {
-    /// payload へ符号化する。
-    pub fn encode(&self) -> Vec<u8> {
-        let (kind, id): (u8, &[u8]) = match self {
-            Self::Register(id) => (KIND_REGISTER, id.as_str().as_bytes()),
-            Self::Unregister(id) => (KIND_UNREGISTER, id.as_str().as_bytes()),
-            Self::Status => (KIND_STATUS, &[]),
-            Self::State(id) => (KIND_STATE, id.as_str().as_bytes()),
+    /// payload へ符号化する。中継の本体が [`RELAY_BODY_MAX_LEN`] を超えたら `InvalidArgument`（送らない）。
+    pub fn encode(&self) -> Result<Vec<u8>, TraitError> {
+        let (kind, body) = match self {
+            Self::Register(id) => (KIND_REGISTER, id.as_str().as_bytes().to_vec()),
+            Self::Unregister(id) => (KIND_UNREGISTER, id.as_str().as_bytes().to_vec()),
+            Self::Status => (KIND_STATUS, Vec::new()),
+            Self::State(id) => (KIND_STATE, id.as_str().as_bytes().to_vec()),
+            Self::Relay(r) => {
+                let msg = ControlMessage::Request {
+                    id: r.id,
+                    body: r.request.clone(),
+                };
+                let frame = encode_message(&msg)
+                    .map_err(|_| invalid("vm keeper relay request cannot be encoded"))?;
+                (KIND_RELAY, frame.into_payload())
+            }
         };
-        // `ContainerId` は 255 バイト以下のため u16 に収まる（超過は 0xFFFF に丸めず復号側が拒否する長さになる）。
-        let header = RequestHeader {
-            kind,
-            id_len: u16::try_from(id.len()).unwrap_or(u16::MAX),
-        };
-        let mut out = Vec::with_capacity(REQUEST_HEADER_LEN + id.len());
-        out.extend_from_slice(&header.to_bytes());
-        out.extend_from_slice(id);
-        out
+        RequestHeader::with_body(kind, &body)
     }
 
-    /// payload を復号する。magic・version・kind・長さ・ID の検証に失敗したら `InvalidArgument`（固定文言）。
+    /// payload を復号する。magic・version・kind・長さ・ID・中継の本体の検証に失敗したら `InvalidArgument`（固定文言）。
     pub fn decode(bytes: &[u8]) -> Result<Self, TraitError> {
-        if bytes.len() < REQUEST_HEADER_LEN || bytes.len() > REQUEST_MAX_LEN {
-            return Err(invalid("vm keeper request has an invalid length"));
-        }
-        if bytes.get(..4) != Some(&MAGIC[..]) {
-            return Err(invalid("vm keeper request has a bad magic"));
-        }
-        if bytes.get(4) != Some(&VERSION) {
-            return Err(invalid("vm keeper request has an unsupported version"));
-        }
-        let kind = *bytes
-            .get(5)
-            .ok_or_else(|| invalid("vm keeper request is truncated"))?;
-        let len_bytes: [u8; 2] = bytes
-            .get(6..8)
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| invalid("vm keeper request is truncated"))?;
-        let id_len = usize::from(u16::from_be_bytes(len_bytes));
-        if id_len > ID_MAX_LEN || bytes.len() != REQUEST_HEADER_LEN + id_len {
-            return Err(invalid("vm keeper request has an inconsistent id length"));
-        }
-        let id_bytes = bytes
-            .get(REQUEST_HEADER_LEN..)
-            .ok_or_else(|| invalid("vm keeper request is truncated"))?;
+        let (kind, body) = RequestHeader::split(bytes, REQUEST_MAX_LEN, invalid)?;
         match kind {
-            KIND_STATUS if id_len == 0 => Ok(Self::Status),
+            KIND_STATUS if body.is_empty() => Ok(Self::Status),
             KIND_REGISTER | KIND_UNREGISTER | KIND_STATE => {
-                let text = std::str::from_utf8(id_bytes)
+                if body.len() > ID_MAX_LEN {
+                    return Err(invalid("vm keeper request has an inconsistent id length"));
+                }
+                let text = std::str::from_utf8(body)
                     .map_err(|_| invalid("vm keeper request has a non-utf8 id"))?;
                 let id = ContainerId::new(text)?;
                 Ok(match kind {
@@ -149,9 +213,72 @@ impl Request {
                     _ => Self::State(id),
                 })
             }
+            KIND_RELAY => {
+                let malformed = || invalid("vm keeper relay request is malformed");
+                // 長さは `split` で上限内と確かめ済み（複製は上限内に限られる）。
+                let frame = Frame::new(body.to_vec()).map_err(|_| malformed())?;
+                match decode_message::<RuntimeRequest>(&frame) {
+                    Ok(ControlMessage::Request { id, body }) => {
+                        Ok(Self::Relay(Relay { id, request: body }))
+                    }
+                    _ => Err(malformed()),
+                }
+            }
             _ => Err(invalid("vm keeper request has an unknown kind")),
         }
     }
+}
+
+/// 中継の応答を符号化する。`Ok` は plugin の応答、`Err` は保持役か plugin の失敗で、code の名前と文言を写す。
+pub fn encode_relay_reply(
+    id: MessageId,
+    result: &Result<RuntimeResponse, TraitError>,
+) -> Result<Vec<u8>, TraitError> {
+    let msg = match result {
+        Ok(body) => ControlMessage::Response {
+            id,
+            body: body.clone(),
+        },
+        Err(e) => {
+            let code = PluginErrorCode::from_code_str(e.code().as_str())
+                .unwrap_or(PluginErrorCode::Internal);
+            ControlMessage::Error {
+                id,
+                error: PluginError::new(code, e.message()),
+            }
+        }
+    };
+    let frame = encode_message(&msg).map_err(|_| relay_reply_malformed())?;
+    RequestHeader::with_body(KIND_RELAY_RESPONSE, frame.payload())
+        .map_err(|_| relay_reply_malformed())
+}
+
+/// 中継の応答を復号する。
+///
+/// - 戻り値: 外側の `Err` は応答が壊れている・ID が `expected` と違う（`Internal`。実行の有無は分からない）。
+///   内側は保持役・plugin が返した結果で、失敗の code はそのまま（名前の無い code は `Internal`）
+pub fn decode_relay_reply(
+    bytes: &[u8],
+    expected: MessageId,
+) -> Result<Result<RuntimeResponse, TraitError>, TraitError> {
+    let internal = |m| TraitError::new(ErrorCode::Internal, m);
+    let (kind, body) = RequestHeader::split(bytes, REQUEST_MAX_LEN, internal)?;
+    if kind != KIND_RELAY_RESPONSE {
+        return Err(relay_reply_malformed());
+    }
+    let frame = Frame::new(body.to_vec()).map_err(|_| relay_reply_malformed())?;
+    match decode_message::<RuntimeResponse>(&frame) {
+        Ok(ControlMessage::Response { id, body }) if id == expected => Ok(Ok(body)),
+        Ok(ControlMessage::Error { id, error }) if id == expected => Ok(Err(TraitError::new(
+            code_from_plugin(error.code()),
+            error.message(),
+        ))),
+        _ => Err(relay_reply_malformed()),
+    }
+}
+
+fn relay_reply_malformed() -> TraitError {
+    TraitError::new(ErrorCode::Internal, "vm keeper relay reply is malformed")
 }
 
 /// 応答の結果分類（機械可読。`Ok` 以外は要求を適用していない）。
@@ -285,13 +412,16 @@ mod tests {
 
     #[test]
     fn mac4_register_encodes_to_exact_bytes() {
-        let bytes = Request::Register(id("ab")).encode();
+        let bytes = Request::Register(id("ab")).encode().expect("encode");
         assert_eq!(bytes, b"FCVK\x01\x01\x00\x02ab".to_vec());
     }
 
     #[test]
     fn mac4_status_encodes_to_exact_bytes() {
-        assert_eq!(Request::Status.encode(), b"FCVK\x01\x03\x00\x00".to_vec());
+        assert_eq!(
+            Request::Status.encode().expect("encode"),
+            b"FCVK\x01\x03\x00\x00".to_vec()
+        );
     }
 
     #[test]
@@ -302,7 +432,10 @@ mod tests {
             Request::Status,
             Request::State(id("c-2")),
         ] {
-            assert_eq!(Request::decode(&req.encode()).expect("decode"), req);
+            assert_eq!(
+                Request::decode(&req.encode().expect("encode")).expect("decode"),
+                req
+            );
         }
     }
 
@@ -323,7 +456,7 @@ mod tests {
     #[test]
     fn mac4_2279_state_and_vm_lost_encode_to_exact_bytes() {
         assert_eq!(
-            Request::State(id("ab")).encode(),
+            Request::State(id("ab")).encode().expect("encode"),
             b"FCVK\x01\x04\x00\x02ab".to_vec()
         );
         let lost = Response {
@@ -379,7 +512,7 @@ mod tests {
 
     #[test]
     fn mac4_request_rejects_malformed_inputs() {
-        let ok = Request::Register(id("ab")).encode();
+        let ok = Request::Register(id("ab")).encode().expect("encode");
         let mut bad_magic = ok.clone();
         bad_magic[0] = b'X';
         let mut bad_version = ok.clone();
@@ -436,5 +569,153 @@ mod tests {
         for bytes in [Vec::new(), ok[..12].to_vec(), bad_reason, bad_kind] {
             assert!(Response::decode(&bytes).is_err());
         }
+    }
+
+    fn relay_state(v: &str) -> Request {
+        Request::Relay(Relay {
+            id: MessageId::new(3),
+            request: RuntimeRequest::State(fandhe_container_plugin::IdBody {
+                id: fandhe_container_plugin::RuntimeId::new(v).expect("valid id"),
+            }),
+        })
+    }
+
+    fn relay_payload(msg: &ControlMessage<RuntimeRequest>) -> Vec<u8> {
+        let frame = encode_message(msg).expect("encode");
+        RequestHeader::with_body(KIND_RELAY, frame.payload()).expect("fits")
+    }
+
+    #[test]
+    fn mac4_2281_relay_encodes_header_and_round_trips() {
+        let req = relay_state("c-secret");
+        let bytes = req.encode().expect("encode");
+        let body_len = u16::try_from(bytes.len() - 8).expect("fits");
+        assert_eq!(
+            bytes.get(..8),
+            Some(
+                &[
+                    b'F',
+                    b'C',
+                    b'V',
+                    b'K',
+                    1,
+                    5,
+                    (body_len >> 8) as u8,
+                    body_len as u8
+                ][..]
+            )
+        );
+        assert_eq!(Request::decode(&bytes).expect("decode"), req);
+        // Debug は種別だけを出し、要求の中身（ID）を写さない。
+        let shown = format!("{req:?}");
+        assert!(
+            shown.contains("state") && !shown.contains("c-secret"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn mac4_2281_relay_request_rejects_malformed_bodies() {
+        let oversize = {
+            let mut v = b"FCVK\x01\x05\xff\xff".to_vec();
+            v.extend(std::iter::repeat_n(b' ', RELAY_BODY_MAX_LEN + 1));
+            v
+        };
+        let not_request = {
+            let frame = encode_message(&ControlMessage::<RuntimeResponse>::Response {
+                id: MessageId::new(3),
+                body: RuntimeResponse::Pong,
+            })
+            .expect("encode");
+            RequestHeader::with_body(KIND_RELAY, frame.payload()).expect("fits")
+        };
+        let base = RequestHeader::with_body(KIND_RELAY, br#"{"request":{"id":3,"body":"ping"}}"#)
+            .expect("fits");
+        assert!(
+            Request::decode(&base).is_ok(),
+            "the hand-written base form must decode"
+        );
+        let unknown_field = RequestHeader::with_body(
+            KIND_RELAY,
+            br#"{"request":{"id":3,"body":"ping","extra":1}}"#,
+        )
+        .expect("fits");
+        let garbage = RequestHeader::with_body(KIND_RELAY, b"{").expect("fits");
+        for (name, bytes) in [
+            ("oversize", oversize),
+            ("not-request", not_request),
+            ("unknown-field", unknown_field),
+            ("garbage", garbage),
+        ] {
+            let e = Request::decode(&bytes).expect_err(name);
+            assert_eq!(e.code(), ErrorCode::InvalidArgument, "{name}");
+        }
+    }
+
+    #[test]
+    fn mac4_2281_relay_reply_passes_responses_and_error_codes() {
+        let id = MessageId::new(3);
+        let ok = encode_relay_reply(id, &Ok(RuntimeResponse::Pong)).expect("encode");
+        assert_eq!(ok.get(..6), Some(&b"FCVK\x01\x81"[..]));
+        assert_eq!(
+            decode_relay_reply(&ok, id).expect("decode").expect("pong"),
+            RuntimeResponse::Pong
+        );
+        for code in [
+            ErrorCode::InvalidArgument,
+            ErrorCode::NotFound,
+            ErrorCode::AlreadyExists,
+            ErrorCode::FailedPrecondition,
+            ErrorCode::Unimplemented,
+            ErrorCode::Internal,
+            ErrorCode::PermissionDenied,
+            ErrorCode::Timeout,
+            ErrorCode::Unavailable,
+            ErrorCode::ResourceExhausted,
+        ] {
+            let bytes = encode_relay_reply(id, &Err(TraitError::new(code, "plugin said no")))
+                .expect("encode");
+            let e = decode_relay_reply(&bytes, id)
+                .expect("well-formed")
+                .expect_err("an error must stay an error");
+            assert_eq!((e.code(), e.message()), (code, "plugin said no"));
+        }
+    }
+
+    #[test]
+    fn mac4_2281_relay_reply_malformed_is_internal_not_unexecuted() {
+        let id = MessageId::new(3);
+        let ok = encode_relay_reply(id, &Ok(RuntimeResponse::Pong)).expect("encode");
+        let data_loss = {
+            let frame = encode_message(&ControlMessage::<RuntimeResponse>::Error {
+                id,
+                error: PluginError::new(PluginErrorCode::DataLoss, "lost"),
+            })
+            .expect("encode");
+            RequestHeader::with_body(KIND_RELAY_RESPONSE, frame.payload()).expect("fits")
+        };
+        let mut wrong_kind = ok.clone();
+        wrong_kind[5] = KIND_RESPONSE;
+        let mut truncated = ok.clone();
+        truncated.pop();
+        let as_request = relay_payload(&ControlMessage::Request {
+            id,
+            body: RuntimeRequest::Ping,
+        });
+        for (name, bytes, expected) in [
+            ("other-id", ok.clone(), MessageId::new(4)),
+            ("wrong-kind", wrong_kind, id),
+            ("truncated", truncated, id),
+            ("request", as_request, id),
+            ("empty", Vec::new(), id),
+        ] {
+            let e = decode_relay_reply(&bytes, expected).expect_err(name);
+            assert_eq!(e.code(), ErrorCode::Internal, "{name}");
+        }
+        // core に無い code は plugin の失敗のまま `Internal` に写す（壊れた応答とは分ける）。
+        let e = decode_relay_reply(&data_loss, id)
+            .expect("well-formed")
+            .expect_err("data-loss");
+        assert_eq!((e.code(), e.message()), (ErrorCode::Internal, "lost"));
     }
 }

@@ -20,7 +20,7 @@ use fandhe_container_plugin::{
 
 use super::lock::KeeperLock;
 use super::members::{self, Generation};
-use super::protocol::{Reason, Request, Response};
+use super::protocol::{Reason, Relay, Request, Response, encode_relay_reply, relay_kind};
 use super::registry::{Membership, Registry, Reject};
 use super::{
     KeeperConfig, KeeperExit, REQUEST_IO_TIMEOUT, VM_STOP_DEADLINE, VmLifecycle, VmStopOutcome,
@@ -49,8 +49,8 @@ fn log(level: &'static str, message: &'static str) {
 /// 要求種別ごとの結果分類別カウント（REPAIR-4）。保持役のプロセス内だけで持ち、1 要求ごとの構造化ログに現在値を載せる。
 #[derive(Debug, Default)]
 struct OpStats {
-    /// `[種別][結果分類]` の件数。種別は `op_of` の 0〜3、結果分類は `result_of` の 0〜7。
-    counts: [[u64; 8]; 4],
+    /// `[種別][結果分類]` の件数。種別は `op_of` の 0〜4、結果分類は `result_of` の 0〜7（中継は 0 = ok・1 = error）。
+    counts: [[u64; 8]; 5],
 }
 
 impl OpStats {
@@ -124,6 +124,7 @@ fn op_of(request: &Request) -> (usize, &'static str) {
         Request::Unregister(_) => (1, "unregister"),
         Request::Status => (2, "status"),
         Request::State(_) => (3, "state"),
+        Request::Relay(_) => (4, "relay"),
     }
 }
 
@@ -134,6 +135,24 @@ fn log_op(op: &'static str, result: &'static str, count: u64, refcount: u16, ela
         "{{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"{op}\",\"result\":\"{result}\",\"count\":{count},\"refcount\":{refcount},\"elapsed_us\":{elapsed_us}}}\n"
     );
     let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+}
+
+/// 中継 1 件の結果の行（固定語彙の種別・結果・失敗のコードだけ。要求・応答の本体と ID は写さない）。
+fn relay_line(
+    kind: &str,
+    code: Option<ErrorCode>,
+    count: u64,
+    refcount: u16,
+    elapsed: Duration,
+) -> String {
+    let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    let outcome = match code {
+        None => String::from("\"result\":\"ok\""),
+        Some(c) => format!("\"result\":\"error\",\"code\":\"{}\"", c.as_str()),
+    };
+    format!(
+        "{{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"relay\",\"kind\":\"{kind}\",{outcome},\"count\":{count},\"refcount\":{refcount},\"elapsed_us\":{elapsed_us}}}\n"
+    )
 }
 
 fn drain_observer(observer: &mut JsonLinesPeerAuthObserver) {
@@ -167,6 +186,8 @@ fn apply(registry: &mut Registry, request: &Request, now: Instant, pid: u32) -> 
             Membership::Lost => Reason::VmLost,
             Membership::Unknown => Reason::NotRegistered,
         },
+        // 中継は登録簿を変えない（`serve_one` が先に `serve_relay` へ分けるため、ここへは来ない）。
+        Request::Relay(_) => Reason::Ok,
     };
     Response {
         reason,
@@ -214,10 +235,42 @@ fn apply_and_record(
     Ok(response)
 }
 
+/// 中継 1 件を VM へ渡して応答を書く。VM の失敗は Error の応答で返し、成功に変えない。
+///
+/// 登録簿・sealed は見ない（登録と中継の順序・失われた VM のコンテナの扱いは起動役 #2281 ③-3 が持つ）。
+fn serve_relay(
+    stream: &mut UdsStream,
+    vm: &mut dyn VmLifecycle,
+    stats: &mut OpStats,
+    refcount: u16,
+    relay: Relay,
+    timeout: RpcTimeout,
+) -> Result<(), TraitError> {
+    let kind = relay_kind(&relay.request);
+    let started = Instant::now();
+    let mut result = vm.relay(relay.request);
+    // 応答を符号化できなければ（上限超えなど）`Internal` の失敗を返し、ログも失敗にする。
+    let body = match encode_relay_reply(relay.id, &result) {
+        Ok(body) => body,
+        Err(e) => {
+            result = Err(e);
+            encode_relay_reply(relay.id, &result)?
+        }
+    };
+    let code = result.as_ref().err().map(TraitError::code);
+    let count = stats.record(4, usize::from(code.is_some()));
+    let line = relay_line(kind, code, count, refcount, started.elapsed());
+    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+    let out = Frame::new(body).map_err(from_plugin)?;
+    stream.write_frame(&out, timeout).map_err(from_plugin)
+}
+
 /// 1 接続の 1 要求を処理する。失敗は呼び出し側が接続を捨てる（受付ループは継続する）。
+#[allow(clippy::too_many_arguments)]
 fn serve_one(
     stream: &mut UdsStream,
     registry: &mut Registry,
+    vm: &mut dyn VmLifecycle,
     stats: &mut OpStats,
     pid: u32,
     record: &Path,
@@ -226,7 +279,13 @@ fn serve_one(
 ) -> Result<(), TraitError> {
     let timeout = RpcTimeout::new(REQUEST_IO_TIMEOUT).map_err(from_plugin)?;
     let frame = stream.read_frame(timeout).map_err(from_plugin)?;
-    let request = Request::decode(frame.payload())?;
+    let request = match Request::decode(frame.payload())? {
+        Request::Relay(relay) => {
+            let refcount = u16::try_from(registry.refcount()).unwrap_or(u16::MAX);
+            return serve_relay(stream, vm, stats, refcount, relay, timeout);
+        }
+        other => other,
+    };
     let (op, op_name) = op_of(&request);
     let started = Instant::now();
     let result = apply_and_record(registry, &request, started, pid, record, generation, sealed);
@@ -337,6 +396,7 @@ pub fn run(
                 let served = serve_one(
                     &mut stream,
                     &mut registry,
+                    vm,
                     &mut stats,
                     pid,
                     dir.path(),
@@ -412,6 +472,30 @@ mod tests {
         assert_eq!(s.record(0, reason_index(Reason::AlreadyRegistered)), 1);
         assert_eq!(s.record(1, reason_index(Reason::NotRegistered)), 1);
         assert_eq!(s.record(9, reason_index(Reason::Ok)), 0);
+        assert_eq!(
+            op_of(&Request::Relay(super::super::protocol::Relay {
+                id: fandhe_container_plugin::MessageId::new(1),
+                request: fandhe_container_plugin::RuntimeRequest::Ping,
+            })),
+            (4, "relay")
+        );
+        assert_eq!(s.record(4, 1), 1);
+        assert_eq!(s.record(4, 0), 1);
+        assert_eq!(s.record(4, 1), 2);
+    }
+
+    /// 中継の行は種別・結果・失敗のコードと数値だけを持つ（MAC-4・REPAIR-4）。
+    #[test]
+    fn mac4_2281_relay_line_is_fixed_vocabulary() {
+        let ms = Duration::from_millis(3);
+        assert_eq!(
+            relay_line("ping", None, 2, 1, ms),
+            "{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"relay\",\"kind\":\"ping\",\"result\":\"ok\",\"count\":2,\"refcount\":1,\"elapsed_us\":3000}\n"
+        );
+        assert_eq!(
+            relay_line("create", Some(ErrorCode::Timeout), 1, 0, ms),
+            "{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"relay\",\"kind\":\"create\",\"result\":\"error\",\"code\":\"TIMEOUT\",\"count\":1,\"refcount\":0,\"elapsed_us\":3000}\n"
+        );
     }
 
     #[test]

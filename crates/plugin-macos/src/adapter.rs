@@ -110,6 +110,12 @@ const FORCE_HANDOFF_MARGIN: Duration = Duration::from_millis(250);
 
 /// ゲスト内 CLI の中継の vsock ポート（guest-init の受け口と同じ値。MAC-4）。
 pub const GUEST_RELAY_PORT: u32 = 1024;
+/// 中継するゲスト内 CLI の状態ルート（`--root`。create と start で同じ値。MAC-4・OCI-5）。
+///
+/// ゲストの CLI は `env_clear` の UID 1000 で動くため既定（`XDG_RUNTIME_DIR`）を解決できず、明示する。
+/// ゲスト側の用意（`/run` の tmpfs と 1000:1000・0700 のディレクトリ）は #5309。それまで実 VM の create は
+/// 状態ルートが無く失敗する。
+pub const GUEST_STATE_ROOT: &str = "/run/fandhe-container";
 /// 中継の接続を待つ上限。
 pub const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// ゲストへ渡す CLI の期限の上限。
@@ -1005,12 +1011,12 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 return Err(backend_to_plugin(&e));
             }
         };
-        let argv: [&[u8]; 4] = [
-            b"create",
-            b"--bundle",
-            guest_bundle.as_bytes(),
-            id.as_str().as_bytes(),
-        ];
+        let argv = guest_argv(
+            GuestCommand::Create {
+                bundle: &guest_bundle,
+            },
+            &id,
+        );
         let reserve = self.backend.stop_timeout();
         if let Err(e) = self.relay(&handle, started, reserve, &argv) {
             let state = match self.backend.stop(&handle) {
@@ -1069,7 +1075,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 "container is not in the created state",
             ));
         };
-        let argv: [&[u8]; 2] = [b"start", body.id.as_str().as_bytes()];
+        let argv = guest_argv(GuestCommand::Start, &body.id);
         let report = relay_within(
             &self.backend,
             self.op_budget,
@@ -1201,6 +1207,31 @@ fn guest_path(shares: &VirtiofsSharesSpec, host: &Path, msg: &str) -> Result<Str
         path.push_str(part.to_str().ok_or_else(|| invalid(msg))?);
     }
     Ok(path)
+}
+
+/// 中継するゲスト内 CLI のサブコマンド。
+#[derive(Clone, Copy)]
+enum GuestCommand<'a> {
+    /// `create --bundle <ゲスト側のパス>`。
+    Create { bundle: &'a str },
+    /// `start`（グローバルの `--guest-cgroup` を付け、systemd を使わない起動にする）。
+    Start,
+}
+
+/// ゲスト内 CLI へ渡す argv を組む（create・start の組み立てはここだけ。MAC-4・CLI-1）。
+///
+/// - 先頭に [`GUEST_STATE_ROOT`] の `--root` を置き、create と start で同じ状態ルートを使う
+/// - ID の直前に `--` を置き、`-` で始まる ID をオプションと取り違えさせない（`RuntimeId` は `-` 始まりを受ける）
+fn guest_argv<'a>(cmd: GuestCommand<'a>, id: &'a RuntimeId) -> Vec<&'a [u8]> {
+    let mut argv: Vec<&[u8]> = vec![b"--root", GUEST_STATE_ROOT.as_bytes()];
+    match cmd {
+        GuestCommand::Create { bundle } => {
+            argv.extend([b"create".as_slice(), b"--bundle", bundle.as_bytes()]);
+        }
+        GuestCommand::Start => argv.extend([b"--guest-cgroup".as_slice(), b"start"]),
+    }
+    argv.extend([b"--".as_slice(), id.as_str().as_bytes()]);
+    argv
 }
 
 /// 残りの予算から期限を決めてゲストへ中継する。予算が残らなければ中継せず `no-time` を返す（REPAIR-5）。
@@ -2015,8 +2046,23 @@ mod tests {
             assert_eq!(
                 f.0.borrow().relayed,
                 vec![
-                    vec!["create", "--bundle", "/mnt/fandhe/b/bundle", "c1"],
-                    vec!["start", "c1"],
+                    vec![
+                        "--root",
+                        GUEST_STATE_ROOT,
+                        "create",
+                        "--bundle",
+                        "/mnt/fandhe/b/bundle",
+                        "--",
+                        "c1"
+                    ],
+                    vec![
+                        "--root",
+                        GUEST_STATE_ROOT,
+                        "--guest-cgroup",
+                        "start",
+                        "--",
+                        "c1"
+                    ],
                 ]
             );
             assert_eq!(
@@ -2029,6 +2075,40 @@ mod tests {
                 err_of(a.handle(start("c1"))),
                 (PluginErrorCode::NotFound, "container not found".to_string())
             );
+        }
+
+        /// MAC-4・CLI-1・OCI-5・#2281: `-` で始まる ID は `--` の後に置かれ、create と start は同じ状態ルートを
+        /// 先頭に渡す（start だけ `--guest-cgroup` を足す）。
+        #[test]
+        fn mac4_2281_relay_argv_shares_root_and_separates_dash_id() {
+            let fx = fixture("dash-id");
+            let (mut a, f) = adapter(&fx);
+            a.handle(create("-c", &fx.bundle, None)).expect("create");
+            a.handle(start("-c")).expect("start");
+            let relayed = f.0.borrow().relayed.clone();
+            assert_eq!(
+                relayed,
+                vec![
+                    vec![
+                        "--root",
+                        "/run/fandhe-container",
+                        "create",
+                        "--bundle",
+                        "/mnt/fandhe/b/bundle",
+                        "--",
+                        "-c"
+                    ],
+                    vec![
+                        "--root",
+                        "/run/fandhe-container",
+                        "--guest-cgroup",
+                        "start",
+                        "--",
+                        "-c"
+                    ],
+                ]
+            );
+            assert_eq!(relayed[0][..2], relayed[1][..2]);
         }
 
         /// REPAIR-5・MAC-4・#2281: 中継の期限は操作の予算から接続・応答の余裕・後始末の分を引いた値で、

@@ -156,6 +156,11 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   合わせて 2 秒が残る。この 2 秒で実 VM の cold start が収まるかは未確認（実機の計測は #2281 の後続）。ゲストの終了コード 1〜10 は ERR-2 の語彙へ戻し、結果と経過時間は `plugin.op` の `relay`・`relay_us` に載せる。
   ゲストの create が失敗したら VM を止める（止まらなければ起動失敗として登録を残す）。stop・kill・delete・state の中継と、
   保持役が VM の寿命を持つ形は後続で、それまでは VM の寿命をアダプタが持つ（stop で VM を止める）
+  渡す argv は `--root /run/fandhe-container create --bundle <ゲスト側のパス> -- <id>` と
+  `--root /run/fandhe-container --guest-cgroup start -- <id>`（組み立ては adapter の `guest_argv` の 1 か所）。ゲストの CLI は
+  `env_clear` の UID 1000 で動き既定の状態ルート（`XDG_RUNTIME_DIR`）を解決できないため `--root` を明示し、`-` で始まる ID は
+  `--` で位置引数に固定する。ゲスト側の `/run` の用意は #5309 で、それまで実 VM の create は状態ルートが無く失敗する。
+  実 VM 試験（plugin-macos の `e2e.rs`）の bundle はゲストで動く rootfs と process を持たず、その用意は #5310（#5309 の後）
 - rootfs とイメージ: 推奨は、イメージとコンテナの rootfs をゲスト側の永続ディスク（virtio-blk のデータディスク）に置くこと。bundle をホストで作る経路（#1869 4.3 の (a)）では共有ルート経由でゲストへ渡す。MVP は「共有ルート経由の bundle」とし、ゲスト内の pull（VZ の NAT のネットワークと feature 追加が要る）は後続とする（判断事項）
 - 状態ファイル: ゲスト内の `/run/fandhe-container/<id>/state.json`（OCI-5 の (1)。上記の非特権ユーザーが書ける `/run` 配下の所有で用意する）。ホストに置くのは項目 1 の所属記録だけ
 - ログ: コンテナと supervisor のログはゲスト内に置く（SUP-7 の回転規則）。ホストの `logs` はゲスト内の CLI を中継して読む。hvc0 のコンソールログは guest-init の診断専用

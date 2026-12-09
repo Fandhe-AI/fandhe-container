@@ -619,6 +619,8 @@ mod real_vm {
     /// ゲストのカーネルと initrd は固定の設置場所（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）に置く。bundle は
     /// ゲスト側が用意する種類だけを持ち、`--share-root` で渡す共有ルートの下に置く。コンソールログは
     /// `--console-log-dir` へ書く（MAC-4・#2281）。署名対象は plugin バイナリ。手順は `docs/verification/real-machine-tests.md`。
+    /// bundle は `root.path`・ゲストで動く rootfs・stop まで生きる process を持たず、ゲストの create の検証を通らない。
+    /// 用意は #5310（ゲストの状態ルートの #5309 の後）。それまで本試験は create で失敗する。
     #[test]
     #[ignore = "requires real macOS 13+ with Virtualization.framework, the plugin binary codesigned with com.apple.security.virtualization, and the guest kernel and initrd installed at /usr/local/libexec/fandhe-container/guest/{Image,initrd.img}; MAC-1 PLUG-1; see docs/verification/real-machine-tests.md"]
     fn task115_6_plug1_mac1_real_vm_boots_and_stops_via_plugin_binary() {

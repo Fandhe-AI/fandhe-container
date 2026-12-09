@@ -109,7 +109,8 @@ impl KeeperClient {
     /// 1 接続で payload を送り、応答のフレームを受ける。書き始める直前に `sent` を `Started`、書き終えたら
     /// `Written` にする（転送層は途中まで書いた失敗を区別して返さないため、書き始めた後は送った扱いにできる）。
     ///
-    /// 読み取りの待ちは `read_max` と総期限の残り（下限 `READ_GRACE`）の短い方。
+    /// 読み取りの待ちは `read_max` と総期限の残り（下限 `READ_GRACE`）の短い方。書き終えても応答を受け取るまで
+    /// 半閉じしない（保持役は EOF を去った印と見る。`protocol` のモジュール doc）。
     fn exchange_once(
         &self,
         payload: Vec<u8>,

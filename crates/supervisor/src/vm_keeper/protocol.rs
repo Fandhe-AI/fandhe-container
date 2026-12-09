@@ -7,6 +7,9 @@
 //! 中継（[`Request::Relay`]）の本体は plugin 境界の `ControlMessage` の JSON をそのまま使い、長さを確かめてから
 //! `decode_message` で fail-closed に復号する（未知の欄・code・末尾の余りを拒否する）。
 //!
+//! 接続の規則: 1 接続 1 要求。起動役は応答を受け取るまで接続を閉じず、半閉じ（書き側の `shutdown`）もしない。保持役は
+//! 中継の実行の直前に EOF を見たら起動役が去ったとみなし、実行しない（`server::peer_waiting`）。
+//!
 //! 呼び出し元は `vm_keeper::server`（復号して登録簿・常駐 plugin へ渡す）と `vm_keeper::client`（符号化して送る）。
 
 use std::fmt;

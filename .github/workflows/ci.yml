@@ -267,8 +267,8 @@ jobs:
   # まとめられているため、本 workflow からは `needs.lint-docs.result` を信頼できる
   # 単一値として扱える。rust-ci（pull_request では ubuntu 1 要素、push（main）では arm64 の Linux を足した
   # 2 要素、workflow_dispatch では入力 legs で arm64 を選んだときだけ 2 要素の matrix）・platform-ci（pull_request では
-  # x86_64 の ubuntu を 4 つの部分に分けた 4 要素、push（main）ではそれに macOS・Windows・arm64 の Linux を
-  # 足した 7 要素、workflow_dispatch では入力 legs で選んだ OS の 1〜4 要素の matrix）は
+  # x86_64 の ubuntu の部分 cargo-test を除く 3 部分の 3 要素、push（main）では 4 部分に macOS・Windows・
+  # arm64 の Linux を足した 7 要素、workflow_dispatch では入力 legs で選んだ OS の 1〜4 要素の matrix）は
   # matrix の値ごとに別名のチェックが生成される。本 workflow 内の集約ジョブ
   # `ci-complete`（下部）は lint-docs・rust-ci・platform-ci・
   # bench-regression・cross-target-check の結果をまとめて fail-closed 判定する
@@ -577,7 +577,8 @@ jobs:
         # 選んだ OS（x86_64 の ubuntu は常に含む。上記コメント参照）。dispatch の JSON は legs の選択肢ごとのリテラルで、
         # 入力値を式へ文字列として埋め込まない。choice の外の値は all と同じ 4 要素（狭めない側）へ倒れる。
         # pull_request と push（main）では、PR のクリティカルパスを縮めるため x86_64 の ubuntu を 4 つの部分（part）に
-        # 分ける（ci.md「x86_64 の ubuntu の leg の分割」。利用者の決定 2026-12-01）。部分 checks は従来の名前
+        # 分ける（ci.md「x86_64 の ubuntu の leg の分割」。利用者の決定 2026-12-01）。pull_request は部分 cargo-test を
+        # 置かない 3 要素（オーナー判断 2026-12-09。上の platform-ci の冒頭のコメント参照）。部分 checks は従来の名前
         # `platform-ci (ubuntu-latest)` を保ち、ほかは `platform-ci (ubuntu-latest, <部分名>)`。各ステップは下の env の
         # PART_* のフラグで自分の部分だけを実行し、フラグを持たない準備のステップ（checkout・toolchain・manifest の
         # 検証・cargo build）は全部の leg で実行する。macOS・Windows・arm64 の Linux と workflow_dispatch の ubuntu は
@@ -3950,12 +3951,12 @@ jobs:
   # 集約し、いずれかが失敗・キャンセルされれば本ジョブも failure にする fail-closed ゲート。
   # rust-ci（pull_request は ubuntu 1 要素、push（main）は arm64 の Linux を足した 2 要素、workflow_dispatch は
   # 入力 legs で arm64 を選んだときだけ 2 要素）・
-  # platform-ci（pull_request は x86_64 の ubuntu を 4 部分に分けた 4 要素、push（main）はそれに macOS・Windows・
-  # arm64 の Linux を足した 7 要素、workflow_dispatch は入力 legs で選んだ OS の 1〜4 要素）は
+  # platform-ci（pull_request は x86_64 の ubuntu の部分 cargo-test を除く 3 部分の 3 要素、push（main）は 4 部分に
+  # macOS・Windows・arm64 の Linux を足した 7 要素、workflow_dispatch は入力 legs で選んだ OS の 1〜4 要素）は
   # matrix ジョブのため、needs 上では OS ごとの結果ではなく
   # 1 つの result に集約される（いずれかの OS が失敗・キャンセルされれば全体が failure /
   # cancelled になる。fail-fast: false でも集約結果には影響しない）。したがって本ジョブは
-  # pull_request では ubuntu の 4 部分の結果だけを、push（main）では 3 OS と arm64 の Linux のすべての結果を、
+  # pull_request では ubuntu の 3 部分の結果だけを、push（main）では 3 OS と arm64 の Linux のすべての結果を、
   # workflow_dispatch では legs で選んだ OS の結果を見る（判定ロジックはイベントで分けない）。x86_64 の ubuntu の部分の leg を ruleset に登録する
   # までは、本ジョブがそれらを集約する唯一の必須のゲートになる（ci.md「x86_64 の ubuntu の leg の分割」）。
   #

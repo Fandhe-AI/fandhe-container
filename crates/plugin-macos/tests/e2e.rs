@@ -18,6 +18,10 @@
 //! plugin 側で検証し、カーネルと initrd は固定の設置場所（層 A は `with_guest_boot` で一時ディレクトリへ差し替え）。
 #![cfg(unix)]
 
+#[cfg(target_os = "macos")]
+#[allow(dead_code, reason = "層 B は write_pause_bundle だけを使う")]
+#[path = "support/guest_rootfs.rs"]
+mod guest_rootfs;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 #[path = "support/typed.rs"]
@@ -619,8 +623,8 @@ mod real_vm {
     /// ゲストのカーネルと initrd は固定の設置場所（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）に置く。bundle は
     /// ゲスト側が用意する種類だけを持ち、`--share-root` で渡す共有ルートの下に置く。コンソールログは
     /// `--console-log-dir` へ書く（MAC-4・#2281）。署名対象は plugin バイナリ。手順は `docs/verification/real-machine-tests.md`。
-    /// bundle は `root.path`・ゲストで動く rootfs・stop まで生きる process を持たず、ゲストの create の検証を通らない。
-    /// 用意は #5310（ゲストの状態ルートの #5309 の後）。それまで本試験は create で失敗する。
+    /// bundle は `write_pause_bundle`（`root.path`・ゲストで動く aarch64 の `/pause`・SIGTERM で終わる process。
+    /// #5310）。ゲストの状態ルート（`GUEST_STATE_ROOT`）は guest-init が用意する（#5309）。
     #[test]
     #[ignore = "requires real macOS 13+ with Virtualization.framework, the plugin binary codesigned with com.apple.security.virtualization, and the guest kernel and initrd installed at /usr/local/libexec/fandhe-container/guest/{Image,initrd.img}; MAC-1 PLUG-1; see docs/verification/real-machine-tests.md"]
     fn task115_6_plug1_mac1_real_vm_boots_and_stops_via_plugin_binary() {
@@ -653,7 +657,13 @@ mod real_vm {
         );
         let mut obs = JsonLinesPeerAuthObserver::new();
         let mut stream = listener.accept(ACCEPT_WAIT, &mut obs).expect("accept");
-        let b = bundle(&share, "real1", PLAIN);
+        let b = fandhe_container_plugin::RuntimeBundle::new(
+            crate::guest_rootfs::write_pause_bundle(&share, "real1")
+                .expect("pause bundle")
+                .to_str()
+                .expect("utf8"),
+        )
+        .expect("bundle");
 
         assert_eq!(
             expect_ok(call(&mut stream, 1, RuntimeRequest::Ping), 1),

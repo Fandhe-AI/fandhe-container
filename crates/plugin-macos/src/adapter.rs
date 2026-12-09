@@ -113,9 +113,9 @@ pub const GUEST_RELAY_PORT: u32 = 1024;
 /// 中継するゲスト内 CLI の状態ルート（`--root`。create と start で同じ値。MAC-4・OCI-5）。
 ///
 /// ゲストの CLI は `env_clear` の UID 1000 で動くため既定（`XDG_RUNTIME_DIR`）を解決できず、明示する。
-/// ゲスト側の用意（`/run` の tmpfs と 1000:1000・0700 のディレクトリ）は #5309。それまで実 VM の create は
-/// 状態ルートが無く失敗する。
-pub const GUEST_STATE_ROOT: &str = "/run/fandhe-container";
+/// 値は guest-init が起動時に用意するディレクトリ（`/run` の tmpfs の下・1000:1000・0700。#5309）の定数
+/// `run_dir::STATE_ROOT` をそのまま使い、両側で食い違わない。
+pub const GUEST_STATE_ROOT: &str = fandhe_container_guest_init::run_dir::STATE_ROOT;
 /// 中継の接続を待つ上限。
 pub const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// ゲストへ渡す CLI の期限の上限。

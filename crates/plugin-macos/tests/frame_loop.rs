@@ -156,7 +156,7 @@ fn create_unique_dir() -> PathBuf {
     panic!("could not create a unique test dir");
 }
 
-/// 登録の無い id への kill・state が `NOT_FOUND` を同じ `MessageId` で返す（MAC-4）。
+/// 登録の無い id への kill・delete・state が `NOT_FOUND` を同じ `MessageId` で返す（MAC-4）。
 fn expect_not_found(msg: ControlMessage<RuntimeResponse>, want_id: u64) {
     assert_eq!(expect_err(msg, want_id), not_found());
 }
@@ -194,15 +194,14 @@ fn expect_disconnected(h: &mut Harness) {
 #[test]
 fn task115_2_plug1_sequential_requests_keep_connection_and_exit_0_on_close() {
     let mut h = Harness::start();
-    let [k, d, st] = unregistered_ops("a");
-    expect_not_found(h.call(1, k), 1);
-    assert_eq!(expect_err(h.call(2, d), 2), unimplemented());
-    expect_not_found(h.call(3, st), 3);
+    for (i, req) in unregistered_ops("a").into_iter().enumerate() {
+        let id = u64::try_from(i).expect("small") + 1;
+        expect_not_found(h.call(id, req), id);
+    }
     let (code, err) = h.finish();
     assert_eq!(code, 0, "{err}");
-    // delete は計測の対象外（MAC-4・REPAIR-4）。
     let (ops, rest) = split_stderr(&err);
-    assert_eq!(ops, ["kill", "state"], "{err}");
+    assert_eq!(ops, ["kill", "delete", "state"], "{err}");
     assert!(rest.is_empty(), "{err}");
 }
 

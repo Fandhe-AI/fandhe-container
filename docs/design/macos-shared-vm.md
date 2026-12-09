@@ -13,8 +13,8 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 ## 現状（要約）
 
 - `Vm::launch` は 1 回で 1 VM を構成・起動する。virtiofs 共有は構成時に固定される（`MAX_VIRTIOFS_SHARES` = 8）
-- plugin-macos は 1 コンテナ = 1 VM で、状態はメモリだけに持つ。create・start・kill・state はゲスト内 CLI へ中継する（#2281）。stop は VM を止め、delete は `UNIMPLEMENTED`（どちらも中継は #2281 の次の本）。全プロセス宛ての kill は `UNIMPLEMENTED`。要求本体は型つきの `RuntimeRequest`（`Vec<String>` の暫定契約は #4691 で撤去済み。型なしの受信ループの再 export も #2281 で外した）
-- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継（`crates/guest-init/src/relay.rs`。下の「中継の約束」）と受け口（vsock の待ち受け・CID の判定・同時接続の上限・停止中の拒否。#2273）は実装済みで、guest-init が mount 報告の前に待ち受ける（ホストは報告を受けてすぐ接続するため。#5315）。ホスト側の中継クライアント（plugin-macos の `relay_client`）は実装済みで、アダプタの create・start・kill・state へ配線した（stop・delete は #2281 の次の本）。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）を持ち、子は中継の CLI だけを作る。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
+- plugin-macos は 1 コンテナ = 1 VM で、状態はメモリだけに持つ。create・start・stop・kill・delete・state はゲスト内 CLI へ中継する（#2281）。全プロセス宛ての kill は `UNIMPLEMENTED`。要求本体は型つきの `RuntimeRequest`（`Vec<String>` の暫定契約は #4691 で撤去済み。型なしの受信ループの再 export も #2281 で外した）
+- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継（`crates/guest-init/src/relay.rs`。下の「中継の約束」）と受け口（vsock の待ち受け・CID の判定・同時接続の上限・停止中の拒否。#2273）は実装済みで、guest-init が mount 報告の前に待ち受ける（ホストは報告を受けてすぐ接続するため。#5315）。ホスト側の中継クライアント（plugin-macos の `relay_client`）は実装済みで、アダプタの create・start・stop・kill・delete・state へ配線した。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の終了時の `stop_all` が使う）を持ち、子は中継の CLI だけを作る。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
 - 詳細は [macos-vm-strategy.md](macos-vm-strategy.md) の「現状の事実」を参照
 
 ## 設計上の制約
@@ -92,10 +92,10 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   - 実バイナリ（`main.rs`）は 2 つを起動引数 `--share-root <絶対パス>`・`--console-log-dir <絶対パス>` で受ける（`=` と空白の両形式。`crates/plugin-macos/src/startup.rs`）。core は plugin を `env_clear` で起動するため環境変数は使わない
   - 引数の形（絶対・`..` なし・NUL なし・重複と空値の拒否）は解析で確かめ、文言は固定（値を含めない）。接続の前に、共有ルートは `SharedDirectoryPath` で、ログの置き場所は UTF-8・`.` の要素なし・末尾の区切りを除いたパスが実在するディレクトリで symlink でない・所有者が plugin の実効 uid で group / other が書けないことを確かめ、使えなければ終了コード 2 で止める（#5318・#5319）。末尾の `/` を除くのは、付いたままの `lstat` が symlink を辿るため（`/.` は `.` の要素として断る）。所有者と権限の基準は `SharedDirectoryPath`・`ConsoleLogPath` と揃える。共有ルートは 1 件・読み取り専用・タグ `bundles`・ゲスト側 `/mnt/fandhe/bundles` の共有にする
   - 本番の起動経路（core）から 2 つの引数を渡す配線は #2281 の最後の本で入れる。それまで本番の create は `FAILED_PRECONDITION` で断られ、これは今の main と同じ（後退ではない）。今の main でも本番は plugin-macos を起動しない（`vm_keeper` の VM 起動は未配線）。plugin 単体の契約（引数なしの create が通る）は変わる
-  - ログは stop でも消さない（delete は未実装）
+  - ログは stop で消さない。delete での消去（[macos-vm-strategy.md](macos-vm-strategy.md)「コンソールログの保持」）は未配線で、#5327 で入れる
   - bundle の `root` は `readonly: true` で bundle からの相対の `path` だけを受ける。書き込める rootfs と絶対の `path` は `UNIMPLEMENTED`、`..` を含む `path` と `root` の欠落は `INVALID_ARGUMENT`（固定文言）。共有は読み取り専用で、書き込み層の方式と `path` の書き換えは未決のため、#2281 の最後の本で決める
   - bind mount は、ソースを config の中でゲスト側のパスへ書き換える処理が入るまで `UNIMPLEMENTED` で断る（ホストのパスをゲストへ渡さない）。書き換えと、共有ルート配下の bind が通る受け入れ試験は #2281 の最後の本で戻す
-  - 共有上のファイルの所有者（未確認）: ゲスト内 CLI は UID・GID 1000 で動き、補助グループを持たない。bundle のファイルの所有者はホストの利用者（例: uid 501）で、VZ の virtiofs がホスト側の uid・gid と mode をそのままゲストへ見せるなら、ゲストからは other の権限で読むことになる。そのため bundle・`config.json`・rootfs は other が読める（ディレクトリは 0755、ファイルは 0644 相当）必要があり、0700 の bundle はゲストの create が `EACCES` で失敗する想定。実 VM での観測は未実施で、e2e（`write_pause_bundle` は umask 022 の既定の権限で作る）を実機で通したときに確かめる。ゲストカーネル（6.18.57）の virtiofs は `default_permissions` を有効にして mount する（`fs/fuse/virtio_fs.c`）ため、所有者と mode の検査はゲストのカーネルが行う。VZ がホストの uid・gid をそのまま見せるかは実 VM で未確認。ホスト側での事前検査や、ゲストの UID をホストに合わせる方式は採っていない（観測の結果で決める）。共有を読むのは create と start（コンテナの rootfs）で、kill・state の中継は共有上のファイルを読まない（状態はゲストの `/run` の tmpfs）ため、この食い違いでずれが増えることはない
+  - 共有上のファイルの所有者（未確認）: ゲスト内 CLI は UID・GID 1000 で動き、補助グループを持たない。bundle のファイルの所有者はホストの利用者（例: uid 501）で、VZ の virtiofs がホスト側の uid・gid と mode をそのままゲストへ見せるなら、ゲストからは other の権限で読むことになる。そのため bundle・`config.json`・rootfs は other が読める（ディレクトリは 0755、ファイルは 0644 相当）必要があり、0700 の bundle はゲストの create が `EACCES` で失敗する想定。実 VM での観測は未実施で、e2e（`write_pause_bundle` は umask 022 の既定の権限で作る）を実機で通したときに確かめる。ゲストカーネル（6.18.57）の virtiofs は `default_permissions` を有効にして mount する（`fs/fuse/virtio_fs.c`）ため、所有者と mode の検査はゲストのカーネルが行う。VZ がホストの uid・gid をそのまま見せるかは実 VM で未確認。ホスト側での事前検査や、ゲストの UID をホストに合わせる方式は採っていない（観測の結果で決める）。共有を読むのは create と start（コンテナの rootfs）で、stop・kill・delete・state の中継は共有上のファイルを読まない（状態はゲストの `/run` の tmpfs）ため、この食い違いでずれが増えることはない
   - start の中継の失敗の後の状態のずれ: ゲストで start が進んだかをホストから確かめる手段（state の中継）が無い。このためホストは、アダプタが Args を送る前に止めたと分かる 2 通り（予算の残りなしの `no-time`、vsock の接続失敗の `connect-failed`）を除き、start の中継が失敗したら VM を止めて登録を外す（create の中継の失敗と同じ扱い。止まったか分からなければ起動失敗として残し、同じ ID の再 create を断る）。接続失敗を未送信とみなすのは、接続が成立していなければ Args は届かず、guest-init は Args を 1 枚読み切るまで CLI を起動しないため。0 以外の終了コードも止める側に入れる。ゲストの start は回収に失敗しても元のコードを保ち、ホストはゲストの文言を見ないため、回収できたかをコードから見分けられない。ゲストの拒否（`rejected-spawn`・`rejected-frame`）は CLI の spawn の後にも返り得て、要求の検証失敗（`invalid-request`）も未送信の根拠を持たないため、どちらも止める側に入れる。ゲストに「実行前か後か」を返させる案は中継の契約を広げるため採らない。start が失敗したコンテナは消える（VM ごと止める）。core 側の扱いは #2281 の最後の本。state の中継は入ったが、start の扱いは変えない。失敗の後に state で確かめると同じ予算 9 秒の中で中継が 2 回要り、確かめられなかったときの扱いが元の問題に戻るため。VM を止めない突き合わせは core 側の扱いと合わせて最後の本で決める
 - 採らなかった案: (B) は macOS の vsock と `VirtiofsIoClient` の具象トランスポートが未実装で TASK-191 の範囲で届かない。(C) は他コンテナを止め、既定方式の目的（起動レイテンシ）に反する。(D) は可否が未確認で推奨にしない（確認できたら上限 8 件の制約を外す改善として検討）
 - **判断事項**: MAC-1・MAC-3 が想定するデータパス（virtiofs を I/O 共有プロトコルへ接続する）と (A) の関係。推奨は「TASK-191 は (A) で届け、I/O 共有プロトコルの接続は MAC-1・MAC-3 の後続で (B) として重ねる」
@@ -162,18 +162,29 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   検証（上限 3 秒）と launch（上限 7 秒）は予算の残りから後ろの分を引いた時間だけ待つ。実 VM では検証と launch に
   合わせて 2 秒が残る。この 2 秒で実 VM の cold start が収まるかは未確認（実機の計測は #2281 の後続）。ゲストの終了コード 1〜10 は ERR-2 の語彙へ戻し、結果と経過時間は `plugin.op` の `relay`・`relay_us` に載せる。
   ゲストの create が失敗したら VM を止める（止まらなければ起動失敗として登録を残す）。保持役が VM の寿命を持つ形は後続で、
-  それまでは VM の寿命をアダプタが持つ。stop・delete の中継（stop は VM を止めず、VM を止めて登録を外すのは delete。
-  利用者の決定 2026-12-08）は #2281 の次の本で、それまでは stop で VM を止める。
-  kill・state の中継の失敗（0 以外の終了コード・期限切れ・切断）は VM と登録を変えない。どちらもホストの登録を変えない操作で、
-  ゲストで実行されたか分からなくてもホストに直すものが無いため、ずれない:
-  - kill: 応答はホストの登録の状態（`created` / `running`）。`stop_intent` の kill は `stop --signal <n>` を中継する。
-    全プロセス宛ての kill は中継の前に `UNIMPLEMENTED`
-  - state: ゲストの state の出力（`creating`・`created`・`running`・`stopped`）を返す。それ以外は `INTERNAL`。pid は返さない
-  - 停止未確認（`LaunchFailed`）の登録への kill・state は中継せず `FAILED_PRECONDITION`
-  - stop・delete の途中の期限切れ・切断の後のずれと扱いは、次の本で書く
+  それまでは VM の寿命をアダプタが持ち、VM を止めて登録を外すのは delete だけ（利用者の決定 2026-12-08）。
+  中継の失敗（0 以外の終了コード・期限切れ・切断）の扱いは操作ごとに決め、ホストの登録とゲストの状態をずらさない。
+  アダプタが送る前に止めたと分かる失敗（予算の残りなしの `no-time`・接続失敗の `connect-failed`）以外は、ゲストで実行されたかもしれないとして扱い、
+  終了コードから未実行を決めない:
+  - stop・kill: VM と登録を変えない。応答はホストの登録の状態（`created` / `running`）で、ゲストでの停止は core が state で確かめる。
+    VM に触れないので、期限切れ・切断でゲストが止めたか分からなくても、ホストに直すものが無い。
+    stop は `signal` 9（SIGKILL）・`grace_ms` 0 だけを受けて `stop --signal 9` を中継し、ほかは中継の前に `UNIMPLEMENTED`。
+    ゲストの stop は猶予も SIGKILL への切り替えも持たず、stop と kill の 2 回の中継で組むと途中の失敗の扱いが増えるため断る
+    （core の stop は Kill と State の照会で組み、Stop RPC を使わない）。
+    `stop_intent` の kill も `stop --signal <n>` を中継する。全プロセス宛ての kill は中継の前に `UNIMPLEMENTED`
+  - state: ゲストの state の出力（`creating`・`created`・`running`・`stopped`）を返す。それ以外は `INTERNAL`。登録は変えない。pid は返さない
+  - delete: ゲストの delete を中継し、成功したら VM を止めて登録を外す。中継の失敗は VM と登録を残す。断られた delete（running など）で
+    コンテナを止めないためと、終了コードからは未実行と言えないため。期限切れ・切断の後にゲストでは消えていた場合、再試行の delete は
+    ゲストの `NOT_FOUND`（終了コード 3。CLI の delete は消えた ID に NOT_FOUND を返す）を受けて VM を止めて登録を外し、ホストとゲストがそろう。
+    ゲストで消えていなければ再試行の delete が改めて消す。どちらの場合も、ずれは「ホストに登録が残り、ゲストは消えたか元のまま」に限られ、
+    ホストだけが登録を外してゲストに残る形は作らない。VM を止められなければ登録を残して再試行（`force` でも可）に任せる。
+    ゲストで消えてから再試行の delete までの間は、VM と登録が残り、state・stop・kill はゲストの `NOT_FOUND` を返す（同じ ID の create は通らない）。
+    VM の停止の期限は中継の予算から先に取り分けるため、中継が予算を使い切っても停止の時間は残る。
+    `force` の delete は中継せずに VM を止める（ゲストの状態ルートは VM の tmpfs にあり、VM と一緒に消える）
+  - 停止未確認（`LaunchFailed`）の登録への stop・kill・delete・state は中継せず `FAILED_PRECONDITION`
   渡す argv は `--root /run/fandhe-container create --bundle <共有ルートのゲスト側のマウント先> -- <id>` と
-  `--root /run/fandhe-container --guest-cgroup start -- <id>`、`kill -- <id> <n>`・`stop --signal <n> -- <id>`・`state -- <id>`
-  （いずれも `--root` つき。組み立ては adapter の `guest_argv` の 1 か所）。ゲストの CLI は
+  `--root /run/fandhe-container --guest-cgroup start -- <id>`、`stop --signal <n> -- <id>`・`kill -- <id> <n>`・
+  `delete -- <id>`・`state -- <id>`（いずれも `--root` つき。組み立ては adapter の `guest_argv` の 1 か所）。ゲストの CLI は
   `env_clear` の UID 1000 で動き既定の状態ルート（`XDG_RUNTIME_DIR`）を解決できないため `--root` を明示し、`-` で始まる ID は
   `--` で位置引数に固定する。状態ルートは guest-init が起動時に `/run` の tmpfs の下へ 1000:1000・0700 で用意し（#5309）、
   値は guest-init の `run_dir::STATE_ROOT` を adapter の `GUEST_STATE_ROOT` がそのまま使う（両側で 1 か所）。

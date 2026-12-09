@@ -67,9 +67,22 @@ pub fn start(id: &str) -> RuntimeRequest {
 pub fn stop(id: &str) -> RuntimeRequest {
     RuntimeRequest::Stop(StopBody {
         id: rid(id),
-        signal: RuntimeSignal::new(15).expect("signal"),
-        grace_ms: StopGraceMillis::new(5_000).expect("grace"),
+        signal: RuntimeSignal::new(9).expect("signal"),
+        grace_ms: StopGraceMillis::new(0).expect("grace"),
     })
+}
+
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
+pub fn delete(id: &str) -> RuntimeRequest {
+    RuntimeRequest::Delete(DeleteBody {
+        id: rid(id),
+        force: false,
+    })
+}
+
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
+pub fn state(id: &str) -> RuntimeRequest {
+    RuntimeRequest::State(IdBody { id: rid(id) })
 }
 
 /// 全プロセス宛ての kill（macOS では中継せず `UNIMPLEMENTED`）。
@@ -83,7 +96,8 @@ pub fn kill_all(id: &str) -> RuntimeRequest {
     })
 }
 
-/// id への kill・delete・state（登録が無ければ kill・state は中継の前に `NOT_FOUND`。delete は常に `UNIMPLEMENTED`）。
+/// 登録の無い id への kill・delete・state（中継の前に `NOT_FOUND` で断られる。MAC-4）。
+#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub fn unregistered_ops(id: &str) -> [RuntimeRequest; 3] {
     [
         RuntimeRequest::Kill(KillBody {
@@ -147,13 +161,4 @@ pub fn expect_err(msg: ControlMessage<RuntimeResponse>, want_id: u64) -> (Plugin
 #[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
 pub fn not_found() -> (PluginErrorCode, String) {
     (PluginErrorCode::NotFound, "container not found".to_string())
-}
-
-/// delete の固定の応答（#4691 の受け入れ条件）。
-#[allow(dead_code, reason = "取り込み元の試験によっては使わない共有補助")]
-pub fn unimplemented() -> (PluginErrorCode, String) {
-    (
-        PluginErrorCode::Unimplemented,
-        "operation is not implemented".to_string(),
-    )
 }

@@ -1,8 +1,7 @@
 //! plugin-macos の停止経路の観測（#4769。REPAIR-4・MAC-1・PLUG-1）。
 //!
-//! 公開 API（`MacosRuntimeAdapter`・`OpEvent`・`StopAllSummary`）だけで、`stop` の `plugin.op` 行の `stop_route` と
-//! `stop_all` の `plugin.cleanup` 行の経路ごとの件数を具体値で照合する。偽バックエンドは `Vm::shutdown` の結果
-//! （`ShutdownOutcome`）を `StopRoute::from_outcome` で写し、実バックエンドと同じ変換を通る。実 VM は使わない。
+//! 公開 API（`MacosRuntimeAdapter`・`OpEvent`・`StopAllSummary`）だけで、`delete` の `plugin.op` 行の `stop_route` と
+//! `stop_all` の `plugin.cleanup` 行の経路ごとの件数を具体値で照合する。実 VM は使わない。
 //! bundle が `/` 始まりのパスを要求するため unix に限る。
 #![cfg(unix)]
 
@@ -19,7 +18,7 @@ use std::time::{Duration, Instant};
 use fandhe_container_guest_init::frame::ExitStatus;
 use fandhe_container_platform_macos::config::VmConfigSpec;
 use fandhe_container_platform_macos::error::{PlatformError, VmError, VmOp};
-use fandhe_container_platform_macos::vm::{ForceReason, ShutdownOutcome, VmState};
+use fandhe_container_platform_macos::vm::VmState;
 use fandhe_container_plugin::{RuntimeRequest, RuntimeState};
 use fandhe_container_plugin_macos::adapter::{
     BackendError, MacosBackend, MacosRuntimeAdapter, OpEvent, RelayReport, SHUTDOWN_BUDGET,
@@ -38,8 +37,6 @@ fn halted() -> BackendError {
 
 #[derive(Default)]
 struct Script {
-    /// 次の `stop_graceful` が返す `Vm::shutdown` の結果（`None` は停止済みのエラー）。
-    shutdown: Option<ShutdownOutcome>,
     /// 破壊的な停止で停止済みのエラーを返すハンドル。
     halted: BTreeSet<u32>,
     /// 協調停止の要求を断るハンドル。
@@ -126,13 +123,6 @@ impl MacosBackend for Backend {
             .map_or(Duration::from_millis(100), |t| t.1)
     }
 
-    fn stop_graceful(&self, _handle: &u32) -> Result<StopRoute, BackendError> {
-        match self.0.borrow_mut().shutdown.take() {
-            Some(o) => Ok(StopRoute::from_outcome(&o)),
-            None => Err(halted()),
-        }
-    }
-
     fn stop_timeout(&self) -> Duration {
         self.0
             .borrow()
@@ -205,53 +195,49 @@ fn last_line(events: &Events) -> String {
     .to_json_line()
 }
 
-/// REPAIR-4・MAC-1・PLUG-1（#4769）: stop の `plugin.op` 行は、協調停止で止まれば `graceful`、強制停止に落ちれば
-/// `forced`、既に止まっていれば `already_stopped` を末尾の `stop_route` に出す。create で VM を起動するため、
-/// start 前の stop も VM を止めて `stop_route` を出す（#2281）。
+/// REPAIR-4・MAC-4・PLUG-1（#4769・#2281）: VM を止める delete の `plugin.op` 行は、VM を止めれば `forced`、
+/// 既に止まっていれば `already_stopped` を末尾の `stop_route` に出す。VM に触れない stop の行は `stop_route` を
+/// 持たず、中継の結果（`relay`・`relay_exit`）を出す。
 #[test]
-fn repair4_mac1_plug1_4769_stop_op_event_carries_stop_route() {
+fn repair4_mac4_plug1_2281_delete_op_event_carries_stop_route() {
     let dir = TempDir::new("op");
     let (mut a, backend, events) = adapter(&dir);
     let b = bundle(dir.path(), "b", PLAIN);
-    let cases = [
-        ("g", Some(ShutdownOutcome::GuestStopped), Some("graceful")),
-        (
-            "f",
-            Some(ShutdownOutcome::Forced {
-                reason: ForceReason::Deadline,
-            }),
-            Some("forced"),
-        ),
-        ("h", None, Some("already_stopped")),
-    ];
-    for (n, (id, outcome, route)) in cases.into_iter().enumerate() {
+    handle_ok(&mut a, create("s", &b, None));
+    handle_ok(&mut a, start("s"));
+    assert_eq!(
+        a.handle(stop("s")).expect("stop"),
+        status("s", RuntimeState::Running, 1)
+    );
+    assert_eq!(
+        last_line(&events),
+        "{\"event\":\"plugin.op\",\"op\":\"stop\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":1,\"err_total\":0,\"relay\":\"exit\",\"relay_exit\":0,\"relay_us\":0}"
+    );
+    assert!(backend.0.borrow().forced.is_empty());
+    // "f"（2）は止め、"h"（3）は既に止まっている。
+    backend.0.borrow_mut().halted.insert(3);
+    for (n, (id, route, want)) in [
+        ("f", "forced", StopRoute::Forced),
+        ("h", "already_stopped", StopRoute::AlreadyStopped),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         handle_ok(&mut a, create(id, &b, None));
-        handle_ok(&mut a, start(id));
-        backend.0.borrow_mut().shutdown = outcome;
-        assert_eq!(
-            a.handle(stop(id)).expect("stop"),
-            status(id, RuntimeState::Stopped, n as u64 + 1)
-        );
-        let route = route.expect("route");
+        handle_ok(&mut a, delete(id));
         assert_eq!(
             last_line(&events),
             format!(
-                "{{\"event\":\"plugin.op\",\"op\":\"stop\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":{},\"err_total\":0,\"stop_route\":\"{route}\"}}",
+                "{{\"event\":\"plugin.op\",\"op\":\"delete\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":{},\"err_total\":0,\"stop_route\":\"{route}\",\"relay\":\"exit\",\"relay_exit\":0,\"relay_us\":0}}",
                 n + 1
             )
         );
+        assert_eq!(
+            events.borrow().last().expect("event").stop_route,
+            Some(want)
+        );
     }
-    handle_ok(&mut a, create("c", &b, None));
-    backend.0.borrow_mut().shutdown = Some(ShutdownOutcome::GuestStopped);
-    handle_ok(&mut a, stop("c"));
-    assert_eq!(
-        last_line(&events),
-        "{\"event\":\"plugin.op\",\"op\":\"stop\",\"result\":\"ok\",\"latency_us\":0,\"ok_total\":4,\"err_total\":0,\"stop_route\":\"graceful\"}"
-    );
-    assert_eq!(
-        events.borrow().last().expect("event").stop_route,
-        Some(StopRoute::Graceful)
-    );
+    assert_eq!(backend.0.borrow().forced, vec![2]);
 }
 
 /// REPAIR-4・MAC-1・PLUG-1（#4769）: `stop_all` の `plugin.cleanup` 行は、既存の `stopped`・`remaining` の後に

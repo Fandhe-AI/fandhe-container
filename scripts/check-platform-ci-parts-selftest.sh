@@ -23,9 +23,23 @@ real_workflow="$(cd "${here}/.." && pwd)/.github/workflows/ci.yml"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
-# 合格する最小のワークフロー（4 つのフラグをすべて参照し、部分名は既知のものだけ）
+# 合格する最小のワークフロー（4 つのフラグをすべて参照し、部分名は既知のものだけ。changed-paths の glob は
+# ワークフロー全体の env と rust-ci の with: で一致）
 cat >"${work}/ok.yml" <<'EOT'
+env:
+  CI_SKIP_GLOBS: |
+    docs/design/**
+    AGENTS.md
+  CI_ALWAYS_RUN_GLOBS: |
+    .claude/hooks/**
 jobs:
+  rust-ci:
+    with:
+      skip-globs: |
+        docs/design/**
+        AGENTS.md
+      always-run-globs: |
+        .claude/hooks/**
   platform-ci:
     strategy:
       matrix:
@@ -79,21 +93,28 @@ awk -v f="${work}/legs-head.txt" '/fromJSON\(github.event_name == .workflow_disp
 sed "s/github.event_name == 'workflow_dispatch'/github.event_name == 'workflow_call'/" "${work}/ok.yml" >"${work}/nodispatch.yml"
 # 上の legs の分岐のリテラルだけを消す（分岐の数よりリテラルが 1 つ少ない）
 grep -vxF '          && '"'"'[{"os":"ubuntu-latest","part":"all"}]'"'"'' "${work}/legs.yml" >"${work}/legs-nolit.yml"
+# rust-ci の skip-globs が env と食い違う・env の always-run が無い
+sed 's/^        AGENTS.md$/        CLAUDE.md/' "${work}/ok.yml" >"${work}/globs-diff.yml"
+grep -v '^  CI_ALWAYS_RUN_GLOBS' "${work}/ok.yml" | grep -vx '    .claude/hooks/\*\*' >"${work}/globs-noenv.yml"
 # コメントにだけ書かれたフラグは参照に数えない
 { grep -v 'PART_CARGO_TEST' "${work}/ok.yml"; echo '      # env.PART_CARGO_TEST == true'; } >"${work}/commentonly.yml"
 
 failures=0
 # expect <期待する終了コード> <説明> <ワークフロー> <部分名|-（未設定）> <checks> <cargo-test> <integration> <real-machine> [stderr の部分文字列]
+# 変更のパスによる省略は SKIP_ENV（例: "PLATFORM_CI_PATHS_SKIP=true GITHUB_EVENT_NAME=pull_request"）で渡す
 expect() {
   local want="$1" label="$2" wf="$3" part="$4" got=0 err
   local needle="${9:-}"
   local -a envs=("PLATFORM_CI_WORKFLOW=${wf}")
+  local kv
+  for kv in ${SKIP_ENV:-}; do envs+=("${kv}"); done
   [ "${part}" = - ] || envs+=("PLATFORM_CI_PART=${part}")
   [ "$5" = - ] || envs+=("PART_CHECKS=$5")
   [ "$6" = - ] || envs+=("PART_CARGO_TEST=$6")
   [ "$7" = - ] || envs+=("PART_INTEGRATION=$7")
   [ "$8" = - ] || envs+=("PART_REAL_MACHINE=$8")
   err="$(env -u PLATFORM_CI_PART -u PART_CHECKS -u PART_CARGO_TEST -u PART_INTEGRATION -u PART_REAL_MACHINE \
+    -u PLATFORM_CI_PATHS_SKIP -u GITHUB_EVENT_NAME \
     "${envs[@]}" "${checker}" 2>&1 >/dev/null)" || got=$?
   if [ "${got}" -ne "${want}" ]; then
     echo "FAIL: ${label}: exit ${got}, want ${want}: ${err}" >&2
@@ -139,6 +160,20 @@ expect 1 "matrix lacks a workflow_dispatch branch" "${work}/nodispatch.yml" all 
 expect 0 "dispatch branches per legs choice" "${work}/legs.yml" all true true true true
 expect 1 "dispatch branch lacks its literal" "${work}/legs-nolit.yml" all true true true true "has 3 JSON literal(s), want 4"
 expect 1 "matrix literal is not valid JSON" "${work}/badjson.yml" all true true true true "matrix include literal #3 is not valid JSON"
+expect 1 "rust-ci skip-globs differ from env" "${work}/globs-diff.yml" all true true true true \
+  "rust-ci skip-globs differs from workflow env CI_SKIP_GLOBS"
+expect 1 "env always-run globs missing" "${work}/globs-noenv.yml" all true true true true \
+  "workflow env CI_ALWAYS_RUN_GLOBS is missing or empty"
+SKIP_ENV="PLATFORM_CI_PATHS_SKIP=true GITHUB_EVENT_NAME=pull_request" \
+  expect 0 "paths skip: every flag false" "${ok}" checks false false false false
+SKIP_ENV="PLATFORM_CI_PATHS_SKIP=true GITHUB_EVENT_NAME=pull_request" \
+  expect 1 "paths skip with a flag true" "${ok}" checks true false false false "PART_CHECKS=true for part 'checks', want false"
+SKIP_ENV="PLATFORM_CI_PATHS_SKIP=true GITHUB_EVENT_NAME=push" \
+  expect 1 "paths skip outside pull_request" "${ok}" checks false false false false "PLATFORM_CI_PATHS_SKIP=true outside pull_request"
+SKIP_ENV="PLATFORM_CI_PATHS_SKIP=true GITHUB_EVENT_NAME=pull_request" \
+  expect 1 "paths skip for part all" "${ok}" all false false false false "PLATFORM_CI_PATHS_SKIP=true for part 'all'"
+SKIP_ENV="PLATFORM_CI_PATHS_SKIP=yes" \
+  expect 1 "paths skip not a boolean" "${ok}" checks true false false false "PLATFORM_CI_PATHS_SKIP must be true or false"
 expect 1 "flag referenced only in a comment" "${work}/commentonly.yml" all true true true true "no step in the workflow references env.PART_CARGO_TEST"
 expect 1 "workflow not found" "${work}/missing.yml" all true true true true "workflow not found"
 

@@ -14,7 +14,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
 
 - `Vm::launch` は 1 回で 1 VM を構成・起動する。virtiofs 共有は構成時に固定される（`MAX_VIRTIOFS_SHARES` = 8）
 - plugin-macos は 1 コンテナ = 1 VM で、状態はメモリだけに持つ。create・start はゲスト内 CLI へ中継する（#2281）。kill・delete・state は `UNIMPLEMENTED`。要求本体は型つきの `RuntimeRequest`（`Vec<String>` の暫定契約は #4691 で撤去済み）
-- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継（`crates/guest-init/src/relay.rs`。下の「中継の約束」）と受け口（vsock の待ち受け・CID の判定・同時接続の上限・停止中の拒否。#2273）は実装済みで、guest-init が ready の前に待ち受ける。ホスト側の中継クライアント（plugin-macos の `relay_client`）は実装済みで、アダプタの create・start へ配線した（stop・kill・delete・state は #2281 の後続）。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）を持ち、子は中継の CLI だけを作る。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
+- macOS ホストから VZ vsock でゲストへ接続する口は実装済み（`Vm::connect_vsock`。期限 10 秒・完了待ち 8 件まで。#2272）。ゲスト側の中継（`crates/guest-init/src/relay.rs`。下の「中継の約束」）と受け口（vsock の待ち受け・CID の判定・同時接続の上限・停止中の拒否。#2273）は実装済みで、guest-init が mount 報告の前に待ち受ける（ホストは報告を受けてすぐ接続するため。#5315）。ホスト側の中継クライアント（plugin-macos の `relay_client`）は実装済みで、アダプタの create・start へ配線した（stop・kill・delete・state は #2281 の後続）。ゲスト init は mount・報告・ready マーカー・子の回収（#2269）・協調停止（#2270。停止要求で全プロセスを止めて `sync` → `reboot(RB_POWER_OFF)`。ホスト側は `Vm::shutdown` が猶予後に強制停止へ切り替える。plugin-macos の `stop` が使う）を持ち、子は中継の CLI だけを作る。mount のパス由来の TOCTOU は #2268 で fd 起点の mount へ移行済み（#2080 の P2-4）
 - 詳細は [macos-vm-strategy.md](macos-vm-strategy.md) の「現状の事実」を参照
 
 ## 設計上の制約

@@ -92,7 +92,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   - 実バイナリ（`main.rs`）は 2 つを起動引数 `--share-root <絶対パス>`・`--console-log-dir <絶対パス>` で受ける（`=` と空白の両形式。`crates/plugin-macos/src/startup.rs`）。core は plugin を `env_clear` で起動するため環境変数は使わない
   - 引数の形（絶対・`..` なし・NUL なし・重複と空値の拒否）は解析で確かめ、文言は固定（値を含めない）。接続の前に、共有ルートは `SharedDirectoryPath` で、ログの置き場所は UTF-8・`.` の要素なし・末尾の区切りを除いたパスが実在するディレクトリで symlink でない・所有者が plugin の実効 uid で group / other が書けないことを確かめ、使えなければ終了コード 2 で止める（#5318・#5319）。末尾の `/` を除くのは、付いたままの `lstat` が symlink を辿るため（`/.` は `.` の要素として断る）。所有者と権限の基準は `SharedDirectoryPath`・`ConsoleLogPath` と揃える。共有ルートは 1 件・読み取り専用・タグ `bundles`・ゲスト側 `/mnt/fandhe/bundles` の共有にする
   - 本番の起動経路（core）から 2 つの引数を渡す配線は #2281 の最後の本で入れる。それまで本番の create は `FAILED_PRECONDITION` で断られ、これは今の main と同じ（後退ではない）。今の main でも本番は plugin-macos を起動しない（`vm_keeper` の VM 起動は未配線）。plugin 単体の契約（引数なしの create が通る）は変わる
-  - ログは stop・delete で消さない
+  - ログは stop で消さない。delete での消去（[macos-vm-strategy.md](macos-vm-strategy.md)「コンソールログの保持」）は未配線で、#5327 で入れる
   - bundle の `root` は `readonly: true` で bundle からの相対の `path` だけを受ける。書き込める rootfs と絶対の `path` は `UNIMPLEMENTED`、`..` を含む `path` と `root` の欠落は `INVALID_ARGUMENT`（固定文言）。共有は読み取り専用で、書き込み層の方式と `path` の書き換えは未決のため、#2281 の最後の本で決める
   - bind mount は、ソースを config の中でゲスト側のパスへ書き換える処理が入るまで `UNIMPLEMENTED` で断る（ホストのパスをゲストへ渡さない）。書き換えと、共有ルート配下の bind が通る受け入れ試験は #2281 の最後の本で戻す
   - 共有上のファイルの所有者（未確認）: ゲスト内 CLI は UID・GID 1000 で動き、補助グループを持たない。bundle のファイルの所有者はホストの利用者（例: uid 501）で、VZ の virtiofs がホスト側の uid・gid と mode をそのままゲストへ見せるなら、ゲストからは other の権限で読むことになる。そのため bundle・`config.json`・rootfs は other が読める（ディレクトリは 0755、ファイルは 0644 相当）必要があり、0700 の bundle はゲストの create が `EACCES` で失敗する想定。実 VM での観測は未実施で、e2e（`write_pause_bundle` は umask 022 の既定の権限で作る）を実機で通したときに確かめる。ゲストカーネル（6.18.57）の virtiofs は `default_permissions` を有効にして mount する（`fs/fuse/virtio_fs.c`）ため、所有者と mode の検査はゲストのカーネルが行う。VZ がホストの uid・gid をそのまま見せるかは実 VM で未確認。ホスト側での事前検査や、ゲストの UID をホストに合わせる方式は採っていない（観測の結果で決める）。共有を読むのは create と start（コンテナの rootfs）で、stop・kill・delete・state の中継は共有上のファイルを読まない（状態はゲストの `/run` の tmpfs）ため、この食い違いでずれが増えることはない
@@ -168,7 +168,8 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   終了コードから未実行を決めない:
   - stop・kill: VM と登録を変えない。応答はホストの登録の状態（`created` / `running`）で、ゲストでの停止は core が state で確かめる。
     VM に触れないので、期限切れ・切断でゲストが止めたか分からなくても、ホストに直すものが無い。
-    stop は `stop --signal <n>` を中継し、`grace_ms` は使わない（ゲストの stop は猶予の後に SIGKILL しない。core の stop は Kill と State の照会で組む）。
+    stop は `stop --signal <n>` を中継する。ゲストの stop は猶予の後に SIGKILL しないため、`grace_ms` が 0 でなければ中継の前に `UNIMPLEMENTED`
+    （core の stop は Kill と State の照会で組み、Stop RPC を使わない）。
     `stop_intent` の kill も `stop --signal <n>` を中継する。全プロセス宛ての kill は中継の前に `UNIMPLEMENTED`
   - state: ゲストの state の出力（`creating`・`created`・`running`・`stopped`）を返す。それ以外は `INTERNAL`。登録は変えない。pid は返さない
   - delete: ゲストの delete を中継し、成功したら VM を止めて登録を外す。中継の失敗は VM と登録を残す。断られた delete（running など）で
@@ -176,6 +177,7 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     ゲストの `NOT_FOUND`（終了コード 3。CLI の delete は消えた ID に NOT_FOUND を返す）を受けて VM を止めて登録を外し、ホストとゲストがそろう。
     ゲストで消えていなければ再試行の delete が改めて消す。どちらの場合も、ずれは「ホストに登録が残り、ゲストは消えたか元のまま」に限られ、
     ホストだけが登録を外してゲストに残る形は作らない。VM を止められなければ登録を残して再試行（`force` でも可）に任せる。
+    ゲストで消えてから再試行の delete までの間は、VM と登録が残り、state・stop・kill はゲストの `NOT_FOUND` を返す（同じ ID の create は通らない）。
     VM の停止の期限は中継の予算から先に取り分けるため、中継が予算を使い切っても停止の時間は残る。
     `force` の delete は中継せずに VM を止める（ゲストの状態ルートは VM の tmpfs にあり、VM と一緒に消える）
   - 停止未確認（`LaunchFailed`）の登録への stop・kill・delete・state は中継せず `FAILED_PRECONDITION`

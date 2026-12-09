@@ -2,7 +2,7 @@
 //!
 //! 実装済み: 起動引数の解析と socket パスの解決（[`startup`]。TASK-115.1・#385・MAC-1・PLUG-1）、
 //! UDS 上の長さ接頭辞フレーム送受信ループ（[`frame_loop`]。TASK-115.2・#386）、
-//! 型つきの本体（`RuntimeRequest` / `RuntimeResponse`）で create / start / stop を platform-macos へ委譲するアダプタ（[`adapter`]。TASK-115.3・#387・#4691）、
+//! 型つきの本体（`RuntimeRequest` / `RuntimeResponse`）で VM を platform-macos で起動・停止し、コンテナの操作をゲスト内 CLI へ中継するアダプタ（[`adapter`]。TASK-115.3・#387・#4691）、
 //! SIGTERM でのグレースフルシャットダウン（[`sys`]・[`frame_loop::serve_typed_until`]）と `ping` ヘルスチェック（[`adapter`]。
 //! TASK-115.5・#389。SIGKILL・非対応 OS では VM 残留の余地が残る。REPAIR-3）、
 //! ゲスト内 CLI の中継のホスト側（`relay_client`。MAC-4・#2281。アダプタの create・start へ配線済み）。

@@ -89,7 +89,7 @@ kill・delete・state は plugin-macos では未実装（`UNIMPLEMENTED`）。pr
   - それ以外の種類（`type` なしを含む）: 固定の文言 `mount type is not supported`（`UNIMPLEMENTED`。OCI に正当にある種類でも本 plugin が扱えないため）で断る
   - `config.json` が読めない・4 MiB を超える・JSON として不正・`mounts` の件数が 1,024 件または 1 件の `options` が 64 件を超える場合は `INVALID_ARGUMENT` の固定の文言で断る。いずれも入力値（パス）を返さない
 - bind の受け入れ（後続。#5006）: virtiofs で共有したうえでゲスト側が `/mnt/fandhe/<tag>` にマウントし（既存の決まり。`console=hvc0` とコンソールログでマウントの結果を確かめる）、`/mnt/fandhe/<destination>` からコンテナ内の destination へ写す。コンソールログはそのインスタンスの状態ディレクトリの中に置く。plugin-macos はインスタンスの状態ディレクトリを持たず新しい形が要るため、W7 には入れない
-- stop: ゲストへ任意のシグナルを送る経路も猶予を変える経路も無いため、実際の動き（協調停止 = SIGTERM 相当、`PLUGIN_STOP_GRACE` 5000 ms 待って強制停止）と一致する `signal` 15・`grace_ms` 5000 だけを受け、ほかは副作用の前に固定の文言 `only SIGTERM with a 5000 ms grace period is supported`（`UNIMPLEMENTED`）で断る。`grace_ms` を待ち時間に使う案は、上限（24 時間）が 10 秒の RPC 期限を超えるため採らない
+- stop: ゲストへ任意のシグナルを送る経路も猶予を変える経路も無いため、実際の動き（協調停止 = SIGTERM 相当、`PLUGIN_STOP_GRACE` 5000 ms 待って強制停止）と一致する `signal` 15・`grace_ms` 5000 だけを受け、ほかは副作用の前に固定の文言 `only SIGTERM with a 5000 ms grace period is supported`（`UNIMPLEMENTED`）で断る。`grace_ms` を待ち時間に使う案は、上限（24 時間）が 10 秒の RPC 期限を超えるため採らない。今の stop はゲスト内 CLI への中継で、扱いは [macos-shared-vm.md](macos-shared-vm.md) を正とする
 - bundle は Windows で `/` 始まりの絶対パスを作れない（`RuntimeBundle` の検証）。状態管理の単体試験は、試験専用に bundle を一時ディレクトリ配下へ読み替えて全 OS で回す。symlink を使う検証だけ unix に限る
 
 ### 4.4 都度起動と常駐の選び方・常駐の寿命

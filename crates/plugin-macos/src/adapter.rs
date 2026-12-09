@@ -174,6 +174,7 @@ const MSG_CONSOLE_LOG_DIR_FAILED: &str = "console log directory could not be pre
 const MSG_CONSOLE_DIR_UNSAFE: &str = "console log directory of the container is not a directory owned by the plugin user with mode 0700";
 const MSG_ID_CASE_COLLISION: &str = "container id differs only in case from an existing container";
 const MSG_KILL_ALL_UNSUPPORTED: &str = "killing all processes is not supported on macOS yet";
+const MSG_STOP_GRACE_UNSUPPORTED: &str = "stop grace period is not supported on macOS yet";
 const MSG_GUEST_STATE_INVALID: &str = "guest state output is not valid";
 
 /// platform-macos への委譲境界。実機は [`PlatformBackend`]、テストは偽実装。
@@ -614,7 +615,7 @@ impl OpEvent {
 /// 操作種別ごとの累計 [成功, 失敗]（create / start / stop / kill / delete / state の順）。
 type OpCounts = [[u64; 2]; 6];
 
-/// create / start / stop を [`MacosBackend`] へ委譲する要求ハンドラ。
+/// VM を [`MacosBackend`] で起動・停止し、コンテナの操作をゲスト内 CLI へ中継する要求ハンドラ。
 pub struct MacosRuntimeAdapter<B: MacosBackend> {
     backend: B,
     entries: BTreeMap<String, Entry<B::Handle>>,
@@ -1168,9 +1169,15 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// ゲスト内 CLI の `stop --signal <n>` を中継する。VM は止めず、登録も変えない（MAC-4）。
     ///
     /// - 応答: ホストの登録の状態の Status。ゲストでの停止は待たない（core は State で確かめる）
-    /// - `grace_ms` は使わない。ゲストの stop は猶予の後に SIGKILL しない（core の stop は Kill と State で組む）
+    /// - `grace_ms` が 0 でなければ中継の前に `UNIMPLEMENTED`（ゲストの stop は猶予の後に SIGKILL しない）
     /// - 失敗: 登録を変えない。stop は VM に触れないので、期限切れ・切断の後もホストとゲストはずれない
     fn stop(&mut self, body: StopBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
+        if body.grace_ms.get() != 0 {
+            return Err(PluginError::new(
+                PluginErrorCode::Unimplemented,
+                MSG_STOP_GRACE_UNSUPPORTED,
+            ));
+        }
         let signal = body.signal.get().to_string();
         let cmd = GuestCommand::Stop { signal: &signal };
         let (_, known, instance) = self.relay_to_entry(&body.id, started, Duration::ZERO, cmd)?;
@@ -1219,10 +1226,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 _ => {}
             }
         }
-        let entry = self
-            .entries
-            .get_mut(body.id.as_str())
-            .ok_or_else(not_found)?;
+        let entry = self.entries.get(body.id.as_str()).ok_or_else(not_found)?;
         let route = match &entry.state {
             State::Created(h) | State::Running(h) => match self.backend.stop(h) {
                 Ok(()) => StopRoute::Forced,
@@ -2267,7 +2271,7 @@ mod tests {
             RuntimeRequest::Stop(StopBody {
                 id: rid(id),
                 signal: RuntimeSignal::new(15).expect("signal"),
-                grace_ms: StopGraceMillis::new(5_000).expect("grace"),
+                grace_ms: StopGraceMillis::new(0).expect("grace"),
             })
         }
 
@@ -3221,7 +3225,7 @@ mod tests {
             assert!(f.0.borrow().stopped.is_empty());
         }
 
-        /// MAC-4・#2281: 全プロセス宛ての kill は中継の前に `UNIMPLEMENTED`。未登録の stop・kill・delete・state は
+        /// MAC-4・#2281: 全プロセス宛ての kill と猶予つきの stop は中継の前に `UNIMPLEMENTED`。未登録の stop・kill・delete・state は
         /// 中継の前に `NOT_FOUND`。停止未確認の登録は中継の前に `FAILED_PRECONDITION`。
         #[test]
         fn mac4_2281_refusals_before_relay() {
@@ -3234,6 +3238,18 @@ mod tests {
                 (
                     PluginErrorCode::Unimplemented,
                     MSG_KILL_ALL_UNSUPPORTED.to_string()
+                )
+            );
+            let graced = RuntimeRequest::Stop(StopBody {
+                id: rid("a"),
+                signal: RuntimeSignal::new(15).expect("signal"),
+                grace_ms: StopGraceMillis::new(5_000).expect("grace"),
+            });
+            assert_eq!(
+                err_of(a.handle(graced)),
+                (
+                    PluginErrorCode::Unimplemented,
+                    MSG_STOP_GRACE_UNSUPPORTED.to_string()
                 )
             );
             for req in [
@@ -3281,6 +3297,7 @@ mod tests {
             let cases = [
                 (Ok(ExitStatus::Code(2)), PluginErrorCode::InvalidArgument),
                 (Ok(ExitStatus::Code(3)), PluginErrorCode::NotFound),
+                (Ok(ExitStatus::Code(5)), PluginErrorCode::FailedPrecondition),
                 (Err("timeout"), PluginErrorCode::Timeout),
                 (Err("closed"), PluginErrorCode::Unavailable),
                 (Err("rejected-spawn"), PluginErrorCode::Unavailable),

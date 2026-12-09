@@ -67,7 +67,7 @@ pub fn start(id: &str) -> RuntimeRequest {
 pub fn stop(id: &str) -> RuntimeRequest {
     RuntimeRequest::Stop(StopBody {
         id: rid(id),
-        signal: RuntimeSignal::new(15).expect("signal"),
+        signal: RuntimeSignal::new(9).expect("signal"),
         grace_ms: StopGraceMillis::new(0).expect("grace"),
     })
 }

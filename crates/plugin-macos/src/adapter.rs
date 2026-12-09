@@ -174,7 +174,10 @@ const MSG_CONSOLE_LOG_DIR_FAILED: &str = "console log directory could not be pre
 const MSG_CONSOLE_DIR_UNSAFE: &str = "console log directory of the container is not a directory owned by the plugin user with mode 0700";
 const MSG_ID_CASE_COLLISION: &str = "container id differs only in case from an existing container";
 const MSG_KILL_ALL_UNSUPPORTED: &str = "killing all processes is not supported on macOS yet";
-const MSG_STOP_GRACE_UNSUPPORTED: &str = "stop grace period is not supported on macOS yet";
+/// stop で受ける唯一のシグナル（ゲスト〔Linux〕の SIGKILL の番号。ゲスト内 CLI へそのまま渡す）。
+const SIGKILL: u8 = 9;
+const MSG_STOP_UNSUPPORTED: &str =
+    "only SIGKILL with no grace period is supported for stop on macOS yet";
 const MSG_GUEST_STATE_INVALID: &str = "guest state output is not valid";
 
 /// platform-macos への委譲境界。実機は [`PlatformBackend`]、テストは偽実装。
@@ -1169,13 +1172,14 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     /// ゲスト内 CLI の `stop --signal <n>` を中継する。VM は止めず、登録も変えない（MAC-4）。
     ///
     /// - 応答: ホストの登録の状態の Status。ゲストでの停止は待たない（core は State で確かめる）
-    /// - `grace_ms` が 0 でなければ中継の前に `UNIMPLEMENTED`（ゲストの stop は猶予の後に SIGKILL しない）
+    /// - SIGKILL・猶予 0 以外は中継の前に `UNIMPLEMENTED`。ゲストの stop は猶予も SIGKILL への切り替えも
+    ///   持たず、2 回の中継で組むと途中の失敗の扱いが増えるため（REPAIR-3）
     /// - 失敗: 登録を変えない。stop は VM に触れないので、期限切れ・切断の後もホストとゲストはずれない
     fn stop(&mut self, body: StopBody, started: Instant) -> Result<RuntimeResponse, PluginError> {
-        if body.grace_ms.get() != 0 {
+        if body.signal.get() != SIGKILL || body.grace_ms.get() != 0 {
             return Err(PluginError::new(
                 PluginErrorCode::Unimplemented,
-                MSG_STOP_GRACE_UNSUPPORTED,
+                MSG_STOP_UNSUPPORTED,
             ));
         }
         let signal = body.signal.get().to_string();
@@ -2270,7 +2274,7 @@ mod tests {
         fn stop(id: &str) -> RuntimeRequest {
             RuntimeRequest::Stop(StopBody {
                 id: rid(id),
-                signal: RuntimeSignal::new(15).expect("signal"),
+                signal: RuntimeSignal::new(SIGKILL).expect("signal"),
                 grace_ms: StopGraceMillis::new(0).expect("grace"),
             })
         }
@@ -2362,7 +2366,7 @@ mod tests {
                         GUEST_STATE_ROOT,
                         "stop",
                         "--signal",
-                        "15",
+                        "9",
                         "--",
                         "c1"
                     ],
@@ -3240,18 +3244,21 @@ mod tests {
                     MSG_KILL_ALL_UNSUPPORTED.to_string()
                 )
             );
-            let graced = RuntimeRequest::Stop(StopBody {
-                id: rid("a"),
-                signal: RuntimeSignal::new(15).expect("signal"),
-                grace_ms: StopGraceMillis::new(5_000).expect("grace"),
-            });
-            assert_eq!(
-                err_of(a.handle(graced)),
-                (
-                    PluginErrorCode::Unimplemented,
-                    MSG_STOP_GRACE_UNSUPPORTED.to_string()
-                )
-            );
+            for (signal, grace) in [(15, 0), (15, 5_000), (9, 5_000)] {
+                let req = RuntimeRequest::Stop(StopBody {
+                    id: rid("a"),
+                    signal: RuntimeSignal::new(signal).expect("signal"),
+                    grace_ms: StopGraceMillis::new(grace).expect("grace"),
+                });
+                assert_eq!(
+                    err_of(a.handle(req)),
+                    (
+                        PluginErrorCode::Unimplemented,
+                        MSG_STOP_UNSUPPORTED.to_string()
+                    ),
+                    "signal={signal} grace={grace}"
+                );
+            }
             for req in [
                 stop("x"),
                 kill("x", 9, RuntimeKillTarget::Init, false),

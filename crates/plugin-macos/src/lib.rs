@@ -5,10 +5,10 @@
 //! 型つきの本体（`RuntimeRequest` / `RuntimeResponse`）で VM を platform-macos で起動・停止し、コンテナの操作をゲスト内 CLI へ中継するアダプタ（[`adapter`]。TASK-115.3・#387・#4691）、
 //! SIGTERM でのグレースフルシャットダウン（[`sys`]・[`frame_loop::serve_typed_until`]）と `ping` ヘルスチェック（[`adapter`]。
 //! TASK-115.5・#389。SIGKILL・非対応 OS では VM 残留の余地が残る。REPAIR-3）、
-//! ゲスト内 CLI の中継のホスト側（`relay_client`。MAC-4・#2281。アダプタの create・start へ配線済み）。
+//! ゲスト内 CLI の中継のホスト側（`relay_client`。MAC-4・#2281。アダプタの create・start・stop・kill・delete・state へ配線済み）。
 //! 本番の起動経路（core）から `--share-root`・`--console-log-dir` を渡す配線は #2281 の最後の本で入れる。それまで本番の
 //! create は `FAILED_PRECONDITION` で断られ、今の main と同じ。
-//! 未実装（実装済みを装わない。REPAIR-3）: kill / delete / state の中継と bind ソースのゲスト側パスへの書き換え（docs/design/plugin-backend-wiring.md 4.3）・
+//! 未実装（実装済みを装わない。REPAIR-3）: bind ソースのゲスト側パスへの書き換え（docs/design/plugin-backend-wiring.md 4.3）・
 //! 永続的な監査ログへの配線（core 側 #1869 の設計）・macOS Venus（GPU-6、TASK-172〜181）の大半。
 //! virtio-gpu デバイスモデル等は `src/gpu/` 配下に置く定義（crate-naming.md）。実装済みは
 //! venus wire のパース骨格のみ（[`gpu::venus`]。TASK-172.2・#723。コマンド引数のパース・ディスパッチは未実装）と capset 応答の最小実装（TASK-172.3・#724。配線なし）。

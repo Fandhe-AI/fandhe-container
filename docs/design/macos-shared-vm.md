@@ -168,7 +168,8 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
   終了コードから未実行を決めない:
   - stop・kill: VM と登録を変えない。応答はホストの登録の状態（`created` / `running`）で、ゲストでの停止は core が state で確かめる。
     VM に触れないので、期限切れ・切断でゲストが止めたか分からなくても、ホストに直すものが無い。
-    stop は `stop --signal <n>` を中継する。ゲストの stop は猶予の後に SIGKILL しないため、`grace_ms` が 0 でなければ中継の前に `UNIMPLEMENTED`
+    stop は `signal` 9（SIGKILL）・`grace_ms` 0 だけを受けて `stop --signal 9` を中継し、ほかは中継の前に `UNIMPLEMENTED`。
+    ゲストの stop は猶予も SIGKILL への切り替えも持たず、stop と kill の 2 回の中継で組むと途中の失敗の扱いが増えるため断る
     （core の stop は Kill と State の照会で組み、Stop RPC を使わない）。
     `stop_intent` の kill も `stop --signal <n>` を中継する。全プロセス宛ての kill は中継の前に `UNIMPLEMENTED`
   - state: ゲストの state の出力（`creating`・`created`・`running`・`stopped`）を返す。それ以外は `INTERNAL`。登録は変えない。pid は返さない

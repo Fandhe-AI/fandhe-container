@@ -673,7 +673,8 @@ mod real_vm {
             expect_ok(call(&mut stream, 2, create("real1", &b, Some(1))), 2),
             status("real1", RuntimeState::Created, 1)
         );
-        // 起動期限は adapter 固定の 7 秒。失敗時はまず start の Error フレームのコード（TIMEOUT か）を確認する。
+        // VM は create で起動し、検証と launch には予算 9 秒から後ろの分を引いた約 2 秒しか残らない
+        // （docs/design/macos-shared-vm.md 項目 3）。失敗時はまず create の Error フレームのコード（TIMEOUT か）を見る。
         assert_eq!(
             expect_ok(call(&mut stream, 3, start("real1")), 3),
             status("real1", RuntimeState::Running, 1)

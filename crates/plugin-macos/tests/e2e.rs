@@ -68,7 +68,8 @@ impl TempDir {
             let p =
                 PathBuf::from("/tmp").join(format!("fc-e2e-{}-{nanos:x}-{n}", std::process::id()));
             match std::fs::DirBuilder::new().mode(0o700).create(&p) {
-                Ok(()) => return Self(p),
+                // 共有ルートは symlink を含まないパスを要求する（macOS の `/tmp` は symlink）。
+                Ok(()) => return Self(p.canonicalize().expect("canonical test dir")),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => panic!("create test dir: {e}"),
             }
@@ -211,6 +212,8 @@ impl E2e {
             std::fs::write(dir.path().join(name), b"k").expect("guest asset");
         }
         let guest = dir.path().to_path_buf();
+        let console = guest.join("console");
+        std::fs::create_dir(&console).expect("console dir");
         let record = Arc::new(Mutex::new(Record::default()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (tx, outcome) = channel();
@@ -226,6 +229,8 @@ impl E2e {
                 let sink = Arc::clone(&events);
                 let mut adapter = MacosRuntimeAdapter::new(backend)
                     .with_guest_boot(guest.join("kernel"), guest.join("initrd"))
+                    .with_shares(shares(&guest))
+                    .with_console_log_dir(&console)
                     .with_op_sink(move |ev| {
                         sink.lock().expect("lock").push((
                             ev.op,
@@ -333,10 +338,10 @@ fn plug1_mac1_4691_typed_roundtrip_over_uds() {
     );
     assert_eq!(
         spec.effective_cmdline().expect("cmdline").as_str(),
-        "console=hvc0"
+        "console=hvc0 fandhe.virtiofs=b:/mnt/fandhe/b:ro"
     );
-    // ゲストが用意する種類（proc・tmpfs）はホストから共有しない。
-    assert!(spec.shares.shares().is_empty());
+    // 共有は bundle を置いたルートの 1 件だけ。ゲストが用意する種類（proc・tmpfs）は足さない。
+    assert_eq!(spec.shares.shares().len(), 1);
     assert_eq!(rec.stops, 1);
 }
 
@@ -604,7 +609,8 @@ mod real_vm {
     ///
     /// 実機前提のため `#[ignore]` で既定集合から分離している（CI 通過のための弱体化ではない）。
     /// ゲストのカーネルと initrd は固定の設置場所（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）に置く。bundle は
-    /// ゲスト側が用意する種類だけを持つ（bind は未対応で断られる。#4691）。署名対象は plugin バイナリ。
+    /// ゲスト側が用意する種類だけを持ち（bind は未対応で断られる。#4691）、`--share-root` で渡す共有ルートの下に
+    /// 置く。コンソールログは `--console-log-dir` へ書く（MAC-4・#2281）。署名対象は plugin バイナリ。
     /// 手順は `docs/verification/real-machine-tests.md`。
     #[test]
     #[ignore = "requires real macOS 13+ with Virtualization.framework, the plugin binary codesigned with com.apple.security.virtualization, and the guest kernel and initrd installed at /usr/local/libexec/fandhe-container/guest/{Image,initrd.img}; MAC-1 PLUG-1; see docs/verification/real-machine-tests.md"]
@@ -618,8 +624,16 @@ mod real_vm {
         let dir = TempDir::new();
         let sock = dir.join_str("p.sock");
         let listener = UdsListener::bind(Path::new(&sock)).expect("bind");
+        let (share, logs) = (dir.path().join("share"), dir.path().join("logs"));
+        for d in [&share, &logs] {
+            std::fs::create_dir(d).expect("dir");
+        }
         let mut child = Child(
             Command::new(BIN)
+                .arg("--share-root")
+                .arg(&share)
+                .arg("--console-log-dir")
+                .arg(&logs)
                 .env_clear()
                 .env(PLUGIN_SOCKET_ENV, &sock)
                 .stdin(Stdio::null())
@@ -630,7 +644,7 @@ mod real_vm {
         );
         let mut obs = JsonLinesPeerAuthObserver::new();
         let mut stream = listener.accept(ACCEPT_WAIT, &mut obs).expect("accept");
-        let b = bundle(dir.path(), "real1", PLAIN);
+        let b = bundle(&share, "real1", PLAIN);
 
         assert_eq!(
             expect_ok(call(&mut stream, 1, RuntimeRequest::Ping), 1),

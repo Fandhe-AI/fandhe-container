@@ -11,12 +11,15 @@
 //! - `Create` は `created`・`Start` は `running`・`Stop` は `stopped`（登録を外す）の `Status` を返す。`Ping`（TASK-115.5）は `Pong`
 //! - `Kill`・`Delete`・`State` は Error `UNIMPLEMENTED`（`operation is not implemented`。W9 #4692 以降）
 //! - create は `mounts[]` を分類し、bind は断る（SEC-4）。rootfs・process は読まず、コンテナの実行は未実装（REPAIR-3）
+//! - create は共有ルート（[`MacosRuntimeAdapter::with_shares`]）とコンソールログの置き場所
+//!   （[`MacosRuntimeAdapter::with_console_log_dir`]）が要る。無ければ `FAILED_PRECONDITION`（既定値なし。MAC-4）
 //! - stop は協調停止だけを受け、それと一致しない `signal`・`grace_ms` は副作用の前に断る（MAC-4・TASK-191）
 //! - エラーは `to_plugin_error` が唯一の変換箇所。要求由来の値は固定文言にして反射しない（ERR-1）
 //! - ファイルシステムに触れる処理は作業スレッドへ隔離して期限つきで待つ。期限超過は `TIMEOUT`、作業枠が
 //!   埋まっていれば `UNAVAILABLE`。start の期限超過は VM が作られ得るため停止未確認（`LaunchFailed`）（REPAIR-5）
 //! - 停止未確認の VM は登録に残る。同時実行上限に算入され、停止できないまま残れば `plugin.cleanup` の `remaining` に出る（REPAIR-3）
-//! - 未実装: コンソールログの削除（delete 時）・bind の共有・rootfs ブロックデバイス・CPU / メモリ指定・ゲスト内のコンテナ実行。
+//! - 未実装: コンソールログの削除（delete 時）・bind mount・rootfs ブロックデバイス・CPU / メモリ指定・ゲスト内のコンテナ実行
+//!   （ゲスト内 CLI への中継は #2281 の後続）。
 //!   1 コンテナ = 1 VM で、MAC-4 の既定方式（常駐 VM 共用 + 軽量プロセス分離）は未実装（TASK-191）。状態はプロセス内メモリのみ
 //! - 実機未確認: 期限超過で残った作業スレッドが Virtualization.framework の呼び出し中にプロセスが終了した場合の挙動
 
@@ -26,9 +29,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fandhe_container_platform_macos::config::{ConfigError, VmConfigSpec};
+use fandhe_container_platform_macos::config::{
+    ConfigError, ConsoleLogPath, DeviceConfigSpec, SerialConsoleSink, VmConfigSpec,
+};
 use fandhe_container_platform_macos::error::{GuestMountError, PlatformError, VmError};
-use fandhe_container_platform_macos::virtiofs::VirtiofsIoError;
+use fandhe_container_platform_macos::virtiofs::{VirtiofsIoError, VirtiofsSharesSpec};
 use fandhe_container_platform_macos::vm::{GRACEFUL_POLL_INTERVAL, ShutdownOutcome};
 use fandhe_container_plugin::{
     CreateBody, IdBody, PluginError, PluginErrorCode, RuntimeId, RuntimeRequest, RuntimeResponse,
@@ -92,7 +97,8 @@ pub const LAUNCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(7);
 /// 10 秒の RPC 期限に 7 秒の余裕を残す。
 pub const CREATE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(3);
 /// start の `Vm::launch` が構成構築時に行う共有ディレクトリ配下の走査の期限（`OpTimeouts::with_share_scan`。
-/// REPAIR-5・MAC-1）。create は bind を断るため共有を持たず、走査は実質空になる。
+/// REPAIR-5・MAC-1）。走査は共有ルートの全体で、bundle が溜まると期限か件数の上限に当たり start が失敗する。
+/// 走査を bundle の下に限るのは #2281 の後続。
 pub const SHARE_SCAN_TIMEOUT: Duration = Duration::from_secs(1);
 /// 接続終了後の一括停止に使う総予算。core の `ResidentPlugin` は接続を閉じて 5 秒の猶予後に
 /// 強制終了するため、それより短くして `plugin.cleanup` の報告まで完了させる（REPAIR-5）。
@@ -115,6 +121,9 @@ const MSG_MOUNT_TYPE_UNSUPPORTED: &str = "mount type is not supported";
 const MSG_CONFIG_UNREADABLE: &str = "bundle config.json could not be read";
 const MSG_CONFIG_TOO_LARGE: &str = "bundle config.json is too large";
 const MSG_CONFIG_INVALID: &str = "bundle config.json is not valid";
+const MSG_NO_SHARES: &str = "no shared directories are configured for bundles";
+const MSG_NO_CONSOLE_LOG_DIR: &str = "no console log directory is configured";
+const MSG_CONSOLE_LOG_DIR_FAILED: &str = "console log directory could not be prepared";
 const MSG_STOP_UNSUPPORTED: &str = "only SIGTERM with a 5000 ms grace period is supported";
 /// stop が受ける唯一のシグナル（協調停止は SIGTERM に当たる）。
 const STOP_SIGNAL_SIGTERM: u8 = 15;
@@ -515,6 +524,10 @@ pub struct MacosRuntimeAdapter<B: MacosBackend> {
     create_validation_timeout: Duration,
     /// create の検証を隔離する作業スレッドの生存数。
     workers: Workers,
+    /// VM に付ける共有ルート（既定は空で、create は断る）。
+    shares: VirtiofsSharesSpec,
+    /// VM のシリアルコンソールのログを置くディレクトリ（既定は無く、create は断る）。
+    console_log_dir: Option<PathBuf>,
     /// テスト専用: 次の create の検証を、送信側が閉じるまで作業スレッド内で止める（応答しない OS 呼び出しの代役）。
     #[cfg(test)]
     validation_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -537,6 +550,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             next_instance: 1,
             create_validation_timeout: CREATE_VALIDATION_TIMEOUT,
             workers: Workers::default(),
+            shares: VirtiofsSharesSpec::default(),
+            console_log_dir: None,
             #[cfg(test)]
             validation_gate: None,
             #[cfg(test)]
@@ -561,6 +576,27 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
     ) -> Self {
         self.guest_kernel = kernel.into();
         self.guest_initrd = initrd.into();
+        self
+    }
+
+    /// VM に付ける共有ルートを設定する（MAC-4）。
+    ///
+    /// ゲスト側マウント先（`with_guest_mount`）を持つ共有だけを数える。既定値は無く、1 件も無ければ create は
+    /// `FAILED_PRECONDITION` で断る（fail-closed）。bundle が共有の配下にあるかの検査は中継と同じ後続（#2281）。
+    #[must_use]
+    pub fn with_shares(mut self, shares: VirtiofsSharesSpec) -> Self {
+        self.shares = shares;
+        self
+    }
+
+    /// VM のシリアルコンソールのログを置くディレクトリを設定する（MAC-1・MAC-4）。
+    ///
+    /// ゲストの mount 報告はコンソールで届くため、共有つきの VM に必須。ログは `<dir>/<id>/console.log`
+    /// （ファイル名の長さを ID に依らせない。`<id>` は create が 0700 で作る）。
+    /// 既定値は無く、未設定なら create は `FAILED_PRECONDITION` で断る（fail-closed）。
+    #[must_use]
+    pub fn with_console_log_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.console_log_dir = Some(dir.into());
         self
     }
 
@@ -754,7 +790,9 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
 
     /// bundle を検証して VM 構成を登録する（VM は起動しない）。
     ///
-    /// - 構成: kernel・initrd は固定の配置（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）、cmdline は `GUEST_CMDLINE`
+    /// - 構成: kernel・initrd は固定の配置（`GUEST_KERNEL_PATH`・`GUEST_INITRD_PATH`）、cmdline は `GUEST_CMDLINE`、
+    ///   共有ルートとシリアルコンソール（`<置き場所>/<id>/console.log`）を付ける
+    /// - 前提: 共有ルートかコンソールログの置き場所が無ければ `FAILED_PRECONDITION`（ファイルシステムに触れない）
     /// - 読まないもの: rootfs・process 等。VM はゲストカーネルを起動するだけで、コンテナの実行は未実装（REPAIR-3）
     /// - instance: 要求に値があればそれを、`null` なら 1 から順に割り当てた値を、以後の status 応答で返す
     /// - annotations: 検証済みの値を受けるが、返す欄が `StatusBody` に無いため保持しない
@@ -778,8 +816,24 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 "too many containers",
             ));
         }
+        if self.shares.shares().iter().all(|s| s.guest_mount.is_none()) {
+            return Err(PluginError::new(
+                PluginErrorCode::FailedPrecondition,
+                MSG_NO_SHARES,
+            ));
+        }
+        let Some(console_log) = &self.console_log_dir else {
+            return Err(PluginError::new(
+                PluginErrorCode::FailedPrecondition,
+                MSG_NO_CONSOLE_LOG_DIR,
+            ));
+        };
+        // RuntimeId は `[A-Za-z0-9._-]`・255 バイトまでに限り `.`・`..` を拒むため、1 つのパス成分に使える。
+        // ファイル名を固定にし、世代の接尾辞を足しても NAME_MAX を超えないようにする。
+        let console_dir = console_log.join(id.as_str());
+        let console_log = console_dir.join("console.log");
         // 以降はホストのファイルシステムに触れる。取り消せない呼び出しで要求処理を止めないよう作業スレッドへ
-        // 隔離し、期限を過ぎたら結果を待たない（残った検証は副作用を持たず、結果は捨てられる。REPAIR-5）。
+        // 隔離し、期限を過ぎたら結果を待たない（残った検証の副作用はログ用の空ディレクトリだけ。REPAIR-5）。
         let bundle = PathBuf::from(bundle.as_str());
         #[cfg(test)]
         let bundle = match &self.bundle_root {
@@ -787,6 +841,7 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
             None => bundle,
         };
         let (kernel, initrd) = (self.guest_kernel.clone(), self.guest_initrd.clone());
+        let shares = self.shares.clone();
         #[cfg(test)]
         let gate = self.validation_gate.take();
         let spec = isolate::run(&self.workers, self.create_validation_timeout, move || {
@@ -795,7 +850,8 @@ impl<B: MacosBackend> MacosRuntimeAdapter<B> {
                 let _ = gate.recv();
             }
             check_bundle_mounts(&bundle)?;
-            build_spec(&kernel, &initrd)
+            prepare_console_dir(&console_dir)?;
+            build_spec(&kernel, &initrd, shares, &console_log)
         })
         .map_err(|e| match e {
             IsolateError::Timeout { .. } => {
@@ -975,11 +1031,48 @@ fn not_found() -> PluginError {
     PluginError::new(PluginErrorCode::NotFound, "container not found")
 }
 
-/// 固定の kernel・initrd・cmdline から VM 構成を組み立てて検証する（ファイルの実在は `from_parts` が確かめる）。
-fn build_spec(kernel: &Path, initrd: &Path) -> Result<VmConfigSpec, PluginError> {
-    let spec =
-        VmConfigSpec::from_parts(kernel, Some(initrd), GUEST_CMDLINE).map_err(config_to_plugin)?;
+/// ID ごとのコンソールログのディレクトリを 0700 で作る。既にあれば使う（同じ ID の再 create）。
+///
+/// 種類・symlink・権限は続く `ConsoleLogPath::try_new` が親として確かめる（MAC-1）。
+fn prepare_console_dir(dir: &Path) -> Result<(), PluginError> {
+    #[cfg(unix)]
+    let builder = {
+        let mut b = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(PluginError::new(
+            PluginErrorCode::Internal,
+            MSG_CONSOLE_LOG_DIR_FAILED,
+        )),
+    }
+}
+
+/// 固定の kernel・initrd・cmdline に共有とシリアルコンソールを付けた VM 構成を組み立てて検証する。
+///
+/// ファイルの実在は `from_parts` が、共有の mount 報告を受ける経路（コンソールと `console=hvc0`）は
+/// `guest_mount_plan` が確かめる（launch の前に断る。MAC-1）。
+fn build_spec(
+    kernel: &Path,
+    initrd: &Path,
+    shares: VirtiofsSharesSpec,
+    console_log: &Path,
+) -> Result<VmConfigSpec, PluginError> {
+    let console = ConsoleLogPath::try_new(console_log).map_err(config_to_plugin)?;
+    let devices = DeviceConfigSpec::try_new(Vec::new(), Some(SerialConsoleSink::LogFile(console)))
+        .map_err(config_to_plugin)?;
+    let spec = VmConfigSpec::from_parts(kernel, Some(initrd), GUEST_CMDLINE)
+        .map_err(config_to_plugin)?
+        .with_shared_directories(shares)
+        .with_devices(devices)
+        .map_err(config_to_plugin)?;
     spec.effective_cmdline().map_err(config_to_plugin)?;
+    spec.guest_mount_plan().map_err(config_to_plugin)?;
     Ok(spec)
 }
 
@@ -1308,6 +1401,8 @@ mod tests {
     #[derive(Default)]
     struct Calls {
         launched: Vec<Launched>,
+        /// launch に渡された構成のコンソールログのパス（MAC-1・#2281）。
+        consoles: Vec<Option<PathBuf>>,
         /// 設定されていれば launch がこの失敗を返す（`PlatformError` を要求どおりに写すかの照合用）。
         launch_error: Option<PlatformError>,
         stopped: Vec<u32>,
@@ -1363,6 +1458,11 @@ mod tests {
                     .to_string(),
                 spec.shares.shares().len(),
             ));
+            let console = spec.devices.serial_console().and_then(|s| match s {
+                SerialConsoleSink::LogFile(p) => Some(p.as_path().to_path_buf()),
+                _ => None,
+            });
+            c.consoles.push(console);
             c.next += 1;
             Ok(c.next)
         }
@@ -1565,13 +1665,41 @@ mod tests {
             RuntimeBundle::new(format!("/{name}")).expect("bundle")
         }
 
-        /// 偽バックエンドと、bundle を `fx.dir` 配下へ読み替えるアダプタ。
+        /// 試験の共有ルートのゲスト側マウント先。
+        const GUEST_ROOT: &str = "/mnt/fandhe/b";
+
+        /// `dir` を [`GUEST_ROOT`] へ写す読み取り専用の共有。
+        fn shares_of(dir: &Path) -> VirtiofsSharesSpec {
+            use fandhe_container_platform_macos::guest_mount::GuestMountPoint;
+            use fandhe_container_platform_macos::virtiofs::{
+                ShareAccess, SharedDirectoryPath, VirtiofsShareSpec,
+            };
+            let share = VirtiofsShareSpec::new(
+                VirtiofsTag::try_new("b").expect("tag"),
+                SharedDirectoryPath::try_new(dir).expect("host dir"),
+                ShareAccess::ReadOnly,
+            )
+            .with_guest_mount(GuestMountPoint::try_new(GUEST_ROOT).expect("mount"));
+            VirtiofsSharesSpec::try_new(vec![share]).expect("shares")
+        }
+
+        /// `fx.dir/console`（無ければ作る）。
+        fn console_dir(fx: &Fixture) -> PathBuf {
+            let console = fx.dir.join("console");
+            std::fs::create_dir_all(&console).expect("console dir");
+            console
+        }
+
+        /// 偽バックエンドと、bundle を `fx.dir` 配下へ読み替え、`fx.dir` を共有するアダプタ。
         fn adapter_with(
             fx: &Fixture,
             kernel: impl Into<PathBuf>,
         ) -> (MacosRuntimeAdapter<Fake>, Fake) {
             let f = Fake::default();
-            let mut a = MacosRuntimeAdapter::new(f.clone()).with_guest_boot(kernel, &fx.initrd);
+            let mut a = MacosRuntimeAdapter::new(f.clone())
+                .with_guest_boot(kernel, &fx.initrd)
+                .with_shares(shares_of(&fx.dir))
+                .with_console_log_dir(console_dir(fx));
             a.bundle_root = Some(fx.dir.to_path_buf());
             (a, f)
         }
@@ -1646,8 +1774,8 @@ mod tests {
                 vec![(
                     fx.kernel.clone(),
                     Some(fx.initrd.clone()),
-                    GUEST_CMDLINE.to_string(),
-                    0
+                    format!("{GUEST_CMDLINE} fandhe.virtiofs=b:{GUEST_ROOT}:ro"),
+                    1
                 )]
             );
             assert_eq!(
@@ -1660,6 +1788,86 @@ mod tests {
                 err_of(a.handle(start("c1"))),
                 (PluginErrorCode::NotFound, "container not found".to_string())
             );
+        }
+
+        /// MAC-4・MAC-1・#2281: create の構成は共有とコンソールログを持ち、start がそれで launch する。
+        /// 共有ルートかログの置き場所が無ければ FAILED_PRECONDITION で断り、登録しない。
+        #[test]
+        fn mac4_mac1_2281_create_requires_shares_and_console() {
+            let fx = fixture("dirs");
+            let (mut a, f) = adapter(&fx);
+            create_ok(&mut a, "a", &fx.bundle);
+            ok(&mut a, start("a"));
+            assert_eq!(
+                f.0.borrow().consoles,
+                vec![Some(fx.dir.join("console").join("a").join("console.log"))]
+            );
+            let shares = std::mem::take(&mut a.shares);
+            assert_eq!(
+                err_of(a.handle(create("b", &fx.bundle, None))),
+                (
+                    PluginErrorCode::FailedPrecondition,
+                    MSG_NO_SHARES.to_string()
+                )
+            );
+            a.shares = shares;
+            a.console_log_dir = None;
+            assert_eq!(
+                err_of(a.handle(create("b", &fx.bundle, None))),
+                (
+                    PluginErrorCode::FailedPrecondition,
+                    MSG_NO_CONSOLE_LOG_DIR.to_string()
+                )
+            );
+            assert_eq!(err_of(a.handle(start("b"))).0, PluginErrorCode::NotFound);
+            assert_eq!(f.0.borrow().launched.len(), 1);
+            assert!(!fx.dir.join("console").join("b").exists());
+        }
+
+        /// MAC-1・MAC-4・#2281: コンソールログは `<置き場所>/<id>/console.log` で、255 バイトの ID でも
+        /// ログの名前で断られない。ID のディレクトリは 0700 で作られ、既にあればそれを使う。
+        #[test]
+        fn mac1_mac4_2281_console_log_dir_per_id() {
+            let fx = fixture("longid");
+            let (mut a, f) = adapter(&fx);
+            let id = "a".repeat(fandhe_container_plugin::RUNTIME_ID_MAX_BYTES);
+            create_ok(&mut a, &id, &fx.bundle);
+            let dir = fx.dir.join("console").join(&id);
+            let meta = std::fs::symlink_metadata(&dir).expect("console dir");
+            assert!(meta.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            }
+            // 既にある ID のディレクトリ（前回の create の残り）はそのまま使う。
+            std::fs::create_dir(fx.dir.join("console").join("again")).expect("existing dir");
+            create_ok(&mut a, "again", &fx.bundle);
+            ok(&mut a, start("again"));
+            assert_eq!(
+                f.0.borrow().consoles,
+                vec![Some(
+                    fx.dir.join("console").join("again").join("console.log")
+                )]
+            );
+        }
+
+        /// MAC-1・#2281: 起動後に置き場所が消えると、ID のディレクトリを作れず create は固定文言の
+        /// `INTERNAL` で断られ、登録もしない。
+        #[test]
+        fn mac1_2281_console_dir_failure_is_internal_and_unregistered() {
+            let fx = fixture("gone");
+            let (mut a, f) = adapter(&fx);
+            std::fs::remove_dir(fx.dir.join("console")).expect("remove console dir");
+            assert_eq!(
+                err_of(a.handle(create("a", &fx.bundle, None))),
+                (
+                    PluginErrorCode::Internal,
+                    MSG_CONSOLE_LOG_DIR_FAILED.to_string()
+                )
+            );
+            assert_eq!(err_of(a.handle(start("a"))).0, PluginErrorCode::NotFound);
+            assert!(f.0.borrow().launched.is_empty());
         }
 
         /// PLUG-1・#4691（契約 16）: 要求の instance はそのまま返し、`null` なら 1 から順に割り当てる。
@@ -1859,7 +2067,7 @@ mod tests {
                 ok(&mut a, start(&id));
             }
             let shares: Vec<usize> = f.0.borrow().launched.iter().map(|l| l.3).collect();
-            assert_eq!(shares, vec![0, 0, 0]);
+            assert_eq!(shares, vec![1, 1, 1]);
         }
 
         /// MAC-1・SEC-4・#4691: bind（種類 `bind` か、種類によらず `bind` / `rbind` の option）と、知らない
@@ -2499,7 +2707,9 @@ mod tests {
         fn task115_3_repair3_platform_backend_is_unsupported_off_macos() {
             let fx = fixture("unsupported");
             let mut a = MacosRuntimeAdapter::new(PlatformBackend::default())
-                .with_guest_boot(&fx.kernel, &fx.initrd);
+                .with_guest_boot(&fx.kernel, &fx.initrd)
+                .with_shares(shares_of(&fx.dir))
+                .with_console_log_dir(console_dir(&fx));
             a.bundle_root = Some(fx.dir.to_path_buf());
             a.handle(create("a", &fx.bundle, None)).expect("create");
             assert_eq!(

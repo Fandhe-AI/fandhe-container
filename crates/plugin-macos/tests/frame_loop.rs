@@ -36,10 +36,32 @@ struct Harness {
 
 impl Harness {
     fn start() -> Self {
-        let dir = create_unique_dir();
+        Self::start_inner(false)
+    }
+
+    /// `--share-root <dir>/share`・`--console-log-dir <dir>/logs` つきで起動する（MAC-4）。`dir` は実体パス。
+    fn start_with_dirs() -> Self {
+        Self::start_inner(true)
+    }
+
+    fn start_inner(dirs: bool) -> Self {
+        let dir = create_unique_dir().canonicalize().expect("canonical dir");
         let sock = dir.join("p.sock").to_str().expect("utf8").to_string();
         let listener = UdsListener::bind(std::path::Path::new(&sock)).expect("bind");
+        let mut args = Vec::new();
+        if dirs {
+            for (flag, sub) in [("--share-root", "share"), ("--console-log-dir", "logs")] {
+                let d = dir.join(sub);
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&d)
+                    .expect("dir");
+                args.push(std::ffi::OsString::from(flag));
+                args.push(d.into_os_string());
+            }
+        }
         let child = Command::new(BIN)
+            .args(args)
             .env_clear()
             .env(PLUGIN_SOCKET_ENV, &sock)
             .stdin(Stdio::null())
@@ -303,14 +325,14 @@ fn task115_2_plug1_stalled_partial_frame_times_out() {
     assert!(err.starts_with("error: TIMEOUT: "), "{err}");
 }
 
-/// 3 OS 共通の検証経路（TASK-115.3・#387・#4691）: create は plugin 側で bundle を検証し、固定文言で断る。
-/// bind（未対応）・`config.json` なし、の順に確かめる。いずれも登録されず（start は NOT_FOUND）、接続は
-/// 続き、入力値（パス）を反射しない。固定の設置場所にゲストカーネルが無い場合は、ホストの状態に依らない
-/// よう adapter の単体試験（`with_guest_boot`）で確かめる。
+/// 3 OS 共通の検証経路（TASK-115.3・#387・#4691・#2281）: 共有ルートとログの置き場所を起動引数で渡すと、create は
+/// plugin 側で bundle を検証し、固定文言で断る。bind（未対応）・`config.json` なし、の順に確かめる。いずれも登録
+/// されず（start は NOT_FOUND）、接続は続き、入力値（パス）を反射しない。ゲストカーネルが無い場合は、ホストの
+/// 状態に依らないよう adapter の単体試験（`with_guest_boot`）で確かめる。
 #[test]
 fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
-    let mut h = Harness::start();
-    let dir = h.dir.join("SECRET");
+    let mut h = Harness::start_with_dirs();
+    let dir = h.dir.join("share").join("SECRET");
     let bind = bundle(
         &dir,
         "bind",
@@ -359,6 +381,23 @@ fn task115_3_plug1_4691_create_validates_bundle_with_fixed_messages() {
         ],
         "{err}"
     );
+    assert!(!err.contains("SECRET"), "{err}");
+}
+
+/// MAC-4・#2281: 起動引数が無ければ、create は bundle に依らず固定文言の `FAILED_PRECONDITION` で断る（既定値なし）。
+#[test]
+fn mac4_2281_create_without_dir_arguments_is_rejected() {
+    let mut h = Harness::start();
+    let b = bundle(&h.dir.join("SECRET"), "ok", "{}");
+    assert_eq!(
+        expect_err(h.call(1, create("a", &b, None)), 1),
+        (
+            PluginErrorCode::FailedPrecondition,
+            "no shared directories are configured for bundles".to_string()
+        )
+    );
+    let (code, err) = h.finish();
+    assert_eq!(code, 0, "{err}");
     assert!(!err.contains("SECRET"), "{err}");
 }
 

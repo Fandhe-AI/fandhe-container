@@ -7,15 +7,20 @@
 //! 入れ、連続回数と待ちを監査行に載せる（busy loop の防止。`grpc::UdsIncoming` と同じ状態機械。#4684）。
 //! ロックの取得後に VM の世代 ID を作って所属記録（`members`）を読み、読めなければ起動しない（fail-closed）。
 //! 続けて VM を起動し（`VmLifecycle::start`）、受付の周回ごとに死活を確かめる。登録・解除は
-//! 所属記録へ書けたときだけ登録簿へ反映する。
+//! 所属記録へ書けたときだけ登録簿へ反映する。中継は専用スレッド 1 本が順に実行する（[`relay_worker`]）。
 
+use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use fandhe_container_core::traits::{ErrorCode, TraitError};
 use fandhe_container_plugin::peer_backoff::{ACCEPT_ERROR_BACKOFF, PeerRejectBackoff};
 use fandhe_container_plugin::{
-    Frame, JsonLinesPeerAuthObserver, RpcTimeout, RuntimeDir, UdsListener, UdsStream,
+    Frame, JsonLinesPeerAuthObserver, MessageId, RpcTimeout, RuntimeDir, RuntimeResponse,
+    UdsListener, UdsStream,
 };
 
 use super::lock::KeeperLock;
@@ -23,8 +28,8 @@ use super::members::{self, Generation};
 use super::protocol::{Reason, Relay, Request, Response, encode_relay_reply, relay_kind};
 use super::registry::{Membership, Registry, Reject};
 use super::{
-    KeeperConfig, KeeperExit, REQUEST_IO_TIMEOUT, VM_STOP_DEADLINE, VmLifecycle, VmStopOutcome,
-    from_plugin,
+    KeeperConfig, KeeperExit, RELAY_QUEUE_CAP, REQUEST_IO_TIMEOUT, VM_STOP_DEADLINE, VmLifecycle,
+    VmStopOutcome, from_plugin,
 };
 
 /// socket 名（VM 名は今回は固定の `default`）。
@@ -38,6 +43,8 @@ const ACCEPT_SLICE: Duration = Duration::from_secs(30);
 const ACCEPT_MIN: Duration = Duration::from_millis(1);
 /// peer 拒否以外の accept の失敗がこの回数続いたら保持役を落とす（fail-closed。ロックはプロセス終了で外れる）。
 const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 32;
+/// 中継の実行の直前に起動役の切断を確かめる読みの期限（[`peer_waiting`]）。
+const PEER_PROBE: Duration = Duration::from_millis(1);
 
 /// 構造化ログ 1 行を stderr の sink へ出す（英語の固定文言のみ。パス・UID は含めない。待たない出力経路）。
 fn log(level: &'static str, message: &'static str) {
@@ -49,8 +56,8 @@ fn log(level: &'static str, message: &'static str) {
 /// 要求種別ごとの結果分類別カウント（REPAIR-4）。保持役のプロセス内だけで持ち、1 要求ごとの構造化ログに現在値を載せる。
 #[derive(Debug, Default)]
 struct OpStats {
-    /// `[種別][結果分類]` の件数。種別は `op_of` の 0〜4、結果分類は `result_of` の 0〜7（中継は 0 = ok・1 = error）。
-    counts: [[u64; 8]; 5],
+    /// `[種別][結果分類]` の件数。種別は `op_of` の 0〜3、結果分類は `result_of` の 0〜7（中継は [`RelayStats`]）。
+    counts: [[u64; 8]; 4],
 }
 
 impl OpStats {
@@ -137,18 +144,66 @@ fn log_op(op: &'static str, result: &'static str, count: u64, refcount: u16, ela
     let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
 }
 
+/// 中継 1 件の結果（ログの語彙と計数の添字）。`Ok`・`Error` 以外は VM へ渡していない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayOutcome {
+    /// VM が応答した。
+    Ok,
+    /// VM・保持役の失敗を Error の応答で返した。
+    Error(ErrorCode),
+    /// 実行の直前に起動役が切断していた（応答も書かない）。
+    Abandoned,
+    /// 終了の手順に入っていた（`UNAVAILABLE` を返した）。
+    Stopping,
+    /// 待ち行列が満杯だった（`RESOURCE_EXHAUSTED` を返した）。
+    QueueFull,
+}
+
+impl RelayOutcome {
+    fn index(self) -> usize {
+        match self {
+            Self::Ok => 0,
+            Self::Error(_) => 1,
+            Self::Abandoned => 2,
+            Self::Stopping => 3,
+            Self::QueueFull => 4,
+        }
+    }
+}
+
+/// 中継の結果別の件数（受付と中継の 2 スレッドが数える）。
+#[derive(Debug, Default)]
+struct RelayStats {
+    counts: [AtomicU64; 5],
+}
+
+impl RelayStats {
+    /// 1 件数えて結果の行を出す。
+    fn log(&self, kind: &str, outcome: RelayOutcome, refcount: u16, started: Instant) {
+        let count = self
+            .counts
+            .get(outcome.index())
+            .map_or(0, |c| c.fetch_add(1, Ordering::Relaxed).saturating_add(1));
+        let line = relay_line(kind, outcome, count, refcount, started.elapsed());
+        let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+    }
+}
+
 /// 中継 1 件の結果の行（固定語彙の種別・結果・失敗のコードだけ。要求・応答の本体と ID は写さない）。
 fn relay_line(
     kind: &str,
-    code: Option<ErrorCode>,
+    outcome: RelayOutcome,
     count: u64,
     refcount: u16,
     elapsed: Duration,
 ) -> String {
     let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    let outcome = match code {
-        None => String::from("\"result\":\"ok\""),
-        Some(c) => format!("\"result\":\"error\",\"code\":\"{}\"", c.as_str()),
+    let outcome = match outcome {
+        RelayOutcome::Ok => String::from("\"result\":\"ok\""),
+        RelayOutcome::Error(c) => format!("\"result\":\"error\",\"code\":\"{}\"", c.as_str()),
+        RelayOutcome::Abandoned => String::from("\"result\":\"abandoned\""),
+        RelayOutcome::Stopping => String::from("\"result\":\"stopping\""),
+        RelayOutcome::QueueFull => String::from("\"result\":\"queue_full\""),
     };
     format!(
         "{{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"relay\",\"kind\":\"{kind}\",{outcome},\"count\":{count},\"refcount\":{refcount},\"elapsed_us\":{elapsed_us}}}\n"
@@ -186,7 +241,7 @@ fn apply(registry: &mut Registry, request: &Request, now: Instant, pid: u32) -> 
             Membership::Lost => Reason::VmLost,
             Membership::Unknown => Reason::NotRegistered,
         },
-        // 中継は登録簿を変えない（`serve_one` が先に `serve_relay` へ分けるため、ここへは来ない）。
+        // 中継は登録簿を変えない（`serve_one` が先に中継のスレッドの待ち行列へ渡すため、ここへは来ない）。
         Request::Relay(_) => Reason::Ok,
     };
     Response {
@@ -235,40 +290,144 @@ fn apply_and_record(
     Ok(response)
 }
 
-/// 中継 1 件を VM へ渡して応答を書く。VM の失敗は Error の応答で返し、成功に変えない。
-///
-/// 登録簿・sealed は見ない（登録と中継の順序・失われた VM のコンテナの扱いは起動役 #2281 ③-3 が持つ）。
-fn serve_relay(
-    stream: &mut UdsStream,
-    vm: &mut dyn VmLifecycle,
-    stats: &mut OpStats,
-    refcount: u16,
+/// 受付から中継のスレッドへ渡す 1 件（要求を読み終えた接続ごと）。
+struct RelayJob {
+    stream: UdsStream,
     relay: Relay,
-    timeout: RpcTimeout,
-) -> Result<(), TraitError> {
-    let kind = relay_kind(&relay.request);
-    let started = Instant::now();
-    let mut result = vm.relay(relay.request);
-    // 応答を符号化できなければ（上限超えなど）`Internal` の失敗を返し、ログも失敗にする。
-    let body = match encode_relay_reply(relay.id, &result) {
-        Ok(body) => body,
+    /// 受けた時点の参照数（ログに載せる）。
+    refcount: u16,
+}
+
+/// 中継の応答を符号化する。符号化できなければ（上限超えなど）`Internal` の失敗に置き換える。
+///
+/// - 戻り値: 応答の本体と、Error の応答ならそのコード（成功に変えない）
+fn encode_relay(
+    id: MessageId,
+    result: Result<RuntimeResponse, TraitError>,
+) -> Result<(Vec<u8>, Option<ErrorCode>), TraitError> {
+    match encode_relay_reply(id, &result) {
+        Ok(body) => Ok((body, result.err().map(|e| e.code()))),
         Err(e) => {
-            result = Err(e);
-            encode_relay_reply(relay.id, &result)?
+            let code = e.code();
+            Ok((encode_relay_reply(id, &Err(e))?, Some(code)))
         }
-    };
-    let code = result.as_ref().err().map(TraitError::code);
-    let count = stats.record(4, usize::from(code.is_some()));
-    let line = relay_line(kind, code, count, refcount, started.elapsed());
-    let _ = crate::stderr_sink::stderr().emit(line.into_bytes());
+    }
+}
+
+fn write_reply(stream: &mut UdsStream, body: Vec<u8>) -> Result<(), TraitError> {
+    let timeout = RpcTimeout::new(REQUEST_IO_TIMEOUT).map_err(from_plugin)?;
     let out = Frame::new(body).map_err(from_plugin)?;
     stream.write_frame(&out, timeout).map_err(from_plugin)
+}
+
+/// 中継を実行せずに失敗の応答を返す（待ち行列の満杯・終了の手順）。
+fn reject_relay(
+    job: RelayJob,
+    stats: &RelayStats,
+    outcome: RelayOutcome,
+    error: TraitError,
+) -> Result<(), TraitError> {
+    let RelayJob {
+        mut stream,
+        relay,
+        refcount,
+    } = job;
+    let started = Instant::now();
+    let (body, _) = encode_relay(relay.id, Err(error))?;
+    stats.log(relay_kind(&relay.request), outcome, refcount, started);
+    write_reply(&mut stream, body)
+}
+
+fn stopping_error() -> TraitError {
+    TraitError::new(ErrorCode::Unavailable, "the vm keeper is stopping")
+}
+
+/// 起動役がまだ応答を待っているか。期限 [`PEER_PROBE`] の間に何も届かなければ待っている。
+///
+/// 切断（EOF）・余分なバイト・読めない接続は待っていないとみなす（実行しない側へ倒す）。起動役は応答を受けるまで
+/// 接続を閉じない（書き側も）ことが前提（`client::KeeperClient::relay`）。
+fn peer_waiting(stream: &mut UdsStream) -> bool {
+    let mut byte = [0u8; 1];
+    matches!(
+        stream.read_within(&mut byte, PEER_PROBE),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    )
+}
+
+/// 中継 1 件を VM へ渡して応答を書く。VM の失敗は Error の応答で返し、成功に変えない。
+///
+/// - 終了の手順に入っていれば実行せず `UNAVAILABLE` を返す（VM のロックを取った後にも確かめ直す）。
+/// - VM のロックを取った後、実行の直前に起動役の切断を確かめ、切れていれば実行も応答もしない（`abandoned`。期限で
+///   去った起動役の要求を後から実行しない）。確かめた後に去った場合は実行する（起動役では `Unknown`。設計文書）。
+/// - 登録簿・sealed は見ない（登録と中継の順序・失われた VM のコンテナの扱いは起動役が持つ）。
+fn run_relay(
+    job: RelayJob,
+    vm: &Mutex<&mut dyn VmLifecycle>,
+    stopping: &AtomicBool,
+    stats: &RelayStats,
+) -> Result<(), TraitError> {
+    if stopping.load(Ordering::Acquire) {
+        return reject_relay(job, stats, RelayOutcome::Stopping, stopping_error());
+    }
+    let RelayJob {
+        mut stream,
+        relay,
+        refcount,
+    } = job;
+    let kind = relay_kind(&relay.request);
+    let started = Instant::now();
+    // 受付の死活確認（最大 10 秒）を待った後でも、去った起動役・終了の手順を見落とさないよう、取った後に確かめる。
+    let guard = vm.lock();
+    if stopping.load(Ordering::Acquire) {
+        drop(guard);
+        let job = RelayJob {
+            stream,
+            relay,
+            refcount,
+        };
+        return reject_relay(job, stats, RelayOutcome::Stopping, stopping_error());
+    }
+    if !peer_waiting(&mut stream) {
+        stats.log(kind, RelayOutcome::Abandoned, refcount, started);
+        return Ok(());
+    }
+    let result = match guard {
+        Ok(mut vm) => vm.relay(relay.request),
+        Err(_) => Err(TraitError::new(
+            ErrorCode::Internal,
+            "vm keeper relay found the vm state poisoned",
+        )),
+    };
+    let (body, code) = encode_relay(relay.id, result)?;
+    stats.log(
+        kind,
+        code.map_or(RelayOutcome::Ok, RelayOutcome::Error),
+        refcount,
+        started,
+    );
+    write_reply(&mut stream, body)
+}
+
+/// 中継のスレッドの本体。送り手が閉じるまで 1 件ずつ実行する（VM への操作は受付の死活確認と排他）。
+fn relay_worker(
+    jobs: Receiver<RelayJob>,
+    vm: &Mutex<&mut dyn VmLifecycle>,
+    stopping: &AtomicBool,
+    stats: &RelayStats,
+) {
+    while let Ok(job) = jobs.recv() {
+        if run_relay(job, vm, stopping, stats).is_err() {
+            log("warn", "vm keeper request failed");
+        }
+    }
 }
 
 /// 1 要求の処理が触る受付ループの状態（[`serve_one`] の引数をまとめる）。
 struct ServeCtx<'a> {
     registry: &'a mut Registry,
-    vm: &'a mut dyn VmLifecycle,
+    /// 中継のスレッドへの待ち行列。
+    relays: &'a SyncSender<RelayJob>,
+    relay_stats: &'a RelayStats,
     stats: &'a mut OpStats,
     /// 保持役の pid（応答に載せる）。
     pid: u32,
@@ -280,10 +439,11 @@ struct ServeCtx<'a> {
 }
 
 /// 1 接続の 1 要求を処理する。失敗は呼び出し側が接続を捨てる（受付ループは継続する）。
-fn serve_one(stream: &mut UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError> {
+fn serve_one(mut stream: UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError> {
     let ServeCtx {
         registry,
-        vm,
+        relays,
+        relay_stats,
         stats,
         pid,
         record,
@@ -295,7 +455,26 @@ fn serve_one(stream: &mut UdsStream, ctx: ServeCtx<'_>) -> Result<(), TraitError
     let request = match Request::decode(frame.payload())? {
         Request::Relay(relay) => {
             let refcount = u16::try_from(registry.refcount()).unwrap_or(u16::MAX);
-            return serve_relay(stream, vm, stats, refcount, relay, timeout);
+            let job = RelayJob {
+                stream,
+                relay,
+                refcount,
+            };
+            return match relays.try_send(job) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(job)) => reject_relay(
+                    job,
+                    relay_stats,
+                    RelayOutcome::QueueFull,
+                    TraitError::new(
+                        ErrorCode::ResourceExhausted,
+                        "vm keeper relay queue is full",
+                    ),
+                ),
+                Err(TrySendError::Disconnected(job)) => {
+                    reject_relay(job, relay_stats, RelayOutcome::Stopping, stopping_error())
+                }
+            };
         }
         other => other,
     };
@@ -340,7 +519,8 @@ fn threads_absent(sink_started: bool, single_threaded: bool) -> bool {
 /// - 前提: `base` は配置ディレクトリの基底（絶対パス・自 UID 所有・存在すること）
 /// - エラー: ロックを取れなければ `FAILED_PRECONDITION` で VM を起動せず返る。呼ぶ前にスレッドを作っていても
 ///   `FAILED_PRECONDITION` で起動せず返る。VM の起動の失敗はそのエラーで、bind 前に返る。VM の喪失は `UNAVAILABLE`
-///   （`backend vm lost`）、猶予後の VM の停止の失敗はそのエラーで、どちらも停止の手順を通してから返る（喪失が優先）
+///   （`backend vm lost`）、中継のスレッドを作れない・途中で終わったら `INTERNAL`、猶予後の VM の停止の失敗はそのエラーで、
+///   いずれも停止の手順を通してから返る（先に起きた方が優先）
 pub fn run(
     config: &KeeperConfig,
     base: &Path,
@@ -382,73 +562,118 @@ pub fn run(
     let mut peer_reject = PeerRejectBackoff::default();
     let mut other_errors: u32 = 0;
     let mut stats = OpStats::default();
+    let relay_stats = RelayStats::default();
     // 所属記録の永続を確かめられなくなったら立つ（以後の登録・解除を断る。`apply_and_record`）。
     let mut sealed = false;
-    // 受付ループの致命的な失敗（accept の連続失敗・VM の喪失）。停止順（VM stop → listener drop → lock 解放）を飛ばさないため、
-    // ここへ退避して後段の停止手順を必ず通してから返す。
-    let mut fatal: Option<TraitError> = None;
+    // VM への操作（死活確認・中継・停止）を直列にする。受付は `try_lock` だけで、中継の間も待たない。
+    let vm = Mutex::new(vm);
+    let stopping = AtomicBool::new(false);
+    let (relay_tx, relay_rx) = mpsc::sync_channel::<RelayJob>(RELAY_QUEUE_CAP);
 
-    loop {
-        let now = Instant::now();
-        if registry.should_exit(now) {
-            break;
-        }
-        let wait = registry
-            .remaining_grace(now)
-            .map_or(ACCEPT_SLICE, |r| r.clamp(ACCEPT_MIN, ACCEPT_SLICE));
-        let accepted = listener.accept_with_backoff(wait, &mut peer_reject, &mut observer);
-        // 目覚めるたびに VM の死活を確かめ、受けた要求は生きている VM にだけ答える（喪失は接続を閉じて終了）。
-        if vm.check().is_err() {
-            log("error", "vm keeper lost the backend vm");
-            fatal = Some(TraitError::new(ErrorCode::Unavailable, "backend vm lost"));
-            break;
-        }
-        match accepted {
-            Ok(mut stream) => {
-                other_errors = 0;
-                let ctx = ServeCtx {
-                    registry: &mut registry,
-                    vm,
-                    stats: &mut stats,
-                    pid,
-                    record: dir.path(),
-                    generation,
-                    sealed: &mut sealed,
-                };
-                let served = serve_one(&mut stream, ctx);
-                if served.is_err() {
-                    log("warn", "vm keeper request failed");
+    // 受付ループの致命的な失敗（accept の連続失敗・VM の喪失・中継のスレッドの異常）。停止順
+    // （中継のスレッドの join → VM stop → listener drop → lock 解放）を飛ばさないため、退避して後段を必ず通す。
+    let fatal = std::thread::scope(|s| {
+        let worker = std::thread::Builder::new()
+            .name(String::from("vm-keeper-relay"))
+            .spawn_scoped(s, || relay_worker(relay_rx, &vm, &stopping, &relay_stats));
+        let (worker, mut fatal) = match worker {
+            Ok(w) => (Some(w), None),
+            Err(_) => {
+                log("error", "vm keeper failed to start the relay thread");
+                let e = TraitError::new(ErrorCode::Internal, "vm keeper relay thread failed");
+                (None, Some(e))
+            }
+        };
+        while let Some(w) = &worker {
+            let now = Instant::now();
+            if registry.should_exit(now) {
+                break;
+            }
+            let wait = registry
+                .remaining_grace(now)
+                .map_or(ACCEPT_SLICE, |r| r.clamp(ACCEPT_MIN, ACCEPT_SLICE));
+            let accepted = listener.accept_with_backoff(wait, &mut peer_reject, &mut observer);
+            // 中継のスレッドの panic は VM の喪失より先に見る（ロックの poison を VM の喪失と取り違えない）。
+            if w.is_finished() {
+                log("error", "vm keeper relay thread ended");
+                fatal = Some(TraitError::new(
+                    ErrorCode::Internal,
+                    "vm keeper relay thread ended",
+                ));
+                break;
+            }
+            // 目覚めるたびに VM の死活を確かめ、受けた要求は生きている VM にだけ答える（喪失は接続を閉じて終了）。
+            // 中継の実行中は確かめない（その中継の失敗が VM の異常を返す）。
+            let lost = match vm.try_lock() {
+                Ok(mut vm) => vm.check().is_err(),
+                Err(TryLockError::WouldBlock) => false,
+                Err(TryLockError::Poisoned(_)) => true,
+            };
+            if lost {
+                log("error", "vm keeper lost the backend vm");
+                fatal = Some(TraitError::new(ErrorCode::Unavailable, "backend vm lost"));
+                break;
+            }
+            match accepted {
+                Ok(stream) => {
+                    other_errors = 0;
+                    let ctx = ServeCtx {
+                        registry: &mut registry,
+                        relays: &relay_tx,
+                        relay_stats: &relay_stats,
+                        stats: &mut stats,
+                        pid,
+                        record: dir.path(),
+                        generation,
+                        sealed: &mut sealed,
+                    };
+                    if serve_one(stream, ctx).is_err() {
+                        log("warn", "vm keeper request failed");
+                    }
+                }
+                Err(e) if e.code() == fandhe_container_plugin::PluginErrorCode::Timeout => {
+                    // 正常な待ち切れは健全な周回。accept の失敗の「連続」の数え直しに含める。
+                    other_errors = 0;
+                }
+                // peer 拒否（UID 不一致）。待ちは `accept_with_backoff` の中で済んでいる。peer UID の取得不能
+                // （`Internal`）も中で数えて待ったうえで、下の腕で失敗の連続にも数える（従来どおり）。
+                Err(e)
+                    if e.code() == fandhe_container_plugin::PluginErrorCode::PermissionDenied => {}
+                Err(e) => {
+                    other_errors += 1;
+                    if other_errors > MAX_CONSECUTIVE_ACCEPT_ERRORS {
+                        fatal = Some(from_plugin(e));
+                        break;
+                    }
+                    std::thread::sleep(ACCEPT_ERROR_BACKOFF);
                 }
             }
-            Err(e) if e.code() == fandhe_container_plugin::PluginErrorCode::Timeout => {
-                // 正常な待ち切れは健全な周回。accept の失敗の「連続」の数え直しに含める。
-                other_errors = 0;
-            }
-            // peer 拒否（UID 不一致）。待ちは `accept_with_backoff` の中で済んでいる。peer UID の取得不能
-            // （`Internal`）も中で数えて待ったうえで、下の腕で失敗の連続にも数える（従来どおり）。
-            Err(e) if e.code() == fandhe_container_plugin::PluginErrorCode::PermissionDenied => {}
-            Err(e) => {
-                other_errors += 1;
-                if other_errors > MAX_CONSECUTIVE_ACCEPT_ERRORS {
-                    fatal = Some(from_plugin(e));
-                    break;
-                }
-                std::thread::sleep(ACCEPT_ERROR_BACKOFF);
-            }
+            drain_observer(&mut observer);
         }
-        drain_observer(&mut observer);
-    }
+        // 終了の順序: 中継のスレッドの join → VM の停止 → socket の削除（listener の drop）→ ロックの解放。
+        // 停止の始まりは実行中の中継（最大で中継の期限）を待つ前に出す。
+        log(
+            "info",
+            if fatal.is_some() {
+                "vm keeper stopping after a fatal failure"
+            } else {
+                "vm keeper idle grace elapsed"
+            },
+        );
+        // 待ち行列に残った中継は実行せず `UNAVAILABLE` を返させ、実行中の 1 件の終わりを待つ。
+        stopping.store(true, Ordering::Release);
+        drop(relay_tx);
+        if worker.is_some_and(|w| w.join().is_err()) && fatal.is_none() {
+            log("error", "vm keeper relay thread ended");
+            fatal = Some(TraitError::new(
+                ErrorCode::Internal,
+                "vm keeper relay thread ended",
+            ));
+        }
+        fatal
+    });
 
-    // 終了の順序: VM の停止 → socket の削除（listener の drop）→ ロックの解放。
-    log(
-        "info",
-        if fatal.is_some() {
-            "vm keeper stopping after a fatal failure"
-        } else {
-            "vm keeper idle grace elapsed"
-        },
-    );
-    let vm_stop = stop_vm(vm);
+    let vm_stop = stop_vm(vm.into_inner().unwrap_or_else(PoisonError::into_inner));
     drain_observer(&mut observer);
     drop(listener);
     drop(lock);
@@ -492,9 +717,27 @@ mod tests {
             })),
             (4, "relay")
         );
-        assert_eq!(s.record(4, 1), 1);
-        assert_eq!(s.record(4, 0), 1);
-        assert_eq!(s.record(4, 1), 2);
+        // 中継は `RelayStats` が数える（受付と中継の 2 スレッドから）。
+        assert_eq!(s.record(4, 0), 0);
+    }
+
+    /// 中継の件数は結果ごとに数え、2 スレッドから数えても失われない（MAC-4・REPAIR-4）。
+    #[test]
+    fn mac4_2281_relay_stats_count_per_outcome() {
+        let s = RelayStats::default();
+        let t = Instant::now();
+        std::thread::scope(|sc| {
+            for _ in 0..2 {
+                sc.spawn(|| {
+                    for _ in 0..100 {
+                        s.log("ping", RelayOutcome::Abandoned, 0, t);
+                    }
+                });
+            }
+        });
+        s.log("ping", RelayOutcome::Error(ErrorCode::Internal), 0, t);
+        let counts: Vec<u64> = s.counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        assert_eq!(counts, vec![0, 1, 200, 0, 0]);
     }
 
     /// 中継の行は種別・結果・失敗のコードと数値だけを持つ（MAC-4・REPAIR-4）。
@@ -502,13 +745,25 @@ mod tests {
     fn mac4_2281_relay_line_is_fixed_vocabulary() {
         let ms = Duration::from_millis(3);
         assert_eq!(
-            relay_line("ping", None, 2, 1, ms),
+            relay_line("ping", RelayOutcome::Ok, 2, 1, ms),
             "{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"relay\",\"kind\":\"ping\",\"result\":\"ok\",\"count\":2,\"refcount\":1,\"elapsed_us\":3000}\n"
         );
         assert_eq!(
-            relay_line("create", Some(ErrorCode::Timeout), 1, 0, ms),
+            relay_line("create", RelayOutcome::Error(ErrorCode::Timeout), 1, 0, ms),
             "{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"relay\",\"kind\":\"create\",\"result\":\"error\",\"code\":\"TIMEOUT\",\"count\":1,\"refcount\":0,\"elapsed_us\":3000}\n"
         );
+        for (outcome, name) in [
+            (RelayOutcome::Abandoned, "abandoned"),
+            (RelayOutcome::Stopping, "stopping"),
+            (RelayOutcome::QueueFull, "queue_full"),
+        ] {
+            assert_eq!(
+                relay_line("kill", outcome, 1, 0, ms),
+                format!(
+                    "{{\"level\":\"info\",\"event\":\"vm_keeper_op\",\"op\":\"relay\",\"kind\":\"kill\",\"result\":\"{name}\",\"count\":1,\"refcount\":0,\"elapsed_us\":3000}}\n"
+                )
+            );
+        }
     }
 
     #[test]

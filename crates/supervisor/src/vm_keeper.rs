@@ -21,12 +21,14 @@
 //! # 契約
 //! - 排他の正はロックの保持者だけ。ロックは保持役自身が取る（承認済みの文言「CLI が取り保持役が継承」からの差分。std の
 //!   `Command` は fd を継承させず、継承には `pre_exec` の unsafe が要るため。起動役の流れは `client`）。
-//! - 終了の順序は VM の停止 → socket の削除（listener の drop）→ ロックの解放。VM の停止の失敗は、この順を通した後に
+//! - 終了の順序は中継のスレッドの join → VM の停止 → socket の削除（listener の drop）→ ロックの解放。VM の停止の失敗は、この順を通した後に
 //!   構造化エラーと非 0 の終了コードで返す。
 //! - VM の起動（fork する）はスレッドを作る前。回転ログの差し込み（[`install_keeper_log`]）はスレッドを作らず、
-//!   sink の専用スレッドは起動後の最初のログで作られる。[`run`] は順が崩れていれば起動しない。
-//! - すべての待ちに期限がある。受付は単一スレッドで直列に処理するため、同一 UID の遅いクライアントは 1 要求の期限
-//!   （[`REQUEST_IO_TIMEOUT`]）まで、応答しない plugin は死活確認・中継の期限（各 10 秒）まで他を待たせうる（残余）。
+//!   sink の専用スレッドは起動後の最初のログで、中継のスレッドは bind の後に作られる。[`run`] は順が崩れていれば
+//!   起動しない。
+//! - すべての待ちに期限がある。受付は単一スレッドで直列に処理し、同一 UID の遅いクライアントは 1 要求の期限
+//!   （[`REQUEST_IO_TIMEOUT`]）まで、応答しない plugin は死活確認の期限（10 秒）まで他を待たせうる（残余）。中継は
+//!   専用スレッドが 1 件ずつ実行し、受付を待たせない（待ち行列は [`RELAY_QUEUE_CAP`]。中継の実行中は死活確認を飛ばす）。
 
 mod backend;
 pub mod client;
@@ -56,6 +58,11 @@ pub const VM_STOP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// 1 要求あたりの読み書きの期限（`RpcTimeout` の上限 10 秒以内。REPAIR-5）。
 pub const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 中継の待ち行列の長さ（実行中の 1 件を除く）。満杯なら実行せず `RESOURCE_EXHAUSTED` を返す（REPAIR-5）。
+///
+/// 1 件は中継の期限（10 秒）まで掛かりうる。起動役の待ちも 10 秒のため、深く積んでも待ちの切れた要求が増えるだけになる。
+pub const RELAY_QUEUE_CAP: usize = 4;
 
 /// 保持役の設定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +109,9 @@ pub enum VmStopOutcome {
 
 /// 保持役が VM を起動・確認・停止する操作の背後（REPAIR-3）。
 ///
-/// 本番の実装は [`PluginVm`]。試験は呼ばれた回数を記録する偽の実装を使う。
-pub trait VmLifecycle {
+/// 本番の実装は [`PluginVm`]。試験は呼ばれた回数を記録する偽の実装を使う。`Send` は中継を専用スレッドで
+/// 実行するため（呼び出しは保持役の中で直列にされる）。
+pub trait VmLifecycle: Send {
     /// VM を起動する。保持役は受付の開始前・スレッドを作る前に 1 回だけ呼ぶ（fork してよい）。
     fn start(&mut self) -> Result<(), TraitError>;
 

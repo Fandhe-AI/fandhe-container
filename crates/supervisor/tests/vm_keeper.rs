@@ -24,6 +24,10 @@
 //! - K: 起動前に stderr の sink（スレッドを作る）を使った保持役は VM を起動せず `FAILED_PRECONDITION` で終わる（#2281）
 //! - L: 中継（relay）が要求を VM へ渡し、応答とエラー（コードと文言）をそのまま返し、登録簿に触れず、ログに要求の中身を
 //!   写さない（#2281）
+//! - M: 中継の実行中も受付が status に応え、待ち行列の満杯は実行せず `RESOURCE_EXHAUSTED` を返し、実行の前に切断した
+//!   起動役の要求は実行しない（`abandoned`。#2281・#5345）
+//! - N: 中継の実行中に猶予が過ぎると、待ち行列の中継は実行せず `UNAVAILABLE` を返し、実行中の 1 件が終わってから VM を
+//!   止める（#2281）
 //!
 //! 全体の watchdog（別スレッド）が期限を超えたら `WATCHDOG EXPIRED` と終了コード 124 で失敗する。
 
@@ -53,14 +57,17 @@ mod unix {
     use fandhe_container_core::oci_runtime::exit_code_for;
     use fandhe_container_core::traits::{ContainerId, ErrorCode, TraitError};
     use fandhe_container_plugin::{
-        IdBody, RuntimeDir, RuntimeId, RuntimeRequest, RuntimeResponse, RuntimeState, StatusBody,
+        Frame, IdBody, JsonLinesPeerAuthObserver, MessageId, RpcTimeout, RuntimeDir, RuntimeId,
+        RuntimeRequest, RuntimeResponse, RuntimeState, StatusBody, UdsStream,
     };
     use fandhe_container_supervisor::stderr_sink;
     use fandhe_container_supervisor::vm_keeper::client::{KeeperClient, RelayError};
     use fandhe_container_supervisor::vm_keeper::lock::KeeperLock;
-    use fandhe_container_supervisor::vm_keeper::protocol::Reason;
+    use fandhe_container_supervisor::vm_keeper::protocol::{
+        Reason, Relay, Request, decode_relay_reply,
+    };
     use fandhe_container_supervisor::vm_keeper::{
-        KeeperConfig, VmLifecycle, VmStopOutcome, install_keeper_log, run,
+        KeeperConfig, RELAY_QUEUE_CAP, VmLifecycle, VmStopOutcome, install_keeper_log, run,
     };
 
     use super::test_root::{TestRoot, test_root_at};
@@ -139,8 +146,17 @@ mod unix {
         }
 
         /// ping は pong、`missing` の state は `NOT_FOUND`、ほかの state は固定の状態を返す。それ以外は拒否する。
+        /// `block` の state は `<印>.relaying` を作り、`<印>.release` ができるまで（上限 20 秒）返さない。
         fn relay(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, TraitError> {
             self.mark(b"relay\n")?;
+            if matches!(&request, RuntimeRequest::State(IdBody { id }) if id.as_str() == "block") {
+                File::create(self.0.with_extension("relaying"))
+                    .map_err(|_| TraitError::new(ErrorCode::Internal, "relaying mark failed"))?;
+                let until = Instant::now() + Duration::from_secs(20);
+                while !self.flag("release") && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             match request {
                 RuntimeRequest::Ping => Ok(RuntimeResponse::Pong),
                 RuntimeRequest::State(IdBody { id }) if id.as_str() == "missing" => Err(
@@ -865,6 +881,167 @@ mod unix {
         Ok(())
     }
 
+    /// 中継の要求 1 件を書いた生の接続（応答を読むまで閉じない）。
+    fn raw_relay(socket: &Path, id: u64) -> Res<UdsStream> {
+        let mut stream = UdsStream::connect(
+            socket,
+            Duration::from_secs(2),
+            &mut JsonLinesPeerAuthObserver::new(),
+        )
+        .map_err(|e| format!("connect: {e}"))?;
+        let body = Request::Relay(Relay {
+            id: MessageId::new(id),
+            request: RuntimeRequest::Ping,
+        })
+        .encode()
+        .map_err(te)?;
+        let frame = Frame::new(body).map_err(|e| format!("frame: {e}"))?;
+        let timeout = RpcTimeout::new(Duration::from_secs(2)).map_err(|e| format!("{e}"))?;
+        stream
+            .write_frame(&frame, timeout)
+            .map_err(|e| format!("write: {e}"))?;
+        Ok(stream)
+    }
+
+    fn wait_file(path: &Path, within: Duration) -> Res {
+        let until = Instant::now() + within;
+        while !path.exists() {
+            if Instant::now() >= until {
+                return Err(format!(
+                    "{} did not appear within {within:?}",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn scenario_m() -> Res {
+        let s = scratch("m");
+        let marker = s.join("marker");
+        let k = spawn_keeper(&s, &s, DEFAULT_GRACE_MS, &marker, "k")?;
+        let client = KeeperClient::new(&s).map_err(te)?;
+        wait_ready(&client, Duration::from_secs(10))?;
+        let socket = runtime_dir(&s)?.join(SOCKET_FILE);
+        let block = RuntimeId::new("block").map_err(|e| format!("{e}"))?;
+        std::thread::scope(|sc| -> Res {
+            let blocked =
+                sc.spawn(|| client.relay(&RuntimeRequest::State(IdBody { id: block.clone() })));
+            wait_file(&marker.with_extension("relaying"), Duration::from_secs(5))?;
+            // 中継の実行中も受付は止まらない（status の総予算 5 秒の内に応える）。
+            let st = client.status().map_err(te)?;
+            check(st.refcount == 0, || format!("status -> {st:?}"))?;
+            // 先頭は送ってすぐ閉じる（実行の前に去った起動役）。残りは応答を待つ。
+            drop(raw_relay(&socket, 100)?);
+            let mut waiting = Vec::new();
+            for n in 1..RELAY_QUEUE_CAP {
+                waiting.push((raw_relay(&socket, 100 + n as u64)?, 100 + n as u64));
+            }
+            let r = client.relay(&RuntimeRequest::Ping);
+            let Err(RelayError::Replied(e)) = &r else {
+                return Err(format!("relay over the queue -> {r:?}"));
+            };
+            check(
+                (e.code(), e.message())
+                    == (
+                        ErrorCode::ResourceExhausted,
+                        "vm keeper relay queue is full",
+                    ),
+                || format!("relay over the queue -> {e:?}"),
+            )?;
+            File::create(marker.with_extension("release")).map_err(|e| format!("release: {e}"))?;
+            let r = blocked
+                .join()
+                .map_err(|_| "blocked relay panicked".to_string())?;
+            check(
+                matches!(&r, Ok(RuntimeResponse::Status(b)) if b.id == block),
+                || format!("blocked relay -> {r:?}"),
+            )?;
+            let timeout = RpcTimeout::new(Duration::from_secs(5)).map_err(|e| format!("{e}"))?;
+            for (mut stream, id) in waiting {
+                let frame = stream
+                    .read_frame(timeout)
+                    .map_err(|e| format!("read: {e}"))?;
+                let r = decode_relay_reply(frame.payload(), MessageId::new(id)).map_err(te)?;
+                check(matches!(r, Ok(RuntimeResponse::Pong)), || {
+                    format!("queued {id} -> {r:?}")
+                })?;
+            }
+            Ok(())
+        })?;
+        wait_stderr(&k, Duration::from_secs(5), |t| {
+            t.contains("\"op\":\"relay\",\"kind\":\"ping\",\"result\":\"abandoned\"")
+                && t.contains("\"op\":\"relay\",\"kind\":\"ping\",\"result\":\"queue_full\"")
+        })?;
+        // 去った起動役の 1 件と満杯の 1 件は VM へ渡らない（実行は block と待っていた 3 件だけ）。
+        let marks = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
+        check(marks == "start\nrelay\nrelay\nrelay\nrelay\n", || {
+            format!("vm marker {marks:?}")
+        })?;
+        println!(
+            "vm_keeper: relays run beside the accept loop and abandoned or excess relays are not run"
+        );
+        Ok(())
+    }
+
+    fn scenario_n() -> Res {
+        let s = scratch("n");
+        let marker = s.join("marker");
+        let mut k = spawn_keeper(&s, &s, 2000, &marker, "k")?;
+        let client = KeeperClient::new(&s).map_err(te)?;
+        wait_ready(&client, Duration::from_secs(10))?;
+        let socket = runtime_dir(&s)?.join(SOCKET_FILE);
+        let block = RuntimeId::new("block").map_err(|e| format!("{e}"))?;
+        std::thread::scope(|sc| -> Res {
+            let blocked =
+                sc.spawn(|| client.relay(&RuntimeRequest::State(IdBody { id: block.clone() })));
+            wait_file(&marker.with_extension("relaying"), Duration::from_secs(5))?;
+            let mut queued = raw_relay(&socket, 200)?;
+            // 猶予が過ぎて停止の手順に入ったのを見てから、実行中の 1 件を終わらせる。
+            wait_stderr(&k, Duration::from_secs(10), |t| {
+                t.contains("vm keeper idle grace elapsed")
+            })?;
+            File::create(marker.with_extension("release")).map_err(|e| format!("release: {e}"))?;
+            let r = blocked
+                .join()
+                .map_err(|_| "blocked relay panicked".to_string())?;
+            check(
+                matches!(&r, Ok(RuntimeResponse::Status(b)) if b.id == block),
+                || format!("blocked relay -> {r:?}"),
+            )?;
+            let timeout = RpcTimeout::new(Duration::from_secs(5)).map_err(|e| format!("{e}"))?;
+            let frame = queued
+                .read_frame(timeout)
+                .map_err(|e| format!("read: {e}"))?;
+            let r = decode_relay_reply(frame.payload(), MessageId::new(200)).map_err(te)?;
+            check(
+                matches!(&r, Err(e) if (e.code(), e.message())
+                    == (ErrorCode::Unavailable, "the vm keeper is stopping")),
+                || format!("queued relay -> {r:?}"),
+            )?;
+            Ok(())
+        })?;
+        let st = wait_exit(&mut k.child, Duration::from_secs(10))?;
+        check(st.code() == Some(0), || {
+            format!("exit {st:?}, stderr {:?}", k.stderr_text())
+        })?;
+        check(
+            k.stderr_text()
+                .contains("\"op\":\"relay\",\"kind\":\"ping\",\"result\":\"stopping\""),
+            || format!("stderr {:?}", k.stderr_text()),
+        )?;
+        // 待ち行列の 1 件は VM へ渡らず、VM の停止は実行中の中継の後。
+        let marks = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
+        check(marks == "start\nrelay\nstop\n", || {
+            format!("vm marker {marks:?}")
+        })?;
+        println!(
+            "vm_keeper: stopping runs no queued relay and stops the vm after the running relay"
+        );
+        Ok(())
+    }
+
     pub(super) fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).map(String::as_str) == Some("--vm-keeper-child") {
@@ -875,7 +1052,7 @@ mod unix {
             eprintln!("WATCHDOG EXPIRED: vm_keeper did not finish within {WATCHDOG:?}");
             std::process::exit(124);
         });
-        let scenarios: [(&str, Scenario); 12] = [
+        let scenarios: [(&str, Scenario); 14] = [
             ("A", scenario_a),
             ("B", scenario_b),
             ("C", scenario_c),
@@ -888,6 +1065,8 @@ mod unix {
             ("J", scenario_j),
             ("K", scenario_k),
             ("L", scenario_l),
+            ("M", scenario_m),
+            ("N", scenario_n),
         ];
         for (name, f) in scenarios {
             if let Err(e) = f() {

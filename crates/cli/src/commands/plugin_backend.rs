@@ -31,8 +31,9 @@ use fandhe_container_core::logging::{LogEvent, LogFields, LogLine, LogValue, enc
 use fandhe_container_core::observability::OpRecorder;
 #[cfg(feature = "plugin")]
 use fandhe_container_core::plugin_backend::{
-    BackendKind, BackendOpenError, BackendOpenErrorKind, BackendOpenOptions, FrameExchange,
-    PluginContainerRuntime, open_backend_runtime, open_peer_audit_relay, probe_backend_runtime,
+    BackendKind, BackendLaunchArgs, BackendOpenError, BackendOpenErrorKind, BackendOpenOptions,
+    FrameExchange, PluginContainerRuntime, open_backend_runtime, open_peer_audit_relay,
+    probe_backend_runtime,
 };
 use fandhe_container_core::plugin_discovery::{
     DiscoveryOptions, DiscoveryReport, PathSearchPolicy, ScopedAllowlists,
@@ -525,6 +526,8 @@ fn open_through_core(global: &GlobalArgs, discovery: DiscoveryOptions) -> TraitE
             sink: &sink,
             peer_audit,
             recorder: Arc::clone(&recorder),
+            // 段階 1 の都度起動は VM を保てないため、create の前提の引数は渡さない（保持役から渡す。#2281）。
+            launch_args: BackendLaunchArgs::default(),
         },
     );
     let _ = err.flush();

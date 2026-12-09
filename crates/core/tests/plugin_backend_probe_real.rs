@@ -1,6 +1,7 @@
 //! 入口 `open_backend_runtime` から `probe_backend_runtime` の最初の `ping` が、本物の plugin プロセスとの往復で
 //! 通ることの結合試験（PLUG-11・PLUG-2・REPAIR-4・REPAIR-12・#4705）。往復の記録（`plugin.call_once`）が入口に渡した
-//! 記録器へ入ることも照合する（#4690）。
+//! 記録器へ入ることも照合する（#4690）。入口へ渡した起動引数（`BackendLaunchArgs::macos`）が plugin の argv に
+//! そのまま届くことも照合する（MAC-4・#2281）。
 //!
 //! runtime directory の基底を既定の macOS の `TMPDIR`（`/private/var/folders/xx/<22 文字>/T`。56 バイト）と同じ
 //! 長さにする。都度起動の socket `<基底>/fandhe-container/oneshot-<pid>-<seq>.sock` は、その回の seq（最初は 0）
@@ -9,8 +10,8 @@
 //!
 //! 入口は `XDG_DATA_HOME`・`PATH`・`XDG_RUNTIME_DIR` を読むため、親がこの試験バイナリ自身を環境を差し替えた子として
 //! 起動し（`set_var` を使わない）、子の `RESULT` 行を照合する。plugin は本試験バイナリの複製で、`PLUGIN_SOCKET_ENV`
-//! つきで起動されると `ping` に `pong` を返して終わる。plugin は引数なしで起動されるため libtest では動かせず、
-//! 独自 `main`（`harness = false`）にする。Linux と macOS で実行し、Windows は適用外。
+//! つきで起動されると、受けた argv をコンソールログの置き場所の `argv` へ書き、`ping` に `pong` を返して終わる。
+//! plugin は libtest の引数ではなく入口の起動引数で起動されるため libtest では動かせず、独自 `main`（`harness = false`）にする。Linux と macOS で実行し、Windows は適用外。
 
 #[cfg(not(all(feature = "plugin", any(target_os = "linux", target_os = "macos"))))]
 fn main() {
@@ -46,7 +47,7 @@ mod imp {
     use fandhe_container_core::audit_log::{AuditRecord, AuditSink};
     use fandhe_container_core::observability::{OpName, OpRecorder};
     use fandhe_container_core::plugin_backend::{
-        BACKEND_PROBE_OP_NAME, BackendKind, BackendOpenOptions, PeerAuditTarget,
+        BACKEND_PROBE_OP_NAME, BackendKind, BackendLaunchArgs, BackendOpenOptions, PeerAuditTarget,
         open_backend_runtime, probe_backend_runtime,
     };
     use fandhe_container_core::plugin_discovery::DiscoveryOptions;
@@ -60,6 +61,10 @@ mod imp {
 
     /// 入口と probe を行う子として起動されたことを示す環境変数。
     pub const CHILD_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_BACKEND_PROBE_REAL_CHILD";
+    /// 起動引数の共有ルートと置き場所を作った親ディレクトリを子へ渡す環境変数。
+    const ARGS_ROOT_ENV: &str = "FANDHE_CONTAINER_TEST_PLUGIN_BACKEND_PROBE_REAL_ARGS_ROOT";
+    /// plugin の役が受けた argv を書くファイル名（コンソールログの置き場所の直下）。
+    const ARGV_FILE: &str = "argv";
     /// 既定の macOS の `TMPDIR` の正規化した長さ（`/private/var/folders/xx/<22 文字>/T`）。
     const DEFAULT_MACOS_TMPDIR_LEN: usize = 56;
     /// plugin の接続と読み書きの期限。
@@ -79,8 +84,14 @@ mod imp {
         }
     }
 
-    /// plugin の役: 1 回の `ping` の要求に同じ id の `pong` を返して終わる（終了コード 0）。
+    /// plugin の役: argv を [`ARGV_FILE`] へ書き、1 回の `ping` の要求に同じ id の `pong` を返して終わる。
     pub fn plugin_child(sock: PathBuf) {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let dir = argv
+            .iter()
+            .find_map(|a| a.strip_prefix("--console-log-dir="))
+            .expect("console log dir argument");
+        fs::write(Path::new(dir).join(ARGV_FILE), argv.join("\n") + "\n").expect("write argv");
         let mut s = UdsStream::connect(&sock, IO_WITHIN, &mut JsonLinesPeerAuthObserver::new())
             .expect("connect");
         let t = RpcTimeout::new(IO_WITHIN).expect("timeout");
@@ -105,6 +116,9 @@ mod imp {
         let sink = CountSink(std::sync::atomic::AtomicUsize::new(0));
         let recorder = Arc::new(OpRecorder::new());
         let mut warnings = Vec::new();
+        let root = PathBuf::from(std::env::var_os(ARGS_ROOT_ENV).expect("args root"));
+        let launch_args =
+            BackendLaunchArgs::macos(&root.join("share"), &root.join("logs")).expect("launch args");
         let opened = open_backend_runtime(
             BackendKind::Macos,
             BackendOpenOptions {
@@ -113,6 +127,7 @@ mod imp {
                 sink: &sink,
                 peer_audit: PeerAuditTarget::Unavailable,
                 recorder: Arc::clone(&recorder),
+                launch_args,
             },
         );
         match opened {
@@ -203,6 +218,7 @@ mod imp {
 
     /// PLUG-11・PLUG-2・REPAIR-4・#4705: 既定の macOS の `TMPDIR` と同じ長さの runtime directory で、入口が開き
     /// 最初の `ping` が本物の plugin との往復で `pong` になる。probe と往復（`plugin.call_once`）の記録は成功 1 件ずつ。
+    /// plugin の argv は入口へ渡した 2 要素と一致する（MAC-4・#2281）。
     pub fn run() {
         let root = trusted_base().join(format!("fc-ppr-root-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -215,6 +231,8 @@ mod imp {
             root.join("xdg/fandhe-container"),
             plugins.clone(),
             root.join("bin"),
+            root.join("share"),
+            root.join("logs"),
         ] {
             mkdir(&d, 0o755);
         }
@@ -235,7 +253,8 @@ mod imp {
             .env(CHILD_ENV, "1")
             .env("XDG_DATA_HOME", root.join("xdg"))
             .env("XDG_RUNTIME_DIR", &run)
-            .env("PATH", root.join("bin"));
+            .env("PATH", root.join("bin"))
+            .env(ARGS_ROOT_ENV, &root);
         let out = crate::reap::output_within(&mut cmd, CHILD_WITHIN)
             .unwrap_or_else(|e| panic!("child: {e}"));
         assert!(
@@ -260,6 +279,11 @@ mod imp {
             ],
             "stderr={}",
             String::from_utf8_lossy(&out.stderr)
+        );
+        let r = root.to_str().expect("utf8 root");
+        assert_eq!(
+            fs::read_to_string(root.join("logs").join(ARGV_FILE)).expect("read argv"),
+            format!("--share-root={r}/share\n--console-log-dir={r}/logs\n")
         );
         println!(
             "plugin_backend_probe_real: first ping over a {DEFAULT_MACOS_TMPDIR_LEN}-byte runtime base ok"

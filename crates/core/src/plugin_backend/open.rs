@@ -10,7 +10,7 @@
 //!   含めない。信頼性検証の拒否の詳細は監査の記録（`sink`）にだけ載る
 //! - 期限は新しい数値を持たない。都度起動の既定（`PluginMode::one_shot`。spawn → 応答は `OneShotTimeout`、
 //!   終了待ち / 回収は `PLUGIN_EXIT_TIMEOUT` / `PLUGIN_REAP_TIMEOUT`）の入れ子のまま
-//! - 環境変数は追加しない（`HOME` / `TMPDIR` の要否は W13 の実機確認で反映）
+//! - 環境変数は追加しない（`HOME` / `TMPDIR` は W13 の実機確認で反映）。起動引数は呼び出し側の [`BackendLaunchArgs`]
 //!
 //! 段階 1（設計 4.4 の A）のため都度起動に固定する。spawn は往復ごとで、セッションを開いたスレッドの
 //! 寿命の契約（Linux の常駐の子）はここでは効かない。常駐の保持役は段階 2（#370）。
@@ -19,12 +19,14 @@
 //! を返す（4.9）。Linux は本番の呼び出し元を持たない（cli はホストごとにバックエンドを選び、Linux では
 //! 呼ばない）が、検証と起動の経路を PR の CI（ubuntu）で試験するため入口では拒否しない。
 
+use std::ffi::OsString;
 use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fandhe_container_plugin::{
-    PluginErrorCode, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir,
+    PLUGIN_ARGS_MAX_BYTES, PluginErrorCode, PluginLaunchSpec, PluginMode, PluginSession, RuntimeDir,
 };
 
 use super::{
@@ -37,7 +39,7 @@ use crate::plugin_discovery::{
     DiscoveryOptions, ScopedAllowlists, discover_default_with_options, write_path_warnings,
 };
 use crate::plugin_trust::{LoadedAllowlist, PluginTrustErrorKind};
-use crate::traits::ErrorCode;
+use crate::traits::{ErrorCode, TraitError};
 
 /// 入口が開くバックエンド（閉じた列挙。外部入力から plugin 名を組み立てない。将来 microvm）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,67 @@ impl BackendKind {
             Self::Macos => "macos",
         }
     }
+}
+
+/// バックエンド plugin へ渡す起動引数（検証済みの argv だけを持つ。既定は空。MAC-4・#2281）。
+///
+/// 値は `--<flag>=<値>` の 1 要素にし、値が別のフラグとして読まれない形で渡す。中身の検査（実在・所有者・
+/// symlink）は plugin 側の責務で、ここでは形と大きさだけを見る。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackendLaunchArgs(Vec<OsString>);
+
+impl BackendLaunchArgs {
+    /// plugin-macos の共有ルートとコンソールログの置き場所（[`BackendKind::Macos`] 用）。
+    ///
+    /// - 前提: どちらも UTF-8・NUL なし・絶対・`/` だけでない・`/` 区切りの `.` / `..` の要素なし
+    /// - 戻り値: `--share-root=<共有ルート>`・`--console-log-dir=<置き場所>` の 2 要素
+    /// - エラー: 形の違反・合計が `PLUGIN_ARGS_MAX_BYTES` 超は `InvalidArgument`（固定文言。パスを含めない）
+    /// - 合計の長さは argv を組む前に借用のまま確かめ、超過の入力では確保しない
+    pub fn macos(share_root: &Path, console_log_dir: &Path) -> Result<Self, TraitError> {
+        const SHARE: &str = "--share-root";
+        const LOG: &str = "--console-log-dir";
+        let share = checked_path(
+            share_root,
+            "share root must be an absolute normalized UTF-8 path",
+        )?;
+        let log = checked_path(
+            console_log_dir,
+            "console log directory must be an absolute normalized UTF-8 path",
+        )?;
+        let total = [SHARE.len(), 1, share.len(), LOG.len(), 1, log.len()]
+            .into_iter()
+            .try_fold(0usize, usize::checked_add);
+        if total.is_none_or(|t| t > PLUGIN_ARGS_MAX_BYTES) {
+            return Err(TraitError::new(
+                ErrorCode::InvalidArgument,
+                "platform backend launch arguments are too long",
+            ));
+        }
+        Ok(Self(vec![
+            OsString::from(format!("{SHARE}={share}")),
+            OsString::from(format!("{LOG}={log}")),
+        ]))
+    }
+
+    /// plugin へ渡す argv（実行ファイル名を除く）。
+    pub fn as_argv(&self) -> &[OsString] {
+        &self.0
+    }
+}
+
+/// `path` の形を確かめて借用のまま返す（確保しない）。違反は `message` の `InvalidArgument`。
+///
+/// `.` は `/` で割って見る（`Path::components` は途中の `.` を落とすため）。`\` は macOS・Linux では
+/// 名前の一部なので区切りとして扱わない（`\` を含む形の扱いは plugin 側の起動時検査に任せる）。
+fn checked_path<'a>(path: &'a Path, message: &'static str) -> Result<&'a str, TraitError> {
+    let invalid = || TraitError::new(ErrorCode::InvalidArgument, message);
+    let s = path.to_str().ok_or_else(invalid)?;
+    let dot = s.split('/').any(|c| c == "." || c == "..");
+    let root_only = s.bytes().all(|b| b == b'/');
+    if !s.starts_with('/') || root_only || s.contains('\0') || dot {
+        return Err(invalid());
+    }
+    Ok(s)
 }
 
 /// [`open_backend_runtime`] が開いたランタイム。`Box<dyn ContainerRuntime>` へ変換して使える。
@@ -71,6 +134,8 @@ pub struct BackendOpenOptions<'a> {
     pub peer_audit: PeerAuditTarget,
     /// 入口・一覧の読み込み・往復の成功 / 失敗と所要時間の記録先（REPAIR-4）。
     pub recorder: Arc<OpRecorder>,
+    /// plugin へ渡す起動引数（既定は空。往復ごとの起動に同じ argv を渡す）。
+    pub launch_args: BackendLaunchArgs,
 }
 
 /// [`open_backend_runtime`] の失敗の種別（閉じた列挙。docs/design/plugin-backend-wiring.md 4.10）。
@@ -288,7 +353,7 @@ fn open_unrecorded(
     // socket パスの長さは往復のたびに、その回の名前で plugin の `call_once_inner` が bind の前に確かめる
     // （`sun_path` 超えは `FailedPrecondition` になり probe で `LaunchFailed`）。
     let dir = RuntimeDir::from_env().map_err(|_| K::LaunchFailed)?;
-    let spec = PluginLaunchSpec::new(target, Vec::new(), dir.path().to_path_buf())
+    let spec = PluginLaunchSpec::new(target, options.launch_args.0, dir.path().to_path_buf())
         .map_err(|_| K::LaunchFailed)?;
     let mut peer_audit =
         AuditPeerAuthObserver::new(options.peer_audit, Arc::clone(&options.recorder));
@@ -438,6 +503,82 @@ mod tests {
         }
     }
 
+    /// MAC-4・#2281: plugin-macos の起動引数は `--<flag>=<値>` の 2 要素で、既定は空。
+    #[test]
+    fn mac4_2281_macos_launch_args_render_exact_argv() {
+        let args = BackendLaunchArgs::macos(Path::new("/srv/share"), Path::new("/var/log/fc"))
+            .expect("valid");
+        assert_eq!(
+            args.as_argv(),
+            [
+                OsString::from("--share-root=/srv/share"),
+                OsString::from("--console-log-dir=/var/log/fc"),
+            ]
+        );
+        assert!(BackendLaunchArgs::default().as_argv().is_empty());
+        // `\` は macOS・Linux では名前の一部で、`..` の要素として断らない。
+        let back = BackendLaunchArgs::macos(Path::new("/srv/back\\..\\up"), Path::new("/l"))
+            .expect("backslash");
+        assert_eq!(
+            back.as_argv()[0],
+            OsString::from("--share-root=/srv/back\\..\\up")
+        );
+    }
+
+    /// MAC-4・#2281: 形の違反と上限超過は固定文言の `InvalidArgument` で、入力のパスを含めない。
+    #[test]
+    fn mac4_2281_macos_launch_args_reject_bad_shapes_with_fixed_messages() {
+        let share = "share root must be an absolute normalized UTF-8 path";
+        let log = "console log directory must be an absolute normalized UTF-8 path";
+        let long = format!("/{}", "a".repeat(PLUGIN_ARGS_MAX_BYTES));
+        let cases = [
+            ("rel/SECRET", "/l", share),
+            ("/a/./SECRET", "/l", share),
+            ("/a/../SECRET", "/l", share),
+            ("/a/SECRET/..", "/l", share),
+            ("/a/SE\0CRET", "/l", share),
+            ("/s", "SECRET", log),
+            ("/s", "/SECRET/.", log),
+            ("/", "/l", share),
+            ("//", "/l", share),
+            ("/s", "///", log),
+            ("", "/l", share),
+            ("/s", "/", log),
+            (
+                "/s",
+                long.as_str(),
+                "platform backend launch arguments are too long",
+            ),
+        ];
+        for (s, l, want) in cases {
+            let e = BackendLaunchArgs::macos(Path::new(s), Path::new(l)).expect_err(s);
+            assert_eq!(
+                (e.code(), e.message()),
+                (ErrorCode::InvalidArgument, want),
+                "{s} {l}"
+            );
+        }
+        // `--share-root=/s`（15）+ `--console-log-dir=/`（19）+ 4062 = ちょうど上限の 4096 バイト。
+        let edge = format!("/{}", "a".repeat(PLUGIN_ARGS_MAX_BYTES - 34));
+        let ok = BackendLaunchArgs::macos(Path::new("/s"), Path::new(&edge)).expect("edge");
+        let total: usize = ok.as_argv().iter().map(|a| a.len()).sum();
+        assert_eq!(total, 4096);
+        // 1 バイト超過は上限超過の固定文言で断る。
+        let over = format!("{edge}a");
+        let e = BackendLaunchArgs::macos(Path::new("/s"), Path::new(&over)).expect_err("over");
+        assert_eq!(
+            e.message(),
+            "platform backend launch arguments are too long"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let bad = std::ffi::OsStr::from_bytes(b"/a/\xff");
+            let e = BackendLaunchArgs::macos(Path::new(bad), Path::new("/l")).expect_err("utf8");
+            assert_eq!(e.message(), share);
+        }
+    }
+
     /// PLUG-1: Windows とその他のホストは発見もせず `UnsupportedHost` を返し、内訳が残る（4.9）。
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
@@ -461,6 +602,7 @@ mod tests {
                 sink: &NoSink,
                 peer_audit: PeerAuditTarget::Unavailable,
                 recorder: Arc::clone(&recorder),
+                launch_args: BackendLaunchArgs::default(),
             },
         )
         .err()

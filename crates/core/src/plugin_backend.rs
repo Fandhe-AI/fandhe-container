@@ -28,7 +28,7 @@ mod peer_audit;
 mod runtime_proxy;
 
 pub use open::{
-    BACKEND_OPEN_OP_NAMES, BACKEND_PROBE_OP_NAME, BackendKind, BackendOpenError,
+    BACKEND_OPEN_OP_NAMES, BACKEND_PROBE_OP_NAME, BackendKind, BackendLaunchArgs, BackendOpenError,
     BackendOpenErrorKind, BackendOpenOptions, BackendRuntime, open_backend_runtime,
     probe_backend_runtime,
 };

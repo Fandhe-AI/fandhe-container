@@ -244,6 +244,65 @@ else
   echo "ok: repeat-legs: missing LEGS"
 fi
 
+# 部分のフラグの決定（platform-ci-part-flags.sh）の出力を検証スクリプトへ渡すと、部分名 × 変更のパスの判定の
+# どの組でも合格する（ci.yml の 2 ステップの組み合わせ。省略は pull_request に限る）
+flagger="${here}/platform-ci-part-flags.sh"
+for part in all checks cargo-test integration real-machine; do
+  for run in true false ''; do
+    if [ "${run}" = false ] && [ "${part}" = all ]; then
+      continue
+    fi
+    label="flags script: part=${part} run=${run:-(empty)}"
+    envfile="${work}/flags-${part}-${run:-empty}.env"
+    : >"${envfile}"
+    got=0
+    err="$(env -u PATHS_RUN PLATFORM_CI_PART="${part}" PATHS_RUN="${run}" PATHS_REASON=test GITHUB_ENV="${envfile}" \
+      "${flagger}" 2>&1 >/dev/null)" || got=$?
+    if [ "${got}" -ne 0 ] || [ "$(wc -l <"${envfile}" | tr -d ' ')" -ne 5 ]; then
+      echo "FAIL: ${label}: exit ${got} or not 5 lines: ${err}" >&2
+      failures=$((failures + 1))
+      continue
+    fi
+    got=0
+    # shellcheck disable=SC2046 # 書き出した KEY=VALUE の 5 行（空白を含まない）を env へ渡す
+    err="$(env -u PART_CHECKS -u PART_CARGO_TEST -u PART_INTEGRATION -u PART_REAL_MACHINE -u PLATFORM_CI_PATHS_SKIP \
+      $(cat "${envfile}") GITHUB_EVENT_NAME=pull_request PLATFORM_CI_WORKFLOW="${real_workflow}" \
+      PLATFORM_CI_PART="${part}" "${checker}" 2>&1 >/dev/null)" || got=$?
+    if [ "${got}" -ne 0 ]; then
+      echo "FAIL: ${label}: checker exit ${got}, want 0: ${err}" >&2
+      failures=$((failures + 1))
+    else
+      echo "ok: ${label}"
+    fi
+  done
+done
+# 省略のときはすべて false で PLATFORM_CI_PATHS_SKIP=true、PART_* を書かなければ検証が 2 で止まる
+want_skip="$(printf '%s\n' PART_CHECKS=false PART_CARGO_TEST=false PART_INTEGRATION=false PART_REAL_MACHINE=false \
+  PLATFORM_CI_PATHS_SKIP=true)"
+if [ "$(cat "${work}/flags-checks-false.env")" != "${want_skip}" ]; then
+  echo "FAIL: flags script: skip output: $(cat "${work}/flags-checks-false.env")" >&2
+  failures=$((failures + 1))
+else
+  echo "ok: flags script: skip output"
+fi
+got=0
+env -u PLATFORM_CI_PART GITHUB_ENV="${work}/flags-noinput.env" "${flagger}" >/dev/null 2>&1 || got=$?
+if [ "${got}" -ne 2 ]; then
+  echo "FAIL: flags script: missing PLATFORM_CI_PART: exit ${got}, want 2" >&2
+  failures=$((failures + 1))
+else
+  echo "ok: flags script: missing PLATFORM_CI_PART"
+fi
+got=0
+env -u PART_CHECKS -u PART_CARGO_TEST -u PART_INTEGRATION -u PART_REAL_MACHINE PLATFORM_CI_PART=checks \
+  PLATFORM_CI_WORKFLOW="${real_workflow}" "${checker}" >/dev/null 2>&1 || got=$?
+if [ "${got}" -ne 2 ]; then
+  echo "FAIL: checker without flags: exit ${got}, want 2" >&2
+  failures=$((failures + 1))
+else
+  echo "ok: checker without flags"
+fi
+
 # 本物のワークフローで全部の部分名が合格する
 expect 0 "real ci.yml: all" "${real_workflow}" all true true true true
 expect 0 "real ci.yml: checks" "${real_workflow}" checks true false false false

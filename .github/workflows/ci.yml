@@ -730,34 +730,16 @@ jobs:
         with:
           skip-globs: ${{ env.CI_SKIP_GLOBS }}
           always-run-globs: ${{ env.CI_ALWAYS_RUN_GLOBS }}
-      # 部分のフラグの決定。部分 all はすべて true、ほかは部分名に対応する 1 つだけ true。変更が skip-globs の
-      # パスだけ（paths の run が false）のときはすべて false にし、PLATFORM_CI_PATHS_SKIP=true を書く。
-      # 消費側は `env.PART_* == 'true'` のため、ここが書かなければどのフラグ付きステップも走らないが、
-      # 次の検証ステップがフラグの欠落を失敗にする（fail-closed）。入力は env 経由で渡す
+      # 部分のフラグの決定（scripts/platform-ci-part-flags.sh。部分 all はすべて true、ほかは部分名に対応する 1 つ
+      # だけ true、paths の run が false の省略ではすべて false）。GITHUB_ENV に書き、次の検証ステップが整合と
+      # フラグの欠落を失敗にする（fail-closed）。入力は env 経由で渡す
       - name: 部分のフラグの決定（変更のパスの判定を含む）
         shell: bash
         timeout-minutes: 2
         env:
           PATHS_RUN: ${{ steps.paths.outputs.run }}
           PATHS_REASON: ${{ steps.paths.outputs.reason }}
-        run: |
-          set -euo pipefail
-          skip=false
-          if [ "${PATHS_RUN}" = false ]; then
-            skip=true
-            echo "::notice::platform-ci: changed paths match skip-globs only (reason=${PATHS_REASON})"
-          fi
-          for pair in checks:PART_CHECKS cargo-test:PART_CARGO_TEST \
-            integration:PART_INTEGRATION real-machine:PART_REAL_MACHINE; do
-            value=false
-            if [ "${skip}" = false ]; then
-              case "${PLATFORM_CI_PART}" in
-                all | "${pair%%:*}") value=true ;;
-              esac
-            fi
-            echo "${pair#*:}=${value}" >>"${GITHUB_ENV}"
-          done
-          echo "PLATFORM_CI_PATHS_SKIP=${skip}" >>"${GITHUB_ENV}"
+        run: bash scripts/platform-ci-part-flags.sh
       # 部分（matrix の part）の指定の検証（ci.md「x86_64 の ubuntu の leg の分割」・REPAIR-7）。未知の部分名・
       # フラグの食い違い（all で全部 true、ほかはちょうど 1 つ true でない）・ワークフローが参照する未知の
       # env.PART_*・どのステップも参照しないフラグ・matrix の未知の部分名を失敗にし、部分の指定の誤りで

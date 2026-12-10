@@ -11,8 +11,11 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, ReadBuf};
 
+use tonic::Code;
+
 use super::exec::{ExecLaunch, ExecStreamLauncher};
-use crate::error::CriError;
+use crate::error::{CriError, CriErrorCode};
+use crate::instrument::{CriOpKind, CriOpRecorder, CriOpSample};
 
 /// stdout・stderr それぞれの収集の上限（2 MiB − 4 KiB）。
 ///
@@ -244,6 +247,39 @@ pub async fn run_exec_sync(
         truncated: out_truncated || err_truncated,
         drain_timed_out,
     })
+}
+
+/// [`run_exec_sync`] の結果のうち別の行で数える事象を記録する（CRI-6・REPAIR-4）。
+///
+/// - コマンドの期限切れ（文 [`MSG_EXEC_SYNC_TIMED_OUT`]）: `cri.exec_sync.timeout` を `DEADLINE_EXCEEDED` で 1 件
+/// - 切り詰め・流し切りの期限切れ: 応答は `OK` なので、それぞれの行を `OK` で 1 件
+/// - 出力・argv・ID は渡さない。RPC 全体の成否（`cri.exec_sync`）は呼び出し元の `CriOpTimer` が記録する
+pub fn record_exec_sync_events(
+    recorder: &dyn CriOpRecorder,
+    result: &Result<ExecSyncOutput, CriError>,
+    latency: Duration,
+) {
+    let events = match result {
+        Err(e) => [(
+            e.code() == CriErrorCode::Timeout && e.message() == MSG_EXEC_SYNC_TIMED_OUT,
+            CriOpKind::ExecSyncTimeout,
+            Code::DeadlineExceeded,
+        )]
+        .to_vec(),
+        Ok(out) => vec![
+            (out.truncated, CriOpKind::ExecSyncOutputTruncated, Code::Ok),
+            (
+                out.drain_timed_out,
+                CriOpKind::ExecSyncDrainTimeout,
+                Code::Ok,
+            ),
+        ],
+    };
+    for (hit, kind, code) in events {
+        if hit {
+            recorder.record_cri_op(&CriOpSample::new(kind, code, latency));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -693,5 +729,59 @@ mod tests {
             }
             Pin::new(&mut self.inner).poll_read(cx, buf)
         }
+    }
+
+    /// 偽の起動役で 1 回動かし、別の行で数えた事象を (操作名, コード) で返す。
+    async fn recorded_events(
+        launcher: &dyn ExecStreamLauncher,
+        deadlines: ExecSyncDeadlines,
+    ) -> Vec<(&'static str, Code)> {
+        let rec = crate::instrument::testing::Collect::default();
+        let result = run_exec_sync(launcher, launch_req(), deadlines).await;
+        record_exec_sync_events(&rec, &result, Duration::from_millis(1));
+        rec.outcomes()
+            .into_iter()
+            .map(|(kind, _, code)| (kind.as_str(), code))
+            .collect()
+    }
+
+    fn short(command_ms: u64, drain_ms: u64) -> ExecSyncDeadlines {
+        ExecSyncDeadlines {
+            launch: Duration::from_secs(5),
+            command: Duration::from_millis(command_ms),
+            drain: Duration::from_millis(drain_ms),
+        }
+    }
+
+    /// CRI-6・REPAIR-4・#5362: コマンドの期限切れ・切り詰め・流し切りの期限切れは、それぞれの行だけが 1 増える。
+    #[tokio::test]
+    async fn repair4_5362_exec_sync_events_are_separate_rows() {
+        let hung = one_shot(Script::new(vec![]), Box::pin(std::future::pending()));
+        assert_eq!(
+            recorded_events(&hung, short(20, 1000)).await,
+            vec![("cri.exec_sync.timeout", Code::DeadlineExceeded)]
+        );
+        assert_eq!(
+            recorded_events(&StderrFloodLauncher, short(10_000, 1000)).await,
+            vec![("cri.exec_sync.output_truncated", Code::Ok)]
+        );
+        let mut open = Script::new(vec![b"x".to_vec()]);
+        open.pending_until = Some(Arc::new(AtomicBool::new(false)));
+        let lingering = one_shot(open, Box::pin(async { Ok(0) }));
+        assert_eq!(
+            recorded_events(&lingering, short(10_000, 20)).await,
+            vec![("cri.exec_sync.drain_timeout", Code::Ok)]
+        );
+        // 対照: 普通に終われば何も数えない。起動の期限切れ・他のエラーも timeout に数えない。
+        let plain = one_shot(Script::new(vec![b"ok".to_vec()]), Box::pin(async { Ok(0) }));
+        assert_eq!(recorded_events(&plain, short(10_000, 1000)).await, vec![]);
+        let rec = crate::instrument::testing::Collect::default();
+        for e in [
+            CriError::timeout(MSG_EXEC_SYNC_LAUNCH_TIMED_OUT),
+            CriError::internal(MSG_EXEC_SYNC_TIMED_OUT),
+        ] {
+            record_exec_sync_events(&rec, &Err(e), Duration::from_millis(1));
+        }
+        assert!(rec.outcomes().is_empty());
     }
 }

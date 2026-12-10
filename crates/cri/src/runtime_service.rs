@@ -71,7 +71,8 @@ use crate::runtime::v1::{
 };
 use crate::streaming::exec::{ExecLaunch, ExecStreamLauncher, MSG_EXEC_INSTANCE_NOT_CREATED_ONE};
 use crate::streaming::exec_sync::{
-    ExecSyncDeadlines, MAX_EXEC_SYNC_SESSIONS, normalize_exec_sync_timeout, run_exec_sync,
+    ExecSyncDeadlines, MAX_EXEC_SYNC_SESSIONS, normalize_exec_sync_timeout,
+    record_exec_sync_events, run_exec_sync,
 };
 use crate::streaming::port_forward::PortForwardNetwork;
 use crate::streaming::{
@@ -4533,7 +4534,7 @@ impl CriRuntimeService {
     /// `FAILED_PRECONDITION` → 同時数の枠 → create 時と現在のインスタンスの照合（#4322・#4286）→ 起動。
     /// 枠は実行層への状態照会の前に取り、照会の処理スレッドが実際に終わるまで持つ（照会が止まっても
     /// スレッドは枠の数で有界。REPAIR-5）。エラー文は固定で argv・ID・出力を含めない。
-    /// 計装は #5362 で足す。Linux の結線（#5363）は #5362 の後。
+    /// 期限切れ・切り詰め・流し切りの期限切れは別の行で数える（[`record_exec_sync_events`]。REPAIR-4）。
     async fn exec_sync_impl(
         &self,
         req: v1::ExecSyncRequest,
@@ -4571,12 +4572,15 @@ impl CriRuntimeService {
             stderr: true,
             instance,
         };
-        let out = run_exec_sync(
+        let started = std::time::Instant::now();
+        let result = run_exec_sync(
             binding.launcher.as_ref(),
             launch,
             ExecSyncDeadlines::new(command),
         )
-        .await?;
+        .await;
+        record_exec_sync_events(self.recorder.as_ref(), &result, started.elapsed());
+        let out = result?;
         drop(slot);
         Ok(v1::ExecSyncResponse {
             stdout: out.stdout,
@@ -5372,15 +5376,18 @@ impl RuntimeService for CriRuntimeService {
         result.map(Response::new)
     }
     /// コンテナの中でコマンドを終わりまで動かし、出力と終了コードを返す（`with_exec_sync` 注入時のみ。
-    /// 未注入は `UNIMPLEMENTED`。CRI-2・CRI-6）。成否・件数・遅延の計装（REPAIR-4）は #5362 で足す。
+    /// 未注入は `UNIMPLEMENTED`。CRI-2・CRI-6）。入口から応答の確定までを `cri.exec_sync` で数える（REPAIR-4）。
     async fn exec_sync(
         &self,
         request: Request<v1::ExecSyncRequest>,
     ) -> Result<Response<v1::ExecSyncResponse>, Status> {
-        self.exec_sync_impl(request.into_inner())
+        let timer = CriOpTimer::start(self.recorder.as_ref(), CriOpKind::ExecSync);
+        let result = self
+            .exec_sync_impl(request.into_inner())
             .await
-            .map(Response::new)
-            .map_err(Status::from)
+            .map_err(Status::from);
+        timer.finish_with(&result);
+        result.map(Response::new)
     }
     /// ストリーミング URL を返す（`with_streaming` 注入時の結線済みの種別のみ。未注入・未結線は `UNIMPLEMENTED`。CRI-6・TASK-63.1・#3753）。
     async fn exec(
@@ -8056,6 +8063,28 @@ mod tests {
             assert!(!e.message().contains(&unknown) && !e.message().contains(&created));
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// CRI-6・REPAIR-4・#5362: RPC の入口から結果の確定までを `cri.exec_sync` で 1 件数え、ID を含めない。
+    #[tokio::test]
+    async fn repair4_5362_exec_sync_rpc_is_recorded() {
+        let collect = Arc::new(Collect::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let svc = CriRuntimeService::with_recorder(collect.clone())
+            .with_exec_sync(Arc::new(PendingLauncher(Arc::clone(&calls))), false);
+        let st = svc
+            .exec_sync(Request::new(exec_sync_req(
+                &"f".repeat(64),
+                &["/bin/true"],
+                0,
+            )))
+            .await
+            .expect_err("err");
+        assert_eq!(st.code(), Code::NotFound);
+        assert_eq!(
+            collect.outcomes(),
+            vec![(CriOpKind::ExecSync, CriOpOutcome::Failure, Code::NotFound)]
+        );
     }
 
     /// CRI-6・REPAIR-5・#5361: 同時に 16 件まで起動し、17 件目は起動役を呼ばずに `RESOURCE_EXHAUSTED`。

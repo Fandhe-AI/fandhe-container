@@ -47,7 +47,7 @@
 //! # 上限の値と `--until`（決定（12-10、窓口の判断）。#2605）
 //! - [`MAX_TAIL_RECORDS`]・[`MAX_FOLLOW_DURATION`] は今の値で確定。理由は各定数の doc。
 //! - 利用者向けの `--until` は v0.1 では足さない。Docker の `--until` はメッセージの時刻で絞る機能だが、本ログの
-//!   レコードは時刻を持たない。追従に期限を付けたい利用者は `timeout 10m fandhe-container logs -f c1` を使う。
+//!   レコードは時刻を持たない。追従に期限を付けたい利用者は `timeout 10m fandhe-container logs --follow c1` を使う。
 //!   期限到達は残りを出し切って終了コード 0 で、停止による終わりと終了コードでは区別できない（追跡は別 issue）。
 
 use std::io::Write;

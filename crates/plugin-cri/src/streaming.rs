@@ -56,6 +56,7 @@ pub use pod_dialer::{
 
 use fandhe_container_cri::error::CriErrorCode;
 use fandhe_container_cri::instrument::CriOpRecorder;
+use fandhe_container_cri::runtime_service::CriRuntimeService;
 use fandhe_container_cri::streaming::attach::{AttachBackend, AttachHandler};
 use fandhe_container_cri::streaming::exec::{
     ExecStreamConfig, ExecStreamHandler, ExecStreamLauncher,
@@ -159,8 +160,28 @@ impl ProductionPortForward {
     }
 }
 
+/// 本番の起動役が名前の `argv[0]` を受けるか（helper が setns 後にコンテナの `PATH` で探す。CRI-6・SUP-6）。
+/// Exec の handler と ExecSync（[`with_production_exec_sync`]）で同じ値を使い、規則を揃える。
+pub const PRODUCTION_EXEC_ACCEPTS_RELATIVE_COMMAND: bool = true;
+
+/// `ExecSync` を Exec と同じ起動役・同じ `argv[0]` の規則で結線する（CRI-2・CRI-6）。
+///
+/// `exec` が `None`（非 Linux。起動役が無い）なら注入せず、`ExecSync` は `UNIMPLEMENTED` のまま。
+/// 期限の上限は [`fandhe_container_cri::streaming::exec_sync`] の定数で、`PLUGIN_REQUEST_TIMEOUT` より短いこと
+/// （REPAIR-5）は adapter の試験が照合する。
+pub fn with_production_exec_sync(
+    svc: CriRuntimeService,
+    exec: Option<Arc<dyn ExecStreamLauncher>>,
+) -> CriRuntimeService {
+    match exec {
+        Some(launcher) => svc.with_exec_sync(launcher, PRODUCTION_EXEC_ACCEPTS_RELATIVE_COMMAND),
+        None => svc,
+    }
+}
+
 /// 本番の `StreamDispatcher`。Attach（Linux は対話可能な完全版、非 Linux は読み取り専用）・PortForward（NODE ネットワークの pod と、
-/// 保持役がある Linux 構成の POD ネットワーク）・Exec（`exec` が `Some` のとき。stdin・stdout・stderr と tty、絶対パスの `argv[0]` のみ）を結線する。
+/// 保持役がある Linux 構成の POD ネットワーク）・Exec（`exec` が `Some` のとき。stdin・stdout・stderr と tty。`argv[0]` の規則は
+/// [`PRODUCTION_EXEC_ACCEPTS_RELATIVE_COMMAND`]）を結線する。
 ///
 /// 期限は本番の設定（[`production_streaming_config`]）の
 /// `session_limits()`。ハンドラの構築失敗（設定検証。既定では起きない）は `Internal` の固定文言に写す。
@@ -193,10 +214,13 @@ pub fn production_stream_dispatcher(
             limits: production_streaming_config().session_limits(),
             ..ExecStreamConfig::default()
         };
-        let exec_handler = ExecStreamHandler::new(launcher, config)
+        let mut exec_handler = ExecStreamHandler::new(launcher, config)
             .map_err(|_| PluginError::new(PluginErrorCode::Internal, MSG_STREAMING_START_FAILED))?
             // 本番の記録先を注入する（既定の Noop だと統計出力に届かない。REPAIR-4）。
             .with_recorder(recorder);
+        if !PRODUCTION_EXEC_ACCEPTS_RELATIVE_COMMAND {
+            exec_handler = exec_handler.absolute_command_only();
+        }
         dispatcher = dispatcher.with_exec(Arc::new(exec_handler));
     }
     Ok(dispatcher)
@@ -1514,10 +1538,8 @@ mod tests {
     }
 
     /// 何も起動しない偽の起動役（結線の試験用。RPC の検証だけを見る）。
-    #[cfg(target_os = "linux")]
     struct NeverLauncher;
 
-    #[cfg(target_os = "linux")]
     impl ExecStreamLauncher for NeverLauncher {
         fn launch(
             &self,
@@ -1538,6 +1560,40 @@ mod tests {
                     "never launches",
                 ))
             })
+        }
+    }
+
+    fn exec_sync_req(cmd: &str) -> cri::ExecSyncRequest {
+        cri::ExecSyncRequest {
+            container_id: "no-such-container".to_string(),
+            cmd: vec![cmd.to_string()],
+            timeout: 1,
+        }
+    }
+
+    /// CRI-2・REPAIR-5・#5363: 起動役が無い構成（非 Linux の本番）は `ExecSync` を注入せず `UNIMPLEMENTED`。
+    #[tokio::test]
+    async fn cri2_5363_exec_sync_without_launcher_is_unimplemented() {
+        let svc = with_production_exec_sync(CriRuntimeService::new(), None);
+        let e = svc
+            .exec_sync(Request::new(exec_sync_req("/bin/true")))
+            .await
+            .expect_err("not wired");
+        assert_eq!(e.code(), Code::Unimplemented);
+    }
+
+    /// CRI-2・REPAIR-5・#5363: 起動役がある構成（Linux の本番）は `ExecSync` を結線し、名前の `argv[0]` も
+    /// Exec と同じく受けて記録の照合（不在は `NOT_FOUND`）まで進む。
+    #[tokio::test]
+    async fn cri2_5363_exec_sync_with_launcher_is_wired() {
+        let launcher: Arc<dyn ExecStreamLauncher> = Arc::new(NeverLauncher);
+        let svc = with_production_exec_sync(CriRuntimeService::new(), Some(launcher));
+        for cmd in ["/bin/true", "true"] {
+            let e = svc
+                .exec_sync(Request::new(exec_sync_req(cmd)))
+                .await
+                .expect_err("missing container");
+            assert_eq!(e.code(), Code::NotFound, "cmd={cmd}");
         }
     }
 

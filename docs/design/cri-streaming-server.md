@@ -15,7 +15,7 @@ CRI の `Exec`・`Attach`・`PortForward` は、RPC 自体ではデータを流�
 | Attach の SPDY/3.1・remotecommand・Upgrade 後のセッション | 実装済み（fake backend での結合試験）。本番の backend は読み取り専用〔`LogFollowAttachBackend`。回転ログの follow〕で結線済み。非 Linux ではこの読み取り専用が本番で、stdin・tty は RPC 時と接続時に `INVALID_ARGUMENT`。Linux の本番は完全版（#4077・#4078）。backend が無ければ Attach は結線済みと答えず、RPC は `UNIMPLEMENTED`） | #681（TASK-63.3）・#3763 |
 | PortForward | `PortForwardHandler` は実装済み。NODE の dialer で結線済み。POD は `PodNetnsDialer`（#4484。保持役の fd と `netns-dial` helper）で、Linux・非 root で保持役（`ProductionPodHolder`）を注入した構成だけ結線済み（#4486）。それ以外の構成（rootful・注入なし・非 Linux）は RPC 時に `UNIMPLEMENTED`、`CONTAINER`・`TARGET`・未知の network も RPC 時に `UNIMPLEMENTED`（別の固定文。#4485）、`POD` で保持役の記録が無ければ `FAILED_PRECONDITION`。実機は `netns_dial_userns`（#4480・#4481）と `production_binary_exec_real` の段 F（#4487）で照合済み（platform-ci の ubuntu）。実 crictl・kubectl での確認は人間担当（#3730） | #682（TASK-63.4）・#3755・#3766（#4477〜#4487） |
 | plugin-cri からのサーバー起動と `with_streaming` での注入 | 実装済み（loopback で起動し `StreamDispatcher` で注入。結線済みは PortForward〔NODE と、Linux・非 root で保持役を注入した構成の POD。#3755・#4486〕・Attach〔読み取り専用。#3763〕・Exec〔Linux のみ。#3761〕。非 Linux の Exec は「not wired」の `UNIMPLEMENTED`） | #3754 |
-| `ExecSync`（単項 RPC。Exec の helper を再利用） | RPC の入口は実装済み（`with_exec_sync` で起動役を注入したときだけ。未注入は `UNIMPLEMENTED`。#5361）。計装も実装済み（#5362）。plugin-cri の Linux の結線は #5363。下の「ExecSync（#4137）」 | #4137・#5360〜#5364 |
+| `ExecSync`（単項 RPC。Exec の helper を再利用） | RPC の入口は実装済み（`with_exec_sync` で起動役を注入したときだけ。未注入は `UNIMPLEMENTED`。#5361）。計装も実装済み（#5362）。plugin-cri の Linux で結線済み（`with_production_exec_sync`。非 Linux は `UNIMPLEMENTED`。#5363）。下の「ExecSync（#4137）」 | #4137・#5360〜#5364 |
 | 本番 backend（Exec の helper・Attach・PortForward の dialer） | PortForward の NODE の dialer は実装済み（#3755）。Exec の stream-exec helper は実装済み（#3760）、plugin-cri 側の本番 launcher と結線も実装済み（#3761。tty も #4417 で結線済み）。Attach は段階 1（読み取り専用）が実装済み（#3763）で、完全版も Linux で実装済み（#4077・#4078）で、実機前提試験 `production_binary_attach_real` も済み（#4079。往復・EOF・resize を照合。platform-ci の ubuntu）。POD の PortForward も実装済み（#3766 の子 issue #4477〜#4487。Linux・非 root で保持役を注入した構成だけ結線）。設計は「本番 backend の設計」の節 | #3753〜#3766 |
 
 ## バインドの方針
@@ -627,7 +627,7 @@ sys に新しい unsafe を足す子（#4478・#4479・#4483）は、PR 本文�
 | `StreamingServer` の SIGTERM での停止 | 受信の検知（100 ms 周期）で待ち受けを閉じる（待ちなし。#3754）。受け付け済みのセッションはシグナルから 5 秒（`STREAMING_DRAIN_WAIT`）ドレインし、期限で exec を止めて 1 秒（`STREAMING_CLOSE_WAIT`）待ち、残りを強制クローズする。gRPC の猶予 10 秒以内に収まり、streaming は全体の上限を延ばさない（全体は #4340 で op-stats の最後の書き出し 1 秒が別に足されて 14.7 秒）（#4164。暫定値のまま承認。#4116 の項目 9・2026-11-12） |
 | helper の fd 2 の読み手（#4171） | 読み取りの刻み 100 ms / 停止後の drain 50 ms / 終了時の待ち 500 ms / 絶対期限 25 秒 + 3600 秒 + 30 秒 |
 | 要求元の切断の検知（helper の serve の刻み）/ 検知から helper の終了まで | 20 ms / 合否値 2 秒（通知処理のない通常ケース。遅延・回収失敗ケースは検知最大 5 秒・回収込み 約 15 秒。期限と `hold_grace` は不変）。#4165。実装済み（#4166）。実機前提試験は `stream_exec_real` の `requester_killed` と `production_binary_exec_real` の段 4（#4167） |
-| `ExecSync`（#4137。RPC の入口は実装済み・結線は #5363） | 起動 30 秒（`launch_timeout`）/ コマンド `timeout` 秒（0 と 541 以上は 540 秒。`Started` から）/ 終了後の流し切り 5 秒。起動前の状態読み取り 1 秒を足して合計 576 秒で `PLUGIN_REQUEST_TIMEOUT` 600 秒の内側（下の「ExecSync（#4137）」） |
+| `ExecSync`（#4137。plugin-cri の Linux で結線済み・#5363） | 起動 30 秒（`launch_timeout`）/ コマンド `timeout` 秒（0 と 541 以上は 540 秒。`Started` から）/ 終了後の流し切り 5 秒。起動前の状態読み取り 1 秒を足して合計 576 秒で `PLUGIN_REQUEST_TIMEOUT` 600 秒の内側（不等式は plugin-cri の adapter の試験が照合。下の「ExecSync（#4137）」） |
 
 ### 実装単位と兄弟 issue の対応
 

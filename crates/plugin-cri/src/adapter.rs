@@ -96,8 +96,8 @@ type ExtractResolver =
 /// # bundle 供給と在庫（REPAIR-3）
 /// 本番は `production_bundle_provider`（unix のみ）。`ImageService` は同じ UDS・同じ在庫でサーブし（`image_service`）、在庫は
 /// `production()`（unix）では永続の `PersistentImageStore`、注入と非 unix は `InMemoryImageStore`（プロセス内だけ）。
-/// 展開の所有者・特殊ビットは `extract_options_for` が start と同じ権限モデルの解決から選ぶ。未実装: `RemoveImage` の blob・rootfs
-/// の回収は #471 系、oci の在庫との突き合わせは #4264、PullImage の取り消しの窓は #4178。pull・展開・回収の計装は oci 専用の
+/// 展開の所有者・特殊ビットは `extract_options_for` が start と同じ権限モデルの解決から選ぶ。参照の無い rootfs は `RemoveImage` の後と
+/// 起動時に回収する（`crate::rootfs_reclaim`。unix のみ）。未実装: blob の回収は #471 系、oci の在庫との突き合わせは #4264、取り消しの窓は #4178。pull・展開・回収の計装は oci 専用の
 /// `OpRecorder`（[`CriPluginBackends::oci_op_recorder`]）へ記録する（REPAIR-4）。[`UnimplementedBundleProvider`] は試験と非 unix 用に残す。
 /// 状態ルートは既定（`StateRoot::resolve(None)`）に固定し、外部入力から受けない。
 #[derive(Clone)]
@@ -291,6 +291,7 @@ impl CriPluginBackends {
                 &state_root,
                 Some(backends.oci_adapter()),
                 Some(Arc::clone(&backends.state)),
+                Some(Arc::clone(&backends.extract_options)),
             )
             .map_err(|_| {
                 TraitError::new(
@@ -320,7 +321,7 @@ impl CriPluginBackends {
     }
 
     /// 展開設定の権限モデルの解決器を差し替える（試験専用 feature `pod-holder-test-support`。SEC-5・OCI-1・#2792）。
-    /// キャッシュは作り直す。
+    /// 解決済みのキャッシュだけ作り直す（未解決なら在庫の回収と共有する枠をそのまま使う）。
     #[cfg(all(unix, any(test, feature = "pod-holder-test-support")))]
     #[must_use]
     pub fn with_extract_identity_resolver(
@@ -331,7 +332,9 @@ impl CriPluginBackends {
         + 'static,
     ) -> Self {
         self.extract_resolver = Arc::new(resolver);
-        self.extract_options = Arc::new(std::sync::OnceLock::new());
+        if self.extract_options.get().is_some() {
+            self.extract_options = Arc::new(std::sync::OnceLock::new());
+        }
         self
     }
 
@@ -503,6 +506,42 @@ impl CriPluginBackends {
             move || recover_stale_image_pulls_in(&images_root, &recorder, oci),
             budget,
         )
+    }
+
+    /// 起動時に 1 回、参照の無い展開済み rootfs を別スレッドで回収する（受付を待たせない。OCI-7・SEC-5・#5395）。
+    ///
+    /// `prepare_extract_options` の後に呼ぶ。展開設定が未確定・注入で組んだときは何もしない。結果と失敗はログだけで、
+    /// 残りは次の回収が拾う（[`crate::rootfs_reclaim`]）。
+    #[cfg(unix)]
+    pub fn spawn_startup_rootfs_reclaim(&self) {
+        let (Some(root), Some(options)) = (&self.state_root, self.extract_options.get().cloned())
+        else {
+            return;
+        };
+        let images_root = root.join(CRI_IMAGE_STORE_SUBDIR);
+        let oci = self.oci_adapter();
+        let spawned = std::thread::Builder::new()
+            .name("rootfs-reclaim".to_owned())
+            .spawn(move || {
+                let r = fandhe_container_oci::image_management::ImageStore::open(&images_root)
+                    .map(|store| store.with_recorder(oci))
+                    .and_then(|store| {
+                        crate::rootfs_reclaim::reclaim_unused_rootfs(
+                            &store,
+                            &options,
+                            crate::rootfs_reclaim::STARTUP_RECLAIM_BUDGET,
+                        )
+                    });
+                if let Some(line) = crate::rootfs_reclaim::outcome_line("startup", &r) {
+                    let _ = crate::telemetry::stderr_sink().submit(line);
+                }
+            });
+        if spawned.is_err() {
+            let _ = crate::telemetry::stderr_sink().submit(
+                r#"{"level":"warn","event":"rootfs_reclaim","trigger":"startup","error":"SPAWN_FAILED"}"#
+                    .to_owned(),
+            );
+        }
     }
 
     /// `ImageService` と bundle 供給が共有する在庫。
@@ -1245,7 +1284,7 @@ impl AuditSink for ObservedCreateAudit {
 /// `pull` は oci 専用の記録器で、`PullImage` の失敗に付いたレジストリの HTTP 状態の区分
 /// （`RegistryHttpClass`）を `cri.pull_image.registry_http.<区分>` の失敗として受ける（REPAIR-4・CRI-3）。
 /// CRI 記録器の `MAX_TRACKED_OPS` を区分の 8 種で圧迫しないため分ける。pull 用記録器の名前数は
-/// oci 22 種 + 区分 8 種 = 30 種で上限（64）に収まる。CRI 記録器・ライフサイクル記録器の最悪数
+/// oci 23 種 + 区分 8 種 = 31 種で上限（64）に収まる。CRI 記録器・ライフサイクル記録器の最悪数
 /// （48 種・53 種）は試験 `repair4_4380_*` が固定する。
 /// `cri.pull_image`（共有）の失敗 1 件と区分側の 1 件は同じ失敗を別の切り口で数えたもの（二重計上）。
 /// 生の HTTP 状態・URL・資格情報は記録しない。
@@ -1351,7 +1390,7 @@ impl fandhe_container_net::instrument::NetOpRecorder for CoreNetRecorder {
     }
 }
 
-/// oci の計測結果を oci 専用の `OpRecorder` へ流す橋渡し（操作名は `OciOpKind::as_str` と同じ固定 22 種。REPAIR-4・OCI-1・#2900）。
+/// oci の計測結果を oci 専用の `OpRecorder` へ流す橋渡し（操作名は `OciOpKind::as_str` と同じ固定 23 種。REPAIR-4・OCI-1・#2900）。
 ///
 /// 呼び出し元は `CriPluginBackends` の pull（`OciImagePuller`・`OciRegistryClient`）・展開（`ImageRootfsSource`）・
 /// 起動時の回収（`recover_stale_image_pulls_in`）。`OciOpKind` は `#[non_exhaustive]` のため未知の種別は記録しない
@@ -1367,7 +1406,7 @@ impl fmt::Debug for CoreOciRecorder {
     }
 }
 
-/// `OciOpKind` から操作名への写像（22 種。未知の種別は `None`）。
+/// `OciOpKind` から操作名への写像（23 種。未知の種別は `None`）。
 #[cfg(unix)]
 fn oci_op_name(kind: OciOpKind) -> Option<&'static str> {
     Some(match kind {
@@ -1393,6 +1432,7 @@ fn oci_op_name(kind: OciOpKind) -> Option<&'static str> {
         OciOpKind::TagImage => "oci.image.tag",
         OciOpKind::RecoverPendingDeletion => "oci.image.gc_recover",
         OciOpKind::RecoverStalePulls => "oci.pull.gc_recover",
+        OciOpKind::ReclaimRootfs => "oci.rootfs.reclaim",
         _ => return None,
     })
 }
@@ -2503,12 +2543,14 @@ fn prepare_private_dir(state_root: &std::path::Path, rel: &str) -> Result<PathBu
 ///
 /// root が不信・排他が取れない場合は `Err`（起動を止める）。記録ファイルだけが壊れているときは `Ok` で、
 /// 在庫の操作が `Internal` を返す（詳細は `crate::image_inventory`）。`state` を渡すと `RemoveImage` の拒否時に
-/// 残った参照を照合する（`PersistentImageStore::with_ref_reconcile`）。
+/// 残った参照を照合する（`PersistentImageStore::with_ref_reconcile`）。`reclaim` を渡すと記録を外した後に参照の無い
+/// 展開済み rootfs を回収する（`PersistentImageStore::with_rootfs_reclaim`。#5395）。
 #[cfg(unix)]
 pub fn production_image_store_in(
     state_root: &std::path::Path,
     recorder: Option<Arc<dyn OciOpRecorder>>,
     state: Option<Arc<dyn StateStore>>,
+    reclaim: Option<Arc<std::sync::OnceLock<fandhe_container_oci::layer::extract::ExtractOptions>>>,
 ) -> Result<Arc<crate::image_inventory::PersistentImageStore>, CriError> {
     let root = prepare_private_dir(state_root, CRI_IMAGE_STORE_SUBDIR)
         .map_err(|_| CriError::failed_precondition("failed to prepare the image store"))?;
@@ -2518,8 +2560,12 @@ pub fn production_image_store_in(
         }
         None => crate::image_inventory::PersistentImageStore::open(&root),
     }?;
-    Ok(Arc::new(match state {
+    let store = match state {
         Some(state) => store.with_ref_reconcile(state),
+        None => store,
+    };
+    Ok(Arc::new(match reclaim {
+        Some(options) => store.with_rootfs_reclaim(options),
         None => store,
     }))
 }
@@ -2581,7 +2627,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let state = crate::test_root::test_root("fcpc-imgstore", "t");
-        let store = production_image_store_in(&state, None, None).expect("open");
+        let store = production_image_store_in(&state, None, None, None).expect("open");
         let images = state.join(".cri").join("images");
         let mode = std::fs::symlink_metadata(&images)
             .expect("meta")
@@ -2600,14 +2646,14 @@ mod tests {
             )
             .expect("upsert");
         drop(store);
-        let again = production_image_store_in(&state, None, None).expect("reopen");
+        let again = production_image_store_in(&state, None, None, None).expect("reopen");
         let listed = again.list().expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id(), "sha256:aaa");
         drop(again);
 
         std::fs::set_permissions(&images, std::fs::Permissions::from_mode(0o770)).expect("chmod");
-        let err = production_image_store_in(&state, None, None).expect_err("must reject");
+        let err = production_image_store_in(&state, None, None, None).expect_err("must reject");
         assert_eq!(err.message(), "failed to prepare the image store");
     }
 
@@ -3601,9 +3647,9 @@ mod tests {
         assert_eq!(shared.dropped_records(), 0);
     }
 
-    /// 22 種すべての `OciOpKind` の名前（REPAIR-4・OCI-1・#2900 の写像の固定用）。
+    /// 23 種すべての `OciOpKind` の名前（REPAIR-4・OCI-1・#2900 の写像の固定用）。
     #[cfg(unix)]
-    fn all_oci_kinds() -> [(OciOpKind, &'static str); 22] {
+    fn all_oci_kinds() -> [(OciOpKind, &'static str); 23] {
         [
             (OciOpKind::AuthenticateAnonymous, "oci.auth.anonymous"),
             (OciOpKind::AuthenticateBasic, "oci.auth.basic"),
@@ -3627,6 +3673,7 @@ mod tests {
             (OciOpKind::TagImage, "oci.image.tag"),
             (OciOpKind::RecoverPendingDeletion, "oci.image.gc_recover"),
             (OciOpKind::RecoverStalePulls, "oci.pull.gc_recover"),
+            (OciOpKind::ReclaimRootfs, "oci.rootfs.reclaim"),
         ]
     }
 
@@ -3662,7 +3709,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// REPAIR-4・OCI-1: 写像の名前は 22 種で重複なく、`as_str` と一致し、`OpName` として有効で、記録器の枠に収まる。
+    /// REPAIR-4・OCI-1: 写像の名前は 23 種で重複なく、`as_str` と一致し、`OpName` として有効で、記録器の枠に収まる。
     #[cfg(unix)]
     #[test]
     fn repair4_oci_op_names_are_valid_and_bounded() {
@@ -3673,8 +3720,8 @@ mod tests {
             assert!(OpName::new(expected).is_ok(), "{expected}");
             seen.insert(expected);
         }
-        assert_eq!(seen.len(), 22);
-        const { assert!(22 <= fandhe_container_core::observability::MAX_TRACKED_OPS) };
+        assert_eq!(seen.len(), 23);
+        const { assert!(23 + 8 <= fandhe_container_core::observability::MAX_TRACKED_OPS) };
     }
 
     /// REPAIR-4・OCI-1: 成功と失敗が操作名ごとに具体値で計上され、エラー code は名前に混ざらない。

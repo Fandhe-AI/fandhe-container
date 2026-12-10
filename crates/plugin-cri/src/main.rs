@@ -253,6 +253,8 @@ fn serve(
             );
         }
     }
+    // 参照の無い展開済み rootfs を別スレッドで回収する（OCI-7・SEC-5・#5395）。受付は待たせず、失敗はログだけで起動を止めない。
+    backends.spawn_startup_rootfs_reclaim();
     if let Some(code) = stop_at_startup_boundary() {
         return code;
     }

@@ -230,6 +230,29 @@ on:
 permissions:
   contents: read
 
+# 変更のパスによる重いステップの省略（2026-12-09 のオーナー判断。GitHub ホステッド runner の同時実行の上限への
+# 対策。.claude/rules/github-actions.md「発火条件」）。main 向けの PR（base_ref が main）に限り、変更がすべて
+# CI_SKIP_GLOBS に一致したときだけ（Fandhe-AI/actions/changed-paths の run=false）、platform-ci・bench-regression・
+# cross-target-check の重いステップと rust-ci の fmt・clippy・test を省く。ジョブは success で終わり、check-run 名と
+# ci-complete は変わらない。依存の監査（rust-ci の cargo deny・platform-ci の make deny-poc-venus-jig）と
+# lint-docs は省かない。main への push と workflow_dispatch は常に全体を実行する（changed-paths は動かさない）。
+# skip-globs はテスト・ビルド・スクリプトが読まないパスに限る（docs/setup/** は crates/cli の試験が読み、
+# docs/spec は submodule のため入れない）。rust-ci は reusable の with: に env を使えないため同じ一覧を
+# 直書きし、scripts/check-platform-ci-parts.sh が一致を確かめる。main 以外を base にする PR（積み重ねた PR など）は
+# 判定を動かさず全体を実行する
+env:
+  CI_SKIP_GLOBS: |
+    .claude/**
+    CLAUDE.md
+    AGENTS.md
+    docs/api/**
+    docs/design/**
+    docs/verification/**
+    docs/architecture.md
+  CI_ALWAYS_RUN_GLOBS: |
+    .claude/hooks/**
+    .claude/settings*.json
+
 concurrency:
   # PR ごとに一意な番号を group に含める（head_ref のみだと fork 間で同名ブランチの
   # 別 PR が同一グループになり、互いの CI を cancel し合う）。
@@ -388,6 +411,17 @@ jobs:
       # リポジトリの上限 10 GB を圧迫していたため（github-actions.md「キャッシュ方針」）。
       # 本 workflow は push（main）でも走り、そこで保存した blob を PR が restore-keys で読む
       cache-save: ${{ github.ref == 'refs/heads/main' }}
+      # 上の env の CI_SKIP_GLOBS・CI_ALWAYS_RUN_GLOBS と同じ一覧（reusable の with: では env を使えない）。
+      # 一致は scripts/check-platform-ci-parts.sh が確かめる。deny ジョブは reusable 側が省かない。
+      # skip-globs は main 向けの PR だけ渡し、それ以外は空（reusable は判定せず全体を実行する）にする
+      skip-globs: >-
+        ${{ github.base_ref == 'main' && join(fromJSON('[
+        ".claude/**", "CLAUDE.md", "AGENTS.md", "docs/api/**", "docs/design/**",
+        "docs/verification/**", "docs/architecture.md"
+        ]'), fromJSON('"\n"')) || '' }}
+      always-run-globs: |
+        .claude/hooks/**
+        .claude/settings*.json
 
   # --------------------------------------------------
   # platform-ci（ネイティブのビルド・テスト・タイムアウト保護付き結合試験。REPAIR-7 ステージ 1〜3）
@@ -676,16 +710,36 @@ jobs:
       # crash_safety 等 required-features 付き結合試験を有効化する feature。
       # ビルド・存在確認・実行の全ステップで同一値を参照する（#827）
       INTEGRATION_TEST_FEATURES: fandhe-container-io/crash-test-server,fandhe-container-plugin/grpc
-      # x86_64 の ubuntu の leg の分割（ci.md「x86_64 の ubuntu の leg の分割」）: 部分名と、各ステップの `if:` が
-      # 参照するフラグ（true / false の文字列）。部分 all はすべて true。部分名・フラグ名の対応の正は
-      # scripts/check-platform-ci-parts.sh で、先頭の検証ステップが整合を確かめる
+      # x86_64 の ubuntu の leg の分割（ci.md「x86_64 の ubuntu の leg の分割」）: 部分名。各ステップの `if:` が
+      # 参照する部分のフラグ（PART_*。true / false の文字列）は、変更のパスの判定を受けるため下の「部分のフラグの
+      # 決定」ステップが GITHUB_ENV に書く（ジョブの env ではステップの出力を読めない）。部分名・フラグ名の対応の正は
+      # scripts/check-platform-ci-parts.sh で、その後の検証ステップが整合を確かめる
       PLATFORM_CI_PART: ${{ matrix.part }}
-      PART_CHECKS: ${{ matrix.part == 'all' || matrix.part == 'checks' }}
-      PART_CARGO_TEST: ${{ matrix.part == 'all' || matrix.part == 'cargo-test' }}
-      PART_INTEGRATION: ${{ matrix.part == 'all' || matrix.part == 'integration' }}
-      PART_REAL_MACHINE: ${{ matrix.part == 'all' || matrix.part == 'real-machine' }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージコミットの親を読むため main 向けの PR だけ 2（ほかは既定の 1）
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 2 || 1 }}
+      # 変更のパスの判定（上のワークフロー全体の env のコメント参照）。checkout の直後、PR のコードを実行する
+      # ステップより前に置く。main 向けの PR 以外では動かさず、出力が空のため後続の `!= 'false'` は常に真（全体実行）
+      - name: 変更が skip-globs のパスだけかを判定（main 向けの pull_request のみ）
+        id: paths
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        timeout-minutes: 2
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CI_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CI_ALWAYS_RUN_GLOBS }}
+      # 部分のフラグの決定（scripts/platform-ci-part-flags.sh。部分 all はすべて true、ほかは部分名に対応する 1 つ
+      # だけ true、paths の run が false の省略ではすべて false）。GITHUB_ENV に書き、次の検証ステップが整合と
+      # フラグの欠落を失敗にする（fail-closed）。入力は env 経由で渡す
+      - name: 部分のフラグの決定（変更のパスの判定を含む）
+        shell: bash
+        timeout-minutes: 2
+        env:
+          PATHS_RUN: ${{ steps.paths.outputs.run }}
+          PATHS_REASON: ${{ steps.paths.outputs.reason }}
+        run: bash scripts/platform-ci-part-flags.sh
       # 部分（matrix の part）の指定の検証（ci.md「x86_64 の ubuntu の leg の分割」・REPAIR-7）。未知の部分名・
       # フラグの食い違い（all で全部 true、ほかはちょうど 1 つ true でない）・ワークフローが参照する未知の
       # env.PART_*・どのステップも参照しないフラグ・matrix の未知の部分名を失敗にし、部分の指定の誤りで
@@ -730,6 +784,7 @@ jobs:
         shell: bash
         run: make check-workspace-manifest
       - name: cargo build（既定 feature。ステージ 1）
+        if: steps.paths.outputs.run != 'false'
         run: cargo build --workspace
       - name: cargo clippy（既定 feature）
         if: env.PART_CHECKS == 'true'
@@ -945,8 +1000,10 @@ jobs:
       # `command -v cargo-deny` / `cargo about --version` の完全一致判定により再導入がスキップされる
       # （scripts/targets/deny-poc-venus-jig.sh・install-cargo-about.sh）。PR は自 PR と main のキャッシュしか
       # 読めず、main の push が保存したものを使う。新ジョブではなく既存ジョブのステップ（check-run 件数は不変）
+      # 依存の監査は変更のパスで省かない（advisory は PR の変更と無関係に増えるため）。部分のフラグが
+      # すべて false になる省略の PR でも、checks の leg（matrix.part）でこの 2 ステップを実行する
       - name: cargo-deny・cargo-about のバイナリをキャッシュ復元（ubuntu のみ）
-        if: matrix.os == 'ubuntu-latest' && env.PART_CHECKS == 'true'
+        if: matrix.os == 'ubuntu-latest' && (env.PART_CHECKS == 'true' || matrix.part == 'checks')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -955,7 +1012,7 @@ jobs:
           key: cargo-tools-${{ runner.os }}-${{ hashFiles('scripts/versions.sh') }}
 
       - name: venus 試験治具の Cargo.lock の依存監査（cargo deny。ubuntu のみ）
-        if: matrix.os == 'ubuntu-latest' && env.PART_CHECKS == 'true'
+        if: matrix.os == 'ubuntu-latest' && (env.PART_CHECKS == 'true' || matrix.part == 'checks')
         shell: bash
         timeout-minutes: 20
         run: make deny-poc-venus-jig
@@ -3644,7 +3701,29 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージコミットの親を読むため main 向けの PR だけ 2（ほかは既定の 1）
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 2 || 1 }}
+      # 変更のパスの判定（ワークフロー全体の env のコメント参照）。run が false のとき、後続のステップを
+      # すべて省いてジョブを success で終える（check-run 名と ci-complete は変わらない）
+      - name: 変更が skip-globs のパスだけかを判定（main 向けの pull_request のみ）
+        id: paths
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        timeout-minutes: 2
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CI_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CI_ALWAYS_RUN_GLOBS }}
+      - name: 変更のパスによる省略の通知
+        if: steps.paths.outputs.run == 'false'
+        shell: bash
+        timeout-minutes: 2
+        env:
+          PATHS_REASON: ${{ steps.paths.outputs.reason }}
+        run: |
+          echo "::notice::bench-regression: changed paths match skip-globs only (reason=${PATHS_REASON})"
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        if: steps.paths.outputs.run != 'false'
         with:
           toolchain: stable
       # 互いに独立な自己テスト（スタブ launcher・スタブ docker CLI・疑似 /proc・fixture・一時ディレクトリのみ。
@@ -3678,6 +3757,7 @@ jobs:
       # 並列で全く縮まない最悪でも約 600 秒の見込みで、15 分（900 秒）なら上限比 7 割程度。ハングしたときはジョブ上限
       # （20 分）より先にこの上限で止まる
       - name: 計測スクリプト群の自己テスト（並列 3。REPAIR-12）
+        if: steps.paths.outputs.run != 'false'
         timeout-minutes: 15
         run: >-
           scripts/run-parallel.sh 3
@@ -3722,18 +3802,22 @@ jobs:
       # 見ていない）。microvm-test-initrd-build は失敗していないが、同じ読み方のため予防で同じ扱いにする。
       # 自己テストの照合・期待値は変えない（読み方の修正はこの変更の範囲外）
       - name: ゲスト initrd 梱包スクリプトの自己テスト（#1878・MAC-1。x86_64 の ubuntu。platform-ci から移した分）
+        if: steps.paths.outputs.run != 'false'
         timeout-minutes: 5
         run: make guest-initrd-build-selftest
       - name: microVM 最小 initrd 生成スクリプトの自己テスト（#3770・MVM-1。x86_64 の ubuntu。platform-ci から移した分）
+        if: steps.paths.outputs.run != 'false'
         timeout-minutes: 5
         run: make microvm-test-initrd-build-selftest
       - name: ベンチ比較の配線確認（プレースホルダ・性能回帰は未検出）
+        if: steps.paths.outputs.run != 'false'
         run: make bench-check
       # 計測とログ出力のみ。baseline.json 未登録のため基準値比較はせず、Δp50 の 15% 回帰判定は
       # 上の bench-check-selftest（fixture）でのみ検証している（TASK-113.3・PLUG-5・REPAIR-8）。
       # 実測基準値の登録と bench-check 対象化は TASK-88.h1・TASK-113.h1 待ち。
       # check-run 名は増やさず既存ジョブのステップとする（本 workflow の check-run 件数は不変）
       - name: plugin 境界 Δp50 と CORE-10 比の計測ログ（計測とログ出力のみ・性能回帰は未判定。TASK-113.3）
+        if: steps.paths.outputs.run != 'false'
         run: make bench-plugin-boundary
       # core の既定 / plugin 除外（--no-default-features）release ビルドと成果物サイズの記録
       # （PLUG-3・TASK-111.2・#263）。新ジョブは check-run 名が増え ruleset 変更が要るため
@@ -3741,6 +3825,7 @@ jobs:
       # plugin を除外してビルドできないため。#2170）で、差は僅少のため軽量化効果の実測ではない
       # CLI の実行ファイルを既定と --no-default-features の 2 回 release ビルドして記録する（#3204）。
       - name: plugin feature 除外ビルドとサイズ記録（PLUG-3・TASK-111.2）
+        if: steps.paths.outputs.run != 'false'
         timeout-minutes: 10
         shell: bash
         run: |
@@ -3751,6 +3836,7 @@ jobs:
       # スクリプトの自己テストは platform-ci ジョブ（pull_request は ubuntu、main は 3 OS）で実行する。
       # 既存ジョブのステップとして追加（check-run 件数は不変）
       - name: plugin 追加前後の core 不変性（PLUG-4・TASK-109.4）
+        if: steps.paths.outputs.run != 'false'
         shell: bash
         env:
           BASE_REF: ${{ github.base_ref }}
@@ -3848,7 +3934,29 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージコミットの親を読むため main 向けの PR だけ 2（ほかは既定の 1）
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 2 || 1 }}
+      # 変更のパスの判定（ワークフロー全体の env のコメント参照）。run が false のとき、後続のステップを
+      # すべて省いてジョブを success で終える（check-run 名と ci-complete は変わらない）
+      - name: 変更が skip-globs のパスだけかを判定（main 向けの pull_request のみ）
+        id: paths
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        timeout-minutes: 2
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CI_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CI_ALWAYS_RUN_GLOBS }}
+      - name: 変更のパスによる省略の通知
+        if: steps.paths.outputs.run == 'false'
+        shell: bash
+        timeout-minutes: 2
+        env:
+          PATHS_REASON: ${{ steps.paths.outputs.reason }}
+        run: |
+          echo "::notice::cross-target-check: changed paths match skip-globs only (reason=${PATHS_REASON})"
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        if: steps.paths.outputs.run != 'false'
         with:
           toolchain: stable
           components: clippy
@@ -3857,8 +3965,10 @@ jobs:
       # 「ゲスト向け bin のリンク」、サイズ確認は initrd への梱包（#1878）で行う。
       # dev-dependency の platform-macos・io も型検査の対象になる。
       - name: guest-init の cargo check（aarch64-unknown-linux-musl・MAC-1）
+        if: steps.paths.outputs.run != 'false'
         run: cargo check -p fandhe-container-guest-init --all-targets --target aarch64-unknown-linux-musl
       - name: guest-init の cargo clippy（aarch64-unknown-linux-musl・MAC-1）
+        if: steps.paths.outputs.run != 'false'
         run: >-
           cargo clippy -p fandhe-container-guest-init --all-targets
           --target aarch64-unknown-linux-musl -- -D warnings
@@ -3866,15 +3976,18 @@ jobs:
       # 配布ターゲット。リンクは下の「ゲスト向け bin のリンク」で行う。net は core・supervisor・cli が
       # リンクするため、libc 照合（libc_abi）も評価する（#4827）。x86_64 musl は対象外（#3216 の判断 3）。
       - name: core・supervisor・cli・net の cargo check（aarch64-unknown-linux-musl・MAC-4・#2274）
+        if: steps.paths.outputs.run != 'false'
         run: >-
           cargo check -p fandhe-container-core -p fandhe-container-supervisor -p fandhe-container-cli
           -p fandhe-container-net --all-targets --all-features --target aarch64-unknown-linux-musl
       - name: core・supervisor・cli・net の cargo clippy（aarch64-unknown-linux-musl・MAC-4・#2274）
+        if: steps.paths.outputs.run != 'false'
         run: >-
           cargo clippy -p fandhe-container-core -p fandhe-container-supervisor -p fandhe-container-cli
           -p fandhe-container-net --all-targets --all-features --target aarch64-unknown-linux-musl -- -D warnings
       # ゲスト向けの実ビルドは試験用 feature なしの lib / bin。-p を並べると feature が統一されるため 1 件ずつ回す。
       - name: core・supervisor・cli の -p 単独 clippy（aarch64-unknown-linux-musl・MAC-4・#2274）
+        if: steps.paths.outputs.run != 'false'
         run: |
           set -euo pipefail
           for pkg in fandhe-container-core fandhe-container-supervisor fandhe-container-cli; do
@@ -3884,6 +3997,7 @@ jobs:
       # dev プロファイル: LTO の dead code 除去が無く参照が残る側で検査でき、release の fat LTO より速い。
       # rust-lld と self-contained の musl でリンクし、クロスリンカは足さない。本ジョブはキャッシュを使わない。
       - name: ゲスト向け bin のリンク（aarch64-unknown-linux-musl・MAC-1・#4774）
+        if: steps.paths.outputs.run != 'false'
         timeout-minutes: 10
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
@@ -3897,49 +4011,65 @@ jobs:
       # 同じ make ターゲットを --target なしで実行する型検査（リンク・テスト実行はしない）で、検査の範囲は変わらない。
       # arm64 の Linux の分は main への push と workflow_dispatch の platform-ci の arm64 の leg が実行する
       - name: 試験用 feature 無効の -p 単独 clippy（x86_64-unknown-linux-gnu・ホスト・#2640）
+        if: steps.paths.outputs.run != 'false'
         timeout-minutes: 10
         run: make check-standalone-clippy
       - name: cargo check（aarch64-unknown-linux-gnu・クロス型検査）
+        if: steps.paths.outputs.run != 'false'
         run: cargo check --workspace --all-targets --all-features --target aarch64-unknown-linux-gnu
       - name: cargo clippy（aarch64-unknown-linux-gnu）
+        if: steps.paths.outputs.run != 'false'
         run: cargo clippy --workspace --all-targets --all-features --target aarch64-unknown-linux-gnu -- -D warnings
       - name: cargo doc（aarch64-unknown-linux-gnu・既定 feature・-D warnings）
+        if: steps.paths.outputs.run != 'false'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --target aarch64-unknown-linux-gnu
       - name: cargo check（aarch64-apple-darwin・クロス型検査）
+        if: steps.paths.outputs.run != 'false'
         run: cargo check --workspace --all-targets --all-features --target aarch64-apple-darwin
       - name: cargo clippy（aarch64-apple-darwin）
+        if: steps.paths.outputs.run != 'false'
         run: cargo clippy --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
       - name: cargo clippy（aarch64-apple-darwin・既定 feature）
+        if: steps.paths.outputs.run != 'false'
         run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
       - name: 試験用 feature 無効の -p 単独 clippy（aarch64-apple-darwin・#2640）
+        if: steps.paths.outputs.run != 'false'
         env:
           CLIPPY_TARGET: aarch64-apple-darwin
         run: make check-standalone-clippy
       - name: cargo doc（aarch64-apple-darwin・既定 feature・-D warnings）
+        if: steps.paths.outputs.run != 'false'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --target aarch64-apple-darwin
       - name: cargo check（x86_64-pc-windows-msvc・クロス型検査）
+        if: steps.paths.outputs.run != 'false'
         run: cargo check --workspace --all-targets --all-features --target x86_64-pc-windows-msvc
       - name: cargo clippy（x86_64-pc-windows-msvc）
+        if: steps.paths.outputs.run != 'false'
         run: cargo clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings
       - name: cargo clippy（x86_64-pc-windows-msvc・既定 feature）
+        if: steps.paths.outputs.run != 'false'
         run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
       - name: 試験用 feature 無効の -p 単独 clippy（x86_64-pc-windows-msvc・#2640）
+        if: steps.paths.outputs.run != 'false'
         env:
           CLIPPY_TARGET: x86_64-pc-windows-msvc
         run: make check-standalone-clippy
       - name: cargo doc（x86_64-pc-windows-msvc・既定 feature・-D warnings）
+        if: steps.paths.outputs.run != 'false'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --target x86_64-pc-windows-msvc
       - name: venus 試験治具の cargo check（aarch64-apple-darwin・GPU-6・TASK-172.4）
+        if: steps.paths.outputs.run != 'false'
         run: >-
           cargo check --manifest-path poc/venus-decoder/jig/Cargo.toml --locked --all-targets
           --target aarch64-apple-darwin
       - name: venus 試験治具の cargo clippy（aarch64-apple-darwin・GPU-6・TASK-172.4）
+        if: steps.paths.outputs.run != 'false'
         run: >-
           cargo clippy --manifest-path poc/venus-decoder/jig/Cargo.toml --locked --all-targets
           --target aarch64-apple-darwin -- -D warnings

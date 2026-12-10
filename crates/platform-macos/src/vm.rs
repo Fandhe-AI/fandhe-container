@@ -687,6 +687,8 @@ pub(crate) struct Core {
     drop_requested: bool,
     /// 破棄時の停止を要求した回数（`DROP_STOP_MAX_ATTEMPTS` で打ち切る）。
     drop_stop_attempts: u32,
+    /// VZ へ出したまま完了していない vsock 接続要求。停止（`Stopped`・`Error`）への遷移で 0 に戻す。
+    vsock_outstanding: crate::vsock::Outstanding,
 }
 
 // macOS 限定の `Vm` だけが使う内部項目。他 OS ではテストからのみ参照されるため、この項目に限り dead_code を許容する。
@@ -698,6 +700,26 @@ impl Core {
             sink,
             drop_requested: false,
             drop_stop_attempts: 0,
+            vsock_outstanding: crate::vsock::Outstanding::default(),
+        }
+    }
+
+    /// 未完了の vsock 接続要求の数え役（`Driver` と共有する）。
+    pub(crate) fn vsock_outstanding(&self) -> crate::vsock::Outstanding {
+        self.vsock_outstanding.clone()
+    }
+
+    /// イベントを配送する。停止への遷移では未完了の vsock 接続要求の数を戻す（回復の道。MAC-4・REPAIR-5）。
+    fn deliver(&mut self, events: Vec<VmEvent>) {
+        for event in events {
+            if let VmEvent::StateChanged {
+                to: VmState::Stopped | VmState::Error,
+                ..
+            } = event
+            {
+                self.vsock_outstanding.reset();
+            }
+            self.sink.send(event);
         }
     }
 
@@ -759,9 +781,8 @@ impl Core {
 
     /// 進行中の操作がなければ状態機械を VZ の実状態へ合わせ、差分を `StateChanged` で配送する。
     pub(crate) fn reconcile(&mut self, actual: VmState) {
-        for event in self.lifecycle.reconcile(actual) {
-            self.sink.send(event);
-        }
+        let events = self.lifecycle.reconcile(actual);
+        self.deliver(events);
     }
 
     #[cfg(test)]
@@ -813,9 +834,8 @@ impl Core {
     }
 
     pub(crate) fn apply(&mut self, input: LifecycleInput) {
-        for event in self.lifecycle.step(input) {
-            self.sink.send(event);
-        }
+        let events = self.lifecycle.step(input);
+        self.deliver(events);
     }
 
     /// `Vm` の破棄に伴う停止を VM キュー上で受け付ける。停止要求を出すべきならその操作世代を返す。
@@ -1139,9 +1159,10 @@ mod mac {
         /// - 前提: VM が実行中（そうでなければ `NotRunning`）。VM キュー上から呼ぶと期限まで戻らない
         /// - 期限: `timeout`（`MIN_OP_TIMEOUT..=MAX_OP_TIMEOUT`。既定は `vsock::DEFAULT_VSOCK_CONNECT_TIMEOUT`）。
         ///   ゲストが待ち受けていなければ `Timeout`。期限後に届いた接続は閉じる
-        /// - 上限: 同時に待てる呼び出しは `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT` 件まで（超えたら `TooManyInFlight`）。
-        ///   枠は戻るときに返り、期限切れの後に VZ が完了を通知しなくても次の呼び出しを塞がない。
-        ///   締め切り後にキューで実行された要求は VZ へ出さない
+        /// - 上限 1: 同時に待てる呼び出しは `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT` 件まで（超えたら `TooManyInFlight`）。
+        ///   枠は戻るときに返る。締め切り後にキューで実行された要求は VZ へ出さない
+        /// - 上限 2: VZ へ出したまま完了していない要求は `vsock::MAX_VSOCK_REQUESTS_OUTSTANDING` 件まで
+        ///   （超えたら VZ へ出さず `TooManyOutstanding`）。遅れた完了・block の解放・VM の停止で戻る
         /// - 記録（REPAIR-4）: 終了経路ごとに結果と所要時間を構造化ログ 1 行で stderr へ出す（`vsock::connect_log_line`）
         pub fn connect_vsock(
             &self,

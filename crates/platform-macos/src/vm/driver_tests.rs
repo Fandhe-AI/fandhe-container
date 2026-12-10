@@ -273,7 +273,8 @@ mod vsock {
     use super::*;
     use crate::vm::MIN_OP_TIMEOUT;
     use crate::vsock::{
-        DEFAULT_VSOCK_CONNECT_TIMEOUT, MAX_VSOCK_CONNECTS_IN_FLIGHT, VsockConnectError, VsockPort,
+        DEFAULT_VSOCK_CONNECT_TIMEOUT, MAX_VSOCK_CONNECTS_IN_FLIGHT,
+        MAX_VSOCK_REQUESTS_OUTSTANDING, VsockConnectError, VsockPort,
     };
 
     /// 期限切れの場面の期限。キューが期限内に要求を実行し `ports` に残るよう、負荷時の遅れより長く取る。
@@ -362,7 +363,16 @@ mod vsock {
                 })
             );
         }
-        h.fake.vsock.lock().unwrap().hold = false;
+        // キューはシリアルのため、照会が返った時点で各要求の処理は済んでいる。
+        assert_eq!(h.driver.state(), VmState::Running);
+        {
+            // 締め切り前に実行された要求だけが VZ へ出て、その数だけ block が保持され未完了に数えられる。
+            let mut v = h.fake.vsock.lock().unwrap();
+            assert!(v.ports.iter().all(|&p| p == 5002));
+            assert_eq!(v.held.len(), v.ports.len());
+            assert_eq!(h.driver.vsock_outstanding.count(), v.held.len());
+            v.hold = false;
+        }
         let stream = h
             .driver
             .connect_vsock(port(5003), DEFAULT_VSOCK_CONNECT_TIMEOUT)
@@ -370,7 +380,106 @@ mod vsock {
         assert_eq!(stream.port(), port(5003));
     }
 
+    /// 未完了の要求を上限まで埋め、ちょうど上限に達した状態にする（最後の 1 つは期限切れの実要求）。
+    fn fill_outstanding(h: &Harness, raw: u32) -> Vec<crate::vsock::Issued> {
+        let pre: Vec<_> = (0..MAX_VSOCK_REQUESTS_OUTSTANDING - 1)
+            .map(|_| h.driver.vsock_outstanding.try_issue().unwrap())
+            .collect();
+        h.fake.vsock.lock().unwrap().hold = true;
+        assert_eq!(
+            h.driver.connect_vsock(port(raw), HOLD_TIMEOUT).map(|_| ()),
+            Err(VsockConnectError::Timeout {
+                port: raw,
+                after: HOLD_TIMEOUT,
+            })
+        );
+        assert_eq!(h.fake.vsock.lock().unwrap().held.len(), 1);
+        assert_eq!(
+            h.driver.vsock_outstanding.count(),
+            MAX_VSOCK_REQUESTS_OUTSTANDING
+        );
+        pre
+    }
+
+    /// REPAIR-5・MAC-4・#5239: 未完了の要求が上限なら VZ へ出さず `TooManyOutstanding`。遅れた完了で数が戻り、また接続できる。
+    #[test]
+    fn repair5_5239_driver_vsock_outstanding_limit_then_late_completion_recovers() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        let _pre = fill_outstanding(&h, 5005);
+        let err = h
+            .driver
+            .connect_vsock(port(5006), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err, VsockConnectError::TooManyOutstanding { limit: 32 });
+        assert_eq!(err.code(), "vsock.too_many_outstanding");
+        let handler = {
+            let mut v = h.fake.vsock.lock().unwrap();
+            assert_eq!(v.ports, vec![5005]);
+            v.hold = false;
+            v.held.pop().unwrap()
+        };
+        // 遅れた完了（block の呼び出し）。受け手は無いため fd は閉じられ、未完了の数が 1 戻る。
+        let (late, _peer) = UnixStream::pair().unwrap();
+        h.fake
+            .queue
+            .send(Box::new(move |_| handler(Ok(late.into()))))
+            .unwrap();
+        assert_eq!(h.driver.state(), VmState::Running);
+        assert_eq!(
+            h.driver.vsock_outstanding.count(),
+            MAX_VSOCK_REQUESTS_OUTSTANDING - 1
+        );
+        let stream = h
+            .driver
+            .connect_vsock(port(5007), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+            .unwrap();
+        assert_eq!(stream.port(), port(5007));
+        assert_eq!(h.fake.vsock.lock().unwrap().ports, vec![5005, 5007]);
+    }
+
+    /// REPAIR-5・MAC-4・#5239: VZ が完了の block を呼ばずに解放しても未完了の数が戻る。
+    #[test]
+    fn repair5_5239_driver_vsock_released_block_returns_outstanding() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        let _pre = fill_outstanding(&h, 5008);
+        drop(h.fake.vsock.lock().unwrap().held.pop().unwrap());
+        assert_eq!(
+            h.driver.vsock_outstanding.count(),
+            MAX_VSOCK_REQUESTS_OUTSTANDING - 1
+        );
+    }
+
+    /// REPAIR-5・MAC-4・#5239: 未完了の要求が上限のままでも、VM の停止で数が 0 に戻り、起動し直せば接続できる。
+    /// 停止前の要求の遅れた完了は、停止後の数を減らさない。
+    #[test]
+    fn repair5_5239_driver_vsock_stop_resets_outstanding() {
+        let h = harness(OpTimeouts::default());
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        let pre = fill_outstanding(&h, 5009);
+        assert_eq!(h.driver.run_op(VmOp::Stop), Ok(()));
+        assert_eq!(h.driver.vsock_outstanding.count(), 0);
+        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+        h.fake.vsock.lock().unwrap().hold = false;
+        let stream = h
+            .driver
+            .connect_vsock(port(5010), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+            .unwrap();
+        assert_eq!(stream.port(), port(5010));
+        let kept = h.driver.vsock_outstanding.try_issue().unwrap();
+        drop(pre);
+        drop(h.fake.vsock.lock().unwrap().held.pop().unwrap());
+        assert_eq!(h.driver.vsock_outstanding.count(), 1);
+        drop(kept);
+        assert_eq!(h.driver.vsock_outstanding.count(), 0);
+    }
+
     /// REPAIR-5・MAC-4・#5239: キューが詰まって締め切り後に実行された要求は VZ へ出さず、呼び出し元は `Timeout`。
+    ///
+    /// 公開入口 `Vm::connect_vsock` からは VZ へ要求が出たかを観測できない（取消の API も無い）ため、
+    /// 偽の VM で要求の有無を数えるこの単体試験だけが照合する（結合試験は `tests/vsock_connect.rs`）。
     #[test]
     fn repair5_5239_driver_vsock_request_after_deadline_is_not_sent() {
         let h = harness(OpTimeouts::default());

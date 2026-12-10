@@ -219,6 +219,16 @@
   FANDHE_CONTAINER_MACOS_VM_KERNEL=/abs/path/to/vmlinux FANDHE_CONTAINER_MACOS_VM_READY_MARKER="<ゲストが起動完了後にだけ出力する文字列>" <上で得たバイナリ> --ignored --no-capture
   ```
 
+- `vsock_connect`（MAC-4・REPAIR-5・ERR-1・#5239。`crates/platform-macos/tests/vsock_connect.rs` の `#[ignore]` テスト `repair5_5239_real_vm_timeouts_and_outstanding_limit` 1 件、通常の libtest harness）: 実機の VM で、ゲストが待ち受けないポート 49999 へ期限 100 ms の `connect_vsock` を 33 回続けても `TooManyInFlight` にならないこと、`TooManyOutstanding` は期限切れが 32 回に達した後にしか出ないこと、停止後は `NotRunning`、再起動後は未完了の上限で拒否されないことを確かめる。必要環境・署名・ゲスト資産は `vm_boot` と同じ（`FANDHE_CONTAINER_MACOS_VM_READY_MARKER` は読まない）。結果の内訳は stderr の `vsock_connect: timeout=<n> connect_failed=<n> too_many_outstanding=<n>` の行に出る。実機での実行と記録は #2282（人間担当）
+
+  ```bash
+  cargo test -p fandhe-container-platform-macos --test vsock_connect --no-run --message-format=json \
+    | jq -r 'select(.reason == "compiler-artifact" and .target.name == "vsock_connect" and .executable != null) | .executable'
+  codesign --sign - --force --entitlements crates/platform-macos/tests/vm_boot.entitlements <上で得たバイナリ>
+  FANDHE_CONTAINER_MACOS_VM_KERNEL=/abs/path/to/Image FANDHE_CONTAINER_MACOS_VM_INITRD=/abs/path/to/initrd.cpio.gz \
+    <上で得たバイナリ> --ignored --no-capture --test-threads=1
+  ```
+
 - `vm_cold_start`（MAC-2・MAC-1・REPAIR-4・REPAIR-5・TASK-70〔#381〕の準備・#1879。`crates/platform-macos/tests/vm_cold_start.rs` の `#[ignore]` テスト `mac2_vm_cold_start_trials_on_real_macos` 1 件、通常の libtest harness）: 実機で試行ごとに新しい VM を `Vm::launch` で起動し、ready マーカーがコンソールログに現れるまでの時間（始点は launch 直前、終点は watcher が ready を読み取った直後。計測区間は暫定でオーナー確認待ち。`docs/design/macos-vm-cold-start-bench.md`）を複数回測って JSON で出す。実 VM の cold start を測るのはこれで、`make bench-macos-cold-start` は plugin 境界の上乗せを模擬制御コアで測るもので別の計測。plugin 経由の cold start は範囲外。合否（2 秒以内か）は出さず、実測と判定は #381（人間担当）。必要環境は `vm_boot` と同じ（実機の macOS 13 以上・`com.apple.security.virtualization` 付き ad-hoc 署名・ゲスト資産）。環境変数は `vm_boot` と共通のもの（`FANDHE_CONTAINER_MACOS_VM_KERNEL`・`_READY_MARKER` は必須）に加え、`FANDHE_CONTAINER_MACOS_VM_COLD_START_TRIALS`（5〜50、既定 5）・`FANDHE_CONTAINER_MACOS_VM_COLD_START_TRIAL_TIMEOUT_SECS`（1〜600、既定 60）・`FANDHE_CONTAINER_MACOS_VM_COLD_START_TOTAL_TIMEOUT_SECS`（1〜3600、既定 900）。範囲外・非数は VM 起動前に panic する。失敗した試行も除外せず、1 件でも失敗があれば非ゼロで終わる。出力は stdout の 1 行 JSON（schema `fandhe-container.macos-vm-cold-start.v1`、単位 ms）で、`summary`（中央値・最小・最大）・`trials`（各回の `ready`・`launch_returned`・`boot_marker`・`end_window`〔終点の分解能の幅〕）・`failures`（コード別）を持つ。全試行を出力し（ウォームアップで捨てない。2 回目以降は kernel / initrd のページキャッシュが温まっている）、scratch（`vm-cold-start-*`）は診断のため残す。既定集合では純粋ロジック（引数検証・走査・集計・JSON）と watcher の 15 件を全 OS で実行する。
 
   ```bash

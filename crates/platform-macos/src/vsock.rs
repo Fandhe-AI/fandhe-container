@@ -4,12 +4,13 @@
 //!   期限つきの待ち。Linux の `make test` で検証する（REPAIR-12）。
 //! - macOS 限定層: `vm::Vm::connect_vsock`。VZ の呼び出しは `sys` に閉じる。
 //! - 期限（REPAIR-5）: ゲストが待ち受けていないと VZ は完了を通知しない（Apple の doc）。待ちは必ず期限で戻り、
-//!   期限後に届いた接続はその場で閉じる。待ちの枠は期限で返り、完了の有無に依らない。
+//!   期限後に届いた接続はその場で閉じる。待ちの枠は期限で返り、完了の有無に依らない。VZ が持ち続ける
+//!   完了の block は別の上限（[`MAX_VSOCK_REQUESTS_OUTSTANDING`]）で数え、無制限には溜めない。
 //! - 実機で未確認（REPAIR-3）: 待ち受けなしのときに完了の block が解放されるか・接続 fd の意味論は #2282 で記録する。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::vm::{MAX_OP_TIMEOUT, MIN_OP_TIMEOUT};
@@ -22,6 +23,13 @@ pub const DEFAULT_VSOCK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 枠は呼び出しが戻るときに返る。期限切れの後も VZ が保持する完了の block は数えない（閉じた送り手だけを持ち、
 /// 遅れて届いた fd は閉じる）。保持された block の数は VZ の解放に依存し、実機での確認は #2282。
 pub const MAX_VSOCK_CONNECTS_IN_FLIGHT: usize = 8;
+
+/// VM ごとに VZ へ出したまま完了していない接続要求の上限。超えると VZ へ出さず `TooManyOutstanding`。
+///
+/// ゲストが待ち受けないと VZ は完了の block を持ち続け、取消の API も無いため、待ちの枠とは別に数える。
+/// 数は完了の block が呼ばれるか解放されると戻り、VM が停止（`Stopped`・`Error`）すると 0 に戻る。
+/// VM を破棄すれば数ごと消える。
+pub const MAX_VSOCK_REQUESTS_OUTSTANDING: usize = 32;
 
 /// 予約値 `VMADDR_PORT_ANY`（接続先に使えない）。
 const VMADDR_PORT_ANY: u32 = u32::MAX;
@@ -63,6 +71,8 @@ pub enum VsockConnectError {
     NotRunning,
     /// 完了待ちの接続が上限に達している。
     TooManyInFlight { limit: usize },
+    /// VZ へ出したまま完了していない要求が上限に達している（VZ へは出していない）。
+    TooManyOutstanding { limit: usize },
     /// 期限内に完了しなかった（ゲストが待ち受けていない場合を含む）。
     Timeout { port: u32, after: Duration },
     /// VZ が接続の失敗を返した。`domain` は NSError の domain（128 文字まで）。
@@ -86,6 +96,7 @@ impl VsockConnectError {
             VsockConnectError::NoSocketDevice => "vsock.no_socket_device",
             VsockConnectError::NotRunning => "vsock.not_running",
             VsockConnectError::TooManyInFlight { .. } => "vsock.too_many_in_flight",
+            VsockConnectError::TooManyOutstanding { .. } => "vsock.too_many_outstanding",
             VsockConnectError::Timeout { .. } => "vsock.timeout",
             VsockConnectError::ConnectFailed { .. } => "vsock.connect_failed",
             VsockConnectError::CallbackLost { .. } => "vsock.callback_lost",
@@ -110,6 +121,9 @@ impl VsockConnectError {
             VsockConnectError::NotRunning => "virtual machine is not running".to_string(),
             VsockConnectError::TooManyInFlight { limit } => {
                 format!("too many vsock connections in flight (limit {limit})")
+            }
+            VsockConnectError::TooManyOutstanding { limit } => {
+                format!("too many uncompleted vsock connect requests (limit {limit})")
             }
             VsockConnectError::Timeout { port, after } => {
                 format!("vsock connect to port {port} did not complete within {after:?}")
@@ -180,6 +194,70 @@ impl InFlight {
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// VZ へ出したまま完了していない接続要求を数える（VM ごとに 1 つ。`Core` が持ち、停止で戻す）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Outstanding(Arc<Mutex<OutstandingCount>>);
+
+#[derive(Debug, Default)]
+struct OutstandingCount {
+    /// `reset` ごとに進む。前の世代の要求の完了は数を減らさない。
+    epoch: u64,
+    count: usize,
+}
+
+/// 未完了の要求 1 つ。VZ へ渡す完了の block の中で持ち、block の呼び出しか解放（drop）で数を戻す。
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct Issued {
+    counter: Arc<Mutex<OutstandingCount>>,
+    epoch: u64,
+}
+
+fn lock_count(m: &Mutex<OutstandingCount>) -> std::sync::MutexGuard<'_, OutstandingCount> {
+    // 毒化しても数は壊れないため、中身をそのまま使う（VZ の block 内で panic させない）。
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Outstanding {
+    /// 上限未満なら 1 つ数える。上限なら `TooManyOutstanding`。
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn try_issue(&self) -> Result<Issued, VsockConnectError> {
+        let mut c = lock_count(&self.0);
+        if c.count >= MAX_VSOCK_REQUESTS_OUTSTANDING {
+            return Err(VsockConnectError::TooManyOutstanding {
+                limit: MAX_VSOCK_REQUESTS_OUTSTANDING,
+            });
+        }
+        c.count += 1;
+        Ok(Issued {
+            counter: Arc::clone(&self.0),
+            epoch: c.epoch,
+        })
+    }
+
+    /// VM の停止で数を 0 に戻す（停止前の要求の完了は以後数えない）。
+    pub(crate) fn reset(&self) {
+        let mut c = lock_count(&self.0);
+        c.epoch = c.epoch.wrapping_add(1);
+        c.count = 0;
+    }
+
+    // driver の試験（unix 限定）だけが使う。
+    #[cfg(all(test, unix))]
+    pub(crate) fn count(&self) -> usize {
+        lock_count(&self.0).count
+    }
+}
+
+impl Drop for Issued {
+    fn drop(&mut self) {
+        let mut c = lock_count(&self.counter);
+        if c.epoch == self.epoch {
+            c.count = c.count.saturating_sub(1);
+        }
     }
 }
 

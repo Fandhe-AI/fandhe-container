@@ -219,7 +219,7 @@
   FANDHE_CONTAINER_MACOS_VM_KERNEL=/abs/path/to/vmlinux FANDHE_CONTAINER_MACOS_VM_READY_MARKER="<ゲストが起動完了後にだけ出力する文字列>" <上で得たバイナリ> --ignored --no-capture
   ```
 
-- `vsock_connect`（MAC-4・REPAIR-5・ERR-1・#5239。`crates/platform-macos/tests/vsock_connect.rs` の `#[ignore]` テスト `repair5_5239_real_vm_timeouts_and_in_flight_limit` 1 件、通常の libtest harness）: 実機の VM で、ゲストが待ち受けないポート 49999 へ期限 100 ms の `connect_vsock` を 9 回続け、`TooManyInFlight` は期限切れが 8 回に達した後にしか出ないこと、停止後は `NotRunning`、再起動後は枠が戻って拒否されないことを確かめる。必要環境・署名・ゲスト資産は `vm_boot` と同じ（`FANDHE_CONTAINER_MACOS_VM_READY_MARKER` は読まない）。結果の内訳は stderr の `vsock_connect: timeout=<n> connect_failed=<n> too_many_in_flight=<n>` の行に出る。実機での実行と記録は #2282（人間担当）
+- `vsock_connect`（MAC-4・REPAIR-5・ERR-1・#5239。`crates/platform-macos/tests/vsock_connect.rs` の `#[ignore]` テスト `repair5_5239_real_vm_timeouts_and_in_flight_limit` 1 件、通常の libtest harness）: 実機の VM で、ゲストが待ち受けないポート 49999 へ期限 100 ms の `connect_vsock` を 9 回続け、`TooManyInFlight` は期限切れが 8 回に達した後にしか出ないこと、停止後は `NotRunning` であることを確かめる。枠は停止・再起動で戻さない（#5382 までの限界）ため、停止前に枠が尽きていれば再起動後の `TooManyInFlight` も受け、stderr の `vsock_connect: after restart slots=<available|exhausted>` の行に残す。必要環境・署名・ゲスト資産は `vm_boot` と同じ（`FANDHE_CONTAINER_MACOS_VM_READY_MARKER` は読まない）。結果の内訳は stderr の `vsock_connect: timeout=<n> connect_failed=<n> too_many_in_flight=<n>` の行に出る。実機での実行と記録は #2282（人間担当）
 
   ```bash
   cargo test -p fandhe-container-platform-macos --test vsock_connect --no-run --message-format=json \

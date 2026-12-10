@@ -687,7 +687,7 @@ pub(crate) struct Core {
     drop_requested: bool,
     /// 破棄時の停止を要求した回数（`DROP_STOP_MAX_ATTEMPTS` で打ち切る）。
     drop_stop_attempts: u32,
-    /// vsock 接続の枠。停止（`Stopped`・`Error`）への遷移で 0 に戻す。
+    /// vsock 接続の枠。停止・再起動・破棄でも戻さない（限界と #5382 は `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT`）。
     vsock_in_flight: crate::vsock::InFlight,
 }
 
@@ -707,20 +707,6 @@ impl Core {
     /// vsock 接続の枠の数え役（`Driver` と共有する）。
     pub(crate) fn vsock_in_flight(&self) -> crate::vsock::InFlight {
         self.vsock_in_flight.clone()
-    }
-
-    /// イベントを配送する。停止への遷移では vsock 接続の枠を 0 に戻す（回復の道。MAC-4・REPAIR-5）。
-    fn deliver(&mut self, events: Vec<VmEvent>) {
-        for event in events {
-            if let VmEvent::StateChanged {
-                to: VmState::Stopped | VmState::Error,
-                ..
-            } = event
-            {
-                self.vsock_in_flight.reset();
-            }
-            self.sink.send(event);
-        }
     }
 
     /// VM キュー上で要求を受け付ける。`allowed` は `canStart` / `canStop`、`actual` は VZ の実状態。
@@ -781,8 +767,9 @@ impl Core {
 
     /// 進行中の操作がなければ状態機械を VZ の実状態へ合わせ、差分を `StateChanged` で配送する。
     pub(crate) fn reconcile(&mut self, actual: VmState) {
-        let events = self.lifecycle.reconcile(actual);
-        self.deliver(events);
+        for event in self.lifecycle.reconcile(actual) {
+            self.sink.send(event);
+        }
     }
 
     #[cfg(test)]
@@ -834,8 +821,9 @@ impl Core {
     }
 
     pub(crate) fn apply(&mut self, input: LifecycleInput) {
-        let events = self.lifecycle.step(input);
-        self.deliver(events);
+        for event in self.lifecycle.step(input) {
+            self.sink.send(event);
+        }
     }
 
     /// `Vm` の破棄に伴う停止を VM キュー上で受け付ける。停止要求を出すべきならその操作世代を返す。
@@ -1160,7 +1148,9 @@ mod mac {
         /// - 期限: `timeout`（`MIN_OP_TIMEOUT..=MAX_OP_TIMEOUT`。既定は `vsock::DEFAULT_VSOCK_CONNECT_TIMEOUT`）。
         ///   ゲストが待ち受けていなければ `Timeout`。期限後に届いた接続は閉じる
         /// - 上限: 枠は `vsock::MAX_VSOCK_CONNECTS_IN_FLIGHT` 件まで（超えたら `TooManyInFlight`）。VZ が完了を
-        ///   返さない要求も数え、遅れた完了・block の解放・VM の停止で戻る。締め切り後の要求は VZ へ出さない
+        ///   返さない要求も数え、遅れた完了・block の解放で戻る。締め切り後の要求は VZ へ出さない
+        /// - 限界: 枠は停止・再起動でも戻らない。完了しない要求が上限まで溜まると、プロセスを起動し直すまで
+        ///   `TooManyInFlight` が続く（block の解放を確かめてから戻す作りは #5382）
         /// - 記録（REPAIR-4）: 終了経路ごとに結果と所要時間を構造化ログ 1 行で stderr へ出す（`vsock::connect_log_line`）
         pub fn connect_vsock(
             &self,

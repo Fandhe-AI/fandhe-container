@@ -1,10 +1,11 @@
 //! `Vm::connect_vsock` の上限と期限の結合試験（MAC-4・REPAIR-5・#5239）。
 //!
 //! - 既定集合（3 OS）: 公開の上限の定数とエラーの code / message を具体値で照合する
-//! - 実機試験（`#[ignore]`・macOS 限定）: 完了しない要求で枠が上限で止まり、停止と再起動で戻ることを
+//! - 実機試験（`#[ignore]`・macOS 限定）: 完了しない要求で枠が上限で止まり、停止と再起動の後の結果を
 //!   公開入口で確かめる。実機の担当は #2282
-//! - 締め切り後にキューで実行された要求を VZ へ出さないことは、公開 API から VZ への要求の有無を観測できないため、
-//!   偽の VM を差し込む `src/vm/driver_tests.rs` の単体試験で照合する
+//! - 締め切り後にキューで実行された要求を VZ へ出さないこと、停止・再起動で枠が戻らず上限で固定のエラーが続くこと
+//!   （#5382 までの限界）は、公開 API から VZ の block の保持を作れないため、偽の VM を差し込む
+//!   `src/vm/driver_tests.rs` の試験で照合する
 
 use fandhe_container_platform_macos::vsock::{MAX_VSOCK_CONNECTS_IN_FLIGHT, VsockConnectError};
 
@@ -29,8 +30,10 @@ mod common;
 mod vm_guest;
 
 /// MAC-4・REPAIR-5・#5239: 実機の VM で、待ち受けの無いポートへの期限切れを上限 + 1 回続けると、
-/// `TooManyInFlight` は期限切れが上限回数に達した後にしか出ず、停止後は `NotRunning`、
-/// 再起動後は枠が戻って拒否されない。
+/// `TooManyInFlight` は期限切れが上限回数に達した後にしか出ず、停止後は `NotRunning`。
+/// 枠は停止・再起動では戻さないため、停止前に枠が尽きていれば再起動後も `TooManyInFlight` があり得る
+/// （VZ が停止で block を解放すれば戻る。どちらかは stderr の `vsock_connect: after restart` 行に残す）。
+/// 停止前に枠が尽きていなければ、再起動後に拒否されない。
 ///
 /// 実機前提（実機 macOS 13 以上・`com.apple.security.virtualization` 付き署名・ゲスト資産）。実機の担当は #2282。
 /// VZ が期限切れの block を解放するか・ゲストが RST を返すか（`ConnectFailed`）は環境依存のため、結果の内訳は
@@ -95,8 +98,14 @@ fn repair5_5239_real_vm_timeouts_and_in_flight_limit() {
     );
     vm.start().expect("restart");
     match vm.connect_vsock(port, MIN_OP_TIMEOUT) {
-        Err(VsockConnectError::Timeout { .. } | VsockConnectError::ConnectFailed { .. }) => {}
-        other => panic!("not recovered after restart: {:?}", other.map(|_| ())),
+        Err(VsockConnectError::Timeout { .. } | VsockConnectError::ConnectFailed { .. }) => {
+            eprintln!("vsock_connect: after restart slots=available");
+        }
+        Err(VsockConnectError::TooManyInFlight { limit }) if too_many > 0 => {
+            assert_eq!(limit, MAX_VSOCK_CONNECTS_IN_FLIGHT);
+            eprintln!("vsock_connect: after restart slots=exhausted");
+        }
+        other => panic!("unexpected result after restart: {:?}", other.map(|_| ())),
     }
     vm.shutdown().expect("shutdown");
 }

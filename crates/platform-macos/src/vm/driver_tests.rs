@@ -371,40 +371,47 @@ mod vsock {
         );
     }
 
-    /// REPAIR-5・MAC-4・#5239: VZ が完了を返さない要求は期限切れの後も枠を持ち、上限で `TooManyInFlight`。
-    /// 停止で 0 に戻り、起動し直せば接続できる。停止前の block の解放は停止後の数を減らさない。
+    /// REPAIR-5・MAC-4・ERR-1・#5239: VZ が完了を返さない要求は期限切れの後も枠を持ち、上限で `TooManyInFlight`。
+    /// 停止・再起動でも枠は戻らず、同じ固定のエラーが続く（block の解放を確かめずに戻さない。#5382）。
+    /// 溜まった block が解放されて初めて接続できる。
     #[test]
-    fn repair5_5239_driver_vsock_held_blocks_exhaust_slots_until_stop() {
+    fn repair5_5239_driver_vsock_held_blocks_keep_slots_across_stop_and_restart() {
         let h = harness(OpTimeouts::default());
         assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
         fill_held(&h, 5002);
-        let err = h
-            .driver
-            .connect_vsock(port(5003), DEFAULT_VSOCK_CONNECT_TIMEOUT)
-            .map(|_| ())
-            .unwrap_err();
-        assert_eq!(err, VsockConnectError::TooManyInFlight { limit: 8 });
-        assert_eq!(err.code(), "vsock.too_many_in_flight");
+        let too_many = || {
+            let err = h
+                .driver
+                .connect_vsock(port(5003), DEFAULT_VSOCK_CONNECT_TIMEOUT)
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(err, VsockConnectError::TooManyInFlight { limit: 8 });
+            assert_eq!(err.code(), "vsock.too_many_in_flight");
+        };
+        too_many();
+
+        for _ in 0..2 {
+            assert_eq!(h.driver.run_op(VmOp::Stop), Ok(()));
+            assert_eq!(h.driver.vsock_in_flight.count(), 8);
+            assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
+            assert_eq!(h.driver.vsock_in_flight.count(), 8);
+            too_many();
+        }
+        // 停止・再起動の後も VZ へ出た要求は上限の 8 件のまま（積み増していない）。
         assert_eq!(h.fake.vsock.lock().unwrap().ports.len(), 8);
 
-        assert_eq!(h.driver.run_op(VmOp::Stop), Ok(()));
-        assert_eq!(h.driver.vsock_in_flight.count(), 0);
-        assert_eq!(h.driver.run_op(VmOp::Start), Ok(()));
         let old = {
             let mut v = h.fake.vsock.lock().unwrap();
             v.hold = false;
             std::mem::take(&mut v.held)
         };
+        drop(old);
+        assert_eq!(h.driver.vsock_in_flight.count(), 0);
         let stream = h
             .driver
             .connect_vsock(port(5004), DEFAULT_VSOCK_CONNECT_TIMEOUT)
             .unwrap();
         assert_eq!(stream.port(), port(5004));
-        let kept = h.driver.vsock_in_flight.try_acquire().unwrap();
-        drop(old);
-        assert_eq!(h.driver.vsock_in_flight.count(), 1);
-        drop(kept);
-        assert_eq!(h.driver.vsock_in_flight.count(), 0);
     }
 
     /// REPAIR-5・MAC-4・#5239: 遅れた完了 1 つ・呼ばれずに解放された block 1 つで、それぞれ 1 枠戻る。

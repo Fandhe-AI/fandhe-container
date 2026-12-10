@@ -53,6 +53,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 #[derive(Debug, Clone)]
 pub struct KeeperClient {
     socket: PathBuf,
+    share: PathBuf,
 }
 
 impl KeeperClient {
@@ -60,7 +61,13 @@ impl KeeperClient {
     pub fn new(base: &Path) -> Result<Self, TraitError> {
         let dir = RuntimeDir::ensure_under(base).map_err(from_plugin)?;
         let socket = dir.socket_path(SOCKET_NAME).map_err(from_plugin)?;
-        Ok(Self { socket })
+        let share = dir.path().join(super::backend::SHARE_DIR_NAME);
+        Ok(Self { socket, share })
+    }
+
+    /// plugin-macos へ渡す共有ルート（保持役が起動時に 0700 で作る。中身の検証は使う側が行う）。
+    pub fn share_root(&self) -> &Path {
+        &self.share
     }
 
     /// 保持役の socket のパス（`base` 直下。保持役の bind 先と同じ）。

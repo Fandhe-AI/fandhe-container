@@ -631,9 +631,16 @@ mod tests {
             }
             // ワイルドカードなし: コマンド追加時に argv / 期待値の定義漏れをコンパイルエラーにする。
             let (argv, exit, stdout): (Vec<&str>, u8, &str) = match command {
+                // macOS（plugin あり）は保持役の経路が書き込める root を保持役に触れる前に断る（UNIMPLEMENTED=8。MAC-4）。
                 Command::Create => (
                     vec!["create", "--bundle", b, "c1"],
-                    if linux { 0 } else { 5 },
+                    if linux {
+                        0
+                    } else if cfg!(all(target_os = "macos", feature = "plugin")) {
+                        8
+                    } else {
+                        5
+                    },
                     "",
                 ),
                 // Linux の start は supervisor の bin を CLI の隣から探す。テスト実行ファイルの隣には無いため FAILED_PRECONDITION（5）

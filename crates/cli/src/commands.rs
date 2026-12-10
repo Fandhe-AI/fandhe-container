@@ -43,7 +43,7 @@
 //!   許可済みハッシュ一覧の読み込み（I5・#4697。設計は docs/design/plugin-hash-allowlist.md）と、macOS の起動と死活確認
 //!   （core の入口 `open_backend_runtime` へ W8・#4705 で配線。設計は docs/design/plugin-backend-wiring.md）は配線済みだが、
 //!   都度起動ではコマンドをまたいでコンテナを保てず操作の往復をしない（`DetachedLifecycleUnsupported`。設計 4.4 の段階 1）。
-//!   macOS の start・stop・kill・state だけは VM 保持役へ中継する（`keeper_relay`。#2281・MAC-4）。
+//!   macOS の create・start・stop・kill・state だけは VM 保持役へ中継する（`keeper_relay`。#2281・MAC-4）。
 //!   それ以外の非 Linux のコマンドは fail-closed に失敗する（候補なし・一覧なし・段階 1 は `FAILED_PRECONDITION`（5）、
 //!   信頼性検証の拒否は `PERMISSION_DENIED`（6）、Windows ホストは `UNIMPLEMENTED`（8）。全種別は `plugin_backend` の
 //!   `BackendFailure`）。plugin 解決の失敗の
@@ -75,8 +75,10 @@ mod image;
 mod image_refs;
 mod image_root;
 mod image_unpack;
-// macOS の start・stop・kill・state の VM 保持役への中継（#2281・MAC-4）。本番の呼び出し元は macOS だけ。試験は unix でも
+// macOS の create・start・stop・kill・state の VM 保持役への中継（#2281・MAC-4）。本番の呼び出し元は macOS だけ。試験は unix でも
 // 組み、Linux の PR の CI で回す（保持役の窓口は unix の UDS で、OS 固有の処理は本番入口の側にだけある）。
+#[cfg(all(feature = "plugin", any(target_os = "macos", all(test, unix))))]
+mod keeper_bundle;
 #[cfg(all(feature = "plugin", any(target_os = "macos", all(test, unix))))]
 mod keeper_relay;
 mod kill_signal;
@@ -572,6 +574,12 @@ pub fn run_to<I: IntoIterator<Item = OsString>>(args: I, stdout: &mut dyn Write)
         ));
     }
     match command {
+        #[cfg(all(target_os = "macos", feature = "plugin"))]
+        Command::Create => match parse_create(tail) {
+            Ok(a) => keeper_relay::run_create(&global, &a),
+            Err(_) => usage(),
+        },
+        #[cfg(not(all(target_os = "macos", feature = "plugin")))]
         Command::Create => match parse_create(tail) {
             Ok(a) => create_start::run_create(&global, &a),
             Err(_) => usage(),

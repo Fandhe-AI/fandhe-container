@@ -1,19 +1,18 @@
-//! macOS の `start`・`stop`・`kill`・`state` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
+//! macOS の `create`・`start`・`stop`・`kill`・`state` を VM 保持役（`<--root>/@vm-keeper`）へ中継する（設計 4.4 の B。MAC-4・CLI-1）。
 //!
-//! - 手順: 要求の検証 → plugin の検証と死活確認（`plugin_backend::check_backend`）→ 保持役の起動か確認
-//!   （`KeeperClient::ensure_running`）→ 中継（`KeeperClient::relay`）→ 応答の ID・種別・状態の照合
-//! - 再送: 保持役が要求を受けていないと確かな `RelayError::NotSent` だけ、起動の確認から 1 回やり直す。
-//!   `Unknown`（実行の有無が不明）・`Replied`（plugin が実行した後の失敗を含む）は再送せず失敗で返す
-//! - 計測（REPAIR-4）: 起動の確認は `vm_keeper_ensure`、中継は試行ごとに `vm_keeper_relay.<種類>.<結果>` を 1 件、
-//!   コマンド全体は `start`・`kill`（stop も）・`state` を 1 件記録する。応答の照合に外れた試行は `mismatch` の失敗。
-//!   stop は結果を `vm_keeper_stop.<結果>` で 1 件足す。要求の中身・ID は記録しない
-//! - 試験: 本番の入口は macOS だけ。本体 [`run_with`] は unix で組み、偽の保持役の socket で CLI の引数から通す
-//! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒が上限で、最大 2 試行。stop はこれに猶予と SIGKILL の後の
+//! - 手順: 要求の検証 → plugin の検証と死活確認 → 保持役の起動か確認 → 中継 → 応答の ID・種別・状態の照合
+//! - create: 所属の登録 → bundle の配置（`keeper_bundle`）→ 中継。失敗は bundle、登録の順に片付け、
+//!   結果が不明（`Unsure`）なら作られたかもしれないので片付けない
+//! - 再送: 要求を受けていないと確かな `RelayError::NotSent` だけ、起動の確認から 1 回やり直す。`Unknown`・`Replied` は再送しない
+//! - 計測（REPAIR-4）: 起動の確認は `vm_keeper_ensure`、中継は試行ごとに `vm_keeper_relay.<種類>.<結果>`、
+//!   create は `vm_keeper_register`・`vm_keeper_create_cleanup.<段>`、stop は `vm_keeper_stop.<結果>`、コマンド全体を 1 件。
+//!   照合に外れた試行は `mismatch` の失敗。要求の中身・ID は記録しない
+//! - 期限（REPAIR-5）: 1 試行は起動の確認 10 秒と中継 15 秒、最大 2 試行。登録・解除は各 5 秒。stop は猶予と SIGKILL の後の
 //!   待ちを足した分で有界（[`stop_relayed`]）。実 VM で未計測（#5322）
-//! - state: 応答の照合までを通す。OCI state の `bundle`・`annotations` を得られない間は成功にせず `UNIMPLEMENTED`
-//!   で返し、失敗は固定文言で出す（設計書「2 本目の 2 本目の記録（state）」）
-//! - 未配線: create・delete は従来どおり `plugin_backend::unavailable` で止まる
-//!   （設計は docs/design/macos-shared-vm.md「#2281 ③ の記録」）
+//! - state: `bundle`・`annotations` を得られない間は成功にせず `UNIMPLEMENTED`、失敗は固定文言
+//! - 試験: 本番の入口は macOS だけ。本体 [`run_with`] は unix で組み、偽の保持役の socket で CLI の引数から通す
+//! - 未配線: delete は従来どおり `plugin_backend::unavailable` で止まり、create の登録と bundle が残る
+//!   （設計は docs/design/macos-shared-vm.md「3 本目の記録（create と所属の登録）」）
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,8 +24,8 @@ use fandhe_container_core::traits::{
     ContainerId, ContainerState, ContainerStatus, ErrorCode, KillTarget, TraitError,
 };
 use fandhe_container_plugin::runtime_rpc::{
-    IdBody, KillBody, RuntimeId, RuntimeKillTarget, RuntimeRequest, RuntimeResponse, RuntimeSignal,
-    RuntimeState, StatusBody,
+    CreateBody, IdBody, KillBody, RuntimeAnnotations, RuntimeBundle, RuntimeId, RuntimeKillTarget,
+    RuntimeRequest, RuntimeResponse, RuntimeSignal, RuntimeState, StatusBody,
 };
 use fandhe_container_supervisor::vm_keeper::client::{
     ENSURE_RUNNING_TIMEOUT_DEFAULT, KeeperClient, RelayError, spawn_keeper,
@@ -34,8 +33,13 @@ use fandhe_container_supervisor::vm_keeper::client::{
 use fandhe_container_supervisor::vm_keeper::protocol::relay_kind;
 
 use super::CliExit;
-use super::args::{GlobalArgs, KillArgs, StartArgs, StateArgs, StopArgs};
-use super::create_start::{build_audit_policy, build_start_request, export_ops};
+use super::args::{
+    CreateArgs, CreateOptionArgs, GlobalArgs, KillArgs, StartArgs, StateArgs, StopArgs,
+};
+use super::create_start::{
+    build_audit_policy, build_create_request, build_start_request, export_ops,
+};
+use super::keeper_bundle;
 use super::stop_delete::{build_kill_request, build_stop_request};
 
 /// 状態ルートの下の保持役の基準ディレクトリ名（`ContainerId` に使えない `@` で始め、状態ストアの一覧に混ざらない）。
@@ -53,6 +57,8 @@ enum Expect {
     Running,
     /// kill・state: 形の正しい状態ならどれでも受ける（plugin が観測した値）。
     AnyState,
+    /// create: 作成済みだけ受ける（plugin-macos の create は成功で created を返す）。
+    Created,
 }
 
 /// 本番入口の macOS の `start`（成功時は何も出さない。OCI の start 互換）。
@@ -90,6 +96,173 @@ pub(super) fn run_state(global: &GlobalArgs, args: &StateArgs) -> CliExit {
         || state_request(args),
         single(relayed_state),
     ))
+}
+
+/// 本番入口の macOS の `create`（成功時は何も出さない）。手順は [`create_relayed`]。
+#[cfg(target_os = "macos")]
+pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
+    let r = run(
+        global,
+        "create",
+        || create_plan(global, args),
+        create_relayed,
+    );
+    lifecycle_exit(LifecycleOp::Create, r)
+}
+
+/// create の中継の材料（検証済みの ID・annotations と、読んだ bundle）。
+#[derive(Debug)]
+struct CreatePlan {
+    id: ContainerId,
+    annotations: RuntimeAnnotations,
+    source: keeper_bundle::Source,
+}
+
+/// create の要求を検証し、bundle を読む（保持役・共有ルートには触らない）。
+///
+/// - ネットワーク系・pasta・起動オプションの指定は Linux の create と同じ順で先に検査する（`INVALID_ARGUMENT` が優先）
+/// - 保持役の経路で運べない指定（`--label` 以外の起動オプション・`--image`・pasta）は黙って捨てず `UNIMPLEMENTED`
+/// - ID・bundle・label は Linux の create と同じ検査（`build_create_request`）を通す
+fn create_plan(global: &GlobalArgs, args: &CreateArgs) -> Result<CreatePlan, TraitError> {
+    let named = super::create_network::check_network_options(
+        &args.options.network,
+        super::create_network::resolve_publish_privilege,
+    )?;
+    super::create_pasta::decide(
+        global.pasta.as_ref(),
+        named.is_some(),
+        super::create_pasta::detect_install()?,
+    )?;
+    super::create_options::document_of(&args.options, None)?;
+    let only_labels = CreateOptionArgs {
+        labels: args.options.labels.clone(),
+        ..CreateOptionArgs::default()
+    };
+    if args.image.is_some() || global.pasta.is_some() || args.options != only_labels {
+        return Err(TraitError::new(
+            ErrorCode::Unimplemented,
+            "create through the vm keeper accepts only --label yet",
+        ));
+    }
+    let req = build_create_request(args)?;
+    let annotations = RuntimeAnnotations::new(
+        req.annotations()
+            .iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned())),
+    )
+    .map_err(|_| unencodable())?;
+    let source = keeper_bundle::read_source(req.bundle())?;
+    Ok(CreatePlan {
+        id: req.id().clone(),
+        annotations,
+        source,
+    })
+}
+
+/// create を保持役へ中継する。順序は 所属の登録 → bundle の配置 → 中継（設計書「3 本目の記録」）。
+///
+/// - 登録の失敗（衝突・不明を含む）は何も片付けずに返す（他の create の登録・bundle を消さない）
+/// - 配置・中継が失敗したら bundle を消してから登録を外す。ただし中継の結果が不明（[`Failed::Unsure`]）なら、
+///   作られたかもしれないので片付けない（delete で外す）
+/// - 記録: 登録を `vm_keeper_register`、片付けを段ごとに（[`create_cleanup`]）
+fn create_relayed(keeper: &Keeper, recorder: &OpRecorder, plan: CreatePlan) -> Result<(), Failed> {
+    ensure_keeper(&keeper.client, &keeper.exe, &keeper.base, recorder).map_err(Failed::Relay)?;
+    let started = Instant::now();
+    let registered = keeper
+        .client
+        .register(&plan.id)
+        .and_then(|r| r.into_result());
+    record(
+        recorder,
+        "vm_keeper_register",
+        registered.is_ok(),
+        started.elapsed(),
+    );
+    registered.map_err(Failed::Relay)?;
+    let dir = match keeper_bundle::create_dir(keeper.client.share_root(), &plan.id) {
+        Ok(dir) => dir,
+        Err(e) => {
+            return Err(create_cleanup(
+                keeper,
+                recorder,
+                &plan.id,
+                None,
+                Failed::Relay(e),
+            ));
+        }
+    };
+    let relayed = keeper_bundle::fill(&dir, &plan.source)
+        .map_err(Failed::Relay)
+        .and_then(|()| {
+            let bundle = dir
+                .to_str()
+                .and_then(|p| RuntimeBundle::new(p).ok())
+                .ok_or_else(|| Failed::Relay(unencodable()))?;
+            let req = RuntimeRequest::Create(CreateBody {
+                id: runtime_id(plan.id.as_str()).map_err(Failed::Relay)?,
+                bundle,
+                annotations: plan.annotations,
+                instance: None,
+            });
+            keeper.relay(&req, Expect::Created, recorder, Spawn::Yes)
+        });
+    match relayed {
+        Ok(_) => Ok(()),
+        Err(e @ Failed::Unsure(_)) => Err(e),
+        Err(e) => Err(create_cleanup(keeper, recorder, &plan.id, Some(&dir), e)),
+    }
+}
+
+/// create の失敗の後に、置いた bundle（あれば）を消してから登録を外す。
+///
+/// - 記録: 段ごとに `vm_keeper_create_cleanup.remove`（bundle があるときだけ）・`vm_keeper_create_cleanup.unregister`
+/// - 戻り値: 元の失敗（code は変えない）。片付けで残したものがあれば文言に固定文言で添える
+fn create_cleanup(
+    keeper: &Keeper,
+    recorder: &OpRecorder,
+    id: &ContainerId,
+    dir: Option<&Path>,
+    failed: Failed,
+) -> Failed {
+    let removed = dir.is_none_or(|d| {
+        let started = Instant::now();
+        let ok = keeper_bundle::remove(d).is_ok();
+        record(
+            recorder,
+            "vm_keeper_create_cleanup.remove",
+            ok,
+            started.elapsed(),
+        );
+        ok
+    });
+    let started = Instant::now();
+    let unregistered = keeper
+        .client
+        .unregister(id)
+        .and_then(|r| r.into_result())
+        .is_ok();
+    record(
+        recorder,
+        "vm_keeper_create_cleanup.unregister",
+        unregistered,
+        started.elapsed(),
+    );
+    let left = match (removed, unregistered) {
+        (true, true) => return failed,
+        (false, true) => "the placed bundle",
+        (true, false) => "the registration",
+        (false, false) => "the placed bundle and the registration",
+    };
+    failed.map(|e| {
+        let added = TraitError::new(
+            e.code(),
+            format!("{}; cleanup left {left} behind", e.message()),
+        );
+        match e.detail() {
+            Some(d) => added.with_detail(d),
+            None => added,
+        }
+    })
 }
 
 /// 要求の構築から中継までを通し、計測を書き出す。要求が不正なら状態ルートも保持役も触らない。
@@ -168,7 +341,8 @@ enum Spawn {
 
 impl Keeper {
     /// 1 要求を中継し、照合済みの状態を返す（`NotSent` だけ 1 回やり直す。[`relay_with_retry`]）。
-    /// 最後の試行で保持役・plugin が失敗を答えたら [`Failed::Replied`]、ほかの失敗は [`Failed::Relay`]。
+    /// 最後の試行で保持役・plugin が失敗を答えたら [`Failed::Replied`]、結果が不明か応答が合わなければ
+    /// [`Failed::Unsure`]、ほかの失敗は [`Failed::Relay`]。
     /// `Spawn::No` の通信の `NOT_FOUND`（保持役の socket が無い）は、コンテナの不在と読ませないよう `UNAVAILABLE`。
     fn relay(
         &self,
@@ -177,7 +351,7 @@ impl Keeper {
         recorder: &OpRecorder,
         spawn: Spawn,
     ) -> Result<ContainerStatus, Failed> {
-        let mut replied = false;
+        let (mut replied, mut unsure) = (false, false);
         relay_with_retry(
             req,
             expect,
@@ -189,11 +363,14 @@ impl Keeper {
             |r| {
                 let out = self.client.relay(r);
                 replied = matches!(out, Err(RelayError::Replied(_)));
+                // 応答を受けた（`Ok`）のに失敗で終わるのは照合の外れだけ。
+                unsure = matches!(out, Ok(_) | Err(RelayError::Unknown(_)));
                 out
             },
         )
         .map_err(|e| match (replied, spawn) {
             (true, _) => Failed::Replied(e),
+            _ if unsure => Failed::Unsure(e),
             (false, Spawn::No) if e.code() == ErrorCode::NotFound => Failed::Relay(
                 TraitError::new(ErrorCode::Unavailable, "the vm keeper is not running"),
             ),
@@ -211,12 +388,23 @@ enum Failed {
     Relay(TraitError),
     /// 最後の試行で保持役・plugin が失敗を答えた（`RelayError::Replied`）。
     Replied(TraitError),
+    /// 最後の試行の結果が不明（`RelayError::Unknown`）か、応答が要求に合わない。plugin が実行したかもしれない。
+    Unsure(TraitError),
 }
 
 impl Failed {
+    fn map(self, f: impl FnOnce(TraitError) -> TraitError) -> Self {
+        match self {
+            Self::Setup(e) => Self::Setup(f(e)),
+            Self::Relay(e) => Self::Relay(f(e)),
+            Self::Replied(e) => Self::Replied(f(e)),
+            Self::Unsure(e) => Self::Unsure(f(e)),
+        }
+    }
+
     fn into_error(self) -> TraitError {
         match self {
-            Self::Setup(e) | Self::Relay(e) | Self::Replied(e) => e,
+            Self::Setup(e) | Self::Relay(e) | Self::Replied(e) | Self::Unsure(e) => e,
         }
     }
 }
@@ -242,10 +430,10 @@ fn state_exit(r: Result<(), Failed>) -> CliExit {
         }
         Err(Failed::Setup(e)) => super::list_logs::store_open_failure(&e),
         Err(Failed::Replied(e)) => CliExit::failed(e.code()),
-        Err(Failed::Relay(e)) if e.code() == ErrorCode::NotFound => {
+        Err(Failed::Relay(e) | Failed::Unsure(e)) if e.code() == ErrorCode::NotFound => {
             CliExit::failed(ErrorCode::Unavailable)
         }
-        Err(Failed::Relay(e)) => CliExit::failed(e.code()),
+        Err(Failed::Relay(e) | Failed::Unsure(e)) => CliExit::failed(e.code()),
     }
 }
 
@@ -562,7 +750,8 @@ fn check_reply(
     resp: RuntimeResponse,
 ) -> Result<ContainerStatus, TraitError> {
     let want = match req {
-        RuntimeRequest::Start(IdBody { id })
+        RuntimeRequest::Create(CreateBody { id, .. })
+        | RuntimeRequest::Start(IdBody { id })
         | RuntimeRequest::State(IdBody { id })
         | RuntimeRequest::Kill(KillBody { id, .. }) => id,
         _ => return Err(mismatch()),
@@ -586,7 +775,12 @@ fn status_from_body(body: StatusBody, expect: Expect) -> Option<ContainerStatus>
         (RuntimeState::Stopped, None, code) => ContainerStatus::stopped(id, code),
         _ => return None,
     };
-    (expect == Expect::AnyState || body.state == RuntimeState::Running).then_some(status)
+    let expected = match expect {
+        Expect::AnyState => true,
+        Expect::Running => body.state == RuntimeState::Running,
+        Expect::Created => body.state == RuntimeState::Created,
+    };
+    expected.then_some(status)
 }
 
 fn mismatch() -> TraitError {
@@ -1039,7 +1233,7 @@ mod tests {
         };
 
         use super::super::super::args::{
-            parse_global, parse_kill, parse_start, parse_state, parse_stop,
+            parse_create, parse_global, parse_kill, parse_start, parse_state, parse_stop,
         };
         use super::*;
         use crate::test_root::{TestRoot, test_root_at};
@@ -1049,16 +1243,22 @@ mod tests {
         enum Mode {
             /// status に `Ok`、中継に要求と同じ ID の状態を返す。
             Answer,
-            /// 最初の status に答える前に listener を閉じて socket を消す（直後の中継は接続できず `NotSent`）。
+            /// n 回目の status に答える前に listener を閉じて socket を消す（直後の中継は接続できず `NotSent`）。
             /// 起動役の印を見てから同じパスへ bind し直し、以後は `Answer`。
-            GoneOnce,
+            GoneAtStatus(u32),
+            /// 登録に `AlreadyRegistered` を返す（ほかは `Answer`）。
+            RegisterTaken,
+            /// create の中継に plugin の失敗（`FAILED_PRECONDITION`）を返す（`Replied`）。
+            CreateRefused,
+            /// `CreateRefused` に加え、登録の解除に `NotRegistered` を返す（片付けの失敗）。
+            CreateRefusedUnregisterFails,
             /// 中継を読んだ後、応答せずに閉じる（`Unknown`）。
             Hangup,
             /// stop の相手。kill に稼働中、state に n 回まで稼働中・以後は停止済みを返す。
             StopAfterStates(u32),
             /// stop の相手。kill に稼働中、state に SIGKILL を受けるまで稼働中・以後は停止済みを返す。
             StopOnSigkill,
-            /// stop の相手。kill に稼働中、state に別 ID の状態を返す（応答の食い違い）。
+            /// stop の相手。kill に稼働中、state・create に別 ID の状態を返す（応答の食い違い）。
             StateOfOther,
             /// stop の相手。kill に稼働中を返した直後に listener を閉じて socket を消し、bind し直さない。
             GoneAfterKill,
@@ -1066,7 +1266,14 @@ mod tests {
 
         struct FakeKeeper {
             stop: Arc<AtomicBool>,
-            thread: Option<JoinHandle<Vec<RuntimeRequest>>>,
+            thread: Option<JoinHandle<Served>>,
+        }
+
+        /// 偽の保持役が受けた要求（中継の中身と、登録・登録の解除を、それぞれ受けた順に）。
+        #[derive(Debug, Default)]
+        struct Served {
+            relays: Vec<RuntimeRequest>,
+            registry: Vec<Request>,
         }
 
         impl FakeKeeper {
@@ -1084,7 +1291,12 @@ mod tests {
             }
 
             /// 止めて、受けた中継の要求を受けた順に返す。
-            fn finish(mut self) -> Vec<RuntimeRequest> {
+            fn finish(self) -> Vec<RuntimeRequest> {
+                self.finish_all().relays
+            }
+
+            /// 止めて、受けた要求をすべて返す。
+            fn finish_all(mut self) -> Served {
                 self.stop.store(true, Ordering::SeqCst);
                 let thread = self.thread.take().expect("thread");
                 thread.join().expect("fake keeper")
@@ -1104,12 +1316,13 @@ mod tests {
             marker: &Path,
             mode: Mode,
             stop: &AtomicBool,
-        ) -> Vec<RuntimeRequest> {
+        ) -> Served {
             let io = RpcTimeout::new(Duration::from_secs(5)).expect("timeout");
             let mut listener = Some(listener);
-            let mut gone_once = mode == Mode::GoneOnce;
+            let mut statuses = 0u32;
             let mut gone_for_good = false;
             let mut got = Vec::new();
+            let mut registry = Vec::new();
             while !stop.load(Ordering::SeqCst) {
                 let Some(l) = listener.as_ref() else {
                     if !gone_for_good && marker.exists() {
@@ -1129,7 +1342,8 @@ mod tests {
                 };
                 let reply = match Request::decode(frame.payload()).expect("request") {
                     Request::Status => {
-                        if std::mem::take(&mut gone_once) {
+                        statuses += 1;
+                        if mode == Mode::GoneAtStatus(statuses) {
                             listener = None;
                             let _ = std::fs::remove_file(socket);
                         }
@@ -1153,18 +1367,48 @@ mod tests {
                             listener = None;
                             let _ = std::fs::remove_file(socket);
                         }
-                        encode_relay_reply(r.id, &Ok(answer(mode, &got))).expect("encode")
+                        let reply = if matches!(
+                            mode,
+                            Mode::CreateRefused | Mode::CreateRefusedUnregisterFails
+                        ) && matches!(r.request, RuntimeRequest::Create(_))
+                        {
+                            Err(TraitError::new(ErrorCode::FailedPrecondition, "refused"))
+                        } else {
+                            Ok(answer(mode, &got))
+                        };
+                        encode_relay_reply(r.id, &reply).expect("encode")
+                    }
+                    req @ (Request::Register(_) | Request::Unregister(_)) => {
+                        let reason = match (mode, &req) {
+                            (Mode::RegisterTaken, Request::Register(_)) => {
+                                Reason::AlreadyRegistered
+                            }
+                            (Mode::CreateRefusedUnregisterFails, Request::Unregister(_)) => {
+                                Reason::NotRegistered
+                            }
+                            _ => Reason::Ok,
+                        };
+                        registry.push(req);
+                        Response {
+                            reason,
+                            refcount: 1,
+                            keeper_pid: std::process::id(),
+                        }
+                        .encode()
                     }
                     other => panic!("unexpected request {other:?}"),
                 };
                 s.write_frame(&Frame::new(reply).expect("frame"), io)
                     .expect("write");
             }
-            got
+            Served {
+                relays: got,
+                registry,
+            }
         }
 
-        /// 受けた最後の要求（`got` の末尾）への応答。既定では start・state に稼働中（pid 42）、kill に停止済みを
-        /// 返す（plugin-macos の応答の形）。stop の相手の振る舞いは [`Mode`] のとおり。
+        /// 受けた最後の要求（`got` の末尾）への応答。既定では start・state に稼働中（pid 42）、kill に停止済み、
+        /// create に作成済み（pid なし）を返す（plugin-macos の応答の形）。stop の相手の振る舞いは [`Mode`] のとおり。
         fn answer(mode: Mode, got: &[RuntimeRequest]) -> RuntimeResponse {
             let req = got.last().expect("request");
             let stop_mode = matches!(
@@ -1174,6 +1418,20 @@ mod tests {
                     | Mode::StateOfOther
                     | Mode::GoneAfterKill
             );
+            if let RuntimeRequest::Create(CreateBody { id, .. }) = req {
+                let id = if mode == Mode::StateOfOther {
+                    rid("other")
+                } else {
+                    id.clone()
+                };
+                return RuntimeResponse::Status(StatusBody {
+                    id,
+                    state: RuntimeState::Created,
+                    pid: None,
+                    exit_code: None,
+                    instance: Some(1),
+                });
+            }
             let (id, stopped) = match req {
                 RuntimeRequest::Start(IdBody { id }) => (id.clone(), false),
                 RuntimeRequest::Kill(KillBody { id, .. }) => (id.clone(), !stop_mode),
@@ -1253,7 +1511,7 @@ mod tests {
                 self.dir.join("ops.jsonl")
             }
 
-            /// `start` / `stop` / `kill` / `state` の引数を解析し、本番の手順で中継する（終了コードの写し方は本番の入口と同じ）。
+            /// `create` / `start` / `stop` / `kill` / `state` の引数を解析し、本番の手順で中継する（終了コードの写し方は本番の入口と同じ）。
             fn run(&self, argv: &[&str]) -> CliExit {
                 let (global, rest) = self.global(argv);
                 let (cmd, args) = rest.split_first().expect("command");
@@ -1299,6 +1557,13 @@ mod tests {
                         );
                         state_exit(r)
                     }
+                    Some("create") => {
+                        let a = parse_create(args).expect("create args");
+                        let build = || create_plan(&global, &a);
+                        let r =
+                            run_with(&global, "create", build, create_relayed, backend, exe, log);
+                        lifecycle_exit(LifecycleOp::Create, r)
+                    }
                     other => panic!("unexpected command {other:?}"),
                 }
             }
@@ -1323,7 +1588,35 @@ mod tests {
                 let client = KeeperClient::new(&base).expect("client");
                 FakeKeeper::start(client.socket_path().to_path_buf(), self.marker(), mode)
             }
+
+            /// 保持役の共有ルート（本番は保持役が起動時に 0700 で作る。偽の保持役は作らないので試験が作る）。
+            fn share(&self) -> PathBuf {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let (global, _) = self.global(&[]);
+                let base = keeper_base(&global).expect("keeper base");
+                let share = KeeperClient::new(&base)
+                    .expect("client")
+                    .share_root()
+                    .to_path_buf();
+                if !share.exists() {
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&share)
+                        .expect("share");
+                }
+                share
+            }
+
+            /// `<dir>/b` に bundle を作る（config.json は `config`、rootfs は空のディレクトリ）。
+            fn bundle(&self, config: &str) -> PathBuf {
+                let b = self.dir.join("b");
+                std::fs::create_dir_all(b.join("rootfs")).expect("rootfs");
+                std::fs::write(b.join("config.json"), config).expect("config");
+                b
+            }
         }
+
+        const CONFIG: &str = r#"{"ociVersion":"1.2.0","root":{"path":"rootfs","readonly":true},"process":{"user":{"uid":0,"gid":0},"args":["/bin/true"],"cwd":"/"},"linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"user"}]}}"#;
 
         fn kill_body(signal: u8) -> RuntimeRequest {
             RuntimeRequest::Kill(KillBody {
@@ -1558,11 +1851,290 @@ mod tests {
         #[test]
         fn mac4_cli1_2281_not_sent_retries_through_spawn() {
             let scene = Scene::new("retry");
-            let keeper = scene.keeper(Mode::GoneOnce);
+            let keeper = scene.keeper(Mode::GoneAtStatus(1));
             assert!(matches!(scene.run(&["kill", "c1"]), CliExit::Success));
             assert_eq!(keeper.finish(), [kill_body(15)]);
             let spawned = std::fs::read_to_string(scene.marker()).expect("marker");
             assert_eq!(spawned, "x\n", "the keeper must be spawned once");
+        }
+
+        /// create の要求（`--label a=b`）を、試験の外から組み立てた期待値として返す（annotations の写し方は本番と同じ）。
+        fn create_body(scene: &Scene, bundle: &Path) -> RuntimeRequest {
+            let a = parse_create(vec![
+                "--bundle".into(),
+                scene.dir.join("b").into_os_string(),
+                "--label".into(),
+                "a=b".into(),
+                "c1".into(),
+            ])
+            .expect("create args");
+            let req = build_create_request(&a).expect("request");
+            let annotations = req
+                .annotations()
+                .iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()));
+            RuntimeRequest::Create(CreateBody {
+                id: rid("c1"),
+                bundle: RuntimeBundle::new(bundle.to_str().expect("utf-8")).expect("bundle"),
+                annotations: RuntimeAnnotations::new(annotations).expect("annotations"),
+                instance: None,
+            })
+        }
+
+        fn mode_of(path: &Path) -> u32 {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::symlink_metadata(path)
+                .expect("lstat")
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+
+        /// 所属を登録してから bundle を共有ルートへ置き、置いた位置で create を中継して成功する（MAC-4・CLI-1）。
+        /// 置いた物は config.json が同じバイト列（0644）、rootfs の通常ファイルは中身と権限（setuid は落とす）、
+        /// symlink は辿らず同じ先で写る。
+        /// 起動の確認は登録の前と中継の試行の前で 2 回（中継の `NotSent` をやり直せるように）。
+        #[test]
+        fn mac4_cli1_2281_create_registers_places_and_relays() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let scene = Scene::new("create");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            std::fs::create_dir(b.join("rootfs/bin")).expect("bin");
+            std::fs::write(b.join("rootfs/bin/tool"), "tool").expect("tool");
+            std::fs::set_permissions(
+                b.join("rootfs/bin/tool"),
+                std::fs::Permissions::from_mode(0o4755),
+            )
+            .expect("chmod");
+            std::os::unix::fs::symlink("/etc/passwd", b.join("rootfs/link")).expect("symlink");
+            let keeper = scene.keeper(Mode::Answer);
+            let b_arg = b.to_str().expect("utf-8");
+            let exit = scene.run(&["create", "--bundle", b_arg, "--label", "a=b", "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            let placed = share.join("c1");
+            let served = keeper.finish_all();
+            assert_eq!(served.relays, [create_body(&scene, &placed)]);
+            assert_eq!(served.registry, [Request::Register(cid("c1"))]);
+            let config = std::fs::read(placed.join("config.json")).expect("config");
+            assert_eq!(config, CONFIG.as_bytes());
+            let tool = placed.join("rootfs/bin/tool");
+            assert_eq!(std::fs::read_to_string(&tool).expect("tool"), "tool");
+            assert_eq!(
+                [placed.as_path(), &placed.join("config.json"), &tool].map(mode_of),
+                [0o755, 0o644, 0o755]
+            );
+            assert_eq!(
+                std::fs::read_link(placed.join("rootfs/link")).expect("link"),
+                Path::new("/etc/passwd")
+            );
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"create\",1,0,1",
+                    "\"vm_keeper_ensure\",2,0,2",
+                    "\"vm_keeper_register\",1,0,1",
+                    "\"vm_keeper_relay.create.ok\",1,0,1",
+                ]
+            );
+        }
+
+        /// 登録が衝突したら（別の create が同じ ID を持つ）、置かず・中継せず・登録も外さずに `ALREADY_EXISTS`。
+        #[test]
+        fn mac4_cli1_2281_create_register_conflict_touches_nothing() {
+            let scene = Scene::new("crtaken");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::RegisterTaken);
+            let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+            let served = keeper.finish_all();
+            assert!(served.relays.is_empty(), "{:?}", served.relays);
+            assert_eq!(served.registry, [Request::Register(cid("c1"))]);
+            assert!(!share.join("c1").exists());
+            let CliExit::Runtime(e) = exit else {
+                panic!("a taken id must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.op(), e.code()),
+                (LifecycleOp::Create, ErrorCode::AlreadyExists)
+            );
+        }
+
+        /// 置き先が既にあれば、それを消さずに登録だけ外して `ALREADY_EXISTS`（中継しない）。
+        #[test]
+        fn mac4_cli1_2281_create_existing_place_is_kept() {
+            let scene = Scene::new("crplace");
+            let share = scene.share();
+            std::fs::create_dir(share.join("c1")).expect("stale");
+            std::fs::write(share.join("c1/keep"), "x").expect("keep");
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::Answer);
+            let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+            let served = keeper.finish_all();
+            assert!(served.relays.is_empty(), "{:?}", served.relays);
+            assert_eq!(
+                served.registry,
+                [Request::Register(cid("c1")), Request::Unregister(cid("c1"))]
+            );
+            assert!(
+                share.join("c1/keep").exists(),
+                "the existing place must be kept"
+            );
+            let CliExit::Runtime(e) = exit else {
+                panic!("an existing place must fail: {exit:?}");
+            };
+            assert_eq!(e.code(), ErrorCode::AlreadyExists);
+        }
+
+        /// plugin が create を失敗で答えたら（`Replied`）、置いた bundle を消してから登録を外し、plugin の失敗を返す。
+        #[test]
+        fn mac4_cli1_2281_create_refused_cleans_up() {
+            let scene = Scene::new("crref");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::CreateRefused);
+            let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+            let served = keeper.finish_all();
+            assert_eq!(served.relays.len(), 1, "{:?}", served.relays);
+            assert_eq!(
+                served.registry,
+                [Request::Register(cid("c1")), Request::Unregister(cid("c1"))]
+            );
+            assert!(
+                !share.join("c1").exists(),
+                "the placed bundle must be removed"
+            );
+            let CliExit::Runtime(e) = exit else {
+                panic!("a refused create must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (ErrorCode::FailedPrecondition, "refused")
+            );
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"create\",0,1,1",
+                    "\"vm_keeper_create_cleanup.remove\",1,0,1",
+                    "\"vm_keeper_create_cleanup.unregister\",1,0,1",
+                    "\"vm_keeper_ensure\",2,0,2",
+                    "\"vm_keeper_register\",1,0,1",
+                    "\"vm_keeper_relay.create.replied\",0,1,1",
+                ]
+            );
+        }
+
+        /// 片付けで登録を外せなければ、段ごとの記録に失敗が残り、元の code のまま残したものを文言で知らせる。
+        #[test]
+        fn mac4_cli1_2281_create_cleanup_failure_is_reported() {
+            let scene = Scene::new("crclf");
+            let share = scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::CreateRefusedUnregisterFails);
+            let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+            let served = keeper.finish_all();
+            assert_eq!(
+                served.registry,
+                [Request::Register(cid("c1")), Request::Unregister(cid("c1"))]
+            );
+            assert!(!share.join("c1").exists(), "the bundle is still removed");
+            let CliExit::Runtime(e) = exit else {
+                panic!("a refused create must fail: {exit:?}");
+            };
+            assert_eq!(
+                (e.code(), e.message()),
+                (
+                    ErrorCode::FailedPrecondition,
+                    "refused; cleanup left the registration behind"
+                )
+            );
+            assert_eq!(
+                scene.ops(),
+                [
+                    "\"create\",0,1,1",
+                    "\"vm_keeper_create_cleanup.remove\",1,0,1",
+                    "\"vm_keeper_create_cleanup.unregister\",0,1,1",
+                    "\"vm_keeper_ensure\",2,0,2",
+                    "\"vm_keeper_register\",1,0,1",
+                    "\"vm_keeper_relay.create.replied\",0,1,1",
+                ]
+            );
+        }
+
+        /// 中継の結果が分からない（`Unknown`）か応答が合わないなら、作られたかもしれないので bundle も登録も残す。
+        #[test]
+        fn mac4_cli1_2281_create_unsure_keeps_bundle_and_registration() {
+            for (tag, mode, code) in [
+                ("crunk", Mode::Hangup, ErrorCode::Unavailable),
+                ("crmis", Mode::StateOfOther, ErrorCode::Internal),
+            ] {
+                let scene = Scene::new(tag);
+                let share = scene.share();
+                let b = scene.bundle(CONFIG);
+                let keeper = scene.keeper(mode);
+                let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+                let served = keeper.finish_all();
+                assert_eq!(served.relays.len(), 1, "{mode:?}");
+                assert_eq!(served.registry, [Request::Register(cid("c1"))], "{mode:?}");
+                assert!(share.join("c1/config.json").exists(), "{mode:?}");
+                let CliExit::Runtime(e) = exit else {
+                    panic!("an unsure create must fail: {exit:?}");
+                };
+                assert_eq!(e.code(), code, "{mode:?}");
+            }
+        }
+
+        /// 中継が `NotSent` なら起動の確認からやり直し、create は 1 回だけ届いて成功する（登録は 1 回）。
+        #[test]
+        fn mac4_cli1_2281_create_not_sent_retries_once() {
+            let scene = Scene::new("crretry");
+            scene.share();
+            let b = scene.bundle(CONFIG);
+            let keeper = scene.keeper(Mode::GoneAtStatus(2));
+            let exit = scene.run(&["create", "--bundle", b.to_str().expect("utf-8"), "c1"]);
+            assert!(matches!(exit, CliExit::Success), "{exit:?}");
+            let served = keeper.finish_all();
+            assert_eq!(served.relays.len(), 1, "{:?}", served.relays);
+            assert_eq!(served.registry, [Request::Register(cid("c1"))]);
+            let spawned = std::fs::read_to_string(scene.marker()).expect("marker");
+            assert_eq!(spawned, "x\n", "the keeper must be spawned once");
+        }
+
+        /// bundle・起動オプションの検証で止まる要求と運べない指定は、保持役に触れず（登録も置き場所も作らず）失敗する。
+        #[test]
+        fn mac4_cli1_2281_create_rejected_before_the_keeper() {
+            let scene = Scene::new("crbad");
+            let share = scene.share();
+            let b = scene.bundle(&CONFIG.replace("\"rootfs\"", "\"../rootfs\""));
+            let b = b.to_str().expect("utf-8");
+            let keeper = scene.keeper(Mode::Answer);
+            let cases: [(&[&str], ErrorCode); 3] = [
+                (&["create", "--bundle", b, "c1"], ErrorCode::InvalidArgument),
+                (
+                    &["create", "--bundle", b, "--ulimit", "bogus", "c1"],
+                    ErrorCode::InvalidArgument,
+                ),
+                (
+                    &["create", "--bundle", b, "--env", "A=1", "c1"],
+                    ErrorCode::Unimplemented,
+                ),
+            ];
+            for (argv, code) in cases {
+                let CliExit::Runtime(e) = scene.run(argv) else {
+                    panic!("{argv:?} must fail");
+                };
+                assert_eq!(e.code(), code, "{argv:?}");
+            }
+            let served = keeper.finish_all();
+            assert!(
+                served.relays.is_empty() && served.registry.is_empty(),
+                "{served:?}"
+            );
+            assert!(!share.join("c1").exists());
+        }
+
+        fn cid(id: &str) -> ContainerId {
+            ContainerId::new(id).expect("id")
         }
 
         /// 応答の無い中継（`Unknown`）はやり直さず、実行されたかもしれないことを示して失敗する。

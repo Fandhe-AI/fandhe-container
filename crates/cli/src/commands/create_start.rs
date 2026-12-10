@@ -214,7 +214,7 @@ fn build_create(
 }
 
 /// ID の文字種と bundle の絶対パスを core の型で検証する（相対パスの解決・canonicalize はしない。SEC-1）。
-fn build_create_request(args: &CreateArgs) -> Result<CreateRequest, TraitError> {
+pub(super) fn build_create_request(args: &CreateArgs) -> Result<CreateRequest, TraitError> {
     let id = ContainerId::new(args.id.as_str())?;
     // `--label` は検証して状態記録の annotations へ直接書く(supervisor を通らない)。
     let annotations = create_options::labels_of(&args.options)?;
@@ -890,6 +890,8 @@ fn create_with_options(
 /// `create_with_image_audited`。SEC-4・OCI-4。Linux のみ。非 Linux は `open_store` が先に失敗するため到達しない）。
 /// core を呼ぶ前に、同じ ID の前のインスタンスが残したコンテナログを best effort で回収する（`reclaim_stale_container_log`。
 /// SUP-7・CLI-1。CRI 側の残りの扱いは `docs/setup/container-log-recovery.md`）。
+// macOS（`plugin` feature あり）では `keeper_relay` が代わりに受け持ち、呼ばれない。
+#[cfg_attr(all(target_os = "macos", feature = "plugin"), allow(dead_code))]
 pub(super) fn run_create(global: &GlobalArgs, args: &CreateArgs) -> CliExit {
     let started = Instant::now();
     let recorder = OpRecorder::new();

@@ -45,9 +45,9 @@ use fandhe_container_oci::auth::{BasicCredentials, RegistryAuth};
 use fandhe_container_oci::config::{ImageRootFs, MAX_CONFIG_BYTES, parse_image_config_rootfs};
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
-    BlobReuse, ImageStore, ManifestComposition, PublishedRootfsDir, PublishedRootfsEntry,
-    PullPublishRequest, PullSession, RecordSettings, RootfsRecordError, StagedBlobWriter, TagKey,
-    UnpackDir, expected_root_owner_for,
+    BlobReuse, ImageStore, ManifestComposition, PullPublishRequest, PullSession, ROOTFS_SUBDIR,
+    RecordMatch, RootfsRecordError, StagedBlobWriter, TagKey, UnpackRecord, check_unpack_record,
+    expected_root_owner_for, inspect_published_entry, verify_private_meta, write_unpack_record,
 };
 use fandhe_container_oci::instrument::{NoopOciOpRecorder, OciOpRecorder};
 use fandhe_container_oci::layer::extract::{
@@ -144,12 +144,24 @@ impl PullError {
         out
     }
 
-    /// 展開記録の settings 部の失敗の理由を固定文言へ写す。分類は oci の [`RootfsRecordError::code`] のまま。
+    /// 展開記録とキャッシュのエントリの失敗の理由を固定文言へ写す。分類は oci の [`RootfsRecordError::code`] のまま
+    /// （ストアの失敗は [`Self::from_store`]）。
     pub(crate) fn from_record(err: RootfsRecordError) -> Self {
-        let message = match err {
-            RootfsRecordError::RootNotMapped => "id mapping does not cover the container root user",
-            RootfsRecordError::IdMappingMismatch => ID_MAPPING_MISMATCH,
-            RootfsRecordError::SettingsMismatch => SETTINGS_MISMATCH,
+        use RootfsRecordError as E;
+        let message = match &err {
+            E::RootNotMapped => "id mapping does not cover the container root user",
+            E::IdMappingMismatch => ID_MAPPING_MISMATCH,
+            E::SettingsMismatch => SETTINGS_MISMATCH,
+            E::NotPlainDirectory => "image cache path is not a plain directory",
+            E::UnexpectedOwner => "image cache directory has an unexpected owner",
+            E::WritableByOthers => "image cache directory is writable by other users",
+            E::EntryNotTrusted => "image rootfs cache entry is not trusted",
+            E::RecordMissing => "image rootfs cache entry has no unpack record",
+            E::RecordNotTrusted => "image rootfs unpack record is not trusted",
+            E::RecordUnreadable => "image rootfs unpack record could not be read",
+            E::RecordTooLarge => "image rootfs unpack record exceeds the size limit",
+            E::RecordWriteFailed => "failed to record the image rootfs unpack settings",
+            E::Store(e) => return Self::from_store(e),
         };
         Self::new(err.code(), message)
     }
@@ -753,14 +765,14 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
         let parent_meta = rootfs_parent
             .metadata()
             .map_err(|e| PullError::from_store(&e))?;
-        verify_private_meta(&parent_meta, blob_owner)?;
+        verify_private_meta(&parent_meta, blob_owner).map_err(PullError::from_record)?;
         let rootfs_dir = rootfs_parent
             .ensure_sha256()
             .map_err(|e| PullError::from_store(&e))?;
         let sha_meta = rootfs_dir
             .metadata()
             .map_err(|e| PullError::from_store(&e))?;
-        verify_private_meta(&sha_meta, blob_owner)?;
+        verify_private_meta(&sha_meta, blob_owner).map_err(PullError::from_record)?;
         let published_path = self.config.cache_dir.join("rootfs").join("sha256");
         // 公開済みでも件数の照合を飛ばさない（余分な layer を足した不整合な manifest を成功させない。OCI-1）。
         if manifest.layers.len() != rootfs_cfg.diff_ids().len() {
@@ -769,16 +781,23 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
                 "image layer count does not match the config",
             ));
         }
-        let record = self.unpack_record(manifest)?;
+        let record = UnpackRecord::new(
+            &manifest.config.digest,
+            &self.config.extract_options,
+            &manifest.layers,
+        );
         let root_owner = self.expected_root_owner(blob_owner)?;
         // 公開済みの命中は、同じ config・同じ展開設定の記録があるときに限る。layer の表現（圧縮 blob の digest・
         // mediaType）が違うだけなら、config の diff_ids が同じため展開物は同じ。その場合は今回の descriptor で
         // 展開を検証するだけで（公開はしない）成功とする（OCI-1）。
         let mut verify_only = false;
         if let Some(entry) =
-            inspect_published_entry(&rootfs_dir, &manifest.config.digest, blob_owner, root_owner)?
+            inspect_published_entry(&rootfs_dir, &manifest.config.digest, blob_owner, root_owner)
+                .map_err(PullError::from_record)?
         {
-            match check_unpack_record(&entry, &record, blob_owner)? {
+            match check_unpack_record(&entry, &record, blob_owner)
+                .map_err(PullError::from_record)?
+            {
                 RecordMatch::Exact => {
                     session
                         .sync_published_rootfs_dir(&rootfs_dir)
@@ -853,7 +872,7 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
         staged_entry
             .sync_filesystem()
             .map_err(|e| PullError::from_store(&e))?;
-        write_unpack_record(&staged_entry, &record)?;
+        write_unpack_record(&staged_entry, &record).map_err(PullError::from_record)?;
         // 記録の名前を公開の前に永続化する（記録の無いエントリが公開後に残ると、照合で拒否され続ける）。
         staged_entry.sync().map_err(|e| PullError::from_store(&e))?;
         // 公開先のパスが、開いた公開先と同じ実体であることを公開の前に確かめる（fd 起点の操作は検査済みの実体にだけ届き、
@@ -876,7 +895,7 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
                 blob_owner,
                 root_owner,
             ) {
-                check_unpack_record(&entry, &record, blob_owner)?;
+                check_unpack_record(&entry, &record, blob_owner).map_err(PullError::from_record)?;
                 session
                     .sync_published_rootfs_dir(&rootfs_dir)
                     .map_err(|e| PullError::from_store(&e))?;
@@ -890,27 +909,6 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
         session
             .sync_published_rootfs_dir(&rootfs_dir)
             .map_err(|e| PullError::from_store(&e))
-    }
-
-    /// 展開結果を決める入力（config・所有者と特殊ビットの設定）と、今回の layer の表現を記録にする。
-    /// 公開済み rootfs の再利用可否は、この記録が展開時のものと一致するかで決める（#2323・OCI-1・SEC-5）。
-    fn unpack_record(&self, manifest: &ImageManifest) -> Result<UnpackRecord, PullError> {
-        let settings = RecordSettings::new(&manifest.config.digest, &self.config.extract_options);
-        let mut layers = String::new();
-        for d in &manifest.layers {
-            layers.push_str("layer=");
-            layers.push_str(d.digest.as_str());
-            layers.push(' ');
-            layers.extend(d.media_type.chars().map(|c| {
-                if c.is_control() || c.is_whitespace() {
-                    '_'
-                } else {
-                    c
-                }
-            }));
-            layers.push('\n');
-        }
-        Ok(UnpackRecord { settings, layers })
     }
 
     /// 公開済み rootfs の root が持つべき所有 uid。`ChownMapped` では展開が root を写像先（コンテナ uid 0 の
@@ -1392,11 +1390,12 @@ pub(crate) fn blobs_dir(store: &ImageStore, probe_owner: u32) -> Result<TrustedD
     verify_private_meta(
         &parent.metadata().map_err(|e| PullError::from_store(&e))?,
         owner,
-    )?;
+    )
+    .map_err(PullError::from_record)?;
     let sha256 = parent
         .ensure_sha256()
         .map_err(|e| PullError::from_store(&e))?;
-    verify_private_meta(&sha256, owner)?;
+    verify_private_meta(&sha256, owner).map_err(PullError::from_record)?;
     Ok(TrustedDir { owner })
 }
 
@@ -1546,185 +1545,12 @@ fn read_verified_config_file_inner(
     parse_image_config_rootfs(&body).map_err(|e| PullError::from_config(&e))
 }
 
-/// 公開済みエントリ内の展開物のディレクトリ名。
-pub(crate) const ROOTFS_SUBDIR: &str = "rootfs";
-/// 公開済みエントリ内の展開時の設定の記録のファイル名。
-pub(crate) const RECORD_FILE: &str = "unpack-record";
-
-/// 展開時の設定の記録。`settings` は展開結果を決める入力（config・所有者・特殊ビット）、`layers` は今回の layer の
-/// 表現（圧縮 blob の digest と mediaType）。
-struct UnpackRecord {
-    settings: RecordSettings,
-    layers: String,
-}
-
-/// 記録との照合結果。
-enum RecordMatch {
-    /// 設定も layer の表現も一致する。
-    Exact,
-    /// 設定は一致し、layer の表現だけ違う（同じ config = 同じ diff_ids の再圧縮など）。
-    SameImageOtherLayers,
-}
-
-/// 公開済みエントリの有無を確かめる。有って信頼できれば `Some`、無ければ `None`、有るのに信頼できなければ拒否する
-/// （消さない）。信頼条件はキャッシュのディレクトリと同じ（symlink でない・所有者一致・group/other 書き込みなし）。
-/// エントリ（管理プロセス所有）と中の `rootfs/`（`root_owner` 所有）の両方を、検査済み root の fd 起点で開いたハンドルの
-/// メタデータで見る（パスで辿り直さない。OCI-7・SEC-1・CRI-3）。pull の命中判定と create の入口が共有する。
-pub(crate) fn inspect_published_entry(
-    dir: &PublishedRootfsDir,
-    image_id: &Digest,
-    owner: u32,
-    root_owner: u32,
-) -> Result<Option<PublishedRootfsEntry>, PullError> {
-    let untrusted = || {
-        PullError::new(
-            OciErrorCode::FailedPrecondition,
-            "image rootfs cache entry is not trusted",
-        )
-    };
-    let entry = match dir.open_entry(image_id) {
-        Ok(Some(e)) => e,
-        Ok(None) => return Ok(None),
-        // symlink・非ディレクトリは信頼できない（消さずに拒否する）。
-        Err(e) if e.code() == OciErrorCode::FailedPrecondition => return Err(untrusted()),
-        Err(e) => return Err(PullError::from_store(&e)),
-    };
-    let meta = entry.metadata().map_err(|e| PullError::from_store(&e))?;
-    verify_private_meta(&meta, owner).map_err(|_| untrusted())?;
-    let rootfs = entry
-        .stat(ROOTFS_SUBDIR)
-        .map_err(|e| PullError::from_store(&e))?
-        .ok_or_else(untrusted)?;
-    verify_private_meta(&rootfs, root_owner).map_err(|_| untrusted())?;
-    Ok(Some(entry))
-}
-
-/// 照合用の記録の読み取り上限。
-pub(crate) const MAX_RECORD_BYTES: u64 = 64 * 1024;
-
-/// 展開記録を、公開済みエントリの fd 起点で開いたハンドルから読む（OCI-1・SEC-5・REPAIR-5）。
-///
-/// pull の再利用判定（`check_unpack_record`）と create の `read_layers`（`bundle/image_rootfs.rs`）が共有する入口。
-/// ハンドルは `PublishedRootfsEntry::open_file` が symlink を辿らず `O_NONBLOCK` で開いた通常ファイルのため、FIFO へ
-/// 差し替えられても open が無期限に止まらない。続けて同じハンドルの fstat で
-/// 「通常ファイル・所有者が `owner`・ハードリンク数 1・group / other 書き込み不可」を確認する
-/// （[`check_blob_trust`]）。上限は [`MAX_RECORD_BYTES`] で、超えたら黙って切り詰めず `ResourceExhausted` で
-/// 拒否する（切り詰めると `SameImageOtherLayers` に化けて再展開になる）。
-/// 失敗はいずれも固定文言で、パス・OS メッセージを含めない。
-pub(crate) fn read_entry_record_body(
-    entry: &PublishedRootfsEntry,
-    owner: u32,
-) -> Result<Vec<u8>, PullError> {
-    let mut file = entry.open_file(RECORD_FILE).ok().flatten().ok_or_else(|| {
-        PullError::new(
-            OciErrorCode::FailedPrecondition,
-            "image rootfs cache entry has no unpack record",
-        )
-    })?;
-    let untrusted = || {
-        PullError::new(
-            OciErrorCode::FailedPrecondition,
-            "image rootfs unpack record is not trusted",
-        )
-    };
-    let facts = BlobFileFacts::from_file(&file).ok_or_else(untrusted)?;
-    check_blob_trust(&facts, owner).map_err(|_| untrusted())?;
-    let mut body = Vec::new();
-    (&mut file)
-        .take(MAX_RECORD_BYTES + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| {
-            PullError::new(
-                OciErrorCode::DataLoss,
-                "image rootfs unpack record could not be read",
-            )
-        })?;
-    if body.len() as u64 > MAX_RECORD_BYTES {
-        return Err(PullError::new(
-            OciErrorCode::ResourceExhausted,
-            "image rootfs unpack record exceeds the size limit",
-        ));
-    }
-    Ok(body)
-}
-
 /// 記録の写像（`ownership=` 行）が start 側の期待と食い違うときの固定文言。値（uid・host_id）は含めない。
 pub(crate) const ID_MAPPING_MISMATCH: &str =
     "image rootfs cache entry was unpacked with a different id mapping";
 /// 写像以外（特殊ビット・config・書式ヘッダ）が食い違うときの固定文言。
 pub(crate) const SETTINGS_MISMATCH: &str =
     "image rootfs cache entry was unpacked with different settings";
-
-/// 公開済みエントリの記録を `expected` と照合する。記録が無い・信頼できない・上限超過・設定が食い違う場合は再利用せず
-/// 拒否する（既存の展開物は消さない。コンテナの下位層として使われている可能性があるため）。読み取りは
-/// [`read_entry_record_body`]（非ブロッキング・同じハンドル）。
-fn check_unpack_record(
-    entry: &PublishedRootfsEntry,
-    expected: &UnpackRecord,
-    owner: u32,
-) -> Result<RecordMatch, PullError> {
-    let body = read_entry_record_body(entry, owner)?;
-    let rest = expected
-        .settings
-        .match_record(&body)
-        .map_err(PullError::from_record)?;
-    if rest == expected.layers.as_bytes() {
-        Ok(RecordMatch::Exact)
-    } else {
-        Ok(RecordMatch::SameImageOtherLayers)
-    }
-}
-
-/// 記録を 0600 で `entry`（ステージングのエントリ。`unpack/entry`）直下の [`RECORD_FILE`] へ書く。公開は親ごとの rename で
-/// 行うため、単体の rename はしない。`entry` の fd 起点で作る。
-///
-/// 失敗したら作ったファイルを消して何も残さない（OCI-1・REPAIR-5。ENOSPC 等の途中失敗で不完全な記録を
-/// 残さない関数単体の契約）。現行の呼び出し元ではステージングごと片付けるため公開先には届かないが、再利用に備えて保証する。
-/// 消す対象はこの関数が排他作成したファイルだけで、`unlink` は最終要素の symlink を辿らない。
-fn write_unpack_record(entry: &UnpackDir, record: &UnpackRecord) -> Result<(), PullError> {
-    use std::io::Write as _;
-    write_unpack_record_with(
-        &|| entry.create_new_file(RECORD_FILE),
-        &|| entry.unlink(RECORD_FILE),
-        record,
-        &|f, r| {
-            f.write_all(r.settings.as_bytes())?;
-            f.write_all(r.layers.as_bytes())?;
-            f.sync_all()
-        },
-    )
-}
-
-/// [`write_unpack_record`] の本体。ファイルの作成（`create`）・失敗時の削除（`remove`）・本文の書き込み（`write_body`）を
-/// 差し替えられる（失敗の注入用）。
-fn write_unpack_record_with(
-    create: &dyn Fn() -> std::io::Result<fs::File>,
-    remove: &dyn Fn() -> std::io::Result<()>,
-    record: &UnpackRecord,
-    write_body: &dyn Fn(&mut fs::File, &UnpackRecord) -> std::io::Result<()>,
-) -> Result<(), PullError> {
-    let fail = || {
-        PullError::new(
-            OciErrorCode::FailedPrecondition,
-            "failed to record the image rootfs unpack settings",
-        )
-    };
-    // 読み取り側が拒否する大きさの記録は公開しない（読めない記録を残すと、以後その entry は再利用できない）。
-    if (record.settings.as_bytes().len() + record.layers.len()) as u64 > MAX_RECORD_BYTES {
-        return Err(PullError::new(
-            OciErrorCode::ResourceExhausted,
-            "image rootfs unpack record exceeds the size limit",
-        ));
-    }
-    let mut f = create().map_err(|_| fail())?;
-    if write_body(&mut f, record).is_err() {
-        // Windows は開いたファイルを消せないため、先にハンドルを閉じる。後始末の失敗は元のエラーを隠さない。
-        drop(f);
-        let _ = remove();
-        return Err(fail());
-    }
-    Ok(())
-}
 
 /// 展開の作業領域のディレクトリを作れなかったときの固定のエラー。
 fn staging_dir_error() -> PullError {
@@ -1964,29 +1790,7 @@ fn verify_private_dir(dir: &Path, owner: u32) -> Result<(), PullError> {
             "failed to prepare the image cache directory",
         )
     })?;
-    verify_private_meta(&meta, owner)
-}
-
-/// [`verify_private_dir`] の判定を、取得済みのメタデータ（開いた fd の fstat か `symlink_metadata`）に対して行う。
-/// 信頼条件は同じ述語（ディレクトリである・`owner` の所有・group / other 書き込み不可）。
-pub(crate) fn verify_private_meta(meta: &fs::Metadata, owner: u32) -> Result<(), PullError> {
-    let reject = |message: &'static str| PullError::new(OciErrorCode::FailedPrecondition, message);
-    if !meta.file_type().is_dir() {
-        return Err(reject("image cache path is not a plain directory"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        if meta.uid() != owner {
-            return Err(reject("image cache directory has an unexpected owner"));
-        }
-        if meta.permissions().mode() & 0o022 != 0 {
-            return Err(reject("image cache directory is writable by other users"));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = owner;
-    Ok(())
+    verify_private_meta(&meta, owner).map_err(PullError::from_record)
 }
 
 /// 一時名の衝突回避用カウンタ（Unix の所有者検査だけが使う）。
@@ -2251,107 +2055,91 @@ mod tests {
     /// OCI-1・SEC-5・#5395: 展開記録の失敗の理由ごとに、分類と固定文言を写す（文言は値を含まない）。
     #[test]
     fn oci1_5395_pull_error_from_record_keeps_code_and_message() {
+        use OciErrorCode as C;
+        use RootfsRecordError as E;
         let cases = [
             (
-                RootfsRecordError::RootNotMapped,
-                OciErrorCode::InvalidArgument,
+                E::RootNotMapped,
+                C::InvalidArgument,
                 "id mapping does not cover the container root user",
             ),
             (
-                RootfsRecordError::IdMappingMismatch,
-                OciErrorCode::FailedPrecondition,
-                "image rootfs cache entry was unpacked with a different id mapping",
+                E::IdMappingMismatch,
+                C::FailedPrecondition,
+                ID_MAPPING_MISMATCH,
             ),
             (
-                RootfsRecordError::SettingsMismatch,
-                OciErrorCode::FailedPrecondition,
-                "image rootfs cache entry was unpacked with different settings",
+                E::SettingsMismatch,
+                C::FailedPrecondition,
+                SETTINGS_MISMATCH,
+            ),
+            (
+                E::NotPlainDirectory,
+                C::FailedPrecondition,
+                "image cache path is not a plain directory",
+            ),
+            (
+                E::UnexpectedOwner,
+                C::FailedPrecondition,
+                "image cache directory has an unexpected owner",
+            ),
+            (
+                E::WritableByOthers,
+                C::FailedPrecondition,
+                "image cache directory is writable by other users",
+            ),
+            (
+                E::EntryNotTrusted,
+                C::FailedPrecondition,
+                "image rootfs cache entry is not trusted",
+            ),
+            (
+                E::RecordMissing,
+                C::FailedPrecondition,
+                "image rootfs cache entry has no unpack record",
+            ),
+            (
+                E::RecordNotTrusted,
+                C::FailedPrecondition,
+                "image rootfs unpack record is not trusted",
+            ),
+            (
+                E::RecordUnreadable,
+                C::DataLoss,
+                "image rootfs unpack record could not be read",
+            ),
+            (
+                E::RecordTooLarge,
+                C::ResourceExhausted,
+                "image rootfs unpack record exceeds the size limit",
+            ),
+            (
+                E::RecordWriteFailed,
+                C::FailedPrecondition,
+                "failed to record the image rootfs unpack settings",
+            ),
+            (
+                E::Store(OciError::new(C::Unavailable, "x").with_http_status(503)),
+                C::Unavailable,
+                "image store is unavailable",
             ),
         ];
         for (reason, code, message) in cases {
-            let err = PullError::from_record(reason);
+            let err = PullError::from_record(reason.clone());
             assert_eq!((err.code(), err.message()), (code, message), "{reason:?}");
             assert_eq!(err.http_status(), None);
         }
-    }
-
-    /// OCI-1・SEC-5・#2534: 記録の最悪値（`ChownMapped` の写像が上限行数・全桁最大に近く、特殊ビットも保持、layer が
-    /// 上限数・最長の mediaType）でも `MAX_RECORD_BYTES` に収まる。上限を超えた記録は読み取り側が明示エラーで拒否する
-    /// ため、書き込める最大の記録が必ず読めることをここで固定する。
-    #[test]
-    fn oci1_unpack_record_worst_case_fits_within_the_limit() {
-        use fandhe_container_oci::layer::LAYER_MEDIA_TYPES;
-        use fandhe_container_oci::layer::extract::{
-            IdMap, IdRange, OwnershipPolicy, SpecialBitsPolicy,
-        };
-        use fandhe_container_oci::manifest::MAX_LAYERS;
-        // container 側は 0 から 9_000_000 刻み、host 側は 1_000_000_000 から同じ刻み（範囲は重ならず u32 に収まる）。
-        // 桁数を最大に近づけるため count は 7 桁にする。
-        const MAX_ID_MAP_LINES_340: usize = 340; // oci の `MAX_ID_MAP_LINES`（非公開のため値を写す）
-        let lines = |host_base: u32| -> Vec<IdRange> {
-            (0..u32::try_from(MAX_ID_MAP_LINES_340).expect("lines"))
-                .map(|i| IdRange {
-                    container_id: i * 9_000_000,
-                    host_id: host_base + i * 9_000_000,
-                    count: 9_000_000 - 1,
-                })
-                .collect()
-        };
-        let uid = IdMap::new(lines(1_000_000_000)).expect("uid map");
-        let gid = IdMap::new(lines(1_000_000_001)).expect("gid map");
-        assert_eq!(uid.lines().len(), MAX_ID_MAP_LINES_340);
-        let options = ExtractOptions::new()
-            .with_ownership(OwnershipPolicy::ChownMapped { uid, gid })
-            .with_special_bits(SpecialBitsPolicy::PreserveIfOwnerMapped {
-                uid: IdRange {
-                    container_id: 4_000_000_000,
-                    host_id: 4_000_000_000,
-                    count: 294_967_295,
-                },
-                gid: IdRange {
-                    container_id: 4_000_000_000,
-                    host_id: 4_000_000_000,
-                    count: 294_967_295,
-                },
-            });
-        let config = Digest::parse(&format!("sha256:{}", "f".repeat(64))).expect("config digest");
-        let settings = RecordSettings::new(&config, &options);
-        let longest = LAYER_MEDIA_TYPES
-            .iter()
-            .map(|e| e.media_type.len())
-            .max()
-            .expect("media types");
-        // `layer=` + `sha256:<64>` + ' ' + mediaType + '\n'
-        let layers_len = MAX_LAYERS * (6 + 71 + 1 + longest + 1);
-        let total = settings.as_bytes().len() + layers_len;
-        assert!(
-            (total as u64) <= MAX_RECORD_BYTES,
-            "worst-case record is {total} bytes (limit {MAX_RECORD_BYTES})"
-        );
-        // 具体値での余裕の確認: 設定だけで 40 KiB を超えない見積もり（上限 64 KiB の 2/3 以下）。
-        assert!(total < 44_000, "worst-case record is {total} bytes");
-    }
-
-    /// OCI-1・#2534: 書き込み側は上限を超える記録を、ファイルを作る前に `ResourceExhausted` で拒否する。
-    #[test]
-    fn oci1_write_unpack_record_rejects_oversized_record_before_creating_it() {
-        let dir = fresh_dir("fandhe-cri-record-size", "t");
-        let path = dir.join(RECORD_FILE);
-        let record = UnpackRecord {
-            settings: test_settings(),
-            layers: "l".repeat(MAX_RECORD_BYTES as usize),
-        };
-        let err = write_record_at(&path, &record).expect_err("oversized");
         assert_eq!(
-            err,
-            PullError::new(
-                OciErrorCode::ResourceExhausted,
-                "image rootfs unpack record exceeds the size limit"
-            )
+            ID_MAPPING_MISMATCH,
+            "image rootfs cache entry was unpacked with a different id mapping"
         );
-        assert!(!path.exists());
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            SETTINGS_MISMATCH,
+            "image rootfs cache entry was unpacked with different settings"
+        );
     }
+
+    use fandhe_container_oci::image_management::RECORD_FILE;
 
     /// 試験用ディレクトリを排他作成する（REPAIR-12）。既存の名前（前回の残骸・symlink）は消さず・辿らず、
     /// 別名で作る。Drop で自分が作ったパスだけを消す。呼び出し側は返り値のパスを使う。
@@ -2415,119 +2203,6 @@ mod tests {
             0o755
         );
         assert!(!target.exists());
-    }
-
-    /// 記録の書き込みの試験に使う settings 部（中身は問わない）。
-    fn test_settings() -> RecordSettings {
-        let config = Digest::parse(&format!("sha256:{}", "e".repeat(64))).expect("config digest");
-        RecordSettings::new(&config, &ExtractOptions::new())
-    }
-
-    fn record_test_dir(tag: &str) -> crate::test_root::TestRoot {
-        fresh_dir("fandhe-cri-record", tag)
-    }
-
-    /// `write_unpack_record_with` をパス起点の作成・削除で呼ぶ試験用の口（本番は `UnpackDir` の fd 起点。#4180）。
-    fn write_record_at_with(
-        path: &Path,
-        record: &UnpackRecord,
-        write_body: &dyn Fn(&mut fs::File, &UnpackRecord) -> std::io::Result<()>,
-    ) -> Result<(), PullError> {
-        write_unpack_record_with(
-            &|| {
-                let mut opts = fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    opts.mode(0o600);
-                }
-                opts.open(path)
-            },
-            &|| fs::remove_file(path),
-            record,
-            write_body,
-        )
-    }
-
-    /// 本番の本文（settings → layers → `sync_all`）で書く試験用の口。
-    fn write_record_at(path: &Path, record: &UnpackRecord) -> Result<(), PullError> {
-        use std::io::Write as _;
-        write_record_at_with(path, record, &|f, r| {
-            f.write_all(r.settings.as_bytes())?;
-            f.write_all(r.layers.as_bytes())?;
-            f.sync_all()
-        })
-    }
-
-    /// OCI-1・REPAIR-5・#2796: 本文の書き込みが途中で失敗（ENOSPC 相当）したら作ったファイルを消す。
-    #[test]
-    fn oci1_repair5_write_unpack_record_removes_partial_file_on_write_failure() {
-        use std::io::Write as _;
-        let dir = record_test_dir("partial");
-        let path = dir.join(RECORD_FILE);
-        let record = UnpackRecord {
-            settings: test_settings(),
-            layers: "layers".to_owned(),
-        };
-        let err = write_record_at_with(&path, &record, &|f, r| {
-            f.write_all(&r.settings.as_bytes()[..3])?;
-            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
-        })
-        .expect_err("write failure");
-        assert_eq!(
-            err,
-            PullError::new(
-                OciErrorCode::FailedPrecondition,
-                "failed to record the image rootfs unpack settings"
-            )
-        );
-        assert!(!path.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// OCI-1・REPAIR-5・#2796: 全部書いた後の `sync_all` 相当の失敗でもファイルを残さない。
-    #[test]
-    fn oci1_repair5_write_unpack_record_removes_file_on_sync_failure() {
-        use std::io::Write as _;
-        let dir = record_test_dir("sync");
-        let path = dir.join(RECORD_FILE);
-        let record = UnpackRecord {
-            settings: test_settings(),
-            layers: "layers".to_owned(),
-        };
-        let err = write_record_at_with(&path, &record, &|f, r| {
-            f.write_all(r.settings.as_bytes())?;
-            f.write_all(r.layers.as_bytes())?;
-            Err(std::io::Error::from(std::io::ErrorKind::Other))
-        })
-        .expect_err("sync failure");
-        assert_eq!(err.code(), OciErrorCode::FailedPrecondition);
-        assert!(!path.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// OCI-1・#2796: 成功時は settings + layers をその順で書き、unix では 0600 になる。
-    #[test]
-    fn oci1_write_unpack_record_writes_settings_then_layers() {
-        let dir = record_test_dir("ok");
-        let path = dir.join(RECORD_FILE);
-        let record = UnpackRecord {
-            settings: test_settings(),
-            layers: "layers".to_owned(),
-        };
-        write_record_at(&path, &record).expect("write");
-        assert_eq!(
-            fs::read(&path).expect("read"),
-            [record.settings.as_bytes(), b"layers"].concat()
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(&path).expect("meta").permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 

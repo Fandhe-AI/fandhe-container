@@ -721,6 +721,9 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
     /// 展開済み rootfs があれば省き、無ければステージングで展開して成功時だけ公開する（#2323・OCI-1）。
     ///
     /// 作りかけの rootfs は公開先に現れない。失敗時の root は呼び出し側が `unpack/` ごと消し、ステージングは `abort` が消す。
+    /// 公開したエントリは overlay の下位層の元になる（#5395）。完了の印は `unpack-record` で、記録とその名前・公開の
+    /// `renameat`・祖先は sync し、公開済みを使う前にも sync する（先に公開した pull の sync が済んだとは限らない）。
+    /// 木の中身は sync しない（syncfs は未導入）ため、電源断の後に中身の欠けた木が記録つきで残りうる。
     fn ensure_rootfs(
         &self,
         session: &PullSession<'_>,
@@ -765,7 +768,12 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
             inspect_published_entry(&rootfs_dir, &manifest.config.digest, blob_owner, root_owner)?
         {
             match check_unpack_record(&entry, &record, blob_owner)? {
-                RecordMatch::Exact => return Ok(()),
+                RecordMatch::Exact => {
+                    session
+                        .sync_published_rootfs_dir(&rootfs_dir)
+                        .map_err(|e| PullError::from_store(&e))?;
+                    return Ok(());
+                }
                 RecordMatch::SameImageOtherLayers => verify_only = true,
             }
         }
@@ -825,9 +833,14 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
             .check_staging_dir_current()
             .map_err(|e| PullError::from_store(&e))?;
         if verify_only {
-            return Ok(());
+            // 検証だけの経路も公開済みのエントリを使うため、Exact と同じく使う前に sync する。
+            return session
+                .sync_published_rootfs_dir(&rootfs_dir)
+                .map_err(|e| PullError::from_store(&e));
         }
         write_unpack_record(&staged_entry, &record)?;
+        // 記録の名前を公開の前に永続化する（記録の無いエントリが公開後に残ると、照合で拒否され続ける）。
+        staged_entry.sync().map_err(|e| PullError::from_store(&e))?;
         // 公開先のパスが、開いた公開先と同じ実体であることを公開の前に確かめる（fd 起点の操作は検査済みの実体にだけ届き、
         // おとりへは書かれない。差し替えを成功に見せない検出器。OCI-7・SEC-1・#4283）。
         if !rootfs_dir.matches_path(&published_path) {
@@ -849,6 +862,9 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
                 root_owner,
             ) {
                 check_unpack_record(&entry, &record, blob_owner)?;
+                session
+                    .sync_published_rootfs_dir(&rootfs_dir)
+                    .map_err(|e| PullError::from_store(&e))?;
                 return Ok(());
             }
             return Err(PullError::new(
@@ -856,7 +872,9 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
                 "failed to publish image rootfs",
             ));
         }
-        Ok(())
+        session
+            .sync_published_rootfs_dir(&rootfs_dir)
+            .map_err(|e| PullError::from_store(&e))
     }
 
     /// 展開結果を決める入力（config・所有者と特殊ビットの設定）と、今回の layer の表現を記録にする。

@@ -378,6 +378,11 @@ mod imp {
             )
         }
 
+        /// このディレクトリを fsync する（直下の名前の作成を永続化する）。
+        pub(crate) fn sync(&self) -> io::Result<()> {
+            File::from(self.0.try_clone()?).sync_all()
+        }
+
         /// 展開器へ渡す根（この fd の複製。`layer::extract_image_layers_bounded_in`）。
         pub(crate) fn extract_root(&self) -> io::Result<crate::layer::extract::ExtractRoot> {
             Ok(crate::layer::extract::ExtractRoot::from_fd(
@@ -656,6 +661,18 @@ mod imp {
             dest_name: &str,
         ) -> io::Result<()> {
             fs::rename(self.0.join(name), dest.dir_path().join(dest_name))
+        }
+
+        /// このディレクトリを fsync する（Windows は std で開けないため何もしない）。
+        pub(crate) fn sync(&self) -> io::Result<()> {
+            #[cfg(unix)]
+            {
+                File::open(&self.0)?.sync_all()
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(())
+            }
         }
 
         /// 展開器へ渡す根（パス）。

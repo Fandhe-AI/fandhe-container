@@ -189,6 +189,16 @@ impl UnpackDir {
         self.inner.rename_child_into(name, &dest.sha256, dest_name)
     }
 
+    /// このディレクトリを fsync する。公開の前に、直下の `unpack-record` などの作成を永続化するために呼ぶ。
+    pub fn sync(&self) -> Result<(), OciError> {
+        self.inner.sync().map_err(|_| {
+            err(
+                OciErrorCode::Internal,
+                "failed to sync the unpack directory",
+            )
+        })
+    }
+
     /// 展開器（`layer::extract::extract_image_layers_bounded_in`）へ渡す根。
     pub fn extract_root(&self) -> Result<crate::layer::extract::ExtractRoot, OciError> {
         self.inner.extract_root().map_err(|_| {
@@ -282,6 +292,13 @@ fn subdir_err(e: SubDirError) -> OciError {
             "failed to open the published rootfs directory",
         ),
     }
+}
+
+fn sync_err() -> OciError {
+    err(
+        OciErrorCode::Internal,
+        "failed to sync the published rootfs directory",
+    )
 }
 
 fn stat_err(_: std::io::Error) -> OciError {
@@ -1120,6 +1137,14 @@ impl PullSession<'_> {
     /// おとりには届かない。既にあるものが symlink・非ディレクトリなら `FailedPrecondition`。
     pub fn ensure_published_rootfs_dir(&self) -> Result<PublishedRootfsDir, OciError> {
         self.ensure_published_rootfs_parent()?.ensure_sha256()
+    }
+
+    /// `dir` の `sha256`・`rootfs`・ストアの root をこの順に fsync する（公開の `renameat` と、新設しうる祖先の
+    /// 名前を永続化する）。公開の直後と、公開済みのエントリを使う前に呼ぶ（先に公開した pull の sync が済んだとは限らない）。
+    pub fn sync_published_rootfs_dir(&self, dir: &PublishedRootfsDir) -> Result<(), OciError> {
+        dir.sha256.sync().map_err(|_| sync_err())?;
+        dir.rootfs.sync().map_err(|_| sync_err())?;
+        self.store.handle().sync().map_err(|_| sync_err())
     }
 
     /// 公開済み rootfs の親 `<root>/rootfs` だけを（無ければ 0700 で）作って開く。呼び出し側が [`PublishedRootfsParent::metadata`]

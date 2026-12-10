@@ -129,3 +129,34 @@ fn oci7_failed_publish_rolls_back_lease_and_staging() {
     assert_eq!(g.list_images(&root.0).expect("ls").entries.len(), 0);
     assert_eq!(g.manifests().count(), 0);
 }
+
+/// OCI-2・OCI-7・#5395: 公開済み rootfs の公開手順（記録の作成 → エントリの sync → 公開 → 置き場の sync）が
+/// 通り、公開先に記録と `rootfs/` が残る（sync の経路は Linux の fd 起点とそれ以外のパス起点で別実装）。
+#[test]
+fn oci2_oci7_5395_publish_syncs_entry_and_published_dir() {
+    use std::io::Write as _;
+    let root = Root::new("rootfs-sync");
+    let store = ImageStore::open(&root.0).expect("open");
+    let s = store
+        .begin_pull(PullId::new("p1").expect("id"))
+        .expect("begin");
+    let dest = s.ensure_published_rootfs_dir().expect("dest");
+    let unpack = s.create_unpack_dir().expect("unpack");
+    let entry = unpack.create_subdir("entry").expect("entry");
+    entry.create_subdir("rootfs").expect("rootfs");
+    let mut f = entry.create_new_file("unpack-record").expect("record");
+    f.write_all(b"fandhe-rootfs-v2\n").expect("write");
+    drop(f);
+    entry.sync().expect("sync entry");
+    unpack
+        .rename_child_into("entry", &dest, "abc")
+        .expect("publish");
+    s.sync_published_rootfs_dir(&dest)
+        .expect("sync published dir");
+    let published = root.0.join("rootfs").join("sha256").join("abc");
+    assert_eq!(
+        fs::read(published.join("unpack-record")).expect("record"),
+        b"fandhe-rootfs-v2\n"
+    );
+    assert!(published.join("rootfs").is_dir());
+}

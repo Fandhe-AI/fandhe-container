@@ -106,6 +106,8 @@ npm ci 10 並列の Docker 比（`scripts/bench/npm_ci_compare.sh`・#5383）で
     在庫に無い manifest を指すコンテナ参照が残る間は外さない
   - 永続化: 消し始める前に `sha256/`・`rootfs/`・`reclaim/` を sync する。直列のため、この sync の後に `reclaim/` へ未同期の名前が増えることは無い
   - 消す: ロックの外で `reclaim/` の直下だけを、symlink を辿らずマウントを越えずに消す。途中で落ちた残骸と消せなかったものは次の回収で再試行する
+    - 各エントリは `unpack-record` を先に消して sync してから木を消す。消しかけの木が `sha256/` へ戻っても、記録が無いので使われない
+    - `reclaim/` 直下の symlink・ファイルは辿らず名前だけ消す（残すと毎回失敗に数え続ける）
   - rootless: エントリのディレクトリはホスト所有で、中の `rootfs/` だけが subuid 所有。呼び出し側は注入口へ、エントリの fd を親として固定名 `rootfs` を消す既存の helper（plugin-cri の `RemoveTarget::BundleRootfs`）を渡す。
     `image rm`・`image prune` からの呼び出しと helper の配線は plugin-cri 側の別の作業
   - 安全の前提（削除の安全のレビューで確かめた範囲）:

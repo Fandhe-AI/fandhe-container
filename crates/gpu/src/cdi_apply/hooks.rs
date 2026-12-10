@@ -229,7 +229,7 @@ fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
 /// mountinfo の文面から判定する純粋関数（GPU-2。3 OS でビルドし、単体試験で文面を注入する）。
 /// 同一 mount point が重なる場合は最後の項目を採る。
 ///
-/// 順序の制約は PoC-14 の dev-box02 で判明したもので、`nvidia-cdi-hook create-symlinks` は rootfs が自己 bind され
+/// 順序の制約は PoC-14 の poc14-x86-host で判明したもので、`nvidia-cdi-hook create-symlinks` は rootfs が自己 bind され
 /// `/proc` が見える状態でないと失敗する。
 pub fn check_hook_stage_mountinfo(rootfs: &str, mountinfo: &str) -> Result<(), CdiApplyError> {
     if mountinfo.len() > CDI_HOOK_MAX_MOUNTINFO_BYTES {

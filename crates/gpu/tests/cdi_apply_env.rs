@@ -12,8 +12,8 @@ use fandhe_container_gpu::cdi_spec::parse_cdi_spec;
 #[path = "../../core/tests/support/reap.rs"]
 mod reap;
 
-const NODE4: &str = include_str!("fixtures/poc14-node4.json");
-const DEVBOX02: &str = include_str!("fixtures/poc14-devbox02.json");
+const ARM_HOST: &str = include_str!("fixtures/poc14-arm-host.json");
+const X86_HOST: &str = include_str!("fixtures/poc14-x86-host.json");
 
 fn base() -> Vec<String> {
     vec![
@@ -28,11 +28,11 @@ fn compose(spec: &str) -> Vec<String> {
     apply_cdi_env(&base(), &edits).unwrap().into_env()
 }
 
-/// GPU-2: devbox02 の env が base に重なる。
+/// GPU-2: poc14-x86-host の env が base に重なる。
 #[test]
-fn gpu2_task127_4_devbox02_env() {
+fn gpu2_task127_4_x86_host_env() {
     assert_eq!(
-        compose(DEVBOX02),
+        compose(X86_HOST),
         [
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "NVIDIA_VISIBLE_DEVICES=void",
@@ -41,11 +41,11 @@ fn gpu2_task127_4_devbox02_env() {
     );
 }
 
-/// GPU-2: node4（aarch64）の env が base に重なる。
+/// GPU-2: poc14-arm-host（aarch64）の env が base に重なる。
 #[test]
-fn gpu2_task127_4_node4_env() {
+fn gpu2_task127_4_arm_host_env() {
     assert_eq!(
-        compose(NODE4),
+        compose(ARM_HOST),
         [
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "NVIDIA_VISIBLE_DEVICES=void",
@@ -61,7 +61,7 @@ fn gpu2_task127_4_cdi_env_reaches_exec_child() {
     use std::collections::BTreeSet;
     use std::process::Command;
 
-    let composed = compose(DEVBOX02);
+    let composed = compose(X86_HOST);
     let pairs: Vec<(&str, &str)> = composed
         .iter()
         .map(|e| e.split_once('=').unwrap())

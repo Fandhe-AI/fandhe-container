@@ -3,7 +3,7 @@
 //! CDI の `deviceNodes`・`mounts`・`createContainer` フック・`env` を新しい PID / mount / UTS / IPC namespace
 //! の rootfs へ当てて起動したコンテナ相当の環境で、CUDA の行列積が 5 回中 5 回成功し、CPU 参照値との最大相対誤差が
 //! 1e-3 以下であること、および同じ実行の中で 4 種の namespace が分離されていること（独自の hostname・PID 1 が
-//! 自プロセス・独自の mountinfo）を照合する（PoC-14 の dev-box02 実測: 5/5 成功・最大相対誤差 3.556650e-07）。
+//! 自プロセス・独自の mountinfo）を照合する（PoC-14 の poc14-x86-host 実測: 5/5 成功・最大相対誤差 3.556650e-07）。
 //!
 //! # 層 B: create-symlinks の全リンク網羅（TASK-127.5・GPU-2・REPAIR-12・#4589。実機の記録は #3001）
 //! 本物の `nvidia-cdi-hook create-symlinks` が作った symlink を、CDI spec の `--link <target>::<link>` 全件

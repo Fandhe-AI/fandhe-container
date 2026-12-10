@@ -66,10 +66,12 @@ v0.1 では採らない（2026-12-10 の利用者の判断）。
 
 - 理由: overlay を組むには `mount(2)` の呼び出しが要り、性能目的の `unsafe` は事前承認の範囲外で個別のユーザー承認が要る
   （`.claude/rules/coding-rust.md`「unsafe・FFI・syscall」）。v0.1 は今の展開（コンテナごとの rootfs）で足りる
-- 見積もり: 起動時間・ディスク使用量への効果は未計測。既存の計測（`measurements/oci-pull-e2e-local.md`）は展開の成否だけで、
-  展開の所要時間やコンテナ数に比例するディスク使用量は採っていない
+- 見積もり: 単発の展開の所要時間は記録済み（`measurements/oci-pull-e2e-local.md` の結果表の extract。alpine 931 ms・
+  debian:bookworm-slim 8223 ms・nginx:alpine 8919 ms・busybox 542 ms）。overlay と比べた起動時間と、
+  コンテナ数に比例するディスク使用量は未計測
 - 再検討の条件: v0.1 の後、起動時間かディスク使用量が問題になったとき。採るなら、まず `mount(2)` の `unsafe` の個別承認を
-  得てから着手し、PR 本文に承認コメントへのリンクを書く。採った場合は本書の rootfs の所有・削除（上の「決定」）も見直す
+  得てから着手し、当該 `unsafe` の `// SAFETY:` コメントと PR 本文に承認コメントへのリンクを書く
+  （AGENTS.md「`unsafe`/FFI」）。採った場合は本書の rootfs の所有・削除（上の「決定」）も見直す
 
 ## 対象外（後続の候補）
 

@@ -231,14 +231,15 @@ permissions:
   contents: read
 
 # 変更のパスによる重いステップの省略（2026-12-09 のオーナー判断。GitHub ホステッド runner の同時実行の上限への
-# 対策。.claude/rules/github-actions.md「発火条件」）。main 向けに限らずすべての PR で、変更がすべて
+# 対策。.claude/rules/github-actions.md「発火条件」）。main 向けの PR（base_ref が main）に限り、変更がすべて
 # CI_SKIP_GLOBS に一致したときだけ（Fandhe-AI/actions/changed-paths の run=false）、platform-ci・bench-regression・
 # cross-target-check の重いステップと rust-ci の fmt・clippy・test を省く。ジョブは success で終わり、check-run 名と
 # ci-complete は変わらない。依存の監査（rust-ci の cargo deny・platform-ci の make deny-poc-venus-jig）と
 # lint-docs は省かない。main への push と workflow_dispatch は常に全体を実行する（changed-paths は動かさない）。
 # skip-globs はテスト・ビルド・スクリプトが読まないパスに限る（docs/setup/** は crates/cli の試験が読み、
 # docs/spec は submodule のため入れない）。rust-ci は reusable の with: に env を使えないため同じ一覧を
-# 直書きし、scripts/check-platform-ci-parts.sh が一致を確かめる
+# 直書きし、scripts/check-platform-ci-parts.sh が一致を確かめる。main 以外を base にする PR（積み重ねた PR など）は
+# 判定を動かさず全体を実行する
 env:
   CI_SKIP_GLOBS: |
     .claude/**
@@ -411,15 +412,13 @@ jobs:
       # 本 workflow は push（main）でも走り、そこで保存した blob を PR が restore-keys で読む
       cache-save: ${{ github.ref == 'refs/heads/main' }}
       # 上の env の CI_SKIP_GLOBS・CI_ALWAYS_RUN_GLOBS と同じ一覧（reusable の with: では env を使えない）。
-      # 一致は scripts/check-platform-ci-parts.sh が確かめる。deny ジョブは reusable 側が省かない
-      skip-globs: |
-        .claude/**
-        CLAUDE.md
-        AGENTS.md
-        docs/api/**
-        docs/design/**
-        docs/verification/**
-        docs/architecture.md
+      # 一致は scripts/check-platform-ci-parts.sh が確かめる。deny ジョブは reusable 側が省かない。
+      # skip-globs は main 向けの PR だけ渡し、それ以外は空（reusable は判定せず全体を実行する）にする
+      skip-globs: >-
+        ${{ github.base_ref == 'main' && join(fromJSON('[
+        ".claude/**", "CLAUDE.md", "AGENTS.md", "docs/api/**", "docs/design/**",
+        "docs/verification/**", "docs/architecture.md"
+        ]'), fromJSON('"\n"')) || '' }}
       always-run-globs: |
         .claude/hooks/**
         .claude/settings*.json
@@ -719,13 +718,14 @@ jobs:
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
-          # changed-paths がテストマージコミットの親を読むため PR だけ 2（ほかは既定の 1）
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+          # changed-paths がテストマージコミットの親を読むため main 向けの PR だけ 2（ほかは既定の 1）
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 2 || 1 }}
       # 変更のパスの判定（上のワークフロー全体の env のコメント参照）。checkout の直後、PR のコードを実行する
-      # ステップより前に置く。PR 以外では動かさず、出力が空のため後続の `!= 'false'` は常に真（全体実行）
-      - name: 変更が skip-globs のパスだけかを判定（pull_request のみ）
+      # ステップより前に置く。main 向けの PR 以外では動かさず、出力が空のため後続の `!= 'false'` は常に真（全体実行）
+      - name: 変更が skip-globs のパスだけかを判定（main 向けの pull_request のみ）
         id: paths
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        timeout-minutes: 2
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
           skip-globs: ${{ env.CI_SKIP_GLOBS }}
@@ -3702,13 +3702,14 @@ jobs:
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
-          # changed-paths がテストマージコミットの親を読むため PR だけ 2（ほかは既定の 1）
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+          # changed-paths がテストマージコミットの親を読むため main 向けの PR だけ 2（ほかは既定の 1）
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 2 || 1 }}
       # 変更のパスの判定（ワークフロー全体の env のコメント参照）。run が false のとき、後続のステップを
       # すべて省いてジョブを success で終える（check-run 名と ci-complete は変わらない）
-      - name: 変更が skip-globs のパスだけかを判定（pull_request のみ）
+      - name: 変更が skip-globs のパスだけかを判定（main 向けの pull_request のみ）
         id: paths
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        timeout-minutes: 2
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
           skip-globs: ${{ env.CI_SKIP_GLOBS }}
@@ -3716,6 +3717,7 @@ jobs:
       - name: 変更のパスによる省略の通知
         if: steps.paths.outputs.run == 'false'
         shell: bash
+        timeout-minutes: 2
         env:
           PATHS_REASON: ${{ steps.paths.outputs.reason }}
         run: |
@@ -3933,13 +3935,14 @@ jobs:
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
-          # changed-paths がテストマージコミットの親を読むため PR だけ 2（ほかは既定の 1）
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+          # changed-paths がテストマージコミットの親を読むため main 向けの PR だけ 2（ほかは既定の 1）
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 2 || 1 }}
       # 変更のパスの判定（ワークフロー全体の env のコメント参照）。run が false のとき、後続のステップを
       # すべて省いてジョブを success で終える（check-run 名と ci-complete は変わらない）
-      - name: 変更が skip-globs のパスだけかを判定（pull_request のみ）
+      - name: 変更が skip-globs のパスだけかを判定（main 向けの pull_request のみ）
         id: paths
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        timeout-minutes: 2
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
           skip-globs: ${{ env.CI_SKIP_GLOBS }}
@@ -3947,6 +3950,7 @@ jobs:
       - name: 変更のパスによる省略の通知
         if: steps.paths.outputs.run == 'false'
         shell: bash
+        timeout-minutes: 2
         env:
           PATHS_REASON: ${{ steps.paths.outputs.reason }}
         run: |

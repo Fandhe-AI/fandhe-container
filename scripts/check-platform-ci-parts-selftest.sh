@@ -35,9 +35,10 @@ env:
 jobs:
   rust-ci:
     with:
-      skip-globs: |
-        docs/design/**
-        AGENTS.md
+      skip-globs: >-
+        ${{ github.base_ref == 'main' && join(fromJSON('[
+        "docs/design/**", "AGENTS.md"
+        ]'), fromJSON('"\n"')) || '' }}
       always-run-globs: |
         .claude/hooks/**
   platform-ci:
@@ -94,7 +95,9 @@ sed "s/github.event_name == 'workflow_dispatch'/github.event_name == 'workflow_c
 # 上の legs の分岐のリテラルだけを消す（分岐の数よりリテラルが 1 つ少ない）
 grep -vxF '          && '"'"'[{"os":"ubuntu-latest","part":"all"}]'"'"'' "${work}/legs.yml" >"${work}/legs-nolit.yml"
 # rust-ci の skip-globs が env と食い違う・env の always-run が無い
-sed 's/^        AGENTS.md$/        CLAUDE.md/' "${work}/ok.yml" >"${work}/globs-diff.yml"
+sed 's/"AGENTS.md"/"CLAUDE.md"/' "${work}/ok.yml" >"${work}/globs-diff.yml"
+# rust-ci の skip-globs が main 向けの PR に限らない（base_ref の条件が無い）
+sed "s/github.base_ref == 'main' && join/join/" "${work}/ok.yml" >"${work}/globs-anybase.yml"
 grep -v '^  CI_ALWAYS_RUN_GLOBS' "${work}/ok.yml" | grep -vx '    .claude/hooks/\*\*' >"${work}/globs-noenv.yml"
 # コメントにだけ書かれたフラグは参照に数えない
 { grep -v 'PART_CARGO_TEST' "${work}/ok.yml"; echo '      # env.PART_CARGO_TEST == true'; } >"${work}/commentonly.yml"
@@ -162,6 +165,8 @@ expect 1 "dispatch branch lacks its literal" "${work}/legs-nolit.yml" all true t
 expect 1 "matrix literal is not valid JSON" "${work}/badjson.yml" all true true true true "matrix include literal #3 is not valid JSON"
 expect 1 "rust-ci skip-globs differ from env" "${work}/globs-diff.yml" all true true true true \
   "rust-ci skip-globs differs from workflow env CI_SKIP_GLOBS"
+expect 1 "rust-ci skip-globs not limited to main" "${work}/globs-anybase.yml" all true true true true \
+  "rust-ci skip-globs is not the main-only fromJSON form"
 expect 1 "env always-run globs missing" "${work}/globs-noenv.yml" all true true true true \
   "workflow env CI_ALWAYS_RUN_GLOBS is missing or empty"
 SKIP_ENV="PLATFORM_CI_PATHS_SKIP=true GITHUB_EVENT_NAME=pull_request" \

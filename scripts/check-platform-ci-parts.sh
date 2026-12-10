@@ -31,7 +31,10 @@
 #      ファイル全体で数えるだけでは、あるイベント（例: pull_request）の JSON から部分が抜けても、別のイベントの
 #      JSON に同じ名前があるため見逃す。JSON が読めないときも失敗にする（jq が必要）
 #   6. ワークフロー全体の env の CI_SKIP_GLOBS・CI_ALWAYS_RUN_GLOBS と、rust-ci の with: の skip-globs・
-#      always-run-globs（reusable の with: では env を使えないため直書き）が、空でなく行ごとに一致すること
+#      always-run-globs（reusable の with: では env を使えないため直書き）が、空でなく行ごとに一致すること。
+#      skip-globs は main 向けの PR だけ渡す形（`>-` の 1 つの式
+#      `${{ github.base_ref == 'main' && join(fromJSON('[...]'), fromJSON('"\n"')) || '' }}`）に限り、
+#      配列の要素を env と比べる（形が違えば失敗）
 #
 # 終了コード: 0 合格 / 1 不合格（ワークフローが読めないときも 1） / 2 引数・必須入力の不足
 # macOS 標準の bash 3.2 でも動く書き方に限る（.claude/rules/makefile.md）。自己テストは
@@ -225,18 +228,40 @@ EOT
       $0 == sprintf("%" ind "s%s: |", "", key) { found = 1 }
     ' "${workflow}"
   }
-  for pair in CI_SKIP_GLOBS:skip-globs CI_ALWAYS_RUN_GLOBS:always-run-globs; do
-    env_globs="$(globs_of "${pair%%:*}" 2)"
-    # rust-ci ジョブの中だけを見る。パイプでつながず 1 つの awk で読む（後段が先に終わると前段が SIGPIPE で
-    # 落ち、pipefail で検証全体が 141 で止まるため）
-    with_globs="$(awk -v key="${pair#*:}" '
+  # rust-ci ジョブの with: の <key>: <style> の次の行から、字下げがそれより深い行を集める。style が `>-` なら
+  # 行頭の空白を落として空白 1 つでつなぐ（YAML の folded と同じ）。パイプでつながず 1 つの awk で読む
+  # （後段が先に終わると前段が SIGPIPE で落ち、pipefail で検証全体が 141 で止まるため）
+  with_value() {
+    awk -v key="$1" -v style="$2" '
       /^  rust-ci:/ { job = 1; next }
       job && /^  [A-Za-z0-9_-]+:/ { exit }
       !job { next }
       found && (length($0) - length(substr($0, match($0, /[^ ]/))) <= 6 || $0 !~ /[^ ]/) { exit }
-      found { sub(/^ +/, ""); if ($0 !~ /^#/) print; next }
-      $0 == "      " key ": |" { found = 1 }
-    ' "${workflow}")"
+      found {
+        sub(/^ +/, "")
+        if ($0 ~ /^#/) next
+        if (style == ">-") { out = out (out == "" ? "" : " ") $0 } else print
+        next
+      }
+      $0 == "      " key ": " style { found = 1 }
+      END { if (style == ">-" && out != "") print out }
+    ' "${workflow}"
+  }
+  skip_expr_re="^[$][{][{] github[.]base_ref == 'main' && join[(]fromJSON[(]'([[][^']*[]])'[)], fromJSON[(]'\"[\\]n\"'[)][)] [|][|] '' [}][}]$"
+  for pair in CI_SKIP_GLOBS:skip-globs CI_ALWAYS_RUN_GLOBS:always-run-globs; do
+    env_globs="$(globs_of "${pair%%:*}" 2)"
+    if [ "${pair#*:}" = skip-globs ]; then
+      with_globs=""
+      expr="$(with_value skip-globs '>-')"
+      if [[ "${expr}" =~ ${skip_expr_re} ]]; then
+        with_globs="$(printf '%s' "${BASH_REMATCH[1]}" | jq_lf -r '.[]' 2>/dev/null)" || with_globs=""
+      else
+        fail "rust-ci skip-globs is not the main-only fromJSON form"
+        continue
+      fi
+    else
+      with_globs="$(with_value "${pair#*:}" '|')"
+    fi
     if [ -z "${env_globs}" ]; then
       fail "workflow env ${pair%%:*} is missing or empty"
     elif [ "${env_globs}" != "${with_globs}" ]; then

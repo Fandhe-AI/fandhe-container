@@ -69,6 +69,7 @@ case "$1" in
     i="$((10#${3: -2}))"
     [ "${STUB_DOCKER_FAIL:-0}" != "${i}" ] || exit 1
     [ "${STUB_DOCKER_STALL:-0}" != "${i}" ] || exec sleep 30
+    [ "${STUB_DOCKER_OOM:-0}" != "${i}" ] || exit 137
     ;;
   ps) [ ! -e "${STUB_STATE}/docker-${6#id=}" ] || echo "${6#id=}" ;;
   rm) rm -f "${STUB_STATE}/docker-$3" ;;
@@ -192,6 +193,13 @@ if expect_rc 1 docker-fail; then
   lacks "${log}" "fandhe " "docker-fail: fandhe not started"
   [ ! -e "${work}" ] || fail "docker-fail: work-dir removed"
   pass docker-fail
+fi
+# 期限前の 137（OOM などの SIGKILL）は止まった件数にせず、表を出さずに 1
+run STUB_DOCKER_OOM=7
+if expect_rc 1 docker-oom; then
+  has "${case_dir}/stderr" "code=npm_ci_failed message=npm ci in docker container 7 exited with 137" "docker-oom"
+  [ ! -e "${out}/summary.md" ] && [ ! -e "${out}/result.json" ] || fail "docker-oom: no summary"
+  pass docker-oom
 fi
 
 # 4a. 期限の後に見えた完了は stalled（3 番の最初の state が期限 2 秒を超えて 3 秒かかる。

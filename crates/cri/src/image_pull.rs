@@ -833,7 +833,10 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
             .check_staging_dir_current()
             .map_err(|e| PullError::from_store(&e))?;
         if verify_only {
-            return Ok(());
+            // 検証だけの経路も公開済みのエントリを使うため、Exact と同じく使う前に sync する。
+            return session
+                .sync_published_rootfs_dir(&rootfs_dir)
+                .map_err(|e| PullError::from_store(&e));
         }
         write_unpack_record(&staged_entry, &record)?;
         // 記録の名前を公開の前に永続化する（記録の無いエントリが公開後に残ると、照合で拒否され続ける）。

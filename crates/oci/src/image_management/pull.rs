@@ -191,7 +191,12 @@ impl UnpackDir {
 
     /// このディレクトリを fsync する。公開の前に、直下の `unpack-record` などの作成を永続化するために呼ぶ。
     pub fn sync(&self) -> Result<(), OciError> {
-        self.inner.sync().map_err(|_| sync_err())
+        self.inner.sync().map_err(|_| {
+            err(
+                OciErrorCode::Internal,
+                "failed to sync the unpack directory",
+            )
+        })
     }
 
     /// 展開器（`layer::extract::extract_image_layers_bounded_in`）へ渡す根。

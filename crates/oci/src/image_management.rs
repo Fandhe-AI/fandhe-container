@@ -104,6 +104,9 @@ pub use pull::{
 mod pull_recovery;
 pub use pull_recovery::StalePullRecovery;
 
+mod rootfs_record;
+pub use rootfs_record::{RecordSettings, RootfsRecordError, expected_root_owner_for};
+
 mod tag;
 pub use tag::{ImageTagChange, ImageTagOutcome, ImageTagSource, MAX_TAG_REFS};
 

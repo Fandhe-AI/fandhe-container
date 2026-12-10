@@ -46,11 +46,12 @@ use fandhe_container_oci::config::{ImageRootFs, MAX_CONFIG_BYTES, parse_image_co
 use fandhe_container_oci::error::{OciError, OciErrorCode};
 use fandhe_container_oci::image_management::{
     BlobReuse, ImageStore, ManifestComposition, PublishedRootfsDir, PublishedRootfsEntry,
-    PullPublishRequest, PullSession, StagedBlobWriter, TagKey, UnpackDir,
+    PullPublishRequest, PullSession, RecordSettings, RootfsRecordError, StagedBlobWriter, TagKey,
+    UnpackDir, expected_root_owner_for,
 };
 use fandhe_container_oci::instrument::{NoopOciOpRecorder, OciOpRecorder};
 use fandhe_container_oci::layer::extract::{
-    ExtractBudget, ExtractLimits, ExtractOptions, ExtractRoot, ImageLayer, OwnershipPolicy,
+    ExtractBudget, ExtractLimits, ExtractOptions, ExtractRoot, ImageLayer,
     extract_image_layers_bounded_in, image_layers_from,
 };
 use fandhe_container_oci::layer::{
@@ -141,6 +142,16 @@ impl PullError {
             out = out.with_http_status(status);
         }
         out
+    }
+
+    /// 展開記録の settings 部の失敗の理由を固定文言へ写す。分類は oci の [`RootfsRecordError::code`] のまま。
+    pub(crate) fn from_record(err: RootfsRecordError) -> Self {
+        let message = match err {
+            RootfsRecordError::RootNotMapped => "id mapping does not cover the container root user",
+            RootfsRecordError::IdMappingMismatch => ID_MAPPING_MISMATCH,
+            RootfsRecordError::SettingsMismatch => SETTINGS_MISMATCH,
+        };
+        Self::new(err.code(), message)
     }
 
     /// ローカルのイメージストア（`ImageStore` / `PullSession`）の失敗を写す。レジストリ由来ではないため
@@ -884,7 +895,7 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
     /// 展開結果を決める入力（config・所有者と特殊ビットの設定）と、今回の layer の表現を記録にする。
     /// 公開済み rootfs の再利用可否は、この記録が展開時のものと一致するかで決める（#2323・OCI-1・SEC-5）。
     fn unpack_record(&self, manifest: &ImageManifest) -> Result<UnpackRecord, PullError> {
-        let settings = record_settings(&manifest.config.digest, &self.config.extract_options)?;
+        let settings = RecordSettings::new(&manifest.config.digest, &self.config.extract_options);
         let mut layers = String::new();
         for d in &manifest.layers {
             layers.push_str("layer=");
@@ -905,7 +916,7 @@ impl<C: RegistryPullClient> OciImagePuller<C> {
     /// 公開済み rootfs の root が持つべき所有 uid。`ChownMapped` では展開が root を写像先（コンテナ uid 0 の
     /// ホスト側 ID）へ `chown` するため、それを期待値にする。それ以外は管理プロセスの uid（`owner`）。
     fn expected_root_owner(&self, owner: u32) -> Result<u32, PullError> {
-        expected_root_owner_for(&self.config.extract_options, owner)
+        expected_root_owner_for(&self.config.extract_options, owner).map_err(PullError::from_record)
     }
 
     /// blob を「リース済みの信頼できる既存 blob」または「ステージングへ取得して検証した blob」として確保し、
@@ -1543,7 +1554,7 @@ pub(crate) const RECORD_FILE: &str = "unpack-record";
 /// 展開時の設定の記録。`settings` は展開結果を決める入力（config・所有者・特殊ビット）、`layers` は今回の layer の
 /// 表現（圧縮 blob の digest と mediaType）。
 struct UnpackRecord {
-    settings: String,
+    settings: RecordSettings,
     layers: String,
 }
 
@@ -1553,89 +1564,6 @@ enum RecordMatch {
     Exact,
     /// 設定は一致し、layer の表現だけ違う（同じ config = 同じ diff_ids の再圧縮など）。
     SameImageOtherLayers,
-}
-
-/// `ExtractOptions` を固定書式で符号化する。`Debug` 出力は書式が安定しないため使わない（記録の互換性を保つ）。
-/// 所有者の語は `keep` / `chown-mapped` / `chown-in-userns`（既存の語は変えない）。
-/// 未知の選択肢（将来追加された variant）は黙って同一視せず `Unimplemented` で拒否する（fail-closed）。
-pub(crate) fn encode_extract_options(options: &ExtractOptions) -> Result<String, PullError> {
-    use fandhe_container_oci::layer::extract::{IdRange, SpecialBitsPolicy};
-    fn range(r: &IdRange) -> String {
-        format!("{}:{}:{}", r.container_id, r.host_id, r.count)
-    }
-    fn map_lines(lines: &[IdRange]) -> String {
-        lines.iter().map(range).collect::<Vec<_>>().join(",")
-    }
-    let unsupported = || {
-        PullError::new(
-            OciErrorCode::Unimplemented,
-            "unsupported layer extraction option",
-        )
-    };
-    let ownership = match &options.ownership {
-        OwnershipPolicy::Keep => "keep".to_owned(),
-        OwnershipPolicy::ChownMapped { uid, gid } => {
-            format!(
-                "chown-mapped uid={} gid={}",
-                map_lines(uid.lines()),
-                map_lines(gid.lines())
-            )
-        }
-        // 範囲写像の user namespace 内で展開する方式（SEC-5・#4796）。語を `chown-mapped` と分け、前方一致の照合で衝突させない
-        OwnershipPolicy::ChownInUserNamespace { uid, gid } => {
-            format!(
-                "chown-in-userns uid={} gid={}",
-                map_lines(uid.lines()),
-                map_lines(gid.lines())
-            )
-        }
-        _ => return Err(unsupported()),
-    };
-    let special = match &options.special_bits {
-        SpecialBitsPolicy::Strip => "strip".to_owned(),
-        SpecialBitsPolicy::PreserveIfOwnerMapped { uid, gid } => {
-            format!(
-                "preserve-if-owner-mapped uid={} gid={}",
-                range(uid),
-                range(gid)
-            )
-        }
-        SpecialBitsPolicy::PreserveIfChowned => "preserve-if-chowned".to_owned(),
-        _ => return Err(unsupported()),
-    };
-    Ok(format!("ownership={ownership}\nspecial-bits={special}\n"))
-}
-
-/// 展開記録の `settings` 部（先頭〜special-bits 行）を組み立てる。pull（書き込み）と create（照合。#2433）が
-/// 同じ書式を使い、展開設定の食い違いを検出する。
-pub(crate) fn record_settings(
-    config: &Digest,
-    options: &ExtractOptions,
-) -> Result<String, PullError> {
-    let mut settings = format!("fandhe-rootfs-v2\nconfig={}\n", config.as_str());
-    settings.push_str(&encode_extract_options(options)?);
-    Ok(settings)
-}
-
-/// 公開済み rootfs の root が持つべき所有 uid（`ChownMapped` では写像先、それ以外は `owner`）。
-/// `ChownInUserNamespace` も同じで、oci の `chown_root` が名前空間の中で根を 0:0 へ `chown` するため、ホストから見た
-/// 所有者は写像先の `map_to_host(0)` になる（#4848。helper の写像は core の「0 → 自 ID」で、`owner` と同じ値になる）。
-pub(crate) fn expected_root_owner_for(
-    options: &ExtractOptions,
-    owner: u32,
-) -> Result<u32, PullError> {
-    match &options.ownership {
-        OwnershipPolicy::ChownMapped { uid, .. }
-        | OwnershipPolicy::ChownInUserNamespace { uid, .. } => {
-            uid.map_to_host(0).ok_or_else(|| {
-                PullError::new(
-                    OciErrorCode::InvalidArgument,
-                    "id mapping does not cover the container root user",
-                )
-            })
-        }
-        _ => Ok(owner),
-    }
 }
 
 /// 公開済みエントリの有無を確かめる。有って信頼できれば `Some`、無ければ `None`、有るのに信頼できなければ拒否する
@@ -1727,29 +1655,6 @@ pub(crate) const ID_MAPPING_MISMATCH: &str =
 pub(crate) const SETTINGS_MISMATCH: &str =
     "image rootfs cache entry was unpacked with different settings";
 
-/// 記録本文が `expected_settings` で始まることを確かめ、残り（`layer=` 行）を返す。pull の再利用判定と create の
-/// `read_layers` が共有する照合点（SEC-5・OCI-1・CRI-3・#4799）。pull 時の所有者の写像と start 時に権限モデルから
-/// 解決した写像が食い違う場合（`/etc/subuid` の変更・旧い `ownership=keep` の展開）は、縮退も再展開もせず
-/// `FAILED_PRECONDITION` で拒否する（所有者がずれた rootfs を黙って使わない。記録の無い展開は別途拒否される）。
-pub(crate) fn match_recorded_settings<'a>(
-    body: &'a [u8],
-    expected_settings: &str,
-) -> Result<&'a [u8], PullError> {
-    if let Some(rest) = body.strip_prefix(expected_settings.as_bytes()) {
-        return Ok(rest);
-    }
-    fn ownership_line(b: &[u8]) -> Option<&[u8]> {
-        b.split(|c| *c == b'\n')
-            .find(|l| l.starts_with(b"ownership="))
-    }
-    let message = if ownership_line(body) != ownership_line(expected_settings.as_bytes()) {
-        ID_MAPPING_MISMATCH
-    } else {
-        SETTINGS_MISMATCH
-    };
-    Err(PullError::new(OciErrorCode::FailedPrecondition, message))
-}
-
 /// 公開済みエントリの記録を `expected` と照合する。記録が無い・信頼できない・上限超過・設定が食い違う場合は再利用せず
 /// 拒否する（既存の展開物は消さない。コンテナの下位層として使われている可能性があるため）。読み取りは
 /// [`read_entry_record_body`]（非ブロッキング・同じハンドル）。
@@ -1759,7 +1664,10 @@ fn check_unpack_record(
     owner: u32,
 ) -> Result<RecordMatch, PullError> {
     let body = read_entry_record_body(entry, owner)?;
-    let rest = match_recorded_settings(&body, &expected.settings)?;
+    let rest = expected
+        .settings
+        .match_record(&body)
+        .map_err(PullError::from_record)?;
     if rest == expected.layers.as_bytes() {
         Ok(RecordMatch::Exact)
     } else {
@@ -1802,7 +1710,7 @@ fn write_unpack_record_with(
         )
     };
     // 読み取り側が拒否する大きさの記録は公開しない（読めない記録を残すと、以後その entry は再利用できない）。
-    if (record.settings.len() + record.layers.len()) as u64 > MAX_RECORD_BYTES {
+    if (record.settings.as_bytes().len() + record.layers.len()) as u64 > MAX_RECORD_BYTES {
         return Err(PullError::new(
             OciErrorCode::ResourceExhausted,
             "image rootfs unpack record exceeds the size limit",
@@ -2340,141 +2248,30 @@ mod tests {
         );
     }
 
-    /// SEC-5・OCI-7・#4848: 公開済み根の期待所有者は、`ChownMapped` と `ChownInUserNamespace` では写像先（コンテナ uid 0 の
-    /// ホスト側 ID）、`Keep` では `owner`（`IdMap` は 0 の写像を必須とするため、0 を欠く写像は作れない）。
+    /// OCI-1・SEC-5・#5395: 展開記録の失敗の理由ごとに、分類と固定文言を写す（文言は値を含まない）。
     #[test]
-    fn sec5_4848_expected_root_owner_for_userns_is_the_mapped_root() {
-        use fandhe_container_oci::layer::extract::{IdMap, IdRange};
-        let map = |lines: &[(u32, u32, u32)]| {
-            IdMap::new(
-                lines
-                    .iter()
-                    .map(|&(container_id, host_id, count)| IdRange {
-                        container_id,
-                        host_id,
-                        count,
-                    })
-                    .collect(),
-            )
-            .expect("map")
-        };
-        let userns = |m: IdMap| {
-            ExtractOptions::new().with_ownership(OwnershipPolicy::ChownInUserNamespace {
-                uid: m.clone(),
-                gid: m,
-            })
-        };
-        let owner = 4242;
-        let two = userns(map(&[(0, 1000, 1), (1, 100_000, 65_536)]));
-        assert_eq!(expected_root_owner_for(&two, owner).unwrap(), 1000);
-        let one = userns(map(&[(0, 100_000, 65_536)]));
-        assert_eq!(expected_root_owner_for(&one, owner).unwrap(), 100_000);
-        assert_eq!(
-            expected_root_owner_for(&ExtractOptions::new(), owner).unwrap(),
-            owner
-        );
-        let mapped = ExtractOptions::new().with_ownership(OwnershipPolicy::ChownMapped {
-            uid: map(&[(0, 300_000, 1)]),
-            gid: map(&[(0, 300_000, 1)]),
-        });
-        assert_eq!(expected_root_owner_for(&mapped, owner).unwrap(), 300_000);
-    }
-
-    /// OCI-1・SEC-5・#4796: `ChownInUserNamespace` + `PreserveIfChowned` は固定書式で符号化され、`ChownMapped` と別の語になる。
-    #[test]
-    fn oci1_sec5_encode_chown_in_userns_is_fixed_and_distinct_from_chown_mapped() {
-        use fandhe_container_oci::layer::extract::{IdMap, IdRange, SpecialBitsPolicy};
-        let map = |host: u32| {
-            IdMap::new(vec![
-                IdRange {
-                    container_id: 0,
-                    host_id: host,
-                    count: 1,
-                },
-                IdRange {
-                    container_id: 1,
-                    host_id: host + 1,
-                    count: 65_535,
-                },
-            ])
-            .expect("map")
-        };
-        let (uid, gid) = (map(100_000), map(100_000));
-        let userns = ExtractOptions::new()
-            .with_ownership(OwnershipPolicy::ChownInUserNamespace {
-                uid: uid.clone(),
-                gid: gid.clone(),
-            })
-            .with_special_bits(SpecialBitsPolicy::PreserveIfChowned);
-        let encoded = encode_extract_options(&userns).expect("encode");
-        assert_eq!(
-            encoded,
-            "ownership=chown-in-userns uid=0:100000:1,1:100001:65535 gid=0:100000:1,1:100001:65535\nspecial-bits=preserve-if-chowned\n"
-        );
-        let mapped = ExtractOptions::new()
-            .with_ownership(OwnershipPolicy::ChownMapped { uid, gid })
-            .with_special_bits(SpecialBitsPolicy::PreserveIfChowned);
-        assert_ne!(encoded, encode_extract_options(&mapped).expect("mapped"));
-        let other = ExtractOptions::new()
-            .with_ownership(OwnershipPolicy::ChownInUserNamespace {
-                uid: map(200_000),
-                gid: map(100_000),
-            })
-            .with_special_bits(SpecialBitsPolicy::PreserveIfChowned);
-        assert_ne!(encoded, encode_extract_options(&other).expect("other"));
-        let keep = ExtractOptions::new().with_special_bits(SpecialBitsPolicy::PreserveIfChowned);
-        assert_eq!(
-            encode_extract_options(&keep).expect("keep"),
-            "ownership=keep\nspecial-bits=preserve-if-chowned\n"
-        );
-    }
-
-    /// SEC-5・OCI-1・CRI-3・#4799: 記録の写像と期待の写像の照合。一致は通り、1 行の食い違いは固定文言で拒否する。
-    #[test]
-    fn sec5_match_recorded_settings_distinguishes_id_mapping_mismatch() {
-        let head = "fandhe-rootfs-v2\nconfig=sha256:aaaa\n";
-        let mk = |own: &str, sp: &str| format!("{head}ownership={own}\nspecial-bits={sp}\n");
-        let a = "chown-in-userns uid=0:100000:65536 gid=0:100000:65536";
-        let c = "chown-in-userns uid=0:100000:1,1:100001:65535 gid=0:100000:65536";
-        let sp = "preserve-if-chowned";
-        let expected = mk(a, sp);
-        let body = format!("{expected}layer=x y\n");
-        assert_eq!(
-            match_recorded_settings(body.as_bytes(), &expected).expect("match"),
-            b"layer=x y\n"
-        );
-        let c_exp = mk(c, sp);
-        let c_body = format!("{c_exp}layer=x y\n");
-        assert!(match_recorded_settings(c_body.as_bytes(), &c_exp).is_ok());
-        let id_cases = [
-            mk(&a.replace("0:100000:65536 gid", "0:100001:65536 gid"), sp),
-            mk(&a.replace("gid=0:100000:65536", "gid=0:100000:65535"), sp),
-            mk(c, sp),
-            mk(&a.replace("chown-in-userns", "chown-mapped"), sp),
-            mk("keep", sp),
+    fn oci1_5395_pull_error_from_record_keeps_code_and_message() {
+        let cases = [
+            (
+                RootfsRecordError::RootNotMapped,
+                OciErrorCode::InvalidArgument,
+                "id mapping does not cover the container root user",
+            ),
+            (
+                RootfsRecordError::IdMappingMismatch,
+                OciErrorCode::FailedPrecondition,
+                "image rootfs cache entry was unpacked with a different id mapping",
+            ),
+            (
+                RootfsRecordError::SettingsMismatch,
+                OciErrorCode::FailedPrecondition,
+                "image rootfs cache entry was unpacked with different settings",
+            ),
         ];
-        for rec in id_cases {
-            let err = match_recorded_settings(rec.as_bytes(), &expected).expect_err("id mapping");
-            assert_eq!(err.code(), OciErrorCode::FailedPrecondition);
-            assert_eq!(err.message(), ID_MAPPING_MISMATCH, "{rec}");
-        }
-        // 記録が写像あり・期待が keep
-        let keep = mk("keep", sp);
-        let err = match_recorded_settings(expected.as_bytes(), &keep).expect_err("keep");
-        assert_eq!(err.message(), ID_MAPPING_MISMATCH);
-        // 写像以外（特殊ビット・config・旧ヘッダ）
-        let others = [
-            mk(a, "strip"),
-            expected.replace("aaaa", "bbbb"),
-            expected.replace("fandhe-rootfs-v2", "fandhe-rootfs-v1"),
-        ];
-        for rec in others {
-            let err = match_recorded_settings(rec.as_bytes(), &expected).expect_err("other");
-            assert_eq!(err.message(), SETTINGS_MISMATCH, "{rec}");
-        }
-        // 文言は値を含まない
-        for m in [ID_MAPPING_MISMATCH, SETTINGS_MISMATCH] {
-            assert!(!m.contains("100000"));
+        for (reason, code, message) in cases {
+            let err = PullError::from_record(reason);
+            assert_eq!((err.code(), err.message()), (code, message), "{reason:?}");
+            assert_eq!(err.http_status(), None);
         }
     }
 
@@ -2484,7 +2281,9 @@ mod tests {
     #[test]
     fn oci1_unpack_record_worst_case_fits_within_the_limit() {
         use fandhe_container_oci::layer::LAYER_MEDIA_TYPES;
-        use fandhe_container_oci::layer::extract::{IdMap, IdRange, SpecialBitsPolicy};
+        use fandhe_container_oci::layer::extract::{
+            IdMap, IdRange, OwnershipPolicy, SpecialBitsPolicy,
+        };
         use fandhe_container_oci::manifest::MAX_LAYERS;
         // container 側は 0 から 9_000_000 刻み、host 側は 1_000_000_000 から同じ刻み（範囲は重ならず u32 に収まる）。
         // 桁数を最大に近づけるため count は 7 桁にする。
@@ -2516,7 +2315,7 @@ mod tests {
                 },
             });
         let config = Digest::parse(&format!("sha256:{}", "f".repeat(64))).expect("config digest");
-        let settings = record_settings(&config, &options).expect("settings");
+        let settings = RecordSettings::new(&config, &options);
         let longest = LAYER_MEDIA_TYPES
             .iter()
             .map(|e| e.media_type.len())
@@ -2524,7 +2323,7 @@ mod tests {
             .expect("media types");
         // `layer=` + `sha256:<64>` + ' ' + mediaType + '\n'
         let layers_len = MAX_LAYERS * (6 + 71 + 1 + longest + 1);
-        let total = settings.len() + layers_len;
+        let total = settings.as_bytes().len() + layers_len;
         assert!(
             (total as u64) <= MAX_RECORD_BYTES,
             "worst-case record is {total} bytes (limit {MAX_RECORD_BYTES})"
@@ -2539,8 +2338,8 @@ mod tests {
         let dir = fresh_dir("fandhe-cri-record-size", "t");
         let path = dir.join(RECORD_FILE);
         let record = UnpackRecord {
-            settings: "s".repeat(MAX_RECORD_BYTES as usize),
-            layers: "l".to_owned(),
+            settings: test_settings(),
+            layers: "l".repeat(MAX_RECORD_BYTES as usize),
         };
         let err = write_record_at(&path, &record).expect_err("oversized");
         assert_eq!(
@@ -2618,6 +2417,12 @@ mod tests {
         assert!(!target.exists());
     }
 
+    /// 記録の書き込みの試験に使う settings 部（中身は問わない）。
+    fn test_settings() -> RecordSettings {
+        let config = Digest::parse(&format!("sha256:{}", "e".repeat(64))).expect("config digest");
+        RecordSettings::new(&config, &ExtractOptions::new())
+    }
+
     fn record_test_dir(tag: &str) -> crate::test_root::TestRoot {
         fresh_dir("fandhe-cri-record", tag)
     }
@@ -2662,7 +2467,7 @@ mod tests {
         let dir = record_test_dir("partial");
         let path = dir.join(RECORD_FILE);
         let record = UnpackRecord {
-            settings: "settings".to_owned(),
+            settings: test_settings(),
             layers: "layers".to_owned(),
         };
         let err = write_record_at_with(&path, &record, &|f, r| {
@@ -2688,7 +2493,7 @@ mod tests {
         let dir = record_test_dir("sync");
         let path = dir.join(RECORD_FILE);
         let record = UnpackRecord {
-            settings: "settings".to_owned(),
+            settings: test_settings(),
             layers: "layers".to_owned(),
         };
         let err = write_record_at_with(&path, &record, &|f, r| {
@@ -2708,11 +2513,14 @@ mod tests {
         let dir = record_test_dir("ok");
         let path = dir.join(RECORD_FILE);
         let record = UnpackRecord {
-            settings: "settings".to_owned(),
+            settings: test_settings(),
             layers: "layers".to_owned(),
         };
         write_record_at(&path, &record).expect("write");
-        assert_eq!(fs::read(&path).expect("read"), b"settingslayers");
+        assert_eq!(
+            fs::read(&path).expect("read"),
+            [record.settings.as_bytes(), b"layers"].concat()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

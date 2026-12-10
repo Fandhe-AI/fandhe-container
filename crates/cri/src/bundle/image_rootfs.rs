@@ -36,7 +36,9 @@ use fandhe_container_oci::config::{
     ImageProcessConfig, MAX_CONFIG_BYTES, parse_verified_image_config,
 };
 use fandhe_container_oci::error::OciErrorCode;
-use fandhe_container_oci::image_management::{ImageStore as OciImageStore, PublishedRootfsEntry};
+use fandhe_container_oci::image_management::{
+    ImageStore as OciImageStore, PublishedRootfsEntry, RecordSettings, expected_root_owner_for,
+};
 use fandhe_container_oci::instrument::{NoopOciOpRecorder, OciOpRecorder};
 use fandhe_container_oci::layer::extract::{
     ExtractBudget, ExtractLimits, ExtractOptions, ExtractRoot, ImageLayer,
@@ -54,9 +56,8 @@ use super::tree_remover::needs_userns_removal;
 use crate::adapter::ReleaseBudget;
 use crate::error::CriError;
 use crate::image_pull::{
-    DEFAULT_MAX_IMAGE_BYTES, PullConfig, PullError, canonical_reference, expected_root_owner_for,
-    inspect_published_entry, read_entry_record_body, record_settings, verify_cache_root,
-    verify_private_meta,
+    DEFAULT_MAX_IMAGE_BYTES, PullConfig, PullError, canonical_reference, inspect_published_entry,
+    read_entry_record_body, verify_cache_root, verify_private_meta,
 };
 use crate::image_service::{ImageStore, MAX_IMAGE_FIELD_BYTES};
 use crate::runtime::v1::ImageSpec;
@@ -457,13 +458,14 @@ fn untrusted(message: &'static str) -> CriError {
 /// 展開記録を信頼条件つきで読み、`settings` 部の完全一致を確かめて `layer=` 行を返す。
 fn read_layers(
     entry: &PublishedRootfsEntry,
-    expected_settings: &str,
+    expected_settings: &RecordSettings,
     owner: u32,
 ) -> Result<Vec<RecordedLayer>, CriError> {
     let body = read_entry_record_body(entry, owner).map_err(CriError::from)?;
     // pull と同じ照合点。写像の食い違いは固定文言の FAILED_PRECONDITION（#4799）
-    let rest = crate::image_pull::match_recorded_settings(&body, expected_settings)
-        .map_err(CriError::from)?;
+    let rest = expected_settings
+        .match_record(&body)
+        .map_err(|e| CriError::from(PullError::from_record(e)))?;
     let data_loss = || {
         CriError::new(
             crate::error::CriErrorCode::DataLoss,
@@ -882,7 +884,7 @@ impl RootfsSource for ImageRootfsSource {
         let owner = store
             .root_owner()
             .map_err(|e| CriError::from(PullError::from_store(&e)))?;
-        let root_owner = expected_root_owner_for(opts, owner)?;
+        let root_owner = expected_root_owner_for(opts, owner).map_err(PullError::from_record)?;
         let published = store
             .open_published_rootfs_dir()
             .map_err(|e| CriError::from(PullError::from_store(&e)))?
@@ -904,7 +906,7 @@ impl RootfsSource for ImageRootfsSource {
         let Some(entry) = inspect_published_entry(&published, &id, owner, root_owner)? else {
             return Err(not_cached());
         };
-        let settings = record_settings(&id, opts)?;
+        let settings = RecordSettings::new(&id, opts);
         let layers = read_layers(&entry, &settings, owner)?;
         let (diff_ids, process) = read_config(&store, owner, &id)?;
         let mut defaults = defaults_from(&process)?;

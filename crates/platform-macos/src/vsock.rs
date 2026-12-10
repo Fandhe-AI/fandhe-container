@@ -67,7 +67,8 @@ pub enum VsockConnectError {
     /// VM が実行中でない（停止中の VM へは接続を要求しない）。
     NotRunning,
     /// 枠（[`MAX_VSOCK_CONNECTS_IN_FLIGHT`]）が尽きている。VZ が完了を返さない要求も数える。
-    /// 取消の API が無いため、回復は VM の停止・再起動。
+    /// 取消の API が無いため、VM の停止・再起動でも戻らない。戻るのは遅れた完了か block の解放、
+    /// またはプロセスの起動し直し（解放の確認は #5382）。
     TooManyInFlight { limit: usize },
     /// 期限内に完了しなかった（ゲストが待ち受けていない場合を含む）。
     Timeout { port: u32, after: Duration },

@@ -59,6 +59,20 @@ spec では、OCI-6 の delete が消すのは状態ファイルと cgroup、OCI
 
 delete の rootfs 削除の失敗は `DeleteResponse` の `image_rootfs`（`CleanupOutcome`。#2633）に載り、CLI が警告 `image rootfs removal failed` として表に出す。plugin-cri では `container_delete_cleanup`（`target: image_rootfs`）が手動回復のきっかけになる。
 
+## overlay の下位層による展開の省略（#4655・OCI-2・CORE-8・CORE-9）
+
+レイヤーをコンテナごとに rootfs へ展開せず、展開済みのレイヤーを overlay の下位層（lowerdir）に重ねて展開を省く最適化は、
+v0.1 では採らない（2026-12-10 の利用者の判断）。
+
+- 理由: overlay を組むには `mount(2)` の呼び出しが要り、性能目的の `unsafe` は事前承認の範囲外で個別のユーザー承認が要る
+  （`.claude/rules/coding-rust.md`「unsafe・FFI・syscall」）。v0.1 は今の展開（コンテナごとの rootfs）で足りる
+- 見積もり: 単発の展開の所要時間は記録済み（`measurements/oci-pull-e2e-local.md` の結果表の extract。alpine 931 ms・
+  debian:bookworm-slim 8223 ms・nginx:alpine 8919 ms・busybox 542 ms）。overlay と比べた起動時間と、
+  コンテナ数に比例するディスク使用量は未計測
+- 再検討の条件: v0.1 の後、起動時間かディスク使用量が問題になったとき。採るなら、まず `mount(2)` の `unsafe` の個別承認を
+  得てから着手し、当該 `unsafe` の `// SAFETY:` コメントと PR 本文に承認コメントへのリンクを書く
+  （AGENTS.md「`unsafe`/FFI」）。採った場合は本書の rootfs の所有・削除（上の「決定」）も見直す
+
 ## 対象外（後続の候補）
 
 - shim v2 の delete の経路は `create_with_image` を使わず、`image_rootfs` は常に `NotApplicable` である。CRI・shim が採用したときに、bundle から呼べる孤児回収の公開 API を足す（`shim-v2-production-binary.md` D7。#4241）

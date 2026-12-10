@@ -97,8 +97,11 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 3 本目の 1 本目（この節の「中継のスレッド」以下を足した本）: 保持役の側の前提だけ。中継を専用スレッドへ出す（#5345 の 2 点目）、期限で去った起動役の要求を実行しない、#5345 の 1 点目の文書の直し。CLI はまだ保持役を使わず、本番の create は今の main と同じく `FAILED_PRECONDITION` で断られる
     - 2 本目: CLI の `DetachedLifecycleUnsupported` の経路を、基底 `<--root>/@vm-keeper` の `ensure_running` と中継に切り替える。`RelayError::NotSent` だけを未実行（やり直してよい）とし、`Unknown`・`Replied` は構造化エラーで返して再実行も成功扱いもしない。要求ごとに種類・結果・時間の構造化された 1 行を出し、要求の本体は出さない。300 行を超えるため 2 本に分ける（下の「2 本目の 1 本目の記録」）
       - 2 本目の 1 本目: start・kill だけを中継する
-      - 2 本目の 2 本目: state（出力の形への写像）と stop（猶予）を中継する
-    - 3 本目: bundle を `vm-default-share/` の下に置く手順と、所属の登録・解除と create・delete の順序
+      - 2 本目の 2 本目: state（出力の形への写像）と stop（猶予）を中継する。300 行を超えるため、state を先に
+        出し（下の「2 本目の 2 本目の記録（state）」）、stop の猶予は次の本にする。stop の猶予の照会が state の
+        中継を使うため、この順にする
+    - 3 本目: bundle を `vm-default-share/` の下に置く手順と、所属の登録・解除と create・delete の順序。state は
+      その記録から `bundle`・`annotations` を埋めて成功にする（いまは `UNIMPLEMENTED`）
   - 中継のスレッド（#5345 の 2 点目。`crates/supervisor/src/vm_keeper/server.rs`）: 受付ループは中継を実行せず、長さ `RELAY_QUEUE_CAP`（4）の待ち行列へ渡して次の接続へ戻る。中継は専用スレッド 1 本が順に 1 件ずつ実行する。VM への操作（死活確認・中継・停止）は 1 つの mutex で直列にし、受付は死活確認に `try_lock` だけを使う（中継の実行中は確かめを飛ばす。その中継の失敗が VM の異常を返す）。このため status・register・unregister は中継の実行中も予算 5 秒の内に応える（結合試験のシナリオ M）
     - 待ち行列が満杯なら中継せずに `RESOURCE_EXHAUSTED`（`vm keeper relay queue is full`）を返し、ログの `result` は `queue_full`。実行はしないが、plugin-macos もゲストのコマンドの失敗を `RESOURCE_EXHAUSTED` で返すため、起動役からは実行後の失敗と区別できない。起動役は他の `Replied` と同じく扱い、再実行しない。深い待ち行列は採らない。1 件が最大 10 秒かかり、起動役の読み取りも 10 秒のため、深く積んでも起動役が去った後の要求が増えるだけになるため
     - 終了の手順では待ち行列を閉じ、残った中継は実行せず `UNAVAILABLE`（`the vm keeper is stopping`。`result` は `stopping`）を返す。実行中の 1 件の終わり（最長で中継の期限 10 秒）を待ってから VM を止める。中継のスレッドが作れない・途中で終わったら（panic を含む。VM の喪失とは数えない）保持役は `INTERNAL`（`vm keeper relay thread ended`）で終わる（停止の順序は保つ）。受付は、スレッドの終わり・VM のロックの poison（ロックを持ったままの panic。`is_finished` より先に見えうる）・待ち行列の受け手の消失（`try_send` の切断。その要求には `UNAVAILABLE` を返す）のどれを見ても、次の接続を受けずに停止の手順へ移る
@@ -117,10 +120,33 @@ TASK-191 の着手前に確定が要る未決事項 4 点と計測対象を、�
     - 応答の照合: 応答は `status` で、ID が要求と同じで、状態と pid・終了コードの組み合わせが core と同じ形であること。start は `running` だけを受ける。外れたら `INTERNAL`（`the vm keeper relay reply does not match the request`）にし、成功にしない
     - 観測（REPAIR-4）: 既存の op ログ（`FANDHE_CONTAINER_OP_LOG`）に、`vm_keeper_ensure`、試行ごとの `vm_keeper_relay.<種類>.<結果>`（結果は `ok`・`mismatch`・`not_sent`・`unknown`・`replied`。応答の照合に外れた試行は `mismatch` の失敗で、`ok` に数えない）、コマンド全体の `start`・`kill` を記録する。要求の本体・ID・文言は記録しない。保持役の側の `vm_keeper_op` の行（上の「2 本目の中継」）はそのまま
     - 期限（REPAIR-5）: 1 回の試行は `ensure_running` の 10 秒と中継の 15 秒が上限で、最大 2 回。配分は実 VM で未計測（#5322）
-    - 対象外: `start --audit-policy` は保持役の経路で運べないため `UNIMPLEMENTED`（`start --audit-policy is not supported through the vm keeper yet`）。全プロセス宛ての kill は中継し、plugin-macos が `UNIMPLEMENTED` で断る（いまの `kill` に全プロセス宛ての指定は無い）。create・delete・state・stop は従来どおり `FAILED_PRECONDITION` で止まる
-    - 現状の効き方: create を中継しないため、plugin-macos の中にコンテナが無く、本番の start・kill は plugin の `NOT_FOUND` を `Replied` で返す。所属の登録も無いため、保持役は猶予 30 秒の後に止まる。どちらも 3 本目で create と登録を入れて解ける
+    - 対象外: `start --audit-policy` は保持役の経路で運べないため `UNIMPLEMENTED`（`start --audit-policy is not supported through the vm keeper yet`）。全プロセス宛ての kill は中継し、plugin-macos が `UNIMPLEMENTED` で断る（いまの `kill` に全プロセス宛ての指定は無い）。create・delete・stop は従来どおり `FAILED_PRECONDITION` で止まる（state は下の「2 本目の 2 本目の記録（state）」で中継する）
+    - 現状の効き方: create を中継しないため、plugin-macos の中にコンテナが無く、本番の start・kill・state は plugin の `NOT_FOUND` を `Replied` で返す。所属の登録も無いため、保持役は猶予 30 秒の後に止まる。どちらも 3 本目で create と登録を入れて解ける
     - 試験: `keeper_relay.rs` の単体試験（`NotSent` の 1 回のやり直し、2 回で止めること、`Unknown`・`Replied` を再送しないこと、起動の確認の失敗で中継しないこと、応答の ID・状態の照合と不一致の `mismatch` の記録、`start --audit-policy` と kill のシグナル・宛先の写像）。偽の起動・中継で回し、実 VM と保持役の実プロセスは使わない
     - CLI からの通し（`keeper_relay.rs` の `tests::keeper_socket`）: 解析した CLI の引数から `run_with` を呼び、`<--root>/@vm-keeper` の socket で待つ偽の保持役へ start・kill を 1 回ずつ通す（届いた種類・ID・シグナル・宛先、終了コード）。`NotSent` は起動（偽の実行ファイル）を挟んだ 1 回のやり直し、`Unknown` は再送しないことも照合する。差し替えるのは plugin の検証（plugin_backend の試験が受け持つ）と保持役の実行ファイルだけ。実行ファイルを起動する試験にしないのは、信頼済みの plugin-macos（許可済みハッシュと ping）を用意する仕組みが cli の試験に無いため。保持役の窓口は unix の UDS のため、Linux の PR の CI でも回す
+  - 2 本目の 2 本目の記録（state。MAC-4・CLI-1・REPAIR-4・REPAIR-5。`keeper_relay.rs` の `run_state`）: macOS
+    （cli の `plugin` feature あり）の `state` は、状態ストアを読まず保持役へ `Relay(State)` を中継する。手順・やり直し
+    （`NotSent` だけ 1 回）・期限・op ログの形（`vm_keeper_relay.state.<結果>` とコマンドの `state`）は 2 本目の 1 本目と同じ
+    - 応答の照合: ID が要求と同じで、状態と pid・終了コードの組が core の 4 つの形（`creating`、pid つきの `created`・
+      `running`、終了コードつきの `stopped`。pid・終了コードは省略可）のどれかであること。外れたら `INTERNAL` の
+      `mismatch` で、出力を作らない
+    - 出力: 作らない。照合に通った応答も成功にせず、`UNIMPLEMENTED`（固定文言 `not implemented on this platform`）で
+      返す。OCI state は `bundle`（文字列）と `annotations`（オブジェクト）を要し、保持役の応答には無く、CLI も
+      `--root` の下に記録を持たない。値を作って埋めたり `null` を出したりすると、型付きで読む利用側が拒否する。
+      3 本目で bundle の配置と所属の登録を入れたら、その記録から埋めて成功にする。op ログは中継の
+      `vm_keeper_relay.state.ok` と、コマンドの `state` の失敗を残す。いまは create を中継しないため、本番では
+      plugin の `NOT_FOUND`（下の `container not found`）で返るのが普通
+    - 失敗の文言: CLI の固定文言の表（`commands.rs` の約束。保持役・plugin の文言・パス・ID を出さない）に写す。
+      保持役へ触れる前の失敗は Linux の state と同じ写し方（状態ルートの親の不在は `NOT_FOUND` の別の文言）で、
+      保持役の実行ファイルの不在だけは CLI 自身の固定文言（`the vm keeper executable is not installed next to the cli`）を出す。
+      最後の試行で plugin が失敗を答えた（`Replied`）ときは code ごとの固定文言（`NOT_FOUND` は `container not found`）。
+      起動の確認・通信・照合の失敗は code ごとの固定文言で、`NOT_FOUND` だけはコンテナの不在と読ませないよう
+      `UNAVAILABLE` にする。`Unknown` の区別は op ログの `vm_keeper_relay.state.unknown` に残る。start・kill の文言
+      （保持役・plugin の文言をそのまま出す）は変えない
+    - やり直し: state は読むだけだが、`Unknown`・`Replied` は start・kill と同じく再送しない（中継の約束を操作で分けない）
+    - 試験: `keeper_relay.rs` の単体試験（応答の 4 つの形の写像と別 ID・表せない組の `INTERNAL`、ID の検査、固定文言）、
+      `tests::keeper_socket` の state の通し（照合が通っても `UNIMPLEMENTED`・届いた要求・op ログの 3 行、`Unknown` は
+      再送しない）
   - 別 issue: 書き込める rootfs の層、1 MiB を超える出力（#5305）、delete でのコンソールログの消去（#5327）、#5320・#5322・#5323・#5325・#5326・#5329・#5339・#5340・#5342・#5344。中継の期限の配分と、中継の実行中の待ちの長さは実 VM で未計測（#5322）
 
 ## 項目 2: VM 生成後にコンテナ単位の bind mount を届ける方法
